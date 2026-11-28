@@ -894,6 +894,23 @@
                                 [{:type :invoke :process 1 :f :zrange-all :index 10}
                                  {:type :ok :process 1 :f :zrange-all :value [["m1" 49.0]] :index 11}])))))))
 
+(deftest timed-out-zincrby-can-become-visible-once-after-its-response
+  ;; Reduced from scheduled run 46173736778. The unknown outcome can land
+  ;; between the two non-overlapping reads, but only once.
+  (let [history [{:type :invoke :process 6 :f :zadd :value ["m10" 8] :index 209}
+                 {:type :ok :process 6 :f :zadd :value ["m10" 8] :index 212}
+                 {:type :invoke :process 1 :f :zincrby :value ["m10" -8] :index 214}
+                 {:type :info :process 1 :f :zincrby :value ["m10" -8] :index 224}
+                 {:type :invoke :process 3 :f :zrange-all :index 233}
+                 {:type :ok :process 3 :f :zrange-all :value [["m10" 8.0]] :index 235}
+                 {:type :invoke :process 5 :f :zrange-all :index 244}
+                 {:type :ok :process 5 :f :zrange-all :value [["m10" 0.0]] :index 245}]
+        reappeared (into history
+                         [{:type :invoke :process 0 :f :zrange-all :index 250}
+                          {:type :ok :process 0 :f :zrange-all :value [["m10" 8.0]] :index 251}])]
+    (is (true? (:valid? (run-checker history))))
+    (is (false? (:valid? (run-checker reappeared))))))
+
 (deftest timed-out-zadds-with-the-same-score-can-each-apply-once
   (let [scores [49 49 7 7]
         writes (mapcat (fn [type]
@@ -980,10 +997,9 @@
     (is (contains? kinds :unstable-read-without-mutation)
         (str "expected :unstable-read-without-mutation, got kinds=" kinds))))
 
-(deftest range-read-stability-detects-first-only-member-omission
-  ;; A later range read with the same bounds cannot drop a member observed by
-  ;; an earlier non-overlapping range read unless a mutation could affect that
-  ;; member between the reads.
+(deftest timed-out-zrem-can-remove-after-first-range-read
+  ;; The timed-out ZREM may still be in flight after its client response.
+  ;; It can remove the member between the reads, but cannot apply twice.
   (let [history [{:type :invoke :process 0 :f :zadd         :value ["m1" 1] :index 0}
                  {:type :ok     :process 0 :f :zadd         :value ["m1" 1] :index 1}
                  {:type :invoke :process 1 :f :zrem         :value "m1"     :index 2}
@@ -999,12 +1015,14 @@
                  {:type :ok     :process 3 :f :zrangebyscore
                   :value {:bounds [0.0 10.0]
                           :members []} :index 7}]
-        result  (run-checker history)
-        kinds   (set (map :kind (:first-errors result)))]
-    (is (not (:valid? result))
-        (str "expected first-only range member omission rejected, got: " result))
-    (is (contains? kinds :unstable-read-without-mutation)
-        (str "expected :unstable-read-without-mutation, got kinds=" kinds))))
+        reappeared (into history
+                         [{:type :invoke :process 3 :f :zrangebyscore
+                           :value [0.0 10.0] :index 8}
+                          {:type :ok :process 3 :f :zrangebyscore
+                           :value {:bounds [0.0 10.0]
+                                   :members [["m1" 1.0]]} :index 9}])]
+    (is (true? (:valid? (run-checker history))))
+    (is (false? (:valid? (run-checker reappeared))))))
 
 (deftest zrange-all-uses-one-prefix-across-members
   ;; Seeing m1's concurrent ZADD forces the read prefix past any successful

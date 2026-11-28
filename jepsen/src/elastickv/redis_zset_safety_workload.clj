@@ -581,6 +581,9 @@
 (defn- indeterminate-zadd? [m]
   (and (= :zadd (:f m)) (= :info (:type m))))
 
+(defn- indeterminate-mutation? [m]
+  (= :info (:type m)))
+
 (defn- real-time-before?
   "A timed-out ZADD has no observed server-side completion."
   [a b]
@@ -1166,16 +1169,17 @@
         (model/inconsistent (str "Cannot apply " f " " (pr-str value)))))))
 
 (defn- projected-operation [f value start end]
-  ;; A client can submit another operation after a timed-out ZADD while the
-  ;; original request is still in flight. Give each operation its own process
-  ;; and use the original invocation and completion indices for ordering.
+  ;; A client can submit another operation after a timed-out mutation while
+  ;; the original request is still in flight. Give each operation its own
+  ;; process and use the original invocation and completion indices for ordering.
   (cond-> [{:f f :value value :process start :type :invoke :index start}]
     end (conj {:f f :value value :process start :type :ok :index end})))
 
-(defn- check-indeterminate-zadds [member mutations reads]
+(defn- check-indeterminate-mutations [member mutations reads]
   (let [writes (for [m mutations :when (not= :fail (:type m))]
                  (projected-operation :mutation m (:invoke-idx m)
-                                      (when-not (indeterminate-zadd? m) (:complete-idx m))))
+                                      (when-not (indeterminate-mutation? m)
+                                        (:complete-idx m))))
         observations (for [{:keys [invoke complete entries] :as read} reads]
                        (projected-operation :read
                                             {:score (get entries member) :bounds (read-bounds read)}
@@ -1225,13 +1229,13 @@
                    (filter (complement malformed-read?))
                    (sort-by #(-> % :invoke :index))
                    (mapv #(assoc % :entries (entry-map (read-entries %)))))
-        affected (into {} (filter (fn [[_ mutations]] (some indeterminate-zadd? mutations)))
+        affected (into {} (filter (fn [[_ mutations]] (some indeterminate-mutation? mutations)))
                        mutations-by-m)
         ;; One search across all observations retains the identities of
-        ;; pending ZADDs. A read cannot reuse a write already linearized by
+        ;; pending mutations. A read cannot reuse a write already linearized by
         ;; another read, even when several requests carry the same score.
-        checked (when (seq reads)
-                  (keep (fn [[member mutations]] (check-indeterminate-zadds member mutations reads))
+        checked (when (> (count reads) 1)
+                  (keep (fn [[member mutations]] (check-indeterminate-mutations member mutations reads))
                         affected))
         stable-errors
         (for [[idx later] (map-indexed vector reads)
