@@ -88,6 +88,25 @@ func (s *ShardStore) JournalSingleGroupAtVersion(observed uint64) bool {
 	return len(route.Start) == 0 && len(route.End) == 0 && route.GroupID != 0 && route.State == distribution.RouteStateActive
 }
 
+// CanReadSealedItemAt checks the premises for omitting a DynamoDB condition
+// writeback. The seal and item must share an active owner, the owner must
+// have applied the seal at ts, and no earlier PREPARE may remain unresolved.
+func (s *ShardStore) CanReadSealedItemAt(ctx context.Context, key, seal []byte, ts uint64) bool {
+	if !bytes.Equal(routeKey(key), routeKey(seal)) {
+		return false
+	}
+	route, group, version, ok := s.routeAndGroupForKeyWithVersion(key)
+	if !ok || group == nil || group.Store == nil || route.State != distribution.RouteStateActive || route.StagedVisibilityActive {
+		return false
+	}
+	applied, err := s.CommittedVersionAtGroupAuthoritative(ctx, seal, route.GroupID, ts)
+	if err != nil || !applied {
+		return false
+	}
+	_, err = s.getGroupAtWithReadFence(ctx, route.GroupID, txnLockKey(key), ts, version)
+	return errors.Is(err, store.ErrKeyNotFound) && s.ReadRouteVersion() == version
+}
+
 // SetOperationAdmission must be called before starting receiver operations.
 func (s *ShardStore) SetOperationAdmission(hook OperationAdmission) {
 	s.operationAdmission = hook
@@ -139,7 +158,9 @@ func (s *ShardStore) awaitReadRouteVersion(ctx context.Context, requested uint64
 	for {
 		select {
 		case <-waitCtx.Done():
-			return errors.Wrapf(ErrReadRouteVersionUnavailable, "requested=%d current=%d: %v", requested, s.ReadRouteVersion(), waitCtx.Err())
+			// The wait ending explains the route lag. Keep one error cause so
+			// the receiver can classify it without masking a secondary failure.
+			return errors.Wrapf(ErrReadRouteVersionUnavailable, "requested=%d current=%d: %s", requested, s.ReadRouteVersion(), waitCtx.Err().Error())
 		case <-ticker.C:
 			if s.ReadRouteVersion() >= requested {
 				return nil
@@ -1092,15 +1113,20 @@ func (s *ShardStore) CommittedVersionAtWithReadFence(ctx context.Context, key []
 }
 
 func committedVersionAtForRoute(ctx context.Context, st store.MVCCStore, route distribution.Route, key []byte, commitTS uint64) (bool, error) {
+	if routeHasStagedVisibility(route) {
+		// Promotion atomically moves staged versions to live keys. Probe the
+		// shrinking staged side first so a move between reads cannot hide a
+		// committed version from both probes.
+		stagedKey := distribution.MigrationStagedDataKey(route.MigrationJobID, key)
+		exists, err := st.CommittedVersionAt(ctx, stagedKey, commitTS)
+		if err != nil {
+			return false, errors.WithStack(err)
+		}
+		if exists {
+			return true, nil
+		}
+	}
 	exists, err := st.CommittedVersionAt(ctx, key, commitTS)
-	if err != nil {
-		return false, errors.WithStack(err)
-	}
-	if exists || !routeHasStagedVisibility(route) {
-		return exists, nil
-	}
-	stagedKey := distribution.MigrationStagedDataKey(route.MigrationJobID, key)
-	exists, err = st.CommittedVersionAt(ctx, stagedKey, commitTS)
 	if err != nil {
 		return false, errors.WithStack(err)
 	}

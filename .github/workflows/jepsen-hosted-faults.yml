@@ -3,6 +3,9 @@ name: Jepsen Hosted Faults
 on:
   workflow_call:
     inputs:
+      include-split-membership:
+        type: boolean
+        default: false
       adapters-json:
         type: string
         default: '["redis"]'
@@ -48,10 +51,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  split-membership:
+    if: inputs.include-split-membership
+    strategy:
+      fail-fast: false
+      matrix:
+        membership-fault: [kill, partition, pause]
+    uses: ./.github/workflows/jepsen-split-preflight.yml
+    with:
+      membership-only: true
+      membership-fault: ${{ matrix.membership-fault }}
   faults:
     name: Jepsen (${{ matrix.adapter }}, ${{ matrix.fault }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ startsWith(matrix.adapter, 'filesystem-') && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +80,8 @@ jobs:
           key: hosted-jepsen-maven-${{ runner.os }}-${{ hashFiles('jepsen/project.clj') }}
           restore-keys: hosted-jepsen-maven-${{ runner.os }}-
       - name: Run three-node fault and recovery test
-        timeout-minutes: 25
+        # Preserve the fault phase; allow all 6,000 FUSE final reads to finish.
+        timeout-minutes: ${{ startsWith(matrix.adapter, 'filesystem-') && 40 || 25 }}
         env:
           FAULT: ${{ matrix.fault }}
           ADAPTER: ${{ matrix.adapter }}
