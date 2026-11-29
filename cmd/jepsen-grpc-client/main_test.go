@@ -27,6 +27,7 @@ type testServer struct {
 	calls        int
 	commitIndex  uint64
 	loseReply    bool
+	readTimeout  bool
 	rejectDelete bool
 }
 
@@ -105,8 +106,20 @@ func (s *testServer) countRPC(ctx context.Context, req any, _ *grpc.UnaryServerI
 }
 
 func (s *testServer) RawGet(context.Context, *pb.RawGetRequest) (*pb.RawGetResponse, error) {
+	if s.readTimeout {
+		return nil, status.Error(codes.DeadlineExceeded, "read timed out")
+	}
 	v := s.get()
 	return &pb.RawGetResponse{Exists: v != nil, Value: v}, nil
+}
+
+func TestReadResponseIncludesTypedGRPCCode(t *testing.T) {
+	client, backend := fixture(t, apiRaw)
+	backend.readTimeout = true
+	got := client.invoke(t.Context(), request{Op: "read", Key: "key"})
+	require.Equal(t, outcomeInfo, got.Type)
+	require.Equal(t, codes.DeadlineExceeded.String(), got.GRPCCode)
+	require.Contains(t, got.Error, "read register:")
 }
 
 func (s *testServer) Get(context.Context, *pb.GetRequest) (*pb.GetResponse, error) {

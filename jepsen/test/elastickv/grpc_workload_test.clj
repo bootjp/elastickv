@@ -34,6 +34,10 @@
       (with-redefs [grpc/exchange! (fn [& _] {:type "ok" :value nil})]
         (is (= (independent/tuple 2 nil)
                (:value (client/invoke! c {} {:f :read :value (independent/tuple 2 nil)})))))
+      (with-redefs [grpc/exchange! (fn [& _] {:type "info" :error "read timed out"
+                                             :grpc_code "DeadlineExceeded"})]
+        (is (= :DeadlineExceeded
+               (:grpc-code (client/invoke! c {} {:f :read :value (independent/tuple 2 nil)})))))
       (with-redefs [grpc/exchange! (fn [& _] (throw (ex-info "process exited" {})))]
         (is (= :info (:type (client/invoke! c {} write))))))))
 

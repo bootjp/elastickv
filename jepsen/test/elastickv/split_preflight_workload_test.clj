@@ -10,7 +10,9 @@
         unavailable "read register: rpc error: code = Unavailable desc = Route unavailable"
         op {:f :read :tag :stale :value [1 nil]}
         new-member (assoc op :tag :new-while-stale)
-        reset-result {:type :info :error reset}
+        reset-result {:type :info :error reset :grpc-code :DeadlineExceeded}
+        deadline-result {:type :info :error "read register: rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+                         :grpc-code :DeadlineExceeded}
         run (fn [operation responses]
               (let [remaining (atom responses)
                     result (invoke (fn [_]
@@ -34,6 +36,8 @@
                            [{:type :info :error unavailable}]))))
     (is (= [{:type :info :error unavailable :transport-timeouts [reset]} 0]
            (run new-member [reset-result {:type :info :error unavailable}])))
+    (is (= [{:type :info :error unavailable :transport-timeouts [(:error deadline-result)]} 0]
+           (run new-member [deadline-result {:type :info :error unavailable}])))
     (is (= [{:type :ok :value [1 4202] :transport-timeouts [reset]} 1]
            (run new-member [reset-result {:type :ok :value [1 4202]}
                             {:type :ok :value [1 5101]}])))

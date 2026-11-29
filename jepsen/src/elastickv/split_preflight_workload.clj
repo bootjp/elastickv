@@ -612,7 +612,7 @@
       (gen/on-threads #{thread}
         (mapv (fn [k] {:f :read :tag tag :value (independent/tuple k nil)}) register-keys)))))
 
-(defn- membership-probe-timeout [tag error]
+(defn- membership-probe-timeout [tag grpc-code error]
   (let [message (str error)]
     (cond
       (and (str/includes? message "grpc latest read: read fence: tso commit floor:")
@@ -620,16 +620,14 @@
            (str/includes? message "authoritative data-group commit floor is unavailable"))
       :watermark-timeouts
 
-      (and (= :new-while-stale tag)
-           (re-matches #"read register: rpc error: code = DeadlineExceeded desc = (?:rpc error: code = DeadlineExceeded desc = )?stream terminated by RST_STREAM with error code: CANCEL"
-                       message))
+      (and (= :new-while-stale tag) (= :DeadlineExceeded grpc-code))
       :transport-timeouts)))
 
 (defn- invoke-membership-operation [invoke {:keys [f tag] :as op}]
   (loop [retries-left 2 timeouts {}]
-    (let [{:keys [type error] :as result} (invoke op)
+    (let [{:keys [type error grpc-code] :as result} (invoke op)
           timeout (when (and (= :read f) (#{:stale :new-while-stale} tag) (= :info type))
-                    (membership-probe-timeout tag error))]
+                    (membership-probe-timeout tag grpc-code error))]
       ;; Keep the probe in the same generator operation so the old view
       ;; stays held. The checker still validates the terminal outcome.
       (if (and (pos? retries-left) timeout)
