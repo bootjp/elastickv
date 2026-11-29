@@ -130,8 +130,9 @@ type kvFSM struct {
 	// deferApplyNotices holds observer notifications back while a batched
 	// Raft entry is staged (applyBatchedRequests); they are delivered once
 	// the entry commits and dropped if it does not.
-	deferApplyNotices    bool
-	deferredApplyNotices []func()
+	deferApplyNotices      bool
+	deferredApplyNotices   []func()
+	migrationCaptureShadow *MigrationCaptureShadowConfig
 	// backupTimestampFloor is the highest replicated BackupPin read timestamp.
 	// New raw, one-phase, and PREPARE entries at or below this floor were
 	// timestamped before the backup cut and reached apply too late.
@@ -437,6 +438,12 @@ func (f *kvFSM) Apply(data []byte) any {
 		return haltErr(errors.Wrap(errors.Mark(f.backupFloorLoadErr, ErrBackupApply), "kv/fsm: load backup timestamp floor"))
 	}
 	ctx := context.TODO()
+	if err := f.invalidateOnlineMigrationControl(ctx, data); err != nil {
+		if errors.Is(err, store.ErrOnlineMigrationSealed) {
+			return err
+		}
+		return haltErr(errors.Mark(err, ErrRaftEntryApply))
+	}
 	if resp, handled := f.applyGuardedBootstrap(ctx, data); handled {
 		return resp
 	}
@@ -444,9 +451,19 @@ func (f *kvFSM) Apply(data []byte) any {
 		return resp
 	}
 
+	return f.applyRaftDataRequests(ctx, data)
+}
+
+func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
+	}
+	if response, handled := f.applyOnlineMigrationRequests(ctx, data, reqs); handled {
+		return response
+	}
+	if f.migrationCaptureShadow != nil && migrationCaptureShadowEligible(reqs) {
+		return f.applyMigrationCaptureShadow(ctx, data, reqs)
 	}
 	return f.applyDecodedRequests(ctx, reqs)
 }
@@ -552,7 +569,7 @@ func firstOperationalRequestFailure(results []error) error {
 // isRawApplyVerdict reports whether err is a deterministic verdict of the
 // raw apply path, on the FSM side or the store side.
 func isRawApplyVerdict(err error) bool {
-	if errors.Is(err, errTargetReadinessUnproven) {
+	if errors.Is(err, errTargetReadinessUnproven) || errors.Is(err, errAppliedRouteCatalog) {
 		return false
 	}
 	return isRawProtocolVerdict(err) ||
@@ -835,6 +852,9 @@ func applyErrorResponse(err error) any {
 // to record every error as a per-request result, so a coalesced write carrying
 // an unproven readiness verdict advanced the applied index instead of halting.
 func haltResponseFor(err error) *haltApplyResponse {
+	if errors.Is(err, errAppliedRouteCatalog) {
+		return haltErr(err)
+	}
 	if errors.Is(err, errTargetReadinessUnproven) {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrTargetReadinessApply), "kv/fsm: apply target readiness"))
 	}
@@ -863,7 +883,7 @@ func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, er
 	var err error
 	ctx, err = f.withMigrationOwnershipEvidence(ctx, r)
 	if err != nil {
-		return 0, err
+		return 0, markMigrationApplyRejection(r, err)
 	}
 	if err := f.verifyPrepareCreationGate(r); err != nil {
 		return 0, err
@@ -895,7 +915,7 @@ func (f *kvFSM) handleRequest(ctx context.Context, r *pb.Request, commitTS uint6
 
 func (f *kvFSM) handleRawRequest(ctx context.Context, r *pb.Request, commitTS uint64) error {
 	if err := f.verifyWriteFence(ctx, r); err != nil {
-		return err
+		return markMigrationApplyRejection(r, err)
 	}
 	floorSnap, err := f.routeFloorSnapshotForRequest(ctx, r)
 	if err != nil {
@@ -1391,7 +1411,7 @@ func (f *kvFSM) appliedTargetReadyRoutesForRouteRange(ctx context.Context, route
 		routes, _, _ := f.currentShardRoutesForRouteRange(ctx, routeStart, routeEnd)
 		return routes, nil
 	}
-	if _, ok := ctx.Value(applyRouteHistoryKey{}).(applyRouteHistory); !ok {
+	if evidence, _ := ctx.Value(applyRouteHistoryKey{}).(applyRouteHistory); !evidence.migrationEvidence {
 		return nil, errors.WithStack(ErrRouteCutoverPending)
 	}
 	routes, catalogVersion, proof := f.currentShardRoutesForRouteRange(ctx, routeStart, routeEnd)
@@ -1899,6 +1919,11 @@ func (f *kvFSM) verifyComposed1(ctx context.Context, r *pb.Request) error {
 		// No current snapshot — engine has no history, nothing
 		// to compare against.  Fall through (matches the
 		// short-circuit posture of an unwired FSM).
+		return nil
+	}
+	// A catalog version names an immutable ownership map. Once every mutation
+	// passed the observed check, the same version has no new owner to check.
+	if currentSnap.Version() == observedVer {
 		return nil
 	}
 	return f.verifyOwnerFromSnapshot(r.GetMutations(), bypassKeys, currentSnap, currentSnap.Version(), "current")

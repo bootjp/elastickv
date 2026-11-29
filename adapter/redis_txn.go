@@ -1421,6 +1421,16 @@ func (t *txnContext) stageExpiredKeyCleanupForRecreate(key []byte) (bool, error)
 	return true, nil
 }
 
+func (t *txnContext) clearMissingCollectionTTL(key []byte, typ redisValueType) {
+	if typ != redisTypeNone {
+		return
+	}
+	if ttlSt, ok := t.ttlStates[string(key)]; ok && ttlSt.value != nil {
+		ttlSt.value = nil
+		ttlSt.dirty = true
+	}
+}
+
 func (t *txnContext) trackMissingKeyCreatorFenceReads(key []byte, typ redisValueType) {
 	if typ == redisTypeNone {
 		t.trackWideCollectionFenceReads(key)
@@ -1530,6 +1540,7 @@ func (t *txnContext) applyHSet(cmd redcon.Command) (redisResult, error) {
 	if err != nil {
 		return redisResult{}, err
 	}
+	t.clearMissingCollectionTTL(cmd.Args[1], typ)
 	added := int64(0)
 	for i := 2; i < len(cmd.Args); i += redisPairWidth {
 		field := string(cmd.Args[i])
@@ -1653,6 +1664,7 @@ func (t *txnContext) prepareListWrite(key []byte) (redisResult, bool, error) {
 	if expired {
 		t.listStates[string(key)] = &listTxnState{appends: [][]byte{}}
 	}
+	t.clearMissingCollectionTTL(key, typ)
 	return redisResult{}, false, nil
 }
 
@@ -1706,6 +1718,14 @@ func (t *txnContext) applyZIncrBy(cmd redcon.Command) (redisResult, error) {
 	st, err := t.loadZSetState(cmd.Args[1])
 	if err != nil {
 		return redisResult{}, err
+	}
+	if typ == redisTypeNone {
+		ttlSt, err := t.loadTTLState(cmd.Args[1])
+		if err != nil {
+			return redisResult{}, err
+		}
+		ttlSt.value = nil
+		ttlSt.dirty = true
 	}
 	member := string(cmd.Args[3])
 	st.members[member] += inc
@@ -1763,7 +1783,7 @@ func (t *txnContext) effectiveTTLForExpire(key []byte, state *ttlTxnState) *time
 }
 
 func (t *txnContext) applyPositiveExpire(key []byte, ttl int64, unit time.Duration, typ redisValueType, state *ttlTxnState) (redisResult, error) {
-	if ttl > math.MaxInt64/int64(unit) {
+	if !validRedisTTL(ttl, unit) {
 		return redisResult{}, errors.New("ERR invalid expire time in command")
 	}
 	expireAt := time.Now().Add(time.Duration(ttl) * unit)
@@ -2035,9 +2055,7 @@ type preparedTxnDispatch struct {
 // readKeys, ctx) without actually calling Dispatch. Callers must always
 // invoke `cancel()` on the returned prepared value once the dispatch
 // attempt finishes (commit() does this via defer; the dedup path does it
-// per retry iteration). When the transaction has no writes this returns
-// a prepared value with empty `elems` and a no-op cancel — callers can
-// check len(prepared.elems)==0 and skip the dispatch.
+// per retry iteration). Callers skip dispatch when prepared.elems is empty.
 func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 	ctx, cancel := t.dispatchContext()
 
@@ -2069,21 +2087,16 @@ func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 	elems = append(elems, setDeleteElems...)
 	elems = append(elems, keyElems...)
 
-	// Pre-allocate commitTS so Delta keys can embed it in their bytes before
-	// the coordinator assigns it during Dispatch. The allocation is bounded by
-	// ctx and must floor above the transaction's read snapshot.
-	commitTS, err := t.server.nextCommitTSAfter(ctx, t.startTS, "redis txn commit: allocate commitTS")
+	commitTS, err := t.prepareCommitTS(ctx, elems)
 	if err != nil {
 		cancel()
 		return preparedTxnDispatch{cancel: func() {}}, errors.WithStack(err)
 	}
-	listElems := t.buildListElems(commitTS)
-	zsetElems, err := t.buildZSetElems(commitTS)
+	collectionWriteElems, err := t.buildCollectionWriteElems(ctx, commitTS)
 	if err != nil {
 		cancel()
 		return preparedTxnDispatch{cancel: func() {}}, err
 	}
-	hashElems := t.buildHashElems(commitTS)
 	collectionTTLElems, skipTTLIndex, err := t.buildCollectionTTLElems(ctx)
 	if err != nil {
 		cancel()
@@ -2102,9 +2115,7 @@ func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 		return preparedTxnDispatch{cancel: func() {}}, err
 	}
 
-	elems = append(elems, listElems...)
-	elems = append(elems, zsetElems...)
-	elems = append(elems, hashElems...)
+	elems = append(elems, collectionWriteElems...)
 	elems = append(elems, collectionTTLElems...)
 	elems = append(elems, ttlElems...)
 	elems = append(elems, streamElems...)
@@ -2120,6 +2131,37 @@ func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 	}, nil
+}
+
+func (t *txnContext) prepareCommitTS(ctx context.Context, elems []*kv.Elem[kv.OP]) (uint64, error) {
+	// The remaining builders consume collection state (including recreate
+	// cleanup), TTL state and stream deletions. With no inputs they cannot
+	// emit a mutation. A GET may still have populated working and readKeys.
+	if len(elems) == 0 && len(t.listStates) == 0 && len(t.hashStates) == 0 && len(t.zsetStates) == 0 &&
+		len(t.hashCreates) == 0 && len(t.collectionExpireTypes) == 0 && len(t.ttlStates) == 0 && len(t.streamDeletions) == 0 {
+		return 0, errors.WithStack(ctx.Err())
+	}
+	// Delta keys embed this timestamp, and Dispatch uses it for every write.
+	return t.server.nextCommitTSAfter(ctx, t.startTS, "redis txn commit: allocate commitTS")
+}
+
+func (t *txnContext) buildCollectionWriteElems(ctx context.Context, commitTS uint64) ([]*kv.Elem[kv.OP], error) {
+	zsetElems, err := t.buildZSetElems(commitTS)
+	if err != nil {
+		return nil, err
+	}
+	listCleanupElems, err := t.buildListRecreateCleanupElems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hashCleanupElems, err := t.buildHashRecreateCleanupElems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	zsetElems = append(zsetElems, listCleanupElems...)
+	zsetElems = append(zsetElems, hashCleanupElems...)
+	zsetElems = append(zsetElems, t.buildListElems(commitTS)...)
+	return append(zsetElems, t.buildHashElems(commitTS)...), nil
 }
 
 func (t *txnContext) dispatchContext() (context.Context, context.CancelFunc) {
@@ -2389,6 +2431,43 @@ func (t *txnContext) buildListElems(commitTS uint64) []*kv.Elem[kv.OP] {
 	return elems
 }
 
+func (t *txnContext) buildListRecreateCleanupElems(ctx context.Context) ([]*kv.Elem[kv.OP], error) {
+	var elems []*kv.Elem[kv.OP]
+	for key, st := range t.listStates {
+		if st.deleted || st.metaExists || len(st.appends) == 0 || t.hasReplacement([]byte(key)) {
+			continue
+		}
+		cleanup, cleaned, err := t.server.expiredCollectionCleanupForRecreate(ctx, []byte(key), t.startTS, redisTypeNone, redisTypeList)
+		if err != nil {
+			return nil, err
+		}
+		if cleaned {
+			t.deletedKeys[key] = struct{}{}
+		}
+		elems = append(elems, cleanup...)
+	}
+	return elems, nil
+}
+
+func (t *txnContext) buildHashRecreateCleanupElems(ctx context.Context) ([]*kv.Elem[kv.OP], error) {
+	var elems []*kv.Elem[kv.OP]
+	for key := range t.hashCreates {
+		st := t.hashStates[key]
+		if st == nil || st.deleted || !st.dirty || len(st.fields) == 0 || t.hasReplacement([]byte(key)) {
+			continue
+		}
+		cleanup, cleaned, err := t.server.expiredCollectionCleanupForRecreate(ctx, []byte(key), t.startTS, redisTypeNone, redisTypeHash)
+		if err != nil {
+			return nil, err
+		}
+		if cleaned {
+			t.deletedKeys[key] = struct{}{}
+		}
+		elems = append(elems, cleanup...)
+	}
+	return elems, nil
+}
+
 func (t *txnContext) appendListStateElems(elems []*kv.Elem[kv.OP], userKey []byte, st *listTxnState, commitTS uint64, seqInTxn uint32) ([]*kv.Elem[kv.OP], bool) {
 	if t.hasReplacement(userKey) {
 		return elems, false
@@ -2476,13 +2555,16 @@ func (t *txnContext) buildZSetElems(commitTS uint64) ([]*kv.Elem[kv.OP], error) 
 	seqInTxn := uint32(0)
 	for _, k := range keys {
 		st := t.zsetStates[k]
-		if _, ok := t.replacers[k]; ok {
-			continue
-		}
-		if !st.dirty {
+		_, replaced := t.replacers[k]
+		if replaced || !st.dirty {
 			continue
 		}
 		key := []byte(k)
+		cleanup, err := t.zsetRecreateCleanupElems(key, st)
+		if err != nil {
+			return nil, err
+		}
+		elems = append(elems, cleanup...)
 		inline, ok := t.zsetInlineTTLCreateElems(k, key, st)
 		if ok {
 			elems = append(elems, inline...)
@@ -2502,21 +2584,38 @@ func (t *txnContext) buildZSetElems(commitTS uint64) ([]*kv.Elem[kv.OP], error) 
 			}
 			continue
 		}
-		// Legacy blob path.
-		if len(st.members) == 0 {
-			elems = append(elems, &kv.Elem[kv.OP]{Op: kv.Del, Key: redisZSetKey(key)})
-			continue
-		}
-		payload, err := marshalZSetValue(redisZSetValue{Entries: zsetMapToEntries(st.members)})
+		legacy, err := buildZSetLegacyElems(key, st)
 		if err != nil {
 			return nil, err
 		}
-		elems = append(elems,
-			&kv.Elem[kv.OP]{Op: kv.Put, Key: redisZSetKey(key), Value: payload},
-			redisTxnWideZSetFenceElem(key),
-		)
+		elems = append(elems, legacy...)
 	}
 	return elems, nil
+}
+
+func buildZSetLegacyElems(key []byte, st *zsetTxnState) ([]*kv.Elem[kv.OP], error) {
+	if len(st.members) == 0 {
+		return []*kv.Elem[kv.OP]{{Op: kv.Del, Key: redisZSetKey(key)}}, nil
+	}
+	payload, err := marshalZSetValue(redisZSetValue{Entries: zsetMapToEntries(st.members)})
+	if err != nil {
+		return nil, err
+	}
+	return []*kv.Elem[kv.OP]{
+		{Op: kv.Put, Key: redisZSetKey(key), Value: payload},
+		redisTxnWideZSetFenceElem(key),
+	}, nil
+}
+
+func (t *txnContext) zsetRecreateCleanupElems(key []byte, st *zsetTxnState) ([]*kv.Elem[kv.OP], error) {
+	if st.exists {
+		return nil, nil
+	}
+	elems, cleaned, err := t.server.expiredCollectionCleanupForRecreate(t.ctxOrBackground(), key, t.startTS, redisTypeNone, redisTypeZSet)
+	if cleaned {
+		t.deletedKeys[string(key)] = struct{}{}
+	}
+	return elems, err
 }
 
 func (t *txnContext) zsetInlineTTLCreateElems(key string, userKey []byte, st *zsetTxnState) ([]*kv.Elem[kv.OP], bool) {
@@ -3106,10 +3205,8 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 	if dispErr == nil {
 		return pending.results, false, nil
 	}
-	// This path owns an exact reusable write set plus PrevCommitTS, so it can
-	// safely opt in to retrying an otherwise-ambiguous forwarded conflict.
-	// Normalize before the typed conflict branch; the generic retry loop keeps
-	// raw wire write conflicts fail-closed for callers without this protection.
+	// Exact write-set reuse permits a typed, proven conflict retry. An
+	// unclassified Forward status stays unknown even with PrevCommitTS.
 	dispErr = normalizeRetryableRedisTxnErr(dispErr)
 	if errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown) {
 		return nil, false, dispErr
@@ -3287,8 +3384,8 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 		ObservedRouteVersion: routeVersion.observedRouteVersion(),
 	}
 	if _, dispErr := kv.DispatchWithReadTimestamp(prepared.ctx, r.coordinator, group); dispErr != nil {
-		// Preserve the exact attempt for a forwarded conflict only after
-		// restoring its typed form. runTransactionWithDedup can then reuse this
+		// Preserve the exact attempt only for a typed, proven conflict.
+		// runTransactionWithDedup can then reuse this
 		// write set instead of replaying the EXEC body from a new snapshot.
 		dispErr = normalizeRetryableRedisTxnErr(dispErr)
 		// Only remember the attempt when the dispatch outcome is ambiguous.
@@ -3311,7 +3408,8 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 }
 
 func isAmbiguousRedisExecDispatchErr(err error) bool {
-	return !errors.Is(err, kv.ErrTransactionOutcomeUnknown) && errors.Is(err, store.ErrWriteConflict)
+	return !isRedisIndeterminate(err) &&
+		errors.Is(err, store.ErrWriteConflict)
 }
 
 func (r *RedisServer) beginTxnReadTimestamp(ctx context.Context, label string) (kv.ReadTimestamp, error) {

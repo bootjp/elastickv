@@ -213,8 +213,10 @@
   "Builds the production server argv for one managed Jepsen node."
   [{:keys [node grpc redis dynamo s3 sqs sqs-region data-dir raft-engine
            raft-redis-map raft-dynamo-map raft-s3-map raft-sqs-map raft-groups shard-ranges
-           filesystem-mount filesystem-strict encryption migration-enabled bootstrap? bootstrap-members
-           join-as-learner join-members auto-split-args]}]
+           filesystem-mount encryption migration-enabled s3-offload bootstrap? bootstrap-members
+           join-as-learner join-members auto-split-args] :as opts}]
+  (when (contains? opts :filesystem-strict)
+    (throw (ex-info "filesystem-strict option has been removed" {})))
   (cond-> ["--address" grpc
            "--redisAddress" redis
            "--raftId" (name node)
@@ -224,12 +226,14 @@
     dynamo (conj "--dynamoAddress" dynamo
                  "--raftDynamoMap" raft-dynamo-map)
     s3 (conj "--s3Address" s3 "--raftS3Map" raft-s3-map)
+    s3-offload (conj "--adminTokenFile" "/run/jepsen-admin.token"
+                     "--s3BlobPeerTokenFile" "/run/jepsen-peer.token")
     sqs (conj "--sqsAddress" sqs "--raftSqsMap" raft-sqs-map)
     (and sqs sqs-region) (conj "--sqsRegion" sqs-region)
     filesystem-mount (conj "--filesystemMount" filesystem-mount)
     ;; start-node! checks that this mount's old server is stopped before it
     ;; launches a replacement. Recover only this node's stable owner session.
-    (and filesystem-mount filesystem-strict) (conj "--filesystemStrict" "--filesystemStrictRecover")
+    filesystem-mount (conj "--filesystemStrictRecover")
     (seq raft-groups) (conj "--raftGroups" (build-raft-groups-arg node raft-groups))
     (seq shard-ranges) (conj "--shardRanges" shard-ranges)
     (seq auto-split-args) (into auto-split-args)
@@ -291,13 +295,14 @@
           "esac"))))
 
 (defn- wait-for-mount-cmd
-  "Shell snippet that waits up to ~60s for mount-dir to become a mountpoint.
-   The server mounts the filesystem after its public listeners are up, so a
+  "Shell snippet that waits up to ~120s for mount-dir to become a mountpoint.
+   Session registration may spend 90s waiting for Raft/HLC recovery; allow
+   another 30s for mounting. Public listeners start before the mount, so a
    gRPC readiness check alone would let clients hit the bare directory."
   [mount-dir]
   (let [q (sh-quote mount-dir)]
-    (str "for i in $(seq 1 60); do if mountpoint -q " q "; then exit 0; fi; sleep 1; done; "
-         "echo \"Timed out waiting for FUSE mount at \"" q "; exit 1")))
+    (str "for i in $(seq 1 120); do if mountpoint -q " q "; then exit 0; fi; sleep 1; done; "
+         "echo \"Timed out waiting for FUSE mount at \"" q "; tail -n 80 " log-file " >&2 || true; exit 1")))
 
 (defn- prepare-filesystem-mount!
   "Ensures mount-dir exists and holds no stale mount before the server starts."
@@ -321,7 +326,7 @@
         (c/exec :bash "-c" (unmount-filesystem-cmd mount-dir))))))
 
 (defn- start-node!
-  [test node {:keys [bootstrap-node bootstrap-members grpc-port redis-port dynamo-port s3-port sqs-port sqs-region data-dir raft-groups shard-ranges raft-engine server-env migration-enabled filesystem-mount filesystem-strict encryption join-as-learner join-members auto-split-args]}]
+  [test node {:keys [bootstrap-node bootstrap-members grpc-port redis-port dynamo-port s3-port sqs-port sqs-region data-dir raft-groups shard-ranges raft-engine server-env migration-enabled filesystem-mount encryption join-as-learner join-members auto-split-args] :as opts}]
   (when (and (seq raft-groups)
              (> (count raft-groups) 1)
              (nil? shard-ranges))
@@ -342,11 +347,11 @@
         bootstrap? (= node bootstrap-node)
         args (server-args
                {:node node :grpc grpc :redis redis :dynamo dynamo :s3 s3 :sqs sqs
-                :sqs-region sqs-region :data-dir data-dir :raft-engine raft-engine
+                :sqs-region sqs-region :s3-offload (:s3-offload opts) :data-dir data-dir :raft-engine raft-engine
                 :raft-redis-map raft-redis-map :raft-dynamo-map raft-dynamo-map
                 :raft-s3-map raft-s3-map :raft-sqs-map raft-sqs-map
                 :raft-groups raft-groups :shard-ranges shard-ranges
-                :filesystem-mount mount-dir :filesystem-strict filesystem-strict :encryption encryption :migration-enabled migration-enabled
+                :filesystem-mount mount-dir :encryption encryption :migration-enabled migration-enabled
                 :bootstrap? bootstrap? :bootstrap-members bootstrap-members
                 :join-as-learner join-as-learner
                 :join-members join-members :auto-split-args auto-split-args})
@@ -387,7 +392,7 @@
       (c/exec :bash "-c"
               (str "tmp=$(mktemp /var/log/elastickv-transport-metrics.XXXXXX); "
                    "if curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:9090/metrics "
-                   "| grep -E '^elastickv_raft_(send_stream|snapshot_stream|dispatch_errors|dispatch_dropped|step_queue_full)' > \"$tmp\"; "
+                   "| grep -E '^elastickv_(raft_(send_stream|snapshot_stream|dispatch_errors|dispatch_dropped|step_queue_full)|s3_(object_duration_seconds_count|blob_offload_write_decisions_total))' > \"$tmp\"; "
                    "then { printf '# transport metrics snapshot node=" (name node) " captured_at=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"; cat \"$tmp\"; } >> " transport-metrics-file "; "
                    "else printf '# metrics unavailable node=" (name node) " captured_at=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" >> " transport-metrics-file "; fi; "
                    "rm -f \"$tmp\"")))))
@@ -399,7 +404,7 @@
     (doseq [p ports]
       (c/on node
         (c/exec :bash "-c"
-                "for i in $(seq 1 60); do if nc -z -w 1 $1 $2; then exit 0; fi; sleep 1; done; echo \\\"Timed out waiting for $1:$2\\\"; exit 1"
+                (str "for i in $(seq 1 60); do if nc -z -w 1 $1 $2; then exit 0; fi; sleep 1; done; echo \\\"Timed out waiting for $1:$2\\\"; tail -n 80 " log-file " >&2 || true; exit 1")
                 "--" (name node) (str p))))))
 
 (defn- join-node!
@@ -714,6 +719,8 @@
           :server-env {\"ELASTICKV_RAFT_SEND_STREAM\" \"true\"}}"
   ([] (->ElastickvDB {}))
   ([opts]
+   (when (contains? opts :filesystem-strict)
+     (throw (ex-info "filesystem-strict option has been removed" {})))
    (when (and (:encryption opts)
               (> (count (:raft-groups opts)) 1))
      (throw (ex-info "--encryption currently requires exactly one Raft group"

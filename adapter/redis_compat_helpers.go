@@ -65,7 +65,7 @@ func (r *RedisServer) detectWideColumnType(ctx context.Context, key []byte, read
 	if typ, err := r.detectWideColumnTypeSkipZSet(ctx, key, readTS); err != nil || typ != redisTypeNone {
 		return typ, err
 	}
-	if found, err := r.wideColumnTypeExists(ctx, key, readTS, store.ZSetMemberScanPrefix, store.ZSetMetaKey, store.ZSetMetaDeltaScanPrefix); err != nil {
+	if found, err := r.wideColumnTypeExists(ctx, key, readTS, store.ZSetMemberScanPrefix, store.ZSetMetaKey, store.ZSetMetaDeltaScanPrefix, r.resolveZSetMeta); err != nil {
 		return redisTypeNone, err
 	} else if found {
 		return redisTypeZSet, nil
@@ -79,12 +79,12 @@ func (r *RedisServer) detectWideColumnType(ctx context.Context, key []byte, read
 // scans came back empty) use this to avoid re-issuing the three
 // ZSet-side probes detectWideColumnType would otherwise repeat.
 func (r *RedisServer) detectWideColumnTypeSkipZSet(ctx context.Context, key []byte, readTS uint64) (redisValueType, error) {
-	if found, err := r.wideColumnTypeExists(ctx, key, readTS, store.HashFieldScanPrefix, store.HashMetaKey, store.HashMetaDeltaScanPrefix); err != nil {
+	if found, err := r.wideColumnTypeExists(ctx, key, readTS, store.HashFieldScanPrefix, store.HashMetaKey, store.HashMetaDeltaScanPrefix, r.resolveHashMeta); err != nil {
 		return redisTypeNone, err
 	} else if found {
 		return redisTypeHash, nil
 	}
-	if found, err := r.wideColumnTypeExists(ctx, key, readTS, store.SetMemberScanPrefix, store.SetMetaKey, store.SetMetaDeltaScanPrefix); err != nil {
+	if found, err := r.wideColumnTypeExists(ctx, key, readTS, store.SetMemberScanPrefix, store.SetMetaKey, store.SetMetaDeltaScanPrefix, r.resolveSetMeta); err != nil {
 		return redisTypeNone, err
 	} else if found {
 		return redisTypeSet, nil
@@ -92,8 +92,8 @@ func (r *RedisServer) detectWideColumnTypeSkipZSet(ctx context.Context, key []by
 	return redisTypeNone, nil
 }
 
-// wideColumnTypeExists checks whether a wide-column collection of the given type exists,
-// trying: member/field prefix → metadata key → delta key prefix (in order).
+// wideColumnTypeExists checks members first. If only metadata or deltas remain,
+// the aggregated length decides whether the collection still exists.
 func (r *RedisServer) wideColumnTypeExists(
 	ctx context.Context,
 	key []byte,
@@ -101,16 +101,26 @@ func (r *RedisServer) wideColumnTypeExists(
 	memberPrefix func([]byte) []byte,
 	metaKeyFn func([]byte) []byte,
 	deltaPrefix func([]byte) []byte,
+	resolveLen func(context.Context, []byte, uint64) (int64, bool, error),
 ) (bool, error) {
 	if found, err := r.prefixExistsAt(ctx, memberPrefix(key), readTS); err != nil || found {
 		return found, err
 	}
-	if exists, err := requestExistsAt(ctx, r.store, metaKeyFn(key), readTS); err != nil {
+	metaExists, err := requestExistsAt(ctx, r.store, metaKeyFn(key), readTS)
+	if err != nil {
 		return false, errors.WithStack(err)
-	} else if exists {
-		return true, nil
 	}
-	return r.prefixExistsAt(ctx, deltaPrefix(key), readTS)
+	if !metaExists {
+		deltaExists, err := r.prefixExistsAt(ctx, deltaPrefix(key), readTS)
+		if err != nil || !deltaExists {
+			return false, err
+		}
+	}
+	length, _, err := resolveLen(ctx, key, readTS)
+	if err != nil {
+		return false, err
+	}
+	return length > 0, nil
 }
 
 // prefixExistsAt reports whether any key under prefix exists at readTS.
@@ -170,7 +180,7 @@ func (r *RedisServer) rawZSetPhysTypeAt(ctx context.Context, key []byte, readTS 
 	if memberFound {
 		return redisTypeZSet, true, nil
 	}
-	// No member rows — check meta/delta for a memberless wide-column ZSet.
+	// No member rows: only positive aggregate length denotes a ZSet.
 	zsetOnly, err := r.zsetMetaOrDeltaExistsAt(ctx, key, readTS)
 	if err != nil {
 		return redisTypeNone, false, err
@@ -185,9 +195,7 @@ func (r *RedisServer) rawZSetPhysTypeAt(ctx context.Context, key []byte, readTS 
 }
 
 // rawKeyTypeAtSkipZSet is rawKeyTypeAt minus the ZSet wide-column
-// probes. Used by rawZSetPhysTypeAt when the caller has already
-// confirmed no ZSet member / meta / delta rows exist, so the three
-// ZSet probes inside detectWideColumnType would be pure redundant I/O.
+// probes. Used when the caller has already ruled out a live ZSet.
 func (r *RedisServer) rawKeyTypeAtSkipZSet(ctx context.Context, key []byte, readTS uint64) (redisValueType, error) {
 	if typ, found, err := r.probeStringTypes(ctx, key, readTS); err != nil || found {
 		return typ, err
@@ -201,14 +209,20 @@ func (r *RedisServer) rawKeyTypeAtSkipZSet(ctx context.Context, key []byte, read
 	return r.probeLegacyCollectionTypes(ctx, key, readTS)
 }
 
-// zsetMetaOrDeltaExistsAt reports whether a ZSet meta key or delta prefix exists.
+// zsetMetaOrDeltaExistsAt reports whether ZSet metadata describes live members.
 func (r *RedisServer) zsetMetaOrDeltaExistsAt(ctx context.Context, key []byte, readTS uint64) (bool, error) {
-	if exists, err := requestExistsAt(ctx, r.store, store.ZSetMetaKey(key), readTS); err != nil {
+	metaExists, err := requestExistsAt(ctx, r.store, store.ZSetMetaKey(key), readTS)
+	if err != nil {
 		return false, errors.WithStack(err)
-	} else if exists {
-		return true, nil
 	}
-	return r.prefixExistsAt(ctx, store.ZSetMetaDeltaScanPrefix(key), readTS)
+	if !metaExists {
+		deltaExists, err := r.prefixExistsAt(ctx, store.ZSetMetaDeltaScanPrefix(key), readTS)
+		if err != nil || !deltaExists {
+			return false, err
+		}
+	}
+	length, _, err := r.resolveZSetMeta(ctx, key, readTS)
+	return length > 0, err
 }
 
 // rawKeyTypeAt classifies the Redis encoding under which key is
@@ -470,11 +484,11 @@ func (r *RedisServer) probeExpectedType(ctx context.Context, key []byte, readTS 
 		_, found, err := r.probeListType(ctx, key, readTS)
 		return found, err
 	case redisTypeHash:
-		return r.wideColumnTypeExists(ctx, key, readTS, store.HashFieldScanPrefix, store.HashMetaKey, store.HashMetaDeltaScanPrefix)
+		return r.wideColumnTypeExists(ctx, key, readTS, store.HashFieldScanPrefix, store.HashMetaKey, store.HashMetaDeltaScanPrefix, r.resolveHashMeta)
 	case redisTypeSet:
-		return r.wideColumnTypeExists(ctx, key, readTS, store.SetMemberScanPrefix, store.SetMetaKey, store.SetMetaDeltaScanPrefix)
+		return r.wideColumnTypeExists(ctx, key, readTS, store.SetMemberScanPrefix, store.SetMetaKey, store.SetMetaDeltaScanPrefix, r.resolveSetMeta)
 	case redisTypeZSet:
-		return r.wideColumnTypeExists(ctx, key, readTS, store.ZSetMemberScanPrefix, store.ZSetMetaKey, store.ZSetMetaDeltaScanPrefix)
+		return r.wideColumnTypeExists(ctx, key, readTS, store.ZSetMemberScanPrefix, store.ZSetMetaKey, store.ZSetMetaDeltaScanPrefix, r.resolveZSetMeta)
 	case redisTypeStream:
 		return r.probeStreamExists(ctx, key, readTS)
 	case redisTypeNone:
@@ -652,7 +666,7 @@ func (r *RedisServer) decodeHLLSetValueAt(ctx context.Context, key []byte, readT
 			return redisSetValue{}, err
 		}
 	}
-	if ttl != nil && !ttl.After(time.Now()) {
+	if ttl != nil && !ttl.After(redisExpiryInstant(ctx)) {
 		return redisSetValue{}, nil
 	}
 	return val, nil
@@ -861,7 +875,7 @@ func (r *RedisServer) dispatchReadTimestampElemsWithReadKeys(ctx context.Context
 // Expiration is checked locally from the TTL we just decoded.
 func (r *RedisServer) readRedisStringAt(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, *time.Time, error) {
 	ctx := r.redisContext(requestContexts...)
-	return r.readRedisStringWith(key, readTS, func(key []byte, ts uint64) ([]byte, error) {
+	return r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
 		return r.doGetAtContext(ctx, key, ts, true)
 	})
 }
@@ -871,15 +885,15 @@ func (r *RedisServer) readRedisStringAt(key []byte, readTS uint64, requestContex
 // once before invoking this (e.g. at Lua script startTS acquisition time).
 func (r *RedisServer) readRedisStringAtSnapshot(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, *time.Time, error) {
 	ctx := r.redisContext(requestContexts...)
-	return r.readRedisStringWith(key, readTS, func(key []byte, ts uint64) ([]byte, error) {
+	return r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
 		return r.snapshotGetAt(key, ts, ctx)
 	})
 }
 
-func (r *RedisServer) readRedisStringWith(key []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
+func (r *RedisServer) readRedisStringWith(ctx context.Context, key []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
 	raw, err := get(redisStrKey(key), readTS)
 	if err == nil {
-		return r.decodePrefixedStringWith(key, raw, readTS, get)
+		return r.decodePrefixedStringWith(ctx, key, raw, readTS, get)
 	}
 	if !errors.Is(err, store.ErrKeyNotFound) {
 		return nil, nil, err
@@ -887,13 +901,13 @@ func (r *RedisServer) readRedisStringWith(key []byte, readTS uint64, get rawGetF
 	if !redisLegacyBareReadFenceAllowed(key) {
 		return nil, nil, errors.WithStack(store.ErrKeyNotFound)
 	}
-	return r.readBareLegacyStringWith(key, readTS, get)
+	return r.readBareLegacyStringWith(ctx, key, readTS, get)
 }
 
 // decodePrefixedString handles the !redis|str|<key> payload: new-format values
 // carry their TTL inline, while legacy-format payloads that still sit under
 // the prefixed key during rolling upgrade must consult the secondary index.
-func (r *RedisServer) decodePrefixedStringWith(key, raw []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
+func (r *RedisServer) decodePrefixedStringWith(ctx context.Context, key, raw []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
 	userValue, ttl, err := decodeRedisStr(raw)
 	if err != nil {
 		return nil, nil, err
@@ -905,7 +919,7 @@ func (r *RedisServer) decodePrefixedStringWith(key, raw []byte, readTS uint64, g
 		}
 		ttl = legacyTTL
 	}
-	if ttl != nil && !ttl.After(time.Now()) {
+	if ttl != nil && !ttl.After(redisExpiryInstant(ctx)) {
 		return nil, nil, errors.WithStack(store.ErrKeyNotFound)
 	}
 	return userValue, ttl, nil
@@ -913,12 +927,12 @@ func (r *RedisServer) decodePrefixedStringWith(key, raw []byte, readTS uint64, g
 
 // readBareLegacyStringWith handles pre-migration data still under the bare user
 // key: TTL in the secondary index, value at the bare key itself.
-func (r *RedisServer) readBareLegacyStringWith(key []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
+func (r *RedisServer) readBareLegacyStringWith(ctx context.Context, key []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
 	legacyTTL, err := r.readLegacyTTLWith(key, readTS, get)
 	if err != nil {
 		return nil, nil, err
 	}
-	if legacyTTL != nil && !legacyTTL.After(time.Now()) {
+	if legacyTTL != nil && !legacyTTL.After(redisExpiryInstant(ctx)) {
 		return nil, nil, errors.WithStack(store.ErrKeyNotFound)
 	}
 	legacy, err := get(key, readTS)

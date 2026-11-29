@@ -2,6 +2,7 @@
   (:require [clojure.test :refer :all]
             [cognitect.aws.client.api :as aws]
             [elastickv.cli :as cli]
+            [elastickv.filesystem-workload :as filesystem]
             [elastickv.hosted-fault-workload :as hosted]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -236,12 +237,40 @@
       (is (= "n1=n1:51515,n2=n2:51515,n3=n3:51515"
              (get-in test [:db :opts :bootstrap-members]))))))
 
-(deftest managed-filesystem-recovery-requires-journaled-mutations
+(deftest managed-filesystem-has-no-mode-option
   (doseq [adapter [:filesystem-overwrite :filesystem-rename]
           fault [:partition :kill :pause]]
     (let [test (hosted/hosted-fault-test (assoc opts :adapter adapter :faults [fault]))]
-      (is (true? (get-in test [:db :opts :filesystem-strict])))
-      (is (true? (:filesystem-strict test)))))
+      (is (= "/mnt/elastickv" (get-in test [:db :opts :filesystem-mount])))
+      (is (not (contains? (get-in test [:db :opts]) :filesystem-strict)))
+      (is (not (contains? test :filesystem-strict)))))
   (doseq [adapter [:redis :dynamodb :s3 :grpc-raw :grpc-transactional :sqs-standard :sqs-htfifo]]
-    (is (nil? (get-in (hosted/hosted-fault-test (assoc opts :adapter adapter))
-                     [:db :opts :filesystem-strict])))))
+    (is (not (contains? (get-in (hosted/hosted-fault-test (assoc opts :adapter adapter)) [:db :opts])
+                        :filesystem-strict)))))
+
+(deftest hosted-filesystem-rejects-the-removed-mode-option
+  (doseq [value [true false]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"filesystem-strict option has been removed"
+                         (hosted/hosted-fault-test (assoc opts :adapter :filesystem-overwrite :filesystem-strict value))))))
+
+
+(deftest filesystem-setup-with-unconfirmed-exit-is-not-retried-by-hosted-client
+  (doseq [failure [(java.io.IOException. "SSH response lost")
+                   (java.io.InterruptedIOException. "SSH interrupted")
+                   (ex-info "remote command outcome unknown" {:type "OperationOutcomeUnknown"})]]
+    (let [calls (atom 0)
+          base (:client (filesystem/filesystem-register-workload
+                          {:key-count 2 :max-retries 3 :node->mount-dir {"n1" "/mount"}}))
+          delegate (client/open! base {} "n1")]
+      (with-redefs-fn
+        {#'filesystem/remote-exec!
+         (fn [& _]
+           (if (= 1 (swap! calls inc)) (throw failure) ""))}
+        (fn []
+          (let [result (try (hosted/setup-client! delegate {})
+                            (catch Exception e e))]
+            (is (instance? clojure.lang.ExceptionInfo result))
+            (is (= :elastickv.filesystem-workload/seed-outcome-unknown (:type (ex-data result))))
+            (is (identical? failure (ex-cause result))))
+          (is (= 1 @calls))
+          (is (false? @(:setup-state base))))))))
