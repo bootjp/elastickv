@@ -3526,7 +3526,13 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 			}
 		}
 		request := &pb.Request{
+			IsTxn:                       false,
+			Phase:                       pb.Phase_NONE,
+			Ts:                          ts,
+			Mutations:                   muts,
 			TimestampBindingOperationId: append([]byte(nil), reqs.OperationID...),
+			ObservedRouteVersion:        reqs.ObservedRouteVersion,
+			WriteFenceBypassKeys:        bypassKeysByGroup[gid],
 		}
 		if err := c.pinRawMigrationVersion(ctx, gid, request, observed); err != nil {
 			return nil, nil, err
