@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,7 +19,7 @@ import (
 type luaScriptContext struct {
 	server        *RedisServer
 	startTS       uint64
-	readTimestamp kv.ReadTimestamp
+	readTimestamp kv.TimedReadSnapshot
 	readPin       *kv.ActiveTimestampToken
 
 	// ctx is the request-scoped context captured at newLuaScriptContext
@@ -280,15 +281,7 @@ func newLuaScriptContext(ctx context.Context, server *RedisServer) (*luaScriptCo
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	// LeaseRead confirms leadership at most once per LeaseDuration window;
-	// inside the window it returns immediately without a Raft round-trip.
-	// All subsequent reads within the script use snapshotGetAt at startTS,
-	// so leadership is verified at most once per script and amortised across
-	// scripts via the lease.
-	if _, err := kv.LeaseReadThrough(server.coordinator, ctx); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	readTimestamp, err := server.beginTxnReadTimestamp(ctx, "redis lua: begin read timestamp")
+	readTimestamp, err := kv.BeginTimedReadTimestamp(ctx, server.coordinator, server.store, "redis lua: begin read timestamp")
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -298,7 +291,7 @@ func newLuaScriptContext(ctx context.Context, server *RedisServer) (*luaScriptCo
 		startTS:           startTS,
 		readTimestamp:     readTimestamp,
 		readPin:           server.pinReadTS(startTS),
-		ctx:               ctx,
+		ctx:               context.WithValue(ctx, redisExpiryInstantKey{}, readTimestamp.Instant),
 		touched:           map[string]struct{}{},
 		readKeys:          map[string][]byte{},
 		deleted:           map[string]bool{},
@@ -518,6 +511,17 @@ func (c *luaScriptContext) ttlState(key []byte) *luaTTLState {
 
 func (c *luaScriptContext) loadTTL(key []byte) (*time.Time, error) {
 	st := c.ttlState(key)
+	if _, touched := c.touched[string(key)]; touched && !st.dirty {
+		rawStartType, err := c.rawStartTypeForCommitPlan(c.scriptCtx(), key)
+		if err != nil {
+			return nil, err
+		}
+		if rawStartType == redisTypeNone {
+			st.loaded = true
+			st.value = nil
+			return nil, nil
+		}
+	}
 	if st.loaded {
 		return st.value, nil
 	}
@@ -724,7 +728,7 @@ func (c *luaScriptContext) ensureKeyNotExpired(key []byte) error {
 	if err != nil {
 		return err
 	}
-	if ttl != nil && !ttl.After(time.Now()) {
+	if ttl != nil && !ttl.After(redisExpiryInstant(c.scriptCtx())) {
 		return errors.WithStack(store.ErrKeyNotFound)
 	}
 	return nil
@@ -1078,7 +1082,7 @@ func (c *luaScriptContext) loadZSetState(key []byte) (*luaZSetState, error) {
 	}
 	// No !zs|mem| rows: either wide-column with all members deleted (meta/delta
 	// only) or legacy blob. Probe the legacy blob key to distinguish.
-	blobExists, err := c.server.store.ExistsAt(c.scriptCtx(),
+	blobExists, err := requestExistsAt(c.scriptCtx(), c.server.store,
 		redisZSetKey(key), c.startTS)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -1184,7 +1188,7 @@ func (c *luaScriptContext) memberScoreFromPebble(st *luaZSetState, key []byte, m
 		score, ok := st.members[member]
 		return score, ok, nil
 	}
-	raw, err := c.server.store.GetAt(c.scriptCtx(),
+	raw, err := requestGetAt(c.scriptCtx(), c.server.store,
 		store.ZSetMemberKey(key, []byte(member)), c.startTS)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		st.storageScores[member] = nil
@@ -1536,7 +1540,7 @@ func (c *luaScriptContext) cmdSet(args []string) (luaReply, error) {
 		return luaReply{}, err
 	}
 
-	options, err := parseLuaSetOptions(args[2:])
+	options, err := parseLuaSetOptions(args[2:], redisExpiryInstant(c.scriptCtx()))
 	if err != nil {
 		return luaReply{}, err
 	}
@@ -1563,11 +1567,11 @@ func (c *luaScriptContext) cmdSet(args []string) (luaReply, error) {
 func (c *luaScriptContext) cmdSetEx(args []string) (luaReply, error) {
 	key := []byte(args[0])
 	seconds, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil || seconds <= 0 {
+	if err != nil || !validRedisTTL(seconds, time.Second) {
 		return luaReply{}, errors.New("ERR invalid expire time in 'setex' command")
 	}
 	value := []byte(args[2])
-	ttl := time.Now().Add(time.Duration(seconds) * time.Second)
+	ttl := redisExpiryInstant(c.scriptCtx()).Add(time.Duration(seconds) * time.Second)
 
 	c.deleteLogical(key)
 	c.markStringValue(key, value)
@@ -1621,6 +1625,9 @@ func (c *luaScriptContext) loadLuaSetContext(key []byte) (redisValueType, *time.
 	if err != nil {
 		return redisTypeNone, nil, err
 	}
+	if typ == redisTypeNone {
+		return redisTypeNone, nil, nil
+	}
 
 	prevTTL, err := c.loadTTL(key)
 	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
@@ -1651,7 +1658,7 @@ func (c *luaScriptContext) applyLuaSetTTL(key []byte, prevTTL *time.Time, option
 	}
 }
 
-func parseLuaSetOptions(args []string) (luaSetOptions, error) {
+func parseLuaSetOptions(args []string, now time.Time) (luaSetOptions, error) {
 	options := luaSetOptions{}
 	for i := 0; i < len(args); i++ {
 		switch strings.ToUpper(args[i]) {
@@ -1662,7 +1669,7 @@ func parseLuaSetOptions(args []string) (luaSetOptions, error) {
 		case "KEEPTTL":
 			options.keepTTL = true
 		case "PX", "EX":
-			expiresAt, err := parseLuaSetExpiry(args[i], args, i)
+			expiresAt, err := parseLuaSetExpiry(args[i], args, i, now)
 			if err != nil {
 				return luaSetOptions{}, err
 			}
@@ -1675,7 +1682,7 @@ func parseLuaSetOptions(args []string) (luaSetOptions, error) {
 	return options, nil
 }
 
-func parseLuaSetExpiry(unit string, args []string, index int) (*time.Time, error) {
+func parseLuaSetExpiry(unit string, args []string, index int, now time.Time) (*time.Time, error) {
 	if index+1 >= len(args) {
 		return nil, errors.New("ERR syntax error")
 	}
@@ -1690,7 +1697,10 @@ func parseLuaSetExpiry(unit string, args []string, index int) (*time.Time, error
 		durationUnit = time.Second
 	}
 
-	expiresAt := time.Now().Add(time.Duration(durationValue) * durationUnit)
+	if !validRedisTTL(durationValue, durationUnit) {
+		return nil, errors.New("ERR invalid expire time in 'set' command")
+	}
+	expiresAt := now.Add(time.Duration(durationValue) * durationUnit)
 	return &expiresAt, nil
 }
 
@@ -1726,11 +1736,18 @@ func (c *luaScriptContext) cmdPTTL(args []string) (luaReply, error) {
 	if err != nil {
 		return luaReply{}, err
 	}
-	return luaIntReply(ttlMilliseconds(ttl)), nil
+	return luaIntReply(ttlMilliseconds(ttl, redisExpiryInstant(c.scriptCtx()))), nil
 }
 
 func (c *luaScriptContext) cmdPExpire(args []string) (luaReply, error) {
 	key := []byte(args[0])
+	ms, err := strconv.ParseInt(args[1], 10, 64)
+	if err != nil {
+		return luaReply{}, errors.WithStack(err)
+	}
+	if ms > 0 && !validRedisTTL(ms, time.Millisecond) {
+		return luaReply{}, errors.New("ERR invalid expire time in command")
+	}
 	typ, err := c.logicalType(key)
 	if err != nil {
 		return luaReply{}, err
@@ -1740,15 +1757,11 @@ func (c *luaScriptContext) cmdPExpire(args []string) (luaReply, error) {
 		c.trackTypeProbeReadKeys(key, typ)
 		return luaIntReply(0), nil
 	}
-	ms, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
-		return luaReply{}, errors.WithStack(err)
-	}
 	if ms <= 0 {
 		c.deleteLogical(key)
 		return luaIntReply(1), nil
 	}
-	expireAt := time.Now().Add(time.Duration(ms) * time.Millisecond)
+	expireAt := redisExpiryInstant(c.scriptCtx()).Add(time.Duration(ms) * time.Millisecond)
 	c.markTouched(key)
 	c.setTTLValue(key, &expireAt)
 	return luaIntReply(1), nil
@@ -2689,11 +2702,11 @@ func (c *luaScriptContext) scanExactListPage(startKey, endKey, routeStart, route
 		err error
 	)
 	if scanner, ok := c.server.store.(luaRoutePinnedScanStore); ok {
-		kvs, err = scanner.ScanAtWithReadFence(c.ctx, startKey, endKey, 1, c.startTS, !left, 0, 0, routeStart, routeEnd)
+		kvs, err = requestScanAtWithReadFence(c.ctx, scanner, startKey, endKey, 1, c.startTS, !left, 0, 0, routeStart, routeEnd)
 	} else if left {
-		kvs, err = c.server.store.ScanAt(c.ctx, startKey, endKey, 1, c.startTS)
+		kvs, err = requestScanAt(c.ctx, c.server.store, startKey, endKey, 1, c.startTS)
 	} else {
-		kvs, err = c.server.store.ReverseScanAt(c.ctx, startKey, endKey, 1, c.startTS)
+		kvs, err = requestReverseScanAt(c.ctx, c.server.store, startKey, endKey, 1, c.startTS)
 	}
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -2723,19 +2736,19 @@ func luaListBoundaryItemFromKVs(key []byte, meta store.ListMeta, kvs []*store.KV
 
 func (c *luaScriptContext) scanAtPhysicalLimit(startKey, endKey []byte, scanLimit int) ([]*store.KVPair, bool, error) {
 	if scanner, ok := c.server.store.(luaPhysicalLimitedScanStore); ok {
-		kvs, limitReached, err := scanner.ScanAtPhysicalLimit(c.ctx, startKey, endKey, scanLimit, scanLimit, c.startTS)
+		kvs, limitReached, err := requestScanPhysicalAt(c.ctx, scanner, startKey, endKey, scanLimit, scanLimit, c.startTS, false)
 		return kvs, limitReached, errors.WithStack(err)
 	}
-	kvs, err := c.server.store.ScanAt(c.ctx, startKey, endKey, scanLimit, c.startTS)
+	kvs, err := requestScanAt(c.ctx, c.server.store, startKey, endKey, scanLimit, c.startTS)
 	return kvs, false, errors.WithStack(err)
 }
 
 func (c *luaScriptContext) reverseScanAtPhysicalLimit(startKey, endKey []byte, scanLimit int) ([]*store.KVPair, bool, error) {
 	if scanner, ok := c.server.store.(luaPhysicalLimitedScanStore); ok {
-		kvs, limitReached, err := scanner.ReverseScanAtPhysicalLimit(c.ctx, startKey, endKey, scanLimit, scanLimit, c.startTS)
+		kvs, limitReached, err := requestScanPhysicalAt(c.ctx, scanner, startKey, endKey, scanLimit, scanLimit, c.startTS, true)
 		return kvs, limitReached, errors.WithStack(err)
 	}
-	kvs, err := c.server.store.ReverseScanAt(c.ctx, startKey, endKey, scanLimit, c.startTS)
+	kvs, err := requestReverseScanAt(c.ctx, c.server.store, startKey, endKey, scanLimit, c.startTS)
 	return kvs, false, errors.WithStack(err)
 }
 
@@ -3914,11 +3927,7 @@ type luaKeyPlan struct {
 }
 
 func (c *luaScriptContext) commit() error {
-	keys := make([]string, 0, len(c.touched))
-	for key := range c.touched {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(c.touched))
 
 	ctx, cancel := context.WithTimeout(c.scriptCtx(), redisLuaDispatchTimeout)
 	defer cancel()
@@ -3926,7 +3935,7 @@ func (c *luaScriptContext) commit() error {
 	// Pre-allocate a commitTS so Delta key bytes can embed it before dispatch.
 	commitTS, err := c.server.nextCommitTSAfter(ctx, luaCommitFloor(c.startTS), "luaScriptContext.commit: allocate commitTS")
 	if err != nil {
-		return errors.WithStack(err)
+		return c.luaExecutionError(err)
 	}
 
 	elems := make([]*kv.Elem[kv.OP], 0, len(keys)*redisPairWidth)
@@ -3934,7 +3943,7 @@ func (c *luaScriptContext) commit() error {
 	for _, key := range keys {
 		plan, err := c.commitPlanForKey(ctx, key, commitTS)
 		if err != nil {
-			return err
+			return c.luaExecutionError(err)
 		}
 		elems = append(elems, plan.elems...)
 		readKeys = appendUniqueLuaReadKeys(readKeys, readKeySet, plan.readKeys...)
@@ -3944,18 +3953,21 @@ func (c *luaScriptContext) commit() error {
 			updateExistingMeta := plan.preserveExisting && !plan.inlineMetaRewritten
 			ttlElems, err := c.nonStringTTLElems(ctx, key, plan.finalType, updateExistingMeta)
 			if err != nil {
-				return err
+				return c.luaExecutionError(err)
 			}
 			elems = append(elems, ttlElems...)
 		}
+	}
+
+	if err := c.readTimestamp.Validate(ctx); err != nil {
+		return errors.WithStack(err)
 	}
 
 	if len(elems) == 0 {
 		return nil
 	}
 
-	dispatchCtx := c.readTimestamp.WithDispatchVoucher(ctx)
-	if _, err := kv.DispatchWithReadTimestamp(dispatchCtx, c.server.coordinator, &kv.OperationGroup[kv.OP]{
+	if _, err := c.readTimestamp.Dispatch(ctx, c.server.coordinator, &kv.OperationGroup[kv.OP]{
 		IsTxn:    true,
 		StartTS:  luaCommitFloor(c.startTS),
 		CommitTS: commitTS,
@@ -4035,21 +4047,22 @@ func (c *luaScriptContext) nonStringTTLElems(ctx context.Context, key string, ty
 
 // commitPlanForKey builds the data Raft elements for a single key.
 func (c *luaScriptContext) commitPlanForKey(ctx context.Context, key string, commitTS uint64) (luaKeyPlan, error) {
-	finalType, err := c.finalType(ctx, []byte(key))
+	keyBytes := []byte(key)
+	finalType, err := c.finalType(ctx, keyBytes)
 	if err != nil {
 		return luaKeyPlan{}, err
 	}
+	rawStartType, err := c.rawStartTypeForCommitPlan(ctx, keyBytes)
+	if err != nil {
+		return luaKeyPlan{}, err
+	}
+	c.resetInheritedTTLForAbsentStart(keyBytes, rawStartType)
 
 	valuePlan, err := c.valueCommitPlan(ctx, key, finalType, commitTS)
 	if err != nil {
 		return luaKeyPlan{}, err
 	}
 
-	keyBytes := []byte(key)
-	rawStartType, err := c.rawStartTypeForCommitPlan(ctx, keyBytes)
-	if err != nil {
-		return luaKeyPlan{}, err
-	}
 	startType, err := c.server.applyTTLFilter(ctx, keyBytes, c.startTS, rawStartType)
 	if err != nil {
 		return luaKeyPlan{}, err
@@ -4057,15 +4070,10 @@ func (c *luaScriptContext) commitPlanForKey(ctx context.Context, key string, com
 	var deleteElems []*kv.Elem[kv.OP]
 	readKeys := luaWideFenceReadKeysForPlan(keyBytes, finalType, startType, valuePlan.preserveExisting)
 	if !valuePlan.preserveExisting {
-		if c.everDeleted[key] && rawStartType != redisTypeNone {
-			deleteElems, _, err = c.server.deleteLogicalKeyElems(ctx, keyBytes, c.startTS)
-		} else {
-			deleteElems, _, err = c.server.deleteLogicalKeyElemsForType(ctx, keyBytes, c.startTS, rawStartType)
-		}
+		deleteElems, err = c.deleteElemsForCommitPlan(ctx, keyBytes, rawStartType)
 		if err != nil {
 			return luaKeyPlan{}, err
 		}
-		deleteElems = append(deleteElems, redisTxnWideCollectionFenceElems(keyBytes)...)
 	}
 
 	createFences := luaStreamCreateFenceElems(keyBytes, finalType, startType, valuePlan)
@@ -4080,6 +4088,32 @@ func (c *luaScriptContext) commitPlanForKey(ctx context.Context, key string, com
 		preserveExisting:    valuePlan.preserveExisting,
 		inlineMetaRewritten: valuePlan.inlineMetaRewritten,
 	}, nil
+}
+
+func (c *luaScriptContext) resetInheritedTTLForAbsentStart(key []byte, rawStartType redisValueType) {
+	if rawStartType != redisTypeNone {
+		return
+	}
+	if ttl := c.ttls[string(key)]; ttl == nil || !ttl.dirty {
+		c.clearTTL(key)
+	}
+}
+
+func (c *luaScriptContext) deleteElemsForCommitPlan(ctx context.Context, key []byte, rawStartType redisValueType) ([]*kv.Elem[kv.OP], error) {
+	var elems []*kv.Elem[kv.OP]
+	var err error
+	switch {
+	case rawStartType == redisTypeNone:
+		elems, _, err = c.server.emptyWideCollectionCleanupForRecreate(ctx, key, c.startTS)
+	case c.everDeleted[string(key)]:
+		elems, _, err = c.server.deleteLogicalKeyElems(ctx, key, c.startTS)
+	default:
+		elems, _, err = c.server.deleteLogicalKeyElemsForType(ctx, key, c.startTS, rawStartType)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return append(elems, redisTxnWideCollectionFenceElems(key)...), nil
 }
 
 func (c *luaScriptContext) rawStartTypeForCommitPlan(ctx context.Context, key []byte) (redisValueType, error) {
@@ -4474,18 +4508,11 @@ func (c *luaScriptContext) zsetCommitPlan(ctx context.Context, key string, commi
 	if st == nil || !st.dirty {
 		return luaCommitPlan{preserveExisting: true}, nil
 	}
-	rewriteForTTL, err := c.dirtyPositiveTTLOnLogicallyAbsentStart(ctx, key)
+	rewrite, err := c.zsetRequiresFullCommit(ctx, key, st)
 	if err != nil {
 		return luaCommitPlan{}, err
 	}
-	// physicallyExistsAtStart is true when the key had physical ZSet data in
-	// storage at script start but was TTL-expired (logically absent). Force a
-	// full commit so deleteLogicalKeyElems removes stale wide-column rows
-	// (members, score-index, meta, TTL) that were left by the expired ZSet.
-	if st.physicallyExistsAtStart || c.everDeleted[key] || st.membersLoaded {
-		return c.zsetFullCommitWithMerge(ctx, key, st)
-	}
-	if rewriteForTTL {
+	if rewrite {
 		return c.zsetFullCommitWithMerge(ctx, key, st)
 	}
 	if st.legacyBlobBase {
@@ -4499,6 +4526,26 @@ func (c *luaScriptContext) zsetCommitPlan(ctx context.Context, key string, commi
 	// Delta path: write only changed members + score index + metadata delta.
 	elems, err := c.zsetDeltaCommitElems(ctx, key, st, commitTS)
 	return luaCommitPlan{preserveExisting: true, inlineMetaRewritten: luaZSetMetaRewritten(elems, []byte(key)), elems: elems}, err
+}
+
+func (c *luaScriptContext) zsetRequiresFullCommit(ctx context.Context, key string, st *luaZSetState) (bool, error) {
+	if st.physicallyExistsAtStart || c.everDeleted[key] || st.membersLoaded {
+		return true, nil
+	}
+	rewriteForTTL, err := c.dirtyPositiveTTLOnLogicallyAbsentStart(ctx, key)
+	if err != nil || rewriteForTTL {
+		return rewriteForTTL, err
+	}
+	return c.zsetRecreateHasStaleWideColumns(ctx, key)
+}
+
+func (c *luaScriptContext) zsetRecreateHasStaleWideColumns(ctx context.Context, key string) (bool, error) {
+	rawStartType, err := c.rawStartTypeForCommitPlan(ctx, []byte(key))
+	if err != nil || rawStartType != redisTypeNone {
+		return false, err
+	}
+	_, stale, err := c.server.emptyWideCollectionCleanupForRecreate(ctx, []byte(key), c.startTS)
+	return stale, err
 }
 
 func (c *luaScriptContext) dirtyPositiveTTLOnLogicallyAbsentStart(ctx context.Context, key string) (bool, error) {
@@ -4853,7 +4900,7 @@ func (c *luaScriptContext) finalTTL(ctx context.Context, key []byte) (*time.Time
 	}
 	// Treat an already-expired TTL as absent so a recreated key does not
 	// inherit the old expired timestamp (which would leave a stale TTL key).
-	if ttl != nil && !ttl.After(time.Now()) {
+	if ttl != nil && !ttl.After(redisExpiryInstant(c.scriptCtx())) {
 		return nil, nil
 	}
 	return ttl, nil

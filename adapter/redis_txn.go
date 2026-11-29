@@ -510,20 +510,17 @@ func (r *RedisServer) leaseRedisReadFenceTargets(ctx context.Context, targets []
 // timestamp through the coordinator, pins it, and leases again -- the second
 // lease is what catches a leadership change between the fence and the pin.
 //
-// The timestamp comes from BeginReadTimestampThrough rather than selectTS
-// alone: under the dedicated TSO the coordinator is the only thing allowed to
-// hand out a read timestamp, and selectTS is the caller's preference, not the
-// decision.
+// Timestamp selection is owned by beginTargetReadSnapshot. Callers cannot
+// supply an old watermark, including through a deferred callback.
 func (r *RedisServer) redisReadFencedTimestampForTargets(
 	ctx context.Context,
 	targets []kv.ReadFenceTarget,
-	selectTS func() uint64,
 	label string,
 ) (kv.ReadTimestamp, *kv.ActiveTimestampToken, error) {
 	if err := r.leaseRedisReadFenceTargets(ctx, targets); err != nil {
 		return kv.ReadTimestamp{}, nil, err
 	}
-	readTimestamp, err := kv.BeginReadTimestampThrough(ctx, r.coordinator, redisFencedSelectTS(selectTS), label)
+	readTimestamp, err := r.beginTargetReadSnapshot(ctx, targets, label)
 	if err != nil {
 		return kv.ReadTimestamp{}, nil, errors.WithStack(err)
 	}
@@ -533,25 +530,6 @@ func (r *RedisServer) redisReadFencedTimestampForTargets(
 		return kv.ReadTimestamp{}, nil, err
 	}
 	return readTimestamp, readPin, nil
-}
-
-// redisFencedSelectTS normalizes the empty-store watermark before it reaches
-// the Phase-D boundary. snapshotTS answers ^uint64(0) for a store with no
-// committed record -- "the latest of everything" for a direct MVCC read -- but
-// BeginReadTimestampThrough rejects both 0 and ^uint64(0) as invalid read
-// timestamps once Phase D is required, so reading a nonexistent key on a fresh
-// cluster would return an error instead of an empty result, and Phase D could
-// never activate from that path. 1 is the floor txnStartTS already uses for
-// the same case: below every real commit, so the read still sees nothing.
-func redisFencedSelectTS(selectTS func() uint64) uint64 {
-	if selectTS == nil {
-		return 1
-	}
-	ts := selectTS()
-	if ts == 0 || ts == ^uint64(0) {
-		return 1
-	}
-	return ts
 }
 
 // MULTI/EXEC/DISCARD handling
@@ -943,7 +921,7 @@ func (t *txnContext) loadListState(key []byte) (*listTxnState, error) {
 	// and let the caller retry after the background compactor has caught up.
 	deltaPrefix := store.ListMetaDeltaScanPrefix(key)
 	deltaEnd := store.PrefixScanEnd(deltaPrefix)
-	deltaKVs, err := t.server.store.ScanAt(ctx, deltaPrefix, deltaEnd, store.MaxDeltaScanLimit+1, t.startTS)
+	deltaKVs, err := requestScanAt(ctx, t.server.store, deltaPrefix, deltaEnd, store.MaxDeltaScanLimit+1, t.startTS)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1049,7 +1027,7 @@ func (t *txnContext) loadExistingHashState(key []byte, keyString string) (*hashT
 		fields[field] = raw
 		origFields[field] = bytes.Clone(raw)
 	}
-	legacy, err := t.server.store.ExistsAt(ctx, redisHashKey(key), t.startTS)
+	legacy, err := requestExistsAt(ctx, t.server.store, redisHashKey(key), t.startTS)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1079,7 +1057,7 @@ func (t *txnContext) loadExistingHashFieldState(key []byte, keyString string, fi
 		return nil, err
 	}
 	if !wide {
-		legacy, err := t.server.store.ExistsAt(ctx, redisHashKey(key), t.startTS)
+		legacy, err := requestExistsAt(ctx, t.server.store, redisHashKey(key), t.startTS)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -1112,7 +1090,7 @@ func (t *txnContext) loadHashFieldsIntoState(key []byte, fields [][]byte, st *ha
 		if _, staged := st.fields[fieldName]; staged {
 			continue
 		}
-		raw, err := t.server.store.GetAt(ctx, store.HashFieldKey(key, field), t.startTS)
+		raw, err := requestGetAt(ctx, t.server.store, store.HashFieldKey(key, field), t.startTS)
 		if err != nil {
 			if errors.Is(err, store.ErrKeyNotFound) {
 				continue
@@ -1155,7 +1133,7 @@ func (t *txnContext) loadZSetState(key []byte) (*zsetTxnState, error) {
 	ctx := t.ctxOrBackground()
 	memberPrefix := store.ZSetMemberScanPrefix(key)
 	memberEnd := store.PrefixScanEnd(memberPrefix)
-	probeKVs, probeErr := t.server.store.ScanAt(ctx, memberPrefix, memberEnd, 1, t.startTS)
+	probeKVs, probeErr := requestScanAt(ctx, t.server.store, memberPrefix, memberEnd, 1, t.startTS)
 	if probeErr != nil {
 		return nil, errors.WithStack(probeErr)
 	}
@@ -1443,6 +1421,16 @@ func (t *txnContext) stageExpiredKeyCleanupForRecreate(key []byte) (bool, error)
 	return true, nil
 }
 
+func (t *txnContext) clearMissingCollectionTTL(key []byte, typ redisValueType) {
+	if typ != redisTypeNone {
+		return
+	}
+	if ttlSt, ok := t.ttlStates[string(key)]; ok && ttlSt.value != nil {
+		ttlSt.value = nil
+		ttlSt.dirty = true
+	}
+}
+
 func (t *txnContext) trackMissingKeyCreatorFenceReads(key []byte, typ redisValueType) {
 	if typ == redisTypeNone {
 		t.trackWideCollectionFenceReads(key)
@@ -1552,6 +1540,7 @@ func (t *txnContext) applyHSet(cmd redcon.Command) (redisResult, error) {
 	if err != nil {
 		return redisResult{}, err
 	}
+	t.clearMissingCollectionTTL(cmd.Args[1], typ)
 	added := int64(0)
 	for i := 2; i < len(cmd.Args); i += redisPairWidth {
 		field := string(cmd.Args[i])
@@ -1675,6 +1664,7 @@ func (t *txnContext) prepareListWrite(key []byte) (redisResult, bool, error) {
 	if expired {
 		t.listStates[string(key)] = &listTxnState{appends: [][]byte{}}
 	}
+	t.clearMissingCollectionTTL(key, typ)
 	return redisResult{}, false, nil
 }
 
@@ -1728,6 +1718,14 @@ func (t *txnContext) applyZIncrBy(cmd redcon.Command) (redisResult, error) {
 	st, err := t.loadZSetState(cmd.Args[1])
 	if err != nil {
 		return redisResult{}, err
+	}
+	if typ == redisTypeNone {
+		ttlSt, err := t.loadTTLState(cmd.Args[1])
+		if err != nil {
+			return redisResult{}, err
+		}
+		ttlSt.value = nil
+		ttlSt.dirty = true
 	}
 	member := string(cmd.Args[3])
 	st.members[member] += inc
@@ -1785,7 +1783,7 @@ func (t *txnContext) effectiveTTLForExpire(key []byte, state *ttlTxnState) *time
 }
 
 func (t *txnContext) applyPositiveExpire(key []byte, ttl int64, unit time.Duration, typ redisValueType, state *ttlTxnState) (redisResult, error) {
-	if ttl > math.MaxInt64/int64(unit) {
+	if !validRedisTTL(ttl, unit) {
 		return redisResult{}, errors.New("ERR invalid expire time in command")
 	}
 	expireAt := time.Now().Add(time.Duration(ttl) * unit)
@@ -2057,9 +2055,7 @@ type preparedTxnDispatch struct {
 // readKeys, ctx) without actually calling Dispatch. Callers must always
 // invoke `cancel()` on the returned prepared value once the dispatch
 // attempt finishes (commit() does this via defer; the dedup path does it
-// per retry iteration). When the transaction has no writes this returns
-// a prepared value with empty `elems` and a no-op cancel — callers can
-// check len(prepared.elems)==0 and skip the dispatch.
+// per retry iteration). Callers skip dispatch when prepared.elems is empty.
 func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 	ctx, cancel := t.dispatchContext()
 
@@ -2091,21 +2087,16 @@ func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 	elems = append(elems, setDeleteElems...)
 	elems = append(elems, keyElems...)
 
-	// Pre-allocate commitTS so Delta keys can embed it in their bytes before
-	// the coordinator assigns it during Dispatch. The allocation is bounded by
-	// ctx and must floor above the transaction's read snapshot.
-	commitTS, err := t.server.nextCommitTSAfter(ctx, t.startTS, "redis txn commit: allocate commitTS")
+	commitTS, err := t.prepareCommitTS(ctx, elems)
 	if err != nil {
 		cancel()
 		return preparedTxnDispatch{cancel: func() {}}, errors.WithStack(err)
 	}
-	listElems := t.buildListElems(commitTS)
-	zsetElems, err := t.buildZSetElems(commitTS)
+	collectionWriteElems, err := t.buildCollectionWriteElems(ctx, commitTS)
 	if err != nil {
 		cancel()
 		return preparedTxnDispatch{cancel: func() {}}, err
 	}
-	hashElems := t.buildHashElems(commitTS)
 	collectionTTLElems, skipTTLIndex, err := t.buildCollectionTTLElems(ctx)
 	if err != nil {
 		cancel()
@@ -2124,9 +2115,7 @@ func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 		return preparedTxnDispatch{cancel: func() {}}, err
 	}
 
-	elems = append(elems, listElems...)
-	elems = append(elems, zsetElems...)
-	elems = append(elems, hashElems...)
+	elems = append(elems, collectionWriteElems...)
 	elems = append(elems, collectionTTLElems...)
 	elems = append(elems, ttlElems...)
 	elems = append(elems, streamElems...)
@@ -2142,6 +2131,37 @@ func (t *txnContext) prepareDispatch() (preparedTxnDispatch, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 	}, nil
+}
+
+func (t *txnContext) prepareCommitTS(ctx context.Context, elems []*kv.Elem[kv.OP]) (uint64, error) {
+	// The remaining builders consume collection state (including recreate
+	// cleanup), TTL state and stream deletions. With no inputs they cannot
+	// emit a mutation. A GET may still have populated working and readKeys.
+	if len(elems) == 0 && len(t.listStates) == 0 && len(t.hashStates) == 0 && len(t.zsetStates) == 0 &&
+		len(t.hashCreates) == 0 && len(t.collectionExpireTypes) == 0 && len(t.ttlStates) == 0 && len(t.streamDeletions) == 0 {
+		return 0, errors.WithStack(ctx.Err())
+	}
+	// Delta keys embed this timestamp, and Dispatch uses it for every write.
+	return t.server.nextCommitTSAfter(ctx, t.startTS, "redis txn commit: allocate commitTS")
+}
+
+func (t *txnContext) buildCollectionWriteElems(ctx context.Context, commitTS uint64) ([]*kv.Elem[kv.OP], error) {
+	zsetElems, err := t.buildZSetElems(commitTS)
+	if err != nil {
+		return nil, err
+	}
+	listCleanupElems, err := t.buildListRecreateCleanupElems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hashCleanupElems, err := t.buildHashRecreateCleanupElems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	zsetElems = append(zsetElems, listCleanupElems...)
+	zsetElems = append(zsetElems, hashCleanupElems...)
+	zsetElems = append(zsetElems, t.buildListElems(commitTS)...)
+	return append(zsetElems, t.buildHashElems(commitTS)...), nil
 }
 
 func (t *txnContext) dispatchContext() (context.Context, context.CancelFunc) {
@@ -2411,6 +2431,43 @@ func (t *txnContext) buildListElems(commitTS uint64) []*kv.Elem[kv.OP] {
 	return elems
 }
 
+func (t *txnContext) buildListRecreateCleanupElems(ctx context.Context) ([]*kv.Elem[kv.OP], error) {
+	var elems []*kv.Elem[kv.OP]
+	for key, st := range t.listStates {
+		if st.deleted || st.metaExists || len(st.appends) == 0 || t.hasReplacement([]byte(key)) {
+			continue
+		}
+		cleanup, cleaned, err := t.server.expiredCollectionCleanupForRecreate(ctx, []byte(key), t.startTS, redisTypeNone, redisTypeList)
+		if err != nil {
+			return nil, err
+		}
+		if cleaned {
+			t.deletedKeys[key] = struct{}{}
+		}
+		elems = append(elems, cleanup...)
+	}
+	return elems, nil
+}
+
+func (t *txnContext) buildHashRecreateCleanupElems(ctx context.Context) ([]*kv.Elem[kv.OP], error) {
+	var elems []*kv.Elem[kv.OP]
+	for key := range t.hashCreates {
+		st := t.hashStates[key]
+		if st == nil || st.deleted || !st.dirty || len(st.fields) == 0 || t.hasReplacement([]byte(key)) {
+			continue
+		}
+		cleanup, cleaned, err := t.server.expiredCollectionCleanupForRecreate(ctx, []byte(key), t.startTS, redisTypeNone, redisTypeHash)
+		if err != nil {
+			return nil, err
+		}
+		if cleaned {
+			t.deletedKeys[key] = struct{}{}
+		}
+		elems = append(elems, cleanup...)
+	}
+	return elems, nil
+}
+
 func (t *txnContext) appendListStateElems(elems []*kv.Elem[kv.OP], userKey []byte, st *listTxnState, commitTS uint64, seqInTxn uint32) ([]*kv.Elem[kv.OP], bool) {
 	if t.hasReplacement(userKey) {
 		return elems, false
@@ -2498,13 +2555,16 @@ func (t *txnContext) buildZSetElems(commitTS uint64) ([]*kv.Elem[kv.OP], error) 
 	seqInTxn := uint32(0)
 	for _, k := range keys {
 		st := t.zsetStates[k]
-		if _, ok := t.replacers[k]; ok {
-			continue
-		}
-		if !st.dirty {
+		_, replaced := t.replacers[k]
+		if replaced || !st.dirty {
 			continue
 		}
 		key := []byte(k)
+		cleanup, err := t.zsetRecreateCleanupElems(key, st)
+		if err != nil {
+			return nil, err
+		}
+		elems = append(elems, cleanup...)
 		inline, ok := t.zsetInlineTTLCreateElems(k, key, st)
 		if ok {
 			elems = append(elems, inline...)
@@ -2524,21 +2584,38 @@ func (t *txnContext) buildZSetElems(commitTS uint64) ([]*kv.Elem[kv.OP], error) 
 			}
 			continue
 		}
-		// Legacy blob path.
-		if len(st.members) == 0 {
-			elems = append(elems, &kv.Elem[kv.OP]{Op: kv.Del, Key: redisZSetKey(key)})
-			continue
-		}
-		payload, err := marshalZSetValue(redisZSetValue{Entries: zsetMapToEntries(st.members)})
+		legacy, err := buildZSetLegacyElems(key, st)
 		if err != nil {
 			return nil, err
 		}
-		elems = append(elems,
-			&kv.Elem[kv.OP]{Op: kv.Put, Key: redisZSetKey(key), Value: payload},
-			redisTxnWideZSetFenceElem(key),
-		)
+		elems = append(elems, legacy...)
 	}
 	return elems, nil
+}
+
+func buildZSetLegacyElems(key []byte, st *zsetTxnState) ([]*kv.Elem[kv.OP], error) {
+	if len(st.members) == 0 {
+		return []*kv.Elem[kv.OP]{{Op: kv.Del, Key: redisZSetKey(key)}}, nil
+	}
+	payload, err := marshalZSetValue(redisZSetValue{Entries: zsetMapToEntries(st.members)})
+	if err != nil {
+		return nil, err
+	}
+	return []*kv.Elem[kv.OP]{
+		{Op: kv.Put, Key: redisZSetKey(key), Value: payload},
+		redisTxnWideZSetFenceElem(key),
+	}, nil
+}
+
+func (t *txnContext) zsetRecreateCleanupElems(key []byte, st *zsetTxnState) ([]*kv.Elem[kv.OP], error) {
+	if st.exists {
+		return nil, nil
+	}
+	elems, cleaned, err := t.server.expiredCollectionCleanupForRecreate(t.ctxOrBackground(), key, t.startTS, redisTypeNone, redisTypeZSet)
+	if cleaned {
+		t.deletedKeys[string(key)] = struct{}{}
+	}
+	return elems, err
 }
 
 func (t *txnContext) zsetInlineTTLCreateElems(key string, userKey []byte, st *zsetTxnState) ([]*kv.Elem[kv.OP], bool) {
@@ -3025,7 +3102,7 @@ func (r *RedisServer) runTransactionDirect(queue []redcon.Command, requestContex
 		routeVersion := r.redisReadFenceRouteVersion()
 		fenceTargets := r.queuedCommandReadFenceGroupTargets(queue)
 		readTimestamp, readPin, err := r.redisReadFencedTimestampForTargets(
-			dispatchCtx, fenceTargets, r.txnStartTS, "redis exec: begin read timestamp")
+			dispatchCtx, fenceTargets, "redis exec: begin read timestamp")
 		if err != nil {
 			return err
 		}
@@ -3128,10 +3205,8 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 	if dispErr == nil {
 		return pending.results, false, nil
 	}
-	// This path owns an exact reusable write set plus PrevCommitTS, so it can
-	// safely opt in to retrying an otherwise-ambiguous forwarded conflict.
-	// Normalize before the typed conflict branch; the generic retry loop keeps
-	// raw wire write conflicts fail-closed for callers without this protection.
+	// Exact write-set reuse permits a typed, proven conflict retry. An
+	// unclassified Forward status stays unknown even with PrevCommitTS.
 	dispErr = normalizeRetryableRedisTxnErr(dispErr)
 	if errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown) {
 		return nil, false, dispErr
@@ -3267,7 +3342,7 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 	routeVersion := r.redisReadFenceRouteVersion()
 	fenceTargets := r.queuedCommandReadFenceGroupTargets(queue)
 	readTimestamp, readPin, err := r.redisReadFencedTimestampForTargets(
-		dispatchCtx, fenceTargets, r.txnStartTS, "redis exec: begin read timestamp")
+		dispatchCtx, fenceTargets, "redis exec: begin read timestamp")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3309,8 +3384,8 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 		ObservedRouteVersion: routeVersion.observedRouteVersion(),
 	}
 	if _, dispErr := kv.DispatchWithReadTimestamp(prepared.ctx, r.coordinator, group); dispErr != nil {
-		// Preserve the exact attempt for a forwarded conflict only after
-		// restoring its typed form. runTransactionWithDedup can then reuse this
+		// Preserve the exact attempt only for a typed, proven conflict.
+		// runTransactionWithDedup can then reuse this
 		// write set instead of replaying the EXEC body from a new snapshot.
 		dispErr = normalizeRetryableRedisTxnErr(dispErr)
 		// Only remember the attempt when the dispatch outcome is ambiguous.
@@ -3333,49 +3408,12 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 }
 
 func isAmbiguousRedisExecDispatchErr(err error) bool {
-	return !errors.Is(err, kv.ErrTransactionOutcomeUnknown) && errors.Is(err, store.ErrWriteConflict)
-}
-
-func (r *RedisServer) txnStartTS() uint64 {
-	// store.LastCommitTS() is the authoritative safe-snapshot watermark: it is
-	// updated atomically only AFTER the corresponding Pebble batch commit, so
-	// every version with commitTS ≤ store.LastCommitTS() is guaranteed visible
-	// in the store when we read.
-	//
-	// We must NOT return clock.Next() here.  clock.Next() can be AHEAD of
-	// store.LastCommitTS() because concurrent dispatchTxn calls advance the HLC
-	// before their Raft entry is applied.  If startTS = clock.Next() = T, a
-	// concurrent transaction that already called clock.Next() to obtain
-	// commitTS = T-1 and is still in the Raft pipeline will satisfy
-	//   latestTS(key) = T-1  ≤  T = startTS
-	// causing the FSM conflict check (latestTS > startTS) to silently pass even
-	// though we read stale data.  This allows two concurrent RPUSHes to pick the
-	// same sequence number, with the second overwriting the first — a lost write.
-	//
-	// Using store.LastCommitTS() directly closes this gap: any concurrent commit
-	// at > maxTS triggers a WriteConflict and a retry via retryRedisWrite.
-	//
-	// The Observe call still advances the HLC so that dispatchTxn's clock.Next()
-	// produces a commitTS strictly greater than maxTS (leader-election safety).
-	//
-	// When maxTS is 0 (empty store) we return 1 so the coordinator treats this
-	// as a valid startTS and does not override it with clock.Next() — which
-	// could be ahead of unapplied Raft entries and reintroduce the anomaly.
-	var maxTS uint64
-	if r.store != nil {
-		maxTS = r.store.LastCommitTS()
-	}
-	if r.coordinator != nil && r.coordinator.Clock() != nil && maxTS > 0 {
-		r.coordinator.Clock().Observe(maxTS)
-	}
-	if maxTS == 0 {
-		return 1
-	}
-	return maxTS
+	return !isRedisIndeterminate(err) &&
+		errors.Is(err, store.ErrWriteConflict)
 }
 
 func (r *RedisServer) beginTxnReadTimestamp(ctx context.Context, label string) (kv.ReadTimestamp, error) {
-	readTimestamp, err := kv.BeginReadTimestampThrough(ctx, r.coordinator, r.txnStartTS(), label)
+	readTimestamp, err := beginFencedReadSnapshot(ctx, r.coordinator, r.store, label)
 	return readTimestamp, errors.WithStack(err)
 }
 
@@ -3402,4 +3440,44 @@ func (r *RedisServer) writeResults(conn redcon.Conn, results []redisResult) {
 			conn.WriteNull()
 		}
 	}
+}
+
+func (r *RedisServer) snapshotReadTS(ctx context.Context) (uint64, error) {
+	stamp, err := beginFencedReadSnapshot(ctx, r.coordinator, r.store, "redis read")
+	return stamp.Timestamp(), err
+}
+
+func (r *RedisServer) beginTargetReadSnapshot(ctx context.Context, targets []kv.ReadFenceTarget, label string) (kv.ReadTimestamp, error) {
+	if request, ok := kv.ReadRequestFromContext(ctx); ok {
+		if !request.MatchesStore(r.store) {
+			return kv.ReadTimestamp{}, kv.ErrReadSnapshotScope
+		}
+		snapshot, err := request.LatestTargets(ctx, label, targets)
+		return snapshot.TransactionTimestamp(), err
+	}
+	// Physical read-fence targets (including legacy wide columns) cannot be
+	// replaced by their logical key's group. Fence exactly the carried groups.
+	if reader, ok := r.store.(rawGroupCommitFloorReader); ok && len(targets) > 0 {
+		var ts uint64
+		for _, target := range targets {
+			var floor uint64
+			var err error
+			if target.GroupID != 0 {
+				floor, err = reader.GroupCommittedTimestampFloor(ctx, target.GroupID)
+			} else {
+				floor, err = fencedCommittedReadTS(ctx, r.coordinator, r.store, target.Key)
+			}
+			if err != nil {
+				return kv.ReadTimestamp{}, errors.WithStack(err)
+			}
+			ts = max(ts, floor)
+		}
+		stamp, err := kv.BeginReadTimestampThrough(ctx, r.coordinator, max(ts, 1), label)
+		return stamp, errors.WithStack(err)
+	}
+	keys := make([][]byte, 0, len(targets))
+	for _, target := range targets {
+		keys = append(keys, target.Key)
+	}
+	return beginFencedReadSnapshot(ctx, r.coordinator, r.store, label, keys...)
 }

@@ -66,7 +66,7 @@ The multi-group requirement must therefore be validated at the supported table-r
 | HTTP DeleteItem | [`deleteItem`](../../adapter/dynamodb_item_write.go) calls `lockItemForWrite`, then `deleteItemWithRetry`; a present item adds its seal to the delete request's `ReadKeys`. An absent item needs no user mutation. |
 | BatchWriteItem Put/Delete | [`executeBatchWriteRequest`](../../adapter/dynamodb_transact.go) uses `batchWriteRequestLockKey` with `primaryKeyAttributes`, then delegates to `putItemWithRetry` or `deleteItemWithRetry`. |
 | AdminPutItem / AdminDeleteItem | [`dynamodb_admin_items.go`](../../adapter/dynamodb_admin_items.go) calls `lockItemForWrite` and the corresponding shared sealed retry method after authorization and leader verification. |
-| TransactWriteItems Put/Update/Delete/ConditionCheck | [`lockTransactWriteItems`](../../adapter/dynamodb_locks.go) derives schema primary keys, locks unique stripes in order, and derives all seals. [`buildTransactWriteItemsRequest`](../../adapter/dynamodb_transact.go) seals before planning and includes all seals in `ReadKeys`, including ConditionCheck. An existing ConditionCheck may write the same item value; an absent item remains a read dependency. |
+| TransactWriteItems Put/Update/Delete/ConditionCheck | [`lockTransactWriteItems`](../../adapter/dynamodb_locks.go) derives schema primary keys, locks unique stripes in order, and derives all seals. [`buildTransactWriteItemsRequest`](../../adapter/dynamodb_transact.go) seals before planning and includes all seals in `ReadKeys`, including ConditionCheck. For a request containing only ConditionCheck actions, a stable active owner can serve each item at the common sealed timestamp after proving that its seal was applied and that no earlier prepare remains unresolved. This omits the same-value item writes and their final commit. Mixed requests and inconclusive probes retain their existing guards. An absent item remains a read dependency. |
 | Legacy item migration | [`resolveLegacyMigrationTarget` and `migrateLegacyItem`](../../adapter/dynamodb_migration.go) use the target schema primary key for the local lock, seal the target item, and attach that seal to `ReadKeys`. |
 
 Generation changes are checked after sealing by `verifySealedTableGeneration`.
@@ -167,5 +167,17 @@ The design remains Partial despite the short successful CI and review results:
 - Additional encrypted three-process stress at `8db0155d`, with snapshot interval 20, a preceding append workload, fresh-table reset, and six verified leader changes, returned `valid? false` with `G-single-item-realtime` and `G1c-realtime`. An acknowledged append 37 to key 16 was absent from a later successful read including 46. History `20261022T235149.907+0900` and the per-node logs under `/private/tmp/elastickv-seal-jepsen-FpXSbX/` are retained. This run is not counted as a success.
 - Existing [PR #1286](https://github.com/bootjp/elastickv/pull/1286) addresses an overlapping Raft apply/timestamp problem. A diagnostic build combining its `78cab1ba` with `8db0155d` passed one identical encrypted workload with six verified transfers. This suggests overlap, not a causal proof or a completed stress campaign. The comparison was made in a separate worktree; this acceptance PR does not duplicate that implementation.
 - The combined run's subsequent encrypted restart failed: the startup guard attempted to scan Raft entries `(6, 877]` after compaction and MemoryStorage returned `requested index is unavailable due to compaction`. The unmodified `8db0155d` binary also refuses startup on that retained diagnostic state, without the #1286 patch. Logs are under `/private/tmp/elastickv-seal-jepsen-dscUKN/`. The earlier plaintext restart success is not evidence that encrypted restart is safe.
+
+On current `main`, #1286 is merged and the encryption startup guard has a
+snapshot-checkpoint witness (`76409d940`) plus bounded retry when compaction
+overtakes the retained-suffix scan (`32704e4d4`, `8b9961464`). Those changes
+address the recorded refusal path in code, but their unit tests are not a rerun
+of the failed three-process history. The Jepsen workflow in this follow-up
+starts all three members with a 20-entry snapshot interval, requires each
+member to report a post-bootstrap snapshot after the seal workload, restarts
+the same data directories and encryption sidecars, and compares paginated,
+consistent full-table scans from every member against the pre-restart values. This acceptance
+remains unproven until the workflow passes on the follow-up HEAD; repeated
+encrypted stress and the broader production performance gate also remain open.
 
 Before declaring this design complete, coordinate the existing Raft fix without duplication, cover and resolve the encrypted compacted-snapshot startup failure, and rerun the acceptance matrix. Adding tests, receiving a clean review, or changing status alone does not complete acceptance.

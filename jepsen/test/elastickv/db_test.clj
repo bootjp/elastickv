@@ -11,6 +11,30 @@
 
 (def ^:private awkward-dir "/mnt/elastickv test's dir")
 
+(deftest static-bootstrap-members-reach-every-node
+  (let [members "n1=n1:50051,n2=n2:50051,n3=n3:50051"]
+    (doseq [node ["n1" "n2" "n3"]]
+      (let [started (atom nil)]
+        (with-redefs [c/session (constantly :test-session)
+                      c/disconnect (constantly nil)
+                      c/exec (constantly nil)
+                      cu/start-daemon! (fn [_opts _bin & args] (reset! started args))]
+          (#'db/start-node! {:nodes ["n1" "n2" "n3"]} node
+                           {:bootstrap-node "n1" :grpc-port 50051 :redis-port 6379
+                            :data-dir "/tmp/test" :bootstrap-members members}))
+        (is (= members (second (drop-while #(not= "--raftBootstrapMembers" %) @started))))
+        (is (not (some #{"--raftBootstrap"} @started)))))))
+
+(deftest static-bootstrap-waits-for-peers-without-adding-existing-voters
+  (let [waited (atom [])]
+    (with-redefs [elastickv.db/wait-for-node-grpc! (fn [node _] (swap! waited conj node))
+                  elastickv.db/wait-for-mount! (fn [& _])
+                  elastickv.db/enable-peer-mount! (fn [& _])
+                  elastickv.db/join-peer! (fn [& _] (throw (Exception. "unexpected voter add")))]
+      (#'db/finish-bootstrap-setup! {:nodes ["n1" "n2" "n3"]} "n1"
+                                  {:bootstrap-members "n1=n1:50051,n2=n2:50051,n3=n3:50051"}))
+    (is (= ["n1" "n2" "n3"] @waited))))
+
 (deftest migration-nodes-explicitly-allow-unauthenticated-test-helpers
   (doseq [enabled? [false true]]
     (let [started (atom nil)]
@@ -143,3 +167,73 @@
   (is (= "/mnt/fs" (#'db/filesystem-mount-dir "/mnt/fs" "n1")))
   (is (= "/b" (#'db/filesystem-mount-dir {"n1" "/a" "n2" "/b"} "n2")))
   (is (nil? (#'db/filesystem-mount-dir {"n1" "/a"} "n9"))))
+
+(deftest starting-a-live-filesystem-node-preserves-its-mount
+  (let [events (atom [])]
+    (with-redefs-fn
+      {#'c/session (constantly :test-session)
+       #'c/disconnect (constantly nil)
+       #'c/exec (constantly nil)
+       #'cu/daemon-running? (constantly true)
+       #'db/prepare-filesystem-mount! (fn [_] (swap! events conj :unmount))
+       #'cu/start-daemon! (fn [& _] (swap! events conj :start) :started)}
+      (fn []
+        (is (= :already-running
+               (#'db/start-node! {:nodes ["n1"]} "n1"
+                                {:grpc-port 50051 :redis-port 6379 :data-dir "/data"
+                                 :filesystem-mount "/mount"})))
+        (is (empty? @events))))))
+
+(deftest restarting-a-stopped-filesystem-node-prepares-before-start
+  (let [events (atom [])]
+    (with-redefs-fn
+      {#'c/session (constantly :test-session)
+       #'c/disconnect (constantly nil)
+       #'c/exec (constantly nil)
+       #'cu/daemon-running? (constantly false)
+       #'db/prepare-filesystem-mount! (fn [_] (swap! events conj :unmount))
+       #'cu/start-daemon! (fn [& _] (swap! events conj :start) :started)}
+      (fn []
+        (is (= :started
+               (#'db/start-node! {:nodes ["n1"]} "n1"
+                                {:grpc-port 50051 :redis-port 6379 :data-dir "/data"
+                                 :filesystem-mount "/mount"})))
+        (is (= [:unmount :start] @events))))))
+
+(deftest filesystem-starts-always-recover-the-stopped-owner
+  (doseq [mount-dir [nil "/mount"]]
+    (let [started (atom nil)]
+      (with-redefs-fn
+        {#'c/session (constantly :test-session)
+         #'c/disconnect (constantly nil)
+         #'c/exec (constantly nil)
+         #'cu/daemon-running? (constantly false)
+         #'db/prepare-filesystem-mount! (constantly nil)
+         #'cu/start-daemon! (fn [_ _ & args] (reset! started (set args)))}
+        (fn []
+          (#'db/start-node! {:nodes ["n1"]} "n1"
+                           {:grpc-port 50051 :redis-port 6379 :data-dir "/data"
+                            :filesystem-mount mount-dir})))
+      (is (= (boolean mount-dir) (contains? @started "--filesystemStrictRecover")))
+      (is (not (contains? @started "--filesystemStrict"))))))
+
+(deftest removed-filesystem-mode-options-are-rejected
+  (doseq [value [true false]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"filesystem-strict option has been removed"
+                         (db/db {:filesystem-strict value})))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"filesystem-strict option has been removed"
+                         (db/server-args {:filesystem-mount "/mount" :filesystem-strict value})))))
+
+(deftest fuse-mount-readiness-outlasts-session-registration
+  (let [prefix (str "mount_ticks=0; "
+                    "seq() { n=$1; while [ \"$n\" -le \"$2\" ]; do echo \"$n\"; n=$((n+1)); done; }; "
+                    "sleep() { mount_ticks=$((mount_ticks+1)); }; "
+                    "tail() { echo 'fixture startup diagnostics' >&2; }; ")
+        command (#'db/wait-for-mount-cmd awkward-dir)
+        recovered (sh/sh "sh" "-c" (str prefix
+                      "mountpoint() { [ \"$mount_ticks\" -ge 75 ]; }; " command))
+        unavailable (sh/sh "sh" "-c" (str prefix "mountpoint() { return 1; }; " command))]
+    (is (zero? (:exit recovered)) "session registration may recover after the old 60-second wait")
+    (is (empty? (:err recovered)))
+    (is (= 1 (:exit unavailable)))
+    (is (str/includes? (:err unavailable) "fixture startup diagnostics"))))

@@ -61,6 +61,11 @@ func parseRedisSetOptions(args [][]byte, now time.Time) (redisSetOptions, error)
 	return opts, nil
 }
 
+// validRedisTTL bounds the nanosecond multiplication used by relative deadlines.
+func validRedisTTL(n int64, unit time.Duration) bool {
+	return n > 0 && unit > 0 && n <= math.MaxInt64/int64(unit)
+}
+
 func parseRedisSetTTL(args [][]byte, index int, opt string, now time.Time) (*time.Time, int, error) {
 	if index+1 >= len(args) {
 		return nil, index, errors.New("ERR syntax error")
@@ -71,15 +76,12 @@ func parseRedisSetTTL(args [][]byte, index int, opt string, now time.Time) (*tim
 		// internal parsing errors, but return a stable protocol error.
 		return nil, index, errors.New("ERR value is not an integer or out of range")
 	}
-	if n <= 0 {
-		return nil, index, errors.New("ERR invalid expire time in 'set' command")
-	}
 
 	unit := time.Millisecond
 	if opt == "EX" {
 		unit = time.Second
 	}
-	if n > math.MaxInt64/int64(unit) {
+	if !validRedisTTL(n, unit) {
 		return nil, index, errors.New("ERR invalid expire time in 'set' command")
 	}
 
@@ -382,7 +384,11 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 		writeRedisError(conn, err)
 		return
 	}
-	readTS := r.readTS()
+	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	if err != nil {
+		writeRedisError(conn, err)
+		return
+	}
 
 	// Fast path: attempt the string read directly instead of probing
 	// every possible Redis encoding first. rawKeyTypeAt issues up to
@@ -397,7 +403,7 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 	// Use the snapshot variant: LeaseReadForKeyThrough above already
 	// established the ReadIndex fence, so a per-call VerifyLeaderForKey
 	// (inside leaderAwareGetAt) would duplicate the quorum work.
-	v, _, err := r.readRedisStringWith(key, readTS, func(key []byte, ts uint64) ([]byte, error) {
+	v, _, err := r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
 		return r.doGetAtContext(ctx, key, ts, false)
 	})
 	if err == nil {
@@ -610,7 +616,11 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	readTS := r.readTS()
+	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	if err != nil {
+		writeRedisError(conn, err)
+		return
+	}
 	// Derive ctx from the server's base context so work in this handler
 	// that honors context deadlines is bounded and cancels on shutdown.
 	// Local Pebble reads (store.GetAt / ExistsAt / ScanAt) currently
@@ -656,7 +666,7 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 // round-trip per key on every follower, regressing EXISTS latency on
 // workloads that were previously all-local.
 func (r *RedisServer) existsAtFast(ctx context.Context, key []byte, readTS uint64) (bool, error) {
-	raw, err := r.store.GetAt(ctx, redisStrKey(key), readTS)
+	raw, err := requestGetAt(ctx, r.store, redisStrKey(key), readTS)
 	if err == nil {
 		alive, decErr := r.stringPayloadIsLive(ctx, key, raw, readTS)
 		if decErr != nil {
