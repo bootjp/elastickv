@@ -191,7 +191,7 @@ func (r *RedisServer) runLuaScript(conn redcon.Conn, script string, evalArgs [][
 		})
 	}
 	if err != nil {
-		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
+		if logger := slog.Default(); logger.Enabled(ctx, slog.LevelWarn) {
 			logger.Warn("lua script execution failed",
 				"sha", luaScriptSHA(script),
 				"elapsed", elapsed, "attempts", attempts,

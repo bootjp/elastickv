@@ -235,7 +235,7 @@ func (c *DeltaCompactor) handlerByTypeName(typeName string) *collectionDeltaHand
 func (c *DeltaCompactor) compactUrgentKey(ctx context.Context, req urgentCompactionRequest) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			if c.logger.Enabled(context.Background(), slog.LevelError) {
+			if c.logger.Enabled(ctx, slog.LevelError) {
 				c.logger.Error("DeltaCompactor: panic in urgent compaction",
 					slog.String("type", req.typeName),
 					slog.String("key", string(req.userKey)),

@@ -1653,7 +1653,7 @@ func (r *RedisServer) resolveListMeta(ctx context.Context, key []byte, readTS ui
 	baseMeta.Len += lenSum
 
 	if baseMeta.Len < 0 {
-		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
+		if logger := slog.Default(); logger.Enabled(ctx, slog.LevelWarn) {
 			logger.Warn("resolveListMeta: clamping negative Len to 0", "key", string(key), "len", baseMeta.Len)
 		}
 		baseMeta.Len = 0
@@ -1700,7 +1700,7 @@ func (r *RedisServer) resolveCollectionLen(
 
 	length := baseLen + deltaSum
 	if length < 0 {
-		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
+		if logger := slog.Default(); logger.Enabled(ctx, slog.LevelWarn) {
 			logger.Warn(clampMsg, "key", string(key), "len", length)
 		}
 		length = 0
