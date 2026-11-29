@@ -294,6 +294,9 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 	if req.GetDecisionDetailVersion() != kv.ForwardDecisionSchemaVersion {
 		return &forwardWireFailure{wire: status.Error(codes.Unknown, "forward outcome unknown"), cause: err}
 	}
+	if forwardRawNotSubmitted(req.GetRequests(), err, commitAttempt) {
+		return &forwardWireFailure{wire: kv.ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY, pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION), cause: err}
+	}
 	if commitAttempt {
 		return forwardCommitStatus(req.GetRequests(), err)
 	}
@@ -302,26 +305,33 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 
 func forwardCommitStatus(reqs []*pb.Request, err error) error {
 	phase, ok := kv.ForwardFailurePhaseForRequests(reqs)
-	var rejected *kv.AppliedRequestRejection
-	// Only an indexed, terminal one-phase apply verdict proves this attempt
-	// had no effect. The receiver must separately rule out earlier attempts.
-	conflict := errors.Is(err, store.ErrWriteConflict)
-	fence := errors.Is(err, kv.ErrRouteWriteFenced)
-	if ok && phase == pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY &&
-		kv.ForwardOnePhaseDecisionEligible(reqs) &&
-		!errors.Is(err, kv.ErrTransactionOutcomeUnknown) && errors.As(err, &rejected) &&
-		rejected.CommitIndex() != 0 && conflict != fence {
-		reason := pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT
-		if fence {
-			reason = pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE
-		}
-		return &forwardWireFailure{
-			wire: kv.ForwardDecisionStatus(phase, reason,
-				pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED),
-			cause: err,
+	if ok {
+		if reason, definitive := indexedForwardRejection(reqs, phase, err); definitive {
+			return &forwardWireFailure{wire: kv.ForwardDecisionStatus(phase, reason, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED), cause: err}
 		}
 	}
 	return forwardUnknownStatus(reqs, err)
+}
+
+// Only a terminal, indexed result for this eligible invocation can establish
+// noncommit. Joined errors and missing receipts remain indeterminate.
+func indexedForwardRejection(reqs []*pb.Request, phase pb.ForwardFailurePhase, err error) (pb.ForwardFailureReason, bool) {
+	if phase != pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY || !kv.ForwardOnePhaseDecisionEligible(reqs) || !kv.IsCertifiedOnePhaseConflict(err) {
+		return 0, false
+	}
+	var rejected *kv.AppliedRequestRejection
+	if !errors.As(err, &rejected) || rejected.CommitIndex() == 0 {
+		return 0, false
+	}
+	conflict := errors.Is(err, store.ErrWriteConflict)
+	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
+	if conflict == fence {
+		return 0, false
+	}
+	if conflict {
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, true
+	}
+	return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, true
 }
 
 func forwardUnknownStatus(reqs []*pb.Request, err error) error {
@@ -366,17 +376,31 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 	if req == nil || req.GetJobId() == 0 {
 		return nil, errors.WithStack(status.Error(codes.InvalidArgument, "migration probe job_id is required"))
 	}
+	// A control read from an old configuration must never be stamped with a
+	// newer configuration after the store read completes.
+	configurationBoundControl := req.GetRequireConfigurationIndex() && req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED
+	var controlConfiguration uint64
+	if configurationBoundControl {
+		controlConfiguration = i.migrationAppliedConfigurationIndex()
+	}
 	resp, err := i.probeMigrationStateKind(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	i.decorateOnlineMigrationProbe(ctx, req, resp)
 	resp.NamespaceAdmissionVersion = i.migrationNamespaceProtocolVersion()
 	i.decorateMigrationTransferCapability(req, resp)
 	i.bindMigrationProbeConfiguration(req, resp)
+	if configurationBoundControl && (controlConfiguration == 0 || controlConfiguration != resp.GetAppliedConfigurationIndex()) {
+		resp.Ready = false
+	}
 	return resp, nil
 }
 
 func (i *Internal) decorateMigrationTransferCapability(req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse) {
+	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION {
+		resp.OwnershipPartitionProtocol = i.implementedPartitionProtocol()
+	}
 	if i.MigrationTransferSizeGuardSupported() {
 		resp.TransferSizeGuardVersion = store.MigrationTransferSizeGuardVersion
 	}
@@ -387,18 +411,36 @@ func (i *Internal) decorateMigrationTransferCapability(req *pb.ProbeMigrationSta
 }
 
 func (i *Internal) bindMigrationProbeConfiguration(req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse) {
-	if !req.GetRequireConfigurationIndex() {
+	namespace := req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION
+	if !req.GetRequireConfigurationIndex() && !namespace {
 		return
 	}
+	index := i.migrationAppliedConfigurationIndex()
+	ready := resp.GetReady() && migrationProbeConfigurationMatches(req, resp, index)
+	resp.AppliedConfigurationIndex = index
+	resp.Ready = ready
+}
+
+func (i *Internal) migrationAppliedConfigurationIndex() uint64 {
 	reader, supported := i.leader.(raftengine.AppliedConfigurationReader)
 	if !supported {
-		resp.Ready = false
-		return
+		return 0
 	}
 	index, supported := reader.AppliedConfigurationIndex()
-	resp.AppliedConfigurationIndex = index
-	resp.Ready = resp.GetReady() && supported && index != 0 &&
-		(req.GetExpectedConfigurationIndex() == 0 || req.GetExpectedConfigurationIndex() == index)
+	if !supported {
+		return 0
+	}
+	return index
+}
+
+func migrationProbeConfigurationMatches(req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse, index uint64) bool {
+	if index == 0 {
+		return false
+	}
+	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION && resp.GetAppliedConfigurationIndex() != index {
+		return false
+	}
+	return !req.GetRequireConfigurationIndex() || req.GetExpectedConfigurationIndex() == 0 || req.GetExpectedConfigurationIndex() == index
 }
 
 func (i *Internal) probeMigrationStateKind(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
@@ -538,15 +580,39 @@ func (i *Internal) probeMigrationControl(ctx context.Context, req *pb.ProbeMigra
 }
 
 func migrationControlMatches(state store.TargetStagedReadinessState, req *pb.ProbeMigrationStateRequest) bool {
-	return state.Armed &&
+	return state.Armed && state.JobID == req.GetJobId() &&
 		bytes.Equal(state.RouteStart, req.GetRouteStart()) &&
 		bytes.Equal(state.RouteEnd, normalizeOptionalEnd(req.GetRouteEnd())) &&
 		state.ExpectedCutoverVersion == req.GetExpectedCatalogVersion() &&
 		state.MigrationJobID == req.GetMigrationJobId() &&
-		state.MinWriteTSExclusive == req.GetMinWriteTsExclusive() &&
-		migrationControlModesMatch(state, req) &&
-		(req.GetTransferSizeGuardVersion() == 0 || state.TransferSizeGuardVersion == req.GetTransferSizeGuardVersion()) &&
-		state.RetentionPinTS == req.GetRetentionPinTs()
+		migrationControlProtectionMatches(state, req) &&
+		(req.GetTransferSizeGuardVersion() == 0 || state.TransferSizeGuardVersion == req.GetTransferSizeGuardVersion())
+}
+
+// Source controls merge monotonically in the FSM. A resumed runner must
+// acknowledge at least its requested protection, without trying to remove a
+// fail-closed fence. Target/disarm and pin-release probes remain exact.
+func migrationControlProtectionMatches(state store.TargetStagedReadinessState, req *pb.ProbeMigrationStateRequest) bool {
+	if state.MinWriteTSExclusive == req.GetMinWriteTsExclusive() && state.RetentionPinTS == req.GetRetentionPinTs() && migrationControlModesMatch(state, req) {
+		return true
+	}
+	if !migrationSourceProtectionRequested(req) {
+		return false
+	}
+	return state.MinWriteTSExclusive >= req.GetMinWriteTsExclusive() &&
+		state.RetentionPinTS != 0 && state.RetentionPinTS <= req.GetRetentionPinTs() &&
+		migrationControlModesDominate(state, req)
+}
+
+func migrationSourceProtectionRequested(req *pb.ProbeMigrationStateRequest) bool {
+	return req.GetMigrationJobId() != 0 && req.GetRetentionPinTs() != 0 && req.GetRetentionPinTs() != ^uint64(0) &&
+		(req.GetTrackWrites() || req.GetSourceWriteFence() || req.GetSourceReadFence())
+}
+
+func migrationControlModesDominate(state store.TargetStagedReadinessState, req *pb.ProbeMigrationStateRequest) bool {
+	return (!req.GetSourceWriteFence() || state.SourceWriteFence) &&
+		(!req.GetSourceReadFence() || state.SourceReadFence) &&
+		(!req.GetTrackWrites() || state.TrackWrites)
 }
 
 func migrationControlModesMatch(state store.TargetStagedReadinessState, req *pb.ProbeMigrationStateRequest) bool {
@@ -743,6 +809,7 @@ func (i *Internal) ForwardLeaseRead(
 	if i.leader == nil || i.leader.State() != raftengine.StateLeader {
 		return nil, errors.WithStack(ErrNotLeader)
 	}
+	instant := time.Now().UnixMilli()
 	index, err := i.leader.LinearizableRead(ctx)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -751,7 +818,7 @@ func (i *Internal) ForwardLeaseRead(
 	if i.lastCommitTimestamp != nil {
 		lastCommitTS = i.lastCommitTimestamp()
 	}
-	return &pb.ForwardLeaseReadResponse{AppliedIndex: index, LastCommitTs: lastCommitTS}, nil
+	return &pb.ForwardLeaseReadResponse{AppliedIndex: index, LastCommitTs: lastCommitTS, LeaderUnixMillis: instant}, nil
 }
 
 func forwardedAdminProposalResponseError(result *raftengine.ProposalResult) error {
@@ -780,6 +847,9 @@ func (i *Internal) RelayPublish(_ context.Context, req *pb.RelayPublishRequest) 
 }
 
 func (i *Internal) ExportRangeVersions(req *pb.ExportRangeVersionsRequest, stream pb.Internal_ExportRangeVersionsServer) error {
+	if req != nil && req.GetOnlineJobId() != 0 {
+		return i.exportOnlineMigration(req, stream)
+	}
 	if err := i.validateExportRangeVersionsRequest(req); err != nil {
 		return err
 	}
@@ -815,7 +885,7 @@ func exportRangeVersionsRequestRouteUnbounded(req *pb.ExportRangeVersionsRequest
 
 func (i *Internal) streamExportRangeVersions(req *pb.ExportRangeVersionsRequest, stream pb.Internal_ExportRangeVersionsServer) error {
 	opts := i.exportRangeVersionsOptions(req)
-	for {
+	for pages := uint32(1); ; pages++ {
 		result, err := i.store.ExportVersions(stream.Context(), opts)
 		if err != nil {
 			return errors.WithStack(err)
@@ -834,7 +904,9 @@ func (i *Internal) streamExportRangeVersions(req *pb.ExportRangeVersionsRequest,
 		if err := stream.Send(resp); err != nil {
 			return errors.WithStack(err)
 		}
-		if result.Done {
+		// A caller that checkpoints one page must not trigger another scan
+		// while cancelling this stream. Preserve the resumable cursor/Done.
+		if result.Done || (req.GetMaxPages() != 0 && pages >= req.GetMaxPages()) {
 			return nil
 		}
 		opts.Cursor = result.NextCursor
@@ -903,7 +975,7 @@ func (i *Internal) ImportRangeVersions(ctx context.Context, req *pb.ImportRangeV
 	}
 	result, err := i.proposeMigrationImport(ctx, req)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, onlineMigrationRPCError(err)
 	}
 	if i.clock != nil && result.MaxImportedTS > 0 {
 		i.clock.Observe(result.MaxImportedTS)
@@ -979,7 +1051,7 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 		return nil, err
 	}
 	if err := i.proposeTargetStagedReadiness(ctx, req); err != nil {
-		return nil, errors.WithStack(err)
+		return nil, onlineMigrationRPCError(err)
 	}
 	if req.GetArmed() && i.clock != nil {
 		floor := req.GetMinWriteTsExclusive()
@@ -1963,4 +2035,28 @@ func (i *Internal) forwardedTxnCommitTS(ctx context.Context, startTS uint64) (ui
 		return 0, errors.WithStack(ErrTxnTimestampOverflow)
 	}
 	return commitTS, nil
+}
+
+func forwardRawNotSubmitted(reqs []*pb.Request, err error, commitAttempt bool) bool {
+	if len(reqs) != 1 || reqs[0] == nil || reqs[0].IsTxn || reqs[0].Phase != pb.Phase_NONE {
+		return false
+	}
+	if commitAttempt {
+		return kv.IsDataRequestNotSubmitted(err)
+	}
+	return kv.IsMigrationAdmissionRejection(err)
+}
+
+func (i *Internal) decorateOnlineMigrationProbe(ctx context.Context, req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse) {
+	if store.OnlineMigrationSupported(i.store) {
+		resp.OnlineCaptureVersion = store.OnlineMigrationVersion
+		if err := i.decorateOnlineSourceGeneration(ctx, req, resp); err != nil {
+			resp.Ready = false
+		}
+	}
+	if req.GetOnlineCaptureVersion() != 0 {
+		if err := i.probeOnlineMigration(ctx, req); err != nil {
+			resp.Ready = false
+		}
+	}
 }
