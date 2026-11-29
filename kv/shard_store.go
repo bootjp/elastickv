@@ -2350,6 +2350,15 @@ func (s *ShardStore) filesystemUsageKeyOwnedByGroup(key []byte, groupID uint64) 
 	return ok && owner.GroupID == groupID
 }
 
+const scanResultInitialCapacityLimit = 1024
+
+func scanResultInitialCapacity(limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	return min(limit, scanResultInitialCapacityLimit)
+}
+
 //nolint:cyclop // Owner-filtered pagination must advance both scan directions without returning stale rows.
 func (s *ShardStore) scanRouteAtWithFilesystemUsageOwnerFilter(
 	ctx context.Context,
@@ -2368,7 +2377,7 @@ func (s *ShardStore) scanRouteAtWithFilesystemUsageOwnerFilter(
 		return []*store.KVPair{}, nil
 	}
 
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	cursorStart := start
 	cursorEnd := end
 	for len(out) < limit {
@@ -2418,7 +2427,7 @@ func (s *ShardStore) scanKeyRouteAtWithFilesystemUsageOwnerFilter(
 		return [][]byte{}, nil
 	}
 
-	out := make([][]byte, 0, limit)
+	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		page, err := s.scanKeyRouteAtWithReadFence(ctx, route, cursor, end, limit, ts, true, readRouteVersion)
@@ -2623,7 +2632,7 @@ func (s *ShardStore) scanUnstagedKeysRouteAtLeader(
 	ts uint64,
 	readRouteVersion uint64,
 ) ([][]byte, error) {
-	out := make([][]byte, 0, limit)
+	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		keys, err := g.Store.ScanKeysAt(ctx, cursor, end, limit, ts)
@@ -2741,7 +2750,7 @@ func scanKeysWithRefill(
 		return [][]byte{}, nil
 	}
 
-	out := make([][]byte, 0, limit)
+	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		keys, err := scan(cursor, limit)
@@ -2853,7 +2862,7 @@ func (s *ShardStore) scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(
 	if !dedupeByKey {
 		return s.scanRouteAtDirectionWithReadFence(ctx, route, start, end, limit, ts, reverse, explicitGroup, readRouteVersion, routeStart, routeEnd)
 	}
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	scanStart := start
 	scanEnd := end
 	for len(out) < limit {
@@ -3616,7 +3625,7 @@ func (s *ShardStore) scanRouteAtForward(
 		return []*store.KVPair{}, nil
 	}
 
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		page, err := s.scanRouteAtForwardPage(ctx, route, g, cursor, end, limit, ts, explicitGroup, readRouteVersion, routeStart, routeEnd)
@@ -3998,7 +4007,7 @@ func (s *ShardStore) scanRouteWithStagedVisibility(
 	if err := ensureReadTSRetained(g.Store, ts); err != nil {
 		return nil, err
 	}
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	scanStart := bytes.Clone(start)
 	scanEnd := bytes.Clone(end)
 	for len(out) < limit {
