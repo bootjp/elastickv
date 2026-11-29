@@ -11,7 +11,9 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const leaderForwardTimeout = 5 * time.Second
@@ -31,11 +33,6 @@ const leaderProxyRetryInterval = 25 * time.Millisecond
 // leader, but its result was lost. The same logical mutation must not be sent
 // again without a durable operation identity and an authoritative resolution.
 var ErrTransactionOutcomeUnknown = errors.New("transaction outcome unknown")
-
-// Only the leader's structured rejection certifies a definitive OCC conflict.
-func isDefinitiveForwardConflict(err error) bool {
-	return IsForwardWriteConflict(err)
-}
 
 // LeaderProxy forwards transactional requests to the current raft leader when
 // the local node is not the leader.
@@ -249,6 +246,7 @@ func (p *LeaderProxy) runForwardCycle(callerCtx context.Context, parentCtx conte
 func isTerminalForwardError(err error) bool {
 	return errors.Is(err, ErrTransactionOutcomeUnknown) ||
 		errors.Is(err, store.ErrWriteConflict) ||
+		errors.Is(err, ErrRouteWriteFenced) ||
 		errors.Is(err, ErrTxnLocked) ||
 		errors.Is(err, ErrComposed1Violation) ||
 		errors.Is(err, ErrComposed1VersionGCd)
@@ -298,14 +296,16 @@ func (p *LeaderProxy) forward(callerCtx context.Context, parentCtx context.Conte
 	defer cancel()
 
 	resp, err := cli.Forward(ctx, &pb.ForwardRequest{
-		IsTxn:    reqs[0].IsTxn,
-		Requests: reqs,
+		IsTxn:                 reqs[0].IsTxn,
+		Requests:              reqs,
+		DecisionDetailVersion: ForwardDecisionSchemaVersion,
 	})
 	if err != nil {
 		// Preserve the breaker accounting, but caller cancellation is not
 		// evidence that the remote mutation did not commit.
-		_ = p.recordForwardFailure(callerCtx, identity, requestID, err)
-		return nil, classifyForwardRPCError(err, reqs)
+		classified := classifyForwardRPCError(err, reqs)
+		_ = p.recordForwardFailure(callerCtx, identity, requestID, forwardBreakerEvidence(err, classified))
+		return nil, classified
 	}
 	p.forwardBreaker.record(identity, requestID, nil, time.Now())
 	if !resp.Success {
@@ -315,17 +315,18 @@ func (p *LeaderProxy) forward(callerCtx context.Context, parentCtx context.Conte
 }
 
 func classifyForwardRPCError(err error, reqs []*pb.Request) error {
+	// Decoding a status can select one branch and discard another failed
+	// attempt. Only an isolated reply can supply a definitive verdict.
+	if !isolatedMutationFailure(err) {
+		return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
+	}
 	if phase, ok := ForwardFailurePhaseForRequests(reqs); ok {
 		reason, decision, valid := DecodeForwardDecisionStatus(err, phase)
-		if valid && decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN {
-			return &ForwardFailure{Reason: reason, Decision: decision}
-		}
-		if valid && phase == pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY &&
-			decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED &&
-			reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT {
-			// A possibly submitted earlier Forward attempt is terminal in
-			// runForwardCycle; it can never reach this later classification.
-			return errors.WithStack(store.ErrWriteConflict)
+		if valid {
+			if rawPreSubmissionDecision(reqs, reason, decision) {
+				return &dataRequestNotSubmitted{cause: ErrRouteWriteFenced}
+			}
+			return classifyValidatedForwardFailure(phase, reason, decision, ForwardOnePhaseDecisionEligible(reqs))
 		}
 	}
 	// Legacy ErrorInfo, malformed details, and unrecognized decisions do
@@ -333,8 +334,46 @@ func classifyForwardRPCError(err error, reqs []*pb.Request) error {
 	return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
 }
 
-func isDefinitiveForwardNotLeader(err error) bool {
-	return IsForwardNotLeader(err)
+func classifyValidatedForwardFailure(phase pb.ForwardFailurePhase, reason pb.ForwardFailureReason, decision pb.ForwardDecisionClass, onePhaseEligible bool) error {
+	if decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN {
+		return &ForwardFailure{Reason: reason, Decision: decision}
+	}
+	// A possibly submitted earlier Forward attempt is terminal in
+	// runForwardCycle; it can never reach a later definitive verdict.
+	if onePhaseEligible && phase == pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY &&
+		decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED {
+		switch reason {
+		case pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT:
+			return errors.WithStack(&ForwardApplyRejection{cause: store.ErrWriteConflict})
+		case pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE:
+			return errors.WithStack(&ForwardApplyRejection{cause: ErrRouteWriteFenced})
+		case pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED,
+			pb.ForwardFailureReason_FORWARD_FAILURE_REASON_NO_LEADER,
+			pb.ForwardFailureReason_FORWARD_FAILURE_REASON_INTERRUPTED,
+			pb.ForwardFailureReason_FORWARD_FAILURE_REASON_ABORTED:
+			return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
+		default:
+			return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
+		}
+	}
+	return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
+}
+
+// IsTransientReadBarrierError reports whether an unsuccessful read-only
+// barrier can be retried after a leader election or transport interruption.
+func IsTransientReadBarrierError(err error) bool {
+	if isTransientLeaderError(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// The caller may add group and filesystem context. Read the original
+	// wire status to match the exact response from older leaders.
+	var wire interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &wire) {
+		return false
+	}
+	st := wire.GRPCStatus()
+	return st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded ||
+		(st.Code() == codes.Unknown && st.Message() == "not leader")
 }
 
 func (p *LeaderProxy) forwardLeaseRead(callerCtx context.Context) (leaseReadResult, error) {
@@ -342,16 +381,26 @@ func (p *LeaderProxy) forwardLeaseRead(callerCtx context.Context) (leaseReadResu
 	ctx, cancel := context.WithDeadline(callerCtx, deadline)
 	defer cancel()
 	var lastErr error
-	for time.Now().Before(deadline) {
+	retriedUnavailable := false
+	for ctx.Err() == nil {
 		result, err := p.forwardLeaseReadOnce(ctx)
 		if err == nil {
 			return result, nil
 		}
 		lastErr = err
 		if !isTransientLeaderError(err) {
-			return leaseReadResult{}, err
+			// A healed partition can leave a reset connection in the pool.
+			// Re-resolve the leader and request a fresh fence once. No read
+			// can succeed until a leader answers the new RPC.
+			if status.Code(err) != codes.Unavailable || retriedUnavailable {
+				return leaseReadResult{}, err
+			}
+			retriedUnavailable = true
 		}
 		waitLeaderProxyBackoff(ctx, leaderProxyRetryInterval, deadline)
+	}
+	if err := callerCtx.Err(); err != nil {
+		return leaseReadResult{}, errors.WithStack(err)
 	}
 	if lastErr == nil {
 		lastErr = ErrLeaderNotFound
@@ -377,7 +426,8 @@ func (p *LeaderProxy) forwardLeaseReadOnce(parentCtx context.Context) (leaseRead
 	if err != nil {
 		return leaseReadResult{}, errors.WithStack(err)
 	}
-	return leaseReadResult{appliedIndex: resp.GetAppliedIndex(), lastCommitTS: resp.GetLastCommitTs()}, nil
+	return leaseReadResult{appliedIndex: resp.GetAppliedIndex(), lastCommitTS: resp.GetLastCommitTs(),
+		forwarded: true, leaderUnixMillis: resp.GetLeaderUnixMillis()}, nil
 }
 
 func (p *LeaderProxy) recordForwardFailure(callerCtx context.Context, identity leaderProxyIdentity, requestID uint64, err error) error {
@@ -398,4 +448,18 @@ func (p *LeaderProxy) Close() error {
 		return nil
 	}
 	return p.connCache.Close()
+}
+
+func rawPreSubmissionDecision(reqs []*pb.Request, reason pb.ForwardFailureReason, decision pb.ForwardDecisionClass) bool {
+	return len(reqs) == 1 && reqs[0] != nil && !reqs[0].IsTxn && reqs[0].Phase == pb.Phase_NONE &&
+		reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE && decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION
+}
+
+// An authenticated, phase-bound pre-submission fence reply is a healthy peer
+// response. Do not open the leader-wide breaker for an unavailable key range.
+func forwardBreakerEvidence(wire, classified error) error {
+	if IsDataRequestNotSubmitted(classified) {
+		return nil
+	}
+	return wire
 }

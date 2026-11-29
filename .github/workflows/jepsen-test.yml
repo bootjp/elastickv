@@ -8,6 +8,10 @@ concurrency:
 name: Jepsen Test
 permissions:
   contents: read
+# No fallback: module downloads must pass the malware blocklist.
+env:
+  GOPROXY: https://golang.flatt.tech
+
 jobs:
   test:
     # Every workload runs twice: once against the cleartext cluster and
@@ -80,6 +84,7 @@ jobs:
           go build -o /tmp/elastickv-bin .
           go build -o /tmp/elastickv-admin-bin ./cmd/elastickv-admin
           go build -o /tmp/elastickv-raftadmin-bin ./cmd/raftadmin
+          go build -o /tmp/jepsen-grpc-client ./cmd/jepsen-grpc-client
       - name: Warm Leiningen Maven cache
         working-directory: jepsen
         run: |
@@ -113,6 +118,15 @@ jobs:
         run: |
           scripts/jepsen-enable-encryption.sh /tmp/elastickv-admin-bin /tmp/elastickv-ci/kek.bin \
             127.0.0.1:50051 127.0.0.1:50052 127.0.0.1:50053
+      - name: Run public gRPC Elle workloads
+        working-directory: jepsen
+        timeout-minutes: 5
+        run: |
+          for api in raw transactional; do
+            timeout 120 ~/lein run -m elastickv.grpc-workload --local --host 127.0.0.1 \
+              --grpc-ports 50051,50052,50053 --grpc-api "$api" \
+              --time-limit 10 --rate 10 --concurrency 6 --key-count 8 --max-writes-per-key 16
+          done
       - name: Run Redis Jepsen workload against elastickv
         working-directory: jepsen
         timeout-minutes: 3
@@ -151,6 +165,21 @@ jobs:
             /tmp/dynamodb-seal-source.txt
           retention-days: 7
           if-no-files-found: ignore
+      - name: Reject removed filesystem mode argument
+        run: |
+          : > /tmp/filesystem-legacy-rejection.log
+          for argument in --filesystemStrict --filesystemStrict=true --filesystemStrict=false; do
+            if /tmp/elastickv-bin "$argument" > /tmp/filesystem-rejected-argument.log 2>&1; then
+              echo "removed argument was accepted: $argument" >&2
+              exit 1
+            fi
+            grep -Fq 'flag provided but not defined: -filesystemStrict' /tmp/filesystem-rejected-argument.log
+            printf 'argument=%s\n' "$argument" >> /tmp/filesystem-legacy-rejection.log
+            cat /tmp/filesystem-rejected-argument.log >> /tmp/filesystem-legacy-rejection.log
+          done
+      - name: Check adapter transitions (seed)
+        working-directory: jepsen
+        run: timeout 180 ~/lein run -m elastickv.protocol-transition-workload --phase seed --fixture "protocol-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Capture DynamoDB seal data and compacted snapshots
         timeout-minutes: 4
         run: bash scripts/ci-dynamodb-seal-restart-check.sh capture "${{ matrix.encryption }}"
@@ -183,6 +212,35 @@ jobs:
             fi
           done
           bash scripts/ci-jepsen-start-cluster.sh "$ENCRYPTION_MODE" restart
+      - name: Check adapter transitions (recover)
+        working-directory: jepsen
+        run: timeout 180 ~/lein run -m elastickv.protocol-transition-workload --phase recover --fixture "protocol-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Archive adapter transition histories
+        if: always()
+        run: |
+          bash scripts/archive-jepsen-store.sh jepsen/store/elastickv-protocol-seed /tmp/adapter-protocol-seed.tar.gz
+          bash scripts/archive-jepsen-store.sh jepsen/store/elastickv-protocol-recover /tmp/adapter-protocol-recover.tar.gz
+      - name: Upload adapter transition histories
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: adapter-protocol-transitions-encryption-${{ matrix.encryption }}
+          path: /tmp/adapter-protocol-*.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Verify mandatory journal mode on initial and restarted mounts
+        run: |
+          : > /tmp/filesystem-mount-modes.txt
+          for node in 1 2 3; do
+            log="/tmp/elastickv-demo-n${node}.log"
+            lines=$(grep 'filesystem FUSE mounted' "$log")
+            test "$(printf '%s\n' "$lines" | wc -l)" -ge 2
+            if printf '%s\n' "$lines" | grep -qv 'strict=true'; then
+              echo "node $node used a non-journaled mount" >&2
+              exit 1
+            fi
+            printf '%s\n' "$lines" >> /tmp/filesystem-mount-modes.txt
+          done
       - name: Verify DynamoDB seal data after snapshot restart
         timeout-minutes: 5
         run: bash scripts/ci-dynamodb-seal-restart-check.sh verify
@@ -375,6 +433,23 @@ jobs:
             --time-limit 30 --rate 5 --concurrency 6 \
             --key-count 12 --max-writes-per-key 16 \
             --mount-dirs /tmp/elastickv-ci/fs-n1,/tmp/elastickv-ci/fs-n2,/tmp/elastickv-ci/fs-n3
+      - name: Archive all adapter Elle evidence
+        if: always()
+        run: |
+          printf 'run_sha=%s\nencryption=%s\n' "$GITHUB_SHA" "${{ matrix.encryption }}" > /tmp/elle-source.txt
+          bash scripts/archive-jepsen-store.sh jepsen/store /tmp/elle-adapter-histories.tar.gz
+      - name: Upload all adapter Elle evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: elle-adapter-histories-encryption-${{ matrix.encryption }}
+          path: |
+            /tmp/elle-adapter-histories.tar.gz
+            /tmp/elle-source.txt
+            /tmp/filesystem-mount-modes.txt
+            /tmp/filesystem-legacy-rejection.log
+          retention-days: 14
+          if-no-files-found: error
       - name: Archive Jepsen store on filesystem failure
         if: failure()
         run: bash scripts/archive-jepsen-store.sh jepsen/store /tmp/jepsen-store-filesystem.tar.gz
