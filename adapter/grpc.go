@@ -218,18 +218,24 @@ func (r *GRPCServer) grpcServesScanTargets(targets []kv.ReadFenceTarget) bool {
 }
 
 func (r *GRPCServer) RawGet(ctx context.Context, req *pb.RawGetRequest) (response *pb.RawGetResponse, err error) {
-	defer func() { err = projectRawReadHandoffError(err) }()
+	var readTS uint64
+	defer func() {
+		err = projectRawReadHandoffError(err)
+		r.traceRawGet(ctx, req, readTS, response, err)
+	}()
 	return retryRawReadHandoff(ctx, req, func(ctx context.Context) (*pb.RawGetResponse, error) {
+		readTS = 0
 		readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
 		defer readRequest.Close()
 		ctx = readRequest.Context()
 		if err := r.requireReadReady(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		readTS, err := r.resolveRawReadSnapshot(ctx, req.GetTs(), req.GetGroupId(), req.GetKey())
+		resolvedTS, err := r.resolveRawReadSnapshot(ctx, req.GetTs(), req.GetGroupId(), req.GetKey())
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
+		readTS = resolvedTS
 
 		var v []byte
 		if fenceGetter, ok := r.store.(rawReadFenceGetter); ok {
@@ -755,7 +761,8 @@ func storeKeysFromKVPairs(kvs []*store.KVPair) [][]byte {
 	return keys
 }
 
-func (r *GRPCServer) RawPut(ctx context.Context, req *pb.RawPutRequest) (*pb.RawPutResponse, error) {
+func (r *GRPCServer) RawPut(ctx context.Context, req *pb.RawPutRequest) (response *pb.RawPutResponse, err error) {
+	defer func() { r.traceRawPut(ctx, req, response, err) }()
 	if err := validatePublicMutationKey(req.GetKey()); err != nil {
 		return nil, err
 	}

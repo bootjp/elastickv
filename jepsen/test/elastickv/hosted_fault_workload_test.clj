@@ -99,6 +99,8 @@
         (is (= port (get-in test [:db :opts port-key])))
         (is (= "n1=n1:50051,n2=n2:50051,n3=n3:50051"
                (get-in test [:db :opts :bootstrap-members])))
+        (is (= (when (= :grpc-raw adapter) "1")
+               (get-in test [:db :opts :server-env "ELASTICKV_RAW_TRACE"])))
         (is (= (zipmap nodes (repeat port)) (get-in test [:client :delegate :node->port])))
         (is (nil? (:final-generator test)))
         (when (= :sqs-htfifo adapter)

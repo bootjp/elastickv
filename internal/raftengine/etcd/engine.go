@@ -22,6 +22,7 @@ import (
 	"github.com/bootjp/elastickv/internal/monoclock"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/rawtrace"
 	"github.com/cockroachdb/errors"
 	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	etcdraft "go.etcd.io/raft/v3"
@@ -3361,10 +3362,19 @@ func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) 
 	req, ok, mismatched := e.popPendingProposalMatching(id, sha256.Sum256(payload))
 	if mismatched {
 		slog.Warn("raft proposal receipt payload mismatch",
+			slog.Uint64("group_id", e.groupID),
 			slog.Uint64("proposal_id", id), slog.Uint64("entry_index", commitIndex))
 	}
 	if !ok {
 		return
+	}
+	if rawtrace.Enabled() {
+		slog.Warn("raft proposal receipt trace",
+			slog.Uint64("group_id", e.groupID),
+			slog.Uint64("proposal_id", id),
+			slog.Uint64("entry_index", commitIndex),
+			slog.Bool("apply_response_nil", response == nil),
+		)
 	}
 	req.done <- proposalResult{
 		result: &raftengine.ProposalResult{
