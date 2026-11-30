@@ -3358,7 +3358,11 @@ func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) 
 	if !ok {
 		return
 	}
-	req, ok := e.popPendingProposalMatching(id, sha256.Sum256(payload))
+	req, ok, mismatched := e.popPendingProposalMatching(id, sha256.Sum256(payload))
+	if mismatched {
+		slog.Warn("raft proposal receipt payload mismatch",
+			slog.Uint64("proposal_id", id), slog.Uint64("entry_index", commitIndex))
+	}
 	if !ok {
 		return
 	}
@@ -3373,17 +3377,20 @@ func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) 
 // A proposal ID is local to an engine process. An entry from another leader
 // can carry the same ID, so the applied payload must also match before the
 // waiting caller receives a success receipt.
-func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposalRequest, bool) {
+func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposalRequest, bool, bool) {
 	e.pending.Lock()
 	defer e.pending.Unlock()
 	req, ok := e.pendingProposals[id]
+	if !ok {
+		return proposalRequest{}, false, false
+	}
 	// Zero is reserved for legacy in-package fixtures. Production proposals
 	// always receive a digest in ownedNativeProposal.
-	if !ok || (req.payloadDigest != ([32]byte{}) && req.payloadDigest != digest) {
-		return proposalRequest{}, false
+	if req.payloadDigest != ([32]byte{}) && req.payloadDigest != digest {
+		return proposalRequest{}, false, true
 	}
 	delete(e.pendingProposals, id)
-	return req, true
+	return req, true, false
 }
 
 // applyConfigChange runs the four-step apply-loop sequence from
