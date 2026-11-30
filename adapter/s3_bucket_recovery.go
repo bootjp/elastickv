@@ -26,12 +26,17 @@ func (s *S3Server) runBucketCleanupRecovery(ctx context.Context, generation uint
 		case <-timer.C:
 		}
 		err := s.recoverPendingBucketDeletes(ctx)
+		failureMessage := "s3 bucket cleanup recovery failed"
+		if err == nil {
+			err = s.recoverPendingS3Migrations(ctx)
+			failureMessage = "s3 migration recovery failed"
+		}
 		if ctx.Err() != nil {
 			return
 		}
 		s.setBlobGCReadyIfCurrent(ctx, generation, err == nil)
 		if err != nil {
-			slog.WarnContext(ctx, "s3 bucket cleanup recovery failed", "err", err)
+			slog.WarnContext(ctx, failureMessage, "err", err)
 		}
 		// A cluster can open its stores before electing its first leader.
 		// Retry the fenced scan without waiting a full maintenance period.
