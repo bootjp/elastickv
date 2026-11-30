@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -216,33 +217,77 @@ func (c *phaseDAcceptanceCluster) placeLeader(t *testing.T, group, target int) {
 		require.True(t, ok)
 		admins[n] = admin
 	}
-	require.Eventually(t, func() bool {
-		current := c.currentLeader(group)
-		if current == -1 {
-			return false
-		}
-		if current == target {
-			for _, node := range c.nodes {
-				if node.results[group].Engine.Leader().ID != c.nodes[target].id {
-					return false
-				}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := waitForPhaseDLeader(ctx, target, func() int { return c.currentLeader(group) }, func() bool {
+		for _, node := range c.nodes {
+			if node.results[group].Engine.Leader().ID != c.nodes[target].id {
+				return false
 			}
-			return true
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := admins[current].TransferLeadershipToServer(ctx, c.nodes[target].id, c.nodes[target].listeners[group].Addr().String())
-		cancel()
-		if err != nil {
-			t.Logf("group %d leadership transfer from %s to %s: %v", group, c.nodes[current].id, c.nodes[target].id, err)
-		}
-		return false
-	}, 20*time.Second, 20*time.Millisecond, "group %d must be led by %s", group, c.nodes[target].id)
+		return true
+	}, func(ctx context.Context, current int) error {
+		return admins[current].TransferLeadershipToServer(ctx, c.nodes[target].id, c.nodes[target].listeners[group].Addr().String())
+	})
+	require.NoError(t, err, "group %d must be led by %s", group, c.nodes[target].id)
 	configuration, err := c.nodes[target].results[group].Engine.Configuration(context.Background())
 	require.NoError(t, err)
 	require.Len(t, configuration.Servers, 3)
 	for _, member := range configuration.Servers {
 		require.Equal(t, "voter", member.Suffrage)
 	}
+}
+
+func waitForPhaseDLeader(ctx context.Context, target int, currentLeader func() int, converged func() bool, transfer func(context.Context, int) error) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var lastTransferErr error
+	for ctx.Err() == nil {
+		current := currentLeader()
+		if current == target && converged() && ctx.Err() == nil {
+			return nil
+		}
+		if current >= 0 && current != target {
+			attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			lastTransferErr = transfer(attemptCtx, current)
+			cancel()
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return fmt.Errorf("leader placement: %w", errors.Join(ctx.Err(), lastTransferErr))
+}
+
+func TestPhaseDAcceptanceLeaderPlacementRetriesTransferFailure(t *testing.T) {
+	leader, attempts := 0, 0
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := waitForPhaseDLeader(ctx, 1, func() int { return leader }, func() bool { return leader == 1 }, func(context.Context, int) error {
+		attempts++
+		if attempts == 1 {
+			return fmt.Errorf("injected transfer abort")
+		}
+		leader = 1
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+}
+
+func TestPhaseDAcceptanceLeaderPlacementWaitsForTransferCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	active := false
+	err := waitForPhaseDLeader(ctx, 1, func() int { return 0 }, func() bool { return false }, func(attemptCtx context.Context, _ int) error {
+		active = true
+		<-attemptCtx.Done()
+		active = false
+		return attemptCtx.Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.False(t, active)
 }
 
 func (c *phaseDAcceptanceCluster) close(t *testing.T) {
