@@ -3488,20 +3488,12 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 
 	logs := make([]*pb.Request, 0, len(gids))
 	for _, gid := range gids {
-		ts, err := c.rawLogTimestamp(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
 		muts := grouped[gid]
-		if ts != 0 {
-			if err := c.ensureMutationsWriteAllowedWithBypass(muts, ts, bypassKeysByGroup[gid]); err != nil {
-				return nil, nil, err
-			}
-		}
+		// Keep Ts unset until the data-group leader accepts the request.
+		// The ingress node may be a paused follower with an older HLC.
 		request := &pb.Request{
 			IsTxn:                false,
 			Phase:                pb.Phase_NONE,
-			Ts:                   ts,
 			Mutations:            muts,
 			ObservedRouteVersion: reqs.ObservedRouteVersion,
 			WriteFenceBypassKeys: bypassKeysByGroup[gid],
@@ -3512,13 +3504,6 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 		logs = append(logs, request)
 	}
 	return logs, gids, nil
-}
-
-func (c *ShardedCoordinator) rawLogTimestamp(ctx context.Context) (uint64, error) {
-	if _, ok := resolveTimestampAllocator(c.tsAllocator); ok {
-		return 0, nil
-	}
-	return c.allocateTimestamp(ctx, "allocate sharded raw log ts")
 }
 
 func (c *ShardedCoordinator) stampRawRequestTimestamps(ctx context.Context, reqs []*pb.Request) error {
