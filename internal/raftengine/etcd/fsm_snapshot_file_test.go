@@ -703,6 +703,23 @@ func TestVerifyFSMSnapshotFileGood(t *testing.T) {
 	require.NoError(t, verifyFSMSnapshotFile(path, crc))
 }
 
+func TestComputeFSMSnapshotPayloadCRCShortRead(t *testing.T) {
+	t.Parallel()
+	payload := bytes.Repeat([]byte{0xa5}, fsmSnapshotCRCReadBufferSize+1)
+	crc, path := writeFSMFileForTest(t, t.TempDir(), 10, payload)
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+
+	fileSize := int64(len(payload)) + fsmFooterSize
+	computed, err := computeFSMSnapshotPayloadCRC(f, fileSize)
+	require.NoError(t, err)
+	require.Equal(t, crc, computed)
+
+	_, err = computeFSMSnapshotPayloadCRC(f, fileSize+fsmFooterSize+1)
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestVerifyFSMSnapshotFileTokenMismatch(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
