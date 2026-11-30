@@ -1,5 +1,5 @@
 ARG GO_VERSION
-FROM eclipse-temurin:25-jdk-jammy AS java
+FROM eclipse-temurin:21-jdk-jammy AS java
 FROM golang:${GO_VERSION}-bookworm
 # No direct fallback around the module blocklist.
 ENV GOPROXY=https://golang.flatt.tech
