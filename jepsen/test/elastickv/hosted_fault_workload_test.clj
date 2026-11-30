@@ -106,6 +106,12 @@
         (when (= :sqs-htfifo adapter)
           (is (string? (:sqs-observation-clock-id test))))))))
 
+(deftest grpc-raw-trace-preserves-existing-server-environment
+  (let [test (hosted/hosted-fault-test (assoc opts :adapter :grpc-raw :s3-offload true))]
+    (is (= {"ELASTICKV_S3_BLOB_OFFLOAD" "true"
+            "ELASTICKV_RAW_TRACE" "1"}
+           (get-in test [:db :opts :server-env])))))
+
 (defn adapter-history [adapter]
   (mapv (fn [op]
           (if (= :nemesis (:process op))

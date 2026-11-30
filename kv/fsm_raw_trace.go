@@ -9,6 +9,8 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+const rawApplyRejected = "rejected"
+
 // traceRawApply runs after the FSM has returned its per-request verdict. For a
 // batched entry, this is after the store's atomic batch commit. It never logs
 // original keys or values; this trace is enabled only for hosted grpc-raw Jepsen.
@@ -81,11 +83,11 @@ func rawApplyTraceOutcome(response any, offset int) string {
 		if offset < len(result.results) && result.results[offset] == nil {
 			return "committed"
 		}
-		return "rejected"
+		return rawApplyRejected
 	case *haltApplyResponse:
 		return "halted"
 	case error:
-		return "rejected"
+		return rawApplyRejected
 	default:
 		return "unknown"
 	}
