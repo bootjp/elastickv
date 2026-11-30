@@ -2,14 +2,79 @@ package kv
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+type promotingRawEngine struct {
+	*testEngine
+	stateChecks atomic.Int32
+}
+
+func (e *promotingRawEngine) State() raftengine.State {
+	if e.stateChecks.Add(1) == 1 {
+		return raftengine.StateFollower
+	}
+	return raftengine.StateLeader
+}
+
+func TestShardedRawWriteStampsAfterFollowerPromotion(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &promotingRawEngine{testEngine: newStubLeaderEngine()}
+	proposed := make(chan []byte, 1)
+	engine.ProposeFunc = func(_ context.Context, data []byte) (*raftengine.ProposalResult, error) {
+		proposed <- append([]byte(nil), data...)
+		return &raftengine.ProposalResult{CommitIndex: 1}, nil
+	}
+	group := &ShardGroup{Engine: engine, Store: st}
+	proxy := NewLeaderProxyForShardGroup(group)
+	t.Cleanup(proxy.tm.Close)
+	clock := NewHLC()
+	clock.SetPhysicalCeiling(time.Now().Add(20 * time.Second).UnixMilli())
+	coord := NewShardedCoordinator(distribution.NewEngine(), map[uint64]*ShardGroup{1: group}, 1, clock, st)
+	// The first leadership check happens before the proxy selects its path.
+	engine.stateChecks.Store(0)
+	txn := &leaseRefreshingTxn{inner: proxy, g: group, coord: coord, groupID: 1}
+	req := &pb.Request{Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("k"), Value: []byte("v")}}}
+	_, err := txn.commitAdmitted(t.Context(), []*pb.Request{req})
+	require.NoError(t, err)
+	require.Greater(t, engine.stateChecks.Load(), int32(1))
+	logs, err := decodeRaftRequests(<-proposed)
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.NotZero(t, logs[0].Ts, "the promoted leader must stamp before proposing")
+}
+
+func TestShardedRawWriteChecksFloorAfterFollowerPromotion(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &promotingRawEngine{testEngine: newStubLeaderEngine()}
+	var proposals atomic.Int32
+	engine.ProposeFunc = func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+		proposals.Add(1)
+		return &raftengine.ProposalResult{CommitIndex: 1}, nil
+	}
+	group := &ShardGroup{Engine: engine, Store: st}
+	proxy := NewLeaderProxyForShardGroup(group)
+	t.Cleanup(proxy.tm.Close)
+	coord := NewShardedCoordinator(newMigrationFloorEngine(t, testTSOInitialBase),
+		map[uint64]*ShardGroup{1: group}, 1, NewHLC(), st).
+		WithTSOAllocator(&fakeTSOAllocator{nextBase: testTSOInitialBase, leader: true})
+	engine.stateChecks.Store(0)
+	txn := &leaseRefreshingTxn{inner: proxy, g: group, coord: coord, groupID: 1}
+	req := &pb.Request{Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("z"), Value: []byte("v")}}}
+	_, err := txn.commitAdmitted(t.Context(), []*pb.Request{req})
+	require.ErrorIs(t, err, ErrRouteWriteTimestampTooLow)
+	require.Zero(t, proposals.Load(), "write below the route floor must not reach Raft")
+}
 
 func TestShardedRawRequestLeavesTimestampForGroupLeader(t *testing.T) {
 	engine := distribution.NewEngine()

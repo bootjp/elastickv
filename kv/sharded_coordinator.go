@@ -331,7 +331,7 @@ func (t *leaseRefreshingTxn) commitAdmitted(ctx context.Context, reqs []*pb.Requ
 
 func (t *leaseRefreshingTxn) commitWithLocalStamp(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, uint64, error) {
 	if proxy, ok := t.inner.(*LeaderProxy); ok {
-		resp, err := proxy.commitWithLocalStamp(ctx, reqs, t.stampLeaderIssuedTxnForVerifiedLocalCommit)
+		resp, err := proxy.commitWithLocalStamp(ctx, reqs, t.stampRequestsForVerifiedLocalCommit)
 		return resp, 0, err
 	}
 	commitTS, err := t.stampLeaderIssuedTxnForLocalCommit(ctx, reqs)
@@ -340,6 +340,17 @@ func (t *leaseRefreshingTxn) commitWithLocalStamp(ctx context.Context, reqs []*p
 	}
 	resp, err := t.inner.Commit(ctx, reqs)
 	return resp, commitTS, errors.WithStack(err)
+}
+
+func (t *leaseRefreshingTxn) stampRequestsForVerifiedLocalCommit(ctx context.Context, reqs []*pb.Request) (uint64, error) {
+	// The ingress may have seen a follower before the proxy verified that it
+	// became leader. Stamp raw writes on this verified local path too.
+	if t != nil && t.coord != nil && hasUnstampedRawRequests(reqs) {
+		if err := t.coord.stampRawRequestTimestamps(ctx, reqs); err != nil {
+			return 0, markDataRequestNotSubmitted(reqs, err)
+		}
+	}
+	return t.stampLeaderIssuedTxnForVerifiedLocalCommit(ctx, reqs)
 }
 
 // A seal can observe a follower in dispatchTxn and then reach this wrapper
