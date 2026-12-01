@@ -59,13 +59,10 @@ jobs:
             ~/.m2/repository
             ~/.lein
           key: ${{ runner.os }}-maven-${{ hashFiles('jepsen/project.clj') }}
-      - name: Install Leiningen if absent
+      - name: Install pinned Leiningen
         run: |
-          if ! command -v lein >/dev/null; then
-            curl -fL --retry 5 --retry-all-errors https://raw.githubusercontent.com/technomancy/leiningen/stable/bin/lein -o "$RUNNER_TEMP/lein"
-            chmod +x "$RUNNER_TEMP/lein"
-            echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-          fi
+          bash scripts/install-leiningen.sh "$RUNNER_TEMP/lein"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Check the preflight oracle
         working-directory: jepsen
         run: lein test elastickv.split-preflight-workload-test
