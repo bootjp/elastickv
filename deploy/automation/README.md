@@ -84,9 +84,11 @@ The verified Go sources in the same directory must contain no reintroduced old
 spelling or preexisting new spelling. Package siblings are collected only for
 potential marker renames and stay within the same file and byte budgets.
 Initializers that reference identifiers (including `iota`) are not eligible;
-textual equality does not prove their values. Its complete initializer and declaration kind must remain unchanged. Explicit
-types must match; a standalone untyped decimal `const` may acquire a fixed-width
-unsigned type only if that identical literal fits. Arbitrary renames, ambiguous
+textual equality does not prove their values. Its complete initializer, declaration
+kind and type must remain unchanged, including whether the constant is untyped.
+Giving an untyped constant an explicit type can change interface/generic encoder
+widths even when the literal fits, so it requires a separate compatibility profile.
+Arbitrary renames, ambiguous
 spellings, mutable variable renames or duplicate declarations cannot justify the exception. Value changes,
 explicit type changes, removals and incomplete initializers still block. A matched
 rename is recorded as attention, not a proof of call-site semantic equivalence.

@@ -178,7 +178,7 @@ class SourceAuditTests(unittest.TestCase):
         for old, new in [
             (
                 "const forwardDecisionSchemaVersion = 1",
-                "const ForwardDecisionSchemaVersion uint32 = 1",
+                "const ForwardDecisionSchemaVersion = 1",
             ),
             (
                 "const snapshotFormatVersion uint32 = 1",
@@ -338,6 +338,8 @@ class SourceAuditTests(unittest.TestCase):
 
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
+            ("const snapshotVersion = 1", "const SnapshotVersion uint32 = 1"),
+            ("const snapshotVersion uint32 = 1", "const SnapshotVersion = 1"),
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),
             ("const snapshotVersion = 1", "const SnapshotVersion uint32 = 2"),
             ("const snapshotVersion uint32 = 1", "const SnapshotVersion uint64 = 1"),

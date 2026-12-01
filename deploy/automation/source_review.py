@@ -135,25 +135,12 @@ def version_literals(text):
 
 
 def same_marker_value(old, new):
-    if old["expression"] is None or (
-        old["expression"] != new["expression"] or old["kind"] != new["kind"]
-    ):
-        return False
-    if old["type"] == new["type"]:
-        return True
-    # Do not evaluate expressions or equate different explicit wire widths.
-    # A standalone untyped decimal const may acquire a fixed unsigned type
-    # only if the identical literal is representable. Call-site semantics
-    # still require source review, exact CI and isolated runtime evidence.
-    bits = re.fullmatch(r"uint(8|16|32|64)", new["type"] or "")
-    if (
-        old["kind"] == "const"
-        and old["type"] is None
-        and bits
-        and re.fullmatch(r"0|[1-9][0-9]{0,19}", old["expression"])
-    ):
-        return int(old["expression"]) < 1 << int(bits[1])
-    return False
+    return (
+        old["expression"] is not None
+        and old["expression"] == new["expression"]
+        and old["kind"] == new["kind"]
+        and old["type"] == new["type"]
+    )
 
 
 def retained_marker(name, old, new):
