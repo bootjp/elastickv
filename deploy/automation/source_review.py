@@ -119,7 +119,7 @@ def code_lines(text):
     ]
 
 
-def version_literals(text):
+def source_analysis(text):
     process = subprocess.run(
         ["elastickv-go-source-markers"],
         input=text.encode("utf-8"),
@@ -128,6 +128,10 @@ def version_literals(text):
         check=True,
     )
     return json.loads(process.stdout)
+
+
+def version_literals(text):
+    return source_analysis(text)["markers"]
 
 
 def same_marker_value(old, new):
@@ -165,6 +169,10 @@ def retained_marker(name, old, new):
         if (
             old[name]["kind"] == new[target]["kind"] == "const"
             and old[name]["count"] == new[target]["count"] == 1
+            and all(
+                t is None or re.fullmatch(r"uint(?:8|16|32|64)", t)
+                for t in (old[name]["type"], new[target]["type"])
+            )
             and same_marker_value(old[name], new[target])
             and old[name]["literal"]
             and new[target]["literal"]
@@ -173,7 +181,7 @@ def retained_marker(name, old, new):
     return None
 
 
-def unique_package_marker(path, name, forbidden, tree, contents):
+def unique_package_marker(path, name, forbidden, tree, contents, explicit_type=None):
     directory = pathlib.PurePosixPath(path).parent
     key = name[0].lower() + name[1:]
     count = 0
@@ -195,7 +203,10 @@ def unique_package_marker(path, name, forbidden, tree, contents):
         # This deliberately also blocks leftover references and comments.
         if re.search(r"\b" + re.escape(forbidden) + r"\b", text):
             return False
-        markers = version_literals(text)
+        analysis = source_analysis(text)
+        if explicit_type and explicit_type in (analysis["types"] or []):
+            return False
+        markers = analysis["markers"]
         count += sum(
             value["count"]
             for marker, value in markers.items()
@@ -388,9 +399,21 @@ def analyze(
                     target is not None
                     and target != name
                     and not (
-                        unique_package_marker(prior, name, target, old_tree, old_files)
+                        unique_package_marker(
+                            prior,
+                            name,
+                            target,
+                            old_tree,
+                            old_files,
+                            old_versions[name]["type"],
+                        )
                         and unique_package_marker(
-                            path, target, name, new_tree, new_files
+                            path,
+                            target,
+                            name,
+                            new_tree,
+                            new_files,
+                            new_versions[target]["type"],
                         )
                     )
                 ):

@@ -309,6 +309,33 @@ class SourceAuditTests(unittest.TestCase):
         )
         self.assertEqual("blocked", report["decision"])
 
+    def test_marker_rename_rejects_unresolved_explicit_types(self):
+        for old_type, new_type in [("float32", "float64"), ("uint32", "uint64")]:
+            report = self.assess(
+                "kv/format.go",
+                f"type Version = {old_type}\nconst snapshotVersion Version = 16777217",
+                f"type Version = {new_type}\nconst SnapshotVersion Version = 16777217",
+            )
+            self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_rejects_shadowed_unsigned_types_in_siblings(self):
+        old = {
+            "kv/format.go": b"package kv\nconst snapshotVersion uint32 = 1\n",
+            "kv/types.go": b"package kv\ntype uint32 = uint64\n",
+        }
+        new = {**old, "kv/format.go": b"package kv\nconst SnapshotVersion uint32 = 1\n"}
+        report = sr.analyze(
+            "example/database",
+            OLD,
+            NEW,
+            IMAGE,
+            [{"filename": "kv/format.go", "status": "modified"}],
+            (inventory(old), inventory(new)),
+            (old, new),
+            sr.DEFAULT_LIMITS,
+        )
+        self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),

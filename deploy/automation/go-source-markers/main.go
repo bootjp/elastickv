@@ -52,7 +52,7 @@ func nodeText(files *token.FileSet, node ast.Node) *string {
 	return &text
 }
 
-func markers(source []byte) map[string]marker {
+func parseSource(source []byte) (*token.FileSet, *ast.File, bool) {
 	files := token.NewFileSet()
 	var scan scanner.Scanner
 	scan.Init(files.AddFile("tokens.go", -1, len(source)), source, nil, 0)
@@ -61,6 +61,11 @@ func markers(source []byte) map[string]marker {
 		source = append([]byte("package audit\n"), source...)
 	}
 	file, err := parser.ParseFile(files, "source.go", source, parser.AllErrors)
+	return files, file, err == nil
+}
+
+func markers(source []byte) map[string]marker {
+	files, file, valid := parseSource(source)
 	result := make(map[string]marker)
 	if file == nil {
 		return result
@@ -75,7 +80,7 @@ func markers(source []byte) map[string]marker {
 			if !ok {
 				continue
 			}
-			collectValueMarkers(files, value, group.Tok, err == nil, result)
+			collectValueMarkers(files, value, group.Tok, valid, result)
 		}
 	}
 	return result
@@ -110,6 +115,31 @@ func literalExpression(expression ast.Expr) bool {
 	}
 }
 
+type sourceAnalysis struct {
+	Markers map[string]marker `json:"markers"`
+	Types   []string          `json:"types"`
+}
+
+func analyze(source []byte) sourceAnalysis {
+	result := sourceAnalysis{Markers: markers(source)}
+	_, file, _ := parseSource(source)
+	if file == nil {
+		return result
+	}
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range group.Specs {
+			if declared, ok := spec.(*ast.TypeSpec); ok {
+				result.Types = append(result.Types, declared.Name.Name)
+			}
+		}
+	}
+	return result
+}
+
 func main() {
 	const maxSourceBytes = 2 * 1024 * 1024
 	source, err := io.ReadAll(io.LimitReader(os.Stdin, maxSourceBytes+1))
@@ -117,7 +147,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "source exceeds parser input limit or could not be read")
 		os.Exit(1)
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(markers(source)); err != nil {
+	if err := json.NewEncoder(os.Stdout).Encode(analyze(source)); err != nil {
 		fmt.Fprintln(os.Stderr, "cannot encode markers:", err)
 		os.Exit(1)
 	}
