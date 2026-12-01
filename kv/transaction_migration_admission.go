@@ -26,6 +26,8 @@ func MigrationRequestAdmissionReady(tx Transactional) bool {
 	switch t := tx.(type) {
 	case *TransactionManager:
 		return migrationTransactionManagerReady(t)
+	case *forwardedGroupTransaction:
+		return migrationTransactionManagerReady(t.configuredManager())
 	case *LeaderProxy:
 		return t != nil && MigrationRequestAdmissionReady(t.tm)
 	case *leaseRefreshingTxn:
@@ -67,6 +69,7 @@ func (a *transactionMigrationAdmission) apply(ctx context.Context, proposer raft
 		if errors.Is(results[i], ErrVersionCASUnavailable) {
 			return 0, nil, results[i]
 		}
+		results[i] = markDataRequestNotSubmitted([]*pb.Request{req}, results[i])
 		if results[i] == nil {
 			accepted, positions = append(accepted, req), append(positions, i)
 		}

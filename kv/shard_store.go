@@ -158,7 +158,9 @@ func (s *ShardStore) awaitReadRouteVersion(ctx context.Context, requested uint64
 	for {
 		select {
 		case <-waitCtx.Done():
-			return errors.Wrapf(ErrReadRouteVersionUnavailable, "requested=%d current=%d: %v", requested, s.ReadRouteVersion(), waitCtx.Err())
+			// The wait ending explains the route lag. Keep one error cause so
+			// the receiver can classify it without masking a secondary failure.
+			return errors.Wrapf(ErrReadRouteVersionUnavailable, "requested=%d current=%d: %s", requested, s.ReadRouteVersion(), waitCtx.Err().Error())
 		case <-ticker.C:
 			if s.ReadRouteVersion() >= requested {
 				return nil
@@ -1164,15 +1166,20 @@ func (s *ShardStore) CommittedVersionAtWithReadFence(ctx context.Context, key []
 }
 
 func committedVersionAtForRoute(ctx context.Context, st store.MVCCStore, route distribution.Route, key []byte, commitTS uint64) (bool, error) {
+	if routeHasStagedVisibility(route) {
+		// Promotion atomically moves staged versions to live keys. Probe the
+		// shrinking staged side first so a move between reads cannot hide a
+		// committed version from both probes.
+		stagedKey := distribution.MigrationStagedDataKey(route.MigrationJobID, key)
+		exists, err := st.CommittedVersionAt(ctx, stagedKey, commitTS)
+		if err != nil {
+			return false, errors.WithStack(err)
+		}
+		if exists {
+			return true, nil
+		}
+	}
 	exists, err := st.CommittedVersionAt(ctx, key, commitTS)
-	if err != nil {
-		return false, errors.WithStack(err)
-	}
-	if exists || !routeHasStagedVisibility(route) {
-		return exists, nil
-	}
-	stagedKey := distribution.MigrationStagedDataKey(route.MigrationJobID, key)
-	exists, err = st.CommittedVersionAt(ctx, stagedKey, commitTS)
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -1717,6 +1724,10 @@ func (s *ShardStore) routesForScan(start []byte, end []byte) ([]distribution.Rou
 
 func (s *ShardStore) routesForScanWithVersion(start []byte, end []byte) ([]distribution.Route, bool, uint64) {
 	if routeStart, routeEnd, ok := s3keys.ManifestScanRouteBounds(start, end); ok {
+		routes, version := s.engine.GetIntersectingRoutesWithVersion(routeStart, routeEnd)
+		return routes, false, version
+	}
+	if routeStart, routeEnd, ok := s3keys.MigrationIntentScanRouteBounds(start, end); ok {
 		routes, version := s.engine.GetIntersectingRoutesWithVersion(routeStart, routeEnd)
 		return routes, false, version
 	}
@@ -2396,6 +2407,15 @@ func (s *ShardStore) filesystemUsageKeyOwnedByGroup(key []byte, groupID uint64) 
 	return ok && owner.GroupID == groupID
 }
 
+const scanResultInitialCapacityLimit = 1024
+
+func scanResultInitialCapacity(limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	return min(limit, scanResultInitialCapacityLimit)
+}
+
 //nolint:cyclop // Owner-filtered pagination must advance both scan directions without returning stale rows.
 func (s *ShardStore) scanRouteAtWithFilesystemUsageOwnerFilter(
 	ctx context.Context,
@@ -2414,7 +2434,7 @@ func (s *ShardStore) scanRouteAtWithFilesystemUsageOwnerFilter(
 		return []*store.KVPair{}, nil
 	}
 
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	cursorStart := start
 	cursorEnd := end
 	for len(out) < limit {
@@ -2464,7 +2484,7 @@ func (s *ShardStore) scanKeyRouteAtWithFilesystemUsageOwnerFilter(
 		return [][]byte{}, nil
 	}
 
-	out := make([][]byte, 0, limit)
+	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		page, err := s.scanKeyRouteAtWithReadFence(ctx, route, cursor, end, limit, ts, true, readRouteVersion)
@@ -2669,7 +2689,7 @@ func (s *ShardStore) scanUnstagedKeysRouteAtLeader(
 	ts uint64,
 	readRouteVersion uint64,
 ) ([][]byte, error) {
-	out := make([][]byte, 0, limit)
+	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		keys, err := g.Store.ScanKeysAt(ctx, cursor, end, limit, ts)
@@ -2787,7 +2807,7 @@ func scanKeysWithRefill(
 		return [][]byte{}, nil
 	}
 
-	out := make([][]byte, 0, limit)
+	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		keys, err := scan(cursor, limit)
@@ -2899,7 +2919,7 @@ func (s *ShardStore) scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(
 	if !dedupeByKey {
 		return s.scanRouteAtDirectionWithReadFence(ctx, route, start, end, limit, ts, reverse, explicitGroup, readRouteVersion, routeStart, routeEnd)
 	}
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	scanStart := start
 	scanEnd := end
 	for len(out) < limit {
@@ -3662,7 +3682,7 @@ func (s *ShardStore) scanRouteAtForward(
 		return []*store.KVPair{}, nil
 	}
 
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
 		page, err := s.scanRouteAtForwardPage(ctx, route, g, cursor, end, limit, ts, explicitGroup, readRouteVersion, routeStart, routeEnd)
@@ -4044,7 +4064,7 @@ func (s *ShardStore) scanRouteWithStagedVisibility(
 	if err := ensureReadTSRetained(g.Store, ts); err != nil {
 		return nil, err
 	}
-	out := make([]*store.KVPair, 0, limit)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	scanStart := bytes.Clone(start)
 	scanEnd := bytes.Clone(end)
 	for len(out) < limit {
@@ -5716,6 +5736,16 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, star
 	if g == nil || g.Txn == nil {
 		return errors.WithStack(store.ErrNotSupported)
 	}
+	manifest, found, err := localTwoGroupManifestForLock(ctx, g, primaryKey, startTS)
+	if err != nil {
+		return err
+	}
+	if found {
+		if g.twoGroupTerminalResolver == nil {
+			return errors.WithStack(ErrTwoGroupAdmission)
+		}
+		return g.twoGroupTerminalResolver(ctx, manifest, phase)
+	}
 	meta := &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
@@ -5726,7 +5756,7 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, star
 	for _, k := range keys {
 		muts = append(muts, &pb.Mutation{Op: pb.Op_PUT, Key: k})
 	}
-	_, err := g.Txn.Commit(ctx, []*pb.Request{{IsTxn: true, Phase: phase, Ts: startTS, Mutations: muts}})
+	_, err = g.Txn.Commit(ctx, []*pb.Request{{IsTxn: true, Phase: phase, Ts: startTS, Mutations: muts}})
 	return errors.WithStack(err)
 }
 
@@ -6517,11 +6547,14 @@ func (s *ShardStore) GroupCommittedTimestampFloor(ctx context.Context, groupID u
 	}
 	readCtx, cancel := context.WithTimeout(nonNilTSOContext(ctx), proxyForwardTimeout)
 	defer cancel()
-	if _, err := linearizableReadEngineCtx(readCtx, engine); err != nil {
+	readIndex, err := linearizableReadEngineCtx(readCtx, engine)
+	if err != nil {
 		return 0, errors.Wrapf(ErrTSOCommitFloorUnavailable,
 			"fence data group %d leader: %v", groupID, err)
 	}
-	return group.Store.LastCommitTS(), nil
+	ts := group.Store.LastCommitTS()
+	traceRawReadFloor(ctx, groupID, readIndex, ts)
+	return ts, nil
 }
 
 func (s *ShardStore) parallelCommittedTimestampFloor(ctx context.Context, ids []uint64) (uint64, error) {

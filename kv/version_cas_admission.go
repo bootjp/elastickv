@@ -84,7 +84,7 @@ func (t *TransactionManager) admitVersionCASRequest(ctx context.Context, req *pb
 	}
 	key := req.GetMutations()[1].GetKey()
 	if err := checkVersionCASMigrationRange(ctx, admission.store, key); err != nil {
-		return nil, errors.Join(ErrVersionCASUnavailable, err)
+		return nil, errors.Wrap(ErrVersionCASUnavailable, err.Error())
 	}
 	version, err := admitVersionCASRoute(ctx, admission.store, admission.groupID, key)
 	if err != nil {

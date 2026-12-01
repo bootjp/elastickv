@@ -55,13 +55,10 @@ func versionCASCatalogRoute(ctx context.Context, st store.MVCCStore, groupID uin
 // catalog again before changing data.
 func admitVersionCASRoute(ctx context.Context, st store.MVCCStore, groupID uint64, key []byte) (uint64, error) {
 	version, err := versionCASCatalogRoute(ctx, st, groupID, key, st.LastCommitTS(), 0)
-	if errors.Is(err, ErrRouteWriteFenced) {
-		// Admission has not submitted a request. Reserve the route-fence
-		// verdict for an indexed rejection.
-		return 0, errors.Wrapf(ErrVersionCASUnavailable, "%v", err)
-	}
 	if err != nil {
-		return 0, errors.Join(ErrVersionCASUnavailable, err)
+		// No user proposal exists at this boundary. Keep the diagnostic text,
+		// not a secondary apply verdict which would describe another scope.
+		return 0, errors.Wrap(ErrVersionCASUnavailable, err.Error())
 	}
 	return version, nil
 }

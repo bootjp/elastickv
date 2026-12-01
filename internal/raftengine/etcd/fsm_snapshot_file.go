@@ -42,6 +42,8 @@ const (
 
 	// fsmRestoreReadAhead is the bufio read-ahead size used when restoring .fsm files.
 	fsmRestoreReadAhead = 1 << 20 // 1 MiB
+	// fsmSnapshotCRCReadBufferSize bounds the buffer for checksum-only reads.
+	fsmSnapshotCRCReadBufferSize = 12 << 20 // 12 MiB
 
 	// fsmWriteBufSize is the bufio.Writer buffer size used when writing .fsm files.
 	fsmWriteBufSize = 1 << 20 // 1 MiB
@@ -365,10 +367,14 @@ func computeFSMSnapshotPayloadCRC(f *os.File, fileSize int64) (uint32, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, errors.WithStack(err)
 	}
-	payloadSize := fileSize - fsmFooterSize
+	payload := &io.LimitedReader{R: f, N: fileSize - fsmFooterSize}
 	h := crc32.New(crc32cTable)
-	if _, err := io.CopyN(h, f, payloadSize); err != nil {
+	bufSize := min(fsmSnapshotCRCReadBufferSize, max(1, payload.N))
+	if _, err := io.CopyBuffer(h, payload, make([]byte, bufSize)); err != nil {
 		return 0, errors.WithStack(err)
+	}
+	if payload.N != 0 {
+		return 0, errors.WithStack(io.EOF)
 	}
 	return h.Sum32(), nil
 }
@@ -397,12 +403,10 @@ func verifyFSMSnapshotFileWithToken(path string, tokenCRC uint32, checkToken boo
 			"file too small: %d bytes (minimum %d)", info.Size(), fsmMinFileSize)
 	}
 
-	payloadSize := info.Size() - fsmFooterSize
-	h := crc32.New(crc32cTable)
-	if _, err := io.CopyN(h, f, payloadSize); err != nil {
-		return errors.WithStack(err)
+	computed, err := computeFSMSnapshotPayloadCRC(f, info.Size())
+	if err != nil {
+		return err
 	}
-	computed := h.Sum32()
 
 	var footer uint32
 	if err := binary.Read(f, binary.BigEndian, &footer); err != nil {

@@ -27,6 +27,8 @@ type ShardGroup struct {
 	Store                store.MVCCStore
 	Txn                  Transactional
 	versionReadAdmission func(context.Context) error
+	// Installed only with the opt-in two-group coordinator. Never public Forward.
+	twoGroupTerminalResolver func(context.Context, *pb.TwoGroupPrepareManifest, pb.Phase) error
 	// TSOState is set only for reserved group 0. Keeping the applied floor and
 	// cutover marker next to the group's engine lets the leader allocator read
 	// consensus-owned state without treating the shared HLC mirror as durable.
@@ -303,7 +305,7 @@ func (t *leaseRefreshingTxn) commitAdmitted(ctx context.Context, reqs []*pb.Requ
 		return nil, err
 	}
 	if err := t.stampRawTimestampsForLocalCommit(ctx, reqs); err != nil {
-		return nil, err
+		return nil, markDataRequestNotSubmitted(reqs, err)
 	}
 	resp, leaderCommitTS, err := t.commitWithLocalStamp(ctx, reqs)
 	if err != nil {
@@ -332,7 +334,7 @@ func (t *leaseRefreshingTxn) commitAdmitted(ctx context.Context, reqs []*pb.Requ
 
 func (t *leaseRefreshingTxn) commitWithLocalStamp(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, uint64, error) {
 	if proxy, ok := t.inner.(*LeaderProxy); ok {
-		resp, err := proxy.commitWithLocalStamp(ctx, reqs, t.stampLeaderIssuedTxnForVerifiedLocalCommit)
+		resp, err := proxy.commitWithLocalStamp(ctx, reqs, t.stampRequestsForVerifiedLocalCommit)
 		return resp, 0, err
 	}
 	commitTS, err := t.stampLeaderIssuedTxnForLocalCommit(ctx, reqs)
@@ -343,14 +345,28 @@ func (t *leaseRefreshingTxn) commitWithLocalStamp(ctx context.Context, reqs []*p
 	return resp, commitTS, errors.WithStack(err)
 }
 
+func (t *leaseRefreshingTxn) stampRequestsForVerifiedLocalCommit(ctx context.Context, reqs []*pb.Request) (uint64, error) {
+	// The ingress may have seen a follower before the proxy verified that it
+	// became leader. Stamp raw writes on this verified local path too.
+	if t != nil && t.coord != nil && hasUnstampedRawRequests(reqs) {
+		if err := t.coord.stampRawRequestTimestamps(ctx, reqs); err != nil {
+			return 0, markDataRequestNotSubmitted(reqs, err)
+		}
+	}
+	return t.stampLeaderIssuedTxnForVerifiedLocalCommit(ctx, reqs)
+}
+
 // A seal can observe a follower in dispatchTxn and then reach this wrapper
 // after the shard becomes leader. Stamp its one-phase commit here so the local
 // LeaderProxy path has the same leader-issued timestamp as a forwarded commit.
 func (t *leaseRefreshingTxn) stampLeaderIssuedTxnForLocalCommit(ctx context.Context, reqs []*pb.Request) (uint64, error) {
 	if t == nil || t.g == nil || t.g.Engine == nil ||
 		ctx.Value(leaderIssuedCommitTSContextKey{}) != true ||
-		!isLeaderEngine(t.g.Engine) || !canStampRawTimestampsOnEngine(ctx, t.g.Engine) {
+		!isLeaderEngine(t.g.Engine) {
 		return 0, nil
+	}
+	if err := verifyLeaderEngineCtx(ctx, t.g.Engine); err != nil {
+		return 0, err
 	}
 	return t.stampLeaderIssuedTxnForVerifiedLocalCommit(ctx, reqs)
 }
@@ -424,15 +440,11 @@ func (t *leaseRefreshingTxn) stampRawTimestampsForLocalCommit(ctx context.Contex
 		if !isLeaderEngine(t.g.Engine) {
 			return nil
 		}
-		if !canStampRawTimestampsOnEngine(ctx, t.g.Engine) {
-			return nil
+		if err := verifyLeaderEngineCtx(ctx, t.g.Engine); err != nil {
+			return err
 		}
 	}
 	return t.coord.stampRawRequestTimestamps(ctx, reqs)
-}
-
-func canStampRawTimestampsOnEngine(ctx context.Context, engine raftengine.Engine) bool {
-	return verifyLeaderEngineCtx(ctx, engine) == nil
 }
 
 func hasUnstampedRawRequests(reqs []*pb.Request) bool {
@@ -514,11 +526,16 @@ const (
 // It issues timestamps via a shared HLC and uses ShardRouter to dispatch.
 type ShardedCoordinator struct {
 	operationAdmission OperationAdmission
-	engine             *distribution.Engine
-	router             *ShardRouter
-	groups             map[uint64]*ShardGroup
-	defaultGroup       uint64
-	clock              *HLC
+	// Nil in production until the all-member two-group activation gate exists.
+	twoGroupHomeLookup     func(uint64) (TwoGroupHomeLookup, error)
+	twoGroupRemotePrepare  func(uint64) (TwoGroupRemotePreparer, error)
+	twoGroupRemoteTerminal func(uint64) (TwoGroupRemoteTerminal, error)
+	twoGroupRemoteEvidence func(uint64) (TwoGroupPrepareEvidenceProbe, error)
+	engine                 *distribution.Engine
+	router                 *ShardRouter
+	groups                 map[uint64]*ShardGroup
+	defaultGroup           uint64
+	clock                  *HLC
 	// tsAllocator is an optional TSO-backed timestamp source used for every
 	// coordinator-owned persistence timestamp. Nil preserves the legacy shared
 	// HLC path.
@@ -1096,7 +1113,7 @@ func (c *ShardedCoordinator) dispatchAdmitted(ctx context.Context, reqs *Operati
 		ctx = context.Background()
 	}
 
-	if err := validateOperationGroup(reqs); err != nil {
+	if err := validateOperationGroupForDispatch(reqs); err != nil {
 		return nil, err
 	}
 
@@ -1163,7 +1180,7 @@ func (c *ShardedCoordinator) dispatchBeforeShardRouting(ctx context.Context, req
 		return resp, true, err
 	}
 	if err := c.rejectWriteFencedPointElems(reqs.Elems); err != nil {
-		return nil, true, err
+		return nil, true, markRawPointAdmission(reqs, err)
 	}
 	return nil, false, nil
 }
@@ -1438,14 +1455,16 @@ func isComposed1RetryableError(err error) bool {
 // count within the cyclop budget after the 7a registration gate landed.
 func (c *ShardedCoordinator) dispatchNonTxn(ctx context.Context, reqs *OperationGroup[OP]) (*CoordinateResponse, rawDispatchShape, error) {
 	if err := c.rejectWriteFencedPointElems(reqs.Elems); err != nil {
-		return nil, rawDispatchShape{}, err
+		rejected := markRawPointAdmission(reqs, err)
+		return nil, rawPointAdmissionShape(reqs, rejected), rejected
 	}
 	if hasExplicitGroupElem(reqs.Elems) {
 		return c.dispatchExplicitGroupNonTxn(ctx, reqs)
 	}
 	logs, err := c.requestLogs(ctx, reqs)
 	if err != nil {
-		return nil, rawDispatchShape{}, err
+		rejected := markRawPointAdmission(reqs, err)
+		return nil, rawPointAdmissionShape(reqs, rejected), rejected
 	}
 	r, groupCount, err := c.router.commitWithGroupCount(ctx, logs)
 	shape := rawDispatchShape{groupCount: groupCount, requestCount: len(logs)}
@@ -1488,16 +1507,19 @@ func (c *ShardedCoordinator) dispatchExplicitGroupNonTxn(ctx context.Context, re
 }
 
 func (c *ShardedCoordinator) dispatchRawWithComposed1Retry(ctx context.Context, reqs *OperationGroup[OP]) (*CoordinateResponse, error) {
+	if err := c.initialRawAdmission(reqs); err != nil {
+		return nil, err
+	}
+
 	for attempt := 0; attempt <= composed1RetryAttempts; attempt++ {
 		resp, shape, err := c.dispatchRawWithFenceRetry(ctx, reqs)
 		if err == nil {
 			return resp, nil
 		}
-		if errors.Is(err, ErrTransactionOutcomeUnknown) ||
-			!errors.Is(err, ErrComposed1VersionGCd) || attempt == composed1RetryAttempts || c.engine == nil {
-			return resp, err
+		if rejection, proven := classifyFirstRawRejection(err, shape, attempt == 0); proven {
+			return resp, rejection
 		}
-		if !shape.singleRequest() || !c.canRetryRawVersionGC(reqs) {
+		if !c.retryableRawVersionGCFailure(reqs, shape, err, attempt) {
 			return resp, err
 		}
 		reqs.ObservedRouteVersion = c.engine.Version()
@@ -1995,6 +2017,9 @@ func (c *ShardedCoordinator) validateCrossShardReadTimestamp(
 // error checks (groupReadKeys, prewrite, commitPrimary, abortCleanup,
 // commitSecondaries) that pushed the parent over the 10-edge limit.
 func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS, commitTS, prevCommitTS uint64, primaryKey []byte, grouped map[uint64][]*pb.Mutation, gids []uint64, readKeys [][]byte, observedRouteVersion uint64, bypassKeysByGroup map[uint64][][]byte, requireAllParticipants ...bool) (*CoordinateResponse, error) {
+	if err := c.preflightMultiShardTxn(prevCommitTS, gids); err != nil {
+		return nil, err
+	}
 	// Fail-closed when a retry carries the option-2 dedup probe key but its
 	// write set / read set spans shards (codex P2 round-10 "reject retries
 	// that leave the one-phase path"). The 2PC log builders only encode
@@ -2004,9 +2029,6 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS,
 	// meant to prevent would reappear. Surface the constraint explicitly so
 	// the caller (or a future multi-shard dedup design) knows the request
 	// shape is unsupported.
-	if prevCommitTS != 0 {
-		return nil, errors.WithStack(ErrTxnDedupRequiresSingleShard)
-	}
 	releaseIdentity, err := c.acquireTxnIdentity(primaryKey, startTS)
 	if err != nil {
 		return nil, err
@@ -2087,6 +2109,16 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS,
 		return nil, errors.WithStack(err)
 	}
 	return &CoordinateResponse{CommitIndex: maxIndex, CommitTS: commitTS}, nil
+}
+
+func (c *ShardedCoordinator) preflightMultiShardTxn(prevCommitTS uint64, gids []uint64) error {
+	if c.twoGroupHomeLookup != nil && len(gids) == 2 {
+		return errors.WithStack(ErrTwoGroupAdmission)
+	}
+	if prevCommitTS != 0 {
+		return errors.WithStack(ErrTxnDedupRequiresSingleShard)
+	}
+	return nil
 }
 
 func primaryCommitDefinitelyRejected(err error) bool {
@@ -2300,7 +2332,7 @@ func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, startTS uint6
 		return 0, 0, err
 	}
 
-	meta := txnMetaMutation(primaryKey, 0, commitTS)
+	meta := txnMetaMutation(primaryKey, commitTS)
 	keys := keyMutations(grouped[primaryGid])
 	req := &pb.Request{
 		IsTxn:                true,
@@ -2354,7 +2386,7 @@ func (c *ShardedCoordinator) commitSecondaryTxns(ctx context.Context, startTS ui
 	// recovery.  This sentinel is distinct from ErrComposed1Violation
 	// so the M4 retry path does not loop here (the primary is durable
 	// and re-prewriting would conflict with the existing locks).
-	meta := txnMetaMutation(primaryKey, 0, commitTS)
+	meta := txnMetaMutation(primaryKey, commitTS)
 	strict := requireAllParticipantsFlag(requireAllParticipants)
 	for _, gid := range gids {
 		if gid == primaryGid {
@@ -2407,13 +2439,15 @@ func (c *ShardedCoordinator) secondaryCommitFailure(err error, gid, startTS, com
 	if isComposed1RetryableError(err) {
 		message = "txn secondary commit failed Composed-1 — surfacing as fatal"
 	}
-	c.logger().Warn(message,
-		slog.Uint64("gid", gid),
-		slog.String("primary_key", string(primaryKey)),
-		slog.Uint64("start_ts", startTS),
-		slog.Uint64("commit_ts", commitTS),
-		slog.Any("err", err),
-	)
+	if logger := c.logger(); logger.Enabled(context.Background(), slog.LevelWarn) {
+		logger.Warn(message,
+			slog.Uint64("gid", gid),
+			slog.String("primary_key", string(primaryKey)),
+			slog.Uint64("start_ts", startTS),
+			slog.Uint64("commit_ts", commitTS),
+			slog.Any("err", err),
+		)
+	}
 	if isComposed1RetryableError(err) {
 		return errors.WithStack(ErrTxnSecondaryRouteShiftedAfterPrimaryCommit)
 	}
@@ -2459,7 +2493,7 @@ func (c *ShardedCoordinator) abortPreparedTxn(ctx context.Context, startTS uint6
 	}
 
 	cleaned := true
-	meta := txnMetaMutation(primaryKey, 0, abortTS)
+	meta := txnMetaMutation(primaryKey, abortTS)
 	for _, pg := range prepared {
 		if !c.abortPreparedGroup(ctx, startTS, primaryKey, abortTS, meta, pg) {
 			cleaned = false
@@ -2487,13 +2521,15 @@ func (c *ShardedCoordinator) abortPreparedGroup(ctx context.Context, startTS uin
 		return true
 	}
 	if err != nil {
-		c.logger().Warn("txn abort failed; locks may remain until TTL expiry",
-			slog.Uint64("gid", pg.gid),
-			slog.String("primary_key", string(primaryKey)),
-			slog.Uint64("start_ts", startTS),
-			slog.Uint64("abort_ts", abortTS),
-			slog.Any("err", err),
-		)
+		if logger := c.logger(); logger.Enabled(context.Background(), slog.LevelWarn) {
+			logger.Warn("txn abort failed; locks may remain until TTL expiry",
+				slog.Uint64("gid", pg.gid),
+				slog.String("primary_key", string(primaryKey)),
+				slog.Uint64("start_ts", startTS),
+				slog.Uint64("abort_ts", abortTS),
+				slog.Any("err", err),
+			)
+		}
 		return false
 	}
 	return true
@@ -2630,11 +2666,11 @@ func abortTSFrom(startTS, commitTS uint64) uint64 {
 	return 0
 }
 
-func txnMetaMutation(primaryKey []byte, lockTTLms uint64, commitTS uint64) *pb.Mutation {
+func txnMetaMutation(primaryKey []byte, commitTS uint64) *pb.Mutation {
 	return &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, LockTTLms: lockTTLms, CommitTS: commitTS}),
+		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS}),
 	}
 }
 
@@ -2876,6 +2912,26 @@ func (c *ShardedCoordinator) LeaseRead(ctx context.Context) (uint64, error) {
 	return groupLeaseRead(ctx, g, c.leaseObserver)
 }
 
+// LeaseReadTime returns the default leader's wall clock at the same lease
+// barrier as LeaseRead. An older remote peer can still fence normal reads.
+func (c *ShardedCoordinator) LeaseReadTime(ctx context.Context) (time.Time, error) {
+	g := c.groups[c.defaultGroup]
+	if g == nil {
+		return time.Time{}, errors.WithStack(ErrLeaderNotFound)
+	}
+	result, err := groupLeaseReadResult(ctx, g, c.leaseObserver)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !result.forwarded {
+		return localLeaseTime(c)
+	}
+	if result.leaderUnixMillis <= 0 {
+		return time.Time{}, errors.New("lease read response missing leader wall time")
+	}
+	return time.UnixMilli(result.leaderUnixMillis), nil
+}
+
 // LeaseReadForKey performs the lease check on the shard group that owns key.
 // Each group maintains its own lease since each group has independent
 // leadership and term.
@@ -2986,8 +3042,10 @@ func shouldForwardGroupLeaseRead(g *ShardGroup, engine raftengine.Engine) bool {
 }
 
 type leaseReadResult struct {
-	appliedIndex uint64
-	lastCommitTS uint64
+	forwarded        bool
+	leaderUnixMillis int64
+	appliedIndex     uint64
+	lastCommitTS     uint64
 }
 
 func localLeaseReadResult(g *ShardGroup, appliedIndex uint64) leaseReadResult {
@@ -3453,6 +3511,16 @@ func maxStagedVisibilityLatestCommitTS(liveTS uint64, liveExists bool, stagedTS 
 
 var _ Coordinator = (*ShardedCoordinator)(nil)
 
+func validateOperationGroupForDispatch(reqs *OperationGroup[OP]) error {
+	if err := validateOperationGroup(reqs); err != nil {
+		return err
+	}
+	if len(reqs.OperationID) != 0 {
+		return ErrTimestampBindingInvalid
+	}
+	return nil
+}
+
 func validateOperationGroup(reqs *OperationGroup[OP]) error {
 	if reqs == nil || len(reqs.Elems) == 0 {
 		return ErrInvalidRequest
@@ -3515,23 +3583,16 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 
 	logs := make([]*pb.Request, 0, len(gids))
 	for _, gid := range gids {
-		ts, err := c.rawLogTimestamp(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
 		muts := grouped[gid]
-		if ts != 0 {
-			if err := c.ensureMutationsWriteAllowedWithBypass(muts, ts, bypassKeysByGroup[gid]); err != nil {
-				return nil, nil, err
-			}
-		}
+		// Keep Ts unset until the data-group leader accepts the request.
+		// The ingress node may be a paused follower with an older HLC.
 		request := &pb.Request{
-			IsTxn:                false,
-			Phase:                pb.Phase_NONE,
-			Ts:                   ts,
-			Mutations:            muts,
-			ObservedRouteVersion: reqs.ObservedRouteVersion,
-			WriteFenceBypassKeys: bypassKeysByGroup[gid],
+			IsTxn:                       false,
+			Phase:                       pb.Phase_NONE,
+			Mutations:                   muts,
+			TimestampBindingOperationId: append([]byte(nil), reqs.OperationID...),
+			ObservedRouteVersion:        reqs.ObservedRouteVersion,
+			WriteFenceBypassKeys:        bypassKeysByGroup[gid],
 		}
 		if err := c.pinRawMigrationVersion(ctx, gid, request, observed); err != nil {
 			return nil, nil, err
@@ -3539,13 +3600,6 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 		logs = append(logs, request)
 	}
 	return logs, gids, nil
-}
-
-func (c *ShardedCoordinator) rawLogTimestamp(ctx context.Context) (uint64, error) {
-	if _, ok := resolveTimestampAllocator(c.tsAllocator); ok {
-		return 0, nil
-	}
-	return c.allocateTimestamp(ctx, "allocate sharded raw log ts")
 }
 
 func (c *ShardedCoordinator) stampRawRequestTimestamps(ctx context.Context, reqs []*pb.Request) error {

@@ -45,6 +45,7 @@ func requestReadPolicy() map[string]map[string]bool {
 	}
 	allowed["GetVersionAt"] = map[string]bool{}
 	allowed["GetVersionAtWithReadFence"] = map[string]bool{}
+	allowed["requestReadSnapshot"]["request_read_ports.go:requestScanGroupOwnedPageAt"] = true
 	allowed["requestScanPhysicalAt"] = legacyRequestReadScopes
 	allowed["Historical"] = map[string]bool{
 		"request_read.go:requestReadSnapshot":     true,

@@ -599,6 +599,9 @@ func TestShardedCoordinatorRawFollowerDefersTSOAllocationToLeaderPath(t *testing
 	require.NoError(t, err)
 	require.EqualValues(t, 0, alloc.calls.Load())
 	require.EqualValues(t, 0, txn.requests[0].Ts)
+	require.Len(t, txn.requests[0].Mutations, 1)
+	require.Equal(t, []byte("b"), txn.requests[0].Mutations[0].Key)
+	require.Equal(t, []byte("raw"), txn.requests[0].Mutations[0].Value)
 }
 
 func TestShardedCoordinatorRejectsTSORawPointWriteAfterStamping(t *testing.T) {

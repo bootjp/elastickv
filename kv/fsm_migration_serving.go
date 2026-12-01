@@ -32,7 +32,7 @@ func checkMigrationRequest(ctx context.Context, localStore store.MVCCStore, grou
 			return err
 		}
 		if err := checkVersionCASMigrationRange(ctx, localStore, req.Mutations[1].Key); err != nil {
-			return errors.Join(ErrVersionCASUnavailable, err)
+			return errors.Wrap(ErrVersionCASUnavailable, err.Error())
 		}
 		return nil
 	}
@@ -55,8 +55,13 @@ func (f *kvFSM) withMigrationOwnershipEvidence(ctx context.Context, req *pb.Requ
 	if err != nil {
 		return ctx, err
 	}
+	if onlineSourceFencePresent(view.Readiness) {
+		if err := f.verifyOnlineSourceNotSealed(ctx, req); err != nil {
+			return ctx, err
+		}
+	}
 	if !migrationApplyIntersects(view, ranges) {
-		return ctx, nil
+		return f.withAppliedCatalogForReplay(ctx, req)
 	}
 	if drain, err := f.matchesMigrationResolution(ctx, req); drain || err != nil {
 		if err != nil {
@@ -324,4 +329,13 @@ func (f *kvFSM) migrationPrimaryRollbackMatches(ctx context.Context, req *pb.Req
 		return false, errors.WithStack(ErrTxnAlreadyAborted)
 	}
 	return exists, nil
+}
+
+func onlineSourceFencePresent(states []store.TargetStagedReadinessState) bool {
+	for _, state := range states {
+		if state.Armed && state.TrackWrites && state.SourceWriteFence {
+			return true
+		}
+	}
+	return false
 }

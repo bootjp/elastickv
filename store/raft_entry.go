@@ -77,6 +77,7 @@ type raftEntryScope struct {
 	appliedIndex uint64
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
+	minStagedTS           uint64 // lowest timestamp that could become visible before sync
 	maxStagedTS           uint64
 	maxAdvertisedCommitTS uint64
 	// advance records that at least one staged request advances
@@ -91,6 +92,7 @@ type raftEntryScope struct {
 	forceSync   bool
 	controlOnly bool
 	readiness   map[uint64]TargetStagedReadinessState
+	capture     *migrationCaptureCollector
 	// failed is the first staging error; once set, every later staging call
 	// and the commit return it, so a partially staged request can never
 	// land.
@@ -118,6 +120,9 @@ func (s *pebbleStore) raftEntryReader(ctx context.Context) pebble.Reader {
 
 func (sc *raftEntryScope) observe(commitTS uint64, advance bool) {
 	sc.touched = true
+	if !sc.dataTouched || commitTS < sc.minStagedTS {
+		sc.minStagedTS = commitTS
+	}
 	sc.dataTouched = true
 	sc.maxStagedTS = max(sc.maxStagedTS, commitTS)
 	if !advance {
@@ -238,14 +243,16 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	if err := s.validateRaftControlIndex(scope); err != nil {
 		return err
 	}
+	watermark := s.LastCommitTS()
+	if scope.canCommitWithoutMetadataLock(watermark) {
+		return s.commitIndexedRaftDataBatch(scope.batch, s.raftApplyWriteOpts(), max(watermark, scope.maxAdvertisedCommitTS), scope.appliedIndex)
+	}
 
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	newLastTS := s.lastCommitTS
 	if scope.advance {
-		if scope.maxAdvertisedCommitTS > newLastTS {
-			newLastTS = scope.maxAdvertisedCommitTS
-		}
+		newLastTS = max(newLastTS, scope.maxAdvertisedCommitTS)
 	}
 	if err := stageRaftEntryCommitMetadata(scope, newLastTS); err != nil {
 		return err
@@ -259,6 +266,13 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	}
 	s.publishRaftEntryMirrors(scope, newLastTS)
 	return nil
+}
+
+func (sc *raftEntryScope) canCommitWithoutMetadataLock(watermark uint64) bool {
+	// A snapshot taken at watermark must exclude every staged version while
+	// Pebble can make the batch visible ahead of WAL sync.
+	return sc.appliedIndex != 0 && sc.advance && !sc.forceSync &&
+		len(sc.readiness) == 0 && sc.minStagedTS > watermark
 }
 
 func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS uint64) {
@@ -334,6 +348,9 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
 		return scope.fail(err)
 	}
+	if err := captureStagedMigrationMutations(scope, encoded); err != nil {
+		return scope.fail(err)
+	}
 	scope.observe(commitTS, true)
 	return nil
 }
@@ -346,6 +363,9 @@ func (s *pebbleStore) checkRaftEntryMutationConflicts(ctx context.Context, scope
 }
 
 func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {
+	if scope.capture != nil {
+		return scope.fail(errors.WithStack(ErrNotSupported))
+	}
 	if scope.failed != nil {
 		return scope.failed
 	}
@@ -428,7 +448,7 @@ func (s *pebbleStore) stagePrefixDeletesInRaftEntry(scope *raftEntryScope, delet
 	}
 	defer iter.Close()
 
-	if err := s.stageDeletePrefixes(iter, scope.batch, deletes, commitTS); err != nil {
+	if err := s.stageCaptureSafePrefixDeletes(scope, iter, deletes, commitTS); err != nil {
 		return scope.fail(err)
 	}
 	scope.observe(commitTS, true)

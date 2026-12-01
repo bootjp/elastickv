@@ -216,7 +216,7 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 	writeOpts := s.promotionWriteOpts(opts.AppliedIndex)
 	if opts.JobID != 0 && state.Done {
 		result := PromoteVersionsResult{Done: true, TotalPromotedRows: state.PromotedRows, MaxPromotedTS: state.MaxPromotedTS}
-		return s.finishPebblePromotion(nil, nil, opts.JobID, nil, result, opts.AppliedIndex, state.MaxPromotedTS, writeOpts)
+		return s.finishPebblePromotion(opts.OnlineGuard, nil, nil, opts.JobID, nil, result, opts.AppliedIndex, state.MaxPromotedTS, writeOpts)
 	}
 	opts.Cursor = cursor
 	exported, toPromote, promoted, err := s.planPebblePromotionLocked(ctx, opts)
@@ -233,6 +233,7 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 	}
 	result, stateToWrite := finishPromotionResult(opts, state, exported, promoted)
 	return s.finishPebblePromotion(
+		opts.OnlineGuard,
 		toPromote,
 		targets,
 		opts.JobID,
@@ -252,6 +253,7 @@ func (s *pebbleStore) promotionWriteOpts(appliedIndex uint64) *pebble.WriteOptio
 }
 
 func (s *pebbleStore) finishPebblePromotion(
+	guard *OnlineMaintenanceGuard,
 	toPromote []promotedVersion,
 	targets []MVCCVersion,
 	jobID uint64,
@@ -265,6 +267,7 @@ func (s *pebbleStore) finishPebblePromotion(
 		return result, nil
 	}
 	if err := s.commitPebblePromoteVersions(
+		guard,
 		toPromote,
 		targets,
 		jobID,
@@ -377,6 +380,7 @@ func (s *pebbleStore) stagePebblePromotionState(batch *pebble.Batch, jobID uint6
 }
 
 func (s *pebbleStore) commitPebblePromoteVersions(
+	guard *OnlineMaintenanceGuard,
 	versions []promotedVersion,
 	targets []MVCCVersion,
 	jobID uint64,
@@ -387,6 +391,9 @@ func (s *pebbleStore) commitPebblePromoteVersions(
 ) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
+	if err := s.stageOnlineMaintenanceGuard(batch, guard, targets); err != nil {
+		return err
+	}
 	// Promotion is replayed from the Raft FSM, so it must not fail closed on
 	// this node's local writer-registration state.
 	if err := s.applyImportVersionsBatch(batch, targets, false); err != nil {

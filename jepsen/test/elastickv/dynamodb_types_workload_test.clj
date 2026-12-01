@@ -56,19 +56,23 @@
   (is (@#'workload/setup-retryable?
         (ex-info "DynamoDB OperationOutcomeUnknown: Operation outcome unknown"
                  {:type "OperationOutcomeUnknown"})))
+  (is (@#'workload/setup-retryable?
+        (ex-info "DynamoDB ServiceUnavailable: Service unavailable"
+                 {:type "ServiceUnavailable"})))
   (is (not (@#'workload/setup-retryable?
              (ex-info "DynamoDB ValidationException: bad request"
                       {:type "ValidationException"})))))
 
 (deftest setup-retry-retries-transient-server-errors
-  (let [calls (atom 0)]
-    (is (= :ok
-           (@#'workload/with-setup-retry!
-             #(if (= 1 (swap! calls inc))
-                (throw (ex-info "DynamoDB InternalServerError: no raft leader"
-                                {:type "InternalServerError"}))
-                :ok))))
-    (is (= 2 @calls))))
+  (doseq [error-type ["InternalServerError" "ServiceUnavailable"]]
+    (let [calls (atom 0)]
+      (is (= :ok
+             (@#'workload/with-setup-retry!
+               #(if (= 1 (swap! calls inc))
+                  (throw (ex-info (str "DynamoDB " error-type ": transient setup failure")
+                                  {:type error-type}))
+                  :ok))))
+      (is (= 2 @calls)))))
 
 (deftest create-table-setup-retries-unknown-with-same-name
   (let [calls (atom [])]

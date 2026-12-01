@@ -74,6 +74,11 @@ func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 		}
 		return key, valid
 	}
+	guard, err := f.onlineMaintenanceGuard(ctx, nil)
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationPromoteApply))
+	}
+	opts.OnlineGuard = guard
 	result, err := promoter.PromoteVersions(ctx, opts)
 	if err != nil {
 		return migrationPromoteFailure(err, rejectedPeerLocal)
@@ -135,7 +140,7 @@ func clampMigrationPromoteBound(requested, fallback, ceiling uint64) uint64 {
 }
 
 func isMigrationPromoteOrdinaryApplyError(err error) bool {
-	return errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) ||
+	return errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) ||
 		errors.Is(err, store.ErrInvalidImportVersion) || errors.Is(err, store.ErrMigrationVersionConflict)
 }
 
