@@ -69,6 +69,13 @@ and independent persistence-removal findings are not exempt. Reviewers must stil
 check any runtime/build use of an artifact; its path does not prove non-use.
 
 Within one changed file, the audit can match a unique constant marker rename that changes
+only real package-scope declarations extracted by the trusted Go AST parser. The
+controller image includes `elastickv-go-source-markers`; local audit tests require
+building `./cmd/go-source-markers` with that executable name on `PATH`. Parser
+input is limited to 2 MiB per source file and each invocation has a five-second
+deadline. Missing or failed parser execution aborts the audit. The inspected
+source is never compiled, imported or executed. Raw strings, comments and local
+function declarations cannot stand in for package-level markers. A rename changes
 only the first letter's export case, such as `snapshotVersion` to `SnapshotVersion`.
 The verified Go sources in the same directory must contain no reintroduced old
 spelling or preexisting new spelling. Package siblings are collected only for
@@ -185,11 +192,13 @@ hooks need a separate qualification profile.
 
 ## Prepare a site configuration
 
-Use Python 3.12 or newer and a local virtual environment:
+Use Python 3.14 and a local virtual environment (matching the locked wheels):
 
 ```sh
-python3 -m venv /tmp/elastickv-automation-venv
-/tmp/elastickv-automation-venv/bin/pip install -r deploy/automation/requirements.txt
+python3.14 -m venv /tmp/elastickv-automation-venv
+PIP_INDEX_URL=https://pypi.flatt.tech/simple/ PIP_CONFIG_FILE=/dev/null \
+  PIP_EXTRA_INDEX_URL='' PIP_FIND_LINKS='' \
+  /tmp/elastickv-automation-venv/bin/pip install --require-hashes --only-binary=:all: -r deploy/automation/requirements.lock
 cp deploy/automation/examples/gitops/automation/deployment.json /tmp/site.json
 ```
 

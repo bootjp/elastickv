@@ -217,47 +217,62 @@ func (r *GRPCServer) grpcServesScanTargets(targets []kv.ReadFenceTarget) bool {
 	return false
 }
 
-func (r *GRPCServer) RawGet(ctx context.Context, req *pb.RawGetRequest) (*pb.RawGetResponse, error) {
-	readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
-	defer readRequest.Close()
-	ctx = readRequest.Context()
-	if err := r.requireReadReady(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	readTS, err := r.resolveRawReadSnapshot(ctx, req.GetTs(), req.GetGroupId(), req.GetKey())
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	var v []byte
-	if fenceGetter, ok := r.store.(rawReadFenceGetter); ok {
-		v, err = requestGetAtWithReadFence(ctx, fenceGetter, req.Key, readTS, req.GetGroupId(), r.readRouteVersion(req.GetReadRouteVersion()))
-	} else if req.GetReadRouteVersion() != 0 {
-		return nil, errors.WithStack(status.Error(codes.FailedPrecondition, "raw get with read fence requires a read-fence-aware store"))
-	} else if groupID := req.GetGroupId(); groupID != 0 {
-		groupGetter, ok := r.store.(rawGroupGetter)
-		if !ok {
-			return nil, errors.WithStack(status.Error(codes.FailedPrecondition, "raw get with explicit group requires a group-aware store"))
+func (r *GRPCServer) RawGet(ctx context.Context, req *pb.RawGetRequest) (response *pb.RawGetResponse, err error) {
+	var readTS uint64
+	defer func() {
+		err = projectRawReadHandoffError(err)
+		r.traceRawGet(ctx, req, readTS, response, err)
+	}()
+	return retryRawReadHandoff(ctx, req, func(ctx context.Context) (*pb.RawGetResponse, error) {
+		readTS = 0
+		readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
+		defer readRequest.Close()
+		ctx = readRequest.Context()
+		if err := r.requireReadReady(); err != nil {
+			return nil, errors.WithStack(err)
 		}
-		v, err = requestGetGroupAt(ctx, groupGetter, groupID, req.Key, readTS)
-	} else {
-		v, err = requestGetAt(ctx, r.store, req.Key, readTS)
-	}
-	r.observeGRPCPointRead(ctx, req.GetKey(), req.GetGroupId())
-	if errors.Is(err, store.ErrKeyNotFound) {
-		return &pb.RawGetResponse{Value: nil, Exists: false}, nil
-	}
-	if errors.Is(err, store.ErrReadTSCompacted) {
-		return nil, errors.WithStack(status.Error(codes.FailedPrecondition, store.ErrReadTSCompacted.Error()))
-	}
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	r.log.InfoContext(ctx, "Get",
-		slog.String("key", string(req.Key)),
-		slog.String("value", string(v)))
+		resolvedTS, err := r.resolveRawReadSnapshot(ctx, req.GetTs(), req.GetGroupId(), req.GetKey())
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		readTS = resolvedTS
+		var v []byte
+		if fenceGetter, ok := r.store.(rawReadFenceGetter); ok {
+			v, err = requestGetAtWithReadFence(ctx, fenceGetter, req.Key, readTS, req.GetGroupId(), r.readRouteVersion(req.GetReadRouteVersion()))
+		} else if req.GetReadRouteVersion() != 0 {
+			return nil, errors.WithStack(status.Error(codes.FailedPrecondition, "raw get with read fence requires a read-fence-aware store"))
+		} else if groupID := req.GetGroupId(); groupID != 0 {
+			groupGetter, ok := r.store.(rawGroupGetter)
+			if !ok {
+				return nil, errors.WithStack(status.Error(codes.FailedPrecondition, "raw get with explicit group requires a group-aware store"))
+			}
+			v, err = requestGetGroupAt(ctx, groupGetter, groupID, req.Key, readTS)
+		} else {
+			v, err = requestGetAt(ctx, r.store, req.Key, readTS)
+		}
+		r.observeGRPCPointRead(ctx, req.GetKey(), req.GetGroupId())
+		if errors.Is(err, store.ErrKeyNotFound) {
+			return &pb.RawGetResponse{Value: nil, Exists: false}, nil
+		}
+		if errors.Is(err, store.ErrReadTSCompacted) {
+			return nil, errors.WithStack(status.Error(codes.FailedPrecondition, store.ErrReadTSCompacted.Error()))
+		}
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		r.logGet(ctx, req.Key, v)
 
-	return &pb.RawGetResponse{Value: v, Exists: true}, nil
+		return &pb.RawGetResponse{Value: v, Exists: true}, nil
+
+	})
+}
+
+func (r *GRPCServer) logGet(ctx context.Context, key, value []byte) {
+	if r.log.Enabled(ctx, slog.LevelInfo) {
+		r.log.InfoContext(ctx, "Get",
+			slog.String("key", string(key)),
+			slog.String("value", string(value)))
+	}
 }
 
 // rawGroupWatermark answers the keyless leader-fenced watermark for one Raft
@@ -751,21 +766,22 @@ func storeKeysFromKVPairs(kvs []*store.KVPair) [][]byte {
 	return keys
 }
 
-func (r *GRPCServer) RawPut(ctx context.Context, req *pb.RawPutRequest) (*pb.RawPutResponse, error) {
+func (r *GRPCServer) RawPut(ctx context.Context, req *pb.RawPutRequest) (response *pb.RawPutResponse, err error) {
+	defer func() { r.traceRawPut(ctx, req, response, err) }()
 	if err := validatePublicMutationKey(req.GetKey()); err != nil {
 		return nil, err
 	}
-	m, err := r.grpcTranscoder.RawPutToRequest(req)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	res, err := r.coordinator.Dispatch(ctx, m)
+	res, err := r.dispatchRawHandoff(ctx, req.GetKey(), len(req.GetKey())+len(req.GetValue()), func() (*kv.OperationGroup[kv.OP], error) {
+		return r.grpcTranscoder.RawPutToRequest(req)
+	})
 	if err != nil {
 		return &pb.RawPutResponse{
 			CommitIndex: uint64(0),
 			Success:     false,
 		}, projectPublicGRPCMutationError(err)
+	}
+	if res == nil || res.CommitIndex == 0 {
+		return &pb.RawPutResponse{Success: false}, projectPublicGRPCMutationError(kv.ErrTransactionOutcomeUnknown)
 	}
 
 	return &pb.RawPutResponse{
@@ -778,17 +794,17 @@ func (r *GRPCServer) RawDelete(ctx context.Context, req *pb.RawDeleteRequest) (*
 	if err := validatePublicMutationKey(req.GetKey()); err != nil {
 		return nil, err
 	}
-	m, err := r.grpcTranscoder.RawDeleteToRequest(req)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	res, err := r.coordinator.Dispatch(ctx, m)
+	res, err := r.dispatchRawHandoff(ctx, req.GetKey(), len(req.GetKey()), func() (*kv.OperationGroup[kv.OP], error) {
+		return r.grpcTranscoder.RawDeleteToRequest(req)
+	})
 	if err != nil {
 		return &pb.RawDeleteResponse{
 			CommitIndex: uint64(0),
 			Success:     false,
 		}, projectPublicGRPCMutationError(err)
+	}
+	if res == nil || res.CommitIndex == 0 {
+		return &pb.RawDeleteResponse{Success: false}, projectPublicGRPCMutationError(kv.ErrTransactionOutcomeUnknown)
 	}
 
 	return &pb.RawDeleteResponse{
@@ -818,7 +834,9 @@ func (r *GRPCServer) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutRespon
 		return nil, errors.WithStack(err)
 	}
 
-	r.log.InfoContext(ctx, "Put", slog.Any("reqs", reqs))
+	if r.log.Enabled(ctx, slog.LevelInfo) {
+		r.log.InfoContext(ctx, "Put", slog.Any("reqs", reqs))
+	}
 
 	res, err := r.coordinator.Dispatch(ctx, reqs)
 	if err != nil {
@@ -859,9 +877,7 @@ func (r *GRPCServer) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetRespon
 			return nil, errors.WithStack(err)
 		}
 	}
-	r.log.InfoContext(ctx, "Get",
-		slog.String("key", string(req.Key)),
-		slog.String("value", string(v)))
+	r.logGet(ctx, req.Key, v)
 
 	return &pb.GetResponse{
 		Value: v,
@@ -877,7 +893,9 @@ func (r *GRPCServer) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.Del
 		return nil, errors.WithStack(err)
 	}
 
-	r.log.InfoContext(ctx, "Delete", slog.Any("reqs", reqs))
+	if r.log.Enabled(ctx, slog.LevelInfo) {
+		r.log.InfoContext(ctx, "Delete", slog.Any("reqs", reqs))
+	}
 
 	res, err := r.coordinator.Dispatch(ctx, reqs)
 	if err != nil {
@@ -924,11 +942,13 @@ func (r *GRPCServer) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRes
 	}
 	r.markGRPCScanRead(0, req.GetStartKey(), req.GetEndKey(), storeKeysFromKVPairs(res))
 
-	r.log.InfoContext(ctx, "Scan",
-		slog.String("startKey", string(req.StartKey)),
-		slog.String("endKey", string(req.EndKey)),
-		slog.Uint64("limit", req.Limit),
-	)
+	if r.log.Enabled(ctx, slog.LevelInfo) {
+		r.log.InfoContext(ctx, "Scan",
+			slog.String("startKey", string(req.StartKey)),
+			slog.String("endKey", string(req.EndKey)),
+			slog.Uint64("limit", req.Limit),
+		)
+	}
 
 	var kvs []*pb.Kv
 	for _, v := range res {

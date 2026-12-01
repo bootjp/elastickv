@@ -518,6 +518,7 @@ func (s *S3Server) adminDeleteBucketTxnBody(ctx context.Context, name string, de
 func bucketDeleteSafetyNetElems(bucket string, generation uint64) []*kv.Elem[kv.OP] {
 	return []*kv.Elem[kv.OP]{
 		{Op: kv.DelPrefix, Key: s3keys.ObjectManifestPrefixForBucket(bucket, generation)},
+		{Op: kv.DelPrefix, Key: s3keys.MigrationIntentPrefixForBucket(bucket, generation)},
 		{Op: kv.DelPrefix, Key: s3keys.UploadMetaPrefixForBucket(bucket, generation)},
 		{Op: kv.DelPrefix, Key: s3keys.UploadPartPrefixForBucket(bucket, generation)},
 		{Op: kv.DelPrefix, Key: s3keys.BlobPrefixForBucket(bucket, generation)},
@@ -540,12 +541,14 @@ func (s *S3Server) runBucketDeleteSafetyNet(ctx context.Context, bucket string, 
 		return errors.WithStack(err)
 	})
 	if err != nil {
-		slog.WarnContext(ctx,
-			"bucket delete safety-net DEL_PREFIX failed; recovery marker retained",
-			slog.String("bucket", bucket),
-			slog.Uint64("generation", generation),
-			slog.String("error", err.Error()),
-		)
+		if logger := slog.Default(); logger.Enabled(ctx, slog.LevelWarn) {
+			logger.WarnContext(ctx,
+				"bucket delete safety-net DEL_PREFIX failed; recovery marker retained",
+				slog.String("bucket", bucket),
+				slog.Uint64("generation", generation),
+				slog.String("error", err.Error()),
+			)
+		}
 		return errors.WithStack(err)
 	}
 	return s.retryS3Mutation(ctx, func() error {

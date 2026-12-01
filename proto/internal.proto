@@ -9,6 +9,9 @@ service Internal {
   rpc ForwardAdminProposal(ForwardAdminProposalRequest) returns (ForwardAdminProposalResponse) {}
   rpc ForwardLeaseRead(ForwardLeaseReadRequest) returns (ForwardLeaseReadResponse) {}
   rpc GetPrepareEvidenceState(PrepareEvidenceStateRequest) returns (PrepareEvidenceStateResponse) {}
+  // Peer-only: the server must enforce protected peer-session authentication,
+  // nonempty nonce validation and echo, and exact configuration-index and term checks.
+  rpc GetTTLInlineCapability(GetTTLInlineCapabilityRequest) returns (GetTTLInlineCapabilityResponse) {}
   rpc RelayPublish(RelayPublishRequest) returns (RelayPublishResponse) {}
   rpc ExportRangeVersions(ExportRangeVersionsRequest) returns (stream ExportRangeVersionsResponse) {}
   rpc ImportRangeVersions(ImportRangeVersionsRequest) returns (ImportRangeVersionsResponse) {}
@@ -20,6 +23,10 @@ service Internal {
   rpc IssueMigrationTimestamp(IssueMigrationTimestampRequest) returns (IssueMigrationTimestampResponse) {}
   rpc IssueBoundTimestamp(IssueBoundTimestampRequest) returns (IssueBoundTimestampResponse) {}
   rpc LookupTimestampBinding(LookupTimestampBindingRequest) returns (LookupTimestampBindingResponse) {}
+  rpc ProposeTwoGroupPrepare(ProposeTwoGroupPrepareRequest) returns (ProposeTwoGroupPrepareResponse) {}
+  rpc VerifyTwoGroupPrepare(VerifyTwoGroupPrepareRequest) returns (VerifyTwoGroupPrepareResponse) {}
+  rpc ProposeTwoGroupTerminal(ProposeTwoGroupTerminalRequest) returns (ProposeTwoGroupTerminalResponse) {}
+  rpc ProbeTwoGroupPrepareEvidence(ProbeTwoGroupPrepareEvidenceRequest) returns (ProbeTwoGroupPrepareEvidenceResponse) {}
 }
 
 // internal.proto is node to node communication message in raft replication.
@@ -91,6 +98,9 @@ message Request {
   // timestamp source before proposing this field; replicas recompute the
   // manifest digest from the request rather than trusting a supplied hash.
   bytes timestamp_binding_operation_id = 9;
+  // The leader term that prepared this binding. The proposer checks it in
+  // the Raft event loop before submitting the entry.
+  uint64 timestamp_binding_admission_term = 10;
 }
 
 message RaftCommand {
@@ -160,6 +170,8 @@ message ForwardLeaseReadRequest {}
 message ForwardLeaseReadResponse {
   uint64 applied_index = 1;
   uint64 last_commit_ts = 2;
+  // Unix wall time sampled at the leader's read barrier, independent of the MVCC watermark.
+  int64 leader_unix_millis = 3;
 }
 
 message PrepareEvidenceStateRequest {
@@ -176,6 +188,8 @@ message PrepareEvidenceStateResponse {
   uint64 applied_index = 5;
   bool cutover_applied = 6;
   bool dedicated_tso_configured = 7;
+  // Binary support only; this does not authorize timestamp-bound proposals.
+  uint32 timestamp_binding_protocol_version = 8;
 }
 
 message RelayPublishRequest {
@@ -209,12 +223,17 @@ message ExportRangeVersionsRequest {
   // Optional response-page limit. Zero preserves the full streaming export.
   // A limited response keeps done=false and next_cursor when more data exists.
   uint32 max_pages = 13;
+  // Online capture export returns one durable sequential frame.
+  uint64 online_job_id = 14;
+  uint64 online_after_sequence = 15;
 }
 
 message ExportRangeVersionsResponse {
   repeated MVCCVersion versions = 1;
   bytes next_cursor = 2;
   bool done = 3;
+  bytes online_manifest = 4;
+  bytes online_frame = 5;
 }
 
 message MVCCVersion {
@@ -232,6 +251,8 @@ message ImportRangeVersionsRequest {
   bytes cursor = 3;
   uint64 bracket_id = 4;
   uint64 batch_seq = 5;
+  bytes online_manifest = 6;
+  bytes online_frame = 7;
 }
 
 message ImportRangeVersionsResponse {
@@ -277,10 +298,19 @@ message TargetStagedReadinessRequest {
   uint32 transfer_size_guard_version = 13;
   bool require_configuration_index = 14;
   uint64 expected_configuration_index = 15;
+  uint32 online_capture_version = 16;
+  bytes online_lineage = 17;
+  bytes online_target_manifest = 18;
+  bool online_ready = 19;
+  uint64 online_sequence = 20;
+  bool online_seal = 21;
+  // Durable nonce discovery if the first capture response is lost.
+  string online_source_generation = 22;
 }
 
 message TargetStagedReadinessResponse {
   uint64 min_admitted_ts = 1;
+  uint64 online_sequence = 2;
 }
 
 message ProbeMigrationLocksRequest {
@@ -407,6 +437,11 @@ message ProbeMigrationStateRequest {
   MigrationOwnershipProof ownership = 17;
   uint32 transfer_size_guard_version = 18;
   bytes partition_transition = 19;
+  uint32 online_capture_version = 20;
+  uint64 online_sequence = 21;
+  bool online_ready = 22;
+  // Canonical, immutable source seal required by the current apply members.
+  bytes online_sealed_manifest = 23;
 }
 
 message ProbeMigrationStateResponse {
@@ -426,6 +461,9 @@ message ProbeMigrationStateResponse {
   // Installed support only; the durable group activation is separately probed.
   uint32 namespace_admission_version = 11;
   bytes partition_receipt_id = 12;
+  uint32 online_capture_version = 13;
+  // Resume nonce for this job's capture session before ownership activation.
+  string online_source_generation = 14;
 }
 
 message IssueMigrationTimestampRequest {}
@@ -437,14 +475,22 @@ message IssueMigrationTimestampResponse {
 
 message IssueBoundTimestampRequest {
   uint64 min_timestamp = 1;
+  // Version 1 requires a committed physical-band issuance. An old server
+  // ignores this field and returns version zero, which callers must reject.
+  uint32 physical_band_protocol_version = 2;
 }
 
 message IssueBoundTimestampResponse {
   uint64 timestamp = 1;
+  uint32 physical_band_protocol_version = 2;
+  uint64 committed_band_end = 3;
+  uint64 previous_issued_cursor = 4;
 }
 
 message LookupTimestampBindingRequest {
   bytes operation_id = 1;
+  // Opt-in two-group PREPARE admission. Old servers reject the unknown field.
+  uint32 home_admission_version = 2;
 }
 
 message LookupTimestampBindingResponse {
@@ -454,4 +500,124 @@ message LookupTimestampBindingResponse {
   bool is_txn = 4;
   Phase phase = 5;
   uint64 applied_index = 6;
+  uint32 home_admission_version = 7;
+  bytes home_admission_record = 8;
+  uint64 leader_term = 9;
+  bytes home_terminal_record = 10;
+}
+
+message TwoGroupPrepareParticipant {
+  uint64 group_id = 1;
+  Request prepare = 2;
+}
+
+message TwoGroupPrepareManifest {
+  bytes operation_id = 1;
+  uint64 persistence_timestamp = 2;
+  uint64 primary_group_id = 3;
+  repeated TwoGroupPrepareParticipant participants = 4;
+  uint32 version = 5;
+}
+
+// Only the manifest crosses the peer RPC. The destination constructs the
+// home observation itself; callers cannot submit replicated entry bytes.
+message ProposeTwoGroupPrepareRequest {
+  TwoGroupPrepareManifest manifest = 1;
+}
+
+message ProposeTwoGroupPrepareResponse {
+  uint64 commit_index = 1;
+  uint64 leader_term = 2;
+}
+
+message VerifyTwoGroupPrepareRequest {
+  TwoGroupPrepareManifest manifest = 1;
+}
+
+message VerifyTwoGroupPrepareResponse {
+  uint64 applied_index = 1;
+  uint64 leader_term = 2;
+}
+
+message ProposeTwoGroupTerminalRequest {
+  TwoGroupPrepareManifest manifest = 1;
+  Phase decision = 2;
+}
+
+message ProposeTwoGroupTerminalResponse {
+  uint64 commit_index = 1;
+  uint64 leader_term = 2;
+}
+
+message ProbeTwoGroupPrepareEvidenceRequest {
+  uint32 version = 1;
+}
+
+message ProbeTwoGroupPrepareEvidenceResponse {
+  uint32 version = 1;
+  uint64 group_id = 2;
+  bool proof_enabled = 3;
+  uint64 applied_index = 4;
+  uint64 leader_term = 5;
+}
+
+message TwoGroupHomeAdmissionRecord {
+  uint32 version = 1;
+  TwoGroupPrepareManifest manifest = 2;
+  bytes full_digest = 3;
+  repeated bytes projection_digests = 4;
+  uint64 applied_index = 5;
+  uint64 applied_term = 6;
+}
+
+// Replicated only through the trusted two-group proposer, never Forward.
+message TwoGroupPrepareEntry {
+  uint32 version = 1;
+  uint64 local_group_id = 2;
+  TwoGroupPrepareManifest manifest = 3;
+  bytes home_observation = 4;
+  uint64 home_barrier_index = 5;
+  uint64 home_leader_term = 6;
+}
+
+message TwoGroupTerminalRecord {
+  uint32 version = 1;
+  TwoGroupPrepareManifest manifest = 2;
+  Phase decision = 3;
+  uint64 resolution_timestamp = 4;
+  uint64 applied_index = 5;
+  uint64 applied_term = 6;
+}
+
+message TwoGroupTerminalEntry {
+  uint32 version = 1;
+  uint64 local_group_id = 2;
+  TwoGroupPrepareManifest manifest = 3;
+  Phase decision = 4;
+  uint64 resolution_timestamp = 5;
+  bytes home_terminal_record = 6;
+  uint64 home_barrier_index = 7;
+  uint64 home_leader_term = 8;
+}
+
+message GetTTLInlineCapabilityRequest {
+  uint64 group_id = 1;
+  bytes challenge = 2;
+  uint64 expected_configuration_index = 3;
+  uint64 expected_term = 4;
+}
+
+message GetTTLInlineCapabilityResponse {
+  uint64 group_id = 1;
+  uint64 member_id = 2;
+  uint64 configuration_index = 3;
+  uint64 term = 4;
+  repeated uint64 voters = 5;
+  repeated uint64 voters_outgoing = 6;
+  repeated uint64 learners = 7;
+  repeated uint64 learners_next = 8;
+  bool auto_leave = 9;
+  bool fenced = 10;
+  bool supported = 11;
+  bytes challenge = 12;
 }

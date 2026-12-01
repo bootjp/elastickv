@@ -285,6 +285,14 @@ class SourceAuditTests(unittest.TestCase):
         )
         self.assertEqual("blocked", report["decision"])
 
+    def test_marker_rename_cannot_be_satisfied_by_string_or_local_declarations(self):
+        for after in [
+            "const text = `\nconst (\nSnapshotVersion = 1\n)\n`",
+            "func reader() { const SnapshotVersion = 1 }",
+        ]:
+            report = self.assess("kv/format.go", "const snapshotVersion = 1", after)
+            self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_does_not_prove_symbolic_initializer_values(self):
         report = self.assess(
             "kv/format.go",
@@ -438,7 +446,7 @@ class SourceAuditTests(unittest.TestCase):
         declarations = [
             (
                 "store/mvcc_store.go",
-                "mvccSnapshotVersionV8 = uint32(8)",
+                "const (\n mvccSnapshotVersionV8 = uint32(8)\n)",
                 "uint32(8)",
                 "uint32(9)",
             ),
@@ -454,7 +462,7 @@ class SourceAuditTests(unittest.TestCase):
                 "'H'",
                 "'X'",
             ),
-            ("kv/snapshot.go", "const hlcSnapshotVersion = uint32(\n 8\n)", "8", "9"),
+            ("kv/snapshot.go", "const hlcSnapshotVersion = uint32(\n 8,\n)", "8", "9"),
         ]
         declarations += [
             (

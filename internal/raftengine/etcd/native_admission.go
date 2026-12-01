@@ -12,9 +12,8 @@ import (
 
 func (e *Engine) ownedNativeProposal(ctx context.Context, data []byte) (proposalRequest, error) {
 	payload := append([]byte(nil), data...)
-	var digest [32]byte
+	digest := sha256.Sum256(payload)
 	if e.nativeAdmission != nil {
-		digest = sha256.Sum256(payload)
 		bound, err := e.nativeAdmission.BindProposal(ctx, e.groupID, payload)
 		if err != nil {
 			return proposalRequest{}, errors.WithStack(err)

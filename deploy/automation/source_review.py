@@ -13,6 +13,7 @@ import itertools
 import json
 import pathlib
 import re
+import subprocess
 import tarfile
 import urllib.request
 
@@ -113,100 +114,15 @@ def code_lines(text):
     ]
 
 
-def marker_expression(lines, start, first):
-    """Read a complete Go initializer without evaluating candidate code."""
-    stack, parts = [], []
-    quote, escaped = None, False
-    last = None
-    pairs = {")": "(", "]": "[", "}": "{"}
-    for index in range(start, len(lines)):
-        line = first if index == start else lines[index]
-        for char in line:
-            if not char.isspace():
-                last = char
-            if quote is not None:
-                parts.append(char)
-                if escaped:
-                    escaped = False
-                elif char == "\\" and quote != "`":
-                    escaped = True
-                elif char == quote:
-                    quote = None
-                continue
-            if char in ('"', "'", "`"):
-                quote = char
-            elif char in "([{":
-                stack.append(char)
-            elif char in ")]}":
-                if not stack or stack.pop() != pairs[char]:
-                    return None, index
-            elif char == ";" and not stack:
-                return "".join(parts).strip() or None, index
-            parts.append(char)
-        if quote is not None and quote != "`":
-            return None, index
-        if (
-            not stack
-            and quote is None
-            and last is not None
-            and last not in "+-*/%&|^<>=!,:."
-        ):
-            return "".join(parts).strip(), index
-    return None, len(lines) - 1
-
-
 def version_literals(text):
-    # Quoted literals survive comment removal, including raw multiline strings.
-    text = re.sub(
-        r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`[^`]*`)|//[^\n]*|/\*[\s\S]*?\*/",
-        lambda m: m[1] if m[1] is not None else "\n" * m[0].count("\n"),
-        text,
+    process = subprocess.run(
+        ["elastickv-go-source-markers"],
+        input=text.encode("utf-8"),
+        capture_output=True,
+        timeout=5,
+        check=True,
     )
-    declaration = re.compile(
-        r"^[ \t]*(?:(?P<kind>const|var)[ \t]+)?(?P<name>[A-Za-z_]\w*)"
-        r"(?:[ \t]+(?P<type>[\w.\[\]]+))?[ \t]*=[ \t]*(?P<expression>.*)$"
-    )
-    result, index = {}, 0
-    group_kind = None
-    lines = text.splitlines(keepends=True)
-    while index < len(lines):
-        group = re.fullmatch(r"\s*(const|var)\s*\(\s*", lines[index])
-        if group:
-            group_kind = group[1]
-        elif re.fullmatch(r"\s*\)\s*", lines[index]):
-            group_kind = None
-        match = declaration.match(lines[index].rstrip("\r\n"))
-        if match:
-            name = match["name"].lower()
-            if "magic" in name or (
-                "version" in name
-                and any(
-                    k in name
-                    for k in (
-                        "format",
-                        "schema",
-                        "snapshot",
-                        "codec",
-                        "wire",
-                        "disk",
-                        "hlc",
-                        "mvcc",
-                        "pebble",
-                    )
-                )
-            ):
-                expression, index = marker_expression(
-                    lines, index, match["expression"] + "\n"
-                )
-                prior = result.get(match["name"], {})
-                result[match["name"]] = {
-                    "expression": expression,
-                    "kind": match["kind"] or group_kind,
-                    "type": match["type"],
-                    "count": prior.get("count", 0) + 1,
-                }
-        index += 1
-    return result
+    return json.loads(process.stdout)
 
 
 def same_marker_value(old, new):

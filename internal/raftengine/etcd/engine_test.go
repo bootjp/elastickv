@@ -28,6 +28,11 @@ import (
 
 type testStateMachine = raftenginetest.TestStateMachine
 
+type recordedTTLInlineStateMachine struct{ StateMachine }
+
+func (*recordedTTLInlineStateMachine) TTLInlineCapabilityRecorded() bool { return true }
+func (*recordedTTLInlineStateMachine) TTLInlineCapabilityActive() bool   { return false }
+
 type testSnapshot struct {
 	data []byte
 }
@@ -207,6 +212,33 @@ func TestProposeAdmin_EquivalentToProposeToday(t *testing.T) {
 // method) or hard-fail the build (if it doesn't) — the latter is
 // the failure mode this guard exists to produce.
 var _ raftengine.Proposer = (*Engine)(nil)
+var _ raftengine.TermFencedProposer = (*Engine)(nil)
+
+func TestProposeIfTermRejectsBeforeRaftSubmission(t *testing.T) {
+	t.Parallel()
+	fsm := &testStateMachine{}
+	engine, err := Open(context.Background(), OpenConfig{
+		NodeID:       1,
+		LocalID:      "n1",
+		LocalAddress: "127.0.0.1:7021",
+		DataDir:      t.TempDir(),
+		Bootstrap:    true,
+		StateMachine: fsm,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+
+	term := engine.Status().Term
+	require.NotZero(t, term)
+	_, err = engine.ProposeIfTerm(t.Context(), term+1, []byte("stale"))
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
+	require.Empty(t, fsm.Applied())
+
+	result, err := engine.ProposeIfTerm(t.Context(), term, []byte("current"))
+	require.NoError(t, err)
+	require.NotZero(t, result.CommitIndex)
+	require.Equal(t, [][]byte{[]byte("current")}, fsm.Applied())
+}
 
 func TestInboundQueueCapacityScalesSmallInflight(t *testing.T) {
 	t.Parallel()
@@ -2119,6 +2151,27 @@ func TestProposeMembershipChangeRejectsPendingConfig(t *testing.T) {
 	result := <-done
 	require.ErrorIs(t, result.err, errMembershipConfChangePending)
 	require.Empty(t, engine.pendingConfigs)
+}
+
+func TestProposeMembershipChangeRejectsUnprovenTTLInlineMember(t *testing.T) {
+	t.Parallel()
+	for _, changeType := range []raftpb.ConfChangeType{
+		raftpb.ConfChangeAddNode,
+		raftpb.ConfChangeAddLearnerNode,
+	} {
+		t.Run(changeType.String(), func(t *testing.T) {
+			t.Parallel()
+			engine := &Engine{fsm: &recordedTTLInlineStateMachine{}}
+			done := make(chan adminResult, 1)
+			req := adminRequest{id: 17, done: done}
+
+			engine.proposeMembershipChange(req, changeType, Peer{NodeID: 2, ID: "n2"})
+
+			result := <-done
+			require.ErrorIs(t, result.err, errTTLInlineMembershipProofRequired)
+			require.Empty(t, engine.pendingConfigs)
+		})
+	}
 }
 
 func TestReconcilePendingConfChangeFenceClearsOverwrittenProposal(t *testing.T) {

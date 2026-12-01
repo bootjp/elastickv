@@ -17,6 +17,7 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -37,9 +38,11 @@ type request struct {
 }
 
 type response struct {
-	Type  string `json:"type"`
-	Value any    `json:"value"`
-	Error string `json:"error,omitempty"`
+	Type        string  `json:"type"`
+	Value       any     `json:"value"`
+	Error       string  `json:"error,omitempty"`
+	GRPCCode    string  `json:"grpc_code,omitempty"`
+	CommitIndex *uint64 `json:"commit_index,omitempty"`
 }
 
 type rpcClient struct {
@@ -69,25 +72,60 @@ func (c rpcClient) read(ctx context.Context, key []byte) ([]byte, error) {
 	return result.GetValue(), nil
 }
 
-func (c rpcClient) write(ctx context.Context, key, value []byte) error {
+func (c rpcClient) write(ctx context.Context, key, value []byte) (uint64, error) {
 	var success bool
+	var commitIndex uint64
 	if c.api == apiRaw {
 		result, err := c.raw.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: value})
 		if err != nil {
-			return fmt.Errorf("write register: %w", err)
+			return 0, fmt.Errorf("write register: %w", err)
 		}
 		success = result.GetSuccess()
+		commitIndex = result.GetCommitIndex()
 	} else {
 		result, err := c.txn.Put(ctx, &pb.PutRequest{Key: key, Value: value})
 		if err != nil {
-			return fmt.Errorf("write register: %w", err)
+			return 0, fmt.Errorf("write register: %w", err)
 		}
 		success = result.GetSuccess()
+		commitIndex = result.GetCommitIndex()
 	}
 	if !success {
-		return errors.New("write response did not confirm success")
+		return 0, errors.New("write response did not confirm success")
 	}
-	return nil
+	return commitIndex, nil
+}
+
+func (c rpcClient) deleteResponse(ctx context.Context, key []byte) response {
+	if c.api != apiRaw {
+		return response{Type: outcomeFail, Error: "delete requires the raw API"}
+	}
+	result, err := c.raw.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
+	if err != nil {
+		return response{Type: outcomeInfo, Error: fmt.Sprintf("delete register: %v", err)}
+	}
+	if !result.GetSuccess() {
+		return response{Type: outcomeInfo, Error: "delete response did not confirm success"}
+	}
+	commitIndex := result.GetCommitIndex()
+	return response{Type: outcomeOK, CommitIndex: &commitIndex}
+}
+
+func (c rpcClient) readResponse(ctx context.Context, key []byte) response {
+	value, err := c.read(ctx, key)
+	if err != nil {
+		return response{Type: outcomeInfo, Error: err.Error(), GRPCCode: status.Code(err).String()}
+	}
+	if value == nil {
+		return response{Type: outcomeOK}
+	}
+	n, err := strconv.ParseInt(string(value), 10, 64)
+	if err != nil {
+		// Preserve corrupt/unexpected data as an observed value. Turning
+		// it into a failed read would hide it from the register checkers.
+		return response{Type: outcomeOK, Value: "invalid integer: " + string(value)}
+	}
+	return response{Type: outcomeOK, Value: n}
 }
 
 func (c rpcClient) invoke(ctx context.Context, req request) response {
@@ -99,27 +137,17 @@ func (c rpcClient) invoke(ctx context.Context, req request) response {
 		if req.Value == nil {
 			return response{Type: outcomeFail, Error: "write value is required"}
 		}
-		if err := c.write(ctx, []byte(req.Key), []byte(strconv.FormatInt(*req.Value, 10))); err != nil {
+		commitIndex, err := c.write(ctx, []byte(req.Key), []byte(strconv.FormatInt(*req.Value, 10)))
+		if err != nil {
 			// An RPC error can follow a successful commit. Never retry a write
 			// or classify its outcome as a definite abort.
 			return response{Type: outcomeInfo, Error: err.Error()}
 		}
-		return response{Type: outcomeOK, Value: *req.Value}
+		return response{Type: outcomeOK, Value: *req.Value, CommitIndex: &commitIndex}
+	case "delete":
+		return c.deleteResponse(ctx, []byte(req.Key))
 	case "read":
-		value, err := c.read(ctx, []byte(req.Key))
-		if err != nil {
-			return response{Type: outcomeInfo, Error: err.Error()}
-		}
-		if value == nil {
-			return response{Type: outcomeOK}
-		}
-		n, err := strconv.ParseInt(string(value), 10, 64)
-		if err != nil {
-			// Preserve corrupt/unexpected data as an observed value. Turning
-			// it into a failed read would hide it from the register checkers.
-			return response{Type: outcomeOK, Value: "invalid integer: " + string(value)}
-		}
-		return response{Type: outcomeOK, Value: n}
+		return c.readResponse(ctx, []byte(req.Key))
 	default:
 		return response{Type: outcomeFail, Error: "unsupported operation"}
 	}

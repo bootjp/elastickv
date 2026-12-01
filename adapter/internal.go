@@ -176,11 +176,19 @@ type Internal struct {
 	transactionManager              kv.Transactional
 	clock                           *kv.HLC
 	tsAllocator                     kv.TimestampAllocator
-	timestampAdmissionIssuer        kv.TimestampAfterAllocator
+	timestampAdmissionIssuer        kv.TSOPhysicalBandAllocator
 	timestampAdmissionToken         string
+	twoGroupPrepareGroupID          uint64
+	twoGroupPrepareToken            string
+	twoGroupPrepareProposer         raftengine.TermFencedProposer
+	twoGroupPrepareHomeLookup       func(uint64) (*TwoGroupHomePeerLookup, error)
+	twoGroupEvidenceProbeEnabled    bool
+	twoGroupTerminalMetadata        store.RaftControlMetadataStore
+	twoGroupTerminalSecondary       func(uint64) (*TwoGroupTerminalPeer, error)
 	adminProposer                   raftengine.Proposer
 	bootstrapPolicyProposer         raftengine.Proposer
 	prepareStartupAuthorization     func(context.Context, *pb.PrepareEvidenceStateRequest) bool
+	ttlInlineCapabilityProbe        func(context.Context, *pb.GetTTLInlineCapabilityRequest) (*pb.GetTTLInlineCapabilityResponse, error)
 	readWatermarkProposer           raftengine.Proposer
 	lastCommitTimestamp             func() uint64
 	relay                           *RedisPubSubRelay
@@ -294,6 +302,9 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 	if req.GetDecisionDetailVersion() != kv.ForwardDecisionSchemaVersion {
 		return &forwardWireFailure{wire: status.Error(codes.Unknown, "forward outcome unknown"), cause: err}
 	}
+	if forwardRawNotSubmitted(req.GetRequests(), err, commitAttempt) {
+		return &forwardWireFailure{wire: kv.ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY, pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION), cause: err}
+	}
 	if commitAttempt {
 		return forwardCommitStatus(req.GetRequests(), err)
 	}
@@ -302,26 +313,33 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 
 func forwardCommitStatus(reqs []*pb.Request, err error) error {
 	phase, ok := kv.ForwardFailurePhaseForRequests(reqs)
-	var rejected *kv.AppliedRequestRejection
-	// Only an indexed, terminal one-phase apply verdict proves this attempt
-	// had no effect. The receiver must separately rule out earlier attempts.
-	conflict := errors.Is(err, store.ErrWriteConflict)
-	fence := errors.Is(err, kv.ErrRouteWriteFenced)
-	if ok && phase == pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY &&
-		kv.ForwardOnePhaseDecisionEligible(reqs) &&
-		!errors.Is(err, kv.ErrTransactionOutcomeUnknown) && errors.As(err, &rejected) &&
-		rejected.CommitIndex() != 0 && conflict != fence {
-		reason := pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT
-		if fence {
-			reason = pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE
-		}
-		return &forwardWireFailure{
-			wire: kv.ForwardDecisionStatus(phase, reason,
-				pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED),
-			cause: err,
+	if ok {
+		if reason, definitive := indexedForwardRejection(reqs, phase, err); definitive {
+			return &forwardWireFailure{wire: kv.ForwardDecisionStatus(phase, reason, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED), cause: err}
 		}
 	}
 	return forwardUnknownStatus(reqs, err)
+}
+
+// Only a terminal, indexed result for this eligible invocation can establish
+// noncommit. Joined errors and missing receipts remain indeterminate.
+func indexedForwardRejection(reqs []*pb.Request, phase pb.ForwardFailurePhase, err error) (pb.ForwardFailureReason, bool) {
+	if phase != pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY || !kv.ForwardOnePhaseDecisionEligible(reqs) || !kv.IsCertifiedOnePhaseConflict(err) {
+		return 0, false
+	}
+	var rejected *kv.AppliedRequestRejection
+	if !errors.As(err, &rejected) || rejected.CommitIndex() == 0 {
+		return 0, false
+	}
+	conflict := errors.Is(err, store.ErrWriteConflict)
+	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
+	if conflict == fence {
+		return 0, false
+	}
+	if conflict {
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, true
+	}
+	return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, true
 }
 
 func forwardUnknownStatus(reqs []*pb.Request, err error) error {
@@ -377,6 +395,7 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 	if err != nil {
 		return nil, err
 	}
+	i.decorateOnlineMigrationProbe(ctx, req, resp)
 	resp.NamespaceAdmissionVersion = i.migrationNamespaceProtocolVersion()
 	i.decorateMigrationTransferCapability(req, resp)
 	i.bindMigrationProbeConfiguration(req, resp)
@@ -798,6 +817,7 @@ func (i *Internal) ForwardLeaseRead(
 	if i.leader == nil || i.leader.State() != raftengine.StateLeader {
 		return nil, errors.WithStack(ErrNotLeader)
 	}
+	instant := time.Now().UnixMilli()
 	index, err := i.leader.LinearizableRead(ctx)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -806,7 +826,7 @@ func (i *Internal) ForwardLeaseRead(
 	if i.lastCommitTimestamp != nil {
 		lastCommitTS = i.lastCommitTimestamp()
 	}
-	return &pb.ForwardLeaseReadResponse{AppliedIndex: index, LastCommitTs: lastCommitTS}, nil
+	return &pb.ForwardLeaseReadResponse{AppliedIndex: index, LastCommitTs: lastCommitTS, LeaderUnixMillis: instant}, nil
 }
 
 func forwardedAdminProposalResponseError(result *raftengine.ProposalResult) error {
@@ -835,6 +855,9 @@ func (i *Internal) RelayPublish(_ context.Context, req *pb.RelayPublishRequest) 
 }
 
 func (i *Internal) ExportRangeVersions(req *pb.ExportRangeVersionsRequest, stream pb.Internal_ExportRangeVersionsServer) error {
+	if req != nil && req.GetOnlineJobId() != 0 {
+		return i.exportOnlineMigration(req, stream)
+	}
 	if err := i.validateExportRangeVersionsRequest(req); err != nil {
 		return err
 	}
@@ -960,7 +983,7 @@ func (i *Internal) ImportRangeVersions(ctx context.Context, req *pb.ImportRangeV
 	}
 	result, err := i.proposeMigrationImport(ctx, req)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, onlineMigrationRPCError(err)
 	}
 	if i.clock != nil && result.MaxImportedTS > 0 {
 		i.clock.Observe(result.MaxImportedTS)
@@ -1036,7 +1059,7 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 		return nil, err
 	}
 	if err := i.proposeTargetStagedReadiness(ctx, req); err != nil {
-		return nil, errors.WithStack(err)
+		return nil, onlineMigrationRPCError(err)
 	}
 	if req.GetArmed() && i.clock != nil {
 		floor := req.GetMinWriteTsExclusive()
@@ -2020,4 +2043,28 @@ func (i *Internal) forwardedTxnCommitTS(ctx context.Context, startTS uint64) (ui
 		return 0, errors.WithStack(ErrTxnTimestampOverflow)
 	}
 	return commitTS, nil
+}
+
+func forwardRawNotSubmitted(reqs []*pb.Request, err error, commitAttempt bool) bool {
+	if len(reqs) != 1 || reqs[0] == nil || reqs[0].IsTxn || reqs[0].Phase != pb.Phase_NONE {
+		return false
+	}
+	if commitAttempt {
+		return kv.IsDataRequestNotSubmitted(err)
+	}
+	return kv.IsMigrationAdmissionRejection(err)
+}
+
+func (i *Internal) decorateOnlineMigrationProbe(ctx context.Context, req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse) {
+	if store.OnlineMigrationSupported(i.store) {
+		resp.OnlineCaptureVersion = store.OnlineMigrationVersion
+		if err := i.decorateOnlineSourceGeneration(ctx, req, resp); err != nil {
+			resp.Ready = false
+		}
+	}
+	if req.GetOnlineCaptureVersion() != 0 {
+		if err := i.probeOnlineMigration(ctx, req); err != nil {
+			resp.Ready = false
+		}
+	}
 }
