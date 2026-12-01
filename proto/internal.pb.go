@@ -1073,11 +1073,13 @@ func (*ForwardLeaseReadRequest) Descriptor() ([]byte, []int) {
 }
 
 type ForwardLeaseReadResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	AppliedIndex  uint64                 `protobuf:"varint,1,opt,name=applied_index,json=appliedIndex,proto3" json:"applied_index,omitempty"`
-	LastCommitTs  uint64                 `protobuf:"varint,2,opt,name=last_commit_ts,json=lastCommitTs,proto3" json:"last_commit_ts,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	AppliedIndex uint64                 `protobuf:"varint,1,opt,name=applied_index,json=appliedIndex,proto3" json:"applied_index,omitempty"`
+	LastCommitTs uint64                 `protobuf:"varint,2,opt,name=last_commit_ts,json=lastCommitTs,proto3" json:"last_commit_ts,omitempty"`
+	// Unix wall time sampled at the leader's read barrier, independent of the MVCC watermark.
+	LeaderUnixMillis int64 `protobuf:"varint,3,opt,name=leader_unix_millis,json=leaderUnixMillis,proto3" json:"leader_unix_millis,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ForwardLeaseReadResponse) Reset() {
@@ -1120,6 +1122,13 @@ func (x *ForwardLeaseReadResponse) GetAppliedIndex() uint64 {
 func (x *ForwardLeaseReadResponse) GetLastCommitTs() uint64 {
 	if x != nil {
 		return x.LastCommitTs
+	}
+	return 0
+}
+
+func (x *ForwardLeaseReadResponse) GetLeaderUnixMillis() int64 {
+	if x != nil {
+		return x.LeaderUnixMillis
 	}
 	return 0
 }
@@ -1387,9 +1396,12 @@ type ExportRangeVersionsRequest struct {
 	ExcludePrefixes [][]byte `protobuf:"bytes,12,rep,name=exclude_prefixes,json=excludePrefixes,proto3" json:"exclude_prefixes,omitempty"`
 	// Optional response-page limit. Zero preserves the full streaming export.
 	// A limited response keeps done=false and next_cursor when more data exists.
-	MaxPages      uint32 `protobuf:"varint,13,opt,name=max_pages,json=maxPages,proto3" json:"max_pages,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MaxPages uint32 `protobuf:"varint,13,opt,name=max_pages,json=maxPages,proto3" json:"max_pages,omitempty"`
+	// Online capture export returns one durable sequential frame.
+	OnlineJobId         uint64 `protobuf:"varint,14,opt,name=online_job_id,json=onlineJobId,proto3" json:"online_job_id,omitempty"`
+	OnlineAfterSequence uint64 `protobuf:"varint,15,opt,name=online_after_sequence,json=onlineAfterSequence,proto3" json:"online_after_sequence,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ExportRangeVersionsRequest) Reset() {
@@ -1513,13 +1525,29 @@ func (x *ExportRangeVersionsRequest) GetMaxPages() uint32 {
 	return 0
 }
 
+func (x *ExportRangeVersionsRequest) GetOnlineJobId() uint64 {
+	if x != nil {
+		return x.OnlineJobId
+	}
+	return 0
+}
+
+func (x *ExportRangeVersionsRequest) GetOnlineAfterSequence() uint64 {
+	if x != nil {
+		return x.OnlineAfterSequence
+	}
+	return 0
+}
+
 type ExportRangeVersionsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Versions      []*MVCCVersion         `protobuf:"bytes,1,rep,name=versions,proto3" json:"versions,omitempty"`
-	NextCursor    []byte                 `protobuf:"bytes,2,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
-	Done          bool                   `protobuf:"varint,3,opt,name=done,proto3" json:"done,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Versions       []*MVCCVersion         `protobuf:"bytes,1,rep,name=versions,proto3" json:"versions,omitempty"`
+	NextCursor     []byte                 `protobuf:"bytes,2,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
+	Done           bool                   `protobuf:"varint,3,opt,name=done,proto3" json:"done,omitempty"`
+	OnlineManifest []byte                 `protobuf:"bytes,4,opt,name=online_manifest,json=onlineManifest,proto3" json:"online_manifest,omitempty"`
+	OnlineFrame    []byte                 `protobuf:"bytes,5,opt,name=online_frame,json=onlineFrame,proto3" json:"online_frame,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ExportRangeVersionsResponse) Reset() {
@@ -1571,6 +1599,20 @@ func (x *ExportRangeVersionsResponse) GetDone() bool {
 		return x.Done
 	}
 	return false
+}
+
+func (x *ExportRangeVersionsResponse) GetOnlineManifest() []byte {
+	if x != nil {
+		return x.OnlineManifest
+	}
+	return nil
+}
+
+func (x *ExportRangeVersionsResponse) GetOnlineFrame() []byte {
+	if x != nil {
+		return x.OnlineFrame
+	}
+	return nil
 }
 
 type MVCCVersion struct {
@@ -1658,14 +1700,16 @@ func (x *MVCCVersion) GetExpireAt() uint64 {
 }
 
 type ImportRangeVersionsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	JobId         uint64                 `protobuf:"varint,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	Versions      []*MVCCVersion         `protobuf:"bytes,2,rep,name=versions,proto3" json:"versions,omitempty"`
-	Cursor        []byte                 `protobuf:"bytes,3,opt,name=cursor,proto3" json:"cursor,omitempty"`
-	BracketId     uint64                 `protobuf:"varint,4,opt,name=bracket_id,json=bracketId,proto3" json:"bracket_id,omitempty"`
-	BatchSeq      uint64                 `protobuf:"varint,5,opt,name=batch_seq,json=batchSeq,proto3" json:"batch_seq,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	JobId          uint64                 `protobuf:"varint,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	Versions       []*MVCCVersion         `protobuf:"bytes,2,rep,name=versions,proto3" json:"versions,omitempty"`
+	Cursor         []byte                 `protobuf:"bytes,3,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	BracketId      uint64                 `protobuf:"varint,4,opt,name=bracket_id,json=bracketId,proto3" json:"bracket_id,omitempty"`
+	BatchSeq       uint64                 `protobuf:"varint,5,opt,name=batch_seq,json=batchSeq,proto3" json:"batch_seq,omitempty"`
+	OnlineManifest []byte                 `protobuf:"bytes,6,opt,name=online_manifest,json=onlineManifest,proto3" json:"online_manifest,omitempty"`
+	OnlineFrame    []byte                 `protobuf:"bytes,7,opt,name=online_frame,json=onlineFrame,proto3" json:"online_frame,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ImportRangeVersionsRequest) Reset() {
@@ -1731,6 +1775,20 @@ func (x *ImportRangeVersionsRequest) GetBatchSeq() uint64 {
 		return x.BatchSeq
 	}
 	return 0
+}
+
+func (x *ImportRangeVersionsRequest) GetOnlineManifest() []byte {
+	if x != nil {
+		return x.OnlineManifest
+	}
+	return nil
+}
+
+func (x *ImportRangeVersionsRequest) GetOnlineFrame() []byte {
+	if x != nil {
+		return x.OnlineFrame
+	}
+	return nil
 }
 
 type ImportRangeVersionsResponse struct {
@@ -1953,8 +2011,16 @@ type TargetStagedReadinessRequest struct {
 	TransferSizeGuardVersion   uint32 `protobuf:"varint,13,opt,name=transfer_size_guard_version,json=transferSizeGuardVersion,proto3" json:"transfer_size_guard_version,omitempty"`
 	RequireConfigurationIndex  bool   `protobuf:"varint,14,opt,name=require_configuration_index,json=requireConfigurationIndex,proto3" json:"require_configuration_index,omitempty"`
 	ExpectedConfigurationIndex uint64 `protobuf:"varint,15,opt,name=expected_configuration_index,json=expectedConfigurationIndex,proto3" json:"expected_configuration_index,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	OnlineCaptureVersion       uint32 `protobuf:"varint,16,opt,name=online_capture_version,json=onlineCaptureVersion,proto3" json:"online_capture_version,omitempty"`
+	OnlineLineage              []byte `protobuf:"bytes,17,opt,name=online_lineage,json=onlineLineage,proto3" json:"online_lineage,omitempty"`
+	OnlineTargetManifest       []byte `protobuf:"bytes,18,opt,name=online_target_manifest,json=onlineTargetManifest,proto3" json:"online_target_manifest,omitempty"`
+	OnlineReady                bool   `protobuf:"varint,19,opt,name=online_ready,json=onlineReady,proto3" json:"online_ready,omitempty"`
+	OnlineSequence             uint64 `protobuf:"varint,20,opt,name=online_sequence,json=onlineSequence,proto3" json:"online_sequence,omitempty"`
+	OnlineSeal                 bool   `protobuf:"varint,21,opt,name=online_seal,json=onlineSeal,proto3" json:"online_seal,omitempty"`
+	// Durable nonce discovery if the first capture response is lost.
+	OnlineSourceGeneration string `protobuf:"bytes,22,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *TargetStagedReadinessRequest) Reset() {
@@ -2092,11 +2158,61 @@ func (x *TargetStagedReadinessRequest) GetExpectedConfigurationIndex() uint64 {
 	return 0
 }
 
+func (x *TargetStagedReadinessRequest) GetOnlineCaptureVersion() uint32 {
+	if x != nil {
+		return x.OnlineCaptureVersion
+	}
+	return 0
+}
+
+func (x *TargetStagedReadinessRequest) GetOnlineLineage() []byte {
+	if x != nil {
+		return x.OnlineLineage
+	}
+	return nil
+}
+
+func (x *TargetStagedReadinessRequest) GetOnlineTargetManifest() []byte {
+	if x != nil {
+		return x.OnlineTargetManifest
+	}
+	return nil
+}
+
+func (x *TargetStagedReadinessRequest) GetOnlineReady() bool {
+	if x != nil {
+		return x.OnlineReady
+	}
+	return false
+}
+
+func (x *TargetStagedReadinessRequest) GetOnlineSequence() uint64 {
+	if x != nil {
+		return x.OnlineSequence
+	}
+	return 0
+}
+
+func (x *TargetStagedReadinessRequest) GetOnlineSeal() bool {
+	if x != nil {
+		return x.OnlineSeal
+	}
+	return false
+}
+
+func (x *TargetStagedReadinessRequest) GetOnlineSourceGeneration() string {
+	if x != nil {
+		return x.OnlineSourceGeneration
+	}
+	return ""
+}
+
 type TargetStagedReadinessResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	MinAdmittedTs uint64                 `protobuf:"varint,1,opt,name=min_admitted_ts,json=minAdmittedTs,proto3" json:"min_admitted_ts,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	MinAdmittedTs  uint64                 `protobuf:"varint,1,opt,name=min_admitted_ts,json=minAdmittedTs,proto3" json:"min_admitted_ts,omitempty"`
+	OnlineSequence uint64                 `protobuf:"varint,2,opt,name=online_sequence,json=onlineSequence,proto3" json:"online_sequence,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *TargetStagedReadinessResponse) Reset() {
@@ -2132,6 +2248,13 @@ func (*TargetStagedReadinessResponse) Descriptor() ([]byte, []int) {
 func (x *TargetStagedReadinessResponse) GetMinAdmittedTs() uint64 {
 	if x != nil {
 		return x.MinAdmittedTs
+	}
+	return 0
+}
+
+func (x *TargetStagedReadinessResponse) GetOnlineSequence() uint64 {
+	if x != nil {
+		return x.OnlineSequence
 	}
 	return 0
 }
@@ -2705,8 +2828,13 @@ type ProbeMigrationStateRequest struct {
 	Ownership                  *MigrationOwnershipProof `protobuf:"bytes,17,opt,name=ownership,proto3" json:"ownership,omitempty"`
 	TransferSizeGuardVersion   uint32                   `protobuf:"varint,18,opt,name=transfer_size_guard_version,json=transferSizeGuardVersion,proto3" json:"transfer_size_guard_version,omitempty"`
 	PartitionTransition        []byte                   `protobuf:"bytes,19,opt,name=partition_transition,json=partitionTransition,proto3" json:"partition_transition,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	OnlineCaptureVersion       uint32                   `protobuf:"varint,20,opt,name=online_capture_version,json=onlineCaptureVersion,proto3" json:"online_capture_version,omitempty"`
+	OnlineSequence             uint64                   `protobuf:"varint,21,opt,name=online_sequence,json=onlineSequence,proto3" json:"online_sequence,omitempty"`
+	OnlineReady                bool                     `protobuf:"varint,22,opt,name=online_ready,json=onlineReady,proto3" json:"online_ready,omitempty"`
+	// Canonical, immutable source seal required by the current apply members.
+	OnlineSealedManifest []byte `protobuf:"bytes,23,opt,name=online_sealed_manifest,json=onlineSealedManifest,proto3" json:"online_sealed_manifest,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ProbeMigrationStateRequest) Reset() {
@@ -2872,6 +3000,34 @@ func (x *ProbeMigrationStateRequest) GetPartitionTransition() []byte {
 	return nil
 }
 
+func (x *ProbeMigrationStateRequest) GetOnlineCaptureVersion() uint32 {
+	if x != nil {
+		return x.OnlineCaptureVersion
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateRequest) GetOnlineSequence() uint64 {
+	if x != nil {
+		return x.OnlineSequence
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateRequest) GetOnlineReady() bool {
+	if x != nil {
+		return x.OnlineReady
+	}
+	return false
+}
+
+func (x *ProbeMigrationStateRequest) GetOnlineSealedManifest() []byte {
+	if x != nil {
+		return x.OnlineSealedManifest
+	}
+	return nil
+}
+
 type ProbeMigrationStateResponse struct {
 	state                     protoimpl.MessageState   `protogen:"open.v1"`
 	Ready                     bool                     `protobuf:"varint,1,opt,name=ready,proto3" json:"ready,omitempty"`
@@ -2890,8 +3046,11 @@ type ProbeMigrationStateResponse struct {
 	// Installed support only; the durable group activation is separately probed.
 	NamespaceAdmissionVersion uint32 `protobuf:"varint,11,opt,name=namespace_admission_version,json=namespaceAdmissionVersion,proto3" json:"namespace_admission_version,omitempty"`
 	PartitionReceiptId        []byte `protobuf:"bytes,12,opt,name=partition_receipt_id,json=partitionReceiptId,proto3" json:"partition_receipt_id,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	OnlineCaptureVersion      uint32 `protobuf:"varint,13,opt,name=online_capture_version,json=onlineCaptureVersion,proto3" json:"online_capture_version,omitempty"`
+	// Resume nonce for this job's capture session before ownership activation.
+	OnlineSourceGeneration string `protobuf:"bytes,14,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ProbeMigrationStateResponse) Reset() {
@@ -3006,6 +3165,20 @@ func (x *ProbeMigrationStateResponse) GetPartitionReceiptId() []byte {
 		return x.PartitionReceiptId
 	}
 	return nil
+}
+
+func (x *ProbeMigrationStateResponse) GetOnlineCaptureVersion() uint32 {
+	if x != nil {
+		return x.OnlineCaptureVersion
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateResponse) GetOnlineSourceGeneration() string {
+	if x != nil {
+		return x.OnlineSourceGeneration
+	}
+	return ""
 }
 
 type IssueMigrationTimestampRequest struct {
@@ -3312,6 +3485,206 @@ func (x *LookupTimestampBindingResponse) GetAppliedIndex() uint64 {
 	return 0
 }
 
+type GetTTLInlineCapabilityRequest struct {
+	state                      protoimpl.MessageState `protogen:"open.v1"`
+	GroupId                    uint64                 `protobuf:"varint,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	Challenge                  []byte                 `protobuf:"bytes,2,opt,name=challenge,proto3" json:"challenge,omitempty"`
+	ExpectedConfigurationIndex uint64                 `protobuf:"varint,3,opt,name=expected_configuration_index,json=expectedConfigurationIndex,proto3" json:"expected_configuration_index,omitempty"`
+	ExpectedTerm               uint64                 `protobuf:"varint,4,opt,name=expected_term,json=expectedTerm,proto3" json:"expected_term,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
+}
+
+func (x *GetTTLInlineCapabilityRequest) Reset() {
+	*x = GetTTLInlineCapabilityRequest{}
+	mi := &file_internal_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetTTLInlineCapabilityRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetTTLInlineCapabilityRequest) ProtoMessage() {}
+
+func (x *GetTTLInlineCapabilityRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetTTLInlineCapabilityRequest.ProtoReflect.Descriptor instead.
+func (*GetTTLInlineCapabilityRequest) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *GetTTLInlineCapabilityRequest) GetGroupId() uint64 {
+	if x != nil {
+		return x.GroupId
+	}
+	return 0
+}
+
+func (x *GetTTLInlineCapabilityRequest) GetChallenge() []byte {
+	if x != nil {
+		return x.Challenge
+	}
+	return nil
+}
+
+func (x *GetTTLInlineCapabilityRequest) GetExpectedConfigurationIndex() uint64 {
+	if x != nil {
+		return x.ExpectedConfigurationIndex
+	}
+	return 0
+}
+
+func (x *GetTTLInlineCapabilityRequest) GetExpectedTerm() uint64 {
+	if x != nil {
+		return x.ExpectedTerm
+	}
+	return 0
+}
+
+type GetTTLInlineCapabilityResponse struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	GroupId            uint64                 `protobuf:"varint,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	MemberId           uint64                 `protobuf:"varint,2,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
+	ConfigurationIndex uint64                 `protobuf:"varint,3,opt,name=configuration_index,json=configurationIndex,proto3" json:"configuration_index,omitempty"`
+	Term               uint64                 `protobuf:"varint,4,opt,name=term,proto3" json:"term,omitempty"`
+	Voters             []uint64               `protobuf:"varint,5,rep,packed,name=voters,proto3" json:"voters,omitempty"`
+	VotersOutgoing     []uint64               `protobuf:"varint,6,rep,packed,name=voters_outgoing,json=votersOutgoing,proto3" json:"voters_outgoing,omitempty"`
+	Learners           []uint64               `protobuf:"varint,7,rep,packed,name=learners,proto3" json:"learners,omitempty"`
+	LearnersNext       []uint64               `protobuf:"varint,8,rep,packed,name=learners_next,json=learnersNext,proto3" json:"learners_next,omitempty"`
+	AutoLeave          bool                   `protobuf:"varint,9,opt,name=auto_leave,json=autoLeave,proto3" json:"auto_leave,omitempty"`
+	Fenced             bool                   `protobuf:"varint,10,opt,name=fenced,proto3" json:"fenced,omitempty"`
+	Supported          bool                   `protobuf:"varint,11,opt,name=supported,proto3" json:"supported,omitempty"`
+	Challenge          []byte                 `protobuf:"bytes,12,opt,name=challenge,proto3" json:"challenge,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *GetTTLInlineCapabilityResponse) Reset() {
+	*x = GetTTLInlineCapabilityResponse{}
+	mi := &file_internal_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetTTLInlineCapabilityResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetTTLInlineCapabilityResponse) ProtoMessage() {}
+
+func (x *GetTTLInlineCapabilityResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetTTLInlineCapabilityResponse.ProtoReflect.Descriptor instead.
+func (*GetTTLInlineCapabilityResponse) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetGroupId() uint64 {
+	if x != nil {
+		return x.GroupId
+	}
+	return 0
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetMemberId() uint64 {
+	if x != nil {
+		return x.MemberId
+	}
+	return 0
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetConfigurationIndex() uint64 {
+	if x != nil {
+		return x.ConfigurationIndex
+	}
+	return 0
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetVoters() []uint64 {
+	if x != nil {
+		return x.Voters
+	}
+	return nil
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetVotersOutgoing() []uint64 {
+	if x != nil {
+		return x.VotersOutgoing
+	}
+	return nil
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetLearners() []uint64 {
+	if x != nil {
+		return x.Learners
+	}
+	return nil
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetLearnersNext() []uint64 {
+	if x != nil {
+		return x.LearnersNext
+	}
+	return nil
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetAutoLeave() bool {
+	if x != nil {
+		return x.AutoLeave
+	}
+	return false
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetFenced() bool {
+	if x != nil {
+		return x.Fenced
+	}
+	return false
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetSupported() bool {
+	if x != nil {
+		return x.Supported
+	}
+	return false
+}
+
+func (x *GetTTLInlineCapabilityResponse) GetChallenge() []byte {
+	if x != nil {
+		return x.Challenge
+	}
+	return nil
+}
+
 var File_internal_proto protoreflect.FileDescriptor
 
 const file_internal_proto_rawDesc = "" +
@@ -3354,10 +3727,11 @@ const file_internal_proto_rawDesc = "" +
 	"forceEntry\"A\n" +
 	"\x1cForwardAdminProposalResponse\x12!\n" +
 	"\fcommit_index\x18\x01 \x01(\x04R\vcommitIndex\"\x19\n" +
-	"\x17ForwardLeaseReadRequest\"e\n" +
+	"\x17ForwardLeaseReadRequest\"\x93\x01\n" +
 	"\x18ForwardLeaseReadResponse\x12#\n" +
 	"\rapplied_index\x18\x01 \x01(\x04R\fappliedIndex\x12$\n" +
-	"\x0elast_commit_ts\x18\x02 \x01(\x04R\flastCommitTs\"\\\n" +
+	"\x0elast_commit_ts\x18\x02 \x01(\x04R\flastCommitTs\x12,\n" +
+	"\x12leader_unix_millis\x18\x03 \x01(\x03R\x10leaderUnixMillis\"\\\n" +
 	"\x1bPrepareEvidenceStateRequest\x12\x14\n" +
 	"\x05floor\x18\x01 \x01(\x04R\x05floor\x12'\n" +
 	"\x0fcapability_only\x18\x02 \x01(\bR\x0ecapabilityOnly\"\xb1\x02\n" +
@@ -3374,7 +3748,7 @@ const file_internal_proto_rawDesc = "" +
 	"\achannel\x18\x01 \x01(\fR\achannel\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\fR\amessage\"8\n" +
 	"\x14RelayPublishResponse\x12 \n" +
-	"\vsubscribers\x18\x01 \x01(\x03R\vsubscribers\"\xe2\x03\n" +
+	"\vsubscribers\x18\x01 \x01(\x03R\vsubscribers\"\xba\x04\n" +
 	"\x1aExportRangeVersionsRequest\x12\x1f\n" +
 	"\vrange_start\x18\x01 \x01(\fR\n" +
 	"rangeStart\x12\x1b\n" +
@@ -3393,12 +3767,16 @@ const file_internal_proto_rawDesc = "" +
 	" \x01(\rR\tkeyFamily\x124\n" +
 	"\x16exclude_known_internal\x18\v \x01(\bR\x14excludeKnownInternal\x12)\n" +
 	"\x10exclude_prefixes\x18\f \x03(\fR\x0fexcludePrefixes\x12\x1b\n" +
-	"\tmax_pages\x18\r \x01(\rR\bmaxPages\"|\n" +
+	"\tmax_pages\x18\r \x01(\rR\bmaxPages\x12\"\n" +
+	"\ronline_job_id\x18\x0e \x01(\x04R\vonlineJobId\x122\n" +
+	"\x15online_after_sequence\x18\x0f \x01(\x04R\x13onlineAfterSequence\"\xc8\x01\n" +
 	"\x1bExportRangeVersionsResponse\x12(\n" +
 	"\bversions\x18\x01 \x03(\v2\f.MVCCVersionR\bversions\x12\x1f\n" +
 	"\vnext_cursor\x18\x02 \x01(\fR\n" +
 	"nextCursor\x12\x12\n" +
-	"\x04done\x18\x03 \x01(\bR\x04done\"\xac\x01\n" +
+	"\x04done\x18\x03 \x01(\bR\x04done\x12'\n" +
+	"\x0fonline_manifest\x18\x04 \x01(\fR\x0eonlineManifest\x12!\n" +
+	"\fonline_frame\x18\x05 \x01(\fR\vonlineFrame\"\xac\x01\n" +
 	"\vMVCCVersion\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1b\n" +
 	"\tcommit_ts\x18\x02 \x01(\x04R\bcommitTs\x12\x1c\n" +
@@ -3406,14 +3784,16 @@ const file_internal_proto_rawDesc = "" +
 	"\x05value\x18\x04 \x01(\fR\x05value\x12\x1d\n" +
 	"\n" +
 	"key_family\x18\x05 \x01(\rR\tkeyFamily\x12\x1b\n" +
-	"\texpire_at\x18\x06 \x01(\x04R\bexpireAt\"\xb1\x01\n" +
+	"\texpire_at\x18\x06 \x01(\x04R\bexpireAt\"\xfd\x01\n" +
 	"\x1aImportRangeVersionsRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12(\n" +
 	"\bversions\x18\x02 \x03(\v2\f.MVCCVersionR\bversions\x12\x16\n" +
 	"\x06cursor\x18\x03 \x01(\fR\x06cursor\x12\x1d\n" +
 	"\n" +
 	"bracket_id\x18\x04 \x01(\x04R\tbracketId\x12\x1b\n" +
-	"\tbatch_seq\x18\x05 \x01(\x04R\bbatchSeq\"^\n" +
+	"\tbatch_seq\x18\x05 \x01(\x04R\bbatchSeq\x12'\n" +
+	"\x0fonline_manifest\x18\x06 \x01(\fR\x0eonlineManifest\x12!\n" +
+	"\fonline_frame\x18\a \x01(\fR\vonlineFrame\"^\n" +
 	"\x1bImportRangeVersionsResponse\x12!\n" +
 	"\facked_cursor\x18\x01 \x01(\fR\vackedCursor\x12\x1c\n" +
 	"\tduplicate\x18\x02 \x01(\bR\tduplicate\"\xb9\x01\n" +
@@ -3428,7 +3808,7 @@ const file_internal_proto_rawDesc = "" +
 	"nextCursor\x12\x12\n" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12#\n" +
 	"\rpromoted_rows\x18\x03 \x01(\x04R\fpromotedRows\x12&\n" +
-	"\x0fmax_promoted_ts\x18\x04 \x01(\x04R\rmaxPromotedTs\"\xb2\x05\n" +
+	"\x0fmax_promoted_ts\x18\x04 \x01(\x04R\rmaxPromotedTs\"\xec\a\n" +
 	"\x1cTargetStagedReadinessRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12\x1f\n" +
 	"\vroute_start\x18\x02 \x01(\fR\n" +
@@ -3446,9 +3826,18 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fmin_admitted_ts\x18\f \x01(\x04R\rminAdmittedTs\x12=\n" +
 	"\x1btransfer_size_guard_version\x18\r \x01(\rR\x18transferSizeGuardVersion\x12>\n" +
 	"\x1brequire_configuration_index\x18\x0e \x01(\bR\x19requireConfigurationIndex\x12@\n" +
-	"\x1cexpected_configuration_index\x18\x0f \x01(\x04R\x1aexpectedConfigurationIndex\"G\n" +
+	"\x1cexpected_configuration_index\x18\x0f \x01(\x04R\x1aexpectedConfigurationIndex\x124\n" +
+	"\x16online_capture_version\x18\x10 \x01(\rR\x14onlineCaptureVersion\x12%\n" +
+	"\x0eonline_lineage\x18\x11 \x01(\fR\ronlineLineage\x124\n" +
+	"\x16online_target_manifest\x18\x12 \x01(\fR\x14onlineTargetManifest\x12!\n" +
+	"\fonline_ready\x18\x13 \x01(\bR\vonlineReady\x12'\n" +
+	"\x0fonline_sequence\x18\x14 \x01(\x04R\x0eonlineSequence\x12\x1f\n" +
+	"\vonline_seal\x18\x15 \x01(\bR\n" +
+	"onlineSeal\x128\n" +
+	"\x18online_source_generation\x18\x16 \x01(\tR\x16onlineSourceGeneration\"p\n" +
 	"\x1dTargetStagedReadinessResponse\x12&\n" +
-	"\x0fmin_admitted_ts\x18\x01 \x01(\x04R\rminAdmittedTs\"p\n" +
+	"\x0fmin_admitted_ts\x18\x01 \x01(\x04R\rminAdmittedTs\x12'\n" +
+	"\x0fonline_sequence\x18\x02 \x01(\x04R\x0eonlineSequence\"p\n" +
 	"\x1aProbeMigrationLocksRequest\x12\x1f\n" +
 	"\vroute_start\x18\x01 \x01(\fR\n" +
 	"routeStart\x12\x1b\n" +
@@ -3508,7 +3897,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12!\n" +
 	"\fdeleted_rows\x18\x03 \x01(\x04R\vdeletedRows\x12#\n" +
 	"\rdeleted_bytes\x18\x04 \x01(\x04R\fdeletedBytes\x12#\n" +
-	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\"\x9a\a\n" +
+	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\"\xd2\b\n" +
 	"\x1aProbeMigrationStateRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12,\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x18.MigrationStateProbeKindR\x04kind\x12\x1f\n" +
@@ -3530,7 +3919,11 @@ const file_internal_proto_rawDesc = "" +
 	"\x1cexpected_configuration_index\x18\x10 \x01(\x04R\x1aexpectedConfigurationIndex\x126\n" +
 	"\townership\x18\x11 \x01(\v2\x18.MigrationOwnershipProofR\townership\x12=\n" +
 	"\x1btransfer_size_guard_version\x18\x12 \x01(\rR\x18transferSizeGuardVersion\x121\n" +
-	"\x14partition_transition\x18\x13 \x01(\fR\x13partitionTransition\"\xfe\x04\n" +
+	"\x14partition_transition\x18\x13 \x01(\fR\x13partitionTransition\x124\n" +
+	"\x16online_capture_version\x18\x14 \x01(\rR\x14onlineCaptureVersion\x12'\n" +
+	"\x0fonline_sequence\x18\x15 \x01(\x04R\x0eonlineSequence\x12!\n" +
+	"\fonline_ready\x18\x16 \x01(\bR\vonlineReady\x124\n" +
+	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\"\xee\x05\n" +
 	"\x1bProbeMigrationStateResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12'\n" +
 	"\x0fcatalog_version\x18\x02 \x01(\x04R\x0ecatalogVersion\x12&\n" +
@@ -3544,7 +3937,9 @@ const file_internal_proto_rawDesc = "" +
 	"\x1cownership_partition_protocol\x18\n" +
 	" \x01(\rR\x1aownershipPartitionProtocol\x12>\n" +
 	"\x1bnamespace_admission_version\x18\v \x01(\rR\x19namespaceAdmissionVersion\x120\n" +
-	"\x14partition_receipt_id\x18\f \x01(\fR\x12partitionReceiptId\" \n" +
+	"\x14partition_receipt_id\x18\f \x01(\fR\x12partitionReceiptId\x124\n" +
+	"\x16online_capture_version\x18\r \x01(\rR\x14onlineCaptureVersion\x128\n" +
+	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\" \n" +
 	"\x1eIssueMigrationTimestampRequest\"e\n" +
 	"\x1fIssueMigrationTimestampResponse\x12\x1c\n" +
 	"\ttimestamp\x18\x01 \x01(\x04R\ttimestamp\x12$\n" +
@@ -3561,7 +3956,27 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fmanifest_digest\x18\x03 \x01(\fR\x0emanifestDigest\x12\x15\n" +
 	"\x06is_txn\x18\x04 \x01(\bR\x05isTxn\x12\x1c\n" +
 	"\x05phase\x18\x05 \x01(\x0e2\x06.PhaseR\x05phase\x12#\n" +
-	"\rapplied_index\x18\x06 \x01(\x04R\fappliedIndex*&\n" +
+	"\rapplied_index\x18\x06 \x01(\x04R\fappliedIndex\"\xbf\x01\n" +
+	"\x1dGetTTLInlineCapabilityRequest\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x1c\n" +
+	"\tchallenge\x18\x02 \x01(\fR\tchallenge\x12@\n" +
+	"\x1cexpected_configuration_index\x18\x03 \x01(\x04R\x1aexpectedConfigurationIndex\x12#\n" +
+	"\rexpected_term\x18\x04 \x01(\x04R\fexpectedTerm\"\x92\x03\n" +
+	"\x1eGetTTLInlineCapabilityResponse\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x1b\n" +
+	"\tmember_id\x18\x02 \x01(\x04R\bmemberId\x12/\n" +
+	"\x13configuration_index\x18\x03 \x01(\x04R\x12configurationIndex\x12\x12\n" +
+	"\x04term\x18\x04 \x01(\x04R\x04term\x12\x16\n" +
+	"\x06voters\x18\x05 \x03(\x04R\x06voters\x12'\n" +
+	"\x0fvoters_outgoing\x18\x06 \x03(\x04R\x0evotersOutgoing\x12\x1a\n" +
+	"\blearners\x18\a \x03(\x04R\blearners\x12#\n" +
+	"\rlearners_next\x18\b \x03(\x04R\flearnersNext\x12\x1d\n" +
+	"\n" +
+	"auto_leave\x18\t \x01(\bR\tautoLeave\x12\x16\n" +
+	"\x06fenced\x18\n" +
+	" \x01(\bR\x06fenced\x12\x1c\n" +
+	"\tsupported\x18\v \x01(\bR\tsupported\x12\x1c\n" +
+	"\tchallenge\x18\f \x01(\fR\tchallenge*&\n" +
 	"\x02Op\x12\a\n" +
 	"\x03PUT\x10\x00\x12\a\n" +
 	"\x03DEL\x10\x01\x12\x0e\n" +
@@ -3617,12 +4032,14 @@ const file_internal_proto_rawDesc = "" +
 	",MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED\x10\b\x120\n" +
 	",MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED\x10\t\x122\n" +
 	".MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION\x10\n" +
-	"2\xdc\t\n" +
+	"2\xb9\n" +
+	"\n" +
 	"\bInternal\x12.\n" +
 	"\aForward\x12\x0f.ForwardRequest\x1a\x10.ForwardResponse\"\x00\x12U\n" +
 	"\x14ForwardAdminProposal\x12\x1c.ForwardAdminProposalRequest\x1a\x1d.ForwardAdminProposalResponse\"\x00\x12I\n" +
 	"\x10ForwardLeaseRead\x12\x18.ForwardLeaseReadRequest\x1a\x19.ForwardLeaseReadResponse\"\x00\x12X\n" +
-	"\x17GetPrepareEvidenceState\x12\x1c.PrepareEvidenceStateRequest\x1a\x1d.PrepareEvidenceStateResponse\"\x00\x12=\n" +
+	"\x17GetPrepareEvidenceState\x12\x1c.PrepareEvidenceStateRequest\x1a\x1d.PrepareEvidenceStateResponse\"\x00\x12[\n" +
+	"\x16GetTTLInlineCapability\x12\x1e.GetTTLInlineCapabilityRequest\x1a\x1f.GetTTLInlineCapabilityResponse\"\x00\x12=\n" +
 	"\fRelayPublish\x12\x14.RelayPublishRequest\x1a\x15.RelayPublishResponse\"\x00\x12T\n" +
 	"\x13ExportRangeVersions\x12\x1b.ExportRangeVersionsRequest\x1a\x1c.ExportRangeVersionsResponse\"\x000\x01\x12R\n" +
 	"\x13ImportRangeVersions\x12\x1b.ImportRangeVersionsRequest\x1a\x1c.ImportRangeVersionsResponse\"\x00\x12X\n" +
@@ -3648,7 +4065,7 @@ func file_internal_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
-var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_internal_proto_goTypes = []any{
 	(Op)(0),                                 // 0: Op
 	(Phase)(0),                              // 1: Phase
@@ -3694,6 +4111,8 @@ var file_internal_proto_goTypes = []any{
 	(*IssueBoundTimestampResponse)(nil),     // 41: IssueBoundTimestampResponse
 	(*LookupTimestampBindingRequest)(nil),   // 42: LookupTimestampBindingRequest
 	(*LookupTimestampBindingResponse)(nil),  // 43: LookupTimestampBindingResponse
+	(*GetTTLInlineCapabilityRequest)(nil),   // 44: GetTTLInlineCapabilityRequest
+	(*GetTTLInlineCapabilityResponse)(nil),  // 45: GetTTLInlineCapabilityResponse
 }
 var file_internal_proto_depIdxs = []int32{
 	0,  // 0: Mutation.op:type_name -> Op
@@ -3717,34 +4136,36 @@ var file_internal_proto_depIdxs = []int32{
 	14, // 18: Internal.ForwardAdminProposal:input_type -> ForwardAdminProposalRequest
 	16, // 19: Internal.ForwardLeaseRead:input_type -> ForwardLeaseReadRequest
 	18, // 20: Internal.GetPrepareEvidenceState:input_type -> PrepareEvidenceStateRequest
-	20, // 21: Internal.RelayPublish:input_type -> RelayPublishRequest
-	22, // 22: Internal.ExportRangeVersions:input_type -> ExportRangeVersionsRequest
-	25, // 23: Internal.ImportRangeVersions:input_type -> ImportRangeVersionsRequest
-	27, // 24: Internal.PromoteStagedVersions:input_type -> PromoteStagedVersionsRequest
-	29, // 25: Internal.ApplyTargetStagedReadiness:input_type -> TargetStagedReadinessRequest
-	31, // 26: Internal.ProbeMigrationLocks:input_type -> ProbeMigrationLocksRequest
-	34, // 27: Internal.CleanupMigration:input_type -> CleanupMigrationRequest
-	36, // 28: Internal.ProbeMigrationState:input_type -> ProbeMigrationStateRequest
-	38, // 29: Internal.IssueMigrationTimestamp:input_type -> IssueMigrationTimestampRequest
-	40, // 30: Internal.IssueBoundTimestamp:input_type -> IssueBoundTimestampRequest
-	42, // 31: Internal.LookupTimestampBinding:input_type -> LookupTimestampBindingRequest
-	12, // 32: Internal.Forward:output_type -> ForwardResponse
-	15, // 33: Internal.ForwardAdminProposal:output_type -> ForwardAdminProposalResponse
-	17, // 34: Internal.ForwardLeaseRead:output_type -> ForwardLeaseReadResponse
-	19, // 35: Internal.GetPrepareEvidenceState:output_type -> PrepareEvidenceStateResponse
-	21, // 36: Internal.RelayPublish:output_type -> RelayPublishResponse
-	23, // 37: Internal.ExportRangeVersions:output_type -> ExportRangeVersionsResponse
-	26, // 38: Internal.ImportRangeVersions:output_type -> ImportRangeVersionsResponse
-	28, // 39: Internal.PromoteStagedVersions:output_type -> PromoteStagedVersionsResponse
-	30, // 40: Internal.ApplyTargetStagedReadiness:output_type -> TargetStagedReadinessResponse
-	32, // 41: Internal.ProbeMigrationLocks:output_type -> ProbeMigrationLocksResponse
-	35, // 42: Internal.CleanupMigration:output_type -> CleanupMigrationResponse
-	37, // 43: Internal.ProbeMigrationState:output_type -> ProbeMigrationStateResponse
-	39, // 44: Internal.IssueMigrationTimestamp:output_type -> IssueMigrationTimestampResponse
-	41, // 45: Internal.IssueBoundTimestamp:output_type -> IssueBoundTimestampResponse
-	43, // 46: Internal.LookupTimestampBinding:output_type -> LookupTimestampBindingResponse
-	32, // [32:47] is the sub-list for method output_type
-	17, // [17:32] is the sub-list for method input_type
+	44, // 21: Internal.GetTTLInlineCapability:input_type -> GetTTLInlineCapabilityRequest
+	20, // 22: Internal.RelayPublish:input_type -> RelayPublishRequest
+	22, // 23: Internal.ExportRangeVersions:input_type -> ExportRangeVersionsRequest
+	25, // 24: Internal.ImportRangeVersions:input_type -> ImportRangeVersionsRequest
+	27, // 25: Internal.PromoteStagedVersions:input_type -> PromoteStagedVersionsRequest
+	29, // 26: Internal.ApplyTargetStagedReadiness:input_type -> TargetStagedReadinessRequest
+	31, // 27: Internal.ProbeMigrationLocks:input_type -> ProbeMigrationLocksRequest
+	34, // 28: Internal.CleanupMigration:input_type -> CleanupMigrationRequest
+	36, // 29: Internal.ProbeMigrationState:input_type -> ProbeMigrationStateRequest
+	38, // 30: Internal.IssueMigrationTimestamp:input_type -> IssueMigrationTimestampRequest
+	40, // 31: Internal.IssueBoundTimestamp:input_type -> IssueBoundTimestampRequest
+	42, // 32: Internal.LookupTimestampBinding:input_type -> LookupTimestampBindingRequest
+	12, // 33: Internal.Forward:output_type -> ForwardResponse
+	15, // 34: Internal.ForwardAdminProposal:output_type -> ForwardAdminProposalResponse
+	17, // 35: Internal.ForwardLeaseRead:output_type -> ForwardLeaseReadResponse
+	19, // 36: Internal.GetPrepareEvidenceState:output_type -> PrepareEvidenceStateResponse
+	45, // 37: Internal.GetTTLInlineCapability:output_type -> GetTTLInlineCapabilityResponse
+	21, // 38: Internal.RelayPublish:output_type -> RelayPublishResponse
+	23, // 39: Internal.ExportRangeVersions:output_type -> ExportRangeVersionsResponse
+	26, // 40: Internal.ImportRangeVersions:output_type -> ImportRangeVersionsResponse
+	28, // 41: Internal.PromoteStagedVersions:output_type -> PromoteStagedVersionsResponse
+	30, // 42: Internal.ApplyTargetStagedReadiness:output_type -> TargetStagedReadinessResponse
+	32, // 43: Internal.ProbeMigrationLocks:output_type -> ProbeMigrationLocksResponse
+	35, // 44: Internal.CleanupMigration:output_type -> CleanupMigrationResponse
+	37, // 45: Internal.ProbeMigrationState:output_type -> ProbeMigrationStateResponse
+	39, // 46: Internal.IssueMigrationTimestamp:output_type -> IssueMigrationTimestampResponse
+	41, // 47: Internal.IssueBoundTimestamp:output_type -> IssueBoundTimestampResponse
+	43, // 48: Internal.LookupTimestampBinding:output_type -> LookupTimestampBindingResponse
+	33, // [33:49] is the sub-list for method output_type
+	17, // [17:33] is the sub-list for method input_type
 	17, // [17:17] is the sub-list for extension type_name
 	17, // [17:17] is the sub-list for extension extendee
 	0,  // [0:17] is the sub-list for field type_name
@@ -3761,7 +4182,7 @@ func file_internal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_rawDesc), len(file_internal_proto_rawDesc)),
 			NumEnums:      8,
-			NumMessages:   36,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

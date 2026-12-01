@@ -42,7 +42,13 @@ type kvFSM struct {
 	store store.MVCCStore
 	log   *slog.Logger
 	// Set only by the replicated protocol activation, never by a process flag.
-	ttlInlineCapability atomic.Bool
+	ttlInlineCapability         atomic.Bool
+	ttlInlineCapabilityRecorded atomic.Bool
+	ttlInlineCapabilityLoadErr  error
+	ttlInlineCapabilityDisabled bool
+	// Recovery needs independent local directory-fence and native ConfState proof.
+	ttlInlineRecoveryProof func() (fenced bool, native raftengine.NativeConfiguration)
+	ttlInlineFenceReady    atomic.Bool
 	// Disabled until every data-group member and ingress has adopted the
 	// timestamp-binding protocol. Tests may enable it directly.
 	timestampBindingEnabled atomic.Bool
@@ -124,8 +130,9 @@ type kvFSM struct {
 	// deferApplyNotices holds observer notifications back while a batched
 	// Raft entry is staged (applyBatchedRequests); they are delivered once
 	// the entry commits and dropped if it does not.
-	deferApplyNotices    bool
-	deferredApplyNotices []func()
+	deferApplyNotices      bool
+	deferredApplyNotices   []func()
+	migrationCaptureShadow *MigrationCaptureShadowConfig
 	// backupTimestampFloor is the highest replicated BackupPin read timestamp.
 	// New raw, one-phase, and PREPARE entries at or below this floor were
 	// timestamped before the backup cut and reached apply too late.
@@ -355,6 +362,7 @@ func NewKvFSMWithHLC(store store.MVCCStore, hlc *HLC, opts ...FSMOption) FSM {
 	}
 	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
 	f.replicatedPinLoadErr = f.reloadReplicatedBackupPins(context.Background())
+	f.ttlInlineCapabilityLoadErr = f.reloadTTLInlineCapability(context.Background())
 	f.snapLatch.log = f.log
 	observeStoreLastCommitTS(hlc, store)
 	return f
@@ -423,10 +431,19 @@ func (f *kvFSM) Apply(data []byte) any {
 	if f.replicatedPinLoadErr != nil {
 		return replicatedBackupHalt(f.replicatedPinLoadErr, "load journal")
 	}
+	if f.ttlInlineCapabilityLoadErr != nil {
+		return haltErr(errors.Wrap(f.ttlInlineCapabilityLoadErr, "kv/fsm: load TTL-inline capability"))
+	}
 	if f.backupFloorLoadErr != nil {
 		return haltErr(errors.Wrap(errors.Mark(f.backupFloorLoadErr, ErrBackupApply), "kv/fsm: load backup timestamp floor"))
 	}
 	ctx := context.TODO()
+	if err := f.invalidateOnlineMigrationControl(ctx, data); err != nil {
+		if errors.Is(err, store.ErrOnlineMigrationSealed) {
+			return err
+		}
+		return haltErr(errors.Mark(err, ErrRaftEntryApply))
+	}
 	if resp, handled := f.applyGuardedBootstrap(ctx, data); handled {
 		return resp
 	}
@@ -434,10 +451,21 @@ func (f *kvFSM) Apply(data []byte) any {
 		return resp
 	}
 
+	return f.applyRaftDataRequests(ctx, data)
+}
+
+func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) (response any) {
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	if response, handled := f.applyOnlineMigrationRequests(ctx, data, reqs); handled {
+		return response
+	}
+	if f.migrationCaptureShadow != nil && migrationCaptureShadowEligible(reqs) {
+		return f.applyMigrationCaptureShadow(ctx, data, reqs)
+	}
+	defer func() { f.traceRawApply(reqs, response) }()
 	return f.applyDecodedRequests(ctx, reqs)
 }
 
@@ -542,7 +570,7 @@ func firstOperationalRequestFailure(results []error) error {
 // isRawApplyVerdict reports whether err is a deterministic verdict of the
 // raw apply path, on the FSM side or the store side.
 func isRawApplyVerdict(err error) bool {
-	if errors.Is(err, errTargetReadinessUnproven) {
+	if errors.Is(err, errTargetReadinessUnproven) || errors.Is(err, errAppliedRouteCatalog) {
 		return false
 	}
 	return isRawProtocolVerdict(err) ||
@@ -619,6 +647,8 @@ func (f *kvFSM) applyReservedOpcode(ctx context.Context, data []byte) (any, bool
 		return f.applyCommitTSFenceActivation(ctx, data[1:]), true
 	case data[0] == raftEncodeWatermarkAdvance:
 		return f.applyWatermarkAdvance(ctx, data[1:]), true
+	case data[0] == raftEncodeTTLInlineCapability:
+		return f.applyTTLInlineCapability(ctx, data[1:]), true
 	case data[0] >= fsmwire.OpEncryptionMin && data[0] <= fsmwire.OpEncryptionMax:
 		return f.applyEncryption(f.pendingApplyIdx, data[0], data[1:]), true
 	default:
@@ -823,6 +853,9 @@ func applyErrorResponse(err error) any {
 // to record every error as a per-request result, so a coalesced write carrying
 // an unproven readiness verdict advanced the applied index instead of halting.
 func haltResponseFor(err error) *haltApplyResponse {
+	if errors.Is(err, errAppliedRouteCatalog) {
+		return haltErr(err)
+	}
 	if errors.Is(err, errTargetReadinessUnproven) {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrTargetReadinessApply), "kv/fsm: apply target readiness"))
 	}
@@ -851,7 +884,7 @@ func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, er
 	var err error
 	ctx, err = f.withMigrationOwnershipEvidence(ctx, r)
 	if err != nil {
-		return 0, err
+		return 0, markMigrationApplyRejection(r, err)
 	}
 	if err := f.verifyPrepareCreationGate(r); err != nil {
 		return 0, err
@@ -883,7 +916,7 @@ func (f *kvFSM) handleRequest(ctx context.Context, r *pb.Request, commitTS uint6
 
 func (f *kvFSM) handleRawRequest(ctx context.Context, r *pb.Request, commitTS uint64) error {
 	if err := f.verifyWriteFence(ctx, r); err != nil {
-		return err
+		return markMigrationApplyRejection(r, err)
 	}
 	floorSnap, err := f.routeFloorSnapshotForRequest(ctx, r)
 	if err != nil {
@@ -1379,7 +1412,7 @@ func (f *kvFSM) appliedTargetReadyRoutesForRouteRange(ctx context.Context, route
 		routes, _, _ := f.currentShardRoutesForRouteRange(ctx, routeStart, routeEnd)
 		return routes, nil
 	}
-	if _, ok := ctx.Value(applyRouteHistoryKey{}).(applyRouteHistory); !ok {
+	if evidence, _ := ctx.Value(applyRouteHistoryKey{}).(applyRouteHistory); !evidence.migrationEvidence {
 		return nil, errors.WithStack(ErrRouteCutoverPending)
 	}
 	routes, catalogVersion, proof := f.currentShardRoutesForRouteRange(ctx, routeStart, routeEnd)
@@ -1607,6 +1640,7 @@ var routeMappedRawPrefixes = append([][]byte{
 	[]byte(s3keys.BucketMetaPrefix),
 	[]byte(s3keys.BucketGenerationPrefix),
 	[]byte(s3keys.ObjectManifestPrefix),
+	[]byte(s3keys.MigrationIntentPrefix),
 	[]byte(s3keys.UploadMetaPrefix),
 	[]byte(s3keys.UploadPartPrefix),
 	[]byte(s3keys.BlobPrefix),
@@ -1650,6 +1684,7 @@ func (f *kvFSM) Restore(r io.Reader) error {
 }
 
 func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error) error {
+	f.InvalidateTTLInlineRecoveryProof()
 	// Stage 8a §3.2: the bufio.Reader is owned by the caller (us) and
 	// MUST be passed unchanged to the inner-store path on every branch
 	// — buffered bytes can sit between the header consumption and the
@@ -1689,6 +1724,14 @@ func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error)
 	if f.readTracker != nil {
 		f.readTracker.ClearBackupPinsForGroup(f.shardGroupID)
 	}
+	if err := f.reloadSnapshotControlState(); err != nil {
+		return err
+	}
+	observeStoreLastCommitTS(f.hlc, f.store)
+	return nil
+}
+
+func (f *kvFSM) reloadSnapshotControlState() error {
 	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
 	if f.backupFloorLoadErr != nil {
 		return errors.Wrap(f.backupFloorLoadErr, "restore backup timestamp floor")
@@ -1697,7 +1740,10 @@ func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error)
 	if f.replicatedPinLoadErr != nil {
 		return errors.Wrap(f.replicatedPinLoadErr, "restore replicated backup pins")
 	}
-	observeStoreLastCommitTS(f.hlc, f.store)
+	f.ttlInlineCapabilityLoadErr = f.reloadTTLInlineCapability(context.Background())
+	if f.ttlInlineCapabilityLoadErr != nil {
+		return errors.Wrap(f.ttlInlineCapabilityLoadErr, "restore TTL-inline capability")
+	}
 	return nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"context"
 	"log/slog"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	internalutil "github.com/bootjp/elastickv/internal"
@@ -86,7 +87,9 @@ func Start(
 	}); err != nil {
 		return errors.Wrap(err, "initialize filesystem root")
 	}
-	server, serveDone, err := MountService(ctx, service, config)
+	server, serveDone, err := retryFilesystemMount(startupCtx, startupRetryInterval, func(ctx context.Context) (*fuseadapter.Server, <-chan struct{}, error) {
+		return MountService(ctx, service, config)
+	})
 	if err != nil {
 		return err
 	}
@@ -98,13 +101,32 @@ func Start(
 	return nil
 }
 
+// WaitMount asks the kernel for the root inode. During initial election that
+// GetAttr can return EIO after its read fence loses leadership. MountService
+// unmounts and waits for Serve to stop before this loop starts a fresh mount.
+func retryFilesystemMount(ctx context.Context, interval time.Duration, attempt func(context.Context) (*fuseadapter.Server, <-chan struct{}, error)) (*fuseadapter.Server, <-chan struct{}, error) {
+	for {
+		server, done, err := attempt(ctx)
+		if err == nil || !errors.Is(err, syscall.EIO) {
+			return server, done, err
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, nil, errors.Join(err, ctx.Err())
+		}
+	}
+}
+
 // retryFilesystemStartup waits for Raft leadership and its HLC lease during
 // cluster election. Other failures remain terminal, and the caller supplies
 // the startup deadline.
 func retryFilesystemStartup(ctx context.Context, interval time.Duration, attempt func(context.Context) error) error {
 	for {
 		err := attempt(ctx)
-		if err == nil || (!errors.Is(err, kv.ErrLeaderNotFound) && !errors.Is(err, kv.ErrCeilingExpired)) {
+		if err == nil || !retryableFilesystemStartup(err) {
 			return err
 		}
 		timer := time.NewTimer(interval)
@@ -115,6 +137,11 @@ func retryFilesystemStartup(ctx context.Context, interval time.Duration, attempt
 			return errors.Join(err, ctx.Err())
 		}
 	}
+}
+
+func retryableFilesystemStartup(err error) bool {
+	return !errors.Is(err, kv.ErrTransactionOutcomeUnknown) &&
+		(errors.Is(err, kv.ErrLeaderNotFound) || errors.Is(err, kv.ErrCeilingExpired) || errors.Is(err, filesystem.ErrReadFenceUnavailable))
 }
 
 // MountService mounts service at the configured mount point. ctx
@@ -186,7 +213,7 @@ func registerStrictSession(ctx context.Context, journal strictSessionRegistrar, 
 	defer cancel()
 	session, err := journal.RegisterSession(startupCtx, filesystemID, owner)
 	if err == nil || session.Session == [16]byte{} ||
-		(!errors.Is(err, kv.ErrLeaderNotFound) && !errors.Is(err, kv.ErrCeilingExpired)) {
+		!retryableFilesystemStartup(err) {
 		return session, errors.WithStack(err)
 	}
 	err = retryFilesystemStartup(startupCtx, startupRetryInterval, func(ctx context.Context) error {

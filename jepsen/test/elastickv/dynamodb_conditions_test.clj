@@ -59,6 +59,17 @@
         (is (false? (:valid? r)))
         (is (some #{:G1a} (:anomaly-types r)))))))
 
+(deftest malformed-snapshot-item-is-not-an-absent-key
+  (doseq [build [single/dynamodb-append-workload multi/dynamodb-append-multi-table-workload]
+          item [{:val {:S "bad"}} {:val {:L [{:S "bad"}]}}
+                {:val {:L [{:N "not-a-number"}]}} {:val {:L nil}}]]
+    (let [c (:client (build {}))
+          call (txn 0 :invoke [:r 0 nil] [:r 1 nil])
+          reply (with-redefs [aws/invoke (fn [_ _] {:Responses [{:Item item} {}]})]
+                  (client/invoke! c {} call))]
+      (is (some? (:invalid-snapshot-reply reply)))
+      (is (false? (:valid? (conditions/check-result {:valid? true} [call reply])))))))
+
 (deftest ambiguous-write-outcome
   (doseq [build [single/dynamodb-append-workload multi/dynamodb-append-multi-table-workload]]
     (let [c (:client (build {}))]

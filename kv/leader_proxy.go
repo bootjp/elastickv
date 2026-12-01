@@ -303,8 +303,9 @@ func (p *LeaderProxy) forward(callerCtx context.Context, parentCtx context.Conte
 	if err != nil {
 		// Preserve the breaker accounting, but caller cancellation is not
 		// evidence that the remote mutation did not commit.
-		_ = p.recordForwardFailure(callerCtx, identity, requestID, err)
-		return nil, classifyForwardRPCError(err, reqs)
+		classified := classifyForwardRPCError(err, reqs)
+		_ = p.recordForwardFailure(callerCtx, identity, requestID, forwardBreakerEvidence(err, classified))
+		return nil, classified
 	}
 	p.forwardBreaker.record(identity, requestID, nil, time.Now())
 	if !resp.Success {
@@ -314,9 +315,17 @@ func (p *LeaderProxy) forward(callerCtx context.Context, parentCtx context.Conte
 }
 
 func classifyForwardRPCError(err error, reqs []*pb.Request) error {
+	// Decoding a status can select one branch and discard another failed
+	// attempt. Only an isolated reply can supply a definitive verdict.
+	if !isolatedMutationFailure(err) {
+		return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
+	}
 	if phase, ok := ForwardFailurePhaseForRequests(reqs); ok {
 		reason, decision, valid := DecodeForwardDecisionStatus(err, phase)
 		if valid {
+			if rawPreSubmissionDecision(reqs, reason, decision) {
+				return &dataRequestNotSubmitted{cause: ErrRouteWriteFenced}
+			}
 			return classifyValidatedForwardFailure(phase, reason, decision, ForwardOnePhaseDecisionEligible(reqs))
 		}
 	}
@@ -348,6 +357,23 @@ func classifyValidatedForwardFailure(phase pb.ForwardFailurePhase, reason pb.For
 		}
 	}
 	return &ForwardFailure{Decision: pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN}
+}
+
+// IsTransientReadBarrierError reports whether an unsuccessful read-only
+// barrier can be retried after a leader election or transport interruption.
+func IsTransientReadBarrierError(err error) bool {
+	if isTransientLeaderError(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// The caller may add group and filesystem context. Read the original
+	// wire status to match the exact response from older leaders.
+	var wire interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &wire) {
+		return false
+	}
+	st := wire.GRPCStatus()
+	return st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded ||
+		(st.Code() == codes.Unknown && st.Message() == "not leader")
 }
 
 func (p *LeaderProxy) forwardLeaseRead(callerCtx context.Context) (leaseReadResult, error) {
@@ -400,7 +426,8 @@ func (p *LeaderProxy) forwardLeaseReadOnce(parentCtx context.Context) (leaseRead
 	if err != nil {
 		return leaseReadResult{}, errors.WithStack(err)
 	}
-	return leaseReadResult{appliedIndex: resp.GetAppliedIndex(), lastCommitTS: resp.GetLastCommitTs()}, nil
+	return leaseReadResult{appliedIndex: resp.GetAppliedIndex(), lastCommitTS: resp.GetLastCommitTs(),
+		forwarded: true, leaderUnixMillis: resp.GetLeaderUnixMillis()}, nil
 }
 
 func (p *LeaderProxy) recordForwardFailure(callerCtx context.Context, identity leaderProxyIdentity, requestID uint64, err error) error {
@@ -421,4 +448,18 @@ func (p *LeaderProxy) Close() error {
 		return nil
 	}
 	return p.connCache.Close()
+}
+
+func rawPreSubmissionDecision(reqs []*pb.Request, reason pb.ForwardFailureReason, decision pb.ForwardDecisionClass) bool {
+	return len(reqs) == 1 && reqs[0] != nil && !reqs[0].IsTxn && reqs[0].Phase == pb.Phase_NONE &&
+		reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE && decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION
+}
+
+// An authenticated, phase-bound pre-submission fence reply is a healthy peer
+// response. Do not open the leader-wide breaker for an unavailable key range.
+func forwardBreakerEvidence(wire, classified error) error {
+	if IsDataRequestNotSubmitted(classified) {
+		return nil
+	}
+	return wire
 }

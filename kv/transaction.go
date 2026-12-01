@@ -16,9 +16,10 @@ import (
 type TransactionManager struct {
 	proposer raftengine.Proposer
 
-	proposalObserver   ProposalObserver
-	timestampAdmission atomic.Pointer[transactionTimestampAdmission]
-	migrationAdmission atomic.Pointer[transactionMigrationAdmission]
+	proposalObserver    ProposalObserver
+	timestampAdmission  atomic.Pointer[transactionTimestampAdmission]
+	migrationAdmission  atomic.Pointer[transactionMigrationAdmission]
+	ttlInlineCapability TTLInlineCapabilityReader
 
 	mu          sync.Mutex
 	rawPending  []*rawCommitItem
@@ -28,8 +29,9 @@ type TransactionManager struct {
 }
 
 type rawCommitItem struct {
-	reqs []*pb.Request
-	done chan rawCommitResult
+	reqs         []*pb.Request
+	done         chan rawCommitResult
+	encodedBytes int
 }
 
 type rawCommitResult struct {
@@ -37,7 +39,11 @@ type rawCommitResult struct {
 	err         error
 }
 
-const maxRawBatchRequests = 64
+// The single flusher waits for each proposal to apply before taking the next
+// batch. A larger batch drains more of an existing backlog after slow syncs.
+// Bound coalesced commands below the Raft append target of 1 MiB.
+const maxRawBatchRequests = 256
+const maxRawBatchBytes = 512 * 1024
 const maxRawPendingItems = 4096
 
 // maxMarshaledCommandSize is the upper bound on a marshaled Raft command.
@@ -74,6 +80,12 @@ func NewTransactionWithProposer(proposer raftengine.Proposer, opts ...Transactio
 		}
 	}
 	return t
+}
+
+// WithTTLInlineCapabilityAdmission permits guarded relocations only while the
+// local FSM reports that its replicated capability marker is active.
+func WithTTLInlineCapabilityAdmission(capability TTLInlineCapabilityReader) TransactionOption {
+	return func(t *TransactionManager) { t.ttlInlineCapability = capability }
 }
 
 var errShuttingDown = errors.New("transaction manager is shutting down")
@@ -212,13 +224,17 @@ func recordProposalFailure(observer ProposalObserver) {
 }
 
 func (t *TransactionManager) Commit(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
+	return t.commitWithTimestampAdmission(ctx, reqs, t.timestampAdmission.Load())
+}
+
+func (t *TransactionManager) commitWithTimestampAdmission(ctx context.Context, reqs []*pb.Request, admission *transactionTimestampAdmission) (*TransactionResponse, error) {
 	if len(reqs) == 0 {
 		return &TransactionResponse{}, nil
 	}
-	if err := refuseAbsenceProposal(reqs); err != nil {
+	if err := refuseAbsenceProposal(reqs, t.ttlInlineCapability); err != nil {
 		return nil, err
 	}
-	owned, err := t.timestampAdmission.Load().prepare(ctx, reqs)
+	owned, err := admission.prepare(ctx, reqs)
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +243,13 @@ func (t *TransactionManager) Commit(ctx context.Context, reqs []*pb.Request) (*T
 		return t.commitSequential(ctx, reqs)
 	}
 	return t.commitRaw(ctx, reqs)
+}
+
+func (t *TransactionManager) applyRequests(ctx context.Context, reqs []*pb.Request) (uint64, []error, error) {
+	if err := refuseAbsenceProposal(reqs, t.ttlInlineCapability); err != nil {
+		return 0, nil, err
+	}
+	return applyRequests(ctx, t.proposer, reqs, t.proposalObserver, t.migrationAdmission.Load())
 }
 
 func hasTxnRequests(reqs []*pb.Request) bool {
@@ -255,7 +278,7 @@ func (t *TransactionManager) commitSequential(ctx context.Context, reqs []*pb.Re
 func (t *TransactionManager) applySequentialRequests(ctx context.Context, reqs []*pb.Request) (uint64, error) {
 	commitIndex := uint64(0)
 	for _, req := range reqs {
-		idx, results, err := applyRequests(ctx, t.proposer, []*pb.Request{req}, t.proposalObserver, t.migrationAdmission.Load())
+		idx, results, err := t.applyRequests(ctx, []*pb.Request{req})
 		if err != nil {
 			return 0, err
 		}
@@ -275,8 +298,9 @@ func (t *TransactionManager) commitRaw(ctx context.Context, reqs []*pb.Request) 
 		return t.commitRawOwned(ctx, reqs)
 	}
 	item := &rawCommitItem{
-		reqs: reqs,
-		done: make(chan rawCommitResult, 1),
+		reqs:         reqs,
+		done:         make(chan rawCommitResult, 1),
+		encodedBytes: proto.Size(&pb.RaftCommand{Requests: reqs}),
 	}
 
 	shouldFlush := false
@@ -330,12 +354,12 @@ func (t *TransactionManager) commitRawOwned(ctx context.Context, reqs []*pb.Requ
 		return nil, errShuttingDown
 	default:
 	}
-	index, results, err := applyRequests(ctx, t.proposer, reqs, t.proposalObserver, t.migrationAdmission.Load())
+	index, results, err := t.applyRequests(ctx, reqs)
 	if err != nil {
 		return nil, err
 	}
 	if err := combineApplyErrors(results); err != nil {
-		return nil, err
+		return nil, rawIndexedMigrationRejection(reqs, index, err)
 	}
 	return &TransactionResponse{CommitIndex: index}, nil
 }
@@ -388,24 +412,29 @@ func (t *TransactionManager) takeRawBatch() []*rawCommitItem {
 		return nil
 	}
 
-	count := 0
+	count, encodedBytes := 0, 1 // The command encoding prefix occupies one byte.
 	n := 0
 	for n < len(t.rawPending) {
-		next := count + len(t.rawPending[n].reqs)
-		if n > 0 && next > maxRawBatchRequests {
+		item := t.rawPending[n]
+		nextCount := count + len(item.reqs)
+		// Preserve an individual caller's request group as one command, even
+		// when it alone exceeds the coalescing limits.
+		if n > 0 && (nextCount > maxRawBatchRequests || item.encodedBytes > maxRawBatchBytes-encodedBytes) {
 			break
 		}
-		count = next
+		count = nextCount
+		encodedBytes += item.encodedBytes
 		n++
 	}
 
 	batch := append([]*rawCommitItem(nil), t.rawPending[:n]...)
+	clear(t.rawPending[:n])
 	t.rawPending = t.rawPending[n:]
 	return batch
 }
 
 func (t *TransactionManager) applyRawBatch(batch []*rawCommitItem) {
-	reqs := make([]*pb.Request, 0, maxRawBatchRequests)
+	reqs := make([]*pb.Request, 0, len(batch))
 	offsets := make([]int, 0, len(batch)+1)
 	for _, item := range batch {
 		offsets = append(offsets, len(reqs))
@@ -417,7 +446,7 @@ func (t *TransactionManager) applyRawBatch(batch []*rawCommitItem) {
 	// see the commitRaw comment. Use Background here; per-caller
 	// cancellation is honoured at the wait site in commitRaw via select
 	// on item.done vs ctx.Done.
-	idx, results, err := applyRequests(context.Background(), t.proposer, reqs, t.proposalObserver, t.migrationAdmission.Load())
+	idx, results, err := t.applyRequests(context.Background(), reqs)
 	if err != nil {
 		for _, item := range batch {
 			item.done <- rawCommitResult{err: err}
@@ -428,7 +457,7 @@ func (t *TransactionManager) applyRawBatch(batch []*rawCommitItem) {
 	for i, item := range batch {
 		itemErr := combineApplyErrors(results[offsets[i]:offsets[i+1]])
 		if itemErr != nil {
-			item.done <- rawCommitResult{err: itemErr}
+			item.done <- rawCommitResult{err: rawIndexedMigrationRejection(item.reqs, idx, itemErr)}
 			continue
 		}
 		item.done <- rawCommitResult{commitIndex: idx}
@@ -456,7 +485,7 @@ func (t *TransactionManager) Abort(ctx context.Context, reqs []*pb.Request) (*Tr
 
 	var commitIndex uint64
 	for _, req := range abortReqs {
-		idx, results, err := applyRequests(ctx, t.proposer, []*pb.Request{req}, t.proposalObserver, t.migrationAdmission.Load())
+		idx, results, err := t.applyRequests(ctx, []*pb.Request{req})
 		if err != nil {
 			return nil, err
 		}

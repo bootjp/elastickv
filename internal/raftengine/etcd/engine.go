@@ -3,6 +3,7 @@ package etcd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"github.com/bootjp/elastickv/internal/monoclock"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/rawtrace"
 	"github.com/cockroachdb/errors"
 	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	etcdraft "go.etcd.io/raft/v3"
@@ -164,6 +167,7 @@ var (
 	errLeadershipTransferTargetNotCaughtUp = errors.Mark(errors.New("etcd raft leadership transfer target is not caught up"), raftengine.ErrLeadershipTransferTargetNotCaughtUp)
 	errLeadershipTransferConfChangePending = errors.Mark(errors.New("etcd raft leadership transfer blocked by pending config change"), raftengine.ErrLeadershipTransferConfChangePending)
 	errMembershipConfChangePending         = errors.Mark(errors.New("etcd raft membership change blocked by pending config change"), raftengine.ErrMembershipChangePending)
+	errTTLInlineMembershipProofRequired    = errors.New("etcd raft membership change requires TTL-inline member capability proof")
 	errTooManyPendingConfigs               = errors.New("etcd raft engine has too many pending config changes")
 	errPromoteLearnerNotLearner            = errors.New("etcd raft promote-learner target is not a learner")
 	errPromoteLearnerNoProgress            = errors.New("etcd raft promote-learner target has no leader-side progress entry")
@@ -330,16 +334,19 @@ type Engine struct {
 	nativeAdmission          raftengine.NativeAdmission
 	groupID                  uint64
 	nativeConfigurationIndex uint64 // actual native configuration, owned by the loop
-	admissionDirty           bool   // owned by the native loop, like RawNode
-	admissionPublished       bool
-	recoveredIdentity        *WALIdentity
-	nodeID                   uint64
-	localID                  string
-	localAddress             string
-	dataDir                  string
-	fsmSnapDir               string
-	tickInterval             time.Duration
-	electionTick             int
+	// Published with status under mu; never read RawNode from an RPC goroutine.
+	nativeConfigurationView         *raftengine.NativeConfiguration
+	admissionDirty                  bool // owned by the native loop, like RawNode
+	admissionPublished              bool
+	recoveredIdentity               *WALIdentity
+	pipelineSnapshotRecoveryPending bool
+	nodeID                          uint64
+	localID                         string
+	localAddress                    string
+	dataDir                         string
+	fsmSnapDir                      string
+	tickInterval                    time.Duration
+	electionTick                    int
 	// joinAsLearner is captured from OpenConfig; consulted by
 	// alarmIfJoinedAsVoter on every post-apply ConfState. See §4.5 of
 	// the learner design doc.
@@ -549,11 +556,12 @@ type Engine struct {
 	leaderAcquiredCbsMu sync.Mutex
 	leaderAcquiredCbs   []leaderAcquiredSlot
 
-	pendingProposals map[uint64]proposalRequest
-	pendingReads     map[uint64]readRequest
-	pendingConfigs   map[uint64]adminRequest
-	snapshotInFlight bool
-	dispatchFn       func(context.Context, dispatchRequest) error
+	pendingProposals   map[uint64]proposalRequest
+	pendingReads       map[uint64]readRequest
+	pendingReadBatches map[uint64]*readIndexBatch
+	pendingConfigs     map[uint64]adminRequest
+	snapshotInFlight   bool
+	dispatchFn         func(context.Context, dispatchRequest) error
 }
 
 type adminAction byte
@@ -598,6 +606,7 @@ type proposalRequest struct {
 	id            uint64
 	payload       []byte
 	payloadDigest [32]byte
+	ttlInlineCut  *ttlInlineProposalCut
 	done          chan proposalResult
 }
 
@@ -613,6 +622,7 @@ type readRequest struct {
 	done        chan readResult
 	target      uint64
 	waitApplied bool
+	batch       *readIndexBatch // protected by Engine.pending
 }
 
 type readResult struct {
@@ -1221,6 +1231,10 @@ func (e *Engine) ProposeAdmin(ctx context.Context, data []byte) (*raftengine.Pro
 }
 
 func (e *Engine) propose(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
+	return e.proposeWithTTLInlineCut(ctx, data, nil)
+}
+
+func (e *Engine) proposeWithTTLInlineCut(ctx context.Context, data []byte, cut *ttlInlineProposalCut) (*raftengine.ProposalResult, error) {
 	if err := contextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -1237,6 +1251,7 @@ func (e *Engine) propose(ctx context.Context, data []byte) (*raftengine.Proposal
 	if err != nil {
 		return nil, err
 	}
+	req.ttlInlineCut = cut
 
 	select {
 	case <-ctx.Done():
@@ -1672,12 +1687,14 @@ func (e *Engine) invokeLeaderAcquiredCallback(fn func()) {
 			// leadership-refusal hook panicking in production
 			// would leave only the recovered value to grep on
 			// (gemini medium / claude finding 1 on PR #723).
-			slog.Error("etcd raft engine: leader-acquired callback panicked",
-				slog.String("node_id", e.localID),
-				slog.Uint64("raft_node_id", e.nodeID),
-				slog.Any("panic", r),
-				slog.String("stack", string(debug.Stack())),
-			)
+			if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelError) {
+				logger.Error("etcd raft engine: leader-acquired callback panicked",
+					slog.String("node_id", e.localID),
+					slog.Uint64("raft_node_id", e.nodeID),
+					slog.Any("panic", r),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
 		}
 	}()
 	fn()
@@ -1698,12 +1715,14 @@ func (e *Engine) invokeLeaderLossCallback(fn func()) {
 			// not by the slow-path re-verification. The slow path
 			// re-verifies leadership only once the lease has
 			// naturally expired.
-			slog.Error("etcd raft engine: leader-loss callback panicked",
-				slog.String("node_id", e.localID),
-				slog.Uint64("raft_node_id", e.nodeID),
-				slog.Any("panic", r),
-				slog.String("stack", string(debug.Stack())),
-			)
+			if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelError) {
+				logger.Error("etcd raft engine: leader-loss callback panicked",
+					slog.String("node_id", e.localID),
+					slog.Uint64("raft_node_id", e.nodeID),
+					slog.Any("panic", r),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
 		}
 	}()
 	fn()
@@ -2078,7 +2097,7 @@ func (e *Engine) handleBlockingEvent(tick <-chan time.Time) (bool, error) { //no
 	case req := <-e.proposeCh:
 		e.handleProposal(req)
 	case req := <-e.readCh:
-		e.handleRead(req)
+		e.handleReadQueue(req)
 	case req := <-e.adminCh:
 		e.handleAdmin(req)
 	case msg := <-e.priorityStepCh:
@@ -2182,10 +2201,12 @@ func (e *Engine) postDispatchReport(report dispatchReport) {
 	case e.dispatchReportCh <- report:
 	case <-e.closeCh:
 	default:
-		slog.Warn("etcd raft dispatch report dropped (channel full)",
-			"to", report.to,
-			"type", report.msgType.String(),
-		)
+		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
+			logger.Warn("etcd raft dispatch report dropped (channel full)",
+				"to", report.to,
+				"type", report.msgType.String(),
+			)
+		}
 	}
 }
 
@@ -2206,6 +2227,10 @@ func (e *Engine) postReliableDispatchReport(report dispatchReport) {
 
 func (e *Engine) handleProposal(req proposalRequest) {
 	if err := contextErr(req.ctx); err != nil {
+		req.done <- proposalResult{err: err}
+		return
+	}
+	if err := e.authorizeTTLInlineMarkerProposal(req); err != nil {
 		req.done <- proposalResult{err: err}
 		return
 	}
@@ -2238,18 +2263,8 @@ func (e *Engine) handleRead(req readRequest) {
 		req.done <- readResult{err: err}
 		return
 	}
-	if !e.readRoleAllowed(req.recovery) {
-		req.done <- readResult{err: errors.WithStack(errNotLeader)}
-		return
-	}
-	// etcd/raft silently drops MsgReadIndex while a leadership transfer
-	// is in flight (LeadTransferee != 0) -- ReadIndex does not return an
-	// error on drop, so without this fast-fail the caller would block on
-	// req.done until ctx deadline. Surface the drop as
-	// ErrLeadershipTransferInProgress so LeaseRead falls through to the
-	// new leader instead of stalling ~electionTimeout.
-	if e.rawNode.BasicStatus().LeadTransferee != 0 {
-		req.done <- readResult{err: errors.WithStack(errLeadershipTransferInProgress)}
+	if err := e.checkReadAdmission(req.recovery); err != nil {
+		req.done <- readResult{err: err}
 		return
 	}
 	e.storePendingRead(req)
@@ -2264,6 +2279,18 @@ func (e *Engine) handleRead(req readRequest) {
 		e.cancelPendingRead(req.id)
 		req.done <- readResult{err: err}
 	}
+}
+
+func (e *Engine) checkReadAdmission(recovery bool) error {
+	if !e.readRoleAllowed(recovery) {
+		return errors.WithStack(errNotLeader)
+	}
+	// etcd/raft silently drops MsgReadIndex during leadership transfer.
+	// Return a verdict so callers can resolve the new leader immediately.
+	if e.rawNode.BasicStatus().LeadTransferee != 0 {
+		return errors.WithStack(errLeadershipTransferInProgress)
+	}
+	return nil
 }
 
 func (e *Engine) handleAdmin(req adminRequest) {
@@ -2368,6 +2395,10 @@ func (e *Engine) proposeMembershipChange(req adminRequest, changeType raftpb.Con
 	}
 	if e.hasPendingConfChange() {
 		req.done <- adminResult{err: errors.WithStack(errMembershipConfChangePending)}
+		return
+	}
+	if err := e.ttlInlineMembershipAdmission(req, changeType, peer.NodeID); err != nil {
+		req.done <- adminResult{err: err}
 		return
 	}
 	contextBytes, err := encodeConfChangeContext(req.id, peer)
@@ -2494,14 +2525,23 @@ func (e *Engine) checkGatedTransferTarget(req adminRequest, target Peer) error {
 }
 
 func (e *Engine) drainReady() error {
-	for e.rawNode.HasReady() {
+	if !e.rawNode.HasReady() {
+		// Contacts and transfer state can change without emitting a Ready.
+		e.refreshStatus()
+		return nil
+	}
+	for {
 		rd := e.rawNode.Ready()
 		e.invalidateNativeAuthority()
+		dispatchReady, err := e.dispatchParallelAppend(rd)
+		if err != nil {
+			return err
+		}
 		if err := e.persistReady(rd); err != nil {
 			return err
 		}
 		e.releaseIgnoredReceivedFSMSnapshotSteps(rd)
-		if err := e.applyAndDispatchReady(rd); err != nil {
+		if err := e.applyAndDispatchReady(dispatchReady); err != nil {
 			return err
 		}
 		e.releaseProtectedReceivedFSMSnapshotsUpTo(e.appliedIndex.Load())
@@ -2515,9 +2555,10 @@ func (e *Engine) drainReady() error {
 		}
 		e.refreshStatus()
 		e.resolveReadyReads()
+		if !e.rawNode.HasReady() {
+			return nil
+		}
 	}
-	e.refreshStatus()
-	return nil
 }
 
 func (e *Engine) persistReady(rd etcdraft.Ready) error {
@@ -2585,7 +2626,7 @@ func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine
 	if e.rawNode == nil {
 		return
 	}
-	commitBeforeStep := e.rawNode.Status().GetCommit()
+	commitBeforeStep := e.rawNode.BasicStatus().GetCommit()
 	err := e.mutateNative(context.Background(), request, msg.GetType() == raftpb.MsgSnap, func() error {
 		return admit(func() error {
 			e.recordLeaderContact(msg)
@@ -3339,13 +3380,26 @@ func isVolatilePayload(fsm StateMachine, payload []byte) bool {
 }
 
 func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) {
-	id, _, ok := decodeProposalEnvelope(data)
+	id, payload, ok := decodeProposalEnvelope(data)
 	if !ok {
 		return
 	}
-	req, ok := e.popPendingProposal(id)
+	req, ok, mismatched := e.popPendingProposalMatching(id, sha256.Sum256(payload))
+	if mismatched {
+		slog.Warn("raft proposal receipt payload mismatch",
+			slog.Uint64("group_id", e.groupID),
+			slog.Uint64("proposal_id", id), slog.Uint64("entry_index", commitIndex))
+	}
 	if !ok {
 		return
+	}
+	if rawtrace.Enabled() {
+		slog.Warn("raft proposal receipt trace",
+			slog.Uint64("group_id", e.groupID),
+			slog.Uint64("proposal_id", id),
+			slog.Uint64("entry_index", commitIndex),
+			slog.Bool("apply_response_nil", response == nil),
+		)
 	}
 	req.done <- proposalResult{
 		result: &raftengine.ProposalResult{
@@ -3353,6 +3407,25 @@ func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) 
 			Response:    response,
 		},
 	}
+}
+
+// A proposal ID is local to an engine process. An entry from another leader
+// can carry the same ID, so the applied payload must also match before the
+// waiting caller receives a success receipt.
+func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposalRequest, bool, bool) {
+	e.pending.Lock()
+	defer e.pending.Unlock()
+	req, ok := e.pendingProposals[id]
+	if !ok {
+		return proposalRequest{}, false, false
+	}
+	// Zero is reserved for legacy in-package fixtures. Production proposals
+	// always receive a digest in ownedNativeProposal.
+	if req.payloadDigest != ([32]byte{}) && req.payloadDigest != digest {
+		return proposalRequest{}, false, true
+	}
+	delete(e.pendingProposals, id)
+	return req, true, false
 }
 
 // applyConfigChange runs the four-step apply-loop sequence from
@@ -3375,6 +3448,7 @@ func (e *Engine) publishConfigChange(changeType raftpb.ConfChangeType, nodeID ui
 	e.applyConfigPeerChange(changeType, nodeID, context)
 	e.refreshConfigServers(confState)
 	e.setConfigIndex(index)
+	e.invalidateTTLInlineRecoveryProof()
 }
 
 func (e *Engine) applyConfigChangeV2(cc raftpb.ConfChangeV2, index uint64, confState raftpb.ConfState) {
@@ -3390,6 +3464,13 @@ func (e *Engine) publishConfigChangeV2(cc raftpb.ConfChangeV2, index uint64, con
 	}
 	e.refreshConfigServers(confState)
 	e.setConfigIndex(index)
+	e.invalidateTTLInlineRecoveryProof()
+}
+
+func (e *Engine) invalidateTTLInlineRecoveryProof() {
+	if aware, ok := e.fsm.(interface{ InvalidateTTLInlineRecoveryProof() }); ok {
+		aware.InvalidateTTLInlineRecoveryProof()
+	}
 }
 
 // alarmIfJoinedAsVoter implements the operator-alarm semantics from
@@ -4058,17 +4139,7 @@ func (e *Engine) handleReadStates(states []etcdraft.ReadState) {
 		if !ok {
 			continue
 		}
-		req, ok := e.pendingRead(id)
-		if !ok {
-			continue
-		}
-		req.target = state.Index
-		if !req.waitApplied {
-			e.popPendingRead(id)
-			req.done <- readResult{index: state.Index}
-			continue
-		}
-		e.storePendingRead(req)
+		e.recordReadIndex(id, state.Index)
 	}
 }
 
@@ -4126,12 +4197,12 @@ func (e *Engine) refreshStatus() {
 	e.mu.RLock()
 	oldStatus := e.status
 	previous := oldStatus.State
+	numPeers := numRemoteServers(e.config.Servers, e.localID)
 	e.mu.RUnlock()
 	basic := e.rawNode.BasicStatus()
 	lastLogIndex, _ := e.storage.LastIndex()
 	lastSnapshotIndex, _ := e.storedSnapshotIndex()
-	config := e.currentConfiguration()
-
+	nativeConfiguration := e.captureApplyNativeConfiguration()
 	state := translateState(basic.RaftState)
 	leader := e.leaderInfo(basic.Lead)
 
@@ -4144,7 +4215,7 @@ func (e *Engine) refreshStatus() {
 		LastLogIndex:       lastLogIndex,
 		LastSnapshotIndex:  lastSnapshotIndex,
 		FSMPending:         pendingEntries(basic.GetCommit(), e.applied),
-		NumPeers:           numRemoteServers(config.Servers, e.localID),
+		NumPeers:           numPeers,
 		LastContact:        lastContactFor(state, basic.Lead, e.lastLeaderContactFrom, e.lastLeaderContactAt),
 		ConfigurationIndex: e.currentConfigIndex(),
 		LeadTransferee:     basic.LeadTransferee,
@@ -4159,6 +4230,7 @@ func (e *Engine) refreshStatus() {
 		status.PerPeer = nil
 	}
 	e.status = status
+	e.nativeConfigurationView = nativeConfiguration
 	e.statusObservedMonoNs.Store(monoclock.Now().Nanos())
 	// Use the voter count, NOT len(e.peers), so a 1-voter + N-learner
 	// cluster correctly hits the leader-of-1 fast path: a learner does
@@ -4210,6 +4282,33 @@ func (e *Engine) refreshStatus() {
 		// successor leader is already accepting writes.
 		e.fireLeaderLossCallbacks()
 	}
+}
+
+// NativeConfigurationSnapshot returns a copied, same-publication native image
+// and term. A pending or unpublished configuration change has no usable proof.
+func (e *Engine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
+	if e == nil {
+		return raftengine.NativeConfiguration{}, 0, false
+	}
+	e.mu.RLock()
+	view := e.nativeConfigurationView
+	status := e.status
+	closed := e.closed
+	if view == nil || closed || status.State == raftengine.StateShutdown || view.Index != status.ConfigurationIndex {
+		e.mu.RUnlock()
+		return raftengine.NativeConfiguration{}, 0, false
+	}
+	copy := *view
+	copy.Voters = slices.Clone(view.Voters)
+	copy.VotersOutgoing = slices.Clone(view.VotersOutgoing)
+	copy.Learners = slices.Clone(view.Learners)
+	copy.LearnersNext = slices.Clone(view.LearnersNext)
+	copy.Members = slices.Clone(view.Members)
+	e.mu.RUnlock()
+	if e.currentConfigIndex() != copy.Index {
+		return raftengine.NativeConfiguration{}, 0, false
+	}
+	return copy, status.Term, true
 }
 
 func (e *Engine) markStarted() {
@@ -4343,21 +4442,17 @@ func (e *Engine) pendingRead(id uint64) (readRequest, bool) {
 	return req, ok
 }
 
-func (e *Engine) popPendingRead(id uint64) (readRequest, bool) {
-	e.pending.Lock()
-	defer e.pending.Unlock()
-	req, ok := e.pendingReads[id]
-	if ok {
-		delete(e.pendingReads, id)
-	}
-	return req, ok
-}
-
 func (e *Engine) cancelPendingRead(id uint64) {
 	if id == 0 {
 		return
 	}
 	e.pending.Lock()
+	if req := e.pendingReads[id]; req.batch != nil {
+		req.batch.remaining--
+		if req.batch.remaining == 0 {
+			delete(e.pendingReadBatches, req.batch.ids[0])
+		}
+	}
 	delete(e.pendingReads, id)
 	e.pending.Unlock()
 }
@@ -4420,6 +4515,7 @@ func (e *Engine) drainPending() ([]proposalRequest, []readRequest, []adminReques
 		delete(e.pendingReads, id)
 		reads = append(reads, req)
 	}
+	clear(e.pendingReadBatches)
 	configs := make([]adminRequest, 0, len(e.pendingConfigs))
 	for id, req := range e.pendingConfigs {
 		delete(e.pendingConfigs, id)
@@ -5148,14 +5244,16 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 	code := dispatchErrorCodeOf(dispatchErr)
 	count := e.recordDispatchErrorCode(code)
 	if shouldLogDispatchEvent(count) {
-		slog.Warn("etcd raft outbound dispatch failed",
-			"node_id", e.nodeID,
-			"to", req.msg.GetTo(),
-			"type", req.msg.GetType().String(),
-			"dispatch_error_count", count,
-			"code", code,
-			"err", dispatchErr,
-		)
+		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
+			logger.Warn("etcd raft outbound dispatch failed",
+				"node_id", e.nodeID,
+				"to", req.msg.GetTo(),
+				"type", req.msg.GetType().String(),
+				"dispatch_error_count", count,
+				"code", code,
+				"err", dispatchErr,
+			)
+		}
 	}
 	// Inform etcd/raft that the peer is unreachable so Progress transitions
 	// out of StateReplicate / StateSnapshot. Without this the leader keeps
@@ -5513,12 +5611,14 @@ func shouldLogDispatchEvent(count uint64) bool {
 func (e *Engine) recordDroppedDispatch(msg raftpb.Message) {
 	count := e.dispatchDropCount.Add(1)
 	if shouldLogDispatchEvent(count) {
-		slog.Warn("dropping etcd raft outbound message",
-			"node_id", e.nodeID,
-			"to", msg.GetTo(),
-			"type", msg.GetType().String(),
-			"drop_count", count,
-		)
+		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
+			logger.Warn("dropping etcd raft outbound message",
+				"node_id", e.nodeID,
+				"to", msg.GetTo(),
+				"type", msg.GetType().String(),
+				"drop_count", count,
+			)
+		}
 	}
 	e.reportDroppedDispatch(msg)
 }

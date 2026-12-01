@@ -50,6 +50,9 @@
             [jepsen.nemesis.combined :as combined]
             [jepsen.os :as os]
             [jepsen.os.debian :as debian]
+            [knossos.linear :as linear]
+            [knossos.model :as model]
+            [knossos.search :as search]
             [taoensso.carmine :as car]))
 
 ;; ---------------------------------------------------------------------------
@@ -537,9 +540,14 @@
   (and (= :zrem (:f m))
        (not= false (:removed? m))))
 
+(defn- indeterminate-zadd? [m]
+  (and (= :zadd (:f m)) (= :info (:type m))))
+
 (defn- real-time-before?
+  "A timed-out ZADD has no observed server-side completion."
   [a b]
-  (and (some? (:complete-idx a))
+  (and (not (indeterminate-zadd? a))
+       (some? (:complete-idx a))
        (< (:complete-idx a) (:invoke-idx b))))
 
 (defn- unique-mutations
@@ -564,17 +572,19 @@
         [idx m]))
     remaining))
 
-(defn- search-limit! []
-  (throw (ex-info "ZSET linearization search exceeded its budget" {:reason ::search-limit})))
+(defn- search-limit! [budget limit]
+  (throw (ex-info "ZSET linearization search exceeded its budget"
+                  {:reason ::search-limit :kind :inconclusive-zadd-history
+                   :cause :read-search-budget-exhausted :budget budget :limit limit})))
 
 (defn- linearized-batch-states [initial-states items]
-  (when (> (count items) 96) (search-limit!))
+  (when (> (count items) 96) (search-limit! :operations 96))
   (let [memo (atom {})]
     (letfn [(step [states remaining]
               (let [k [states remaining]]
                 (if (contains? @memo k)
                   (get @memo k)
-                  (let [_ (when (>= (count @memo) 8000) (search-limit!))
+                  (let [_ (when (>= (count @memo) 8000) (search-limit! :states 8000))
                         result (if (empty? remaining)
                                  states
                                  (reduce
@@ -1038,6 +1048,51 @@
        (or (nil? (:complete-idx m))
            (>= (:complete-idx m) first-read-inv-idx))))
 
+(defrecord ZSetMember [states]
+  knossos.model.Model
+  (step [_ {:keys [f value]}]
+    (let [next-states
+          (case f
+            :read (set (filter (fn [state]
+                                 (= (:score value)
+                                    (when (visible-state? state (:bounds value))
+                                      (:score state))))
+                               states))
+            :mutation (let [applied (advance-states states value)]
+                        ;; Other indeterminate mutations keep their bounded
+                        ;; window and can be skipped.
+                        (if (and (= :info (:type value)) (not (indeterminate-zadd? value)))
+                          (into states applied)
+                          applied)))]
+      (if (seq next-states)
+        (->ZSetMember next-states)
+        (model/inconsistent (str "Cannot apply " f " " (pr-str value)))))))
+
+(defn- projected-operation [f value start end]
+  ;; A client can submit another operation after a timed-out ZADD while the
+  ;; original request is still in flight. Give each operation its own process
+  ;; and use the original invocation and completion indices for ordering.
+  (cond-> [{:f f :value value :process start :type :invoke :index start}]
+    end (conj {:f f :value value :process start :type :ok :index end})))
+
+(defn- check-indeterminate-zadds [member mutations reads]
+  (let [writes (for [m mutations :when (not= :fail (:type m))]
+                 (projected-operation :mutation m (:invoke-idx m)
+                                      (when-not (indeterminate-zadd? m) (:complete-idx m))))
+        observations (for [{:keys [invoke complete entries] :as read} reads]
+                       (projected-operation :read
+                                            {:score (get entries member) :bounds (read-bounds read)}
+                                            (:index invoke) (:index complete)))
+        history (sort-by :index (mapcat identity (concat writes observations)))
+        analysis (linear/start-analysis (->ZSetMember #{absent-state}) history)
+        {:keys [valid? op cause]} (try
+                                    (search/run analysis {:time-limit 30000})
+                                    (finally (search/abort! analysis :finished)))]
+    (case valid?
+      true nil
+      false {:kind :unstable-read-without-mutation :member member :index (:index op)}
+      {:kind :inconclusive-zadd-history :member member :cause cause})))
+
 (defn- comparable-stability-members
   [mutations-by-m first-read second-read first-entries second-entries]
   (if (and (full-read? first-read) (full-read? second-read))
@@ -1072,38 +1127,41 @@
   (let [reads (->> read-pairs
                    (filter (complement malformed-read?))
                    (sort-by #(-> % :invoke :index))
-                   vec)]
-    (->> (for [[idx later] (map-indexed vector reads)
-               earlier (subvec reads 0 idx)
-               :let [first-cmp-idx (-> earlier :complete :index)
-                     second-inv-idx (-> later :invoke :index)]
-               :when (< first-cmp-idx second-inv-idx)
-               :let [first-inv-idx (-> earlier :invoke :index)
-                     second-cmp-idx (-> later :complete :index)
-                     first-entries (entry-map (read-entries earlier))
-                     second-entries (entry-map (read-entries later))
-                     members (comparable-stability-members mutations-by-m
-                                                           earlier
-                                                           later
-                                                           first-entries
-                                                           second-entries)]
-               member members
-               :let [first-state (member-state-in-read first-entries member)
-                     second-state (member-state-in-read second-entries member)]
-               :when (and (not= first-state second-state)
-                          (not-any? #(mutation-could-affect-read-gap?
-                                        %
-                                        first-inv-idx
-                                        second-cmp-idx)
-                                    (get mutations-by-m member [])))]
-           {:kind :unstable-read-without-mutation
-            :first-index first-cmp-idx
-            :second-index second-cmp-idx
-            :member member
-            :first-state first-state
-            :second-state second-state})
-         distinct
-         vec)))
+                   (mapv #(assoc % :entries (entry-map (read-entries %)))))
+        affected (into {} (filter (fn [[_ mutations]] (some indeterminate-zadd? mutations)))
+                       mutations-by-m)
+        ;; One search across all observations retains the identities of
+        ;; pending ZADDs. A read cannot reuse a write already linearized by
+        ;; another read, even when several requests carry the same score.
+        checked (when (seq reads)
+                  (keep (fn [[member mutations]] (check-indeterminate-zadds member mutations reads))
+                        affected))
+        stable-errors
+        (for [[idx later] (map-indexed vector reads)
+              earlier (subvec reads 0 idx)
+              :let [first-cmp-idx (-> earlier :complete :index)
+                    second-inv-idx (-> later :invoke :index)]
+              :when (< first-cmp-idx second-inv-idx)
+              :let [first-inv-idx (-> earlier :invoke :index)
+                    second-cmp-idx (-> later :complete :index)
+                    first-entries (:entries earlier)
+                    second-entries (:entries later)
+                    members (comparable-stability-members mutations-by-m earlier later
+                                                          first-entries second-entries)]
+              member members
+              :when (not (contains? affected member))
+              :let [first-state (member-state-in-read first-entries member)
+                    second-state (member-state-in-read second-entries member)]
+              :when (and (not= first-state second-state)
+                         (not-any? #(mutation-could-affect-read-gap? % first-inv-idx second-cmp-idx)
+                                   (get mutations-by-m member [])))]
+          {:kind :unstable-read-without-mutation
+           :first-index first-cmp-idx
+           :second-index second-cmp-idx
+           :member member
+           :first-state first-state
+           :second-state second-state})]
+    (into (vec (distinct stable-errors)) checked)))
 
 (defn- check-zrange-all
   [mutations-by-m {:keys [invoke complete] :as _pair}]
@@ -1355,7 +1413,9 @@
       (try (check-zset-history history)
            (catch clojure.lang.ExceptionInfo e
              (if (= ::search-limit (:reason (ex-data e)))
-               {:valid? :unknown :reason :zset-search-limit}
+               {:valid? :unknown :reason :zset-search-limit :error-count 1
+                :errors-by-kind {:inconclusive-zadd-history 1}
+                :first-errors [(dissoc (ex-data e) :reason)]}
                (throw e)))))))
 
 ;; ---------------------------------------------------------------------------

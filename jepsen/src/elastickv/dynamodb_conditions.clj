@@ -143,12 +143,28 @@
                         :valid? (checker/merge-valid [(:valid? result) (:valid? conditions)]))
       (seq invalid) (assoc :valid? false :invalid-snapshot-replies (vec invalid)))))
 
+(defn- numeric-list-item? [item]
+  (let [attribute (:val item)
+        values (:L attribute)]
+    (and (map? item) (map? attribute) (= #{:L} (set (keys attribute))) (sequential? values)
+         (every? (fn [value]
+                   (and (map? value) (= #{:N} (set (keys value))) (string? (:N value))
+                        (try (Long/parseLong (:N value)) true
+                             (catch NumberFormatException _ false))))
+                 values))))
+
 (defn snapshot-responses [resp keys]
   (let [items (:Responses resp)]
     (when-not (and (sequential? items) (= (count keys) (count items)))
       (throw (ex-info "TransactGetItems returned a malformed response array"
                       {:invalid-snapshot-reply {:expected (count keys)
                                                 :actual (when (sequential? items) (count items))}})))
+    (doseq [[index response] (map-indexed vector items)]
+      (when-not (and (map? response)
+                     (or (not (contains? response :Item))
+                         (numeric-list-item? (:Item response))))
+        (throw (ex-info "TransactGetItems returned a malformed item"
+                        {:invalid-snapshot-reply {:index index :key (nth keys index)}}))))
     items))
 
 (defn with-condition-checker [workload]
