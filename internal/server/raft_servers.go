@@ -47,7 +47,10 @@ func registerS3BlobFetchServer(
 }
 
 func raftGRPCServerOptions(adminGRPCOpts nodeauth.AdminGRPCInterceptors) []grpc.ServerOption {
-	baseOpts := internalutil.GRPCServerOptions()
+	return raftGRPCServerOptionsWithBase(adminGRPCOpts, internalutil.GRPCServerOptions())
+}
+
+func raftGRPCServerOptionsWithBase(adminGRPCOpts nodeauth.AdminGRPCInterceptors, baseOpts []grpc.ServerOption) []grpc.ServerOption {
 	// extraOptsCap reserves slots for the unary + stream admin
 	// interceptor options appended below. Sized as a constant so the
 	// magic-number linter does not complain.
@@ -66,6 +69,13 @@ func raftGRPCServerOptions(adminGRPCOpts nodeauth.AdminGRPCInterceptors) []grpc.
 		opts = append(opts, grpc.ChainStreamInterceptor(adminGRPCOpts.Stream...))
 	}
 	return opts
+}
+
+func raftRuntimeServerOptions(transport []grpc.ServerOption, auth nodeauth.AdminGRPCInterceptors) []grpc.ServerOption {
+	if len(transport) == 0 {
+		return raftGRPCServerOptions(auth)
+	}
+	return append(slices.Clone(transport), raftGRPCServerOptionsWithBase(auth, internalutil.GRPCApplicationServerOptions())...)
 }
 
 // internalOptionsForGroup builds the Internal server options for one runtime.
@@ -125,7 +135,7 @@ func startRaftServers(
 		adapter.WithEncryptionAdminCutoverBarrier(encWiring.RaftEnvelope.Barrier()),
 	)
 	for _, rt := range runtimes {
-		serverOptions := append(slices.Clone(rt.TransportServerOptions), raftGRPCServerOptions(adminGRPCOpts)...)
+		serverOptions := raftRuntimeServerOptions(rt.TransportServerOptions, adminGRPCOpts)
 		gs := grpc.NewServer(serverOptions...)
 		trx := forwardTransactionForGroup(rt, shardGroups, observerForGroup(proposalObserverForGroup, rt.Spec.ID))
 		grpcSvc := adapter.NewGRPCServer(shardStore, coordinate, adapter.WithGRPCActiveTimestampTracker(readTracker))

@@ -1,0 +1,86 @@
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestOverlayIsExplicitAndFailsOnAnchorDrift(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.Abs("../..")
+	require.NoError(t, err)
+	path := filepath.Join(root, "internal/server/raft_servers.go")
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	output := filepath.Join(t.TempDir(), "overlay")
+	require.NoError(t, makeOverlay(root, output))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NotContains(t, string(after), "internal/casbenchmark")
+	manifest, err := os.ReadFile(filepath.Join(output, "sha256.json"))
+	require.NoError(t, err)
+	var hashes map[string]string
+	require.NoError(t, json.Unmarshal(manifest, &hashes))
+	for name, expected := range hashes {
+		body, err := os.ReadFile(filepath.Join(output, name))
+		require.NoError(t, err)
+		digest := sha256.Sum256(body)
+		require.Equal(t, expected, hex.EncodeToString(digest[:]))
+	}
+	methods, err := os.ReadFile(filepath.Join(output, "internal/clusterbootstrap/public_methods.go"))
+	require.NoError(t, err)
+	require.Contains(t, string(methods), "/benchmark.FencedOnePhase/Fresh")
+	require.Contains(t, string(methods), "/benchmark.FencedOnePhase/Window")
+	require.Error(t, makeOverlay(root, output), "artifacts are never overwritten")
+	require.Error(t, makeOverlay(t.TempDir(), filepath.Join(t.TempDir(), "missing")))
+}
+
+func TestPKIBindsExactMembersAndVerifiableTLS(t *testing.T) {
+	t.Parallel()
+	output := filepath.Join(t.TempDir(), "pki")
+	addresses := "192.0.2.1:50051,192.0.2.2:50051,192.0.2.3:50051"
+	require.NoError(t, preparePKI(addresses, output, "/test/ops"))
+	require.Error(t, preparePKI(addresses, output, "/test/ops"))
+	body, err := os.ReadFile(filepath.Join(output, "experiment.json"))
+	require.NoError(t, err)
+	var exp experiment
+	require.NoError(t, json.Unmarshal(body, &exp))
+	require.Len(t, exp.Nodes, voterCount)
+	for _, node := range exp.Nodes {
+		dir := filepath.Join(output, node.Name)
+		credentials, err := verifiedClientCredentials(dir)
+		require.NoError(t, err)
+		require.NotNil(t, credentials)
+		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "node.crt"), filepath.Join(dir, "node.key"))
+		require.NoError(t, err)
+		cert, err := x509.ParseCertificate(pair.Certificate[0])
+		require.NoError(t, err)
+		require.NoError(t, cert.VerifyHostname("localhost"))
+		ca, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+		require.NoError(t, err)
+		block, _ := pem.Decode(ca)
+		require.NotNil(t, block)
+		root, err := x509.ParseCertificate(block.Bytes)
+		require.NoError(t, err)
+		roots := x509.NewCertPool()
+		roots.AddCert(root)
+		_, err = cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+		require.NoError(t, err)
+		info, err := os.Stat(filepath.Join(dir, "node.key"))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(privateFileMode), info.Mode().Perm())
+		require.NotEmpty(t, node.MemberID, "identities use decimal strings without float rounding")
+	}
+	require.Error(t, preparePKI("192.0.2.1:1,192.0.2.1:1,192.0.2.3:1", filepath.Join(t.TempDir(), "invalid"), "/ops"))
+	require.Error(t, preparePKI(addresses, filepath.Join(t.TempDir(), "invalid"), "relative"))
+}
