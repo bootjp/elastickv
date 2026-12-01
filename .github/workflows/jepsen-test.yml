@@ -68,9 +68,7 @@ jobs:
             ${{ runner.os }}-maven-
       - name: Install Leiningen
         run: |
-          curl -fL --retry 5 --retry-all-errors --retry-delay 10 \
-            https://raw.githubusercontent.com/technomancy/leiningen/stable/bin/lein -o ~/lein
-          chmod +x ~/lein
+          bash scripts/install-leiningen.sh ~/lein
           for attempt in 1 2 3 4; do
             if ~/lein version; then exit 0; fi
             if ((attempt == 4)); then exit 1; fi
