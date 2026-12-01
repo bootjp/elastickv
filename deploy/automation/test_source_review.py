@@ -200,6 +200,48 @@ class SourceAuditTests(unittest.TestCase):
                     )
                 )
 
+    def test_marker_rename_rejects_cross_file_reintroduction(self):
+        old = {"kv/format.go": b"package kv\nconst snapshotFormatVersion = 1\n"}
+        new = {
+            "kv/format.go": b"package kv\nconst SnapshotFormatVersion = 1\n",
+            "kv/other.go": b"package kv\nconst snapshotFormatVersion = 2\n",
+        }
+        report = sr.analyze(
+            "example/database",
+            OLD,
+            NEW,
+            IMAGE,
+            [
+                {"filename": p, "status": "modified" if p in old else "added"}
+                for p in new
+            ],
+            (inventory(old), inventory(new)),
+            (old, new),
+            sr.DEFAULT_LIMITS,
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_requires_verified_unchanged_package_sources(self):
+        old = {
+            "kv/format.go": b"package kv\nconst snapshotFormatVersion = 1\n",
+            "kv/other.go": b"package kv\nconst otherValue = 1\n",
+        }
+        new = {**old, "kv/format.go": b"package kv\nconst SnapshotFormatVersion = 1\n"}
+        args = (
+            "example/database",
+            OLD,
+            NEW,
+            IMAGE,
+            [{"filename": "kv/format.go", "status": "modified"}],
+            (inventory(old), inventory(new)),
+        )
+        report = sr.analyze(*args, (old, new), sr.DEFAULT_LIMITS)
+        self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+        report = sr.analyze(
+            *args, ({"kv/format.go": old["kv/format.go"]}, new), sr.DEFAULT_LIMITS
+        )
+        self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),

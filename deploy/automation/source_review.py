@@ -244,6 +244,32 @@ def retained_marker(name, old, new):
     return None
 
 
+def unique_package_marker(path, name, tree, contents):
+    directory = pathlib.PurePosixPath(path).parent
+    key = name[0].lower() + name[1:]
+    count = 0
+    for other, row in tree.items():
+        if (
+            pathlib.PurePosixPath(other).parent != directory
+            or not other.endswith(".go")
+            or other.endswith("_test.go")
+        ):
+            continue
+        data = contents.get(other)
+        if data is None or row["type"] != "blob" or git_blob(data) != row["sha"]:
+            return False
+        try:
+            markers = version_literals(data.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+        count += sum(
+            value["count"]
+            for marker, value in markers.items()
+            if marker[0].lower() + marker[1:] == key
+        )
+    return count == 1
+
+
 def diagnostic_evidence(path, data):
     parts = pathlib.PurePosixPath(path)
     return (
@@ -424,6 +450,15 @@ def analyze(
                 )
             for name in old_versions:
                 target = retained_marker(name, old_versions, new_versions)
+                if (
+                    target is not None
+                    and target != name
+                    and not (
+                        unique_package_marker(prior, name, old_tree, old_files)
+                        and unique_package_marker(path, target, new_tree, new_files)
+                    )
+                ):
+                    target = None
                 if target is None:
                     finding(
                         "blocker",
@@ -722,9 +757,25 @@ def collect(
     contents = []
     total_source_bytes = 0
     for sha, tree in zip((previous, candidate), inventories):
+        marker_directories = {
+            pathlib.PurePosixPath(p).parent
+            for p in described
+            if p.endswith(".go")
+            and not p.endswith("_test.go")
+            and p.startswith(PERSISTENT)
+        }
+        package_sources = {
+            p
+            for p in tree
+            if p.endswith(".go")
+            and not p.endswith("_test.go")
+            and pathlib.PurePosixPath(p).parent in marker_directories
+        }
+        if len(described | package_sources) > limits["max_files"]:
+            raise ValueError("Package marker audit exceeds source file budget")
         needed = {
             p: tree[p]
-            for p in described
+            for p in described | package_sources
             if p in tree
             and tree[p]["type"] == "blob"
             and tree[p]["mode"] in ("100644", "100755")
