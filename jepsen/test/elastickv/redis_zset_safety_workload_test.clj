@@ -292,21 +292,17 @@
     (is (contains? kinds :score-mismatch)
         (str "expected :score-mismatch, got kinds=" kinds))))
 
-(deftest pre-read-info-zrem-superseded-by-later-zadd
-  ;; Same supersession rule for presence: an :info ZREM completed before a
-  ;; later committed ZADD cannot make a post-ZADD read's absence valid.
+(deftest pre-read-info-zrem-can-apply-after-later-zadd
+  ;; A lost ZREM response does not prove server completion. The removal can
+  ;; take effect after the acknowledged ZADD, making the absent read valid.
   (let [history [{:type :invoke :process 0 :f :zrem :value "m1" :index 0}
                  {:type :info   :process 0 :f :zrem :value "m1" :index 1}
                  {:type :invoke :process 1 :f :zadd :value ["m1" 1] :index 2}
                  {:type :ok     :process 1 :f :zadd :value ["m1" 1] :index 3}
                  {:type :invoke :process 2 :f :zrange-all :index 4}
                  {:type :ok     :process 2 :f :zrange-all :value [] :index 5}]
-        result  (run-checker history)
-        kinds   (set (map :kind (:first-errors result)))]
-    (is (not (:valid? result))
-        (str "expected superseded :info ZREM not to admit absence, got: " result))
-    (is (contains? kinds :missing-member)
-        (str "expected :missing-member, got kinds=" kinds))))
+        result (run-checker history)]
+    (is (true? (:valid? result)) (str result))))
 
 ;; ---------------------------------------------------------------------------
 ;; Stale-read / phantom / superseded-committed checks
@@ -958,20 +954,22 @@
   (with-open [reader (io/reader "test/fixtures/redis-zset-read-budget-m6.edn")]
     (mapv edn/read-string (line-seq reader))))
 
-(deftest confirmed-zset-read-after-long-uncertain-history
-  ;; This is the member-local part of the scheduled Jepsen history whose
-  ;; completed read at index 5169 exhausted the checker's 4096-state budget.
+(deftest long-uncertain-history-does-not-claim-a-proof-after-budget-exhaustion
+  ;; Retaining timed-out increments and removals expands this fixture's
+  ;; possible orders beyond the fixed search budget. Do not certify it.
   (let [result (run-checker (long-uncertain-zset-history))]
-    (is (true? (:valid? result)) (pr-str result))))
+    (is (= :unknown (:valid? result)) (pr-str result))
+    (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))))
 
-(deftest invalid-zset-read-after-long-uncertain-history
+(deftest modified-long-uncertain-history-is-not-certified
   (let [history (mapv (fn [op]
                         (if (= 5169 (:index op))
                           (assoc op :value [["m6" 999.0]])
                           op))
                       (long-uncertain-zset-history))
         result (run-checker history)]
-    (is (false? (:valid? result)) (pr-str result))))
+    (is (= :unknown (:valid? result)) (pr-str result))
+    (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))))
 
 (deftest range-reads-cannot-switch-overlapping-write-order
   ;; Stability is not just a full-read property. Two non-overlapping bounded
@@ -1117,6 +1115,33 @@
         (str "expected stale in-range predecessor to be rejected, got: " result))
     (is (contains? kinds :fractured-read-prefix-range)
         (str "expected :fractured-read-prefix-range, got kinds=" kinds))))
+
+(deftest single-read-constrains-later-mutation-replies
+  (doseq [terminal [{:f :zincrby :value ["m1" 1.0]}
+                    {:f :zrem :value ["m1" false]}]]
+    (let [history [{:type :invoke :process 0 :f :zadd :value ["m1" 1] :index 0}
+                   {:type :info :process 0 :f :zadd :value ["m1" 1] :index 1}
+                   {:type :invoke :process 1 :f :zrange-all :index 2}
+                   {:type :ok :process 1 :f :zrange-all :value [["m1" 1.0]] :index 3}
+                   {:type :invoke :process 2 :f (:f terminal)
+                    :value (if (= :zrem (:f terminal)) "m1" ["m1" 1]) :index 4}
+                   (assoc terminal :type :ok :process 2 :index 5)]]
+      (is (false? (:valid? (run-checker history)))))))
+
+(deftest timed-out-increment-can-linearize-after-a-later-overwrite
+  (doseq [score [2.0 10.0]]
+    (let [history [{:type :invoke :process 0 :f :zadd :value ["m1" 8] :index 0}
+                   {:type :ok :process 0 :f :zadd :value ["m1" 8] :index 1}
+                   {:type :invoke :process 1 :f :zincrby :value ["m1" -8] :index 2}
+                   {:type :info :process 1 :f :zincrby :value ["m1" -8] :index 3}
+                   {:type :invoke :process 2 :f :zrange-all :index 4}
+                   {:type :ok :process 2 :f :zrange-all :value [["m1" 8.0]] :index 5}
+                   {:type :invoke :process 0 :f :zadd :value ["m1" 10] :index 6}
+                   {:type :ok :process 0 :f :zadd :value ["m1" 10] :index 7}
+                   {:type :invoke :process 2 :f :zrange-all :index 8}
+                   {:type :ok :process 2 :f :zrange-all :value [["m1" score]] :index 9}]]
+      (let [result (run-checker history)]
+        (is (true? (:valid? result)) (pr-str result))))))
 
 (deftest zrangebyscore-score-change-omission-anchors-prefix-check
   ;; A range read can omit a member because a concurrent score change moved it

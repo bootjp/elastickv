@@ -585,9 +585,9 @@
   (= :info (:type m)))
 
 (defn- real-time-before?
-  "A timed-out ZADD has no observed server-side completion."
+  "A timed-out mutation has no observed server-side completion."
   [a b]
-  (and (not (indeterminate-zadd? a))
+  (and (not (indeterminate-mutation? a))
        (some? (:complete-idx a))
        (< (:complete-idx a) (:invoke-idx b))))
 
@@ -1158,12 +1158,8 @@
                                     (when (visible-state? state (:bounds value))
                                       (:score state))))
                                states))
-            :mutation (let [applied (advance-states states value)]
-                        ;; Other indeterminate mutations keep their bounded
-                        ;; window and can be skipped.
-                        (if (and (= :info (:type value)) (not (indeterminate-zadd? value)))
-                          (into states applied)
-                          applied)))]
+            ;; Knossos already allows pending invocations to be omitted.
+            :mutation (advance-states states value))]
       (if (seq next-states)
         (->ZSetMember next-states)
         (model/inconsistent (str "Cannot apply " f " " (pr-str value)))))))
@@ -1234,7 +1230,7 @@
         ;; One search across all observations retains the identities of
         ;; pending mutations. A read cannot reuse a write already linearized by
         ;; another read, even when several requests carry the same score.
-        checked (when (> (count reads) 1)
+        checked (when (seq reads)
                   (keep (fn [[member mutations]] (check-indeterminate-mutations member mutations reads))
                         affected))
         stable-errors
