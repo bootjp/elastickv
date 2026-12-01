@@ -770,25 +770,9 @@ def collect(
     contents = []
     total_source_bytes = 0
     for sha, tree in zip((previous, candidate), inventories):
-        marker_directories = {
-            pathlib.PurePosixPath(p).parent
-            for p in described
-            if p.endswith(".go")
-            and not p.endswith("_test.go")
-            and p.startswith(PERSISTENT)
-        }
-        package_sources = {
-            p
-            for p in tree
-            if p.endswith(".go")
-            and not p.endswith("_test.go")
-            and pathlib.PurePosixPath(p).parent in marker_directories
-        }
-        if len(described | package_sources) > limits["max_files"]:
-            raise ValueError("Package marker audit exceeds source file budget")
         needed = {
             p: tree[p]
-            for p in described | package_sources
+            for p in described
             if p in tree
             and tree[p]["type"] == "blob"
             and tree[p]["mode"] in ("100644", "100755")
@@ -808,6 +792,65 @@ def collect(
         ):
             raise ValueError("Changed source archive does not match immutable blobs")
         contents.append(data)
+    marker_directories = set()
+    for change in changes:
+        path = change["filename"]
+        prior = change.get("previous_filename", path)
+        if (
+            not path.startswith(PERSISTENT)
+            or not path.endswith(".go")
+            or path.endswith("_test.go")
+        ):
+            continue
+        before = version_literals(
+            contents[0].get(prior, b"").decode("utf-8", errors="replace")
+        )
+        after = version_literals(
+            contents[1].get(path, b"").decode("utf-8", errors="replace")
+        )
+        if any(
+            (target := retained_marker(name, before, after)) is not None
+            and target != name
+            for name in before
+        ):
+            marker_directories.update(
+                (
+                    pathlib.PurePosixPath(prior).parent,
+                    pathlib.PurePosixPath(path).parent,
+                )
+            )
+    for sha, tree, data in zip((previous, candidate), inventories, contents):
+        siblings = {
+            p
+            for p in tree
+            if p.endswith(".go")
+            and not p.endswith("_test.go")
+            and pathlib.PurePosixPath(p).parent in marker_directories
+        }
+        if len(described | siblings) > limits["max_files"]:
+            raise ValueError("Package marker audit exceeds source file budget")
+        needed = {
+            p: tree[p]
+            for p in siblings - data.keys()
+            if tree[p]["type"] == "blob" and tree[p]["mode"] in ("100644", "100755")
+        }
+        if any(
+            row.get("size", limits["max_file_bytes"] + 1) > limits["max_file_bytes"]
+            for row in needed.values()
+        ):
+            raise ValueError("Package source file exceeds review budget")
+        total_source_bytes += sum(row["size"] for row in needed.values())
+        if total_source_bytes > limits["max_total_file_bytes"]:
+            raise ValueError("Package source exceeds the aggregate memory budget")
+        if needed:
+            extra = archive(repository, sha, needed, limits, tick)
+            if set(extra) != set(needed) or any(
+                git_blob(extra[p]) != row["sha"] for p, row in needed.items()
+            ):
+                raise ValueError(
+                    "Package source archive does not match immutable blobs"
+                )
+            data.update(extra)
     report = analyze(
         repository, previous, candidate, image, changes, inventories, contents, limits
     )

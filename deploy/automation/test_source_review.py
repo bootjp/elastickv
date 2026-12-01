@@ -578,6 +578,25 @@ class InventoryTests(unittest.TestCase):
     def test_full_source_inventory_is_covered(self):
         self.assertTrue(self.collect()["complete"])
 
+    def test_non_marker_edit_does_not_collect_unchanged_package_sources(self):
+        for i in range(205):
+            path = f"store/unchanged_{i}.go"
+            self.old[path] = self.new[path] = b"package store\n"
+        self.trees = {OLD: inventory(self.old), NEW: inventory(self.new)}
+        self.assertTrue(sr.eligible(self.collect(), OLD, NEW, IMAGE))
+
+    def test_marker_rename_collects_and_checks_unchanged_siblings(self):
+        self.old = {
+            "store/read.go": b"package store\nconst snapshotVersion = 1\n",
+            "store/other.go": b"package store\nconst snapshotVersion, x = 2, 0\n",
+        }
+        self.new = {
+            **self.old,
+            "store/read.go": b"package store\nconst SnapshotVersion = 1\n",
+        }
+        self.trees = {OLD: inventory(self.old), NEW: inventory(self.new)}
+        self.assertEqual("blocked", self.collect()["decision"])
+
     def large_inventory(self):
         self.old = {f"adapter/file_{n:04}.go": b"old" for n in range(340)}
         self.new = {p: b"new" for p in self.old}
