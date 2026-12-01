@@ -1048,6 +1048,19 @@
     (is (false? (:valid? (run-checker reappeared))))
     (is (false? (:valid? (run-checker (assoc-in history [3 :type] :fail)))))))
 
+(deftest overlapping-reads-must-return-the-same-exact-score-without-a-write
+  (let [a 1.0, b 1.0000000005]
+    (doseq [[left right expected] [[a b false] [a a true] [b b true]]]
+      (let [history [{:type :invoke :process 0 :f :zadd :value ["m1" a] :index 0}
+                     {:type :invoke :process 1 :f :zadd :value ["m1" b] :index 1}
+                     {:type :ok :process 0 :f :zadd :value ["m1" a] :index 2}
+                     {:type :ok :process 1 :f :zadd :value ["m1" b] :index 3}
+                     {:type :invoke :process 2 :f :zrange-all :index 4}
+                     {:type :invoke :process 3 :f :zrange-all :index 5}
+                     {:type :ok :process 2 :f :zrange-all :value [["m1" left]] :index 6}
+                     {:type :ok :process 3 :f :zrange-all :value [["m1" right]] :index 7}]]
+        (is (= expected (:valid? (run-checker history))) (str [left right]))))))
+
 (deftest zrange-all-uses-one-prefix-across-members
   ;; Seeing m1's concurrent ZADD forces the read prefix past any successful
   ;; mutation that completed before that ZADD was invoked. Omitting m2 would

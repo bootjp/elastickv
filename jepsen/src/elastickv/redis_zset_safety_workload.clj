@@ -1342,7 +1342,10 @@
         entries (if (= :zrange-all f) value (:members value))
         visible (if (= :zrange-all f) db (filter (fn [[_ score]] (<= lo score hi)) db))]
     (and (= (count visible) (count entries))
-         (every? (fn [[member score]] (score-eq? (get db member) score)) entries))))
+         (every? (fn [[member score]]
+                   (let [current (get db member)]
+                     (and (some? current) (== (double current) (double score)))))
+                 entries))))
 
 (defn- advance-zset [db remaining [id op]]
   (let [member (:member op)
