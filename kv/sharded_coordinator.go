@@ -331,7 +331,7 @@ func (t *leaseRefreshingTxn) commitAdmitted(ctx context.Context, reqs []*pb.Requ
 
 func (t *leaseRefreshingTxn) commitWithLocalStamp(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, uint64, error) {
 	if proxy, ok := t.inner.(*LeaderProxy); ok {
-		resp, err := proxy.commitWithLocalStamp(ctx, reqs, t.stampLeaderIssuedTxnForVerifiedLocalCommit)
+		resp, err := proxy.commitWithLocalStamp(ctx, reqs, t.stampRequestsForVerifiedLocalCommit)
 		return resp, 0, err
 	}
 	commitTS, err := t.stampLeaderIssuedTxnForLocalCommit(ctx, reqs)
@@ -340,6 +340,17 @@ func (t *leaseRefreshingTxn) commitWithLocalStamp(ctx context.Context, reqs []*p
 	}
 	resp, err := t.inner.Commit(ctx, reqs)
 	return resp, commitTS, errors.WithStack(err)
+}
+
+func (t *leaseRefreshingTxn) stampRequestsForVerifiedLocalCommit(ctx context.Context, reqs []*pb.Request) (uint64, error) {
+	// The ingress may have seen a follower before the proxy verified that it
+	// became leader. Stamp raw writes on this verified local path too.
+	if t != nil && t.coord != nil && hasUnstampedRawRequests(reqs) {
+		if err := t.coord.stampRawRequestTimestamps(ctx, reqs); err != nil {
+			return 0, markDataRequestNotSubmitted(reqs, err)
+		}
+	}
+	return t.stampLeaderIssuedTxnForVerifiedLocalCommit(ctx, reqs)
 }
 
 // A seal can observe a follower in dispatchTxn and then reach this wrapper
@@ -2368,13 +2379,15 @@ func (c *ShardedCoordinator) secondaryCommitFailure(err error, gid, startTS, com
 	if isComposed1RetryableError(err) {
 		message = "txn secondary commit failed Composed-1 — surfacing as fatal"
 	}
-	c.logger().Warn(message,
-		slog.Uint64("gid", gid),
-		slog.String("primary_key", string(primaryKey)),
-		slog.Uint64("start_ts", startTS),
-		slog.Uint64("commit_ts", commitTS),
-		slog.Any("err", err),
-	)
+	if logger := c.logger(); logger.Enabled(context.Background(), slog.LevelWarn) {
+		logger.Warn(message,
+			slog.Uint64("gid", gid),
+			slog.String("primary_key", string(primaryKey)),
+			slog.Uint64("start_ts", startTS),
+			slog.Uint64("commit_ts", commitTS),
+			slog.Any("err", err),
+		)
+	}
 	if isComposed1RetryableError(err) {
 		return errors.WithStack(ErrTxnSecondaryRouteShiftedAfterPrimaryCommit)
 	}
@@ -2448,13 +2461,15 @@ func (c *ShardedCoordinator) abortPreparedGroup(ctx context.Context, startTS uin
 		return true
 	}
 	if err != nil {
-		c.logger().Warn("txn abort failed; locks may remain until TTL expiry",
-			slog.Uint64("gid", pg.gid),
-			slog.String("primary_key", string(primaryKey)),
-			slog.Uint64("start_ts", startTS),
-			slog.Uint64("abort_ts", abortTS),
-			slog.Any("err", err),
-		)
+		if logger := c.logger(); logger.Enabled(context.Background(), slog.LevelWarn) {
+			logger.Warn("txn abort failed; locks may remain until TTL expiry",
+				slog.Uint64("gid", pg.gid),
+				slog.String("primary_key", string(primaryKey)),
+				slog.Uint64("start_ts", startTS),
+				slog.Uint64("abort_ts", abortTS),
+				slog.Any("err", err),
+			)
+		}
 		return false
 	}
 	return true
@@ -3488,20 +3503,12 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 
 	logs := make([]*pb.Request, 0, len(gids))
 	for _, gid := range gids {
-		ts, err := c.rawLogTimestamp(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
 		muts := grouped[gid]
-		if ts != 0 {
-			if err := c.ensureMutationsWriteAllowedWithBypass(muts, ts, bypassKeysByGroup[gid]); err != nil {
-				return nil, nil, err
-			}
-		}
+		// Keep Ts unset until the data-group leader accepts the request.
+		// The ingress node may be a paused follower with an older HLC.
 		request := &pb.Request{
 			IsTxn:                false,
 			Phase:                pb.Phase_NONE,
-			Ts:                   ts,
 			Mutations:            muts,
 			ObservedRouteVersion: reqs.ObservedRouteVersion,
 			WriteFenceBypassKeys: bypassKeysByGroup[gid],
@@ -3512,13 +3519,6 @@ func (c *ShardedCoordinator) rawLogsWithGroups(ctx context.Context, reqs *Operat
 		logs = append(logs, request)
 	}
 	return logs, gids, nil
-}
-
-func (c *ShardedCoordinator) rawLogTimestamp(ctx context.Context) (uint64, error) {
-	if _, ok := resolveTimestampAllocator(c.tsAllocator); ok {
-		return 0, nil
-	}
-	return c.allocateTimestamp(ctx, "allocate sharded raw log ts")
 }
 
 func (c *ShardedCoordinator) stampRawRequestTimestamps(ctx context.Context, reqs []*pb.Request) error {
