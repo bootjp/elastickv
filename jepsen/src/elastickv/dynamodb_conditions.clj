@@ -101,7 +101,27 @@
       {:start start :end Long/MAX_VALUE :stage :txn :mops mops
        :snapshot (:write-snapshot completion)})))
 
-(defn- advance [db remaining [id action]]
+(defn- observations [{:keys [stage snapshot mops checked end]}]
+  (when (not= Long/MAX_VALUE end)
+    (case stage
+      (:read :snapshot :uncertain-snapshot) snapshot
+      :txn (concat snapshot (when checked
+                              (keep (fn [[f k v]] (when (= :r f) [k v])) mops)))
+      nil)))
+
+(defn- prefix? [before after]
+  (and (<= (count before) (count after))
+       (= (seq before) (seq (take (count before) after)))))
+
+(defn- future-compatible? [db remaining]
+  ;; Appends cannot disappear. Every remaining mandatory observation must
+  ;; extend this prefix, including reads after the transaction's own appends.
+  (every? (fn [[_ action]]
+            (every? (fn [[k values]] (prefix? (get db k) values))
+                    (observations action)))
+          remaining))
+
+(defn- advance-action [db remaining [id action]]
   (let [{:keys [stage snapshot failed mops checked lengths]} action]
     (case stage
       :read (when (same-snapshot? db snapshot) [db (dissoc remaining id)])
@@ -118,6 +138,10 @@
       :txn (when (same-snapshot? db snapshot)
              (when-let [next-db (apply-mops db mops checked lengths)]
                [next-db (dissoc remaining id)])))))
+
+(defn- advance [db remaining candidate]
+  (when-let [[next-db next-remaining :as result] (advance-action db remaining candidate)]
+    (when (future-compatible? next-db next-remaining) result)))
 
 (defn append-witness [history]
   (let [ops (keep actions (windows/operations (filter #(= :txn (:f %)) history)))]

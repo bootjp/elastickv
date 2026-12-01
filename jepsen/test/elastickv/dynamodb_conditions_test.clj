@@ -2,6 +2,7 @@
   (:require [clojure.test :refer :all]
             [cognitect.aws.client.api :as aws]
             [elastickv.dynamodb-conditions :as conditions]
+            [elastickv.history-windows :as windows]
             [elastickv.elle-checker :as elle]
             [elastickv.dynamodb-workload :as single]
             [elastickv.dynamodb-multi-table-workload :as multi]
@@ -10,6 +11,29 @@
             [jepsen.history :as history]))
 
 (defn txn [p type & mops] {:process p :f :txn :type type :value (vec mops)})
+
+(deftest future-reads-prune-impossible-optional-append-prefixes
+  (let [unknowns (mapcat (fn [i] [(txn i :invoke [:append 0 i])
+                                (txn i :info [:append 0 i])]) (range 12))
+        ;; The witness needs just the last optional write. The earlier writes
+        ;; can never precede this read because append-only values cannot vanish.
+        h (concat unknowns [(txn 20 :invoke [:r 0 nil])
+                            (txn 20 :ok [:r 0 [11]])])]
+    (is (true? (binding [windows/*candidate-budget* 1000]
+                 (conditions/append-witness h))))))
+
+(deftest prefix-pruning-keeps-atomic-read-own-writes-and-late-unknowns
+  (is (true? (conditions/append-witness
+               [(txn 0 :invoke [:append 0 1] [:r 0 nil])
+                (txn 0 :ok [:append 0 1] [:r 0 [1]])])))
+  (is (true? (conditions/append-witness
+               [(txn 0 :invoke [:append 0 1])
+                (txn 0 :info [:append 0 1])
+                (txn 1 :invoke [:r 0 nil]) (txn 1 :ok [:r 0 []])
+                (txn 2 :invoke [:r 0 nil]) (txn 2 :ok [:r 0 [1]])])))
+  (is (false? (conditions/append-witness
+                [(txn 0 :invoke [:append 0 1]) (txn 0 :ok [:append 0 1])
+                 (txn 1 :invoke [:r 0 nil]) (txn 1 :ok [:r 0 []])]))))
 
 (deftest condition-rejections-through-both-clients
   (doseq [build [single/dynamodb-append-workload multi/dynamodb-append-multi-table-workload]
