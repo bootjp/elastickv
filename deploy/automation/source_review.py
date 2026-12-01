@@ -167,8 +167,14 @@ def version_literals(text):
         r"(?:[ \t]+(?P<type>[\w.\[\]]+))?[ \t]*=[ \t]*(?P<expression>.*)$"
     )
     result, index = {}, 0
+    group_kind = None
     lines = text.splitlines(keepends=True)
     while index < len(lines):
+        group = re.fullmatch(r"\s*(const|var)\s*\(\s*", lines[index])
+        if group:
+            group_kind = group[1]
+        elif re.fullmatch(r"\s*\)\s*", lines[index]):
+            group_kind = None
         match = declaration.match(lines[index].rstrip("\r\n"))
         if match:
             name = match["name"].lower()
@@ -195,7 +201,7 @@ def version_literals(text):
                 prior = result.get(match["name"], {})
                 result[match["name"]] = {
                     "expression": expression,
-                    "kind": match["kind"],
+                    "kind": match["kind"] or group_kind,
                     "type": match["type"],
                     "count": prior.get("count", 0) + 1,
                 }

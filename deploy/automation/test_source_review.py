@@ -265,6 +265,18 @@ class SourceAuditTests(unittest.TestCase):
             )
             self.assertEqual("blocked", report["decision"])
 
+    def test_grouped_marker_keeps_its_actual_declaration_kind(self):
+        for kind in ["const", "var"]:
+            grouped = f"{kind} (\n snapshotVersion = 1\n)"
+            standalone = f"{kind} snapshotVersion = 1"
+            for before, after in [(grouped, standalone), (standalone, grouped)]:
+                report = self.assess("kv/format.go", before, after)
+                self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+        report = self.assess(
+            "kv/format.go", "var (\n snapshotVersion = 1\n)", "var SnapshotVersion = 1"
+        )
+        self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),
