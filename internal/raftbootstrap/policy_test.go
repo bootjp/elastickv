@@ -98,7 +98,7 @@ func TestPolicyRecordStrictFrame(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalid)
 
 	unknown := bytes.Clone(valid)
-	binary.BigEndian.PutUint32(unknown[len(policyMagic):], 2)
+	binary.BigEndian.PutUint32(unknown[len(policyMagic):], 3)
 	rechecksumPolicy(unknown)
 	_, err = ParsePolicyRecord(unknown)
 	require.ErrorIs(t, err, ErrUnsupported)
@@ -115,6 +115,28 @@ func rechecksumPolicy(data []byte) {
 	copy(data[len(data)-checksumSize:], sum[:])
 }
 
+func TestRetirementReaderPolicyPreservesMandatoryVersion(t *testing.T) {
+	policy := policyFixture(t)
+	policy.Reservation = nil
+	policy.Version = PolicyRetirementVersion
+	encoded, err := MarshalPolicyRecord(policy)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), binary.BigEndian.Uint32(encoded[len(policyMagic):]))
+	restored, err := ParsePolicyRecord(encoded)
+	require.NoError(t, err)
+	require.Equal(t, PolicyRetirementVersion, restored.Version)
+	reencoded, err := MarshalPolicyRecord(restored)
+	require.NoError(t, err)
+	require.Equal(t, encoded, reencoded)
+	old := restored
+	old.Version = PolicyVersion
+	oldDigest, err := PolicyDigest(old)
+	require.NoError(t, err)
+	newDigest, err := PolicyDigest(restored)
+	require.NoError(t, err)
+	require.NotEqual(t, oldDigest, newDigest, "reader floor is authenticated in policy/session evidence")
+}
+
 func TestPolicyRecordValidation(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -122,7 +144,7 @@ func TestPolicyRecordValidation(t *testing.T) {
 		change func(*PolicyRecord)
 		want   error
 	}{
-		{"unknown-version", func(p *PolicyRecord) { p.Version = 2 }, ErrUnsupported},
+		{"unknown-version", func(p *PolicyRecord) { p.Version = 3 }, ErrUnsupported},
 		{"zero-cluster", func(p *PolicyRecord) { p.Identity.Cluster = UUID{} }, ErrInvalid},
 		{"zero-baseline", func(p *PolicyRecord) { p.BaselineDigest = Digest{} }, ErrInvalid},
 		{"zero-minimum", func(p *PolicyRecord) { p.Minimum.Entry = 0 }, ErrInvalid},
@@ -266,7 +288,7 @@ func TestValidateReservationTransition(t *testing.T) {
 		change func(*PolicyRecord, *PolicyRecord)
 		want   error
 	}{
-		{"invalid-previous", func(p, _ *PolicyRecord) { p.Version = 2 }, ErrUnsupported},
+		{"invalid-previous", func(p, _ *PolicyRecord) { p.Version = PolicyRetirementVersion + 1 }, ErrUnsupported},
 		{"invalid-next", func(_, n *PolicyRecord) { n.Reservation.EvidenceDigest = Digest{} }, ErrInvalid},
 		{"previous-reserved", func(p, _ *PolicyRecord) { p.Reservation = reservedPrevious }, ErrInvalid},
 		{"next-unreserved", func(_, n *PolicyRecord) { n.Reservation = nil }, ErrInvalid},

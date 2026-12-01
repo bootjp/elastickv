@@ -438,6 +438,8 @@ const (
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED    MigrationStateProbeKind = 8
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED    MigrationStateProbeKind = 9
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION  MigrationStateProbeKind = 10
+	// Bounded, local-only GC authorized exclusively by an existing retirement.
+	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS MigrationStateProbeKind = 11
 )
 
 // Enum value maps for MigrationStateProbeKind.
@@ -454,6 +456,7 @@ var (
 		8:  "MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED",
 		9:  "MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED",
 		10: "MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION",
+		11: "MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS",
 	}
 	MigrationStateProbeKind_value = map[string]int32{
 		"MIGRATION_STATE_PROBE_KIND_UNSPECIFIED":               0,
@@ -467,6 +470,7 @@ var (
 		"MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED":         8,
 		"MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED":         9,
 		"MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION":       10,
+		"MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS":  11,
 	}
 )
 
@@ -2776,12 +2780,14 @@ func (x *CleanupMigrationRequest) GetNamespaceAdmission() []byte {
 }
 
 type CleanupMigrationResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NextCursor    []byte                 `protobuf:"bytes,1,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
-	Done          bool                   `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`
-	DeletedRows   uint64                 `protobuf:"varint,3,opt,name=deleted_rows,json=deletedRows,proto3" json:"deleted_rows,omitempty"`
-	DeletedBytes  uint64                 `protobuf:"varint,4,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
-	ScannedBytes  uint64                 `protobuf:"varint,5,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	NextCursor   []byte                 `protobuf:"bytes,1,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
+	Done         bool                   `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`
+	DeletedRows  uint64                 `protobuf:"varint,3,opt,name=deleted_rows,json=deletedRows,proto3" json:"deleted_rows,omitempty"`
+	DeletedBytes uint64                 `protobuf:"varint,4,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
+	ScannedBytes uint64                 `protobuf:"varint,5,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
+	// A committed logical retirement, not an all-member physical completion ACK.
+	RetirementId  string `protobuf:"bytes,6,opt,name=retirement_id,json=retirementId,proto3" json:"retirement_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2851,6 +2857,13 @@ func (x *CleanupMigrationResponse) GetScannedBytes() uint64 {
 	return 0
 }
 
+func (x *CleanupMigrationResponse) GetRetirementId() string {
+	if x != nil {
+		return x.RetirementId
+	}
+	return ""
+}
+
 type ProbeMigrationStateRequest struct {
 	state                  protoimpl.MessageState  `protogen:"open.v1"`
 	JobId                  uint64                  `protobuf:"varint,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
@@ -2880,6 +2893,7 @@ type ProbeMigrationStateRequest struct {
 	OnlineReady                bool                     `protobuf:"varint,22,opt,name=online_ready,json=onlineReady,proto3" json:"online_ready,omitempty"`
 	// Canonical, immutable source seal required by the current apply members.
 	OnlineSealedManifest []byte `protobuf:"bytes,23,opt,name=online_sealed_manifest,json=onlineSealedManifest,proto3" json:"online_sealed_manifest,omitempty"`
+	RetirementId         string `protobuf:"bytes,24,opt,name=retirement_id,json=retirementId,proto3" json:"retirement_id,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -3073,6 +3087,13 @@ func (x *ProbeMigrationStateRequest) GetOnlineSealedManifest() []byte {
 		return x.OnlineSealedManifest
 	}
 	return nil
+}
+
+func (x *ProbeMigrationStateRequest) GetRetirementId() string {
+	if x != nil {
+		return x.RetirementId
+	}
+	return ""
 }
 
 type ProbeMigrationStateResponse struct {
@@ -4916,14 +4937,15 @@ const file_internal_proto_rawDesc = "" +
 	"\x1brequire_configuration_index\x18\x12 \x01(\bR\x19requireConfigurationIndex\x126\n" +
 	"\townership\x18\x13 \x01(\v2\x18.MigrationOwnershipProofR\townership\x121\n" +
 	"\x14partition_transition\x18\x14 \x01(\fR\x13partitionTransition\x12/\n" +
-	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\"\xbc\x01\n" +
+	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\"\xe1\x01\n" +
 	"\x18CleanupMigrationResponse\x12\x1f\n" +
 	"\vnext_cursor\x18\x01 \x01(\fR\n" +
 	"nextCursor\x12\x12\n" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12!\n" +
 	"\fdeleted_rows\x18\x03 \x01(\x04R\vdeletedRows\x12#\n" +
 	"\rdeleted_bytes\x18\x04 \x01(\x04R\fdeletedBytes\x12#\n" +
-	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\"\xd2\b\n" +
+	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\x12#\n" +
+	"\rretirement_id\x18\x06 \x01(\tR\fretirementId\"\xf7\b\n" +
 	"\x1aProbeMigrationStateRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12,\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x18.MigrationStateProbeKindR\x04kind\x12\x1f\n" +
@@ -4949,7 +4971,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x16online_capture_version\x18\x14 \x01(\rR\x14onlineCaptureVersion\x12'\n" +
 	"\x0fonline_sequence\x18\x15 \x01(\x04R\x0eonlineSequence\x12!\n" +
 	"\fonline_ready\x18\x16 \x01(\bR\vonlineReady\x124\n" +
-	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\"\xee\x05\n" +
+	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\x12#\n" +
+	"\rretirement_id\x18\x18 \x01(\tR\fretirementId\"\xee\x05\n" +
 	"\x1bProbeMigrationStateResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12'\n" +
 	"\x0fcatalog_version\x18\x02 \x01(\x04R\x0ecatalogVersion\x12&\n" +
@@ -5127,7 +5150,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x16MigrationOwnershipRole\x12(\n" +
 	"$MIGRATION_OWNERSHIP_ROLE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eMIGRATION_OWNERSHIP_ROLE_OWNER\x10\x01\x12%\n" +
-	"!MIGRATION_OWNERSHIP_ROLE_NONOWNER\x10\x02*\xcb\x04\n" +
+	"!MIGRATION_OWNERSHIP_ROLE_NONOWNER\x10\x02*\x84\x05\n" +
 	"\x17MigrationStateProbeKind\x12*\n" +
 	"&MIGRATION_STATE_PROBE_KIND_UNSPECIFIED\x10\x00\x12.\n" +
 	"*MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED\x10\x01\x128\n" +
@@ -5140,7 +5163,8 @@ const file_internal_proto_rawDesc = "" +
 	",MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED\x10\b\x120\n" +
 	",MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED\x10\t\x122\n" +
 	".MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION\x10\n" +
-	"2\xbd\x0e\n" +
+	"\x127\n" +
+	"3MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS\x10\v2\xbd\x0e\n" +
 	"\bInternal\x12.\n" +
 	"\aForward\x12\x0f.ForwardRequest\x1a\x10.ForwardResponse\"\x00\x12<\n" +
 	"\x15ForwardCompareAndSwap\x12\x0f.ForwardRequest\x1a\x10.ForwardResponse\"\x00\x12>\n" +

@@ -1,7 +1,6 @@
 package kv
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -119,13 +118,54 @@ func TestCoveredCleanupAgreesAcrossReplicaRetention(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("current")}, before)
 		f.SetApplyIndex(12)
-		require.IsType(t, store.CleanupVersionsResult{}, f.Apply(frame))
+		result, ok := f.Apply(frame).(store.CleanupVersionsResult)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), result.DeletedRows, "cleanup must actually reclaim the head row")
 		requireCASProgress(t, f, 12)
 		after, err := store.GetVersionAt(ctx, st, key, 30)
-		if !errors.Is(err, store.ErrKeyNotFound) {
-			require.NoError(t, err)
-		}
+		require.ErrorIs(t, err, store.ErrKeyNotFound, "logical retirement must hide retained predecessors")
 		heads = append(heads, after)
 	}
 	require.Equal(t, heads[0], heads[1], "a protected cleanup must preserve agreement on the visible head")
+}
+
+func TestCoveredCleanupRejectionsHaveNoRetirementOrPhysicalEffects(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	f := &kvFSM{store: st, shardGroupID: 1}
+	enableCASApplyForTest(t, f)
+	installSourceOwnershipForTest(t, f, 0)
+	key := []byte("n")
+	require.NoError(t, st.PutAt(ctx, key, []byte("old"), 10, 0))
+	require.NoError(t, st.PutAt(ctx, key, []byte("head"), 20, 0))
+	req := &pb.CleanupMigrationRequest{
+		JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
+		RangeStart: key, RangeEnd: nextScanCursor(key), MaxCommitTs: 20, MaxVersions: 1,
+		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9, Cursor: []byte{0xff},
+	}
+	apply := func(index uint64) any {
+		frame, err := MarshalMigrationCleanupCommand(req)
+		require.NoError(t, err)
+		f.SetApplyIndex(index)
+		result := f.Apply(frame)
+		requireCASProgress(t, f, index)
+		return result
+	}
+	requireCASRejection(t, apply(12), store.ErrInvalidExportCursor)
+	before, err := store.GetVersionAt(ctx, st, key, 30)
+	require.NoError(t, err)
+	require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("head")}, before)
+	req.Cursor = nil
+	cleaned, ok := apply(13).(store.CleanupVersionsResult)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), cleaned.DeletedRows)
+	require.NotEmpty(t, cleaned.RetirementID)
+	require.NoError(t, st.PutAt(ctx, key, []byte("newer"), 25, 0))
+	req.MaxCommitTs = 30
+	requireCASRejection(t, apply(14), store.ErrVersionRetirementConflict)
+	after, err := store.GetVersionAt(ctx, st, key, 40)
+	require.NoError(t, err)
+	require.Equal(t, store.VersionedValue{TS: 25, Value: []byte("newer")}, after)
 }

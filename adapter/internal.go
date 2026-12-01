@@ -440,7 +440,7 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 	}
 	// A control read from an old configuration must never be stamped with a
 	// newer configuration after the store read completes.
-	configurationBoundControl := req.GetRequireConfigurationIndex() && req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED
+	configurationBoundControl := req.GetRequireConfigurationIndex() && (req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED || req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS)
 	var controlConfiguration uint64
 	if configurationBoundControl {
 		controlConfiguration = i.migrationAppliedConfigurationIndex()
@@ -506,6 +506,9 @@ func migrationProbeConfigurationMatches(req *pb.ProbeMigrationStateRequest, resp
 }
 
 func (i *Internal) probeMigrationStateKind(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS {
+		return i.reclaimMigrationRetirement(ctx, req)
+	}
 	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION {
 		return i.probeMigrationNamespace(ctx, req)
 	}
@@ -528,6 +531,7 @@ func (i *Internal) probeLegacyMigrationStateKind(ctx context.Context, req *pb.Pr
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_CAPABILITY,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION,
+		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED:
 		return i.probeMigrationStateKind(ctx, req)
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED:
@@ -1146,6 +1150,7 @@ func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigratio
 		return nil, errors.WithStack(err)
 	}
 	return &pb.CleanupMigrationResponse{
+		RetirementId: result.RetirementID,
 		NextCursor:   result.NextCursor,
 		Done:         result.Done,
 		DeletedRows:  result.DeletedRows,

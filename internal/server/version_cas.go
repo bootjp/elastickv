@@ -73,20 +73,65 @@ func configureVersionCASGroup(rt *clusterbootstrap.GroupRuntime, group *kv.Shard
 	}
 	// Capability attests replay support for both reserved frames even
 	// while the replica's own proposal admission is disabled.
-	_, canApply := rt.Store.(store.RaftEntryApplier)
-	_, hasMetadata := rt.Store.(store.RaftControlMetadataStore)
-	if !canApply || !hasMetadata {
+	if !versionCASStoreCapable(rt.Store) {
 		return unsupportedVersionCASGroup(enabled, "group lacks replicated metadata storage")
 	}
-	native, ok := rt.StateMachine.(interface{ NativeGroupIdentity() raftbootstrap.Identity })
+	native, ok := rt.StateMachine.(interface {
+		NativeGroupIdentity() raftbootstrap.Identity
+		VersionRetirementReady() error
+	})
 	if !ok || native.NativeGroupIdentity() != (raftbootstrap.Identity{Cluster: rt.BootstrapPeerConfig.Local.Cluster, Group: rt.Spec.ID}) {
 		return unsupportedVersionCASGroup(enabled, "FSM is not bound to the protected data group")
+	}
+	if err := validateVersionCASRetirementRecovery(rt, native.NativeGroupIdentity(), native.VersionRetirementReady); err != nil {
+		return err
 	}
 	rt.VersionCASCapable = true
 	if !enabled {
 		return nil
 	}
 	return installVersionCASAdmission(rt, group, localID, conns)
+}
+
+func versionCASStoreCapable(st store.MVCCStore) bool {
+	_, canApply := st.(store.RaftEntryApplier)
+	_, hasMetadata := st.(store.RaftControlMetadataStore)
+	_, hasRetirement := st.(store.VersionRetirementStore)
+	return canApply && hasMetadata && hasRetirement
+}
+
+func validateVersionCASRetirementRecovery(rt *clusterbootstrap.GroupRuntime, identity raftbootstrap.Identity, ready func() error) error {
+	if err := ready(); err != nil {
+		return errors.Wrap(err, "load version retirement before public readiness")
+	}
+	return validateVersionRetirementReaderFloor(rt, identity)
+}
+
+func validateVersionRetirementReaderFloor(rt *clusterbootstrap.GroupRuntime, identity raftbootstrap.Identity) error {
+	ctx := context.Background()
+	active, err := kv.MigrationVersionRetirementEnabled(ctx, rt.Store)
+	if err != nil || !active {
+		return errors.WithStack(err)
+	}
+	indexed, ok := rt.Store.(interface{ LastAppliedIndex() (uint64, bool, error) })
+	if !ok {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "retirement has no durable applied index")
+	}
+	index, known, err := indexed.LastAppliedIndex()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !known {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "retirement has no durable applied boundary")
+	}
+	policy, err := kv.LoadAppliedBootstrapPolicy(ctx, rt.Store, identity, index)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if policy.Version != raftbootstrap.PolicyRetirementVersion {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "retirement reader floor was downgraded")
+	}
+	return nil
 }
 
 func installVersionCASAdmission(rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, conns *kv.GRPCConnCache) error {
@@ -101,7 +146,7 @@ func installVersionCASAdmission(rt *clusterbootstrap.GroupRuntime, group *kv.Sha
 		engine:     group.Engine,
 		proposer:   group.Proposer(),
 		fence:      func(ctx context.Context) (bool, error) { return kv.CommitTSFenceEnabled(ctx, rt.Store) },
-		identity:   func(ctx context.Context) (bool, error) { return kv.MigrationVersionIdentityEnabled(ctx, rt.Store) },
+		identity:   func(ctx context.Context) (bool, error) { return kv.MigrationVersionRetirementEnabled(ctx, rt.Store) },
 		activation: make(chan struct{}, 1),
 		localID:    localID,
 		checkPeer:  versionCASPeerCheck(rt, conns),
@@ -256,11 +301,16 @@ func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime, conns *kv.GRPCConnCa
 		if err != nil {
 			return errors.Wrapf(err, "check replica %s", peer.ID)
 		}
-		if !status.GetSupportsReplicatedCatalogCas() || status.GetPendingConfChange() || status.GetConfigurationIndex() != index {
+		if !versionCASPeerStatusReady(status, index) {
 			return errors.Newf("replica %s lacks version CAS capability at configuration %d", peer.ID, index)
 		}
 		return nil
 	}
+}
+
+func versionCASPeerStatusReady(status *pb.RaftAdminStatusResponse, index uint64) bool {
+	return status.GetSupportsReplicatedCatalogCas() && status.GetSupportsVersionRetirement() &&
+		!status.GetPendingConfChange() && status.GetConfigurationIndex() == index
 }
 
 func versionCASPeerProvisioned(rt *clusterbootstrap.GroupRuntime, peer raftengine.Server) bool {

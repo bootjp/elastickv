@@ -407,6 +407,8 @@ message CleanupMigrationResponse {
   uint64 deleted_rows = 3;
   uint64 deleted_bytes = 4;
   uint64 scanned_bytes = 5;
+  // A committed logical retirement, not an all-member physical completion ACK.
+  string retirement_id = 6;
 }
 
 enum MigrationStateProbeKind {
@@ -423,6 +425,8 @@ enum MigrationStateProbeKind {
   MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED = 8;
   MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED = 9;
   MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION = 10;
+  // Bounded, local-only GC authorized exclusively by an existing retirement.
+  MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS = 11;
 }
 
 message ProbeMigrationStateRequest {
@@ -453,6 +457,7 @@ message ProbeMigrationStateRequest {
   bool online_ready = 22;
   // Canonical, immutable source seal required by the current apply members.
   bytes online_sealed_manifest = 23;
+  string retirement_id = 24;
 }
 
 message ProbeMigrationStateResponse {

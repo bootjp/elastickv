@@ -1979,6 +1979,7 @@ type RaftAdminStatusResponse struct {
 	PendingConfChange            bool                   `protobuf:"varint,13,opt,name=pending_conf_change,json=pendingConfChange,proto3" json:"pending_conf_change,omitempty"`
 	SupportsVersionCas           bool                   `protobuf:"varint,14,opt,name=supports_version_cas,json=supportsVersionCas,proto3" json:"supports_version_cas,omitempty"`
 	SupportsReplicatedCatalogCas bool                   `protobuf:"varint,15,opt,name=supports_replicated_catalog_cas,json=supportsReplicatedCatalogCas,proto3" json:"supports_replicated_catalog_cas,omitempty"`
+	SupportsVersionRetirement    bool                   `protobuf:"varint,16,opt,name=supports_version_retirement,json=supportsVersionRetirement,proto3" json:"supports_version_retirement,omitempty"`
 	unknownFields                protoimpl.UnknownFields
 	sizeCache                    protoimpl.SizeCache
 }
@@ -2114,6 +2115,13 @@ func (x *RaftAdminStatusResponse) GetSupportsVersionCas() bool {
 func (x *RaftAdminStatusResponse) GetSupportsReplicatedCatalogCas() bool {
 	if x != nil {
 		return x.SupportsReplicatedCatalogCas
+	}
+	return false
+}
+
+func (x *RaftAdminStatusResponse) GetSupportsVersionRetirement() bool {
+	if x != nil {
+		return x.SupportsVersionRetirement
 	}
 	return false
 }
@@ -3053,7 +3061,7 @@ const file_service_proto_rawDesc = "" +
 	"\bstart_ts\x18\x01 \x01(\x04R\astartTs\",\n" +
 	"\x10RollbackResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"\x18\n" +
-	"\x16RaftAdminStatusRequest\"\xfc\x04\n" +
+	"\x16RaftAdminStatusRequest\"\xbc\x05\n" +
 	"\x17RaftAdminStatusResponse\x12%\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x0f.RaftAdminStateR\x05state\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12%\n" +
@@ -3071,7 +3079,8 @@ const file_service_proto_rawDesc = "" +
 	"\x13configuration_index\x18\f \x01(\x04R\x12configurationIndex\x12.\n" +
 	"\x13pending_conf_change\x18\r \x01(\bR\x11pendingConfChange\x120\n" +
 	"\x14supports_version_cas\x18\x0e \x01(\bR\x12supportsVersionCas\x12E\n" +
-	"\x1fsupports_replicated_catalog_cas\x18\x0f \x01(\bR\x1csupportsReplicatedCatalogCas\"\x1f\n" +
+	"\x1fsupports_replicated_catalog_cas\x18\x0f \x01(\bR\x1csupportsReplicatedCatalogCas\x12>\n" +
+	"\x1bsupports_version_retirement\x18\x10 \x01(\bR\x19supportsVersionRetirement\"\x1f\n" +
 	"\x1dRaftAdminConfigurationRequest\"W\n" +
 	"\x0fRaftAdminMember\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +

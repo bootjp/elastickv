@@ -51,6 +51,7 @@ func IsApplyVerdict(err error) bool {
 	return errors.Is(err, ErrWriteConflict) ||
 		errors.Is(err, ErrUnknownOp) ||
 		errors.Is(err, ErrValueTooLarge) ||
+		errors.Is(err, ErrMigrationRetired) ||
 		errors.Is(err, errMVCCMetadataKeyCollision)
 }
 
@@ -87,12 +88,13 @@ type raftEntryScope struct {
 	// touched records staged writes, observations, or explicit entry
 	// progress. A rejection-only entry commits its index when its caller
 	// stages progress explicitly.
-	touched     bool
-	dataTouched bool
-	forceSync   bool
-	controlOnly bool
-	readiness   map[uint64]TargetStagedReadinessState
-	capture     *migrationCaptureCollector
+	touched           bool
+	dataTouched       bool
+	forceSync         bool
+	controlOnly       bool
+	readiness         map[uint64]TargetStagedReadinessState
+	versionRetirement *versionRetirementState
+	capture           *migrationCaptureCollector
 	// failed is the first staging error; once set, every later staging call
 	// and the commit return it, so a partially staged request can never
 	// land.
@@ -235,8 +237,13 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	if !scope.touched {
 		return nil
 	}
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
+	if scope.versionRetirement != nil {
+		s.dbMu.Lock()
+		defer s.dbMu.Unlock()
+	} else {
+		s.dbMu.RLock()
+		defer s.dbMu.RUnlock()
+	}
 	if s.db != scope.db {
 		return errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
@@ -276,6 +283,9 @@ func (sc *raftEntryScope) canCommitWithoutMetadataLock(watermark uint64) bool {
 }
 
 func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS uint64) {
+	if scope.versionRetirement != nil {
+		s.versionRetirement = *scope.versionRetirement
+	}
 	if scope.advance {
 		s.updateLastCommitTS(newLastTS)
 	}
@@ -328,9 +338,9 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
 
-	landed, observe, err := s.raftEntryMutationAlreadyLanded(scope, mutations, commitTS, appliedIndex, fenced)
+	landed, observe, err := s.raftEntryMutationAlreadyLanded(ctx, scope, mutations, commitTS, appliedIndex, fenced)
 	if err != nil {
-		return scope.fail(err)
+		return scope.failUnlessVerdict(err)
 	}
 	if landed {
 		if observe {
@@ -391,9 +401,9 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	return nil
 }
 
-func (s *pebbleStore) raftEntryMutationAlreadyLanded(scope *raftEntryScope, mutations []*KVPairMutation, commitTS, appliedIndex uint64, fenced bool) (bool, bool, error) {
+func (s *pebbleStore) raftEntryMutationAlreadyLanded(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, commitTS, appliedIndex uint64, fenced bool) (bool, bool, error) {
 	if appliedIndex == 0 {
-		return false, false, nil
+		return false, false, s.versionRetirementFor(ctx).validateMutations(mutations, commitTS)
 	}
 	persisted, present, err := s.readAppliedIndexLocked()
 	if err != nil {
@@ -401,6 +411,9 @@ func (s *pebbleStore) raftEntryMutationAlreadyLanded(scope *raftEntryScope, muta
 	}
 	if present && appliedIndex < persisted {
 		return true, false, nil
+	}
+	if err := s.versionRetirementFor(ctx).validateMutations(mutations, commitTS); err != nil {
+		return false, false, err
 	}
 	if (present && appliedIndex == persisted) || (scope.dataTouched && !fenced) {
 		landed, err := s.raftApplyAlreadyLandedWith(scope.batch, mutations, commitTS)

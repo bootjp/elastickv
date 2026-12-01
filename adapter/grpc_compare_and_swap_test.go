@@ -88,6 +88,30 @@ func replicateCASFixtureCatalog(t testing.TB, ctx context.Context, proposer raft
 	})
 	require.NoError(t, err)
 	replicateCASCatalogMutations(t, ctx, proposer, 1, plan.Mutations)
+	seedCASFixtureReaderPolicy(t, ctx, local, group)
+}
+
+func seedCASFixtureReaderPolicy(t testing.TB, ctx context.Context, local store.MVCCStore, group uint64) {
+	t.Helper()
+	// These RPC/count fixtures replace native admission with a local proof.
+	// Supply its durable policy precondition rather than bypassing the reader
+	// floor check. Real protected activation is covered by server TLS tests.
+	policy := raftbootstrap.PolicyRecord{
+		Version: raftbootstrap.PolicyVersion, Identity: raftbootstrap.Identity{Cluster: raftbootstrap.UUID{1}, Group: group},
+		BaselineDigest: raftbootstrap.Digest{2}, Minimum: raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1},
+		ActivationIndex: 1, Generation: 1, LastConfigurationIndex: 1,
+		Configuration: raftbootstrap.Configuration{Index: 1, State: raftbootstrap.ConfState{Voters: []uint64{1}},
+			Members: []raftbootstrap.Member{{ID: 1, Address: "fixture:9000", PublicKeyDigest: raftbootstrap.Digest{3}}}},
+	}
+	key, err := kv.BootstrapPolicyMetadataKey(policy.Identity)
+	require.NoError(t, err)
+	data, err := raftbootstrap.MarshalPolicyRecord(policy)
+	require.NoError(t, err)
+	metadata, ok := local.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	require.NoError(t, metadata.ApplyRaftControlMetadata(ctx, func(ctx context.Context) error {
+		return metadata.StageRaftControlMetadata(ctx, key, data)
+	}))
 }
 
 func replicateCASCatalogMutations(t testing.TB, ctx context.Context, proposer raftengine.Proposer, startTS uint64, muts []*store.KVPairMutation) {

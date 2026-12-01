@@ -102,15 +102,23 @@ func (f *kvFSM) applyLegacyMigrationCleanupRequest(ctx context.Context, req *pb.
 }
 
 func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) any {
+	active, err := MigrationVersionRetirementEnabled(ctx, f.store)
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+	}
 	applier, ok := f.store.(store.RaftEntryApplier)
 	if !ok || f.pendingApplyIdx == 0 {
 		return haltErr(errors.Mark(store.ErrRaftControlScopeRequired, ErrMigrationCleanupApply))
 	}
 	var response any
-	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
+	err = applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
 		replayed, err := store.StageRaftEntryProgress(ctx, f.pendingApplyIdx)
 		if err != nil || replayed {
 			return errors.WithStack(err)
+		}
+		if !active {
+			response = errors.WithStack(store.ErrVersionRetirementUnavailable)
+			return nil
 		}
 		result, err := f.stageVersionIdentityCleanup(ctx, req)
 		if err == nil {
@@ -131,7 +139,9 @@ func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.Cleanup
 
 func isVersionIdentityCleanupVerdict(err error) bool {
 	return errors.Is(err, ErrMigrationConfigurationChanged) || errors.Is(err, store.ErrMigrationOwnership) ||
-		errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor)
+		errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) ||
+		errors.Is(err, store.ErrVersionRetirementUnavailable) || errors.Is(err, store.ErrVersionRetirementConflict) ||
+		errors.Is(err, store.ErrValueTooLarge)
 }
 
 func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) (store.CleanupVersionsResult, error) {
@@ -141,8 +151,28 @@ func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.Cleanup
 	if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
 		return store.CleanupVersionsResult{}, err
 	}
+	retirement, record, err := f.prepareMigrationVersionRetirement(ctx, req)
+	if err != nil {
+		return store.CleanupVersionsResult{}, err
+	}
+	if record != nil {
+		if err := retirement.ValidateVersionRetirement(ctx, *record); err != nil {
+			return store.CleanupVersionsResult{}, errors.WithStack(err)
+		}
+	}
 	result, err := store.StageRaftEntryMigrationCleanup(ctx, migrationCleanupOptionsFromProto(req, f.pendingApplyIdx))
-	return result, errors.WithStack(err)
+	if err != nil {
+		return result, errors.WithStack(err)
+	}
+	if record != nil {
+		// Neither staged physical deletes nor this logical decision is visible
+		// until the same synced batch publishes both with the applied index.
+		if err := retirement.StageVersionRetirement(ctx, *record); err != nil {
+			return store.CleanupVersionsResult{}, errors.WithStack(err)
+		}
+		result.RetirementID = record.ID
+	}
+	return result, nil
 }
 
 func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner store.MigrationCleaner, jobID uint64) any {

@@ -82,9 +82,32 @@ func seedCASTestCatalog(t *testing.T, st store.MVCCStore, groupID uint64) {
 
 func enableCASMarkersForTest(t *testing.T, f *kvFSM) {
 	t.Helper()
+	seedCASReaderPolicyForTest(t, f)
 	activateCommitTSFence(t, f)
 	f.SetApplyIndex(1)
 	require.Nil(t, f.Apply(EncodeMigrationVersionIdentityActivation()))
+}
+
+func seedCASReaderPolicyForTest(t *testing.T, f *kvFSM) {
+	t.Helper()
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	key, err := BootstrapPolicyMetadataKey(f.raftBootstrapIdentity)
+	require.NoError(t, err)
+	_, err = metadata.ReadRaftControlMetadata(t.Context(), key)
+	if !errors.Is(err, store.ErrKeyNotFound) {
+		require.NoError(t, err)
+		return
+	}
+	policy := guardedNewPolicy()
+	policy.Identity = f.raftBootstrapIdentity
+	policy.ActivationIndex, policy.LastConfigurationIndex, policy.Configuration.Index = 1, 1, 1
+	// Unit fixtures start immediately before the first indexed activation.
+	// Real protected startup is separately exercised with three native voters.
+	require.NoError(t, metadata.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+		stageGuardedNewPolicy(t, ctx, f.store, policy)
+		return nil
+	}))
 }
 
 func TestFSMCASABAExpiryAndOrder(t *testing.T) {

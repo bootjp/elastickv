@@ -104,6 +104,9 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+	if bytes.Equal(key, []byte(versionRetirementMetadataKey)) && ctx.Value(versionRetirementStageKey{}) != true {
+		return nil, errors.WithStack(ErrVersionRetirementConflict)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}

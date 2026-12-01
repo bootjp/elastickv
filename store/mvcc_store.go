@@ -85,6 +85,7 @@ func byteSliceComparator(a, b any) int {
 // mvccStore is an in-memory MVCC implementation backed by a treemap for
 // deterministic iteration order and range scans.
 type mvccStore struct {
+	versionRetirement   versionRetirementState
 	applyMu             sync.Mutex
 	raftControl         map[string][]byte
 	controlAppliedIndex uint64
@@ -288,6 +289,9 @@ func (s *mvccStore) PutAt(ctx context.Context, key []byte, value []byte, commitT
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
 
+	if err := s.versionRetirement.validateWrite(key, value, commitTS); err != nil {
+		return err
+	}
 	commitTS = s.alignCommitTS(commitTS)
 	s.putVersionLocked(key, value, commitTS, expireAt)
 	if s.log.Enabled(ctx, slog.LevelInfo) {
@@ -309,6 +313,9 @@ func (s *mvccStore) DeleteAt(ctx context.Context, key []byte, commitTS uint64) e
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
 
+	if err := s.versionRetirement.validateWrite(key, nil, commitTS); err != nil {
+		return err
+	}
 	commitTS = s.alignCommitTS(commitTS)
 	s.deleteVersionLocked(key, commitTS)
 	if s.log.Enabled(ctx, slog.LevelInfo) {
@@ -375,6 +382,13 @@ func (s *mvccStore) GetVersionAt(ctx context.Context, key []byte, ts uint64) (Ve
 	if version == nil {
 		return VersionedValue{}, ErrKeyNotFound
 	}
+	retired, err := s.versionRetirement.retired(key, version.Value, version.TS)
+	if err != nil {
+		return VersionedValue{}, err
+	}
+	if retired {
+		return VersionedValue{}, ErrKeyNotFound
+	}
 	value, visible := version.valueAt(ts)
 	if !visible {
 		return VersionedValue{}, ErrKeyNotFound
@@ -399,8 +413,8 @@ func (s *mvccStore) ExistsAt(ctx context.Context, key []byte, ts uint64) (bool, 
 		return false, nil
 	}
 	versions, _ := v.([]VersionedValue)
-	_, visible := visibleValue(versions, ts)
-	return visible, nil
+	_, visible, err := s.visibleRetainedValue(key, versions, ts)
+	return visible, err
 }
 
 func (s *mvccStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, ts uint64) (bool, error) {
@@ -418,7 +432,12 @@ func (s *mvccStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, ts 
 		return false, nil
 	}
 	versions, _ := v.([]VersionedValue)
-	return versionExistsAtOrBefore(versions, ts), nil
+	version := versionAt(versions, ts)
+	if version == nil {
+		return false, nil
+	}
+	retired, err := s.versionRetirement.retired(key, version.Value, version.TS)
+	return !retired, err
 }
 
 func computeScanCapHint(treeSize, limit int) int {
@@ -433,11 +452,11 @@ func computeScanCapHint(treeSize, limit int) int {
 }
 
 func (s *mvccStore) collectScanResults(ctx context.Context, it *treemap.Iterator, end []byte, limit, capHint int, ts uint64) ([]*KVPair, error) {
-	result, _, err := collectScanResultsWithPhysicalLimit(ctx, it, end, limit, 0, capHint, ts)
+	result, _, err := s.collectScanResultsWithPhysicalLimit(ctx, it, end, limit, 0, capHint, ts)
 	return result, err
 }
 
-func collectScanResultsWithPhysicalLimit(ctx context.Context, it *treemap.Iterator, end []byte, limit, physicalLimit, capHint int, ts uint64) ([]*KVPair, bool, error) {
+func (s *mvccStore) collectScanResultsWithPhysicalLimit(ctx context.Context, it *treemap.Iterator, end []byte, limit, physicalLimit, capHint int, ts uint64) ([]*KVPair, bool, error) {
 	result := make([]*KVPair, 0, capHint)
 	visited := 0
 	for ok := true; ok && len(result) < limit; ok = it.Next() {
@@ -456,14 +475,9 @@ func collectScanResultsWithPhysicalLimit(ctx context.Context, it *treemap.Iterat
 		}
 		visited++
 		versions, _ := it.Value().([]VersionedValue)
-		val, visible := visibleValue(versions, ts)
-		if !visible {
-			continue
+		if err := s.appendMemoryScanKV(k, versions, ts, &result); err != nil {
+			return nil, false, err
 		}
-		result = append(result, &KVPair{
-			Key:   bytes.Clone(k),
-			Value: bytes.Clone(val),
-		})
 	}
 	return result, false, nil
 }
@@ -482,7 +496,11 @@ func (s *mvccStore) collectScanKeys(ctx context.Context, it *treemap.Iterator, e
 			break
 		}
 		versions, _ := it.Value().([]VersionedValue)
-		if _, visible := visibleValue(versions, ts); !visible {
+		_, visible, err := s.visibleRetainedValue(k, versions, ts)
+		if err != nil {
+			return nil, err
+		}
+		if !visible {
 			continue
 		}
 		result = append(result, bytes.Clone(k))
@@ -542,7 +560,7 @@ func (s *mvccStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end [
 	if !seekForwardIteratorStart(&it, start) {
 		return make([]*KVPair, 0, capHint), false, nil
 	}
-	return collectScanResultsWithPhysicalLimit(ctx, &it, end, visibleLimit, physicalLimit, capHint, ts)
+	return s.collectScanResultsWithPhysicalLimit(ctx, &it, end, visibleLimit, physicalLimit, capHint, ts)
 }
 
 func (s *mvccStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
@@ -613,9 +631,8 @@ func (s *mvccStore) ReverseScanAt(ctx context.Context, start []byte, end []byte,
 	if !seekReverseIteratorStart(&it, end) {
 		return result, nil
 	}
-	collectReverseVisibleKVs(&it, start, limit, ts, &result)
-
-	return result, nil
+	_, err := s.collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, limit, 0, ts, &result)
+	return result, err
 }
 
 func (s *mvccStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
@@ -649,7 +666,7 @@ func (s *mvccStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte
 	if !seekReverseIteratorStart(&it, end) {
 		return result, false, nil
 	}
-	limitReached, err := collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, visibleLimit, physicalLimit, ts, &result)
+	limitReached, err := s.collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, visibleLimit, physicalLimit, ts, &result)
 	return result, limitReached, err
 }
 
@@ -664,17 +681,7 @@ func seekReverseIteratorStart(it *treemap.Iterator, end []byte) bool {
 	})
 }
 
-func collectReverseVisibleKVs(
-	it *treemap.Iterator,
-	start []byte,
-	limit int,
-	ts uint64,
-	result *[]*KVPair,
-) {
-	_, _ = collectReverseVisibleKVsWithPhysicalLimit(context.Background(), it, start, limit, 0, ts, result)
-}
-
-func collectReverseVisibleKVsWithPhysicalLimit(
+func (s *mvccStore) collectReverseVisibleKVsWithPhysicalLimit(
 	ctx context.Context,
 	it *treemap.Iterator,
 	start []byte,
@@ -699,21 +706,27 @@ func collectReverseVisibleKVsWithPhysicalLimit(
 			return true, nil
 		}
 		visited++
-		appendVisibleReverseKV(it, k, ts, result)
+		if err := s.appendVisibleReverseKV(it, k, ts, result); err != nil {
+			return false, err
+		}
 	}
 	return false, nil
 }
 
-func appendVisibleReverseKV(it *treemap.Iterator, key []byte, ts uint64, result *[]*KVPair) {
+func (s *mvccStore) appendVisibleReverseKV(it *treemap.Iterator, key []byte, ts uint64, result *[]*KVPair) error {
 	versions, _ := it.Value().([]VersionedValue)
-	val, visible := visibleValue(versions, ts)
+	val, visible, err := s.visibleRetainedValue(key, versions, ts)
+	if err != nil {
+		return err
+	}
 	if !visible {
-		return
+		return nil
 	}
 	*result = append(*result, &KVPair{
 		Key:   bytes.Clone(key),
 		Value: bytes.Clone(val),
 	})
+	return nil
 }
 
 func (s *mvccStore) LatestCommitTS(ctx context.Context, key []byte) (uint64, bool, error) {
@@ -726,6 +739,10 @@ func (s *mvccStore) LatestCommitTS(ctx context.Context, key []byte) (uint64, boo
 	ver, ok := s.latestVersionLocked(key)
 	if !ok {
 		return 0, false, nil
+	}
+	retired, err := s.versionRetirement.retired(key, ver.Value, ver.TS)
+	if err != nil || retired {
+		return 0, false, err
 	}
 	return ver.TS, true, nil
 }
@@ -755,7 +772,11 @@ func (s *mvccStore) CommittedVersionAt(ctx context.Context, key []byte, commitTS
 	}
 	vs, _ := v.([]VersionedValue)
 	i := sort.Search(len(vs), func(i int) bool { return vs[i].TS >= commitTS })
-	return i < len(vs) && vs[i].TS == commitTS, nil
+	if i == len(vs) || vs[i].TS != commitTS {
+		return false, nil
+	}
+	retired, err := s.versionRetirement.retired(key, vs[i].Value, commitTS)
+	return !retired, err
 }
 
 // ApplyMutationsRaft is provided to satisfy the MVCCStore interface. The
@@ -803,7 +824,7 @@ func (s *mvccStore) applyMutations(ctx context.Context, mutations []*KVPairMutat
 	s.mtx.Lock()
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
-	if err := checkCommitTSFence(mutations, commitTS, s.lastCommitTS, fenced); err != nil {
+	if err := s.validateRetirementAndCommitFence(mutations, commitTS, fenced); err != nil {
 		return err
 	}
 
@@ -841,6 +862,9 @@ func (s *mvccStore) ApplyMutationsPreservingLastCommitTS(ctx context.Context, mu
 	s.mtx.Lock()
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
+	if err := s.versionRetirement.validateMutations(mutations, commitTS); err != nil {
+		return err
+	}
 
 	if err := s.checkConflictsLocked(mutations, readKeys, startTS); err != nil {
 		return err
@@ -940,15 +964,18 @@ func (s *mvccStore) deletePrefixesAt(deletes []PrefixDelete, commitTS uint64) er
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
 
-	commitTS = s.alignCommitTS(commitTS)
-
 	// Collect matching keys first since we cannot modify the tree while iterating.
 	var toDelete [][]byte
 	seen := make(map[string]struct{})
 	for _, del := range deletes {
-		toDelete = s.collectDeletePrefixKeysLocked(del, commitTS, seen, toDelete)
+		var err error
+		toDelete, err = s.collectDeletePrefixKeysLocked(del, commitTS, seen, toDelete)
+		if err != nil {
+			return err
+		}
 	}
 
+	commitTS = s.alignCommitTS(commitTS)
 	for _, k := range toDelete {
 		s.deleteVersionLocked(k, commitTS)
 	}
@@ -980,6 +1007,13 @@ func (s *mvccStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64, c
 		return ErrKeyNotFound
 	}
 	ver := versions[len(versions)-1]
+	retired, err := s.versionRetirement.retired(key, ver.Value, ver.TS)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return ErrKeyNotFound
+	}
 	if ver.Tombstone || (ver.ExpireAt != 0 && ver.ExpireAt <= commitTS) {
 		return ErrKeyNotFound
 	}
@@ -1297,7 +1331,7 @@ func writeMVCCSnapshotVersion(w io.Writer, version VersionedValue) error {
 	return nil
 }
 
-func (s *mvccStore) collectDeletePrefixKeysLocked(del PrefixDelete, commitTS uint64, seen map[string]struct{}, toDelete [][]byte) [][]byte {
+func (s *mvccStore) collectDeletePrefixKeysLocked(del PrefixDelete, commitTS uint64, seen map[string]struct{}, toDelete [][]byte) ([][]byte, error) {
 	it := s.entryTreeIterator()
 	var started bool
 	if len(del.Prefix) > 0 {
@@ -1310,14 +1344,18 @@ func (s *mvccStore) collectDeletePrefixKeysLocked(del PrefixDelete, commitTS uin
 		if !keyOK {
 			continue
 		}
-		if len(del.Prefix) > 0 && !bytes.HasPrefix(k, del.Prefix) {
+		if !bytes.HasPrefix(k, del.Prefix) {
 			break
 		}
 		if len(del.ExcludePrefix) > 0 && bytes.HasPrefix(k, del.ExcludePrefix) {
 			continue
 		}
 		versions, _ := it.Value().([]VersionedValue)
-		if _, visible := visibleValue(versions, commitTS); !visible {
+		_, visible, err := s.visibleRetainedValue(k, versions, commitTS)
+		if err != nil {
+			return nil, err
+		}
+		if !visible {
 			continue
 		}
 		dedupeKey := string(k)
@@ -1327,7 +1365,7 @@ func (s *mvccStore) collectDeletePrefixKeysLocked(del PrefixDelete, commitTS uin
 		seen[dedupeKey] = struct{}{}
 		toDelete = append(toDelete, bytes.Clone(k))
 	}
-	return toDelete
+	return toDelete, nil
 }
 
 func mvccSnapshotTombstoneByte(tombstone bool) byte {
@@ -1359,6 +1397,10 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 			return err
 		}
 	}
+	retirement, err := decodeVersionRetirements(meta.raftControl[versionRetirementMetadataKey], s.versionRetirement.compiler)
+	if err != nil {
+		return err
+	}
 
 	s.tree = tree
 	s.lastCommitTS = lastCommitTS
@@ -1373,6 +1415,7 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 	s.migrationAdmission = buildMigrationServingAdmission(meta.ownership, meta.partitions)
 	s.migrationReadinessCache = cloneTargetStagedReadinessStates(meta.readiness)
 	s.raftControl, s.controlAppliedIndex = meta.raftControl, meta.controlAppliedIndex
+	s.versionRetirement = retirement
 	return nil
 }
 

@@ -135,6 +135,11 @@ func (s *mvccStore) applyMemoryPromotionLocked(toPromote []promotedVersion) {
 }
 
 func (s *mvccStore) validateMemoryPromotionVersions(opts PromoteVersionsOptions, versions []promotedVersion) error {
+	for _, version := range versions {
+		if err := s.versionRetirement.validateImport([]MVCCVersion{version.target}, nil); err != nil {
+			return err
+		}
+	}
 	if opts.AllowLegacyVersionOverwrite {
 		return nil
 	}
@@ -227,7 +232,7 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 	if opts.AppliedIndex == 0 {
 		lookup = s.lookupMigrationVersion
 	}
-	targets, err := promotionWrites(toPromote, opts.AllowLegacyVersionOverwrite, lookup)
+	targets, err := s.retainedPromotionWrites(toPromote, opts.AllowLegacyVersionOverwrite, lookup)
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}
@@ -243,6 +248,17 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 		result.MaxPromotedTS,
 		writeOpts,
 	)
+}
+
+func (s *pebbleStore) retainedPromotionWrites(versions []promotedVersion, allowOverwrite bool, lookup migrationVersionLookup) ([]MVCCVersion, error) {
+	targets, err := promotionWrites(versions, allowOverwrite, lookup)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.versionRetirement.validateImport(targets, nil); err != nil {
+		return nil, err
+	}
+	return targets, nil
 }
 
 func (s *pebbleStore) promotionWriteOpts(appliedIndex uint64) *pebble.WriteOptions {

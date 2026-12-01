@@ -21,6 +21,10 @@ func (s *pebbleStore) exportVersionsLocked(ctx context.Context, opts ExportVersi
 }
 
 func (s *pebbleStore) exportVersionsFromLocked(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions, checkIteratorClose bool) (_ ExportVersionsResult, err error) {
+	if !opts.includeRetired {
+		state := s.versionRetirementFor(ctx)
+		opts.retirement = &state
+	}
 	opts = normalizeExportVersionsOptions(opts)
 	pos, err := decodeExportCursorForOptions(opts)
 	if err != nil {
@@ -304,6 +308,15 @@ func (s *pebbleStore) appendExportedPebbleVersion(
 	if err != nil {
 		return false, false, err
 	}
+	if opts.retirement != nil {
+		retired, err := opts.retirement.retired(version.Key, version.Value, version.CommitTS)
+		if err != nil {
+			return false, false, err
+		}
+		if retired {
+			return false, true, nil
+		}
+	}
 	if opts.AcceptVersion != nil && !opts.AcceptVersion(version.Key, version.Value) {
 		result.NextCursor = encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
 		if finishExportIfLimited(opts, result) {
@@ -447,6 +460,9 @@ func (s *pebbleStore) validatePebbleImportBatch(opts ImportVersionsOptions) (boo
 }
 
 func (s *pebbleStore) planPebbleImportWrites(opts ImportVersionsOptions, gateRegistration bool) ([]MVCCVersion, error) {
+	if err := s.versionRetirement.validateImport(opts.Versions, opts.LogicalKey); err != nil {
+		return nil, err
+	}
 	if opts.AllowLegacyVersionOverwrite {
 		return opts.Versions, nil
 	}

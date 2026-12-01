@@ -140,6 +140,8 @@ type kvFSM struct {
 	// timestamped before the backup cut and reached apply too late.
 	backupTimestampFloor          atomic.Uint64
 	backupFloorLoadErr            error
+	versionRetirementLoadErr      error
+	versionRetirementConfigured   bool
 	replicatedPins                *replicatedPinJournal
 	replicatedPinLoadErr          error
 	prepareEvidenceEnabled        atomic.Bool
@@ -365,6 +367,7 @@ func NewKvFSMWithHLC(store store.MVCCStore, hlc *HLC, opts ...FSMOption) FSM {
 	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
 	f.replicatedPinLoadErr = f.reloadReplicatedBackupPins(context.Background())
 	f.ttlInlineCapabilityLoadErr = f.reloadTTLInlineCapability(context.Background())
+	f.versionRetirementLoadErr = f.configureVersionRetirement()
 	f.snapLatch.log = f.log
 	observeStoreLastCommitTS(hlc, store)
 	return f
@@ -433,8 +436,8 @@ func (f *kvFSM) Apply(data []byte) any {
 	if f.replicatedPinLoadErr != nil {
 		return replicatedBackupHalt(f.replicatedPinLoadErr, "load journal")
 	}
-	if f.ttlInlineCapabilityLoadErr != nil {
-		return haltErr(errors.Wrap(f.ttlInlineCapabilityLoadErr, "kv/fsm: load TTL-inline capability"))
+	if err := errors.Join(f.ttlInlineCapabilityLoadErr, f.versionRetirementLoadErr); err != nil {
+		return haltErr(errors.Wrap(err, "kv/fsm: load read/write capabilities"))
 	}
 	if f.backupFloorLoadErr != nil {
 		return haltErr(errors.Wrap(errors.Mark(f.backupFloorLoadErr, ErrBackupApply), "kv/fsm: load backup timestamp floor"))
@@ -1810,6 +1813,10 @@ func (f *kvFSM) reloadSnapshotControlState() error {
 	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
 	if f.backupFloorLoadErr != nil {
 		return errors.Wrap(f.backupFloorLoadErr, "restore backup timestamp floor")
+	}
+	f.versionRetirementLoadErr = f.configureVersionRetirement()
+	if f.versionRetirementLoadErr != nil {
+		return errors.Wrap(f.versionRetirementLoadErr, "restore version retirement")
 	}
 	f.replicatedPinLoadErr = f.reloadReplicatedBackupPins(context.Background())
 	if f.replicatedPinLoadErr != nil {

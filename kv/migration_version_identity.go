@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -13,7 +14,9 @@ import (
 )
 
 var migrationVersionIdentityKey = []byte("migration-version-identity")
-var migrationVersionIdentityValue = []byte{1}
+var migrationVersionIdentityValue = []byte{2}
+
+var errMigrationRetirementActivationBusy = errors.New("migration retirement activation overlaps a membership reservation")
 
 // EncodeMigrationVersionIdentityActivation returns the Raft frame that makes
 // future migration imports, promotions and cleanup preserve CAS version identity.
@@ -23,41 +26,62 @@ func EncodeMigrationVersionIdentityActivation() []byte {
 
 // IsMigrationVersionIdentityActivation recognizes the replicated marker frame.
 func IsMigrationVersionIdentityActivation(data []byte) bool {
-	return bytes.HasPrefix(data, []byte(raftengine.MigrationVersionIdentityFrame))
+	return bytes.HasPrefix(data, []byte("\x06MVI"))
 }
 
 // MigrationVersionIdentityEnabled reports whether the store has applied the
 // replicated migration version identity marker.
 func MigrationVersionIdentityEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
+	version, err := migrationVersionIdentityVersion(ctx, st)
+	return version != 0, err
+}
+
+func MigrationVersionRetirementEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
+	version, err := migrationVersionIdentityVersion(ctx, st)
+	return version == migrationVersionIdentityValue[0], err
+}
+
+func migrationVersionIdentityVersion(ctx context.Context, st store.MVCCStore) (byte, error) {
 	metadata, ok := st.(store.RaftControlMetadataStore)
 	if !ok {
-		return false, nil
+		return 0, nil
 	}
 	value, err := metadata.ReadRaftControlMetadata(ctx, migrationVersionIdentityKey)
 	if errors.Is(err, store.ErrKeyNotFound) {
-		return false, nil
+		return 0, nil
 	}
 	if err != nil {
-		return false, errors.WithStack(err)
+		return 0, errors.WithStack(err)
 	}
-	if !bytes.Equal(value, migrationVersionIdentityValue) {
-		return false, errors.New("invalid migration version identity marker")
+	if len(value) != 1 || (value[0] != 1 && value[0] != migrationVersionIdentityValue[0]) {
+		return 0, errors.New("invalid migration version identity marker")
 	}
-	return true, nil
+	return value[0], nil
 }
 
 func (f *kvFSM) applyMigrationVersionIdentityActivation(ctx context.Context, data []byte) any {
-	if !bytes.Equal(data, []byte(raftengine.MigrationVersionIdentityFrame)) {
+	version := migrationVersionIdentityValue[0]
+	if bytes.Equal(data, []byte(raftengine.LegacyMigrationVersionIdentityFrame)) {
+		version = 1
+	} else if !bytes.Equal(data, []byte(raftengine.MigrationVersionIdentityFrame)) {
 		return haltErr(errors.Mark(errors.New("invalid migration version identity frame"), ErrRaftEntryApply))
 	}
-	err := f.persistMigrationVersionIdentity(ctx)
+	err := f.persistMigrationVersionIdentity(ctx, version)
+	if errors.Is(err, errMigrationRetirementActivationBusy) {
+		return errors.Wrap(ErrVersionCASUnavailable, err.Error())
+	}
 	if err != nil {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrRaftEntryApply), "kv/fsm: activate migration version identity"))
 	}
 	return nil
 }
 
-func (f *kvFSM) persistMigrationVersionIdentity(ctx context.Context) error {
+func (f *kvFSM) persistMigrationVersionIdentity(ctx context.Context, version byte) error {
+	if !f.versionRetirementConfigured {
+		if err := f.configureVersionRetirement(); err != nil {
+			return err
+		}
+	}
 	applier, ok := f.store.(store.RaftEntryApplier)
 	if !ok || f.pendingApplyIdx == 0 {
 		return errors.WithStack(store.ErrRaftControlScopeRequired)
@@ -66,18 +90,62 @@ func (f *kvFSM) persistMigrationVersionIdentity(ctx context.Context) error {
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
+	var verdict error
 	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
 		replayed, err := store.StageRaftEntryProgress(ctx, f.pendingApplyIdx)
 		if err != nil || replayed {
 			return errors.WithStack(err)
 		}
-		enabled, err := MigrationVersionIdentityEnabled(ctx, f.store)
-		if err != nil || enabled {
+		err = f.stageMigrationVersionIdentity(ctx, metadata, version)
+		if errors.Is(err, errMigrationRetirementActivationBusy) {
+			verdict = err
+			return nil
+		}
+		return err
+	})
+	return errors.WithStack(errors.Join(err, verdict))
+}
+
+func (f *kvFSM) stageMigrationVersionIdentity(ctx context.Context, metadata store.RaftControlMetadataStore, version byte) error {
+	current, err := migrationVersionIdentityVersion(ctx, f.store)
+	if err != nil || current >= version {
+		return err
+	}
+	if version == migrationVersionIdentityValue[0] {
+		if err := f.stageRetirementReaderFloor(ctx, metadata); err != nil {
 			return err
 		}
-		return errors.WithStack(metadata.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, migrationVersionIdentityValue))
-	})
-	return errors.WithStack(err)
+	}
+	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, []byte{version}))
+}
+
+func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.RaftControlMetadataStore) error {
+	// Embedded, unprotected FSMs do not advertise production capability. Native
+	// protected groups persist the reader floor with activation so old binaries
+	// reject recovery even if the activating log frame was snapshotted away.
+	if f.raftBootstrapIdentity.Cluster == (raftbootstrap.UUID{}) {
+		return nil
+	}
+	policy, err := readAppliedBootstrapPolicy(ctx, metadata, f.raftBootstrapIdentity, f.pendingApplyIdx)
+	if err != nil {
+		return err
+	}
+	if policy.Version == raftbootstrap.PolicyRetirementVersion {
+		return nil
+	}
+	if policy.Reservation != nil {
+		return errors.WithStack(errMigrationRetirementActivationBusy)
+	}
+	policy.Version = raftbootstrap.PolicyRetirementVersion
+	data, err := raftbootstrap.MarshalPolicyRecord(policy)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	key, err := BootstrapPolicyMetadataKey(policy.Identity)
+	if err != nil {
+		return err
+	}
+	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, key, data))
 }
 
 // Decide before scanning MVCC rows. A replica may have pruned a different set

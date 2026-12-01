@@ -471,6 +471,9 @@ func (s *mvccStore) ExportVersions(ctx context.Context, opts ExportVersionsOptio
 }
 
 func (s *mvccStore) exportVersionsLocked(ctx context.Context, opts ExportVersionsOptions, pos exportCursorPosition) (ExportVersionsResult, error) {
+	if !opts.includeRetired {
+		opts.retirement = &s.versionRetirement
+	}
 	result := newExportVersionsResult(opts.MaxVersions)
 	it := s.entryTreeIterator()
 	if !s.seekMemoryExportStart(&it, opts.StartKey, pos) {
@@ -650,15 +653,24 @@ func exportMemoryVersion(
 	key []byte,
 	version VersionedValue,
 	result *ExportVersionsResult,
-) (bool, bool) {
+) (bool, bool, error) {
 	if shouldSkipMemoryVersion(cursorCommitTS, version) {
-		return true, false
+		return true, false, nil
+	}
+	if opts.retirement != nil {
+		retired, err := opts.retirement.retired(key, version.Value, version.TS)
+		if err != nil {
+			return false, false, err
+		}
+		if retired {
+			return finishMemoryExportPosition(opts, key, version, exportCursorTagScanned, result), false, nil
+		}
 	}
 	tag, deferred := appendMemoryExportVersion(opts, key, version, result)
 	if deferred {
-		return false, true
+		return false, true, nil
 	}
-	return finishMemoryExportPosition(opts, key, version, tag, result), false
+	return finishMemoryExportPosition(opts, key, version, tag, result), false, nil
 }
 
 func exportMemoryVersionsForKey(
@@ -682,7 +694,10 @@ func exportMemoryVersionsForKey(
 			}
 			return true, nil
 		}
-		cont, deferred := exportMemoryVersion(opts, cursorCommitTS, key, versions[i], result)
+		cont, deferred, err := exportMemoryVersion(opts, cursorCommitTS, key, versions[i], result)
+		if err != nil {
+			return false, err
+		}
 		if deferred {
 			// The page is full for this row. The cursor still points at the row
 			// before it, so the next page starts here and carries it alone.
@@ -691,9 +706,6 @@ func exportMemoryVersionsForKey(
 		}
 		if !cont {
 			return !finishExportIfLimited(opts, result), nil
-		}
-		if !result.Done && finishExportIfLimited(opts, result) {
-			return false, nil
 		}
 	}
 	return true, nil
@@ -740,6 +752,9 @@ func (s *mvccStore) importMemoryVersions(opts ImportVersionsOptions, lookup migr
 }
 
 func (s *mvccStore) applyMemoryImportVersionsLocked(opts ImportVersionsOptions, lookup migrationVersionLookup) error {
+	if err := s.versionRetirement.validateImport(opts.Versions, opts.LogicalKey); err != nil {
+		return err
+	}
 	for _, version := range opts.Versions {
 		if err := validateImportVersion(version); err != nil {
 			return err

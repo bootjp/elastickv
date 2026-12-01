@@ -13,6 +13,7 @@ import (
 const (
 	policyMagic                     = "EKVBP001"
 	PolicyVersion            uint32 = 1
+	PolicyRetirementVersion  uint32 = 2
 	policyFrameOverhead             = len(policyMagic) + 4 + 4 + checksumSize
 	policyHeaderSize                = len(policyMagic) + 4 + 4
 	policyGenerationMinimum         = 2
@@ -120,7 +121,7 @@ func canonicalPolicy(in PolicyRecord) (PolicyRecord, error) {
 }
 
 func validatePolicyHeader(in PolicyRecord) error {
-	if in.Version != PolicyVersion {
+	if in.Version != PolicyVersion && in.Version != PolicyRetirementVersion {
 		return errors.WithStack(ErrUnsupported)
 	}
 	if in.Identity.Cluster == (UUID{}) || in.BaselineDigest == (Digest{}) ||
@@ -214,7 +215,7 @@ func ValidateReservationTransition(previous, next PolicyRecord) error {
 }
 
 func sameReservationBase(old, updated PolicyRecord) bool {
-	return old.Reservation == nil && updated.Reservation != nil &&
+	return old.Version == updated.Version && old.Reservation == nil && updated.Reservation != nil &&
 		old.LastConfigurationIndex == updated.LastConfigurationIndex &&
 		sameConfiguration(old.Configuration, updated.Configuration) &&
 		slices.Equal(old.RetiredMemberIDs, updated.RetiredMemberIDs) &&
@@ -279,7 +280,7 @@ func validateTerminalRetiredMembers(old, updated PolicyRecord, outcome Membershi
 }
 
 func samePolicyLineage(old, updated PolicyRecord) bool {
-	return old.Identity == updated.Identity && old.BaselineDigest == updated.BaselineDigest &&
+	return old.Version == updated.Version && old.Identity == updated.Identity && old.BaselineDigest == updated.BaselineDigest &&
 		old.Minimum == updated.Minimum && old.ActivationIndex == updated.ActivationIndex &&
 		updated.Generation == old.Generation+1
 }
@@ -618,7 +619,7 @@ func MarshalPolicyRecord(policy PolicyRecord) ([]byte, error) {
 	}
 	w := &encoder{limit: MaxFileSize}
 	w.appendString(policyMagic)
-	w.fixed(PolicyVersion)
+	w.fixed(policy.Version)
 	w.length(len(body))
 	w.appendBytes(body)
 	sum := sha256.Sum256(w.Bytes())
@@ -712,7 +713,7 @@ func parsePolicyFrame(data []byte) (uint32, []byte, error) {
 		return 0, nil, errors.WithStack(ErrUnsupported)
 	}
 	version := binary.BigEndian.Uint32(data[len(policyMagic):])
-	if version != PolicyVersion {
+	if version != PolicyVersion && version != PolicyRetirementVersion {
 		return 0, nil, errors.WithStack(ErrUnsupported)
 	}
 	bodyLen := binary.BigEndian.Uint32(data[len(policyMagic)+4:])
@@ -733,6 +734,9 @@ func PolicyDigest(policy PolicyRecord) (Digest, error) {
 	body, err := canonicalPolicyBody(policy)
 	if err != nil {
 		return Digest{}, err
+	}
+	if policy.Version == PolicyRetirementVersion {
+		body = append([]byte("EKV-policy-retirement-v2\x00"), body...)
 	}
 	return sha256.Sum256(body), nil
 }

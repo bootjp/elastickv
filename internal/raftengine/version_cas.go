@@ -13,7 +13,9 @@ const VersionCASFrame = "\x06CAS\x02"
 
 const versionCASFramePrefix = "\x06CAS"
 
-const MigrationVersionIdentityFrame = "\x06MVI\x01"
+const MigrationVersionIdentityFrame = "\x06MVI\x02"
+
+const LegacyMigrationVersionIdentityFrame = "\x06MVI\x01"
 
 func IsVersionCASRaftPayload(payload []byte) bool {
 	return bytes.HasPrefix(payload, []byte(versionCASFramePrefix))
@@ -21,7 +23,7 @@ func IsVersionCASRaftPayload(payload []byte) bool {
 
 // RequiresVersionCASProof covers both the activation and subsequent CAS.
 func RequiresVersionCASProof(payload []byte) bool {
-	return IsVersionCASRaftPayload(payload) || bytes.HasPrefix(payload, []byte(MigrationVersionIdentityFrame))
+	return IsVersionCASRaftPayload(payload) || bytes.HasPrefix(payload, []byte("\x06MVI"))
 }
 
 type versionCASProofKey struct{}

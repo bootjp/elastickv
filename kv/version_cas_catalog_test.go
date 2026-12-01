@@ -32,6 +32,11 @@ func newCASCatalogFSM(t *testing.T, st store.MVCCStore, watcher *distribution.En
 
 func applyCASCatalogCommit(t *testing.T, f *kvFSM, policy raftbootstrap.PolicyRecord, index, startTS, commitTS uint64, muts []*store.KVPairMutation) {
 	t.Helper()
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	current, err := readAppliedBootstrapPolicy(t.Context(), metadata, policy.Identity, index)
+	require.NoError(t, err)
+	policy = current
 	key := distribution.CatalogVersionKey()
 	req := newOnePhaseTxnRequest(startTS, commitTS, 0, key, len(muts), nil, 0, nil)
 	for _, mut := range muts {

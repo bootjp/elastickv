@@ -20,6 +20,7 @@ func cleanupExportOptions(opts CleanupVersionsOptions) ExportVersionsOptions {
 		MaxScannedBytes:      opts.MaxScannedBytes,
 		KeyFamily:            opts.KeyFamily,
 		AcceptVersion:        opts.AcceptVersion,
+		includeRetired:       true,
 	}
 }
 

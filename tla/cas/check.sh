@@ -34,6 +34,8 @@ expect_counterexample() {
 }
 
 run_tlc SingleKeyCAS
+run_tlc SingleKeyCAS_retirement
 expect_counterexample SingleKeyCAS_watcher_gap EqualAppliedIndexAgrees
 expect_counterexample SingleKeyCAS_cleanup_gap SingleConsumption
 expect_counterexample SingleKeyCAS_retention_gap VisibleHeadAgrees
+expect_counterexample SingleKeyCAS_retirement_reachable RetirementCompletionUnreachable

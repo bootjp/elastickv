@@ -1,7 +1,7 @@
 ---------------------------- MODULE SingleKeyCAS ----------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS UseWatcher, UnprotectedCleanup
+CONSTANTS UseWatcher, UnprotectedCleanup, LogicalRetirement
 
 Nodes == {1, 2}
 
@@ -60,7 +60,7 @@ vars == <<workload, committed, replicas, leader>>
 Image(authority) ==
     [route |-> IF authority THEN Catalog(1, TRUE, FALSE) ELSE Catalog(0, FALSE, FALSE),
      protection |-> FALSE, armed |-> FALSE, covered |-> FALSE,
-     rows |-> <<Row(1, 0)>>, issued |-> 1, consumed |-> <<>>, verdicts |-> <<>>]
+     rows |-> <<Row(1, 0)>>, retiredFloor |-> 0, issued |-> 1, consumed |-> <<>>, verdicts |-> <<>>]
 
 InitialReplicas ==
     /\ committed = 0
@@ -70,7 +70,8 @@ InitialReplicas ==
 
 Init == workload \in Workloads /\ InitialReplicas
 
-HeadVersion(s) == IF s.rows = <<>> THEN 0 ELSE s.rows[1].version
+VisibleRows(s) == SelectSeq(s.rows, LAMBDA row: row.version > s.retiredFloor)
+HeadVersion(s) == LET rows == VisibleRows(s) IN IF rows = <<>> THEN 0 ELSE rows[1].version
 Record(s, verdict) == [s EXCEPT !.verdicts = Append(@, verdict)]
 Write(s, row) == [s EXCEPT !.rows = <<row>> \o @, !.issued = row.version]
 
@@ -101,7 +102,9 @@ ApplyEntry(s, watcher, e) ==
       [] e.kind = "cas" -> ApplyCAS(s, watcher, e)
       [] e.kind = "cleanup" ->
          IF s.protection /\ ~UnprotectedCleanup /\ ~s.covered THEN Record(s, "cleanupBlocked")
-         ELSE Record([s EXCEPT !.rows = CleanRows(@, e)], "cleaned")
+         ELSE Record([s EXCEPT !.rows = CleanRows(@, e),
+                     !.retiredFloor = IF LogicalRetirement /\ s.protection /\ e.ceiling > @
+                                     THEN e.ceiling ELSE @], "cleaned")
 
 CanApply(s, e) ==
     IF e.kind = "cas"
@@ -159,18 +162,28 @@ CompactCovered(n) ==
     /\ UNCHANGED <<workload, committed, leader>>
 
 RetentionInit ==
-    /\ workload = Workload(TRUE, <<Activate, Put(2, 7), Certify, Cleanup(0, 2, 1)>>,
-                           <<"control", "written", "control", "cleaned">>)
+    /\ workload = Workload(TRUE, <<Activate, CAS(1, 1, 2, 7), Certify, Cleanup(0, 2, 1),
+                                   Put(3, 9), Cleanup(0, 2, 1)>>,
+                           <<"control", "applied", "control", "cleaned", "written", "cleaned">>)
     /\ InitialReplicas
 
 RetentionSpec == RetentionInit /\ [][Next \/ (\E n \in Nodes: CompactCovered(n))]_vars
 
-VisibleHead(s) == IF s.rows = <<>> THEN <<>> ELSE <<s.rows[1]>>
+VisibleHead(s) == LET rows == VisibleRows(s) IN IF rows = <<>> THEN <<>> ELSE <<rows[1]>>
 
 VisibleHeadAgrees ==
     \A a, b \in Nodes:
         replicas[a].index = replicas[b].index =>
             VisibleHead(replicas[a].image) = VisibleHead(replicas[b].image)
+
+\* An expected counterexample to this invariant proves a completed execution
+\* exists: successful CAS, retirement, reclamation, and a newer surviving row.
+RetirementCompletionUnreachable ==
+    ~(\A n \in Nodes:
+        /\ replicas[n].index = Len(workload.entries)
+        /\ replicas[n].image.retiredFloor = 2
+        /\ replicas[n].image.consumed = <<1>>
+        /\ replicas[n].image.rows = <<Row(3, 9)>>)
 
 ProgressBounds ==
     /\ committed \in 0..Len(workload.entries)

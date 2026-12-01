@@ -120,6 +120,8 @@ type ExportVersionsOptions struct {
 	KeyFamily       uint32
 	AcceptKey       func([]byte) bool
 	AcceptVersion   func(key []byte, value []byte) bool
+	includeRetired  bool
+	retirement      *versionRetirementState
 }
 
 // ExportVersionsResult is one resumable chunk of raw MVCC versions.
@@ -220,6 +222,7 @@ type CleanupVersionsOptions struct {
 
 // CleanupVersionsResult reports one bounded physical-delete chunk.
 type CleanupVersionsResult struct {
+	RetirementID string
 	NextCursor   []byte
 	Done         bool
 	DeletedRows  uint64
