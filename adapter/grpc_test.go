@@ -64,6 +64,19 @@ func isIndeterminateGRPCMutation(err error) bool {
 	return false
 }
 
+func isCertifiedGRPCNonAdmission(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.Unavailable {
+		return false
+	}
+	details := st.Details()
+	if len(details) != 1 {
+		return false
+	}
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	return ok && info.Domain == publicGRPCFailureDomain && info.Reason == publicGRPCNotAdmittedReason
+}
+
 func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) error {
 	deadline := time.Now().Add(leaderChurnRetryTimeout)
 	for {
@@ -148,6 +161,35 @@ func TestPutSequenceValueResolvesIndeterminateOutcome(t *testing.T) {
 			require.Equal(t, tc.wantPuts, puts)
 			require.Equal(t, tc.wantReads, reads)
 		})
+	}
+}
+
+func TestPutSequenceValueRetriesCertifiedNonAdmission(t *testing.T) {
+	t.Parallel()
+	puts, reads := 0, 0
+	c := sequenceRawKVClient{
+		put: func() error {
+			puts++
+			if puts == 1 {
+				return publicMutationStatus(codes.Unavailable, "Route unavailable", publicGRPCNotAdmittedReason)
+			}
+			return nil
+		},
+		get: func() []byte { reads++; return nil },
+	}
+	require.NoError(t, putSequenceValue(t.Context(), c, []byte("key"), []byte("new")))
+	require.Equal(t, 2, puts)
+	require.Zero(t, reads, "a certified non-admission is not an ambiguous write")
+}
+
+func TestLeadershipRetryDoesNotTreatGenericStatusAsProof(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{
+		status.Error(codes.Unavailable, "Route unavailable"),
+		publicMutationStatus(codes.Unknown, "Operation outcome unknown: not leader", publicGRPCUnknownReason),
+		publicMutationStatus(codes.Aborted, "Operation aborted", publicGRPCAbortedReason),
+	} {
+		require.False(t, isTransientNotLeaderErr(err))
 	}
 }
 

@@ -716,6 +716,12 @@ func isTransientNotLeaderErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if isIndeterminateGRPCMutation(err) {
+		return false
+	}
+	if isCertifiedGRPCNonAdmission(err) {
+		return true
+	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "not leader") || strings.Contains(s, "leader not found")
 }

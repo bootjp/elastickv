@@ -73,6 +73,7 @@ func (b *overlayBuilder) generate() error {
 		},
 		"kv/hlc.go": {
 			"Next":            "benchmeter.Count(\"hlc_next_calls\", 1)",
+			"NextFenced":      "benchmeter.Count(\"hlc_fenced_next_calls\", 1)",
 			"NextBatchFenced": "benchmeter.Count(\"hlc_fenced_batch_calls\", 1)",
 		},
 		"kv/transaction.go": {
@@ -372,7 +373,14 @@ func benchmarkRecordApply(reqs []*pb.Request) {
  ns := benchmarkNamespace(reqs)
  meter.Count(ns+"data_apply_entries", 1)
  meter.Count(ns+"data_apply_requests", uint64(len(reqs)))
- for _, req := range reqs { meter.Count(ns+"data_apply_mutations", uint64(len(req.GetMutations()))) }
+ for _, req := range reqs {
+  meter.Count(ns+"data_apply_mutations", uint64(len(req.GetMutations())))
+  for _, mutation := range req.GetMutations() {
+   if bytes.HasPrefix(mutation.GetKey(), []byte("bench1535/")) {
+    meter.Count("benchmark/data_apply_user_mutations", 1)
+   } else { meter.Count(ns+"data_apply_aux_mutations", 1) }
+  }
+ }
 }
 func benchmarkRecordProposalResult(result *raftengine.ProposalResult, reqs []*pb.Request) {
  if result == nil { return }
