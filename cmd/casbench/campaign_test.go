@@ -112,10 +112,47 @@ func TestDecisionNeedsCalibratedProtocolAndEveryPair(t *testing.T) {
 
 func TestPrimaryCalibrationChargesFailedUpdates(t *testing.T) {
 	t.Parallel()
-	s := trialSummary{Spec: trialSpec{Cell: cellPrimary}, Scheduled: 100, Success: 98}
+	s := trialSummary{Spec: trialSpec{Cell: cellPrimary}, Scheduled: 100, Success: 98, OnTimeSuccess: 98, OnTimeDefinitive: 100}
 	require.False(t, s.calibrationPass())
 	s.Spec.Cell = cellHot
 	require.True(t, s.calibrationPass(), "contention calibration uses definitive completed outcomes")
+}
+
+func TestCalibrationUnknownBudgetDoesNotRelaxDecisionGate(t *testing.T) {
+	t.Parallel()
+	s := trialSummary{Spec: trialSpec{Cell: cellPrimary}, Scheduled: 1000, Success: 999, OnTimeSuccess: 999, Unknown: 1, Missed: 1}
+	require.True(t, s.calibrationPass(), "calibration uses the specified 99 percent on-time success criterion")
+	require.False(t, s.onTime(), "decision windows still reject even one unknown write")
+	s.OnTimeSuccess = 990
+	require.True(t, s.calibrationPass())
+	s.OnTimeSuccess = 989
+	require.False(t, s.calibrationPass())
+}
+
+func TestContentionCalibrationCountsOnlyDefinitiveOnTimeOutcomes(t *testing.T) {
+	t.Parallel()
+	records := make([]eventRecord, 1000)
+	for i := range records {
+		records[i] = eventRecord{Outcome: outcomeSuccess, EndNS: int64(time.Millisecond)}
+	}
+	records[0] = eventRecord{Outcome: outcomeUnknown, EndNS: int64(2 * time.Second)}
+	records[1] = eventRecord{Outcome: outcomeExpired, EndNS: int64(2 * time.Second)}
+	records[2] = eventRecord{Outcome: outcomeUnsent}
+	records[3].Outcome = outcomeRefreshError
+	records[4].Outcome = outcomeExhausted
+	records[5].Outcome = "unrecognized"
+	s := summarize(trialSpec{Cell: cellHot, Duration: time.Second}, records, time.Second)
+	require.Equal(t, 994, s.OnTimeSuccess)
+	require.Equal(t, 996, s.OnTimeDefinitive)
+	require.True(t, s.calibrationPass())
+	require.False(t, s.onTime())
+	for i := 6; i < 14; i++ {
+		records[i].Outcome = outcomeUnknown
+	}
+	s = summarize(s.Spec, records, time.Second)
+	require.Equal(t, 988, s.OnTimeDefinitive)
+	require.False(t, s.calibrationPass())
+	require.False(t, (trialSummary{}).calibrationPass())
 }
 
 func TestFrozenPairPlanAlternatesWithoutChangingArrivalSeeds(t *testing.T) {

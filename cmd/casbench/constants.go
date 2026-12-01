@@ -11,6 +11,8 @@ const (
 	outcomeUnknown         = "unknown"
 	outcomeUnsent          = "unsent"
 	outcomeRejected        = "rejected"
+	outcomeExhausted       = "exhausted"
+	outcomeRefreshError    = "refresh_error"
 	percentageDenominator  = 100
 	p99Percentile          = 99
 	p95Percentile          = 95

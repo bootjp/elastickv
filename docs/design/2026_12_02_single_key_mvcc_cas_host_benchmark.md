@@ -60,7 +60,11 @@ timestamp and voucher. Its read pin remains held until submission completes.
 
 Control calibration includes the same warmup, doubles from 16/s, then bisects within 5%; decision windows
 use the frozen 80% rate. Primary calibration requires 99% on-time successes;
-contention calibration uses definitive on-time outcomes. Failed calibration
+contention calibration uses definitive on-time outcomes. These 99% criteria
+are separate from the decision's zero-unknown gate:
+an indeterminate calibration attempt is not an on-time success or definitive
+outcome, but does not invalidate a trial whose other 99% meet the criterion.
+Unrecognized outcomes never count as definitive. Calibration
 windows remain diagnostic, including unknown outcomes. Each calibration trial
 uses a new namespace after receiver work drains. The measured pairs use a new
 namespace, so indeterminate calibration writes cannot become decision tokens.

@@ -56,26 +56,27 @@ type trialSpec struct {
 }
 
 type trialSummary struct {
-	Spec          trialSpec      `json:"spec"`
-	Scheduled     int            `json:"scheduled"`
-	Outcomes      map[string]int `json:"outcomes"`
-	Unknown       int            `json:"unknown"`
-	Missed        int            `json:"deadline_misses"`
-	Unsent        int            `json:"unsent"`
-	Success       int            `json:"success"`
-	OnTimeSuccess int            `json:"on_time_success"`
-	Timeouts      int            `json:"write_timeouts"`
-	Attempts      int            `json:"attempts"`
-	Reads         int            `json:"refresh_reads"`
-	SuccessP99NS  int64          `json:"success_p99_ns"`
-	SuccessP50NS  int64          `json:"success_p50_ns"`
-	SuccessP95NS  int64          `json:"success_p95_ns"`
-	AllP99NS      int64          `json:"all_outcome_p99_ns"`
-	AllP50NS      int64          `json:"all_outcome_p50_ns"`
-	AllP95NS      int64          `json:"all_outcome_p95_ns"`
-	SuccessRate   float64        `json:"success_per_s"`
-	ElapsedNS     int64          `json:"elapsed_ns"`
-	ClientCalls   map[string]int `json:"client_calls"`
+	Spec             trialSpec      `json:"spec"`
+	Scheduled        int            `json:"scheduled"`
+	Outcomes         map[string]int `json:"outcomes"`
+	Unknown          int            `json:"unknown"`
+	Missed           int            `json:"deadline_misses"`
+	Unsent           int            `json:"unsent"`
+	Success          int            `json:"success"`
+	OnTimeSuccess    int            `json:"on_time_success"`
+	OnTimeDefinitive int            `json:"on_time_definitive"`
+	Timeouts         int            `json:"write_timeouts"`
+	Attempts         int            `json:"attempts"`
+	Reads            int            `json:"refresh_reads"`
+	SuccessP99NS     int64          `json:"success_p99_ns"`
+	SuccessP50NS     int64          `json:"success_p50_ns"`
+	SuccessP95NS     int64          `json:"success_p95_ns"`
+	AllP99NS         int64          `json:"all_outcome_p99_ns"`
+	AllP50NS         int64          `json:"all_outcome_p50_ns"`
+	AllP95NS         int64          `json:"all_outcome_p95_ns"`
+	SuccessRate      float64        `json:"success_per_s"`
+	ElapsedNS        int64          `json:"elapsed_ns"`
+	ClientCalls      map[string]int `json:"client_calls"`
 }
 
 type trialCall func(context.Context, arrival, int, time.Time) eventRecord
@@ -181,6 +182,7 @@ func summarize(spec trialSpec, records []eventRecord, elapsed time.Duration) tri
 		s.Outcomes[record.Outcome]++
 		s.Attempts += len(record.Attempts)
 		s.Reads += record.Reads
+		s.OnTimeDefinitive += definitiveOnTimeOutcomeCount(record.Outcome, latency)
 		if record.Outcome == outcomeSuccess {
 			success = append(success, latency)
 			s.Success++
@@ -232,13 +234,25 @@ func (s trialSummary) onTime() bool {
 }
 
 func (s trialSummary) calibrationPass() bool {
-	if !s.onTime() {
+	if s.Scheduled <= 0 {
 		return false
 	}
 	if s.Spec.Cell == cellHot {
-		return true
+		return float64(s.OnTimeDefinitive)/float64(s.Scheduled) >= 1-maximumMissFraction
 	}
 	return float64(s.OnTimeSuccess)/float64(s.Scheduled) >= 1-maximumMissFraction
+}
+
+func definitiveOnTimeOutcomeCount(outcome string, latency int64) int {
+	if latency > int64(operationDeadline) {
+		return 0
+	}
+	switch outcome {
+	case outcomeSuccess, outcomeExhausted, outcomeRefreshError:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func validateTrial(spec trialSpec) error {

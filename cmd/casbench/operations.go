@@ -123,11 +123,11 @@ func (s *loadState) runOperation(ctx context.Context, arm string, item arrival, 
 			return
 		}
 		if attempt == maxAttempts-1 {
-			record.Outcome = "exhausted"
+			record.Outcome = outcomeExhausted
 			return
 		}
 		if step.Result == outcomeMismatch && !s.refresh(ctx, worker, item.Key, record) {
-			record.Outcome = "refresh_error"
+			record.Outcome = outcomeRefreshError
 			return
 		}
 		if !waitUntil(ctx, time.Now().Add(retryDelay(item.Seed, item.ID, attempt))) {
