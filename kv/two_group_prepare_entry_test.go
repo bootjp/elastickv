@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -28,6 +29,29 @@ func applyTwoGroupTestEntry(t *testing.T, f *kvFSM, index, term uint64, data []b
 	t.Helper()
 	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(index, term, 0, data))
 	return f.Apply(data)
+}
+
+func TestTwoGroupNativePrepareAfterPhaseDRelease(t *testing.T) {
+	for _, floor := range []uint64{15, 50} {
+		t.Run(fmt.Sprint(floor), func(t *testing.T) {
+			f, _ := twoGroupEntryFSM(t, 1)
+			require.NoError(t, f.applyPrepareEvidenceFence(floor))
+			require.NoError(t, f.applyPrepareCreationSeal())
+			require.NoError(t, f.applyPrepareCreationRelease(floor))
+			manifest := twoGroupPrepareFixture()
+			entry, err := marshalTwoGroupPrepareEntry(1, manifest, TwoGroupAdmissionObservation{})
+			require.NoError(t, err)
+			result := applyTwoGroupTestEntry(t, f, 2, 1, entry)
+			if floor == 50 {
+				applyErr, ok := result.(error)
+				require.True(t, ok)
+				require.ErrorIs(t, applyErr, ErrPrepareAdmissionFenced)
+			} else {
+				require.Nil(t, result)
+			}
+			require.Zero(t, manifest.Participants[0].Prepare.TimestampAdmissionFloor)
+		})
+	}
 }
 
 func TestTwoGroupNativePrepareRequiresAppliedHome(t *testing.T) {

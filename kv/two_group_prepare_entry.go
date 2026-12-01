@@ -10,7 +10,7 @@ import (
 )
 
 // Wire type 6 is invalid protobuf, so this cannot alias a bare legacy Request.
-const raftEncodeTwoGroupPrepare byte = 0x2e
+const raftEncodeTwoGroupPrepare byte = 0x3e
 const twoGroupPrepareEntryVersion = 1
 
 type twoGroupPrepareApplyContextKey struct{}
@@ -109,6 +109,8 @@ func validateTwoGroupEntryEvidence(entry *pb.TwoGroupPrepareEntry, group uint64)
 
 func (f *kvFSM) applyDecodedTwoGroupPrepare(ctx context.Context, entry *pb.TwoGroupPrepareEntry, request *pb.Request) any {
 	manifest := entry.GetManifest()
+	request = proto.CloneOf(request)
+	request.TimestampAdmissionFloor = f.prepareEvidenceReleaseFloor.Load()
 	f.beginDeferredApplyNotices()
 	var commitTS uint64
 	apply := func(entryCtx context.Context) error {

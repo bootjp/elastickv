@@ -99,10 +99,18 @@
         (is (= port (get-in test [:db :opts port-key])))
         (is (= "n1=n1:50051,n2=n2:50051,n3=n3:50051"
                (get-in test [:db :opts :bootstrap-members])))
+        (is (= (when (= :grpc-raw adapter) "1")
+               (get-in test [:db :opts :server-env "ELASTICKV_RAW_TRACE"])))
         (is (= (zipmap nodes (repeat port)) (get-in test [:client :delegate :node->port])))
         (is (nil? (:final-generator test)))
         (when (= :sqs-htfifo adapter)
           (is (string? (:sqs-observation-clock-id test))))))))
+
+(deftest grpc-raw-trace-preserves-existing-server-environment
+  (let [test (hosted/hosted-fault-test (assoc opts :adapter :grpc-raw :s3-offload true))]
+    (is (= {"ELASTICKV_S3_BLOB_OFFLOAD" "true"
+            "ELASTICKV_RAW_TRACE" "1"}
+           (get-in test [:db :opts :server-env])))))
 
 (defn adapter-history [adapter]
   (mapv (fn [op]

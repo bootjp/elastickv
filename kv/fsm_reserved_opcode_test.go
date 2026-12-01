@@ -14,20 +14,21 @@ func TestKVFSMReservedOpcodesAreDistinct(t *testing.T) {
 	t.Parallel()
 
 	opcodes := map[string]byte{
-		"single":             raftEncodeSingle,
-		"batch":              raftEncodeBatch,
-		"hlc lease":          raftEncodeHLCLease,
-		"migration import":   raftEncodeMigrationImport,
-		"migration promote":  raftEncodeMigrationPromote,
-		"migration retire":   raftEncodeMigrationRetire,
-		"migration cleanup":  raftEncodeMigrationCleanup,
-		"backup":             raftEncodeBackup,
-		"read watermark":     raftEncodeWatermarkAdvance,
-		"target readiness":   raftEncodeTargetReadiness,
-		"replicated backup":  raftEncodeReplicatedBackup,
-		"commit-ts fence":    raftEncodeCommitTSFenceActivation,
-		"two-group prepare":  raftEncodeTwoGroupPrepare,
-		"two-group terminal": raftEncodeTwoGroupTerminal,
+		"single":                raftEncodeSingle,
+		"batch":                 raftEncodeBatch,
+		"hlc lease":             raftEncodeHLCLease,
+		"migration import":      raftEncodeMigrationImport,
+		"migration promote":     raftEncodeMigrationPromote,
+		"migration retire":      raftEncodeMigrationRetire,
+		"migration cleanup":     raftEncodeMigrationCleanup,
+		"backup":                raftEncodeBackup,
+		"read watermark":        raftEncodeWatermarkAdvance,
+		"target readiness":      raftEncodeTargetReadiness,
+		"replicated backup":     raftEncodeReplicatedBackup,
+		"commit-ts fence":       raftEncodeCommitTSFenceActivation,
+		"two-group prepare":     raftEncodeTwoGroupPrepare,
+		"two-group terminal":    raftEncodeTwoGroupTerminal,
+		"ttl-inline capability": raftEncodeTTLInlineCapability,
 	}
 	owner := make(map[byte]string, len(opcodes))
 	for name, op := range opcodes {

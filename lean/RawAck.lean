@@ -57,4 +57,40 @@ theorem unfenced_read_cannot_confirm (s next : Register) (index stamp value fenc
 -- counterexample has a nonzero receipt but retains the previous value.
 example : 11 ≠ 0 ∧ latestRead ⟨10, 10, 10⟩ 11 = some 10 := by decide
 
+/-! Proposal IDs are process-local. A committed entry from another leader can
+carry the same ID as a pending local proposal, so a receipt also needs to bind
+the submitted bytes. The Go implementation retains their SHA-256 digest;
+this model treats the digest as an injective payload identity. That assumption
+does not establish that the key-69 Jepsen failure used this path. -/
+structure Proposal where
+  id : Nat
+  payload : Nat
+  deriving Repr
+
+def receipt (pending committed : Proposal) (index : Nat) : Option Nat :=
+  if pending.id = committed.id && pending.payload = committed.payload then
+    some index
+  else
+    none
+
+theorem foreign_payload_cannot_ack (pending committed : Proposal) (index : Nat)
+    (different : pending.payload ≠ committed.payload) :
+    receipt pending committed index = none := by
+  simp [receipt, different]
+
+theorem receipt_binds_payload (pending committed : Proposal) (index : Nat)
+    (ack : receipt pending committed index = some index) :
+    pending.payload = committed.payload := by
+  unfold receipt at ack
+  split at ack
+  · rename_i matched
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at matched
+    exact matched.2
+  · simp at ack
+
+-- ID-only matching would acknowledge a different payload at index 584.
+example : (if (⟨7, 4⟩ : Proposal).id = (⟨7, 3⟩ : Proposal).id then
+    some 584 else none) = some 584 ∧
+    receipt ⟨7, 4⟩ ⟨7, 3⟩ 584 = none := by decide
+
 end RawAck
