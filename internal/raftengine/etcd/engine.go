@@ -3,6 +3,7 @@ package etcd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 	"github.com/bootjp/elastickv/internal/monoclock"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/rawtrace"
 	"github.com/cockroachdb/errors"
 	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	etcdraft "go.etcd.io/raft/v3"
@@ -3378,13 +3380,26 @@ func isVolatilePayload(fsm StateMachine, payload []byte) bool {
 }
 
 func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) {
-	id, _, ok := decodeProposalEnvelope(data)
+	id, payload, ok := decodeProposalEnvelope(data)
 	if !ok {
 		return
 	}
-	req, ok := e.popPendingProposal(id)
+	req, ok, mismatched := e.popPendingProposalMatching(id, sha256.Sum256(payload))
+	if mismatched {
+		slog.Warn("raft proposal receipt payload mismatch",
+			slog.Uint64("group_id", e.groupID),
+			slog.Uint64("proposal_id", id), slog.Uint64("entry_index", commitIndex))
+	}
 	if !ok {
 		return
+	}
+	if rawtrace.Enabled() {
+		slog.Warn("raft proposal receipt trace",
+			slog.Uint64("group_id", e.groupID),
+			slog.Uint64("proposal_id", id),
+			slog.Uint64("entry_index", commitIndex),
+			slog.Bool("apply_response_nil", response == nil),
+		)
 	}
 	req.done <- proposalResult{
 		result: &raftengine.ProposalResult{
@@ -3392,6 +3407,25 @@ func (e *Engine) resolveProposal(commitIndex uint64, data []byte, response any) 
 			Response:    response,
 		},
 	}
+}
+
+// A proposal ID is local to an engine process. An entry from another leader
+// can carry the same ID, so the applied payload must also match before the
+// waiting caller receives a success receipt.
+func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposalRequest, bool, bool) {
+	e.pending.Lock()
+	defer e.pending.Unlock()
+	req, ok := e.pendingProposals[id]
+	if !ok {
+		return proposalRequest{}, false, false
+	}
+	// Zero is reserved for legacy in-package fixtures. Production proposals
+	// always receive a digest in ownedNativeProposal.
+	if req.payloadDigest != ([32]byte{}) && req.payloadDigest != digest {
+		return proposalRequest{}, false, true
+	}
+	delete(e.pendingProposals, id)
+	return req, true, false
 }
 
 // applyConfigChange runs the four-step apply-loop sequence from

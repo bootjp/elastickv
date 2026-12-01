@@ -6484,11 +6484,14 @@ func (s *ShardStore) GroupCommittedTimestampFloor(ctx context.Context, groupID u
 	}
 	readCtx, cancel := context.WithTimeout(nonNilTSOContext(ctx), proxyForwardTimeout)
 	defer cancel()
-	if _, err := linearizableReadEngineCtx(readCtx, engine); err != nil {
+	readIndex, err := linearizableReadEngineCtx(readCtx, engine)
+	if err != nil {
 		return 0, errors.Wrapf(ErrTSOCommitFloorUnavailable,
 			"fence data group %d leader: %v", groupID, err)
 	}
-	return group.Store.LastCommitTS(), nil
+	ts := group.Store.LastCommitTS()
+	traceRawReadFloor(ctx, groupID, readIndex, ts)
+	return ts, nil
 }
 
 func (s *ShardStore) parallelCommittedTimestampFloor(ctx context.Context, ids []uint64) (uint64, error) {

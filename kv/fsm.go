@@ -454,7 +454,7 @@ func (f *kvFSM) Apply(data []byte) any {
 	return f.applyRaftDataRequests(ctx, data)
 }
 
-func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
+func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) (response any) {
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
@@ -465,6 +465,7 @@ func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
 	if f.migrationCaptureShadow != nil && migrationCaptureShadowEligible(reqs) {
 		return f.applyMigrationCaptureShadow(ctx, data, reqs)
 	}
+	defer func() { f.traceRawApply(reqs, response) }()
 	return f.applyDecodedRequests(ctx, reqs)
 }
 

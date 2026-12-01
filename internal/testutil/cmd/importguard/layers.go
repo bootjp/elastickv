@@ -76,6 +76,7 @@ var layerRules = []layerRule{
 	{Dir: "internal/pathsafety", Deny: []string{anyModulePackage}, Why: "utility leaf"},
 	{Dir: "internal/monoclock", Deny: []string{anyModulePackage}, Why: "utility leaf"},
 	{Dir: "internal/memwatch", Deny: []string{anyModulePackage}, Why: "utility leaf"},
+	{Dir: "internal/rawtrace", Deny: []string{anyModulePackage}, Why: "diagnostic fingerprinting is a standard-library-only leaf shared across layers"},
 	{Dir: "internal/encryption/kek", Deny: []string{anyModulePackage}, Why: "KEK providers are leaves"},
 	{Dir: "internal/encryption/fsmwire", Deny: []string{anyModulePackage}, Why: "wire codec leaf"},
 	{Dir: "internal/raftbootstrap", Deny: []string{anyModulePackage}, Why: "bootstrap protocol types are shared leaves"},
@@ -148,7 +149,7 @@ var importAllowlists = []layerRule{
 		Dir: "internal/raftengine/etcd",
 		Only: []string{
 			"internal", "internal/encryption", "internal/monoclock", "internal/pathsafety", "internal/peersession",
-			"internal/raftbootstrap", "internal/raftengine", "proto",
+			"internal/raftbootstrap", "internal/raftengine", "internal/rawtrace", "proto",
 		},
 		Why: "the etcd backend replicates opaque entries over authenticated peer sessions",
 	},
@@ -156,7 +157,7 @@ var importAllowlists = []layerRule{
 		Dir: "kv",
 		Only: []string{
 			"distribution", "internal", "internal/encryption", "internal/fskeys", "internal/monoclock",
-			"internal/raftbootstrap", "internal/raftengine", "internal/s3keys", "keyviz", "proto", "store",
+			"internal/raftbootstrap", "internal/raftengine", "internal/rawtrace", "internal/s3keys", "keyviz", "proto", "store",
 		},
 		Why: "the coordinator drives storage, routing and replication, and nothing above them",
 	},
@@ -168,7 +169,7 @@ var importAllowlists = []layerRule{
 		Only: []string{
 			"distribution", "internal", "internal/admin", "internal/backup", "internal/encryption", "internal/fskeys",
 			"internal/peersession", "internal/raftadmin", "internal/raftbootstrap", "internal/raftengine",
-			"internal/s3keys", "keyviz", "kv", "monitoring", "proto", "store",
+			"internal/rawtrace", "internal/s3keys", "keyviz", "kv", "monitoring", "proto", "store",
 		},
 		Why: "protocol adapters sit on the coordinator and never reach into wiring",
 	},
