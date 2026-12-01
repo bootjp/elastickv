@@ -71,6 +71,9 @@
   (let [mops (:value op)
         arity? (and (sequential? replies) (= (count mops) (count replies)))
         e (when (sequential? replies) (first-exception replies))
+        failed-read-only? (and arity? e
+                               (every? #(= :r (first %)) mops)
+                               (every? redis-exception? replies))
         invalid (when arity?
                   (keep-indexed (fn [i reply]
                                   (when (and (not (redis-exception? reply))
@@ -81,20 +84,26 @@
             result (complete-mops-or-error conn op
                      (mapv (fn [[f k v] reply] [f k (if (= :r f) reply v)]) mops replies))]
         (cond-> result (seq lengths) (assoc :exec-lengths lengths)))
-      (cond-> (assoc (if e (exec-array-error-op op e) (assoc op :type :info :error :invalid-exec-reply))
-                     :exec-observations
-                     (vec (when (sequential? replies)
-                            (keep-indexed (fn [i reply]
-                                            (when-not (redis-exception? reply)
-                                              {:index i :operation (get mops i) :reply (archive-reply reply)}))
-                                          replies))))
-        e (assoc :exec-errors (vec (keep-indexed (fn [i reply]
-                                                   (when (redis-exception? reply)
-                                                     {:index i :operation (get mops i) :error (redis-error-label reply)}))
-                                                 replies)))
-        (not arity?) (assoc :exec-arity {:expected (count mops)
-                                         :actual (when (sequential? replies) (count replies))})
-        (seq invalid) (assoc :invalid-exec-slots (vec invalid))))))
+      (let [result (if e (exec-array-error-op op e)
+                       (assoc op :type :info :error :invalid-exec-reply))
+            ;; All failed reads carry no observation and cannot mutate state.
+            ;; A partially observed read or any write remains indeterminate.
+            result (if failed-read-only?
+                     (assoc result :type :fail)
+                     (assoc result :exec-observations
+                            (vec (when (sequential? replies)
+                                   (keep-indexed (fn [i reply]
+                                                   (when-not (redis-exception? reply)
+                                                     {:index i :operation (get mops i) :reply (archive-reply reply)}))
+                                                 replies)))))]
+        (cond-> result
+          e (assoc :exec-errors (vec (keep-indexed (fn [i reply]
+                                                     (when (redis-exception? reply)
+                                                       {:index i :operation (get mops i) :error (redis-error-label reply)}))
+                                                   replies)))
+          (not arity?) (assoc :exec-arity {:expected (count mops)
+                                           :actual (when (sequential? replies) (count replies))})
+          (seq invalid) (assoc :invalid-exec-slots (vec invalid)))))))
 
 (defn- apply-multi-op! [conn op]
   (let [exec-results (rc/with-txn conn
