@@ -1,18 +1,49 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestCASVerdictCountersRequireExactRejectionGuards(t *testing.T) {
+	t.Parallel()
+	const source = `package kv
+func compareAndStageCAS() error {
+ if commitTS <= watermark { return errors.WithStack(store.NewWriteConflictError(mut.Key)) }
+ if head.TS > startTS { return errors.WithStack(store.NewWriteConflictError(mut.Key)) }
+ return nil
+}`
+	file, err := parser.ParseFile(token.NewFileSet(), "cas.go", source, 0)
+	require.NoError(t, err)
+	require.NoError(t, patchCASVerdictCounters(file))
+	var body bytes.Buffer
+	require.NoError(t, format.Node(&body, token.NewFileSet(), file))
+	require.Contains(t, body.String(), "cas_timestamp_fence_rejections")
+	require.Contains(t, body.String(), "cas_start_ts_occ_rejections")
+	for _, changed := range []string{
+		strings.ReplaceAll(source, "commitTS <= watermark", "commitTS < watermark"),
+		strings.ReplaceAll(source, "head.TS > startTS", "head.TS >= startTS"),
+		strings.ReplaceAll(source, "store.NewWriteConflictError(mut.Key)", "store.ErrWriteConflict"),
+	} {
+		file, err := parser.ParseFile(token.NewFileSet(), "cas.go", changed, 0)
+		require.NoError(t, err)
+		require.Error(t, patchCASVerdictCounters(file), "changed rejection semantics cannot silently relabel counters")
+	}
+}
 
 func TestOverlayIsExplicitAndFailsOnAnchorDrift(t *testing.T) {
 	t.Parallel()

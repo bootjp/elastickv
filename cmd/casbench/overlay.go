@@ -94,7 +94,15 @@ func (b *overlayBuilder) generate() error {
 			"arm": "if benchmeter.Preparing() { return }",
 		},
 	} {
-		if err := b.patch(path, func(_ *token.FileSet, file *ast.File) error { return instrumentFunctions(file, functions) }); err != nil {
+		if err := b.patch(path, func(_ *token.FileSet, file *ast.File) error {
+			if err := instrumentFunctions(file, functions); err != nil {
+				return err
+			}
+			if path == "kv/fsm_cas.go" {
+				return patchCASVerdictCounters(file)
+			}
+			return nil
+		}); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -260,6 +268,120 @@ func patchBenchmarkFS(_ *token.FileSet, file *ast.File) error {
 		return fmt.Errorf("expected one benchmark filesystem anchor, found %d", count)
 	}
 	addNamedImport(file, "benchmeter", meterImport)
+	return patchStoreFenceCounter(file)
+}
+
+func namedFunction(file *ast.File, name string) (*ast.FuncDecl, error) {
+	var found *ast.FuncDecl
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Name.Name == name {
+			if found != nil {
+				return nil, fmt.Errorf("ambiguous function %s", name)
+			}
+			found = fn
+		}
+	}
+	if found == nil || found.Body == nil {
+		return nil, fmt.Errorf("missing function %s", name)
+	}
+	return found, nil
+}
+
+func expressionName(expr ast.Expr) string {
+	switch value := expr.(type) {
+	case *ast.Ident:
+		return value.Name
+	case *ast.SelectorExpr:
+		return expressionName(value.X) + "." + value.Sel.Name
+	default:
+		return ""
+	}
+}
+
+func patchCASVerdictCounters(file *ast.File) error {
+	fn, err := namedFunction(file, "compareAndStageCAS")
+	if err != nil {
+		return err
+	}
+	guards := map[string]string{"commitTS<=watermark": "cas_timestamp_fence_rejections", "head.TS>startTS": "cas_start_ts_occ_rejections"}
+	for _, statement := range fn.Body.List {
+		branch, ok := statement.(*ast.IfStmt)
+		if !ok {
+			continue
+		}
+		condition, ok := branch.Cond.(*ast.BinaryExpr)
+		if !ok {
+			continue
+		}
+		signature := expressionName(condition.X) + condition.Op.String() + expressionName(condition.Y)
+		if counter, found := guards[signature]; found {
+			if len(branch.Body.List) != 1 || !conflictReturn(branch.Body.List[0]) {
+				return fmt.Errorf("changed CAS rejection guard %s", signature)
+			}
+			added, err := statements("benchmeter.Count(" + strconv.Quote(counter) + ", 1)")
+			if err != nil {
+				return err
+			}
+			branch.Body.List = append(added, branch.Body.List...)
+			delete(guards, signature)
+		}
+	}
+	if len(guards) != 0 {
+		return fmt.Errorf("missing CAS rejection guard")
+	}
+	return nil
+}
+
+func conflictReturn(statement ast.Stmt) bool {
+	ret, ok := statement.(*ast.ReturnStmt)
+	if !ok {
+		return false
+	}
+	found := false
+	ast.Inspect(ret, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		name := expressionName(call.Fun)
+		if name == "NewWriteConflictError" || name == "store.NewWriteConflictError" {
+			found = true
+		}
+		return true
+	})
+	return found
+}
+
+func patchStoreFenceCounter(file *ast.File) error {
+	fn, err := namedFunction(file, "checkCommitTSFence")
+	if err != nil {
+		return err
+	}
+	added, err := statements("benchmeter.Count(\"store_timestamp_fence_rejections\", 1)")
+	if err != nil {
+		return err
+	}
+	count := 0
+	ast.Inspect(fn.Body, func(node ast.Node) bool {
+		block, ok := node.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+		var updated []ast.Stmt
+		for _, statement := range block.List {
+			if conflictReturn(statement) {
+				updated = append(updated, added...)
+				count++
+			}
+			updated = append(updated, statement)
+		}
+		block.List = updated
+		return true
+	})
+	if count != 1 {
+		return fmt.Errorf("expected one store timestamp-fence rejection, found %d", count)
+	}
 	return nil
 }
 
@@ -393,7 +515,7 @@ func benchmarkRecordProposalResult(result *raftengine.ProposalResult, reqs []*pb
   case errors.Is(err, ErrTxnLocked): reason = "locked"
   case errors.Is(err, ErrRouteWriteFenced): reason = "route_fenced"
   case errors.Is(err, store.ErrWriteConflict):
-   if _, keyed := store.WriteConflictKey(err); keyed { reason = "occ_conflict" } else { reason = "timestamp_fence" }
+   reason = "write_conflict"
   default: reason = "other"
   }
   meter.Count(ns+"apply_verdict/"+reason, 1)
