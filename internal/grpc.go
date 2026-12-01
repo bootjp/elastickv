@@ -10,14 +10,17 @@ const GRPCMaxMessageBytes = 64 << 20
 // GRPCServerOptions keeps Raft replication and the public/internal APIs aligned
 // on the same message-size budget.
 func GRPCServerOptions() []grpc.ServerOption {
-	opts := []grpc.ServerOption{
-		grpc.MaxRecvMsgSize(GRPCMaxMessageBytes),
-		grpc.MaxSendMsgSize(GRPCMaxMessageBytes),
-	}
+	opts := GRPCApplicationServerOptions()
 	if cfg := grpcTLS.Load(); cfg != nil {
 		opts = append(opts, grpc.Creds(cfg.server.Clone()))
 	}
 	return opts
+}
+
+// GRPCApplicationServerOptions leaves transport ownership with the runtime.
+// Replacing its credentials would discard the peer session's private AuthInfo.
+func GRPCApplicationServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{grpc.MaxRecvMsgSize(GRPCMaxMessageBytes), grpc.MaxSendMsgSize(GRPCMaxMessageBytes)}
 }
 
 // GRPCDialOptions returns the common transport and message-size options for

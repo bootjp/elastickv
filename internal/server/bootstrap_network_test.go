@@ -4,12 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"net"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftadmission"
@@ -70,7 +76,7 @@ func bootstrapNetworkTestDomain(t *testing.T, local peersession.Node, provisions
 	return &clusterbootstrap.BootstrapDomain{Admission: a, Owners: map[uint64]*peersession.Owner{bootstrapNetworkTestGroup: owner}, StartupToken: bootstrapGateTestToken}
 }
 
-func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool) *bootstrapNetworkFixture {
+func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool, listenerOptions ...func(bootstrapGatePKI, tls.Certificate, []grpc.ServerOption) []grpc.ServerOption) *bootstrapNetworkFixture {
 	t.Helper()
 	pki := newBootstrapGatePKI(t)
 	serverCert, serverKey := pki.certificate(t, 2)
@@ -109,6 +115,9 @@ func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool) *bootstrapNetworkF
 	}
 	options, err := receiver.Owners[bootstrapNetworkTestGroup].ServerOptions(&tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pki.roots})
 	require.NoError(t, err)
+	for _, configure := range listenerOptions {
+		options = configure(pki, serverCert, options)
+	}
 	gate := &clusterbootstrap.StartupPublicKVGate{Domain: receiver}
 	gate.MarkReady()
 	serverGRPC := grpc.NewServer(append(options, grpc.ChainUnaryInterceptor(clusterbootstrap.BootstrapRegistrationReceiverInterceptor(bootstrapNetworkTestGroup), gate.UnaryInterceptor), grpc.ChainStreamInterceptor(gate.StreamInterceptor))...)
@@ -126,6 +135,31 @@ func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool) *bootstrapNetworkF
 	f.cache = kv.NewGRPCConnCache(f.network.DialOptions)
 	t.Cleanup(func() { require.NoError(t, f.cache.Close()) })
 	return f
+}
+
+func TestBootstrapRuntimeListenerPreservesPeerCredentialsWithGlobalTLS(t *testing.T) {
+	// Serial: startup TLS configuration is process-global.
+	f := newBootstrapNetworkFixture(t, false, func(pki bootstrapGatePKI, cert tls.Certificate, transport []grpc.ServerOption) []grpc.ServerOption {
+		dir := t.TempDir()
+		caPath, certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pki.ca.Raw}), 0o600))
+		require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0o600))
+		require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0o600))
+		require.NoError(t, internalutil.ConfigureGRPCTLS(caPath, certPath, keyPath))
+		t.Cleanup(func() { require.NoError(t, internalutil.ConfigureGRPCTLS("", "", "")) })
+		return raftRuntimeServerOptions(transport, nodeauth.AdminGRPCInterceptors{})
+	})
+	ctx, cancel := bootstrapNetworkCallContext(t)
+	defer cancel()
+	var reply pb.RawLatestCommitTSResponse
+	handled, err := f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address, pb.RawKV_RawLatestCommitTS_FullMethodName,
+		&pb.RawLatestCommitTSRequest{GroupId: bootstrapNetworkTestGroup}, &reply)
+	require.True(t, handled)
+	require.NoError(t, err, "the shared production listener must retain owner-minted TLS AuthInfo")
+	require.EqualValues(t, 1, f.private.Load())
+	require.Zero(t, f.ordinary.Load())
 }
 
 func (f *bootstrapNetworkFixture) ready(t *testing.T) {
