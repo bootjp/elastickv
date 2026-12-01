@@ -75,6 +75,10 @@ Rates, arm order and trace seeds are written before either measured arm runs.
 
 Raw JSONL includes every scheduled operation, queue expiry/overflow, attempts,
 expected/new timestamps as decimal strings, RPC status and refresh calls.
+Histories and summaries are saved before remote end-meter collection. All
+reachable meter windows are ended even when another node is unavailable;
+partial meters carry a separate error artifact and fail the campaign, never
+silently becoming zero counters or an accepted decision result.
 Bookended server counters include method-level RPCs, wire payload bytes,
 ReadIndex/leader verification, timestamps, proposals/entries and typed apply
 verdicts. Data counters distinguish benchmark keys from background traffic.

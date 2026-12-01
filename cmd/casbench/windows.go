@@ -140,26 +140,33 @@ func (c *campaign) window(ctx context.Context, spec trialSpec) (trialSummary, er
 }
 
 func (c *campaign) finishWindow(ctx context.Context, spec trialSpec, records []eventRecord, summary trialSummary) error {
+	// Remote metering can fail after a submitted write; preserve its history
+	// before waiting for any unavailable node, without treating missing meters as zero.
+	localErr := errors.CombineErrors(c.writeRecords(spec.Name+".jsonl", records), c.writeJSON(spec.Name+".summary.json", summary))
+	c.summaries = append(c.summaries, summary)
+	fmt.Printf("%s success=%d unknown=%d misses=%d unsent=%d p99=%s\n", spec.Name, summary.Success, summary.Unknown, summary.Missed, summary.Unsent, time.Duration(summary.SuccessP99NS))
+	meters, failures, remoteErr := c.endMeters(ctx, spec.Name)
+	localErr = errors.CombineErrors(localErr, c.writeJSON(spec.Name+".meters.json", meters))
+	if len(failures) != 0 {
+		localErr = errors.CombineErrors(localErr, c.writeJSON(spec.Name+".meter-errors.json", failures))
+	}
+	return errors.WithStack(errors.CombineErrors(localErr, remoteErr))
+}
+
+func (c *campaign) endMeters(ctx context.Context, name string) (map[string]meter.Result, map[string]string, error) {
 	meters := make(map[string]meter.Result)
+	failures := make(map[string]string)
+	var combined error
 	for address := range c.connections {
-		result, err := c.windowRPC(ctx, address, "end:"+spec.Name)
+		result, err := c.windowRPC(ctx, address, "end:"+name)
 		if err != nil {
-			return err
+			failures[address] = err.Error()
+			combined = errors.CombineErrors(combined, errors.Wrapf(err, "end meter at %s", address))
+			continue
 		}
 		meters[address] = result
 	}
-	if err := c.writeRecords(spec.Name+".jsonl", records); err != nil {
-		return err
-	}
-	if err := c.writeJSON(spec.Name+".meters.json", meters); err != nil {
-		return err
-	}
-	if err := c.writeJSON(spec.Name+".summary.json", summary); err != nil {
-		return err
-	}
-	c.summaries = append(c.summaries, summary)
-	fmt.Printf("%s success=%d unknown=%d misses=%d unsent=%d p99=%s\n", spec.Name, summary.Success, summary.Unknown, summary.Missed, summary.Unsent, time.Duration(summary.SuccessP99NS))
-	return nil
+	return meters, failures, errors.WithStack(combined)
 }
 
 func (c *campaign) writeRecords(name string, records []eventRecord) error {
