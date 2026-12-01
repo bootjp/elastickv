@@ -19,6 +19,25 @@ The two [FSM regressions](../../docs/evidence/2026_11_20_single_key_mvcc_cas_rev
 
 The positive agreement proofs assume a common committed prefix and recoverable atomic persistence of each durable image and index in one cluster history. Matching imports and snapshot installs must preserve that history, including the commit watermark, activation marker and durable coverage. The models treat lock-free, live, non-expiring direct keys with valid CAS start timestamps and a pre-existing commit timestamp fence. Other keys and leader timestamp allocation are abstracted into the replicated watermark. Raft, Pebble, interval coverage calculation, WAL recovery, administrative rewind, TTL, locks, and mixed-key transactions sit outside the model. The consumed-token and verdict histories are proof state. The Go store derives the guarantee from exact comparison, increasing versions and protected cleanup.
 
+## Proposed Retirement Obligations
+
+[`LogicalRetirement.lean`](../../lean/LogicalRetirement.lean) specifies the
+visibility boundary needed by the approved replacement protocol. It does **not**
+describe the current physical-only Go cleanup. Its retirement ceiling is assumed
+to be authorized, replicated, durable and restored before reads are admitted.
+It proves that removing any subset of rows at or below that ceiling preserves
+the visible rows, even if replicas select different pages or deletion counts.
+Retiring all previously issued versions produces absence independently of local
+retention, while a newer write remains visible. Executable examples retain the
+old predecessor-resurrection counterexample and exercise both partial and full
+physical collection after retirement.
+
+The proof does not establish range authorization, capability negotiation,
+snapshot pin fencing, storage metadata recovery or enforcement by every Go
+read/export/import path. Those remain implementation and acceptance gates. In
+particular, passing this proof must not turn the existing retention-gap scenario
+or `TestCoveredCleanupAgreesAcrossReplicaRetention` into an expected success.
+
 ## Run
 
 From the repository root, run
