@@ -17,6 +17,7 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -40,6 +41,7 @@ type response struct {
 	Type        string  `json:"type"`
 	Value       any     `json:"value"`
 	Error       string  `json:"error,omitempty"`
+	GRPCCode    string  `json:"grpc_code,omitempty"`
 	CommitIndex *uint64 `json:"commit_index,omitempty"`
 }
 
@@ -112,7 +114,7 @@ func (c rpcClient) deleteResponse(ctx context.Context, key []byte) response {
 func (c rpcClient) readResponse(ctx context.Context, key []byte) response {
 	value, err := c.read(ctx, key)
 	if err != nil {
-		return response{Type: outcomeInfo, Error: err.Error()}
+		return response{Type: outcomeInfo, Error: err.Error(), GRPCCode: status.Code(err).String()}
 	}
 	if value == nil {
 		return response{Type: outcomeOK}

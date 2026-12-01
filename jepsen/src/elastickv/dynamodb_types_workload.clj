@@ -193,6 +193,7 @@
 (def ^:private setup-retryable-error-types
   #{"InternalServerError"
     "OperationOutcomeUnknown"
+    "ServiceUnavailable"
     "ServiceUnavailableException"
     "ThrottlingException"
     "ProvisionedThroughputExceededException"})

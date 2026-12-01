@@ -543,10 +543,13 @@
 (defn- indeterminate-zadd? [m]
   (and (= :zadd (:f m)) (= :info (:type m))))
 
+(defn- indeterminate-mutation? [m]
+  (= :info (:type m)))
+
 (defn- real-time-before?
-  "A timed-out ZADD has no observed server-side completion."
+  "A timed-out mutation has no observed server-side completion."
   [a b]
-  (and (not (indeterminate-zadd? a))
+  (and (not (indeterminate-mutation? a))
        (some? (:complete-idx a))
        (< (:complete-idx a) (:invoke-idx b))))
 
@@ -603,7 +606,9 @@
                     result))))]
       (step initial-states items))))
 
-(defn- linearized-read-states
+(def ^:private ^:dynamic *read-search-cache* nil)
+
+(defn- linearized-read-states-uncached
   "Only overlapping calls need a joint search. Carry every reachable state
    across the gap between batches. An unknown completion keeps its end open."
   [initial-states required optional]
@@ -618,6 +623,16 @@
                          (max end (or (:complete-idx (first tail)) Long/MAX_VALUE)) (next tail))
                   [batch tail]))]
           (recur (linearized-batch-states states batch) tail))))))
+
+(defn- linearized-read-states [initial-states required optional]
+  (if-let [cache *read-search-cache*]
+    (let [key [initial-states (vec required) (vec optional)]]
+      (if-some [states (get @cache key)]
+        states
+        (let [states (linearized-read-states-uncached initial-states required optional)]
+          (swap! cache assoc key states)
+          states)))
+    (linearized-read-states-uncached initial-states required optional)))
 
 (defn- possible-states-for-member
   "Enumerate possible states for one member at a read. `force-required?`
@@ -1058,27 +1073,24 @@
                                     (when (visible-state? state (:bounds value))
                                       (:score state))))
                                states))
-            :mutation (let [applied (advance-states states value)]
-                        ;; Other indeterminate mutations keep their bounded
-                        ;; window and can be skipped.
-                        (if (and (= :info (:type value)) (not (indeterminate-zadd? value)))
-                          (into states applied)
-                          applied)))]
+            ;; Knossos already allows pending invocations to be omitted.
+            :mutation (advance-states states value))]
       (if (seq next-states)
         (->ZSetMember next-states)
         (model/inconsistent (str "Cannot apply " f " " (pr-str value)))))))
 
 (defn- projected-operation [f value start end]
-  ;; A client can submit another operation after a timed-out ZADD while the
-  ;; original request is still in flight. Give each operation its own process
-  ;; and use the original invocation and completion indices for ordering.
+  ;; A client can submit another operation after a timed-out mutation while
+  ;; the original request is still in flight. Give each operation its own
+  ;; process and use the original invocation and completion indices for ordering.
   (cond-> [{:f f :value value :process start :type :invoke :index start}]
     end (conj {:f f :value value :process start :type :ok :index end})))
 
-(defn- check-indeterminate-zadds [member mutations reads]
+(defn- check-indeterminate-mutations [member mutations reads]
   (let [writes (for [m mutations :when (not= :fail (:type m))]
                  (projected-operation :mutation m (:invoke-idx m)
-                                      (when-not (indeterminate-zadd? m) (:complete-idx m))))
+                                      (when-not (indeterminate-mutation? m)
+                                        (:complete-idx m))))
         observations (for [{:keys [invoke complete entries] :as read} reads]
                        (projected-operation :read
                                             {:score (get entries member) :bounds (read-bounds read)}
@@ -1128,13 +1140,13 @@
                    (filter (complement malformed-read?))
                    (sort-by #(-> % :invoke :index))
                    (mapv #(assoc % :entries (entry-map (read-entries %)))))
-        affected (into {} (filter (fn [[_ mutations]] (some indeterminate-zadd? mutations)))
+        affected (into {} (filter (fn [[_ mutations]] (some indeterminate-mutation? mutations)))
                        mutations-by-m)
         ;; One search across all observations retains the identities of
-        ;; pending ZADDs. A read cannot reuse a write already linearized by
+        ;; pending mutations. A read cannot reuse a write already linearized by
         ;; another read, even when several requests carry the same score.
         checked (when (seq reads)
-                  (keep (fn [[member mutations]] (check-indeterminate-zadds member mutations reads))
+                  (keep (fn [[member mutations]] (check-indeterminate-mutations member mutations reads))
                         affected))
         stable-errors
         (for [[idx later] (map-indexed vector reads)
@@ -1412,7 +1424,7 @@
 (defn zset-safety-checker []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (try (check-zset-history history)
+      (try (binding [*read-search-cache* (atom {})] (check-zset-history history))
            (catch clojure.lang.ExceptionInfo e
              (if (= ::search-limit (:reason (ex-data e)))
                {:valid? :unknown :reason :zset-search-limit :error-count 1
