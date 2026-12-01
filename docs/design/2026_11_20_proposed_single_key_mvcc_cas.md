@@ -1,6 +1,6 @@
 # Single-key compare-and-swap by MVCC commit timestamp
 
-Status: Proposed. The disabled-by-default implementation has unresolved cleanup and validation gates. Not ready for activation or merge.
+Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. Final publication validation and dedicated-host performance adoption gates remain open. Not ready for activation or merge.
 
 Author: bootjp
 

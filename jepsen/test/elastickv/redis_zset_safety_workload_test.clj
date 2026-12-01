@@ -1747,3 +1747,47 @@
                   #(#'workload/verify-zset-guides actions [[[3 2] [1 0]]]))))
     (is (false? (windows/with-shared-budget
                   #(#'workload/verify-zset-guides actions [[[1 0] [3 2]]]))))))
+
+(deftest member-guides-do-not-order-commuting-read-batches
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 1}
+                 {:f :zadd :type :ok :member "b" :score 1.0 :start 2 :end 3}
+                 {:start 4 :end 7 :read {:f :zrange-all :value [["a" 1.0] ["b" 1.0]]}}
+                 {:start 5 :end 6 :read {:f :zrange-all :value [["a" 1.0] ["b" 1.0]]}}]
+        paths [[[1 0] [7 4] [6 5]] [[3 2] [6 5] [7 4]]]]
+    (is (true? (windows/with-shared-budget
+                 #(#'workload/verify-zset-guides actions paths)))
+        "opposite orders of commuting projected reads must not create a cycle")
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides
+                     (assoc-in actions [3 :read :value] [["a" 1.0]]) paths)))
+        "the complete read is still checked against one shared ZSet")))
+
+(deftest commuting-read-batches-retain-both-mutation-boundaries
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 5}
+                 {:start 1 :end 6 :read {:f :zrange-all :value [["a" 1.0]]}}
+                 {:start 2 :end 7 :read {:f :zrange-all :value [["a" 1.0]]}}
+                 {:f :zadd :type :ok :member "a" :score 2.0 :start 3 :end 8}
+                 {:start 4 :end 9 :read {:f :zrange-all :value [["a" 2.0]]}}]
+        path [[5 0] [6 1] [7 2] [8 3] [9 4]]]
+    (is (true? (windows/with-shared-budget
+                 #(#'workload/verify-zset-guides actions [path]))))
+    (doseq [index [1 2]]
+      (is (false? (windows/with-shared-budget
+                    #(#'workload/verify-zset-guides
+                       (assoc-in actions [index :read :value] [["a" 2.0]]) [path])))
+          "every read remains between its preceding and following mutation"))))
+
+(deftest guided-full-read-results-agree-with-exhaustive-small-search
+  (let [observations [[] [["a" 1.0]] [["b" 1.0]] [["a" 1.0] ["b" 1.0]]]]
+    (doseq [before observations after observations]
+      (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 4}
+                     {:f :zadd :type :ok :member "b" :score 1.0 :start 1 :end 5}
+                     {:start 2 :end 6 :read {:f :zrange-all :value before}}
+                     {:start 3 :end 7 :read {:f :zrange-all :value after}}]
+            guided (windows/with-shared-budget
+                     #(when-let [paths (#'workload/zset-guide-paths actions)]
+                        (#'workload/verify-zset-guides actions paths)))
+            exhaustive (windows/serial-witness actions #'workload/advance-zset)]
+        (is (not= :unknown exhaustive))
+        (is (or (not (true? guided)) (true? exhaustive))
+            (str "a guide cannot certify a history rejected by exhaustive search: " before " -> " after))))))

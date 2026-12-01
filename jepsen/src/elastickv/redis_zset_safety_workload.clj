@@ -1399,6 +1399,18 @@
                    (when-let [[next-db _] (advance-zset db remaining candidate)]
                      [id next-db]))) remaining)))
 
+(defn- zset-guide-edges [all path]
+  (let [read? #(boolean (:read (get all %)))
+        groups (partition-by read? path)]
+    ;; Reads without an intervening mutation commute in this projection.
+    ;; Retain both mutation boundaries for EVERY read, not an arbitrary
+    ;; read-to-read order that can cycle against another member's guide.
+    (concat (mapcat #(when-not (read? (first %)) (partition 2 1 %)) groups)
+            (for [[before after] (partition 2 1 groups)
+                  a (if (read? (first before)) before [(last before)])
+                  b (if (read? (first after)) after [(first after)])]
+              [a b]))))
+
 (defn- verify-zset-guides
   "A member projection is never a verdict. Replay ONE shared execution of
    every mandatory read and mutation, including reads covering many members."
@@ -1408,7 +1420,7 @@
                               (keep (fn [[id op]] (when (< (:end op) Long/MAX_VALUE) id)) all)))
         remaining (into (sorted-map) (select-keys all selected))
         successors (reduce (fn [g [a b]] (update g a (fnil conj #{}) b))
-                           {} (mapcat #(partition 2 1 %) paths))
+                           {} (mapcat #(zset-guide-edges all %) paths))
         predecessors (reduce-kv (fn [g a bs] (reduce #(update %1 %2 (fnil conj #{}) a) g bs)) {} successors)]
     (loop [db {} remaining remaining predecessors predecessors]
       (let [deadline (ffirst (first remaining))]

@@ -240,3 +240,29 @@ visibility/delete cycles across three nodes without errors. This is a local
 correctness reproduction, not a replacement for the final-head CI and stress
 gates, nor a production performance result.
 The broader SQS and batch-send race suite also passed in 21.011 seconds.
+
+### Commuting-read guide follow-up
+
+The [300-second run on `6fad887855`](https://github.com/bootjp/elastickv/actions/runs/46701809404)
+passed CAS, but ZSet remained `unknown`: its 1,039 reads and 1,925 mutations
+exhausted local operation search and the subsequent common-witness search.
+The history is retained; no inconsistency was proved and this run is not a pass.
+
+The minimized regression exposes unnecessary read-to-read guide edges. Two
+valid member projections may order the same unchanged reads differently,
+creating an artificial cycle when merged. Read batches now retain edges from
+their preceding mutation to every read and from every read to their following
+mutation, but not an arbitrary order among these commuting projected reads.
+Mutation order, mandatory operations and the full shared-state replay remain
+unchanged. The verifier still checks complete/bounded reads, exact increment
+arithmetic and real-time deadlines; incompatible guides use the original
+fallback. All paths share the unchanged 50,000-candidate budget.
+
+The original minimized positive case fails before the change. The repaired
+checker verifies the complete failed history in 4.082 seconds and 21,774 total
+guide/validation candidates. Its earlier 96-operation local-search limit is
+retained in the result, rather than erased or raised. Regressions retain the
+fractured-read negative control, every read's two mutation boundaries, omitted
+mandatory reads, real-time order, increment arithmetic and budget sharing.
+A small exhaustive comparison rejects any guided pass without an exhaustive
+shared execution. Exact-final-head CI and fresh stress remain publication gates.
