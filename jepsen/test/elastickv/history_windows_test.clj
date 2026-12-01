@@ -15,3 +15,19 @@
                   (when-not (:required op) [state (dissoc remaining id)]))]
     (is (false? (binding [windows/*candidate-budget* 5000]
                   (windows/serial-witness actions advance))))))
+
+(deftest execution-path-includes-every-mandatory-action
+  (let [actions [{:start 0 :end 1} {:start 2 :end 3}]
+        advance (fn [state remaining [id _]] [state (dissoc remaining id)])]
+    (is (= [[1 0] [3 2]] (windows/serial-execution actions advance)))
+    (is (true? (windows/serial-witness actions advance)))))
+
+(deftest guided-search-cannot-reset-the-shared-budget
+  (let [actions [{:start 0 :end 1}]
+        advance (fn [state remaining [id _]] [state (dissoc remaining id)])]
+    (is (= :unknown
+           (binding [windows/*candidate-budget* 1]
+             (windows/with-shared-budget
+               (fn []
+                 (is (= [[1 0]] (windows/serial-execution actions advance)))
+                 (windows/serial-witness actions advance))))))))

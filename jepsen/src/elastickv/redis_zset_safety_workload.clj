@@ -1375,13 +1375,63 @@
                       (if (:present? after) (assoc db member (:score after)) (dissoc db member)))))]
     (when next-db [next-db (dissoc remaining id)])))
 
+(defn- zset-action-id [op] [(:end op) (:start op)])
+
+(defn- zset-member-guide [actions member]
+  (let [local (for [op actions :when (or (= member (:member op)) (:read op))]
+                (if (:read op)
+                  (update-in op (if (= :zrange-all (get-in op [:read :f]))
+                                  [:read :value] [:read :value :members])
+                             #(filterv (fn [[m _]] (= member m)) %))
+                  op))]
+    (windows/serial-execution local advance-zset)))
+
+(defn- zset-guide-paths [actions]
+  (reduce (fn [paths member]
+            (let [path (zset-member-guide actions member)]
+              (if (vector? path) (conj paths path) (reduced nil))))
+          [] (sort (set (keep :member actions)))))
+
+(defn- advance-guided-zset [db remaining predecessors deadline]
+  (first (keep (fn [[id op :as candidate]]
+                 (when (and (<= (:start op) deadline) (empty? (get predecessors id)))
+                   (windows/consume-candidate!)
+                   (when-let [[next-db _] (advance-zset db remaining candidate)]
+                     [id next-db]))) remaining)))
+
+(defn- verify-zset-guides
+  "A member projection is never a verdict. Replay ONE shared execution of
+   every mandatory read and mutation, including reads covering many members."
+  [actions paths]
+  (let [all (into (sorted-map) (map (juxt zset-action-id identity) actions))
+        selected (set (concat (mapcat identity paths)
+                              (keep (fn [[id op]] (when (< (:end op) Long/MAX_VALUE) id)) all)))
+        remaining (into (sorted-map) (select-keys all selected))
+        successors (reduce (fn [g [a b]] (update g a (fnil conj #{}) b))
+                           {} (mapcat #(partition 2 1 %) paths))
+        predecessors (reduce-kv (fn [g a bs] (reduce #(update %1 %2 (fnil conj #{}) a) g bs)) {} successors)]
+    (loop [db {} remaining remaining predecessors predecessors]
+      (let [deadline (ffirst (first remaining))]
+        (if (or (nil? deadline) (= Long/MAX_VALUE deadline))
+          true
+          (if-let [[id next-db] (advance-guided-zset db remaining predecessors deadline)]
+            (recur next-db (dissoc remaining id)
+                   (reduce #(update %1 %2 disj id) predecessors (get successors id)))
+            false))))))
+
 (defn- zset-witness [mutations reads]
-  (windows/serial-witness
-    (concat (for [m mutations :when (not= :fail (:type m))]
-              (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
-            (for [{:keys [invoke complete]} reads]
-              {:start (:index invoke) :end (:index complete) :read complete}))
-    advance-zset))
+  (let [actions (vec (concat (for [m mutations :when (not= :fail (:type m))]
+                              (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
+                            (for [{:keys [invoke complete]} reads]
+                              {:start (:index invoke) :end (:index complete) :read complete})))]
+    (windows/with-shared-budget
+      (fn []
+        (let [paths (zset-guide-paths actions)]
+          ;; A cyclic/incompatible guide does not prove inconsistency. Fall
+          ;; back to full search, using only the remaining original budget.
+          (if (and paths (verify-zset-guides actions paths))
+            true
+            (windows/serial-witness actions advance-zset)))))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a

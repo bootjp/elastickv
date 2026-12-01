@@ -1721,3 +1721,29 @@
         check (fn [h] (:valid? (run-checker (map-indexed #(assoc %2 :index %1) h))))]
     (is (false? (check h)))
     (is (true? (check (assoc-in h [5 :value] [["m" 1.0]]))))))
+
+(deftest independent-member-guides-do-not-certify-fractured-full-reads
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 4}
+                 {:f :zadd :type :ok :member "b" :score 1.0 :start 1 :end 5}
+                 {:start 2 :end 6 :read {:f :zrange-all :value [["a" 1.0]]}}
+                 {:start 3 :end 7 :read {:f :zrange-all :value [["b" 1.0]]}}]]
+    (windows/with-shared-budget
+      (fn []
+        (let [paths (#'workload/zset-guide-paths actions)]
+          (is (every? vector? paths) "each member alone has a valid projection")
+          (is (false? (#'workload/verify-zset-guides actions paths))
+              "the projections must share one atomic execution"))))))
+
+(deftest guide-validation-cannot-omit-an-acknowledged-read
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 1}
+                 {:start 2 :end 3 :read {:f :zrange-all :value []}}]]
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides actions [[[1 0]]]))))))
+
+(deftest guide-validation-preserves-real-time-and-increment-arithmetic
+  (let [actions [{:f :zincrby :type :ok :member "a" :delta 1.0 :score 2.0 :start 0 :end 1}
+                 {:start 2 :end 3 :read {:f :zrange-all :value [["a" 2.0]]}}]]
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides actions [[[3 2] [1 0]]]))))
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides actions [[[1 0] [3 2]]]))))))
