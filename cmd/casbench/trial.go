@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ const traceSeed = uint64(1535)
 
 type arrival struct {
 	Run         string `json:"run"`
+	Seed        uint64 `json:"seed"`
 	ID          int    `json:"id"`
 	Key         int    `json:"key"`
 	ScheduledNS int64  `json:"scheduled_ns"`
@@ -82,12 +84,13 @@ func makeTrace(spec trialSpec) []arrival {
 	count := int(int64(spec.Rate) * int64(spec.Duration) / int64(time.Second))
 	trace := make([]arrival, count)
 	rng := deterministicStream{seed: spec.Seed}
+	run := strings.ReplaceAll(spec.Name, "-"+spec.Arm, "")
 	for i := range trace {
 		key := 0
 		if spec.Cell == cellPrimary {
 			key = (i%trialWorkers)*(primaryKeys/trialWorkers) + int(rng.bounded(primaryKeys/trialWorkers))
 		}
-		trace[i] = arrival{Run: spec.Name, ID: i, Key: key, ScheduledNS: int64(i) * int64(time.Second) / int64(spec.Rate)}
+		trace[i] = arrival{Run: run, Seed: spec.Seed, ID: i, Key: key, ScheduledNS: int64(i) * int64(time.Second) / int64(spec.Rate)}
 	}
 	return trace
 }

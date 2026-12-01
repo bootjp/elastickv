@@ -27,8 +27,8 @@ func TestTraceMatchesArmsAndPartitions(t *testing.T) {
 	}
 	for attempt := 0; attempt < maxAttempts-1; attempt++ {
 		for id := 0; id < 1000; id++ {
-			delay := retryDelay(id, attempt)
-			require.Equal(t, delay, retryDelay(id, attempt))
+			delay := retryDelay(traceSeed, id, attempt)
+			require.Equal(t, delay, retryDelay(traceSeed, id, attempt))
 			require.GreaterOrEqual(t, delay, time.Duration(0))
 			require.LessOrEqual(t, delay, time.Millisecond<<attempt)
 		}
@@ -128,6 +128,7 @@ func TestFrozenPairPlanAlternatesWithoutChangingArrivalSeeds(t *testing.T) {
 		require.Equal(t, first.Seed, second.Seed)
 		require.Equal(t, first.Rate, second.Rate)
 		require.Equal(t, first.Duration, second.Duration)
+		require.Equal(t, makeTrace(first), makeTrace(second), "payload IDs, keys, arrivals and retry seeds must match across arms")
 		if pair%2 == 0 {
 			require.Equal(t, armFresh, first.Arm)
 		} else {

@@ -130,18 +130,18 @@ func (s *loadState) runOperation(ctx context.Context, arm string, item arrival, 
 			record.Outcome = "refresh_error"
 			return
 		}
-		if !waitUntil(ctx, time.Now().Add(retryDelay(item.ID, attempt))) {
+		if !waitUntil(ctx, time.Now().Add(retryDelay(item.Seed, item.ID, attempt))) {
 			record.Outcome = outcomeExpired
 			return
 		}
 	}
 }
 
-func retryDelay(id, attempt int) time.Duration {
+func retryDelay(seed uint64, id, attempt int) time.Duration {
 	if id < 0 || attempt < 0 || attempt >= maxAttempts-1 {
 		return 0
 	}
-	rng := deterministicStream{seed: traceSeed + uint64(id), counter: uint64(attempt)}
+	rng := deterministicStream{seed: seed + uint64(id), counter: uint64(attempt)}
 	bound := uint32(time.Millisecond) << attempt
 	return time.Duration(rng.bounded(bound + 1))
 }
