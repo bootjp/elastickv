@@ -5,7 +5,7 @@ ENV GOPROXY=https://golang.flatt.tech
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 go build -o /raftadmin ./cmd/raftadmin
-RUN CGO_ENABLED=0 go build -o /elastickv-go-source-markers ./cmd/go-source-markers
+RUN CGO_ENABLED=0 go build -o /elastickv-go-source-markers ./deploy/automation/go-source-markers
 
 # Use an interpreter covered by the locked wheels; do not fetch build dependencies.
 FROM python:3.14-slim-bookworm
@@ -19,6 +19,7 @@ COPY deploy/automation/requirements.lock deploy/automation/requirements-parser.l
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /app/requirements.lock
 COPY --from=tools /raftadmin /usr/local/bin/raftadmin
 COPY --from=tools /elastickv-go-source-markers /usr/local/bin/elastickv-go-source-markers
+COPY deploy/automation/go-source-markers/main.go /app/go-source-markers/main.go
 COPY deploy/automation/agent.py deploy/automation/compatibility.py \
      deploy/automation/compatibility_profile.py deploy/automation/compatibility_runtime.py \
      deploy/automation/compatibility_validation.py deploy/automation/settings.py deploy/automation/source_review.py \

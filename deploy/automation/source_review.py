@@ -30,7 +30,12 @@ PERSISTENT = ("store/", "kv/", "proto/", "internal/raftengine/", "distribution/"
 
 
 def fingerprint():
-    return hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
+    package = pathlib.Path(__file__).parent
+    return hashlib.sha256(
+        pathlib.Path(__file__).read_bytes()
+        + b"\0go-source-markers/main.go\0"
+        + (package / "go-source-markers/main.go").read_bytes()
+    ).hexdigest()
 
 
 def canonical(value):
@@ -161,14 +166,8 @@ def retained_marker(name, old, new):
             old[name]["kind"] == new[target]["kind"] == "const"
             and old[name]["count"] == new[target]["count"] == 1
             and same_marker_value(old[name], new[target])
-            and not re.search(
-                r"\b[A-Za-z_]\w*\b",
-                re.sub(
-                    r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`""",
-                    "",
-                    old[name]["expression"],
-                ),
-            )
+            and old[name]["literal"]
+            and new[target]["literal"]
         ):
             return target
     return None

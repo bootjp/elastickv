@@ -2,6 +2,30 @@ package main
 
 import "testing"
 
+func TestMarkerLiteralInitializers(t *testing.T) {
+	for _, test := range []struct {
+		expression string
+		literal    bool
+	}{
+		{expression: "1", literal: true},
+		{expression: "0xff", literal: true},
+		{expression: "(1 << 2) | 3", literal: true},
+		{expression: "`EKV`", literal: true},
+		{expression: "-1", literal: true},
+		{expression: "iota"},
+		{expression: "baseVersion"},
+		{expression: "\u03c0"},
+		{expression: "uint32(1)"},
+	} {
+		t.Run(test.expression, func(t *testing.T) {
+			got := markers([]byte("package p\nconst snapshotVersion = " + test.expression))["snapshotVersion"]
+			if got.Literal != test.literal {
+				t.Fatalf("literal = %v, want %v", got.Literal, test.literal)
+			}
+		})
+	}
+}
+
 func TestMarkersUseOnlyRealPackageDeclarations(t *testing.T) {
 	for _, test := range []struct {
 		name   string

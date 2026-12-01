@@ -18,6 +18,7 @@ import (
 
 type marker struct {
 	Expression *string `json:"expression"`
+	Literal    bool    `json:"literal"`
 	Kind       string  `json:"kind"`
 	Type       *string `json:"type"`
 	Count      int     `json:"count"`
@@ -88,8 +89,24 @@ func collectValueMarkers(files *token.FileSet, value *ast.ValueSpec, kind token.
 		m := marker{Kind: kind.String(), Type: nodeText(files, value.Type), Count: result[name.Name].Count + 1}
 		if valid && len(value.Values) == len(value.Names) {
 			m.Expression = nodeText(files, value.Values[index])
+			m.Literal = literalExpression(value.Values[index])
 		}
 		result[name.Name] = m
+	}
+}
+
+func literalExpression(expression ast.Expr) bool {
+	switch value := expression.(type) {
+	case *ast.BasicLit:
+		return true
+	case *ast.ParenExpr:
+		return literalExpression(value.X)
+	case *ast.UnaryExpr:
+		return (value.Op == token.ADD || value.Op == token.SUB || value.Op == token.XOR) && literalExpression(value.X)
+	case *ast.BinaryExpr:
+		return literalExpression(value.X) && literalExpression(value.Y)
+	default:
+		return false
 	}
 }
 

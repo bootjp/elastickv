@@ -71,7 +71,10 @@ check any runtime/build use of an artifact; its path does not prove non-use.
 Within one changed file, the audit can match a unique constant marker rename that changes
 only real package-scope declarations extracted by the trusted Go AST parser. The
 controller image includes `elastickv-go-source-markers`; local audit tests require
-building `./cmd/go-source-markers` with that executable name on `PATH`. Parser
+building `./deploy/automation/go-source-markers` with that executable name on `PATH`.
+The generated GitOps package vendors the same stdlib-only parser source, includes
+it in the reviewer fingerprint, and builds it without module dependency resolution
+in every proposal/approval job. Parser
 input is limited to 2 MiB per source file and each invocation has a five-second
 deadline. Missing or failed parser execution aborts the audit. The inspected
 source is never compiled, imported or executed. Raw strings, comments and local

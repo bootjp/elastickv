@@ -301,6 +301,14 @@ class SourceAuditTests(unittest.TestCase):
         )
         self.assertEqual("blocked", report["decision"])
 
+    def test_marker_rename_rejects_unicode_identifier_initializers(self):
+        report = self.assess(
+            "kv/format.go",
+            "const snapshotVersion = \u03c0\nconst \u03c0 = 1",
+            "const SnapshotVersion = \u03c0\nconst \u03c0 = 2",
+        )
+        self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),

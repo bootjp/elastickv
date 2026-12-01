@@ -140,6 +140,27 @@ class RenderTests(unittest.TestCase):
                         installs += 1
         self.assertEqual(installs, 5)
 
+    def test_rendered_workflows_build_the_vendored_marker_parser(self):
+        self.render()
+        canonical = settings.PACKAGE / "go-source-markers/main.go"
+        vendored = self.output / "release-tools/go-source-markers/main.go"
+        self.assertEqual(vendored.read_bytes(), canonical.read_bytes())
+        builds = 0
+        for path in (self.output / ".github/workflows").glob("*.yml"):
+            workflow = yaml.safe_load(path.read_text())
+            for job in workflow["jobs"].values():
+                for step in job["steps"]:
+                    if step.get("name") != "Build trusted source marker parser":
+                        continue
+                    self.assertIn(
+                        "release-tools/go-source-markers/main.go", step["run"]
+                    )
+                    self.assertEqual("off", step["env"]["GO111MODULE"])
+                    self.assertEqual("local", step["env"]["GOTOOLCHAIN"])
+                    self.assertIn("$GITHUB_PATH", step["run"])
+                    builds += 1
+        self.assertEqual(builds, 4)
+
     def test_custom_site_renders_consistently_and_stays_suspended(self):
         self.render()
         site = json.loads((self.output / "release-tools/deployment.json").read_text())
