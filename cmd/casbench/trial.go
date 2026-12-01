@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	pb "github.com/bootjp/elastickv/proto"
 )
 
 const trialWorkers = 8
@@ -71,6 +73,7 @@ type trialSummary struct {
 	AllP95NS      int64          `json:"all_outcome_p95_ns"`
 	SuccessRate   float64        `json:"success_per_s"`
 	ElapsedNS     int64          `json:"elapsed_ns"`
+	ClientCalls   map[string]int `json:"client_calls"`
 }
 
 type trialCall func(context.Context, arrival, int, time.Time) eventRecord
@@ -202,7 +205,16 @@ func summarize(spec trialSpec, records []eventRecord, elapsed time.Duration) tri
 	s.SuccessP50NS, s.AllP50NS = quantile(success, p50Percentile), quantile(all, p50Percentile)
 	s.SuccessP95NS, s.AllP95NS = quantile(success, p95Percentile), quantile(all, p95Percentile)
 	s.SuccessRate = float64(s.Success) / spec.Duration.Seconds()
+	s.ClientCalls = clientCallCounts(spec.Arm, s.Attempts, s.Reads)
 	return s
+}
+
+func clientCallCounts(arm string, attempts, reads int) map[string]int {
+	method := "/benchmark.FencedOnePhase/Fresh"
+	if arm == armCAS {
+		method = pb.TransactionalKV_CompareAndSwap_FullMethodName
+	}
+	return map[string]int{method: attempts, pb.TransactionalKV_Get_FullMethodName: reads}
 }
 
 func quantile(values []int64, percentile int) int64 {

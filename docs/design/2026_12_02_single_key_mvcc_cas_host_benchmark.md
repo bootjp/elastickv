@@ -58,13 +58,16 @@ rejected tokens are refreshed only through counted reads. The control executes
 one fenced read and 1PC in a single server handler with the original read
 timestamp and voucher. Its read pin remains held until submission completes.
 
-Control calibration doubles from 16/s, then bisects within 5%; decision windows
+Control calibration includes the same warmup, doubles from 16/s, then bisects within 5%; decision windows
 use the frozen 80% rate. Primary calibration requires 99% on-time successes;
 contention calibration uses definitive on-time outcomes. Failed calibration
 windows remain diagnostic, including unknown outcomes. Each calibration trial
 uses a new namespace after receiver work drains. The measured pairs use a new
 namespace, so indeterminate calibration writes cannot become decision tokens.
 Unknown measured writes stop the campaign; they are never retried as absent.
+An overloaded calibration warmup also requires a fresh namespace before its
+120-second diagnostic window. No indeterminate warmup head is silently reused.
+Rates, arm order and trace seeds are written before either measured arm runs.
 
 Raw JSONL includes every scheduled operation, queue expiry/overflow, attempts,
 expected/new timestamps as decimal strings, RPC status and refresh calls.
@@ -77,7 +80,7 @@ VFS persistence calls, not physical device flushes; gRPC wire counters are not
 TLS/IP byte totals. Collect OS/network/host-capacity evidence separately.
 
 The driver checks stable term/configuration/leader, drained unary handlers and
-applied progress between windows. It validates the predecessor chain of every
+applied progress and absence of an uncommitted log tail between windows. It validates the predecessor chain of every
 acknowledged update and reads final values/versions outside measurement.
 It reports success p50/p95/p99 separately from all-outcome latency, goodput,
 unknowns, exhausted retries, unsent work and deadline misses. Short or fixed-rate

@@ -17,6 +17,7 @@ const decisionDuration = 120 * time.Second
 const decisionWarmup = 30 * time.Second
 const decisionPairs = 10
 const maximumRate = 65536
+const namespacePrefixKey = "prefix"
 
 type campaignConfig struct {
 	Endpoint string        `json:"endpoint"`
@@ -114,7 +115,7 @@ func (c *campaign) prepareMeasurement(ctx context.Context) error {
 	if err := c.writeJSON("measurement-initial.json", state.initial); err != nil {
 		return err
 	}
-	return c.writeJSON("measurement-namespace.json", map[string]string{"prefix": state.prefix})
+	return c.writeJSON("measurement-namespace.json", map[string]string{namespacePrefixKey: state.prefix})
 }
 
 func openCampaign(config campaignConfig) (*campaign, error) {
@@ -179,7 +180,7 @@ func (c *campaign) initialize(ctx context.Context) error {
 	if err := c.writeJSON("initial.json", state.initial); err != nil {
 		return err
 	}
-	if err := c.writeJSON("namespace.json", map[string]string{"prefix": prefix}); err != nil {
+	if err := c.writeJSON("namespace.json", map[string]string{namespacePrefixKey: prefix}); err != nil {
 		return err
 	}
 	// The first versioned read performs activation outside all measured windows.
@@ -237,13 +238,17 @@ func (c *campaign) calibrate(ctx context.Context) (int, error) {
 
 func (c *campaign) calibrationTrial(ctx context.Context, rate int) (bool, error) {
 	name := fmt.Sprintf("calibration-%d", rate)
-	state, err := seedState(ctx, c.connections[c.config.Endpoint], fmt.Sprintf("bench1535/%s-%d/", name, time.Now().UnixNano()), c.config.Cell)
+	if err := c.seedCalibration(ctx, name); err != nil {
+		return false, err
+	}
+	warmup, err := c.window(ctx, trialSpec{Name: name + "-warm", Arm: armFresh, Cell: c.config.Cell, Rate: rate, Duration: c.config.Warmup, Seed: traceSeed})
 	if err != nil {
 		return false, err
 	}
-	c.state = state
-	if err := c.writeJSON(name+".initial.json", state.initial); err != nil {
-		return false, err
+	if warmup.Unknown > 0 {
+		if err := c.seedCalibration(ctx, name+"-postwarm"); err != nil {
+			return false, err
+		}
 	}
 	summary, err := c.window(ctx, trialSpec{Name: name, Arm: armFresh, Cell: c.config.Cell, Rate: rate, Duration: c.config.Duration, Seed: traceSeed})
 	if err != nil {
@@ -254,7 +259,37 @@ func (c *campaign) calibrationTrial(ctx context.Context, rate int) (bool, error)
 	return summary.calibrationPass(), nil
 }
 
+func (c *campaign) seedCalibration(ctx context.Context, name string) error {
+	state, err := seedState(ctx, c.connections[c.config.Endpoint], fmt.Sprintf("bench1535/%s-%d/", name, time.Now().UnixNano()), c.config.Cell)
+	if err != nil {
+		return err
+	}
+	c.state = state
+	if err := c.writeJSON(name+".initial.json", state.initial); err != nil {
+		return err
+	}
+	return c.writeJSON(name+".namespace.json", map[string]string{namespacePrefixKey: state.prefix})
+}
+
 func (c *campaign) pairs(ctx context.Context, rate int) error {
+	plan := c.pairPlan(rate)
+	if err := c.writeJSON("frozen-plan.json", plan); err != nil {
+		return err
+	}
+	for _, spec := range plan {
+		summary, err := c.window(ctx, spec)
+		if err != nil {
+			return err
+		}
+		if summary.Unknown > 0 {
+			return fmt.Errorf("measurement/warmup has unknown writes; no accepted decision result")
+		}
+	}
+	return nil
+}
+
+func (c *campaign) pairPlan(rate int) []trialSpec {
+	var plan []trialSpec
 	for pair := 0; pair < c.config.Pairs; pair++ {
 		arms := []string{armFresh, armCAS}
 		if pair%2 != 0 {
@@ -263,19 +298,11 @@ func (c *campaign) pairs(ctx context.Context, rate int) error {
 		for _, arm := range arms {
 			seed := traceSeed + uint64(pair)
 			warm := trialSpec{Name: fmt.Sprintf("pair-%02d-%s-warm", pair, arm), Arm: arm, Cell: c.config.Cell, Rate: rate, Duration: c.config.Warmup, Seed: seed}
-			if _, err := c.window(ctx, warm); err != nil {
-				return err
-			}
+			plan = append(plan, warm)
 			measured := warm
 			measured.Name, measured.Duration = fmt.Sprintf("pair-%02d-%s", pair, arm), c.config.Duration
-			summary, err := c.window(ctx, measured)
-			if err != nil {
-				return err
-			}
-			if summary.Unknown > 0 {
-				return fmt.Errorf("measurement has unknown writes; no accepted decision result")
-			}
+			plan = append(plan, measured)
 		}
 	}
-	return nil
+	return plan
 }

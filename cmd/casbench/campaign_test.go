@@ -117,3 +117,31 @@ func TestPrimaryCalibrationChargesFailedUpdates(t *testing.T) {
 	s.Spec.Cell = cellHot
 	require.True(t, s.calibrationPass(), "contention calibration uses definitive completed outcomes")
 }
+
+func TestFrozenPairPlanAlternatesWithoutChangingArrivalSeeds(t *testing.T) {
+	t.Parallel()
+	c := &campaign{config: campaignConfig{Duration: decisionDuration, Warmup: decisionWarmup, Pairs: decisionPairs, Cell: cellPrimary}}
+	plan := c.pairPlan(80)
+	require.Len(t, plan, decisionPairs*4)
+	for pair := 0; pair < decisionPairs; pair++ {
+		first, second := plan[pair*4+1], plan[pair*4+3]
+		require.Equal(t, first.Seed, second.Seed)
+		require.Equal(t, first.Rate, second.Rate)
+		require.Equal(t, first.Duration, second.Duration)
+		if pair%2 == 0 {
+			require.Equal(t, armFresh, first.Arm)
+		} else {
+			require.Equal(t, armCAS, first.Arm)
+		}
+	}
+}
+
+func TestStabilityRefusesUncommittedTail(t *testing.T) {
+	t.Parallel()
+	c := &campaign{config: campaignConfig{Endpoint: "leader:50051"}}
+	node := &pb.RaftAdminStatusResponse{SupportsReplicatedCatalogCas: true, SupportsVersionAdoption: true,
+		LeaderAddress: c.config.Endpoint, CommitIndex: 7, AppliedIndex: 7, LastLogIndex: 8}
+	require.ErrorIs(t, c.validateNode(node, c.config.Endpoint), errUndrained)
+	node.LastLogIndex = 7
+	require.NoError(t, c.validateNode(node, c.config.Endpoint))
+}

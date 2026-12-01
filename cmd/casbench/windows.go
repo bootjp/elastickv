@@ -90,7 +90,7 @@ func (c *campaign) validateNode(status *pb.RaftAdminStatusResponse, address stri
 	if status.LeaderAddress != c.config.Endpoint {
 		return fmt.Errorf("leader mismatch at %s: %s", address, status.LeaderAddress)
 	}
-	if status.CommitIndex != status.AppliedIndex || status.FsmPending != 0 {
+	if status.CommitIndex != status.AppliedIndex || status.LastLogIndex != status.CommitIndex || status.FsmPending != 0 {
 		return errUndrained
 	}
 	return nil
