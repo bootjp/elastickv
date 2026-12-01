@@ -245,6 +245,14 @@ def retained_marker(name, old, new):
             old[name]["kind"] == new[target]["kind"] == "const"
             and old[name]["count"] == new[target]["count"] == 1
             and same_marker_value(old[name], new[target])
+            and not re.search(
+                r"\b[A-Za-z_]\w*\b",
+                re.sub(
+                    r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`""",
+                    "",
+                    old[name]["expression"],
+                ),
+            )
         ):
             return target
     return None

@@ -277,6 +277,22 @@ class SourceAuditTests(unittest.TestCase):
         )
         self.assertEqual("blocked", report["decision"])
 
+    def test_marker_rename_does_not_equate_context_dependent_iota(self):
+        report = self.assess(
+            "kv/format.go",
+            "const (\n snapshotVersion = iota\n)",
+            "const (\n _ = iota\n SnapshotVersion = iota\n)",
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_does_not_prove_symbolic_initializer_values(self):
+        report = self.assess(
+            "kv/format.go",
+            "const snapshotVersion = baseVersion\nconst baseVersion = 1",
+            "const SnapshotVersion = baseVersion\nconst baseVersion = 2",
+        )
+        self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),
