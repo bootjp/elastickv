@@ -53,7 +53,7 @@
                  {:type :invoke :process 0 :f :zrange-all :index 4}
                  {:type :ok     :process 0 :f :zrange-all :value [["m1" 1.0]] :index 5}]
         result  (run-checker history)]
-    (is (:valid? result) (str "expected valid, got: " result))))
+    (is (true? (:valid? result)) (str "expected valid, got: " result))))
 
 (deftest info-zincrby-allows-derived-score
   ;; ZINCRBY whose response was lost (:info) still has a known delta. A
@@ -65,7 +65,7 @@
                  {:type :ok     :process 0 :f :zrange-all :value [["m1" 6.0]] :index 4}
                  {:type :info   :process 1 :f :zincrby :value ["m1" 5] :index 5}]
         result  (run-checker history)]
-    (is (:valid? result) (str "expected valid, got: " result))))
+    (is (true? (:valid? result)) (str "expected valid, got: " result))))
 
 (deftest score-mismatch-is-detected-when-no-uncertainty
   ;; Sanity check: with all ops :ok and no concurrency, an obviously
@@ -112,7 +112,7 @@
                  {:type :ok     :process 1 :f :zincrby :value ["m1" 3.0] :index 6}
                  {:type :ok     :process 2 :f :zincrby :value ["m1" 6.0] :index 7}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected reachable prefix for >=2 concurrent ZINCRBYs, got: " result))))
 
 (deftest no-op-zrem-alone-does-not-false-positive
@@ -125,7 +125,7 @@
                  {:type :ok     :process 1 :f :zrange-all :value [] :index 2}
                  {:type :ok     :process 0 :f :zrem :value ["never-added" false] :index 3}]
         result  (run-checker history)]
-    (is (:valid? result) (str "expected valid, got: " result))))
+    (is (true? (:valid? result)) (str "expected valid, got: " result))))
 
 (deftest no-op-zrem-does-not-admit-impossible-absence
   ;; If ZADD and ZREM overlap, a ZREM returning 0 constrains the ZREM to
@@ -195,7 +195,7 @@
                  {:type :ok     :process 2 :f :zrange-all
                   :value [["m1" 5.0]] :index 5}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected valid under overlapping-writes relaxation, got: " result))))
 
 (deftest overlapping-base-zadds-are-enumerated-before-tail-zincrby
@@ -214,7 +214,7 @@
                  {:type :ok     :process 3 :f :zrange-all
                   :value [["m1" 3.0]] :index 7}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected base ZADD order score 2 -> ZINCRBY +1 to be valid, got: "
              result))))
 
@@ -235,7 +235,7 @@
                  {:type :ok     :process 2 :f :zrange-all
                   :value [["m1" 6.0]] :index 5}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected :info-before-read derived score to be valid, got: " result))))
 
 (deftest pre-read-info-zincrby-can-feed-later-ok-zincrby
@@ -250,7 +250,7 @@
                  {:type :ok     :process 2 :f :zrange-all
                   :value [["m1" 6.0]] :index 5}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected earlier :info increment to remain admissible, got: "
              result))))
 
@@ -269,15 +269,12 @@
                  {:type :ok     :process 3 :f :zrange-all
                   :value [["m1" 35.0]] :index 7}]
         result (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected dependent :info ZADD to remain admissible, got: "
              result))))
 
-(deftest pre-read-info-zincrby-superseded-by-later-zadd
-  ;; A pre-read :info ZINCRBY is uncertainty only until a later committed
-  ;; state-changing op strictly follows it before the read. The later ZADD
-  ;; overwrites any possible increment outcome, so an arbitrary score must
-  ;; be rejected.
+(deftest late-increment-cannot-produce-arbitrary-score
+  ;; Applying +5 before or after ZADD 2 cannot produce 42.
   (let [history [{:type :invoke :process 0 :f :zincrby :value ["m1" 5] :index 0}
                  {:type :info   :process 0 :f :zincrby :value ["m1" 5] :index 1}
                  {:type :invoke :process 1 :f :zadd    :value ["m1" 2] :index 2}
@@ -413,7 +410,7 @@
                         :value [] :index 5})]
     (is (not (:valid? (run-checker hist-present)))
         "expected read observing ZADD's outcome to be rejected")
-    (is (:valid? (run-checker hist-absent))
+    (is (true? (:valid? (run-checker hist-absent)))
         "expected read observing ZREM's outcome (absent) to be accepted")))
 
 (deftest info-zrem-concurrent-with-read-allows-missing-member
@@ -431,7 +428,7 @@
                  {:type :ok     :process 0 :f :zrange-all :value [] :index 4}
                  {:type :info   :process 1 :f :zrem :value "m1" :index 5}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected :info ZREM to make absence acceptable, got: " result))))
 
 (deftest info-zincrby-does-not-flag-zrangebyscore-completeness
@@ -452,7 +449,7 @@
                  {:type :ok     :process 2 :f :zrangebyscore
                   :value {:bounds [0.0 10.0] :members []} :index 5}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected :info ZINCRBY to skip completeness, got: " result))))
 
 (deftest zrangebyscore-completeness-still-detects-truly-missing-member
@@ -627,7 +624,7 @@
                  {:type :ok     :process 1 :f :zrange-all
                   :value [["m1" 6.0]] :index 7}]
         result  (run-checker history)]
-    (is (:valid? result)
+    (is (true? (:valid? result))
         (str "expected chain-tail score to be accepted, got: " result))))
 
 (deftest committed-zincrby-return-values-constrain-final-score
@@ -655,7 +652,7 @@
                   :value [["m1" 6.0]] :index 7})]
     (is (not (:valid? (run-checker read-a)))
         "expected B's intermediate return value (4.0) to be rejected")
-    (is (:valid? (run-checker read-b))
+    (is (true? (:valid? (run-checker read-b)))
         "expected A's final return value (6.0) to be accepted")))
 
 (deftest zadd-resets-zincrby-chain
@@ -682,7 +679,7 @@
                    {:type :invoke :process 1 :f :zrange-all :index 8}
                    {:type :ok     :process 1 :f :zrange-all
                     :value [["m1" 3.0]] :index 9})]
-    (is (:valid? (run-checker read-ok))
+    (is (true? (:valid? (run-checker read-ok)))
         "expected post-reset chain tail (11.0) to be accepted")
     (is (not (:valid? (run-checker read-bad)))
         "expected pre-reset intermediate (3.0) to be flagged")))
@@ -703,7 +700,7 @@
                     {:type :invoke :process 2 :f :zrange-all :index 4}
                     {:type :ok     :process 2 :f :zrange-all
                      :value [["m1" 1.0]] :index 5})]
-    (is (:valid? (run-checker read-zadd))
+    (is (true? (:valid? (run-checker read-zadd)))
         "expected ZADD's final score to be accepted")
     (is (not (:valid? (run-checker read-incr)))
         "expected ZINCRBY's pre-ZADD return to be rejected")))
@@ -757,7 +754,7 @@
                       {:type :invoke :process 3 :f :zrange-all :index 6}
                       {:type :ok     :process 3 :f :zrange-all
                        :value [["m1" 3.0]] :index 7})]
-    (is (:valid? (run-checker read-tail))
+    (is (true? (:valid? (run-checker read-tail)))
         "expected negative-delta final tail to be accepted")
     (is (not (:valid? (run-checker read-prefix)))
         "expected intermediate negative-delta return to be rejected")))
@@ -826,7 +823,7 @@
                  {:type :invoke :process 3 :f :zrange-all :index 6}
                  {:type :ok     :process 3 :f :zrange-all
                   :value [["m1" 3.0]] :index 7})]
-    (is (:valid? (run-checker read-6))
+    (is (true? (:valid? (run-checker read-6)))
         "expected 6.0 (one linearization) to be accepted")
     (is (not (:valid? (run-checker read-3)))
         "expected 3.0 intermediate return value to be rejected")))
@@ -845,7 +842,7 @@
                  {:type :invoke :process 3 :f :zrange-all                :index 6}
                  {:type :ok     :process 3 :f :zrange-all
                   :value [["m1" 3.0]] :index 7}]]
-    (is (:valid? (run-checker history))
+    (is (true? (:valid? (run-checker history)))
         "expected overlapping base mutation to remain reorderable with the tail")))
 
 (deftest later-read-cannot-switch-overlapping-write-order
@@ -930,6 +927,17 @@
     (is (false? (:valid? impossible)))
     (is (contains? (:errors-by-kind impossible) :unstable-read-without-mutation))))
 
+(deftest knossos-timeout-is-not-a-proven-safety-violation
+  (doseq [[score expected] [[1.0 :unknown] [999.0 false]]]
+    (let [history [{:type :invoke :process 0 :f :zadd :value ["m1" 1] :index 0}
+                   {:type :info :process 0 :f :zadd :value ["m1" 1] :index 1}
+                   {:type :invoke :process 1 :f :zrange-all :index 2}
+                   {:type :ok :process 1 :f :zrange-all :value [["m1" score]] :index 3}]
+          result (with-redefs-fn {#'workload/check-indeterminate-mutations
+                                  (fn [& _] {:kind :inconclusive-zadd-history :cause :timeout})}
+                   #(run-checker history))]
+      (is (= expected (:valid? result)) (pr-str result)))))
+
 (deftest oversized-timed-out-zadd-search-remains-inconclusive
   (let [history (mapv #(assoc %1 :index %2)
                       (concat
@@ -970,14 +978,14 @@
   (with-open [reader (io/reader "test/fixtures/redis-zset-read-budget-m6.edn")]
     (mapv edn/read-string (line-seq reader))))
 
-(deftest long-uncertain-history-does-not-claim-a-proof-after-budget-exhaustion
-  ;; Retaining timed-out increments and removals expands this fixture's
-  ;; possible orders beyond the fixed search budget. Do not certify it.
+(deftest long-uncertain-history-remains-inconclusive-at-the-search-budget
+  ;; This is the member-local part of the scheduled Jepsen history whose
+  ;; completed read at index 5169 exhausted the checker's 4096-state budget.
   (let [result (run-checker (long-uncertain-zset-history))]
     (is (= :unknown (:valid? result)) (pr-str result))
-    (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))))
+    (is (= :zset-search-limit (:reason result)))))
 
-(deftest modified-long-uncertain-history-is-not-certified
+(deftest modified-long-uncertain-history-is-never-certified
   (let [history (mapv (fn [op]
                         (if (= 5169 (:index op))
                           (assoc op :value [["m6" 999.0]])
@@ -985,6 +993,7 @@
                       (long-uncertain-zset-history))
         result (run-checker history)]
     (is (= :unknown (:valid? result)) (pr-str result))
+    (is (= :zset-search-limit (:reason result)))
     (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))))
 
 (deftest range-reads-cannot-switch-overlapping-write-order
@@ -1018,7 +1027,7 @@
                  {:type :ok     :process 0 :f :zadd         :value ["m1" 1] :index 1}
                  {:type :invoke :process 1 :f :zrem         :value "m1"     :index 2}
                  {:type :info   :process 1 :f :zrem
-                  :value "m1" :error "conn reset" :index 3}
+                  :value "m1" :error "reply lost" :index 3}
                  {:type :invoke :process 2 :f :zrangebyscore
                   :value [0.0 10.0] :index 4}
                  {:type :ok     :process 2 :f :zrangebyscore
@@ -1036,7 +1045,38 @@
                            :value {:bounds [0.0 10.0]
                                    :members [["m1" 1.0]]} :index 9}])]
     (is (true? (:valid? (run-checker history))))
-    (is (false? (:valid? (run-checker reappeared))))))
+    (is (false? (:valid? (run-checker reappeared))))
+    (is (false? (:valid? (run-checker (assoc-in history [3 :type] :fail)))))))
+
+(deftest proven-read-errors-survive-later-search-budget-exhaustion
+  (let [writes (concat [{:type :invoke :process 0 :f :zadd :value ["m1" 1]}
+                        {:type :info :process 0 :f :zadd :value ["m1" 1]}]
+                       (mapcat (fn [p] [{:type :invoke :process p :f :zadd :value ["m1" 1]}
+                                        {:type :ok :process p :f :zadd :value ["m1" 1]}])
+                               (range 1 97)))
+        malformed [{:type :invoke :process 100 :f :zrange-all}
+                   {:type :ok :process 100 :f :zrange-all
+                    :value {:malformed? true :error "invalid reply"}}]
+        unsorted [{:type :invoke :process 100 :f :zrange-all}
+                  {:type :ok :process 100 :f :zrange-all :value [["m2" 2.0] ["m1" 1.0]]}]]
+    (doseq [[events kind] [[(concat malformed writes) :malformed-read]
+                          [(concat writes unsorted) :unsorted]]]
+      (let [result (run-checker (mapv #(assoc %1 :index %2) events (range)))]
+        (is (false? (:valid? result)) (pr-str result))
+        (is (contains? (:errors-by-kind result) kind) (pr-str result))))))
+
+(deftest overlapping-reads-must-return-the-same-exact-score-without-a-write
+  (let [a 1.0, b 1.0000000005]
+    (doseq [[left right expected] [[a b false] [a a true] [b b true]]]
+      (let [history [{:type :invoke :process 0 :f :zadd :value ["m1" a] :index 0}
+                     {:type :invoke :process 1 :f :zadd :value ["m1" b] :index 1}
+                     {:type :ok :process 0 :f :zadd :value ["m1" a] :index 2}
+                     {:type :ok :process 1 :f :zadd :value ["m1" b] :index 3}
+                     {:type :invoke :process 2 :f :zrange-all :index 4}
+                     {:type :invoke :process 3 :f :zrange-all :index 5}
+                     {:type :ok :process 2 :f :zrange-all :value [["m1" left]] :index 6}
+                     {:type :ok :process 3 :f :zrange-all :value [["m1" right]] :index 7}]]
+        (is (= expected (:valid? (run-checker history))) (str [left right]))))))
 
 (deftest zrange-all-uses-one-prefix-across-members
   ;; Seeing m1's concurrent ZADD forces the read prefix past any successful
@@ -1108,7 +1148,7 @@
                  {:type :ok     :process 1 :f :zrangebyscore
                   :value {:bounds [0.0 10.0]
                           :members [["m1" 1.0]]} :index 5}]]
-    (is (:valid? (run-checker history)))))
+    (is (true? (:valid? (run-checker history))))))
 
 (deftest zrangebyscore-prefix-check-detects-stale-in-range-predecessor
   ;; A predecessor may be optional for omission because its forced state is
@@ -1629,3 +1669,38 @@
         clojure.lang.ExceptionInfo
         #"odd element count"
         (#'workload/parse-withscores ["m1" "1.0" "m2-dangling"]))))
+
+(deftest mutation-replies-still-constrain-the-tail-after-the-last-read
+  (let [op (fn [p type f value] {:process p :type type :f f :value value})
+        add [(op 0 :invoke :zadd ["m" 1]) (op 0 :ok :zadd ["m" 1])]
+        read [(op 0 :invoke :zrange-all nil) (op 0 :ok :zrange-all [["m" 1.0]])]
+        rem [(op 0 :invoke :zrem "m") (op 0 :ok :zrem ["m" false])]
+        failed-final [(op 0 :invoke :zrange-all nil) (op 0 :info :zrange-all nil)]
+        check (fn [middle] (run-checker (map-indexed #(assoc %2 :index %1)
+                                                      (concat add read middle failed-final))))]
+    (is (false? (:valid? (check rem))))
+    (is (true? (:valid? (check [(op 1 :invoke :zrem "m") (first rem)
+                         (second rem) (op 1 :ok :zrem ["m" true])]))))
+    (is (true? (:valid? (check (concat [(op 1 :invoke :zrem "m") (op 1 :info :zrem nil)] rem)))))))
+
+(deftest timed-out-removal-can-explain-a-later-noop
+  (let [op (fn [p type f value] {:process p :type type :f f :value value})
+        start [(op 0 :invoke :zrange-all nil) (op 0 :ok :zrange-all [])]
+        remove [(op 1 :invoke :zrem "m") (op 1 :info :zrem nil)]
+        tail [(op 2 :invoke :zadd ["m" 1]) (op 2 :ok :zadd ["m" 1])
+              (op 3 :invoke :zrem "m") (op 3 :ok :zrem ["m" false])]
+        valid? #(->> (concat start % tail) (map-indexed (fn [i o] (assoc o :index i)))
+                     run-checker :valid?)]
+    (is (true? (valid? remove)))
+    (is (false? (valid? [])))))
+
+(deftest one-unknown-increment-cannot-explain-two-incompatible-reads
+  (let [h [{:process 0 :type :invoke :f :zincrby :value ["m" 1]}
+           {:process 0 :type :info :f :zincrby}
+           {:process 1 :type :invoke :f :zrange-all}
+           {:process 1 :type :ok :f :zrange-all :value [["m" 1.0]]}
+           {:process 1 :type :invoke :f :zrange-all}
+           {:process 1 :type :ok :f :zrange-all :value []}]
+        check (fn [h] (:valid? (run-checker (map-indexed #(assoc %2 :index %1) h))))]
+    (is (false? (check h)))
+    (is (true? (check (assoc-in h [5 :value] [["m" 1.0]]))))))

@@ -140,6 +140,7 @@ var layerRules = []layerRule{
 // clusterbootstrap -> server. Widening an allowlist is a layering
 // decision: prefer inverting the dependency.
 var importAllowlists = []layerRule{
+	{Dir: "jepsen/tools/write-skew-wal", Only: []string{"proto"}, Why: "offline Jepsen WAL diagnostics decode protocol records without depending on server wiring"},
 	{Dir: "internal/loadtest", Exact: true, Only: []string{"proto"}, Why: "the production load client uses only the public wire API"},
 	// Data plane, bottom up.
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},
