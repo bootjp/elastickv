@@ -399,6 +399,8 @@ message CleanupMigrationRequest {
   // Versioned namespace activation/prejoin control. Never propose until every
   // apply member (including learners) acknowledged support at this ConfChange.
   bytes namespace_admission = 21;
+  // Prevent a source cleanup from being replayed against a returning owner.
+  uint64 expected_source_group_id = 22;
 }
 
 message CleanupMigrationResponse {
@@ -480,6 +482,8 @@ message ProbeMigrationStateResponse {
   uint32 online_capture_version = 13;
   // Resume nonce for this job's capture session before ownership activation.
   string online_source_generation = 14;
+  // Durable row-generation activation, not merely local binary support.
+  bool version_adoption_active = 15;
 }
 
 message IssueMigrationTimestampRequest {}

@@ -97,12 +97,13 @@ type PrefixDelete struct {
 // MVCCVersion is a raw committed MVCC version for range migration.
 // Unlike scan results, it preserves tombstones and TTL expiry metadata.
 type MVCCVersion struct {
-	Key       []byte
-	CommitTS  uint64
-	Tombstone bool
-	Value     []byte
-	KeyFamily uint32
-	ExpireAt  uint64
+	Key           []byte
+	CommitTS      uint64
+	Tombstone     bool
+	Value         []byte
+	KeyFamily     uint32
+	ExpireAt      uint64
+	adoptionEpoch uint64
 }
 
 // ExportVersionsOptions selects a raw MVCC-version export window.
@@ -122,6 +123,7 @@ type ExportVersionsOptions struct {
 	AcceptVersion   func(key []byte, value []byte) bool
 	includeRetired  bool
 	retirement      *versionRetirementState
+	reclamation     *versionRetirementReclamation
 }
 
 // ExportVersionsResult is one resumable chunk of raw MVCC versions.
@@ -150,6 +152,8 @@ type ImportVersionsOptions struct {
 	Cursor       []byte
 	// LogicalKey maps a staged key to the public key whose version it carries.
 	LogicalKey func([]byte) []byte
+	// Only the typed migration FSM may stage retired versions privately.
+	AllowRetiredStaging bool
 	// AllowLegacyVersionOverwrite preserves replay of migration entries that
 	// preceded replicated version identity protection.
 	AllowLegacyVersionOverwrite bool
@@ -165,8 +169,9 @@ type ImportVersionsResult struct {
 // PromoteVersionsOptions atomically copies staged MVCC versions to their
 // target keys and physically removes the staged versions.
 type PromoteVersionsOptions struct {
-	OnlineGuard *OnlineMaintenanceGuard
-	JobID       uint64
+	AdoptionAuthority func(MVCCVersion, VersionRetirement) error
+	OnlineGuard       *OnlineMaintenanceGuard
+	JobID             uint64
 	// AppliedIndex is the optional Raft entry index to bundle with Pebble
 	// promotion batches as metaAppliedIndex. Zero leaves the meta key unchanged.
 	AppliedIndex    uint64
@@ -206,6 +211,7 @@ type PromotionState struct {
 // by the migration bracket filter. It is cursor-resumable and is used only
 // after ownership has moved or while abandoning an unpublished migration.
 type CleanupVersionsOptions struct {
+	Retirement      *VersionRetirement
 	OnlineGuard     *OnlineMaintenanceGuard
 	JobID           uint64
 	AppliedIndex    uint64

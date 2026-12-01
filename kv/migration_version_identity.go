@@ -14,7 +14,11 @@ import (
 )
 
 var migrationVersionIdentityKey = []byte("migration-version-identity")
-var migrationVersionIdentityValue = []byte{2}
+
+const migrationIdentityRetirementVersion byte = 2
+const migrationIdentityAdoptionVersion byte = 3
+
+var migrationVersionIdentityValue = []byte{migrationIdentityAdoptionVersion}
 
 var errMigrationRetirementActivationBusy = errors.New("migration retirement activation overlaps a membership reservation")
 
@@ -38,6 +42,11 @@ func MigrationVersionIdentityEnabled(ctx context.Context, st store.MVCCStore) (b
 
 func MigrationVersionRetirementEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
 	version, err := migrationVersionIdentityVersion(ctx, st)
+	return version >= migrationIdentityRetirementVersion, err
+}
+
+func MigrationVersionAdoptionEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
+	version, err := migrationVersionIdentityVersion(ctx, st)
 	return version == migrationVersionIdentityValue[0], err
 }
 
@@ -53,7 +62,7 @@ func migrationVersionIdentityVersion(ctx context.Context, st store.MVCCStore) (b
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
-	if len(value) != 1 || (value[0] != 1 && value[0] != migrationVersionIdentityValue[0]) {
+	if len(value) != 1 || value[0] < 1 || value[0] > migrationVersionIdentityValue[0] {
 		return 0, errors.New("invalid migration version identity marker")
 	}
 	return value[0], nil
@@ -61,9 +70,12 @@ func migrationVersionIdentityVersion(ctx context.Context, st store.MVCCStore) (b
 
 func (f *kvFSM) applyMigrationVersionIdentityActivation(ctx context.Context, data []byte) any {
 	version := migrationVersionIdentityValue[0]
-	if bytes.Equal(data, []byte(raftengine.LegacyMigrationVersionIdentityFrame)) {
+	switch {
+	case bytes.Equal(data, []byte(raftengine.LegacyMigrationVersionIdentityFrame)):
 		version = 1
-	} else if !bytes.Equal(data, []byte(raftengine.MigrationVersionIdentityFrame)) {
+	case bytes.Equal(data, []byte(raftengine.RetirementMigrationVersionIdentityFrame)):
+		version = migrationIdentityRetirementVersion
+	case !bytes.Equal(data, []byte(raftengine.MigrationVersionIdentityFrame)):
 		return haltErr(errors.Mark(errors.New("invalid migration version identity frame"), ErrRaftEntryApply))
 	}
 	err := f.persistMigrationVersionIdentity(ctx, version)
@@ -111,15 +123,24 @@ func (f *kvFSM) stageMigrationVersionIdentity(ctx context.Context, metadata stor
 	if err != nil || current >= version {
 		return err
 	}
-	if version == migrationVersionIdentityValue[0] {
-		if err := f.stageRetirementReaderFloor(ctx, metadata); err != nil {
+	if version >= migrationIdentityRetirementVersion {
+		if err := f.stageRetirementReaderFloor(ctx, metadata, version); err != nil {
 			return err
+		}
+	}
+	if version >= migrationIdentityAdoptionVersion {
+		retirement, ok := f.store.(store.VersionRetirementStore)
+		if !ok {
+			return errors.WithStack(store.ErrVersionRetirementUnavailable)
+		}
+		if err := retirement.StageVersionAdoptionActivation(ctx); err != nil {
+			return errors.WithStack(err)
 		}
 	}
 	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, []byte{version}))
 }
 
-func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.RaftControlMetadataStore) error {
+func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.RaftControlMetadataStore, version byte) error {
 	// Embedded, unprotected FSMs do not advertise production capability. Native
 	// protected groups persist the reader floor with activation so old binaries
 	// reject recovery even if the activating log frame was snapshotted away.
@@ -130,13 +151,17 @@ func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.R
 	if err != nil {
 		return err
 	}
-	if policy.Version == raftbootstrap.PolicyRetirementVersion {
+	floor := raftbootstrap.PolicyRetirementVersion
+	if version >= migrationIdentityAdoptionVersion {
+		floor = raftbootstrap.PolicyAdoptionVersion
+	}
+	if policy.Version >= floor {
 		return nil
 	}
 	if policy.Reservation != nil {
 		return errors.WithStack(errMigrationRetirementActivationBusy)
 	}
-	policy.Version = raftbootstrap.PolicyRetirementVersion
+	policy.Version = floor
 	data, err := raftbootstrap.MarshalPolicyRecord(policy)
 	if err != nil {
 		return errors.WithStack(err)

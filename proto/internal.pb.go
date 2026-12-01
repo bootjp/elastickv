@@ -2598,8 +2598,10 @@ type CleanupMigrationRequest struct {
 	// Versioned namespace activation/prejoin control. Never propose until every
 	// apply member (including learners) acknowledged support at this ConfChange.
 	NamespaceAdmission []byte `protobuf:"bytes,21,opt,name=namespace_admission,json=namespaceAdmission,proto3" json:"namespace_admission,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Prevent a source cleanup from being replayed against a returning owner.
+	ExpectedSourceGroupId uint64 `protobuf:"varint,22,opt,name=expected_source_group_id,json=expectedSourceGroupId,proto3" json:"expected_source_group_id,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CleanupMigrationRequest) Reset() {
@@ -2777,6 +2779,13 @@ func (x *CleanupMigrationRequest) GetNamespaceAdmission() []byte {
 		return x.NamespaceAdmission
 	}
 	return nil
+}
+
+func (x *CleanupMigrationRequest) GetExpectedSourceGroupId() uint64 {
+	if x != nil {
+		return x.ExpectedSourceGroupId
+	}
+	return 0
 }
 
 type CleanupMigrationResponse struct {
@@ -3117,8 +3126,10 @@ type ProbeMigrationStateResponse struct {
 	OnlineCaptureVersion      uint32 `protobuf:"varint,13,opt,name=online_capture_version,json=onlineCaptureVersion,proto3" json:"online_capture_version,omitempty"`
 	// Resume nonce for this job's capture session before ownership activation.
 	OnlineSourceGeneration string `protobuf:"bytes,14,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Durable row-generation activation, not merely local binary support.
+	VersionAdoptionActive bool `protobuf:"varint,15,opt,name=version_adoption_active,json=versionAdoptionActive,proto3" json:"version_adoption_active,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *ProbeMigrationStateResponse) Reset() {
@@ -3247,6 +3258,13 @@ func (x *ProbeMigrationStateResponse) GetOnlineSourceGeneration() string {
 		return x.OnlineSourceGeneration
 	}
 	return ""
+}
+
+func (x *ProbeMigrationStateResponse) GetVersionAdoptionActive() bool {
+	if x != nil {
+		return x.VersionAdoptionActive
+	}
+	return false
 }
 
 type IssueMigrationTimestampRequest struct {
@@ -4911,7 +4929,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fdescriptor_hash\x18\f \x01(\fR\x0edescriptorHash\x12*\n" +
 	"\x11write_floor_known\x18\r \x01(\bR\x0fwriteFloorKnown\x124\n" +
 	"\x16source_tracker_version\x18\x0e \x01(\x04R\x14sourceTrackerVersion\x120\n" +
-	"\x14source_applied_index\x18\x0f \x01(\x04R\x12sourceAppliedIndex\"\x86\a\n" +
+	"\x14source_applied_index\x18\x0f \x01(\x04R\x12sourceAppliedIndex\"\xbf\a\n" +
 	"\x17CleanupMigrationRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12)\n" +
 	"\x04mode\x18\x02 \x01(\x0e2\x15.MigrationCleanupModeR\x04mode\x12\x1f\n" +
@@ -4937,7 +4955,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x1brequire_configuration_index\x18\x12 \x01(\bR\x19requireConfigurationIndex\x126\n" +
 	"\townership\x18\x13 \x01(\v2\x18.MigrationOwnershipProofR\townership\x121\n" +
 	"\x14partition_transition\x18\x14 \x01(\fR\x13partitionTransition\x12/\n" +
-	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\"\xe1\x01\n" +
+	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\x127\n" +
+	"\x18expected_source_group_id\x18\x16 \x01(\x04R\x15expectedSourceGroupId\"\xe1\x01\n" +
 	"\x18CleanupMigrationResponse\x12\x1f\n" +
 	"\vnext_cursor\x18\x01 \x01(\fR\n" +
 	"nextCursor\x12\x12\n" +
@@ -4972,7 +4991,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fonline_sequence\x18\x15 \x01(\x04R\x0eonlineSequence\x12!\n" +
 	"\fonline_ready\x18\x16 \x01(\bR\vonlineReady\x124\n" +
 	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\x12#\n" +
-	"\rretirement_id\x18\x18 \x01(\tR\fretirementId\"\xee\x05\n" +
+	"\rretirement_id\x18\x18 \x01(\tR\fretirementId\"\xa6\x06\n" +
 	"\x1bProbeMigrationStateResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12'\n" +
 	"\x0fcatalog_version\x18\x02 \x01(\x04R\x0ecatalogVersion\x12&\n" +
@@ -4988,7 +5007,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x1bnamespace_admission_version\x18\v \x01(\rR\x19namespaceAdmissionVersion\x120\n" +
 	"\x14partition_receipt_id\x18\f \x01(\fR\x12partitionReceiptId\x124\n" +
 	"\x16online_capture_version\x18\r \x01(\rR\x14onlineCaptureVersion\x128\n" +
-	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\" \n" +
+	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\x126\n" +
+	"\x17version_adoption_active\x18\x0f \x01(\bR\x15versionAdoptionActive\" \n" +
 	"\x1eIssueMigrationTimestampRequest\"e\n" +
 	"\x1fIssueMigrationTimestampResponse\x12\x1c\n" +
 	"\ttimestamp\x18\x01 \x01(\x04R\ttimestamp\x12$\n" +

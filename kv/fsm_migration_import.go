@@ -74,6 +74,10 @@ func (f *kvFSM) applyMigrationImportBatch(ctx context.Context, req *pb.ImportRan
 	}
 	opts.LogicalKey = migrationImportLogicalKey
 	opts.AllowLegacyVersionOverwrite = !protected
+	opts.AllowRetiredStaging, err = MigrationVersionAdoptionEnabled(ctx, f.store)
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationImportApply))
+	}
 	result, err := f.store.ImportVersionsRaft(ctx, opts)
 	if err != nil {
 		if isMigrationImportOrdinaryApplyError(err) {

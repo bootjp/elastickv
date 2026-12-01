@@ -271,6 +271,7 @@ message RaftAdminStatusResponse {
   bool supports_version_cas = 14;
   bool supports_replicated_catalog_cas = 15;
   bool supports_version_retirement = 16;
+  bool supports_version_adoption = 17;
 }
 
 message RaftAdminConfigurationRequest {}

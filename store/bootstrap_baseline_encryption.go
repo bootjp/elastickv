@@ -45,7 +45,7 @@ func (d *OfflineBaselineDecoder) canonicalStoredValue(key, value []byte) ([]byte
 	if err != nil {
 		return nil, errors.Wrap(err, "offline stored-value header")
 	}
-	if IsRaftControlMetadataKey(key) && (sv.Tombstone || sv.ExpireAt != 0) {
+	if IsRaftControlMetadataKey(key) && (sv.Tombstone || sv.ExpireAt != 0 || sv.AdoptionEpoch != 0) {
 		return nil, errors.WithStack(ErrBootstrapBaselineInvalid)
 	}
 	// Use the exact runtime AAD/header, rebadging defense and bounded V2
@@ -59,7 +59,7 @@ func (d *OfflineBaselineDecoder) canonicalStoredValue(key, value []byte) ([]byte
 	if err != nil {
 		return nil, errors.Wrap(err, "offline stored-value decompression")
 	}
-	return encodeValue(plain, sv.Tombstone, sv.ExpireAt, encStateCleartext), nil
+	return encodeAdoptedValue(plain, sv.Tombstone, sv.ExpireAt, encStateCleartext, sv.AdoptionEpoch), nil
 }
 
 // ProbeBootstrapBaselineSnapshotWithDecoder hashes every authenticated logical

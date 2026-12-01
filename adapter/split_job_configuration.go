@@ -60,6 +60,10 @@ func (s *DistributionServer) bindSplitSourceCleanup(ctx context.Context, job dis
 	}
 	req.RequireConfigurationIndex = true
 	req.ExpectedConfigurationIndex = index
+	req.ExpectedSourceGroupId, err = s.splitJobSourceGroupID(ctx, job)
+	if err != nil {
+		return err
+	}
 	return nil
 }
 

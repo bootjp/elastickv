@@ -24,10 +24,29 @@ func (f *kvFSM) VersionRetirementReady() error {
 	if !f.versionRetirementConfigured {
 		return errors.WithStack(store.ErrVersionRetirementUnavailable)
 	}
+	active, err := MigrationVersionAdoptionEnabled(context.Background(), f.store)
+	if err != nil {
+		return err
+	}
+	if active {
+		retirement, ok := f.store.(store.VersionRetirementStore)
+		if !ok {
+			return errors.WithStack(store.ErrVersionRetirementUnavailable)
+		}
+		return errors.WithStack(retirement.VersionAdoptionReady(context.Background()))
+	}
 	return nil
 }
 
 func compileMigrationRetirementSelector(data []byte) (func([]byte, []byte) bool, error) {
+	request, err := decodeMigrationRetirementSelector(data)
+	if err != nil {
+		return nil, err
+	}
+	return migrationCleanupOptionsFromProto(request, 0).AcceptVersion, nil
+}
+
+func decodeMigrationRetirementSelector(data []byte) (*pb.CleanupMigrationRequest, error) {
 	if len(data) == 0 || data[0] != migrationRetirementSelectorVersion {
 		return nil, errors.WithStack(store.ErrVersionRetirementUnavailable)
 	}
@@ -38,7 +57,7 @@ func compileMigrationRetirementSelector(data []byte) (func([]byte, []byte) bool,
 	if len(request.ProtoReflect().GetUnknown()) != 0 {
 		return nil, errors.WithStack(store.ErrVersionRetirementUnavailable)
 	}
-	return migrationCleanupOptionsFromProto(request, 0).AcceptVersion, nil
+	return request, nil
 }
 
 func encodeMigrationRetirementSelector(req *pb.CleanupMigrationRequest) ([]byte, error) {
@@ -73,6 +92,9 @@ func (f *kvFSM) prepareMigrationVersionRetirement(ctx context.Context, req *pb.C
 	if req.GetMaxCommitTs() == 0 || !req.GetRequireConfigurationIndex() || f.shardGroupID == 0 {
 		return nil, nil, errors.WithStack(store.ErrVersionRetirementUnavailable)
 	}
+	if err := f.validateRetirementSourceGroup(ctx, req); err != nil {
+		return nil, nil, err
+	}
 	if err := f.verifyRetirementSourceSessions(ctx, req); err != nil {
 		return nil, nil, err
 	}
@@ -93,6 +115,17 @@ func (f *kvFSM) prepareMigrationVersionRetirement(ctx context.Context, req *pb.C
 		JobID: req.GetJobId(), GroupID: f.shardGroupID, ConfigurationIndex: req.GetExpectedConfigurationIndex(), Generation: generation,
 		CommitCeiling: req.GetMaxCommitTs(), StartKey: bytes.Clone(req.GetRangeStart()), EndKey: bytes.Clone(req.GetRangeEnd()), Selector: selector,
 	}, nil
+}
+
+func (f *kvFSM) validateRetirementSourceGroup(ctx context.Context, req *pb.CleanupMigrationRequest) error {
+	adopting, err := MigrationVersionAdoptionEnabled(ctx, f.store)
+	if err != nil {
+		return err
+	}
+	if adopting && req.GetExpectedSourceGroupId() != f.shardGroupID {
+		return errors.WithStack(store.ErrMigrationOwnership)
+	}
+	return nil
 }
 
 func privateMigrationRetirement(req *pb.CleanupMigrationRequest) bool {
@@ -134,7 +167,15 @@ func (f *kvFSM) migrationRetirementGeneration(ctx context.Context, req *pb.Clean
 	if err != nil || len(proofs) == 0 {
 		return "", errors.Wrap(errors.Join(store.ErrMigrationOwnership, err), "retirement requires replicated ownership lineage")
 	}
-	identities, err := retirementProofIdentities(view, proofs, f.shardGroupID)
+	adopting, err := MigrationVersionAdoptionEnabled(ctx, f.store)
+	if err != nil {
+		return "", err
+	}
+	var jobID uint64
+	if adopting {
+		jobID = req.GetJobId()
+	}
+	identities, err := retirementProofIdentities(view, proofs, f.shardGroupID, jobID)
 	if err != nil {
 		return "", err
 	}
@@ -147,13 +188,17 @@ func (f *kvFSM) migrationRetirementGeneration(ctx context.Context, req *pb.Clean
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func retirementProofIdentities(view store.MigrationServingState, proofs []migrationAdmissionProof, groupID uint64) ([]string, error) {
+func retirementProofIdentities(view store.MigrationServingState, proofs []migrationAdmissionProof, groupID, jobID uint64) ([]string, error) {
 	identities := make([]string, 0, len(proofs))
 	for _, proof := range proofs {
-		if proof.Generation == "" || proof.LocalGroupID != groupID || !proof.evidenceValid(view) {
+		if proof.Generation == "" || proof.LocalGroupID != groupID || !retirementProofJobMatches(proof, jobID) || !proof.evidenceValid(view) {
 			return nil, errors.WithStack(store.ErrMigrationOwnership)
 		}
 		identities = append(identities, proof.Generation+"/"+proof.identity)
 	}
 	return identities, nil
+}
+
+func retirementProofJobMatches(proof migrationAdmissionProof, jobID uint64) bool {
+	return jobID == 0 || proof.JobID == jobID
 }

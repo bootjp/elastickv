@@ -440,7 +440,7 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 	}
 	// A control read from an old configuration must never be stamped with a
 	// newer configuration after the store read completes.
-	configurationBoundControl := req.GetRequireConfigurationIndex() && (req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED || req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS)
+	configurationBoundControl := configurationBoundMigrationProbe(req)
 	var controlConfiguration uint64
 	if configurationBoundControl {
 		controlConfiguration = i.migrationAppliedConfigurationIndex()
@@ -450,6 +450,9 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 		return nil, err
 	}
 	i.decorateOnlineMigrationProbe(ctx, req, resp)
+	if err := i.decorateVersionAdoptionProbe(ctx, resp); err != nil {
+		return nil, err
+	}
 	resp.NamespaceAdmissionVersion = i.migrationNamespaceProtocolVersion()
 	i.decorateMigrationTransferCapability(req, resp)
 	i.bindMigrationProbeConfiguration(req, resp)
@@ -457,6 +460,10 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 		resp.Ready = false
 	}
 	return resp, nil
+}
+
+func configurationBoundMigrationProbe(req *pb.ProbeMigrationStateRequest) bool {
+	return req.GetRequireConfigurationIndex() && (req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED || req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS)
 }
 
 func (i *Internal) decorateMigrationTransferCapability(req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse) {

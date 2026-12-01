@@ -160,7 +160,9 @@ func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.Cleanup
 			return store.CleanupVersionsResult{}, errors.WithStack(err)
 		}
 	}
-	result, err := store.StageRaftEntryMigrationCleanup(ctx, migrationCleanupOptionsFromProto(req, f.pendingApplyIdx))
+	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
+	opts.Retirement = record
+	result, err := store.StageRaftEntryMigrationCleanup(ctx, opts)
 	if err != nil {
 		return result, errors.WithStack(err)
 	}

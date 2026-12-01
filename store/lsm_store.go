@@ -29,13 +29,14 @@ const (
 	// First-byte (flags) layout per design §4.1:
 	//   bit 0      tombstone
 	//   bits 1-2   encryption_state (0b00 cleartext, 0b01 encrypted, 0b10/0b11 reserved)
-	//   bits 3-7   reserved (must be zero)
+	//   bit 3      local version adoption epoch follows expireAt
+	//   bits 4-7   reserved (must be zero)
 	encStateMask                    byte = 0b0000_0110
 	encStateShift                        = 1
 	tombstoneMask                   byte = 0b0000_0001
 	encStateCleartext               byte = 0b00
 	encStateEncrypted               byte = 0b01
-	encStateReservedMask            byte = 0b1111_1000 // bits 3-7 must stay zero
+	encStateReservedMask            byte = 0b1111_0000 // bits 4-7 must stay zero
 	snapshotBatchCountLimit              = 1000
 	snapshotBatchByteLimit               = 8 << 20 // 8 MiB; balances restore write amplification vs peak memory usage
 	compactionDeleteBatchCountLimit      = 128
@@ -588,10 +589,11 @@ func decodeKeyView(k []byte) ([]byte, uint64) {
 // envelope's AAD so a cut-and-paste / version-substitution attack
 // rejects on Decrypt; see §4.1 case 2/3.
 type storedValue struct {
-	Value     []byte
-	Tombstone bool
-	EncState  byte // 0b00 cleartext, 0b01 encrypted; reserved values rejected at decode
-	ExpireAt  uint64
+	Value         []byte
+	Tombstone     bool
+	EncState      byte // 0b00 cleartext, 0b01 encrypted; reserved values rejected at decode
+	ExpireAt      uint64
+	AdoptionEpoch uint64
 }
 
 // ErrEncryptedValueReservedState indicates decodeValue saw an
@@ -635,19 +637,12 @@ func writeValueHeaderBytes(dst []byte, tombstone bool, expireAt uint64, encState
 }
 
 func decodeValue(data []byte) (storedValue, error) {
-	tombstone, expireAt, encState, err := decodeValueHeader(data)
+	value, err := decodeValueView(data)
 	if err != nil {
 		return storedValue{}, err
 	}
-	val := make([]byte, len(data)-valueHeaderSize)
-	copy(val, data[valueHeaderSize:])
-
-	return storedValue{
-		Value:     val,
-		Tombstone: tombstone,
-		EncState:  encState,
-		ExpireAt:  expireAt,
-	}, nil
+	value.Value = bytes.Clone(value.Value)
+	return value, nil
 }
 
 func decodeValueView(data []byte) (storedValue, error) {
@@ -655,11 +650,16 @@ func decodeValueView(data []byte) (storedValue, error) {
 	if err != nil {
 		return storedValue{}, err
 	}
+	adoptionEpoch, err := decodeValueAdoptionEpoch(data)
+	if err != nil {
+		return storedValue{}, err
+	}
 	return storedValue{
-		Value:     data[valueHeaderSize:],
-		Tombstone: tombstone,
-		EncState:  encState,
-		ExpireAt:  expireAt,
+		Value:         data[versionValueHeaderSize(adoptionEpoch):],
+		Tombstone:     tombstone,
+		EncState:      encState,
+		ExpireAt:      expireAt,
+		AdoptionEpoch: adoptionEpoch,
 	}, nil
 }
 
@@ -676,6 +676,9 @@ func decodeValueHeader(data []byte) (bool, uint64, byte, error) {
 	if encState != encStateCleartext && encState != encStateEncrypted {
 		return false, 0, 0, errors.Wrapf(ErrEncryptedValueReservedState,
 			"encryption_state=%#x is reserved", encState)
+	}
+	if _, err := decodeValueAdoptionEpoch(data); err != nil {
+		return false, 0, 0, err
 	}
 	return flags&tombstoneMask != 0, binary.LittleEndian.Uint64(data[1:]), encState, nil
 }
@@ -1399,7 +1402,8 @@ func (s *pebbleStore) ExistsAt(ctx context.Context, key []byte, ts uint64) (bool
 func (s *pebbleStore) CommittedVersionAt(ctx context.Context, key []byte, commitTS uint64) (bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if len(s.versionRetirementFor(ctx).records) != 0 {
+	state := s.versionRetirementFor(ctx)
+	if len(state.records) != 0 || state.adoptionEpoch != 0 {
 		return s.retainedCommittedVersionAt(ctx, key, commitTS)
 	}
 	return committedVersionAtWith(s.raftEntryReader(ctx), key, commitTS)
@@ -2159,6 +2163,9 @@ func (s *pebbleStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64,
 	// avoid a recursive dbMu.RLock() while we already hold it.
 	val, err := s.getAt(ctx, key, commitTS, nil)
 	if err != nil {
+		return err
+	}
+	if err := s.versionRetirement.validateWrite(key, val, commitTS); err != nil {
 		return err
 	}
 
@@ -2961,7 +2968,7 @@ func (s *pebbleStore) scanDeletePrefix(iter *pebble.Iterator, batch *pebble.Batc
 			return err
 		}
 		if needsTombstone {
-			if err := setDeletePrefixTombstone(batch, userKey, commitTS, tombstoneVal); err != nil {
+			if err := s.stageRetainedPrefixTombstone(batch, userKey, commitTS, tombstoneVal); err != nil {
 				return err
 			}
 		}
@@ -2970,6 +2977,13 @@ func (s *pebbleStore) scanDeletePrefix(iter *pebble.Iterator, batch *pebble.Batc
 		}
 	}
 	return nil
+}
+
+func (s *pebbleStore) stageRetainedPrefixTombstone(batch *pebble.Batch, key []byte, ts uint64, encoded []byte) error {
+	if err := s.versionRetirement.validateWrite(key, nil, ts); err != nil {
+		return err
+	}
+	return setDeletePrefixTombstone(batch, key, ts, encoded)
 }
 
 func setDeletePrefixTombstone(batch *pebble.Batch, userKey []byte, commitTS uint64, tombstoneVal []byte) error {
@@ -3321,7 +3335,7 @@ func readRestoreEntry(r io.Reader, keyBuf *[]byte) (kLen, vLen int, eof bool, er
 	// plaintext but restore rejects the encrypted body with
 	// ErrValueTooLarge.
 	vLen, err = readRestoreFieldLen(r, "snapshot value",
-		maxSnapshotValueSize+valueHeaderSize+encryption.EnvelopeOverhead)
+		maxSnapshotValueSize+maxValueHeaderSize+encryption.EnvelopeOverhead)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -3384,7 +3398,8 @@ func setEncodedVersionInBatch(batch *pebble.Batch, key []byte, version Versioned
 	if err != nil {
 		return err
 	}
-	deferred := batch.SetDeferred(len(encodedKey), encodedValueLen(len(version.Value)))
+	headerSize := versionValueHeaderSize(version.adoptionEpoch)
+	deferred := batch.SetDeferred(len(encodedKey), headerSize+len(version.Value))
 	copy(deferred.Key, encodedKey)
 	// MVCC snapshot format v2 does not carry encryption_state — Stage 8 of
 	// the encryption rollout (per docs/design/2026_04_29_proposed...) bumps
@@ -3393,7 +3408,8 @@ func setEncodedVersionInBatch(batch *pebble.Batch, key []byte, version Versioned
 	// snapshotting/restoring an encrypted dataset must use the native
 	// Pebble snapshot path (snapshot_pebble.go), which ships raw bytes
 	// and thus preserves the on-disk envelope verbatim.
-	fillEncodedValue(deferred.Value, version.Value, version.Tombstone, version.ExpireAt, encStateCleartext)
+	writeVersionHeaderBytes(deferred.Value, version.Tombstone, version.ExpireAt, encStateCleartext, version.adoptionEpoch)
+	copy(deferred.Value[headerSize:], version.Value)
 	return errors.WithStack(deferred.Finish())
 }
 
@@ -3646,6 +3662,8 @@ func writeNativeSnapshotToTempDir(r io.Reader, tmpDir string, ts uint64, disable
 // place after the CRC32 checksum is verified, preserving the existing store
 // on failure.
 type streamingMVCCRestoreMetadata struct {
+	snapshotVersion     uint32
+	adoptionEpoch       uint64
 	raftControl         map[string][]byte
 	controlAppliedIndex uint64
 	lastCommitTS        uint64
@@ -3672,6 +3690,7 @@ func readStreamingMVCCRestoreHeader(r io.Reader) (io.Reader, hash.Hash32, uint32
 		return nil, nil, 0, streamingMVCCRestoreMetadata{}, err
 	}
 	meta := streamingMVCCRestoreMetadata{
+		snapshotVersion:     version,
 		raftControl:         snapshotMeta.raftControl,
 		controlAppliedIndex: snapshotMeta.controlAppliedIndex,
 		lastCommitTS:        lastCommitTS,
@@ -3683,6 +3702,10 @@ func readStreamingMVCCRestoreHeader(r io.Reader) (io.Reader, hash.Hash32, uint32
 		migrationRetired:    snapshotMeta.retired,
 		migrationOwnership:  snapshotMeta.ownership,
 		migrationPartitions: snapshotMeta.partitions,
+	}
+	meta.adoptionEpoch, err = snapshotVersionAdoptionEpoch(version, meta.raftControl)
+	if err != nil {
+		return nil, nil, 0, streamingMVCCRestoreMetadata{}, err
 	}
 	return body, hash, expectedChecksum, meta, nil
 }
@@ -3707,7 +3730,7 @@ func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash3
 		_ = os.RemoveAll(tmpDir)
 	}
 
-	if err := writeMVCCEntriesToDB(body, tmpDB); err != nil {
+	if err := writeMVCCEntriesToDB(body, tmpDB, meta.snapshotVersion, meta.adoptionEpoch); err != nil {
 		cleanupTmp()
 		return "", err
 	}
@@ -3744,10 +3767,10 @@ func (s *pebbleStore) restoreFromStreamingMVCC(r io.Reader, validate func(string
 
 // writeMVCCEntriesToDB reads MVCC snapshot entries from body and writes them
 // into the given Pebble database using batched commits.
-func writeMVCCEntriesToDB(body io.Reader, db *pebble.DB) error {
+func writeMVCCEntriesToDB(body io.Reader, db *pebble.DB, formatVersion uint32, adoptionCeiling uint64) error {
 	batch := db.NewBatch()
 	for {
-		key, versions, eof, err := readMVCCSnapshotEntry(body)
+		key, versions, eof, err := readMVCCSnapshotEntry(body, formatVersion, adoptionCeiling)
 		if err != nil {
 			_ = batch.Close()
 			return err

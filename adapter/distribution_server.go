@@ -536,6 +536,9 @@ func (s *DistributionServer) promoteSplitJobTargetAndComplete(ctx context.Contex
 		if client == nil {
 			return errors.New("split promotion client is nil")
 		}
+		if err := s.prepareSplitVersionAdoption(ctx, job, client); err != nil {
+			return err
+		}
 		if err := promoteSplitJobTarget(ctx, client, job); err != nil {
 			return errors.WithStack(err)
 		}

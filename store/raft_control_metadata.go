@@ -104,7 +104,7 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
-	if bytes.Equal(key, []byte(versionRetirementMetadataKey)) && ctx.Value(versionRetirementStageKey{}) != true {
+	if (bytes.Equal(key, []byte(versionRetirementMetadataKey)) || bytes.Equal(key, []byte(versionAdoptionMetadataKey))) && ctx.Value(versionRetirementStageKey{}) != true {
 		return nil, errors.WithStack(ErrVersionRetirementConflict)
 	}
 	if err := ctx.Err(); err != nil {
@@ -182,7 +182,7 @@ func (s *pebbleStore) decodeRaftControlValue(key, value []byte) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	if sv.Tombstone || sv.ExpireAt != 0 {
+	if sv.Tombstone || sv.ExpireAt != 0 || sv.AdoptionEpoch != 0 {
 		return nil, errors.New("store: corrupt raft control metadata value")
 	}
 	plain, flag, err := s.decryptAuthenticatedForKey(key, sv, sv.Value)

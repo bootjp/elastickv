@@ -615,12 +615,13 @@ func appendMemoryExportVersion(
 		return exportCursorTagScanned, true
 	}
 	result.Versions = append(result.Versions, MVCCVersion{
-		Key:       bytes.Clone(key),
-		CommitTS:  version.TS,
-		Tombstone: version.Tombstone,
-		Value:     bytes.Clone(version.Value),
-		KeyFamily: opts.KeyFamily,
-		ExpireAt:  version.ExpireAt,
+		Key:           bytes.Clone(key),
+		CommitTS:      version.TS,
+		Tombstone:     version.Tombstone,
+		Value:         bytes.Clone(version.Value),
+		KeyFamily:     opts.KeyFamily,
+		ExpireAt:      version.ExpireAt,
+		adoptionEpoch: version.adoptionEpoch,
 	})
 	result.ExportedBytes += versionExportSize(key, len(version.Value))
 	result.AcceptedRows++
@@ -657,8 +658,15 @@ func exportMemoryVersion(
 	if shouldSkipMemoryVersion(cursorCommitTS, version) {
 		return true, false, nil
 	}
+	retained, err := opts.reclamation.retain(version.adoptionEpoch)
+	if err != nil {
+		return false, false, err
+	}
+	if retained {
+		return finishMemoryExportPosition(opts, key, version, exportCursorTagScanned, result), false, nil
+	}
 	if opts.retirement != nil {
-		retired, err := opts.retirement.retired(key, version.Value, version.TS)
+		retired, err := opts.retirement.retired(key, version.Value, version.TS, version.adoptionEpoch)
 		if err != nil {
 			return false, false, err
 		}
@@ -752,7 +760,8 @@ func (s *mvccStore) importMemoryVersions(opts ImportVersionsOptions, lookup migr
 }
 
 func (s *mvccStore) applyMemoryImportVersionsLocked(opts ImportVersionsOptions, lookup migrationVersionLookup) error {
-	if err := s.versionRetirement.validateImport(opts.Versions, opts.LogicalKey); err != nil {
+	opts.Versions = unadoptedImportVersions(opts.Versions)
+	if err := s.versionRetirement.validateMigrationImport(opts); err != nil {
 		return err
 	}
 	for _, version := range opts.Versions {
@@ -761,6 +770,9 @@ func (s *mvccStore) applyMemoryImportVersionsLocked(opts ImportVersionsOptions, 
 		}
 	}
 	writes := opts.Versions
+	if opts.AllowRetiredStaging {
+		lookup = s.versionRetirement.retainedMigrationLookup(lookup)
+	}
 	if !opts.AllowLegacyVersionOverwrite {
 		var err error
 		writes, err = immutableMigrationWrites(writes, opts.LogicalKey, lookup)

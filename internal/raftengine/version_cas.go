@@ -13,7 +13,9 @@ const VersionCASFrame = "\x06CAS\x02"
 
 const versionCASFramePrefix = "\x06CAS"
 
-const MigrationVersionIdentityFrame = "\x06MVI\x02"
+const MigrationVersionIdentityFrame = "\x06MVI\x03"
+
+const RetirementMigrationVersionIdentityFrame = "\x06MVI\x02"
 
 const LegacyMigrationVersionIdentityFrame = "\x06MVI\x01"
 

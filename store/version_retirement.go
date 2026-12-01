@@ -31,6 +31,7 @@ type VersionRetirement struct {
 	StartKey           []byte
 	EndKey             []byte
 	Selector           []byte
+	Epoch              uint64 `json:",omitempty"`
 }
 
 type VersionRetirementCompiler func([]byte) (func(key, value []byte) bool, error)
@@ -40,6 +41,8 @@ type VersionRetirementStore interface {
 	ValidateVersionRetirement(context.Context, VersionRetirement) error
 	StageVersionRetirement(context.Context, VersionRetirement) error
 	ReclaimVersionRetirement(context.Context, uint64, string) (CleanupVersionsResult, error)
+	StageVersionAdoptionActivation(context.Context) error
+	VersionAdoptionReady(context.Context) error
 }
 
 type compiledVersionRetirement struct {
@@ -52,7 +55,8 @@ type versionRetirementState struct {
 	records  []compiledVersionRetirement
 	// Local, disposable progress. Rebuilt on restore/reopen; never replicated
 	// or used as a logical visibility decision.
-	reclamation map[string]CleanupVersionsResult
+	reclamation   map[string]CleanupVersionsResult
+	adoptionEpoch uint64
 }
 
 type versionRetirementStageKey struct{}
@@ -168,10 +172,13 @@ func compileVersionRetirement(compiler VersionRetirementCompiler, selector []byt
 	return match, nil
 }
 
-func (state versionRetirementState) retired(key, value []byte, commitTS uint64) (bool, error) {
+func (state versionRetirementState) retired(key, value []byte, commitTS uint64, adoptionEpoch uint64) (bool, error) {
+	if adoptionEpoch > state.adoptionEpoch {
+		return false, errors.WithStack(ErrVersionRetirementUnavailable)
+	}
 	for _, entry := range state.records {
 		record := entry.record
-		if commitTS > record.CommitCeiling || bytes.Compare(key, record.StartKey) < 0 ||
+		if adoptionEpoch > record.Epoch || commitTS > record.CommitCeiling || bytes.Compare(key, record.StartKey) < 0 ||
 			(len(record.EndKey) != 0 && bytes.Compare(key, record.EndKey) >= 0) {
 			continue
 		}
@@ -194,7 +201,8 @@ func (s *pebbleStore) versionRetirementFor(ctx context.Context) versionRetiremen
 
 func (s *pebbleStore) retiredIteratorEntry(ctx context.Context, iter *pebble.Iterator) (bool, error) {
 	state := s.versionRetirementFor(ctx)
-	if len(state.records) == 0 {
+	raw := iter.Value()
+	if len(state.records) == 0 && (len(raw) == 0 || raw[0]&adoptedVersionMask == 0) {
 		return false, nil
 	}
 	key, timestamp := decodeKeyView(iter.Key())
@@ -210,7 +218,7 @@ func (s *pebbleStore) retiredIteratorEntry(ctx context.Context, iter *pebble.Ite
 	if err != nil {
 		return false, err
 	}
-	return state.retired(key, plain, timestamp)
+	return state.retired(key, plain, timestamp, value.AdoptionEpoch)
 }
 
 func (s *pebbleStore) requireRetainedIteratorEntry(ctx context.Context, iter *pebble.Iterator) error {
@@ -256,7 +264,7 @@ func (s *mvccStore) visibleRetainedValue(key []byte, versions []VersionedValue, 
 	if version == nil {
 		return nil, false, nil
 	}
-	retired, err := s.versionRetirement.retired(key, version.Value, version.TS)
+	retired, err := s.versionRetirement.retired(key, version.Value, version.TS, version.adoptionEpoch)
 	if err != nil || retired {
 		return nil, false, err
 	}
@@ -284,7 +292,7 @@ func (state versionRetirementState) validateImport(versions []MVCCVersion, logic
 		if logicalKey != nil {
 			key = logicalKey(key)
 		}
-		retired, err := state.retired(key, version.Value, version.CommitTS)
+		retired, err := state.retired(key, version.Value, version.CommitTS, version.adoptionEpoch)
 		if err != nil {
 			return err
 		}
@@ -296,7 +304,7 @@ func (state versionRetirementState) validateImport(versions []MVCCVersion, logic
 }
 
 func (state versionRetirementState) validateWrite(key, value []byte, ts uint64) error {
-	retired, err := state.retired(key, value, ts)
+	retired, err := state.retired(key, value, ts, 0)
 	if err != nil {
 		return err
 	}
@@ -333,13 +341,17 @@ func (s *mvccStore) validateRetirementAndCommitFence(mutations []*KVPairMutation
 }
 
 func (s *pebbleStore) loadVersionRetirements() error {
+	epoch, err := s.readVersionAdoptionEpochLocked(s.db)
+	if err != nil {
+		return err
+	}
 	physical, err := raftControlKey([]byte(versionRetirementMetadataKey))
 	if err != nil {
 		return err
 	}
 	value, closer, err := s.db.Get(physical)
 	if errors.Is(err, pebble.ErrNotFound) {
-		s.versionRetirement = versionRetirementState{compiler: s.versionRetirement.compiler}
+		s.versionRetirement = versionRetirementState{compiler: s.versionRetirement.compiler, adoptionEpoch: epoch}
 		return nil
 	}
 	if err != nil {
@@ -356,7 +368,10 @@ func (s *pebbleStore) loadVersionRetirements() error {
 	if err != nil {
 		return err
 	}
-	s.versionRetirement = state
+	s.versionRetirement, err = validateVersionRetirementEpochs(state, epoch)
+	if err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -371,7 +386,7 @@ func (s *pebbleStore) ConfigureVersionRetirement(compiler VersionRetirementCompi
 	}
 	state, err := decodeVersionRetirements(data, compiler)
 	if err == nil {
-		s.versionRetirement = state
+		s.versionRetirement, err = validateVersionRetirementEpochs(state, s.versionRetirement.adoptionEpoch)
 	}
 	return err
 }
@@ -382,15 +397,16 @@ func (s *pebbleStore) StageVersionRetirement(ctx context.Context, record Version
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
 	s.dbMu.RLock()
-	state := s.versionRetirement
-	if scope.versionRetirement != nil {
-		state = *scope.versionRetirement
-	}
+	state := s.versionRetirementFor(ctx)
 	s.dbMu.RUnlock()
 	if state.compiler == nil {
 		return scope.fail(errors.WithStack(ErrVersionRetirementUnavailable))
 	}
-	state, err := state.append(record)
+	state, record, err := prepareVersionRetirementEpoch(state, record)
+	if err != nil {
+		return scope.fail(err)
+	}
+	state, err = state.append(record)
 	if err != nil {
 		return scope.fail(err)
 	}
@@ -399,6 +415,9 @@ func (s *pebbleStore) StageVersionRetirement(ctx context.Context, record Version
 		return scope.fail(err)
 	}
 	stageCtx := context.WithValue(ctx, versionRetirementStageKey{}, true)
+	if err := stageVersionAdoptionEpoch(stageCtx, s, state.adoptionEpoch); err != nil {
+		return err
+	}
 	if err := s.StageRaftControlMetadata(stageCtx, []byte(versionRetirementMetadataKey), data); err != nil {
 		return err
 	}
@@ -410,7 +429,11 @@ func validateVersionRetirementState(state versionRetirementState, record Version
 	if state.compiler == nil {
 		return errors.WithStack(ErrVersionRetirementUnavailable)
 	}
-	state, err := state.append(record)
+	state, record, err := prepareVersionRetirementEpoch(state, record)
+	if err != nil {
+		return err
+	}
+	state, err = state.append(record)
 	if err != nil {
 		return err
 	}
@@ -440,7 +463,11 @@ func (s *mvccStore) ConfigureVersionRetirement(compiler VersionRetirementCompile
 	defer s.mtx.Unlock()
 	state, err := decodeVersionRetirements(s.raftControl[versionRetirementMetadataKey], compiler)
 	if err == nil {
-		s.versionRetirement = state
+		epoch, epochErr := decodeVersionAdoptionEpoch(s.raftControl[versionAdoptionMetadataKey])
+		if epochErr != nil {
+			return epochErr
+		}
+		s.versionRetirement, err = validateVersionRetirementEpochs(state, epoch)
 	}
 	return err
 }
@@ -454,7 +481,11 @@ func (s *mvccStore) StageVersionRetirement(ctx context.Context, record VersionRe
 	if state.compiler == nil {
 		return scope.fail(errors.WithStack(ErrVersionRetirementUnavailable))
 	}
-	state, err := state.append(record)
+	state, record, err := prepareVersionRetirementEpoch(state, record)
+	if err != nil {
+		return scope.fail(err)
+	}
+	state, err = state.append(record)
 	if err != nil {
 		return scope.fail(err)
 	}
@@ -463,6 +494,9 @@ func (s *mvccStore) StageVersionRetirement(ctx context.Context, record VersionRe
 		return scope.fail(err)
 	}
 	stageCtx := context.WithValue(ctx, versionRetirementStageKey{}, true)
+	if err := stageVersionAdoptionEpoch(stageCtx, s, state.adoptionEpoch); err != nil {
+		return err
+	}
 	if err := s.StageRaftControlMetadata(stageCtx, []byte(versionRetirementMetadataKey), data); err != nil {
 		return err
 	}

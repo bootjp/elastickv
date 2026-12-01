@@ -34,7 +34,7 @@ func TestVersionCASReaderFloorColdRestart(t *testing.T) {
 			native.NativeGroupIdentity(),
 			process.runtime.Engine.Status().AppliedIndex)
 		require.NoError(t, err)
-		require.Equal(t, raftbootstrap.PolicyRetirementVersion, policy.Version)
+		require.Equal(t, raftbootstrap.PolicyAdoptionVersion, policy.Version)
 		active, err := kv.MigrationVersionRetirementEnabled(t.Context(), process.runtime.Store)
 		require.NoError(t, err)
 		require.True(t, active)

@@ -128,7 +128,15 @@ func validateVersionRetirementReaderFloor(rt *clusterbootstrap.GroupRuntime, ide
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if policy.Version != raftbootstrap.PolicyRetirementVersion {
+	return validateVersionAdoptionReaderFloor(ctx, rt.Store, policy.Version)
+}
+
+func validateVersionAdoptionReaderFloor(ctx context.Context, st store.MVCCStore, policyVersion uint32) error {
+	adopting, err := kv.MigrationVersionAdoptionEnabled(ctx, st)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if policyVersion < raftbootstrap.PolicyRetirementVersion || (adopting && policyVersion != raftbootstrap.PolicyAdoptionVersion) {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "retirement reader floor was downgraded")
 	}
 	return nil
@@ -146,7 +154,7 @@ func installVersionCASAdmission(rt *clusterbootstrap.GroupRuntime, group *kv.Sha
 		engine:     group.Engine,
 		proposer:   group.Proposer(),
 		fence:      func(ctx context.Context) (bool, error) { return kv.CommitTSFenceEnabled(ctx, rt.Store) },
-		identity:   func(ctx context.Context) (bool, error) { return kv.MigrationVersionRetirementEnabled(ctx, rt.Store) },
+		identity:   func(ctx context.Context) (bool, error) { return kv.MigrationVersionAdoptionEnabled(ctx, rt.Store) },
 		activation: make(chan struct{}, 1),
 		localID:    localID,
 		checkPeer:  versionCASPeerCheck(rt, conns),
@@ -309,7 +317,7 @@ func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime, conns *kv.GRPCConnCa
 }
 
 func versionCASPeerStatusReady(status *pb.RaftAdminStatusResponse, index uint64) bool {
-	return status.GetSupportsReplicatedCatalogCas() && status.GetSupportsVersionRetirement() &&
+	return status.GetSupportsReplicatedCatalogCas() && status.GetSupportsVersionRetirement() && status.GetSupportsVersionAdoption() &&
 		!status.GetPendingConfChange() && status.GetConfigurationIndex() == index
 }
 

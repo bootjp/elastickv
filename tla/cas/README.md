@@ -46,6 +46,23 @@ or changed into an expected failure. Go tests separately exercise encrypted
 reopen, snapshots, bounded local GC, stale-write rejection and learner/configuration
 completion barriers.
 
+## Version Adoption
+
+[`VersionAdoption.lean`](../../lean/VersionAdoption.lean) proves that epoch-aware
+physical collection preserves visible rows, that adoption preserves the original
+timestamp/value/TTL, and that a later retirement hides an adopted generation.
+Its authorization and monotonic epoch allocation are assumptions, not derived
+claims about the RPC protocol.
+
+`VersionAdoption.cfg` checks two replicas, independent predecessor compaction,
+two retire/return cycles, local one-row GC of either old retirement, restart and
+replay. Equal applied indexes retain the same visible head and epoch bound.
+The timestamp-only collector fails `EqualIndexVisibleHead` in the gap control.
+The reachability control must reach both completed returns with the original
+timestamp/value/TTL after restart/replay. It models same-lineage persistence,
+not snapshot bytes, proof authorization or cryptographic integrity; Go tests
+cover those boundaries separately.
+
 ## Run
 
 From the repository root, run

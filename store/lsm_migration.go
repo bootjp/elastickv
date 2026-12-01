@@ -308,14 +308,12 @@ func (s *pebbleStore) appendExportedPebbleVersion(
 	if err != nil {
 		return false, false, err
 	}
-	if opts.retirement != nil {
-		retired, err := opts.retirement.retired(version.Key, version.Value, version.CommitTS)
-		if err != nil {
-			return false, false, err
-		}
-		if retired {
-			return false, true, nil
-		}
+	retained, err := opts.retiredOrReclaimed(version)
+	if err != nil {
+		return false, false, err
+	}
+	if retained {
+		return false, true, nil
 	}
 	if opts.AcceptVersion != nil && !opts.AcceptVersion(version.Key, version.Value) {
 		result.NextCursor = encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
@@ -358,12 +356,13 @@ func (s *pebbleStore) decodeExportedPebbleVersion(iter *pebble.Iterator, userKey
 		value = nil
 	}
 	return MVCCVersion{
-		Key:       bytes.Clone(userKey),
-		CommitTS:  commitTS,
-		Tombstone: sv.Tombstone,
-		Value:     bytes.Clone(value),
-		KeyFamily: keyFamily,
-		ExpireAt:  sv.ExpireAt,
+		Key:           bytes.Clone(userKey),
+		CommitTS:      commitTS,
+		Tombstone:     sv.Tombstone,
+		Value:         bytes.Clone(value),
+		KeyFamily:     keyFamily,
+		ExpireAt:      sv.ExpireAt,
+		adoptionEpoch: sv.AdoptionEpoch,
 	}, nil
 }
 
@@ -460,7 +459,8 @@ func (s *pebbleStore) validatePebbleImportBatch(opts ImportVersionsOptions) (boo
 }
 
 func (s *pebbleStore) planPebbleImportWrites(opts ImportVersionsOptions, gateRegistration bool) ([]MVCCVersion, error) {
-	if err := s.versionRetirement.validateImport(opts.Versions, opts.LogicalKey); err != nil {
+	opts.Versions = unadoptedImportVersions(opts.Versions)
+	if err := s.versionRetirement.validateMigrationImport(opts); err != nil {
 		return nil, err
 	}
 	if opts.AllowLegacyVersionOverwrite {
@@ -469,6 +469,9 @@ func (s *pebbleStore) planPebbleImportWrites(opts ImportVersionsOptions, gateReg
 	lookup := s.lookupMigrationHead
 	if gateRegistration {
 		lookup = s.lookupMigrationVersion
+	}
+	if opts.AllowRetiredStaging {
+		lookup = s.versionRetirement.retainedMigrationLookup(lookup)
 	}
 	return immutableMigrationWrites(opts.Versions, opts.LogicalKey, lookup)
 }
@@ -542,14 +545,14 @@ func (s *pebbleStore) applyImportVersionsBatch(batch *pebble.Batch, versions []M
 			return err
 		}
 		var encoded []byte
-		if version.Tombstone {
+		if version.Tombstone && version.adoptionEpoch == 0 {
 			encoded = encodeValue(nil, true, 0, encStateCleartext)
 		} else {
-			body, encState, err := s.encryptForKey(k, version.Value, version.ExpireAt, gateRegistration)
+			body, encState, err := s.encryptVersionForKey(k, version.Value, version.ExpireAt, gateRegistration, version.Tombstone, version.adoptionEpoch)
 			if err != nil {
 				return err
 			}
-			encoded = encodeValue(body, false, version.ExpireAt, encState)
+			encoded = encodeAdoptedValue(body, version.Tombstone, version.ExpireAt, encState, version.adoptionEpoch)
 		}
 		if err := batch.Set(k, encoded, nil); err != nil {
 			return errors.WithStack(err)

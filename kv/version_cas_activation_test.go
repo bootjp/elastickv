@@ -104,6 +104,7 @@ func TestVersionCASMoveToUnactivatedGroupAndBack(t *testing.T) {
 		RangeStart: []byte("a"), RangeEnd: []byte("z"), MaxCommitTs: 20,
 		RouteStart: []byte("m"), RouteEnd: []byte("z"),
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9,
+		ExpectedSourceGroupId: 1,
 	}
 	cleanup, err := MarshalMigrationCleanupCommand(cleanupReq)
 	require.NoError(t, err)
@@ -140,14 +141,21 @@ func TestVersionCASMoveToUnactivatedGroupAndBack(t *testing.T) {
 	sourceFSM.SetApplyIndex(15)
 	require.IsType(t, store.CleanupVersionsResult{}, sourceFSM.Apply(retire))
 	importReq.JobId, importReq.BatchSeq = 2, 1
-	requireCASRejection(t, applyMigrationVersionIdentityImport(t, sourceFSM, importReq, 16), store.ErrMigrationRetired)
-	// A different job cannot reintroduce the retired timestamp with substituted
-	// bytes. A genuinely newer version remains importable on the return path.
-	version.CommitTs, version.Value = 40, []byte("newer return")
-	require.IsType(t, store.ImportVersionsResult{}, applyMigrationVersionIdentityImport(t, sourceFSM, importReq, 17))
-	promote, err = MarshalMigrationPromoteCommand(&pb.PromoteStagedVersionsRequest{JobId: 2})
+	require.IsType(t, store.ImportVersionsResult{}, applyMigrationVersionIdentityImport(t, sourceFSM, importReq, 16))
+	_, err = source.GetAt(ctx, key, 50)
+	require.ErrorIs(t, err, store.ErrKeyNotFound, "a private stage must not resurrect retired public data")
+	unauthorized, err := MarshalMigrationPromoteCommand(&pb.PromoteStagedVersionsRequest{JobId: 2})
 	require.NoError(t, err)
-	sourceFSM.SetApplyIndex(18)
+	sourceFSM.SetApplyIndex(17)
+	requireCASRejection(t, sourceFSM.Apply(unauthorized), store.ErrMigrationOwnership)
+	// The staged old version needs a new OWNER proof before publication. A
+	// genuinely newer version in another job needs no adoption of old rows.
+	importReq.JobId = 3
+	version.CommitTs, version.Value = 40, []byte("newer return")
+	require.IsType(t, store.ImportVersionsResult{}, applyMigrationVersionIdentityImport(t, sourceFSM, importReq, 18))
+	promote, err = MarshalMigrationPromoteCommand(&pb.PromoteStagedVersionsRequest{JobId: 3})
+	require.NoError(t, err)
+	sourceFSM.SetApplyIndex(19)
 	require.IsType(t, store.PromoteVersionsResult{}, sourceFSM.Apply(promote))
 	require.NoError(t, source.Close())
 	source, err = store.NewPebbleStore(dir)
@@ -155,12 +163,12 @@ func TestVersionCASMoveToUnactivatedGroupAndBack(t *testing.T) {
 	groups[1].Store = source
 	sourceFSM, ok = NewKvFSMWithHLC(source, NewHLC()).(*kvFSM)
 	require.True(t, ok)
-	requireCASProgress(t, sourceFSM, 18)
+	requireCASProgress(t, sourceFSM, 19)
 	view, err := readMigrationServingState(ctx, source)
 	require.NoError(t, err)
 	require.Empty(t, view.Readiness)
-	requireCASRejection(t, applyCASFrame(t, sourceFSM, 19, casApplyRequest(50, 60, token.TS, string(key), "wrong")), ErrVersionCASUnavailable)
-	requireCASProgress(t, sourceFSM, 19)
+	requireCASRejection(t, applyCASFrame(t, sourceFSM, 20, casApplyRequest(50, 60, token.TS, string(key), "wrong")), ErrVersionCASUnavailable)
+	requireCASProgress(t, sourceFSM, 20)
 	setOwner(3, 1, 40)
 	returned, err := store.GetVersionAt(ctx, source, key, 50)
 	require.NoError(t, err)

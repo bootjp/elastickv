@@ -147,5 +147,5 @@ func (s *pebbleStore) decodeMigrationVersion(physical []byte, ts uint64, data []
 	if err != nil {
 		return VersionedValue{}, err
 	}
-	return VersionedValue{Value: bytes.Clone(plain), TS: ts, ExpireAt: value.ExpireAt, Tombstone: value.Tombstone}, nil
+	return VersionedValue{Value: bytes.Clone(plain), TS: ts, ExpireAt: value.ExpireAt, Tombstone: value.Tombstone, adoptionEpoch: value.AdoptionEpoch}, nil
 }

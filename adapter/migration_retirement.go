@@ -4,10 +4,52 @@ import (
 	"context"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
+
+func (i *Internal) decorateVersionAdoptionProbe(ctx context.Context, response *pb.ProbeMigrationStateResponse) error {
+	active, err := kv.MigrationVersionAdoptionEnabled(ctx, i.store)
+	if err != nil || !active {
+		return errors.WithStack(err)
+	}
+	retirement, ok := i.store.(store.VersionRetirementStore)
+	if !ok {
+		return errors.WithStack(store.ErrVersionRetirementUnavailable)
+	}
+	if err := retirement.VersionAdoptionReady(ctx); err != nil {
+		return errors.WithStack(err)
+	}
+	response.VersionAdoptionActive = true
+	return nil
+}
+
+func (s *DistributionServer) prepareSplitVersionAdoption(ctx context.Context, job distribution.SplitJob, promotion SplitPromotionClient) error {
+	// Legacy promotion-only implementations do not activate the new row format.
+	client, ok := promotion.(SplitMigrationClient)
+	if !ok {
+		return nil
+	}
+	attempt, cancel := splitPromotionAttemptContext(ctx)
+	response, err := client.ProbeMigrationState(attempt, &pb.ProbeMigrationStateRequest{
+		JobId: job.JobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_CAPABILITY,
+		RequireConfigurationIndex: true,
+	})
+	cancel()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !response.GetVersionAdoptionActive() {
+		return nil
+	}
+	if !response.GetReady() || response.GetAppliedConfigurationIndex() == 0 {
+		return errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
+	}
+	return s.applySplitOwnership(ctx, job, job.TargetGroupID, client,
+		pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_ACQUIRE, response.GetAppliedConfigurationIndex())
+}
 
 func (s *DistributionServer) cleanupAndConfirmSplitSource(ctx context.Context, job distribution.SplitJob, source SplitMigrationClient, req *pb.CleanupMigrationRequest) (*pb.CleanupMigrationResponse, error) {
 	resp, err := cleanupSplitMigration(ctx, source, req)

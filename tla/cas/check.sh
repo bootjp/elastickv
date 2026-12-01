@@ -7,9 +7,11 @@ scratch="$(mktemp -d "${TMPDIR:-/tmp}/elastickv-cas-tlc.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
 run_tlc() {
+    local module="SingleKeyCAS"
+    if [[ "$1" == VersionAdoption* ]]; then module="VersionAdoption"; fi
     java -Xmx512m -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
         -metadir "$scratch/$1-states" -config "$module_dir/$1.cfg" \
-        "$module_dir/SingleKeyCAS.tla"
+        "$module_dir/$module.tla"
 }
 
 expect_counterexample() {
@@ -39,3 +41,6 @@ expect_counterexample SingleKeyCAS_watcher_gap EqualAppliedIndexAgrees
 expect_counterexample SingleKeyCAS_cleanup_gap SingleConsumption
 expect_counterexample SingleKeyCAS_retention_gap VisibleHeadAgrees
 expect_counterexample SingleKeyCAS_retirement_reachable RetirementCompletionUnreachable
+run_tlc VersionAdoption
+expect_counterexample VersionAdoption_gap EqualIndexVisibleHead
+expect_counterexample VersionAdoption_reachable ReturnCompletionUnreachable

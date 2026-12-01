@@ -151,3 +151,61 @@ The 300-second run on `870d79779e` passed protected CAS with same-data follower 
 The replacement search first constructs candidate member projections, then merges their action-order constraints and replays every mandatory operation against one complete ZSet state. Real-time deadlines, full and bounded range reads, and exact increment arithmetic are checked again during that shared execution. A projection by itself never certifies the history. Incompatible guides fall back to the original full search. Guides, validation and fallback share the original 50,000-candidate budget; exhaustion remains `unknown`. The complete failed artifact replays as valid with this implementation and no budget increase. Regression tests reject individually valid projections with contradictory atomic reads, omitted mandatory reads, reversed real-time order, invalid arithmetic and nested budget resets.
 
 The final adapter race sweep passed in 656.470 seconds. Linux CI separately exposed a legal interrupted FUSE close in the large-directory fixture. That fixture now syncs before closing, closes each descriptor only once, accepts only `EINTR` at close and verifies the created file; other close errors still fail. The Linux kernel mount test must pass CI, not a macOS skipped mount test, before this repair is accepted.
+
+### Ownership-return implementation, 2026-12-02
+
+The previously pushed `31380e0166` passed code/security review, every CI check,
+and the renewed [300-second CAS/ZSet run](https://github.com/bootjp/elastickv/actions/runs/46684488643).
+Those receipts precede the row-generation extension described below and do not
+approve it. Earlier statements above that unchanged ownership return was
+unimplemented describe the pre-extension tree.
+
+The approved extension adds a persisted logical epoch, authenticated 17-byte
+headers for adopted rows, memory snapshot V9, and policy reader floor 3. Foreign
+epoch tags cannot authorize an import. A fresh job may stage privately, but only
+a current replicated staged OWNER proof can publish a retired version with its
+original timestamp, value, TTL and tombstone. Old job/group cleanup requests
+are refused. Both indexed cleanup and local GC preserve generations newer than
+the exact retirement being collected. A subsequent migration retires that new
+generation without discarding earlier evidence.
+
+The store regressions pass on memory, native Pebble and SST. They exercise
+unauthorized promotion, private staging invisibility, old indexed/local cleanup,
+two retire/return cycles, preservation of TTL and tombstones, snapshot restore,
+foreign-tag stripping, atomic rollback, immutable-retirement retry, applied-index
+replay, malformed/overflowed counters and old-format refusal. Encrypted tests
+cover cold reopen, DEK rotation with historical keys retained, native/SST
+snapshot restore, and header tampering before visibility decisions. A combined
+adoption/encryption relabel initially turned corruption into absence; its new
+regression now fails closed. The pre-existing best-effort cleartext relabel
+guard still has its documented residual gap for unreconstructable simultaneous
+header/body rewrites; this extension does not claim authenticated plaintext
+metadata for legacy cleartext rows.
+
+The adapter fixture completes `1 -> 2 -> 3 -> 1 -> 3 -> 1`, verifies the original
+version 10 after each return, rejects stale/wrong-source cleanup and accepts a
+new post-fence write. It runs the actual catalog, Internal and ordered FSM/store
+commands, but not Raft elections. Online migration's existing whole-target-group
+freshness restriction is unchanged: group 2 still owns a separate live key, so
+the second return cycle uses group 3, whose old rows are retired. A separate
+native three-voter TLS test replicates typed retirement/import/adoption controls,
+checks the preserved head before and after per-voter old GC, and cold-restarts
+all voters from snapshots. Its catalog attestation is a fixture, not an
+end-to-end production migration. The native recovery race test passed in
+80.587 seconds and the repeated catalog move-back race test in 39.123 seconds.
+
+The full race sweep passed `store` (168.940s), `kv` (129.313s),
+`internal/raftbootstrap` (8.666s), `internal/server` (538.998s) and `adapter`
+(778.656s). The subsequent indexed-GC tightening and new authority/upgrade
+tests passed their focused race reruns. The final exact-head CI run must cover
+the complete publication tree. Full Lean checks pass. TLC explores 5,840
+distinct adoption states without violating visible-head agreement or the epoch
+bound; the old timestamp-only collector fails the expected invariant and a
+separate reachability control reaches both completed returns after restart/replay.
+These models assume valid ownership authority and persistence; they do not
+prove the RPC or storage codec.
+
+Publication still requires post-last-push review, CI and renewed stress on the
+extension's own SHA. The feature remains opt-in, and dedicated-host paired
+latency/throughput criteria in the proposal are not established by these local
+correctness tests or the single-host stress harness.

@@ -20,10 +20,11 @@ import (
 
 // VersionedValue represents a single committed version in MVCC storage.
 type VersionedValue struct {
-	TS        uint64
-	Value     []byte
-	Tombstone bool
-	ExpireAt  uint64 // HLC timestamp; 0 means no TTL
+	TS            uint64
+	Value         []byte
+	Tombstone     bool
+	ExpireAt      uint64 // HLC timestamp; 0 means no TTL
+	adoptionEpoch uint64
 }
 
 const (
@@ -35,6 +36,7 @@ const (
 	mvccSnapshotVersionV6 = uint32(6)
 	mvccSnapshotVersionV7 = uint32(7)
 	mvccSnapshotVersionV8 = uint32(8)
+	mvccSnapshotVersionV9 = uint32(9)
 	maxSnapshotKeySize    = 1 << 20 // 1 MiB per logical key
 	// maxSnapshotInternalKeyEnvelope reserves snapshot headroom for internal
 	// stored-key envelopes such as migration staging. Logical source keys keep
@@ -382,7 +384,7 @@ func (s *mvccStore) GetVersionAt(ctx context.Context, key []byte, ts uint64) (Ve
 	if version == nil {
 		return VersionedValue{}, ErrKeyNotFound
 	}
-	retired, err := s.versionRetirement.retired(key, version.Value, version.TS)
+	retired, err := s.versionRetirement.retired(key, version.Value, version.TS, version.adoptionEpoch)
 	if err != nil {
 		return VersionedValue{}, err
 	}
@@ -395,6 +397,7 @@ func (s *mvccStore) GetVersionAt(ctx context.Context, key []byte, ts uint64) (Ve
 	}
 	result := *version
 	result.Value = bytes.Clone(value)
+	result.adoptionEpoch = 0
 	return result, nil
 }
 
@@ -436,7 +439,7 @@ func (s *mvccStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, ts 
 	if version == nil {
 		return false, nil
 	}
-	retired, err := s.versionRetirement.retired(key, version.Value, version.TS)
+	retired, err := s.versionRetirement.retired(key, version.Value, version.TS, version.adoptionEpoch)
 	return !retired, err
 }
 
@@ -740,7 +743,7 @@ func (s *mvccStore) LatestCommitTS(ctx context.Context, key []byte) (uint64, boo
 	if !ok {
 		return 0, false, nil
 	}
-	retired, err := s.versionRetirement.retired(key, ver.Value, ver.TS)
+	retired, err := s.versionRetirement.retired(key, ver.Value, ver.TS, ver.adoptionEpoch)
 	if err != nil || retired {
 		return 0, false, err
 	}
@@ -775,7 +778,7 @@ func (s *mvccStore) CommittedVersionAt(ctx context.Context, key []byte, commitTS
 	if i == len(vs) || vs[i].TS != commitTS {
 		return false, nil
 	}
-	retired, err := s.versionRetirement.retired(key, vs[i].Value, commitTS)
+	retired, err := s.versionRetirement.retired(key, vs[i].Value, commitTS, vs[i].adoptionEpoch)
 	return !retired, err
 }
 
@@ -998,16 +1001,11 @@ func (s *mvccStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64, c
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
 
-	v, ok := s.entryTreeGet(key)
+	ver, ok := s.latestVersionLocked(key)
 	if !ok {
 		return ErrKeyNotFound
 	}
-	versions, _ := v.([]VersionedValue)
-	if len(versions) == 0 {
-		return ErrKeyNotFound
-	}
-	ver := versions[len(versions)-1]
-	retired, err := s.versionRetirement.retired(key, ver.Value, ver.TS)
+	retired, err := s.versionRetirement.retired(key, ver.Value, ver.TS, ver.adoptionEpoch)
 	if err != nil {
 		return err
 	}
@@ -1016,6 +1014,9 @@ func (s *mvccStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64, c
 	}
 	if ver.Tombstone || (ver.ExpireAt != 0 && ver.ExpireAt <= commitTS) {
 		return ErrKeyNotFound
+	}
+	if err := s.versionRetirement.validateWrite(key, ver.Value, commitTS); err != nil {
+		return err
 	}
 
 	s.putVersionLocked(key, ver.Value, s.alignCommitTS(commitTS), expireAt)
@@ -1091,6 +1092,9 @@ func (s *mvccStore) writeSnapshotFile(f *os.File) error {
 	}
 	if len(s.raftControl) != 0 || s.controlAppliedIndex != 0 {
 		version = mvccSnapshotVersionV8
+	}
+	if s.versionRetirement.adoptionEpoch != 0 {
+		version = mvccSnapshotVersionV9
 	}
 	checksumOffset, err := writeMVCCSnapshotHeader(f, version)
 	if err != nil {
@@ -1182,7 +1186,7 @@ func (s *mvccStore) writeSnapshotBodyLocked(f *os.File, version uint32) (uint32,
 		if !ok {
 			continue
 		}
-		if err := writeMVCCSnapshotEntry(w, key, versions); err != nil {
+		if err := writeMVCCSnapshotEntry(w, key, versions, version); err != nil {
 			return 0, err
 		}
 	}
@@ -1294,7 +1298,7 @@ func writeMVCCSnapshotBytes(w io.Writer, data []byte) error {
 	return nil
 }
 
-func writeMVCCSnapshotEntry(w io.Writer, key []byte, versions []VersionedValue) error {
+func writeMVCCSnapshotEntry(w io.Writer, key []byte, versions []VersionedValue, formatVersion uint32) error {
 	if err := binary.Write(w, binary.LittleEndian, uint64(len(key))); err != nil {
 		return errors.WithStack(err)
 	}
@@ -1305,14 +1309,17 @@ func writeMVCCSnapshotEntry(w io.Writer, key []byte, versions []VersionedValue) 
 		return errors.WithStack(err)
 	}
 	for _, version := range versions {
-		if err := writeMVCCSnapshotVersion(w, version); err != nil {
+		if err := writeMVCCSnapshotVersion(w, version, formatVersion); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeMVCCSnapshotVersion(w io.Writer, version VersionedValue) error {
+func writeMVCCSnapshotVersion(w io.Writer, version VersionedValue, formatVersion uint32) error {
+	if formatVersion < mvccSnapshotVersionV9 && version.adoptionEpoch != 0 {
+		return errors.WithStack(ErrVersionRetirementUnavailable)
+	}
 	if err := binary.Write(w, binary.LittleEndian, version.TS); err != nil {
 		return errors.WithStack(err)
 	}
@@ -1321,6 +1328,11 @@ func writeMVCCSnapshotVersion(w io.Writer, version VersionedValue) error {
 	}
 	if err := binary.Write(w, binary.LittleEndian, version.ExpireAt); err != nil {
 		return errors.WithStack(err)
+	}
+	if formatVersion >= mvccSnapshotVersionV9 {
+		if err := binary.Write(w, binary.LittleEndian, version.adoptionEpoch); err != nil {
+			return errors.WithStack(err)
+		}
 	}
 	if err := binary.Write(w, binary.LittleEndian, uint64(len(version.Value))); err != nil {
 		return errors.WithStack(err)
@@ -1351,7 +1363,7 @@ func (s *mvccStore) collectDeletePrefixKeysLocked(del PrefixDelete, commitTS uin
 			continue
 		}
 		versions, _ := it.Value().([]VersionedValue)
-		_, visible, err := s.visibleRetainedValue(k, versions, commitTS)
+		visible, err := s.prefixDeletableVersion(k, versions, commitTS)
 		if err != nil {
 			return nil, err
 		}
@@ -1366,6 +1378,14 @@ func (s *mvccStore) collectDeletePrefixKeysLocked(del PrefixDelete, commitTS uin
 		toDelete = append(toDelete, bytes.Clone(k))
 	}
 	return toDelete, nil
+}
+
+func (s *mvccStore) prefixDeletableVersion(key []byte, versions []VersionedValue, ts uint64) (bool, error) {
+	_, visible, err := s.visibleRetainedValue(key, versions, ts)
+	if err != nil || !visible {
+		return false, err
+	}
+	return true, s.versionRetirement.validateWrite(key, nil, ts)
 }
 
 func mvccSnapshotTombstoneByte(tombstone bool) byte {
@@ -1401,6 +1421,14 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 	if err != nil {
 		return err
 	}
+	epoch, err := decodeVersionAdoptionEpoch(meta.raftControl[versionAdoptionMetadataKey])
+	if err != nil {
+		return err
+	}
+	retirement, err = validateVersionRetirementEpochs(retirement, epoch)
+	if err != nil {
+		return err
+	}
 
 	s.tree = tree
 	s.lastCommitTS = lastCommitTS
@@ -1432,7 +1460,7 @@ func readMVCCSnapshotHeader(r io.Reader) (uint32, uint32, error) {
 	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
 		return 0, 0, errors.WithStack(err)
 	}
-	if version < mvccSnapshotVersionV1 || version > mvccSnapshotVersionV8 {
+	if version < mvccSnapshotVersionV1 || version > mvccSnapshotVersionV9 {
 		return 0, 0, errors.WithStack(errors.Newf("unsupported mvcc snapshot version %d", version))
 	}
 
@@ -1455,7 +1483,11 @@ func restoreStreamingMVCCSnapshotBody(
 		return nil, 0, 0, mvccSnapshotMigrationMetadata{}, 0, err
 	}
 
-	tree, err := readMVCCSnapshotTree(body)
+	epoch, err := snapshotVersionAdoptionEpoch(version, meta.raftControl)
+	if err != nil {
+		return nil, 0, 0, mvccSnapshotMigrationMetadata{}, 0, err
+	}
+	tree, err := readMVCCSnapshotTree(body, version, epoch)
 	if err != nil {
 		return nil, 0, 0, mvccSnapshotMigrationMetadata{}, 0, err
 	}
@@ -1665,10 +1697,10 @@ func readMVCCSnapshotBytes(r io.Reader, field string) ([]byte, error) {
 	return data, nil
 }
 
-func readMVCCSnapshotTree(r io.Reader) (*treemap.Map, error) {
+func readMVCCSnapshotTree(r io.Reader, formatVersion uint32, adoptionCeiling uint64) (*treemap.Map, error) {
 	tree := treemap.NewWith(byteSliceComparator)
 	for {
-		key, versions, eof, err := readMVCCSnapshotEntry(r)
+		key, versions, eof, err := readMVCCSnapshotEntry(r, formatVersion, adoptionCeiling)
 		if err != nil {
 			return nil, err
 		}
@@ -1683,7 +1715,7 @@ func readMVCCSnapshotTree(r io.Reader) (*treemap.Map, error) {
 	}
 }
 
-func readMVCCSnapshotEntry(r io.Reader) ([]byte, []VersionedValue, bool, error) {
+func readMVCCSnapshotEntry(r io.Reader, formatVersion uint32, adoptionCeiling uint64) ([]byte, []VersionedValue, bool, error) {
 	var keyLen uint64
 	if err := binary.Read(r, binary.LittleEndian, &keyLen); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -1709,7 +1741,7 @@ func readMVCCSnapshotEntry(r io.Reader) ([]byte, []VersionedValue, bool, error) 
 	}
 	versions := make([]VersionedValue, 0, versionCount)
 	for i := uint64(0); i < versionCount; i++ {
-		version, err := readMVCCSnapshotVersion(r)
+		version, err := readMVCCSnapshotVersion(r, formatVersion, adoptionCeiling)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -1721,7 +1753,7 @@ func readMVCCSnapshotEntry(r io.Reader) ([]byte, []VersionedValue, bool, error) 
 	return key, versions, false, nil
 }
 
-func readMVCCSnapshotVersion(r io.Reader) (VersionedValue, error) {
+func readMVCCSnapshotVersion(r io.Reader, formatVersion uint32, adoptionCeiling uint64) (VersionedValue, error) {
 	var ts uint64
 	if err := binary.Read(r, binary.LittleEndian, &ts); err != nil {
 		return VersionedValue{}, errors.WithStack(err)
@@ -1735,6 +1767,15 @@ func readMVCCSnapshotVersion(r io.Reader) (VersionedValue, error) {
 	var expireAt uint64
 	if err := binary.Read(r, binary.LittleEndian, &expireAt); err != nil {
 		return VersionedValue{}, errors.WithStack(err)
+	}
+	var adoptionEpoch uint64
+	if formatVersion >= mvccSnapshotVersionV9 {
+		if err := binary.Read(r, binary.LittleEndian, &adoptionEpoch); err != nil {
+			return VersionedValue{}, errors.WithStack(err)
+		}
+		if adoptionEpoch > adoptionCeiling {
+			return VersionedValue{}, errors.WithStack(ErrVersionRetirementConflict)
+		}
 	}
 
 	var valueLen uint64
@@ -1751,10 +1792,11 @@ func readMVCCSnapshotVersion(r io.Reader) (VersionedValue, error) {
 	}
 
 	return VersionedValue{
-		TS:        ts,
-		Value:     value,
-		Tombstone: tombstone[0] != 0,
-		ExpireAt:  expireAt,
+		TS:            ts,
+		Value:         value,
+		Tombstone:     tombstone[0] != 0,
+		ExpireAt:      expireAt,
+		adoptionEpoch: adoptionEpoch,
 	}, nil
 }
 

@@ -99,6 +99,7 @@ func TestCoveredCleanupAgreesAcrossReplicaRetention(t *testing.T) {
 		JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
 		RangeStart: key, RangeEnd: nextScanCursor(key), MaxCommitTs: 20, MaxVersions: 1,
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9,
+		ExpectedSourceGroupId: 1,
 	})
 	require.NoError(t, err)
 	var heads []store.VersionedValue
@@ -144,6 +145,7 @@ func TestCoveredCleanupRejectionsHaveNoRetirementOrPhysicalEffects(t *testing.T)
 		JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
 		RangeStart: key, RangeEnd: nextScanCursor(key), MaxCommitTs: 20, MaxVersions: 1,
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9, Cursor: []byte{0xff},
+		ExpectedSourceGroupId: 1,
 	}
 	apply := func(index uint64) any {
 		frame, err := MarshalMigrationCleanupCommand(req)

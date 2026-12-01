@@ -71,6 +71,7 @@ func (s *Server) Status(context.Context, *pb.RaftAdminStatusRequest) (*pb.RaftAd
 		PendingConfChange:            current.PendingConfChange,
 		SupportsReplicatedCatalogCas: s.versionCASCapable && current.State != raftengine.StateShutdown,
 		SupportsVersionRetirement:    s.versionCASCapable && current.State != raftengine.StateShutdown,
+		SupportsVersionAdoption:      s.versionCASCapable && current.State != raftengine.StateShutdown,
 	}, nil
 }
 

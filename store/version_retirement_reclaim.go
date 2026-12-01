@@ -12,6 +12,32 @@ import (
 const retirementReclaimPageVersions = 256
 const retirementReclaimPageBytes = 4 << 20
 
+type versionRetirementReclamation struct {
+	epoch   uint64
+	current uint64
+}
+
+func (r *versionRetirementReclamation) retain(epoch uint64) (bool, error) {
+	if r == nil {
+		return false, nil
+	}
+	if epoch > r.current {
+		return false, errors.WithStack(ErrVersionRetirementUnavailable)
+	}
+	return epoch > r.epoch, nil
+}
+
+func (opts ExportVersionsOptions) retiredOrReclaimed(version MVCCVersion) (bool, error) {
+	retain, err := opts.reclamation.retain(version.adoptionEpoch)
+	if err != nil || retain {
+		return retain, err
+	}
+	if opts.retirement == nil {
+		return false, nil
+	}
+	return opts.retirement.retired(version.Key, version.Value, version.CommitTS, version.adoptionEpoch)
+}
+
 func (state versionRetirementState) reclamationOptions(jobID uint64, id string) (ExportVersionsOptions, error) {
 	for _, entry := range state.records {
 		if entry.record.ID != id || entry.record.JobID != jobID {
@@ -24,6 +50,7 @@ func (state versionRetirementState) reclamationOptions(jobID uint64, id string) 
 			StartKey: entry.record.StartKey, EndKey: entry.record.EndKey,
 			MaxCommitTSInclusive: entry.record.CommitCeiling, ReadTS: math.MaxUint64,
 			AcceptVersion: entry.match, includeRetired: true,
+			reclamation: &versionRetirementReclamation{epoch: entry.record.Epoch, current: state.adoptionEpoch},
 			MaxVersions: retirementReclaimPageVersions, MaxBytes: retirementReclaimPageBytes,
 			MaxScannedBytes: retirementReclaimPageBytes,
 			Cursor:          bytes.Clone(state.reclamation[id].NextCursor),
@@ -42,7 +69,8 @@ func (state *versionRetirementState) recordReclamation(id string, result Cleanup
 
 // ReclaimVersionRetirement is local physical GC, not a Raft operation. Its only
 // authority is an already committed, immutable retirement. All writers reject
-// retired versions, so reaching the end is monotonic until a store restore
+// retired versions. New ownership may adopt a row with a newer epoch, which
+// this reclamation must preserve. Reaching the end is monotonic until a restore
 // (which discards this disposable progress). Applied indexes are untouched.
 func (s *pebbleStore) ReclaimVersionRetirement(ctx context.Context, jobID uint64, id string) (CleanupVersionsResult, error) {
 	if s.raftEntryScopeFrom(ctx) != nil {

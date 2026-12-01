@@ -24,6 +24,26 @@ func cleanupExportOptions(opts CleanupVersionsOptions) ExportVersionsOptions {
 	}
 }
 
+func (state versionRetirementState) cleanupExportOptions(opts CleanupVersionsOptions) (ExportVersionsOptions, error) {
+	export := cleanupExportOptions(opts)
+	if state.adoptionEpoch == 0 {
+		return export, nil
+	}
+	epoch := uint64(0)
+	if opts.Retirement != nil {
+		updated, record, err := prepareVersionRetirementEpoch(state, *opts.Retirement)
+		if err != nil {
+			return ExportVersionsOptions{}, err
+		}
+		if _, err := updated.append(record); err != nil {
+			return ExportVersionsOptions{}, err
+		}
+		epoch = record.Epoch
+	}
+	export.reclamation = &versionRetirementReclamation{epoch: epoch, current: state.adoptionEpoch}
+	return export, nil
+}
+
 func cleanupResult(exported ExportVersionsResult) CleanupVersionsResult {
 	var deletedBytes uint64
 	for _, version := range exported.Versions {
@@ -57,7 +77,11 @@ func (s *mvccStore) cleanupMemoryVersionsLocked(ctx context.Context, opts Cleanu
 		return CleanupVersionsResult{Done: true}, nil
 	}
 
-	exportOpts := normalizeExportVersionsOptions(cleanupExportOptions(opts))
+	exportOpts, err := s.versionRetirement.cleanupExportOptions(opts)
+	if err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	exportOpts = normalizeExportVersionsOptions(exportOpts)
 	pos, err := decodeExportCursorForOptions(exportOpts)
 	if err != nil {
 		return CleanupVersionsResult{}, err
@@ -106,7 +130,10 @@ func (sc *raftEntryScope) stageMigrationCleanup(ctx context.Context, opts Cleanu
 	if opts.MaxVersions <= 0 {
 		return CleanupVersionsResult{Done: true}, nil
 	}
-	exportOpts := cleanupExportOptions(opts)
+	exportOpts, err := s.versionRetirementFor(ctx).cleanupExportOptions(opts)
+	if err != nil {
+		return CleanupVersionsResult{}, err
+	}
 	// Physical cleanup scans whatever remains. MaxCommitTS is a selection
 	// bound, not a historical read that requires complete retained history.
 	exportOpts.ReadTS = math.MaxUint64
@@ -174,7 +201,11 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 		return CleanupVersionsResult{Done: true}, nil
 	}
 
-	exported, err := s.exportVersionsLocked(ctx, cleanupExportOptions(opts))
+	exportOpts, err := s.versionRetirement.cleanupExportOptions(opts)
+	if err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	exported, err := s.exportVersionsLocked(ctx, exportOpts)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
