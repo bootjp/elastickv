@@ -244,7 +244,7 @@ def retained_marker(name, old, new):
     return None
 
 
-def unique_package_marker(path, name, tree, contents):
+def unique_package_marker(path, name, forbidden, tree, contents):
     directory = pathlib.PurePosixPath(path).parent
     key = name[0].lower() + name[1:]
     count = 0
@@ -259,9 +259,14 @@ def unique_package_marker(path, name, tree, contents):
         if data is None or row["type"] != "blob" or git_blob(data) != row["sha"]:
             return False
         try:
-            markers = version_literals(data.decode("utf-8"))
+            text = data.decode("utf-8")
         except UnicodeDecodeError:
             return False
+        # Refuse even unparsed declarations (including multi-name const/var).
+        # This deliberately also blocks leftover references and comments.
+        if re.search(r"\b" + re.escape(forbidden) + r"\b", text):
+            return False
+        markers = version_literals(text)
         count += sum(
             value["count"]
             for marker, value in markers.items()
@@ -454,8 +459,10 @@ def analyze(
                     target is not None
                     and target != name
                     and not (
-                        unique_package_marker(prior, name, old_tree, old_files)
-                        and unique_package_marker(path, target, new_tree, new_files)
+                        unique_package_marker(prior, name, target, old_tree, old_files)
+                        and unique_package_marker(
+                            path, target, name, new_tree, new_files
+                        )
                     )
                 ):
                     target = None

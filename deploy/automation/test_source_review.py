@@ -242,6 +242,29 @@ class SourceAuditTests(unittest.TestCase):
         )
         self.assertEqual("blocked", report["decision"])
 
+    def test_marker_rename_rejects_multi_name_reintroduction(self):
+        old = {"kv/format.go": b"package kv\nconst snapshotFormatVersion = 1\n"}
+        for path in ["kv/other.go", "kv/format.go"]:
+            new = {"kv/format.go": b"package kv\nconst SnapshotFormatVersion = 1\n"}
+            new[path] = (
+                new.get(path, b"package kv\n")
+                + b"const snapshotFormatVersion, x = 2, 0\n"
+            )
+            report = sr.analyze(
+                "example/database",
+                OLD,
+                NEW,
+                IMAGE,
+                [
+                    {"filename": p, "status": "modified" if p in old else "added"}
+                    for p in new
+                ],
+                (inventory(old), inventory(new)),
+                (old, new),
+                sr.DEFAULT_LIMITS,
+            )
+            self.assertEqual("blocked", report["decision"])
+
     def test_marker_rename_never_hides_value_type_or_kind_change(self):
         cases = [
             ("var snapshotVersion = 1", "var SnapshotVersion = 1"),
