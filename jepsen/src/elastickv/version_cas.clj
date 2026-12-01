@@ -2,7 +2,8 @@
   "Client-observable invariants for a non-expiring register initialized once per run."
   (:require [jepsen.client :as client]
             [jepsen.checker :as checker]
-            [jepsen.generator :as gen]))
+            [jepsen.generator :as gen]
+            [elastickv.version-cas-model :as model]))
 
 (defn- version? [v] (and (integer? v) (pos? v)))
 
@@ -60,11 +61,15 @@
                        :else s)))))
         s (reduce step {:successes 0 :chained-successes 0 :reads-after-ack 0 :rejected-reuses 0
                         :indeterminate 0 :errors [] :consumed #{}}
-                  history)]
+                  history)
+        witness (model/check-history history)]
     (assoc (select-keys s [:successes :chained-successes :reads-after-ack :rejected-reuses :indeterminate :errors])
-           :valid? (cond (seq (:errors s)) false
-                         (every? pos? ((juxt :chained-successes :reads-after-ack :rejected-reuses) s)) true
-                         :else :unknown))))
+           :linearizable witness
+           :valid? (checker/merge-valid
+                     [(:valid? witness)
+                      (cond (seq (:errors s)) false
+                            (every? pos? ((juxt :chained-successes :reads-after-ack :rejected-reuses) s)) true
+                            :else :unknown)]))))
 
 (defn- record-version! [tokens k token]
   (when (version? token)
