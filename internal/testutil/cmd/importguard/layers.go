@@ -142,6 +142,8 @@ var layerRules = []layerRule{
 var importAllowlists = []layerRule{
 	{Dir: "jepsen/tools/write-skew-wal", Only: []string{"proto"}, Why: "offline Jepsen WAL diagnostics decode protocol records without depending on server wiring"},
 	{Dir: "internal/loadtest", Exact: true, Only: []string{"proto"}, Why: "the production load client uses only the public wire API"},
+	{Dir: "internal/casbenchmark", Exact: true, Only: []string{"adapter", "internal/casbenchmark/meter", "kv", "proto", "store"}, Why: "the isolated experimental frontend composes the real fenced read and transaction APIs, never production wiring"},
+	{Dir: "internal/casbenchmark/meter", Deny: []string{anyModulePackage}, Why: "explicit benchmark instrumentation is a leaf over runtime, gRPC and Pebble VFS"},
 	// Data plane, bottom up.
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},
 	{Dir: "store", Only: []string{"internal/encryption", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
@@ -229,6 +231,7 @@ var coverageExempt = []string{".", "cmd", "third_party"}
 
 // restrictedPackages may only be imported at the binary wiring edge.
 var restrictedPackages = []restrictedPackage{
+	{Pkg: "internal/casbenchmark", AllowedFrom: []string{"cmd/casbench"}, Why: "experimental services and instrumentation are selected only by the explicit benchmark tool; normal server and data-plane source must not import them"},
 	{
 		Pkg:         "internal/raftengine/etcd",
 		AllowedFrom: []string{"internal/server", "cmd", "internal/raftengine", "internal/snapshotoffload", "internal/encryptionwiring", "internal/clusterbootstrap"},
