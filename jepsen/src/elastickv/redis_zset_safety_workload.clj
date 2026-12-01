@@ -1364,6 +1364,10 @@
         next-db (cond
                   (:read op) (when (range-matches? db (:read op)) db)
                   (and (= :zrem (:f op)) (not= :ok (:type op))) (dissoc db member)
+                  (and (= :zincrby (:f op)) (= :ok (:type op))
+                       (some? (:score op))
+                       (not (== (+ (double (get db member 0.0)) (:delta op))
+                                (double (:score op))))) nil
                   :else
                   (let [score (get db member)
                         st (if (some? score) {:present? true :score score} absent-state)]
@@ -1404,7 +1408,12 @@
         all-errors (if (seq all-errors) all-errors
                        (check-read-stability mutations-by-m read-pairs))
         all-errors (vec (distinct all-errors))
-        witness (when (and (empty? all-errors) (seq read-pairs)) (zset-witness mutations read-pairs))
+        concrete-errors (remove #(= :inconclusive-zadd-history (:kind %)) all-errors)
+        ;; A local search limit is not a counterexample. Only a complete,
+        ;; common execution witness may discharge that inconclusive result.
+        witness (when (and (empty? concrete-errors) (seq read-pairs)) (zset-witness mutations read-pairs))
+        local-limits (when (true? witness) (filterv #(= :inconclusive-zadd-history (:kind %)) all-errors))
+        all-errors (if (true? witness) (vec concrete-errors) all-errors)
         all-errors (cond-> all-errors (false? witness) (conj {:kind :no-consistent-zset-history}))
         by-kind (group-by :kind all-errors)
         ;; Vacuous-pass guard: if the run produced zero
@@ -1423,11 +1432,13 @@
                  no-successful-reads?  :unknown
                  :else                 witness)]
     (cond-> {:valid? valid?
+             :linearizable {:valid? witness}
              :reads  (count read-pairs)
              :mutations (count mutations)
              :error-count (count all-errors)
              :errors-by-kind (into {} (map (fn [[k v]] [k (count v)]) by-kind))
              :first-errors (take 20 all-errors)}
+      (seq local-limits) (assoc :local-search-limits local-limits)
       (= :unknown witness) (assoc :reason :zset-search-limit)
       (and (= :unknown valid?) (seq all-errors)) (assoc :reason :zset-search-limit)
       no-successful-reads?

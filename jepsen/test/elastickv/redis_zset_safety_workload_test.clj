@@ -6,6 +6,7 @@
             [clojure.java.io :as io]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [elastickv.history-windows :as windows]
             [elastickv.redis-zset-safety-workload :as workload]))
 
 ;; ---------------------------------------------------------------------------
@@ -935,7 +936,7 @@
                    {:type :ok :process 1 :f :zrange-all :value [["m1" score]] :index 3}]
           result (with-redefs-fn {#'workload/check-indeterminate-mutations
                                   (fn [& _] {:kind :inconclusive-zadd-history :cause :timeout})}
-                   #(run-checker history))]
+                   #(binding [windows/*candidate-budget* 0] (run-checker history)))]
       (is (= expected (:valid? result)) (pr-str result)))))
 
 (deftest oversized-timed-out-zadd-search-remains-inconclusive
@@ -952,7 +953,7 @@
                          {:type :invoke :process 256 :f :zrange-all}
                          {:type :ok :process 256 :f :zrange-all :value [["m1" 49.0]]}])
                       (range))
-        result (run-checker history)]
+        result (binding [windows/*candidate-budget* 0] (run-checker history))]
     (is (= :unknown (:valid? result)))
     (is (= 1 (get-in result [:errors-by-kind :inconclusive-zadd-history])))
     (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))
@@ -970,7 +971,7 @@
                          [{:type :invoke :process 300 :f :zrange-all}
                           {:type :ok :process 300 :f :zrange-all :value []}])
                        (range))
-          result (run-checker history)]
+          result (binding [windows/*candidate-budget* 0] (run-checker history))]
       (is (= :unknown (:valid? result)))
       (is (= :operations (:budget (first (:first-errors result))))))))
 
@@ -981,9 +982,25 @@
 (deftest long-uncertain-history-remains-inconclusive-at-the-search-budget
   ;; This is the member-local part of the scheduled Jepsen history whose
   ;; completed read at index 5169 exhausted the checker's 4096-state budget.
-  (let [result (run-checker (long-uncertain-zset-history))]
+  (let [result (binding [windows/*candidate-budget* 0]
+                 (run-checker (long-uncertain-zset-history)))]
     (is (= :unknown (:valid? result)) (pr-str result))
     (is (= :zset-search-limit (:reason result)))))
+
+(deftest common-execution-witness-can-discharge-local-search-exhaustion
+  (let [result (run-checker (long-uncertain-zset-history))]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (true? (get-in result [:linearizable :valid?])))
+    (is (= :operations (:budget (first (:local-search-limits result)))))))
+
+(deftest common-execution-witness-requires-exact-increment-replies
+  (let [history (mapv #(assoc %1 :index %2)
+                      [{:type :invoke :process 0 :f :zincrby :value ["m1" 1.0]}
+                       {:type :ok :process 0 :f :zincrby :value ["m1" 1.0000000001]}
+                       {:type :invoke :process 0 :f :zrange-all}
+                       {:type :ok :process 0 :f :zrange-all :value [["m1" 1.0000000001]]}]
+                      (range))]
+    (is (false? (:valid? (run-checker history))))))
 
 (deftest modified-long-uncertain-history-is-never-certified
   (let [history (mapv (fn [op]

@@ -189,7 +189,7 @@ jobs:
           SPLIT_MEMBERSHIP_FAULT: none
         run: LEIN="$HOME/lein" bash scripts/jepsen-split-preflight.sh --online-member-change
       - name: Launch demo cluster
-        if: matrix.workload != 'unit' && matrix.workload != 'split-membership' && !startsWith(matrix.workload, 'filesystem-') && !startsWith(matrix.workload, 'sqs-') && matrix.workload != 'sqlite'
+        if: matrix.workload != 'unit' && matrix.workload != 'split-membership' && matrix.workload != 'grpc-version-cas' && !startsWith(matrix.workload, 'filesystem-') && !startsWith(matrix.workload, 'sqs-') && matrix.workload != 'sqlite'
         run: |
           set -euo pipefail
           nohup /tmp/elastickv-demo > /tmp/elastickv-demo.log 2>&1 &
@@ -353,7 +353,7 @@ jobs:
             --sqs-ports 63501,63502,63503 --host 127.0.0.1 \
             "${EXTRA_ARGS[@]}"
       - name: Run public gRPC Elle workload
-        if: startsWith(matrix.workload, 'grpc-')
+        if: matrix.workload == 'grpc-raw' || matrix.workload == 'grpc-transactional'
         working-directory: jepsen
         env:
           GRPC_TIME_LIMIT: ${{ inputs.time-limit || '300' }}
@@ -374,6 +374,15 @@ jobs:
             --grpc-ports 50051,50052,50053 --grpc-api "${WORKLOAD#grpc-}" \
             --time-limit "$GRPC_TIME_LIMIT" --rate "$GRPC_RATE" \
             --concurrency 6 --key-count "$S3_KEY_COUNT" --max-writes-per-key "$S3_MAX_OPS_PER_KEY"
+      - name: Run protected three-voter CAS Jepsen with follower restart
+        if: matrix.workload == 'grpc-version-cas'
+        timeout-minutes: 40
+        env:
+          ELASTICKV_CAS_JEPSEN_SECONDS: ${{ inputs.time-limit || '300' }}
+          ELASTICKV_CAS_JEPSEN_CLIENT: /tmp/jepsen-grpc-client
+        run: |
+          export PATH="$HOME:$PATH"
+          go test ./internal/server -run '^TestVersionCASJepsenStress$' -count=1 -v -timeout=35m
       - name: Launch filesystem cluster
         if: startsWith(matrix.workload, 'filesystem-') || matrix.workload == 'sqlite'
         # Mirrors the cluster in jepsen-test.yml: every node mounts the shared
