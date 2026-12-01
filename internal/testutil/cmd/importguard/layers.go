@@ -67,6 +67,7 @@ func withUpper(extra ...string) []string {
 // and should be inverted (an interface or callback owned by the lower
 // package) rather than allowed here.
 var layerRules = []layerRule{
+	{Dir: "deploy/automation/go-source-markers", Exact: true, Deny: []string{anyModulePackage}, Why: "the offline source marker parser uses only the standard library and never loads inspected code"},
 	{Dir: "lean/adapter", Exact: true, Deny: []string{anyModulePackage}, Why: "the proof extractor reads Go syntax using the standard library"},
 	{Dir: "proto", Deny: []string{anyModulePackage}, Why: "generated protobuf code is a leaf"},
 	{Dir: "keyviz", Deny: []string{anyModulePackage}, Why: "the key visualizer sampler is a leaf the data plane calls into"},
@@ -139,6 +140,7 @@ var layerRules = []layerRule{
 // clusterbootstrap -> server. Widening an allowlist is a layering
 // decision: prefer inverting the dependency.
 var importAllowlists = []layerRule{
+	{Dir: "jepsen/tools/write-skew-wal", Only: []string{"proto"}, Why: "offline Jepsen WAL diagnostics decode protocol records without depending on server wiring"},
 	{Dir: "internal/loadtest", Exact: true, Only: []string{"proto"}, Why: "the production load client uses only the public wire API"},
 	// Data plane, bottom up.
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},

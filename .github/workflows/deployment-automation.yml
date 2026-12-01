@@ -15,6 +15,7 @@ on:
 permissions:
   contents: read
 env:
+  GOPROXY: https://golang.flatt.tech
   PIP_INDEX_URL: https://pypi.flatt.tech/simple/
   PIP_CONFIG_FILE: /dev/null
   PIP_EXTRA_INDEX_URL: ''
@@ -32,6 +33,14 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.15'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the bounded source marker parser
+        run: |
+          go build -o "$RUNNER_TEMP/marker-tools/elastickv-go-source-markers" ./deploy/automation/go-source-markers
+          echo "$RUNNER_TEMP/marker-tools" >> "$GITHUB_PATH"
       - name: Create job-local virtual environment
         run: |
           python3 -m venv "$RUNNER_TEMP/guard-python"

@@ -57,6 +57,42 @@ and human approval are independent requirements. A blocker or incomplete/truncat
 analysis cannot be overridden by simply approving or marking a Draft ready; it
 needs a separately designed, reviewed compatibility/migration profile.
 
+Diagnostic gzip artifacts under the canonical `docs/evidence/` path are reported
+as review attention rather than executable source. This narrow classification
+requires non-executable regular files, a gzip header for nonempty blobs, and a `.pprof`, `.cpu`,
+`.block`, `.mutex`, `.log.gz` or `.tar.gz` suffix on both sides of a rename.
+They remain in the complete inventory and hash-verified archive and consume the
+same file, byte and publication budgets. Nested contents are opaque: the audit
+does not decompress or execute diagnostic archives or certify their contents.
+Unknown binaries, executable/symlink modes, runtime paths, `.go`/`.proto` source
+and independent persistence-removal findings are not exempt. Reviewers must still
+check any runtime/build use of an artifact; its path does not prove non-use.
+
+Within one changed file, the audit can match a unique constant marker rename that changes
+only real package-scope declarations extracted by the trusted Go AST parser. The
+controller image includes `elastickv-go-source-markers`; local audit tests require
+building `./deploy/automation/go-source-markers` with that executable name on `PATH`.
+The generated GitOps package vendors the same stdlib-only parser source, includes
+it in the reviewer fingerprint, and builds it without module dependency resolution
+in every proposal/approval job. Parser
+input is limited to 2 MiB per source file and each invocation has a five-second
+deadline. Missing or failed parser execution aborts the audit. The inspected
+source is never compiled, imported or executed. Raw strings, comments and local
+function declarations cannot stand in for package-level markers. A rename changes
+only the first letter's export case, such as `snapshotVersion` to `SnapshotVersion`.
+The verified Go sources in the same directory must contain no reintroduced old
+spelling or preexisting new spelling. Package siblings are collected only for
+potential marker renames and stay within the same file and byte budgets.
+Initializers that reference identifiers (including `iota`) are not eligible;
+textual equality does not prove their values. Its complete initializer, declaration
+kind and type must remain unchanged, including whether the constant is untyped.
+Giving an untyped constant an explicit type can change interface/generic encoder
+widths even when the literal fits, so it requires a separate compatibility profile.
+Arbitrary renames, ambiguous
+spellings, mutable variable renames or duplicate declarations cannot justify the exception. Value changes,
+explicit type changes, removals and incomplete initializers still block. A matched
+rename is recorded as attention, not a proof of call-site semantic equivalence.
+
 Source review defaults to 200 changed tree paths. An explicitly reviewed profile
 may set `source_review_limits.max_files` up to 1000. At GitHub's 300-file comparison
 cap, complete old/new Git inventories supply every changed path; archive contents

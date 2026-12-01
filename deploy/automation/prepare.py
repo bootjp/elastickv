@@ -123,6 +123,7 @@ def render(
     code.mkdir(parents=True, exist_ok=True)
     for source in PACKAGE.glob("*.py"):
         shutil.copyfile(source, code / source.name)
+    shutil.copytree(PACKAGE / "go-source-markers", code / "go-source-markers")
     shutil.copytree(PACKAGE / "examples", code / "examples")
     (code / "deployment.json").write_text(json.dumps(config, indent=2) + "\n")
 
