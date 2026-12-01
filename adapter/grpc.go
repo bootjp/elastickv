@@ -225,26 +225,22 @@ func (r *GRPCServer) RawGet(ctx context.Context, req *pb.RawGetRequest) (respons
 	}()
 	return retryRawReadHandoff(ctx, req, func(ctx context.Context) (*pb.RawGetResponse, error) {
 		readTS = 0
-		return r.rawGetAttempt(ctx, req, &readTS)
+		readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
+		defer readRequest.Close()
+		ctx = readRequest.Context()
+		if err := r.requireReadReady(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		snapshot, err := resolveRawReadSnapshot(ctx, readRequest, req.GetTs(), req.GetGroupId(), req.GetKey())
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		readTS = snapshot.Timestamp()
+		if req.GetNeedCommitTs() {
+			return r.rawGetVersion(ctx, readRequest, snapshot, req)
+		}
+		return r.rawGetValue(ctx, readRequest, snapshot, req)
 	})
-}
-
-func (r *GRPCServer) rawGetAttempt(ctx context.Context, req *pb.RawGetRequest, readTS *uint64) (*pb.RawGetResponse, error) {
-	readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
-	defer readRequest.Close()
-	ctx = readRequest.Context()
-	if err := r.requireReadReady(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	snapshot, err := resolveRawReadSnapshot(ctx, readRequest, req.GetTs(), req.GetGroupId(), req.GetKey())
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	*readTS = snapshot.Timestamp()
-	if req.GetNeedCommitTs() {
-		return r.rawGetVersion(ctx, readRequest, snapshot, req)
-	}
-	return r.rawGetValue(ctx, readRequest, snapshot, req)
 }
 
 func (r *GRPCServer) rawGetValue(ctx context.Context, readRequest *kv.ReadRequest, snapshot kv.ReadSnapshot, req *pb.RawGetRequest) (*pb.RawGetResponse, error) {
