@@ -3,13 +3,41 @@ package fsmount
 import (
 	"context"
 	"errors"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/filesystem"
+	"github.com/bootjp/elastickv/internal/filesystem/fuseadapter"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRetryFilesystemMountAfterTransientRootGetAttrError(t *testing.T) {
+	t.Parallel()
+	attempts := 0
+	_, _, err := retryFilesystemMount(t.Context(), time.Nanosecond, func(context.Context) (*fuseadapter.Server, <-chan struct{}, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, nil, errors.Join(syscall.EIO, errors.New("wait for filesystem FUSE mount"))
+		}
+		return nil, nil, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+}
+
+func TestRetryFilesystemMountDoesNotRetryOtherErrors(t *testing.T) {
+	t.Parallel()
+	attempts := 0
+	want := errors.New("invalid mount configuration")
+	_, _, err := retryFilesystemMount(t.Context(), time.Nanosecond, func(context.Context) (*fuseadapter.Server, <-chan struct{}, error) {
+		attempts++
+		return nil, nil, want
+	})
+	require.ErrorIs(t, err, want)
+	require.Equal(t, 1, attempts)
+}
 
 func TestRetryFilesystemStartupWaitsForLeadershipAndHLCLease(t *testing.T) {
 	t.Parallel()
