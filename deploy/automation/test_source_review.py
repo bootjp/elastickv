@@ -1,4 +1,5 @@
 import copy
+import gzip
 import io
 import tarfile
 import unittest
@@ -26,8 +27,11 @@ def inventory(files):
 
 class SourceAuditTests(unittest.TestCase):
     def assess(self, path, before, after, status="modified"):
-        old = {path: before.encode()}
-        new = {path: after.encode()} if status != "removed" else {}
+        return self.assess_bytes(path, before.encode(), after.encode(), status)
+
+    def assess_bytes(self, path, before, after, status="modified"):
+        old = {path: before} if status != "added" else {}
+        new = {path: after} if status != "removed" else {}
         return sr.analyze(
             "example/database",
             OLD,
@@ -37,6 +41,347 @@ class SourceAuditTests(unittest.TestCase):
             (inventory(old), inventory(new)),
             (old, new),
             sr.DEFAULT_LIMITS,
+        )
+
+    def test_diagnostic_gzip_artifacts_remain_in_the_verified_report(self):
+        for suffix in (".pprof", ".cpu", ".block", ".mutex", ".log.gz", ".tar.gz"):
+            for status in ("added", "modified", "removed"):
+                with self.subTest(suffix=suffix, status=status):
+                    path = "docs/evidence/trial/profile" + suffix
+                    old, new = (
+                        gzip.compress(b"old evidence"),
+                        gzip.compress(b"new evidence"),
+                    )
+                    with patch.object(
+                        sr.gzip,
+                        "decompress",
+                        side_effect=AssertionError("Do not expand opaque evidence"),
+                    ):
+                        report = self.assess_bytes(path, old, new, status)
+                    self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+                    self.assertEqual(path, report["files"][0]["path"])
+                    self.assertEqual(
+                        sr.git_blob(old) if status != "added" else None,
+                        report["files"][0]["old_blob"],
+                    )
+                    self.assertEqual(
+                        sr.git_blob(new) if status != "removed" else None,
+                        report["files"][0]["new_blob"],
+                    )
+                    self.assertTrue(
+                        any(
+                            f["code"] == "diagnostic-evidence"
+                            for f in report["findings"]
+                        )
+                    )
+
+    def test_evidence_classification_does_not_allow_other_binary_source(self):
+        for path, data in [
+            ("store/snapshot.tar.gz", gzip.compress(b"snapshot")),
+            ("proto/schema.cpu", gzip.compress(b"wire")),
+            ("adapter/profile.cpu", gzip.compress(b"runtime")),
+            ("docs/other/profile.cpu", gzip.compress(b"unknown")),
+            ("docs/evidence/profile.cpu", b"\x7fELF\xff"),
+            ("docs/evidence/helper.py", b"\x00\xff"),
+            ("docs/evidence/unknown.bin", gzip.compress(b"unknown")),
+            ("docs/evidence/../runtime/profile.cpu", gzip.compress(b"alias")),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    "blocked", self.assess_bytes(path, b"", data, "added")["decision"]
+                )
+
+    def test_evidence_classification_keeps_code_and_wire_analysis(self):
+        for path, old, new in [
+            (
+                "docs/evidence/example.go",
+                'flag.Bool("commitTSFence", false, "")',
+                'flag.Bool("commitTSFence", true, "")',
+            ),
+            (
+                "docs/evidence/example.proto",
+                "message KV {\nstring key=1;\n}\n",
+                "message KV {\nbytes key=1;\n}\n",
+            ),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual("blocked", self.assess(path, old, new)["decision"])
+
+    def test_evidence_executable_and_symlink_modes_are_not_exempt(self):
+        path = "docs/evidence/trial/profile.cpu"
+        data = {path: gzip.compress(b"profile")}
+        for mode in ("100755", "120000", "160000"):
+            with self.subTest(mode=mode):
+                tree = inventory(data)
+                tree[path]["mode"] = mode
+                report = sr.analyze(
+                    "example/database",
+                    OLD,
+                    NEW,
+                    IMAGE,
+                    [{"filename": path, "status": "added"}],
+                    ({}, tree),
+                    ({}, data),
+                    sr.DEFAULT_LIMITS,
+                )
+                self.assertEqual("blocked", report["decision"])
+
+    def test_evidence_still_uses_complete_collection_hashes_and_budgets(self):
+        f = InventoryTests()
+        f.setUp()
+        path = "docs/evidence/trial/profile.cpu"
+        f.new[path] = gzip.compress(b"profile")
+        f.trees[NEW] = inventory(f.new)
+        f.comparison["files"].append({"filename": path, "status": "added"})
+        report = f.collect()
+        self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+        self.assertEqual(2, len(report["files"]))
+        for limit in (
+            {"max_files": 1},
+            {"max_file_bytes": 8},
+            {"max_total_file_bytes": 10},
+        ):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                f.collect(limits=limit)
+        f.new[path] = gzip.compress(b"different profile")
+        with self.assertRaisesRegex(ValueError, "immutable blobs"):
+            f.collect()
+
+    def test_binary_rename_into_evidence_does_not_hide_reader_or_unknown_binary(self):
+        for prior, path in [
+            ("store/reader.go", "docs/evidence/reader.cpu"),
+            ("adapter/reader.bin", "docs/evidence/reader.cpu"),
+            ("docs/evidence/reader.cpu", "adapter/reader.bin"),
+        ]:
+            with self.subTest(prior=prior, path=path):
+                old = {prior: gzip.compress(b"old")}
+                new = {path: gzip.compress(b"new")}
+                report = sr.analyze(
+                    "example/database",
+                    OLD,
+                    NEW,
+                    IMAGE,
+                    [
+                        {
+                            "filename": path,
+                            "previous_filename": prior,
+                            "status": "renamed",
+                        }
+                    ],
+                    (inventory(old), inventory(new)),
+                    (old, new),
+                    sr.DEFAULT_LIMITS,
+                )
+                self.assertEqual("blocked", report["decision"])
+
+    def test_export_only_marker_rename_preserves_value_and_reports_attention(self):
+        for old, new in [
+            (
+                "const forwardDecisionSchemaVersion = 1",
+                "const ForwardDecisionSchemaVersion = 1",
+            ),
+            (
+                "const snapshotFormatVersion uint32 = 1",
+                "const SnapshotFormatVersion uint32 = 1",
+            ),
+            (
+                "const SnapshotFormatVersion uint32 = 1",
+                "const snapshotFormatVersion uint32 = 1",
+            ),
+            ('const snapshotMagic = "EKV"', 'const SnapshotMagic = "EKV"'),
+        ]:
+            with self.subTest(old=old, new=new):
+                report = self.assess("kv/format.go", old, new)
+                self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+                self.assertTrue(
+                    any(
+                        f["code"] == "persistent-marker-rename"
+                        for f in report["findings"]
+                    )
+                )
+
+    def test_marker_rename_rejects_cross_file_reintroduction(self):
+        old = {"kv/format.go": b"package kv\nconst snapshotFormatVersion = 1\n"}
+        new = {
+            "kv/format.go": b"package kv\nconst SnapshotFormatVersion = 1\n",
+            "kv/other.go": b"package kv\nconst snapshotFormatVersion = 2\n",
+        }
+        report = sr.analyze(
+            "example/database",
+            OLD,
+            NEW,
+            IMAGE,
+            [
+                {"filename": p, "status": "modified" if p in old else "added"}
+                for p in new
+            ],
+            (inventory(old), inventory(new)),
+            (old, new),
+            sr.DEFAULT_LIMITS,
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_requires_verified_unchanged_package_sources(self):
+        old = {
+            "kv/format.go": b"package kv\nconst snapshotFormatVersion = 1\n",
+            "kv/other.go": b"package kv\nconst otherValue = 1\n",
+        }
+        new = {**old, "kv/format.go": b"package kv\nconst SnapshotFormatVersion = 1\n"}
+        args = (
+            "example/database",
+            OLD,
+            NEW,
+            IMAGE,
+            [{"filename": "kv/format.go", "status": "modified"}],
+            (inventory(old), inventory(new)),
+        )
+        report = sr.analyze(*args, (old, new), sr.DEFAULT_LIMITS)
+        self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+        report = sr.analyze(
+            *args, ({"kv/format.go": old["kv/format.go"]}, new), sr.DEFAULT_LIMITS
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_rejects_multi_name_reintroduction(self):
+        old = {"kv/format.go": b"package kv\nconst snapshotFormatVersion = 1\n"}
+        for path in ["kv/other.go", "kv/format.go"]:
+            new = {"kv/format.go": b"package kv\nconst SnapshotFormatVersion = 1\n"}
+            new[path] = (
+                new.get(path, b"package kv\n")
+                + b"const snapshotFormatVersion, x = 2, 0\n"
+            )
+            report = sr.analyze(
+                "example/database",
+                OLD,
+                NEW,
+                IMAGE,
+                [
+                    {"filename": p, "status": "modified" if p in old else "added"}
+                    for p in new
+                ],
+                (inventory(old), inventory(new)),
+                (old, new),
+                sr.DEFAULT_LIMITS,
+            )
+            self.assertEqual("blocked", report["decision"])
+
+    def test_grouped_marker_keeps_its_actual_declaration_kind(self):
+        for kind in ["const", "var"]:
+            grouped = f"{kind} (\n snapshotVersion = 1\n)"
+            standalone = f"{kind} snapshotVersion = 1"
+            for before, after in [(grouped, standalone), (standalone, grouped)]:
+                report = self.assess("kv/format.go", before, after)
+                self.assertTrue(sr.eligible(report, OLD, NEW, IMAGE))
+        report = self.assess(
+            "kv/format.go", "var (\n snapshotVersion = 1\n)", "var SnapshotVersion = 1"
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_does_not_equate_context_dependent_iota(self):
+        report = self.assess(
+            "kv/format.go",
+            "const (\n snapshotVersion = iota\n)",
+            "const (\n _ = iota\n SnapshotVersion = iota\n)",
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_cannot_be_satisfied_by_string_or_local_declarations(self):
+        for after in [
+            "const text = `\nconst (\nSnapshotVersion = 1\n)\n`",
+            "func reader() { const SnapshotVersion = 1 }",
+        ]:
+            report = self.assess("kv/format.go", "const snapshotVersion = 1", after)
+            self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_does_not_prove_symbolic_initializer_values(self):
+        report = self.assess(
+            "kv/format.go",
+            "const snapshotVersion = baseVersion\nconst baseVersion = 1",
+            "const SnapshotVersion = baseVersion\nconst baseVersion = 2",
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_rejects_unicode_identifier_initializers(self):
+        report = self.assess(
+            "kv/format.go",
+            "const snapshotVersion = \u03c0\nconst \u03c0 = 1",
+            "const SnapshotVersion = \u03c0\nconst \u03c0 = 2",
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_rejects_unresolved_explicit_types(self):
+        for old_type, new_type in [("float32", "float64"), ("uint32", "uint64")]:
+            report = self.assess(
+                "kv/format.go",
+                f"type Version = {old_type}\nconst snapshotVersion Version = 16777217",
+                f"type Version = {new_type}\nconst SnapshotVersion Version = 16777217",
+            )
+            self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_rejects_shadowed_unsigned_types_in_siblings(self):
+        old = {
+            "kv/format.go": b"package kv\nconst snapshotVersion uint32 = 1\n",
+            "kv/types.go": b"package kv\ntype uint32 = uint64\n",
+        }
+        new = {**old, "kv/format.go": b"package kv\nconst SnapshotVersion uint32 = 1\n"}
+        report = sr.analyze(
+            "example/database",
+            OLD,
+            NEW,
+            IMAGE,
+            [{"filename": "kv/format.go", "status": "modified"}],
+            (inventory(old), inventory(new)),
+            (old, new),
+            sr.DEFAULT_LIMITS,
+        )
+        self.assertEqual("blocked", report["decision"])
+
+    def test_marker_rename_never_hides_value_type_or_kind_change(self):
+        cases = [
+            ("const snapshotVersion = 1", "const SnapshotVersion uint32 = 1"),
+            ("const snapshotVersion uint32 = 1", "const SnapshotVersion = 1"),
+            ("var snapshotVersion = 1", "var SnapshotVersion = 1"),
+            ("const snapshotVersion = 1", "const SnapshotVersion uint32 = 2"),
+            ("const snapshotVersion uint32 = 1", "const SnapshotVersion uint64 = 1"),
+            ("const snapshotVersion = 1", "var SnapshotVersion uint32 = 1"),
+            ("const snapshotVersion = 1", "const SnapshotVersion int = 1"),
+            ("const snapshotVersion = 256", "const SnapshotVersion uint8 = 256"),
+            ("const snapshotVersion = -1", "const SnapshotVersion uint32 = -1"),
+            (
+                "const snapshotVersion = currentVersion",
+                "const SnapshotVersion uint32 = currentVersion",
+            ),
+            ("const snapshotVersion = 1", "const SnapshotVersion uint32 = 1 + ("),
+            ('var snapshotMagic = []byte("EKV")', 'var SnapshotMagic = []byte("BAD")'),
+            ("const snapshotVersion = 1", "const otherSchemaVersion = 1"),
+            ("const snapshotVersion = 1", ""),
+            (
+                "const snapshotVersion = 1\nconst SnapshotVersion = 2",
+                "const SnapshotVersion = 1",
+            ),
+            (
+                "const snapshotVersion = 1",
+                "const SnapshotVersion = 1\nconst SnapshotVersion = 1",
+            ),
+            (
+                "const snapshotVersion = 1",
+                "const snapshotVersion = 2\nconst SnapshotVersion = 1",
+            ),
+        ]
+        for old, new in cases:
+            with self.subTest(old=old, new=new):
+                self.assertEqual(
+                    "blocked", self.assess("store/format.go", old, new)["decision"]
+                )
+
+    def test_explicit_marker_type_change_remains_blocked_without_rename(self):
+        self.assertEqual(
+            "blocked",
+            self.assess(
+                "store/format.go",
+                "const snapshotVersion uint32 = 1",
+                "const snapshotVersion uint64 = 1",
+            )["decision"],
         )
 
     def test_runtime_code_is_assessed_without_manual_source_pair(self):
@@ -138,7 +483,7 @@ class SourceAuditTests(unittest.TestCase):
         declarations = [
             (
                 "store/mvcc_store.go",
-                "mvccSnapshotVersionV8 = uint32(8)",
+                "const (\n mvccSnapshotVersionV8 = uint32(8)\n)",
                 "uint32(8)",
                 "uint32(9)",
             ),
@@ -154,7 +499,7 @@ class SourceAuditTests(unittest.TestCase):
                 "'H'",
                 "'X'",
             ),
-            ("kv/snapshot.go", "const hlcSnapshotVersion = uint32(\n 8\n)", "8", "9"),
+            ("kv/snapshot.go", "const hlcSnapshotVersion = uint32(\n 8,\n)", "8", "9"),
         ]
         declarations += [
             (
@@ -293,6 +638,25 @@ class InventoryTests(unittest.TestCase):
 
     def test_full_source_inventory_is_covered(self):
         self.assertTrue(self.collect()["complete"])
+
+    def test_non_marker_edit_does_not_collect_unchanged_package_sources(self):
+        for i in range(205):
+            path = f"store/unchanged_{i}.go"
+            self.old[path] = self.new[path] = b"package store\n"
+        self.trees = {OLD: inventory(self.old), NEW: inventory(self.new)}
+        self.assertTrue(sr.eligible(self.collect(), OLD, NEW, IMAGE))
+
+    def test_marker_rename_collects_and_checks_unchanged_siblings(self):
+        self.old = {
+            "store/read.go": b"package store\nconst snapshotVersion = 1\n",
+            "store/other.go": b"package store\nconst snapshotVersion, x = 2, 0\n",
+        }
+        self.new = {
+            **self.old,
+            "store/read.go": b"package store\nconst SnapshotVersion = 1\n",
+        }
+        self.trees = {OLD: inventory(self.old), NEW: inventory(self.new)}
+        self.assertEqual("blocked", self.collect()["decision"])
 
     def large_inventory(self):
         self.old = {f"adapter/file_{n:04}.go": b"old" for n in range(340)}

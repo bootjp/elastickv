@@ -13,6 +13,7 @@ import itertools
 import json
 import pathlib
 import re
+import subprocess
 import tarfile
 import urllib.request
 
@@ -29,7 +30,12 @@ PERSISTENT = ("store/", "kv/", "proto/", "internal/raftengine/", "distribution/"
 
 
 def fingerprint():
-    return hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
+    package = pathlib.Path(__file__).parent
+    return hashlib.sha256(
+        pathlib.Path(__file__).read_bytes()
+        + b"\0go-source-markers/main.go\0"
+        + (package / "go-source-markers/main.go").read_bytes()
+    ).hexdigest()
 
 
 def canonical(value):
@@ -113,86 +119,99 @@ def code_lines(text):
     ]
 
 
-def marker_expression(lines, start, first):
-    """Read a complete Go initializer without evaluating candidate code."""
-    stack, parts = [], []
-    quote, escaped = None, False
-    last = None
-    pairs = {")": "(", "]": "[", "}": "{"}
-    for index in range(start, len(lines)):
-        line = first if index == start else lines[index]
-        for char in line:
-            if not char.isspace():
-                last = char
-            if quote is not None:
-                parts.append(char)
-                if escaped:
-                    escaped = False
-                elif char == "\\" and quote != "`":
-                    escaped = True
-                elif char == quote:
-                    quote = None
-                continue
-            if char in ('"', "'", "`"):
-                quote = char
-            elif char in "([{":
-                stack.append(char)
-            elif char in ")]}":
-                if not stack or stack.pop() != pairs[char]:
-                    return None, index
-            elif char == ";" and not stack:
-                return "".join(parts).strip() or None, index
-            parts.append(char)
-        if quote is not None and quote != "`":
-            return None, index
-        if (
-            not stack
-            and quote is None
-            and last is not None
-            and last not in "+-*/%&|^<>=!,:."
-        ):
-            return "".join(parts).strip(), index
-    return None, len(lines) - 1
+def source_analysis(text):
+    process = subprocess.run(
+        ["elastickv-go-source-markers"],
+        input=text.encode("utf-8"),
+        capture_output=True,
+        timeout=5,
+        check=True,
+    )
+    return json.loads(process.stdout)
 
 
 def version_literals(text):
-    # Quoted literals survive comment removal, including raw multiline strings.
-    text = re.sub(
-        r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`[^`]*`)|//[^\n]*|/\*[\s\S]*?\*/",
-        lambda m: m[1] if m[1] is not None else "\n" * m[0].count("\n"),
-        text,
+    return source_analysis(text)["markers"]
+
+
+def same_marker_value(old, new):
+    return (
+        old["expression"] is not None
+        and old["expression"] == new["expression"]
+        and old["kind"] == new["kind"]
+        and old["type"] == new["type"]
     )
-    declaration = re.compile(
-        r"^[ \t]*(?:const[ \t]+|var[ \t]+)?([A-Za-z_]\w*)(?:[ \t]+[\w.\[\]]+)?[ \t]*=[ \t]*(.*)$"
+
+
+def retained_marker(name, old, new):
+    if name in new:
+        return name if same_marker_value(old[name], new[name]) else None
+    # Only the leading ASCII export letter may change, within the same file.
+    # Neither a second spelling nor duplicate declarations may justify a move.
+    key = name[0].lower() + name[1:]
+    before = [n for n in old if n[0].lower() + n[1:] == key]
+    after = [n for n in new if n[0].lower() + n[1:] == key]
+    if len(before) == len(after) == 1:
+        target = after[0]
+        if (
+            old[name]["kind"] == new[target]["kind"] == "const"
+            and old[name]["count"] == new[target]["count"] == 1
+            and all(
+                t is None or re.fullmatch(r"uint(?:8|16|32|64)", t)
+                for t in (old[name]["type"], new[target]["type"])
+            )
+            and same_marker_value(old[name], new[target])
+            and old[name]["literal"]
+            and new[target]["literal"]
+        ):
+            return target
+    return None
+
+
+def unique_package_marker(path, name, forbidden, tree, contents, explicit_type=None):
+    directory = pathlib.PurePosixPath(path).parent
+    key = name[0].lower() + name[1:]
+    count = 0
+    for other, row in tree.items():
+        if (
+            pathlib.PurePosixPath(other).parent != directory
+            or not other.endswith(".go")
+            or other.endswith("_test.go")
+        ):
+            continue
+        data = contents.get(other)
+        if data is None or row["type"] != "blob" or git_blob(data) != row["sha"]:
+            return False
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        # Refuse even unparsed declarations (including multi-name const/var).
+        # This deliberately also blocks leftover references and comments.
+        if re.search(r"\b" + re.escape(forbidden) + r"\b", text):
+            return False
+        analysis = source_analysis(text)
+        if explicit_type and explicit_type in (analysis["types"] or []):
+            return False
+        markers = analysis["markers"]
+        count += sum(
+            value["count"]
+            for marker, value in markers.items()
+            if marker[0].lower() + marker[1:] == key
+        )
+    return count == 1
+
+
+def diagnostic_evidence(path, data):
+    parts = pathlib.PurePosixPath(path)
+    return (
+        path.startswith("docs/evidence/")
+        and str(parts) == path
+        and ".." not in parts.parts
+        and "\\" not in path
+        and path.endswith((".pprof", ".cpu", ".block", ".mutex", ".log.gz", ".tar.gz"))
+        and (not data or data.startswith(b"\x1f\x8b\x08"))
     )
-    result, index = {}, 0
-    lines = text.splitlines(keepends=True)
-    while index < len(lines):
-        match = declaration.match(lines[index].rstrip("\r\n"))
-        if match:
-            name = match[1].lower()
-            if "magic" in name or (
-                "version" in name
-                and any(
-                    k in name
-                    for k in (
-                        "format",
-                        "schema",
-                        "snapshot",
-                        "codec",
-                        "wire",
-                        "disk",
-                        "hlc",
-                        "mvcc",
-                        "pebble",
-                    )
-                )
-            ):
-                result[match[1]], index = marker_expression(
-                    lines, index, match[2] + "\n"
-                )
-        index += 1
-    return result
 
 
 def feature_defaults(text):
@@ -281,6 +300,22 @@ def analyze(
                 path,
                 "Unreported implementation deletion/addition may move code into persistence",
             )
+        if (
+            all(
+                r is None or r["mode"] == "100644"
+                for r in (old_tree.get(prior), new_tree.get(path))
+            )
+            and diagnostic_evidence(prior, old)
+            and diagnostic_evidence(path, new)
+        ):
+            record["classification"] = "diagnostic-evidence"
+            finding(
+                "attention",
+                "diagnostic-evidence",
+                path,
+                "Opaque gzip diagnostic artifact; contents are not runtime-source analysis",
+            )
+            continue
         try:
             before, after = old.decode("utf-8"), new.decode("utf-8")
         except UnicodeDecodeError:
@@ -336,7 +371,7 @@ def analyze(
             new_versions = version_literals(after)
             old_versions = version_literals(before)
             if any(
-                value is None
+                value["expression"] is None
                 for value in [*old_versions.values(), *new_versions.values()]
             ):
                 finding(
@@ -345,13 +380,47 @@ def analyze(
                     path,
                     "A complete persisted marker initializer could not be established",
                 )
-            for name, value in old_versions.items():
-                if new_versions.get(name) != value:
+            for name in old_versions:
+                target = retained_marker(name, old_versions, new_versions)
+                if (
+                    target is not None
+                    and target != name
+                    and not (
+                        unique_package_marker(
+                            prior,
+                            name,
+                            target,
+                            old_tree,
+                            old_files,
+                            old_versions[name]["type"],
+                        )
+                        and unique_package_marker(
+                            path,
+                            target,
+                            name,
+                            new_tree,
+                            new_files,
+                            new_versions[target]["type"],
+                        )
+                    )
+                ):
+                    target = None
+                if target is None:
                     finding(
                         "blocker",
                         "persistent-version-change",
                         path,
                         "Persisted format/version marker changed: " + name,
+                    )
+                elif target != name:
+                    finding(
+                        "attention",
+                        "persistent-marker-rename",
+                        path,
+                        "Review export-only constant marker rename with unchanged initializer: "
+                        + name
+                        + " -> "
+                        + target,
                     )
             if not path.endswith("_test.go"):
                 finding(
@@ -656,6 +725,65 @@ def collect(
         ):
             raise ValueError("Changed source archive does not match immutable blobs")
         contents.append(data)
+    marker_directories = set()
+    for change in changes:
+        path = change["filename"]
+        prior = change.get("previous_filename", path)
+        if (
+            not path.startswith(PERSISTENT)
+            or not path.endswith(".go")
+            or path.endswith("_test.go")
+        ):
+            continue
+        before = version_literals(
+            contents[0].get(prior, b"").decode("utf-8", errors="replace")
+        )
+        after = version_literals(
+            contents[1].get(path, b"").decode("utf-8", errors="replace")
+        )
+        if any(
+            (target := retained_marker(name, before, after)) is not None
+            and target != name
+            for name in before
+        ):
+            marker_directories.update(
+                (
+                    pathlib.PurePosixPath(prior).parent,
+                    pathlib.PurePosixPath(path).parent,
+                )
+            )
+    for sha, tree, data in zip((previous, candidate), inventories, contents):
+        siblings = {
+            p
+            for p in tree
+            if p.endswith(".go")
+            and not p.endswith("_test.go")
+            and pathlib.PurePosixPath(p).parent in marker_directories
+        }
+        if len(described | siblings) > limits["max_files"]:
+            raise ValueError("Package marker audit exceeds source file budget")
+        needed = {
+            p: tree[p]
+            for p in siblings - data.keys()
+            if tree[p]["type"] == "blob" and tree[p]["mode"] in ("100644", "100755")
+        }
+        if any(
+            row.get("size", limits["max_file_bytes"] + 1) > limits["max_file_bytes"]
+            for row in needed.values()
+        ):
+            raise ValueError("Package source file exceeds review budget")
+        total_source_bytes += sum(row["size"] for row in needed.values())
+        if total_source_bytes > limits["max_total_file_bytes"]:
+            raise ValueError("Package source exceeds the aggregate memory budget")
+        if needed:
+            extra = archive(repository, sha, needed, limits, tick)
+            if set(extra) != set(needed) or any(
+                git_blob(extra[p]) != row["sha"] for p, row in needed.items()
+            ):
+                raise ValueError(
+                    "Package source archive does not match immutable blobs"
+                )
+            data.update(extra)
     report = analyze(
         repository, previous, candidate, image, changes, inventories, contents, limits
     )
