@@ -950,6 +950,22 @@
     (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))
     (is (= :operations (:budget (first (:first-errors result)))))))
 
+(deftest pending-non-zadd-mutations-have-a-read-search-budget
+  (doseq [f [:zincrby :zrem]]
+    (let [history (mapv #(assoc %1 :index %2)
+                       (concat
+                         (mapcat (fn [process]
+                                   (let [value (if (= f :zrem) "m1" ["m1" 1])]
+                                     [{:type :invoke :process process :f f :value value}
+                                      {:type :info :process process :f f :value value}]))
+                                 (range 257))
+                         [{:type :invoke :process 300 :f :zrange-all}
+                          {:type :ok :process 300 :f :zrange-all :value []}])
+                       (range))
+          result (run-checker history)]
+      (is (= :unknown (:valid? result)))
+      (is (= :operations (:budget (first (:first-errors result))))))))
+
 (defn- long-uncertain-zset-history []
   (with-open [reader (io/reader "test/fixtures/redis-zset-read-budget-m6.edn")]
     (mapv edn/read-string (line-seq reader))))

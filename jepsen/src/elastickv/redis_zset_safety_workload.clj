@@ -664,7 +664,7 @@
   [initial-states required optional]
   (let [items (vec (concat (map #(assoc % ::required? true) required)
                            (map #(assoc % ::required? false) optional)))
-        budget (when (some indeterminate-zadd? optional)
+        budget (when (some indeterminate-mutation? optional)
                  (volatile! max-late-zadd-read-states))
         memo (atom {})]
     (when (and budget (> (count items) max-late-zadd-read-operations))
