@@ -45,6 +45,8 @@ func publicGRPCMutationFailure(err error) (codes.Code, string, string) {
 		return codes.Unknown, "Operation outcome unknown", publicGRPCUnknownReason
 	}
 	switch {
+	case errors.Is(err, kv.ErrTimestampBindingInvalid):
+		return codes.FailedPrecondition, "Timestamp binding admission unavailable", publicGRPCNotAdmittedReason
 	case errors.Is(err, kv.ErrLeaderProxyCircuitOpen):
 		return codes.Unavailable, "Route unavailable", publicGRPCNotAdmittedReason
 	case errors.Is(err, store.ErrWriteConflict):

@@ -35,7 +35,8 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 			PublicMethods: publicMethods,
 			MethodFactory: func(owner *peersession.Owner) ([]peersession.Method, error) {
 				methods := append(etcd.PeerSessionMethodsForOwner(cfg.GroupID, owner), BootstrapSharedGRPCMethods(cfg.GroupID)...)
-				return append(methods, TTLInlinePeerMethod(cfg.GroupID)), nil
+				methods = append(methods, TTLInlinePeerMethod(cfg.GroupID))
+				return append(methods, TimestampAdmissionPeerMethods(cfg.GroupID)...), nil
 			},
 		})
 		if err != nil {
