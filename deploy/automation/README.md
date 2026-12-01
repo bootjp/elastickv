@@ -70,7 +70,11 @@ check any runtime/build use of an artifact; its path does not prove non-use.
 
 Within one changed file, the audit can match a unique constant marker rename that changes
 only the first letter's export case, such as `snapshotVersion` to `SnapshotVersion`.
-Its complete initializer and declaration kind must remain unchanged. Explicit
+The verified Go sources in the same directory must contain no reintroduced old
+spelling or preexisting new spelling. Package siblings are collected only for
+potential marker renames and stay within the same file and byte budgets.
+Initializers that reference identifiers (including `iota`) are not eligible;
+textual equality does not prove their values. Its complete initializer and declaration kind must remain unchanged. Explicit
 types must match; a standalone untyped decimal `const` may acquire a fixed-width
 unsigned type only if that identical literal fits. Arbitrary renames, ambiguous
 spellings, mutable variable renames or duplicate declarations cannot justify the exception. Value changes,
