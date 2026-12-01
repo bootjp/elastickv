@@ -209,3 +209,34 @@ Publication still requires post-last-push review, CI and renewed stress on the
 extension's own SHA. The feature remains opt-in, and dedicated-host paired
 latency/throughput criteria in the proposal are not established by these local
 correctness tests or the single-host stress harness.
+
+### Publication CI and SQS follow-up
+
+Head `81ce2ea4b9` passed the renewed [300-second CAS/ZSet stress](https://github.com/bootjp/elastickv/actions/runs/46698131595)
+and post-push code/security reviews. Its encrypted adapter-transition CI failed
+one SQS visibility fixture with a generic HTTP 500. That fixture includes queue
+creation, send, receive and visibility changes, so its original history alone
+does not identify which SQS request failed. No checker result was weakened.
+
+The Query/XML error path now logs the private underlying cause on the server
+without exposing it in the response. An isolated encrypted three-node runtime
+then reproduced HTTP 500 from `SendMessage`: its single one-phase Raft entry
+was definitively rejected at apply with an OCC write conflict. This reproduction
+does not by itself prove the original CI failure had the same cause.
+
+Both JSON and Query standard-send paths now share a bounded retry that requires
+an isolated, certified one-phase write-conflict rejection. Raw conflicts, mixed
+errors, lost replies and unknown outcomes are not retried. After a certified
+rejection, the adapter obtains a fresh fenced snapshot and revalidates current
+queue metadata, generation, body-size and delay before dispatch. Throttling is
+charged once for the logical request. All callers of the changed send core and
+both wire handlers were audited; FIFO and batch-send paths retain their existing
+semantics.
+
+The focused race suite passed in 4.833 seconds, including both wire paths,
+metadata refresh, a lowered size limit, and no-retry ambiguity regressions.
+The isolated encrypted runtime then completed 300 queue create/send/receive/
+visibility/delete cycles across three nodes without errors. This is a local
+correctness reproduction, not a replacement for the final-head CI and stress
+gates, nor a production performance result.
+The broader SQS and batch-send race suite also passed in 21.011 seconds.
