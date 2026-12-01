@@ -908,6 +908,17 @@
     (is (false? (:valid? impossible)))
     (is (contains? (:errors-by-kind impossible) :unstable-read-without-mutation))))
 
+(deftest knossos-timeout-is-not-a-proven-safety-violation
+  (doseq [[score expected] [[1.0 :unknown] [999.0 false]]]
+    (let [history [{:type :invoke :process 0 :f :zadd :value ["m1" 1] :index 0}
+                   {:type :info :process 0 :f :zadd :value ["m1" 1] :index 1}
+                   {:type :invoke :process 1 :f :zrange-all :index 2}
+                   {:type :ok :process 1 :f :zrange-all :value [["m1" score]] :index 3}]
+          result (with-redefs-fn {#'workload/check-indeterminate-zadds
+                                  (fn [& _] {:kind :inconclusive-zadd-history :cause :timeout})}
+                   #(run-checker history))]
+      (is (= expected (:valid? result)) (pr-str result)))))
+
 (deftest oversized-timed-out-zadd-search-remains-inconclusive
   (let [history (mapv #(assoc %1 :index %2)
                       (concat

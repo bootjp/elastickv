@@ -1390,7 +1390,8 @@
         ;; `true` as a failure (see elastickv.cli/fail-on-invalid!).
         no-successful-reads? (zero? (count read-pairs))
         valid? (cond
-                 (seq all-errors)      false
+                 (seq (remove #(= :inconclusive-zadd-history (:kind %)) all-errors)) false
+                 (seq all-errors)      :unknown
                  no-successful-reads?  :unknown
                  :else                 witness)]
     (cond-> {:valid? valid?
@@ -1400,6 +1401,7 @@
              :errors-by-kind (into {} (map (fn [[k v]] [k (count v)]) by-kind))
              :first-errors (take 20 all-errors)}
       (= :unknown witness) (assoc :reason :zset-search-limit)
+      (and (= :unknown valid?) (seq all-errors)) (assoc :reason :zset-search-limit)
       no-successful-reads?
       (assoc :reason
              (str "No successful :zrange-all / :zrangebyscore reads"
