@@ -1,6 +1,6 @@
 # Single-key compare-and-swap by MVCC commit timestamp
 
-Status: Implemented behind a disabled-by-default feature flag. Three-host performance evaluation pending.
+Status: Proposed. The disabled-by-default implementation has unresolved cleanup and validation gates. Not ready for activation or merge.
 
 Author: bootjp
 
@@ -91,7 +91,21 @@ Versioned reads and CAS initially require an active range with ordinary byte-key
 
 The catalog watcher helps ingress locate the group. The authoritative routing decision must be reproducible from the data group's replicated state at the CAS entry. A replica that has applied the same log prefix must reach the same verdict even when its watcher is behind, ahead, or has evicted the observed route version. A same-owner split may preserve eligibility. Losing the key or fencing its route must prevent a stale replacement. Replay of a durable index preserves the original effects.
 
-Bounded migration cleanup can physically remove a visible head and expose its predecessor, including a token already consumed by CAS. Once the version-identity marker applies, deleting versions in a potentially eligible user range requires durable evidence excluding the whole cleanup interval from token use. Validate coverage before the first page. A small page, a cursor, or a matching Raft configuration cannot establish ownership of the keys in the page. Preserve the legacy behavior of commands ordered before marker activation.
+Bounded migration cleanup can physically remove a visible head and expose its predecessor, including a token already consumed by CAS. Ownership exclusion alone does not fix this: replicas may have compacted different predecessors, so the same cleanup command can produce different ordinary read results at the same applied index. Validate ownership coverage before any effect, but never use physical deletion as the logical visibility decision.
+
+### Replicated retirement before physical reclamation
+
+Use two separate operations. First, commit a logical retirement record for the complete cleanup interval and commit-timestamp ceiling. Bind it to the migration job, source group, ownership generation and capability/configuration evidence. Apply the record atomically with Raft progress before allowing any physical page to be reclaimed. Replaying the same retirement is idempotent; a different interval or ceiling for the same identity is rejected before effects. A page cursor, deletion count or a local compaction decision cannot establish retirement.
+
+Once retirement applies, versions in that interval at or below the ceiling are logically absent on every replica, including on historical reads. This is irreversible migration-source retirement, not a user DELETE at a new MVCC timestamp. In-flight snapshots must not observe resurrected predecessors: existing read pins must be drained or fenced before retirement admission. Versions above the ceiling retain their existing semantics. Imported or promoted rows must not resurrect retired versions. Reacquiring ownership requires a new generation and an explicit transition that cannot expose the old generation's rows.
+
+Every read boundary must enforce the retirement rule: ordinary and versioned point reads, latest-version predicates, exists/batch reads, forward and reverse scans, exports and promoted/imported state. Keep the record in durable metadata and in memory/Pebble Raft-entry staging. Snapshot installation, restart, learner catch-up and replay must restore it before serving reads. Never garbage-collect retirement evidence while an older row, snapshot or import can reintroduce a retired version.
+
+Second, reclaim bounded pages of the retired physical versions. Replicas may reclaim different rows or counts because their local compaction histories differ. That local progress must not change replicated logical visibility or become an authoritative replicated completion count. Retain versions above the retirement ceiling. Operational failures halt apply without exposing partial logical state. Completion requires retirement plus physical-absence evidence from every required member, not a leader-local empty page.
+
+Gate the new record and command on replicated capability support for voters and learners; reject incompatible membership changes and downgrade. Commands ordered before activation retain their legacy replay behavior, but cannot authorize new protected cleanup after activation. The activation gate stays disabled until all read/export paths and recovery paths enforce retirement.
+
+Acceptance requires a two-replica fixture with identical applied logs and different compaction histories: both must return the same value and version before retirement, both must return absence after retirement, and bounded physical collection must not change either result. Repeat across restart, encrypted storage, snapshots, learners, stale imports and ownership return. Model checking must include independent compaction, reachable successful CAS and cleanup actions, and a negative control showing predecessor resurrection under the old physical-only rule. The history checker must reject fabricated value/version provenance and unjustified CAS mismatches, including overlapping and indeterminate operations. Until these gates and final-head review/CI pass, this PR remains draft.
 
 The proposal gate contacts the other configured voters and learners to check capability. For a three-voter group without learners, a live check can add two peer status RPCs per attempt, in parallel. Include these in the production benchmark. A local fixture that replaces this gate can establish public RPC and data-proposal counts, but cannot establish the three-host latency or adoption criteria. Report the cost of activating a newly eligible group separately.
 
