@@ -82,8 +82,7 @@ func End(name string) (Result, bool) {
 	var usage syscall.Rusage
 	if s.cpuValid && syscall.Getrusage(syscall.RUSAGE_SELF, &usage) == nil {
 		r.CPUValid = true
-		r.CPUMicros = usage.Utime.Sec*1_000_000 + int64(usage.Utime.Usec) + usage.Stime.Sec*1_000_000 + int64(usage.Stime.Usec) -
-			(s.cpu.Utime.Sec*1_000_000 + int64(s.cpu.Utime.Usec) + s.cpu.Stime.Sec*1_000_000 + int64(s.cpu.Stime.Usec))
+		r.CPUMicros = (usage.Utime.Nano() + usage.Stime.Nano() - s.cpu.Utime.Nano() - s.cpu.Stime.Nano()) / int64(time.Microsecond)
 	}
 	s.counters.Range(func(key, value any) bool {
 		name, validName := key.(string)
