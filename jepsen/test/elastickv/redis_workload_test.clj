@@ -28,6 +28,25 @@
     (is (= [:exec-array-error :notleader] (:error result)))
     (is (= (:value op) (:value result)))))
 
+(deftest failed-read-only-exec-has-no-partial-observation
+  (let [op {:type :invoke :f :txn :process 6
+            :value [[:r 7 nil] [:r 7 nil]]}
+        errors (mapv #(ex-info % {:prefix :redis})
+                     ["ERR unavailable" "ERR unavailable"])
+        result (#'workload/complete-exec-results nil op errors)]
+    (is (= :fail (:type result)))
+    (is (= (:value op) (:value result)))
+    (is (= [0 1] (mapv :index (:exec-errors result))))
+    (is (not (contains? result :exec-observations)))
+    (is (= true (:valid? (elle/check-exec-replies {:valid? true} [op result]))))
+    (let [partial (#'workload/complete-exec-results nil op [["1"] (first errors)])]
+      (is (= :info (:type partial)))
+      (is (= :unknown (:valid? (elle/check-exec-replies {:valid? true} [op partial])))))
+    (let [write-op (assoc op :value [[:append 7 1] [:r 7 nil]])
+          ambiguous (#'workload/complete-exec-results nil write-op errors)]
+      (is (= :info (:type ambiguous)))
+      (is (= :unknown (:valid? (elle/check-exec-replies {:valid? true} [write-op ambiguous])))))))
+
 (deftest notleader-reply-after-dispatch-remains-indeterminate
   (let [op     {:type :invoke :f :txn :value [[:append 6 9]]}
         raw    (rc/with-exceptions op #{}
