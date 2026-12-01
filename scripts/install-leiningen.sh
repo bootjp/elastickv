@@ -1,25 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-target="${1:?usage: install-leiningen.sh TARGET}"
-# The moving stable launcher reported 2.13.1 with the 2.12.0 JAR checksum.
-# Pin a matching official launcher/release; its self-install verifies the JAR.
-commit=40227328d4a9c8945362d6d626d19c2449175df6
-checksum=f8e1266c0c78c08bd4af6e111889ecc316c9dd56d1e8645bbee6c1703d351bc3
-download="$(mktemp)"
-trap 'rm -f "$download"' EXIT
-curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 \
-    "https://raw.githubusercontent.com/technomancy/leiningen/$commit/bin/lein" --output "$download"
-if command -v sha256sum >/dev/null; then
-    printf '%s  %s\n' "$checksum" "$download" | sha256sum --check -
-else
-    printf '%s  %s\n' "$checksum" "$download" | shasum -a 256 --check -
+# Pin the stable launcher commit. Its embedded jar checksum is stale, so
+# verify the current release asset digest explicitly before running it.
+lein_version=2.13.1
+launcher_commit=5590616f8b53e4cda4e9006012f373e5956df43f
+jar_sha256=2e4c36cbaef717d0fa589a1f95e4c526a1cb6c35b48dc92e6dbb30d6f8595b5c
+
+launcher_path=${1:-"$HOME/lein"}
+lein_dir=${LEIN_HOME:-"$HOME/.lein"}
+jar_path="$lein_dir/self-installs/leiningen-$lein_version-standalone.jar"
+mkdir -p "$(dirname "$launcher_path")" "$(dirname "$jar_path")"
+
+launcher_tmp=$(mktemp "$(dirname "$launcher_path")/.lein.XXXXXXXX")
+jar_tmp=$(mktemp "$(dirname "$jar_path")/.leiningen.XXXXXXXX")
+trap 'rm -f "$launcher_tmp" "$jar_tmp"' EXIT
+
+curl -fL --retry 5 --retry-all-errors --retry-delay 10 \
+  "https://raw.githubusercontent.com/technomancy/leiningen/$launcher_commit/bin/lein" \
+  -o "$launcher_tmp"
+chmod +x "$launcher_tmp"
+
+if [[ ! -f "$jar_path" ]] || \
+   ! printf '%s  %s\n' "$jar_sha256" "$jar_path" | sha256sum -c -; then
+  curl -fL --retry 5 --retry-all-errors --retry-delay 10 \
+    "https://github.com/technomancy/leiningen/releases/download/$lein_version/leiningen-$lein_version-standalone.jar" \
+    -o "$jar_tmp"
+  printf '%s  %s\n' "$jar_sha256" "$jar_tmp" | sha256sum -c -
+  mv "$jar_tmp" "$jar_path"
 fi
-chmod 700 "$download"
-mkdir -p "$(dirname "$target")"
-mv "$download" "$target"
-for attempt in 1 2 3 4; do
-    if "$target" version; then exit 0; fi
-    if ((attempt == 4)); then exit 1; fi
-    sleep "$((attempt * 15))"
-done
+
+mv "$launcher_tmp" "$launcher_path"

@@ -59,7 +59,7 @@ jobs:
             ~/.m2/repository
             ~/.lein
           key: ${{ runner.os }}-maven-${{ hashFiles('jepsen/project.clj') }}
-      - name: Install pinned Leiningen
+      - name: Install Leiningen
         run: |
           bash scripts/install-leiningen.sh "$RUNNER_TEMP/lein"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
