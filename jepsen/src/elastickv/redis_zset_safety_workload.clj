@@ -575,10 +575,13 @@
         [idx m]))
     remaining))
 
+(def ^:private ^:dynamic *read-search-exhaustion* nil)
+
 (defn- search-limit! [budget limit]
-  (throw (ex-info "ZSET linearization search exceeded its budget"
-                  {:reason ::search-limit :kind :inconclusive-zadd-history
-                   :cause :read-search-budget-exhausted :budget budget :limit limit})))
+  (let [data {:reason ::search-limit :kind :inconclusive-zadd-history
+              :cause :read-search-budget-exhausted :budget budget :limit limit}]
+    (when *read-search-exhaustion* (reset! *read-search-exhaustion* data))
+    (throw (ex-info "ZSET linearization search exceeded its budget" data))))
 
 (defn- linearized-batch-states [initial-states items]
   (when (> (count items) 96) (search-limit! :operations 96))
@@ -625,6 +628,8 @@
           (recur (linearized-batch-states states batch) tail))))))
 
 (defn- linearized-read-states [initial-states required optional]
+  (when-let [limit (when *read-search-exhaustion* @*read-search-exhaustion*)]
+    (throw (ex-info "ZSET read search already exhausted its budget" limit)))
   (if-let [cache *read-search-cache*]
     (let [key [initial-states (vec required) (vec optional)]]
       (if-some [states (get @cache key)]
@@ -1016,8 +1021,7 @@
                     :forced-predecessor-scores (set (map :score forced-visible-states)))
 
              bounds (assoc :bounds bounds)))
-         distinct
-         vec)))
+         distinct)))
 
 (defn- entry-map
   [entries]
@@ -1175,6 +1179,14 @@
            :second-state second-state})]
     (into (vec (distinct stable-errors)) checked)))
 
+(defn- record-bounded-check [errors check!]
+  (try (check!)
+       (catch clojure.lang.ExceptionInfo e
+         (if (= ::search-limit (:reason (ex-data e)))
+           (swap! errors conj (dissoc (ex-data e) :reason))
+           (throw e))))
+  @errors)
+
 (defn- check-zrange-all
   [mutations-by-m {:keys [invoke complete] :as _pair}]
   (let [entries (:value complete)
@@ -1186,7 +1198,7 @@
         :index cmp-idx
         :error (:error entries)
         :payload (:payload entries)}]
-      (do
+      (record-bounded-check errors (fn []
         ;; 1. Ordering
         (when-not (sorted-by-score-then-member? entries)
           (swap! errors conj {:kind :unsorted
@@ -1237,12 +1249,9 @@
                   (swap! errors conj {:kind :missing-member
                                       :index cmp-idx
                                       :member member}))))))
-        (swap! errors into (read-prefix-errors mutations-by-m
-                                               entries
-                                               inv-idx
-                                               cmp-idx
-                                               nil))
-        @errors))))
+        (doseq [error (read-prefix-errors mutations-by-m entries inv-idx cmp-idx nil)]
+          (swap! errors conj error))
+        @errors)))))
 
 (defn- check-zrangebyscore
   [mutations-by-m {:keys [invoke complete] :as _pair}]
@@ -1257,7 +1266,7 @@
         :bounds bounds
         :error (:error value)
         :payload (:payload value)}]
-      (do
+      (record-bounded-check errors (fn []
         (when-not (sorted-by-score-then-member? members)
           (swap! errors conj {:kind :unsorted-range
                               :index cmp-idx
@@ -1324,18 +1333,21 @@
                                       :allowed scores
                                       :expected-score (when (= 1 (count scores))
                                                         (first scores))}))))))
-        (swap! errors into (read-prefix-errors mutations-by-m
-                                               members
-                                               inv-idx
-                                               cmp-idx
-                                               bounds))
-        @errors))))
+        (doseq [error (read-prefix-errors mutations-by-m members inv-idx cmp-idx bounds)]
+          (swap! errors conj error))
+        @errors)))))
 
 (defn- impossible-mutation-reply [mutations]
   (let [{required :ok info :info pending :pending} (group-by :type mutations)]
     (when (empty? (linearized-read-states #{absent-state} required (concat info pending)))
       {:kind :impossible-mutation-reply :member (:member (first mutations))
        :invoke-indices (mapv :invoke-idx mutations)})))
+
+(defn- mutation-reply-errors [mutations]
+  (let [errors (atom [])]
+    (record-bounded-check errors
+                          #(when-let [error (impossible-mutation-reply mutations)]
+                             (swap! errors conj error)))))
 
 (defn- range-matches? [db {:keys [f value]}]
   (let [[lo hi] (:bounds value)
@@ -1388,9 +1400,10 @@
                                :zrangebyscore (check-zrangebyscore mutations-by-m pair))))
                      []
                      read-pairs)
-        all-errors (into all-errors (keep impossible-mutation-reply (vals mutations-by-m)))
-        all-errors (into all-errors
-                         (check-read-stability mutations-by-m read-pairs))
+        all-errors (into all-errors (mapcat mutation-reply-errors (vals mutations-by-m)))
+        all-errors (if (seq all-errors) all-errors
+                       (check-read-stability mutations-by-m read-pairs))
+        all-errors (vec (distinct all-errors))
         witness (when (and (empty? all-errors) (seq read-pairs)) (zset-witness mutations read-pairs))
         all-errors (cond-> all-errors (false? witness) (conj {:kind :no-consistent-zset-history}))
         by-kind (group-by :kind all-errors)
@@ -1427,13 +1440,9 @@
 (defn zset-safety-checker []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (try (binding [*read-search-cache* (atom {})] (check-zset-history history))
-           (catch clojure.lang.ExceptionInfo e
-             (if (= ::search-limit (:reason (ex-data e)))
-               {:valid? :unknown :reason :zset-search-limit :error-count 1
-                :errors-by-kind {:inconclusive-zadd-history 1}
-                :first-errors [(dissoc (ex-data e) :reason)]}
-               (throw e)))))))
+      (binding [*read-search-cache* (atom {})
+                *read-search-exhaustion* (atom nil)]
+        (check-zset-history history)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workload

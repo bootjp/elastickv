@@ -1048,6 +1048,23 @@
     (is (false? (:valid? (run-checker reappeared))))
     (is (false? (:valid? (run-checker (assoc-in history [3 :type] :fail)))))))
 
+(deftest proven-read-errors-survive-later-search-budget-exhaustion
+  (let [writes (concat [{:type :invoke :process 0 :f :zadd :value ["m1" 1]}
+                        {:type :info :process 0 :f :zadd :value ["m1" 1]}]
+                       (mapcat (fn [p] [{:type :invoke :process p :f :zadd :value ["m1" 1]}
+                                        {:type :ok :process p :f :zadd :value ["m1" 1]}])
+                               (range 1 97)))
+        malformed [{:type :invoke :process 100 :f :zrange-all}
+                   {:type :ok :process 100 :f :zrange-all
+                    :value {:malformed? true :error "invalid reply"}}]
+        unsorted [{:type :invoke :process 100 :f :zrange-all}
+                  {:type :ok :process 100 :f :zrange-all :value [["m2" 2.0] ["m1" 1.0]]}]]
+    (doseq [[events kind] [[(concat malformed writes) :malformed-read]
+                          [(concat writes unsorted) :unsorted]]]
+      (let [result (run-checker (mapv #(assoc %1 :index %2) events (range)))]
+        (is (false? (:valid? result)) (pr-str result))
+        (is (contains? (:errors-by-kind result) kind) (pr-str result))))))
+
 (deftest overlapping-reads-must-return-the-same-exact-score-without-a-write
   (let [a 1.0, b 1.0000000005]
     (doseq [[left right expected] [[a b false] [a a true] [b b true]]]
