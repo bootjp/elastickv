@@ -12,6 +12,28 @@ import (
 	"google.golang.org/grpc"
 )
 
+type splitSourceFloorClient struct {
+	SplitMigrationClient
+	reply *pb.IssueMigrationTimestampResponse
+}
+
+func (c splitSourceFloorClient) IssueMigrationTimestamp(context.Context, *pb.IssueMigrationTimestampRequest, ...grpc.CallOption) (*pb.IssueMigrationTimestampResponse, error) {
+	return c.reply, nil
+}
+
+func TestSplitSourceRequiresExplicitRedisFenceFloor(t *testing.T) {
+	t.Parallel()
+	legacy := splitSourceFloorClient{reply: &pb.IssueMigrationTimestampResponse{Timestamp: 42}}
+	_, err := readSplitSourceRedisFenceFloor(t.Context(), legacy)
+	require.ErrorContains(t, err, "did not report")
+	for _, floor := range []uint64{0, 42} {
+		client := splitSourceFloorClient{reply: &pb.IssueMigrationTimestampResponse{RedisFenceReadFloor: &floor}}
+		got, err := readSplitSourceRedisFenceFloor(t.Context(), client)
+		require.NoError(t, err)
+		require.Equal(t, floor, got)
+	}
+}
+
 func TestSplitMigrationVoterBarrierReopensForMembershipChanges(t *testing.T) {
 	t.Parallel()
 

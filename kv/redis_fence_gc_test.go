@@ -96,6 +96,9 @@ func TestRedisFenceGCResumesAfterRaftLeaderTransfer(t *testing.T) {
 		page, err := physical.PlanRedisFenceGC(ctx, nil, true)
 		require.NoError(t, err)
 		require.NoError(t, physical.ReclaimRedisFenceGC(ctx, page.Candidates))
+		present, err := node.group.Store.CommittedVersionAt(ctx, keys[0], fenceTS)
+		require.NoError(t, err)
+		require.False(t, present)
 		_, err = node.group.Store.GetAt(ctx, keys[0], fenceTS)
 		require.ErrorIs(t, err, store.ErrKeyNotFound)
 		latest, exists, err := node.group.Store.LatestCommitTS(ctx, keys[0])
@@ -324,7 +327,7 @@ func redisFenceGCLegacyProbeError(req any, legacy, olderProtocol bool) error {
 	if legacy {
 		return status.Error(codes.Unimplemented, "legacy Raft peer")
 	}
-	const previousGCProtocol = 2
+	const previousGCProtocol = 3
 	if probe, ok := req.(*pb.EtcdRaftRedisFenceGCProbe); ok && olderProtocol && probe.GetProtocol() != previousGCProtocol {
 		return status.Error(codes.FailedPrecondition, "older internal record GC protocol")
 	}

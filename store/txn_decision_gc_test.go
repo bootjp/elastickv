@@ -105,6 +105,14 @@ func reclaimTxnDecisionDiskTrial(t *testing.T, st *pebbleStore, floor uint64) {
 			}
 			return st.StageTxnDecisionGCState(tx, state)
 		}))
-		require.NoError(t, st.ReclaimTxnDecisionGC(ctx, page.Candidates))
+		if len(page.Candidates) != 0 {
+			require.ErrorIs(t, st.ReclaimTxnDecisionGC(ctx, page.Candidates, func() error { return context.Canceled }), context.Canceled)
+			for _, candidate := range page.Candidates {
+				present, err := st.CommittedVersionAt(ctx, candidate.Key, candidate.CommitTS)
+				require.NoError(t, err)
+				require.True(t, present)
+			}
+		}
+		require.NoError(t, st.ReclaimTxnDecisionGC(ctx, page.Candidates, nil))
 	}
 }

@@ -2078,7 +2078,13 @@ func readSplitSourceRedisFenceFloor(ctx context.Context, source SplitMigrationCl
 	attemptCtx, cancel := context.WithTimeout(ctx, defaultSplitMigrationAttemptTimeout)
 	defer cancel()
 	resp, err := source.IssueMigrationTimestamp(attemptCtx, &pb.IssueMigrationTimestampRequest{RedisFenceFloorOnly: true})
-	return resp.GetRedisFenceReadFloor(), errors.WithStack(err)
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	if resp == nil || resp.RedisFenceReadFloor == nil {
+		return 0, errors.New("split migration source did not report the Redis fence floor")
+	}
+	return resp.GetRedisFenceReadFloor(), nil
 }
 
 func splitMigrationControlRequest(

@@ -564,7 +564,7 @@ func (i *Internal) IssueMigrationTimestamp(ctx context.Context, req *pb.IssueMig
 	if err != nil {
 		return nil, err
 	}
-	resp := &pb.IssueMigrationTimestampResponse{LastCommitTs: i.store.LastCommitTS(), RedisFenceReadFloor: floor}
+	resp := &pb.IssueMigrationTimestampResponse{LastCommitTs: i.store.LastCommitTS(), RedisFenceReadFloor: &floor}
 	if req.GetRedisFenceFloorOnly() {
 		return resp, nil
 	}

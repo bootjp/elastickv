@@ -477,7 +477,8 @@ message IssueMigrationTimestampRequest {
 message IssueMigrationTimestampResponse {
   uint64 timestamp = 1;
   uint64 last_commit_ts = 2;
-  uint64 redis_fence_read_floor = 3;
+  // Presence distinguishes a valid zero from a server that ignored floor-only reads.
+  optional uint64 redis_fence_read_floor = 3;
 }
 
 message IssueBoundTimestampRequest {

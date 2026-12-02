@@ -148,6 +148,11 @@ inductive Step [DecidableEq G] (batchReady : Prop) : State G → State G → Pro
       Step batchReady s { s with record := .tombstone }
   | reclaim (s) (certified : s.record = .tombstone) (ready : batchReady) :
       Step batchReady s { s with record := .absent }
+  | lateTerminal (s g outcome) (absent : s.record = .absent)
+      (admitted : admits (s.groups g) (match outcome with
+        | .committed => .commit
+        | .rolledBack => .abort) = true) :
+      Step batchReady s { s with record := .live outcome }
   | resume (s) : Step batchReady s s
 
 private theorem local_preserves {gate ready : Prop} {before after : Group}
@@ -201,14 +206,24 @@ theorem step_preserves [DecidableEq G] {ready : Prop} {before after : State G}
         · simp [same, retired h]
   | sweep _ _ retired _ => exact ⟨safe.1, retired⟩
   | reclaim certified _ => exact ⟨safe.1, by simpa [AllRetired, certified] using safe.2⟩
+  | lateTerminal _ _ _ _ => exact ⟨safe.1, trivial⟩
   | resume => exact safe
 
+private theorem lateTerminal_blocked {s : State G} {g : G} {outcome : Outcome}
+    (safe : Safe s) (absent : s.record = .absent) :
+    admits (s.groups g) (match outcome with
+      | .committed => .commit
+      | .rolledBack => .abort) = false := by
+  have retired : AllRetired s := by simpa [absent] using safe.2
+  cases outcome <;> simp [admits, retired g]
+
 theorem blocked_keeps_decision_record [DecidableEq G] {ready : Prop} {before after : State G}
-    (blocked : ¬ ready) (step : Step ready before after) : after.record = before.record := by
+    (blocked : ¬ ready) (safe : Safe before) (step : Step ready before after) : after.record = before.record := by
   cases step with
   | group => rfl
   | sweep _ _ _ admitted => exact (blocked admitted).elim
   | reclaim _ admitted => exact (blocked admitted).elim
+  | lateTerminal _ _ absent admitted => rw [lateTerminal_blocked safe absent] at admitted; contradiction
   | resume => rfl
 
 inductive Run [DecidableEq G] (ready : Prop) : State G → State G → Prop where
@@ -218,19 +233,21 @@ inductive Run [DecidableEq G] (ready : Prop) : State G → State G → Prop wher
 
 private theorem step_keeps_decision_absent [DecidableEq G] {ready : Prop}
     {before after : State G} (step : Step ready before after)
-    (absent : before.record = .absent) : after.record = .absent := by
+    (safe : Safe before) (absent : before.record = .absent) : after.record = .absent := by
   cases step with
   | group => exact absent
   | sweep _ live _ _ => rw [absent] at live; contradiction
   | reclaim => rfl
+  | lateTerminal _ _ _ admitted => rw [lateTerminal_blocked safe absent] at admitted; contradiction
   | resume => exact absent
 
 theorem run_keeps_decision_absent [DecidableEq G] {ready : Prop}
     {before after : State G} (run : Run ready before after)
-    (absent : before.record = .absent) : after.record = .absent := by
+    (safe : Safe before) (absent : before.record = .absent) : after.record = .absent := by
+  suffices Safe after ∧ after.record = .absent from this.2
   induction run with
-  | initial => exact absent
-  | advance _ step ih => exact step_keeps_decision_absent step ih
+  | initial => exact ⟨safe, absent⟩
+  | advance _ step ih => exact ⟨step_preserves step ih.1, step_keeps_decision_absent step ih.1 ih.2⟩
 
 def initial (outcome : Outcome) : State G :=
   ⟨fun _ => {}, .live outcome⟩

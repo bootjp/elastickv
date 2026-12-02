@@ -19,6 +19,10 @@ const txnDecisionGCTombstone = "\x00elastickv:txn-decision-retired:v1"
 const MaxTxnDecisionGCKeys = 64
 const MaxTxnDecisionGCBytes = 64 << 10
 
+// Leave room for base64 expansion, two full cursors, and JSON metadata
+// within the Raft command's 256 KiB limit.
+const txnDecisionGCCandidateBytes = 48 << 10
+
 var ErrTxnDecisionRetired = errors.New("transaction decision history has retired")
 
 type TxnDecisionGCState struct {
@@ -147,7 +151,7 @@ func (s *pebbleStore) PlanTxnDecisionGC(ctx context.Context, cursor []byte, floo
 }
 
 func (s *pebbleStore) scanTxnDecisionGC(ctx context.Context, iter *pebble.Iterator, cursor []byte, floor uint64, physical bool) (page TxnDecisionGCPage, err error) {
-	budget := MaxTxnDecisionGCBytes
+	budget := txnDecisionGCCandidateBytes
 	for scanned, ok := 0, iter.SeekGE(cursor); ok; scanned, ok = scanned+1, iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return page, errors.WithStack(err)
@@ -239,11 +243,7 @@ func (s *pebbleStore) stageTxnDecisionGCTombstone(ctx context.Context, batch *pe
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	iter.First()
-	budget := internalRecordReclaimScanLimit
-	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key, &budget)
-	if errors.Is(err, errInternalRecordReclaimBudget) {
-		return nil
-	}
+	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key)
 	if err != nil || !found || version != candidate.CommitTS {
 		return err
 	}
@@ -257,7 +257,9 @@ func (s *pebbleStore) stageTxnDecisionGCTombstone(ctx context.Context, batch *pe
 
 // ReclaimTxnDecisionGC removes whole histories only if the exact retirement
 // tombstone is still latest and its version is below local MVCC retention.
-func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []InternalRecordTombstone) (err error) {
+// verify runs immediately before the physical commit. It must only read
+// nonblocking Raft state, as the store apply lock is held.
+func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []InternalRecordTombstone, verify func() error) (err error) {
 	if len(candidates) > MaxTxnDecisionGCKeys || s.raftEntryScopeFrom(ctx) != nil {
 		return errors.New("store: invalid transaction decision reclaim batch")
 	}
@@ -281,6 +283,11 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	}
 	if batch.Empty() {
 		return nil
+	}
+	if verify != nil {
+		if err := verify(); err != nil {
+			return errors.WithStack(err)
+		}
 	}
 	return errors.WithStack(batch.Commit(pebble.Sync))
 }

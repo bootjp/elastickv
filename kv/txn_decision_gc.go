@@ -15,7 +15,9 @@ import (
 )
 
 const raftEncodeTxnDecisionGC byte = 0x56
-const maxTxnDecisionGCGroups = 64
+
+// MaxTxnDecisionGCGroups bounds the roster recorded in each GC command.
+const MaxTxnDecisionGCGroups = 64
 const maxTxnDecisionGCWire = 256 << 10
 const txnDecisionGCDrainPage = 128
 
@@ -94,7 +96,7 @@ func (f *kvFSM) verifyTxnDecisionAdmission(ctx context.Context, r *pb.Request) e
 }
 
 func validTxnDecisionGCRoster(ids []uint64, local uint64) bool {
-	if len(ids) == 0 || len(ids) > maxTxnDecisionGCGroups || ids[0] == 0 || !slices.Contains(ids, local) {
+	if len(ids) == 0 || len(ids) > MaxTxnDecisionGCGroups || ids[0] == 0 || !slices.Contains(ids, local) {
 		return false
 	}
 	for i := 1; i < len(ids); i++ {

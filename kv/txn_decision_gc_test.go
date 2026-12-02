@@ -62,7 +62,11 @@ func TestTxnDecisionGCWaitsForAllRaftGroupsAndResumes(t *testing.T) {
 	require.Equal(t, checkpoint, requireDecisionGCState(t, ctx, primary))
 	groups[1] = primary.group
 	require.Eventually(t, func() bool {
-		return w.step(ctx, 1) == nil && requireDecisionGCState(t, ctx, primary).Done
+		if w.step(ctx, 1) != nil {
+			return false
+		}
+		state, err := readTxnDecisionGC(ctx, primary.group.Store)
+		return err == nil && state.Done
 	}, 5*time.Second, 10*time.Millisecond)
 	for _, txn := range txns {
 		assertRetiredDecisionTxn(t, ctx, primary, secondary, txn)
@@ -93,7 +97,8 @@ func assertDecisionGCAutomaticallyAdvances(t *testing.T, ctx context.Context, w 
 		if w.step(ctx, 2) != nil || w.step(ctx, 1) != nil {
 			return false
 		}
-		return requireDecisionGCState(t, ctx, primary).Floor == want
+		state, err := readTxnDecisionGC(ctx, primary.group.Store)
+		return err == nil && state.Floor == want
 	}, 5*time.Second, 10*time.Millisecond)
 }
 

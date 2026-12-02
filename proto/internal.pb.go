@@ -3270,10 +3270,11 @@ func (x *IssueMigrationTimestampRequest) GetRedisFenceFloorOnly() bool {
 }
 
 type IssueMigrationTimestampResponse struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	Timestamp           uint64                 `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	LastCommitTs        uint64                 `protobuf:"varint,2,opt,name=last_commit_ts,json=lastCommitTs,proto3" json:"last_commit_ts,omitempty"`
-	RedisFenceReadFloor uint64                 `protobuf:"varint,3,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Timestamp    uint64                 `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	LastCommitTs uint64                 `protobuf:"varint,2,opt,name=last_commit_ts,json=lastCommitTs,proto3" json:"last_commit_ts,omitempty"`
+	// Presence distinguishes a valid zero from a server that ignored floor-only reads.
+	RedisFenceReadFloor *uint64 `protobuf:"varint,3,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3,oneof" json:"redis_fence_read_floor,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -3323,8 +3324,8 @@ func (x *IssueMigrationTimestampResponse) GetLastCommitTs() uint64 {
 }
 
 func (x *IssueMigrationTimestampResponse) GetRedisFenceReadFloor() uint64 {
-	if x != nil {
-		return x.RedisFenceReadFloor
+	if x != nil && x.RedisFenceReadFloor != nil {
+		return *x.RedisFenceReadFloor
 	}
 	return 0
 }
@@ -4981,11 +4982,12 @@ const file_internal_proto_rawDesc = "" +
 	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\x123\n" +
 	"\x16redis_fence_read_floor\x18\x0f \x01(\x04R\x13redisFenceReadFloor\"U\n" +
 	"\x1eIssueMigrationTimestampRequest\x123\n" +
-	"\x16redis_fence_floor_only\x18\x01 \x01(\bR\x13redisFenceFloorOnly\"\x9a\x01\n" +
+	"\x16redis_fence_floor_only\x18\x01 \x01(\bR\x13redisFenceFloorOnly\"\xba\x01\n" +
 	"\x1fIssueMigrationTimestampResponse\x12\x1c\n" +
 	"\ttimestamp\x18\x01 \x01(\x04R\ttimestamp\x12$\n" +
-	"\x0elast_commit_ts\x18\x02 \x01(\x04R\flastCommitTs\x123\n" +
-	"\x16redis_fence_read_floor\x18\x03 \x01(\x04R\x13redisFenceReadFloor\"\x86\x01\n" +
+	"\x0elast_commit_ts\x18\x02 \x01(\x04R\flastCommitTs\x128\n" +
+	"\x16redis_fence_read_floor\x18\x03 \x01(\x04H\x00R\x13redisFenceReadFloor\x88\x01\x01B\x19\n" +
+	"\x17_redis_fence_read_floor\"\x86\x01\n" +
 	"\x1aIssueBoundTimestampRequest\x12#\n" +
 	"\rmin_timestamp\x18\x01 \x01(\x04R\fminTimestamp\x12C\n" +
 	"\x1ephysical_band_protocol_version\x18\x02 \x01(\rR\x1bphysicalBandProtocolVersion\"\xe4\x01\n" +
@@ -5334,6 +5336,7 @@ func file_internal_proto_init() {
 	if File_internal_proto != nil {
 		return
 	}
+	file_internal_proto_msgTypes[31].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -20,6 +20,41 @@ func TestRedisFenceGCCompactionAgainstControl(t *testing.T) {
 	require.Less(t, reclaimed.reopened.Allocated, control.reopened.Allocated)
 }
 
+func TestRedisFenceGCIgnoresOverlappingKeyPrefixes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	opened, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	st, ok := opened.(*pebbleStore)
+	require.True(t, ok)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	key := []byte("!redis|txn-wide-set|prefix")
+	require.NoError(t, st.PutAt(ctx, []byte("seed"), nil, 1, 0))
+	progress := stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
+	require.NoError(t, st.PutAt(ctx, key, []byte(RedisFenceValue), 2, 0))
+	aliases := make([]*KVPairMutation, 0, 2*internalRecordReclaimScanLimit)
+	for _, ts := range []uint64{^uint64(0), 0} {
+		for i := range internalRecordReclaimScanLimit {
+			alias := fmt.Appendf(encodeKey(key, ts), "%08x", i)
+			aliases = append(aliases, &KVPairMutation{Op: OpTypePut, Key: alias})
+		}
+	}
+	require.NoError(t, st.ApplyMutationsRaftAt(ctx, aliases, nil, 2, 3, 2))
+	st.SetMinRetainedTS(3)
+	candidate := RedisFenceRetirement{Key: key, CommitTS: 2}
+	progress = stageRedisFenceGCForTest(t, st, 3, RedisFenceGCBatch{ExpectedSequence: progress.Sequence, Candidates: []RedisFenceRetirement{candidate}})
+	require.EqualValues(t, 1, progress.Retired)
+	require.NoError(t, st.ReclaimRedisFenceGC(ctx, []RedisFenceRetirement{candidate}))
+	present, err := st.CommittedVersionAt(ctx, key, 2)
+	require.NoError(t, err)
+	require.False(t, present)
+	for _, alias := range []*KVPairMutation{aliases[0], aliases[len(aliases)-1]} {
+		present, err := st.CommittedVersionAt(ctx, alias.Key, 3)
+		require.NoError(t, err)
+		require.True(t, present)
+	}
+}
+
 type redisFenceGCDiskComparison struct {
 	compacted internalRecordDiskBytes
 	reopened  internalRecordDiskBytes
@@ -133,6 +168,7 @@ func TestRedisFenceGCPreservesReplacementAndLegacyValue(t *testing.T) {
 	hash := []byte("!redis|txn-wide-hash|replace")
 	require.NoError(t, st.PutAt(ctx, legacy, nil, 1, 0))
 	progress := stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
+	require.NoError(t, st.PutAt(ctx, legacy, nil, 2, 0))
 	require.NoError(t, st.PutAt(ctx, current, []byte(RedisFenceValue), 2, 0))
 	st.SetMinRetainedTS(2)
 	page, err := st.PlanRedisFenceGC(ctx, nil, false)

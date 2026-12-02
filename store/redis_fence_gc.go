@@ -200,9 +200,8 @@ func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEnt
 		return false, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, errors.WithStack(iter.Close())) }()
-	remaining := internalRecordReclaimScanLimit
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key, &remaining)
+	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key)
 	if err != nil || !found || version != candidate.CommitTS {
 		return false, err
 	}

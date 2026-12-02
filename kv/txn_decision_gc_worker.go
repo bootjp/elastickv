@@ -18,7 +18,7 @@ type txnDecisionGCWorkerStore interface {
 	store.TxnDecisionGCReader
 	store.RetentionController
 	PlanTxnDecisionGC(context.Context, []byte, uint64, bool) (store.TxnDecisionGCPage, error)
-	ReclaimTxnDecisionGC(context.Context, []store.InternalRecordTombstone) error
+	ReclaimTxnDecisionGC(context.Context, []store.InternalRecordTombstone, func() error) error
 }
 
 type txnDecisionGCWorker struct {
@@ -281,10 +281,17 @@ func (w *txnDecisionGCWorker) reclaim(ctx context.Context, id uint64, group *Sha
 		return errors.WithStack(err)
 	}
 	if len(page.Candidates) != 0 {
-		if _, err := w.confirmReplicas(ctx, id); err != nil {
+		witnesses, err := w.probeReplicaRoster(ctx)
+		if err != nil {
 			return err
 		}
-		if err := st.ReclaimTxnDecisionGC(ctx, page.Candidates); err != nil {
+		// This is a local deletion of already-certified tombstones. Remote
+		// membership can change concurrently with the Pebble commit, but it
+		// cannot roll back any group's committed retirement boundary.
+		if err := st.ReclaimTxnDecisionGC(ctx, page.Candidates, func() error {
+			_, err := w.checkReplicaRoster(id, witnesses)
+			return err
+		}); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -296,6 +303,14 @@ func (w *txnDecisionGCWorker) reclaim(ctx context.Context, id uint64, group *Sha
 // drain receipt proves resolution but says nothing about current RPC support
 // or a ConfChange in a different group.
 func (w *txnDecisionGCWorker) confirmReplicas(ctx context.Context, local uint64) (raftengine.Status, error) {
+	witnesses, err := w.probeReplicaRoster(ctx)
+	if err != nil {
+		return raftengine.Status{}, err
+	}
+	return w.checkReplicaRoster(local, witnesses)
+}
+
+func (w *txnDecisionGCWorker) probeReplicaRoster(ctx context.Context) ([]raftengine.Status, error) {
 	checks, checkCtx := errgroup.WithContext(ctx)
 	witnesses := make([]raftengine.Status, len(w.ids))
 	for i, id := range w.ids {
@@ -306,8 +321,12 @@ func (w *txnDecisionGCWorker) confirmReplicas(ctx context.Context, local uint64)
 		})
 	}
 	if err := checks.Wait(); err != nil {
-		return raftengine.Status{}, errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
+	return witnesses, nil
+}
+
+func (w *txnDecisionGCWorker) checkReplicaRoster(local uint64, witnesses []raftengine.Status) (raftengine.Status, error) {
 	var own raftengine.Status
 	for i, id := range w.ids {
 		view := w.groups[id].Engine.Status()

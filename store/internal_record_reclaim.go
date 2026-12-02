@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 
 	"github.com/cockroachdb/errors"
@@ -100,7 +101,7 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 ) error {
 	remaining := internalRecordReclaimScanLimit
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, expected.Key, &remaining)
+	version, found, err := seekInternalRecordVersion(ctx, iter, expected.Key)
 	if err != nil || !found {
 		return err
 	}
@@ -109,6 +110,10 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 		return err
 	}
 	for found {
+		if remaining == 0 {
+			return errors.WithStack(errInternalRecordReclaimBudget)
+		}
+		remaining--
 		if err := batch.Delete(iter.Key(), nil); err != nil {
 			return errors.WithStack(err)
 		}
@@ -116,7 +121,7 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 			return errors.WithStack(errInternalRecordReclaimBudget)
 		}
 		iter.Next()
-		_, found, err = seekInternalRecordVersion(ctx, iter, expected.Key, &remaining)
+		_, found, err = seekInternalRecordVersion(ctx, iter, expected.Key)
 		if err != nil {
 			return err
 		}
@@ -126,20 +131,37 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 
 // seekInternalRecordVersion leaves iter positioned at the next exact match.
 // A user's versions may be interleaved with other keys sharing its prefix.
-func seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key []byte, remaining *int) (uint64, bool, error) {
-	for ; iter.Valid(); iter.Next() {
+func seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key []byte) (uint64, bool, error) {
+	var seek []byte
+	for iter.Valid() {
 		if err := ctx.Err(); err != nil {
 			return 0, false, errors.WithStack(err)
 		}
-		if *remaining == 0 {
-			return 0, false, errors.WithStack(errInternalRecordReclaimBudget)
-		}
-		*remaining--
 		rawKey := iter.Key()
-		userKey, version := decodeKeyView(rawKey)
-		if bytes.Equal(userKey, key) && !isPebbleOperationalKey(rawKey) {
-			return version, true, nil
+		suffix := rawKey[len(key):]
+		if len(suffix) == timestampSize {
+			if !isPebbleOperationalKey(rawKey) {
+				return ^binary.BigEndian.Uint64(suffix), true, nil
+			}
+			iter.Next()
+			continue
 		}
+		var next uint64
+		if len(suffix) < timestampSize {
+			var padded [timestampSize]byte
+			copy(padded[:], suffix)
+			next = binary.BigEndian.Uint64(padded[:])
+		} else {
+			next = binary.BigEndian.Uint64(suffix[:timestampSize])
+			if next == math.MaxUint64 {
+				return 0, false, nil
+			}
+			next++
+		}
+		// Jump over descendants of an encoded version. The next possible
+		// exact key has the next eight-byte suffix in byte order.
+		seek = appendEncodedKey(seek, key, ^next)
+		iter.SeekGE(seek)
 	}
 	return 0, false, errors.WithStack(iter.Error())
 }
