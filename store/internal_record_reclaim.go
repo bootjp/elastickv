@@ -166,6 +166,22 @@ func seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key [
 	return 0, false, errors.WithStack(iter.Error())
 }
 
+// LatestExactCommitTS returns the newest physical MVCC version of key,
+// including tombstones and expired values. It ignores prefix-sharing keys.
+func (s *pebbleStore) LatestExactCommitTS(ctx context.Context, key []byte) (ts uint64, found bool, err error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
+		LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key),
+	})
+	if err != nil {
+		return 0, false, errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, iter.Close()) }()
+	iter.First()
+	return seekInternalRecordVersion(ctx, iter, key)
+}
+
 func (s *pebbleStore) matchesInternalRecordTombstone(iter *pebble.Iterator, version, expectedTS uint64, kind internalRecordTombstoneKind) (bool, error) {
 	if version != expectedTS {
 		return false, nil

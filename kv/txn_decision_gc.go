@@ -357,14 +357,52 @@ func (f *kvFSM) verifyTxnDecisionGCImport(ctx context.Context, versions []store.
 	if err != nil || state.Floor == 0 {
 		return err
 	}
-	for _, row := range versions {
-		_, key, ok := distribution.MigrationStagedDataKeyParts(row.Key)
-		if !ok || row.Tombstone {
+	latest := latestImportedTxnDependencies(versions)
+	for idx, row := range versions {
+		if latest[string(row.Key)] != idx+1 || row.Tombstone {
 			continue
 		}
+		_, key, _ := distribution.MigrationStagedDataKeyParts(row.Key)
 		if err := checkTxnDecisionGCPendingKey(key, row.Value, state.Floor); err != nil {
-			return errors.WithStack(store.ErrTxnDecisionRetired)
+			if err := f.verifyHistoricalTxnDependency(ctx, row); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+func latestImportedTxnDependencies(versions []store.MVCCVersion) map[string]int {
+	latest := make(map[string]int)
+	for idx, row := range versions {
+		_, key, ok := distribution.MigrationStagedDataKeyParts(row.Key)
+		if !ok || (!bytes.HasPrefix(key, txnIntentPrefixBytes) && !bytes.HasPrefix(key, txnLockPrefixBytes)) {
+			continue
+		}
+		// The import applies versions in order. At an equal timestamp its
+		// final write wins, including a live row replacing a tombstone.
+		if prior := latest[string(row.Key)]; prior == 0 || versions[prior-1].CommitTS <= row.CommitTS {
+			latest[string(row.Key)] = idx + 1
+		}
+	}
+	return latest
+}
+
+func (f *kvFSM) verifyHistoricalTxnDependency(ctx context.Context, row store.MVCCVersion) error {
+	reader, ok := f.store.(interface {
+		LatestExactCommitTS(context.Context, []byte) (uint64, bool, error)
+	})
+	if !ok {
+		return errors.WithStack(store.ErrTxnDecisionRetired)
+	}
+	// A newer version already in this job's staging remains latest after
+	// the import. Ordinary MVCC compaction retains it, including a tombstone.
+	ts, exists, err := reader.LatestExactCommitTS(ctx, row.Key)
+	if err != nil {
+		return errors.Wrap(errors.Mark(err, errTxnDecisionGCRead), "read staged transaction dependency")
+	}
+	if !exists || ts <= row.CommitTS {
+		return errors.WithStack(store.ErrTxnDecisionRetired)
 	}
 	return nil
 }

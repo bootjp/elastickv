@@ -16,8 +16,8 @@ import (
 const raftEncodeRedisFenceGC byte = 0x46
 const maxRedisFenceGCWireBytes = 256 << 10
 
-// Version 5 applies GC using exact-key iteration across overlapping prefixes.
-const internalRecordGCProtocolVersion = 5
+// Version 6 also checks staged transaction dependencies by their latest version.
+const internalRecordGCProtocolVersion = 6
 
 var ErrRedisFenceGCUnsafe = errors.New("Redis fence GC requires an idle, single-group ownership and backup boundary")
 var errRedisFenceGCState = errors.New("could not read Redis fence GC state")

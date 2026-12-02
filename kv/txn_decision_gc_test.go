@@ -20,6 +20,55 @@ type decisionGCTransaction struct {
 	phase              pb.Phase
 }
 
+func TestTxnDecisionGCImportRetainsHistoricalIntentsWithoutReopeningThem(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 25*time.Second)
+	defer stop()
+	nodes := newRedisFenceGCTestClusterForGroup(t, 1)
+	leader := waitRedisFenceGCLeader(t, nodes, "")
+	seedDecisionGCRetention(t, ctx, leader, nodes, 600)
+	w := txnDecisionGCWorker{ids: []uint64{1}, groups: map[uint64]*ShardGroup{1: leader.group}, cursors: make(map[uint64][]byte)}
+	require.NoError(t, w.step(ctx, 1))
+	require.Greater(t, requireDecisionGCState(t, ctx, leader).Floor, uint64(100))
+
+	const jobID = 17
+	current := func(key string) *pb.MVCCVersion {
+		return &pb.MVCCVersion{Key: txnIntentKey([]byte(key)), CommitTs: 150,
+			Value: encodeTxnIntent(txnIntent{StartTS: 100})}
+	}
+	resolved := func(row *pb.MVCCVersion, ts uint64) *pb.MVCCVersion {
+		return &pb.MVCCVersion{Key: row.GetKey(), CommitTs: ts, Tombstone: true}
+	}
+	apply := func(seq uint64, rows ...*pb.MVCCVersion) any {
+		raw, err := MarshalMigrationImportCommand(&pb.ImportRangeVersionsRequest{
+			JobId: jobID, BracketId: 1, BatchSeq: seq, Versions: rows,
+		})
+		require.NoError(t, err)
+		result, err := leader.group.Engine.Propose(ctx, raw)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		return result.Response
+	}
+	same, prior, live := current("same-batch"), current("prior-batch"), current("live")
+	require.IsType(t, store.ImportVersionsResult{}, apply(1, same, resolved(same, 220), resolved(prior, 220)))
+	require.IsType(t, store.ImportVersionsResult{}, apply(2, prior))
+	for _, tombstoneTS := range []uint64{149, 150} {
+		verdict, ok := apply(3, resolved(live, tombstoneTS), live).(error)
+		require.True(t, ok)
+		require.ErrorIs(t, verdict, store.ErrTxnDecisionRetired)
+	}
+	for _, node := range nodes {
+		for _, row := range []*pb.MVCCVersion{same, prior} {
+			key := distribution.MigrationStagedDataKey(jobID, row.GetKey())
+			require.Eventually(t, func() bool {
+				present, err := node.group.Store.CommittedVersionAt(ctx, key, row.GetCommitTs())
+				return err == nil && present
+			}, 5*time.Second, 10*time.Millisecond)
+			_, err := node.group.Store.GetAt(ctx, key, math.MaxUint64)
+			require.ErrorIs(t, err, store.ErrKeyNotFound)
+		}
+	}
+}
+
 func TestTxnDecisionGCWaitsForAllRaftGroupsAndResumes(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SEND_STREAM", "false")
 	ctx, stop := context.WithTimeout(t.Context(), 35*time.Second)
