@@ -334,6 +334,7 @@ type Engine struct {
 	nativeAdmission          raftengine.NativeAdmission
 	groupID                  uint64
 	nativeConfigurationIndex uint64 // actual native configuration, owned by the loop
+	nativeConfigurationCache *nativeConfigurationCache
 	// Published with status under mu; never read RawNode from an RPC goroutine.
 	nativeConfigurationView         *raftengine.NativeConfiguration
 	admissionDirty                  bool // owned by the native loop, like RawNode
@@ -2651,7 +2652,7 @@ func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine
 		return admit(func() error {
 			e.recordLeaderContact(msg)
 			e.recordQuorumAck(msg)
-			return e.rawNode.Step(&msg)
+			return e.stepRawNode(&msg)
 		})
 	})
 	if err != nil {

@@ -38,6 +38,7 @@ func (e *Engine) nativeState() raftengine.NativeState {
 func (e *Engine) applyNativeConfChange(change raftpb.ConfChangeI, index uint64) (*raftpb.ConfState, error) {
 	var conf *raftpb.ConfState
 	err := e.withNative(context.Background(), nil, func() error {
+		e.nativeConfigurationCache = nil
 		conf = e.rawNode.ApplyConfChange(change)
 		e.nativeConfigurationIndex = index
 		return nil

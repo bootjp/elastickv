@@ -93,6 +93,7 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if err != nil {
 		return err
 	}
+	e.nativeConfigurationCache = nil
 	e.rawNode = raw
 	if len(selected.Data) == 0 {
 		view.publish(selected, true)
