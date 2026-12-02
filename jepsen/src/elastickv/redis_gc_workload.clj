@@ -13,7 +13,7 @@
   (update op :value (fn [mops]
                       (mapv (fn [[f k v]] [f (str prefix "-" k) v]) mops))))
 
-(defn coverage-checker []
+(defn coverage-checker [expected-ranges]
   (reify checker/Checker
     (check [_ _ history _]
       (let [writes (for [{:keys [type value]} history
@@ -22,13 +22,14 @@
                          :when (seq keys)]
                      (set (map #(subs % 0 1) keys)))
             ranges (set (map first (filter #(= 1 (count %)) writes)))]
-        {:valid? (= #{"a" "z"} ranges)
+        {:valid? (= expected-ranges ranges)
          :successful-exec-write-ranges ranges}))))
 
 (defn redis-gc-test [{:keys [local topology raftadmin-bin raft-addresses] :as opts}]
   (when-not (and local (#{:single :multi} topology) (seq raftadmin-bin) (= 3 (count raft-addresses)))
     (throw (ex-info "Redis GC acceptance requires a local single or multi topology and three Raft addresses" {})))
   (let [base (redis/elastickv-redis-test opts)
+        prefixes (if (= :single topology) ["a" "z"] ["a" "b"])
         stream (fn [prefix]
                  (gen/map (fn [op] (routed-operation prefix op))
                           (:generator (redis/elastickv-append-workload opts))))]
@@ -36,9 +37,9 @@
       :name (str "elastickv-redis-fence-gc-" (name topology))
       :nemesis (leader/leader-transfer-nemesis raftadmin-bin raft-addresses)
       :checker (checker/compose {:append (:checker base)
-                                 :coverage (coverage-checker)
+                                 :coverage (coverage-checker (set prefixes))
                                  :leader-changes (leader/leader-change-checker)})
-      :generator (->> (gen/mix [(stream "a") (stream "z")])
+      :generator (->> (gen/mix (mapv stream prefixes))
                       (gen/nemesis (gen/phases (gen/sleep 10)
                                                (gen/once {:type :info :f :leader-transfer})))
                       (gen/stagger (/ (double (:rate opts 10))))

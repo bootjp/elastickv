@@ -10,7 +10,7 @@
         rz [:r "z-1" [4]]
         ok (fn [& mops] {:type :ok :value mops})
         valid? (fn [history]
-                 (:valid? (checker/check (gc/coverage-checker) {} history {})))]
+                 (:valid? (checker/check (gc/coverage-checker #{"a" "z"}) {} history {})))]
     (is (not (valid? [(ok a) (ok z)])))
     (is (not (valid? [(ok a ra) {:type :info :value [z rz]}])))
     (is (not (valid? [(ok a z)])))

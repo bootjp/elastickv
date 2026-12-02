@@ -26,9 +26,22 @@ overlay("kv/compactor.go", [
     ("defaultFSMCompactorInterval        = 5 * time.Minute",
      "defaultFSMCompactorInterval        = 2 * time.Second"),
     ("defaultFSMCompactorRetentionWindow = 30 * time.Minute",
-     "defaultFSMCompactorRetentionWindow = 3 * time.Second"),
+     "defaultFSMCompactorRetentionWindow = 8 * time.Second"),
     ("defaultFSMCompactorLeaderCooldown  = 30 * time.Minute",
      "defaultFSMCompactorLeaderCooldown  = 2 * time.Second"),
+])
+overlay("kv/redis_fence_gc_worker.go", [
+    ("var physicalCursor []byte", "var physicalCursor []byte\n\tvar activationObserved bool"),
+    ("err := runRedisFenceGCStep(stepCtx, group, &physicalCursor, catalogGroupID)",
+     """err := runRedisFenceGCStep(store.JepsenRedisFenceGCContext(stepCtx, groupID), group, &physicalCursor, catalogGroupID)
+        if !activationObserved {
+            if reader, ok := group.Store.(store.RedisFenceGCStateReader); ok {
+                if progress, err := reader.RedisFenceGCProgress(ctx); err == nil && progress.Sequence > 0 {
+                    slog.InfoContext(ctx, "Jepsen Redis fence GC activated", "group_id", groupID)
+                    activationObserved = true
+                }
+            }
+        }"""),
 ])
 overlay("store/redis_fence_gc.go", [
     ('\t"math"\n', '\t"math"\n\t"log/slog"\n'),
@@ -60,11 +73,19 @@ overlay("store/redis_fence_gc.go", [
     for _, raw := range reclaimed {
         for _, prefix := range RedisFencePrefixes() {
             if key, ok := bytes.CutPrefix(raw, []byte(prefix)); ok {
-                slog.InfoContext(ctx, "Jepsen Redis fence physically reclaimed", "key", string(key))
+                slog.InfoContext(ctx, "Jepsen Redis fence physically reclaimed", "group_id", ctx.Value(jepsenRedisGCGroupKey{}), "key", string(key))
                 break
             }
         }
     }
     return nil"""),
 ])
+with (output / "redis_fence_gc.go").open("a") as source:
+    source.write("""
+type jepsenRedisGCGroupKey struct{}
+
+func JepsenRedisFenceGCContext(ctx context.Context, groupID uint64) context.Context {
+    return context.WithValue(ctx, jepsenRedisGCGroupKey{}, groupID)
+}
+""")
 (output / "overlay.json").write_text(json.dumps({"Replace": replacements}))

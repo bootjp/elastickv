@@ -76,10 +76,30 @@ done
 test -n "$leader"
 raft_addresses='127.0.0.1:27101,127.0.0.1:27102,127.0.0.1:27103'
 if [[ "$topology" == multi ]]; then
+  for ((i=0; i<30; i++)); do
+    if grep -q 'Jepsen Redis fence GC activated group_id=2' "$logs"/n?.log; then break; fi
+    sleep 1
+  done
+  grep -q 'Jepsen Redis fence GC activated group_id=2' "$logs"/n?.log
   catalog=$("$work/elastickv-list-routes" --address "$leader" --tls-ca-file "$work/cert.pem")
   split=("$work/elastickv-split" --address "$leader" --tls-ca-file "$work/cert.pem" --token-file "$work/token")
+  # Create the destination's fence through Redis while group 1 still owns z-.
+  redis_port=$(printf '%s' "$frontends" | tr ',' '\n' | awk -F= -v leader="$leader" '$1 == leader {split($2, addr, ":"); print addr[2]}')
+  python3 - "$redis_port" <<'PY'
+import socket
+import sys
+
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5) as conn:
+    with conn.makefile("rb") as replies:
+        conn.sendall(b"MULTI\r\nRPUSH z-gc-canary 1\r\nRPUSH z-gc-canary 2\r\nEXEC\r\n")
+        expected = [b"+OK\r\n", b"+QUEUED\r\n", b"+QUEUED\r\n", b"*2\r\n", b":1\r\n", b":2\r\n"]
+        for want in expected:
+            reply = replies.readline()
+            if reply != want:
+                raise SystemExit(f"Redis migration canary: expected {want!r}, got {reply!r}")
+PY
   submission=$("${split[@]}" --route-id "$(jq -er '.routes[0].route_id' <<< "$catalog")" \
-    --expected-version "$(jq -er .catalog_version <<< "$catalog")" --split-key zz --target-group-id 2)
+    --expected-version "$(jq -er .catalog_version <<< "$catalog")" --split-key m --target-group-id 2)
   job=$(awk '/^job_id:/ {print $2}' <<< "$submission")
   test -n "$job"
   phase=
@@ -100,9 +120,17 @@ fi
     --raftadmin-bin "$work/raftadmin" --raft-addresses "$raft_addresses" \
     --time-limit 40 --rate 20 --concurrency 6 --key-count 24 --max-writes-per-key 128
 )
-for prefix in a z; do
-  if ! grep -Eq "Jepsen Redis fence physically reclaimed.*key=${prefix}-" "$logs"/n?.log; then
-    echo "Missing physical Redis fence reclamation for $prefix- keys ($topology)" >&2
+require_reclamation() {
+  local group=$1 key_pattern=$2
+  if ! grep -Eq "Jepsen Redis fence physically reclaimed.*group_id=$group key=$key_pattern" "$logs"/n?.log; then
+    echo "Missing physical Redis fence reclamation in group $group for $key_pattern ($topology)" >&2
     exit 1
   fi
-done
+}
+require_reclamation 1 'a-'
+if [[ "$topology" == multi ]]; then
+  require_reclamation 1 'b-'
+  require_reclamation 2 'z-gc-canary$'
+else
+  require_reclamation 1 'z-'
+fi
