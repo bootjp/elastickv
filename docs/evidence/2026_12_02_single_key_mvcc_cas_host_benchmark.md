@@ -5,8 +5,9 @@ Author: bootjp
 **Decision: defer adoption.** The completed primary cell fails the predeclared
 successful-update p99 criterion. This is not permission to enable the feature
 or merge the implementation. Correctness evidence and a performance decision
-are separate gates. The hot-key cell also stops on unknown writes, as recorded
-below; it has no accepted decision result.
+are separate gates. The original apply-only hot-key campaign stopped on unknown
+writes. The later adaptive source passes its complete hot-key cell, but still
+fails primary. Both results are retained separately below.
 
 ## Provenance And Conditions
 
@@ -206,7 +207,7 @@ substitute for review and CI on the final publication push. Neither hosted
 stress nor the dedicated-host completed prefix overrides the failed adoption
 conditions above.
 
-The four temporary VMs (9811-9814) were deleted after raw artifact checksum
+The four temporary VMs (9811-9814) of this original campaign were deleted after raw artifact checksum
 verification and server shutdown. At 2026-12-02 00:05:45 UTC the verifier
 confirmed all four absent from cluster inventory and local-lvm content, and
 all eight stop/destroy tasks stopped with `exitstatus=OK`. The cleanup watchdog
@@ -214,3 +215,111 @@ and its transient units were removed by 00:07:09 UTC. Ephemeral SSH keys,
 per-node TLS private keys and startup/admin credentials were deleted locally;
 the public bootstrap archive remains available. No production VM was deleted.
 Receipts are retained in `.cache/cas1535-host-20261202/cleanup/`.
+
+## Adaptive Follow-Up At 7196894fa5
+
+The separate follow-up uses clean source
+`7196894fa5b00ab1c8ffa50fc58d17aa936088e0`, including the bounded per-key
+proposal lane, fenced adaptive precheck, immutable native-configuration cache
+and synced-WAL SST checkpoint capture. It does not include the later follower
+append batching. Go 1.27.4, Linux/amd64, CGO disabled, normal HLC renewal, mTLS,
+protected policy/session admission, synchronous FSM, snapshot count 100,000,
+SST option and 4 GiB Go heap target remain unchanged.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Server | `12b0f8b0803fd30c903e92d81bc4ee9e7ecc5897ac84323a8546a4b782a1f253` |
+| Driver | `121bfe633776666e33059e438e1149c5d08493ff35f6e640ff359cb15d62b19d` |
+
+A new disposable-VM lease uses three voters on separate physical hypervisors
+and a fourth load host. Fresh UUID/keys and all-peer offline preparation derive
+from the same retained synthetic legacy fixture. Older identities and histories
+are preserved, not rewound into an identity that previously served requests.
+
+| Frozen decision cell | Primary | Hot key |
+| --- | ---: | ---: |
+| Highest passing / first failing calibrated control rate | 136 / 140 | 152 / 156 |
+| Offered logical requests/s at frozen 80% | 108 | 121 |
+| Complete alternating matched pairs / windows | 10 / 40 | 10 / 40 |
+| Verified acknowledged updates including warmups | 324,000 | 194,154 |
+| Unknowns / deadline misses / unsent in decision windows | 0 / 0 / 0 | 0 / 0 / 0 |
+| Median successful-update p99 ratio | 0.735136 | 0.757974 |
+| Second-order p99 ratio | 0.371717 | 0.429850 |
+| Ninth-order p99 ratio / upper gate | 3.318612 / 0.90 | 0.875337 / 1.05 |
+| Second-order successful-goodput ratio / lower gate | 1.000000 / 0.95 | 1.087457 / 0.95 |
+| Decision | FAIL | PASS |
+
+The original orchestration stopped after the completed primary failure. The
+hot-key addendum was declared before hot calibration, with no intervening
+diagnostic workload or binary/configuration change. Its pass cannot cancel the
+primary failure. Calibration unknowns remain diagnostic, not part of the
+zero-unknown decision claim. Workload, workers, values, warmups, 120-second
+windows, scheduled-arrival deadline, attempts, seeded jitter and gates are
+unchanged. No pair is removed.
+
+| Primary pair | Control successful p99, ms | CAS successful p99, ms |
+| --- | ---: | ---: |
+| 0 | 40.783936 | 26.344200 |
+| 1 | 40.645727 | 16.852059 |
+| 2 | 19.134860 | 122.850335 |
+| 3 | 40.549076 | 15.072777 |
+| 4 | 20.018209 | 66.432668 |
+| 5 | 19.690818 | 16.231664 |
+| 6 | 27.148019 | 37.689895 |
+| 7 | 40.394741 | 21.245589 |
+| 8 | 20.865126 | 39.806621 |
+| 9 | 87.270042 | 15.200265 |
+
+Two independent offline checks recompute raw percentiles, verdict/deadline
+counts and paired intervals. They reconcile every acknowledged predecessor
+chain, all paired input traces, and final values/versions for 65,536 primary
+keys and the single hot key. Raw artifacts and validators are retained under
+`.cache/cas1535-perf-20261202/`, including `collected-final/` and separate
+primary, hot, intermediate failed-source and profiled diagnostic histories.
+The older 1,566-file evidence manifest was reverified without changes.
+
+The [300-second CAS/ZSet stress at this source](https://github.com/bootjp/elastickv/actions/runs/46849334712)
+passes both correctness checkers. Its fault-injected indeterminate responses
+are separate from the zero-unknown numeric decision cells. Source review and
+all CI passed, but do not override the failed primary performance gate.
+
+## Index-Correlated Storage Diagnostic
+
+A separately labeled trace build on the same source reproduced a primary
+tail. This is not an acceptance campaign. For group 1, term 8, index 1,085,237,
+proposal 114,430, leader ownership-to-resolution-attempt took 643.209 ms.
+Follower n3 spent 639.753 ms in WAL Save, including 639.682 ms in fdatasync.
+Its Ready had no older committed apply work. It queued the covering append ACK
+39 microseconds after Save returned. Leader Step then advanced commit to that
+index and reached receipt resolution about 2.047 ms later.
+
+Follower n2 was already 95 indexes behind: saving index 1,085,142 took
+1,209.231 ms, followed by 291.646 ms applying that older entry, including a
+Pebble WAL sync. Both response paths were therefore unavailable. Moving ACK
+dispatch before same-Ready apply cannot remove n3's required sync. The trace
+supports this specific proposal's quorum delay, not a claim that every formal
+tail has the same cause. Receipt-resolution instrumentation alone is not a
+public acknowledgement or proof of payload-digest matching.
+
+A separate native probe appends 4 KiB and calls fdatasync 6,000 times, with all
+three Elastickv servers stopped. It does not use Raft, gRPC, KV or the benchmark
+client. It is a storage diagnostic, not an identical WAL allocation pattern or
+an adoption criterion. Each file is temporary and removed after measurement.
+
+| Voter | Original p50 sync, ms | Original p99 sync, ms | Original max sync, ms | Relocated p50 / p99 / max, ms |
+| --- | ---: | ---: | ---: | ---: |
+| n1 | 0.822403 | 1.535179 | 9.943281 | 0.815189 / 1.136370 / 9.808636 |
+| n2 | 5.864157 | 11.089768 | 672.130458 | 2.428380 / 4.496230 / 10.723172 |
+| n3 | 5.968899 | 12.077944 | 1,407.949581 | 2.627469 / 3.822353 / 23.755969 |
+
+The original followers use TWSC local-lvm storage on different physical hosts.
+The predeclared placement-only diagnostic moves n2 to pve15intel, n3 to
+pve16intel and the load VM to pve13amd; n1 remains on pve12amd. It preserves
+the existing guests, disks, virtual hardware, flags and diagnostic binaries.
+The tables retain both placements; they do not isolate device firmware from
+filesystem, virtualization or competing host I/O. No production voter is used.
+
+Storage isolation and the [limited follower batching](../design/2026_12_02_partial_protected_follower_append_batch.md)
+are separate interventions. The latter targets additional single-entry Saves
+after a stall, not the original in-progress fdatasync. Neither this probe nor
+the focused batching regressions supplies a new accepted performance result.

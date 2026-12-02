@@ -37,6 +37,7 @@ const (
 )
 
 const txnMetaHeaderSize = 2
+const txnMetaV1HeaderSize = 1 + 3*uint64FieldSize // version, TTL, commit TS, primary length
 
 // uint64FieldSize is the byte size of a serialized uint64 field.
 const uint64FieldSize = 8
@@ -82,13 +83,13 @@ func EncodeTxnMeta(m TxnMeta) []byte {
 
 func encodeTxnMetaV1(m TxnMeta) []byte {
 	// version(1) + LockTTLms(8) + CommitTS(8) + primaryLen(8) + primaryKey
-	size := 1 + uint64FieldSize + uint64FieldSize + uint64FieldSize + len(m.PrimaryKey)
+	size := txnMetaV1HeaderSize + len(m.PrimaryKey)
 	b := make([]byte, size)
 	b[0] = txnMetaVersionV1
 	binary.BigEndian.PutUint64(b[1:], m.LockTTLms)
 	binary.BigEndian.PutUint64(b[9:], m.CommitTS)
 	binary.BigEndian.PutUint64(b[17:], uint64(len(m.PrimaryKey)))
-	copy(b[25:], m.PrimaryKey)
+	copy(b[txnMetaV1HeaderSize:], m.PrimaryKey)
 	return b
 }
 
@@ -455,9 +456,14 @@ func readTxnSizedBytes(r *bytes.Reader, n uint64) ([]byte, error) {
 		return nil, nil
 	}
 
-	// n has already been validated by readTxnField to be <= math.MaxInt,
-	// so this conversion is safe.
-	out := make([]byte, int(n)) //nolint:gosec // n validated as <= math.MaxInt by caller
+	if n > math.MaxInt {
+		return nil, errors.WithStack(io.ErrUnexpectedEOF)
+	}
+	size := int(n)
+	if size > r.Len() {
+		return nil, errors.WithStack(io.ErrUnexpectedEOF)
+	}
+	out := make([]byte, size)
 	if _, err := io.ReadFull(r, out); err != nil {
 		return nil, errors.WithStack(err)
 	}

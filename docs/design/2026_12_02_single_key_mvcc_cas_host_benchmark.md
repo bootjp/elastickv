@@ -15,7 +15,7 @@ Retain the source commit, build flags, binary SHA-256 and overlay `sha256.json`.
 The overlay refuses missing or ambiguous AST anchors and never edits source.
 
 The revised server's `--versionCAS` startup installs adaptive-precheck. Meter
-results explicitly record `cas_mode: adaptive-precheck-key-admission` and count local hint
+results explicitly record `cas_mode: adaptive-precheck-key-admission-follower-batch` and count local hint
 reads and fenced confirmation reads separately from applied predicates and
 data submissions. In an overlay build only,
 `ELASTICKV_CAS_BENCH_APPLY_ONLY=1` omits that startup check and records

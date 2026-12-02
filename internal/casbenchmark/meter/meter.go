@@ -52,7 +52,7 @@ func EnableAdaptiveCAS() { adaptiveCAS.Store(true) }
 
 func casMode() string {
 	if adaptiveCAS.Load() {
-		return "adaptive-precheck-key-admission"
+		return "adaptive-precheck-key-admission-follower-batch"
 	}
 	return "apply-only"
 }

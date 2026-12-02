@@ -71,6 +71,9 @@ func (b *overlayBuilder) generate() error {
 		"internal/raftengine/etcd/wal_store.go": {
 			"persistReadyToWAL": "benchmeter.Count(\"raft_wal_persist_attempts\", 1); benchmeter.Count(\"raft_wal_persist_entries\", uint64(len(rd.Entries)))",
 		},
+		"kv/fsm_append_batch.go": {
+			"IsAppendBatchPayload": "if benchmeter.ApplyOnlyCAS() { return false }",
+		},
 		"kv/hlc.go": {
 			"Next":            "benchmeter.Count(\"hlc_next_calls\", 1)",
 			"NextFenced":      "benchmeter.Count(\"hlc_fenced_next_calls\", 1)",
@@ -117,6 +120,8 @@ func patchBenchmarkFunctions(path string, file *ast.File, functions map[string]s
 		return err
 	}
 	switch path {
+	case "internal/raftengine/etcd/wal_store.go":
+		return patchRaftWALEntrySaveCounter(file)
 	case "kv/fsm_cas.go":
 		if err := patchCASVerdictCounters(file); err != nil {
 			return err

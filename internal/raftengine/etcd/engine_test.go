@@ -301,6 +301,7 @@ func TestOpenConfigMaxInflightSizesInboundQueues(t *testing.T) {
 	})
 
 	require.Equal(t, minInboundQueueCapacity, cap(engine.stepCh))
+	require.Equal(t, minInboundQueueCapacity, cap(engine.protectedStepCh)+1, "one slot belongs to the deferred normal boundary")
 	require.Equal(t, minInboundQueueCapacity, cap(engine.dispatchReportCh))
 }
 

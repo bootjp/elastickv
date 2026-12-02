@@ -386,6 +386,8 @@ type Engine struct {
 	adminCh                      chan adminRequest
 	stepCh                       chan raftpb.Message
 	protectedStepCh              chan protectedStep
+	pendingProtectedStep         *protectedStep
+	pendingProtectedBatchEvent   *protectedBatchEvent
 	protectedPriorityStepCh      chan protectedStep
 	priorityStepCh               chan raftpb.Message
 	priorityStepBurst            int
@@ -715,6 +717,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		dispatchCancel()
 	}()
 
+	// Reserve one protected normal queue slot for the owner's deferred boundary.
 	engine := &Engine{
 		baselineStartupGuard:    guard,
 		recoveredAdmission:      prepared.cfg.RecoveredAdmission,
@@ -743,7 +746,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		readCh:                  make(chan readRequest),
 		adminCh:                 make(chan adminRequest),
 		stepCh:                  make(chan raftpb.Message, inboundQueueCap),
-		protectedStepCh:         make(chan protectedStep, inboundQueueCap),
+		protectedStepCh:         make(chan protectedStep, inboundQueueCap-1),
 		protectedPriorityStepCh: make(chan protectedStep, priorityStepQueueCapacity),
 		priorityStepCh:          make(chan raftpb.Message, priorityStepQueueCapacity),
 		dispatchReportCh:        make(chan dispatchReport, inboundQueueCap),
@@ -2085,6 +2088,15 @@ func (e *Engine) handleEvent(tick <-chan time.Time) (bool, error) {
 	if e.tryHandlePriorityStep() {
 		return true, nil
 	}
+	if e.pendingProtectedBatchEvent != nil {
+		return e.handlePendingProtectedBatchEvent()
+	}
+	if e.pendingProtectedStep != nil {
+		request := *e.pendingProtectedStep
+		e.pendingProtectedStep = nil
+		e.handleProtectedAppendQueue(request, tick)
+		return true, nil
+	}
 
 	return e.handleBlockingEvent(tick)
 }
@@ -2119,7 +2131,7 @@ func (e *Engine) handleBlockingEvent(tick <-chan time.Time) (bool, error) { //no
 	case request := <-e.protectedPriorityStepCh:
 		e.handleProtectedStep(request)
 	case request := <-e.protectedStepCh:
-		e.handleProtectedStep(request)
+		e.handleProtectedAppendQueue(request, tick)
 	case msg := <-e.stepCh:
 		e.handleStep(msg)
 	case report := <-e.dispatchReportCh:
@@ -2643,9 +2655,10 @@ func (e *Engine) handleStep(msg raftpb.Message) {
 	e.handleStepWithAdmission(msg, &raftengine.NativeRequest{Operation: raftengine.NativePeerStep}, func(action func() error) error { return action() })
 }
 
-func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error) {
+// The result reports error-free Step admission, not persistence or an ACK.
+func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error) bool {
 	if e.rawNode == nil {
-		return
+		return false
 	}
 	commitBeforeStep := e.rawNode.BasicStatus().GetCommit()
 	err := e.mutateNative(context.Background(), request, msg.GetType() == raftpb.MsgSnap, func() error {
@@ -2659,27 +2672,28 @@ func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine
 		if errors.Is(err, peersession.ErrDenied) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) || errors.Is(err, context.Canceled) {
 			e.removeReceivedFSMSnapshotToken(msg)
 			e.unprotectReceivedFSMSnapshotToken(msg)
-			return
+			return false
 		}
 		if errors.Is(err, etcdraft.ErrStepPeerNotFound) {
 			e.removeReceivedFSMSnapshotToken(msg)
 			e.unprotectReceivedFSMSnapshotToken(msg)
-			return
+			return false
 		}
 		e.fail(errors.WithStack(err))
-		return
+		return false
 	}
 	if e.unprotectReceivedFSMSnapshotTokenIfCommitted(msg, commitBeforeStep) {
 		e.removeReceivedFSMSnapshotToken(msg)
-		return
+		return true
 	}
 	if !e.rawNode.HasReady() {
 		e.removeReceivedFSMSnapshotToken(msg)
 		e.unprotectReceivedFSMSnapshotToken(msg)
-		return
+		return true
 	}
 	e.trackReceivedFSMSnapshotStep(msg)
 	e.unprotectReceivedFSMSnapshotTokenIfApplied(msg)
+	return true
 }
 
 // recordQuorumAck updates the per-peer last-response time when msg is
@@ -4387,6 +4401,8 @@ func (e *Engine) finishShutdown(err error) {
 		)
 	}
 	e.failPending(err)
+	e.pendingProtectedStep = nil
+	e.pendingProtectedBatchEvent = nil
 }
 
 func (e *Engine) fail(err error) {
@@ -4413,6 +4429,7 @@ func (e *Engine) fail(err error) {
 
 func (e *Engine) failPending(err error) {
 	proposals, reads, configs := e.drainPending()
+	e.failPendingProtectedBatchEvent(err)
 	for _, req := range proposals {
 		req.done <- proposalResult{err: err}
 	}

@@ -57,7 +57,7 @@ func TestAdaptiveCASModeIsExplicit(t *testing.T) {
 	t.Setenv("ELASTICKV_CAS_BENCH_APPLY_ONLY", "")
 	require.False(t, ApplyOnlyCAS())
 	EnableAdaptiveCAS()
-	require.Equal(t, "adaptive-precheck-key-admission", casMode())
+	require.Equal(t, "adaptive-precheck-key-admission-follower-batch", casMode())
 }
 
 func TestSteadyCounterDoesNotAllocate(t *testing.T) {

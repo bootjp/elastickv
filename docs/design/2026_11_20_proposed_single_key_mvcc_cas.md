@@ -1,6 +1,6 @@
 # Single-key compare-and-swap by MVCC commit timestamp
 
-Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. The dedicated-host primary p99 criterion failed; the hot-key campaign stopped on unknown writes. Final publication validation and the remaining adoption gates remain open. Not ready for activation or merge. [Measured results and teardown](../evidence/2026_12_02_single_key_mvcc_cas_host_benchmark.md)
+Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. The latest measured adaptive source passes the full hot-key cell with zero decision-window unknowns, but still fails the primary p99 criterion. Bounded protected follower batching is under validation; it does not override that failure or the remaining adoption gates. Not ready for activation or merge. [Measured results](../evidence/2026_12_02_single_key_mvcc_cas_host_benchmark.md) · [Follower batching](2026_12_02_partial_protected_follower_append_batch.md)
 
 Author: bootjp
 

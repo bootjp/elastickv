@@ -72,6 +72,12 @@ func TestOverlayIsExplicitAndFailsOnAnchorDrift(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(methods), "/benchmark.FencedOnePhase/Fresh")
 	require.Contains(t, string(methods), "/benchmark.FencedOnePhase/Window")
+	classifier, err := os.ReadFile(filepath.Join(output, "kv/fsm_append_batch.go"))
+	require.NoError(t, err)
+	require.Contains(t, string(classifier), "if benchmeter.ApplyOnlyCAS() {")
+	walCounters, err := os.ReadFile(filepath.Join(output, "internal/raftengine/etcd/wal_store.go"))
+	require.NoError(t, err)
+	require.Contains(t, string(walCounters), "raft_wal_entry_save_attempts")
 	require.Error(t, makeOverlay(root, output), "artifacts are never overwritten")
 	require.Error(t, makeOverlay(t.TempDir(), filepath.Join(t.TempDir(), "missing")))
 }
