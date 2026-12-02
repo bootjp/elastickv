@@ -12,6 +12,7 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -258,7 +259,13 @@ func newRedisFenceGCTestCluster(t *testing.T) []*redisFenceGCTestNode {
 func newRedisFenceGCTestClusterForGroup(t *testing.T, groupID uint64) []*redisFenceGCTestNode {
 	t.Helper()
 	const replicas = 3
-	factory := newSingleRaftFactory()
+	// These tests exercise explicit transfers and membership changes. Allow
+	// CI scheduler and fsync delays without losing the quorum between steps.
+	const heartbeatTicks, electionTicks = 3, 150
+	factory := etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
+		TickInterval: testSingleRaftTickInterval, HeartbeatTick: heartbeatTicks, ElectionTick: electionTicks,
+		MaxSizePerMsg: testSingleRaftMaxSizePerMsg, MaxInflightMsg: testSingleRaftMaxInflight,
+	})
 	peers := make([]raftengine.Server, replicas)
 	listeners := make([]net.Listener, replicas)
 	var lc net.ListenConfig
@@ -343,8 +350,10 @@ func waitRedisFenceGCLeader(t *testing.T, nodes []*redisFenceGCTestNode, id stri
 	var leader *redisFenceGCTestNode
 	require.Eventually(t, func() bool {
 		for _, node := range nodes {
-			if (id == "" || id == node.peer.ID) && lockResolverRaftReady(engineForGroup(node.group)) &&
-				redisFenceGCTestMembersCaughtUp(nodes, node.group.Engine.Status()) {
+			if id != "" && id != node.peer.ID {
+				continue
+			}
+			if redisFenceGCQuorumReady(t.Context(), nodes, node) {
 				leader = node
 				return true
 			}
@@ -352,6 +361,20 @@ func waitRedisFenceGCLeader(t *testing.T, nodes []*redisFenceGCTestNode, id stri
 		return false
 	}, 7*time.Second, 10*time.Millisecond)
 	return leader
+}
+
+func redisFenceGCQuorumReady(ctx context.Context, nodes []*redisFenceGCTestNode, node *redisFenceGCTestNode) bool {
+	engine := node.group.Engine
+	before := engine.Status()
+	if !lockResolverRaftReady(engine) || !redisFenceGCTestMembersCaughtUp(nodes, before) {
+		return false
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	index, err := engine.LinearizableRead(readCtx)
+	after := engine.Status()
+	return err == nil && index > 0 && after.State == raftengine.StateLeader &&
+		after.Term == before.Term && after.ConfigurationIndex == before.ConfigurationIndex
 }
 
 func redisFenceGCTestMembersCaughtUp(nodes []*redisFenceGCTestNode, leader raftengine.Status) bool {

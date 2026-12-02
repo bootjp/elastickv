@@ -59,6 +59,18 @@ The real-Raft migration test runs three nodes and two groups. It physically dele
 
 In the 2,048-fence real-Raft comparison, both arms received the same Pebble reopen, flush, and compaction. Allocated SST size fell from 61,440 B to 4,096 B and total allocated size from 64,094,208 B to 64,036,864 B. Pebble WAL occupied 8,192 B per arm and Raft WAL occupied 64,000,000 B per arm. A separate Pebble trial observed higher WAL usage in the GC arm before reopening.
 
+## Lean safety model
+
+[InternalRecordGC.lean](../../lean/InternalRecordGC.lean) proves the fixed-roster protocol's safety invariants for one transaction identity and one Redis fence at a time. Run the repository's pinned Lean toolchain with `make lean-check`.
+
+| Property | Lean result | Go paths represented |
+| --- | --- | --- |
+| Recoverable decisions | A live or staged dependency keeps the decision live. Physical removal implies every covered group has drained and retired, the old phases fail admission, and a late lookup returns expired history. Later steps preserve absence for that transaction identity. | `drainTxnDecisionGC`, `retireTxnDecisionGC`, `sweepTxnDecisionGC`, `verifyTxnDecisionAdmission`, and the store's retirement lookup. |
+| Retention and configuration | The inclusive cutoff excludes reads at the committed minimum. An old protocol observation, a pending configuration, or a changed term or configuration invalidates a batch witness. When the required witness is absent, no modeled decision deletion or Redis floor advance can occur. | `nextFloor`, `confirmReplicas`, and the proposal configuration fence. |
+| Redis OCC and migration | Retirement preserves conflict evidence, an outdated candidate fails the exact-version check, and an accepted read cannot precede the latest logical fence. A target meeting the source and target floor checks rejects an old observation after the source fence has been reclaimed. | `StageRedisFenceGC`, OCC's virtual floor, and source and target readiness at split cutover. |
+
+The proofs assume a complete fixed roster, durable Raft state and receipts across leadership changes, and a drain scan that covers every live and staged dependency at the cutoff. They model the replica observations used to admit a batch. Verification of the Go code, Raft transport, Pebble durability, and races between observations in different groups remains a separate obligation exercised by integration tests. The proposed dynamic-roster design needs its own proof of participant coverage across incarnations.
+
 ## Acceptance criteria for broader rollout
 
 | Scenario | Required result |
