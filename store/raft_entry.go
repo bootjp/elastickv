@@ -250,11 +250,20 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	if err := s.validateRaftControlIndex(scope); err != nil {
 		return err
 	}
+	// A rejected entry may persist only progress. It changes no readable
+	// data or watermark, so WAL sync must not hold their publication lock.
+	if scope.onlyRaftEntryProgress() {
+		return s.commitRaftEntryProgress(scope)
+	}
 	watermark := s.LastCommitTS()
 	if scope.canCommitWithoutMetadataLock(watermark) {
 		return s.commitIndexedRaftDataBatch(scope.batch, s.raftApplyWriteOpts(), max(watermark, scope.maxAdvertisedCommitTS), scope.appliedIndex)
 	}
+	return s.commitRaftEntryMetadata(scope)
+}
 
+// The caller holds applyMu and dbMu through the commit and publication.
+func (s *pebbleStore) commitRaftEntryMetadata(scope *raftEntryScope) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	newLastTS := s.lastCommitTS
@@ -273,6 +282,19 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	}
 	s.publishRaftEntryMirrors(scope, newLastTS)
 	return nil
+}
+
+func (sc *raftEntryScope) onlyRaftEntryProgress() bool {
+	return sc.appliedIndex != 0 && !sc.controlOnly && !sc.advance &&
+		!sc.dataTouched && !sc.forceSync && len(sc.readiness) == 0 &&
+		sc.versionRetirement == nil && sc.batch.Empty()
+}
+
+func (s *pebbleStore) commitRaftEntryProgress(scope *raftEntryScope) error {
+	if err := stageAppliedIndexInBatch(scope.batch, scope.appliedIndex); err != nil {
+		return err
+	}
+	return errors.WithStack(scope.batch.Commit(s.raftApplyWriteOpts()))
 }
 
 func (sc *raftEntryScope) canCommitWithoutMetadataLock(watermark uint64) bool {
