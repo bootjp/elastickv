@@ -83,7 +83,12 @@ standalone request. Generic Forward does not gain this meaning. Joined,
 secondary and unknown-outcome errors invalidate the certificate. A failed
 reply after submission remains unknown, even if a later invocation mismatches.
 Startup installs the check on the receiving group's existing manager, shared
-by local ingress and dedicated forwarding. All successful changes still pass
+by local ingress and dedicated forwarding. Local leader ingress tries it before
+write-only quorum verification and timestamp allocation; the confirming read
+still performs its own ReadIndex and protected version-read capability checks.
+An internal request-local mark prevents repeating the hint on the eventual
+proposal path. Forwarded requests use the same check before proposal admission.
+Unconfirmed attempts retain all ordinary write admission. All successful changes still pass
 the atomic FSM predicate and synchronous durability boundary.
 
 Index-only rejected entries retain synchronous applied-index persistence, but

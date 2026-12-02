@@ -122,3 +122,33 @@ func TestCASPrecheckMismatchCertificate(t *testing.T) {
 		pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION)
 	require.True(t, IsCertifiedCASPrecheckMismatch(forwarded))
 }
+
+func TestAdaptiveLocalCASPrecheckPrecedesWriteStampAndAdmission(t *testing.T) {
+	engine := &recordingTSOEngine{state: raftengine.StateLeader}
+	admissions, stamps, checks := 0, 0, 0
+	proxy := NewLeaderProxyWithEngine(engine, WithVersionCASAdmission(func(ctx context.Context) (context.Context, error) {
+		admissions++
+		return ctx, nil
+	}))
+	proxy.tm.versionCASPrecheck = func(context.Context, *pb.Request) bool {
+		checks++
+		return true
+	}
+	req := casApplyRequest(0, 0, 5, "key", "replacement")
+	req.ObservedRouteVersion = 0
+	_, err := proxy.commitWithLocalStamp(t.Context(), []*pb.Request{req}, func(context.Context, []*pb.Request) (uint64, error) {
+		stamps++
+		return 0, errors.New("must not stamp a proven pre-submission mismatch")
+	})
+	require.True(t, IsCertifiedCASPrecheckMismatch(err))
+	require.Equal(t, 1, checks)
+	require.Zero(t, stamps)
+	require.Zero(t, admissions)
+	require.Empty(t, engine.proposedPayloads())
+
+	// A malformed request cannot be certified just because a callback says yes.
+	req.WriteFenceBypassKeys = [][]byte{[]byte("key")}
+	_, err = proxy.commitWithLocalStamp(t.Context(), []*pb.Request{req}, nil)
+	require.False(t, IsCertifiedCASMismatch(err))
+	require.Equal(t, 1, checks)
+}

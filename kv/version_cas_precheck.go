@@ -12,6 +12,8 @@ import (
 // It is deliberately not an indexed apply rejection or a generic 1PC conflict.
 type casPrecheckMismatch struct{}
 
+type casPrecheckedContextKey struct{}
+
 func (*casPrecheckMismatch) Error() string { return ErrCASMismatch.Error() }
 func (*casPrecheckMismatch) Unwrap() error { return ErrCASMismatch }
 
@@ -19,6 +21,28 @@ func (*casPrecheckMismatch) Unwrap() error { return ErrCASMismatch }
 func IsCertifiedCASPrecheckMismatch(err error) bool {
 	var proof *casPrecheckMismatch
 	return isolatedMutationFailure(err) && errors.As(err, &proof)
+}
+
+func (p *LeaderProxy) precheckLocalCAS(ctx context.Context, reqs []*pb.Request, cas bool) (context.Context, error) {
+	if !cas || p.tm.versionCASPrecheck == nil {
+		return ctx, nil
+	}
+	if !unstampedCASPrecheckEligible(reqs) {
+		return ctx, nil
+	}
+	if p.tm.versionCASPrecheck(ctx, reqs[0]) {
+		return nil, &casPrecheckMismatch{}
+	}
+	return context.WithValue(ctx, casPrecheckedContextKey{}, true), nil
+}
+
+func unstampedCASPrecheckEligible(reqs []*pb.Request) bool {
+	_, err := ForwardCASMutation(reqs)
+	return err == nil && len(reqs[0].GetWriteFenceBypassKeys()) == 0
+}
+
+func (t *TransactionManager) precheckVersionCAS(ctx context.Context, req *pb.Request) bool {
+	return ctx.Value(casPrecheckedContextKey{}) == nil && t.versionCASPrecheck != nil && t.versionCASPrecheck(ctx, req)
 }
 
 // WithAdaptiveVersionCASPrecheck is startup wiring for local and forwarded CAS.
@@ -41,6 +65,10 @@ func (c *ShardedCoordinator) WithAdaptiveVersionCASPrecheck(tracker *ActiveTimes
 func (c *ShardedCoordinator) adaptiveVersionCASMismatch(ctx context.Context, group *ShardGroup, req *pb.Request, tracker *ActiveTimestampTracker) bool {
 	mut, _, valid := casRequestMutation([]*pb.Request{req})
 	if !valid || group == nil || group.Store == nil || group.versionReadAdmission == nil {
+		return false
+	}
+	shards, ok := c.store.(*ShardStore)
+	if !ok || shards.groups[req.GetVersionCasGroupId()] != group {
 		return false
 	}
 	// A published local head is only a hint. In particular a lagging head must

@@ -385,12 +385,12 @@ func (t *TransactionManager) commitVersionCAS(ctx context.Context, request *pb.R
 	if err != nil {
 		return nil, err
 	}
+	if t.precheckVersionCAS(ctx, req) {
+		return nil, &casPrecheckMismatch{}
+	}
 	ctx, err = t.versionCASAdmission(ctx)
 	if err != nil {
 		return nil, errors.WithStack(err)
-	}
-	if t.versionCASPrecheck != nil && t.versionCASPrecheck(ctx, req) {
-		return nil, &casPrecheckMismatch{}
 	}
 	return t.commitSequential(ctx, []*pb.Request{req}, true)
 }
