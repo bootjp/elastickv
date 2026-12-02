@@ -1637,6 +1637,10 @@ type testEtcdRaftClient struct {
 	sendStreamCalls             atomic.Int32
 }
 
+func (c *testEtcdRaftClient) ObserveRedisFenceGC(_ context.Context, _ *pb.EtcdRaftRedisFenceGCProbe, _ ...grpc.CallOption) (*pb.EtcdRaftRedisFenceGCProbe, error) {
+	return nil, status.Error(codes.Unimplemented, "test peer does not implement Redis fence GC")
+}
+
 func (c *testEtcdRaftClient) Send(_ context.Context, _ *pb.EtcdRaftMessage, _ ...grpc.CallOption) (*pb.EtcdRaftAck, error) {
 	c.sendCalls.Add(1)
 	if c.sendErr != nil {

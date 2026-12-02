@@ -66,17 +66,19 @@ func (s *DistributionServer) syncSplitMigrationVoterBarrier(
 	if _, err := decodeSplitVoterAckCursor(existing); err != nil {
 		return nil, false, err
 	}
-	acks := make([]splitVoterAck, 0, len(voters))
+	acks, complete := collectSplitMigrationAcks(ctx, voters, req)
+	return encodeSplitVoterAckCursor(acks), complete, nil
+}
+
+func collectSplitMigrationAcks(ctx context.Context, members []SplitMigrationVoter, req *pb.ProbeMigrationStateRequest) ([]splitVoterAck, bool) {
+	acks := make([]splitVoterAck, 0, len(members))
 	complete := true
-	for _, voter := range voters {
-		ack := probeSplitMigrationVoter(ctx, voter, req)
+	for _, member := range members {
+		ack := probeSplitMigrationVoter(ctx, member, req)
 		complete = complete && ack.acked
 		acks = append(acks, ack)
 	}
-	if req.GetRequireConfigurationIndex() && splitCleanupAckConfiguration(acks) == 0 {
-		complete = false
-	}
-	return encodeSplitVoterAckCursor(acks), complete, nil
+	return acks, complete && (!req.GetRequireConfigurationIndex() || splitCleanupAckConfiguration(acks) != 0)
 }
 
 func probeSplitMigrationVoter(ctx context.Context, voter SplitMigrationVoter, req *pb.ProbeMigrationStateRequest) splitVoterAck {
@@ -84,7 +86,7 @@ func probeSplitMigrationVoter(ctx context.Context, voter SplitMigrationVoter, re
 	defer cancel()
 	resp, err := voter.Client.ProbeMigrationState(attempt, req)
 	index := resp.GetAppliedConfigurationIndex()
-	acked := err == nil && resp.GetReady()
+	acked := err == nil && resp.GetReady() && resp.GetRedisFenceReadFloor() >= req.GetRedisFenceReadFloor()
 	if req.GetRequireConfigurationIndex() && (index == 0 ||
 		(req.GetExpectedConfigurationIndex() != 0 && index != req.GetExpectedConfigurationIndex())) {
 		acked = false
@@ -1900,11 +1902,11 @@ func (s *DistributionServer) applySplitJobCutoverBarriers(
 	if err != nil {
 		return nil, nil, false, false, errors.WithStack(err)
 	}
-	if err := s.prepareSplitCutoverTarget(ctx, job, target, sourceRoute.End, expectedVersion); err != nil {
+	floor, err := readSplitSourceRedisFenceFloor(ctx, source)
+	if err != nil {
 		return nil, nil, false, false, err
 	}
-
-	if _, err := applySplitMigrationControl(ctx, source, job, sourceRoute.End, expectedVersion, job.FenceTS, true, true, job.WriteTrackerArmed, 1); err != nil {
+	if err := s.prepareSplitCutoverTarget(ctx, job, target, sourceRoute.End, expectedVersion, floor); err != nil {
 		return nil, nil, false, false, err
 	}
 	targetProbe := &pb.ProbeMigrationStateRequest{
@@ -1916,34 +1918,61 @@ func (s *DistributionServer) applySplitJobCutoverBarriers(
 		ExpectedCatalogVersion: expectedVersion,
 		MigrationJobId:         job.JobID,
 		MinWriteTsExclusive:    job.FenceTS,
+		RedisFenceReadFloor:    floor,
 	}
-	targetCursor, targetComplete, err := s.syncSplitMigrationVoterBarrier(ctx, job.TargetGroupID, job.TargetStagedReadinessAckCursor, target, targetProbe)
+	targetCursor, targetComplete, err := s.probeSplitCutoverTarget(ctx, job, target, targetProbe)
 	if err != nil {
 		return nil, nil, false, false, err
 	}
-	sourceProbe := &pb.ProbeMigrationStateRequest{
-		JobId:                  job.JobID,
-		Kind:                   pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED,
-		RouteStart:             job.SplitKey,
-		RouteEnd:               sourceRoute.End,
-		ExpectedCatalogVersion: expectedVersion,
-		MigrationJobId:         job.JobID,
-		MinWriteTsExclusive:    job.FenceTS,
-		SourceWriteFence:       true,
-		SourceReadFence:        true,
-		TrackWrites:            job.WriteTrackerArmed,
-		RetentionPinTs:         1,
+	if floor != 0 && !targetComplete {
+		return targetCursor, nil, false, false, nil
 	}
-	sourceCursor, sourceComplete, err := s.syncSplitMigrationVoterBarrier(ctx, sourceRoute.GroupID, job.SourceCutoverReadFenceAckCursor, source, sourceProbe)
+	sourceProbe, sourceCursor, sourceComplete, err := s.armAndProbeSplitCutoverSource(ctx, job, sourceRoute, source, expectedVersion, floor)
 	if err != nil {
 		return nil, nil, false, false, err
 	}
-	if job.OnlineCaptureVersion != 0 && targetComplete && sourceComplete {
-		if err := s.confirmOnlineCutoverSides(ctx, job, targetProbe, sourceProbe, sourceRoute.GroupID); err != nil {
-			return nil, nil, false, false, err
-		}
+	if targetComplete && sourceComplete {
+		err = s.confirmSplitCutover(ctx, job, targetProbe, sourceProbe, sourceRoute.GroupID)
 	}
-	return targetCursor, sourceCursor, targetComplete, sourceComplete, nil
+	return targetCursor, sourceCursor, targetComplete, sourceComplete, err
+}
+
+func (s *DistributionServer) armAndProbeSplitCutoverSource(ctx context.Context, job distribution.SplitJob, route distribution.RouteDescriptor, source SplitMigrationClient, version, floor uint64) (*pb.ProbeMigrationStateRequest, []byte, bool, error) {
+	control := splitMigrationControlRequest(job, route.End, version, job.FenceTS, true, true, job.WriteTrackerArmed, 1)
+	control.RedisFenceReadFloor = floor
+	if _, err := applySplitMigrationControlRequest(ctx, source, control); err != nil {
+		return nil, nil, false, err
+	}
+	probe := probeMigrationControlRequest(control)
+	cursor, complete, err := s.syncSplitMigrationVoterBarrier(ctx, route.GroupID, job.SourceCutoverReadFenceAckCursor, source, probe)
+	return probe, cursor, complete, err
+}
+
+func (s *DistributionServer) confirmSplitCutover(ctx context.Context, job distribution.SplitJob, targetProbe, sourceProbe *pb.ProbeMigrationStateRequest, sourceGroup uint64) error {
+	if job.OnlineCaptureVersion != 0 {
+		return s.confirmOnlineCutoverSides(ctx, job, targetProbe, sourceProbe, sourceGroup)
+	}
+	if targetProbe.GetRedisFenceReadFloor() != 0 {
+		return s.confirmOnlineCutover(ctx, job.TargetGroupID, targetProbe)
+	}
+	return nil
+}
+
+func (s *DistributionServer) probeSplitCutoverTarget(ctx context.Context, job distribution.SplitJob, target SplitMigrationClient, req *pb.ProbeMigrationStateRequest) ([]byte, bool, error) {
+	if req.GetRedisFenceReadFloor() == 0 {
+		return s.syncSplitMigrationVoterBarrier(ctx, job.TargetGroupID, job.TargetStagedReadinessAckCursor, target, req)
+	}
+	members, err := s.splitTransferApplyMembers(ctx, job.TargetGroupID)
+	if err != nil {
+		return nil, false, err
+	}
+	req.RequireConfigurationIndex = true
+	req.ExpectedConfigurationIndex = members.ConfigurationIndex
+	acks, complete := collectSplitMigrationAcks(ctx, members.Members, req)
+	if complete {
+		_, err = s.revalidateSplitTransferMembers(ctx, &splitTransferAdmissionWitness{groupID: job.TargetGroupID, snapshot: members})
+	}
+	return encodeSplitVoterAckCursor(acks), complete && err == nil, err
 }
 
 func splitJobCutoverBarrierPending(job distribution.SplitJob, targetComplete, sourceComplete bool) bool {
@@ -2026,6 +2055,9 @@ func applySplitMigrationControl(
 }
 
 func applySplitMigrationControlRequest(ctx context.Context, client SplitMigrationClient, req *pb.TargetStagedReadinessRequest) (*pb.TargetStagedReadinessResponse, error) {
+	if client == nil {
+		return nil, errors.New("split migration control client is nil")
+	}
 	attemptCtx, cancel := context.WithTimeout(ctx, defaultSplitMigrationAttemptTimeout)
 	defer cancel()
 	resp, err := client.ApplyTargetStagedReadiness(attemptCtx, req)
@@ -2037,6 +2069,16 @@ func issueSplitMigrationTimestamp(ctx context.Context, client SplitMigrationClie
 	defer cancel()
 	resp, err := client.IssueMigrationTimestamp(attemptCtx, &pb.IssueMigrationTimestampRequest{})
 	return resp, errors.WithStack(err)
+}
+
+func readSplitSourceRedisFenceFloor(ctx context.Context, source SplitMigrationClient) (uint64, error) {
+	if source == nil {
+		return 0, errors.New("split migration source client is nil")
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, defaultSplitMigrationAttemptTimeout)
+	defer cancel()
+	resp, err := source.IssueMigrationTimestamp(attemptCtx, &pb.IssueMigrationTimestampRequest{RedisFenceFloorOnly: true})
+	return resp.GetRedisFenceReadFloor(), errors.WithStack(err)
 }
 
 func splitMigrationControlRequest(
@@ -2246,6 +2288,13 @@ func (s *DistributionServer) applyAndProbeSplitMigrationControl(
 	if client == nil {
 		return false, errors.New("split migration control client is nil")
 	}
+	if req.GetSourceReadFence() {
+		floor, err := readSplitSourceRedisFenceFloor(ctx, client)
+		if err != nil {
+			return false, err
+		}
+		req.RedisFenceReadFloor = floor
+	}
 	if _, err := applySplitMigrationControlRequest(ctx, client, req); err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -2454,15 +2503,14 @@ func (s *DistributionServer) sealOnlineSplitJob(ctx context.Context, job distrib
 	return job, nil
 }
 
-func (s *DistributionServer) prepareSplitCutoverTarget(ctx context.Context, job distribution.SplitJob, target SplitMigrationClient, end []byte, version uint64) error {
+func (s *DistributionServer) prepareSplitCutoverTarget(ctx context.Context, job distribution.SplitJob, target SplitMigrationClient, end []byte, version, floor uint64) error {
 	if job.OnlineCaptureVersion != 0 {
-		if err := s.readyOnlineSplitTarget(ctx, job, target, end, version); err != nil {
-			return err
-		}
-	} else if _, err := applySplitMigrationControl(ctx, target, job, end, version, job.FenceTS, false, false, false, 0); err != nil {
-		return err
+		return s.readyOnlineSplitTarget(ctx, job, target, end, version, floor)
 	}
-	return nil
+	control := splitMigrationControlRequest(job, end, version, job.FenceTS, false, false, false, 0)
+	control.RedisFenceReadFloor = floor
+	_, err := applySplitMigrationControlRequest(ctx, target, control)
+	return err
 }
 
 func (s *DistributionServer) confirmOnlineCutoverSides(ctx context.Context, job distribution.SplitJob, targetProbe, sourceProbe *pb.ProbeMigrationStateRequest, sourceGroup uint64) error {

@@ -553,19 +553,36 @@ func (i *Internal) sourceReadsDrained(drainMinTS uint64) bool {
 	return oldest > drainMinTS
 }
 
-func (i *Internal) IssueMigrationTimestamp(ctx context.Context, _ *pb.IssueMigrationTimestampRequest) (*pb.IssueMigrationTimestampResponse, error) {
+func (i *Internal) IssueMigrationTimestamp(ctx context.Context, req *pb.IssueMigrationTimestampRequest) (*pb.IssueMigrationTimestampResponse, error) {
 	if err := i.verifyInternalLeaderApplied(ctx); err != nil {
 		return nil, err
 	}
 	if i.store == nil {
 		return nil, errors.WithStack(status.Error(codes.FailedPrecondition, "migration timestamp store is not configured"))
 	}
-	lastCommitTS := i.store.LastCommitTS()
-	ts, err := i.nextTimestampAfter(ctx, lastCommitTS, "issue migration timestamp")
+	floor, err := i.redisFenceMigrationFloor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp := &pb.IssueMigrationTimestampResponse{LastCommitTs: i.store.LastCommitTS(), RedisFenceReadFloor: floor}
+	if req.GetRedisFenceFloorOnly() {
+		return resp, nil
+	}
+	ts, err := i.nextTimestampAfter(ctx, resp.GetLastCommitTs(), "issue migration timestamp")
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return &pb.IssueMigrationTimestampResponse{Timestamp: ts, LastCommitTs: lastCommitTS}, nil
+	resp.Timestamp = ts
+	return resp, nil
+}
+
+func (i *Internal) redisFenceMigrationFloor(ctx context.Context) (uint64, error) {
+	reader, ok := i.store.(store.RedisFenceGCStateReader)
+	if !ok {
+		return 0, nil
+	}
+	progress, err := reader.RedisFenceGCProgress(ctx)
+	return progress.ReadFloor, errors.WithStack(err)
 }
 
 func (i *Internal) probeMigrationControl(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
@@ -581,8 +598,18 @@ func (i *Internal) probeMigrationControl(ctx context.Context, req *pb.ProbeMigra
 		if state.JobID != req.GetJobId() {
 			continue
 		}
-		ready := migrationControlMatches(state, req)
-		return &pb.ProbeMigrationStateResponse{Ready: ready, CatalogVersion: i.migrationCatalogVersion(), MinAdmittedTs: state.MinAdmittedTS}, nil
+		resp := &pb.ProbeMigrationStateResponse{
+			Ready: migrationControlMatches(state, req), CatalogVersion: i.migrationCatalogVersion(), MinAdmittedTs: state.MinAdmittedTS,
+		}
+		if req.GetRedisFenceReadFloor() != 0 {
+			floor, err := i.redisFenceMigrationFloor(ctx)
+			if err != nil {
+				return nil, err
+			}
+			resp.RedisFenceReadFloor = floor
+			resp.Ready = resp.Ready && floor >= req.GetRedisFenceReadFloor()
+		}
+		return resp, nil
 	}
 	return &pb.ProbeMigrationStateResponse{CatalogVersion: i.migrationCatalogVersion()}, nil
 }

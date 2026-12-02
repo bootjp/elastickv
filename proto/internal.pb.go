@@ -2038,6 +2038,7 @@ type TargetStagedReadinessRequest struct {
 	OnlineSeal                 bool   `protobuf:"varint,21,opt,name=online_seal,json=onlineSeal,proto3" json:"online_seal,omitempty"`
 	// Durable nonce discovery if the first capture response is lost.
 	OnlineSourceGeneration string `protobuf:"bytes,22,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
+	RedisFenceReadFloor    uint64 `protobuf:"varint,23,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -2224,6 +2225,13 @@ func (x *TargetStagedReadinessRequest) GetOnlineSourceGeneration() string {
 		return x.OnlineSourceGeneration
 	}
 	return ""
+}
+
+func (x *TargetStagedReadinessRequest) GetRedisFenceReadFloor() uint64 {
+	if x != nil {
+		return x.RedisFenceReadFloor
+	}
+	return 0
 }
 
 type TargetStagedReadinessResponse struct {
@@ -2852,6 +2860,7 @@ type ProbeMigrationStateRequest struct {
 	OnlineReady                bool                     `protobuf:"varint,22,opt,name=online_ready,json=onlineReady,proto3" json:"online_ready,omitempty"`
 	// Canonical, immutable source seal required by the current apply members.
 	OnlineSealedManifest []byte `protobuf:"bytes,23,opt,name=online_sealed_manifest,json=onlineSealedManifest,proto3" json:"online_sealed_manifest,omitempty"`
+	RedisFenceReadFloor  uint64 `protobuf:"varint,24,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -3047,6 +3056,13 @@ func (x *ProbeMigrationStateRequest) GetOnlineSealedManifest() []byte {
 	return nil
 }
 
+func (x *ProbeMigrationStateRequest) GetRedisFenceReadFloor() uint64 {
+	if x != nil {
+		return x.RedisFenceReadFloor
+	}
+	return 0
+}
+
 type ProbeMigrationStateResponse struct {
 	state                     protoimpl.MessageState   `protogen:"open.v1"`
 	Ready                     bool                     `protobuf:"varint,1,opt,name=ready,proto3" json:"ready,omitempty"`
@@ -3068,6 +3084,7 @@ type ProbeMigrationStateResponse struct {
 	OnlineCaptureVersion      uint32 `protobuf:"varint,13,opt,name=online_capture_version,json=onlineCaptureVersion,proto3" json:"online_capture_version,omitempty"`
 	// Resume nonce for this job's capture session before ownership activation.
 	OnlineSourceGeneration string `protobuf:"bytes,14,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
+	RedisFenceReadFloor    uint64 `protobuf:"varint,15,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -3200,10 +3217,19 @@ func (x *ProbeMigrationStateResponse) GetOnlineSourceGeneration() string {
 	return ""
 }
 
+func (x *ProbeMigrationStateResponse) GetRedisFenceReadFloor() uint64 {
+	if x != nil {
+		return x.RedisFenceReadFloor
+	}
+	return 0
+}
+
 type IssueMigrationTimestampRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Return a linearizable floor observation without allocating a timestamp.
+	RedisFenceFloorOnly bool `protobuf:"varint,1,opt,name=redis_fence_floor_only,json=redisFenceFloorOnly,proto3" json:"redis_fence_floor_only,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *IssueMigrationTimestampRequest) Reset() {
@@ -3236,12 +3262,20 @@ func (*IssueMigrationTimestampRequest) Descriptor() ([]byte, []int) {
 	return file_internal_proto_rawDescGZIP(), []int{30}
 }
 
+func (x *IssueMigrationTimestampRequest) GetRedisFenceFloorOnly() bool {
+	if x != nil {
+		return x.RedisFenceFloorOnly
+	}
+	return false
+}
+
 type IssueMigrationTimestampResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Timestamp     uint64                 `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	LastCommitTs  uint64                 `protobuf:"varint,2,opt,name=last_commit_ts,json=lastCommitTs,proto3" json:"last_commit_ts,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Timestamp           uint64                 `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	LastCommitTs        uint64                 `protobuf:"varint,2,opt,name=last_commit_ts,json=lastCommitTs,proto3" json:"last_commit_ts,omitempty"`
+	RedisFenceReadFloor uint64                 `protobuf:"varint,3,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *IssueMigrationTimestampResponse) Reset() {
@@ -3284,6 +3318,13 @@ func (x *IssueMigrationTimestampResponse) GetTimestamp() uint64 {
 func (x *IssueMigrationTimestampResponse) GetLastCommitTs() uint64 {
 	if x != nil {
 		return x.LastCommitTs
+	}
+	return 0
+}
+
+func (x *IssueMigrationTimestampResponse) GetRedisFenceReadFloor() uint64 {
+	if x != nil {
+		return x.RedisFenceReadFloor
 	}
 	return 0
 }
@@ -4804,7 +4845,7 @@ const file_internal_proto_rawDesc = "" +
 	"nextCursor\x12\x12\n" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12#\n" +
 	"\rpromoted_rows\x18\x03 \x01(\x04R\fpromotedRows\x12&\n" +
-	"\x0fmax_promoted_ts\x18\x04 \x01(\x04R\rmaxPromotedTs\"\xec\a\n" +
+	"\x0fmax_promoted_ts\x18\x04 \x01(\x04R\rmaxPromotedTs\"\xa1\b\n" +
 	"\x1cTargetStagedReadinessRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12\x1f\n" +
 	"\vroute_start\x18\x02 \x01(\fR\n" +
@@ -4830,7 +4871,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fonline_sequence\x18\x14 \x01(\x04R\x0eonlineSequence\x12\x1f\n" +
 	"\vonline_seal\x18\x15 \x01(\bR\n" +
 	"onlineSeal\x128\n" +
-	"\x18online_source_generation\x18\x16 \x01(\tR\x16onlineSourceGeneration\"p\n" +
+	"\x18online_source_generation\x18\x16 \x01(\tR\x16onlineSourceGeneration\x123\n" +
+	"\x16redis_fence_read_floor\x18\x17 \x01(\x04R\x13redisFenceReadFloor\"p\n" +
 	"\x1dTargetStagedReadinessResponse\x12&\n" +
 	"\x0fmin_admitted_ts\x18\x01 \x01(\x04R\rminAdmittedTs\x12'\n" +
 	"\x0fonline_sequence\x18\x02 \x01(\x04R\x0eonlineSequence\"p\n" +
@@ -4893,7 +4935,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12!\n" +
 	"\fdeleted_rows\x18\x03 \x01(\x04R\vdeletedRows\x12#\n" +
 	"\rdeleted_bytes\x18\x04 \x01(\x04R\fdeletedBytes\x12#\n" +
-	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\"\xd2\b\n" +
+	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\"\x87\t\n" +
 	"\x1aProbeMigrationStateRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12,\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x18.MigrationStateProbeKindR\x04kind\x12\x1f\n" +
@@ -4919,7 +4961,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x16online_capture_version\x18\x14 \x01(\rR\x14onlineCaptureVersion\x12'\n" +
 	"\x0fonline_sequence\x18\x15 \x01(\x04R\x0eonlineSequence\x12!\n" +
 	"\fonline_ready\x18\x16 \x01(\bR\vonlineReady\x124\n" +
-	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\"\xee\x05\n" +
+	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\x123\n" +
+	"\x16redis_fence_read_floor\x18\x18 \x01(\x04R\x13redisFenceReadFloor\"\xa3\x06\n" +
 	"\x1bProbeMigrationStateResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12'\n" +
 	"\x0fcatalog_version\x18\x02 \x01(\x04R\x0ecatalogVersion\x12&\n" +
@@ -4935,11 +4978,14 @@ const file_internal_proto_rawDesc = "" +
 	"\x1bnamespace_admission_version\x18\v \x01(\rR\x19namespaceAdmissionVersion\x120\n" +
 	"\x14partition_receipt_id\x18\f \x01(\fR\x12partitionReceiptId\x124\n" +
 	"\x16online_capture_version\x18\r \x01(\rR\x14onlineCaptureVersion\x128\n" +
-	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\" \n" +
-	"\x1eIssueMigrationTimestampRequest\"e\n" +
+	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\x123\n" +
+	"\x16redis_fence_read_floor\x18\x0f \x01(\x04R\x13redisFenceReadFloor\"U\n" +
+	"\x1eIssueMigrationTimestampRequest\x123\n" +
+	"\x16redis_fence_floor_only\x18\x01 \x01(\bR\x13redisFenceFloorOnly\"\x9a\x01\n" +
 	"\x1fIssueMigrationTimestampResponse\x12\x1c\n" +
 	"\ttimestamp\x18\x01 \x01(\x04R\ttimestamp\x12$\n" +
-	"\x0elast_commit_ts\x18\x02 \x01(\x04R\flastCommitTs\"\x86\x01\n" +
+	"\x0elast_commit_ts\x18\x02 \x01(\x04R\flastCommitTs\x123\n" +
+	"\x16redis_fence_read_floor\x18\x03 \x01(\x04R\x13redisFenceReadFloor\"\x86\x01\n" +
 	"\x1aIssueBoundTimestampRequest\x12#\n" +
 	"\rmin_timestamp\x18\x01 \x01(\x04R\fminTimestamp\x12C\n" +
 	"\x1ephysical_band_protocol_version\x18\x02 \x01(\rR\x1bphysicalBandProtocolVersion\"\xe4\x01\n" +

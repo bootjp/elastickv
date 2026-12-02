@@ -137,6 +137,7 @@ type GRPCTransport struct {
 	sendStreamCtx           context.Context
 	sendStreamCancel        context.CancelFunc
 	handler                 MessageHandler
+	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
 	snapshotChunkSize       int
 	spoolDir                string
 	fsmSnapDir              string

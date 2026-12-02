@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -85,6 +86,35 @@ func TestSplitMigrationVoterBarrierClearsAckWhenFreshProbeFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, acks, 1)
 	require.False(t, acks[0].acked)
+}
+
+func TestSplitCutoverRequiresRedisFenceFloorFromEveryApplyMember(t *testing.T) {
+	t.Parallel()
+	const floor, epoch = 100, 9
+	probe := &pb.ProbeMigrationStateRequest{JobId: 7, RedisFenceReadFloor: floor, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED}
+	upgraded := func(req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+		require.True(t, req.GetRequireConfigurationIndex())
+		require.EqualValues(t, epoch, req.GetExpectedConfigurationIndex())
+		return &pb.ProbeMigrationStateResponse{Ready: true, AppliedConfigurationIndex: epoch, RedisFenceReadFloor: floor}, nil
+	}
+	voter := &splitMigrationClientStub{probeFn: upgraded}
+	learner := &splitMigrationClientStub{probeFn: func(*pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+		return &pb.ProbeMigrationStateResponse{Ready: true, AppliedConfigurationIndex: epoch}, nil
+	}}
+	server := &DistributionServer{splitApplyMemberFactory: func(context.Context, uint64) (SplitMigrationApplyMemberSnapshot, error) {
+		return SplitMigrationApplyMemberSnapshot{ConfigurationIndex: epoch, Members: []SplitMigrationVoter{
+			{ID: "voter", Address: "voter:1", Client: voter},
+			{ID: "learner", Address: "learner:1", Client: learner},
+		}}, nil
+	}}
+	job := distribution.SplitJob{JobID: 7, TargetGroupID: 2}
+	_, complete, err := server.probeSplitCutoverTarget(t.Context(), job, voter, probe)
+	require.NoError(t, err)
+	require.False(t, complete, "an older member can confirm readiness without installing the floor")
+	learner.probeFn = upgraded
+	_, complete, err = server.probeSplitCutoverTarget(t.Context(), job, voter, probe)
+	require.NoError(t, err)
+	require.True(t, complete)
 }
 
 func TestSplitVoterAckCursorRejectsCorruption(t *testing.T) {

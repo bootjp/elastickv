@@ -15,10 +15,12 @@ import (
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/serverwiring"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 )
 
@@ -63,6 +65,8 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	snapshot, err := nodes[leader].distCatalog.Snapshot(t.Context())
 	require.NoError(t, err)
 	require.Len(t, snapshot.Routes, 1)
+	fence := []byte("!redis|txn-wide-list|z-migrated-key")
+	fenceTS := retireBootstrapMigrationFence(t, nodes, leader, fence)
 	result, err := (serverwiring.DistributionSplitter{Server: nodes[leader].distServer}).SplitRange(t.Context(), autosplit.SplitRequest{
 		ExpectedCatalogVersion: snapshot.Version, RouteID: snapshot.Routes[0].RouteID,
 		SplitKey: []byte("m"), TargetGroupID: 2,
@@ -86,10 +90,106 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 		require.Fail(c, "split job missing", "job %d not in %+v", result.JobID, jobs)
 	}, 5*time.Minute, 200*time.Millisecond)
 	assertBootstrapSplitMigrationDataMoved(t, nodes, key, value)
+	assertBootstrapMigratedFence(t, nodes, fence, fenceTS)
 	got, err := rawGetWithTimeout(clients[leader], key, bootstrapE2ERPCRequestTimeout)
 	require.NoError(t, err)
 	require.True(t, got.Exists)
 	require.Equal(t, value, got.Value)
+}
+
+func retireBootstrapMigrationFence(t *testing.T, nodes []*bootstrapE2ENode, leader int, fence []byte) uint64 {
+	t.Helper()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	// Seed retirement while group 1 owns the full range. The test starts
+	// group 2 early so the same running cluster can then move the shard.
+	engine, local := nodes[leader].engineForGroup(1), nodes[leader].runtimes[0].Store
+	reader, ok := local.(store.RedisFenceGCStateReader)
+	require.True(t, ok)
+	t.Setenv(redisFenceGCEnv, "")
+	var workers errgroup.Group
+	single := noderuntime.RuntimeConfig{Groups: []noderuntime.GroupSpec{{ID: 1}}, DefaultGroup: 1}
+	startRedisFenceGC(ctx, &workers, single, map[uint64]*kv.ShardGroup{1: {Engine: engine, Store: local}}, nil)
+	defer func() {
+		stop()
+		require.NoError(t, workers.Wait())
+	}()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		progress, err := reader.RedisFenceGCProgress(ctx)
+		require.NoError(c, err)
+		require.Positive(c, progress.Sequence)
+	}, 15*time.Second, 50*time.Millisecond)
+
+	txn := kv.NewTransactionWithProposer(engine)
+	defer txn.Close()
+	start := local.LastCommitTS()
+	fenceTS := start + 1
+	_, err := txn.Commit(ctx, []*pb.Request{bootstrapMigrationFenceTxn(pb.Phase_NONE, fence, nil, []byte(store.RedisFenceValue), start, fenceTS, 0)})
+	require.NoError(t, err)
+	for _, node := range nodes {
+		local := node.runtimes[0].Store
+		retention, ok := local.(store.RetentionController)
+		require.True(t, ok)
+		retention.SetMinRetainedTS(fenceTS)
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		progress, err := reader.RedisFenceGCProgress(ctx)
+		require.NoError(c, err)
+		require.Equal(c, fenceTS, progress.ReadFloor)
+		found, err := local.CommittedVersionAt(ctx, fence, fenceTS)
+		require.NoError(c, err)
+		require.False(c, found, "source leader must physically remove the fence before exporting the shard")
+	}, 15*time.Second, 50*time.Millisecond)
+	return fenceTS
+}
+
+func assertBootstrapMigratedFence(t *testing.T, nodes []*bootstrapE2ENode, fence []byte, fenceTS uint64) {
+	t.Helper()
+	const targetGroup = 2
+	for _, node := range nodes {
+		route, found := node.distEngine.GetRoute(kv.RouteKey(fence))
+		require.True(t, found)
+		require.EqualValues(t, targetGroup, route.GroupID)
+		target := node.runtimes[1].Store
+		found, err := target.CommittedVersionAt(t.Context(), fence, fenceTS)
+		require.NoError(t, err)
+		require.False(t, found)
+		latest, exists, err := target.LatestCommitTS(t.Context(), fence)
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.Equal(t, fenceTS, latest, "every target replica must retain virtual conflict evidence")
+	}
+	target := nodes[waitForGroupLeader(t, nodes, targetGroup, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)]
+	local := target.runtimes[1].Store
+	txn := kv.NewTransactionWithProposer(target.engineForGroup(targetGroup))
+	defer txn.Close()
+	version := target.distEngine.Version()
+	key := []byte("z-fence-checked-write")
+	for _, phase := range []pb.Phase{pb.Phase_NONE, pb.Phase_PREPARE} {
+		req := bootstrapMigrationFenceTxn(phase, key, fence, []byte("stale"), fenceTS-1, local.LastCommitTS()+1, version)
+		_, err := txn.Commit(t.Context(), []*pb.Request{req})
+		require.ErrorIs(t, err, store.ErrWriteConflict, "phase %s", phase)
+	}
+	_, err := local.GetAt(t.Context(), key, math.MaxUint64)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	start := local.LastCommitTS()
+	req := bootstrapMigrationFenceTxn(pb.Phase_NONE, key, fence, []byte("fresh"), start, start+1, version)
+	_, err = txn.Commit(t.Context(), []*pb.Request{req})
+	require.NoError(t, err)
+	value, err := local.GetAt(t.Context(), key, math.MaxUint64)
+	require.NoError(t, err)
+	require.Equal(t, []byte("fresh"), value)
+}
+
+func bootstrapMigrationFenceTxn(phase pb.Phase, key, read, value []byte, start, commit, version uint64) *pb.Request {
+	req := &pb.Request{IsTxn: true, Phase: phase, Ts: start, ObservedRouteVersion: version, Mutations: []*pb.Mutation{
+		{Op: pb.Op_PUT, Key: []byte(kv.TxnMetaPrefix), Value: kv.EncodeTxnMeta(kv.TxnMeta{PrimaryKey: key, CommitTS: commit, LockTTLms: 3000})},
+		{Op: pb.Op_PUT, Key: key, Value: value},
+	}}
+	if len(read) != 0 {
+		req.ReadKeys = [][]byte{read}
+	}
+	return req
 }
 
 func assertBootstrapSplitMigrationCapabilities(t *testing.T, endpoints []bootstrapE2EMultiGroupEndpoint, groupIDs []uint64) {

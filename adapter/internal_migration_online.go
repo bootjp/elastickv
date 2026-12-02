@@ -61,6 +61,9 @@ func (i *Internal) probeOnlineMigrationSource(ctx context.Context, req *pb.Probe
 }
 
 func onlineMigrationRPCError(err error) error {
+	if errors.Is(err, kv.ErrRedisFenceMigrationFloor) {
+		return grpcStatusError(codes.FailedPrecondition, kv.ErrRedisFenceMigrationFloor.Error())
+	}
 	if errors.Is(err, kv.ErrMigrationConfigurationChanged) {
 		return grpcStatusError(codes.Aborted, kv.ErrMigrationConfigurationChanged.Error())
 	}

@@ -19,6 +19,7 @@ func TestGRPCPublicMutationsRejectControlKeys(t *testing.T) {
 	for _, key := range [][]byte{
 		distribution.CatalogSplitJobKey(7), distribution.CatalogRouteKey(1), distribution.CatalogVersionKey(),
 		[]byte("!txn|int|!dist|job|forged"), []byte("!txn|meta|primary"), []byte("!dist|migstage|forged"),
+		[]byte("!redis|txn-wide-list|forged"), []byte("!redis|txn-wide-hash|forged"),
 	} {
 		t.Run(string(key), func(t *testing.T) {
 			_, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key})

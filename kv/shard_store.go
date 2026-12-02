@@ -889,10 +889,24 @@ func (s *ShardStore) getAtWithStagedVisibility(ctx context.Context, g *ShardGrou
 		staged.Key = bytes.Clone(key)
 	}
 	winner, ok := newerMigrationVersion(live, liveOK, staged, stagedOK)
-	if !ok || !migrationVersionVisible(winner, ts) {
+	visible := ok && migrationVersionVisible(winner, ts)
+	if err := verifyStagedTxnDecisionHistory(ctx, g.Store, key, ts, visible); err != nil {
+		return nil, err
+	}
+	if !visible {
 		return nil, store.ErrKeyNotFound
 	}
 	return bytes.Clone(winner.Value), nil
+}
+
+func verifyStagedTxnDecisionHistory(ctx context.Context, st store.MVCCStore, key []byte, ts uint64, visible bool) error {
+	if visible && ts != ^uint64(0) {
+		return nil
+	}
+	if retention, ok := st.(store.TxnDecisionHistoryReader); ok {
+		return errors.WithStack(retention.CheckTxnDecisionHistory(ctx, key))
+	}
+	return nil
 }
 
 // exactKeyScanEnd returns the exclusive upper bound that selects only key.

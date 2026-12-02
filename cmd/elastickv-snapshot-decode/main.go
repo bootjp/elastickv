@@ -20,6 +20,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -48,7 +49,7 @@ const defaultOutputDirMode = 0o755
 var version = "dev"
 
 func main() {
-	if err := run(os.Args[1:], os.Stderr); err != nil {
+	if err := run(os.Args[1:], os.Stderr, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "elastickv-snapshot-decode: %v\n", err)
 		os.Exit(1)
 	}
@@ -57,10 +58,13 @@ func main() {
 // run is the testable entrypoint: argv slice in, error out. Phase 0a's
 // tests drive it directly (no os.Exit + no signal handling) so they
 // can assert on the output tree shape.
-func run(argv []string, logSink io.Writer) error {
+func run(argv []string, logSink, output io.Writer) error {
 	cfg, err := parseFlags(argv)
 	if err != nil {
 		return err
+	}
+	if cfg.internalRecordGCDryRun {
+		return auditInternalRecords(cfg, output)
 	}
 	logger := slog.New(slog.NewTextHandler(logSink, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	return decodeOne(cfg, logger)
@@ -71,8 +75,9 @@ func run(argv []string, logSink io.Writer) error {
 // not need (cluster_id, source-path bookkeeping for MANIFEST,
 // log-format) without contaminating the library.
 type config struct {
-	inputPath  string
-	outputRoot string
+	inputPath              string
+	outputRoot             string
+	internalRecordGCDryRun bool
 
 	adapters backup.AdapterSet
 
@@ -83,7 +88,8 @@ type config struct {
 	renameCollisions         bool
 	bundleJSONL              bool
 
-	clusterID string
+	clusterID               string
+	internalRecordGCGroupID uint64
 }
 
 // parseFlags lifts argv into a config. The default adapter set is
@@ -93,11 +99,13 @@ func parseFlags(argv []string) (*config, error) {
 	fs.SetOutput(io.Discard) // we surface errors via the returned error chain
 
 	var (
-		inputPath  string
-		outputRoot string
-		adapterCSV string
-		bundleMode string
-		clusterID  string
+		inputPath               string
+		outputRoot              string
+		adapterCSV              string
+		bundleMode              string
+		clusterID               string
+		internalRecordGCDryRun  bool
+		internalRecordGCGroupID uint64
 
 		includeIncompleteUploads bool
 		includeOrphans           bool
@@ -107,6 +115,8 @@ func parseFlags(argv []string) (*config, error) {
 	)
 	fs.StringVar(&inputPath, "input", "", "Path to the .fsm snapshot file (required)")
 	fs.StringVar(&outputRoot, "output", "", "Destination directory tree root (required)")
+	fs.BoolVar(&internalRecordGCDryRun, "internal-record-gc-dry-run", false, "Report internal records from the snapshot as JSON without writing a dump")
+	fs.Uint64Var(&internalRecordGCGroupID, "group-id", 0, "Raft group ID to label the internal record audit (when known)")
 	fs.StringVar(&adapterCSV, "adapter", "dynamodb,s3,redis,sqs", "Comma-separated subset of adapters to emit")
 	fs.StringVar(&bundleMode, "dynamodb-bundle-mode", "per-item", "DynamoDB item layout: per-item | jsonl")
 	fs.StringVar(&clusterID, "cluster-id", "", "Cluster identifier to stamp into MANIFEST.json (optional)")
@@ -120,6 +130,9 @@ func parseFlags(argv []string) (*config, error) {
 	}
 	if inputPath == "" {
 		return nil, errors.New("--input is required")
+	}
+	if internalRecordGCDryRun {
+		return &config{inputPath: inputPath, internalRecordGCDryRun: true, internalRecordGCGroupID: internalRecordGCGroupID}, nil
 	}
 	if outputRoot == "" {
 		return nil, errors.New("--output is required")
@@ -144,6 +157,34 @@ func parseFlags(argv []string) (*config, error) {
 		bundleJSONL:              bundleJSONL,
 		clusterID:                clusterID,
 	}, nil
+}
+
+func auditInternalRecords(cfg *config, output io.Writer) (err error) {
+	in, err := os.Open(cfg.inputPath) //nolint:gosec // operator-supplied snapshot path
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() {
+		err = errors.Join(err, in.Close())
+	}()
+	report, err := backup.AuditInternalRecordGC(in)
+	if err != nil {
+		return errors.Wrap(err, "audit snapshot internal records")
+	}
+	result := struct {
+		Input         string  `json:"input"`
+		GroupID       uint64  `json:"group_id,omitempty"`
+		SnapshotIndex *uint64 `json:"snapshot_index,omitempty"`
+		backup.InternalRecordGCReport
+	}{
+		Input:                  cfg.inputPath,
+		GroupID:                cfg.internalRecordGCGroupID,
+		InternalRecordGCReport: report,
+	}
+	if index, err := backup.SnapshotIndexFromPath(cfg.inputPath); err == nil {
+		result.SnapshotIndex = &index
+	}
+	return errors.WithStack(json.NewEncoder(output).Encode(result))
 }
 
 // parseAdapterSet decodes a comma-separated adapter list.
