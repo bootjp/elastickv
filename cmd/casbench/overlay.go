@@ -101,13 +101,7 @@ func (b *overlayBuilder) generate() error {
 		},
 	} {
 		if err := b.patch(path, func(_ *token.FileSet, file *ast.File) error {
-			if err := instrumentFunctions(file, functions); err != nil {
-				return err
-			}
-			if path == "kv/fsm_cas.go" {
-				return patchCASVerdictCounters(file)
-			}
-			return nil
+			return patchBenchmarkFunctions(path, file, functions)
 		}); err != nil {
 			return errors.WithStack(err)
 		}
@@ -116,6 +110,23 @@ func (b *overlayBuilder) generate() error {
 		return errors.WithStack(err)
 	}
 	return b.manifests()
+}
+
+func patchBenchmarkFunctions(path string, file *ast.File, functions map[string]string) error {
+	if err := instrumentFunctions(file, functions); err != nil {
+		return err
+	}
+	switch path {
+	case "kv/fsm_cas.go":
+		if err := patchCASVerdictCounters(file); err != nil {
+			return err
+		}
+		return patchCASPredicateResult(file)
+	case "kv/version_cas_precheck.go":
+		return patchCASPrecheckHint(file)
+	default:
+		return nil
+	}
 }
 
 func patchBenchmarkMethods(_ *token.FileSet, file *ast.File) error {
@@ -359,6 +370,59 @@ func conflictReturn(statement ast.Stmt) bool {
 	return found
 }
 
+func patchCASPredicateResult(file *ast.File) error {
+	fn, err := namedFunction(file, "compareAndStageCAS")
+	if err != nil {
+		return err
+	}
+	if fn.Type.Results == nil || len(fn.Type.Results.List) != 1 || len(fn.Type.Results.List[0].Names) != 0 || expressionName(fn.Type.Results.List[0].Type) != "error" {
+		return fmt.Errorf("CAS predicate result signature changed")
+	}
+	fn.Type.Results.List[0].Names = []*ast.Ident{ast.NewIdent("benchVerdict")}
+	added, err := statements("defer func(){ benchmarkRecordCASPredicateVerdict(benchVerdict) }()")
+	if err != nil {
+		return err
+	}
+	fn.Body.List = append(added, fn.Body.List...)
+	return nil
+}
+
+func patchCASPrecheckHint(file *ast.File) error {
+	fn, err := namedFunction(file, "adaptiveVersionCASMismatch")
+	if err != nil {
+		return err
+	}
+	count := 0
+	var body []ast.Stmt
+	for _, statement := range fn.Body.List {
+		body = append(body, statement)
+		if !isCASPrecheckHint(statement) {
+			continue
+		}
+		added, err := statements("benchmarkRecordCASPrecheckHint(head, mut.ExpectedCommitTs, err)")
+		if err != nil {
+			return err
+		}
+		body = append(body, added...)
+		count++
+	}
+	if count != 1 {
+		return fmt.Errorf("expected one CAS hint read, found %d", count)
+	}
+	fn.Body.List = body
+	return nil
+}
+
+func isCASPrecheckHint(statement ast.Stmt) bool {
+	assign, ok := statement.(*ast.AssignStmt)
+	if !ok || len(assign.Rhs) != 1 || len(assign.Lhs) != 2 {
+		return false
+	}
+	call, ok := assign.Rhs[0].(*ast.CallExpr)
+	return ok && expressionName(call.Fun) == "store.GetVersionAt" &&
+		expressionName(assign.Lhs[0]) == "head" && expressionName(assign.Lhs[1]) == "err"
+}
+
 func patchStoreFenceCounter(file *ast.File) error {
 	fn, err := namedFunction(file, "checkCommitTSFence")
 	if err != nil {
@@ -531,5 +595,24 @@ func benchmarkRecordProposalResult(result *raftengine.ProposalResult, reqs []*pb
  case error: record(response)
  case *fsmApplyResponse: for _, err := range response.results { record(err) }
  }
+}
+func benchmarkRecordCASPredicateVerdict(err error) {
+ reason := "other"
+ switch {
+ case err == nil: reason = "success"
+ case errors.Is(err, ErrCASMismatch): reason = "mismatch"
+ case errors.Is(err, ErrTxnLocked): reason = "locked"
+ case errors.Is(err, store.ErrWriteConflict): reason = "write_conflict"
+ }
+ meter.Count("cas_predicate_verdict/"+reason, 1)
+}
+func benchmarkRecordCASPrecheckHint(head store.VersionedValue, expected uint64, err error) {
+ reason := "error"
+ switch {
+ case errors.Is(err, store.ErrKeyNotFound): reason = "missing"
+ case err == nil && head.TS == expected: reason = "match"
+ case err == nil: reason = "different"
+ }
+ meter.Count("cas_precheck_hint/"+reason, 1)
 }
 `

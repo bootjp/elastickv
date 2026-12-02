@@ -76,6 +76,43 @@ func TestOverlayIsExplicitAndFailsOnAnchorDrift(t *testing.T) {
 	require.Error(t, makeOverlay(t.TempDir(), filepath.Join(t.TempDir(), "missing")))
 }
 
+func TestCASPredicateCounterIncludesLostCallbacks(t *testing.T) {
+	t.Parallel()
+	const source = `package kv
+func compareAndStageCAS() error { return ErrCASMismatch }
+`
+	file, err := parser.ParseFile(token.NewFileSet(), "cas.go", source, 0)
+	require.NoError(t, err)
+	require.NoError(t, patchCASPredicateResult(file))
+	var body bytes.Buffer
+	require.NoError(t, format.Node(&body, token.NewFileSet(), file))
+	require.Contains(t, body.String(), "(benchVerdict error)")
+	require.Contains(t, body.String(), "defer func()")
+	require.Contains(t, body.String(), "benchmarkRecordCASPredicateVerdict(benchVerdict)")
+	require.Contains(t, body.String(), "return ErrCASMismatch")
+	require.Error(t, patchCASPredicateResult(file), "changed/named signatures require explicit instrumentation review")
+}
+
+func TestCASPrecheckHintCounterRequiresExactBindings(t *testing.T) {
+	t.Parallel()
+	const source = `package kv
+func adaptiveVersionCASMismatch() bool {
+ head, err := store.GetVersionAt(ctx, group.Store, mut.Key, ts)
+ return casPrecheckDiffers(head, mut.ExpectedCommitTs, err)
+}`
+	file, err := parser.ParseFile(token.NewFileSet(), "cas.go", source, 0)
+	require.NoError(t, err)
+	require.NoError(t, patchCASPrecheckHint(file))
+	var body bytes.Buffer
+	require.NoError(t, format.Node(&body, token.NewFileSet(), file))
+	require.Contains(t, body.String(), "benchmarkRecordCASPrecheckHint(head, mut.ExpectedCommitTs, err)")
+	for _, changed := range []string{strings.ReplaceAll(source, "head, err :=", "other, err :="), strings.ReplaceAll(source, "store.GetVersionAt", "store.GetAt")} {
+		file, err := parser.ParseFile(token.NewFileSet(), "cas.go", changed, 0)
+		require.NoError(t, err)
+		require.Error(t, patchCASPrecheckHint(file))
+	}
+}
+
 func TestPKIBindsExactMembersAndVerifiableTLS(t *testing.T) {
 	t.Parallel()
 	output := filepath.Join(t.TempDir(), "pki")

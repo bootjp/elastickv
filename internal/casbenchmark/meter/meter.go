@@ -26,6 +26,7 @@ type sample struct {
 }
 
 type Result struct {
+	StartedUTC time.Time         `json:"started_utc"`
 	CASMode    string            `json:"cas_mode"`
 	Name       string            `json:"name"`
 	ElapsedNS  int64             `json:"elapsed_ns"`
@@ -89,7 +90,7 @@ func End(name string) (Result, bool) {
 	active.Store(nil)
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
-	r := Result{CASMode: casMode(), Name: name, ElapsedNS: time.Since(s.started).Nanoseconds(),
+	r := Result{StartedUTC: s.started.UTC(), CASMode: casMode(), Name: name, ElapsedNS: time.Since(s.started).Nanoseconds(),
 		AllocBytes: after.TotalAlloc - s.before.TotalAlloc, Mallocs: after.Mallocs - s.before.Mallocs,
 		GCPauseNS: after.PauseTotalNs - s.before.PauseTotalNs, HeapBytes: after.HeapAlloc,
 		Counters: make(map[string]uint64)}

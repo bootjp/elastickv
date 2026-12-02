@@ -30,6 +30,8 @@ func TestWindowTransitionsAndConcurrentCounts(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(workers*increments), result.Counters["test"])
 	require.Positive(t, result.ElapsedNS)
+	require.False(t, result.StartedUTC.IsZero())
+	require.Equal(t, "UTC", result.StartedUTC.Location().String())
 	require.True(t, result.CPUValid)
 	Count("outside", 1)
 	require.True(t, Begin("next"))
