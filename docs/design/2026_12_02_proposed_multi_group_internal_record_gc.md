@@ -68,3 +68,9 @@ Order backup admission and retirement through replicated state. A backup that ne
 4. Exercise mixed versions, membership changes, backup pins, cutover and rollback, leader transfer, and snapshot restore in real Raft. Measure live and allocated bytes against an identical no-GC control and report transient as well as settled WAL. Track retained records by reason so rollout can distinguish live dependencies from missing capability or ownership evidence.
 
 The first implementation review should settle where the authoritative incarnation history lives, how long it must be retained, and which evidence can be summarized by a monotonic boundary. Dynamic group changes remain a separate rollout from the fixed-group worker.
+
+## Jepsen regression
+
+Run `bash scripts/jepsen-redis-gc.sh single` or `bash scripts/jepsen-redis-gc.sh multi` from the repository root on an isolated machine with Java 21 and Leiningen. Both cases use three replicas, check Redis list-append histories for strict serializability, require a recorded leader transfer, and verify successful write transactions and physical fence reclamation in both key ranges. The multi-group case first moves one range to group 2, then drives concurrent transactions scoped to each group.
+
+The runner builds a test-only overlay with a three-second MVCC retention window and records physical deletions after the Pebble batch commits. The CI matrix archives the Jepsen history and server logs for each topology.

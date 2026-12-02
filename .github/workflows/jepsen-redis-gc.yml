@@ -1,0 +1,66 @@
+name: Jepsen Redis fence GC
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/jepsen-redis-gc.yml'
+      - 'adapter/redis*.go'
+      - 'internal/server/redis_fence_gc.go'
+      - 'kv/*gc*.go'
+      - 'kv/compactor.go'
+      - 'store/*gc*.go'
+      - 'store/internal_record_reclaim.go'
+      - 'jepsen/**'
+      - 'scripts/jepsen-redis-gc*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+env:
+  GOPROXY: https://golang.flatt.tech
+
+jobs:
+  redis-fence-gc:
+    name: Redis fence GC (${{ matrix.topology }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [single, multi]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.lein
+          key: ${{ runner.os }}-maven-${{ hashFiles('jepsen/project.clj') }}
+      - name: Install Leiningen
+        run: |
+          bash scripts/install-leiningen.sh "$RUNNER_TEMP/lein"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Run Redis fence reclamation under Jepsen
+        env:
+          REDIS_GC_LOG_DIR: ${{ runner.temp }}/redis-gc-logs
+        run: bash scripts/jepsen-redis-gc.sh "${{ matrix.topology }}"
+      - name: Archive Jepsen history
+        if: always()
+        run: |
+          bash scripts/archive-jepsen-store.sh "jepsen/store/elastickv-redis-fence-gc-${{ matrix.topology }}" "$RUNNER_TEMP/redis-gc-history.tar.gz"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: redis-fence-gc-${{ matrix.topology }}
+          path: |
+            ${{ runner.temp }}/redis-gc-logs/
+            ${{ runner.temp }}/redis-gc-history.tar.gz
