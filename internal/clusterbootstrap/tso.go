@@ -16,7 +16,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 )
 
-const DedicatedTSOControlStoreName = "tso-control.db"
+const DedicatedTSOControlStoreName = etcd.DedicatedTSOControlStoreName
 
 // Proposed shared startup seam: recovery needs an identity/boundary-bound policy
 // loader, not an MVCC data store. The existing shared startup remains unchanged;

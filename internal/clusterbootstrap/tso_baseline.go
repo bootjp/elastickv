@@ -204,11 +204,11 @@ func ProbeOfflineTSOBaseline(ctx context.Context, dataDir string, ownership io.C
 }
 
 // InitializePreparedTSOBaseline is an EXPLICIT migration transformation under
-// native offline ownership, after its immutable source backup. Only the fixed
-// new control-store root may change. Existing roots are accepted solely after
-// exact full-image comparison with the expected scalar+preparation transaction.
+// native offline ownership, after its immutable source backup. Creating the
+// control store also creates its stable sibling lifecycle lock. Completed roots
+// must match the expected scalar and preparation transaction in full.
 // The native preparation callback must still verify its original source backup
-// and all files outside this root before exchanging the WAL.
+// and the immutable source tree before exchanging the WAL.
 func InitializePreparedTSOBaseline(ctx context.Context, dataDir string, state kv.TSOBaselineState, prepared kv.PreparedBootstrapActivation) (raftbootstrap.Digest, error) {
 	if err := validateTSOBaselinePreparation(ctx, state, prepared); err != nil {
 		return raftbootstrap.Digest{}, err
@@ -244,6 +244,13 @@ func resumePreparedTSOStore(ctx context.Context, path string, state kv.TSOBaseli
 // A crash before the single batch may leave an empty Pebble directory. Only
 // that exact logical prefix may be completed; no metadata row is filtered out.
 func emptyPreparedTSOStore(path string) (empty bool, err error) {
+	// A stop after creating the DB directory or lifecycle lock can precede
+	// creation of Pebble's first file. Only a literally empty directory
+	// qualifies for this prefix without a successful read-only Pebble open.
+	entries, err := os.ReadDir(path)
+	if err != nil || len(entries) == 0 {
+		return err == nil, errors.WithStack(err)
+	}
 	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true})
 	if err != nil {
 		return false, errors.WithStack(err)
@@ -316,7 +323,8 @@ func VerifyPreparedTSOBaseline(ctx context.Context, path string, state kv.TSOBas
 		return raftbootstrap.Digest{}, errors.WithStack(err)
 	}
 	defer func() { _ = os.RemoveAll(temporary) }()
-	expected, err := createPreparedTSOStore(ctx, temporary, state, prepared)
+	// Keep the reference DB and its sibling lifecycle lock in the private tree.
+	expected, err := createPreparedTSOStore(ctx, filepath.Join(temporary, DedicatedTSOControlStoreName), state, prepared)
 	if err != nil {
 		return raftbootstrap.Digest{}, err
 	}

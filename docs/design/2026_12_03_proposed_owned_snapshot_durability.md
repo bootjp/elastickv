@@ -74,6 +74,15 @@ when the sibling lock directory is absent. A shared parent needs appropriately
 scoped lock-directory ownership; do not make it world-writable. This permission
 requirement is an accepted operational change, not a replicated data format.
 
+Offline dedicated-TSO preparation permits creation of only its fixed empty,
+regular sibling anchor and its container. It still traverses that container:
+unknown names, nonempty anchors, symlinks and type substitutions are rejected.
+An anchor present in the original backup cannot disappear on resume. Other
+source paths remain immutable, including empty directories. Reference stores
+used for full-image verification keep their locks inside their private temporary
+tree. A physically empty control-store directory is an allowed interrupted
+creation prefix; a populated store must pass the existing exact image check.
+
 One in-flight capture bounds handle count, not retained disk bytes. Concurrent
 writes and export duration determine how much history a Pebble pin retains.
 There is no promise that the first device-sync delay disappears.
