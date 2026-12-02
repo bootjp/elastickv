@@ -1,5 +1,16 @@
 # Independent review of single-key MVCC CAS
 
+Latest checkpoint (2026-12-02): the three-host primary campaign completed and
+its 336,000 acknowledged updates and final heads were independently verified,
+but its upper paired p99 ratio failed the predeclared threshold. The hot-key
+campaign stopped on unknown writes in its first CAS warmup and has no accepted
+decision result. The feature remains disabled and the PR remains draft. All
+four temporary VMs, their disks, watchdog and private credentials were removed.
+See the [measurement record](2026_12_02_single_key_mvcc_cas_host_benchmark.md)
+for source/build hashes, all paired primary latencies, failed-run limitations
+and teardown receipts. Historical reviews below are revision-specific, not
+approval of a later HEAD.
+
 **Verdict (2026-11-20). Revise before using the benchmark for an adoption decision.** An independent read-only review traced the proposal against ElasticKV at `6943eff8ab66143ad023629dd238906eddd5a989`. The reviewed document has SHA-256 `b1dbd055013b4858201ebbd2a810d9c1b0ca4b33bdb1885daa9846279a35fe35`. References to proposal lines use that revision. The counts below are predictions from source inspection. [Reviewed design](../design/2026_11_20_proposed_single_key_mvcc_cas.md)
 
 ## Correctness findings

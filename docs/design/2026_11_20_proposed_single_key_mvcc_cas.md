@@ -1,6 +1,6 @@
 # Single-key compare-and-swap by MVCC commit timestamp
 
-Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. Final publication validation and dedicated-host performance adoption gates remain open. Not ready for activation or merge.
+Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. The dedicated-host primary p99 criterion failed; the hot-key campaign stopped on unknown writes. Final publication validation and the remaining adoption gates remain open. Not ready for activation or merge. [Measured results and teardown](../evidence/2026_12_02_single_key_mvcc_cas_host_benchmark.md)
 
 Author: bootjp
 
