@@ -173,4 +173,10 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 	}
 	_, err = attempt(leader)
 	require.True(t, kv.IsCertifiedCASMismatch(err), "old token returns a certified mismatch: %v", err)
+	require.True(t, kv.IsCertifiedCASPrecheckMismatch(err), "the startup-wired adaptive path rejects before proposal")
+	res, err = pb.NewTransactionalKVClient(followerConn).CompareAndSwap(ctx, &pb.CompareAndSwapRequest{
+		Key: []byte(key), ExpectedCommitTs: oldVersion, Value: []byte("must-not-commit"),
+	})
+	require.NoError(t, err, "a pre-submission mismatch survives dedicated follower forwarding")
+	require.True(t, res.GetMismatch())
 }

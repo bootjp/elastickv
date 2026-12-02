@@ -396,6 +396,9 @@ func classifyValidatedForwardFailure(phase pb.ForwardFailurePhase, reason pb.For
 
 func classifyDedicatedCASForwardFailure(reason pb.ForwardFailureReason, decision pb.ForwardDecisionClass) error {
 	switch {
+	case reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_MISMATCH &&
+		decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION:
+		return &casPrecheckMismatch{}
 	case reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_LOCKED &&
 		decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED:
 		return errors.WithStack(&ForwardApplyRejection{cause: ErrTxnLocked})

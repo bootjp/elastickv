@@ -20,6 +20,12 @@ import (
 
 const versionCASProbeTimeout = 2 * time.Second
 
+func configureAdaptiveVersionCAS(coordinate *kv.ShardedCoordinator, enabled bool, tracker *kv.ActiveTimestampTracker) {
+	if enabled {
+		coordinate.WithAdaptiveVersionCASPrecheck(tracker)
+	}
+}
+
 func configureProtectedShardNetwork(ctx context.Context, flags *Flags, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime, shards *kv.ShardStore, groups map[uint64]*kv.ShardGroup, cleanup *internalutil.CleanupStack) (*clusterbootstrap.BootstrapNetwork, error) {
 	network, err := clusterbootstrap.ConfigureBootstrapNetwork(ctx, runtimes, shards, groups, cleanup)
 	if err != nil {

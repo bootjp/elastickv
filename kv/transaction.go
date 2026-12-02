@@ -17,6 +17,7 @@ type TransactionManager struct {
 	proposer raftengine.Proposer
 
 	versionCASAdmission VersionCASAdmission
+	versionCASPrecheck  func(context.Context, *pb.Request) bool
 	proposalObserver    ProposalObserver
 	timestampAdmission  atomic.Pointer[transactionTimestampAdmission]
 	migrationAdmission  atomic.Pointer[transactionMigrationAdmission]
@@ -387,6 +388,9 @@ func (t *TransactionManager) commitVersionCAS(ctx context.Context, request *pb.R
 	ctx, err = t.versionCASAdmission(ctx)
 	if err != nil {
 		return nil, errors.WithStack(err)
+	}
+	if t.versionCASPrecheck != nil && t.versionCASPrecheck(ctx, req) {
+		return nil, &casPrecheckMismatch{}
 	}
 	return t.commitSequential(ctx, []*pb.Request{req}, true)
 }

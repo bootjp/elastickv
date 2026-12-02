@@ -105,11 +105,11 @@ func validCASBypass(bypass [][]byte, key []byte) bool {
 	return len(bypass) == 0 || (len(bypass) == 1 && bytes.Equal(bypass[0], key))
 }
 
-// IsCertifiedCASMismatch recognizes the indexed local verdict or the same
-// verdict carried by a validated reply to this CAS's forwarding call.
+// IsCertifiedCASMismatch recognizes an indexed rejection or a fenced
+// pre-submission mismatch, including a validated dedicated CAS Forward reply.
 func IsCertifiedCASMismatch(err error) bool {
 	return !errors.Is(err, ErrTransactionOutcomeUnknown) && errors.Is(err, ErrCASMismatch) &&
-		IsCertifiedOnePhaseConflict(err)
+		(IsCertifiedOnePhaseConflict(err) || IsCertifiedCASPrecheckMismatch(err))
 }
 
 func (c *ShardedCoordinator) dispatchCAS(ctx context.Context, group *OperationGroup[OP]) (*CoordinateResponse, error) {

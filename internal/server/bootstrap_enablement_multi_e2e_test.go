@@ -226,6 +226,7 @@ func multiEnablementNetwork(t *testing.T, process *multiEnablementProcess, route
 	require.NoError(t, configureVersionCAS(flags, noderuntime.RuntimeConfig{Groups: []noderuntime.GroupSpec{process.runtime.Spec}},
 		[]*clusterbootstrap.GroupRuntime{process.runtime}, groups, &process.cleanup))
 	process.coordinate = kv.NewShardedCoordinator(routes, groups, id, clock, process.shards).WithOperationAdmission(process.domain.OperationAdmission)
+	process.coordinate.WithAdaptiveVersionCASPrecheck(nil)
 	catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, id)
 	clusterbootstrap.StartBootstrapReadinessReconciler(process.ctx, process.eg, []*clusterbootstrap.GroupRuntime{process.runtime}, catalog, routes)
 	process.gate = multiEnablementGate(process)

@@ -88,7 +88,13 @@ func (b *overlayBuilder) generate() error {
 			"compareAndStageCAS": "benchmeter.Count(\"cas_predicate_checks\", 1)",
 		},
 		"kv/sharded_coordinator.go": {
+
 			"RunHLCLeaseRenewal": "if benchmeter.Preparing() { <-ctx.Done(); return }",
+		},
+		"kv/version_cas_precheck.go": {
+			"WithAdaptiveVersionCASPrecheck": "if benchmeter.ApplyOnlyCAS() { return c }; benchmeter.EnableAdaptiveCAS()",
+			"adaptiveVersionCASMismatch":     "benchmeter.Count(\"cas_precheck_hint_reads\", 1)",
+			"readCASPrecheckHead":            "benchmeter.Count(\"cas_precheck_fenced_reads\", 1)",
 		},
 		"internal/server/shutdown.go": {
 			"arm": "if benchmeter.Preparing() { return }",

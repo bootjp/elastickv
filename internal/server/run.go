@@ -227,6 +227,7 @@ func Run(flags *Flags) error {
 		return err
 	}
 	cleanup.Add(tsoWiring.CloseWithLog)
+	configureAdaptiveVersionCAS(coordinate, flags.consistency.versionCAS, readTracker)
 	readTracker.SetBackupTimestampFloorObserver(coordinate.ObserveTimestampFloor)
 
 	// SQS HT-FIFO §8 leadership-refusal: install per-group

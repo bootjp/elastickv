@@ -26,6 +26,7 @@ type sample struct {
 }
 
 type Result struct {
+	CASMode    string            `json:"cas_mode"`
 	Name       string            `json:"name"`
 	ElapsedNS  int64             `json:"elapsed_ns"`
 	AllocBytes uint64            `json:"alloc_bytes"`
@@ -41,6 +42,19 @@ type Result struct {
 var active atomic.Pointer[sample]
 var windows sync.Mutex
 var inFlight atomic.Int64
+var adaptiveCAS atomic.Bool
+
+// ApplyOnlyCAS preserves the old path only in an explicitly instrumented build.
+func ApplyOnlyCAS() bool { return os.Getenv("ELASTICKV_CAS_BENCH_APPLY_ONLY") == "1" }
+
+func EnableAdaptiveCAS() { adaptiveCAS.Store(true) }
+
+func casMode() string {
+	if adaptiveCAS.Load() {
+		return "adaptive-precheck"
+	}
+	return "apply-only"
+}
 
 func InFlight() int64 { return inFlight.Load() }
 
@@ -75,7 +89,7 @@ func End(name string) (Result, bool) {
 	active.Store(nil)
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
-	r := Result{Name: name, ElapsedNS: time.Since(s.started).Nanoseconds(),
+	r := Result{CASMode: casMode(), Name: name, ElapsedNS: time.Since(s.started).Nanoseconds(),
 		AllocBytes: after.TotalAlloc - s.before.TotalAlloc, Mallocs: after.Mallocs - s.before.Mallocs,
 		GCPauseNS: after.PauseTotalNs - s.before.PauseTotalNs, HeapBytes: after.HeapAlloc,
 		Counters: make(map[string]uint64)}

@@ -46,6 +46,18 @@ func TestPreparationCannotProduceMeasurement(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestAdaptiveCASModeIsExplicit(t *testing.T) {
+	adaptiveCAS.Store(false)
+	t.Cleanup(func() { adaptiveCAS.Store(false) })
+	require.Equal(t, "apply-only", casMode())
+	t.Setenv("ELASTICKV_CAS_BENCH_APPLY_ONLY", "1")
+	require.True(t, ApplyOnlyCAS())
+	t.Setenv("ELASTICKV_CAS_BENCH_APPLY_ONLY", "")
+	require.False(t, ApplyOnlyCAS())
+	EnableAdaptiveCAS()
+	require.Equal(t, "adaptive-precheck", casMode())
+}
+
 func TestSteadyCounterDoesNotAllocate(t *testing.T) {
 	t.Setenv("ELASTICKV_CAS_BENCH_PREPARE", "")
 	require.True(t, Begin(t.Name()))

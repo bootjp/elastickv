@@ -70,3 +70,20 @@ func TestCASForwardMismatchRequiresMatchingRequestShape(t *testing.T) {
 	require.False(t, IsCertifiedCASMismatch(unknown))
 	require.ErrorIs(t, unknown, ErrTransactionOutcomeUnknown)
 }
+
+func TestCASForwardPrecheckMismatchRequiresDedicatedRequest(t *testing.T) {
+	t.Parallel()
+	wire := ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY,
+		pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_MISMATCH,
+		pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION)
+	req := casApplyRequest(0, 0, 5, "key", "replacement")
+	req.ObservedRouteVersion = 0
+	proof := classifyForwardRPCError(wire, []*pb.Request{req})
+	require.True(t, IsCertifiedCASPrecheckMismatch(proof))
+	require.False(t, IsCertifiedOnePhaseConflict(proof))
+	req.Mutations[1].Op = pb.Op_PUT
+	req.Mutations[1].ExpectedCommitTs = 0
+	unknown := classifyForwardRPCError(wire, []*pb.Request{req})
+	require.False(t, IsCertifiedCASMismatch(unknown))
+	require.ErrorIs(t, unknown, ErrTransactionOutcomeUnknown)
+}

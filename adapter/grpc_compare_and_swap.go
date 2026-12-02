@@ -30,10 +30,11 @@ func (r *GRPCServer) CompareAndSwap(ctx context.Context, req *pb.CompareAndSwapR
 }
 
 func compareAndSwapFailure(err error) (*pb.CompareAndSwapResponse, error) {
+	if kv.IsCertifiedCASMismatch(err) {
+		return &pb.CompareAndSwapResponse{Result: &pb.CompareAndSwapResponse_Mismatch{Mismatch: true}}, nil
+	}
 	if !errors.Is(err, kv.ErrTransactionOutcomeUnknown) && kv.IsCertifiedOnePhaseConflict(err) {
 		switch {
-		case errors.Is(err, kv.ErrCASMismatch):
-			return &pb.CompareAndSwapResponse{Result: &pb.CompareAndSwapResponse_Mismatch{Mismatch: true}}, nil
 		case errors.Is(err, kv.ErrRouteWriteFenced):
 			return nil, publicMutationStatus(codes.Aborted, "Compare-and-swap route is write-fenced", "CAS_ROUTE_FENCED")
 		case errors.Is(err, kv.ErrTxnLocked):

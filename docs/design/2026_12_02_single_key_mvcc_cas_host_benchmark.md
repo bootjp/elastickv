@@ -14,6 +14,17 @@ build the ordinary server with `go build -overlay /new/overlay/overlay.json .`.
 Retain the source commit, build flags, binary SHA-256 and overlay `sha256.json`.
 The overlay refuses missing or ambiguous AST anchors and never edits source.
 
+The revised server's `--versionCAS` startup installs adaptive-precheck. Meter
+results explicitly record `cas_mode: adaptive-precheck` and count local hint
+reads and fenced confirmation reads separately from applied predicates and
+data submissions. In an overlay build only,
+`ELASTICKV_CAS_BENCH_APPLY_ONLY=1` omits that startup check and records
+`cas_mode: apply-only`, retaining the original diagnostic variant. This
+environment variable has no effect on ordinary production builds. Preserve
+both failed apply-only histories and every revised run. Do not combine variants
+or use a short fixed-rate diagnostic as an adoption result. All gates below
+remain unchanged.
+
 Use three disposable Linux voters on different physical hosts and a fourth
 load-generator host. Keep mTLS, synchronous Pebble persistence, the sharded
 coordinator, capability fanout, policy/session admission and normal HLC lease

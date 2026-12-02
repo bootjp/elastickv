@@ -343,6 +343,11 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 }
 
 func forwardCommitStatus(reqs []*pb.Request, err error) error {
+	if kv.HasCASMutation(reqs) && kv.ValidateCASProposalShape(reqs) == nil && kv.IsCertifiedCASPrecheckMismatch(err) {
+		return &forwardWireFailure{wire: kv.ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY,
+			pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_MISMATCH,
+			pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION), cause: err}
+	}
 	phase, ok := kv.ForwardFailurePhaseForRequests(reqs)
 	if ok {
 		if reason, definitive := indexedForwardRejection(reqs, phase, err); definitive {

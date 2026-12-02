@@ -62,6 +62,39 @@ The counts below model one logical attempt after feature activation, for a leade
 
 Blind `Get` followed by unconditional `Put` allows a lost update. For the equivalent 1PC control, read the value and its version at one fenced snapshot, reject an unexpected version, and submit the replacement using that snapshot's start timestamp and the key in the OCC read/write set. The benchmark frontend owns the original read scope and gives the client a single-use handle bound to that key, snapshot and client. Release its pin on submission, cancellation or expiry (five seconds). Record expired handles and memory/pin time. The retained-handle arm acquires the handle alongside the original read. The two-call fresh-read arm acquires it during the timed update. The single-handler control performs the same work locally. Keep the original start timestamp through submission. Use only fenced 1PC writers and non-expiring keys in the equivalent-control trials. Verify the replicated timestamp fence on every participating node. A delayed raw write at 15 can replace the visible version at 5 after the baseline took snapshot 20 when the fence is inactive. OCC then accepts a version changed below its snapshot, while exact CAS rejects. Exercise that history separately with fence activation on and off. Require active protection across mixed raw and transactional writers before enabling the write RPC, and test identical timestamp rewrites, import, migration and TTL separately. If a fenced precheck rejects R stale attempts before submission, it can avoid R individual proposals relative to proposing all attempts. The same precheck on both designs offers no inherent proposal advantage to CAS. Compare its read cost with the proposals actually avoided.
 
+## Adaptive pre-submission mismatch check
+
+The 2026-12-02 apply-only hot-key run failed with unknown writes. The revised
+variant uses the published local head only to decide whether a confirming read
+is worth attempting. A matching head proceeds directly to the existing FSM
+predicate. A different or missing local head is not a rejection certificate:
+the receiver first obtains the owning group's ReadIndex fence and a pinned,
+request-owned applied-watermark snapshot, then rereads that key with the same
+protected version-read admission, applied catalog and migration guards. If the
+confirmed version differs or is absent, the standalone attempt can return
+`mismatch` without proposing a data entry. An unreadable/locked key, failed
+fence, changed route or unavailable admission falls back to the existing FSM
+path. The check does not run lock resolution or return a success verdict.
+
+This is a separate sealed pre-submission certificate, not an indexed apply
+receipt and not a generic retryable 1PC conflict. Dedicated CAS forwarding
+carries `CAS_MISMATCH / REJECTED_BEFORE_SUBMISSION` only for the validated
+standalone request. Generic Forward does not gain this meaning. Joined,
+secondary and unknown-outcome errors invalidate the certificate. A failed
+reply after submission remains unknown, even if a later invocation mismatches.
+Startup installs the check on the receiving group's existing manager, shared
+by local ingress and dedicated forwarding. All successful changes still pass
+the atomic FSM predicate and synchronous durability boundary.
+
+Index-only rejected entries retain synchronous applied-index persistence, but
+do not hold the metadata publication lock through WAL Sync; they change no
+published user head or commit watermark. Control/data-bearing entries retain
+their existing publication and sync rules. Neither change enables NoSync.
+
+Apply-only CAS remains available in explicit benchmark builds. Measure and
+label adaptive-precheck separately; none of the numeric performance gates,
+workload populations, deadlines or retry budgets below changes.
+
 ## Contention benchmark
 
 **Setup.** Use three Linux voters on separate hosts, one data group with a fixed leader, a separate load generator, TLS, synchronous persistence and identical server settings. Use the sharded coordinator, record the leader timestamp allocation mode, and hold it fixed across builds. Use clean keys without secondary locks. Test fresh-read two-call 1PC, single-handler fresh-read 1PC, retained-handle 1PC and apply-only CAS. A zero start timestamp can trigger an internal latest-version probe even when the public Get disappears. Repeat with follower ingress and a separate secondary-lock-resolution fixture before attributing remote reads or proposals to the optimization. Measure optional fenced precheck CAS as a separate variant. Use the same seeded keys, payloads, traces, deadlines and retry policy. Keep the common opt-in read helper in all benchmark builds. Record revisions and settings; the following are planned experiments.
