@@ -188,6 +188,24 @@ changes only the three Jepsen workflows and `scripts/install-leiningen.sh`:
 Go source, protobufs, `go.mod` and `go.sum` are identical. Measurement provenance
 remains `46cc33fd58`, not a claim that a later commit was physically deployed.
 
+The first publication integration exposed an obsolete installer fixture in the
+rest CI shard. The follow-up [#1595](https://github.com/bootjp/elastickv/pull/1595)
+restores a fixed SHA-256 check for the launcher itself, keeps the verified JAR
+cache protocol, and tests both artifacts in isolated temporary directories.
+The four tests cover changed launchers, corrupt downloaded/cached JARs, verified
+cache reuse and repair without executing fixture payloads. A real isolated
+cold install verifies both official digests and reports Leiningen 2.13.1.
+All three workflow callers were audited; no test workload, deadline, assertion
+or checker budget changed. The independent PR passed its post-final-push
+reviews and CI before merge. These subsequent installer/test/document changes
+do not change the Go/protobuf/module measurement inputs.
+
+The [300-second CAS/ZSet stress on `a25a245bd1`](https://github.com/bootjp/elastickv/actions/runs/46776453061)
+passed both workloads. It precedes the installer-fixture follow-up and cannot
+substitute for review and CI on the final publication push. Neither hosted
+stress nor the dedicated-host completed prefix overrides the failed adoption
+conditions above.
+
 The four temporary VMs (9811-9814) were deleted after raw artifact checksum
 verification and server shutdown. At 2026-12-02 00:05:45 UTC the verifier
 confirmed all four absent from cluster inventory and local-lvm content, and
