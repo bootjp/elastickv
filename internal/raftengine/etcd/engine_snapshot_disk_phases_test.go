@@ -471,7 +471,7 @@ func TestEngineSnapshotDiskPhasesLocalWaitsForRelease(t *testing.T) {
 	t.Cleanup(func() {
 		unblockSave()
 		unblockRelease()
-		e.stopSnapshotWorker()
+		require.NoError(t, e.stopSnapshotWorker())
 	})
 	require.NoError(t, e.enqueueSnapshotRequest(snapshotRequest{index: configPhaseIndex, snapshot: &testSnapshot{data: []byte("prefix")}}))
 	testutil.Closed(t, saveEntered, time.Second, "SaveSnap did not start")

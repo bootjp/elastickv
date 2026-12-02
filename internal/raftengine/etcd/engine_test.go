@@ -1169,7 +1169,7 @@ func TestMaybePersistLocalSnapshotRunsInBackground(t *testing.T) {
 	engine.startSnapshotWorker()
 	t.Cleanup(func() {
 		release()
-		engine.stopSnapshotWorker()
+		require.NoError(t, engine.stopSnapshotWorker())
 	})
 
 	done := make(chan struct{})

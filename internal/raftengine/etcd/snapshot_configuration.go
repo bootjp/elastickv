@@ -119,7 +119,7 @@ func (e *Engine) captureLocalSnapshotRequest(index uint64) (snapshotRequest, err
 	if err != nil {
 		return snapshotRequest{}, err
 	}
-	snapshot, err := e.fsm.Snapshot()
+	snapshot, err := e.captureLocalSnapshot()
 	if err != nil {
 		return snapshotRequest{}, errors.WithStack(err)
 	}

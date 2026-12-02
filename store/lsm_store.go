@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
@@ -248,6 +249,7 @@ type pebbleStore struct {
 	db                      *pebble.DB
 	cache                   *pebble.Cache // owns one ref; Unref on Close / reopen.
 	dbMu                    sync.RWMutex  // guards s.db pointer – see lock ordering above
+	ownedSnapshotPins       atomic.Int64  // capture holds dbMu.RLock; replacement checks under dbMu.Lock
 	log                     *slog.Logger
 	lastCommitTS            uint64
 	minRetainedTS           uint64
@@ -3484,6 +3486,9 @@ func (s *pebbleStore) restoreSnapshot(r io.Reader, validate func(string) error) 
 	// observing a partially swapped or closed database handle.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.checkOwnedSnapshotPinsLocked(); err != nil {
+		return err
+	}
 
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
@@ -3902,6 +3907,9 @@ func (s *pebbleStore) Close() error {
 	// before we close the database.  Lock ordering: dbMu before mtx.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.checkOwnedSnapshotPinsLocked(); err != nil {
+		return err
+	}
 	err := s.db.Close()
 	// Release this store's borrowed block-cache reference after Pebble has
 	// dropped its internal handle. The process base reference keeps the shared

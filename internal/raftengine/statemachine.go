@@ -33,6 +33,13 @@ type Snapshot interface {
 	Close() error
 }
 
+// OwnerSnapshotCapturer optionally captures a stable view at the owner's applied
+// cut. The caller owns the handle and must finish or retire it and successfully
+// close it before restoring or closing the source state machine or store.
+type OwnerSnapshotCapturer interface {
+	CaptureOwnerSnapshot() (Snapshot, error)
+}
+
 // StateMachine is the interface that engine-agnostic state machines must
 // implement. Both the hashicorp and etcd backends use this contract.
 type StateMachine interface {

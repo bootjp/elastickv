@@ -478,9 +478,11 @@ type Engine struct {
 	lastLeaderContactAt   time.Time
 	lastLeaderContactFrom uint64
 
-	// Restore swaps the underlying store state and must not race with the short
-	// critical section that publishes a newly persisted local snapshot.
+	// Serialize source restore with file-backed capture, export, pin close and
+	// publication. The pending identity and close error are guarded by this lock.
 	snapshotMu                     sync.Mutex
+	pendingLocalSnapshot           *localSnapshotCapture
+	snapshotCloseErr               error
 	protectedReceivedFSMSnaps      map[uint64]int
 	pendingReceivedFSMSnapshotStep map[uint64]int
 	pendingReceivedFSMReleaseIndex atomic.Uint64
@@ -1164,7 +1166,9 @@ func waitForEngineSignal(ctx context.Context, engine *Engine, ready <-chan struc
 	select {
 	case <-ctx.Done():
 		if closeOnCancel {
-			_ = engine.Close()
+			if closeErr := engine.Close(); engine.snapshotCloseErr != nil {
+				return errors.Join(errors.WithStack(ctx.Err()), closeErr)
+			}
 		}
 		return errors.WithStack(ctx.Err())
 	case <-ready:
@@ -1185,7 +1189,7 @@ func (e *Engine) Close() error {
 		close(e.closeCh)
 	})
 	<-e.doneCh
-	if err := e.currentError(); err != nil && !errors.Is(err, errClosed) {
+	if err := e.currentError(); err != nil && (e.snapshotCloseErr != nil || !errors.Is(err, errClosed)) {
 		return err
 	}
 	return nil
@@ -2978,6 +2982,9 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 	}
 	e.snapshotRestoring.Store(true)
 	e.invalidateAdmission()
+	if err := e.retireLocalSnapshotLocked(); err != nil {
+		return err
+	}
 	// etcdraft.IsEmptySnap only validates the raft metadata. This backend also
 	// requires FSM payload bytes so it can restore local state before applying
 	// the metadata snapshot to MemoryStorage.
@@ -3203,19 +3210,14 @@ func snapshotDeferred(err error, site string, index uint64) bool {
 func (e *Engine) enqueueSnapshotRequest(req snapshotRequest) error {
 	select {
 	case <-e.doneCh:
-		if req.snapshot != nil {
-			_ = req.snapshot.Close()
-		}
-		return e.currentErrorOrClosed()
 	case <-e.snapshotStopCh:
-		if req.snapshot != nil {
-			_ = req.snapshot.Close()
-		}
-		return e.currentErrorOrClosed()
 	case e.snapshotReqCh <- req:
 		e.snapshotInFlight = true
 		return nil
 	}
+	e.snapshotMu.Lock()
+	defer e.snapshotMu.Unlock()
+	return errors.Join(e.currentErrorOrClosed(), e.closeLocalSnapshotLocked(req.snapshot))
 }
 
 func (e *Engine) applyCommitted(entries []raftpb.Entry) error {
@@ -4392,7 +4394,15 @@ func (e *Engine) shutdown() {
 // A storage pipeline must drain its own actors before entering this phase.
 func (e *Engine) finishShutdown(err error) {
 	e.stopDispatchWorkers()
-	e.stopSnapshotWorker()
+	if closeErr := e.stopSnapshotWorker(); closeErr != nil {
+		e.mu.Lock()
+		if !errors.Is(e.runErr, closeErr) {
+			e.runErr = errors.Join(e.runErr, closeErr)
+		}
+		err = e.runErr
+		e.mu.Unlock()
+		e.readinessFailed.Store(true)
+	}
 	_ = closePersist(e.persist)
 	if err := e.transport.Close(); err != nil {
 		slog.Warn("etcd raft engine: transport close",
@@ -5351,13 +5361,15 @@ func (e *Engine) runSnapshotWorker() {
 	}
 }
 
-func (e *Engine) stopSnapshotWorker() {
+func (e *Engine) stopSnapshotWorker() error {
 	e.snapshotOnce.Do(func() {
 		if e.snapshotStopCh != nil {
 			close(e.snapshotStopCh)
 		}
 		e.snapshotWG.Wait()
+		e.drainLocalSnapshots()
 	})
+	return e.snapshotCloseErr
 }
 
 func (e *Engine) leaderInfo(leaderNodeID uint64) raftengine.LeaderInfo {
@@ -5783,15 +5795,8 @@ func (e *Engine) persistLocalSnapshot(req snapshotRequest) error {
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 
-	current, err := e.storage.Snapshot()
-	if err != nil {
-		return errors.Join(errors.WithStack(err), errors.WithStack(req.snapshot.Close()))
-	}
-	if req.index <= current.GetMetadata().GetIndex() {
-		return errors.WithStack(req.snapshot.Close())
-	}
-	if e.protectedReceivedFSMSnaps[req.index] > 0 {
-		return errors.WithStack(req.snapshot.Close())
+	if ready, err := e.localSnapshotExportReadyLocked(req); !ready || err != nil {
+		return err
 	}
 	if err := e.prepareFSMSnapshotWrite(req.index); err != nil {
 		slog.Warn("failed to prepare fsm snapshot write",
@@ -5800,12 +5805,8 @@ func (e *Engine) persistLocalSnapshot(req snapshotRequest) error {
 		)
 	}
 	crc32c, writeErr := writeFSMSnapshotFile(req.snapshot, e.fsmSnapDir, req.index)
-	closeErr := req.snapshot.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if closeErr != nil {
-		return errors.WithStack(closeErr)
+	if err := errors.Join(writeErr, e.closeLocalSnapshotLocked(req.snapshot)); err != nil {
+		return err
 	}
 	token := encodeSnapshotToken(req.index, crc32c)
 	return e.persistLocalSnapshotPayloadLocked(req.index, token, req.confState)

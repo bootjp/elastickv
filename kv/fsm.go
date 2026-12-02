@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -1730,13 +1731,54 @@ var routeMappedRawPrefixes = append([][]byte{
 var ErrNotImplemented = errors.New("not implemented")
 
 func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
+	return f.captureSnapshot(false)
+}
+
+var _ raftengine.OwnerSnapshotCapturer = (*kvFSM)(nil)
+
+func (f *kvFSM) CaptureOwnerSnapshot() (raftengine.Snapshot, error) {
+	return f.captureSnapshot(true)
+}
+
+// Guard the entire envelope, including the header and stores reached by fallback.
+type ownedKVSnapshot struct {
+	mu       sync.Mutex
+	snapshot raftengine.Snapshot
+	closeErr error
+}
+
+func (s *ownedKVSnapshot) WriteTo(w io.Writer) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshot == nil {
+		return 0, errors.New("owned snapshot is closed")
+	}
+	n, err := s.snapshot.WriteTo(w)
+	return n, errors.WithStack(err)
+}
+
+func (s *ownedKVSnapshot) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshot != nil {
+		s.closeErr = s.snapshot.Close()
+		s.snapshot = nil
+	}
+	return s.closeErr
+}
+
+func (f *kvFSM) captureSnapshot(owned bool) (raftengine.Snapshot, error) {
 	if err := f.rejectSnapshotWithActiveBackupPin(); err != nil {
 		return nil, err
 	}
 	if err := f.checkSnapshotCheckpointConsistency(); err != nil {
 		return nil, err
 	}
-	snapshot, err := f.store.Snapshot()
+	capture := f.store.Snapshot
+	if owner, ok := f.store.(store.OwnerSnapshotCapturer); owned && ok {
+		capture = owner.CaptureOwnerSnapshot
+	}
+	snapshot, err := capture()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1748,13 +1790,17 @@ func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
 	emitted := f.snapLatch.observe(cutover)
 	useV2 := emitted != 0 || f.snapLatch.latched() || f.encryptionCheckpoint.Index != 0
 
-	return &kvFSMSnapshot{
+	envelope := &kvFSMSnapshot{
 		snapshot:   snapshot,
 		ceilingMs:  hlcCeilingFromHLC(f.hlc),
 		cutover:    emitted,
 		useV2:      useV2,
 		checkpoint: f.encryptionCheckpoint,
-	}, nil
+	}
+	if owned {
+		return &ownedKVSnapshot{snapshot: envelope}, nil
+	}
+	return envelope, nil
 }
 
 func (f *kvFSM) Restore(r io.Reader) error {

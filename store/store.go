@@ -346,6 +346,13 @@ type Snapshot interface {
 	io.Closer
 }
 
+// OwnerSnapshotCapturer can pin a view while the Raft owner is at an applied
+// cut. The owner must successfully close the handle before Restore or Close
+// of the source store, including when it abandons an unmaterialized capture.
+type OwnerSnapshotCapturer interface {
+	CaptureOwnerSnapshot() (Snapshot, error)
+}
+
 // VersionPresenceReader reports whether a key has any committed version at or
 // before a read timestamp, including tombstones and expired values.
 type VersionPresenceReader interface {
