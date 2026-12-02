@@ -18,6 +18,23 @@ To stop new versioned reads and CAS, stop ingress and drain requests, then resta
 
 A client can reuse a successful response's new version for its next edit. A mismatch means the caller must read again before recomputing an update. `Aborted/CAS_ROUTE_FENCED` certifies that the routed CAS was rejected at apply. An unknown outcome after submission requires reconciliation before retrying a logical update.
 
+## Store directory permissions
+
+The Pebble store holds a stable process lock at
+`<DB-parent>/.elastickv-store-locks/<DB-basename>`. This applies even with
+`--versionCAS` off. The lock prevents a second open from recovering a live
+restore backup or deleting a worker's SST export.
+
+The service identity must be able to create the lock directory in the parent,
+or an operator must pre-create the lock directory with appropriately scoped
+ownership and write permission. A writable DB alone is not enough when this
+directory is absent. Parent-directory write access need not be granted if the
+lock directory is pre-provisioned. Avoid world-writable permissions.
+
+Do not remove or replace lock files or their directory while any process may
+have the store open. Stop the old process before starting another binary on
+the same store. The files are local lock anchors, not replicated metadata.
+
 ## Restore and rollback
 
 CAS tokens belong to one key in one cluster history. Raft snapshot installation and ordinary replay continue that history. An offline point-in-time restore can resurrect a version held by an old client.

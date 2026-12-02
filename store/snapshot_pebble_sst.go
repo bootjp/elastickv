@@ -106,13 +106,16 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 	clean := filepath.Clean(dir)
 	parent := filepath.Dir(clean)
 	base := filepath.Base(clean)
-	if err := recoverPebbleRestoreBackup(clean); err != nil {
-		return err
+	// The caller holds both the store lifecycle lock and the opened DB.
+	// Never sweep the recovery source if the live directory is missing.
+	if _, err := os.Stat(clean); err != nil {
+		return errors.WithStack(err)
 	}
 	prefixes := []string{
 		base + "-sst-checkpoint-",
 		base + "-sst-ingest-",
 		base + "-sst-receive-",
+		base + "-restore-backup-",
 	}
 	for _, prefix := range prefixes {
 		matches, err := siblingPathsWithPrefix(parent, prefix)
@@ -164,20 +167,6 @@ func recoverPebbleRestoreBackup(dir string) error {
 	}
 	if err := os.Rename(backups[0], dir); err != nil {
 		return errors.Wrapf(err, "recover Pebble restore backup %s", backups[0])
-	}
-	return nil
-}
-
-func cleanupPebbleRestoreBackups(dir string) error {
-	clean := filepath.Clean(dir)
-	backups, err := siblingPathsWithPrefix(filepath.Dir(clean), filepath.Base(clean)+"-restore-backup-")
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	for _, backup := range backups {
-		if err := os.RemoveAll(backup); err != nil {
-			return errors.Wrapf(err, "remove stale Pebble restore backup %s", backup)
-		}
 	}
 	return nil
 }

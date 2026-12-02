@@ -256,6 +256,28 @@ func verifyOwnedSnapshotRecovery(t *testing.T, dir, phase string) {
 		require.Equal(t, ts, version.TS)
 		require.True(t, bytes.Equal(ownedCrashValue(ts), version.Value), "corrupt version at ts=%d", ts)
 	}
+	require.NoError(t, e.Close())
+	verifyOwnedSnapshotExistingStoreRecovery(t, dir)
+}
+
+func verifyOwnedSnapshotExistingStoreRecovery(t *testing.T, dir string) {
+	t.Helper()
+	// Supplement the fresh-store oracle with the normal existing-store skip
+	// path. Process exit retains OS cache; CrashClone tests cover lost NoSync
+	// bytes separately at the source durability fence.
+	st, err := store.NewPebbleStore(filepath.Join(dir, "source"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	e, err := Open(t.Context(), ownedCrashConfig(filepath.Join(dir, "raft"), kv.NewKvFSMWithHLC(st, kv.NewHLC())))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	require.GreaterOrEqual(t, e.AppliedIndex(), ownedCutIndex+1)
+	for ts := uint64(1); ts <= 4; ts++ {
+		version, err := store.GetVersionAt(t.Context(), st, []byte("history"), ts)
+		require.NoError(t, err)
+		require.Equal(t, ts, version.TS)
+		require.True(t, bytes.Equal(ownedCrashValue(ts), version.Value), "corrupt existing-store version at ts=%d", ts)
+	}
 }
 
 type partialOwnedSnapshot struct{ Snapshot }

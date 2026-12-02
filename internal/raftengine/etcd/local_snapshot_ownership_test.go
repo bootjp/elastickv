@@ -221,12 +221,14 @@ func TestLocalSnapshotWorkerWinsRestore(t *testing.T) {
 	restored := make(chan error, 1)
 	go func() { restored <- e.applyReadySnapshot(&f.incoming) }()
 	allowWrite()
-	testutil.Closed(t, closing, time.Second, "worker Close")
+	// The barriers establish order; these waits include real file sync and
+	// restore I/O and are deadlock watchdogs, not latency assertions.
+	testutil.Closed(t, closing, 10*time.Second, "worker Close")
 	snapshotDiskRequireLocked(t, e)
 	require.Zero(t, f.fsm.restores.Load())
 	allowClose()
-	require.NoError(t, testutil.Recv(t, e.snapshotResCh, time.Second, "worker receipt").err)
-	require.NoError(t, testutil.Recv(t, restored, time.Second, "restore after worker"))
+	require.NoError(t, testutil.Recv(t, e.snapshotResCh, 10*time.Second, "worker receipt").err)
+	require.NoError(t, testutil.Recv(t, restored, 10*time.Second, "restore after worker"))
 	require.EqualValues(t, 1, f.fsm.closesAtRestore.Load())
 	require.EqualValues(t, 1, f.fsm.probe.closes.Load())
 	actions := recorder.Action()

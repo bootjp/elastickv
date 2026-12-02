@@ -22,6 +22,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 )
 
 const (
@@ -43,6 +44,7 @@ const (
 	compactionDeleteBatchCountLimit      = 128
 	compactionDeleteBatchByteLimit       = 1 << 20
 	dirPerms                             = 0755
+	storeLifecycleLockPerms              = 0o600
 	metaLastCommitTS                     = "_meta_last_commit_ts"
 	metaMinRetainedTS                    = "_meta_min_retained_ts"
 	metaPendingMinRetainedTS             = "_meta_pending_min_retained_ts"
@@ -260,6 +262,7 @@ type pebbleStore struct {
 	applyMu                 sync.Mutex // serializes ApplyMutations: conflict check → commit
 	maintenanceMu           sync.Mutex
 	dir                     string
+	lifecycleLock           *fileutil.LockedFile // protects restore recovery and sibling artifacts across DB swaps
 	// sstIngestSnapshots enables the cluster-wide opt-in snapshot format
 	// implemented in snapshot_pebble_sst.go. Receivers always understand the
 	// format; senders keep the legacy stream by default for rolling-upgrade
@@ -401,10 +404,24 @@ func processPebbleCacheRef() *pebble.Cache {
 }
 
 // NewPebbleStore creates a new Pebble-backed MVCC store.
-func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
+func NewPebbleStore(dir string, opts ...PebbleStoreOption) (_ MVCCStore, retErr error) {
+	// Restore renames the live directory itself. Resolve a directory symlink
+	// before choosing either the restore destination or its sibling lock.
+	dir = filepath.Clean(dir)
+	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
+	lock, err := lockPebbleStoreLifecycle(dir)
+	if err != nil {
+		return nil, err
+	}
 	fsmOpts, fsmLabel := resolveFSMApplyWriteOpts(os.Getenv(fsmSyncModeEnv))
 	s := &pebbleStore{
-		dir: dir,
+		dir:           dir,
+		lifecycleLock: lock,
 		log: slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 			Level: slog.LevelWarn,
 		})),
@@ -417,7 +434,12 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 	for _, opt := range opts {
 		opt(s)
 	}
-	if err := cleanupPebbleSnapshotArtifacts(dir); err != nil {
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, s.closeStoreDB(), lock.Close())
+		}
+	}()
+	if err := recoverPebbleRestoreBackup(dir); err != nil {
 		return nil, err
 	}
 
@@ -429,44 +451,35 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 	}
 	s.db = db
 	s.cache = cache
-
-	// cleanupOnInitFail closes the just-opened DB and releases this open's
-	// borrowed cache reference when a metadata scan fails. Also nil out the
-	// store pointers so a zero-valued pebbleStore does not retain stale refs.
-	cleanupOnInitFail := func() {
-		_ = db.Close()
-		cache.Unref()
-		s.db = nil
-		s.cache = nil
+	if err := s.loadOpenedStoreState(dir); err != nil {
+		return nil, err
 	}
+	return s, nil
+}
 
+func (s *pebbleStore) loadOpenedStoreState(dir string) error {
 	// Initialize lastCommitTS from the persisted meta key, then validate it
 	// against data versions. Older stores and crash windows can have missing or
 	// stale metadata while MVCC versions remain present; using the lower meta
 	// watermark for OCC would skip conflict scans incorrectly.
 	maxTS, err := s.findMaxCommitTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	minRetainedTS, err := s.findMinRetainedTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	pendingMinRetainedTS, err := s.findPendingMinRetainedTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	readinessStates, err := s.loadMigrationServingMetadata()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	if err := s.loadVersionRetirements(); err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	s.lastCommitTS = maxTS
 	s.minRetainedTS = minRetainedTS
@@ -475,12 +488,27 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 	// A backup is only stale after the live directory has opened and its
 	// metadata has been read successfully. Before this point it is the recovery
 	// source for a process crash between the two restore renames.
-	if err := cleanupPebbleRestoreBackups(dir); err != nil {
-		cleanupOnInitFail()
-		return nil, err
+	if err := cleanupPebbleSnapshotArtifacts(dir); err != nil {
+		return err
 	}
 
-	return s, nil
+	return nil
+}
+
+func lockPebbleStoreLifecycle(dir string) (*fileutil.LockedFile, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	// Keep lock inodes outside both the swappable DB and every scratch
+	// prefix. File-descriptor locks also exclude another open in this process.
+	lockDir := filepath.Join(filepath.Dir(abs), ".elastickv-store-locks")
+	if err := os.MkdirAll(lockDir, dirPerms); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	// Never unlink this file. A concurrent opener must lock the same inode.
+	lock, err := fileutil.TryLockFile(filepath.Join(lockDir, filepath.Base(abs)), os.O_RDWR|os.O_CREATE, storeLifecycleLockPerms)
+	return lock, errors.Wrap(err, "lock Pebble store lifecycle")
 }
 
 // Key encoding: UserKey + Separator(0x00) + Timestamp(BigEndian, BitInverted)
@@ -948,8 +976,7 @@ func (s *pebbleStore) LastAppliedIndex() (uint64, bool, error) {
 // meta key bump from. If we honoured nosync mode here, a crash
 // between Pebble's deferred flush and SaveSnap's internal fsync
 // would leave snapshot pointer at X but metaAppliedIndex at Y < X
-// forever. The +1 fsync per snapshot persist (rare; default
-// SnapshotCount=10000) is negligible vs that risk.
+// forever.
 //
 // Monotonicity (round-2 P2 fix for PR #915): when persistLocalSnapshot
 // runs in a background worker, raft apply can continue and the per-
@@ -959,7 +986,7 @@ func (s *pebbleStore) LastAppliedIndex() (uint64, bool, error) {
 // causing the future skip gate to fall back unnecessarily. The
 // applyMu lock serialises with applyMutationsWithOpts /
 // deletePrefixAtWithOpts (both hold it across their batch commit),
-// and the read-modify-write keeps the meta key strictly monotonic.
+// and the read-modify-write keeps the meta key nondecreasing.
 //
 // Lock order: applyMu.Lock before dbMu.RLock matches the discipline in
 // applyMutationsWithOpts (see the lock ordering on pebbleStore). No
@@ -970,21 +997,15 @@ func (s *pebbleStore) SetDurableAppliedIndex(idx uint64) error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
-	existing, present, err := s.readAppliedIndexLocked()
+	existing, _, err := s.readAppliedIndexLocked()
 	if err != nil {
 		return err
 	}
-	if present && existing >= idx {
-		// Concurrent apply already advanced the meta key past `idx`;
-		// no work needed. The skip-invariant still holds because the
-		// snapshot's claim (LastAppliedIndex >= snap.Metadata.Index)
-		// is satisfied by existing >= idx >= snap.Metadata.Index.
-		return nil
-	}
-
+	// Even an equal or higher value may come from a NoSync data batch.
+	// Sync the maximum so the preceding data and index survive together.
 	batch := s.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, idx); err != nil {
+	if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, max(existing, idx)); err != nil {
 		return err
 	}
 	return errors.WithStack(batch.Commit(pebble.Sync))
@@ -3500,6 +3521,9 @@ func (s *pebbleStore) restoreSnapshot(r io.Reader, validate func(string) error) 
 	// observing a partially swapped or closed database handle.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if s.db == nil && s.lifecycleLock == nil {
+		return errors.WithStack(pebble.ErrClosed)
+	}
 	if err := s.checkOwnedSnapshotPinsLocked(); err != nil {
 		return err
 	}
@@ -3559,14 +3583,8 @@ func (s *pebbleStore) handleRestorePeekError(err error, header []byte) error {
 }
 
 func (s *pebbleStore) reopenFreshDB() error {
-	if s.db != nil {
-		if err := s.db.Close(); err != nil {
-			return errors.WithStack(err)
-		}
-		if s.cache != nil {
-			s.cache.Unref()
-			s.cache = nil
-		}
+	if err := s.closeStoreDB(); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(s.dir); err != nil {
 		return errors.WithStack(err)
@@ -3825,16 +3843,11 @@ func (s *pebbleStore) swapInTempDBWithMetadata(tmpDir string, expected *pebbleSn
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}
-	if err := s.db.Close(); err != nil {
+	if err := s.closeStoreDB(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		_ = os.RemoveAll(backupDir)
 		return errors.WithStack(err)
 	}
-	if s.cache != nil {
-		s.cache.Unref()
-		s.cache = nil
-	}
-	s.db = nil
 	if err := os.Rename(s.dir, backupDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		_ = os.RemoveAll(backupDir)
@@ -3878,15 +3891,7 @@ func (s *pebbleStore) reopenStoreDB(dir string) error {
 }
 
 func (s *pebbleStore) restoreSwapBackup(backupDir string) error {
-	var cleanupErr error
-	if s.db != nil {
-		cleanupErr = s.db.Close()
-		s.db = nil
-	}
-	if s.cache != nil {
-		s.cache.Unref()
-		s.cache = nil
-	}
+	cleanupErr := s.closeStoreDB()
 	removeErr := os.RemoveAll(s.dir)
 	renameErr := os.Rename(backupDir, s.dir)
 	if renameErr != nil {
@@ -3924,7 +3929,22 @@ func (s *pebbleStore) Close() error {
 	if err := s.checkOwnedSnapshotPinsLocked(); err != nil {
 		return err
 	}
-	err := s.db.Close()
+	err := s.closeStoreDB()
+	if s.lifecycleLock != nil {
+		err = errors.Join(err, s.lifecycleLock.Close())
+		s.lifecycleLock = nil
+	}
+	return err
+}
+
+// Called before publication or with dbMu held exclusively. Restore may replace
+// the DB several times while the store retains its lifecycle lock.
+func (s *pebbleStore) closeStoreDB() error {
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+		s.db = nil
+	}
 	// Release this store's borrowed block-cache reference after Pebble has
 	// dropped its internal handle. The process base reference keeps the shared
 	// cache alive for other stores; nil prevents a second Close from unrefing
@@ -3954,11 +3974,9 @@ func (s *pebbleStore) BlockCacheCapacityBytes() int64 {
 // return value is a freshly allocated *pebble.Metrics owned by the
 // caller.
 //
-// Returns nil only before the first Open has installed a DB or after a
-// failed Open left s.db unset; callers during an in-flight Restore block
-// on dbMu (which Restore holds exclusively) rather than observing nil,
-// and Close() does not clear s.db. Callers must still handle nil for the
-// pre-Open case.
+// Returns nil before the first Open, after Close, or after a failed Open left
+// s.db unset. Callers during an in-flight Restore block on dbMu (which Restore
+// holds exclusively) rather than observing a partially replaced DB.
 //
 // Safe for concurrent use: takes the dbMu read lock to protect against
 // Restore swapping the DB pointer.

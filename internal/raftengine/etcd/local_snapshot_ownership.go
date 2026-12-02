@@ -93,3 +93,15 @@ func (e *Engine) drainLocalSnapshots() {
 	}
 	_ = e.retireLocalSnapshotLocked()
 }
+
+// The worker has joined before callers read this error. Its result may have
+// been discarded on stop or left unread in snapshotResCh, but is still fatal.
+func (e *Engine) snapshotShutdownError() error {
+	if e.snapshotWorkerErr == nil {
+		return e.snapshotCloseErr
+	}
+	if e.snapshotCloseErr == nil || errors.Is(e.snapshotWorkerErr, e.snapshotCloseErr) {
+		return e.snapshotWorkerErr
+	}
+	return errors.Join(e.snapshotWorkerErr, e.snapshotCloseErr)
+}

@@ -54,6 +54,26 @@ source replacement if one remains. This guards callers that log an engine
 Close error and proceed to store cleanup. Only a successful pin Close releases
 that count; a repeated Close cannot release another handle's pin.
 
+The worker retains persistence errors before delivering its result. Shutdown
+joins it and reports these errors even when the result was discarded on stop
+or left unread in the result channel. A normal-close sentinel cannot hide a
+file-sync or SaveSnap failure.
+
+Cross-process artifact ownership uses a stable lock under
+`<parent>/.elastickv-store-locks/<store-basename>`, outside the DB directory
+that restore renames. It spans open, restore and close. Recovery of a missing
+live directory requires that lock; scratch cleanup additionally follows a
+successful Pebble open and metadata validation. A duplicate open, including
+one blocked by a raw Pebble owner, cannot sweep an active export. Lock inodes
+are never unlinked while stores may be open.
+
+The service must be able to create this lock directory in the DB's parent,
+or the operator must pre-create a writable lock directory for its service
+identity. Merely having write permission inside the DB is no longer sufficient
+when the sibling lock directory is absent. A shared parent needs appropriately
+scoped lock-directory ownership; do not make it world-writable. This permission
+requirement is an accepted operational change, not a replicated data format.
+
 One in-flight capture bounds handle count, not retained disk bytes. Concurrent
 writes and export duration determine how much history a Pebble pin retains.
 There is no promise that the first device-sync delay disappears.
@@ -74,6 +94,13 @@ The local publication sequence is unchanged:
 5. Persist the Raft snapshot record identifying the complete file.
 6. Create the MemoryStorage snapshot and compact its prefix.
 7. Release WAL locks for that prefix, then attempt segment/file purging.
+
+The source fence synchronously commits `max(existing, requested)` even when
+the visible index is already equal or ahead: that visibility may come from a
+NoSync batch. It must not return success without a sync or rewind the index.
+Disabled WAL and actual sync failure do not establish this fence. This can
+add one real sync per snapshot where the old early-return path skipped it;
+foreground writes retain their configured sync mode.
 
 Failure before publication does not authorize log reclamation. A crash before
 the new Raft record is durable uses the old complete snapshot and retained WAL.
@@ -131,6 +158,11 @@ replacement, both lock winners, shutdown drainage, close errors, encrypted V3
 retirement/adoption rows and metadata fidelity. Subprocess crash recovery uses
 the real file writer and Raft WAL in sync and NoSync modes, reconstructing into
 a fresh store so surviving source Pebble files cannot mask a missing WAL suffix.
+The same cases also reopen the original store through the native skip path.
+Crashable VFS tests discard unsynced bytes before reopening and verify that the
+source fence preserves both the monotone index and its row. These are storage-
+model tests, not physical power-cut experiments. Not every syscall crash prefix
+or failed directory/file close is injected.
 
 Performance adoption remains separate. Prior failed campaigns are retained in
 the host-benchmark evidence; neither this proof nor short diagnostics turn them

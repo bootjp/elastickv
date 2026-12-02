@@ -484,6 +484,7 @@ type Engine struct {
 	snapshotMu                     sync.Mutex
 	pendingLocalSnapshot           *localSnapshotCapture
 	snapshotCloseErr               error
+	snapshotWorkerErr              error // worker-owned; observed only after joining it
 	protectedReceivedFSMSnaps      map[uint64]int
 	pendingReceivedFSMSnapshotStep map[uint64]int
 	pendingReceivedFSMReleaseIndex atomic.Uint64
@@ -1169,7 +1170,7 @@ func waitForEngineSignal(ctx context.Context, engine *Engine, ready <-chan struc
 	select {
 	case <-ctx.Done():
 		if closeOnCancel {
-			if closeErr := engine.Close(); engine.snapshotCloseErr != nil {
+			if closeErr := engine.Close(); engine.snapshotShutdownError() != nil {
 				return errors.Join(errors.WithStack(ctx.Err()), closeErr)
 			}
 		}
@@ -1192,7 +1193,7 @@ func (e *Engine) Close() error {
 		close(e.closeCh)
 	})
 	<-e.doneCh
-	if err := e.currentError(); err != nil && (e.snapshotCloseErr != nil || !errors.Is(err, errClosed)) {
+	if err := e.currentError(); err != nil && (e.snapshotShutdownError() != nil || !errors.Is(err, errClosed)) {
 		return err
 	}
 	return nil
@@ -5373,6 +5374,13 @@ func (e *Engine) runSnapshotWorker() {
 				index: req.index,
 				err:   e.persistLocalSnapshot(req),
 			}
+			if result.err != nil {
+				if e.snapshotWorkerErr == nil {
+					e.snapshotWorkerErr = result.err
+				} else {
+					e.snapshotWorkerErr = errors.Join(e.snapshotWorkerErr, result.err)
+				}
+			}
 			select {
 			case <-e.snapshotStopCh:
 				return
@@ -5390,7 +5398,7 @@ func (e *Engine) stopSnapshotWorker() error {
 		e.snapshotWG.Wait()
 		e.drainLocalSnapshots()
 	})
-	return e.snapshotCloseErr
+	return e.snapshotShutdownError()
 }
 
 func (e *Engine) leaderInfo(leaderNodeID uint64) raftengine.LeaderInfo {
