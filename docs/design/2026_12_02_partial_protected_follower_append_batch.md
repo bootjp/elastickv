@@ -2,8 +2,10 @@
 
 Author: bootjp
 
-Status: Implemented for recognized, plaintext CAS entries. Focused native-path
-regressions pass; full publication and performance validation are pending. This
+Status: Implemented for recognized, plaintext CAS entries. Native-path regressions,
+latest-head reviews, CI and hosted stress pass at `d09c8ddde8`. Its full combined
+code/storage performance trial aborts on unknowns in the first fresh-control
+warmup, before the CAS arm. It supplies no accepted performance result. This
 does not enable CAS or override its failed primary adoption gate.
 
 ## Motivation

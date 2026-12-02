@@ -63,6 +63,7 @@ func (c *campaign) matchIdentity(identity map[string]nodeIdentity) error {
 
 func (c *campaign) observe(ctx context.Context) (map[string]nodeIdentity, error) {
 	identities := make(map[string]nodeIdentity)
+	var committedPrefix uint64
 	for address, conn := range c.connections {
 		status, err := pb.NewRaftAdminClient(conn).Status(ctx, &pb.RaftAdminStatusRequest{})
 		if err != nil {
@@ -78,6 +79,12 @@ func (c *campaign) observe(ctx context.Context) (map[string]nodeIdentity, error)
 		if idle.InFlight != 0 {
 			return nil, errUndrained
 		}
+		// A follower can be locally idle while missing the leader's suffix.
+		// Do not carry that replication backlog into the next window.
+		if len(identities) != 0 && status.CommitIndex != committedPrefix {
+			return nil, errUndrained
+		}
+		committedPrefix = status.CommitIndex
 		identities[address] = nodeIdentity{Term: status.Term, Config: status.ConfigurationIndex, Leader: status.LeaderAddress}
 	}
 	return identities, nil

@@ -8,6 +8,8 @@ or merge the implementation. Correctness evidence and a performance decision
 are separate gates. The original apply-only hot-key campaign stopped on unknown
 writes. The later adaptive source passes its complete hot-key cell, but still
 fails primary. Both results are retained separately below.
+The later combined follower-batching/storage trial stops in its first control
+warmup, before a paired result; the short diagnostic is not an adoption result.
 
 ## Provenance And Conditions
 
@@ -323,3 +325,66 @@ Storage isolation and the [limited follower batching](../design/2026_12_02_parti
 are separate interventions. The latter targets additional single-entry Saves
 after a stall, not the original in-progress fdatasync. Neither this probe nor
 the focused batching regressions supplies a new accepted performance result.
+
+## Combined Batching And Storage Trial At d09c8ddde8
+
+Clean signed source `d09c8ddde85d2051cae61ee614fa6714eafa47fd` includes bounded
+protected follower batching. This is a combined code-and-relocated-storage trial,
+not evidence attributing improvement to batching alone. Fresh identities derive
+from the identical retained legacy fixture after all-peer offline preparation.
+All workload, calibration, rate-selection, deadline, retry and decision gates
+remain unchanged. The trial started at 2026-12-02 15:08:24 UTC, or December 3
+00:08:24 JST. Raw artifacts are in `collected-d09-final/` under the follow-up
+cache. Their archive SHA-256 is
+`72b7bb4a246772d8821c94fc1b694621f592b8574fa8238d06ec449170006679`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Server | `2381f3eacc01e1521b1f17f3ea0e7e3fa3ba4a9ab5ab41430e3de55d73ac557a` |
+| Driver | `67577809d2e5518c6464ef9616b1cfdd8bb5730f063838633e904f4cf550d171` |
+
+Primary calibration passes at 336/s: 40,298 of 40,320 operations succeed on time,
+with 21 unknowns retained. This satisfies the unchanged 99% calibration rule,
+not the decision's zero-unknown rule. The offered decision rate freezes at
+268/s. Its first 30-second fresh-control warmup has 7,750 successful updates,
+including one late success, 290 unknowns, 291 deadline misses and no unsent work.
+It stops before the measured control, CAS arm or hot cell. No pair, final-head
+proof or accepted decision result is claimed. The fresh-control payload is not
+eligible for the CAS-only follower batch.
+
+All unknowns are consecutive at the end. In scheduled second 29, median
+arrival-to-send queueing reaches 971 ms, leaving about 30 ms for the RPC. Workers
+start their next RPC promptly after the preceding one; load-host CPU/pressure
+and server GC pause totals do not support scheduler starvation as the primary
+cause. During that warmup n2 receives 399.3 MB and applies 4,852 data entries,
+versus n3's 11.6 MB and 7,792 entries, matching the leader's apply count. The
+leader records repeated outbound Append drops to n2. These observations support
+replication pressure but do not identify the exact request-critical stall or
+prove that the backlog originated during calibration.
+
+An audit finds the old drain check tests only each node's local log/commit/apply
+equality, not equality with its leader. The follow-up requires a common committed
+prefix across voters before completing the existing stability check. A bufconn
+regression exercises the actual observer with locally idle but divergent indexes:
+99/100 and 100/101 both incorrectly pass before the fix, then are refused. This
+tightens setup/bookend validation; it does not lower the rate or relax a failed
+window, and it cannot retroactively validate this trial.
+
+After evidence collection and restart with all voters caught up, a separately
+instrumented 268/s diagnostic completes one pair of 30-second windows plus
+30-second warmups. Unknowns, deadline misses and unsent work are zero; all
+32,160 acknowledged predecessor changes, both paired traces and all 65,536 final
+values/versions verify. Successful measured p99 is 29.343135 ms for fresh 1PC
+and 18.075089 ms for CAS. This diagnostic uses trace-overlay server SHA-256
+`f108bc72ea2fd5290d9b78cfd392fc476bb7fad3ae8c74c8d760a9092d2407ea` and the same
+old driver. It does not reproduce the failure or establish its cause. Its one
+pair/fixed-rate/short duration is deliberately rejected by the ten-pair numeric
+validator. It is not a replacement for the failed full trial. Complete raw
+archive SHA-256 is
+`4d4d741c5bc65fa3401e9887e15dab12cef3e752512e3daf0f9fd2fb0c2f10b0`.
+
+Normal and security reviews on `d09c8ddde8`, all 27 CI checks and the
+[300-second CAS/ZSet stress](https://github.com/bootjp/elastickv/actions/runs/46908454366)
+pass before this full trial. Fault-stress indeterminates remain distinct from
+the decision windows' zero-unknown requirement. Any subsequent push requires
+new latest-head reviews and CI. Adoption remains deferred.

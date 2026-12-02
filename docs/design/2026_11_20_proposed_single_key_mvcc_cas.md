@@ -1,6 +1,6 @@
 # Single-key compare-and-swap by MVCC commit timestamp
 
-Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. The latest measured adaptive source passes the full hot-key cell with zero decision-window unknowns, but still fails the primary p99 criterion. Bounded protected follower batching is under validation; it does not override that failure or the remaining adoption gates. Not ready for activation or merge. [Measured results](../evidence/2026_12_02_single_key_mvcc_cas_host_benchmark.md) · [Follower batching](2026_12_02_partial_protected_follower_append_batch.md)
+Status: Proposed. The disabled-by-default implementation includes replicated cleanup and unchanged ownership return. Adaptive source `7196894fa5` passes the full hot-key cell with zero decision-window unknowns, but still fails the primary p99 criterion. The later bounded follower-batching/storage trial stops on unknowns in the first fresh-control warmup, before a paired comparison. Neither it nor the short diagnostic overrides the primary failure or remaining adoption gates. Not ready for activation or merge. [Measured results](../evidence/2026_12_02_single_key_mvcc_cas_host_benchmark.md) · [Follower batching](2026_12_02_partial_protected_follower_append_batch.md)
 
 Author: bootjp
 

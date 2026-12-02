@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/casbenchmark/meter"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -19,6 +21,61 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+func TestObserveRequiresCommonCommittedPrefix(t *testing.T) {
+	t.Parallel()
+	for _, followerIndex := range []uint64{99, 100, 101} {
+		t.Run(fmt.Sprint(followerIndex), func(t *testing.T) {
+			t.Parallel()
+			c := &campaign{config: campaignConfig{Endpoint: "leader"}, connections: map[string]*grpc.ClientConn{
+				"leader":   observationTestConnection(t, 100),
+				"follower": observationTestConnection(t, followerIndex),
+			}}
+			_, err := c.observe(t.Context())
+			if followerIndex == 100 {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errUndrained)
+			}
+		})
+	}
+}
+
+func observationTestConnection(t *testing.T, index uint64) *grpc.ClientConn {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		if method == pb.RaftAdmin_Status_FullMethodName {
+			if err := stream.RecvMsg(new(pb.RaftAdminStatusRequest)); err != nil {
+				return err
+			}
+			return stream.SendMsg(&pb.RaftAdminStatusResponse{LeaderAddress: "leader", Term: 1, ConfigurationIndex: 1,
+				CommitIndex: index, AppliedIndex: index, LastLogIndex: index,
+				SupportsReplicatedCatalogCas: true, SupportsVersionAdoption: true})
+		}
+		if err := stream.RecvMsg(new(wrapperspb.StringValue)); err != nil {
+			return err
+		}
+		return stream.SendMsg(wrapperspb.Bytes([]byte(`{"in_flight":0}`)))
+	}))
+	done := make(chan struct{})
+	go func() { _ = server.Serve(listener); close(done) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, listener.Close())
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("observation test server did not stop")
+		}
+	})
+	conn, err := grpc.NewClient("passthrough:///observation-test", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	return conn
+}
 
 func TestFailedMeterCollectionPreservesHistoryAndEndsReachableWindows(t *testing.T) {
 	t.Parallel()

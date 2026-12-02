@@ -105,7 +105,13 @@ VFS persistence calls, not physical device flushes; gRPC wire counters are not
 TLS/IP byte totals. Collect OS/network/host-capacity evidence separately.
 
 The driver checks stable term/configuration/leader, drained unary handlers and
-applied progress and absence of an uncommitted log tail between windows. It validates the predecessor chain of every
+applied progress and absence of an uncommitted log tail between windows. Every
+voter must also report the same committed prefix: a locally idle follower can
+still be behind the leader. Divergent sampled positions reset the existing
+two-sample stability check within the unchanged setup timeout; there is no
+fixed cooldown or change to offered rates or client deadlines. Earlier results
+used only the local check and remain recorded with that limitation.
+It validates the predecessor chain of every
 acknowledged update and reads final values/versions outside measurement.
 It reports success p50/p95/p99 separately from all-outcome latency, goodput,
 unknowns, exhausted retries, unsent work and deadline misses. Short or fixed-rate
