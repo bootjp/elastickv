@@ -97,12 +97,13 @@ func TestTxnDecisionGCWaitsForAllRaftGroupsAndResumes(t *testing.T) {
 	seedDecisionGCRetention(t, ctx, secondary, secondaryNodes, floor+1)
 
 	assertDecisionGCWaitsForReplicaAndLocks(t, ctx, &w, primary, secondary, secondaryNodes, txns)
-	require.ErrorContains(t, ValidateTxnDecisionGCRoster(ctx, []uint64{1}, groups), "differ from the persisted")
+	assertDecisionGCRosterChangesKeepRecords(t, ctx, primary, secondary, txns)
 	secondary = transferDecisionGCLeadership(t, ctx, secondary, secondaryNodes)
 	groups[2] = secondary.group
 
 	resolveDecisionGCSecondaries(t, ctx, groups, secondary, txns)
 	assertDecisionGCWaitsForBackupPin(t, ctx, &w, primary, secondary)
+	assertDecisionGCWaitsForMigrationGuard(t, ctx, &w, primary, secondary, txns)
 	checkpoint := advanceDecisionGCToFirstSweep(t, ctx, &w, primary, txns[0].decisionKey())
 	require.EqualValues(t, floor, checkpoint.Floor, "automatic GC must use the lowest group retention boundary")
 	assertDecisionGCPausesDuringRemoteChanges(t, ctx, &w, primary, secondary, secondaryNodes, txns[0])
@@ -135,6 +136,22 @@ func TestTxnDecisionGCWaitsForAllRaftGroupsAndResumes(t *testing.T) {
 	require.NoError(t, redisFenceGCTestWrite(t, ctx, primary, 1001, 1002, nil,
 		[]*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("fresh"), Value: []byte("ok")}}))
 	assertDecisionGCAutomaticallyAdvances(t, ctx, &w, primary, secondary, floor+100)
+}
+
+func assertDecisionGCRosterChangesKeepRecords(t *testing.T, ctx context.Context, primary, secondary *redisFenceGCTestNode, txns []decisionGCTransaction) {
+	t.Helper()
+	joiningNodes := newRedisFenceGCTestClusterForGroup(t, 3)
+	joining := waitRedisFenceGCLeader(t, joiningNodes, "")
+	groups := map[uint64]*ShardGroup{1: primary.group, 2: secondary.group, 3: joining.group}
+	for _, ids := range [][]uint64{{1}, {2}, {1, 2, 3}, {1, 3}} {
+		require.ErrorContains(t, ValidateTxnDecisionGCRoster(ctx, ids, groups), "differ from the persisted",
+			"changed startup roster %v while the secondary has live recovery state", ids)
+	}
+	for _, txn := range txns {
+		_, err := primary.group.Store.GetAt(ctx, txn.decisionKey(), math.MaxUint64)
+		require.NoError(t, err)
+		assertDecisionGCLockIntent(t, ctx, secondary.group.Store, txn.secondary, true)
+	}
 }
 
 func assertDecisionGCAutomaticallyAdvances(t *testing.T, ctx context.Context, w *txnDecisionGCWorker, primary, secondary *redisFenceGCTestNode, want uint64) {
@@ -196,6 +213,29 @@ func assertDecisionGCWaitsForBackupPin(t *testing.T, ctx context.Context, w *txn
 	result, err = primary.group.Engine.Propose(ctx, EncodeBackupReleaseEntry(BackupReleaseEntry{PinID: pin.PinID}))
 	require.NoError(t, err)
 	require.Nil(t, result.Response)
+}
+
+func assertDecisionGCWaitsForMigrationGuard(t *testing.T, ctx context.Context, w *txnDecisionGCWorker, primary, secondary *redisFenceGCTestNode, txns []decisionGCTransaction) {
+	t.Helper()
+	guard := &pb.TargetStagedReadinessRequest{
+		JobId: 7, MigrationJobId: 7, RouteStart: []byte("z"), Armed: true,
+		ExpectedCutoverVersion: 2, MinWriteTsExclusive: secondary.group.Store.LastCommitTS(),
+	}
+	for _, armed := range []bool{true, false} {
+		guard.Armed = armed
+		raw, err := MarshalTargetStagedReadinessCommand(guard)
+		require.NoError(t, err)
+		result, err := secondary.group.Engine.Propose(ctx, raw)
+		require.NoError(t, err)
+		require.Nil(t, result.Response)
+		if armed {
+			require.ErrorIs(t, w.stepLeader(ctx, 1, primary.group, requireDecisionGCState(t, ctx, primary)), ErrRedisFenceGCUnsafe)
+			for _, txn := range txns {
+				_, err := primary.group.Store.GetAt(ctx, txn.decisionKey(), math.MaxUint64)
+				require.NoError(t, err)
+			}
+		}
+	}
 }
 
 func advanceDecisionGCToFirstSweep(t *testing.T, ctx context.Context, w *txnDecisionGCWorker, primary *redisFenceGCTestNode, commitKey []byte) store.TxnDecisionGCState {
