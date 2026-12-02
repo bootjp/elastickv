@@ -185,7 +185,7 @@ func cleanupPebbleRestoreBackups(dir string) error {
 func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	// Checkpoint must represent the exact state visible when the Raft run loop
 	// calls Snapshot. Block compaction/restore and all commit paths while the
-	// memtable is flushed and Pebble hard-links the stable checkpoint files.
+	// WAL is synced and Pebble copies it alongside stable checkpoint files.
 	// applyMu comes before dbMu (see the lock ordering on pebbleStore): an
 	// applier that holds applyMu across several dbMu sections, such as
 	// ApplyRaftEntry, must never find this checkpoint holding dbMu while it
@@ -208,14 +208,18 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 		return snap, nil
 	}
 
-	if err := s.db.Flush(); err != nil {
-		return fallback(errors.Wrap(err, "flush pebble before SST checkpoint"))
+	// A checkpoint replays its copied WAL when opened for SST export. Forcing
+	// a memtable flush here would stall the Raft owner on unrelated SST I/O.
+	// Explicit LogData also rejects WAL-free stores, which need the legacy
+	// in-memory snapshot rather than an incomplete WAL-based checkpoint.
+	if err := s.db.LogData(nil, pebble.Sync); err != nil {
+		return fallback(errors.Wrap(err, "sync pebble WAL before SST checkpoint"))
 	}
 	checkpointDir, err := makeSiblingTempDir(s.dir, "sst-checkpoint")
 	if err != nil {
 		return fallback(err)
 	}
-	if err := s.db.Checkpoint(checkpointDir, pebble.WithFlushedWAL()); err != nil {
+	if err := s.db.Checkpoint(checkpointDir); err != nil {
 		_ = os.RemoveAll(checkpointDir)
 		return fallback(errors.Wrap(err, "create pebble SST checkpoint"))
 	}
