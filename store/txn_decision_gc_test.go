@@ -8,12 +8,78 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTxnDecisionGCResumesAtBatchBudget(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	opened, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	st, ok := opened.(*pebbleStore)
+	require.True(t, ok)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	const retiredTS = 5000
+	first := binary.BigEndian.AppendUint64([]byte(txnDecisionCommitPrefix+strings.Repeat("a", 12<<10)), 1)
+	deferred := binary.BigEndian.AppendUint64([]byte(txnDecisionCommitPrefix+strings.Repeat("b", 12<<10)), 1)
+	oversized := binary.BigEndian.AppendUint64([]byte(txnDecisionCommitPrefix+"c"), 1)
+	seedTxnDecisionHistory(t, st, oversized, retiredTS, internalRecordReclaimScanLimit)
+	seedTxnDecisionHistory(t, st, first, retiredTS, 200)
+	seedTxnDecisionHistory(t, st, deferred, retiredTS, 200)
+	st.SetMinRetainedTS(retiredTS)
+
+	page, err := st.PlanTxnDecisionGC(ctx, nil, retiredTS, true)
+	require.NoError(t, err)
+	require.Len(t, page.Candidates, 3)
+	result, err := st.ReclaimTxnDecisionGC(ctx, page.Candidates, nil)
+	require.NoError(t, err)
+	require.Zero(t, result.Oversized)
+	require.Equal(t, encodeKey(deferred, retiredTS), result.ResumeCursor)
+	assertTxnDecisionVersionPresence(t, st, first, retiredTS, false)
+	assertTxnDecisionVersionPresence(t, st, deferred, retiredTS, true)
+	assertTxnDecisionVersionPresence(t, st, oversized, retiredTS, true)
+	assertTxnDecisionVersionPresence(t, st, oversized, 1, true)
+
+	page, err = st.PlanTxnDecisionGC(ctx, result.ResumeCursor, retiredTS, true)
+	require.NoError(t, err)
+	require.Equal(t, []InternalRecordTombstone{
+		{Key: deferred, CommitTS: retiredTS},
+		{Key: oversized, CommitTS: retiredTS},
+	}, page.Candidates)
+	result, err = st.ReclaimTxnDecisionGC(ctx, page.Candidates, nil)
+	require.NoError(t, err)
+	require.Empty(t, result.ResumeCursor)
+	require.Equal(t, 1, result.Oversized)
+	assertTxnDecisionVersionPresence(t, st, deferred, retiredTS, false)
+	assertTxnDecisionVersionPresence(t, st, oversized, retiredTS, true)
+	assertTxnDecisionVersionPresence(t, st, oversized, 1, true)
+}
+
+func seedTxnDecisionHistory(t *testing.T, st *pebbleStore, key []byte, retiredTS uint64, olderVersions int) {
+	t.Helper()
+	batch := st.db.NewBatch()
+	defer func() { require.NoError(t, batch.Close()) }()
+	for i := range olderVersions {
+		require.NoError(t, batch.Set(encodeKey(key, uint64(i+1)), encodeValue(nil, false, 0, encStateCleartext), nil))
+	}
+	tombstone := encodeValue([]byte(txnDecisionGCTombstone), true, 0, encStateCleartext)
+	require.NoError(t, batch.Set(encodeKey(key, retiredTS), tombstone, nil))
+	require.NoError(t, batch.Commit(pebble.Sync))
+}
+
+func assertTxnDecisionVersionPresence(t *testing.T, st *pebbleStore, key []byte, ts uint64, want bool) {
+	t.Helper()
+	present, err := st.CommittedVersionAt(t.Context(), key, ts)
+	require.NoError(t, err)
+	require.Equal(t, want, present)
+}
 
 func TestTxnDecisionGCCompactionAndReopen(t *testing.T) {
 	control := txnDecisionGCDiskTrial(t, false)
@@ -106,13 +172,15 @@ func reclaimTxnDecisionDiskTrial(t *testing.T, st *pebbleStore, floor uint64) {
 			return st.StageTxnDecisionGCState(tx, state)
 		}))
 		if len(page.Candidates) != 0 {
-			require.ErrorIs(t, st.ReclaimTxnDecisionGC(ctx, page.Candidates, func() error { return context.Canceled }), context.Canceled)
+			_, err := st.ReclaimTxnDecisionGC(ctx, page.Candidates, func() error { return context.Canceled })
+			require.ErrorIs(t, err, context.Canceled)
 			for _, candidate := range page.Candidates {
 				present, err := st.CommittedVersionAt(ctx, candidate.Key, candidate.CommitTS)
 				require.NoError(t, err)
 				require.True(t, present)
 			}
 		}
-		require.NoError(t, st.ReclaimTxnDecisionGC(ctx, page.Candidates, nil))
+		_, err = st.ReclaimTxnDecisionGC(ctx, page.Candidates, nil)
+		require.NoError(t, err)
 	}
 }

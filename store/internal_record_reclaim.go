@@ -221,24 +221,35 @@ func reclaimableInternalRecordKey(key []byte) bool {
 	return false
 }
 
-func (s *pebbleStore) addRetiredInternalRecordHistoryDeletes(ctx context.Context, batch *pebble.Batch, expected InternalRecordTombstone, kind internalRecordTombstoneKind) (err error) {
+type internalRecordHistoryStatus uint8
+
+const (
+	internalRecordHistoryComplete internalRecordHistoryStatus = iota
+	internalRecordHistoryOversized
+	internalRecordHistoryDeferred
+)
+
+func (s *pebbleStore) addRetiredInternalRecordHistoryDeletes(ctx context.Context, batch *pebble.Batch, expected InternalRecordTombstone, kind internalRecordTombstoneKind) (status internalRecordHistoryStatus, err error) {
 	iter, err := s.db.NewIter(&pebble.IterOptions{
 		LowerBound: encodeKey(expected.Key, math.MaxUint64), UpperBound: keyUpperBound(expected.Key),
 	})
 	if err != nil {
-		return errors.WithStack(err)
+		return internalRecordHistoryComplete, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, errors.WithStack(iter.Close())) }()
 	keyBatch := s.db.NewBatch()
 	defer func() { err = errors.Join(err, errors.WithStack(keyBatch.Close())) }()
 	if err := s.stageRetiredInternalRecordDeletes(ctx, expected, iter, keyBatch, kind); err != nil {
 		if errors.Is(err, errInternalRecordReclaimBudget) {
-			return nil
+			return internalRecordHistoryOversized, nil
 		}
-		return err
+		return internalRecordHistoryComplete, err
 	}
-	if keyBatch.Empty() || batch.Len()+keyBatch.Len() > internalRecordReclaimByteLimit {
-		return nil
+	if keyBatch.Empty() {
+		return internalRecordHistoryComplete, nil
 	}
-	return errors.WithStack(batch.Apply(keyBatch, nil))
+	if !batch.Empty() && batch.Len()+keyBatch.Len() > internalRecordReclaimByteLimit {
+		return internalRecordHistoryDeferred, nil
+	}
+	return internalRecordHistoryComplete, errors.WithStack(batch.Apply(keyBatch, nil))
 }

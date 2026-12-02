@@ -255,13 +255,20 @@ func (s *pebbleStore) stageTxnDecisionGCTombstone(ctx context.Context, batch *pe
 	return errors.WithStack(batch.Set(iter.Key(), tombstone, nil))
 }
 
+type TxnDecisionGCReclaimResult struct {
+	// ResumeCursor is the inclusive physical scan cursor for a deferred key.
+	ResumeCursor []byte
+	// Oversized counts keys whose histories exceed an empty batch's budget.
+	Oversized int
+}
+
 // ReclaimTxnDecisionGC removes whole histories only if the exact retirement
 // tombstone is still latest and its version is below local MVCC retention.
 // verify runs immediately before the physical commit. It must only read
 // nonblocking Raft state, as the store apply lock is held.
-func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []InternalRecordTombstone, verify func() error) (err error) {
+func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []InternalRecordTombstone, verify func() error) (result TxnDecisionGCReclaimResult, err error) {
 	if len(candidates) > MaxTxnDecisionGCKeys || s.raftEntryScopeFrom(ctx) != nil {
-		return errors.New("store: invalid transaction decision reclaim batch")
+		return result, errors.New("store: invalid transaction decision reclaim batch")
 	}
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
@@ -270,24 +277,37 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
-	_, retained := s.compactionWatermarks()
 	batch := s.db.NewBatch()
 	defer func() { err = errors.Join(err, errors.WithStack(batch.Close())) }()
+	result, err = s.stageTxnDecisionGCReclaim(ctx, batch, candidates)
+	if err != nil || batch.Empty() {
+		return result, err
+	}
+	if verify != nil {
+		if err := verify(); err != nil {
+			return result, errors.WithStack(err)
+		}
+	}
+	return result, errors.WithStack(batch.Commit(pebble.Sync))
+}
+
+func (s *pebbleStore) stageTxnDecisionGCReclaim(ctx context.Context, batch *pebble.Batch, candidates []InternalRecordTombstone) (result TxnDecisionGCReclaimResult, err error) {
+	_, retained := s.compactionWatermarks()
 	for _, candidate := range candidates {
 		if !IsTxnDecisionGCCandidate(candidate, retained) {
 			continue
 		}
-		if err := s.addRetiredInternalRecordHistoryDeletes(ctx, batch, candidate, internalRecordTxnDecision); err != nil {
-			return err
+		status, err := s.addRetiredInternalRecordHistoryDeletes(ctx, batch, candidate, internalRecordTxnDecision)
+		if err != nil {
+			return result, err
+		}
+		if status == internalRecordHistoryOversized {
+			result.Oversized++
+		}
+		if status == internalRecordHistoryDeferred {
+			result.ResumeCursor = encodeKey(candidate.Key, candidate.CommitTS)
+			break
 		}
 	}
-	if batch.Empty() {
-		return nil
-	}
-	if verify != nil {
-		if err := verify(); err != nil {
-			return errors.WithStack(err)
-		}
-	}
-	return errors.WithStack(batch.Commit(pebble.Sync))
+	return result, nil
 }

@@ -18,7 +18,7 @@ type txnDecisionGCWorkerStore interface {
 	store.TxnDecisionGCReader
 	store.RetentionController
 	PlanTxnDecisionGC(context.Context, []byte, uint64, bool) (store.TxnDecisionGCPage, error)
-	ReclaimTxnDecisionGC(context.Context, []store.InternalRecordTombstone, func() error) error
+	ReclaimTxnDecisionGC(context.Context, []store.InternalRecordTombstone, func() error) (store.TxnDecisionGCReclaimResult, error)
 }
 
 type txnDecisionGCWorker struct {
@@ -288,11 +288,18 @@ func (w *txnDecisionGCWorker) reclaim(ctx context.Context, id uint64, group *Sha
 		// This is a local deletion of already-certified tombstones. Remote
 		// membership can change concurrently with the Pebble commit, but it
 		// cannot roll back any group's committed retirement boundary.
-		if err := st.ReclaimTxnDecisionGC(ctx, page.Candidates, func() error {
+		result, err := st.ReclaimTxnDecisionGC(ctx, page.Candidates, func() error {
 			_, err := w.checkReplicaRoster(id, witnesses)
 			return err
-		}); err != nil {
+		})
+		if err != nil {
 			return errors.WithStack(err)
+		}
+		if result.Oversized != 0 {
+			slog.WarnContext(ctx, "transaction decision GC retained oversized histories", "group_id", id, "count", result.Oversized)
+		}
+		if len(result.ResumeCursor) != 0 {
+			page.Cursor = result.ResumeCursor
 		}
 	}
 	w.cursors[id] = page.Cursor
