@@ -343,6 +343,7 @@ type Engine struct {
 	nodeID                          uint64
 	localID                         string
 	localAddress                    string
+	redisFenceGCJointConfig         bool // guarded by mu
 	dataDir                         string
 	fsmSnapDir                      string
 	tickInterval                    time.Duration
@@ -725,6 +726,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		nodeID:                  prepared.cfg.NodeID,
 		localID:                 prepared.cfg.LocalID,
 		localAddress:            prepared.cfg.LocalAddress,
+		redisFenceGCJointConfig: redisFenceGCJoint(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
 		dataDir:                 prepared.cfg.DataDir,
 		fsmSnapDir:              filepath.Join(prepared.cfg.DataDir, fsmSnapDirName),
 		tickInterval:            prepared.cfg.TickInterval,
@@ -917,6 +919,7 @@ func (e *Engine) initTransport(cfg OpenConfig) {
 	e.transport.SetFSMPayloadReader(e.readFSMPayloadLocked)
 	e.transport.SetFSMPayloadOpener(e.openFSMPayloadLocked)
 	e.transport.SetHandler(e.handleTransportMessage)
+	e.transport.setRedisFenceGCObserver(e.observeRedisFenceGC)
 	e.startDispatchWorkers()
 }
 
@@ -2255,6 +2258,10 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		req.done <- proposalResult{err: raftengine.ErrStaleAdmissionTerm}
 		return
 	}
+	if index := raftengine.ProposalConfigurationFence(req.ctx); index != 0 && !e.proposalConfigurationMatches(index) {
+		req.done <- proposalResult{err: raftengine.ErrProposalConfigurationChanged}
+		return
+	}
 	// etcd/raft drops proposals while a leadership transfer is in flight
 	// (LeadTransferee != 0) and returns ErrProposalDropped. Map that to
 	// the shared ErrLeadershipTransferInProgress sentinel so callers
@@ -2273,6 +2280,13 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		e.cancelPendingProposal(req.id)
 		req.done <- proposalResult{err: errors.WithStack(err)}
 	}
+}
+
+func (e *Engine) proposalConfigurationMatches(index uint64) bool {
+	e.mu.RLock()
+	joint := e.redisFenceGCJointConfig
+	e.mu.RUnlock()
+	return !joint && e.currentConfigIndex() == index && !e.hasPendingConfChange()
 }
 
 func (e *Engine) handleRead(req readRequest) {
@@ -3535,6 +3549,7 @@ func (e *Engine) refreshVoterCache(confState raftpb.ConfState) {
 	e.mu.Lock()
 	e.voterCount = len(confState.Voters)
 	e.isLearnerNode = learnerSetFromConfState(confState)
+	e.redisFenceGCJointConfig = redisFenceGCJoint(confState)
 	e.mu.Unlock()
 }
 

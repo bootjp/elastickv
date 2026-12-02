@@ -249,7 +249,7 @@ func onlineSplitPermanentError(err error) bool {
 	}
 }
 
-func (s *DistributionServer) readyOnlineSplitTarget(ctx context.Context, job distribution.SplitJob, target SplitMigrationClient, end []byte, version uint64) error {
+func (s *DistributionServer) readyOnlineSplitTarget(ctx context.Context, job distribution.SplitJob, target SplitMigrationClient, end []byte, version, floor uint64) error {
 	if job.OnlineSequence != job.OnlineSealSequence {
 		return errors.WithStack(store.ErrImportBatchGap)
 	}
@@ -275,6 +275,7 @@ func (s *DistributionServer) readyOnlineSplitTarget(ctx context.Context, job dis
 	control.OnlineCaptureVersion = store.OnlineMigrationVersion
 	control.OnlineTargetManifest = bytes.Clone(job.OnlineManifest)
 	control.OnlineReady = true
+	control.RedisFenceReadFloor = floor
 	control.OnlineSequence = job.OnlineSealSequence
 	control.RequireConfigurationIndex, control.ExpectedConfigurationIndex = true, members.ConfigurationIndex
 	if _, err := target.ApplyTargetStagedReadiness(ctx, control); err != nil {

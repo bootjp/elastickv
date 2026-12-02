@@ -643,6 +643,8 @@ func (f *kvFSM) applyReservedOpcode(ctx context.Context, data []byte) (any, bool
 		return nil, false
 	}
 	switch {
+	case isInternalRecordGCOpcode(data[0]):
+		return f.applyInternalRecordGC(ctx, data), true
 	case isSimpleControlOpcode(data[0]):
 		return f.applySimpleControlOpcode(ctx, data), true
 	case isTwoGroupOpcode(data[0]):
@@ -879,6 +881,9 @@ func applyErrorResponse(err error) any {
 // to record every error as a per-request result, so a coalesced write carrying
 // an unproven readiness verdict advanced the applied index instead of halting.
 func haltResponseFor(err error) *haltApplyResponse {
+	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead) {
+		return haltErr(err)
+	}
 	if errors.Is(err, errAppliedRouteCatalog) {
 		return haltErr(err)
 	}
@@ -927,6 +932,9 @@ func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, er
 }
 
 func (f *kvFSM) verifyApplyRequestIngress(ctx context.Context, r *pb.Request) error {
+	if err := f.verifyTxnDecisionAdmission(ctx, r); err != nil {
+		return err
+	}
 	if f.twoGroupPrepareEnabled.Load() {
 		if err := verifyTwoGroupApplyRequestIngress(ctx, r); err != nil {
 			return err
@@ -2583,6 +2591,9 @@ func (f *kvFSM) dedupProbeOnePhase(ctx context.Context, meta TxnMeta, readKeys [
 	}
 	if meta.PrevCommitTS == 0 {
 		return false, nil
+	}
+	if err := f.verifyRedisFenceGCRetry(ctx, meta.PrevCommitTS, muts); err != nil {
+		return false, err
 	}
 	landed, err := f.store.CommittedVersionAt(ctx, meta.PrimaryKey, meta.PrevCommitTS)
 	if err != nil {

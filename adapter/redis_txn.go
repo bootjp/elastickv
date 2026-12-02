@@ -828,7 +828,7 @@ func redisAbsentKeyCreateGuard(userKey []byte, startType redisValueType) ([]*kv.
 	return redisTxnWideCollectionFenceElems(userKey), redisTxnReadFencePointKeys(userKey)
 }
 func redisTxnWideFenceElem(key []byte) *kv.Elem[kv.OP] {
-	return &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: []byte{}}
+	return &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: []byte(store.RedisFenceValue)}
 }
 
 func (t *txnContext) trackReadKey(key []byte) {

@@ -1217,8 +1217,12 @@ func (s *pebbleStore) readVisibleVersion(iter *pebble.Iterator, key []byte, ts u
 
 func (s *pebbleStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
 	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	return s.getAt(ctx, key, ts)
+	value, err := s.getAt(ctx, key, ts)
+	s.dbMu.RUnlock()
+	if retired := s.txnDecisionReadError(ctx, key, ts, err); retired != nil {
+		return nil, retired
+	}
+	return value, nil
 }
 
 func (s *pebbleStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, ts uint64) (bool, error) {
@@ -2154,7 +2158,12 @@ func (s *pebbleStore) latestCommitTS(ctx context.Context, key []byte) (uint64, b
 func (s *pebbleStore) LatestCommitTS(ctx context.Context, key []byte) (uint64, bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	return s.latestCommitTS(ctx, key)
+	ts, exists, err := s.latestCommitTS(ctx, key)
+	if err != nil || !IsRedisFenceKey(key) {
+		return ts, exists, err
+	}
+	progress, err := s.redisFenceGCProgressWith(s.raftEntryReader(ctx))
+	return max(ts, progress.ReadFloor), exists || progress.ReadFloor != 0, err
 }
 
 type conflictCheckKey struct {
@@ -2279,6 +2288,7 @@ func (s *pebbleStore) firstConflictKeyWith(ctx context.Context, r pebble.Reader,
 	var upperBound []byte
 	preferNext := false
 	linearAdvanceLimit := conflictCheckLinearAdvanceLimitFor(len(keys))
+	fenceFloor := s.redisFenceConflictFloorReader(r)
 	for i := 0; i < len(keys); {
 		current, minOriginalIndex, next := nextConflictCheckKeyGroup(keys, i)
 		ts, exists, err := s.latestCommitTSWithIter(ctx, iter, current, &seekKey, &upperBound, preferNext, linearAdvanceLimit)
@@ -2286,6 +2296,10 @@ func (s *pebbleStore) firstConflictKeyWith(ctx context.Context, r pebble.Reader,
 			return nil, false, err
 		}
 		preferNext = iter.Valid()
+		ts, exists, err = fenceFloor(current, ts, exists)
+		if err != nil {
+			return nil, false, err
+		}
 		if exists && ts > startTS && minOriginalIndex < firstConflictIndex {
 			firstConflictIndex = minOriginalIndex
 			firstConflictKey = current

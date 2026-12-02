@@ -6,6 +6,7 @@ service EtcdRaft {
   rpc Send(EtcdRaftMessage) returns (EtcdRaftAck) {}
   rpc SendStream(stream EtcdRaftMessage) returns (EtcdRaftAck) {}
   rpc SendSnapshot(stream EtcdRaftSnapshotChunk) returns (EtcdRaftAck) {}
+  rpc ObserveRedisFenceGC(EtcdRaftRedisFenceGCProbe) returns (EtcdRaftRedisFenceGCProbe) {}
 }
 
 message EtcdRaftMessage {
@@ -19,3 +20,13 @@ message EtcdRaftSnapshotChunk {
 }
 
 message EtcdRaftAck {}
+
+// A read-only capability challenge bound to a live Raft configuration.
+message EtcdRaftRedisFenceGCProbe {
+  uint64 group_id = 1;
+  uint64 member_id = 2;
+  uint64 term = 3;
+  uint64 configuration_index = 4;
+  bytes nonce = 5;
+  uint32 protocol = 6;
+}
