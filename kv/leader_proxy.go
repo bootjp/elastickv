@@ -69,14 +69,20 @@ func (p *LeaderProxy) commitWithLocalStamp(ctx context.Context, reqs []*pb.Reque
 	if !isLeaderEngine(p.engine) {
 		return p.forwardWithRetry(ctx, reqs)
 	}
-	ctx, err := p.precheckLocalCAS(ctx, reqs, conditions.cas)
+	ctx, releaseCAS, err := p.precheckLocalCAS(ctx, reqs, conditions.cas)
 	if err != nil {
 		return nil, err
+	}
+	if releaseCAS != nil {
+		defer releaseCAS()
 	}
 	// Verify leadership with a quorum to avoid accepting writes on a stale leader.
 	// The caller's ctx (via verifyLeaderEngineCtx) bounds the ReadIndex
 	// round-trip, with a five-second fallback for deadline-less callers (#745).
 	if err := verifyLeaderEngineCtx(ctx, p.engine); err != nil {
+		if releaseCAS != nil {
+			releaseCAS()
+		}
 		return p.forwardWithRetry(ctx, reqs)
 	}
 	p.forwardBreaker.reset(leaderProxyIdentityFromEngine(p.engine))

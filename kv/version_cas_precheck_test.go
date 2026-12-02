@@ -108,6 +108,8 @@ func TestAdaptiveVersionCASRejectsBeforeAnyProposal(t *testing.T) {
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.False(t, IsCertifiedCASMismatch(err))
 	require.Equal(t, 1, proposals)
+	require.Empty(t, proxy.tm.versionCASProposals.active, "an unknown result releases admission, not its outcome")
+	require.Empty(t, proxy.tm.versionCASProposals.slots)
 }
 
 func TestCASPrecheckMismatchCertificate(t *testing.T) {

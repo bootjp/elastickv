@@ -21,6 +21,14 @@ The positive agreement proofs assume a common committed prefix and recoverable a
 
 ## Logical Retirement
 
+The adaptive request-level precheck and local per-key proposal lanes do not
+change these indexed FSM transitions. A pre-submission mismatch is a stuttering
+step for the replicated image and has no apply receipt. The models do not
+prove the request-owned ReadIndex/pin, capability or forwarding certificate
+implementation, nor do they infer a client outcome from a lane release. Go
+tests separately cover stale hints, failed fences, locks, route changes,
+same-key contenders, local/forwarded sharing, cancellation and leadership retry.
+
 [`LogicalRetirement.lean`](../../lean/LogicalRetirement.lean) specifies the
 visibility boundary implemented by the replacement protocol. Its retirement ceiling is assumed
 to be authorized, replicated, durable and restored before reads are admitted.

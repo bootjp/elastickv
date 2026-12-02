@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"crypto/sha256"
 
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -23,17 +24,14 @@ func IsCertifiedCASPrecheckMismatch(err error) bool {
 	return isolatedMutationFailure(err) && errors.As(err, &proof)
 }
 
-func (p *LeaderProxy) precheckLocalCAS(ctx context.Context, reqs []*pb.Request, cas bool) (context.Context, error) {
+func (p *LeaderProxy) precheckLocalCAS(ctx context.Context, reqs []*pb.Request, cas bool) (context.Context, func(), error) {
 	if !cas || p.tm.versionCASPrecheck == nil {
-		return ctx, nil
+		return ctx, nil, nil
 	}
 	if !unstampedCASPrecheckEligible(reqs) {
-		return ctx, nil
+		return ctx, nil, nil
 	}
-	if p.tm.versionCASPrecheck(ctx, reqs[0]) {
-		return nil, &casPrecheckMismatch{}
-	}
-	return context.WithValue(ctx, casPrecheckedContextKey{}, true), nil
+	return p.tm.beginAdaptiveCAS(ctx, reqs[0])
 }
 
 func unstampedCASPrecheckEligible(reqs []*pb.Request) bool {
@@ -41,8 +39,22 @@ func unstampedCASPrecheckEligible(reqs []*pb.Request) bool {
 	return err == nil && len(reqs[0].GetWriteFenceBypassKeys()) == 0
 }
 
-func (t *TransactionManager) precheckVersionCAS(ctx context.Context, req *pb.Request) bool {
-	return ctx.Value(casPrecheckedContextKey{}) == nil && t.versionCASPrecheck != nil && t.versionCASPrecheck(ctx, req)
+func (t *TransactionManager) beginAdaptiveCAS(ctx context.Context, req *pb.Request) (context.Context, func(), error) {
+	if ctx.Value(casPrecheckedContextKey{}) != nil || t.versionCASPrecheck == nil {
+		return ctx, nil, nil
+	}
+	check := func() bool { return t.versionCASPrecheck(ctx, req) }
+	var release func()
+	if t.versionCASProposals != nil {
+		var err error
+		release, err = t.versionCASProposals.acquire(ctx, t.closeCh, sha256.Sum256(req.Mutations[1].Key), check)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if check() {
+		return nil, nil, &casPrecheckMismatch{}
+	}
+	return context.WithValue(ctx, casPrecheckedContextKey{}, true), release, nil
 }
 
 // WithAdaptiveVersionCASPrecheck is startup wiring for local and forwarded CAS.
@@ -54,6 +66,7 @@ func (c *ShardedCoordinator) WithAdaptiveVersionCASPrecheck(tracker *ActiveTimes
 	for _, group := range c.groups {
 		manager := group.localGroupTransactionManager(group.Txn)
 		if manager != nil && manager.versionCASAdmission != nil {
+			manager.versionCASProposals = newCASProposalGate(maxCASAdmissionAttempts)
 			manager.versionCASPrecheck = func(ctx context.Context, req *pb.Request) bool {
 				return c.adaptiveVersionCASMismatch(ctx, group, req, tracker)
 			}

@@ -91,6 +91,27 @@ proposal path. Forwarded requests use the same check before proposal admission.
 Unconfirmed attempts retain all ordinary write admission. All successful changes still pass
 the atomic FSM predicate and synchronous durability boundary.
 
+The contention revision also bounds local CAS admission to 4,096 active or
+waiting attempts per data-group manager. One synchronous CAS proposal attempt
+per key holds a local lane. An arriving stale token can still obtain its own
+fenced mismatch without waiting for that proposal. A contender whose hint
+matches waits for the predecessor, then rechecks before its own write-only
+admission and proposal. Lane ownership is claimed before the final hint check,
+closing the check-to-reservation race. Different keys retain concurrency.
+Only fixed-size SHA-256 key digests and active completion channels are retained;
+a digest collision adds contention but never substitutes a key or predicate.
+No read pin is held while waiting. Cancellation, shutdown and the admission
+limit reject before submission without issuing a mismatch certificate.
+
+The local and forwarded paths share these lanes. A leadership-verification
+failure releases the local lane before forwarding, so a retry back to the same
+receiver cannot wait on itself. Release is idempotent and is not a commit or
+noncommit proof: unknown replies remain unknown, and there is no resubmission
+after an ambiguous proposal. The gate is disposable, does not coordinate
+ordinary writers, and never replaces FSM atomicity or replicated admission.
+The measured variant is labeled `adaptive-precheck-key-admission`; earlier
+apply-only and precheck-only failures retain their original revisions/labels.
+
 Index-only rejected entries retain synchronous applied-index persistence, but
 do not hold the metadata publication lock through WAL Sync; they change no
 published user head or commit watermark. Control/data-bearing entries retain

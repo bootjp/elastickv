@@ -15,7 +15,7 @@ Retain the source commit, build flags, binary SHA-256 and overlay `sha256.json`.
 The overlay refuses missing or ambiguous AST anchors and never edits source.
 
 The revised server's `--versionCAS` startup installs adaptive-precheck. Meter
-results explicitly record `cas_mode: adaptive-precheck` and count local hint
+results explicitly record `cas_mode: adaptive-precheck-key-admission` and count local hint
 reads and fenced confirmation reads separately from applied predicates and
 data submissions. In an overlay build only,
 `ELASTICKV_CAS_BENCH_APPLY_ONLY=1` omits that startup check and records
@@ -24,6 +24,12 @@ environment variable has no effect on ordinary production builds. Preserve
 both failed apply-only histories and every revised run. Do not combine variants
 or use a short fixed-rate diagnostic as an adoption result. All gates below
 remain unchanged.
+
+The revised meters also record each window's UTC start and count CAS predicate
+verdicts inside the FSM, independently of whether the client-side proposal
+callback survived its deadline. Local hint outcomes are separate counters.
+Callback success/mismatch totals alone undercount applied outcomes after a
+timeout; neither set of counters resolves an unknown client operation.
 
 Use three disposable Linux voters on different physical hosts and a fourth
 load-generator host. Keep mTLS, synchronous Pebble persistence, the sharded

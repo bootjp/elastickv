@@ -18,6 +18,7 @@ type TransactionManager struct {
 
 	versionCASAdmission VersionCASAdmission
 	versionCASPrecheck  func(context.Context, *pb.Request) bool
+	versionCASProposals *casProposalGate
 	proposalObserver    ProposalObserver
 	timestampAdmission  atomic.Pointer[transactionTimestampAdmission]
 	migrationAdmission  atomic.Pointer[transactionMigrationAdmission]
@@ -385,8 +386,12 @@ func (t *TransactionManager) commitVersionCAS(ctx context.Context, request *pb.R
 	if err != nil {
 		return nil, err
 	}
-	if t.precheckVersionCAS(ctx, req) {
-		return nil, &casPrecheckMismatch{}
+	ctx, releaseCAS, err := t.beginAdaptiveCAS(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if releaseCAS != nil {
+		defer releaseCAS()
 	}
 	ctx, err = t.versionCASAdmission(ctx)
 	if err != nil {
