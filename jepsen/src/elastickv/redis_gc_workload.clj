@@ -9,7 +9,7 @@
             [jepsen.generator :as gen]))
 
 (defn- routed-operation [prefix op]
-  ;; Keep each EXEC on one route. A split at "m" separates the two streams.
+  ;; Give the two append generators independent keys.
   (update op :value (fn [mops]
                       (mapv (fn [[f k v]] [f (str prefix "-" k) v]) mops))))
 

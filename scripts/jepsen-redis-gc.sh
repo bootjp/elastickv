@@ -79,7 +79,7 @@ if [[ "$topology" == multi ]]; then
   catalog=$("$work/elastickv-list-routes" --address "$leader" --tls-ca-file "$work/cert.pem")
   split=("$work/elastickv-split" --address "$leader" --tls-ca-file "$work/cert.pem" --token-file "$work/token")
   submission=$("${split[@]}" --route-id "$(jq -er '.routes[0].route_id' <<< "$catalog")" \
-    --expected-version "$(jq -er .catalog_version <<< "$catalog")" --split-key m --target-group-id 2)
+    --expected-version "$(jq -er .catalog_version <<< "$catalog")" --split-key zz --target-group-id 2)
   job=$(awk '/^job_id:/ {print $2}' <<< "$submission")
   test -n "$job"
   phase=
@@ -91,7 +91,6 @@ if [[ "$topology" == multi ]]; then
     sleep 1
   done
   test "$phase" = SPLIT_JOB_PHASE_DONE
-  raft_addresses='127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203'
 fi
 
 (
