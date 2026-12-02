@@ -161,6 +161,91 @@ func (*EtcdRaftAck) Descriptor() ([]byte, []int) {
 	return file_etcd_raft_proto_rawDescGZIP(), []int{2}
 }
 
+// A read-only capability challenge bound to a live Raft configuration.
+type EtcdRaftRedisFenceGCProbe struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	GroupId            uint64                 `protobuf:"varint,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	MemberId           uint64                 `protobuf:"varint,2,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
+	Term               uint64                 `protobuf:"varint,3,opt,name=term,proto3" json:"term,omitempty"`
+	ConfigurationIndex uint64                 `protobuf:"varint,4,opt,name=configuration_index,json=configurationIndex,proto3" json:"configuration_index,omitempty"`
+	Nonce              []byte                 `protobuf:"bytes,5,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	Protocol           uint32                 `protobuf:"varint,6,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) Reset() {
+	*x = EtcdRaftRedisFenceGCProbe{}
+	mi := &file_etcd_raft_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EtcdRaftRedisFenceGCProbe) ProtoMessage() {}
+
+func (x *EtcdRaftRedisFenceGCProbe) ProtoReflect() protoreflect.Message {
+	mi := &file_etcd_raft_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EtcdRaftRedisFenceGCProbe.ProtoReflect.Descriptor instead.
+func (*EtcdRaftRedisFenceGCProbe) Descriptor() ([]byte, []int) {
+	return file_etcd_raft_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) GetGroupId() uint64 {
+	if x != nil {
+		return x.GroupId
+	}
+	return 0
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) GetMemberId() uint64 {
+	if x != nil {
+		return x.MemberId
+	}
+	return 0
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) GetConfigurationIndex() uint64 {
+	if x != nil {
+		return x.ConfigurationIndex
+	}
+	return 0
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) GetNonce() []byte {
+	if x != nil {
+		return x.Nonce
+	}
+	return nil
+}
+
+func (x *EtcdRaftRedisFenceGCProbe) GetProtocol() uint32 {
+	if x != nil {
+		return x.Protocol
+	}
+	return 0
+}
+
 var File_etcd_raft_proto protoreflect.FileDescriptor
 
 const file_etcd_raft_proto_rawDesc = "" +
@@ -172,12 +257,20 @@ const file_etcd_raft_proto_rawDesc = "" +
 	"\bmetadata\x18\x01 \x01(\fR\bmetadata\x12\x14\n" +
 	"\x05chunk\x18\x02 \x01(\fR\x05chunk\x12\x14\n" +
 	"\x05final\x18\x03 \x01(\bR\x05final\"\r\n" +
-	"\vEtcdRaftAck2\xa0\x01\n" +
+	"\vEtcdRaftAck\"\xca\x01\n" +
+	"\x19EtcdRaftRedisFenceGCProbe\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x1b\n" +
+	"\tmember_id\x18\x02 \x01(\x04R\bmemberId\x12\x12\n" +
+	"\x04term\x18\x03 \x01(\x04R\x04term\x12/\n" +
+	"\x13configuration_index\x18\x04 \x01(\x04R\x12configurationIndex\x12\x14\n" +
+	"\x05nonce\x18\x05 \x01(\fR\x05nonce\x12\x1a\n" +
+	"\bprotocol\x18\x06 \x01(\rR\bprotocol2\xf1\x01\n" +
 	"\bEtcdRaft\x12(\n" +
 	"\x04Send\x12\x10.EtcdRaftMessage\x1a\f.EtcdRaftAck\"\x00\x120\n" +
 	"\n" +
 	"SendStream\x12\x10.EtcdRaftMessage\x1a\f.EtcdRaftAck\"\x00(\x01\x128\n" +
-	"\fSendSnapshot\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01B#Z!github.com/bootjp/elastickv/protob\x06proto3"
+	"\fSendSnapshot\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01\x12O\n" +
+	"\x13ObserveRedisFenceGC\x12\x1a.EtcdRaftRedisFenceGCProbe\x1a\x1a.EtcdRaftRedisFenceGCProbe\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
 
 var (
 	file_etcd_raft_proto_rawDescOnce sync.Once
@@ -191,21 +284,24 @@ func file_etcd_raft_proto_rawDescGZIP() []byte {
 	return file_etcd_raft_proto_rawDescData
 }
 
-var file_etcd_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_etcd_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_etcd_raft_proto_goTypes = []any{
-	(*EtcdRaftMessage)(nil),       // 0: EtcdRaftMessage
-	(*EtcdRaftSnapshotChunk)(nil), // 1: EtcdRaftSnapshotChunk
-	(*EtcdRaftAck)(nil),           // 2: EtcdRaftAck
+	(*EtcdRaftMessage)(nil),           // 0: EtcdRaftMessage
+	(*EtcdRaftSnapshotChunk)(nil),     // 1: EtcdRaftSnapshotChunk
+	(*EtcdRaftAck)(nil),               // 2: EtcdRaftAck
+	(*EtcdRaftRedisFenceGCProbe)(nil), // 3: EtcdRaftRedisFenceGCProbe
 }
 var file_etcd_raft_proto_depIdxs = []int32{
 	0, // 0: EtcdRaft.Send:input_type -> EtcdRaftMessage
 	0, // 1: EtcdRaft.SendStream:input_type -> EtcdRaftMessage
 	1, // 2: EtcdRaft.SendSnapshot:input_type -> EtcdRaftSnapshotChunk
-	2, // 3: EtcdRaft.Send:output_type -> EtcdRaftAck
-	2, // 4: EtcdRaft.SendStream:output_type -> EtcdRaftAck
-	2, // 5: EtcdRaft.SendSnapshot:output_type -> EtcdRaftAck
-	3, // [3:6] is the sub-list for method output_type
-	0, // [0:3] is the sub-list for method input_type
+	3, // 3: EtcdRaft.ObserveRedisFenceGC:input_type -> EtcdRaftRedisFenceGCProbe
+	2, // 4: EtcdRaft.Send:output_type -> EtcdRaftAck
+	2, // 5: EtcdRaft.SendStream:output_type -> EtcdRaftAck
+	2, // 6: EtcdRaft.SendSnapshot:output_type -> EtcdRaftAck
+	3, // 7: EtcdRaft.ObserveRedisFenceGC:output_type -> EtcdRaftRedisFenceGCProbe
+	4, // [4:8] is the sub-list for method output_type
+	0, // [0:4] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -222,7 +318,7 @@ func file_etcd_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_etcd_raft_proto_rawDesc), len(file_etcd_raft_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

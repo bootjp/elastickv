@@ -49,6 +49,12 @@ func (f *kvFSM) applyMigrationImport(ctx context.Context, data []byte) any {
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	if err := f.verifyTxnDecisionGCImport(ctx, opts.Versions); err != nil {
+		if errors.Is(err, errTxnDecisionGCRead) {
+			return haltErr(errors.Mark(err, ErrMigrationImportApply))
+		}
+		return err
+	}
 	return f.applyMigrationImportBatch(ctx, req, opts)
 }
 

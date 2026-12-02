@@ -19,9 +19,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	EtcdRaft_Send_FullMethodName         = "/EtcdRaft/Send"
-	EtcdRaft_SendStream_FullMethodName   = "/EtcdRaft/SendStream"
-	EtcdRaft_SendSnapshot_FullMethodName = "/EtcdRaft/SendSnapshot"
+	EtcdRaft_Send_FullMethodName                = "/EtcdRaft/Send"
+	EtcdRaft_SendStream_FullMethodName          = "/EtcdRaft/SendStream"
+	EtcdRaft_SendSnapshot_FullMethodName        = "/EtcdRaft/SendSnapshot"
+	EtcdRaft_ObserveRedisFenceGC_FullMethodName = "/EtcdRaft/ObserveRedisFenceGC"
 )
 
 // EtcdRaftClient is the client API for EtcdRaft service.
@@ -31,6 +32,7 @@ type EtcdRaftClient interface {
 	Send(ctx context.Context, in *EtcdRaftMessage, opts ...grpc.CallOption) (*EtcdRaftAck, error)
 	SendStream(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[EtcdRaftMessage, EtcdRaftAck], error)
 	SendSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck], error)
+	ObserveRedisFenceGC(ctx context.Context, in *EtcdRaftRedisFenceGCProbe, opts ...grpc.CallOption) (*EtcdRaftRedisFenceGCProbe, error)
 }
 
 type etcdRaftClient struct {
@@ -77,6 +79,16 @@ func (c *etcdRaftClient) SendSnapshot(ctx context.Context, opts ...grpc.CallOpti
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type EtcdRaft_SendSnapshotClient = grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck]
 
+func (c *etcdRaftClient) ObserveRedisFenceGC(ctx context.Context, in *EtcdRaftRedisFenceGCProbe, opts ...grpc.CallOption) (*EtcdRaftRedisFenceGCProbe, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EtcdRaftRedisFenceGCProbe)
+	err := c.cc.Invoke(ctx, EtcdRaft_ObserveRedisFenceGC_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // EtcdRaftServer is the server API for EtcdRaft service.
 // All implementations must embed UnimplementedEtcdRaftServer
 // for forward compatibility.
@@ -84,6 +96,7 @@ type EtcdRaftServer interface {
 	Send(context.Context, *EtcdRaftMessage) (*EtcdRaftAck, error)
 	SendStream(grpc.ClientStreamingServer[EtcdRaftMessage, EtcdRaftAck]) error
 	SendSnapshot(grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]) error
+	ObserveRedisFenceGC(context.Context, *EtcdRaftRedisFenceGCProbe) (*EtcdRaftRedisFenceGCProbe, error)
 	mustEmbedUnimplementedEtcdRaftServer()
 }
 
@@ -102,6 +115,9 @@ func (UnimplementedEtcdRaftServer) SendStream(grpc.ClientStreamingServer[EtcdRaf
 }
 func (UnimplementedEtcdRaftServer) SendSnapshot(grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]) error {
 	return status.Error(codes.Unimplemented, "method SendSnapshot not implemented")
+}
+func (UnimplementedEtcdRaftServer) ObserveRedisFenceGC(context.Context, *EtcdRaftRedisFenceGCProbe) (*EtcdRaftRedisFenceGCProbe, error) {
+	return nil, status.Error(codes.Unimplemented, "method ObserveRedisFenceGC not implemented")
 }
 func (UnimplementedEtcdRaftServer) mustEmbedUnimplementedEtcdRaftServer() {}
 func (UnimplementedEtcdRaftServer) testEmbeddedByValue()                  {}
@@ -156,6 +172,24 @@ func _EtcdRaft_SendSnapshot_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type EtcdRaft_SendSnapshotServer = grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]
 
+func _EtcdRaft_ObserveRedisFenceGC_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EtcdRaftRedisFenceGCProbe)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EtcdRaftServer).ObserveRedisFenceGC(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EtcdRaft_ObserveRedisFenceGC_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EtcdRaftServer).ObserveRedisFenceGC(ctx, req.(*EtcdRaftRedisFenceGCProbe))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EtcdRaft_ServiceDesc is the grpc.ServiceDesc for EtcdRaft service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -166,6 +200,10 @@ var EtcdRaft_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Send",
 			Handler:    _EtcdRaft_Send_Handler,
+		},
+		{
+			MethodName: "ObserveRedisFenceGC",
+			Handler:    _EtcdRaft_ObserveRedisFenceGC_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

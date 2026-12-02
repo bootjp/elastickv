@@ -317,6 +317,7 @@ message TargetStagedReadinessRequest {
   bool online_seal = 21;
   // Durable nonce discovery if the first capture response is lost.
   string online_source_generation = 22;
+  uint64 redis_fence_read_floor = 23;
 }
 
 message TargetStagedReadinessResponse {
@@ -459,7 +460,8 @@ message ProbeMigrationStateRequest {
   bool online_ready = 22;
   // Canonical, immutable source seal required by the current apply members.
   bytes online_sealed_manifest = 23;
-  string retirement_id = 24;
+  uint64 redis_fence_read_floor = 24;
+  string retirement_id = 25;
 }
 
 message ProbeMigrationStateResponse {
@@ -482,15 +484,21 @@ message ProbeMigrationStateResponse {
   uint32 online_capture_version = 13;
   // Resume nonce for this job's capture session before ownership activation.
   string online_source_generation = 14;
+  uint64 redis_fence_read_floor = 15;
   // Durable row-generation activation, not merely local binary support.
-  bool version_adoption_active = 15;
+  bool version_adoption_active = 16;
 }
 
-message IssueMigrationTimestampRequest {}
+message IssueMigrationTimestampRequest {
+  // Return a linearizable floor observation without allocating a timestamp.
+  bool redis_fence_floor_only = 1;
+}
 
 message IssueMigrationTimestampResponse {
   uint64 timestamp = 1;
   uint64 last_commit_ts = 2;
+  // Presence distinguishes a valid zero from a server that ignored floor-only reads.
+  optional uint64 redis_fence_read_floor = 3;
 }
 
 message IssueBoundTimestampRequest {

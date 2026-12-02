@@ -334,9 +334,14 @@ func Run(flags *Flags) error {
 }
 
 func serveStartedRuntime(waitRotateOnStartup encryptionwiring.StartupRotationWaiter, in serversInput, health *runtimehealth.Probe, handoff *shutdownHandoff) error {
+	domain := clusterbootstrap.BootstrapDomainForRuntimes(in.runtimes)
+	if err := startTxnDecisionGC(in.ctx, in.eg, in.cfg, in.shardGroups, domain, in.readTracker); err != nil {
+		return waitErrgroupAfterStartupFailure(in.cancel, in.eg, err)
+	}
 	if err := startServersAfterStartupRotation(waitRotateOnStartup, in); err != nil {
 		return err
 	}
+	startRedisFenceGC(in.ctx, in.eg, in.cfg, in.shardGroups, domain)
 	health.MarkServing()
 	balanceCtx, stopBalance := context.WithCancel(in.ctx)
 	defer stopBalance()

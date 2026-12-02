@@ -41,6 +41,9 @@ func (f *kvFSM) applyTargetStagedReadiness(ctx context.Context, data []byte) any
 	if req.GetOnlineCaptureVersion() != 0 {
 		return f.applyOnlineMigrationReadiness(ctx, req)
 	}
+	if req.GetRedisFenceReadFloor() != 0 && !req.GetSourceReadFence() {
+		return f.applyLegacyRedisFenceReadiness(ctx, req)
+	}
 	return f.applyTargetStagedReadinessRequest(ctx, req)
 }
 
@@ -57,24 +60,34 @@ func (f *kvFSM) applyTargetStagedReadinessRequest(ctx context.Context, req *pb.T
 		}
 		return haltErr(errors.Wrap(errors.Mark(err, ErrTargetReadinessApply), "kv/fsm: inspect source migration control"))
 	}
-	if err := applyTargetStagedReadinessAt(ctx, writer, state, f.pendingApplyIdx); err != nil {
-		// Validation is a pure function of the entry, so every replica rejects
-		// the same malformed request. Halting on it would let one bad internal
-		// RPC stop the group instead of returning InvalidArgument to its caller.
-		if errors.Is(err, store.ErrInvalidReadinessState) || errors.Is(err, store.ErrMigrationRetired) {
-			return errors.Wrap(err, "kv/fsm: target staged readiness")
+	if err := f.applyRedisFenceMigrationFloor(ctx, req); err != nil {
+		if errors.Is(err, ErrRedisFenceMigrationFloor) {
+			return errors.WithStack(err)
 		}
-		// Anything else is a local Pebble write. A replica that returns an
-		// ordinary error here advances past the entry without installing the
-		// source fence, write tracker or target guard that healthy replicas
-		// installed, and then accepts user writes they reject -- divergence the
-		// runner's voter probe cannot repair after the fact.
-		return haltErr(errors.Wrap(errors.Mark(err, ErrTargetReadinessApply), "kv/fsm: persist target staged readiness"))
+		return haltErr(errors.Wrap(errors.Mark(err, ErrTargetReadinessApply), "kv/fsm: persist Redis fence migration floor"))
+	}
+	if err := applyTargetStagedReadinessAt(ctx, writer, state, f.pendingApplyIdx); err != nil {
+		return targetStagedReadinessWriteError(err)
 	}
 	if state.Armed && f.hlc != nil {
 		f.hlc.Observe(max(state.MinWriteTSExclusive, f.store.LastCommitTS()))
 	}
 	return nil
+}
+
+func targetStagedReadinessWriteError(err error) any {
+	// Validation is a pure function of the entry, so every replica rejects
+	// the same malformed request. Halting on it would let one bad internal
+	// RPC stop the group instead of returning InvalidArgument to its caller.
+	if errors.Is(err, store.ErrInvalidReadinessState) || errors.Is(err, store.ErrMigrationRetired) {
+		return errors.Wrap(err, "kv/fsm: target staged readiness")
+	}
+	// Anything else is a local Pebble write. A replica that returns an
+	// ordinary error here advances past the entry without installing the
+	// source fence, write tracker or target guard that healthy replicas
+	// installed, and then accepts user writes they reject -- divergence the
+	// runner's voter probe cannot repair after the fact.
+	return haltErr(errors.Wrap(errors.Mark(err, ErrTargetReadinessApply), "kv/fsm: persist target staged readiness"))
 }
 
 func (f *kvFSM) preserveMigrationTrackerMinimum(ctx context.Context, state store.TargetStagedReadinessState) (store.TargetStagedReadinessState, error) {

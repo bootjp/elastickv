@@ -3689,11 +3689,15 @@ func (s *splitMigrationClientStub) ProbeMigrationState(
 }
 
 func (s *splitMigrationClientStub) IssueMigrationTimestamp(
-	context.Context,
-	*pb.IssueMigrationTimestampRequest,
-	...grpc.CallOption,
+	_ context.Context,
+	req *pb.IssueMigrationTimestampRequest,
+	_ ...grpc.CallOption,
 ) (*pb.IssueMigrationTimestampResponse, error) {
 	s.events = append(s.events, "timestamp")
+	if req.GetRedisFenceFloorOnly() {
+		floor := uint64(0)
+		return &pb.IssueMigrationTimestampResponse{LastCommitTs: s.nextTS, RedisFenceReadFloor: &floor}, nil
+	}
 	if s.nextTS == 0 {
 		s.nextTS = 100
 	}

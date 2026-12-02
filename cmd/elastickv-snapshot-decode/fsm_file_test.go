@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -70,7 +71,7 @@ func TestRun_DecodesOnDiskFSMFile(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out")
 
 	var stderr bytes.Buffer
-	if err := run([]string{"-input", in, "-output", out, "-cluster-id", "ek-disk"}, &stderr); err != nil {
+	if err := run([]string{"-input", in, "-output", out, "-cluster-id", "ek-disk"}, &stderr, io.Discard); err != nil {
 		t.Fatalf("run: %v\nstderr=%s", err, stderr.String())
 	}
 	assertBlobMatches(t, filepath.Join(out, "redis", "db_0", "strings", "greeting.bin"), "hello")

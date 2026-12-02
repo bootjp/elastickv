@@ -42,7 +42,7 @@ func TestRun_DecodesSimpleRedisStringSnapshot(t *testing.T) {
 		"-input", in,
 		"-output", out,
 		"-cluster-id", "ek-test",
-	}, &stderr); err != nil {
+	}, &stderr, io.Discard); err != nil {
 		t.Fatalf("run: %v\nstderr=%s", err, stderr.String())
 	}
 	assertBlobMatches(t, filepath.Join(out, "redis", "db_0", "strings", "greeting.bin"), "hello")
@@ -77,7 +77,7 @@ func TestRun_DecodesLivePebbleSnapshot(t *testing.T) {
 		"-input", in,
 		"-output", out,
 		"-cluster-id", "ek-live",
-	}, &stderr); err != nil {
+	}, &stderr, io.Discard); err != nil {
 		t.Fatalf("run: %v\nstderr=%s", err, stderr.String())
 	}
 	assertBlobMatches(t, filepath.Join(out, "redis", "db_0", "strings", "greeting.bin"), "hello")
@@ -164,7 +164,7 @@ func assertManifest(t *testing.T, path string, want manifestShape) {
 func TestRun_RejectsMissingInput(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	err := run([]string{"-output", filepath.Join(dir, "out")}, io.Discard)
+	err := run([]string{"-output", filepath.Join(dir, "out")}, io.Discard, io.Discard)
 	if err == nil {
 		t.Fatalf("expected error for missing --input")
 	}
@@ -183,7 +183,7 @@ func TestRun_RejectsUnknownAdapter(t *testing.T) {
 		"-input", in,
 		"-output", out,
 		"-adapter", "redis,bogus",
-	}, io.Discard)
+	}, io.Discard, io.Discard)
 	if err == nil {
 		t.Fatalf("expected error for unknown adapter")
 	}
@@ -202,7 +202,7 @@ func TestRun_RejectsZeroAdapters(t *testing.T) {
 		"-input", in,
 		"-output", out,
 		"-adapter", " ,,",
-	}, io.Discard)
+	}, io.Discard, io.Discard)
 	if err == nil {
 		t.Fatalf("expected error for zero-adapter selection")
 	}
@@ -218,7 +218,7 @@ func TestRun_UnparseableFilenameLeavesIndexZero(t *testing.T) {
 	in := filepath.Join(dir, "from-prod.fsm")
 	out := filepath.Join(dir, "out")
 	mustWriteFSM(t, in, emptyFSM(t))
-	if err := run([]string{"-input", in, "-output", out}, io.Discard); err != nil {
+	if err := run([]string{"-input", in, "-output", out}, io.Discard, io.Discard); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	manifestBytes, err := os.ReadFile(filepath.Join(out, "MANIFEST.json"))

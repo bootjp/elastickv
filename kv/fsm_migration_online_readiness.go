@@ -51,7 +51,7 @@ func (f *kvFSM) applyOnlineReadinessControl(ctx context.Context, req *pb.TargetS
 }
 
 func onlineMigrationControlVerdict(err error) bool {
-	return errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrOnlineMigrationIdentity) || errors.Is(err, store.ErrOnlineMigrationInvalid) || errors.Is(err, store.ErrOnlineMigrationTargetNotEmpty) || errors.Is(err, store.ErrOnlineMigrationTargetClosed) || errors.Is(err, ErrTxnLocked) || errors.Is(err, store.ErrInvalidReadinessState) || errors.Is(err, store.ErrMigrationOwnership) || errors.Is(err, store.ErrMigrationRetired)
+	return errors.Is(err, ErrRedisFenceMigrationFloor) || errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrOnlineMigrationIdentity) || errors.Is(err, store.ErrOnlineMigrationInvalid) || errors.Is(err, store.ErrOnlineMigrationTargetNotEmpty) || errors.Is(err, store.ErrOnlineMigrationTargetClosed) || errors.Is(err, ErrTxnLocked) || errors.Is(err, store.ErrInvalidReadinessState) || errors.Is(err, store.ErrMigrationOwnership) || errors.Is(err, store.ErrMigrationRetired)
 }
 
 func (f *kvFSM) applyOnlineSourceReadiness(ctx context.Context, req *pb.TargetStagedReadinessRequest) error {
