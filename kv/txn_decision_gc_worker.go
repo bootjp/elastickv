@@ -126,7 +126,7 @@ func (w *txnDecisionGCWorker) plan(ctx context.Context, id uint64, state store.T
 		return txnDecisionGCCommand{}, err
 	}
 	root := states[0]
-	cmd := txnDecisionGCCommand{Floor: root.Floor, Groups: w.ids}
+	cmd := txnDecisionGCCommand{Floor: root.Floor, Groups: w.ids, RequireMigrationIdle: true}
 	if next := w.nextFloor(id, states); next > root.Floor {
 		cmd.Phase, cmd.Floor = txnDecisionGCClose, next
 		return cmd, nil
@@ -141,17 +141,25 @@ func (w *txnDecisionGCWorker) plan(ctx context.Context, id uint64, state store.T
 	case state.Floor == 0 || state.Floor != root.Floor || state.Done:
 		return txnDecisionGCCommand{}, nil
 	default:
-		return w.planRetirement(cmd, state, states)
+		return w.planRetirement(ctx, cmd, state, states)
 	}
 }
 
-func (w *txnDecisionGCWorker) planRetirement(cmd txnDecisionGCCommand, state store.TxnDecisionGCState, states []store.TxnDecisionGCState) (txnDecisionGCCommand, error) {
+func (w *txnDecisionGCWorker) planRetirement(ctx context.Context, cmd txnDecisionGCCommand, state store.TxnDecisionGCState, states []store.TxnDecisionGCState) (txnDecisionGCCommand, error) {
 	if state.DrainedIndex == 0 {
 		cmd.Phase = txnDecisionGCDrain
 		return cmd, nil
 	}
 	if w.legacyBackupPinned() {
 		return txnDecisionGCCommand{}, errors.WithStack(errTxnDecisionGCPending)
+	}
+	if err := verifyInternalRecordGCSplitJobsIdle(ctx, w.groups[w.ids[0]].Store); err != nil {
+		return txnDecisionGCCommand{}, err
+	}
+	for _, id := range w.ids {
+		if err := verifyInternalRecordGCMigrationGuardsIdle(ctx, w.groups[id].Store); err != nil {
+			return txnDecisionGCCommand{}, err
+		}
 	}
 	isRetired := state.RetiredIndex != 0
 	cmd.Phase = txnDecisionGCRetire

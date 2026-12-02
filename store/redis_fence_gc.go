@@ -101,8 +101,10 @@ type RedisFenceRetirement struct {
 type RedisFenceGCBatch struct {
 	ConfigurationIndex uint64
 	ExpectedSequence   uint64
-	NextCursor         []byte
-	Candidates         []RedisFenceRetirement
+	// Zero selects the original full-range admission rule for existing Raft entries.
+	CatalogGroupID uint64 `json:",omitempty"`
+	NextCursor     []byte
+	Candidates     []RedisFenceRetirement
 }
 
 // StageRedisFenceGC requires a Raft entry scope. The caller owns the proof

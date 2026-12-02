@@ -40,14 +40,15 @@ type txnDecisionGCEvidence struct {
 }
 
 type txnDecisionGCCommand struct {
-	Phase              txnDecisionGCPhase
-	Floor              uint64
-	Groups             []uint64
-	ConfigurationIndex uint64
-	ExpectedCursor     []byte
-	NextCursor         []byte
-	Evidence           []txnDecisionGCEvidence
-	Candidates         []store.InternalRecordTombstone
+	Phase                txnDecisionGCPhase
+	Floor                uint64
+	Groups               []uint64
+	ConfigurationIndex   uint64
+	RequireMigrationIdle bool `json:",omitempty"`
+	ExpectedCursor       []byte
+	NextCursor           []byte
+	Evidence             []txnDecisionGCEvidence
+	Candidates           []store.InternalRecordTombstone
 }
 
 type txnDecisionGCFSMStore interface {
@@ -193,6 +194,11 @@ func (f *kvFSM) closeTxnDecisionGC(ctx context.Context, st txnDecisionGCFSMStore
 		if err := f.verifyTxnDecisionGCKnownGroups(ctx, cmd.Groups); err != nil {
 			return err
 		}
+		if cmd.RequireMigrationIdle {
+			if err := f.verifyInternalRecordGCMigrationIdle(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	next := store.TxnDecisionGCState{Groups: cmd.Groups, Floor: cmd.Floor, Previous: state.RetiredThrough()}
 	return errors.WithStack(st.StageTxnDecisionGCState(ctx, next))
@@ -311,6 +317,11 @@ func (f *kvFSM) retireTxnDecisionGC(ctx context.Context, st txnDecisionGCFSMStor
 	}
 	if !validTxnDecisionGCEvidence(cmd, f.shardGroupID, state.DrainedIndex) || f.txnDecisionGCBackupPinned() {
 		return errors.WithStack(errTxnDecisionGCPending)
+	}
+	if cmd.RequireMigrationIdle {
+		if err := f.verifyInternalRecordGCMigrationIdle(ctx); err != nil {
+			return err
+		}
 	}
 	state.RetiredIndex = f.pendingApplyIdx
 	return errors.WithStack(st.StageTxnDecisionGCState(ctx, state))
