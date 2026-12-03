@@ -78,8 +78,9 @@ production KV FSM classifier, and a gated etcd WAL. The old first Save contained
 
 The catch-up comparison counts entry-bearing Saves after ACK 2. Timeouts in
 the tests detect a stalled fixture. With Go 1.27.4, all 17 selected KV tests
-and 35 selected etcd engine tests passed in both the normal and race runs,
-with zero skips. The two-package lint run reported zero issues. To repeat
+and 36 selected etcd engine tests passed in both the normal and race runs,
+with zero skips, including the suffix-boundary table. Full-repository lint
+reported zero issues. To repeat
 the focused checks with the repository's linter configuration, run
 
 ```sh
@@ -87,7 +88,23 @@ tests='Test(IsAppendBatchPayload|IsProposalTurnPayload|Protected(FreshAppend|App
 go test -count=1 -run "$tests" ./kv ./internal/raftengine/etcd
 go test -race -count=1 -run "$tests" ./kv ./internal/raftengine/etcd
 golangci-lint run ./kv ./internal/raftengine/etcd
+go test ./kv -run '^$' -bench '^BenchmarkIsAppendBatchPayload$' -benchmem -benchtime=200ms -count=5
 ```
+
+The five-run classifier microbenchmark on an Apple M1 Max with Go 1.27.4
+produced the following medians. These measurements were collected on a busy
+development host, not the dedicated three-voter performance cluster. The value
+size is 1 KiB unless the row names the complete 128 KiB frame. The measured
+time is classification cost, not an end-to-end latency or paired p99 ratio.
+
+| Frame | Median ns/op | Range ns/op | B/op | Allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh, 1 KiB value | 1495 | 1489-2311 | 2064 | 28 |
+| Fresh, 128 KiB frame | 15278 | 15176-15442 | 132112 | 28 |
+| Existing CAS, 1 KiB value | 721.4 | 709.5-729.3 | 1632 | 14 |
+| Plain PUT fallback | 1382 | 1372-1394 | 1984 | 25 |
+| Control fallback | 2.911 | 2.908-2.953 | 0 | 0 |
+| Truncated fallback | 1196 | 1192-1666 | 1888 | 14 |
 
 ## Follow-up validation design
 
