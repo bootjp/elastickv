@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
@@ -25,6 +26,8 @@ import (
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -43,7 +46,12 @@ func (l *freshFrameLeader) Propose(_ context.Context, frame []byte) (*raftengine
 	return &raftengine.ProposalResult{CommitIndex: uint64(len(l.frames))}, nil
 }
 
-func freshFrames(t *testing.T) (*distribution.Engine, [][]byte) {
+type freshProposal struct {
+	id      uint64
+	payload []byte
+}
+
+func freshFrames(t *testing.T) (*distribution.Engine, freshProposal, []freshProposal) {
 	t.Helper()
 	routes := distribution.NewEngine()
 	require.NoError(t, routes.ApplySnapshot(distribution.CatalogSnapshot{Version: 1, Routes: []distribution.RouteDescriptor{
@@ -55,23 +63,30 @@ func freshFrames(t *testing.T) (*distribution.Engine, [][]byte) {
 	groups := map[uint64]*kv.ShardGroup{1: {Engine: leader, Txn: proxy, Store: store.NewMVCCStore()}}
 	coord := kv.NewShardedCoordinator(routes, groups, 1, kv.NewHLC(), kv.NewShardStore(routes, groups))
 	t.Cleanup(func() { require.NoError(t, coord.Close()) })
-	key := []byte("key")
-	for i, start := range []uint64{15, 16, 25, 26} {
+	propose := func(id, start, commit uint64, key, value string) freshProposal {
+		t.Helper()
+		next := len(leader.frames)
 		_, err := coord.Dispatch(t.Context(), &kv.OperationGroup[kv.OP]{
-			IsTxn: true, StartTS: start, CommitTS: uint64(20 + 5*i),
-			ReadKeys: [][]byte{key}, ObservedRouteVersion: kv.EncodeObservedRouteVersion(1),
-			Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: fmt.Appendf(nil, "value-%d", i)}},
+			IsTxn: true, StartTS: start, CommitTS: commit,
+			ReadKeys: [][]byte{[]byte(key)}, ObservedRouteVersion: kv.EncodeObservedRouteVersion(1),
+			Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: []byte(key), Value: []byte(value)}},
 		})
 		require.NoError(t, err)
+		require.Len(t, leader.frames, next+1)
+		return freshProposal{id: id, payload: leader.frames[next]}
 	}
-	require.Len(t, leader.frames, 4)
-	return routes, leader.frames
+	prefix := propose(909, 5, 10, "prefix", "prefix-value")
+	var frames []freshProposal
+	for i, start := range []uint64{15, 16, 25, 26} {
+		frames = append(frames, propose(uint64(801-i), start, uint64(20+5*i), "key", fmt.Sprintf("value-%d", i)))
+	}
+	return routes, prefix, frames
 }
 
-func enqueueFreshFrame(t *testing.T, client pb.EtcdRaftClient, index uint64, frame []byte) {
+func enqueueFreshFrame(t *testing.T, client pb.EtcdRaftClient, index uint64, frame freshProposal) {
 	t.Helper()
 	enqueueBatchAppend(t, client, index, func(m *raftpb.Message) {
-		m.Entries[0].Data = encodeProposalEnvelope(index, frame)
+		m.Entries[0].Data = encodeProposalEnvelope(frame.id, frame.payload)
 	})
 }
 
@@ -128,7 +143,7 @@ func TestProtectedFreshAppendDurability(t *testing.T) {
 		{name: "post-write", failure: failure, afterWrite: true, expectedEntries: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			routes, frames := freshFrames(t)
+			routes, _, frames := freshFrames(t)
 			e, _, client := appendBatchFixture(t)
 			e.fsm = kv.NewKvFSMWithHLC(store.NewMVCCStore(), nil, kv.WithRouteHistory(kv.WrapDistributionEngine(routes), 1))
 			gate, reopen := freshSaveGate(t, e)
@@ -139,9 +154,11 @@ func TestProtectedFreshAppendDurability(t *testing.T) {
 			handleFreshAppend(t, e)
 			indexes, release := holdFreshSave(t, e, gate)
 			earlyACKs := len(e.peerDispatchers[2].normal)
+			appliedDuringSave := e.applied
 			err := release()
 			require.Equal(t, []uint64{2, 3, 4, 5}, indexes)
 			require.Zero(t, earlyACKs)
+			require.EqualValues(t, 1, appliedDuringSave)
 			require.ErrorIs(t, err, tc.failure)
 			require.EqualValues(t, 1, gate.saves.Load())
 			admission, ok := e.nativeAdmission.(*recordingAdmission)
@@ -158,21 +175,21 @@ func TestProtectedFreshAppendDurability(t *testing.T) {
 			for i, entry := range entries {
 				index := uint64(i + 2)
 				require.Equal(t, index, entry.GetIndex())
-				require.Equal(t, encodeProposalEnvelope(index, frames[i]), entry.GetData())
+				require.Equal(t, encodeProposalEnvelope(frames[i].id, frames[i].payload), entry.GetData())
 			}
 		})
 	}
 }
 
 func TestProtectedFreshAppendSuffix(t *testing.T) {
-	routes, frames := freshFrames(t)
+	routes, _, frames := freshFrames(t)
 	for _, tc := range []struct {
 		name   string
-		prefix []byte
+		prefix freshProposal
 		next   []uint64
 	}{
 		{"fresh", frames[0], []uint64{3, 4, 5}},
-		{"control", kv.EncodeCommitTSFenceActivation(), []uint64{3}},
+		{"control", freshProposal{id: 910, payload: kv.EncodeCommitTSFenceActivation()}, []uint64{3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, _, client := appendBatchFixture(t)
@@ -196,7 +213,7 @@ func TestProtectedFreshAppendSuffix(t *testing.T) {
 }
 
 func TestProtectedFreshAppendRevoked(t *testing.T) {
-	routes, frames := freshFrames(t)
+	routes, _, frames := freshFrames(t)
 	e, owner, client := appendBatchFixture(t)
 	e.fsm = kv.NewKvFSMWithHLC(store.NewMVCCStore(), nil, kv.WithRouteHistory(kv.WrapDistributionEngine(routes), 1))
 	for i, frame := range frames {
@@ -222,8 +239,7 @@ func TestProtectedFreshAppendRevoked(t *testing.T) {
 	require.NoError(t, ack.Close())
 }
 
-// Pause a real, term-changing Ready at commit 1. The protected RPC lane can
-// receive all four messages while the owner waits for this earlier Save.
+// Observe the term change at the WAL boundary, before durable publication.
 type freshHardStateGate struct {
 	etcdstorage.Storage
 	entered chan *raftpb.HardState
@@ -236,36 +252,37 @@ func (g *freshHardStateGate) Save(state *raftpb.HardState, entries []*raftpb.Ent
 	return g.Storage.Save(state, entries)
 }
 
-func freshHeartbeat(t *testing.T, client pb.EtcdRaftClient, commit uint64) {
+func freshHeartbeat(t *testing.T, client pb.EtcdRaftClient, term, commit uint64) {
 	t.Helper()
 	message := &raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(2), To: proto.Uint64(1),
-		Term: proto.Uint64(2), Commit: proto.Uint64(commit)}
+		Term: proto.Uint64(term), Commit: proto.Uint64(commit)}
 	wire, err := proto.Marshal(message)
 	require.NoError(t, err)
 	_, err = client.Send(t.Context(), &pb.EtcdRaftMessage{Message: wire})
 	require.NoError(t, err)
 }
 
-func queueFreshDuringSave(t *testing.T, e *Engine, client pb.EtcdRaftClient, gate *appendBatchSaveGate, frames [][]byte) {
+func observeFreshRevocations(t *testing.T, e *Engine, owner *peersession.Owner) *int {
 	t.Helper()
-	// Changing term closes the fixture's native guard. Reopen it only when
-	// the normal reconciliation path publishes the durable term-2 prefix.
-	guard, ok := e.nativeAdmission.(*recordingAdmission)
-	require.True(t, ok)
-	e.admissionChanged = func() {} // Use the protected Ready reconciliation path.
-	e.recoveredAdmission = func(state RecoveredState) error {
-		if state.HardState().GetTerm() != 2 || state.AppliedIndex() != 1 || state.ConfigurationIndex() != 1 {
-			return errors.New("unexpected recovered authority")
-		}
-		guard.mu.Lock()
-		defer guard.mu.Unlock()
-		guard.suspended = false
-		return nil
+	require.Equal(t, raftengine.NativeState{Term: 1, Role: raftengine.StateFollower, LeaderID: 2, ConfigurationIndex: 1}, e.nativeState())
+	calls := 0
+	e.admissionChanged = func() {
+		owner.SuspendGroup(e.groupID)
+		calls++
 	}
+	return &calls
+}
+
+func TestProtectedFreshAppendTermChangeRevokesSession(t *testing.T) {
+	e, owner, client := appendBatchFixture(t)
+	calls := observeFreshRevocations(t, e, owner)
+	gate, _ := freshSaveGate(t, e)
 	prior := &freshHardStateGate{Storage: gate.Storage, entered: make(chan *raftpb.HardState, 1), release: make(chan struct{})}
 	e.persist = prior
-	freshHeartbeat(t, client, 1)
-	handleFreshAppend(t, e)
+	freshHeartbeat(t, client, 2, 1)
+	heartbeat := testutil.Recv(t, e.protectedPriorityStepCh, time.Second, "missing term-changing heartbeat")
+	require.NoError(t, heartbeat.receipt.Check(t.Context()))
+	require.True(t, e.handleProtectedStep(heartbeat))
 	done := make(chan error, 1)
 	go func() { done <- e.drainReady() }()
 	release := sync.OnceFunc(func() {
@@ -276,38 +293,72 @@ func queueFreshDuringSave(t *testing.T, e *Engine, client pb.EtcdRaftClient, gat
 	state := testutil.Recv(t, prior.entered, 5*time.Second, "preceding Save did not begin")
 	require.EqualValues(t, 2, state.GetTerm())
 	require.EqualValues(t, 1, state.GetCommit())
+	require.Positive(t, *calls)
+	probe := &pb.EtcdRaftMessage{Message: peerDecoderWire(t, raftpb.MsgHeartbeat, 2, 1)}
+	assertDenied := func() {
+		t.Helper()
+		// SuspendGroup also closes the transport. Check the original inbound
+		// receipt for the admission decision independently of the RPC error.
+		require.Equal(t, codes.PermissionDenied, status.Code(heartbeat.receipt.Check(t.Context())))
+		_, err := client.Send(t.Context(), probe)
+		require.Error(t, err)
+		require.Empty(t, e.protectedPriorityStepCh)
+	}
+	assertDenied()
+	release()
+	assertDenied()
+}
+
+func queueFreshDuringSave(t *testing.T, e *Engine, client pb.EtcdRaftClient, gate *appendBatchSaveGate, prefix freshProposal, frames []freshProposal) {
+	t.Helper()
+	enqueueFreshFrame(t, client, 2, prefix)
+	handleFreshAppend(t, e)
+	indexes, finish := holdFreshSave(t, e, gate)
+	release := sync.OnceFunc(func() { require.NoError(t, finish()) })
+	defer release()
+	require.Equal(t, []uint64{2}, indexes)
 	for i, frame := range frames {
-		index := uint64(2 + i)
-		enqueueBatchAppend(t, client, index, func(m *raftpb.Message) {
-			m.Term, m.Entries[0].Term = proto.Uint64(2), proto.Uint64(2)
-			if index > 2 {
-				m.LogTerm = proto.Uint64(2)
-			}
-			m.Entries[0].Data = encodeProposalEnvelope(index, frame)
-		})
+		enqueueFreshFrame(t, client, uint64(3+i), frame)
 	}
 	require.Len(t, e.protectedStepCh, 4)
 	require.Empty(t, e.peerDispatchers[2].normal)
+	require.EqualValues(t, 1, e.applied)
 	release()
-	e.persist = gate
-	close(gate.release)
+	require.EqualValues(t, 1, gate.saves.Load())
+	checkFreshACKs(t, e, []uint64{2})
+}
+
+func checkFreshACKs(t *testing.T, e *Engine, indexes []uint64) {
+	t.Helper()
+	queue := e.peerDispatchers[2].normal
+	require.Len(t, queue, len(indexes))
+	for _, index := range indexes {
+		ack := <-queue
+		require.Equal(t, raftpb.MsgAppResp, ack.msg.GetType())
+		require.False(t, ack.msg.GetReject())
+		require.Equal(t, index, ack.msg.GetIndex())
+		require.NoError(t, ack.Close())
+	}
 }
 
 func TestProtectedFreshAppendRecoveryAndApply(t *testing.T) {
-	routes, frames := freshFrames(t)
+	routes, prefix, frames := freshFrames(t)
 	for _, tc := range []struct {
 		name  string
 		saves [][]uint64
 	}{
-		{"single step", [][]uint64{{2}, {3}, {4}, {5}}},
-		{"batched", [][]uint64{{2, 3, 4, 5}}},
+		{"single step", [][]uint64{{3}, {4}, {5}, {6}}},
+		{"batched", [][]uint64{{3, 4, 5, 6}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, _, client := appendBatchFixture(t)
+			e, owner, client := appendBatchFixture(t)
+			calls := observeFreshRevocations(t, e, owner)
+			initial := e.nativeState()
 			st := storetest.NewPebble(t)
 			e.fsm = kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(kv.WrapDistributionEngine(routes), 1))
+			require.NoError(t, e.persistStartupAppliedIndex())
 			gate, _ := freshSaveGate(t, e)
-			queueFreshDuringSave(t, e, client, gate, frames)
+			queueFreshDuringSave(t, e, client, gate, prefix, frames)
 			for _, want := range tc.saves {
 				if len(tc.saves) == 1 {
 					handleFreshAppend(t, e)
@@ -316,39 +367,50 @@ func TestProtectedFreshAppendRecoveryAndApply(t *testing.T) {
 				}
 				require.NoError(t, e.drainReady())
 				require.Equal(t, want, testutil.Recv(t, gate.entered, time.Second, "missing entry-bearing Save"))
-				queue := e.peerDispatchers[2].normal
-				require.Len(t, queue, len(want))
-				for _, index := range want {
-					ack := <-queue
-					require.Equal(t, raftpb.MsgAppResp, ack.msg.GetType())
-					require.False(t, ack.msg.GetReject())
-					require.Equal(t, index, ack.msg.GetIndex())
-					require.NoError(t, ack.Close())
-				}
+				checkFreshACKs(t, e, want)
 			}
-			require.EqualValues(t, len(tc.saves), gate.saves.Load())
+			require.EqualValues(t, len(tc.saves), gate.saves.Load()-1)
 			require.Empty(t, e.protectedStepCh)
 			require.EqualValues(t, 1, e.applied)
-			checkFreshApplyResults(t, e, client, st, frames)
+			guard, ok := e.nativeAdmission.(*recordingAdmission)
+			require.True(t, ok)
+			require.Len(t, guard.checks, 5)
+			for _, check := range guard.checks {
+				require.Equal(t, raftengine.NativePeerStep, check.Operation)
+				require.EqualValues(t, 1, check.SessionGeneration)
+			}
+			checkFreshApplyResults(t, e, client, st, prefix, frames)
+			require.Zero(t, *calls)
+			require.Equal(t, initial, e.nativeState())
+			require.False(t, guard.suspended)
 		})
 	}
 }
 
-func checkFreshApplyResults(t *testing.T, e *Engine, client pb.EtcdRaftClient, st store.MVCCStore, frames [][]byte) {
+func checkFreshApplyResults(t *testing.T, e *Engine, client pb.EtcdRaftClient, st store.MVCCStore, prefix freshProposal, frames []freshProposal) {
 	t.Helper()
 	reader, ok := st.(raftengine.AppliedIndexReader)
 	require.True(t, ok)
+	durable, present, err := reader.LastAppliedIndex()
+	require.NoError(t, err)
+	require.True(t, present)
+	require.EqualValues(t, 1, durable)
+	proposals := append([]freshProposal{prefix}, frames...)
+	for _, frame := range proposals {
+		e.pendingProposals[frame.id] = proposalRequest{id: frame.id, payloadDigest: sha256.Sum256(frame.payload), done: make(chan proposalResult, 1)}
+	}
 	for i, tc := range []struct {
 		conflict bool
 		durable  uint64
+		key      string
 		value    string
 	}{
-		{false, 2, "value-0"}, {true, 2, "value-0"}, {false, 4, "value-2"}, {true, 4, "value-2"},
+		{false, 2, "prefix", "prefix-value"},
+		{false, 3, "key", "value-0"}, {true, 3, "key", "value-0"}, {false, 5, "key", "value-2"}, {true, 5, "key", "value-2"},
 	} {
 		index := uint64(i + 2)
-		done := make(chan proposalResult, 1)
-		e.pendingProposals[index] = proposalRequest{id: index, payloadDigest: sha256.Sum256(frames[i]), done: done}
-		freshHeartbeat(t, client, index)
+		done := e.pendingProposals[proposals[i].id].done
+		freshHeartbeat(t, client, 1, index)
 		handleFreshAppend(t, e)
 		require.NoError(t, e.drainReady())
 		result := testutil.Recv(t, done, time.Second, "missing ordered apply result")
@@ -366,8 +428,9 @@ func checkFreshApplyResults(t *testing.T, e *Engine, client pb.EtcdRaftClient, s
 		require.NoError(t, err)
 		require.True(t, present)
 		require.Equal(t, tc.durable, durable)
-		value, err := st.GetAt(t.Context(), []byte("key"), 35)
+		value, err := st.GetAt(t.Context(), []byte(tc.key), 35)
 		require.NoError(t, err)
 		require.Equal(t, tc.value, string(value))
 	}
+	require.Empty(t, e.pendingProposals)
 }

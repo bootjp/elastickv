@@ -65,18 +65,22 @@ protected-owner RED used a real session over an in-process gRPC listener, the
 production KV FSM classifier, and a gated etcd WAL. The old first Save contained
 `[2]` against an expectation of `[2, 3, 4, 5]`.
 
-| Check | Expected observation |
+| Check | Observed result |
 | --- | --- |
 | Four prequeued frames | One entry-bearing Save of indexes 2-5, four native checks and four individually indexed responses. The queue contains zero ACKs while Save is held. |
 | WAL reopen | Exact original proposal envelopes and payloads at all four indexes after success or injected post-write failure. Pre-write failure leaves zero entries. Both failures produce zero ACKs. |
 | Uncommitted suffix | A persisted Fresh1PC at 2 allows the next Save of 3-5. A fence activation at 2 restricts that Save to 3. |
 | Changed authority | Revoking the peer receipt before the second Step leaves only index 2 accepted. Changing the cutover within the plaintext range also stops extension. |
-| Catch-up after a held Save | The initial term-changing fixture disabled the admission-change callback. Its four-versus-one count is not production-equivalent recovery evidence. Replace it with the same-term case below before using this result. |
-| Ordered apply | Separate commit advances to 2, 3, 4 and 5 yield success, write conflict, success and write conflict on the same key. Both schedules return those indexes in order. The visible values are value-0, value-0, value-2 and value-2. Pebble's durable applied indexes are 2, 2, 4 and 4. |
+| Catch-up after a held entry Save | Four frames queued while the WAL held the independent-key Fresh prefix at index 2. After ACK 2, single stepping took four Saves, [3], [4], [5], [6]. Batching took one Save, [3, 4, 5, 6]. Both produced individual ACKs 3 through 6. Term 1, leader 2, configuration index 1 and session generation 1 held throughout the appends. The revocation callback ran zero times. |
+| Term change | The original comparison disabled revocation and manually reopened native admission. Its old peer returned gRPC OK during the term-2 HardState Save, invalidating that comparison. In the separate revocation test, the callback calls `Owner.SuspendGroup`. The original heartbeat receipt returned PermissionDenied while the Save was held and again after release. Both old-client probes failed. |
+| Ordered apply | The prefix committed at index 2. In both schedules, proposal IDs 801, 800, 799 and 798 returned commit indexes 3, 4, 5 and 6. The results were success, write conflict, success and write conflict. The visible values were value-0, value-0, value-2 and value-2. Pebble's durable applied indexes were 3, 3, 5 and 5. |
+| Reordered Fresh fields | A permutation of outer protobuf fields retained mutation order and decoded to an equal request. The classifier accepted the frame and preserved its original bytes. |
 
-The catch-up comparison counts real entry-bearing Saves. Timeouts in the tests
-only detect a stalled fixture. To repeat the focused checks with Go 1.27.4
-and the repository's linter configuration, run
+The catch-up comparison counts entry-bearing Saves after ACK 2. Timeouts in
+the tests detect a stalled fixture. With Go 1.27.4, all 17 selected KV tests
+and 35 selected etcd engine tests passed in both the normal and race runs,
+with zero skips. The two-package lint run reported zero issues. To repeat
+the focused checks with the repository's linter configuration, run
 
 ```sh
 tests='Test(IsAppendBatchPayload|IsProposalTurnPayload|Protected(FreshAppend|AppendBatch|ProposalTurn))'
