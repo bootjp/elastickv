@@ -2,6 +2,7 @@ package kv
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 
@@ -27,6 +28,8 @@ func RawKVScanLimit(requested int64) (int, error) {
 	if err != nil || maxPage <= 0 {
 		maxPage = DefaultRawKVScanLimit
 	}
+	// Leave room for the receiver to look ahead by one row.
+	maxPage = min(maxPage, int64(math.MaxInt-1))
 	if requested > maxPage {
 		return 0, rawKVScanOversize(maxPage)
 	}

@@ -31,21 +31,36 @@ func readRawScanPages(ctx context.Context, client pb.RawKVClient, req *pb.RawSca
 			maxPage = receiverLimit
 			continue
 		}
-		rows := page.GetKv()
-		rowCount := int64(len(rows))
-		if rowCount > req.GetLimit() {
-			return nil, errors.New("peer returned more rows than the scan page limit")
+		count, hasNext, err := appendRawScanPage(out, page, req.Limit)
+		if err != nil {
+			return nil, err
 		}
-		out.Kv = append(out.Kv, rows...)
-		if rowCount < req.GetLimit() {
-			break
-		}
-		remaining -= req.Limit
-		if remaining == 0 || !advanceRawScanPage(req, rows[len(rows)-1].GetKey()) {
+		remaining -= count
+		if remaining == 0 || !hasNext || !advanceRawScanPage(req, out.Kv[len(out.Kv)-1].GetKey()) {
 			break
 		}
 	}
 	return out, nil
+}
+
+func appendRawScanPage(out, page *pb.RawScanAtResponse, limit int64) (int64, bool, error) {
+	rows := page.GetKv()
+	count := int64(len(rows))
+	if count > limit {
+		return 0, false, errors.New("peer returned more rows than the scan page limit")
+	}
+	hasNext := count == limit
+	if page != nil && page.HasNext != nil {
+		hasNext = page.GetHasNext()
+	}
+	if hasNext && count == 0 {
+		return 0, false, errors.New("peer returned an empty scan page with a continuation")
+	}
+	out.Kv = append(out.Kv, rows...)
+	if page != nil {
+		out.HasNext = page.HasNext
+	}
+	return count, hasNext, nil
 }
 
 func advanceRawScanPage(req *pb.RawScanAtRequest, last []byte) bool {

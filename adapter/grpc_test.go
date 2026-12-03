@@ -365,10 +365,35 @@ func TestGRPCServer_RawScanAt_UsesReceiverLimitOnly(t *testing.T) {
 		page, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 2, Ts: 10, KeysOnly: keysOnly})
 		require.NoError(t, err)
 		require.Len(t, page.GetKv(), 2)
+		require.Equal(t, []byte("b"), page.GetKv()[1].GetKey())
+		require.NotNil(t, page.HasNext)
+		require.True(t, page.GetHasNext())
+
+		tail, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{StartKey: []byte("b\x00"), Limit: 2, Ts: 10, KeysOnly: keysOnly})
+		require.NoError(t, err)
+		require.Len(t, tail.GetKv(), 1)
+		require.Equal(t, []byte("c"), tail.GetKv()[0].GetKey())
+		require.NotNil(t, tail.HasNext)
+		require.False(t, tail.GetHasNext())
+
+		for _, reverse := range []bool{false, true} {
+			last, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{EndKey: []byte("c"), Limit: 2, Ts: 10, KeysOnly: keysOnly, Reverse: reverse})
+			require.NoError(t, err)
+			require.Len(t, last.GetKv(), 2)
+			require.NotNil(t, last.HasNext)
+			require.False(t, last.GetHasNext())
+		}
+
 		page, err = s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 3, Ts: 10, KeysOnly: keysOnly})
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
 		require.Empty(t, page.GetKv())
 	}
+	empty, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 0, Ts: 10})
+	require.NoError(t, err)
+	require.Empty(t, empty.GetKv())
+	require.NotNil(t, empty.HasNext)
+	require.False(t, empty.GetHasNext())
+
 	transactional, err := s.Scan(ctx, &pb.ScanRequest{Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, transactional.GetKv(), 3)

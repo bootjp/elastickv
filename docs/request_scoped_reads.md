@@ -47,7 +47,9 @@ retaining completed polling snapshots or their GC pins.
 
 The RawKV server validates the requested row limit before opening a read snapshot for `RawScanAt`. The default is 1,024 rows per request. Set `ELASTICKV_SCAN_PAGE_LIMIT` on the receiving server to override it. An absent, invalid, or nonpositive value uses the default. An oversized request returns `InvalidArgument` with the receiver's limit instead of a partial result.
 
-Replica-to-replica RawKV reads can assemble multiple pages with the same read timestamp and route fence. When a receiver advertises a smaller limit, the caller retries that page with the advertised limit. During a rolling upgrade from peers that can request 1,025 rows without paging, configure the receiving servers to accept 1,025 until those peers are upgraded.
+For a positive limit, the receiver checks up to one additional visible row in the same range and read snapshot. It returns at most the requested number of rows and sets `has_next` when the extra row exists. Resume after the last returned key to include that extra row on the next page. A zero limit returns an empty page with `has_next=false`.
+
+Replica-to-replica RawKV reads can assemble multiple pages with the same read timestamp and route fence. If an older server omits `has_next`, the caller uses the existing page-length check. When a receiver advertises a smaller limit, the caller retries that page with the advertised limit. During a rolling upgrade from peers that can request 1,025 rows without paging, configure the receiving servers to accept 1,025 until those peers are upgraded.
 
 ## Migration boundary and historical reads
 

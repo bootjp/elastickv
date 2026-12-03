@@ -510,23 +510,33 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 		}
 		readTS = stamp
 	}
+	// Keep the extra row inside the receiver. A zero limit still returns
+	// an empty page and therefore has no continuation key.
+	fetchLimit := limit + min(limit, 1)
 	if req.GetKeysOnly() {
-		keys, err := r.rawScanKeysAt(ctx, req, limit, readTS)
+		keys, err := r.rawScanKeysAt(ctx, req, fetchLimit, readTS)
 		if err != nil {
 			r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), nil)
 			return rawScanErrorResponse(err)
 		}
+		keys, hasNext := trimRawScanPage(keys, limit)
 		r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), keys)
-		return &pb.RawScanAtResponse{Kv: rawKeyPairs(keys)}, nil
+		return &pb.RawScanAtResponse{Kv: rawKeyPairs(keys), HasNext: hasNext}, nil
 	}
 
-	res, err := r.rawScanAt(ctx, req, limit, readTS)
+	res, err := r.rawScanAt(ctx, req, fetchLimit, readTS)
 	if err != nil {
 		r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), nil)
 		return rawScanErrorResponse(err)
 	}
+	res, hasNext := trimRawScanPage(res, limit)
 	r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), storeKeysFromKVPairs(res))
-	return &pb.RawScanAtResponse{Kv: rawKvPairs(res)}, nil
+	return &pb.RawScanAtResponse{Kv: rawKvPairs(res), HasNext: hasNext}, nil
+}
+
+func trimRawScanPage[T any](rows []T, limit int) ([]T, *bool) {
+	hasNext := len(rows) > limit
+	return rows[:min(len(rows), limit)], &hasNext
 }
 
 func (r *GRPCServer) rawScanKeysAt(ctx context.Context, req *pb.RawScanAtRequest, limit int, readTS uint64) ([][]byte, error) {

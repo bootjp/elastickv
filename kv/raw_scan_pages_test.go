@@ -67,3 +67,49 @@ func TestReadRawScanPagesPreservesDirectionAndRouteFence(t *testing.T) {
 		}
 	}
 }
+
+func TestReadRawScanPagesUsesOptionalContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hasNext       *bool
+		lastKey       string
+		wantKeys      []string
+		wantPageReads int
+	}{
+		{name: "legacy full page", wantKeys: []string{"a", "b"}, wantPageReads: 2},
+		{name: "explicit full last page", hasNext: new(false), wantKeys: []string{"a", "b"}, wantPageReads: 1},
+		{name: "explicit next page", hasNext: new(true), lastKey: "c", wantKeys: []string{"a", "b", "c"}, wantPageReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			client := pagedRawScanClient{fetch: func(req *pb.RawScanAtRequest) (*pb.RawScanAtResponse, error) {
+				if req.GetLimit() > 2 {
+					return nil, rawKVScanOversize(2)
+				}
+				reads++
+				if reads == 1 {
+					return &pb.RawScanAtResponse{
+						Kv:      []*pb.RawKVPair{{Key: []byte("a")}, {Key: []byte("b")}},
+						HasNext: tc.hasNext,
+					}, nil
+				}
+				require.Equal(t, []byte("b\x00"), req.GetStartKey())
+				if tc.lastKey == "" {
+					return &pb.RawScanAtResponse{}, nil
+				}
+				return &pb.RawScanAtResponse{
+					Kv:      []*pb.RawKVPair{{Key: []byte(tc.lastKey)}},
+					HasNext: new(false),
+				}, nil
+			}}
+			page, err := readRawScanPages(t.Context(), client, &pb.RawScanAtRequest{Limit: 3, Ts: 10})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPageReads, reads)
+			var keys []string
+			for _, kvp := range page.GetKv() {
+				keys = append(keys, string(kvp.GetKey()))
+			}
+			require.Equal(t, tc.wantKeys, keys)
+		})
+	}
+}
