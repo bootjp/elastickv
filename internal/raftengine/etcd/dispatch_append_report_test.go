@@ -2,10 +2,13 @@ package etcd
 
 import (
 	"context"
+	"math"
 	"net"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/peersession"
+	"github.com/bootjp/elastickv/internal/raftadmission"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
 	pb "github.com/bootjp/elastickv/proto"
@@ -17,6 +20,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 )
 
 func proposeDispatchEntry(t *testing.T, leader *Engine) uint64 {
@@ -286,6 +290,18 @@ func TestDispatchAppendReportAfterTermChange(t *testing.T) {
 	require.Equal(t, tracker.StateProbe, leader.rawNode.Status().Progress[follower.nodeID].State)
 }
 
+func TestDispatchAppendReportAfterLaterAck(t *testing.T) {
+	leader, follower, _ := newDispatchRecoveryCluster(t)
+	report := holdAcknowledgedDispatchReport(t, leader, follower)
+	later := proposeDispatchEntry(t, leader)
+	drainDispatchLink(t, leader, follower)
+	require.Greater(t, later, report.appendLast)
+	require.Equal(t, later, leader.rawNode.Status().Progress[follower.nodeID].Match)
+	suffix := proposeDispatchEntry(t, leader)
+	require.Equal(t, report.appendTerm, leader.rawNode.BasicStatus().GetTerm())
+	verifyAcknowledgedDispatchReport(t, leader, follower, report, suffix)
+}
+
 func TestDispatchAppendReportAfterMembershipReplacement(t *testing.T) {
 	leader, old, _ := newDispatchRecoveryCluster(t)
 	report := holdAcknowledgedDispatchReport(t, leader, old)
@@ -319,6 +335,19 @@ func TestDispatchAppendReportUnknownRange(t *testing.T) {
 		{"foreign sender", func(m *raftpb.Message) { m.From = uint64Ptr(3) }},
 		{"commit only", func(m *raftpb.Message) { m.Entries = nil }},
 		{"missing predecessor", func(m *raftpb.Message) { m.Index = nil }},
+		{"missing predecessor term", func(m *raftpb.Message) { m.LogTerm = nil }},
+		{"zero predecessor term", func(m *raftpb.Message) { m.LogTerm = uint64Ptr(0) }},
+		{"missing entry term", func(m *raftpb.Message) { m.Entries[0].Term = nil }},
+		{"zero entry term", func(m *raftpb.Message) { m.Entries[0].Term = uint64Ptr(0) }},
+		{"future entry term", func(m *raftpb.Message) { m.Entries[0].Term = uint64Ptr(m.GetTerm() + 1) }},
+		{"older than predecessor", func(m *raftpb.Message) { m.Entries[0].Term = uint64Ptr(m.GetLogTerm() - 1) }},
+		{"decreasing terms", func(m *raftpb.Message) {
+			m.Entries = append(m.Entries, &raftpb.Entry{Index: uint64Ptr(m.Entries[0].GetIndex() + 1), Term: uint64Ptr(1)})
+		}},
+		{"index overflow", func(m *raftpb.Message) {
+			m.Index, m.Entries[0].Index = uint64Ptr(math.MaxUint64), uint64Ptr(0)
+		}},
+		{"snapshot side payload", func(m *raftpb.Message) { m.Snapshot = &raftpb.Snapshot{} }},
 		{"missing last index", func(m *raftpb.Message) { m.Entries[0].Index = nil }},
 		{"gap", func(m *raftpb.Message) { m.Index = uint64Ptr(0) }},
 		{"nil entry", func(m *raftpb.Message) { m.Entries[0] = nil }},
@@ -335,40 +364,183 @@ func TestDispatchAppendReportUnknownRange(t *testing.T) {
 			require.Equal(t, index, pr.Match)
 			require.Equal(t, tracker.StateReplicate, pr.State)
 			require.Len(t, leader.dispatchReportCh, 1)
-			leader.handleDispatchReport(<-leader.dispatchReportCh)
+			report := <-leader.dispatchReportCh
+			require.Zero(t, report.appendTerm)
+			require.Zero(t, report.appendLast)
+			leader.handleDispatchReport(report)
 			require.Equal(t, tracker.StateProbe, leader.rawNode.Status().Progress[follower.nodeID].State)
 		})
 	}
 }
 
-type dispatchSessionAdmission struct {
-	fixtureNativeAdmission
-	session context.Context
-}
-
-func (a dispatchSessionAdmission) WithNative(ctx context.Context, group uint64, action func(raftengine.NativeScope) error) error {
-	if err := context.Cause(a.session); err != nil {
-		return err
+func TestDispatchAppendReportConstruction(t *testing.T) {
+	e := &Engine{nodeID: 1}
+	msg := raftpb.Message{Type: raftpb.MsgApp.Enum(), From: uint64Ptr(1), To: uint64Ptr(2),
+		Index: uint64Ptr(0), LogTerm: uint64Ptr(0), Term: uint64Ptr(4),
+		Entries: []*raftpb.Entry{
+			{Index: uint64Ptr(1), Term: uint64Ptr(1)},
+			{Index: uint64Ptr(2), Term: uint64Ptr(2)},
+			{Index: uint64Ptr(3), Term: uint64Ptr(2)},
+		}}
+	require.Equal(t, dispatchReport{to: 2, msgType: raftpb.MsgApp, appendTerm: 4, appendLast: 3}, e.failedDispatchReport(msg))
+	for _, to := range []uint64{0, e.nodeID} {
+		msg.To = &to
+		require.Equal(t, dispatchReport{to: to, msgType: raftpb.MsgApp}, e.failedDispatchReport(msg))
 	}
-	return a.fixtureNativeAdmission.WithNative(ctx, group, action)
 }
 
-func TestDispatchAcknowledgedAppendRevokedBeforeCallback(t *testing.T) {
-	leader, follower, _ := newDispatchRecoveryCluster(t)
-	leader.closeCh = make(chan struct{})
-	session, revoke := context.WithCancelCause(t.Context())
-	defer revoke(nil)
-	leader.nativeAdmission = dispatchSessionAdmission{session: session}
-	report := holdAcknowledgedDispatchReport(t, leader, follower)
-	proposeDispatchEntry(t, leader)
-	before := leader.rawNode.Status().Progress[follower.nodeID]
-	fifo := leader.peerDispatchers[follower.nodeID].normal
-	queued := queuedDispatchMessages(fifo)
-	revoke(peersession.ErrDenied)
-	leader.handleDispatchReport(report)
-	require.ErrorIs(t, leader.currentErrorOrClosed(), raftengine.ErrNativeAdmissionDenied)
-	require.ErrorIs(t, leader.currentErrorOrClosed(), peersession.ErrDenied)
-	require.Equal(t, raftengine.StateShutdown, leader.State())
-	require.Equal(t, before, leader.rawNode.Status().Progress[follower.nodeID])
-	require.Equal(t, queued, queuedDispatchMessages(fifo))
+func dispatchReportArbiter(t *testing.T, leader *Engine) *raftadmission.Arbiter {
+	t.Helper()
+	a, err := raftadmission.New(raftadmission.Config{Cluster: raftbootstrap.UUID{1}, DefaultGroup: 1, Groups: []uint64{1},
+		ValidatePayload: func(raftadmission.Kind, uint64, []byte) error { return raftadmission.ErrClosed }})
+	require.NoError(t, err)
+	t.Cleanup(a.Close)
+	leader.groupID, leader.nativeAdmission, leader.nativeConfigurationIndex = 1, a, leader.currentConfigIndex()
+	require.NoError(t, leader.withNative(t.Context(), nil, func() error { return nil }))
+	return a
+}
+
+func TestDispatchAppendReportLocalOwnerDenial(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		covered, unassigned bool
+	}{
+		{"shutdown/covered", true, false}, {"shutdown/outstanding", false, false},
+		{"unassigned group/covered", true, true}, {"unassigned group/outstanding", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leader, follower, _ := newDispatchRecoveryCluster(t)
+			dispatchReportArbiter(t, leader)
+			leader.closeCh = make(chan struct{})
+			report := holdAcknowledgedDispatchReport(t, leader, follower)
+			index := proposeDispatchEntry(t, leader)
+			q := leader.peerDispatchers[follower.nodeID].normal
+			queued := queuedDispatchMessages(q)
+			if !tc.covered {
+				require.Len(t, queued, 1)
+				report = leader.failedDispatchReport(queued[0])
+				require.Equal(t, index, report.appendLast)
+			}
+			require.Equal(t, tc.covered, leader.acknowledgedDispatchAppend(report))
+			before := leader.rawNode.Status().Progress[follower.nodeID]
+			require.Equal(t, tracker.StateReplicate, before.State)
+			leader.dispatchReportCh <- report
+			if tc.unassigned {
+				// WithNative itself refuses an unregistered local group.
+				leader.groupID = 2
+			} else {
+				leader.requestShutdown()
+				running, err := leader.handleEvent(nil)
+				require.NoError(t, err)
+				require.False(t, running)
+				require.Len(t, leader.dispatchReportCh, 1)
+			}
+			// Deliver as though the select had already dequeued the report.
+			leader.handleDispatchReport(<-leader.dispatchReportCh)
+			if tc.unassigned {
+				require.ErrorIs(t, leader.Err(), raftengine.ErrNativeAdmissionDenied)
+				require.ErrorIs(t, leader.Err(), raftadmission.ErrClosed)
+				require.Equal(t, raftengine.StateShutdown, leader.State())
+			}
+			require.Equal(t, before, leader.rawNode.Status().Progress[follower.nodeID])
+			require.Equal(t, queued, queuedDispatchMessages(q))
+		})
+	}
+}
+
+// Capture the follower's actual response at protected ingress while holding
+// the local failed-send report for the same Append on the leader.
+func queuedDispatchAck(t *testing.T, leader, follower *Engine, client pb.EtcdRaftClient) (dispatchReport, protectedStep) {
+	t.Helper()
+	index := proposeDispatchEntry(t, leader)
+	q := leader.peerDispatchers[follower.nodeID].normal
+	require.Len(t, q, 1)
+	appendReq := <-q
+	leader.reportFailedDispatch(appendReq.msg)
+	require.NoError(t, follower.rawNode.Step(&appendReq.msg))
+	require.NoError(t, appendReq.Close())
+	require.NoError(t, follower.drainReady())
+	replies := follower.peerDispatchers[leader.nodeID].normal
+	require.Len(t, replies, 1)
+	reply := <-replies
+	require.Equal(t, raftpb.MsgAppResp, reply.msg.GetType())
+	require.Equal(t, index, reply.msg.GetIndex())
+	wire, err := proto.Marshal(&reply.msg)
+	require.NoError(t, err)
+	require.NoError(t, reply.Close())
+	_, err = client.Send(t.Context(), &pb.EtcdRaftMessage{Message: wire})
+	require.NoError(t, err)
+	in := protectedTestQueue(leader, raftpb.MsgAppResp)
+	require.Len(t, in, 1)
+	require.Len(t, leader.dispatchReportCh, 1)
+	return <-leader.dispatchReportCh, <-in
+}
+
+func TestDispatchAppendReportProtectedAck(t *testing.T) {
+	for _, mode := range []string{"live", "receipt revoked", "generation suspended", "numeric ID reinstalled"} {
+		t.Run(mode, func(t *testing.T) {
+			leader, owner, client := protectedQueueFixture(t)
+			follower := identityElectionEngine(t, 2)
+			leader.raftCutoverIndex, follower.raftCutoverIndex = orInertCutover(nil), orInertCutover(nil)
+			leader.dispatchReportCh = make(chan dispatchReport, 1)
+			require.NoError(t, leader.rawNode.Campaign())
+			drainDispatchLink(t, leader, follower)
+
+			a := dispatchReportArbiter(t, leader)
+			publishRecoveryReadProjection(t, &transportTestNode{engine: leader}, &recoveryReadTestAdmission{Arbiter: a}, 1, false)
+			leader.admissionChanged = func() { owner.SuspendGroup(leader.groupID) }
+			report, ack := queuedDispatchAck(t, leader, follower, client)
+			require.NoError(t, ack.receipt.Check(t.Context()))
+			require.Equal(t, report.appendTerm, ack.message.GetTerm())
+			require.Equal(t, report.appendLast, ack.message.GetIndex())
+			require.ErrorIs(t, leader.handleTransportMessage(t.Context(), ack.message), peersession.ErrDenied)
+			switch mode {
+			case "receipt revoked":
+				owner.SuspendGroup(leader.groupID)
+				require.Equal(t, codes.PermissionDenied, status.Code(ack.receipt.Check(t.Context())))
+			case "generation suspended":
+				a.Suspend(leader.groupID)
+				require.NoError(t, ack.receipt.Check(t.Context()))
+			case "numeric ID reinstalled":
+				// Stress the owner boundary even if the native configuration is
+				// forced through ID reuse, which protected policy forbids.
+				projection, ok := owner.GroupProjection(leader.groupID)
+				require.True(t, ok)
+				// The production protected apply path stops before removing
+				// the member, and invalidates the queued receipt at this point.
+				remove := raftpb.ConfChange{Type: raftpb.ConfChangeRemoveNode.Enum(), NodeId: &follower.nodeID}
+				_, err := leader.transitionConfChange(leader.nativeConfigurationIndex+1, remove)
+				require.ErrorContains(t, err, "protected configuration change requires exact policy context")
+				require.Contains(t, leader.rawNode.Status().Progress, follower.nodeID)
+				require.Equal(t, codes.PermissionDenied, status.Code(ack.receipt.Check(t.Context())))
+				for _, kind := range []raftpb.ConfChangeType{raftpb.ConfChangeRemoveNode, raftpb.ConfChangeAddNode} {
+					_, err := leader.applyNativeConfChange(&raftpb.ConfChange{Type: kind.Enum(), NodeId: &follower.nodeID}, leader.nativeConfigurationIndex+1)
+					require.NoError(t, err)
+				}
+				leader.configIndex.Store(leader.nativeConfigurationIndex)
+				leader.refreshStatus()
+				projection.Generation++
+				projection.Configuration.Index = leader.nativeConfigurationIndex
+				require.NoError(t, owner.UpdateGroup(projection))
+				publishRecoveryReadProjection(t, &transportTestNode{engine: leader}, &recoveryReadTestAdmission{Arbiter: a}, projection.Generation, false)
+				require.Zero(t, leader.rawNode.Status().Progress[follower.nodeID].Match)
+				require.Equal(t, codes.PermissionDenied, status.Code(ack.receipt.Check(t.Context())))
+			}
+			before := leader.rawNode.Status().Progress[follower.nodeID]
+			require.Less(t, before.Match, report.appendLast)
+			require.Equal(t, mode == "live", leader.handleProtectedStep(ack))
+			after := leader.rawNode.Status().Progress[follower.nodeID]
+			if mode == "live" {
+				require.Equal(t, report.appendLast, after.Match)
+				leader.handleDispatchReport(report)
+				require.Equal(t, after, leader.rawNode.Status().Progress[follower.nodeID])
+				return
+			}
+			require.Equal(t, before, after)
+			leader.handleDispatchReport(report)
+			pr := leader.rawNode.Status().Progress[follower.nodeID]
+			require.Equal(t, before.Match, pr.Match)
+			require.Equal(t, tracker.StateProbe, pr.State)
+		})
+	}
 }

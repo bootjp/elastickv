@@ -2202,24 +2202,29 @@ type dispatchReport struct {
 
 func (e *Engine) failedDispatchReport(msg raftpb.Message) dispatchReport {
 	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
-	if report.msgType != raftpb.MsgApp || msg.GetTerm() == 0 || msg.GetFrom() == 0 || msg.GetFrom() != e.nodeID ||
-		report.to == 0 || report.to == e.nodeID || msg.Index == nil || len(msg.Entries) == 0 {
+	if report.msgType != raftpb.MsgApp || msg.GetFrom() == 0 || msg.GetFrom() != e.nodeID ||
+		report.to == 0 || report.to == e.nodeID || msg.Snapshot != nil || msg.Index == nil || msg.LogTerm == nil {
 		return report
 	}
-	if last := contiguousDispatchAppendLast(msg.GetIndex(), msg.Entries); last != 0 {
+	if last := contiguousDispatchAppendLast(&msg); last != 0 {
 		report.appendTerm, report.appendLast = msg.GetTerm(), last
 	}
 	return report
 }
 
-func contiguousDispatchAppendLast(previous uint64, entries []*raftpb.Entry) uint64 {
-	last := previous
-	for _, entry := range entries {
-		index := entry.GetIndex()
-		if index == 0 || index != last+1 {
+func contiguousDispatchAppendLast(msg *raftpb.Message) uint64 {
+	last, term := msg.GetIndex(), msg.GetLogTerm()
+	if len(msg.Entries) == 0 || (last == 0) != (term == 0) {
+		return 0
+	}
+	// A leader can retransmit entries from earlier terms. Log terms may
+	// increase across the range, including at the predecessor boundary.
+	for _, entry := range msg.Entries {
+		index, entryTerm := entry.GetIndex(), entry.GetTerm()
+		if index == 0 || index != last+1 || entryTerm == 0 || entryTerm < term || entryTerm > msg.GetTerm() {
 			return 0
 		}
-		last = index
+		last, term = index, entryTerm
 	}
 	return last
 }
@@ -2263,6 +2268,12 @@ func (e *Engine) handleDispatchReport(report dispatchReport) {
 		return
 	}
 	if err := e.withNative(context.Background(), nil, func() error {
+		// This local feedback reads Match. Protected peer responses pass
+		// receipt admission at Step. Shutdown can win after the owner
+		// selects the report and before it enters this native scope.
+		if e.isClosing() {
+			return nil
+		}
 		if !e.acknowledgedDispatchAppend(report) {
 			e.rawNode.ReportUnreachable(report.to)
 		}
