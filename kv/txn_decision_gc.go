@@ -59,12 +59,15 @@ type txnDecisionGCFSMStore interface {
 }
 
 func isInternalRecordGCOpcode(op byte) bool {
-	return op == raftEncodeRedisFenceGC || op == raftEncodeTxnDecisionGC
+	return op == raftEncodeRedisFenceGC || op == raftEncodeLegacyRedisFenceGC || op == raftEncodeTxnDecisionGC
 }
 
 func (f *kvFSM) applyInternalRecordGC(ctx context.Context, data []byte) any {
-	if data[0] == raftEncodeRedisFenceGC {
-		return f.applyRedisFenceGC(ctx, data[1:])
+	switch data[0] {
+	case raftEncodeRedisFenceGC:
+		return f.applyRedisFenceGC(ctx, data[1:], false)
+	case raftEncodeLegacyRedisFenceGC:
+		return f.applyRedisFenceGC(ctx, data[1:], true)
 	}
 	return f.applyTxnDecisionGC(ctx, data[1:])
 }

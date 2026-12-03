@@ -132,31 +132,32 @@ func proposeRedisFenceGCCommand(ctx context.Context, group *ShardGroup, term uin
 		return errors.Wrap(err, "confirm Redis fence GC support on all Raft replicas")
 	}
 	cmd.ConfigurationIndex = index
-	return submitRedisFenceGCCommand(ctx, group, term, cmd)
+	_, err = submitRedisFenceGCResult(ctx, group, term, cmd)
+	return err
 }
 
-func submitRedisFenceGCCommand(ctx context.Context, group *ShardGroup, term uint64, cmd store.RedisFenceGCBatch) error {
+func submitRedisFenceGCResult(ctx context.Context, group *ShardGroup, term uint64, cmd store.RedisFenceGCBatch) (any, error) {
 	proposer, ok := group.Proposer().(raftengine.TermFencedProposer)
 	if !ok {
-		return errors.WithStack(store.ErrNotSupported)
+		return nil, errors.WithStack(store.ErrNotSupported)
 	}
 	raw, err := marshalRedisFenceGC(cmd)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	res, err := proposer.ProposeIfTerm(raftengine.WithProposalConfigurationFence(ctx, cmd.ConfigurationIndex), term, raw)
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 	if res == nil {
-		return errors.WithStack(ErrTransactionOutcomeUnknown)
+		return nil, errors.WithStack(ErrTransactionOutcomeUnknown)
 	}
 	switch response := res.Response.(type) {
-	case store.RedisFenceGCProgress:
-		return nil
+	case store.RedisFenceGCProgress, store.LegacyRedisFenceReceipt:
+		return response, nil
 	case error:
-		return errors.WithStack(response)
+		return nil, errors.WithStack(response)
 	default:
-		return errors.WithStack(ErrTransactionOutcomeUnknown)
+		return nil, errors.WithStack(ErrTransactionOutcomeUnknown)
 	}
 }

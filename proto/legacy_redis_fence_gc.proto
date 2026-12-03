@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+option go_package = "github.com/bootjp/elastickv/proto";
+
+// Registered only on an explicitly enabled, bearer-authenticated single data group.
+service LegacyRedisFenceGC {
+  rpc Inspect (InspectLegacyRedisFencesRequest) returns (InspectLegacyRedisFencesResponse) {}
+  rpc Apply (ApplyLegacyRedisFencesRequest) returns (LegacyRedisFenceReceipt) {}
+  rpc Progress (LegacyRedisFenceProgressRequest) returns (LegacyRedisFenceReceipt) {}
+}
+
+message LegacyRedisFenceVersion {
+  bytes key = 1;
+  // Exact version from the capture DB for Inspect and from the dry-run plan
+  // for Apply. Zero means missing evidence and is accepted only by Inspect.
+  uint64 commit_ts = 2;
+}
+
+message InspectLegacyRedisFencesRequest {
+  uint64 group_id = 1;
+  uint64 capture_applied_index = 2;
+  uint64 capture_through = 3;
+  repeated LegacyRedisFenceVersion candidates = 4;
+}
+
+enum LegacyRedisFenceDisposition {
+  LEGACY_REDIS_FENCE_DISPOSITION_UNKNOWN = 0;
+  LEGACY_REDIS_FENCE_DISPOSITION_ELIGIBLE = 1;
+  LEGACY_REDIS_FENCE_DISPOSITION_PROTECTED = 2;
+  LEGACY_REDIS_FENCE_DISPOSITION_UPDATED = 3;
+  LEGACY_REDIS_FENCE_DISPOSITION_ABSENT = 4;
+}
+
+message LegacyRedisFenceObservation {
+  LegacyRedisFenceDisposition disposition = 1;
+  uint64 commit_ts = 2;
+}
+
+message InspectLegacyRedisFencesResponse {
+  repeated LegacyRedisFenceObservation observations = 1;
+}
+
+message ApplyLegacyRedisFencesRequest {
+  uint64 group_id = 1;
+  uint64 capture_applied_index = 2;
+  uint64 capture_through = 3;
+  bytes plan_sha256 = 4;
+  reserved 5;
+  uint64 start = 6;
+  uint64 end = 7;
+  repeated LegacyRedisFenceVersion candidates = 8;
+}
+
+message LegacyRedisFenceProgressRequest {
+  uint64 group_id = 1;
+  bytes plan_sha256 = 2;
+}
+
+message LegacyRedisFenceReceipt {
+  reserved 1;
+  uint64 next = 2;
+  bytes request_sha256 = 3;
+  uint64 retired = 4;
+  uint64 skipped = 5;
+}

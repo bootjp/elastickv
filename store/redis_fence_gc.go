@@ -105,6 +105,7 @@ type RedisFenceGCBatch struct {
 	CatalogGroupID uint64 `json:",omitempty"`
 	NextCursor     []byte
 	Candidates     []RedisFenceRetirement
+	Legacy         *LegacyRedisFenceBatch `json:",omitempty"`
 }
 
 // StageRedisFenceGC requires a Raft entry scope. The caller owns the proof
@@ -223,11 +224,15 @@ func (s *pebbleStore) stageRedisFenceTombstone(batch *pebble.Batch, iter *pebble
 	if err != nil || !eligible {
 		return false, err
 	}
+	return s.writeRedisFenceGCTombstone(batch, iter.Key())
+}
+
+func (s *pebbleStore) writeRedisFenceGCTombstone(batch *pebble.Batch, key []byte) (bool, error) {
 	// Replacing the observed internal version with a tombstone retains the
 	// read/write conflict witness at the exact old timestamp. A separate
 	// local compaction may subsequently remove it after the floor is visible.
 	tombstone := encodeValue([]byte(redisFenceGCTombstoneValue), true, 0, encStateCleartext)
-	if err := batch.Set(iter.Key(), tombstone, nil); err != nil {
+	if err := batch.Set(key, tombstone, nil); err != nil {
 		return false, errors.WithStack(err)
 	}
 	return true, nil
@@ -267,8 +272,14 @@ func (s *pebbleStore) PlanRedisFenceGC(ctx context.Context, cursor []byte, physi
 	defer s.dbMu.RUnlock()
 	_, retainedTS := s.compactionWatermarks()
 	progress, err := s.redisFenceGCProgressWith(s.db)
-	if err != nil || progress.Sequence == 0 || retainedTS <= progress.ActivatedAt {
+	if err != nil {
 		return RedisFenceGCPage{}, err
+	}
+	if physical && progress.ReadFloor != 0 {
+		return s.scanRedisFenceGC(ctx, cursor, 0, min(retainedTS, progress.ReadFloor), true)
+	}
+	if physical || progress.Sequence == 0 || retainedTS <= progress.ActivatedAt {
+		return RedisFenceGCPage{}, nil
 	}
 	return s.scanRedisFenceGC(ctx, cursor, progress.ActivatedAt, retainedTS, physical)
 }
