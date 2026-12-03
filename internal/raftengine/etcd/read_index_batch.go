@@ -1,5 +1,7 @@
 package etcd
 
+import "time"
+
 const maxReadIndexBatch = 32
 
 // A batch's first ID identifies the one Raft read context. Each member
@@ -11,10 +13,13 @@ type readIndexBatch struct {
 }
 
 func (e *Engine) handleReadQueue(first readRequest) {
-	// Native admission must authorize the original request at its own
-	// execution boundary. These requests keep their individual ReadIndex.
+	e.handleReadQueueWithTick(first, nil)
+}
+
+func (e *Engine) handleReadQueueWithTick(first readRequest, tick <-chan time.Time) {
+	// Each protected request keeps its own native action and ReadIndex.
 	if e.nativeAdmission != nil {
-		e.handleRead(first)
+		e.handleProtectedReadTurn(first, tick)
 		return
 	}
 
@@ -45,6 +50,50 @@ drain:
 	if id := e.storeReadIndexBatch(queued[:count]); id != 0 {
 		e.rawNode.ReadIndex(encodeReadContext(id))
 	}
+}
+
+// Amortize Ready dispatch, not authority or quorum contexts. Each newly received
+// caller issues a fresh native ReadIndex. Recovery and higher-priority events
+// end the turn before another caller is received.
+func (e *Engine) handleProtectedReadTurn(first readRequest, tick <-chan time.Time) {
+	if first.recovery || e.pendingProtectedBatchEvent != nil {
+		e.handleRead(first)
+		return
+	}
+	e.handleRead(first)
+	for count := 1; count < maxReadIndexBatch && !e.protectedReadPriorityPending(tick); count++ {
+		select {
+		case req := <-e.readCh:
+			if req.recovery {
+				e.pendingProtectedBatchEvent = &protectedBatchEvent{kind: protectedBatchRead, read: req}
+				return
+			}
+			e.handleRead(req)
+		default:
+			return
+		}
+	}
+}
+
+func (e *Engine) protectedReadPriorityPending(tick <-chan time.Time) bool {
+	if e.protectedReadControlPending() || len(e.snapshotResCh) != 0 || len(e.dispatchReportCh) != 0 || len(e.proposeCh) != 0 {
+		return true
+	}
+	select {
+	case req := <-e.adminCh:
+		e.pendingProtectedBatchEvent = &protectedBatchEvent{kind: protectedBatchAdmin, admin: req}
+		return true
+	case <-tick:
+		e.pendingProtectedBatchEvent = &protectedBatchEvent{kind: protectedBatchTick}
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Engine) protectedReadControlPending() bool {
+	return e.isClosing() || e.pendingProtectedBatchEvent != nil || len(e.protectedPriorityStepCh) != 0 ||
+		len(e.priorityStepCh) != 0 || len(e.stepCh) != 0
 }
 
 func (e *Engine) storeReadIndexBatch(requests []readRequest) uint64 {

@@ -39,12 +39,12 @@ func (e *Engine) captureProtectedBatchEvent(tick <-chan time.Time) bool {
 
 // Only the owner calls this after draining the previous Ready. Reuse the normal
 // handlers so cancellation, admission and native invalidation remain unchanged.
-func (e *Engine) handlePendingProtectedBatchEvent() (bool, error) {
+func (e *Engine) handlePendingProtectedBatchEvent(tick <-chan time.Time) (bool, error) {
 	event := e.pendingProtectedBatchEvent
 	e.pendingProtectedBatchEvent = nil
 	switch event.kind {
 	case protectedBatchRead:
-		e.handleReadQueue(event.read)
+		e.handleReadQueueWithTick(event.read, tick)
 	case protectedBatchAdmin:
 		e.handleAdmin(event.admin)
 	case protectedBatchTick:

@@ -86,7 +86,11 @@ func (e *Engine) admitPipelineRead(request readRequest) {
 	}
 	p.readOwnership[request.id] = &pipelineReadOwnership{permit: permit, term: status.GetTerm(),
 		pendingCommit: !e.pipelineCurrentTermCommitted()}
-	e.storePendingRead(request)
+	if !e.storePendingRead(request) {
+		delete(p.readOwnership, request.id)
+		permit.Release()
+		return
+	}
 	e.rawNode.ReadIndex(encodeReadContext(request.id))
 }
 

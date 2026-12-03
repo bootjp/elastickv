@@ -2097,7 +2097,7 @@ func (e *Engine) handleEvent(tick <-chan time.Time) (bool, error) {
 		return true, nil
 	}
 	if e.pendingProtectedBatchEvent != nil {
-		return e.handlePendingProtectedBatchEvent()
+		return e.handlePendingProtectedBatchEvent(tick)
 	}
 	if e.pendingProtectedStep != nil {
 		request := *e.pendingProtectedStep
@@ -2131,7 +2131,7 @@ func (e *Engine) handleBlockingEvent(tick <-chan time.Time) (bool, error) { //no
 	case req := <-e.proposeCh:
 		e.handleProposal(req)
 	case req := <-e.readCh:
-		e.handleReadQueue(req)
+		e.handleReadQueueWithTick(req, tick)
 	case req := <-e.adminCh:
 		e.handleAdmin(req)
 	case msg := <-e.priorityStepCh:
@@ -2325,7 +2325,9 @@ func (e *Engine) handleRead(req readRequest) {
 		req.done <- readResult{err: err}
 		return
 	}
-	e.storePendingRead(req)
+	if !e.storePendingRead(req) {
+		return
+	}
 	request := &raftengine.NativeRequest{Operation: raftengine.NativeReadIndex}
 	if req.recovery {
 		request.Operation = raftengine.NativeRecoveryReadIndex
@@ -4499,10 +4501,15 @@ func (e *Engine) cancelPendingProposal(id uint64) {
 	e.pending.Unlock()
 }
 
-func (e *Engine) storePendingRead(req readRequest) {
+func (e *Engine) storePendingRead(req readRequest) bool {
 	e.pending.Lock()
 	defer e.pending.Unlock()
+	if err := contextErr(req.ctx); err != nil {
+		req.done <- readResult{err: err}
+		return false
+	}
 	e.pendingReads[req.id] = req
+	return true
 }
 
 func (e *Engine) pendingRead(id uint64) (readRequest, bool) {

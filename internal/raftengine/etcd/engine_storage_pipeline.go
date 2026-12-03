@@ -455,11 +455,17 @@ func (e *Engine) handlePipelineReadStates(states []etcdraft.ReadState) {
 			if owned := e.storagePipeline.readOwnership[id]; owned != nil {
 				owned.ready, owned.pendingCommit = true, false
 			}
-			if req, found := e.pendingRead(id); found {
-				req.target, req.waitApplied = state.Index, true
-				e.storePendingRead(req)
-			}
+			e.recordPipelineReadIndex(id, state.Index)
 		}
+	}
+}
+
+func (e *Engine) recordPipelineReadIndex(id, index uint64) {
+	e.pending.Lock()
+	defer e.pending.Unlock()
+	if req, found := e.pendingReads[id]; found {
+		req.target, req.waitApplied = index, true
+		e.pendingReads[id] = req
 	}
 }
 
