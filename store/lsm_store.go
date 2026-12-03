@@ -1537,11 +1537,6 @@ func prevScannableUserKey(iter *pebble.Iterator) ([]byte, bool) {
 	return nil, false
 }
 
-func (s *pebbleStore) collectScanResults(ctx context.Context, iter *pebble.Iterator, start, end []byte, limit int, ts uint64) ([]*KVPair, error) {
-	result, _, err := s.collectScanResultsWithPhysicalLimit(ctx, iter, start, end, limit, 0, ts)
-	return result, err
-}
-
 func (s *pebbleStore) collectScanResultsWithPhysicalLimit(ctx context.Context, iter *pebble.Iterator, start, end []byte, limit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	result := make([]*KVPair, 0, boundedScanResultCapacity(limit))
 	seen := make(map[string]struct{}, boundedScanResultCapacity(limit))
@@ -1594,246 +1589,8 @@ func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen map[strin
 	return kv, s.skipToNextUserKey(iter, userKey), nil
 }
 
-type pebbleIteratorProvider interface {
-	NewIter(*pebble.IterOptions) (*pebble.Iterator, error)
-}
-
-func (s *pebbleStore) collectScanKeys(ctx context.Context, reader pebbleIteratorProvider, iter *pebble.Iterator, start, end []byte, limit int, ts uint64) ([][]byte, error) {
-	result := make([][]byte, 0, boundedScanResultCapacity(limit))
-	seen := make(map[string]struct{}, boundedScanResultCapacity(limit))
-	probedPrefixes := make(map[string]struct{}, boundedScanResultCapacity(limit))
-
-	for iter.SeekGE(encodeKey(start, math.MaxUint64)); iter.Valid() && len(result) < limit; {
-		userKey, version, ok, err := s.nextForwardScanUserKeyContext(ctx, iter, start)
-		if err != nil {
-			return nil, err
-		}
-		var done bool
-		result, done, err = s.appendEndPrefixScanKeys(ctx, reader, result, seen, probedPrefixes, userKey, start, end, limit, ts, ok)
-		if err != nil {
-			return nil, err
-		}
-		if done {
-			break
-		}
-
-		var advance bool
-		result, advance, err = s.collectVisibleScanKey(ctx, reader, iter, result, seen, probedPrefixes, userKey, version, start, end, limit, ts)
-		if err != nil {
-			return nil, err
-		}
-		if !advance {
-			break
-		}
-	}
-
-	return result, nil
-}
-
-func (s *pebbleStore) appendEndPrefixScanKeys(
-	ctx context.Context,
-	reader pebbleIteratorProvider,
-	result [][]byte,
-	seen map[string]struct{},
-	probedPrefixes map[string]struct{},
-	userKey []byte,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-	ok bool,
-) ([][]byte, bool, error) {
-	if !ok {
-		return result, true, nil
-	}
-	if !pastScanEnd(userKey, end) {
-		return result, false, nil
-	}
-	result, err := s.appendVisibleProperPrefixScanKeys(ctx, reader, result, seen, probedPrefixes, userKey, start, end, limit, ts)
-	if err != nil {
-		return nil, true, err
-	}
-	return result, true, nil
-}
-
-func (s *pebbleStore) collectVisibleScanKey(
-	ctx context.Context,
-	reader pebbleIteratorProvider,
-	iter *pebble.Iterator,
-	result [][]byte,
-	seen map[string]struct{},
-	probedPrefixes map[string]struct{},
-	userKey []byte,
-	version uint64,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-) ([][]byte, bool, error) {
-	if _, ok := seen[string(userKey)]; ok {
-		return result, s.skipToNextUserKey(iter, userKey), nil
-	}
-	var visible bool
-	var err error
-	if version <= ts {
-		visible, err = s.foundValueVisible(iter, ts)
-	} else {
-		visible, err = s.visibleExactKeyAt(ctx, reader, userKey, ts)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if visible {
-		result = appendScanKeyResult(result, seen, userKey, limit)
-		result, err = s.appendVisibleProperPrefixScanKeys(ctx, reader, result, seen, probedPrefixes, userKey, start, end, limit, ts)
-		if err != nil {
-			return nil, false, err
-		}
-	}
-
-	return result, s.skipToNextUserKey(iter, userKey), nil
-}
-
-func appendScanKeyResult(result [][]byte, seen map[string]struct{}, key []byte, limit int) [][]byte {
-	if _, ok := seen[string(key)]; ok {
-		return result
-	}
-	keyCopy := make([]byte, len(key))
-	copy(keyCopy, key)
-	seen[string(keyCopy)] = struct{}{}
-	n := len(result)
-	result = append(result, keyCopy)
-	// The retained keys are sorted. A late prefix can precede the previous tail.
-	if n > 0 && bytes.Compare(result[n-1], keyCopy) > 0 {
-		sort.Slice(result, func(i, j int) bool {
-			return bytes.Compare(result[i], result[j]) < 0
-		})
-	}
-	for len(result) > limit {
-		delete(seen, string(result[len(result)-1]))
-		result = result[:len(result)-1]
-	}
-	return result
-}
-
-func (s *pebbleStore) appendVisibleProperPrefixScanKeys(
-	ctx context.Context,
-	reader pebbleIteratorProvider,
-	result [][]byte,
-	seen map[string]struct{},
-	probedPrefixes map[string]struct{},
-	userKey []byte,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-) ([][]byte, error) {
-	for i := 0; i < len(userKey); i++ {
-		prefix := userKey[:i]
-		if _, ok := seen[string(prefix)]; ok {
-			continue
-		}
-		probeKey := string(prefix)
-		if _, ok := probedPrefixes[probeKey]; ok {
-			continue
-		}
-		probedPrefixes[probeKey] = struct{}{}
-		if beforeScanStart(prefix, start) || pastScanEnd(prefix, end) {
-			continue
-		}
-		visible, err := s.visibleExactKeyAt(ctx, reader, prefix, ts)
-		if err != nil {
-			return nil, err
-		}
-		if visible {
-			result = appendScanKeyResult(result, seen, prefix, limit)
-		}
-	}
-	return result, nil
-}
-
-func (s *pebbleStore) visibleExactKeyAt(ctx context.Context, reader pebbleIteratorProvider, key []byte, ts uint64) (bool, error) {
-	upperBound := keyUpperBound(key)
-	// Newer versions sort before this seek key. Starting at the read
-	// timestamp also skips prefix extensions before any eligible version.
-	seek := encodeKey(key, ts)
-	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: seek,
-		UpperBound: upperBound,
-	})
-	if err != nil {
-		return false, errors.WithStack(err)
-	}
-	defer iter.Close()
-
-	for iter.SeekGE(seek); skipPebbleMetadataForward(iter); iter.Next() {
-		if err := ctx.Err(); err != nil {
-			return false, errors.WithStack(err)
-		}
-		visible, stop, err := s.visibleExactIteratorEntry(iter, key, ts, upperBound != nil)
-		if err != nil {
-			return false, err
-		}
-		if stop {
-			return visible, nil
-		}
-	}
-	return false, nil
-}
-
-func (s *pebbleStore) visibleExactIteratorEntry(iter *pebble.Iterator, key []byte, ts uint64, stopOnPrefixExit bool) (bool, bool, error) {
-	if isPebbleMetaKey(iter.Key()) {
-		return false, false, nil
-	}
-	userKey, version := decodeKeyView(iter.Key())
-	if userKey == nil {
-		return false, false, nil
-	}
-	if !bytes.Equal(userKey, key) {
-		if stopOnPrefixExit && len(key) > 0 && bytes.Compare(userKey, key) > 0 && !bytes.HasPrefix(userKey, key) {
-			return false, true, nil
-		}
-		return false, false, nil
-	}
-	if version > ts {
-		return false, false, nil
-	}
-	visible, err := s.foundValueVisible(iter, ts)
-	if err != nil {
-		return false, true, err
-	}
-	return visible, true, nil
-}
-
 func (s *pebbleStore) ScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
-	if limit <= 0 {
-		return []*KVPair{}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	// Acquire dbMu.RLock before reading effectiveMinRetainedTS (which takes
-	// mtx.RLock) to preserve the global lock ordering: dbMu before mtx.
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
-		return nil, ErrReadTSCompacted
-	}
-
-	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(start, math.MaxUint64),
-	})
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	defer iter.Close()
-
-	return s.collectScanResults(ctx, iter, start, end, limit, ts)
+	return s.scanOrderedPage(ctx, start, end, limit, ts, false, false)
 }
 
 func (s *pebbleStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
@@ -1865,54 +1622,15 @@ func (s *pebbleStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end
 }
 
 func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
-	if limit <= 0 {
-		return [][]byte{}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	// Acquire dbMu.RLock before reading effectiveMinRetainedTS (which takes
-	// mtx.RLock) to preserve the global lock ordering: dbMu before mtx.
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-
-	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
-		return nil, ErrReadTSCompacted
-	}
-
-	var reader pebble.Reader
-	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
-		reader = scope.batch
-	} else {
-		snap := s.db.NewSnapshot()
-		defer snap.Close()
-		reader = snap
-	}
-
-	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(start, math.MaxUint64),
-	})
+	rows, err := s.scanOrderedPage(ctx, start, end, limit, ts, false, true)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
-	defer iter.Close()
-
-	return s.collectScanKeys(ctx, reader, iter, start, end, limit, ts)
-}
-
-func (s *pebbleStore) collectReverseScanResults(
-	iter *pebble.Iterator,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-) ([]*KVPair, error) {
-	result, _, err := s.collectReverseScanResultsWithPhysicalLimit(iter, start, end, limit, 0, ts)
-	return result, err
+	keys := make([][]byte, len(rows))
+	for i, row := range rows {
+		keys[i] = row.Key
+	}
+	return keys, nil
 }
 
 func (s *pebbleStore) collectReverseScanResultsWithPhysicalLimit(
@@ -1984,32 +1702,7 @@ func (s *pebbleStore) nextReverseScanKV(
 }
 
 func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
-	if limit <= 0 {
-		return []*KVPair{}, nil
-	}
-
-	// Acquire dbMu.RLock before reading effectiveMinRetainedTS (which takes
-	// mtx.RLock) to preserve the global lock ordering: dbMu before mtx.
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-
-	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
-		return nil, ErrReadTSCompacted
-	}
-
-	opts := &pebble.IterOptions{
-		LowerBound: encodeKey(start, math.MaxUint64),
-	}
-	if end != nil {
-		opts.UpperBound = encodeKey(end, math.MaxUint64)
-	}
-	iter, err := s.raftEntryReader(ctx).NewIter(opts)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	defer iter.Close()
-
-	return s.collectReverseScanResults(iter, start, end, limit, ts)
+	return s.scanOrderedPage(ctx, start, end, limit, ts, true, false)
 }
 
 func (s *pebbleStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
