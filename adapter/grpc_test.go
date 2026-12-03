@@ -346,10 +346,32 @@ func TestGRPCServer_RawScanAt_RejectsOversizedLimit(t *testing.T) {
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
 	_, err := s.RawScanAt(context.Background(), &pb.RawScanAtRequest{
-		Limit: store.DefaultScanPageLimit + 1,
+		Limit: kvstore.DefaultRawKVScanLimit + 1,
 	})
 
-	assert.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestGRPCServer_RawScanAt_UsesReceiverLimitOnly(t *testing.T) {
+	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "2")
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	for _, key := range []byte{'a', 'b', 'c'} {
+		require.NoError(t, st.PutAt(ctx, []byte{key}, []byte("value"), 10, 0))
+	}
+	s := NewGRPCServer(st, newLocalAdapterCoordinator(st))
+	for _, keysOnly := range []bool{false, true} {
+		page, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 2, Ts: 10, KeysOnly: keysOnly})
+		require.NoError(t, err)
+		require.Len(t, page.GetKv(), 2)
+		page, err = s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 3, Ts: 10, KeysOnly: keysOnly})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Empty(t, page.GetKv())
+	}
+	transactional, err := s.Scan(ctx, &pb.ScanRequest{Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, transactional.GetKv(), 3)
 }
 
 type recordingRawGroupStore struct {
@@ -1189,7 +1211,7 @@ func TestGRPCServer_Scan_RejectsOversizedLimit(t *testing.T) {
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
 	_, err := s.Scan(context.Background(), &pb.ScanRequest{
-		Limit: store.DefaultScanPageLimit + 1,
+		Limit: maxGRPCScanLimit + 1,
 	})
 
 	assert.Error(t, err)
@@ -1568,7 +1590,7 @@ func TestGRPCServer_RawLatestCommitTS_BatchVersionVisibleProbe(t *testing.T) {
 func TestGRPCServer_RawLatestCommitTS_RejectsOversizedBatchBeforeProbe(t *testing.T) {
 	t.Parallel()
 
-	keys := make([][]byte, maxGRPCLatestCommitTSKeyBatch+1)
+	keys := make([][]byte, maxGRPCScanLimit+1)
 	for i := range keys {
 		keys[i] = []byte("k")
 	}

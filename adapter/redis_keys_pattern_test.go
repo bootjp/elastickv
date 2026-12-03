@@ -140,7 +140,7 @@ func TestRedisKeysPagesWithoutReadingInternalValues(t *testing.T) {
 		require.Zero(t, tracked.valueScans)
 		require.Greater(t, len(tracked.keyLimits), 1)
 		for i, limit := range tracked.keyLimits {
-			require.LessOrEqual(t, limit, store.DefaultScanPageLimit)
+			require.LessOrEqual(t, limit, redisKeysScanPageSize)
 			require.Equal(t, tracked.keyReadTS[0], tracked.keyReadTS[i])
 		}
 	}
@@ -161,11 +161,11 @@ func TestLocalKeysPatternContinuesAcrossPhysicalPrefixesAndShards(t *testing.T) 
 	}))
 	// The fences make the second page start inside an internal namespace.
 	// The Redis record on the other shard is physically below that shard's lower route bound.
-	for i := range store.DefaultScanPageLimit {
+	for i := range redisKeysScanPageSize {
 		key := redisTxnWideSetFenceKey(fmt.Appendf(nil, "a-%05d", i))
 		require.NoError(t, first.PutAt(ctx, key, nil, uint64(i+1), 0))
 	}
-	readTS := uint64(store.DefaultScanPageLimit + 1)
+	readTS := uint64(redisKeysScanPageSize + 1)
 	require.NoError(t, first.PutAt(ctx, []byte("a-visible"), []byte("v"), readTS, 0))
 	// Use a stream meta record, whose physical prefix sorts after the fence prefix.
 	// It is still before the second shard's logical lower bound.

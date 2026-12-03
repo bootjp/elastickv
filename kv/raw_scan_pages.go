@@ -5,7 +5,6 @@ import (
 	"context"
 
 	pb "github.com/bootjp/elastickv/proto"
-	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
@@ -13,9 +12,9 @@ import (
 // internal caller consumes enough pages to satisfy its own collection limit.
 // The request is owned by this helper and is not reused by its caller.
 func readRawScanPages(ctx context.Context, client pb.RawKVClient, req *pb.RawScanAtRequest) (*pb.RawScanAtResponse, error) {
-	maxPage := int64(store.ScanPageLimit())
+	maxPage := int64(DefaultRawKVScanLimit)
 	remaining := req.GetLimit()
-	if remaining <= maxPage {
+	if remaining <= 0 {
 		page, err := client.RawScanAt(ctx, req)
 		return page, errors.WithStack(err)
 	}
@@ -25,7 +24,12 @@ func readRawScanPages(ctx context.Context, client pb.RawKVClient, req *pb.RawSca
 		req.Limit = min(remaining, maxPage)
 		page, err := client.RawScanAt(ctx, req)
 		if err != nil {
-			return nil, errors.WithStack(err)
+			receiverLimit, ok := rawKVScanLimitFromError(err)
+			if !ok || receiverLimit >= req.Limit {
+				return nil, errors.WithStack(err)
+			}
+			maxPage = receiverLimit
+			continue
 		}
 		rows := page.GetKv()
 		rowCount := int64(len(rows))

@@ -209,7 +209,7 @@ func (d *DynamoDBServer) scanLegacyMigrationPage(
 	upper []byte,
 	readTS uint64,
 ) ([]*store.KVPair, error) {
-	kvs, err := requestScanAt(ctx, d.store, cursor, upper, store.ScanPageLimit(), readTS)
+	kvs, err := requestScanAt(ctx, d.store, cursor, upper, dynamoScanPageLimit, readTS)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -239,7 +239,7 @@ func (d *DynamoDBServer) migrateLegacySourcePage(
 			return nil, false, err
 		}
 	}
-	if len(kvs) < store.ScanPageLimit() {
+	if len(kvs) < dynamoScanPageLimit {
 		return nil, true, nil
 	}
 	cursor := nextScanCursor(kvs[len(kvs)-1].Key)

@@ -319,7 +319,7 @@ func (r *GRPCServer) RawLatestCommitTS(ctx context.Context, req *pb.RawLatestCom
 	}
 	readRouteVersion := r.readRouteVersion(req.GetReadRouteVersion())
 	if len(req.GetKeyBatch()) > 0 {
-		keys, err := pb.DecodeRawLatestCommitTSKeyBatch(req.GetKeyBatch(), maxGRPCLatestCommitTSKeyBatch)
+		keys, err := pb.DecodeRawLatestCommitTSKeyBatch(req.GetKeyBatch(), maxGRPCScanLimit)
 		if err != nil {
 			return nil, errors.WithStack(status.Error(codes.InvalidArgument, err.Error()))
 		}
@@ -492,10 +492,9 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 	if err := r.requireReadReady(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	limit64 := req.GetLimit()
-	limit, err := rawScanLimit(limit64)
+	limit, err := kv.RawKVScanLimit(req.GetLimit())
 	if err != nil {
-		return &pb.RawScanAtResponse{Kv: nil}, err
+		return &pb.RawScanAtResponse{Kv: nil}, errors.WithStack(err)
 	}
 
 	readTS := req.GetTs()
@@ -706,25 +705,14 @@ func (r *GRPCServer) rawScanAtExplicitGroup(
 	return res, errors.WithStack(err)
 }
 
-func rawScanLimit(limit64 int64) (int, error) {
-	if limit64 < 0 {
-		return 0, errors.WithStack(kv.ErrInvalidRequest)
-	}
-	maxInt64 := int64(^uint(0) >> 1)
-	if limit64 > maxInt64 {
-		return 0, errors.WithStack(internal.ErrIntOverflow)
-	}
-	return grpcScanLimit(int(limit64))
-}
-
-// The point-probe batch limit is independent of the scan page size.
-const maxGRPCLatestCommitTSKeyBatch = store.MaxDeltaScanLimit + 1
+// Keep the transactional scan and point-probe batch limits independent of RawKV.
+const maxGRPCScanLimit = store.MaxDeltaScanLimit + 1
 
 func grpcScanLimit(limit int) (int, error) {
 	if limit < 0 {
 		return 0, errors.WithStack(kv.ErrInvalidRequest)
 	}
-	if limit > store.ScanPageLimit() {
+	if limit > maxGRPCScanLimit {
 		return 0, errors.WithStack(kv.ErrInvalidRequest)
 	}
 	return limit, nil

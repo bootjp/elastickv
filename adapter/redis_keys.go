@@ -10,7 +10,10 @@ import (
 	"github.com/tidwall/redcon"
 )
 
-const keysCommandArgs = 2
+const (
+	keysCommandArgs       = 2
+	redisKeysScanPageSize = 1024
+)
 
 func (r *RedisServer) keys(conn redcon.Conn, cmd redcon.Command) {
 	if !r.requireRequestContext(conn) {
@@ -262,9 +265,8 @@ func matchesAsteriskPattern(pattern, key []byte) bool {
 // Only logical keys that can appear in the reply are kept between pages.
 func collectUserKeysInRange(ctx context.Context, request *kv.ReadRequest, snapshot kv.ReadSnapshot, start, end, pattern []byte, keyset map[string][]byte) error {
 	cursor := start
-	limit := store.ScanPageLimit()
 	for end == nil || bytes.Compare(cursor, end) < 0 {
-		keys, err := request.ScanKeysPage(ctx, snapshot, start, cursor, end, limit)
+		keys, err := request.ScanKeysPage(ctx, snapshot, start, cursor, end, redisKeysScanPageSize)
 		if err != nil {
 			return errors.WithStack(err)
 		}
