@@ -18,7 +18,7 @@ jobs:
   shard:
     name: test shard (${{ matrix.shard }})
     env:
-      RAFT_NATIVE_MEMORY_TESTS: '^(TestMigrationQuorumCommitFollowsForcedLeadershipTransfer|TestMigrationQuorumPartitionAcceptance|TestEnginePipelineNativeEncryptedLargeQuorumSnapshotRestart)$'
+      RAFT_NATIVE_MEMORY_TESTS: '^(TestMigrationQuorumCommitFollowsForcedLeadershipTransfer|TestMigrationQuorumPartitionAcceptance|TestEnginePipelineNativeEncryptedLargeQuorumSnapshotRestart|TestSyncInflightMessageTargets)$'
     strategy:
       fail-fast: false
       matrix:
@@ -72,7 +72,7 @@ jobs:
         run: go test -race -timeout=30m ./adapter -run "$RAFT_NATIVE_MEMORY_TESTS"
       - name: Run encrypted native large-value race acceptance
         if: matrix.shard == 'raft-crypto'
-        run: go test -race -timeout=30m ./internal/raftengine/etcd -run "$RAFT_NATIVE_MEMORY_TESTS"
+        run: go test -race -v -timeout=30m ./internal/raftengine/etcd -run "$RAFT_NATIVE_MEMORY_TESTS"
   # Branch protection requires the "test (ubuntu-latest)" check, so this
   # job keeps that name and passes only when every shard passed.
   test:
