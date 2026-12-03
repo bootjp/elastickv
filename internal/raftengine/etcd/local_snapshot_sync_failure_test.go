@@ -15,10 +15,26 @@ import (
 )
 
 func TestOwnedSnapshotFileSyncFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		forNewMember bool
+	}{
+		{"regular", false},
+		{"catch-up", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testOwnedSnapshotFileSyncFailure(t, tc.forNewMember)
+		})
+	}
+}
+
+func testOwnedSnapshotFileSyncFailure(t *testing.T, forNewMember bool) {
+	t.Helper()
 	f := newOwnershipFixture(t, true)
 	e := f.e
 	req, err := e.captureLocalSnapshotRequest(e.applied)
 	require.NoError(t, err)
+	req.forNewMember = forNewMember
 	walDir := snapshotDiskPurgeFixture(t, e)
 
 	// The production file writer uses a concrete *os.File. A pipe accepts
@@ -29,6 +45,7 @@ func TestOwnedSnapshotFileSyncFailure(t *testing.T) {
 	var pe *os.PathError
 	require.ErrorAs(t, err, &pe)
 	require.Equal(t, "sync", pe.Op)
+	require.NotErrorIs(t, err, errCatchUpSnapshotWrite)
 	require.Equal(t, e.fsmSnapDir, filepath.Dir(pe.Path))
 	require.NoFileExists(t, pe.Path)
 	require.NoFileExists(t, fsmSnapPath(e.fsmSnapDir, req.index))

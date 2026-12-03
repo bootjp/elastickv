@@ -20,10 +20,10 @@ type redisFenceGCWorkerStore interface {
 const redisFenceGCInterval = 2 * time.Second
 const redisFenceGCWorkTimeout = 500 * time.Millisecond
 
-// RunRedisFenceGC runs on each upgraded replica of the single data group.
+// RunRedisFenceGC runs on each upgraded replica of the data group.
 // Only the settled leader proposes logical work; physical cleanup uses each
 // replica's retention floor and is restarted from the beginning after a crash.
-func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup) {
+func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup, catalogGroupID uint64) {
 	ticker := time.NewTicker(redisFenceGCInterval)
 	defer ticker.Stop()
 	var physicalCursor []byte
@@ -34,7 +34,7 @@ func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup) {
 		case <-ticker.C:
 		}
 		stepCtx, cancel := context.WithTimeout(ctx, redisFenceGCWorkTimeout)
-		err := runRedisFenceGCStep(stepCtx, group, &physicalCursor)
+		err := runRedisFenceGCStep(stepCtx, group, &physicalCursor, catalogGroupID)
 		cancel()
 		if err != nil && !errors.Is(err, ErrRedisFenceGCUnsafe) && ctx.Err() == nil {
 			slog.DebugContext(ctx, "Redis fence GC yielded", "group_id", groupID, "error", err)
@@ -42,7 +42,7 @@ func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup) {
 	}
 }
 
-func runRedisFenceGCStep(ctx context.Context, group *ShardGroup, physicalCursor *[]byte) error {
+func runRedisFenceGCStep(ctx context.Context, group *ShardGroup, physicalCursor *[]byte, catalogGroupID uint64) error {
 	st, ok := group.Store.(redisFenceGCWorkerStore)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
@@ -51,7 +51,7 @@ func runRedisFenceGCStep(ctx context.Context, group *ShardGroup, physicalCursor 
 		return nil
 	}
 	if lockResolverRaftReady(engineForGroup(group)) {
-		if err := stepRedisFenceGCLeader(ctx, group, st); err != nil && !errors.Is(err, ErrRedisFenceGCUnsafe) {
+		if err := stepRedisFenceGCLeader(ctx, group, st, catalogGroupID); err != nil && !errors.Is(err, ErrRedisFenceGCUnsafe) {
 			return err
 		}
 	}
@@ -88,7 +88,7 @@ func reclaimRedisFenceGCPage(ctx context.Context, group *ShardGroup, st redisFen
 	return errors.WithStack(st.ReclaimRedisFenceGC(ctx, page.Candidates))
 }
 
-func stepRedisFenceGCLeader(ctx context.Context, group *ShardGroup, st redisFenceGCWorkerStore) error {
+func stepRedisFenceGCLeader(ctx context.Context, group *ShardGroup, st redisFenceGCWorkerStore, catalogGroupID uint64) error {
 	engine := engineForGroup(group)
 	status := engine.Status()
 	if status.State != raftengine.StateLeader || status.Term == 0 {
@@ -102,6 +102,7 @@ func stepRedisFenceGCLeader(ctx context.Context, group *ShardGroup, st redisFenc
 	if err != nil || !needed {
 		return err
 	}
+	cmd.CatalogGroupID = catalogGroupID
 	return proposeRedisFenceGCCommand(ctx, group, status.Term, cmd)
 }
 
@@ -143,7 +144,7 @@ func submitRedisFenceGCCommand(ctx context.Context, group *ShardGroup, term uint
 	if err != nil {
 		return err
 	}
-	res, err := proposer.ProposeIfTerm(ctx, term, raw)
+	res, err := proposer.ProposeIfTerm(raftengine.WithProposalConfigurationFence(ctx, cmd.ConfigurationIndex), term, raw)
 	if err != nil {
 		return errors.WithStack(err)
 	}

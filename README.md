@@ -60,6 +60,8 @@ A single node has no replica redundancy. These unauthenticated local endpoints a
 For Docker, persistence checks, S3/SQS setup, and troubleshooting, follow the [Getting started guide](docs/getting_started.md).
 For a replicated deployment, choose [Kubernetes](docs/kubernetes.md) or [multiple VMs with Docker](docs/docker_multinode_manual_run.md).
 
+See [Compatibility CI](docs/operations/compatibility-ci.md) for schema and upgrade checks.
+
 ## Architecture
 
 Elastickv presents several APIs over a shared sharded KV engine.

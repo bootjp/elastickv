@@ -56,6 +56,13 @@ type configPhaseStorage struct {
 	visit func(string) error
 }
 
+func (s *configPhaseStorage) Sync() error {
+	if err := s.visit("sync"); err != nil {
+		return err
+	}
+	return s.Storage.Sync()
+}
+
 func (s *configPhaseStorage) SaveSnap(snapshot *raftpb.Snapshot) error {
 	if err := s.visit("save"); err != nil {
 		return err
@@ -167,7 +174,7 @@ func TestEngineConfigPhasesPersistenceAndPublication(t *testing.T) {
 	failure := errors.New("injected configuration phase failure")
 	for _, version := range []string{"v1", "v2"} {
 		t.Run(version, func(t *testing.T) {
-			for _, stage := range []string{"record", "snapshot", "bump", "save", "release", "success", "deferred"} {
+			for _, stage := range []string{"sync", "record", "success"} {
 				t.Run(stage, func(t *testing.T) {
 					testConfigPhasePersistence(t, version == "v2", stage, failure)
 				})
@@ -186,25 +193,17 @@ func testConfigPhasePersistence(t *testing.T, v2 bool, failureStage string, fail
 		if stage == failureStage {
 			return failure
 		}
-		if stage == "snapshot" && failureStage == "deferred" {
-			return raftengine.ErrSnapshotDeferred
-		}
 		return nil
 	}
 	fsm := &configPhaseFSM{visit: visit, configurationIndex: configPhaseBaseIndex, durableIndex: configPhaseBaseIndex}
 	persist := &configPhaseStorage{Storage: mockstorage.NewStorageRecorder(""), visit: visit}
 	fixture = newConfigPhaseFixture(t, v2, fsm, persist)
 	err := fixture.engine.applyCommitted([]raftpb.Entry{fixture.entry})
-	sequence := []string{"record", "snapshot", "bump", "save", "release"}
-	if failureStage == "success" || failureStage == "deferred" {
+	sequence := []string{"sync", "record"}
+	if failureStage == "success" {
 		require.NoError(t, err)
 		fixture.requirePublished(t)
-		if failureStage == "deferred" {
-			sequence = sequence[:2]
-			require.Equal(t, configPhaseBaseIndex, fsm.durableIndex)
-		} else {
-			require.Equal(t, configPhaseIndex, fsm.durableIndex)
-		}
+		require.Equal(t, configPhaseBaseIndex, fsm.durableIndex)
 		require.Equal(t, configPhaseIndex, fsm.configurationIndex)
 	} else {
 		require.ErrorIs(t, err, failure)

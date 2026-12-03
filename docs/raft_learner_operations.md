@@ -2,6 +2,7 @@
 
 Runbook for attaching a Raft learner replica and promoting it to voter.
 Companion to the design doc `docs/design/2026_04_26_implemented_raft_learner.md`.
+See [Raft learner availability](design/2026_12_03_proposed_raft_learner_availability.md) for the snapshot scheduling design and isolation test results.
 
 The learner primitive lets you attach a fresh node, let it catch up
 on the log, and then promote it to voter — without ever shrinking the
@@ -135,11 +136,9 @@ Poll the leader's `Status` and the learner's own `Status` until the
 learner's `applied_index` is close to the leader's `commit_index`:
 
 ```sh
-LEADER_COMMIT=$(raftadmin <leader-addr> state | awk '/CommitIndex/{print $2}')
-LEARNER_APPLIED=$(raftadmin <learner-addr> state | awk '/AppliedIndex/{print $2}')
+LEADER_COMMIT=$(raftadmin <leader-addr> status | awk '/^commit_index:/{print $2}')
+LEARNER_APPLIED=$(raftadmin <learner-addr> status | awk '/^applied_index:/{print $2}')
 ```
-
-(Adjust to your `raftadmin state` output format.)
 
 A reasonable rule of thumb is "applied within N entries of leader
 commit" — choose N based on how aggressively new writes are landing.
@@ -160,29 +159,16 @@ LEADER_COMMIT=$(...)              # latest leader commit_index
 raftadmin 127.0.0.1:50051 promote_learner n4 0 ${LEADER_COMMIT}
 ```
 
-The leader runs both preconditions on the single-threaded admin loop
-**before** proposing:
+The leader checks that the target is a learner and chooses the greater of
+`min_applied_index` and the current configuration index. Both the leader's
+replication match and the learner's own applied index must reach that cut.
+The learner status is queried outside the Raft loop. Before proposing, the
+leader rechecks the term, configuration index, and replication progress.
+Retry `FailedPrecondition` as the learner catches up.
 
-1. The target peer must currently be a learner. Promoting a node that
-   is already a voter (or that doesn't exist) returns
-   `FailedPrecondition: etcd raft promote-learner target is not a learner`.
-2. The leader's `Progress[nodeID].Match` must be `>= min_applied_index`.
-   If the learner has not caught up, the leader returns
-   `FailedPrecondition: ... target has not caught up to min_applied_index`.
-
-If `min_applied_index = 0` and `skip_min_applied_check` is not set,
-the engine rejects the request with
-`FailedPrecondition: ... requires min_applied_index>0 unless skip_min_applied_check is set`.
-This is intentional: it forces an operator who copy-pastes a script
-that forgets the catch-up bound to make an explicit decision, rather
-than silently disabling the primary safety check of the promote
-operation.
-
-The `skip_min_applied_check=true` escape hatch exists for bootstrap-
-time scaffolding where the operator has confirmed catch-up
-out-of-band (e.g., by inspecting `raftadmin <learner-addr> state`).
-**Do not use it in normal production runs** — pass a real
-`min_applied_index` instead.
+Pass a nonzero `min_applied_index` in regular operation. The existing
+`skip_min_applied_check=true` flag permits omitting the caller's minimum.
+When the caller omits the minimum, the leader uses its observed commit index.
 
 After a successful promote, `raftadmin configuration` shows the peer
 with `suffrage: "voter"` and the cluster's voter count has grown by
@@ -286,6 +272,34 @@ voter.
 | `flag --raftJoinMembers requires --raftJoinAsLearner` | Join discovery was configured without learner intent. | Pass both flags for a fresh join, or neither for a normal restart. |
 | `flag --raftJoinMembers cannot be combined with raft bootstrap flags` | Join and new-cluster creation were requested together. | Remove every bootstrap flag; a replacement joins the surviving cluster. |
 | `conf state node id=...: etcd raft peer address is required` | The join list omitted a voter or learner present in the authoritative `ConfState`. | Stop the joiner and restart it with the complete current member inventory plus its own ID/address. Do not insert an empty or guessed address. |
+
+## Snapshot scheduling and rolling updates
+
+On an updated node, membership changes sync the committed WAL entry and
+persist the peer inventory before reporting completion. Recovery replays
+configurations that follow the latest durable snapshot. Log compaction
+follows durable snapshot publication. Voter readiness follows applied
+membership, local progress, and leader contact during catch-up.
+
+When Raft needs a snapshot for a peer, the leader can reuse a durable
+snapshot that covers the peer's current membership and whose members
+are available in discovery. Otherwise the leader pins its applied FSM
+prefix and serializes it in its background snapshot worker. It uses the
+store's configured snapshot format. Promotion and removal do not trigger full checkpoint generation.
+Snapshot generation is limited to one job per group, with catch-up
+payload writes paced at 128 MiB/s. Each group allows one outbound and one
+inbound snapshot stream, with outbound reads paced at 128 MiB/s. A failed
+transfer retries the published snapshot after a delay. A leadership
+change cancels the former leader's outbound stream.
+
+The FSM payload, Raft snapshot metadata, WAL, and peer inventory formats
+are unchanged. Old and updated peers can exchange these
+snapshots. An older voter still takes a synchronous snapshot when applying a
+configuration change, so finish rolling the voters before doing a
+large learner join. Before rolling a voter back to a version with the
+synchronous configuration path, verify its local durable snapshot covers
+its latest configuration index. This ensures that the older binary has a
+complete membership and address inventory at its recovery boundary.
 
 ## Observability
 

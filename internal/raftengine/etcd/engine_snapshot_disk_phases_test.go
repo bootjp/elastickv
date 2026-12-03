@@ -100,7 +100,7 @@ func testSnapshotDiskLocal(t *testing.T, file bool, failureStage string) {
 func TestEngineSnapshotDiskPhasesConfiguration(t *testing.T) {
 	for _, version := range []string{"v1", "v2"} {
 		t.Run(version, func(t *testing.T) {
-			for _, stage := range []string{"bump", "save", "release", "success"} {
+			for _, stage := range []string{"sync", "record", "success"} {
 				t.Run(stage, func(t *testing.T) {
 					testSnapshotDiskConfiguration(t, version == "v2", stage)
 				})
@@ -114,12 +114,11 @@ func testSnapshotDiskConfiguration(t *testing.T, v2 bool, failureStage string) {
 	var fixture configPhaseFixture
 	var walDir string
 	var events []string
-	failure := errors.New("injected configuration snapshot disk failure")
+	failure := errors.New("injected configuration persistence failure")
 	visit := func(stage string) error {
 		fixture.requireUnpublished(t)
-		if stage != "record" {
-			snapshotDiskRequireLocked(t, fixture.engine)
-		}
+		require.True(t, fixture.engine.snapshotMu.TryLock(), "configuration persistence must not wait on snapshot IO")
+		fixture.engine.snapshotMu.Unlock()
 		require.Equal(t, map[uint64]int{configPhaseBaseIndex: 1, configPhaseIndex + 1: 1}, fixture.engine.protectedReceivedFSMSnaps)
 		require.Len(t, listWALFiles(t, walDir), 2, "purge must follow successful Release")
 		first, err := fixture.engine.storage.FirstIndex()
@@ -137,13 +136,13 @@ func testSnapshotDiskConfiguration(t *testing.T, v2 bool, failureStage string) {
 	fixture.engine.protectedReceivedFSMSnaps = map[uint64]int{configPhaseBaseIndex: 1, configPhaseIndex + 1: 1}
 	walDir = snapshotDiskPurgeFixture(t, fixture.engine)
 	err := fixture.engine.applyCommitted([]raftpb.Entry{fixture.entry})
-	snapshotDiskRequireResult(t, err, failure, failureStage, []string{"record", "snapshot", "bump", "save", "release"}, events)
+	snapshotDiskRequireResult(t, err, failure, failureStage, []string{"sync", "record"}, events)
 	if failureStage == "success" {
 		fixture.requirePublished(t)
 	} else {
 		fixture.requireUnpublished(t)
 	}
-	snapshotDiskRequireCleanup(t, fixture.engine, walDir, failureStage == "success")
+	snapshotDiskRequireCleanup(t, fixture.engine, walDir, false)
 }
 
 func TestEngineSnapshotDiskPhasesNoCallbacks(t *testing.T) {

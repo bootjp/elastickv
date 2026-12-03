@@ -38,7 +38,7 @@ func TestRedisFenceGCResumesAfterRaftLeaderTransfer(t *testing.T) {
 	nodes := newRedisFenceGCTestCluster(t)
 	leader := waitRedisFenceGCLeader(t, nodes, "")
 	st := requireRedisFenceGCWorkerStore(t, leader)
-	require.NoError(t, stepRedisFenceGCLeader(ctx, leader.group, st))
+	require.NoError(t, stepRedisFenceGCLeader(ctx, leader.group, st, 0))
 	activated, err := st.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, activated.Sequence)
@@ -80,7 +80,7 @@ func TestRedisFenceGCResumesAfterRaftLeaderTransfer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, partial, retried, "replaying an acknowledged batch must not advance or recount it")
 
-	require.NoError(t, stepRedisFenceGCLeader(ctx, target.group, targetStore))
+	require.NoError(t, stepRedisFenceGCLeader(ctx, target.group, targetStore, 0))
 	complete, err := targetStore.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, len(keys), complete.Retired)
@@ -144,14 +144,14 @@ func TestRedisFenceGCWaitsForMixedVersionReplica(t *testing.T) {
 		old = nodes[1]
 	}
 	old.legacyProbe.Store(true)
-	require.ErrorContains(t, stepRedisFenceGCLeader(ctx, leader.group, st), "legacy Raft peer")
+	require.ErrorContains(t, stepRedisFenceGCLeader(ctx, leader.group, st, 1), "legacy Raft peer")
 	progress, err := st.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	require.Zero(t, progress.Sequence, "mixed version must not activate GC")
 
 	old.legacyProbe.Store(false)
 	require.Eventually(t, func() bool {
-		return stepRedisFenceGCLeader(ctx, leader.group, st) == nil
+		return stepRedisFenceGCLeader(ctx, leader.group, st, 1) == nil
 	}, 5*time.Second, 10*time.Millisecond)
 	progress, err = st.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
@@ -162,8 +162,8 @@ func TestRedisFenceGCWaitsForMixedVersionReplica(t *testing.T) {
 	require.True(t, ok)
 	retention.SetMinRetainedTS(ts)
 
-	old.legacyProbe.Store(true)
-	require.ErrorContains(t, stepRedisFenceGCLeader(ctx, leader.group, st), "legacy Raft peer")
+	old.olderProtocol.Store(true)
+	require.ErrorContains(t, stepRedisFenceGCLeader(ctx, leader.group, st, 1), "older internal record GC protocol")
 	waiting, err := st.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	require.Equal(t, progress, waiting, "mixed version must not commit a destructive batch")
@@ -173,8 +173,8 @@ func TestRedisFenceGCWaitsForMixedVersionReplica(t *testing.T) {
 		require.Equal(t, []byte(store.RedisFenceValue), value)
 	}
 
-	old.legacyProbe.Store(false)
-	require.NoError(t, stepRedisFenceGCLeader(ctx, leader.group, st))
+	old.olderProtocol.Store(false)
+	require.NoError(t, stepRedisFenceGCLeader(ctx, leader.group, st, 1))
 	resumed, err := st.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	require.Positive(t, resumed.Retired)
@@ -201,7 +201,7 @@ func TestRedisFenceGCDoesNotBlockLegacyBackupPin(t *testing.T) {
 	leader := waitRedisFenceGCLeader(t, nodes, "")
 	st := requireRedisFenceGCWorkerStore(t, leader)
 	require.Eventually(t, func() bool {
-		return stepRedisFenceGCLeader(ctx, leader.group, st) == nil
+		return stepRedisFenceGCLeader(ctx, leader.group, st, 0) == nil
 	}, 5*time.Second, 10*time.Millisecond)
 	progress, err := st.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
@@ -327,7 +327,7 @@ func redisFenceGCLegacyProbeError(req any, legacy, olderProtocol bool) error {
 	if legacy {
 		return status.Error(codes.Unimplemented, "legacy Raft peer")
 	}
-	const previousGCProtocol = 3
+	const previousGCProtocol = 6
 	if probe, ok := req.(*pb.EtcdRaftRedisFenceGCProbe); ok && olderProtocol && probe.GetProtocol() != previousGCProtocol {
 		return status.Error(codes.FailedPrecondition, "older internal record GC protocol")
 	}

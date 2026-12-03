@@ -1,8 +1,16 @@
 # Multi-group internal record garbage collection
 
-*Proposed*
+*Redis rollout available. Dynamic decision retirement proposed.*
 
 This design extends [internal record GC](2026_12_02_partial_internal_record_gc.md) to Redis fences in sharded deployments and transaction decisions in deployments where a node can host only some groups or the data-group set can change. It uses durable, scoped evidence so an unavailable group blocks only intervals and ranges for which it may hold an unresolved dependency. [Issue #1590](https://github.com/bootjp/elastickv/issues/1590)
+
+## Implemented scope
+
+Set `ELASTICKV_MULTI_GROUP_REDIS_FENCE_GC=true` on an unprotected multi-group deployment to enable the Redis worker. Each logical batch uses the local Raft-applied catalog or ownership evidence to select stable, locally owned keys. A moving group retains its fences while its split job or migration guards are active. The worker keeps a group-wide conflict floor, so a read below that floor can fail conservatively on unrelated Redis keys. Target readiness inherits the floor and cutover checks that the target replicas retained it. All members, including learners, must support the current GC protocol before retirement or physical reclamation.
+
+Decision retirement continues to require the fixed roster and its previously persisted boundary. A new fixed-roster decision retirement waits for active migration guards on the configured groups and active split jobs in the catalog. Startup rejects a changed roster if any surviving store has a persisted decision GC roster. Dynamic enrollment and incarnation-bound retirement certificates remain prerequisites for reclaiming decisions across group additions and departures.
+
+The [Lean model](../../lean/MultiGroupInternalRecordGC.lean) proves that topology changes cannot erase a participant's recovery obligation, that a replacement incarnation cannot resolve an earlier incarnation's obligation, and that cutover preserves conflict evidence after physical fence removal. The decision model assumes authoritative immutable enrollment and incarnation-bound resolution, which are prerequisites of the proposed dynamic protocol. The Go acceptance tests cover the Redis slice and the fixed-roster fail-closed behavior using real Raft.
 
 ## Safety invariants
 
@@ -60,3 +68,9 @@ Order backup admission and retirement through replicated state. A backup that ne
 4. Exercise mixed versions, membership changes, backup pins, cutover and rollback, leader transfer, and snapshot restore in real Raft. Measure live and allocated bytes against an identical no-GC control and report transient as well as settled WAL. Track retained records by reason so rollout can distinguish live dependencies from missing capability or ownership evidence.
 
 The first implementation review should settle where the authoritative incarnation history lives, how long it must be retained, and which evidence can be summarized by a monotonic boundary. Dynamic group changes remain a separate rollout from the fixed-group worker.
+
+## Jepsen regression
+
+Run `bash scripts/jepsen-redis-gc.sh single` or `bash scripts/jepsen-redis-gc.sh multi` from the repository root on an isolated machine with Java 21 and Leiningen. Both cases use three replicas, check Redis list-append histories for strict serializability, require a recorded leader transfer, and verify successful write transactions and physical fence reclamation for both key prefixes. The multi-group case creates a Redis fence through `EXEC` before splitting, migrates its key into group 2, and requires physical reclamation of that exact key in group 2. The sustained append workload runs on the retained catalog-group range because public Redis requests on the other group encountered read-scope rejections in testing. The Go Raft acceptance test covers stale requests on the destination after cutover.
+
+The runner builds a test-only overlay with an eight-second MVCC retention window and records physical deletions after the Pebble batch commits. The CI matrix archives the Jepsen history and server logs for each topology.

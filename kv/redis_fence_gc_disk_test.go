@@ -56,7 +56,7 @@ func runRedisFenceGCRaftDiskTrial(t *testing.T, gc bool) redisFenceGCRaftDiskByt
 	waitRedisFenceGCLeader(t, []*redisFenceGCTestNode{node}, "")
 	workerStore := requireRedisFenceGCWorkerStore(t, node)
 	if gc {
-		require.NoError(t, stepRedisFenceGCLeader(ctx, node.group, workerStore))
+		require.NoError(t, stepRedisFenceGCLeader(ctx, node.group, workerStore, 0))
 	}
 	start := st.LastCommitTS()
 	commit := start + 2
@@ -98,7 +98,7 @@ func sweepRedisFenceGCDiskTrial(t *testing.T, ctx context.Context, node *redisFe
 	t.Helper()
 	var physicalCursor []byte
 	for range count {
-		require.NoError(t, runRedisFenceGCStep(ctx, node.group, &physicalCursor))
+		require.NoError(t, runRedisFenceGCStep(ctx, node.group, &physicalCursor, 0))
 		progress, err := st.RedisFenceGCProgress(ctx)
 		require.NoError(t, err)
 		if progress.Retired == uint64(count) && len(physicalCursor) == 0 {

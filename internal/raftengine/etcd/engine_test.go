@@ -13,9 +13,11 @@ import (
 	"time"
 
 	internalutil "github.com/bootjp/elastickv/internal"
+	"github.com/bootjp/elastickv/internal/raftadmin"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/internal/testutil"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/mock/mockstorage"
@@ -78,6 +80,7 @@ type transportTestNode struct {
 	engine        *Engine
 	dir           string
 	joinAsLearner bool
+	adminEngine   atomic.Pointer[Engine]
 }
 
 func (s *testSnapshot) WriteTo(w io.Writer) (int64, error) {
@@ -1237,226 +1240,35 @@ func TestMaybePersistLocalSnapshotReturnsWhenWorkerIsStopped(t *testing.T) {
 	}
 }
 
-func TestPersistConfigStateSkipsSerializationWhenNewerSnapshotExists(t *testing.T) {
+func TestPersistConfigApplyPlanSyncsWALWithoutSnapshotOrCompaction(t *testing.T) {
 	t.Parallel()
 	storage := etcdraft.NewMemoryStorage()
-	snap := raftTestSnapshot(9, 2, []uint64{1, 2}, []byte("newer"))
+	snap := raftTestSnapshot(1, 1, []uint64{1}, nil)
 	require.NoError(t, storage.ApplySnapshot(&snap))
-
+	require.NoError(t, storage.Append(entryPointers([]raftpb.Entry{testEntry(2, 1, nil)})))
+	persist := mockstorage.NewStorageRecorder("")
 	fsm := &countingSnapshotStateMachine{}
-	engine := &Engine{
-		storage: storage,
-		fsm:     fsm,
-		dataDir: t.TempDir(),
+	engine := &Engine{storage: storage, persist: persist, fsm: fsm, dataDir: t.TempDir()}
+	peers := []Peer{
+		{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001", Suffrage: SuffrageVoter},
+		{NodeID: 2, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner},
 	}
-
-	peers := []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001", Suffrage: SuffrageVoter}}
-	require.NoError(t, engine.persistConfigState(7, raftpb.ConfState{Voters: []uint64{1}}, peers))
+	require.NoError(t, engine.persistConfigApplyPlan(configApplyPlan{
+		index: 2, confState: raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}}, peers: peers,
+	}))
+	require.Equal(t, uint64(2), engine.persistedPeersIndex)
 	require.Zero(t, fsm.snapshotCalls.Load())
+	require.Len(t, persist.Action(), 1)
+	require.Equal(t, "Sync", persist.Action()[0].Name)
+
 	state, exists, err := loadPersistedPeersState(engine.dataDir)
 	require.NoError(t, err)
-	require.True(t, exists, "live config path must publish peer metadata")
-	require.Equal(t, uint64(7), state.Index)
+	require.True(t, exists)
+	require.Equal(t, uint64(2), state.Index)
 	require.Equal(t, peers, state.Peers)
-	require.Equal(t, uint64(7), engine.currentConfigIndex())
-}
-
-func TestPersistConfigStateDoesNotCompactLogs(t *testing.T) {
-	t.Parallel()
-	storage := etcdraft.NewMemoryStorage()
-	snap := raftTestSnapshot(1, 1, []uint64{1}, nil)
-	require.NoError(t, storage.ApplySnapshot(&snap))
-	require.NoError(t, storage.Append(entryPointers([]raftpb.Entry{
-		testEntry(2, 1, nil),
-		testEntry(3, 1, nil),
-		testEntry(4, 1, nil),
-	})))
-
-	engine := &Engine{
-		storage: storage,
-		persist: mockstorage.NewStorageRecorder(""),
-		fsm:     &testStateMachine{},
-		dataDir: t.TempDir(),
-	}
-
-	require.NoError(t, engine.persistConfigState(4, raftpb.ConfState{Voters: []uint64{1, 2}}, []Peer{
-		{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-		{NodeID: 2, ID: "n2", Address: "127.0.0.1:7002"},
-	}))
-
-	firstIndex, err := storage.FirstIndex()
+	first, err := storage.FirstIndex()
 	require.NoError(t, err)
-	require.Equal(t, uint64(2), firstIndex)
-}
-
-func TestPersistConfigStateWaitsForDurablePublication(t *testing.T) {
-	t.Parallel()
-	storage := etcdraft.NewMemoryStorage()
-	snap := raftTestSnapshot(1, 1, []uint64{1}, nil)
-	require.NoError(t, storage.ApplySnapshot(&snap))
-	require.NoError(t, storage.Append(entryPointers([]raftpb.Entry{
-		testEntry(2, 1, nil),
-		testEntry(3, 1, nil),
-		testEntry(4, 1, nil),
-	})))
-
-	persist := mockstorage.NewStorageRecorder("")
-	fsm := &blockingSnapshotStateMachine{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	release := sync.OnceFunc(func() {
-		close(fsm.release)
-	})
-	engine := &Engine{
-		storage: storage,
-		persist: persist,
-		fsm:     fsm,
-		dataDir: t.TempDir(),
-	}
-	t.Cleanup(release)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- engine.persistConfigState(4, raftpb.ConfState{Voters: []uint64{1, 2}}, []Peer{
-			{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-			{NodeID: 2, ID: "n2", Address: "127.0.0.1:7002"},
-		})
-	}()
-
-	testutil.Closed(t, fsm.started, time.Second, "config snapshot serialization did not start")
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-		t.Fatal("persistConfigState returned before snapshot serialization completed")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	require.Empty(t, persist.Action())
-	release()
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("persistConfigState did not finish after snapshot serialization was released")
-	}
-
-	actions := persist.Action()
-	require.Len(t, actions, 2)
-	require.Equal(t, "SaveSnap", actions[0].Name)
-	require.Equal(t, "Release", actions[1].Name)
-
-	snapshot, err := storage.Snapshot()
-	require.NoError(t, err)
-	require.Equal(t, uint64(4), snapshot.GetMetadata().GetIndex())
-	require.Equal(t, []uint64{1, 2}, snapshot.GetMetadata().GetConfState().GetVoters())
-}
-
-func TestConfigSnapshotUpToDateUsesCachedIndexFastPath(t *testing.T) {
-	t.Parallel()
-	engine := &Engine{}
-	engine.configIndex.Store(9)
-
-	upToDate, err := engine.configSnapshotUpToDate(7, raftpb.ConfState{Voters: []uint64{1}})
-	require.NoError(t, err)
-	require.True(t, upToDate)
-}
-
-func TestPersistConfigStateUpdatesCachedIndex(t *testing.T) {
-	t.Parallel()
-	storage := etcdraft.NewMemoryStorage()
-	snap := raftTestSnapshot(1, 1, []uint64{1}, nil)
-	require.NoError(t, storage.ApplySnapshot(&snap))
-	require.NoError(t, storage.Append(entryPointers([]raftpb.Entry{
-		testEntry(2, 1, nil),
-		testEntry(3, 1, nil),
-		testEntry(4, 1, nil),
-	})))
-
-	engine := &Engine{
-		storage: storage,
-		persist: mockstorage.NewStorageRecorder(""),
-		fsm:     &testStateMachine{},
-		dataDir: t.TempDir(),
-	}
-
-	require.NoError(t, engine.persistConfigState(4, raftpb.ConfState{Voters: []uint64{1, 2}}, []Peer{
-		{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-		{NodeID: 2, ID: "n2", Address: "127.0.0.1:7002"},
-	}))
-	require.Equal(t, uint64(4), engine.currentConfigIndex())
-}
-
-func TestPersistConfigStateBlocksConcurrentRestore(t *testing.T) {
-	t.Parallel()
-	storage := etcdraft.NewMemoryStorage()
-	snap := raftTestSnapshot(1, 1, []uint64{1}, nil)
-	require.NoError(t, storage.ApplySnapshot(&snap))
-	require.NoError(t, storage.Append(entryPointers([]raftpb.Entry{
-		testEntry(2, 1, nil),
-		testEntry(3, 1, nil),
-		testEntry(4, 1, nil),
-	})))
-
-	fsm := &blockingSnapshotStateMachine{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	release := sync.OnceFunc(func() {
-		close(fsm.release)
-	})
-	engine := &Engine{
-		storage: storage,
-		persist: mockstorage.NewStorageRecorder(""),
-		fsm:     fsm,
-		dataDir: t.TempDir(),
-		peers: map[uint64]Peer{
-			1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-			2: {NodeID: 2, ID: "n2", Address: "127.0.0.1:7002"},
-		},
-	}
-	t.Cleanup(release)
-
-	configDone := make(chan error, 1)
-	go func() {
-		configDone <- engine.persistConfigState(4, raftpb.ConfState{Voters: []uint64{1, 2}}, []Peer{
-			{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-			{NodeID: 2, ID: "n2", Address: "127.0.0.1:7002"},
-		})
-	}()
-
-	testutil.Closed(t, fsm.started, time.Second, "config snapshot serialization did not start")
-
-	restoreDone := make(chan error, 1)
-	go func() {
-		restoreSnap := raftTestSnapshot(5, 1, []uint64{1, 2}, mustEncodeSnapshotData(t, nil))
-		restoreDone <- engine.applyReadySnapshot(&restoreSnap)
-	}()
-
-	select {
-	case err := <-restoreDone:
-		require.NoError(t, err)
-		t.Fatal("snapshot restore finished before config publication released snapshotMu")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	release()
-
-	select {
-	case err := <-configDone:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("persistConfigState did not finish after snapshot serialization was released")
-	}
-
-	select {
-	case err := <-restoreDone:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("snapshot restore did not finish after config publication completed")
-	}
+	require.Equal(t, uint64(2), first)
 }
 
 func TestNextPeersAfterConfigChangeKeepsLearnerMetadata(t *testing.T) {
@@ -1482,7 +1294,7 @@ func TestNextPeersAfterConfigChangeKeepsLearnerMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	// nextPeersAfterConfigChange now annotates Suffrage from the
-	// post-change ConfState so persistConfigState can write a v2
+	// post-change ConfState so the apply path can write a v2
 	// peers file that round-trips correctly across restarts. See
 	// learner design doc §4.3.
 	require.Equal(t, []Peer{
@@ -2278,11 +2090,26 @@ func newTransportTestNodes(t *testing.T, count int) ([]*transportTestNode, []Pee
 	return nodes, peers
 }
 
+type transportTestRaftAdmin struct {
+	pb.UnimplementedRaftAdminServer
+	node *transportTestNode
+}
+
+func (s transportTestRaftAdmin) Status(ctx context.Context, req *pb.RaftAdminStatusRequest) (*pb.RaftAdminStatusResponse, error) {
+	engine := s.node.adminEngine.Load()
+	if engine == nil {
+		return &pb.RaftAdminStatusResponse{}, nil
+	}
+	return raftadmin.NewServer(engine).Status(ctx, req)
+}
+
 func startTransportTestServers(nodes []*transportTestNode, peers []Peer) {
 	for _, node := range nodes {
 		node.transport = NewGRPCTransport(peers)
 		node.server = grpc.NewServer(internalutil.GRPCServerOptions()...)
 		node.transport.Register(node.server)
+		pb.RegisterRaftAdminServer(node.server, transportTestRaftAdmin{node: node})
+
 		go func(server *grpc.Server, lis net.Listener) {
 			_ = server.Serve(lis)
 		}(node.server, node.lis)
@@ -2323,6 +2150,7 @@ func openTransportTestNode(ctx context.Context, node *transportTestNode, peers [
 		return err
 	}
 	node.engine = engine
+	node.adminEngine.Store(engine)
 	return nil
 }
 
@@ -2601,7 +2429,7 @@ func TestLeaderLossLeavesPendingProposalOutcomeUnknown(t *testing.T) {
 // TestSelectDispatchLane_Default verifies that, when the opt-in
 // multi-lane dispatcher is disabled (default), election traffic has its own
 // lane, heartbeats and read-index traffic share a lane, heartbeat responses
-// use their coalescing response lane, and replication uses the normal lane.
+// use their coalescing response lane, and snapshots bypass normal replication.
 func TestSelectDispatchLane_Default(t *testing.T) {
 	t.Parallel()
 	engine := &Engine{dispatcherLanesEnabled: false}
@@ -2611,6 +2439,7 @@ func TestSelectDispatchLane_Default(t *testing.T) {
 		election:      make(chan dispatchRequest, 1),
 		heartbeatResp: make(chan dispatchRequest, 1),
 		readIndexResp: make(chan dispatchRequest, 1),
+		snapshot:      make(chan dispatchRequest, 1),
 	}
 
 	cases := map[raftpb.MessageType]chan dispatchRequest{
@@ -2625,7 +2454,7 @@ func TestSelectDispatchLane_Default(t *testing.T) {
 		raftpb.MsgTimeoutNow:    pd.election,
 		raftpb.MsgApp:           pd.normal,
 		raftpb.MsgAppResp:       pd.normal,
-		raftpb.MsgSnap:          pd.normal,
+		raftpb.MsgSnap:          pd.snapshot,
 	}
 	for mt, want := range cases {
 		got := engine.selectDispatchLane(pd, mt)

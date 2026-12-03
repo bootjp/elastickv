@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -16,10 +17,10 @@ import (
 const raftEncodeRedisFenceGC byte = 0x46
 const maxRedisFenceGCWireBytes = 256 << 10
 
-// Version 6 also checks staged transaction dependencies by their latest version.
-const internalRecordGCProtocolVersion = 6
+// Version 7 understands ownership-scoped Redis fence batches.
+const internalRecordGCProtocolVersion = 7
 
-var ErrRedisFenceGCUnsafe = errors.New("Redis fence GC requires an idle, single-group ownership and backup boundary")
+var ErrRedisFenceGCUnsafe = errors.New("internal record GC requires a stable ownership and backup boundary")
 var errRedisFenceGCState = errors.New("could not read Redis fence GC state")
 
 type redisFenceGCStore interface {
@@ -81,14 +82,20 @@ func (f *kvFSM) stageRedisFenceGCEntry(ctx context.Context, st redisFenceGCStore
 	if err != nil || cmd.ExpectedSequence != current.Sequence {
 		return current, errors.Wrap(err, "read replicated Redis fence GC cursor")
 	}
-	if err := f.verifyRedisFenceGCAdmission(ctx, len(cmd.Candidates) != 0 || current.Sequence == 0); err != nil {
+	if err := f.verifyRedisFenceGCAdmission(ctx, cmd.CatalogGroupID != 0, len(cmd.Candidates) != 0 || current.Sequence == 0); err != nil {
 		return current, err
+	}
+	if cmd.CatalogGroupID != 0 && len(cmd.Candidates) != 0 {
+		cmd.Candidates, err = f.ownedRedisFenceGCCandidates(ctx, cmd)
+		if err != nil {
+			return current, err
+		}
 	}
 	progress, err := st.StageRedisFenceGC(ctx, cmd)
 	return progress, errors.WithStack(err)
 }
 
-func (f *kvFSM) verifyRedisFenceGCAdmission(ctx context.Context, needDrain bool) error {
+func (f *kvFSM) verifyRedisFenceGCAdmission(ctx context.Context, byOwnership, needDrain bool) error {
 	if f.NativeGroupIdentity() != (raftbootstrap.Identity{}) {
 		// Guarded catalog writes have their own admitted protocol. This
 		// rollout is confined to legacy Raft startup and catalog apply.
@@ -100,13 +107,78 @@ func (f *kvFSM) verifyRedisFenceGCAdmission(ctx context.Context, needDrain bool)
 	// Logical backup streams omit conflict fences. Legacy backup pins
 	// keep their existing MVCC retention behavior; they do not need to
 	// close when enabling GC of this internal namespace.
-	if err := f.verifyRedisFenceGCRoutes(ctx); err != nil {
+	verify := f.verifyRedisFenceGCRoutes
+	if byOwnership {
+		verify = f.verifyInternalRecordGCMigrationIdle
+	}
+	if err := verify(ctx); err != nil {
 		return err
 	}
 	if needDrain {
 		return f.verifyRedisFenceGCTransactionDrain(ctx)
 	}
 	return nil
+}
+
+func (f *kvFSM) ownedRedisFenceGCCandidates(ctx context.Context, cmd store.RedisFenceGCBatch) ([]store.RedisFenceRetirement, error) {
+	if len(cmd.Candidates) > store.MaxRedisFenceGCCandidates {
+		return nil, errors.WithStack(store.ErrInvalidRedisFenceGCBatch)
+	}
+	var routes []distribution.RouteDescriptor
+	if f.shardGroupID == cmd.CatalogGroupID {
+		catalog, err := distribution.NewCatalogStore(f.store).Snapshot(ctx)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if owns, _ := redisFenceGCCatalogVerdict(f.shardGroupID, distribution.CatalogVersionKey(), catalog.Routes); owns {
+			routes = catalog.Routes
+		}
+	}
+	view, err := readMigrationServingState(ctx, f.store)
+	if err != nil {
+		return nil, err
+	}
+	owned := cmd.Candidates[:0]
+	for _, candidate := range cmd.Candidates {
+		if !store.IsRedisFenceKey(candidate.Key) {
+			return nil, errors.WithStack(store.ErrInvalidRedisFenceGCBatch)
+		}
+		if redisFenceGCKeyOwned(f.shardGroupID, routeOwnershipKey(candidate.Key), routes, view) {
+			owned = append(owned, candidate)
+		}
+	}
+	return owned, nil
+}
+
+func redisFenceGCKeyOwned(group uint64, key []byte, routes []distribution.RouteDescriptor, view store.MigrationServingState) bool {
+	catalogOwner, excludes := redisFenceGCCatalogVerdict(group, key, routes)
+	if excludes {
+		return false
+	}
+	proofs, err := migrationAdmissionRangeProofs(view, migrationApplyRange{key, nextScanCursor(key)})
+	if err != nil {
+		return false
+	}
+	if len(proofs) != 0 {
+		return !slices.ContainsFunc(proofs, func(proof migrationAdmissionProof) bool {
+			return proof.Role != store.MigrationOwner || proof.LocalGroupID != group || proof.OwnerGroupID != group || proof.Staged
+		})
+	}
+	// The catalog is persisted in its Raft group. On any other group an
+	// uncovered range needs a local ownership receipt to qualify.
+	return catalogOwner
+}
+
+func redisFenceGCCatalogVerdict(group uint64, key []byte, routes []distribution.RouteDescriptor) (owns, excludes bool) {
+	for _, route := range routes {
+		if bytes.Compare(key, route.Start) < 0 || (len(route.End) != 0 && bytes.Compare(key, route.End) >= 0) {
+			continue
+		}
+		owns := group != 0 && route.GroupID == group && route.State == distribution.RouteStateActive &&
+			!route.StagedVisibilityActive && route.MigrationJobID == 0
+		return owns, !owns
+	}
+	return false, false
 }
 
 func (f *kvFSM) verifyRedisFenceGCRoutes(ctx context.Context) error {
@@ -121,14 +193,8 @@ func (f *kvFSM) verifyRedisFenceGCRoutes(ctx context.Context) error {
 }
 
 func (f *kvFSM) verifyInternalRecordGCMigrationIdle(ctx context.Context) error {
-	jobs, err := distribution.NewCatalogStore(f.store).ListSplitJobs(ctx)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if slices.ContainsFunc(jobs, func(job distribution.SplitJob) bool {
-		return job.Phase != distribution.SplitJobPhaseDone && job.Phase != distribution.SplitJobPhaseAbandoned
-	}) {
-		return errors.WithStack(ErrRedisFenceGCUnsafe)
+	if err := verifyInternalRecordGCSplitJobsIdle(ctx, f.store); err != nil {
+		return err
 	}
 	sessions, err := f.onlineMigrationSessions(ctx)
 	if err != nil {
@@ -139,7 +205,11 @@ func (f *kvFSM) verifyInternalRecordGCMigrationIdle(ctx context.Context) error {
 			return errors.WithStack(ErrRedisFenceGCUnsafe)
 		}
 	}
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	return verifyInternalRecordGCMigrationGuardsIdle(ctx, f.store)
+}
+
+func verifyInternalRecordGCMigrationGuardsIdle(ctx context.Context, st store.MVCCStore) error {
+	reader, ok := st.(store.MigrationTargetReadinessReader)
 	if !ok {
 		return errors.WithStack(ErrRedisFenceGCUnsafe)
 	}
@@ -148,6 +218,19 @@ func (f *kvFSM) verifyInternalRecordGCMigrationIdle(ctx context.Context) error {
 		return errors.WithStack(err)
 	}
 	if slices.ContainsFunc(states, func(state store.TargetStagedReadinessState) bool { return state.Armed }) {
+		return errors.WithStack(ErrRedisFenceGCUnsafe)
+	}
+	return nil
+}
+
+func verifyInternalRecordGCSplitJobsIdle(ctx context.Context, st store.MVCCStore) error {
+	jobs, err := distribution.NewCatalogStore(st).ListSplitJobs(ctx)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if slices.ContainsFunc(jobs, func(job distribution.SplitJob) bool {
+		return job.Phase != distribution.SplitJobPhaseDone && job.Phase != distribution.SplitJobPhaseAbandoned
+	}) {
 		return errors.WithStack(ErrRedisFenceGCUnsafe)
 	}
 	return nil
