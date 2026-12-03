@@ -17,14 +17,21 @@ var _ raftengine.ProposalTurnClassifier = (*kvFSM)(nil)
 // IsProposalTurnPayload recognizes independent, already-stamped proposals.
 // Classification uses only the frame. Admission and apply still run per entry.
 func (*kvFSM) IsProposalTurnPayload(payload []byte) bool {
-	if len(payload) < 2 || len(payload) > maxProposalTurnPayloadSize {
-		return false
+	if bytes.HasPrefix(payload, []byte(versionCASFrame)) {
+		return len(payload) <= maxProposalTurnPayloadSize && proposalTurnCAS(payload)
 	}
-	if payload[0] == raftEncodeSingle {
-		requests, err := decodeRaftRequests(payload)
-		return err == nil && proposalTurnPutShape(requests[0], len(payload)-1)
+	return boundedProposalTurnPut(payload) != nil
+}
+
+func boundedProposalTurnPut(payload []byte) *pb.Request {
+	if len(payload) < 2 || len(payload) > maxProposalTurnPayloadSize || payload[0] != raftEncodeSingle {
+		return nil
 	}
-	return bytes.HasPrefix(payload, []byte(versionCASFrame)) && proposalTurnCAS(payload)
+	requests, err := decodeRaftRequests(payload)
+	if err != nil || !proposalTurnPutShape(requests[0], len(payload)-1) {
+		return nil
+	}
+	return requests[0]
 }
 
 func proposalTurnCAS(payload []byte) bool {

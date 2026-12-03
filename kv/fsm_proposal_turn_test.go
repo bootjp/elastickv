@@ -68,7 +68,7 @@ func TestIsProposalTurnPayloadReadDependentSharded1PC(t *testing.T) {
 	require.Equal(t, [][]byte{key}, requests[0].ReadKeys)
 	require.Equal(t, EncodeObservedRouteVersion(1), requests[0].ObservedRouteVersion)
 	require.True(t, (*kvFSM)(nil).IsProposalTurnPayload(leader.frame))
-	require.False(t, (*kvFSM)(nil).IsAppendBatchPayload(leader.frame))
+	require.True(t, (*kvFSM)(nil).IsAppendBatchPayload(leader.frame))
 }
 
 // Marshal directly so malformed requests can reach the classifier in tests.

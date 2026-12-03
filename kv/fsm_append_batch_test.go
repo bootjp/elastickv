@@ -111,3 +111,83 @@ func TestIsAppendBatchPayloadTxnMeta(t *testing.T) {
 		})
 	}
 }
+
+func freshAppendPut() *pb.Request {
+	req := proposalTurnPut()
+	req.ReadKeys = [][]byte{req.Mutations[1].Key}
+	req.ObservedRouteVersion = EncodeObservedRouteVersion(1)
+	return req
+}
+
+// The follower's existing CAS predicate has different limits and V2 metadata
+// rules from the leader proposal turn. Preserve both independently.
+func TestIsAppendBatchPayloadPreservesCASRules(t *testing.T) {
+	req := casApplyRequest(15, 20, 10, "key", "value")
+	meta := encodeTxnMetaV2(TxnMeta{PrimaryKey: req.Mutations[1].Key, CommitTS: 20})
+	meta[1] |= txnMetaFlagPrevCommitTS
+	meta = append(meta, make([]byte, uint64FieldSize)...)
+	req.Mutations[0].Value = meta
+	frame := proposalTurnTestFrame(t, []byte(versionCASFrame), req)
+	var f *kvFSM
+	require.False(t, f.IsProposalTurnPayload(frame))
+	require.True(t, f.IsAppendBatchPayload(frame))
+	req = casApplyRequest(15, 20, 10, "key", "value")
+	req.Mutations[1].Value = make([]byte, maxProposalTurnPayloadSize)
+	frame = proposalTurnTestFrame(t, []byte(versionCASFrame), req)
+	require.False(t, f.IsProposalTurnPayload(frame))
+	require.True(t, f.IsAppendBatchPayload(frame))
+}
+
+func TestIsAppendBatchPayloadFreshShape(t *testing.T) {
+	unknown := protowire.AppendVarint(protowire.AppendTag(nil, 100, protowire.VarintType), 1)
+	for _, tc := range []struct {
+		name string
+		edit func(*pb.Request)
+	}{
+		{"no read dependency", func(r *pb.Request) { r.ReadKeys = nil }},
+		{"no route proof", func(r *pb.Request) { r.ObservedRouteVersion = 0 }},
+		{"different read key", func(r *pb.Request) { r.ReadKeys = [][]byte{[]byte("other")} }},
+		{"repeated read key", func(r *pb.Request) { r.ReadKeys = append(r.ReadKeys, r.ReadKeys[0]) }},
+		{"extra write", func(r *pb.Request) { r.Mutations = append(r.Mutations, &pb.Mutation{Key: []byte("other")}) }},
+		{"internal namespace", func(r *pb.Request) {
+			key := []byte("!mig|alias|key")
+			r.Mutations[1].Key, r.ReadKeys[0] = key, key
+			r.Mutations[0].Value = EncodeTxnMeta(TxnMeta{PrimaryKey: key, CommitTS: 20})
+		}},
+		{"retry", func(r *pb.Request) {
+			r.Mutations[0].Value = EncodeTxnMeta(TxnMeta{PrimaryKey: r.ReadKeys[0], CommitTS: 20, PrevCommitTS: 12})
+		}},
+		{"binding", func(r *pb.Request) { r.TimestampBindingOperationId = []byte("op") }},
+		{"request unknown", func(r *pb.Request) { r.ProtoReflect().SetUnknown(unknown) }},
+		{"mutation unknown", func(r *pb.Request) { r.Mutations[1].ProtoReflect().SetUnknown(unknown) }},
+		{"header unknown", func(r *pb.Request) { r.Mutations[0].ProtoReflect().SetUnknown(unknown) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := freshAppendPut()
+			tc.edit(req)
+			frame := proposalTurnTestFrame(t, []byte{raftEncodeSingle}, req)
+			require.False(t, (*kvFSM)(nil).IsAppendBatchPayload(frame))
+		})
+	}
+}
+
+func TestIsAppendBatchPayloadFreshSizeAndFraming(t *testing.T) {
+	req := freshAppendPut()
+	batch, err := marshalRaftCommand([]*pb.Request{req, req})
+	require.NoError(t, err)
+	var f *kvFSM
+	require.False(t, f.IsAppendBatchPayload(batch))
+	req.Mutations[1].Value = make([]byte, maxProposalTurnPayloadSize)
+	frame := proposalTurnTestFrame(t, []byte{raftEncodeSingle}, req)
+	excess := len(frame) - maxProposalTurnPayloadSize
+	req.Mutations[1].Value = req.Mutations[1].Value[:maxProposalTurnPayloadSize-excess+1]
+	frame = proposalTurnTestFrame(t, []byte{raftEncodeSingle}, req)
+	require.Len(t, frame, maxProposalTurnPayloadSize+1)
+	require.False(t, f.IsAppendBatchPayload(frame))
+	req.Mutations[1].Value = req.Mutations[1].Value[:len(req.Mutations[1].Value)-1]
+	frame = proposalTurnTestFrame(t, []byte{raftEncodeSingle}, req)
+	require.Len(t, frame, maxProposalTurnPayloadSize)
+	before := bytes.Clone(frame)
+	require.True(t, f.IsAppendBatchPayload(frame))
+	require.Equal(t, before, frame)
+}

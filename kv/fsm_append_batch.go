@@ -9,6 +9,10 @@ import (
 var _ raftengine.AppendBatchClassifier = (*kvFSM)(nil)
 
 func (*kvFSM) IsAppendBatchPayload(payload []byte) bool {
+	if put := boundedProposalTurnPut(payload); put != nil {
+		// The validated read set is either empty or exactly the written key.
+		return len(put.ReadKeys) == 1 && put.ObservedRouteVersion != 0
+	}
 	if len(payload) > maxMarshaledCommandSize || !bytes.HasPrefix(payload, []byte(versionCASFrame)) {
 		return false
 	}

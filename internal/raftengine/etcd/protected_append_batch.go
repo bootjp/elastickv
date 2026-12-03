@@ -19,12 +19,17 @@ const (
 
 type protectedAppendCursor struct {
 	term, leader, commit, configuration, generation uint64
-	index, logTerm                                  uint64
+	index, logTerm, cutover                         uint64
 	messages, entries, bytes                        int
 }
 
 func (cursor protectedAppendCursor) full() bool {
 	return cursor.messages >= protectedAppendBatchMessages || cursor.entries >= protectedAppendBatchEntries || cursor.bytes >= protectedAppendBatchBytes
+}
+
+func (cursor protectedAppendCursor) boundedSuffix() bool {
+	// Entries uses the half-open range [commit+1, index+1).
+	return cursor.commit < cursor.index && cursor.index != math.MaxUint64 && cursor.index-cursor.commit <= protectedAppendBatchEntries
 }
 
 // Only already-waiting extensions share a Ready. Admission remains per message;
@@ -57,7 +62,7 @@ func (e *Engine) handleProtectedAppendQueue(request protectedStep, tick <-chan t
 }
 
 func (e *Engine) canContinueProtectedAppendBatch(cursor protectedAppendCursor, request protectedStep, tick <-chan time.Time) bool {
-	return !cursor.full() && e.protectedAppendStateMatches(cursor) && !e.protectedAppendPriorityPending(tick) &&
+	return !cursor.full() && e.protectedAppendCutoverMatches(cursor) && e.protectedAppendStateMatches(cursor) && !e.protectedAppendPriorityPending(tick) &&
 		request.receipt.Check(context.Background()) == nil
 }
 
@@ -68,7 +73,7 @@ func (e *Engine) beginProtectedAppendBatch(request protectedStep, tick <-chan ti
 	}
 	basic := e.rawNode.BasicStatus()
 	cursor := protectedAppendCursor{term: basic.GetTerm(), leader: basic.Lead, commit: basic.GetCommit(),
-		configuration: e.currentConfigIndex(), generation: request.receipt.LocalGeneration()}
+		configuration: e.currentConfigIndex(), generation: request.receipt.LocalGeneration(), cutover: e.raftCutoverIndex()}
 	if !e.protectedAppendStateMatches(cursor) {
 		return protectedAppendCursor{}, nil, false
 	}
@@ -101,6 +106,10 @@ func (e *Engine) protectedAppendStateMatches(cursor protectedAppendCursor) bool 
 		!e.hasPendingConfChange() && !e.snapshotTransition.Load()
 }
 
+func (e *Engine) protectedAppendCutoverMatches(cursor protectedAppendCursor) bool {
+	return e.raftCutoverIndex != nil && e.raftCutoverIndex() == cursor.cutover
+}
+
 func (e *Engine) protectedAppendPriorityPending(tick <-chan time.Time) bool {
 	if e.isClosing() || e.pendingProtectedBatchEvent != nil || len(e.protectedPriorityStepCh) != 0 || len(e.priorityStepCh) != 0 ||
 		len(e.stepCh) != 0 || len(e.snapshotResCh) != 0 || len(e.dispatchReportCh) != 0 {
@@ -111,16 +120,16 @@ func (e *Engine) protectedAppendPriorityPending(tick <-chan time.Time) bool {
 
 func (e *Engine) extendProtectedAppendBatch(cursor protectedAppendCursor, request protectedStep, classifier raftengine.AppendBatchClassifier) (protectedAppendCursor, bool) {
 	msg := &request.message
-	if !e.protectedAppendHeaderMatches(cursor, request) || len(msg.Entries) == 0 || len(msg.Entries) > protectedAppendBatchEntries-cursor.entries {
+	if !e.protectedAppendCutoverMatches(cursor) || !e.protectedAppendHeaderMatches(cursor, request) ||
+		len(msg.Entries) == 0 || len(msg.Entries) > protectedAppendBatchEntries-cursor.entries {
 		return cursor, false
 	}
 	size := proto.Size(msg)
 	if size > protectedAppendBatchBytes-cursor.bytes {
 		return cursor, false
 	}
-	cutover := e.raftCutoverIndex()
 	for _, entry := range msg.Entries {
-		if !protectedAppendEntryIsData(cursor, entry, cutover, classifier) {
+		if !protectedAppendEntryIsData(cursor, entry, classifier) {
 			return cursor, false
 		}
 		cursor.index, cursor.logTerm = entry.GetIndex(), entry.GetTerm()
@@ -132,10 +141,13 @@ func (e *Engine) extendProtectedAppendBatch(cursor protectedAppendCursor, reques
 }
 
 func (e *Engine) protectedAppendPrefixIsData(cursor protectedAppendCursor, classifier raftengine.AppendBatchClassifier) bool {
+	if !e.protectedAppendCutoverMatches(cursor) {
+		return false
+	}
 	if cursor.index == cursor.commit {
 		return true
 	}
-	if cursor.index < cursor.commit || cursor.index-cursor.commit > protectedAppendBatchEntries || cursor.index == math.MaxUint64 {
+	if !cursor.boundedSuffix() {
 		return false
 	}
 	entries, err := e.storage.Entries(cursor.commit+1, cursor.index+1, protectedAppendBatchBytes)
@@ -143,10 +155,10 @@ func (e *Engine) protectedAppendPrefixIsData(cursor protectedAppendCursor, class
 		return false
 	}
 	cursor.index = cursor.commit
-	remaining, cutover := protectedAppendBatchBytes, e.raftCutoverIndex()
+	remaining := protectedAppendBatchBytes
 	for _, entry := range entries {
 		size := proto.Size(entry)
-		if size > remaining || !protectedAppendEntryIsData(cursor, entry, cutover, classifier) {
+		if size > remaining || !protectedAppendEntryIsData(cursor, entry, classifier) {
 			return false
 		}
 		remaining -= size
@@ -155,8 +167,8 @@ func (e *Engine) protectedAppendPrefixIsData(cursor protectedAppendCursor, class
 	return true
 }
 
-func protectedAppendEntryIsData(cursor protectedAppendCursor, entry *raftpb.Entry, cutover uint64, classifier raftengine.AppendBatchClassifier) bool {
-	if !protectedAppendEntryExtends(cursor, entry, cutover) {
+func protectedAppendEntryIsData(cursor protectedAppendCursor, entry *raftpb.Entry, classifier raftengine.AppendBatchClassifier) bool {
+	if !protectedAppendEntryExtends(cursor, entry) {
 		return false
 	}
 	id, payload, valid := decodeProposalEnvelope(entry.GetData())
@@ -180,7 +192,7 @@ func ordinaryProtectedAppendHeader(msg *raftpb.Message) bool {
 		len(msg.GetContext()) == 0 && len(msg.GetResponses()) == 0 && len(msg.ProtoReflect().GetUnknown()) == 0
 }
 
-func protectedAppendEntryExtends(cursor protectedAppendCursor, entry *raftpb.Entry, cutover uint64) bool {
+func protectedAppendEntryExtends(cursor protectedAppendCursor, entry *raftpb.Entry) bool {
 	return entry != nil && entry.GetType() == raftpb.EntryNormal && entry.GetTerm() == cursor.term &&
-		cursor.index != math.MaxUint64 && entry.GetIndex() == cursor.index+1 && entry.GetIndex() <= cutover && len(entry.ProtoReflect().GetUnknown()) == 0
+		cursor.index != math.MaxUint64 && entry.GetIndex() == cursor.index+1 && entry.GetIndex() <= cursor.cutover && len(entry.ProtoReflect().GetUnknown()) == 0
 }
