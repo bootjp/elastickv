@@ -56,6 +56,16 @@ var (
 
 var ErrTSOCommitFloorUnavailable = errors.New("tso: authoritative data-group commit floor is unavailable")
 
+// Keep the original diagnostic for term initialization. Wrapf attaches its
+// error arguments as secondary causes, so expose only the two known identities.
+type dataGroupFloorTransfer struct{ floorOnly error }
+
+func (e *dataGroupFloorTransfer) Error() string { return e.floorOnly.Error() }
+func (*dataGroupFloorTransfer) Unwrap() error   { return ErrTSOCommitFloorUnavailable }
+func (*dataGroupFloorTransfer) Is(target error) bool {
+	return target == raftengine.ErrLeadershipTransferInProgress
+}
+
 // TSOCutoverFloorProvider supplies the highest commit timestamp that the
 // dedicated TSO must exceed before a leader term can issue a window.
 type TSOCutoverFloorProvider interface {
@@ -6563,8 +6573,12 @@ func (s *ShardStore) GroupCommittedTimestampFloor(ctx context.Context, groupID u
 	defer cancel()
 	readIndex, err := linearizableReadEngineCtx(readCtx, engine)
 	if err != nil {
-		return 0, errors.Wrapf(ErrTSOCommitFloorUnavailable,
+		floorErr := errors.Wrapf(ErrTSOCommitFloorUnavailable,
 			"fence data group %d leader: %v", groupID, err)
+		if errors.Is(err, raftengine.ErrLeadershipTransferInProgress) && isolatedMutationFailure(err) {
+			return 0, &dataGroupFloorTransfer{floorErr}
+		}
+		return 0, floorErr
 	}
 	ts := group.Store.LastCommitTS()
 	traceRawReadFloor(ctx, groupID, readIndex, ts)
