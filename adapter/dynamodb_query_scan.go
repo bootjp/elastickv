@@ -674,22 +674,22 @@ func validateReadSelect(selectValue string) error {
 
 func resolveReadLimit(limit *int32) (int, bool, error) {
 	if limit == nil {
-		return 0, false, nil
+		return store.ScanPageLimit(), true, nil
 	}
 	if *limit <= 0 {
 		return 0, false, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, "invalid Limit")
 	}
-	return int(*limit), true, nil
+	return min(int(*limit), store.ScanPageLimit()), true, nil
 }
 
 func readIteratorPageLimit(limit *int32) int {
 	resolved, hasLimit, err := resolveReadLimit(limit)
 	if err != nil || !hasLimit {
-		return dynamoScanPageLimit
+		return store.ScanPageLimit()
 	}
 	pageLimit := resolved + 1
-	if pageLimit > dynamoScanPageLimit {
-		return dynamoScanPageLimit
+	if pageLimit > store.ScanPageLimit() {
+		return store.ScanPageLimit()
 	}
 	if pageLimit < 1 {
 		return 1

@@ -346,7 +346,7 @@ func TestGRPCServer_RawScanAt_RejectsOversizedLimit(t *testing.T) {
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
 	_, err := s.RawScanAt(context.Background(), &pb.RawScanAtRequest{
-		Limit: maxGRPCScanLimit + 1,
+		Limit: store.DefaultScanPageLimit + 1,
 	})
 
 	assert.Error(t, err)
@@ -1189,7 +1189,7 @@ func TestGRPCServer_Scan_RejectsOversizedLimit(t *testing.T) {
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
 	_, err := s.Scan(context.Background(), &pb.ScanRequest{
-		Limit: maxGRPCScanLimit + 1,
+		Limit: store.DefaultScanPageLimit + 1,
 	})
 
 	assert.Error(t, err)
@@ -1568,7 +1568,7 @@ func TestGRPCServer_RawLatestCommitTS_BatchVersionVisibleProbe(t *testing.T) {
 func TestGRPCServer_RawLatestCommitTS_RejectsOversizedBatchBeforeProbe(t *testing.T) {
 	t.Parallel()
 
-	keys := make([][]byte, maxGRPCScanLimit+1)
+	keys := make([][]byte, maxGRPCLatestCommitTSKeyBatch+1)
 	for i := range keys {
 		keys[i] = []byte("k")
 	}

@@ -43,6 +43,14 @@ scope through each pop attempt, including its transaction commit. Those children
 waiting for updates, so an idle command retains cancellation ownership without
 retaining completed polling snapshots or their GC pins.
 
+## Scan page limit
+
+`ELASTICKV_SCAN_PAGE_LIMIT` controls the maximum number of rows in one scan page. The default is 1,024. Set a positive integer to override it. An absent, invalid, or nonpositive value uses the default.
+
+`Scan` and `RawScanAt` reject requests above the configured limit. Redis key enumeration reads storage in bounded pages, and `SCAN` caps each reply while retaining its continuation cursor. DynamoDB `Scan` and `Query` can return a shorter page with `LastEvaluatedKey`. S3 object listings, SQS queue scans, and live backup also use the limit for storage pages. Operations that return a complete collection can assemble several pages.
+
+Replica-to-replica reads paginate at this limit and preserve the read timestamp and route fence. Configure the same value on all replicas. During a rolling upgrade from versions that allow 1,025 rows in an internal raw scan, keep the limit at 1,025 until all replicas issue bounded requests. The replicated FSM keeps its protocol-defined scan budgets so a local environment variable cannot change apply results.
+
 ## Migration boundary and historical reads
 
 Existing private, version-aware adapter helpers retain numeric `At` parameters.

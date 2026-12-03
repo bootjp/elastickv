@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
 	cockerrors "github.com/cockroachdb/errors"
 	"github.com/tidwall/redcon"
 )
@@ -658,7 +659,7 @@ func (r *RedisServer) scan(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	end := minRedisInt(cursor+count, len(keys))
+	end := cursor + min(count, store.ScanPageLimit(), len(keys)-cursor)
 	next := 0
 	if end < len(keys) {
 		next = end

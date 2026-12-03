@@ -319,7 +319,7 @@ func (r *GRPCServer) RawLatestCommitTS(ctx context.Context, req *pb.RawLatestCom
 	}
 	readRouteVersion := r.readRouteVersion(req.GetReadRouteVersion())
 	if len(req.GetKeyBatch()) > 0 {
-		keys, err := pb.DecodeRawLatestCommitTSKeyBatch(req.GetKeyBatch(), maxGRPCScanLimit)
+		keys, err := pb.DecodeRawLatestCommitTSKeyBatch(req.GetKeyBatch(), maxGRPCLatestCommitTSKeyBatch)
 		if err != nil {
 			return nil, errors.WithStack(status.Error(codes.InvalidArgument, err.Error()))
 		}
@@ -717,17 +717,14 @@ func rawScanLimit(limit64 int64) (int, error) {
 	return grpcScanLimit(int(limit64))
 }
 
-// maxGRPCScanLimit caps the number of results per RawScanAt call.
-// It is set to MaxDeltaScanLimit+1 so that aggregateLenDeltas can request one
-// extra item beyond the documented delta limit to distinguish "exactly
-// MaxDeltaScanLimit results" from "more than MaxDeltaScanLimit results".
-const maxGRPCScanLimit = store.MaxDeltaScanLimit + 1
+// The point-probe batch limit is independent of the scan page size.
+const maxGRPCLatestCommitTSKeyBatch = store.MaxDeltaScanLimit + 1
 
 func grpcScanLimit(limit int) (int, error) {
 	if limit < 0 {
 		return 0, errors.WithStack(kv.ErrInvalidRequest)
 	}
-	if limit > maxGRPCScanLimit {
+	if limit > store.ScanPageLimit() {
 		return 0, errors.WithStack(kv.ErrInvalidRequest)
 	}
 	return limit, nil

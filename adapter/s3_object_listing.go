@@ -139,7 +139,7 @@ func (s *S3Server) runS3ObjectListingScan(ctx context.Context, scan *s3ObjectLis
 	end := prefixScanEnd(s3keys.ObjectManifestScanStart(scan.req.Bucket, scan.generation, scan.req.Prefix))
 	cursor := start
 	for scan.emitted < scan.req.MaxKeys {
-		pageLimit := min(s3ListPageSize, scan.req.MaxKeys-scan.emitted)
+		pageLimit := min(store.ScanPageLimit(), s3ListPageSize, scan.req.MaxKeys-scan.emitted)
 		kvs, err := requestScanAt(ctx, s.store, cursor, end, pageLimit, scan.readTS)
 		if err != nil {
 			if scan.resumed && errors.Is(err, store.ErrReadTSCompacted) {

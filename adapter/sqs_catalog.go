@@ -42,7 +42,6 @@ const (
 	sqsFIFOQueueNameSuffix              = ".fifo"
 	sqsListQueuesDefaultMaxResults      = 1000
 	sqsListQueuesHardMaxResults         = 1000
-	sqsQueueScanPageLimit               = 1024
 	// sqsPurgeRateLimitMillis is AWS's "one PurgeQueue per 60 seconds per
 	// queue" limit. PurgeInProgress is returned to callers that try
 	// again before the cooldown ends.
@@ -1319,7 +1318,7 @@ func (s *SQSServer) scanQueueNamesAt(ctx context.Context, readTS uint64) ([]stri
 	start := bytes.Clone(prefix)
 	var names []string
 	for {
-		kvs, err := requestScanAt(ctx, s.store, start, end, sqsQueueScanPageLimit, readTS)
+		kvs, err := requestScanAt(ctx, s.store, start, end, store.ScanPageLimit(), readTS)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -1336,7 +1335,7 @@ func (s *SQSServer) scanQueueNamesAt(ctx context.Context, readTS uint64) ([]stri
 			}
 			names = append(names, name)
 		}
-		if len(kvs) < sqsQueueScanPageLimit {
+		if len(kvs) < store.ScanPageLimit() {
 			break
 		}
 		start = nextScanCursorAfter(kvs[len(kvs)-1].Key)
@@ -1782,7 +1781,7 @@ func (s *SQSServer) scanApproxCounters(ctx context.Context, queueName string, ge
 	var counters sqsApproxCounters
 	start := bytes.Clone(prefix)
 	for {
-		page, err := requestScanAt(ctx, s.store, start, end, sqsQueueScanPageLimit, readTS)
+		page, err := requestScanAt(ctx, s.store, start, end, store.ScanPageLimit(), readTS)
 		if err != nil {
 			return counters, errors.WithStack(err)
 		}
@@ -1827,7 +1826,7 @@ func exhausted(counters sqsApproxCounters, page []*store.KVPair, end []byte, sta
 	if total >= sqsApproxCounterScanLimit {
 		return true
 	}
-	if len(page) < sqsQueueScanPageLimit {
+	if len(page) < store.ScanPageLimit() {
 		return true
 	}
 	*start = nextScanCursorAfter(page[len(page)-1].Key)

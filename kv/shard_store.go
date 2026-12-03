@@ -6898,7 +6898,7 @@ func (s *ShardStore) proxyRawScanAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
@@ -6955,7 +6955,7 @@ func (s *ShardStore) proxyRawScanKeysAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),

@@ -28,9 +28,9 @@ func (d *DynamoDBServer) scanAllByPrefixAt(ctx context.Context, prefix []byte, r
 	end := prefixScanEnd(prefix)
 	start := bytes.Clone(prefix)
 
-	out := make([]*store.KVPair, 0, dynamoScanPageLimit)
+	out := make([]*store.KVPair, 0, store.ScanPageLimit())
 	for {
-		kvs, err := requestScanAt(ctx, d.store, start, end, dynamoScanPageLimit, readTS)
+		kvs, err := requestScanAt(ctx, d.store, start, end, store.ScanPageLimit(), readTS)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -43,7 +43,7 @@ func (d *DynamoDBServer) scanAllByPrefixAt(ctx context.Context, prefix []byte, r
 			}
 			out = append(out, kvp)
 		}
-		if len(kvs) < dynamoScanPageLimit {
+		if len(kvs) < store.ScanPageLimit() {
 			break
 		}
 		start = nextScanCursor(kvs[len(kvs)-1].Key)

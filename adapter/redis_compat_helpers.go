@@ -1542,13 +1542,6 @@ func normalizeIndex(index, length int) int {
 	return index
 }
 
-func minRedisInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // aggregateLenDeltas scans delta keys under prefix and sums the LenDelta values
 // via unmarshalDelta. Returns (sum, hasDeltas, error).
 // ErrDeltaScanTruncated is returned when accepted deltas exceed MaxDeltaScanLimit.

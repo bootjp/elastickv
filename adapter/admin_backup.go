@@ -41,7 +41,6 @@ const (
 	defaultLiveBackupMaxTTL               = time.Hour
 	defaultLiveBackupBeginDeadline        = 5 * time.Second
 	defaultLiveBackupHeadroom             = 1000
-	defaultLiveBackupScanPageSize         = 1024
 	defaultLiveBackupRenewAttempts        = 3
 	defaultLiveBackupRenewBackoff         = 500 * time.Millisecond
 	backupAppliedPollInterval             = 10 * time.Millisecond
@@ -126,7 +125,7 @@ func defaultBackupConfig() backupConfig {
 		maxTTL:                  defaultLiveBackupMaxTTL,
 		beginDeadline:           defaultLiveBackupBeginDeadline,
 		snapshotHeadroomEntries: defaultLiveBackupHeadroom,
-		scanPageSize:            defaultLiveBackupScanPageSize,
+		scanPageSize:            store.ScanPageLimit(),
 		maxActivePins:           defaultLiveBackupMaxActivePins,
 		renewAttempts:           defaultLiveBackupRenewAttempts,
 		renewBackoff:            defaultLiveBackupRenewBackoff,
@@ -171,7 +170,7 @@ func WithAdminBackupConfig(cfg AdminBackupConfig) AdminOption {
 			s.backupConfig.snapshotHeadroomEntries = cfg.SnapshotHeadroomEntries
 		}
 		if cfg.ScanPageSize > 0 {
-			s.backupConfig.scanPageSize = cfg.ScanPageSize
+			s.backupConfig.scanPageSize = min(cfg.ScanPageSize, store.ScanPageLimit())
 		}
 		if cfg.MaxActivePins > 0 {
 			s.backupConfig.maxActivePins = cfg.MaxActivePins

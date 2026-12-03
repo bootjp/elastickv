@@ -193,7 +193,7 @@ func (s *LeaderRoutedStore) proxyRawScanAtWithReadFence(
 	cli := pb.NewRawKVClient(conn)
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
@@ -239,7 +239,7 @@ func (s *LeaderRoutedStore) proxyRawScanKeysAtWithReadFence(
 	cli := pb.NewRawKVClient(conn)
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:         start,
 		EndKey:           end,
 		Limit:            int64(limit),

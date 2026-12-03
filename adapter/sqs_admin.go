@@ -71,7 +71,7 @@ func (s *SQSServer) AdminListQueues(ctx context.Context) ([]string, error) {
 type AdminDescribeQueueOptions struct {
 	// IncludeDLQSources turns on the paginated reverse-scan over
 	// the queue-meta catalog that populates IsDLQ and DLQSources.
-	// Cost is ceil(N/sqsQueueScanPageLimit) round-trips plus a
+	// Cost is ceil(N / scan page limit) round-trips plus a
 	// JSON decode per record (same envelope as scanQueueNamesAt),
 	// so it is opt-in to keep AdminDescribeQueue calls from
 	// callers that don't surface the DLQ relationship (e.g.
@@ -160,12 +160,8 @@ func mergeDescribeQueueOptions(opts []AdminDescribeQueueOptions) AdminDescribeQu
 // deadLetterTargetArn to dlqName. The result is sorted
 // lexicographically so callers (and audit logs) see a stable order.
 //
-// The scan reuses scanQueueNamesAt's loop shape — paginated
-// ScanAt(prefix, end, sqsQueueScanPageLimit) calls advanced via
-// nextScanCursorAfter — so a deployment with > 1024 queues still
-// surfaces every source link. A single-page formulation would
-// silently cap at 1024 and mislabel the SPA Purge button on any
-// queue whose sources spilled past the first page.
+// Like scanQueueNamesAt, this read advances the cursor after each bounded
+// page so queues beyond the first page still contribute their source links.
 //
 // Catalog records that fail to decode are skipped (a malformed meta
 // record is a programmer / corruption bug, not a DLQ-detection bug —
@@ -180,7 +176,7 @@ func (s *SQSServer) findQueuesPointingAt(ctx context.Context, dlqName string, re
 	start := bytes.Clone(prefix)
 	var sources []string
 	for {
-		page, err := requestScanAt(ctx, s.store, start, end, sqsQueueScanPageLimit, readTS)
+		page, err := requestScanAt(ctx, s.store, start, end, store.ScanPageLimit(), readTS)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -197,7 +193,7 @@ func (s *SQSServer) findQueuesPointingAt(ctx context.Context, dlqName string, re
 			// empty-page sentinel.
 			break
 		}
-		if len(page) < sqsQueueScanPageLimit {
+		if len(page) < store.ScanPageLimit() {
 			break
 		}
 		start = nextScanCursorAfter(page[len(page)-1].Key)

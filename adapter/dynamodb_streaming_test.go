@@ -80,7 +80,7 @@ func TestDynamoDB_QueryItems_StreamsPrimaryPrefixPages(t *testing.T) {
 	schema, server, tracking := newStreamingTestServer(t, false)
 	writer := newDynamoFixtureWriter(t, tracking)
 	writer.writeSchema(schema)
-	for i := range dynamoScanPageLimit*2 + 1 {
+	for i := range store.DefaultScanPageLimit*2 + 1 {
 		writer.writeItem(schema, map[string]attributeValue{
 			"pk": newStringAttributeValue("tenant"),
 			"sk": newStringAttributeValue(fmt.Sprintf("%04d", i)),
@@ -137,7 +137,7 @@ func TestDynamoDB_ScanItems_StreamsPrimaryPrefixPages(t *testing.T) {
 	schema, server, tracking := newStreamingTestServer(t, false)
 	writer := newDynamoFixtureWriter(t, tracking)
 	writer.writeSchema(schema)
-	for i := range dynamoScanPageLimit*2 + 1 {
+	for i := range store.DefaultScanPageLimit*2 + 1 {
 		writer.writeItem(schema, map[string]attributeValue{
 			"pk": newStringAttributeValue(fmt.Sprintf("pk-%04d", i)),
 			"sk": newStringAttributeValue("row"),
@@ -161,7 +161,7 @@ func TestDynamoDB_QueryItems_StreamsGSIIndexPages(t *testing.T) {
 	schema, server, tracking := newStreamingTestServer(t, true)
 	writer := newDynamoFixtureWriter(t, tracking)
 	writer.writeSchema(schema)
-	for i := range dynamoScanPageLimit*2 + 1 {
+	for i := range store.DefaultScanPageLimit*2 + 1 {
 		writer.writeItem(schema, map[string]attributeValue{
 			"pk":     newStringAttributeValue(fmt.Sprintf("pk-%04d", i)),
 			"sk":     newStringAttributeValue(fmt.Sprintf("%04d", i)),
@@ -192,7 +192,7 @@ func TestDynamoDB_QueryItems_StreamsReverseGSIIndexPages(t *testing.T) {
 	schema, server, tracking := newStreamingTestServer(t, true)
 	writer := newDynamoFixtureWriter(t, tracking)
 	writer.writeSchema(schema)
-	for i := range dynamoScanPageLimit*2 + 1 {
+	for i := range store.DefaultScanPageLimit*2 + 1 {
 		writer.writeItem(schema, map[string]attributeValue{
 			"pk":     newStringAttributeValue(fmt.Sprintf("pk-%04d", i)),
 			"sk":     newStringAttributeValue(fmt.Sprintf("%04d", i)),
@@ -212,7 +212,7 @@ func TestDynamoDB_QueryItems_StreamsReverseGSIIndexPages(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, out.items, 1)
-	require.Equal(t, newStringAttributeValue(fmt.Sprintf("%04d", dynamoScanPageLimit*2)), out.items[0]["sk"])
+	require.Equal(t, newStringAttributeValue(fmt.Sprintf("%04d", store.DefaultScanPageLimit*2)), out.items[0]["sk"])
 	require.Equal(t, 1, tracking.reverseScanCalls)
 	require.Zero(t, tracking.scanCalls)
 	require.Equal(t, []int{2}, tracking.reverseLimits)
@@ -225,7 +225,7 @@ func TestDynamoDB_ScanItems_StreamsGSIIndexPages(t *testing.T) {
 	schema, server, tracking := newStreamingTestServer(t, true)
 	writer := newDynamoFixtureWriter(t, tracking)
 	writer.writeSchema(schema)
-	for i := range dynamoScanPageLimit*2 + 1 {
+	for i := range store.DefaultScanPageLimit*2 + 1 {
 		writer.writeItem(schema, map[string]attributeValue{
 			"pk":     newStringAttributeValue(fmt.Sprintf("pk-%04d", i)),
 			"sk":     newStringAttributeValue(fmt.Sprintf("%04d", i)),
