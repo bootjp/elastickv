@@ -327,6 +327,7 @@ func restartTransportTestNodesWithoutJoin(t *testing.T, ctx context.Context, nod
 		})
 		require.NoError(t, err, "%s must restart from durable membership without join peers", node.peer.ID)
 		node.engine = reopened
+		node.adminEngine.Store(reopened)
 	}
 }
 
@@ -377,7 +378,7 @@ func TestPromoteLearnerRejectsNonLearner(t *testing.T) {
 // validateConfState sees a learner-as-voter peers list and rejects
 // startup with errClusterMismatch. The fix is that
 // nextPeersAfterConfigChange annotates Peer.Suffrage from the
-// post-change ConfState before persistConfigState writes the file.
+// post-change ConfState before the apply path writes the file.
 func TestLearnerPeersFilePersistsSuffrageAcrossRestart(t *testing.T) {
 	t.Parallel()
 	nodes, peers := newTransportTestNodes(t, 2)

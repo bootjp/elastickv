@@ -160,9 +160,8 @@ func (p *Probe) memberResult(s raftengine.Status, configuration raftengine.Confi
 	if _, ok := voters[s.Leader.ID]; !ok {
 		return unavailable("leader_unknown")
 	}
-	if s.PendingConfChange {
-		return unavailable("membership_changing")
-	}
+	// Pending membership is an admin fence. Client readiness follows
+	// participation, local apply progress and leader contact.
 	return p.roleResult(s, age)
 }
 

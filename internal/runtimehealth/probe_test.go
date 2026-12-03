@@ -67,7 +67,6 @@ func TestReadinessRejectsUnusableMembers(t *testing.T) {
 		{"unknown contact", "leader_contact_stale", func(e *testEngine) { e.status.LastContact = -1 }},
 		{"stale contact", "leader_contact_stale", func(e *testEngine) { e.status.LastContact = DefaultContactTimeout + time.Second }},
 		{"election", "not_participating", func(e *testEngine) { e.status.State = raftengine.StateCandidate }},
-		{"configuration change", "membership_changing", func(e *testEngine) { e.status.PendingConfChange = true }},
 		{"unapplied snapshot", "catching_up", func(e *testEngine) { e.status.LastSnapshotIndex = 11 }},
 		{"startup backlog", "catching_up", func(e *testEngine) { e.status.CommitIndex = 20 }},
 		{"read failure", "configuration_unavailable", func(e *testEngine) { e.err = errors.New("private restore file and secret") }},
