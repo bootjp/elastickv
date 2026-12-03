@@ -7,6 +7,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,10 +31,15 @@ func TestVersionCASReaderFloorColdRestart(t *testing.T) {
 		require.Eventually(t, process.runtime.PublicReady, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 		native, ok := process.runtime.StateMachine.(interface{ NativeGroupIdentity() raftbootstrap.Identity })
 		require.True(t, ok)
-		policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), process.runtime.Store,
-			native.NativeGroupIdentity(),
-			process.runtime.Engine.Status().AppliedIndex)
-		require.NoError(t, err)
+		// The restarted owner is live: its status and durable projection can
+		// advance between reads. Require a consistent observed boundary.
+		var policy raftbootstrap.PolicyRecord
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var policyErr error
+			policy, policyErr = kv.LoadAppliedBootstrapPolicy(t.Context(), process.runtime.Store,
+				native.NativeGroupIdentity(), process.runtime.Engine.Status().AppliedIndex)
+			assert.NoError(c, policyErr)
+		}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 		require.Equal(t, raftbootstrap.PolicyAdoptionVersion, policy.Version)
 		active, err := kv.MigrationVersionRetirementEnabled(t.Context(), process.runtime.Store)
 		require.NoError(t, err)

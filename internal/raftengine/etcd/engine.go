@@ -2831,7 +2831,7 @@ func (e *Engine) skipDispatchMessage(msg raftpb.Message) bool {
 func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 	pd, ok := e.peerDispatchers[msg.GetTo()]
 	if !ok {
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, false)
 		return nil
 	}
 	ch := e.selectDispatchLaneForMessage(pd, msg)
@@ -2839,15 +2839,15 @@ func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 	// is already full. The len/cap check is safe here because this function is
 	// only ever called from the single engine event-loop goroutine.
 	if len(ch) >= cap(ch) {
-		if msg.GetType() == raftpb.MsgHeartbeatResp && e.coalesceHeartbeatResp(ch, msg) {
+		if msg.GetType() == raftpb.MsgHeartbeatResp && ch != pd.readIndexResp && e.coalesceHeartbeatResp(ch, msg) {
 			return nil
 		}
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, ch != nil)
 		return nil
 	}
 	dispatchReq, admitted := e.tryPrepareOwnedDispatchRequest(msg)
 	if !admitted {
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, false)
 		return nil
 	}
 	select {
@@ -2855,7 +2855,7 @@ func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 		return nil
 	default:
 		_ = dispatchReq.Close()
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, ch != nil)
 		return nil
 	}
 }
@@ -5339,10 +5339,11 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 			)
 		}
 	}
-	// Inform etcd/raft that the peer is unreachable so Progress transitions
-	// out of StateReplicate / StateSnapshot. Without this the leader keeps
-	// Progress stuck and never retries sendAppend/sendSnap for the peer,
-	// leaving the follower indefinitely stale even after heartbeats resume.
+	// A refused heartbeat leaves queued appends intact. Even a delayed
+	// refusal must not rewind the peer's current replication progress.
+	if req.msg.GetType() == raftpb.MsgHeartbeat && isHeartbeatIngressFull(dispatchErr) {
+		return
+	}
 	e.reportFailedDispatch(req.msg)
 }
 
@@ -5701,7 +5702,7 @@ func shouldLogDispatchEvent(count uint64) bool {
 	return count == 1 || count%128 == 0
 }
 
-func (e *Engine) recordDroppedDispatch(msg raftpb.Message) {
+func (e *Engine) recordDroppedDispatch(msg raftpb.Message, laneFull bool) {
 	count := e.dispatchDropCount.Add(1)
 	if shouldLogDispatchEvent(count) {
 		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
@@ -5712,6 +5713,11 @@ func (e *Engine) recordDroppedDispatch(msg raftpb.Message) {
 				"drop_count", count,
 			)
 		}
+	}
+	// A full heartbeat lane says nothing about the peer's append FIFO.
+	// Raft retries heartbeats (including pending reads) on its normal tick.
+	if laneFull && msg.GetType() == raftpb.MsgHeartbeat {
+		return
 	}
 	e.reportDroppedDispatch(msg)
 }
