@@ -551,18 +551,18 @@ type Engine struct {
 	leaderAcquiredCbsMu sync.Mutex
 	leaderAcquiredCbs   []leaderAcquiredSlot
 
-	pendingProposals    map[uint64]proposalRequest
-	pendingReads        map[uint64]readRequest
-	pendingReadBatches  map[uint64]*readIndexBatch
-	pendingConfigs      map[uint64]adminRequest
-	snapshotInFlight    bool
-	snapshotMemberSince map[uint64]uint64 // Retained for current members added after the snapshot base.
-	snapshotDemandIndex uint64            // Old snapshot lacked a current replication target.
-	snapshotRetryAt     time.Time
-	snapshotTerm        uint64
-	snapshotSendContext context.Context
-	snapshotSendCancel  context.CancelFunc
-	dispatchFn          func(context.Context, dispatchRequest) error
+	pendingProposals     map[uint64]proposalRequest
+	pendingReads         map[uint64]readRequest
+	pendingReadBatches   map[uint64]*readIndexBatch
+	pendingConfigs       map[uint64]adminRequest
+	snapshotInFlight     bool
+	snapshotMemberSince  map[uint64]uint64 // Retained for current members added after the snapshot base.
+	snapshotDemandByPeer map[uint64]uint64 // Minimum snapshot index required by each pending recipient.
+	snapshotRetryAt      time.Time
+	snapshotTerm         uint64
+	snapshotSendContext  context.Context
+	snapshotSendCancel   context.CancelFunc
+	dispatchFn           func(context.Context, dispatchRequest) error
 }
 
 type adminAction byte
@@ -2993,7 +2993,7 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 	}
 	e.snapshotConfigurations.reset(snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetConfState())
 	e.snapshotConfigurationReplayIndex = 0
-	e.snapshotDemandIndex = 0
+	e.snapshotDemandByPeer = nil
 	e.snapshotMemberSince = nil
 	e.applied = snapshot.GetMetadata().GetIndex()
 	e.appliedIndex.Store(snapshot.GetMetadata().GetIndex())
@@ -3163,7 +3163,7 @@ func (e *Engine) localSnapshotDue(currentIndex uint64) (catchUp, due bool) {
 	if e.applied <= currentIndex {
 		return false, false
 	}
-	catchUp = e.snapshotDemandIndex > currentIndex && e.rawNode != nil &&
+	catchUp = e.hasSnapshotDemand(currentIndex) && e.rawNode != nil &&
 		e.rawNode.BasicStatus().RaftState == etcdraft.StateLeader
 	if catchUp {
 		return true, !time.Now().Before(e.snapshotRetryAt)

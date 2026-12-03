@@ -21,12 +21,27 @@ func (e *Engine) deferSnapshotForNewMember(msg raftpb.Message) bool {
 	}
 	metadata := msg.GetSnapshot().GetMetadata()
 	to := msg.GetTo()
+	if _, ok := e.peers[to]; !ok {
+		return false
+	}
 	if metadata.GetIndex() >= e.snapshotMemberSince[to] && e.snapshotCanReachMember(metadata.GetConfState(), to) {
 		return false
 	}
-	e.snapshotDemandIndex = max(e.snapshotDemandIndex, e.currentConfigIndex())
+	if e.snapshotDemandByPeer == nil {
+		e.snapshotDemandByPeer = make(map[uint64]uint64)
+	}
+	e.snapshotDemandByPeer[to] = max(e.snapshotDemandByPeer[to], e.currentConfigIndex())
 	e.deferReadyDispatchReport(dispatchReport{to: to, msgType: raftpb.MsgSnap})
 	return true
+}
+
+func (e *Engine) hasSnapshotDemand(snapshotIndex uint64) bool {
+	for id, index := range e.snapshotDemandByPeer {
+		if index <= snapshotIndex {
+			delete(e.snapshotDemandByPeer, id)
+		}
+	}
+	return len(e.snapshotDemandByPeer) != 0
 }
 
 func (e *Engine) snapshotCanReachMember(conf *raftpb.ConfState, to uint64) bool {
@@ -134,6 +149,11 @@ func (e *Engine) recordSnapshotMemberChanges(index uint64, previous, current *ra
 	for id := range e.snapshotMemberSince {
 		if !slices.Contains(after, id) {
 			delete(e.snapshotMemberSince, id)
+		}
+	}
+	for id := range e.snapshotDemandByPeer {
+		if !slices.Contains(after, id) {
+			delete(e.snapshotDemandByPeer, id)
 		}
 	}
 	for _, id := range after {
