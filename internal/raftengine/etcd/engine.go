@@ -2129,7 +2129,7 @@ func (e *Engine) handleBlockingEvent(tick <-chan time.Time) (bool, error) { //no
 			return false, err
 		}
 	case req := <-e.proposeCh:
-		e.handleProposal(req)
+		e.handleProposalTurn(req, tick)
 	case req := <-e.readCh:
 		e.handleReadQueueWithTick(req, tick)
 	case req := <-e.adminCh:
@@ -2285,7 +2285,9 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		req.done <- proposalResult{err: errors.WithStack(errLeadershipTransferInProgress)}
 		return
 	}
-	e.storePendingProposal(req)
+	if !e.storePendingProposal(req) {
+		return
+	}
 	request := &raftengine.NativeRequest{Operation: raftengine.NativeProposal, Payload: req.payload, PayloadDigest: req.payloadDigest}
 	envelope := encodeProposalEnvelope(req.id, req.payload)
 	if err := e.withNative(req.ctx, request, func() error {
@@ -4475,11 +4477,16 @@ func (e *Engine) failPending(err error) {
 	}
 }
 
-func (e *Engine) storePendingProposal(req proposalRequest) {
+func (e *Engine) storePendingProposal(req proposalRequest) bool {
 	req.payload = nil
 	e.pending.Lock()
 	defer e.pending.Unlock()
+	if err := contextErr(req.ctx); err != nil {
+		req.done <- proposalResult{err: err}
+		return false
+	}
 	e.pendingProposals[req.id] = req
+	return true
 }
 
 func (e *Engine) popPendingProposal(id uint64) (proposalRequest, bool) {

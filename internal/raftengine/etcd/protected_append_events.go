@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
 
@@ -13,12 +14,14 @@ const (
 	protectedBatchRead protectedBatchEventKind = iota
 	protectedBatchAdmin
 	protectedBatchTick
+	protectedBatchProposal
 )
 
 type protectedBatchEvent struct {
-	kind  protectedBatchEventKind
-	read  readRequest
-	admin adminRequest
+	kind     protectedBatchEventKind
+	read     readRequest
+	admin    adminRequest
+	proposal proposalRequest
 }
 
 // Unbuffered reads/admin sends and synchronous Go timers report len zero even
@@ -47,6 +50,8 @@ func (e *Engine) handlePendingProtectedBatchEvent(tick <-chan time.Time) (bool, 
 		e.handleReadQueueWithTick(event.read, tick)
 	case protectedBatchAdmin:
 		e.handleAdmin(event.admin)
+	case protectedBatchProposal:
+		e.handleProposal(event.proposal)
 	case protectedBatchTick:
 		if err := e.withNative(context.Background(), nil, func() error { e.rawNode.Tick(); return nil }); err != nil {
 			return false, err
@@ -69,6 +74,14 @@ func (e *Engine) failPendingProtectedBatchEvent(err error) {
 	case protectedBatchAdmin:
 		e.pendingProtectedBatchEvent = nil
 		event.admin.done <- adminResult{err: err}
+	case protectedBatchProposal:
+		e.pendingProtectedBatchEvent = nil
+		// This request has not reached handleProposal or RawNode.Propose.
+		// Do not give it the ambiguous verdict of already-issued proposals.
+		if errors.Is(err, raftengine.ErrLeadershipLost) {
+			err = errors.WithStack(raftengine.ErrNotLeader)
+		}
+		event.proposal.done <- proposalResult{err: err}
 	case protectedBatchTick:
 		// Leadership loss cancels API waiters, not the owner's next Tick.
 	}
