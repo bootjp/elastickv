@@ -3,12 +3,14 @@ package etcd
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
 )
 
 // TestAddLearnerReplicatesWithoutCountingAsVoter is the headline M1
@@ -110,6 +112,7 @@ func TestPromoteLearnerSwapsRoleToVoter(t *testing.T) {
 	// learner having actually applied something.
 	var promoteIndex uint64
 	var promoteErr error
+	waitForPromotionConfiguration(t, leader.engine.Status, addIndex)
 	require.Eventually(t, func() bool {
 		promoteIndex, promoteErr = leader.engine.PromoteLearner(ctx, nodes[1].peer.ID, addIndex, warmResult.CommitIndex, false)
 		if promoteErr == nil {
@@ -267,12 +270,22 @@ func requireLearnerPromoted(
 	minAppliedIndex uint64,
 ) {
 	t.Helper()
+	waitForPromotionConfiguration(t, engine.Status, addIndex)
 	var promoteErr error
 	require.Eventually(t, func() bool {
 		_, promoteErr = engine.PromoteLearner(ctx, learnerID, addIndex, minAppliedIndex, false)
 		return promoteErr == nil || !errors.Is(promoteErr, errPromoteLearnerNotCaughtUp)
 	}, 5*time.Second, 20*time.Millisecond)
 	require.NoError(t, promoteErr)
+}
+
+// PromoteLearner checks the index and peer progress in the same Status
+// snapshot. Configuration can already list the member before that refresh.
+func waitForPromotionConfiguration(t *testing.T, status func() raftengine.Status, index uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return status().ConfigurationIndex == index
+	}, 5*time.Second, 20*time.Millisecond, "leader status must publish configuration %d", index)
 }
 
 func requireTransportNodeSuffrage(
@@ -360,11 +373,12 @@ func TestPromoteLearnerRejectsNonLearner(t *testing.T) {
 	require.NoError(t, openTransportTestNode(ctx, nodes[1], peers, false))
 
 	// Add as a regular voter, then attempt to promote — should fail.
-	_, err := leader.engine.AddVoter(ctx, nodes[1].peer.ID, nodes[1].peer.Address, 0)
+	addIndex, err := leader.engine.AddVoter(ctx, nodes[1].peer.ID, nodes[1].peer.Address, 0)
 	require.NoError(t, err)
 	waitForConfigSize(t, leader.engine, 2)
+	waitForPromotionConfiguration(t, leader.engine.Status, addIndex)
 
-	_, err = leader.engine.PromoteLearner(ctx, nodes[1].peer.ID, 0, 0, true)
+	_, err = leader.engine.PromoteLearner(ctx, nodes[1].peer.ID, addIndex, 0, true)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errPromoteLearnerNotLearner), "expected errPromoteLearnerNotLearner, got %v", err)
 }
@@ -499,9 +513,68 @@ func TestPromoteLearnerRejectsNotCaughtUp(t *testing.T) {
 
 	// Demand catch-up to a future index that has not been committed.
 	const unreachableIndex = uint64(1 << 60)
+	waitForPromotionConfiguration(t, leader.engine.Status, addIndex)
 	_, err = leader.engine.PromoteLearner(ctx, nodes[1].peer.ID, addIndex, unreachableIndex, false)
-	require.Error(t, err)
-	require.True(t, errors.Is(err, errPromoteLearnerNotCaughtUp), "expected errPromoteLearnerNotCaughtUp, got %v", err)
+	require.ErrorIs(t, err, errPromoteLearnerNotCaughtUp)
+}
+
+// The synchronous apply loop clears the entry identity after returning the
+// membership receipt and before refreshing Status for this Ready.
+type heldLearnerConfiguration struct {
+	testStateMachine
+	hold    bool
+	armed   chan struct{}
+	release chan struct{}
+}
+
+func (f *heldLearnerConfiguration) SetApplyEntryIdentity(id raftengine.AppliedEntryIdentity) {
+	f.hold = id.Type == int32(raftpb.EntryConfChange)
+}
+
+func (f *heldLearnerConfiguration) ClearApplyEntryIdentity() {
+	if f.hold {
+		select {
+		case <-f.armed:
+			<-f.release
+		default:
+		}
+	}
+}
+
+func TestPromoteLearnerAfterStatusPublication(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fsm := &heldLearnerConfiguration{armed: make(chan struct{}), release: make(chan struct{})}
+	engine, err := Open(ctx, OpenConfig{
+		NodeID: 1, LocalID: "n1", LocalAddress: "127.0.0.1:7001",
+		DataDir: t.TempDir(), Bootstrap: true, StateMachine: fsm,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	release := sync.OnceFunc(func() { close(fsm.release) })
+	t.Cleanup(release)
+	require.Eventually(t, func() bool { return engine.State() == raftengine.StateLeader }, 5*time.Second, 20*time.Millisecond)
+	close(fsm.armed)
+	addIndex, err := engine.AddLearner(ctx, "n2", "127.0.0.1:7002", 0)
+	require.NoError(t, err)
+	waitForConfigSize(t, engine, 2)
+
+	// Let the owner finish the Ready only after the wait has seen one stale
+	// snapshot. A wait that accepts the first observation leaves the owner
+	// paused, so promotion deterministically returns errConfigIndexMismatch.
+	observed := false
+	waitForPromotionConfiguration(t, func() raftengine.Status {
+		if observed {
+			release()
+		}
+		observed = true
+		return engine.Status()
+	}, addIndex)
+
+	const unreachableIndex = uint64(1 << 60)
+	_, err = engine.PromoteLearner(ctx, "n2", addIndex, unreachableIndex, false)
+	require.ErrorIs(t, err, errPromoteLearnerNotCaughtUp)
 }
 
 // TestJoinAsLearnerAlarmFiresWhenAddedAsVoter exercises the §4.5

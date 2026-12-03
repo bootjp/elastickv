@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 // The existing runtime client executes real Internal/FSM/store commands, not
@@ -134,17 +135,40 @@ func (r *resplitAcceptanceRuntime) migrate(t *testing.T, route, target uint64, s
 	started, err := r.client.StartSplitMigration(t.Context(), &pb.StartSplitMigrationRequest{
 		ExpectedCatalogVersion: snapshot.Version, RouteId: route, TargetGroupId: target, SplitKey: []byte(split)})
 	require.NoError(t, err)
+	parent, found := findRouteByID(snapshot.Routes, route)
+	require.True(t, found)
+	source := r.clients[parent.GroupID]
+	var previous distribution.SplitJob
+	var replay *pb.ExportRangeVersionsRequest
 	for range 200 {
-		require.NoError(t, r.server.RunSplitJobRunnerOnce(t.Context()))
-		job, found, loadErr := r.server.catalog.SplitJob(t.Context(), started.GetJobId())
-		require.NoError(t, loadErr)
-		require.True(t, found)
+		exports := len(source.exports)
+		err := r.server.RunSplitJobRunnerOnce(t.Context())
+		job := loadTransferJob(t, t.Context(), r.server.catalog, started.GetJobId())
+		// The service retries a bounded member RPC on a fresh tick. Only
+		// allow that recovery from an intact, initialized preflight batch.
+		if replay == nil && splitPreflightIncomplete(previous) && previous.TransferPreflightTS != 0 && errors.Is(err, context.DeadlineExceeded) {
+			require.NoError(t, t.Context().Err())
+			require.ErrorContains(t, err, "transfer guard member voter:")
+			require.Greater(t, len(source.exports), exports, "member probe must follow a preflight export")
+			require.True(t, distribution.SplitJobsEquivalent(previous, job), "expired probe advanced the durable job")
+			t.Logf("retrying preflight from its unchanged checkpoint: %s", err)
+			replay = source.exports[exports]
+			continue
+		}
+		require.NoError(t, err)
+		if replay != nil {
+			require.Greater(t, len(source.exports), exports)
+			require.True(t, proto.Equal(replay, source.exports[exports]), "retry must replay the uncheckpointed page")
+			require.True(t, preflightCheckpointChanged(previous, job) || job.TransferPreflightDone, "fresh tick must advance preflight")
+			replay = nil
+		}
 		for _, check := range afterTick {
 			check(job)
 		}
 		if job.Phase == distribution.SplitJobPhaseDone {
 			return job
 		}
+		previous = job
 	}
 	t.Fatal("bounded runner did not finish migration")
 	return distribution.SplitJob{}
