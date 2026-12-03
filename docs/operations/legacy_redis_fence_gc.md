@@ -1,31 +1,31 @@
-# 旧形式の Redis fence 回収
+# Legacy Redis fence garbage collection runbook
 
-`elastickv-legacy-fence-gc` は、候補一覧に含まれる旧形式の hash・list・set・zset の競合検証用 fence を対象とする。ドライランは対象の Raft リーダーから候補を照会する。適用は管理者認証、単一データグループによる全範囲の安定所有、Raft 構成の安定、全適用メンバーのプロトコル対応を必要とする。公開 `RawDelete` の内部キー制限も有効なまま運用する。
+`elastickv-legacy-fence-gc` processes legacy conflict fences for Redis hashes, lists, sets, and sorted sets from a candidate list. The dry run queries the target Raft leader. Applying a plan requires administrator authentication, stable ownership of the entire keyspace by one data group, a stable Raft configuration, and protocol support on every replica that applies the log. The public `RawDelete` endpoint continues to reject internal keys.
 
-適用時の安全条件と再開方式は [設計書](../design/2026_12_04_implemented_legacy_redis_fence_gc.md) を参照。
+See the [design document](../design/2026_12_04_implemented_legacy_redis_fence_gc.md) for the apply-time checks and resume protocol.
 
-PR #1596 の Raft 経由の tombstone と競合検証境界を再利用する。候補ごとに採取時点の正確な MVCC バージョンと、ドライランで観測した最新バージョンを照合する。適用時には候補の値・最新バージョン・論理キーの保護を再確認する。キー名にかかわらず、対応する論理キーのデータやメタデータが残る対象、Raft 適用前に再作成・更新された対象、旧形式と確認できない対象は保持する。適用済みの tombstone は従来のバックグラウンド GC がレプリカごとの保持境界と構成を確認して物理回収する。ディスク使用量にはコンパクション完了後に反映される。
+The CLI reuses the Raft tombstones and conflict-validation boundary introduced in PR #1596. For each candidate, it compares the exact MVCC version at capture with the latest version observed during the dry run. At apply time, it checks the candidate value, latest version, and protection for the logical key again. It retains fences when the associated logical key still has data or metadata, when the key was recreated or the fence was updated before Raft apply, or when it cannot confirm the legacy format. These rules apply to every key name. The existing background GC checks each replica's retention boundary and configuration before reclaiming the history physically. Disk usage reflects reclamation after compaction.
 
-## 入力と実行
+## Inputs and execution
 
-- `--candidates` に `candidates.hex.gz` を指定する。展開後は一行につき一件の16進内部キーで、改行込みのバイト列を SHA-256 で照合する。
-- `--manifest` に採取時の `dry-run.json` を指定する。`snapshot`、`candidate_count`、`hex_manifest_sha256` を読む。
-- `--checkpoint` に元の `checkpoint.json` を指定する。`Cursor` は処理済み行数で、`Deleted`、`Protected`、`Updated`、`Absent` の合計と一致する必要がある。旧形式のチェックポイントには候補 SHA がないため、オペレーターが同一ジョブの退避ファイルであることを確認する。計画は元のチェックポイントのバイト列の SHA-256 と候補 SHA-256 の両方に結び付く。
-- `--capture-db` と `--capture-snapshot` に、採取時の不変スナップショットから読み取り専用で開けるローカル `fsm.db` コピーと、マニフェストにあるスナップショット名を指定する。その DB の永続化済み Raft 適用インデックスとコミット HLC を使い、候補ごとの最新バージョンをポイント参照する。時刻から作った HLC 上限と他の Raft スナップショットの境界は使用対象外とする。
-- `--writer-evidence` に、旧形式の空値が Redis fence 書き込みに由来すると確認した JSON を渡す。現場で確認した書き込み経路や変更履歴の参照を `source` に記録する。確認できない場合は指定せずにドライランする。ファイルに記録する項目は次のとおり。
+- Pass `candidates.hex.gz` to `--candidates`. The decompressed file contains one hex-encoded internal key per line. The SHA-256 covers the decompressed bytes, including line endings.
+- Pass the original capture manifest, `dry-run.json`, to `--manifest`. The CLI reads `snapshot`, `candidate_count`, and `hex_manifest_sha256`.
+- Pass the original `checkpoint.json` to `--checkpoint`. `Cursor` is the number of processed rows and must equal the sum of `Deleted`, `Protected`, `Updated`, and `Absent`. The legacy checkpoint lacks a candidate digest, so verify that the two files came from the same job. The plan records both the SHA-256 of the exact checkpoint bytes and the candidate digest.
+- Pass a local, read-only copy of `fsm.db` from the immutable source snapshot to `--capture-db` and the snapshot name from the manifest to `--capture-snapshot`. The CLI uses the database's persisted Raft applied index and commit HLC and looks up the latest captured version of each candidate by key. Use the boundary from that database. A wall-clock-derived HLC ceiling or the boundary from another Raft snapshot cannot establish the capture boundary.
+- Pass JSON to `--writer-evidence` that attests that the legacy empty values came from Redis fence writes. In `source`, reference the reviewed write path or change history. If you cannot establish the provenance, omit this flag and run the dry run. The evidence file uses this format.
 
   ```json
   {
     "snapshot": "<manifest snapshot>",
     "candidate_sha256": "<manifest hex_manifest_sha256>",
     "legacy_redis_writer_only": true,
-    "source": "<運用記録や監査資料の参照先>"
+    "source": "<reference to operational records or audit evidence>"
   }
   ```
 
-同一 Raft データグループの新バージョンの全ノードで、管理者トークンと `ELASTICKV_LEGACY_REDIS_FENCE_GC=true` を設定する。管理者エンドポイントへの接続は TLS がデフォルト。管理者トークンのファイルはアクセスを制限する。`--plaintext-loopback` はローカルの隔離検証または認証済みのローカルトンネルで使う。
+Configure an admin token and set `ELASTICKV_LEGACY_REDIS_FENCE_GC=true` on every upgraded node in the Raft data group. The CLI uses TLS for admin connections by default. Restrict access to the admin token file. Use `--plaintext-loopback` for isolated local validation or through an authenticated local tunnel.
 
-```sh
+```bash
 go build ./cmd/elastickv-legacy-fence-gc
 
 common=(
@@ -44,48 +44,48 @@ common=(
   --rate 1 --max-batches 1
 ```
 
-ドライランの JSON に `eligible`、`protected`、`updated`、`absent`、`unknown` を出す。`--limit` は旧チェックポイント直後から調べる行数を制限する。計画には適用予定の候補とバージョンだけを記録する。適用は計画、元入力、根拠ファイルを再照合してから、最大16件ずつレート制限付きで進める。
+The dry-run JSON reports `eligible`, `protected`, `updated`, `absent`, and `unknown` counts. `--limit` caps the number of rows examined starting immediately after the old checkpoint. The plan records only candidates eligible for retirement and their versions. Apply revalidates the plan, original inputs, and evidence before sending rate-limited batches of up to 16 candidates.
 
-適用結果の `acknowledged` は計画に記録された候補の処理済み件数で、旧チェックポイントの行番号とは異なる。`retired` は Raft で tombstone を確定した件数で、`skipped_at_apply` は再照合で保持した件数。応答が失われた場合は、Raft に保存済みのカーソルとリクエストの SHA-256 で照合する。継続できない場合は同じ計画と SHA-256 で再実行する。リーダーが変わっても新しいリーダーから記録を読む。旧チェックポイントと候補一覧は入力として開く。
+In the apply result, `acknowledged` counts processed entries in the plan. The old checkpoint cursor counts rows in the original list. `retired` counts tombstones committed through Raft, and `skipped_at_apply` counts candidates retained after revalidation. If a response is lost, the CLI reconciles it using the cursor and request SHA-256 persisted through Raft. If the CLI stops, rerun it with the same plan and SHA-256. After a leader change, the CLI reads the receipt from the new leader. The original checkpoint and candidate list are read-only inputs.
 
-## 本番適用手順
+## Production rollout
 
-1. 旧削除ジョブの停止を確認する。NFS 移行後の運用ボリュームを含む PBS バックアップが正常に完了し、検証済みであることを確認する。対象と同じ復元点を隔離環境に戻し、Redis のサンプル読み取りと整合性を確認する。復元点とバックアップタスク ID を作業記録に残す。
-2. 全 Raft メンバーの更新と収束を確認する。サーバーの物理回収を担う単一グループ Redis fence GC を有効にする。バックアップと構成変更の時間帯を避ける。旧形式回収エントリを適用した後、対応前のバイナリへの切り戻しは担当者と復元・再参加手順を確認して計画する。旧バイナリは当該エントリの再生時に停止する。
-3. 平常負荷で10分間、全レプリカのローカルディスク空き、Raft の commit/applied index 差と追い付き時間、Redis `GET` と `SMEMBERS` の p95 を記録する。次の保守開始値を既存の監視 SLO と比較し、厳しい方を使う。最初の適用後も同じ観測窓を使う。
+1. Confirm that the old deletion job has stopped. Verify that the Proxmox Backup Server (PBS) backup completed successfully, passed verification, and includes the active volumes after the NFS migration. Restore the applicable recovery point in isolation and check sample Redis reads and data consistency. Record the recovery point and backup task ID.
+2. Confirm that all Raft members are upgraded and caught up. Enable the single-group Redis fence GC worker for physical reclamation. Schedule retirement outside backup windows and configuration changes. Coordinate the restore and rejoin procedure before planning a rollback to an older binary. A binary without legacy GC support halts when replaying a legacy retirement entry.
+3. Record a 10-minute baseline during normal load for each replica's free local disk, the Raft gap between commit and applied indexes and the catch-up time, and Redis `GET` and `SMEMBERS` p95 latency. Use the stricter of the initial limits below and the existing operational SLOs. Use the same observation window after the first apply.
 
-   | 指標 | 停止条件の初期値 |
+   | Signal | Initial stop condition |
    | --- | --- |
-   | 各レプリカのローカルディスク | 空きが 20% または 20 GiB のいずれかを下回る。予定するスナップショット一時領域を確保できない場合も停止する |
-   | Raft 適用遅延 | commit/applied 差が 1,000 エントリ、または追い付き時間が 5 秒を超える状態が 1 分続く |
-   | `GET` または `SMEMBERS` の p95 | 平常時の 1.25 倍または運用 SLO を超える状態が 1 分間隔で 3 回続く |
-   | 成否と運用状態 | 未照合の応答、リーダーやメンバーの変更、バックアップピン、監視欠測が発生する |
+   | Local disk on any replica | Free space drops below 20% or 20 GiB, or the replica lacks the temporary space needed for the planned snapshot. |
+   | Raft apply lag | The commit-to-applied gap exceeds 1,000 entries or the catch-up time exceeds 5 seconds for 1 minute. |
+   | `GET` or `SMEMBERS` p95 latency | Three consecutive one-minute observations exceed 1.25 times baseline or the operational SLO. |
+   | Apply and operational state | An apply response cannot be reconciled, the leader or membership changes, a backup pin becomes active, or monitoring data is missing. |
 
-4. 本番のドライランで各件数と根拠を確認し、少量の計画の SHA-256 を記録する。候補一覧の未処理件数は 3,963,366 件。ここから削除予定として認められる件数は、ドライランの判定で確定する。
-5. 平均毎秒1件以下、1バッチに限って開始する。1バッチでは最大16件をまとめて適用する。停止条件に達した場合は SIGINT で送信を止め、直前の適用を同じ計画で照合する。正常な状態が続き、Redis の読み取りとディスク回収の進み方を確認できたら、同じ計画を少量ずつ進める。
-6. 計画 SHA-256、出力 JSON、監視の時系列と適用済み件数を保管する。元データと旧 NFS の保全は別の運用作業として扱う。
+4. Review the production dry-run counts and evidence and record the SHA-256 of a small plan. The candidate list has 3,963,366 unprocessed rows. Use the dry run to determine how many of the examined candidates are eligible.
+5. Start with one batch at an average of no more than one candidate per second. A batch can apply up to 16 candidates together. If a stop condition is met, send SIGINT to stop issuing requests, then reconcile the last apply using the same plan. Continue with small batches from the same plan once the monitored signals remain stable and you have checked Redis reads and disk reclamation.
+6. Retain the plan SHA-256, JSON output, monitoring time series, and applied counts. Preserve the source data and handle retention of the old NFS storage through a separate operational procedure.
 
-## 隔離検証の記録
+## Isolated validation
 
-採取元スナップショットからコピーした `fsm.db` で永続化済み Raft 適用インデックスとコミット HLC を確認した。候補一覧の展開後 SHA-256 は採取記録に一致し、9,965,670 行のうち元チェックポイントは 6,002,304 行まで処理済みだった。
+The `fsm.db` copied from the source snapshot contained a persisted Raft applied index and commit HLC. The decompressed candidate list matched the SHA-256 in the capture record and contained 9,965,670 rows. The original checkpoint recorded 6,002,304 processed rows.
 
-実データの完全コピーでは Raft リーダーの起動を確認した。未解決のトランザクションが残り、安全条件により回収は0件だった。再試行時には元の候補一覧とチェックポイントの一時保管先を参照できず、実候補全体の判定件数は未確定。
+The full isolated copy elected a Raft leader. Unresolved transactions triggered the safety checks, and zero fences were retired. The original candidate list and checkpoint were unavailable in temporary storage on retry, so the classification totals for the full list remain unverified.
 
-同じ採取元の確定済みデータを新しい Raft 構成に復元した検証では、出所が明らかな対照用 fence 1件を CLI で回収した。論理キーが現存する検証用 fence 2件は、Raft 適用時にも保護された。全938論理キーの名前・型・値のハッシュと、照合対象の採取元 fence 19件は適用前後で一致した。この19件はドライランで14件が保護、5件が判定不能だった。
+A second isolated restore loaded the committed data from the same capture into a fresh Raft configuration. The CLI retired one control fence of known origin. Two test fences associated with live logical keys were protected at Raft apply. The names, types, and value hashes of all 938 logical Redis keys and the 19 source fences checked were identical before and after apply. The dry run classified 14 of those source fences as protected and 5 as unknown.
 
-### 合成データのドライランと適用
+### Synthetic dry run and apply
 
-以下は初回実装で確認した結果。現行の保護条件は、同じ接頭辞を持つ候補を使った Raft テストで確認した。
+The following results are from the initial implementation. A separate Raft test verifies the current protection rule using candidates with a shared key prefix.
 
-| データ | 照会 | 削除予定 | 保護 | 更新済み | 不在 | 判定不能 |
+| Data | Examined | Eligible | Protected | Updated | Absent | Unknown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 復元した合成スナップショット | 5 | 4 | 1 | 0 | 0 | 0 |
+| Restored synthetic snapshot | 5 | 4 | 1 | 0 | 0 | 0 |
 
-合成スナップショットのドライラン後に `SADD` で対象キーを再作成した。計画内の4件を Raft で処理し、3件を回収、再作成した1件を保持した。同じ計画の再実行は同じ確定結果を返した。`GET`、`SMEMBERS`、`HSET` / `HGET`、`RPUSH` / `LPOP`、`ZADD` / `ZSCORE` の応答を確認した。
+After the dry run, `SADD` recreated one of the keys. Raft processed all four planned candidates, retired three fences, and protected the fence for the recreated key. Reapplying the same plan returned the same committed result. The validation checked responses from `GET`, `SMEMBERS`, `HSET` and `HGET`, `RPUSH` and `LPOP`, and `ZADD` and `ZSCORE`.
 
-### テストと互換性
+### Tests and compatibility
 
-- 対象の Go テストで、候補確定後の論理キー再作成、バックアップピン中の停止、同じ接頭辞を持つ候補のうち論理キーが現存する fence の保護、3ノード間のリーダー交代後の再開、物理回収後の古い読み取りに対する競合検出を確認した。
-- メインの Jepsen は Java 21 と固定コミットの Redis サブモジュールで494テストが成功した。Redis サブモジュール単体は `jepsen.redis` 名前空間を解決できず停止した。
-- Protobuf の互換性チェックは変更前の `proto/` に対して成功した。全 Go テストは4分のパッケージ上限で複数パッケージがタイムアウトし、ファイルシステムのプロセス停止テストも失敗した。
-- 対象の Go パッケージに対する lint は指摘なしだった。
+- Targeted Go tests covered key recreation after planning, stopping under a backup pin, protecting a live logical key among candidates with a shared prefix, resuming after a leadership change in a three-node group, and detecting conflicts on stale reads after physical reclamation.
+- The main Jepsen harness passed 494 tests with Java 21 and the Redis submodule at its pinned commit. The standalone Redis submodule run stopped because it could not resolve the `jepsen.redis` namespace.
+- The Protobuf compatibility check passed against the pre-change `proto/`. The full Go suite reached the four-minute timeout in multiple packages and reported a filesystem process shutdown test failure.
+- Lint found no issues in the changed Go packages.
