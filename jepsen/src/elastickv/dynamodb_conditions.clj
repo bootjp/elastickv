@@ -153,7 +153,13 @@
    both within its call. An unknown write may execute once after its reply."
   [history]
   (when (some #(or (:condition-snapshot %) (:write-snapshot %)) history)
-    (let [valid? (append-witness history)]
+    (let [first-pass (append-witness history)
+          ;; Fault runs with many ambiguous writes can exhaust the shared
+          ;; 50k budget despite having a witness. Keep the fast first pass.
+          valid? (if (= :unknown first-pass)
+                   (binding [windows/*candidate-budget* 500000]
+                     (append-witness history))
+                   first-pass)]
       (case valid?
         true {:valid? true}
         false {:valid? false :reason :no-consistent-condition-history}

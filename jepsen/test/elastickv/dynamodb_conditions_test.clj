@@ -12,6 +12,18 @@
 
 (defn txn [p type & mops] {:process p :f :txn :type type :value (vec mops)})
 
+(deftest condition-verdict-retries-exhausted-witness-search
+  (let [write (txn 0 :invoke [:append 0 1])
+        read (txn 1 :invoke [:r 0 nil])
+        h [write (assoc write :type :ok :write-snapshot {0 nil})
+           read (assoc read :type :ok :value [[:r 0 [1]]])]]
+    (is (= :unknown
+           (binding [windows/*candidate-budget* 1]
+             (conditions/append-witness h))))
+    (is (= {:valid? true}
+           (binding [windows/*candidate-budget* 1]
+             (conditions/condition-verdict h))))))
+
 (deftest future-reads-prune-impossible-optional-append-prefixes
   (let [unknowns (mapcat (fn [i] [(txn i :invoke [:append 0 i])
                                 (txn i :info [:append 0 i])]) (range 12))
@@ -162,5 +174,7 @@
            (txn 1 :invoke [:append 0 3])
            (assoc (txn 1 :fail [:append 0 3]) :condition-snapshot {0 nil} :failed-keys [2])]]
     (is (false? (:valid? (conditions/condition-verdict h))))
-    (is (= :unknown (:valid? (binding [elastickv.history-windows/*candidate-budget* 0]
-                               (conditions/condition-verdict h)))))))
+    (is (= :unknown (binding [windows/*candidate-budget* 0]
+                      (conditions/append-witness h))))
+    (is (false? (:valid? (binding [windows/*candidate-budget* 0]
+                           (conditions/condition-verdict h)))))))
