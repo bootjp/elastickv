@@ -1754,8 +1754,11 @@ func (s *pebbleStore) appendVisibleProperPrefixScanKeys(
 
 func (s *pebbleStore) visibleExactKeyAt(ctx context.Context, reader pebbleIteratorProvider, key []byte, ts uint64) (bool, error) {
 	upperBound := keyUpperBound(key)
+	// Newer versions sort before this seek key. Starting at the read
+	// timestamp also skips prefix extensions before any eligible version.
+	seek := encodeKey(key, ts)
 	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(key, math.MaxUint64),
+		LowerBound: seek,
 		UpperBound: upperBound,
 	})
 	if err != nil {
@@ -1763,7 +1766,7 @@ func (s *pebbleStore) visibleExactKeyAt(ctx context.Context, reader pebbleIterat
 	}
 	defer iter.Close()
 
-	for iter.SeekGE(encodeKey(key, math.MaxUint64)); skipPebbleMetadataForward(iter); iter.Next() {
+	for iter.SeekGE(seek); skipPebbleMetadataForward(iter); iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
 		}

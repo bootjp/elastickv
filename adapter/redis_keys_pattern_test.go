@@ -2,9 +2,11 @@ package adapter
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -86,9 +88,96 @@ type tsTrackingStore struct {
 	scanTS []uint64
 }
 
-func (s *tsTrackingStore) ScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+func (s *tsTrackingStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
 	s.scanTS = append(s.scanTS, ts)
+	return s.MVCCStore.ScanKeysAt(ctx, start, end, limit, ts)
+}
+
+type redisKeysScanStore struct {
+	store.MVCCStore
+	valueScans int
+	keyLimits  []int
+	keyReadTS  []uint64
+}
+
+func (s *redisKeysScanStore) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	s.valueScans++
 	return s.MVCCStore.ScanAt(ctx, start, end, limit, ts)
+}
+
+func (s *redisKeysScanStore) ScanKeysAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error) {
+	s.keyLimits = append(s.keyLimits, limit)
+	s.keyReadTS = append(s.keyReadTS, ts)
+	return s.MVCCStore.ScanKeysAt(ctx, start, end, limit, ts)
+}
+
+func TestRedisKeysPagesWithoutReadingInternalValues(t *testing.T) {
+	t.Parallel()
+	s, _ := redisPropagationServer(t)
+	ctx := t.Context()
+	for i := range 2047 {
+		key := redisTxnWideZSetFenceKey(fmt.Appendf(nil, "old-%05d", i))
+		require.NoError(t, s.store.PutAt(ctx, key, nil, uint64(i+1), 0))
+	}
+	redisPropagationCommand(t, s, cmdSet, "visible", "value")
+	redisPropagationCommand(t, s, cmdSet, "visible\x00next", "value")
+	tracked := &redisKeysScanStore{MVCCStore: s.store}
+	s.store = tracked
+
+	commands := []struct {
+		args []string
+		want string
+	}{
+		{[]string{cmdKeys, "*"}, "*2\r\n$7\r\nvisible\r\n$12\r\nvisible\x00next\r\n"},
+		{[]string{cmdScan, "0", "COUNT", "1"}, "*2\r\n$1\r\n1\r\n*1\r\n$7\r\nvisible\r\n"},
+		{[]string{cmdDBSize}, ":2\r\n"},
+	}
+	for _, command := range commands {
+		tracked.keyLimits = nil
+		tracked.keyReadTS = nil
+		reply := redisPropagationCommand(t, s, command.args...)
+		require.Equal(t, command.want, reply.raw.String())
+		require.Zero(t, tracked.valueScans)
+		require.Greater(t, len(tracked.keyLimits), 1)
+		for i, limit := range tracked.keyLimits {
+			require.LessOrEqual(t, limit, redisKeysScanPageSize)
+			require.Equal(t, tracked.keyReadTS[0], tracked.keyReadTS[i])
+		}
+	}
+}
+
+func TestLocalKeysPatternContinuesAcrossPhysicalPrefixesAndShards(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	first, second := store.NewMVCCStore(), store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, first.Close()); require.NoError(t, second.Close()) })
+	routes := distribution.NewEngine()
+	require.NoError(t, routes.ApplySnapshot(distribution.CatalogSnapshot{
+		Version: 1,
+		Routes: []distribution.RouteDescriptor{
+			{RouteID: 1, End: []byte("m"), GroupID: 1, State: distribution.RouteStateActive},
+			{RouteID: 2, Start: []byte("m"), GroupID: 2, State: distribution.RouteStateActive},
+		},
+	}))
+	// The fences make the second page start inside an internal namespace.
+	// The Redis record on the other shard is physically below that shard's lower route bound.
+	for i := range redisKeysScanPageSize {
+		key := redisTxnWideSetFenceKey(fmt.Appendf(nil, "a-%05d", i))
+		require.NoError(t, first.PutAt(ctx, key, nil, uint64(i+1), 0))
+	}
+	readTS := uint64(redisKeysScanPageSize + 1)
+	require.NoError(t, first.PutAt(ctx, []byte("a-visible"), []byte("v"), readTS, 0))
+	// Use a stream meta record, whose physical prefix sorts after the fence prefix.
+	// It is still before the second shard's logical lower bound.
+	require.NoError(t, second.PutAt(ctx, store.StreamMetaKey([]byte("z-stream")), []byte("v"), readTS, 0))
+	shards := kv.NewShardStore(routes, map[uint64]*kv.ShardGroup{1: {Store: first}, 2: {Store: second}})
+	request := kv.NewReadRequest(ctx, nil, shards, nil)
+	defer request.Close()
+	snapshot, err := request.Historical(request.Context(), readTS)
+	require.NoError(t, err)
+	keys := make(map[string][]byte)
+	require.NoError(t, collectUserKeysInRange(request.Context(), request, snapshot, nil, nil, []byte("*"), keys))
+	require.Equal(t, map[string][]byte{"a-visible": []byte("a-visible"), "z-stream": []byte("z-stream")}, keys)
 }
 
 func TestPatternScanBounds(t *testing.T) {
@@ -152,19 +241,19 @@ func TestMatchesAsteriskPattern(t *testing.T) {
 func TestCollectUserKeys_FiltersByPattern(t *testing.T) {
 	t.Parallel()
 
-	r := &RedisServer{}
-	kvs := []*store.KVPair{
-		{Key: []byte("test:key"), Value: []byte("v")},
-		{Key: []byte("toast:key"), Value: []byte("v")},
-		{Key: store.ListMetaKey([]byte("test:list")), Value: []byte("m")},
-		{Key: store.ListItemKey([]byte("test:list"), 1), Value: []byte("i")},
-		{Key: redisTxnWideHashFenceKey([]byte("test:hash")), Value: []byte("1")},
-		{Key: redisTxnWideSetFenceKey([]byte("test:set")), Value: []byte("1")},
-		{Key: redisTxnWideListFenceKey([]byte("test:list")), Value: []byte("1")},
-		{Key: redisTxnWideZSetFenceKey([]byte("test:zset")), Value: []byte("1")},
+	rows := [][]byte{
+		[]byte("test:key"),
+		[]byte("toast:key"),
+		store.ListMetaKey([]byte("test:list")),
+		store.ListItemKey([]byte("test:list"), 1),
+		redisTxnWideHashFenceKey([]byte("test:hash")),
+		redisTxnWideSetFenceKey([]byte("test:set")),
+		redisTxnWideListFenceKey([]byte("test:list")),
+		redisTxnWideZSetFenceKey([]byte("test:zset")),
 	}
 
-	keys := r.collectUserKeys(kvs, []byte("test*"))
+	keys := make(map[string][]byte)
+	collectUserKeys(keys, rows, []byte("test*"))
 	require.Len(t, keys, 2)
 	require.Contains(t, keys, "test:key")
 	require.Contains(t, keys, "test:list")

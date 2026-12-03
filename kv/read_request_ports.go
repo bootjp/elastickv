@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/bootjp/elastickv/store"
@@ -46,6 +47,22 @@ func (r *ReadRequest) ScanKeys(ctx context.Context, snapshot ReadSnapshot, start
 			return nil, errors.New("snapshot store does not support ScanKeysAt")
 		}
 		return reader.ScanKeysAt(ctx, start, end, limit, timestamp)
+	})
+}
+
+// ScanKeysPage keeps the original range scope when the physical cursor advances.
+func (r *ReadRequest) ScanKeysPage(ctx context.Context, snapshot ReadSnapshot, start, cursor, end []byte, limit int) ([][]byte, error) {
+	if bytes.Compare(cursor, start) < 0 || (end != nil && bytes.Compare(cursor, end) >= 0) {
+		return nil, errors.WithStack(ErrReadSnapshotKeyScope)
+	}
+	reader, ok := r.st.(interface {
+		ScanKeysPageAt(context.Context, []byte, []byte, []byte, int, uint64) ([][]byte, error)
+	})
+	if !ok {
+		return r.ScanKeys(ctx, snapshot, cursor, end, limit)
+	}
+	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateRangeScope(snapshot, start, end, 0) }, func(timestamp uint64) ([][]byte, error) {
+		return reader.ScanKeysPageAt(ctx, start, cursor, end, limit, timestamp)
 	})
 }
 

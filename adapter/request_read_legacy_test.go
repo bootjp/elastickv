@@ -77,7 +77,6 @@ var legacyRequestReadScopes = map[string]bool{
 	"redis_hash_cmds.go:hdelTxn":                                   true,
 	"redis_hash_cmds.go:readHashFieldInt":                          true,
 	"redis_hash_cmds.go:resolveHashFieldDelElems":                  true,
-	"redis_keys.go:localKeysPattern":                               true,
 	"redis_lists.go:buildListPopElems":                             true,
 	"redis_lists.go:fetchListRange":                                true,
 	"redis_lists.go:loadListMetaAt":                                true,
