@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/objstorage"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/cockroachdb/pebble/v2/vfs/errorfs"
 	"github.com/stretchr/testify/require"
@@ -119,6 +121,10 @@ func TestOwnerSnapshotEncryptedAdoptedCut(t *testing.T) {
 	}
 	wantRows := rows(src)
 	snap := captureOwnedForTest(t, src)
+	owned, ok := snap.(*ownedPebbleSnapshot)
+	require.True(t, ok)
+	var scratch snapshotScratchFiles
+	owned.newWritable = scratch.record(owned.newWritable)
 	require.NoError(t, src.ApplyMutationsRaftAt(ctx, raftEntryPut("history", "future"), nil, 40, 40, 6))
 	reclaimed, err := src.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
 	require.NoError(t, err)
@@ -134,7 +140,10 @@ func TestOwnerSnapshotEncryptedAdoptedCut(t *testing.T) {
 	require.NoError(t, snap.Close())
 	manifest, err := readPebbleSSTIngestManifest(bytes.NewReader(raw.Bytes()))
 	require.NoError(t, err)
-	require.Greater(t, len(manifest.Files), 1)
+	scratch.requireFinished(t, manifest, 0)
+	artifacts, err := filepath.Glob(src.dir + "-sst-ingest-*")
+	require.NoError(t, err)
+	require.Empty(t, artifacts)
 	require.Equal(t, uint64(25), manifest.LastCommitTS)
 	require.Equal(t, uint64(2), manifest.MinRetainedTS)
 	require.Equal(t, uint64(3), manifest.PendingMinRetainedTS)
@@ -191,6 +200,21 @@ func TestOwnerSnapshotAppliedIndexPresence(t *testing.T) {
 	}
 }
 
+func TestOwnerSnapshotSSTDisabledSkipsScratch(t *testing.T) {
+	src := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(false))
+	writeSSTSnapshotTestData(t, src)
+	snap, ok := captureOwnedForTest(t, src).(*ownedPebbleSnapshot)
+	require.True(t, ok)
+	var scratch snapshotScratchFiles
+	snap.newWritable = scratch.record(snap.newWritable)
+	var raw bytes.Buffer
+	n, err := snap.WriteTo(&raw)
+	require.NoError(t, err)
+	require.EqualValues(t, raw.Len(), n)
+	require.True(t, bytes.HasPrefix(raw.Bytes(), pebbleSnapshotMagic[:]))
+	require.Empty(t, scratch)
+}
+
 func TestOwnerSnapshotNativeFallbackCut(t *testing.T) {
 	src := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(true))
 	require.NoError(t, src.ApplyMutationsRaftAt(t.Context(), raftEntryPut("key", "captured"), nil, 10, 10, 7))
@@ -213,6 +237,47 @@ func TestOwnerSnapshotNativeFallbackCut(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, uint64(7), idx)
+}
+
+func TestOwnerSnapshotFallbackAfterScratchFinishFailure(t *testing.T) {
+	src := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(true), withSSTIngestTargetFileBytesForTest(1))
+	require.NoError(t, src.ApplyMutationsRaftAt(t.Context(), raftEntryPut("key", "cut"), nil, 10, 10, 7))
+	snap, ok := captureOwnedForTest(t, src).(*ownedPebbleSnapshot)
+	require.True(t, ok)
+	var want bytes.Buffer
+	native := &pebbleSnapshot{snapshot: snap.pin, lastCommitTS: 10}
+	_, err := native.WriteTo(&want)
+	require.NoError(t, err)
+	require.NoError(t, src.ApplyMutationsRaftAt(t.Context(), raftEntryPut("key", "later"), nil, 20, 20, 8))
+
+	var files snapshotScratchFiles
+	record := files.record(snap.newWritable)
+	snap.newWritable = func(f vfs.File) objstorage.Writable {
+		w := record(f)
+		if len(files) == 2 {
+			files[1].closeErr = errors.New("second SST finish")
+		}
+		return w
+	}
+	var raw bytes.Buffer
+	n, err := snap.WriteTo(&raw)
+	require.NoError(t, err)
+	require.EqualValues(t, want.Len(), n)
+	require.Equal(t, want.Bytes(), raw.Bytes())
+	require.Len(t, files, 2)
+	for _, f := range files {
+		require.Positive(t, f.writes)
+		require.Equal(t, 1, f.closes)
+		require.Zero(t, f.syncs)
+	}
+	artifacts, err := filepath.Glob(src.dir + "-sst-*")
+	require.NoError(t, err)
+	require.Empty(t, artifacts)
+	require.NoError(t, snap.Close())
+	require.NoError(t, src.Restore(bytes.NewReader(raw.Bytes())))
+	value, err := src.GetAt(t.Context(), []byte("key"), 20)
+	require.NoError(t, err)
+	require.Equal(t, "cut", string(value))
 }
 
 // Stop on the first output byte, with the worker and its bundle still live.
@@ -266,13 +331,19 @@ func TestOwnerSnapshotApplyDuringWriteAndRetire(t *testing.T) {
 	require.Zero(t, n)
 }
 
-type failAfterSnapshotMagic struct {
+type failingSnapshotOutput struct {
 	bytes.Buffer
-	failed bool
+	failAfterManifest bool
+	failed            bool
 }
 
-func (w *failAfterSnapshotMagic) Write(p []byte) (int, error) {
-	if !w.failed && w.Len() == len(pebbleSSTIngestSnapshotMagic) {
+func (w *failingSnapshotOutput) Write(p []byte) (int, error) {
+	fail := w.Len() == len(pebbleSSTIngestSnapshotMagic)
+	if w.failAfterManifest {
+		_, err := readPebbleSSTIngestManifest(bytes.NewReader(w.Bytes()))
+		fail = err == nil
+	}
+	if !w.failed && fail {
 		w.failed = true
 		n, _ := w.Buffer.Write(p[:1])
 		return n, io.ErrClosedPipe
@@ -292,7 +363,7 @@ func TestOwnerSnapshotAbandonAndPartialWrite(t *testing.T) {
 	require.Zero(t, n)
 
 	snap := captureOwnedForTest(t, src)
-	out := &failAfterSnapshotMagic{}
+	out := &failingSnapshotOutput{}
 	n, err = snap.WriteTo(out)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 	require.EqualValues(t, len(pebbleSSTIngestSnapshotMagic)+1, n)
@@ -301,4 +372,25 @@ func TestOwnerSnapshotAbandonAndPartialWrite(t *testing.T) {
 	artifacts, err := filepath.Glob(src.dir + "-sst-*")
 	require.NoError(t, err)
 	require.Empty(t, artifacts)
+}
+
+func TestOwnerSnapshotPartialSSTFileWrite(t *testing.T) {
+	src := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(true))
+	writeSSTSnapshotTestData(t, src)
+	snap := captureOwnedForTest(t, src)
+	out := &failingSnapshotOutput{failAfterManifest: true}
+	n, err := snap.WriteTo(out)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.EqualValues(t, out.Len(), n)
+	r := bytes.NewReader(out.Bytes())
+	manifest, err := readPebbleSSTIngestManifest(r)
+	require.NoError(t, err)
+	require.NotEmpty(t, manifest.Files)
+	require.Greater(t, manifest.Files[0].Size, int64(1))
+	require.Equal(t, 1, r.Len(), "only the first byte of the first SST was accepted")
+	artifacts, err := filepath.Glob(src.dir + "-sst-*")
+	require.NoError(t, err)
+	require.Empty(t, artifacts)
+	require.NoError(t, snap.Close())
+	require.Zero(t, src.ownedSnapshotPins.Load())
 }

@@ -23,6 +23,7 @@ func (s *pebbleStore) CaptureOwnerSnapshot() (Snapshot, error) {
 	defer s.dbMu.RUnlock()
 	s.ownedSnapshotPins.Add(1)
 	return &ownedPebbleSnapshot{
+		newWritable:        newTransientSnapshotWritable,
 		owner:              s,
 		pin:                s.db.NewSnapshot(),
 		format:             s.db.TableFormat(),
@@ -35,6 +36,7 @@ func (s *pebbleStore) CaptureOwnerSnapshot() (Snapshot, error) {
 }
 
 type ownedPebbleSnapshot struct {
+	newWritable        snapshotWritableConstructor
 	mu                 sync.Mutex // orders serialization and release of the pin
 	owner              *pebbleStore
 	pin                *pebble.Snapshot
@@ -59,7 +61,7 @@ func (s *ownedPebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 			return 0, err
 		}
 		dir := filepath.Clean(s.storeDir)
-		bundle, err := buildSnapshotSSTs(s.pin, s.format, filepath.Dir(dir), filepath.Base(dir)+"-sst-ingest-", metadata, s.targetFileBytes, s.disableCompression)
+		bundle, err := buildSnapshotSSTs(s.pin, s.format, filepath.Dir(dir), filepath.Base(dir)+"-sst-ingest-", metadata, s.targetFileBytes, s.disableCompression, s.newWritable)
 		if err == nil {
 			defer bundle.Close()
 			return bundle.WriteTo(w)

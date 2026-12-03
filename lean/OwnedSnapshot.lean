@@ -895,6 +895,207 @@ theorem live_rows_mix_two_cuts :
 
 end NegativeControls
 
+namespace Scratch
+
+/-! Refinement for the SST branch of ownedPebbleSnapshot.WriteTo, under the
+file-backed synchronous Raft owner. The scratch directory is fresh and private
+to this worker. Each successful Finish flushes and closes the writable. Until
+power loss the two opens of that closed file see its complete bytes. These are
+Go/filesystem contracts. In particular, writeFileTo checks length only.
+
+`files` lists the bytes inspected for each manifest entry in rotation order.
+We retain the whole hash input as a proof witness. The Go manifest stores a
+digest and size. `decodeRows` specifies the logical rows of an ordered SST
+bundle at the captured format. Successful completion of the pinned iteration
+must supply all of those rows, including for a zero-file export. -/
+abbrev Bytes := List UInt8
+abbrev Files := List Bytes
+/-- Decode a complete bundle using only its table format and bytes. -/
+abbrev Decoder := Nat → Files → Option (List Nat)
+
+inductive ScratchFiles
+  | absent
+  | building (files : Files)
+  | writing (files : Files) (pending : Bytes)
+  | closed (files : Files) (bytes : Bytes)
+  | copying (inspected copied remaining : Files)
+  | buildError
+  | streamError
+  | spent (files : Files)
+
+/-- Local steps hold the worker pin. There is one writable at a time. Closing
+freezes its contents, inspection appends its bytes, and the streaming reader
+consumes these immutable files in manifest order. There is no physical scratch
+Sync premise. A finite prefix may stop before any successful return. -/
+inductive Work (decodeRows : Decoder) (p : Pin) : ScratchFiles → ScratchFiles → Prop
+  | beginBuild : Work decodeRows p .absent (.building [])
+  | create : Work decodeRows p (.building fs) (.writing fs [])
+  | write (chunk : Bytes) : Work decodeRows p (.writing fs buf) (.writing fs (buf ++ chunk))
+  | finish : Work decodeRows p (.writing fs buf) (.closed fs buf)
+  | inspect : Work decodeRows p (.closed fs buf) (.building (fs ++ [buf]))
+  | beginCopy (complete : decodeRows p.cut.manifest.tableFormat fs = some p.cut.rows) :
+      Work decodeRows p (.building fs) (.copying fs [] fs)
+  | read : Work decodeRows p (.copying fs copied (bytes :: rest))
+      (.copying fs (copied ++ [bytes]) rest)
+  | createError : Work decodeRows p (.building fs) .buildError
+  | writableError : Work decodeRows p (.writing fs buf) .buildError
+  | inspectError : Work decodeRows p (.closed fs buf) .buildError
+  | copyError : Work decodeRows p (.copying fs copied rest) .streamError
+
+def ScratchFiles.Coherent (decodeRows : Decoder) (p : Pin) : ScratchFiles → Prop
+  | .copying fs copied rest =>
+      fs = copied ++ rest ∧ decodeRows p.cut.manifest.tableFormat fs = some p.cut.rows
+  | _ => True
+
+theorem Work.coherent (h : Work dec p x y) (prior : x.Coherent dec p) : y.Coherent dec p := by
+  cases h <;> simp_all [ScratchFiles.Coherent, List.append_assoc]
+  case read => exact prior.1 ▸ prior.2
+
+structure Machine where
+  phase : Phase
+  state : State
+  scratch : ScratchFiles
+
+def Machine.Coherent (m : Machine) (dec : Decoder) : Prop :=
+  match m.phase with
+  | .worker p _ => m.scratch.Coherent dec p
+  | _ => True
+
+/-- All non-write protocol transitions retain their original guards. A
+foreground transition can run between any two reads. Leaving a phase drops
+the worker's scratch reference, including on abort with a leftover orphan. -/
+inductive Move (dec : Decoder) : Machine → Option Event → Machine → Prop
+  | protocol (h : Step q s e q' s') (other : ∀ id, e ≠ .write id) :
+      Move dec ⟨q, s, x⟩ (some e) ⟨q', s', if q = q' then x else .absent⟩
+  | metadata : Move dec ⟨.worker p .temp, s, .absent⟩ (some (.write p.ticket))
+      ⟨.worker p (.manifest p.cut.manifest), s, .absent⟩
+  | work (h : Work dec p x y) : Move dec ⟨.worker p (.manifest p.cut.manifest), s, x⟩ none
+      ⟨.worker p (.manifest p.cut.manifest), s, y⟩
+  | serialize (payload : dec p.cut.manifest.tableFormat copied = some rows) :
+      Move dec ⟨.worker p (.manifest p.cut.manifest), s, .copying fs copied []⟩
+        (some (.write p.ticket))
+        ⟨.worker p (.bytes .crc ⟨p.cut.manifest, rows⟩), s, .spent fs⟩
+  -- Before bundle.WriteTo, a build error permits the existing same-pin native
+  -- payload under the captured header. A partial stream has no such edge.
+  | nativeFallback : Move dec ⟨.worker p (.manifest p.cut.manifest), s, .buildError⟩
+      (some (.write p.ticket)) ⟨.worker p (.bytes .crc p.cut), s, .absent⟩
+  | remove : Move dec ⟨.worker p (.bytes .crc c), s, .spent fs⟩ none
+      ⟨.worker p (.bytes .crc c), s, .absent⟩
+  -- Only the four outer-file steps start at a Buffer.bytes. Cleanup is
+  -- best effort and cannot prevent or authorize the outer durability steps.
+  | outer (h : Write p (.bytes stage c) b) :
+      Move dec ⟨.worker p (.bytes stage c), s, x⟩ (some (.write p.ticket)) ⟨.worker p b, s, .absent⟩
+
+private theorem absent_coherent (q : Phase) : (Machine.mk q s .absent).Coherent dec := by
+  cases q <;> trivial
+
+theorem Move.coherent (h : Move dec m e n) (prior : m.Coherent dec) : n.Coherent dec := by
+  cases h with
+  | protocol =>
+    split
+    · subst_vars
+      exact prior
+    · exact absent_coherent _
+  | work h => exact h.coherent prior
+  | metadata | serialize | nativeFallback | remove | outer => trivial
+
+/-- At the serialization boundary the independently accumulated read inputs
+are identical and the emitted rows are the captured rows. Digest collisions
+and equal lengths are immaterial to this argument. -/
+theorem complete_copy {dec : Decoder} (ok : (ScratchFiles.copying fs copied []).Coherent dec p)
+    (payload : dec p.cut.manifest.tableFormat copied = some rows) : fs = copied ∧ rows = p.cut.rows := by
+  obtain ⟨same, complete⟩ := ok
+  simp only [List.append_nil] at same
+  exact ⟨same, Option.some.inj (payload.symm.trans (same ▸ complete))⟩
+
+theorem Move.project (h : Move dec m e n) (ok : m.Coherent dec) :
+    match e with
+    | none => m.phase = n.phase ∧ m.state = n.state
+    | some event => Step m.phase m.state event n.phase n.state := by
+  cases h with
+  | work | remove => exact ⟨rfl, rfl⟩
+  | protocol step _ => exact step
+  | metadata => exact .write .metadata
+  | serialize payload =>
+    obtain ⟨_, rfl⟩ := complete_copy ok payload
+    exact .write .rowsCRC
+  | nativeFallback => exact .write .rowsCRC
+  | outer h => exact .write h
+
+theorem local_observations (h : Move dec m none n) (c : Cut) (i : Nat) :
+    n.state.disk = m.state.disk ∧ (Recover n.phase n.state c ↔ Recover m.phase m.state c) ∧
+    (AckCovered n.state c i ↔ AckCovered m.state c i) := by
+  cases h <;> exact ⟨rfl, Iff.rfl, Iff.rfl⟩
+
+/-- A finite concrete execution logs only its observable events. Local steps
+are still present in the derivation, including failed and incomplete builds. -/
+inductive Trace (dec : Decoder) : Machine → List Event → Machine → Prop
+  | nil : Trace dec m [] m
+  | snoc : Trace dec m es n → Move dec n e t → Trace dec m (es ++ e.toList) t
+
+theorem Trace.refines (h : Trace dec m es n) (start : m.Coherent dec) :
+    Run m.phase m.state es n.phase n.state ∧ n.Coherent dec := by
+  induction h with
+  | nil => exact ⟨.nil, start⟩
+  | snoc earlier move ih =>
+    obtain ⟨run, ok⟩ := ih
+    refine ⟨?_, move.coherent ok⟩
+    have proj := move.project ok
+    cases ‹Option Event› with
+    | none => simpa [← proj.1, ← proj.2] using run
+    | some event => exact run.snoc proj
+
+/-- Rotation witness: hash each finished SST before creating the next. Both
+files are later copied into one payload. At removal the outer flush and both
+durability barriers are still outstanding. -/
+theorem two_file_export (p : Pin) (s : State) (first second : Bytes)
+    (complete : dec p.cut.manifest.tableFormat [first, second] = some p.cut.rows) :
+    Trace dec ⟨.worker p .temp, s, .absent⟩ [.write p.ticket, .write p.ticket]
+      ⟨.worker p (.bytes .crc p.cut), s, .absent⟩ := by
+  have start := Trace.nil (dec := dec) (m := ⟨.worker p .temp, s, .absent⟩)
+  have build := (start.snoc .metadata).snoc (.work .beginBuild)
+  have a := (build.snoc (.work .create)).snoc (.work (.write first))
+  have inspected := (a.snoc (.work .finish)).snoc (.work .inspect)
+  have b := (inspected.snoc (.work .create)).snoc (.work (.write second))
+  have bundle := (b.snoc (.work .finish)).snoc (.work .inspect)
+  have stream := bundle.snoc (.work (.beginCopy complete))
+  have copied := (stream.snoc (.work .read)).snoc (.work .read)
+  exact (copied.snoc (.serialize complete)).snoc .remove
+
+/-- After a partial bundle write fails, neither the SST success edge nor the
+native fallback is available. The protocol can still record the pin close or
+close failure, or crash at this prefix. -/
+theorem stream_error_blocks_write (ticket : Nat) :
+    ¬ Move dec ⟨.worker p (.manifest p.cut.manifest), s, .streamError⟩ (some (.write ticket)) n := by
+  intro move
+  cases move with
+  | protocol _ other => exact other ticket rfl
+
+/-- Power loss discards every scratch byte. This is a crash observation only:
+the old worker never resumes. Retain the crash site for Recover.duringSave. -/
+def powerLoss (m : Machine) : Machine := { m with scratch := .absent }
+
+theorem powerLoss_observations (m : Machine) (c : Cut) (i : Nat) :
+    (powerLoss m).scratch = .absent ∧ (powerLoss m).state.disk = m.state.disk ∧
+    (Recover (powerLoss m).phase (powerLoss m).state c ↔ Recover m.phase m.state c) ∧
+    (AckCovered (powerLoss m).state c i ↔ AckCovered m.state c i) :=
+  ⟨rfl, rfl, Iff.rfl, Iff.rfl⟩
+
+theorem scratch_crash_covers_all_acks (decode : Cut → α) (replay : Nat → α)
+    (h : Trace dec ⟨.idle, initial base, .absent⟩ es m)
+    (boot : decode base = replay base.index)
+    (localOnly : ∀ e ∈ es, e ≠ .swap)
+    (foreground : ∀ e ∈ es, ∀ c, e.appliedCut = some c → decode c = replay c.index)
+    (crash : Recover (powerLoss m).phase (powerLoss m).state c) :
+    m.state.disk.file c.index = some c ∧ decode c = replay c.index ∧
+      ∀ i, Event.ack i ∈ es → AckCovered m.state c i :=
+  local_crash_covers_all_acks decode replay (h.refines trivial).1 boot
+    (fun e he => ⟨localOnly e he, foreground e he⟩) crash
+
+#print axioms scratch_crash_covers_all_acks
+
+end Scratch
+
 #print axioms reachable_safe
 #print axioms local_crash_covers_all_acks
 #print axioms NegativeControls.premature_release_loses_ack
