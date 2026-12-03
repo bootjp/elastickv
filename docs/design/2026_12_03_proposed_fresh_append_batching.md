@@ -1,8 +1,10 @@
 # Read-dependent Fresh1PC in protected follower append batches
 
+Status: Proposed
 Author: bootjp
+Date: 2026-12-03
 
-Status: Proposed for integration. Performance adoption remains open.
+Implementation is under review. Performance adoption remains open.
 
 ## Scheduling change
 
@@ -24,8 +26,12 @@ unknown fields, other mutations, retry or binding metadata, internal namespaces,
 and control commands. Batch frames and encrypted entries fall back. The CAS
 decoder and its existing size and V2 metadata rules remain independent.
 
-Classification reads the proposal without changing its bytes, read dependencies
-or routing proof. The scheduling decision carries no authority. The normal
+Classification validates the decoded shape and encoded size without changing
+the original bytes, read dependencies or routing proof. Valid protobuf field
+order permutations are allowed; byte-for-byte canonical ordering is not a
+condition for data-only scheduling. Unknown fields, duplicate/default encodings
+that fail the size check, and unsupported request shapes still fall back.
+The scheduling decision carries no authority. The normal
 apply path verifies route ownership and performs OCC for each committed entry.
 
 ## Owner and durability boundaries
@@ -65,7 +71,7 @@ production KV FSM classifier, and a gated etcd WAL. The old first Save contained
 | WAL reopen | Exact original proposal envelopes and payloads at all four indexes after success or injected post-write failure. Pre-write failure leaves zero entries. Both failures produce zero ACKs. |
 | Uncommitted suffix | A persisted Fresh1PC at 2 allows the next Save of 3-5. A fence activation at 2 restricts that Save to 3. |
 | Changed authority | Revoking the peer receipt before the second Step leaves only index 2 accepted. Changing the cutover within the plaintext range also stops extension. |
-| Catch-up after a held Save | Both schedules queue the same four messages while a preceding term-2 HardState Save is blocked at commit 1. After reconciliation and release, the ordinary single-step path needs four subsequent Saves through ACK 5. The batched path needs one. |
+| Catch-up after a held Save | The initial term-changing fixture disabled the admission-change callback. Its four-versus-one count is not production-equivalent recovery evidence. Replace it with the same-term case below before using this result. |
 | Ordered apply | Separate commit advances to 2, 3, 4 and 5 yield success, write conflict, success and write conflict on the same key. Both schedules return those indexes in order. The visible values are value-0, value-0, value-2 and value-2. Pebble's durable applied indexes are 2, 2, 4 and 4. |
 
 The catch-up comparison counts real entry-bearing Saves. Timeouts in the tests
@@ -78,6 +84,28 @@ go test -count=1 -run "$tests" ./kv ./internal/raftengine/etcd
 go test -race -count=1 -run "$tests" ./kv ./internal/raftengine/etcd
 golangci-lint run ./kv ./internal/raftengine/etcd
 ```
+
+## Follow-up validation design
+
+Keep the real admission-change callback wired to suspend the peer session.
+For the catch-up comparison, hold an entry-bearing WAL Save in the same term,
+leader, configuration and session generation. Use a separate-key Fresh prefix
+entry, then queue the four original read-dependent entries while that Save is
+held. After release, consume the prefix ACK and compare the subsequent Saves
+through the last queued ACK. The old session must remain live because no
+authority transition occurred, not because revocation was replaced or undone.
+
+Retain a separate term-changing Save test with that callback wired normally.
+It must reject the old peer session while persistence is held and after release;
+it must not reopen that session merely to make the workload proceed. Keep
+proposal IDs distinct from log indexes through transport, WAL reopen, pending
+result correlation and ordered apply assertions.
+
+Add explicit empty/reversed/maximum-index suffix boundary cases. Measure the
+classifier's CPU and allocation cost for eligible small and maximum-size Fresh
+frames, existing CAS, plain PUT fallback and control frames. These microbenchmarks
+do not replace the original primary/hot adoption gate. Test a valid reordered
+protobuf body and assert both decoded equivalence and unchanged original bytes.
 
 ## Performance evidence still required
 
