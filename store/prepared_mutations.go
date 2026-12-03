@@ -104,11 +104,11 @@ func (s *mvccStore) applyPreparedMutations(ctx context.Context, mutations []*KVP
 	defer s.applyMu.Unlock()
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
-	for _, version := range expected {
-		actual, found := s.latestVersionLocked(version.Key)
-		if !found || !preparedVersionMatches(version, actual.TS, actual.Tombstone, actual.ExpireAt, actual.Value) {
-			return NewWriteConflictError(version.Key)
-		}
+	if err := s.versionRetirement.validateMutations(mutations, commitTS); err != nil {
+		return err
+	}
+	if err := s.comparePreparedVersionsLocked(expected); err != nil {
+		return err
 	}
 	if err := s.checkConflictsLocked(conflicts, readKeys, startTS); err != nil {
 		return err
@@ -123,6 +123,16 @@ func (s *mvccStore) applyPreparedMutations(ctx context.Context, mutations []*KVP
 			s.putVersionLocked(mutation.Key, mutation.Value, commitTS, mutation.ExpireAt)
 		case OpTypeDelete:
 			s.deleteVersionLocked(mutation.Key, commitTS)
+		}
+	}
+	return nil
+}
+
+func (s *mvccStore) comparePreparedVersionsLocked(expected []MVCCVersion) error {
+	for _, version := range expected {
+		actual, found := s.latestVersionLocked(version.Key)
+		if !found || !preparedVersionMatches(version, actual.TS, actual.Tombstone, actual.ExpireAt, actual.Value) {
+			return NewWriteConflictError(version.Key)
 		}
 	}
 	return nil

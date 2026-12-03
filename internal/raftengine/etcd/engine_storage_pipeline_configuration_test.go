@@ -457,8 +457,11 @@ func TestEnginePipelineConfigurationSelfRemovalPublishesAndJoins(t *testing.T) {
 			index := asyncStorageAwait(t, h, gate.entered, "self-removal SaveSnap")
 			require.Less(t, h.engine.currentConfigIndex(), index)
 			require.True(t, h.engine.LastQuorumAck().IsZero())
+			require.True(t, h.engine.configurationTransition.Load())
 			gate.unblock()
-			require.Eventually(t, func() bool { return h.engine.currentConfigIndex() == index }, 5*time.Second, time.Millisecond)
+			// The configuration and applied indexes are separate publications.
+			require.Eventually(t, func() bool { return !h.engine.configurationTransition.Load() }, 5*time.Second, time.Millisecond)
+			require.Equal(t, index, h.engine.currentConfigIndex())
 			require.GreaterOrEqual(t, h.engine.AppliedIndex(), index)
 			h.engine.mu.RLock()
 			_, present := h.engine.peers[1]

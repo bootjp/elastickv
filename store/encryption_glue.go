@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/binary"
+
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -390,6 +392,10 @@ func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, 
 // in resolveEnvelopeEmit so this function stays within the cyclop
 // budget.
 func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) ([]byte, byte, error) {
+	return s.encryptVersionForKey(pebbleKey, plaintext, expireAt, gateRegistration, false, 0)
+}
+
+func (s *pebbleStore) encryptVersionForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration, tombstone bool, adoptionEpoch uint64) ([]byte, byte, error) {
 	keyID, encrypt, err := s.resolveEnvelopeEmit(gateRegistration)
 	if err != nil {
 		return nil, 0, err
@@ -410,9 +416,9 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 	if envelopeFlag&encryption.FlagCompressed != 0 {
 		envelopeVersion = encryption.EnvelopeVersionV2
 	}
-	var hdr [valueHeaderSize]byte
-	writeValueHeaderBytes(hdr[:], false /*tombstone*/, expireAt, encStateEncrypted)
-	aad := buildStorageAAD(envelopeVersion, envelopeFlag, keyID, hdr[:], pebbleKey)
+	var hdr [maxValueHeaderSize]byte
+	headerSize := writeVersionHeaderBytes(hdr[:], tombstone, expireAt, encStateEncrypted, adoptionEpoch)
+	aad := buildStorageAAD(envelopeVersion, envelopeFlag, keyID, hdr[:headerSize], pebbleKey)
 	ciphertextAndTag, err := s.cipher.Encrypt(payload, aad, keyID, nonce)
 	if err != nil {
 		return nil, 0, errors.Wrap(err, "store: encrypt value")
@@ -503,9 +509,9 @@ func (s *pebbleStore) decryptAuthenticatedForKey(pebbleKey []byte, sv storedValu
 		s.observeDecryptFailure(err)
 		return nil, 0, errors.Wrap(err, "store: decode envelope")
 	}
-	var hdr [valueHeaderSize]byte
-	writeValueHeaderBytes(hdr[:], sv.Tombstone, sv.ExpireAt, sv.EncState)
-	aad := buildStorageAAD(env.Version, env.Flag, env.KeyID, hdr[:], pebbleKey)
+	var hdr [maxValueHeaderSize]byte
+	headerSize := writeVersionHeaderBytes(hdr[:], sv.Tombstone, sv.ExpireAt, sv.EncState, sv.AdoptionEpoch)
+	aad := buildStorageAAD(env.Version, env.Flag, env.KeyID, hdr[:headerSize], pebbleKey)
 	plain, err := s.cipher.Decrypt(env.Body, aad, env.KeyID, env.Nonce[:])
 	if err != nil {
 		s.observeDecryptFailure(err)
@@ -620,9 +626,8 @@ func compressForEncryption(plaintext []byte) ([]byte, byte) {
 //   - version/flag = V1/uncompressed or V2/Snappy-compressed (the two
 //     combinations emitted by the encrypt path; trusting on-disk would
 //     let corrupted format bytes bypass the trial)
-//   - tombstone        = false (the encrypt path never wraps
-//     tombstones, so any on-disk tombstone bit on an encrypted
-//     entry is necessarily attacker-supplied)
+//   - tombstone = false for legacy headers; false/true for adopted headers,
+//     which can carry an authenticated empty tombstone body
 //
 // The remaining AAD inputs come from disk and we enumerate plausible
 // candidates:
@@ -632,6 +637,8 @@ func compressForEncryption(plaintext []byte) ([]byte, byte) {
 //   - expireAt: {on-disk value, 0} (covers both no-flip and the
 //     common "no-TTL write whose expireAt was rewritten by the
 //     attacker" case)
+//   - adoption epoch: the on-disk tag, including the shifted body prefix if
+//     the adoption flag was cleared
 //
 // The body is sliced at fixed offsets rather than going through
 // DecodeEnvelope so a corrupted version or flag byte cannot force
@@ -642,7 +649,8 @@ func compressForEncryption(plaintext []byte) ([]byte, byte) {
 // attacker who flips encState=0b01→0b00 and ALSO corrupts a byte the
 // trial cannot reproduce from canonical inputs — specifically
 // body[HeaderSize:] (ciphertext / tag) or expireAt when the original
-// was a non-zero value the attacker also rewrote — falls through to
+// was a non-zero value the attacker also rewrote, or a rewritten adoption
+// epoch combined with a cleartext relabel — falls through to
 // the cleartext branch. The user receives garbage bytes (NOT the
 // original plaintext: the attacker does not hold the DEK), so the
 // gap is in integrity observability, not confidentiality. Stage 8
@@ -656,6 +664,22 @@ func (s *pebbleStore) rejectRebadgedEnvelope(pebbleKey []byte, sv storedValue, b
 	if s.cipher == nil {
 		return nil
 	}
+	if err := s.rejectRebadgedEnvelopeBody(pebbleKey, sv, body); err != nil {
+		return err
+	}
+	// Clearing the adoption flag moves its eight authenticated bytes into the
+	// apparent body. Try the original framing as well; otherwise a combined
+	// adoption/encryption relabel could turn an integrity failure into absence.
+	if sv.AdoptionEpoch == 0 && len(body) >= timestampSize+encryption.EnvelopeOverhead {
+		sv.AdoptionEpoch = binary.LittleEndian.Uint64(body)
+		if sv.AdoptionEpoch != 0 {
+			return s.rejectRebadgedEnvelopeBody(pebbleKey, sv, body[timestampSize:])
+		}
+	}
+	return nil
+}
+
+func (s *pebbleStore) rejectRebadgedEnvelopeBody(pebbleKey []byte, sv storedValue, body []byte) error {
 	if len(body) < encryption.EnvelopeOverhead {
 		return nil
 	}
@@ -667,26 +691,28 @@ func (s *pebbleStore) rejectRebadgedEnvelope(pebbleKey []byte, sv storedValue, b
 	}
 	for _, kid := range s.cipher.LoadedKeyIDs() {
 		for _, candidateExpire := range candidateExpireAts {
-			for _, candidate := range []struct {
-				version byte
-				flag    byte
-			}{
-				{version: encryption.EnvelopeVersionV1},
-				{version: encryption.EnvelopeVersionV2, flag: encryption.FlagCompressed},
-			} {
-				var hdr [valueHeaderSize]byte
-				writeValueHeaderBytes(hdr[:], false /*canonical*/, candidateExpire, encStateEncrypted)
-				aad := buildStorageAAD(candidate.version, candidate.flag, kid, hdr[:], pebbleKey)
-				// Deliberately NOT reported to
-				// encryptionObserver: this loop trial-decrypts
-				// against every loaded DEK, and a tag mismatch
-				// is the EXPECTED result for genuine cleartext.
-				// Counting it would increment the paging-grade
-				// §9.2 decrypt_failures counter on essentially
-				// every cleartext read.
-				if _, err := s.cipher.Decrypt(ct, aad, kid, nonce); err == nil {
-					return errors.Wrap(ErrEncryptedReadIntegrity,
-						"store: cleartext-labelled value verifies as a relabeled envelope under a loaded DEK")
+			for _, tombstone := range rebadgedEnvelopeTombstones(sv.AdoptionEpoch) {
+				for _, candidate := range []struct {
+					version byte
+					flag    byte
+				}{
+					{version: encryption.EnvelopeVersionV1},
+					{version: encryption.EnvelopeVersionV2, flag: encryption.FlagCompressed},
+				} {
+					var hdr [maxValueHeaderSize]byte
+					headerSize := writeVersionHeaderBytes(hdr[:], tombstone, candidateExpire, encStateEncrypted, sv.AdoptionEpoch)
+					aad := buildStorageAAD(candidate.version, candidate.flag, kid, hdr[:headerSize], pebbleKey)
+					// Deliberately NOT reported to
+					// encryptionObserver: this loop trial-decrypts
+					// against every loaded DEK, and a tag mismatch
+					// is the EXPECTED result for genuine cleartext.
+					// Counting it would increment the paging-grade
+					// §9.2 decrypt_failures counter on essentially
+					// every cleartext read.
+					if _, err := s.cipher.Decrypt(ct, aad, kid, nonce); err == nil {
+						return errors.Wrap(ErrEncryptedReadIntegrity,
+							"store: cleartext-labelled value verifies as a relabeled envelope under a loaded DEK")
+					}
 				}
 			}
 		}
@@ -697,10 +723,17 @@ func (s *pebbleStore) rejectRebadgedEnvelope(pebbleKey []byte, sv storedValue, b
 	return nil
 }
 
+func rebadgedEnvelopeTombstones(epoch uint64) []bool {
+	if epoch == 0 {
+		return []bool{false}
+	}
+	return []bool{false, true}
+}
+
 // buildStorageAAD composes the §4.1 storage-envelope AAD with a
 // single allocation. Layout:
 //
-//	envelope_version ‖ flag ‖ key_id ‖ value_header(9B) ‖ pebble_key
+//	envelope_version ‖ flag ‖ key_id ‖ value_header(9B or 17B) ‖ pebble_key
 //
 // Pre-sizing avoids re-allocation across the two appends below
 // (AppendHeaderAADBytes + the value-header / pebble-key append).

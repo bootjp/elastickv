@@ -100,10 +100,7 @@ func txnDecisionGCDiskTrial(t *testing.T, reclaim bool) txnDecisionGCDiskReport 
 	const count, start, decision, reserved = 2048, 100, 200, 201
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "pebble")
-	opened, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	st, ok := opened.(*pebbleStore)
-	require.True(t, ok)
+	st := openInternalRecordTrial(t, dir)
 
 	rows := make([]*KVPairMutation, 0, count+1)
 	for i := range count {
@@ -125,7 +122,7 @@ func txnDecisionGCDiskTrial(t *testing.T, reclaim bool) txnDecisionGCDiskReport 
 	}
 	compactInternalRecordTrial(t, st)
 	require.NoError(t, st.Close())
-	report := txnDecisionGCDiskReport{compacted: measureInternalRecordTrial(t, dir)}
+	report := txnDecisionGCDiskReport{compacted: measureInternalRecordTrial(t, st)}
 	reopened, err := NewPebbleStore(dir)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
@@ -135,25 +132,34 @@ func txnDecisionGCDiskTrial(t *testing.T, reclaim bool) txnDecisionGCDiskReport 
 	if reclaim {
 		_, err := reopened.GetAt(ctx, rows[count-1].Key, math.MaxUint64)
 		require.ErrorIs(t, err, ErrTxnDecisionRetired)
+		_, err = GetVersionAt(ctx, reopened, rows[count-1].Key, math.MaxUint64)
+		require.ErrorIs(t, err, ErrTxnDecisionRetired)
 	}
 	_, err = reopened.GetAt(ctx, keep, math.MaxUint64)
 	require.NoError(t, err)
 	value, err := reopened.GetAt(ctx, []byte("live"), math.MaxUint64)
 	require.NoError(t, err)
 	require.Equal(t, []byte("value"), value)
+	version, err := GetVersionAt(ctx, reopened, []byte("live"), math.MaxUint64)
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), version.Value)
+	require.EqualValues(t, decision, version.TS)
 	reopenedPebble, ok := reopened.(*pebbleStore)
 	require.True(t, ok)
 	// A flush can finish before obsolete SST files have been removed.
-	// Drive the same full-range compactions in both arms, then wait until
-	// the directory reflects the live table set reported by Pebble.
+	// Drive the same full-range compactions in both arms.
 	for range 3 {
 		compactInternalRecordTrial(t, reopenedPebble)
 	}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		report.reopened = measureInternalRecordTrial(t, dir)
-		live := reopenedPebble.db.Metrics().Total().TablesSize
-		require.EqualValues(c, live, report.reopened.SST)
+		m := reopenedPebble.db.Metrics()
+		require.Zero(c, m.Compact.NumInProgress)
+		require.Zero(c, m.Table.ObsoleteSize)
 	}, 5*time.Second, 25*time.Millisecond)
+	live := reopenedPebble.db.Metrics().Total().TablesSize
+	require.NoError(t, reopenedPebble.Close())
+	report.reopened = measureInternalRecordTrial(t, reopenedPebble)
+	require.EqualValues(t, live, report.reopened.SST)
 	return report
 }
 

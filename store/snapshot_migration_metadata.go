@@ -7,6 +7,17 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
+func (s *pebbleStore) loadMigrationAndRetirementMetadata() ([]TargetStagedReadinessState, error) {
+	states, err := s.loadMigrationServingMetadata()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.loadVersionRetirements(); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
 func stageSnapshotServingMetadata(batch *pebble.Batch, meta streamingMVCCRestoreMetadata) error {
 	if err := stageSnapshotOwnership(batch, meta.migrationOwnership); err != nil {
 		return err

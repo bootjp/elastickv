@@ -804,7 +804,7 @@ func (s *DistributionServer) cleanupSplitJobSourceData(ctx context.Context, job 
 	if err := s.bindSplitSourceCleanup(ctx, job, source, routeEnd, req); err != nil {
 		return err
 	}
-	resp, err := cleanupSplitMigration(ctx, source, req)
+	resp, err := s.cleanupAndConfirmSplitSource(ctx, job, source, req)
 	if err != nil {
 		return errors.WithStack(err)
 	}

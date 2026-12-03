@@ -64,10 +64,7 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	t.Helper()
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "pebble")
-	opened, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	st, ok := opened.(*pebbleStore)
-	require.True(t, ok)
+	st := openInternalRecordTrial(t, dir)
 	keep := []byte("user-key")
 	require.NoError(t, st.PutAt(ctx, keep, []byte("value"), 1, 0))
 	index := uint64(1)
@@ -89,7 +86,7 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	compactInternalRecordTrial(t, st)
 	require.NoError(t, st.Close())
 
-	report := redisFenceGCDiskComparison{compacted: measureInternalRecordTrial(t, dir)}
+	report := redisFenceGCDiskComparison{compacted: measureInternalRecordTrial(t, st)}
 	reopened, err := NewPebbleStore(dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reopened.Close()) }()
@@ -110,7 +107,10 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	} else {
 		require.NoError(t, err)
 	}
-	report.reopened = measureInternalRecordTrial(t, dir)
+	reopenedPebble, ok := reopened.(*pebbleStore)
+	require.True(t, ok)
+	require.NoError(t, reopenedPebble.Close())
+	report.reopened = measureInternalRecordTrial(t, reopenedPebble)
 	return report
 }
 

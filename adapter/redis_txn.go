@@ -3191,7 +3191,8 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 	// rule out.
 	commitTS, allocErr := r.nextCommitTSAfter(ctx, pending.startTS, "redis exec reuse: allocate commitTS")
 	if allocErr != nil {
-		return nil, false, errors.WithStack(allocErr)
+		// Allocation failed before reuse could resolve the prior dispatch.
+		return nil, false, errors.WithStack(kv.ErrTransactionOutcomeUnknown)
 	}
 	_, dispErr := kv.DispatchWithReadTimestamp(ctx, r.coordinator, &kv.OperationGroup[kv.OP]{
 		IsTxn:                true,

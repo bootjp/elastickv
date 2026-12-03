@@ -14,6 +14,32 @@ type protectedStep struct {
 	receipt *peersession.Receipt
 }
 
+// Installed before startup. Only scalar observations leave the owner, outside
+// both admission scopes. Observers have no access to receipts or message data.
+type syncRaftObserver struct {
+	// An optional completion observes the same owner turn after both scopes
+	// return, including when admission denies the selected message.
+	beforeStep  func(from uint64, kind raftpb.MessageType, index uint64, reject bool) func()
+	appendBytes func(to, first, last uint64, bytes int, preclone bool)
+}
+
+func (o *syncRaftObserver) observeReady(messages []*raftpb.Message) {
+	for _, msg := range messages {
+		o.observeAppend(msg, false)
+	}
+}
+
+func (o *syncRaftObserver) observeAppend(m *raftpb.Message, preclone bool) {
+	if m.GetType() != raftpb.MsgApp || len(m.Entries) == 0 {
+		return
+	}
+	var size int
+	for _, entry := range m.Entries {
+		size += len(entry.Data)
+	}
+	o.appendBytes(m.GetTo(), m.Entries[0].GetIndex(), m.Entries[len(m.Entries)-1].GetIndex(), size, preclone)
+}
+
 func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, receipt *peersession.Receipt) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
@@ -45,11 +71,17 @@ func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, r
 	}
 }
 
-func (e *Engine) handleProtectedStep(request protectedStep) {
+func (e *Engine) handleProtectedStep(request protectedStep) bool {
+	if o := e.syncObserver; o != nil {
+		m := &request.message
+		if complete := o.beforeStep(m.GetFrom(), m.GetType(), m.GetIndex(), m.GetReject()); complete != nil {
+			defer complete()
+		}
+	}
 	// The apply loop owns Step and invalidation ordering. The RPC may already
 	// have completed; retain session generation, not the RPC's short lifetime.
 	nativeRequest := &raftengine.NativeRequest{Operation: raftengine.NativePeerStep, SessionGeneration: request.receipt.LocalGeneration()}
-	e.handleStepWithAdmission(request.message, nativeRequest, func(action func() error) error {
+	return e.handleStepWithAdmission(request.message, nativeRequest, func(action func() error) error {
 		return request.receipt.WithAdmission(context.Background(), action)
 	})
 }

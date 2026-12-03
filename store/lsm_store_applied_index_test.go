@@ -490,14 +490,14 @@ func TestRaftApplyMetaWriteOptsSyncsAppliedIndex(t *testing.T) {
 }
 
 // TestSetDurableAppliedIndex_Monotonic guards the round-2 fix for
-// codex P2: a background snapshot persist (which is what
+// A background snapshot persist (which is what
 // SetDurableAppliedIndex services) MUST NOT rewind metaAppliedIndex
 // when a concurrent ApplyMutationsRaftAt has already advanced it
 // past the snapshot's index.
 //
 // The test mirrors the production race in single-threaded form:
 //  1. ApplyMutationsRaftAt(... appliedIndex=N+k) — meta key = N+k
-//  2. SetDurableAppliedIndex(N) — must NO-OP (N < N+k)
+//  2. SetDurableAppliedIndex(N) — sync without lowering the value (N < N+k)
 //
 // After step 2, LastAppliedIndex must still report N+k.
 func TestSetDurableAppliedIndex_Monotonic(t *testing.T) {
@@ -518,7 +518,7 @@ func TestSetDurableAppliedIndex_Monotonic(t *testing.T) {
 	require.NoError(t, ps.ApplyMutationsRaftAt(ctx, muts, nil, 100, 100, applied))
 
 	// Step 2: background SetDurableAppliedIndex(snapIdx) — the per-Apply
-	// path has already moved past, so this MUST no-op.
+	// path has already moved past, so the value must not be lowered.
 	require.NoError(t, ps.SetDurableAppliedIndex(snapIdx))
 
 	got, present, err := ps.LastAppliedIndex()
@@ -539,14 +539,14 @@ func TestSetDurableAppliedIndex_AdvancesOnlyForward(t *testing.T) {
 
 	require.NoError(t, ps.SetDurableAppliedIndex(50))
 	require.NoError(t, ps.SetDurableAppliedIndex(100)) // strictly greater → advances
-	require.NoError(t, ps.SetDurableAppliedIndex(75))  // strictly less → no-op
-	require.NoError(t, ps.SetDurableAppliedIndex(100)) // equal → no-op
+	require.NoError(t, ps.SetDurableAppliedIndex(75))  // strictly less: sync the current value
+	require.NoError(t, ps.SetDurableAppliedIndex(100)) // equal: sync the current value
 
 	got, present, err := ps.LastAppliedIndex()
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, uint64(100), got,
-		"SetDurableAppliedIndex must advance strictly-greater values and no-op on equal/lesser")
+		"SetDurableAppliedIndex must never lower the current value")
 }
 
 // TestLastAppliedIndex_CorruptValue exercises the "len(val) <

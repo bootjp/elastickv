@@ -1364,6 +1364,10 @@
         next-db (cond
                   (:read op) (when (range-matches? db (:read op)) db)
                   (and (= :zrem (:f op)) (not= :ok (:type op))) (dissoc db member)
+                  (and (= :zincrby (:f op)) (= :ok (:type op))
+                       (some? (:score op))
+                       (not (== (+ (double (get db member 0.0)) (:delta op))
+                                (double (:score op))))) nil
                   :else
                   (let [score (get db member)
                         st (if (some? score) {:present? true :score score} absent-state)]
@@ -1371,13 +1375,75 @@
                       (if (:present? after) (assoc db member (:score after)) (dissoc db member)))))]
     (when next-db [next-db (dissoc remaining id)])))
 
+(defn- zset-action-id [op] [(:end op) (:start op)])
+
+(defn- zset-member-guide [actions member]
+  (let [local (for [op actions :when (or (= member (:member op)) (:read op))]
+                (if (:read op)
+                  (update-in op (if (= :zrange-all (get-in op [:read :f]))
+                                  [:read :value] [:read :value :members])
+                             #(filterv (fn [[m _]] (= member m)) %))
+                  op))]
+    (windows/serial-execution local advance-zset)))
+
+(defn- zset-guide-paths [actions]
+  (reduce (fn [paths member]
+            (let [path (zset-member-guide actions member)]
+              (if (vector? path) (conj paths path) (reduced nil))))
+          [] (sort (set (keep :member actions)))))
+
+(defn- advance-guided-zset [db remaining predecessors deadline]
+  (first (keep (fn [[id op :as candidate]]
+                 (when (and (<= (:start op) deadline) (empty? (get predecessors id)))
+                   (windows/consume-candidate!)
+                   (when-let [[next-db _] (advance-zset db remaining candidate)]
+                     [id next-db]))) remaining)))
+
+(defn- zset-guide-edges [all path]
+  (let [read? #(boolean (:read (get all %)))
+        groups (partition-by read? path)]
+    ;; Reads without an intervening mutation commute in this projection.
+    ;; Retain both mutation boundaries for EVERY read, not an arbitrary
+    ;; read-to-read order that can cycle against another member's guide.
+    (concat (mapcat #(when-not (read? (first %)) (partition 2 1 %)) groups)
+            (for [[before after] (partition 2 1 groups)
+                  a (if (read? (first before)) before [(last before)])
+                  b (if (read? (first after)) after [(first after)])]
+              [a b]))))
+
+(defn- verify-zset-guides
+  "A member projection is never a verdict. Replay ONE shared execution of
+   every mandatory read and mutation, including reads covering many members."
+  [actions paths]
+  (let [all (into (sorted-map) (map (juxt zset-action-id identity) actions))
+        selected (set (concat (mapcat identity paths)
+                              (keep (fn [[id op]] (when (< (:end op) Long/MAX_VALUE) id)) all)))
+        remaining (into (sorted-map) (select-keys all selected))
+        successors (reduce (fn [g [a b]] (update g a (fnil conj #{}) b))
+                           {} (mapcat #(zset-guide-edges all %) paths))
+        predecessors (reduce-kv (fn [g a bs] (reduce #(update %1 %2 (fnil conj #{}) a) g bs)) {} successors)]
+    (loop [db {} remaining remaining predecessors predecessors]
+      (let [deadline (ffirst (first remaining))]
+        (if (or (nil? deadline) (= Long/MAX_VALUE deadline))
+          true
+          (if-let [[id next-db] (advance-guided-zset db remaining predecessors deadline)]
+            (recur next-db (dissoc remaining id)
+                   (reduce #(update %1 %2 disj id) predecessors (get successors id)))
+            false))))))
+
 (defn- zset-witness [mutations reads]
-  (windows/serial-witness
-    (concat (for [m mutations :when (not= :fail (:type m))]
-              (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
-            (for [{:keys [invoke complete]} reads]
-              {:start (:index invoke) :end (:index complete) :read complete}))
-    advance-zset))
+  (let [actions (vec (concat (for [m mutations :when (not= :fail (:type m))]
+                              (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
+                            (for [{:keys [invoke complete]} reads]
+                              {:start (:index invoke) :end (:index complete) :read complete})))]
+    (windows/with-shared-budget
+      (fn []
+        (let [paths (zset-guide-paths actions)]
+          ;; A cyclic/incompatible guide does not prove inconsistency. Fall
+          ;; back to full search, using only the remaining original budget.
+          (if (and paths (verify-zset-guides actions paths))
+            true
+            (windows/serial-witness actions advance-zset)))))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a
@@ -1404,7 +1470,12 @@
         all-errors (if (seq all-errors) all-errors
                        (check-read-stability mutations-by-m read-pairs))
         all-errors (vec (distinct all-errors))
-        witness (when (and (empty? all-errors) (seq read-pairs)) (zset-witness mutations read-pairs))
+        concrete-errors (remove #(= :inconclusive-zadd-history (:kind %)) all-errors)
+        ;; A local search limit is not a counterexample. Only a complete,
+        ;; common execution witness may discharge that inconclusive result.
+        witness (when (and (empty? concrete-errors) (seq read-pairs)) (zset-witness mutations read-pairs))
+        local-limits (when (true? witness) (filterv #(= :inconclusive-zadd-history (:kind %)) all-errors))
+        all-errors (if (true? witness) (vec concrete-errors) all-errors)
         all-errors (cond-> all-errors (false? witness) (conj {:kind :no-consistent-zset-history}))
         by-kind (group-by :kind all-errors)
         ;; Vacuous-pass guard: if the run produced zero
@@ -1423,11 +1494,13 @@
                  no-successful-reads?  :unknown
                  :else                 witness)]
     (cond-> {:valid? valid?
+             :linearizable {:valid? witness}
              :reads  (count read-pairs)
              :mutations (count mutations)
              :error-count (count all-errors)
              :errors-by-kind (into {} (map (fn [[k v]] [k (count v)]) by-kind))
              :first-errors (take 20 all-errors)}
+      (seq local-limits) (assoc :local-search-limits local-limits)
       (= :unknown witness) (assoc :reason :zset-search-limit)
       (and (= :unknown valid?) (seq all-errors)) (assoc :reason :zset-search-limit)
       no-successful-reads?

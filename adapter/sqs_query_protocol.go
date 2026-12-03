@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/xml"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -1360,6 +1361,9 @@ func sqsQueryErrorDetails(err error) (int, string, string, int) {
 
 func writeSQSQueryError(w http.ResponseWriter, err error) {
 	status, code, message, retryAfter := sqsQueryErrorDetails(err)
+	if status == http.StatusInternalServerError && code == sqsErrInternalFailure {
+		slog.Error("sqs query adapter internal error", "err", err)
+	}
 	env := queryErrorEnvelope{
 		XMLName:   xml.Name{Local: "ErrorResponse"},
 		XMLNS:     sqsQueryNamespace,

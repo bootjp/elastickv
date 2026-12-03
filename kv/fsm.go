@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -140,6 +141,8 @@ type kvFSM struct {
 	// timestamped before the backup cut and reached apply too late.
 	backupTimestampFloor          atomic.Uint64
 	backupFloorLoadErr            error
+	versionRetirementLoadErr      error
+	versionRetirementConfigured   bool
 	replicatedPins                *replicatedPinJournal
 	replicatedPinLoadErr          error
 	prepareEvidenceEnabled        atomic.Bool
@@ -365,6 +368,7 @@ func NewKvFSMWithHLC(store store.MVCCStore, hlc *HLC, opts ...FSMOption) FSM {
 	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
 	f.replicatedPinLoadErr = f.reloadReplicatedBackupPins(context.Background())
 	f.ttlInlineCapabilityLoadErr = f.reloadTTLInlineCapability(context.Background())
+	f.versionRetirementLoadErr = f.configureVersionRetirement()
 	f.snapLatch.log = f.log
 	observeStoreLastCommitTS(hlc, store)
 	return f
@@ -433,8 +437,8 @@ func (f *kvFSM) Apply(data []byte) any {
 	if f.replicatedPinLoadErr != nil {
 		return replicatedBackupHalt(f.replicatedPinLoadErr, "load journal")
 	}
-	if f.ttlInlineCapabilityLoadErr != nil {
-		return haltErr(errors.Wrap(f.ttlInlineCapabilityLoadErr, "kv/fsm: load TTL-inline capability"))
+	if err := errors.Join(f.ttlInlineCapabilityLoadErr, f.versionRetirementLoadErr); err != nil {
+		return haltErr(errors.Wrap(err, "kv/fsm: load read/write capabilities"))
 	}
 	if f.backupFloorLoadErr != nil {
 		return haltErr(errors.Wrap(errors.Mark(f.backupFloorLoadErr, ErrBackupApply), "kv/fsm: load backup timestamp floor"))
@@ -449,6 +453,12 @@ func (f *kvFSM) Apply(data []byte) any {
 	if resp, handled := f.applyGuardedBootstrap(ctx, data); handled {
 		return resp
 	}
+	if raftengine.IsVersionCASRaftPayload(data) {
+		return f.applyVersionCASFrame(ctx, data)
+	}
+	if IsMigrationVersionIdentityActivation(data) {
+		return f.applyMigrationVersionIdentityActivation(ctx, data)
+	}
 	if resp, handled := f.applyReservedOpcode(ctx, data); handled {
 		return resp
 	}
@@ -460,6 +470,9 @@ func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) (respons
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
+	}
+	if HasCASMutation(reqs) {
+		return haltErr(errors.Mark(errors.New("version CAS mutation outside its Raft frame"), ErrRaftEntryApply))
 	}
 	if response, handled := f.applyOnlineMigrationRequests(ctx, data, reqs); handled {
 		return response
@@ -906,29 +919,37 @@ func (f *kvFSM) applyRequestErr(ctx context.Context, r *pb.Request) error {
 }
 
 func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, error) {
-	if err := f.verifyApplyRequestIngress(ctx, r); err != nil {
-		return 0, err
-	}
-	ctx = context.WithValue(ctx, applyReadinessContextKey{}, struct{}{})
-	var err error
-	ctx, err = f.withMigrationOwnershipEvidence(ctx, r)
+	ctx, commitTS, err := f.prepareRequestForApply(ctx, r)
 	if err != nil {
-		return 0, markMigrationApplyRejection(r, err)
-	}
-	if err := f.verifyPrepareCreationGate(r); err != nil {
-		return 0, err
-	}
-	commitTS, err := requestCommitTS(r)
-	if err != nil {
-		return 0, err
-	}
-	if err := f.verifyBackupTimestampFloor(r, commitTS); err != nil {
 		return 0, err
 	}
 	if err := f.handleRequest(ctx, r, commitTS); err != nil {
 		return 0, errors.WithStack(err)
 	}
 	return commitTS, nil
+}
+
+func (f *kvFSM) prepareRequestForApply(ctx context.Context, r *pb.Request) (context.Context, uint64, error) {
+	if err := f.verifyApplyRequestIngress(ctx, r); err != nil {
+		return ctx, 0, err
+	}
+	ctx = context.WithValue(ctx, applyReadinessContextKey{}, struct{}{})
+	var err error
+	ctx, err = f.withMigrationOwnershipEvidence(ctx, r)
+	if err != nil {
+		return ctx, 0, markMigrationApplyRejection(r, err)
+	}
+	if err := f.verifyPrepareCreationGate(r); err != nil {
+		return ctx, 0, err
+	}
+	commitTS, err := requestCommitTS(r)
+	if err != nil {
+		return ctx, 0, err
+	}
+	if err := f.verifyBackupTimestampFloor(r, commitTS); err != nil {
+		return ctx, 0, err
+	}
+	return ctx, commitTS, nil
 }
 
 func (f *kvFSM) verifyApplyRequestIngress(ctx context.Context, r *pb.Request) error {
@@ -1718,13 +1739,54 @@ var routeMappedRawPrefixes = append([][]byte{
 var ErrNotImplemented = errors.New("not implemented")
 
 func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
+	return f.captureSnapshot(false)
+}
+
+var _ raftengine.OwnerSnapshotCapturer = (*kvFSM)(nil)
+
+func (f *kvFSM) CaptureOwnerSnapshot() (raftengine.Snapshot, error) {
+	return f.captureSnapshot(true)
+}
+
+// Guard the entire envelope, including the header and stores reached by fallback.
+type ownedKVSnapshot struct {
+	mu       sync.Mutex
+	snapshot raftengine.Snapshot
+	closeErr error
+}
+
+func (s *ownedKVSnapshot) WriteTo(w io.Writer) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshot == nil {
+		return 0, errors.New("owned snapshot is closed")
+	}
+	n, err := s.snapshot.WriteTo(w)
+	return n, errors.WithStack(err)
+}
+
+func (s *ownedKVSnapshot) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshot != nil {
+		s.closeErr = s.snapshot.Close()
+		s.snapshot = nil
+	}
+	return s.closeErr
+}
+
+func (f *kvFSM) captureSnapshot(owned bool) (raftengine.Snapshot, error) {
 	if err := f.rejectSnapshotWithActiveBackupPin(); err != nil {
 		return nil, err
 	}
 	if err := f.checkSnapshotCheckpointConsistency(); err != nil {
 		return nil, err
 	}
-	snapshot, err := f.store.Snapshot()
+	capture := f.store.Snapshot
+	if owner, ok := f.store.(store.OwnerSnapshotCapturer); owned && ok {
+		capture = owner.CaptureOwnerSnapshot
+	}
+	snapshot, err := capture()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1736,13 +1798,17 @@ func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
 	emitted := f.snapLatch.observe(cutover)
 	useV2 := emitted != 0 || f.snapLatch.latched() || f.encryptionCheckpoint.Index != 0
 
-	return &kvFSMSnapshot{
+	envelope := &kvFSMSnapshot{
 		snapshot:   snapshot,
 		ceilingMs:  hlcCeilingFromHLC(f.hlc),
 		cutover:    emitted,
 		useV2:      useV2,
 		checkpoint: f.encryptionCheckpoint,
-	}, nil
+	}
+	if owned {
+		return &ownedKVSnapshot{snapshot: envelope}, nil
+	}
+	return envelope, nil
 }
 
 func (f *kvFSM) Restore(r io.Reader) error {
@@ -1801,6 +1867,10 @@ func (f *kvFSM) reloadSnapshotControlState() error {
 	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
 	if f.backupFloorLoadErr != nil {
 		return errors.Wrap(f.backupFloorLoadErr, "restore backup timestamp floor")
+	}
+	f.versionRetirementLoadErr = f.configureVersionRetirement()
+	if f.versionRetirementLoadErr != nil {
+		return errors.Wrap(f.versionRetirementLoadErr, "restore version retirement")
 	}
 	f.replicatedPinLoadErr = f.reloadReplicatedBackupPins(context.Background())
 	if f.replicatedPinLoadErr != nil {
@@ -3076,7 +3146,7 @@ func txnIntentFromPBMutation(mut *pb.Mutation, startTS uint64) (txnIntent, error
 		return txnIntent{StartTS: startTS, Op: txnIntentOpPut, Value: mut.Value}, nil
 	case pb.Op_DEL:
 		return txnIntent{StartTS: startTS, Op: txnIntentOpDel, Value: nil}, nil
-	case pb.Op_DEL_PREFIX:
+	case pb.Op_DEL_PREFIX, pb.Op_COMPARE_AND_SWAP:
 		return txnIntent{}, errors.WithStack(ErrUnknownRequestType)
 	default:
 		return txnIntent{}, errors.WithStack(ErrUnknownRequestType)
@@ -3391,7 +3461,7 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 				Key:           mut.Key,
 				RequireAbsent: mut.RequireAbsent,
 			})
-		case pb.Op_DEL_PREFIX:
+		case pb.Op_DEL_PREFIX, pb.Op_COMPARE_AND_SWAP:
 			return nil, ErrUnknownRequestType
 		default:
 			return nil, ErrUnknownRequestType

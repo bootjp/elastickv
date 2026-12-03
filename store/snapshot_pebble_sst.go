@@ -19,6 +19,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/objstorage"
 	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/cockroachdb/pebble/v2/vfs"
@@ -66,6 +67,7 @@ type pebbleSSTIngestFileMeta struct {
 }
 
 type pebbleSSTIngestSnapshot struct {
+	newWritable        snapshotWritableConstructor
 	checkpointDir      string
 	fallback           *pebbleSnapshot
 	metadata           pebbleSnapshotMetadata
@@ -82,8 +84,11 @@ type pebbleSSTIngestBundle struct {
 	manifestJSON []byte
 }
 
+type snapshotWritableConstructor func(vfs.File) objstorage.Writable
+
 type pebbleSSTExporter struct {
-	db              *pebble.DB
+	newWritable     snapshotWritableConstructor
+	tableFormat     sstable.TableFormat
 	dir             string
 	manifest        pebbleSSTIngestManifest
 	writer          *sstable.Writer
@@ -106,13 +111,16 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 	clean := filepath.Clean(dir)
 	parent := filepath.Dir(clean)
 	base := filepath.Base(clean)
-	if err := recoverPebbleRestoreBackup(clean); err != nil {
-		return err
+	// The caller holds both the store lifecycle lock and the opened DB.
+	// Never sweep the recovery source if the live directory is missing.
+	if _, err := os.Stat(clean); err != nil {
+		return errors.WithStack(err)
 	}
 	prefixes := []string{
 		base + "-sst-checkpoint-",
 		base + "-sst-ingest-",
 		base + "-sst-receive-",
+		base + "-restore-backup-",
 	}
 	for _, prefix := range prefixes {
 		matches, err := siblingPathsWithPrefix(parent, prefix)
@@ -168,24 +176,10 @@ func recoverPebbleRestoreBackup(dir string) error {
 	return nil
 }
 
-func cleanupPebbleRestoreBackups(dir string) error {
-	clean := filepath.Clean(dir)
-	backups, err := siblingPathsWithPrefix(filepath.Dir(clean), filepath.Base(clean)+"-restore-backup-")
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	for _, backup := range backups {
-		if err := os.RemoveAll(backup); err != nil {
-			return errors.Wrapf(err, "remove stale Pebble restore backup %s", backup)
-		}
-	}
-	return nil
-}
-
 func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	// Checkpoint must represent the exact state visible when the Raft run loop
 	// calls Snapshot. Block compaction/restore and all commit paths while the
-	// memtable is flushed and Pebble hard-links the stable checkpoint files.
+	// WAL is synced and Pebble copies it alongside stable checkpoint files.
 	// applyMu comes before dbMu (see the lock ordering on pebbleStore): an
 	// applier that holds applyMu across several dbMu sections, such as
 	// ApplyRaftEntry, must never find this checkpoint holding dbMu while it
@@ -208,14 +202,18 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 		return snap, nil
 	}
 
-	if err := s.db.Flush(); err != nil {
-		return fallback(errors.Wrap(err, "flush pebble before SST checkpoint"))
+	// A checkpoint replays its copied WAL when opened for SST export. Forcing
+	// a memtable flush here would stall the Raft owner on unrelated SST I/O.
+	// Explicit LogData also rejects WAL-free stores, which need the legacy
+	// in-memory snapshot rather than an incomplete WAL-based checkpoint.
+	if err := s.db.LogData(nil, pebble.Sync); err != nil {
+		return fallback(errors.Wrap(err, "sync pebble WAL before SST checkpoint"))
 	}
 	checkpointDir, err := makeSiblingTempDir(s.dir, "sst-checkpoint")
 	if err != nil {
 		return fallback(err)
 	}
-	if err := s.db.Checkpoint(checkpointDir, pebble.WithFlushedWAL()); err != nil {
+	if err := s.db.Checkpoint(checkpointDir); err != nil {
 		_ = os.RemoveAll(checkpointDir)
 		return fallback(errors.Wrap(err, "create pebble SST checkpoint"))
 	}
@@ -232,6 +230,7 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 		targetFileBytes = defaultSSTIngestTargetFileSize
 	}
 	return &pebbleSSTIngestSnapshot{
+		newWritable:   objstorageprovider.NewFileWritable,
 		checkpointDir: checkpointDir,
 		fallback: &pebbleSnapshot{
 			snapshot:     pebbleSnap,
@@ -303,7 +302,7 @@ func (s *pebbleSSTIngestSnapshot) WriteTo(w io.Writer) (int64, error) {
 	if s == nil || s.fallback == nil {
 		return 0, errors.New("snapshot is not available")
 	}
-	bundle, err := buildPebbleSSTIngestBundle(s.checkpointDir, s.metadata, s.targetFileBytes, s.disableCompression)
+	bundle, err := buildPebbleSSTIngestBundle(s.checkpointDir, s.metadata, s.targetFileBytes, s.disableCompression, s.newWritable)
 	if err != nil {
 		if s.log != nil {
 			s.log.Warn("failed to build SST ingest snapshot; using legacy stream", "error", err)
@@ -333,7 +332,7 @@ func (s *pebbleSSTIngestSnapshot) Close() error {
 	return errors.WithStack(s.err)
 }
 
-func buildPebbleSSTIngestBundle(checkpointDir string, metadata pebbleSnapshotMetadata, targetFileBytes uint64, disableCompression bool) (*pebbleSSTIngestBundle, error) {
+func buildPebbleSSTIngestBundle(checkpointDir string, metadata pebbleSnapshotMetadata, targetFileBytes uint64, disableCompression bool, newWritable snapshotWritableConstructor) (*pebbleSSTIngestBundle, error) {
 	opts, cache := defaultPebbleOptionsWithCache(disableCompression)
 	opts.ReadOnly = true
 	db, err := pebble.Open(checkpointDir, opts)
@@ -342,30 +341,34 @@ func buildPebbleSSTIngestBundle(checkpointDir string, metadata pebbleSnapshotMet
 		return nil, errors.WithStack(err)
 	}
 
-	exportDir, err := os.MkdirTemp(checkpointDir, "sst-export-")
+	bundle, err := buildSnapshotSSTs(db, db.TableFormat(), checkpointDir, "sst-export-", metadata, targetFileBytes, disableCompression, newWritable)
+	closeErr := db.Close()
+	cache.Unref()
 	if err != nil {
-		_ = db.Close()
-		cache.Unref()
+		return nil, err
+	}
+	if closeErr != nil {
+		_ = bundle.Close()
+		return nil, errors.WithStack(closeErr)
+	}
+	return bundle, nil
+}
+
+type pebbleSnapshotIterSource interface {
+	NewIter(*pebble.IterOptions) (*pebble.Iterator, error)
+}
+
+func buildSnapshotSSTs(src pebbleSnapshotIterSource, format sstable.TableFormat, parent, pattern string, metadata pebbleSnapshotMetadata, targetFileBytes uint64, disableCompression bool, newWritable snapshotWritableConstructor) (*pebbleSSTIngestBundle, error) {
+	exportDir, err := os.MkdirTemp(parent, pattern)
+	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 	bundle := &pebbleSSTIngestBundle{dir: exportDir}
-	cleanup := func(err error) (*pebbleSSTIngestBundle, error) {
-		_ = db.Close()
-		cache.Unref()
-		_ = bundle.Close()
-		return nil, err
-	}
-
-	manifest, err := exportPebbleSnapshotSSTs(db, exportDir, metadata, targetFileBytes, disableCompression)
+	manifest, err := exportPebbleSnapshotSSTs(src, format, exportDir, metadata, targetFileBytes, disableCompression, newWritable)
 	if err != nil {
-		return cleanup(err)
-	}
-	if err := db.Close(); err != nil {
-		cache.Unref()
 		_ = bundle.Close()
 		return nil, errors.WithStack(err)
 	}
-	cache.Unref()
 
 	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
@@ -381,12 +384,13 @@ func buildPebbleSSTIngestBundle(checkpointDir string, metadata pebbleSnapshotMet
 	return bundle, nil
 }
 
-func exportPebbleSnapshotSSTs(db *pebble.DB, exportDir string, metadata pebbleSnapshotMetadata, targetFileBytes uint64, disableCompression bool) (pebbleSSTIngestManifest, error) {
+func exportPebbleSnapshotSSTs(src pebbleSnapshotIterSource, format sstable.TableFormat, exportDir string, metadata pebbleSnapshotMetadata, targetFileBytes uint64, disableCompression bool, newWritable snapshotWritableConstructor) (pebbleSSTIngestManifest, error) {
 	if targetFileBytes == 0 {
 		targetFileBytes = defaultSSTIngestTargetFileSize
 	}
 	exporter := pebbleSSTExporter{
-		db:              db,
+		newWritable:     newWritable,
+		tableFormat:     format,
 		dir:             exportDir,
 		targetFileBytes: targetFileBytes,
 		compression:     sstExportCompression(disableCompression),
@@ -402,7 +406,7 @@ func exportPebbleSnapshotSSTs(db *pebble.DB, exportDir string, metadata pebbleSn
 		exporter.manifest.AppliedIndex = &applied
 	}
 
-	iter, err := db.NewIter(nil)
+	iter, err := src.NewIter(nil)
 	if err != nil {
 		return exporter.manifest, errors.WithStack(err)
 	}
@@ -473,9 +477,9 @@ func (e *pebbleSSTExporter) startFile(firstKey []byte) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	e.writer = sstable.NewWriter(objstorageprovider.NewFileWritable(file), sstable.WriterOptions{
+	e.writer = sstable.NewWriter(e.newWritable(file), sstable.WriterOptions{
 		Comparer:    pebble.DefaultComparer,
-		TableFormat: e.db.TableFormat(),
+		TableFormat: e.tableFormat,
 		Compression: e.compression,
 	})
 	e.currentBytes = 0
@@ -488,10 +492,11 @@ func (e *pebbleSSTExporter) finishFile() error {
 	if e.writer == nil {
 		return nil
 	}
-	if err := e.writer.Close(); err != nil {
+	writer := e.writer
+	e.writer = nil // Close consumes the writer even when Finish fails.
+	if err := writer.Close(); err != nil {
 		return errors.WithStack(err)
 	}
-	e.writer = nil
 	fileMeta, err := inspectSSTIngestFile(e.currentPath, e.currentName, e.smallest, e.largest)
 	if err != nil {
 		return err

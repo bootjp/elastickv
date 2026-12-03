@@ -59,16 +59,18 @@ func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 		return haltErr(errors.Wrap(errors.Mark(store.ErrNotSupported, ErrMigrationPromoteApply), "kv/fsm: migration promote store"))
 	}
 	opts := migrationPromoteOptionsFromProto(req, f.pendingApplyIdx)
+	protected, err := MigrationVersionIdentityEnabled(ctx, f.store)
+	if err != nil {
+		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationPromoteApply), "kv/fsm: load migration version identity"))
+	}
+	opts.AllowLegacyVersionOverwrite = !protected
+	opts.AdoptionAuthority, err = f.migrationAdoptionAuthority(ctx, req.GetJobId())
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationPromoteApply))
+	}
 	mapTarget := opts.TargetKey
 	rejectedPeerLocal := false
-	opts.TargetKey = func(stagedKey []byte) ([]byte, bool) {
-		key, valid := mapTarget(stagedKey)
-		if valid && isTxnPeerLocalControlKey(key) {
-			rejectedPeerLocal = true
-			return nil, false
-		}
-		return key, valid
-	}
+	opts.TargetKey = migrationPromotionPeerLocalGuard(mapTarget, &rejectedPeerLocal)
 	guard, err := f.onlineMaintenanceGuard(ctx, nil)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationPromoteApply))
@@ -82,6 +84,17 @@ func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 		f.hlc.Observe(result.MaxPromotedTS)
 	}
 	return result
+}
+
+func migrationPromotionPeerLocalGuard(mapTarget func([]byte) ([]byte, bool), rejected *bool) func([]byte) ([]byte, bool) {
+	return func(stagedKey []byte) ([]byte, bool) {
+		key, valid := mapTarget(stagedKey)
+		if valid && isTxnPeerLocalControlKey(key) {
+			*rejected = true
+			return nil, false
+		}
+		return key, valid
+	}
 }
 
 func migrationPromoteFailure(err error, rejectedPeerLocal bool) any {
@@ -135,7 +148,8 @@ func clampMigrationPromoteBound(requested, fallback, ceiling uint64) uint64 {
 }
 
 func isMigrationPromoteOrdinaryApplyError(err error) bool {
-	return errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) || errors.Is(err, store.ErrInvalidImportVersion)
+	return errors.Is(err, store.ErrMigrationOwnership) || errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) ||
+		errors.Is(err, store.ErrInvalidImportVersion) || errors.Is(err, store.ErrMigrationVersionConflict)
 }
 
 func migrationPromoteTargetKey(jobID uint64) func([]byte) ([]byte, bool) {

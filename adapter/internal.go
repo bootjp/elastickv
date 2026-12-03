@@ -205,6 +205,8 @@ type Internal struct {
 	migrationPartitionProtocolReady func() bool
 	migrationNamespaceReady         func() bool
 	transferSizeReady               func() bool
+	casForwardRoute                 func(context.Context, uint64, []byte) error
+	casForwardGroup                 uint64
 	routeEngine                     *distribution.Engine
 	readTracker                     *kv.ActiveTimestampTracker
 	migrationExportGroupID          uint64
@@ -254,19 +256,36 @@ const (
 )
 
 func (i *Internal) Forward(ctx context.Context, req *pb.ForwardRequest) (*pb.ForwardResponse, error) {
+	if kv.HasCASMutation(req.GetRequests()) {
+		return nil, errors.WithStack(kv.VersionCASForwardUnavailable(kv.ErrVersionCASUnavailable))
+	}
+	return i.forwardRequests(ctx, req)
+}
+
+func (i *Internal) preflightForwardRequests(ctx context.Context, req *pb.ForwardRequest) error {
 	// Before the leader check, so a non-leader gets the accurate reason and a
 	// leader can never reach stampTimestamps and propose.
 	if i.kvForwardRejected {
-		return nil, forwardStatusForReceiver(req, ErrKVForwardNotSupported, false)
+		return forwardStatusForReceiver(req, ErrKVForwardNotSupported, false)
+	}
+	if err := i.preflightForwardCAS(ctx, req); err != nil {
+		return err
 	}
 	if i.leader == nil || i.leader.State() != raftengine.StateLeader {
-		return nil, forwardStatusForReceiver(req, kv.ErrLeaderNotFound, false)
+		return forwardStatusForReceiver(req, kv.ErrLeaderNotFound, false)
 	}
 	if err := i.leader.VerifyLeader(ctx); err != nil {
-		return nil, forwardStatusForReceiver(req, err, false)
+		return forwardStatusForReceiver(req, err, false)
 	}
 	if err := rejectUnactivatedBoundForward(req.GetRequests()); err != nil {
-		return nil, forwardStatusForReceiver(req, err, false)
+		return forwardStatusForReceiver(req, err, false)
+	}
+	return nil
+}
+
+func (i *Internal) forwardRequests(ctx context.Context, req *pb.ForwardRequest) (*pb.ForwardResponse, error) {
+	if err := i.preflightForwardRequests(ctx, req); err != nil {
+		return nil, err
 	}
 
 	commitTS, err := i.stampTimestamps(ctx, req)
@@ -281,6 +300,9 @@ func (i *Internal) Forward(ctx context.Context, req *pb.ForwardRequest) (*pb.For
 	}
 
 	r, err := i.transactionManager.Commit(ctx, req.Requests)
+	if errors.Is(err, kv.ErrVersionCASUnavailable) && !errors.Is(err, kv.ErrTransactionOutcomeUnknown) {
+		return nil, errors.WithStack(kv.VersionCASForwardUnavailable(err))
+	}
 	if err != nil {
 		return &pb.ForwardResponse{
 			Success:     false,
@@ -308,10 +330,24 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 	if commitAttempt {
 		return forwardCommitStatus(req.GetRequests(), err)
 	}
+	if _, shapeErr := kv.ForwardCASMutation(req.GetRequests()); shapeErr == nil &&
+		(errors.Is(err, kv.ErrLeaderNotFound) || errors.Is(err, raftengine.ErrNotLeader)) {
+		return &forwardWireFailure{
+			wire: kv.ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY,
+				pb.ForwardFailureReason_FORWARD_FAILURE_REASON_NO_LEADER,
+				pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION),
+			cause: err,
+		}
+	}
 	return forwardUnknownStatus(req.GetRequests(), err)
 }
 
 func forwardCommitStatus(reqs []*pb.Request, err error) error {
+	if kv.HasCASMutation(reqs) && kv.ValidateCASProposalShape(reqs) == nil && kv.IsCertifiedCASPrecheckMismatch(err) {
+		return &forwardWireFailure{wire: kv.ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY,
+			pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_MISMATCH,
+			pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION), cause: err}
+	}
 	phase, ok := kv.ForwardFailurePhaseForRequests(reqs)
 	if ok {
 		if reason, definitive := indexedForwardRejection(reqs, phase, err); definitive {
@@ -319,6 +355,36 @@ func forwardCommitStatus(reqs []*pb.Request, err error) error {
 		}
 	}
 	return forwardUnknownStatus(reqs, err)
+}
+
+func forwardApplyRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {
+	conflict := errors.Is(err, store.ErrWriteConflict)
+	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
+	switch {
+	case conflict && fence:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
+	case conflict:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT
+	case fence:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE
+	}
+	return forwardCASRejectionReason(reqs, err)
+}
+
+func forwardCASRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {
+	var reason pb.ForwardFailureReason
+	switch {
+	case errors.Is(err, kv.ErrTxnLocked):
+		reason = pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_LOCKED
+	case errors.Is(err, kv.ErrCASMismatch):
+		reason = pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_MISMATCH
+	default:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
+	}
+	if !kv.HasCASMutation(reqs) || kv.ValidateCASProposalShape(reqs) != nil {
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
+	}
+	return reason
 }
 
 // Only a terminal, indexed result for this eligible invocation can establish
@@ -331,15 +397,8 @@ func indexedForwardRejection(reqs []*pb.Request, phase pb.ForwardFailurePhase, e
 	if !errors.As(err, &rejected) || rejected.CommitIndex() == 0 {
 		return 0, false
 	}
-	conflict := errors.Is(err, store.ErrWriteConflict)
-	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
-	if conflict == fence {
-		return 0, false
-	}
-	if conflict {
-		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, true
-	}
-	return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, true
+	reason := forwardApplyRejectionReason(reqs, err)
+	return reason, reason != pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
 }
 
 func forwardUnknownStatus(reqs []*pb.Request, err error) error {
@@ -386,7 +445,7 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 	}
 	// A control read from an old configuration must never be stamped with a
 	// newer configuration after the store read completes.
-	configurationBoundControl := req.GetRequireConfigurationIndex() && req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED
+	configurationBoundControl := configurationBoundMigrationProbe(req)
 	var controlConfiguration uint64
 	if configurationBoundControl {
 		controlConfiguration = i.migrationAppliedConfigurationIndex()
@@ -396,6 +455,9 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 		return nil, err
 	}
 	i.decorateOnlineMigrationProbe(ctx, req, resp)
+	if err := i.decorateVersionAdoptionProbe(ctx, resp); err != nil {
+		return nil, err
+	}
 	resp.NamespaceAdmissionVersion = i.migrationNamespaceProtocolVersion()
 	i.decorateMigrationTransferCapability(req, resp)
 	i.bindMigrationProbeConfiguration(req, resp)
@@ -403,6 +465,10 @@ func (i *Internal) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrati
 		resp.Ready = false
 	}
 	return resp, nil
+}
+
+func configurationBoundMigrationProbe(req *pb.ProbeMigrationStateRequest) bool {
+	return req.GetRequireConfigurationIndex() && (req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED || req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS)
 }
 
 func (i *Internal) decorateMigrationTransferCapability(req *pb.ProbeMigrationStateRequest, resp *pb.ProbeMigrationStateResponse) {
@@ -452,6 +518,9 @@ func migrationProbeConfigurationMatches(req *pb.ProbeMigrationStateRequest, resp
 }
 
 func (i *Internal) probeMigrationStateKind(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS {
+		return i.reclaimMigrationRetirement(ctx, req)
+	}
 	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION {
 		return i.probeMigrationNamespace(ctx, req)
 	}
@@ -474,6 +543,7 @@ func (i *Internal) probeLegacyMigrationStateKind(ctx context.Context, req *pb.Pr
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_CAPABILITY,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION,
+		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED:
 		return i.probeMigrationStateKind(ctx, req)
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED:
@@ -1119,6 +1189,7 @@ func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigratio
 		return nil, errors.WithStack(err)
 	}
 	return &pb.CleanupMigrationResponse{
+		RetirementId: result.RetirementID,
 		NextCursor:   result.NextCursor,
 		Done:         result.Done,
 		DeletedRows:  result.DeletedRows,

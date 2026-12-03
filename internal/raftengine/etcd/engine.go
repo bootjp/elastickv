@@ -62,6 +62,7 @@ const (
 	// memory remains much lower than that worst-case bound.
 	defaultMaxInflightMsg = 1024
 	defaultMaxSizePerMsg  = 1 << 20
+	syncInflightBytes     = 8 << 20
 	// minInboundQueueCapacity keeps very small test/operator inflight limits
 	// from shrinking the shared inbound queue enough to drop heartbeats.
 	minInboundQueueCapacity = 128
@@ -326,6 +327,7 @@ type Engine struct {
 	nativeAdmission          raftengine.NativeAdmission
 	groupID                  uint64
 	nativeConfigurationIndex uint64 // actual native configuration, owned by the loop
+	nativeConfigurationCache *nativeConfigurationCache
 	// Published with status under mu; never read RawNode from an RPC goroutine.
 	nativeConfigurationView         *raftengine.NativeConfiguration
 	admissionDirty                  bool // owned by the native loop, like RawNode
@@ -378,6 +380,8 @@ type Engine struct {
 	adminCh                      chan adminRequest
 	stepCh                       chan raftpb.Message
 	protectedStepCh              chan protectedStep
+	pendingProtectedStep         *protectedStep
+	pendingProtectedBatchEvent   *protectedBatchEvent
 	protectedPriorityStepCh      chan protectedStep
 	priorityStepCh               chan raftpb.Message
 	priorityStepBurst            int
@@ -470,9 +474,12 @@ type Engine struct {
 	lastLeaderContactAt   time.Time
 	lastLeaderContactFrom uint64
 
-	// Restore swaps the underlying store state and must not race with the short
-	// critical section that publishes a newly persisted local snapshot.
+	// Serialize source restore with file-backed capture, export, pin close and
+	// publication. The pending identity and close error are guarded by this lock.
 	snapshotMu                     sync.Mutex
+	pendingLocalSnapshot           *localSnapshotCapture
+	snapshotCloseErr               error
+	snapshotWorkerErr              error // worker-owned; observed only after joining it
 	protectedReceivedFSMSnaps      map[uint64]int
 	pendingReceivedFSMSnapshotStep map[uint64]int
 	pendingReceivedFSMReleaseIndex atomic.Uint64
@@ -563,6 +570,7 @@ type Engine struct {
 	snapshotSendContext  context.Context
 	snapshotSendCancel   context.CancelFunc
 	dispatchFn           func(context.Context, dispatchRequest) error
+	syncObserver         *syncRaftObserver
 }
 
 type adminAction byte
@@ -713,6 +721,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		dispatchCancel()
 	}()
 
+	// Reserve one protected normal queue slot for the owner's deferred boundary.
 	engine := &Engine{
 		baselineStartupGuard:    guard,
 		recoveredAdmission:      prepared.cfg.RecoveredAdmission,
@@ -742,7 +751,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		readCh:                  make(chan readRequest),
 		adminCh:                 make(chan adminRequest),
 		stepCh:                  make(chan raftpb.Message, inboundQueueCap),
-		protectedStepCh:         make(chan protectedStep, inboundQueueCap),
+		protectedStepCh:         make(chan protectedStep, inboundQueueCap-1),
 		protectedPriorityStepCh: make(chan protectedStep, priorityStepQueueCapacity),
 		priorityStepCh:          make(chan raftpb.Message, priorityStepQueueCapacity),
 		dispatchReportCh:        make(chan dispatchReport, inboundQueueCap),
@@ -1094,6 +1103,10 @@ func newRawNodeWithStorageMode(cfg OpenConfig, storage *etcdraft.MemoryStorage, 
 		config.MaxCommittedSizePerReady = pipelineCommittedBatchBytes
 		config.MaxUncommittedEntriesSize = pipelineUncommittedBytes
 		config.MaxInflightBytes = pipelineEntryRoom
+	} else {
+		// Bound a peer's refill while allowing one message to cross the window.
+		// Raft requires the window to accommodate the configured message target.
+		config.MaxInflightBytes = max(uint64(syncInflightBytes), cfg.MaxSizePerMsg)
 	}
 	rawNode, err := etcdraft.NewRawNode(config)
 	if err != nil {
@@ -1158,7 +1171,9 @@ func waitForEngineSignal(ctx context.Context, engine *Engine, ready <-chan struc
 	select {
 	case <-ctx.Done():
 		if closeOnCancel {
-			_ = engine.Close()
+			if closeErr := engine.Close(); engine.snapshotShutdownError() != nil {
+				return errors.Join(errors.WithStack(ctx.Err()), closeErr)
+			}
 		}
 		return errors.WithStack(ctx.Err())
 	case <-ready:
@@ -1179,7 +1194,7 @@ func (e *Engine) Close() error {
 		close(e.closeCh)
 	})
 	<-e.doneCh
-	if err := e.currentError(); err != nil && !errors.Is(err, errClosed) {
+	if err := e.currentError(); err != nil && (e.snapshotShutdownError() != nil || !errors.Is(err, errClosed)) {
 		return err
 	}
 	return nil
@@ -2079,6 +2094,15 @@ func (e *Engine) handleEvent(tick <-chan time.Time) (bool, error) {
 	if e.tryHandlePriorityStep() {
 		return true, nil
 	}
+	if e.pendingProtectedBatchEvent != nil {
+		return e.handlePendingProtectedBatchEvent(tick)
+	}
+	if e.pendingProtectedStep != nil {
+		request := *e.pendingProtectedStep
+		e.pendingProtectedStep = nil
+		e.handleProtectedAppendQueue(request, tick)
+		return true, nil
+	}
 
 	return e.handleBlockingEvent(tick)
 }
@@ -2103,9 +2127,9 @@ func (e *Engine) handleBlockingEvent(tick <-chan time.Time) (bool, error) { //no
 			return false, err
 		}
 	case req := <-e.proposeCh:
-		e.handleProposal(req)
+		e.handleProposalTurn(req, tick)
 	case req := <-e.readCh:
-		e.handleReadQueue(req)
+		e.handleReadQueueWithTick(req, tick)
 	case req := <-e.adminCh:
 		e.handleAdmin(req)
 	case msg := <-e.priorityStepCh:
@@ -2113,7 +2137,7 @@ func (e *Engine) handleBlockingEvent(tick <-chan time.Time) (bool, error) { //no
 	case request := <-e.protectedPriorityStepCh:
 		e.handleProtectedStep(request)
 	case request := <-e.protectedStepCh:
-		e.handleProtectedStep(request)
+		e.handleProtectedAppendQueue(request, tick)
 	case msg := <-e.stepCh:
 		e.handleStep(msg)
 	case report := <-e.dispatchReportCh:
@@ -2168,10 +2192,60 @@ func (e *Engine) tryReceivePriorityStep() (raftpb.Message, bool) {
 // does not silently stall.
 type dispatchReport struct {
 	to             uint64
+	appendTerm     uint64
+	appendLast     uint64
 	msgType        raftpb.MessageType
 	snapshotFinish bool
 	snapshotTerm   uint64
 	snapshotRetry  bool
+}
+
+func (e *Engine) failedDispatchReport(msg raftpb.Message) dispatchReport {
+	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
+	if report.msgType != raftpb.MsgApp || msg.GetFrom() == 0 || msg.GetFrom() != e.nodeID ||
+		report.to == 0 || report.to == e.nodeID || msg.Snapshot != nil || msg.Index == nil || msg.LogTerm == nil {
+		return report
+	}
+	if last := contiguousDispatchAppendLast(&msg); last != 0 {
+		report.appendTerm, report.appendLast = msg.GetTerm(), last
+	}
+	return report
+}
+
+func contiguousDispatchAppendLast(msg *raftpb.Message) uint64 {
+	last, term := msg.GetIndex(), msg.GetLogTerm()
+	if len(msg.Entries) == 0 || (last == 0) != (term == 0) {
+		return 0
+	}
+	// A leader can retransmit entries from earlier terms. Log terms may
+	// increase across the range, including at the predecessor boundary.
+	for _, entry := range msg.Entries {
+		index, entryTerm := entry.GetIndex(), entry.GetTerm()
+		if index == 0 || index != last+1 || entryTerm == 0 || entryTerm < term || entryTerm > msg.GetTerm() {
+			return 0
+		}
+		last, term = index, entryTerm
+	}
+	return last
+}
+
+func (e *Engine) acknowledgedDispatchAppend(report dispatchReport) bool {
+	if report.msgType != raftpb.MsgApp || report.appendTerm == 0 || report.appendLast == 0 {
+		return false
+	}
+	status := e.rawNode.BasicStatus()
+	if status.RaftState != etcdraft.StateLeader || status.GetTerm() != report.appendTerm {
+		return false
+	}
+	// Read the current membership's acknowledged prefix on the RawNode owner.
+	// Next and inflights can already include entries that never reached the peer.
+	acked := false
+	e.rawNode.WithProgress(func(id uint64, _ etcdraft.ProgressType, pr tracker.Progress) {
+		if id == report.to {
+			acked = pr.Match >= report.appendLast
+		}
+	})
+	return acked
 }
 
 func (e *Engine) handleDispatchReport(report dispatchReport) {
@@ -2180,26 +2254,41 @@ func (e *Engine) handleDispatchReport(report dispatchReport) {
 	}
 	// MsgSnap requires the distinct SnapshotFailure path: raft tracks
 	// PendingSnapshot in Progress, and only ReportSnapshot clears it.
-	// All other message types use ReportUnreachable, which transitions the
+	// Other outstanding failures use ReportUnreachable, which transitions the
 	// peer from StateReplicate to StateProbe so the next heartbeat response
 	// drives a fresh sendAppend attempt.
 	if report.msgType == raftpb.MsgSnap {
-		if report.snapshotTerm != 0 && report.snapshotTerm != e.rawNode.BasicStatus().GetTerm() {
-			return
-		}
-		if pd := e.peerDispatchers[report.to]; report.snapshotRetry && pd != nil {
-			pd.snapshotRetryAt = time.Now().Add(snapshotTransferRetryDelay)
-		}
-		status := etcdraft.SnapshotFailure
-		if report.snapshotFinish {
-			status = etcdraft.SnapshotFinish
-		}
-		if err := e.withNative(context.Background(), nil, func() error { e.rawNode.ReportSnapshot(report.to, status); return nil }); err != nil {
-			e.fail(err)
-		}
+		e.handleSnapshotDispatchReport(report)
 		return
 	}
-	if err := e.withNative(context.Background(), nil, func() error { e.rawNode.ReportUnreachable(report.to); return nil }); err != nil {
+	if err := e.withNative(context.Background(), nil, func() error {
+		// This local feedback reads Match. Protected peer responses pass
+		// receipt admission at Step. Shutdown can win after the owner
+		// selects the report and before it enters this native scope.
+		if e.isClosing() {
+			return nil
+		}
+		if !e.acknowledgedDispatchAppend(report) {
+			e.rawNode.ReportUnreachable(report.to)
+		}
+		return nil
+	}); err != nil {
+		e.fail(err)
+	}
+}
+
+func (e *Engine) handleSnapshotDispatchReport(report dispatchReport) {
+	if report.snapshotTerm != 0 && report.snapshotTerm != e.rawNode.BasicStatus().GetTerm() {
+		return
+	}
+	if pd := e.peerDispatchers[report.to]; report.snapshotRetry && pd != nil {
+		pd.snapshotRetryAt = time.Now().Add(snapshotTransferRetryDelay)
+	}
+	status := etcdraft.SnapshotFailure
+	if report.snapshotFinish {
+		status = etcdraft.SnapshotFinish
+	}
+	if err := e.withNative(context.Background(), nil, func() error { e.rawNode.ReportSnapshot(report.to, status); return nil }); err != nil {
 		e.fail(err)
 	}
 }
@@ -2254,12 +2343,8 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		req.done <- proposalResult{err: errors.WithStack(errNotLeader)}
 		return
 	}
-	if req.expectedTerm != 0 && e.rawNode.BasicStatus().GetTerm() != req.expectedTerm {
-		req.done <- proposalResult{err: raftengine.ErrStaleAdmissionTerm}
-		return
-	}
-	if index := raftengine.ProposalConfigurationFence(req.ctx); index != 0 && !e.proposalConfigurationMatches(index) {
-		req.done <- proposalResult{err: raftengine.ErrProposalConfigurationChanged}
+	if err := e.checkProposalFences(req); err != nil {
+		req.done <- proposalResult{err: err}
 		return
 	}
 	// etcd/raft drops proposals while a leadership transfer is in flight
@@ -2271,15 +2356,30 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		req.done <- proposalResult{err: errors.WithStack(errLeadershipTransferInProgress)}
 		return
 	}
-	e.storePendingProposal(req)
+	if !e.storePendingProposal(req) {
+		return
+	}
 	request := &raftengine.NativeRequest{Operation: raftengine.NativeProposal, Payload: req.payload, PayloadDigest: req.payloadDigest}
 	envelope := encodeProposalEnvelope(req.id, req.payload)
 	if err := e.withNative(req.ctx, request, func() error {
+		if err := e.checkVersionCASProposal(req); err != nil {
+			return err
+		}
 		return e.rawNode.Propose(envelope)
 	}); err != nil {
 		e.cancelPendingProposal(req.id)
 		req.done <- proposalResult{err: errors.WithStack(err)}
 	}
+}
+
+func (e *Engine) checkProposalFences(req proposalRequest) error {
+	if req.expectedTerm != 0 && e.rawNode.BasicStatus().GetTerm() != req.expectedTerm {
+		return raftengine.ErrStaleAdmissionTerm
+	}
+	if index := raftengine.ProposalConfigurationFence(req.ctx); index != 0 && !e.proposalConfigurationMatches(index) {
+		return raftengine.ErrProposalConfigurationChanged
+	}
+	return nil
 }
 
 func (e *Engine) proposalConfigurationMatches(index uint64) bool {
@@ -2298,7 +2398,9 @@ func (e *Engine) handleRead(req readRequest) {
 		req.done <- readResult{err: err}
 		return
 	}
-	e.storePendingRead(req)
+	if !e.storePendingRead(req) {
+		return
+	}
 	request := &raftengine.NativeRequest{Operation: raftengine.NativeReadIndex}
 	if req.recovery {
 		request.Operation = raftengine.NativeRecoveryReadIndex
@@ -2535,6 +2637,9 @@ func (e *Engine) drainReady() error {
 	}
 	for {
 		rd := e.rawNode.Ready()
+		if e.syncObserver != nil {
+			e.syncObserver.observeReady(rd.Messages)
+		}
 		e.invalidateNativeAuthority()
 		dispatchReady, err := e.dispatchParallelAppend(rd)
 		if err != nil {
@@ -2625,43 +2730,45 @@ func (e *Engine) handleStep(msg raftpb.Message) {
 	e.handleStepWithAdmission(msg, &raftengine.NativeRequest{Operation: raftengine.NativePeerStep}, func(action func() error) error { return action() })
 }
 
-func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error) {
+// The result reports error-free Step admission, not persistence or an ACK.
+func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error) bool {
 	if e.rawNode == nil {
-		return
+		return false
 	}
 	commitBeforeStep := e.rawNode.BasicStatus().GetCommit()
 	err := e.mutateNative(context.Background(), request, msg.GetType() == raftpb.MsgSnap, func() error {
 		return admit(func() error {
 			e.recordLeaderContact(msg)
 			e.recordQuorumAck(msg)
-			return e.rawNode.Step(&msg)
+			return e.stepRawNode(&msg)
 		})
 	})
 	if err != nil {
 		if errors.Is(err, peersession.ErrDenied) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) || errors.Is(err, context.Canceled) {
 			e.removeReceivedFSMSnapshotToken(msg)
 			e.unprotectReceivedFSMSnapshotToken(msg)
-			return
+			return false
 		}
 		if errors.Is(err, etcdraft.ErrStepPeerNotFound) {
 			e.removeReceivedFSMSnapshotToken(msg)
 			e.unprotectReceivedFSMSnapshotToken(msg)
-			return
+			return false
 		}
 		e.fail(errors.WithStack(err))
-		return
+		return false
 	}
 	if e.unprotectReceivedFSMSnapshotTokenIfCommitted(msg, commitBeforeStep) {
 		e.removeReceivedFSMSnapshotToken(msg)
-		return
+		return true
 	}
 	if !e.rawNode.HasReady() {
 		e.removeReceivedFSMSnapshotToken(msg)
 		e.unprotectReceivedFSMSnapshotToken(msg)
-		return
+		return true
 	}
 	e.trackReceivedFSMSnapshotStep(msg)
 	e.unprotectReceivedFSMSnapshotTokenIfApplied(msg)
+	return true
 }
 
 // recordQuorumAck updates the per-peer last-response time when msg is
@@ -2770,7 +2877,7 @@ func (e *Engine) skipDispatchMessage(msg raftpb.Message) bool {
 func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 	pd, ok := e.peerDispatchers[msg.GetTo()]
 	if !ok {
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, false)
 		return nil
 	}
 	if msg.GetType() == raftpb.MsgSnap && time.Now().Before(pd.snapshotRetryAt) {
@@ -2782,10 +2889,10 @@ func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 	// is already full. The len/cap check is safe here because this function is
 	// only ever called from the single engine event-loop goroutine.
 	if len(ch) >= cap(ch) {
-		if msg.GetType() == raftpb.MsgHeartbeatResp && e.coalesceHeartbeatResp(ch, msg) {
+		if msg.GetType() == raftpb.MsgHeartbeatResp && ch != pd.readIndexResp && e.coalesceHeartbeatResp(ch, msg) {
 			return nil
 		}
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, ch != nil)
 		return nil
 	}
 	return e.queueDispatchRequest(ch, msg)
@@ -2794,7 +2901,7 @@ func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 func (e *Engine) queueDispatchRequest(ch chan dispatchRequest, msg raftpb.Message) error {
 	dispatchReq, admitted := e.tryPrepareOwnedDispatchRequest(msg)
 	if !admitted {
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, false)
 		return nil
 	}
 	if msg.GetType() == raftpb.MsgSnap && e.dispatchCtx != nil && e.rawNode != nil {
@@ -2805,7 +2912,7 @@ func (e *Engine) queueDispatchRequest(ch chan dispatchRequest, msg raftpb.Messag
 		return nil
 	default:
 		_ = dispatchReq.Close()
-		e.recordDroppedDispatch(msg)
+		e.recordDroppedDispatch(msg, ch != nil)
 		return nil
 	}
 }
@@ -2958,6 +3065,9 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 	}
 	e.snapshotRestoring.Store(true)
 	e.invalidateAdmission()
+	if err := e.retireLocalSnapshotLocked(); err != nil {
+		return err
+	}
 	// etcdraft.IsEmptySnap only validates the raft metadata. This backend also
 	// requires FSM payload bytes so it can restore local state before applying
 	// the metadata snapshot to MemoryStorage.
@@ -3210,19 +3320,14 @@ func snapshotDeferred(err error, site string, index uint64) bool {
 func (e *Engine) enqueueSnapshotRequest(req snapshotRequest) error {
 	select {
 	case <-e.doneCh:
-		if req.snapshot != nil {
-			_ = req.snapshot.Close()
-		}
-		return e.currentErrorOrClosed()
 	case <-e.snapshotStopCh:
-		if req.snapshot != nil {
-			_ = req.snapshot.Close()
-		}
-		return e.currentErrorOrClosed()
 	case e.snapshotReqCh <- req:
 		e.snapshotInFlight = true
 		return nil
 	}
+	e.snapshotMu.Lock()
+	defer e.snapshotMu.Unlock()
+	return errors.Join(e.currentErrorOrClosed(), e.closeLocalSnapshotLocked(req.snapshot))
 }
 
 func (e *Engine) applyCommitted(entries []raftpb.Entry) error {
@@ -4262,7 +4367,15 @@ func (e *Engine) shutdown() {
 // A storage pipeline must drain its own actors before entering this phase.
 func (e *Engine) finishShutdown(err error) {
 	e.stopDispatchWorkers()
-	e.stopSnapshotWorker()
+	if closeErr := e.stopSnapshotWorker(); closeErr != nil {
+		e.mu.Lock()
+		if !errors.Is(e.runErr, closeErr) {
+			e.runErr = errors.Join(e.runErr, closeErr)
+		}
+		err = e.runErr
+		e.mu.Unlock()
+		e.readinessFailed.Store(true)
+	}
 	_ = closePersist(e.persist)
 	if err := e.transport.Close(); err != nil {
 		slog.Warn("etcd raft engine: transport close",
@@ -4271,6 +4384,8 @@ func (e *Engine) finishShutdown(err error) {
 		)
 	}
 	e.failPending(err)
+	e.pendingProtectedStep = nil
+	e.pendingProtectedBatchEvent = nil
 }
 
 func (e *Engine) fail(err error) {
@@ -4297,6 +4412,7 @@ func (e *Engine) fail(err error) {
 
 func (e *Engine) failPending(err error) {
 	proposals, reads, configs := e.drainPending()
+	e.failPendingProtectedBatchEvent(err)
 	for _, req := range proposals {
 		req.done <- proposalResult{err: err}
 	}
@@ -4308,11 +4424,16 @@ func (e *Engine) failPending(err error) {
 	}
 }
 
-func (e *Engine) storePendingProposal(req proposalRequest) {
+func (e *Engine) storePendingProposal(req proposalRequest) bool {
 	req.payload = nil
 	e.pending.Lock()
 	defer e.pending.Unlock()
+	if err := contextErr(req.ctx); err != nil {
+		req.done <- proposalResult{err: err}
+		return false
+	}
 	e.pendingProposals[req.id] = req
+	return true
 }
 
 func (e *Engine) popPendingProposal(id uint64) (proposalRequest, bool) {
@@ -4334,10 +4455,15 @@ func (e *Engine) cancelPendingProposal(id uint64) {
 	e.pending.Unlock()
 }
 
-func (e *Engine) storePendingRead(req readRequest) {
+func (e *Engine) storePendingRead(req readRequest) bool {
 	e.pending.Lock()
 	defer e.pending.Unlock()
+	if err := contextErr(req.ctx); err != nil {
+		req.done <- readResult{err: err}
+		return false
+	}
 	e.pendingReads[req.id] = req
+	return true
 }
 
 func (e *Engine) pendingRead(id uint64) (readRequest, bool) {
@@ -5157,25 +5283,30 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 	if errors.Is(dispatchErr, ctx.Err()) {
 		return
 	}
+	e.recordDispatchFailure(&req.msg, dispatchErr)
+	// A refused heartbeat leaves queued appends intact. Even a delayed
+	// refusal must not rewind the peer's current replication progress.
+	if req.msg.GetType() == raftpb.MsgHeartbeat && isHeartbeatIngressFull(dispatchErr) {
+		return
+	}
+	e.reportFailedDispatch(req.msg)
+}
+
+func (e *Engine) recordDispatchFailure(msg *raftpb.Message, dispatchErr error) {
 	code := dispatchErrorCodeOf(dispatchErr)
 	count := e.recordDispatchErrorCode(code)
 	if shouldLogDispatchEvent(count) {
 		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
 			logger.Warn("etcd raft outbound dispatch failed",
 				"node_id", e.nodeID,
-				"to", req.msg.GetTo(),
-				"type", req.msg.GetType().String(),
+				"to", msg.GetTo(),
+				"type", msg.GetType().String(),
 				"dispatch_error_count", count,
 				"code", code,
 				"err", dispatchErr,
 			)
 		}
 	}
-	// Inform etcd/raft that the peer is unreachable so Progress transitions
-	// out of StateReplicate / StateSnapshot. Without this the leader keeps
-	// Progress stuck and never retries sendAppend/sendSnap for the peer,
-	// leaving the follower indefinitely stale even after heartbeats resume.
-	e.reportFailedDispatch(req.msg)
 }
 
 func (e *Engine) reportSuccessfulDispatch(msg raftpb.Message) {
@@ -5223,6 +5354,13 @@ func (e *Engine) runSnapshotWorker(ctx context.Context) {
 				index: req.index,
 				err:   e.persistLocalSnapshotWithContext(ctx, req),
 			}
+			if result.err != nil && !errors.Is(result.err, errCatchUpSnapshotWrite) {
+				if e.snapshotWorkerErr == nil {
+					e.snapshotWorkerErr = result.err
+				} else {
+					e.snapshotWorkerErr = errors.Join(e.snapshotWorkerErr, result.err)
+				}
+			}
 			select {
 			case <-e.snapshotStopCh:
 				return
@@ -5232,7 +5370,7 @@ func (e *Engine) runSnapshotWorker(ctx context.Context) {
 	}
 }
 
-func (e *Engine) stopSnapshotWorker() {
+func (e *Engine) stopSnapshotWorker() error {
 	e.snapshotOnce.Do(func() {
 		if e.snapshotStopCh != nil {
 			close(e.snapshotStopCh)
@@ -5241,14 +5379,9 @@ func (e *Engine) stopSnapshotWorker() {
 			e.snapshotCancel()
 		}
 		e.snapshotWG.Wait()
-		select {
-		case req := <-e.snapshotReqCh:
-			if err := req.snapshot.Close(); err != nil {
-				slog.Warn("close queued FSM snapshot", "index", req.index, "error", err)
-			}
-		default:
-		}
+		e.drainLocalSnapshots()
 	})
+	return e.snapshotShutdownError()
 }
 
 func (e *Engine) leaderInfo(leaderNodeID uint64) raftengine.LeaderInfo {
@@ -5537,7 +5670,7 @@ func shouldLogDispatchEvent(count uint64) bool {
 	return count == 1 || count%128 == 0
 }
 
-func (e *Engine) recordDroppedDispatch(msg raftpb.Message) {
+func (e *Engine) recordDroppedDispatch(msg raftpb.Message, laneFull bool) {
 	count := e.dispatchDropCount.Add(1)
 	if shouldLogDispatchEvent(count) {
 		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
@@ -5549,11 +5682,16 @@ func (e *Engine) recordDroppedDispatch(msg raftpb.Message) {
 			)
 		}
 	}
+	// A full heartbeat lane says nothing about the peer's append FIFO.
+	// Raft retries heartbeats (including pending reads) on its normal tick.
+	if laneFull && msg.GetType() == raftpb.MsgHeartbeat {
+		return
+	}
 	e.reportDroppedDispatch(msg)
 }
 
 func (e *Engine) reportDroppedDispatch(msg raftpb.Message) {
-	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
+	report := e.failedDispatchReport(msg)
 	if msg.GetType() == raftpb.MsgSnap {
 		e.deferReadyDispatchReport(report)
 		return
@@ -5565,7 +5703,7 @@ func (e *Engine) reportDroppedDispatch(msg raftpb.Message) {
 }
 
 func (e *Engine) reportFailedDispatch(msg raftpb.Message) {
-	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
+	report := e.failedDispatchReport(msg)
 	if msg.GetType() == raftpb.MsgSnap {
 		report.snapshotTerm = msg.GetTerm()
 		report.snapshotRetry = true
@@ -5674,11 +5812,11 @@ func (e *Engine) persistLocalSnapshot(req snapshotRequest) error {
 func (e *Engine) persistLocalSnapshotWithContext(ctx context.Context, req snapshotRequest) error {
 	ctx, release := snapshotTermContext(ctx, req.leadership)
 	defer release()
-	if ctx.Err() != nil {
-		return errors.WithStack(req.snapshot.Close())
-	}
 	if e.fsmSnapDir == "" {
 		// No fsmSnapDir set (in-memory or test engine): use the legacy path.
+		if ctx.Err() != nil {
+			return errors.WithStack(req.snapshot.Close())
+		}
 		payload, err := snapshotBytesAndClose(req.snapshot, e.dataDir)
 		if err != nil {
 			return err
@@ -5690,14 +5828,34 @@ func (e *Engine) persistLocalSnapshotWithContext(ctx context.Context, req snapsh
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 
-	current, err := e.storage.Snapshot()
-	if err != nil {
-		return errors.Join(errors.WithStack(err), errors.WithStack(req.snapshot.Close()))
+	if ctx.Err() != nil {
+		return e.closeLocalSnapshotLocked(req.snapshot)
 	}
-	if req.index <= current.GetMetadata().GetIndex() || e.protectedReceivedFSMSnaps[req.index] > 0 {
-		return errors.WithStack(req.snapshot.Close())
+	if ready, err := e.localSnapshotExportReadyLocked(req); !ready || err != nil {
+		return err
 	}
 	return e.writeAndPublishLocalSnapshot(ctx, req)
+}
+
+// After the payload stream completes, the file writer still has buffered bytes
+// to flush and a file to sync, close, rename and directory-sync.
+type catchUpSnapshotExport struct {
+	limitedCatchUpSnapshot
+	payloadComplete bool
+}
+
+func (s *catchUpSnapshotExport) WriteTo(w io.Writer) (int64, error) {
+	n, err := s.limitedCatchUpSnapshot.WriteTo(w)
+	s.payloadComplete = err == nil
+	return n, err
+}
+
+func (s *catchUpSnapshotExport) retryableWrite(err error) bool {
+	if !s.payloadComplete || errors.Is(err, io.ErrShortWrite) {
+		return true
+	}
+	var fileErr *os.PathError
+	return errors.As(err, &fileErr) && fileErr.Op == "write"
 }
 
 func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotRequest) error {
@@ -5708,19 +5866,19 @@ func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotR
 		)
 	}
 	snapshot := req.snapshot
-	var limited *limitedCatchUpSnapshot
+	var limited *catchUpSnapshotExport
 	start := time.Now()
 	if req.forNewMember {
-		limited = &limitedCatchUpSnapshot{Snapshot: snapshot, ctx: ctx}
+		limited = &catchUpSnapshotExport{limitedCatchUpSnapshot: limitedCatchUpSnapshot{Snapshot: snapshot, ctx: ctx}}
 		snapshot = limited
 		slog.Info("etcd raft catch-up snapshot started", "group_id", e.groupID, "node_id", e.nodeID, "index", req.index)
 	}
 	crc32c, writeErr := writeFSMSnapshotFile(snapshot, e.fsmSnapDir, req.index)
-	if closeErr := snapshot.Close(); closeErr != nil {
-		return errors.Join(writeErr, errors.WithStack(closeErr))
+	if closeErr := e.closeLocalSnapshotLocked(req.snapshot); closeErr != nil {
+		return errors.Join(writeErr, closeErr)
 	}
 	if writeErr != nil {
-		if req.forNewMember {
+		if limited != nil && limited.retryableWrite(writeErr) {
 			return errors.WithStack(errors.Mark(writeErr, errCatchUpSnapshotWrite))
 		}
 		return writeErr

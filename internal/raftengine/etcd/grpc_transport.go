@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	stderrors "errors"
 	"io"
 	"log/slog"
 	"os"
@@ -18,6 +19,7 @@ import (
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -1066,10 +1068,45 @@ func (t *GRPCTransport) handleRaftRequest(ctx context.Context, req *pb.EtcdRaftM
 	if err := proto.Unmarshal(req.Message, &msg); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := t.handle(ctx, msg); err != nil {
+	err := t.handle(ctx, msg)
+	if msg.GetType() != raftpb.MsgHeartbeat || !stderrors.Is(err, errStepQueueFull) {
 		return err
 	}
-	return nil
+	st, detailErr := status.New(codes.ResourceExhausted, err.Error()).WithDetails(&errdetails.ErrorInfo{
+		Domain: raftTransportErrorDomain, Reason: heartbeatIngressFullReason,
+	})
+	if detailErr != nil {
+		return err
+	}
+	return &heartbeatIngressError{error: err, status: st}
+}
+
+const (
+	raftTransportErrorDomain   = "raft.elastickv.bootjp.me"
+	heartbeatIngressFullReason = "HEARTBEAT_INGRESS_FULL"
+)
+
+// Keep the local cause for in-process callers. Only the status crosses gRPC.
+type heartbeatIngressError struct {
+	error
+	status *status.Status
+}
+
+func (e *heartbeatIngressError) Unwrap() error              { return e.error }
+func (e *heartbeatIngressError) GRPCStatus() *status.Status { return e.status }
+
+func isHeartbeatIngressFull(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.ResourceExhausted {
+		return false
+	}
+	for _, detail := range st.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok &&
+			info.Domain == raftTransportErrorDomain && info.Reason == heartbeatIngressFullReason {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) error {

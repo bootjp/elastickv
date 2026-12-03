@@ -17,6 +17,14 @@ func (s *pebbleStore) ExportVersions(ctx context.Context, opts ExportVersionsOpt
 }
 
 func (s *pebbleStore) exportVersionsLocked(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+	return s.exportVersionsFromLocked(ctx, s.db, opts, false)
+}
+
+func (s *pebbleStore) exportVersionsFromLocked(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions, checkIteratorClose bool) (_ ExportVersionsResult, err error) {
+	if !opts.includeRetired {
+		state := s.versionRetirementFor(ctx)
+		opts.retirement = &state
+	}
 	opts = normalizeExportVersionsOptions(opts)
 	pos, err := decodeExportCursorForOptions(opts)
 	if err != nil {
@@ -29,12 +37,20 @@ func (s *pebbleStore) exportVersionsLocked(ctx context.Context, opts ExportVersi
 		return ExportVersionsResult{}, ErrReadTSCompacted
 	}
 
-	iter, err := s.db.NewIter(pebbleExportIterOptions(opts))
+	iter, err := reader.NewIter(pebbleExportIterOptions(opts))
 	if err != nil {
 		return ExportVersionsResult{}, errors.WithStack(err)
 	}
-	defer iter.Close()
+	defer func() {
+		closeErr := iter.Close()
+		if checkIteratorClose {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	return s.scanPebbleExport(ctx, iter, opts, pos)
+}
 
+func (s *pebbleStore) scanPebbleExport(ctx context.Context, iter *pebble.Iterator, opts ExportVersionsOptions, pos exportCursorPosition) (ExportVersionsResult, error) {
 	seek, err := pebbleExportSeekKey(opts, pos)
 	if err != nil {
 		return ExportVersionsResult{}, err
@@ -292,6 +308,13 @@ func (s *pebbleStore) appendExportedPebbleVersion(
 	if err != nil {
 		return false, false, err
 	}
+	retained, err := opts.retiredOrReclaimed(version)
+	if err != nil {
+		return false, false, err
+	}
+	if retained {
+		return false, true, nil
+	}
 	if opts.AcceptVersion != nil && !opts.AcceptVersion(version.Key, version.Value) {
 		result.NextCursor = encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
 		if finishExportIfLimited(opts, result) {
@@ -333,12 +356,13 @@ func (s *pebbleStore) decodeExportedPebbleVersion(iter *pebble.Iterator, userKey
 		value = nil
 	}
 	return MVCCVersion{
-		Key:       bytes.Clone(userKey),
-		CommitTS:  commitTS,
-		Tombstone: sv.Tombstone,
-		Value:     bytes.Clone(value),
-		KeyFamily: keyFamily,
-		ExpireAt:  sv.ExpireAt,
+		Key:           bytes.Clone(userKey),
+		CommitTS:      commitTS,
+		Tombstone:     sv.Tombstone,
+		Value:         bytes.Clone(value),
+		KeyFamily:     keyFamily,
+		ExpireAt:      sv.ExpireAt,
+		adoptionEpoch: sv.AdoptionEpoch,
 	}, nil
 }
 
@@ -434,13 +458,35 @@ func (s *pebbleStore) validatePebbleImportBatch(opts ImportVersionsOptions) (boo
 	return false, nil, nil
 }
 
+func (s *pebbleStore) planPebbleImportWrites(opts ImportVersionsOptions, gateRegistration bool) ([]MVCCVersion, error) {
+	opts.Versions = unadoptedImportVersions(opts.Versions)
+	if err := s.versionRetirement.validateMigrationImport(opts); err != nil {
+		return nil, err
+	}
+	if opts.AllowLegacyVersionOverwrite {
+		return opts.Versions, nil
+	}
+	lookup := s.lookupMigrationHead
+	if gateRegistration {
+		lookup = s.lookupMigrationVersion
+	}
+	if opts.AllowRetiredStaging {
+		lookup = s.versionRetirement.retainedMigrationLookup(lookup)
+	}
+	return immutableMigrationWrites(opts.Versions, opts.LogicalKey, lookup)
+}
+
 func (s *pebbleStore) commitPebbleImportBatch(opts ImportVersionsOptions, batchMax uint64, writeOpts *pebble.WriteOptions, gateRegistration bool) error {
+	writes, err := s.planPebbleImportWrites(opts, gateRegistration)
+	if err != nil {
+		return err
+	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := s.stageOnlineImport(batch, opts); err != nil {
 		return err
 	}
-	if err := s.applyImportVersionsBatch(batch, opts.Versions, gateRegistration); err != nil {
+	if err := s.applyImportVersionsBatch(batch, writes, gateRegistration); err != nil {
 		return err
 	}
 	if err := s.stageMigrationImportAck(batch, opts.JobID, opts.BracketID, migrationImportAck{
@@ -499,14 +545,14 @@ func (s *pebbleStore) applyImportVersionsBatch(batch *pebble.Batch, versions []M
 			return err
 		}
 		var encoded []byte
-		if version.Tombstone {
+		if version.Tombstone && version.adoptionEpoch == 0 {
 			encoded = encodeValue(nil, true, 0, encStateCleartext)
 		} else {
-			body, encState, err := s.encryptForKey(k, version.Value, version.ExpireAt, gateRegistration)
+			body, encState, err := s.encryptVersionForKey(k, version.Value, version.ExpireAt, gateRegistration, version.Tombstone, version.adoptionEpoch)
 			if err != nil {
 				return err
 			}
-			encoded = encodeValue(body, false, version.ExpireAt, encState)
+			encoded = encodeAdoptedValue(body, version.Tombstone, version.ExpireAt, encState, version.adoptionEpoch)
 		}
 		if err := batch.Set(k, encoded, nil); err != nil {
 			return errors.WithStack(err)

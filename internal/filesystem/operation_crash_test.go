@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
@@ -118,7 +119,7 @@ func runOperationDecisionCrashHelper(t *testing.T, dir string) {
 	require.NoError(t, err)
 	require.NoError(t, fileOnDisk.Sync())
 	require.NoError(t, fileOnDisk.Close())
-	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
+	killOperationCrashChild(t)
 }
 
 func TestJournalGenerationFenceSurvivesProcessKill(t *testing.T) {
@@ -190,7 +191,7 @@ func runOperationFenceCrashHelper(t *testing.T, dir string) {
 	require.NoError(t, err)
 	require.NoError(t, fileOnDisk.Sync())
 	require.NoError(t, fileOnDisk.Close())
-	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
+	killOperationCrashChild(t)
 }
 
 func TestJournalReceiptsSurviveProcessKill(t *testing.T) {
@@ -263,5 +264,14 @@ func runOperationCrashHelper(t *testing.T, dir string) {
 	require.NoError(t, fileOnDisk.Sync())
 	require.NoError(t, fileOnDisk.Close())
 	// Kill without closing Pebble or running test cleanup.
+	killOperationCrashChild(t)
+}
+
+func killOperationCrashChild(t *testing.T) {
+	t.Helper()
 	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
+	// Delivery may lag the syscall return. Do not let the test runner exit
+	// successfully before the pending signal actually terminates this child.
+	time.Sleep(10 * time.Second)
+	t.Fatal("crash child survived SIGKILL")
 }

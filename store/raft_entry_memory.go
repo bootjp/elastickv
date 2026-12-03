@@ -146,6 +146,7 @@ func (s *mvccStore) newMemoryEntryOverlayLocked() *mvccStore {
 	dst.migrationReadinessCache = s.migrationReadinessCache
 	dst.controlAppliedIndex = s.controlAppliedIndex
 	dst.raftControl = s.raftControl
+	dst.versionRetirement = s.versionRetirement
 	return dst
 }
 
@@ -173,6 +174,7 @@ func (s *mvccStore) publishMemoryEntryLocked(src *mvccStore) {
 	}
 	s.lastCommitTS = src.lastCommitTS
 	s.controlAppliedIndex = src.controlAppliedIndex
+	s.versionRetirement = src.versionRetirement
 }
 
 type memoryEntryValue struct {

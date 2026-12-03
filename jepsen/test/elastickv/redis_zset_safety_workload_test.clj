@@ -6,6 +6,7 @@
             [clojure.java.io :as io]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [elastickv.history-windows :as windows]
             [elastickv.redis-zset-safety-workload :as workload]))
 
 ;; ---------------------------------------------------------------------------
@@ -935,7 +936,7 @@
                    {:type :ok :process 1 :f :zrange-all :value [["m1" score]] :index 3}]
           result (with-redefs-fn {#'workload/check-indeterminate-mutations
                                   (fn [& _] {:kind :inconclusive-zadd-history :cause :timeout})}
-                   #(run-checker history))]
+                   #(binding [windows/*candidate-budget* 0] (run-checker history)))]
       (is (= expected (:valid? result)) (pr-str result)))))
 
 (deftest oversized-timed-out-zadd-search-remains-inconclusive
@@ -952,7 +953,7 @@
                          {:type :invoke :process 256 :f :zrange-all}
                          {:type :ok :process 256 :f :zrange-all :value [["m1" 49.0]]}])
                       (range))
-        result (run-checker history)]
+        result (binding [windows/*candidate-budget* 0] (run-checker history))]
     (is (= :unknown (:valid? result)))
     (is (= 1 (get-in result [:errors-by-kind :inconclusive-zadd-history])))
     (is (= :read-search-budget-exhausted (:cause (first (:first-errors result)))))
@@ -970,7 +971,7 @@
                          [{:type :invoke :process 300 :f :zrange-all}
                           {:type :ok :process 300 :f :zrange-all :value []}])
                        (range))
-          result (run-checker history)]
+          result (binding [windows/*candidate-budget* 0] (run-checker history))]
       (is (= :unknown (:valid? result)))
       (is (= :operations (:budget (first (:first-errors result))))))))
 
@@ -981,9 +982,25 @@
 (deftest long-uncertain-history-remains-inconclusive-at-the-search-budget
   ;; This is the member-local part of the scheduled Jepsen history whose
   ;; completed read at index 5169 exhausted the checker's 4096-state budget.
-  (let [result (run-checker (long-uncertain-zset-history))]
+  (let [result (binding [windows/*candidate-budget* 0]
+                 (run-checker (long-uncertain-zset-history)))]
     (is (= :unknown (:valid? result)) (pr-str result))
     (is (= :zset-search-limit (:reason result)))))
+
+(deftest common-execution-witness-can-discharge-local-search-exhaustion
+  (let [result (run-checker (long-uncertain-zset-history))]
+    (is (true? (:valid? result)) (pr-str result))
+    (is (true? (get-in result [:linearizable :valid?])))
+    (is (= :operations (:budget (first (:local-search-limits result)))))))
+
+(deftest common-execution-witness-requires-exact-increment-replies
+  (let [history (mapv #(assoc %1 :index %2)
+                      [{:type :invoke :process 0 :f :zincrby :value ["m1" 1.0]}
+                       {:type :ok :process 0 :f :zincrby :value ["m1" 1.0000000001]}
+                       {:type :invoke :process 0 :f :zrange-all}
+                       {:type :ok :process 0 :f :zrange-all :value [["m1" 1.0000000001]]}]
+                      (range))]
+    (is (false? (:valid? (run-checker history))))))
 
 (deftest modified-long-uncertain-history-is-never-certified
   (let [history (mapv (fn [op]
@@ -1704,3 +1721,73 @@
         check (fn [h] (:valid? (run-checker (map-indexed #(assoc %2 :index %1) h))))]
     (is (false? (check h)))
     (is (true? (check (assoc-in h [5 :value] [["m" 1.0]]))))))
+
+(deftest independent-member-guides-do-not-certify-fractured-full-reads
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 4}
+                 {:f :zadd :type :ok :member "b" :score 1.0 :start 1 :end 5}
+                 {:start 2 :end 6 :read {:f :zrange-all :value [["a" 1.0]]}}
+                 {:start 3 :end 7 :read {:f :zrange-all :value [["b" 1.0]]}}]]
+    (windows/with-shared-budget
+      (fn []
+        (let [paths (#'workload/zset-guide-paths actions)]
+          (is (every? vector? paths) "each member alone has a valid projection")
+          (is (false? (#'workload/verify-zset-guides actions paths))
+              "the projections must share one atomic execution"))))))
+
+(deftest guide-validation-cannot-omit-an-acknowledged-read
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 1}
+                 {:start 2 :end 3 :read {:f :zrange-all :value []}}]]
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides actions [[[1 0]]]))))))
+
+(deftest guide-validation-preserves-real-time-and-increment-arithmetic
+  (let [actions [{:f :zincrby :type :ok :member "a" :delta 1.0 :score 2.0 :start 0 :end 1}
+                 {:start 2 :end 3 :read {:f :zrange-all :value [["a" 2.0]]}}]]
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides actions [[[3 2] [1 0]]]))))
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides actions [[[1 0] [3 2]]]))))))
+
+(deftest member-guides-do-not-order-commuting-read-batches
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 1}
+                 {:f :zadd :type :ok :member "b" :score 1.0 :start 2 :end 3}
+                 {:start 4 :end 7 :read {:f :zrange-all :value [["a" 1.0] ["b" 1.0]]}}
+                 {:start 5 :end 6 :read {:f :zrange-all :value [["a" 1.0] ["b" 1.0]]}}]
+        paths [[[1 0] [7 4] [6 5]] [[3 2] [6 5] [7 4]]]]
+    (is (true? (windows/with-shared-budget
+                 #(#'workload/verify-zset-guides actions paths)))
+        "opposite orders of commuting projected reads must not create a cycle")
+    (is (false? (windows/with-shared-budget
+                  #(#'workload/verify-zset-guides
+                     (assoc-in actions [3 :read :value] [["a" 1.0]]) paths)))
+        "the complete read is still checked against one shared ZSet")))
+
+(deftest commuting-read-batches-retain-both-mutation-boundaries
+  (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 5}
+                 {:start 1 :end 6 :read {:f :zrange-all :value [["a" 1.0]]}}
+                 {:start 2 :end 7 :read {:f :zrange-all :value [["a" 1.0]]}}
+                 {:f :zadd :type :ok :member "a" :score 2.0 :start 3 :end 8}
+                 {:start 4 :end 9 :read {:f :zrange-all :value [["a" 2.0]]}}]
+        path [[5 0] [6 1] [7 2] [8 3] [9 4]]]
+    (is (true? (windows/with-shared-budget
+                 #(#'workload/verify-zset-guides actions [path]))))
+    (doseq [index [1 2]]
+      (is (false? (windows/with-shared-budget
+                    #(#'workload/verify-zset-guides
+                       (assoc-in actions [index :read :value] [["a" 2.0]]) [path])))
+          "every read remains between its preceding and following mutation"))))
+
+(deftest guided-full-read-results-agree-with-exhaustive-small-search
+  (let [observations [[] [["a" 1.0]] [["b" 1.0]] [["a" 1.0] ["b" 1.0]]]]
+    (doseq [before observations after observations]
+      (let [actions [{:f :zadd :type :ok :member "a" :score 1.0 :start 0 :end 4}
+                     {:f :zadd :type :ok :member "b" :score 1.0 :start 1 :end 5}
+                     {:start 2 :end 6 :read {:f :zrange-all :value before}}
+                     {:start 3 :end 7 :read {:f :zrange-all :value after}}]
+            guided (windows/with-shared-budget
+                     #(when-let [paths (#'workload/zset-guide-paths actions)]
+                        (#'workload/verify-zset-guides actions paths)))
+            exhaustive (windows/serial-witness actions #'workload/advance-zset)]
+        (is (not= :unknown exhaustive))
+        (is (or (not (true? guided)) (true? exhaustive))
+            (str "a guide cannot certify a history rejected by exhaustive search: " before " -> " after))))))

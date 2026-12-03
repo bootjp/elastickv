@@ -518,51 +518,12 @@ func (s *SQSServer) sendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, recordBytes, apiErr := buildSendRecord(meta, in, delay)
-	if apiErr != nil {
-		writeSQSErrorFromErr(w, apiErr)
-		return
-	}
-
-	// Standard queues never have PartitionCount > 1 (the cross-
-	// attribute validator rejects it), so partition is always 0
-	// here and the dispatch helpers route to the legacy keyspace
-	// — byte-identical to the pre-PR-5b output.
-	const partition uint32 = 0
-	dataKey := sqsMsgDataKeyDispatch(meta, queueName, partition, meta.Generation, rec.MessageID)
-	visKey := sqsMsgVisKeyDispatch(meta, queueName, partition, meta.Generation, rec.AvailableAtMillis, rec.MessageID)
-	byAgeKey := sqsMsgByAgeKeyDispatch(meta, queueName, partition, meta.Generation, rec.SendTimestampMillis, rec.MessageID)
-	metaKey := sqsQueueMetaKey(queueName)
-	genKey := sqsQueueGenKey(queueName)
-	// StartTS + ReadKeys fence against a concurrent DeleteQueue /
-	// PurgeQueue / SetQueueAttributes that commits between our meta
-	// read and this dispatch. Without the fence, a DeleteQueue that
-	// bumps the generation would land first, and this send would then
-	// commit under the old generation — silently storing a message
-	// that is no longer reachable via routing (acknowledged loss).
-	// ErrWriteConflict surfaces via writeSQSErrorFromErr so clients
-	// retry against the current queue state.
-	req := &kv.OperationGroup[kv.OP]{
-		IsTxn:    true,
-		StartTS:  readTS,
-		ReadKeys: [][]byte{metaKey, genKey},
-		Elems: []*kv.Elem[kv.OP]{
-			{Op: kv.Put, Key: dataKey, Value: recordBytes},
-			{Op: kv.Put, Key: visKey, Value: []byte(rec.MessageID)},
-			{Op: kv.Put, Key: byAgeKey, Value: []byte(rec.MessageID)},
-		},
-	}
-	dispatchCtx := readTimestamp.WithDispatchVoucher(r.Context())
-	if err := s.dispatchSQSMutation(dispatchCtx, req); err != nil {
+	resp, err := s.sendStandardMessageWithRetry(r.Context(), queueName, in, meta, readTimestamp, delay)
+	if err != nil {
 		writeSQSErrorFromErr(w, err)
 		return
 	}
-
-	writeSQSJSON(w, map[string]string{
-		sqsFieldMessageID:              rec.MessageID,
-		sqsFieldMD5OfMessageBody:       rec.MD5OfBody,
-		sqsFieldMD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
-	})
+	writeSQSJSON(w, resp)
 }
 
 func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sqsSendMessageInput) (map[string]string, error) {
@@ -571,7 +532,6 @@ func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sq
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	readTS := readTimestamp.Timestamp()
 	if err := s.chargeQueueWithThrottleErr(queueName, bucketActionSend, 1, meta.Throttle, meta.Incarnation, throttleEpoch); err != nil {
 		return nil, err
 	}
@@ -588,7 +548,42 @@ func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sq
 	if meta.IsFIFO {
 		return s.runFifoSendWithRetry(ctx, queueName, in)
 	}
+	return s.sendStandardMessageWithRetry(ctx, queueName, in, meta, readTimestamp, delay)
+}
 
+func (s *SQSServer) sendStandardMessageWithRetry(ctx context.Context, queueName string, in sqsSendMessageInput, meta *sqsQueueMeta, stamp kv.ReadTimestamp, delay int64) (map[string]string, error) {
+	backoff := transactRetryInitialBackoff
+	deadline := time.Now().Add(transactRetryMaxDuration)
+	for range transactRetryMaxAttempts {
+		result, err := s.trySendStandardMessage(ctx, queueName, in, meta, stamp, delay)
+		if err == nil {
+			return result, nil
+		}
+		// A raw conflict can follow a landed write. Only the isolated
+		// one-phase apply verdict proves this send did not commit.
+		if !errors.Is(err, store.ErrWriteConflict) || !kv.IsCertifiedOnePhaseConflict(err) {
+			return nil, err
+		}
+		if err := waitRetryWithDeadline(ctx, deadline, backoff); err != nil {
+			return nil, err
+		}
+		backoff = nextTransactRetryBackoff(backoff)
+		meta, stamp, err = s.loadQueueMetaForSend(ctx, queueName, []byte(in.MessageBody))
+		if err != nil {
+			return nil, err
+		}
+		if err := validateSendFIFOParams(meta, in); err != nil {
+			return nil, err
+		}
+		delay, err = resolveSendDelay(meta, in.DelaySeconds)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, newSQSAPIError(http.StatusInternalServerError, sqsErrInternalFailure, "send message retry attempts exhausted")
+}
+
+func (s *SQSServer) trySendStandardMessage(ctx context.Context, queueName string, in sqsSendMessageInput, meta *sqsQueueMeta, readTimestamp kv.ReadTimestamp, delay int64) (map[string]string, error) {
 	rec, recordBytes, apiErr := buildSendRecord(meta, in, delay)
 	if apiErr != nil {
 		return nil, apiErr
@@ -599,7 +594,7 @@ func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sq
 	byAgeKey := sqsMsgByAgeKeyDispatch(meta, queueName, partition, meta.Generation, rec.SendTimestampMillis, rec.MessageID)
 	req := &kv.OperationGroup[kv.OP]{
 		IsTxn:    true,
-		StartTS:  readTS,
+		StartTS:  readTimestamp.Timestamp(),
 		ReadKeys: [][]byte{sqsQueueMetaKey(queueName), sqsQueueGenKey(queueName)},
 		Elems: []*kv.Elem[kv.OP]{
 			{Op: kv.Put, Key: dataKey, Value: recordBytes},

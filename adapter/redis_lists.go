@@ -207,16 +207,11 @@ type reusableListPush struct {
 // fresh meta. Extracted from listPushCoreWithDedup to keep that closure
 // under the cyclop / gocognit / nestif limits.
 func (r *RedisServer) dispatchListPushReuse(ctx context.Context, key []byte, pending *reusableListPush) (newLen int64, drop bool, err error) {
-	// HLC-4 parity: persistence-grade commit_ts allocation must honor
-	// the physical-ceiling fence so a stale-leader window cannot mint a
-	// timestamp that collides with the successor's. The error path
-	// returns ErrCeilingExpired which isRetryableRedisTxnErr classifies
-	// as non-retryable, so it exits retryRedisWrite directly to the
-	// client — same shape as the other persistence-grade Next call
-	// sites in this file.
+	// Reuse still requires a ceiling-fenced timestamp. If allocation fails,
+	// the prior dispatch may already have applied the captured push.
 	commitTS, allocErr := r.nextCommitTSAfter(ctx, pending.startTS, "redis list-push reuse: allocate commitTS")
 	if allocErr != nil {
-		return 0, false, errors.WithStack(allocErr)
+		return 0, false, errors.WithStack(kv.ErrTransactionOutcomeUnknown)
 	}
 	dispatchCtx := pending.readTimestamp.WithDispatchVoucher(ctx)
 	_, dispErr := kv.DispatchWithReadTimestamp(dispatchCtx, r.coordinator, &kv.OperationGroup[kv.OP]{

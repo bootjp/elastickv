@@ -29,7 +29,7 @@ func (e *Engine) queuePipelineReceivedFrontWithLease(message *raftpb.Message, le
 		if err := e.queuePipelineSnapshotDisk(plan, pipelineReceivedDiscard); err != nil {
 			return err
 		}
-		return errors.WithStack(e.rawNode.Step(message))
+		return errors.WithStack(e.stepRawNode(message))
 	}
 	plan, err := e.newPipelineSnapshotPlanWithLease(message, lease)
 	if err != nil {
@@ -72,7 +72,7 @@ func (e *Engine) frontPipelineReceivedSnapshot(request *pipelineSnapshotRequest)
 	e.singleNodeLeaderAckMonoNs.Store(0)
 	e.fireLeaderLossCallbacks()
 	e.recordLeaderContact(*plan.message)
-	if err := e.rawNode.Step(plan.message); err != nil {
+	if err := e.stepRawNode(plan.message); err != nil {
 		request.reply <- err
 		return errors.WithStack(err)
 	}

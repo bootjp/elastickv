@@ -381,7 +381,7 @@ func TestKernelMountReaddirPagesLargeDirectory(t *testing.T) {
 	want := make([]string, 0, count)
 	for i := range count {
 		name := "entry-" + strconv.Itoa(i)
-		require.NoError(t, os.WriteFile(filepath.Join(mountPoint, name), nil, 0o600))
+		createSyncedEmptyMountEntry(t, filepath.Join(mountPoint, name))
 		want = append(want, name)
 	}
 	sort.Strings(want)
@@ -393,6 +393,23 @@ func TestKernelMountReaddirPagesLargeDirectory(t *testing.T) {
 		names = append(names, entry.Name())
 	}
 	require.Equal(t, want, names)
+}
+
+func createSyncedEmptyMountEntry(t *testing.T, path string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	closeOnce := closeCreatedDescriptor(t, file)
+	// The kernel can interrupt FLUSH even after successful creation. Establish
+	// durability before close, and never retry a descriptor already released
+	// by Linux. Other close errors still fail this test.
+	require.NoError(t, file.Sync())
+	if err := closeOnce(); !errors.Is(err, syscall.EINTR) {
+		require.NoError(t, err)
+	}
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
 }
 
 func TestKernelMountUnlinkWhileOpenKeepsDataReadable(t *testing.T) {

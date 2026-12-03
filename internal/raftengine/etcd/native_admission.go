@@ -38,6 +38,7 @@ func (e *Engine) nativeState() raftengine.NativeState {
 func (e *Engine) applyNativeConfChange(change raftpb.ConfChangeI, index uint64) (*raftpb.ConfState, error) {
 	var conf *raftpb.ConfState
 	err := e.withNative(context.Background(), nil, func() error {
+		e.nativeConfigurationCache = nil
 		conf = e.rawNode.ApplyConfChange(change)
 		e.nativeConfigurationIndex = index
 		return nil
@@ -130,4 +131,23 @@ func (e *Engine) nativeProposalResult(ctx context.Context, result proposalResult
 		return nil, err
 	}
 	return result.result, nil
+}
+
+// checkVersionCASProposal runs on the RawNode owner immediately before append.
+// Protected payload inspection also requires a proof when the frame is encrypted.
+func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
+	proof, ok := raftengine.VersionCASProposalProof(req.ctx)
+	if !ok {
+		if raftengine.RequiresVersionCASProof(req.payload) {
+			return raftengine.ErrVersionCASUnavailable
+		}
+		return nil
+	}
+	if proof.Term == 0 || proof.ConfigurationIndex == 0 ||
+		proof.Term != e.rawNode.BasicStatus().GetTerm() ||
+		proof.ConfigurationIndex != e.currentConfigIndex() ||
+		proof.ConfigurationIndex != e.nativeConfigurationIndex || e.hasPendingConfChange() {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	return nil
 }

@@ -452,7 +452,8 @@ func (r *RedisServer) dispatchXAddReuse(
 ) (id string, drop bool, err error) {
 	commitTS, allocErr := r.nextCommitTSAfter(ctx, pending.startTS, "redis xadd reuse: allocate commitTS")
 	if allocErr != nil {
-		return "", false, cockerrors.WithStack(allocErr)
+		// The original generated ID may already have been appended.
+		return "", false, cockerrors.WithStack(kv.ErrTransactionOutcomeUnknown)
 	}
 	attemptCtx := pending.readTimestamp.WithDispatchVoucher(ctx)
 	_, dispErr := kv.DispatchWithReadTimestamp(attemptCtx, r.coordinator, &kv.OperationGroup[kv.OP]{

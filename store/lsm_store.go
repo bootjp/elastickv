@@ -16,11 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 )
 
 const (
@@ -29,18 +31,20 @@ const (
 	// First-byte (flags) layout per design §4.1:
 	//   bit 0      tombstone
 	//   bits 1-2   encryption_state (0b00 cleartext, 0b01 encrypted, 0b10/0b11 reserved)
-	//   bits 3-7   reserved (must be zero)
+	//   bit 3      local version adoption epoch follows expireAt
+	//   bits 4-7   reserved (must be zero)
 	encStateMask                    byte = 0b0000_0110
 	encStateShift                        = 1
 	tombstoneMask                   byte = 0b0000_0001
 	encStateCleartext               byte = 0b00
 	encStateEncrypted               byte = 0b01
-	encStateReservedMask            byte = 0b1111_1000 // bits 3-7 must stay zero
+	encStateReservedMask            byte = 0b1111_0000 // bits 4-7 must stay zero
 	snapshotBatchCountLimit              = 1000
 	snapshotBatchByteLimit               = 8 << 20 // 8 MiB; balances restore write amplification vs peak memory usage
 	compactionDeleteBatchCountLimit      = 128
 	compactionDeleteBatchByteLimit       = 1 << 20
 	dirPerms                             = 0755
+	storeLifecycleLockPerms              = 0o600
 	metaLastCommitTS                     = "_meta_last_commit_ts"
 	metaMinRetainedTS                    = "_meta_min_retained_ts"
 	metaPendingMinRetainedTS             = "_meta_pending_min_retained_ts"
@@ -243,9 +247,11 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //  4. mtx           – guards the in-memory metadata fields
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
+	versionRetirement       versionRetirementState
 	db                      *pebble.DB
 	cache                   *pebble.Cache // owns one ref; Unref on Close / reopen.
 	dbMu                    sync.RWMutex  // guards s.db pointer – see lock ordering above
+	ownedSnapshotPins       atomic.Int64  // capture holds dbMu.RLock; replacement checks under dbMu.Lock
 	log                     *slog.Logger
 	lastCommitTS            uint64
 	minRetainedTS           uint64
@@ -256,6 +262,7 @@ type pebbleStore struct {
 	applyMu                 sync.Mutex // serializes ApplyMutations: conflict check → commit
 	maintenanceMu           sync.Mutex
 	dir                     string
+	lifecycleLock           *fileutil.LockedFile // protects restore recovery and sibling artifacts across DB swaps
 	// sstIngestSnapshots enables the cluster-wide opt-in snapshot format
 	// implemented in snapshot_pebble_sst.go. Receivers always understand the
 	// format; senders keep the legacy stream by default for rolling-upgrade
@@ -397,10 +404,24 @@ func processPebbleCacheRef() *pebble.Cache {
 }
 
 // NewPebbleStore creates a new Pebble-backed MVCC store.
-func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
+func NewPebbleStore(dir string, opts ...PebbleStoreOption) (_ MVCCStore, retErr error) {
+	// Restore renames the live directory itself. Resolve a directory symlink
+	// before choosing either the restore destination or its sibling lock.
+	dir = filepath.Clean(dir)
+	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
+	lock, err := lockPebbleStoreLifecycle(dir)
+	if err != nil {
+		return nil, err
+	}
 	fsmOpts, fsmLabel := resolveFSMApplyWriteOpts(os.Getenv(fsmSyncModeEnv))
 	s := &pebbleStore{
-		dir: dir,
+		dir:           dir,
+		lifecycleLock: lock,
 		log: slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 			Level: slog.LevelWarn,
 		})),
@@ -413,7 +434,12 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 	for _, opt := range opts {
 		opt(s)
 	}
-	if err := cleanupPebbleSnapshotArtifacts(dir); err != nil {
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, s.closeStoreDB(), lock.Close())
+		}
+	}()
+	if err := recoverPebbleRestoreBackup(dir); err != nil {
 		return nil, err
 	}
 
@@ -425,40 +451,35 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 	}
 	s.db = db
 	s.cache = cache
-
-	// cleanupOnInitFail closes the just-opened DB and releases this open's
-	// borrowed cache reference when a metadata scan fails. Also nil out the
-	// store pointers so a zero-valued pebbleStore does not retain stale refs.
-	cleanupOnInitFail := func() {
-		_ = db.Close()
-		cache.Unref()
-		s.db = nil
-		s.cache = nil
+	if err := s.loadOpenedStoreState(dir); err != nil {
+		return nil, err
 	}
+	return s, nil
+}
 
+func (s *pebbleStore) loadOpenedStoreState(dir string) error {
 	// Initialize lastCommitTS from the persisted meta key, then validate it
 	// against data versions. Older stores and crash windows can have missing or
 	// stale metadata while MVCC versions remain present; using the lower meta
 	// watermark for OCC would skip conflict scans incorrectly.
 	maxTS, err := s.findMaxCommitTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	minRetainedTS, err := s.findMinRetainedTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	pendingMinRetainedTS, err := s.findPendingMinRetainedTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	readinessStates, err := s.loadMigrationServingMetadata()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
+	}
+	if err := s.loadVersionRetirements(); err != nil {
+		return err
 	}
 	s.lastCommitTS = maxTS
 	s.minRetainedTS = minRetainedTS
@@ -467,12 +488,27 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 	// A backup is only stale after the live directory has opened and its
 	// metadata has been read successfully. Before this point it is the recovery
 	// source for a process crash between the two restore renames.
-	if err := cleanupPebbleRestoreBackups(dir); err != nil {
-		cleanupOnInitFail()
-		return nil, err
+	if err := cleanupPebbleSnapshotArtifacts(dir); err != nil {
+		return err
 	}
 
-	return s, nil
+	return nil
+}
+
+func lockPebbleStoreLifecycle(dir string) (*fileutil.LockedFile, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	// Keep lock inodes outside both the swappable DB and every scratch
+	// prefix. File-descriptor locks also exclude another open in this process.
+	lockDir := filepath.Join(filepath.Dir(abs), ".elastickv-store-locks")
+	if err := os.MkdirAll(lockDir, dirPerms); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	// Never unlink this file. A concurrent opener must lock the same inode.
+	lock, err := fileutil.TryLockFile(filepath.Join(lockDir, filepath.Base(abs)), os.O_RDWR|os.O_CREATE, storeLifecycleLockPerms)
+	return lock, errors.Wrap(err, "lock Pebble store lifecycle")
 }
 
 // Key encoding: UserKey + Separator(0x00) + Timestamp(BigEndian, BitInverted)
@@ -583,10 +619,11 @@ func decodeKeyView(k []byte) ([]byte, uint64) {
 // envelope's AAD so a cut-and-paste / version-substitution attack
 // rejects on Decrypt; see §4.1 case 2/3.
 type storedValue struct {
-	Value     []byte
-	Tombstone bool
-	EncState  byte // 0b00 cleartext, 0b01 encrypted; reserved values rejected at decode
-	ExpireAt  uint64
+	Value         []byte
+	Tombstone     bool
+	EncState      byte // 0b00 cleartext, 0b01 encrypted; reserved values rejected at decode
+	ExpireAt      uint64
+	AdoptionEpoch uint64
 }
 
 // ErrEncryptedValueReservedState indicates decodeValue saw an
@@ -630,19 +667,12 @@ func writeValueHeaderBytes(dst []byte, tombstone bool, expireAt uint64, encState
 }
 
 func decodeValue(data []byte) (storedValue, error) {
-	tombstone, expireAt, encState, err := decodeValueHeader(data)
+	value, err := decodeValueView(data)
 	if err != nil {
 		return storedValue{}, err
 	}
-	val := make([]byte, len(data)-valueHeaderSize)
-	copy(val, data[valueHeaderSize:])
-
-	return storedValue{
-		Value:     val,
-		Tombstone: tombstone,
-		EncState:  encState,
-		ExpireAt:  expireAt,
-	}, nil
+	value.Value = bytes.Clone(value.Value)
+	return value, nil
 }
 
 func decodeValueView(data []byte) (storedValue, error) {
@@ -650,11 +680,16 @@ func decodeValueView(data []byte) (storedValue, error) {
 	if err != nil {
 		return storedValue{}, err
 	}
+	adoptionEpoch, err := decodeValueAdoptionEpoch(data)
+	if err != nil {
+		return storedValue{}, err
+	}
 	return storedValue{
-		Value:     data[valueHeaderSize:],
-		Tombstone: tombstone,
-		EncState:  encState,
-		ExpireAt:  expireAt,
+		Value:         data[versionValueHeaderSize(adoptionEpoch):],
+		Tombstone:     tombstone,
+		EncState:      encState,
+		ExpireAt:      expireAt,
+		AdoptionEpoch: adoptionEpoch,
 	}, nil
 }
 
@@ -671,6 +706,9 @@ func decodeValueHeader(data []byte) (bool, uint64, byte, error) {
 	if encState != encStateCleartext && encState != encStateEncrypted {
 		return false, 0, 0, errors.Wrapf(ErrEncryptedValueReservedState,
 			"encryption_state=%#x is reserved", encState)
+	}
+	if _, err := decodeValueAdoptionEpoch(data); err != nil {
+		return false, 0, 0, err
 	}
 	return flags&tombstoneMask != 0, binary.LittleEndian.Uint64(data[1:]), encState, nil
 }
@@ -938,8 +976,7 @@ func (s *pebbleStore) LastAppliedIndex() (uint64, bool, error) {
 // meta key bump from. If we honoured nosync mode here, a crash
 // between Pebble's deferred flush and SaveSnap's internal fsync
 // would leave snapshot pointer at X but metaAppliedIndex at Y < X
-// forever. The +1 fsync per snapshot persist (rare; default
-// SnapshotCount=10000) is negligible vs that risk.
+// forever.
 //
 // Monotonicity (round-2 P2 fix for PR #915): when persistLocalSnapshot
 // runs in a background worker, raft apply can continue and the per-
@@ -949,7 +986,7 @@ func (s *pebbleStore) LastAppliedIndex() (uint64, bool, error) {
 // causing the future skip gate to fall back unnecessarily. The
 // applyMu lock serialises with applyMutationsWithOpts /
 // deletePrefixAtWithOpts (both hold it across their batch commit),
-// and the read-modify-write keeps the meta key strictly monotonic.
+// and the read-modify-write keeps the meta key nondecreasing.
 //
 // Lock order: applyMu.Lock before dbMu.RLock matches the discipline in
 // applyMutationsWithOpts (see the lock ordering on pebbleStore). No
@@ -960,21 +997,15 @@ func (s *pebbleStore) SetDurableAppliedIndex(idx uint64) error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
-	existing, present, err := s.readAppliedIndexLocked()
+	existing, _, err := s.readAppliedIndexLocked()
 	if err != nil {
 		return err
 	}
-	if present && existing >= idx {
-		// Concurrent apply already advanced the meta key past `idx`;
-		// no work needed. The skip-invariant still holds because the
-		// snapshot's claim (LastAppliedIndex >= snap.Metadata.Index)
-		// is satisfied by existing >= idx >= snap.Metadata.Index.
-		return nil
-	}
-
+	// Even an equal or higher value may come from a NoSync data batch.
+	// Sync the maximum so the preceding data and index survive together.
 	batch := s.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, idx); err != nil {
+	if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, max(existing, idx)); err != nil {
 		return err
 	}
 	return errors.WithStack(batch.Commit(pebble.Sync))
@@ -1154,9 +1185,9 @@ func (s *pebbleStore) alignCommitTS(commitTS uint64) uint64 {
 
 // MVCC Implementation
 
-// getAt is the internal implementation of GetAt.  It must be called while the
-// caller holds at least s.dbMu.RLock().
-func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+// getAt must be called while holding at least s.dbMu.RLock(). A non-nil
+// version requests metadata from the same visible record as the returned value.
+func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
 		return nil, ErrReadTSCompacted
 	}
@@ -1172,9 +1203,9 @@ func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64) ([]byte,
 	defer iter.Close()
 
 	if !iter.SeekGE(seekKey) {
-		return nil, ErrKeyNotFound
+		return missingIteratorValue(iter)
 	}
-	return s.readVisibleVersion(iter, key, ts)
+	return s.readVisibleVersion(ctx, iter, key, ts, version)
 }
 
 // readVisibleVersion examines the iterator's current entry and
@@ -1189,12 +1220,12 @@ func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64) ([]byte,
 // GCM (returns ErrEncryptedReadIntegrity) or matches the original
 // values, in which case the visibility checks below are operating
 // on authenticated bytes.
-func (s *pebbleStore) readVisibleVersion(iter *pebble.Iterator, key []byte, ts uint64) ([]byte, error) {
+func (s *pebbleStore) readVisibleVersion(ctx context.Context, iter *pebble.Iterator, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	if !skipPebbleMetadataForward(iter) {
-		return nil, ErrKeyNotFound
+		return missingIteratorValue(iter)
 	}
 	k := iter.Key()
-	userKey, _ := decodeKeyView(k)
+	userKey, commitTS := decodeKeyView(k)
 	if !bytes.Equal(userKey, key) {
 		return nil, ErrKeyNotFound
 	}
@@ -1206,23 +1237,49 @@ func (s *pebbleStore) readVisibleVersion(iter *pebble.Iterator, key []byte, ts u
 	if err != nil {
 		return nil, err
 	}
+	if err := s.requireRetainedIteratorEntry(ctx, iter); err != nil {
+		return nil, err
+	}
 	if sv.Tombstone {
 		return nil, ErrKeyNotFound
 	}
 	if sv.ExpireAt != 0 && sv.ExpireAt <= ts {
 		return nil, ErrKeyNotFound
 	}
+	if version != nil {
+		version.TS = commitTS
+		version.ExpireAt = sv.ExpireAt
+	}
 	return finishAuthenticatedValue(plain, flag)
+}
+
+func missingIteratorValue(iter *pebble.Iterator) ([]byte, error) {
+	if err := iter.Error(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return nil, ErrKeyNotFound
 }
 
 func (s *pebbleStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
 	s.dbMu.RLock()
-	value, err := s.getAt(ctx, key, ts)
+	value, err := s.getAt(ctx, key, ts, nil)
 	s.dbMu.RUnlock()
 	if retired := s.txnDecisionReadError(ctx, key, ts, err); retired != nil {
 		return nil, retired
 	}
 	return value, nil
+}
+
+func (s *pebbleStore) GetVersionAt(ctx context.Context, key []byte, ts uint64) (VersionedValue, error) {
+	s.dbMu.RLock()
+	var version VersionedValue
+	value, err := s.getAt(ctx, key, ts, &version)
+	s.dbMu.RUnlock()
+	if retired := s.txnDecisionReadError(ctx, key, ts, err); retired != nil {
+		return VersionedValue{}, retired
+	}
+	version.Value = value
+	return version, nil
 }
 
 func (s *pebbleStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, ts uint64) (bool, error) {
@@ -1252,7 +1309,11 @@ func (s *pebbleStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, t
 		return false, nil
 	}
 	userKey, _ := decodeKeyView(iter.Key())
-	return bytes.Equal(userKey, key), nil
+	if !bytes.Equal(userKey, key) {
+		return false, nil
+	}
+	retired, err := s.retiredIteratorEntry(ctx, iter)
+	return !retired, err
 }
 
 func (s *pebbleStore) GetAtBatch(ctx context.Context, keys [][]byte, ts uint64) (map[string][]byte, error) {
@@ -1298,7 +1359,7 @@ func (s *pebbleStore) getAtBatchWithIter(ctx context.Context, iter *pebble.Itera
 			}
 			continue
 		}
-		value, err := s.readVisibleVersion(iter, key, ts)
+		value, err := s.readVisibleVersion(ctx, iter, key, ts, nil)
 		if err != nil {
 			if errors.Is(err, ErrKeyNotFound) {
 				continue
@@ -1335,7 +1396,7 @@ func (s *pebbleStore) ExistsAt(ctx context.Context, key []byte, ts uint64) (bool
 	defer s.dbMu.RUnlock()
 
 	// Use internal getAt to avoid a recursive dbMu.RLock() acquisition.
-	val, err := s.getAt(ctx, key, ts)
+	val, err := s.getAt(ctx, key, ts, nil)
 	if errors.Is(err, ErrKeyNotFound) {
 		return false, nil
 	}
@@ -1368,6 +1429,10 @@ func (s *pebbleStore) ExistsAt(ctx context.Context, key []byte, ts uint64) (bool
 func (s *pebbleStore) CommittedVersionAt(ctx context.Context, key []byte, commitTS uint64) (bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	state := s.versionRetirementFor(ctx)
+	if len(state.records) != 0 || state.adoptionEpoch != 0 {
+		return s.retainedCommittedVersionAt(ctx, key, commitTS)
+	}
 	return committedVersionAtWith(s.raftEntryReader(ctx), key, commitTS)
 }
 
@@ -1389,7 +1454,7 @@ func committedVersionAtWith(r pebble.Reader, key []byte, commitTS uint64) (bool,
 	return true, nil
 }
 
-func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, ts uint64) (*KVPair, error) {
+func (s *pebbleStore) processFoundValue(ctx context.Context, iter *pebble.Iterator, userKey []byte, ts uint64) (*KVPair, error) {
 	valBytes := iter.Value()
 	sv, err := decodeValue(valBytes)
 	if err != nil {
@@ -1406,7 +1471,11 @@ func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, t
 	if err != nil {
 		return nil, err
 	}
-	if !sv.Tombstone && (sv.ExpireAt == 0 || sv.ExpireAt > ts) {
+	retired, err := s.retiredIteratorEntry(ctx, iter)
+	if err != nil {
+		return nil, err
+	}
+	if !retired && !sv.Tombstone && (sv.ExpireAt == 0 || sv.ExpireAt > ts) {
 		value, finishErr := finishAuthenticatedValue(plain, flag)
 		if finishErr != nil {
 			return nil, finishErr
@@ -1419,7 +1488,7 @@ func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, t
 	return nil, nil
 }
 
-func (s *pebbleStore) foundValueVisible(iter *pebble.Iterator, ts uint64) (bool, error) {
+func (s *pebbleStore) foundValueVisible(ctx context.Context, iter *pebble.Iterator, ts uint64) (bool, error) {
 	valBytes := iter.Value()
 	sv, err := decodeValueView(valBytes)
 	if err != nil {
@@ -1433,7 +1502,8 @@ func (s *pebbleStore) foundValueVisible(iter *pebble.Iterator, ts uint64) (bool,
 	if err := s.authenticateForKey(iter.Key(), sv, sv.Value); err != nil {
 		return false, err
 	}
-	return !sv.Tombstone && (sv.ExpireAt == 0 || sv.ExpireAt > ts), nil
+	retired, err := s.retiredIteratorEntry(ctx, iter)
+	return !retired && !sv.Tombstone && (sv.ExpireAt == 0 || sv.ExpireAt > ts), err
 }
 
 func (s *pebbleStore) seekToVisibleVersion(iter *pebble.Iterator, userKey []byte, currentVersion, ts uint64) bool {
@@ -1560,7 +1630,7 @@ func (s *pebbleStore) collectScanResultsWithPhysicalLimit(ctx context.Context, i
 		}
 		visited++
 
-		kv, advance, err := s.collectForwardScanKV(iter, seen, userKey, version, ts)
+		kv, advance, err := s.collectForwardScanKV(ctx, iter, seen, userKey, version, ts)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1579,7 +1649,7 @@ func forwardScanDone(userKey, end []byte, ok bool) bool {
 	return !ok || pastScanEnd(userKey, end)
 }
 
-func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen map[string]struct{}, userKey []byte, version uint64, ts uint64) (*KVPair, bool, error) {
+func (s *pebbleStore) collectForwardScanKV(ctx context.Context, iter *pebble.Iterator, seen map[string]struct{}, userKey []byte, version uint64, ts uint64) (*KVPair, bool, error) {
 	if _, ok := seen[string(userKey)]; ok {
 		return nil, s.skipToNextUserKey(iter, userKey), nil
 	}
@@ -1587,7 +1657,7 @@ func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen map[strin
 	if !s.seekToVisibleVersion(iter, userKey, version, ts) {
 		return nil, true, nil
 	}
-	kv, err := s.processFoundValue(iter, userKey, ts)
+	kv, err := s.processFoundValue(ctx, iter, userKey, ts)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1676,7 +1746,7 @@ func (s *pebbleStore) collectVisibleScanKey(
 	var visible bool
 	var err error
 	if version <= ts {
-		visible, err = s.foundValueVisible(iter, ts)
+		visible, err = s.foundValueVisible(ctx, iter, ts)
 	} else {
 		visible, err = s.visibleExactKeyAt(ctx, reader, userKey, ts)
 	}
@@ -1767,7 +1837,7 @@ func (s *pebbleStore) visibleExactKeyAt(ctx context.Context, reader pebbleIterat
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
 		}
-		visible, stop, err := s.visibleExactIteratorEntry(iter, key, ts, upperBound != nil)
+		visible, stop, err := s.visibleExactIteratorEntry(ctx, iter, key, ts, upperBound != nil)
 		if err != nil {
 			return false, err
 		}
@@ -1778,7 +1848,7 @@ func (s *pebbleStore) visibleExactKeyAt(ctx context.Context, reader pebbleIterat
 	return false, nil
 }
 
-func (s *pebbleStore) visibleExactIteratorEntry(iter *pebble.Iterator, key []byte, ts uint64, stopOnPrefixExit bool) (bool, bool, error) {
+func (s *pebbleStore) visibleExactIteratorEntry(ctx context.Context, iter *pebble.Iterator, key []byte, ts uint64, stopOnPrefixExit bool) (bool, bool, error) {
 	if isPebbleMetaKey(iter.Key()) {
 		return false, false, nil
 	}
@@ -1795,7 +1865,7 @@ func (s *pebbleStore) visibleExactIteratorEntry(iter *pebble.Iterator, key []byt
 	if version > ts {
 		return false, false, nil
 	}
-	visible, err := s.foundValueVisible(iter, ts)
+	visible, err := s.foundValueVisible(ctx, iter, ts)
 	if err != nil {
 		return false, true, err
 	}
@@ -1902,17 +1972,19 @@ func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, 
 }
 
 func (s *pebbleStore) collectReverseScanResults(
+	ctx context.Context,
 	iter *pebble.Iterator,
 	start []byte,
 	end []byte,
 	limit int,
 	ts uint64,
 ) ([]*KVPair, error) {
-	result, _, err := s.collectReverseScanResultsWithPhysicalLimit(iter, start, end, limit, 0, ts)
+	result, _, err := s.collectReverseScanResultsWithPhysicalLimit(ctx, iter, start, end, limit, 0, ts)
 	return result, err
 }
 
 func (s *pebbleStore) collectReverseScanResultsWithPhysicalLimit(
+	ctx context.Context,
 	iter *pebble.Iterator,
 	start []byte,
 	end []byte,
@@ -1928,7 +2000,7 @@ func (s *pebbleStore) collectReverseScanResultsWithPhysicalLimit(
 		if physicalLimit > 0 && visited >= physicalLimit {
 			return result, true, nil
 		}
-		kv, nextValid, done, err := s.nextReverseScanKV(iter, start, ts)
+		kv, nextValid, done, err := s.nextReverseScanKV(ctx, iter, start, ts)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1953,6 +2025,7 @@ func seekReverseScanStart(iter *pebble.Iterator, end []byte) bool {
 }
 
 func (s *pebbleStore) nextReverseScanKV(
+	ctx context.Context,
 	iter *pebble.Iterator,
 	start []byte,
 	ts uint64,
@@ -1972,7 +2045,7 @@ func (s *pebbleStore) nextReverseScanKV(
 		nextValid := iter.SeekLT(encodeKey(userKey, math.MaxUint64))
 		return nil, nextValid, false, nil
 	}
-	kv, err := s.processFoundValue(iter, userKey, ts)
+	kv, err := s.processFoundValue(ctx, iter, userKey, ts)
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -2006,7 +2079,7 @@ func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byt
 	}
 	defer iter.Close()
 
-	return s.collectReverseScanResults(iter, start, end, limit, ts)
+	return s.collectReverseScanResults(ctx, iter, start, end, limit, ts)
 }
 
 func (s *pebbleStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
@@ -2038,7 +2111,7 @@ func (s *pebbleStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []by
 	}
 	defer iter.Close()
 
-	return s.collectReverseScanResultsWithPhysicalLimit(iter, start, end, visibleLimit, physicalLimit, ts)
+	return s.collectReverseScanResultsWithPhysicalLimit(ctx, iter, start, end, visibleLimit, physicalLimit, ts)
 }
 
 func (s *pebbleStore) PutAt(ctx context.Context, key []byte, value []byte, commitTS uint64, expireAt uint64) error {
@@ -2053,6 +2126,9 @@ func (s *pebbleStore) PutAt(ctx context.Context, key []byte, value []byte, commi
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.versionRetirement.validateWrite(key, value, commitTS); err != nil {
+		return err
+	}
 	commitTS = s.alignCommitTS(commitTS)
 
 	// gateRegistration=true: PutAt is a direct (non-raft) write path.
@@ -2080,6 +2156,9 @@ func (s *pebbleStore) DeleteAt(ctx context.Context, key []byte, commitTS uint64)
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.versionRetirement.validateWrite(key, nil, commitTS); err != nil {
+		return err
+	}
 	commitTS = s.alignCommitTS(commitTS)
 
 	v := encodeValue(nil, true, 0, encStateCleartext)
@@ -2109,8 +2188,11 @@ func (s *pebbleStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64,
 
 	// Must read latest value first to preserve it; use internal getAt to
 	// avoid a recursive dbMu.RLock() while we already hold it.
-	val, err := s.getAt(ctx, key, commitTS)
+	val, err := s.getAt(ctx, key, commitTS, nil)
 	if err != nil {
+		return err
+	}
+	if err := s.versionRetirement.validateWrite(key, val, commitTS); err != nil {
 		return err
 	}
 
@@ -2148,6 +2230,10 @@ func (s *pebbleStore) latestCommitTS(ctx context.Context, key []byte) (uint64, b
 		}
 		userKey, version := decodeKeyView(k)
 		if bytes.Equal(userKey, key) {
+			retired, err := s.retiredIteratorEntry(ctx, iter)
+			if err != nil || retired {
+				return 0, false, err
+			}
 			return version, true, nil
 		}
 		return 0, false, nil
@@ -2238,7 +2324,7 @@ func (s *pebbleStore) latestCommitTSWithIter(ctx context.Context, iter *pebble.I
 	if preferNext {
 		ts, exists, decided, err := conflictTSFromCurrentIter(iter, key, linearAdvanceLimit)
 		if err != nil || decided {
-			return ts, exists, err
+			return s.retainedConflictResult(ctx, iter, ts, exists, err)
 		}
 	}
 	*seekKey = appendEncodedKey(*seekKey, key, math.MaxUint64)
@@ -2246,7 +2332,7 @@ func (s *pebbleStore) latestCommitTSWithIter(ctx context.Context, iter *pebble.I
 	if iter.SeekGEWithLimit(*seekKey, *upperBound) == pebble.IterValid && skipPebbleMetadataForward(iter) {
 		userKey, version := decodeKeyView(iter.Key())
 		if bytes.Equal(userKey, key) {
-			return version, true, nil
+			return s.retainedConflictResult(ctx, iter, version, true, nil)
 		}
 	}
 	if err := iter.Error(); err != nil {
@@ -2383,6 +2469,9 @@ type encodedMutation struct {
 // leaves the batch untouched. A Raft entry scope relies on that: its batch
 // is shared by every request of the entry.
 func (s *pebbleStore) encodeMutationsForBatch(mutations []*KVPairMutation, commitTS uint64, gateRegistration bool) ([]encodedMutation, error) {
+	if err := s.versionRetirement.validateMutations(mutations, commitTS); err != nil {
+		return nil, err
+	}
 	encoded := make([]encodedMutation, 0, len(mutations))
 	for _, mut := range mutations {
 		k, err := encodePebbleUserVersionKey(mut.Key, commitTS)
@@ -2670,6 +2759,9 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 	if fastPathDone {
 		return nil
 	}
+	if err := s.versionRetirement.validateMutations(mutations, commitTS); err != nil {
+		return err
+	}
 	watermark := s.LastCommitTS()
 	if err := checkCommitTSFence(mutations, commitTS, watermark, fenceCommitTS); err != nil {
 		return err
@@ -2913,7 +3005,7 @@ func (s *pebbleStore) scanDeletePrefix(iter *pebble.Iterator, batch *pebble.Batc
 			return err
 		}
 		if needsTombstone {
-			if err := setDeletePrefixTombstone(batch, userKey, commitTS, tombstoneVal); err != nil {
+			if err := s.stageRetainedPrefixTombstone(batch, userKey, commitTS, tombstoneVal); err != nil {
 				return err
 			}
 		}
@@ -2922,6 +3014,13 @@ func (s *pebbleStore) scanDeletePrefix(iter *pebble.Iterator, batch *pebble.Batc
 		}
 	}
 	return nil
+}
+
+func (s *pebbleStore) stageRetainedPrefixTombstone(batch *pebble.Batch, key []byte, ts uint64, encoded []byte) error {
+	if err := s.versionRetirement.validateWrite(key, nil, ts); err != nil {
+		return err
+	}
+	return setDeletePrefixTombstone(batch, key, ts, encoded)
 }
 
 func setDeletePrefixTombstone(batch *pebble.Batch, userKey []byte, commitTS uint64, tombstoneVal []byte) error {
@@ -2982,7 +3081,8 @@ func (s *pebbleStore) isVisibleLiveKey(iter *pebble.Iterator, userKey []byte, ve
 	if sv.Tombstone || (sv.ExpireAt != 0 && sv.ExpireAt <= commitTS) {
 		return false, nil
 	}
-	return true, nil
+	retired, err := s.retiredIteratorEntry(context.Background(), iter)
+	return !retired, err
 }
 
 type pebbleCompactionStats struct {
@@ -3272,7 +3372,7 @@ func readRestoreEntry(r io.Reader, keyBuf *[]byte) (kLen, vLen int, eof bool, er
 	// plaintext but restore rejects the encrypted body with
 	// ErrValueTooLarge.
 	vLen, err = readRestoreFieldLen(r, "snapshot value",
-		maxSnapshotValueSize+valueHeaderSize+encryption.EnvelopeOverhead)
+		maxSnapshotValueSize+maxValueHeaderSize+encryption.EnvelopeOverhead)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -3335,7 +3435,8 @@ func setEncodedVersionInBatch(batch *pebble.Batch, key []byte, version Versioned
 	if err != nil {
 		return err
 	}
-	deferred := batch.SetDeferred(len(encodedKey), encodedValueLen(len(version.Value)))
+	headerSize := versionValueHeaderSize(version.adoptionEpoch)
+	deferred := batch.SetDeferred(len(encodedKey), headerSize+len(version.Value))
 	copy(deferred.Key, encodedKey)
 	// MVCC snapshot format v2 does not carry encryption_state — Stage 8 of
 	// the encryption rollout (per docs/design/2026_04_29_proposed...) bumps
@@ -3344,7 +3445,8 @@ func setEncodedVersionInBatch(batch *pebble.Batch, key []byte, version Versioned
 	// snapshotting/restoring an encrypted dataset must use the native
 	// Pebble snapshot path (snapshot_pebble.go), which ships raw bytes
 	// and thus preserves the on-disk envelope verbatim.
-	fillEncodedValue(deferred.Value, version.Value, version.Tombstone, version.ExpireAt, encStateCleartext)
+	writeVersionHeaderBytes(deferred.Value, version.Tombstone, version.ExpireAt, encStateCleartext, version.adoptionEpoch)
+	copy(deferred.Value[headerSize:], version.Value)
 	return errors.WithStack(deferred.Finish())
 }
 
@@ -3419,6 +3521,12 @@ func (s *pebbleStore) restoreSnapshot(r io.Reader, validate func(string) error) 
 	// observing a partially swapped or closed database handle.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if s.db == nil && s.lifecycleLock == nil {
+		return errors.WithStack(pebble.ErrClosed)
+	}
+	if err := s.checkOwnedSnapshotPinsLocked(); err != nil {
+		return err
+	}
 
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
@@ -3475,14 +3583,8 @@ func (s *pebbleStore) handleRestorePeekError(err error, header []byte) error {
 }
 
 func (s *pebbleStore) reopenFreshDB() error {
-	if s.db != nil {
-		if err := s.db.Close(); err != nil {
-			return errors.WithStack(err)
-		}
-		if s.cache != nil {
-			s.cache.Unref()
-			s.cache = nil
-		}
+	if err := s.closeStoreDB(); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(s.dir); err != nil {
 		return errors.WithStack(err)
@@ -3597,6 +3699,8 @@ func writeNativeSnapshotToTempDir(r io.Reader, tmpDir string, ts uint64, disable
 // place after the CRC32 checksum is verified, preserving the existing store
 // on failure.
 type streamingMVCCRestoreMetadata struct {
+	snapshotVersion     uint32
+	adoptionEpoch       uint64
 	raftControl         map[string][]byte
 	controlAppliedIndex uint64
 	lastCommitTS        uint64
@@ -3623,6 +3727,7 @@ func readStreamingMVCCRestoreHeader(r io.Reader) (io.Reader, hash.Hash32, uint32
 		return nil, nil, 0, streamingMVCCRestoreMetadata{}, err
 	}
 	meta := streamingMVCCRestoreMetadata{
+		snapshotVersion:     version,
 		raftControl:         snapshotMeta.raftControl,
 		controlAppliedIndex: snapshotMeta.controlAppliedIndex,
 		lastCommitTS:        lastCommitTS,
@@ -3634,6 +3739,10 @@ func readStreamingMVCCRestoreHeader(r io.Reader) (io.Reader, hash.Hash32, uint32
 		migrationRetired:    snapshotMeta.retired,
 		migrationOwnership:  snapshotMeta.ownership,
 		migrationPartitions: snapshotMeta.partitions,
+	}
+	meta.adoptionEpoch, err = snapshotVersionAdoptionEpoch(version, meta.raftControl)
+	if err != nil {
+		return nil, nil, 0, streamingMVCCRestoreMetadata{}, err
 	}
 	return body, hash, expectedChecksum, meta, nil
 }
@@ -3658,7 +3767,7 @@ func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash3
 		_ = os.RemoveAll(tmpDir)
 	}
 
-	if err := writeMVCCEntriesToDB(body, tmpDB); err != nil {
+	if err := writeMVCCEntriesToDB(body, tmpDB, meta.snapshotVersion, meta.adoptionEpoch); err != nil {
 		cleanupTmp()
 		return "", err
 	}
@@ -3695,10 +3804,10 @@ func (s *pebbleStore) restoreFromStreamingMVCC(r io.Reader, validate func(string
 
 // writeMVCCEntriesToDB reads MVCC snapshot entries from body and writes them
 // into the given Pebble database using batched commits.
-func writeMVCCEntriesToDB(body io.Reader, db *pebble.DB) error {
+func writeMVCCEntriesToDB(body io.Reader, db *pebble.DB, formatVersion uint32, adoptionCeiling uint64) error {
 	batch := db.NewBatch()
 	for {
-		key, versions, eof, err := readMVCCSnapshotEntry(body)
+		key, versions, eof, err := readMVCCSnapshotEntry(body, formatVersion, adoptionCeiling)
 		if err != nil {
 			_ = batch.Close()
 			return err
@@ -3734,16 +3843,11 @@ func (s *pebbleStore) swapInTempDBWithMetadata(tmpDir string, expected *pebbleSn
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}
-	if err := s.db.Close(); err != nil {
+	if err := s.closeStoreDB(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		_ = os.RemoveAll(backupDir)
 		return errors.WithStack(err)
 	}
-	if s.cache != nil {
-		s.cache.Unref()
-		s.cache = nil
-	}
-	s.db = nil
 	if err := os.Rename(s.dir, backupDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		_ = os.RemoveAll(backupDir)
@@ -3760,7 +3864,7 @@ func (s *pebbleStore) swapInTempDBWithMetadata(tmpDir string, expected *pebbleSn
 	if err != nil {
 		return errors.Join(err, s.restoreSwapBackup(backupDir))
 	}
-	readinessStates, err := s.loadMigrationServingMetadata()
+	readinessStates, err := s.loadMigrationAndRetirementMetadata()
 	if err != nil {
 		return errors.Join(err, s.restoreSwapBackup(backupDir))
 	}
@@ -3787,15 +3891,7 @@ func (s *pebbleStore) reopenStoreDB(dir string) error {
 }
 
 func (s *pebbleStore) restoreSwapBackup(backupDir string) error {
-	var cleanupErr error
-	if s.db != nil {
-		cleanupErr = s.db.Close()
-		s.db = nil
-	}
-	if s.cache != nil {
-		s.cache.Unref()
-		s.cache = nil
-	}
+	cleanupErr := s.closeStoreDB()
 	removeErr := os.RemoveAll(s.dir)
 	renameErr := os.Rename(backupDir, s.dir)
 	if renameErr != nil {
@@ -3830,7 +3926,25 @@ func (s *pebbleStore) Close() error {
 	// before we close the database.  Lock ordering: dbMu before mtx.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
-	err := s.db.Close()
+	if err := s.checkOwnedSnapshotPinsLocked(); err != nil {
+		return err
+	}
+	err := s.closeStoreDB()
+	if s.lifecycleLock != nil {
+		err = errors.Join(err, s.lifecycleLock.Close())
+		s.lifecycleLock = nil
+	}
+	return err
+}
+
+// Called before publication or with dbMu held exclusively. Restore may replace
+// the DB several times while the store retains its lifecycle lock.
+func (s *pebbleStore) closeStoreDB() error {
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+		s.db = nil
+	}
 	// Release this store's borrowed block-cache reference after Pebble has
 	// dropped its internal handle. The process base reference keeps the shared
 	// cache alive for other stores; nil prevents a second Close from unrefing
@@ -3860,11 +3974,9 @@ func (s *pebbleStore) BlockCacheCapacityBytes() int64 {
 // return value is a freshly allocated *pebble.Metrics owned by the
 // caller.
 //
-// Returns nil only before the first Open has installed a DB or after a
-// failed Open left s.db unset; callers during an in-flight Restore block
-// on dbMu (which Restore holds exclusively) rather than observing nil,
-// and Close() does not clear s.db. Callers must still handle nil for the
-// pre-Open case.
+// Returns nil before the first Open, after Close, or after a failed Open left
+// s.db unset. Callers during an in-flight Restore block on dbMu (which Restore
+// holds exclusively) rather than observing a partially replaced DB.
 //
 // Safe for concurrent use: takes the dbMu read lock to protect against
 // Restore swapping the DB pointer.

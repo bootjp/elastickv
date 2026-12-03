@@ -91,6 +91,8 @@ func TestPebbleStoreSSTIngestSnapshotRoundTrip(t *testing.T) {
 	sstSnapshot, ok := snapshot.(*pebbleSSTIngestSnapshot)
 	require.True(t, ok)
 	checkpointDir := sstSnapshot.checkpointDir
+	var scratch snapshotScratchFiles
+	sstSnapshot.newWritable = scratch.record(sstSnapshot.newWritable)
 	require.DirExists(t, checkpointDir)
 
 	// This write happens after the checkpoint and must not leak into the image.
@@ -103,7 +105,10 @@ func TestPebbleStoreSSTIngestSnapshotRoundTrip(t *testing.T) {
 	reader := bytes.NewReader(raw.Bytes())
 	manifest, err := readPebbleSSTIngestManifest(reader)
 	require.NoError(t, err)
-	require.Greater(t, len(manifest.Files), 1)
+	scratch.requireFinished(t, manifest, 1)
+	exports, err := filepath.Glob(filepath.Join(checkpointDir, "sst-export-*"))
+	require.NoError(t, err)
+	require.Empty(t, exports)
 	require.GreaterOrEqual(t, manifest.EntryCount, uint64(4))
 	require.NotNil(t, manifest.AppliedIndex)
 	require.Equal(t, uint64(77), *manifest.AppliedIndex)

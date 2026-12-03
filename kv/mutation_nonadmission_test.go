@@ -34,7 +34,7 @@ func TestRawMigrationPreproposalRejectionCarriesRequestEvidence(t *testing.T) {
 	f, _, _ := frontierAdmissionSplitFixture(t)
 	proposer := &fakeProposer{}
 	admission := &transactionMigrationAdmission{store: f.store, groupID: 3}
-	index, results, err := admission.apply(t.Context(), proposer, []*pb.Request{{Ts: 200, Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("n"), Value: []byte("v")}}}}, nil)
+	index, results, err := admission.apply(t.Context(), proposer, []*pb.Request{{Ts: 200, Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("n"), Value: []byte("v")}}}}, nil, false)
 	require.NoError(t, err)
 	require.Zero(t, index)
 	require.Zero(t, proposer.calls.Load())

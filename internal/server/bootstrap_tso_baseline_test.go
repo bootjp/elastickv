@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -245,7 +246,8 @@ func TestOfflineTSOPreparationRejectsChangedManifestAndSource(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestOfflineTSOPreparationNativeBound(t *testing.T) {
+func nativeTSOPreparationFixture(t *testing.T) (etcd.OfflineBaselineOptions, raftbootstrap.BaselineManifest, *clusterbootstrap.GroupBootstrapSpec) {
+	t.Helper()
 	callbacks, c, _, spec := tsoPreparationCallbackFixture(t)
 	dir := c.BackupDir // The fixture's original legacy source, not a prepared target.
 	ownership, err := etcd.AcquireOfflineBaselineOwnership(dir)
@@ -257,21 +259,61 @@ func TestOfflineTSOPreparationNativeBound(t *testing.T) {
 			_, proof, err := clusterbootstrap.ProbeOfflineTSOBaseline(ctx, dir, ownership)
 			return proof, err
 		}}
-	migration, err := etcd.PrepareOfflineBaseline(t.Context(), options, c.Manifest)
+	return options, c.Manifest, spec
+}
+
+func TestOfflineTSOPreparationNativeBound(t *testing.T) {
+	options, manifest, spec := nativeTSOPreparationFixture(t)
+	migration, err := etcd.PrepareOfflineBaseline(t.Context(), options, manifest)
 	require.NoError(t, err)
 	require.Equal(t, "prepared", migration.Phase)
 	for range 4 {
-		migration, err = etcd.ResumeOfflineBaseline(t.Context(), options, c.Manifest)
+		migration, err = etcd.ResumeOfflineBaseline(t.Context(), options, manifest)
 		require.NoError(t, err)
 		if migration.Phase == "bound" {
 			break
 		}
 	}
 	require.Equal(t, "bound", migration.Phase)
-	_, err = etcd.VerifyBoundOfflineBaseline(t.Context(), options, c.Manifest)
+	_, err = etcd.VerifyBoundOfflineBaseline(t.Context(), options, manifest)
 	require.NoError(t, err)
-	require.NoError(t, ownership.Close())
-	verifyBoundTSOControl(t, dir, spec, c.Manifest)
+	require.NoError(t, options.Ownership.Close())
+	verifyBoundTSOControl(t, options.DataDir, spec, manifest)
+}
+
+func TestOfflineTSOPreparationResumeAfterLockCreation(t *testing.T) {
+	options, manifest, _ := nativeTSOPreparationFixture(t)
+	stage := options.Preparation.StagePreparation
+	interrupted := errors.New("interrupted before Pebble opened the control store")
+	dir := filepath.Join(options.DataDir, ".elastickv-store-locks")
+	anchor := filepath.Join(dir, clusterbootstrap.DedicatedTSOControlStoreName)
+	options.Preparation.StagePreparation = func(context.Context, etcd.BaselinePreparationContext) error {
+		require.NoError(t, os.Mkdir(filepath.Join(options.DataDir, clusterbootstrap.DedicatedTSOControlStoreName), 0o700))
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, os.WriteFile(anchor, nil, 0o600))
+		return interrupted
+	}
+	_, err := etcd.PrepareOfflineBaseline(t.Context(), options, manifest)
+	require.ErrorIs(t, err, interrupted)
+	before, err := os.Lstat(anchor)
+	require.NoError(t, err)
+	options.Preparation.StagePreparation = stage
+	paths, err := etcd.ResumeOfflineBaseline(t.Context(), options, manifest)
+	require.NoError(t, err)
+	require.Equal(t, "prepared", paths.Phase)
+	after, err := os.Lstat(anchor)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "resume must reuse the stable lock inode")
+
+	// The journal now binds the complete physical target, including the anchor.
+	held := filepath.Join(t.TempDir(), "held")
+	require.NoError(t, os.Rename(anchor, held))
+	_, err = etcd.ResumeOfflineBaseline(t.Context(), options, manifest)
+	require.ErrorContains(t, err, "prepared target changed")
+	require.NoError(t, os.Rename(held, anchor))
+	paths, err = etcd.ResumeOfflineBaseline(t.Context(), options, manifest)
+	require.NoError(t, err)
+	require.Equal(t, "bound", paths.Phase)
 }
 
 func verifyBoundTSOControl(t *testing.T, dir string, spec *clusterbootstrap.GroupBootstrapSpec, manifest raftbootstrap.BaselineManifest) {

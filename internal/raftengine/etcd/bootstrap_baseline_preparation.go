@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"crypto/sha256"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,7 +85,51 @@ func validateBaselineMutablePath(path string) error {
 	return nil
 }
 
-func baselineImmutablePreparationDigest(ctx context.Context, root string, preparation *BaselinePreparationCallbacks) (raftbootstrap.Digest, error) {
+// The journal already binds this exact mutable root in its transformation
+// digest. Derive the one permitted sibling anchor from it on every resume.
+const DedicatedTSOControlStoreName = "tso-control.db"
+
+const baselineStoreLockDir = ".elastickv-store-locks"
+
+// Only creation is permitted. Preserve an anchor (or its directory) already
+// present in the signed source. A crash can leave just the directory.
+type baselinePreparationTree struct {
+	digest raftbootstrap.Digest
+	lock   baselineLockState
+}
+
+type baselineLockState uint8
+
+const (
+	baselineLockDirectoryPresent baselineLockState = iota + 1
+	baselineLockAnchorPresent
+)
+
+func (tree *baselinePreparationTree) visitTSOLock(rel string, entry os.DirEntry) error {
+	switch rel {
+	case baselineStoreLockDir:
+		if !entry.IsDir() {
+			return errors.Wrap(ErrOfflineBaseline, "expected TSO lock directory")
+		}
+		tree.lock = baselineLockDirectoryPresent
+	case filepath.Join(baselineStoreLockDir, DedicatedTSOControlStoreName):
+		info, err := entry.Info() // Lstat semantics, including for dangling symlinks.
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return errors.Wrap(ErrOfflineBaseline, "expected empty regular TSO lock file")
+		}
+		tree.lock = baselineLockAnchorPresent
+	default:
+		return errors.Wrapf(ErrOfflineBaseline, "unexpected TSO lock entry %q", rel)
+	}
+	return nil
+}
+
+func baselineImmutablePreparationDigest(ctx context.Context, root string, preparation *BaselinePreparationCallbacks) (baselinePreparationTree, error) {
+	var tree baselinePreparationTree
+	tso := baselinePreparationPathMutable(DedicatedTSOControlStoreName, preparation)
 	h := sha256.New()
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -94,23 +139,44 @@ func baselineImmutablePreparationDigest(ctx context.Context, root string, prepar
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		if baselinePreparationPathMutable(rel, preparation) {
-			if entry.Type()&os.ModeSymlink != 0 {
-				return errors.Wrap(ErrOfflineBaseline, "symlink preparation path")
-			}
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
+		if tso && (rel == baselineStoreLockDir || strings.HasPrefix(rel, baselineStoreLockDir+string(filepath.Separator))) {
+			return tree.visitTSOLock(rel, entry) // Keep walking the container.
 		}
-		return baselineHashTreeEntry(ctx, h, root, walDirName, path, entry, nil)
+		if baselinePreparationPathMutable(rel, preparation) {
+			return skipBaselineMutableEntry(entry)
+		}
+		if err := baselineHashTreeEntry(ctx, h, root, walDirName, path, entry, nil); err != nil {
+			return err
+		}
+		return hashBaselinePreparationDirectory(h, rel, entry)
 	})
 	if err != nil {
-		return raftbootstrap.Digest{}, errors.WithStack(err)
+		return tree, errors.WithStack(err)
 	}
-	var digest raftbootstrap.Digest
-	copy(digest[:], h.Sum(nil))
-	return digest, nil
+	copy(tree.digest[:], h.Sum(nil))
+	return tree, nil
+}
+
+func skipBaselineMutableEntry(entry os.DirEntry) error {
+	if entry.Type()&os.ModeSymlink != 0 {
+		return errors.Wrap(ErrOfflineBaseline, "symlink preparation path")
+	}
+	if entry.IsDir() {
+		return filepath.SkipDir
+	}
+	return nil
+}
+
+func hashBaselinePreparationDirectory(h io.Writer, rel string, entry os.DirEntry) error {
+	if !entry.IsDir() || rel == "." {
+		return nil
+	}
+	// Include empty directories in the comparison. A trailing slash
+	// distinguishes their frames from every regular filename.
+	name := filepath.ToSlash(rel) + "/"
+	frame := baselineAppendUint64(nil, uint64(len(name)))
+	_, err := h.Write(baselineAppendUint64(append(frame, name...), 0))
+	return errors.WithStack(err)
 }
 
 func baselinePreparationPathMutable(path string, preparation *BaselinePreparationCallbacks) bool {
@@ -129,7 +195,7 @@ func verifyBaselineImmutablePreparation(ctx context.Context, o OfflineBaselineOp
 	if err != nil {
 		return err
 	}
-	if source != target {
+	if source.digest != target.digest || target.lock < source.lock {
 		return errors.Wrap(ErrOfflineBaseline, "unexpected non-preparation source mutation")
 	}
 	return nil
@@ -183,12 +249,28 @@ func stageBaselinePreparation(ctx context.Context, o OfflineBaselineOptions, man
 	if target.wal.fileDigest != original.fileDigest {
 		return paths, errors.Wrap(ErrOfflineBaseline, "preparation changed original WAL")
 	}
+	if err := syncBaselinePreparationLock(o); err != nil {
+		return paths, err
+	}
 	journal.phase, journal.preparedAux, journal.preparedData = baselinePrepared, target.auxDigest, data
 	if err := writeBaselineJournal(paths.Directory, journal); err != nil {
 		return paths, err
 	}
 	paths.Phase = "prepared"
 	return paths, nil
+}
+
+func syncBaselinePreparationLock(o OfflineBaselineOptions) error {
+	if !baselinePreparationPathMutable(DedicatedTSOControlStoreName, o.Preparation) {
+		return nil
+	}
+	// preparedAux includes the anchor. Persist its directory entry before
+	// publishing that digest. A pre-lifecycle-lock image may lack the dir.
+	err := baselineSyncDirectory(filepath.Join(o.DataDir, baselineStoreLockDir))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return baselineSyncDirectory(o.DataDir)
 }
 
 func verifyCompleteBaselineBackup(ctx context.Context, o OfflineBaselineOptions, manifest raftbootstrap.BaselineManifest, paths OfflineBaselineMigration, journal baselineMigrationJournal) error {

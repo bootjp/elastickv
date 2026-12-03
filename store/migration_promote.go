@@ -19,6 +19,14 @@ type promotedVersion struct {
 	target MVCCVersion
 }
 
+type migrationPromotionPlan struct {
+	exported ExportVersionsResult
+	versions []promotedVersion
+	writes   []MVCCVersion
+	result   PromoteVersionsResult
+	epoch    uint64
+}
+
 func validatePromoteVersionsOptions(opts PromoteVersionsOptions) error {
 	if opts.TargetKey == nil {
 		return errors.New("migration promote target key mapper is required")
@@ -74,17 +82,29 @@ func (s *mvccStore) PromoteVersions(ctx context.Context, opts PromoteVersionsOpt
 	if opts.MaxVersions <= 0 {
 		return PromoteVersionsResult{Done: true}, nil
 	}
+	return s.promoteMemoryVersionsLocked(ctx, opts)
+}
 
+func (s *mvccStore) promoteMemoryVersionsLocked(ctx context.Context, opts PromoteVersionsOptions) (PromoteVersionsResult, error) {
 	state, cursor := s.promotionStateAndCursorLocked(opts)
+	if s.versionRetirement.promotionReplayed(opts.AppliedIndex, s.controlAppliedIndex) {
+		return replayedPromotionResult(state), nil
+	}
 	if opts.JobID != 0 && state.Done {
+		epoch, err := s.versionRetirement.promotionEpoch(opts.AppliedIndex)
+		if err != nil {
+			return PromoteVersionsResult{}, err
+		}
+		s.publishMemoryPromotionEpoch(epoch, opts.AppliedIndex)
 		return PromoteVersionsResult{Done: true, TotalPromotedRows: state.PromotedRows, MaxPromotedTS: state.MaxPromotedTS}, nil
 	}
-	exported, toPromote, promoted, err := s.planMemoryPromotionLocked(ctx, opts, cursor)
+	plan, err := s.planMemoryPromotionLocked(ctx, opts, cursor)
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}
-	s.applyMemoryPromotionLocked(toPromote)
-	result, updatedState := finishPromotionResult(opts, state, exported, promoted)
+	s.applyMemoryPromotionLocked(plan.versions, plan.writes)
+	s.publishMemoryPromotionEpoch(plan.epoch, opts.AppliedIndex)
+	result, updatedState := finishPromotionResult(opts, state, plan.exported, plan.result)
 	if result.MaxPromotedTS > s.lastCommitTS {
 		s.lastCommitTS = result.MaxPromotedTS
 	}
@@ -94,11 +114,21 @@ func (s *mvccStore) PromoteVersions(ctx context.Context, opts PromoteVersionsOpt
 	return result, nil
 }
 
+func (s *mvccStore) publishMemoryPromotionEpoch(epoch, index uint64) {
+	if epoch > s.versionRetirement.adoptionEpoch {
+		s.raftControl[versionAdoptionMetadataKey] = encodeVersionAdoptionEpoch(epoch)
+		s.versionRetirement.adoptionEpoch = epoch
+	}
+	if epoch != 0 && index > s.controlAppliedIndex {
+		s.controlAppliedIndex = index
+	}
+}
+
 func (s *mvccStore) planMemoryPromotionLocked(
 	ctx context.Context,
 	opts PromoteVersionsOptions,
 	cursor []byte,
-) (ExportVersionsResult, []promotedVersion, PromoteVersionsResult, error) {
+) (migrationPromotionPlan, error) {
 	exportOpts := normalizeExportVersionsOptions(ExportVersionsOptions{
 		StartKey:        opts.StartKey,
 		EndKey:          opts.EndKey,
@@ -109,23 +139,28 @@ func (s *mvccStore) planMemoryPromotionLocked(
 	})
 	pos, err := decodeExportCursorForOptions(exportOpts)
 	if err != nil {
-		return ExportVersionsResult{}, nil, PromoteVersionsResult{}, err
+		return migrationPromotionPlan{}, err
 	}
 	exported, err := s.exportVersionsLocked(ctx, exportOpts, pos)
 	if err != nil {
-		return ExportVersionsResult{}, nil, PromoteVersionsResult{}, err
+		return migrationPromotionPlan{}, err
 	}
 	toPromote, promoted, err := promotedVersionsFromStaged(opts, exported.Versions)
-	return exported, toPromote, promoted, err
+	if err != nil {
+		return migrationPromotionPlan{}, err
+	}
+	lookup := s.lookupMigrationHead
+	if opts.AppliedIndex == 0 {
+		lookup = s.lookupMigrationVersion
+	}
+	return s.versionRetirement.planPromotionWrites(opts, exported, toPromote, promoted, lookup)
 }
 
-func (s *mvccStore) applyMemoryPromotionLocked(toPromote []promotedVersion) {
+func (s *mvccStore) applyMemoryPromotionLocked(toPromote []promotedVersion, writes []MVCCVersion) {
+	for _, version := range writes {
+		s.putMigratedVersionLocked(version)
+	}
 	for _, version := range toPromote {
-		if version.target.Tombstone {
-			s.deleteVersionLocked(version.target.Key, version.target.CommitTS)
-		} else {
-			s.putVersionLocked(version.target.Key, version.target.Value, version.target.CommitTS, version.target.ExpireAt)
-		}
 		s.removeVersionLocked(version.staged.Key, version.staged.CommitTS)
 	}
 }
@@ -181,8 +216,8 @@ func findVersionIndex(versions []VersionedValue, commitTS uint64) int {
 func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsOptions) (PromoteVersionsResult, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
+	unlock := s.lockPromotionRetirement()
+	defer unlock()
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return PromoteVersionsResult{}, err
 	}
@@ -197,27 +232,56 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}
-	writeOpts := s.promotionWriteOpts(opts.AppliedIndex)
-	if opts.JobID != 0 && state.Done {
-		result := PromoteVersionsResult{Done: true, TotalPromotedRows: state.PromotedRows, MaxPromotedTS: state.MaxPromotedTS}
-		return s.finishPebblePromotion(opts.OnlineGuard, nil, opts.JobID, nil, result, opts.AppliedIndex, state.MaxPromotedTS, writeOpts)
-	}
-	opts.Cursor = cursor
-	exported, toPromote, promoted, err := s.planPebblePromotionLocked(ctx, opts)
+	replayed, err := s.pebblePromotionReplayed(opts.AppliedIndex)
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}
-	result, stateToWrite := finishPromotionResult(opts, state, exported, promoted)
+	if replayed {
+		return replayedPromotionResult(state), nil
+	}
+	writeOpts := s.promotionWriteOpts(opts.AppliedIndex)
+	if opts.JobID != 0 && state.Done {
+		return s.finishCompletedPebblePromotion(opts, state, writeOpts)
+	}
+	opts.Cursor = cursor
+	plan, err := s.planPebblePromotionLocked(ctx, opts)
+	if err != nil {
+		return PromoteVersionsResult{}, err
+	}
+	result, stateToWrite := finishPromotionResult(opts, state, plan.exported, plan.result)
 	return s.finishPebblePromotion(
 		opts.OnlineGuard,
-		toPromote,
+		plan.versions,
+		plan.writes,
 		opts.JobID,
 		stateToWrite,
 		result,
 		opts.AppliedIndex,
 		result.MaxPromotedTS,
 		writeOpts,
+		plan.epoch,
 	)
+}
+
+func (s *pebbleStore) finishCompletedPebblePromotion(opts PromoteVersionsOptions, state PromotionState, writeOpts *pebble.WriteOptions) (PromoteVersionsResult, error) {
+	result := replayedPromotionResult(state)
+	epoch, err := s.versionRetirement.promotionEpoch(opts.AppliedIndex)
+	if err != nil {
+		return PromoteVersionsResult{}, err
+	}
+	return s.finishPebblePromotion(opts.OnlineGuard, nil, nil, opts.JobID, nil, result, opts.AppliedIndex, state.MaxPromotedTS, writeOpts, epoch)
+}
+
+func (state versionRetirementState) promotionReplayed(index, persisted uint64) bool {
+	return state.adoptionEpoch != 0 && index != 0 && index <= persisted
+}
+
+func (s *pebbleStore) pebblePromotionReplayed(index uint64) (bool, error) {
+	if s.versionRetirement.adoptionEpoch == 0 || index == 0 {
+		return false, nil
+	}
+	persisted, present, err := s.readAppliedIndexLocked()
+	return present && index <= persisted, err
 }
 
 func (s *pebbleStore) promotionWriteOpts(appliedIndex uint64) *pebble.WriteOptions {
@@ -230,12 +294,14 @@ func (s *pebbleStore) promotionWriteOpts(appliedIndex uint64) *pebble.WriteOptio
 func (s *pebbleStore) finishPebblePromotion(
 	guard *OnlineMaintenanceGuard,
 	toPromote []promotedVersion,
+	targets []MVCCVersion,
 	jobID uint64,
 	stateToWrite *PromotionState,
 	result PromoteVersionsResult,
 	appliedIndex uint64,
 	maxPromotedTS uint64,
 	writeOpts *pebble.WriteOptions,
+	adoptionEpoch uint64,
 ) (PromoteVersionsResult, error) {
 	if len(toPromote) == 0 && stateToWrite == nil && appliedIndex == 0 && maxPromotedTS == 0 {
 		return result, nil
@@ -243,11 +309,13 @@ func (s *pebbleStore) finishPebblePromotion(
 	if err := s.commitPebblePromoteVersions(
 		guard,
 		toPromote,
+		targets,
 		jobID,
 		stateToWrite,
 		appliedIndex,
 		maxPromotedTS,
 		writeOpts,
+		adoptionEpoch,
 	); err != nil {
 		return PromoteVersionsResult{}, err
 	}
@@ -257,7 +325,7 @@ func (s *pebbleStore) finishPebblePromotion(
 func (s *pebbleStore) planPebblePromotionLocked(
 	ctx context.Context,
 	opts PromoteVersionsOptions,
-) (ExportVersionsResult, []promotedVersion, PromoteVersionsResult, error) {
+) (migrationPromotionPlan, error) {
 	exported, err := s.exportVersionsLocked(ctx, ExportVersionsOptions{
 		StartKey:        opts.StartKey,
 		EndKey:          opts.EndKey,
@@ -267,10 +335,17 @@ func (s *pebbleStore) planPebblePromotionLocked(
 		MaxScannedBytes: opts.MaxScannedBytes,
 	})
 	if err != nil {
-		return ExportVersionsResult{}, nil, PromoteVersionsResult{}, err
+		return migrationPromotionPlan{}, err
 	}
 	toPromote, promoted, err := promotedVersionsFromStaged(opts, exported.Versions)
-	return exported, toPromote, promoted, err
+	if err != nil {
+		return migrationPromotionPlan{}, err
+	}
+	lookup := s.lookupMigrationHead
+	if opts.AppliedIndex == 0 {
+		lookup = s.lookupMigrationVersion
+	}
+	return s.versionRetirement.planPromotionWrites(opts, exported, toPromote, promoted, lookup)
 }
 
 func finishPromotionResult(
@@ -355,18 +430,16 @@ func (s *pebbleStore) stagePebblePromotionState(batch *pebble.Batch, jobID uint6
 func (s *pebbleStore) commitPebblePromoteVersions(
 	guard *OnlineMaintenanceGuard,
 	versions []promotedVersion,
+	targets []MVCCVersion,
 	jobID uint64,
 	state *PromotionState,
 	appliedIndex uint64,
 	maxPromotedTS uint64,
 	writeOpts *pebble.WriteOptions,
+	adoptionEpoch uint64,
 ) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	targets := make([]MVCCVersion, 0, len(versions))
-	for _, version := range versions {
-		targets = append(targets, version.target)
-	}
 	if err := s.stageOnlineMaintenanceGuard(batch, guard, targets); err != nil {
 		return err
 	}
@@ -380,17 +453,50 @@ func (s *pebbleStore) commitPebblePromoteVersions(
 			return errors.WithStack(err)
 		}
 	}
+	if err := s.stagePromotionMetadata(batch, jobID, appliedIndex, adoptionEpoch, state); err != nil {
+		return err
+	}
+	writeOpts = s.promotionEpochWriteOpts(writeOpts, adoptionEpoch)
+	if err := s.commitPebblePromotionBatch(batch, maxPromotedTS, writeOpts); err != nil {
+		return err
+	}
+	if adoptionEpoch > s.versionRetirement.adoptionEpoch {
+		s.versionRetirement.adoptionEpoch = adoptionEpoch
+	}
+	return nil
+}
+
+func (s *pebbleStore) stagePromotionMetadata(batch *pebble.Batch, jobID, index, epoch uint64, state *PromotionState) error {
 	if state != nil {
 		if err := s.stagePebblePromotionState(batch, jobID, *state); err != nil {
 			return err
 		}
 	}
-	if appliedIndex > 0 {
-		if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex); err != nil {
-			return err
-		}
+	if err := stagePebbleAppliedIndex(batch, index); err != nil {
+		return err
 	}
-	return s.commitPebblePromotionBatch(batch, maxPromotedTS, writeOpts)
+	if epoch > s.versionRetirement.adoptionEpoch {
+		return s.stageVersionAdoptionEpochBatch(batch, epoch)
+	}
+	return nil
+}
+
+func (s *pebbleStore) promotionEpochWriteOpts(opts *pebble.WriteOptions, epoch uint64) *pebble.WriteOptions {
+	if epoch > s.versionRetirement.adoptionEpoch {
+		return pebble.Sync
+	}
+	return opts
+}
+
+func promotionWrites(versions []promotedVersion, allowLegacyOverwrite bool, lookup migrationVersionLookup) ([]MVCCVersion, error) {
+	targets := make([]MVCCVersion, 0, len(versions))
+	for _, version := range versions {
+		targets = append(targets, version.target)
+	}
+	if allowLegacyOverwrite {
+		return targets, nil
+	}
+	return immutableMigrationWrites(targets, nil, lookup)
 }
 
 func (s *pebbleStore) commitPebblePromotionBatch(

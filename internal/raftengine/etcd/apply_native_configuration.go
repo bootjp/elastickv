@@ -5,7 +5,37 @@ import (
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/cockroachdb/errors"
+	etcdraft "go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 )
+
+// Owner-only immutable roster cache. Never cache progress, term or peer
+// addresses. Config changes and incoming snapshots invalidate before mutation.
+type nativeConfigurationCache struct {
+	node   *etcdraft.RawNode
+	index  uint64
+	config tracker.Config
+}
+
+func (e *Engine) applyNativeTrackerConfig() tracker.Config {
+	if cached := e.nativeConfigurationCache; cached != nil && cached.node == e.rawNode && cached.index == e.nativeConfigurationIndex {
+		return cached.config
+	}
+	config := e.rawNode.Status().Config
+	e.nativeConfigurationCache = &nativeConfigurationCache{node: e.rawNode, index: e.nativeConfigurationIndex, config: config}
+	return config
+}
+
+// Snapshot Step may replace RawNode's roster before its durable configuration
+// index is published. Invalidating only at index publication would be too late.
+func (e *Engine) stepRawNode(message *raftpb.Message) error {
+	if message.GetType() == raftpb.MsgSnap || !etcdraft.IsEmptySnap(message.Snapshot) {
+		e.nativeConfigurationCache = nil
+	}
+	return errors.WithStack(e.rawNode.Step(message))
+}
 
 func (e *Engine) deliverApplyNativeConfiguration() func() {
 	return deliverNativeConfiguration(e.fsm, e.captureApplyNativeConfiguration())
@@ -28,7 +58,7 @@ func (e *Engine) captureApplyNativeConfiguration() *raftengine.NativeConfigurati
 	if e.rawNode == nil || e.recoveredIdentity == nil {
 		return nil
 	}
-	config := e.rawNode.Status().Config
+	config := e.applyNativeTrackerConfig()
 	image := raftengine.NativeConfiguration{Index: e.nativeConfigurationIndex, AutoLeave: config.AutoLeave}
 	for id := range config.Voters[0] {
 		image.Voters = append(image.Voters, id)

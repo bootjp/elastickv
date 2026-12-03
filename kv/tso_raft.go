@@ -345,6 +345,12 @@ func (a *RaftTSOAllocator) termCommitFloor(ctx context.Context, term uint64, for
 	}
 	floor, err := a.floorProvider.GlobalCommittedTimestampFloor(ctx)
 	if err != nil {
+		// A transferring data group cannot supply a floor for this term.
+		// Only the TSO group's own leadership can redirect a reservation.
+		var transfer *dataGroupFloorTransfer
+		if errors.As(err, &transfer) && isolatedMutationFailure(err) {
+			err = transfer.floorOnly
+		}
 		return 0, errors.Wrap(err, "tso initialize leader term commit floor")
 	}
 	return max(floor, a.state.AllocationFloor()), nil

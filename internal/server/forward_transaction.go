@@ -12,5 +12,5 @@ func forwardTransactionForGroup(rt *clusterbootstrap.GroupRuntime, groups map[ui
 			return tx
 		}
 	}
-	return adapter.NewInternalMigrationTransaction(proposerForGroup(rt, groups), observer, rt.Store, rt.Spec.ID)
+	return adapter.NewInternalMigrationTransaction(proposerForGroup(rt, groups), observer, rt.Store, rt.Spec.ID, kv.WithVersionCASAdmission(rt.VersionCASAdmission))
 }

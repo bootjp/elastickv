@@ -5,14 +5,18 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "github.com/Jille/grpc-multi-resolver"
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil/grpctest"
 	kvstore "github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -64,6 +68,117 @@ func isIndeterminateGRPCMutation(err error) bool {
 	return false
 }
 
+func isCertifiedGRPCNonAdmission(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.Unavailable {
+		return false
+	}
+	details := st.Details()
+	if len(details) != 1 {
+		return false
+	}
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	return ok && info.Domain == publicGRPCFailureDomain && info.Reason == publicGRPCNotAdmittedReason
+}
+
+func readSequenceValue(ctx context.Context, c pb.RawKVClient, key []byte) (*pb.RawGetResponse, error) {
+	deadline := time.Now().Add(leaderChurnRetryTimeout)
+	for {
+		response, err := c.RawGet(ctx, &pb.RawGetRequest{Key: key})
+		if err == nil || (!isTransientNotLeaderErr(err) && !isSequenceReadFenceLost(err)) || !time.Now().Before(deadline) {
+			return response, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(leaderChurnRetryInterval):
+		}
+	}
+}
+
+// This read-only helper must not broaden mutation replay classification.
+func isSequenceReadFenceLost(err error) bool {
+	var provider interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &provider) {
+		return false
+	}
+	st := provider.GRPCStatus()
+	return st != nil && st.Code() == codes.Unknown && len(st.Details()) == 0 &&
+		st.Message() == "grpc latest read: read fence: raft engine: leadership lost"
+}
+
+type sequenceReadFenceCoordinator struct {
+	*localAdapterCoordinator
+	reads atomic.Int32
+}
+
+func (c *sequenceReadFenceCoordinator) LinearizableRead(ctx context.Context) (uint64, error) {
+	if c.reads.Add(1) == 1 {
+		return 0, raftengine.ErrLeadershipLost
+	}
+	return c.localAdapterCoordinator.LinearizableRead(ctx)
+}
+
+func TestReadSequenceValueRetriesLostReadFence(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	key, value := []byte("sequence-read"), []byte("committed")
+	require.NoError(t, st.PutAt(t.Context(), key, value, 10, 0))
+	coord := &sequenceReadFenceCoordinator{localAdapterCoordinator: newLocalAdapterCoordinator(st)}
+	address := grpctest.Serve(t, func(server *grpc.Server) {
+		pb.RegisterRawKVServer(server, NewGRPCServer(st, coord))
+	})
+	client := pb.NewRawKVClient(grpctest.Dial(t, address))
+	response, err := readSequenceValue(t.Context(), client, key)
+	require.NoError(t, err)
+	require.Equal(t, value, response.GetValue())
+	require.EqualValues(t, 2, coord.reads.Load())
+}
+
+type sequenceReadClient struct {
+	pb.RawKVClient
+	read func() (*pb.RawGetResponse, error)
+}
+
+func (c sequenceReadClient) RawGet(context.Context, *pb.RawGetRequest, ...grpc.CallOption) (*pb.RawGetResponse, error) {
+	return c.read()
+}
+
+func TestReadSequenceValuePreservesTerminalErrors(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{
+		status.Error(codes.Unknown, "unrelated read failure"),
+		status.Error(codes.PermissionDenied, "grpc latest read: read fence: raft engine: leadership lost"),
+		publicMutationStatus(codes.Unknown, "grpc latest read: read fence: raft engine: leadership lost", publicGRPCUnknownReason),
+		status.Error(codes.Unavailable, "Route unavailable"),
+		context.DeadlineExceeded,
+	} {
+		calls := 0
+		client := sequenceReadClient{read: func() (*pb.RawGetResponse, error) {
+			calls++
+			return nil, err
+		}}
+		_, got := readSequenceValue(t.Context(), client, []byte("key"))
+		require.ErrorIs(t, got, err)
+		require.Equal(t, 1, calls)
+	}
+}
+
+func TestReadSequenceValueCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	client := sequenceReadClient{read: func() (*pb.RawGetResponse, error) {
+		calls++
+		cancel()
+		return nil, status.Error(codes.Unknown, "grpc latest read: read fence: raft engine: leadership lost")
+	}}
+	_, err := readSequenceValue(ctx, client, []byte("key"))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, calls)
+}
+
 func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) error {
 	deadline := time.Now().Add(leaderChurnRetryTimeout)
 	for {
@@ -75,12 +190,7 @@ func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) e
 			return putErr
 		}
 
-		var resp *pb.RawGetResponse
-		getErr := retryNotLeader(ctx, func() error {
-			var err error
-			resp, err = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
-			return err
-		})
+		resp, getErr := readSequenceValue(ctx, c, key)
 		if getErr != nil {
 			return getErr
 		}
@@ -148,6 +258,36 @@ func TestPutSequenceValueResolvesIndeterminateOutcome(t *testing.T) {
 			require.Equal(t, tc.wantPuts, puts)
 			require.Equal(t, tc.wantReads, reads)
 		})
+	}
+}
+
+func TestPutSequenceValueRetriesCertifiedNonAdmission(t *testing.T) {
+	t.Parallel()
+	puts, reads := 0, 0
+	c := sequenceRawKVClient{
+		put: func() error {
+			puts++
+			if puts == 1 {
+				return publicMutationStatus(codes.Unavailable, "Route unavailable", publicGRPCNotAdmittedReason)
+			}
+			return nil
+		},
+		get: func() []byte { reads++; return nil },
+	}
+	require.NoError(t, putSequenceValue(t.Context(), c, []byte("key"), []byte("new")))
+	require.Equal(t, 2, puts)
+	require.Zero(t, reads, "a certified non-admission is not an ambiguous write")
+}
+
+func TestLeadershipRetryDoesNotTreatGenericStatusAsProof(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{
+		status.Error(codes.Unavailable, "Route unavailable"),
+		status.Error(codes.Unknown, "grpc latest read: read fence: raft engine: leadership lost"),
+		publicMutationStatus(codes.Unknown, "Operation outcome unknown: not leader", publicGRPCUnknownReason),
+		publicMutationStatus(codes.Aborted, "Operation aborted", publicGRPCAbortedReason),
+	} {
+		require.False(t, isTransientNotLeaderErr(err))
 	}
 }
 
@@ -1263,12 +1403,7 @@ func Test_consistency_satisfy_write_after_read_sequence(t *testing.T) {
 			break
 		}
 
-		var resp *pb.RawGetResponse
-		err = retryNotLeader(ctx, func() error {
-			var gerr error
-			resp, gerr = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
-			return gerr
-		})
+		resp, err := readSequenceValue(ctx, c, key)
 		if !assert.NoError(t, err, "Get RPC failed") {
 			break
 		}

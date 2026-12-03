@@ -320,7 +320,7 @@ func (e *Engine) routePipelineResponses(messages []*raftpb.Message) error {
 
 func (e *Engine) stepPipelineResponse(message *raftpb.Message) error {
 	term := e.rawNode.BasicStatus().GetTerm()
-	if err := e.rawNode.Step(message); err != nil {
+	if err := e.stepRawNode(message); err != nil {
 		return errors.WithStack(err)
 	}
 	if message.GetType() == raftpb.MsgStorageAppendResp {
@@ -455,11 +455,17 @@ func (e *Engine) handlePipelineReadStates(states []etcdraft.ReadState) {
 			if owned := e.storagePipeline.readOwnership[id]; owned != nil {
 				owned.ready, owned.pendingCommit = true, false
 			}
-			if req, found := e.pendingRead(id); found {
-				req.target, req.waitApplied = state.Index, true
-				e.storePendingRead(req)
-			}
+			e.recordPipelineReadIndex(id, state.Index)
 		}
+	}
+}
+
+func (e *Engine) recordPipelineReadIndex(id, index uint64) {
+	e.pending.Lock()
+	defer e.pending.Unlock()
+	if req, found := e.pendingReads[id]; found {
+		req.target, req.waitApplied = index, true
+		e.pendingReads[id] = req
 	}
 }
 
@@ -743,7 +749,7 @@ func (e *Engine) stepPipelineOwner(message *raftpb.Message) error {
 		return e.queuePipelineReceivedFront(message)
 	}
 	e.recordLeaderContact(*message)
-	if err := e.rawNode.Step(message); err != nil {
+	if err := e.stepRawNode(message); err != nil {
 		if errors.Is(err, etcdraft.ErrStepPeerNotFound) {
 			return nil
 		}
@@ -1024,6 +1030,7 @@ func (e *Engine) finishStoragePipeline() {
 	// Closed completion channels precede worker done; join the final epilogue.
 	<-p.disk.done
 	<-p.apply.done
+	e.nativeConfigurationCache = nil
 	e.rawNode = nil
 	p.failedReady = nil
 	p.failedReadyPermit.Release()

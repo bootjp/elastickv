@@ -22,6 +22,10 @@ func projectPublicGRPCMutationError(err error) error {
 		return nil
 	}
 	code, message, reason := publicGRPCMutationFailure(err)
+	return publicMutationStatus(code, message, reason)
+}
+
+func publicMutationStatus(code codes.Code, message, reason string) error {
 	st, detailErr := status.New(code, message).WithDetails(&errdetails.ErrorInfo{
 		Domain: publicGRPCFailureDomain,
 		Reason: reason,
@@ -45,6 +49,8 @@ func publicGRPCMutationFailure(err error) (codes.Code, string, string) {
 		return codes.Unknown, "Operation outcome unknown", publicGRPCUnknownReason
 	}
 	switch {
+	case errors.Is(err, kv.ErrVersionCASUnavailable):
+		return codes.FailedPrecondition, "Version CAS admission unavailable", publicGRPCNotAdmittedReason
 	case errors.Is(err, kv.ErrTimestampBindingInvalid):
 		return codes.FailedPrecondition, "Timestamp binding admission unavailable", publicGRPCNotAdmittedReason
 	case errors.Is(err, kv.ErrLeaderProxyCircuitOpen):

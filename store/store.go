@@ -97,12 +97,13 @@ type PrefixDelete struct {
 // MVCCVersion is a raw committed MVCC version for range migration.
 // Unlike scan results, it preserves tombstones and TTL expiry metadata.
 type MVCCVersion struct {
-	Key       []byte
-	CommitTS  uint64
-	Tombstone bool
-	Value     []byte
-	KeyFamily uint32
-	ExpireAt  uint64
+	Key           []byte
+	CommitTS      uint64
+	Tombstone     bool
+	Value         []byte
+	KeyFamily     uint32
+	ExpireAt      uint64
+	adoptionEpoch uint64
 }
 
 // ExportVersionsOptions selects a raw MVCC-version export window.
@@ -120,6 +121,9 @@ type ExportVersionsOptions struct {
 	KeyFamily       uint32
 	AcceptKey       func([]byte) bool
 	AcceptVersion   func(key []byte, value []byte) bool
+	includeRetired  bool
+	retirement      *versionRetirementState
+	reclamation     *versionRetirementReclamation
 }
 
 // ExportVersionsResult is one resumable chunk of raw MVCC versions.
@@ -146,6 +150,13 @@ type ImportVersionsOptions struct {
 	BatchSeq     uint64
 	Versions     []MVCCVersion
 	Cursor       []byte
+	// LogicalKey maps a staged key to the public key whose version it carries.
+	LogicalKey func([]byte) []byte
+	// Only the typed migration FSM may stage retired versions privately.
+	AllowRetiredStaging bool
+	// AllowLegacyVersionOverwrite preserves replay of migration entries that
+	// preceded replicated version identity protection.
+	AllowLegacyVersionOverwrite bool
 }
 
 // ImportVersionsResult reports the cursor durably acknowledged by the target.
@@ -158,8 +169,9 @@ type ImportVersionsResult struct {
 // PromoteVersionsOptions atomically copies staged MVCC versions to their
 // target keys and physically removes the staged versions.
 type PromoteVersionsOptions struct {
-	OnlineGuard *OnlineMaintenanceGuard
-	JobID       uint64
+	AdoptionAuthority func(MVCCVersion, VersionRetirement) error
+	OnlineGuard       *OnlineMaintenanceGuard
+	JobID             uint64
 	// AppliedIndex is the optional Raft entry index to bundle with Pebble
 	// promotion batches as metaAppliedIndex. Zero leaves the meta key unchanged.
 	AppliedIndex    uint64
@@ -170,6 +182,9 @@ type PromoteVersionsOptions struct {
 	MaxBytes        uint64
 	MaxScannedBytes uint64
 	TargetKey       func(stagedKey []byte) ([]byte, bool)
+	// AllowLegacyVersionOverwrite preserves replay of migration entries that
+	// preceded replicated version identity protection.
+	AllowLegacyVersionOverwrite bool
 }
 
 // PromoteVersionsResult reports one resumable staged-version promotion chunk.
@@ -196,6 +211,7 @@ type PromotionState struct {
 // by the migration bracket filter. It is cursor-resumable and is used only
 // after ownership has moved or while abandoning an unpublished migration.
 type CleanupVersionsOptions struct {
+	Retirement      *VersionRetirement
 	OnlineGuard     *OnlineMaintenanceGuard
 	JobID           uint64
 	AppliedIndex    uint64
@@ -212,6 +228,7 @@ type CleanupVersionsOptions struct {
 
 // CleanupVersionsResult reports one bounded physical-delete chunk.
 type CleanupVersionsResult struct {
+	RetirementID string
 	NextCursor   []byte
 	Done         bool
 	DeletedRows  uint64
@@ -329,10 +346,34 @@ type Snapshot interface {
 	io.Closer
 }
 
+// OwnerSnapshotCapturer can pin a view while the Raft owner is at an applied
+// cut. The owner must successfully close the handle before Restore or Close
+// of the source store, including when it abandons an unmaterialized capture.
+type OwnerSnapshotCapturer interface {
+	CaptureOwnerSnapshot() (Snapshot, error)
+}
+
 // VersionPresenceReader reports whether a key has any committed version at or
 // before a read timestamp, including tombstones and expired values.
 type VersionPresenceReader interface {
 	VersionExistsAtOrBefore(ctx context.Context, key []byte, ts uint64) (bool, error)
+}
+
+// VersionedValueReader reads a live record and its commit timestamp together.
+type VersionedValueReader interface {
+	GetVersionAt(ctx context.Context, key []byte, ts uint64) (VersionedValue, error)
+}
+
+// GetVersionAt returns the live record visible at ts. A local engine also
+// returns its absolute expiry. Missing, expired and deleted records return
+// ErrKeyNotFound.
+func GetVersionAt(ctx context.Context, st MVCCStore, key []byte, ts uint64) (VersionedValue, error) {
+	reader, ok := st.(VersionedValueReader)
+	if !ok {
+		return VersionedValue{}, ErrNotSupported
+	}
+	record, err := reader.GetVersionAt(ctx, key, ts)
+	return record, errors.WithStack(err)
 }
 
 // MVCCStore extends Store with multi-version concurrency control helpers.

@@ -32,7 +32,7 @@ func (e *Engine) sendReadyMessages(rd etcdraft.Ready) error {
 		return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
 	}
 	if len(removed) == 0 || e.transport == nil {
-		return e.sendMessages(messageValues(rd.Messages))
+		return e.sendMessages(messageValues(e.readProbeDispatchMessages(rd)))
 	}
 	notifications := make(map[uint64]removalNotification)
 	for _, msg := range messageValues(rd.Messages) {

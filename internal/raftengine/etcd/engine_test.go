@@ -304,6 +304,7 @@ func TestOpenConfigMaxInflightSizesInboundQueues(t *testing.T) {
 	})
 
 	require.Equal(t, minInboundQueueCapacity, cap(engine.stepCh))
+	require.Equal(t, minInboundQueueCapacity, cap(engine.protectedStepCh)+1, "one slot belongs to the deferred normal boundary")
 	require.Equal(t, minInboundQueueCapacity, cap(engine.dispatchReportCh))
 }
 
@@ -1171,7 +1172,7 @@ func TestMaybePersistLocalSnapshotRunsInBackground(t *testing.T) {
 	engine.startSnapshotWorker()
 	t.Cleanup(func() {
 		release()
-		engine.stopSnapshotWorker()
+		require.NoError(t, engine.stopSnapshotWorker())
 	})
 
 	done := make(chan struct{})
