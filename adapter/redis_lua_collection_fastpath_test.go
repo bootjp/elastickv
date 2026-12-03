@@ -718,12 +718,16 @@ func TestLua_ZRANGEBYSCORE_LimitOffset(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: nodes[0].redisAddress})
 	defer func() { _ = rdb.Close() }()
 
-	for i := 1; i <= 10; i++ {
-		require.NoError(t, rdb.ZAdd(ctx,
-			"lua:zr:limit",
-			redis.Z{Score: float64(i), Member: "m" + strconv.Itoa(i)},
-		).Err())
+	// Seed the fixture in a single Raft write. The test exercises the Lua
+	// range over these scores, regardless of how many writes created them.
+	members := make([]redis.Z, 10)
+	for i := range members {
+		score := i + 1
+		members[i] = redis.Z{Score: float64(score), Member: "m" + strconv.Itoa(score)}
 	}
+	added, err := rdb.ZAdd(ctx, "lua:zr:limit", members...).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(len(members)), added)
 
 	// LIMIT 2 3: skip first 2 matches, take next 3. Range 1..10 matches
 	// m1..m10; offset 2 drops m1 m2, limit 3 picks m3 m4 m5.
