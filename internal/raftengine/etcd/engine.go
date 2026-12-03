@@ -2194,8 +2194,53 @@ func (e *Engine) tryReceivePriorityStep() (raftpb.Message, bool) {
 // does not silently stall.
 type dispatchReport struct {
 	to             uint64
+	appendTerm     uint64
+	appendLast     uint64
 	msgType        raftpb.MessageType
 	snapshotFinish bool
+}
+
+func (e *Engine) failedDispatchReport(msg raftpb.Message) dispatchReport {
+	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
+	if report.msgType != raftpb.MsgApp || msg.GetTerm() == 0 || msg.GetFrom() == 0 || msg.GetFrom() != e.nodeID ||
+		report.to == 0 || report.to == e.nodeID || msg.Index == nil || len(msg.Entries) == 0 {
+		return report
+	}
+	if last := contiguousDispatchAppendLast(msg.GetIndex(), msg.Entries); last != 0 {
+		report.appendTerm, report.appendLast = msg.GetTerm(), last
+	}
+	return report
+}
+
+func contiguousDispatchAppendLast(previous uint64, entries []*raftpb.Entry) uint64 {
+	last := previous
+	for _, entry := range entries {
+		index := entry.GetIndex()
+		if index == 0 || index != last+1 {
+			return 0
+		}
+		last = index
+	}
+	return last
+}
+
+func (e *Engine) acknowledgedDispatchAppend(report dispatchReport) bool {
+	if report.msgType != raftpb.MsgApp || report.appendTerm == 0 || report.appendLast == 0 {
+		return false
+	}
+	status := e.rawNode.BasicStatus()
+	if status.RaftState != etcdraft.StateLeader || status.GetTerm() != report.appendTerm {
+		return false
+	}
+	// Read the current membership's acknowledged prefix on the RawNode owner.
+	// Next and inflights can already include entries that never reached the peer.
+	acked := false
+	e.rawNode.WithProgress(func(id uint64, _ etcdraft.ProgressType, pr tracker.Progress) {
+		if id == report.to {
+			acked = pr.Match >= report.appendLast
+		}
+	})
+	return acked
 }
 
 func (e *Engine) handleDispatchReport(report dispatchReport) {
@@ -2204,7 +2249,7 @@ func (e *Engine) handleDispatchReport(report dispatchReport) {
 	}
 	// MsgSnap requires the distinct SnapshotFailure path: raft tracks
 	// PendingSnapshot in Progress, and only ReportSnapshot clears it.
-	// All other message types use ReportUnreachable, which transitions the
+	// Other outstanding failures use ReportUnreachable, which transitions the
 	// peer from StateReplicate to StateProbe so the next heartbeat response
 	// drives a fresh sendAppend attempt.
 	if report.msgType == raftpb.MsgSnap {
@@ -2217,7 +2262,12 @@ func (e *Engine) handleDispatchReport(report dispatchReport) {
 		}
 		return
 	}
-	if err := e.withNative(context.Background(), nil, func() error { e.rawNode.ReportUnreachable(report.to); return nil }); err != nil {
+	if err := e.withNative(context.Background(), nil, func() error {
+		if !e.acknowledgedDispatchAppend(report) {
+			e.rawNode.ReportUnreachable(report.to)
+		}
+		return nil
+	}); err != nil {
 		e.fail(err)
 	}
 }
@@ -5723,7 +5773,7 @@ func (e *Engine) recordDroppedDispatch(msg raftpb.Message, laneFull bool) {
 }
 
 func (e *Engine) reportDroppedDispatch(msg raftpb.Message) {
-	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
+	report := e.failedDispatchReport(msg)
 	if msg.GetType() == raftpb.MsgSnap {
 		e.deferReadyDispatchReport(report)
 		return
@@ -5735,7 +5785,7 @@ func (e *Engine) reportDroppedDispatch(msg raftpb.Message) {
 }
 
 func (e *Engine) reportFailedDispatch(msg raftpb.Message) {
-	report := dispatchReport{to: msg.GetTo(), msgType: msg.GetType()}
+	report := e.failedDispatchReport(msg)
 	if msg.GetType() == raftpb.MsgSnap {
 		e.postReliableDispatchReport(report)
 		return
