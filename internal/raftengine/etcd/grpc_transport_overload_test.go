@@ -70,7 +70,7 @@ func TestGRPCHeartbeatIngressFeedback(t *testing.T) {
 				}
 				return ingress.enqueueStep(ctx, msg)
 			})
-			msg := raftpb.Message{Type: tc.kind.Enum(), To: uint64Ptr(2), Context: []byte("read")}
+			msg := raftpb.Message{Type: tc.kind.Enum(), To: uint64Ptr(2), Term: uint64Ptr(1), Context: []byte("read")}
 			raw, err := proto.Marshal(&msg)
 			require.NoError(t, err)
 			wire := &pb.EtcdRaftMessage{Message: raw}
@@ -90,7 +90,12 @@ func TestGRPCHeartbeatIngressFeedback(t *testing.T) {
 			}
 			if tc.wantReport {
 				require.Len(t, sender.dispatchReportCh, 1)
-				require.Equal(t, dispatchReport{to: 2, msgType: tc.kind}, <-sender.dispatchReportCh)
+				want := dispatchReport{to: 2, msgType: tc.kind}
+				if tc.kind == raftpb.MsgSnap {
+					want.snapshotTerm = msg.GetTerm()
+					want.snapshotRetry = true
+				}
+				require.Equal(t, want, <-sender.dispatchReportCh)
 			} else {
 				require.Empty(t, sender.dispatchReportCh)
 			}
