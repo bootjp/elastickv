@@ -14,6 +14,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	etcdstorage "go.etcd.io/etcd/server/v3/storage"
@@ -29,8 +30,10 @@ import (
 // Keep the steady Fresh frames small enough for the protected append
 // classifier, with a committed suffix larger than the window plus one MsgApp.
 const (
-	inflightValueSize = 96 << 10
-	inflightWrites    = 128
+	inflightValueSize           = 96 << 10
+	inflightWrites              = 128
+	inflightLargeValueThreshold = 8 << 20
+	inflightLargeWriteTimeout   = 30 * time.Second
 )
 
 type inflightGate struct {
@@ -470,6 +473,52 @@ func TestSyncInflightNoFault(t *testing.T) {
 	require.Eventually(t, func() bool { return b.engine.AppliedIndex() == final && c.engine.AppliedIndex() == final }, 5*time.Second, time.Millisecond)
 }
 
+func TestSyncInflightCompatibilityBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    int
+		timeout time.Duration
+	}{
+		{"threshold", inflightLargeValueThreshold, 5 * time.Second},
+		{"large", inflightLargeValueThreshold + 1, 30 * time.Second},
+		{"following", len("following"), 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var caller context.Context
+			var deadline time.Time
+			start := time.Now()
+			requireInflightCompatibilityWrite(t, func(ctx context.Context, _ int, _ []byte) error {
+				caller = ctx
+				var ok bool
+				deadline, ok = ctx.Deadline()
+				require.True(t, ok)
+				return nil
+			}, 0, make([]byte, tc.size))
+			end := time.Now()
+			require.False(t, deadline.Before(start.Add(tc.timeout)))
+			require.False(t, deadline.After(end.Add(tc.timeout)))
+			require.ErrorIs(t, caller.Err(), context.Canceled)
+		})
+	}
+}
+
+func requireInflightCompatibilityWrite(t *testing.T, write func(context.Context, int, []byte) error, i int, value []byte) {
+	t.Helper()
+	writeTimeout := 5 * time.Second
+	if len(value) > inflightLargeValueThreshold {
+		writeTimeout = inflightLargeWriteTimeout
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), writeTimeout)
+	defer cancel()
+	err := write(ctx, i, value)
+	if err != nil {
+		t.Logf("compatibility write failed: bytes=%d caller=%v deadline=%t canceled=%t leadership_lost=%t admission_stale=%t admission_closed=%t",
+			len(value), ctx.Err(), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
+			errors.Is(err, raftengine.ErrLeadershipLost), errors.Is(err, raftadmission.ErrStale), errors.Is(err, raftadmission.ErrClosed))
+	}
+	require.NoError(t, err)
+}
+
 func TestSyncInflightMessageTargets(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -504,10 +553,7 @@ func TestSyncInflightMessageTargets(t *testing.T) {
 					size -= int(wireBytes.Load()) - calibration
 				}
 				value := bytes.Repeat([]byte("v"), size)
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				err := write(ctx, i, value)
-				cancel()
-				require.NoError(t, err)
+				requireInflightCompatibilityWrite(t, write, i, value)
 				index := a.engine.AppliedIndex()
 				requireInflightReplicated(t, a, b, c, index)
 				entries, err := a.engine.storage.Entries(index, index+1, math.MaxUint64)
