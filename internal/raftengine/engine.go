@@ -357,17 +357,9 @@ type Admin interface {
 	// learner has caught up. See
 	// docs/design/2026_04_26_implemented_raft_learner.md.
 	AddLearner(ctx context.Context, id string, address string, prevIndex uint64) (uint64, error)
-	// PromoteLearner promotes an existing learner to voter. The
-	// minAppliedIndex precondition is enforced against the leader's
-	// Progress[nodeID].Match before the conf change is proposed: if
-	// the learner has not yet caught up to that index, the call
-	// returns FailedPrecondition.
-	//
-	// minAppliedIndex == 0 is REJECTED unless skipMinAppliedCheck is
-	// also true, so an operator running a copy-pasted script that
-	// omits the catch-up check gets a clean FailedPrecondition
-	// instead of a silent quorum stall. Set skipMinAppliedCheck only
-	// when the catch-up has been confirmed out-of-band.
+	// PromoteLearner requires the learner to apply the current configuration
+	// and minAppliedIndex. If skipMinAppliedCheck permits omitting the
+	// caller-supplied minimum, the leader uses its observed commit index.
 	PromoteLearner(ctx context.Context, id string, prevIndex uint64, minAppliedIndex uint64, skipMinAppliedCheck bool) (uint64, error)
 	RemoveServer(ctx context.Context, id string, prevIndex uint64) (uint64, error)
 	TransferLeadership(ctx context.Context) error

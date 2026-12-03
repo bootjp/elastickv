@@ -862,8 +862,8 @@ func validateConfState(conf raftpb.ConfState, peers []Peer) error {
 
 // validateConfStateVoters checks that conf.Voters matches the voter
 // peers element-wise. The element-wise comparison relies on the
-// well-established voter ordering invariant: persistConfigState
-// writes voters in ConfState.Voters order and normalizePeers
+// well-established voter ordering invariant: peerListForConfState
+// lists voters in ConfState.Voters order and normalizePeers
 // preserves it.
 func validateConfStateVoters(conf raftpb.ConfState, expectedVoters []uint64) error {
 	if len(conf.Voters) != len(expectedVoters) {

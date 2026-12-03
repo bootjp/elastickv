@@ -153,7 +153,7 @@ func TestSnapshotConfigurationHistoryPrunesCoveredPrefix(t *testing.T) {
 func TestSnapshotConfigurationHistoryDoesNotPublishPersistenceFailure(t *testing.T) {
 	failure := errors.New("configuration persistence failed")
 	for _, v2 := range []bool{false, true} {
-		for _, stage := range []string{"record", "snapshot", "bump", "save", "release"} {
+		for _, stage := range []string{"sync", "record"} {
 			name := "v1/" + stage
 			if v2 {
 				name = "v2/" + stage
