@@ -13,6 +13,9 @@ const outboundCapacityFactor = 2
 // completion report is not retirement: Close follows the last dispatch use.
 func (e *Engine) tryPrepareOwnedDispatchRequest(message raftpb.Message) (dispatchRequest, bool) {
 	if e.storagePipeline == nil {
+		if e.syncObserver != nil {
+			e.syncObserver.observeAppend(&message, true)
+		}
 		return prepareDispatchRequest(message), true
 	}
 	p := e.storagePipeline

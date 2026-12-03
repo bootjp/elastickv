@@ -62,6 +62,7 @@ const (
 	// memory remains much lower than that worst-case bound.
 	defaultMaxInflightMsg = 1024
 	defaultMaxSizePerMsg  = 1 << 20
+	syncInflightBytes     = 8 << 20
 	// minInboundQueueCapacity keeps very small test/operator inflight limits
 	// from shrinking the shared inbound queue enough to drop heartbeats.
 	minInboundQueueCapacity = 128
@@ -569,6 +570,7 @@ type Engine struct {
 	snapshotSendContext  context.Context
 	snapshotSendCancel   context.CancelFunc
 	dispatchFn           func(context.Context, dispatchRequest) error
+	syncObserver         *syncRaftObserver
 }
 
 type adminAction byte
@@ -1101,6 +1103,10 @@ func newRawNodeWithStorageMode(cfg OpenConfig, storage *etcdraft.MemoryStorage, 
 		config.MaxCommittedSizePerReady = pipelineCommittedBatchBytes
 		config.MaxUncommittedEntriesSize = pipelineUncommittedBytes
 		config.MaxInflightBytes = pipelineEntryRoom
+	} else {
+		// Bound a peer's refill while allowing one message to cross the window.
+		// Raft requires the window to accommodate the configured message target.
+		config.MaxInflightBytes = max(uint64(syncInflightBytes), cfg.MaxSizePerMsg)
 	}
 	rawNode, err := etcdraft.NewRawNode(config)
 	if err != nil {
@@ -2631,6 +2637,9 @@ func (e *Engine) drainReady() error {
 	}
 	for {
 		rd := e.rawNode.Ready()
+		if e.syncObserver != nil {
+			e.syncObserver.observeReady(rd.Messages)
+		}
 		e.invalidateNativeAuthority()
 		dispatchReady, err := e.dispatchParallelAppend(rd)
 		if err != nil {
