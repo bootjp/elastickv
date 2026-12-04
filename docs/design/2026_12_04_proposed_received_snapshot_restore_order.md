@@ -1,5 +1,9 @@
 # Persist the received Raft snapshot before replacing the FSM
 
+Status: Proposed
+Author: bootjp
+Date: 2026-12-04
+
 Proposed for independent review, 2026-12-04. This design concerns a nonempty received snapshot in the synchronous etcd/raft owner. The recovery boundary is the WAL-selected snapshot and recovered HardState commit. Installing the image at index S requires durable coverage through S. Applying the next committed entry or sending the snapshot response requires durable **completion** of that installation.
 
 ## Failure reproduced with the old order

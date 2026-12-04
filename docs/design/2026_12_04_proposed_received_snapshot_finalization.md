@@ -1,0 +1,170 @@
+# Finalize received snapshot recovery and bounded WAL inspection
+
+Status: Proposed
+Author: bootjp
+Date: 2026-12-04
+
+This proposal closes the independent-review counterexamples found after the
+WAL-first received-snapshot and commit-only Ready designs. The pre-existing
+WAL sync -> FSM apply -> native response order, revocation fence, and original
+primary/hot performance gate remain unchanged. It is not authority to replace
+an UNKNOWN outcome with a compare mismatch or to accept a forged image.
+
+## Recovery invariants
+
+* The chosen descriptor, WAL snapshot record, committed log and restored FSM
+  image must describe one history. If an expected later descriptor or payload
+  is unreadable, ordinary recovery must not silently fall back to an earlier
+  descriptor whose retained entries may belong to a discarded history.
+  The latest WAL snapshot record supplies the selected index/term binding;
+  require its exact descriptor instead of using `LoadNewestAvailable` fallback.
+  The descriptor's verified body binds the FSM payload. A same-cut inline to
+  token normalization may change bytes but must retain the same index/term and
+  full verified body semantics. A newer local checkpoint supersedes the record
+  only after its descriptor name, snapshot directory and WAL record are
+  durably ordered. Legacy directories use the same latest-record rule: there
+  is no fabricated historical binding. Before retiring a rejected pending
+  install, rewrite the canonical WAL through the atomic directory exchange
+  protocol to remove its operation-owned abandoned snapshot record. Verify
+  the predecessor cut, retain the old WAL through directory sync, and do not
+  admit later writes while an abandoned record remains canonical. A second
+  crash chooses only the canonical directory and rechecks pending. An
+  older-only WAL can then select its actual latest descriptor. Before treating
+  an expected descriptor as lost, check an operation-owned
+  `.normalize-backup` under the stable lock, verify its index, term, payload
+  and WAL identity, restore the canonical name without replacement, and sync
+  the snapshot directory. Ambiguous or unowned backups refuse open. Retain
+  the selected payload until a newer durable
+  cut makes it unnecessary. One-shot read error and permanent absence both
+  fail closed before mutation; no selector repair may rename or unlink the
+  expected descriptor before this check.
+* A local checkpoint descriptor is not durable merely because SaveSnap synced
+  its file. Sync the snapshot directory after the name is published and before
+  Release or any descriptor/WAL purge. On an ambiguous sync, preserve the old
+  cut and all referenced files. Two-descriptor, multi-segment power-loss tests
+  must never select a descriptor that has lost its WAL history.
+* A received KV body needs an independently verified capture/applied index.
+  A transport checksum and a newer Raft snapshot index do not prove that the
+  rows include intervening committed CAS operations. Full restore may only
+  certify S when the body covers S, or when the gap is independently proven to
+  contain no FSM-changing operations. The producer must apply through S and
+  persist the FSM marker at S before freezing the new snapshot image; the
+  receiver validates that marker in the verified body before WAL selection.
+  Marker equality alone is not provenance: an old receiver may already have
+  marked stale rows at S. An upgraded producer may capture only after it has
+  reconstructed from trusted genesis or a verified checkpoint plus full
+  committed replay, or matched a full MVCC image digest with a quorum-bound
+  digest at the same committed index. Persist provenance with WAL identity and
+  selected index; local checkpoints extend it only after verified committed
+  apply. A legacy store without such evidence cannot become trusted through
+  recapture or a larger marker. Operator-assisted recovery must restore from
+  a verified source, not the suspect rows.
+  An existing image with marker below S is accepted only when an independently
+  retained committed log proves every entry in the gap has no FSM or control
+  effect. If compaction erased that proof, refuse the image. A rolling upgrade
+  must recapture on an upgraded source while the full log is available, before
+  compacting away the proof; an already compacted unsupported legacy image
+  requires operator recovery from a verified source. There is no inference
+  from transport checksum, term, or the receiver's discarded suffix. A no-body
+  selected snapshot cannot advance a behind durable FSM marker. Stream, SST
+  and metadata-only tests include an intervening successful CAS and two cold
+  reopens.
+* Live TSO restore may never regress an existing durable allocation floor:
+  replicated allocation takes a maximum, so a lower candidate is not a valid
+  same-history successor. Compare before destructive swap and reject. A cold
+  private restore to an older base is separate: do not publish readiness until
+  a verified committed tail reestablishes at least the durable receiver floor.
+  A legacy snapshot with body marker below S needs retained committed proof
+  that the gap has no scalar/control effect; otherwise fail closed and recapture
+  on an upgraded source. Keep a cross-version floor-preservation fixture.
+  Native protected SST validation must preserve the embedded applied marker;
+  its external-rebase mode, which expects no marker, is not applicable.
+* An empty-body Pebble restore uses the same staged replacement and recoverable
+  backup as a nonempty restore. A killed process at either rename boundary
+  must reopen with the predecessor or retry the selected candidate, never an
+  absent live database with no recoverable backup.
+* The live encrypted receive must apply the same cutover predicate as cold
+  startup before selecting WAL: a zero incoming cutover is permitted; a
+  nonzero value must match the pinned local sidecar. Ordinary full restore must inspect the
+  selected image writer registry for pre-bump collision/rollback, before write
+  wiring or encrypted tail replay. Receipt validation compares full entry
+  identity to a retained canonical log entry or a separately verified
+  committed-slot certificate binding index, term and digest, not to
+  HardState's possibly later term. The existing signed ActivationCommand
+  does not bind proposal term and is insufficient by itself. A compacted
+  activation with neither proof refuses protected startup; upgrade records
+  the slot certificate before compaction. Legacy migration compares the verified legacy commit,
+  not a placeholder zero from a not-yet-selected native handle.
+* After a received membership cut, only installed voters sending a reply in
+  the current leader term can refresh a lease. The peer route is not voter or
+  protected-session authority. Retain a removed leader's return route through
+  dispatch of only the original commit-only response, then retire it.
+  Revocation while dispatch is deferred must still prevent a new protected
+  request; no legacy dial can bypass that check. Discarded uncommitted configuration
+  entries cannot leave a membership fence. Factory restart must install the
+  recovered roster into the transport before outbound delivery.
+* Receive cancellation may unlink only the file it published, under the same
+  snapshot publication lock and after proving no descriptor references it.
+  Index equality is not file identity. A later local checkpoint at that index
+  must survive cancellation and both cold reopens.
+
+## Bounded inspection and cleanup
+
+The WAL image reader must process monotonic entries in amortized O(1) per
+entry. Maintain an ordered index sequence and truncate only the replaced
+suffix on an actual overwrite. Do not iterate every retained map entry for
+each append. Preserve the exact physical framing digest and overwrite
+semantics, including entries through 12 followed by replacement of 7-9 when
+testing a snapshot at 10. Set a 64 MiB heap budget for inspected payloads.
+At 100k entries of 64 KiB, both reusable and divergent, owner work attributable
+to inspection must pause processing for at most 10 ms per turn at p99,
+excluding unrelated disk-sync time. Scan on a worker against a pinned WAL
+generation; the owner accepts a result only when WAL identity, segment
+generation, last physical record and native cut still match under its lock.
+A mismatch discards the result and reschedules without blocking Ready. After
+a bounded retry budget, refuse the snapshot rather than skip verification.
+For larger images, decode and hash physical WAL records incrementally, spool
+candidate reconstruction bytes to a same-root private synced file, and hold
+only bounded index/offset metadata in memory. Stream the verified final
+prefix to the sibling WAL; never interpret a newer physical record as proof
+that an earlier physical entry above S did not exist. The spool is local
+scratch, not a selected WAL or recovery authority, and is removed only after
+the durable cut or fail-closed cleanup. Measure reusable and divergent
+10k/50k/100k-entry WALs and fixed-count varying payload bytes, including
+owner callback stall and heap high-water mark. More than 64 MiB heap or 10 ms
+p99 owner pause is a failed performance gate, not a reason to skip verification.
+
+## Asynchronous response barrier
+
+Tag original outbound messages in each Ready with the committed index whose
+acknowledgement they represent. A standalone heartbeat response or an empty
+Append response advancing commit is retained in bounded owner storage until
+Save, explicit Sync, and FSM apply through that index succeed. Storage worker
+completions continue to drain independently; holding a peer response must not
+block the task that completes its fence. On failed/ambiguous persistence,
+send no dependent reply and retain admission closed. Messages unrelated to
+the new committed prefix may follow their existing lane. On success, release
+the exact saved type, term, context and destination once, after apply, on the
+appropriate priority lane. A deferred route cannot count toward lease or
+session authority after revocation. Tests block each fence and inspect every
+dispatch lane, readiness channel, and full message equality.
+
+After a replacement has a durable completed cut and no pending, descriptor,
+reader or backup reference to the displaced WAL, reclaim its `.retained`
+directory under the stable root lock with directory sync. Ambiguity retains
+evidence; cleanup failure is reported but does not authorize replay from the
+old history. Avoid repeated full descriptor/body verification under a long
+publication lock; reuse an immutable verified inventory only within the same
+locked operation, and revalidate identity when crossing the lock boundary.
+
+## Verification and rollout
+
+Use failure-first regressions for each invariant. Include inline and file-token
+two-crash tests, actual Pebble stream/SST restore kills, commit-only Save and
+Sync failures, asynchronous readiness while Sync is blocked, real transport
+callback rebind, symlinked backup refusal, and full native response equality.
+Run focused normal and race tests, full lint, Lean warning-as-error and axiom
+report. Five independent review lenses must inspect the final implementation.
+After signed commit and normal push, require CI and a review of the exact final
+HEAD, then run the original 10-pair primary/hot gate on disposable lab hosts.
+If any safety or performance gate fails, keep the PR draft and do not merge.

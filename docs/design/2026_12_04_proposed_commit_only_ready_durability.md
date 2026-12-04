@@ -1,5 +1,9 @@
 # Commit-only Ready durability before FSM application
 
+Status: Proposed
+Author: bootjp
+Date: 2026-12-04
+
 Proposed for independent review, 2026-12-04. This extends the received-snapshot recovery work without changing Raft messages, snapshot formats, or the client result contract.
 
 ## Failure and required guarantee

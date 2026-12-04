@@ -1,5 +1,9 @@
 # Received Snapshot Pin Ownership
 
+Status: Proposed
+Author: bootjp
+Date: 2026-12-04
+
 ## Evidence and scope
 
 In all twelve normal/race executions of the real three-voter current and

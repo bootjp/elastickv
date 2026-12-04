@@ -1,5 +1,9 @@
 # Admission during a covered synchronous Raft snapshot
 
+Status: Proposed
+Author: bootjp
+Date: 2026-12-04
+
 Proposed for owner review at `b2ed7fdd6690b8cc113e376fcdc5f3506558adb6`. The change under consideration is one decision on the protected synchronous RawNode owner. The parent will audit and commit the design before implementation.
 
 ## Failure and evidence
