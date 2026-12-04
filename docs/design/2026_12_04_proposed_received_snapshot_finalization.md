@@ -95,6 +95,43 @@ an UNKNOWN outcome with a compare mismatch or to accept a forged image.
   activation with neither proof refuses protected startup; upgrade records
   the slot certificate before compaction. Legacy migration compares the verified legacy commit,
   not a placeholder zero from a not-yet-selected native handle.
+  The proof must be portable across voters: a certificate signed only by the
+  local member cannot help a follower that was offline at activation. After
+  the activation entry is durably committed, collect authenticated statements
+  from a quorum of the activation configuration; each signer attests the same
+  lineage, index, term, plaintext entry digest, initial policy digest and
+  configuration. For joint configuration, verify a quorum on each required
+  side. Publish the complete proof through a committed control entry and keep
+  the activation log entry uncompactable until that publication is durable.
+  Every later checkpoint that may compact either entry must carry the complete
+  verified proof in its portable FSM control image. Verify the actual stream
+  or SST body before releasing the compaction floor, and preserve the proof
+  across local checkpoints, remote snapshots and cold reopen. An image
+  omitting it cannot authorize compaction past activation.
+  A receiver verifies signatures, roster, quorum and the proof's match to
+  any retained activation entry; conflicting retained evidence always
+  refuses recovery. The certified term cannot exceed a later selected
+  snapshot term or recovered HardState term. A local certificate may cache this proof, never override
+  it. If an older cluster compacted activation without either the entry or
+  portable proof, automatic catch-up is unavailable and must fail closed.
+  At exactly the activation index, the installed policy must match the
+  receipt-authenticated initial digest and generation; later policy changes
+  require separately verified committed transitions. A prepared local probe
+  without `activation.bin` must still bind its signed operation identifier
+  and manifest digest to the WAL's verified preparation, not merely roster.
+  The portable proof also carries the authenticated activation manifest and
+  source member's signed preparation binding. An offline follower without
+  an optional local activation file verifies a foreign prepared row against
+  the independently WAL-pinned manifest digest before applying the image;
+  it does not parse an absent local file as a command. Contradictory local
+  preparation still refuses recovery.
+  Legacy encrypted migration inspects the verified legacy commit, applied
+  marker, cutover and writer registry through every committed tail entry
+  before any sidecar epoch bump, even
+  when no native `wal/` exists. Startup must pass the already selected
+  descriptor handle and body to registry inspection; index-only filename
+  globbing can select an unrelated term. Certificate backfill reads only
+  bounded committed WAL windows, never an entire unrelated suffix.
 * After a received membership cut, only installed voters sending a reply in
   the current leader term can refresh a lease. The peer route is not voter or
   protected-session authority. Retain a removed leader's return route through
@@ -133,6 +170,12 @@ the durable cut or fail-closed cleanup. Measure reusable and divergent
 10k/50k/100k-entry WALs and fixed-count varying payload bytes, including
 owner callback stall and heap high-water mark. More than 64 MiB heap or 10 ms
 p99 owner pause is a failed performance gate, not a reason to skip verification.
+The pinned public etcd decoder allocates a complete frame. Preflight its
+length against a conservative working-memory budget before decoding; an
+oversized record is an explicit resource refusal before Step, not an
+unbounded allocation or a partially accepted snapshot. Do not claim that
+every legacy oversized frame remains installable under the fixed heap bound.
+The same bound applies to sibling reconstruction and displaced-WAL retirement.
 
 ## Asynchronous response barrier
 
