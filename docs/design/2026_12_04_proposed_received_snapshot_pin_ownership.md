@@ -123,6 +123,36 @@ Use the terminal action for its actual phase. Lease-free inputs cannot create
 new owned work during this drain. Complete cleanup before closing persistence,
 signaling engine completion or allowing directory reuse.
 
+## Integration review constraints
+
+The integration review adds the following concrete obligations to the preceding
+ownership rules. Its first implementation is not accepted merely because the
+original pin regression passes.
+
+- Both leased and generic token cleanup must preserve every retained durable
+  snapshot reference, not just the current MemoryStorage snapshot. A missing
+  snapshot directory is unknown evidence on a disk-backed receiver, not a
+  readable empty directory. Reject a token/metadata index mismatch before FSM
+  mutation, including the lease-free unary and recovery boundaries.
+- Serialize the proven-unreferenced same-index orphan check with acquisition.
+  Installing the receive pin must not hide a stale orphan from its own prewrite
+  check and make every retry fail with EEXIST. A destination appearing after
+  preparation still belongs to the no-clobber link/collision rules.
+- Signal existing dispatch and snapshot/catch-up cancellation before joining a
+  receiver that can be waiting behind the writer's snapshot mutex. Keep actual
+  worker and producer joins before abandoned-lease disposal or storage close.
+  Cancellation does not replace final durability checks or discard accepted
+  data.
+- Preserve plaintext transport reuse semantics. A concurrent plaintext Close
+  that waits for earlier teardown must still observe and close a replacement
+  cache generation already present at its own close boundary. Protected Close
+  remains irreversible and concurrent callers share its completion.
+- Failure/reopen evidence must reopen the same real Pebble FSM as well as its
+  WAL. Use distinct old and received values and assert the durable applied
+  marker together with native commit and recovered data. A fresh empty test
+  FSM or a setter that only records a visit cannot discharge this obligation.
+  Any unreconciled state must stay closed, never serve an invented prefix.
+
 ## Verification and adoption
 
 - Preserve every assertion from the twelve failing real three-node normal/race
