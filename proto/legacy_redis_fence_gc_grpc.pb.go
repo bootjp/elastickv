@@ -199,3 +199,149 @@ var LegacyRedisFenceGC_ServiceDesc = grpc.ServiceDesc{
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "legacy_redis_fence_gc.proto",
 }
+
+const (
+	RedisTxnCleanup_Inspect_FullMethodName = "/RedisTxnCleanup/Inspect"
+	RedisTxnCleanup_Apply_FullMethodName   = "/RedisTxnCleanup/Apply"
+)
+
+// RedisTxnCleanupClient is the client API for RedisTxnCleanup service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Manually retires matched lock/intent pairs from completed, expired Redis
+// transactions. The reviewed evidence never contains intent payloads.
+type RedisTxnCleanupClient interface {
+	Inspect(ctx context.Context, in *InspectRedisTxnCleanupRequest, opts ...grpc.CallOption) (*RedisTxnCleanupPlan, error)
+	Apply(ctx context.Context, in *RedisTxnCleanupPlan, opts ...grpc.CallOption) (*RedisTxnCleanupResult, error)
+}
+
+type redisTxnCleanupClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewRedisTxnCleanupClient(cc grpc.ClientConnInterface) RedisTxnCleanupClient {
+	return &redisTxnCleanupClient{cc}
+}
+
+func (c *redisTxnCleanupClient) Inspect(ctx context.Context, in *InspectRedisTxnCleanupRequest, opts ...grpc.CallOption) (*RedisTxnCleanupPlan, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RedisTxnCleanupPlan)
+	err := c.cc.Invoke(ctx, RedisTxnCleanup_Inspect_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *redisTxnCleanupClient) Apply(ctx context.Context, in *RedisTxnCleanupPlan, opts ...grpc.CallOption) (*RedisTxnCleanupResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RedisTxnCleanupResult)
+	err := c.cc.Invoke(ctx, RedisTxnCleanup_Apply_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RedisTxnCleanupServer is the server API for RedisTxnCleanup service.
+// All implementations must embed UnimplementedRedisTxnCleanupServer
+// for forward compatibility.
+//
+// Manually retires matched lock/intent pairs from completed, expired Redis
+// transactions. The reviewed evidence never contains intent payloads.
+type RedisTxnCleanupServer interface {
+	Inspect(context.Context, *InspectRedisTxnCleanupRequest) (*RedisTxnCleanupPlan, error)
+	Apply(context.Context, *RedisTxnCleanupPlan) (*RedisTxnCleanupResult, error)
+	mustEmbedUnimplementedRedisTxnCleanupServer()
+}
+
+// UnimplementedRedisTxnCleanupServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedRedisTxnCleanupServer struct{}
+
+func (UnimplementedRedisTxnCleanupServer) Inspect(context.Context, *InspectRedisTxnCleanupRequest) (*RedisTxnCleanupPlan, error) {
+	return nil, status.Error(codes.Unimplemented, "method Inspect not implemented")
+}
+func (UnimplementedRedisTxnCleanupServer) Apply(context.Context, *RedisTxnCleanupPlan) (*RedisTxnCleanupResult, error) {
+	return nil, status.Error(codes.Unimplemented, "method Apply not implemented")
+}
+func (UnimplementedRedisTxnCleanupServer) mustEmbedUnimplementedRedisTxnCleanupServer() {}
+func (UnimplementedRedisTxnCleanupServer) testEmbeddedByValue()                         {}
+
+// UnsafeRedisTxnCleanupServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to RedisTxnCleanupServer will
+// result in compilation errors.
+type UnsafeRedisTxnCleanupServer interface {
+	mustEmbedUnimplementedRedisTxnCleanupServer()
+}
+
+func RegisterRedisTxnCleanupServer(s grpc.ServiceRegistrar, srv RedisTxnCleanupServer) {
+	// If the following call panics, it indicates UnimplementedRedisTxnCleanupServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&RedisTxnCleanup_ServiceDesc, srv)
+}
+
+func _RedisTxnCleanup_Inspect_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InspectRedisTxnCleanupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RedisTxnCleanupServer).Inspect(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RedisTxnCleanup_Inspect_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RedisTxnCleanupServer).Inspect(ctx, req.(*InspectRedisTxnCleanupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RedisTxnCleanup_Apply_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RedisTxnCleanupPlan)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RedisTxnCleanupServer).Apply(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RedisTxnCleanup_Apply_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RedisTxnCleanupServer).Apply(ctx, req.(*RedisTxnCleanupPlan))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// RedisTxnCleanup_ServiceDesc is the grpc.ServiceDesc for RedisTxnCleanup service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var RedisTxnCleanup_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "RedisTxnCleanup",
+	HandlerType: (*RedisTxnCleanupServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Inspect",
+			Handler:    _RedisTxnCleanup_Inspect_Handler,
+		},
+		{
+			MethodName: "Apply",
+			Handler:    _RedisTxnCleanup_Apply_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "legacy_redis_fence_gc.proto",
+}

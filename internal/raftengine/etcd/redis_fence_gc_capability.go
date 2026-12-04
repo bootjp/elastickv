@@ -48,7 +48,8 @@ func (e *Engine) redisFenceGCProtocol() uint32 {
 func (e *Engine) observeRedisFenceGC(request *pb.EtcdRaftRedisFenceGCProbe) bool {
 	view := e.Status()
 	protocol := e.redisFenceGCProtocol()
-	return protocol != 0 && request.GetProtocol() == protocol &&
+	return protocol != 0 && (request.GetProtocol() == protocol ||
+		(protocol == raftengine.RedisTxnCleanupProtocolVersion && request.GetProtocol() == raftengine.LegacyFenceProtectionProtocolVersion)) &&
 		request.GetGroupId() == e.groupID && request.GetMemberId() == e.nodeID &&
 		request.GetTerm() == view.Term && request.GetConfigurationIndex() == view.ConfigurationIndex &&
 		view.AppliedIndex >= view.ConfigurationIndex && !view.PendingConfChange &&
@@ -69,8 +70,22 @@ func (e *Engine) VerifyRedisFenceGCReplicas(ctx context.Context, term uint64) (u
 }
 
 func (e *Engine) verifyRedisFenceGC(ctx context.Context, term uint64, requireLeader bool) (uint64, error) {
-	view := e.Status()
 	protocol := e.redisFenceGCProtocol()
+	if protocol == raftengine.RedisTxnCleanupProtocolVersion {
+		protocol = raftengine.LegacyFenceProtectionProtocolVersion
+	}
+	return e.verifyInternalRecordProtocol(ctx, term, requireLeader, protocol)
+}
+
+func (e *Engine) VerifyRedisTxnCleanup(ctx context.Context, term uint64) (uint64, error) {
+	if e.redisFenceGCProtocol() != raftengine.RedisTxnCleanupProtocolVersion {
+		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
+	}
+	return e.verifyInternalRecordProtocol(ctx, term, true, raftengine.RedisTxnCleanupProtocolVersion)
+}
+
+func (e *Engine) verifyInternalRecordProtocol(ctx context.Context, term uint64, requireLeader bool, protocol uint32) (uint64, error) {
+	view := e.Status()
 	if !redisFenceGCProbeReady(view, term, requireLeader) || protocol == 0 || e.groupID == 0 {
 		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
 	}

@@ -125,17 +125,21 @@ func hexDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func readSmallFile(path string) (_ []byte, err error) {
+func readSmallFile(path string) ([]byte, error) {
+	return readBoundedFile(path, maxMetadataBytes)
+}
+
+func readBoundedFile(path string, maxBytes int) (_ []byte, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
-	data, err := io.ReadAll(io.LimitReader(file, maxMetadataBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if len(data) == 0 || len(data) > maxMetadataBytes {
+	if len(data) == 0 || len(data) > maxBytes {
 		return nil, errors.Errorf("metadata file %q is empty or exceeds size limit", path)
 	}
 	return data, nil

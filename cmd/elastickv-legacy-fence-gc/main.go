@@ -23,6 +23,7 @@ type options struct {
 	candidates, manifest, checkpoint         string
 	capture, captureSnapshot, writerEvidence string
 	plan, planSHA                            string
+	legacyPrefix, protectedPrefix            string
 	group, limit, maxBatches                 uint64
 	rate                                     int
 	apply, plaintext                         bool
@@ -44,6 +45,9 @@ func runCLI() int {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "txn-cleanup" {
+		return runTxnCleanup(ctx, args[1:], stdout, stderr)
+	}
 	opts, err := parseFlags(args, stderr)
 	if err != nil {
 		return err
