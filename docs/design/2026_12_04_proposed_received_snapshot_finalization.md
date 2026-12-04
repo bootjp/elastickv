@@ -165,6 +165,61 @@ an UNKNOWN outcome with a compare mismatch or to accept a forged image.
   error cleanup. Index equality is not file identity. A later local checkpoint at that index
   must survive cancellation and both cold reopens.
 
+## WAL fault model and replay validation
+
+This change guarantees recovery under process crashes and torn final writes,
+assuming bytes that completed a durable sync remain intact. The pinned etcd
+WAL CRC covers record data but not the outer record type. A valid legacy
+leave-joint entry with nil data and a valid HardState can have identical data,
+CRC and frame length; changing only the outer type can make one history look
+like the other. Therefore legacy WAL bytes alone cannot prove detection of
+every arbitrary type-bit corruption while retaining all valid legacy WALs.
+Do not describe the checks below as a general media-corruption or rollback
+guarantee. Under the crash-only assumption, accept a canonical legacy WAL
+whose decoded history satisfies the recovery invariants. If available
+evidence contradicts that history or fails to establish committed coverage,
+preserve the files and refuse admission; do not infer the higher or lower
+commit by convention. The hypothetical origin under a type flip does not by
+itself make an otherwise valid observed history inadmissible.
+
+Before opening a writable WAL, repairing a tail or choosing a received
+snapshot, replay the exact proposed snapshot or pending-owned cut and its
+pinned physical WAL generation read-only under the stable root lock. This
+includes a candidate or rollback sibling when that is the generation being
+selected. Validate the pinned writer's canonical outer envelope and reject
+HardState records carrying the entry-only field 4 before consuming their
+commit. Resolve physical entry overwrites using native semantics, retain
+identical terminal reappends, and reject a conflicting identity at the same
+index and term. Require nondecreasing effective entry terms from the selected
+snapshot through the entire suffix, including uncommitted entries. After the
+final overwrite, require `S <= C` and one effective entry at every index
+`S+1..C`, where `S` is the selected cut and `C` the final durable commit.
+Preserve the identity of previously committed slots; a rewrite may discard
+only an uncommitted suffix. Compare the validated HardState and effective
+suffix with the eventual native replay result under the same pin. Neither a
+payload checksum nor an FSM applied marker substitutes for this check. All
+validation precedes writer open, repair, exchange, restore or publication of
+a replay target.
+
+Validate rollback-stage ownership against only files its builder can create
+before recursive cleanup. With `stage` absent and `stage.building` hard-linked
+to the matching pending record, an empty `stage.tmp` left by a crash inside
+native creation must be resumable. A `.wal.broken` file the builder cannot
+produce must instead cause refusal while preserving the stage and foreign
+file across two opens. A final-sector tear is repairable only after validating
+the complete prefix and exact descriptor/payload and excluding credible
+evidence of a later record. An aligned empty HardState embedded in entry data
+is not credible evidence because the pinned writer skips empty states. The
+genuine-tear fixture must recover its checkpoint on both cold opens.
+
+Detecting changes to type, length and padding in future WAL writes requires
+integrity evidence binding those bytes at the WAL codec boundary. Detecting
+loss of an entire synced tail additionally requires an independent durable
+end witness. Both need a crash-safe generation switch and explicit legacy
+policy.
+That format change is outside this PR. Any future design must preserve
+WAL sync -> FSM apply -> ACK and measure the unchanged primary/hot gate.
+
 ## Bounded inspection and cleanup
 
 The WAL image reader must process monotonic entries in amortized O(1) per
