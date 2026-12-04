@@ -631,7 +631,7 @@ func allRawRequests(reqs []*pb.Request) bool {
 // Apply to keep the dispatcher under the cyclomatic-complexity budget.
 //
 // Encryption-opcode dispatch is the codex P1 fix for PR748: a stray
-// future encryption opcode (e.g. 0x06) — including one emitted by a
+// future reserved opcode (e.g. 0x07) — including one emitted by a
 // NEWER leader during a rolling upgrade against a STALE follower —
 // must not fall through to proto3 unmarshal and silently advance
 // setApplied. applyEncryption's default case wraps any unimplemented

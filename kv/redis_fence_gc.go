@@ -17,8 +17,9 @@ import (
 const raftEncodeRedisFenceGC byte = 0x46
 const maxRedisFenceGCWireBytes = 256 << 10
 
-// Version 7 understands ownership-scoped Redis fence batches.
-const internalRecordGCProtocolVersion = 7
+// Version 9 requires a predecessor-bound protection proof for legacy Redis fence retirement.
+const internalRecordGCProtocolVersion = 9
+const ownershipRedisFenceGCProtocolVersion = 7
 
 var ErrRedisFenceGCUnsafe = errors.New("internal record GC requires a stable ownership and backup boundary")
 var errRedisFenceGCState = errors.New("could not read Redis fence GC state")
@@ -35,6 +36,9 @@ func (f *kvFSM) RedisFenceGCProtocolVersion() uint32 {
 	if _, ok := f.store.(redisFenceGCStore); !ok || f.NativeGroupIdentity() != (raftbootstrap.Identity{}) {
 		return 0
 	}
+	if _, ok := f.store.(legacyRedisFenceStore); !ok {
+		return ownershipRedisFenceGCProtocolVersion
+	}
 	return internalRecordGCProtocolVersion
 }
 
@@ -46,12 +50,19 @@ func marshalRedisFenceGC(cmd store.RedisFenceGCBatch) ([]byte, error) {
 	if len(body) > maxRedisFenceGCWireBytes {
 		return nil, errors.WithStack(store.ErrInvalidRedisFenceGCBatch)
 	}
+	if cmd.Legacy != nil {
+		// A non-JSON version byte also makes older builds halt on replay.
+		return append([]byte{raftEncodeLegacyRedisFenceGC, legacyRedisFenceGCProtectionWireVersion}, body...), nil
+	}
 	return prependByte(raftEncodeRedisFenceGC, body), nil
 }
 
-func (f *kvFSM) applyRedisFenceGC(ctx context.Context, body []byte) any {
+func (f *kvFSM) applyRedisFenceGC(ctx context.Context, body []byte, legacy bool) any {
 	var cmd store.RedisFenceGCBatch
-	if len(body) > maxRedisFenceGCWireBytes || json.Unmarshal(body, &cmd) != nil {
+	if len(body) > maxRedisFenceGCWireBytes || json.Unmarshal(body, &cmd) != nil || legacy != (cmd.Legacy != nil) {
+		if legacy {
+			return haltErr(errors.Wrap(store.ErrInvalidRedisFenceGCBatch, "decode legacy Redis fence GC command"))
+		}
 		return errors.WithStack(store.ErrInvalidRedisFenceGCBatch)
 	}
 	if cmd.ConfigurationIndex == 0 || cmd.ConfigurationIndex != f.AppliedConfigurationIndex() {
@@ -61,6 +72,13 @@ func (f *kvFSM) applyRedisFenceGC(ctx context.Context, body []byte) any {
 	if !ok || f.pendingApplyIdx == 0 {
 		return errors.WithStack(store.ErrNotSupported)
 	}
+	if legacy {
+		return f.applyLegacyRedisFenceGC(ctx, st, cmd)
+	}
+	return f.applyMarkedRedisFenceGC(ctx, st, cmd)
+}
+
+func (f *kvFSM) applyMarkedRedisFenceGC(ctx context.Context, st redisFenceGCStore, cmd store.RedisFenceGCBatch) any {
 	var progress store.RedisFenceGCProgress
 	err := st.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(tx context.Context) error {
 		var err error
