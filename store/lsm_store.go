@@ -1078,6 +1078,11 @@ func (s *pebbleStore) setMinRetainedTSLocked(ts uint64) error {
 }
 
 func (s *pebbleStore) SetMinRetainedTS(ts uint64) {
+	// Serialize an externally supplied boundary with the compaction's
+	// checkpoints and final boundary commit.
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+
 	// Acquire dbMu.RLock() before mtx.Lock() to respect the lock ordering
 	// (dbMu before mtx); the underlying setMinRetainedTSLocked writes to s.db.
 	s.dbMu.RLock()
@@ -1132,7 +1137,7 @@ func (s *pebbleStore) commitMinRetainedTSLocked(ts uint64, opts *pebble.WriteOpt
 		}
 	}
 	if s.pendingMinRetainedTS != 0 {
-		if err := batch.Delete(metaPendingMinRetainedTSBytes, pebble.NoSync); err != nil {
+		if err := batch.Delete(metaPendingMinRetainedTSBytes, nil); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -2709,10 +2714,16 @@ func (s *pebbleStore) isVisibleLiveKey(iter *pebble.Iterator, userKey []byte, ve
 	return true, nil
 }
 
+// Bound the work per call even when the iterator is warm or the caller has no deadline.
+const pebbleCompactionScanKeyLimit = 1024
+
+var errCompactionScanLimit = errors.New("compaction scan limit reached")
+
 type pebbleCompactionStats struct {
-	updatedKeys      int
-	deletedVersions  int
-	committedDeletes bool
+	scannedKeys       int
+	updatedKeys       int
+	deletedVersions   int
+	committedProgress bool
 }
 
 func ensureContext(ctx context.Context) context.Context {
@@ -2759,31 +2770,6 @@ func (s *pebbleStore) compactionWatermarks() (pending, committed uint64) {
 	return s.pendingMinRetainedTS, s.minRetainedTS
 }
 
-func shouldDeleteCompactionVersion(rawKey []byte, minTS uint64, currentUserKey *[]byte, keptVisibleAtMinTS *bool, changedCurrentKey *bool) bool {
-	// decodeKeyView returns a slice into rawKey – no allocation per key.
-	// The slice is only valid until rawKey is overwritten by the iterator, so
-	// we copy into currentUserKey using append (reusing the existing backing
-	// array) only when the user key actually changes, reducing allocations to
-	// O(unique-keys) instead of O(total-versions).
-	userKey, version := decodeKeyView(rawKey)
-	if userKey == nil {
-		return false
-	}
-	if !bytes.Equal(*currentUserKey, userKey) {
-		*currentUserKey = append((*currentUserKey)[:0], userKey...)
-		*keptVisibleAtMinTS = false
-		*changedCurrentKey = false
-	}
-	if version > minTS {
-		return false
-	}
-	if !*keptVisibleAtMinTS {
-		*keptVisibleAtMinTS = true
-		return false
-	}
-	return true
-}
-
 func addCompactionDelete(batch *pebble.Batch, rawKey []byte, stats *pebbleCompactionStats, changedCurrentKey *bool) error {
 	if err := batch.Delete(append([]byte(nil), rawKey...), pebble.NoSync); err != nil {
 		return errors.WithStack(err)
@@ -2796,42 +2782,82 @@ func addCompactionDelete(batch *pebble.Batch, rawKey []byte, stats *pebbleCompac
 	return nil
 }
 
-func (s *pebbleStore) flushCompactionBatch(batch **pebble.Batch, stats *pebbleCompactionStats, opts *pebble.WriteOptions) error {
-	batchHasDeletes := batch != nil && *batch != nil && !(*batch).Empty()
-	if err := flushSnapshotBatch(s.db, batch, opts); err != nil {
+func (s *pebbleStore) flushCompactionCheckpoint(batch **pebble.Batch, stats *pebbleCompactionStats,
+	minTS uint64, next, anchor []byte, opts *pebble.WriteOptions,
+) error {
+	if err := stageCompactionCursor(*batch, minTS, next, anchor); err != nil {
 		return err
 	}
-	if batchHasDeletes {
-		stats.committedDeletes = true
-	}
-	return nil
+	// After a commit is attempted, retain the pending read fence even
+	// if Pebble cannot acknowledge the commit's outcome.
+	stats.committedProgress = true
+	return flushSnapshotBatch(s.db, batch, opts)
 }
 
-func (s *pebbleStore) scanCompactionDeletes(ctx context.Context, minTS uint64, iter *pebble.Iterator, batch **pebble.Batch, stats *pebbleCompactionStats) error {
-	var currentUserKey []byte
-	keptVisibleAtMinTS := false
-	changedCurrentKey := false
+type pebbleCompactionRun struct {
+	userKey           []byte
+	anchor            []byte
+	changedCurrentKey bool
+}
 
-	for iter.First(); iter.Valid(); iter.Next() {
-		if err := ctx.Err(); err != nil {
-			return errors.WithStack(err)
-		}
+func (r *pebbleCompactionRun) examine(rawKey []byte, minTS uint64, batch *pebble.Batch, stats *pebbleCompactionStats) error {
+	if isPebbleOperationalKey(rawKey) {
+		return nil
+	}
+	userKey, version := decodeKeyView(rawKey)
+	if userKey == nil {
+		return nil
+	}
+	if !bytes.Equal(r.userKey, userKey) {
+		r.userKey = append(r.userKey[:0], userKey...)
+		r.anchor = r.anchor[:0]
+		r.changedCurrentKey = false
+	}
+	if version > minTS {
+		return nil
+	}
+	if len(r.anchor) == 0 {
+		r.anchor = append(r.anchor, rawKey...)
+		return nil
+	}
+	return addCompactionDelete(batch, rawKey, stats, &r.changedCurrentKey)
+}
 
+func (s *pebbleStore) scanCompactionDeletes(ctx context.Context, minTS uint64, iter *pebble.Iterator,
+	cursor pebbleCompactionCursor, batch **pebble.Batch, stats *pebbleCompactionStats, scanLimit int,
+) error {
+	userKey, _ := decodeKeyView(cursor.anchor)
+	run := pebbleCompactionRun{userKey: bytes.Clone(userKey), anchor: cursor.anchor}
+	if len(cursor.position) == 0 {
+		iter.First()
+	} else {
+		iter.SeekGE(cursor.position)
+	}
+
+	for ; iter.Valid(); iter.Next() {
 		rawKey := iter.Key()
-		if isPebbleOperationalKey(rawKey) {
-			continue
-		}
-		if !shouldDeleteCompactionVersion(rawKey, minTS, &currentUserKey, &keptVisibleAtMinTS, &changedCurrentKey) {
-			continue
-		}
-		if err := addCompactionDelete(*batch, rawKey, stats, &changedCurrentKey); err != nil {
-			return err
+		ctxErr := ctx.Err()
+		if ctxErr != nil || stats.scannedKeys >= scanLimit {
+			if stats.scannedKeys == 0 {
+				return errors.WithStack(ctxErr)
+			}
+			// Persist progress even in a range with no deletions. Sync
+			// the checkpoint and any remaining deletes together.
+			checkpointErr := s.flushCompactionCheckpoint(batch, stats, minTS, rawKey, run.anchor, pebble.Sync)
+			if err := errors.Join(ctxErr, checkpointErr); err != nil {
+				return err
+			}
+			return errCompactionScanLimit
 		}
 		if compactionDeleteBatchShouldFlush(*batch) {
-			if err := s.flushCompactionBatch(batch, stats, pebble.NoSync); err != nil {
+			if err := s.flushCompactionCheckpoint(batch, stats, minTS, rawKey, run.anchor, pebble.NoSync); err != nil {
 				return err
 			}
 		}
+		if err := run.examine(rawKey, minTS, *batch, stats); err != nil {
+			return err
+		}
+		stats.scannedKeys++
 	}
 	return errors.WithStack(iter.Error())
 }
@@ -2847,18 +2873,20 @@ func commitCompactionDeletes(batch **pebble.Batch, stats *pebbleCompactionStats)
 		*batch = nil
 		return nil
 	}
-	if err := commitSnapshotBatch(*batch, pebble.Sync); err != nil {
-		return err
-	}
-	stats.committedDeletes = true
+	stats.committedProgress = true
+	err := commitSnapshotBatch(*batch, pebble.Sync)
 	*batch = nil
-	return nil
+	return err
 }
 
-func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64) (pebbleCompactionStats, error) {
+func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64, scanLimit int) (pebbleCompactionStats, error) {
 	snap := s.db.NewSnapshot()
 	defer func() { _ = snap.Close() }()
 
+	cursor, err := readCompactionCursor(snap, minTS)
+	if err != nil {
+		return pebbleCompactionStats{}, err
+	}
 	iter, err := snap.NewIter(nil)
 	if err != nil {
 		return pebbleCompactionStats{}, errors.WithStack(err)
@@ -2873,7 +2901,7 @@ func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64) (pebble
 	}()
 
 	stats := pebbleCompactionStats{}
-	if err := s.scanCompactionDeletes(ctx, minTS, iter, &batch, &stats); err != nil {
+	if err := s.scanCompactionDeletes(ctx, minTS, iter, cursor, &batch, &stats, scanLimit); err != nil {
 		return stats, errors.WithStack(err)
 	}
 	if err := commitCompactionDeletes(&batch, &stats); err != nil {
@@ -2882,10 +2910,10 @@ func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64) (pebble
 	return stats, nil
 }
 
-func (s *pebbleStore) runCompactionPhase(ctx context.Context, targetMinTS uint64, resumingPending bool) (pebbleCompactionStats, error) {
+func (s *pebbleStore) runCompactionPhase(ctx context.Context, targetMinTS uint64, resumingPending bool, scanLimit int) (pebbleCompactionStats, error) {
 	retainPending := resumingPending
-	stats, err := s.runCompactionGC(ctx, targetMinTS)
-	retainPending = retainPending || stats.committedDeletes
+	stats, err := s.runCompactionGC(ctx, targetMinTS, scanLimit)
+	retainPending = retainPending || stats.committedProgress
 	if err != nil {
 		s.cleanupPendingCompaction(&retainPending)
 		return stats, err
@@ -2899,6 +2927,20 @@ func (s *pebbleStore) runCompactionPhase(ctx context.Context, targetMinTS uint64
 }
 
 func (s *pebbleStore) Compact(ctx context.Context, minTS uint64) error {
+	return s.compact(ctx, minTS, math.MaxInt)
+}
+
+// CompactSlice processes at most 1,024 physical keys and reports whether the
+// requested retention boundary is committed. A partial scan saves its position.
+func (s *pebbleStore) CompactSlice(ctx context.Context, minTS uint64) (bool, error) {
+	err := s.compact(ctx, minTS, pebbleCompactionScanKeyLimit)
+	if errors.Is(err, errCompactionScanLimit) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *pebbleStore) compact(ctx context.Context, minTS uint64, scanLimit int) error {
 	ctx = ensureContext(ctx)
 
 	// Acquire locks in canonical order (maintenanceMu → dbMu → mtx) before
@@ -2924,7 +2966,7 @@ func (s *pebbleStore) Compact(ctx context.Context, minTS uint64) error {
 		if resumingPending {
 			// A pending watermark means an earlier compaction may have already
 			// committed delete batches. Keep reads fail-closed, but do not finalize
-			// the watermark until an idempotent GC pass reaches EOF.
+			// the watermark until the GC scan reaches EOF.
 			targetMinTS = pending
 		} else if minTS <= committed {
 			return nil
@@ -2940,18 +2982,23 @@ func (s *pebbleStore) Compact(ctx context.Context, minTS uint64) error {
 			}
 		}
 
-		stats, err := s.runCompactionPhase(ctx, targetMinTS, resumingPending)
+		stats, err := s.runCompactionPhase(ctx, targetMinTS, resumingPending, scanLimit)
 		if err != nil {
 			return err
 		}
 
 		s.log.InfoContext(ctx, "compact",
 			slog.Uint64("min_ts", targetMinTS),
+			slog.Int("scanned_keys", stats.scannedKeys),
 			slog.Int("updated_keys", stats.updatedKeys),
 			slog.Int("deleted_versions", stats.deletedVersions),
 		)
 		if targetMinTS >= minTS {
 			return nil
+		}
+		scanLimit -= stats.scannedKeys
+		if scanLimit == 0 {
+			return errCompactionScanLimit
 		}
 	}
 }

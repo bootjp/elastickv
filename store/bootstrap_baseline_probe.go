@@ -229,14 +229,11 @@ func baselineUint64(value []byte) (uint64, error) {
 }
 
 func baselineRetention(key, value []byte) error {
-	boundary, err := baselineUint64(value)
-	if err != nil {
-		return err
-	}
-	if string(key) == metaPendingMinRetainedTS && boundary != 0 {
+	if string(key) == metaPendingMinRetainedTS && len(value) >= timestampSize && binary.LittleEndian.Uint64(value) != 0 {
 		return errors.Wrap(ErrBootstrapBaselinePending, "pending retention boundary")
 	}
-	return nil
+	_, err := baselineUint64(value)
+	return err
 }
 
 func (r *baselineProbeReader) version(encodedKey, value []byte) error {

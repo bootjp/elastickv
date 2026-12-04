@@ -78,7 +78,7 @@ func writePebbleSnapshotEntries(snap *pebble.Snapshot, w io.Writer) error {
 
 	for iter.First(); iter.Valid(); iter.Next() {
 		k := iter.Key()
-		v := iter.Value()
+		v := snapshotRetentionValue(k, iter.Value())
 
 		if err := binary.Write(w, binary.LittleEndian, uint64(len(k))); err != nil {
 			_ = iter.Close()

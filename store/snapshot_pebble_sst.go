@@ -409,7 +409,8 @@ func exportPebbleSnapshotSSTs(db *pebble.DB, exportDir string, metadata pebbleSn
 	defer iter.Close()
 
 	for iter.First(); iter.Valid(); iter.Next() {
-		if err := exporter.Add(iter.Key(), iter.Value()); err != nil {
+		key := iter.Key()
+		if err := exporter.Add(key, snapshotRetentionValue(key, iter.Value())); err != nil {
 			exporter.Abort()
 			return exporter.manifest, err
 		}
