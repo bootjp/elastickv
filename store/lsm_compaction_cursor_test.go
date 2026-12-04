@@ -158,3 +158,40 @@ func TestPebbleStore_CompactCheckpointsBeforeAnyDeletes(t *testing.T) {
 	require.Equal(t, uint64(floor), requirePebbleRetentionController(t, st).MinRetainedTS())
 	require.Equal(t, 13, countPebbleVersions(t, st))
 }
+
+func TestPebbleStore_CompactPhysicalScanLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := NewPebbleStore(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+
+	key := []byte("!key")
+	for ts := uint64(1); ts <= 40; ts++ {
+		require.NoError(t, st.PutAt(ctx, key, []byte{byte(ts)}, ts, 0))
+	}
+	const floor, limit = 35, 8
+	ps, ok := st.(*pebbleStore)
+	require.True(t, ok)
+	require.ErrorIs(t, ps.compact(ctx, floor, limit), errCompactionScanLimit)
+	cursor := persistedCompactionCursor(t, st, floor)
+	require.Equal(t, encodeKey(key, 32), cursor.position)
+	require.Equal(t, encodeKey(key, floor), cursor.anchor)
+	require.Zero(t, ps.MinRetainedTS())
+	require.Equal(t, 38, countPebbleVersions(t, st))
+
+	require.NoError(t, st.Close())
+	st, err = NewPebbleStore(dir)
+	require.NoError(t, err)
+	ps, ok = st.(*pebbleStore)
+	require.True(t, ok)
+	require.Equal(t, cursor, persistedCompactionCursor(t, st, floor))
+	require.ErrorIs(t, ps.compact(ctx, floor, limit), errCompactionScanLimit)
+	require.Equal(t, encodeKey(key, 24), persistedCompactionCursor(t, st, floor).position)
+	require.Zero(t, ps.MinRetainedTS())
+	require.NoError(t, st.Compact(ctx, floor))
+	require.Equal(t, uint64(floor), ps.MinRetainedTS())
+	require.Empty(t, persistedCompactionCursor(t, st, floor).position)
+	require.Equal(t, 6, countPebbleVersions(t, st))
+}

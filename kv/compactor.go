@@ -256,12 +256,17 @@ func (c *FSMCompactor) compactAdmittedRuntime(ctx context.Context, runtime FSMCo
 		return errors.Wrapf(err, "compact group %d retention protocol", runtime.GroupID)
 	}
 
-	if err := runtime.Store.Compact(compactCtx, safeMinTS); err != nil {
+	complete, err := compactInSlices(compactCtx, runtime.Store, safeMinTS)
+	if err != nil {
 		c.handleCompactError(ctx, runtime.GroupID, status, compactCtx, err)
 		return errors.Wrapf(err, "compact group %d", runtime.GroupID)
 	}
 	if replicatedLeader {
 		c.cooldownLeaderCompaction(runtime.GroupID, c.leaderCooldown)
+	}
+	if !complete {
+		c.logger.DebugContext(ctx, "fsm compaction paused between scan slices", "group_id", runtime.GroupID)
+		return nil
 	}
 	c.logger.InfoContext(compactCtx, "fsm compacted",
 		"group_id", runtime.GroupID,
@@ -269,6 +274,27 @@ func (c *FSMCompactor) compactAdmittedRuntime(ctx context.Context, runtime FSMCo
 		"last_commit_ts", lastCommitTS,
 	)
 	return nil
+}
+
+type slicedCompactor interface {
+	CompactSlice(ctx context.Context, minTS uint64) (complete bool, err error)
+}
+
+// Pebble releases its maintenance lock after each durable checkpoint. All
+// slices share the same deadline so the worker cannot start a fresh time budget.
+func compactInSlices(ctx context.Context, st store.MVCCStore, minTS uint64) (bool, error) {
+	sliced, ok := st.(slicedCompactor)
+	if !ok {
+		err := st.Compact(ctx, minTS)
+		return err == nil, errors.WithStack(err)
+	}
+	for ctx.Err() == nil {
+		complete, err := sliced.CompactSlice(ctx, minTS)
+		if complete || err != nil {
+			return complete, errors.WithStack(err)
+		}
+	}
+	return false, nil
 }
 
 // New-protocol state must never fall back to the wall-clock-expiring legacy

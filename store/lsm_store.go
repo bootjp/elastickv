@@ -2714,7 +2714,13 @@ func (s *pebbleStore) isVisibleLiveKey(iter *pebble.Iterator, userKey []byte, ve
 	return true, nil
 }
 
+// Bound the work per call even when the iterator is warm or the caller has no deadline.
+const pebbleCompactionScanKeyLimit = 1024
+
+var errCompactionScanLimit = errors.New("compaction scan limit reached")
+
 type pebbleCompactionStats struct {
+	scannedKeys       int
 	updatedKeys       int
 	deletedVersions   int
 	committedProgress bool
@@ -2818,7 +2824,7 @@ func (r *pebbleCompactionRun) examine(rawKey []byte, minTS uint64, batch *pebble
 }
 
 func (s *pebbleStore) scanCompactionDeletes(ctx context.Context, minTS uint64, iter *pebble.Iterator,
-	cursor pebbleCompactionCursor, batch **pebble.Batch, stats *pebbleCompactionStats,
+	cursor pebbleCompactionCursor, batch **pebble.Batch, stats *pebbleCompactionStats, scanLimit int,
 ) error {
 	userKey, _ := decodeKeyView(cursor.anchor)
 	run := pebbleCompactionRun{userKey: bytes.Clone(userKey), anchor: cursor.anchor}
@@ -2828,17 +2834,20 @@ func (s *pebbleStore) scanCompactionDeletes(ctx context.Context, minTS uint64, i
 		iter.SeekGE(cursor.position)
 	}
 
-	progressed := false
 	for ; iter.Valid(); iter.Next() {
 		rawKey := iter.Key()
-		if err := ctx.Err(); err != nil {
+		ctxErr := ctx.Err()
+		if ctxErr != nil || stats.scannedKeys >= scanLimit {
+			if stats.scannedKeys == 0 {
+				return errors.WithStack(ctxErr)
+			}
 			// Persist progress even in a range with no deletions. Sync
 			// the checkpoint and any remaining deletes together.
-			if progressed {
-				checkpointErr := s.flushCompactionCheckpoint(batch, stats, minTS, rawKey, run.anchor, pebble.Sync)
-				return errors.Join(err, checkpointErr)
+			checkpointErr := s.flushCompactionCheckpoint(batch, stats, minTS, rawKey, run.anchor, pebble.Sync)
+			if err := errors.Join(ctxErr, checkpointErr); err != nil {
+				return err
 			}
-			return errors.WithStack(err)
+			return errCompactionScanLimit
 		}
 		if compactionDeleteBatchShouldFlush(*batch) {
 			if err := s.flushCompactionCheckpoint(batch, stats, minTS, rawKey, run.anchor, pebble.NoSync); err != nil {
@@ -2848,7 +2857,7 @@ func (s *pebbleStore) scanCompactionDeletes(ctx context.Context, minTS uint64, i
 		if err := run.examine(rawKey, minTS, *batch, stats); err != nil {
 			return err
 		}
-		progressed = true
+		stats.scannedKeys++
 	}
 	return errors.WithStack(iter.Error())
 }
@@ -2870,7 +2879,7 @@ func commitCompactionDeletes(batch **pebble.Batch, stats *pebbleCompactionStats)
 	return err
 }
 
-func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64) (pebbleCompactionStats, error) {
+func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64, scanLimit int) (pebbleCompactionStats, error) {
 	snap := s.db.NewSnapshot()
 	defer func() { _ = snap.Close() }()
 
@@ -2892,7 +2901,7 @@ func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64) (pebble
 	}()
 
 	stats := pebbleCompactionStats{}
-	if err := s.scanCompactionDeletes(ctx, minTS, iter, cursor, &batch, &stats); err != nil {
+	if err := s.scanCompactionDeletes(ctx, minTS, iter, cursor, &batch, &stats, scanLimit); err != nil {
 		return stats, errors.WithStack(err)
 	}
 	if err := commitCompactionDeletes(&batch, &stats); err != nil {
@@ -2901,9 +2910,9 @@ func (s *pebbleStore) runCompactionGC(ctx context.Context, minTS uint64) (pebble
 	return stats, nil
 }
 
-func (s *pebbleStore) runCompactionPhase(ctx context.Context, targetMinTS uint64, resumingPending bool) (pebbleCompactionStats, error) {
+func (s *pebbleStore) runCompactionPhase(ctx context.Context, targetMinTS uint64, resumingPending bool, scanLimit int) (pebbleCompactionStats, error) {
 	retainPending := resumingPending
-	stats, err := s.runCompactionGC(ctx, targetMinTS)
+	stats, err := s.runCompactionGC(ctx, targetMinTS, scanLimit)
 	retainPending = retainPending || stats.committedProgress
 	if err != nil {
 		s.cleanupPendingCompaction(&retainPending)
@@ -2918,6 +2927,20 @@ func (s *pebbleStore) runCompactionPhase(ctx context.Context, targetMinTS uint64
 }
 
 func (s *pebbleStore) Compact(ctx context.Context, minTS uint64) error {
+	return s.compact(ctx, minTS, math.MaxInt)
+}
+
+// CompactSlice processes at most 1,024 physical keys and reports whether the
+// requested retention boundary is committed. A partial scan saves its position.
+func (s *pebbleStore) CompactSlice(ctx context.Context, minTS uint64) (bool, error) {
+	err := s.compact(ctx, minTS, pebbleCompactionScanKeyLimit)
+	if errors.Is(err, errCompactionScanLimit) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *pebbleStore) compact(ctx context.Context, minTS uint64, scanLimit int) error {
 	ctx = ensureContext(ctx)
 
 	// Acquire locks in canonical order (maintenanceMu → dbMu → mtx) before
@@ -2959,18 +2982,23 @@ func (s *pebbleStore) Compact(ctx context.Context, minTS uint64) error {
 			}
 		}
 
-		stats, err := s.runCompactionPhase(ctx, targetMinTS, resumingPending)
+		stats, err := s.runCompactionPhase(ctx, targetMinTS, resumingPending, scanLimit)
 		if err != nil {
 			return err
 		}
 
 		s.log.InfoContext(ctx, "compact",
 			slog.Uint64("min_ts", targetMinTS),
+			slog.Int("scanned_keys", stats.scannedKeys),
 			slog.Int("updated_keys", stats.updatedKeys),
 			slog.Int("deleted_versions", stats.deletedVersions),
 		)
 		if targetMinTS >= minTS {
 			return nil
+		}
+		scanLimit -= stats.scannedKeys
+		if scanLimit == 0 {
+			return errCompactionScanLimit
 		}
 	}
 }
