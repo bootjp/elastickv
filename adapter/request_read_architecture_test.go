@@ -44,7 +44,9 @@ func requestReadPolicy() map[string]map[string]bool {
 		allowed["requestReadSnapshot"]["request_read_ports.go:request"+name] = true
 	}
 	allowed["requestReadSnapshot"]["request_read_ports.go:requestScanGroupOwnedPageAt"] = true
-	allowed["ScanKeysPageAt"] = map[string]bool{}
+	for _, name := range []string{"ScanKeysPageAt", "ReverseScanKeyRowsAt", "ReverseScanKeyRowsAtWithReadFence"} {
+		allowed[name] = map[string]bool{}
+	}
 	allowed["requestScanPhysicalAt"] = legacyRequestReadScopes
 	allowed["Historical"] = map[string]bool{
 		"request_read.go:requestReadSnapshot":     true,
@@ -93,6 +95,8 @@ func TestCapabilityReadPortGuardRejectsNewRawOrHistoricalEscapes(t *testing.T) {
 	for _, body := range []string{
 		"store.GetAt(ctx,key,oldTimestamp)",
 		"store.ScanAt(ctx,start,end,10,oldTimestamp)",
+		"store.ReverseScanKeyRowsAt(ctx,start,end,10,oldTimestamp)",
+		"store.ReverseScanKeyRowsAtWithReadFence(ctx,start,end,10,oldTimestamp,opts)",
 		"old := requestGetAt; old(ctx, store, key, oldTimestamp)",
 		"request.Historical(ctx,oldTimestamp)",
 		"request.Issued(ctx,oldTimestamp)",

@@ -112,6 +112,33 @@ func TestGRPCLatestReadsFenceButExplicitHistoricalReadsKeepTheirTimestamp(t *tes
 	require.Equal(t, []byte("0"), historical.Value)
 }
 
+func TestGRPCServer_RawScanAt_ReverseKeysOnlyUsesFencedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	base := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, base.Close()) })
+	require.NoError(t, base.PutAt(ctx, []byte("a"), []byte("old"), 2, 0))
+	require.NoError(t, base.PutAt(ctx, []byte("a\x00"), []byte("new"), 42, 0))
+	fenced := &fencedSnapshotTestStore{MVCCStore: base, floor: 42}
+	st := struct {
+		*fencedSnapshotTestStore
+		store.ReverseKeyRowScanner
+	}{fenced, reverseKeyRowsOnlyStore{base}}
+	server := NewGRPCServer(st, newLocalAdapterCoordinator(base))
+	req := &pb.RawScanAtRequest{StartKey: []byte("a"), EndKey: []byte("b"), Limit: 2, Reverse: true, KeysOnly: true}
+
+	latest, err := server.RawScanAt(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, []*pb.RawKVPair{{Key: []byte("a\x00")}, {Key: []byte("a")}}, latest.GetKv())
+
+	fenced.fenceErr = errors.New("quorum unavailable")
+	_, err = server.RawScanAt(ctx, req)
+	require.ErrorIs(t, err, fenced.fenceErr)
+	req.Ts = 2
+	historical, err := server.RawScanAt(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, []*pb.RawKVPair{{Key: []byte("a")}}, historical.GetKv())
+}
+
 func TestCatalogSnapshotWaitsForAppliedBarrierBeforeSampling(t *testing.T) {
 	base := store.NewMVCCStore()
 	t.Cleanup(func() { _ = base.Close() })

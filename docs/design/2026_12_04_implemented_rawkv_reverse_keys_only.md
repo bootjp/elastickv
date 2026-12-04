@@ -6,7 +6,7 @@
 
 ## Design
 
-Reverse key scans have a dedicated entry at the RawKV receiver and a key-only scan capability at the storage layer. The Pebble implementation uses the existing ordered page with both `reverse` and `keysOnly` set. The memory implementation uses the same reverse iterator and MVCC visibility checks as value scans and omits value copies. Store implementations that lack the key-only capability return `Unimplemented` for this request.
+Reverse key scans have a dedicated entry at the RawKV receiver and a key-only scan capability at the storage layer. The receiver passes the request-owned read snapshot to the typed reverse-key read port. The Pebble implementation uses the existing ordered page with both `reverse` and `keysOnly` set. The memory implementation uses the same reverse iterator and MVCC visibility checks as value scans and omits value copies. Store implementations that lack the key-only capability return `Unimplemented` for this request.
 
 The key-only projection is scoped to the reverse scan request. Local, leader-routed, and sharded reads reuse the existing route selection, explicit-group readiness, owner filtering, lock resolution, and limit logic. Internal rows carry the key and route metadata with an empty value. Proxies send both existing protobuf flags through each page request and keep the route fence and route bounds.
 

@@ -497,24 +497,23 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 		return &pb.RawScanAtResponse{Kv: nil}, errors.WithStack(err)
 	}
 
-	readTS := req.GetTs()
-	if readTS != 0 {
-		if _, err := readRequest.Historical(ctx, readTS); err != nil {
-			return nil, errors.WithStack(err)
-		}
+	var snapshot kv.ReadSnapshot
+	switch {
+	case req.GetTs() != 0:
+		snapshot, err = readRequest.Historical(ctx, req.GetTs())
+	case req.GetGroupId() != 0:
+		snapshot, err = readRequest.LatestTargets(ctx, "grpc group read", []kv.ReadFenceTarget{{GroupID: req.GetGroupId()}})
+	default:
+		snapshot, err = readRequest.Latest(ctx, "grpc latest read")
 	}
-	if readTS == 0 {
-		stamp, err := r.beginLatestReadSnapshot(ctx, req.GetGroupId(), nil)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		readTS = stamp
+	if err != nil {
+		return nil, errors.WithStack(err)
 	}
 	// Keep the extra row inside the receiver. A zero limit still returns
 	// an empty page and therefore has no continuation key.
 	fetchLimit := limit + min(limit, 1)
 	if req.GetKeysOnly() {
-		keys, err := r.rawScanKeysAt(ctx, req, fetchLimit, readTS)
+		keys, err := r.rawScanKeysAt(ctx, readRequest, snapshot, req, fetchLimit)
 		if err != nil {
 			r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), nil)
 			return rawScanErrorResponse(err)
@@ -524,7 +523,7 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 		return &pb.RawScanAtResponse{Kv: rawKeyPairs(keys), HasNext: hasNext}, nil
 	}
 
-	res, err := r.rawScanAt(ctx, req, fetchLimit, readTS)
+	res, err := r.rawScanAt(ctx, req, fetchLimit, snapshot.Timestamp())
 	if err != nil {
 		r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), nil)
 		return rawScanErrorResponse(err)
@@ -539,10 +538,11 @@ func trimRawScanPage[T any](rows []T, limit int) ([]T, *bool) {
 	return rows[:min(len(rows), limit)], &hasNext
 }
 
-func (r *GRPCServer) rawScanKeysAt(ctx context.Context, req *pb.RawScanAtRequest, limit int, readTS uint64) ([][]byte, error) {
+func (r *GRPCServer) rawScanKeysAt(ctx context.Context, readRequest *kv.ReadRequest, snapshot kv.ReadSnapshot, req *pb.RawScanAtRequest, limit int) ([][]byte, error) {
 	if req.GetReverse() {
-		return r.rawReverseScanKeysAt(ctx, req, limit, readTS)
+		return r.rawReverseScanKeysAt(ctx, readRequest, snapshot, req, limit)
 	}
+	readTS := snapshot.Timestamp()
 	_, readFenceAware := r.store.(rawReadFenceScanner)
 	if readFenceAware || req.GetRouteBoundsPresent() || req.GetReadRouteVersion() != 0 {
 		return r.rawScanKeysAtWithReadFence(ctx, req, limit, readTS)
@@ -592,7 +592,7 @@ func (r *GRPCServer) rawScanExplicitGroupKeysAt(
 	return keys, nil
 }
 
-func (r *GRPCServer) rawReverseScanKeysAt(ctx context.Context, req *pb.RawScanAtRequest, limit int, readTS uint64) ([][]byte, error) {
+func (r *GRPCServer) rawReverseScanKeysAt(ctx context.Context, readRequest *kv.ReadRequest, snapshot kv.ReadSnapshot, req *pb.RawScanAtRequest, limit int) ([][]byte, error) {
 	_, readFenceAware := r.store.(rawReadFenceScanner)
 	routeStart, routeEnd := rawScanRouteBounds(req)
 	opts := kv.ReverseKeyScanOptions{
@@ -600,7 +600,7 @@ func (r *GRPCServer) rawReverseScanKeysAt(ctx context.Context, req *pb.RawScanAt
 		RouteStart: routeStart, RouteEnd: routeEnd,
 		RequireReadFence: readFenceAware || req.GetRouteBoundsPresent(),
 	}
-	kvs, err := requestReverseScanKeyRowsAt(ctx, r.store, req.StartKey, req.EndKey, limit, readTS, opts)
+	kvs, err := readRequest.ReverseScanKeyRows(ctx, snapshot, req.StartKey, req.EndKey, limit, opts)
 	if errors.Is(err, store.ErrNotSupported) {
 		return nil, errors.WithStack(status.Error(codes.Unimplemented, "reverse keys-only scan is unsupported by the store"))
 	}
