@@ -133,16 +133,36 @@ an UNKNOWN outcome with a compare mismatch or to accept a forged image.
   globbing can select an unrelated term. Certificate backfill reads only
   bounded committed WAL windows, never an entire unrelated suffix.
 * After a received membership cut, only installed voters sending a reply in
-  the current leader term can refresh a lease. The peer route is not voter or
+  the current leader term could refresh a lease, but even that is insufficient
+  across delayed delivery and leadership transfer. Disable the native quorum
+  timestamp and coordinator cached-lease fast paths for linearizable reads in
+  this change; route them through a fresh Raft ReadIndex confirmation instead.
+  No heartbeat Context reinterpretation or receipt-time renewal is permitted.
+  The coordinator must not extend an old fallback lease while a new
+  configuration is being persisted. Keep existing counters only as diagnostics
+  with no authority. This may cost read latency and must meet the unchanged
+  primary/hot performance gate; failure is not license to reenable the unsafe
+  shortcut. A separate reviewed challenge protocol can restore it later.
+  The peer route is not voter or
   protected-session authority. Retain a removed leader's return route through
-  dispatch of only the original commit-only response, then retire it.
+  dispatch of only the original reply after **all** batches of its advertised
+  committed prefix have been durably applied, then retire it. Capture the
+  follower's **actual native committed index immediately after Step** as the
+  reply fence. It is bounded by the local received log: a size-limited MsgApp
+  advertising commit 12 but delivering only through 10 must release its reply
+  after applying 10, so the leader can send 11-12. Neither the request's
+  advertised Commit nor MsgAppResp.Index is the fence. Do not
+  wait inside the first Ready: retain the reply and its one-use route across
+  Advance until later apply pages reach the captured commit. A paginated
+  Ready may not release the reply after its first batch.
   Revocation while dispatch is deferred must still prevent a new protected
   request; no legacy dial can bypass that check. Discarded uncommitted configuration
   entries cannot leave a membership fence. Factory restart must install the
   recovered roster into the transport before outbound delivery.
 * Receive cancellation may unlink only the file it published, under the same
   snapshot publication lock and after proving no descriptor references it.
-  Index equality is not file identity. A later local checkpoint at that index
+  This applies to spool rollback after an unlink failure as well as handler
+  error cleanup. Index equality is not file identity. A later local checkpoint at that index
   must survive cancellation and both cold reopens.
 
 ## Bounded inspection and cleanup
@@ -180,8 +200,9 @@ The same bound applies to sibling reconstruction and displaced-WAL retirement.
 ## Asynchronous response barrier
 
 Tag original outbound messages in each Ready with the committed index whose
-acknowledgement they represent. A standalone heartbeat response or an empty
-Append response advancing commit is retained in bounded owner storage until
+acknowledgement they represent. This covers entry-bearing Append, standalone
+heartbeat and empty Append responses alike. Any response advertising commit
+ahead of applied is retained in bounded owner storage until
 Save, explicit Sync, and FSM apply through that index succeed. Storage worker
 completions continue to drain independently; holding a peer response must not
 block the task that completes its fence. On failed/ambiguous persistence,
@@ -191,6 +212,19 @@ the exact saved type, term, context and destination once, after apply, on the
 appropriate priority lane. A deferred route cannot count toward lease or
 session authority after revocation. Tests block each fence and inspect every
 dispatch lane, readiness channel, and full message equality.
+Coalesce or safely withhold repeated heartbeat replies while apply is held;
+exhausting the outbound-control budget must not kill the node or release an
+unapplied acknowledgement. The protected async ingress must either drain its
+receipt-bearing queues with the same current-session Step check or explicitly
+refuse enqueue; it cannot acknowledge a request that no owner selects.
+Readiness reports `Restoring` for the entire live async snapshot transition,
+including the time spent in FSM Restore and the failure arm.
+Release deferred replies independently per dispatch lane: a full lane cannot
+head-of-line block a writable lane and retain its permits. Backpressure is
+applied before native Step when the bounded queue cannot retain another
+non-droppable response. A safely retryable Raft control response may be
+withheld or dropped without fabricating an acknowledgement; budget exhaustion
+must not terminate a healthy node.
 
 After a replacement has a durable completed cut and no pending, descriptor,
 reader or backup reference to the displaced WAL, reclaim its `.retained`
