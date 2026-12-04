@@ -19,17 +19,21 @@ const (
 	rawKVScanLimitReason  = "SCAN_PAGE_LIMIT_EXCEEDED"
 )
 
-// RawKVScanLimit validates one page at the RawScanAt receive boundary.
-func RawKVScanLimit(requested int64) (int, error) {
-	if requested < 0 {
-		return 0, errors.WithStack(ErrInvalidRequest)
-	}
+// LoadRawKVScanLimit reads the page limit for a new RawKV receiver.
+func LoadRawKVScanLimit() int64 {
 	maxPage, err := strconv.ParseInt(os.Getenv(rawKVScanLimitEnv), 10, 32)
 	if err != nil || maxPage <= 0 {
 		maxPage = DefaultRawKVScanLimit
 	}
 	// Leave room for the receiver to look ahead by one row.
-	maxPage = min(maxPage, int64(math.MaxInt-1))
+	return min(maxPage, int64(math.MaxInt-1))
+}
+
+// RawKVScanLimit validates one page against the receiver's configured limit.
+func RawKVScanLimit(requested, maxPage int64) (int, error) {
+	if requested < 0 {
+		return 0, errors.WithStack(ErrInvalidRequest)
+	}
 	if requested > maxPage {
 		return 0, rawKVScanOversize(maxPage)
 	}

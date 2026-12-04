@@ -17,10 +17,12 @@ func TestRawKVScanLimit(t *testing.T) {
 		{"2147483648", 1024}, {"1", 1}, {"2048", 2048},
 	} {
 		t.Setenv(rawKVScanLimitEnv, test.env)
-		page, err := RawKVScanLimit(int64(test.want))
+		maxPage := LoadRawKVScanLimit()
+		require.EqualValues(t, test.want, maxPage)
+		page, err := RawKVScanLimit(int64(test.want), maxPage)
 		require.NoError(t, err)
 		require.Equal(t, test.want, page)
-		_, err = RawKVScanLimit(int64(test.want) + 1)
+		_, err = RawKVScanLimit(int64(test.want)+1, maxPage)
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
 		advertised, ok := rawKVScanLimitFromError(err)
 		require.True(t, ok)

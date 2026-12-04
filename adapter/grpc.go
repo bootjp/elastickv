@@ -26,6 +26,7 @@ type GRPCServer struct {
 	grpcTranscoder *grpcTranscoder
 	coordinator    kv.Coordinator
 	store          store.MVCCStore
+	rawKVScanLimit int64
 	readTracker    *kv.ActiveTimestampTracker
 	readBlocked    func() bool
 
@@ -114,6 +115,7 @@ func NewGRPCServer(store store.MVCCStore, coordinate kv.Coordinator, opts ...GRP
 		grpcTranscoder: newGrpcGrpcTranscoder(),
 		coordinator:    kv.WithKeyVizLabel(coordinate, keyviz.LabelRawKV),
 		store:          store,
+		rawKVScanLimit: kv.LoadRawKVScanLimit(),
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -492,7 +494,7 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 	if err := r.requireReadReady(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	limit, err := kv.RawKVScanLimit(req.GetLimit())
+	limit, err := kv.RawKVScanLimit(req.GetLimit(), r.rawKVScanLimit)
 	if err != nil {
 		return &pb.RawScanAtResponse{Kv: nil}, errors.WithStack(err)
 	}

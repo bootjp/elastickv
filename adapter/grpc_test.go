@@ -361,6 +361,8 @@ func TestGRPCServer_RawScanAt_UsesReceiverLimitOnly(t *testing.T) {
 		require.NoError(t, st.PutAt(ctx, []byte{key}, []byte("value"), 10, 0))
 	}
 	s := NewGRPCServer(st, newLocalAdapterCoordinator(st))
+	// A running receiver keeps the limit loaded at startup.
+	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "3")
 	for _, keysOnly := range []bool{false, true} {
 		page, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 2, Ts: 10, KeysOnly: keysOnly})
 		require.NoError(t, err)
