@@ -45,7 +45,7 @@ retaining completed polling snapshots or their GC pins.
 
 ## RawKV scan page limit
 
-The RawKV server validates the requested row limit before opening a read snapshot for `RawScanAt`. The default is 1,024 rows per request. Set `ELASTICKV_SCAN_PAGE_LIMIT` before starting the receiving server to override it. The server reads this setting during initialization. An absent, invalid, or nonpositive value uses the default. An oversized request returns `InvalidArgument` with the receiver's limit instead of a partial result.
+The RawKV server validates the requested row limit before opening a read snapshot for `RawScanAt`. The default is 1,024 rows per request. Set `ELASTICKV_SCAN_PAGE_LIMIT` before starting the receiving server to override it. The receiving process reads this setting once at startup and applies it to every RawKV receiver. An absent, invalid, or nonpositive value uses the default. An oversized request returns `InvalidArgument` with the receiver's limit instead of a partial result.
 
 For a positive limit, the receiver checks up to one additional visible row in the same range and read snapshot. It returns at most the requested number of rows and sets `has_next` when the extra row exists. Resume after the last returned key to include that extra row on the next page. A zero limit returns an empty page with `has_next=false`.
 

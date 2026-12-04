@@ -3,6 +3,8 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"os"
+	"os/exec"
 	"strconv"
 	"sync"
 	"testing"
@@ -340,8 +342,23 @@ func TestGRPCServer_RawLatestCommitTS_ExplicitGroupRequiresAwareStore(t *testing
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
+func runWithRawKVScanLimit(t *testing.T, limit string) bool {
+	t.Helper()
+	const childTestEnv = "ELASTICKV_RAW_KV_SCAN_LIMIT_TEST"
+	if os.Getenv(childTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(cmd.Environ(), childTestEnv+"="+t.Name(), "ELASTICKV_SCAN_PAGE_LIMIT="+limit)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	return false
+}
+
 func TestGRPCServer_RawScanAt_RejectsOversizedLimit(t *testing.T) {
-	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "")
+	if !runWithRawKVScanLimit(t, "") {
+		return
+	}
 
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
@@ -353,7 +370,11 @@ func TestGRPCServer_RawScanAt_RejectsOversizedLimit(t *testing.T) {
 }
 
 func TestGRPCServer_RawScanAt_UsesReceiverLimitOnly(t *testing.T) {
-	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "2")
+	if !runWithRawKVScanLimit(t, "2") {
+		return
+	}
+	// The limit is read before a gRPC server is constructed.
+	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "3")
 	ctx := t.Context()
 	st := store.NewMVCCStore()
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -361,8 +382,6 @@ func TestGRPCServer_RawScanAt_UsesReceiverLimitOnly(t *testing.T) {
 		require.NoError(t, st.PutAt(ctx, []byte{key}, []byte("value"), 10, 0))
 	}
 	s := NewGRPCServer(st, newLocalAdapterCoordinator(st))
-	// A running receiver keeps the limit loaded at startup.
-	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "3")
 	for _, keysOnly := range []bool{false, true} {
 		page, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 2, Ts: 10, KeysOnly: keysOnly})
 		require.NoError(t, err)

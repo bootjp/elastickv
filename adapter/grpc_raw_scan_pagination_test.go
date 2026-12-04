@@ -11,7 +11,9 @@ import (
 )
 
 func TestRawScanAtPebblePrefixPagination(t *testing.T) {
-	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "2")
+	if !runWithRawKVScanLimit(t, "2") {
+		return
+	}
 	ctx := t.Context()
 	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)

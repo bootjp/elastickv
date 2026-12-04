@@ -8,7 +8,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestRawKVScanLimit(t *testing.T) {
+func TestParseRawKVScanLimit(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		env  string
 		want int
@@ -16,16 +17,22 @@ func TestRawKVScanLimit(t *testing.T) {
 		{"", 1024}, {"invalid", 1024}, {"0", 1024}, {"-1", 1024},
 		{"2147483648", 1024}, {"1", 1}, {"2048", 2048},
 	} {
-		t.Setenv(rawKVScanLimitEnv, test.env)
-		maxPage := LoadRawKVScanLimit()
-		require.EqualValues(t, test.want, maxPage)
-		page, err := RawKVScanLimit(int64(test.want), maxPage)
-		require.NoError(t, err)
-		require.Equal(t, test.want, page)
-		_, err = RawKVScanLimit(int64(test.want)+1, maxPage)
-		require.Equal(t, codes.InvalidArgument, status.Code(err))
-		advertised, ok := rawKVScanLimitFromError(err)
-		require.True(t, ok)
-		require.EqualValues(t, test.want, advertised)
+		require.EqualValues(t, test.want, parseRawKVScanLimit(test.env))
 	}
+}
+
+func TestRawKVScanLimit(t *testing.T) {
+	t.Parallel()
+	page, err := RawKVScanLimit(rawKVScanPageLimit)
+	require.NoError(t, err)
+	require.EqualValues(t, rawKVScanPageLimit, page)
+
+	_, err = RawKVScanLimit(rawKVScanPageLimit + 1)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	advertised, ok := rawKVScanLimitFromError(err)
+	require.True(t, ok)
+	require.Equal(t, rawKVScanPageLimit, advertised)
+
+	_, err = RawKVScanLimit(-1)
+	require.ErrorIs(t, err, ErrInvalidRequest)
 }
