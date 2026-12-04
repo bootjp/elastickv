@@ -25,6 +25,9 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 	if limit <= 0 {
 		return []*KVPair{}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -47,6 +50,10 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 		defer snapshot.Close()
 		reader = snapshot
 	}
+	return s.scanOrderedPageInSnapshot(ctx, reader, start, end, limit, ts, reverse, keysOnly)
+}
+
+func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebble.Reader, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
 	// An empty start includes the whole lower range. A nil bound also
 	// avoids Pebble's invariant checks indexing a zero-length seek key.
 	if len(start) == 0 {
@@ -99,9 +106,19 @@ func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, p
 	if err := iter.Error(); err != nil {
 		return errors.WithStack(err)
 	}
-	// Keys below the logical end whose physical encodings cross the
-	// exclusive iterator bound must be proper prefixes of end.
-	return s.scanPagePrefixes(ctx, page, start, end, end)
+	return s.scanEndPrefixes(ctx, page, start, end)
+}
+
+func (s *pebbleStore) scanEndPrefixes(ctx context.Context, page *pebbleScanPage, start, end []byte) error {
+	if len(end) == 0 {
+		return nil
+	}
+	// The first physical key beyond the iterator bound can rule out
+	// additional prefixes without seeking separately for each one.
+	if !page.lookup.SeekGE(end) {
+		return errors.WithStack(page.lookup.Error())
+	}
+	return s.scanPagePrefixes(ctx, page, start, end, bytes.Clone(page.lookup.Key()))
 }
 
 func (p *pebbleScanPage) reachedTail(raw []byte) bool {
@@ -153,22 +170,47 @@ func (p *pebbleScanPage) canUseScanVersion(previousKey, key []byte, version uint
 	return bytes.Compare(p.seek, p.previous) > 0
 }
 
+// Only proper prefixes below key and at or above start can be in the page.
+// Their physical encodings can reach physicalBound only when they share
+// its bytes up to the timestamp suffix.
 func (s *pebbleStore) scanPagePrefixes(ctx context.Context, page *pebbleScanPage, start, key, physicalBound []byte) error {
-	for i := range len(key) {
-		prefix := key[:i]
-		if beforeScanStart(prefix, start) {
+	first := scanCommonPrefixLen(start, key)
+	if first < len(start) {
+		first++ // key sorts after start at the first differing byte.
+	}
+	end := min(len(key), scanCommonPrefixLen(key, physicalBound)+1)
+	if first >= end {
+		return nil
+	}
+
+	// Size the exact lookup buffers once for the longest possible prefix.
+	maxEncodedLen := encodedKeyLen(key[:end-1])
+	page.seek = slices.Grow(page.seek[:0], maxEncodedLen)
+	page.upper = slices.Grow(page.upper[:0], maxEncodedLen)
+	const maxTimestampSuffix = "\xff\xff\xff\xff\xff\xff\xff\xff"
+	for i := first; i < end; i++ {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
+		// Compare the virtual inverted timestamp for commit timestamp zero.
+		if bytes.Compare([]byte(maxTimestampSuffix), physicalBound[i:]) < 0 {
 			continue
 		}
-		// Timestamp zero gives the largest possible physical encoding.
-		page.upper = appendEncodedKey(page.upper, prefix, 0)
-		if bytes.Compare(page.upper, physicalBound) < 0 {
-			continue
-		}
-		if err := s.addScanPageRow(ctx, page, nil, prefix); err != nil {
+		if err := s.addScanPageRow(ctx, page, nil, key[:i]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func scanCommonPrefixLen(left, right []byte) int {
+	n := min(len(left), len(right))
+	for i := range n {
+		if left[i] != right[i] {
+			return i
+		}
+	}
+	return n
 }
 
 func (s *pebbleStore) addScanPageRow(ctx context.Context, page *pebbleScanPage, current *pebble.Iterator, key []byte) error {

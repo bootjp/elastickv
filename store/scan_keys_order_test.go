@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +53,57 @@ func TestPebbleScanEmptyLowerBoundIncludesEmptyKey(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, [][]byte{{0}, {}}, keysFromStoreKVs(rows))
 	}
+}
+
+func TestPebbleScanCanceledBeforeWaitingForLock(t *testing.T) {
+	t.Parallel()
+	st, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	disk, ok := st.(*pebbleStore)
+	require.True(t, ok)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	disk.dbMu.Lock()
+	defer disk.dbMu.Unlock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := st.ScanAt(ctx, nil, nil, 1, 10)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("canceled scan is waiting for the storage lock")
+	}
+}
+
+func TestPebbleScanLongEndIncludesPrefix(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	const ts = 10
+	require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("prefix"), ts, 0))
+	require.NoError(t, st.PutAt(ctx, []byte("a\xff"), []byte("outside"), ts, 0))
+	end := bytes.Repeat([]byte{'a'}, 64<<10)
+	want := [][]byte{[]byte("a")}
+
+	forward, err := st.ScanAt(ctx, nil, end, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, want, keysFromStoreKVs(forward))
+
+	keys, err := st.ScanKeysAt(ctx, nil, end, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, want, keys)
+
+	reverse, err := st.ReverseScanAt(ctx, nil, end, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, want, keysFromStoreKVs(reverse))
 }
 
 func TestPebbleScanOrderMatchesMVCCWithBinaryBounds(t *testing.T) {
@@ -107,9 +159,9 @@ func checkPebbleScanAgainstMVCC(t *testing.T, disk, memory MVCCStore, start, end
 }
 
 func BenchmarkPebbleScanKeysAtOrdered(b *testing.B) {
-	benchmarkPebbleScanPage(b, false, func(ctx context.Context, st MVCCStore, start, end []byte, limit int) error {
-		_, err := st.ScanKeysAt(ctx, start, end, limit, 11)
-		return err
+	benchmarkPebbleScanPage(b, false, func(ctx context.Context, st MVCCStore, start, end []byte, limit int) (int, error) {
+		keys, err := st.ScanKeysAt(ctx, start, end, limit, 11)
+		return len(keys), err
 	})
 }
 
@@ -128,9 +180,9 @@ func BenchmarkPebbleScanValuesAtOrdered(b *testing.B) {
 					name = "prefix_pairs"
 				}
 				b.Run(name, func(b *testing.B) {
-					benchmarkPebbleScanPage(b, prefixes, func(ctx context.Context, st MVCCStore, start, end []byte, limit int) error {
-						_, err := tc.scan(st, ctx, start, end, limit, 11)
-						return err
+					benchmarkPebbleScanPage(b, prefixes, func(ctx context.Context, st MVCCStore, start, end []byte, limit int) (int, error) {
+						rows, err := tc.scan(st, ctx, start, end, limit, 11)
+						return len(rows), err
 					})
 				})
 			}
@@ -138,7 +190,7 @@ func BenchmarkPebbleScanValuesAtOrdered(b *testing.B) {
 	}
 }
 
-func benchmarkPebbleScanPage(b *testing.B, prefixes bool, scan func(context.Context, MVCCStore, []byte, []byte, int) error) {
+func benchmarkPebbleScanPage(b *testing.B, prefixes bool, scan func(context.Context, MVCCStore, []byte, []byte, int) (int, error)) {
 	st, err := NewPebbleStore(b.TempDir())
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, st.Close()) })
@@ -157,9 +209,13 @@ func benchmarkPebbleScanPage(b *testing.B, prefixes bool, scan func(context.Cont
 	for _, limit := range []int{64, pageLimit} {
 		b.Run(fmt.Sprintf("limit=%d", limit), func(b *testing.B) {
 			ctx := b.Context()
+			rows, err := scan(ctx, st, start, end, limit)
+			require.NoError(b, err)
+			require.Equal(b, limit, rows)
 			b.ReportAllocs()
 			for b.Loop() {
-				require.NoError(b, scan(ctx, st, start, end, limit))
+				_, err := scan(ctx, st, start, end, limit)
+				require.NoError(b, err)
 			}
 		})
 	}

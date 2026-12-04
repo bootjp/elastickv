@@ -132,7 +132,9 @@ message RawKVPair {
 
 message RawScanAtResponse {
   repeated RawKVPair kv = 1;
-  optional bool has_next = 2; // another visible row exists within the requested range and snapshot
+  // Another visible row follows this page within the requested range and snapshot.
+  // A zero limit returns an empty page with has_next set to false.
+  optional bool has_next = 2;
 }
 
 message PutRequest {

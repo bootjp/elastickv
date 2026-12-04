@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"slices"
 	"testing"
 
@@ -112,4 +113,30 @@ func TestReadRawScanPagesUsesOptionalContinuation(t *testing.T) {
 			require.Equal(t, tc.wantKeys, keys)
 		})
 	}
+}
+
+func TestReadRawScanPagesContinuesWithEmptyEnd(t *testing.T) {
+	t.Parallel()
+	keys := make([]*pb.RawKVPair, DefaultRawKVScanLimit+1)
+	for i := range keys {
+		keys[i] = &pb.RawKVPair{Key: binary.BigEndian.AppendUint32(nil, uint32(i))}
+	}
+	last := keys[len(keys)-1:]
+	client := pagedRawScanClient{fetch: func(req *pb.RawScanAtRequest) (*pb.RawScanAtResponse, error) {
+		if len(req.GetStartKey()) == 0 {
+			require.EqualValues(t, DefaultRawKVScanLimit, req.GetLimit())
+			return &pb.RawScanAtResponse{Kv: keys[:len(keys)-1], HasNext: new(true)}, nil
+		}
+		require.EqualValues(t, 1, req.GetLimit())
+		require.Equal(t, nextScanCursor(keys[len(keys)-2].GetKey()), req.GetStartKey())
+		return &pb.RawScanAtResponse{Kv: last, HasNext: new(false)}, nil
+	}}
+
+	page, err := readRawScanPages(t.Context(), client, &pb.RawScanAtRequest{
+		EndKey: []byte{}, Limit: int64(len(keys)), Ts: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, page.GetKv(), len(keys))
+	require.Equal(t, keys, page.GetKv())
+	require.False(t, page.GetHasNext())
 }

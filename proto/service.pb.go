@@ -809,9 +809,11 @@ func (x *RawKVPair) GetValue() []byte {
 }
 
 type RawScanAtResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Kv            []*RawKVPair           `protobuf:"bytes,1,rep,name=kv,proto3" json:"kv,omitempty"`
-	HasNext       *bool                  `protobuf:"varint,2,opt,name=has_next,json=hasNext,proto3,oneof" json:"has_next,omitempty"` // another visible row exists within the requested range and snapshot
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Kv    []*RawKVPair           `protobuf:"bytes,1,rep,name=kv,proto3" json:"kv,omitempty"`
+	// Another visible row follows this page within the requested range and snapshot.
+	// A zero limit returns an empty page with has_next set to false.
+	HasNext       *bool `protobuf:"varint,2,opt,name=has_next,json=hasNext,proto3,oneof" json:"has_next,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

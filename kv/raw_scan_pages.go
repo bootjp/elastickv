@@ -72,5 +72,5 @@ func advanceRawScanPage(req *pb.RawScanAtRequest, last []byte) bool {
 		return true
 	}
 	req.StartKey = nextScanCursor(last)
-	return req.GetEndKey() == nil || bytes.Compare(req.GetStartKey(), req.GetEndKey()) < 0
+	return len(req.GetEndKey()) == 0 || bytes.Compare(req.GetStartKey(), req.GetEndKey()) < 0
 }

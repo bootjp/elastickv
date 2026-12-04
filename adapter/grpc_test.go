@@ -341,7 +341,7 @@ func TestGRPCServer_RawLatestCommitTS_ExplicitGroupRequiresAwareStore(t *testing
 }
 
 func TestGRPCServer_RawScanAt_RejectsOversizedLimit(t *testing.T) {
-	t.Parallel()
+	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "")
 
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
