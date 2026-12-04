@@ -35,6 +35,15 @@ func requestReverseScanAt(ctx context.Context, backend any, start []byte, end []
 	return wrappedReadResult(request.ReverseScan(requestReadContext(ctx, request), snapshot, start, end, limit))
 }
 
+func requestReverseScanKeyRowsAt(ctx context.Context, backend any, start, end []byte, limit int, ts uint64, opts kv.ReverseKeyScanOptions) ([]*store.KVPair, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer closeRead()
+	return wrappedReadResult(request.ReverseScanKeyRows(requestReadContext(ctx, request), snapshot, start, end, limit, opts))
+}
+
 func requestGetGroupAt(ctx context.Context, backend any, groupID uint64, key []byte, ts uint64) ([]byte, error) {
 	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
 	if err != nil {

@@ -434,6 +434,7 @@ type recordingRawGroupStore struct {
 	floorGroupID uint64
 	floorTS      uint64
 	reverseScan  bool
+	reverseKeys  bool
 }
 
 func (s *recordingRawGroupStore) GroupCommittedTimestampFloor(_ context.Context, groupID uint64) (uint64, error) {
@@ -470,6 +471,14 @@ func (s *recordingRawGroupStore) ReverseScanGroupAt(ctx context.Context, groupID
 	s.scanEnd = append([]byte(nil), end...)
 	s.reverseScan = true
 	return s.ReverseScanAt(ctx, start, end, limit, ts)
+}
+
+func (s *recordingRawGroupStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts kvstore.ReverseKeyScanOptions) ([]*store.KVPair, error) {
+	s.scanGroupID = opts.GroupID
+	s.scanStart = cloneTestBytes(start)
+	s.scanEnd = cloneTestBytes(end)
+	s.reverseKeys = true
+	return reverseKeyRowsOnlyStore{s.MVCCStore}.ReverseScanKeyRowsAt(ctx, start, end, limit, ts)
 }
 
 func (s *recordingRawGroupStore) ScanGroupKeysAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
@@ -579,6 +588,15 @@ func (s *recordingReadFenceGroupStore) ScanAtWithReadFence(
 	return s.ScanGroupAt(ctx, groupID, start, end, limit, ts)
 }
 
+func (s *recordingReadFenceGroupStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts kvstore.ReverseKeyScanOptions) ([]*store.KVPair, error) {
+	s.readFenceScanCalled = true
+	s.readFenceReadRouteVer = opts.ReadRouteVersion
+	s.readFenceScanGroupID = opts.GroupID
+	s.readFenceScanReverse = true
+	s.readFenceRouteBoundsSet = opts.RouteStart != nil || opts.RouteEnd != nil
+	return s.recordingRawGroupStore.ReverseScanKeyRowsAtWithReadFence(ctx, start, end, limit, ts, opts)
+}
+
 func (s *recordingRawReadFenceStore) ReadRouteVersion() uint64 {
 	return s.routeVersion
 }
@@ -623,6 +641,15 @@ func (s *recordingRawReadFenceStore) ScanKeysAtWithReadFence(_ context.Context, 
 	s.keyScanReadRouteVersion = readRouteVersion
 	s.keyScanGroupID = groupID
 	return [][]byte{append([]byte(nil), start...)}, nil
+}
+
+func (s *recordingRawReadFenceStore) ReverseScanKeyRowsAtWithReadFence(_ context.Context, start, _ []byte, _ int, _ uint64, opts kvstore.ReverseKeyScanOptions) ([]*store.KVPair, error) {
+	s.keyScanCalled = true
+	s.keyScanReadRouteVersion = opts.ReadRouteVersion
+	s.keyScanGroupID = opts.GroupID
+	s.scanReadRouteStart = cloneTestBytes(opts.RouteStart)
+	s.scanReadRouteEnd = cloneTestBytes(opts.RouteEnd)
+	return []*store.KVPair{{Key: bytes.Clone(start)}}, nil
 }
 
 func cloneTestBytes(b []byte) []byte {
@@ -1117,7 +1144,8 @@ func TestGRPCServer_RawScanAt_ReadFenceAwareStoreFencesExplicitGroupReverse(t *t
 			require.Len(t, resp.GetKv(), 2)
 			require.Equal(t, []byte("b"), resp.GetKv()[0].GetKey())
 			require.Equal(t, []byte("a"), resp.GetKv()[1].GetKey())
-			require.True(t, st.reverseScan)
+			require.Equal(t, !tc.keysOnly, st.reverseScan)
+			require.Equal(t, tc.keysOnly, st.reverseKeys)
 			require.False(t, st.fallbackScan)
 			require.True(t, st.readFenceScanCalled)
 			require.Equal(t, uint64(55), st.readFenceReadRouteVer)
@@ -1196,13 +1224,15 @@ func TestGRPCServer_RawScanAt_KeysOnlyExplicitGroupMergesStagedVisibility(t *tes
 			},
 		},
 	}))
-	group := &kvstore.ShardGroup{Store: store.NewMVCCStore()}
+	group := &kvstore.ShardGroup{Store: reverseKeyRowsOnlyStore{store.NewMVCCStore()}}
 	shards := kvstore.NewShardStore(engine, map[uint64]*kvstore.ShardGroup{1: group})
 	t.Cleanup(func() { require.NoError(t, shards.Close()) })
 
 	require.NoError(t, group.Store.PutAt(ctx, []byte("b"), []byte("live-b"), 10, 0))
 	require.NoError(t, group.Store.PutAt(ctx, distribution.MigrationStagedDataKey(9, []byte("b")), []byte("staged-b"), 20, 0))
 	require.NoError(t, group.Store.PutAt(ctx, distribution.MigrationStagedDataKey(9, []byte("c")), []byte("staged-c"), 30, 0))
+	require.NoError(t, group.Store.PutAt(ctx, distribution.MigrationStagedDataKey(9, []byte("d")), []byte("staged-d"), 25, 0))
+	require.NoError(t, group.Store.DeleteAt(ctx, []byte("d"), 32))
 
 	s := NewGRPCServer(shards, nil)
 	resp, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{
@@ -1218,6 +1248,10 @@ func TestGRPCServer_RawScanAt_KeysOnlyExplicitGroupMergesStagedVisibility(t *tes
 		{Key: []byte("b")},
 		{Key: []byte("c")},
 	}, resp.GetKv())
+	checkRawScanPages(t, s, &pb.RawScanAtRequest{
+		StartKey: []byte("a"), EndKey: []byte("z"), Limit: 1, Ts: 35,
+		GroupId: 1, Reverse: true, KeysOnly: true,
+	}, [][]string{{"c"}, {"b"}})
 }
 
 func TestGRPCServer_RawScanAt_ReverseKeysOnlyUsesExplicitGroup(t *testing.T) {
@@ -1244,11 +1278,25 @@ func TestGRPCServer_RawScanAt_ReverseKeysOnlyUsesExplicitGroup(t *testing.T) {
 	require.Empty(t, resp.GetKv()[0].GetValue())
 	require.Equal(t, []byte("a"), resp.GetKv()[1].GetKey())
 	require.Empty(t, resp.GetKv()[1].GetValue())
-	require.True(t, st.reverseScan)
+	require.False(t, st.reverseScan)
+	require.True(t, st.reverseKeys)
 	require.False(t, st.fallbackScan)
 	require.Equal(t, uint64(42), st.scanGroupID)
 	require.Equal(t, []byte("a"), st.scanStart)
 	require.Equal(t, []byte("z"), st.scanEnd)
+}
+
+func TestGRPCServer_RawScanAt_ReverseKeysOnlyRejectsValueOnlyBackend(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	st := struct{ store.MVCCStore }{store.NewMVCCStore()}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("value"), 10, 0))
+	server := NewGRPCServer(st, nil)
+
+	_, err := server.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 1, Ts: 10, Reverse: true, KeysOnly: true})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
 }
 
 func TestGRPCServer_Scan_RejectsOversizedLimit(t *testing.T) {
@@ -1437,18 +1485,24 @@ func TestGRPCServer_RawScanAt_GroupedReverseKeysOnlyStampsReadRouteVersion(t *te
 	s := NewGRPCServer(st, nil)
 
 	_, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{
-		StartKey: []byte("a"),
-		EndKey:   []byte("z"),
-		Limit:    10,
-		Ts:       10,
-		GroupId:  42,
-		Reverse:  true,
-		KeysOnly: true,
+		StartKey:           []byte("a"),
+		EndKey:             []byte("z"),
+		Limit:              10,
+		Ts:                 10,
+		GroupId:            42,
+		Reverse:            true,
+		KeysOnly:           true,
+		RouteBoundsPresent: true,
+		RouteStart:         []byte("c"),
+		RouteEnd:           []byte("m"),
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(55), st.scanReadRouteVersion)
-	require.Equal(t, uint64(42), st.scanGroupID)
-	require.True(t, st.scanReverse)
+	require.True(t, st.keyScanCalled)
+	require.Equal(t, uint64(55), st.keyScanReadRouteVersion)
+	require.Equal(t, uint64(42), st.keyScanGroupID)
+	require.Equal(t, []byte("c"), st.scanReadRouteStart)
+	require.Equal(t, []byte("m"), st.scanReadRouteEnd)
+	require.False(t, st.scanReverse)
 }
 
 // A caller-supplied read_route_version must not be lowered by the server for

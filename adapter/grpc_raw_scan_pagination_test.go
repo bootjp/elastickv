@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -29,6 +30,7 @@ func TestRawScanAtPebblePrefixPagination(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, []byte("a\x00\x03"), []byte("future"), ts+1, 0))
 
 	server := NewGRPCServer(kvstore.NewLeaderRoutedStore(st, nil), newLocalAdapterCoordinator(st))
+	keysServer := NewGRPCServer(kvstore.NewLeaderRoutedStore(reverseKeyRowsOnlyStore{st}, nil), newLocalAdapterCoordinator(st))
 	for _, tc := range []struct {
 		name    string
 		end     string
@@ -46,10 +48,28 @@ func TestRawScanAtPebblePrefixPagination(t *testing.T) {
 					StartKey: []byte("a"), EndKey: []byte(tc.end), Limit: 2,
 					Ts: ts, Reverse: tc.reverse, KeysOnly: keysOnly,
 				}
+				if tc.reverse && keysOnly {
+					checkRawScanPages(t, keysServer, req, tc.pages)
+					return
+				}
 				checkRawScanPages(t, server, req, tc.pages)
 			})
 		}
 	}
+}
+
+type reverseKeyRowsOnlyStore struct{ store.MVCCStore }
+
+func (reverseKeyRowsOnlyStore) ReverseScanAt(context.Context, []byte, []byte, int, uint64) ([]*store.KVPair, error) {
+	return nil, fmt.Errorf("value scan called for reverse keys_only request")
+}
+
+func (s reverseKeyRowsOnlyStore) ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	reader, ok := s.MVCCStore.(store.ReverseKeyRowScanner)
+	if !ok {
+		return nil, store.ErrNotSupported
+	}
+	return reader.ReverseScanKeyRowsAt(ctx, start, end, limit, ts)
 }
 
 func checkRawScanPages(t *testing.T, server *GRPCServer, req *pb.RawScanAtRequest, pages [][]string) {
