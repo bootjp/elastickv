@@ -114,7 +114,7 @@ message RawLatestCommitTSResponse {
 message RawScanAtRequest {
   bytes start_key = 1;
   bytes end_key = 2;
-  int64 limit = 3; // validated against host int size; large values may be rejected
+  int64 limit = 3; // maximum rows returned; the receiver checks its configured page limit
   uint64 ts = 4; // optional read timestamp; if zero, server uses current HLC
   bool reverse = 5;
   uint64 group_id = 6; // optional explicit Raft group for non-range-owned keyspaces
@@ -132,6 +132,9 @@ message RawKVPair {
 
 message RawScanAtResponse {
   repeated RawKVPair kv = 1;
+  // Another visible row follows this page within the requested range and snapshot.
+  // A zero limit returns an empty page with has_next set to false.
+  optional bool has_next = 2;
 }
 
 message PutRequest {

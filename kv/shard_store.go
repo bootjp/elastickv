@@ -1256,6 +1256,31 @@ func (s *ShardStore) ScanKeysAtWithReadFence(ctx context.Context, start []byte, 
 	return out, nil
 }
 
+// ScanKeysPageAt advances through physical keys without changing the routes
+// selected by the original range. A cursor inside a Redis namespace does not
+// imply that the remainder of a whole-keyspace scan belongs to one shard.
+func (s *ShardStore) ScanKeysPageAt(ctx context.Context, start, cursor, end []byte, limit int, ts uint64) ([][]byte, error) {
+	if bytes.Equal(start, cursor) {
+		return s.ScanKeysAt(ctx, start, end, limit, ts)
+	}
+	if limit <= 0 {
+		return [][]byte{}, nil
+	}
+	if err := s.awaitReadRouteVersion(ctx, 0); err != nil {
+		return nil, err
+	}
+	routes, clamp, version := s.routesForScanWithVersion(start, end)
+	if redisWideColumnCanonicalizableScan(start) {
+		// Preserve the legacy wide-column reconciliation used by ScanKeysAt.
+		rows, err := s.scanRoutesAtWithReadFence(ctx, routes, cursor, end, limit, ts, clamp, version, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		return mergeAndTrimScanKeys(nil, keysFromKVs(rows), limit), nil
+	}
+	return s.scanKeyRoutesAtWithReadFence(ctx, routes, cursor, end, limit, ts, clamp, version)
+}
+
 func (s *ShardStore) canonicalizeRedisWideColumnScanResults(ctx context.Context, kvs []*store.KVPair, start []byte, ts uint64, readRouteVersion uint64) ([]*store.KVPair, error) {
 	if len(kvs) == 0 || !redisWideColumnCanonicalizableScan(start) {
 		return kvs, nil
@@ -6873,7 +6898,7 @@ func (s *ShardStore) proxyRawScanAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
@@ -6930,7 +6955,7 @@ func (s *ShardStore) proxyRawScanKeysAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),

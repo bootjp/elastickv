@@ -3,15 +3,17 @@ package adapter
 import (
 	"bytes"
 	"context"
-	"maps"
-	"math"
 
+	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"github.com/tidwall/redcon"
 )
 
-const keysCommandArgs = 2
+const (
+	keysCommandArgs       = 2
+	redisKeysScanPageSize = 1024
+)
 
 func (r *RedisServer) keys(conn redcon.Conn, cmd redcon.Command) {
 	if !r.requireRequestContext(conn) {
@@ -155,19 +157,23 @@ func streamMetaScanStart(userPrefix []byte) []byte {
 func (r *RedisServer) localKeysPattern(pattern []byte, requestContexts ...context.Context) ([][]byte, error) {
 	start, end := patternScanBounds(pattern)
 	keyset := map[string][]byte{}
-	readTS, err := r.snapshotReadTS(r.redisContext(requestContexts...))
+	ctx := r.redisContext(requestContexts...)
+	request, ok := kv.ReadRequestFromContext(ctx)
+	if !ok {
+		request = kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
+		defer request.Close()
+		ctx = request.Context()
+	}
+	if !request.MatchesStore(r.store) {
+		return nil, kv.ErrReadSnapshotScope
+	}
+	snapshot, err := request.Latest(ctx, "redis read")
 	if err != nil {
-		return nil, err
+		return nil, errors.WithStack(err)
 	}
 
 	mergeScannedKeys := func(scanStart, scanEnd []byte) error {
-		keys, err := requestScanAt(r.redisContext(requestContexts...), r.store,
-			scanStart, scanEnd, math.MaxInt, readTS)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		maps.Copy(keyset, r.collectUserKeys(keys, pattern))
-		return nil
+		return collectUserKeysInRange(ctx, request, snapshot, scanStart, scanEnd, pattern, keyset)
 	}
 
 	if err := mergeScannedKeys(start, end); err != nil {
@@ -255,16 +261,46 @@ func matchesAsteriskPattern(pattern, key []byte) bool {
 	return true
 }
 
-func (r *RedisServer) collectUserKeys(kvs []*store.KVPair, pattern []byte) map[string][]byte {
-	keyset := map[string][]byte{}
-	for _, kvPair := range kvs {
-		userKey := redisVisibleUserKey(kvPair.Key)
-		if userKey == nil || !matchesAsteriskPattern(pattern, userKey) {
+// Keep the original bounds for shard routing while advancing through physical keys.
+// Only logical keys that can appear in the reply are kept between pages.
+func collectUserKeysInRange(ctx context.Context, request *kv.ReadRequest, snapshot kv.ReadSnapshot, start, end, pattern []byte, keyset map[string][]byte) error {
+	cursor := start
+	for end == nil || bytes.Compare(cursor, end) < 0 {
+		keys, err := request.ScanKeysPage(ctx, snapshot, start, cursor, end, redisKeysScanPageSize)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		collectUserKeys(keyset, keys, pattern)
+		cursor = nextRedisKeysScanCursor(keys[len(keys)-1])
+	}
+	return nil
+}
+
+func nextRedisKeysScanCursor(last []byte) []byte {
+	// Conflict fences never produce Redis keys. Skip the rest of the range
+	// once the scan reaches a fence, regardless of the number of stored fences.
+	for _, prefix := range store.RedisFencePrefixes() {
+		if bytes.HasPrefix(last, []byte(prefix)) {
+			return store.PrefixScanEnd([]byte(prefix))
+		}
+	}
+	return append(bytes.Clone(last), 0)
+}
+
+func collectUserKeys(keyset map[string][]byte, keys [][]byte, pattern []byte) {
+	matchAll := bytes.Equal(pattern, []byte("*"))
+	for _, key := range keys {
+		userKey := redisVisibleUserKey(key)
+		if userKey == nil || (!matchAll && !matchesAsteriskPattern(pattern, userKey)) {
 			continue
 		}
-		keyset[string(userKey)] = userKey
+		if _, exists := keyset[string(userKey)]; !exists {
+			keyset[string(userKey)] = bytes.Clone(userKey)
+		}
 	}
-	return keyset
 }
 
 // zsetWideColumnVisibleUserKey handles the ZSet-specific part of wide-column key mapping.
@@ -322,7 +358,7 @@ func redisVisibleUserKey(key []byte) []byte {
 	if bytes.HasPrefix(key, redisTxnKeyPrefix) || isRedisTTLKey(key) {
 		return nil
 	}
-	if redisTxnWideFenceUserKey(key) != nil {
+	if store.IsRedisFenceKey(key) {
 		return nil
 	}
 	// List item keys are visible; meta, delta, and claim keys are internal-only.

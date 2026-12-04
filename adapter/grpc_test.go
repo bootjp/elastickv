@@ -3,6 +3,8 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"os"
+	"os/exec"
 	"strconv"
 	"sync"
 	"testing"
@@ -340,16 +342,82 @@ func TestGRPCServer_RawLatestCommitTS_ExplicitGroupRequiresAwareStore(t *testing
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
+func runWithRawKVScanLimit(t *testing.T, limit string) bool {
+	t.Helper()
+	const childTestEnv = "ELASTICKV_RAW_KV_SCAN_LIMIT_TEST"
+	if os.Getenv(childTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(cmd.Environ(), childTestEnv+"="+t.Name(), "ELASTICKV_SCAN_PAGE_LIMIT="+limit)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	return false
+}
+
 func TestGRPCServer_RawScanAt_RejectsOversizedLimit(t *testing.T) {
-	t.Parallel()
+	if !runWithRawKVScanLimit(t, "") {
+		return
+	}
 
 	s := NewGRPCServer(store.NewMVCCStore(), nil)
 
 	_, err := s.RawScanAt(context.Background(), &pb.RawScanAtRequest{
-		Limit: maxGRPCScanLimit + 1,
+		Limit: kvstore.DefaultRawKVScanLimit + 1,
 	})
 
-	assert.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestGRPCServer_RawScanAt_UsesReceiverLimitOnly(t *testing.T) {
+	if !runWithRawKVScanLimit(t, "2") {
+		return
+	}
+	// The limit is read before a gRPC server is constructed.
+	t.Setenv("ELASTICKV_SCAN_PAGE_LIMIT", "3")
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	for _, key := range []byte{'a', 'b', 'c'} {
+		require.NoError(t, st.PutAt(ctx, []byte{key}, []byte("value"), 10, 0))
+	}
+	s := NewGRPCServer(st, newLocalAdapterCoordinator(st))
+	for _, keysOnly := range []bool{false, true} {
+		page, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 2, Ts: 10, KeysOnly: keysOnly})
+		require.NoError(t, err)
+		require.Len(t, page.GetKv(), 2)
+		require.Equal(t, []byte("b"), page.GetKv()[1].GetKey())
+		require.NotNil(t, page.HasNext)
+		require.True(t, page.GetHasNext())
+
+		tail, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{StartKey: []byte("b\x00"), Limit: 2, Ts: 10, KeysOnly: keysOnly})
+		require.NoError(t, err)
+		require.Len(t, tail.GetKv(), 1)
+		require.Equal(t, []byte("c"), tail.GetKv()[0].GetKey())
+		require.NotNil(t, tail.HasNext)
+		require.False(t, tail.GetHasNext())
+
+		for _, reverse := range []bool{false, true} {
+			last, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{EndKey: []byte("c"), Limit: 2, Ts: 10, KeysOnly: keysOnly, Reverse: reverse})
+			require.NoError(t, err)
+			require.Len(t, last.GetKv(), 2)
+			require.NotNil(t, last.HasNext)
+			require.False(t, last.GetHasNext())
+		}
+
+		page, err = s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 3, Ts: 10, KeysOnly: keysOnly})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Empty(t, page.GetKv())
+	}
+	empty, err := s.RawScanAt(ctx, &pb.RawScanAtRequest{Limit: 0, Ts: 10})
+	require.NoError(t, err)
+	require.Empty(t, empty.GetKv())
+	require.NotNil(t, empty.HasNext)
+	require.False(t, empty.GetHasNext())
+
+	transactional, err := s.Scan(ctx, &pb.ScanRequest{Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, transactional.GetKv(), 3)
 }
 
 type recordingRawGroupStore struct {

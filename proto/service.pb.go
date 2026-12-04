@@ -636,7 +636,7 @@ type RawScanAtRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	StartKey           []byte                 `protobuf:"bytes,1,opt,name=start_key,json=startKey,proto3" json:"start_key,omitempty"`
 	EndKey             []byte                 `protobuf:"bytes,2,opt,name=end_key,json=endKey,proto3" json:"end_key,omitempty"`
-	Limit              int64                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"` // validated against host int size; large values may be rejected
+	Limit              int64                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"` // maximum rows returned; the receiver checks its configured page limit
 	Ts                 uint64                 `protobuf:"varint,4,opt,name=ts,proto3" json:"ts,omitempty"`       // optional read timestamp; if zero, server uses current HLC
 	Reverse            bool                   `protobuf:"varint,5,opt,name=reverse,proto3" json:"reverse,omitempty"`
 	GroupId            uint64                 `protobuf:"varint,6,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`                                     // optional explicit Raft group for non-range-owned keyspaces
@@ -809,8 +809,11 @@ func (x *RawKVPair) GetValue() []byte {
 }
 
 type RawScanAtResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Kv            []*RawKVPair           `protobuf:"bytes,1,rep,name=kv,proto3" json:"kv,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Kv    []*RawKVPair           `protobuf:"bytes,1,rep,name=kv,proto3" json:"kv,omitempty"`
+	// Another visible row follows this page within the requested range and snapshot.
+	// A zero limit returns an empty page with has_next set to false.
+	HasNext       *bool `protobuf:"varint,2,opt,name=has_next,json=hasNext,proto3,oneof" json:"has_next,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -850,6 +853,13 @@ func (x *RawScanAtResponse) GetKv() []*RawKVPair {
 		return x.Kv
 	}
 	return nil
+}
+
+func (x *RawScanAtResponse) GetHasNext() bool {
+	if x != nil && x.HasNext != nil {
+		return *x.HasNext
+	}
+	return false
 }
 
 type PutRequest struct {
@@ -2715,10 +2725,12 @@ const file_service_proto_rawDesc = "" +
 	"\x14route_bounds_present\x18\v \x01(\bR\x12routeBoundsPresent\"3\n" +
 	"\tRawKVPair\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\"/\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"\\\n" +
 	"\x11RawScanAtResponse\x12\x1a\n" +
 	"\x02kv\x18\x01 \x03(\v2\n" +
-	".RawKVPairR\x02kv\"4\n" +
+	".RawKVPairR\x02kv\x12\x1e\n" +
+	"\bhas_next\x18\x02 \x01(\bH\x00R\ahasNext\x88\x01\x01B\v\n" +
+	"\t_has_next\"4\n" +
 	"\n" +
 	"PutRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
@@ -2989,6 +3001,7 @@ func file_service_proto_init() {
 	if File_service_proto != nil {
 		return
 	}
+	file_service_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

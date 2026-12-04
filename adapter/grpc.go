@@ -492,10 +492,9 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 	if err := r.requireReadReady(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	limit64 := req.GetLimit()
-	limit, err := rawScanLimit(limit64)
+	limit, err := kv.RawKVScanLimit(req.GetLimit())
 	if err != nil {
-		return &pb.RawScanAtResponse{Kv: nil}, err
+		return &pb.RawScanAtResponse{Kv: nil}, errors.WithStack(err)
 	}
 
 	readTS := req.GetTs()
@@ -511,23 +510,33 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 		}
 		readTS = stamp
 	}
+	// Keep the extra row inside the receiver. A zero limit still returns
+	// an empty page and therefore has no continuation key.
+	fetchLimit := limit + min(limit, 1)
 	if req.GetKeysOnly() {
-		keys, err := r.rawScanKeysAt(ctx, req, limit, readTS)
+		keys, err := r.rawScanKeysAt(ctx, req, fetchLimit, readTS)
 		if err != nil {
 			r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), nil)
 			return rawScanErrorResponse(err)
 		}
+		keys, hasNext := trimRawScanPage(keys, limit)
 		r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), keys)
-		return &pb.RawScanAtResponse{Kv: rawKeyPairs(keys)}, nil
+		return &pb.RawScanAtResponse{Kv: rawKeyPairs(keys), HasNext: hasNext}, nil
 	}
 
-	res, err := r.rawScanAt(ctx, req, limit, readTS)
+	res, err := r.rawScanAt(ctx, req, fetchLimit, readTS)
 	if err != nil {
 		r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), nil)
 		return rawScanErrorResponse(err)
 	}
+	res, hasNext := trimRawScanPage(res, limit)
 	r.markGRPCScanRead(req.GetGroupId(), req.GetStartKey(), req.GetEndKey(), storeKeysFromKVPairs(res))
-	return &pb.RawScanAtResponse{Kv: rawKvPairs(res)}, nil
+	return &pb.RawScanAtResponse{Kv: rawKvPairs(res), HasNext: hasNext}, nil
+}
+
+func trimRawScanPage[T any](rows []T, limit int) ([]T, *bool) {
+	hasNext := len(rows) > limit
+	return rows[:min(len(rows), limit)], &hasNext
 }
 
 func (r *GRPCServer) rawScanKeysAt(ctx context.Context, req *pb.RawScanAtRequest, limit int, readTS uint64) ([][]byte, error) {
@@ -706,21 +715,7 @@ func (r *GRPCServer) rawScanAtExplicitGroup(
 	return res, errors.WithStack(err)
 }
 
-func rawScanLimit(limit64 int64) (int, error) {
-	if limit64 < 0 {
-		return 0, errors.WithStack(kv.ErrInvalidRequest)
-	}
-	maxInt64 := int64(^uint(0) >> 1)
-	if limit64 > maxInt64 {
-		return 0, errors.WithStack(internal.ErrIntOverflow)
-	}
-	return grpcScanLimit(int(limit64))
-}
-
-// maxGRPCScanLimit caps the number of results per RawScanAt call.
-// It is set to MaxDeltaScanLimit+1 so that aggregateLenDeltas can request one
-// extra item beyond the documented delta limit to distinguish "exactly
-// MaxDeltaScanLimit results" from "more than MaxDeltaScanLimit results".
+// Keep the transactional scan and point-probe batch limits independent of RawKV.
 const maxGRPCScanLimit = store.MaxDeltaScanLimit + 1
 
 func grpcScanLimit(limit int) (int, error) {
