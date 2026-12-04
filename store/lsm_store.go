@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1544,7 +1545,7 @@ func (s *pebbleStore) collectScanResults(ctx context.Context, iter *pebble.Itera
 
 func (s *pebbleStore) collectScanResultsWithPhysicalLimit(ctx context.Context, iter *pebble.Iterator, start, end []byte, limit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	result := make([]*KVPair, 0, boundedScanResultCapacity(limit))
-	seen := make(map[string]struct{}, boundedScanResultCapacity(limit))
+	var seen forwardScanPrefixes
 	visited := 0
 
 	for iter.SeekGE(encodeKey(start, math.MaxUint64)); iter.Valid() && len(result) < limit; {
@@ -1560,7 +1561,7 @@ func (s *pebbleStore) collectScanResultsWithPhysicalLimit(ctx context.Context, i
 		}
 		visited++
 
-		kv, advance, err := s.collectForwardScanKV(iter, seen, userKey, version, ts)
+		kv, advance, err := s.collectForwardScanKV(iter, &seen, userKey, version, ts)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1579,11 +1580,10 @@ func forwardScanDone(userKey, end []byte, ok bool) bool {
 	return !ok || pastScanEnd(userKey, end)
 }
 
-func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen map[string]struct{}, userKey []byte, version uint64, ts uint64) (*KVPair, bool, error) {
-	if _, ok := seen[string(userKey)]; ok {
+func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen *forwardScanPrefixes, userKey []byte, version uint64, ts uint64) (*KVPair, bool, error) {
+	if seen.visited(iter.Key(), userKey) {
 		return nil, s.skipToNextUserKey(iter, userKey), nil
 	}
-	seen[string(userKey)] = struct{}{}
 	if !s.seekToVisibleVersion(iter, userKey, version, ts) {
 		return nil, true, nil
 	}
@@ -1592,6 +1592,34 @@ func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen map[strin
 		return nil, false, err
 	}
 	return kv, s.skipToNextUserKey(iter, userKey), nil
+}
+
+// forwardScanPrefixes remembers only visited keys that can still reappear in
+// this forward scan. All physical versions of a key share its byte prefix,
+// so no version can appear after the iterator has left that prefix range.
+// Comparing against the encoded iterator key also handles extensions that
+// overlap the bytes of another key's MVCC timestamp.
+type forwardScanPrefixes struct {
+	keys [][]byte // Nested prefixes ordered by length.
+}
+
+func (s *forwardScanPrefixes) visited(physical, key []byte) bool {
+	for len(s.keys) > 0 && !bytes.HasPrefix(physical, s.keys[len(s.keys)-1]) {
+		s.keys[len(s.keys)-1] = nil
+		s.keys = s.keys[:len(s.keys)-1]
+	}
+	// The decoded key and all retained prefixes prefix physical. Among them,
+	// equal lengths identify equal keys. A shorter key can arrive late when
+	// an extension sorts between two versions of that key.
+	pos := len(s.keys)
+	for pos > 0 && len(s.keys[pos-1]) > len(key) {
+		pos--
+	}
+	if pos > 0 && len(s.keys[pos-1]) == len(key) {
+		return true
+	}
+	s.keys = slices.Insert(s.keys, pos, key)
+	return false
 }
 
 type pebbleIteratorProvider interface {
