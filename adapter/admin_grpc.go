@@ -765,6 +765,7 @@ var adminMethodPrefix = "/" + pb.Admin_ServiceDesc.ServiceName + "/"
 func adminTokenProtectedMethod(fullMethod string) bool {
 	return strings.HasPrefix(fullMethod, adminMethodPrefix) ||
 		strings.HasPrefix(fullMethod, "/"+pb.LegacyRedisFenceGC_ServiceDesc.ServiceName+"/") ||
+		strings.HasPrefix(fullMethod, "/"+pb.RedisTxnCleanup_ServiceDesc.ServiceName+"/") ||
 		fullMethod == pb.Internal_ForwardAdminProposal_FullMethodName ||
 		fullMethod == pb.Internal_GetPrepareEvidenceState_FullMethodName ||
 		fullMethod == pb.Internal_ForwardLeaseRead_FullMethodName

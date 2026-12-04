@@ -8,6 +8,7 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -17,8 +18,7 @@ import (
 const raftEncodeRedisFenceGC byte = 0x46
 const maxRedisFenceGCWireBytes = 256 << 10
 
-// Version 9 requires a predecessor-bound protection proof for legacy Redis fence retirement.
-const internalRecordGCProtocolVersion = 9
+const internalRecordGCProtocolVersion = raftengine.LegacyFenceProtectionProtocolVersion
 const ownershipRedisFenceGCProtocolVersion = 7
 
 var ErrRedisFenceGCUnsafe = errors.New("internal record GC requires a stable ownership and backup boundary")
@@ -38,6 +38,9 @@ func (f *kvFSM) RedisFenceGCProtocolVersion() uint32 {
 	}
 	if _, ok := f.store.(legacyRedisFenceStore); !ok {
 		return ownershipRedisFenceGCProtocolVersion
+	}
+	if _, ok := f.store.(redisTxnCleanupStore); ok {
+		return raftengine.RedisTxnCleanupProtocolVersion
 	}
 	return internalRecordGCProtocolVersion
 }

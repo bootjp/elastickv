@@ -63,3 +63,42 @@ message LegacyRedisFenceReceipt {
   uint64 retired = 4;
   uint64 skipped = 5;
 }
+
+// Manually retires matched lock/intent pairs from completed, expired Redis
+// transactions. The reviewed evidence never contains intent payloads.
+service RedisTxnCleanup {
+  rpc Inspect (InspectRedisTxnCleanupRequest) returns (RedisTxnCleanupPlan) {}
+  rpc Apply (RedisTxnCleanupPlan) returns (RedisTxnCleanupResult) {}
+}
+
+message InspectRedisTxnCleanupRequest {
+  uint64 group_id = 1;
+  repeated bytes keys = 2;
+  RedisTxnCleanupScope scope = 3;
+}
+
+message RedisTxnCleanupScope {
+  // Optional, operator-reviewed namespace for legacy bare Redis keys.
+  bytes legacy_prefix = 1;
+  // Reject matches anywhere in the storage key, including encoded user keys.
+  bytes protected_prefix = 2;
+}
+
+message RedisTxnCleanupCandidate {
+  bytes key = 1;
+  bytes evidence_sha256 = 2;
+  uint64 start_ts = 3;
+  bool committed = 4;
+  bool rolled_back = 5;
+}
+
+message RedisTxnCleanupPlan {
+  uint64 group_id = 1;
+  uint64 through = 2;
+  repeated RedisTxnCleanupCandidate candidates = 3;
+  RedisTxnCleanupScope scope = 4;
+}
+
+message RedisTxnCleanupResult {
+  uint32 removed_pairs = 1;
+}

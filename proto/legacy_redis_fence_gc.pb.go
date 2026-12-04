@@ -506,6 +506,308 @@ func (x *LegacyRedisFenceReceipt) GetSkipped() uint64 {
 	return 0
 }
 
+type InspectRedisTxnCleanupRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GroupId       uint64                 `protobuf:"varint,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	Keys          [][]byte               `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
+	Scope         *RedisTxnCleanupScope  `protobuf:"bytes,3,opt,name=scope,proto3" json:"scope,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectRedisTxnCleanupRequest) Reset() {
+	*x = InspectRedisTxnCleanupRequest{}
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectRedisTxnCleanupRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectRedisTxnCleanupRequest) ProtoMessage() {}
+
+func (x *InspectRedisTxnCleanupRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectRedisTxnCleanupRequest.ProtoReflect.Descriptor instead.
+func (*InspectRedisTxnCleanupRequest) Descriptor() ([]byte, []int) {
+	return file_legacy_redis_fence_gc_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *InspectRedisTxnCleanupRequest) GetGroupId() uint64 {
+	if x != nil {
+		return x.GroupId
+	}
+	return 0
+}
+
+func (x *InspectRedisTxnCleanupRequest) GetKeys() [][]byte {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+func (x *InspectRedisTxnCleanupRequest) GetScope() *RedisTxnCleanupScope {
+	if x != nil {
+		return x.Scope
+	}
+	return nil
+}
+
+type RedisTxnCleanupScope struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Optional, operator-reviewed namespace for legacy bare Redis keys.
+	LegacyPrefix []byte `protobuf:"bytes,1,opt,name=legacy_prefix,json=legacyPrefix,proto3" json:"legacy_prefix,omitempty"`
+	// Reject matches anywhere in the storage key, including encoded user keys.
+	ProtectedPrefix []byte `protobuf:"bytes,2,opt,name=protected_prefix,json=protectedPrefix,proto3" json:"protected_prefix,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RedisTxnCleanupScope) Reset() {
+	*x = RedisTxnCleanupScope{}
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RedisTxnCleanupScope) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RedisTxnCleanupScope) ProtoMessage() {}
+
+func (x *RedisTxnCleanupScope) ProtoReflect() protoreflect.Message {
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RedisTxnCleanupScope.ProtoReflect.Descriptor instead.
+func (*RedisTxnCleanupScope) Descriptor() ([]byte, []int) {
+	return file_legacy_redis_fence_gc_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *RedisTxnCleanupScope) GetLegacyPrefix() []byte {
+	if x != nil {
+		return x.LegacyPrefix
+	}
+	return nil
+}
+
+func (x *RedisTxnCleanupScope) GetProtectedPrefix() []byte {
+	if x != nil {
+		return x.ProtectedPrefix
+	}
+	return nil
+}
+
+type RedisTxnCleanupCandidate struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Key            []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	EvidenceSha256 []byte                 `protobuf:"bytes,2,opt,name=evidence_sha256,json=evidenceSha256,proto3" json:"evidence_sha256,omitempty"`
+	StartTs        uint64                 `protobuf:"varint,3,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
+	Committed      bool                   `protobuf:"varint,4,opt,name=committed,proto3" json:"committed,omitempty"`
+	RolledBack     bool                   `protobuf:"varint,5,opt,name=rolled_back,json=rolledBack,proto3" json:"rolled_back,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RedisTxnCleanupCandidate) Reset() {
+	*x = RedisTxnCleanupCandidate{}
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RedisTxnCleanupCandidate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RedisTxnCleanupCandidate) ProtoMessage() {}
+
+func (x *RedisTxnCleanupCandidate) ProtoReflect() protoreflect.Message {
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RedisTxnCleanupCandidate.ProtoReflect.Descriptor instead.
+func (*RedisTxnCleanupCandidate) Descriptor() ([]byte, []int) {
+	return file_legacy_redis_fence_gc_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *RedisTxnCleanupCandidate) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *RedisTxnCleanupCandidate) GetEvidenceSha256() []byte {
+	if x != nil {
+		return x.EvidenceSha256
+	}
+	return nil
+}
+
+func (x *RedisTxnCleanupCandidate) GetStartTs() uint64 {
+	if x != nil {
+		return x.StartTs
+	}
+	return 0
+}
+
+func (x *RedisTxnCleanupCandidate) GetCommitted() bool {
+	if x != nil {
+		return x.Committed
+	}
+	return false
+}
+
+func (x *RedisTxnCleanupCandidate) GetRolledBack() bool {
+	if x != nil {
+		return x.RolledBack
+	}
+	return false
+}
+
+type RedisTxnCleanupPlan struct {
+	state         protoimpl.MessageState      `protogen:"open.v1"`
+	GroupId       uint64                      `protobuf:"varint,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	Through       uint64                      `protobuf:"varint,2,opt,name=through,proto3" json:"through,omitempty"`
+	Candidates    []*RedisTxnCleanupCandidate `protobuf:"bytes,3,rep,name=candidates,proto3" json:"candidates,omitempty"`
+	Scope         *RedisTxnCleanupScope       `protobuf:"bytes,4,opt,name=scope,proto3" json:"scope,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RedisTxnCleanupPlan) Reset() {
+	*x = RedisTxnCleanupPlan{}
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RedisTxnCleanupPlan) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RedisTxnCleanupPlan) ProtoMessage() {}
+
+func (x *RedisTxnCleanupPlan) ProtoReflect() protoreflect.Message {
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RedisTxnCleanupPlan.ProtoReflect.Descriptor instead.
+func (*RedisTxnCleanupPlan) Descriptor() ([]byte, []int) {
+	return file_legacy_redis_fence_gc_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *RedisTxnCleanupPlan) GetGroupId() uint64 {
+	if x != nil {
+		return x.GroupId
+	}
+	return 0
+}
+
+func (x *RedisTxnCleanupPlan) GetThrough() uint64 {
+	if x != nil {
+		return x.Through
+	}
+	return 0
+}
+
+func (x *RedisTxnCleanupPlan) GetCandidates() []*RedisTxnCleanupCandidate {
+	if x != nil {
+		return x.Candidates
+	}
+	return nil
+}
+
+func (x *RedisTxnCleanupPlan) GetScope() *RedisTxnCleanupScope {
+	if x != nil {
+		return x.Scope
+	}
+	return nil
+}
+
+type RedisTxnCleanupResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RemovedPairs  uint32                 `protobuf:"varint,1,opt,name=removed_pairs,json=removedPairs,proto3" json:"removed_pairs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RedisTxnCleanupResult) Reset() {
+	*x = RedisTxnCleanupResult{}
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RedisTxnCleanupResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RedisTxnCleanupResult) ProtoMessage() {}
+
+func (x *RedisTxnCleanupResult) ProtoReflect() protoreflect.Message {
+	mi := &file_legacy_redis_fence_gc_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RedisTxnCleanupResult.ProtoReflect.Descriptor instead.
+func (*RedisTxnCleanupResult) Descriptor() ([]byte, []int) {
+	return file_legacy_redis_fence_gc_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *RedisTxnCleanupResult) GetRemovedPairs() uint32 {
+	if x != nil {
+		return x.RemovedPairs
+	}
+	return 0
+}
+
 var File_legacy_redis_fence_gc_proto protoreflect.FileDescriptor
 
 const file_legacy_redis_fence_gc_proto_rawDesc = "" +
@@ -545,7 +847,30 @@ const file_legacy_redis_fence_gc_proto_rawDesc = "" +
 	"\x04next\x18\x02 \x01(\x04R\x04next\x12%\n" +
 	"\x0erequest_sha256\x18\x03 \x01(\fR\rrequestSha256\x12\x18\n" +
 	"\aretired\x18\x04 \x01(\x04R\aretired\x12\x18\n" +
-	"\askipped\x18\x05 \x01(\x04R\askippedJ\x04\b\x01\x10\x02*\xfb\x01\n" +
+	"\askipped\x18\x05 \x01(\x04R\askippedJ\x04\b\x01\x10\x02\"{\n" +
+	"\x1dInspectRedisTxnCleanupRequest\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x12\n" +
+	"\x04keys\x18\x02 \x03(\fR\x04keys\x12+\n" +
+	"\x05scope\x18\x03 \x01(\v2\x15.RedisTxnCleanupScopeR\x05scope\"f\n" +
+	"\x14RedisTxnCleanupScope\x12#\n" +
+	"\rlegacy_prefix\x18\x01 \x01(\fR\flegacyPrefix\x12)\n" +
+	"\x10protected_prefix\x18\x02 \x01(\fR\x0fprotectedPrefix\"\xaf\x01\n" +
+	"\x18RedisTxnCleanupCandidate\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12'\n" +
+	"\x0fevidence_sha256\x18\x02 \x01(\fR\x0eevidenceSha256\x12\x19\n" +
+	"\bstart_ts\x18\x03 \x01(\x04R\astartTs\x12\x1c\n" +
+	"\tcommitted\x18\x04 \x01(\bR\tcommitted\x12\x1f\n" +
+	"\vrolled_back\x18\x05 \x01(\bR\n" +
+	"rolledBack\"\xb2\x01\n" +
+	"\x13RedisTxnCleanupPlan\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x18\n" +
+	"\athrough\x18\x02 \x01(\x04R\athrough\x129\n" +
+	"\n" +
+	"candidates\x18\x03 \x03(\v2\x19.RedisTxnCleanupCandidateR\n" +
+	"candidates\x12+\n" +
+	"\x05scope\x18\x04 \x01(\v2\x15.RedisTxnCleanupScopeR\x05scope\"<\n" +
+	"\x15RedisTxnCleanupResult\x12#\n" +
+	"\rremoved_pairs\x18\x01 \x01(\rR\fremovedPairs*\xfb\x01\n" +
 	"\x1bLegacyRedisFenceDisposition\x12*\n" +
 	"&LEGACY_REDIS_FENCE_DISPOSITION_UNKNOWN\x10\x00\x12+\n" +
 	"'LEGACY_REDIS_FENCE_DISPOSITION_ELIGIBLE\x10\x01\x12,\n" +
@@ -555,7 +880,10 @@ const file_legacy_redis_fence_gc_proto_rawDesc = "" +
 	"\x12LegacyRedisFenceGC\x12P\n" +
 	"\aInspect\x12 .InspectLegacyRedisFencesRequest\x1a!.InspectLegacyRedisFencesResponse\"\x00\x12C\n" +
 	"\x05Apply\x12\x1e.ApplyLegacyRedisFencesRequest\x1a\x18.LegacyRedisFenceReceipt\"\x00\x12H\n" +
-	"\bProgress\x12 .LegacyRedisFenceProgressRequest\x1a\x18.LegacyRedisFenceReceipt\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
+	"\bProgress\x12 .LegacyRedisFenceProgressRequest\x1a\x18.LegacyRedisFenceReceipt\"\x002\x8d\x01\n" +
+	"\x0fRedisTxnCleanup\x12A\n" +
+	"\aInspect\x12\x1e.InspectRedisTxnCleanupRequest\x1a\x14.RedisTxnCleanupPlan\"\x00\x127\n" +
+	"\x05Apply\x12\x14.RedisTxnCleanupPlan\x1a\x16.RedisTxnCleanupResult\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
 
 var (
 	file_legacy_redis_fence_gc_proto_rawDescOnce sync.Once
@@ -570,7 +898,7 @@ func file_legacy_redis_fence_gc_proto_rawDescGZIP() []byte {
 }
 
 var file_legacy_redis_fence_gc_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_legacy_redis_fence_gc_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_legacy_redis_fence_gc_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_legacy_redis_fence_gc_proto_goTypes = []any{
 	(LegacyRedisFenceDisposition)(0),         // 0: LegacyRedisFenceDisposition
 	(*LegacyRedisFenceVersion)(nil),          // 1: LegacyRedisFenceVersion
@@ -580,23 +908,35 @@ var file_legacy_redis_fence_gc_proto_goTypes = []any{
 	(*ApplyLegacyRedisFencesRequest)(nil),    // 5: ApplyLegacyRedisFencesRequest
 	(*LegacyRedisFenceProgressRequest)(nil),  // 6: LegacyRedisFenceProgressRequest
 	(*LegacyRedisFenceReceipt)(nil),          // 7: LegacyRedisFenceReceipt
+	(*InspectRedisTxnCleanupRequest)(nil),    // 8: InspectRedisTxnCleanupRequest
+	(*RedisTxnCleanupScope)(nil),             // 9: RedisTxnCleanupScope
+	(*RedisTxnCleanupCandidate)(nil),         // 10: RedisTxnCleanupCandidate
+	(*RedisTxnCleanupPlan)(nil),              // 11: RedisTxnCleanupPlan
+	(*RedisTxnCleanupResult)(nil),            // 12: RedisTxnCleanupResult
 }
 var file_legacy_redis_fence_gc_proto_depIdxs = []int32{
-	1, // 0: InspectLegacyRedisFencesRequest.candidates:type_name -> LegacyRedisFenceVersion
-	0, // 1: LegacyRedisFenceObservation.disposition:type_name -> LegacyRedisFenceDisposition
-	3, // 2: InspectLegacyRedisFencesResponse.observations:type_name -> LegacyRedisFenceObservation
-	1, // 3: ApplyLegacyRedisFencesRequest.candidates:type_name -> LegacyRedisFenceVersion
-	2, // 4: LegacyRedisFenceGC.Inspect:input_type -> InspectLegacyRedisFencesRequest
-	5, // 5: LegacyRedisFenceGC.Apply:input_type -> ApplyLegacyRedisFencesRequest
-	6, // 6: LegacyRedisFenceGC.Progress:input_type -> LegacyRedisFenceProgressRequest
-	4, // 7: LegacyRedisFenceGC.Inspect:output_type -> InspectLegacyRedisFencesResponse
-	7, // 8: LegacyRedisFenceGC.Apply:output_type -> LegacyRedisFenceReceipt
-	7, // 9: LegacyRedisFenceGC.Progress:output_type -> LegacyRedisFenceReceipt
-	7, // [7:10] is the sub-list for method output_type
-	4, // [4:7] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	1,  // 0: InspectLegacyRedisFencesRequest.candidates:type_name -> LegacyRedisFenceVersion
+	0,  // 1: LegacyRedisFenceObservation.disposition:type_name -> LegacyRedisFenceDisposition
+	3,  // 2: InspectLegacyRedisFencesResponse.observations:type_name -> LegacyRedisFenceObservation
+	1,  // 3: ApplyLegacyRedisFencesRequest.candidates:type_name -> LegacyRedisFenceVersion
+	9,  // 4: InspectRedisTxnCleanupRequest.scope:type_name -> RedisTxnCleanupScope
+	10, // 5: RedisTxnCleanupPlan.candidates:type_name -> RedisTxnCleanupCandidate
+	9,  // 6: RedisTxnCleanupPlan.scope:type_name -> RedisTxnCleanupScope
+	2,  // 7: LegacyRedisFenceGC.Inspect:input_type -> InspectLegacyRedisFencesRequest
+	5,  // 8: LegacyRedisFenceGC.Apply:input_type -> ApplyLegacyRedisFencesRequest
+	6,  // 9: LegacyRedisFenceGC.Progress:input_type -> LegacyRedisFenceProgressRequest
+	8,  // 10: RedisTxnCleanup.Inspect:input_type -> InspectRedisTxnCleanupRequest
+	11, // 11: RedisTxnCleanup.Apply:input_type -> RedisTxnCleanupPlan
+	4,  // 12: LegacyRedisFenceGC.Inspect:output_type -> InspectLegacyRedisFencesResponse
+	7,  // 13: LegacyRedisFenceGC.Apply:output_type -> LegacyRedisFenceReceipt
+	7,  // 14: LegacyRedisFenceGC.Progress:output_type -> LegacyRedisFenceReceipt
+	11, // 15: RedisTxnCleanup.Inspect:output_type -> RedisTxnCleanupPlan
+	12, // 16: RedisTxnCleanup.Apply:output_type -> RedisTxnCleanupResult
+	12, // [12:17] is the sub-list for method output_type
+	7,  // [7:12] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_legacy_redis_fence_gc_proto_init() }
@@ -610,9 +950,9 @@ func file_legacy_redis_fence_gc_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_legacy_redis_fence_gc_proto_rawDesc), len(file_legacy_redis_fence_gc_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   7,
+			NumMessages:   12,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_legacy_redis_fence_gc_proto_goTypes,
 		DependencyIndexes: file_legacy_redis_fence_gc_proto_depIdxs,

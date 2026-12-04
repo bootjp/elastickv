@@ -1020,6 +1020,8 @@ func TestAdminTokenAuthProtectsInternalAdminMethods(t *testing.T) {
 		pb.LegacyRedisFenceGC_Inspect_FullMethodName,
 		pb.LegacyRedisFenceGC_Apply_FullMethodName,
 		pb.LegacyRedisFenceGC_Progress_FullMethodName,
+		pb.RedisTxnCleanup_Inspect_FullMethodName,
+		pb.RedisTxnCleanup_Apply_FullMethodName,
 	}
 	for _, method := range methods {
 		t.Run(method, func(t *testing.T) {
