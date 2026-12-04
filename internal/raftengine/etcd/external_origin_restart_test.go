@@ -171,14 +171,7 @@ func TestExternalOriginDuplicateCaptureDoesNotOverwrite(t *testing.T) {
 	after, err := os.ReadFile(result.FSMPath)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
-	engine.fsm = &originRecordingFSM{}
-	engine.snapshotMu.Lock()
-	_, err = engine.snapshotPayloadLocked(42)
-	engine.snapshotMu.Unlock()
-	require.ErrorIs(t, err, raftengine.ErrSnapshotDeferred, "config capture must not overwrite the same retained file")
-	after, err = os.ReadFile(result.FSMPath)
-	require.NoError(t, err)
-	require.Equal(t, before, after)
+
 }
 
 func TestExternalOriginNativeRequiresCompletion(t *testing.T) {

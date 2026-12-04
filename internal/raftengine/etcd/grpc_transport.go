@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/cockroachdb/errors"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -154,8 +156,9 @@ type GRPCTransport struct {
 	// bridgeSem limits concurrent bridge-mode snapshot materializations so
 	// that aggregate in-memory allocation stays bounded even when multiple
 	// dispatch workers run simultaneously.
-	bridgeSem       chan struct{}
-	snapshotSendSem chan struct{}
+	bridgeSem          chan struct{}
+	snapshotSendSem    chan struct{}
+	snapshotReceiveSem chan struct{}
 
 	sendStreamOpenCount      atomic.Uint64
 	sendStreamReconnectCount atomic.Uint64
@@ -201,6 +204,7 @@ func NewGRPCTransport(peers []Peer) *GRPCTransport {
 		snapshotChunkSize:   defaultSnapshotChunkSize,
 		bridgeSem:           make(chan struct{}, defaultBridgeMaterializeLimit),
 		snapshotSendSem:     make(chan struct{}, 1),
+		snapshotReceiveSem:  make(chan struct{}, 1),
 	}
 }
 
@@ -535,7 +539,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	// receiver-side total when a follower fails to restore. A mismatch points
 	// at transport truncation; a match points at a format/parsing issue.
 	counter := &countingReadCloser{inner: rc}
-	if err := sendSnapshotReaderChunks(stream, header, counter, t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}
@@ -958,10 +962,22 @@ func (t *GRPCTransport) DispatchSnapshotSpool(ctx context.Context, msg raftpb.Me
 	}
 	ctx, cancel := transportContext(ctx, defaultSnapshotDispatchTimeout)
 	defer cancel()
+	if !t.tryAcquireSnapshotSend() {
+		return errors.WithStack(errors.Mark(status.Error(codes.ResourceExhausted, errSnapshotDispatchBusy.Error()), errSnapshotDispatchBusy))
+	}
+	defer t.releaseSnapshotSend()
 	return t.sendSnapshotSpool(ctx, msg, spool)
 }
 
 func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) error {
+	if t.snapshotReceiveSem != nil {
+		select {
+		case t.snapshotReceiveSem <- struct{}{}:
+			defer func() { <-t.snapshotReceiveSem }()
+		default:
+			return errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
+		}
+	}
 	msg, err := t.receiveSnapshotStream(stream)
 	if err != nil {
 		return err
@@ -1072,7 +1088,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return errors.WithStack(err)
 	}
 
-	if err := sendSnapshotChunks(stream, header, payload, t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, bytes.NewReader(payload)), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}
@@ -1101,7 +1117,7 @@ func (t *GRPCTransport) sendSnapshotSpool(ctx context.Context, msg raftpb.Messag
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if err := sendSnapshotReaderChunks(stream, header, reader, t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, reader), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}
@@ -1183,6 +1199,10 @@ func grpcStatusCode(err error) codes.Code {
 	return status.Code(err)
 }
 
+func limitSnapshotReader(ctx context.Context, reader io.Reader) io.Reader {
+	return snapshotRateReader{src: reader, ctx: ctx, limit: rate.NewLimiter(snapshotBytesPerSecond, snapshotIOBurst)}
+}
+
 func (t *GRPCTransport) chunkSize() int {
 	if t.snapshotChunkSize > 0 {
 		return t.snapshotChunkSize
@@ -1214,29 +1234,6 @@ func snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
 		return nil, errors.WithStack(err)
 	}
 	return header, nil
-}
-
-func sendSnapshotChunks(stream pb.EtcdRaft_SendSnapshotClient, header []byte, payload []byte, chunkSize int) error {
-	if err := sendSnapshotChunk(stream, &pb.EtcdRaftSnapshotChunk{Metadata: header}); err != nil {
-		return err
-	}
-	if len(payload) == 0 {
-		return sendSnapshotChunk(stream, &pb.EtcdRaftSnapshotChunk{Final: true})
-	}
-	for offset := 0; offset < len(payload); offset += chunkSize {
-		end := offset + chunkSize
-		if end > len(payload) {
-			end = len(payload)
-		}
-		chunk := &pb.EtcdRaftSnapshotChunk{
-			Chunk: payload[offset:end],
-			Final: end == len(payload),
-		}
-		if err := sendSnapshotChunk(stream, chunk); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // sendSnapshotChunk returns io.EOF unchanged when the receiver has already

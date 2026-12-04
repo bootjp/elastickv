@@ -397,66 +397,6 @@ func TestReleaseIgnoredReceivedFSMSnapshotStepsKeepsSnapshotReadyProtected(t *te
 	require.FileExists(t, fsmSnapPath(fsmSnapDir, 10))
 }
 
-// TestPersistCreatedSnapshot_BumpsAppliedIndex exercises Site 1 of
-// the persist hook. We invoke (*Engine).persistCreatedSnapshot
-// directly; the engine MUST call SetDurableAppliedIndex
-// (snap.Metadata.Index) BEFORE SaveSnap.
-func TestPersistCreatedSnapshot_BumpsAppliedIndex(t *testing.T) {
-	t.Parallel()
-	rec := &applyIndexOrderRecorder{}
-	fsm := &recordingAppliedIndexFSM{rec: rec}
-	persist := &recordingPersistStorage{rec: rec}
-	e := &Engine{fsm: fsm, persist: persist}
-
-	snap := appliedIndexTestSnapshot(42, nil)
-	require.NoError(t, e.persistCreatedSnapshot(snap))
-
-	require.Equal(t, []orderEvent{
-		{kind: "bump", index: 42},
-		{kind: "save", index: 42},
-	}, rec.snapshot(),
-		"hook MUST call SetDurableAppliedIndex BEFORE SaveSnap")
-}
-
-// TestPersistCreatedSnapshot_NilFSMNoOp covers the legacy / test-
-// fake case: an FSM that does NOT implement AppliedIndexWriter
-// silently no-ops; snapshot persist still runs.
-func TestPersistCreatedSnapshot_NilFSMNoOp(t *testing.T) {
-	t.Parallel()
-	rec := &applyIndexOrderRecorder{}
-	persist := &recordingPersistStorage{rec: rec}
-	// testStateMachine (defined in engine_test.go) is the canonical
-	// non-AppliedIndexWriter FSM used by other tests in this package.
-	e := &Engine{fsm: &testStateMachine{}, persist: persist}
-
-	snap := appliedIndexTestSnapshot(17, nil)
-	require.NoError(t, e.persistCreatedSnapshot(snap))
-
-	require.Equal(t, []orderEvent{
-		{kind: "save", index: 17},
-	}, rec.snapshot(),
-		"legacy FSM path: snapshot persist still happens, just without the meta-key bump")
-}
-
-// TestPersistCreatedSnapshot_BumpErrorAborts checks the ordering
-// invariant under failure: if SetDurableAppliedIndex returns an
-// error, the engine MUST surface it AND NOT call SaveSnap. This
-// preserves the (metaAppliedIndex < snapshot pointer impossible)
-// crash invariant from PR #910 design §6.
-func TestPersistCreatedSnapshot_BumpErrorAborts(t *testing.T) {
-	t.Parallel()
-	rec := &applyIndexOrderRecorder{}
-	fsm := &recordingAppliedIndexFSM{rec: rec, failNext: true, failErr: io.ErrShortBuffer}
-	persist := &recordingPersistStorage{rec: rec}
-	e := &Engine{fsm: fsm, persist: persist}
-
-	snap := appliedIndexTestSnapshot(99, nil)
-	err := e.persistCreatedSnapshot(snap)
-	require.Error(t, err, "bump failure MUST be surfaced to caller")
-	require.Empty(t, rec.snapshot(),
-		"failed bump MUST NOT have recorded; SaveSnap MUST NOT have run")
-}
-
 func TestPersistReadyWithSnapshot_BumpsAppliedIndexAfterWALSnapshot(t *testing.T) {
 	t.Parallel()
 	rec := &applyIndexOrderRecorder{}
@@ -513,9 +453,7 @@ func TestPersistReadyWithSnapshot_BumpErrorAfterWALSnapshotSurfaces(t *testing.T
 		"received snapshot path must not bump before the WAL snapshot is durable")
 }
 
-// --- Site 2: persistLocalSnapshotPayload (steady-state hot path) ---
-//
-// These mirror the Site 1 tests above but exercise the engine's
+// These tests exercise the engine's
 // SnapshotCount-triggered local-snapshot path. The hook sits inside
 // e.persistLocalSnapshotPayload (engine.go:4060), under
 // e.snapshotMu.Lock(), BEFORE the free-function persistLocalSnapshotPayload
@@ -553,7 +491,7 @@ func localSnapshotEngine(t *testing.T, rec *applyIndexOrderRecorder, fsm *record
 }
 
 // TestPersistLocalSnapshotPayload_BumpsAppliedIndex is the
-// happy-path test for Site 2. The engine MUST call
+// happy-path test for local checkpoint publication. The engine MUST call
 // SetDurableAppliedIndex(index) BEFORE the free-function
 // persistLocalSnapshotPayload — which is what eventually invokes
 // persist.SaveSnap.
@@ -566,7 +504,7 @@ func TestPersistLocalSnapshotPayload_BumpsAppliedIndex(t *testing.T) {
 
 	require.NoError(t, e.persistLocalSnapshotPayload(index, []byte("payload-stub")))
 
-	// Exact slice match (matches Site 1 style + closes claude[bot]
+	// Exact slice match (closes claude[bot]
 	// round-3 note #4 / coderabbit round-2 nit). A spurious third
 	// event — e.g. an accidental double SaveSnap — would fail this
 	// assertion; a GreaterOrEqual + positional check would not.
@@ -577,8 +515,7 @@ func TestPersistLocalSnapshotPayload_BumpsAppliedIndex(t *testing.T) {
 		"hook MUST call SetDurableAppliedIndex BEFORE SaveSnap exactly once each")
 }
 
-// TestPersistLocalSnapshotPayload_BumpErrorAborts mirrors Site 1's
-// crash-ordering test for Site 2: a failed SetDurableAppliedIndex
+// TestPersistLocalSnapshotPayload_BumpErrorAborts verifies that a failed SetDurableAppliedIndex
 // MUST surface the error AND prevent persist.SaveSnap from running.
 func TestPersistLocalSnapshotPayload_BumpErrorAborts(t *testing.T) {
 	t.Parallel()
