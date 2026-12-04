@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,6 +105,85 @@ func TestPebbleScanLongEndIncludesPrefix(t *testing.T) {
 	reverse, err := st.ReverseScanAt(ctx, nil, end, 1, ts)
 	require.NoError(t, err)
 	require.Equal(t, want, keysFromStoreKVs(reverse))
+
+	longPrefix := end[:len(end)-1]
+	require.NoError(t, st.PutAt(ctx, longPrefix, []byte("long prefix"), ts, 0))
+	reverse, err = st.ReverseScanAt(ctx, nil, end, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, []*KVPair{{Key: longPrefix, Value: []byte("long prefix")}}, reverse)
+	keys, err = st.ScanKeysAt(ctx, []byte("a\x00"), end, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{longPrefix}, keys)
+}
+
+func TestPebbleScanLongExclusiveEndBoundsPrefixProbes(t *testing.T) {
+	t.Parallel()
+	st, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	const ts = 10
+	end := bytes.Repeat([]byte{'a'}, 64<<10)
+	require.NoError(t, st.PutAt(t.Context(), end, []byte("excluded"), ts, 0))
+	require.NoError(t, st.PutAt(t.Context(), []byte("z"), []byte("also excluded"), ts, 0))
+
+	disk, ok := st.(*pebbleStore)
+	require.True(t, ok)
+	snapshot := disk.db.NewSnapshot()
+	t.Cleanup(func() { require.NoError(t, snapshot.Close()) })
+	for _, reverse := range []bool{false, true} {
+		iter, err := snapshot.NewIter(&pebble.IterOptions{UpperBound: end})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, iter.Close()) })
+		lookup, err := snapshot.NewIter(nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, lookup.Close()) })
+
+		page := pebbleScanPage{lookup: lookup, limit: 1, ts: ts, reverse: reverse}
+		require.NoError(t, disk.fillScanPage(t.Context(), iter, &page, nil, end))
+		require.Empty(t, page.rows)
+		require.Less(t, lookup.Stats().ForwardSeekCount[pebble.InterfaceCall], 32,
+			"absent prefixes should share an empty physical range")
+	}
+}
+
+func TestPebbleHistoricalScanFiltersFutureVersions(t *testing.T) {
+	t.Parallel()
+	st, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	const ts = 10
+	for i := range 4096 {
+		require.NoError(t, st.PutAt(t.Context(), []byte("a"), nil, uint64(ts+1+i), 0))
+	}
+	// This logical key starts with an encoded future version of a, so
+	// skipping the physical interval up to a@ts would also skip this row.
+	extension := encodeKey([]byte("a"), 2048)
+	require.NoError(t, st.PutAt(t.Context(), extension, []byte("extension"), ts, 0))
+	require.NoError(t, st.PutAt(t.Context(), []byte("b"), []byte("next page"), ts, 0))
+
+	work := &scanWorkContext{Context: t.Context()}
+	rows, err := st.ScanAt(work, nil, nil, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, []*KVPair{{Key: extension, Value: []byte("extension")}}, rows)
+	require.Less(t, work.checks, 32, "future rows should not enter the page loop")
+	work.checks = 0
+	keys, err := st.ScanKeysAt(work, nil, nil, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{extension}, keys)
+	require.Less(t, work.checks, 32, "future rows should not enter the keys-only page loop")
+	keys, err = st.ScanKeysAt(t.Context(), append(bytes.Clone(extension), 0), nil, 1, ts)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("b")}, keys)
+}
+
+type scanWorkContext struct {
+	context.Context
+	checks int
+}
+
+func (c *scanWorkContext) Err() error {
+	c.checks++
+	return c.Context.Err()
 }
 
 func TestPebbleScanOrderMatchesMVCCWithBinaryBounds(t *testing.T) {
@@ -185,6 +265,46 @@ func BenchmarkPebbleScanValuesAtOrdered(b *testing.B) {
 						return len(rows), err
 					})
 				})
+			}
+		})
+	}
+}
+
+func BenchmarkPebbleScanReviewCases(b *testing.B) {
+	const ts = 10
+	for _, tc := range []struct {
+		name  string
+		end   []byte
+		setup func(*testing.B, MVCCStore)
+		count int
+	}{
+		{
+			name: "long_exclusive_end", end: bytes.Repeat([]byte{'a'}, 64<<10),
+			setup: func(b *testing.B, st MVCCStore) {
+				require.NoError(b, st.PutAt(b.Context(), bytes.Repeat([]byte{'a'}, 64<<10), nil, ts, 0))
+				require.NoError(b, st.PutAt(b.Context(), []byte("z"), nil, ts, 0))
+			},
+		},
+		{
+			name: "future_versions", count: 1,
+			setup: func(b *testing.B, st MVCCStore) {
+				for i := range 4096 {
+					require.NoError(b, st.PutAt(b.Context(), []byte("a"), nil, uint64(ts+1+i), 0))
+				}
+				require.NoError(b, st.PutAt(b.Context(), []byte("b"), nil, ts, 0))
+			},
+		},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			st, err := NewPebbleStore(b.TempDir())
+			require.NoError(b, err)
+			b.Cleanup(func() { require.NoError(b, st.Close()) })
+			tc.setup(b, st)
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := st.ScanAt(b.Context(), nil, tc.end, 1, ts)
+				require.NoError(b, err)
+				require.Len(b, rows, tc.count)
 			}
 		})
 	}
