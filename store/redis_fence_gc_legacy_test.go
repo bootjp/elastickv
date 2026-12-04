@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,4 +37,105 @@ func TestLegacyRedisFenceCaptureAndExactVersions(t *testing.T) {
 		require.Zero(t, version)
 	}
 	require.NoError(t, capture.Close())
+}
+
+// legacyFenceInspectionContext lets the write land after the fence iterator
+// has opened and before the protection iterators are created.
+type legacyFenceInspectionContext struct {
+	context.Context
+	once       sync.Once
+	beforeRead func()
+}
+
+func (c *legacyFenceInspectionContext) Err() error {
+	c.once.Do(c.beforeRead)
+	return c.Context.Err()
+}
+
+func TestInspectLegacyRedisFenceUsesOneReadView(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := newLegacyFenceProofStore(t)
+
+	userKey := []byte("collection")
+	fence := append([]byte("!redis|txn-wide-set|"), userKey...)
+	member := SetMemberKey(userKey, []byte("member"))
+	require.NoError(t, s.ApplyMutations(ctx, []*KVPairMutation{
+		{Op: OpTypePut, Key: fence},
+		{Op: OpTypePut, Key: member, Value: []byte("member")},
+	}, nil, 0, 10))
+
+	inspectCtx := &legacyFenceInspectionContext{Context: ctx, beforeRead: func() {
+		require.NoError(t, s.ApplyMutations(ctx, []*KVPairMutation{
+			{Op: OpTypeDelete, Key: member},
+			{Op: OpTypePut, Key: fence},
+		}, nil, 10, 11))
+	}}
+	candidate := RedisFenceRetirement{Key: fence, CommitTS: 10}
+	observation, err := s.InspectLegacyRedisFence(inspectCtx, candidate, 11, 11)
+	require.NoError(t, err)
+	require.Equal(t, LegacyRedisFenceObservation{Verdict: LegacyRedisFenceProtected, CommitTS: 10}, observation)
+
+	observation, err = s.InspectLegacyRedisFence(ctx, candidate, 11, 11)
+	require.NoError(t, err)
+	require.Equal(t, LegacyRedisFenceObservation{Verdict: LegacyRedisFenceUpdated, CommitTS: 11}, observation)
+}
+
+func TestLegacyRedisFenceApplyProofIgnoresReplicaHistory(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const captureTS = legacyRedisFenceMaxProtectionRows + 1
+	const captureIndex = 20
+	userKey := []byte("removed-set")
+	fence := append([]byte("!redis|txn-wide-set|"), userKey...)
+	member := SetMemberKey(userKey, []byte("member"))
+	candidate := RedisFenceRetirement{Key: fence, CommitTS: captureTS}
+	batch := LegacyRedisFenceBatch{
+		PlanID: [32]byte{1}, Digest: [32]byte{2}, End: 2,
+		CaptureAppliedIndex: captureIndex, CaptureThrough: captureTS, RetainedThrough: captureTS,
+		Candidates: []RedisFenceRetirement{candidate, candidate},
+	}
+
+	leader := newLegacyFenceProofStore(t)
+	follower := newLegacyFenceProofStore(t)
+	for i := range legacyRedisFenceMaxProtectionRows {
+		require.NoError(t, follower.PutAt(ctx, member, []byte("old value"), uint64(i+1), 0))
+	}
+	for _, s := range []*pebbleStore{leader, follower} {
+		require.NoError(t, s.ApplyMutationsRaftAt(ctx, []*KVPairMutation{
+			{Op: OpTypeDelete, Key: member},
+			{Op: OpTypePut, Key: fence},
+		}, nil, captureTS-1, captureTS, captureIndex))
+	}
+
+	obs, err := follower.InspectLegacyRedisFence(ctx, batch.Candidates[0], captureTS, captureTS)
+	require.NoError(t, err)
+	require.Equal(t, LegacyRedisFenceUnknown, obs.Verdict)
+	followerMask, err := follower.LegacyRedisFenceEligibilityAt(ctx, captureIndex, batch)
+	require.NoError(t, err)
+	require.Zero(t, followerMask)
+
+	mask, err := leader.LegacyRedisFenceEligibilityAt(ctx, captureIndex, batch)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, mask)
+	batch.ProtectionIndex, batch.EligibleMask = captureIndex, mask
+
+	for _, s := range []*pebbleStore{leader, follower} {
+		var receipt LegacyRedisFenceReceipt
+		require.NoError(t, s.ApplyRaftEntry(ctx, captureIndex+1, func(tx context.Context) error {
+			receipt, err = s.StageLegacyRedisFenceGC(tx, batch)
+			return err
+		}))
+		require.Equal(t, LegacyRedisFenceReceipt{Next: 2, Digest: batch.Digest, Retired: 1, Skipped: 1}, receipt)
+	}
+}
+
+func newLegacyFenceProofStore(t *testing.T) *pebbleStore {
+	t.Helper()
+	opened, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, opened.Close()) })
+	s, ok := opened.(*pebbleStore)
+	require.True(t, ok)
+	return s
 }

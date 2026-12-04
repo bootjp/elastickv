@@ -13,6 +13,9 @@ import (
 
 const MaxLegacyRedisFenceBatch = 16
 const MaxLegacyRedisFenceKeyBytes = 4096
+const legacyRedisFenceMaxProtectionRows = 4096
+
+var errLegacyRedisFenceProtectionLimit = errors.New("legacy Redis fence protection scan limit reached")
 
 type LegacyRedisFenceVerdict int32
 
@@ -40,6 +43,8 @@ type LegacyRedisFenceBatch struct {
 	BackupWriteFloor    uint64
 	CaptureThrough      uint64
 	RetainedThrough     uint64
+	ProtectionIndex     uint64
+	EligibleMask        uint16
 	Candidates          []RedisFenceRetirement
 }
 
@@ -53,6 +58,12 @@ type LegacyRedisFenceReceipt struct {
 func (b LegacyRedisFenceBatch) ValidCursor() bool {
 	return b.PlanID != [32]byte{} && b.Digest != [32]byte{} && b.End > b.Start && b.End-b.Start <= MaxLegacyRedisFenceBatch &&
 		uint64(len(b.Candidates)) == b.End-b.Start
+}
+
+// ProtectionMatchesApplyIndex ties the observations to the same replicated
+// logical state immediately before this entry.
+func (b LegacyRedisFenceBatch) ProtectionMatchesApplyIndex(index uint64) bool {
+	return index > 1 && b.ProtectionIndex == index-1
 }
 
 func legacyRedisFenceReceiptKey(plan [32]byte) []byte {
@@ -82,15 +93,49 @@ func (s *pebbleStore) InspectLegacyRedisFence(ctx context.Context, candidate Red
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	reader := s.raftEntryReader(ctx)
-	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(candidate.Key, math.MaxUint64), UpperBound: keyUpperBound(candidate.Key),
-	})
-	if err != nil {
-		return obs, errors.WithStack(err)
+	var reader pebble.Reader
+	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
+		reader = scope.batch
+	} else {
+		// The fence version and all protection checks must see one view.
+		snapshot := s.db.NewSnapshot()
+		defer func() { err = errors.Join(err, snapshot.Close()) }()
+		reader = snapshot
 	}
-	defer func() { err = errors.Join(err, iter.Close()) }()
-	return s.inspectLegacyRedisFence(ctx, reader, iter, candidate, captureThrough, retainedThrough)
+	return s.inspectLegacyRedisFence(ctx, reader, candidate, captureThrough, retainedThrough)
+}
+
+// LegacyRedisFenceEligibilityAt observes candidate protection outside Raft
+// apply. The caller fences the snapshot with the engine's applied index.
+func (s *pebbleStore) LegacyRedisFenceEligibilityAt(ctx context.Context, index uint64,
+	b LegacyRedisFenceBatch,
+) (mask uint16, err error) {
+	if index == 0 || !b.ValidCursor() {
+		return 0, errors.WithStack(ErrInvalidRedisFenceGCBatch)
+	}
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	snapshot := s.db.NewSnapshot()
+	defer func() { err = errors.Join(err, snapshot.Close()) }()
+	durable, err := readPebbleUint64(snapshot, metaAppliedIndexBytes)
+	if err != nil {
+		return 0, err
+	}
+	// Entries that change no persisted state need not advance this index.
+	// A snapshot with a later mutation is unsuitable for the proof.
+	if durable == 0 || durable > index {
+		return 0, errors.Wrap(ErrInvalidRedisFenceGCBatch, "snapshot does not match the observed Raft state")
+	}
+	for i, candidate := range b.Candidates {
+		obs, err := s.inspectLegacyRedisFence(ctx, snapshot, candidate, b.CaptureThrough, b.RetainedThrough)
+		if err != nil {
+			return 0, err
+		}
+		if obs.Verdict == LegacyRedisFenceEligible {
+			mask |= 1 << i
+		}
+	}
+	return mask, nil
 }
 
 func legacyRedisFenceUserKey(key []byte) []byte {
@@ -105,13 +150,41 @@ func legacyRedisFenceUserKey(key []byte) []byte {
 	return nil
 }
 
-func (s *pebbleStore) inspectLegacyRedisFence(ctx context.Context, reader pebble.Reader, iter *pebble.Iterator,
+func (s *pebbleStore) inspectLegacyRedisFence(ctx context.Context, reader pebble.Reader,
 	candidate RedisFenceRetirement, captureThrough, retainedThrough uint64,
-) (LegacyRedisFenceObservation, error) {
+) (obs LegacyRedisFenceObservation, err error) {
 	userKey := legacyRedisFenceUserKey(candidate.Key)
 	if len(userKey) == 0 {
-		return LegacyRedisFenceObservation{}, nil
+		return obs, nil
 	}
+	iter, err := reader.NewIter(&pebble.IterOptions{
+		LowerBound: encodeKey(candidate.Key, math.MaxUint64), UpperBound: keyUpperBound(candidate.Key),
+	})
+	if err != nil {
+		return obs, errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, iter.Close()) }()
+	obs, err = s.inspectLegacyRedisFenceVersion(ctx, iter, candidate, captureThrough, retainedThrough)
+	if err != nil || obs.Verdict != LegacyRedisFenceEligible {
+		return obs, err
+	}
+	protected, err := s.legacyRedisLogicalKeyProtected(ctx, reader, userKey)
+	switch {
+	case errors.Is(err, errLegacyRedisFenceProtectionLimit):
+		obs.Verdict = LegacyRedisFenceUnknown
+		return obs, nil
+	case err != nil:
+		obs.Verdict = LegacyRedisFenceUnknown
+		return obs, err
+	case protected:
+		obs.Verdict = LegacyRedisFenceProtected
+	}
+	return obs, nil
+}
+
+func (s *pebbleStore) inspectLegacyRedisFenceVersion(ctx context.Context, iter *pebble.Iterator,
+	candidate RedisFenceRetirement, captureThrough, retainedThrough uint64,
+) (LegacyRedisFenceObservation, error) {
 	iter.First()
 	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key)
 	if err != nil {
@@ -126,7 +199,11 @@ func (s *pebbleStore) inspectLegacyRedisFence(ctx context.Context, reader pebble
 		return observation, nil
 	}
 	eligibleVersion := candidate.CommitTS != 0 && captureThrough != 0 && version <= retainedThrough
-	observation.Verdict, err = s.checkLegacyRedisFenceValue(ctx, reader, iter, userKey, eligibleVersion)
+	raw, err := iter.ValueAndErr()
+	if err != nil {
+		return observation, errors.WithStack(err)
+	}
+	observation.Verdict, err = s.checkLegacyRedisFenceValue(iter.Key(), raw, eligibleVersion)
 	return observation, err
 }
 
@@ -139,18 +216,12 @@ func decodeLegacyRedisFenceValue(raw []byte) (storedValue, bool) {
 	return value, err == nil
 }
 
-func (s *pebbleStore) checkLegacyRedisFenceValue(ctx context.Context, reader pebble.Reader, iter *pebble.Iterator,
-	userKey []byte, eligibleVersion bool,
-) (LegacyRedisFenceVerdict, error) {
-	raw, err := iter.ValueAndErr()
-	if err != nil {
-		return LegacyRedisFenceUnknown, errors.WithStack(err)
-	}
+func (s *pebbleStore) checkLegacyRedisFenceValue(physicalKey, raw []byte, eligibleVersion bool) (LegacyRedisFenceVerdict, error) {
 	value, valid := decodeLegacyRedisFenceValue(raw)
 	if !valid {
 		return LegacyRedisFenceUnknown, nil
 	}
-	plain, err := s.decryptForKey(iter.Key(), value, value.Value)
+	plain, err := s.decryptForKey(physicalKey, value, value.Value)
 	if err != nil {
 		return LegacyRedisFenceUnknown, err
 	}
@@ -159,13 +230,6 @@ func (s *pebbleStore) checkLegacyRedisFenceValue(ctx context.Context, reader peb
 		return LegacyRedisFenceAbsent, nil
 	case !eligibleVersion || value.ExpireAt != 0 || len(plain) != 0:
 		return LegacyRedisFenceUnknown, nil
-	}
-	protected, err := s.legacyRedisLogicalKeyProtected(ctx, reader, userKey)
-	if err != nil {
-		return LegacyRedisFenceUnknown, err
-	}
-	if protected {
-		return LegacyRedisFenceProtected, nil
 	}
 	return LegacyRedisFenceEligible, nil
 }
@@ -192,8 +256,9 @@ func (s *pebbleStore) legacyRedisLogicalKeyProtected(ctx context.Context, reader
 		StreamEntryScanPrefix(key), ListClaimScanPrefix(key), append([]byte(ListItemPrefix), key...),
 	}
 	prefixes = append(prefixes, ListMetaDeltaScanPrefixes(key)...)
+	remaining := legacyRedisFenceMaxProtectionRows
 	for _, prefix := range prefixes {
-		present, err := s.legacyRedisPrefixProtected(ctx, reader, prefix)
+		present, err := s.legacyRedisPrefixProtected(ctx, reader, prefix, &remaining)
 		if present || err != nil {
 			return present, err
 		}
@@ -217,7 +282,7 @@ func (s *pebbleStore) legacyRedisPointProtected(ctx context.Context, reader pebb
 	return s.foundValueVisible(iter, 0)
 }
 
-func (s *pebbleStore) legacyRedisPrefixProtected(ctx context.Context, reader pebble.Reader, prefix []byte) (present bool, err error) {
+func (s *pebbleStore) legacyRedisPrefixProtected(ctx context.Context, reader pebble.Reader, prefix []byte, remaining *int) (present bool, err error) {
 	iter, err := reader.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
 	if err != nil {
 		return false, errors.WithStack(err)
@@ -230,6 +295,10 @@ func (s *pebbleStore) legacyRedisPrefixProtected(ctx context.Context, reader peb
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
 		}
+		if *remaining == 0 {
+			return false, errors.WithStack(errLegacyRedisFenceProtectionLimit)
+		}
+		*remaining -= 1
 		if isPebbleOperationalKey(iter.Key()) {
 			continue
 		}
@@ -256,7 +325,7 @@ func (s *pebbleStore) StageLegacyRedisFenceGC(ctx context.Context, b LegacyRedis
 	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
 		return LegacyRedisFenceReceipt{}, errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	if err := s.validateLegacyRedisFenceBatch(b); err != nil {
+	if err := s.validateLegacyRedisFenceBatch(b, scope.appliedIndex); err != nil {
 		return LegacyRedisFenceReceipt{}, err
 	}
 	receipt, err := s.LegacyRedisFenceReceipt(ctx, b.PlanID)
@@ -292,8 +361,11 @@ func (s *pebbleStore) stageLegacyRedisFenceCandidates(ctx context.Context, scope
 		return 0, err
 	}
 	var retired uint64
-	for _, candidate := range b.Candidates {
-		applied, err := s.stageLegacyRedisFence(ctx, scope, b, candidate)
+	for i, candidate := range b.Candidates {
+		if b.EligibleMask&(1<<i) == 0 {
+			continue
+		}
+		applied, err := s.stageLegacyRedisFence(scope, candidate)
 		if err != nil {
 			return 0, err
 		}
@@ -311,9 +383,9 @@ func (s *pebbleStore) stageLegacyRedisFenceCandidates(ctx context.Context, scope
 	return retired, nil
 }
 
-func (s *pebbleStore) validateLegacyRedisFenceBatch(b LegacyRedisFenceBatch) error {
-	if !b.ValidCursor() || b.CaptureThrough == 0 || b.CaptureThrough > s.LastCommitTS() ||
-		b.RetainedThrough == 0 || b.RetainedThrough > s.LastCommitTS() {
+func (s *pebbleStore) validateLegacyRedisFenceBatch(b LegacyRedisFenceBatch, index uint64) error {
+	if !b.ValidCursor() || !b.ProtectionMatchesApplyIndex(index) || b.EligibleMask>>len(b.Candidates) != 0 ||
+		!b.validTimeBounds(s.LastCommitTS()) {
 		return errors.WithStack(ErrInvalidRedisFenceGCBatch)
 	}
 	for _, candidate := range b.Candidates {
@@ -325,22 +397,31 @@ func (s *pebbleStore) validateLegacyRedisFenceBatch(b LegacyRedisFenceBatch) err
 	return nil
 }
 
-func (s *pebbleStore) stageLegacyRedisFence(ctx context.Context, scope *raftEntryScope, b LegacyRedisFenceBatch,
+func (b LegacyRedisFenceBatch) validTimeBounds(lastCommitTS uint64) bool {
+	return b.CaptureThrough != 0 && b.CaptureThrough <= lastCommitTS &&
+		b.RetainedThrough != 0 && b.RetainedThrough <= lastCommitTS
+}
+
+func (s *pebbleStore) stageLegacyRedisFence(scope *raftEntryScope,
 	candidate RedisFenceRetirement,
 ) (retired bool, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	reader := s.raftEntryReader(ctx)
-	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(candidate.Key, math.MaxUint64), UpperBound: keyUpperBound(candidate.Key),
-	})
+	// The predecessor proof establishes that this version is still latest.
+	// Recheck the exact physical record through the indexed batch so a prior
+	// occurrence of the same candidate in this entry sees its tombstone.
+	physicalKey := encodeKey(candidate.Key, candidate.CommitTS)
+	raw, closer, err := scope.batch.Get(physicalKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
-	defer func() { err = errors.Join(err, iter.Close()) }()
-	obs, err := s.inspectLegacyRedisFence(ctx, reader, iter, candidate, b.CaptureThrough, b.RetainedThrough)
-	if err != nil || obs.Verdict != LegacyRedisFenceEligible {
+	defer func() { err = errors.Join(err, closer.Close()) }()
+	verdict, err := s.checkLegacyRedisFenceValue(physicalKey, raw, true)
+	if err != nil || verdict != LegacyRedisFenceEligible {
 		return false, err
 	}
-	return s.writeRedisFenceGCTombstone(scope.batch, iter.Key())
+	return s.writeRedisFenceGCTombstone(scope.batch, physicalKey)
 }

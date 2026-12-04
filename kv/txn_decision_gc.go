@@ -67,7 +67,7 @@ func (f *kvFSM) applyInternalRecordGC(ctx context.Context, data []byte) any {
 	case raftEncodeRedisFenceGC:
 		return f.applyRedisFenceGC(ctx, data[1:], false)
 	case raftEncodeLegacyRedisFenceGC:
-		return f.applyRedisFenceGC(ctx, data[1:], true)
+		return f.applyLegacyRedisFenceGCWire(ctx, data[1:])
 	}
 	return f.applyTxnDecisionGC(ctx, data[1:])
 }

@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -10,6 +11,25 @@ import (
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLegacyRedisFenceGCWireVersion(t *testing.T) {
+	cmd := store.RedisFenceGCBatch{Legacy: &store.LegacyRedisFenceBatch{ProtectionIndex: 42, EligibleMask: 1}}
+	wire, err := marshalRedisFenceGC(cmd)
+	require.NoError(t, err)
+	require.Equal(t, []byte{raftEncodeLegacyRedisFenceGC, legacyRedisFenceGCProtectionWireVersion}, wire[:2])
+	require.False(t, json.Valid(wire[1:]))
+	var decoded store.RedisFenceGCBatch
+	require.NoError(t, json.Unmarshal(wire[2:], &decoded))
+	require.Equal(t, cmd, decoded)
+
+	fsm := &kvFSM{}
+	for _, body := range [][]byte{nil, wire[2:], prependByte(legacyRedisFenceGCProtectionWireVersion+1, wire[2:])} {
+		response := fsm.applyInternalRecordGC(t.Context(), prependByte(raftEncodeLegacyRedisFenceGC, body))
+		halt, ok := response.(*haltApplyResponse)
+		require.True(t, ok)
+		require.ErrorIs(t, halt.HaltApply(), store.ErrInvalidRedisFenceGCBatch)
+	}
+}
 
 func TestLegacyRedisFenceGCRaftResumeAndConflict(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -48,15 +68,11 @@ func TestLegacyRedisFenceGCRaftResumeAndConflict(t *testing.T) {
 		{Verdict: store.LegacyRedisFenceProtected, CommitTS: captureTS},
 		{Verdict: store.LegacyRedisFenceEligible, CommitTS: captureTS},
 	}, observations)
-	// A logical key can appear without any change to the candidate's fence.
-	// The Raft-time guard still rejects this deletion from an earlier plan.
-	require.NoError(t, redisFenceGCTestWrite(t, ctx, leader, captureTS, captureTS+1, nil, []*pb.Mutation{
-		{Op: pb.Op_PUT, Key: store.SetMemberKey([]byte("recreated"), []byte("member")), Value: []byte("member")},
-	}))
 	batch := store.LegacyRedisFenceBatch{
 		PlanID: [32]byte{1}, Digest: [32]byte{2}, End: 3,
 		CaptureThrough: captureTS, Candidates: candidates[:3],
 	}
+	requireLegacyFenceStaleProofRetries(t, ctx, leader, maintenance, captureIndex, captureTS, batch)
 	requireLegacyFencePinBlocksApply(t, ctx, leader, maintenance, captureIndex, captureTS+1, batch)
 
 	receipt, err := maintenance.Apply(ctx, captureIndex, batch)
@@ -87,6 +103,36 @@ func TestLegacyRedisFenceGCRaftResumeAndConflict(t *testing.T) {
 	for _, key := range [][]byte{liveKeyFence, recreated} {
 		_, err := target.group.Store.GetAt(ctx, key, captureTS)
 		require.NoError(t, err)
+	}
+}
+
+func requireLegacyFenceStaleProofRetries(t *testing.T, ctx context.Context, leader *redisFenceGCTestNode,
+	maintenance *LegacyRedisFenceMaintenance, captureIndex, captureTS uint64, batch store.LegacyRedisFenceBatch,
+) {
+	t.Helper()
+	view, err := maintenance.settledLeader(ctx)
+	require.NoError(t, err)
+	prepared, _, err := maintenance.prepareLegacyRedisFenceBatch(ctx, view, captureIndex, batch)
+	require.NoError(t, err)
+	prepared, err = maintenance.observeLegacyRedisFenceProtection(ctx, view, prepared)
+	require.NoError(t, err)
+	require.EqualValues(t, 0b011, prepared.EligibleMask)
+
+	// A logical key can appear without any change to the candidate's fence.
+	require.NoError(t, redisFenceGCTestWrite(t, ctx, leader, captureTS, captureTS+1, nil, []*pb.Mutation{
+		{Op: pb.Op_PUT, Key: store.SetMemberKey([]byte("recreated"), []byte("member")), Value: []byte("member")},
+	}))
+	_, err = submitRedisFenceGCResult(ctx, leader.group, view.Term, store.RedisFenceGCBatch{
+		ConfigurationIndex: view.ConfigurationIndex, Legacy: &prepared,
+	})
+	require.ErrorIs(t, err, ErrRedisFenceGCUnsafe)
+	receipt, err := maintenance.Progress(ctx, batch.PlanID)
+	require.NoError(t, err)
+	require.Zero(t, receipt.Next)
+	for _, candidate := range batch.Candidates {
+		present, err := leader.group.Store.CommittedVersionAt(ctx, candidate.Key, candidate.CommitTS)
+		require.NoError(t, err)
+		require.True(t, present)
 	}
 }
 

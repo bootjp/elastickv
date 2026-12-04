@@ -17,8 +17,8 @@ import (
 const raftEncodeRedisFenceGC byte = 0x46
 const maxRedisFenceGCWireBytes = 256 << 10
 
-// Version 8 understands candidate-scoped legacy Redis fence retirement.
-const internalRecordGCProtocolVersion = 8
+// Version 9 requires a predecessor-bound protection proof for legacy Redis fence retirement.
+const internalRecordGCProtocolVersion = 9
 const ownershipRedisFenceGCProtocolVersion = 7
 
 var ErrRedisFenceGCUnsafe = errors.New("internal record GC requires a stable ownership and backup boundary")
@@ -51,7 +51,8 @@ func marshalRedisFenceGC(cmd store.RedisFenceGCBatch) ([]byte, error) {
 		return nil, errors.WithStack(store.ErrInvalidRedisFenceGCBatch)
 	}
 	if cmd.Legacy != nil {
-		return prependByte(raftEncodeLegacyRedisFenceGC, body), nil
+		// A non-JSON version byte also makes older builds halt on replay.
+		return append([]byte{raftEncodeLegacyRedisFenceGC, legacyRedisFenceGCProtectionWireVersion}, body...), nil
 	}
 	return prependByte(raftEncodeRedisFenceGC, body), nil
 }

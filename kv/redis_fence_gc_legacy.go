@@ -11,12 +11,21 @@ import (
 // Prior releases halt on this reserved opcode if they encounter it during
 // replay. A fresh capability check still precedes every proposal.
 const raftEncodeLegacyRedisFenceGC byte = 0x06
+const legacyRedisFenceGCProtectionWireVersion byte = 1
 
 type legacyRedisFenceStore interface {
 	store.RetentionController
 	InspectLegacyRedisFence(context.Context, store.RedisFenceRetirement, uint64, uint64) (store.LegacyRedisFenceObservation, error)
+	LegacyRedisFenceEligibilityAt(context.Context, uint64, store.LegacyRedisFenceBatch) (uint16, error)
 	LegacyRedisFenceReceipt(context.Context, [32]byte) (store.LegacyRedisFenceReceipt, error)
 	StageLegacyRedisFenceGC(context.Context, store.LegacyRedisFenceBatch) (store.LegacyRedisFenceReceipt, error)
+}
+
+func (f *kvFSM) applyLegacyRedisFenceGCWire(ctx context.Context, body []byte) any {
+	if len(body) == 0 || body[0] != legacyRedisFenceGCProtectionWireVersion {
+		return haltErr(errors.Wrap(store.ErrInvalidRedisFenceGCBatch, "unsupported legacy Redis fence GC wire version"))
+	}
+	return f.applyRedisFenceGC(ctx, body[1:], true)
 }
 
 func (f *kvFSM) applyLegacyRedisFenceGC(ctx context.Context, st redisFenceGCStore, cmd store.RedisFenceGCBatch) any {
@@ -26,8 +35,7 @@ func (f *kvFSM) applyLegacyRedisFenceGC(ctx context.Context, st redisFenceGCStor
 	}
 	var receipt store.LegacyRedisFenceReceipt
 	err := st.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(tx context.Context) error {
-		if cmd.Legacy.CaptureAppliedIndex == 0 || cmd.Legacy.CaptureAppliedIndex >= f.pendingApplyIdx ||
-			cmd.Legacy.BackupWriteFloor != f.backupTimestampFloor.Load() {
+		if !f.legacyRedisFenceApplyBoundaryMatches(*cmd.Legacy) {
 			return errors.WithStack(ErrRedisFenceGCUnsafe)
 		}
 		if err := f.verifyRedisFenceGCAdmission(tx, false, true); err != nil {
@@ -45,6 +53,11 @@ func (f *kvFSM) applyLegacyRedisFenceGC(ctx context.Context, st redisFenceGCStor
 	default:
 		return haltErr(errors.Wrap(errors.Mark(err, ErrRaftEntryApply), "apply legacy Redis fence retirement"))
 	}
+}
+
+func (f *kvFSM) legacyRedisFenceApplyBoundaryMatches(batch store.LegacyRedisFenceBatch) bool {
+	return batch.CaptureAppliedIndex != 0 && batch.CaptureAppliedIndex < f.pendingApplyIdx &&
+		batch.ProtectionMatchesApplyIndex(f.pendingApplyIdx) && batch.BackupWriteFloor == f.backupTimestampFloor.Load()
 }
 
 func legacyRedisFenceGCCommandValid(cmd store.RedisFenceGCBatch) bool {
@@ -244,6 +257,10 @@ func (m *LegacyRedisFenceMaintenance) proposeLegacyRedisFenceBatch(ctx context.C
 	if configIndex != view.ConfigurationIndex {
 		return store.LegacyRedisFenceReceipt{}, errors.WithStack(ErrRedisFenceGCUnsafe)
 	}
+	batch, err = m.observeLegacyRedisFenceProtection(ctx, view, batch)
+	if err != nil {
+		return store.LegacyRedisFenceReceipt{}, err
+	}
 	result, err := submitRedisFenceGCResult(ctx, m.group, view.Term, store.RedisFenceGCBatch{
 		ConfigurationIndex: configIndex, Legacy: &batch,
 	})
@@ -255,4 +272,33 @@ func (m *LegacyRedisFenceMaintenance) proposeLegacyRedisFenceBatch(ctx context.C
 		return receipt, errors.WithStack(ErrTransactionOutcomeUnknown)
 	}
 	return receipt, nil
+}
+
+// Compare the engine state before and after the store opens and reads its
+// snapshot. Apply accepts the proof only at the following log index.
+func (m *LegacyRedisFenceMaintenance) observeLegacyRedisFenceProtection(ctx context.Context, view raftengine.Status,
+	batch store.LegacyRedisFenceBatch,
+) (store.LegacyRedisFenceBatch, error) {
+	before := m.group.Engine.Status()
+	if !legacyRedisFenceProtectionReady(view, before) {
+		return batch, errors.Wrap(ErrRedisFenceGCUnsafe, "leader has no settled state for legacy fence protection")
+	}
+	mask, err := m.store.LegacyRedisFenceEligibilityAt(ctx, before.AppliedIndex, batch)
+	if err != nil {
+		return batch, errors.Wrap(err, "observe legacy Redis fence protection")
+	}
+	after := m.group.Engine.Status()
+	if before.AppliedIndex != after.AppliedIndex || !legacyRedisFenceProtectionReady(view, after) {
+		return batch, errors.Wrap(ErrRedisFenceGCUnsafe, "Raft state changed during legacy fence protection inspection")
+	}
+	batch.ProtectionIndex = before.AppliedIndex
+	batch.EligibleMask = mask
+	return batch, nil
+}
+
+func legacyRedisFenceProtectionReady(expected, current raftengine.Status) bool {
+	return current.State == raftengine.StateLeader && current.Term == expected.Term &&
+		current.ConfigurationIndex == expected.ConfigurationIndex && !current.PendingConfChange &&
+		current.LeadTransferee == 0 && current.FSMPending == 0 &&
+		current.AppliedIndex != 0 && current.AppliedIndex >= current.CommitIndex
 }
