@@ -245,6 +245,17 @@ func BenchmarkPebbleScanKeysAtOrdered(b *testing.B) {
 	})
 }
 
+func BenchmarkPebbleScanReverseKeyRowsAtOrdered(b *testing.B) {
+	benchmarkPebbleScanPage(b, false, func(ctx context.Context, st MVCCStore, start, end []byte, limit int) (int, error) {
+		scanner, ok := st.(ReverseKeyRowScanner)
+		if !ok {
+			return 0, ErrNotSupported
+		}
+		rows, err := scanner.ReverseScanKeyRowsAt(ctx, start, end, limit, 11)
+		return len(rows), err
+	})
+}
+
 func BenchmarkPebbleScanValuesAtOrdered(b *testing.B) {
 	for _, tc := range []struct {
 		name string

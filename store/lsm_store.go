@@ -1738,6 +1738,10 @@ func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byt
 	return s.scanOrderedPage(ctx, start, end, limit, ts, true, false)
 }
 
+func (s *pebbleStore) ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error) {
+	return s.scanOrderedPage(ctx, start, end, limit, ts, true, true)
+}
+
 func (s *pebbleStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	if visibleLimit <= 0 || physicalLimit <= 0 {
 		return []*KVPair{}, false, nil

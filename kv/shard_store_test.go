@@ -2846,6 +2846,36 @@ func TestShardStoreProxyScanAtUsesSelectedGroup(t *testing.T) {
 	require.Equal(t, uint64(42), fake.lastScanGroupID)
 }
 
+func TestShardStoreProxyReverseKeyScanUsesSelectedGroup(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeRawKVServer{scanResp: &pb.RawScanAtResponse{
+		Kv: []*pb.RawKVPair{{Key: []byte("k"), Value: []byte("legacy value")}},
+	}}
+	addr := startRawKVServer(t, fake)
+	engine := distribution.NewEngine()
+	engine.UpdateRoute(nil, nil, 42)
+	group := &ShardGroup{Engine: &followerProxyEngine{leader: addr}, Store: store.NewMVCCStore()}
+	st := NewShardStore(engine, map[uint64]*ShardGroup{42: group})
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	opts := ReverseKeyScanOptions{GroupID: 42, RouteStart: []byte("a"), RouteEnd: []byte("m")}
+
+	rows, err := st.ReverseScanKeyRowsAtWithReadFence(t.Context(), []byte("a"), []byte("z"), 10, ^uint64(0), opts)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, []byte("k"), rows[0].Key)
+	require.Nil(t, rows[0].Value)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, opts.GroupID, fake.lastScanReq.GetGroupId())
+	require.True(t, fake.lastScanReq.GetReverse())
+	require.True(t, fake.lastScanReq.GetKeysOnly())
+	require.True(t, fake.lastScanReq.GetRouteBoundsPresent())
+	require.Equal(t, opts.RouteStart, fake.lastScanReq.GetRouteStart())
+	require.Equal(t, opts.RouteEnd, fake.lastScanReq.GetRouteEnd())
+}
+
 func TestShardStoreProxyForwardPageAdvancesFromRawPage(t *testing.T) {
 	t.Parallel()
 

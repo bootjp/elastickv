@@ -335,6 +335,12 @@ type VersionPresenceReader interface {
 	VersionExistsAtOrBefore(ctx context.Context, key []byte, ts uint64) (bool, error)
 }
 
+// ReverseKeyRowScanner scans visible keys in descending order. Returned rows
+// contain keys only so callers can reuse range merging without loading values.
+type ReverseKeyRowScanner interface {
+	ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error)
+}
+
 // MVCCStore extends Store with multi-version concurrency control helpers.
 // The interface is timestamp-explicit; callers must supply the snapshot or
 // commit timestamp for every operation.

@@ -400,6 +400,32 @@ func TestLeaderRoutedStore_ForwardsKeyScanReadFenceWithoutValues(t *testing.T) {
 	require.Equal(t, uint64(83), fake.lastScanReq.GetReadRouteVersion())
 }
 
+func TestLeaderRoutedStore_ForwardsReverseKeyScanWithRouteBounds(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeRawKVServer{scanResp: &pb.RawScanAtResponse{
+		Kv: []*pb.RawKVPair{{Key: []byte("k"), Value: []byte("legacy value")}},
+	}}
+	addr := startRawKVServer(t, fake)
+	coord := &stubLeaderCoordinator{isLeader: false, leader: addr, clock: NewHLC()}
+	st := NewLeaderRoutedStore(store.NewMVCCStore(), coord)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	opts := ReverseKeyScanOptions{ReadRouteVersion: 83, RouteStart: []byte("a"), RouteEnd: []byte("m")}
+
+	rows, err := st.ReverseScanKeyRowsAtWithReadFence(t.Context(), []byte("a"), []byte("z"), 2, 11, opts)
+	require.NoError(t, err)
+	require.Equal(t, []*store.KVPair{{Key: []byte("k")}}, rows)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.True(t, fake.lastScanReq.GetKeysOnly())
+	require.True(t, fake.lastScanReq.GetReverse())
+	require.True(t, fake.lastScanReq.GetRouteBoundsPresent())
+	require.Equal(t, opts.RouteStart, fake.lastScanReq.GetRouteStart())
+	require.Equal(t, opts.RouteEnd, fake.lastScanReq.GetRouteEnd())
+	require.Equal(t, opts.ReadRouteVersion, fake.lastScanReq.GetReadRouteVersion())
+}
+
 func TestLeaderRoutedStore_ReturnsLeaderNotFoundWhenNoLeaderAddr(t *testing.T) {
 	t.Parallel()
 
