@@ -4,7 +4,7 @@
   :source-paths ["src" "redis/src"]
   :jvm-opts ["-Xmx4g" "-Djava.awt.headless=true"]
   :dependencies [[org.clojure/clojure "1.11.1"]
-                 [jepsen "0.3.15"]
+                 [jepsen "0.3.16"]
                  [elle "0.2.8"]
                  [org.clojure/data.json "2.5.1"]
                  [com.taoensso/carmine "3.7.0"]
