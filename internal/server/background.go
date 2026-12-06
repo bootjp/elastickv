@@ -123,6 +123,7 @@ func startFSMCompactorIfEnabled(ctx context.Context, eg *errgroup.Group, runtime
 		compactor := kv.NewFSMCompactor(
 			fsmCompactionRuntimes(runtimes),
 			kv.WithFSMCompactorActiveTimestampTracker(readTracker),
+			kv.WithFSMCompactorLinuxPressure(),
 			kv.WithFSMCompactorOperationAdmission(admission),
 		)
 		eg.Go(func() error {
