@@ -22,13 +22,14 @@ def overlay(name, edits):
     replacements[str(source)] = str(changed)
 
 
-overlay("kv/compactor.go", [
-    ("defaultFSMCompactorInterval        = 5 * time.Minute",
-     "defaultFSMCompactorInterval        = 2 * time.Second"),
-    ("defaultFSMCompactorRetentionWindow = 30 * time.Minute",
-     "defaultFSMCompactorRetentionWindow = 8 * time.Second"),
-    ("defaultFSMCompactorLeaderCooldown  = 30 * time.Minute",
-     "defaultFSMCompactorLeaderCooldown  = 2 * time.Second"),
+# Override timing only at the server wiring. The fixture does not depend on
+# production default values or on a separate leader cooldown.
+overlay("internal/server/background.go", [
+    ('\t"strings"\n', '\t"strings"\n\t"time"\n'),
+    ("kv.WithFSMCompactorActiveTimestampTracker(readTracker),",
+     """kv.WithFSMCompactorActiveTimestampTracker(readTracker),
+            kv.WithFSMCompactorInterval(2 * time.Second),
+            kv.WithFSMCompactorRetentionWindow(8 * time.Second),"""),
 ])
 overlay("kv/redis_fence_gc_worker.go", [
     ("var physicalCursor []byte", "var physicalCursor []byte\n\tvar activationObserved bool"),
