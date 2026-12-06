@@ -25,7 +25,6 @@ def overlay(name, edits):
 # Override timing only at the server wiring. The fixture does not depend on
 # production default values or on a separate leader cooldown.
 overlay("internal/server/background.go", [
-    ('\t"strings"\n', '\t"strings"\n\t"time"\n'),
     ("kv.WithFSMCompactorActiveTimestampTracker(readTracker),",
      """kv.WithFSMCompactorActiveTimestampTracker(readTracker),
             kv.WithFSMCompactorInterval(2 * time.Second),
