@@ -13,12 +13,10 @@ import (
 )
 
 const (
-	defaultFSMCompactorInterval        = 5 * time.Minute
+	defaultFSMCompactorInterval        = time.Minute
 	defaultFSMCompactorRetentionWindow = 30 * time.Minute
 	defaultFSMCompactorTimeout         = 5 * time.Second
 	defaultFSMCompactorLeaderTimeout   = 500 * time.Millisecond
-	defaultFSMCompactorLeaderCooldown  = 30 * time.Minute
-	defaultFSMCompactorTimeoutBackoff  = 30 * time.Minute
 	defaultFSMCompactorMaxL0Files      = 256
 	defaultFSMCompactorMaxL0Sublevels  = 12
 	defaultFSMCompactorMaxLSMDebtBytes = 512 << 20
@@ -40,6 +38,7 @@ type FSMCompactor struct {
 	operationAdmission OperationAdmission
 	runtimes           []FSMCompactRuntime
 	tracker            *ActiveTimestampTracker
+	readPressure       func() compactionPressure
 	interval           time.Duration
 	retentionWindow    time.Duration
 	timeout            time.Duration
@@ -147,8 +146,6 @@ func NewFSMCompactor(runtimes []FSMCompactRuntime, opts ...FSMCompactorOption) *
 		retentionWindow: defaultFSMCompactorRetentionWindow,
 		timeout:         defaultFSMCompactorTimeout,
 		leaderTimeout:   defaultFSMCompactorLeaderTimeout,
-		leaderCooldown:  defaultFSMCompactorLeaderCooldown,
-		timeoutBackoff:  defaultFSMCompactorTimeoutBackoff,
 		maxL0Files:      defaultFSMCompactorMaxL0Files,
 		maxL0Sublevels:  defaultFSMCompactorMaxL0Sublevels,
 		maxLSMDebtBytes: defaultFSMCompactorMaxLSMDebtBytes,
@@ -232,7 +229,6 @@ func (c *FSMCompactor) compactAdmittedRuntime(ctx context.Context, runtime FSMCo
 		return nil
 	}
 	now := time.Now()
-	replicatedLeader := isReplicatedLeader(status)
 	if c.shouldDeferRuntimeCompaction(ctx, runtime, status, now) {
 		return nil
 	}
@@ -250,18 +246,28 @@ func (c *FSMCompactor) compactAdmittedRuntime(ctx context.Context, runtime FSMCo
 		return nil
 	}
 
-	compactCtx, cancel := c.compactContext(ctx, status)
+	budget, ok := c.compactionBudget(ctx, runtime.GroupID, status)
+	if !ok {
+		return nil
+	}
+	return c.runCompactionVisit(ctx, runtime, status, safeMinTS, budget)
+}
+
+func (c *FSMCompactor) runCompactionVisit(ctx context.Context, runtime FSMCompactRuntime, status raftengine.Status, safeMinTS uint64, budget time.Duration) error {
+	compactCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if err := requireLegacyCompactionState(compactCtx, runtime.Store); err != nil {
 		return errors.Wrapf(err, "compact group %d retention protocol", runtime.GroupID)
 	}
 
-	complete, err := compactInSlices(compactCtx, runtime.Store, safeMinTS)
+	complete, err := compactInSlices(compactCtx, runtime.Store, safeMinTS, func() bool {
+		current := runtime.StatusReader.Status()
+		return current.State == status.State && current.Term == status.Term && !shouldSkipFSMCompaction(current)
+	})
 	if err != nil {
-		c.handleCompactError(ctx, runtime.GroupID, status, compactCtx, err)
-		return errors.Wrapf(err, "compact group %d", runtime.GroupID)
+		return c.handleCompactError(ctx, runtime.GroupID, status, compactCtx, err)
 	}
-	if replicatedLeader {
+	if isReplicatedLeader(status) {
 		c.cooldownLeaderCompaction(runtime.GroupID, c.leaderCooldown)
 	}
 	if !complete {
@@ -271,7 +277,7 @@ func (c *FSMCompactor) compactAdmittedRuntime(ctx context.Context, runtime FSMCo
 	c.logger.InfoContext(compactCtx, "fsm compacted",
 		"group_id", runtime.GroupID,
 		"min_retained_ts", safeMinTS,
-		"last_commit_ts", lastCommitTS,
+		"last_commit_ts", runtime.Store.LastCommitTS(),
 	)
 	return nil
 }
@@ -282,13 +288,16 @@ type slicedCompactor interface {
 
 // Pebble releases its maintenance lock after each durable checkpoint. All
 // slices share the same deadline so the worker cannot start a fresh time budget.
-func compactInSlices(ctx context.Context, st store.MVCCStore, minTS uint64) (bool, error) {
+func compactInSlices(ctx context.Context, st store.MVCCStore, minTS uint64, eligible func() bool) (bool, error) {
 	sliced, ok := st.(slicedCompactor)
 	if !ok {
+		if !eligible() {
+			return false, nil
+		}
 		err := st.Compact(ctx, minTS)
 		return err == nil, errors.WithStack(err)
 	}
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && eligible() {
 		complete, err := sliced.CompactSlice(ctx, minTS)
 		if complete || err != nil {
 			return complete, errors.WithStack(err)
@@ -391,16 +400,20 @@ func (c *FSMCompactor) replicatedLeaderCompactionDue(ctx context.Context, groupI
 	return false
 }
 
-func (c *FSMCompactor) handleCompactError(ctx context.Context, groupID uint64, status raftengine.Status, compactCtx context.Context, err error) {
+func (c *FSMCompactor) handleCompactError(ctx context.Context, groupID uint64, status raftengine.Status, compactCtx context.Context, err error) error {
 	if !fsmCompactionBudgetExhausted(err, compactCtx, ctx) {
-		return
+		return errors.Wrapf(err, "compact group %d", groupID)
 	}
-	c.backoffCompaction(groupID, c.timeoutBackoff)
-	c.logger.WarnContext(ctx, "backing off fsm compaction after timeout",
-		"group_id", groupID,
-		"backoff", c.timeoutBackoff,
-		"leader", status.State == raftengine.StateLeader,
-	)
+	if c.timeoutBackoff > 0 {
+		c.backoffCompaction(groupID, c.timeoutBackoff)
+		c.logger.WarnContext(ctx, "backing off fsm compaction after timeout",
+			"group_id", groupID, "backoff", c.timeoutBackoff, "leader", status.State == raftengine.StateLeader)
+	} else if compactionDeadlineOnly(err) {
+		c.logger.DebugContext(ctx, "fsm compaction budget exhausted",
+			"group_id", groupID, "leader", status.State == raftengine.StateLeader)
+		return nil
+	}
+	return errors.Wrapf(err, "compact group %d", groupID)
 }
 
 func (c *FSMCompactor) targetMinTS(groupID, lastCommitTS, minRetainedTS uint64, now time.Time) (uint64, bool) {
@@ -418,17 +431,6 @@ func (c *FSMCompactor) targetMinTS(groupID, lastCommitTS, minRetainedTS uint64, 
 		return 0, false
 	}
 	return safeMinTS, true
-}
-
-func (c *FSMCompactor) compactContext(ctx context.Context, status raftengine.Status) (context.Context, context.CancelFunc) {
-	timeout := c.timeout
-	if status.State == raftengine.StateLeader && c.leaderTimeout > 0 && (timeout <= 0 || c.leaderTimeout < timeout) {
-		timeout = c.leaderTimeout
-	}
-	if timeout <= 0 {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, timeout)
 }
 
 func (c *FSMCompactor) lsmBackpressure(st store.MVCCStore) (bool, *pebble.Metrics) {
@@ -526,6 +528,23 @@ func (c *FSMCompactor) ensureStateLocked() {
 	}
 	if c.leaderUntil == nil {
 		c.leaderUntil = make(map[uint64]time.Time)
+	}
+}
+
+// A deadline may be wrapped in a single-child join by the store. A join
+// containing a checkpoint or I/O error still needs to reach the operator.
+func compactionDeadlineOnly(err error) bool {
+	for {
+		err = errors.UnwrapAll(err)
+		joined, ok := err.(interface{ Unwrap() []error })
+		if !ok {
+			return errors.Is(err, context.DeadlineExceeded)
+		}
+		children := joined.Unwrap()
+		if len(children) != 1 {
+			return false
+		}
+		err = children[0]
 	}
 }
 
