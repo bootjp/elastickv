@@ -397,6 +397,7 @@ func (c *redisMetricsConn) WriteError(msg string) {
 
 const redisOutcomeUnknownReply = "ERR operation outcome unknown"
 const redisNotLeaderReply = "NOTLEADER leader unavailable"
+const redisReadFenceUnavailableReply = "ERR read fence unavailable"
 
 // writeRedisError writes a RESP error reply for err, prepending the
 // Redis-protocol semantic code NOTLEADER when err is a transient
@@ -428,6 +429,10 @@ func writeRedisError(conn redcon.Conn, err error) {
 			return
 		}
 		conn.WriteError("NOTLEADER " + msg)
+		return
+	}
+	if errors.Is(err, kv.ErrTSOCommitFloorUnavailable) {
+		conn.WriteError(redisReadFenceUnavailableReply)
 		return
 	}
 	conn.WriteError(msg)
