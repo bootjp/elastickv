@@ -63,10 +63,13 @@
 
 (def default-nodes ["n1" "n2" "n3" "n4" "n5"])
 
-;; A small, fixed universe of members keeps contention high and makes the
-;; model's state small enough to enumerate.
-(def ^:private members
-  (mapv #(str "m" %) (range 16)))
+;; Keep the default universe small for contention. Scheduled long runs use a
+;; larger universe so an indeterminate mutation cannot join too many later
+;; operations for the same member into one bounded search batch.
+(def ^:private default-member-count 16)
+
+(defn- member-universe [member-count]
+  (mapv #(str "m" %) (range member-count)))
 
 ;; ---------------------------------------------------------------------------
 ;; Client
@@ -319,20 +322,20 @@
 ;; Generator
 ;; ---------------------------------------------------------------------------
 
-(defn- rand-member [] (rand-nth members))
+(defn- rand-member [members] (rand-nth members))
 
-(defn- gen-op []
+(defn- gen-op [members]
   (let [roll (rand)]
     (cond
       (< roll 0.35)
-      {:f :zadd :value [(rand-member) (double (- (rand-int 200) 100))]}
+      {:f :zadd :value [(rand-member members) (double (- (rand-int 200) 100))]}
 
       (< roll 0.55)
-      {:f :zincrby :value [(rand-member)
+      {:f :zincrby :value [(rand-member members)
                            (double (- (rand-int 20) 10))]}
 
       (< roll 0.65)
-      {:f :zrem :value (rand-member)}
+      {:f :zrem :value (rand-member members)}
 
       (< roll 0.90)
       {:f :zrange-all}
@@ -342,10 +345,10 @@
             b (- (rand-int 200) 100)]
         {:f :zrangebyscore :value [(double (min a b)) (double (max a b))]}))))
 
-(defn- op-generator []
+(defn- op-generator [members]
   (reify gen/Generator
     (op [this test ctx]
-      [(gen/fill-in-op (gen-op) ctx) this])
+      [(gen/fill-in-op (gen-op members) ctx) this])
     (update [this _ _ _] this)))
 
 ;; ---------------------------------------------------------------------------
@@ -1457,7 +1460,8 @@
      :checker   (checker/compose
                   {:zset-safety (zset-safety-checker)
                    :timeline    (timeline/html)})
-     :generator (op-generator)
+     :generator (op-generator (member-universe (or (:member-count opts)
+                                                  default-member-count)))
      :final-generator (gen/once {:f :zrange-all})}))
 
 (defn elastickv-zset-safety-test
@@ -1530,7 +1534,11 @@
                      (mapv #(Integer/parseInt %))))]
    [nil "--redis-port PORT" "Redis port applied to all nodes."
     :default 6379
-    :parse-fn #(Integer/parseInt %)]])
+    :parse-fn #(Integer/parseInt %)]
+   [nil "--member-count COUNT" "Number of distinct ZSet members."
+    :default default-member-count
+    :parse-fn #(Integer/parseInt %)
+    :validate [pos? "Member count must be positive"]]])
 
 (defn- prepare-zset-safety-opts [options]
   (let [ports (or (:ports options) nil)

@@ -28,6 +28,19 @@
              :rate 4})]
     (is (= 8 (:concurrency t)))))
 
+(deftest generator-uses-configured-member-universe
+  (let [universe-for (fn [opts]
+                       (with-redefs-fn {#'workload/op-generator identity}
+                         #(-> (workload/elastickv-zset-safety-workload opts)
+                              :generator)))]
+    (is (= 16 (count (universe-for {}))))
+    (let [members (universe-for {:member-count 64})]
+      (is (= 64 (count members)))
+      (is (= "m63" (last members)))
+      (with-redefs [clojure.core/rand (constantly 0.0)
+                    clojure.core/rand-nth last]
+        (is (= "m63" (first (:value (#'workload/gen-op members)))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Checker edge cases
 ;; ---------------------------------------------------------------------------
