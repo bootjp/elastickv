@@ -366,6 +366,9 @@ func defaultPebbleOptionsWithCache(disableCompression bool) (*pebble.Options, *p
 		FS:                 vfs.Default,
 		FormatMajorVersion: pebble.FormatVirtualSSTables,
 		Cache:              cache,
+		BlockPropertyCollectors: []func() pebble.BlockPropertyCollector{
+			newScanKeyLengthCollector,
+		},
 	}
 	// Enable automatic compactions and apply all other Pebble defaults.
 	// EnsureDefaults leaves Cache alone because we already set it.

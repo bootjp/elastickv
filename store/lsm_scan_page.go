@@ -17,6 +17,7 @@ type pebbleScanPage struct {
 	seek     []byte
 	upper    []byte
 	previous []byte
+	repeated int
 	limit    int
 	ts       uint64
 	reverse  bool
@@ -85,18 +86,15 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 		rows: make([]*KVPair, 0, boundedScanResultCapacity(limit)), lookup: lookup,
 		limit: limit, ts: ts, reverse: reverse, keysOnly: keysOnly,
 	}
-	if err := s.fillScanPage(ctx, iter, &page, start, end); err != nil {
+	if err := s.fillScanPage(ctx, reader, iter, &page, start, end); err != nil {
 		return nil, err
 	}
 	return page.rows, nil
 }
 
-func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
-	first, step := iter.First, iter.Next
-	if page.reverse {
-		first, step = iter.Last, iter.Prev
-	}
-	for valid := first(); valid; valid = step() {
+func (s *pebbleStore) fillScanPage(ctx context.Context, reader pebble.Reader, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
+	first, step := scanIteration(iter, page.reverse)
+	for valid := first(); valid; {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
@@ -113,14 +111,30 @@ func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, p
 		if err := s.addPhysicalScanRow(ctx, page, iter, start); err != nil {
 			return err
 		}
+		if page.repeated == scanVersionSkipThreshold {
+			page.repeated++ // Try once per run, including when the probe falls back.
+			next, skipped, err := page.skipResolvedVersions(ctx, reader, iter, start, end)
+			if err != nil {
+				return err
+			}
+			if skipped {
+				valid = next
+				continue
+			}
+		}
+		valid = step()
 	}
-	if err := iter.Error(); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(iter.Error(), ctx.Err()); err != nil {
 		return errors.WithStack(err)
 	}
 	return s.scanEndPrefixes(ctx, page, start, end)
+}
+
+func scanIteration(iter *pebble.Iterator, reverse bool) (first, step func() bool) {
+	if reverse {
+		return iter.Last, iter.Prev
+	}
+	return iter.First, iter.Next
 }
 
 func (s *pebbleStore) scanEndPrefixes(ctx context.Context, page *pebbleScanPage, start, end []byte) error {
@@ -158,8 +172,10 @@ func (s *pebbleStore) addPhysicalScanRow(ctx context.Context, page *pebbleScanPa
 	}
 	previousKey, _ := decodeKeyView(page.previous)
 	if previousKey != nil && bytes.Equal(previousKey, key) {
+		page.repeated++
 		return nil // The visible version was resolved at the start of this run.
 	}
+	page.repeated = 0
 	current := iter
 	if !page.canUseScanVersion(previousKey, key, version) {
 		current = nil
