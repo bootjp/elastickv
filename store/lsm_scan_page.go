@@ -43,8 +43,8 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 		return []*KVPair{}, nil
 	}
 
-	// The scan and exact-key lookups must see the same physical snapshot,
-	// including any earlier writes in the active Raft entry.
+	// Start from the active Raft batch when the scan must include earlier
+	// staged writes in that entry.
 	var reader pebble.Reader
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		reader = scope.batch
@@ -76,7 +76,10 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 		return nil, errors.WithStack(err)
 	}
 	defer iter.Close()
-	lookup, err := reader.NewIter(nil)
+	// Batch.NewIter can capture a new DB sequence number on each call.
+	// Clone the primary iterator with unbounded options for exact lookups
+	// and page-end prefix recovery in the same DB and batch view.
+	lookup, err := iter.CloneWithContext(ctx, pebble.CloneOptions{IterOptions: &pebble.IterOptions{}})
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -86,13 +89,13 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 		rows: make([]*KVPair, 0, boundedScanResultCapacity(limit)), lookup: lookup,
 		limit: limit, ts: ts, reverse: reverse, keysOnly: keysOnly,
 	}
-	if err := s.fillScanPage(ctx, reader, iter, &page, start, end); err != nil {
+	if err := s.fillScanPage(ctx, iter, &page, start, end); err != nil {
 		return nil, err
 	}
 	return page.rows, nil
 }
 
-func (s *pebbleStore) fillScanPage(ctx context.Context, reader pebble.Reader, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
+func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
 	first, step := scanIteration(iter, page.reverse)
 	for valid := first(); valid; {
 		if err := ctx.Err(); err != nil {
@@ -113,7 +116,7 @@ func (s *pebbleStore) fillScanPage(ctx context.Context, reader pebble.Reader, it
 		}
 		if page.repeated == scanVersionSkipThreshold {
 			page.repeated++ // Try once per run, including when the probe falls back.
-			next, skipped, err := page.skipResolvedVersions(ctx, reader, iter, start, end)
+			next, skipped, err := page.skipResolvedVersions(ctx, iter, start, end)
 			if err != nil {
 				return err
 			}

@@ -52,11 +52,11 @@ func (*scanOtherKeyLengths) SyntheticSuffixIntersects([]byte, []byte) (bool, err
 // of the repeated key has already been accounted for. Between the first and
 // last possible encoding of that key, only other lengths can encode a different
 // logical key. Use the filter only inside this physical interval.
-func (p *pebbleScanPage) skipResolvedVersions(ctx context.Context, reader pebble.Reader, iter *pebble.Iterator, start, end []byte) (valid, skipped bool, err error) {
+func (p *pebbleScanPage) skipResolvedVersions(ctx context.Context, iter *pebble.Iterator, start, end []byte) (valid, skipped bool, err error) {
 	key, _ := decodeKeyView(p.previous)
 	lower, upper, resume := p.versionProbeBounds(key, iter.Key(), start, end)
 	if bytes.Compare(lower, upper) < 0 {
-		other, complete, err := probeOtherScanKey(ctx, reader, lower, upper, uint64(len(key))+timestampSize, p.reverse)
+		other, complete, err := probeOtherScanKey(ctx, iter, lower, upper, uint64(len(key))+timestampSize, p.reverse)
 		if err != nil || !complete {
 			return false, false, err
 		}
@@ -92,12 +92,16 @@ func (p *pebbleScanPage) versionProbeBounds(key, current, start, end []byte) (lo
 	return lower, upper, resume
 }
 
-func probeOtherScanKey(ctx context.Context, reader pebble.Reader, lower, upper []byte, length uint64, reverse bool) ([]byte, bool, error) {
+func probeOtherScanKey(ctx context.Context, iter *pebble.Iterator, lower, upper []byte, length uint64, reverse bool) ([]byte, bool, error) {
 	var filter scanOtherKeyLengths
 	filter.shorter.Init(scanKeyLengthsProperty, 0, length, nil)
 	filter.longer.Init(scanKeyLengthsProperty, length+1, math.MaxUint64, nil)
 	filters := [2]pebble.BlockPropertyFilter{&filter}
-	probe, err := reader.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper, PointKeyFilters: filters[:1]})
+	// The seek must be safe for the primary iterator's sequence number even
+	// when compaction changes which versions a newly opened iterator can see.
+	probe, err := iter.CloneWithContext(ctx, pebble.CloneOptions{IterOptions: &pebble.IterOptions{
+		LowerBound: lower, UpperBound: upper, PointKeyFilters: filters[:1],
+	}})
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}

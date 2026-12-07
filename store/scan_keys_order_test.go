@@ -139,7 +139,7 @@ func TestPebbleScanLongExclusiveEndBoundsPrefixProbes(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, lookup.Close()) })
 
 		page := pebbleScanPage{lookup: lookup, limit: 1, ts: ts, reverse: reverse}
-		require.NoError(t, disk.fillScanPage(t.Context(), snapshot, iter, &page, nil, end))
+		require.NoError(t, disk.fillScanPage(t.Context(), iter, &page, nil, end))
 		require.Empty(t, page.rows)
 		require.Less(t, lookup.Stats().ForwardSeekCount[pebble.InterfaceCall], 32,
 			"absent prefixes should share an empty physical range")

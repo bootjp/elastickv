@@ -8,7 +8,7 @@ Pebble orders `key || BE(^timestamp)` bytewise. The interval between two encodin
 
 Pebble records the minimum and maximum physical point-key lengths in each new SST data block. In the inclusive interval from `encodeKey(key, MaxUint64)` to `encodeKey(key, 0)`, a physical record with length `len(key)+8` necessarily starts with `key`. Its logical key is therefore already resolved. A bounded auxiliary iterator can skip blocks whose minimum and maximum both equal that length. A block containing other lengths remains eligible and its records are checked individually. Pebble also keeps SSTables with no such block property eligible. [Pebble iterator options](https://pkg.go.dev/github.com/cockroachdb/pebble/v2@v2.1.7#IterOptions)
 
-After a run of repeated versions, look for the first different physical record within the unresolved portion of the interval, in the original scan direction. Resume the original iterator with `SeekGE` or `SeekLT` at that record, or just outside the interval if exhausted. Bound the probe's linear work so an old SST, memtable, or mixed block can fall back to ordinary iteration. Create the auxiliary iterator from the same snapshot or indexed Raft batch as the main iterator.
+After a run of repeated versions, look for the first different physical record within the unresolved portion of the interval, in the original scan direction. Resume the original iterator with `SeekGE` or `SeekLT` at that record, or just outside the interval if exhausted. Bound the probe's linear work so an old SST, memtable, or mixed block can fall back to ordinary iteration. Clone the main iterator for both the probe and exact-key lookup. The clones inherit the same DB sequence number and the same view of the indexed Raft batch.
 
 ## Semantics and rollout
 

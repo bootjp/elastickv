@@ -67,6 +67,57 @@ func TestPebbleScanSkipsResolvedVersions(t *testing.T) {
 	}))
 }
 
+func TestPebbleScanVersionProbeUsesIndexedBatchReadView(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	disk, ok := st.(*pebbleStore)
+	require.True(t, ok)
+	const readTS = uint64(1) << 63
+	short := []byte("a")
+	hot := []byte{'a', 0x80, 0, 0, 0, 0, 0, 0}
+	require.NoError(t, st.PutAt(ctx, short, []byte("old"), readTS-256, 0))
+	require.NoError(t, st.PutAt(ctx, short, []byte("future"), readTS+1, 0))
+
+	require.NoError(t, disk.ApplyRaftEntry(ctx, 1, func(ctx context.Context) error {
+		batch := disk.raftEntryScopeFrom(ctx).batch
+		value := encodeValue([]byte("hot"), false, 0, encStateCleartext)
+		for delta := range uint64(129) {
+			require.NoError(t, batch.Set(encodeKey(hot, readTS-delta), value, nil))
+		}
+		readCtx := &scanCompactionContext{Context: ctx, afterOpen: func() {
+			// The short key's visible version sorts among the hot key's
+			// older versions. Delete it only after the scan opens its iterators.
+			compacted := make(chan error, 1)
+			go func() { compacted <- st.Compact(t.Context(), readTS+2) }()
+			require.NoError(t, <-compacted)
+			found, err := st.CommittedVersionAt(t.Context(), short, readTS-256)
+			require.NoError(t, err)
+			require.False(t, found)
+		}}
+		rows, err := st.ScanAt(readCtx, nil, nil, 2, readTS)
+		require.NoError(t, err)
+		require.Equal(t, []*KVPair{{Key: short, Value: []byte("old")}, {Key: hot, Value: []byte("hot")}}, rows)
+		return nil
+	}))
+}
+
+type scanCompactionContext struct {
+	context.Context
+	checks    int
+	afterOpen func()
+}
+
+func (c *scanCompactionContext) Err() error {
+	c.checks++
+	if c.checks == 3 { // Two entry checks precede the first iterator loop check.
+		c.afterOpen()
+	}
+	return c.Context.Err()
+}
+
 func TestPebbleScanResolvedVersionsFromLegacySST(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
