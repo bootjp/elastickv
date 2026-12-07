@@ -2424,7 +2424,7 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 	if err := s.applyMutationsBatch(b, mutations, commitTS, gateRegistration); err != nil {
 		return err
 	}
-	if err := s.stageRedisKeyIndex(s.db, b, mutations); err != nil {
+	if err := s.stageRedisKeyIndex(s.db, b, mutations, gateRegistration); err != nil {
 		return err
 	}
 

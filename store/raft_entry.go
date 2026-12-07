@@ -360,7 +360,7 @@ func (s *pebbleStore) stageRaftMutationData(scope *raftEntryScope, mutations []*
 	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
 		return nil, scope.fail(err)
 	}
-	if err := s.stageRedisKeyIndex(scope.batch, scope.batch, mutations); err != nil {
+	if err := s.stageRedisKeyIndex(scope.batch, scope.batch, mutations, false); err != nil {
 		return nil, scope.fail(err)
 	}
 	return encoded, nil

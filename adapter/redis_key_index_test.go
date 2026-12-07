@@ -15,19 +15,24 @@ import (
 
 type redisIndexTestEngine struct {
 	raftengine.Engine
-	term atomic.Uint64
+	term      atomic.Uint64
+	readFence func(context.Context) error
 }
 
-func (e *redisIndexTestEngine) State() raftengine.State                          { return raftengine.StateLeader }
-func (e *redisIndexTestEngine) VerifyLeader(context.Context) error               { return nil }
-func (e *redisIndexTestEngine) LinearizableRead(context.Context) (uint64, error) { return 1, nil }
+func (e *redisIndexTestEngine) State() raftengine.State            { return raftengine.StateLeader }
+func (e *redisIndexTestEngine) VerifyLeader(context.Context) error { return nil }
+func (e *redisIndexTestEngine) LinearizableRead(ctx context.Context) (uint64, error) {
+	if e.readFence != nil {
+		return 1, e.readFence(ctx)
+	}
+	return 1, nil
+}
 func (e *redisIndexTestEngine) Status() raftengine.Status {
 	return raftengine.Status{State: raftengine.StateLeader, Term: e.term.Load(), ConfigurationIndex: 1, AppliedIndex: 1}
 }
 
-func TestRedisKeyIndexBackfillAndScan(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
+func newRedisKeyIndexTestServer(t *testing.T, options ...RedisServerOption) (*RedisServer, store.MVCCStore, *redisIndexTestEngine) {
+	t.Helper()
 	st, err := store.NewPebbleStore(t.TempDir(), store.WithRedisKeyIndex())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -39,8 +44,15 @@ func TestRedisKeyIndexBackfillAndScan(t *testing.T) {
 		Routes:  []distribution.RouteDescriptor{{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive}},
 	}))
 	shards := kv.NewShardStore(routes, map[uint64]*kv.ShardGroup{1: {Engine: engine, Store: st}})
-	r := NewRedisServer(nil, "", shards, newLocalAdapterCoordinator(st), nil, nil, WithRedisKeyIndex())
+	r := NewRedisServer(nil, "", shards, newLocalAdapterCoordinator(st), nil, nil, append(options, WithRedisKeyIndex())...)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	return r, st, engine
+}
+
+func TestRedisKeyIndexBackfillAndScan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r, st, engine := newRedisKeyIndexTestServer(t)
 	expired := time.Now().Add(-time.Hour)
 	listMeta, err := store.MarshalListMeta(store.ListMeta{Len: 1})
 	require.NoError(t, err)
@@ -111,4 +123,39 @@ func TestRedisKeyIndexBackfillAndScan(t *testing.T) {
 	got, err = r.keysWithIndex(ctx, []byte("*"))
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("a\x00next"), []byte("fresh"), []byte("legacy-hash"), []byte("stream"), []byte("wide")}, got)
+}
+
+func TestRedisKeyIndexBuildPublishesAfterAdmissionFinishes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	var owner *redisTestOwnership
+	r, st, engine := newRedisKeyIndexTestServer(t, WithRedisRequestAdmission(func(ctx context.Context) (RequestOwnership, error) {
+		owner.ctx = context.WithValue(ctx, redisOwnershipTestKey{}, owner)
+		return owner, nil
+	}))
+	require.NoError(t, st.PutAt(ctx, []byte("legacy"), []byte("v"), 2, 0))
+	engine.readFence = func(ctx context.Context) error {
+		if ctx.Value(redisOwnershipTestKey{}) != owner || ctx.Value(redisOwnedRequestKey{}) == nil {
+			return errRedisAdmission
+		}
+		require.Zero(t, owner.finishes)
+		require.Zero(t, owner.joins)
+		return nil
+	}
+	view, ok := r.redisIndexView()
+	require.True(t, ok)
+	owner = &redisTestOwnership{onFinish: func() {
+		require.Nil(t, r.coveredRedisIndex())
+		owner.revoked.Store(true)
+	}}
+	require.ErrorIs(t, r.buildRedisKeyIndex(ctx, view), errRedisAdmission)
+	require.Equal(t, 1, owner.finishes)
+	require.Equal(t, 1, owner.joins)
+	require.Nil(t, r.coveredRedisIndex())
+
+	owner = &redisTestOwnership{onFinish: func() { require.Nil(t, r.coveredRedisIndex()) }}
+	require.NoError(t, r.buildRedisKeyIndex(ctx, view))
+	require.Equal(t, 1, owner.finishes)
+	require.Equal(t, 1, owner.joins)
+	require.NotNil(t, r.coveredRedisIndex())
 }

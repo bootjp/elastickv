@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -39,4 +40,36 @@ func TestRedisKeyIndexPreparedBatchAndRestore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("prepared")}, keys)
 	require.Equal(t, uint64(2), db.LastCommitTS())
+}
+
+func TestRedisKeyIndexBackfillRequiresWriterRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	registered := false
+	fixture := newRegGateStore(t, &registered, WithRedisKeyIndex())
+	db, ok := fixture.mvcc.(*pebbleStore)
+	require.True(t, ok)
+	view, ok := db.RedisKeyIndexView()
+	require.True(t, ok)
+	legacy := [][]byte{[]byte("legacy")}
+	require.ErrorIs(t, view.Backfill(ctx, legacy), ErrWriterNotRegistered)
+	nonce, err := db.nonceFactory.Next()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, binary.BigEndian.Uint64(nonce[4:]), "refused backfill must not issue a nonce")
+	keys, err := view.Scan(ctx, nil, nil, 3)
+	require.NoError(t, err)
+	require.Empty(t, keys)
+
+	require.NoError(t, db.ApplyMutationsRaftAt(ctx, []*KVPairMutation{
+		{Op: OpTypePut, Key: []byte("raft"), Value: []byte("v")},
+	}, nil, 2, 2, 1))
+	keys, err = view.Scan(ctx, nil, nil, 3)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("raft")}, keys)
+
+	registered = true
+	require.NoError(t, view.Backfill(ctx, legacy))
+	keys, err = view.Scan(ctx, nil, nil, 3)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("legacy"), []byte("raft")}, keys)
 }

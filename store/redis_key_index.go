@@ -53,7 +53,7 @@ func (v RedisKeyIndexView) Backfill(ctx context.Context, keys [][]byte) error {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		if err := s.stageRedisIndexCandidate(batch, batch, key); err != nil {
+		if err := s.stageRedisIndexCandidate(batch, batch, key, true); err != nil {
 			return err
 		}
 	}
@@ -120,7 +120,7 @@ func (v RedisKeyIndexView) Scan(ctx context.Context, start, end []byte, limit in
 // Candidate writes use one fixed MVCC version. The row expresses only that
 // a name may exist. It must never participate in data OCC or advertise a
 // data timestamp, and its presence does not prove visibility at any timestamp.
-func (s *pebbleStore) stageRedisKeyIndex(reader pebble.Reader, batch *pebble.Batch, mutations []*KVPairMutation) error {
+func (s *pebbleStore) stageRedisKeyIndex(reader pebble.Reader, batch *pebble.Batch, mutations []*KVPairMutation, gateRegistration bool) error {
 	if !s.redisKeyIndex {
 		return nil
 	}
@@ -136,7 +136,7 @@ func (s *pebbleStore) stageRedisKeyIndex(reader pebble.Reader, batch *pebble.Bat
 		if _, exists := staged[string(name)]; exists {
 			continue
 		}
-		if err := s.stageRedisIndexCandidate(reader, batch, name); err != nil {
+		if err := s.stageRedisIndexCandidate(reader, batch, name, gateRegistration); err != nil {
 			return errors.WithStack(errors.Mark(err, ErrRedisKeyIndexApply))
 		}
 		if staged == nil {
@@ -147,7 +147,7 @@ func (s *pebbleStore) stageRedisKeyIndex(reader pebble.Reader, batch *pebble.Bat
 	return nil
 }
 
-func (s *pebbleStore) stageRedisIndexCandidate(reader pebble.Reader, batch *pebble.Batch, name []byte) error {
+func (s *pebbleStore) stageRedisIndexCandidate(reader pebble.Reader, batch *pebble.Batch, name []byte, gateRegistration bool) error {
 	if len(name) > maxSnapshotStoredKeySize-len(RedisKeyIndexPrefix) {
 		// Keep valid data writes independent of the auxiliary key encoding.
 		// Such a database incarnation cannot serve indexed reads.
@@ -162,7 +162,7 @@ func (s *pebbleStore) stageRedisIndexCandidate(reader pebble.Reader, batch *pebb
 	if !errors.Is(err, pebble.ErrNotFound) {
 		return errors.WithStack(err)
 	}
-	value, state, err := s.encryptForKey(key, nil, 0, false)
+	value, state, err := s.encryptForKey(key, nil, 0, gateRegistration)
 	if err != nil {
 		return err
 	}

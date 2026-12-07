@@ -102,33 +102,46 @@ func (r *RedisServer) runRedisKeyIndexBuilder(ctx context.Context) {
 }
 
 func (r *RedisServer) buildRedisKeyIndex(ctx context.Context, view kv.RedisKeyIndexView) error {
-	ctx, read, closeRead, err := r.beginRedisIndexRead(ctx)
-	defer closeRead()
-	if err != nil {
+	var through uint64
+	var indexedCount int
+	if err := withRedisRequestOwnership(ctx, r.requestAdmission, func(owned context.Context) error {
+		var err error
+		through, indexedCount, err = r.backfillAndVerifyRedisKeyIndex(owned, view)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
-	}
-	legacy, err := r.localKeysPatternAt(ctx, read.request, read.snapshot, []byte("*"))
-	if err != nil {
-		return err
-	}
-	for batch := range slices.Chunk(legacy, redisIndexBatchKeys) {
-		if err := view.Index.Backfill(ctx, batch); err != nil {
-			return errors.Wrap(err, "backfill Redis key candidates")
-		}
-	}
-	if err := view.Index.BackfillPrepared(ctx, redisIndexBatchKeys); err != nil {
-		return errors.Wrap(err, "backfill prepared Redis key candidates")
-	}
-	indexedCount, err := r.verifyRedisKeyIndex(ctx, view, legacy, read)
-	if err != nil {
-		return err
 	}
 	if current, ok := r.redisIndexView(); !ok || current != view {
 		return errors.WithStack(store.ErrRedisKeyIndexViewChanged)
 	}
-	r.redisIndexCoverage.Store(&redisKeyIndexCoverage{view: view, through: read.snapshot.Timestamp()})
+	r.redisIndexCoverage.Store(&redisKeyIndexCoverage{view: view, through: through})
 	slog.InfoContext(ctx, "Redis key index ready", "keys", indexedCount)
 	return nil
+}
+
+func (r *RedisServer) backfillAndVerifyRedisKeyIndex(ctx context.Context, view kv.RedisKeyIndexView) (through uint64, indexedCount int, err error) {
+	ctx, read, closeRead, err := r.beginRedisIndexRead(ctx)
+	defer closeRead()
+	if err != nil {
+		return 0, 0, errors.WithStack(err)
+	}
+	legacy, err := r.localKeysPatternAt(ctx, read.request, read.snapshot, []byte("*"))
+	if err != nil {
+		return 0, 0, err
+	}
+	for batch := range slices.Chunk(legacy, redisIndexBatchKeys) {
+		if err := view.Index.Backfill(ctx, batch); err != nil {
+			return 0, 0, errors.Wrap(err, "backfill Redis key candidates")
+		}
+	}
+	if err := view.Index.BackfillPrepared(ctx, redisIndexBatchKeys); err != nil {
+		return 0, 0, errors.Wrap(err, "backfill prepared Redis key candidates")
+	}
+	indexedCount, err = r.verifyRedisKeyIndex(ctx, view, legacy, read)
+	return read.snapshot.Timestamp(), indexedCount, err
 }
 
 func (r *RedisServer) verifyRedisKeyIndex(ctx context.Context, view kv.RedisKeyIndexView, legacy [][]byte, read redisIndexRead) (int, error) {
