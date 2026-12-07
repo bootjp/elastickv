@@ -67,14 +67,11 @@ type baselineProbeIterator interface {
 // anything. Use an already-open, read-only offline store; opening it is outside
 // this function's contract. Only the in-tree Pebble backend is supported.
 //
-// Every retained MVCC version, tombstone and absolute TTL participates, including
-// expired versions and transaction history. ALL raw metadata participates too:
-// retention, migration, applied index, protected control records, writer registry
-// and encryption checkpoint. The exclusion allowlist is deliberately EMPTY.
-// Writer registry rows are replicated, and the checkpoint witnesses replicated
-// encryption state; neither is proven node-local. Sidecar nonce counters are
-// outside the DB image. Encrypted stores/values are explicitly unsupported, not
-// compared by nondeterministic ciphertext or silently omitted.
+// The digest covers retained MVCC history, including tombstones and expired
+// versions, and all raw metadata, including the writer registry and encryption
+// checkpoint. Valid Redis key index candidates are the sole exception: local
+// backfill can change them independently of the applied log. Sidecar nonce
+// counters are outside the DB image. This entry point rejects encrypted stores.
 func ProbeBootstrapBaseline(ctx context.Context, st MVCCStore) (BootstrapBaselineProbe, error) {
 	if ctx == nil {
 		return BootstrapBaselineProbe{}, errors.WithStack(ErrBootstrapBaselineInvalid)
@@ -103,8 +100,8 @@ func ProbeBootstrapBaseline(ctx context.Context, st MVCCStore) (BootstrapBaselin
 // caller owns the snapshot/DB lifetime and the same offline exclusivity contract
 // as ProbeBootstrapBaseline. It neither opens the DB nor closes the snapshot.
 // This permits a native offline reader to supply a snapshot from a read-only
-// Pebble open without constructing a write-capable MVCCStore. Encrypted rows
-// remain unsupported. No metadata (including encryption metadata) is excluded.
+// Pebble open without constructing a write-capable MVCCStore. The same digest
+// coverage and ciphertext restrictions apply as in ProbeBootstrapBaseline.
 func ProbeBootstrapBaselineSnapshot(ctx context.Context, snapshot *pebble.Snapshot) (BootstrapBaselineProbe, error) {
 	return probeBootstrapBaselineSnapshot(ctx, snapshot, nil)
 }
@@ -168,7 +165,8 @@ func (r *baselineProbeReader) row(key, value []byte) error {
 		}
 		r.result.MetadataRecords++
 	} else {
-		if err := r.version(key, value); err != nil {
+		include, err := r.version(key, value)
+		if err != nil || !include {
 			return err
 		}
 		r.result.MVCCVersions++
@@ -236,22 +234,34 @@ func baselineRetention(key, value []byte) error {
 	return err
 }
 
-func (r *baselineProbeReader) version(encodedKey, value []byte) error {
+// version validates the row and reports whether to include it in the digest.
+func (r *baselineProbeReader) version(encodedKey, value []byte) (bool, error) {
 	if len(encodedKey) < timestampSize {
-		return errors.Wrap(ErrBootstrapBaselineInvalid, "truncated MVCC key")
+		return false, errors.Wrap(ErrBootstrapBaselineInvalid, "truncated MVCC key")
 	}
 	key, ts := decodeKeyView(encodedKey)
 	decoded, err := decodeValueView(value)
 	if err != nil {
-		return errors.Wrap(err, "baseline MVCC value")
+		return false, errors.Wrap(err, "baseline MVCC value")
 	}
 	if decoded.EncState != encStateCleartext {
-		return errors.Wrap(ErrBootstrapBaselineUnsupported, "encrypted MVCC value")
+		return false, errors.Wrap(ErrBootstrapBaselineUnsupported, "encrypted MVCC value")
+	}
+	if bytes.HasPrefix(key, []byte(RedisKeyIndexPrefix)) {
+		return false, validateBaselineRedisIndexCandidate(key, ts, decoded)
 	}
 	if bytes.Equal(key, MigrationConfigurationIndexKey()) {
-		return r.configurationVersion(ts, decoded)
+		return true, r.configurationVersion(ts, decoded)
 	}
-	return r.transactionVersion(key, ts, decoded.Tombstone)
+	return true, r.transactionVersion(key, ts, decoded.Tombstone)
+}
+
+func validateBaselineRedisIndexCandidate(key []byte, ts uint64, value storedValue) error {
+	if ts != redisIndexCandidateTS || value.Tombstone || value.ExpireAt != 0 ||
+		len(value.Value) != 0 || len(key) > maxSnapshotStoredKeySize {
+		return errors.Wrap(ErrBootstrapBaselineInvalid, "malformed Redis key index candidate")
+	}
+	return nil
 }
 
 func (r *baselineProbeReader) configurationVersion(ts uint64, value storedValue) error {
@@ -299,7 +309,7 @@ func (r *baselineProbeReader) transactionVersion(key []byte, ts uint64, tombston
 func baselinePendingKey(key []byte) bool {
 	// Migration shadow rows may contain prepared locks/intents. Without the
 	// migration owner's resolution evidence, refuse live shadow state too.
-	for _, prefix := range []string{"!txn|lock|", "!txn|int|", "!dist|migstage|", "!migstage|"} {
+	for _, prefix := range []string{"!txn|lock|", "!txn|int|", "!dist|migstage|", migrationStagedKeyPrefix} {
 		if bytes.HasPrefix(key, []byte(prefix)) {
 			return true
 		}

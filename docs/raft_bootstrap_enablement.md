@@ -118,6 +118,13 @@ proposals from all members; retain the agreed proposal as `/ops/expected.json`.
 Any different cut, role, data digest or watermark requires investigation before
 migration. Do not edit evidence or normalize a differing cut.
 
+Redis key index candidates are rebuilt from local data and can differ between
+members at the same applied cut. The probe validates their format and
+authenticates encrypted rows, then excludes these candidates from the agreed
+data digest and MVCC version count. All retained authoritative MVCC rows and
+raw metadata still participate. Preparation and resume still compare physical
+rows against each member's original image, including its candidates.
+
 Collect the public signed probes and assemble one manifest:
 
 ```sh

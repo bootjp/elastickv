@@ -41,12 +41,8 @@ func (s *pebbleStore) stagePreparedMutations(ctx context.Context, scope *raftEnt
 	if err := s.checkApplyConflictsWith(ctx, scope.batch, scope.hasCommitsAfter, conflicts, readKeys, startTS, true); err != nil {
 		return scope.failUnlessVerdict(err)
 	}
-	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
-	if err != nil {
-		return scope.failUnlessVerdict(err)
-	}
-	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
-		return scope.fail(err)
+	if _, err := s.stageRaftMutationData(scope, mutations, commitTS); err != nil {
+		return err
 	}
 	scope.observe(commitTS, true)
 	return nil

@@ -39,7 +39,7 @@ func (r *RedisServer) keys(conn redcon.Conn, cmd redcon.Command) {
 			writeRedisError(conn, err)
 			return
 		}
-		keys, err := r.visibleKeys(pattern, r.handlerContext(conn))
+		keys, err := r.keysWithIndex(r.handlerContext(conn), pattern)
 		if err != nil {
 			writeRedisError(conn, err)
 			return
@@ -155,8 +155,6 @@ func streamMetaScanStart(userPrefix []byte) []byte {
 }
 
 func (r *RedisServer) localKeysPattern(pattern []byte, requestContexts ...context.Context) ([][]byte, error) {
-	start, end := patternScanBounds(pattern)
-	keyset := map[string][]byte{}
 	ctx := r.redisContext(requestContexts...)
 	request, ok := kv.ReadRequestFromContext(ctx)
 	if !ok {
@@ -171,7 +169,12 @@ func (r *RedisServer) localKeysPattern(pattern []byte, requestContexts ...contex
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	return r.localKeysPatternAt(ctx, request, snapshot, pattern)
+}
 
+func (r *RedisServer) localKeysPatternAt(ctx context.Context, request *kv.ReadRequest, snapshot kv.ReadSnapshot, pattern []byte) ([][]byte, error) {
+	start, end := patternScanBounds(pattern)
+	keyset := map[string][]byte{}
 	mergeScannedKeys := func(scanStart, scanEnd []byte) error {
 		return collectUserKeysInRange(ctx, request, snapshot, scanStart, scanEnd, pattern, keyset)
 	}

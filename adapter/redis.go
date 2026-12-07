@@ -146,15 +146,18 @@ const (
 )
 
 type RedisServer struct {
-	listen      net.Listener
-	store       store.MVCCStore
-	coordinator kv.Coordinator
-	readTracker *kv.ActiveTimestampTracker
-	pubsub      *redisPubSub
-	scriptMu    sync.RWMutex
-	scriptCache map[string]string
-	luaPool     *luaStatePool
-	luaPoolOnce sync.Once
+	listen               net.Listener
+	store                store.MVCCStore
+	coordinator          kv.Coordinator
+	readTracker          *kv.ActiveTimestampTracker
+	redisKeyIndexEnabled bool
+	redisIndexCoverage   atomic.Pointer[redisKeyIndexCoverage]
+	redisIndexCursors    redisIndexCursors
+	pubsub               *redisPubSub
+	scriptMu             sync.RWMutex
+	scriptCache          map[string]string
+	luaPool              *luaStatePool
+	luaPoolOnce          sync.Once
 	// luaPoolMaxIdle is the configured cap on idle pooled *lua.LStates.
 	// Set via WithLuaPoolMaxIdle before NewRedisServer materializes the
 	// pool; getLuaPool falls back to DefaultLuaPoolMaxIdle when the
@@ -856,6 +859,18 @@ func (r *RedisServer) RegisterLuaPoolMetrics(registerer prometheus.Registerer) e
 }
 
 func (r *RedisServer) Run() error {
+	if r.redisKeyIndexEnabled {
+		ctx, cancel := context.WithCancel(r.baseCtx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.runRedisKeyIndexBuilder(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	err := redcon.Serve(r.listen,
 		r.handleRedisCommand,
 		func(conn redcon.Conn) bool {

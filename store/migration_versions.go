@@ -14,6 +14,7 @@ import (
 // transport. Transfer checks include a full-key cursor; this is not a limit
 // on ordinary writes, which retain their existing admission semantics.
 const MigrationPagePayloadBudget = 63 << 20
+const migrationStagedKeyPrefix = "!migstage|"
 
 func MigrationVersionFitsTransfer(key, value []byte) bool {
 	const cursorAndFramingBytes = 128

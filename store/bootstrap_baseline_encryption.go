@@ -62,10 +62,9 @@ func (d *OfflineBaselineDecoder) canonicalStoredValue(key, value []byte) ([]byte
 	return encodeValue(plain, sv.Tombstone, sv.ExpireAt, encStateCleartext), nil
 }
 
-// ProbeBootstrapBaselineSnapshotWithDecoder hashes every authenticated logical
-// row with the SAME framing as the plaintext full-history probe. Only physical
-// encryption/compression encoding is normalized. Nothing is excluded: TTL,
-// tombstones, all MVCC history, raw metadata, control records and registry remain.
+// ProbeBootstrapBaselineSnapshotWithDecoder authenticates each row before
+// applying the plaintext probe's validation and digest coverage. Valid local
+// Redis key index candidates are excluded only after authentication.
 func ProbeBootstrapBaselineSnapshotWithDecoder(ctx context.Context, snapshot *pebble.Snapshot, decoder *OfflineBaselineDecoder) (BootstrapBaselineProbe, error) {
 	if decoder == nil {
 		return BootstrapBaselineProbe{}, errors.WithStack(ErrBootstrapBaselineUnsupported)
