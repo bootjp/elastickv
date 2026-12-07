@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	stderrors "errors"
+	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -6544,6 +6545,11 @@ func (s *ShardStore) GroupCommittedTimestampFloor(ctx context.Context, groupID u
 	defer cancel()
 	readIndex, err := linearizableReadEngineCtx(readCtx, engine)
 	if err != nil {
+		// Preserve the typed transfer signal so protocol adapters can return a
+		// leadership error for a read fence rejected before dispatch.
+		if errors.Is(err, raftengine.ErrLeadershipTransferInProgress) {
+			return 0, fmt.Errorf("fence data group %d leader: %w: %w", groupID, err, ErrTSOCommitFloorUnavailable)
+		}
 		return 0, errors.Wrapf(ErrTSOCommitFloorUnavailable,
 			"fence data group %d leader: %v", groupID, err)
 	}
