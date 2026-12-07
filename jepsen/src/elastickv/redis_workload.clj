@@ -123,6 +123,16 @@
     (assoc result :type :info)
     result))
 
+(defn- with-read-fence-outcome [op invoke!]
+  (try
+    (invoke!)
+    (catch clojure.lang.ExceptionInfo e
+      (if (and (= :err (:prefix (ex-data e)))
+               (= "ERR read fence unavailable" (.getMessage e)))
+        ;; Keep the outcome indeterminate across proxy and dispatch retries.
+        (assoc op :type :info :error :read-fence-unavailable)
+        (throw e)))))
+
 (defrecord ElastickvRedisClient [node->port conn]
   client/Client
   (open! [this test node]
@@ -141,12 +151,13 @@
 
   (invoke! [this test op]
     (let [conn (:conn this)]
-      (preserve-unknown-leader-outcome
-        (rc/with-exceptions op #{}
-          (rc/with-conn conn
-            (if (< 1 (count (:value op)))
-              (apply-multi-op! conn op)
-              (apply-single-op! conn op))))))))
+      (with-read-fence-outcome op
+        #(preserve-unknown-leader-outcome
+           (rc/with-exceptions op #{}
+             (rc/with-conn conn
+               (if (< 1 (count (:value op)))
+                 (apply-multi-op! conn op)
+                 (apply-single-op! conn op)))))))))
 
 (defn elastickv-append-workload
   "Append workload that reuses jepsen-io/redis logic but targets elastickv."
