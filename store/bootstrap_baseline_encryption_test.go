@@ -120,7 +120,7 @@ func TestEncryptedBaselineAuthenticatesRedisIndexCandidates(t *testing.T) {
 	key := encodeKey(RedisKeyIndexKey([]byte("candidate")), redisIndexCandidateTS)
 	body, state, err := s.encryptForKey(key, nil, 0, false)
 	require.NoError(t, err)
-	require.Equal(t, byte(encStateEncrypted), state)
+	require.Equal(t, encStateEncrypted, state)
 	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
 	require.Equal(t, before, encryptedBaselineProof(t, s, d))
 

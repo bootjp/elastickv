@@ -133,7 +133,8 @@ func TestBootstrapBaselineProbeIgnoresReplicaLocalRedisIndexCandidates(t *testin
 	a := newBaselineProbeStore(t)
 	st, err := NewPebbleStore(t.TempDir(), WithRedisKeyIndex())
 	require.NoError(t, err)
-	b := st.(*pebbleStore)
+	b, ok := st.(*pebbleStore)
+	require.True(t, ok)
 	t.Cleanup(func() { require.NoError(t, b.Close()) })
 	require.NoError(t, b.SetDurableAppliedIndex(100))
 
