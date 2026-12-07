@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
@@ -72,6 +74,9 @@ func prepareRedisServer(ctx context.Context, lc *net.ListenConfig, redisAddr str
 	if deltaCompactor != nil {
 		redisOpts = append(redisOpts, adapter.WithRedisCompactor(deltaCompactor))
 	}
+	if redisKeyIndexEnabled() {
+		redisOpts = append(redisOpts, adapter.WithRedisKeyIndex())
+	}
 	redisServer := adapter.NewRedisServer(redisL, redisAddr, shardStore, coordinate, leaderRedis, relay, redisOpts...)
 	if dialOptions := shardStore.InternalGRPCDialOptions(); dialOptions != nil {
 		if err := redisServer.SetInternalGRPCDialOptions(dialOptions); err != nil {
@@ -91,6 +96,15 @@ func prepareRedisServer(ctx context.Context, lc *net.ListenConfig, redisAddr str
 		slog.Warn("failed to register lua pool metrics; pool counters will be invisible in Prometheus", "err", err)
 	}
 	return redisServer, deltaCompactor, redisL, nil
+}
+
+func redisKeyIndexEnabled() bool {
+	setting, present := os.LookupEnv("ELASTICKV_REDIS_KEY_INDEX")
+	if !present {
+		return true
+	}
+	enabled, _ := strconv.ParseBool(setting)
+	return enabled
 }
 
 func runRedisServer(ctx context.Context, eg *errgroup.Group, redisServer *adapter.RedisServer, deltaCompactor *adapter.DeltaCompactor) {

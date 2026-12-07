@@ -299,7 +299,7 @@ func (r *baselineProbeReader) transactionVersion(key []byte, ts uint64, tombston
 func baselinePendingKey(key []byte) bool {
 	// Migration shadow rows may contain prepared locks/intents. Without the
 	// migration owner's resolution evidence, refuse live shadow state too.
-	for _, prefix := range []string{"!txn|lock|", "!txn|int|", "!dist|migstage|", "!migstage|"} {
+	for _, prefix := range []string{"!txn|lock|", "!txn|int|", "!dist|migstage|", migrationStagedKeyPrefix} {
 		if bytes.HasPrefix(key, []byte(prefix)) {
 			return true
 		}

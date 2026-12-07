@@ -601,9 +601,9 @@ func (r *RedisServer) typeCmd(conn redcon.Conn, cmd redcon.Command) {
 	conn.WriteString(string(typ))
 }
 
-func parseScanArgs(args [][]byte) (int, []byte, int, error) {
-	cursor, err := strconv.Atoi(string(args[1]))
-	if err != nil || cursor < 0 {
+func parseScanArgs(args [][]byte) (uint64, []byte, int, error) {
+	cursor, err := strconv.ParseUint(string(args[1]), 10, 64)
+	if err != nil {
 		return 0, nil, 0, errors.New("ERR invalid cursor")
 	}
 
@@ -628,9 +628,9 @@ func parseScanArgs(args [][]byte) (int, []byte, int, error) {
 	return cursor, pattern, count, nil
 }
 
-func writeScanReply(conn redcon.Conn, next int, keys [][]byte) {
+func writeScanReply(conn redcon.Conn, next string, keys [][]byte) {
 	conn.WriteArray(redisPairWidth)
-	conn.WriteBulkString(strconv.Itoa(next))
+	conn.WriteBulkString(next)
 	conn.WriteArray(len(keys))
 	for _, key := range keys {
 		conn.WriteBulk(key)
@@ -647,24 +647,32 @@ func (r *RedisServer) scan(conn redcon.Conn, cmd redcon.Command) {
 		writeRedisError(conn, err)
 		return
 	}
+	if r.tryIndexedScan(conn, cursor, pattern, count) {
+		return
+	}
+	offset, err := strconv.Atoi(string(cmd.Args[1]))
+	if err != nil {
+		writeRedisError(conn, errors.New("ERR invalid cursor"))
+		return
+	}
 
 	keys, err := r.visibleKeys(pattern, r.handlerContext(conn))
 	if err != nil {
 		writeRedisError(conn, err)
 		return
 	}
-	if cursor >= len(keys) {
-		writeScanReply(conn, 0, nil)
+	if offset >= len(keys) {
+		writeScanReply(conn, "0", nil)
 		return
 	}
 
-	end := minRedisInt(cursor+count, len(keys))
+	end := offset + minRedisInt(count, len(keys)-offset)
 	next := 0
 	if end < len(keys) {
 		next = end
 	}
 
-	writeScanReply(conn, next, keys[cursor:end])
+	writeScanReply(conn, strconv.Itoa(next), keys[offset:end])
 }
 
 func (r *RedisServer) publish(conn redcon.Conn, cmd redcon.Command) {

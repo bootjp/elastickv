@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
@@ -322,6 +323,8 @@ type pebbleStore struct {
 	// dropped observation can never change stored bytes or apply
 	// determinism.
 	encryptionObserver EncryptionObserver
+	redisKeyIndex      bool
+	redisIndexTooLarge atomic.Bool
 }
 
 // Ensure pebbleStore implements MVCCStore and RetentionController.
@@ -2419,6 +2422,9 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 	}
 
 	if err := s.applyMutationsBatch(b, mutations, commitTS, gateRegistration); err != nil {
+		return err
+	}
+	if err := s.stageRedisKeyIndex(s.db, b, mutations); err != nil {
 		return err
 	}
 

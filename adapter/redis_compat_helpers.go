@@ -1492,14 +1492,24 @@ func (r *RedisServer) visibleKeys(pattern []byte, requestContexts ...context.Con
 	if err != nil {
 		return nil, err
 	}
-	visible := make([][]byte, 0, len(keys))
 	readTS, err := r.snapshotReadTS(r.redisContext(requestContexts...))
 	if err != nil {
 		return nil, err
 	}
+	visible, err := r.filterVisibleKeysAt(r.redisContext(requestContexts...), keys, readTS)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(visible, func(i, j int) bool {
+		return string(visible[i]) < string(visible[j])
+	})
+	return visible, nil
+}
+
+func (r *RedisServer) filterVisibleKeysAt(ctx context.Context, keys [][]byte, readTS uint64) ([][]byte, error) {
+	visible := make([][]byte, 0, len(keys))
 	for _, key := range keys {
-		ok, err := r.logicalExistsAt(r.redisContext(requestContexts...),
-			key, readTS)
+		ok, err := r.logicalExistsAt(ctx, key, readTS)
 		if err != nil {
 			return nil, err
 		}
@@ -1507,9 +1517,6 @@ func (r *RedisServer) visibleKeys(pattern []byte, requestContexts ...context.Con
 			visible = append(visible, key)
 		}
 	}
-	sort.Slice(visible, func(i, j int) bool {
-		return string(visible[i]) < string(visible[j])
-	})
 	return visible, nil
 }
 

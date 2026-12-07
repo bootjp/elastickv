@@ -186,7 +186,7 @@ func validateExternalTypedMigrationKey(key []byte) error {
 	}
 	// Keep these logical-key guards aligned with distribution's migration-only
 	// control namespaces. Raw store metadata is decoded separately above.
-	for _, prefix := range []string{"!dist|migstage|", "!migstage|", "!migwrite|", "!migfence|", "!dist|meta|ownership_partition/"} {
+	for _, prefix := range []string{"!dist|migstage|", migrationStagedKeyPrefix, "!migwrite|", "!migfence|", "!dist|meta|ownership_partition/"} {
 		if bytes.HasPrefix(key, []byte(prefix)) {
 			return errors.WithStack(ErrExternalSnapshotMigrationState)
 		}

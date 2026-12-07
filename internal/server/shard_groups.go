@@ -127,6 +127,7 @@ func buildShardGroups(
 		keystore:                 keystore,
 		sidecarPath:              sidecarPath,
 		encWiring:                encWiring,
+		redisKeyIndex:            redisKeyIndexForGroups(groups),
 		routeEngine:              routeEngine,
 		applyObservers:           applyObservers,
 		bootstrapSpecs:           bootstrapSpecs,
@@ -170,9 +171,22 @@ type shardGroupBuilder struct {
 	keystore                 *encryption.Keystore
 	sidecarPath              string
 	encWiring                encryptionwiring.WriteWiring
+	redisKeyIndex            bool
 	routeEngine              *distribution.Engine
 	applyObservers           []kv.ApplyObserver
 	bootstrapSpecs           map[uint64]*clusterbootstrap.GroupBootstrapSpec
+}
+
+func redisKeyIndexForGroups(groups []noderuntime.GroupSpec) bool {
+	return redisKeyIndexEnabled() && len(noderuntime.DataGroupIDs(groups)) == 1
+}
+
+func (b shardGroupBuilder) dataGroupPebbleOptions() []store.PebbleStoreOption {
+	opts := b.encWiring.PebbleOptions()
+	if b.redisKeyIndex {
+		return append(opts, store.WithRedisKeyIndex())
+	}
+	return opts
 }
 
 func (b shardGroupBuilder) build(group noderuntime.GroupSpec) (*clusterbootstrap.GroupRuntime, *kv.ShardGroup, error) {
@@ -216,7 +230,7 @@ func (b shardGroupBuilder) buildDataGroup(
 	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group.ID)
 	}
-	st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"), b.encWiring.PebbleOptions()...)
+	st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"), b.dataGroupPebbleOptions()...)
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to open pebble fsm store for group %d", group.ID)
 	}

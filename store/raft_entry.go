@@ -341,18 +341,29 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 	if err := s.checkRaftEntryMutationConflicts(ctx, scope, mutations, readKeys, startTS, commitTS, fenced); err != nil {
 		return scope.failUnlessVerdict(err)
 	}
-	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
+	encoded, err := s.stageRaftMutationData(scope, mutations, commitTS)
 	if err != nil {
-		return scope.failUnlessVerdict(err)
-	}
-	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
-		return scope.fail(err)
+		return err
 	}
 	if err := captureStagedMigrationMutations(scope, encoded); err != nil {
 		return scope.fail(err)
 	}
 	scope.observe(commitTS, true)
 	return nil
+}
+
+func (s *pebbleStore) stageRaftMutationData(scope *raftEntryScope, mutations []*KVPairMutation, commitTS uint64) ([]encodedMutation, error) {
+	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
+	if err != nil {
+		return nil, scope.failUnlessVerdict(err)
+	}
+	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
+		return nil, scope.fail(err)
+	}
+	if err := s.stageRedisKeyIndex(scope.batch, scope.batch, mutations); err != nil {
+		return nil, scope.fail(err)
+	}
+	return encoded, nil
 }
 
 func (s *pebbleStore) checkRaftEntryMutationConflicts(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64, fenced bool) error {
@@ -380,12 +391,8 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	if err := s.checkApplyConflictsWith(ctx, scope.batch, scope.hasCommitsAfter, mutations, readKeys, startTS, true); err != nil {
 		return scope.failUnlessVerdict(err)
 	}
-	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
-	if err != nil {
-		return scope.failUnlessVerdict(err)
-	}
-	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
-		return scope.fail(err)
+	if _, err := s.stageRaftMutationData(scope, mutations, commitTS); err != nil {
+		return err
 	}
 	scope.observe(commitTS, false)
 	return nil
