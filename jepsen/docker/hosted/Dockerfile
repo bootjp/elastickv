@@ -10,7 +10,14 @@ RUN go env -w GOPROXY=https://golang.flatt.tech
 COPY --from=java /opt/java/openjdk /opt/java/openjdk
 ENV JAVA_HOME=/opt/java/openjdk
 ENV PATH="/opt/java/openjdk/bin:${PATH}"
-RUN java --list-modules | grep -q '^jdk.random@'
+# Exercise the generator used by jepsen.random on the copied runtime.
+RUN java --source 21 /dev/stdin <<'JAVA'
+class CheckJepsenRandom {
+    public static void main(String[] args) {
+        java.util.random.RandomGeneratorFactory.of("L64X128MixRandom").create(0L).nextLong();
+    }
+}
+JAVA
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       openssh-server sudo rsync curl netcat-openbsd iptables iproute2 \
