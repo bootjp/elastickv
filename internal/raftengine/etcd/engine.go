@@ -3295,8 +3295,6 @@ func (e *Engine) applyConfChangeCommitted(entry raftpb.Entry) error {
 		return err
 	}
 	e.applyConfigChange(cc.GetType(), cc.GetNodeId(), cc.GetContext(), plan.index, plan.confState)
-	e.clearPendingConfChange(plan.index)
-	e.setApplied(plan.index)
 	return nil
 }
 
@@ -3320,8 +3318,6 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 		return err
 	}
 	e.applyConfigChangeV2(cc, plan.index, plan.confState)
-	e.clearPendingConfChange(plan.index)
-	e.setApplied(plan.index)
 	return nil
 }
 
@@ -3506,6 +3502,8 @@ func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposa
 // synchronization is needed.
 func (e *Engine) applyConfigChange(changeType raftpb.ConfChangeType, nodeID uint64, context []byte, index uint64, confState raftpb.ConfState) {
 	e.publishConfigChange(changeType, nodeID, context, index, confState)
+	e.clearPendingConfChange(index)
+	e.setApplied(index)
 	e.resolveConfigChange(index, context)
 	e.alarmIfJoinedAsVoter(confState)
 }
@@ -3520,6 +3518,8 @@ func (e *Engine) publishConfigChange(changeType raftpb.ConfChangeType, nodeID ui
 
 func (e *Engine) applyConfigChangeV2(cc raftpb.ConfChangeV2, index uint64, confState raftpb.ConfState) {
 	e.publishConfigChangeV2(cc, index, confState)
+	e.clearPendingConfChange(index)
+	e.setApplied(index)
 	e.resolveConfigChange(index, cc.GetContext())
 	e.alarmIfJoinedAsVoter(confState)
 }
@@ -5273,6 +5273,9 @@ func (e *Engine) resolveConfigChange(index uint64, context []byte) {
 	if !ok {
 		return
 	}
+	// A caller may immediately use this index to promote the learner. Publish
+	// its configuration and peer progress together before waking the caller.
+	e.refreshStatus()
 	req.done <- adminResult{
 		index: index,
 		peer:  peer,

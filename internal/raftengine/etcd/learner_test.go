@@ -495,13 +495,8 @@ func TestPromoteLearnerRejectsNotCaughtUp(t *testing.T) {
 
 	addIndex, err := leader.engine.AddLearner(ctx, nodes[1].peer.ID, nodes[1].peer.Address, 0)
 	require.NoError(t, err)
+	require.Equal(t, addIndex, leader.engine.Status().ConfigurationIndex)
 
-	// PromoteLearner reads the published Status snapshot. Configuration can
-	// already show the new member before Status reflects its config index.
-	require.Eventually(t, func() bool {
-		status := leader.engine.Status()
-		return status.ConfigurationIndex == addIndex && status.PerPeer[nodes[1].peer.NodeID].IsLearner
-	}, 5*time.Second, 20*time.Millisecond)
 	// Demand catch-up to a future index that has not been committed.
 	const unreachableIndex = uint64(1 << 60)
 	_, err = leader.engine.PromoteLearner(ctx, nodes[1].peer.ID, addIndex, unreachableIndex, false)
