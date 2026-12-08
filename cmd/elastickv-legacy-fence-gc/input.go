@@ -130,7 +130,7 @@ func readSmallFile(path string) ([]byte, error) {
 }
 
 func readBoundedFile(path string, maxBytes int) (_ []byte, err error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) // #nosec G703 -- The operator selects this local input file.
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
