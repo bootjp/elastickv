@@ -382,8 +382,10 @@ func TestSQSFIFODelayMultiGroupPrimaryReplyLoss(t *testing.T) {
 		}
 	}
 	for ordinal, id := range ids[:2] {
+		// An empty short poll is allowed when its partition scan budget
+		// expires. Exercise recovery with a bounded long poll instead.
 		status, out = f.call(t, ctx, sqsReceiveMessageTarget, map[string]any{
-			"QueueUrl": url, "MaxNumberOfMessages": 10, "VisibilityTimeout": 60, "WaitTimeSeconds": 0,
+			"QueueUrl": url, "MaxNumberOfMessages": 10, "VisibilityTimeout": 60, "WaitTimeSeconds": 3,
 		})
 		require.Equal(t, http.StatusOK, status, out)
 		messages, ok := out["Messages"].([]any)

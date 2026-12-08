@@ -495,7 +495,7 @@ func TestPromoteLearnerRejectsNotCaughtUp(t *testing.T) {
 
 	addIndex, err := leader.engine.AddLearner(ctx, nodes[1].peer.ID, nodes[1].peer.Address, 0)
 	require.NoError(t, err)
-	waitForConfigSize(t, leader.engine, 2)
+	require.Equal(t, addIndex, leader.engine.Status().ConfigurationIndex)
 
 	// Demand catch-up to a future index that has not been committed.
 	const unreachableIndex = uint64(1 << 60)

@@ -17,6 +17,7 @@ type pebbleScanPage struct {
 	seek     []byte
 	upper    []byte
 	previous []byte
+	repeated int
 	limit    int
 	ts       uint64
 	reverse  bool
@@ -42,8 +43,8 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 		return []*KVPair{}, nil
 	}
 
-	// The scan and exact-key lookups must see the same physical snapshot,
-	// including any earlier writes in the active Raft entry.
+	// Start from the active Raft batch when the scan must include earlier
+	// staged writes in that entry.
 	var reader pebble.Reader
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		reader = scope.batch
@@ -75,7 +76,10 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 		return nil, errors.WithStack(err)
 	}
 	defer iter.Close()
-	lookup, err := reader.NewIter(nil)
+	// Batch.NewIter can capture a new DB sequence number on each call.
+	// Clone the primary iterator with unbounded options for exact lookups
+	// and page-end prefix recovery in the same DB and batch view.
+	lookup, err := iter.CloneWithContext(ctx, pebble.CloneOptions{IterOptions: &pebble.IterOptions{}})
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -92,11 +96,8 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 }
 
 func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
-	first, step := iter.First, iter.Next
-	if page.reverse {
-		first, step = iter.Last, iter.Prev
-	}
-	for valid := first(); valid; valid = step() {
+	first, step := scanIteration(iter, page.reverse)
+	for valid := first(); valid; {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
@@ -113,14 +114,30 @@ func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, p
 		if err := s.addPhysicalScanRow(ctx, page, iter, start); err != nil {
 			return err
 		}
+		if page.repeated == scanVersionSkipThreshold {
+			page.repeated++ // Try once per run, including when the probe falls back.
+			next, skipped, err := page.skipResolvedVersions(ctx, iter, start, end)
+			if err != nil {
+				return err
+			}
+			if skipped {
+				valid = next
+				continue
+			}
+		}
+		valid = step()
 	}
-	if err := iter.Error(); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(iter.Error(), ctx.Err()); err != nil {
 		return errors.WithStack(err)
 	}
 	return s.scanEndPrefixes(ctx, page, start, end)
+}
+
+func scanIteration(iter *pebble.Iterator, reverse bool) (first, step func() bool) {
+	if reverse {
+		return iter.Last, iter.Prev
+	}
+	return iter.First, iter.Next
 }
 
 func (s *pebbleStore) scanEndPrefixes(ctx context.Context, page *pebbleScanPage, start, end []byte) error {
@@ -158,8 +175,10 @@ func (s *pebbleStore) addPhysicalScanRow(ctx context.Context, page *pebbleScanPa
 	}
 	previousKey, _ := decodeKeyView(page.previous)
 	if previousKey != nil && bytes.Equal(previousKey, key) {
+		page.repeated++
 		return nil // The visible version was resolved at the start of this run.
 	}
+	page.repeated = 0
 	current := iter
 	if !page.canUseScanVersion(previousKey, key, version) {
 		current = nil

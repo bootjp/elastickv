@@ -416,6 +416,9 @@ type Engine struct {
 	snapshotRestoring    atomic.Bool
 	statusObservedMonoNs atomic.Int64
 	readinessFailed      atomic.Bool
+	// The Raft owner can publish a leadership change while applying a Ready.
+	// Only the normal refresh boundary may fail the remaining requests.
+	leadershipLossPending bool
 
 	leaderReady  chan struct{}
 	leaderOnce   sync.Once
@@ -3295,8 +3298,6 @@ func (e *Engine) applyConfChangeCommitted(entry raftpb.Entry) error {
 		return err
 	}
 	e.applyConfigChange(cc.GetType(), cc.GetNodeId(), cc.GetContext(), plan.index, plan.confState)
-	e.clearPendingConfChange(plan.index)
-	e.setApplied(plan.index)
 	return nil
 }
 
@@ -3320,8 +3321,6 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 		return err
 	}
 	e.applyConfigChangeV2(cc, plan.index, plan.confState)
-	e.clearPendingConfChange(plan.index)
-	e.setApplied(plan.index)
 	return nil
 }
 
@@ -3506,6 +3505,8 @@ func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposa
 // synchronization is needed.
 func (e *Engine) applyConfigChange(changeType raftpb.ConfChangeType, nodeID uint64, context []byte, index uint64, confState raftpb.ConfState) {
 	e.publishConfigChange(changeType, nodeID, context, index, confState)
+	e.clearPendingConfChange(index)
+	e.setApplied(index)
 	e.resolveConfigChange(index, context)
 	e.alarmIfJoinedAsVoter(confState)
 }
@@ -3520,6 +3521,8 @@ func (e *Engine) publishConfigChange(changeType raftpb.ConfChangeType, nodeID ui
 
 func (e *Engine) applyConfigChangeV2(cc raftpb.ConfChangeV2, index uint64, confState raftpb.ConfState) {
 	e.publishConfigChangeV2(cc, index, confState)
+	e.clearPendingConfChange(index)
+	e.setApplied(index)
 	e.resolveConfigChange(index, cc.GetContext())
 	e.alarmIfJoinedAsVoter(confState)
 }
@@ -4098,6 +4101,16 @@ func (e *Engine) peerProgress(state raftengine.State) map[uint64]raftengine.Peer
 }
 
 func (e *Engine) refreshStatus() {
+	e.publishStatus()
+	if e.leadershipLossPending {
+		e.leadershipLossPending = false
+		// These proposals passed the pre-append leader check and may have
+		// entered the replicated log. Their outcome is unknown to this node.
+		e.failPending(errors.WithStack(raftengine.ErrLeadershipLost))
+	}
+}
+
+func (e *Engine) publishStatus() {
 	e.mu.RLock()
 	oldStatus := e.status
 	previous := oldStatus.State
@@ -4172,11 +4185,7 @@ func (e *Engine) refreshStatus() {
 		e.fireLeaderAcquiredCallbacks()
 	}
 	if previous == raftengine.StateLeader && status.State != raftengine.StateLeader {
-		// Pending proposals have already passed the pre-append leader check.
-		// Some may have entered the replicated log before this transition;
-		// callers must resolve their outcome instead of treating them as a
-		// definitive not-leader rejection.
-		e.failPending(errors.WithStack(raftengine.ErrLeadershipLost))
+		e.leadershipLossPending = true
 		// Drop the per-peer ack map so a future re-election cannot
 		// surface a stale majority-ack instant before the new term's
 		// heartbeats have actually confirmed liveness.
@@ -5273,6 +5282,10 @@ func (e *Engine) resolveConfigChange(index uint64, context []byte) {
 	if !ok {
 		return
 	}
+	// A caller may immediately use this index to promote the learner. Publish
+	// its configuration and peer progress together before waking the caller.
+	// Committed entries still in this Ready can resolve other requests.
+	e.publishStatus()
 	req.done <- adminResult{
 		index: index,
 		peer:  peer,
