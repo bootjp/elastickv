@@ -261,3 +261,64 @@ func TestEngineConfigPhasesTransitionOwnsPlan(t *testing.T) {
 		})
 	}
 }
+
+func TestEngineReadyCompletesCommittedProposalsWhenLeaderStepsDown(t *testing.T) {
+	t.Parallel()
+	const successorID uint64 = 3
+	fsm := &testStateMachine{}
+	f := newConfigPhaseFixture(t, false, fsm, nil)
+	e := f.engine
+	e.raftCutoverIndex = orInertCutover(nil)
+	storage := etcdraft.NewMemoryStorage()
+	snapshot := raftTestSnapshot(configPhaseBaseIndex, 1, []uint64{e.nodeID, successorID}, []byte("baseline"))
+	require.NoError(t, storage.ApplySnapshot(&snapshot))
+	require.NoError(t, storage.SetHardState(&raftpb.HardState{Term: uint64Ptr(1), Commit: uint64Ptr(configPhaseBaseIndex)}))
+	e.storage, e.rawNode = storage, mustRawNode(t, storage, e.nodeID)
+	e.peers[successorID] = Peer{NodeID: successorID, ID: "n3", Address: "127.0.0.1:7003", Suffrage: SuffrageVoter}
+	conf := confStateValue(snapshot.GetMetadata().GetConfState())
+	e.refreshVoterCache(conf)
+	e.refreshConfigServers(conf)
+	e.clearPendingConfChange(configPhaseIndex)
+	e.leaderReady = make(chan struct{})
+	require.NoError(t, e.rawNode.Campaign())
+	require.NoError(t, e.drainReady())
+	for _, kind := range []raftpb.MessageType{raftpb.MsgPreVoteResp, raftpb.MsgVoteResp} {
+		require.NoError(t, e.rawNode.Step(&raftpb.Message{Type: kind.Enum(), From: uint64Ptr(successorID), To: uint64Ptr(e.nodeID), Term: uint64Ptr(2)}))
+		require.NoError(t, e.drainReady())
+	}
+	require.Equal(t, raftengine.StateLeader, e.State())
+
+	var change raftpb.ConfChange
+	require.NoError(t, proto.Unmarshal(f.entry.GetData(), &change))
+	require.NoError(t, e.rawNode.ProposeConfChange(&change))
+	const committedID, overwrittenID = uint64(7), uint64(8)
+	committed, overwritten := make(chan proposalResult, 1), make(chan proposalResult, 1)
+	e.pendingProposals = map[uint64]proposalRequest{
+		committedID: {id: committedID, done: committed}, overwrittenID: {id: overwrittenID, done: overwritten},
+	}
+	require.NoError(t, e.rawNode.Propose(encodeProposalEnvelope(committedID, []byte("committed"))))
+	require.NoError(t, e.rawNode.Propose(encodeProposalEnvelope(overwrittenID, []byte("overwritten"))))
+	require.NoError(t, e.drainReady())
+	require.Empty(t, committed)
+	require.Empty(t, f.done)
+	last, err := storage.LastIndex()
+	require.NoError(t, err)
+	term := e.rawNode.BasicStatus().GetTerm()
+
+	// The successor overwrites the final entry with a no-op in its new term
+	// and commits the matching configuration and proposal in the same Ready.
+	require.NoError(t, e.rawNode.Step(&raftpb.Message{
+		Type: raftpb.MsgApp.Enum(), From: uint64Ptr(successorID), To: uint64Ptr(e.nodeID),
+		Term: uint64Ptr(term + 1), Index: uint64Ptr(last - 1), LogTerm: uint64Ptr(term), Commit: uint64Ptr(last),
+		Entries: []*raftpb.Entry{{Type: raftpb.EntryNormal.Enum(), Index: uint64Ptr(last), Term: uint64Ptr(term + 1)}},
+	}))
+	require.NoError(t, e.drainReady())
+	require.Equal(t, [][]byte{[]byte("committed")}, fsm.Applied())
+	require.Equal(t, raftengine.StateFollower, e.State())
+	require.Equal(t, last-2, e.Status().ConfigurationIndex)
+	require.Len(t, f.done, 1)
+	require.NoError(t, (<-f.done).err)
+	requireNormalPhaseProposal(t, committed, last-1, "committed")
+	require.Len(t, overwritten, 1)
+	require.ErrorIs(t, (<-overwritten).err, raftengine.ErrLeadershipLost)
+}
