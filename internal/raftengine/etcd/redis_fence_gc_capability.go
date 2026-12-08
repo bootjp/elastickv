@@ -47,13 +47,16 @@ func (e *Engine) redisFenceGCProtocol() uint32 {
 
 func (e *Engine) observeRedisFenceGC(request *pb.EtcdRaftRedisFenceGCProbe) bool {
 	view := e.Status()
-	protocol := e.redisFenceGCProtocol()
-	return protocol != 0 && (request.GetProtocol() == protocol ||
-		(protocol == raftengine.RedisTxnCleanupProtocolVersion && request.GetProtocol() == raftengine.LegacyFenceProtectionProtocolVersion)) &&
+	return redisFenceGCProtocolMatches(e.redisFenceGCProtocol(), request.GetProtocol()) &&
 		request.GetGroupId() == e.groupID && request.GetMemberId() == e.nodeID &&
 		request.GetTerm() == view.Term && request.GetConfigurationIndex() == view.ConfigurationIndex &&
 		view.AppliedIndex >= view.ConfigurationIndex && !view.PendingConfChange &&
 		(view.State == raftengine.StateLeader || view.State == raftengine.StateFollower)
+}
+
+func redisFenceGCProtocolMatches(local, requested uint32) bool {
+	return local != 0 && (requested == local ||
+		(local == raftengine.RedisTxnCleanupProtocolVersion && requested == raftengine.LegacyFenceProtectionProtocolVersion))
 }
 
 // VerifyRedisFenceGC obtains fresh confirmations for every applied member,
