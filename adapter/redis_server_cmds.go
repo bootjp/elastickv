@@ -63,6 +63,16 @@ func (r *RedisServer) raftLeaderRedisAddr() string {
 // CLIENT + subcommand) required by no-operand CLIENT subcommands
 // like GETNAME / ID / INFO.
 const clientSubcommandArgCount = 2
+const invalidClientNameReply = "ERR Client names cannot contain spaces, newlines or special characters."
+
+func validRedisClientName(name string) bool {
+	for i := range len(name) {
+		if name[i] < '!' || name[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
 
 // checkClientArity verifies cmd.Args has exactly want elements and
 // writes the standard Redis wrong-arity error otherwise. Returns
@@ -84,7 +94,12 @@ func clientSetName(conn redcon.Conn, cmd redcon.Command, state *connState) {
 	if checkClientArity(conn, cmd, "SETNAME", clientSetNameArgCount) {
 		return
 	}
-	state.clientName = string(cmd.Args[2])
+	name := string(cmd.Args[2])
+	if !validRedisClientName(name) {
+		conn.WriteError(invalidClientNameReply)
+		return
+	}
+	state.clientName = name
 	conn.WriteString("OK")
 }
 
@@ -414,119 +429,54 @@ func (r *RedisServer) writeCommandGetKeys(conn redcon.Conn, argv [][]byte) {
 	}
 }
 
-// helloParseError is the internal signal used by parseHelloArgs to
-// surface a client-facing error without forcing the top-level hello
-// handler to pay for additional branches. The caller writes err to
-// the wire verbatim.
-type helloParseError struct{ msg string }
-
-func (e *helloParseError) Error() string { return e.msg }
-
-// parseHelloArgs walks the optional HELLO argument list and mutates
-// connState for any recognized options. Returns a non-nil error
-// containing the exact wire-format string to emit via WriteError.
-// Split out of hello() so the handler's cyclomatic complexity stays
-// within the linter's budget.
-// parsedHelloOption is the pure-function result of a single option
-// token. advance is the number of input args consumed. Exactly one
-// of (advance > 0) or (err != nil) is non-zero.
-type parsedHelloOption struct {
-	name    string
-	hasName bool
-	advance int
+func helloProtocolError(arg string) string {
+	version, err := strconv.ParseInt(arg, 10, 64)
+	if err != nil || strconv.FormatInt(version, 10) != arg {
+		return "ERR Protocol version is not an integer or out of range"
+	}
+	if version != helloReplyProto {
+		return "NOPROTO unsupported protocol version"
+	}
+	return ""
 }
 
-// parseHelloOption decodes one HELLO option starting at args[0] (the
-// option keyword). Returns how many input tokens the option consumed
-// and any client-side staging it wants applied.
-func parseHelloOption(args [][]byte) (parsedHelloOption, error) {
-	opt := strings.ToUpper(string(args[0]))
-	switch opt {
-	case "AUTH":
-		if len(args) < helloAuthOptionArity {
-			return parsedHelloOption{}, &helloParseError{msg: "ERR Syntax error in HELLO AUTH"}
+func parseHelloOptions(args [][]byte, name string) (clientName, errorReply string) {
+	for len(args) > 0 {
+		option := string(args[0])
+		switch {
+		case strings.EqualFold(option, "SETNAME") && len(args) >= helloSetNameOptionArity:
+			name = string(args[1])
+			if !validRedisClientName(name) {
+				return "", invalidClientNameReply
+			}
+			args = args[helloSetNameOptionArity:]
+		case strings.EqualFold(option, "AUTH") && len(args) >= helloAuthOptionArity:
+			return "", "NOPERM HELLO AUTH is not supported"
+		default:
+			return "", "ERR Syntax error in HELLO option '" + option + "'"
 		}
-		// elastickv's Redis adapter has no AUTH layer. Rejecting rather
-		// than silently accepting keeps operators honest.
-		return parsedHelloOption{}, &helloParseError{msg: "NOPERM HELLO AUTH is not supported"}
-	case "SETNAME":
-		if len(args) < helloSetNameOptionArity {
-			return parsedHelloOption{}, &helloParseError{msg: "ERR Syntax error in HELLO SETNAME"}
-		}
-		return parsedHelloOption{
-			name:    string(args[1]),
-			hasName: true,
-			advance: helloSetNameOptionArity,
-		}, nil
-	default:
-		return parsedHelloOption{}, &helloParseError{msg: "ERR Syntax error in HELLO option '" + opt + "'"}
 	}
+	return name, ""
 }
 
-func parseHelloArgs(state *connState, args [][]byte) error {
-	if len(args) == 0 {
-		return nil
-	}
-	protover, err := strconv.Atoi(string(args[0]))
-	if err != nil || protover != helloReplyProto {
-		// Non-numeric, RESP3 (3), or any other requested version:
-		// reject with NOPROTO so well-behaved clients fall back to
-		// RESP2.
-		return &helloParseError{msg: "NOPROTO unsupported protocol version"}
-	}
-	// Buffer side effects locally so a partial parse (e.g. SETNAME
-	// followed by a bad option or AUTH) leaves connState untouched —
-	// the command must be all-or-nothing, matching real Redis.
-	var (
-		pendingName    string
-		pendingNameSet bool
-	)
-	for i := 1; i < len(args); {
-		opt, err := parseHelloOption(args[i:])
-		if err != nil {
-			return err
-		}
-		if opt.hasName {
-			pendingName = opt.name
-			pendingNameSet = true
-		}
-		i += opt.advance
-	}
-	if pendingNameSet {
-		state.clientName = pendingName
-	}
-	return nil
-}
-
-// hello implements the Redis HELLO command. Syntax:
-//
-//	HELLO [protover [AUTH username password] [SETNAME clientname]]
-//
-// elastickv speaks RESP2 only (redcon is RESP2-only and exposes no
-// RESP3 map-reply API), so:
-//
-//   - No protover, or protover == 2: succeed and return the server-info
-//     array.
-//   - protover == 3 or any other non-2 value: reply with the
-//     NOPROTO error the real Redis server uses when a client requests
-//     an unsupported protocol version. go-redis and friends fall back
-//     to RESP2 when they see this.
-//   - AUTH is rejected because elastickv has no auth layer wired into
-//     the Redis adapter; silently accepting any credentials would be a
-//     security footgun for operators who assume AUTH means something.
-//     We return a NOPERM-style error so clients surface a clear error
-//     rather than assuming auth succeeded.
-//   - SETNAME is wired into the existing connState.clientName slot, so
-//     a subsequent CLIENT GETNAME observes the name set here.
+// hello reports the connection and server properties for RESP2 clients.
 func (r *RedisServer) hello(conn redcon.Conn, cmd redcon.Command) {
 	if !r.requireRequestContext(conn) {
 		return
 	}
 
 	state := getConnState(conn)
-	if err := parseHelloArgs(state, cmd.Args[1:]); err != nil {
-		writeRedisError(conn, err)
-		return
+	if len(cmd.Args) > 1 {
+		if reply := helloProtocolError(string(cmd.Args[1])); reply != "" {
+			conn.WriteError(reply)
+			return
+		}
+		name, reply := parseHelloOptions(cmd.Args[2:], state.clientName)
+		if reply != "" {
+			conn.WriteError(reply)
+			return
+		}
+		state.clientName = name
 	}
 
 	role := "slave"
