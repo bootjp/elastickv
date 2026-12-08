@@ -133,6 +133,13 @@ func TestWriteRedisError(t *testing.T) {
 		{"fmt.Errorf-wrapped raftengine error preserves wrapping in message",
 			fmt.Errorf("verify leader: %w", raftengine.ErrNotLeader),
 			"NOTLEADER verify leader: raft engine: not leader"},
+		{"read fence rejected during transfer has a leadership prefix",
+			fmt.Errorf("read fence: %w: %w", raftengine.ErrLeadershipTransferInProgress, kv.ErrTSOCommitFloorUnavailable),
+			"NOTLEADER read fence: " + raftengine.ErrLeadershipTransferInProgress.Error() + ": " + kv.ErrTSOCommitFloorUnavailable.Error()},
+		{"unavailable read fence has a stable response",
+			errors.Wrap(kv.ErrTSOCommitFloorUnavailable, "read fence: no known leader"), redisReadFenceUnavailableReply},
+		{"an ambiguous write takes precedence over an unavailable fence",
+			fmt.Errorf("%w: %w", kv.ErrTransactionOutcomeUnknown, kv.ErrTSOCommitFloorUnavailable), redisOutcomeUnknownReply},
 		{"unknown outcome is not marked safe for leader retry",
 			fmt.Errorf("%w: %w", kv.ErrTransactionOutcomeUnknown, raftengine.ErrLeadershipLost),
 			"ERR operation outcome unknown"},
@@ -441,6 +448,22 @@ func TestHandleProxyTxnCommandDecodedNotLeader(t *testing.T) {
 	}
 	if c.lastErr != redisNotLeaderReply || c.wroteArray {
 		t.Fatalf("reply = (%q, array=%v)", c.lastErr, c.wroteArray)
+	}
+}
+
+func TestHandleProxyTxnReadFenceUnavailable(t *testing.T) {
+	t.Parallel()
+	err := decodedRedisReply(redisReadFenceUnavailableReply)
+	cmd := redis.NewCmd(context.Background(), "RPUSH", "k", "v")
+	cmd.SetErr(err)
+	for _, handle := range []func(redcon.Conn) bool{
+		func(c redcon.Conn) bool { return handleProxyTxnError(c, err) },
+		func(c redcon.Conn) bool { return handleProxyTxnCommandError(c, []*redis.Cmd{cmd}) },
+	} {
+		c := &captureConn{}
+		if !handle(c) || c.lastErr != redisReadFenceUnavailableReply || c.wroteArray {
+			t.Fatalf("reply = (%q, array=%v)", c.lastErr, c.wroteArray)
+		}
 	}
 }
 

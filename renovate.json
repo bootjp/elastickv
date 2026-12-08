@@ -8,6 +8,18 @@
   "postUpdateOptions": [
     "gomodTidy"
   ],
+  "pip_requirements": {
+    "ignorePaths": [],
+    "includePaths": [
+      "deploy/automation/requirements.txt",
+      "deploy/automation/requirements*.lock",
+      "deploy/automation/examples/gitops/automation/requirements-parser.lock"
+    ],
+    "managerFilePatterns": [
+      "deploy/automation/requirements*.lock",
+      "deploy/automation/examples/gitops/automation/requirements-parser.lock"
+    ]
+  },
   "timezone": "Asia/Tokyo",
   "minimumReleaseAge": "7 days",
   "packageRules": [

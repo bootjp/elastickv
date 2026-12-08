@@ -251,6 +251,26 @@ func TestShardStoreGroupCommittedTimestampFloorBoundsLocalReadIndex(t *testing.T
 	require.True(t, deadlineSeen, "local TSO floor ReadIndex must be bounded even when caller has no deadline")
 }
 
+func TestShardStoreGroupCommittedTimestampFloorPreservesLeadershipTransfer(t *testing.T) {
+	t.Parallel()
+
+	engine := &recordingTSOEngine{
+		state: raftengine.StateLeader,
+		readIndex: func(context.Context) (uint64, error) {
+			return 0, raftengine.ErrLeadershipTransferInProgress
+		},
+	}
+	shards := NewShardStore(nil, map[uint64]*ShardGroup{
+		1: {Engine: engine, Store: store.NewMVCCStore()},
+	})
+	t.Cleanup(func() { require.NoError(t, shards.Close()) })
+
+	floor, err := shards.GlobalCommittedTimestampFloor(t.Context())
+	require.Zero(t, floor)
+	require.ErrorIs(t, err, ErrTSOCommitFloorUnavailable)
+	require.ErrorIs(t, err, raftengine.ErrLeadershipTransferInProgress)
+}
+
 func TestShardStoreGlobalCommittedTimestampFloorQueriesGroupsConcurrently(t *testing.T) {
 	t.Parallel()
 
