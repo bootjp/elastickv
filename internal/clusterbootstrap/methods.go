@@ -139,6 +139,15 @@ func BootstrapPrepareProposalRequest(binding peersession.RequestBinding, payload
 		message.Traffic = peersession.PolicyControl
 		return message, nil
 	}
+	if completion, matched, err := kv.DecodeMVCCLearnerCompletion(req.GetPayload()); matched {
+		if err != nil || completion.Request.Group != binding.Group || completion.Request.Peer != binding.From.Member {
+			return peersession.Message{}, peersession.ErrFormat
+		}
+		message := bootstrapControlMessage(binding)
+		message.Traffic = peersession.LearnerCompletion
+		message.Declaration = sha256.Sum256(req.GetPayload())
+		return message, nil
+	}
 	if !bootstrapPreparePayload(req.GetPayload()) {
 		return peersession.Message{}, peersession.ErrFormat
 	}

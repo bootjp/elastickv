@@ -17,6 +17,10 @@ func namespaceApplyMembers(state raftpb.ConfState) []uint64 {
 }
 
 func recordNamespaceConfiguration(fsm StateMachine, index uint64, state raftpb.ConfState) error {
+	if aware, ok := fsm.(raftengine.LearnerSnapshotConfigurationAware); ok {
+		learners := append(slices.Clone(state.GetLearners()), state.GetLearnersNext()...)
+		return errors.WithStack(aware.RecordAppliedConfigurationWithLearners(index, namespaceApplyMembers(state), learners))
+	}
 	if aware, ok := fsm.(raftengine.NamespaceConfigurationAware); ok {
 		return errors.WithStack(aware.RecordAppliedNamespaceConfiguration(index, namespaceApplyMembers(state)))
 	}

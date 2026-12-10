@@ -44,6 +44,55 @@ type StateMachine interface {
 	Restore(r io.Reader) error
 }
 
+// StartupSyncer makes local recovery and replay durable before an engine
+// accepts Raft traffic. It runs after replay has restored the FSM's clocks and
+// applied index, with no concurrent calls to Apply or Restore.
+type StartupSyncer interface {
+	SyncRaftStartup() error
+}
+
+// StartupRecoveryCompleter may replace the recovered local FSM after the
+// engine has drained the committed prefix and synchronized the WAL. Its
+// caller keeps peer ingress closed and synchronizes the installed FSM again.
+type StartupRecoveryCompleter interface {
+	CompleteRaftStartupRecovery(ctx context.Context, appliedIndex uint64) (changed bool, err error)
+}
+
+// SnapshotCommitRestorer prepares a replacement before running commit and
+// publishes the replacement only if commit succeeds. Commit must leave a
+// durable Raft snapshot recovery source before it returns successfully.
+type SnapshotCommitRestorer interface {
+	RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error
+}
+
+// IndexedSnapshotCommitRestorer also binds the candidate to the index of the
+// Raft snapshot. A nil commit means the caller already made that recovery
+// source durable.
+type IndexedSnapshotCommitRestorer interface {
+	RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commit func() error) error
+}
+
+// SnapshotGenerationFile is local recovery metadata. It is kept beside the FSM
+// files and is never included in the replicated snapshot payload.
+const SnapshotGenerationFile = "ELASTICKV-RAFT-SNAPSHOT-GENERATION"
+
+// SnapshotGenerationSwapDir retains the other FSM directory until the Raft
+// recovery owner durablely verifies and publishes the selected generation.
+const SnapshotGenerationSwapDir = ".mvcc-fsm-exchange"
+
+// SnapshotGenerationRestorer durably installs the authenticated generation
+// stamp and indexed snapshot in one directory exchange. It holds the FSM
+// reader fence through completion of the selected WAL.
+type SnapshotGenerationRestorer interface {
+	RestoreRaftSnapshotGeneration(r io.Reader, index uint64, stamp []byte, complete func() error) error
+}
+
+// SnapshotGenerationTailRestorer applies the verified committed tail to an
+// isolated snapshot candidate before exchanging the live generation.
+type SnapshotGenerationTailRestorer interface {
+	RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte, apply func(StateMachine) error, complete func() error) error
+}
+
 // ApplyIndexAware is an OPTIONAL extension of StateMachine that lets
 // the engine communicate the Raft entry index of the entry being
 // applied. The engine calls SetApplyIndex IMMEDIATELY before each

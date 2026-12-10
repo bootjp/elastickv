@@ -87,6 +87,14 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if err := e.seedPipelineSnapshotConfiguration(selected); err != nil {
 		return err
 	}
+	if config := cfg.receivedConfiguration; config != nil {
+		if err := e.resetPipelineSnapshotConfiguration(selected); err != nil {
+			return err
+		}
+		if err := e.recordPipelineReceivedConfiguration(config); err != nil {
+			return err
+		}
+	}
 	cfg.asyncSnapshotView = view
 	applied := e.rawNode.BasicStatus().Applied
 	raw, err := newStorageRawNode(cfg, e.storage, applied)

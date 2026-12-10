@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"bytes"
+	"context"
 	"io"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -10,6 +11,66 @@ import (
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 )
+
+func (e *Engine) attachAuthenticatedStoragePipeline(cfg OpenConfig, snapshot *raftpb.Snapshot) error {
+	if !hasMVCCWALJournal(e.persist) || cfg.NativeAdmission != nil {
+		return errors.New("asynchronous MVCC storage requires the local authenticated WAL journal")
+	}
+	p, err := newEngineStoragePipeline(e.persist)
+	if err != nil {
+		return err
+	}
+	e.storagePipeline = p
+	p.applyCursor = e.applied
+	e.initPipelineSnapshotFiles()
+	if err := e.attachPipelineSnapshotView(cfg, snapshot); err != nil {
+		p.apply.quiesce()
+		p.disk.quiesce()
+		<-p.disk.done
+		return err
+	}
+	return nil
+}
+
+func (p *engineStoragePipeline) waitingForAuthenticatedSnapshot() bool {
+	return len(p.deferredSnapshots) != 0 && hasMVCCWALJournal(p.persist)
+}
+
+// Both actors are idle before the native Step. The owner consumes the whole
+// snapshot Ready itself so an old actor receipt cannot reach the new RawNode.
+func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (retErr error) {
+	p := e.storagePipeline
+	if input.lease != nil {
+		defer p.snapshotResources.forget(input.lease)
+		defer func() { retErr = errors.Join(retErr, input.lease.close()) }()
+	}
+	verified, err := e.verifyMVCCPeerMessage(context.Background(), input.message, false)
+	if errors.Is(err, errMVCCPeerParticipation) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	e.snapshotTransition.Store(true)
+	defer func() {
+		if retErr == nil {
+			e.snapshotTransition.Store(false)
+		}
+	}()
+	e.ackTracker.reset()
+	e.singleNodeLeaderAckMonoNs.Store(0)
+	e.fireLeaderLossCallbacks()
+	if err := e.withNative(context.Background(), nil, func() error {
+		e.recordLeaderContact(verified)
+		return e.rawNode.Step(&verified)
+	}); err != nil {
+		return err
+	}
+	if e.rawNode.HasReady() {
+		return e.foldPipelineReady()
+	}
+	return nil
+}
 
 func (e *Engine) queuePipelineReceivedFront(message *raftpb.Message) error {
 	return e.queuePipelineReceivedFrontWithLease(message, nil)
@@ -90,6 +151,9 @@ func (e *Engine) frontPipelineReceivedSnapshot(request *pipelineSnapshotRequest)
 
 func (e *Engine) queuePipelineReceivedSave(message *raftpb.Message) error {
 	p := e.storagePipeline
+	if hasMVCCWALJournal(p.persist) {
+		return errors.WithStack(errMVCCSnapshotGenerationRequired)
+	}
 	plan := p.receiving
 	if plan == nil || message.GetSnapshot().GetMetadata().GetIndex() != plan.snapshot.GetMetadata().GetIndex() {
 		return errors.WithStack(errInvalidStorageWork)
@@ -140,7 +204,8 @@ func (p *engineStoragePipeline) restorePipelineSnapshot(plan *pipelineSnapshotPl
 	if !plan.accepted {
 		return nil
 	}
-	if err := plan.env.fsm.Restore(plan.lease.reader); err != nil {
+	index := plan.snapshot.GetMetadata().GetIndex()
+	if err := restoreIndexedSnapshot(plan.env.fsm, plan.lease.reader, index); err != nil {
 		return errors.WithStack(err)
 	}
 	// Verify/read all bytes even if a valid FSM parser stops before EOF. The
@@ -151,7 +216,6 @@ func (p *engineStoragePipeline) restorePipelineSnapshot(plan *pipelineSnapshotPl
 	if err := recoverNamespaceConfiguration(plan.env.fsm, *plan.snapshot); err != nil {
 		return err
 	}
-	index := plan.snapshot.GetMetadata().GetIndex()
 	if writer, ok := plan.env.fsm.(raftengine.AppliedIndexWriter); ok {
 		if err := writer.SetDurableAppliedIndex(index); err != nil {
 			return errors.WithStack(err)

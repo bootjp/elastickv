@@ -114,6 +114,11 @@ func (e *Engine) publishRecoveredAdmission() error {
 	if e.recoveredIdentity == nil {
 		return errors.WithStack(ErrWALIdentity)
 	}
+	if e.awaitingMVCCLearner.Load() != nil && e.applied == 0 {
+		// Genesis has no applied protected policy. Keep normal admission
+		// closed until the verified snapshot generation replaces it.
+		return nil
+	}
 	e.storage.Lock()
 	hardState, confState, err := e.storage.InitialState()
 	if err == nil {
@@ -207,6 +212,9 @@ func (e *Engine) reconcileIdentityAdmission() error {
 }
 
 func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
+	if err := authorizeMVCCApply(e.persist, e.applied, rd.CommittedEntries); err != nil {
+		return err
+	}
 	// Keep the legacy send-before-apply path for unprotected transports.
 	if e.admissionChanged == nil {
 		if err := e.sendReadyMessages(rd); err != nil {

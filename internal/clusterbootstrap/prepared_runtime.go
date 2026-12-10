@@ -13,13 +13,24 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent, st store.MVCCStore, cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport) (etcd.WALIdentity, error) {
+func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent,
+	st store.MVCCStore, cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport, learner *etcd.WALIdentity,
+) (etcd.WALIdentity, error) {
 	identity, err := validateBootstrapStartup(config, intent, cfg)
 	if err != nil {
 		return identity, err
 	}
 	if err := validateBootstrapStartupDependencies(files, st, transport); err != nil {
 		return identity, err
+	}
+	if learner != nil {
+		expected := *learner
+		if !cfg.JoinAsLearner || cfg.Bootstrap || intent.Floor.ActivationIndex == 0 || expected.Identity != identity.Identity ||
+			expected.NodeID != identity.NodeID || expected.BaselineDigest != identity.BaselineDigest ||
+			expected.PreparationDigest == (raftbootstrap.Digest{}) {
+			return identity, errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		return expected, validateBootstrapActivationRequest(config.Activation, expected)
 	}
 	metadata, ok := st.(store.RaftControlMetadataStore)
 	if !ok {

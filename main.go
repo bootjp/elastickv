@@ -27,6 +27,12 @@ var cliFlags = server.RegisterFlags(flag.CommandLine)
 const exitCodeMemoryPressure = 2
 
 func main() {
+	if handled, err := server.DispatchMVCCMigration(os.Args[1:], os.Stdout, os.Stderr); handled {
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if handled, err := server.DispatchBootstrapOperator(os.Args[1:], os.Stdout); handled {
 		if err != nil {
 			log.Fatalf("%v", err)

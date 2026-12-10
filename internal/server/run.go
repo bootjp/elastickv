@@ -245,6 +245,7 @@ func Run(flags *Flags) error {
 	eg, runCtx := errgroup.WithContext(ctx)
 	tsowiring.StartModeReloader(runCtx, eg, flags.tso, tsoWiring)
 	startRaftEngineLifecycleWatchers(runCtx, eg, runtimes)
+	startMVCCActivationWatchers(runCtx, eg, runtimes, shardGroups)
 	// setupDistributionCatalog + the Stage 7a process-start registration
 	// gate are bundled so run() has a single startup-fault path: a
 	// registry-read / behind-epoch failure fails the process

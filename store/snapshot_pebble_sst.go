@@ -109,10 +109,16 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 	if err := recoverPebbleRestoreBackup(clean); err != nil {
 		return err
 	}
+	if err := os.RemoveAll(clean + ".restore-tmp"); err != nil {
+		return errors.WithStack(err)
+	}
 	prefixes := []string{
 		base + "-sst-checkpoint-",
 		base + "-sst-ingest-",
 		base + "-sst-receive-",
+		base + "-pebble-native-",
+		base + "-native-v2-",
+		base + "-snapshot-v2-",
 	}
 	for _, prefix := range prefixes {
 		matches, err := siblingPathsWithPrefix(parent, prefix)
@@ -165,21 +171,36 @@ func recoverPebbleRestoreBackup(dir string) error {
 	if err := os.Rename(backups[0], dir); err != nil {
 		return errors.Wrapf(err, "recover Pebble restore backup %s", backups[0])
 	}
-	return nil
+	return syncPebbleDirectory(filepath.Dir(clean))
+}
+
+func syncPebbleDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return errors.Wrapf(err, "open Pebble directory %s", path)
+	}
+	return errors.Wrapf(errors.Join(dir.Sync(), dir.Close()), "sync Pebble directory %s", path)
 }
 
 func cleanupPebbleRestoreBackups(dir string) error {
 	clean := filepath.Clean(dir)
-	backups, err := siblingPathsWithPrefix(filepath.Dir(clean), filepath.Base(clean)+"-restore-backup-")
+	parent := filepath.Dir(clean)
+	backups, err := siblingPathsWithPrefix(parent, filepath.Base(clean)+"-restore-backup-")
 	if err != nil {
 		return errors.WithStack(err)
+	}
+	if len(backups) == 0 {
+		return nil
+	}
+	if err := syncPebbleDirectory(parent); err != nil {
+		return err
 	}
 	for _, backup := range backups {
 		if err := os.RemoveAll(backup); err != nil {
 			return errors.Wrapf(err, "remove stale Pebble restore backup %s", backup)
 		}
 	}
-	return nil
+	return syncPebbleDirectory(parent)
 }
 
 func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
@@ -592,7 +613,7 @@ func (b *pebbleSSTIngestBundle) Close() error {
 	return errors.WithStack(err)
 }
 
-func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, validate func(string) error) error {
+func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) error {
 	manifest, err := readPebbleSSTIngestManifest(r)
 	if err != nil {
 		return err
@@ -626,7 +647,7 @@ func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, validate func(st
 		metadata.AppliedIndex = 0
 		metadata.AppliedIndexPresent = false
 	}
-	return s.swapInTempDBWithMetadata(tmpDir, &metadata)
+	return s.publishLegacySnapshotDB(tmpDir, &metadata, commit)
 }
 
 func readPebbleSSTIngestManifest(r io.Reader) (pebbleSSTIngestManifest, error) {
@@ -835,7 +856,7 @@ func writePebbleSnapshotMetadata(db *pebble.DB, metadata pebbleSnapshotMetadata)
 	return errors.WithStack(batch.Commit(pebble.Sync))
 }
 
-func verifyPebbleSnapshotMetadata(db *pebble.DB, expected pebbleSnapshotMetadata) error {
+func verifyPebbleSnapshotMetadata(db pebbleUint64Getter, expected pebbleSnapshotMetadata) error {
 	actual, err := readPebbleMetadata(db)
 	if err != nil {
 		return err

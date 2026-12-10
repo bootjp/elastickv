@@ -77,6 +77,10 @@ func bootstrapNetworkTestDomain(t *testing.T, local peersession.Node, provisions
 }
 
 func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool, listenerOptions ...func(bootstrapGatePKI, tls.Certificate, []grpc.ServerOption) []grpc.ServerOption) *bootstrapNetworkFixture {
+	return newBootstrapNetworkFixtureWithLearner(t, wrongSPKI, false, listenerOptions...)
+}
+
+func newBootstrapNetworkFixtureWithLearner(t *testing.T, wrongSPKI, learner bool, listenerOptions ...func(bootstrapGatePKI, tls.Certificate, []grpc.ServerOption) []grpc.ServerOption) *bootstrapNetworkFixture {
 	t.Helper()
 	pki := newBootstrapGatePKI(t)
 	serverCert, serverKey := pki.certificate(t, 2)
@@ -86,13 +90,21 @@ func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool, listenerOptions ..
 	server := peersession.Node{Cluster: raftbootstrap.UUID{1}, Member: 1, Address: listener.Addr().String(), Key: serverKey}
 	client := peersession.Node{Cluster: server.Cluster, Member: 2, Address: "client.test:9001", Key: clientKey}
 	provisions := []peersession.Provision{{Node: server, Groups: []uint64{bootstrapNetworkTestGroup}}, {Node: client, Groups: []uint64{bootstrapNetworkTestGroup}}}
-	receiver := bootstrapNetworkTestDomain(t, server, provisions, bootstrapNetworkTestPolicy(t, server, client))
+	policy := func(voter peersession.Node) raftbootstrap.PolicyRecord {
+		policy := bootstrapNetworkTestPolicy(t, voter, client)
+		if learner {
+			policy.Configuration.State.Voters = []uint64{voter.Member}
+			policy.Configuration.State.Learners = []uint64{client.Member}
+		}
+		return policy
+	}
+	receiver := bootstrapNetworkTestDomain(t, server, provisions, policy(server))
 	expected := server
 	if wrongSPKI {
 		_, expected.Key = pki.certificate(t, 4)
 	}
 	clientProvisions := []peersession.Provision{{Node: expected, Groups: []uint64{bootstrapNetworkTestGroup}}, {Node: client, Groups: []uint64{bootstrapNetworkTestGroup}}}
-	sender := bootstrapNetworkTestDomain(t, client, clientProvisions, bootstrapNetworkTestPolicy(t, expected, client))
+	sender := bootstrapNetworkTestDomain(t, client, clientProvisions, policy(expected))
 	config := &clusterbootstrap.BootstrapPeerConfig{Local: client, Provisions: clientProvisions, StartupToken: bootstrapGateTestToken,
 		ClientTLS: &tls.Config{MinVersion: tls.VersionTLS13, ServerName: "server.test", Certificates: []tls.Certificate{clientCert}, RootCAs: pki.roots}}
 	f := &bootstrapNetworkFixture{sender: sender, receiver: receiver, config: config, address: server.Address, service: &bootstrapGateService{}}
@@ -135,6 +147,49 @@ func newBootstrapNetworkFixture(t *testing.T, wrongSPKI bool, listenerOptions ..
 	f.cache = kv.NewGRPCConnCache(f.network.DialOptions)
 	t.Cleanup(func() { require.NoError(t, f.cache.Close()) })
 	return f
+}
+
+func TestBootstrapNetworkLearnerCompletionSealsProposal(t *testing.T) {
+	f := newBootstrapNetworkFixtureWithLearner(t, false, true)
+	ctx, cancel := bootstrapNetworkCallContext(t)
+	defer cancel()
+
+	proof := raftengine.LearnerSnapshotCompletion{
+		Request: raftengine.LearnerSnapshotRequest{Group: bootstrapNetworkTestGroup, Peer: f.config.Local.Member,
+			Lineage: f.config.Local.Cluster, AddedIndex: 2, Minimum: 2, Participation: [32]byte{3}},
+		Index: 2, Term: 1, FSMGeneration: [16]byte{4}, Signature: []byte("fixture"),
+	}
+	payload, err := kv.MarshalMVCCLearnerCompletion(proof)
+	require.NoError(t, err)
+	changed := proof
+	changed.FSMGeneration[0]++
+	modified, err := kv.MarshalMVCCLearnerCompletion(changed)
+	require.NoError(t, err)
+	f.service.action = func(ctx context.Context) error {
+		if _, err := f.receiver.Admission.BindProposal(ctx, bootstrapNetworkTestGroup, modified); err == nil {
+			return errors.New("changed completion passed proposal admission")
+		}
+		owned, err := f.receiver.Admission.BindProposal(ctx, bootstrapNetworkTestGroup, payload)
+		if err != nil {
+			return err
+		}
+		return f.receiver.Admission.WithNative(owned, bootstrapNetworkTestGroup, func(scope raftengine.NativeScope) error {
+			return scope.Check(owned, raftengine.NativeRequest{Operation: raftengine.NativeProposal, PayloadDigest: sha256.Sum256(payload)})
+		})
+	}
+	const method = pb.Internal_ForwardAdminProposal_FullMethodName
+	var reply pb.ForwardAdminProposalResponse
+	req := &pb.ForwardAdminProposalRequest{Payload: payload}
+	require.NoError(t, f.network.Control.Invoke(ctx, bootstrapNetworkTestGroup, f.address, method, req, &reply))
+	require.EqualValues(t, 1, reply.GetCommitIndex())
+
+	req.ForceEntry = true
+	require.Error(t, f.network.Control.Invoke(ctx, bootstrapNetworkTestGroup, f.address, method, req, &reply))
+	req.ForceEntry = false
+	proof.Request.Peer++
+	req.Payload, err = kv.MarshalMVCCLearnerCompletion(proof)
+	require.NoError(t, err)
+	require.Error(t, f.network.Control.Invoke(ctx, bootstrapNetworkTestGroup, f.address, method, req, &reply))
 }
 
 func TestBootstrapRuntimeListenerPreservesPeerCredentialsWithGlobalTLS(t *testing.T) {

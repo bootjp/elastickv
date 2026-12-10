@@ -228,6 +228,39 @@ func acquireBaselineEngineGuard(dir string) (io.Closer, error) {
 	return baselineLockDirectory(dir)
 }
 
+// RaftDirectoryOwnership excludes offline changes before the server opens the
+// FSM directory. The server keeps it through engine and FSM shutdown.
+type RaftDirectoryOwnership struct {
+	root *os.File
+}
+
+func AcquireRaftDirectoryOwnership(dir string) (*RaftDirectoryOwnership, error) {
+	root, err := baselineLockDirectory(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &RaftDirectoryOwnership{root: root}, nil
+}
+
+func (o *RaftDirectoryOwnership) Close() error {
+	return errors.WithStack(o.root.Close())
+}
+
+func (o *RaftDirectoryOwnership) verify(dir string) error {
+	owned, err := o.root.Stat()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	current, err := os.Lstat(dir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !os.SameFile(owned, current) {
+		return errors.Wrap(ErrOfflineBaseline, "Raft startup does not own the current data directory")
+	}
+	return nil
+}
+
 type baselineEngineLease struct {
 	guard       io.Closer
 	transferred bool
@@ -246,6 +279,19 @@ func (g *baselineEngineLease) abandon() {
 }
 
 func prepareBaselineOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngineLease, error) {
+	if cfg.directoryOwnership != nil {
+		if cfg.namespaceOwnership != nil {
+			return preparedOpenState{}, nil, errors.Wrap(ErrOfflineBaseline, "conflicting Raft directory ownership")
+		}
+		if err := cfg.directoryOwnership.verify(cfg.DataDir); err != nil {
+			return preparedOpenState{}, nil, err
+		}
+		if err := validateBaselineStartupSource(cfg); err != nil {
+			return preparedOpenState{}, nil, err
+		}
+		prepared, err := prepareOpenState(cfg)
+		return prepared, &baselineEngineLease{}, err
+	}
 	lease := &baselineEngineLease{}
 	var guard io.Closer
 	var err error
@@ -284,6 +330,10 @@ func validateBaselineStartupSource(cfg OpenConfig) error {
 		return nil
 	}
 	if wal.Exist(filepath.Join(cfg.DataDir, walDirName)) {
+		return nil
+	}
+	if j := cfg.mvccWALJournal; j != nil && j.introduction != nil && cfg.JoinAsLearner &&
+		!cfg.Bootstrap && j.certificate.receipt.waitingLearner() && j.certificate.receipt.Protected == *cfg.NativeIdentity {
 		return nil
 	}
 	if cfg.Bootstrap && cfg.NativeIdentity.PreparationDigest == (raftbootstrap.Digest{}) {

@@ -22,6 +22,12 @@ func BootstrapPayloadValidator(cluster raftbootstrap.UUID) func(raftadmission.Ki
 }
 
 func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, payload []byte) error {
+	if proof, matched, err := kv.DecodeMVCCLearnerCompletion(payload); matched {
+		if err != nil || proof.Request.Group != group || proof.Request.Lineage != cluster {
+			return errors.Join(raftadmission.ErrClosed, err)
+		}
+		return nil
+	}
 	if !raftbootstrap.IsReservedControlPayload(payload) {
 		return nil
 	}

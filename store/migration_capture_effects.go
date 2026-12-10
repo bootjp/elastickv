@@ -34,7 +34,7 @@ func (c *migrationCaptureCollector) staged(scope *raftEntryScope, mutations []en
 	}
 	for _, mutation := range mutations {
 		if c.accept != nil {
-			key, _ := decodeKeyView(mutation.key)
+			key, _ := scope.store.keys.decode(mutation.key)
 			if !c.accept(key) {
 				continue
 			}
@@ -63,7 +63,7 @@ func (c *migrationCaptureCollector) staged(scope *raftEntryScope, mutations []en
 // Called with the entry's dbMu read lock held. Decode only actual staged
 // writes; a replay skipped by the store never reaches the collector.
 func (c *migrationCaptureCollector) decodeEffect(scope *raftEntryScope, mutation encodedMutation) (MigrationCaptureEffect, error) {
-	key, timestamp := decodeKeyView(mutation.key)
+	key, timestamp := scope.store.keys.decode(mutation.key)
 	if len(key) == 0 || timestamp == 0 {
 		return MigrationCaptureEffect{}, errors.WithStack(ErrMigrationCaptureInput)
 	}

@@ -410,7 +410,7 @@ func runPipelineConfigurationDisk(p *engineStoragePipeline, env pipelineConfigur
 			return errors.WithStack(err)
 		}
 		if request.plan.snapshotPlan != nil {
-			_ = request.plan.snapshotPlan.files.purge(env)
+			_ = request.plan.snapshotPlan.files.purge(env, p.persist)
 		}
 		return nil
 	case pipelineConfigurationFront, pipelineConfigurationNormalPrefix, pipelineConfigurationPublish:

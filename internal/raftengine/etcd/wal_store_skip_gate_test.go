@@ -134,7 +134,7 @@ func TestSkipGate_SkipsWhenFSMFreshEnough(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, appliedIdx, dir, obs, nil)
 	require.NoError(t, gateErr)
 
 	require.Empty(t, fsm.bodyBytes, "skip path MUST NOT call fsm.Restore")
@@ -197,10 +197,25 @@ func TestSkipGate_ReturnsEffectiveAppliedOnSkip(t *testing.T) {
 		Data:     encodeSnapshotToken(snapIndex, crc),
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
-	effective, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, nil, nil)
+	effective, err := restoreSnapshotState(fsm, snap, appliedIdx, dir, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, appliedIdx, effective,
 		"skip path MUST return the FSM's durable applied index so Engine.Open seeds e.applied above snapshot.Index")
+}
+
+func TestSkipGateRestoresSnapshotWhenFSMAheadOfRecoveredCommit(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("last committed snapshot")
+	crc, _ := writeFSMFileForTest(t, dir, 100, payload)
+	fsm := &skipGateFSM{applied: 151, appliedPresent: true}
+	snapshot := raftTestSnapshot(100, 1, []uint64{1}, encodeSnapshotToken(100, crc))
+	observer := &recordingObs{}
+	effective, err := restoreSnapshotState(fsm, snapshot, 150, dir, observer, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), effective)
+	require.Equal(t, payload, fsm.bodyBytes)
+	require.Empty(t, observer.skipped)
+	require.Equal(t, []uint64{51}, observer.executed)
 }
 
 // TestSkipGate_EmitsAfterSuccess pins coderabbit Major #934 (emit-
@@ -223,7 +238,7 @@ func TestSkipGate_EmitsAfterSuccess(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, err := restoreSnapshotState(fsm, snap, snapIndex+50, dir, obs, nil)
 	require.Error(t, err, "CRC mismatch must surface")
 	require.Empty(t, obs.skipped, "skip metric MUST NOT fire when applyHeaderStateOnSkip errors")
 	require.Empty(t, obs.executed, "execute metric MUST NOT fire either")

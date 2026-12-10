@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -117,7 +116,7 @@ func (s *pebbleStore) LegacyRedisFenceEligibilityAt(ctx context.Context, index u
 	defer s.dbMu.RUnlock()
 	snapshot := s.db.NewSnapshot()
 	defer func() { err = errors.Join(err, snapshot.Close()) }()
-	durable, err := readPebbleUint64(snapshot, metaAppliedIndexBytes)
+	durable, err := readPebbleUint64(snapshot, s.keys.meta(metaAppliedIndexBytes))
 	if err != nil {
 		return 0, err
 	}
@@ -158,7 +157,7 @@ func (s *pebbleStore) inspectLegacyRedisFence(ctx context.Context, reader pebble
 		return obs, nil
 	}
 	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(candidate.Key, math.MaxUint64), UpperBound: keyUpperBound(candidate.Key),
+		LowerBound: s.keys.versionStart(candidate.Key), UpperBound: s.keys.versionEnd(candidate.Key),
 	})
 	if err != nil {
 		return obs, errors.WithStack(err)
@@ -186,7 +185,7 @@ func (s *pebbleStore) inspectLegacyRedisFenceVersion(ctx context.Context, iter *
 	candidate RedisFenceRetirement, captureThrough, retainedThrough uint64,
 ) (LegacyRedisFenceObservation, error) {
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key)
+	version, found, err := s.keys.seekInternalRecordVersion(ctx, iter, candidate.Key)
 	if err != nil {
 		return LegacyRedisFenceObservation{}, err
 	}
@@ -268,14 +267,14 @@ func (s *pebbleStore) legacyRedisLogicalKeyProtected(ctx context.Context, reader
 
 func (s *pebbleStore) legacyRedisPointProtected(ctx context.Context, reader pebble.Reader, key []byte) (present bool, err error) {
 	iter, err := reader.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key),
+		LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key),
 	})
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	iter.First()
-	_, found, err := seekInternalRecordVersion(ctx, iter, key)
+	_, found, err := s.keys.seekInternalRecordVersion(ctx, iter, key)
 	if !found || err != nil {
 		return false, err
 	}
@@ -283,7 +282,7 @@ func (s *pebbleStore) legacyRedisPointProtected(ctx context.Context, reader pebb
 }
 
 func (s *pebbleStore) legacyRedisPrefixProtected(ctx context.Context, reader pebble.Reader, prefix []byte, remaining *int) (present bool, err error) {
-	iter, err := reader.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
+	iter, err := reader.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -299,10 +298,10 @@ func (s *pebbleStore) legacyRedisPrefixProtected(ctx context.Context, reader peb
 			return false, errors.WithStack(errLegacyRedisFenceProtectionLimit)
 		}
 		*remaining -= 1
-		if isPebbleOperationalKey(iter.Key()) {
+		if s.keys.isMeta(iter.Key()) {
 			continue
 		}
-		key, _ := decodeKeyView(iter.Key())
+		key, _ := s.keys.decode(iter.Key())
 		if !bytes.HasPrefix(key, prefix) {
 			continue
 		}
@@ -410,7 +409,7 @@ func (s *pebbleStore) stageLegacyRedisFence(scope *raftEntryScope,
 	// The predecessor proof establishes that this version is still latest.
 	// Recheck the exact physical record through the indexed batch so a prior
 	// occurrence of the same candidate in this entry sees its tombstone.
-	physicalKey := encodeKey(candidate.Key, candidate.CommitTS)
+	physicalKey := s.keys.point(candidate.Key, candidate.CommitTS)
 	raw, closer, err := scope.batch.Get(physicalKey)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return false, nil

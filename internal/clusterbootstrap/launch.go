@@ -23,6 +23,9 @@ type GroupBootstrapSpec struct {
 	Intent raftbootstrap.Intent
 	Dir    string
 	Domain *BootstrapDomain
+	// LearnerRecovery binds a staged waiting WAL to independently verified
+	// protection metadata. Established members use their local preparation.
+	LearnerRecovery *etcdraftengine.WALIdentity
 }
 
 func ValidateProtectedBootstrapDomain(raftID, baseDir string, groups []noderuntime.GroupSpec, multi bool, peerConfigDir string) error {
@@ -123,7 +126,8 @@ func BootstrapFactoryForGroup(base raftengine.Factory, spec *GroupBootstrapSpec,
 	if !ok {
 		return nil, errors.New("protected recovery requires the native etcd factory")
 	}
-	setup := newBootstrapStartupForGroup(spec.Config, spec.Files, spec.Intent, st, BootstrapPublicGRPCMethods(), spec.Domain)
+	setup := newBootstrapStartupForGroupWithLearner(spec.Config, spec.Files, spec.Intent, st, BootstrapPublicGRPCMethods(),
+		spec.LearnerRecovery, spec.Domain)
 	return &protectedGroupFactory{Factory: native.WithBootstrapStartup(setup), spec: spec}, nil
 }
 

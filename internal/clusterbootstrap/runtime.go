@@ -19,9 +19,13 @@ type bootstrapStartupFactory = func(raftengine.FactoryConfig, *etcd.GRPCTranspor
 
 // The parent supplies the exact public method list for this shared listener.
 func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent, st store.MVCCStore, publicMethods []string, domains ...*BootstrapDomain) bootstrapStartupFactory {
+	return newBootstrapStartupForGroupWithLearner(config, files, intent, st, publicMethods, nil, domains...)
+}
+
+func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent, st store.MVCCStore, publicMethods []string, learner *etcd.WALIdentity, domains ...*BootstrapDomain) bootstrapStartupFactory {
 	publicMethods = slices.Clone(publicMethods)
 	return func(cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport) (*etcd.BootstrapStartup, error) {
-		identity, err := bootstrapRuntimeIdentity(config, files, intent, st, cfg, transport)
+		identity, err := bootstrapRuntimeIdentity(config, files, intent, st, cfg, transport, learner)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}

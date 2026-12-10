@@ -25,7 +25,7 @@ func deliverNativeConfiguration(fsm StateMachine, image *raftengine.NativeConfig
 }
 
 func (e *Engine) captureApplyNativeConfiguration() *raftengine.NativeConfiguration {
-	if e.rawNode == nil || e.recoveredIdentity == nil {
+	if e.rawNode == nil || !e.needsApplyNativeConfiguration() {
 		return nil
 	}
 	config := e.rawNode.Status().Config
@@ -53,4 +53,12 @@ func (e *Engine) captureApplyNativeConfiguration() *raftengine.NativeConfigurati
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return &image
+}
+
+func (e *Engine) needsApplyNativeConfiguration() bool {
+	if e.recoveredIdentity != nil {
+		return true
+	}
+	activation, ok := e.fsm.(interface{ MVCCActivationConfigured() bool })
+	return ok && activation.MVCCActivationConfigured()
 }

@@ -11,10 +11,54 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBuildShardGroupOwnsDirectoryBeforeRecoveringFSM(t *testing.T) {
+	dir := t.TempDir()
+	group := noderuntime.GroupSpec{ID: 1, Address: "127.0.0.1:17001"}
+	dataDir := noderuntime.GroupDataDir(dir, "n1", group.ID, false)
+	storeDir := filepath.Join(dataDir, "fsm.db")
+	st, err := store.NewPebbleStore(storeDir)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(t.Context(), []byte("key"), []byte("from-backup"), 1, 0))
+	require.NoError(t, st.Close())
+	backup := storeDir + "-restore-backup-interrupted"
+	require.NoError(t, os.Rename(storeDir, backup))
+
+	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
+	require.NoError(t, err)
+	open := func() ([]*clusterbootstrap.GroupRuntime, error) {
+		runtimes, _, err := buildShardGroups("n1", dir, []noderuntime.GroupSpec{group}, false, true,
+			noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
+		return runtimes, err
+	}
+	owner, err := etcdraftengine.AcquireRaftDirectoryOwnership(dataDir)
+	require.NoError(t, err)
+	runtimes, err := open()
+	require.ErrorContains(t, err, "lock Raft directory before recovering FSM")
+	require.Empty(t, runtimes)
+	require.NoDirExists(t, storeDir)
+	require.DirExists(t, backup)
+	require.NoError(t, owner.Close())
+
+	runtimes, err = open()
+	require.NoError(t, err)
+	require.Len(t, runtimes, 1)
+	require.NoDirExists(t, backup)
+	value, err := runtimes[0].Store.GetAt(t.Context(), []byte("key"), 1)
+	require.NoError(t, err)
+	require.Equal(t, []byte("from-backup"), value)
+	_, err = etcdraftengine.AcquireRaftDirectoryOwnership(dataDir)
+	require.Error(t, err)
+	runtimes[0].Close()
+	owner, err = etcdraftengine.AcquireRaftDirectoryOwnership(dataDir)
+	require.NoError(t, err)
+	require.NoError(t, owner.Close())
+}
 
 func TestBuildShardGroupsWithDedicatedTSOPreservesSingleDataGroupDir(t *testing.T) {
 	t.Parallel()

@@ -1,0 +1,359 @@
+package etcd
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
+	raftpb "go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestMVCCWALJournalAuthenticatesRaftStartupAndApply(t *testing.T) {
+	dir := t.TempDir()
+	activation, initial := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	cert := mvccStartupCertificate{keyID: initial.KeyID, key: testMVCCReceiptKey, binding: initial.Binding, receipt: initial}
+	j := &mvccWALJournal{dir: dir, certificate: cert}
+	require.NoError(t, j.initialize(t.Context()))
+	st, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, recovered uint64) ([32]byte, error) {
+		if marker != activation || recovered != j.current.Boundary.Commit {
+			return [32]byte{}, errors.New("startup uses a different authenticated commit")
+		}
+		return j.current.Tag, nil
+	})
+	fsm := kv.NewKvFSMWithHLC(st, kv.NewHLC(), testMVCCActivationAuthorizer(), verify)
+	cfg := testMVCCStartupConfig(dir, fsm, nil)
+	cfg.directoryOwnership = owner
+	_, err = Open(t.Context(), cfg)
+	require.ErrorContains(t, err, "authenticated WAL exists without its local recovery configuration")
+	cfg.mvccWALJournal = j
+	e, err := Open(t.Context(), cfg)
+	require.NoError(t, err)
+	writeSnapshotCrashValue(t, e, "journaled", 2)
+	value, err := st.GetAt(t.Context(), []byte("key"), 2)
+	require.NoError(t, err)
+	require.Equal(t, "journaled", string(value))
+	require.NoError(t, e.Close())
+	require.NoError(t, j.recover(t.Context(), nil))
+	storage := openMVCCWALTestStorage(t, j)
+	committed := j.current.Boundary.Commit
+	require.Positive(t, j.current.Sequence)
+	last := j.log[committed-j.current.Boundary.SnapshotIndex-1]
+	require.NoError(t, authorizeMVCCApply(storage, committed-1, []*raftpb.Entry{last}))
+	different := proto.CloneOf(last)
+	different.Data = []byte("other committed data")
+	require.ErrorContains(t, authorizeMVCCApply(storage, committed-1, []*raftpb.Entry{different}), "differs")
+	require.ErrorContains(t, authorizeMVCCApply(storage, committed, []*raftpb.Entry{last}), "outside")
+
+	// Reopen both sides from disk, using fresh runtime and clock state.
+	require.NoError(t, storage.Close())
+	require.NoError(t, st.Close())
+	recoveredStore, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+	require.NoError(t, err)
+	st = recoveredStore
+	j = &mvccWALJournal{dir: dir, certificate: cert}
+	cfg.StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC(), testMVCCActivationAuthorizer(), verify)
+	cfg.mvccWALJournal = j
+	reopened, err := Open(t.Context(), cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reopened.Close()) }()
+	before, err := st.GetAt(t.Context(), []byte("key"), 2)
+	require.NoError(t, err)
+	require.Equal(t, "journaled", string(before))
+	writeSnapshotCrashValue(t, reopened, "after restart", 3)
+	value, err = st.GetAt(t.Context(), []byte("key"), 3)
+	require.NoError(t, err)
+	require.Equal(t, "after restart", string(value))
+}
+
+func TestMVCCWALCheckpointRedoAndNextUpdateUseSameBoundary(t *testing.T) {
+	for _, phase := range []string{"prepared", "marker-synced", "committed"} {
+		t.Run(phase, func(t *testing.T) {
+			j, next := interruptMVCCWALCheckpoint(t, t.TempDir(), phase)
+			checkMVCCWALCheckpointRestart(t, j, next)
+		})
+	}
+}
+
+func TestMVCCWALCheckpointReleasesOnlySegmentsBeforeItsRecoveryWindow(t *testing.T) {
+	segmentSize := wal.SegmentSizeBytes
+	wal.SegmentSizeBytes = 4 << 10
+	t.Cleanup(func() { wal.SegmentSizeBytes = segmentSize })
+	dir := t.TempDir()
+	j, storage := openMVCCWALTestJournal(t, dir)
+	before := j.current.Boundary
+	term := before.Term
+	n := before.Commit + 1
+	indexAtCheckpoint := n + 5
+	body := strings.Repeat("data", 4<<10)
+	for index := n; index <= indexAtCheckpoint; index++ {
+		state := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(before.Vote), Commit: proto.Uint64(index)}
+		require.NoError(t, storage.Save(state, []*raftpb.Entry{testMVCCWALEntry(index, term, body)}))
+	}
+	checkpoint := &raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(indexAtCheckpoint), Term: proto.Uint64(term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+		},
+		Data: []byte("new snapshot base"),
+	}
+	require.NoError(t, storage.SaveSnap(checkpoint))
+	after := j.current.Boundary
+	require.Greater(t, after.FirstSegment, before.FirstSegment)
+	require.NoError(t, storage.Release(checkpoint))
+	require.NoError(t, storage.Close())
+	walDir := filepath.Join(dir, walDirName)
+	require.NoError(t, purgeWALAfterCheckpoint(storage, walDir, 1))
+	require.NoFileExists(t, filepath.Join(walDir, before.FirstSegment))
+	require.FileExists(t, filepath.Join(walDir, after.FirstSegment))
+	require.NoError(t, j.recover(t.Context(), nil))
+	require.Equal(t, after, j.current.Boundary)
+}
+
+func interruptMVCCWALCheckpoint(t *testing.T, dir, phase string) (*mvccWALJournal, uint64) {
+	t.Helper()
+	j, storage := openMVCCWALTestJournal(t, dir)
+	defer func() { require.NoError(t, storage.Close()) }()
+	before := j.current.Boundary
+	n := before.Commit + 1
+	state := &raftpb.HardState{Term: proto.Uint64(before.Term), Vote: proto.Uint64(before.Vote), Commit: proto.Uint64(n)}
+	require.NoError(t, storage.Save(state, []*raftpb.Entry{
+		testMVCCWALEntry(n, before.Term, "one"),
+		testMVCCWALEntry(n+1, before.Term, "two"),
+	}))
+	snapshot := &raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(n), Term: proto.Uint64(before.Term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+		},
+		Data: []byte("snapshot at one"),
+	}
+	ahead := proto.CloneOf(snapshot)
+	ahead.Metadata.Index = proto.Uint64(n + 1)
+	require.ErrorContains(t, storage.SaveSnap(ahead), "committed interval")
+	require.NoFileExists(t, filepath.Join(dir, snapDirName, raftSnapshotFileName(ahead)))
+	if phase == "committed" {
+		require.NoError(t, storage.SaveSnap(snapshot))
+		return j, n
+	}
+	require.NoError(t, storage.persistRaftSnapshotFile(snapshot))
+	p, err := j.prepareCheckpoint(t.Context(), snapshot)
+	require.NoError(t, err)
+	require.NoError(t, writeMVCCWALJournalRecord(dir, mvccWALPrepareFile, p))
+	if phase == "marker-synced" {
+		require.NoError(t, storage.writeRaftSnapshotMarker(snapshot))
+		require.NoError(t, storage.Sync())
+	}
+	return j, n
+}
+
+func checkMVCCWALCheckpointRestart(t *testing.T, j *mvccWALJournal, index uint64) {
+	t.Helper()
+	require.NoError(t, j.recover(t.Context(), nil))
+	require.Equal(t, index, j.current.Boundary.SnapshotIndex)
+	require.Equal(t, index, j.current.Boundary.Commit)
+	require.Equal(t, index+1, j.current.Boundary.Last)
+	require.Len(t, j.log, 1)
+	require.Equal(t, "two", string(j.log[0].GetData()))
+	base := j.current.Boundary.BaseDigest
+	storage := openMVCCWALTestStorage(t, j)
+	state := &raftpb.HardState{
+		Term: proto.Uint64(j.current.Boundary.Term), Vote: proto.Uint64(j.current.Boundary.Vote), Commit: proto.Uint64(index + 1),
+	}
+	require.NoError(t, storage.Save(state, nil))
+	require.NoError(t, storage.Close())
+	require.NoError(t, j.recover(t.Context(), nil))
+	require.Equal(t, base, j.current.Boundary.BaseDigest)
+	require.Equal(t, index+1, j.current.Boundary.Commit)
+}
+
+func openMVCCWALTestJournal(t *testing.T, dir string) (*mvccWALJournal, *nativeRaftStorage) {
+	t.Helper()
+	_, initial := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	cert := mvccStartupCertificate{keyID: initial.KeyID, key: testMVCCReceiptKey, binding: initial.Binding, receipt: initial}
+	j := &mvccWALJournal{dir: dir, certificate: cert}
+	require.NoError(t, j.initialize(t.Context()))
+	require.NoError(t, j.recover(t.Context(), nil))
+	return j, openMVCCWALTestStorage(t, j)
+}
+
+func openMVCCWALTestStorage(t *testing.T, j *mvccWALJournal) *nativeRaftStorage {
+	t.Helper()
+	base := walpb.Snapshot{Index: proto.Uint64(j.current.Boundary.SnapshotIndex), Term: proto.Uint64(j.current.Boundary.SnapshotTerm)}
+	w, _, _, err := openAndReadWAL(zap.NewNop(), filepath.Join(j.dir, walDirName), base)
+	require.NoError(t, err)
+	storage := newNativeRaftStorage(zap.NewNop(), w, filepath.Join(j.dir, snapDirName))
+	storage.mvccJournal = j
+	return storage
+}
+
+func TestMVCCWALRedoReplacesPartiallyWrittenUncommittedTail(t *testing.T) {
+	j, p := interruptMVCCWALUpdate(t, t.TempDir())
+	require.NoError(t, j.recover(t.Context(), nil))
+	checkMVCCWALUpdateResult(t, j, p.After)
+
+	// An interruption between commit replacement and prepare removal is
+	// idempotent even after another restart.
+	require.NoError(t, writeMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, p))
+	require.NoError(t, j.recover(t.Context(), nil))
+	require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+}
+
+func interruptMVCCWALUpdate(t *testing.T, dir string) (*mvccWALJournal, mvccWALPreparation) {
+	t.Helper()
+	j, storage := openMVCCWALTestJournal(t, dir)
+	initial := j.current
+	n := initial.Boundary.Commit + 1
+	term := initial.Boundary.Term + 1
+	first := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(n - 1)}
+	require.NoError(t, storage.Save(first, []*raftpb.Entry{testMVCCWALEntry(n, term, "a")}))
+	require.Equal(t, uint64(1), j.current.Sequence)
+	previous := j.current.Boundary
+	update := []*raftpb.Entry{testMVCCWALEntry(n, term+1, "b"), testMVCCWALEntry(n+1, term+1, "c")}
+	commit := &raftpb.HardState{Term: proto.Uint64(term + 1), Vote: proto.Uint64(1), Commit: proto.Uint64(n + 1)}
+	p, err := j.prepare(t.Context(), commit, update)
+	require.NoError(t, err)
+	require.NoError(t, writeMVCCWALJournalRecord(dir, mvccWALPrepareFile, p))
+	require.NoError(t, storage.Storage.Save(first, update[:1]))
+	require.NoError(t, storage.Close())
+
+	// Keep a prefix of the first replacement record. The physical prefix
+	// through the previous uncommitted version remains intact.
+	segment, err := os.OpenFile(filepath.Join(dir, walDirName, previous.LastSegment), os.O_WRONLY, 0)
+	require.NoError(t, err)
+	require.NoError(t, segment.Truncate(previous.LastRecordEnd+12))
+	require.NoError(t, segment.Sync())
+	require.NoError(t, segment.Close())
+	return j, p
+}
+
+func checkMVCCWALUpdateResult(t *testing.T, j *mvccWALJournal, after mvccWALRecoveryBoundary) {
+	t.Helper()
+	require.Equal(t, uint64(2), j.current.Sequence)
+	require.Equal(t, after, j.current.Boundary.logical())
+	require.Equal(t, []byte("b"), j.log[len(j.log)-2].GetData())
+	require.Equal(t, []byte("c"), j.log[len(j.log)-1].GetData())
+}
+
+func TestMVCCWALRedoReopensAfterExchangeBeforeConfirm(t *testing.T) {
+	dir := t.TempDir()
+	j, p := interruptMVCCWALUpdate(t, dir)
+	stage, err := os.MkdirTemp(dir, mvccWALRedoPrefix)
+	require.NoError(t, err)
+	walDir := filepath.Join(dir, walDirName)
+	require.NoError(t, copyMVCCWALPrefix(walDir, stage, j.current.Boundary))
+	require.NoError(t, j.replayWALStage(t.Context(), stage, p, nil))
+	require.NoError(t, baselineAtomicExchange(walDir, stage))
+	require.NoError(t, syncDir(dir))
+	require.NoError(t, j.recover(t.Context(), nil))
+	checkMVCCWALUpdateResult(t, j, p.After)
+	require.NoDirExists(t, stage)
+}
+
+type mvccWALPowerFixture struct {
+	Initial  mvccWALRecoveryReceipt
+	After    mvccWALRecoveryBoundary
+	Snapshot uint64
+}
+
+func TestMVCCWALJournalPowerCut(t *testing.T) {
+	mode := os.Getenv("ELASTICKV_TEST_SNAPSHOT_POWER_CUT")
+	if mode == "" {
+		t.Skip("requires a disposable VM")
+	}
+	dir := os.Getenv("ELASTICKV_TEST_SNAPSHOT_CRASH_DIR")
+	require.NotEmpty(t, dir)
+	phase := os.Getenv("ELASTICKV_TEST_SNAPSHOT_CRASH_PHASE")
+	const fixtureFile = "mvcc-journal-power-fixture.json"
+	if mode == "cut" {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		var fixture mvccWALPowerFixture
+		switch phase {
+		case "torn":
+			j, p := interruptMVCCWALUpdate(t, dir)
+			fixture.Initial, fixture.After = j.certificate.receipt, p.After
+		case "prepared", "marker-synced", "committed":
+			j, index := interruptMVCCWALCheckpoint(t, dir, phase)
+			fixture.Initial, fixture.Snapshot = j.certificate.receipt, index
+		default:
+			t.Fatalf("unknown interruption phase %q", phase)
+		}
+		require.NoError(t, writeMVCCWALJournalRecord(dir, fixtureFile, fixture))
+		require.NoError(t, syncDir(filepath.Dir(dir)))
+		stopSnapshotCrashProcess()
+	}
+	require.Equal(t, "verify", mode)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	var fixture mvccWALPowerFixture
+	require.NoError(t, readMVCCWALJournalRecord(dir, fixtureFile, &fixture))
+	cert := mvccStartupCertificate{keyID: fixture.Initial.KeyID, key: testMVCCReceiptKey, binding: fixture.Initial.Binding, receipt: fixture.Initial}
+	j := &mvccWALJournal{dir: dir, certificate: cert}
+	if fixture.Snapshot != 0 {
+		checkMVCCWALCheckpointRestart(t, j, fixture.Snapshot)
+		return
+	}
+	require.NoError(t, j.recover(t.Context(), nil))
+	checkMVCCWALUpdateResult(t, j, fixture.After)
+}
+
+func TestMVCCWALRedoRejectsChangedPreparationBeforeTouchingWAL(t *testing.T) {
+	dir := t.TempDir()
+	_, initial := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	cert := mvccStartupCertificate{keyID: initial.KeyID, key: testMVCCReceiptKey, binding: initial.Binding, receipt: initial}
+	j := &mvccWALJournal{dir: dir, certificate: cert}
+	require.NoError(t, j.initialize(t.Context()))
+	require.NoError(t, j.recover(t.Context(), nil))
+	p, err := j.prepare(t.Context(), &raftpb.HardState{
+		Term: proto.Uint64(initial.Boundary.Term + 1), Commit: proto.Uint64(initial.Boundary.Commit),
+	}, nil)
+	require.NoError(t, err)
+	p.After.Vote = 6
+	require.NoError(t, writeMVCCWALJournalRecord(dir, mvccWALPrepareFile, p))
+	require.ErrorContains(t, j.recover(t.Context(), nil), "WAL preparation authentication failed")
+	boundary, _, err := readMVCCWALRecoveryBoundary(t.Context(), dir)
+	require.NoError(t, err)
+	require.Equal(t, initial.Boundary, boundary)
+}
+
+func TestMVCCWALCommitRejectsDifferentFullHardState(t *testing.T) {
+	j, storage := openMVCCWALTestJournal(t, t.TempDir())
+	wanted := &raftpb.HardState{
+		Term: proto.Uint64(j.current.Boundary.Term + 1), Commit: proto.Uint64(j.current.Boundary.Commit),
+	}
+	p, err := j.prepare(t.Context(), wanted, nil)
+	require.NoError(t, err)
+	different := proto.CloneOf(wanted)
+	different.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 30, protowire.VarintType), 1))
+	require.ErrorContains(t, j.applyPreparation(t.Context(), p, func() error {
+		return storage.Storage.Save(different, nil)
+	}, storage.Storage.Sync), "differs from the authenticated preparation")
+	require.NoError(t, storage.Close())
+	require.NoError(t, j.recover(t.Context(), nil))
+	require.Equal(t, p.After, j.current.Boundary.logical())
+}
+
+func testMVCCWALEntry(index, term uint64, body string) *raftpb.Entry {
+	return &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(term), Data: []byte(body)}
+}

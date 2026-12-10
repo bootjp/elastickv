@@ -40,6 +40,9 @@ func HandleBootstrapStartupControl(ctx context.Context, token string, admission 
 	if receipt.Message().Traffic == peersession.PolicyControl {
 		kind = raftadmission.Recovery
 	}
+	if receipt.Message().Traffic == peersession.LearnerCompletion {
+		kind = raftadmission.LearnerCompletion
+	}
 	if admission == nil || next == nil {
 		return nil, true, errors.WithStack(status.Error(codes.Unavailable, "startup control admission is unavailable"))
 	}

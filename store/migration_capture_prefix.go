@@ -26,6 +26,14 @@ func (s *pebbleStore) verifyUncapturedPrefixDeletes(scope *raftEntryScope, iter 
 }
 
 func (s *pebbleStore) verifyUncapturedPrefix(scope *raftEntryScope, iter *pebble.Iterator, del PrefixDelete) error {
+	if s.keys == pebbleMemComparableKeys {
+		return s.walkLogicalPrefix(iter, del, func(key []byte) error {
+			if scope.capture.accept(key) {
+				return errors.WithStack(ErrNotSupported)
+			}
+			return nil
+		})
+	}
 	for iter.SeekGE(encodeKey(del.Prefix, math.MaxUint64)); iter.Valid(); {
 		key, _, ok := nextScannableUserKey(iter)
 		if !ok {

@@ -97,7 +97,7 @@ func (s *pebbleStore) chunkBlobWrittenAtLocked(ctx context.Context, key []byte) 
 	if err := ctx.Err(); err != nil {
 		return 0, false, errors.WithStack(err)
 	}
-	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key)})
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key)})
 	if err != nil {
 		return 0, false, errors.WithStack(err)
 	}
@@ -106,7 +106,7 @@ func (s *pebbleStore) chunkBlobWrittenAtLocked(ctx context.Context, key []byte) 
 		if err := ctx.Err(); err != nil {
 			return 0, false, errors.WithStack(err)
 		}
-		userKey, ts := decodeKeyView(it.Key())
+		userKey, ts := s.keys.decode(it.Key())
 		if !bytes.Equal(userKey, key) {
 			continue
 		}
@@ -128,7 +128,7 @@ func (s *pebbleStore) ListLocalChunkBlobs(ctx context.Context) ([]s3keys.LocalCh
 	snap := s.db.NewSnapshot()
 	defer snap.Close()
 	prefix := []byte(s3keys.ChunkBlobPrefix)
-	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
+	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -139,7 +139,7 @@ func (s *pebbleStore) ListLocalChunkBlobs(ctx context.Context) ([]s3keys.LocalCh
 		if err := ctx.Err(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		key, ts := decodeKeyView(it.Key())
+		key, ts := s.keys.decode(it.Key())
 		if bytes.Equal(key, previous) {
 			continue
 		}
@@ -179,7 +179,7 @@ func (s *pebbleStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]by
 }
 
 func (s *pebbleStore) deleteChunkBlobVersions(ctx context.Context, key []byte) error {
-	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key)})
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key)})
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -190,7 +190,7 @@ func (s *pebbleStore) deleteChunkBlobVersions(ctx context.Context, key []byte) e
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		userKey, _ := decodeKeyView(it.Key())
+		userKey, _ := s.keys.decode(it.Key())
 		if bytes.Equal(userKey, key) {
 			if err := batch.Delete(it.Key(), nil); err != nil {
 				return errors.WithStack(err)

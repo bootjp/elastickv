@@ -15,6 +15,12 @@ import (
 type FactoryConfig struct {
 	namespaceOwnership io.Closer
 	namespaceRecovery  NamespaceRecoveryVerifier
+	directoryOwnership *RaftDirectoryOwnership
+	mvccRecovery       *MVCCRecovery
+	peerMVCCAuth       *MVCCPeerAuthentication
+	// AsyncMVCCStorage opts provisioned MVCC groups into the ordered actors.
+	// Their authenticated snapshot exchange still has exclusive ownership.
+	AsyncMVCCStorage bool
 	// BootstrapStartup configures protected transport before any RawNode or
 	// dispatch worker starts. It must use explicitly provisioned identity.
 	BootstrapStartup func(raftengine.FactoryConfig, *GRPCTransport) (*BootstrapStartup, error)
@@ -65,6 +71,24 @@ func (f *Factory) WithBootstrapStartup(setup func(raftengine.FactoryConfig, *GRP
 	return &copy
 }
 
+func (f *Factory) WithDirectoryOwnership(ownership *RaftDirectoryOwnership) *Factory {
+	copy := *f
+	copy.cfg.directoryOwnership = ownership
+	return &copy
+}
+
+func (f *Factory) WithMVCCRecovery(recovery *MVCCRecovery) *Factory {
+	copy := *f
+	copy.cfg.mvccRecovery = recovery
+	return &copy
+}
+
+func (f *Factory) WithMVCCPeerAuthentication(authentication *MVCCPeerAuthentication) *Factory {
+	copy := *f
+	copy.cfg.peerMVCCAuth = authentication
+	return &copy
+}
+
 func (f *Factory) EngineType() string { return "etcd" }
 
 func (f *Factory) SetRaftEnvelope(cipher *encryption.Cipher, cutover RaftCutoverIndex) {
@@ -83,6 +107,7 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	var transport *GRPCTransport
 	if len(peers) > 1 || f.cfg.BootstrapStartup != nil {
 		transport = NewGRPCTransport(peers)
+		transport.setStartupIngressBlocked(true)
 	}
 	startup, err := f.prepareBootstrapStartup(cfg, transport)
 	if err != nil {
@@ -93,8 +118,12 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	}
 
 	engine, err := Open(context.Background(), OpenConfig{
+		asyncMVCCStorage:      f.cfg.AsyncMVCCStorage && f.cfg.mvccRecovery != nil && startup.NativeAdmission == nil,
 		namespaceOwnership:    f.cfg.namespaceOwnership,
 		namespaceRecovery:     f.cfg.namespaceRecovery,
+		directoryOwnership:    f.cfg.directoryOwnership,
+		mvccWALJournal:        f.mvccJournalForOpen(),
+		peerMVCCAuth:          f.cfg.peerMVCCAuth,
 		NativeAdmission:       startup.NativeAdmission,
 		GroupID:               cfg.GroupID,
 		NativeIdentity:        startup.NativeIdentity,
@@ -147,6 +176,13 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		RegisterTransport: register,
 		Close:             closeFunc,
 	}, nil
+}
+
+func (f *Factory) mvccJournalForOpen() *mvccWALJournal {
+	if f.cfg.mvccRecovery == nil {
+		return nil
+	}
+	return f.cfg.mvccRecovery.journal
 }
 
 func (f *Factory) prepareBootstrapStartup(cfg raftengine.FactoryConfig, transport *GRPCTransport) (*BootstrapStartup, error) {

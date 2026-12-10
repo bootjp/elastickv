@@ -76,12 +76,22 @@ func validNamespaceJoining(ids, members []uint64) bool {
 }
 
 func (f *kvFSM) persistNamespaceConfiguration(ctx context.Context, state namespaceConfiguration, applyIndex uint64) error {
+	return f.persistNamespaceConfigurationAndLearners(ctx, state, applyIndex, nil)
+}
+
+func (f *kvFSM) persistNamespaceConfigurationAndLearners(ctx context.Context, state namespaceConfiguration, applyIndex uint64, learners *[]uint64) error {
 	value, err := store.EncodeMigrationNamespaceConfiguration(state)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	ts := max(f.store.LastCommitTS(), 1)
-	if err := f.store.ApplyMutationsRaftAt(ctx, []*store.KVPairMutation{{Op: store.OpTypePut, Key: migrationConfigurationIndexKey, Value: value}}, nil, ts, ts, applyIndex); err != nil {
+	mutation := []*store.KVPairMutation{{Op: store.OpTypePut, Key: migrationConfigurationIndexKey, Value: value}}
+	if learners == nil {
+		err = f.store.ApplyMutationsRaftAt(ctx, mutation, nil, ts, ts, applyIndex)
+	} else {
+		err = f.stageNamespaceWithLearners(ctx, applyIndex, ts, mutation, state.Members, *learners)
+	}
+	if err != nil {
 		return errors.WithStack(err)
 	}
 	f.migrationConfigurationIndex.Store(state.Index)
@@ -89,9 +99,33 @@ func (f *kvFSM) persistNamespaceConfiguration(ctx context.Context, state namespa
 	return nil
 }
 
+func (f *kvFSM) stageNamespaceWithLearners(ctx context.Context, index, ts uint64, mutation []*store.KVPairMutation, members, learners []uint64) error {
+	applier, ok := f.store.(store.RaftEntryApplier)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	return applier.ApplyRaftEntry(ctx, index, func(ctx context.Context) error {
+		if err := f.stageLearnerSnapshotRequests(ctx, index, members, learners); err != nil {
+			return err
+		}
+		return f.store.ApplyMutationsRaftAt(ctx, mutation, nil, ts, ts, index)
+	})
+}
+
 // RecordAppliedNamespaceConfiguration is called on the serial Raft apply loop,
 // never by a local watcher. All current/joint voters and learners are required.
 func (f *kvFSM) RecordAppliedNamespaceConfiguration(index uint64, members []uint64) error {
+	return f.recordAppliedConfigurationWithLearners(index, members, nil)
+}
+
+func (f *kvFSM) RecordAppliedConfigurationWithLearners(index uint64, members, learners []uint64) error {
+	if f.mvccActivationAuthorizer == nil {
+		return f.RecordAppliedNamespaceConfiguration(index, members)
+	}
+	return f.recordAppliedConfigurationWithLearners(index, members, &learners)
+}
+
+func (f *kvFSM) recordAppliedConfigurationWithLearners(index uint64, members []uint64, learners *[]uint64) error {
 	if f.backupFloorLoadErr != nil {
 		return errors.WithStack(f.backupFloorLoadErr)
 	}
@@ -115,7 +149,7 @@ func (f *kvFSM) RecordAppliedNamespaceConfiguration(index uint64, members []uint
 		return nil
 	}
 	state.Index, state.Members = index, members
-	if err := f.persistNamespaceConfiguration(context.Background(), state, index); err != nil {
+	if err := f.persistNamespaceConfigurationAndLearners(context.Background(), state, index, learners); err != nil {
 		return err
 	}
 	f.migrationNamespaceMembers = members

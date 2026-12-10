@@ -84,6 +84,7 @@ const (
 	Control
 	Data
 	PolicyControl // Identity-lane activation/reconfiguration, no user timestamps.
+	LearnerCompletion
 )
 
 // Message must be decoded from the actual payload by a trusted method adapter.
@@ -93,8 +94,8 @@ type Message struct {
 	Group    uint64
 	From, To uint64
 	Traffic  Traffic
-	// Declaration seals the canonical Registration Raft entry (including opcode)
-	// for exact identity/epoch revalidation. Other traffic leaves it zero.
+	// Declaration seals the canonical Raft entry for registration or learner
+	// completion. Other traffic leaves it zero.
 	// It is derived by a trusted decoder, never RPC metadata.
 	Declaration raftbootstrap.Digest
 }

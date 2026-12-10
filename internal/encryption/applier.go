@@ -72,11 +72,12 @@ type WriterRegistryStore interface {
 // coherent by durable write-then-cache ordering inside each
 // apply path.
 type Applier struct {
-	registry    WriterRegistryStore
-	kek         KEKUnwrapper
-	keystore    *Keystore
-	sidecarPath string
-	now         func() time.Time
+	registry            WriterRegistryStore
+	kek                 KEKUnwrapper
+	keystore            *Keystore
+	sidecarPath         string
+	now                 func() time.Time
+	reservedMVCCWriters map[uint16]bool
 	// stateCache is the process-shared mirror of the sidecar fields
 	// the storage hot path consults on every Put. See StateCache for
 	// the full contract; in short, a single instance is owned by
@@ -390,6 +391,17 @@ type KEKUnwrapper interface {
 // new dependencies.
 type ApplierOption func(*Applier)
 
+// WithReservedMVCCWriters excludes dedicated resealing writer IDs from the
+// normal registration namespace, independently of the DEK's configured ID.
+func WithReservedMVCCWriters(writers []uint16) ApplierOption {
+	return func(a *Applier) {
+		a.reservedMVCCWriters = make(map[uint16]bool, len(writers))
+		for _, writer := range writers {
+			a.reservedMVCCWriters[writer] = true
+		}
+	}
+}
+
 // WithKEK wires the KEKUnwrapper used by ApplyBootstrap /
 // ApplyRotation. Passing nil leaves the Applier in the Stage 6A
 // posture where both paths short-circuit with ErrKEKNotConfigured.
@@ -618,6 +630,9 @@ func (a *Applier) bootstrapAndRotationConfigured() bool {
 // the gate, or in a forensic / corruption scenario) still halts
 // rather than silently advancing setApplied.
 func (a *Applier) ApplyRegistration(p fsmwire.RegistrationPayload) error {
+	if err := a.checkMVCCWriterReservation(p.FullNodeID); err != nil {
+		return err
+	}
 	key := RegistryKey(p.DEKID, NodeID16(p.FullNodeID))
 	existing, ok, err := a.registry.GetRegistryRow(key)
 	if err != nil {
@@ -674,6 +689,13 @@ func (a *Applier) ApplyRegistration(p fsmwire.RegistrationPayload) error {
 	})
 	if err := a.registry.SetRegistryRow(key, val); err != nil {
 		return errors.Wrap(err, "applier: update registry row")
+	}
+	return nil
+}
+
+func (a *Applier) checkMVCCWriterReservation(nodeID uint64) error {
+	if a.reservedMVCCWriters[NodeID16(nodeID)] {
+		return errors.Wrap(ErrEncryptionApply, "writer ID is reserved for MVCC resealing")
 	}
 	return nil
 }
@@ -779,6 +801,9 @@ func (a *Applier) validateBootstrap(p fsmwire.BootstrapPayload) error {
 			"applier: bootstrap requires distinct storage and raft DEK IDs (got %d for both)", p.StorageDEKID)
 	}
 	for i, reg := range p.BatchRegistry {
+		if err := a.checkMVCCWriterReservation(reg.FullNodeID); err != nil {
+			return err
+		}
 		if reg.DEKID != p.StorageDEKID && reg.DEKID != p.RaftDEKID {
 			return errors.Wrapf(ErrEncryptionApply,
 				"applier: bootstrap BatchRegistry[%d].dek_id=%d does not match storage=%d or raft=%d",
@@ -1009,6 +1034,9 @@ func (a *Applier) ApplyRotation(raftIdx uint64, p fsmwire.RotationPayload) error
 //     §4.1 case-2 monotonicity check covers its first encrypted
 //     write under the new DEK.
 func (a *Applier) applyRotateDEK(raftIdx uint64, p fsmwire.RotationPayload) error {
+	if err := a.checkMVCCWriterReservation(p.ProposerRegistration.FullNodeID); err != nil {
+		return err
+	}
 	// The proposer-registration row MUST target the rotated DEK ID
 	// — that is the whole point of including it atomically with the
 	// rotate-dek entry (§5.2): cover the proposer's first encrypted

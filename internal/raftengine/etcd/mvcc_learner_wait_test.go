@@ -1,0 +1,210 @@
+package etcd
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestMVCCProtectedLearnerGenesisReceipt(t *testing.T) {
+	request := raftengine.LearnerSnapshotRequest{Group: 7, Peer: 2, Lineage: [16]byte{1},
+		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
+	protected := WALIdentity{Identity: raftbootstrap.Identity{Group: 7, Cluster: request.Lineage},
+		NodeID: 2, BaselineDigest: [32]byte{4}, PreparationDigest: [32]byte{5}}
+	receipt := mvccWALRecoveryReceipt{
+		Binding: mvccWALRecoveryBinding{Group: 7, Replica: 2, Lineage: request.Lineage, Generation: [16]byte{6}},
+		KeyID:   "test", Enrollment: request, Protected: protected,
+		LearnerFloor:  raftbootstrap.Floor{ActivationIndex: 4, Generation: 2},
+		LearnerMember: raftbootstrap.Member{ID: 2, Address: "learner:7002", PublicKeyDigest: [32]byte{9}},
+		Activation:    raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}},
+		Boundary:      mvccWALRecoveryBoundary{Physical: [32]byte{7}},
+	}
+	_, err := receipt.tag([32]byte{8})
+	require.NoError(t, err)
+	require.Equal(t, &protected, receipt.learnerWALIdentity())
+	receipt.Protected.BaselineDigest = [32]byte{}
+	_, err = receipt.tag([32]byte{8})
+	require.Error(t, err)
+}
+
+func TestMVCCFreshLearnerWaitsAcrossRestart(t *testing.T) {
+	t.Run("synchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "", false) })
+	t.Run("asynchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "", true) })
+}
+
+func TestMVCCFreshLearnerWaitingPowerCut(t *testing.T) {
+	mode := os.Getenv("ELASTICKV_TEST_SNAPSHOT_POWER_CUT")
+	if mode == "" {
+		t.Skip("requires the external power interruption controller")
+	}
+	require.Contains(t, []string{"cut", "verify"}, mode)
+	root := os.Getenv("ELASTICKV_TEST_SNAPSHOT_CRASH_DIR")
+	require.NotEmpty(t, root)
+	if os.Getenv("ELASTICKV_TEST_SNAPSHOT_CRASH_PHASE") == "waiting-learner-install" {
+		mode += "-install"
+	}
+	checkMVCCFreshLearner(t, root, mode, true)
+}
+
+func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
+	t.Helper()
+	dir, provision := filepath.Join(root, "raft"), filepath.Join(root, "provision")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.MkdirAll(provision, 0o700))
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	request := raftengine.LearnerSnapshotRequest{Peer: 2, Group: 7, Lineage: [16]byte{1},
+		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
+	a := raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}}
+	if mode != "verify" && mode != "verify-install" {
+		require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, request, a, nil))
+	}
+	leader, follower := waitingLearnerPeerKeys(t, request)
+
+	open := func() (*Engine, store.MVCCStore) {
+		t.Helper()
+		recovery, err := OpenMVCCRecovery(dir, provision, request.Group, request.Peer, owner)
+		require.NoError(t, err)
+		st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+		require.NoError(t, err)
+		verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, index uint64) ([32]byte, error) {
+			return recovery.VerifyStartup(marker.Group, marker.Index, marker.Term, index, marker.Lineage, marker.EntryDigest)
+		})
+		var backend store.MVCCStore = st
+		if mode == "cut-install" {
+			backend = waitingLearnerPowerCutStore{st.(waitingLearnerSnapshotStore)}
+		}
+		fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify)
+		cfg := OpenConfig{GroupID: request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
+			Peers:   []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}, {NodeID: 2, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner}},
+			DataDir: dir, StateMachine: fsm, JoinAsLearner: true, directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: follower, asyncMVCCStorage: asynchronous}
+		engine, err := Open(t.Context(), cfg)
+		require.NoError(t, err)
+		return engine, st
+	}
+
+	heartbeat := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4)}
+	if mode != "verify" && mode != "verify-install" {
+		engine, st := open()
+		stale, err := leader.sign(heartbeat, mvccPeerParticipation{To: [32]byte{9}}, [32]byte{})
+		require.NoError(t, err)
+		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), stale), errMVCCPeerParticipation)
+		stale, err = leader.sign(heartbeat, mvccPeerParticipation{From: [32]byte{8}, To: request.Participation}, [32]byte{})
+		require.NoError(t, err)
+		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), stale), errMVCCPeerParticipation)
+		signed, err := leader.sign(heartbeat, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+		require.NoError(t, err)
+		require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
+		require.Eventually(t, func() bool { return engine.Status().Term == 4 }, 2*time.Second, 10*time.Millisecond)
+		require.Zero(t, engine.AppliedIndex())
+		if mode == "cut" {
+			stopSnapshotCrashProcess()
+		}
+		require.NoError(t, engine.Close())
+		require.NoError(t, st.Close())
+	}
+
+	engine, st := open()
+	defer func() { require.NoError(t, st.Close()) }()
+	defer func() { require.NoError(t, engine.Close()) }()
+	require.Equal(t, uint64(4), engine.Status().Term)
+	if mode != "verify-install" {
+		require.Zero(t, engine.AppliedIndex())
+	}
+	appendMessage := heartbeat
+	var signed raftpb.Message
+	appendMessage.Type = raftpb.MsgApp.Enum()
+	if mode != "verify-install" {
+		appendMessage.Type = raftpb.MsgApp.Enum()
+		appendMessage.Entries = []*raftpb.Entry{{Index: proto.Uint64(1), Term: proto.Uint64(4)}}
+		appendMessage.Commit = proto.Uint64(1)
+		signed, err = leader.sign(appendMessage, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+		require.NoError(t, err)
+		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), signed), errMVCCPeerParticipation)
+		heartbeat.Commit = proto.Uint64(1)
+		signed, err = leader.sign(heartbeat, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+		require.NoError(t, err)
+		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), signed), errMVCCPeerParticipation)
+		require.Zero(t, engine.AppliedIndex())
+
+		activation := store.MVCCActivation{Group: request.Group, Index: a.Index, Term: a.Term,
+			EntryDigest: a.Digest, ConfigurationIndex: 10, Lineage: request.Lineage}
+		snap := makeMVCCInstallSnapshot(t, dir, activation, 4, request)
+		snap.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}}
+		message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4), Snapshot: snap}
+		digest, err := engine.mvccPeerSnapshotDigest(t.Context(), message)
+		require.NoError(t, err)
+		signed, err = leader.sign(message, mvccPeerParticipation{To: request.Participation}, digest)
+		require.NoError(t, err)
+		require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
+		require.Eventually(t, func() bool {
+			return engine.AppliedIndex() == snapshotCrashIndex && engine.awaitingMVCCLearner.Load() == nil
+		},
+			3*time.Second, 10*time.Millisecond)
+	}
+	if mode == "cut-install" {
+		t.Fatal("initial learner did not reach the power interruption boundary")
+	}
+	proof, ready, err := engine.PendingMVCCLearnerInstall(t.Context())
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, request, proof.Request)
+	require.Equal(t, uint64(snapshotCrashIndex), proof.Index)
+
+	appendMessage.Index = proto.Uint64(snapshotCrashIndex)
+	appendMessage.LogTerm = proto.Uint64(4)
+	appendMessage.Commit = proto.Uint64(snapshotCrashIndex + 1)
+	appendMessage.Entries = []*raftpb.Entry{mvccSnapshotValueEntry(t, snapshotCrashIndex+1, 4, 3, "after waiting")}
+	signed, err = leader.sign(appendMessage, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+	require.NoError(t, err)
+	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
+	require.Eventually(t, func() bool { return engine.AppliedIndex() == snapshotCrashIndex+1 }, time.Second, 10*time.Millisecond)
+	value, err := st.GetAt(t.Context(), []byte("key"), 3)
+	require.NoError(t, err)
+	require.Equal(t, "after waiting", string(value))
+}
+
+func waitingLearnerPeerKeys(t *testing.T, request raftengine.LearnerSnapshotRequest) (leader, follower *MVCCPeerAuthentication) {
+	t.Helper()
+	pub1, key1, err := ed25519.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{1}, 32)))
+	require.NoError(t, err)
+	pub2, key2, err := ed25519.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{2}, 32)))
+	require.NoError(t, err)
+	keys := map[uint64][]byte{1: pub1, request.Peer: pub2}
+	leader, err = NewMVCCPeerAuthentication(request.Group, request.Lineage, 1, key1, keys)
+	require.NoError(t, err)
+	follower, err = NewMVCCPeerAuthentication(request.Group, request.Lineage, request.Peer, key2, keys)
+	require.NoError(t, err)
+	return leader, follower
+}
+
+type waitingLearnerSnapshotStore interface {
+	mvccStartupPowerStore
+	VerifyMVCCWaitingFSM() error
+	RestoreRaftSnapshotCandidateTail(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error) error
+}
+
+type waitingLearnerPowerCutStore struct{ waitingLearnerSnapshotStore }
+
+func (s waitingLearnerPowerCutStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(store.MVCCStore) error, complete func() error,
+) error {
+	return s.waitingLearnerSnapshotStore.RestoreRaftSnapshotCandidateTail(r, index, commit, stamp, apply, func() error {
+		stopSnapshotCrashProcess()
+		return complete()
+	})
+}

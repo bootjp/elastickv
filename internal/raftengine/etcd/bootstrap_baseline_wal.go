@@ -21,6 +21,7 @@ import (
 )
 
 const baselineCopyBufferBytes = 64 << 10
+const genesisWALSegment = "0000000000000000-0000000000000000.wal"
 const (
 	baselineNormalKind byte = iota
 	baselineConfKind
@@ -35,6 +36,9 @@ type baselineWALImage struct {
 	entryDigests   map[uint64]raftbootstrap.Digest
 	entrySequence  hash.Hash
 	segmentPaths   []string
+	segmentWitness hash.Hash
+	lastSegment    string
+	lastRecordEnd  int64
 	keepPayloads   bool
 	inspectEntry   func(*raftpb.Entry) error
 	recordSink     func(*walpb.Record) error
@@ -76,7 +80,7 @@ func readBaselineWALInspected(dir string, keep bool, inspect func(*raftpb.Entry)
 	image := newBaselineWALImage()
 	image.keepPayloads = keep
 	image.inspectEntry = inspect
-	image.genesisAllowed = names[0] == "0000000000000000-0000000000000000.wal"
+	image.genesisAllowed = names[0] == genesisWALSegment
 	var crc uint32
 	for _, name := range names {
 		path := filepath.Join(dir, name)
@@ -97,6 +101,10 @@ func readBaselineWALInspected(dir string, keep bool, inspect func(*raftpb.Entry)
 }
 
 func baselineWALNames(dir string) ([]string, error) {
+	return scanWALSegmentNames(dir, false)
+}
+
+func scanWALSegmentNames(dir string, preallocating bool) ([]string, error) {
 	if err := baselineRegularDirectory(dir); err != nil {
 		return nil, err
 	}
@@ -107,12 +115,12 @@ func baselineWALNames(dir string) ([]string, error) {
 	var names []string
 	var previous uint64
 	for _, file := range files {
-		var seq, index uint64
 		name := file.Name()
-		if _, err := fmt.Sscanf(name, "%016x-%016x.wal", &seq, &index); err != nil || name != fmt.Sprintf("%016x-%016x.wal", seq, index) {
-			return nil, errors.Wrap(ErrOfflineBaseline, "unknown WAL directory entry")
+		if preallocating && isWALScratchSegment(name) {
+			continue // etcd's scratch segment has not joined the WAL.
 		}
-		if err := baselineRegularFile(filepath.Join(dir, name)); err != nil {
+		seq, err := verifyWALSegmentName(dir, name)
+		if err != nil {
 			return nil, err
 		}
 		if len(names) != 0 && seq != previous+1 {
@@ -127,6 +135,18 @@ func baselineWALNames(dir string) ([]string, error) {
 	return names, nil
 }
 
+func isWALScratchSegment(name string) bool {
+	return name == "0.tmp" || name == "1.tmp"
+}
+
+func verifyWALSegmentName(dir, name string) (uint64, error) {
+	var seq, index uint64
+	if _, err := fmt.Sscanf(name, "%016x-%016x.wal", &seq, &index); err != nil || name != fmt.Sprintf("%016x-%016x.wal", seq, index) {
+		return 0, errors.Wrap(ErrOfflineBaseline, "unknown WAL directory entry")
+	}
+	return seq, baselineRegularFile(filepath.Join(dir, name))
+}
+
 func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) (uint32, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -139,13 +159,7 @@ func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) 
 		record := &walpb.Record{}
 		err := d.Decode(record)
 		if errors.Is(err, io.EOF) {
-			if first {
-				return 0, errors.Wrap(ErrOfflineBaseline, "empty WAL segment")
-			}
-			if err := baselineZeroTail(f, d.LastOffset()); err != nil {
-				return 0, err
-			}
-			return d.LastCRC(), nil
+			return d.LastCRC(), image.finishSegment(f, d.LastOffset(), first)
 		}
 		if err != nil {
 			return 0, errors.WithStack(err)
@@ -155,6 +169,20 @@ func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) 
 		}
 		first = false
 	}
+}
+
+func (w *baselineWALImage) finishSegment(file *os.File, end int64, empty bool) error {
+	if empty {
+		return errors.Wrap(ErrOfflineBaseline, "empty WAL segment")
+	}
+	if err := baselineZeroTail(file, end); err != nil {
+		return err
+	}
+	if w.segmentWitness == nil {
+		return nil
+	}
+	w.lastSegment, w.lastRecordEnd = filepath.Base(file.Name()), end
+	return hashSynchronizedWALSegment(w.segmentWitness, file, end)
 }
 
 func consumeBaselineSegmentRecord(image *baselineWALImage, d wal.Decoder, record *walpb.Record, first bool, priorCRC uint32) error {

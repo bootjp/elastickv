@@ -389,6 +389,8 @@ message CleanupMigrationRequest {
   // Versioned namespace activation/prejoin control. Never propose until every
   // apply member (including learners) acknowledged support at this ConfChange.
   bytes namespace_admission = 21;
+  // Typed MVCC history retention request. Only the leader collects ACKs.
+  bytes mvcc_history_hold = 22;
 }
 
 message CleanupMigrationResponse {
@@ -397,6 +399,7 @@ message CleanupMigrationResponse {
   uint64 deleted_rows = 3;
   uint64 deleted_bytes = 4;
   uint64 scanned_bytes = 5;
+  bytes mvcc_history_hold = 6;
 }
 
 enum MigrationStateProbeKind {
@@ -413,6 +416,7 @@ enum MigrationStateProbeKind {
   MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED = 8;
   MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED = 9;
   MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION = 10;
+  MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD = 11;
 }
 
 message ProbeMigrationStateRequest {
@@ -444,6 +448,7 @@ message ProbeMigrationStateRequest {
   // Canonical, immutable source seal required by the current apply members.
   bytes online_sealed_manifest = 23;
   uint64 redis_fence_read_floor = 24;
+  bytes mvcc_history_hold = 25;
 }
 
 message ProbeMigrationStateResponse {
@@ -467,6 +472,12 @@ message ProbeMigrationStateResponse {
   // Resume nonce for this job's capture session before ownership activation.
   string online_source_generation = 14;
   uint64 redis_fence_read_floor = 15;
+  uint64 mvcc_history_replica = 16;
+  uint64 mvcc_history_prepare_index = 17;
+  uint64 mvcc_history_pending_ts = 18;
+  uint64 mvcc_history_retained_ts = 19;
+  bytes mvcc_reclamation_generation = 20;
+  uint64 mvcc_reclamation_delete_index = 21;
 }
 
 message IssueMigrationTimestampRequest {

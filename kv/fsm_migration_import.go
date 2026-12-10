@@ -142,7 +142,8 @@ func validateStagedKeySizes(versions []store.MVCCVersion) error {
 }
 
 func isMigrationImportOrdinaryApplyError(err error) bool {
-	return errors.Is(err, store.ErrOnlineMigrationIdentity) ||
+	return errors.Is(err, store.ErrMVCCReclaimedVersion) ||
+		errors.Is(err, store.ErrOnlineMigrationIdentity) ||
 		errors.Is(err, store.ErrOnlineMigrationTargetClosed) ||
 		errors.Is(err, store.ErrMigrationCaptureConflict) ||
 		errors.Is(err, store.ErrMigrationRetired) ||

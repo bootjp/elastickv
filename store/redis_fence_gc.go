@@ -76,14 +76,14 @@ func (s *pebbleStore) RedisFenceGCProgress(ctx context.Context) (RedisFenceGCPro
 }
 
 func (s *pebbleStore) redisFenceGCProgressWith(r pebble.Reader) (RedisFenceGCProgress, error) {
-	raw, closer, err := r.Get(redisFenceGCMetadataKey)
+	raw, closer, err := r.Get(s.keys.meta(redisFenceGCMetadataKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return RedisFenceGCProgress{}, nil
 	}
 	if err != nil {
 		return RedisFenceGCProgress{}, errors.WithStack(err)
 	}
-	value, err := s.decodeRaftControlValue(redisFenceGCMetadataKey, raw)
+	value, err := s.decodeRaftControlValue(s.keys.meta(redisFenceGCMetadataKey), raw)
 	err = errors.Join(err, errors.WithStack(closer.Close()))
 	if err != nil {
 		return RedisFenceGCProgress{}, err
@@ -197,14 +197,14 @@ func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEnt
 		return false, errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
 	iter, err := scope.batch.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(candidate.Key, math.MaxUint64), UpperBound: keyUpperBound(candidate.Key),
+		LowerBound: s.keys.versionStart(candidate.Key), UpperBound: s.keys.versionEnd(candidate.Key),
 	})
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, errors.WithStack(iter.Close())) }()
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key)
+	version, found, err := s.keys.seekInternalRecordVersion(ctx, iter, candidate.Key)
 	if err != nil || !found || version != candidate.CommitTS {
 		return false, err
 	}
@@ -286,13 +286,13 @@ func (s *pebbleStore) PlanRedisFenceGC(ctx context.Context, cursor []byte, physi
 
 func (s *pebbleStore) scanRedisFenceGC(ctx context.Context, cursor []byte, after, through uint64, physical bool) (page RedisFenceGCPage, err error) {
 	prefix := []byte(redisFenceGCScanPrefix)
-	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
+	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
 	if err != nil {
 		return page, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, errors.WithStack(iter.Close())) }()
 	keyBytes := 0
-	for scanned, ok := 0, iter.SeekGE(cursor); ok; scanned, ok = scanned+1, iter.Next() {
+	for scanned, ok := 0, firstMaintenanceCursor(iter, cursor); ok; scanned, ok = scanned+1, iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return RedisFenceGCPage{}, errors.WithStack(err)
 		}
@@ -319,6 +319,13 @@ func (s *pebbleStore) scanRedisFenceGC(ctx context.Context, cursor []byte, after
 	return page, errors.WithStack(iter.Error())
 }
 
+func firstMaintenanceCursor(iter *pebble.Iterator, cursor []byte) bool {
+	if len(cursor) == 0 {
+		return iter.First()
+	}
+	return iter.SeekGE(cursor)
+}
+
 func redisFenceGCBoundedCursor(rawKey []byte) []byte {
 	const maxCursorBytes = MaxRedisFenceGCBatchBytes / 2
 	if len(rawKey) <= maxCursorBytes {
@@ -330,7 +337,7 @@ func redisFenceGCBoundedCursor(rawKey []byte) []byte {
 }
 
 func (s *pebbleStore) redisFenceCandidate(iter *pebble.Iterator, after, through uint64, physical bool) (RedisFenceRetirement, error) {
-	key, version := decodeKeyView(iter.Key())
+	key, version := s.keys.decode(iter.Key())
 	if !IsRedisFenceKey(key) || version <= after || version > through {
 		return RedisFenceRetirement{}, nil
 	}

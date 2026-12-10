@@ -991,6 +991,12 @@ func (s *mvccStore) Restore(r io.Reader) error {
 	return s.restoreSnapshot(r, nil)
 }
 
+func (s *mvccStore) RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error {
+	return s.restoreSnapshot(r, func(*treemap.Map, mvccSnapshotMigrationMetadata) error {
+		return commit()
+	})
+}
+
 func (s *mvccStore) restoreSnapshot(r io.Reader, validate func(*treemap.Map, mvccSnapshotMigrationMetadata) error) error {
 	br := bufio.NewReader(r)
 	streaming, err := isStreamingMVCCSnapshot(br)

@@ -201,6 +201,8 @@ type Internal struct {
 	migrationImportGate             func(context.Context) error
 	migrationPromoteGate            func(context.Context) error
 	migrationCleanupGate            func(context.Context) error
+	mvccHistoryProbe                mvccHistoryPeerProbe
+	mvccLearnerCompletionVerifier   func(context.Context, raftengine.LearnerSnapshotCompletion) error
 	migrationOwnershipReady         func() bool
 	migrationPartitionProtocolReady func() bool
 	migrationNamespaceReady         func() bool
@@ -452,6 +454,9 @@ func migrationProbeConfigurationMatches(req *pb.ProbeMigrationStateRequest, resp
 }
 
 func (i *Internal) probeMigrationStateKind(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD {
+		return i.probeMVCCHistoryHold(ctx, req)
+	}
 	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION {
 		return i.probeMigrationNamespace(ctx, req)
 	}
@@ -474,7 +479,8 @@ func (i *Internal) probeLegacyMigrationStateKind(ctx context.Context, req *pb.Pr
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_CAPABILITY,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION,
-		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED:
+		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED,
+		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD:
 		return i.probeMigrationStateKind(ctx, req)
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED:
 		return i.probeMigrationControl(ctx, req)
@@ -780,6 +786,12 @@ func (i *Internal) ForwardAdminProposal(
 	}
 	if reply, matched, err := i.forwardBootstrapActivation(ctx, req); matched {
 		return reply, err
+	}
+	if proof, matched, err := kv.DecodeMVCCLearnerCompletion(req.GetPayload()); matched {
+		if err != nil {
+			return nil, errors.WithStack(status.Error(codes.PermissionDenied, kv.ErrMVCCLearnerCompletion.Error()))
+		}
+		return i.forwardMVCCLearnerCompletion(ctx, req, proof)
 	}
 	return i.forwardSupportedAdminProposal(ctx, req)
 }
@@ -1099,6 +1111,9 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 }
 
 func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigrationRequest) (*pb.CleanupMigrationResponse, error) {
+	if len(req.GetMvccHistoryHold()) != 0 {
+		return i.confirmMVCCHistoryHold(ctx, req)
+	}
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_NAMESPACE_ADMISSION {
 		return i.applyMigrationNamespaceAdmission(ctx, req)
 	}

@@ -193,13 +193,13 @@ func TestExternalOriginMarkerlessUsesOrdinarySkip(t *testing.T) {
 	t.Parallel()
 	dir, _ := prepareOriginFixture(t)
 	require.NoError(t, os.Remove(filepath.Join(dir, externalRestoreOriginFile)))
-	fsm := &originRecordingFSM{skipGateFSM: skipGateFSM{applied: 100, appliedPresent: true}}
+	fsm := &originRecordingFSM{skipGateFSM: skipGateFSM{applied: 42, appliedPresent: true}}
 	disk, err := loadOriginFixture(dir, fsm)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, closePersist(disk.Persist)) })
 	require.Empty(t, fsm.origins)
 	require.True(t, fsm.restoredHeader)
-	require.Equal(t, uint64(100), disk.EffectiveApplied)
+	require.Equal(t, uint64(42), disk.EffectiveApplied)
 }
 
 // Embedding the old interface strips the optional capability. Do not unwrap it

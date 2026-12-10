@@ -27,7 +27,7 @@ func (e *Engine) EncryptionSnapshot() (io.ReadCloser, uint64, error) {
 		return io.NopCloser(bytes.NewReader(source.legacy)), source.index, nil
 	}
 	file := source.file
-	if err := verifyEncryptionSnapshotDescriptor(file, file.Name(), source.crc); err != nil {
+	if err := verifySnapshotDescriptor(file, file.Name(), source.crc); err != nil {
 		_ = file.Close()
 		return nil, 0, err
 	}
@@ -75,24 +75,4 @@ func (e *Engine) openEncryptionSnapshotSource() (encryptionSnapshotSource, error
 		return source, statFSMFileError(err)
 	}
 	return source, nil
-}
-
-func verifyEncryptionSnapshotDescriptor(file *os.File, path string, tokenCRC uint32) error {
-	info, err := file.Stat()
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	footer, err := verifyFSMSnapshotPrefix(file, info.Size(), path, tokenCRC)
-	if err != nil {
-		return err
-	}
-	computed, err := computeFSMSnapshotPayloadCRC(file, info.Size())
-	if err != nil {
-		return err
-	}
-	if computed != footer {
-		return errors.Wrap(ErrFSMSnapshotFileCRC, "encryption snapshot payload checksum mismatch")
-	}
-	_, err = file.Seek(0, io.SeekStart)
-	return errors.WithStack(err)
 }

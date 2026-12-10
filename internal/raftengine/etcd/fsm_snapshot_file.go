@@ -287,50 +287,20 @@ func writeFSMSnapshotPayload(snapshot Snapshot, f *os.File) (uint32, error) {
 //
 // Returns typed errors (ErrFSMSnapshotFileCRC, ErrFSMSnapshotTokenCRC, etc.) to
 // allow the caller to take the correct recovery action.
-func openAndRestoreFSMSnapshot(fsm StateMachine, path string, tokenCRC uint32) error {
-	// Open before stat so the size and file content are guaranteed to be
-	// from the same inode (no TOCTOU between os.Stat and os.Open).
+func openAndRestoreFSMSnapshot(fsm StateMachine, path string, tokenCRC uint32, index uint64) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return statFSMFileError(err)
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return errors.WithStack(err)
+	if err := verifySnapshotDescriptor(f, path, tokenCRC); err != nil {
+		return errors.Join(err, f.Close())
 	}
-	if info.Size() < fsmMinFileSize {
-		return errors.Wrapf(ErrFSMSnapshotTooSmall,
-			"file too small: %d bytes (minimum %d)", info.Size(), fsmMinFileSize)
-	}
-
-	// Fail fast: read footer and compare to tokenCRC before calling fsm.Restore,
-	// so a corrupt token never causes FSM state mutation.
-	footer, err := readFSMFooter(f, info.Size())
+	r, err := openFSMPayloadFromFD(f)
 	if err != nil {
 		return err
 	}
-	if footer != tokenCRC {
-		return errors.Wrapf(ErrFSMSnapshotTokenCRC,
-			"path=%s footer=%08x token=%08x", path, footer, tokenCRC)
-	}
-
-	// Seek back to start for the combined restore + CRC verification pass.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return errors.WithStack(err)
-	}
-
-	computed, err := restoreAndComputeCRC(f, info.Size(), fsm)
-	if err != nil {
-		return err
-	}
-	if computed != footer {
-		return errors.Wrapf(ErrFSMSnapshotFileCRC,
-			"path=%s footer=%08x computed=%08x", path, footer, computed)
-	}
-	// footer == tokenCRC was verified above; computed == footer is now confirmed.
-	return nil
+	defer func() { err = errors.Join(err, r.Close()) }()
+	return restoreIndexedSnapshot(fsm, bufio.NewReaderSize(r, fsmRestoreReadAhead), index)
 }
 
 // readFSMFooter seeks to the last fsmFooterSize bytes and reads the stored CRC.
@@ -345,22 +315,24 @@ func readFSMFooter(f *os.File, fileSize int64) (uint32, error) {
 	return footer, nil
 }
 
-// restoreAndComputeCRC streams the payload (all bytes except the footer) through
-// a TeeReader that simultaneously feeds fsm.Restore and the CRC accumulator.
-// Returns the computed CRC32C of the payload.
-func restoreAndComputeCRC(f *os.File, fileSize int64, fsm StateMachine) (uint32, error) {
-	payloadSize := fileSize - fsmFooterSize
-	h := crc32.New(crc32cTable)
-	tee := io.TeeReader(io.LimitReader(f, payloadSize), h)
-	br := bufio.NewReaderSize(tee, fsmRestoreReadAhead)
-	if err := fsm.Restore(br); err != nil {
-		return 0, errors.WithStack(err)
+func verifySnapshotDescriptor(file *os.File, path string, tokenCRC uint32) error {
+	info, err := file.Stat()
+	if err != nil {
+		return errors.WithStack(err)
 	}
-	// Drain bytes not consumed by fsm.Restore so the CRC covers the full payload.
-	if _, err := io.Copy(io.Discard, br); err != nil {
-		return 0, errors.WithStack(err)
+	footer, err := verifyFSMSnapshotPrefix(file, info.Size(), path, tokenCRC)
+	if err != nil {
+		return err
 	}
-	return h.Sum32(), nil
+	computed, err := computeFSMSnapshotPayloadCRC(file, info.Size())
+	if err != nil {
+		return err
+	}
+	if computed != footer {
+		return errors.Wrapf(ErrFSMSnapshotFileCRC, "path=%s footer=%08x computed=%08x", path, footer, computed)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	return errors.WithStack(err)
 }
 
 func computeFSMSnapshotPayloadCRC(f *os.File, fileSize int64) (uint32, error) {

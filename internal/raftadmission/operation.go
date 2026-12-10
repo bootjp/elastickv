@@ -79,6 +79,9 @@ func (a *Arbiter) Begin(ctx context.Context, kind Kind) (context.Context, *Opera
 		return nil, nil, err
 	}
 	peer := peersession.CapturedReceipt(ctx)
+	if kind == LearnerCompletion && (peer == nil || peer.Message().Traffic != peersession.LearnerCompletion) {
+		return nil, nil, errors.WithStack(ErrClosed)
+	}
 	if err := a.validatePeerLocked(ctx, peer); err != nil {
 		return nil, nil, err
 	}
@@ -89,7 +92,7 @@ func validBegin(ctx context.Context, kind Kind) bool {
 	return ctx != nil && ctx.Err() == nil && validKind(kind) && kind != Rotation
 }
 
-func validKind(kind Kind) bool { return kind >= Data && kind <= Maintenance }
+func validKind(kind Kind) bool { return kind >= Data && kind <= LearnerCompletion }
 
 func (a *Arbiter) newOperationLocked(ctx context.Context, kind Kind, id [16]byte, ancestor *Operation, peer *peersession.Receipt) (context.Context, *Operation, error) {
 	// Parent cancellation enters A before canceling the owned context. A
@@ -177,7 +180,7 @@ func (a *Arbiter) kindReadyLocked(kind Kind, id uint64) bool {
 	switch kind {
 	case Data, Maintenance:
 		return a.allDataReadyLocked()
-	case Control, Catalog, Allocator, HLC:
+	case Control, Catalog, Allocator, HLC, LearnerCompletion:
 		return stage >= peersession.ControlReady
 	case Registration, Recovery:
 		return stage >= peersession.IdentityReady
@@ -305,7 +308,7 @@ func (a *Arbiter) BindProposal(ctx context.Context, id uint64, payload []byte) (
 	if inspection.ProjectionGeneration != 0 && inspection.ProjectionGeneration != op.permission {
 		return nil, errors.WithStack(ErrStale)
 	}
-	if err := registrationDeclarationMatches(op, inspection.PlaintextDigest); err != nil {
+	if err := proposalDeclarationMatches(op, id, inspection.PlaintextDigest); err != nil {
 		return nil, err
 	}
 	a.markUsedLocked(op, id)
@@ -322,11 +325,18 @@ func (a *Arbiter) inspectProposal(op *Operation, id uint64, payload []byte) (Pay
 	return PayloadInspection{PlaintextDigest: sha256.Sum256(payload)}, nil
 }
 
-func registrationDeclarationMatches(op *Operation, plain raftbootstrap.Digest) error {
+func proposalDeclarationMatches(op *Operation, group uint64, plain raftbootstrap.Digest) error {
 	if op.peer == nil {
 		return nil
 	}
 	message := op.peer.Message()
+	if op.kind == LearnerCompletion || message.Traffic == peersession.LearnerCompletion {
+		if op.kind != LearnerCompletion || message.Traffic != peersession.LearnerCompletion || message.Group != group ||
+			message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
+			return errors.WithStack(ErrClosed)
+		}
+		return nil
+	}
 	if op.kind == Registration {
 		if message.Traffic != peersession.Registration || message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
 			return errors.WithStack(ErrClosed)

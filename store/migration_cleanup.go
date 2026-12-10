@@ -112,6 +112,9 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if s.usesLogicalMVCCRules() {
+		return CleanupVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return CleanupVersionsResult{}, err
 	}
@@ -134,7 +137,7 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 		}
 	}
 	if opts.AppliedIndex > 0 {
-		if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, opts.AppliedIndex); err != nil {
+		if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), opts.AppliedIndex); err != nil {
 			return CleanupVersionsResult{}, err
 		}
 	}
@@ -164,7 +167,7 @@ func (s *pebbleStore) ClearMigrationState(_ context.Context, jobID, appliedIndex
 	if err != nil {
 		return err
 	}
-	if err := stageMigrationMetadataCleanup(batch, jobID, appliedIndex, metadata); err != nil {
+	if err := s.keys.stageMigrationMetadataCleanup(batch, jobID, appliedIndex, metadata); err != nil {
 		return err
 	}
 	writeOpts := s.cleanupWriteOpts(appliedIndex)
@@ -215,26 +218,26 @@ func (s *pebbleStore) migrationMetadataWithoutJob(jobID uint64) (migrationMetada
 	return migrationMetadataState{acks: acks, floors: floors, promotions: promotions, retired: retired}, nil
 }
 
-func stageMigrationMetadataCleanup(batch *pebble.Batch, jobID, appliedIndex uint64, metadata migrationMetadataState) error {
-	if err := batch.Set(migrationAckMetaKeyBytes, encodeMigrationImportAcks(metadata.acks), nil); err != nil {
+func (f pebbleKeyFormat) stageMigrationMetadataCleanup(batch *pebble.Batch, jobID, appliedIndex uint64, metadata migrationMetadataState) error {
+	if err := batch.Set(f.meta(migrationAckMetaKeyBytes), encodeMigrationImportAcks(metadata.acks), nil); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := batch.Set(migrationHLCFloorMetaKeyBytes, encodeMigrationHLCFloors(metadata.floors), nil); err != nil {
+	if err := batch.Set(f.meta(migrationHLCFloorMetaKeyBytes), encodeMigrationHLCFloors(metadata.floors), nil); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := batch.Set(migrationPromoteMetaKeyBytes, encodeMigrationPromotionStates(metadata.promotions), nil); err != nil {
+	if err := batch.Set(f.meta(migrationPromoteMetaKeyBytes), encodeMigrationPromotionStates(metadata.promotions), nil); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := batch.Delete(migrationReadyKey(jobID), nil); err != nil {
+	if err := batch.Delete(f.meta(migrationReadyKey(jobID)), nil); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := batch.Set(migrationRetiredMetaKeyBytes, encodeMigrationRetiredJobs(metadata.retired), nil); err != nil {
+	if err := batch.Set(f.meta(migrationRetiredMetaKeyBytes), encodeMigrationRetiredJobs(metadata.retired), nil); err != nil {
 		return errors.WithStack(err)
 	}
 	if appliedIndex == 0 {
 		return nil
 	}
-	return setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex)
+	return setPebbleUint64InBatch(batch, f.meta(metaAppliedIndexBytes), appliedIndex)
 }
 
 func (s *pebbleStore) cleanupWriteOpts(appliedIndex uint64) *pebble.WriteOptions {

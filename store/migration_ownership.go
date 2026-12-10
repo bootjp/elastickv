@@ -178,7 +178,7 @@ func validOwnershipReceipt(state MigrationOwnershipState, receipt MigrationOwner
 }
 
 func (s *pebbleStore) readMigrationOwnership() ([]MigrationOwnershipState, error) {
-	data, closer, err := s.db.Get(migrationOwnershipMetaKeyBytes)
+	data, closer, err := s.db.Get(s.keys.meta(migrationOwnershipMetaKeyBytes))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, nil
 	}
@@ -558,10 +558,10 @@ func (s *pebbleStore) persistMigrationOwnershipLocked(states []MigrationOwnershi
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := batch.Set(migrationOwnershipMetaKeyBytes, data, nil); err != nil {
+	if err := batch.Set(s.keys.meta(migrationOwnershipMetaKeyBytes), data, nil); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := stageSnapshotPartitions(batch, partitions); err != nil {
+	if err := s.keys.stageSnapshotPartitions(batch, partitions); err != nil {
 		return err
 	}
 	if err := s.stagePartitionAppliedIndex(batch, appliedIndex); err != nil {
@@ -694,13 +694,13 @@ func (s *pebbleStore) clearMigrationStateWithOwnershipLocked(jobID, appliedIndex
 	if err != nil {
 		return err
 	}
-	if err := stageMigrationMetadataCleanup(batch, jobID, appliedIndex, metadata); err != nil {
+	if err := s.keys.stageMigrationMetadataCleanup(batch, jobID, appliedIndex, metadata); err != nil {
 		return err
 	}
-	if err := batch.Set(migrationOwnershipMetaKeyBytes, data, nil); err != nil {
+	if err := batch.Set(s.keys.meta(migrationOwnershipMetaKeyBytes), data, nil); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := stageSnapshotPartitions(batch, partitions); err != nil {
+	if err := s.keys.stageSnapshotPartitions(batch, partitions); err != nil {
 		return err
 	}
 	if err := s.stagePartitionAppliedIndex(batch, appliedIndex); err != nil {

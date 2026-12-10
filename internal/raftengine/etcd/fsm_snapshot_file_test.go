@@ -149,7 +149,7 @@ func TestOpenAndRestoreFSMSnapshotGoodFile(t *testing.T) {
 	crc, _ := writeFSMFileForTest(t, dir, 42, payload)
 
 	fsm := &dummyFSM{}
-	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 42), crc)
+	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 42), crc, 0)
 	require.NoError(t, err)
 	require.Equal(t, payload, fsm.restored)
 }
@@ -181,10 +181,11 @@ func TestOpenAndRestoreFSMSnapshotBadFooter(t *testing.T) {
 	require.NoError(t, f2.Close())
 
 	fsm := &dummyFSM{}
-	err = openAndRestoreFSMSnapshot(fsm, path, storedCRC)
+	err = openAndRestoreFSMSnapshot(fsm, path, storedCRC, 0)
 	// The computed CRC won't match the footer bytes because the footer itself
 	// was corrupted — ErrFSMSnapshotFileCRC expected.
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
+	require.Nil(t, fsm.restored)
 }
 
 func TestOpenAndRestoreFSMSnapshotTokenMismatch(t *testing.T) {
@@ -195,7 +196,7 @@ func TestOpenAndRestoreFSMSnapshotTokenMismatch(t *testing.T) {
 
 	fsm := &dummyFSM{}
 	wrongCRC := crc ^ 0xFFFFFFFF // flip all bits
-	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 7), wrongCRC)
+	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 7), wrongCRC, 0)
 	require.ErrorIs(t, err, ErrFSMSnapshotTokenCRC)
 	// FSM should NOT have been restored.
 	require.Nil(t, fsm.restored)
@@ -209,7 +210,7 @@ func TestOpenAndRestoreFSMSnapshotTooSmall(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte{0x01, 0x02, 0x03}, 0o600))
 
 	fsm := &dummyFSM{}
-	err := openAndRestoreFSMSnapshot(fsm, path, 0)
+	err := openAndRestoreFSMSnapshot(fsm, path, 0, 0)
 	require.ErrorIs(t, err, ErrFSMSnapshotTooSmall)
 }
 
@@ -625,7 +626,7 @@ func TestWriteFSMSnapshotFileRoundTrip(t *testing.T) {
 
 	// openAndRestoreFSMSnapshot must recover the original payload.
 	fsm := &dummyFSM{}
-	require.NoError(t, openAndRestoreFSMSnapshot(fsm, path, crc))
+	require.NoError(t, openAndRestoreFSMSnapshot(fsm, path, crc, 0))
 	require.Equal(t, payload, fsm.restored)
 }
 

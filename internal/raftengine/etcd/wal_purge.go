@@ -75,6 +75,29 @@ func maxWALFilesFromEnv() int {
 // than the snapshot. Calling it earlier is a no-op (TryLockFile will fail
 // on every segment) rather than a safety violation.
 func purgeOldWALFiles(walDir string, keep int) error {
+	// A native writer with a journal must pass its live authenticated segment
+	// boundary. A journal file on its own cannot authorize deletion.
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(walDir), mvccWALCommitFile)); !os.IsNotExist(err) {
+		return errors.WithStack(err)
+	}
+	return purgeRetainedWALFiles(walDir, keep, "")
+}
+
+func purgeWALAfterCheckpoint(persist any, walDir string, keep int) error {
+	native, ok := persist.(*nativeRaftStorage)
+	if !ok || native.mvccJournal == nil {
+		return purgeOldWALFiles(walDir, keep)
+	}
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	journal := native.mvccJournal
+	if journal.pending || journal.current.Boundary.FirstSegment == "" {
+		return nil
+	}
+	return purgeRetainedWALFiles(walDir, keep, journal.current.Boundary.FirstSegment)
+}
+
+func purgeRetainedWALFiles(walDir string, keep int, protectedFrom string) error {
 	if keep < 1 {
 		keep = 1
 	}
@@ -95,6 +118,9 @@ func purgeOldWALFiles(walDir string, keep int) error {
 	victims := names[:len(names)-keep]
 	var combined error
 	for _, name := range victims {
+		if protectedFrom != "" && name >= protectedFrom {
+			break
+		}
 		if err := tryPurgeWALSegment(filepath.Join(walDir, name)); err != nil {
 			combined = errors.CombineErrors(combined, err)
 		}

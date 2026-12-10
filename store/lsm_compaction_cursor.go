@@ -13,7 +13,11 @@ import (
 const compactionCursorHeaderSize = timestampSize + 4
 
 func snapshotRetentionValue(key, value []byte) []byte {
-	if bytes.Equal(key, metaPendingMinRetainedTSBytes) && len(value) > timestampSize {
+	return pebbleLegacyKeys.snapshotRetentionValue(key, value)
+}
+
+func (f pebbleKeyFormat) snapshotRetentionValue(key, value []byte) []byte {
+	if bytes.Equal(key, f.meta(metaPendingMinRetainedTSBytes)) && len(value) > timestampSize {
 		return value[:timestampSize]
 	}
 	return value
@@ -27,32 +31,36 @@ type pebbleCompactionCursor struct {
 	anchor   []byte
 }
 
-func decodeCompactionCursor(data []byte, minTS uint64) pebbleCompactionCursor {
+func (f pebbleKeyFormat) decodeCompactionCursor(data []byte, minTS uint64) pebbleCompactionCursor {
 	// Missing, legacy, malformed, and superseded cursors restart the scan.
 	if len(data) < compactionCursorHeaderSize || binary.LittleEndian.Uint64(data) != minTS {
 		return pebbleCompactionCursor{}
 	}
 	size := int(binary.LittleEndian.Uint32(data[timestampSize:compactionCursorHeaderSize]))
-	if size <= 0 || size > maxPebbleEncodedKeySize || size > len(data)-compactionCursorHeaderSize {
+	if size <= 0 || size > f.maxEncodedKeySize() || size > len(data)-compactionCursorHeaderSize {
 		return pebbleCompactionCursor{}
 	}
 	position := data[compactionCursorHeaderSize : compactionCursorHeaderSize+size]
 	anchor := data[compactionCursorHeaderSize+size:]
-	if len(anchor) != 0 && !validCompactionAnchor(position, anchor, minTS) {
+	if len(anchor) != 0 && !f.validCompactionAnchor(position, anchor, minTS) {
 		return pebbleCompactionCursor{}
 	}
 	return pebbleCompactionCursor{position: bytes.Clone(position), anchor: bytes.Clone(anchor)}
 }
 
-func validCompactionAnchor(position, anchor []byte, minTS uint64) bool {
-	positionKey, _ := decodeKeyView(position)
-	anchorKey, anchorTS := decodeKeyView(anchor)
-	return anchorKey != nil && len(anchor) <= maxPebbleEncodedKeySize &&
+func (f pebbleKeyFormat) validCompactionAnchor(position, anchor []byte, minTS uint64) bool {
+	positionKey, _ := f.decode(position)
+	anchorKey, anchorTS := f.decode(anchor)
+	return anchorKey != nil && len(anchor) <= f.maxEncodedKeySize() &&
 		bytes.Equal(anchorKey, positionKey) && anchorTS <= minTS && bytes.Compare(anchor, position) < 0
 }
 
 func readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompactionCursor, error) {
-	data, closer, err := snap.Get(metaPendingMinRetainedTSBytes)
+	return pebbleLegacyKeys.readCompactionCursor(snap, minTS)
+}
+
+func (f pebbleKeyFormat) readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompactionCursor, error) {
+	data, closer, err := snap.Get(f.meta(metaPendingMinRetainedTSBytes))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return pebbleCompactionCursor{}, nil
 	}
@@ -60,7 +68,7 @@ func readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompaction
 		return pebbleCompactionCursor{}, errors.WithStack(err)
 	}
 	defer func() { _ = closer.Close() }()
-	cursor := decodeCompactionCursor(data, minTS)
+	cursor := f.decodeCompactionCursor(data, minTS)
 	if len(cursor.anchor) == 0 {
 		return cursor, nil
 	}
@@ -78,13 +86,13 @@ func readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompaction
 	return cursor, errors.WithStack(anchorCloser.Close())
 }
 
-func stageCompactionCursor(batch *pebble.Batch, minTS uint64, position, anchor []byte) error {
-	if len(position) > maxPebbleEncodedKeySize {
+func (f pebbleKeyFormat) stageCompactionCursor(batch *pebble.Batch, minTS uint64, position, anchor []byte) error {
+	if len(position) > f.maxEncodedKeySize() {
 		return errors.New("compaction cursor key exceeds encoded key size limit")
 	}
-	nextKey, _ := decodeKeyView(position)
-	anchorKey, _ := decodeKeyView(anchor)
-	if nextKey == nil || !bytes.Equal(nextKey, anchorKey) || isPebbleOperationalKey(position) {
+	nextKey, _ := f.decode(position)
+	anchorKey, _ := f.decode(anchor)
+	if nextKey == nil || !bytes.Equal(nextKey, anchorKey) || f.isMeta(position) {
 		anchor = nil
 	}
 	data := make([]byte, 0, compactionCursorHeaderSize+len(position)+len(anchor))
@@ -94,5 +102,5 @@ func stageCompactionCursor(batch *pebble.Batch, minTS uint64, position, anchor [
 	data = append(data, size[:4]...)
 	data = append(data, position...)
 	data = append(data, anchor...)
-	return errors.WithStack(batch.Set(metaPendingMinRetainedTSBytes, data, nil))
+	return errors.WithStack(batch.Set(f.meta(metaPendingMinRetainedTSBytes), data, nil))
 }

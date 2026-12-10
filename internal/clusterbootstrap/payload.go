@@ -63,6 +63,8 @@ func bootstrapAdmissionPayloadValidator(kind raftadmission.Kind) func([]byte) er
 		return validateBootstrapRegistrationPayload
 	case raftadmission.Control:
 		return validateBootstrapControlPayload
+	case raftadmission.LearnerCompletion:
+		return validateBootstrapLearnerCompletionPayload
 	case raftadmission.Recovery:
 		return validateBootstrapActivationPayload
 	case raftadmission.Rotation:
@@ -83,6 +85,14 @@ func validateBootstrapActivationPayload(payload []byte) error {
 func validateBootstrapControlPayload(payload []byte) error {
 	if !bootstrapPreparePayload(payload) {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
+	}
+	return nil
+}
+
+func validateBootstrapLearnerCompletionPayload(payload []byte) error {
+	_, matched, err := kv.DecodeMVCCLearnerCompletion(payload)
+	if err != nil || !matched {
+		return errors.Join(ErrBootstrapAdmissionPayload, err)
 	}
 	return nil
 }

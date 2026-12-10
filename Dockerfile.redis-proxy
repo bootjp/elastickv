@@ -5,6 +5,7 @@ ENV GOPROXY=https://golang.flatt.tech
 WORKDIR $GOPATH/src/app
 COPY go.mod go.sum ./
 COPY third_party/go-fuse/go.mod third_party/go-fuse/go.mod
+COPY third_party/etcd-raft/go.mod third_party/etcd-raft/go.mod
 RUN go mod download
 COPY . .
 

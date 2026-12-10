@@ -48,7 +48,7 @@ type pebbleWriterRegistry struct {
 func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) {
 	p.s.dbMu.RLock()
 	defer p.s.dbMu.RUnlock()
-	val, closer, err := p.s.db.Get(key)
+	val, closer, err := p.s.db.Get(p.s.keys.meta(key))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return nil, false, nil
@@ -71,7 +71,7 @@ func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) 
 func (p *pebbleWriterRegistry) SetRegistryRow(key, value []byte) error {
 	p.s.dbMu.RLock()
 	defer p.s.dbMu.RUnlock()
-	if err := p.s.db.Set(key, value, pebble.Sync); err != nil {
+	if err := p.s.db.Set(p.s.keys.meta(key), value, pebble.Sync); err != nil {
 		return errors.Wrap(err, "pebble: set writer registry row")
 	}
 	return nil

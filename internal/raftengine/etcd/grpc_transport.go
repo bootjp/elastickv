@@ -139,6 +139,7 @@ type GRPCTransport struct {
 	sendStreamCtx           context.Context
 	sendStreamCancel        context.CancelFunc
 	handler                 MessageHandler
+	startupIngressBlocked   bool
 	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
 	snapshotChunkSize       int
 	spoolDir                string
@@ -970,6 +971,9 @@ func (t *GRPCTransport) DispatchSnapshotSpool(ctx context.Context, msg raftpb.Me
 }
 
 func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) error {
+	if err := t.checkStartupIngress(); err != nil {
+		return err
+	}
 	if t.snapshotReceiveSem != nil {
 		select {
 		case t.snapshotReceiveSem <- struct{}{}:
@@ -997,6 +1001,9 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 }
 
 func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
+	if err := t.checkStartupIngress(); err != nil {
+		return err
+	}
 	for {
 		req, err := stream.Recv()
 		switch {
@@ -1052,6 +1059,9 @@ func (t *GRPCTransport) removeOrphanedFSMSnapshot(msg raftpb.Message) {
 }
 
 func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.EtcdRaftAck, error) {
+	if err := t.checkStartupIngress(); err != nil {
+		return nil, err
+	}
 	if req == nil {
 		return &pb.EtcdRaftAck{}, nil
 	}
@@ -1059,6 +1069,22 @@ func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.
 		return nil, err
 	}
 	return &pb.EtcdRaftAck{}, nil
+}
+
+func (t *GRPCTransport) setStartupIngressBlocked(blocked bool) {
+	t.mu.Lock()
+	t.startupIngressBlocked = blocked
+	t.mu.Unlock()
+}
+
+func (t *GRPCTransport) checkStartupIngress() error {
+	t.mu.RLock()
+	blocked := t.startupIngressBlocked
+	t.mu.RUnlock()
+	if blocked {
+		return status.Error(codes.Unavailable, "etcd raft local startup is incomplete")
+	}
+	return nil
 }
 
 func (t *GRPCTransport) handleRaftRequest(ctx context.Context, req *pb.EtcdRaftMessage) error {

@@ -43,6 +43,10 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 		return []*KVPair{}, nil
 	}
 
+	if err := s.checkMVCCReclamationScan(ctx, start, end); err != nil {
+		return nil, err
+	}
+
 	// Start from the active Raft batch when the scan must include earlier
 	// staged writes in that entry.
 	var reader pebble.Reader
@@ -57,6 +61,10 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 }
 
 func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebble.Reader, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
+	if s.keys == pebbleMemComparableKeys {
+		rows, _, err := s.scanMemComparable(ctx, reader, mvccV2Scan{start: start, end: end, limit: limit, readTS: ts, reverse: reverse, keysOnly: keysOnly})
+		return rows, err
+	}
 	// An empty start includes the whole lower range. A nil bound also
 	// avoids Pebble's invariant checks indexing a zero-length seek key.
 	if len(start) == 0 {

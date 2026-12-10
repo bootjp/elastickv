@@ -31,6 +31,7 @@ const (
 	Recovery
 	Rotation
 	Maintenance
+	LearnerCompletion
 )
 
 type RegistrationState uint8

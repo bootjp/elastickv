@@ -69,8 +69,8 @@ func (s *pebbleStore) ReclaimInternalRecord(ctx context.Context, expected Intern
 
 func (s *pebbleStore) reclaimInternalRecordLocked(ctx context.Context, expected InternalRecordTombstone) (result InternalRecordReclaimResult, err error) {
 	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(expected.Key, math.MaxUint64),
-		UpperBound: keyUpperBound(expected.Key),
+		LowerBound: s.keys.versionStart(expected.Key),
+		UpperBound: s.keys.versionEnd(expected.Key),
 	})
 	if err != nil {
 		return InternalRecordReclaimUnchanged, errors.WithStack(err)
@@ -101,7 +101,7 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 ) error {
 	remaining := internalRecordReclaimScanLimit
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, expected.Key)
+	version, found, err := s.keys.seekInternalRecordVersion(ctx, iter, expected.Key)
 	if err != nil || !found {
 		return err
 	}
@@ -121,7 +121,7 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 			return errors.WithStack(errInternalRecordReclaimBudget)
 		}
 		iter.Next()
-		_, found, err = seekInternalRecordVersion(ctx, iter, expected.Key)
+		_, found, err = s.keys.seekInternalRecordVersion(ctx, iter, expected.Key)
 		if err != nil {
 			return err
 		}
@@ -131,13 +131,17 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 
 // seekInternalRecordVersion leaves iter positioned at the next exact match.
 // A user's versions may be interleaved with other keys sharing its prefix.
-func seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key []byte) (uint64, bool, error) {
+func (f pebbleKeyFormat) seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key []byte) (uint64, bool, error) {
 	var seek []byte
 	for iter.Valid() {
 		if err := ctx.Err(); err != nil {
 			return 0, false, errors.WithStack(err)
 		}
 		rawKey := iter.Key()
+		if f == pebbleMemComparableKeys {
+			ts, found := f.exactVersion(rawKey, key)
+			return ts, found, nil
+		}
 		suffix := rawKey[len(key):]
 		if len(suffix) == timestampSize {
 			if !isPebbleOperationalKey(rawKey) {
@@ -172,14 +176,14 @@ func (s *pebbleStore) LatestExactCommitTS(ctx context.Context, key []byte) (ts u
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key),
+		LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key),
 	})
 	if err != nil {
 		return 0, false, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	iter.First()
-	return seekInternalRecordVersion(ctx, iter, key)
+	return s.keys.seekInternalRecordVersion(ctx, iter, key)
 }
 
 func (s *pebbleStore) matchesInternalRecordTombstone(iter *pebble.Iterator, version, expectedTS uint64, kind internalRecordTombstoneKind) (bool, error) {
@@ -231,7 +235,7 @@ const (
 
 func (s *pebbleStore) addRetiredInternalRecordHistoryDeletes(ctx context.Context, batch *pebble.Batch, expected InternalRecordTombstone, kind internalRecordTombstoneKind) (status internalRecordHistoryStatus, err error) {
 	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(expected.Key, math.MaxUint64), UpperBound: keyUpperBound(expected.Key),
+		LowerBound: s.keys.versionStart(expected.Key), UpperBound: s.keys.versionEnd(expected.Key),
 	})
 	if err != nil {
 		return internalRecordHistoryComplete, errors.WithStack(err)

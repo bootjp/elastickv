@@ -2,6 +2,8 @@ module github.com/bootjp/elastickv
 
 replace github.com/hanwen/go-fuse/v2 => ./third_party/go-fuse
 
+replace go.etcd.io/raft/v3 => ./third_party/etcd-raft
+
 go 1.26.0
 
 toolchain go1.27.4

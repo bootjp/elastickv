@@ -144,6 +144,9 @@ func (e *Engine) publishNormalApply(receipt normalApplyReceipt) error {
 	if receipt.duplicate {
 		return nil
 	}
+	if _, completed := receipt.response.(raftengine.LearnerSnapshotRequest); completed {
+		e.learnerRequestTerm = 0
+	}
 	e.setApplied(receipt.index)
 	e.resolveProposal(receipt.index, receipt.data, receipt.response)
 	return nil

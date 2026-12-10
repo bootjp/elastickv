@@ -262,6 +262,8 @@ func TestPebbleStoreCleansStaleSSTSnapshotArtifacts(t *testing.T) {
 			dir + "-sst-checkpoint-stale",
 			dir + "-sst-ingest-stale",
 			dir + "-sst-receive-stale",
+			dir + "-native-v2-stale",
+			dir + "-snapshot-v2-stale",
 			dir + "-restore-backup-stale",
 		}
 		for _, path := range stale {
@@ -310,7 +312,7 @@ func TestSwapInTempDBRollsBackOnMetadataFailure(t *testing.T) {
 	dst.maintenanceMu.Lock()
 	dst.dbMu.Lock()
 	dst.mtx.Lock()
-	err = dst.swapInTempDBWithMetadata(tmpDir, &pebbleSnapshotMetadata{LastCommitTS: 999})
+	err = dst.swapInTempDBWithMetadata(tmpDir, &pebbleSnapshotMetadata{LastCommitTS: 999}, nil)
 	dst.mtx.Unlock()
 	dst.dbMu.Unlock()
 	dst.maintenanceMu.Unlock()

@@ -158,6 +158,13 @@ func (o *Owner) authorizeTrafficLocked(s *session, g Group, traffic Traffic) err
 		return requireVoters(s, g, IdentityReady)
 	case Registration:
 		return requireMembers(s, g)
+	case LearnerCompletion:
+		local, remote := s.binding.Local, s.binding.Remote
+		if g.Stage >= ControlReady && g.Floor.ActivationIndex != 0 && intactMembers(s, g) &&
+			((learner(local, g) && voter(remote, g)) || (voter(local, g) && learner(remote, g))) {
+			return nil
+		}
+		return ErrDenied
 	case Control, Data:
 		return requireActivated(s, g, traffic)
 	default:
