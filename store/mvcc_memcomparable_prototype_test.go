@@ -3,7 +3,7 @@
 package store
 
 // This experiment uses scratch Pebble databases. It is outside the server's
-// open and restore paths. See docs/design/2026_12_08_proposed_memcomparable_mvcc_keys.md.
+// open and restore paths. See docs/design/2026_12_11_proposed_memcomparable_mvcc_keys.md.
 
 import (
 	"bytes"

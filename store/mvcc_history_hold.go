@@ -37,6 +37,7 @@ type mvccHistoryState struct {
 	Hold   MVCCHistoryHold
 	Cursor []byte
 	Done   bool
+	Scope  []byte `json:",omitempty"`
 }
 
 type MVCCHistoryWatermarks struct {

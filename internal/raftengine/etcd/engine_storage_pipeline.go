@@ -106,7 +106,8 @@ type engineStoragePipeline struct {
 	diskOutstanding, applyOutstanding int
 	diskIssued, diskRetired           uint64
 	shutdownCommit                    uint64
-	applyCursor                       uint64 // apply actor only, seeded before first submission
+	applyCursor                       uint64 // durable FSM frontier, apply actor only
+	walApplyCursor                    uint64 // native replay frontier, apply actor only
 	failedReady                       *etcdraft.Ready
 	failedReadyPermit                 *storageWorkPermit
 	startupQueued, startupDone        bool
@@ -561,7 +562,9 @@ func (e *Engine) queuePipelineApply(message *raftpb.Message) error {
 }
 
 func (p *engineStoragePipeline) executePipelineApply(task *pipelineTask) error {
-	if err := authorizeMVCCApply(p.persist, p.applyCursor, task.message.Entries); err != nil {
+	entries := task.message.Entries
+	walCursor := max(p.walApplyCursor, p.receivedApplyFloor)
+	if err := authorizeMVCCApply(p.persist, walCursor, entries); err != nil {
 		return err
 	}
 	var refreshed pipelineNormalConfiguration
@@ -592,6 +595,9 @@ func (p *engineStoragePipeline) executePipelineApply(task *pipelineTask) error {
 		if input.index > p.applyCursor {
 			p.applyCursor = input.index
 		}
+	}
+	if len(entries) != 0 {
+		p.walApplyCursor = max(p.walApplyCursor, entries[len(entries)-1].GetIndex())
 	}
 	return nil
 }
@@ -941,6 +947,7 @@ func (e *Engine) runStoragePipeline() {
 		e.beginPipelineShutdown(errors.Wrap(errInvalidStorageWork, "async snapshot storage view required"))
 	}
 	p.applyCursor = e.applied
+	p.walApplyCursor = e.rawNode.BasicStatus().Applied
 	e.initPipelineSnapshotFiles()
 	ticker := time.NewTicker(e.tickInterval)
 	defer ticker.Stop()

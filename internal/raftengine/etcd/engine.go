@@ -256,6 +256,8 @@ type Snapshot = raftengine.Snapshot
 type StateMachine = raftengine.StateMachine
 
 type OpenConfig struct {
+	ProtectedLearnerCandidate ProtectedLearnerCandidate
+
 	asyncMVCCStorage       bool
 	asyncSnapshotView      *pipelineSnapshotStorageView
 	receivedConfiguration  *receivedSnapshotConfiguration
@@ -326,6 +328,8 @@ type OpenConfig struct {
 }
 
 type Engine struct {
+	protectedLearnerCandidate ProtectedLearnerCandidate
+
 	baselineStartupGuard     io.Closer
 	recoveredAdmission       func(RecoveredState) error
 	admissionChanged         func()
@@ -595,6 +599,8 @@ const (
 )
 
 type adminRequest struct {
+	protectedLearner *protectedLearnerAdmin
+
 	ctx                context.Context
 	id                 uint64
 	minAppliedIndex    uint64
@@ -738,6 +744,8 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	}()
 
 	engine := &Engine{
+		protectedLearnerCandidate: prepared.cfg.ProtectedLearnerCandidate,
+
 		baselineStartupGuard:    guard,
 		recoveredAdmission:      prepared.cfg.RecoveredAdmission,
 		admissionChanged:        prepared.cfg.AdmissionChanged,
@@ -938,6 +946,10 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 	if err != nil {
 		return preparedOpenState{}, err
 	}
+	if err := verifyPromotedLearnerRestart(cfg, &disk.LocalSnap); err != nil {
+		_ = closePersist(disk.Persist)
+		return preparedOpenState{}, err
+	}
 	peers, err = recoverOpenSnapshotPeers(&cfg, disk, peers, &persistedPeers, &persistedPeersOK)
 	if err != nil {
 		_ = closePersist(disk.Persist)
@@ -949,26 +961,6 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 		return preparedOpenState{}, err
 	}
 	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex}, nil
-}
-
-func configureOpenLearner(cfg *OpenConfig, peerCount int) error {
-	if !matchesLocalMVCCPeer(cfg.peerMVCCAuth, cfg.GroupID, cfg.NodeID) {
-		return errors.WithStack(errMVCCPeerParticipation)
-	}
-	j := cfg.mvccWALJournal
-	if j == nil || j.certificate.receipt.Enrollment.Peer == 0 {
-		return nil
-	}
-	if cfg.peerMVCCAuth == nil || cfg.peerMVCCAuth.lineage != j.certificate.binding.Lineage {
-		return errors.New("MVCC learner enrollment requires matching peer authentication")
-	}
-	if cfg.Bootstrap || !cfg.JoinAsLearner || peerCount < 2 {
-		return errors.New("MVCC learner enrollment requires an explicit join to an existing group")
-	}
-	if j.introduction == nil {
-		return errors.New("MVCC learner enrollment requires an independent provision")
-	}
-	return configureLearnerWALIdentity(cfg, j.certificate.receipt)
 }
 
 func recoverOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
@@ -1020,7 +1012,9 @@ func finishOpenPeerState(cfg OpenConfig, disk *diskState, peers []Peer, persiste
 		return 0, err
 	}
 	if cfg.RecoveredAdmission != nil && persistedPeersOK && persistedPeers.Index > disk.LocalSnap.GetMetadata().GetIndex() {
-		return 0, errors.New("protected peers metadata is ahead of recovered snapshot")
+		if err := verifyProtectedLearnerPeerInventory(cfg, disk, persistedPeers); err != nil {
+			return 0, err
+		}
 	}
 	if err := validateOpenPeers(disk.LocalSnap, peers, persistedPeers, persistedPeersOK); err != nil {
 		return 0, err
@@ -1963,6 +1957,9 @@ func (e *Engine) Configuration(ctx context.Context) (raftengine.Configuration, e
 }
 
 func (e *Engine) AddVoter(ctx context.Context, id string, address string, prevIndex uint64) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return 0, errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
 	peer, err := e.resolveAdminPeer(id, address)
 	if err != nil {
 		return 0, err
@@ -1979,6 +1976,9 @@ func (e *Engine) AddVoter(ctx context.Context, id string, address string, prevIn
 // immediately, but does not contribute to the voter quorum until
 // promoted with PromoteLearner.
 func (e *Engine) AddLearner(ctx context.Context, id string, address string, prevIndex uint64) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return e.addProtectedLearner(ctx, id, address, prevIndex)
+	}
 	peer, err := e.resolveAdminPeer(id, address)
 	if err != nil {
 		return 0, err
@@ -1993,6 +1993,9 @@ func (e *Engine) AddLearner(ctx context.Context, id string, address string, prev
 // PromoteLearner requires a fresh observation of the learner's applied index
 // and rechecks the same term/configuration and native match before proposing.
 func (e *Engine) PromoteLearner(ctx context.Context, id string, prevIndex uint64, minAppliedIndex uint64, skipMinAppliedCheck bool) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return 0, errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
 	if id == "" {
 		return 0, errors.WithStack(errPeerIDRequired)
 	}
@@ -2017,6 +2020,9 @@ func (e *Engine) PromoteLearner(ctx context.Context, id string, prevIndex uint64
 }
 
 func (e *Engine) RemoveServer(ctx context.Context, id string, prevIndex uint64) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return 0, errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
 	result, err := e.submitAdmin(ctx, adminActionRemoveServer, Peer{ID: id}, prevIndex)
 	if err != nil {
 		return 0, err
@@ -2097,8 +2103,10 @@ func (e *Engine) submitAdminEx(ctx context.Context, req adminRequest) (adminResu
 		if res.err != nil {
 			return adminResult{}, res.err
 		}
-		if err := e.validateNativeResult(ctx); err != nil {
-			return adminResult{}, err
+		if req.protectedLearner == nil {
+			if err := e.validateNativeResult(ctx); err != nil {
+				return adminResult{}, err
+			}
 		}
 		return res, nil
 	}
@@ -2514,6 +2522,12 @@ func (e *Engine) handleAdmin(req adminRequest) {
 	}
 	if e.State() != raftengine.StateLeader {
 		req.done <- adminResult{err: errors.WithStack(errNotLeader)}
+		return
+	}
+	if req.protectedLearner != nil {
+		if err := e.handleProtectedLearner(req); err != nil {
+			req.done <- adminResult{err: err}
+		}
 		return
 	}
 	currentIndex := e.currentConfigIndex()
@@ -3618,6 +3632,12 @@ func (e *Engine) applyConfChangeCommitted(entry raftpb.Entry) error {
 	if err := proto.Unmarshal(entry.GetData(), &cc); err != nil {
 		return errors.WithStack(err)
 	}
+	if e.UsesProtectedMembership() && (e.recoveredAdmission != nil || e.admissionChanged != nil) {
+		if cc.GetType() != raftpb.ConfChangeAddLearnerNode {
+			return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+		}
+		return e.applyProtectedLearner(entry, &cc, cc.GetNodeId(), cc.GetContext())
+	}
 	plan, err := e.transitionConfChange(entry.GetIndex(), cc)
 	if err != nil {
 		return err
@@ -3640,6 +3660,13 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 	var cc raftpb.ConfChangeV2
 	if err := proto.Unmarshal(entry.GetData(), &cc); err != nil {
 		return errors.WithStack(err)
+	}
+	if e.UsesProtectedMembership() && (e.recoveredAdmission != nil || e.admissionChanged != nil) {
+		changes := cc.GetChanges()
+		if len(changes) != 1 || cc.GetTransition() != raftpb.ConfChangeTransitionAuto || changes[0].GetType() != raftpb.ConfChangeAddLearnerNode {
+			return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+		}
+		return e.applyProtectedLearner(entry, &cc, changes[0].GetNodeId(), cc.GetContext())
 	}
 	plan, err := e.transitionConfChangeV2(entry.GetIndex(), cc)
 	if err != nil {

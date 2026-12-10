@@ -2250,10 +2250,13 @@ func (x *RaftAdminRemoveServerRequest) GetPreviousIndex() uint64 {
 }
 
 type RaftAdminConfigurationChangeResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Index uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
+	// JSON enrollment accepted by provision-mvcc-learner, present for a
+	// committed protected learner addition.
+	MvccEnrollment []byte `protobuf:"bytes,2,opt,name=mvcc_enrollment,json=mvccEnrollment,proto3" json:"mvcc_enrollment,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RaftAdminConfigurationChangeResponse) Reset() {
@@ -2291,6 +2294,13 @@ func (x *RaftAdminConfigurationChangeResponse) GetIndex() uint64 {
 		return x.Index
 	}
 	return 0
+}
+
+func (x *RaftAdminConfigurationChangeResponse) GetMvccEnrollment() []byte {
+	if x != nil {
+		return x.MvccEnrollment
+	}
+	return nil
 }
 
 type RaftAdminTransferLeadershipRequest struct {
@@ -2818,9 +2828,10 @@ const file_service_proto_rawDesc = "" +
 	"\x16skip_min_applied_check\x18\x04 \x01(\bR\x13skipMinAppliedCheck\"U\n" +
 	"\x1cRaftAdminRemoveServerRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
-	"\x0eprevious_index\x18\x02 \x01(\x04R\rpreviousIndex\"<\n" +
+	"\x0eprevious_index\x18\x02 \x01(\x04R\rpreviousIndex\"e\n" +
 	"$RaftAdminConfigurationChangeResponse\x12\x14\n" +
-	"\x05index\x18\x01 \x01(\x04R\x05index\"\xd5\x01\n" +
+	"\x05index\x18\x01 \x01(\x04R\x05index\x12'\n" +
+	"\x0fmvcc_enrollment\x18\x02 \x01(\fR\x0emvccEnrollment\"\xd5\x01\n" +
 	"\"RaftAdminTransferLeadershipRequest\x12\x1b\n" +
 	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x12%\n" +
 	"\x0etarget_address\x18\x02 \x01(\tR\rtargetAddress\x12\x14\n" +

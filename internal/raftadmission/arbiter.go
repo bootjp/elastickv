@@ -32,6 +32,7 @@ const (
 	Rotation
 	Maintenance
 	LearnerCompletion
+	MVCCActivation
 )
 
 type RegistrationState uint8
@@ -63,6 +64,7 @@ type group struct {
 	native                                          raftengine.NativeState
 	generation                                      uint64
 	observed, reconciled, joined, loaded            bool
+	waitingLearner                                  bool
 	policy                                          raftbootstrap.Digest
 	activation, policyGeneration, sessionGeneration uint64
 	reservation                                     bool
@@ -229,7 +231,7 @@ func (a *Arbiter) invalidateLocked(id uint64) {
 	if g.generation == 0 || (id == a.config.DefaultGroup && a.permissionGeneration == math.MaxUint64) {
 		a.latchFatalLocked(ErrClosed)
 	}
-	g.reconciled = false
+	g.reconciled, g.waitingLearner = false, false
 	if id == a.config.DefaultGroup {
 		g.loaded = false
 		a.permissionGeneration++
@@ -338,7 +340,13 @@ func (s nativeScope) Check(ctx context.Context, request raftengine.NativeRequest
 		return errors.WithStack(ErrClosed)
 	}
 	if request.Operation == raftengine.NativePeerStep {
-		return checkPeerGeneration(g, request.SessionGeneration)
+		return checkPeerGeneration(g.reconciled, g.sessionGeneration, request.SessionGeneration)
+	}
+	if request.Operation == raftengine.NativeLearnerCatchupStep {
+		return checkPeerGeneration(g.reconciled || g.waitingLearner, g.sessionGeneration, request.SessionGeneration)
+	}
+	if request.Operation == raftengine.NativeMembership || request.Operation == raftengine.NativeMembershipReserve {
+		return s.checkProtectedLearner(ctx, request)
 	}
 	op := operationFrom(ctx)
 	if err := a.validateWithHeldPeerLocked(op, s.group, s.heldPeer); err != nil {
@@ -358,14 +366,17 @@ func (s nativeScope) Check(ctx context.Context, request raftengine.NativeRequest
 	return nil
 }
 
-func checkPeerGeneration(g *group, generation uint64) error {
-	if !g.reconciled || generation == 0 || generation != g.sessionGeneration {
+func checkPeerGeneration(ready bool, expected, supplied uint64) error {
+	if !ready || supplied == 0 || supplied != expected {
 		return errors.WithStack(ErrStale)
 	}
 	return nil
 }
 
 func (s nativeScope) checkOwnedRequest(ctx context.Context, op *Operation, request raftengine.NativeRequest) error {
+	if op.kind == MVCCActivation && request.Operation != raftengine.NativeProposal {
+		return errors.WithStack(ErrClosed)
+	}
 	switch request.Operation {
 	case raftengine.NativeProposal:
 		if !proposalSealMatches(ctx, op, s.group, request.PayloadDigest) {

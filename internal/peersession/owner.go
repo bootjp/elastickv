@@ -29,6 +29,7 @@ type Owner struct {
 	methods     map[string]Method
 	public      map[string]bool
 	catchup     CatchupAuthorizer
+	grants      GrantAuthorizer
 	connections map[*connection]bool
 	boots       map[bootKey]map[Nonce]bool
 	currentBoot map[bootKey]Nonce
@@ -46,12 +47,14 @@ const (
 )
 
 type session struct {
-	id, key       raftbootstrap.Digest
-	binding       Binding
-	local, remote view
-	phase         phase
-	ctx           context.Context
-	cancel        context.CancelFunc
+	id, key        raftbootstrap.Digest
+	binding        Binding
+	local, remote  view
+	phase          phase
+	ctx            context.Context
+	cancel         context.CancelFunc
+	grantAttempted bool
+	grant          *OwnedGrant
 }
 
 type connection struct {
@@ -66,7 +69,7 @@ type connection struct {
 }
 
 func NewOwner(cfg Config) (*Owner, error) {
-	if !validNode(cfg.Local) || !validVersions(cfg.Versions) {
+	if !validNode(cfg.Local) || !validVersions(cfg.Versions) || (cfg.Catchup != nil && cfg.Grants != nil) {
 		return nil, ErrFormat
 	}
 	p, err := provisionMap(cfg.Local, cfg.Provisioned)
@@ -74,7 +77,7 @@ func NewOwner(cfg Config) (*Owner, error) {
 		return nil, err
 	}
 	o := &Owner{local: cfg.Local, versions: cfg.Versions, provisioned: p, groups: make(map[uint64]Group),
-		methods: make(map[string]Method), public: make(map[string]bool), catchup: cfg.Catchup,
+		methods: make(map[string]Method), public: make(map[string]bool), catchup: cfg.Catchup, grants: cfg.Grants,
 		connections: make(map[*connection]bool), boots: make(map[bootKey]map[Nonce]bool), currentBoot: make(map[bootKey]Nonce)}
 	if _, err := rand.Read(o.boot[:]); err != nil {
 		return nil, errors.WithStack(err)
@@ -125,7 +128,7 @@ func (o *Owner) configureMethods(cfg Config) error {
 		cfg.Methods = methods
 	}
 	for _, m := range cfg.Methods {
-		if !validMethod(m.Name) || isHandshake(m.Name) || !validDecoders(m) {
+		if !validMethod(m.Name) || reservedMethod(m.Name) || !validDecoders(m) {
 			return ErrFormat
 		}
 		if _, exists := o.methods[m.Name]; exists {
@@ -138,7 +141,7 @@ func (o *Owner) configureMethods(cfg Config) error {
 
 func (o *Owner) configurePublic(methods []string) error {
 	for _, m := range methods {
-		if !validMethod(m) || isHandshake(m) || o.public[m] {
+		if !validMethod(m) || reservedMethod(m) || o.public[m] {
 			return ErrFormat
 		}
 		if _, exists := o.methods[m]; exists {
@@ -160,6 +163,8 @@ func validMethod(s string) bool {
 // GroupProjection returns an owned copy of the locally published applied view.
 // It is decoder input, not enqueue permission: handles must still validate the
 // session generation at every send/receive and runtime admission boundary.
+func (o *Owner) LocalMember() uint64 { return o.local.Member }
+
 func (o *Owner) GroupProjection(id uint64) (Group, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -174,6 +179,10 @@ func (o *Owner) GroupProjection(id uint64) (Group, bool) {
 }
 func isHandshake(m string) bool {
 	return m == wire.PeerSession_Begin_FullMethodName || m == wire.PeerSession_Finish_FullMethodName
+}
+
+func reservedMethod(m string) bool {
+	return isHandshake(m) || m == grantMethod
 }
 
 // UpdateGroup revokes/cancels before publication, then closes affected physical
@@ -297,6 +306,7 @@ func (o *Owner) detachLocked(c *connection) net.Conn {
 	delete(o.connections, c)
 	for _, s := range c.sessions {
 		s.cancel()
+		s.grant = nil
 		clear(s.key[:])
 	}
 	clear(c.sessions)
@@ -373,7 +383,8 @@ func (o *Owner) newSessionLocked(c *connection, group uint64, id, key raftbootst
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{id: id, key: key, local: local, remote: remote, phase: pending, ctx: ctx, cancel: cancel,
 		binding: Binding{Session: id, Group: group, Generation: local.Generation, Local: o.local, Remote: *c.remote,
-			LocalBoot: o.boot, RemoteBoot: remoteBoot, Configuration: local.Configuration, Policy: local.Policy}}
+			LocalBoot: o.boot, RemoteBoot: remoteBoot, Configuration: local.Configuration, Policy: local.Policy,
+			RemoteConfiguration: remote.Configuration, RemotePolicy: remote.Policy}}
 	c.sessions[group] = s
 	return s
 }

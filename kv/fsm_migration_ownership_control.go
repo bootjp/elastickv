@@ -94,7 +94,7 @@ func (f *kvFSM) applyMigrationOwnershipControl(ctx context.Context, req *pb.Clea
 }
 
 func migrationOwnershipOrdinaryError(err error) bool {
-	return errors.Is(err, store.ErrMigrationOwnership) || errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrNotSupported)
+	return errors.Is(err, store.ErrMigrationOwnership) || errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrMVCCHistoryHeld) || errors.Is(err, store.ErrNotSupported)
 }
 
 func (f *kvFSM) applyMigrationOwnershipOperation(ctx context.Context, mode pb.MigrationCleanupMode, state store.MigrationOwnershipState) error {
@@ -107,6 +107,9 @@ func (f *kvFSM) applyMigrationOwnershipOperation(ctx context.Context, mode pb.Mi
 		pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_SOURCE_OWNERSHIP_ACQUIRE:
 		return errors.WithStack(writer.AcquireMigrationOwnership(ctx, state, f.pendingApplyIdx))
 	case pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR:
+		if err := f.checkMigrationHistoryBeforeRetirement(ctx, state.JobID); err != nil {
+			return err
+		}
 		return errors.WithStack(writer.ClearMigrationStateWithOwnership(ctx, state, f.pendingApplyIdx))
 	case pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_REFRESH:
 		refresher, ok := f.store.(store.MigrationOwnershipRefresher)

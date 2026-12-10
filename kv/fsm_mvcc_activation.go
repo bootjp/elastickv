@@ -62,6 +62,26 @@ func MarshalMVCCActivationCommand(command MVCCActivationCommand) ([]byte, error)
 	return append([]byte{raftEncodeMVCCActivation}, body...), nil
 }
 
+// DecodeMVCCActivationCommand recognizes and validates the complete canonical
+// frame. The caller still verifies the target scope and member approvals.
+func DecodeMVCCActivationCommand(data []byte) (MVCCActivationCommand, bool, error) {
+	var command MVCCActivationCommand
+	if len(data) == 0 || data[0] != raftEncodeMVCCActivation {
+		return command, false, nil
+	}
+	if err := json.Unmarshal(data[1:], &command); err != nil {
+		return command, true, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	canonical, err := MarshalMVCCActivationCommand(command)
+	if err != nil {
+		return command, true, err
+	}
+	if !bytes.Equal(canonical, data) || command.Lineage == [16]byte{} || len(command.Authorization) == 0 {
+		return command, true, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	return command, true, nil
+}
+
 func (f *kvFSM) applyMVCCActivation(ctx context.Context, data []byte) any {
 	if f.mvccActivationAuthorizer == nil {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
@@ -109,16 +129,9 @@ func (f *kvFSM) persistMVCCActivation(ctx context.Context, command MVCCActivatio
 }
 
 func (f *kvFSM) validateMVCCActivationCommand(data []byte) (MVCCActivationCommand, error) {
-	var command MVCCActivationCommand
-	if err := json.Unmarshal(data[1:], &command); err != nil {
+	command, matched, err := DecodeMVCCActivationCommand(data)
+	if err != nil || !matched || command.Group != f.shardGroupID {
 		return command, errors.Join(ErrMVCCActivationUnauthorized, err)
-	}
-	canonical, err := MarshalMVCCActivationCommand(command)
-	if err != nil {
-		return command, err
-	}
-	if !bytes.Equal(canonical, data) || command.Group != f.shardGroupID || command.Lineage == [16]byte{} || len(command.Authorization) == 0 {
-		return command, errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	actual := f.pendingNativeConfiguration
 	if actual == nil || !MVCCActivationConfigurationMatches(command.Configuration, *actual) {
@@ -140,4 +153,18 @@ func MVCCActivationConfigurationMatches(want, got raftengine.NativeConfiguration
 	return want.Index != 0 && want.Index == got.Index && len(want.Voters) != 0 && want.AutoLeave == got.AutoLeave &&
 		sameCapabilityIDs(want.Voters, got.Voters) && sameCapabilityIDs(want.VotersOutgoing, got.VotersOutgoing) &&
 		sameCapabilityIDs(want.Learners, got.Learners) && sameCapabilityIDs(want.LearnersNext, got.LearnersNext) && slices.Equal(want.Members, got.Members)
+}
+
+// MVCCLearnerActivation returns the durable activation identity needed for
+// provisioning an enrolled learner's waiting WAL.
+func (f *kvFSM) MVCCLearnerActivation(ctx context.Context) (raftengine.AppliedEntryIdentity, error) {
+	st, ok := f.store.(store.MVCCActivationStore)
+	if !ok {
+		return raftengine.AppliedEntryIdentity{}, errors.WithStack(store.ErrNotSupported)
+	}
+	a, found, err := st.ReadMVCCActivation(ctx)
+	if err != nil || !found {
+		return raftengine.AppliedEntryIdentity{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	return raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, nil
 }

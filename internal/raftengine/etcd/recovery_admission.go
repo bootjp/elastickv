@@ -25,7 +25,10 @@ func (e *Engine) recoverProtectedConfigurationIndex(prepared preparedOpenState) 
 	}
 	index, err := e.provenSnapshotConfigurationIndex(snapshotIndex)
 	if err != nil {
-		return err
+		index, err = e.recoverProtectedLearnerSnapshotIndex(&prepared.disk.LocalSnap, err)
+		if err != nil {
+			return err
+		}
 	}
 	e.configIndex.Store(index)
 	return nil
@@ -71,6 +74,8 @@ type RecoveredState struct {
 	confState                   *raftpb.ConfState
 	applied, configurationIndex uint64
 	peers                       []Peer
+	waiting                     *mvccWaitingLearner
+	learnerEnrollment           raftengine.LearnerSnapshotRequest
 }
 
 // VerifyPreparation must precede initial (floor-zero) policy publication. The
@@ -107,6 +112,22 @@ func (s RecoveredState) ConfState() *raftpb.ConfState {
 }
 func (s RecoveredState) Peers() []Peer { return slices.Clone(s.peers) }
 
+// WaitingMVCCLearner is present only after startup authentication and
+// synchronization of a protected learner's initial WAL and empty FSM.
+func (s RecoveredState) WaitingMVCCLearner() (raftengine.LearnerSnapshotRequest, raftengine.ProtectedLearnerSnapshotScope, bool) {
+	if w := s.waiting; w != nil && w.protected.PolicyActivationIndex != 0 {
+		return w.request, w.protected, true
+	}
+	return raftengine.LearnerSnapshotRequest{}, raftengine.ProtectedLearnerSnapshotScope{}, false
+}
+
+func (s RecoveredState) MVCCLearnerEnrollment() raftengine.LearnerSnapshotRequest {
+	if s.waiting != nil {
+		return s.waiting.request
+	}
+	return s.learnerEnrollment
+}
+
 func (e *Engine) publishRecoveredAdmission() error {
 	if e.recoveredAdmission == nil {
 		return nil
@@ -114,12 +135,7 @@ func (e *Engine) publishRecoveredAdmission() error {
 	if e.recoveredIdentity == nil {
 		return errors.WithStack(ErrWALIdentity)
 	}
-	if e.awaitingMVCCLearner.Load() != nil && e.applied == 0 {
-		// Genesis has no applied protected policy. Keep normal admission
-		// closed until the verified snapshot generation replaces it.
-		return nil
-	}
-	state, err := e.recoveredAdmissionState()
+	state, err := e.admissionRecoveryImage()
 	if err != nil {
 		return err
 	}
@@ -131,12 +147,18 @@ func (e *Engine) publishRecoveredAdmission() error {
 	return errors.WithStack(e.recoveredAdmission(state))
 }
 
+func (e *Engine) admissionRecoveryImage() (RecoveredState, error) {
+	if w := e.awaitingMVCCLearner.Load(); w != nil && e.applied == 0 {
+		return RecoveredState{identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}), waiting: w}, nil
+	}
+	return e.recoveredAdmissionState()
+}
+
 func (e *Engine) recoveredAdmissionState() (RecoveredState, error) {
 	e.storage.Lock()
-	hardState, confState, err := e.storage.InitialState()
+	hardState, _, err := e.storage.InitialState()
 	if err == nil {
 		hardState, _ = proto.Clone(hardState).(*raftpb.HardState)
-		confState, _ = proto.Clone(confState).(*raftpb.ConfState)
 	}
 	e.storage.Unlock()
 	if err != nil {
@@ -146,6 +168,7 @@ func (e *Engine) recoveredAdmissionState() (RecoveredState, error) {
 	if err != nil {
 		return RecoveredState{}, errors.WithStack(err)
 	}
+	confState := e.protectedNativeConfState()
 	if !validRecoveryPrefix(hardState, confState, e.applied, e.currentConfigIndex(), snapshot.GetMetadata().GetIndex()) {
 		return RecoveredState{}, errors.New("native recovery admission prefix is not reconciled")
 	}
@@ -155,14 +178,15 @@ func (e *Engine) recoveredAdmissionState() (RecoveredState, error) {
 	}
 	state := RecoveredState{identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
 		hardState: hardState, confState: confState,
-		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers}
+		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers,
+		learnerEnrollment: e.durableLearnerInstall().Request}
 	state.hardState, state.confState = state.HardState(), state.ConfState()
 	return state, nil
 }
 
 func validRecoveryPrefix(hardState *raftpb.HardState, confState *raftpb.ConfState, applied, configIndex, snapshotIndex uint64) bool {
 	return hardState != nil && confState != nil && hardState.GetTerm() != 0 && applied >= hardState.GetCommit() &&
-		configIndex <= snapshotIndex && snapshotIndex <= applied
+		configIndex <= applied && snapshotIndex <= applied
 }
 
 func recoveredRawNodeForOpen(prepared preparedOpenState) (*etcdraft.RawNode, uint64, uint64, error) {
@@ -219,8 +243,22 @@ func (e *Engine) reconcileIdentityAdmission() error {
 	return nil
 }
 
+// During startup RawNode may replay configuration entries after the selected
+// snapshot even though their indexes are durable in the FSM. Verify the
+// replayed bytes at their WAL positions. Normal apply still skips durable
+// changes, and the check never grants access beyond the confirmed commit.
+func (e *Engine) readyVerificationCursor(rd etcdraft.Ready) uint64 {
+	if !e.admissionPublished && len(rd.CommittedEntries) != 0 {
+		first := rd.CommittedEntries[0].GetIndex()
+		if first != 0 && first <= e.applied {
+			return first - 1
+		}
+	}
+	return e.applied
+}
+
 func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
-	if err := authorizeMVCCApply(e.persist, e.applied, rd.CommittedEntries); err != nil {
+	if err := authorizeMVCCApply(e.persist, e.readyVerificationCursor(rd), rd.CommittedEntries); err != nil {
 		return err
 	}
 	// Keep the legacy send-before-apply path for unprotected transports.

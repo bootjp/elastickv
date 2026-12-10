@@ -43,9 +43,13 @@
 //     adapters fully decode request/reply From/To, group and traffic class; checks
 //     repeat on both stream directions and every snapshot chunk. Only locally
 //     applied intact voters can vote. Lost-state stays probe-only. Prejoin and
-//     learners need a CURRENT exact, reciprocally acknowledged G projection for
-//     catch-up. Nil authorizer, omitted PendingClear, pending transition, unknown
-//     grant phase or mismatched binding denies. G never authorizes votes/control.
+//     learners need a current, acknowledged G on this TLS connection for
+//     catch-up. AuthorizeLearnerCatchup works in either dialing direction. The
+//     runtime authenticates the startup credential and validates the request and
+//     grant, and the owner acknowledges the exact envelope by digest. A session
+//     allows one attempt. A failed exchange closes the connection, and renewal
+//     starts a fresh handshake. G enables only decoded Catchup traffic.
+//     The validation-only CatchupAuthorizer remains available for compatibility.
 //     Intact elections/PolicyControl may progress before P activation; timestamp/
 //     data Control/Data additionally require a nonzero required P floor/digest.
 //     Method.Stream can mint fresh per-stream decoders from the actual Binding,
@@ -68,18 +72,17 @@
 //     Group.Pending is local replay/publication reconciliation; a replicated
 //     reservation does not stop the voter lane. CatchupStatus.Pending checks the
 //     candidate's exact transition separately. Required floors cannot regress.
-//   - A trusted CatchupAuthorizer must verify complete v5 D/G signatures, current
-//     epoch, learner identity, fixed linearizable barrier, leader/term, policy,
-//     configuration and reciprocal acknowledgment. Recheck runs OUTSIDE the
-//     session mutex, with session/role/generation validation before and after;
-//     it must honor session cancellation. This avoids a session -> external
-//     arbiter -> session lock cycle. Invalidate owner
-//     sessions BEFORE exposing revoked grants/terms, not just on the next chunk.
-//   - Use Handle.Invoke/NewStream on send, Inbound/CheckIncoming at runtime
-//     enqueue/install/result boundaries under the runtime's OWN admission arbiter.
-//     For stateful streams capture Received immediately after each RecvMsg and
-//     use Receipt.Check at later boundaries, without consuming a decoder twice.
-//     The interceptor's earlier check is not an atomic engine-enqueue permission.
+//   - Config.Grants supplies the runtime callbacks for startup authentication,
+//     signed epoch requests, issuance and verification of G and D, and current
+//     authorization checks. The runtime owns the current-term read barrier,
+//     epoch, candidate transition, term, policy and configuration. Callbacks
+//     run outside the session mutex and must honor cancellation. Invalidate
+//     sessions before exposing revoked authority.
+//   - Capture Received immediately after each stream RecvMsg. Receipt.Check
+//     revalidates without consuming the decoder again. Use Receipt.WithAdmission
+//     for a bounded native enqueue or Step action. It checks the current
+//     generation and, for Catchup, the same owned grant under the revocation
+//     mutex. Validation-only authorizers cannot admit Catchup through this API.
 //     After validated metadata/first chunk, own snapshot spools by handler context
 //     and discard on cancellation/failure. Close old local transports before a
 //     new boot starts, and Close owners/drain handlers on shutdown. Remote changes
@@ -104,6 +107,11 @@
 // generation:u64, state:u8, marker-ready:u8). Answer encodes request SHA-256,
 // server boot/challenge and server view. Finish/ack encode session:32, proof:32.
 // Transcript SHA-256 covers u32-length Begin and u32-length answer in that order.
+// Grant exchange kinds 5 through 9 carry the leader member ID, the candidate
+// challenge and opaque request, the leader nonce and opaque G/D envelope,
+// SHA-256 of that envelope as the candidate acknowledgment, and the same digest
+// as leader confirmation. The bidirectional RPC uses the completed session's
+// method proof and rejects extra frames at stream completion.
 // Fixed layouts plus canonical re-encoding reject unknown kinds/versions/states,
 // noncanonical booleans, missing values, overflow, truncation and trailing bytes.
 // SHA/HMAC use standard crypto; no secrets or exporter keys are logged.
@@ -112,8 +120,9 @@
 // do all existing public/business protobuf codecs and Handle business call caps.
 // grpc-go v1.84 has no per-method server allocation cap: its encoded wire buffer
 // (up to 64 MiB) may ALREADY exist when StrictCodec runs. We do not claim zero
-// wire allocation or lower the shared cap to simulate it. Begin/Finish CLIENT
-// receive caps are 16 MiB; oversized new Frame rejection precedes body allocation.
+// wire allocation or lower the shared cap to simulate it. Begin, Finish and the
+// grant exchange cap client frames at 16 MiB. Oversized new Frame rejection
+// precedes body allocation.
 // Native public >16 MiB, real EtcdRaft MsgApp forwarding >16 MiB, old 64 MiB cap,
 // and zero additional allocations on oversized Frame rejection are tested.
 //

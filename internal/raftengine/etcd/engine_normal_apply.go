@@ -149,5 +149,8 @@ func (e *Engine) publishNormalApply(receipt normalApplyReceipt) error {
 	}
 	e.setApplied(receipt.index)
 	e.resolveProposal(receipt.index, receipt.data, receipt.response)
+	if e.UsesProtectedMembership() {
+		e.resolveProtectedLearnerReserve(receipt.data, receipt.response)
+	}
 	return nil
 }

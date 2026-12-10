@@ -149,7 +149,7 @@ var importAllowlists = []layerRule{
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},
 	{Dir: "store", Only: []string{"internal/atomicdir", "internal/encryption", "internal/memcomparable", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
 	{Dir: "distribution", Exact: true, Only: []string{"internal/fskeys", "internal/s3keys", "proto", "store"}, Why: "the route catalog sits on storage, below the coordinator"},
-	{Dir: "internal/raftengine", Exact: true, Only: []string{"internal/monoclock"}, Why: "the engine-neutral interface knows nothing of a backend or the state machine"},
+	{Dir: "internal/raftengine", Exact: true, Only: []string{"internal/monoclock", "internal/raftbootstrap"}, Why: "the engine-neutral interface shares protected policy records without depending on a backend or state machine"},
 	{
 		Dir: "internal/raftengine/etcd",
 		Only: []string{

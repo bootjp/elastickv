@@ -13,6 +13,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc"
 )
 
 type bootstrapStartupFactory = func(raftengine.FactoryConfig, *etcd.GRPCTransport) (*etcd.BootstrapStartup, error)
@@ -34,7 +35,8 @@ func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *
 		}
 		domain := domains[0]
 		admission := domain.Admission
-		owner, err := peersession.NewOwner(peersession.Config{
+		grants := newMVCCLearnerGrantOwner(domain, cfg, config, identity)
+		sessionConfig := peersession.Config{
 			Local: config.Local, Provisioned: config.Provisions, Versions: intent.Minimum,
 			PublicMethods: publicMethods,
 			MethodFactory: func(owner *peersession.Owner) ([]peersession.Method, error) {
@@ -42,29 +44,30 @@ func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *
 				methods = append(methods, TTLInlinePeerMethod(cfg.GroupID))
 				return append(methods, TimestampAdmissionPeerMethods(cfg.GroupID)...), nil
 			},
-		})
+		}
+		if grants != nil {
+			sessionConfig.Grants = grants
+		}
+		owner, err := peersession.NewOwner(sessionConfig)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		options, err := owner.ServerOptions(config.ServerTLS)
+		options, nodes, err := attachBootstrapSessionOwner(owner, grants, config, domain, transport, cfg.GroupID)
 		if err != nil {
-			owner.Close()
-			return nil, errors.WithStack(err)
-		}
-		nodes := bootstrapSessionNodes(config, cfg.GroupID)
-		if err := transport.ConfigurePeerSessions(owner, cfg.GroupID, config.ClientTLS, nodes); err != nil {
-			owner.Close()
-			return nil, errors.WithStack(err)
-		}
-		if err := domain.register(cfg.GroupID, owner); err != nil {
 			owner.Close()
 			return nil, err
 		}
 		domain.registerActivation(cfg.GroupID, config.Activation)
 		var mu sync.Mutex
 		return &etcd.BootstrapStartup{
-			NativeAdmission: admission,
-			NativeIdentity:  &identity, ServerOptions: options, Register: owner.Register, Close: owner.Close,
+			EngineOpened: func(engine *etcd.Engine) {
+				if grants != nil {
+					grants.engine.Store(engine)
+				}
+			},
+			NativeAdmission:           admission,
+			ProtectedLearnerCandidate: protectedLearnerCandidate(config, nodes),
+			NativeIdentity:            &identity, ServerOptions: options, Register: owner.Register, Close: owner.Close,
 			PublicReady: func() bool {
 				return bootstrapPublicReady(admission, owner, cfg.GroupID)
 			},
@@ -73,26 +76,63 @@ func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *
 				defer mu.Unlock()
 				owner.SuspendGroup(cfg.GroupID)
 			},
-			RecoveredAdmission: func(state etcd.RecoveredState) error {
-				mu.Lock()
-				defer mu.Unlock()
-				// Any failed re-publication permanently closes this owner rather than
-				// retaining an earlier projection's authority.
-				if err := installTTLInlineRecoveryProof(context.Background(), cfg.StateMachine,
-					&GroupBootstrapSpec{Config: config, Files: files, Intent: intent, Dir: cfg.DataDir}, state); err != nil {
-					admission.LatchFatal(err)
-					owner.Close()
-					return err
-				}
-				if err := publishBootstrapAdmissionRecovery(admission, owner, files, st, identity, state, config.Activation, domain.encryptionRequest.Configured); err != nil {
-					admission.LatchFatal(err)
-					owner.Close()
-					return err
-				}
-				return domain.Refresh()
-			},
+			RecoveredAdmission: recoveredBootstrapRuntime(&mu, cfg, domain, owner, grants,
+				&GroupBootstrapSpec{Config: config, Files: files, Intent: intent, Dir: cfg.DataDir}, st, identity),
 		}, nil
 	}
+}
+
+func recoveredBootstrapRuntime(mu *sync.Mutex, cfg raftengine.FactoryConfig, domain *BootstrapDomain,
+	owner *peersession.Owner, grants *mvccLearnerGrantOwner, spec *GroupBootstrapSpec, st store.MVCCStore,
+	identity etcd.WALIdentity,
+) func(etcd.RecoveredState) error {
+	return func(state etcd.RecoveredState) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if grants != nil {
+			if request := state.MVCCLearnerEnrollment(); request.Peer != 0 {
+				grants.enrollment.Store(&request)
+			}
+		}
+		if _, _, waiting := state.WaitingMVCCLearner(); waiting {
+			return publishMVCCWaitingLearner(domain.Admission, owner, spec.Files, spec.Intent, spec.Config.Local, identity, state)
+		}
+		if err := reconcileBootstrapRuntime(cfg, domain, owner, spec, st, identity, state); err != nil {
+			domain.Admission.LatchFatal(err)
+			owner.Close()
+			return err
+		}
+		return domain.Refresh()
+	}
+}
+
+func attachBootstrapSessionOwner(owner *peersession.Owner, grants *mvccLearnerGrantOwner, config *BootstrapPeerConfig,
+	domain *BootstrapDomain, transport *etcd.GRPCTransport, group uint64,
+) ([]grpc.ServerOption, map[uint64]peersession.Node, error) {
+	options, err := owner.ServerOptions(config.ServerTLS)
+	if err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	nodes := bootstrapSessionNodes(config, group)
+	if err := transport.ConfigurePeerSessions(owner, group, config.ClientTLS, nodes); err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	if grants != nil {
+		if err := grants.configurePeerTransport(owner, transport); err != nil {
+			return nil, nil, err
+		}
+	}
+	return options, nodes, domain.register(group, owner)
+}
+
+func reconcileBootstrapRuntime(cfg raftengine.FactoryConfig, domain *BootstrapDomain, owner *peersession.Owner,
+	spec *GroupBootstrapSpec, st store.MVCCStore, identity etcd.WALIdentity, state etcd.RecoveredState,
+) error {
+	if err := installTTLInlineRecoveryProof(context.Background(), cfg.StateMachine, spec, state); err != nil {
+		return err
+	}
+	return publishBootstrapAdmissionRecovery(domain.Admission, owner, spec.Files, st, identity, state, spec.Config.Activation,
+		domain.encryptionRequest.Configured)
 }
 
 func bootstrapPublicReady(admission *raftadmission.Arbiter, owner *peersession.Owner, id uint64) bool {

@@ -115,18 +115,18 @@ func (o offlineMVCCKeys) load(ctx context.Context) (result etcd.MVCCRecoveryEncr
 	return result, errors.WithStack(err)
 }
 
-func provisionOfflineMVCCRecovery(ctx context.Context, dir, provisionDir, id string, keys offlineMVCCKeys, protectedConfig ...string) (err error) {
+func provisionOfflineMVCCRecovery(ctx context.Context, dir, provisionDir, id string, keys offlineMVCCKeys, protectedConfig string) (err error) {
 	owner, err := etcd.AcquireRaftDirectoryOwnership(dir)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, owner.Close()) }()
-	marker, exists, err := noderuntime.ReadRaftEngineMarkerFence(filepath.Join(dir, noderuntime.RaftEngineMarkerFile))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if !exists || marker.Engine != noderuntime.RaftEngineEtcd {
-		return errors.New("MVCC recovery provisioning requires an existing etcd group")
+	// Protected provisioning validates the protected marker, intent and
+	// baseline under the same ownership in provisionProtectedMVCCRecovery.
+	if protectedConfig == "" {
+		if err := verifyUnprotectedMVCCEngineMarker(dir); err != nil {
+			return err
+		}
 	}
 	crypto, err := keys.load(ctx)
 	if err != nil {
@@ -137,10 +137,21 @@ func provisionOfflineMVCCRecovery(ctx context.Context, dir, provisionDir, id str
 		return errors.WithStack(err)
 	}
 	entry := raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}
-	if len(protectedConfig) != 0 && protectedConfig[0] != "" {
-		return provisionProtectedMVCCRecovery(ctx, dir, provisionDir, id, a, entry, crypto, owner, protectedConfig[0])
+	if protectedConfig != "" {
+		return provisionProtectedMVCCRecovery(ctx, dir, provisionDir, id, a, entry, crypto, owner, protectedConfig)
 	}
 	return errors.WithStack(etcd.ProvisionMVCCRecovery(ctx, dir, provisionDir, owner, a.Group, raftengine.DeriveNodeID(id), a.Lineage, entry, crypto))
+}
+
+func verifyUnprotectedMVCCEngineMarker(dir string) error {
+	marker, exists, err := noderuntime.ReadRaftEngineMarkerFence(filepath.Join(dir, noderuntime.RaftEngineMarkerFile))
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !exists || marker.Engine != noderuntime.RaftEngineEtcd {
+		return errors.New("MVCC recovery provisioning requires an existing etcd group")
+	}
+	return nil
 }
 
 func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id string, activation store.MVCCActivation,

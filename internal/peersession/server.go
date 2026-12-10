@@ -46,13 +46,14 @@ func (o *Owner) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 		if err != nil {
 			return nil, malformed()
 		}
-		if err := h.validate(ctx, request, false); err != nil {
+		grant, err := h.validateMessage(ctx, request, false)
+		if err != nil {
 			return nil, err
 		}
 		owned, cancel := boundContext(ctx, h.s.ctx)
 		defer cancel()
 		slot := &receiptSlot{}
-		receipt := &Receipt{handle: h, message: request, method: info.FullMethod}
+		receipt := &Receipt{handle: h, message: request, method: info.FullMethod, grant: grant}
 		slot.set(receipt)
 		owned = context.WithValue(owned, receiptKey{}, slot)
 		owned = context.WithValue(owned, capturedReceiptKey{}, receipt)
@@ -92,7 +93,7 @@ func boundContext(parent, lifetime context.Context) (context.Context, context.Ca
 
 func (o *Owner) StreamServerInterceptor() grpc.StreamServerInterceptor {
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if o.permitsPublic(stream.Context(), info.FullMethod) {
+		if info.FullMethod == grantMethod || o.permitsPublic(stream.Context(), info.FullMethod) {
 			return handler(srv, stream)
 		}
 		method, ok := o.methods[info.FullMethod]
@@ -135,13 +136,14 @@ func (s *serverStream) RecvMsg(m any) error {
 	if err != nil {
 		return malformed()
 	}
-	if err := s.handle.validate(s.ctx, msg, false); err != nil {
+	grant, err := s.handle.validateMessage(s.ctx, msg, false)
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.request = msg
 	s.mu.Unlock()
-	s.receipts.set(&Receipt{handle: s.handle, message: msg, method: s.methodName})
+	s.receipts.set(&Receipt{handle: s.handle, message: msg, method: s.methodName, grant: grant})
 	return nil
 }
 func (s *serverStream) SendMsg(m any) error {

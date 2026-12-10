@@ -11,17 +11,25 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
+type pebbleScanOptions struct {
+	start, end        []byte
+	limit, workLimit  int
+	readTS            uint64
+	reverse, keysOnly bool
+}
+
 type pebbleScanPage struct {
-	rows     []*KVPair
-	lookup   *pebble.Iterator
-	seek     []byte
-	upper    []byte
-	previous []byte
-	repeated int
-	limit    int
-	ts       uint64
-	reverse  bool
-	keysOnly bool
+	rows           []*KVPair
+	lookup         *pebble.Iterator
+	seek           []byte
+	upper          []byte
+	previous       []byte
+	repeated       int
+	limit          int
+	ts             uint64
+	reverse        bool
+	keysOnly       bool
+	candidatesOnly bool
 }
 
 func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
@@ -61,27 +69,63 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 }
 
 func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebble.Reader, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
-	if s.keys == pebbleMemComparableKeys {
-		rows, _, err := s.scanMemComparable(ctx, reader, mvccV2Scan{start: start, end: end, limit: limit, readTS: ts, reverse: reverse, keysOnly: keysOnly})
-		return rows, err
+	rows, _, err := s.scanPageInReader(ctx, reader, pebbleScanOptions{
+		start: start, end: end, limit: limit, readTS: ts, reverse: reverse, keysOnly: keysOnly,
+	})
+	return rows, err
+}
+
+func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	if scan.limit <= 0 || scan.workLimit <= 0 {
+		return []*KVPair{}, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	if err := s.checkMVCCReclamationScan(ctx, scan.start, scan.end); err != nil {
+		return nil, false, err
+	}
+	if readTSCompacted(scan.readTS, s.effectiveMinRetainedTS()) {
+		return nil, false, ErrReadTSCompacted
+	}
+
+	return s.scanPageInReader(ctx, s.raftEntryReader(ctx), scan)
+}
+
+func (s *pebbleStore) scanPageInReader(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	if pastScanEnd(scan.start, scan.end) {
+		return []*KVPair{}, false, nil
+	}
+	if s.keys == pebbleMemComparableKeys {
+		return s.scanMemComparable(ctx, reader, scan)
+	}
+	return s.scanLegacyPage(ctx, reader, scan)
+}
+
+func (s *pebbleStore) scanLegacyPage(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	start, end := scan.start, scan.end
 	// An empty start includes the whole lower range. A nil bound also
 	// avoids Pebble's invariant checks indexing a zero-length seek key.
 	if len(start) == 0 {
 		start = nil
 	}
 	opts := &pebble.IterOptions{LowerBound: start, UpperBound: end}
-	if !reverse && ts != math.MaxUint64 {
+	if scan.workLimit == 0 && !scan.reverse && scan.readTS != math.MaxUint64 {
 		// Check each point's own timestamp. Seeking over a key's future
 		// versions could also skip a visible extension of that key.
 		opts.SkipPoint = func(raw []byte) bool {
 			_, version := decodeKeyView(raw)
-			return version > ts
+			return version > scan.readTS
 		}
 	}
 	iter, err := reader.NewIter(opts)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, false, errors.WithStack(err)
 	}
 	defer iter.Close()
 	// Batch.NewIter can capture a new DB sequence number on each call.
@@ -89,18 +133,95 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 	// and page-end prefix recovery in the same DB and batch view.
 	lookup, err := iter.CloneWithContext(ctx, pebble.CloneOptions{IterOptions: &pebble.IterOptions{}})
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, false, errors.WithStack(err)
 	}
 	defer lookup.Close()
 
 	page := pebbleScanPage{
-		rows: make([]*KVPair, 0, boundedScanResultCapacity(limit)), lookup: lookup,
-		limit: limit, ts: ts, reverse: reverse, keysOnly: keysOnly,
+		lookup: lookup, limit: scan.limit, ts: scan.readTS, reverse: scan.reverse, keysOnly: scan.keysOnly,
 	}
+	if scan.workLimit > 0 {
+		scan.start = start
+		return s.scanLegacyPhysicalPage(ctx, iter, &page, scan)
+	}
+	page.rows = make([]*KVPair, 0, boundedScanResultCapacity(scan.limit))
 	if err := s.fillScanPage(ctx, iter, &page, start, end); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return page.rows, nil
+	return page.rows, false, nil
+}
+
+const physicalScanCandidateBatchSize = 64
+
+func (s *pebbleStore) scanLegacyPhysicalPage(ctx context.Context, iter *pebble.Iterator, page *pebbleScanPage, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	page.candidatesOnly = true
+	rows := make([]*KVPair, 0, boundedScanResultCapacity(min(scan.limit, scan.workLimit)))
+	for budget := scan.workLimit; ; {
+		// Discover distinct keys even if all their versions are invisible.
+		// Use one lookahead at the budget boundary. When the visible limit
+		// is small, refill in batches rather than scanning the full budget.
+		page.limit = min(max(scan.limit-len(rows), physicalScanCandidateBatchSize), budget)
+		if page.limit == budget && budget < math.MaxInt {
+			page.limit++
+		}
+		page.rows = page.rows[:0]
+		page.previous = page.previous[:0]
+		page.repeated = 0
+		page.ts = math.MaxUint64
+		if err := s.fillScanPage(ctx, iter, page, scan.start, scan.end); err != nil {
+			return nil, false, err
+		}
+		var err error
+		rows, err = s.appendPhysicalScanRows(ctx, page, scan, budget, rows)
+		if err != nil {
+			return nil, false, err
+		}
+		count := len(page.rows)
+		if len(rows) == scan.limit || count < page.limit {
+			return rows, false, nil
+		}
+		if count > budget {
+			return rows, true, nil
+		}
+
+		budget -= count
+		last := page.rows[count-1].Key
+		if scan.reverse {
+			scan.end = last
+		} else {
+			scan.start = append(bytes.Clone(last), 0) // Exclude last but include its extensions.
+		}
+		iter.SetBounds(scan.start, scan.end)
+	}
+}
+
+// Resolve only admitted candidates in logical order, using the same view
+// that discovered them.
+func (s *pebbleStore) appendPhysicalScanRows(ctx context.Context, page *pebbleScanPage, scan pebbleScanOptions, budget int, rows []*KVPair) ([]*KVPair, error) {
+	page.ts = scan.readTS
+	for _, candidate := range page.rows[:min(budget, len(page.rows))] {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		current, err := page.visibleVersion(ctx, candidate.Key)
+		if err != nil {
+			return nil, err
+		}
+		if current == nil {
+			continue
+		}
+		row, err := s.processFoundValue(current, candidate.Key, scan.readTS)
+		if err != nil {
+			return nil, err
+		}
+		if row != nil {
+			rows = append(rows, row)
+			if len(rows) == scan.limit {
+				break
+			}
+		}
+	}
+	return rows, nil
 }
 
 func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
@@ -188,7 +309,7 @@ func (s *pebbleStore) addPhysicalScanRow(ctx context.Context, page *pebbleScanPa
 	}
 	page.repeated = 0
 	current := iter
-	if !page.canUseScanVersion(previousKey, key, version) {
+	if !page.candidatesOnly && !page.canUseScanVersion(previousKey, key, version) {
 		current = nil
 	}
 	page.previous = append(page.previous[:0], raw...)
@@ -339,7 +460,7 @@ func (s *pebbleStore) addScanPageRow(ctx context.Context, page *pebbleScanPage, 
 			return err
 		}
 	}
-	row, err := s.scanPageRow(current, key, page.ts, page.keysOnly)
+	row, err := s.scanPageRow(current, key, page)
 	if err != nil || row == nil {
 		return err
 	}
@@ -352,11 +473,14 @@ func (s *pebbleStore) addScanPageRow(ctx context.Context, page *pebbleScanPage, 
 	return nil
 }
 
-func (s *pebbleStore) scanPageRow(iter *pebble.Iterator, key []byte, ts uint64, keysOnly bool) (*KVPair, error) {
-	if !keysOnly {
-		return s.processFoundValue(iter, bytes.Clone(key), ts)
+func (s *pebbleStore) scanPageRow(iter *pebble.Iterator, key []byte, page *pebbleScanPage) (*KVPair, error) {
+	if page.candidatesOnly {
+		return &KVPair{Key: bytes.Clone(key)}, nil
 	}
-	visible, err := s.foundValueVisible(iter, ts)
+	if !page.keysOnly {
+		return s.processFoundValue(iter, bytes.Clone(key), page.ts)
+	}
+	visible, err := s.foundValueVisible(iter, page.ts)
 	if err != nil || !visible {
 		return nil, err
 	}

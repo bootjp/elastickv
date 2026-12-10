@@ -145,6 +145,14 @@ func probeProtectedTestStore(ctx context.Context, path string) (out BaselineStor
 
 func openProtectedMVCCFixture(t *testing.T, root string, cut bool) {
 	t.Helper()
+	withProtectedMVCCFixture(t, root, cut, nil, nil)
+}
+
+func withProtectedMVCCFixture(t *testing.T, root string, cut bool,
+	configure func(OpenConfig, raftengine.StateMachine, store.MVCCStore, protectedMVCCFixture) OpenConfig,
+	use func(*Engine, store.MVCCStore),
+) {
+	t.Helper()
 	ctx := t.Context()
 	dir, provision := filepath.Join(root, "raft"), filepath.Join(root, "external")
 	var fixture protectedMVCCFixture
@@ -175,10 +183,17 @@ func openProtectedMVCCFixture(t *testing.T, root string, cut bool) {
 	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, index uint64) ([32]byte, error) {
 		return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)
 	})
-	fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), verify, kv.WithRouteHistory(nil, native.Identity.Group))
+	options := []kv.FSMOption{verify, kv.WithRouteHistory(nil, native.Identity.Group)}
+	if configure != nil {
+		options = append(options, kv.WithRaftBootstrapIdentity(native.Identity.Cluster, native.Identity.Group))
+	}
+	fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), options...)
 	cfg := testMVCCStartupConfig(dir, fsm, nil)
 	cfg.NativeIdentity, cfg.NativeAdmission = &native, fixtureNativeAdmission{}
 	cfg.directoryOwnership, cfg.mvccWALJournal, cfg.GroupID = owner, recovery.journal, native.Identity.Group
+	if configure != nil {
+		cfg = configure(cfg, fsm, st, fixture)
+	}
 	engine, err := Open(ctx, cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, engine.Close()) }()
@@ -188,4 +203,7 @@ func openProtectedMVCCFixture(t *testing.T, root string, cut bool) {
 	value, err := st.GetAt(ctx, []byte("key"), 10)
 	require.NoError(t, err)
 	require.Equal(t, "before-protected-migration", string(value))
+	if use != nil {
+		use(engine, st)
+	}
 }

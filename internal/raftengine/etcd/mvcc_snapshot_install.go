@@ -48,6 +48,12 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	if err != nil {
 		return err
 	}
+	// The accepted snapshot can replace the applied policy even when the Raft
+	// term has not changed. Retire the pre-snapshot projection before exchanging
+	// the durable generations, and require re-publication after recovery sync.
+	if e.recoveredAdmission != nil {
+		e.invalidateAdmission()
+	}
 	err = e.installReadySnapshotLocked(rd.Snapshot, func() error {
 		return e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes)
 	})
@@ -91,6 +97,9 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 		e.releaseProtectedReceivedFSMSnapshotsUpToLocked(e.applied)
 	}
 	e.mvccPeerView.Store(nil)
+	// Refresh can invalidate the old leadership/configuration projection.
+	// Reconcile afterwards so that it cannot suspend the new generation.
+	e.refreshStatus()
 	if e.recoveredAdmission != nil {
 		if err := e.reconcileIdentityAdmission(); err != nil {
 			return err
@@ -98,7 +107,6 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 	}
 	e.awaitingMVCCLearner.Store(nil)
 	e.snapshotRestoring.Store(false)
-	e.refreshStatus()
 	return nil
 }
 

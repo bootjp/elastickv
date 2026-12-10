@@ -37,11 +37,7 @@ func loadMVCCRaftPeerAuthentication(trust *mvccActivationTrust, group, member ui
 	return authentication, errors.WithStack(err)
 }
 
-type mvccLearnerEnrollment struct {
-	Request           raftengine.LearnerSnapshotRequest
-	Activation        raftengine.AppliedEntryIdentity
-	SenderGenerations map[uint64][32]byte
-}
+type mvccLearnerEnrollment = raftengine.MVCCLearnerEnrollment
 
 func dispatchMVCCLearnerProvision(args []string, diagnostics io.Writer) (err error) {
 	flags := flag.NewFlagSet("provision-mvcc-learner", flag.ContinueOnError)

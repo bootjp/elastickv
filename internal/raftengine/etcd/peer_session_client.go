@@ -14,10 +14,12 @@ import (
 )
 
 type peerSessionTransport struct {
-	owner       *peersession.Owner
-	group       uint64
-	credentials credentials.TransportCredentials
-	nodes       map[uint64]peersession.Node
+	owner        *peersession.Owner
+	group        uint64
+	credentials  credentials.TransportCredentials
+	nodes        map[uint64]peersession.Node
+	grantLeader  func(peersession.Node) (peersession.Node, bool)
+	grantContext func(context.Context) context.Context
 }
 
 // ConfigurePeerSessions is startup-only. The caller owns the session owner and
@@ -39,6 +41,18 @@ func (t *GRPCTransport) ConfigurePeerSessions(owner *peersession.Owner, group ui
 		return err
 	}
 	t.peerSession = &peerSessionTransport{owner: owner, group: group, credentials: creds, nodes: maps.Clone(nodes)}
+	return nil
+}
+
+// ConfigureLearnerGrants connects the protected transport to its runtime
+// policy owner before any peer connection can be opened.
+func (t *GRPCTransport) ConfigureLearnerGrants(leader func(peersession.Node) (peersession.Node, bool), withToken func(context.Context) context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.peerSession == nil || t.closed || t.peerSessionConfigFrozen || leader == nil || withToken == nil {
+		return errors.WithStack(peersession.ErrDenied)
+	}
+	t.peerSession.grantLeader, t.peerSession.grantContext = leader, withToken
 	return nil
 }
 
@@ -185,8 +199,22 @@ func (s *peerSessionTransport) dial(parent context.Context, peer Peer) (*grpc.Cl
 		_ = conn.Close()
 		return nil, nil, errors.WithStack(err)
 	}
+	if err := s.authorizeLearnerDial(ctx, conn, handle, node); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
 	client := pb.NewEtcdRaftClient(&sessionClientConn{conn: conn, handle: handle})
 	return conn, &sessionRaftClient{EtcdRaftClient: client, handle: handle}, nil
+}
+
+func (s *peerSessionTransport) authorizeLearnerDial(ctx context.Context, conn *grpc.ClientConn, handle *peersession.Handle, node peersession.Node) error {
+	if s.grantLeader == nil {
+		return nil
+	}
+	if leader, ok := s.grantLeader(node); ok {
+		return errors.WithStack(handle.AuthorizeLearnerCatchup(s.grantContext(ctx), conn, leader))
+	}
+	return nil
 }
 
 func (t *GRPCTransport) cachedPeerClient(address string) (pb.EtcdRaftClient, bool) {

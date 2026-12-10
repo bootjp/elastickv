@@ -3,12 +3,15 @@ package kv
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 )
 
 const raftEncodeMVCCHistory byte = 0x60
@@ -27,9 +30,10 @@ type MVCCHistoryHoldCommand struct {
 }
 
 type mvccHistoryCommand struct {
-	Hold    *MVCCHistoryHoldCommand
-	Cleanup *store.MVCCCleanupPlan
-	Reclaim *MVCCHistoryReclamationCommand `json:",omitempty"`
+	Hold           *MVCCHistoryHoldCommand
+	Cleanup        *store.MVCCCleanupPlan
+	Reclaim        *MVCCHistoryReclamationCommand `json:",omitempty"`
+	CleanupRequest []byte                         `json:",omitempty"`
 }
 
 func MarshalMVCCHistoryHold(command MVCCHistoryHoldCommand) ([]byte, error) {
@@ -55,21 +59,29 @@ func (f *kvFSM) applyMVCCHistory(ctx context.Context, payload []byte) any {
 	if f.mvccActivationAuthorizer == nil {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
-	var command mvccHistoryCommand
-	if err := json.Unmarshal(payload, &command); err != nil {
-		return errors.Join(ErrInvalidRequest, err)
-	}
-	canonical, err := marshalMVCCHistory(command)
-	if err != nil || !bytes.Equal(payload, canonical[1:]) || !command.hasOneOperation() {
-		return errors.Join(ErrInvalidRequest, err)
+	command, err := decodeMVCCHistoryCommand(payload)
+	if err != nil {
+		return err
 	}
 	if command.Hold != nil {
 		return f.applyMVCCHistoryHold(ctx, *command.Hold)
 	}
 	if command.Cleanup != nil {
-		return f.applyMVCCCleanupPlan(ctx, *command.Cleanup)
+		return f.applyMVCCCleanupPlan(ctx, *command.Cleanup, command.CleanupRequest)
 	}
 	return f.applyMVCCHistoryReclamation(ctx, *command.Reclaim)
+}
+
+func decodeMVCCHistoryCommand(payload []byte) (mvccHistoryCommand, error) {
+	var command mvccHistoryCommand
+	if err := json.Unmarshal(payload, &command); err != nil {
+		return command, errors.Join(ErrInvalidRequest, err)
+	}
+	canonical, err := marshalMVCCHistory(command)
+	if err != nil || !bytes.Equal(payload, canonical[1:]) || !command.hasOneOperation() || (len(command.CleanupRequest) != 0 && command.Cleanup == nil) {
+		return command, errors.Join(ErrInvalidRequest, err)
+	}
+	return command, nil
 }
 
 func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHoldCommand) any {
@@ -84,14 +96,14 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 	if err := f.validateMVCCHistoryHoldPhase(command); err != nil {
 		return err
 	}
-	if command.Phase == store.MVCCHistoryPrepare {
-		hold.PrepareIndex = f.pendingApplyIdx
+	if result := f.prepareMVCCHistoryHold(ctx, &command); result != nil {
+		return result
 	}
 	retainer, ok := f.store.(store.MVCCHistoryRetainer)
 	if !ok {
 		return haltErr(errors.WithStack(store.ErrNotSupported))
 	}
-	watermarks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, hold, command.Phase)
+	watermarks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, command.Hold, command.Phase)
 	if errors.Is(err, store.ErrStaleMVCCHistoryHold) {
 		return errors.WithStack(err)
 	}
@@ -99,6 +111,27 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 		return haltErr(errors.Wrap(err, "apply MVCC history hold"))
 	}
 	return watermarks
+}
+
+func (f *kvFSM) prepareMVCCHistoryHold(ctx context.Context, command *MVCCHistoryHoldCommand) any {
+	switch command.Phase {
+	case store.MVCCHistoryPrepare:
+		if rejection := f.rejectRetiredMVCCHistoryJob(ctx, command.Hold.Source.JobID); rejection != nil {
+			return rejection
+		}
+		command.Hold.PrepareIndex = f.pendingApplyIdx
+	case store.MVCCHistoryConfirm:
+		limit, err := f.mvccHistoryRetentionLimit(ctx, command.OldestRequiredTS)
+		if err != nil {
+			return haltErr(errors.Wrap(err, "read MVCC history retention pins"))
+		}
+		if command.Hold.Floor > limit {
+			return errors.WithStack(store.ErrStaleMVCCHistoryHold)
+		}
+	case store.MVCCHistoryRelease:
+		// The store checks the exact preparation being released.
+	}
+	return nil
 }
 
 func (f *kvFSM) validateMVCCHistoryHoldPhase(command MVCCHistoryHoldCommand) error {
@@ -147,7 +180,7 @@ func validMVCCHistoryAcknowledgments(conf raftengine.NativeConfiguration, comman
 	return true
 }
 
-func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanupPlan) any {
+func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanupPlan, request []byte) any {
 	if !f.matchesMVCCHistoryConfiguration(plan.Hold) {
 		return errors.WithStack(ErrMigrationConfigurationChanged)
 	}
@@ -155,12 +188,18 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 	if !ok {
 		return haltErr(errors.WithStack(store.ErrNotSupported))
 	}
-	guard, err := f.onlineMaintenanceGuard(ctx, nil)
+	opts, req, err := mvccCleanupApplyOptions(plan, request, f.pendingApplyIdx)
+	if err != nil {
+		return err
+	}
+	if rejection := f.verifyMVCCHistoryCleanupConfiguration(ctx, req); rejection != nil {
+		return rejection
+	}
+	guard, err := f.onlineMaintenanceGuard(ctx, req)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
-	opts := store.CleanupVersionsOptions{JobID: plan.Hold.Source.JobID, AppliedIndex: f.pendingApplyIdx,
-		MaxVersions: defaultMigrationPromoteMaxVersions, MaxBytes: defaultMigrationPromoteMaxBytes, OnlineGuard: guard}
+	opts.OnlineGuard = guard
 	result, err := cleaner.ApplyMVCCCleanupPlan(ctx, opts, plan)
 	if errors.Is(err, store.ErrStaleMVCCCleanupPlan) || isMigrationCleanupOrdinaryApplyError(err) {
 		return errors.WithStack(err)
@@ -169,4 +208,129 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
 	return result
+}
+
+func (f *kvFSM) verifyMVCCHistoryCleanupConfiguration(ctx context.Context, req *pb.CleanupMigrationRequest) any {
+	if req == nil {
+		return nil
+	}
+	err := f.verifyMigrationCleanupConfiguration(ctx, req)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrMigrationConfigurationChanged) {
+		return err
+	}
+	return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+}
+
+// PlanMigrationCleanup binds the exact version list to the request's filters
+// and carries the ownership proof for the ordered FSM guard.
+func PlanMigrationCleanup(ctx context.Context, st store.MVCCStore, req *pb.CleanupMigrationRequest, hold store.MVCCHistoryHold) ([]byte, error) {
+	planner, ok := st.(store.MVCCCleanupPlanner)
+	if !ok {
+		return nil, errors.WithStack(store.ErrNotSupported)
+	}
+	if err := validateMVCCHistoryCleanupRequest(req, hold); err != nil {
+		return nil, err
+	}
+	scope, err := MigrationCleanupHistoryScope(req)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := planner.PlanMVCCCleanup(ctx, mvccCleanupOptions(req, 0), hold, scope[:])
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(req)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return marshalMVCCHistory(mvccHistoryCommand{Cleanup: &plan, CleanupRequest: raw})
+}
+
+func mvccCleanupOptions(req *pb.CleanupMigrationRequest, index uint64) store.CleanupVersionsOptions {
+	opts := migrationCleanupOptionsFromProto(req, index)
+	opts.MaxVersions = min(opts.MaxVersions, maxMigrationPromoteMaxVersions)
+	opts.MaxBytes = min(opts.MaxBytes, maxMigrationPromoteMaxBytes)
+	opts.MaxScannedBytes = min(opts.MaxScannedBytes, maxMigrationPromoteMaxScannedBytes)
+	return opts
+}
+
+func validateMVCCHistoryCleanupRequest(req *pb.CleanupMigrationRequest, hold store.MVCCHistoryHold) error {
+	if req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS || req.GetKeyFamily() == 0 ||
+		req.GetJobId() != hold.Source.JobID || len(req.GetMvccHistoryHold()) != 0 ||
+		(req.GetRequireConfigurationIndex() && req.GetExpectedConfigurationIndex() != hold.ConfigurationIndex) {
+		return errors.WithStack(store.ErrStaleMVCCCleanupPlan)
+	}
+	return nil
+}
+
+// MigrationCleanupHistoryScope identifies a cleanup selection across pages and configurations.
+func MigrationCleanupHistoryScope(req *pb.CleanupMigrationRequest) ([32]byte, error) {
+	selection := proto.CloneOf(req)
+	selection.Cursor = nil
+	selection.MaxVersions, selection.MaxBytes, selection.MaxScannedBytes = 0, 0, 0
+	selection.Ownership = nil
+	selection.RequireConfigurationIndex, selection.ExpectedConfigurationIndex = false, 0
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(selection)
+	return sha256.Sum256(raw), errors.WithStack(err)
+}
+
+func mvccCleanupApplyOptions(plan store.MVCCCleanupPlan, request []byte, index uint64) (store.CleanupVersionsOptions, *pb.CleanupMigrationRequest, error) {
+	if len(request) == 0 && len(plan.Scope) == 0 {
+		// Previously encoded exact plans retain their original apply limits.
+		return store.CleanupVersionsOptions{JobID: plan.Hold.Source.JobID, AppliedIndex: index,
+			MaxVersions: defaultMigrationPromoteMaxVersions, MaxBytes: defaultMigrationPromoteMaxBytes}, nil, nil
+	}
+	req := &pb.CleanupMigrationRequest{}
+	if err := proto.Unmarshal(request, req); err != nil {
+		return store.CleanupVersionsOptions{}, nil, errors.Join(store.ErrStaleMVCCCleanupPlan, err)
+	}
+	if err := validateMVCCHistoryCleanupRequest(req, plan.Hold); err != nil {
+		return store.CleanupVersionsOptions{}, nil, err
+	}
+	scope, err := MigrationCleanupHistoryScope(req)
+	if err != nil || !bytes.Equal(scope[:], plan.Scope) {
+		return store.CleanupVersionsOptions{}, nil, errors.Join(store.ErrStaleMVCCCleanupPlan, err)
+	}
+	return mvccCleanupOptions(req, index), req, nil
+}
+
+func (f *kvFSM) mvccHistoryRetentionLimit(ctx context.Context, limit uint64) (uint64, error) {
+	limit, err := migrationRetentionMinTS(ctx, f.store, limit)
+	if err != nil || f.replicatedPins == nil {
+		return limit, errors.WithStack(err)
+	}
+	if oldest := f.replicatedPins.snapshot().Pins.oldest(); oldest != 0 {
+		limit = min(limit, oldest)
+	}
+	return limit, nil
+}
+
+func (f *kvFSM) rejectRetiredMVCCHistoryJob(ctx context.Context, job uint64) any {
+	reader, ok := f.store.(store.MigrationRetirementReader)
+	if !ok {
+		return nil
+	}
+	retired, err := reader.MigrationRetired(ctx, job)
+	if err != nil {
+		return haltErr(errors.Wrap(err, "read MVCC history job retirement"))
+	}
+	if retired {
+		return errors.WithStack(store.ErrMigrationRetired)
+	}
+	return nil
+}
+
+func (f *kvFSM) checkMigrationHistoryBeforeRetirement(ctx context.Context, job uint64) error {
+	reader, ok := f.store.(store.MVCCHistoryRetainer)
+	if !ok {
+		return nil
+	}
+	hold, _, present, err := reader.ReadMVCCHistoryHold(ctx)
+	if err == nil && present && hold.Source.JobID == job {
+		return errors.WithStack(store.ErrMVCCHistoryHeld)
+	}
+	return errors.WithStack(err)
 }

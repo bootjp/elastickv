@@ -72,10 +72,11 @@ const file_session_proto_rawDesc = "" +
 	"\n" +
 	"\rsession.proto\x12\x18elastickv.peersession.v1\"\x1b\n" +
 	"\x05Frame\x12\x12\n" +
-	"\x04body\x18\x01 \x01(\fR\x04body2\xa4\x01\n" +
+	"\x04body\x18\x01 \x01(\fR\x04body2\x85\x02\n" +
 	"\vPeerSession\x12I\n" +
 	"\x05Begin\x12\x1f.elastickv.peersession.v1.Frame\x1a\x1f.elastickv.peersession.v1.Frame\x12J\n" +
-	"\x06Finish\x12\x1f.elastickv.peersession.v1.Frame\x1a\x1f.elastickv.peersession.v1.FrameB7Z5github.com/bootjp/elastickv/internal/peersession/wireb\x06proto3"
+	"\x06Finish\x12\x1f.elastickv.peersession.v1.Frame\x1a\x1f.elastickv.peersession.v1.Frame\x12_\n" +
+	"\x17AuthorizeLearnerCatchup\x12\x1f.elastickv.peersession.v1.Frame\x1a\x1f.elastickv.peersession.v1.Frame(\x010\x01B7Z5github.com/bootjp/elastickv/internal/peersession/wireb\x06proto3"
 
 var (
 	file_session_proto_rawDescOnce sync.Once
@@ -96,10 +97,12 @@ var file_session_proto_goTypes = []any{
 var file_session_proto_depIdxs = []int32{
 	0, // 0: elastickv.peersession.v1.PeerSession.Begin:input_type -> elastickv.peersession.v1.Frame
 	0, // 1: elastickv.peersession.v1.PeerSession.Finish:input_type -> elastickv.peersession.v1.Frame
-	0, // 2: elastickv.peersession.v1.PeerSession.Begin:output_type -> elastickv.peersession.v1.Frame
-	0, // 3: elastickv.peersession.v1.PeerSession.Finish:output_type -> elastickv.peersession.v1.Frame
-	2, // [2:4] is the sub-list for method output_type
-	0, // [0:2] is the sub-list for method input_type
+	0, // 2: elastickv.peersession.v1.PeerSession.AuthorizeLearnerCatchup:input_type -> elastickv.peersession.v1.Frame
+	0, // 3: elastickv.peersession.v1.PeerSession.Begin:output_type -> elastickv.peersession.v1.Frame
+	0, // 4: elastickv.peersession.v1.PeerSession.Finish:output_type -> elastickv.peersession.v1.Frame
+	0, // 5: elastickv.peersession.v1.PeerSession.AuthorizeLearnerCatchup:output_type -> elastickv.peersession.v1.Frame
+	3, // [3:6] is the sub-list for method output_type
+	0, // [0:3] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name

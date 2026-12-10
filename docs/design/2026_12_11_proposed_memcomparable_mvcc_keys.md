@@ -1,6 +1,8 @@
 # Pebble の MVCC キーを MemComparable 形式に移行する設計
 
-2026-12-08。設計提案と、実験用 Pebble DB での比較・起動時移行の試作。
+Status: Proposed
+Author: bootjp
+Date: 2026-12-11
 
 ## 対象
 
@@ -275,7 +277,10 @@ Kubernetes では、必要な空き容量・バックアップと復旧試験を
 
 保護付きグループの learner は、必須マーカーと既存グループの署名済みベースラインを検証し、マニフェストの digest、保護ポリシーの下限、learner の証明書ピンを待機 WAL の認証済み記録に含める。初回 snapshot の候補では、参加要求と `A` に加え、適用済み保護ポリシー、マニフェスト、Raft 構成、learner の証明書ピンを照合する。既存レプリカの v1 からの変換はローカルの署名済み証跡を保持し、新規 learner のインストール証跡は初回 snapshot の世代記録に保存する。完了通知には learner から voter への専用の相互 TLS セッションを使い、受信した署名付き payload を Raft 提案の許可に束縛する。
 
-保護付きグループの本番通信では、現在の [保護付き Raft 実装](2026_10_30_proposed_raft_catalog_bootstrap.md) に構成変更の認可と初回 snapshot の catch-up grant の発行・適用が必要である。復旧試験は、この二つを試験入力として与えた場合の FSM・WAL の交換と再起動を対象とする。
+保護付きグループでは、mTLS と専用 startup token で認証した controller が、事前に証明書とアドレスを登録した候補を `RaftAdmin.AddLearner` で追加する。Raft は予約を確定し、構成変更と同じ FSM バッチに追加証跡と初回同期要求を保存する。確定応答の `mvcc_enrollment` は `provision-mvcc-learner --enrollment-file` に渡す JSON である。現在の追加経路は暗号化を構成していない保護付きグループを対象とする。保護付きグループの昇格・脱退の操作には別の認可が必要である。
+
+leader は ReadIndex で追加証跡と現行の保護ポリシーを再確認し、現行 term、ピアの参加世代、TLS セッションと両端の boot nonce、要求と応答の nonce に束縛した catch-up grant に署名する。双方が同じ grant を確認した接続で初回 snapshot と追従メッセージを受理する。待機中のローカル Raft では grant に束縛した受信だけを認め、通常の読み書き用 admission は閉じる。受信側は snapshot の候補で参加情報を再検証する。交換前に旧参加世代のセッションを失効させる。FSM・WAL と親ディレクトリの同期後に再構築した RawNode の状態を反映し、その状態で新しい参加世代を公開してから、保存済みの完了通知を送る。 [保護付き Raft の認可設計](2026_10_30_proposed_raft_catalog_bootstrap.md)
+
 
 ### Lean による安全性の検証
 

@@ -90,6 +90,12 @@ func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner s
 		}
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: inspect legacy metadata clear"))
 	}
+	if err := f.checkMigrationHistoryBeforeRetirement(ctx, jobID); err != nil {
+		if errors.Is(err, store.ErrMVCCHistoryHeld) {
+			return err
+		}
+		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+	}
 	if err := cleaner.ClearMigrationState(ctx, jobID, f.pendingApplyIdx); err != nil {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: clear migration state"))
 	}

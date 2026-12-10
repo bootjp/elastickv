@@ -12,12 +12,8 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
-	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
-	"go.uber.org/zap"
 )
-
-const mvccLearnerInitialWAL = ".mvcc-learner-wal"
 
 var errMVCCLearnerWaiting = errors.New("Raft learner is waiting for its first authenticated snapshot")
 
@@ -86,6 +82,11 @@ func provisionMVCCLearner(ctx context.Context, dir, provisionDir string, owner *
 	if err := requireUnusedMVCCLearnerDirectory(dir, provisionDir, request.Group); err != nil {
 		return err
 	}
+	var err error
+	receipt.WaitingSenders, err = waitingLearnerSenderDigest(senderGenerations)
+	if err != nil {
+		return err
+	}
 	observed, err := stageInitialLearnerWAL(ctx, dir, receipt)
 	if err != nil {
 		return err
@@ -107,28 +108,6 @@ func validateInitialLearnerEnrollment(receipt mvccWALRecoveryReceipt, senderGene
 	return nil
 }
 
-func stageInitialLearnerWAL(ctx context.Context, dir string, receipt mvccWALRecoveryReceipt) (mvccWALRecoveryBoundary, error) {
-	stage := filepath.Join(dir, mvccLearnerInitialWAL)
-	if !wal.Exist(stage) {
-		if err := createInitialLearnerWAL(dir, stage, receipt.learnerWALIdentity()); err != nil {
-			return mvccWALRecoveryBoundary{}, err
-		}
-	}
-	return readMVCCLearnerInitialWAL(ctx, dir, stage, receipt)
-}
-
-func createInitialLearnerWAL(dir, stage string, identity *WALIdentity) error {
-	metadata, err := encodeWALIdentity(identity)
-	if err != nil {
-		return err
-	}
-	writer, err := wal.Create(zap.NewNop(), stage, metadata)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	return errors.Join(writer.Sync(), writer.Close(), syncDir(stage), syncDir(dir))
-}
-
 func writeInitialLearnerProvision(provisionDir string, receipt mvccWALRecoveryReceipt, observed mvccWALRecoveryBoundary, senderGenerations map[uint64][32]byte) error {
 	request := receipt.Enrollment
 	provision, err := newInitialMVCCProvision(request.Group, request.Peer, request.Lineage, receipt.Activation, observed, request)
@@ -137,10 +116,7 @@ func writeInitialLearnerProvision(provisionDir string, receipt mvccWALRecoveryRe
 	}
 	provision.SenderGenerations = senderGenerations
 	provision.Receipt.Protected, provision.Receipt.LearnerFloor, provision.Receipt.LearnerMember = receipt.Protected, receipt.LearnerFloor, receipt.LearnerMember
-	provision.Receipt.WaitingSenders, err = waitingLearnerSenderDigest(senderGenerations)
-	if err != nil {
-		return err
-	}
+	provision.Receipt.WaitingSenders = receipt.WaitingSenders
 	provision.Receipt.Tag, err = provision.Receipt.tag(provision.Key)
 	if err != nil {
 		return err
@@ -168,51 +144,6 @@ func requireUnusedMVCCLearnerDirectory(dir, provisionDir string, group uint64) e
 		}
 	}
 	return nil
-}
-
-func readMVCCLearnerInitialWAL(ctx context.Context, dir, path string, receipt mvccWALRecoveryReceipt) (mvccWALRecoveryBoundary, error) {
-	image, err := readActiveMVCCWAL(path, "")
-	if err != nil {
-		return mvccWALRecoveryBoundary{}, err
-	}
-	if err := verifyWALIdentity(image.metadata, receipt.learnerWALIdentity()); err != nil {
-		return mvccWALRecoveryBoundary{}, err
-	}
-	boundary, _, err := readMVCCWALAt(ctx, dir, path)
-	if err == nil && (boundary.Last != 0 || boundary.Commit != 0 || boundary.Term != 0 || boundary.Vote != 0) {
-		err = errors.New("waiting learner genesis WAL must be empty")
-	}
-	return boundary, err
-}
-
-func (j *mvccWALJournal) publishInitialLearnerWAL(ctx context.Context) error {
-	if j.introduction.provision.Introduced != [32]byte{} {
-		return nil
-	}
-	live := filepath.Join(j.dir, walDirName)
-	stage := filepath.Join(j.dir, mvccLearnerInitialWAL)
-	path := stage
-	if _, err := os.Lstat(live); err == nil {
-		if _, err := os.Lstat(stage); !os.IsNotExist(err) {
-			return errors.Join(errors.New("both staged and live learner genesis WAL paths exist"), err)
-		}
-		path = live
-	} else if !os.IsNotExist(err) {
-		return errors.WithStack(err)
-	}
-	observed, err := readMVCCLearnerInitialWAL(ctx, j.dir, path, j.certificate.receipt)
-	if err != nil {
-		return err
-	}
-	if observed != j.certificate.receipt.Boundary {
-		return errors.New("staged learner WAL differs from its independently provisioned genesis")
-	}
-	if path == stage {
-		if err := os.Rename(stage, live); err != nil {
-			return errors.WithStack(err)
-		}
-	}
-	return syncDir(j.dir)
 }
 
 func (r *MVCCRecovery) HasLearnerEnrollment() bool {

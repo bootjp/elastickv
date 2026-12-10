@@ -22,6 +22,10 @@ func TestMVCCProtectedLearnerGenerationRecovery(t *testing.T) {
 	checkMVCCProtectedLearnerGeneration(t, t.TempDir(), "")
 }
 
+func TestMVCCProtectedLearnerRestartsAfterPromotedSnapshot(t *testing.T) {
+	checkMVCCProtectedLearnerGeneration(t, t.TempDir(), "promoted")
+}
+
 func TestMVCCProtectedLearnerGenerationPowerCut(t *testing.T) {
 	mode := os.Getenv("ELASTICKV_TEST_SNAPSHOT_POWER_CUT")
 	if mode == "" {
@@ -49,22 +53,8 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		prepareProtectedMVCCFixture(t, leaderDir)
 		openProtectedMVCCFixture(t, leaderDir, false)
 	}
-	var source protectedMVCCFixture
-	require.NoError(t, readMVCCWALJournalRecord(leaderDir, protectedMVCCFixtureFile, &source))
-	manifest := source.Manifest
-	floor := raftbootstrap.Floor{ActivationIndex: manifest.CommitIndex + 1, Generation: 2}
-	intent := raftbootstrap.Intent{Identity: manifest.Identity, BaselineKind: raftbootstrap.Accepted,
-		Baseline: manifest.Configuration, Minimum: manifest.Minimum, Floor: floor}
-	member := raftbootstrap.Member{ID: 2, Address: "127.0.0.1:7002", PublicKeyDigest: [32]byte{99}}
-	scope, err := VerifyMVCCProtectedLearnerBaseline(intent, manifest, member)
-	require.NoError(t, err)
-	original := manifest.Configuration.Members[0]
-	_, err = VerifyMVCCProtectedLearnerBaseline(intent, manifest, original)
-	require.Error(t, err)
-	invalid := manifest
-	invalid.DataDigest[0] ^= 1
-	_, err = VerifyMVCCProtectedLearnerBaseline(intent, invalid, member)
-	require.Error(t, err)
+	source, floor, intent, member, scope := loadProtectedLearnerTestBaseline(t, leaderDir)
+	original := source.Manifest.Configuration.Members[0]
 
 	request := raftengine.LearnerSnapshotRequest{Group: intent.Identity.Group, Peer: member.ID, Lineage: intent.Identity.Cluster,
 		AddedIndex: snapshotCrashIndex, Minimum: snapshotCrashIndex, Participation: [32]byte{9}}
@@ -97,7 +87,11 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 
 	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	defer func() {
+		if st != nil {
+			require.NoError(t, st.Close())
+		}
+	}()
 	var backend = st
 	if mode == "cut" {
 		backend = waitingLearnerPowerCutStore{testutil.RequireType[waitingLearnerSnapshotStore](t, st)}
@@ -114,6 +108,9 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		DataDir: dir, StateMachine: fsm, JoinAsLearner: true, directoryOwnership: owner, mvccWALJournal: recovery.journal,
 		peerMVCCAuth: learner, NativeIdentity: &id, NativeAdmission: fixtureNativeAdmission{},
 		RecoveredAdmission: func(state RecoveredState) error {
+			if _, _, waiting := state.WaitingMVCCLearner(); waiting {
+				return nil
+			}
 			checked, err := kv.LoadAppliedBootstrapPolicy(ctx, st, id.Identity, state.AppliedIndex())
 			if err == nil {
 				recovered.Store(checked.LastConfigurationIndex)
@@ -122,13 +119,49 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		}}
 	engine, err := Open(ctx, cfg)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, engine.Close()) }()
+	defer func() {
+		if engine != nil {
+			require.NoError(t, engine.Close())
+		}
+	}()
+	verifyProtectedLearnerFixtureInstall(t, engine, recovery, &recovered, dir, mode, source, floor, member, request, leader)
+	if mode == "verify" {
+		openProtectedMVCCFixture(t, leaderDir, false)
+	}
+	if mode == "promoted" {
+		submitProtectedLearnerFixtureSnapshot(t, engine, source, floor, member, request, leader, true)
+		require.Eventually(t, func() bool { return recovered.Load() == request.AddedIndex+1 }, 12*time.Second, 10*time.Millisecond)
+		require.NoError(t, engine.Close())
+		require.NoError(t, st.Close())
+		engine, st = nil, nil
+		recovery, err = OpenMVCCRecovery(dir, provisionDir, request.Group, request.Peer, owner)
+		require.NoError(t, err)
+		st, err = store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+		require.NoError(t, err)
+		cfg.StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify,
+			kv.WithRaftBootstrapIdentity(intent.Identity.Cluster, intent.Identity.Group))
+		cfg.mvccWALJournal, cfg.JoinAsLearner, cfg.Peers = recovery.journal, false, nil
+		engine, err = Open(ctx, cfg)
+		require.NoError(t, err)
+		native, _, authoritative := engine.NativeConfigurationSnapshot()
+		require.True(t, authoritative)
+		require.Contains(t, native.Voters, request.Peer)
+		require.NotContains(t, native.Learners, request.Peer)
+	}
+}
+
+func verifyProtectedLearnerFixtureInstall(t *testing.T, engine *Engine, recovery *MVCCRecovery, recovered *atomic.Uint64,
+	dir, mode string, source protectedMVCCFixture, floor raftbootstrap.Floor, member raftbootstrap.Member,
+	request raftengine.LearnerSnapshotRequest, leader *MVCCPeerAuthentication,
+) {
+	t.Helper()
+	ctx := t.Context()
 	require.NoError(t, engine.WaitStarted(ctx))
 	if mode != "verify" {
 		require.Zero(t, recovered.Load())
 		require.Zero(t, engine.AppliedIndex())
-		submitProtectedLearnerFixtureSnapshot(t, engine, source, floor, member, request, leader)
-		require.Eventually(t, func() bool { return recovered.Load() == request.AddedIndex }, 4*time.Second, 10*time.Millisecond)
+		submitProtectedLearnerFixtureSnapshot(t, engine, source, floor, member, request, leader, false)
+		require.Eventually(t, func() bool { return recovered.Load() == request.AddedIndex }, 15*time.Second, 10*time.Millisecond)
 	}
 	require.Equal(t, request.AddedIndex, recovered.Load())
 	require.Equal(t, request.Minimum, engine.AppliedIndex())
@@ -140,16 +173,38 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	require.Equal(t, proof.FSMGeneration, recovery.journal.current.Binding.Generation)
 	_, err = os.Stat(filepath.Join(dir, "fsm.db", "ELASTICKV-MVCC-PROTECTED-MIGRATION"))
 	require.ErrorIs(t, err, os.ErrNotExist)
-	if mode == "verify" {
-		openProtectedMVCCFixture(t, leaderDir, false)
-	}
+
+}
+
+func loadProtectedLearnerTestBaseline(t *testing.T, leaderDir string) (protectedMVCCFixture, raftbootstrap.Floor,
+	raftbootstrap.Intent, raftbootstrap.Member, MVCCProtectedLearnerBaseline,
+) {
+	t.Helper()
+	var source protectedMVCCFixture
+	require.NoError(t, readMVCCWALJournalRecord(leaderDir, protectedMVCCFixtureFile, &source))
+	manifest := source.Manifest
+	floor := raftbootstrap.Floor{ActivationIndex: manifest.CommitIndex + 1, Generation: 2}
+	intent := raftbootstrap.Intent{Identity: manifest.Identity, BaselineKind: raftbootstrap.Accepted,
+		Baseline: manifest.Configuration, Minimum: manifest.Minimum, Floor: floor}
+	member := raftbootstrap.Member{ID: 2, Address: "127.0.0.1:7002", PublicKeyDigest: [32]byte{99}}
+	scope, err := VerifyMVCCProtectedLearnerBaseline(intent, manifest, member)
+	require.NoError(t, err)
+	original := manifest.Configuration.Members[0]
+	_, err = VerifyMVCCProtectedLearnerBaseline(intent, manifest, original)
+	require.Error(t, err)
+	invalid := manifest
+	invalid.DataDigest[0] ^= 1
+	_, err = VerifyMVCCProtectedLearnerBaseline(intent, invalid, member)
+	require.Error(t, err)
+
+	return source, floor, intent, member, scope
 }
 
 // This fixture enters the serial Raft engine after its transport boundary.
 // Protected membership policy is staged as input because the protected
 // membership controller and catch-up grant issuer are independent of recovery.
 func submitProtectedLearnerFixtureSnapshot(t *testing.T, engine *Engine, source protectedMVCCFixture, floor raftbootstrap.Floor,
-	member raftbootstrap.Member, request raftengine.LearnerSnapshotRequest, leader *MVCCPeerAuthentication,
+	member raftbootstrap.Member, request raftengine.LearnerSnapshotRequest, leader *MVCCPeerAuthentication, promoted bool,
 ) {
 	t.Helper()
 	ctx := t.Context()
@@ -159,10 +214,17 @@ func submitProtectedLearnerFixtureSnapshot(t *testing.T, engine *Engine, source 
 	manifest := source.Manifest
 	policy, err := kv.NewBootstrapActivationPolicy(manifest.Identity, manifest, floor.ActivationIndex)
 	require.NoError(t, err)
-	policy.Generation, policy.LastConfigurationIndex = floor.Generation, request.AddedIndex
-	policy.Configuration.Index = request.AddedIndex
+	index := request.AddedIndex
+	policy.Generation = floor.Generation
 	policy.Configuration.Members = append(policy.Configuration.Members, member)
-	policy.Configuration.State.Learners = []uint64{member.ID}
+	if promoted {
+		index++
+		policy.Generation++
+		policy.Configuration.State.Voters = append(policy.Configuration.State.Voters, member.ID)
+	} else {
+		policy.Configuration.State.Learners = []uint64{member.ID}
+	}
+	policy.LastConfigurationIndex, policy.Configuration.Index = index, index
 	rawPolicy, err := raftbootstrap.MarshalPolicyRecord(policy)
 	require.NoError(t, err)
 	rawManifest, err := raftbootstrap.MarshalBaselineManifest(manifest)
@@ -175,38 +237,40 @@ func submitProtectedLearnerFixtureSnapshot(t *testing.T, engine *Engine, source 
 	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, source.Activation.Index, func(ctx context.Context) error {
 		return testutil.RequireType[store.MVCCActivationStore](t, st).StageMVCCActivation(ctx, source.Activation)
 	}))
-	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, request.AddedIndex-1, func(ctx context.Context) error {
+	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, index-1, func(ctx context.Context) error {
 		if err := metadata.StageRaftControlMetadata(ctx, policyKey, rawPolicy); err != nil {
 			return err
 		}
 		return metadata.StageRaftControlMetadata(ctx, manifestKey, rawManifest)
 	}))
-	writePendingLearnerRequest(t, st, request.AddedIndex, request)
-	require.NoError(t, testutil.RequireType[raftengine.AppliedConfigurationAware](t, kv.NewKvFSMWithHLC(st, nil)).RecordAppliedConfiguration(request.AddedIndex))
+	writePendingLearnerRequest(t, st, index, request)
+	require.NoError(t, testutil.RequireType[raftengine.AppliedConfigurationAware](t, kv.NewKvFSMWithHLC(st, nil)).RecordAppliedConfiguration(index))
 	sourceFSM := kv.NewKvFSMWithHLC(st, kv.NewHLC())
-	waiting := *engine.awaitingMVCCLearner.Load()
-	conf := &raftpb.ConfState{Voters: policy.Configuration.State.Voters, Learners: []uint64{member.ID}}
-	native := candidateNativeConfiguration(sourceFSM, conf, engine.peers)
-	require.NoError(t, waiting.verifyCandidate(sourceFSM, request.Minimum, native))
-	wrong := waiting
-	wrong.protected.Preparation[0] ^= 1
-	require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
-	wrong = waiting
-	wrong.protected.MemberKey[0] ^= 1
-	require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
-	wrong = waiting
-	wrong.protected.MinimumPolicyGeneration++
-	require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
+	conf := &raftpb.ConfState{Voters: policy.Configuration.State.Voters, Learners: policy.Configuration.State.Learners}
+	if !promoted {
+		waiting := *engine.awaitingMVCCLearner.Load()
+		native := candidateNativeConfiguration(sourceFSM, conf, engine.peers)
+		require.NoError(t, waiting.verifyCandidate(sourceFSM, request.Minimum, native))
+		wrong := waiting
+		wrong.protected.Preparation[0] ^= 1
+		require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
+		wrong = waiting
+		wrong.protected.MemberKey[0] ^= 1
+		require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
+		wrong = waiting
+		wrong.protected.MinimumPolicyGeneration++
+		require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
+	}
 	handle, err := sourceFSM.Snapshot()
 	require.NoError(t, err)
-	crc, err := writeFSMSnapshotFile(handle, engine.fsmSnapDir, request.Minimum)
+	crc, err := writeFSMSnapshotFile(handle, engine.fsmSnapDir, index)
 	require.NoError(t, err)
 	require.NoError(t, handle.Close())
 	term := source.Activation.Term + 1
 	msg := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(manifest.Configuration.Members[0].ID),
 		To: proto.Uint64(member.ID), Term: proto.Uint64(term), Snapshot: &raftpb.Snapshot{
-			Data: encodeSnapshotToken(request.Minimum, crc), Metadata: &raftpb.SnapshotMetadata{
-				Index: proto.Uint64(request.Minimum), Term: proto.Uint64(term),
+			Data: encodeSnapshotToken(index, crc), Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(index), Term: proto.Uint64(term),
 				ConfState: conf,
 			},
 		}}

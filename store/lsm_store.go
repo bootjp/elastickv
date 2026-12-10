@@ -838,17 +838,6 @@ func (s *pebbleStore) skipMetadataForward(iter *pebble.Iterator) bool {
 	return skipPebbleMetadataForward(iter)
 }
 
-func skipPebbleMetadataReverse(iter *pebble.Iterator) bool {
-	for iter.Valid() && isPebbleMetaKey(iter.Key()) {
-		if IsRaftControlMetadataKey(iter.Key()) {
-			iter.SeekLT([]byte(RaftControlMetadataPrefix))
-		} else {
-			iter.Prev()
-		}
-	}
-	return iter.Valid()
-}
-
 // IsPebbleOperationalKey reports whether rawKey, as it appears in a native
 // Pebble snapshot stream, is one of the store's reserved metadata keys
 // (`_meta_last_commit_ts`, the retention and applied-index markers, the
@@ -1571,105 +1560,6 @@ func nextScannableUserKey(iter *pebble.Iterator) ([]byte, uint64, bool) {
 	return nil, 0, false
 }
 
-func (s *pebbleStore) nextForwardScanUserKeyContext(ctx context.Context, iter *pebble.Iterator, start []byte) ([]byte, uint64, bool, error) {
-	for {
-		userKey, version, ok, err := nextScannableUserKeyContext(ctx, iter)
-		if err != nil || !ok {
-			return nil, 0, false, err
-		}
-		if !beforeScanStart(userKey, start) {
-			return userKey, version, true, nil
-		}
-		if !s.skipToNextUserKey(iter, userKey) {
-			return nil, 0, false, nil
-		}
-	}
-}
-
-func nextScannableUserKeyContext(ctx context.Context, iter *pebble.Iterator) ([]byte, uint64, bool, error) {
-	for skipPebbleMetadataForward(iter) {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, false, errors.WithStack(err)
-		}
-		rawKey := iter.Key()
-		userKey, version := decodeKey(rawKey)
-		if userKey == nil {
-			if !iter.Next() {
-				return nil, 0, false, nil
-			}
-			continue
-		}
-		return userKey, version, true, nil
-	}
-	return nil, 0, false, nil
-}
-
-func prevScannableUserKey(iter *pebble.Iterator) ([]byte, bool) {
-	for skipPebbleMetadataReverse(iter) {
-		rawKey := iter.Key()
-		userKey, _ := decodeKey(rawKey)
-		if userKey == nil {
-			if !iter.Prev() {
-				return nil, false
-			}
-			continue
-		}
-		return userKey, true
-	}
-	return nil, false
-}
-
-func (s *pebbleStore) collectScanResultsWithPhysicalLimit(ctx context.Context, iter *pebble.Iterator, start, end []byte, limit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
-	result := make([]*KVPair, 0, boundedScanResultCapacity(limit))
-	var seen forwardScanPrefixes
-	visited := 0
-
-	for iter.SeekGE(encodeKey(start, math.MaxUint64)); iter.Valid() && len(result) < limit; {
-		userKey, version, ok, err := s.nextForwardScanUserKeyContext(ctx, iter, start)
-		if err != nil {
-			return nil, false, err
-		}
-		if forwardScanDone(userKey, end, ok) {
-			break
-		}
-		if physicalLimit > 0 && visited >= physicalLimit {
-			return result, true, nil
-		}
-		visited++
-
-		kv, advance, err := s.collectForwardScanKV(iter, &seen, userKey, version, ts)
-		if err != nil {
-			return nil, false, err
-		}
-		if kv != nil {
-			result = append(result, kv)
-		}
-		if !advance {
-			break
-		}
-	}
-
-	return result, false, nil
-}
-
-func forwardScanDone(userKey, end []byte, ok bool) bool {
-	return !ok || pastScanEnd(userKey, end)
-}
-
-func (s *pebbleStore) collectForwardScanKV(iter *pebble.Iterator, seen *forwardScanPrefixes, userKey []byte, version uint64, ts uint64) (*KVPair, bool, error) {
-	if seen.visited(iter.Key(), userKey) {
-		return nil, s.skipToNextUserKey(iter, userKey), nil
-	}
-	if !s.seekToVisibleVersion(iter, userKey, version, ts) {
-		return nil, true, nil
-	}
-	kv, err := s.processFoundValue(iter, userKey, ts)
-	if err != nil {
-		return nil, false, err
-	}
-	return kv, s.skipToNextUserKey(iter, userKey), nil
-}
-
 // forwardScanPrefixes remembers only visited keys that can still reappear in
 // this forward scan. All physical versions of a key share its byte prefix,
 // so no version can appear after the iterator has left that prefix range.
@@ -1703,37 +1593,7 @@ func (s *pebbleStore) ScanAt(ctx context.Context, start []byte, end []byte, limi
 }
 
 func (s *pebbleStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
-	if visibleLimit <= 0 || physicalLimit <= 0 {
-		return []*KVPair{}, false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-	if err := s.checkMVCCReclamationScan(ctx, start, end); err != nil {
-		return nil, false, err
-	}
-	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
-		return nil, false, ErrReadTSCompacted
-	}
-	if s.keys == pebbleMemComparableKeys {
-		return s.scanMemComparable(ctx, s.raftEntryReader(ctx), mvccV2Scan{start: start, end: end, limit: visibleLimit, workLimit: physicalLimit, readTS: ts})
-	}
-
-	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(start, math.MaxUint64),
-	})
-	if err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-	defer iter.Close()
-
-	return s.collectScanResultsWithPhysicalLimit(ctx, iter, start, end, visibleLimit, physicalLimit, ts)
+	return s.scanPageWithPhysicalLimit(ctx, pebbleScanOptions{start: start, end: end, limit: visibleLimit, workLimit: physicalLimit, readTS: ts})
 }
 
 func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
@@ -1748,74 +1608,6 @@ func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, 
 	return keys, nil
 }
 
-func (s *pebbleStore) collectReverseScanResultsWithPhysicalLimit(
-	iter *pebble.Iterator,
-	start []byte,
-	end []byte,
-	limit int,
-	physicalLimit int,
-	ts uint64,
-) ([]*KVPair, bool, error) {
-	result := make([]*KVPair, 0, boundedScanResultCapacity(limit))
-
-	valid := seekReverseScanStart(iter, end)
-	visited := 0
-	for valid && len(result) < limit {
-		if physicalLimit > 0 && visited >= physicalLimit {
-			return result, true, nil
-		}
-		kv, nextValid, done, err := s.nextReverseScanKV(iter, start, ts)
-		if err != nil {
-			return nil, false, err
-		}
-		valid = nextValid
-		if done {
-			break
-		}
-		visited++
-		if kv != nil {
-			result = append(result, kv)
-		}
-	}
-
-	return result, false, nil
-}
-
-func seekReverseScanStart(iter *pebble.Iterator, end []byte) bool {
-	if end != nil {
-		return iter.SeekLT(encodeKey(end, math.MaxUint64))
-	}
-	return iter.Last()
-}
-
-func (s *pebbleStore) nextReverseScanKV(
-	iter *pebble.Iterator,
-	start []byte,
-	ts uint64,
-) (*KVPair, bool, bool, error) {
-	userKey, ok := prevScannableUserKey(iter)
-	if !ok {
-		return nil, false, true, nil
-	}
-	if start != nil && bytes.Compare(userKey, start) < 0 {
-		return nil, false, true, nil
-	}
-	if !iter.SeekGE(encodeKey(userKey, ts)) || !skipPebbleMetadataForward(iter) {
-		return nil, false, true, errors.WithStack(iter.Error())
-	}
-	currentUserKey, _ := decodeKeyView(iter.Key())
-	if !bytes.Equal(currentUserKey, userKey) {
-		nextValid := iter.SeekLT(encodeKey(userKey, math.MaxUint64))
-		return nil, nextValid, false, nil
-	}
-	kv, err := s.processFoundValue(iter, userKey, ts)
-	if err != nil {
-		return nil, false, false, err
-	}
-	nextValid := iter.SeekLT(encodeKey(userKey, math.MaxUint64))
-	return kv, nextValid, false, nil
-}
-
 func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
 	return s.scanOrderedPage(ctx, start, end, limit, ts, true, false)
 }
@@ -1825,41 +1617,7 @@ func (s *pebbleStore) ReverseScanKeyRowsAt(ctx context.Context, start, end []byt
 }
 
 func (s *pebbleStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
-	if visibleLimit <= 0 || physicalLimit <= 0 {
-		return []*KVPair{}, false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-	if err := s.checkMVCCReclamationScan(ctx, start, end); err != nil {
-		return nil, false, err
-	}
-	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
-		return nil, false, ErrReadTSCompacted
-	}
-	if s.keys == pebbleMemComparableKeys {
-		return s.scanMemComparable(ctx, s.raftEntryReader(ctx), mvccV2Scan{start: start, end: end, limit: visibleLimit, workLimit: physicalLimit, readTS: ts, reverse: true})
-	}
-
-	opts := &pebble.IterOptions{
-		LowerBound: encodeKey(start, math.MaxUint64),
-	}
-	if end != nil {
-		opts.UpperBound = encodeKey(end, math.MaxUint64)
-	}
-	iter, err := s.raftEntryReader(ctx).NewIter(opts)
-	if err != nil {
-		return nil, false, errors.WithStack(err)
-	}
-	defer iter.Close()
-
-	return s.collectReverseScanResultsWithPhysicalLimit(iter, start, end, visibleLimit, physicalLimit, ts)
+	return s.scanPageWithPhysicalLimit(ctx, pebbleScanOptions{start: start, end: end, limit: visibleLimit, workLimit: physicalLimit, readTS: ts, reverse: true})
 }
 
 func (s *pebbleStore) PutAt(ctx context.Context, key []byte, value []byte, commitTS uint64, expireAt uint64) error {

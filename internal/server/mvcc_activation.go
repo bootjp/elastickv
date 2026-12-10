@@ -308,7 +308,7 @@ func submitMVCCActivation(ctx context.Context, runtime *clusterbootstrap.GroupRu
 	if !matchesAuthoritativeMVCCConfiguration(cmd, native, authoritative) {
 		return false, errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
-	return proposeMVCCActivation(ctx, proposer, cmd)
+	return proposeMVCCActivation(ctx, runtime, proposer, cmd)
 }
 
 func matchesAuthoritativeMVCCConfiguration(cmd kv.MVCCActivationCommand, native raftengine.NativeConfiguration, authoritative bool) bool {
@@ -324,12 +324,12 @@ func pendingMVCCActivationCommand(dir string, group uint64) (kv.MVCCActivationCo
 	return cmd, err == nil, err
 }
 
-func proposeMVCCActivation(ctx context.Context, proposer raftengine.Proposer, cmd kv.MVCCActivationCommand) (bool, error) {
+func proposeMVCCActivation(ctx context.Context, runtime *clusterbootstrap.GroupRuntime, proposer raftengine.Proposer, cmd kv.MVCCActivationCommand) (bool, error) {
 	payload, err := kv.MarshalMVCCActivationCommand(cmd)
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
-	result, err := proposer.ProposeAdmin(ctx, payload)
+	result, err := proposeMVCCActivationPayload(ctx, runtime, proposer, payload)
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -341,6 +341,28 @@ func proposeMVCCActivation(ctx context.Context, proposer raftengine.Proposer, cm
 	}
 	_, committed := result.Response.(store.MVCCActivation)
 	return committed, nil
+}
+
+func proposeMVCCActivationPayload(ctx context.Context, runtime *clusterbootstrap.GroupRuntime,
+	proposer raftengine.Proposer, payload []byte,
+) (*raftengine.ProposalResult, error) {
+	if runtime.BootstrapDomain == nil {
+		result, err := proposer.ProposeAdmin(ctx, payload)
+		return result, errors.WithStack(err)
+	}
+	owned, op, err := runtime.BootstrapDomain.Admission.BeginMVCCActivation(ctx, runtime.Spec.ID, payload)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	result, err := proposer.ProposeAdmin(owned, payload)
+	if err != nil {
+		op.CancelAndJoin()
+		return nil, errors.WithStack(err)
+	}
+	if err := op.Finish(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return result, nil
 }
 
 func startMVCCActivationWatchers(ctx context.Context, eg *errgroup.Group, runtimes []*clusterbootstrap.GroupRuntime, groups map[uint64]*kv.ShardGroup) {

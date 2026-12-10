@@ -24,10 +24,101 @@ type MVCCPromotionPlan struct {
 	Next     []byte
 	Done     bool
 	Versions []MVCCPromotionVersion
+	Hold     *MVCCHistoryHold `json:",omitempty"`
 }
 
 type ExactMVCCPromoter interface {
 	ApplyMVCCPromotionPlan(context.Context, PromoteVersionsOptions, MVCCPromotionPlan) (PromoteVersionsResult, error)
+}
+
+type MVCCPromotionPlanner interface {
+	PlanMVCCPromotion(context.Context, PromoteVersionsOptions, MVCCHistoryHold) (MVCCPromotionPlan, error)
+}
+
+func (s *pebbleStore) PlanMVCCPromotion(ctx context.Context, opts PromoteVersionsOptions, hold MVCCHistoryHold) (MVCCPromotionPlan, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+
+	target, err := s.mvccPromotionTarget(opts.JobID)
+	if err != nil {
+		return MVCCPromotionPlan{}, err
+	}
+	plan := MVCCPromotionPlan{Source: target.Source.Identity, Hold: &hold}
+	if err := s.verifyPromotionHistoryHold(opts, plan); err != nil {
+		return plan, err
+	}
+	state, _, err := s.pebblePromotionStateAndCursor(opts)
+	if err != nil {
+		return plan, err
+	}
+	plan.Before = state.Cursor
+	if state.Done {
+		plan.Done = true
+		return plan, nil
+	}
+	return s.collectMVCCPromotionPlan(ctx, opts, plan)
+}
+
+func (s *pebbleStore) collectMVCCPromotionPlan(ctx context.Context, opts PromoteVersionsOptions, plan MVCCPromotionPlan) (MVCCPromotionPlan, error) {
+	hold := *plan.Hold
+	bounds := historyPlanBounds{maxRows: opts.MaxVersions, maxBytes: opts.MaxBytes, maxScan: opts.MaxScannedBytes}
+	position, err := decodeExportCursor(plan.Before)
+	if err != nil {
+		return plan, err
+	}
+	plan.Done, err = s.walkHistoryVersions(ctx, opts.StartKey, opts.EndKey, plan.Before, &bounds,
+		func(row MVCCVersion) (bool, bool, error) {
+			anchor := row.CommitTS <= hold.Floor
+			if anchor && promotedHistoryAnchor(position, hold.Floor, row.Key) {
+				return true, false, nil // This key's anchor was promoted by the previous page.
+			}
+			target, ok := opts.TargetKey(row.Key)
+			if !ok {
+				return false, false, errors.WithStack(ErrInvalidImportVersion)
+			}
+			added, err := bounds.add(row)
+			if added {
+				plan.Versions = append(plan.Versions, MVCCPromotionVersion{Key: row.Key, TargetKey: target,
+					CommitTS: row.CommitTS, Digest: MVCCPromotionDigest(row)})
+			}
+			return anchor, !added, err
+		})
+	if !plan.Done {
+		plan.Next = bounds.next
+	}
+	return plan, err
+}
+
+func promotedHistoryAnchor(position exportCursorPosition, floor uint64, key []byte) bool {
+	return position.hasKey && position.commitTS <= floor && bytes.Equal(position.key, key)
+}
+
+// A target hold uses the local group ID and the source job's remaining
+// identity fields. Its range covers the private staged keys.
+func (s *pebbleStore) verifyPromotionHistoryHold(opts PromoteVersionsOptions, plan MVCCPromotionPlan) error {
+	if plan.Hold == nil {
+		return nil // Existing exact plans in the log used sealed target authority only.
+	}
+	hold := *plan.Hold
+	source := plan.Source
+	source.SourceGroupID = hold.Source.SourceGroupID
+	current, exists, err := s.readMVCCHistoryHold()
+	if err != nil {
+		return err
+	}
+	if !exists || current.Hold.Floor == 0 || current.Hold.Floor != hold.Floor ||
+		!current.Hold.samePreparation(hold) || hold.Source != source ||
+		!mvccPromotionRangeHeld(opts, hold) {
+		return errors.WithStack(ErrStaleMVCCPromotionPlan)
+	}
+	return nil
+}
+
+func mvccPromotionRangeHeld(opts PromoteVersionsOptions, hold MVCCHistoryHold) bool {
+	return !beforeScanStart(opts.StartKey, hold.Start) &&
+		(hold.End == nil || (opts.EndKey != nil && bytes.Compare(opts.EndKey, hold.End) <= 0))
 }
 
 // MVCCPromotionDigest covers the logical version and is independent of the
@@ -61,8 +152,12 @@ func (s *pebbleStore) ApplyMVCCPromotionPlan(ctx context.Context, opts PromoteVe
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}
-	if state.Done || !bytes.Equal(state.Cursor, plan.Before) {
+	if !validMVCCPromotionProgress(state.Cursor, state.Done, plan) {
 		return PromoteVersionsResult{}, errors.WithStack(ErrStaleMVCCPromotionPlan)
+	}
+	if state.Done {
+		result := PromoteVersionsResult{Done: true, TotalPromotedRows: state.PromotedRows, MaxPromotedTS: state.MaxPromotedTS}
+		return s.finishPebblePromotion(opts.OnlineGuard, nil, opts.JobID, nil, result, opts.AppliedIndex, result.MaxPromotedTS, pebble.Sync)
 	}
 	rows, bytesRead, err := s.readMVCCPromotionPlan(ctx, opts, plan)
 	if err != nil {
@@ -81,26 +176,41 @@ func (s *pebbleStore) validateMVCCPromotionAuthority(opts PromoteVersionsOptions
 	if !s.usesLogicalMVCCRules() || !validMVCCPromotionPlan(opts, plan) {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
-	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
-		return err
-	}
-	var target OnlineMigrationTarget
-	err := s.readOnlineMetadataLocked(onlineMigrationKey("target", opts.JobID, 0), &target)
-	if errors.Is(err, ErrKeyNotFound) {
-		return errors.WithStack(ErrStaleMVCCPromotionPlan)
-	}
+	target, err := s.mvccPromotionTarget(opts.JobID)
 	if err != nil {
 		return err
 	}
-	if target.Source.Identity != plan.Source || !target.Ready || !target.Source.Sealed || target.Closed {
+	if target.Source.Identity != plan.Source {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
+	}
+	if err := s.verifyPromotionHistoryHold(opts, plan); err != nil {
+		return err
 	}
 	return verifyMVCCPromotionCursor(plan, opts)
 }
 
+func (s *pebbleStore) mvccPromotionTarget(jobID uint64) (OnlineMigrationTarget, error) {
+	var target OnlineMigrationTarget
+	if err := s.checkMigrationNotRetiredLocked(jobID); err != nil {
+		return target, err
+	}
+	err := s.readOnlineMetadataLocked(onlineMigrationKey("target", jobID, 0), &target)
+	if errors.Is(err, ErrKeyNotFound) {
+		return target, errors.WithStack(ErrStaleMVCCPromotionPlan)
+	}
+	if err != nil {
+		return target, err
+	}
+	if !target.Ready || !target.Source.Sealed || target.Closed {
+		return target, errors.WithStack(ErrStaleMVCCPromotionPlan)
+	}
+	return target, nil
+}
+
 func validMVCCPromotionPlan(opts PromoteVersionsOptions, plan MVCCPromotionPlan) bool {
 	return opts.AppliedIndex != 0 && opts.JobID != 0 && plan.Source.JobID == opts.JobID &&
-		opts.TargetKey != nil && opts.MaxVersions > 0 && len(plan.Versions) <= opts.MaxVersions
+		opts.TargetKey != nil && opts.MaxVersions > 0 && len(plan.Versions) <= opts.MaxVersions &&
+		(plan.Hold == nil || opts.AppliedIndex > plan.Hold.PrepareIndex)
 }
 
 func verifyMVCCPromotionCursor(plan MVCCPromotionPlan, opts PromoteVersionsOptions) error {
@@ -109,7 +219,8 @@ func verifyMVCCPromotionCursor(plan MVCCPromotionPlan, opts PromoteVersionsOptio
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
 	for _, row := range plan.Versions {
-		if !validMVCCPromotionCursorRow(opts, row, before) {
+		if !validMVCCPromotionCursorRow(opts, row, before) ||
+			(plan.Hold != nil && promotedHistoryAnchor(before, plan.Hold.Floor, row.Key)) {
 			return errors.WithStack(ErrStaleMVCCPromotionPlan)
 		}
 		before = exportCursorPosition{key: row.Key, commitTS: row.CommitTS, hasKey: true}
@@ -150,6 +261,9 @@ func (s *pebbleStore) readMVCCPromotionPlan(ctx context.Context, opts PromoteVer
 		if err != nil {
 			return nil, 0, err
 		}
+		if err := s.verifyPlannedPromotionAnchor(iter, row, plan.Hold); err != nil {
+			return nil, 0, err
+		}
 		size += versionExportSize(row.Key, len(row.Value))
 		if opts.MaxBytes != 0 && size > opts.MaxBytes {
 			return nil, 0, errors.WithStack(ErrStaleMVCCPromotionPlan)
@@ -157,6 +271,20 @@ func (s *pebbleStore) readMVCCPromotionPlan(ctx context.Context, opts PromoteVer
 		rows = append(rows, row)
 	}
 	return rows, size, nil
+}
+
+func (s *pebbleStore) verifyPlannedPromotionAnchor(iter *pebble.Iterator, row MVCCVersion, hold *MVCCHistoryHold) error {
+	if hold == nil || row.CommitTS > hold.Floor {
+		return nil
+	}
+	if !s.seekLogicalVersion(iter, row.Key, hold.Floor) {
+		return errors.Join(errors.New("committed MVCC promotion anchor is missing"), iter.Error())
+	}
+	ts, _ := s.keys.exactVersion(iter.Key(), row.Key)
+	if ts != row.CommitTS {
+		return errors.New("committed MVCC promotion anchor differs from the retained version")
+	}
+	return nil
 }
 
 func (s *pebbleStore) readMVCCPromotionVersion(iter *pebble.Iterator, ref MVCCPromotionVersion) (MVCCVersion, error) {
@@ -175,4 +303,8 @@ func (s *pebbleStore) readMVCCPromotionVersion(iter *pebble.Iterator, ref MVCCPr
 		return MVCCVersion{}, errors.New("committed MVCC promotion version digest differs")
 	}
 	return row, nil
+}
+
+func validMVCCPromotionProgress(cursor []byte, done bool, plan MVCCPromotionPlan) bool {
+	return bytes.Equal(cursor, plan.Before) && (!done || (plan.Hold != nil && plan.Done && len(plan.Versions) == 0))
 }

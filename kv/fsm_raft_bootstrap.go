@@ -217,6 +217,16 @@ func (f *kvFSM) stageGuardedBootstrapNonReserve(ctx context.Context, command raf
 }
 
 func (f *kvFSM) stageGuardedMembershipReserve(ctx context.Context, identity raftbootstrap.EntryIdentity, previous raftbootstrap.PolicyRecord, command raftbootstrap.GuardedCommand) error {
+	if intent, matched, err := raftbootstrap.ParseProtectedLearnerIntent(command.Inner); matched {
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		next, err := raftbootstrap.ReserveProtectedLearner(previous, command, identity.Index, intent)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		return f.stageProtectedLearnerPolicy(ctx, next)
+	}
 	next, err := raftbootstrap.ParsePolicyRecord(command.Inner)
 	if err != nil {
 		return errors.WithStack(err)

@@ -2,6 +2,7 @@ package raftadmin
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"sync"
 
@@ -94,6 +95,9 @@ func (s *Server) AddVoter(ctx context.Context, req *pb.RaftAdminAddVoterRequest)
 	if s == nil || s.admin == nil {
 		return nil, grpcStatus(codes.Unimplemented, "add voter is not supported by this raft engine")
 	}
+	if s.protectedMembership() {
+		return nil, adminError(raftengine.ErrNativeAdmissionDenied)
+	}
 	if req == nil || req.Id == "" || req.Address == "" {
 		return nil, grpcStatus(codes.InvalidArgument, "id and address are required")
 	}
@@ -107,7 +111,38 @@ func (s *Server) AddLearner(ctx context.Context, req *pb.RaftAdminAddLearnerRequ
 	if req == nil || req.Id == "" || req.Address == "" {
 		return nil, grpcStatus(codes.InvalidArgument, "id and address are required")
 	}
+	if s.protectedMembership() {
+		s.membershipMu.Lock()
+		defer s.membershipMu.Unlock()
+		index, err := s.admin.AddLearner(ctx, req.Id, req.Address, req.PreviousIndex)
+		if err != nil {
+			return nil, adminError(err)
+		}
+		return s.protectedLearnerAddResponse(ctx, req.Id, index)
+	}
+	if raftengine.IsProtectedLearnerControllerRequest(ctx) {
+		return nil, grpcStatus(codes.FailedPrecondition, "protected learner group is required")
+	}
 	return s.addMember(ctx, req.Id, req.Address, req.PreviousIndex, s.admin.AddLearner)
+}
+
+func (s *Server) protectedLearnerAddResponse(ctx context.Context, id string, index uint64) (*pb.RaftAdminConfigurationChangeResponse, error) {
+	response := &pb.RaftAdminConfigurationChangeResponse{Index: index}
+	source, ok := s.engine.(interface {
+		ProtectedLearnerEnrollment(context.Context, string, uint64) (raftengine.MVCCLearnerEnrollment, error)
+	})
+	if !ok {
+		return nil, grpcStatus(codes.Unimplemented, "protected learner enrollment is unavailable")
+	}
+	enrollment, err := source.ProtectedLearnerEnrollment(ctx, id, index)
+	if err != nil {
+		return nil, adminError(err)
+	}
+	response.MvccEnrollment, err = json.Marshal(enrollment)
+	if err != nil {
+		return nil, adminError(err)
+	}
+	return response, nil
 }
 
 func (s *Server) addMember(
@@ -136,6 +171,11 @@ func (s *Server) addMember(
 	return &pb.RaftAdminConfigurationChangeResponse{Index: index}, nil
 }
 
+func (s *Server) protectedMembership() bool {
+	protected, ok := s.engine.(interface{ UsesProtectedMembership() bool })
+	return ok && protected.UsesProtectedMembership()
+}
+
 func (s *Server) requireMembershipChangeReady() error {
 	if s.engine.Status().PendingConfChange {
 		return adminError(raftengine.ErrMembershipChangePending)
@@ -146,6 +186,9 @@ func (s *Server) requireMembershipChangeReady() error {
 func (s *Server) PromoteLearner(ctx context.Context, req *pb.RaftAdminPromoteLearnerRequest) (*pb.RaftAdminConfigurationChangeResponse, error) {
 	if s == nil || s.admin == nil {
 		return nil, grpcStatus(codes.Unimplemented, "promote learner is not supported by this raft engine")
+	}
+	if s.protectedMembership() {
+		return nil, adminError(raftengine.ErrNativeAdmissionDenied)
 	}
 	if req == nil || req.Id == "" {
 		return nil, grpcStatus(codes.InvalidArgument, "id is required")
@@ -185,6 +228,9 @@ func (s *Server) checkPromotionInterceptor(ctx context.Context, id string) error
 func (s *Server) RemoveServer(ctx context.Context, req *pb.RaftAdminRemoveServerRequest) (*pb.RaftAdminConfigurationChangeResponse, error) {
 	if s == nil || s.admin == nil {
 		return nil, grpcStatus(codes.Unimplemented, "remove server is not supported by this raft engine")
+	}
+	if s.protectedMembership() {
+		return nil, adminError(raftengine.ErrNativeAdmissionDenied)
 	}
 	if req == nil || req.Id == "" {
 		return nil, grpcStatus(codes.InvalidArgument, "id is required")

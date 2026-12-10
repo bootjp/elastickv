@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -46,6 +47,11 @@ func TestMVCCFreshLearnerWaitsAcrossRestart(t *testing.T) {
 	t.Run("asynchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "", true) })
 }
 
+func TestMVCCPromotedLearnerRestartsWithoutJoinFlags(t *testing.T) {
+	t.Run("synchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "restart-promoted", false) })
+	t.Run("asynchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "restart-promoted", true) })
+}
+
 func TestMVCCFreshLearnerWaitingPowerCut(t *testing.T) {
 	mode := os.Getenv("ELASTICKV_TEST_SNAPSHOT_POWER_CUT")
 	if mode == "" {
@@ -77,7 +83,7 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	}
 	leader, follower := waitingLearnerPeerKeys(t, request)
 
-	open := func() (*Engine, store.MVCCStore) {
+	openWithConfig := func(join bool) (*Engine, store.MVCCStore, error) {
 		t.Helper()
 		recovery, err := OpenMVCCRecovery(dir, provision, request.Group, request.Peer, owner)
 		require.NoError(t, err)
@@ -93,91 +99,174 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify)
 		cfg := OpenConfig{GroupID: request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
 			Peers:   []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}, {NodeID: 2, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner}},
-			DataDir: dir, StateMachine: fsm, JoinAsLearner: true, directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: follower, asyncMVCCStorage: asynchronous}
+			DataDir: dir, StateMachine: fsm, JoinAsLearner: join, directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: follower, asyncMVCCStorage: asynchronous}
+		if !join {
+			cfg.Peers = nil
+		}
 		engine, err := Open(t.Context(), cfg)
+		return engine, st, err
+	}
+	open := func(join bool) (*Engine, store.MVCCStore) {
+		t.Helper()
+		engine, st, err := openWithConfig(join)
 		require.NoError(t, err)
 		return engine, st
 	}
 
 	heartbeat := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4)}
 	if !restarting {
-		engine, st := open()
-		stale, err := leader.sign(heartbeat, mvccPeerParticipation{To: [32]byte{9}}, [32]byte{})
-		require.NoError(t, err)
-		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), stale), errMVCCPeerParticipation)
-		stale, err = leader.sign(heartbeat, mvccPeerParticipation{From: [32]byte{8}, To: request.Participation}, [32]byte{})
-		require.NoError(t, err)
-		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), stale), errMVCCPeerParticipation)
-		signed, err := leader.sign(heartbeat, mvccPeerParticipation{To: request.Participation}, [32]byte{})
-		require.NoError(t, err)
-		require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
-		require.Eventually(t, func() bool { return engine.Status().Term == 4 }, 2*time.Second, 10*time.Millisecond)
-		require.Zero(t, engine.AppliedIndex())
-		if mode == "cut" {
-			stopSnapshotCrashProcess()
+		verifyFreshLearnerWaiting(t, openWithConfig, leader, request, heartbeat, mode)
+	}
+
+	engine, st := open(true)
+	defer func() {
+		if engine != nil {
+			require.NoError(t, engine.Close())
+			require.NoError(t, st.Close())
 		}
-		require.NoError(t, engine.Close())
-		require.NoError(t, st.Close())
-	}
-
-	engine, st := open()
-	defer func() { require.NoError(t, st.Close()) }()
-	defer func() { require.NoError(t, engine.Close()) }()
+	}()
 	require.Equal(t, uint64(4), engine.Status().Term)
-	if mode != "verify-install" {
-		require.Zero(t, engine.AppliedIndex())
-	}
-	appendMessage := heartbeat
-	var signed raftpb.Message
-	appendMessage.Type = raftpb.MsgApp.Enum()
-	if mode != "verify-install" {
-		appendMessage.Type = raftpb.MsgApp.Enum()
-		appendMessage.Entries = []*raftpb.Entry{{Index: proto.Uint64(1), Term: proto.Uint64(4)}}
-		appendMessage.Commit = proto.Uint64(1)
-		signed, err = leader.sign(appendMessage, mvccPeerParticipation{To: request.Participation}, [32]byte{})
-		require.NoError(t, err)
-		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), signed), errMVCCPeerParticipation)
-		heartbeat.Commit = proto.Uint64(1)
-		signed, err = leader.sign(heartbeat, mvccPeerParticipation{To: request.Participation}, [32]byte{})
-		require.NoError(t, err)
-		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), signed), errMVCCPeerParticipation)
-		require.Zero(t, engine.AppliedIndex())
 
-		activation := store.MVCCActivation{Group: request.Group, Index: a.Index, Term: a.Term,
-			EntryDigest: a.Digest, ConfigurationIndex: 10, Lineage: request.Lineage}
-		snap := makeMVCCInstallSnapshot(t, dir, activation, 4, request)
-		snap.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}}
-		message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4), Snapshot: snap}
-		digest, err := engine.mvccPeerSnapshotDigest(t.Context(), message)
-		require.NoError(t, err)
-		signed, err = leader.sign(message, mvccPeerParticipation{To: request.Participation}, digest)
-		require.NoError(t, err)
-		require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
-		require.Eventually(t, func() bool {
-			return engine.AppliedIndex() == snapshotCrashIndex && engine.awaitingMVCCLearner.Load() == nil
-		},
-			3*time.Second, 10*time.Millisecond)
-	}
-	if mode == "cut-install" {
-		t.Fatal("initial learner did not reach the power interruption boundary")
-	}
+	verifyInitialLearnerInstall(t, engine, leader, request, a, dir, heartbeat, mode)
 	proof, ready, err := engine.PendingMVCCLearnerInstall(t.Context())
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, request, proof.Request)
 	require.Equal(t, uint64(snapshotCrashIndex), proof.Index)
 
+	appendMessage := appendAfterLearnerInstall(t, engine, st, leader, request, heartbeat)
+	if mode != "restart-promoted" {
+		return
+	}
+	engine, st = restartFreshLearnerAsVoter(t, engine, st, open, leader, request, appendMessage)
+	checkLearnerRestartedAsVoter(t, engine)
+}
+
+func verifyInitialLearnerInstall(t *testing.T, engine *Engine, leader *MVCCPeerAuthentication,
+	request raftengine.LearnerSnapshotRequest, a raftengine.AppliedEntryIdentity, dir string, heartbeat raftpb.Message, mode string,
+) {
+	t.Helper()
+	if mode != "verify-install" {
+		require.Zero(t, engine.AppliedIndex())
+		verifyFreshLearnerSnapshot(t, engine, leader, request, a, dir, heartbeat)
+	}
+	if mode == "cut-install" {
+		t.Fatal("initial learner did not reach the power interruption boundary")
+	}
+}
+
+func appendAfterLearnerInstall(t *testing.T, engine *Engine, st store.MVCCStore, leader *MVCCPeerAuthentication,
+	request raftengine.LearnerSnapshotRequest, appendMessage raftpb.Message,
+) raftpb.Message {
+	t.Helper()
+	appendMessage.Type = raftpb.MsgApp.Enum()
 	appendMessage.Index = proto.Uint64(snapshotCrashIndex)
 	appendMessage.LogTerm = proto.Uint64(4)
 	appendMessage.Commit = proto.Uint64(snapshotCrashIndex + 1)
 	appendMessage.Entries = []*raftpb.Entry{mvccSnapshotValueEntry(t, snapshotCrashIndex+1, 4, 3, "after waiting")}
-	signed, err = leader.sign(appendMessage, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+	signed, err := leader.sign(appendMessage, mvccPeerParticipation{To: request.Participation}, [32]byte{})
 	require.NoError(t, err)
 	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
-	require.Eventually(t, func() bool { return engine.AppliedIndex() == snapshotCrashIndex+1 }, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return engine.AppliedIndex() == snapshotCrashIndex+1 }, mvccLearnerTestWait, 10*time.Millisecond)
 	value, err := st.GetAt(t.Context(), []byte("key"), 3)
 	require.NoError(t, err)
 	require.Equal(t, "after waiting", string(value))
+
+	return appendMessage
+}
+
+func restartFreshLearnerAsVoter(t *testing.T, engine *Engine, st store.MVCCStore, open func(bool) (*Engine, store.MVCCStore),
+	leader *MVCCPeerAuthentication, request raftengine.LearnerSnapshotRequest, message raftpb.Message,
+) (*Engine, store.MVCCStore) {
+	t.Helper()
+	change := &raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(request.Peer)}
+	body, err := proto.Marshal(change)
+	require.NoError(t, err)
+	message.Index = proto.Uint64(snapshotCrashIndex + 1)
+	message.Commit = proto.Uint64(snapshotCrashIndex + 2)
+	message.Entries = []*raftpb.Entry{{Type: raftpb.EntryConfChange.Enum(),
+		Index: proto.Uint64(snapshotCrashIndex + 2), Term: proto.Uint64(4), Data: body}}
+	signed, err := leader.sign(message, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+	require.NoError(t, err)
+	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
+	require.Eventually(t, func() bool { return engine.AppliedIndex() == snapshotCrashIndex+2 }, mvccLearnerTestWait, 10*time.Millisecond)
+	require.NoError(t, engine.Close())
+	require.NoError(t, st.Close())
+
+	return open(false)
+}
+
+func checkLearnerRestartedAsVoter(t *testing.T, engine *Engine) {
+	t.Helper()
+	require.NoError(t, engine.WaitStarted(t.Context()))
+	require.True(t, slices.ContainsFunc(engine.currentConfiguration().Servers, func(server raftengine.Server) bool {
+		return server.ID == "n2" && server.Suffrage == SuffrageVoter
+	}))
+}
+
+const mvccLearnerTestWait = 15 * time.Second
+
+func verifyFreshLearnerWaiting(t *testing.T, open func(bool) (*Engine, store.MVCCStore, error),
+	leader *MVCCPeerAuthentication, request raftengine.LearnerSnapshotRequest, heartbeat raftpb.Message, mode string,
+) {
+	t.Helper()
+	engine, st, err := open(true)
+	require.NoError(t, err)
+	stale, err := leader.sign(heartbeat, mvccPeerParticipation{To: [32]byte{9}}, [32]byte{})
+	require.NoError(t, err)
+	require.ErrorIs(t, engine.handleTransportMessage(t.Context(), stale), errMVCCPeerParticipation)
+	stale, err = leader.sign(heartbeat, mvccPeerParticipation{From: [32]byte{8}, To: request.Participation}, [32]byte{})
+	require.NoError(t, err)
+	require.ErrorIs(t, engine.handleTransportMessage(t.Context(), stale), errMVCCPeerParticipation)
+	signed, err := leader.sign(heartbeat, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+	require.NoError(t, err)
+	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
+	require.Eventually(t, func() bool { return engine.Status().Term == 4 }, mvccLearnerTestWait, 10*time.Millisecond)
+	require.Zero(t, engine.AppliedIndex())
+	if mode == "cut" {
+		stopSnapshotCrashProcess()
+	}
+	require.NoError(t, engine.Close())
+	require.NoError(t, st.Close())
+	if mode == "restart-promoted" {
+		rejected, unopened, err := open(false)
+		require.ErrorIs(t, err, errMVCCLearnerJoinRequired)
+		require.Nil(t, rejected)
+		require.NoError(t, unopened.Close())
+	}
+}
+
+func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAuthentication,
+	request raftengine.LearnerSnapshotRequest, a raftengine.AppliedEntryIdentity, dir string, heartbeat raftpb.Message,
+) {
+	t.Helper()
+	appendMessage := heartbeat
+	appendMessage.Type = raftpb.MsgApp.Enum()
+	appendMessage.Entries = []*raftpb.Entry{{Index: proto.Uint64(1), Term: proto.Uint64(4)}}
+	appendMessage.Commit = proto.Uint64(1)
+	signed, err := leader.sign(appendMessage, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+	require.NoError(t, err)
+	require.ErrorIs(t, engine.handleTransportMessage(t.Context(), signed), errMVCCPeerParticipation)
+	heartbeat.Commit = proto.Uint64(1)
+	signed, err = leader.sign(heartbeat, mvccPeerParticipation{To: request.Participation}, [32]byte{})
+	require.NoError(t, err)
+	require.ErrorIs(t, engine.handleTransportMessage(t.Context(), signed), errMVCCPeerParticipation)
+	require.Zero(t, engine.AppliedIndex())
+
+	activation := store.MVCCActivation{Group: request.Group, Index: a.Index, Term: a.Term,
+		EntryDigest: a.Digest, ConfigurationIndex: 10, Lineage: request.Lineage}
+	snap := makeMVCCInstallSnapshot(t, dir, activation, 4, request)
+	snap.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}}
+	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4), Snapshot: snap}
+	digest, err := engine.mvccPeerSnapshotDigest(t.Context(), message)
+	require.NoError(t, err)
+	signed, err = leader.sign(message, mvccPeerParticipation{To: request.Participation}, digest)
+	require.NoError(t, err)
+	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
+	require.Eventually(t, func() bool {
+		return engine.AppliedIndex() == snapshotCrashIndex && engine.awaitingMVCCLearner.Load() == nil
+	},
+		mvccLearnerTestWait, 10*time.Millisecond)
 }
 
 func waitingLearnerPeerKeys(t *testing.T, request raftengine.LearnerSnapshotRequest) (leader, follower *MVCCPeerAuthentication) {

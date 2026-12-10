@@ -58,6 +58,7 @@ var bootstrapAdmissionPayloadValidators = map[raftadmission.Kind]func([]byte) er
 	raftadmission.Registration:      validateBootstrapRegistrationPayload,
 	raftadmission.Control:           validateBootstrapControlPayload,
 	raftadmission.LearnerCompletion: validateBootstrapLearnerCompletionPayload,
+	raftadmission.MVCCActivation:    validateBootstrapMVCCActivationPayload,
 	raftadmission.Recovery:          validateBootstrapActivationPayload,
 	raftadmission.Rotation:          ValidateBootstrapRotationPayload,
 }
@@ -77,6 +78,14 @@ func validateBootstrapActivationPayload(payload []byte) error {
 func validateBootstrapControlPayload(payload []byte) error {
 	if !bootstrapPreparePayload(payload) {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
+	}
+	return nil
+}
+
+func validateBootstrapMVCCActivationPayload(payload []byte) error {
+	_, matched, err := kv.DecodeMVCCActivationCommand(payload)
+	if err != nil || !matched {
+		return errors.Join(ErrBootstrapAdmissionPayload, err)
 	}
 	return nil
 }
@@ -239,6 +248,9 @@ func validateBootstrapReplicatedBackupPayload(payload []byte) error {
 }
 
 func validateBootstrapMigrationPayload(payload []byte) error {
+	if _, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
+		return errors.WithStack(err)
+	}
 	var message proto.Message
 	switch payload[0] {
 	case BootstrapPayloadImport:

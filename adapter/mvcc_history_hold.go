@@ -138,7 +138,7 @@ func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.
 	hold store.MVCCHistoryHold, oldest uint64,
 ) (store.MVCCHistoryHold, error) {
 	if hold.Floor == 0 {
-		acks, err := i.collectMVCCHistoryReports(ctx, conf, hold)
+		acks, err := i.collectMVCCHistoryReports(ctx, conf, hold, 0)
 		if err != nil {
 			return hold, err
 		}
@@ -146,23 +146,44 @@ func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.
 		for _, ack := range acks {
 			hold.Floor = max(hold.Floor, ack.Watermarks.Pending, ack.Watermarks.Committed)
 		}
-		if hold.Floor > oldest {
-			cleanup := hold
-			cleanup.Floor = 0
-			return hold, errors.Join(store.ErrStaleMVCCHistoryHold, i.proposeMVCCHistoryHold(ctx,
-				kv.MVCCHistoryHoldCommand{Hold: cleanup, Phase: store.MVCCHistoryRelease}))
-		}
-		if err := i.proposeMVCCHistoryHold(ctx, kv.MVCCHistoryHoldCommand{
-			Hold: hold, Phase: store.MVCCHistoryConfirm, OldestRequiredTS: oldest, Acknowledgments: acks,
-		}); err != nil {
-			return hold, err
+		if err := i.confirmPreparedMVCCHistoryFloor(ctx, conf, hold, oldest, acks); err != nil {
+			prepared := hold
+			prepared.Floor = 0
+			return hold, errors.Join(err, i.proposeMVCCHistoryHold(ctx,
+				kv.MVCCHistoryHoldCommand{Hold: prepared, Phase: store.MVCCHistoryRelease}))
 		}
 	}
 	if hold.Floor > oldest {
 		return hold, errors.WithStack(store.ErrStaleMVCCHistoryHold)
 	}
-	_, err := i.collectMVCCHistoryReports(ctx, conf, hold)
-	return hold, err
+	reports, err := i.collectMVCCHistoryReports(ctx, conf, hold, 0)
+	if err != nil {
+		return hold, err
+	}
+	for _, report := range reports {
+		if report.Watermarks.Committed != hold.Floor || report.Watermarks.Pending != 0 {
+			return hold, errors.WithStack(store.ErrStaleMVCCHistoryHold)
+		}
+	}
+	return hold, nil
+}
+
+func (i *Internal) confirmPreparedMVCCHistoryFloor(ctx context.Context, conf raftengine.NativeConfiguration,
+	hold store.MVCCHistoryHold, oldest uint64, acks []kv.MVCCHistoryAcknowledgment,
+) error {
+	if hold.Floor > oldest {
+		return errors.WithStack(store.ErrStaleMVCCHistoryHold)
+	}
+	// The prepared replicas have frozen local GC. Check the agreed
+	// floor against read/backup pins before publishing it.
+	if hold.Floor > 1 {
+		if _, err := i.collectMVCCHistoryReports(ctx, conf, hold, hold.Floor); err != nil {
+			return err
+		}
+	}
+	return i.proposeMVCCHistoryHold(ctx, kv.MVCCHistoryHoldCommand{
+		Hold: hold, Phase: store.MVCCHistoryConfirm, OldestRequiredTS: oldest, Acknowledgments: acks,
+	})
 }
 
 func (i *Internal) proposeMVCCHistoryHold(ctx context.Context, command kv.MVCCHistoryHoldCommand) error {
@@ -170,23 +191,21 @@ func (i *Internal) proposeMVCCHistoryHold(ctx context.Context, command kv.MVCCHi
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	result, err := i.migrationProposer.ProposeAdmin(ctx, payload)
+	response, err := i.proposeMigrationCommand(ctx, payload, "MVCC history hold")
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if result != nil {
-		if err, ok := result.Response.(error); ok {
-			return errors.WithStack(err)
-		}
-		if _, ok := result.Response.(store.MVCCHistoryWatermarks); ok {
-			return nil
-		}
+	if err, ok := response.(error); ok {
+		return errors.WithStack(err)
+	}
+	if _, ok := response.(store.MVCCHistoryWatermarks); ok {
+		return nil
 	}
 	return errors.WithStack(store.ErrStaleMVCCHistoryHold)
 }
 
 func (i *Internal) collectMVCCHistoryReports(ctx context.Context, conf raftengine.NativeConfiguration,
-	hold store.MVCCHistoryHold,
+	hold store.MVCCHistoryHold, floor uint64,
 ) ([]kv.MVCCHistoryAcknowledgment, error) {
 	body, err := json.Marshal(hold)
 	if err != nil {
@@ -199,7 +218,7 @@ func (i *Internal) collectMVCCHistoryReports(ctx context.Context, conf raftengin
 	group.SetLimit(namespaceProbeConcurrency)
 	for j, member := range members {
 		group.Go(func() error {
-			ack, err := i.fetchMVCCHistoryReport(probeCtx, member, hold, body)
+			ack, err := i.fetchMVCCHistoryReport(probeCtx, member, hold, body, floor)
 			acks[j] = ack
 			return err
 		})
@@ -211,12 +230,13 @@ func (i *Internal) collectMVCCHistoryReports(ctx context.Context, conf raftengin
 }
 
 func (i *Internal) fetchMVCCHistoryReport(ctx context.Context, member raftengine.NativeConfigurationMember,
-	hold store.MVCCHistoryHold, body []byte,
+	hold store.MVCCHistoryHold, body []byte, floor uint64,
 ) (kv.MVCCHistoryAcknowledgment, error) {
 	attempt, cancel := context.WithTimeout(ctx, namespaceProbeTimeout)
 	defer cancel()
 	resp, err := i.mvccHistoryProbe(attempt, member.Address, &pb.ProbeMigrationStateRequest{
 		JobId: hold.Source.JobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD, MvccHistoryHold: body,
+		ReadDrainMinTs: floor,
 	})
 	if err != nil {
 		return kv.MVCCHistoryAcknowledgment{}, errors.WithStack(err)
@@ -252,8 +272,9 @@ func (i *Internal) probeMVCCHistoryHold(ctx context.Context, req *pb.ProbeMigrat
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	want, readSafe := i.mvccHistoryProbeFloor(want, req.GetReadDrainMinTs())
 	after := i.migrationAppliedConfigurationIndex()
-	ready := exists && before == after && i.matchesMVCCHistoryProbe(req, want, hold, after)
+	ready := readSafe && exists && before == after && i.matchesMVCCHistoryProbe(req, want, hold, after)
 	return &pb.ProbeMigrationStateResponse{Ready: ready, AppliedConfigurationIndex: after, MvccHistoryReplica: replica.MVCCHistoryReplica(),
 		MvccHistoryPrepareIndex: hold.PrepareIndex, MvccHistoryPendingTs: report.Pending, MvccHistoryRetainedTs: report.Committed}, nil
 }
@@ -261,4 +282,17 @@ func (i *Internal) probeMVCCHistoryHold(ctx context.Context, req *pb.ProbeMigrat
 func (i *Internal) matchesMVCCHistoryProbe(req *pb.ProbeMigrationStateRequest, want, hold store.MVCCHistoryHold, index uint64) bool {
 	return index == want.ConfigurationIndex && want.Source.SourceGroupID == i.migrationExportGroupID &&
 		want.Source.JobID == req.GetJobId() && hold.SameHistoryJob(want) && hold.PrepareIndex == want.PrepareIndex && hold.Floor == want.Floor
+}
+
+func (i *Internal) mvccHistoryProbeFloor(want store.MVCCHistoryHold, requestedFloor uint64) (store.MVCCHistoryHold, bool) {
+	readSafe := true
+	if floor := requestedFloor; floor != 0 {
+		oldest := i.readTracker.OldestForGroup(i.migrationExportGroupID)
+		readSafe = want.Floor == floor && (oldest == 0 || oldest >= floor)
+		// The candidate floor appears in the probe, while the durable hold is
+		// still prepared. Peers that only understand confirmation probes
+		// cannot acknowledge this request against a prepared hold.
+		want.Floor = 0
+	}
+	return want, readSafe
 }

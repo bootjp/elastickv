@@ -134,12 +134,20 @@ func ReceiptKey(identity EntryIdentity) ([]byte, error) {
 	if !validEntryIdentity(identity) {
 		return nil, errors.WithStack(ErrInvalid)
 	}
+	return ReceiptKeyAt(Identity{Cluster: identity.Cluster, Group: identity.Group}, identity.Index)
+}
+
+// ReceiptKeyAt finds the indexed slot before the entry digest is known.
+func ReceiptKeyAt(identity Identity, index uint64) ([]byte, error) {
+	if identity.Cluster == (UUID{}) || index == 0 {
+		return nil, errors.WithStack(ErrInvalid)
+	}
 	out := make([]byte, receiptKeySize)
 	copy(out, receiptKeyPrefix)
 	copy(out[len(receiptKeyPrefix):], identity.Cluster[:])
 	offset := len(receiptKeyPrefix) + len(identity.Cluster)
 	binary.BigEndian.PutUint64(out[offset:offset+8], identity.Group)
-	binary.BigEndian.PutUint64(out[offset+8:], identity.Index)
+	binary.BigEndian.PutUint64(out[offset+8:], index)
 	return out, nil
 }
 

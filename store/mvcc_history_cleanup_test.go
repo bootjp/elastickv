@@ -15,6 +15,7 @@ func TestMVCCCleanupWithDifferentGCProgressKeepsTombstone(t *testing.T) {
 	key := []byte("a")
 	old := MVCCVersion{Key: key, CommitTS: 1, Value: []byte("older")}
 	anchor := MVCCVersion{Key: key, CommitTS: floor, Tombstone: true}
+	var plan MVCCCleanupPlan
 	id := MigrationCaptureIdentity{JobID: 9, SourceGroupID: 2, Generation: 1, Index: 10, Lineage: [32]byte{7}}
 	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
 		t.Run(format.comparer().Name, func(t *testing.T) {
@@ -38,11 +39,16 @@ func TestMVCCCleanupWithDifferentGCProgressKeepsTombstone(t *testing.T) {
 			_, err = s.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
 			require.NoError(t, err)
 
-			opts := CleanupVersionsOptions{JobID: id.JobID, AppliedIndex: 14, MaxVersions: 2, MaxBytes: 1024}
-			plan := MVCCCleanupPlan{Hold: hold, Done: true, Versions: []MVCCCleanupVersion{{
-				Key: key, CommitTS: old.CommitTS, Digest: MVCCPromotionDigest(old),
-				Bytes: versionExportSize(key, len(old.Value)), AnchorTS: anchor.CommitTS, AnchorDigest: MVCCPromotionDigest(anchor),
-			}}}
+			opts := CleanupVersionsOptions{JobID: id.JobID, AppliedIndex: 14, MaxVersions: 2, MaxBytes: 1024,
+				AcceptVersion: func(_, _ []byte) bool { return true }}
+			if format == pebbleLegacyKeys {
+				plan, err = s.PlanMVCCCleanup(ctx, opts, hold, []byte("same selection"))
+				require.NoError(t, err)
+				require.Equal(t, []MVCCCleanupVersion{{
+					Key: key, CommitTS: old.CommitTS, Digest: MVCCPromotionDigest(old),
+					Bytes: versionExportSize(key, len(old.Value)), AnchorTS: anchor.CommitTS, AnchorDigest: MVCCPromotionDigest(anchor),
+				}}, plan.Versions)
+			}
 			result, err := s.ApplyMVCCCleanupPlan(ctx, opts, plan)
 			require.NoError(t, err)
 			require.Equal(t, CleanupVersionsResult{Done: true, DeletedRows: 1, DeletedBytes: plan.Versions[0].Bytes}, result)
@@ -53,8 +59,10 @@ func TestMVCCCleanupWithDifferentGCProgressKeepsTombstone(t *testing.T) {
 			checkMVCCHistoryHoldAfterSnapshot(t, s, hold, opts.AppliedIndex)
 
 			opts.AppliedIndex++
-			plan.Versions[0].CommitTS = anchor.CommitTS
-			_, err = s.ApplyMVCCCleanupPlan(ctx, opts, plan)
+			invalid := plan
+			invalid.Versions = []MVCCCleanupVersion{plan.Versions[0]}
+			invalid.Versions[0].CommitTS = anchor.CommitTS
+			_, err = s.ApplyMVCCCleanupPlan(ctx, opts, invalid)
 			require.ErrorIs(t, err, ErrStaleMVCCCleanupPlan)
 		})
 	}

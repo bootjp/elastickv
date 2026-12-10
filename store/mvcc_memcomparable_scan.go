@@ -7,17 +7,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
-type mvccV2Scan struct {
-	start, end        []byte
-	limit, workLimit  int
-	readTS            uint64
-	reverse, keysOnly bool
-}
-
-func (s *pebbleStore) scanMemComparable(ctx context.Context, reader pebble.Reader, scan mvccV2Scan) ([]*KVPair, bool, error) {
-	if pastScanEnd(scan.start, scan.end) {
-		return []*KVPair{}, false, nil
-	}
+func (s *pebbleStore) scanMemComparable(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions) ([]*KVPair, bool, error) {
 	lower := s.keys.versionStart(scan.start)
 	upper := []byte{mvccV2Version + 1}
 	if scan.end != nil {
@@ -31,7 +21,7 @@ func (s *pebbleStore) scanMemComparable(ctx context.Context, reader pebble.Reade
 	return s.scanMemComparableRows(ctx, iter, scan)
 }
 
-func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.Iterator, scan mvccV2Scan) ([]*KVPair, bool, error) {
+func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.Iterator, scan pebbleScanOptions) ([]*KVPair, bool, error) {
 	rows := make([]*KVPair, 0, boundedScanResultCapacity(scan.limit))
 	first, _ := scanIteration(iter, scan.reverse)
 	for visited, valid := 0, first(); valid && len(rows) < scan.limit; visited++ {
@@ -61,7 +51,7 @@ func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.It
 	return rows, false, errors.WithStack(iter.Error())
 }
 
-func (s *pebbleStore) memComparableVisibleRow(iter *pebble.Iterator, key []byte, ts uint64, scan mvccV2Scan) (*KVPair, error) {
+func (s *pebbleStore) memComparableVisibleRow(iter *pebble.Iterator, key []byte, ts uint64, scan pebbleScanOptions) (*KVPair, error) {
 	// Reverse iteration initially lands on the oldest version. In either
 	// direction use the same view, including earlier writes in a Raft batch.
 	if scan.reverse || ts > scan.readTS {

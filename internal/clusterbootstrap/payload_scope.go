@@ -22,8 +22,20 @@ func BootstrapPayloadValidator(cluster raftbootstrap.UUID) func(raftadmission.Ki
 }
 
 func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, payload []byte) error {
+	if cmd, matched, err := kv.DecodeMVCCActivationCommand(payload); matched {
+		if err != nil || cmd.Group != group || cmd.Lineage != cluster {
+			return errors.Join(raftadmission.ErrClosed, err)
+		}
+		return nil
+	}
 	if proof, matched, err := kv.DecodeMVCCLearnerCompletion(payload); matched {
 		if err != nil || proof.Request.Group != group || proof.Request.Lineage != cluster {
+			return errors.Join(raftadmission.ErrClosed, err)
+		}
+		return nil
+	}
+	if expectedGroup, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
+		if err != nil || expectedGroup != group {
 			return errors.Join(raftadmission.ErrClosed, err)
 		}
 		return nil

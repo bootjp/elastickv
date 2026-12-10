@@ -34,7 +34,8 @@ func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.
 }
 
 func matchesProtectedLearnerStartup(cfg raftengine.FactoryConfig, floor raftbootstrap.Floor, known, expected etcd.WALIdentity) bool {
-	return cfg.JoinAsLearner && !cfg.Bootstrap && floor.ActivationIndex != 0 &&
+	// Native startup checks the join flags against the authenticated MVCC WAL.
+	return !cfg.Bootstrap && floor.ActivationIndex != 0 &&
 		expected.Identity == known.Identity && expected.NodeID == known.NodeID && expected.BaselineDigest == known.BaselineDigest &&
 		expected.PreparationDigest != (raftbootstrap.Digest{})
 }
