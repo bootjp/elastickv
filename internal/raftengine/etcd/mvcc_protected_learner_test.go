@@ -48,7 +48,7 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	t.Helper()
 	ctx := t.Context()
 	leaderDir := filepath.Join(root, "leader")
-	restarting := mode == "verify" || mode == "verify-genesis"
+	restarting := verifyingProtectedLearnerPowerCut(mode)
 	if !restarting {
 		prepareProtectedMVCCFixture(t, leaderDir)
 		openProtectedMVCCFixture(t, leaderDir, false)
@@ -68,14 +68,9 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, owner.Close()) }()
 	if !restarting {
-		require.NoError(t, ProvisionProtectedMVCCLearner(ctx, dir, provisionDir, owner, request, activation, nil, scope))
-		// Replay startup after the genesis WAL rename and before its
-		// introduction has been marked durable in the external provision.
-		require.NoError(t, os.Rename(filepath.Join(dir, mvccLearnerInitialWAL), filepath.Join(dir, walDirName)))
-		if mode == "cut-genesis" {
-			stopSnapshotCrashProcess()
-		}
+		provisionProtectedLearnerTestWAL(t, dir, provisionDir, mode, owner, request, activation, scope)
 	}
+
 	recovery, err := OpenMVCCRecovery(dir, provisionDir, request.Group, request.Peer, owner)
 	require.NoError(t, err)
 	id, err := recovery.ProtectedLearnerIdentity(scope)
@@ -147,6 +142,23 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		require.True(t, authoritative)
 		require.Contains(t, native.Voters, request.Peer)
 		require.NotContains(t, native.Learners, request.Peer)
+	}
+}
+
+func verifyingProtectedLearnerPowerCut(mode string) bool {
+	return mode == "verify" || mode == "verify-genesis"
+}
+
+func provisionProtectedLearnerTestWAL(t *testing.T, dir, provisionDir, mode string, owner *RaftDirectoryOwnership,
+	request raftengine.LearnerSnapshotRequest, activation raftengine.AppliedEntryIdentity, scope MVCCProtectedLearnerBaseline,
+) {
+	t.Helper()
+	require.NoError(t, ProvisionProtectedMVCCLearner(t.Context(), dir, provisionDir, owner, request, activation, nil, scope))
+	// Replay startup after the genesis WAL rename and before its
+	// introduction has been marked durable in the external provision.
+	require.NoError(t, os.Rename(filepath.Join(dir, mvccLearnerInitialWAL), filepath.Join(dir, walDirName)))
+	if mode == "cut-genesis" {
+		stopSnapshotCrashProcess()
 	}
 }
 
