@@ -130,7 +130,7 @@ func (s *pebbleStore) ApplyMVCCCleanupPlan(ctx context.Context, opts CleanupVers
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if !exists || !matchesMVCCCleanupHold(state, opts, plan) {
+	if !exists || !validMVCCCleanupApply(state, opts, plan) {
 		return CleanupVersionsResult{}, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
@@ -147,14 +147,15 @@ func (s *pebbleStore) ApplyMVCCCleanupPlan(ctx context.Context, opts CleanupVers
 }
 
 func matchesMVCCCleanupHold(state mvccHistoryState, opts CleanupVersionsOptions, plan MVCCCleanupPlan) bool {
-	return validMVCCCleanupProgress(state, opts, plan) && state.Hold.Floor != 0 &&
+	return state.Hold.Floor != 0 &&
 		opts.JobID == plan.Hold.Source.JobID && plan.Hold.samePreparation(state.Hold) &&
 		plan.Hold.Floor == state.Hold.Floor &&
 		((!state.Done && len(state.Cursor) == 0 && len(state.Scope) == 0) || bytes.Equal(plan.Scope, state.Scope))
 }
 
-func validMVCCCleanupProgress(state mvccHistoryState, opts CleanupVersionsOptions, plan MVCCCleanupPlan) bool {
-	return opts.AppliedIndex > plan.Hold.PrepareIndex && bytes.Equal(plan.Before, state.Cursor) &&
+func validMVCCCleanupApply(state mvccHistoryState, opts CleanupVersionsOptions, plan MVCCCleanupPlan) bool {
+	return matchesMVCCCleanupHold(state, opts, plan) && opts.AppliedIndex > plan.Hold.PrepareIndex &&
+		bytes.Equal(plan.Before, state.Cursor) &&
 		(!state.Done || (len(plan.Scope) != 0 && plan.Done && len(plan.Versions) == 0))
 }
 
