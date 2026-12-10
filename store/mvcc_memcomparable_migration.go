@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -49,25 +50,15 @@ type MemComparableMigrationResult struct {
 // the source and publishes the candidate. The active path is left in place.
 func PrepareMemComparableMigration(ctx context.Context, groupDir string, cut MemComparableMigrationCut) (result MemComparableMigrationResult, err error) {
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return result, errors.WithStack(err)
 	}
 	digest, digestErr := hex.DecodeString(cut.RaftDigest)
 	if cut.AppliedIndex == 0 || digestErr != nil || len(digest) != sha256.Size {
 		return result, errors.New("MVCC migration requires a verified nonempty Raft cut")
 	}
 	active := filepath.Join(groupDir, "fsm.db")
-	if err := recoverPebbleRestoreBackup(active); err != nil {
+	if err := validateOfflineMigrationSource(active); err != nil {
 		return result, err
-	}
-	if exists, err := migrationDirectoryExists(active); err != nil {
-		return result, err
-	} else if !exists {
-		return result, errors.New("migration source fsm.db is absent")
-	}
-	if _, err := os.Lstat(filepath.Join(active, mvccV2FormatFile)); err == nil {
-		return result, errors.New("migration source already has an MVCC format record")
-	} else if !os.IsNotExist(err) {
-		return result, errors.WithStack(err)
 	}
 	var source *pebble.DB
 	source, err = openMigrationDB(active, nil, true)
@@ -80,21 +71,38 @@ func PrepareMemComparableMigration(ctx context.Context, groupDir string, cut Mem
 		return result, err
 	}
 	if index != cut.AppliedIndex {
-		return result, errors.Newf("FSM applied index %d differs from the offline Raft commit %d", index, cut.AppliedIndex)
+		return result, errors.WithStack(errors.Newf("FSM applied index %d differs from the offline Raft commit %d", index, cut.AppliedIndex))
 	}
 	return prepareMemComparableCandidate(ctx, groupDir, source, cut)
 }
 
+func validateOfflineMigrationSource(active string) error {
+	if err := recoverPebbleRestoreBackup(active); err != nil {
+		return err
+	}
+	if exists, err := migrationDirectoryExists(active); err != nil {
+		return err
+	} else if !exists {
+		return errors.New("migration source fsm.db is absent")
+	}
+	if _, err := atomicdir.Lstat(filepath.Join(active, mvccV2FormatFile)); err == nil {
+		return errors.New("migration source already has an MVCC format record")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
 func migrationDirectoryExists(path string) (bool, error) {
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	info, err := atomicdir.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
 	if !info.IsDir() {
-		return false, errors.Newf("expected an ordinary directory at %s", path)
+		return false, errors.WithStack(errors.Newf("expected an ordinary directory at %s", path))
 	}
 	return true, nil
 }
@@ -118,7 +126,8 @@ func openMigrationDB(dir string, comparer *pebble.Comparer, readOnly bool) (*peb
 	opts.ReadOnly = readOnly
 	opts.ErrorIfNotExists = readOnly
 	opts.ErrorIfExists = !readOnly
-	return pebble.Open(dir, opts)
+	db, err := pebble.Open(dir, opts)
+	return db, errors.WithStack(err)
 }
 
 func prepareMemComparableCandidate(ctx context.Context, groupDir string, source *pebble.DB, cut MemComparableMigrationCut) (MemComparableMigrationResult, error) {
@@ -133,13 +142,13 @@ func prepareMemComparableCandidate(ctx context.Context, groupDir string, source 
 	if _, err := migrationDirectoryExists(stage); err != nil {
 		return MemComparableMigrationResult{}, err
 	}
-	if _, err := os.Lstat(filepath.Join(stage, mvccV2FormatFile)); err == nil {
+	if _, err := atomicdir.Lstat(filepath.Join(stage, mvccV2FormatFile)); err == nil {
 		result, err := verifyPublishedMigration(ctx, source, stage, cut)
 		if err != nil {
 			return MemComparableMigrationResult{}, err
 		}
 		return publishMemComparableCandidate(ctx, groupDir, stage, final, result)
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return MemComparableMigrationResult{}, errors.WithStack(err)
 	}
 	if err := startMigrationCandidate(stage); err != nil {
@@ -168,12 +177,12 @@ func buildMemComparableCandidate(ctx context.Context, source *pebble.DB, stage s
 
 func publishMemComparableCandidate(ctx context.Context, groupDir, stage, final string, result MemComparableMigrationResult) (MemComparableMigrationResult, error) {
 	if err := ctx.Err(); err != nil {
-		return MemComparableMigrationResult{}, err
+		return MemComparableMigrationResult{}, errors.WithStack(err)
 	}
 	if err := syncPebbleDirectory(stage); err != nil {
 		return MemComparableMigrationResult{}, err
 	}
-	if err := os.Rename(stage, final); err != nil {
+	if err := atomicdir.RenameSibling(stage, final); err != nil {
 		return MemComparableMigrationResult{}, errors.WithStack(err)
 	}
 	if err := syncPebbleDirectory(groupDir); err != nil {
@@ -203,17 +212,26 @@ func checkPublishedMigrationFormat(dir string, expected MemComparableMigrationRe
 	return checkMigrationCandidateIndex(db, expected.Cut.AppliedIndex)
 }
 
+const (
+	mvccMigrationDirectoryMode = 0o700
+	mvccMigrationRecordMode    = 0o600
+)
+
 func startMigrationCandidate(path string) error {
 	exists, err := migrationDirectoryExists(path)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		if err := os.Mkdir(path, 0o700); err != nil {
+		if err := atomicdir.Mkdir(path, mvccMigrationDirectoryMode); err != nil {
 			return errors.WithStack(err)
 		}
 		return writeMigrationFile(path, mvccV2BuildFile, []byte(mvccV2BuildIntent))
 	}
+	return resetMigrationCandidate(path)
+}
+
+func resetMigrationCandidate(path string) error {
 	files, err := os.ReadDir(path)
 	if err != nil {
 		return errors.WithStack(err)
@@ -227,19 +245,13 @@ func startMigrationCandidate(path string) error {
 		return errors.Wrap(err, "read MVCC build ownership marker")
 	}
 	if string(intent) != mvccV2BuildIntent {
-		if len(files) != 1 || !bytes.HasPrefix([]byte(mvccV2BuildIntent), intent) {
-			return errors.New("MVCC migration build directory has no valid ownership marker")
-		}
-		if err := os.Remove(marker); err != nil {
-			return errors.WithStack(err)
-		}
-		return writeMigrationFile(path, mvccV2BuildFile, []byte(mvccV2BuildIntent))
+		return repairPartialMigrationMarker(path, len(files), intent)
 	}
 	// Keep the ownership marker while discarding a partial Pebble image. A
 	// second crash during cleanup can therefore resume the same cleanup.
 	for _, file := range files {
 		if file.Name() != mvccV2BuildFile {
-			if err := os.RemoveAll(filepath.Join(path, file.Name())); err != nil {
+			if err := atomicdir.RemoveAll(filepath.Join(path, file.Name())); err != nil {
 				return errors.WithStack(err)
 			}
 		}
@@ -247,16 +259,26 @@ func startMigrationCandidate(path string) error {
 	return syncPebbleDirectory(path)
 }
 
+func repairPartialMigrationMarker(path string, files int, intent []byte) error {
+	if files != 1 || !bytes.HasPrefix([]byte(mvccV2BuildIntent), intent) {
+		return errors.New("MVCC migration build directory has no valid ownership marker")
+	}
+	if err := atomicdir.Remove(filepath.Join(path, mvccV2BuildFile)); err != nil {
+		return errors.WithStack(err)
+	}
+	return writeMigrationFile(path, mvccV2BuildFile, []byte(mvccV2BuildIntent))
+}
+
 func readMigrationSmallFile(path string) ([]byte, error) {
 	const maxSize = 4096
-	info, err := os.Lstat(path)
+	info, err := atomicdir.Lstat(path)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if !info.Mode().IsRegular() || info.Size() > maxSize {
-		return nil, errors.Newf("invalid migration record %s", path)
+		return nil, errors.WithStack(errors.Newf("invalid migration record %s", path))
 	}
-	f, err := os.Open(path)
+	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -268,7 +290,7 @@ func readMigrationSmallFile(path string) ([]byte, error) {
 }
 
 func writeMigrationFile(dir, name string, body []byte) error {
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := atomicdir.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mvccMigrationRecordMode)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -290,7 +312,7 @@ func writeMigrationFormat(dir string, result MemComparableMigrationResult) error
 	if err := writeMigrationFile(dir, tmp, data); err != nil {
 		return err
 	}
-	if err := os.Rename(filepath.Join(dir, tmp), filepath.Join(dir, mvccV2FormatFile)); err != nil {
+	if err := atomicdir.RenameSibling(filepath.Join(dir, tmp), filepath.Join(dir, mvccV2FormatFile)); err != nil {
 		return errors.WithStack(err)
 	}
 	return syncPebbleDirectory(dir)
@@ -335,7 +357,7 @@ func copyMigrationRows(ctx context.Context, source *pebble.DB, stage string, cut
 	}
 	result.SourceDigest = hex.EncodeToString(digest.Sum(nil))
 	if err := batch.Commit(pebble.Sync); err != nil {
-		return result, err
+		return result, errors.WithStack(err)
 	}
 	return result, errors.WithStack(dest.Flush())
 }
@@ -383,7 +405,7 @@ func scanMigrationDB(ctx context.Context, db *pebble.DB, row func(key, value []b
 	defer func() { err = errors.Join(err, it.Close()) }()
 	for valid := it.First(); valid; valid = it.Next() {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errors.WithStack(err)
 		}
 		if _, hasRange := it.HasPointAndRange(); hasRange {
 			return errors.New("MVCC migration encountered an unsupported Pebble range key")
@@ -438,7 +460,7 @@ func verifyMigrationCandidate(ctx context.Context, source *pebble.DB, path strin
 		return err
 	}
 	if rows != result.Rows {
-		return errors.Newf("v2 migration candidate row count %d differs from source %d", rows, result.Rows)
+		return errors.WithStack(errors.Newf("v2 migration candidate row count %d differs from source %d", rows, result.Rows))
 	}
 	result.CandidateBytes = size
 	result.CandidateDigest = hex.EncodeToString(digest.Sum(nil))

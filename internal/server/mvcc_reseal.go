@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
@@ -50,7 +51,7 @@ func loadMVCCResealConfig(path, raftDir, raftID string) (*mvccResealConfig, erro
 }
 
 func readMVCCResealConfig(path string) (*mvccResealConfig, error) {
-	f, err := os.Open(path)
+	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

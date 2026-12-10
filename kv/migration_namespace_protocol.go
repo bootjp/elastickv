@@ -104,12 +104,12 @@ func (f *kvFSM) stageNamespaceWithLearners(ctx context.Context, index, ts uint64
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return applier.ApplyRaftEntry(ctx, index, func(ctx context.Context) error {
+	return errors.WithStack(applier.ApplyRaftEntry(ctx, index, func(ctx context.Context) error {
 		if err := f.stageLearnerSnapshotRequests(ctx, index, members, learners); err != nil {
 			return err
 		}
 		return f.store.ApplyMutationsRaftAt(ctx, mutation, nil, ts, ts, index)
-	})
+	}))
 }
 
 // RecordAppliedNamespaceConfiguration is called on the serial Raft apply loop,

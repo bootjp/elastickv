@@ -50,11 +50,19 @@ func (i *Internal) confirmMVCCHistoryHold(ctx context.Context, req *pb.CleanupMi
 		}
 		return i.reclaimMVCCHistory(ctx, req, *request.Reclamation)
 	}
-	if err != nil || req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED ||
-		request.Hold.Source.JobID != req.GetJobId() || request.Hold.Source.SourceGroupID != i.migrationExportGroupID ||
-		request.Hold.PrepareIndex != 0 || request.Hold.Floor != 0 || (!request.Release && request.OldestRequiredTS == 0) {
+	if err != nil || !i.validMVCCHistoryHoldRequest(req, request) {
 		return nil, errors.Join(kv.ErrInvalidRequest, err)
 	}
+	return i.confirmOrReleaseMVCCHistoryHold(ctx, request)
+}
+
+func (i *Internal) validMVCCHistoryHoldRequest(req *pb.CleanupMigrationRequest, request MVCCHistoryHoldRequest) bool {
+	return req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED &&
+		request.Hold.Source.JobID == req.GetJobId() && request.Hold.Source.SourceGroupID == i.migrationExportGroupID &&
+		request.Hold.PrepareIndex == 0 && request.Hold.Floor == 0 && (request.Release || request.OldestRequiredTS != 0)
+}
+
+func (i *Internal) confirmOrReleaseMVCCHistoryHold(ctx context.Context, request MVCCHistoryHoldRequest) (*pb.CleanupMigrationResponse, error) {
 	if err := i.verifyInternalLeader(ctx); err != nil {
 		return nil, err
 	}
@@ -104,7 +112,7 @@ func (i *Internal) startOrReadMVCCHistoryHold(ctx context.Context, reader store.
 ) (store.MVCCHistoryHold, error) {
 	hold, _, present, err := reader.ReadMVCCHistoryHold(ctx)
 	if err != nil {
-		return hold, err
+		return hold, errors.WithStack(err)
 	}
 	if !present && !request.Release {
 		if err := i.proposeMVCCHistoryHold(ctx, kv.MVCCHistoryHoldCommand{Hold: request.Hold, Phase: store.MVCCHistoryPrepare}); err != nil {
@@ -112,7 +120,7 @@ func (i *Internal) startOrReadMVCCHistoryHold(ctx context.Context, reader store.
 		}
 		hold, _, present, err = reader.ReadMVCCHistoryHold(ctx)
 		if err != nil {
-			return hold, err
+			return hold, errors.WithStack(err)
 		}
 	}
 	if request.Release {
@@ -160,7 +168,7 @@ func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.
 func (i *Internal) proposeMVCCHistoryHold(ctx context.Context, command kv.MVCCHistoryHoldCommand) error {
 	payload, err := kv.MarshalMVCCHistoryHold(command)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	result, err := i.migrationProposer.ProposeAdmin(ctx, payload)
 	if err != nil {
@@ -242,11 +250,15 @@ func (i *Internal) probeMVCCHistoryHold(ctx context.Context, req *pb.ProbeMigrat
 	before := i.migrationAppliedConfigurationIndex()
 	hold, report, exists, err := reader.ReadMVCCHistoryHold(ctx)
 	if err != nil {
-		return nil, err
+		return nil, errors.WithStack(err)
 	}
 	after := i.migrationAppliedConfigurationIndex()
-	ready := exists && before == after && after == want.ConfigurationIndex && want.Source.SourceGroupID == i.migrationExportGroupID &&
-		want.Source.JobID == req.GetJobId() && hold.SameHistoryJob(want) && hold.PrepareIndex == want.PrepareIndex && hold.Floor == want.Floor
+	ready := exists && before == after && i.matchesMVCCHistoryProbe(req, want, hold, after)
 	return &pb.ProbeMigrationStateResponse{Ready: ready, AppliedConfigurationIndex: after, MvccHistoryReplica: replica.MVCCHistoryReplica(),
 		MvccHistoryPrepareIndex: hold.PrepareIndex, MvccHistoryPendingTs: report.Pending, MvccHistoryRetainedTs: report.Committed}, nil
+}
+
+func (i *Internal) matchesMVCCHistoryProbe(req *pb.ProbeMigrationStateRequest, want, hold store.MVCCHistoryHold, index uint64) bool {
+	return index == want.ConfigurationIndex && want.Source.SourceGroupID == i.migrationExportGroupID &&
+		want.Source.JobID == req.GetJobId() && hold.SameHistoryJob(want) && hold.PrepareIndex == want.PrepareIndex && hold.Floor == want.Floor
 }

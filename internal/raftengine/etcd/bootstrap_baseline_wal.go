@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
@@ -148,7 +149,7 @@ func verifyWALSegmentName(dir, name string) (uint64, error) {
 }
 
 func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) (uint32, error) {
-	f, err := os.Open(path)
+	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
@@ -352,7 +353,7 @@ func baselineEntryKind(entry *raftpb.Entry) (byte, error) {
 }
 
 func baselineRegularFile(path string) error {
-	info, err := os.Lstat(path)
+	info, err := atomicdir.Lstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -363,7 +364,7 @@ func baselineRegularFile(path string) error {
 }
 
 func baselineRegularDirectory(path string) error {
-	info, err := os.Lstat(path)
+	info, err := atomicdir.Lstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -421,7 +422,7 @@ func baselineHashFile(w io.Writer, path, name string) error {
 	if err := baselineRegularFile(path); err != nil {
 		return err
 	}
-	f, err := os.Open(path)
+	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return errors.WithStack(err)
 	}

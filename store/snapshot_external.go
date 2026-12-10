@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"os"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/emirpasic/gods/maps/treemap"
@@ -49,7 +49,7 @@ func validateRestoreTempDB(dir string, validate func(string) error) error {
 		return nil
 	}
 	if err := validate(dir); err != nil {
-		_ = os.RemoveAll(dir)
+		_ = atomicdir.RemoveAll(dir)
 		return err
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	etcdraft "go.etcd.io/raft/v3"
@@ -96,8 +97,8 @@ func writePendingLearnerRequest(t *testing.T, st store.MVCCStore, index uint64, 
 	body, err := json.Marshal([]raftengine.LearnerSnapshotRequest{request})
 	require.NoError(t, err)
 	key := []byte(store.RaftControlReceiptKeyPrefix + "mvcc/learner-bootstrap/v1")
-	require.NoError(t, st.(store.RaftEntryApplier).ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
-		return st.(store.RaftControlMetadataStore).StageRaftControlMetadata(ctx, key, body)
+	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
+		return testutil.RequireType[store.RaftControlMetadataStore](t, st).StageRaftControlMetadata(ctx, key, body)
 	}))
 }
 

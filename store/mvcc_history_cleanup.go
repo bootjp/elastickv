@@ -41,9 +41,7 @@ func (s *pebbleStore) ApplyMVCCCleanupPlan(ctx context.Context, opts CleanupVers
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if !exists || state.Done || state.Hold.Floor == 0 || opts.AppliedIndex <= plan.Hold.PrepareIndex ||
-		opts.JobID != plan.Hold.Source.JobID || !plan.Hold.samePreparation(state.Hold) || plan.Hold.Floor != state.Hold.Floor ||
-		!bytes.Equal(plan.Before, state.Cursor) {
+	if !exists || !matchesMVCCCleanupState(state, opts, plan) {
 		return CleanupVersionsResult{}, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
@@ -59,13 +57,19 @@ func (s *pebbleStore) ApplyMVCCCleanupPlan(ctx context.Context, opts CleanupVers
 	return result, nil
 }
 
+func matchesMVCCCleanupState(state mvccHistoryState, opts CleanupVersionsOptions, plan MVCCCleanupPlan) bool {
+	return !state.Done && state.Hold.Floor != 0 && opts.AppliedIndex > plan.Hold.PrepareIndex &&
+		opts.JobID == plan.Hold.Source.JobID && plan.Hold.samePreparation(state.Hold) &&
+		plan.Hold.Floor == state.Hold.Floor && bytes.Equal(plan.Before, state.Cursor)
+}
+
 func checkMVCCHistoryCleanup(opts CleanupVersionsOptions, plan MVCCCleanupPlan) (CleanupVersionsResult, error) {
 	result := CleanupVersionsResult{NextCursor: bytes.Clone(plan.Next), Done: plan.Done}
 	if opts.MaxVersions <= 0 || len(plan.Versions) > opts.MaxVersions {
 		return result, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	before, err := decodeExportCursor(plan.Before)
-	if err != nil || (before.hasKey && (!before.logical || before.tag != exportCursorTagEmitted)) {
+	if err != nil || !validMVCCPlanStartCursor(before) {
 		return result, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	maxBytes := opts.MaxBytes
@@ -80,22 +84,27 @@ func checkMVCCHistoryCleanup(opts CleanupVersionsOptions, plan MVCCCleanupPlan) 
 		result.DeletedBytes += row.Bytes
 		before = exportCursorPosition{key: row.Key, commitTS: row.CommitTS, hasKey: true}
 	}
-	if plan.Done && len(plan.Next) == 0 {
-		return result, nil
-	}
-	if plan.Done || len(plan.Versions) == 0 ||
-		!bytes.Equal(plan.Next, pebbleMemComparableKeys.encodeExportCursor(before.key, before.commitTS, exportCursorTagEmitted)) {
+	if !validMVCCPlanNextCursor(plan.Done, len(plan.Versions), plan.Next, before) {
 		return result, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	return result, nil
 }
 
+func validMVCCPlanStartCursor(pos exportCursorPosition) bool {
+	return !pos.hasKey || (pos.logical && pos.tag == exportCursorTagEmitted)
+}
+
+func validMVCCPlanNextCursor(done bool, rows int, next []byte, pos exportCursorPosition) bool {
+	if done {
+		return len(next) == 0
+	}
+	return rows != 0 && bytes.Equal(next, pebbleMemComparableKeys.encodeExportCursor(pos.key, pos.commitTS, exportCursorTagEmitted))
+}
+
 func checkMVCCCleanupVersion(opts CleanupVersionsOptions, hold MVCCHistoryHold, row MVCCCleanupVersion,
 	before exportCursorPosition, bytesRemaining uint64,
 ) error {
-	if row.AnchorTS <= row.CommitTS || row.AnchorTS > hold.Floor || row.Bytes > bytesRemaining ||
-		row.Bytes < versionExportSize(row.Key, 0) || beforeScanStart(row.Key, hold.Start) || pastScanEnd(row.Key, hold.End) ||
-		!afterMVCCPromotionCursor(MVCCPromotionVersion{Key: row.Key, CommitTS: row.CommitTS}, before) {
+	if !validMVCCCleanupVersion(hold, row, before, bytesRemaining) {
 		return errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	if opts.OnlineGuard != nil {
@@ -106,6 +115,12 @@ func checkMVCCCleanupVersion(opts CleanupVersionsOptions, hold MVCCHistoryHold, 
 		}
 	}
 	return nil
+}
+
+func validMVCCCleanupVersion(hold MVCCHistoryHold, row MVCCCleanupVersion, before exportCursorPosition, bytesRemaining uint64) bool {
+	return row.AnchorTS > row.CommitTS && row.AnchorTS <= hold.Floor && row.Bytes <= bytesRemaining &&
+		row.Bytes >= versionExportSize(row.Key, 0) && !beforeScanStart(row.Key, hold.Start) && !pastScanEnd(row.Key, hold.End) &&
+		afterMVCCPromotionCursor(MVCCPromotionVersion{Key: row.Key, CommitTS: row.CommitTS}, before)
 }
 
 func (s *pebbleStore) commitMVCCCleanupPlan(ctx context.Context, index uint64, state mvccHistoryState, plan MVCCCleanupPlan) error {

@@ -46,33 +46,42 @@ func startMVCCLearnerCompletionWatchers(ctx context.Context, eg *errgroup.Group,
 		if err != nil {
 			return err
 		}
-		trust, err := loadMVCCActivationTrust(os.Getenv(mvccActivationDirEnv), rt.Spec.ID)
-		if err != nil {
+		if err := startMVCCLearnerCompletionWatcher(ctx, eg, rt, proposerForGroup(rt, groups), connCache, replica, adminToken, key); err != nil {
 			return err
 		}
-		if trust == nil || !bytes.Equal(trust.Members[replica], key.Public().(ed25519.PublicKey)) {
-			return errors.New("MVCC learner signing key is not pinned for this replica")
-		}
-		reader, ok := rt.Engine.(mvccLearnerInstallReader)
-		if !ok {
-			return errors.New("Raft engine cannot report durable MVCC learner installs")
-		}
-		options := []kv.LeaderAdminProposerOption{kv.WithLeaderAdminToken(adminToken)}
-		if rt.BootstrapDomain != nil {
-			if rt.BootstrapNetwork == nil {
-				return errors.New("protected MVCC learner completion requires the protected peer network")
-			}
-			options = append(options, kv.WithLeaderAdminStartupControlRPC(rt.Spec.ID,
-				func(ctx context.Context, group uint64, address, method string, request, reply any) (bool, error) {
-					return true, rt.BootstrapNetwork.Control.Invoke(ctx, group, address, method, request, reply)
-				}))
-		}
-		proposer := kv.NewLeaderAdminProposer(rt.Engine, proposerForGroup(rt, groups), connCache, options...)
-		eg.Go(func() error {
-			watchMVCCLearnerCompletion(ctx, reader, proposer, key, rt.Spec.ID)
-			return nil
-		})
 	}
+	return nil
+}
+
+func startMVCCLearnerCompletionWatcher(ctx context.Context, eg *errgroup.Group, rt *clusterbootstrap.GroupRuntime,
+	local raftengine.Proposer, connCache *kv.GRPCConnCache, replica uint64, adminToken string, key ed25519.PrivateKey,
+) error {
+	trust, err := loadMVCCActivationTrust(os.Getenv(mvccActivationDirEnv), rt.Spec.ID)
+	if err != nil {
+		return err
+	}
+	if trust == nil || !bytes.Equal(trust.Members[replica], key[ed25519.SeedSize:]) {
+		return errors.New("MVCC learner signing key is not pinned for this replica")
+	}
+	reader, ok := rt.Engine.(mvccLearnerInstallReader)
+	if !ok {
+		return errors.New("Raft engine cannot report durable MVCC learner installs")
+	}
+	options := []kv.LeaderAdminProposerOption{kv.WithLeaderAdminToken(adminToken)}
+	if rt.BootstrapDomain != nil {
+		if rt.BootstrapNetwork == nil {
+			return errors.New("protected MVCC learner completion requires the protected peer network")
+		}
+		options = append(options, kv.WithLeaderAdminStartupControlRPC(rt.Spec.ID,
+			func(ctx context.Context, group uint64, address, method string, request, reply any) (bool, error) {
+				return true, rt.BootstrapNetwork.Control.Invoke(ctx, group, address, method, request, reply)
+			}))
+	}
+	proposer := kv.NewLeaderAdminProposer(rt.Engine, local, connCache, options...)
+	eg.Go(func() error {
+		watchMVCCLearnerCompletion(ctx, reader, proposer, key, rt.Spec.ID)
+		return nil
+	})
 	return nil
 }
 
@@ -104,16 +113,16 @@ func submitMVCCLearnerCompletion(ctx context.Context, reader mvccLearnerInstallR
 ) error {
 	proof, ready, err := reader.PendingMVCCLearnerInstall(ctx)
 	if err != nil || !ready {
-		return err
+		return errors.WithStack(err)
 	}
 	statement, err := kv.MVCCLearnerCompletionSigningBytes(proof)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	proof.Signature = ed25519.Sign(key, statement)
 	payload, err := kv.MarshalMVCCLearnerCompletion(proof)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	result, err := proposer.ProposeAdmin(ctx, payload)
 	if err != nil {

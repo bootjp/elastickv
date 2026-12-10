@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -92,7 +93,7 @@ func TestReceivedSnapshotRecoversAfterProcessCrash(t *testing.T) {
 			out, err := cmd.CombinedOutput()
 			var stopped *exec.ExitError
 			require.ErrorAs(t, err, &stopped, "%s", out)
-			require.Equal(t, syscall.SIGKILL, stopped.Sys().(syscall.WaitStatus).Signal(), "%s", out)
+			require.Equal(t, syscall.SIGKILL, testutil.RequireType[syscall.WaitStatus](t, stopped.Sys()).Signal(), "%s", out)
 
 			for range 2 {
 				checkSnapshotCrashRestart(t, dir, oldIndex, phase != "wal-marker-before-hard-state")
@@ -243,7 +244,7 @@ func checkSnapshotCrashRestart(t *testing.T, dir string, oldIndex uint64, useSna
 	defer func() { require.NoError(t, engine.Close()) }()
 	value, err := st.GetAt(t.Context(), []byte("key"), 2)
 	require.NoError(t, err)
-	index, present, err := cfg.StateMachine.(raftengine.AppliedIndexReader).LastAppliedIndex()
+	index, present, err := testutil.RequireType[raftengine.AppliedIndexReader](t, cfg.StateMachine).LastAppliedIndex()
 	require.NoError(t, err)
 	require.True(t, present)
 	if useSnapshot {

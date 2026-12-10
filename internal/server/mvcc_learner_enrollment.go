@@ -16,7 +16,10 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-const mvccRaftPeerAuthEnv = "ELASTICKV_MVCC_RAFT_PEER_AUTH"
+const (
+	mvccRaftPeerAuthEnv      = "ELASTICKV_MVCC_RAFT_PEER_AUTH"
+	mvccLearnerDirectoryMode = 0o700
+)
 
 func loadMVCCRaftPeerAuthentication(trust *mvccActivationTrust, group, member uint64) (*etcd.MVCCPeerAuthentication, error) {
 	if os.Getenv(mvccRaftPeerAuthEnv) != "1" || trust == nil {
@@ -30,7 +33,8 @@ func loadMVCCRaftPeerAuthentication(trust *mvccActivationTrust, group, member ui
 	if err != nil {
 		return nil, err
 	}
-	return etcd.NewMVCCPeerAuthentication(group, trust.Lineage, member, key, trust.Members)
+	authentication, err := etcd.NewMVCCPeerAuthentication(group, trust.Lineage, member, key, trust.Members)
+	return authentication, errors.WithStack(err)
 }
 
 type mvccLearnerEnrollment struct {
@@ -54,27 +58,46 @@ func dispatchMVCCLearnerProvision(args []string, diagnostics io.Writer) (err err
 		}
 		return errors.WithStack(err)
 	}
-	if *dir == "" || *provision == "" || *id == "" || *path == "" || flags.NArg() != 0 {
+	if flags.NArg() != 0 || !hasMVCCLearnerProvisionArguments(*dir, *provision, *id, *path) {
 		return errors.New("provision-mvcc-learner requires a new target, provision directory, Raft ID and enrollment")
 	}
 	if (*protectedPeers == "") != (*raftAddress == "") {
 		return errors.New("protected learner provisioning requires both its peer configuration directory and configured Raft address")
 	}
-	var enrollment mvccLearnerEnrollment
-	file, err := os.Open(*path)
+	enrollment, err := readMVCCLearnerEnrollment(*path)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
+	}
+	if err := verifyMVCCLearnerEnrollment(*id, enrollment); err != nil {
+		return err
+	}
+	return provisionMVCCLearnerEnrollment(*dir, *provision, *id, *raftAddress, *protectedPeers, enrollment)
+}
+
+func hasMVCCLearnerProvisionArguments(dir, provision, id, path string) bool {
+	return dir != "" && provision != "" && id != "" && path != ""
+}
+
+func readMVCCLearnerEnrollment(path string) (_ mvccLearnerEnrollment, err error) {
+	var enrollment mvccLearnerEnrollment
+	file, err := os.Open(path)
+	if err != nil {
+		return enrollment, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	decoder := json.NewDecoder(io.LimitReader(file, maxMVCCActivationArtifactBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&enrollment); err != nil {
-		return errors.WithStack(err)
+		return enrollment, errors.WithStack(err)
 	}
 	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
-		return errors.New("learner enrollment must contain one JSON object")
+		return enrollment, errors.New("learner enrollment must contain one JSON object")
 	}
-	peer := raftengine.DeriveNodeID(*id)
+	return enrollment, nil
+}
+
+func verifyMVCCLearnerEnrollment(id string, enrollment mvccLearnerEnrollment) error {
+	peer := raftengine.DeriveNodeID(id)
 	if enrollment.Request.Peer != peer {
 		return errors.New("learner enrollment identifies a different replica")
 	}
@@ -88,26 +111,34 @@ func dispatchMVCCLearnerProvision(args []string, diagnostics io.Writer) (err err
 	if auth, err := loadMVCCRaftPeerAuthentication(trust, enrollment.Request.Group, peer); err != nil || auth == nil {
 		return errors.Join(errors.New("learner enrollment requires the pinned local Raft signing key"), err)
 	}
-	if err := os.MkdirAll(*dir, 0o700); err != nil {
+	return nil
+}
+
+func provisionMVCCLearnerEnrollment(dir, provision, id, raftAddress, protectedPeers string, enrollment mvccLearnerEnrollment) (err error) {
+	if err := os.MkdirAll(dir, mvccLearnerDirectoryMode); err != nil {
 		return errors.WithStack(err)
 	}
-	owner, err := etcd.AcquireRaftDirectoryOwnership(*dir)
+	owner, err := etcd.AcquireRaftDirectoryOwnership(dir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, owner.Close()) }()
+	if protectedPeers != "" {
+		return provisionProtectedLearner(dir, provision, id, raftAddress, protectedPeers, owner, enrollment)
+	}
+	return errors.WithStack(etcd.ProvisionMVCCLearner(context.Background(), dir, provision, owner, enrollment.Request, enrollment.Activation, enrollment.SenderGenerations))
+}
+
+func provisionProtectedLearner(dir, provision, id, raftAddress, protectedPeers string, owner *etcd.RaftDirectoryOwnership, enrollment mvccLearnerEnrollment) error {
+	spec, err := clusterbootstrap.LoadGroupBootstrapSpec(id,
+		noderuntime.GroupSpec{ID: enrollment.Request.Group, Address: raftAddress}, dir, protectedPeers)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	baseline, err := loadProtectedMVCCLearnerBaseline(spec)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, owner.Close()) }()
-	if *protectedPeers != "" {
-		spec, err := clusterbootstrap.LoadGroupBootstrapSpec(*id,
-			noderuntime.GroupSpec{ID: enrollment.Request.Group, Address: *raftAddress}, *dir, *protectedPeers)
-		if err != nil {
-			return err
-		}
-		baseline, err := loadProtectedMVCCLearnerBaseline(spec)
-		if err != nil {
-			return err
-		}
-		return etcd.ProvisionProtectedMVCCLearner(context.Background(), *dir, *provision, owner, enrollment.Request,
-			enrollment.Activation, enrollment.SenderGenerations, baseline)
-	}
-	return etcd.ProvisionMVCCLearner(context.Background(), *dir, *provision, owner, enrollment.Request, enrollment.Activation, enrollment.SenderGenerations)
+	return errors.WithStack(etcd.ProvisionProtectedMVCCLearner(context.Background(), dir, provision, owner, enrollment.Request,
+		enrollment.Activation, enrollment.SenderGenerations, baseline))
 }

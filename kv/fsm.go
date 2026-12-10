@@ -286,7 +286,7 @@ func (f *kvFSM) SetDurableAppliedIndex(idx uint64) error {
 
 func (f *kvFSM) SyncRaftStartup() error {
 	if syncer, ok := f.store.(raftengine.StartupSyncer); ok {
-		return syncer.SyncRaftStartup()
+		return errors.WithStack(syncer.SyncRaftStartup())
 	}
 	return nil
 }
@@ -663,23 +663,37 @@ func (f *kvFSM) applyReservedOpcode(ctx context.Context, data []byte) (any, bool
 		return f.applySimpleControlOpcode(ctx, data), true
 	case isTwoGroupOpcode(data[0]):
 		return f.applyTwoGroupOpcode(ctx, data), true
-	case data[0] == raftEncodeMVCCPromotion:
-		return f.applyMVCCPromotionPlan(ctx, data[1:]), true
-	case data[0] == raftEncodeMVCCActivation:
-		return f.applyMVCCActivation(ctx, data), true
-	case data[0] == raftEncodeMVCCHistory:
-		return f.applyMVCCHistory(ctx, data[1:]), true
-	case data[0] == raftEncodeMVCCLearnerCompletion:
-		return f.applyMVCCLearnerCompletion(ctx, data), true
 	case data[0] == raftEncodeTTLInlineCapability:
 		return f.applyTTLInlineCapability(ctx, data[1:]), true
 	case data[0] >= fsmwire.OpEncryptionMin && data[0] <= fsmwire.OpEncryptionMax:
 		return f.applyEncryption(f.pendingApplyIdx, data[0], data[1:]), true
 	default:
-		if resp, handled := f.applyMigrationOpcode(ctx, data); handled {
-			return resp, true
-		}
-		return f.applyBackupOpcode(ctx, data[0], data[1:])
+		return f.applyMigrationOrBackupOpcode(ctx, data)
+	}
+}
+
+func (f *kvFSM) applyMigrationOrBackupOpcode(ctx context.Context, data []byte) (any, bool) {
+	if resp, handled := f.applyMVCCOpcode(ctx, data); handled {
+		return resp, true
+	}
+	if resp, handled := f.applyMigrationOpcode(ctx, data); handled {
+		return resp, true
+	}
+	return f.applyBackupOpcode(ctx, data[0], data[1:])
+}
+
+func (f *kvFSM) applyMVCCOpcode(ctx context.Context, data []byte) (any, bool) {
+	switch data[0] {
+	case raftEncodeMVCCPromotion:
+		return f.applyMVCCPromotionPlan(ctx, data[1:]), true
+	case raftEncodeMVCCActivation:
+		return f.applyMVCCActivation(ctx, data), true
+	case raftEncodeMVCCHistory:
+		return f.applyMVCCHistory(ctx, data[1:]), true
+	case raftEncodeMVCCLearnerCompletion:
+		return f.applyMVCCLearnerCompletion(ctx, data), true
+	default:
+		return nil, false
 	}
 }
 

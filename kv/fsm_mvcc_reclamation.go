@@ -45,36 +45,51 @@ func (f *kvFSM) applyMVCCHistoryReclamation(ctx context.Context, cmd MVCCHistory
 		return haltErr(errors.WithStack(store.ErrNotSupported))
 	}
 	reclaim := cmd.Reclamation
-	start, end := readinessRouteRange(reclaim.Key, nextScanCursor(reclaim.Key))
-	if bytes.Compare(start, reclaim.Hold.Start) < 0 ||
-		(reclaim.Hold.End != nil && (end == nil || bytes.Compare(end, reclaim.Hold.End) > 0)) {
+	if !withinMVCCHistoryReclamationRange(reclaim) {
 		return errors.WithStack(store.ErrMVCCHistoryRangeFence)
 	}
 	var err error
 	if reclaim.DeleteIndex == 0 {
-		if cmd.Configuration != reclaim.Hold.ConfigurationIndex || len(cmd.Acknowledgments) != 0 ||
-			!slices.Equal(cmd.DrainedReplicas, replicas) {
+		if !validMVCCHistoryReclamationStart(cmd, replicas) {
 			return errors.WithStack(ErrInvalidRequest)
 		}
 		reclaim.DeleteIndex = f.pendingApplyIdx
 		err = reclaimer.BeginMVCCHistoryReclamation(ctx, reclaim)
 	} else {
-		if len(cmd.DrainedReplicas) != 0 || len(cmd.Acknowledgments) != len(replicas) {
+		if !validMVCCHistoryReclamationAcks(cmd, replicas) {
 			return errors.WithStack(ErrInvalidRequest)
-		}
-		for j, replica := range replicas {
-			ack := cmd.Acknowledgments[j]
-			if ack.Replica != replica || ack.DeleteIndex != reclaim.DeleteIndex || ack.FSMGeneration == [16]byte{} {
-				return errors.WithStack(ErrInvalidRequest)
-			}
 		}
 		err = reclaimer.ReleaseMVCCHistoryReclamation(ctx, f.pendingApplyIdx, reclaim)
 	}
 	if errors.Is(err, store.ErrStaleMVCCHistoryHold) || errors.Is(err, store.ErrMVCCHistoryRangeFence) {
-		return err
+		return errors.WithStack(err)
 	}
 	if err != nil {
 		return haltErr(errors.Wrap(err, "apply MVCC history reclamation"))
 	}
 	return reclaim
+}
+
+func validMVCCHistoryReclamationStart(cmd MVCCHistoryReclamationCommand, replicas []uint64) bool {
+	return cmd.Configuration == cmd.Reclamation.Hold.ConfigurationIndex && len(cmd.Acknowledgments) == 0 &&
+		slices.Equal(cmd.DrainedReplicas, replicas)
+}
+
+func withinMVCCHistoryReclamationRange(reclaim store.MVCCHistoryReclamation) bool {
+	start, end := readinessRouteRange(reclaim.Key, nextScanCursor(reclaim.Key))
+	return bytes.Compare(start, reclaim.Hold.Start) >= 0 &&
+		(reclaim.Hold.End == nil || (end != nil && bytes.Compare(end, reclaim.Hold.End) <= 0))
+}
+
+func validMVCCHistoryReclamationAcks(cmd MVCCHistoryReclamationCommand, replicas []uint64) bool {
+	if len(cmd.DrainedReplicas) != 0 || len(cmd.Acknowledgments) != len(replicas) {
+		return false
+	}
+	for j, replica := range replicas {
+		ack := cmd.Acknowledgments[j]
+		if ack.Replica != replica || ack.DeleteIndex != cmd.Reclamation.DeleteIndex || ack.FSMGeneration == [16]byte{} {
+			return false
+		}
+	}
+	return true
 }

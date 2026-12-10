@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
@@ -25,7 +25,7 @@ const mvccWALRedoPrefix = ".mvcc-wal-redo-"
 // existing commit or prepare must always go through recover.
 func (j *mvccWALJournal) initialize(ctx context.Context) error {
 	for _, name := range []string{mvccWALCommitFile, mvccWALPrepareFile} {
-		if _, err := os.Lstat(filepath.Join(j.dir, name)); !os.IsNotExist(err) {
+		if _, err := atomicdir.Lstat(filepath.Join(j.dir, name)); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("WAL journal already has recovery records or cannot be inspected")
 		}
 	}
@@ -143,7 +143,7 @@ func removeRetiredWALStages(dir string) error {
 }
 
 func isRetiredWALStage(name string) bool {
-	return name == mvccReceivedWALDir || name == raftengine.SnapshotGenerationSwapDir || strings.HasPrefix(name, mvccWALRedoPrefix)
+	return name == mvccReceivedWALDir || name == atomicdir.SnapshotGenerationSwapDir || strings.HasPrefix(name, mvccWALRedoPrefix)
 }
 
 func (j *mvccWALJournal) replayWALStage(ctx context.Context, stage string, p mvccWALPreparation, identity *WALIdentity) error {
@@ -251,21 +251,11 @@ func recoverStartupWALJournal(cfg OpenConfig) error {
 	if err := cfg.directoryOwnership.verify(cfg.DataDir); err != nil {
 		return err
 	}
-	bound := journal.certificate.binding
-	if bound.Group != cfg.GroupID || bound.Replica != cfg.NodeID {
-		return errors.New("authenticated WAL journal identifies a different Raft replica")
+	if err := journal.validateStartupBinding(cfg); err != nil {
+		return err
 	}
 	ctx := context.Background()
 	journal.certificate.encryption = MVCCRecoveryEncryption{Cipher: cfg.RaftCipher, RaftCutoverIndex: orInertCutover(cfg.RaftCutoverIndex)()}
-	receipt := journal.certificate.receipt
-	expected := receipt.learnerWALIdentity()
-	if expected == nil && receipt.Protected != (WALIdentity{}) {
-		expected = &receipt.Protected
-	}
-	if cfg.namespaceRecovery != nil || (cfg.NativeIdentity == nil) != (expected == nil) ||
-		(expected != nil && *cfg.NativeIdentity != *expected) {
-		return errors.New("protected groups require a recovery provision tied to the accepted baseline")
-	}
 	if journal.introduction != nil {
 		if journal.certificate.receipt.Enrollment.Peer != 0 {
 			if err := journal.publishInitialLearnerWAL(ctx); err != nil {
@@ -277,6 +267,23 @@ func recoverStartupWALJournal(cfg OpenConfig) error {
 		}
 	}
 	return errors.Wrap(journal.recover(ctx, cfg.NativeIdentity), "recover authenticated WAL journal before replay")
+}
+
+func (journal *mvccWALJournal) validateStartupBinding(cfg OpenConfig) error {
+	bound := journal.certificate.binding
+	if bound.Group != cfg.GroupID || bound.Replica != cfg.NodeID {
+		return errors.New("authenticated WAL journal identifies a different Raft replica")
+	}
+	receipt := journal.certificate.receipt
+	expected := receipt.learnerWALIdentity()
+	if expected == nil && receipt.Protected != (WALIdentity{}) {
+		expected = &receipt.Protected
+	}
+	if cfg.namespaceRecovery != nil || (cfg.NativeIdentity == nil) != (expected == nil) ||
+		(expected != nil && *cfg.NativeIdentity != *expected) {
+		return errors.New("protected groups require a recovery provision tied to the accepted baseline")
+	}
+	return nil
 }
 
 func recoverAuthenticatedMVCCWAL(cfg OpenConfig) error {
@@ -313,7 +320,7 @@ func bindMVCCWALJournal(disk *diskState, journal *mvccWALJournal) error {
 
 func rejectUnconfiguredMVCCWALJournal(dir string) error {
 	for _, name := range []string{mvccWALCommitFile, mvccWALPrepareFile} {
-		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+		if _, err := atomicdir.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			if err != nil {
 				return errors.WithStack(err)
 			}

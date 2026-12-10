@@ -119,6 +119,19 @@ func (e *Engine) publishRecoveredAdmission() error {
 		// closed until the verified snapshot generation replaces it.
 		return nil
 	}
+	state, err := e.recoveredAdmissionState()
+	if err != nil {
+		return err
+	}
+	// Seed A from actual native authority only after the durable recovery prefix
+	// has been verified, and release A before policy/owner publication callbacks.
+	if err := e.withNative(context.Background(), nil, func() error { return nil }); err != nil {
+		return err
+	}
+	return errors.WithStack(e.recoveredAdmission(state))
+}
+
+func (e *Engine) recoveredAdmissionState() (RecoveredState, error) {
 	e.storage.Lock()
 	hardState, confState, err := e.storage.InitialState()
 	if err == nil {
@@ -127,29 +140,24 @@ func (e *Engine) publishRecoveredAdmission() error {
 	}
 	e.storage.Unlock()
 	if err != nil {
-		return errors.WithStack(err)
+		return RecoveredState{}, errors.WithStack(err)
 	}
 	snapshot, err := e.storage.Snapshot()
 	if err != nil {
-		return errors.WithStack(err)
+		return RecoveredState{}, errors.WithStack(err)
 	}
 	if !validRecoveryPrefix(hardState, confState, e.applied, e.currentConfigIndex(), snapshot.GetMetadata().GetIndex()) {
-		return errors.New("native recovery admission prefix is not reconciled")
+		return RecoveredState{}, errors.New("native recovery admission prefix is not reconciled")
 	}
 	peers, err := snapshotPeerInventory(e.peers, confState)
 	if err != nil {
-		return err
+		return RecoveredState{}, err
 	}
 	state := RecoveredState{identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
 		hardState: hardState, confState: confState,
 		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers}
 	state.hardState, state.confState = state.HardState(), state.ConfState()
-	// Seed A from actual native authority only after the durable recovery prefix
-	// has been verified, and release A before policy/owner publication callbacks.
-	if err := e.withNative(context.Background(), nil, func() error { return nil }); err != nil {
-		return err
-	}
-	return errors.WithStack(e.recoveredAdmission(state))
+	return state, nil
 }
 
 func validRecoveryPrefix(hardState *raftpb.HardState, confState *raftpb.ConfState, applied, configIndex, snapshotIndex uint64) bool {

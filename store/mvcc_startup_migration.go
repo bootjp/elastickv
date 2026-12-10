@@ -7,8 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
-	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -50,11 +50,15 @@ func (s *pebbleStore) CompleteMVCCStartupMigration(ctx context.Context, cut MVCC
 	return s.convertActiveMemComparable(ctx, cut)
 }
 
+func validMVCCStartupCut(cut MVCCStartupCut) bool {
+	return cut.Activation.valid() && cut.Commit >= cut.Activation.Index && cut.WALDigest != [sha256.Size]byte{}
+}
+
 func (s *pebbleStore) validateMVCCStartupCut(ctx context.Context, cut MVCCStartupCut) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	if !cut.Activation.valid() || cut.Commit < cut.Activation.Index || cut.WALDigest == [sha256.Size]byte{} {
+	if !validMVCCStartupCut(cut) {
 		return errors.New("MVCC startup migration requires a verified committed activation and WAL cut")
 	}
 	a, present, err := s.readMVCCActivation(s.db)
@@ -110,7 +114,7 @@ func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCSt
 }
 
 func (s *pebbleStore) copyRaftGenerationStamp(candidate string) error {
-	name := raftengine.SnapshotGenerationFile
+	name := atomicdir.SnapshotGenerationFile
 	body, err := readMigrationSmallFile(filepath.Join(s.dir, name))
 	if os.IsNotExist(errors.UnwrapAll(err)) {
 		return nil

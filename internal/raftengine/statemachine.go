@@ -72,14 +72,6 @@ type IndexedSnapshotCommitRestorer interface {
 	RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commit func() error) error
 }
 
-// SnapshotGenerationFile is local recovery metadata. It is kept beside the FSM
-// files and is never included in the replicated snapshot payload.
-const SnapshotGenerationFile = "ELASTICKV-RAFT-SNAPSHOT-GENERATION"
-
-// SnapshotGenerationSwapDir retains the other FSM directory until the Raft
-// recovery owner durablely verifies and publishes the selected generation.
-const SnapshotGenerationSwapDir = ".mvcc-fsm-exchange"
-
 // SnapshotGenerationRestorer durably installs the authenticated generation
 // stamp and indexed snapshot in one directory exchange. It holds the FSM
 // reader fence through completion of the selected WAL.

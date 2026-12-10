@@ -26,37 +26,43 @@ const mvccRecoveryProvisionDirEnv = "ELASTICKV_MVCC_RECOVERY_PROVISION_DIR"
 // DispatchMVCCMigration handles the offline preparation mode before the server
 // opens any listeners.
 func DispatchMVCCMigration(args []string, output, diagnostics io.Writer) (bool, error) {
-	if len(args) > 0 && args[0] == "provision-mvcc-learner" {
-		return true, dispatchMVCCLearnerProvision(args[1:], diagnostics)
-	}
-	if len(args) > 0 && args[0] == "provision-mvcc-recovery" {
-		return true, dispatchMVCCRecoveryProvision(args[1:], diagnostics)
-	}
-	if len(args) > 0 && args[0] == "sign-mvcc-activation" {
-		return true, dispatchSignMVCCActivation(args[1:], output, diagnostics)
-	}
-	if len(args) == 0 || args[0] != "prepare-mvcc-v2" {
+	if len(args) == 0 {
 		return false, nil
 	}
+	switch args[0] {
+	case "provision-mvcc-learner":
+		return true, dispatchMVCCLearnerProvision(args[1:], diagnostics)
+	case "provision-mvcc-recovery":
+		return true, dispatchMVCCRecoveryProvision(args[1:], diagnostics)
+	case "sign-mvcc-activation":
+		return true, dispatchSignMVCCActivation(args[1:], output, diagnostics)
+	case "prepare-mvcc-v2":
+		return true, dispatchPrepareMVCCMigration(args, output, diagnostics)
+	default:
+		return false, nil
+	}
+}
+
+func dispatchPrepareMVCCMigration(args []string, output, diagnostics io.Writer) error {
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	dir := flags.String("raft-data-dir", "", "Local Raft group directory containing fsm.db, snap and wal")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return true, nil
+			return nil
 		}
-		return true, err
+		return errors.WithStack(err)
 	}
 	if *dir == "" || flags.NArg() != 0 {
-		return true, errors.New("prepare-mvcc-v2 requires --raft-data-dir")
+		return errors.New("prepare-mvcc-v2 requires --raft-data-dir")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	result, err := prepareOfflineMVCCMigration(ctx, filepath.Clean(*dir))
 	if err != nil {
-		return true, err
+		return err
 	}
-	return true, errors.WithStack(json.NewEncoder(output).Encode(result))
+	return errors.WithStack(json.NewEncoder(output).Encode(result))
 }
 
 func dispatchMVCCRecoveryProvision(args []string, diagnostics io.Writer) error {
@@ -112,12 +118,12 @@ func (o offlineMVCCKeys) load(ctx context.Context) (result etcd.MVCCRecoveryEncr
 func provisionOfflineMVCCRecovery(ctx context.Context, dir, provisionDir, id string, keys offlineMVCCKeys, protectedConfig ...string) (err error) {
 	owner, err := etcd.AcquireRaftDirectoryOwnership(dir)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, owner.Close()) }()
 	marker, exists, err := noderuntime.ReadRaftEngineMarkerFence(filepath.Join(dir, noderuntime.RaftEngineMarkerFile))
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	if !exists || marker.Engine != noderuntime.RaftEngineEtcd {
 		return errors.New("MVCC recovery provisioning requires an existing etcd group")
@@ -128,7 +134,7 @@ func provisionOfflineMVCCRecovery(ctx context.Context, dir, provisionDir, id str
 	}
 	a, err := store.ProbeOfflineMVCCActivation(filepath.Join(dir, "fsm.db"), crypto.Cipher)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	entry := raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}
 	if len(protectedConfig) != 0 && protectedConfig[0] != "" {
@@ -142,7 +148,7 @@ func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id stri
 ) error {
 	config, err := clusterbootstrap.LoadBootstrapPeerConfig(filepath.Join(configDir, fmt.Sprintf("group-%d.json", activation.Group)))
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	if config.Local.Cluster != activation.Lineage {
 		return errors.New("protected MVCC activation does not match the native Raft lineage")
@@ -150,31 +156,32 @@ func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id stri
 	group := noderuntime.GroupSpec{ID: activation.Group, Address: config.Local.Address}
 	spec, err := clusterbootstrap.LoadGroupBootstrapSpec(id, group, dir, configDir)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	protected, err := loadProtectedMVCCStartup(ctx, spec, owner)
 	if err != nil {
 		return err
 	}
-	return etcd.ProvisionProtectedMVCCRecovery(ctx, dir, provision, owner, protected.archive, entry, crypto)
+	return errors.WithStack(etcd.ProvisionProtectedMVCCRecovery(ctx, dir, provision, owner, protected.archive, entry, crypto))
 }
 
 func prepareOfflineMVCCMigration(ctx context.Context, dir string) (result store.MemComparableMigrationResult, err error) {
 	ownership, err := etcd.AcquireOfflineBaselineOwnership(dir)
 	if err != nil {
-		return result, err
+		return result, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, ownership.Close()) }()
 	marker, exists, err := noderuntime.ReadRaftEngineMarkerFence(filepath.Join(dir, noderuntime.RaftEngineMarkerFile))
 	if err != nil {
-		return result, err
+		return result, errors.WithStack(err)
 	}
 	if !exists || marker.Engine != noderuntime.RaftEngineEtcd {
 		return result, errors.New("preparing a v2 candidate requires an existing etcd group")
 	}
 	index, digest, err := etcd.ReadOfflineMVCCMigrationCut(ctx, dir, ownership)
 	if err != nil {
-		return result, err
+		return result, errors.WithStack(err)
 	}
-	return store.PrepareMemComparableMigration(ctx, dir, store.MemComparableMigrationCut{AppliedIndex: index, RaftDigest: digest})
+	prepared, err := store.PrepareMemComparableMigration(ctx, dir, store.MemComparableMigrationCut{AppliedIndex: index, RaftDigest: digest})
+	return prepared, errors.WithStack(err)
 }

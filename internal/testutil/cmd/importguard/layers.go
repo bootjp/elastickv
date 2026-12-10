@@ -142,15 +142,18 @@ var layerRules = []layerRule{
 var importAllowlists = []layerRule{
 	{Dir: "jepsen/tools/write-skew-wal", Only: []string{"proto"}, Why: "offline Jepsen WAL diagnostics decode protocol records without depending on server wiring"},
 	{Dir: "internal/loadtest", Exact: true, Only: []string{"proto"}, Why: "the production load client uses only the public wire API"},
+	// Shared primitives. Neither package depends on another module package.
+	{Dir: "internal/atomicdir", Only: []string{}, Why: "atomic directory exchange and snapshot generation paths are filesystem primitives"},
+	{Dir: "internal/memcomparable", Only: []string{}, Why: "ordered byte segments are shared by storage and protocol encoders"},
 	// Data plane, bottom up.
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},
-	{Dir: "store", Only: []string{"internal/encryption", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
+	{Dir: "store", Only: []string{"internal/atomicdir", "internal/encryption", "internal/memcomparable", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
 	{Dir: "distribution", Exact: true, Only: []string{"internal/fskeys", "internal/s3keys", "proto", "store"}, Why: "the route catalog sits on storage, below the coordinator"},
 	{Dir: "internal/raftengine", Exact: true, Only: []string{"internal/monoclock"}, Why: "the engine-neutral interface knows nothing of a backend or the state machine"},
 	{
 		Dir: "internal/raftengine/etcd",
 		Only: []string{
-			"internal", "internal/encryption", "internal/monoclock", "internal/pathsafety", "internal/peersession",
+			"internal", "internal/atomicdir", "internal/encryption", "internal/monoclock", "internal/pathsafety", "internal/peersession",
 			"internal/raftbootstrap", "internal/raftengine", "internal/rawtrace", "proto",
 		},
 		Why: "the etcd backend replicates opaque entries over authenticated peer sessions",
@@ -169,7 +172,7 @@ var importAllowlists = []layerRule{
 	{
 		Dir: "adapter",
 		Only: []string{
-			"distribution", "internal", "internal/admin", "internal/backup", "internal/encryption", "internal/fskeys",
+			"distribution", "internal", "internal/admin", "internal/backup", "internal/encryption", "internal/fskeys", "internal/memcomparable",
 			"internal/peersession", "internal/raftadmin", "internal/raftbootstrap", "internal/raftengine",
 			"internal/rawtrace", "internal/s3keys", "keyviz", "kv", "monitoring", "proto", "store",
 		},

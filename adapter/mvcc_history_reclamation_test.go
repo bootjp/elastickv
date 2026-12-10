@@ -7,6 +7,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -45,19 +46,19 @@ func setupReclamationReplica(t *testing.T, conf raftengine.NativeConfiguration, 
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("hidden value"), 1, 0))
 	require.NoError(t, st.DeleteAt(ctx, []byte("b"), hold.Floor))
-	require.NoError(t, st.(store.RaftEntryApplier).ApplyRaftEntry(ctx, 8, func(tx context.Context) error {
-		return st.(store.MVCCActivationStore).StageMVCCActivation(tx, store.MVCCActivation{
+	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, 8, func(tx context.Context) error {
+		return testutil.RequireType[store.MVCCActivationStore](t, st).StageMVCCActivation(tx, store.MVCCActivation{
 			Group: hold.Source.SourceGroupID, Index: 8, ConfigurationIndex: conf.Index, Term: 2,
 			Lineage: [16]byte{1}, EntryDigest: [32]byte{2},
 		})
 	}))
 	prepared := hold
 	prepared.Floor = 0
-	_, err = st.(store.MVCCHistoryRetainer).ApplyMVCCHistoryHold(ctx, 9, prepared, store.MVCCHistoryPrepare)
+	_, err = testutil.RequireType[store.MVCCHistoryRetainer](t, st).ApplyMVCCHistoryHold(ctx, 9, prepared, store.MVCCHistoryPrepare)
 	require.NoError(t, err)
-	_, err = st.(store.MVCCHistoryRetainer).ApplyMVCCHistoryHold(ctx, 10, hold, store.MVCCHistoryConfirm)
+	_, err = testutil.RequireType[store.MVCCHistoryRetainer](t, st).ApplyMVCCHistoryHold(ctx, 10, hold, store.MVCCHistoryConfirm)
 	require.NoError(t, err)
-	require.NoError(t, st.(store.MigrationTargetReadinessRaftWriter).ApplyTargetStagedReadinessAt(ctx, store.TargetStagedReadinessState{
+	require.NoError(t, testutil.RequireType[store.MigrationTargetReadinessRaftWriter](t, st).ApplyTargetStagedReadinessAt(ctx, store.TargetStagedReadinessState{
 		JobID: hold.Source.JobID, MigrationJobID: hold.Source.JobID, Armed: true, SourceReadFence: true, SourceWriteFence: true,
 		MinWriteTSExclusive: hold.Floor, RetentionPinTS: hold.Floor, RouteStart: hold.Start, RouteEnd: hold.End,
 	}, 11))
@@ -82,14 +83,14 @@ func TestMVCCHistoryReclamationRequiresDrainAndCurrentReplicaReceipts(t *testing
 	}, ConfigurationIndex: conf.Index, PrepareIndex: 9, Floor: 10, Start: []byte("b"), End: []byte("c")}
 	voter := setupReclamationReplica(t, conf, 1, hold)
 	learner := setupReclamationReplica(t, conf, 2, hold)
-	voter.runtime.StaticLeaderView.StateValue = raftengine.StateLeader
+	voter.runtime.StateValue = raftengine.StateLeader
 	index := uint64(11)
 	voter.runtime.ProposeFunc = func(_ context.Context, data []byte) (*raftengine.ProposalResult, error) {
 		index++
 		var leaderResponse any
 		for _, node := range []reclamationReplicaFixture{voter, learner} {
-			native := node.fsm.(raftengine.ApplyNativeConfigurationAware)
-			node.fsm.(raftengine.ApplyIndexAware).SetApplyIndex(index)
+			native := testutil.RequireType[raftengine.ApplyNativeConfigurationAware](t, node.fsm)
+			testutil.RequireType[raftengine.ApplyIndexAware](t, node.fsm).SetApplyIndex(index)
 			native.SetApplyNativeConfiguration(conf)
 			response := node.fsm.Apply(data)
 			native.ClearApplyNativeConfiguration()

@@ -10,6 +10,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -97,9 +98,9 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, st.Close()) }()
-	var backend store.MVCCStore = st
+	var backend = st
 	if mode == "cut" {
-		backend = waitingLearnerPowerCutStore{st.(waitingLearnerSnapshotStore)}
+		backend = waitingLearnerPowerCutStore{testutil.RequireType[waitingLearnerSnapshotStore](t, st)}
 	}
 	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, commit uint64) ([32]byte, error) {
 		return recovery.VerifyStartup(marker.Group, marker.Index, marker.Term, commit, marker.Lineage, marker.EntryDigest)
@@ -170,18 +171,18 @@ func submitProtectedLearnerFixtureSnapshot(t *testing.T, engine *Engine, source 
 	require.NoError(t, err)
 	// The manifest and policy keys share the same identity suffix.
 	manifestKey := append([]byte("B/activation/"), policyKey[len("P/"):]...)
-	metadata := st.(store.RaftControlMetadataStore)
-	require.NoError(t, st.(store.RaftEntryApplier).ApplyRaftEntry(ctx, source.Activation.Index, func(ctx context.Context) error {
-		return st.(store.MVCCActivationStore).StageMVCCActivation(ctx, source.Activation)
+	metadata := testutil.RequireType[store.RaftControlMetadataStore](t, st)
+	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, source.Activation.Index, func(ctx context.Context) error {
+		return testutil.RequireType[store.MVCCActivationStore](t, st).StageMVCCActivation(ctx, source.Activation)
 	}))
-	require.NoError(t, st.(store.RaftEntryApplier).ApplyRaftEntry(ctx, request.AddedIndex-1, func(ctx context.Context) error {
+	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, request.AddedIndex-1, func(ctx context.Context) error {
 		if err := metadata.StageRaftControlMetadata(ctx, policyKey, rawPolicy); err != nil {
 			return err
 		}
 		return metadata.StageRaftControlMetadata(ctx, manifestKey, rawManifest)
 	}))
 	writePendingLearnerRequest(t, st, request.AddedIndex, request)
-	require.NoError(t, kv.NewKvFSMWithHLC(st, nil).(raftengine.AppliedConfigurationAware).RecordAppliedConfiguration(request.AddedIndex))
+	require.NoError(t, testutil.RequireType[raftengine.AppliedConfigurationAware](t, kv.NewKvFSMWithHLC(st, nil)).RecordAppliedConfiguration(request.AddedIndex))
 	sourceFSM := kv.NewKvFSMWithHLC(st, kv.NewHLC())
 	waiting := *engine.awaitingMVCCLearner.Load()
 	conf := &raftpb.ConfState{Voters: policy.Configuration.State.Voters, Learners: []uint64{member.ID}}
@@ -191,10 +192,10 @@ func submitProtectedLearnerFixtureSnapshot(t *testing.T, engine *Engine, source 
 	wrong.protected.Preparation[0] ^= 1
 	require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
 	wrong = waiting
-	wrong.protected.Member.PublicKeyDigest[0] ^= 1
+	wrong.protected.MemberKey[0] ^= 1
 	require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
 	wrong = waiting
-	wrong.protected.Floor.Generation++
+	wrong.protected.MinimumPolicyGeneration++
 	require.ErrorIs(t, wrong.verifyCandidate(sourceFSM, request.Minimum, native), raftbootstrap.ErrInconsistent)
 	handle, err := sourceFSM.Snapshot()
 	require.NoError(t, err)

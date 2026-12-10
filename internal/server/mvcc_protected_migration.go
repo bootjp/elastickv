@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -56,8 +57,9 @@ func loadProtectedMVCCLearnerBaseline(spec *clusterbootstrap.GroupBootstrapSpec)
 		return etcd.MVCCProtectedLearnerBaseline{}, err
 	}
 	local := spec.Config.Local
-	return etcd.VerifyMVCCProtectedLearnerBaseline(spec.Intent, manifest,
+	baseline, err := etcd.VerifyMVCCProtectedLearnerBaseline(spec.Intent, manifest,
 		raftbootstrap.Member{ID: local.Member, Address: local.Address, PublicKeyDigest: local.Key})
+	return baseline, errors.WithStack(err)
 }
 
 func loadProtectedMVCCBaseline(spec *clusterbootstrap.GroupBootstrapSpec) (raftbootstrap.BaselineManifest, error) {
@@ -73,7 +75,7 @@ func loadProtectedMVCCBaseline(spec *clusterbootstrap.GroupBootstrapSpec) (raftb
 }
 
 func readMVCCProtectedBaseline(path string) (raftbootstrap.BaselineManifest, error) {
-	file, err := os.Open(path)
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return raftbootstrap.BaselineManifest{}, errors.WithStack(err)
 	}
@@ -82,5 +84,6 @@ func readMVCCProtectedBaseline(path string) (raftbootstrap.BaselineManifest, err
 	if err != nil {
 		return raftbootstrap.BaselineManifest{}, errors.WithStack(err)
 	}
-	return raftbootstrap.ParseBaselineManifest(raw)
+	manifest, err := raftbootstrap.ParseBaselineManifest(raw)
+	return manifest, errors.WithStack(err)
 }

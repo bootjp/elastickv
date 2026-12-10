@@ -1082,7 +1082,7 @@ func (t *GRPCTransport) checkStartupIngress() error {
 	blocked := t.startupIngressBlocked
 	t.mu.RUnlock()
 	if blocked {
-		return status.Error(codes.Unavailable, "etcd raft local startup is incomplete")
+		return errors.WithStack(status.Error(codes.Unavailable, "etcd raft local startup is incomplete"))
 	}
 	return nil
 }

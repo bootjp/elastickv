@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -174,7 +175,7 @@ func (f pebbleKeyFormat) maxEncodedKeySize() int {
 // detectPebbleKeyFormat checks the durable declaration. The caller opens
 // Pebble with the declared comparer to validate that both agree.
 func detectPebbleKeyFormat(dir string) (pebbleKeyFormat, error) {
-	if _, err := os.Lstat(filepath.Join(dir, mvccV2FormatFile)); err != nil {
+	if _, err := atomicdir.Lstat(filepath.Join(dir, mvccV2FormatFile)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return pebbleLegacyKeys, nil
 		}

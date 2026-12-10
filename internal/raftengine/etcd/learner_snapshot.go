@@ -66,6 +66,12 @@ func (e *Engine) reloadLearnerSnapshotDemand() error {
 		return errors.WithStack(err)
 	}
 	e.learnerRequests = requests
+	e.recordLearnerSnapshotDemand(requests)
+	e.learnerRequestTerm = status.GetTerm()
+	return nil
+}
+
+func (e *Engine) recordLearnerSnapshotDemand(requests []raftengine.LearnerSnapshotRequest) {
 	for _, request := range requests {
 		if !e.isLearnerNode[request.Peer] {
 			continue
@@ -79,8 +85,6 @@ func (e *Engine) reloadLearnerSnapshotDemand() error {
 		e.snapshotDemandByPeer[request.Peer] = max(e.snapshotDemandByPeer[request.Peer], request.Minimum)
 		e.snapshotMemberSince[request.Peer] = max(e.snapshotMemberSince[request.Peer], request.AddedIndex)
 	}
-	e.learnerRequestTerm = status.GetTerm()
-	return nil
 }
 
 type learnerSnapshotSend struct {
@@ -99,11 +103,7 @@ func (e *Engine) sendPendingLearnerSnapshots(available uint64) error {
 	}
 	now := time.Now()
 	for _, request := range e.learnerRequests {
-		if request.Minimum > available || !e.isLearnerNode[request.Peer] || e.snapshotMemberSince[request.Peer] != request.AddedIndex {
-			continue
-		}
-		sent := e.learnerSnapshotSends[request.Peer]
-		if sent.term == status.GetTerm() && sent.participation == request.Participation && now.Sub(sent.time) < snapshotTransferRetryDelay {
+		if !e.shouldSendLearnerSnapshot(request, available, status.GetTerm(), now) {
 			continue
 		}
 		if err := e.requestLearnerSnapshot(request, status.GetTerm(), now); err != nil {
@@ -111,6 +111,14 @@ func (e *Engine) sendPendingLearnerSnapshots(available uint64) error {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) shouldSendLearnerSnapshot(request raftengine.LearnerSnapshotRequest, available, term uint64, now time.Time) bool {
+	if request.Minimum > available || !e.isLearnerNode[request.Peer] || e.snapshotMemberSince[request.Peer] != request.AddedIndex {
+		return false
+	}
+	sent := e.learnerSnapshotSends[request.Peer]
+	return sent.term != term || sent.participation != request.Participation || now.Sub(sent.time) >= snapshotTransferRetryDelay
 }
 
 func (e *Engine) requestLearnerSnapshot(request raftengine.LearnerSnapshotRequest, term uint64, now time.Time) error {
@@ -228,6 +236,18 @@ func (e *Engine) snapshotContextForTerm(term uint64) context.Context {
 func (e *Engine) recordSnapshotMemberChanges(index uint64, previous, current *raftpb.ConfState) {
 	before := namespaceApplyMembers(confStateValue(previous))
 	after := namespaceApplyMembers(confStateValue(current))
+	e.pruneSnapshotMembers(after)
+	for _, id := range after {
+		if !slices.Contains(before, id) {
+			if e.snapshotMemberSince == nil {
+				e.snapshotMemberSince = make(map[uint64]uint64)
+			}
+			e.snapshotMemberSince[id] = index
+		}
+	}
+}
+
+func (e *Engine) pruneSnapshotMembers(after []uint64) {
 	for id := range e.snapshotMemberSince {
 		if !slices.Contains(after, id) {
 			delete(e.snapshotMemberSince, id)
@@ -246,14 +266,6 @@ func (e *Engine) recordSnapshotMemberChanges(index uint64, previous, current *ra
 	for id := range e.learnerSnapshotSends {
 		if !slices.Contains(after, id) {
 			delete(e.learnerSnapshotSends, id)
-		}
-	}
-	for _, id := range after {
-		if !slices.Contains(before, id) {
-			if e.snapshotMemberSince == nil {
-				e.snapshotMemberSince = make(map[uint64]uint64)
-			}
-			e.snapshotMemberSince[id] = index
 		}
 	}
 }

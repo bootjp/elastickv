@@ -19,8 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
-	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
@@ -449,20 +449,18 @@ func newPebbleStoreInFormat(dir string, format pebbleKeyFormat, opts ...PebbleSt
 	}
 	s.db, s.cache = db, cache
 
-	// cleanupOnInitFail closes the just-opened DB and releases this open's
-	// borrowed cache reference when a metadata scan fails. Also nil out the
-	// store pointers so a zero-valued pebbleStore does not retain stale refs.
-	cleanupOnInitFail := func() {
+	if err := s.initializeOpenedPebbleStore(); err != nil {
 		_ = db.Close()
 		cache.Unref()
-		s.db = nil
-		s.cache = nil
+		return nil, err
 	}
+	return s, nil
+}
 
+func (s *pebbleStore) initializeOpenedPebbleStore() error {
 	index, err := s.loadMVCCActivationIndex()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	s.mvccActivationIndex.Store(index)
 
@@ -472,41 +470,35 @@ func newPebbleStoreInFormat(dir string, format pebbleKeyFormat, opts ...PebbleSt
 	// watermark for OCC would skip conflict scans incorrectly.
 	maxTS, err := s.findMaxCommitTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	minRetainedTS, err := s.findMinRetainedTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	pendingMinRetainedTS, err := s.findPendingMinRetainedTS()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	readinessStates, err := s.loadMigrationServingMetadata()
 	if err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	s.lastCommitTS = maxTS
 	s.minRetainedTS = minRetainedTS
 	s.pendingMinRetainedTS = pendingMinRetainedTS
 	s.migrationReadinessCache = readinessStates
 	if err := s.loadMVCCReclamations(); err != nil {
-		cleanupOnInitFail()
-		return nil, err
+		return err
 	}
 	// A backup is only stale after the live directory has opened and its
 	// metadata has been read successfully. Before this point it is the recovery
 	// source for a process crash between the two restore renames.
-	if err := cleanupPebbleRestoreBackups(dir); err != nil {
-		cleanupOnInitFail()
-		return nil, err
+	if err := cleanupPebbleRestoreBackups(s.dir); err != nil {
+		return err
 	}
 
-	return s, nil
+	return nil
 }
 
 func openPebbleStoreDB(dir string, format pebbleKeyFormat, encrypted bool) (*pebble.DB, *pebble.Cache, error) {
@@ -3072,11 +3064,22 @@ func (s *pebbleStore) compact(ctx context.Context, minTS uint64, scanLimit int) 
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
+	if err := s.checkCompactionHistoryHold(); err != nil {
+		return err
+	}
+	return s.compactLocked(ctx, minTS, scanLimit)
+}
+
+func (s *pebbleStore) checkCompactionHistoryHold() error {
 	if _, held, err := s.readMVCCHistoryHold(); err != nil {
 		return err
 	} else if held {
 		return errors.WithStack(ErrMVCCHistoryHeld)
 	}
+	return nil
+}
+
+func (s *pebbleStore) compactLocked(ctx context.Context, minTS uint64, scanLimit int) error {
 	for {
 		pending, committed := s.compactionWatermarks()
 		resumingPending := pending > committed
@@ -3397,7 +3400,7 @@ func (s *pebbleStore) replaceWithEmptyDB(commit *snapshotRestoreCommit) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	defer func() { _ = atomicdir.RemoveAll(tmpDir) }()
 	opts, cache := defaultPebbleOptionsWithCache(s.cipher != nil)
 	defer cache.Unref()
 	opts.Comparer = s.keys.comparer()
@@ -3448,7 +3451,7 @@ func (s *pebbleStore) restorePebbleNativeAtomic(r io.Reader, validate func(strin
 	}
 
 	if err := writeNativeSnapshotToTempDir(r, tmpDir, ts, s.cipher != nil); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		_ = atomicdir.RemoveAll(tmpDir)
 		return err
 	}
 
@@ -3480,7 +3483,7 @@ func makeSiblingTempDir(dir, tag string) (string, error) {
 	if err != nil {
 		return "", errors.WithStack(err)
 	}
-	if err := os.Remove(tmpDir); err != nil {
+	if err := atomicdir.Remove(tmpDir); err != nil {
 		return "", errors.WithStack(err)
 	}
 	return tmpDir, nil
@@ -3565,7 +3568,7 @@ func readStreamingMVCCRestoreHeader(r io.Reader) (io.Reader, hash.Hash32, uint32
 
 func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash32, expectedChecksum uint32, meta streamingMVCCRestoreMetadata, disableCompression bool) (string, error) {
 	tmpDir := filepath.Clean(dir) + ".restore-tmp"
-	if err := os.RemoveAll(tmpDir); err != nil {
+	if err := atomicdir.RemoveAll(tmpDir); err != nil {
 		return "", errors.WithStack(err)
 	}
 	opts, cache := defaultPebbleOptionsWithCache(disableCompression)
@@ -3580,7 +3583,7 @@ func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash3
 	defer cache.Unref()
 	cleanupTmp := func() {
 		_ = tmpDB.Close()
-		_ = os.RemoveAll(tmpDir)
+		_ = atomicdir.RemoveAll(tmpDir)
 	}
 
 	if err := writeMVCCEntriesToDB(body, tmpDB); err != nil {
@@ -3596,7 +3599,7 @@ func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash3
 		return "", err
 	}
 	if err := tmpDB.Close(); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		_ = atomicdir.RemoveAll(tmpDir)
 		return "", errors.WithStack(err)
 	}
 	return tmpDir, nil
@@ -3654,7 +3657,7 @@ func (s *pebbleStore) swapInTempDBWithMetadata(tmpDir string, expected *pebbleSn
 }
 
 func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	defer func() { _ = atomicdir.RemoveAll(tmpDir) }()
 	expected, err := s.prepareSnapshotSwap(tmpDir, expected, commit)
 	if err != nil {
 		return err
@@ -3675,15 +3678,19 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 		}
 		return errors.WithStack(commit.complete())
 	}
+	return s.swapSnapshotWithBackup(tmpDir, keys, expected)
+}
+
+func (s *pebbleStore) swapSnapshotWithBackup(tmpDir string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata) error {
 	parent := filepath.Dir(s.dir)
 	backupDir, err := makeSiblingTempDir(s.dir, "restore-backup")
 	if err != nil {
-		_ = os.RemoveAll(tmpDir)
+		_ = atomicdir.RemoveAll(tmpDir)
 		return err
 	}
 	if err := s.db.Close(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		_ = os.RemoveAll(backupDir)
+		_ = atomicdir.RemoveAll(tmpDir)
+		_ = atomicdir.RemoveAll(backupDir)
 		return errors.WithStack(err)
 	}
 	if s.cache != nil {
@@ -3701,7 +3708,7 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 	if err := s.reloadInstalledSnapshot(expected); err != nil {
 		return errors.Join(err, s.restoreSwapBackup(backupDir, oldKeys))
 	}
-	if err := os.RemoveAll(backupDir); err != nil {
+	if err := atomicdir.RemoveAll(backupDir); err != nil {
 		s.log.Warn("failed to remove restore backup", "path", backupDir, "error", err)
 	}
 	return nil
@@ -3729,26 +3736,10 @@ func (s *pebbleStore) reloadInstalledSnapshot(expected *pebbleSnapshotMetadata) 
 }
 
 func (s *pebbleStore) prepareSnapshotSwap(dir string, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (*pebbleSnapshotMetadata, error) {
-	if commit != nil && commit.index != 0 {
-		if err := s.prepareSnapshotAppliedIndex(dir, commit.index); err != nil {
-			return nil, err
-		}
-		if expected != nil {
-			updated := *expected
-			updated.AppliedIndex = commit.index
-			updated.AppliedIndexPresent = true
-			expected = &updated
-		}
-	}
-	if commit != nil && commit.tail != nil {
+	if commit != nil {
 		var err error
-		expected, err = s.applySnapshotCandidateTail(dir, *commit.tail)
+		expected, err = s.stageSnapshotCommit(dir, expected, commit)
 		if err != nil {
-			return nil, err
-		}
-	}
-	if commit != nil && len(commit.stamp) != 0 {
-		if err := writeMigrationFile(dir, raftengine.SnapshotGenerationFile, commit.stamp); err != nil {
 			return nil, err
 		}
 	}
@@ -3763,16 +3754,43 @@ func (s *pebbleStore) prepareSnapshotSwap(dir string, expected *pebbleSnapshotMe
 	return expected, nil
 }
 
+func (s *pebbleStore) stageSnapshotCommit(dir string, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (*pebbleSnapshotMetadata, error) {
+	if commit.index != 0 {
+		if err := s.prepareSnapshotAppliedIndex(dir, commit.index); err != nil {
+			return nil, err
+		}
+		if expected != nil {
+			updated := *expected
+			updated.AppliedIndex = commit.index
+			updated.AppliedIndexPresent = true
+			expected = &updated
+		}
+	}
+	if commit.tail != nil {
+		var err error
+		expected, err = s.applySnapshotCandidateTail(dir, *commit.tail)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(commit.stamp) != 0 {
+		if err := writeMigrationFile(dir, atomicdir.SnapshotGenerationFile, commit.stamp); err != nil {
+			return nil, err
+		}
+	}
+	return expected, nil
+}
+
 func (s *pebbleStore) renameSnapshotDirs(tmpDir, backupDir, parent string, keys pebbleKeyFormat) error {
 	oldKeys := s.keys
-	if err := os.Rename(s.dir, backupDir); err != nil {
-		_ = os.RemoveAll(backupDir)
+	if err := atomicdir.RenameSibling(s.dir, backupDir); err != nil {
+		_ = atomicdir.RemoveAll(backupDir)
 		return errors.Join(errors.WithStack(err), s.reopenStoreDB(s.dir))
 	}
 	if err := syncPebbleDirectory(parent); err != nil {
 		return errors.Join(err, s.restoreSwapBackup(backupDir, oldKeys))
 	}
-	if err := os.Rename(tmpDir, s.dir); err != nil {
+	if err := atomicdir.RenameSibling(tmpDir, s.dir); err != nil {
 		return errors.Join(errors.WithStack(err), s.restoreSwapBackup(backupDir, oldKeys))
 	}
 	s.keys = keys
@@ -3807,8 +3825,8 @@ func (s *pebbleStore) restoreSwapBackup(backupDir string, oldKeys pebbleKeyForma
 		s.cache.Unref()
 		s.cache = nil
 	}
-	removeErr := os.RemoveAll(s.dir)
-	renameErr := os.Rename(backupDir, s.dir)
+	removeErr := atomicdir.RemoveAll(s.dir)
+	renameErr := atomicdir.RenameSibling(backupDir, s.dir)
 	if renameErr != nil {
 		return errors.Join(errors.WithStack(cleanupErr), errors.WithStack(removeErr), errors.WithStack(renameErr))
 	}

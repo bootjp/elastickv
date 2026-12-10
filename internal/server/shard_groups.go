@@ -234,115 +234,27 @@ func (b shardGroupBuilder) buildDataGroup(
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to create fsm store dir for group %d", group.ID)
 	}
-	var ownership *etcdraftengine.RaftDirectoryOwnership
-	var mvccRecovery *etcdraftengine.MVCCRecovery
-	var protectedMVCC *protectedMVCCStartup
-	trust, err := loadMVCCActivationTrust(os.Getenv(mvccActivationDirEnv), group.ID)
+	recovery, err := b.prepareDataGroupMVCC(dir, group.ID, bootstrapSpec)
 	if err != nil {
-		return nil, nil, errors.Wrapf(err, "load MVCC activation for group %d", group.ID)
+		return nil, nil, err
 	}
-	var transferred bool
-	if native, ok := b.factory.(*etcdraftengine.Factory); ok {
-		ownership, err = etcdraftengine.AcquireRaftDirectoryOwnership(dir)
-		if err != nil {
-			return nil, nil, errors.Wrapf(err, "lock Raft directory before recovering FSM for group %d", group.ID)
-		}
-		defer func() {
-			if !transferred {
-				_ = ownership.Close()
-			}
-		}()
-		auth, err := loadMVCCRaftPeerAuthentication(trust, group.ID, raftengine.DeriveNodeID(b.raftID))
-		if err != nil {
-			return nil, nil, err
-		}
-		native = native.WithDirectoryOwnership(ownership).WithMVCCPeerAuthentication(auth)
-		b.factory = native
-		provisionDir := os.Getenv(mvccRecoveryProvisionDirEnv)
-		mvccRecovery, err = etcdraftengine.OpenMVCCRecovery(dir, provisionDir, group.ID,
-			raftengine.DeriveNodeID(b.raftID), ownership)
-		if err != nil {
-			return nil, nil, errors.Wrapf(err, "load MVCC recovery provision for group %d", group.ID)
-		}
-		if mvccRecovery != nil && mvccRecovery.HasProtectedLearnerEnrollment() {
-			if bootstrapSpec == nil || trust == nil || auth == nil || trust.Lineage != bootstrapSpec.Intent.Identity.Cluster {
-				return nil, nil, errors.New("protected learner requires its configured protection and Raft peer authentication")
-			}
-			baseline, err := loadProtectedMVCCLearnerBaseline(bootstrapSpec)
-			if err != nil {
-				return nil, nil, err
-			}
-			identity, err := mvccRecovery.ProtectedLearnerIdentity(baseline)
-			if err != nil {
-				return nil, nil, err
-			}
-			spec := *bootstrapSpec
-			spec.LearnerRecovery = &identity
-			bootstrapSpec = &spec
-		} else if bootstrapSpec != nil && (trust != nil || mvccRecovery != nil) {
-			if trust == nil || trust.Lineage != bootstrapSpec.Intent.Identity.Cluster {
-				return nil, nil, errors.New("protected MVCC activation trust must match the accepted Raft lineage")
-			}
-			protectedMVCC, err = loadProtectedMVCCStartup(context.Background(), bootstrapSpec, ownership)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if mvccRecovery != nil {
-			if protectedMVCC != nil {
-				if err := mvccRecovery.VerifyProtectedBaseline(protectedMVCC.archive); err != nil {
-					return nil, nil, err
-				}
-			}
-			b.factory = native.WithMVCCRecovery(mvccRecovery)
-		}
-	}
-	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
-		return nil, nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group.ID)
-	}
-	openStore := store.NewPebbleStore
-	if mvccRecovery != nil {
-		openStore = store.OpenRecoveredRaftPebbleStore
-		if mvccRecovery.HasLearnerEnrollment() {
-			openStore = store.OpenWaitingRaftPebbleStore
-		}
-	}
-	storeOptions := b.dataGroupPebbleOptions()
-	if protectedMVCC != nil {
-		storeOptions = append(storeOptions, protectedMVCC.option)
-	}
-	if b.mvccReseal != nil {
-		storeOptions = append(storeOptions, store.WithMVCCResealEpochProvider(
-			b.mvccReseal.provider(b.keystore, raftengine.DeriveNodeID(b.raftID), group.ID)))
-	}
-	st, err := openStore(filepath.Join(dir, "fsm.db"), storeOptions...)
+	defer recovery.closeOwner()
+	st, err := b.openDataGroupFSMStore(dir, group.ID, recovery)
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to open pebble fsm store for group %d", group.ID)
 	}
+	b.factory, bootstrapSpec = recovery.factory, recovery.bootstrap
 	factory, err := clusterbootstrap.BootstrapFactoryForGroup(b.factory, bootstrapSpec, st)
 	if err != nil {
 		_ = st.Close()
 		return nil, nil, errors.WithStack(err)
 	}
-	reg, err := store.WriterRegistryFor(st)
+	applier, err := b.dataGroupEncryptionApplier(st, group.ID)
 	if err != nil {
 		_ = st.Close()
-		return nil, nil, errors.Wrapf(err, "failed to construct writer registry for group %d", group.ID)
+		return nil, nil, err
 	}
-	applierOpts := encryptionwiring.ApplierOptionsFor(b.kekWrapper, b.keystore, b.sidecarPath, b.encWiring)
-	if b.mvccReseal != nil {
-		if err := b.mvccReseal.verifyOldRegistrations(b.sidecarPath, reg); err != nil {
-			_ = st.Close()
-			return nil, nil, err
-		}
-		applierOpts = append(applierOpts, encryption.WithReservedMVCCWriters(b.mvccReseal.ReservedWriters))
-	}
-	applier, err := encryption.NewApplier(reg, applierOpts...)
-	if err != nil {
-		_ = st.Close()
-		return nil, nil, errors.Wrapf(err, "failed to construct encryption applier for group %d", group.ID)
-	}
-	sm := b.newDataGroupFSM(st, applier, group.ID, bootstrapSpec, mvccRecovery, trust)
+	sm := b.newDataGroupFSM(st, applier, group.ID, bootstrapSpec, recovery.provision, recovery.trust)
 	inner, err := noderuntime.BuildRuntimeForGroup(
 		b.raftID, group, b.raftDir, b.multi, bootstrap,
 		bootstrapServers, bootstrapSeed,
@@ -352,9 +264,9 @@ func (b shardGroupBuilder) buildDataGroup(
 		_ = st.Close()
 		return nil, nil, errors.Wrapf(err, "failed to start raft group %d", group.ID)
 	}
-	if ownership != nil {
-		inner.CloseDirectoryOwner = ownership.Close
-		transferred = true
+	if recovery.owner != nil {
+		inner.CloseDirectoryOwner = recovery.owner.Close
+		recovery.owner = nil
 	}
 	runtime := &clusterbootstrap.GroupRuntime{GroupRuntime: inner}
 	// Every group goes through the wrap-aware proposer so HLC renewals and
@@ -370,6 +282,138 @@ func (b shardGroupBuilder) buildDataGroup(
 		kv.WithTTLInlineCapabilityAdmission(capability),
 	)
 	return runtime, sg, nil
+}
+
+type dataGroupMVCCStartup struct {
+	factory   raftengine.Factory
+	bootstrap *clusterbootstrap.GroupBootstrapSpec
+	trust     *mvccActivationTrust
+	owner     *etcdraftengine.RaftDirectoryOwnership
+	provision *etcdraftengine.MVCCRecovery
+	protected *protectedMVCCStartup
+}
+
+func (r *dataGroupMVCCStartup) closeOwner() {
+	if r.owner != nil {
+		_ = r.owner.Close()
+	}
+}
+
+func (b shardGroupBuilder) prepareDataGroupMVCC(dir string, group uint64, spec *clusterbootstrap.GroupBootstrapSpec) (result dataGroupMVCCStartup, err error) {
+	result.factory, result.bootstrap = b.factory, spec
+	result.trust, err = loadMVCCActivationTrust(os.Getenv(mvccActivationDirEnv), group)
+	if err != nil {
+		return result, errors.Wrapf(err, "load MVCC activation for group %d", group)
+	}
+	native, ok := b.factory.(*etcdraftengine.Factory)
+	if !ok {
+		return result, nil
+	}
+	result.owner, err = etcdraftengine.AcquireRaftDirectoryOwnership(dir)
+	if err != nil {
+		return result, errors.Wrapf(err, "lock Raft directory before recovering FSM for group %d", group)
+	}
+	defer func() {
+		if err != nil {
+			result.closeOwner()
+		}
+	}()
+	member := raftengine.DeriveNodeID(b.raftID)
+	auth, err := loadMVCCRaftPeerAuthentication(result.trust, group, member)
+	if err != nil {
+		return result, err
+	}
+	native = native.WithDirectoryOwnership(result.owner).WithMVCCPeerAuthentication(auth)
+	result.factory = native
+	result.provision, err = etcdraftengine.OpenMVCCRecovery(dir, os.Getenv(mvccRecoveryProvisionDirEnv), group, member, result.owner)
+	if err != nil {
+		return result, errors.Wrapf(err, "load MVCC recovery provision for group %d", group)
+	}
+	if err = result.prepareProtectedRecovery(auth); err != nil {
+		return result, err
+	}
+	if result.provision != nil {
+		result.factory = native.WithMVCCRecovery(result.provision)
+	}
+	return result, nil
+}
+
+func (r *dataGroupMVCCStartup) prepareProtectedRecovery(auth *etcdraftengine.MVCCPeerAuthentication) error {
+	if r.provision != nil && r.provision.HasProtectedLearnerEnrollment() {
+		return r.prepareProtectedLearner(auth)
+	}
+	if r.bootstrap == nil || (r.trust == nil && r.provision == nil) {
+		return nil
+	}
+	if r.trust == nil || r.trust.Lineage != r.bootstrap.Intent.Identity.Cluster {
+		return errors.New("protected MVCC activation trust must match the accepted Raft lineage")
+	}
+	var err error
+	r.protected, err = loadProtectedMVCCStartup(context.Background(), r.bootstrap, r.owner)
+	if err != nil {
+		return err
+	}
+	if r.provision != nil {
+		return errors.WithStack(r.provision.VerifyProtectedBaseline(r.protected.archive))
+	}
+	return nil
+}
+
+func (r *dataGroupMVCCStartup) prepareProtectedLearner(auth *etcdraftengine.MVCCPeerAuthentication) error {
+	if r.bootstrap == nil || r.trust == nil || auth == nil || r.trust.Lineage != r.bootstrap.Intent.Identity.Cluster {
+		return errors.New("protected learner requires its configured protection and Raft peer authentication")
+	}
+	baseline, err := loadProtectedMVCCLearnerBaseline(r.bootstrap)
+	if err != nil {
+		return err
+	}
+	identity, err := r.provision.ProtectedLearnerIdentity(baseline)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	spec := *r.bootstrap
+	spec.LearnerRecovery = &identity
+	r.bootstrap = &spec
+	return nil
+}
+
+func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recovery dataGroupMVCCStartup) (store.MVCCStore, error) {
+	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
+		return nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group)
+	}
+	openStore := store.NewPebbleStore
+	if recovery.provision != nil {
+		openStore = store.OpenRecoveredRaftPebbleStore
+		if recovery.provision.HasLearnerEnrollment() {
+			openStore = store.OpenWaitingRaftPebbleStore
+		}
+	}
+	options := b.dataGroupPebbleOptions()
+	if recovery.protected != nil {
+		options = append(options, recovery.protected.option)
+	}
+	if b.mvccReseal != nil {
+		options = append(options, store.WithMVCCResealEpochProvider(
+			b.mvccReseal.provider(b.keystore, raftengine.DeriveNodeID(b.raftID), group)))
+	}
+	st, err := openStore(filepath.Join(dir, "fsm.db"), options...)
+	return st, errors.WithStack(err)
+}
+
+func (b shardGroupBuilder) dataGroupEncryptionApplier(st store.MVCCStore, group uint64) (*encryption.Applier, error) {
+	reg, err := store.WriterRegistryFor(st)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to construct writer registry for group %d", group)
+	}
+	options := encryptionwiring.ApplierOptionsFor(b.kekWrapper, b.keystore, b.sidecarPath, b.encWiring)
+	if b.mvccReseal != nil {
+		if err := b.mvccReseal.verifyOldRegistrations(b.sidecarPath, reg); err != nil {
+			return nil, err
+		}
+		options = append(options, encryption.WithReservedMVCCWriters(b.mvccReseal.ReservedWriters))
+	}
+	applier, err := encryption.NewApplier(reg, options...)
+	return applier, errors.Wrapf(err, "failed to construct encryption applier for group %d", group)
 }
 
 func (b shardGroupBuilder) newDataGroupFSM(st store.MVCCStore, applier *encryption.Applier, groupID uint64,

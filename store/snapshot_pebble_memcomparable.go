@@ -6,8 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
-	"os"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -26,12 +26,12 @@ func (s *pebbleStore) publishLegacySnapshotDB(dir string, expected *pebbleSnapsh
 	if s.keys == pebbleLegacyKeys {
 		return s.swapInTempDBWithMetadata(dir, expected, commit)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	defer func() { _ = atomicdir.RemoveAll(dir) }()
 	replacement, err := makeSiblingTempDir(s.dir, "snapshot-v2")
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(replacement) }()
+	defer func() { _ = atomicdir.RemoveAll(replacement) }()
 	if err := s.translateLegacySnapshot(dir, replacement); err != nil {
 		return err
 	}
@@ -125,7 +125,7 @@ func (s *pebbleStore) prepareSnapshotAppliedIndex(dir string, index uint64) (err
 		return err
 	}
 	if have > index {
-		return errors.Newf("snapshot FSM applied index %d exceeds Raft snapshot index %d", have, index)
+		return errors.WithStack(errors.Newf("snapshot FSM applied index %d exceeds Raft snapshot index %d", have, index))
 	}
 	if present && have == index {
 		return nil
@@ -144,7 +144,7 @@ func (s *pebbleStore) restoreMemComparableNative(r io.Reader, ts uint64, validat
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	defer func() { _ = atomicdir.RemoveAll(dir) }()
 	var reseal *mvccResealSession
 	if keys == pebbleLegacyKeys {
 		reseal, err = s.reserveMVCCSnapshotReseal(s.db, s.keys)

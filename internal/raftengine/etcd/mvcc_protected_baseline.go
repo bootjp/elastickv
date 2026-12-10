@@ -29,8 +29,7 @@ func VerifyMVCCProtectedLearnerBaseline(intent raftbootstrap.Intent, manifest ra
 	if _, err := raftbootstrap.MarshalIntent(intent); err != nil {
 		return result, errors.WithStack(err)
 	}
-	if intent.BaselineKind != raftbootstrap.Accepted || intent.Floor.ActivationIndex == 0 ||
-		member.ID == 0 || member.Address == "" || member.PublicKeyDigest == [32]byte{} {
+	if !isProtectedLearnerDestination(intent, member) {
 		return result, errors.New("protected learner requires an activated accepted baseline")
 	}
 	for _, original := range intent.Baseline.Members {
@@ -52,6 +51,11 @@ func VerifyMVCCProtectedLearnerBaseline(intent raftbootstrap.Intent, manifest ra
 		return result, err
 	}
 	return MVCCProtectedLearnerBaseline{identity: *identity, floor: intent.Floor, member: member}, nil
+}
+
+func isProtectedLearnerDestination(intent raftbootstrap.Intent, member raftbootstrap.Member) bool {
+	return intent.BaselineKind == raftbootstrap.Accepted && intent.Floor.ActivationIndex != 0 &&
+		member.ID != 0 && member.Address != "" && member.PublicKeyDigest != [32]byte{}
 }
 
 // ProtectedLearnerIdentity authenticates the offline enrollment against the

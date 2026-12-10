@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -117,13 +118,17 @@ func (s *pebbleStore) readMVCCReclamations(db pebble.Reader, applied uint64) ([]
 	}
 	var previous uint64
 	for _, state := range states {
-		if !state.validTarget() || state.DeleteIndex <= max(previous, state.Hold.PrepareIndex) ||
-			state.DeleteIndex > applied || (state.ReleaseIndex != 0 && (state.ReleaseIndex <= state.DeleteIndex || state.ReleaseIndex > applied)) {
+		if !validRecoveredMVCCReclamation(state, previous, applied) {
 			return nil, errors.WithStack(ErrStaleMVCCHistoryHold)
 		}
 		previous = state.DeleteIndex
 	}
 	return states, nil
+}
+
+func validRecoveredMVCCReclamation(state mvccReclamationState, previous, applied uint64) bool {
+	return state.validTarget() && state.DeleteIndex > max(previous, state.Hold.PrepareIndex) &&
+		state.DeleteIndex <= applied && (state.ReleaseIndex == 0 || (state.ReleaseIndex > state.DeleteIndex && state.ReleaseIndex <= applied))
 }
 
 func (s *pebbleStore) verifySnapshotMVCCReclamations(db pebble.Reader, index uint64) error {
@@ -149,7 +154,7 @@ func (s *pebbleStore) verifySnapshotMVCCReclamations(db pebble.Reader, index uin
 }
 
 func (s *pebbleStore) readMVCCReclamationReceipts() error {
-	file, err := os.Open(filepath.Join(s.dir, mvccReclamationReceiptFile))
+	file, err := atomicdir.OpenFile(filepath.Join(s.dir, mvccReclamationReceiptFile), os.O_RDONLY, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -368,26 +373,35 @@ func (s *pebbleStore) RecheckMVCCHistoryReclamation(ctx context.Context, reclaim
 		receipts = mvccReclamationReceipts{Replica: replica}
 	}
 	if !slices.ContainsFunc(receipts.Checked, reclaim.matches) {
-		if err := s.visitReclaimedVersions(ctx, s.db, reclaim, func([]byte) error { return ErrMVCCHistoryRangeFence }); err != nil {
+		var err error
+		receipts, err = s.recordMVCCReclamationRecheck(ctx, receipts, s.mvccReclamations[i].MVCCHistoryReclamation)
+		if err != nil {
 			return MVCCHistoryReclamationEvidence{}, err
 		}
-		if err := s.db.LogData(nil, pebble.Sync); err != nil {
-			return MVCCHistoryReclamationEvidence{}, errors.WithStack(err)
-		}
-		if receipts.Generation == [16]byte{} {
-			if _, err := rand.Read(receipts.Generation[:]); err != nil {
-				return MVCCHistoryReclamationEvidence{}, errors.WithStack(err)
-			}
-		}
-		// Keep the acknowledged record from the selected database, rather
-		// than retaining caller-owned range slices in the receipt cache.
-		receipts.Checked = append(slices.Clone(receipts.Checked), s.mvccReclamations[i].MVCCHistoryReclamation)
-		if err := s.writeMVCCReclamationReceipts(receipts); err != nil {
-			return MVCCHistoryReclamationEvidence{}, err
-		}
-		s.mvccReclamationAcks = receipts
 	}
 	return MVCCHistoryReclamationEvidence{Replica: replica, DeleteIndex: reclaim.DeleteIndex, FSMGeneration: receipts.Generation}, nil
+}
+
+func (s *pebbleStore) recordMVCCReclamationRecheck(ctx context.Context, receipts mvccReclamationReceipts, reclaim MVCCHistoryReclamation) (mvccReclamationReceipts, error) {
+	if err := s.visitReclaimedVersions(ctx, s.db, reclaim, func([]byte) error { return ErrMVCCHistoryRangeFence }); err != nil {
+		return mvccReclamationReceipts{}, err
+	}
+	if err := s.db.LogData(nil, pebble.Sync); err != nil {
+		return mvccReclamationReceipts{}, errors.WithStack(err)
+	}
+	if receipts.Generation == [16]byte{} {
+		if _, err := rand.Read(receipts.Generation[:]); err != nil {
+			return mvccReclamationReceipts{}, errors.WithStack(err)
+		}
+	}
+	// Keep the acknowledged record from the selected database, rather
+	// than retaining caller-owned range slices in the receipt cache.
+	receipts.Checked = append(slices.Clone(receipts.Checked), reclaim)
+	if err := s.writeMVCCReclamationReceipts(receipts); err != nil {
+		return mvccReclamationReceipts{}, err
+	}
+	s.mvccReclamationAcks = receipts
+	return receipts, nil
 }
 
 func (s *pebbleStore) writeMVCCReclamationReceipts(receipts mvccReclamationReceipts) error {
@@ -400,7 +414,7 @@ func (s *pebbleStore) writeMVCCReclamationReceipts(receipts mvccReclamationRecei
 	if err := errors.Join(writeErr, tmp.Sync(), tmp.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(s.dir, mvccReclamationReceiptFile)); err != nil {
+	if err := atomicdir.RenameSibling(tmp.Name(), filepath.Join(s.dir, mvccReclamationReceiptFile)); err != nil {
 		return errors.WithStack(err)
 	}
 	return syncPebbleDirectory(s.dir)

@@ -23,7 +23,7 @@ func (f *kvFSM) RequiresPreCampaignRecovery() bool { return f.mvccStartupVerifie
 
 func (f *kvFSM) CompleteRaftStartupRecovery(ctx context.Context, index uint64) (bool, error) {
 	if f.mvccStartupVerifier == nil {
-		if st, ok := f.store.(interface{ RequiresMVCCStartupVerification() bool }); ok && st.RequiresMVCCStartupVerification() {
+		if requiresMVCCStartupVerification(f.store) {
 			return false, errors.New("v2 Raft FSM requires authentication of its recovered WAL generation")
 		}
 		return false, nil
@@ -34,7 +34,7 @@ func (f *kvFSM) CompleteRaftStartupRecovery(ctx context.Context, index uint64) (
 	}
 	activation, exists, err := metadata.ReadMVCCActivation(ctx)
 	if err != nil {
-		return false, err
+		return false, errors.WithStack(err)
 	}
 	if !exists {
 		return false, errors.New("authenticated MVCC startup requires the committed activation in the recovered FSM")
@@ -53,9 +53,14 @@ func (f *kvFSM) CompleteRaftStartupRecovery(ctx context.Context, index uint64) (
 	if err := migrator.CompleteMVCCStartupMigration(ctx, store.MVCCStartupCut{
 		Activation: activation, Commit: index, WALDigest: digest, ConfigurationIndex: f.AppliedConfigurationIndex(),
 	}); err != nil {
-		return false, err
+		return false, errors.WithStack(err)
 	}
 	return true, nil
+}
+
+func requiresMVCCStartupVerification(st store.MVCCStore) bool {
+	verifier, ok := st.(interface{ RequiresMVCCStartupVerification() bool })
+	return ok && verifier.RequiresMVCCStartupVerification()
 }
 
 func (f *kvFSM) VerifyMVCCWaitingFSM() error {
@@ -63,7 +68,7 @@ func (f *kvFSM) VerifyMVCCWaitingFSM() error {
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return verifier.VerifyMVCCWaitingFSM()
+	return errors.WithStack(verifier.VerifyMVCCWaitingFSM())
 }
 
 // VerifyMVCCLearnerSnapshot runs on the candidate FSM, before it can replace
@@ -75,10 +80,9 @@ func (f *kvFSM) VerifyMVCCLearnerSnapshot(ctx context.Context, request raftengin
 	}
 	a, exists, err := metadata.ReadMVCCActivation(ctx)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
-	if !exists || a.Group != request.Group || a.Lineage != request.Lineage || a.Index != entry.Index ||
-		a.Term != entry.Term || a.EntryDigest != entry.Digest {
+	if !exists || !matchesMVCCLearnerActivation(a, request, entry) {
 		return errors.New("initial learner candidate does not contain its authorized MVCC activation")
 	}
 	requests, err := f.PendingLearnerSnapshots(ctx)
@@ -91,20 +95,23 @@ func (f *kvFSM) VerifyMVCCLearnerSnapshot(ctx context.Context, request raftengin
 	return nil
 }
 
+func matchesMVCCLearnerActivation(a store.MVCCActivation, request raftengine.LearnerSnapshotRequest, entry raftengine.AppliedEntryIdentity) bool {
+	return a.Group == request.Group && a.Lineage == request.Lineage &&
+		a.Index == entry.Index && a.Term == entry.Term && a.EntryDigest == entry.Digest
+}
+
 // VerifyProtectedMVCCLearnerSnapshot checks the recovered policy before the
 // native owner can publish the received generation.
 func (f *kvFSM) VerifyProtectedMVCCLearnerSnapshot(ctx context.Context, scope raftengine.ProtectedLearnerSnapshotScope,
 	request raftengine.LearnerSnapshotRequest, applied uint64, native raftengine.NativeConfiguration,
 ) error {
-	policy, err := LoadAppliedBootstrapPolicy(ctx, f.store, scope.Identity, applied)
+	identity := raftbootstrap.Identity{Cluster: request.Lineage, Group: request.Group}
+	member := raftbootstrap.Member{ID: request.Peer, Address: scope.MemberAddress, PublicKeyDigest: scope.MemberKey}
+	policy, err := LoadAppliedBootstrapPolicy(ctx, f.store, identity, applied)
 	if err != nil {
 		return err
 	}
-	if policy.BaselineDigest != scope.Baseline || policy.ActivationIndex != scope.Floor.ActivationIndex ||
-		policy.Generation < scope.Floor.Generation || native.Index < request.AddedIndex ||
-		policy.LastConfigurationIndex != native.Index || !slices.Contains(native.Learners, request.Peer) ||
-		slices.Contains(native.Voters, request.Peer) || slices.Contains(native.VotersOutgoing, request.Peer) ||
-		slices.Contains(native.LearnersNext, request.Peer) || !slices.Contains(policy.Configuration.Members, scope.Member) {
+	if !matchesProtectedLearnerPolicy(policy, scope, request, native, member) {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	config := policy.Configuration
@@ -113,24 +120,38 @@ func (f *kvFSM) VerifyProtectedMVCCLearnerSnapshot(ctx context.Context, scope ra
 	if err := verifyProtectedLearnerRoster(config, native.Members, policy.Configuration); err != nil {
 		return err
 	}
+	return f.verifyLearnerBaselineManifest(ctx, identity, scope.Preparation)
+}
+
+func matchesProtectedLearnerPolicy(policy raftbootstrap.PolicyRecord, scope raftengine.ProtectedLearnerSnapshotScope,
+	request raftengine.LearnerSnapshotRequest, native raftengine.NativeConfiguration, member raftbootstrap.Member,
+) bool {
+	return policy.BaselineDigest == scope.Baseline && policy.ActivationIndex == scope.PolicyActivationIndex &&
+		policy.Generation >= scope.MinimumPolicyGeneration && native.Index >= request.AddedIndex &&
+		policy.LastConfigurationIndex == native.Index && slices.Contains(native.Learners, request.Peer) &&
+		!slices.Contains(native.Voters, request.Peer) && !slices.Contains(native.VotersOutgoing, request.Peer) &&
+		!slices.Contains(native.LearnersNext, request.Peer) && slices.Contains(policy.Configuration.Members, member)
+}
+
+func (f *kvFSM) verifyLearnerBaselineManifest(ctx context.Context, identity raftbootstrap.Identity, preparation raftbootstrap.Digest) error {
 	metadata, ok := f.store.(store.RaftControlMetadataStore)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	key, err := bootstrapActivationMetadataKey("B/activation/", scope.Identity)
+	key, err := bootstrapActivationMetadataKey("B/activation/", identity)
 	if err != nil {
 		return err
 	}
 	raw, err := metadata.ReadRaftControlMetadata(ctx, key)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	manifest, err := raftbootstrap.ParseBaselineManifest(raw)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	digest, err := raftbootstrap.BaselineManifestDigest(manifest)
-	if err != nil || digest != scope.Preparation {
+	if err != nil || digest != preparation {
 		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
 	return nil
@@ -154,7 +175,7 @@ func verifyProtectedLearnerRoster(actual raftbootstrap.Configuration, peers []ra
 	}
 	got, err := raftbootstrap.ConfigurationDigest(actual)
 	if err != nil {
-		return err
+		return errors.WithStack(err)
 	}
 	want, err := raftbootstrap.ConfigurationDigest(expected)
 	if err != nil || got != want {

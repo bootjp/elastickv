@@ -126,6 +126,10 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
+	return s.commitLegacyCleanup(opts, exported)
+}
+
+func (s *pebbleStore) commitLegacyCleanup(opts CleanupVersionsOptions, exported ExportVersionsResult) (CleanupVersionsResult, error) {
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := s.stageOnlineMaintenanceGuard(batch, opts.OnlineGuard, exported.Versions); err != nil {

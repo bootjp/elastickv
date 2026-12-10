@@ -106,7 +106,7 @@ func (r *mvccResealSession) compare(oldKey, newKey, want, got []byte) error {
 	if err != nil {
 		return err
 	}
-	if left.Tombstone != right.Tombstone || left.ExpireAt != right.ExpireAt || left.EncState != right.EncState {
+	if !sameMVCCValueHeader(left, right) {
 		return errors.New("v2 migration value header differs from v1 source")
 	}
 	first, firstFlags, err := r.store.decryptAuthenticatedForKey(oldKey, left, left.Value)
@@ -117,8 +117,16 @@ func (r *mvccResealSession) compare(oldKey, newKey, want, got []byte) error {
 	if err != nil {
 		return err
 	}
-	if firstFlags != secondFlags || !bytes.Equal(first, second) {
+	return verifyResealedMVCCPlaintext(first, second, firstFlags == secondFlags)
+}
+
+func verifyResealedMVCCPlaintext(first, second []byte, sameFlags bool) error {
+	if !sameFlags || !bytes.Equal(first, second) {
 		return errors.New("resealed MVCC value differs from its authenticated v1 value")
 	}
 	return nil
+}
+
+func sameMVCCValueHeader(left, right storedValue) bool {
+	return left.Tombstone == right.Tombstone && left.ExpireAt == right.ExpireAt && left.EncState == right.EncState
 }

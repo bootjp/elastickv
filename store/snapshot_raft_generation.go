@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
-	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -64,18 +63,19 @@ type formattedSnapshotMetadata struct {
 }
 
 func (f formattedSnapshotMetadata) Get(key []byte) ([]byte, io.Closer, error) {
-	return f.source.Get(f.keys.meta(key))
+	value, closer, err := f.source.Get(f.keys.meta(key))
+	return value, closer, errors.WithStack(err)
 }
 
 // The generation stamp moves with the FSM. The Raft owner keeps the other
 // directory until the canonical WAL and its recovery receipt are durable.
 func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata) error {
 	parent := filepath.Dir(s.dir)
-	exchange := filepath.Join(parent, raftengine.SnapshotGenerationSwapDir)
-	if _, err := os.Lstat(exchange); !os.IsNotExist(err) {
+	exchange := filepath.Join(parent, atomicdir.SnapshotGenerationSwapDir)
+	if _, err := atomicdir.Lstat(exchange); !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(errors.New("an unresolved FSM snapshot exchange exists"), err)
 	}
-	if err := os.Rename(candidate, exchange); err != nil {
+	if err := atomicdir.RenameSibling(candidate, exchange); err != nil {
 		return errors.WithStack(err)
 	}
 	if err := syncPebbleDirectory(parent); err != nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -67,10 +68,11 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	owner, err := AcquireRaftDirectoryOwnership(dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, owner.Close()) }()
+	restarting := mode == "verify" || mode == "verify-install"
 	request := raftengine.LearnerSnapshotRequest{Peer: 2, Group: 7, Lineage: [16]byte{1},
 		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
 	a := raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}}
-	if mode != "verify" && mode != "verify-install" {
+	if !restarting {
 		require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, request, a, nil))
 	}
 	leader, follower := waitingLearnerPeerKeys(t, request)
@@ -84,9 +86,9 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, index uint64) ([32]byte, error) {
 			return recovery.VerifyStartup(marker.Group, marker.Index, marker.Term, index, marker.Lineage, marker.EntryDigest)
 		})
-		var backend store.MVCCStore = st
+		var backend = st
 		if mode == "cut-install" {
-			backend = waitingLearnerPowerCutStore{st.(waitingLearnerSnapshotStore)}
+			backend = waitingLearnerPowerCutStore{testutil.RequireType[waitingLearnerSnapshotStore](t, st)}
 		}
 		fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify)
 		cfg := OpenConfig{GroupID: request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
@@ -98,7 +100,7 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	}
 
 	heartbeat := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4)}
-	if mode != "verify" && mode != "verify-install" {
+	if !restarting {
 		engine, st := open()
 		stale, err := leader.sign(heartbeat, mvccPeerParticipation{To: [32]byte{9}}, [32]byte{})
 		require.NoError(t, err)

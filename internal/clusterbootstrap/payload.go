@@ -49,29 +49,21 @@ func ValidateBootstrapAdmissionPayload(kind raftadmission.Kind, payload []byte) 
 	return nil
 }
 
+var bootstrapAdmissionPayloadValidators = map[raftadmission.Kind]func([]byte) error{
+	raftadmission.Data:              validateBootstrapDataPayload,
+	raftadmission.Maintenance:       validateBootstrapDataPayload,
+	raftadmission.HLC:               validateBootstrapHLCPayload,
+	raftadmission.Allocator:         validateBootstrapAllocatorPayload,
+	raftadmission.Catalog:           validateBootstrapCatalogPayload,
+	raftadmission.Registration:      validateBootstrapRegistrationPayload,
+	raftadmission.Control:           validateBootstrapControlPayload,
+	raftadmission.LearnerCompletion: validateBootstrapLearnerCompletionPayload,
+	raftadmission.Recovery:          validateBootstrapActivationPayload,
+	raftadmission.Rotation:          ValidateBootstrapRotationPayload,
+}
+
 func bootstrapAdmissionPayloadValidator(kind raftadmission.Kind) func([]byte) error {
-	switch kind {
-	case raftadmission.Data, raftadmission.Maintenance:
-		return validateBootstrapDataPayload
-	case raftadmission.HLC:
-		return validateBootstrapHLCPayload
-	case raftadmission.Allocator:
-		return validateBootstrapAllocatorPayload
-	case raftadmission.Catalog:
-		return validateBootstrapCatalogPayload
-	case raftadmission.Registration:
-		return validateBootstrapRegistrationPayload
-	case raftadmission.Control:
-		return validateBootstrapControlPayload
-	case raftadmission.LearnerCompletion:
-		return validateBootstrapLearnerCompletionPayload
-	case raftadmission.Recovery:
-		return validateBootstrapActivationPayload
-	case raftadmission.Rotation:
-		return ValidateBootstrapRotationPayload
-	default:
-		return nil
-	}
+	return bootstrapAdmissionPayloadValidators[kind]
 }
 
 func validateBootstrapActivationPayload(payload []byte) error {

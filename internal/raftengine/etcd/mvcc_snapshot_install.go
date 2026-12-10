@@ -81,6 +81,10 @@ func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *recei
 	if err := syncStartupRecovery(e.persist, e.fsm, e.dataDir); err != nil {
 		return err
 	}
+	return e.publishReceivedMVCCNode(raw)
+}
+
+func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 	// No Ready or storage responses from the old RawNode are advanced.
 	e.rawNode = raw
 	if e.storagePipeline == nil {
@@ -182,25 +186,32 @@ func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.S
 		return errors.New("FSM cannot apply a committed tail in a snapshot candidate")
 	}
 	err := withTail.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, func(candidate StateMachine) error {
-		if waiting != nil {
-			native := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), e.peers)
-			if err := waiting.verifyCandidate(candidate, index, native); err != nil {
-				return err
-			}
-		}
-		if err := e.applyReceivedCandidateTail(candidate, rd, changes); err != nil {
-			return err
-		}
-		if waiting != nil && waiting.protected.Member.ID != 0 && commit > index {
-			conf, peers := rd.Snapshot.GetMetadata().GetConfState(), e.peers
-			if latest := changes.final(); latest != nil {
-				conf, peers = latest.State, makeSnapshotPeerMap(latest.Peers)
-			}
-			return waiting.verifyCandidate(candidate, commit, candidateNativeConfiguration(candidate, conf, peers))
-		}
-		return nil
+		return e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting)
 	}, complete)
 	return errors.WithStack(err)
+}
+
+func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcdraft.Ready,
+	changes receivedSnapshotChanges, waiting *mvccWaitingLearner,
+) error {
+	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
+	if waiting != nil {
+		native := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), e.peers)
+		if err := waiting.verifyCandidate(candidate, index, native); err != nil {
+			return err
+		}
+	}
+	if err := e.applyReceivedCandidateTail(candidate, rd, changes); err != nil {
+		return err
+	}
+	if waiting != nil && waiting.protected.PolicyActivationIndex != 0 && commit > index {
+		conf, peers := rd.Snapshot.GetMetadata().GetConfState(), e.peers
+		if latest := changes.final(); latest != nil {
+			conf, peers = latest.State, makeSnapshotPeerMap(latest.Peers)
+		}
+		return waiting.verifyCandidate(candidate, commit, candidateNativeConfiguration(candidate, conf, peers))
+	}
+	return nil
 }
 
 func receivedCommittedTail(rd etcdraft.Ready) []*raftpb.Entry {
@@ -289,9 +300,7 @@ func (g mvccSnapshotGeneration) authenticate(c mvccStartupCertificate) error {
 	if err != nil {
 		return err
 	}
-	if !hmac.Equal(tag[:], g.Tag[:]) || g.Next.Sequence != 0 || g.Next.PreparedTag != [32]byte{} ||
-		g.Previous.Binding.Generation == g.Next.Binding.Generation || g.Next.Boundary.SnapshotIndex <= g.Previous.Boundary.Commit ||
-		g.Next.Boundary.SnapshotIndex > g.Next.Boundary.Commit {
+	if !hmac.Equal(tag[:], g.Tag[:]) || !g.validExchangeBoundary() {
 		return errors.New("invalid authenticated snapshot generation exchange")
 	}
 	for _, receipt := range []mvccWALRecoveryReceipt{g.Previous, g.Next} {
@@ -308,11 +317,16 @@ func (g mvccSnapshotGeneration) authenticate(c mvccStartupCertificate) error {
 		return errors.New("learner install differs from the authenticated snapshot generation")
 	}
 	if g.Configuration != nil {
-		if err := g.Configuration.validate(g.Next.Boundary.SnapshotIndex, g.Next.Boundary.Commit); err != nil {
-			return err
-		}
+		return g.Configuration.validate(g.Next.Boundary.SnapshotIndex, g.Next.Boundary.Commit)
 	}
 	return nil
+}
+
+func (g mvccSnapshotGeneration) validExchangeBoundary() bool {
+	return g.Next.Sequence == 0 && g.Next.PreparedTag == [32]byte{} &&
+		g.Previous.Binding.Generation != g.Next.Binding.Generation &&
+		g.Next.Boundary.SnapshotIndex > g.Previous.Boundary.Commit &&
+		g.Next.Boundary.SnapshotIndex <= g.Next.Boundary.Commit
 }
 
 func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcdraft.Ready,
@@ -337,6 +351,13 @@ func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcd
 	if err != nil {
 		return nil, err
 	}
+	return j.sealSnapshotGeneration(observed, peers, config, request)
+}
+
+func (j *mvccWALJournal) sealSnapshotGeneration(observed mvccWALRecoveryBoundary, peers []Peer,
+	config *receivedSnapshotConfiguration, request *raftengine.LearnerSnapshotRequest,
+) ([]byte, error) {
+	var err error
 	g := mvccSnapshotGeneration{Previous: j.current, Next: j.current, SnapshotPeers: peers, Configuration: config}
 	g.Next.Sequence, g.Next.PreparedTag, g.Next.Boundary = 0, [32]byte{}, observed
 	if _, err := rand.Read(g.Next.Binding.Generation[:]); err != nil {
@@ -363,21 +384,25 @@ func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcd
 func validateMVCCReceivedReady(before mvccWALRecoveryBoundary, rd etcdraft.Ready) error {
 	index := snapshotIndex(rd.Snapshot)
 	term := rd.Snapshot.GetMetadata().GetTerm()
-	if index <= before.Commit || term == 0 || rd.HardState.GetCommit() < index ||
-		rd.HardState.GetTerm() < term || rd.HardState.GetTerm() < before.Term ||
-		rd.Snapshot.GetMetadata().GetConfState() == nil || !isSnapshotToken(rd.Snapshot.GetData()) {
+	if !validMVCCSnapshotBoundary(before, rd, index, term) {
 		return errors.New("received snapshot requires a fixed HardState at or above the accepted snapshot index and a durable payload")
 	}
-	if rd.HardState.GetTerm() == before.Term && before.Vote != 0 && rd.HardState.GetVote() != before.Vote {
+	if rd.GetTerm() == before.Term && before.Vote != 0 && rd.GetVote() != before.Vote {
 		return errors.New("received snapshot regresses the recorded vote")
 	}
 	for _, entry := range rd.Entries {
-		if entry.GetTerm() < term || entry.GetTerm() > rd.HardState.GetTerm() {
+		if entry.GetTerm() < term || entry.GetTerm() > rd.GetTerm() {
 			return errors.New("received snapshot tail term is outside its accepted Raft term range")
 		}
 		term = entry.GetTerm()
 	}
-	return validateWALReplayBoundary(index, rd.HardState.GetCommit(), rd.Entries)
+	return validateWALReplayBoundary(index, rd.GetCommit(), rd.Entries)
+}
+
+func validMVCCSnapshotBoundary(before mvccWALRecoveryBoundary, rd etcdraft.Ready, index, term uint64) bool {
+	return index > before.Commit && term != 0 && rd.GetCommit() >= index &&
+		rd.GetTerm() >= term && rd.GetTerm() >= before.Term &&
+		rd.Snapshot.GetMetadata().GetConfState() != nil && isSnapshotToken(rd.Snapshot.GetData())
 }
 
 func (j *mvccWALJournal) stageReceivedWAL(ctx context.Context, rd etcdraft.Ready) (mvccWALRecoveryBoundary, error) {
@@ -414,7 +439,7 @@ func expectedReceivedWAL(ctx context.Context, dir string, metadata []byte, rd et
 	index := snapshotIndex(rd.Snapshot)
 	expected := mvccWALRecoveryBoundary{
 		SnapshotIndex: index, SnapshotTerm: rd.Snapshot.GetMetadata().GetTerm(),
-		Commit: rd.HardState.GetCommit(), Term: rd.HardState.GetTerm(), Vote: rd.HardState.GetVote(), Last: index,
+		Commit: rd.GetCommit(), Term: rd.GetTerm(), Vote: rd.GetVote(), Last: index,
 	}
 	var err error
 	expected.BaseDigest, err = digestMVCCWALBase(ctx, dir, metadata, rd.Snapshot)
@@ -452,7 +477,7 @@ func writeReceivedWAL(stage string, metadata []byte, rd etcdraft.Ready) (err err
 func (j *mvccWALJournal) recoverReceivedSnapshot(ctx context.Context) (mvccWALRecoveryBinding, error) {
 	binding := j.certificate.binding
 	var g mvccSnapshotGeneration
-	err := readMVCCWALJournalRecord(filepath.Join(j.dir, "fsm.db"), raftengine.SnapshotGenerationFile, &g)
+	err := readMVCCWALJournalRecord(filepath.Join(j.dir, "fsm.db"), atomicdir.SnapshotGenerationFile, &g)
 	if os.IsNotExist(errors.UnwrapAll(err)) {
 		return binding, nil
 	}
@@ -493,7 +518,7 @@ func (j *mvccWALJournal) publishReceivedWAL(ctx context.Context, next mvccWALRec
 			return errors.Join(errors.New("selected FSM has no authenticated WAL generation"), err, stageErr)
 		}
 		if err := atomicdir.Exchange(canonical, stage); err != nil {
-			return err
+			return errors.WithStack(err)
 		}
 	}
 	if err := syncDir(j.dir); err != nil {
@@ -539,6 +564,21 @@ func recoverSelectedMVCCSnapshot(fsm StateMachine, selected *walRestoreState, co
 	if index != boundary.SnapshotIndex || snap.GetMetadata().GetTerm() != boundary.SnapshotTerm || commit != boundary.Commit {
 		return 0, errors.New("Raft recovery did not select the authenticated snapshot boundary")
 	}
+	have, err := selectedMVCCAppliedIndex(fsm, index, commit)
+	if err != nil {
+		return 0, err
+	}
+	token, err := decodeSnapshotToken(snap.GetData())
+	if err != nil || token.Index != index {
+		return 0, errors.Join(ErrFSMSnapshotTokenInvalid, err)
+	}
+	if err := applyHeaderStateOnSkip(fsm, fsmSnapPath(fsmSnapDir, index), token.CRC32C); err != nil {
+		return 0, err
+	}
+	return have, nil
+}
+
+func selectedMVCCAppliedIndex(fsm StateMachine, index, commit uint64) (uint64, error) {
 	reader, ok := fsm.(raftengine.AppliedIndexReader)
 	if !ok {
 		return 0, errors.New("snapshot generation recovery requires the durable FSM index")
@@ -549,13 +589,6 @@ func recoverSelectedMVCCSnapshot(fsm StateMachine, selected *walRestoreState, co
 	}
 	if !present || have < index || have > commit {
 		return 0, errors.New("FSM applied index is outside the authenticated snapshot generation")
-	}
-	token, err := decodeSnapshotToken(snap.GetData())
-	if err != nil || token.Index != index {
-		return 0, errors.Join(ErrFSMSnapshotTokenInvalid, err)
-	}
-	if err := applyHeaderStateOnSkip(fsm, fsmSnapPath(fsmSnapDir, index), token.CRC32C); err != nil {
-		return 0, err
 	}
 	return have, nil
 }

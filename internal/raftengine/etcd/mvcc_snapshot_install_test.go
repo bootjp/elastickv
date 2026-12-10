@@ -12,6 +12,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -249,7 +250,7 @@ func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 	restorer, ok := cfg.StateMachine.(raftengine.SnapshotGenerationRestorer)
 	require.True(t, ok)
 	fsm := mvccSnapshotCrashRestorer{StateMachine: cfg.StateMachine, restorer: restorer, phase: phase, dir: dir, t: t,
-		LearnerSnapshotConfigurationAware: cfg.StateMachine.(raftengine.LearnerSnapshotConfigurationAware)}
+		LearnerSnapshotConfigurationAware: testutil.RequireType[raftengine.LearnerSnapshotConfigurationAware](t, cfg.StateMachine)}
 	if phase == "async-fsm-exchange" {
 		cfg.StateMachine, cfg.asyncMVCCStorage = fsm, true
 		e, err := Open(t.Context(), cfg)
@@ -282,7 +283,7 @@ func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 		Snapshot: snapshot, HardState: &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(snapshotCrashIndex)},
 	}
 	if phase == "committed-tail-exchange" {
-		ready.HardState.Commit = proto.Uint64(snapshotCrashIndex + 1)
+		ready.Commit = proto.Uint64(snapshotCrashIndex + 1)
 		ready.Entries = []*raftpb.Entry{mvccSnapshotValueEntry(t, snapshotCrashIndex+1, term, 3, "committed")}
 	}
 	require.NoError(t, e.installReceivedMVCCReady(ready))
@@ -360,7 +361,7 @@ func checkMVCCReceivedCrashRecovery(t *testing.T, dir, phase string) {
 		require.NotEqual(t, fixture.Receipt.Binding, j.current.Binding)
 	}
 	require.NoDirExists(t, filepath.Join(dir, mvccReceivedWALDir))
-	require.NoDirExists(t, filepath.Join(dir, raftengine.SnapshotGenerationSwapDir))
+	require.NoDirExists(t, filepath.Join(dir, atomicdir.SnapshotGenerationSwapDir))
 }
 
 func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwnership, j *mvccWALJournal) (store.MVCCStore, OpenConfig) {

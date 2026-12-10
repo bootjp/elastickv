@@ -73,6 +73,10 @@ func (f *kvFSM) applyMVCCActivation(ctx context.Context, data []byte) any {
 	if err := f.mvccActivationAuthorizer(ctx, command); err != nil {
 		return errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
+	return f.persistMVCCActivation(ctx, command)
+}
+
+func (f *kvFSM) persistMVCCActivation(ctx context.Context, command MVCCActivationCommand) any {
 	applier, ok := f.store.(store.RaftEntryApplier)
 	metadata, hasMetadata := f.store.(store.MVCCActivationStore)
 	if !ok || !hasMetadata {
@@ -97,7 +101,7 @@ func (f *kvFSM) applyMVCCActivation(ctx context.Context, data []byte) any {
 		return metadata.StageMVCCActivation(ctx, activation)
 	}); err != nil {
 		if errors.Is(err, store.ErrMVCCHistoryNotDrained) {
-			return err
+			return errors.WithStack(err)
 		}
 		return haltErr(errors.Wrap(err, "persist MVCC activation with applied position"))
 	}
@@ -121,11 +125,15 @@ func (f *kvFSM) validateMVCCActivationCommand(data []byte) (MVCCActivationComman
 		return command, errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	entry := f.pendingApplyIdentity
-	if entry.Index <= actual.Index || entry.Index != f.pendingApplyIdx || entry.Term == 0 ||
-		entry != raftengine.NewAppliedEntryIdentity(entry.Index, entry.Term, 0, data) {
+	if !matchesMVCCActivationEntry(entry, actual.Index, f.pendingApplyIdx, data) {
 		return command, errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	return command, nil
+}
+
+func matchesMVCCActivationEntry(entry raftengine.AppliedEntryIdentity, previous, applying uint64, data []byte) bool {
+	return entry.Index > previous && entry.Index == applying && entry.Term != 0 &&
+		entry == raftengine.NewAppliedEntryIdentity(entry.Index, entry.Term, 0, data)
 }
 
 func MVCCActivationConfigurationMatches(want, got raftengine.NativeConfiguration) bool {

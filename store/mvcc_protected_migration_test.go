@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,11 +29,11 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.PutAt(ctx, []byte("signed"), []byte("value"), 1, 0))
 	a := MVCCActivation{Group: 2, Index: 10, Term: 2, ConfigurationIndex: 8, Lineage: [16]byte{3}, EntryDigest: [32]byte{7}}
-	require.NoError(t, st.(RaftEntryApplier).ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
-		return st.(MVCCActivationStore).StageMVCCActivation(tx, a)
+	require.NoError(t, testutil.RequireType[RaftEntryApplier](t, st).ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
+		return testutil.RequireType[MVCCActivationStore](t, st).StageMVCCActivation(tx, a)
 	}))
 	cut := MVCCStartupCut{Activation: a, Commit: 10, WALDigest: [32]byte{8}}
-	require.NoError(t, st.(MVCCStartupMigrator).CompleteMVCCStartupMigration(ctx, cut))
+	require.NoError(t, testutil.RequireType[MVCCStartupMigrator](t, st).CompleteMVCCStartupMigration(ctx, cut))
 	require.NoError(t, st.Close())
 
 	reopen := func() MVCCStore {
@@ -42,7 +43,7 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 		return node
 	}
 	node := reopen()
-	require.NoError(t, node.(MVCCStartupMigrator).CompleteMVCCStartupMigration(ctx, cut))
+	require.NoError(t, testutil.RequireType[MVCCStartupMigrator](t, node).CompleteMVCCStartupMigration(ctx, cut))
 	path := filepath.Join(dir, mvccProtectedMigrationProofFile)
 	original, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -53,17 +54,17 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, handle.Close())
 	cut.Commit++
-	require.NoError(t, node.(*pebbleStore).RestoreRaftSnapshotGeneration(&snapshot, cut.Commit, []byte("received"), func() error { return nil }))
+	require.NoError(t, testutil.RequireType[*pebbleStore](t, node).RestoreRaftSnapshotGeneration(&snapshot, cut.Commit, []byte("received"), func() error { return nil }))
 	copied, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, original, copied)
 	require.NoError(t, node.Close())
 	node = reopen()
-	require.NoError(t, node.(MVCCStartupMigrator).CompleteMVCCStartupMigration(ctx, cut))
+	require.NoError(t, testutil.RequireType[MVCCStartupMigrator](t, node).CompleteMVCCStartupMigration(ctx, cut))
 	require.NoError(t, node.Close())
 	require.NoError(t, os.Remove(path))
 
 	node = reopen()
 	defer func() { require.NoError(t, node.Close()) }()
-	require.Error(t, node.(MVCCStartupMigrator).CompleteMVCCStartupMigration(ctx, cut))
+	require.Error(t, testutil.RequireType[MVCCStartupMigrator](t, node).CompleteMVCCStartupMigration(ctx, cut))
 }

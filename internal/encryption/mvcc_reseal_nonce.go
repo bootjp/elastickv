@@ -146,9 +146,7 @@ func ProvisionMVCCResealLedger(dir string, ledgerKey [32]byte, signingKey ed2551
 }
 
 func verifyMVCCResealGrant(key ed25519.PublicKey, ks *Keystore, keyID uint32, grant MVCCResealGrant, target MVCCResealTarget) error {
-	if target != grant.Target || target.Replica == 0 || target.Lineage == [16]byte{} ||
-		(target.Purpose != MVCCResealMigration && target.Purpose != MVCCResealRestore) || grant.Ledger == [16]byte{} ||
-		len(key) != ed25519.PublicKeySize {
+	if !matchesMVCCResealTarget(grant, target) || len(key) != ed25519.PublicKeySize {
 		return errors.New("MVCC reseal grant does not authorize this replica and purpose")
 	}
 	dek, ok := ks.DEK(keyID)
@@ -163,6 +161,11 @@ func verifyMVCCResealGrant(key ed25519.PublicKey, ks *Keystore, keyID uint32, gr
 		return errors.New("MVCC reseal grant signature is invalid")
 	}
 	return nil
+}
+
+func matchesMVCCResealTarget(grant MVCCResealGrant, target MVCCResealTarget) bool {
+	return target == grant.Target && target.Replica != 0 && target.Lineage != [16]byte{} &&
+		(target.Purpose == MVCCResealMigration || target.Purpose == MVCCResealRestore) && grant.Ledger != [16]byte{}
 }
 
 func consumeMVCCResealEpoch(path string, key [32]byte, grant MVCCResealGrant) (uint16, error) {
@@ -181,11 +184,16 @@ func consumeMVCCResealEpoch(path string, key [32]byte, grant MVCCResealGrant) (u
 	if current.Last == math.MaxUint16 {
 		return 0, errors.WithStack(ErrLocalEpochExhausted)
 	}
+	return persistNextMVCCResealEpoch(path, key, current)
+}
+
+func persistNextMVCCResealEpoch(path string, key [32]byte, current mvccResealEpoch) (uint16, error) {
 	current.Last++
-	current.Tag, err = current.tag(key)
+	tag, err := current.tag(key)
 	if err != nil {
 		return 0, err
 	}
+	current.Tag = tag
 	data, err := json.Marshal(current)
 	if err != nil {
 		return 0, errors.WithStack(err)

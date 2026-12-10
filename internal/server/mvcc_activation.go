@@ -17,6 +17,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
@@ -47,7 +48,7 @@ type mvccActivationApproval struct {
 
 func readMVCCActivationArtifact(dir string, group uint64, suffix string, dst any) error {
 	path := filepath.Join(dir, fmt.Sprintf("group-%d.%s.json", group, suffix))
-	file, err := os.Open(path)
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -86,20 +87,26 @@ func loadMVCCActivationTrust(dir string, group uint64) (*mvccActivationTrust, er
 	if trust.Group != group || trust.Lineage == [16]byte{} || len(trust.Members) == 0 {
 		return nil, errors.New("MVCC activation trust does not identify the group and lineage")
 	}
-	seen := make(map[[ed25519.PublicKeySize]byte]bool, len(trust.Members))
-	for id, key := range trust.Members {
-		if id == 0 || len(key) != ed25519.PublicKeySize || seen[[ed25519.PublicKeySize]byte(key)] {
-			return nil, errors.New("MVCC activation trust requires a distinct key for each member")
-		}
-		seen[[ed25519.PublicKeySize]byte(key)] = true
+	if err := validateMVCCActivationKeys(trust.Members); err != nil {
+		return nil, err
 	}
 	return &trust, nil
 }
 
+func validateMVCCActivationKeys(members map[uint64][]byte) error {
+	seen := make(map[[ed25519.PublicKeySize]byte]bool, len(members))
+	for id, key := range members {
+		if id == 0 || len(key) != ed25519.PublicKeySize || seen[[ed25519.PublicKeySize]byte(key)] {
+			return errors.New("MVCC activation trust requires a distinct key for each member")
+		}
+		seen[[ed25519.PublicKeySize]byte(key)] = true
+	}
+	return nil
+}
+
 func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationCommand) error {
 	conf := cmd.Configuration
-	if cmd.Group != t.Group || cmd.Lineage != t.Lineage || conf.Index == 0 || len(conf.Voters) == 0 ||
-		len(conf.VotersOutgoing) != 0 || len(conf.LearnersNext) != 0 || conf.AutoLeave {
+	if !t.matchesMVCCActivationGroup(cmd) {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
 	var approvals []mvccActivationApproval
@@ -112,7 +119,7 @@ func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationC
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
 	for i, id := range ids {
-		if id == 0 || (i > 0 && ids[i-1] == id) || conf.Members[i].ID != id || conf.Members[i].Address == "" {
+		if !matchesMVCCActivationMember(conf.Members[i], ids, i) {
 			return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 		}
 		if err := t.verifyApproval(cmd, id, approvals[i]); err != nil {
@@ -120,6 +127,17 @@ func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationC
 		}
 	}
 	return nil
+}
+
+func matchesMVCCActivationMember(member raftengine.NativeConfigurationMember, ids []uint64, index int) bool {
+	id := ids[index]
+	return id != 0 && (index == 0 || ids[index-1] != id) && member.ID == id && member.Address != ""
+}
+
+func (t mvccActivationTrust) matchesMVCCActivationGroup(cmd kv.MVCCActivationCommand) bool {
+	conf := cmd.Configuration
+	return cmd.Group == t.Group && cmd.Lineage == t.Lineage && conf.Index != 0 && len(conf.Voters) != 0 &&
+		len(conf.VotersOutgoing) == 0 && len(conf.LearnersNext) == 0 && !conf.AutoLeave
 }
 
 func (t mvccActivationTrust) verifyApproval(cmd kv.MVCCActivationCommand, id uint64, approval mvccActivationApproval) error {
@@ -179,19 +197,22 @@ func dispatchSignMVCCActivation(args []string, output, diagnostics io.Writer) er
 	if *dir == "" || *raftID == "" || *keyPath == "" || !*drained || flags.NArg() != 0 {
 		return errors.New("sign-mvcc-activation requires activation directory, Raft ID, signing key and history-drain attestation")
 	}
-	trust, err := loadMVCCActivationTrust(*dir, *group)
+	return signMVCCActivation(*dir, *group, raftengine.DeriveNodeID(*raftID), *keyPath, output)
+}
+
+func signMVCCActivation(dir string, group, member uint64, keyPath string, output io.Writer) error {
+	trust, err := loadMVCCActivationTrust(dir, group)
 	if err != nil || trust == nil {
 		return errors.Join(kv.ErrMVCCActivationUnauthorized, err)
 	}
 	var cmd kv.MVCCActivationCommand
-	if err := readMVCCActivationArtifact(*dir, *group, "request", &cmd); err != nil {
+	if err := readMVCCActivationArtifact(dir, group, "request", &cmd); err != nil {
 		return err
 	}
-	key, err := readMVCCActivationSigningKey(*keyPath)
+	key, err := readMVCCActivationSigningKey(keyPath)
 	if err != nil {
 		return err
 	}
-	member := raftengine.DeriveNodeID(*raftID)
 	if err := trust.addApproval(&cmd, member, key); err != nil {
 		return err
 	}
@@ -199,17 +220,29 @@ func dispatchSignMVCCActivation(args []string, output, diagnostics io.Writer) er
 }
 
 func readMVCCActivationSigningKey(path string) (ed25519.PrivateKey, error) {
-	info, err := os.Stat(path)
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > maxMVCCActivationArtifactBytes {
 		return nil, errors.New("MVCC activation signing key must be a private regular file")
 	}
-	body, err := os.ReadFile(path)
+	body, err := io.ReadAll(io.LimitReader(file, maxMVCCActivationArtifactBytes+1))
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	if len(body) > maxMVCCActivationArtifactBytes {
+		return nil, errors.New("MVCC activation signing key exceeds size limit")
+	}
+	return parseMVCCActivationSigningKey(body)
+}
+
+func parseMVCCActivationSigningKey(body []byte) (ed25519.PrivateKey, error) {
 	block, rest := pem.Decode(body)
 	if block == nil || block.Type != "PRIVATE KEY" || len(rest) != 0 {
 		return nil, errors.New("expected a PKCS#8 MVCC activation key")
@@ -264,20 +297,34 @@ func submitMVCCActivation(ctx context.Context, runtime *clusterbootstrap.GroupRu
 	if !ok || engine.State() != raftengine.StateLeader {
 		return false, nil
 	}
-	var cmd kv.MVCCActivationCommand
-	if err := readMVCCActivationArtifact(dir, trust.Group, "request", &cmd); err != nil {
-		if os.IsNotExist(errors.UnwrapAll(err)) {
-			return false, nil
-		}
+	cmd, present, err := pendingMVCCActivationCommand(dir, trust.Group)
+	if err != nil || !present {
 		return false, err
 	}
 	if err := trust.authorize(ctx, cmd); err != nil {
 		return false, err
 	}
 	native, _, authoritative := configuration.NativeConfigurationSnapshot()
-	if !authoritative || !kv.MVCCActivationConfigurationMatches(cmd.Configuration, native) {
+	if !matchesAuthoritativeMVCCConfiguration(cmd, native, authoritative) {
 		return false, errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
+	return proposeMVCCActivation(ctx, proposer, cmd)
+}
+
+func matchesAuthoritativeMVCCConfiguration(cmd kv.MVCCActivationCommand, native raftengine.NativeConfiguration, authoritative bool) bool {
+	return authoritative && kv.MVCCActivationConfigurationMatches(cmd.Configuration, native)
+}
+
+func pendingMVCCActivationCommand(dir string, group uint64) (kv.MVCCActivationCommand, bool, error) {
+	var cmd kv.MVCCActivationCommand
+	err := readMVCCActivationArtifact(dir, group, "request", &cmd)
+	if errors.Is(err, os.ErrNotExist) {
+		return cmd, false, nil
+	}
+	return cmd, err == nil, err
+}
+
+func proposeMVCCActivation(ctx context.Context, proposer raftengine.Proposer, cmd kv.MVCCActivationCommand) (bool, error) {
 	payload, err := kv.MarshalMVCCActivationCommand(cmd)
 	if err != nil {
 		return false, errors.WithStack(err)

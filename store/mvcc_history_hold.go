@@ -92,17 +92,24 @@ func (s *pebbleStore) verifySnapshotMVCCHistoryHold(db pebble.Reader, index uint
 		return err
 	}
 	var state mvccHistoryState
-	if err := decodeOnlineTransfer(body, &state); err != nil || !state.Hold.valid() || state.Hold.PrepareIndex > index {
+	if err := decodeOnlineTransfer(body, &state); err != nil {
 		return errors.Join(ErrStaleMVCCHistoryHold, err)
 	}
-	if state.Hold.Floor == 0 {
+	return s.verifySnapshotMVCCWatermark(db, index, state.Hold)
+}
+
+func (s *pebbleStore) verifySnapshotMVCCWatermark(db pebble.Reader, index uint64, hold MVCCHistoryHold) error {
+	if !hold.valid() || hold.PrepareIndex > index {
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	if hold.Floor == 0 {
 		return nil
 	}
 	meta, err := readPebbleMetadata(formattedSnapshotMetadata{db, s.keys})
 	if err != nil {
 		return err
 	}
-	if meta.MinRetainedTS != state.Hold.Floor || meta.PendingMinRetainedTS != 0 {
+	if meta.MinRetainedTS != hold.Floor || meta.PendingMinRetainedTS != 0 {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
 	return nil
@@ -147,26 +154,30 @@ func (s *pebbleStore) validateMVCCHistoryHold(index uint64, proposed MVCCHistory
 	if !s.usesLogicalMVCCRules() || !proposed.valid() || index < proposed.PrepareIndex {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
-	switch phase {
-	case MVCCHistoryPrepare:
-		if exists || proposed.Floor != 0 || index != proposed.PrepareIndex {
-			return errors.WithStack(ErrStaleMVCCHistoryHold)
-		}
-	case MVCCHistoryConfirm:
-		if !exists || !proposed.samePreparation(state.Hold) || state.Hold.Floor != 0 || proposed.Floor == 0 {
-			return errors.WithStack(ErrStaleMVCCHistoryHold)
-		}
-		if proposed.Floor < s.effectiveMinRetainedTSLocked() {
-			return errors.New("confirmed MVCC retention is below the prepared local GC watermark")
-		}
-	case MVCCHistoryRelease:
-		if !exists || !proposed.samePreparation(state.Hold) || proposed.Floor != state.Hold.Floor {
-			return errors.WithStack(ErrStaleMVCCHistoryHold)
-		}
-	default:
+	if !validMVCCHistoryHoldTransition(index, proposed, phase, state, exists) {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
+	if phase == MVCCHistoryConfirm && proposed.Floor < s.effectiveMinRetainedTSLocked() {
+		return errors.New("confirmed MVCC retention is below the prepared local GC watermark")
+	}
 	return nil
+}
+
+func validMVCCHistoryHoldTransition(index uint64, proposed MVCCHistoryHold, phase MVCCHistoryHoldPhase, state mvccHistoryState, exists bool) bool {
+	switch phase {
+	case MVCCHistoryPrepare:
+		return !exists && proposed.Floor == 0 && index == proposed.PrepareIndex
+	case MVCCHistoryConfirm:
+		return matchesPreparedHistoryHold(proposed, state, exists) && state.Hold.Floor == 0 && proposed.Floor != 0
+	case MVCCHistoryRelease:
+		return matchesPreparedHistoryHold(proposed, state, exists) && proposed.Floor == state.Hold.Floor
+	default:
+		return false
+	}
+}
+
+func matchesPreparedHistoryHold(proposed MVCCHistoryHold, state mvccHistoryState, exists bool) bool {
+	return exists && proposed.samePreparation(state.Hold)
 }
 
 func (h MVCCHistoryHold) valid() bool {

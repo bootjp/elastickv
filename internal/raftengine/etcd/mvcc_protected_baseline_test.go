@@ -12,6 +12,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -167,9 +168,9 @@ func openProtectedMVCCFixture(t *testing.T, root string, cut bool) {
 	st, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"), store.WithProtectedMVCCMigration(scope, signer))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, st.Close()) }()
-	var backend store.MVCCStore = st
+	var backend = st
 	if cut {
-		backend = mvccCutAfterSwap{st.(mvccStartupPowerStore)}
+		backend = mvccCutAfterSwap{testutil.RequireType[mvccStartupPowerStore](t, st)}
 	}
 	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, index uint64) ([32]byte, error) {
 		return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)

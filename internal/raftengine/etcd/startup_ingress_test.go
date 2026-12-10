@@ -62,21 +62,26 @@ func TestTransportRejectsRaftTrafficUntilStartupSync(t *testing.T) {
 			}
 			assertStartupIngressClosed(t, transport)
 			close(fsm.release)
-			select {
-			case err := <-done:
-				if fail {
-					require.ErrorIs(t, err, fsm.err)
-					assertStartupIngressClosed(t, transport)
-					return
-				}
-				require.NoError(t, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("Open did not return after the FSM sync")
-			}
-			_, err := transport.Send(t.Context(), nil)
-			require.NoError(t, err)
+			assertStartupIngressAfterSync(t, transport, done, fsm.err, fail)
 		})
 	}
+}
+
+func assertStartupIngressAfterSync(t *testing.T, transport *GRPCTransport, done <-chan error, syncErr error, fail bool) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if fail {
+			require.ErrorIs(t, err, syncErr)
+			assertStartupIngressClosed(t, transport)
+			return
+		}
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open did not return after the FSM sync")
+	}
+	_, err := transport.Send(t.Context(), nil)
+	require.NoError(t, err)
 }
 
 type assertStartupSyncError struct{}

@@ -24,7 +24,7 @@ func (f *kvFSM) PendingLearnerSnapshots(ctx context.Context) ([]raftengine.Learn
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.WithStack(err)
 	}
 	var requests []raftengine.LearnerSnapshotRequest
 	if err := json.Unmarshal(encoded, &requests); err != nil {
@@ -62,7 +62,7 @@ func (f *kvFSM) stageLearnerSnapshotRequests(ctx context.Context, index uint64, 
 	}
 	activation, present, err := activations.ReadMVCCActivation(ctx)
 	if err != nil || !present {
-		return err
+		return errors.WithStack(err)
 	}
 	previous, err := f.PendingLearnerSnapshots(ctx)
 	if err != nil {
@@ -99,7 +99,7 @@ func stageMVCCLearnerRequests(ctx context.Context, metadata store.RaftControlMet
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	return metadata.StageRaftControlMetadata(ctx, mvccLearnerRequestsKey, body)
+	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, mvccLearnerRequestsKey, body))
 }
 
 func learnerSnapshotRequestsForConfiguration(activation store.MVCCActivation, index uint64, learners []uint64,

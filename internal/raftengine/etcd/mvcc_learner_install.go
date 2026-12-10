@@ -24,12 +24,16 @@ func (g mvccSnapshotGeneration) learnerInstallFor(request raftengine.LearnerSnap
 func (g mvccSnapshotGeneration) validLearnerInstall() bool {
 	proof := g.LearnerInstall
 	bound := g.Next.Binding
-	return proof.Request.Peer == bound.Replica && proof.Request.Group == bound.Group &&
-		proof.Request.Lineage == bound.Lineage && proof.Request.AddedIndex != 0 &&
-		proof.Request.Participation != [32]byte{} && proof.Request.Minimum >= max(proof.Request.AddedIndex, g.Next.Activation.Index) &&
+	return matchesLearnerInstallRequest(proof.Request, bound, g.Next.Activation.Index) &&
 		proof.Index >= proof.Request.Minimum && proof.Index <= g.Next.Boundary.SnapshotIndex &&
 		proof.Term != 0 && proof.Term <= g.Next.Boundary.SnapshotTerm &&
 		proof.FSMGeneration != [16]byte{} && len(proof.Signature) == 0
+}
+
+func matchesLearnerInstallRequest(request raftengine.LearnerSnapshotRequest, bound mvccWALRecoveryBinding, activation uint64) bool {
+	return request.Peer == bound.Replica && request.Group == bound.Group && request.Lineage == bound.Lineage &&
+		request.AddedIndex != 0 && request.Participation != [32]byte{} &&
+		request.Minimum >= max(request.AddedIndex, activation)
 }
 
 // expectedLearnerInstall only creates a receipt for a participation already
@@ -75,9 +79,22 @@ func (e *Engine) PendingMVCCLearnerInstall(ctx context.Context) (raftengine.Lear
 	if e.snapshotRestoring.Load() || e.snapshotTransition.Load() {
 		return raftengine.LearnerSnapshotCompletion{}, false, nil
 	}
+	proof := e.durableLearnerInstall()
+	aware, ok := e.fsm.(raftengine.LearnerSnapshotConfigurationAware)
+	if !ok || proof.Index == 0 {
+		return raftengine.LearnerSnapshotCompletion{}, false, nil
+	}
+	requests, err := aware.PendingLearnerSnapshots(ctx)
+	if err != nil || !slices.Contains(requests, proof.Request) {
+		return raftengine.LearnerSnapshotCompletion{}, false, errors.WithStack(err)
+	}
+	return proof, true, nil
+}
+
+func (e *Engine) durableLearnerInstall() raftengine.LearnerSnapshotCompletion {
 	native, ok := e.persist.(*nativeRaftStorage)
 	if !ok || native.mvccJournal == nil {
-		return raftengine.LearnerSnapshotCompletion{}, false, nil
+		return raftengine.LearnerSnapshotCompletion{}
 	}
 	native.mu.Lock()
 	journal := native.mvccJournal
@@ -88,13 +105,5 @@ func (e *Engine) PendingMVCCLearnerInstall(ctx context.Context) (raftengine.Lear
 		proof = *generation.LearnerInstall
 	}
 	native.mu.Unlock()
-	aware, ok := e.fsm.(raftengine.LearnerSnapshotConfigurationAware)
-	if !ok || proof.Index == 0 {
-		return raftengine.LearnerSnapshotCompletion{}, false, nil
-	}
-	requests, err := aware.PendingLearnerSnapshots(ctx)
-	if err != nil || !slices.Contains(requests, proof.Request) {
-		return raftengine.LearnerSnapshotCompletion{}, false, err
-	}
-	return proof, true, nil
+	return proof
 }

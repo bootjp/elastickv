@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -293,7 +294,7 @@ func authorizeMVCCApply(persist any, applied uint64, entries []*raftpb.Entry) er
 }
 
 func removeMVCCWALPreparation(dir string) error {
-	if err := os.Remove(filepath.Join(dir, mvccWALPrepareFile)); err != nil && !os.IsNotExist(err) {
+	if err := atomicdir.Remove(filepath.Join(dir, mvccWALPrepareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.WithStack(err)
 	}
 	return syncDir(dir)
@@ -312,14 +313,14 @@ func writeMVCCWALJournalRecord(dir, name string, record any) error {
 
 func readMVCCWALJournalRecord(dir, name string, record any) (err error) {
 	path := filepath.Join(dir, name)
-	info, err := os.Lstat(path)
+	info, err := atomicdir.Lstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	if !info.Mode().IsRegular() || info.Size() > maxMVCCWALJournalBytes {
 		return errors.New("invalid WAL recovery record file")
 	}
-	file, err := os.Open(path)
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return errors.WithStack(err)
 	}

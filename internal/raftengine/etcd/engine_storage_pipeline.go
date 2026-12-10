@@ -973,11 +973,7 @@ func (e *Engine) runStoragePipeline() {
 func (e *Engine) preparePipelineTurn() (bool, error) {
 	p := e.storagePipeline
 	if failure := p.firstFailure(nil); failure != nil {
-		e.beginPipelineShutdown(failure)
-		if !p.actorsQuiesced {
-			e.retireHeldSnapshotDisk()
-			p.stopActorsOnFailure()
-		}
+		e.retirePipelineAfterFailure(failure)
 		return false, nil
 	}
 	if e.isClosing() && !p.quiescing {
@@ -1001,6 +997,15 @@ func (e *Engine) preparePipelineTurn() (bool, error) {
 	}
 	p.updateAdmission()
 	return e.consumeDeferredPipelineSnapshot()
+}
+
+func (e *Engine) retirePipelineAfterFailure(failure error) {
+	p := e.storagePipeline
+	e.beginPipelineShutdown(failure)
+	if !p.actorsQuiesced {
+		e.retireHeldSnapshotDisk()
+		p.stopActorsOnFailure()
+	}
 }
 
 func (e *Engine) progressPipelineRecoveryActors() (bool, error) {
@@ -1227,8 +1232,7 @@ func (e *Engine) consumePipelineIngress(input pipelineIngress) error {
 		defer p.finishPipelineIngress(&input)
 		return e.processAuthenticatedPipelineSnapshot(&input)
 	}
-	debtBytes, debtItems := p.bulkOwnership.debt()
-	if input.message.GetType() == raftpb.MsgSnap && (debtBytes != 0 || debtItems != 0 || p.receiving != nil || p.normalizingReceived != nil) && !p.quiescing {
+	if p.shouldDeferSnapshotIngress(&input.message) {
 		// Already accepted snapshots keep their ingress permit/lease. Move no
 		// payload and leave the priority lane available for heartbeat/vote.
 		p.deferredSnapshots = append(p.deferredSnapshots, input)
@@ -1250,6 +1254,14 @@ func (e *Engine) consumePipelineIngress(input pipelineIngress) error {
 	}
 	// Transfer ownership to emitted work/unstable before ingress retirement.
 	return e.foldPipelineReady()
+}
+
+func (p *engineStoragePipeline) shouldDeferSnapshotIngress(msg *raftpb.Message) bool {
+	if msg.GetType() != raftpb.MsgSnap || p.quiescing {
+		return false
+	}
+	bytes, items := p.bulkOwnership.debt()
+	return bytes != 0 || items != 0 || p.receiving != nil || p.normalizingReceived != nil
 }
 
 func (p *engineStoragePipeline) finishPipelineIngress(input *pipelineIngress) {

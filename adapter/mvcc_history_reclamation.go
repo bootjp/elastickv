@@ -19,10 +19,7 @@ type mvccReclamationProbe struct {
 }
 
 func (i *Internal) reclaimMVCCHistory(ctx context.Context, req *pb.CleanupMigrationRequest, requested store.MVCCHistoryReclamation) (*pb.CleanupMigrationResponse, error) {
-	hold := requested.Hold
-	if req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED ||
-		hold.Source.JobID != req.GetJobId() || hold.Source.SourceGroupID != i.migrationExportGroupID ||
-		hold.PrepareIndex == 0 || hold.Floor == 0 || requested.DeleteIndex != 0 {
+	if !i.validMVCCReclamationRequest(req, requested) {
 		return nil, errors.WithStack(kv.ErrInvalidRequest)
 	}
 	if err := i.verifyInternalLeader(ctx); err != nil {
@@ -36,30 +33,47 @@ func (i *Internal) reclaimMVCCHistory(ctx context.Context, req *pb.CleanupMigrat
 	if err != nil {
 		return nil, err
 	}
-	reclaim, released, err := reclaimer.ReadMVCCHistoryReclamation(ctx, requested)
+	reclaim, err := i.runMVCCReclamation(ctx, reclaimer, requested, conf)
 	if err != nil {
 		return nil, err
+	}
+	encoded, err := json.Marshal(reclaim)
+	return &pb.CleanupMigrationResponse{MvccHistoryHold: encoded}, errors.WithStack(err)
+}
+
+func (i *Internal) validMVCCReclamationRequest(req *pb.CleanupMigrationRequest, requested store.MVCCHistoryReclamation) bool {
+	hold := requested.Hold
+	return req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED &&
+		hold.Source.JobID == req.GetJobId() && hold.Source.SourceGroupID == i.migrationExportGroupID &&
+		hold.PrepareIndex != 0 && hold.Floor != 0 && requested.DeleteIndex == 0
+}
+
+func (i *Internal) runMVCCReclamation(ctx context.Context, reclaimer store.MVCCHistoryReclaimer,
+	requested store.MVCCHistoryReclamation, conf raftengine.NativeConfiguration,
+) (store.MVCCHistoryReclamation, error) {
+	reclaim, released, err := reclaimer.ReadMVCCHistoryReclamation(ctx, requested)
+	if err != nil {
+		return reclaim, errors.WithStack(err)
 	}
 	if reclaim.DeleteIndex == 0 {
 		reclaim, err = i.beginMVCCHistoryReclamation(ctx, conf, reclaim)
 		if err != nil {
-			return nil, err
+			return reclaim, err
 		}
 	}
 	acks, err := i.collectMVCCReclamation(ctx, conf, reclaim)
 	if err != nil {
-		return nil, err
+		return reclaim, err
 	}
 	if !released {
 		reclaim, err = i.proposeMVCCReclamation(ctx, kv.MVCCHistoryReclamationCommand{
 			Reclamation: reclaim, Configuration: conf.Index, Acknowledgments: acks,
 		})
 		if err != nil {
-			return nil, err
+			return reclaim, err
 		}
 	}
-	encoded, err := json.Marshal(reclaim)
-	return &pb.CleanupMigrationResponse{MvccHistoryHold: encoded}, errors.WithStack(err)
+	return reclaim, nil
 }
 
 func (i *Internal) beginMVCCHistoryReclamation(ctx context.Context, conf raftengine.NativeConfiguration,
@@ -84,7 +98,7 @@ func (i *Internal) beginMVCCHistoryReclamation(ctx context.Context, conf rafteng
 func (i *Internal) proposeMVCCReclamation(ctx context.Context, cmd kv.MVCCHistoryReclamationCommand) (store.MVCCHistoryReclamation, error) {
 	payload, err := kv.MarshalMVCCHistoryReclamation(cmd)
 	if err != nil {
-		return cmd.Reclamation, err
+		return cmd.Reclamation, errors.WithStack(err)
 	}
 	result, err := i.migrationProposer.ProposeAdmin(ctx, payload)
 	if err != nil {
@@ -126,9 +140,7 @@ func (i *Internal) collectMVCCReclamation(ctx context.Context, conf raftengine.N
 			}
 			ack := store.MVCCHistoryReclamationEvidence{Replica: member.ID, DeleteIndex: reclaim.DeleteIndex}
 			gen := resp.GetMvccReclamationGeneration()
-			if !resp.GetReady() || resp.GetMvccHistoryReplica() != member.ID || resp.GetAppliedConfigurationIndex() != conf.Index ||
-				resp.GetMvccHistoryPrepareIndex() != reclaim.Hold.PrepareIndex || resp.GetMvccReclamationDeleteIndex() != reclaim.DeleteIndex ||
-				(reclaim.DeleteIndex != 0 && (len(gen) != len(ack.FSMGeneration) || [16]byte(gen) == [16]byte{})) {
+			if !matchesMVCCReclamationReport(resp, ack, conf.Index, reclaim.Hold.PrepareIndex) {
 				return errors.Wrapf(store.ErrMVCCHistoryRangeFence, "replica %d did not confirm MVCC reclamation", member.ID)
 			}
 			copy(ack.FSMGeneration[:], gen)
@@ -137,9 +149,16 @@ func (i *Internal) collectMVCCReclamation(ctx context.Context, conf raftengine.N
 		})
 	}
 	if err := group.Wait(); err != nil {
-		return nil, err
+		return nil, errors.WithStack(err)
 	}
 	return acks, nil
+}
+
+func matchesMVCCReclamationReport(resp *pb.ProbeMigrationStateResponse, ack store.MVCCHistoryReclamationEvidence, configuration, prepare uint64) bool {
+	gen := resp.GetMvccReclamationGeneration()
+	return resp.GetReady() && resp.GetMvccHistoryReplica() == ack.Replica && resp.GetAppliedConfigurationIndex() == configuration &&
+		resp.GetMvccHistoryPrepareIndex() == prepare && resp.GetMvccReclamationDeleteIndex() == ack.DeleteIndex &&
+		(ack.DeleteIndex == 0 || (len(gen) == len(ack.FSMGeneration) && [16]byte(gen) != [16]byte{}))
 }
 
 func (i *Internal) probeMVCCReclamation(ctx context.Context, req *pb.ProbeMigrationStateRequest,
@@ -151,25 +170,29 @@ func (i *Internal) probeMVCCReclamation(ctx context.Context, req *pb.ProbeMigrat
 		return nil, errors.WithStack(store.ErrNotSupported)
 	}
 	before := i.migrationAppliedConfigurationIndex()
-	if before == 0 || before != req.GetExpectedConfigurationIndex() || reclaim.Hold.Source.JobID != req.GetJobId() ||
-		reclaim.Hold.Source.SourceGroupID != i.migrationExportGroupID {
+	if !i.matchesMVCCReclamationProbe(req, reclaim, before) {
 		return &pb.ProbeMigrationStateResponse{}, nil
 	}
 	resp := &pb.ProbeMigrationStateResponse{AppliedConfigurationIndex: before, MvccHistoryReplica: replica.MVCCHistoryReplica(),
 		MvccHistoryPrepareIndex: reclaim.Hold.PrepareIndex, MvccReclamationDeleteIndex: reclaim.DeleteIndex}
 	if reclaim.DeleteIndex == 0 {
 		if _, _, err := reclaimer.ReadMVCCHistoryReclamation(ctx, reclaim); err != nil {
-			return nil, err
+			return nil, errors.WithStack(err)
 		}
 		resp.Ready = i.readTracker.OldestForGroup(i.migrationExportGroupID) == 0
 	} else {
 		ack, err := reclaimer.RecheckMVCCHistoryReclamation(ctx, reclaim, replica.MVCCHistoryReplica())
 		if err != nil {
-			return nil, err
+			return nil, errors.WithStack(err)
 		}
 		resp.Ready = true
 		resp.MvccReclamationGeneration = ack.FSMGeneration[:]
 	}
 	resp.Ready = resp.Ready && before == i.migrationAppliedConfigurationIndex()
 	return resp, nil
+}
+
+func (i *Internal) matchesMVCCReclamationProbe(req *pb.ProbeMigrationStateRequest, reclaim store.MVCCHistoryReclamation, before uint64) bool {
+	return before != 0 && before == req.GetExpectedConfigurationIndex() &&
+		reclaim.Hold.Source.JobID == req.GetJobId() && reclaim.Hold.Source.SourceGroupID == i.migrationExportGroupID
 }

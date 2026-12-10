@@ -118,7 +118,7 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	}
 
 	engine, err := Open(context.Background(), OpenConfig{
-		asyncMVCCStorage:      f.cfg.AsyncMVCCStorage && f.cfg.mvccRecovery != nil && startup.NativeAdmission == nil,
+		asyncMVCCStorage:      f.usesAsyncRecovery(startup),
 		namespaceOwnership:    f.cfg.namespaceOwnership,
 		namespaceRecovery:     f.cfg.namespaceRecovery,
 		directoryOwnership:    f.cfg.directoryOwnership,
@@ -176,6 +176,10 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		RegisterTransport: register,
 		Close:             closeFunc,
 	}, nil
+}
+
+func (f *Factory) usesAsyncRecovery(startup *BootstrapStartup) bool {
+	return f.cfg.AsyncMVCCStorage && f.cfg.mvccRecovery != nil && startup.NativeAdmission == nil
 }
 
 func (f *Factory) mvccJournalForOpen() *mvccWALJournal {

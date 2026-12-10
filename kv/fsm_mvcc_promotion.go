@@ -47,7 +47,7 @@ func (f *kvFSM) applyMVCCPromotionPlan(ctx context.Context, data []byte) any {
 	opts.OnlineGuard = guard
 	result, err := promoter.ApplyMVCCPromotionPlan(ctx, opts, plan)
 	if errors.Is(err, store.ErrStaleMVCCPromotionPlan) {
-		return err
+		return errors.WithStack(err)
 	}
 	if err != nil {
 		return migrationPromoteFailure(err, false)

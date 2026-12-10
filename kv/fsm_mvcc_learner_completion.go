@@ -87,7 +87,7 @@ func (f *kvFSM) applyMVCCLearnerCompletion(ctx context.Context, raw []byte) any 
 		return f.stageMVCCLearnerCompletion(ctx, metadata, proof)
 	}); err != nil {
 		if errors.Is(err, ErrMVCCLearnerCompletion) {
-			return err
+			return errors.WithStack(err)
 		}
 		return haltErr(errors.Wrap(err, "persist learner snapshot completion"))
 	}
@@ -105,7 +105,7 @@ func (f *kvFSM) stageMVCCLearnerCompletion(ctx context.Context, metadata store.R
 		if previous.Request.Peer != proof.Request.Peer {
 			continue
 		}
-		if previous.Request == proof.Request && previous.Index == proof.Index && previous.Term == proof.Term && previous.FSMGeneration == proof.FSMGeneration {
+		if sameMVCCLearnerInstall(previous, proof) {
 			return nil
 		}
 		return errors.WithStack(ErrMVCCLearnerCompletion)
@@ -124,13 +124,17 @@ func (f *kvFSM) stageMVCCLearnerCompletion(ctx context.Context, metadata store.R
 	return stageMVCCLearnerRequests(ctx, metadata, slices.Delete(requests, current, current+1))
 }
 
+func sameMVCCLearnerInstall(a, b raftengine.LearnerSnapshotCompletion) bool {
+	return a.Request == b.Request && a.Index == b.Index && a.Term == b.Term && a.FSMGeneration == b.FSMGeneration
+}
+
 func (f *kvFSM) readMVCCLearnerCompletions(ctx context.Context, metadata store.RaftControlMetadataStore) ([]raftengine.LearnerSnapshotCompletion, error) {
 	body, err := metadata.ReadRaftControlMetadata(ctx, mvccLearnerCompletionsKey)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.WithStack(err)
 	}
 	var completions []raftengine.LearnerSnapshotCompletion
 	err = json.Unmarshal(body, &completions)
@@ -141,11 +145,11 @@ func stageMVCCLearnerCompletions(ctx context.Context, metadata store.RaftControl
 	completions []raftengine.LearnerSnapshotCompletion,
 ) error {
 	if len(completions) == 0 {
-		return metadata.DeleteRaftControlMetadata(ctx, mvccLearnerCompletionsKey)
+		return errors.WithStack(metadata.DeleteRaftControlMetadata(ctx, mvccLearnerCompletionsKey))
 	}
 	body, err := json.Marshal(completions)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	return metadata.StageRaftControlMetadata(ctx, mvccLearnerCompletionsKey, body)
+	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, mvccLearnerCompletionsKey, body))
 }

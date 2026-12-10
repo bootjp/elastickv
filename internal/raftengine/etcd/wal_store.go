@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
@@ -65,12 +66,17 @@ func (s *nativeRaftStorage) persistRaftSnapshotFile(snapshot *raftpb.Snapshot) e
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	defer func() { _ = os.RemoveAll(stage) }()
+	defer func() { _ = atomicdir.RemoveAll(stage) }()
 	if err := snap.New(s.logger, stage).SaveSnap(snapshot); err != nil {
 		return errors.WithStack(err)
 	}
 	name := raftSnapshotFileName(snapshot)
-	if err := os.Rename(filepath.Join(stage, name), filepath.Join(s.snapDir, name)); err != nil {
+	root, err := os.OpenRoot(s.snapDir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer root.Close()
+	if err := root.Rename(filepath.Join(filepath.Base(stage), name), name); err != nil {
 		return errors.WithStack(err)
 	}
 	if err := syncDir(s.snapDir); err != nil {
@@ -352,15 +358,7 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 		return nil, err
 	}
 	committedReplayTarget := coldStartReplayTarget(selected.snapshot, selected.hardState)
-	effectiveApplied, handled, err := recoverVerifiedNamespace(selected, image, filepath.Dir(walDir), verify)
-	externalValidated := false
-	if err == nil && !handled {
-		if journal != nil && journal.current.Binding != journal.certificate.binding {
-			effectiveApplied, err = recoverSelectedMVCCSnapshot(fsm, selected, committedReplayTarget, fsmSnapDir, journal.current.Boundary)
-		} else {
-			effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger)
-		}
-	}
+	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, committedReplayTarget)
 	if err == nil && effectiveApplied > committedReplayTarget {
 		err = errors.Newf("FSM applied index %d is ahead of WAL commit %d", effectiveApplied, committedReplayTarget)
 	}
@@ -406,6 +404,22 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 // publishes the new commit. Remove its files while the old commit still
 // identifies it as uncommitted. A later, unrelated commit must never make the
 // abandoned marker eligible for replay.
+func recoverWALSnapshot(logger *zap.Logger, selected *walRestoreState, image *baselineWALImage,
+	walDir, fsmSnapDir string, fsm StateMachine, obs raftengine.ColdStartObserver,
+	verify NamespaceRecoveryVerifier, journal *mvccWALJournal, committedReplayTarget uint64,
+) (uint64, bool, error) {
+	effectiveApplied, handled, err := recoverVerifiedNamespace(selected, image, filepath.Dir(walDir), verify)
+	externalValidated := false
+	if err == nil && !handled {
+		if journal != nil && journal.current.Binding != journal.certificate.binding {
+			effectiveApplied, err = recoverSelectedMVCCSnapshot(fsm, selected, committedReplayTarget, fsmSnapDir, journal.current.Boundary)
+		} else {
+			effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger)
+		}
+	}
+	return effectiveApplied, externalValidated, err
+}
+
 func discardUncommittedSnapshotFiles(snapDir, fsmSnapDir string, commit uint64) error {
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
@@ -597,12 +611,12 @@ func validateWALReplayBoundary(base, commit uint64, entries []*raftpb.Entry) err
 	last := base
 	for _, entry := range entries {
 		if last == math.MaxUint64 || entry.GetIndex() != last+1 {
-			return errors.Newf("non-contiguous Raft WAL after index %d: got %d", last, entry.GetIndex())
+			return errors.WithStack(errors.Newf("non-contiguous Raft WAL after index %d: got %d", last, entry.GetIndex()))
 		}
 		last = entry.GetIndex()
 	}
 	if commit < base || commit > last {
-		return errors.Newf("Raft WAL commit %d is outside the recovered range [%d,%d]", commit, base, last)
+		return errors.WithStack(errors.Newf("Raft WAL commit %d is outside the recovered range [%d,%d]", commit, base, last))
 	}
 	return nil
 }

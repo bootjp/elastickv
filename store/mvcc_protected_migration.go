@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 )
@@ -103,17 +104,29 @@ func protectedMVCCProofDigest(proof []byte) string {
 }
 
 func validateProtectedMVCCBinding(evidence mvccProtectedMigrationEvidence, scope ProtectedMVCCMigrationScope, cut MVCCStartupCut) error {
-	if evidence.Scope != scope || scope.Replica == 0 || scope.BaselineManifest == [32]byte{} ||
-		scope.BaselineData == [32]byte{} || scope.BaselineCommit == 0 || cut.Activation.Group != scope.Identity.Group ||
-		cut.Activation.Lineage != scope.Identity.Cluster || cut.Activation != evidence.Activation ||
-		evidence.Activation.Index <= scope.BaselineCommit || evidence.Commit < evidence.Activation.Index || cut.Commit < evidence.Commit ||
-		evidence.Configuration < evidence.Activation.ConfigurationIndex || evidence.Configuration > evidence.Commit ||
-		evidence.TargetFormat != mvccV2Comparer.Name || evidence.SourceFormat != "legacy-pebble" ||
-		evidence.Generation == [16]byte{} || evidence.LogicalDigest == [32]byte{} || evidence.WALDigest == [32]byte{} ||
-		len(evidence.SourceDigest) != sha256.Size*2 || len(evidence.CandidateDigest) != sha256.Size*2 {
+	if !matchesProtectedMVCCScope(evidence, scope, cut) || !matchesProtectedMVCCCut(evidence, cut) ||
+		!validProtectedMVCCProofDigests(evidence) {
 		return errors.New("protected MVCC proof does not match its baseline, activation or replica")
 	}
 	return nil
+}
+
+func matchesProtectedMVCCScope(evidence mvccProtectedMigrationEvidence, scope ProtectedMVCCMigrationScope, cut MVCCStartupCut) bool {
+	return evidence.Scope == scope && scope.Replica != 0 && scope.BaselineManifest != [32]byte{} &&
+		scope.BaselineData != [32]byte{} && scope.BaselineCommit != 0 && cut.Activation.Group == scope.Identity.Group &&
+		cut.Activation.Lineage == scope.Identity.Cluster
+}
+
+func matchesProtectedMVCCCut(evidence mvccProtectedMigrationEvidence, cut MVCCStartupCut) bool {
+	return cut.Activation == evidence.Activation && evidence.Activation.Index > evidence.Scope.BaselineCommit &&
+		evidence.Commit >= evidence.Activation.Index && cut.Commit >= evidence.Commit &&
+		evidence.Configuration >= evidence.Activation.ConfigurationIndex && evidence.Configuration <= evidence.Commit
+}
+
+func validProtectedMVCCProofDigests(evidence mvccProtectedMigrationEvidence) bool {
+	return evidence.TargetFormat == mvccV2Comparer.Name && evidence.SourceFormat == "legacy-pebble" &&
+		evidence.Generation != [16]byte{} && evidence.LogicalDigest != [32]byte{} && evidence.WALDigest != [32]byte{} &&
+		len(evidence.SourceDigest) == sha256.Size*2 && len(evidence.CandidateDigest) == sha256.Size*2
 }
 
 func (s *pebbleStore) readProtectedMVCCProof(dir string, cut MVCCStartupCut) (mvccProtectedMigrationProof, []byte, error) {
@@ -122,7 +135,7 @@ func (s *pebbleStore) readProtectedMVCCProof(dir string, cut MVCCStartupCut) (mv
 	if err != nil {
 		return proof, nil, err
 	}
-	file, err := os.Open(filepath.Join(dir, mvccProtectedMigrationProofFile))
+	file, err := atomicdir.OpenFile(filepath.Join(dir, mvccProtectedMigrationProofFile), os.O_RDONLY, 0)
 	if err != nil {
 		return proof, nil, errors.WithStack(err)
 	}

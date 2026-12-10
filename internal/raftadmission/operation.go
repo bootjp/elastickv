@@ -79,13 +79,17 @@ func (a *Arbiter) Begin(ctx context.Context, kind Kind) (context.Context, *Opera
 		return nil, nil, err
 	}
 	peer := peersession.CapturedReceipt(ctx)
-	if kind == LearnerCompletion && (peer == nil || peer.Message().Traffic != peersession.LearnerCompletion) {
-		return nil, nil, errors.WithStack(ErrClosed)
-	}
-	if err := a.validatePeerLocked(ctx, peer); err != nil {
+	if err := a.validateBeginPeerLocked(ctx, kind, peer); err != nil {
 		return nil, nil, err
 	}
 	return a.newOperationLocked(ctx, kind, id, ancestor, peer)
+}
+
+func (a *Arbiter) validateBeginPeerLocked(ctx context.Context, kind Kind, peer *peersession.Receipt) error {
+	if kind == LearnerCompletion && (peer == nil || peer.Message().Traffic != peersession.LearnerCompletion) {
+		return errors.WithStack(ErrClosed)
+	}
+	return a.validatePeerLocked(ctx, peer)
 }
 
 func validBegin(ctx context.Context, kind Kind) bool {
@@ -168,7 +172,7 @@ func allowedChild(parent, child Kind) bool {
 		return child == Recovery
 	case Rotation:
 		return slices.Contains([]Kind{Registration, Control, Recovery}, child)
-	case Recovery:
+	case Recovery, LearnerCompletion:
 		return false
 	default:
 		return false
@@ -331,17 +335,16 @@ func proposalDeclarationMatches(op *Operation, group uint64, plain raftbootstrap
 	}
 	message := op.peer.Message()
 	if op.kind == LearnerCompletion || message.Traffic == peersession.LearnerCompletion {
-		if op.kind != LearnerCompletion || message.Traffic != peersession.LearnerCompletion || message.Group != group ||
-			message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
-			return errors.WithStack(ErrClosed)
-		}
-		return nil
+		return matchProposalDeclaration(op.kind == LearnerCompletion && message.Group == group, message, peersession.LearnerCompletion, plain)
 	}
-	if op.kind == Registration {
-		if message.Traffic != peersession.Registration || message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
-			return errors.WithStack(ErrClosed)
-		}
-	} else if message.Traffic == peersession.Registration {
+	if op.kind == Registration || message.Traffic == peersession.Registration {
+		return matchProposalDeclaration(op.kind == Registration, message, peersession.Registration, plain)
+	}
+	return nil
+}
+
+func matchProposalDeclaration(kindMatches bool, message peersession.Message, traffic peersession.Traffic, plain raftbootstrap.Digest) error {
+	if !kindMatches || message.Traffic != traffic || message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
 		return errors.WithStack(ErrClosed)
 	}
 	return nil

@@ -87,13 +87,8 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if err := e.seedPipelineSnapshotConfiguration(selected); err != nil {
 		return err
 	}
-	if config := cfg.receivedConfiguration; config != nil {
-		if err := e.resetPipelineSnapshotConfiguration(selected); err != nil {
-			return err
-		}
-		if err := e.recordPipelineReceivedConfiguration(config); err != nil {
-			return err
-		}
+	if err := e.restorePipelineSnapshotConfiguration(selected, cfg.receivedConfiguration); err != nil {
+		return err
 	}
 	cfg.asyncSnapshotView = view
 	applied := e.rawNode.BasicStatus().Applied
@@ -114,6 +109,16 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	}
 	p.recoveryNormalization = normalization
 	return nil
+}
+
+func (e *Engine) restorePipelineSnapshotConfiguration(selected *raftpb.Snapshot, config *receivedSnapshotConfiguration) error {
+	if config == nil {
+		return nil
+	}
+	if err := e.resetPipelineSnapshotConfiguration(selected); err != nil {
+		return err
+	}
+	return e.recordPipelineReceivedConfiguration(config)
 }
 
 func (e *Engine) seedPipelineSnapshotConfiguration(selected *raftpb.Snapshot) error {

@@ -35,7 +35,7 @@ func (changes receivedSnapshotChanges) final() *receivedSnapshotConfiguration {
 }
 
 func projectReceivedSnapshotConfiguration(rd etcdraft.Ready, inventory map[uint64]Peer) (receivedSnapshotChanges, error) {
-	base, commit := snapshotIndex(rd.Snapshot), rd.HardState.GetCommit()
+	base, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	if err := validateWALReplayBoundary(base, commit, rd.Entries); err != nil {
 		return nil, err
 	}
@@ -52,9 +52,12 @@ func projectReceivedSnapshotConfiguration(rd etcdraft.Ready, inventory map[uint6
 		return nil, errors.WithStack(err)
 	}
 	p.Config, p.Progress = config, progress
+	return projectReceivedConfigurationTail(p, last, clonePeerMap(inventory), receivedCommittedTail(rd))
+}
+
+func projectReceivedConfigurationTail(p tracker.ProgressTracker, last uint64, peers map[uint64]Peer, entries []*raftpb.Entry) (receivedSnapshotChanges, error) {
 	changes := make(receivedSnapshotChanges)
-	peers := clonePeerMap(inventory)
-	for _, entry := range receivedCommittedTail(rd) {
+	for _, entry := range entries {
 		change, err := baselineConfChange(entry)
 		if err != nil {
 			return nil, err

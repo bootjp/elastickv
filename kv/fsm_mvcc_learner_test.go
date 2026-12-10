@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -82,7 +83,7 @@ func TestMVCCLearnerSnapshotRequestSurvivesSnapshotAndReaddition(t *testing.T) {
 	require.Empty(t, recovered)
 	require.NoError(t, successor.RecordAppliedConfigurationWithLearners(15, []uint64{1, 2}, []uint64{2}))
 	successor.SetApplyIndex(16)
-	require.ErrorIs(t, successor.Apply(completed).(error), ErrMVCCLearnerCompletion)
+	require.ErrorIs(t, testutil.RequireType[error](t, successor.Apply(completed)), ErrMVCCLearnerCompletion)
 	recovered, err = successor.PendingLearnerSnapshots(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)

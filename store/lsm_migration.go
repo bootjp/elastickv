@@ -31,6 +31,10 @@ func (s *pebbleStore) exportVersionsLocked(ctx context.Context, opts ExportVersi
 	if s.keys == pebbleMemComparableKeys {
 		return s.exportMemComparableVersions(ctx, opts)
 	}
+	return s.exportLegacyVersions(ctx, opts)
+}
+
+func (s *pebbleStore) exportLegacyVersions(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
 	pos, err := decodeExportCursorForOptions(opts)
 	if err != nil {
 		return ExportVersionsResult{}, err

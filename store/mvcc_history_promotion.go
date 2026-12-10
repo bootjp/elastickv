@@ -78,8 +78,7 @@ func (s *pebbleStore) ApplyMVCCPromotionPlan(ctx context.Context, opts PromoteVe
 }
 
 func (s *pebbleStore) validateMVCCPromotionAuthority(opts PromoteVersionsOptions, plan MVCCPromotionPlan) error {
-	if !s.usesLogicalMVCCRules() || opts.AppliedIndex == 0 || opts.JobID == 0 || plan.Source.JobID != opts.JobID ||
-		opts.TargetKey == nil || opts.MaxVersions <= 0 || len(plan.Versions) > opts.MaxVersions {
+	if !s.usesLogicalMVCCRules() || !validMVCCPromotionPlan(opts, plan) {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
@@ -99,29 +98,32 @@ func (s *pebbleStore) validateMVCCPromotionAuthority(opts PromoteVersionsOptions
 	return verifyMVCCPromotionCursor(plan, opts)
 }
 
+func validMVCCPromotionPlan(opts PromoteVersionsOptions, plan MVCCPromotionPlan) bool {
+	return opts.AppliedIndex != 0 && opts.JobID != 0 && plan.Source.JobID == opts.JobID &&
+		opts.TargetKey != nil && opts.MaxVersions > 0 && len(plan.Versions) <= opts.MaxVersions
+}
+
 func verifyMVCCPromotionCursor(plan MVCCPromotionPlan, opts PromoteVersionsOptions) error {
 	before, err := decodeExportCursor(plan.Before)
-	if err != nil || (before.hasKey && (!before.logical || before.tag != exportCursorTagEmitted)) {
+	if err != nil || !validMVCCPlanStartCursor(before) {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
 	for _, row := range plan.Versions {
-		target, ok := opts.TargetKey(row.Key)
-		if !ok || !bytes.Equal(target, row.TargetKey) || beforeScanStart(row.Key, opts.StartKey) || pastScanEnd(row.Key, opts.EndKey) {
-			return errors.WithStack(ErrStaleMVCCPromotionPlan)
-		}
-		if !afterMVCCPromotionCursor(row, before) {
+		if !validMVCCPromotionCursorRow(opts, row, before) {
 			return errors.WithStack(ErrStaleMVCCPromotionPlan)
 		}
 		before = exportCursorPosition{key: row.Key, commitTS: row.CommitTS, hasKey: true}
 	}
-	if plan.Done && len(plan.Next) == 0 {
-		return nil
-	}
-	if plan.Done || len(plan.Versions) == 0 || !bytes.Equal(plan.Next,
-		pebbleMemComparableKeys.encodeExportCursor(before.key, before.commitTS, exportCursorTagEmitted)) {
+	if !validMVCCPlanNextCursor(plan.Done, len(plan.Versions), plan.Next, before) {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
 	return nil
+}
+
+func validMVCCPromotionCursorRow(opts PromoteVersionsOptions, row MVCCPromotionVersion, before exportCursorPosition) bool {
+	target, ok := opts.TargetKey(row.Key)
+	return ok && bytes.Equal(target, row.TargetKey) && !beforeScanStart(row.Key, opts.StartKey) &&
+		!pastScanEnd(row.Key, opts.EndKey) && afterMVCCPromotionCursor(row, before)
 }
 
 func afterMVCCPromotionCursor(row MVCCPromotionVersion, pos exportCursorPosition) bool {

@@ -131,7 +131,11 @@ func BootstrapPrepareProposalRequest(binding peersession.RequestBinding, payload
 	if !ok || !bootstrapExactProto(req) || req.GetForceEntry() {
 		return peersession.Message{}, peersession.ErrFormat
 	}
-	if command, matched, err := raftbootstrap.ParseActivationCommand(req.GetPayload()); matched {
+	return bootstrapPrepareProposalPayload(binding, req.GetPayload())
+}
+
+func bootstrapPrepareProposalPayload(binding peersession.RequestBinding, payload []byte) (peersession.Message, error) {
+	if command, matched, err := raftbootstrap.ParseActivationCommand(payload); matched {
 		if err != nil || command.Witness.Group != binding.Group {
 			return peersession.Message{}, peersession.ErrFormat
 		}
@@ -139,16 +143,16 @@ func BootstrapPrepareProposalRequest(binding peersession.RequestBinding, payload
 		message.Traffic = peersession.PolicyControl
 		return message, nil
 	}
-	if completion, matched, err := kv.DecodeMVCCLearnerCompletion(req.GetPayload()); matched {
+	if completion, matched, err := kv.DecodeMVCCLearnerCompletion(payload); matched {
 		if err != nil || completion.Request.Group != binding.Group || completion.Request.Peer != binding.From.Member {
 			return peersession.Message{}, peersession.ErrFormat
 		}
 		message := bootstrapControlMessage(binding)
 		message.Traffic = peersession.LearnerCompletion
-		message.Declaration = sha256.Sum256(req.GetPayload())
+		message.Declaration = sha256.Sum256(payload)
 		return message, nil
 	}
-	if !bootstrapPreparePayload(req.GetPayload()) {
+	if !bootstrapPreparePayload(payload) {
 		return peersession.Message{}, peersession.ErrFormat
 	}
 	return bootstrapControlMessage(binding), nil

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
@@ -109,7 +110,7 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 	if err := recoverPebbleRestoreBackup(clean); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(clean + ".restore-tmp"); err != nil {
+	if err := atomicdir.RemoveAll(clean + ".restore-tmp"); err != nil {
 		return errors.WithStack(err)
 	}
 	prefixes := []string{
@@ -126,7 +127,7 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 			return errors.WithStack(err)
 		}
 		for _, match := range matches {
-			if err := os.RemoveAll(match); err != nil {
+			if err := atomicdir.RemoveAll(match); err != nil {
 				return errors.Wrapf(err, "remove stale snapshot artifact %s", match)
 			}
 		}
@@ -152,9 +153,9 @@ func siblingPathsWithPrefix(parent, prefix string) ([]string, error) {
 }
 
 func recoverPebbleRestoreBackup(dir string) error {
-	if _, err := os.Stat(dir); err == nil {
+	if _, err := atomicdir.Lstat(dir); err == nil {
 		return nil
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return errors.WithStack(err)
 	}
 	clean := filepath.Clean(dir)
@@ -168,14 +169,14 @@ func recoverPebbleRestoreBackup(dir string) error {
 	if len(backups) != 1 {
 		return errors.WithStack(errors.Newf("cannot recover Pebble store with %d restore backups", len(backups)))
 	}
-	if err := os.Rename(backups[0], dir); err != nil {
+	if err := atomicdir.RenameSibling(backups[0], dir); err != nil {
 		return errors.Wrapf(err, "recover Pebble restore backup %s", backups[0])
 	}
 	return syncPebbleDirectory(filepath.Dir(clean))
 }
 
 func syncPebbleDirectory(path string) error {
-	dir, err := os.Open(path)
+	dir, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return errors.Wrapf(err, "open Pebble directory %s", path)
 	}
@@ -196,7 +197,7 @@ func cleanupPebbleRestoreBackups(dir string) error {
 		return err
 	}
 	for _, backup := range backups {
-		if err := os.RemoveAll(backup); err != nil {
+		if err := atomicdir.RemoveAll(backup); err != nil {
 			return errors.Wrapf(err, "remove stale Pebble restore backup %s", backup)
 		}
 	}
@@ -634,7 +635,7 @@ func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, validate func(st
 	}
 	metadata := metadataFromSSTIngestManifest(manifest)
 	if err := ingestSSTSnapshotIntoTempDB(tmpDir, paths, metadata, s.cipher != nil); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		_ = atomicdir.RemoveAll(tmpDir)
 		return err
 	}
 	if err := validateRestoreTempDB(tmpDir, validate); err != nil {
@@ -774,7 +775,12 @@ func receiveSSTIngestFiles(r io.Reader, stageDir string, manifest pebbleSSTInges
 
 func receiveSSTIngestFile(r io.Reader, stageDir string, fileMeta pebbleSSTIngestFileMeta) (_ string, retErr error) {
 	path := filepath.Join(stageDir, fileMeta.Name)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, sstIngestFilePerm)
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return "", errors.WithStack(err)
+	}
+	defer root.Close()
+	file, err := root.OpenFile(fileMeta.Name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, sstIngestFilePerm)
 	if err != nil {
 		return "", errors.WithStack(err)
 	}

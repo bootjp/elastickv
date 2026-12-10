@@ -86,23 +86,35 @@ func (r mvccWALRecoveryReceipt) validActivationBoundary() bool {
 }
 
 func (r mvccWALRecoveryReceipt) validEnrollmentScope() bool {
-	if r.Protected != (WALIdentity{}) && (r.Protected.PreparationDigest == [32]byte{} || r.Protected.BaselineDigest == [32]byte{} ||
-		r.Protected.NodeID != r.Binding.Replica || r.Protected.Identity.Group != r.Binding.Group ||
-		r.Protected.Identity.Cluster != r.Binding.Lineage) {
+	protected := r.Protected != (WALIdentity{})
+	if protected && !r.validProtectedWALIdentity() {
 		return false
 	}
-	if (r.Enrollment.Peer != 0 && !r.validLearnerEnrollment()) || (r.Enrollment.Peer == 0 && r.WaitingSenders != [32]byte{}) {
+	if r.Enrollment.Peer == 0 {
+		return r.WaitingSenders == [32]byte{} && r.noProtectedLearnerScope()
+	}
+	if !r.validLearnerEnrollment() {
 		return false
 	}
-	if r.Enrollment.Peer != 0 && r.Protected != (WALIdentity{}) {
-		if r.LearnerFloor.ActivationIndex == 0 || r.LearnerFloor.ActivationIndex >= r.Enrollment.AddedIndex || r.LearnerFloor.Generation == 0 ||
-			r.LearnerMember.ID != r.Enrollment.Peer || r.LearnerMember.Address == "" || r.LearnerMember.PublicKeyDigest == [32]byte{} {
-			return false
-		}
-	} else if r.LearnerFloor != (raftbootstrap.Floor{}) || r.LearnerMember != (raftbootstrap.Member{}) {
-		return false
+	if protected {
+		return r.validProtectedLearnerScope()
 	}
-	return true
+	return r.noProtectedLearnerScope()
+}
+
+func (r mvccWALRecoveryReceipt) validProtectedWALIdentity() bool {
+	return r.Protected.PreparationDigest != [32]byte{} && r.Protected.BaselineDigest != [32]byte{} &&
+		r.Protected.NodeID == r.Binding.Replica && r.Protected.Identity.Group == r.Binding.Group &&
+		r.Protected.Identity.Cluster == r.Binding.Lineage
+}
+
+func (r mvccWALRecoveryReceipt) validProtectedLearnerScope() bool {
+	return r.LearnerFloor.ActivationIndex != 0 && r.LearnerFloor.ActivationIndex < r.Enrollment.AddedIndex && r.LearnerFloor.Generation != 0 &&
+		r.LearnerMember.ID == r.Enrollment.Peer && r.LearnerMember.Address != "" && r.LearnerMember.PublicKeyDigest != [32]byte{}
+}
+
+func (r mvccWALRecoveryReceipt) noProtectedLearnerScope() bool {
+	return r.LearnerFloor == (raftbootstrap.Floor{}) && r.LearnerMember == (raftbootstrap.Member{})
 }
 
 func (r mvccWALRecoveryReceipt) matchesEnrollment(s mvccWALRecoveryReceipt) bool {
@@ -334,7 +346,10 @@ func (c mvccStartupCertificate) verifyDirectory(ctx context.Context, dir string)
 	if offset >= uint64(len(entries)) {
 		return errors.New("MVCC activation is absent from the retained WAL")
 	}
-	entry := entries[offset]
+	return c.verifyRetainedActivation(entries[offset], identity)
+}
+
+func (c mvccStartupCertificate) verifyRetainedActivation(entry *raftpb.Entry, identity raftengine.AppliedEntryIdentity) error {
 	_, payload, ok := decodeProposalEnvelope(entry.GetData())
 	if !ok {
 		return errors.New("MVCC activation WAL entry lacks its proposal envelope")
@@ -343,10 +358,11 @@ func (c mvccStartupCertificate) verifyDirectory(ctx context.Context, dir string)
 		if c.encryption.Cipher == nil {
 			return errors.New("encrypted MVCC activation requires the Raft decryption key")
 		}
-		payload, err = unwrapRaftPayload(c.encryption.Cipher, payload)
+		plain, err := unwrapRaftPayload(c.encryption.Cipher, payload)
 		if err != nil {
 			return errors.Wrap(err, "authenticate encrypted MVCC activation")
 		}
+		payload = plain
 	}
 	if actual := raftengine.NewAppliedEntryIdentity(entry.GetIndex(), entry.GetTerm(), int32(entry.GetType()), payload); actual != identity {
 		return errors.New("MVCC activation WAL entry differs from the authenticated receipt")

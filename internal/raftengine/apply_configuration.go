@@ -1,10 +1,6 @@
 package raftengine
 
-import (
-	"context"
-
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
-)
+import "context"
 
 type NativeConfigurationMember struct {
 	ID      uint64
@@ -30,11 +26,10 @@ type LearnerSnapshotRequest struct {
 // ProtectedLearnerSnapshotScope comes from independent local enrollment.
 // It accompanies, but is not inferred from, the incoming Raft snapshot.
 type ProtectedLearnerSnapshotScope struct {
-	Identity    raftbootstrap.Identity
-	Baseline    raftbootstrap.Digest
-	Preparation raftbootstrap.Digest
-	Floor       raftbootstrap.Floor
-	Member      raftbootstrap.Member
+	Baseline, Preparation                          [32]byte
+	PolicyActivationIndex, MinimumPolicyGeneration uint64
+	MemberAddress                                  string
+	MemberKey                                      [32]byte
 }
 
 // LearnerSnapshotCompletion binds a durable install to exactly one membership

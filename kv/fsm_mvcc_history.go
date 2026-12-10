@@ -81,12 +81,32 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 	if !f.matchesMVCCHistoryConfiguration(configuration) {
 		return errors.WithStack(ErrMigrationConfigurationChanged)
 	}
+	if err := f.validateMVCCHistoryHoldPhase(command); err != nil {
+		return err
+	}
+	if command.Phase == store.MVCCHistoryPrepare {
+		hold.PrepareIndex = f.pendingApplyIdx
+	}
+	retainer, ok := f.store.(store.MVCCHistoryRetainer)
+	if !ok {
+		return haltErr(errors.WithStack(store.ErrNotSupported))
+	}
+	watermarks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, hold, command.Phase)
+	if errors.Is(err, store.ErrStaleMVCCHistoryHold) {
+		return errors.WithStack(err)
+	}
+	if err != nil {
+		return haltErr(errors.Wrap(err, "apply MVCC history hold"))
+	}
+	return watermarks
+}
+
+func (f *kvFSM) validateMVCCHistoryHoldPhase(command MVCCHistoryHoldCommand) error {
 	switch command.Phase {
 	case store.MVCCHistoryPrepare:
-		if hold.PrepareIndex != 0 || len(command.Acknowledgments) != 0 {
+		if command.Hold.PrepareIndex != 0 || len(command.Acknowledgments) != 0 {
 			return errors.WithStack(ErrInvalidRequest)
 		}
-		hold.PrepareIndex = f.pendingApplyIdx
 	case store.MVCCHistoryConfirm:
 		if !validMVCCHistoryAcknowledgments(*f.pendingNativeConfiguration, command) {
 			return errors.WithStack(store.ErrStaleMVCCHistoryHold)
@@ -98,18 +118,7 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 	default:
 		return errors.WithStack(ErrInvalidRequest)
 	}
-	retainer, ok := f.store.(store.MVCCHistoryRetainer)
-	if !ok {
-		return haltErr(errors.WithStack(store.ErrNotSupported))
-	}
-	watermarks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, hold, command.Phase)
-	if errors.Is(err, store.ErrStaleMVCCHistoryHold) {
-		return err
-	}
-	if err != nil {
-		return haltErr(errors.Wrap(err, "apply MVCC history hold"))
-	}
-	return watermarks
+	return nil
 }
 
 func (f *kvFSM) matchesMVCCHistoryConfiguration(hold store.MVCCHistoryHold) bool {
@@ -154,7 +163,7 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 		MaxVersions: defaultMigrationPromoteMaxVersions, MaxBytes: defaultMigrationPromoteMaxBytes, OnlineGuard: guard}
 	result, err := cleaner.ApplyMVCCCleanupPlan(ctx, opts, plan)
 	if errors.Is(err, store.ErrStaleMVCCCleanupPlan) || isMigrationCleanupOrdinaryApplyError(err) {
-		return err
+		return errors.WithStack(err)
 	}
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))

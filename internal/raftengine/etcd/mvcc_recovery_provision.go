@@ -83,19 +83,24 @@ func provisionMVCCRecovery(ctx context.Context, dir, provisionDir string, owners
 	if err != nil {
 		return err
 	}
+	return publishMVCCProvision(ctx, dir, provisionDir, provision, encryption, identity)
+}
+
+func publishMVCCProvision(ctx context.Context, dir, provisionDir string, provision mvccRecoveryProvision, encryption MVCCRecoveryEncryption, identity *WALIdentity) error {
 	if identity != nil {
 		provision.Receipt.Protected = *identity
-		provision.Receipt.Tag, err = provision.Receipt.tag(provision.Key)
+		tag, err := provision.Receipt.tag(provision.Key)
 		if err != nil {
 			return err
 		}
+		provision.Receipt.Tag = tag
 	}
 	certificate := provision.certificate()
 	certificate.encryption = encryption
 	if err := certificate.verifyDirectory(ctx, dir); err != nil {
 		return err
 	}
-	path := mvccProvisionFile(provisionDir, group)
+	path := mvccProvisionFile(provisionDir, provision.Receipt.Binding.Group)
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		return errors.Join(errors.New("MVCC recovery provision already exists or cannot be inspected"), err)
 	}
@@ -158,22 +163,30 @@ func OpenMVCCRecovery(dir, provisionDir string, group, replica uint64,
 	if err != nil {
 		return nil, err
 	}
-	c := provision.certificate()
-	if c.binding.Group != group || c.binding.Replica != replica {
-		return nil, errors.New("MVCC provision identifies a different Raft group or replica")
-	}
-	if err := c.receipt.verify(c.keyID, c.key, c.binding, c.receipt.Activation, c.receipt.Boundary); err != nil {
+	c, err := verifyMVCCProvision(provision, group, replica)
+	if err != nil {
 		return nil, err
-	}
-	if provision.Introduced != [32]byte{} && !hmac.Equal(provision.Introduced[:], provision.introductionTag()) {
-		return nil, errors.New("MVCC WAL introduction authentication failed")
-	}
-	senders, err := waitingLearnerSenderDigest(provision.SenderGenerations)
-	if err != nil || senders != provision.Receipt.WaitingSenders {
-		return nil, errors.Join(errors.New("MVCC learner sender generations differ from their authenticated provision"), err)
 	}
 	j := &mvccWALJournal{dir: dir, certificate: c, introduction: &mvccWALIntroduction{path: resolved, provision: provision}}
 	return &MVCCRecovery{journal: j}, nil
+}
+
+func verifyMVCCProvision(provision mvccRecoveryProvision, group, replica uint64) (mvccStartupCertificate, error) {
+	c := provision.certificate()
+	if c.binding.Group != group || c.binding.Replica != replica {
+		return c, errors.New("MVCC provision identifies a different Raft group or replica")
+	}
+	if err := c.receipt.verify(c.keyID, c.key, c.binding, c.receipt.Activation, c.receipt.Boundary); err != nil {
+		return c, err
+	}
+	if provision.Introduced != [32]byte{} && !hmac.Equal(provision.Introduced[:], provision.introductionTag()) {
+		return c, errors.New("MVCC WAL introduction authentication failed")
+	}
+	senders, err := waitingLearnerSenderDigest(provision.SenderGenerations)
+	if err != nil || senders != provision.Receipt.WaitingSenders {
+		return c, errors.Join(errors.New("MVCC learner sender generations differ from their authenticated provision"), err)
+	}
+	return c, nil
 }
 
 func (p mvccRecoveryProvision) introductionTag() []byte {

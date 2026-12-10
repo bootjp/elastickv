@@ -64,13 +64,17 @@ func validateOfflineMVCCCommittedPrefix(ctx context.Context, image *baselineWALI
 	if hardTerm == 0 || term > hardTerm || (base != 0 && term == 0) {
 		return errors.New("snapshot term is inconsistent with the recovered HardState")
 	}
+	return validateOfflineMVCCEntries(ctx, image, base, term, commit, hardTerm)
+}
+
+func validateOfflineMVCCEntries(ctx context.Context, image *baselineWALImage, base, term, commit, hardTerm uint64) error {
 	for index := base + 1; index <= commit; index++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errors.WithStack(err)
 		}
 		entry := image.entries[index]
 		if entry == nil || entry.GetTerm() == 0 || entry.GetTerm() < term || entry.GetTerm() > hardTerm {
-			return errors.Newf("invalid committed WAL entry at index %d", index)
+			return errors.WithStack(errors.Newf("invalid committed WAL entry at index %d", index))
 		}
 		term = entry.GetTerm()
 	}
@@ -84,7 +88,12 @@ type migrationContextReader struct {
 
 func (r migrationContextReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
-		return 0, err
+		return 0, errors.WithStack(err)
 	}
-	return r.r.Read(p)
+	n, err := r.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		// io.Copy consumes the io.Reader EOF sentinel by identity.
+		return n, io.EOF
+	}
+	return n, errors.WithStack(err)
 }

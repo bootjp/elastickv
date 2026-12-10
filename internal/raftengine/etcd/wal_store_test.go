@@ -3,6 +3,7 @@ package etcd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -352,7 +353,7 @@ func walHardStateTornOffset(t *testing.T, path string) int64 {
 	for {
 		previousOffset := decoder.LastOffset()
 		err := decoder.Decode(&record)
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		require.NoError(t, err)

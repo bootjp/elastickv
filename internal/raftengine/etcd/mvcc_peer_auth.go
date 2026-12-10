@@ -29,7 +29,7 @@ type MVCCPeerAuthentication struct {
 func NewMVCCPeerAuthentication(group uint64, lineage [16]byte, member uint64, key ed25519.PrivateKey,
 	keys map[uint64][]byte,
 ) (*MVCCPeerAuthentication, error) {
-	if lineage == [16]byte{} || member == 0 || len(key) != ed25519.PrivateKeySize || !bytes.Equal(key.Public().(ed25519.PublicKey), keys[member]) {
+	if lineage == [16]byte{} || member == 0 || len(key) != ed25519.PrivateKeySize || !bytes.Equal(key[ed25519.SeedSize:], keys[member]) {
 		return nil, errors.WithStack(errMVCCPeerParticipation)
 	}
 	a := &MVCCPeerAuthentication{group: group, member: member, lineage: lineage,
@@ -135,7 +135,7 @@ func (e *Engine) mvccParticipationView(ctx context.Context) (*mvccPeerParticipat
 	}
 	requests, err := fsm.MVCCPeerParticipations(ctx)
 	if err != nil {
-		return nil, err
+		return nil, errors.WithStack(err)
 	}
 	if configuration != e.currentConfigIndex() {
 		return nil, errors.WithStack(errMVCCPeerParticipation)
@@ -171,23 +171,8 @@ func (e *Engine) verifyMVCCPeerMessage(ctx context.Context, msg raftpb.Message, 
 	if err != nil {
 		return msg, err
 	}
-	if waiting := e.awaitingMVCCLearner.Load(); waiting != nil {
-		fromGeneration, known := waiting.peers[msg.GetFrom()]
-		if !known || frame.Participation.From != fromGeneration || frame.Participation.To != waiting.request.Participation || !waiting.admits(msg) {
-			return msg, errors.WithStack(errMVCCPeerParticipation)
-		}
-	} else {
-		view, err := e.mvccParticipationView(ctx)
-		if err != nil {
-			return msg, errors.Join(errMVCCPeerParticipation, err)
-		}
-		from, to := view.members[msg.GetFrom()], view.members[msg.GetTo()]
-		if frame.Participation.From != from.Participation || frame.Participation.To != to.Participation {
-			return msg, errors.WithStack(errMVCCPeerParticipation)
-		}
-		if msg.GetType() == raftpb.MsgAppResp && !msg.GetReject() && msg.GetIndex() != 0 && msg.GetIndex() < from.Minimum {
-			return msg, errors.WithStack(errMVCCPeerParticipation)
-		}
+	if err := e.verifyPeerParticipation(ctx, msg, frame.Participation); err != nil {
+		return msg, err
 	}
 	if verifyPayload {
 		observed, err := e.mvccPeerSnapshotDigest(ctx, msg)
@@ -197,6 +182,32 @@ func (e *Engine) verifyMVCCPeerMessage(ctx context.Context, msg raftpb.Message, 
 	}
 	msg.Context = frame.RaftContext
 	return msg, nil
+}
+
+func (e *Engine) verifyPeerParticipation(ctx context.Context, msg raftpb.Message, participation mvccPeerParticipation) error {
+	if waiting := e.awaitingMVCCLearner.Load(); waiting != nil {
+		return waiting.verifyPeerParticipation(msg, participation)
+	}
+	view, err := e.mvccParticipationView(ctx)
+	if err != nil {
+		return errors.Join(errMVCCPeerParticipation, err)
+	}
+	from, to := view.members[msg.GetFrom()], view.members[msg.GetTo()]
+	if participation.From != from.Participation || participation.To != to.Participation {
+		return errors.WithStack(errMVCCPeerParticipation)
+	}
+	if msg.GetType() == raftpb.MsgAppResp && !msg.GetReject() && msg.GetIndex() != 0 && msg.GetIndex() < from.Minimum {
+		return errors.WithStack(errMVCCPeerParticipation)
+	}
+	return nil
+}
+
+func (w mvccWaitingLearner) verifyPeerParticipation(msg raftpb.Message, participation mvccPeerParticipation) error {
+	from, known := w.peers[msg.GetFrom()]
+	if !known || participation.From != from || participation.To != w.request.Participation || !w.admits(msg) {
+		return errors.WithStack(errMVCCPeerParticipation)
+	}
+	return nil
 }
 
 func (e *Engine) mvccPeerSnapshotDigest(ctx context.Context, msg raftpb.Message) (digest [32]byte, err error) {

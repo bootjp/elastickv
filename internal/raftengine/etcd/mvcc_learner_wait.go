@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
@@ -79,44 +80,63 @@ func provisionMVCCLearner(ctx context.Context, dir, provisionDir string, owner *
 		Activation: activation, Enrollment: request,
 		Protected: baseline.identity, LearnerFloor: baseline.floor, LearnerMember: baseline.member,
 	}
-	// Validate the static scope before creating anything in the data directory.
-	if !receipt.validLearnerEnrollment() || !receipt.validEnrollmentScope() ||
-		activation.Index == 0 || activation.Term == 0 || activation.Digest == [32]byte{} {
-		return errors.New("invalid initial MVCC learner enrollment")
-	}
-	for peer, generation := range senderGenerations {
-		if peer == 0 || peer == request.Peer || generation == [32]byte{} {
-			return errors.New("invalid waiting learner sender generation")
-		}
+	if err := validateInitialLearnerEnrollment(receipt, senderGenerations); err != nil {
+		return err
 	}
 	if err := requireUnusedMVCCLearnerDirectory(dir, provisionDir, request.Group); err != nil {
 		return err
 	}
-	stage := filepath.Join(dir, mvccLearnerInitialWAL)
-	if !wal.Exist(stage) {
-		metadata, err := encodeWALIdentity(receipt.learnerWALIdentity())
-		if err != nil {
-			return err
-		}
-		writer, err := wal.Create(zap.NewNop(), stage, metadata)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		if err := errors.Join(writer.Sync(), writer.Close(), syncDir(stage), syncDir(dir)); err != nil {
-			return err
-		}
-	}
-	observed, err := readMVCCLearnerInitialWAL(ctx, dir, stage, receipt)
+	observed, err := stageInitialLearnerWAL(ctx, dir, receipt)
 	if err != nil {
 		return err
 	}
-	provision, err := newInitialMVCCProvision(request.Group, request.Peer, request.Lineage, activation, observed, request)
+	return writeInitialLearnerProvision(provisionDir, receipt, observed, senderGenerations)
+}
+
+func validateInitialLearnerEnrollment(receipt mvccWALRecoveryReceipt, senderGenerations map[uint64][32]byte) error {
+	// Validate the static scope before creating anything in the data directory.
+	if !receipt.validLearnerEnrollment() || !receipt.validEnrollmentScope() ||
+		receipt.Activation.Index == 0 || receipt.Activation.Term == 0 || receipt.Activation.Digest == [32]byte{} {
+		return errors.New("invalid initial MVCC learner enrollment")
+	}
+	for peer, generation := range senderGenerations {
+		if peer == 0 || peer == receipt.Enrollment.Peer || generation == [32]byte{} {
+			return errors.New("invalid waiting learner sender generation")
+		}
+	}
+	return nil
+}
+
+func stageInitialLearnerWAL(ctx context.Context, dir string, receipt mvccWALRecoveryReceipt) (mvccWALRecoveryBoundary, error) {
+	stage := filepath.Join(dir, mvccLearnerInitialWAL)
+	if !wal.Exist(stage) {
+		if err := createInitialLearnerWAL(dir, stage, receipt.learnerWALIdentity()); err != nil {
+			return mvccWALRecoveryBoundary{}, err
+		}
+	}
+	return readMVCCLearnerInitialWAL(ctx, dir, stage, receipt)
+}
+
+func createInitialLearnerWAL(dir, stage string, identity *WALIdentity) error {
+	metadata, err := encodeWALIdentity(identity)
+	if err != nil {
+		return err
+	}
+	writer, err := wal.Create(zap.NewNop(), stage, metadata)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.Join(writer.Sync(), writer.Close(), syncDir(stage), syncDir(dir))
+}
+
+func writeInitialLearnerProvision(provisionDir string, receipt mvccWALRecoveryReceipt, observed mvccWALRecoveryBoundary, senderGenerations map[uint64][32]byte) error {
+	request := receipt.Enrollment
+	provision, err := newInitialMVCCProvision(request.Group, request.Peer, request.Lineage, receipt.Activation, observed, request)
 	if err != nil {
 		return err
 	}
 	provision.SenderGenerations = senderGenerations
-	provision.Receipt.Protected, provision.Receipt.LearnerFloor = baseline.identity, baseline.floor
-	provision.Receipt.LearnerMember = baseline.member
+	provision.Receipt.Protected, provision.Receipt.LearnerFloor, provision.Receipt.LearnerMember = receipt.Protected, receipt.LearnerFloor, receipt.LearnerMember
 	provision.Receipt.WaitingSenders, err = waitingLearnerSenderDigest(senderGenerations)
 	if err != nil {
 		return err
@@ -143,7 +163,7 @@ func requireUnusedMVCCLearnerDirectory(dir, provisionDir string, group uint64) e
 	paths := []string{mvccProvisionFile(provisionDir, group), filepath.Join(dir, walDirName),
 		filepath.Join(dir, "fsm.db"), filepath.Join(dir, peersFileName), filepath.Join(dir, mvccWALCommitFile)}
 	for _, path := range paths {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		if _, err := atomicdir.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return errors.Join(errors.New("initial learner provisioning requires unused Raft and FSM paths"), err)
 		}
 	}
@@ -219,9 +239,9 @@ func (w mvccWaitingLearner) verifyCandidate(candidate StateMachine, index uint64
 		return errors.New("FSM cannot authenticate the initial learner candidate")
 	}
 	if err := verifier.VerifyMVCCLearnerSnapshot(ctx, w.request, w.activation); err != nil {
-		return err
+		return errors.WithStack(err)
 	}
-	if w.protected.Member.ID == 0 {
+	if w.protected.PolicyActivationIndex == 0 {
 		return nil
 	}
 	protected, ok := candidate.(interface {
@@ -231,24 +251,23 @@ func (w mvccWaitingLearner) verifyCandidate(candidate StateMachine, index uint64
 	if !ok {
 		return errors.New("FSM cannot authenticate the protected learner candidate")
 	}
-	return protected.VerifyProtectedMVCCLearnerSnapshot(ctx, w.protected, w.request, index, native)
+	return errors.WithStack(protected.VerifyProtectedMVCCLearnerSnapshot(ctx, w.protected, w.request, index, native))
 }
 
 func (w mvccWaitingLearner) admits(msg raftpb.Message) bool {
-	switch msg.GetType() {
-	case raftpb.MsgHeartbeat:
+	if msg.GetType() == raftpb.MsgHeartbeat {
 		return msg.GetCommit() == 0
-	case raftpb.MsgSnap:
+	}
+	if msg.GetType() == raftpb.MsgSnap {
 		metadata := msg.GetSnapshot().GetMetadata()
 		conf := metadata.GetConfState()
 		id := w.request.Peer
-		if w.protected.Member.ID != 0 && !slices.Contains(conf.GetVoters(), msg.GetFrom()) {
+		if w.protected.PolicyActivationIndex != 0 && !slices.Contains(conf.GetVoters(), msg.GetFrom()) {
 			return false
 		}
 		return metadata.GetIndex() >= w.request.Minimum && slices.Contains(conf.GetLearners(), id) &&
 			!slices.Contains(conf.GetVoters(), id) && !slices.Contains(conf.GetVotersOutgoing(), id) &&
 			!slices.Contains(conf.GetLearnersNext(), id)
-	default:
-		return false
 	}
+	return false
 }

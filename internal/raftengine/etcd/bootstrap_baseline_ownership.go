@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
@@ -104,12 +105,12 @@ func (o *baselineOfflineOwnership) pinBaselineWALSet(dir string, names []string)
 		}
 	}
 	pinned := baselinePinnedWAL{names: names}
-	pinned.directory, err = os.Lstat(dir)
+	pinned.directory, err = atomicdir.Lstat(dir)
 	if err != nil {
 		return zero, errors.WithStack(err)
 	}
 	for _, name := range names {
-		info, err := os.Lstat(filepath.Join(dir, name))
+		info, err := atomicdir.Lstat(filepath.Join(dir, name))
 		if err != nil {
 			return zero, errors.WithStack(err)
 		}
@@ -131,7 +132,7 @@ func (o *baselineOfflineOwnership) hasPinnedFile(info os.FileInfo) bool {
 }
 
 func verifyBaselinePinnedWAL(dir string, pinned baselinePinnedWAL) error {
-	info, err := os.Lstat(dir)
+	info, err := atomicdir.Lstat(dir)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -146,7 +147,7 @@ func verifyBaselinePinnedWAL(dir string, pinned baselinePinnedWAL) error {
 		return errors.Wrap(ErrOfflineBaseline, "WAL segment set changed while owned")
 	}
 	for i, name := range names {
-		info, err := os.Lstat(filepath.Join(dir, name))
+		info, err := atomicdir.Lstat(filepath.Join(dir, name))
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -177,7 +178,7 @@ func (o *baselineOfflineOwnership) exchangeWAL(a, b string) error {
 }
 
 func (o *baselineOfflineOwnership) retainFile(path string) error {
-	info, err := os.Lstat(path)
+	info, err := atomicdir.Lstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -251,7 +252,7 @@ func (o *RaftDirectoryOwnership) verify(dir string) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	current, err := os.Lstat(dir)
+	current, err := atomicdir.Lstat(dir)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -280,17 +281,7 @@ func (g *baselineEngineLease) abandon() {
 
 func prepareBaselineOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngineLease, error) {
 	if cfg.directoryOwnership != nil {
-		if cfg.namespaceOwnership != nil {
-			return preparedOpenState{}, nil, errors.Wrap(ErrOfflineBaseline, "conflicting Raft directory ownership")
-		}
-		if err := cfg.directoryOwnership.verify(cfg.DataDir); err != nil {
-			return preparedOpenState{}, nil, err
-		}
-		if err := validateBaselineStartupSource(cfg); err != nil {
-			return preparedOpenState{}, nil, err
-		}
-		prepared, err := prepareOpenState(cfg)
-		return prepared, &baselineEngineLease{}, err
+		return prepareDirectoryOwnedOpen(cfg)
 	}
 	lease := &baselineEngineLease{}
 	var guard io.Closer
@@ -323,6 +314,20 @@ func prepareBaselineOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngin
 	return prepared, lease, nil
 }
 
+func prepareDirectoryOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngineLease, error) {
+	if cfg.namespaceOwnership != nil {
+		return preparedOpenState{}, nil, errors.Wrap(ErrOfflineBaseline, "conflicting Raft directory ownership")
+	}
+	if err := cfg.directoryOwnership.verify(cfg.DataDir); err != nil {
+		return preparedOpenState{}, nil, err
+	}
+	if err := validateBaselineStartupSource(cfg); err != nil {
+		return preparedOpenState{}, nil, err
+	}
+	prepared, err := prepareOpenState(cfg)
+	return prepared, &baselineEngineLease{}, err
+}
+
 // A preparation-bound identity is created only by verified offline migration,
 // never by the backend's historical single-peer auto-bootstrap path.
 func validateBaselineStartupSource(cfg OpenConfig) error {
@@ -332,12 +337,17 @@ func validateBaselineStartupSource(cfg OpenConfig) error {
 	if wal.Exist(filepath.Join(cfg.DataDir, walDirName)) {
 		return nil
 	}
-	if j := cfg.mvccWALJournal; j != nil && j.introduction != nil && cfg.JoinAsLearner &&
-		!cfg.Bootstrap && j.certificate.receipt.waitingLearner() && j.certificate.receipt.Protected == *cfg.NativeIdentity {
+	if hasProvisionedProtectedLearnerWAL(cfg) {
 		return nil
 	}
 	if cfg.Bootstrap && cfg.NativeIdentity.PreparationDigest == (raftbootstrap.Digest{}) {
 		return nil
 	}
 	return errors.Wrap(ErrWALIdentity, "protected recovery requires an existing WAL; preparation cannot bootstrap")
+}
+
+func hasProvisionedProtectedLearnerWAL(cfg OpenConfig) bool {
+	j := cfg.mvccWALJournal
+	return j != nil && j.introduction != nil && cfg.JoinAsLearner && !cfg.Bootstrap &&
+		j.certificate.receipt.waitingLearner() && j.certificate.receipt.Protected == *cfg.NativeIdentity
 }
