@@ -73,13 +73,14 @@ type WriterRegistryStore interface {
 // coherent by durable write-then-cache ordering inside each
 // apply path.
 type Applier struct {
-	registry              WriterRegistryStore
-	kek                   KEKUnwrapper
-	keystore              *Keystore
-	sidecarPath           string
-	now                   func() time.Time
-	reservedMVCCWriters   map[uint16]bool
-	snapshotCandidateBase uint64
+	registry                 WriterRegistryStore
+	kek                      KEKUnwrapper
+	keystore                 *Keystore
+	sidecarPath              string
+	now                      func() time.Time
+	reservedMVCCWriters      map[uint16]bool
+	snapshotCandidateBase    uint64
+	snapshotCandidateSidecar **Sidecar
 	// stateCache is the process-shared mirror of the sidecar fields
 	// the storage hot path consults on every Put. See StateCache for
 	// the full contract; in short, a single instance is owned by
@@ -958,6 +959,11 @@ func (a *Applier) persistSidecar(sc *Sidecar, context string) error {
 		return errors.Wrapf(err, "applier: write sidecar for %s", context)
 	}
 	a.stateCache.RefreshFromSidecar(sc)
+	if a.snapshotCandidateSidecar != nil {
+		prepared := *sc
+		prepared.Version = SidecarVersion
+		*a.snapshotCandidateSidecar = &prepared
+	}
 	return nil
 }
 

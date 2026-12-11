@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
@@ -155,7 +156,7 @@ func (e *Engine) rebuildSnapshotRawNode(snapshot *raftpb.Snapshot, config *recei
 func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nativeRaftStorage,
 	restorer raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
 ) (err error) {
-	request, err := e.expectedLearnerInstall(ctx, rd.Snapshot)
+	request, err := e.expectedLearnerInstall(ctx, rd.Snapshot, changes)
 	if err != nil {
 		return err
 	}
@@ -175,18 +176,19 @@ func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nati
 	complete := func() error {
 		return native.reopenReceivedWAL(ctx, e.recoveredIdentity)
 	}
-	if err := e.restoreReceivedSnapshotCandidate(reader, restorer, rd, changes, stamp, complete); err != nil {
+	if err := e.restoreReceivedSnapshotCandidate(reader, restorer, rd, changes, request, stamp, native.bindReceivedSnapshotEncryption, complete); err != nil {
 		return errors.WithStack(err)
 	}
 	return errors.Wrap(recoverNamespaceConfiguration(e.fsm, *rd.Snapshot), "recover received snapshot configuration")
 }
 
 func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready,
-	changes receivedSnapshotChanges, stamp []byte, complete func() error,
+	changes receivedSnapshotChanges, request *raftengine.LearnerSnapshotRequest, stamp []byte,
+	bindEncryption func([]byte, *encryption.PreparedSnapshotEncryption) ([]byte, error), complete func() error,
 ) error {
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	waiting := e.awaitingMVCCLearner.Load()
-	if index == commit && waiting == nil {
+	if index == commit && waiting == nil && request == nil {
 		return errors.WithStack(base.RestoreRaftSnapshotGeneration(r, index, stamp, complete))
 	}
 	withTail, ok := base.(raftengine.SnapshotGenerationTailRestorer)
@@ -194,13 +196,20 @@ func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.S
 		return errors.New("FSM cannot apply a committed tail in a snapshot candidate")
 	}
 	err := withTail.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, func(candidate StateMachine) error {
-		return e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting)
+		if encrypted, ok := candidate.(interface {
+			BindSnapshotCandidateEncryption(func(*encryption.PreparedSnapshotEncryption) ([]byte, error))
+		}); ok {
+			encrypted.BindSnapshotCandidateEncryption(func(prepared *encryption.PreparedSnapshotEncryption) ([]byte, error) {
+				return bindEncryption(stamp, prepared)
+			})
+		}
+		return e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting, request)
 	}, complete)
 	return errors.WithStack(err)
 }
 
 func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcdraft.Ready,
-	changes receivedSnapshotChanges, waiting *mvccWaitingLearner,
+	changes receivedSnapshotChanges, waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest,
 ) error {
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	if waiting != nil {
@@ -209,17 +218,32 @@ func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcd
 			return err
 		}
 	}
+	if err := verifyReceivedLearnerParticipation(candidate, request); err != nil {
+		return err
+	}
 	if err := e.applyReceivedCandidateTail(candidate, rd, changes); err != nil {
 		return err
 	}
-	if waiting != nil && waiting.protected.PolicyActivationIndex != 0 && commit > index {
-		conf, peers := rd.Snapshot.GetMetadata().GetConfState(), e.peers
-		if latest := changes.final(); latest != nil {
-			conf, peers = latest.State, makeSnapshotPeerMap(latest.Peers)
-		}
-		return waiting.verifyCandidate(candidate, commit, candidateNativeConfiguration(candidate, conf, peers))
+	if commit == index {
+		return nil
 	}
-	return nil
+	return e.verifyReceivedCandidateAtCommit(candidate, rd, changes, waiting, request)
+}
+
+func (e *Engine) verifyReceivedCandidateAtCommit(candidate StateMachine, rd etcdraft.Ready,
+	changes receivedSnapshotChanges, waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest,
+) error {
+	if err := verifyReceivedLearnerParticipation(candidate, request); err != nil {
+		return err
+	}
+	if waiting == nil || waiting.protected.PolicyActivationIndex == 0 {
+		return nil
+	}
+	conf, peers := rd.Snapshot.GetMetadata().GetConfState(), e.peers
+	if latest := changes.final(); latest != nil {
+		conf, peers = latest.State, makeSnapshotPeerMap(latest.Peers)
+	}
+	return waiting.verifyCandidate(candidate, rd.GetCommit(), candidateNativeConfiguration(candidate, conf, peers))
 }
 
 func receivedCommittedTail(rd etcdraft.Ready) []*raftpb.Entry {
@@ -286,9 +310,10 @@ type mvccSnapshotGeneration struct {
 	Previous       mvccWALRecoveryReceipt
 	Next           mvccWALRecoveryReceipt
 	Tag            [sha256.Size]byte
-	SnapshotPeers  []Peer                                `json:",omitempty"`
-	Configuration  *receivedSnapshotConfiguration        `json:",omitempty"`
-	LearnerInstall *raftengine.LearnerSnapshotCompletion `json:",omitempty"`
+	SnapshotPeers  []Peer                                 `json:",omitempty"`
+	Configuration  *receivedSnapshotConfiguration         `json:",omitempty"`
+	LearnerInstall *raftengine.LearnerSnapshotCompletion  `json:",omitempty"`
+	Encryption     *encryption.PreparedSnapshotEncryption `json:",omitempty"`
 }
 
 func (g mvccSnapshotGeneration) tag(key [sha256.Size]byte) ([sha256.Size]byte, error) {
@@ -321,8 +346,17 @@ func (g mvccSnapshotGeneration) authenticate(c mvccStartupCertificate) error {
 			return err
 		}
 	}
+	return g.verifySnapshotGenerationContents()
+}
+
+func (g mvccSnapshotGeneration) verifySnapshotGenerationContents() error {
 	if g.LearnerInstall != nil && !g.validLearnerInstall() {
 		return errors.New("learner install differs from the authenticated snapshot generation")
+	}
+	if g.Encryption != nil {
+		if err := g.Encryption.Validate(g.Next.Boundary.SnapshotIndex, g.Next.Boundary.Commit); err != nil {
+			return errors.WithStack(err)
+		}
 	}
 	if g.Configuration != nil {
 		return g.Configuration.validate(g.Next.Boundary.SnapshotIndex, g.Next.Boundary.Commit)
@@ -378,6 +412,11 @@ func (j *mvccWALJournal) sealSnapshotGeneration(observed mvccWALRecoveryBoundary
 	if request != nil {
 		g.LearnerInstall = g.learnerInstallFor(*request, j.received)
 	}
+	return j.encodeSnapshotGeneration(g)
+}
+
+func (j *mvccWALJournal) encodeSnapshotGeneration(g mvccSnapshotGeneration) ([]byte, error) {
+	var err error
 	g.Tag, err = g.tag(j.certificate.key)
 	if err != nil {
 		return nil, err
@@ -386,6 +425,9 @@ func (j *mvccWALJournal) sealSnapshotGeneration(observed mvccWALRecoveryBoundary
 		return nil, err
 	}
 	body, err := json.Marshal(g)
+	if len(body) > maxMVCCWALJournalBytes {
+		return nil, errors.New("snapshot generation record exceeds size limit")
+	}
 	return body, errors.WithStack(err)
 }
 

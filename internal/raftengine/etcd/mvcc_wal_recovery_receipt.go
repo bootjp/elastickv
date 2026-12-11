@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"hash"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -152,43 +153,55 @@ func readMVCCWALAt(ctx context.Context, dir, walDir string) (boundary mvccWALRec
 	return readMVCCWALFrom(ctx, dir, walDir, "")
 }
 
-func readMVCCWALFrom(ctx context.Context, dir, walDir, first string) (boundary mvccWALRecoveryBoundary, entries []*raftpb.Entry, err error) {
+func readMVCCWALFrom(ctx context.Context, dir, walDir, first string) (mvccWALRecoveryBoundary, []*raftpb.Entry, error) {
+	committed, entries, err := readMVCCWALWithHash(ctx, dir, walDir, first)
+	return committed.boundary, entries, err
+}
+
+func readMVCCWALWithHash(ctx context.Context, dir, walDir, first string) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	image, err := readActiveMVCCWAL(walDir, first)
 	if err != nil {
-		return boundary, nil, err
+		return mvccWALCommittedHash{}, nil, err
 	}
 	snapshot, err := selectBaselineSnapshot(dir, image)
 	if err != nil {
-		return boundary, nil, err
+		return mvccWALCommittedHash{}, nil, err
 	}
 	baseDigest, err := digestMVCCWALBase(ctx, dir, image.metadata, snapshot)
 	if err != nil {
-		return boundary, nil, err
+		return mvccWALCommittedHash{}, nil, err
 	}
-	return boundaryFromWALImage(ctx, image, snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm(), baseDigest)
+	return boundaryFromWALImage(ctx, image, snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm(), baseDigest, mvccWALCommittedHash{})
 }
 
-func boundaryFromWALImage(ctx context.Context, image *baselineWALImage, base, baseTerm uint64, baseDigest [32]byte) (boundary mvccWALRecoveryBoundary, entries []*raftpb.Entry, err error) {
+func boundaryFromWALImage(ctx context.Context, image *baselineWALImage, base, baseTerm uint64,
+	baseDigest [32]byte, previous mvccWALCommittedHash,
+) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	state := image.hardState
-	entries, err = retainedMVCCWALEntries(image, base)
+	entries, err := retainedMVCCWALEntries(image, base)
 	if err != nil {
-		return boundary, nil, err
+		return mvccWALCommittedHash{}, nil, err
 	}
 	stateDigest, err := digestMVCCWALHardState(state)
 	if err != nil {
-		return boundary, nil, err
+		return mvccWALCommittedHash{}, nil, err
 	}
-	boundary = mvccWALRecoveryBoundary{
+	boundary := mvccWALRecoveryBoundary{
 		SnapshotIndex: base, SnapshotTerm: baseTerm,
 		FirstSegment: filepath.Base(image.segmentPaths[0]), LastSegment: image.lastSegment, LastRecordEnd: image.lastRecordEnd,
 		Term: state.GetTerm(), Vote: state.GetVote(), Commit: state.GetCommit(),
 		Last: base, BaseDigest: baseDigest, Physical: [32]byte(image.segmentWitness.Sum(nil)),
 		HardStateDigest: stateDigest,
 	}
-	if err := boundary.hashEntries(ctx, entries); err != nil {
-		return boundary, nil, err
+	offset := uint64(0)
+	if previous.digest != nil {
+		offset = previous.boundary.Commit - base
+		if offset > uint64(len(entries)) {
+			return mvccWALCommittedHash{}, nil, errors.New("authenticated commit is outside the retained WAL suffix")
+		}
 	}
-	return boundary, entries, nil
+	committed, err := boundary.hashEntrySuffix(ctx, previous, entries[offset:])
+	return committed, entries, err
 }
 
 func digestMVCCWALHardState(state *raftpb.HardState) ([sha256.Size]byte, error) {
@@ -206,16 +219,17 @@ func readActiveMVCCWAL(dir, first string) (*baselineWALImage, error) {
 // A normal save can reuse the immutable base only after the native decoder
 // sees the authorized append and the exact previous physical boundary matches.
 // Recovery and checkpoints read the selected snapshot and digest its payload.
-func readMVCCWALSave(ctx context.Context, dir string, before mvccWALRecoveryBoundary, p mvccWALPreparation) (mvccWALRecoveryBoundary, []*raftpb.Entry, error) {
+func readMVCCWALSave(ctx context.Context, dir string, previous mvccWALCommittedHash, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
+	before := previous.boundary
 	readback := &mvccWALSaveReadback{before: before, entries: p.Entries, state: p.State}
 	image, err := readMVCCWALSegments(dir, before.FirstSegment, readback)
 	if err != nil {
-		return mvccWALRecoveryBoundary{}, nil, err
+		return mvccWALCommittedHash{}, nil, err
 	}
 	if !readback.verifiedPrefix || len(readback.entries) != 0 || readback.state != nil {
-		return mvccWALRecoveryBoundary{}, nil, errors.New("synchronized WAL differs from the authenticated preparation")
+		return mvccWALCommittedHash{}, nil, errors.New("synchronized WAL differs from the authenticated preparation")
 	}
-	return boundaryFromWALImage(ctx, image, before.SnapshotIndex, before.SnapshotTerm, before.BaseDigest)
+	return boundaryFromWALImage(ctx, image, before.SnapshotIndex, before.SnapshotTerm, before.BaseDigest, previous)
 }
 
 type mvccWALSaveReadback struct {
@@ -254,6 +268,10 @@ func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback) (*bas
 	}
 	image := newBaselineWALImage()
 	image.keepPayloads = true
+	if readback != nil {
+		// Save readback authenticates the prefix via the physical witness.
+		image.entrySequence, image.entryDigests = nil, nil
+	}
 	image.segmentWitness = sha256.New()
 	_, _ = image.segmentWitness.Write([]byte("elastickv/mvcc/wal-physical/v1\x00"))
 	image.genesisAllowed = names[0] == genesisWALSegment
@@ -400,32 +418,80 @@ func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snap
 	return [32]byte(h.Sum(nil)), nil
 }
 
+// mvccWALCommittedHash holds an immutable SHA-256 continuation at Commit.
+// The boundary also binds it to the exact authenticated physical prefix.
+type mvccWALCommittedHash struct {
+	boundary mvccWALRecoveryBoundary
+	digest   hash.Hash
+	lastTerm uint64
+}
+
 func (b *mvccWALRecoveryBoundary) hashEntries(ctx context.Context, entries []*raftpb.Entry) error {
-	confirmed, tail := sha256.New(), sha256.New()
-	_, _ = confirmed.Write(append([]byte("elastickv/mvcc/wal-committed/v1\x00"), b.BaseDigest[:]...))
-	_, _ = tail.Write(append([]byte("elastickv/mvcc/wal-uncommitted/v1\x00"), b.BaseDigest[:]...))
+	_, err := b.hashEntrySuffix(ctx, mvccWALCommittedHash{}, entries)
+	return err
+}
+
+// entries starts immediately after the previous Commit, or after the snapshot
+// when rebuilding. Clone the committed digest only if it will be extended.
+func (b *mvccWALRecoveryBoundary) hashEntrySuffix(ctx context.Context, previous mvccWALCommittedHash, entries []*raftpb.Entry) (mvccWALCommittedHash, error) {
+	confirmed, err := previous.continueDigest(b.BaseDigest, b.Commit)
+	if err != nil {
+		return mvccWALCommittedHash{}, err
+	}
+	b.Last = b.SnapshotIndex
 	lastTerm := b.SnapshotTerm
-	for i := range entries {
+	if previous.digest != nil {
+		b.Last, lastTerm = previous.boundary.Commit, previous.lastTerm
+	}
+	if b.Commit < b.Last || b.Commit-b.Last > uint64(len(entries)) {
+		return mvccWALCommittedHash{}, errors.New("WAL commit is outside the recovered range")
+	}
+	committedTerm := lastTerm
+	tail := sha256.New()
+	_, _ = tail.Write(append([]byte("elastickv/mvcc/wal-uncommitted/v1\x00"), b.BaseDigest[:]...))
+	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return errors.WithStack(err)
+			return mvccWALCommittedHash{}, errors.WithStack(err)
 		}
-		entry := entries[i]
-		if entry.GetIndex() != b.Last+1 || entry.GetTerm() < lastTerm || entry.GetTerm() == 0 || entry.GetTerm() > b.Term {
-			return errors.New("invalid entry order in recovered WAL")
+		if !b.validNextEntry(entry, lastTerm) {
+			return mvccWALCommittedHash{}, errors.New("invalid entry order in recovered WAL")
 		}
 		wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(entry)
 		if err != nil {
-			return errors.WithStack(err)
+			return mvccWALCommittedHash{}, errors.WithStack(err)
 		}
 		if entry.GetIndex() <= b.Commit {
 			hashMVCCWALField(confirmed, wire)
+			committedTerm = entry.GetTerm()
 		} else {
 			hashMVCCWALField(tail, wire)
 		}
 		b.Last, lastTerm = entry.GetIndex(), entry.GetTerm()
 	}
 	b.Committed, b.Tail = [32]byte(confirmed.Sum(nil)), [32]byte(tail.Sum(nil))
-	return nil
+	return mvccWALCommittedHash{boundary: *b, digest: confirmed, lastTerm: committedTerm}, nil
+}
+
+func (b *mvccWALRecoveryBoundary) validNextEntry(entry *raftpb.Entry, lastTerm uint64) bool {
+	term := entry.GetTerm()
+	return b.Last != math.MaxUint64 && entry.GetIndex() == b.Last+1 && term != 0 && term >= lastTerm && term <= b.Term
+}
+
+func (previous mvccWALCommittedHash) continueDigest(baseDigest [32]byte, commit uint64) (hash.Hash, error) {
+	if previous.digest == nil {
+		h := sha256.New()
+		_, _ = h.Write(append([]byte("elastickv/mvcc/wal-committed/v1\x00"), baseDigest[:]...))
+		return h, nil
+	}
+	if commit <= previous.boundary.Commit {
+		return previous.digest, nil
+	}
+	cloner, ok := previous.digest.(hash.Cloner)
+	if !ok {
+		return nil, errors.New("WAL committed digest does not support cloning")
+	}
+	h, err := cloner.Clone()
+	return h, errors.WithStack(err)
 }
 
 func hashMVCCWALField(h hash.Hash, field []byte) {

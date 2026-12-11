@@ -316,31 +316,36 @@ func (w *baselineWALImage) consumeEntry(data []byte) error {
 	if err := w.inspectBaselineEntry(entry); err != nil {
 		return err
 	}
-	digest := sha256.Sum256(entry.Data)
-	frame := baselineAppendUint64(nil, entry.GetIndex())
-	frame = baselineAppendUint64(frame, entry.GetTerm())
 	kind, err := baselineEntryKind(entry)
 	if err != nil {
 		return err
 	}
-	frame = append(frame, kind)
-	frame = append(frame, digest[:]...)
-	unknown := entry.ProtoReflect().GetUnknown()
-	frame = baselineAppendUint64(frame, uint64(len(unknown)))
-	frame = append(frame, unknown...)
-	_, _ = w.entrySequence.Write(frame)
 	for index := range w.entries {
 		if index >= entry.GetIndex() {
 			delete(w.entries, index)
 			delete(w.entryDigests, index)
 		}
 	}
-	w.entryDigests[entry.GetIndex()] = digest
+	if w.entrySequence != nil {
+		w.witnessBaselineEntry(entry, kind)
+	}
 	if !w.keepPayloads && entry.GetType() == raftpb.EntryNormal {
 		entry.Data = nil
 	}
 	w.entries[entry.GetIndex()] = entry
 	return nil
+}
+
+func (w *baselineWALImage) witnessBaselineEntry(entry *raftpb.Entry, kind byte) {
+	digest := sha256.Sum256(entry.Data)
+	frame := baselineAppendUint64(nil, entry.GetIndex())
+	frame = append(frame, kind)
+	frame = append(frame, digest[:]...)
+	unknown := entry.ProtoReflect().GetUnknown()
+	frame = baselineAppendUint64(frame, uint64(len(unknown)))
+	frame = append(frame, unknown...)
+	_, _ = w.entrySequence.Write(frame)
+	w.entryDigests[entry.GetIndex()] = digest
 }
 
 func (w *baselineWALImage) inspectBaselineEntry(entry *raftpb.Entry) error {

@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -391,8 +393,11 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			j, storage := openMVCCWALTestJournal(t, t.TempDir())
 			t.Cleanup(func() { require.NoError(t, storage.Close()) })
-			before := j.current
-			state := &raftpb.HardState{Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit)}
+			before := j.current.Boundary
+			index := before.Commit + 1
+			require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(index, before.Term, "promote on sync")}))
+			receipt, committed := j.current, j.committed
+			state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(index)}
 			syncFailure := errors.New("injected WAL sync failure")
 			writeCalled := false
 			err := j.save(state, nil, func(*raftpb.HardState, []*raftpb.Entry) error {
@@ -401,7 +406,7 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 				return nil
 			}, func() error {
 				require.True(t, writeCalled)
-				require.Equal(t, before, j.current)
+				require.Equal(t, receipt, j.current)
 				// Defer the write to the sync seam so an early read would
 				// observe only the prior HardState.
 				require.NoError(t, storage.Storage.Save(state, nil))
@@ -412,16 +417,42 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 			})
 			if syncFails {
 				require.ErrorIs(t, err, syncFailure)
-				require.Equal(t, before, j.current)
+				require.Equal(t, receipt, j.current)
 				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
 				require.True(t, j.pending)
+				require.Equal(t, committed.boundary, j.committed.boundary)
+				require.Equal(t, committed.boundary.Committed[:], j.committed.digest.Sum(nil))
+				require.ErrorContains(t, storage.Save(state, nil), "unresolved preparation")
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, state.GetTerm(), j.current.Boundary.Term)
 			require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+			require.Equal(t, committed.boundary.Committed[:], committed.digest.Sum(nil))
+			full, _, err := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
+			require.NoError(t, err)
+			require.Equal(t, full, j.current.Boundary)
+			require.Equal(t, full.Committed[:], j.committed.digest.Sum(nil))
 		})
 	}
+}
+
+func TestMVCCWALSaveHashesPromotedTailFromNativeReadback(t *testing.T) {
+	j, storage := openMVCCWALTestJournal(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	before := j.current.Boundary
+	index := before.Commit + 1
+	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(index, before.Term, "on disk")}))
+	receipt := j.current
+
+	// Make projection see a different retained tail while the physical prefix
+	// and appended HardState still match. Confirmation must hash the decoded tail.
+	j.log[len(j.log)-1] = testMVCCWALEntry(index, before.Term, "in memory")
+	state := &raftpb.HardState{Term: proto.Uint64(before.Term), Vote: proto.Uint64(before.Vote), Commit: proto.Uint64(index)}
+	require.ErrorContains(t, storage.Save(state, nil), "synchronized WAL differs from the authenticated preparation")
+	require.Equal(t, receipt, j.current)
+	require.Equal(t, receipt.Boundary.Committed[:], j.committed.digest.Sum(nil))
+	require.True(t, j.pending)
 }
 
 func TestMVCCWALSaveRejectsChangedPreviousPadding(t *testing.T) {
@@ -464,6 +495,79 @@ func TestMVCCWALCommitRejectsDifferentFullHardState(t *testing.T) {
 	require.NoError(t, storage.Close())
 	require.NoError(t, j.recover(t.Context(), nil))
 	require.Equal(t, p.After, j.current.Boundary.logical())
+}
+
+// Benchmark the prepare and post-Sync readback of one HardState-only save.
+// Keep the raw WAL suffix fixed across iterations and snapshot sizes.
+func BenchmarkMVCCWALHardStateOnly(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "FSM64B", size: 64},
+		{name: "FSM16MiB", size: 16 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			j, storage := benchmarkMVCCWALSnapshot(b, tc.size)
+			ctx := b.Context()
+			before := j.current.Boundary
+			state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(before.Commit + 1)}
+			require.NoError(b, storage.Storage.Save(state, nil))
+			require.NoError(b, storage.Sync())
+			walDir := filepath.Join(j.dir, walDirName)
+			require.NoError(b, syncDir(walDir))
+			b.ReportAllocs()
+			for b.Loop() {
+				p, err := j.prepare(ctx, state, nil)
+				require.NoError(b, err)
+				observed, _, err := j.readSynchronizedPreparation(ctx, walDir, p)
+				require.NoError(b, err)
+				if observed.boundary.logical() != p.After {
+					b.Fatal("synchronized WAL differs from the preparation")
+				}
+			}
+		})
+	}
+}
+
+func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeRaftStorage) {
+	b.Helper()
+	dir := b.TempDir()
+	snapDir := filepath.Join(dir, snapDirName)
+	require.NoError(b, os.Mkdir(snapDir, 0o700))
+	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, walDirName), []byte("benchmark"))
+	require.NoError(b, err)
+	storage := newNativeRaftStorage(zap.NewNop(), w, snapDir)
+	b.Cleanup(func() { require.NoError(b, storage.Close()) })
+	entries := []*raftpb.Entry{
+		testMVCCWALEntry(1, 1, "checkpoint"),
+		testMVCCWALEntry(2, 1, "committed suffix"),
+		testMVCCWALEntry(3, 1, "uncommitted suffix"),
+	}
+	require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(2)}, entries))
+	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: bytes.Repeat([]byte{1}, size)}, filepath.Join(dir, fsmSnapDirName), 1)
+	require.NoError(b, err)
+	require.NoError(b, storage.SaveSnap(&raftpb.Snapshot{
+		Metadata: testSnapshotMetadata(1, 1, []uint64{1}),
+		Data:     encodeSnapshotToken(1, crc),
+	}))
+	require.NoError(b, storage.Sync())
+	boundary, _, err := readMVCCWALRecoveryBoundary(b.Context(), dir)
+	require.NoError(b, err)
+	initial := mvccWALRecoveryReceipt{
+		KeyID:      "benchmark",
+		Binding:    mvccWALRecoveryBinding{Replica: 1, Lineage: [16]byte{1}, Generation: [16]byte{2}},
+		Activation: raftengine.NewAppliedEntryIdentity(1, 1, 0, entries[0].GetData()),
+		Boundary:   boundary,
+	}
+	initial.Tag, err = initial.tag(testMVCCReceiptKey)
+	require.NoError(b, err)
+	j := &mvccWALJournal{dir: dir, certificate: mvccStartupCertificate{
+		keyID: initial.KeyID, key: testMVCCReceiptKey, binding: initial.Binding, receipt: initial,
+	}}
+	require.NoError(b, j.initialize(b.Context()))
+	require.NoError(b, j.recover(b.Context(), nil))
+	return j, storage
 }
 
 func testMVCCWALEntry(index, term uint64, body string) *raftpb.Entry {

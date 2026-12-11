@@ -38,6 +38,7 @@ func (j *mvccWALJournal) initialize(ctx context.Context) error {
 // recover must run under exclusive directory ownership before etcd opens a
 // writer or performs WAL repair.
 func (j *mvccWALJournal) recover(ctx context.Context, identity *WALIdentity) error {
+	j.pending = true
 	binding, err := j.recoverReceivedSnapshot(ctx)
 	if err != nil {
 		return err
@@ -45,7 +46,11 @@ func (j *mvccWALJournal) recover(ctx context.Context, identity *WALIdentity) err
 	if err := j.recoverWALRecords(ctx, identity, binding); err != nil {
 		return err
 	}
-	return removeRetiredWALStages(j.dir)
+	if err := removeRetiredWALStages(j.dir); err != nil {
+		return err
+	}
+	j.pending = false
+	return nil
 }
 
 func (j *mvccWALJournal) recoverWALRecords(ctx context.Context, identity *WALIdentity, binding mvccWALRecoveryBinding) error {
@@ -79,14 +84,14 @@ func (j *mvccWALJournal) recoverWALRecords(ctx context.Context, identity *WALIde
 }
 
 func (j *mvccWALJournal) loadCurrentWAL(ctx context.Context) error {
-	observed, entries, err := readMVCCWALFrom(ctx, j.dir, filepath.Join(j.dir, walDirName), j.current.Boundary.FirstSegment)
+	observed, entries, err := readMVCCWALWithHash(ctx, j.dir, filepath.Join(j.dir, walDirName), j.current.Boundary.FirstSegment)
 	if err != nil {
 		return err
 	}
-	if j.current.Boundary != observed {
+	if j.current.Boundary != observed.boundary {
 		return errors.New("WAL does not match the authenticated commit")
 	}
-	j.log = entries
+	j.log, j.committed = entries, observed
 	return nil
 }
 
@@ -107,7 +112,7 @@ func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPrepara
 	if err != nil {
 		return err
 	}
-	if observed.logical() != p.After {
+	if observed.boundary.logical() != p.After {
 		return errors.New("rebuilt WAL differs from the authenticated preparation")
 	}
 	if err := baselineAtomicExchange(walDir, stage); err != nil {
@@ -147,14 +152,15 @@ func isRetiredWALStage(name string) bool {
 }
 
 func (j *mvccWALJournal) replayWALStage(ctx context.Context, stage string, p mvccWALPreparation, identity *WALIdentity) error {
-	observed, entries, err := readMVCCWALAt(ctx, j.dir, stage)
+	committed, entries, err := readMVCCWALWithHash(ctx, j.dir, stage, "")
 	if err != nil {
 		return errors.Wrap(err, "verify copied WAL boundary")
 	}
+	observed := committed.boundary
 	if observed != j.current.Boundary {
 		return errors.New("copied WAL prefix differs from the authenticated commit")
 	}
-	expected, write, err := j.rebuildWALUpdate(ctx, stage, p, observed, entries)
+	expected, write, err := j.rebuildWALUpdate(ctx, stage, p, committed, entries)
 	if err != nil {
 		return err
 	}
@@ -178,8 +184,9 @@ func (j *mvccWALJournal) replayWALStage(ctx context.Context, stage string, p mvc
 }
 
 func (j *mvccWALJournal) rebuildWALUpdate(ctx context.Context, stage string, p mvccWALPreparation,
-	before mvccWALRecoveryBoundary, entries []*raftpb.Entry,
+	committed mvccWALCommittedHash, entries []*raftpb.Entry,
 ) (mvccWALRecoveryBoundary, func(*wal.WAL) error, error) {
+	before := committed.boundary
 	if len(p.Snapshot) != 0 {
 		snapshot := new(raftpb.Snapshot)
 		if len(p.State) != 0 || len(p.Entries) != 0 {
@@ -195,7 +202,7 @@ func (j *mvccWALJournal) rebuildWALUpdate(ctx context.Context, stage string, p m
 	if err != nil {
 		return before, nil, err
 	}
-	expected, err := projectMVCCWALUpdate(ctx, before, entries, state, update)
+	expected, err := projectMVCCWALUpdate(ctx, committed, entries, state, update)
 	return expected, func(w *wal.WAL) error { return w.Save(state, update) }, err
 }
 

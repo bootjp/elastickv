@@ -941,6 +941,9 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 	if err := recoverAuthenticatedMVCCWAL(cfg); err != nil {
 		return preparedOpenState{}, err
 	}
+	if err := validateMVCCStartupAppliedIndex(cfg); err != nil {
+		return preparedOpenState{}, err
+	}
 
 	disk, err := openDiskState(cfg, peers)
 	if err != nil {

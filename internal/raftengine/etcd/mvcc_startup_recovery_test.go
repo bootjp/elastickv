@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -70,6 +71,43 @@ func seedMVCCStartupReceipt(t *testing.T, dir string) (store.MVCCActivation, mvc
 func testMVCCStartupConfig(dir string, fsm raftengine.StateMachine, transport *GRPCTransport) OpenConfig {
 	return OpenConfig{NodeID: 1, LocalID: "n1", LocalAddress: "127.0.0.1:7001", DataDir: dir,
 		StateMachine: fsm, Transport: transport}
+}
+
+func TestMVCCStartupRejectsFSMAheadOfAuthenticatedCommit(t *testing.T) {
+	for _, mode := range []string{"sync certificate", "async journal"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			activation, receipt := seedMVCCStartupReceipt(t, dir)
+			st, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			fsm := kv.NewKvFSMWithHLC(st, kv.NewHLC(), testMVCCActivationAuthorizer(), kv.WithAuthenticatedMVCCStartup(
+				func(ctx context.Context, marker store.MVCCActivation, recovered uint64) ([32]byte, error) {
+					return verifyMVCCStartupFixture(ctx, dir, activation, marker, recovered, receipt)
+				}))
+			writer := testutil.RequireType[raftengine.AppliedIndexWriter](t, fsm)
+			ahead := receipt.Boundary.Commit + 1
+			require.NoError(t, writer.SetDurableAppliedIndex(ahead))
+			transport := NewGRPCTransport(nil)
+			t.Cleanup(func() { require.NoError(t, transport.Close()) })
+			cfg := testMVCCStartupConfig(dir, fsm, transport)
+			attachTestMVCCCertificate(t, &cfg, receipt)
+			if mode == "async journal" {
+				journal := &mvccWALJournal{dir: dir, certificate: *cfg.mvccStartupCertificate}
+				require.NoError(t, journal.initialize(t.Context()))
+				cfg.mvccStartupCertificate, cfg.mvccWALJournal, cfg.asyncMVCCStorage = nil, journal, true
+			}
+			e, err := Open(t.Context(), cfg)
+			if e != nil {
+				require.NoError(t, e.Close())
+			}
+			require.ErrorContains(t, err, "FSM applied index is ahead of the authenticated WAL commit")
+			assertStartupIngressClosed(t, transport)
+			have, _, err := testutil.RequireType[raftengine.AppliedIndexReader](t, fsm).LastAppliedIndex()
+			require.NoError(t, err)
+			require.Equal(t, ahead, have, "canonical FSM must survive rejected recovery")
+		})
+	}
 }
 
 func TestMVCCNativeStartupMigrationBeforeIngress(t *testing.T) {

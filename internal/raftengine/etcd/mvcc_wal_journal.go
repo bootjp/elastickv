@@ -42,6 +42,7 @@ type mvccWALJournal struct {
 	certificate  mvccStartupCertificate
 	current      mvccWALRecoveryReceipt
 	log          []*raftpb.Entry
+	committed    mvccWALCommittedHash
 	pending      bool
 	introduction *mvccWALIntroduction
 	received     *mvccSnapshotGeneration
@@ -81,7 +82,10 @@ func (j *mvccWALJournal) prepare(ctx context.Context, state *raftpb.HardState, e
 	if err != nil {
 		return p, err
 	}
-	p.After, err = projectMVCCWALUpdate(ctx, j.current.Boundary, j.log, state, entries)
+	if j.committed.digest == nil || j.committed.boundary != j.current.Boundary {
+		return p, errors.New("missing SHA-256 continuation for the authenticated WAL boundary")
+	}
+	p.After, err = projectMVCCWALUpdate(ctx, j.committed, j.log, state, entries)
 	if err != nil {
 		return p, err
 	}
@@ -114,22 +118,19 @@ func (j *mvccWALJournal) nextPreparation() (mvccWALPreparation, error) {
 	}, nil
 }
 
-func projectMVCCWALUpdate(ctx context.Context, before mvccWALRecoveryBoundary, existing []*raftpb.Entry,
+func projectMVCCWALUpdate(ctx context.Context, previous mvccWALCommittedHash, existing []*raftpb.Entry,
 	state *raftpb.HardState, entries []*raftpb.Entry,
 ) (mvccWALRecoveryBoundary, error) {
+	before := previous.boundary
 	after := before.logical()
-	log, err := overlayUncommittedWALEntries(before, existing, entries)
+	tail, err := overlayUncommittedWALEntries(before.Commit, existing[before.Commit-before.SnapshotIndex:], entries)
 	if err != nil {
 		return after, err
 	}
 	if err := after.projectHardState(state); err != nil {
 		return after, err
 	}
-	if err := validateWALReplayBoundary(before.SnapshotIndex, after.Commit, log); err != nil {
-		return after, err
-	}
-	after.Last = before.SnapshotIndex
-	err = after.hashEntries(ctx, log)
+	_, err = after.hashEntrySuffix(ctx, previous, tail)
 	return after, err
 }
 
@@ -150,15 +151,15 @@ func (after *mvccWALRecoveryBoundary) projectHardState(state *raftpb.HardState) 
 	return nil
 }
 
-func overlayUncommittedWALEntries(before mvccWALRecoveryBoundary, existing, updates []*raftpb.Entry) ([]*raftpb.Entry, error) {
+func overlayUncommittedWALEntries(commit uint64, existing, updates []*raftpb.Entry) ([]*raftpb.Entry, error) {
 	if len(updates) == 0 {
 		return existing, nil
 	}
 	index := updates[0].GetIndex()
-	if index <= before.Commit || index <= before.SnapshotIndex || index-before.SnapshotIndex-1 > uint64(len(existing)) {
+	if index <= commit || index-commit-1 > uint64(len(existing)) {
 		return nil, errors.New("WAL append replaces the committed prefix or introduces a gap")
 	}
-	return append(append([]*raftpb.Entry(nil), existing[:index-before.SnapshotIndex-1]...), updates...), nil
+	return append(append([]*raftpb.Entry(nil), existing[:index-commit-1]...), updates...), nil
 }
 
 func (b mvccWALRecoveryBoundary) logical() mvccWALRecoveryBoundary {
@@ -234,26 +235,27 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 	return nil
 }
 
-func (j *mvccWALJournal) readSynchronizedPreparation(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALRecoveryBoundary, []*raftpb.Entry, error) {
+func (j *mvccWALJournal) readSynchronizedPreparation(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	if len(p.Snapshot) == 0 {
-		return readMVCCWALSave(ctx, walDir, j.current.Boundary, p)
+		return readMVCCWALSave(ctx, walDir, j.committed, p)
 	}
 	return j.readPreparedResult(ctx, walDir, p)
 }
 
-func (j *mvccWALJournal) readPreparedResult(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALRecoveryBoundary, []*raftpb.Entry, error) {
+func (j *mvccWALJournal) readPreparedResult(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	first := j.current.Boundary.FirstSegment
 	if len(p.Snapshot) != 0 {
 		var err error
 		first, err = checkpointFirstSegment(walDir, first, p.After.SnapshotIndex)
 		if err != nil {
-			return mvccWALRecoveryBoundary{}, nil, err
+			return mvccWALCommittedHash{}, nil, err
 		}
 	}
-	return readMVCCWALFrom(ctx, j.dir, walDir, first)
+	return readMVCCWALWithHash(ctx, j.dir, walDir, first)
 }
 
-func (j *mvccWALJournal) confirm(p mvccWALPreparation, observed mvccWALRecoveryBoundary, entries []*raftpb.Entry) error {
+func (j *mvccWALJournal) confirm(p mvccWALPreparation, committed mvccWALCommittedHash, entries []*raftpb.Entry) error {
+	observed := committed.boundary
 	if p.After != observed.logical() {
 		return errors.New("synchronized WAL differs from the authenticated preparation")
 	}
@@ -267,8 +269,11 @@ func (j *mvccWALJournal) confirm(p mvccWALPreparation, observed mvccWALRecoveryB
 	if err := writeMVCCWALJournalRecord(j.dir, mvccWALCommitFile, next); err != nil {
 		return err
 	}
-	j.current, j.log = next, entries
-	return removeMVCCWALPreparation(j.dir)
+	if err := removeMVCCWALPreparation(j.dir); err != nil {
+		return err
+	}
+	j.current, j.log, j.committed = next, entries, committed
+	return nil
 }
 
 func hasMVCCWALJournal(persist any) bool {

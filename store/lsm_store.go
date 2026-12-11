@@ -297,6 +297,7 @@ type pebbleStore struct {
 	activeStorageKeyID     ActiveStorageKeyID
 	mvccResealEpoch        MVCCResealEpochProvider
 	snapshotTailCandidate  bool
+	snapshotTailStamp      *[]byte
 	snapshotTailDurableKey uint32
 	snapshotTailReseal     *mvccResealSession
 	protectedMVCC          *protectedMVCCMigration
@@ -3529,7 +3530,7 @@ func (s *pebbleStore) stageSnapshotCommit(dir string, expected *pebbleSnapshotMe
 	}
 	if commit.tail != nil {
 		var err error
-		expected, err = s.applySnapshotCandidateTail(dir, *commit.tail)
+		expected, err = s.applySnapshotCandidateTail(dir, *commit.tail, &commit.stamp)
 		if err != nil {
 			return nil, err
 		}

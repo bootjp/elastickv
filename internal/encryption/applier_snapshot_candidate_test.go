@@ -22,8 +22,9 @@ func TestSnapshotCandidateDoesNotOverwriteNewerLiveSidecar(t *testing.T) {
 	require.NoError(t, candidate.ApplyBootstrap(6, fsmwire.BootstrapPayload{
 		StorageDEKID: 1, RaftDEKID: 2, WrappedStorage: []byte("candidate storage"), WrappedRaft: []byte("candidate raft"),
 	}))
-	publish, err := seal()
+	prepared, publish, err := seal()
 	require.NoError(t, err)
+	require.NotNil(t, prepared)
 	require.NotNil(t, publish)
 
 	require.NoError(t, live.ApplyBootstrap(7, fsmwire.BootstrapPayload{

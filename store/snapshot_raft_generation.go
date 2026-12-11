@@ -27,10 +27,11 @@ func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commi
 	return s.restoreSnapshotWithCommit(r, nil, &snapshotRestoreCommit{index: index, stamp: stamp, complete: complete, tail: tail})
 }
 
-func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail) (metadata *pebbleSnapshotMetadata, retErr error) {
+func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
 	candidate, err := newPebbleStoreInFormat(dir, s.keys, func(candidate *pebbleStore) {
 		candidate.log = s.log
 		candidate.snapshotTailCandidate = true
+		candidate.snapshotTailStamp = stamp
 		if s.activeStorageKeyID != nil {
 			candidate.snapshotTailDurableKey, _ = s.activeStorageKeyID()
 		}
@@ -106,6 +107,17 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 		return err
 	}
 	return s.reloadInstalledSnapshot(expected)
+}
+
+// SetSnapshotCandidateGenerationStamp replaces the initial stamp after
+// Raft authenticates the encryption state produced by the committed tail.
+func SetSnapshotCandidateGenerationStamp(st MVCCStore, stamp []byte) error {
+	s, ok := st.(*pebbleStore)
+	if !ok || s.snapshotTailStamp == nil || len(stamp) == 0 {
+		return errors.New("expected an isolated Pebble snapshot candidate and a generation stamp")
+	}
+	*s.snapshotTailStamp = stamp
+	return nil
 }
 
 // SnapshotCandidateEncryptionPath exposes only the isolated generation's

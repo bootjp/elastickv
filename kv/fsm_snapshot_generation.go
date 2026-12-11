@@ -28,7 +28,7 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	var publishEncryption func() error
 	finalCheckpoint := checkpoint
 	if err := restorer.RestoreRaftSnapshotCandidateTail(br, index, commit, stamp, func(st store.MVCCStore) error {
-		candidate, target, seal, err := f.prepareSnapshotTailCandidate(st, index, ceiling, cutover, checkpoint)
+		candidate, target, err := f.prepareSnapshotTailCandidate(st, index, ceiling, cutover, checkpoint)
 		if err != nil {
 			return err
 		}
@@ -36,8 +36,8 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 			return err
 		}
 		finalCheckpoint = candidate.encryptionCheckpoint
-		if seal != nil {
-			publishEncryption, err = seal()
+		if encrypted, ok := target.(*encryptedSnapshotCandidate); ok {
+			publishEncryption, err = encrypted.prepareEncryptionPublication()
 		}
 		return err
 	}, complete); err != nil {

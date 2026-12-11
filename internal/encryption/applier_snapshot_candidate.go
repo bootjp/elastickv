@@ -9,45 +9,56 @@ import (
 // SnapshotCandidate forks the production applier onto the candidate registry
 // and a sidecar inside the candidate directory. The keystore's immutable map
 // is shared initially, with subsequent installs confined to the fork.
-func (a *Applier) SnapshotCandidate(registry WriterRegistryStore, path string, index, cutover uint64, checkpoint SnapshotCheckpoint) (*Applier, func() (func() error, error), error) {
+func (a *Applier) SnapshotCandidate(registry WriterRegistryStore, path string, index, cutover uint64, checkpoint SnapshotCheckpoint) (*Applier, func() (*PreparedSnapshotEncryption, func() error, error), error) {
 	fork := *a
 	fork.registry = registry
 	fork.stateCache = NewStateCache()
 	fork.raftCutoverWrapInstaller = nil
-	if a.sidecarPath == "" {
-		if err := validateSnapshotEncryptionBase(nil, index, cutover, checkpoint); err != nil {
-			return nil, nil, err
-		}
-		return &fork, nil, nil
-	}
-
-	base, err := readOptionalSidecar(a.sidecarPath)
+	base, err := a.snapshotCandidateBaseSidecar(index, cutover, checkpoint)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := validateSnapshotEncryptionBase(base, index, cutover, checkpoint); err != nil {
-		return nil, nil, err
+	if a.sidecarPath == "" {
+		return &fork, nil, nil
 	}
 	fork.sidecarPath = path
+	var candidateSidecar *Sidecar
+	fork.snapshotCandidateSidecar = &candidateSidecar
 	if a.keystore != nil {
 		fork.keystore = NewKeystore()
 		fork.keystore.snap.Store(a.keystore.snap.Load())
 	}
 	if base != nil {
 		fork.snapshotCandidateBase = base.RaftAppliedIndex
-		if err := WriteSidecar(path, base); err != nil {
+		initial := *base
+		initial.Version = SidecarVersion
+		candidateSidecar = &initial
+		if err := WriteSidecar(path, candidateSidecar); err != nil {
 			return nil, nil, err
 		}
 		fork.stateCache.RefreshFromSidecar(base)
 	}
 
-	return &fork, func() (func() error, error) {
-		next, err := readOptionalSidecar(path)
-		if err != nil || reflect.DeepEqual(base, next) {
-			return nil, err
+	initial := candidateSidecar
+	return &fork, func() (*PreparedSnapshotEncryption, func() error, error) {
+		next := candidateSidecar
+		if reflect.DeepEqual(initial, next) {
+			return nil, nil, nil
 		}
-		return func() error { return a.publishSnapshotCandidate(&fork, base, next) }, nil
+		prepared, err := prepareSnapshotEncryption(base, next)
+		return prepared, func() error { return a.publishSnapshotCandidate(&fork, base, next) }, err
 	}, nil
+}
+
+func (a *Applier) snapshotCandidateBaseSidecar(index, cutover uint64, checkpoint SnapshotCheckpoint) (*Sidecar, error) {
+	if a.sidecarPath == "" {
+		return nil, validateSnapshotEncryptionBase(nil, index, cutover, checkpoint)
+	}
+	base, err := readOptionalSidecar(a.sidecarPath)
+	if err != nil {
+		return nil, err
+	}
+	return base, validateSnapshotEncryptionBase(base, index, cutover, checkpoint)
 }
 
 func readOptionalSidecar(path string) (*Sidecar, error) {

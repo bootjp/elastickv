@@ -43,13 +43,12 @@ func TestMVCCLearnerInstallSurvivesAuthenticatedSnapshotExchange(t *testing.T) {
 	term := j.current.Boundary.Term + 1
 	snapshot := makeMVCCInstallSnapshot(t, dir, activation, term, request)
 	snapshot.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{2}, Learners: []uint64{request.Peer}}
-	install := func(snapshot *raftpb.Snapshot) {
-		t.Helper()
-		require.NoError(t, e.installReceivedMVCCReady(etcdraft.Ready{Snapshot: snapshot, HardState: &raftpb.HardState{
+	install := func(snapshot *raftpb.Snapshot) error {
+		return e.installReceivedMVCCReady(etcdraft.Ready{Snapshot: snapshot, HardState: &raftpb.HardState{
 			Term: snapshot.GetMetadata().Term, Commit: snapshot.GetMetadata().Index,
-		}}))
+		}})
 	}
-	install(snapshot)
+	require.NoError(t, install(snapshot))
 	proof, present, err := e.PendingMVCCLearnerInstall(ctx)
 	require.NoError(t, err)
 	require.True(t, present)
@@ -57,23 +56,26 @@ func TestMVCCLearnerInstallSurvivesAuthenticatedSnapshotExchange(t *testing.T) {
 	require.Equal(t, j.current.Binding.Generation, proof.FSMGeneration)
 	require.Equal(t, uint64(snapshotCrashIndex), proof.Index)
 
-	// A newer installed snapshot for the same enrollment must keep the first
-	// receipt, even if the leader already applied it and its reply was lost.
-	second := proto.CloneOf(snapshot)
-	second.Metadata.Index = proto.Uint64(snapshotCrashIndex + 1)
-	second.Metadata.Term = proto.Uint64(term + 1)
-	handle, err := e.fsm.Snapshot()
-	require.NoError(t, err)
-	crc, err := writeFSMSnapshotFile(handle, filepath.Join(dir, fsmSnapDirName), snapshotCrashIndex+1)
-	require.NoError(t, err)
-	require.NoError(t, handle.Close())
-	second.Data = encodeSnapshotToken(snapshotCrashIndex+1, crc)
-	install(second)
+	second := nextLearnerInstallSnapshot(t, e, snapshot, snapshotIndex(snapshot)+1)
+	require.NoError(t, install(second))
 	require.NotEqual(t, j.current.Binding.Generation, proof.FSMGeneration)
 	again, present, err := e.PendingMVCCLearnerInstall(ctx)
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, proof, again)
+
+	// A committed completion clears the pending request, while promotion
+	// preserves the participation and its original local install receipt.
+	completed := proof
+	completed.Signature = []byte{1}
+	writeLearnerInstallState(t, st, snapshotIndex(second), nil, []raftengine.LearnerSnapshotCompletion{completed})
+	completedLearner := nextLearnerInstallSnapshot(t, e, second, snapshotIndex(second)+1)
+	require.NoError(t, install(completedLearner))
+	require.Equal(t, proof, e.durableLearnerInstall())
+	promoted := nextLearnerInstallSnapshot(t, e, completedLearner, snapshotIndex(completedLearner)+1)
+	promoted.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1, 2}}
+	require.NoError(t, install(promoted))
+	require.Equal(t, proof, e.durableLearnerInstall())
 
 	require.NoError(t, closePersist(e.persist))
 	require.NoError(t, st.Close())
@@ -84,21 +86,76 @@ func TestMVCCLearnerInstallSurvivesAuthenticatedSnapshotExchange(t *testing.T) {
 	reopened, err := prepareOpenState(cfg)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, closePersist(reopened.disk.Persist)) }()
-	e.persist, e.fsm = reopened.disk.Persist, cfg.StateMachine
+	e.persist, e.fsm, e.storage = reopened.disk.Persist, cfg.StateMachine, reopened.disk.Storage
 	e.setApplied(coldStartApplied(reopened.disk))
-	again, present, err = e.PendingMVCCLearnerInstall(ctx)
+	_, present, err = e.PendingMVCCLearnerInstall(ctx)
+	require.NoError(t, err)
+	require.False(t, present)
+	require.Equal(t, proof, e.durableLearnerInstall())
+
+	// Once the committed state identifies a re-addition, its receipt must
+	// identify the new install even though the previous seal is still present.
+	replacementIndex := snapshotIndex(promoted) + 1
+	stale := nextLearnerInstallSnapshot(t, e, promoted, replacementIndex+1)
+	readded := request
+	readded.AddedIndex, readded.Minimum = snapshotIndex(promoted), snapshotIndex(promoted)
+	readded.Participation[0]++
+	writeLearnerInstallState(t, st, snapshotIndex(promoted), []raftengine.LearnerSnapshotRequest{readded}, []raftengine.LearnerSnapshotCompletion{})
+	replacement := nextLearnerInstallSnapshot(t, e, promoted, replacementIndex)
+	replacement.Metadata.ConfState = proto.CloneOf(snapshot.Metadata.ConfState)
+	require.NoError(t, install(replacement))
+	newProof, present, err := e.PendingMVCCLearnerInstall(ctx)
 	require.NoError(t, err)
 	require.True(t, present)
-	require.Equal(t, proof, again)
+	require.Equal(t, readded, newProof.Request)
+	require.Equal(t, replacementIndex, newProof.Index)
+	require.Equal(t, j.current.Binding.Generation, newProof.FSMGeneration)
+
+	// Native membership alone cannot justify carrying a receipt into an
+	// incoming payload that still describes the obsolete participation.
+	stale.Metadata.Term = proto.Uint64(replacement.Metadata.GetTerm() + 1)
+	require.ErrorContains(t, install(stale), "candidate does not contain the expected MVCC learner participation")
+	require.Equal(t, newProof, e.durableLearnerInstall())
+}
+
+func nextLearnerInstallSnapshot(t *testing.T, e *Engine, previous *raftpb.Snapshot, index uint64) *raftpb.Snapshot {
+	t.Helper()
+	next := proto.CloneOf(previous)
+	next.Metadata.Index = proto.Uint64(index)
+	next.Metadata.Term = proto.Uint64(previous.Metadata.GetTerm() + 1)
+	handle, err := e.fsm.Snapshot()
+	require.NoError(t, err)
+	crc, err := writeFSMSnapshotFile(handle, e.fsmSnapDir, index)
+	require.NoError(t, err)
+	require.NoError(t, handle.Close())
+	next.Data = encodeSnapshotToken(index, crc)
+	return next
 }
 
 func writePendingLearnerRequest(t *testing.T, st store.MVCCStore, index uint64, request raftengine.LearnerSnapshotRequest) {
 	t.Helper()
-	body, err := json.Marshal([]raftengine.LearnerSnapshotRequest{request})
+	writeLearnerInstallState(t, st, index, []raftengine.LearnerSnapshotRequest{request}, nil)
+}
+
+func writeLearnerInstallState(t *testing.T, st store.MVCCStore, index uint64,
+	requests []raftengine.LearnerSnapshotRequest, completed []raftengine.LearnerSnapshotCompletion,
+) {
+	t.Helper()
+	pendingBody, err := json.Marshal(requests)
 	require.NoError(t, err)
-	key := []byte(store.RaftControlReceiptKeyPrefix + "mvcc/learner-bootstrap/v1")
+	completedBody, err := json.Marshal(completed)
+	require.NoError(t, err)
+	pendingKey := []byte(store.RaftControlReceiptKeyPrefix + "mvcc/learner-bootstrap/v1")
+	completedKey := []byte(store.RaftControlReceiptKeyPrefix + "mvcc/learner-completed/v1")
+	metadata := testutil.RequireType[store.RaftControlMetadataStore](t, st)
 	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
-		return testutil.RequireType[store.RaftControlMetadataStore](t, st).StageRaftControlMetadata(ctx, key, body)
+		if err := metadata.StageRaftControlMetadata(ctx, pendingKey, pendingBody); err != nil {
+			return err
+		}
+		if completed == nil {
+			return nil
+		}
+		return metadata.StageRaftControlMetadata(ctx, completedKey, completedBody)
 	}))
 }
 

@@ -12,7 +12,8 @@ import (
 func (g mvccSnapshotGeneration) learnerInstallFor(request raftengine.LearnerSnapshotRequest,
 	previous *mvccSnapshotGeneration,
 ) *raftengine.LearnerSnapshotCompletion {
-	if previous != nil && previous.LearnerInstall != nil && previous.LearnerInstall.Request == request {
+	if previous != nil && previous.Next.Binding == g.Previous.Binding &&
+		previous.LearnerInstall != nil && previous.LearnerInstall.Request == request {
 		return previous.LearnerInstall
 	}
 	return &raftengine.LearnerSnapshotCompletion{
@@ -36,11 +37,38 @@ func matchesLearnerInstallRequest(request raftengine.LearnerSnapshotRequest, bou
 		request.Minimum >= max(request.AddedIndex, activation)
 }
 
-// expectedLearnerInstall only creates a receipt for a participation already
-// known to this replica before it opens the received snapshot. A fresh replica
-// needs a separately provisioned waiting generation to establish that fact.
-func (e *Engine) expectedLearnerInstall(ctx context.Context, snapshot *raftpb.Snapshot) (*raftengine.LearnerSnapshotRequest, error) {
-	if !slices.Contains(snapshot.GetMetadata().GetConfState().GetLearners(), e.nodeID) {
+// A continuation uses the committed local participation, which outlives the
+// pending request and a promotion. A first install requires a learner request
+// already known to this replica before opening the snapshot.
+func (e *Engine) expectedLearnerInstall(ctx context.Context, snapshot *raftpb.Snapshot,
+	changes receivedSnapshotChanges,
+) (*raftengine.LearnerSnapshotRequest, error) {
+	conf := snapshot.GetMetadata().GetConfState()
+	if !slices.Contains(namespaceApplyMembers(confStateValue(conf)), e.nodeID) {
+		return nil, nil
+	}
+	// A committed removal ends the participation even if a later entry in
+	// the same Ready adds this ID back.
+	for _, change := range changes {
+		if !slices.Contains(namespaceApplyMembers(confStateValue(change.State)), e.nodeID) {
+			return nil, nil
+		}
+	}
+	if proof := e.durableLearnerInstall(); proof.Index != 0 {
+		same, err := hasMVCCLearnerParticipation(ctx, e.fsm, proof.Request)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			return &proof.Request, nil
+		}
+	}
+	return e.initialLearnerInstall(ctx, snapshot)
+}
+
+func (e *Engine) initialLearnerInstall(ctx context.Context, snapshot *raftpb.Snapshot) (*raftengine.LearnerSnapshotRequest, error) {
+	conf := snapshot.GetMetadata().GetConfState()
+	if !slices.Contains(conf.GetLearners(), e.nodeID) {
 		return nil, nil
 	}
 	if waiting := e.awaitingMVCCLearner.Load(); waiting != nil && snapshotIndex(snapshot) >= waiting.request.Minimum {
@@ -60,6 +88,31 @@ func (e *Engine) expectedLearnerInstall(ctx context.Context, snapshot *raftpb.Sn
 		}
 	}
 	return nil, nil
+}
+
+func hasMVCCLearnerParticipation(ctx context.Context, fsm StateMachine, request raftengine.LearnerSnapshotRequest) (bool, error) {
+	aware, ok := fsm.(interface {
+		MVCCPeerParticipations(context.Context) ([]raftengine.LearnerSnapshotRequest, error)
+	})
+	if !ok {
+		return false, errors.New("FSM does not expose committed MVCC participations")
+	}
+	requests, err := aware.MVCCPeerParticipations(ctx)
+	return err == nil && slices.Contains(requests, request), errors.WithStack(err)
+}
+
+func verifyReceivedLearnerParticipation(fsm StateMachine, request *raftengine.LearnerSnapshotRequest) error {
+	if request == nil {
+		return nil
+	}
+	same, err := hasMVCCLearnerParticipation(context.Background(), fsm, *request)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return errors.New("received snapshot candidate does not contain the expected MVCC learner participation")
+	}
+	return nil
 }
 
 // PendingMVCCLearnerInstall is exposed only after the authenticated WAL and
