@@ -1,11 +1,13 @@
 package store
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -28,6 +30,10 @@ func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commi
 func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail) (metadata *pebbleSnapshotMetadata, retErr error) {
 	candidate, err := newPebbleStoreInFormat(dir, s.keys, func(candidate *pebbleStore) {
 		candidate.log = s.log
+		candidate.snapshotTailCandidate = true
+		if s.activeStorageKeyID != nil {
+			candidate.snapshotTailDurableKey, _ = s.activeStorageKeyID()
+		}
 		candidate.cipher, candidate.nonceFactory, candidate.activeStorageKeyID = s.cipher, s.nonceFactory, s.activeStorageKeyID
 		candidate.storageEnvelopeActive, candidate.storageEnvelopeV2Active = s.storageEnvelopeActive, s.storageEnvelopeV2Active
 		candidate.mvccResealEpoch = s.mvccResealEpoch
@@ -100,4 +106,56 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 		return err
 	}
 	return s.reloadInstalledSnapshot(expected)
+}
+
+// SnapshotCandidateEncryptionPath exposes only the isolated generation's
+// directory. Its sidecar is durable across the directory exchange.
+func SnapshotCandidateEncryptionPath(st MVCCStore) (string, error) {
+	s, ok := st.(*pebbleStore)
+	if !ok || !s.snapshotTailCandidate {
+		return "", errors.New("expected an isolated Pebble snapshot candidate")
+	}
+	return filepath.Join(s.dir, ".received-tail-encryption.json"), nil
+}
+
+// ConfigureSnapshotCandidateEncryption replaces the key view and write gates
+// before applying the candidate tail. For a key whose normal nonce epoch is
+// already durable, the candidate consumes the process's existing counter.
+func ConfigureSnapshotCandidateEncryption(st MVCCStore, cipher *encryption.Cipher, cache *encryption.StateCache) error {
+	if _, err := SnapshotCandidateEncryptionPath(st); err != nil {
+		return err
+	}
+	s := st.(*pebbleStore)
+	if s.cipher != nil {
+		if cipher == nil {
+			return errors.New("encrypted received snapshot candidate requires an isolated cipher")
+		}
+		s.cipher = cipher
+	}
+	s.activeStorageKeyID = cache.ActiveStorageKeyID
+	s.storageEnvelopeActive = cache.StorageEnvelopeActive
+	return nil
+}
+
+// A tail-installed storage key has no durable normal nonce epoch yet. Use the
+// independently provisioned restore writer and its durable nonce allocation.
+// This also protects nonce uniqueness if the speculative generation is lost.
+func (s *pebbleStore) snapshotTailWriteNonce(keyID uint32) (uint32, [encryption.NonceSize]byte, error) {
+	if keyID == s.snapshotTailDurableKey {
+		nonce, err := s.nonceFactory.Next()
+		return keyID, nonce, err
+	}
+	if s.snapshotTailReseal == nil {
+		activation, ok, err := s.readMVCCActivation(s.db)
+		if err != nil || !ok {
+			return 0, [encryption.NonceSize]byte{}, errors.Join(errors.New("received snapshot tail requires a verified MVCC restore nonce grant for a new storage key"), err)
+		}
+		s.snapshotTailReseal, err = s.beginMVCCReseal(context.Background(), activation, encryption.MVCCResealRestore)
+		if err != nil {
+			return 0, [encryption.NonceSize]byte{}, err
+		}
+	}
+	reservation := s.snapshotTailReseal.reservation
+	nonce, err := reservation.Next()
+	return reservation.KeyID(), nonce, err
 }

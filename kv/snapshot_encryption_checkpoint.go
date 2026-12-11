@@ -65,9 +65,15 @@ func (f *kvFSM) RestoreSnapshotHeader(r io.Reader) error {
 	if err != nil {
 		return err
 	}
+	base := checkpoint
 	checkpoint, err = f.checkpointForDurableFSM(checkpoint, true)
 	if err != nil {
 		return err
+	}
+	if checkpoint.Index > base.Index {
+		if err := f.verifyPublishedReceivedEncryption(checkpoint); err != nil {
+			return err
+		}
 	}
 	f.ApplySnapshotHeader(ceiling, cutover)
 	f.encryptionCheckpoint = checkpoint
@@ -119,6 +125,21 @@ func (f *kvFSM) checkSnapshotCheckpointConsistency() error {
 	}
 	if present && stored != f.encryptionCheckpoint {
 		return errors.New("encryption checkpoint: durable tail must reconcile before snapshot capture")
+	}
+	return nil
+}
+
+// Verify before the engine can skip durable data or replay volatile entries.
+func (f *kvFSM) verifyPublishedReceivedEncryption(checkpoint encryption.SnapshotCheckpoint) error {
+	applier, ok := f.encryption.(interface {
+		SnapshotCheckpoint() (encryption.SnapshotCheckpoint, error)
+	})
+	if !ok {
+		return nil
+	}
+	live, err := applier.SnapshotCheckpoint()
+	if err != nil || live.Index < checkpoint.Index || (live.Index == checkpoint.Index && live != checkpoint) {
+		return errors.Wrap(errors.Join(encryption.ErrSidecarBehindRaftLog, err), "received snapshot encryption publication is incomplete")
 	}
 	return nil
 }

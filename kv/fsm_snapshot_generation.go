@@ -24,11 +24,21 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	f.InvalidateTTLInlineRecoveryProof()
+	var publishEncryption func() error
+	finalCheckpoint := checkpoint
 	if err := restorer.RestoreRaftSnapshotCandidateTail(br, index, commit, stamp, func(st store.MVCCStore) error {
+		applier, seal, cipher, err := f.forkSnapshotEncryption(st, index, cutover, checkpoint)
+		if err != nil {
+			return err
+		}
 		candidate := newKVFSMWithHLC(st, NewHLC(), WithActiveTimestampTracker(NewActiveTimestampTracker()), WithRouteHistory(f.routes, f.shardGroupID),
 			WithMVCCActivationAuthorizer(f.mvccActivationAuthorizer), WithMVCCLearnerCompletionAuthorizer(f.mvccLearnerAuthorizer),
 			WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
+		var target raftengine.StateMachine = candidate
+		if applier != nil {
+			candidate.encryption = applier
+			target = &encryptedSnapshotCandidate{kvFSM: candidate, applier: applier, cipher: cipher}
+		}
 		candidate.ttlInlineCapabilityDisabled = f.ttlInlineCapabilityDisabled
 		if err := candidate.reloadMigrationConfiguration(context.Background()); err != nil {
 			return err
@@ -36,12 +46,25 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 		if err := candidate.restoreSnapshotRuntime(ceiling, cutover, checkpoint); err != nil {
 			return err
 		}
-		return apply(candidate)
+		if err := apply(target); err != nil {
+			return err
+		}
+		finalCheckpoint = candidate.encryptionCheckpoint
+		if seal != nil {
+			publishEncryption, err = seal()
+		}
+		return err
 	}, complete); err != nil {
 		return errors.WithStack(err)
+	}
+	f.InvalidateTTLInlineRecoveryProof()
+	if publishEncryption != nil {
+		if err := publishEncryption(); err != nil {
+			return errors.Wrap(err, "publish received snapshot encryption")
+		}
 	}
 	if err := f.reloadMigrationConfiguration(context.Background()); err != nil {
 		return err
 	}
-	return f.restoreSnapshotRuntime(ceiling, cutover, checkpoint)
+	return f.restoreSnapshotRuntime(ceiling, cutover, finalCheckpoint)
 }

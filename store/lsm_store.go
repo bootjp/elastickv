@@ -292,11 +292,14 @@ type pebbleStore struct {
 	// see WithEncryption. Once wired, cipher and nonceFactory MUST
 	// outlive the store (the keystore behind cipher is itself
 	// copy-on-write so rotation does not break this invariant).
-	cipher             *encryption.Cipher
-	nonceFactory       NonceFactory
-	activeStorageKeyID ActiveStorageKeyID
-	mvccResealEpoch    MVCCResealEpochProvider
-	protectedMVCC      *protectedMVCCMigration
+	cipher                 *encryption.Cipher
+	nonceFactory           NonceFactory
+	activeStorageKeyID     ActiveStorageKeyID
+	mvccResealEpoch        MVCCResealEpochProvider
+	snapshotTailCandidate  bool
+	snapshotTailDurableKey uint32
+	snapshotTailReseal     *mvccResealSession
+	protectedMVCC          *protectedMVCCMigration
 	// storageEnvelopeActive is the Stage 6D-5 cutover gate (design
 	// doc §6.2). When wired, every write path that would otherwise
 	// emit a §4.1 envelope first consults this closure and falls

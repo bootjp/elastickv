@@ -917,7 +917,7 @@ func applyErrorResponse(err error) any {
 // to record every error as a per-request result, so a coalesced write carrying
 // an unproven readiness verdict advanced the applied index instead of halting.
 func haltResponseFor(err error) *haltApplyResponse {
-	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, store.ErrRedisKeyIndexApply) {
+	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, store.ErrRedisKeyIndexApply, encryption.ErrEncryptionApply) {
 		return haltErr(err)
 	}
 	if errors.Is(err, errAppliedRouteCatalog) {

@@ -323,6 +323,9 @@ func WithStorageRegistrationGate(registered StorageRegistered) PebbleStoreOption
 // replicated apply is never blocked (design §1).
 func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, encrypt bool, err error) {
 	if s.cipher == nil || s.activeStorageKeyID == nil {
+		if s.snapshotTailCandidate && s.storageEnvelopeActive != nil && s.storageEnvelopeActive() {
+			return 0, false, errors.New("received snapshot tail enabled storage encryption without a storage cipher")
+		}
 		return 0, false, nil
 	}
 	id, ok := s.activeStorageKeyID()
@@ -389,7 +392,14 @@ func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, 
 // The encrypt-vs-cleartext decision (and the registration gate) lives
 // in resolveEnvelopeEmit so this function stays within the cyclop
 // budget.
-func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) ([]byte, byte, error) {
+func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) (_ []byte, _ byte, retErr error) {
+	if s.snapshotTailCandidate {
+		defer func() {
+			if retErr != nil {
+				retErr = errors.Mark(retErr, encryption.ErrEncryptionApply)
+			}
+		}()
+	}
 	keyID, encrypt, err := s.resolveEnvelopeEmit(gateRegistration)
 	if err != nil {
 		return nil, 0, err
@@ -397,7 +407,7 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 	if !encrypt {
 		return plaintext, encStateCleartext, nil
 	}
-	nonceArr, err := s.nonceFactory.Next()
+	keyID, nonceArr, err := s.envelopeWriteNonce(keyID)
 	if err != nil {
 		return nil, 0, errors.Wrap(err, "store: nonce factory")
 	}
@@ -435,6 +445,14 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 		s.encryptionObserver.ObserveEncryptionWrite(keyID, len(plaintext), len(encoded))
 	}
 	return encoded, encStateEncrypted, nil
+}
+
+func (s *pebbleStore) envelopeWriteNonce(keyID uint32) (uint32, [encryption.NonceSize]byte, error) {
+	if s.snapshotTailCandidate {
+		return s.snapshotTailWriteNonce(keyID)
+	}
+	nonce, err := s.nonceFactory.Next()
+	return keyID, nonce, err
 }
 
 // decryptForKey is the read-side counterpart of encryptForKey.
@@ -488,7 +506,14 @@ func (s *pebbleStore) decryptForKeyMode(pebbleKey []byte, sv storedValue, body [
 // finishAuthenticatedValue entirely for a version it is going to discard. The
 // AAD still covers the value header, so the security property that motivates
 // decrypting before branching is unchanged; only the decompression moves.
-func (s *pebbleStore) decryptAuthenticatedForKey(pebbleKey []byte, sv storedValue, body []byte) ([]byte, byte, error) {
+func (s *pebbleStore) decryptAuthenticatedForKey(pebbleKey []byte, sv storedValue, body []byte) (_ []byte, _ byte, retErr error) {
+	if s.snapshotTailCandidate {
+		defer func() {
+			if retErr != nil {
+				retErr = errors.Mark(retErr, encryption.ErrEncryptionApply)
+			}
+		}()
+	}
 	if sv.EncState == encStateCleartext {
 		if err := s.rejectRebadgedEnvelope(pebbleKey, sv, body); err != nil {
 			return nil, 0, err
