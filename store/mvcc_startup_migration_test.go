@@ -58,6 +58,24 @@ func TestActiveV2StartupVerifiesReopenedStore(t *testing.T) {
 	}
 }
 
+func TestActiveV2StartupReadbackRejectsMismatchedAppliedIndex(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	const persistedIndex = 10
+	const format = pebbleMemComparableKeys
+	require.NoError(t, writeSnapshotCandidate(dir, format, false, func(db *pebble.DB) error {
+		if err := writePebbleUint64(db, format.meta(metaAppliedIndexBytes), persistedIndex, pebble.Sync); err != nil {
+			return err
+		}
+		return db.Flush()
+	}))
+
+	s := &pebbleStore{dir: dir}
+	cut := MVCCStartupCut{Commit: persistedIndex - 1}
+	require.ErrorContains(t, s.verifyRecoveredV2(t.Context(), cut), "reopened FSM applied index differs from the verified Raft commit")
+	cut.Commit = persistedIndex
+	require.NoError(t, s.verifyRecoveredV2(t.Context(), cut))
+}
+
 func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "fsm.db")
