@@ -2274,7 +2274,7 @@ func (e *Engine) startup() error {
 		if err := completeStartupRecovery(e.persist, e.fsm, e.dataDir, e.applied); err != nil {
 			return err
 		}
-		if err := publishStartupReplayPeers(e.dataDir, e.startupReplayPeers); err != nil {
+		if err := finishStartupReplayPublication(e.fsm, e.dataDir, e.startupReplayPeers); err != nil {
 			return err
 		}
 		e.finishStartupReplayPeers()

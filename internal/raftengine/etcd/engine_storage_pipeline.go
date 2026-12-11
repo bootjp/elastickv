@@ -854,7 +854,7 @@ func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint6
 		if err := completeStartupRecovery(p.persist, fsm, dataDir, index); err != nil {
 			return nil, err
 		}
-		return nil, publishStartupReplayPeers(dataDir, peers)
+		return nil, finishStartupReplayPublication(fsm, dataDir, peers)
 	})
 	if err != nil {
 		return p.firstFailure(err)

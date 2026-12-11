@@ -44,10 +44,14 @@ func (s *pebbleStore) CompleteMVCCStartupMigration(ctx context.Context, cut MVCC
 		return err
 	}
 	if s.keys == pebbleMemComparableKeys {
-		if err := s.reopenRecoveredV2(ctx, cut); err != nil {
-			return err
-		}
 		return s.recoverMVCCStartupReplay(ctx, cut)
+	}
+	record, err := s.readStartupReplayRecord()
+	if err != nil {
+		return err
+	}
+	if record != nil {
+		return errors.New("prepared MVCC startup replay requires isolated v1 recovery")
 	}
 	return s.convertActiveMemComparable(ctx, cut)
 }
@@ -90,6 +94,16 @@ func (s *pebbleStore) verifyRecoveredV2(ctx context.Context, cut MVCCStartupCut)
 		return errors.New("reopened FSM applied index differs from the verified Raft commit")
 	}
 	if s.protectedMVCC != nil {
+		result, err := readMigrationFormat(s.dir)
+		if err != nil {
+			return err
+		}
+		if result.ReplayActivation != 0 {
+			// Split replay verifies its exact physical proof while pending.
+			// Committed images can change through local GC at the same index.
+			_, _, err := s.readProtectedMVCCProof(s.dir, cut)
+			return err
+		}
 		return s.verifyProtectedMVCCStartup(ctx, db, cut)
 	}
 	return nil

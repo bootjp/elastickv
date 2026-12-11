@@ -154,5 +154,5 @@ func OfflineBaselineBackupDirectory(dataDir string, manifest raftbootstrap.Basel
 
 func loadWalStateWithNamespace(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine, cfg OpenConfig) (*diskState, error) {
 	return loadWalStateWithRecoveryJournal(logger, walDir, snapDir, fsmSnapDir, fsm,
-		cfg.ColdStartObserver, cfg.namespaceRecovery, cfg.mvccWALJournal, cfg.NativeIdentity)
+		cfg.ColdStartObserver, cfg.namespaceRecovery, cfg.mvccWALJournal, authenticatedMVCCStartupReceipt(cfg), cfg.NativeIdentity)
 }

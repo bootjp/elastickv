@@ -19,6 +19,9 @@ func prepareAuthenticatedMVCCStartup(cfg OpenConfig) (func() error, error) {
 	if err := validateMVCCStartupAppliedIndex(cfg); err != nil {
 		return nil, err
 	}
+	if err := checkMVCCStartupReplayRecord(cfg); err != nil {
+		return nil, err
+	}
 	return beginMVCCStartupReplay(cfg)
 }
 
@@ -180,11 +183,15 @@ func requiresStartupReplay(fsm StateMachine) bool {
 	return ok && replay.MVCCStartupReplayActive()
 }
 
-// The authenticated WAL journal covers the entire inline snapshot body.
+func isMigratedInlineSnapshot(snapshot *raftpb.Snapshot, receipt *mvccWALRecoveryReceipt) bool {
+	return receipt != nil && receipt.Enrollment.Peer == 0 && len(snapshot.GetData()) != 0 &&
+		!isSnapshotToken(snapshot.GetData()) && snapshotIndex(snapshot) == receipt.Boundary.SnapshotIndex
+}
+
+// The authenticated WAL receipt covers the entire inline snapshot body.
 // After conversion, an older inline base contributes only its runtime header.
-func recoverMigratedInlineSnapshotHeader(fsm StateMachine, snapshot raftpb.Snapshot, commit uint64, journal *mvccWALJournal) (uint64, error) {
-	if journal == nil || len(snapshot.Data) == 0 || isSnapshotToken(snapshot.Data) ||
-		snapshotIndex(&snapshot) != journal.current.Boundary.SnapshotIndex {
+func recoverMigratedInlineSnapshotHeader(fsm StateMachine, snapshot raftpb.Snapshot, commit uint64, receipt *mvccWALRecoveryReceipt) (uint64, error) {
+	if !isMigratedInlineSnapshot(&snapshot, receipt) {
 		return 0, nil
 	}
 	reuse, ok := fsm.(interface {
@@ -193,7 +200,7 @@ func recoverMigratedInlineSnapshotHeader(fsm StateMachine, snapshot raftpb.Snaps
 	if !ok {
 		return 0, nil
 	}
-	allowed, err := reuse.CanReuseAuthenticatedInlineBase(journal.current.Activation, commit)
+	allowed, err := reuse.CanReuseAuthenticatedInlineBase(receipt.Activation, commit)
 	if err != nil || !allowed {
 		return 0, errors.WithStack(err)
 	}
@@ -207,6 +214,9 @@ func recoverMigratedInlineSnapshotHeader(fsm StateMachine, snapshot raftpb.Snaps
 	index, _, err := header.LastAppliedIndex()
 	if err != nil {
 		return 0, errors.WithStack(err)
+	}
+	if len(snapshot.Data) == 0 {
+		return index, nil
 	}
 	return index, errors.WithStack(header.RestoreSnapshotHeader(bytes.NewReader(snapshot.Data)))
 }
@@ -236,4 +246,26 @@ func (e *Engine) finishStartupReplayPeers() {
 		e.startupReplayPeers = nil
 	}
 	e.startupReplayCleanup = nil
+}
+
+func checkMVCCStartupReplayRecord(cfg OpenConfig) error {
+	receipt := authenticatedMVCCStartupReceipt(cfg)
+	check, ok := cfg.StateMachine.(interface {
+		CheckRaftMVCCStartupReplay(context.Context, uint64, [16]byte, raftengine.AppliedEntryIdentity, uint64, [32]byte) error
+	})
+	if !ok || receipt == nil || receipt.Enrollment.Peer != 0 {
+		return nil
+	}
+	return errors.Wrap(check.CheckRaftMVCCStartupReplay(context.Background(), receipt.Binding.Group,
+		receipt.Binding.Lineage, receipt.Activation, receipt.Boundary.Commit, receipt.Tag), "verify MVCC startup replay record")
+}
+
+func finishStartupReplayPublication(fsm StateMachine, dir string, peers *configApplyPlan) error {
+	if err := publishStartupReplayPeers(dir, peers); err != nil {
+		return err
+	}
+	if commit, ok := fsm.(interface{ CommitRaftMVCCStartupReplay() error }); ok {
+		return errors.Wrap(commit.CommitRaftMVCCStartupReplay(), "commit MVCC startup replay publication")
+	}
+	return nil
 }

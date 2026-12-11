@@ -343,11 +343,11 @@ func loadWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm St
 }
 
 func loadWalStateRecovery(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine, obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, identity ...*WALIdentity) (*diskState, error) {
-	return loadWalStateWithRecoveryJournal(logger, walDir, snapDir, fsmSnapDir, fsm, obs, verify, nil, identity...)
+	return loadWalStateWithRecoveryJournal(logger, walDir, snapDir, fsmSnapDir, fsm, obs, verify, nil, nil, identity...)
 }
 
 func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine,
-	obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, journal *mvccWALJournal, identity ...*WALIdentity,
+	obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, journal *mvccWALJournal, receipt *mvccWALRecoveryReceipt, identity ...*WALIdentity,
 ) (*diskState, error) {
 	image, err := readNamespaceRecoveryImage(walDir, verify)
 	if err != nil {
@@ -358,7 +358,7 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 		return nil, err
 	}
 	committedReplayTarget := coldStartReplayTarget(selected.snapshot, selected.hardState)
-	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, committedReplayTarget)
+	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, receipt, committedReplayTarget)
 	if err == nil {
 		effectiveApplied, err = finalizeWALRecoveryPosition(fsm, selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
 	}
@@ -419,7 +419,7 @@ func finalizeWALRecoveryPosition(fsm StateMachine, selected *walRestoreState, ap
 // abandoned marker eligible for replay.
 func recoverWALSnapshot(logger *zap.Logger, selected *walRestoreState, image *baselineWALImage,
 	walDir, fsmSnapDir string, fsm StateMachine, obs raftengine.ColdStartObserver,
-	verify NamespaceRecoveryVerifier, journal *mvccWALJournal, committedReplayTarget uint64,
+	verify NamespaceRecoveryVerifier, journal *mvccWALJournal, receipt *mvccWALRecoveryReceipt, committedReplayTarget uint64,
 ) (uint64, bool, error) {
 	effectiveApplied, handled, err := recoverVerifiedNamespace(selected, image, filepath.Dir(walDir), verify)
 	externalValidated := false
@@ -427,7 +427,7 @@ func recoverWALSnapshot(logger *zap.Logger, selected *walRestoreState, image *ba
 		if journal != nil && journal.current.Binding != journal.certificate.binding {
 			effectiveApplied, err = recoverSelectedMVCCSnapshot(fsm, selected, committedReplayTarget, fsmSnapDir, journal.current.Boundary)
 		} else {
-			effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger, journal)
+			effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger, receipt)
 		}
 	}
 	return effectiveApplied, externalValidated, err
@@ -455,7 +455,7 @@ func discardUncommittedSnapshotFiles(snapDir, fsmSnapDir string, commit uint64) 
 }
 
 func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, target uint64, dir string,
-	obs raftengine.ColdStartObserver, logger *zap.Logger, journal *mvccWALJournal,
+	obs raftengine.ColdStartObserver, logger *zap.Logger, receipt *mvccWALRecoveryReceipt,
 ) (uint64, bool, error) {
 	if selected == nil || selected.w == nil {
 		return 0, false, errors.Wrap(ErrExternalSnapshotRestoreOrigin, "restore requires WAL-selected state")
@@ -475,16 +475,16 @@ func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, targ
 		}
 	}
 	if marker != nil {
-		journal = nil // External restore keeps its original validation path.
+		receipt = nil // External restore keeps its original validation path.
 	}
-	index, err := restoreAuthenticatedOrLegacySnapshot(fsm, snapshot, target, dir, obs, logger, journal)
+	index, err := restoreAuthenticatedOrLegacySnapshot(fsm, snapshot, target, dir, obs, logger, receipt)
 	return index, false, err
 }
 
 func restoreAuthenticatedOrLegacySnapshot(fsm StateMachine, snapshot raftpb.Snapshot, target uint64, dir string,
-	obs raftengine.ColdStartObserver, logger *zap.Logger, journal *mvccWALJournal,
+	obs raftengine.ColdStartObserver, logger *zap.Logger, receipt *mvccWALRecoveryReceipt,
 ) (uint64, error) {
-	index, err := recoverMigratedInlineSnapshotHeader(fsm, snapshot, target, journal)
+	index, err := recoverMigratedInlineSnapshotHeader(fsm, snapshot, target, receipt)
 	if err != nil {
 		return 0, err
 	}

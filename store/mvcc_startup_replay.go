@@ -112,20 +112,59 @@ func (r *MVCCStartupReplay) Publish(ctx context.Context, cut MVCCStartupCut) err
 	if err := r.seal(ctx, dir, cut); err != nil {
 		return err
 	}
-	if err := r.live.copyRaftGenerationStamp(dir); err != nil {
-		return err
-	}
-	format, err := readMigrationFormat(dir)
+	return r.publishPrepared(ctx, dir, expected, cut)
+}
+
+func (r *MVCCStartupReplay) publishPrepared(ctx context.Context, dir string, expected pebbleSnapshotMetadata, cut MVCCStartupCut) error {
+	record, err := r.live.readStartupReplayRecord()
 	if err != nil {
 		return err
 	}
-	if err := r.exchange(ctx, dir, expected, format, cut); err != nil {
-		return err
+	if record != nil {
+		// Replay still reconstructs volatile state and peer inventory. Use the
+		// verified original candidate, whose ciphertext may differ from this retry.
+		if record.Committed || record.Cut != cut {
+			return errors.New("MVCC startup retry differs from the prepared generation")
+		}
+		if err := r.live.verifyStagedStartupReplay(ctx, *record); err != nil {
+			return err
+		}
+		dir = record.candidatePath(r.live.dir)
+	} else {
+		record, err = r.prepare(dir, cut)
+		if err != nil {
+			return err
+		}
 	}
-	// The previous FSM can be reclaimed after the WAL was synced and
-	// the new canonical image reopened at the authenticated cut.
-	r.retain = false
-	return nil
+	return r.exchange(ctx, dir, expected, *record)
+}
+
+func (r *MVCCStartupReplay) prepare(dir string, cut MVCCStartupCut) (*mvccStartupReplayRecord, error) {
+	if err := r.live.copyRaftGenerationStamp(dir); err != nil {
+		return nil, err
+	}
+	format, err := readMigrationFormat(dir)
+	if err != nil {
+		return nil, err
+	}
+	index, _, err := r.live.LastAppliedIndex()
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	generation, err := startupReplaySourceGeneration(r.live.dir)
+	if err != nil {
+		return nil, err
+	}
+	record := &mvccStartupReplayRecord{
+		Version: 1, Stage: filepath.Base(r.root), SourceIndex: index, SourceGeneration: generation, Cut: cut, Format: format,
+	}
+	if err := syncPebbleDirectory(r.root); err != nil {
+		return nil, err
+	}
+	// If the atomic rename succeeds but its directory sync fails, a retry
+	// may see this record. Keep the named candidate even on write failure.
+	r.retain = true
+	return record, r.live.writeStartupReplayRecord(*record)
 }
 
 func (r *MVCCStartupReplay) seal(ctx context.Context, dir string, cut MVCCStartupCut) error {
@@ -134,6 +173,7 @@ func (r *MVCCStartupReplay) seal(ctx context.Context, dir string, cut MVCCStartu
 		return err
 	}
 	result.ReplayActivation = cut.Activation.Index
+	result.ReplayGeneration = filepath.Base(r.root)
 	result.Cut = MemComparableMigrationCut{AppliedIndex: cut.Commit, RaftDigest: hex.EncodeToString(cut.WALDigest[:])}
 	if r.NeedsLegacyComparison() {
 		if err := r.compareAtCommit(ctx, dir, cut, &result); err != nil {
@@ -202,7 +242,7 @@ func (r *MVCCStartupReplay) compareAtCommit(ctx context.Context, dir string, cut
 }
 
 func (r *MVCCStartupReplay) exchange(ctx context.Context, dir string, expected pebbleSnapshotMetadata,
-	format MemComparableMigrationResult, cut MVCCStartupCut,
+	record mvccStartupReplayRecord,
 ) error {
 	s := r.live
 	s.maintenanceMu.Lock()
@@ -217,7 +257,8 @@ func (r *MVCCStartupReplay) exchange(ctx context.Context, dir string, expected p
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := syncPebbleDirectory(r.root); err != nil {
+	stage := record.stagePath(s.dir)
+	if err := syncPebbleDirectory(stage); err != nil {
 		return err
 	}
 	parent := filepath.Dir(s.dir)
@@ -227,74 +268,95 @@ func (r *MVCCStartupReplay) exchange(ctx context.Context, dir string, expected p
 	if err := s.exchangeClosedStore(dir); err != nil {
 		return err
 	}
-	r.retain = true
 	s.keys = pebbleMemComparableKeys
-	if err := errors.Join(syncPebbleDirectory(r.root), syncPebbleDirectory(parent)); err != nil {
+	if err := errors.Join(syncPebbleDirectory(stage), syncPebbleDirectory(parent)); err != nil {
 		return err
 	}
 	if err := s.reopenStoreDB(s.dir); err != nil {
 		return err
 	}
-	return s.verifyExchangedStartupReplay(ctx, expected, format, cut)
-}
-
-func (s *pebbleStore) verifyExchangedStartupReplay(ctx context.Context, expected pebbleSnapshotMetadata,
-	format MemComparableMigrationResult, cut MVCCStartupCut,
-) error {
 	if err := s.reloadInstalledSnapshot(&expected); err != nil {
 		return err
 	}
-	if err := s.validateMVCCStartupCut(ctx, cut); err != nil {
+	if err := s.validateMVCCStartupCut(ctx, record.Cut); err != nil {
 		return err
 	}
-	installed, err := readMigrationFormat(s.dir)
-	if err != nil || installed != format {
-		return errors.Join(errors.New("reopened MVCC format differs from the verified startup generation"), err)
+	if err := s.verifyPendingStartupReplay(ctx, s.dir, s.db, record); err != nil {
+		return err
 	}
-	if s.protectedMVCC != nil {
-		return s.verifyProtectedMVCCStartup(ctx, s.db, cut)
-	}
+	s.startupReplayVerified = true
 	return nil
 }
 
 func (s *pebbleStore) recoverMVCCStartupReplay(ctx context.Context, cut MVCCStartupCut) error {
-	if err := s.verifyStartupReplayFormat(ctx, cut); err != nil {
-		return err
-	}
-	parent := filepath.Dir(s.dir)
-	paths, err := siblingPathsWithPrefix(parent, filepath.Base(s.dir)+"-"+mvccStartupReplayTag+"-")
+	record, err := s.readStartupReplayRecord()
 	if err != nil {
 		return err
 	}
-	for _, path := range paths {
-		if err := atomicdir.RemoveAll(path); err != nil {
-			return errors.WithStack(err)
+	if record != nil && !record.Committed {
+		if record.Cut != cut {
+			return errors.New("pending MVCC startup replay differs from the authenticated Raft cut")
+		}
+		if err := errors.Join(syncPebbleDirectory(record.stagePath(s.dir)), syncPebbleDirectory(filepath.Dir(s.dir))); err != nil {
+			return err
 		}
 	}
-	if len(paths) == 0 {
-		return nil
+	if err := s.reopenRecoveredV2(ctx, cut); err != nil {
+		return err
 	}
-	return syncPebbleDirectory(parent)
+	if err := s.verifyStartupReplayFormat(ctx, cut, record); err != nil {
+		return err
+	}
+	s.startupReplayVerified = record != nil
+	return nil
 }
 
-func (s *pebbleStore) verifyStartupReplayFormat(ctx context.Context, cut MVCCStartupCut) error {
-	result, err := readMigrationFormat(s.dir)
-	if err != nil || result.ReplayActivation == 0 {
+func (s *pebbleStore) verifyStartupReplayFormat(ctx context.Context, cut MVCCStartupCut, record *mvccStartupReplayRecord) error {
+	format, err := readMigrationFormat(s.dir)
+	if err != nil {
 		return err
 	}
-	if result.ReplayActivation != cut.Activation.Index || cut.Commit < result.Cut.AppliedIndex {
+	if record != nil {
+		return s.verifyRecordedStartupReplayFormat(ctx, cut, format, *record)
+	}
+	return s.verifyUnrecordedStartupReplayFormat(cut, format)
+}
+
+func (s *pebbleStore) verifyRecordedStartupReplayFormat(ctx context.Context, cut MVCCStartupCut,
+	format MemComparableMigrationResult, record mvccStartupReplayRecord,
+) error {
+	if record.Cut.Activation != cut.Activation || cut.Commit < record.Cut.Commit ||
+		!matchesRecordedMVCCStartupFormat(format, record, cut.Commit) {
+		return errors.New("canonical MVCC startup generation differs from the replay record")
+	}
+	if !record.Committed {
+		return s.verifyPendingStartupReplay(ctx, s.dir, s.db, record)
+	}
+	if s.protectedMVCC == nil && record.Format.ProtectedEvidence != "" {
+		return errors.New("protected MVCC startup replay requires its configured signer scope")
+	}
+	return nil
+}
+
+func (s *pebbleStore) verifyUnrecordedStartupReplayFormat(cut MVCCStartupCut, format MemComparableMigrationResult) error {
+	if format.ReplayActivation == 0 {
+		return nil // A later snapshot may install its own format marker.
+	}
+	if format.ProtectedEvidence != "" && s.protectedMVCC == nil {
+		return errors.New("protected MVCC startup replay requires its configured signer scope")
+	}
+	if format.ReplayActivation != cut.Activation.Index || cut.Commit < format.Cut.AppliedIndex {
 		return errors.New("reopened MVCC startup generation differs from the verified activation or commit")
 	}
-	if s.protectedMVCC != nil || cut.Commit != result.Cut.AppliedIndex {
-		return nil
-	}
-	observed := result
-	if err := digestStartupCandidate(ctx, s.db, &observed); err != nil {
+	stages, err := siblingPathsWithPrefix(filepath.Dir(s.dir), startupReplayStagePrefix(s.dir))
+	if err != nil {
 		return err
 	}
-	if observed != result {
-		return errors.New("reopened MVCC data differs from the verified startup generation")
+	if format.ReplayGeneration != "" || len(stages) != 0 {
+		return errors.New("MVCC startup publication record is missing")
 	}
+	// Older successful split replays have only the format marker.
+	// A stage beside an old marker is ambiguous and is preserved.
 	return nil
 }
 

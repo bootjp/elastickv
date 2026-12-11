@@ -186,3 +186,29 @@ func (f *kvFSM) CanReuseAuthenticatedInlineBase(entry raftengine.AppliedEntryIde
 	}
 	return true, nil
 }
+
+// CheckRaftMVCCStartupReplay validates the independent publication record
+// against the authenticated WAL before snapshot selection can modify the FSM.
+func (f *kvFSM) CheckRaftMVCCStartupReplay(ctx context.Context, group uint64, lineage [16]byte,
+	activation raftengine.AppliedEntryIdentity, commit uint64, wal [32]byte,
+) error {
+	backend, ok := f.store.(interface {
+		CheckMVCCStartupReplay(context.Context, store.MVCCStartupCut) error
+	})
+	if !ok {
+		return nil
+	}
+	return errors.WithStack(backend.CheckMVCCStartupReplay(ctx, store.MVCCStartupCut{
+		Activation: store.MVCCActivation{Group: group, Lineage: lineage, Index: activation.Index,
+			Term: activation.Term, EntryDigest: activation.Digest},
+		Commit: commit, WALDigest: wal,
+	}))
+}
+
+func (f *kvFSM) CommitRaftMVCCStartupReplay() error {
+	backend, ok := f.store.(interface{ CommitMVCCStartupReplay() error })
+	if !ok {
+		return nil
+	}
+	return errors.WithStack(backend.CommitMVCCStartupReplay())
+}
