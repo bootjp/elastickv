@@ -59,7 +59,7 @@ func (s *pebbleStore) ReclaimInternalRecord(ctx context.Context, expected Intern
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if err := s.checkLocalHistoryReclamation(); err != nil {
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return InternalRecordReclaimUnchanged, err
 	}
 

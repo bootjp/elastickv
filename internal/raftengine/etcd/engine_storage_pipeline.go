@@ -774,7 +774,7 @@ func (e *Engine) publishPipelineReceipts(receipts []normalApplyReceipt) error {
 }
 
 func (e *Engine) stepPipelineOwner(message *raftpb.Message) error {
-	verified, err := e.verifyMVCCPeerMessage(context.Background(), *message, false)
+	verified, err := e.unwrapMVCCPeerMessage(context.Background(), *message)
 	if errors.Is(err, errMVCCPeerParticipation) {
 		return nil
 	}

@@ -355,6 +355,9 @@ func (s *pebbleStore) stageLegacyRedisFenceReceipt(ctx context.Context, planID [
 }
 
 func (s *pebbleStore) stageLegacyRedisFenceCandidates(ctx context.Context, scope *raftEntryScope, b LegacyRedisFenceBatch) (uint64, error) {
+	if err := s.checkMVCCHistoryUnheld(); err != nil {
+		return 0, err
+	}
 	progress, err := s.RedisFenceGCProgress(ctx)
 	if err != nil {
 		return 0, err

@@ -73,15 +73,22 @@ func (s *pebbleStore) readMVCCHistoryHold() (mvccHistoryState, bool, error) {
 	return state, err == nil, err
 }
 
-// Call under maintenanceMu and dbMu. A committed hold and a local deletion
-// must serialize, including when the deletion is retried after a snapshot.
-func (s *pebbleStore) checkLocalHistoryReclamation() error {
+// Call with dbMu and either maintenanceMu or applyMu held. Hold changes
+// acquire both, so neither a retirement nor a physical deletion can race it.
+func (s *pebbleStore) checkMVCCHistoryUnheldLocked() error {
 	if _, held, err := s.readMVCCHistoryHold(); err != nil {
 		return err
 	} else if held {
 		return errors.WithStack(ErrMVCCHistoryHeld)
 	}
 	return nil
+}
+
+// The Raft entry scope already holds applyMu.
+func (s *pebbleStore) checkMVCCHistoryUnheld() error {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return s.checkMVCCHistoryUnheldLocked()
 }
 
 // Verify the received generation's own retention state. The active FSM's

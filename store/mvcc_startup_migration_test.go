@@ -20,8 +20,8 @@ func TestActiveV2StartupVerifiesReopenedStore(t *testing.T) {
 			ctx := t.Context()
 			s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 			before := s.db
-			a := MVCCActivation{Group: 7, Index: 8, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
-			cut := MVCCStartupCut{Activation: a, Commit: 9, WALDigest: [32]byte{3}}
+			cut := startupMigrationCutFixture()
+			a := cut.Activation
 			require.NoError(t, s.ApplyRaftEntry(ctx, a.Index, func(ctx context.Context) error {
 				return s.StageMVCCActivation(ctx, a)
 			}))
@@ -89,8 +89,8 @@ func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 	require.NoError(t, s.PutAt(ctx, []byte("a"), []byte("older"), 1, 0))
 	require.NoError(t, s.PutAt(ctx, []byte("a\x00"), []byte("extension"), 100, 0))
 	require.NoError(t, s.PutAt(ctx, []byte("a"), []byte("latest"), 110, 0))
-	a := MVCCActivation{Group: 7, Index: 8, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
-	cut := MVCCStartupCut{Activation: a, Commit: 9, WALDigest: [32]byte{3}}
+	cut := startupMigrationCutFixture()
+	a := cut.Activation
 	require.ErrorContains(t, s.CompleteMVCCStartupMigration(ctx, cut), "FSM activation differs")
 	require.NoError(t, s.ApplyRaftEntry(ctx, a.Index, func(ctx context.Context) error {
 		return s.StageMVCCActivation(ctx, a)
@@ -196,4 +196,9 @@ func TestWaitingMVCCFSMRejectsExtraData(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, fsm.Close()) })
 	require.NoError(t, fsm.db.Set(fsm.keys.point([]byte("data"), 1), []byte("value"), pebble.Sync))
 	require.ErrorContains(t, fsm.VerifyMVCCWaitingFSM(binding), "requires an empty v2 FSM")
+}
+
+func startupMigrationCutFixture() MVCCStartupCut {
+	a := MVCCActivation{Group: 7, Index: 8, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
+	return MVCCStartupCut{Activation: a, Commit: 9, WALDigest: [32]byte{3}}
 }

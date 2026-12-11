@@ -125,6 +125,9 @@ func (s *pebbleStore) StageRedisFenceGC(ctx context.Context, cmd RedisFenceGCBat
 		return RedisFenceGCProgress{}, err
 	}
 
+	if err := s.checkMVCCHistoryUnheld(); err != nil {
+		return progress, err
+	}
 	if err := s.stageRedisFenceGCEffect(ctx, scope, cmd, &progress); err != nil {
 		return RedisFenceGCProgress{}, scope.fail(err)
 	}
@@ -386,7 +389,7 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if err := s.checkLocalHistoryReclamation(); err != nil {
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return err
 	}
 

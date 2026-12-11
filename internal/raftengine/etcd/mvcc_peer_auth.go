@@ -162,26 +162,39 @@ func (e *Engine) captureMVCCParticipation(msg raftpb.Message) (mvccPeerParticipa
 	return mvccPeerParticipation{From: view.members[msg.GetFrom()].Participation, To: view.members[msg.GetTo()].Participation}, nil
 }
 
-func (e *Engine) verifyMVCCPeerMessage(ctx context.Context, msg raftpb.Message, verifyPayload bool) (raftpb.Message, error) {
-	a := e.peerMVCCAuth
-	if a == nil {
+func (e *Engine) unwrapMVCCPeerMessage(ctx context.Context, msg raftpb.Message) (raftpb.Message, error) {
+	if e.peerMVCCAuth == nil {
 		return msg, nil
 	}
-	frame, err := a.verify(msg)
+	frame, err := e.verifyMVCCPeerContext(ctx, msg)
 	if err != nil {
 		return msg, err
 	}
-	if err := e.verifyPeerParticipation(ctx, msg, frame.Participation); err != nil {
-		return msg, err
-	}
-	if verifyPayload {
-		observed, err := e.mvccPeerSnapshotDigest(ctx, msg)
-		if err != nil || observed != frame.Payload {
-			return msg, errors.Join(errMVCCPeerParticipation, err)
-		}
-	}
 	msg.Context = frame.RaftContext
 	return msg, nil
+}
+
+func (e *Engine) verifyMVCCPeerPayload(ctx context.Context, msg raftpb.Message) error {
+	if e.peerMVCCAuth == nil {
+		return nil
+	}
+	frame, err := e.verifyMVCCPeerContext(ctx, msg)
+	if err != nil {
+		return err
+	}
+	observed, err := e.mvccPeerSnapshotDigest(ctx, msg)
+	if err != nil || observed != frame.Payload {
+		return errors.Join(errMVCCPeerParticipation, err)
+	}
+	return nil
+}
+
+func (e *Engine) verifyMVCCPeerContext(ctx context.Context, msg raftpb.Message) (mvccPeerWireContext, error) {
+	frame, err := e.peerMVCCAuth.verify(msg)
+	if err != nil {
+		return frame, err
+	}
+	return frame, e.verifyPeerParticipation(ctx, msg, frame.Participation)
 }
 
 func (e *Engine) verifyPeerParticipation(ctx context.Context, msg raftpb.Message, participation mvccPeerParticipation) error {

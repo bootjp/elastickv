@@ -130,6 +130,12 @@ func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, k
 }
 
 func (s *pebbleStore) nextHistoryKey(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte) []byte {
+	return s.nextHistoryKeyWithPrefixLimit(ctx, scan, lookup, lower, math.MaxInt)
+}
+
+// prefixLimit bounds the v1 proper-prefix lookups for callers that skip
+// longer logical keys. The physical scan candidate may still be longer.
+func (s *pebbleStore) nextHistoryKeyWithPrefixLimit(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte, prefixLimit int) []byte {
 	seek := s.keys.prefixStart(lower)
 	if s.keys == pebbleMemComparableKeys {
 		seek = s.keys.versionStart(lower)
@@ -146,7 +152,7 @@ func (s *pebbleStore) nextHistoryKey(ctx context.Context, scan, lookup *pebble.I
 			continue
 		}
 		if s.keys == pebbleLegacyKeys {
-			return s.firstLegacyHistoryPrefix(ctx, lookup, key, lower)
+			return s.firstLegacyHistoryPrefix(ctx, lookup, key, lower, prefixLimit)
 		}
 		return bytes.Clone(key)
 	}
@@ -155,8 +161,8 @@ func (s *pebbleStore) nextHistoryKey(ctx context.Context, scan, lookup *pebble.I
 
 // Any earlier in-range logical key must be a proper prefix of the candidate.
 // Otherwise all its physical versions would sort before the candidate row.
-func (s *pebbleStore) firstLegacyHistoryPrefix(ctx context.Context, lookup *pebble.Iterator, key, lower []byte) []byte {
-	for n := range len(key) {
+func (s *pebbleStore) firstLegacyHistoryPrefix(ctx context.Context, lookup *pebble.Iterator, key, lower []byte, prefixLimit int) []byte {
+	for n := range min(len(key), prefixLimit) {
 		if ctx.Err() != nil {
 			return nil
 		}

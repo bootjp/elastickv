@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"math"
@@ -176,4 +177,42 @@ func TestPebbleChunkBlobLocalDeleteSurvivesReopen(t *testing.T) {
 	_, found, err := local.ChunkBlobWrittenAt(ctx, sha)
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+func TestChunkBlobReclamationRespectsMVCCHistoryHold(t *testing.T) {
+	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(format.comparer().Name, func(t *testing.T) {
+			ctx := t.Context()
+			st := openTestMemComparableStore(t, format)
+			sha := sha256.Sum256([]byte("held blob"))
+			blobKey := s3keys.ChunkBlobKey(sha)
+			writeLocalBlob(t, st, sha, 1)
+			writeLocalBlob(t, st, sha, 2)
+			hold := prepareTestHistoryHold(t, st)
+			hold.Floor = 2
+			_, err := st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+			require.NoError(t, err)
+			opts := CleanupVersionsOptions{JobID: hold.Source.JobID, MaxVersions: 2, MaxBytes: 1024,
+				AcceptVersion: func(key, _ []byte) bool { return bytes.Equal(key, blobKey) }}
+			plan, err := st.PlanMVCCCleanup(ctx, opts, hold, nil)
+			require.NoError(t, err)
+			require.True(t, plan.Done)
+			require.Empty(t, plan.Versions, "the replicated plan must not depend on peer-local blobs")
+
+			deleted, err := st.DeleteChunkBlobIfUnchanged(ctx, sha, 2)
+			require.ErrorIs(t, err, ErrMVCCHistoryHeld)
+			require.False(t, deleted)
+			present, err := st.CommittedVersionAt(ctx, blobKey, 1)
+			require.NoError(t, err)
+			require.True(t, present)
+			opts.AppliedIndex = 14
+			_, err = st.ApplyMVCCCleanupPlan(ctx, opts, plan)
+			require.NoError(t, err)
+			_, err = st.ApplyMVCCHistoryHold(ctx, 15, hold, MVCCHistoryRelease)
+			require.NoError(t, err)
+			deleted, err = st.DeleteChunkBlobIfUnchanged(ctx, sha, 2)
+			require.NoError(t, err)
+			require.True(t, deleted)
+		})
+	}
 }

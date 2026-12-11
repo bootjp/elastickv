@@ -17,22 +17,15 @@ import (
 
 func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	ctx := t.Context()
-	pub, signer, err := ed25519.GenerateKey(nil)
-	require.NoError(t, err)
-	der, err := x509.MarshalPKIXPublicKey(pub)
-	require.NoError(t, err)
-	scope := ProtectedMVCCMigrationScope{Identity: raftbootstrap.Identity{Group: 2, Cluster: [16]byte{3}},
-		Replica: 4, SignerPin: sha256.Sum256(der), BaselineManifest: [32]byte{5},
-		BaselineData: [32]byte{6}, BaselineCommit: 7}
+	scope, signer, cut := protectedMVCCMigrationFixture(t)
 	dir := filepath.Join(t.TempDir(), "fsm.db")
 	st, err := NewPebbleStore(dir, WithProtectedMVCCMigration(scope, signer))
 	require.NoError(t, err)
 	require.NoError(t, st.PutAt(ctx, []byte("signed"), []byte("value"), 1, 0))
-	a := MVCCActivation{Group: 2, Index: 10, Term: 2, ConfigurationIndex: 8, Lineage: [16]byte{3}, EntryDigest: [32]byte{7}}
+	a := cut.Activation
 	require.NoError(t, testutil.RequireType[RaftEntryApplier](t, st).ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
 		return testutil.RequireType[MVCCActivationStore](t, st).StageMVCCActivation(tx, a)
 	}))
-	cut := MVCCStartupCut{Activation: a, Commit: 10, WALDigest: [32]byte{8}}
 	require.NoError(t, testutil.RequireType[MVCCStartupMigrator](t, st).CompleteMVCCStartupMigration(ctx, cut))
 	require.NoError(t, st.Close())
 
@@ -67,4 +60,18 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	node = reopen()
 	defer func() { require.NoError(t, node.Close()) }()
 	require.Error(t, testutil.RequireType[MVCCStartupMigrator](t, node).CompleteMVCCStartupMigration(ctx, cut))
+}
+
+func protectedMVCCMigrationFixture(t *testing.T) (ProtectedMVCCMigrationScope, ed25519.PrivateKey, MVCCStartupCut) {
+	t.Helper()
+	pub, signer, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	require.NoError(t, err)
+	scope := ProtectedMVCCMigrationScope{Identity: raftbootstrap.Identity{Group: 2, Cluster: [16]byte{3}},
+		Replica: 4, SignerPin: sha256.Sum256(der), BaselineManifest: [32]byte{5},
+		BaselineData: [32]byte{6}, BaselineCommit: 7}
+	a := MVCCActivation{Group: 2, Index: 10, Term: 2, ConfigurationIndex: 8, Lineage: [16]byte{3}, EntryDigest: [32]byte{7}}
+	cut := MVCCStartupCut{Activation: a, Commit: 10, WALDigest: [32]byte{8}}
+	return scope, signer, cut
 }

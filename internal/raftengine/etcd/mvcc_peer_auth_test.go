@@ -38,15 +38,16 @@ func TestMVCCPeerAuthenticationRejectsPriorLearnerParticipation(t *testing.T) {
 		Index: proto.Uint64(31), Context: []byte("raft context")}
 	old, err := followerAuth.sign(ack, mvccPeerParticipation{From: [32]byte{7}}, [32]byte{})
 	require.NoError(t, err)
-	_, err = leader.verifyMVCCPeerMessage(t.Context(), old, true)
+	err = leader.verifyMVCCPeerPayload(t.Context(), old)
 	require.ErrorIs(t, err, errMVCCPeerParticipation)
 	fresh, err := followerAuth.sign(ack, mvccPeerParticipation{From: [32]byte{8}}, [32]byte{})
 	require.NoError(t, err)
-	unwrapped, err := leader.verifyMVCCPeerMessage(t.Context(), fresh, true)
+	require.NoError(t, leader.verifyMVCCPeerPayload(t.Context(), fresh))
+	unwrapped, err := leader.unwrapMVCCPeerMessage(t.Context(), fresh)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(&ack, &unwrapped))
 	fresh.Index = proto.Uint64(35)
-	_, err = leader.verifyMVCCPeerMessage(t.Context(), fresh, true)
+	err = leader.verifyMVCCPeerPayload(t.Context(), fresh)
 	require.ErrorIs(t, err, errMVCCPeerParticipation)
 }
 
@@ -91,7 +92,7 @@ func TestMVCCSignedRaftTrafficRechecksParticipationAfterGRPCEnqueue(t *testing.T
 	require.Error(t, send([32]byte{8}))
 	require.Empty(t, leader.stepCh)
 	require.NoError(t, send(participation.Participation))
-	msg, err := leader.verifyMVCCPeerMessage(t.Context(), <-leader.stepCh, false)
+	msg, err := leader.unwrapMVCCPeerMessage(t.Context(), <-leader.stepCh)
 	require.NoError(t, err)
 	require.Equal(t, []byte("raft context"), msg.Context)
 }

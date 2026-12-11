@@ -5,11 +5,15 @@ import (
 	"context"
 	"math"
 
+	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
 
-var ErrStaleMVCCCleanupPlan = errors.New("MVCC deletion plan is outside its confirmed history hold")
+var (
+	ErrStaleMVCCCleanupPlan     = errors.New("MVCC deletion plan is outside its confirmed history hold")
+	errMissingMVCCCleanupAnchor = errors.New("confirmed MVCC cleanup anchor is missing")
+)
 
 type MVCCCleanupVersion struct {
 	Key                  []byte
@@ -107,7 +111,10 @@ func eligibleMVCCHistoryCleanupRow(opts CleanupVersionsOptions, floor uint64, ro
 
 func (s *pebbleStore) readMVCCHistoryCleanupAnchor(it *pebble.Iterator, key []byte, floor uint64) (MVCCVersion, error) {
 	if !s.seekLogicalVersion(it, key, floor) {
-		return MVCCVersion{}, errors.Join(errors.New("confirmed MVCC cleanup anchor is missing"), it.Error())
+		if err := it.Error(); err != nil {
+			return MVCCVersion{}, errors.WithStack(err)
+		}
+		return MVCCVersion{}, errors.WithStack(errMissingMVCCCleanupAnchor)
 	}
 	ts, _ := s.keys.exactVersion(it.Key(), key)
 	return s.decodeExportedPebbleVersion(it, key, ts, 0)
@@ -169,8 +176,8 @@ func checkMVCCHistoryCleanup(opts CleanupVersionsOptions, plan MVCCCleanupPlan) 
 	if !validMVCCCleanupPlanBounds(opts, plan) {
 		return result, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
-	before, err := decodeExportCursor(plan.Before)
-	if err != nil || !validMVCCPlanStartCursor(before) {
+	before, err := decodeMVCCHistoryCursor(plan.Before)
+	if err != nil {
 		return result, errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	maxBytes := opts.MaxBytes
@@ -206,7 +213,7 @@ func checkMVCCCleanupVersion(opts CleanupVersionsOptions, hold MVCCHistoryHold, 
 	before exportCursorPosition, bytesRemaining uint64,
 ) error {
 	if !validMVCCCleanupVersion(hold, row, before, bytesRemaining) ||
-		(opts.AcceptVersion != nil && !mvccCleanupCandidate(opts, row.Key, row.CommitTS)) {
+		!mvccCleanupCandidate(opts, row.Key, row.CommitTS) {
 		return errors.WithStack(ErrStaleMVCCCleanupPlan)
 	}
 	if opts.OnlineGuard != nil {
@@ -220,7 +227,8 @@ func checkMVCCCleanupVersion(opts CleanupVersionsOptions, hold MVCCHistoryHold, 
 }
 
 func mvccCleanupCandidate(opts CleanupVersionsOptions, key []byte, ts uint64) bool {
-	return !shouldSkipMigrationExportKey(key) && (opts.MaxCommitTS == 0 || ts <= opts.MaxCommitTS)
+	return !bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) &&
+		!shouldSkipMigrationExportKey(key) && (opts.MaxCommitTS == 0 || ts <= opts.MaxCommitTS)
 }
 
 func validMVCCCleanupVersion(hold MVCCHistoryHold, row MVCCCleanupVersion, before exportCursorPosition, bytesRemaining uint64) bool {
@@ -257,6 +265,12 @@ func (s *pebbleStore) commitMVCCCleanupPlan(ctx context.Context, opts CleanupVer
 
 func (s *pebbleStore) stageMVCCCleanupVersion(it *pebble.Iterator, batch *pebble.Batch, opts CleanupVersionsOptions, floor uint64, row MVCCCleanupVersion) error {
 	anchor, err := s.readMVCCHistoryCleanupAnchor(it, row.Key, floor)
+	if errors.Is(err, errMissingMVCCCleanupAnchor) && reclaimableInternalRecordKey(row.Key) {
+		// Atomic local reclamation can remove the entire retired record before
+		// preparation. An empty history through the floor also proves that the
+		// target is absent. If any version remains, verify the anchor as usual.
+		return nil
+	}
 	if err != nil {
 		return err
 	}

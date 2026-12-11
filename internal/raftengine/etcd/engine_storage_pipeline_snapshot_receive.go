@@ -44,7 +44,7 @@ func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (r
 		defer p.snapshotResources.forget(input.lease)
 		defer func() { retErr = errors.Join(retErr, input.lease.close()) }()
 	}
-	verified, err := e.verifyMVCCPeerMessage(context.Background(), input.message, false)
+	verified, err := e.unwrapMVCCPeerMessage(context.Background(), input.message)
 	if errors.Is(err, errMVCCPeerParticipation) {
 		return nil
 	}

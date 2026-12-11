@@ -582,7 +582,7 @@ type Engine struct {
 	nextSnapshotAttempt  uint64
 	learnerRequestTerm   uint64
 	learnerRequests      []raftengine.LearnerSnapshotRequest
-	learnerSnapshotSends map[uint64]learnerSnapshotSend
+	learnerSnapshotSends map[uint64]learnerSnapshotSend // Retry timing is scoped to the leader term and learner participation.
 	snapshotRetryAt      time.Time
 	snapshotTerm         uint64
 	snapshotSendContext  context.Context
@@ -2923,7 +2923,7 @@ func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine
 }
 
 func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
-	verified, err := e.verifyMVCCPeerMessage(context.Background(), *msg, false)
+	verified, err := e.unwrapMVCCPeerMessage(context.Background(), *msg)
 	if err != nil {
 		return err
 	}
@@ -5399,7 +5399,7 @@ func (e *Engine) handleTransportMessage(ctx context.Context, msg raftpb.Message)
 }
 
 func (e *Engine) admitTransportMessage(ctx context.Context, msg raftpb.Message) error {
-	if _, err := e.verifyMVCCPeerMessage(ctx, msg, true); err != nil {
+	if err := e.verifyMVCCPeerPayload(ctx, msg); err != nil {
 		return err
 	}
 	if receipt := peersession.CapturedReceipt(ctx); receipt != nil {

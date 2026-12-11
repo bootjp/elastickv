@@ -48,6 +48,8 @@ func (f *kvFSM) applyLegacyRedisFenceGC(ctx context.Context, st redisFenceGCStor
 	switch {
 	case err == nil:
 		return receipt
+	case errors.Is(err, store.ErrMVCCHistoryHeld):
+		return errors.WithStack(errors.Mark(err, ErrRedisFenceGCUnsafe))
 	case errors.Is(err, ErrRedisFenceGCUnsafe), errors.Is(err, store.ErrInvalidRedisFenceGCBatch):
 		return errors.WithStack(err)
 	default:

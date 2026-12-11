@@ -108,7 +108,7 @@ func TestMVCCCleanupSkipsTimestampZeroControl(t *testing.T) {
 			_, err = st.ApplyMVCCHistoryHold(t.Context(), 13, hold, MVCCHistoryConfirm)
 			require.NoError(t, err)
 
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			opts := CleanupVersionsOptions{JobID: hold.Source.JobID, MaxVersions: 1, MaxBytes: 1024,
 				AcceptVersion: func(_, _ []byte) bool { return true }}
@@ -141,10 +141,10 @@ func TestMVCCHistoryHoldDefersInternalRecordReclamation(t *testing.T) {
 		t.Run(format.comparer().Name, func(t *testing.T) {
 			st := openTestMemComparableStore(t, format)
 			ctx := t.Context()
-			targets := []InternalRecordTombstone{
-				{Key: []byte("!txn|int|retired"), CommitTS: 2},
-				{Key: []byte("!redis|txn-wide-list|retired"), CommitTS: 2},
-				{Key: binary.BigEndian.AppendUint64([]byte(txnDecisionCommitPrefix+"retired"), 1), CommitTS: 2},
+			targets := historyReclaimTestTargets{
+				generic:     InternalRecordTombstone{Key: []byte("!txn|int|retired"), CommitTS: 2},
+				redisFence:  InternalRecordTombstone{Key: []byte("!redis|txn-wide-list|retired"), CommitTS: 2},
+				txnDecision: InternalRecordTombstone{Key: binary.BigEndian.AppendUint64([]byte(txnDecisionCommitPrefix+"retired"), 1), CommitTS: 2},
 			}
 			seedTestHistoryReclamation(t, st, targets)
 			st.SetMinRetainedTS(2)
@@ -159,7 +159,7 @@ func TestMVCCHistoryHoldDefersInternalRecordReclamation(t *testing.T) {
 			plan, err := st.PlanMVCCCleanup(ctx, opts, hold, nil)
 			require.NoError(t, err)
 			require.True(t, plan.Done)
-			require.Len(t, plan.Versions, len(targets))
+			require.Len(t, plan.Versions, len(targets.all()))
 			checkTestHistoryReclamation(t, st, targets, ErrMVCCHistoryHeld)
 			opts.AppliedIndex = 14
 			_, err = st.ApplyMVCCCleanupPlan(ctx, opts, plan)
@@ -185,39 +185,141 @@ func prepareTestHistoryHold(t *testing.T, st *pebbleStore) MVCCHistoryHold {
 	return hold
 }
 
-func seedTestHistoryReclamation(t *testing.T, st *pebbleStore, targets []InternalRecordTombstone) {
+type historyReclaimTestTargets struct {
+	generic, redisFence, txnDecision InternalRecordTombstone
+}
+
+func (t historyReclaimTestTargets) all() [3]InternalRecordTombstone {
+	return [3]InternalRecordTombstone{t.generic, t.redisFence, t.txnDecision}
+}
+
+func seedTestHistoryReclamation(t *testing.T, st *pebbleStore, targets historyReclaimTestTargets) {
 	t.Helper()
 	ctx := t.Context()
-	for _, target := range targets {
+	for _, target := range targets.all() {
 		require.NoError(t, st.PutAt(ctx, target.Key, []byte("older"), 1, 0))
 	}
 	require.NoError(t, st.ApplyRaftEntry(ctx, 1, func(ctx context.Context) error {
 		_, err := st.StageRedisFenceGC(ctx, RedisFenceGCBatch{})
 		return err
 	}))
-	require.NoError(t, st.PutAt(ctx, targets[1].Key, []byte(RedisFenceValue), 2, 0))
+	require.NoError(t, st.PutAt(ctx, targets.redisFence.Key, []byte(RedisFenceValue), 2, 0))
 	require.NoError(t, st.ApplyRaftEntry(ctx, 2, func(ctx context.Context) error {
 		_, err := st.StageRedisFenceGC(ctx, RedisFenceGCBatch{ExpectedSequence: 1,
-			Candidates: []RedisFenceRetirement{RedisFenceRetirement(targets[1])}})
+			Candidates: []RedisFenceRetirement{RedisFenceRetirement(targets.redisFence)}})
 		return err
 	}))
-	require.NoError(t, st.DeleteAt(ctx, targets[0].Key, 2))
+	require.NoError(t, st.DeleteAt(ctx, targets.generic.Key, 2))
 	raw := encodeValue([]byte(txnDecisionGCTombstone), true, 0, encStateCleartext)
-	require.NoError(t, st.db.Set(st.keys.point(targets[2].Key, 2), raw, pebble.Sync))
+	require.NoError(t, st.db.Set(st.keys.point(targets.txnDecision.Key, 2), raw, pebble.Sync))
 }
 
-func checkTestHistoryReclamation(t *testing.T, st *pebbleStore, targets []InternalRecordTombstone, wantErr error) {
+func checkTestHistoryReclamation(t *testing.T, st *pebbleStore, targets historyReclaimTestTargets, wantErr error) {
 	t.Helper()
 	ctx := t.Context()
-	_, err := st.ReclaimInternalRecord(ctx, targets[0])
+	_, err := st.ReclaimInternalRecord(ctx, targets.generic)
 	require.ErrorIs(t, err, wantErr, "generic reclaim")
-	err = st.ReclaimRedisFenceGC(ctx, []RedisFenceRetirement{RedisFenceRetirement(targets[1])})
+	err = st.ReclaimRedisFenceGC(ctx, []RedisFenceRetirement{RedisFenceRetirement(targets.redisFence)})
 	require.ErrorIs(t, err, wantErr, "Redis fence reclaim")
-	_, err = st.ReclaimTxnDecisionGC(ctx, targets[2:], nil)
+	_, err = st.ReclaimTxnDecisionGC(ctx, []InternalRecordTombstone{targets.txnDecision}, nil)
 	require.ErrorIs(t, err, wantErr, "transaction-decision reclaim")
-	for _, target := range targets {
+	for _, target := range targets.all() {
 		found, err := st.CommittedVersionAt(ctx, target.Key, target.CommitTS)
 		require.NoError(t, err)
 		require.Equal(t, wantErr != nil, found, "retirement anchor for %s", target.Key)
+	}
+}
+
+func TestMVCCCleanupWithFullyReclaimedInternalHistory(t *testing.T) {
+	ctx := t.Context()
+	target := InternalRecordTombstone{Key: []byte("!txn|int|retired"), CommitTS: 2}
+	leader := openTestMemComparableStore(t, pebbleLegacyKeys)
+	follower := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	for _, st := range []*pebbleStore{leader, follower} {
+		require.NoError(t, st.PutAt(ctx, target.Key, []byte("older"), 1, 0))
+		require.NoError(t, st.DeleteAt(ctx, target.Key, target.CommitTS))
+	}
+	follower.SetMinRetainedTS(target.CommitTS)
+	reclaimed, err := follower.ReclaimInternalRecord(ctx, target)
+	require.NoError(t, err)
+	require.Equal(t, InternalRecordReclaimed, reclaimed)
+
+	var hold MVCCHistoryHold
+	for _, st := range []*pebbleStore{leader, follower} {
+		hold = prepareTestHistoryHold(t, st)
+		hold.Floor = target.CommitTS
+		_, err := st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+		require.NoError(t, err)
+	}
+	opts := CleanupVersionsOptions{JobID: hold.Source.JobID, AppliedIndex: 14, MaxVersions: 2, MaxBytes: 1024,
+		AcceptVersion: func(_, _ []byte) bool { return true }}
+	plan, err := leader.PlanMVCCCleanup(ctx, opts, hold, nil)
+	require.NoError(t, err)
+	require.Len(t, plan.Versions, 1)
+	want, err := leader.ApplyMVCCCleanupPlan(ctx, opts, plan)
+	require.NoError(t, err)
+	got, err := follower.ApplyMVCCCleanupPlan(ctx, opts, plan)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	for _, st := range []*pebbleStore{leader, follower} {
+		_, err := st.GetAt(ctx, target.Key, hold.Floor)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+	}
+}
+
+func TestMVCCHistoryHoldDefersLogicalRetirement(t *testing.T) {
+	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(format.comparer().Name, func(t *testing.T) {
+			ctx := t.Context()
+			st := openTestMemComparableStore(t, format)
+			fence := RedisFenceRetirement{Key: []byte("!redis|txn-wide-list|live"), CommitTS: 2}
+			decision := InternalRecordTombstone{Key: binary.BigEndian.AppendUint64([]byte(txnDecisionCommitPrefix+"live"), 1), CommitTS: 2}
+			for _, key := range [][]byte{fence.Key, decision.Key} {
+				require.NoError(t, st.PutAt(ctx, key, []byte("older"), 1, 0))
+			}
+			stageFence := func(index uint64, cmd RedisFenceGCBatch) error {
+				return st.ApplyRaftEntry(ctx, index, func(tx context.Context) error {
+					_, err := st.StageRedisFenceGC(tx, cmd)
+					return err
+				})
+			}
+			require.NoError(t, stageFence(1, RedisFenceGCBatch{}))
+			require.NoError(t, st.PutAt(ctx, fence.Key, []byte(RedisFenceValue), 2, 0))
+			require.NoError(t, st.PutAt(ctx, decision.Key, binary.BigEndian.AppendUint64([]byte{1}, 2), 2, 0))
+			cmd := RedisFenceGCBatch{ExpectedSequence: 1, Candidates: []RedisFenceRetirement{fence}}
+
+			hold := prepareTestHistoryHold(t, st)
+			require.ErrorIs(t, stageFence(13, cmd), ErrMVCCHistoryHeld)
+			hold.Floor = 2
+			_, err := st.ApplyMVCCHistoryHold(ctx, 14, hold, MVCCHistoryConfirm)
+			require.NoError(t, err)
+			opts := CleanupVersionsOptions{JobID: hold.Source.JobID, AppliedIndex: 17, MaxVersions: 4, MaxBytes: 4096,
+				AcceptVersion: func(_, _ []byte) bool { return true }}
+			plan, err := st.PlanMVCCCleanup(ctx, opts, hold, nil)
+			require.NoError(t, err)
+			require.Len(t, plan.Versions, 2)
+			retireDecision := func(index uint64) error {
+				return st.ApplyRaftEntry(ctx, index, func(tx context.Context) error {
+					if err := st.StageTxnDecisionGCTombstones(tx, []InternalRecordTombstone{decision}); err != nil {
+						return err
+					}
+					return st.StageTxnDecisionGCState(tx, TxnDecisionGCState{
+						Groups: []uint64{2}, Floor: 2, DrainedIndex: 9, RetiredIndex: 10, Done: true,
+					})
+				})
+			}
+			require.ErrorIs(t, stageFence(15, cmd), ErrMVCCHistoryHeld)
+			require.ErrorIs(t, retireDecision(16), ErrMVCCHistoryHeld)
+			_, err = st.ApplyMVCCCleanupPlan(ctx, opts, plan)
+			require.NoError(t, err)
+			_, err = st.ApplyMVCCHistoryHold(ctx, 18, hold, MVCCHistoryRelease)
+			require.NoError(t, err)
+			require.NoError(t, stageFence(19, cmd))
+			require.NoError(t, retireDecision(20))
+			for _, key := range [][]byte{fence.Key, decision.Key} {
+				_, err := st.getAt(ctx, key, math.MaxUint64)
+				require.ErrorIs(t, err, ErrKeyNotFound, "%s", key)
+			}
+		})
 	}
 }

@@ -214,8 +214,8 @@ func validMVCCPromotionPlan(opts PromoteVersionsOptions, plan MVCCPromotionPlan)
 }
 
 func verifyMVCCPromotionCursor(plan MVCCPromotionPlan, opts PromoteVersionsOptions) error {
-	before, err := decodeExportCursor(plan.Before)
-	if err != nil || !validMVCCPlanStartCursor(before) {
+	before, err := decodeMVCCHistoryCursor(plan.Before)
+	if err != nil {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
 	for _, row := range plan.Versions {

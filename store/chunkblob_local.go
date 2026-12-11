@@ -172,6 +172,9 @@ func (s *pebbleStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]by
 	if err != nil || !found || currentTS != writtenAtTS {
 		return false, err
 	}
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
+		return false, err
+	}
 	if err := s.deleteChunkBlobVersions(ctx, key); err != nil {
 		return false, err
 	}
