@@ -415,7 +415,7 @@ func (s *pebbleStore) commitPebbleImportAppliedIndex(appliedIndex uint64, writeO
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex); err != nil {
+	if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), appliedIndex); err != nil {
 		return err
 	}
 	return errors.WithStack(batch.Commit(writeOpts))

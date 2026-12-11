@@ -121,7 +121,7 @@ func (s *pebbleStore) writeReplicatedControlBatch(key, value []byte, appliedInde
 		return false, err
 	}
 	if appliedIndex != 0 {
-		if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex); err != nil {
+		if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), appliedIndex); err != nil {
 			return false, err
 		}
 	}

@@ -289,3 +289,52 @@ func TestMemComparableSnapshotRejectsIncompleteBodyBeforeRaftCommit(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, []byte("new-value"), value)
 }
+
+func TestMemComparableAppliedIndexSurvivesControlWritesAndDuplicateImports(t *testing.T) {
+	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(format.comparer().Name, func(t *testing.T) {
+			source := openTestMemComparableStore(t, format)
+			ctx := t.Context()
+			controlKey := []byte(ReplicatedControlPrefix + "backup-pin")
+			applied, err := source.ApplyReplicatedControlState(ctx, controlKey, []byte("pin"), 10)
+			require.NoError(t, err)
+			require.True(t, applied)
+			requireStoreAppliedIndex(t, source, 10)
+			applied, err = source.ApplyReplicatedControlState(ctx, controlKey, []byte("stale"), 10)
+			require.NoError(t, err)
+			require.False(t, applied)
+
+			opts := ImportVersionsOptions{JobID: 1, BracketID: 2, BatchSeq: 1, AppliedIndex: 11, Cursor: []byte("first"),
+				Versions: []MVCCVersion{{Key: []byte("staged"), CommitTS: 20, Value: []byte("imported")}}}
+			imported, err := source.ImportVersionsRaft(ctx, opts)
+			require.NoError(t, err)
+			require.False(t, imported.Duplicate)
+			opts.AppliedIndex++
+			imported, err = source.ImportVersionsRaft(ctx, opts)
+			require.NoError(t, err)
+			require.True(t, imported.Duplicate)
+			requireStoreAppliedIndex(t, source, 12)
+
+			snapshot, err := source.Snapshot()
+			require.NoError(t, err)
+			var data bytes.Buffer
+			_, err = snapshot.WriteTo(&data)
+			require.NoError(t, err)
+			require.NoError(t, snapshot.Close())
+			target := openTestMemComparableStore(t, format)
+			require.NoError(t, target.RestoreRaftSnapshotGeneration(&data, 12, []byte("generation"), func() error { return nil }))
+			requireStoreAppliedIndex(t, target, 12)
+			pin, err := target.GetAt(ctx, controlKey, 20)
+			require.NoError(t, err)
+			require.Equal(t, []byte("pin"), pin)
+		})
+	}
+}
+
+func requireStoreAppliedIndex(t *testing.T, st *pebbleStore, want uint64) {
+	t.Helper()
+	index, present, err := st.LastAppliedIndex()
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, want, index)
+}
