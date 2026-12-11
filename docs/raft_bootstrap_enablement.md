@@ -179,6 +179,15 @@ a probe is only source evidence: runtime must match it to the complete configure
 manifest and separately verify this receiver's own version-2 WAL identity and
 preparation digest. A snapshot never establishes local preparation by itself.
 
+For protected MVCC learner additions, set `learner_controller_token_file` in
+the protected peer configuration on replicas that authorize additions. Use the
+same setting across groups sharing a listener. Issue this credential to
+membership operators separately from startup, Admin, migration, and S3 peer
+credentials. An mTLS controller sends it as the
+`x-elastickv-learner-controller-token` gRPC metadata on `RaftAdmin.AddLearner`.
+With no configured controller token, protected additions return
+`PermissionDenied`.
+
 ## Start And Verify
 
 Start all members with their original identities and the protected per-group

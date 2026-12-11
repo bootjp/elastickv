@@ -26,22 +26,24 @@ const bootstrapPeerMaxDepth = 4
 const bootstrapMemberIDJSONField = "member_id"
 
 type BootstrapPeerConfig struct {
-	Local                peersession.Node
-	Provisions           []peersession.Provision
-	ServerTLS, ClientTLS *tls.Config
-	StartupToken         string
-	Activation           []byte
+	Local                  peersession.Node
+	Provisions             []peersession.Provision
+	ServerTLS, ClientTLS   *tls.Config
+	StartupToken           string
+	LearnerControllerToken string
+	Activation             []byte
 }
 
 type BootstrapPeerJSON struct {
-	Cluster          string                    `json:"cluster_uuid"`
-	Local            uint64                    `json:"local_member"`
-	Members          []BootstrapPeerMemberJSON `json:"members"`
-	CA               string                    `json:"ca_file"`
-	Cert             string                    `json:"cert_file"`
-	Key              string                    `json:"key_file"`
-	StartupTokenFile string                    `json:"startup_token_file"`
-	ActivationFile   string                    `json:"activation_file"`
+	Cluster                    string                    `json:"cluster_uuid"`
+	Local                      uint64                    `json:"local_member"`
+	Members                    []BootstrapPeerMemberJSON `json:"members"`
+	CA                         string                    `json:"ca_file"`
+	Cert                       string                    `json:"cert_file"`
+	Key                        string                    `json:"key_file"`
+	StartupTokenFile           string                    `json:"startup_token_file"`
+	LearnerControllerTokenFile string                    `json:"learner_controller_token_file,omitempty"`
+	ActivationFile             string                    `json:"activation_file"`
 }
 
 type BootstrapPeerMemberJSON struct {
@@ -124,7 +126,7 @@ func bootstrapReadKey(d *json.Decoder, seen map[string]bool) error {
 
 func bootstrapJSONKey(key string) bool {
 	switch key {
-	case "cluster_uuid", "local_member", "members", "ca_file", "cert_file", "key_file", "startup_token_file", "activation_file", bootstrapMemberIDJSONField, "address", "public_key_sha256", "groups":
+	case "cluster_uuid", "local_member", "members", "ca_file", "cert_file", "key_file", "startup_token_file", "learner_controller_token_file", "activation_file", bootstrapMemberIDJSONField, "address", "public_key_sha256", "groups":
 		return true
 	default:
 		return false
@@ -177,6 +179,9 @@ func (out *BootstrapPeerConfig) loadRuntimeCredentials(raw BootstrapPeerJSON) er
 		}
 		out.StartupToken = token
 	}
+	if err := out.loadLearnerControllerToken(raw.LearnerControllerTokenFile); err != nil {
+		return err
+	}
 	if raw.ActivationFile != "" {
 		data, err := readBootstrapOperatorInput(raw.ActivationFile)
 		if err != nil {
@@ -187,6 +192,21 @@ func (out *BootstrapPeerConfig) loadRuntimeCredentials(raw BootstrapPeerJSON) er
 		}
 		out.Activation = data
 	}
+	return nil
+}
+
+func (out *BootstrapPeerConfig) loadLearnerControllerToken(path string) error {
+	if path == "" {
+		return nil
+	}
+	token, err := internalutil.LoadBearerTokenFile(path, nodeauth.AdminTokenMaxBytes, "learner controller token")
+	if err != nil {
+		return errors.Wrap(err, "load protected learner controller token")
+	}
+	if token == out.StartupToken {
+		return errors.New("learner controller token must differ from the startup token")
+	}
+	out.LearnerControllerToken = token
 	return nil
 }
 

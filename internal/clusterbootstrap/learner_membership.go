@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const LearnerControllerHeader = "x-elastickv-learner-controller-token"
+
 func handleProtectedLearnerController(ctx context.Context, token string, method string, request any, handler grpc.UnaryHandler) (any, bool, error) {
 	if method != pb.RaftAdmin_AddLearner_FullMethodName {
 		return nil, false, nil
@@ -24,7 +26,7 @@ func handleProtectedLearnerController(ctx context.Context, token string, method 
 		return nil, true, errors.WithStack(status.Error(codes.InvalidArgument, "id and address are required"))
 	}
 	if !protectedLearnerControllerAuthenticated(ctx, token) {
-		return nil, true, errors.WithStack(status.Error(codes.PermissionDenied, "protected learner controller requires mTLS and the startup token"))
+		return nil, true, errors.WithStack(status.Error(codes.PermissionDenied, "protected learner controller requires mTLS and its dedicated token"))
 	}
 	owned := raftengine.WithProtectedLearnerControllerRequest(ctx, req.GetId(), req.GetAddress(), req.GetPreviousIndex())
 	reply, err := handler(owned, request)
@@ -36,7 +38,7 @@ func protectedLearnerCandidate(config *BootstrapPeerConfig, nodes map[uint64]pee
 		nodeID := etcd.DeriveNodeID(id)
 		node, pinned := nodes[nodeID]
 		method, _ := grpc.Method(ctx)
-		if method != pb.RaftAdmin_AddLearner_FullMethodName || !protectedLearnerControllerAuthenticated(ctx, config.StartupToken) ||
+		if method != pb.RaftAdmin_AddLearner_FullMethodName || !protectedLearnerControllerAuthenticated(ctx, config.LearnerControllerToken) ||
 			!raftengine.MatchesProtectedLearnerControllerRequest(ctx, id, address, previous) ||
 			!pinned || node.Cluster != config.Local.Cluster || node.Member == config.Local.Member ||
 			node.Member != nodeID || node.Address != address {
@@ -52,5 +54,5 @@ func protectedLearnerControllerAuthenticated(ctx context.Context, token string) 
 		return false
 	}
 	auth, ok := p.AuthInfo.(*peersession.ServerAuthInfo)
-	return ok && len(auth.State.VerifiedChains) != 0 && BootstrapStartupTokenMatches(ctx, token)
+	return ok && len(auth.State.VerifiedChains) != 0 && bootstrapTokenMatches(ctx, LearnerControllerHeader, token)
 }

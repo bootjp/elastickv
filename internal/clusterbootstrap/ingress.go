@@ -45,7 +45,7 @@ func bootstrapResultOutcomeUnknown(cause error) error {
 }
 
 func (g *StartupPublicKVGate) protectedUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (response any, err error) {
-	if reply, handled, err := handleProtectedLearnerController(ctx, g.Domain.StartupToken, info.FullMethod, req, handler); handled {
+	if reply, handled, err := handleProtectedLearnerController(ctx, g.Domain.learnerControllerToken, info.FullMethod, req, handler); handled {
 		return reply, err
 	}
 	if reply, handled, controlErr := HandleBootstrapStartupControl(ctx, g.Domain.StartupToken, g.Domain.Admission, info.FullMethod, req, handler); handled {

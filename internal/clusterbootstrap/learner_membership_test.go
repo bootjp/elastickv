@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/peersession"
@@ -22,12 +24,12 @@ func TestProtectedLearnerControllerBindsRequestAndPins(t *testing.T) {
 	const token = "controller-test-token"
 	cluster := raftbootstrap.UUID{1}
 	candidate := peersession.Node{Cluster: cluster, Member: etcd.DeriveNodeID("learner"), Key: raftbootstrap.Digest{2}, Address: "localhost:7070"}
-	cfg := &BootstrapPeerConfig{Local: peersession.Node{Cluster: cluster, Member: 1}, StartupToken: token}
+	cfg := &BootstrapPeerConfig{Local: peersession.Node{Cluster: cluster, Member: 1}, LearnerControllerToken: token}
 	resolve := protectedLearnerCandidate(cfg, map[uint64]peersession.Node{candidate.Member: candidate})
 	method := pb.RaftAdmin_AddLearner_FullMethodName
 	req := &pb.RaftAdminAddLearnerRequest{Id: "learner", Address: candidate.Address, PreviousIndex: 3}
 	ctx := grpc.NewContextWithServerTransportStream(t.Context(), controllerMethodStream{method})
-	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(BootstrapControlHeader, token))
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(LearnerControllerHeader, token))
 	handler := func(owned context.Context, _ any) (any, error) {
 		_, err := resolve(owned, req.Id, req.Address, req.PreviousIndex+1)
 		require.ErrorIs(t, err, raftengine.ErrNativeAdmissionDenied)
@@ -38,10 +40,39 @@ func TestProtectedLearnerControllerBindsRequestAndPins(t *testing.T) {
 	require.Error(t, err)
 	auth := &peersession.ServerAuthInfo{TLSInfo: credentials.TLSInfo{State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{}}}}}}
 	ctx = peer.NewContext(ctx, &peer.Peer{AuthInfo: auth})
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(BootstrapControlHeader, "peer-startup-token"))
+	_, handled, err = handleProtectedLearnerController(ctx, token, method, req, handler)
+	require.True(t, handled)
+	require.Error(t, err, "a peer carrying only the startup token must be denied")
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(LearnerControllerHeader, token))
+	_, handled, err = handleProtectedLearnerController(ctx, "", method, req, handler)
+	require.True(t, handled)
+	require.Error(t, err, "the controller must be configured explicitly")
 	result, handled, err := handleProtectedLearnerController(ctx, token, method, req, handler)
 	require.True(t, handled)
 	require.NoError(t, err)
 	require.Equal(t, raftbootstrap.Member{ID: candidate.Member, Address: candidate.Address, PublicKeyDigest: candidate.Key}, result)
+}
+
+func TestLearnerControllerTokenSeparation(t *testing.T) {
+	dir := t.TempDir()
+	controllerPath := filepath.Join(dir, "controller-token")
+	servicePath := filepath.Join(dir, "service-token")
+	require.NoError(t, os.WriteFile(controllerPath, []byte("startup-only"), 0o600))
+	cfg := &BootstrapPeerConfig{StartupToken: "startup-only"}
+	require.ErrorContains(t, cfg.loadLearnerControllerToken(controllerPath), "must differ from the startup token")
+
+	const controllerToken = "controller-only"
+	require.NoError(t, os.WriteFile(controllerPath, []byte(controllerToken), 0o600))
+	require.NoError(t, cfg.loadLearnerControllerToken(controllerPath))
+	require.Equal(t, controllerToken, cfg.LearnerControllerToken)
+	require.NoError(t, os.WriteFile(servicePath, []byte(controllerToken), 0o600))
+	specs := map[uint64]*GroupBootstrapSpec{1: {Config: cfg}}
+	require.ErrorContains(t, attachBootstrapDomain(specs, &BootstrapDomain{}, []string{servicePath}), "must differ from Admin")
+
+	require.NoError(t, attachBootstrapDomain(specs, &BootstrapDomain{}, nil))
+	specs[2] = &GroupBootstrapSpec{Config: &BootstrapPeerConfig{StartupToken: cfg.StartupToken}}
+	require.ErrorContains(t, attachBootstrapDomain(specs, &BootstrapDomain{}, nil), "matching learner controller configuration")
 }
 
 type controllerMethodStream struct{ method string }

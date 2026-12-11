@@ -10,16 +10,20 @@ func ValidateBootstrapStartupToken(token string, serviceTokenFiles []string) err
 	if token == "" {
 		return errors.New("protected runtime requires a dedicated startup token")
 	}
+	return validateBootstrapServiceTokenSeparation(token, "startup token", serviceTokenFiles)
+}
+
+func validateBootstrapServiceTokenSeparation(token, name string, serviceTokenFiles []string) error {
 	for _, path := range serviceTokenFiles {
 		if path == "" {
 			continue
 		}
 		other, err := internalutil.LoadBearerTokenFile(path, nodeauth.AdminTokenMaxBytes, "existing service token")
 		if err != nil {
-			return errors.Wrap(err, "verify startup token separation")
+			return errors.Wrapf(err, "verify %s separation", name)
 		}
 		if other == token {
-			return errors.New("startup token must differ from Admin, migration and S3 peer tokens")
+			return errors.Errorf("%s must differ from Admin, migration and S3 peer tokens", name)
 		}
 	}
 	return nil

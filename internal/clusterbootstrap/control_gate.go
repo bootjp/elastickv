@@ -120,8 +120,12 @@ func ValidateBootstrapStartupControl(ctx context.Context, token, method string, 
 }
 
 func BootstrapStartupTokenMatches(ctx context.Context, token string) bool {
+	return bootstrapTokenMatches(ctx, BootstrapControlHeader, token)
+}
+
+func bootstrapTokenMatches(ctx context.Context, header, token string) bool {
 	md, _ := metadata.FromIncomingContext(ctx)
-	values := md.Get(BootstrapControlHeader)
+	values := md.Get(header)
 	if token == "" || len(values) != 1 || values[0] == "" {
 		return false
 	}

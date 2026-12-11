@@ -22,15 +22,21 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
+
+const protectedLearnerTestControllerToken = "protected-learner-controller-e2e"
 
 func TestProtectedMVCCLearnerCompletesThroughRuntimeTLS(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base, artifacts := t.TempDir(), t.TempDir()
 	identities := multiEnablementIdentities(t, base)
 	source, learner := identities[0], identities[1]
+	source.raw.LearnerControllerTokenFile = filepath.Join(artifacts, "learner-controller-token")
+	require.NoError(t, os.WriteFile(source.raw.LearnerControllerTokenFile, []byte(protectedLearnerTestControllerToken), 0o600))
 	group := noderuntime.GroupSpec{ID: 1, Address: source.address}
 	enablementLegacyCut(t, base, group)
 	manifest := enablementSignedBaseline(t, source.dir, source.config, group)
@@ -155,10 +161,15 @@ func requestProtectedTestLearner(t *testing.T, leader *multiEnablementProcess, l
 	t.Cleanup(func() { _ = conn.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
 	defer cancel()
-	ctx = metadata.AppendToOutgoingContext(ctx, clusterbootstrap.BootstrapControlHeader, cfg.StartupToken)
-	resp, err := pb.NewRaftAdminClient(conn).AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{
+	admin := pb.NewRaftAdminClient(conn)
+	request := &pb.RaftAdminAddLearnerRequest{
 		Id: learner.id, Address: learner.address, PreviousIndex: leader.runtime.Engine.Status().ConfigurationIndex,
-	})
+	}
+	peerContext := metadata.AppendToOutgoingContext(ctx, clusterbootstrap.BootstrapControlHeader, cfg.StartupToken)
+	_, err = admin.AddLearner(peerContext, request)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	controllerContext := metadata.AppendToOutgoingContext(ctx, clusterbootstrap.LearnerControllerHeader, protectedLearnerTestControllerToken)
+	resp, err := admin.AddLearner(controllerContext, request)
 	require.NoError(t, err)
 	var enrollment mvccLearnerEnrollment
 	require.NoError(t, json.Unmarshal(resp.GetMvccEnrollment(), &enrollment))

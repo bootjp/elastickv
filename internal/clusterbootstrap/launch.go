@@ -78,10 +78,20 @@ func attachBootstrapDomain(specs map[uint64]*GroupBootstrapSpec, domain *Bootstr
 		if spec.Config.StartupToken == "" || (domain.StartupToken != "" && domain.StartupToken != spec.Config.StartupToken) {
 			return errors.New("all protected groups require the same dedicated startup token")
 		}
+		if domain.StartupToken != "" && domain.learnerControllerToken != spec.Config.LearnerControllerToken {
+			return errors.New("protected groups on the same listener require matching learner controller configuration")
+		}
 		domain.StartupToken = spec.Config.StartupToken
+		domain.learnerControllerToken = spec.Config.LearnerControllerToken
 		spec.Domain = domain
 	}
-	return ValidateBootstrapStartupToken(domain.StartupToken, serviceTokenFiles)
+	if err := ValidateBootstrapStartupToken(domain.StartupToken, serviceTokenFiles); err != nil {
+		return err
+	}
+	if domain.learnerControllerToken == "" {
+		return nil
+	}
+	return validateBootstrapServiceTokenSeparation(domain.learnerControllerToken, "learner controller token", serviceTokenFiles)
 }
 
 // LoadGroupBootstrapSpec loads group's prepared peer configuration from
