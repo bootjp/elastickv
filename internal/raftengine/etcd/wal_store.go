@@ -408,7 +408,7 @@ func finalizeWALRecoveryPosition(fsm StateMachine, selected *walRestoreState, ap
 		}
 	}
 	if applied > target {
-		return 0, errors.Newf("FSM applied index %d is ahead of WAL commit %d", applied, target)
+		return 0, errors.WithStack(errors.Newf("FSM applied index %d is ahead of WAL commit %d", applied, target))
 	}
 	return applied, discardUncommittedSnapshotFiles(snapDir, fsmSnapDir, selected.hardState.GetCommit())
 }

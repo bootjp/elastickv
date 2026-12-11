@@ -25,12 +25,11 @@ import (
 )
 
 func TestMVCCResealReceivedSnapshotStorageRotation(t *testing.T) {
-	const originalKey, raftKey, rotatedKey, raftID = 1, 2, 3, "n1"
+	const originalKey, raftKey, rotatedKey, nextKey, raftID = 1, 2, 3, 4, "n1"
 	node := raftengine.DeriveNodeID(raftID)
 	writer := encryption.NodeID16(node) + 1
 	activation := store.MVCCActivation{Group: 7, Index: 2, Term: 1, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{1}}
-	rotatedDEK := bytes.Repeat([]byte{rotatedKey}, encryption.KeySize)
-	config := provisionSnapshotTailResealGrant(t, activation, rotatedKey, node, writer, rotatedDEK)
+	config := provisionSnapshotTailResealGrants(t, activation, node, writer, rotatedKey, nextKey)
 
 	dir := t.TempDir()
 	kekPath, sidecar := filepath.Join(dir, "kek"), filepath.Join(dir, "keys.json")
@@ -80,21 +79,28 @@ func TestMVCCResealReceivedSnapshotStorageRotation(t *testing.T) {
 		SubTag: fsmwire.RotateSubEnableStorageEnvelope, Purpose: fsmwire.PurposeStorage, DEKID: originalKey,
 		ProposerRegistration: fsmwire.RegistrationPayload{DEKID: originalKey, FullNodeID: node},
 	})
-	rotate := fsmwire.EncodeRotation(fsmwire.RotationPayload{
-		SubTag: fsmwire.RotateSubRotateDEK, Purpose: fsmwire.PurposeStorage, DEKID: rotatedKey, Wrapped: wrap(rotatedDEK),
-		ProposerRegistration: fsmwire.RegistrationPayload{DEKID: rotatedKey, FullNodeID: node},
-	})
-	put, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{{Ts: 3,
-		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("key"), Value: []byte("candidate")}},
-	}}})
-	require.NoError(t, err)
+	rotate := func(keyID uint32) []byte {
+		payload := fsmwire.EncodeRotation(fsmwire.RotationPayload{
+			SubTag: fsmwire.RotateSubRotateDEK, Purpose: fsmwire.PurposeStorage, DEKID: keyID,
+			Wrapped:              wrap(snapshotTailTestDEK(keyID)),
+			ProposerRegistration: fsmwire.RegistrationPayload{DEKID: keyID, FullNodeID: node},
+		})
+		return append([]byte{fsmwire.OpRotation}, payload...)
+	}
+	put := func(timestamp uint64, key string) []byte {
+		entry, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{{Ts: timestamp,
+			Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte(key), Value: []byte("candidate")}},
+		}}})
+		require.NoError(t, err)
+		return entry
+	}
 	assertLiveUntouched := func() {
 		require.Zero(t, keys.Len())
 		require.NoFileExists(t, sidecar)
 		require.False(t, cache.StorageEnvelopeActive())
 	}
 	entries := [][]byte{append([]byte{fsmwire.OpBootstrap}, bootstrap...), append([]byte{fsmwire.OpRotation}, enable...),
-		append([]byte{fsmwire.OpRotation}, rotate...), put}
+		rotate(rotatedKey), put(3, "first"), rotate(nextKey), put(4, "second")}
 	commit := activation.Index + uint64(len(entries))
 	restorer := testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, fsm)
 	require.NoError(t, restorer.RestoreRaftSnapshotGenerationTail(&payload, activation.Index, commit, []byte("test-generation"),
@@ -116,34 +122,56 @@ func TestMVCCResealReceivedSnapshotStorageRotation(t *testing.T) {
 			assertLiveUntouched()
 			return nil
 		}))
-	require.True(t, keys.Has(rotatedKey))
-	value, err := st.GetAt(t.Context(), []byte("key"), 3)
-	require.NoError(t, err)
-	require.Equal(t, "candidate", string(value))
-	next, err := config.provider(keys, node, activation.Group)(t.Context(), activation, encryption.MVCCResealRestore)
-	require.NoError(t, err)
-	nonce, err := next.Next()
-	require.NoError(t, err)
-	require.Equal(t, uint16(2), binary.BigEndian.Uint16(nonce[2:4]), "candidate consumed the first durable restore epoch")
-	nonce, err = normal.Next()
+	for _, item := range []struct {
+		keyID uint32
+		key   string
+	}{{rotatedKey, "first"}, {nextKey, "second"}} {
+		require.True(t, keys.Has(item.keyID))
+		value, err := st.GetAt(t.Context(), []byte(item.key), 4)
+		require.NoError(t, err)
+		require.Equal(t, "candidate", string(value))
+		checkSnapshotTailConsumedEpoch(t, config, activation, cipher, node, item.keyID)
+	}
+	nonce, err := normal.Next()
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), binary.BigEndian.Uint64(nonce[4:]), "candidate did not use the live writer's counter")
 }
 
-func provisionSnapshotTailResealGrant(t *testing.T, activation store.MVCCActivation, keyID uint32, node uint64, writer uint16, dek []byte) mvccResealConfig {
+func checkSnapshotTailConsumedEpoch(t *testing.T, config mvccResealConfig, activation store.MVCCActivation,
+	cipher *encryption.Cipher, node uint64, keyID uint32,
+) {
+	t.Helper()
+	next, err := config.snapshotTailProvider(node, activation.Group)(t.Context(), activation, cipher, keyID)
+	require.NoError(t, err)
+	require.Equal(t, keyID, next.KeyID())
+	nonce, err := next.Next()
+	require.NoError(t, err)
+	require.Equal(t, uint16(2), binary.BigEndian.Uint16(nonce[2:4]), "candidate consumed this key's first durable restore epoch")
+}
+
+func snapshotTailTestDEK(keyID uint32) []byte {
+	return bytes.Repeat([]byte{byte(keyID)}, encryption.KeySize)
+}
+
+func provisionSnapshotTailResealGrants(t *testing.T, activation store.MVCCActivation, node uint64, writer uint16,
+	keyIDs ...uint32,
+) mvccResealConfig {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	target := encryption.MVCCResealTarget{Group: activation.Group, Replica: node, Lineage: activation.Lineage, Purpose: encryption.MVCCResealRestore}
-	grant := encryption.MVCCResealGrant{Fingerprint: sha256.Sum256(dek), Ledger: [16]byte{1}, Writer: writer, Target: target}
-	message, err := grant.SigningBytes()
-	require.NoError(t, err)
-	grant.Signature = ed25519.Sign(private, message)
-	config := mvccResealConfig{LedgerDir: t.TempDir(), LedgerKey: [32]byte{1}, GrantSigner: public,
-		ReservedWriters: []uint16{writer}, Grants: []mvccResealGrant{{KeyID: keyID, Grant: grant}}}
+	config := mvccResealConfig{LedgerDir: t.TempDir(), LedgerKey: [32]byte{1}, GrantSigner: public, ReservedWriters: []uint16{writer}}
 	provisioningKeys := encryption.NewKeystore()
-	require.NoError(t, provisioningKeys.Set(keyID, dek))
-	require.NoError(t, encryption.ProvisionMVCCResealLedger(config.LedgerDir, config.LedgerKey, public, provisioningKeys, keyID, grant, target))
+	for _, keyID := range keyIDs {
+		dek := snapshotTailTestDEK(keyID)
+		grant := encryption.MVCCResealGrant{Fingerprint: sha256.Sum256(dek), Ledger: [16]byte{1}, Writer: writer, Target: target}
+		message, err := grant.SigningBytes()
+		require.NoError(t, err)
+		grant.Signature = ed25519.Sign(private, message)
+		require.NoError(t, provisioningKeys.Set(keyID, dek))
+		require.NoError(t, encryption.ProvisionMVCCResealLedger(config.LedgerDir, config.LedgerKey, public, provisioningKeys, keyID, grant, target))
+		config.Grants = append(config.Grants, mvccResealGrant{KeyID: keyID, Grant: grant})
+	}
 	return config
 }
 

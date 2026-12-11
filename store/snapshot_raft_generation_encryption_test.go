@@ -16,9 +16,9 @@ import (
 func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 	const originalKey, rotatedKey, reservedWriter = 1, 2, 7
 	keys := encryption.NewKeystore()
-	dek := bytes.Repeat([]byte{1}, encryption.KeySize)
-	require.NoError(t, keys.Set(originalKey, dek))
-	require.NoError(t, keys.Set(rotatedKey, bytes.Repeat([]byte{2}, encryption.KeySize)))
+	dek := bytes.Repeat([]byte{2}, encryption.KeySize)
+	require.NoError(t, keys.Set(originalKey, bytes.Repeat([]byte{1}, encryption.KeySize)))
+	require.NoError(t, keys.Set(rotatedKey, dek))
 	cipher, err := encryption.NewCipher(keys)
 	require.NoError(t, err)
 
@@ -31,7 +31,7 @@ func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 	require.NoError(t, err)
 	grant.Signature = ed25519.Sign(private, message)
 	ledger, ledgerKey := t.TempDir(), [32]byte{1}
-	require.NoError(t, encryption.ProvisionMVCCResealLedger(ledger, ledgerKey, public, keys, originalKey, grant, target))
+	require.NoError(t, encryption.ProvisionMVCCResealLedger(ledger, ledgerKey, public, keys, rotatedKey, grant, target))
 
 	activeKey := uint32(originalKey)
 	normal := encryption.NewDeterministicNonceFactory(3, 1)
@@ -40,7 +40,7 @@ func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 		WithMVCCResealEpochProvider(func(_ context.Context, a MVCCActivation, purpose encryption.MVCCResealPurpose) (*encryption.MVCCResealReservation, error) {
 			require.Equal(t, activation, a)
 			require.Equal(t, target.Purpose, purpose)
-			return encryption.ReserveMVCCResealEpoch(ledger, ledgerKey, public, keys, originalKey, grant, target)
+			return encryption.ReserveMVCCResealEpoch(ledger, ledgerKey, public, keys, rotatedKey, grant, target)
 		}))
 	require.NoError(t, err)
 	defer st.Close()
@@ -59,7 +59,7 @@ func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 		require.Equal(t, encStateEncrypted, state)
 		env, err := encryption.DecodeEnvelope(payload)
 		require.NoError(t, err)
-		require.Equal(t, uint32(originalKey), env.KeyID)
+		require.Equal(t, uint32(rotatedKey), env.KeyID)
 		require.Equal(t, uint16(reservedWriter), binary.BigEndian.Uint16(env.Nonce[:2]))
 		require.Equal(t, epoch, binary.BigEndian.Uint16(env.Nonce[2:4]))
 		require.Equal(t, uint64(1), binary.BigEndian.Uint64(env.Nonce[4:]))

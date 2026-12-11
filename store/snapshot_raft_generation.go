@@ -17,7 +17,7 @@ type snapshotCandidateTail struct {
 	apply  func(MVCCStore) error
 }
 
-type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher) (*encryption.MVCCResealReservation, error)
+type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher, uint32) (*encryption.MVCCResealReservation, error)
 
 // WithMVCCSnapshotTailResealEpochProvider supplies durable restore reservations
 // against the isolated cipher used to replay a received snapshot's suffix.
@@ -103,16 +103,8 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := syncPebbleDirectory(parent); err != nil {
 		return err
 	}
-	if err := s.db.Close(); err != nil {
-		return errors.WithStack(err)
-	}
-	s.db = nil
-	if s.cache != nil {
-		s.cache.Unref()
-		s.cache = nil
-	}
-	if err := atomicdir.Exchange(s.dir, exchange); err != nil {
-		return errors.Join(err, s.reopenStoreDB(s.dir))
+	if err := s.exchangeClosedStore(exchange); err != nil {
+		return err
 	}
 	s.keys = keys
 	if err := syncPebbleDirectory(parent); err != nil {
@@ -122,6 +114,18 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 		return err
 	}
 	return s.reloadInstalledSnapshot(expected)
+}
+
+// exchangeClosedStore requires the caller to hold dbMu and maintenanceMu.
+// The caller owns the parent-directory sync and final reopen after exchange.
+func (s *pebbleStore) exchangeClosedStore(candidate string) error {
+	if err := s.closeStoreDBLocked(); err != nil {
+		return err
+	}
+	if err := atomicdir.Exchange(s.dir, candidate); err != nil {
+		return errors.Join(err, s.reopenStoreDB(s.dir))
+	}
+	return nil
 }
 
 // SetSnapshotCandidateGenerationStamp replaces the initial stamp after
@@ -166,14 +170,6 @@ func ConfigureSnapshotCandidateEncryption(st MVCCStore, cipher *encryption.Ciphe
 			return errors.New("encrypted received snapshot candidate requires an isolated cipher")
 		}
 		s.cipher = cipher
-		if reserve := s.snapshotTailResealEpoch; reserve != nil {
-			s.mvccResealEpoch = func(ctx context.Context, activation MVCCActivation, purpose encryption.MVCCResealPurpose) (*encryption.MVCCResealReservation, error) {
-				if purpose != encryption.MVCCResealRestore {
-					return nil, errors.New("received snapshot tail requires a restore nonce grant")
-				}
-				return reserve(ctx, activation, cipher)
-			}
-		}
 	}
 	s.activeStorageKeyID = cache.ActiveStorageKeyID
 	s.storageEnvelopeActive = cache.StorageEnvelopeActive
@@ -188,17 +184,41 @@ func (s *pebbleStore) snapshotTailWriteNonce(keyID uint32) (uint32, [encryption.
 		nonce, err := s.nonceFactory.Next()
 		return keyID, nonce, errors.WithStack(err)
 	}
-	if s.snapshotTailReseal == nil {
-		activation, ok, err := s.readMVCCActivation(s.db)
-		if err != nil || !ok {
-			return 0, [encryption.NonceSize]byte{}, errors.Join(errors.New("received snapshot tail requires a verified MVCC restore nonce grant for a new storage key"), err)
-		}
-		s.snapshotTailReseal, err = s.beginMVCCReseal(context.Background(), activation, encryption.MVCCResealRestore)
+	if s.snapshotTailReseal == nil || s.snapshotTailReseal.KeyID() != keyID {
+		reservation, err := s.reserveSnapshotTailWrite(keyID)
 		if err != nil {
 			return 0, [encryption.NonceSize]byte{}, err
 		}
+		s.snapshotTailReseal = reservation
 	}
-	reservation := s.snapshotTailReseal.reservation
-	nonce, err := reservation.Next()
-	return reservation.KeyID(), nonce, err
+	nonce, err := s.snapshotTailReseal.Next()
+	return keyID, nonce, errors.WithStack(err)
+}
+
+func (s *pebbleStore) reserveSnapshotTailWrite(keyID uint32) (*encryption.MVCCResealReservation, error) {
+	activation, ok, err := s.readMVCCActivation(s.db)
+	if err != nil || !ok {
+		return nil, errors.Join(errors.New("received snapshot tail requires a verified MVCC restore nonce grant for a new storage key"), err)
+	}
+	reservation, err := s.reserveSnapshotTailEpoch(activation, keyID)
+	if err != nil {
+		return nil, err
+	}
+	if reservation == nil || reservation.KeyID() != keyID {
+		return nil, errors.New("received snapshot tail restore grant does not cover the active storage key")
+	}
+	return reservation, nil
+}
+
+func (s *pebbleStore) reserveSnapshotTailEpoch(activation MVCCActivation, keyID uint32) (*encryption.MVCCResealReservation, error) {
+	ctx := context.Background()
+	if s.snapshotTailResealEpoch != nil {
+		reservation, err := s.snapshotTailResealEpoch(ctx, activation, s.cipher, keyID)
+		return reservation, errors.WithStack(err)
+	}
+	reseal, err := s.beginMVCCReseal(ctx, activation, encryption.MVCCResealRestore)
+	if err != nil {
+		return nil, err
+	}
+	return reseal.reservation, nil
 }

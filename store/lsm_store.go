@@ -300,7 +300,7 @@ type pebbleStore struct {
 	snapshotTailCandidate   bool
 	snapshotTailStamp       *[]byte
 	snapshotTailDurableKey  uint32
-	snapshotTailReseal      *mvccResealSession
+	snapshotTailReseal      *encryption.MVCCResealReservation
 	protectedMVCC           *protectedMVCCMigration
 	// storageEnvelopeActive is the Stage 6D-5 cutover gate (design
 	// doc §6.2). When wired, every write path that would otherwise

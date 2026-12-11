@@ -224,14 +224,8 @@ func (r *MVCCStartupReplay) exchange(ctx context.Context, dir string, expected p
 	if err := syncPebbleDirectory(parent); err != nil {
 		return err
 	}
-	if err := s.db.Close(); err != nil {
-		return errors.WithStack(err)
-	}
-	s.db = nil
-	s.cache.Unref()
-	s.cache = nil
-	if err := atomicdir.Exchange(s.dir, dir); err != nil {
-		return errors.Join(err, s.reopenStoreDB(s.dir))
+	if err := s.exchangeClosedStore(dir); err != nil {
+		return err
 	}
 	r.retain = true
 	s.keys = pebbleMemComparableKeys
