@@ -10,6 +10,7 @@ import (
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
 )
@@ -51,6 +52,33 @@ func TestProtectedLearnerGrantBindsSessionAndParticipation(t *testing.T) {
 	request.Participation[0]--
 	parsed.Configuration.State.Learners = nil
 	require.False(t, parsed.matches(route, record.Nonce, body, request))
+}
+
+func TestProtectedLearnerGrantChecksRecoveredCandidate(t *testing.T) {
+	t.Parallel()
+	local, _ := grantTestIdentity(t, 2)
+	owner := &mvccLearnerGrantOwner{local: local}
+	owner.engine.Store(new(etcd.Engine))
+	attempt := peersession.GrantAttempt{Binding: peersession.Binding{Local: local, Group: 7}, Candidate: local}
+	expected := raftengine.LearnerSnapshotRequest{Group: attempt.Group, Peer: local.Member, Lineage: local.Cluster}
+	owner.enrollment.Store(&expected)
+	got, err := owner.candidateRequest(attempt)
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+
+	for _, name := range []string{"different replica", "different lineage"} {
+		t.Run(name, func(t *testing.T) {
+			other := expected
+			if name == "different replica" {
+				other.Peer++
+			} else {
+				other.Lineage[0]++
+			}
+			owner.enrollment.Store(&other)
+			_, err := owner.candidateRequest(attempt)
+			require.ErrorIs(t, err, peersession.ErrDenied)
+		})
+	}
 }
 
 func grantTestIdentity(t *testing.T, id uint64) (peersession.Node, ed25519.PrivateKey) {

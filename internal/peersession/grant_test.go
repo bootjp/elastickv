@@ -98,6 +98,35 @@ func TestNativeGrantEnablesOnlyCatchupOnItsPhysicalConnection(t *testing.T) {
 	}
 }
 
+func TestRemoteLearnerGrantRequiresTrustedRoles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		voters  []uint64
+		learner uint64
+	}{
+		{name: "remote issuer is a learner", voters: []uint64{2}, learner: 1},
+		{name: "local candidate is a voter", voters: []uint64{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupNative(t, fixtureOptions{clientState: Prejoin, learner: true, inMemory: true, grants: &testGrantRuntime{}})
+			view, ok := f.client.GroupProjection(testGroup)
+			require.True(t, ok)
+			view.Generation++
+			view.Configuration.State.Voters = tc.voters
+			view.Configuration.State.Learners = nil
+			if tc.learner != 0 {
+				view.Configuration.State.Learners = []uint64{tc.learner}
+			}
+			require.NoError(t, f.client.UpdateGroup(view))
+
+			h := f.handshake(t, f.dial(t))
+			_, err := h.grantAttempt(f.serverNode.Member)
+			require.ErrorIs(t, err, ErrDenied)
+		})
+	}
+}
+
 func TestNativeGrantRequiresStartupCredentialsAndExactAck(t *testing.T) {
 	t.Parallel()
 	for _, corruptAck := range []bool{false, true} {

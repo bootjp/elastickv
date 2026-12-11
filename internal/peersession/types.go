@@ -56,7 +56,8 @@ const (
 // Group is an owner-published projection, NOT a received peer assertion. Every
 // update revokes old sessions before publishing the new generation. A default
 // Pending/Stage keeps restricted traffic closed. Configuration comes from the
-// locally recovered applied roster, never the provisioned prospective roster.
+// locally recovered applied roster or the independently accepted baseline
+// used while waiting for the first snapshot.
 // Group.Pending concerns local journal/publication reconciliation. A replicated
 // learner reservation does not stop voter replication: the candidate transition
 // is checked separately by CatchupStatus.Pending.

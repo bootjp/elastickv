@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/peersession/wire"
@@ -163,11 +164,27 @@ func (h *Handle) grantAllowedLocked(a GrantAttempt) bool {
 	}
 	s := h.s
 	g := h.owner.groups[a.Group]
-	if a.Leader == a.Local {
-		return s.local.State == Intact && g.Floor.ActivationIndex != 0 &&
-			voter(a.Leader, g) && learner(a.Candidate, g)
+	if !voter(a.Leader, g) {
+		return false
 	}
-	return s.remote.State == Intact && s.remote.Floor.ActivationIndex != 0
+	if a.Leader == a.Local {
+		return s.local.State == Intact && g.Floor.ActivationIndex != 0 && learner(a.Candidate, g)
+	}
+	return s.remote.State == Intact && s.remote.Floor.ActivationIndex != 0 && remoteGrantCandidate(a, g)
+}
+
+func remoteGrantCandidate(a GrantAttempt, g Group) bool {
+	if a.Candidate != a.Local {
+		return false
+	}
+	if learner(a.Candidate, g) {
+		return true
+	}
+	// The initial learner may be absent from the trusted baseline. Its grant
+	// authorizer must bind the request to its independently recovered enrollment.
+	return g.State == Prejoin && !slices.ContainsFunc(g.Configuration.Members, func(member raftbootstrap.Member) bool {
+		return member.ID == a.Candidate.Member
+	})
 }
 
 type grantStream interface {

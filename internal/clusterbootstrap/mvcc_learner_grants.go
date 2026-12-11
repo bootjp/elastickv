@@ -46,7 +46,8 @@ func (g *mvccLearnerGrantOwner) RequestGrant(_ context.Context, attempt peersess
 func (g *mvccLearnerGrantOwner) candidateRequest(attempt peersession.GrantAttempt) (raftengine.LearnerSnapshotRequest, error) {
 	request := g.enrollment.Load()
 	if attempt.Local != g.local || attempt.Candidate != g.local || g.engine.Load() == nil ||
-		request == nil || request.Group != attempt.Group {
+		request == nil || request.Group != attempt.Group || request.Peer != attempt.Candidate.Member ||
+		request.Lineage != attempt.Candidate.Cluster {
 		return raftengine.LearnerSnapshotRequest{}, errors.WithStack(peersession.ErrDenied)
 	}
 	return *request, nil
