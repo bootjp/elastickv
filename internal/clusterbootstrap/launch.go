@@ -85,13 +85,7 @@ func attachBootstrapDomain(specs map[uint64]*GroupBootstrapSpec, domain *Bootstr
 		domain.learnerControllerToken = spec.Config.LearnerControllerToken
 		spec.Domain = domain
 	}
-	if err := ValidateBootstrapStartupToken(domain.StartupToken, serviceTokenFiles); err != nil {
-		return err
-	}
-	if domain.learnerControllerToken == "" {
-		return nil
-	}
-	return validateBootstrapServiceTokenSeparation(domain.learnerControllerToken, "learner controller token", serviceTokenFiles)
+	return validateBootstrapTokens(domain.StartupToken, domain.learnerControllerToken, serviceTokenFiles)
 }
 
 // LoadGroupBootstrapSpec loads group's prepared peer configuration from

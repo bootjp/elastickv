@@ -48,6 +48,10 @@ Pagination cursors ordered by logical key can continue to use their existing log
 
 In the existing Raft apply batch, use the store format to physically encode user data, logical internal keys such as TTL, logical key indexes, and transactions, and the applied index. This avoids dual writes and prevents duplicate versions or the reappearance of the old format after a write. Keep the codecs for point operations, range operations, metadata, and physical rows in the store, and use the same boundary for encryption AAD, snapshots, OCC, and GC. Keep the logical key limit and update the physical key limit to the worst-case length for each format. Verify snapshot lengths, compaction checkpoints, and Pebble limits individually. [Raft FSM apply](../../kv/fsm.go) [Pebble store](../../store/lsm_store.go)
 
+### Protected learner controller authorization
+
+Require mTLS and a dedicated controller credential for `RaftAdmin.AddLearner`. The startup token is distributed to peer processes for initial synchronization. A controller authenticates the membership change separately before Raft binds it to the pinned candidate. [Controller configuration and failover](../raft_bootstrap_enablement.md#start-and-verify)
+
 ## Prototype comparison
 
 Apple M1 Max, macOS arm64, Go 1.27.4, Pebble v2.1.7. For point reads and scans, we preloaded 1,024 synthetic logical keys with 32 versions each. SST size is the total immediately after flushing that data. Point reads measured `SeekGE` at version 16 and value retrieval. Scans measured retrieval of the latest value for all 1,024 keys. We made one pass over the same data before timing. Writes started with an empty DB and appended batches of 64 versions with the WAL enabled and fsync disabled. Each version had a 48 B value and a 9 B value header. Times are medians of 5 runs. We did not isolate the effects of flushes or compactions during writes. [Benchmark setup](../../store/mvcc_memcomparable_prototype_test.go)

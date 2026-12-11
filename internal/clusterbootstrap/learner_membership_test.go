@@ -15,9 +15,11 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 )
 
 func TestProtectedLearnerControllerBindsRequestAndPins(t *testing.T) {
@@ -29,26 +31,40 @@ func TestProtectedLearnerControllerBindsRequestAndPins(t *testing.T) {
 	method := pb.RaftAdmin_AddLearner_FullMethodName
 	req := &pb.RaftAdminAddLearnerRequest{Id: "learner", Address: candidate.Address, PreviousIndex: 3}
 	ctx := grpc.NewContextWithServerTransportStream(t.Context(), controllerMethodStream{method})
-	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(LearnerControllerHeader, token))
 	handler := func(owned context.Context, _ any) (any, error) {
 		_, err := resolve(owned, req.Id, req.Address, req.PreviousIndex+1)
 		require.ErrorIs(t, err, raftengine.ErrNativeAdmissionDenied)
 		return resolve(owned, req.Id, req.Address, req.PreviousIndex)
 	}
-	_, handled, err := handleProtectedLearnerController(ctx, token, method, req, handler)
-	require.True(t, handled)
-	require.Error(t, err)
 	auth := &peersession.ServerAuthInfo{TLSInfo: credentials.TLSInfo{State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{}}}}}}
-	ctx = peer.NewContext(ctx, &peer.Peer{AuthInfo: auth})
-	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(BootstrapControlHeader, "peer-startup-token"))
-	_, handled, err = handleProtectedLearnerController(ctx, token, method, req, handler)
-	require.True(t, handled)
-	require.Error(t, err, "a peer carrying only the startup token must be denied")
-	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(LearnerControllerHeader, token))
-	_, handled, err = handleProtectedLearnerController(ctx, "", method, req, handler)
-	require.True(t, handled)
-	require.Error(t, err, "the controller must be configured explicitly")
-	result, handled, err := handleProtectedLearnerController(ctx, token, method, req, handler)
+	mtls := peer.NewContext(ctx, &peer.Peer{AuthInfo: auth})
+	controller := metadata.NewIncomingContext(mtls, metadata.Pairs(LearnerControllerHeader, token))
+	startup := metadata.NewIncomingContext(mtls, metadata.Pairs(BootstrapControlHeader, "peer-startup-token"))
+	noMTLS := metadata.NewIncomingContext(ctx, metadata.Pairs(LearnerControllerHeader, token))
+	for _, tc := range []struct {
+		name, configured string
+		ctx              context.Context
+	}{
+		{name: "no client certificate", configured: token, ctx: noMTLS},
+		{name: "startup credential only", configured: token, ctx: startup},
+		{name: "controller disabled", ctx: controller},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handlerCalled := false
+			_, handled, err := handleProtectedLearnerController(tc.ctx, tc.configured, method, req, func(context.Context, any) (any, error) {
+				handlerCalled = true
+				return nil, nil
+			})
+			require.True(t, handled)
+			require.Equal(t, codes.PermissionDenied, status.Code(err))
+			require.False(t, handlerCalled)
+		})
+	}
+
+	boundStartup := raftengine.WithProtectedLearnerControllerRequest(startup, req.Id, req.Address, req.PreviousIndex)
+	_, err := resolve(boundStartup, req.Id, req.Address, req.PreviousIndex)
+	require.ErrorIs(t, err, raftengine.ErrNativeAdmissionDenied)
+	result, handled, err := handleProtectedLearnerController(controller, token, method, req, handler)
 	require.True(t, handled)
 	require.NoError(t, err)
 	require.Equal(t, raftbootstrap.Member{ID: candidate.Member, Address: candidate.Address, PublicKeyDigest: candidate.Key}, result)
@@ -60,6 +76,7 @@ func TestLearnerControllerTokenSeparation(t *testing.T) {
 	servicePath := filepath.Join(dir, "service-token")
 	require.NoError(t, os.WriteFile(controllerPath, []byte("startup-only"), 0o600))
 	cfg := &BootstrapPeerConfig{StartupToken: "startup-only"}
+	require.ErrorContains(t, cfg.loadLearnerControllerToken(filepath.Join(dir, "missing-token")), "load protected learner controller token")
 	require.ErrorContains(t, cfg.loadLearnerControllerToken(controllerPath), "must differ from the startup token")
 
 	const controllerToken = "controller-only"
