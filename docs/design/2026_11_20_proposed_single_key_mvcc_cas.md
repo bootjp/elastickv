@@ -194,3 +194,73 @@ Ordinary reads and writes also need a performance comparison with the flag off. 
 2. Add the dedicated RPC and gated replicated predicate. Enable proposal only when the group, including learners and forwarding paths, supports the command. An old frontend returns an unsupported-method error. Prevent incompatible membership changes or binary downgrade while the log may still contain this command. To disable new use, stop admission and drain accepted work.
 3. Run model-based single-key histories with puts, deletes, reads and CAS. Cover identical-value rewrites, delete/recreate, TTL at the boundary, concurrent requests in one entry, routing changes, dropped replies, leader loss, WAL replay and snapshot restore. Verify one winner per observed version, durable successful acknowledgments, deterministic mismatch verdicts and absence of effects on rejected attempts.
 4. Run the paired benchmarks and publish raw counters, latency distributions, histories and configuration alongside the decision. Decide separately whether a measured rate of stale submissions justifies adding the fenced precheck.
+
+## MemComparable MVCC integration
+
+PR #1636 changes the physical MVCC key format, history planning, and the
+FSM/WAL generation installed after a received snapshot. Version CAS remains a
+logical-key operation whose token is the authenticated visible version's
+original commit timestamp. This PR may be stacked on #1636 without merging it,
+but neither implementation may be enabled on a mixed group until the combined
+rules below pass on both v1 and v2 stores.
+
+- Assign distinct wire numbers to the retirement and adoption fields and the
+  history-hold fields in `proto/internal.proto`. In particular, cleanup
+  request 22, cleanup response 6, probe kind 11, probe request 25, and probe
+  response 16 currently have conflicting meanings. A reader must never infer
+  adoption from a history replica ID or execute reclamation from a differently
+  encoded probe. Before renumbering a field that may exist in a durable log,
+  establish whether either encoding was persisted and preserve an unambiguous
+  decoder for that history. Gate new commands on every voter and learner.
+  Record a replicated activation index, drain legacy history-cursor work
+  before it, and replay earlier entries under their original rules.
+- Resolve the visible row and CAS predicate through the active physical key
+  format, using one indexed batch view. Authenticate the value and adoption
+  epoch before deciding visibility; apply retirement and expiry to that same
+  row. Preserve distinct mismatch, timestamp-order, and operational failures.
+  A format-v1 seek must not be used against a format-v2 store. Above the
+  activation index, a v1 exact-key lookup must pass prefix-adjacent keys to
+  find the target head. In both formats, check the group watermark first, the
+  exact predicate second, then the matching head against the start timestamp.
+- Combine the replicated history hold and cursor with ownership retirement and
+  return. Every apply member must durably prepare the hold and confirm a common
+  retention floor before planning. Apply verifies the hold, ownership, logical
+  cursor, and required targets or anchors in the pre-update batch view. The
+  cleanup entry atomically commits retirement, its epoch, any first physical
+  page, cursor, and applied index. Promotion atomically commits adopted rows,
+  their epoch, history progress, and applied index, including empty pages. A delayed local
+  sweep must not remove a returned generation; replay of an already durable
+  entry must not consume another epoch. Physical cleanup cannot substitute for
+  the interval's logical retirement.
+- Select one FSM/WAL generation before startup conversion or received-snapshot
+  recovery. Verify the selected snapshot, complete committed suffix, full
+  HardState including term and vote, and the uncommitted WAL tail through its
+  physical end. Bind policy, format, and configuration to that generation
+  before admitting traffic.
+  A matching applied index alone is not a provenance proof. Preserve the old
+  generation and reject ambiguous recovery without advancing an ACK.
+- Capture and restore must use the format pinned by the Pebble view, including
+  metadata keys, SST magic and checksum, encrypted adopted headers, and the
+  durable applied index. Conversion and cross-format restore authenticate each
+  source header and body with the old physical key as associated data, then
+  reseal under the destination physical key and authorized DEK. This includes
+  adopted tombstones with empty bodies, expiry, and epoch. An old writer must
+  not emit a v1 stream containing v2 rows or accept a v2 image as v1.
+- Snapshot exchange invalidates the prior local reclamation ACK. Keep reads
+  blocked until the replicated release and a synced ACK for this FSM generation
+  and deletion position both hold. Acquire the read view atomically with that
+  permission check so a delayed old-generation ACK cannot authorize reads.
+
+Integration tests must apply the same indexed log to v1 and v2 replicas and
+compare each verdict, visible value and token, retirement/adoption epoch, and
+logical cursor after every entry, including leadership transfer between
+differently compacted replicas. Cover prefix-adjacent keys,
+ABA writes, empty values, TTL, concurrent staged CAS, compaction-divergent
+retirement and ownership return, encrypted adopted rows and tombstones, and
+crashes around candidate WAL sync, FSM exchange, parent sync, and receipt
+publication. Restore surplus history, then deliver a delayed old-generation
+reclamation ACK and require reads to remain blocked. Decode mixed-version
+fixtures for every conflicting wire field.
+The original primary/hot performance gates and final-head review, CI, and
+Jepsen stress remain independent requirements; passing #1636 alone does not
+establish CAS adoption.
