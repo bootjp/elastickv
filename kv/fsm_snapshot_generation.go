@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -27,23 +28,8 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	var publishEncryption func() error
 	finalCheckpoint := checkpoint
 	if err := restorer.RestoreRaftSnapshotCandidateTail(br, index, commit, stamp, func(st store.MVCCStore) error {
-		applier, seal, cipher, err := f.forkSnapshotEncryption(st, index, cutover, checkpoint)
+		candidate, target, seal, err := f.prepareSnapshotTailCandidate(st, index, ceiling, cutover, checkpoint)
 		if err != nil {
-			return err
-		}
-		candidate := newKVFSMWithHLC(st, NewHLC(), WithActiveTimestampTracker(NewActiveTimestampTracker()), WithRouteHistory(f.routes, f.shardGroupID),
-			WithMVCCActivationAuthorizer(f.mvccActivationAuthorizer), WithMVCCLearnerCompletionAuthorizer(f.mvccLearnerAuthorizer),
-			WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
-		var target raftengine.StateMachine = candidate
-		if applier != nil {
-			candidate.encryption = applier
-			target = &encryptedSnapshotCandidate{kvFSM: candidate, applier: applier, cipher: cipher}
-		}
-		candidate.ttlInlineCapabilityDisabled = f.ttlInlineCapabilityDisabled
-		if err := candidate.reloadMigrationConfiguration(context.Background()); err != nil {
-			return err
-		}
-		if err := candidate.restoreSnapshotRuntime(ceiling, cutover, checkpoint); err != nil {
 			return err
 		}
 		if err := apply(target); err != nil {
@@ -57,6 +43,10 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	}, complete); err != nil {
 		return errors.WithStack(err)
 	}
+	return f.restorePublishedSnapshotTail(ceiling, cutover, finalCheckpoint, publishEncryption)
+}
+
+func (f *kvFSM) restorePublishedSnapshotTail(ceiling, cutover uint64, checkpoint encryption.SnapshotCheckpoint, publishEncryption func() error) error {
 	f.InvalidateTTLInlineRecoveryProof()
 	if publishEncryption != nil {
 		if err := publishEncryption(); err != nil {
@@ -66,5 +56,5 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	if err := f.reloadMigrationConfiguration(context.Background()); err != nil {
 		return err
 	}
-	return f.restoreSnapshotRuntime(ceiling, cutover, finalCheckpoint)
+	return f.restoreSnapshotRuntime(ceiling, cutover, checkpoint)
 }

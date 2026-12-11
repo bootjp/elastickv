@@ -111,21 +111,29 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 // SnapshotCandidateEncryptionPath exposes only the isolated generation's
 // directory. Its sidecar is durable across the directory exchange.
 func SnapshotCandidateEncryptionPath(st MVCCStore) (string, error) {
-	s, ok := st.(*pebbleStore)
-	if !ok || !s.snapshotTailCandidate {
-		return "", errors.New("expected an isolated Pebble snapshot candidate")
+	s, err := snapshotCandidateStore(st)
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(s.dir, ".received-tail-encryption.json"), nil
+}
+
+func snapshotCandidateStore(st MVCCStore) (*pebbleStore, error) {
+	s, ok := st.(*pebbleStore)
+	if !ok || !s.snapshotTailCandidate {
+		return nil, errors.New("expected an isolated Pebble snapshot candidate")
+	}
+	return s, nil
 }
 
 // ConfigureSnapshotCandidateEncryption replaces the key view and write gates
 // before applying the candidate tail. For a key whose normal nonce epoch is
 // already durable, the candidate consumes the process's existing counter.
 func ConfigureSnapshotCandidateEncryption(st MVCCStore, cipher *encryption.Cipher, cache *encryption.StateCache) error {
-	if _, err := SnapshotCandidateEncryptionPath(st); err != nil {
+	s, err := snapshotCandidateStore(st)
+	if err != nil {
 		return err
 	}
-	s := st.(*pebbleStore)
 	if s.cipher != nil {
 		if cipher == nil {
 			return errors.New("encrypted received snapshot candidate requires an isolated cipher")
@@ -143,7 +151,7 @@ func ConfigureSnapshotCandidateEncryption(st MVCCStore, cipher *encryption.Ciphe
 func (s *pebbleStore) snapshotTailWriteNonce(keyID uint32) (uint32, [encryption.NonceSize]byte, error) {
 	if keyID == s.snapshotTailDurableKey {
 		nonce, err := s.nonceFactory.Next()
-		return keyID, nonce, err
+		return keyID, nonce, errors.WithStack(err)
 	}
 	if s.snapshotTailReseal == nil {
 		activation, ok, err := s.readMVCCActivation(s.db)

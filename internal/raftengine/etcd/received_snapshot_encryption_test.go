@@ -12,6 +12,7 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
 	"github.com/bootjp/elastickv/internal/encryption/kek"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -96,7 +97,7 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	}
 	walFailure := errors.New("test WAL publication failed")
 	walCalled := false
-	err = fsm.(raftengine.SnapshotGenerationTailRestorer).RestoreRaftSnapshotGenerationTail(
+	err = testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, fsm).RestoreRaftSnapshotGenerationTail(
 		bytes.NewReader(snapshot.Bytes()), snapshotIndex, commit, []byte("test-generation"), func(candidate StateMachine) error {
 			err := e.applyReceivedCandidateTail(candidate, rd, nil)
 			assertLiveCryptoUntouched()
@@ -114,7 +115,7 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 		if failure == "wal-publication" {
 			require.True(t, walCalled)
 			require.ErrorIs(t, err, walFailure)
-			header := fsm.(interface{ RestoreSnapshotHeader(io.Reader) error })
+			header := testutil.RequireType[interface{ RestoreSnapshotHeader(io.Reader) error }](t, fsm)
 			require.ErrorIs(t, header.RestoreSnapshotHeader(bytes.NewReader(snapshot.Bytes())), encryption.ErrSidecarBehindRaftLog)
 			return
 		}
@@ -153,7 +154,7 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	stored, err := target.GetAt(t.Context(), []byte("key"), 3)
 	require.NoError(t, err)
 	require.Equal(t, []byte("candidate"), stored)
-	have, present, err := fsm.(raftengine.AppliedIndexReader).LastAppliedIndex()
+	have, present, err := testutil.RequireType[raftengine.AppliedIndexReader](t, fsm).LastAppliedIndex()
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, commit, have)

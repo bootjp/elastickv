@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,7 +44,7 @@ func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 		}))
 	require.NoError(t, err)
 	defer st.Close()
-	s := st.(*pebbleStore)
+	s := testutil.RequireType[*pebbleStore](t, st)
 	require.NoError(t, s.ApplyRaftEntry(t.Context(), activation.Index, func(ctx context.Context) error {
 		return s.StageMVCCActivation(ctx, activation)
 	}))
@@ -55,7 +56,7 @@ func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 		key := s.keys.point([]byte("key"), 3)
 		payload, state, err := s.encryptForKey(key, []byte("data"), 0, false)
 		require.NoError(t, err)
-		require.Equal(t, byte(encStateEncrypted), state)
+		require.Equal(t, encStateEncrypted, state)
 		env, err := encryption.DecodeEnvelope(payload)
 		require.NoError(t, err)
 		require.Equal(t, uint32(originalKey), env.KeyID)

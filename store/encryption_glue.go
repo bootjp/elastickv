@@ -392,14 +392,19 @@ func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, 
 // The encrypt-vs-cleartext decision (and the registration gate) lives
 // in resolveEnvelopeEmit so this function stays within the cyclop
 // budget.
-func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) (_ []byte, _ byte, retErr error) {
-	if s.snapshotTailCandidate {
-		defer func() {
-			if retErr != nil {
-				retErr = errors.Mark(retErr, encryption.ErrEncryptionApply)
-			}
-		}()
+func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) ([]byte, byte, error) {
+	payload, state, err := s.sealValueForKey(pebbleKey, plaintext, expireAt, gateRegistration)
+	return payload, state, s.snapshotTailEncryptionError(err)
+}
+
+func (s *pebbleStore) snapshotTailEncryptionError(err error) error {
+	if s.snapshotTailCandidate && err != nil {
+		return errors.WithStack(errors.Mark(err, encryption.ErrEncryptionApply))
 	}
+	return err
+}
+
+func (s *pebbleStore) sealValueForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) ([]byte, byte, error) {
 	keyID, encrypt, err := s.resolveEnvelopeEmit(gateRegistration)
 	if err != nil {
 		return nil, 0, err
@@ -452,7 +457,7 @@ func (s *pebbleStore) envelopeWriteNonce(keyID uint32) (uint32, [encryption.Nonc
 		return s.snapshotTailWriteNonce(keyID)
 	}
 	nonce, err := s.nonceFactory.Next()
-	return keyID, nonce, err
+	return keyID, nonce, errors.WithStack(err)
 }
 
 // decryptForKey is the read-side counterpart of encryptForKey.
@@ -508,11 +513,7 @@ func (s *pebbleStore) decryptForKeyMode(pebbleKey []byte, sv storedValue, body [
 // decrypting before branching is unchanged; only the decompression moves.
 func (s *pebbleStore) decryptAuthenticatedForKey(pebbleKey []byte, sv storedValue, body []byte) (_ []byte, _ byte, retErr error) {
 	if s.snapshotTailCandidate {
-		defer func() {
-			if retErr != nil {
-				retErr = errors.Mark(retErr, encryption.ErrEncryptionApply)
-			}
-		}()
+		defer func() { retErr = s.snapshotTailEncryptionError(retErr) }()
 	}
 	if sv.EncState == encStateCleartext {
 		if err := s.rejectRebadgedEnvelope(pebbleKey, sv, body); err != nil {

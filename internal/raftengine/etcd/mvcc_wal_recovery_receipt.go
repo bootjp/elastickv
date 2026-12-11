@@ -350,7 +350,7 @@ func hashSynchronizedWALSegment(h hash.Hash, f *os.File, end int64) error {
 
 func writeWALSegmentHeader(h hash.Hash, f *os.File, end int64) {
 	hashMVCCWALField(h, []byte(filepath.Base(f.Name())))
-	_, _ = h.Write(binary.BigEndian.AppendUint64(nil, uint64(end)))
+	_ = binary.Write(h, binary.BigEndian, end)
 }
 
 func hashWALSegmentBytes(w io.Writer, f *os.File, start, end int64) error {

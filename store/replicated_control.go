@@ -120,10 +120,8 @@ func (s *pebbleStore) writeReplicatedControlBatch(key, value []byte, appliedInde
 	if err := s.applyMutationsBatch(batch, []*KVPairMutation{{Op: OpTypePut, Key: key, Value: value}}, 0, false); err != nil {
 		return false, err
 	}
-	if appliedIndex != 0 {
-		if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), appliedIndex); err != nil {
-			return false, err
-		}
+	if err := s.keys.stageAppliedIndex(batch, appliedIndex); err != nil {
+		return false, err
 	}
 	// Control state is a recovery/admission fence even with FSM nosync enabled.
 	if err := batch.Commit(pebble.Sync); err != nil {
