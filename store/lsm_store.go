@@ -1142,8 +1142,8 @@ func (s *pebbleStore) SetMinRetainedTS(ts uint64) {
 	// (dbMu before mtx); the underlying setMinRetainedTSLocked writes to s.db.
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if _, held, err := s.readMVCCHistoryHold(); held || err != nil {
-		if err != nil {
+	if err := s.checkLocalHistoryReclamation(); err != nil {
+		if !errors.Is(err, ErrMVCCHistoryHeld) {
 			s.log.Error("failed to inspect MVCC history hold", "error", err)
 		}
 		return
@@ -2828,19 +2828,10 @@ func (s *pebbleStore) compact(ctx context.Context, minTS uint64, scanLimit int) 
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
-	if err := s.checkCompactionHistoryHold(); err != nil {
+	if err := s.checkLocalHistoryReclamation(); err != nil {
 		return err
 	}
 	return s.compactLocked(ctx, minTS, scanLimit)
-}
-
-func (s *pebbleStore) checkCompactionHistoryHold() error {
-	if _, held, err := s.readMVCCHistoryHold(); err != nil {
-		return err
-	} else if held {
-		return errors.WithStack(ErrMVCCHistoryHeld)
-	}
-	return nil
 }
 
 func (s *pebbleStore) compactLocked(ctx context.Context, minTS uint64, scanLimit int) error {

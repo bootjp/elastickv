@@ -111,6 +111,10 @@ func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, k
 			return false, errors.WithStack(err)
 		}
 		ts, _ := s.keys.exactVersion(it.Key(), key)
+		if ts == 0 {
+			// Timestamp zero is a control slot outside history plans and cursors.
+			break
+		}
 		bounds.scanned += versionExportSize(key, len(it.Value()))
 		row, err := s.decodeExportedPebbleVersion(it, key, ts, 0)
 		if err != nil {

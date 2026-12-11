@@ -73,6 +73,17 @@ func (s *pebbleStore) readMVCCHistoryHold() (mvccHistoryState, bool, error) {
 	return state, err == nil, err
 }
 
+// Call under maintenanceMu and dbMu. A committed hold and a local deletion
+// must serialize, including when the deletion is retried after a snapshot.
+func (s *pebbleStore) checkLocalHistoryReclamation() error {
+	if _, held, err := s.readMVCCHistoryHold(); err != nil {
+		return err
+	} else if held {
+		return errors.WithStack(ErrMVCCHistoryHeld)
+	}
+	return nil
+}
+
 // Verify the received generation's own retention state. The active FSM's
 // watermarks are irrelevant once the candidate becomes the selected view.
 func (s *pebbleStore) verifySnapshotMVCCHistoryHold(db pebble.Reader, index uint64) error {

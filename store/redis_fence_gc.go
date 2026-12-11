@@ -386,6 +386,9 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.checkLocalHistoryReclamation(); err != nil {
+		return err
+	}
 
 	progress, err := s.redisFenceGCProgressWith(s.db)
 	if err != nil || progress.ReadFloor == 0 {

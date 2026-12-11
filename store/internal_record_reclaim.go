@@ -59,6 +59,9 @@ func (s *pebbleStore) ReclaimInternalRecord(ctx context.Context, expected Intern
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.checkLocalHistoryReclamation(); err != nil {
+		return InternalRecordReclaimUnchanged, err
+	}
 
 	_, retainedTS := s.compactionWatermarks()
 	if expected.CommitTS > retainedTS {

@@ -276,6 +276,9 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.checkLocalHistoryReclamation(); err != nil {
+		return result, err
+	}
 
 	batch := s.db.NewBatch()
 	defer func() { err = errors.Join(err, errors.WithStack(batch.Close())) }()
