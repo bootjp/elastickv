@@ -130,6 +130,46 @@ func TestLegacyRedisFenceApplyProofIgnoresReplicaHistory(t *testing.T) {
 	}
 }
 
+func TestLegacyRedisFenceGCHistoryHold(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := newLegacyFenceProofStore(t)
+	fence := RedisFenceRetirement{Key: []byte("!redis|txn-wide-set|held"), CommitTS: 2}
+	require.NoError(t, st.ApplyMutationsRaftAt(ctx, []*KVPairMutation{
+		{Op: OpTypePut, Key: fence.Key},
+	}, nil, 1, fence.CommitTS, 10))
+	hold := prepareTestHistoryHold(t, st)
+	batch := LegacyRedisFenceBatch{
+		PlanID: [32]byte{1}, Digest: [32]byte{2}, End: 1,
+		CaptureAppliedIndex: 10, CaptureThrough: 2, RetainedThrough: 2,
+		ProtectionIndex: 12, EligibleMask: 1, Candidates: []RedisFenceRetirement{fence},
+	}
+	apply := func(index uint64) error {
+		return st.ApplyRaftEntry(ctx, index, func(tx context.Context) error {
+			_, err := st.StageLegacyRedisFenceGC(tx, batch)
+			return err
+		})
+	}
+	require.ErrorIs(t, apply(13), ErrMVCCHistoryHeld)
+	receipt, err := st.LegacyRedisFenceReceipt(ctx, batch.PlanID)
+	require.NoError(t, err)
+	require.Empty(t, receipt)
+	progress, err := st.RedisFenceGCProgress(ctx)
+	require.NoError(t, err)
+	require.Empty(t, progress)
+	obs, err := st.InspectLegacyRedisFence(ctx, fence, 2, 2)
+	require.NoError(t, err)
+	require.Equal(t, LegacyRedisFenceEligible, obs.Verdict)
+
+	_, err = st.ApplyMVCCHistoryHold(ctx, 14, hold, MVCCHistoryRelease)
+	require.NoError(t, err)
+	batch.ProtectionIndex = 14
+	require.NoError(t, apply(15))
+	receipt, err = st.LegacyRedisFenceReceipt(ctx, batch.PlanID)
+	require.NoError(t, err)
+	require.Equal(t, LegacyRedisFenceReceipt{Next: 1, Digest: batch.Digest, Retired: 1}, receipt)
+}
+
 func newLegacyFenceProofStore(t *testing.T) *pebbleStore {
 	t.Helper()
 	opened, err := NewPebbleStore(t.TempDir())

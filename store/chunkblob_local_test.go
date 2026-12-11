@@ -199,13 +199,27 @@ func TestChunkBlobReclamationRespectsMVCCHistoryHold(t *testing.T) {
 			require.True(t, plan.Done)
 			require.Empty(t, plan.Versions, "the replicated plan must not depend on peer-local blobs")
 
+			opts.AppliedIndex = 14
+			payload := []byte("payload")
+			supplied := plan
+			supplied.Versions = []MVCCCleanupVersion{{
+				Key: blobKey, CommitTS: 1, AnchorTS: 2, Bytes: versionExportSize(blobKey, len(payload)),
+				Digest:       MVCCPromotionDigest(MVCCVersion{Key: blobKey, CommitTS: 1, Value: payload}),
+				AnchorDigest: MVCCPromotionDigest(MVCCVersion{Key: blobKey, CommitTS: 2, Value: payload}),
+			}}
+			_, err = st.ApplyMVCCCleanupPlan(ctx, opts, supplied)
+			require.ErrorIs(t, err, ErrStaleMVCCCleanupPlan)
+			index, found, err := st.LastAppliedIndex()
+			require.NoError(t, err)
+			require.True(t, found)
+			require.EqualValues(t, 13, index)
+
 			deleted, err := st.DeleteChunkBlobIfUnchanged(ctx, sha, 2)
 			require.ErrorIs(t, err, ErrMVCCHistoryHeld)
 			require.False(t, deleted)
 			present, err := st.CommittedVersionAt(ctx, blobKey, 1)
 			require.NoError(t, err)
 			require.True(t, present)
-			opts.AppliedIndex = 14
 			_, err = st.ApplyMVCCCleanupPlan(ctx, opts, plan)
 			require.NoError(t, err)
 			_, err = st.ApplyMVCCHistoryHold(ctx, 15, hold, MVCCHistoryRelease)
