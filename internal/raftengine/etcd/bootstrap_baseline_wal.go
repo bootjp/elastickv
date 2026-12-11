@@ -149,6 +149,12 @@ func verifyWALSegmentName(dir, name string) (uint64, error) {
 }
 
 func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) (uint32, error) {
+	return readObservedBaselineSegment(path, image, priorCRC, nil, image.finishSegment)
+}
+
+func readObservedBaselineSegment(path string, image *baselineWALImage, priorCRC uint32,
+	observe func(*walpb.Record, int64) error, finish func(*os.File, int64, bool) error,
+) (uint32, error) {
 	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, errors.WithStack(err)
@@ -160,13 +166,18 @@ func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) 
 		record := &walpb.Record{}
 		err := d.Decode(record)
 		if errors.Is(err, io.EOF) {
-			return d.LastCRC(), image.finishSegment(f, d.LastOffset(), first)
+			return d.LastCRC(), finish(f, d.LastOffset(), first)
 		}
 		if err != nil {
 			return 0, errors.WithStack(err)
 		}
 		if err := consumeBaselineSegmentRecord(image, d, record, first, priorCRC); err != nil {
 			return 0, err
+		}
+		if observe != nil {
+			if err := observe(record, d.LastOffset()); err != nil {
+				return 0, err
+			}
 		}
 		first = false
 	}

@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
+	raft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -335,6 +337,116 @@ func TestMVCCWALRedoRejectsChangedPreparationBeforeTouchingWAL(t *testing.T) {
 	boundary, _, err := readMVCCWALRecoveryBoundary(t.Context(), dir)
 	require.NoError(t, err)
 	require.Equal(t, initial.Boundary, boundary)
+}
+
+func TestMVCCWALReadyReusesAuthenticatedSnapshotBase(t *testing.T) {
+	dir := t.TempDir()
+	j, storage := openMVCCWALTestJournal(t, dir)
+	before := j.current.Boundary
+	index := before.Commit + 1
+	state := &raftpb.HardState{Term: proto.Uint64(before.Term), Vote: proto.Uint64(before.Vote), Commit: proto.Uint64(index)}
+	require.NoError(t, storage.Save(state, []*raftpb.Entry{testMVCCWALEntry(index, before.Term, "checkpoint entry")}))
+	fsmDir := filepath.Join(dir, fsmSnapDirName)
+	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: []byte("immutable FSM payload")}, fsmDir, index)
+	require.NoError(t, err)
+	require.NoError(t, storage.SaveSnap(&raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(index), Term: proto.Uint64(before.Term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+		},
+		Data: encodeSnapshotToken(index, crc),
+	}))
+	base := j.current.Boundary.BaseDigest
+
+	// Hide the authenticated payload to detect any attempt to reopen it.
+	// A fresh recovery must still require the file.
+	path := fsmSnapPath(fsmDir, index)
+	require.NoError(t, os.Rename(path, path+".hidden"))
+	require.NoError(t, persistReadyToWAL(storage, raft.Ready{
+		Entries: []*raftpb.Entry{testMVCCWALEntry(index+1, before.Term, "new tail")},
+	}))
+	state.Term = proto.Uint64(before.Term + 1)
+	require.NoError(t, persistReadyToWAL(storage, raft.Ready{
+		HardState: state,
+		Entries:   []*raftpb.Entry{testMVCCWALEntry(index+1, state.GetTerm(), "replacement tail")},
+	}))
+	state.Commit = proto.Uint64(index + 1)
+	require.NoError(t, persistReadyToWAL(storage, raft.Ready{HardState: state}))
+	require.Equal(t, base, j.current.Boundary.BaseDigest)
+	require.Equal(t, index+1, j.current.Boundary.Commit)
+	require.NoError(t, storage.Close())
+	require.Error(t, j.recover(t.Context(), nil))
+	require.NoError(t, os.Rename(path+".hidden", path))
+	require.NoError(t, j.recover(t.Context(), nil))
+	require.Equal(t, base, j.current.Boundary.BaseDigest)
+	require.Equal(t, index+1, j.current.Boundary.Commit)
+	require.Equal(t, "replacement tail", string(j.log[0].GetData()))
+}
+
+func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
+	for _, syncFails := range []bool{false, true} {
+		name := "success"
+		if syncFails {
+			name = "failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			j, storage := openMVCCWALTestJournal(t, t.TempDir())
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			before := j.current
+			state := &raftpb.HardState{Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit)}
+			syncFailure := errors.New("injected WAL sync failure")
+			writeCalled := false
+			err := j.save(state, nil, func(*raftpb.HardState, []*raftpb.Entry) error {
+				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+				writeCalled = true
+				return nil
+			}, func() error {
+				require.True(t, writeCalled)
+				require.Equal(t, before, j.current)
+				// Defer the write to the sync seam so an early read would
+				// observe only the prior HardState.
+				require.NoError(t, storage.Storage.Save(state, nil))
+				if syncFails {
+					return syncFailure
+				}
+				return storage.Storage.Sync()
+			})
+			if syncFails {
+				require.ErrorIs(t, err, syncFailure)
+				require.Equal(t, before, j.current)
+				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+				require.True(t, j.pending)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, state.GetTerm(), j.current.Boundary.Term)
+			require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+		})
+	}
+}
+
+func TestMVCCWALSaveRejectsChangedPreviousPadding(t *testing.T) {
+	j, storage := openMVCCWALTestJournal(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	before := j.current
+	state := &raftpb.HardState{Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit)}
+	err := j.save(state, nil, storage.Storage.Save, func() error {
+		path := filepath.Join(j.dir, walDirName, before.Boundary.FirstSegment)
+		file, err := os.OpenFile(path, os.O_RDWR, 0)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, file.Close()) }()
+		var frame [8]byte
+		_, err = file.ReadAt(frame[:], 0)
+		require.NoError(t, err)
+		// The first native CRC record has padding outside the record CRC.
+		require.Positive(t, frame[7]&7)
+		size := int64(binary.LittleEndian.Uint64(frame[:]) & ((1 << 56) - 1))
+		_, err = file.WriteAt([]byte{1}, 8+size)
+		require.NoError(t, err)
+		return storage.Storage.Sync()
+	})
+	require.ErrorContains(t, err, "previous WAL bytes differ")
+	require.Equal(t, before, j.current)
+	require.True(t, j.pending)
 }
 
 func TestMVCCWALCommitRejectsDifferentFullHardState(t *testing.T) {

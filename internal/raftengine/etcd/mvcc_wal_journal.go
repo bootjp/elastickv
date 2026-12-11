@@ -86,7 +86,7 @@ func (j *mvccWALJournal) prepare(ctx context.Context, state *raftpb.HardState, e
 		return p, err
 	}
 	marshal := proto.MarshalOptions{Deterministic: true}
-	if state != nil {
+	if !raftHardStateEmpty(state) {
 		p.State, err = marshal.Marshal(state)
 		if err != nil {
 			return p, errors.WithStack(err)
@@ -219,10 +219,11 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 	if err := sync(); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := syncDir(filepath.Join(j.dir, walDirName)); err != nil {
+	walDir := filepath.Join(j.dir, walDirName)
+	if err := syncDir(walDir); err != nil {
 		return err
 	}
-	observed, retained, err := j.readPreparedResult(ctx, filepath.Join(j.dir, walDirName), p)
+	observed, retained, err := j.readSynchronizedPreparation(ctx, walDir, p)
 	if err != nil {
 		return err
 	}
@@ -231,6 +232,13 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 	}
 	j.pending = false
 	return nil
+}
+
+func (j *mvccWALJournal) readSynchronizedPreparation(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALRecoveryBoundary, []*raftpb.Entry, error) {
+	if len(p.Snapshot) == 0 {
+		return readMVCCWALSave(ctx, walDir, j.current.Boundary, p)
+	}
+	return j.readPreparedResult(ctx, walDir, p)
 }
 
 func (j *mvccWALJournal) readPreparedResult(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALRecoveryBoundary, []*raftpb.Entry, error) {
