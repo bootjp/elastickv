@@ -4,12 +4,14 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/json"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
+	"pgregory.net/rapid"
 )
 
 func TestProtectedLearnerGrantBindsSessionAndParticipation(t *testing.T) {
@@ -58,4 +60,76 @@ func grantTestIdentity(t *testing.T, id uint64) (peersession.Node, ed25519.Priva
 	der, err := x509.MarshalPKIXPublicKey(pub)
 	require.NoError(t, err)
 	return peersession.Node{Cluster: raftbootstrap.UUID{3}, Member: id, Address: "node:1234", Key: sha256.Sum256(der)}, private
+}
+
+func TestSignedLearnerGrantRecordCodecProperty(t *testing.T) {
+	t.Parallel()
+	leader, leaderKey := grantTestIdentity(t, 1)
+	learner, learnerKey := grantTestIdentity(t, 2)
+	rapid.Check(t, func(t *rapid.T) {
+		group := rapid.Uint64().Draw(t, "group")
+		position := rapid.Uint64().Draw(t, "index")
+		route := learnerGrantRoute{
+			Group: group, Leader: leader, Candidate: learner,
+			Session: grantPropertyDigest(t, "session"), LeaderBoot: grantPropertyDigest(t, "leader boot"),
+			CandidateBoot: grantPropertyDigest(t, "candidate boot"), Challenge: grantPropertyDigest(t, "challenge"),
+		}
+		request := raftengine.LearnerSnapshotRequest{
+			Group: group, Peer: learner.Member, Lineage: learner.Cluster,
+			AddedIndex: position, Minimum: position, Participation: grantPropertyDigest(t, "participation"),
+		}
+		signedRequest := checkSignedLearnerRecord(t, learnerGrantRequest{Route: route, Request: request}, learnerKey, learner.Key)
+		term := rapid.Uint64().Draw(t, "term")
+		configuration := raftbootstrap.Configuration{Index: position,
+			State:   raftbootstrap.ConfState{Voters: []uint64{leader.Member}, Learners: []uint64{learner.Member}},
+			Members: []raftbootstrap.Member{grantMember(leader), grantMember(learner)}}
+		grant := learnerGrantRecord{
+			Route: route, Nonce: grantPropertyDigest(t, "offer nonce"), SignedRequest: sha256.Sum256(signedRequest),
+			Term: term, Barrier: position, Configuration: configuration,
+			Policy: grantPropertyDigest(t, "policy"), Preparation: grantPropertyDigest(t, "preparation"),
+			Floor: raftbootstrap.Floor{ActivationIndex: position, Generation: rapid.Uint64().Draw(t, "generation")},
+			Add: raftengine.ProtectedLearnerAdd{
+				Request: request, After: configuration, BeforePolicy: grantPropertyDigest(t, "prior policy"),
+				AfterPolicy: grantPropertyDigest(t, "resulting policy"),
+				Entry: raftbootstrap.EntryIdentity{Cluster: learner.Cluster, Group: group, Index: position,
+					Term: term, Digest: grantPropertyDigest(t, "entry digest")},
+				Change: raftbootstrap.MembershipChangeContext{Transition: raftbootstrap.TransitionAddLearner, Candidate: grantMember(learner)},
+			},
+		}
+		checkSignedLearnerRecord(t, grant, leaderKey, leader.Key)
+	})
+}
+
+func grantPropertyDigest(t *rapid.T, label string) [32]byte {
+	t.Helper()
+	var digest [32]byte
+	copy(digest[:], rapid.SliceOfN(rapid.Byte(), len(digest), len(digest)).Draw(t, label))
+	return digest
+}
+
+func checkSignedLearnerRecord[T learnerGrantRequest | learnerGrantRecord](t *rapid.T, record T, key ed25519.PrivateKey, pin raftbootstrap.Digest) []byte {
+	t.Helper()
+	encoded, err := encodeLearnerRecord(record, key, pin)
+	require.NoError(t, err)
+	decoded, err := decodeLearnerRecord[T](encoded, pin)
+	require.NoError(t, err)
+	require.Equal(t, record, decoded)
+	_, err = decodeLearnerRecord[T](append([]byte{' '}, encoded...), pin)
+	require.ErrorIs(t, err, peersession.ErrFormat)
+
+	var envelope signedLearnerRecord
+	require.NoError(t, json.Unmarshal(encoded, &envelope))
+	envelope.Body = append(envelope.Body[:len(envelope.Body)-1], []byte(`,"Unknown":true}`)...)
+	tampered, err := json.Marshal(envelope)
+	require.NoError(t, err)
+	_, err = decodeLearnerRecord[T](tampered, pin)
+	require.ErrorIs(t, err, peersession.ErrDenied)
+
+	envelope.Signature, err = raftbootstrap.SignLearnerCatchup(key, envelope.Body, pin)
+	require.NoError(t, err)
+	noncanonical, err := json.Marshal(envelope)
+	require.NoError(t, err)
+	_, err = decodeLearnerRecord[T](noncanonical, pin)
+	require.ErrorIs(t, err, peersession.ErrFormat)
+	return encoded
 }

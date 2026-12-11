@@ -80,7 +80,7 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	_, err = recovery.ProtectedLearnerIdentity(wrong)
 	require.Error(t, err)
 
-	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
 	require.NoError(t, err)
 	defer func() {
 		if st != nil {
@@ -131,7 +131,7 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		engine, st = nil, nil
 		recovery, err = OpenMVCCRecovery(dir, provisionDir, request.Group, request.Peer, owner)
 		require.NoError(t, err)
-		st, err = store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+		st, err = store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
 		require.NoError(t, err)
 		cfg.StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify,
 			kv.WithRaftBootstrapIdentity(intent.Identity.Cluster, intent.Identity.Group))

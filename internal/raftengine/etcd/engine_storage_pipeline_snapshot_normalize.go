@@ -21,18 +21,19 @@ const (
 // snapshot.Data; the owner reads it after the actual completion. Recovery never
 // captures the selected inline body: its existing Raft file is streamed instead.
 type pipelineSnapshotNormalization struct {
-	snapshot  *raftpb.Snapshot
-	inline    []byte
-	path      string
-	env       pipelineConfigurationEnvironment
-	files     *pipelineSnapshotFiles
-	plan      *pipelineSnapshotPlan
-	permit    *storageWorkPermit
-	index     uint64
-	install   bool
-	recovered bool
-	queued    bool
-	wasToken  bool
+	snapshot           *raftpb.Snapshot
+	inline             []byte
+	path               string
+	env                pipelineConfigurationEnvironment
+	files              *pipelineSnapshotFiles
+	plan               *pipelineSnapshotPlan
+	permit             *storageWorkPermit
+	index              uint64
+	install            bool
+	keepRecoverySource bool
+	recovered          bool
+	queued             bool
+	wasToken           bool
 }
 
 func (e *Engine) newPipelineNormalization(source *raftpb.Snapshot, env pipelineConfigurationEnvironment,
@@ -101,7 +102,7 @@ func (e *Engine) queuePipelineNormalization(n *pipelineSnapshotNormalization) er
 			if err := writePipelineNormalizedSnapshot(n); err != nil {
 				return nil, err
 			}
-			if n.install && !n.wasToken {
+			if n.install && !n.wasToken && !n.keepRecoverySource {
 				if n.recovered {
 					return nil, persistPipelineRecoveredSnapshot(persist, n)
 				}
@@ -146,8 +147,10 @@ func writePipelineNormalizedSnapshot(n *pipelineSnapshotNormalization) error {
 		}
 		return errors.WithStack(reader.Close())
 	}
-	if err := n.files.prepare(n.env, n.index); err != nil {
-		return err
+	if !n.keepRecoverySource {
+		if err := n.files.prepare(n.env, n.index); err != nil {
+			return err
+		}
 	}
 	var source Snapshot = pipelineInlineSnapshot(n.inline)
 	if n.path != "" {

@@ -292,15 +292,16 @@ type pebbleStore struct {
 	// see WithEncryption. Once wired, cipher and nonceFactory MUST
 	// outlive the store (the keystore behind cipher is itself
 	// copy-on-write so rotation does not break this invariant).
-	cipher                 *encryption.Cipher
-	nonceFactory           NonceFactory
-	activeStorageKeyID     ActiveStorageKeyID
-	mvccResealEpoch        MVCCResealEpochProvider
-	snapshotTailCandidate  bool
-	snapshotTailStamp      *[]byte
-	snapshotTailDurableKey uint32
-	snapshotTailReseal     *mvccResealSession
-	protectedMVCC          *protectedMVCCMigration
+	cipher                  *encryption.Cipher
+	nonceFactory            NonceFactory
+	activeStorageKeyID      ActiveStorageKeyID
+	mvccResealEpoch         MVCCResealEpochProvider
+	snapshotTailResealEpoch MVCCSnapshotTailResealEpochProvider
+	snapshotTailCandidate   bool
+	snapshotTailStamp       *[]byte
+	snapshotTailDurableKey  uint32
+	snapshotTailReseal      *mvccResealSession
+	protectedMVCC           *protectedMVCCMigration
 	// storageEnvelopeActive is the Stage 6D-5 cutover gate (design
 	// doc §6.2). When wired, every write path that would otherwise
 	// emit a §4.1 envelope first consults this closure and falls
@@ -3622,9 +3623,15 @@ func (s *pebbleStore) Close() error {
 	// before we close the database.  Lock ordering: dbMu before mtx.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	return s.closeStoreDBLocked()
+}
+
+// closeStoreDBLocked requires exclusive dbMu and maintenanceMu ownership.
+func (s *pebbleStore) closeStoreDBLocked() error {
 	var err error
 	if s.db != nil {
 		err = s.db.Close()
+		s.db = nil
 	}
 	// Release this store's borrowed block-cache reference after Pebble has
 	// dropped its internal handle. The process base reference keeps the shared
@@ -3655,11 +3662,8 @@ func (s *pebbleStore) BlockCacheCapacityBytes() int64 {
 // return value is a freshly allocated *pebble.Metrics owned by the
 // caller.
 //
-// Returns nil only before the first Open has installed a DB or after a
-// failed Open left s.db unset; callers during an in-flight Restore block
-// on dbMu (which Restore holds exclusively) rather than observing nil,
-// and Close() does not clear s.db. Callers must still handle nil for the
-// pre-Open case.
+// Returns nil when no DB is installed. Callers block on dbMu during
+// Restore and startup verification.
 //
 // Safe for concurrent use: takes the dbMu read lock to protect against
 // Restore swapping the DB pointer.

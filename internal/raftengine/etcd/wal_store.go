@@ -359,11 +359,8 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 	}
 	committedReplayTarget := coldStartReplayTarget(selected.snapshot, selected.hardState)
 	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, committedReplayTarget)
-	if err == nil && effectiveApplied > committedReplayTarget {
-		err = errors.Newf("FSM applied index %d is ahead of WAL commit %d", effectiveApplied, committedReplayTarget)
-	}
 	if err == nil {
-		err = discardUncommittedSnapshotFiles(snapDir, fsmSnapDir, selected.hardState.GetCommit())
+		effectiveApplied, err = finalizeWALRecoveryPosition(fsm, selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
 	}
 	if err != nil {
 		if closeErr := selected.w.Close(); closeErr != nil {
@@ -400,6 +397,22 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 	}, nil
 }
 
+func finalizeWALRecoveryPosition(fsm StateMachine, selected *walRestoreState, applied, target uint64, snapDir, fsmSnapDir string) (uint64, error) {
+	if etcdraft.IsEmptySnap(&selected.snapshot) && requiresStartupReplay(fsm) {
+		if reader, ok := fsm.(raftengine.AppliedIndexReader); ok {
+			have, _, err := reader.LastAppliedIndex()
+			if err != nil {
+				return 0, errors.WithStack(err)
+			}
+			applied = have
+		}
+	}
+	if applied > target {
+		return 0, errors.Newf("FSM applied index %d is ahead of WAL commit %d", applied, target)
+	}
+	return applied, discardUncommittedSnapshotFiles(snapDir, fsmSnapDir, selected.hardState.GetCommit())
+}
+
 // A crash can leave a snapshot and its WAL marker on disk before HardState
 // publishes the new commit. Remove its files while the old commit still
 // identifies it as uncommitted. A later, unrelated commit must never make the
@@ -414,7 +427,7 @@ func recoverWALSnapshot(logger *zap.Logger, selected *walRestoreState, image *ba
 		if journal != nil && journal.current.Binding != journal.certificate.binding {
 			effectiveApplied, err = recoverSelectedMVCCSnapshot(fsm, selected, committedReplayTarget, fsmSnapDir, journal.current.Boundary)
 		} else {
-			effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger)
+			effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger, journal)
 		}
 	}
 	return effectiveApplied, externalValidated, err
@@ -441,7 +454,9 @@ func discardUncommittedSnapshotFiles(snapDir, fsmSnapDir string, commit uint64) 
 	return errors.Join(syncDir(snapDir), syncDirIfExists(fsmSnapDir))
 }
 
-func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, target uint64, dir string, obs raftengine.ColdStartObserver, logger *zap.Logger) (uint64, bool, error) {
+func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, target uint64, dir string,
+	obs raftengine.ColdStartObserver, logger *zap.Logger, journal *mvccWALJournal,
+) (uint64, bool, error) {
 	if selected == nil || selected.w == nil {
 		return 0, false, errors.Wrap(ErrExternalSnapshotRestoreOrigin, "restore requires WAL-selected state")
 	}
@@ -459,8 +474,25 @@ func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, targ
 			return 0, false, err
 		}
 	}
-	index, err := restoreSnapshotState(fsm, snapshot, target, dir, obs, logger)
+	if marker != nil {
+		journal = nil // External restore keeps its original validation path.
+	}
+	index, err := restoreAuthenticatedOrLegacySnapshot(fsm, snapshot, target, dir, obs, logger, journal)
 	return index, false, err
+}
+
+func restoreAuthenticatedOrLegacySnapshot(fsm StateMachine, snapshot raftpb.Snapshot, target uint64, dir string,
+	obs raftengine.ColdStartObserver, logger *zap.Logger, journal *mvccWALJournal,
+) (uint64, error) {
+	index, err := recoverMigratedInlineSnapshotHeader(fsm, snapshot, target, journal)
+	if err != nil {
+		return 0, err
+	}
+	if index != 0 {
+		reportColdStart(obs, logger, coldStartSkip, snapshotIndex(&snapshot), target, index)
+		return index, nil
+	}
+	return restoreSnapshotState(fsm, snapshot, target, dir, obs, logger)
 }
 
 // reportColdStartExecute emits the executed-arm of the cold-start

@@ -320,12 +320,7 @@ func (w *baselineWALImage) consumeEntry(data []byte) error {
 	if err != nil {
 		return err
 	}
-	for index := range w.entries {
-		if index >= entry.GetIndex() {
-			delete(w.entries, index)
-			delete(w.entryDigests, index)
-		}
-	}
+	w.truncateEntriesFrom(entry.GetIndex())
 	if w.entrySequence != nil {
 		w.witnessBaselineEntry(entry, kind)
 	}
@@ -334,6 +329,15 @@ func (w *baselineWALImage) consumeEntry(data []byte) error {
 	}
 	w.entries[entry.GetIndex()] = entry
 	return nil
+}
+
+func (w *baselineWALImage) truncateEntriesFrom(firstIndex uint64) {
+	for index := range w.entries {
+		if index >= firstIndex {
+			delete(w.entries, index)
+			delete(w.entryDigests, index)
+		}
+	}
 }
 
 func (w *baselineWALImage) witnessBaselineEntry(entry *raftpb.Entry, kind byte) {

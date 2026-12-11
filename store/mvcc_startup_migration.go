@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -42,12 +44,55 @@ func (s *pebbleStore) CompleteMVCCStartupMigration(ctx context.Context, cut MVCC
 		return err
 	}
 	if s.keys == pebbleMemComparableKeys {
-		if s.protectedMVCC != nil {
-			return s.verifyProtectedMVCCStartup(ctx, cut)
+		if err := s.reopenRecoveredV2(ctx, cut); err != nil {
+			return err
 		}
-		return nil
+		return s.recoverMVCCStartupReplay(ctx, cut)
 	}
 	return s.convertActiveMemComparable(ctx, cut)
+}
+
+// The caller holds maintenanceMu, applyMu, dbMu and mtx throughout. The
+// recovery owner keeps snapshot capture and ingress stopped until this returns.
+func (s *pebbleStore) reopenRecoveredV2(ctx context.Context, cut MVCCStartupCut) error {
+	if err := s.db.Flush(); err != nil {
+		return errors.Wrap(err, "flush recovered v2 FSM")
+	}
+	if err := s.closeStoreDBLocked(); err != nil {
+		return errors.Wrap(err, "close recovered v2 FSM")
+	}
+	if err := s.verifyRecoveredV2(ctx, cut); err != nil {
+		return errors.Wrap(err, "verify recovered v2 FSM")
+	}
+	// Nothing was applied while the DB was closed, so the in-memory store
+	// metadata still describes the verified cut.
+	return errors.Wrap(s.reopenStoreDB(s.dir), "reopen verified v2 FSM for runtime")
+}
+
+func (s *pebbleStore) verifyRecoveredV2(ctx context.Context, cut MVCCStartupCut) (err error) {
+	format, err := detectPebbleKeyFormat(s.dir)
+	if err != nil {
+		return err
+	}
+	if format != pebbleMemComparableKeys {
+		return errors.New("persisted MVCC key format does not match the recovered v2 store")
+	}
+	db, err := openMigrationDB(s.dir, format.comparer(), true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	index, err := migrationAppliedIndex(db, format.meta(metaAppliedIndexBytes))
+	if err != nil {
+		return err
+	}
+	if index != cut.Commit {
+		return errors.New("reopened FSM applied index differs from the verified Raft commit")
+	}
+	if s.protectedMVCC != nil {
+		return s.verifyProtectedMVCCStartup(ctx, db, cut)
+	}
+	return nil
 }
 
 func validMVCCStartupCut(cut MVCCStartupCut) bool {
@@ -152,62 +197,79 @@ func (s *pebbleStore) RequiresMVCCStartupVerification() bool {
 	return s.keys == pebbleMemComparableKeys
 }
 
-// OpenWaitingRaftPebbleStore opens the v2 FSM of a provisioned learner. Only
-// the Raft owner can publish it after verifying the matching WAL receipt.
-func OpenWaitingRaftPebbleStore(dir string, options ...PebbleStoreOption) (MVCCStore, error) {
+const waitingMVCCFSMStage = "learner-initial"
+
+var waitingMVCCFSMEnrollmentKey = pebbleMemComparableKeys.meta([]byte("mvcc-waiting-fsm-enrollment"))
+
+// OpenWaitingRaftPebbleStore opens an enrolled learner's FSM, including an
+// installed snapshot on a later restart. Only a missing image is initialized
+// with the independently authenticated enrollment binding. The Raft owner
+// verifies which generation to admit after WAL recovery.
+func OpenWaitingRaftPebbleStore(dir string, binding [sha256.Size]byte, options ...PebbleStoreOption) (MVCCStore, error) {
+	if binding == [sha256.Size]byte{} {
+		return nil, errors.New("waiting learner FSM enrollment binding is required")
+	}
 	if err := recoverPebbleRestoreBackup(dir); err != nil {
 		return nil, err
 	}
-	format, err := detectPebbleKeyFormat(dir)
-	if err != nil {
-		return nil, err
-	}
-	if format != pebbleMemComparableKeys {
-		if err := createWaitingMVCCFSM(dir, options); err != nil {
+	info, err := atomicdir.Lstat(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if err := createWaitingMVCCFSM(dir, binding, options); err != nil {
 			return nil, err
 		}
+	case err != nil:
+		return nil, errors.WithStack(err)
+	case !info.IsDir():
+		return nil, errors.New("waiting learner FSM path is not a directory")
 	}
 	return newPebbleStoreInFormat(dir, pebbleMemComparableKeys, options...)
 }
 
-func createWaitingMVCCFSM(dir string, options []PebbleStoreOption) error {
-	files, err := os.ReadDir(dir)
-	if err != nil && !os.IsNotExist(err) {
-		return errors.WithStack(err)
-	}
-	if len(files) != 0 {
-		return errors.New("waiting learner cannot adopt an existing FSM")
-	}
-	stage, err := makeSiblingTempDir(dir, "learner-initial")
+func createWaitingMVCCFSM(dir string, binding [sha256.Size]byte, options []PebbleStoreOption) error {
+	stage, err := makeSiblingTempDir(dir, waitingMVCCFSMStage)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	defer func() { _ = atomicdir.RemoveAll(stage) }()
 	var settings pebbleStore
 	for _, option := range options {
 		option(&settings)
 	}
 	err = writeSnapshotCandidate(stage, pebbleMemComparableKeys, settings.cipher != nil, func(db *pebble.DB) error {
-		return errors.WithStack(db.LogData(nil, pebble.Sync))
+		return errors.WithStack(db.Set(waitingMVCCFSMEnrollmentKey, binding[:], pebble.Sync))
 	})
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(stage, dir); err != nil {
+	if err := atomicdir.RenameSibling(stage, dir); err != nil {
 		return errors.WithStack(err)
 	}
 	return syncPebbleDirectory(filepath.Dir(dir))
 }
 
-func (s *pebbleStore) VerifyMVCCWaitingFSM() error {
+func (s *pebbleStore) VerifyMVCCWaitingFSM(binding [sha256.Size]byte) error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if s.keys != pebbleMemComparableKeys || binding == [sha256.Size]byte{} {
+		return errors.New("waiting learner requires a v2 FSM with an authenticated enrollment")
+	}
 	iter, err := s.db.NewIter(nil)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer iter.Close()
-	if s.keys != pebbleMemComparableKeys || iter.First() {
+	if !iter.First() || !bytes.Equal(iter.Key(), waitingMVCCFSMEnrollmentKey) {
+		return errors.Join(errors.New("waiting learner FSM enrollment evidence is missing"), iter.Error())
+	}
+	value, err := iter.ValueAndErr()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !hmac.Equal(value, binding[:]) {
+		return errors.New("waiting learner FSM enrollment differs from the authenticated WAL receipt")
+	}
+	if iter.Next() {
 		return errors.New("waiting learner requires an empty v2 FSM")
 	}
 	return errors.WithStack(iter.Error())

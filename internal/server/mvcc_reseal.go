@@ -120,21 +120,40 @@ func requireExternalMVCCResealPath(path, raftDir string) error {
 
 func (c mvccResealConfig) provider(keys *encryption.Keystore, replica, group uint64) store.MVCCResealEpochProvider {
 	return func(ctx context.Context, activation store.MVCCActivation, purpose encryption.MVCCResealPurpose) (*encryption.MVCCResealReservation, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, errors.WithStack(err)
-		}
 		target := encryption.MVCCResealTarget{Replica: replica, Group: group, Lineage: activation.Lineage, Purpose: purpose}
-		if activation.Group != group {
-			return nil, errors.New("MVCC reseal activation identifies a different Raft group")
+		grant, err := c.grantFor(ctx, activation, target)
+		if err != nil {
+			return nil, err
 		}
-		match := slices.IndexFunc(c.Grants, func(g mvccResealGrant) bool { return g.Grant.Target == target })
-		if match < 0 {
-			return nil, errors.New("no signed MVCC reseal grant for the verified activation and requested operation")
-		}
-		grant := c.Grants[match]
 		reservation, err := encryption.ReserveMVCCResealEpoch(c.LedgerDir, c.LedgerKey, c.GrantSigner, keys, grant.KeyID, grant.Grant, target)
 		return reservation, errors.WithStack(err)
 	}
+}
+
+func (c mvccResealConfig) snapshotTailProvider(replica, group uint64) store.MVCCSnapshotTailResealEpochProvider {
+	return func(ctx context.Context, activation store.MVCCActivation, cipher *encryption.Cipher) (*encryption.MVCCResealReservation, error) {
+		target := encryption.MVCCResealTarget{Replica: replica, Group: group, Lineage: activation.Lineage, Purpose: encryption.MVCCResealRestore}
+		grant, err := c.grantFor(ctx, activation, target)
+		if err != nil {
+			return nil, err
+		}
+		reservation, err := cipher.ReserveMVCCResealEpoch(c.LedgerDir, c.LedgerKey, c.GrantSigner, grant.KeyID, grant.Grant, target)
+		return reservation, errors.WithStack(err)
+	}
+}
+
+func (c mvccResealConfig) grantFor(ctx context.Context, activation store.MVCCActivation, target encryption.MVCCResealTarget) (mvccResealGrant, error) {
+	if err := ctx.Err(); err != nil {
+		return mvccResealGrant{}, errors.WithStack(err)
+	}
+	if activation.Group != target.Group {
+		return mvccResealGrant{}, errors.New("MVCC reseal activation identifies a different Raft group")
+	}
+	match := slices.IndexFunc(c.Grants, func(g mvccResealGrant) bool { return g.Grant.Target == target })
+	if match < 0 {
+		return mvccResealGrant{}, errors.New("no signed MVCC reseal grant for the verified activation and requested operation")
+	}
+	return c.Grants[match], nil
 }
 
 func (c mvccResealConfig) verifyOldRegistrations(sidecarPath string, registry encryption.WriterRegistryStore) error {

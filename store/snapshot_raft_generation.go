@@ -17,6 +17,14 @@ type snapshotCandidateTail struct {
 	apply  func(MVCCStore) error
 }
 
+type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher) (*encryption.MVCCResealReservation, error)
+
+// WithMVCCSnapshotTailResealEpochProvider supplies durable restore reservations
+// against the isolated cipher used to replay a received snapshot's suffix.
+func WithMVCCSnapshotTailResealEpochProvider(reserve MVCCSnapshotTailResealEpochProvider) PebbleStoreOption {
+	return func(s *pebbleStore) { s.snapshotTailResealEpoch = reserve }
+}
+
 func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(MVCCStore) error, complete func() error,
 ) error {
@@ -28,19 +36,7 @@ func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commi
 }
 
 func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
-	candidate, err := newPebbleStoreInFormat(dir, s.keys, func(candidate *pebbleStore) {
-		candidate.log = s.log
-		candidate.snapshotTailCandidate = true
-		candidate.snapshotTailStamp = stamp
-		if s.activeStorageKeyID != nil {
-			candidate.snapshotTailDurableKey, _ = s.activeStorageKeyID()
-		}
-		candidate.cipher, candidate.nonceFactory, candidate.activeStorageKeyID = s.cipher, s.nonceFactory, s.activeStorageKeyID
-		candidate.storageEnvelopeActive, candidate.storageEnvelopeV2Active = s.storageEnvelopeActive, s.storageEnvelopeV2Active
-		candidate.mvccResealEpoch = s.mvccResealEpoch
-		candidate.redisKeyIndex = s.redisKeyIndex
-		candidate.fsmApplyWriteOpts = pebble.Sync
-	})
+	candidate, err := newPebbleStoreInFormat(dir, s.keys, s.snapshotTailOptions(stamp))
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +58,25 @@ func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandid
 		return nil, errors.New("applied index differs from the snapshot candidate commit")
 	}
 	return &observed, nil
+}
+
+func (s *pebbleStore) snapshotTailOptions(stamp *[]byte) PebbleStoreOption {
+	return func(candidate *pebbleStore) {
+		candidate.log = s.log
+		candidate.snapshotTailCandidate = true
+		candidate.snapshotTailStamp = stamp
+		if s.activeStorageKeyID != nil {
+			candidate.snapshotTailDurableKey, _ = s.activeStorageKeyID()
+		}
+		candidate.cipher, candidate.nonceFactory, candidate.activeStorageKeyID = s.cipher, s.nonceFactory, s.activeStorageKeyID
+		candidate.storageEnvelopeActive, candidate.storageEnvelopeV2Active = s.storageEnvelopeActive, s.storageEnvelopeV2Active
+		candidate.mvccResealEpoch = s.mvccResealEpoch
+		candidate.snapshotTailResealEpoch = s.snapshotTailResealEpoch
+		candidate.sstIngestSnapshots = s.sstIngestSnapshots
+		candidate.sstIngestTargetFileBytes = s.sstIngestTargetFileBytes
+		candidate.redisKeyIndex = s.redisKeyIndex
+		candidate.fsmApplyWriteOpts = pebble.Sync
+	}
 }
 
 type formattedSnapshotMetadata struct {
@@ -151,6 +166,14 @@ func ConfigureSnapshotCandidateEncryption(st MVCCStore, cipher *encryption.Ciphe
 			return errors.New("encrypted received snapshot candidate requires an isolated cipher")
 		}
 		s.cipher = cipher
+		if reserve := s.snapshotTailResealEpoch; reserve != nil {
+			s.mvccResealEpoch = func(ctx context.Context, activation MVCCActivation, purpose encryption.MVCCResealPurpose) (*encryption.MVCCResealReservation, error) {
+				if purpose != encryption.MVCCResealRestore {
+					return nil, errors.New("received snapshot tail requires a restore nonce grant")
+				}
+				return reserve(ctx, activation, cipher)
+			}
+		}
 	}
 	s.activeStorageKeyID = cache.ActiveStorageKeyID
 	s.storageEnvelopeActive = cache.StorageEnvelopeActive

@@ -348,6 +348,11 @@ func (s nativeScope) Check(ctx context.Context, request raftengine.NativeRequest
 	if request.Operation == raftengine.NativeMembership || request.Operation == raftengine.NativeMembershipReserve {
 		return s.checkProtectedLearner(ctx, request)
 	}
+	return s.checkOwnedOperation(ctx, g, request)
+}
+
+func (s nativeScope) checkOwnedOperation(ctx context.Context, g *group, request raftengine.NativeRequest) error {
+	a := s.owner
 	op := operationFrom(ctx)
 	if err := a.validateWithHeldPeerLocked(op, s.group, s.heldPeer); err != nil {
 		return err
@@ -374,29 +379,29 @@ func checkPeerGeneration(ready bool, expected, supplied uint64) error {
 }
 
 func (s nativeScope) checkOwnedRequest(ctx context.Context, op *Operation, request raftengine.NativeRequest) error {
-	if op.kind == MVCCActivation && request.Operation != raftengine.NativeProposal {
-		return errors.WithStack(ErrClosed)
+	if request.Operation == raftengine.NativeProposal && proposalSealMatches(ctx, op, s.group, request.PayloadDigest) {
+		return nil
 	}
-	switch request.Operation {
-	case raftengine.NativeProposal:
-		if !proposalSealMatches(ctx, op, s.group, request.PayloadDigest) {
-			return errors.WithStack(ErrClosed)
-		}
+	if allowsOwnedRequest(op.kind, request.Operation) {
+		return nil
+	}
+	return errors.WithStack(ErrClosed)
+}
+
+func allowsOwnedRequest(kind Kind, operation raftengine.NativeOperation) bool {
+	switch operation {
 	case raftengine.NativeReadIndex:
+		return kind != MVCCActivation
 	case raftengine.NativeRecoveryReadIndex:
-		if op.kind != Recovery {
-			return errors.WithStack(ErrClosed)
-		}
+		return kind == Recovery
 	case raftengine.NativeTransfer:
-		if op.kind != Control {
-			return errors.WithStack(ErrClosed)
-		}
-	case raftengine.NativeMembership, raftengine.NativePeerStep:
-		return errors.WithStack(ErrClosed)
+		return kind == Control
+	case raftengine.NativeProposal, raftengine.NativeMembership, raftengine.NativeMembershipReserve,
+		raftengine.NativePeerStep, raftengine.NativeLearnerCatchupStep:
+		return false
 	default:
-		return errors.WithStack(ErrClosed)
+		return false
 	}
-	return nil
 }
 
 func proposalSealMatches(ctx context.Context, op *Operation, group uint64, digest [32]byte) bool {

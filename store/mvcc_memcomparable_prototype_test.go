@@ -13,6 +13,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/pebble/v2"
 )
 
@@ -40,13 +41,7 @@ func (format prototypeKeyFormat) version(dst, key []byte, ts uint64) []byte {
 func (format prototypeKeyFormat) prefix(dst, key []byte) []byte {
 	dst = append(dst[:0], prototypeDataTag)
 	if format == prototypeEscape {
-		for _, b := range key {
-			dst = append(dst, b)
-			if b == 0 {
-				dst = append(dst, 0xff)
-			}
-		}
-		return append(dst, 0, 1)
+		return memcomparable.AppendSegment(dst, key)
 	}
 
 	for len(key) >= prototypeGroupSize {
@@ -78,25 +73,11 @@ func (format prototypeKeyFormat) decode(dst, raw []byte) ([]byte, uint64, bool) 
 	dst = dst[:0]
 	raw = raw[1:suffix]
 	if format == prototypeEscape {
-		for i := 0; i < len(raw); i++ {
-			if raw[i] != 0 {
-				dst = append(dst, raw[i])
-				continue
-			}
-			i++
-			if i == len(raw) {
-				return nil, 0, false
-			}
-			switch raw[i] {
-			case 0xff:
-				dst = append(dst, 0)
-			case 1:
-				return dst, ts, i == len(raw)-1
-			default:
-				return nil, 0, false
-			}
+		key, rest, ok := memcomparable.ConsumeSegment(dst, raw)
+		if !ok || len(rest) != 0 {
+			return nil, 0, false
 		}
-		return nil, 0, false
+		return key, ts, true
 	}
 
 	for len(raw) >= prototypeGroupSize+1 {
@@ -143,6 +124,10 @@ func TestMemComparablePrototypeOrdering(t *testing.T) {
 			}
 			if _, _, ok := format.decode(nil, format.version(nil, []byte("a"), 1)[:10]); ok {
 				t.Fatal("accepted truncated key")
+			}
+			malformed := binary.BigEndian.AppendUint64(append(format.prefix(nil, []byte("a")), 'b'), ^uint64(1))
+			if _, _, ok := format.decode(nil, malformed); ok {
+				t.Fatal("accepted trailing bytes in key segment")
 			}
 		})
 	}

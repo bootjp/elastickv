@@ -47,6 +47,56 @@ func TestMVCCFreshLearnerWaitsAcrossRestart(t *testing.T) {
 	t.Run("asynchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "", true) })
 }
 
+func TestMVCCWaitingLearnerOpenRequiresReachablePinnedVoter(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		voter uint64
+	}{
+		{name: "pinned voter absent from peer inventory", voter: 1},
+		{name: "voter in peer inventory lacks a pin", voter: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkWaitingLearnerOpenRejectsVoterRoster(t, tc.voter)
+		})
+	}
+}
+
+func checkWaitingLearnerOpenRejectsVoterRoster(t *testing.T, voter uint64) {
+	t.Helper()
+	dir, provision := t.TempDir(), t.TempDir()
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	request := raftengine.LearnerSnapshotRequest{Group: 7, Peer: 2, Lineage: [16]byte{1},
+		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
+	enrollment := raftengine.MVCCLearnerEnrollment{Request: request, Voters: []uint64{voter},
+		Activation: raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}}}
+	require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, enrollment))
+	recovery, err := OpenMVCCRecovery(dir, provision, request.Group, request.Peer, owner)
+	require.NoError(t, err)
+	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	_, auth := waitingLearnerPeerKeys(t, request)
+	local := Peer{NodeID: request.Peer, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner}
+	remote := Peer{NodeID: 3, ID: "n3", Address: "127.0.0.1:7003"}
+	engine, err := Open(t.Context(), OpenConfig{
+		GroupID: request.Group, NodeID: local.NodeID, LocalID: local.ID, LocalAddress: local.Address,
+		Peers: []Peer{remote, local}, DataDir: dir, StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC()), JoinAsLearner: true,
+		directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: auth,
+	})
+	if engine != nil {
+		t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	}
+	require.ErrorIs(t, err, errMVCCLearnerVoterRoster)
+	require.Nil(t, engine)
+}
+
+func TestMVCCWaitingLearnerRejectsForeignFSMOnRestart(t *testing.T) {
+	checkMVCCFreshLearner(t, t.TempDir(), "foreign-fsm", false)
+}
+
 func TestMVCCPromotedLearnerRestartsWithoutJoinFlags(t *testing.T) {
 	t.Run("synchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "restart-promoted", false) })
 	t.Run("asynchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "restart-promoted", true) })
@@ -87,7 +137,7 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		t.Helper()
 		recovery, err := OpenMVCCRecovery(dir, provision, request.Group, request.Peer, owner)
 		require.NoError(t, err)
-		st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+		st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
 		require.NoError(t, err)
 		verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, index uint64) ([32]byte, error) {
 			return recovery.VerifyStartup(marker.Group, marker.Index, marker.Term, index, marker.Lineage, marker.EntryDigest)
@@ -117,6 +167,16 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	if !restarting {
 		verifyFreshLearnerWaiting(t, openWithConfig, leader, request, heartbeat, mode)
 	}
+	if mode == "foreign-fsm" {
+		replaceWaitingLearnerFSM(t, dir, request, a)
+		engine, st, err := openWithConfig(true)
+		if engine != nil {
+			require.NoError(t, engine.Close())
+		}
+		require.NoError(t, st.Close())
+		require.ErrorContains(t, err, "waiting learner FSM enrollment")
+		return
+	}
 
 	engine, st := open(true)
 	defer func() {
@@ -140,6 +200,26 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	}
 	engine, st = restartFreshLearnerAsVoter(t, engine, st, open, leader, request, appendMessage)
 	checkLearnerRestartedAsVoter(t, engine)
+}
+
+func replaceWaitingLearnerFSM(t *testing.T, dir string, request raftengine.LearnerSnapshotRequest, activation raftengine.AppliedEntryIdentity) {
+	t.Helper()
+	otherDir, otherProvision := t.TempDir(), t.TempDir()
+	owner, err := AcquireRaftDirectoryOwnership(otherDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	require.NoError(t, ProvisionMVCCLearner(t.Context(), otherDir, otherProvision, owner, raftengine.MVCCLearnerEnrollment{
+		Request: request, Activation: activation, Voters: []uint64{1},
+	}))
+	otherFSM := filepath.Join(otherDir, "fsm.db")
+	recovery, err := OpenMVCCRecovery(otherDir, otherProvision, request.Group, request.Peer, owner)
+	require.NoError(t, err)
+	st, err := store.OpenWaitingRaftPebbleStore(otherFSM, recovery.LearnerFSMEnrollmentBinding())
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	fsm := filepath.Join(dir, "fsm.db")
+	require.NoError(t, os.Rename(fsm, filepath.Join(dir, "original-fsm")))
+	require.NoError(t, os.Rename(otherFSM, fsm))
 }
 
 func verifyInitialLearnerInstall(t *testing.T, engine *Engine, leader *MVCCPeerAuthentication,
@@ -285,7 +365,7 @@ func waitingLearnerPeerKeys(t *testing.T, request raftengine.LearnerSnapshotRequ
 
 type waitingLearnerSnapshotStore interface {
 	mvccStartupPowerStore
-	VerifyMVCCWaitingFSM() error
+	VerifyMVCCWaitingFSM([32]byte) error
 	RestoreRaftSnapshotCandidateTail(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error) error
 }
 

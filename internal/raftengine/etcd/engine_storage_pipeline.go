@@ -583,21 +583,28 @@ func (p *engineStoragePipeline) executePipelineApply(task *pipelineTask) error {
 			}
 			continue
 		}
-		input.duplicate = input.index <= p.applyCursor
-		if err := p.refreshPipelineNormalConfiguration(task, &input, &refreshed); err != nil {
+		if err := p.applyPipelineNormalEntry(task, &input, &refreshed); err != nil {
 			return err
-		}
-		receipt := executeNormalApply(input)
-		if receipt.err != nil {
-			return receipt.err
-		}
-		task.receipts = append(task.receipts, receipt)
-		if input.index > p.applyCursor {
-			p.applyCursor = input.index
 		}
 	}
 	if len(entries) != 0 {
 		p.walApplyCursor = max(p.walApplyCursor, entries[len(entries)-1].GetIndex())
+	}
+	return nil
+}
+
+func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, input *normalApplyInput, refreshed *pipelineNormalConfiguration) error {
+	input.duplicate = input.index <= p.applyCursor
+	if err := p.refreshPipelineNormalConfiguration(task, input, refreshed); err != nil {
+		return err
+	}
+	receipt := executeNormalApply(*input)
+	if receipt.err != nil {
+		return receipt.err
+	}
+	task.receipts = append(task.receipts, receipt)
+	if input.index > p.applyCursor {
+		p.applyCursor = input.index
 	}
 	return nil
 }
@@ -733,6 +740,7 @@ func (e *Engine) completePipelineApply(completion storageWorkCompletion) error {
 		return completion.err
 	}
 	if task.startupMigration {
+		e.finishStartupReplayPeers()
 		p.startupMigrated = true
 		p.startupQueued = false
 		return nil
@@ -819,10 +827,10 @@ func (e *Engine) queuePipelineStartup(migration bool) error {
 	if err != nil {
 		return errors.Wrap(errStoragePipelineResource, "startup receipt reservation")
 	}
-	fsm, index, dataDir := e.fsm, e.applied, e.dataDir
+	fsm, index, dataDir, peers := e.fsm, e.applied, e.dataDir, e.startupReplayPeers
 	task := &pipelineTask{permit: permit, startup: true, startupMigration: migration, diskFence: p.diskIssued}
 	task.work = storageWork{token: task, retainedBytes: pipelineTaskOverhead, run: func() (any, error) {
-		return nil, p.runPipelineStartup(fsm, index, dataDir, migration)
+		return nil, p.runPipelineStartup(fsm, index, dataDir, migration, peers)
 	}}
 	p.applyDeferred = append(p.applyDeferred, task)
 	p.applyOutstanding++
@@ -830,7 +838,7 @@ func (e *Engine) queuePipelineStartup(migration bool) error {
 	return nil
 }
 
-func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint64, dataDir string, migration bool) error {
+func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint64, dataDir string, migration bool, peers *configApplyPlan) error {
 	if err := p.firstFailure(nil); err != nil {
 		return err
 	}
@@ -843,7 +851,10 @@ func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint6
 		if !migration && needsPreCampaignRecovery(fsm) {
 			return nil, syncStartupRecovery(p.persist, fsm, dataDir)
 		}
-		return nil, completeStartupRecovery(p.persist, fsm, dataDir, index)
+		if err := completeStartupRecovery(p.persist, fsm, dataDir, index); err != nil {
+			return nil, err
+		}
+		return nil, publishStartupReplayPeers(dataDir, peers)
 	})
 	if err != nil {
 		return p.firstFailure(err)

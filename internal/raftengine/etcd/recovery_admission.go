@@ -261,6 +261,11 @@ func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
 	if err := authorizeMVCCApply(e.persist, e.readyVerificationCursor(rd), rd.CommittedEntries); err != nil {
 		return err
 	}
+	// Protected admission callbacks read the canonical store. The staged
+	// prefix cannot publish identity or dispatch Raft traffic before exchange.
+	if e.startupReplayCleanup != nil {
+		return e.applyCommitted(entryValues(rd.CommittedEntries))
+	}
 	// Keep the legacy send-before-apply path for unprotected transports.
 	if e.admissionChanged == nil {
 		if err := e.sendReadyMessages(rd); err != nil {

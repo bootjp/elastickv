@@ -3,11 +3,60 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestActiveV2StartupVerifiesReopenedStore(t *testing.T) {
+	t.Setenv(fsmSyncModeEnv, "nosync")
+	for _, name := range []string{"flush replay and reopen writable", "reject missing format marker"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			before := s.db
+			a := MVCCActivation{Group: 7, Index: 8, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
+			cut := MVCCStartupCut{Activation: a, Commit: 9, WALDigest: [32]byte{3}}
+			require.NoError(t, s.ApplyRaftEntry(ctx, a.Index, func(ctx context.Context) error {
+				return s.StageMVCCActivation(ctx, a)
+			}))
+			key := []byte("replayed")
+			require.NoError(t, s.ApplyMutationsRaftAt(ctx, []*KVPairMutation{
+				{Key: key, Value: []byte("recovered"), Op: OpTypePut},
+			}, nil, 0, 1, cut.Commit))
+			if name == "reject missing format marker" {
+				require.NoError(t, os.Remove(filepath.Join(s.dir, mvccV2FormatFile)))
+				require.ErrorContains(t, s.CompleteMVCCStartupMigration(ctx, cut), "persisted MVCC key format")
+				require.Nil(t, s.db)
+				// Check the flushed cut before a writable open can flush
+				// any remaining WAL replay.
+				db, err := openMigrationDB(s.dir, mvccV2Comparer, true)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, db.Close()) }()
+				it, err := db.NewIter(&pebble.IterOptions{OnlyReadGuaranteedDurable: true})
+				require.NoError(t, err)
+				defer func() { require.NoError(t, it.Close()) }()
+				appliedKey := pebbleMemComparableKeys.meta(metaAppliedIndexBytes)
+				require.True(t, it.SeekGE(appliedKey))
+				require.Equal(t, appliedKey, it.Key())
+				require.Equal(t, binary.LittleEndian.AppendUint64(nil, cut.Commit), it.Value())
+				return
+			}
+
+			require.NoError(t, s.CompleteMVCCStartupMigration(ctx, cut))
+			require.True(t, before != s.db, "startup must replace the recovered Pebble handle")
+			value, err := s.GetAt(ctx, key, 1)
+			require.NoError(t, err)
+			require.Equal(t, []byte("recovered"), value)
+			require.NoError(t, s.PutAt(ctx, key, []byte("runtime"), 2, 0))
+		})
+	}
+}
 
 func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 	ctx := t.Context()
@@ -80,4 +129,53 @@ func TestMVCCSnapshotCannotDropActivatedRules(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, activation, got)
+}
+
+func TestWaitingMVCCFSMResumesBeforeAndAfterPublication(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	binding := [32]byte{1}
+	// Simulate interruption after writing a candidate but before its rename.
+	// A retry must ignore the unpublished candidate, even if it looks valid.
+	stage, err := makeSiblingTempDir(dir, waitingMVCCFSMStage)
+	require.NoError(t, err)
+	require.NoError(t, writeSnapshotCandidate(stage, pebbleMemComparableKeys, false, func(db *pebble.DB) error {
+		return db.Set(waitingMVCCFSMEnrollmentKey, []byte("other enrollment"), pebble.Sync)
+	}))
+
+	for range 2 {
+		st, err := OpenWaitingRaftPebbleStore(dir, binding)
+		require.NoError(t, err)
+		fsm := testutil.RequireType[*pebbleStore](t, st)
+		require.NoError(t, fsm.VerifyMVCCWaitingFSM(binding))
+		require.ErrorContains(t, fsm.VerifyMVCCWaitingFSM([32]byte{2}), "differs from the authenticated WAL receipt")
+		require.NoError(t, fsm.Close())
+	}
+	_, err = os.Stat(stage)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestWaitingMVCCFSMRejectsUnboundExistingImage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	require.NoError(t, writeSnapshotCandidate(dir, pebbleMemComparableKeys, false, func(db *pebble.DB) error {
+		return db.LogData(nil, pebble.Sync)
+	}))
+	for range 2 {
+		binding := [32]byte{1}
+		st, err := OpenWaitingRaftPebbleStore(dir, binding)
+		require.NoError(t, err)
+		fsm := testutil.RequireType[*pebbleStore](t, st)
+		require.ErrorContains(t, fsm.VerifyMVCCWaitingFSM(binding), "enrollment evidence is missing")
+		require.NoError(t, fsm.Close())
+	}
+}
+
+func TestWaitingMVCCFSMRejectsExtraData(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	binding := [32]byte{1}
+	st, err := OpenWaitingRaftPebbleStore(dir, binding)
+	require.NoError(t, err)
+	fsm := testutil.RequireType[*pebbleStore](t, st)
+	t.Cleanup(func() { require.NoError(t, fsm.Close()) })
+	require.NoError(t, fsm.db.Set(fsm.keys.point([]byte("data"), 1), []byte("value"), pebble.Sync))
+	require.ErrorContains(t, fsm.VerifyMVCCWaitingFSM(binding), "requires an empty v2 FSM")
 }

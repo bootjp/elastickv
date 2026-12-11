@@ -47,6 +47,11 @@ func (e *Engine) captureApplyNativeConfiguration() *raftengine.NativeConfigurati
 	slices.Sort(image.Learners)
 	slices.Sort(image.LearnersNext)
 	for id, peer := range e.peers {
+		// The durable peer inventory can already include entries past the
+		// replay cursor. At A, seal the roster that RawNode has applied.
+		if e.startupReplayCleanup != nil && !nativeConfigurationContains(image, id) {
+			continue
+		}
 		image.Members = append(image.Members, raftengine.NativeConfigurationMember{ID: id, Address: peer.Address})
 	}
 	slices.SortFunc(image.Members, func(a, b raftengine.NativeConfigurationMember) int {
@@ -61,4 +66,9 @@ func (e *Engine) needsApplyNativeConfiguration() bool {
 	}
 	activation, ok := e.fsm.(interface{ MVCCActivationConfigured() bool })
 	return ok && activation.MVCCActivationConfigured()
+}
+
+func nativeConfigurationContains(image raftengine.NativeConfiguration, id uint64) bool {
+	return slices.Contains(image.Voters, id) || slices.Contains(image.VotersOutgoing, id) ||
+		slices.Contains(image.Learners, id) || slices.Contains(image.LearnersNext, id)
 }

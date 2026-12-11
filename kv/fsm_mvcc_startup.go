@@ -46,13 +46,22 @@ func (f *kvFSM) CompleteRaftStartupRecovery(ctx context.Context, index uint64) (
 	if err != nil {
 		return false, err
 	}
+	cut := store.MVCCStartupCut{
+		Activation: activation, Commit: index, WALDigest: digest, ConfigurationIndex: f.AppliedConfigurationIndex(),
+	}
+	return f.publishRecoveredMVCCStartup(ctx, cut)
+}
+
+func (f *kvFSM) publishRecoveredMVCCStartup(ctx context.Context, cut store.MVCCStartupCut) (bool, error) {
+	if f.mvccStartupReplay != nil {
+		err := f.publishMVCCStartupReplay(ctx, cut)
+		return err == nil, err
+	}
 	migrator, ok := f.store.(store.MVCCStartupMigrator)
 	if !ok {
 		return false, errors.WithStack(store.ErrNotSupported)
 	}
-	if err := migrator.CompleteMVCCStartupMigration(ctx, store.MVCCStartupCut{
-		Activation: activation, Commit: index, WALDigest: digest, ConfigurationIndex: f.AppliedConfigurationIndex(),
-	}); err != nil {
+	if err := migrator.CompleteMVCCStartupMigration(ctx, cut); err != nil {
 		return false, errors.WithStack(err)
 	}
 	return true, nil
@@ -63,12 +72,12 @@ func requiresMVCCStartupVerification(st store.MVCCStore) bool {
 	return ok && verifier.RequiresMVCCStartupVerification()
 }
 
-func (f *kvFSM) VerifyMVCCWaitingFSM() error {
-	verifier, ok := f.store.(interface{ VerifyMVCCWaitingFSM() error })
+func (f *kvFSM) VerifyMVCCWaitingFSM(binding [32]byte) error {
+	verifier, ok := f.store.(interface{ VerifyMVCCWaitingFSM([32]byte) error })
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return errors.WithStack(verifier.VerifyMVCCWaitingFSM())
+	return errors.WithStack(verifier.VerifyMVCCWaitingFSM(binding))
 }
 
 // VerifyMVCCLearnerSnapshot runs on the candidate FSM, before it can replace

@@ -14,6 +14,7 @@ import (
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
 )
 
 const mvccProtectedMigrationProofFile = "ELASTICKV-MVCC-PROTECTED-MIGRATION"
@@ -160,7 +161,7 @@ func (s *pebbleStore) readProtectedMVCCProof(dir string, cut MVCCStartupCut) (mv
 	return proof, raw, errors.WithStack(err)
 }
 
-func (s *pebbleStore) verifyProtectedMVCCStartup(ctx context.Context, cut MVCCStartupCut) error {
+func (s *pebbleStore) verifyProtectedMVCCStartup(ctx context.Context, db *pebble.DB, cut MVCCStartupCut) error {
 	proof, _, err := s.readProtectedMVCCProof(s.dir, cut)
 	if err != nil {
 		return err
@@ -171,7 +172,7 @@ func (s *pebbleStore) verifyProtectedMVCCStartup(ctx context.Context, cut MVCCSt
 		return nil
 	}
 	digest := sha256.New()
-	err = scanMigrationDB(ctx, s.db, func(key, value []byte) error {
+	err = scanMigrationDB(ctx, db, func(key, value []byte) error {
 		migrationDigestRow(digest, key, value)
 		return nil
 	})

@@ -41,6 +41,7 @@ type MemComparableMigrationResult struct {
 	CandidateBytes    uint64                    `json:"candidate_bytes"`
 	SourceDigest      string                    `json:"source_digest"`
 	CandidateDigest   string                    `json:"candidate_digest"`
+	ReplayActivation  uint64                    `json:"replay_activation,omitempty"`
 	ProtectedEvidence string                    `json:"protected_evidence,omitempty"`
 }
 

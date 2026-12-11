@@ -22,17 +22,8 @@ func BootstrapPayloadValidator(cluster raftbootstrap.UUID) func(raftadmission.Ki
 }
 
 func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, payload []byte) error {
-	if cmd, matched, err := kv.DecodeMVCCActivationCommand(payload); matched {
-		if err != nil || cmd.Group != group || cmd.Lineage != cluster {
-			return errors.Join(raftadmission.ErrClosed, err)
-		}
-		return nil
-	}
-	if proof, matched, err := kv.DecodeMVCCLearnerCompletion(payload); matched {
-		if err != nil || proof.Request.Group != group || proof.Request.Lineage != cluster {
-			return errors.Join(raftadmission.ErrClosed, err)
-		}
-		return nil
+	if matched, err := validateActivationOrLearnerCompletionScope(cluster, group, payload); matched {
+		return err
 	}
 	if expectedGroup, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
 		if err != nil || expectedGroup != group {
@@ -55,6 +46,22 @@ func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, pay
 		return errors.Join(raftbootstrap.ErrInvalid, err)
 	}
 	return bootstrapWitnessScope(cluster, group, command.Witness)
+}
+
+func validateActivationOrLearnerCompletionScope(cluster raftbootstrap.UUID, group uint64, payload []byte) (bool, error) {
+	if cmd, matched, err := kv.DecodeMVCCActivationCommand(payload); matched {
+		if err != nil || cmd.Group != group || cmd.Lineage != cluster {
+			return true, errors.Join(raftadmission.ErrClosed, err)
+		}
+		return true, nil
+	}
+	if proof, matched, err := kv.DecodeMVCCLearnerCompletion(payload); matched {
+		if err != nil || proof.Request.Group != group || proof.Request.Lineage != cluster {
+			return true, errors.Join(raftadmission.ErrClosed, err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func bootstrapWitnessScope(cluster raftbootstrap.UUID, group uint64, witness raftbootstrap.Witness) error {

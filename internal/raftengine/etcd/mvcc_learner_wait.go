@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
 	"os"
@@ -15,7 +16,6 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
-var errMVCCLearnerWaiting = errors.New("Raft learner is waiting for its first authenticated snapshot")
 var errMVCCLearnerVoterRoster = errors.New("initial MVCC learner requires a valid independently provisioned voter roster")
 
 func (r mvccWALRecoveryReceipt) validLearnerEnrollment() bool {
@@ -180,6 +180,23 @@ func requireUnusedMVCCLearnerDirectory(dir, provisionDir string, group uint64) e
 
 func (r *MVCCRecovery) HasLearnerEnrollment() bool {
 	return r.journal.certificate.receipt.Enrollment.Peer != 0
+}
+
+// LearnerFSMEnrollmentBinding derives the initial FSM's local binding from
+// the independently authenticated genesis receipt. HardState updates while
+// waiting change the current receipt, but preserve this enrollment binding.
+func (r *MVCCRecovery) LearnerFSMEnrollmentBinding() [sha256.Size]byte {
+	return r.journal.certificate.waitingFSMEnrollmentBinding()
+}
+
+func (c mvccStartupCertificate) waitingFSMEnrollmentBinding() [sha256.Size]byte {
+	if !c.receipt.waitingLearner() {
+		return [sha256.Size]byte{}
+	}
+	mac := hmac.New(sha256.New, c.key[:])
+	_, _ = mac.Write([]byte("elastickv/mvcc/waiting-fsm-enrollment/v1\x00"))
+	_, _ = mac.Write(c.receipt.Tag[:])
+	return [sha256.Size]byte(mac.Sum(nil))
 }
 
 func (r *MVCCRecovery) HasProtectedLearnerEnrollment() bool {

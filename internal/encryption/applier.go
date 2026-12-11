@@ -777,7 +777,11 @@ func (a *Applier) ApplyBootstrap(raftIdx uint64, p fsmwire.BootstrapPayload) err
 	if err := a.writeBootstrapSidecar(raftIdx, p); err != nil {
 		return err
 	}
-	for i, reg := range p.BatchRegistry {
+	return a.applyBootstrapRegistry(p.BatchRegistry)
+}
+
+func (a *Applier) applyBootstrapRegistry(registrations []fsmwire.RegistrationPayload) error {
+	for i, reg := range registrations {
 		if err := a.ApplyRegistration(reg); err != nil {
 			return errors.Wrapf(err, "applier: bootstrap batch registry insert at index %d (dek_id=%d, full_node_id=%#x)",
 				i, reg.DEKID, reg.FullNodeID)

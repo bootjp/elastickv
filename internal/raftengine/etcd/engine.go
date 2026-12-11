@@ -328,6 +328,8 @@ type OpenConfig struct {
 }
 
 type Engine struct {
+	startupReplayCleanup      func() error
+	startupReplayPeers        *configApplyPlan
 	protectedLearnerCandidate ProtectedLearnerCandidate
 
 	baselineStartupGuard     io.Closer
@@ -699,10 +701,11 @@ type peerQueues struct {
 }
 
 type preparedOpenState struct {
-	cfg        OpenConfig
-	peers      []Peer
-	disk       *diskState
-	peersIndex uint64
+	startupReplayCleanup func() error
+	cfg                  OpenConfig
+	peers                []Peer
+	disk                 *diskState
+	peersIndex           uint64
 }
 
 // Open starts the etcd/raft backend.
@@ -719,6 +722,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		return nil, err
 	}
 	defer guard.abandon()
+	defer abandonStartupReplay(prepared.startupReplayCleanup, guard)
 	rawNode, initialApplied, rawNodeApplied, err := recoveredRawNodeForOpen(prepared)
 	if err != nil {
 		_ = closePersist(prepared.disk.Persist)
@@ -747,6 +751,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		protectedLearnerCandidate: prepared.cfg.ProtectedLearnerCandidate,
 
 		baselineStartupGuard:    guard,
+		startupReplayCleanup:    prepared.startupReplayCleanup,
 		recoveredAdmission:      prepared.cfg.RecoveredAdmission,
 		admissionChanged:        prepared.cfg.AdmissionChanged,
 		beforeAdmissionChange:   prepared.cfg.BeforeAdmissionChange,
@@ -803,10 +808,6 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		// re-reading them would flood logs under a misconfiguration.
 		snapshotEvery: snapshotEveryFromEnv(),
 		maxWALFiles:   maxWALFilesFromEnv(),
-	}
-	if err := engine.configureWaitingLearner(prepared); err != nil {
-		_ = closePersist(prepared.disk.Persist)
-		return nil, err
 	}
 	if err := engine.configureOpenRecovery(prepared, initialApplied, rawNodeApplied); err != nil {
 		_ = closePersist(prepared.disk.Persist)
@@ -869,6 +870,9 @@ func (e *Engine) configureWaitingLearner(prepared preparedOpenState) error {
 }
 
 func (e *Engine) configureOpenRecovery(prepared preparedOpenState, initialApplied, rawNodeApplied uint64) error {
+	if err := e.configureWaitingLearner(prepared); err != nil {
+		return err
+	}
 	e.configIndex.Store(maxAppliedIndex(prepared.disk.LocalSnap))
 	e.persistedPeersIndex = prepared.peersIndex
 	e.appliedIndex.Store(initialApplied)
@@ -928,7 +932,7 @@ func (e *Engine) warnIfLeaseReadDisabled() {
 	}
 }
 
-func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
+func prepareOpenState(cfg OpenConfig) (_ preparedOpenState, retErr error) {
 	cfg, persistedPeers, persistedPeersOK, err := normalizeOpenConfig(cfg)
 	if err != nil {
 		return preparedOpenState{}, err
@@ -948,12 +952,11 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 	if err := configureOpenLearner(&cfg, len(peers)); err != nil {
 		return preparedOpenState{}, err
 	}
-	if err := recoverAuthenticatedMVCCWAL(cfg); err != nil {
+	cleanup, err := prepareAuthenticatedMVCCStartup(cfg)
+	if err != nil {
 		return preparedOpenState{}, err
 	}
-	if err := validateMVCCStartupAppliedIndex(cfg); err != nil {
-		return preparedOpenState{}, err
-	}
+	defer func() { retErr = cleanFailedStartupReplay(cleanup, retErr) }()
 
 	disk, err := openDiskState(cfg, peers)
 	if err != nil {
@@ -973,7 +976,7 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 		_ = closePersist(disk.Persist)
 		return preparedOpenState{}, err
 	}
-	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex}, nil
+	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex, startupReplayCleanup: cleanup}, nil
 }
 
 func recoverOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
@@ -1177,7 +1180,11 @@ func replayColdStartVolatileEntries(storage *etcdraft.MemoryStorage, lo, hi uint
 		if !ok || !coldStartPayloadIsVolatile(payload, cfg) {
 			continue
 		}
-		cfg.StateMachine.Apply(payload)
+		if response, ok := cfg.StateMachine.Apply(payload).(interface{ HaltApply() error }); ok {
+			if err := response.HaltApply(); err != nil {
+				return errors.Wrap(err, "recover volatile FSM state from the committed WAL")
+			}
+		}
 	}
 	return nil
 }
@@ -2113,16 +2120,20 @@ func (e *Engine) submitAdminEx(ctx context.Context, req adminRequest) (adminResu
 		e.cancelPendingConfig(req.id)
 		return adminResult{}, errors.WithStack(ctx.Err())
 	case res := <-req.done:
-		if res.err != nil {
-			return adminResult{}, res.err
-		}
-		if req.protectedLearner == nil {
-			if err := e.validateNativeResult(ctx); err != nil {
-				return adminResult{}, err
-			}
-		}
-		return res, nil
+		return e.finishAdminRequest(ctx, req, res)
 	}
+}
+
+func (e *Engine) finishAdminRequest(ctx context.Context, req adminRequest, res adminResult) (adminResult, error) {
+	if res.err != nil {
+		return adminResult{}, res.err
+	}
+	if req.protectedLearner == nil {
+		if err := e.validateNativeResult(ctx); err != nil {
+			return adminResult{}, err
+		}
+	}
+	return res, nil
 }
 
 func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) error {
@@ -2196,6 +2207,7 @@ func (e *Engine) run() {
 			_ = e.baselineStartupGuard.Close()
 		}
 	}()
+	defer closeStartupReplay(e.startupReplayCleanup)
 	if e.storagePipeline != nil {
 		e.runStoragePipeline()
 		return
@@ -2262,6 +2274,10 @@ func (e *Engine) startup() error {
 		if err := completeStartupRecovery(e.persist, e.fsm, e.dataDir, e.applied); err != nil {
 			return err
 		}
+		if err := publishStartupReplayPeers(e.dataDir, e.startupReplayPeers); err != nil {
+			return err
+		}
+		e.finishStartupReplayPeers()
 	}
 	if e.State() == raftengine.StateLeader {
 		return nil
@@ -2912,9 +2928,6 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 		return err
 	}
 	*msg = verified
-	if w := e.awaitingMVCCLearner.Load(); w != nil && !w.admits(*msg) {
-		return errors.WithStack(errMVCCLearnerWaiting)
-	}
 	if msg.GetType() == raftpb.MsgSnap && hasMVCCWALJournal(e.persist) {
 		e.snapshotTransition.Store(true)
 	}
@@ -2924,7 +2937,7 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 }
 
 func ignorableNativeStepError(err error) bool {
-	return errors.Is(err, peersession.ErrDenied) || errors.Is(err, errMVCCLearnerWaiting) ||
+	return errors.Is(err, peersession.ErrDenied) ||
 		errors.Is(err, errMVCCPeerParticipation) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, etcdraft.ErrStepPeerNotFound)
 }
@@ -3675,11 +3688,7 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 		return errors.WithStack(err)
 	}
 	if e.UsesProtectedMembership() && (e.recoveredAdmission != nil || e.admissionChanged != nil) {
-		changes := cc.GetChanges()
-		if len(changes) != 1 || cc.GetTransition() != raftpb.ConfChangeTransitionAuto || changes[0].GetType() != raftpb.ConfChangeAddLearnerNode {
-			return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
-		}
-		return e.applyProtectedLearner(entry, &cc, changes[0].GetNodeId(), cc.GetContext())
+		return e.applyProtectedConfChangeV2(entry, &cc)
 	}
 	plan, err := e.transitionConfChangeV2(entry.GetIndex(), cc)
 	if err != nil {
@@ -3693,6 +3702,14 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 	}
 	e.applyConfigChangeV2(cc, plan.index, plan.confState)
 	return nil
+}
+
+func (e *Engine) applyProtectedConfChangeV2(entry raftpb.Entry, cc *raftpb.ConfChangeV2) error {
+	changes := cc.GetChanges()
+	if len(changes) != 1 || cc.GetTransition() != raftpb.ConfChangeTransitionAuto || changes[0].GetType() != raftpb.ConfChangeAddLearnerNode {
+		return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
+	return e.applyProtectedLearner(entry, cc, changes[0].GetNodeId(), cc.GetContext())
 }
 
 // configApplyPlan owns its ConfState and peer inventory. Treat both as immutable
@@ -3763,7 +3780,7 @@ func (e *Engine) persistConfigApplyPlan(plan configApplyPlan) error {
 	if err := e.recordFSMConfiguration(plan.index, plan.confState); err != nil {
 		return err
 	}
-	if plan.index <= e.persistedPeersIndex {
+	if plan.index <= e.persistedPeersIndex || e.stageStartupReplayPeers(plan) {
 		return nil
 	}
 	if err := writeCurrentPersistedPeers(e.dataDir, plan.index, plan.peers); err != nil {
@@ -4410,11 +4427,10 @@ func completeStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dir 
 		return err
 	}
 	if native, ok := persist.(*nativeRaftStorage); ok && native.mvccJournal != nil && native.mvccJournal.current.waitingLearner() {
-		verify, ok := fsm.(interface{ VerifyMVCCWaitingFSM() error })
-		if !ok || index != 0 {
+		if index != 0 {
 			return errors.New("waiting learner has no verified empty FSM")
 		}
-		return errors.WithStack(verify.VerifyMVCCWaitingFSM())
+		return nil
 	}
 	completer, ok := fsm.(raftengine.StartupRecoveryCompleter)
 	if !ok {
@@ -5385,9 +5401,6 @@ func (e *Engine) handleTransportMessage(ctx context.Context, msg raftpb.Message)
 func (e *Engine) admitTransportMessage(ctx context.Context, msg raftpb.Message) error {
 	if _, err := e.verifyMVCCPeerMessage(ctx, msg, true); err != nil {
 		return err
-	}
-	if w := e.awaitingMVCCLearner.Load(); w != nil && !w.admits(msg) {
-		return errors.WithStack(errMVCCLearnerWaiting)
 	}
 	if receipt := peersession.CapturedReceipt(ctx); receipt != nil {
 		return e.enqueueProtectedStep(ctx, msg, receipt)

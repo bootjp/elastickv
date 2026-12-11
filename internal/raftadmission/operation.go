@@ -191,7 +191,7 @@ func (a *Arbiter) validatePeerLocked(ctx context.Context, peer *peersession.Rece
 }
 
 func allowedChild(parent, child Kind) bool {
-	if parent == MVCCActivation || child == MVCCActivation {
+	if child == MVCCActivation {
 		return false
 	}
 	if parent == child {
@@ -208,7 +208,7 @@ func allowedChild(parent, child Kind) bool {
 		return child == Recovery
 	case Rotation:
 		return slices.Contains([]Kind{Registration, Control, Recovery}, child)
-	case Recovery, LearnerCompletion:
+	case Recovery, LearnerCompletion, MVCCActivation:
 		return false
 	default:
 		return false
@@ -257,15 +257,17 @@ func (a *Arbiter) validateWithHeldPeerLocked(op *Operation, id uint64, held *pee
 		!a.kindReadyLocked(op.kind, id) {
 		return errors.WithStack(ErrStale)
 	}
-	if op.peer != nil && op.peer != held {
-		if err := op.peer.WithAdmission(op.ctx, func() error { return nil }); err != nil {
-			return errors.WithStack(ErrStale)
-		}
+	if !op.peerAdmitted(held) {
+		return errors.WithStack(ErrStale)
 	}
 	if op.ancestor != nil {
 		return a.validateWithHeldPeerLocked(op.ancestor, id, held)
 	}
 	return nil
+}
+
+func (op *Operation) peerAdmitted(held *peersession.Receipt) bool {
+	return op.peer == nil || op.peer == held || op.peer.WithAdmission(op.ctx, func() error { return nil }) == nil
 }
 
 func (a *Arbiter) operationLiveLocked(op *Operation) bool {

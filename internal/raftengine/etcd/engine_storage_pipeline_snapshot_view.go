@@ -107,6 +107,10 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if err != nil {
 		return err
 	}
+	// An authenticated replay must retain its exact selected snapshot on
+	// disk. The async owner can use a tokenized in-memory view of an inline
+	// base while the original authenticated WAL and snapshot stay selected.
+	normalization.keepRecoverySource = hasMVCCWALJournal(e.persist)
 	p.recoveryNormalization = normalization
 	return nil
 }

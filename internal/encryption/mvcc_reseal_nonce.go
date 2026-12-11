@@ -103,6 +103,17 @@ func ReserveMVCCResealEpoch(dir string, ledgerKey [32]byte, signingKey ed25519.P
 	return &MVCCResealReservation{keyID: keyID, nonces: NewDeterministicNonceFactory(grant.Writer, epoch)}, nil
 }
 
+// ReserveMVCCResealEpoch verifies the grant against this cipher's key view
+// without exposing the keystore or its DEKs to the reservation provider.
+func (c *Cipher) ReserveMVCCResealEpoch(dir string, ledgerKey [32]byte, signingKey ed25519.PublicKey,
+	keyID uint32, grant MVCCResealGrant, target MVCCResealTarget,
+) (*MVCCResealReservation, error) {
+	if c == nil || c.keystore == nil {
+		return nil, errors.WithStack(ErrNilKeystore)
+	}
+	return ReserveMVCCResealEpoch(dir, ledgerKey, signingKey, c.keystore, keyID, grant, target)
+}
+
 func mvccResealEpochPath(dir string, grant MVCCResealGrant) string {
 	return filepath.Join(dir, hex.EncodeToString(grant.Fingerprint[:])+"-"+strconv.FormatUint(uint64(grant.Writer), 10)+".json")
 }

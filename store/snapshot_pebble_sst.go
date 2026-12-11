@@ -120,6 +120,7 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 		base + "-pebble-native-",
 		base + "-native-v2-",
 		base + "-snapshot-v2-",
+		base + "-" + waitingMVCCFSMStage + "-",
 	}
 	for _, prefix := range prefixes {
 		matches, err := siblingPathsWithPrefix(parent, prefix)

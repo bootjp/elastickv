@@ -152,12 +152,7 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		ColdStartObserver:         f.cfg.ColdStartObserver,
 	})
 	if err != nil {
-		closeBootstrapStartup(startup)
-		var closeErr error
-		if transport != nil {
-			closeErr = errors.WithStack(transport.Close())
-		}
-		return nil, errors.WithStack(errors.CombineErrors(err, closeErr))
+		return nil, closeFailedEngineOpen(startup, transport, err)
 	}
 
 	if startup.EngineOpened != nil {
@@ -183,6 +178,15 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		RegisterTransport: register,
 		Close:             closeFunc,
 	}, nil
+}
+
+func closeFailedEngineOpen(startup *BootstrapStartup, transport *GRPCTransport, openErr error) error {
+	closeBootstrapStartup(startup)
+	var closeErr error
+	if transport != nil {
+		closeErr = errors.WithStack(transport.Close())
+	}
+	return errors.WithStack(errors.CombineErrors(openErr, closeErr))
 }
 
 func (f *Factory) usesAsyncRecovery(startup *BootstrapStartup) bool {

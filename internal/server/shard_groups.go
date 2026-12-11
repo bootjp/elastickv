@@ -385,7 +385,10 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 	if recovery.provision != nil {
 		openStore = store.OpenRecoveredRaftPebbleStore
 		if recovery.provision.HasLearnerEnrollment() {
-			openStore = store.OpenWaitingRaftPebbleStore
+			binding := recovery.provision.LearnerFSMEnrollmentBinding()
+			openStore = func(path string, options ...store.PebbleStoreOption) (store.MVCCStore, error) {
+				return store.OpenWaitingRaftPebbleStore(path, binding, options...)
+			}
 		}
 	}
 	options := b.dataGroupPebbleOptions()
@@ -393,8 +396,10 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 		options = append(options, recovery.protected.option)
 	}
 	if b.mvccReseal != nil {
-		options = append(options, store.WithMVCCResealEpochProvider(
-			b.mvccReseal.provider(b.keystore, raftengine.DeriveNodeID(b.raftID), group)))
+		replica := raftengine.DeriveNodeID(b.raftID)
+		options = append(options,
+			store.WithMVCCResealEpochProvider(b.mvccReseal.provider(b.keystore, replica, group)),
+			store.WithMVCCSnapshotTailResealEpochProvider(b.mvccReseal.snapshotTailProvider(replica, group)))
 	}
 	st, err := openStore(filepath.Join(dir, "fsm.db"), options...)
 	return st, errors.WithStack(err)

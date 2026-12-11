@@ -35,6 +35,29 @@ func TestMVCCProtectedBaselineStartsAndMigratesBeforeIngress(t *testing.T) {
 	openProtectedMVCCFixture(t, root, false)
 }
 
+func TestMVCCProtectedBaselineReplaysThroughActivation(t *testing.T) {
+	useSmallMVCCStartupWAL(t)
+	root := t.TempDir()
+	prepareProtectedMVCCReplayFixture(t, root, true)
+	configure := func(cfg OpenConfig, _ raftengine.StateMachine, st store.MVCCStore, _ protectedMVCCFixture) OpenConfig {
+		cfg.AdmissionChanged = func() {}
+		cfg.RecoveredAdmission = func(state RecoveredState) error {
+			value, err := st.GetAt(t.Context(), []byte("key"), 30)
+			if err != nil || string(value) != "protected v2 suffix" {
+				return errors.Join(errors.New("protected admission saw the canonical FSM before exchange"), err)
+			}
+			index, _, err := testutil.RequireType[raftengine.AppliedIndexReader](t, st).LastAppliedIndex()
+			if err != nil || index < state.AppliedIndex() {
+				return errors.Join(errors.New("protected admission did not see its recovered applied position"), err)
+			}
+			return nil
+		}
+		return cfg
+	}
+	withProtectedMVCCFixture(t, root, false, configure, nil)
+	openProtectedMVCCFixture(t, root, false)
+}
+
 func TestMVCCProtectedMigrationPowerCut(t *testing.T) {
 	root := os.Getenv("ELASTICKV_TEST_SNAPSHOT_CRASH_DIR")
 	switch os.Getenv("ELASTICKV_TEST_SNAPSHOT_POWER_CUT") {
@@ -53,6 +76,11 @@ func TestMVCCProtectedMigrationPowerCut(t *testing.T) {
 }
 
 func prepareProtectedMVCCFixture(t *testing.T, root string) {
+	t.Helper()
+	prepareProtectedMVCCReplayFixture(t, root, false)
+}
+
+func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
 	t.Helper()
 	ctx := t.Context()
 	dir, provision := filepath.Join(root, "raft"), filepath.Join(root, "external")
@@ -113,6 +141,12 @@ func prepareProtectedMVCCFixture(t *testing.T, root string) {
 	cfg.StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(nil, group), testMVCCActivationAuthorizer())
 	engine, err = Open(ctx, cfg)
 	require.NoError(t, err)
+	var base []byte
+	var applied uint64
+	if replay {
+		applied = writeSnapshotCrashValue(t, engine, "protected v1 checkpoint", 20).CommitIndex
+		base = readMVCCStartupBase(t, st)
+	}
 	conf, _, valid := engine.NativeConfigurationSnapshot()
 	require.True(t, valid)
 	command := kv.MVCCActivationCommand{Group: group, Lineage: identity.Cluster, Configuration: conf,
@@ -123,10 +157,17 @@ func prepareProtectedMVCCFixture(t *testing.T, root string) {
 	require.NoError(t, err)
 	a, ok := result.Response.(store.MVCCActivation)
 	require.True(t, ok, "activation response: %v", result.Response)
+	if replay {
+		require.Less(t, applied, a.Index)
+		require.Greater(t, writeSnapshotCrashValue(t, engine, "protected v2 suffix", 30).CommitIndex, a.Index)
+	}
 	require.NoError(t, engine.Close())
 	require.NoError(t, st.Close())
 	entry := raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}
 	require.NoError(t, ProvisionProtectedMVCCRecovery(ctx, dir, provision, owner, archive, entry, MVCCRecoveryEncryption{}))
+	if replay {
+		rewindMVCCStartupBase(t, filepath.Join(dir, "fsm.db"), base, applied)
+	}
 	require.NoError(t, writeMVCCWALJournalRecord(root, protectedMVCCFixtureFile, protectedMVCCFixture{Manifest: manifest, Key: signer, Activation: a}))
 }
 
@@ -183,7 +224,7 @@ func withProtectedMVCCFixture(t *testing.T, root string, cut bool,
 	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, index uint64) ([32]byte, error) {
 		return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)
 	})
-	options := []kv.FSMOption{verify, kv.WithRouteHistory(nil, native.Identity.Group)}
+	options := []kv.FSMOption{verify, kv.WithRouteHistory(nil, native.Identity.Group), kv.WithAuthenticatedMVCCActivationReplay(recovery.AuthorizeReplay)}
 	if configure != nil {
 		options = append(options, kv.WithRaftBootstrapIdentity(native.Identity.Cluster, native.Identity.Group))
 	}

@@ -126,6 +126,15 @@ func (f *kvFSM) RecordAppliedConfigurationWithLearners(index uint64, members, le
 }
 
 func (f *kvFSM) recordAppliedConfigurationWithLearners(index uint64, members []uint64, learners *[]uint64) error {
+	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
+		if err := r.shadow.recordAppliedConfigurationWithLearners(index, members, learners); err != nil {
+			return err
+		}
+	}
+	return f.persistAppliedConfiguration(index, members, learners)
+}
+
+func (f *kvFSM) persistAppliedConfiguration(index uint64, members []uint64, learners *[]uint64) error {
 	if f.backupFloorLoadErr != nil {
 		return errors.WithStack(f.backupFloorLoadErr)
 	}

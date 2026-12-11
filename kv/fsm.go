@@ -40,6 +40,7 @@ func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
 
 type kvFSM struct {
 	mvccStartupVerifier      MVCCStartupVerifier
+	mvccStartupReplay        *mvccStartupReplay
 	mvccActivationAuthorizer MVCCActivationAuthorizer
 	mvccLearnerAuthorizer    MVCCLearnerCompletionAuthorizer
 	store                    store.MVCCStore
@@ -277,6 +278,11 @@ func (f *kvFSM) LastAppliedIndex() (uint64, bool, error) {
 // optimisation simply degrades to "fall back to full restore" for
 // those FSMs.
 func (f *kvFSM) SetDurableAppliedIndex(idx uint64) error {
+	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
+		if err := r.shadow.SetDurableAppliedIndex(idx); err != nil {
+			return err
+		}
+	}
 	w, ok := f.store.(raftengine.AppliedIndexWriter)
 	if !ok {
 		return nil
@@ -440,6 +446,14 @@ type fsmApplyResponse struct {
 }
 
 func (f *kvFSM) Apply(data []byte) any {
+	if f.mvccStartupReplay != nil {
+		defer f.ClearApplyEntryIdentity()
+		return f.applyMVCCStartupReplay(data)
+	}
+	return f.apply(data)
+}
+
+func (f *kvFSM) apply(data []byte) any {
 	// Full provenance is valid for exactly one engine-delivered Apply call.
 	// Keep pendingApplyIdx for legacy direct callers, but never let term/hash
 	// evidence leak into a later call that did not receive its own identity.

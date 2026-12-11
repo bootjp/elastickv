@@ -239,7 +239,11 @@ func (f *kvFSM) stageGuardedMembershipReserve(ctx context.Context, identity raft
 	if err := raftbootstrap.ValidateReservationTransition(previous, next); err != nil {
 		return errors.WithStack(err)
 	}
-	key, err := BootstrapPolicyMetadataKey(previous.Identity)
+	return f.stageGuardedReservationRecord(ctx, previous.Identity, command.Inner)
+}
+
+func (f *kvFSM) stageGuardedReservationRecord(ctx context.Context, identity raftbootstrap.Identity, payload []byte) error {
+	key, err := BootstrapPolicyMetadataKey(identity)
 	if err != nil {
 		return err
 	}
@@ -247,7 +251,7 @@ func (f *kvFSM) stageGuardedMembershipReserve(ctx context.Context, identity raft
 	if !ok {
 		return errors.WithStack(ErrGuardedBootstrapApply)
 	}
-	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, key, command.Inner))
+	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, key, payload))
 }
 
 func (f *kvFSM) stageGuardedCatalogTransaction(ctx context.Context, request *pb.Request, commitTS uint64) error {

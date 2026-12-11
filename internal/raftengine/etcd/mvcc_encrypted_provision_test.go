@@ -5,14 +5,21 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestMVCCEncryptedActivationProvisionsAndMigrates(t *testing.T) {
@@ -95,4 +102,115 @@ func testEncryptedMVCCResealProvider(t *testing.T, ledgerDir string, keys *encry
 		return encryption.ReserveMVCCResealEpoch(ledgerDir, ledgerKey, public, keys, 1, grant,
 			encryption.MVCCResealTarget{Group: a.Group, Replica: 1, Lineage: a.Lineage, Purpose: purpose})
 	}
+}
+
+func TestMVCCStartupSignsFinalEncryptedReplayCut(t *testing.T) {
+	useSmallMVCCStartupWAL(t)
+	ctx := t.Context()
+	dir, provision := t.TempDir(), t.TempDir()
+	fsmDir := filepath.Join(dir, "fsm.db")
+	keys := encryption.NewKeystore()
+	dek := bytes.Repeat([]byte{7}, encryption.KeySize)
+	require.NoError(t, keys.Set(1, dek))
+	cipher, err := encryption.NewCipher(keys)
+	require.NoError(t, err)
+	storeOption := func(epoch uint16) store.PebbleStoreOption {
+		return store.WithEncryption(cipher, encryption.NewDeterministicNonceFactory(1, epoch), func() (uint32, bool) { return 1, true })
+	}
+	st, err := store.NewPebbleStore(fsmDir, storeOption(1))
+	require.NoError(t, err)
+	const group = 7
+	fsm := kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(nil, group), testMVCCActivationAuthorizer())
+	cfg := testMVCCStartupConfig(dir, fsm, nil)
+	cfg.GroupID, cfg.Bootstrap, cfg.RaftCipher, cfg.RaftCutoverIndex = group, true, cipher, func() uint64 { return 1 }
+	node, err := Open(ctx, cfg)
+	require.NoError(t, err)
+	raftNonces := encryption.NewDeterministicNonceFactory(2, 1)
+	propose := func(payload []byte) *raftengine.ProposalResult {
+		nonce, err := raftNonces.Next()
+		require.NoError(t, err)
+		wrapped, err := encryption.WrapRaftPayload(cipher, 1, nonce[:], payload)
+		require.NoError(t, err)
+		result, err := node.Propose(ctx, wrapped)
+		require.NoError(t, err)
+		return result
+	}
+	put := func(ts uint64, value string) uint64 {
+		payload, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{{Ts: ts,
+			Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("sealed"), Value: []byte(value)}},
+		}}})
+		require.NoError(t, err)
+		return propose(payload).CommitIndex
+	}
+
+	f := put(1, "before A")
+	base := readMVCCStartupBase(t, st)
+	conf, _, ok := node.NativeConfigurationSnapshot()
+	require.True(t, ok)
+	command, err := kv.MarshalMVCCActivationCommand(kv.MVCCActivationCommand{
+		Group: group, Lineage: [16]byte{7}, Configuration: conf, Authorization: []byte("test-all-members-and-drained-jobs"),
+	})
+	require.NoError(t, err)
+	activation := testutil.RequireType[store.MVCCActivation](t, propose(command).Response)
+	c := put(2, "after A")
+	require.Less(t, f, activation.Index)
+	require.Less(t, activation.Index, c)
+	require.NoError(t, node.Close())
+	require.NoError(t, st.Close())
+	rewindMVCCStartupBase(t, fsmDir, base, f, storeOption(2))
+
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	entry := raftengine.AppliedEntryIdentity{Index: activation.Index, Term: activation.Term, Digest: activation.EntryDigest}
+	crypto := MVCCRecoveryEncryption{Cipher: cipher, RaftCutoverIndex: 1}
+	require.NoError(t, ProvisionMVCCRecovery(ctx, dir, provision, owner, group, 1, activation.Lineage, entry, crypto))
+	recovery, err := OpenMVCCRecovery(dir, provision, group, 1, owner)
+	require.NoError(t, err)
+
+	provider := testEncryptedMVCCResealProvider(t, t.TempDir(), keys, dek, activation)
+	public, signer, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(public)
+	require.NoError(t, err)
+	scope := store.ProtectedMVCCMigrationScope{
+		Identity: raftbootstrap.Identity{Group: group, Cluster: activation.Lineage}, Replica: 1, SignerPin: sha256.Sum256(der),
+		BaselineManifest: [32]byte{1}, BaselineData: [32]byte{2}, BaselineCommit: 1,
+	}
+	st, err = store.OpenRecoveredRaftPebbleStore(fsmDir, storeOption(3), store.WithMVCCResealEpochProvider(provider), store.WithProtectedMVCCMigration(scope, signer))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	var digest [32]byte
+	cfg.StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(nil, group), kv.WithAuthenticatedMVCCActivationReplay(recovery.AuthorizeReplay),
+		kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, commit uint64) ([32]byte, error) {
+			verified, err := recovery.VerifyStartup(a.Group, a.Index, a.Term, commit, a.Lineage, a.EntryDigest)
+			digest = verified
+			return verified, err
+		}))
+	cfg.Bootstrap, cfg.directoryOwnership, cfg.mvccWALJournal = false, owner, recovery.journal
+	node, err = Open(ctx, cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, node.Close()) }()
+	for i, want := range []string{"before A", "after A"} {
+		value, err := st.GetAt(ctx, []byte("sealed"), uint64(i+1))
+		require.NoError(t, err)
+		require.Equal(t, want, string(value))
+	}
+	body, err := os.ReadFile(filepath.Join(fsmDir, "ELASTICKV-MVCC-PROTECTED-MIGRATION"))
+	require.NoError(t, err)
+	var proof struct {
+		Evidence             json.RawMessage
+		PublicKey, Signature []byte
+	}
+	require.NoError(t, json.Unmarshal(body, &proof))
+	require.NoError(t, raftbootstrap.VerifyMVCCMigrationEvidence(proof.PublicKey, proof.Signature, proof.Evidence, scope.SignerPin))
+	var binding struct {
+		Commit     uint64
+		Activation store.MVCCActivation
+		WALDigest  [32]byte
+	}
+	require.NoError(t, json.Unmarshal(proof.Evidence, &binding))
+	require.Equal(t, c, binding.Commit)
+	require.Equal(t, activation, binding.Activation)
+	require.Equal(t, digest, binding.WALDigest)
 }

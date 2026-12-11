@@ -351,10 +351,14 @@ func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, 
 	// writer-registry row exists, the exact pre-registration emission
 	// 7a-2 closes. The FSM-apply path passes gateRegistration=false and
 	// is never blocked here (design §1).
-	if gateRegistration && s.storageRegistered != nil && !s.storageRegistered() {
+	if s.missingEnvelopeRegistration(gateRegistration) {
 		return 0, false, errors.WithStack(ErrWriterNotRegistered)
 	}
 	return id, true, nil
+}
+
+func (s *pebbleStore) missingEnvelopeRegistration(gateRegistration bool) bool {
+	return gateRegistration && s.storageRegistered != nil && !s.storageRegistered()
 }
 
 // encryptForKey wraps plaintext in the §4.1 storage envelope when an

@@ -262,10 +262,7 @@ func validateBootstrapMigrationPayload(payload []byte) error {
 	case BootstrapPayloadReadiness:
 		message = &pb.TargetStagedReadinessRequest{}
 	case bootstrapPayloadRetire:
-		if len(payload) == 1+bootstrapPayloadScalarSize && binary.BigEndian.Uint64(payload[1:]) != 0 {
-			return nil
-		}
-		return errors.WithStack(ErrBootstrapAdmissionPayload)
+		return validateBootstrapRetirePayload(payload)
 	default:
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
@@ -273,6 +270,13 @@ func validateBootstrapMigrationPayload(payload []byte) error {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
 	return decodeBootstrapAdmissionProto(payload[1:], message)
+}
+
+func validateBootstrapRetirePayload(payload []byte) error {
+	if len(payload) == 1+bootstrapPayloadScalarSize && binary.BigEndian.Uint64(payload[1:]) != 0 {
+		return nil
+	}
+	return errors.WithStack(ErrBootstrapAdmissionPayload)
 }
 
 func decodeBootstrapAdmissionProto(payload []byte, message proto.Message) error {
