@@ -46,7 +46,7 @@ type RaftControlMetadataStore interface {
 func (s *pebbleStore) StageRaftEntryMutationsPreservingLastCommitTS(ctx context.Context, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
 	if scope.appliedIndex == 0 {
 		return scope.fail(errors.WithStack(ErrRaftControlScopeRequired))
@@ -145,6 +145,9 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if s.db == nil {
+		return nil, s.failControlRead(ctx, s.unavailableDBError())
+	}
 	var reader pebble.Reader = s.db
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		if scope.failed != nil {
@@ -204,7 +207,7 @@ func (s *pebbleStore) DeleteRaftControlMetadata(ctx context.Context, key []byte)
 func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value []byte, remove bool) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
 	if err := validateRaftControlScope(scope.appliedIndex, scope.controlOnly, key); err != nil {
 		return scope.fail(err)

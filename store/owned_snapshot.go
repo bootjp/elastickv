@@ -13,19 +13,74 @@ import (
 
 var _ OwnerSnapshotCapturer = (*pebbleStore)(nil)
 
+// IndexedOwnerSnapshotCapturer synchronizes the exact applied marker and pins
+// the image in one apply critical section. The owner supplies the cut and is
+// responsible for establishing its provenance.
+type IndexedOwnerSnapshotCapturer interface {
+	CaptureOwnerSnapshotAt(index uint64) (Snapshot, error)
+}
+
+// SnapshotDurableAt reports whether this capture synchronized the exact marker.
+// The caller still owns the semantic correctness of the supplied cut.
+func SnapshotDurableAt(snapshot Snapshot, index uint64) bool {
+	durable, ok := snapshot.(interface{ DurableAt(uint64) bool })
+	return ok && durable.DurableAt(index)
+}
+
+// ValidateSnapshotMarker checks the original marker while the bootstrap owner
+// still has exclusive use of the FSM, before it writes the configuration.
+func (s *pebbleStore) ValidateSnapshotMarker(index uint64) error {
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
+	defer s.dbMu.RUnlock()
+	return s.validateSnapshotMarkerLocked(index)
+}
+
+func (s *pebbleStore) validateSnapshotMarkerLocked(index uint64) error {
+	existing, present, err := s.readAppliedIndexWithWidthLocked(true)
+	if err != nil {
+		return err
+	}
+	if present && existing > index {
+		return errors.WithStack(errors.Newf("applied index %d ahead of requested snapshot index %d", existing, index))
+	}
+	return nil
+}
+
 func (s *pebbleStore) CaptureOwnerSnapshot() (Snapshot, error) {
-	// ApplyRaftEntry can span multiple DB sections. Take the pin between
-	// entries and keep dbMu only long enough to sample this DB generation.
-	// The owner retires the pin before replacing or closing that generation.
+	return s.captureOwnerSnapshot(nil)
+}
+
+func (s *pebbleStore) CaptureOwnerSnapshotAt(index uint64) (Snapshot, error) {
+	return s.captureOwnerSnapshot(&index)
+}
+
+func (s *pebbleStore) captureOwnerSnapshot(index *uint64) (Snapshot, error) {
+	// ApplyRaftEntry can span multiple DB sections. Keep both locks across
+	// the optional marker sync and pin acquisition. After that the owned
+	// pin protects this generation through serialization.
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return nil, err
+	}
 	defer s.dbMu.RUnlock()
+	if index != nil {
+		if err := s.validateSnapshotMarkerLocked(*index); err != nil {
+			return nil, err
+		}
+		if err := s.syncAppliedIndexLocked(*index); err != nil {
+			return nil, err
+		}
+	}
+	pin := s.db.NewSnapshot()
 	s.ownedSnapshotPins.Add(1)
 	return &ownedPebbleSnapshot{
+		durableIndex:       index,
 		newWritable:        newTransientSnapshotWritable,
 		owner:              s,
-		pin:                s.db.NewSnapshot(),
+		pin:                pin,
 		format:             s.db.TableFormat(),
 		storeDir:           s.dir,
 		useSST:             s.sstIngestSnapshots,
@@ -36,6 +91,7 @@ func (s *pebbleStore) CaptureOwnerSnapshot() (Snapshot, error) {
 }
 
 type ownedPebbleSnapshot struct {
+	durableIndex       *uint64
 	newWritable        snapshotWritableConstructor
 	mu                 sync.Mutex // orders serialization and release of the pin
 	owner              *pebbleStore
@@ -47,6 +103,10 @@ type ownedPebbleSnapshot struct {
 	disableCompression bool
 	log                *slog.Logger
 	closeErr           error
+}
+
+func (s *ownedPebbleSnapshot) DurableAt(index uint64) bool {
+	return s.durableIndex != nil && *s.durableIndex == index
 }
 
 func (s *ownedPebbleSnapshot) WriteTo(w io.Writer) (int64, error) {

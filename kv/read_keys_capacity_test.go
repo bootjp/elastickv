@@ -88,7 +88,7 @@ func newReadKeysCapacityHarness(t *testing.T, staged, multiShard bool) readKeysC
 	groups := make(map[uint64]*ShardGroup)
 	h := readKeysCapacityHarness{}
 	for _, descriptor := range descriptors {
-		st := store.NewMVCCStore()
+		st := newNativeRaftTestStore(t)
 		fsm := NewKvFSMWithHLC(st, clock, WithRouteHistory(WrapDistributionEngine(routes), descriptor.GroupID))
 		engine, stop := newSingleRaft(t, fmt.Sprintf("read-cap-%d", descriptor.GroupID), fsm)
 		t.Cleanup(stop)

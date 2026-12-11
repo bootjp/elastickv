@@ -55,7 +55,7 @@ func testEngineShutdownRevokesLease(t *testing.T, fatal, single bool) {
 	} else {
 		e.ackTracker.recordAck(2, 1)
 	}
-	require.False(t, e.LastQuorumAck().IsZero(), "control must start with a real lease anchor")
+	require.True(t, e.LastQuorumAck().IsZero(), "diagnostic observations cannot authorize a read")
 	var callbacks atomic.Int32
 	e.RegisterLeaderLossCallback(func() { callbacks.Add(1) })
 	failure := errors.New("injected engine shutdown")

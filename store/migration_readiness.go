@@ -130,7 +130,9 @@ func (s *pebbleStore) applyTargetStagedReadiness(state TargetStagedReadinessStat
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	if err := s.checkMigrationNotRetiredLocked(state.JobID); err != nil {
 		return err
@@ -183,6 +185,9 @@ func stageTargetReadinessGuard(batch *pebble.Batch, state TargetStagedReadinessS
 func (s *pebbleStore) MigrationTargetReadinessStates(ctx context.Context) ([]TargetStagedReadinessState, error) {
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	if s.restoreFence != nil {
+		return nil, s.restoreFence
+	}
 	if sc := s.raftEntryScopeFrom(ctx); sc != nil {
 		return mergedEntryReadiness(s.migrationReadinessCache, sc.readiness), nil
 	}

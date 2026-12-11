@@ -91,7 +91,7 @@ func TestTransactionManagerBatchesConcurrentRawCommits(t *testing.T) {
 		rawBatchWindow = oldWindow
 	})
 
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "raw-batch", NewKvFSMWithHLC(st, NewHLC()))
 	defer stop()
 
@@ -250,7 +250,7 @@ func TestRawBatchCoalescingBoundsBytesAndKeepsRequestGroupsIntact(t *testing.T) 
 
 func TestApplyRequestsCountsProposalFailureOnRaftApplyError(t *testing.T) {
 	t.Parallel()
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "proposal-fail", NewKvFSMWithHLC(st, NewHLC()))
 	stop()
 
@@ -270,7 +270,7 @@ func TestApplyRequestsCountsProposalFailureOnRaftApplyError(t *testing.T) {
 
 func TestApplyRequestsDoesNotCountBusinessErrorAsProposalFailure(t *testing.T) {
 	t.Parallel()
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "proposal-business-error", NewKvFSMWithHLC(st, NewHLC()))
 	defer stop()
 
@@ -292,7 +292,7 @@ func TestApplyRequestsDoesNotCountBusinessErrorAsProposalFailure(t *testing.T) {
 
 func TestApplyRequestsWithEtcdEngineKeepsKVCommandSemantics(t *testing.T) {
 	t.Parallel()
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	engine, err := etcdraftengine.Open(context.Background(), etcdraftengine.OpenConfig{
 		NodeID:       1,
 		LocalID:      "n1",

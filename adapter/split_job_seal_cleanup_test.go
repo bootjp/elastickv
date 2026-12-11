@@ -20,7 +20,9 @@ type routedSealCleanupClient struct {
 }
 
 func (c *routedSealCleanupClient) CleanupMigration(ctx context.Context, req *pb.CleanupMigrationRequest, _ ...grpc.CallOption) (*pb.CleanupMigrationResponse, error) {
-	c.families = append(c.families, req.GetKeyFamily())
+	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
+		c.families = append(c.families, req.GetKeyFamily())
+	}
 	req.MaxVersions = 1
 	return c.server.CleanupMigration(ctx, req)
 }
@@ -60,6 +62,7 @@ func testSplitJobSealCleanup(t *testing.T, legacyDone bool) {
 	job := promotionCompleteDistributionJob()
 	job.SourceGroupID, job.TargetGroupID, job.FenceTS = 7, 9, 50
 	job.SplitKey = start
+	job.TargetPromotionDone = true
 	brackets, err := distribution.PlanCleanupBrackets(start, end)
 	require.NoError(t, err)
 	job.Cursor = encodeSplitCleanupCursor(len(brackets)-1, nil, false)
@@ -77,7 +80,7 @@ func testSplitJobSealCleanup(t *testing.T, legacyDone bool) {
 	require.NoError(t, err)
 	client := &routedSealCleanupClient{server: runtime.internal}
 	server := NewDistributionServer(distribution.NewEngine(), catalog,
-		WithDistributionCoordinator(newDistributionCoordinatorStub(catalogStore, true)),
+		WithDistributionCoordinator(&ownershipCatalogCoordinator{distributionCoordinatorStub: newDistributionCoordinatorStub(catalogStore, true)}),
 		WithSplitMigrationVoterFactory(func(context.Context, uint64) ([]SplitMigrationVoter, error) {
 			return []SplitMigrationVoter{{ID: "source", Address: "source:1", Client: client}}, nil
 		}),

@@ -30,7 +30,7 @@ func runPipelineDebtInlineSnapshotFanoutNormalization(t *testing.T, slowDisk boo
 	p := e.storagePipeline
 	pool := newDebtBoundVolatileClusterWithConfig(t, 1, 9, func(i int, cfg *OpenConfig, storage *etcdraft.MemoryStorage, selected *raftpb.Snapshot) {
 		if i == 0 {
-			view := &pipelineSnapshotStorageView{MemoryStorage: storage, root: p.bulkOwnership, failure: p.firstFailure}
+			view := &pipelineSnapshotStorageView{Storage: storage, root: p.bulkOwnership, failure: p.firstFailure}
 			view.publish(selected, true)
 			p.snapshotView, cfg.asyncSnapshotView = view, view
 		}
@@ -157,4 +157,29 @@ func applyDebtSnapshotPrefix(t *testing.T, node *etcdraft.RawNode, storage *etcd
 		}
 	}
 	return applied
+}
+
+func TestPipelineNormalizationConcurrentReceiveProtection(t *testing.T) {
+	e := newPipelineAdmissionFixture(t)
+	snapshot := raftTestSnapshot(2, 1, []uint64{1}, encodeSnapshotToken(2, 1))
+	e.storage = newTrackedMemoryStorage()
+	require.NoError(t, e.storage.ApplySnapshot(&snapshot))
+	e.storagePipeline.snapshotView = &pipelineSnapshotStorageView{Storage: e.storage}
+
+	done := make(chan bool, 1)
+	go func() {
+		for range 128 {
+			if !e.protectReceivedFSMSnapshot(10) {
+				done <- false
+				return
+			}
+			e.unprotectReceivedFSMSnapshot(10)
+		}
+		done <- true
+	}()
+	for range 64 {
+		require.NoError(t, e.installPipelineNormalizedStorage(&snapshot))
+	}
+	require.True(t, <-done)
+	require.False(t, e.protectReceivedFSMSnapshot(2))
 }

@@ -88,6 +88,85 @@ type ownershipFixture struct {
 	incoming raftpb.Snapshot
 }
 
+type indexedOwnershipFSM struct{ *ownershipFSM }
+
+func (f indexedOwnershipFSM) CaptureOwnerSnapshotAt(index uint64) (Snapshot, error) {
+	owner, ok := f.FSM.(interface {
+		CaptureOwnerSnapshotAt(uint64) (Snapshot, error)
+	})
+	if !ok {
+		return nil, errors.New("fixture requires indexed KV capture")
+	}
+	snapshot, err := owner.CaptureOwnerSnapshotAt(index)
+	if err != nil {
+		return nil, err
+	}
+	f.probe.Snapshot = snapshot
+	return &f.probe, nil
+}
+
+func TestInlineIndexedCaptureRetiredBeforeExport(t *testing.T) {
+	f := newOwnershipFixture(t, true)
+	e := f.e
+	e.fsmSnapDir = ""
+	e.fsm = indexedOwnershipFSM{f.fsm}
+	require.NoError(t, e.maybePersistLocalSnapshot())
+	require.Len(t, e.snapshotReqCh, 1)
+	// Hold the worker at its queue until receive finishes replacing Pebble.
+	err := e.applyReadySnapshot(&f.incoming)
+	e.startSnapshotWorker()
+	t.Cleanup(func() { require.NoError(t, e.stopSnapshotWorker()) })
+	result := testutil.Recv(t, e.snapshotResCh, 10*time.Second, "stale inline export")
+	require.NoError(t, err)
+	require.NoError(t, result.err)
+	require.EqualValues(t, 1, f.fsm.closesAtRestore.Load())
+	require.EqualValues(t, 1, f.fsm.probe.closes.Load())
+	require.Zero(t, f.fsm.probe.writes.Load())
+	current, err := e.storage.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, snapshotIndex(&f.incoming), snapshotIndex(current))
+	recorder, ok := e.persist.(*mockstorage.StorageRecorder)
+	require.True(t, ok)
+	require.Empty(t, recorder.Action())
+	value, err := f.store.GetAt(t.Context(), []byte("k"), 3)
+	require.NoError(t, err)
+	require.Equal(t, "received", string(value))
+}
+
+func TestInlineIndexedCapturePublication(t *testing.T) {
+	for _, retire := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retire=%t", retire), func(t *testing.T) {
+			f := newOwnershipFixture(t, false)
+			e := f.e
+			e.fsmSnapDir = ""
+			e.fsm = indexedOwnershipFSM{f.fsm}
+			req, err := e.captureLocalSnapshotRequest(e.applied)
+			require.NoError(t, err)
+			if retire {
+				e.snapshotMu.Lock()
+				err = e.retireLocalSnapshotLocked()
+				e.snapshotMu.Unlock()
+				require.NoError(t, err)
+			}
+			err = e.persistLocalSnapshot(req)
+			current, readErr := e.storage.Snapshot()
+			require.NoError(t, readErr)
+			if retire {
+				require.Error(t, err)
+				require.Zero(t, f.fsm.probe.writes.Load())
+				require.Equal(t, configPhaseBaseIndex, snapshotIndex(current))
+			} else {
+				require.NoError(t, err)
+				require.EqualValues(t, 1, f.fsm.probe.writes.Load())
+				require.Equal(t, req.index, snapshotIndex(current))
+				require.NotEmpty(t, current.GetData())
+			}
+			require.Nil(t, e.pendingLocalSnapshot)
+			require.EqualValues(t, 1, f.fsm.probe.closes.Load())
+		})
+	}
+}
+
 func newOwnershipFixture(t *testing.T, sst bool) ownershipFixture {
 	t.Helper()
 	st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst))
@@ -107,6 +186,7 @@ func newOwnershipFixture(t *testing.T, sst bool) ownershipFixture {
 	require.NoError(t, st.PutAt(t.Context(), []byte("k"), []byte("local"), 2, 0))
 
 	e := &Engine{
+		nodeID: 1, localID: "n1", localAddress: "127.0.0.1:7001",
 		fsm: fsm, persist: mockstorage.NewStorageRecorder(""), dataDir: t.TempDir(),
 		storage: etcdraft.NewMemoryStorage(),
 		peers:   map[uint64]Peer{1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001", Suffrage: SuffrageVoter}},
@@ -245,7 +325,7 @@ func TestLocalSnapshotWorkerWinsRestore(t *testing.T) {
 	token, err := decodeSnapshotToken(saved.GetData())
 	require.NoError(t, err)
 	clock := kv.NewHLC()
-	require.NoError(t, openAndRestoreFSMSnapshot(kv.NewKvFSMWithHLC(fresh, clock), path, token.CRC32C))
+	require.NoError(t, openAndRestoreFSMSnapshot(kv.NewKvFSMWithHLC(fresh, clock), path, token.Index, token.CRC32C))
 	require.EqualValues(t, 100, clock.PhysicalCeiling())
 	value, err := fresh.GetAt(t.Context(), []byte("k"), 3)
 	require.NoError(t, err)

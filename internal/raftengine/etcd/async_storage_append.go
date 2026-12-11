@@ -50,9 +50,9 @@ func persistAsyncStorageAppend(persist etcdstorage.Storage, message *raftpb.Mess
 	if err := persistReadyToWAL(persist, ready); err != nil {
 		return errors.Wrap(err, "persist asynchronous storage append")
 	}
-	// Save may leave commit-only writes unsynced. A response-only append must
-	// also flush preceding unsynced work, not silently bypass this barrier.
-	if len(message.Responses) > 0 {
+	// Preserve the response barrier (including response-only messages) unless
+	// this very append has already explicitly synced its commit.
+	if len(message.Responses) > 0 && !readyNeedsCommitSync(ready) {
 		if err := persist.Sync(); err != nil {
 			return errors.Wrap(err, "sync asynchronous storage prefix")
 		}

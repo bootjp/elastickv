@@ -36,15 +36,17 @@ type FactoryConfig struct {
 }
 
 type BootstrapStartup struct {
-	NativeAdmission       raftengine.NativeAdmission
-	NativeIdentity        *WALIdentity
-	RecoveredAdmission    func(RecoveredState) error
-	AdmissionChanged      func()
-	BeforeAdmissionChange func(raftengine.AppliedEntryIdentity, []byte) error
-	PublicReady           func() bool
-	ServerOptions         []grpc.ServerOption
-	Register              func(grpc.ServiceRegistrar)
-	Close                 func()
+	ValidateRecovered        func(RecoveredState) error
+	ValidateReceivedSnapshot func([]Peer, SnapshotCut, io.Reader) error
+	NativeAdmission          raftengine.NativeAdmission
+	NativeIdentity           *WALIdentity
+	RecoveredAdmission       func(RecoveredState) error
+	AdmissionChanged         func()
+	BeforeAdmissionChange    func(raftengine.AppliedEntryIdentity, []byte) error
+	PublicReady              func() bool
+	ServerOptions            []grpc.ServerOption
+	Register                 func(grpc.ServiceRegistrar)
+	Close                    func()
 }
 
 // Factory creates etcd raft engine instances.
@@ -72,18 +74,39 @@ func (f *Factory) SetRaftEnvelope(cipher *encryption.Cipher, cutover RaftCutover
 	f.cfg.RaftCutoverIndex = cutover
 }
 
-func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResult, error) {
+func factoryOpenPeers(cfg raftengine.FactoryConfig) ([]Peer, *ReceivedSnapshotOpen, error) {
 	peers := peersFromServers(cfg.Peers)
 	if persistedPeers, ok, err := LoadPersistedPeers(cfg.DataDir); err != nil {
-		return nil, errors.WithStack(err)
+		return nil, nil, errors.WithStack(err)
 	} else if ok {
 		peers = persistedPeers
 	}
 
-	var transport *GRPCTransport
-	if len(peers) > 1 || f.cfg.BootstrapStartup != nil {
-		transport = NewGRPCTransport(peers)
+	var prepared *ReceivedSnapshotOpen
+	if cfg.ReceivedSnapshotOpen != nil {
+		var ok bool
+		prepared, ok = cfg.ReceivedSnapshotOpen.(*ReceivedSnapshotOpen)
+		if !ok || prepared == nil {
+			return nil, nil, errors.New("invalid received snapshot startup ownership")
+		}
+		peers = prepared.Peers()
 	}
+	return peers, prepared, nil
+}
+
+func (f *Factory) initialTransport(peers []Peer) *GRPCTransport {
+	if len(peers) > 1 || f.cfg.BootstrapStartup != nil {
+		return NewGRPCTransport(peers)
+	}
+	return nil
+}
+
+func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResult, error) {
+	peers, prepared, err := factoryOpenPeers(cfg)
+	if err != nil {
+		return nil, err
+	}
+	transport := f.initialTransport(peers)
 	startup, err := f.prepareBootstrapStartup(cfg, transport)
 	if err != nil {
 		if transport != nil {
@@ -93,31 +116,40 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	}
 
 	engine, err := Open(context.Background(), OpenConfig{
-		namespaceOwnership:    f.cfg.namespaceOwnership,
-		namespaceRecovery:     f.cfg.namespaceRecovery,
-		NativeAdmission:       startup.NativeAdmission,
-		GroupID:               cfg.GroupID,
-		NativeIdentity:        startup.NativeIdentity,
-		RecoveredAdmission:    startup.RecoveredAdmission,
-		AdmissionChanged:      startup.AdmissionChanged,
-		BeforeAdmissionChange: startup.BeforeAdmissionChange,
-		LocalID:               cfg.LocalID,
-		LocalAddress:          cfg.LocalAddress,
-		DataDir:               cfg.DataDir,
-		Peers:                 peers,
-		BootstrapSeed:         peersFromServers(cfg.BootstrapSeed),
-		Bootstrap:             cfg.Bootstrap,
-		JoinAsLearner:         cfg.JoinAsLearner,
-		Transport:             transport,
-		StateMachine:          cfg.StateMachine,
-		TickInterval:          f.cfg.TickInterval,
-		HeartbeatTick:         f.cfg.HeartbeatTick,
-		ElectionTick:          f.cfg.ElectionTick,
-		MaxSizePerMsg:         f.cfg.MaxSizePerMsg,
-		MaxInflightMsg:        f.cfg.MaxInflightMsg,
-		RaftCipher:            f.cfg.RaftCipher,
-		RaftCutoverIndex:      f.cfg.RaftCutoverIndex,
-		ColdStartObserver:     f.cfg.ColdStartObserver,
+		factoryTransport: func(selected []Peer) *GRPCTransport {
+			if transport == nil && len(selected) > 1 {
+				transport = NewGRPCTransport(selected)
+			}
+			return transport
+		},
+		ReceivedSnapshotOpen:     prepared,
+		ValidateRecovered:        startup.ValidateRecovered,
+		ValidateReceivedSnapshot: startup.ValidateReceivedSnapshot,
+		namespaceOwnership:       f.cfg.namespaceOwnership,
+		namespaceRecovery:        f.cfg.namespaceRecovery,
+		NativeAdmission:          startup.NativeAdmission,
+		GroupID:                  cfg.GroupID,
+		NativeIdentity:           startup.NativeIdentity,
+		RecoveredAdmission:       startup.RecoveredAdmission,
+		AdmissionChanged:         startup.AdmissionChanged,
+		BeforeAdmissionChange:    startup.BeforeAdmissionChange,
+		LocalID:                  cfg.LocalID,
+		LocalAddress:             cfg.LocalAddress,
+		DataDir:                  cfg.DataDir,
+		Peers:                    peers,
+		BootstrapSeed:            peersFromServers(cfg.BootstrapSeed),
+		Bootstrap:                cfg.Bootstrap,
+		JoinAsLearner:            cfg.JoinAsLearner,
+		Transport:                transport,
+		StateMachine:             cfg.StateMachine,
+		TickInterval:             f.cfg.TickInterval,
+		HeartbeatTick:            f.cfg.HeartbeatTick,
+		ElectionTick:             f.cfg.ElectionTick,
+		MaxSizePerMsg:            f.cfg.MaxSizePerMsg,
+		MaxInflightMsg:           f.cfg.MaxInflightMsg,
+		RaftCipher:               f.cfg.RaftCipher,
+		RaftCutoverIndex:         f.cfg.RaftCutoverIndex,
+		ColdStartObserver:        f.cfg.ColdStartObserver,
 	})
 	if err != nil {
 		closeBootstrapStartup(startup)

@@ -12,6 +12,7 @@ import (
 type protectedStep struct {
 	message raftpb.Message
 	receipt *peersession.Receipt
+	lease   *receivedSnapshotLease
 }
 
 // Installed before startup. Only scalar observations leave the owner, outside
@@ -40,25 +41,43 @@ func (o *syncRaftObserver) observeAppend(m *raftpb.Message, preclone bool) {
 	o.appendBytes(m.GetTo(), m.Entries[0].GetIndex(), m.Entries[len(m.Entries)-1].GetIndex(), size, preclone)
 }
 
-func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, receipt *peersession.Receipt) error {
+func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, receipt *peersession.Receipt, receive *snapshotReceive) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
 	if err := receipt.Check(ctx); err != nil {
 		return errors.WithStack(err)
 	}
+	request := protectedStep{message: msg, receipt: receipt}
+	var closing <-chan struct{}
+	if receive != nil {
+		if receive.engine != e || !receive.lease.matches(msg.Snapshot) {
+			return errors.WithStack(errSnapshotMetadataNil)
+		}
+		request.lease = receive.lease
+		closing = e.closeCh
+	}
+	if err := e.sendProtectedStep(ctx, request, closing); err != nil {
+		return err
+	}
+	if receive != nil {
+		receive.lease = nil // the successful send transferred ownership
+	}
+	return nil
+}
+
+func (e *Engine) sendProtectedStep(ctx context.Context, request protectedStep, closing <-chan struct{}) error {
 	queue := e.protectedStepCh
-	if isInboundPriorityMsg(msg.GetType()) {
+	if isInboundPriorityMsg(request.message.GetType()) {
 		queue = e.protectedPriorityStepCh
 	}
-	request := protectedStep{message: msg, receipt: receipt}
 	select {
 	case queue <- request:
 		return nil
 	default:
 		e.stepQueueFullCount.Add(1)
 	}
-	if !isBlockingInboundStepMsg(msg.GetType()) {
+	if !isBlockingInboundStepMsg(request.message.GetType()) {
 		return errors.WithStack(errStepQueueFull)
 	}
 	select {
@@ -66,22 +85,29 @@ func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, r
 		return errors.WithStack(ctx.Err())
 	case <-e.doneCh:
 		return e.currentErrorOrClosed()
+	case <-closing:
+		return e.currentErrorOrClosed()
 	case queue <- request:
 		return nil
 	}
 }
 
 func (e *Engine) handleProtectedStep(request protectedStep) bool {
+	var observedSnapshot func()
 	if o := e.syncObserver; o != nil {
 		m := &request.message
 		if complete := o.beforeStep(m.GetFrom(), m.GetType(), m.GetIndex(), m.GetReject()); complete != nil {
-			defer complete()
+			if m.GetType() == raftpb.MsgSnap {
+				observedSnapshot = complete
+			} else {
+				defer complete()
+			}
 		}
 	}
 	// The apply loop owns Step and invalidation ordering. The RPC may already
 	// have completed; retain session generation, not the RPC's short lifetime.
 	nativeRequest := &raftengine.NativeRequest{Operation: raftengine.NativePeerStep, SessionGeneration: request.receipt.LocalGeneration()}
-	return e.handleStepWithAdmission(request.message, nativeRequest, func(action func() error) error {
+	return e.stepReceivedObserved(request.message, request.lease, nativeRequest, func(action func() error) error {
 		return request.receipt.WithAdmission(context.Background(), action)
-	})
+	}, observedSnapshot)
 }

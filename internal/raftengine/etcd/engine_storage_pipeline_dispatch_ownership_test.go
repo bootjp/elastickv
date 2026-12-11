@@ -14,6 +14,9 @@ import (
 )
 
 func TestEnginePipelineDispatchActualSnapshotOwnershipSurvivesNewerCheckpoint(t *testing.T) {
+	// A single current payload exceeds the budget, so only the dispatch pin
+	// can retain the old payload after a newer checkpoint is selected.
+	t.Setenv(maxRetainedFSMSnapshotBytesEnvVar, "1")
 	held := make(chan dispatchRequest, 1)
 	release := make(chan struct{})
 	var once sync.Once
@@ -62,7 +65,7 @@ func TestEnginePipelineDispatchActualSnapshotOwnershipSurvivesNewerCheckpoint(t 
 	oldPath := fsmSnapPath(e.fsmSnapDir, token.Index)
 	require.FileExists(t, oldPath, "newer prewrite/purge cannot unlink the held old request's payload")
 	restored := &testStateMachine{}
-	require.NoError(t, openAndRestoreFSMSnapshot(restored, oldPath, token.CRC32C))
+	require.NoError(t, openAndRestoreFSMSnapshot(restored, oldPath, token.Index, token.CRC32C))
 	require.Equal(t, [][]byte{[]byte("held-transport-prefix")}, restored.Applied())
 	unblock()
 	c.pumpUntil(t, func() bool { return dispatchSnapshotPinCount(files, old) == 0 }, "actual dispatch/report retirement")
@@ -71,8 +74,10 @@ func TestEnginePipelineDispatchActualSnapshotOwnershipSurvivesNewerCheckpoint(t 
 		current, _ := e.storage.Snapshot()
 		return current.GetMetadata().GetIndex() >= finalIndex
 	}, "checkpoint after old request retirement")
-	_, err = os.Stat(oldPath)
-	require.True(t, os.IsNotExist(err), "the retired old pair can now be pruned")
+	c.pumpUntil(t, func() bool {
+		_, err := os.Stat(oldPath)
+		return os.IsNotExist(err)
+	}, "asynchronous purge of the retired checkpoint pair")
 }
 
 func admitPipelineDispatchConfiguration(t *testing.T, c *nativeSnapshotCluster) {

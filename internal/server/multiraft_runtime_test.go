@@ -34,7 +34,7 @@ func TestBuildShardGroupsWithDedicatedTSOPreservesSingleDataGroupDir(t *testing.
 	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 	require.NoError(t, err)
 
-	runtimes, shardGroups, err := buildShardGroups(
+	runtimes, shardGroups, err := buildShardGroups(nil,
 		raftID,
 		baseDir,
 		groups,
@@ -81,7 +81,7 @@ func TestBuildShardGroupsWithDedicatedTSOPreservesLegacyGroupZeroStore(t *testin
 
 	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 	require.NoError(t, err)
-	runtimes, shardGroups, err := buildShardGroups(
+	runtimes, shardGroups, err := buildShardGroups(nil,
 		"n1",
 		baseDir,
 		[]noderuntime.GroupSpec{{ID: noderuntime.DedicatedTSORaftGroupID, Address: "127.0.0.1:17002"}},
@@ -121,7 +121,7 @@ func TestBuildShardGroupsClosesEarlierStoresWhenLaterGroupFails(t *testing.T) {
 
 	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 	require.NoError(t, err)
-	runtimes, shardGroups, err := buildShardGroups(
+	runtimes, shardGroups, err := buildShardGroups(nil,
 		"n1",
 		baseDir,
 		[]noderuntime.GroupSpec{
@@ -161,7 +161,7 @@ func TestDedicatedTSOGroupContinuesAfterLegacyEncryptionEntry(t *testing.T) {
 	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 	require.NoError(t, err)
 	clock := kv.NewHLC()
-	runtimes, _, err := buildShardGroups(
+	runtimes, _, err := buildShardGroups(nil,
 		"n1",
 		baseDir,
 		[]noderuntime.GroupSpec{{ID: noderuntime.DedicatedTSORaftGroupID, Address: "127.0.0.1:17020"}},
@@ -208,7 +208,7 @@ func TestBuildShardGroupsWithEtcdEngineRoutesAcrossGroups(t *testing.T) {
 	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 	require.NoError(t, err)
 	clock := kv.NewHLC()
-	runtimes, shardGroups, err := buildShardGroups("n1", baseDir, groups, true, true, noderuntime.BootstrapConfig{},
+	runtimes, shardGroups, err := buildShardGroups(nil, "n1", baseDir, groups, true, true, noderuntime.BootstrapConfig{},
 		factory, nil, clock, kv.NewActiveTimestampTracker(), nil, nil, "", encryptionwiring.WriteWiring{}, nil)
 	require.NoError(t, err)
 	for _, group := range groups {
@@ -271,7 +271,7 @@ func TestBuildShardGroupsWithEtcdEngineRestartsAcrossGroups(t *testing.T) {
 	openShardStore := func(bootstrap bool) ([]*clusterbootstrap.GroupRuntime, map[uint64]*kv.ShardGroup, *kv.ShardStore) {
 		factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 		require.NoError(t, err)
-		runtimes, shardGroups, err := buildShardGroups("n1", baseDir, groups, true, bootstrap,
+		runtimes, shardGroups, err := buildShardGroups(nil, "n1", baseDir, groups, true, bootstrap,
 			noderuntime.BootstrapConfig{}, factory, nil, sharedClock, kv.NewActiveTimestampTracker(), nil, nil, "",
 			encryptionwiring.WriteWiring{}, nil)
 		require.NoError(t, err)

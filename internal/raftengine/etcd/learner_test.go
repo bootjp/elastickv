@@ -750,7 +750,7 @@ func TestRemovePeerLearnerKeepsSingleNodeFastPath(t *testing.T) {
 	// While the learner is attached, the leader's voter count is still
 	// 1, so the single-node fast path stays warm.
 	require.Eventually(t, func() bool {
-		return !leader.engine.LastQuorumAck().IsZero()
+		return leader.engine.singleNodeLeaderAckMonoNs.Load() != 0
 	}, 2*time.Second, 20*time.Millisecond)
 
 	_, err = leader.engine.RemoveServer(ctx, nodes[1].peer.ID, addIndex)
@@ -759,6 +759,6 @@ func TestRemovePeerLearnerKeepsSingleNodeFastPath(t *testing.T) {
 
 	// After removal, the fast path is still warm — voter count stayed at 1.
 	require.Eventually(t, func() bool {
-		return !leader.engine.LastQuorumAck().IsZero()
+		return leader.engine.singleNodeLeaderAckMonoNs.Load() != 0
 	}, 2*time.Second, 20*time.Millisecond)
 }

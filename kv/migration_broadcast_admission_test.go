@@ -41,7 +41,7 @@ func realPrefixBroadcastFixture(t *testing.T, retiredSource bool) (*ShardedCoord
 	groups := make(map[uint64]*ShardGroup)
 	recorders := make(map[uint64]*broadcastCommitRecorder)
 	for _, gid := range []uint64{11, 22, 33} {
-		st := store.NewMVCCStore()
+		st := newNativeRaftTestStore(t)
 		f, ok := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(WrapDistributionEngine(engine), gid)).(*kvFSM)
 		require.True(t, ok)
 		raft, stop := newSingleRaft(t, "prefix-"+strconv.FormatUint(gid, 10), f)

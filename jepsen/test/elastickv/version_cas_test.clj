@@ -63,7 +63,8 @@
     (is (zero? (:rejected-reuses overlap)))))
 
 (deftest fabricated-version-and-spurious-mismatch-are-rejected
-  (is (false? (:valid? (check (into healthy [read-key (finish read-key :ok {:version 40 :value 99})])))))
+  (doseq [value [99 999]]
+    (is (false? (:valid? (check (into healthy [read-key (finish read-key :ok {:version 40 :value value})]))))))
   (let [read-initial (finish read-key :ok {:version 10 :value 0})]
     (is (false? (:valid? (check [read-key read-initial edit
                                  (finish edit :fail {:error "version-mismatch"})]))))

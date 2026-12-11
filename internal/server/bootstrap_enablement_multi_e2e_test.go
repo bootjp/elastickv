@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/encryptionwiring"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftadmin"
@@ -38,6 +40,9 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -50,6 +55,7 @@ type multiEnablementIdentity struct {
 	raw                         clusterbootstrap.BootstrapPeerJSON
 	config                      *clusterbootstrap.BootstrapPeerConfig
 	listener                    net.Listener
+	protectedStreamInterceptor  grpc.StreamServerInterceptor
 }
 
 type multiEnablementProcess struct {
@@ -200,6 +206,9 @@ func multiEnablementStartMember(t *testing.T, base string, identity *multiEnable
 	options := append([]grpc.ServerOption{}, runtime.TransportServerOptions...)
 	if protected {
 		options = append(options, multiEnablementNetwork(t, process, routes, clock, base, identity.id)...)
+		if identity.protectedStreamInterceptor != nil {
+			options = append(options, grpc.ChainStreamInterceptor(identity.protectedStreamInterceptor))
+		}
 	}
 	process.server = grpc.NewServer(options...)
 	clusterbootstrap.RuntimeCore(runtime).RegisterGRPC(process.server)
@@ -662,4 +671,189 @@ func multiEnablementFollowerForward(t *testing.T, processes []*multiEnablementPr
 	err = clusterbootstrap.FinishBootstrapIngress(op, err)
 	require.NoError(t, err, "follower read forwarding uses the same runtime-local ordinary TLS capability")
 	require.Equal(t, "tls-follower-forwarded", string(value))
+}
+
+func TestOfflineFollowerCrossesCompactedActivation(t *testing.T) {
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	base := t.TempDir()
+	members := multiEnablementIdentities(t, base)
+	legacy := multiEnablementStart(t, base, members, false)
+	multiEnablementPopulate(t, legacy)
+	multiEnablementStop(t, legacy)
+	manifest := multiEnablementBaseline(t, members)
+	var acks [][]byte
+	for _, m := range members {
+		acks = append(acks, multiEnablementPrepareAck(t, m, manifest))
+	}
+	stageOfflineLegacyProbe(t, base, members[2], manifest)
+	raw, err := clusterbootstrap.AssembleBootstrapActivation(manifest, manifest.BaselineContext, acks)
+	require.NoError(t, err)
+	for _, m := range members[:2] {
+		m.raw.ActivationFile = filepath.Join(m.configDir, "activation.bin")
+		require.NoError(t, os.WriteFile(m.raw.ActivationFile, raw, 0600))
+		multiEnablementWriteConfig(t, m)
+	}
+	up := multiEnablementStart(t, base, members[:2], true)
+	leader := multiEnablementLeader(t, up)
+	clusterbootstrap.StartBootstrapActivationWorkers(leader.ctx, leader.eg, []*clusterbootstrap.GroupRuntime{leader.runtime}, map[uint64]*kv.ShardGroup{1: leader.shard})
+	index := multiEnablementAssertActivePolicy(t, up, manifest)
+	for _, p := range up {
+		require.Eventually(t, func() bool { return p.runtime.Engine.Status().LastSnapshotIndex > index }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	}
+	withPortableWAL(t, members[2].dir, func(w *wal.WAL, hard *raftpb.HardState) {
+		require.Less(t, hard.GetCommit(), index)
+		var tail []*raftpb.Entry
+		for i := hard.GetCommit() + 1; i <= index; i++ {
+			tail = append(tail, &raftpb.Entry{Index: proto.Uint64(i), Term: hard.Term, Type: raftpb.EntryNormal.Enum(), Data: []byte("uncommitted predecessor")})
+		}
+		require.NoError(t, w.Save(hard, tail))
+	})
+	for _, role := range []bool{false, true} {
+		assertSnapshotMetadataRefused(t, base, members[2], manifest, leader, role)
+	}
+	for range 3 {
+		p := multiEnablementStartMember(t, base, members[2], nil, true)
+		t.Cleanup(func() { multiEnablementStop(t, []*multiEnablementProcess{p}) })
+		require.Eventually(t, p.runtime.PublicReady, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+		meta := requireRestartType[store.RaftControlMetadataStore](t, p.runtime.Store)
+		cmd, err := kv.ReadSlotPublication(t.Context(), meta, manifest.Identity)
+		require.NoError(t, err)
+		require.Equal(t, index, cmd.Proof.Receipt.Entry.Index)
+		j, err := kv.ReadPreparedBootstrapActivation(t.Context(), meta, manifest.Identity)
+		require.NoError(t, err)
+		require.NotEqual(t, members[2].raw.Local, j.Probe.Evidence.MemberID)
+		multiEnablementReplicatedRead(t, p, "legacy-key", "replicated-original")
+		multiEnablementStop(t, []*multiEnablementProcess{p})
+	}
+}
+
+func stageOfflineLegacyProbe(t *testing.T, base string, m *multiEnablementIdentity, manifest raftbootstrap.BaselineManifest) {
+	t.Helper()
+	old, err := clusterbootstrap.BootstrapLocalPreparation(m.config.Local.Member, manifest)
+	require.NoError(t, err)
+	old.Manifest = nil
+	stage := func(row kv.PreparedBootstrapActivation) {
+		t.Helper()
+		db, err := store.NewPebbleStore(filepath.Join(m.dir, "fsm.db"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		meta := requireRestartType[store.RaftControlMetadataStore](t, db)
+		key, value, err := kv.PreparedBootstrapActivationMetadata(manifest.Identity, row)
+		require.NoError(t, err)
+		require.Equal(t, "BAP1", string(value[:4]))
+		require.NoError(t, meta.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error { return meta.StageRaftControlMetadata(ctx, key, value) }))
+	}
+	wrong := old
+	wrong.Probe.OperationID[15] ^= 1
+	wrong.Probe, err = raftbootstrap.SignBaselineProbe(wrong.Probe, requireRestartType[crypto.Signer](t, m.config.ClientTLS.Certificates[0].PrivateKey))
+	require.NoError(t, err)
+	stage(wrong)
+	group := noderuntime.GroupSpec{ID: 1, Address: m.address}
+	tracker := kv.NewActiveTimestampTracker()
+	defer tracker.Close()
+	nodes, _, err := buildShardGroups(nil, m.id, base, []noderuntime.GroupSpec{group}, false, false, noderuntime.BootstrapConfig{PeerConfigDir: m.configDir}, enablementFactory(), nil, kv.NewHLC(), tracker, nil, nil, "", encryptionwiring.WriteWiring{}, distribution.NewEngine())
+	closeRaftGroupRuntimes(nodes)
+	require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+	stage(old)
+}
+
+// Override only the selected snapshot term in the normal authenticated receive
+// stream. The message term, body, quorum signatures and sender remain genuine.
+type changedCutStream struct {
+	grpc.ServerStream
+	term    uint64
+	learner uint64
+}
+
+func (s changedCutStream) RecvMsg(message any) error {
+	if err := s.ServerStream.RecvMsg(message); err != nil {
+		return err
+	}
+	chunk, ok := message.(*pb.EtcdRaftSnapshotChunk)
+	if !ok || len(chunk.Metadata) == 0 {
+		return nil
+	}
+	var m raftpb.Message
+	if err := proto.Unmarshal(chunk.Metadata, &m); err != nil {
+		return err
+	}
+	if m.GetSnapshot().GetMetadata() == nil {
+		return errors.New("missing test snapshot header")
+	}
+	if s.learner != 0 {
+		cs := m.Snapshot.Metadata.ConfState
+		cs.Voters = slices.DeleteFunc(cs.Voters, func(id uint64) bool { return id == s.learner })
+		cs.Learners = append(cs.Learners, s.learner)
+	} else {
+		m.Snapshot.Metadata.Term = proto.Uint64(s.term)
+	}
+	raw, err := proto.Marshal(&m)
+	chunk.Metadata = raw
+	return err
+}
+func assertSnapshotMetadataRefused(t *testing.T, base string, m *multiEnablementIdentity, manifest raftbootstrap.BaselineManifest, leader *multiEnablementProcess, role bool) {
+	t.Helper()
+	leaderMeta := requireRestartType[store.RaftControlMetadataStore](t, leader.runtime.Store)
+	cmd, err := kv.ReadSlotPublication(t.Context(), leaderMeta, manifest.Identity)
+	require.NoError(t, err)
+	require.Greater(t, cmd.Proof.Receipt.Entry.Term, uint64(1))
+	m.protectedStreamInterceptor = func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		changed := changedCutStream{ServerStream: stream, term: cmd.Proof.Receipt.Entry.Term - 1}
+		if role {
+			for _, id := range manifest.Configuration.State.Voters {
+				if id != leader.runtime.BootstrapPeerConfig.Local.Member && id != m.config.Local.Member {
+					changed.learner = id
+				}
+			}
+		}
+		return next(srv, changed)
+	}
+	defer func() { m.protectedStreamInterceptor = nil }()
+	path := filepath.Join(m.dir, "wal")
+	cuts, err := wal.ValidSnapshotEntries(zap.NewNop(), path)
+	require.NoError(t, err)
+	before := cuts[len(cuts)-1]
+	for range 2 {
+		p := multiEnablementStartMember(t, base, m, nil, true)
+		native := requireRestartType[interface{ Err() error }](t, p.runtime.Engine)
+		require.Eventually(t, func() bool { return errors.Is(native.Err(), raftbootstrap.ErrInconsistent) }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+		if role {
+			require.ErrorContains(t, native.Err(), "snapshot peer suffrage")
+		} else {
+			require.ErrorContains(t, native.Err(), "activation proof exceeds selected snapshot cut")
+		}
+		p.cancel()
+		require.NoError(t, p.eg.Wait())
+		require.NoError(t, p.closeReceivers())
+		require.ErrorIs(t, p.runtime.Engine.Close(), raftbootstrap.ErrInconsistent)
+		p.runtime.Close()
+		p.domain.Admission.Close()
+		cuts, err := wal.ValidSnapshotEntries(zap.NewNop(), path)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(before, cuts[len(cuts)-1]))
+		require.NoFileExists(t, filepath.Join(m.dir, restartPending))
+		checkPredecessorRows(t, m, manifest)
+	}
+}
+func checkPredecessorRows(t *testing.T, m *multiEnablementIdentity, manifest raftbootstrap.BaselineManifest) {
+	t.Helper()
+	st, err := store.NewPebbleStore(filepath.Join(m.dir, "fsm.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	marker, present, err := requireRestartType[raftengine.AppliedIndexReader](t, st).LastAppliedIndex()
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, manifest.CommitIndex, marker)
+	value, err := st.GetAt(t.Context(), []byte("legacy-key"), ^uint64(0))
+	require.NoError(t, err)
+	require.Equal(t, "replicated-original", string(value))
+	meta := requireRestartType[store.RaftControlMetadataStore](t, st)
+	probe, err := kv.ReadPreparedBootstrapActivation(t.Context(), meta, manifest.Identity)
+	require.NoError(t, err)
+	require.Equal(t, m.config.Local.Member, probe.Probe.Evidence.MemberID)
+	require.Nil(t, probe.Manifest)
+	key, err := kv.BootstrapPolicyMetadataKey(manifest.Identity)
+	require.NoError(t, err)
+	_, err = meta.ReadRaftControlMetadata(t.Context(), key)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }

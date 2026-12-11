@@ -203,7 +203,7 @@ func (m *inflightMember) publishInflightRecovery(owner *peersession.Owner, ticke
 	return a.PublishStage(1, publish)
 }
 
-func newInflightCluster(t *testing.T, size uint64, install func(*Engine)) *inflightCluster {
+func newInflightCluster(t *testing.T, size uint64, install func(*Engine), serverOptions ...grpc.ServerOption) *inflightCluster {
 	t.Helper()
 	nodes, peers := newTransportTestNodes(t, 3)
 	c := &inflightCluster{}
@@ -255,7 +255,7 @@ func newInflightCluster(t *testing.T, size uint64, install func(*Engine)) *infli
 		// return after writing to the transport, before server admission.
 		n.transport.SetSendStreamEnabled(false)
 		require.NoError(t, n.transport.ConfigurePeerSessions(owner, 1, &tls.Config{Certificates: []tls.Certificate{certs[i]}, RootCAs: roots, ServerName: "peer.test", MinVersion: tls.VersionTLS13}, ids))
-		n.server = grpc.NewServer(options...)
+		n.server = grpc.NewServer(append(options, serverOptions...)...)
 		owner.Register(n.server)
 		n.transport.Register(n.server)
 		go func() { _ = n.server.Serve(n.lis) }()

@@ -168,7 +168,7 @@ type asyncStorageRuntime struct {
 // run loop only AFTER installing Storage and dispatchFn. The go statement is the
 // happens-before edge: no running loop ever observes a persist replacement.
 func newNativeStorageRuntime(t *testing.T, fsm *asyncStorageFSM, gate *asyncStorageSaveGate,
-	buildRawNode func(OpenConfig, *etcdraft.MemoryStorage, uint64) (*etcdraft.RawNode, error),
+	buildRawNode func(OpenConfig, raftMemoryStorage, uint64) (*etcdraft.RawNode, error),
 	configure func(*Engine),
 ) *asyncStorageRuntime {
 	t.Helper()

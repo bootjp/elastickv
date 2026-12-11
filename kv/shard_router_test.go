@@ -30,13 +30,13 @@ func TestShardRouterCommit(t *testing.T) {
 	router := NewShardRouter(e)
 
 	// group 1
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newTestRaft(t, "1", NewKvFSMWithHLC(s1, NewHLC()))
 	defer stop1()
 	router.Register(1, NewTransactionWithProposer(r1), s1)
 
 	// group 2
-	s2 := store.NewMVCCStore()
+	s2 := newNativeRaftTestStore(t)
 	r2, stop2 := newTestRaft(t, "2", NewKvFSMWithHLC(s2, NewHLC()))
 	defer stop2()
 	router.Register(2, NewTransactionWithProposer(r2), s2)
@@ -71,13 +71,13 @@ func TestShardRouterSplitAndMerge(t *testing.T) {
 	router := NewShardRouter(e)
 
 	// group 1
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newTestRaft(t, "1", NewKvFSMWithHLC(s1, NewHLC()))
 	defer stop1()
 	router.Register(1, NewTransactionWithProposer(r1), s1)
 
 	// group 2 (will be used after split)
-	s2 := store.NewMVCCStore()
+	s2 := newNativeRaftTestStore(t)
 	r2, stop2 := newTestRaft(t, "2", NewKvFSMWithHLC(s2, NewHLC()))
 	defer stop2()
 	router.Register(2, NewTransactionWithProposer(r2), s2)

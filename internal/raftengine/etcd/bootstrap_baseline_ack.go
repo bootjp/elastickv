@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"os"
 	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -127,12 +126,9 @@ func verifyBaselineRequiredIntent(o OfflineBaselineOptions, identity *WALIdentit
 }
 
 func baselineSyncFile(path string) error {
-	if err := baselineRegularFile(path); err != nil {
-		return err
-	}
-	f, err := os.Open(path)
+	f, err := openBaselineEntry(path, 0)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	defer f.Close()
 	return errors.WithStack(f.Sync())
@@ -155,4 +151,22 @@ func baselinePreparedEvidenceDigest(e OfflineBaselinePreparedEvidence, intent []
 	data = baselineAppendUint64(data, uint64(len(intent)))
 	data = append(data, intent...)
 	return sha256.Sum256(data), nil
+}
+
+// VerifyLocalPreparationJournal binds a legacy single-probe row to its completed
+// operation before a peer has supplied the full manifest. Native recovery must
+// separately verify the local WAL identity before publishing prepared admission.
+func VerifyLocalPreparationJournal(dir string, id WALIdentity, probe raftbootstrap.BaselineProbe) error {
+	if dir == "" || id.NodeID != probe.Evidence.MemberID || id.Identity != probe.Identity {
+		return errors.WithStack(ErrOfflineBaseline)
+	}
+	paths := baselineMigrationPaths(OfflineBaselineOptions{DataDir: dir, Expected: probe.BaselineContext})
+	journal, err := readBaselineJournal(paths.Directory)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if journal.phase != baselineBound || journal.manifest != id.PreparationDigest || journal.source != probe.Evidence.NativeStateDigest {
+		return errors.WithStack(ErrOfflineBaseline)
+	}
+	return nil
 }

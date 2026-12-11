@@ -2,6 +2,7 @@ package noderuntime
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -231,6 +232,7 @@ func BuildRuntimeForGroup(
 	sm raftengine.StateMachine,
 	factory raftengine.Factory,
 	joinAsLearner bool,
+	received io.Closer,
 ) (*GroupRuntime, error) {
 	dir := GroupDataDir(baseDir, raftID, group.ID, multi)
 	engineType := RaftEngineType(factory.EngineType())
@@ -239,15 +241,16 @@ func BuildRuntimeForGroup(
 	}
 
 	result, err := factory.Create(raftengine.FactoryConfig{
-		GroupID:       group.ID,
-		LocalID:       raftID,
-		LocalAddress:  group.Address,
-		DataDir:       dir,
-		Peers:         bootstrapServers,
-		BootstrapSeed: bootstrapSeed,
-		Bootstrap:     bootstrap,
-		StateMachine:  sm,
-		JoinAsLearner: joinAsLearner,
+		GroupID:              group.ID,
+		LocalID:              raftID,
+		LocalAddress:         group.Address,
+		DataDir:              dir,
+		Peers:                bootstrapServers,
+		BootstrapSeed:        bootstrapSeed,
+		Bootstrap:            bootstrap,
+		StateMachine:         sm,
+		JoinAsLearner:        joinAsLearner,
+		ReceivedSnapshotOpen: received,
 	})
 	if err != nil {
 		return nil, errors.WithStack(err)

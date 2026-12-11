@@ -922,6 +922,9 @@ func decodeSplitCleanupCursor(raw []byte, bracketCount int) (int, []byte, bool, 
 }
 
 func (s *DistributionServer) abandonSplitJob(ctx context.Context, job distribution.SplitJob) error {
+	if err := s.verifyCommittedAbandonment(ctx, job); err != nil {
+		return err
+	}
 	// Publish the actual rollback descriptor while retaining the durable source
 	// guard. Only then replace that guard with OWNER evidence. Target cleanup
 	// is deliberately later and may remain unavailable indefinitely.
@@ -940,6 +943,26 @@ func (s *DistributionServer) abandonSplitJob(ctx context.Context, job distributi
 	return s.finishSplitJobHistory(ctx, job, distribution.SplitJobPhaseAbandoned)
 }
 
+func (s *DistributionServer) verifyCommittedAbandonment(ctx context.Context, job distribution.SplitJob) error {
+	// An abandoning job can only advance to terminal history. Establish its
+	// committed phase before retiring import ACKs and reclaiming private pages.
+	reader, ok := s.coordinator.(catalogAppliedReader)
+	if !ok {
+		return errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
+	}
+	if _, err := reader.LinearizableReadForKey(ctx, distribution.CatalogSplitJobKey(job.JobID)); err != nil {
+		return errors.WithStack(err)
+	}
+	current, found, err := s.catalog.SplitJob(ctx, job.JobID)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !found || current.Phase != distribution.SplitJobPhaseAbandoning || current.TargetGroupID != job.TargetGroupID {
+		return errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
+	}
+	return nil
+}
+
 func (s *DistributionServer) cleanupAbandonedSplitJobTarget(ctx context.Context, job distribution.SplitJob) error {
 	_, target, _, err := s.splitJobMigrationClients(ctx, job)
 	if err != nil {
@@ -949,14 +972,14 @@ func (s *DistributionServer) cleanupAbandonedSplitJobTarget(ctx context.Context,
 	if err != nil {
 		return err
 	}
+	if err := s.applySplitOwnership(ctx, job, job.TargetGroupID, target, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR); err != nil {
+		return errors.WithStack(err)
+	}
 	if !done {
 		complete, err := s.cleanupAbandonedSplitJobTargetVersions(ctx, target, job, cursor)
 		if err != nil || !complete {
 			return err
 		}
-	}
-	if err := s.applySplitOwnership(ctx, job, job.TargetGroupID, target, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR); err != nil {
-		return errors.WithStack(err)
 	}
 	_, metadataComplete, err := s.syncSplitMigrationVoterBarrier(ctx, job.TargetGroupID, nil, target, &pb.ProbeMigrationStateRequest{
 		JobId: job.JobID,

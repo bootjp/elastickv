@@ -91,7 +91,9 @@ func (s *mvccStore) MigrationRetired(_ context.Context, jobID uint64) (bool, err
 }
 
 func (s *pebbleStore) MigrationRetired(_ context.Context, jobID uint64) (bool, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return false, err
+	}
 	defer s.dbMu.RUnlock()
 	jobs, err := s.readMigrationRetiredJobs()
 	_, retired := jobs[jobID]

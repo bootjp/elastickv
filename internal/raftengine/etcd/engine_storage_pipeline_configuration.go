@@ -206,7 +206,7 @@ func (p *engineStoragePipeline) persistPipelineConfiguration(request pipelineCon
 }
 
 func capturePipelineConfiguration(env pipelineConfigurationEnvironment, plan *pipelineConfigurationPlan) (*raftpb.Snapshot, error) {
-	snapshot, err := env.fsm.Snapshot()
+	snapshot, err := captureSnapshotAt(env.fsm, plan.index, env.fsm.Snapshot)
 	if err != nil {
 		// Only capture itself can defer. Close, serialization and durable-index
 		// errors are fatal even if they happen to wrap the same sentinel.
@@ -216,10 +216,8 @@ func capturePipelineConfiguration(env pipelineConfigurationEnvironment, plan *pi
 		return nil, errors.WithStack(err)
 	}
 	plan.snapshotPlan.lease.snapshot = snapshot
-	if writer, ok := env.fsm.(raftengine.AppliedIndexWriter); ok {
-		if err := writer.SetDurableAppliedIndex(plan.index); err != nil {
-			return nil, errors.WithStack(err)
-		}
+	if err := fencePipelineCapture(env.fsm, snapshot, plan.index); err != nil {
+		return nil, err
 	}
 	return plan.snapshotPlan.snapshot, nil
 }
@@ -410,7 +408,7 @@ func runPipelineConfigurationDisk(p *engineStoragePipeline, env pipelineConfigur
 			return errors.WithStack(err)
 		}
 		if request.plan.snapshotPlan != nil {
-			_ = request.plan.snapshotPlan.files.purge(env)
+			_ = request.plan.snapshotPlan.files.purge(env, snapshotIndex(request.snapshot))
 		}
 		return nil
 	case pipelineConfigurationFront, pipelineConfigurationNormalPrefix, pipelineConfigurationPublish:

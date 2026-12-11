@@ -49,6 +49,12 @@ func MarshalMigrationPromoteCommand(req *pb.PromoteStagedVersionsRequest) ([]byt
 	return prependByte(raftEncodeMigrationPromote, b), nil
 }
 
+// CheckMigrationPromotion checks whether the job's wire format supplies the
+// required completeness proof. V3 ACKs cannot establish it on any store.
+func CheckMigrationPromotion(_ context.Context, _ store.MVCCStore, job uint64) error {
+	return errors.WithStack(store.CheckMigrationPromotion(job))
+}
+
 func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 	req := &pb.PromoteStagedVersionsRequest{}
 	if err := proto.Unmarshal(data, req); err != nil {
@@ -57,6 +63,9 @@ func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 	promoter, ok := f.store.(store.MigrationPromoter)
 	if !ok {
 		return haltErr(errors.Wrap(errors.Mark(store.ErrNotSupported, ErrMigrationPromoteApply), "kv/fsm: migration promote store"))
+	}
+	if err := CheckMigrationPromotion(ctx, f.store, req.GetJobId()); err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationPromoteApply))
 	}
 	opts := migrationPromoteOptionsFromProto(req, f.pendingApplyIdx)
 	protected, err := MigrationVersionIdentityEnabled(ctx, f.store)

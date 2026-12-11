@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"encoding/binary"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/cockroachdb/errors"
@@ -86,29 +88,60 @@ func loadStateFiles(dataDir string) (persistedState, error) {
 }
 
 func cleanupReplaceTempFiles(dataDir string) error {
-	return errors.WithStack(errors.CombineErrors(
-		cleanupReplaceTempFilesForNames(dataDir, stateFileName, metadataFileName, entriesFileName, snapshotDataFileName),
-		cleanupReplaceTempFilesForNames(dataDir, peersFileName),
-	))
+	return cleanupOwnedTempFiles(dataDir, stateFileName+".tmp-", metadataFileName+".tmp-",
+		entriesFileName+".tmp-", snapshotDataFileName+".tmp-", peersFileName+".tmp-")
 }
 
-func cleanupReplaceTempFilesForNames(dataDir string, names ...string) error {
-	var err error
-	for _, name := range names {
-		matches, globErr := filepath.Glob(filepath.Join(dataDir, name+".tmp-*"))
-		if globErr != nil {
-			err = errors.CombineErrors(err, errors.WithStack(globErr))
-			continue
-		}
-		for _, match := range matches {
-			removeErr := os.Remove(match)
-			if removeErr == nil || os.IsNotExist(removeErr) {
+// Pin the directory named by the owner before enumerating or mutating it.
+// OpenRoot alone follows a symlink in its final component.
+func openOwnedRaftDirectory(path string) (*os.Root, error) {
+	expected, err := baselineLstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !expected.IsDir() {
+		return nil, errors.Wrapf(ErrOfflineBaseline, "expected owned directory at %s", path)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	actual, err := root.Stat(".")
+	if err != nil || !os.SameFile(expected, actual) {
+		return nil, errors.Join(err, errors.Wrapf(ErrOfflineBaseline, "directory changed at %s", path), root.Close())
+	}
+	return root, nil
+}
+
+func cleanupOwnedTempFiles(dir string, prefixes ...string) error {
+	root, err := openOwnedRaftDirectory(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	var combined error
+	for _, prefix := range prefixes {
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), prefix) {
 				continue
 			}
-			err = errors.CombineErrors(err, errors.WithStack(removeErr))
+			if !entry.Type().IsRegular() {
+				combined = errors.CombineErrors(combined, errors.Errorf("unexpected temporary file type at %s", entry.Name()))
+				continue
+			}
+			if err := root.Remove(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				combined = errors.CombineErrors(combined, err)
+			}
 		}
 	}
-	return errors.WithStack(err)
+	return errors.WithStack(combined)
 }
 
 func loadMetadataFile(path string) (persistedState, error) {
@@ -202,8 +235,11 @@ func loadStateFile(path string) (persistedState, error) {
 	return state, nil
 }
 
-func newMemoryStorage(state persistedState) (*etcdraft.MemoryStorage, error) {
-	storage := etcdraft.NewMemoryStorage()
+func newMemoryStorage(state persistedState) (raftMemoryStorage, error) {
+	if err := validateSnapshotFields(&state.Snapshot); err != nil {
+		return nil, err
+	}
+	storage := newTrackedMemoryStorage()
 	if !etcdraft.IsEmptySnap(&state.Snapshot) {
 		if err := storage.ApplySnapshot(&state.Snapshot); err != nil {
 			return nil, errors.WithStack(err)
@@ -369,7 +405,16 @@ func writeAndSyncFile(path string, data []byte) error {
 }
 
 func syncDir(path string) error {
-	dir, err := os.Open(path)
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer root.Close()
+	return syncRaftDirectoryRoot(root)
+}
+
+func syncRaftDirectoryRoot(root *os.Root) error {
+	dir, err := root.Open(".")
 	if err != nil {
 		return errors.WithStack(err)
 	}

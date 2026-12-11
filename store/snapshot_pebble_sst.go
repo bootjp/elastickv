@@ -67,8 +67,10 @@ type pebbleSSTIngestFileMeta struct {
 }
 
 type pebbleSSTIngestSnapshot struct {
+	parent             *pebbleParent
 	newWritable        snapshotWritableConstructor
 	checkpointDir      string
+	checkpointPrefix   string
 	fallback           *pebbleSnapshot
 	metadata           pebbleSnapshotMetadata
 	targetFileBytes    uint64
@@ -80,6 +82,7 @@ type pebbleSSTIngestSnapshot struct {
 
 type pebbleSSTIngestBundle struct {
 	dir          string
+	prefix       string
 	manifest     pebbleSSTIngestManifest
 	manifestJSON []byte
 }
@@ -113,7 +116,7 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 	base := filepath.Base(clean)
 	// The caller holds both the store lifecycle lock and the opened DB.
 	// Never sweep the recovery source if the live directory is missing.
-	if _, err := os.Stat(clean); err != nil {
+	if _, err := statRestoreEntry(clean); err != nil {
 		return errors.WithStack(err)
 	}
 	prefixes := []string{
@@ -128,12 +131,18 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 			return errors.WithStack(err)
 		}
 		for _, match := range matches {
-			if err := os.RemoveAll(match); err != nil {
+			var err error
+			if prefix == base+"-restore-backup-" {
+				err = removeAcceptedRestoreBackup(clean, match)
+			} else {
+				err = removeSnapshotArtifact(match, prefix)
+			}
+			if err != nil {
 				return errors.Wrapf(err, "remove stale snapshot artifact %s", match)
 			}
 		}
 	}
-	return nil
+	return removePebbleArtifact(restoreWorkDir(dir), restoreWorkName)
 }
 
 func siblingPathsWithPrefix(parent, prefix string) ([]string, error) {
@@ -154,11 +163,6 @@ func siblingPathsWithPrefix(parent, prefix string) ([]string, error) {
 }
 
 func recoverPebbleRestoreBackup(dir string) error {
-	if _, err := os.Stat(dir); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return errors.WithStack(err)
-	}
 	clean := filepath.Clean(dir)
 	backups, err := siblingPathsWithPrefix(filepath.Dir(clean), filepath.Base(clean)+"-restore-backup-")
 	if err != nil {
@@ -167,13 +171,176 @@ func recoverPebbleRestoreBackup(dir string) error {
 	if len(backups) == 0 {
 		return nil
 	}
-	if len(backups) != 1 {
-		return errors.WithStack(errors.Newf("cannot recover Pebble store with %d restore backups", len(backups)))
+	_, statErr := statRestoreEntry(clean)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return errors.WithStack(statErr)
 	}
-	if err := os.Rename(backups[0], dir); err != nil {
-		return errors.Wrapf(err, "recover Pebble restore backup %s", backups[0])
+	live := statErr == nil
+	backup, err := selectPebbleRecoveryBackup(clean, backups, live)
+	if err != nil || backup == "" {
+		return err
+	}
+	if err := recoverSelectedPebbleBackup(clean, backup, live); err != nil {
+		return err
+	}
+	return syncRestoreDirectory(filepath.Dir(clean))
+}
+
+func recoverSelectedPebbleBackup(dir, backup string, live bool) error {
+	owned, err := hasPebbleOwner(backup, restoreBackupIdentity(dir, backup))
+	if err != nil {
+		return err
+	}
+	if !owned {
+		if live {
+			return errors.New("unverified Pebble restore backup alongside live DB")
+		}
+		moved, err := hasPebbleOwner(backup, pebbleDBIdentity(dir))
+		if err != nil || !moved {
+			return errors.Join(err, errors.New("unverified Pebble restore backup"))
+		}
+	}
+	if err := validatePebbleRestoreBackup(backup); err != nil {
+		return err
+	}
+	if live {
+		return finishRestoreRollback(dir, backup, os.Rename)
+	}
+	return errors.Wrapf(moveRestoreBackup(backup, filepath.Base(dir)), "recover Pebble restore backup %s", backup)
+}
+
+type pebbleBackupDecision uint8
+
+const (
+	ignorePebbleBackup pebbleBackupDecision = iota
+	recoverPebbleBackup
+	acceptedPebbleBackup
+	emptyPebbleBackupReservation
+)
+
+func selectPebbleRecoveryBackup(dir string, backups []string, live bool) (string, error) {
+	var candidates []string
+	var needsLive bool
+	for _, backup := range backups {
+		decision, err := pebbleRecoveryCandidate(dir, backup, live)
+		if err != nil {
+			return "", err
+		}
+		switch decision {
+		case ignorePebbleBackup:
+		case acceptedPebbleBackup, emptyPebbleBackupReservation:
+			needsLive = true
+		case recoverPebbleBackup:
+			candidates = append(candidates, backup)
+		}
+	}
+	if len(candidates) > 1 {
+		return "", errors.Errorf("cannot recover Pebble store with %d restore backups", len(candidates))
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	if needsLive && !live {
+		return "", errors.New("Pebble restore backup without a live DB or pending predecessor")
+	}
+	return "", nil
+}
+
+// Existing unmarked backups and an openable live DB can represent a failed
+// install by an older binary. Preserve both when neither proves the decision.
+func pebbleRecoveryCandidate(dir, backup string, live bool) (pebbleBackupDecision, error) {
+	// Store names may themselves contain the backup prefix.
+	if restorePrimaryForBackup(backup) != dir {
+		return ignorePebbleBackup, nil
+	}
+	info, err := statRestoreEntry(backup)
+	if err != nil {
+		return ignorePebbleBackup, errors.WithStack(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ignorePebbleBackup, errors.Errorf("symlinked Pebble restore backup %s", backup)
+	}
+	if !info.IsDir() {
+		return ignorePebbleBackup, nil
+	}
+	owned, err := hasPebbleOwner(backup, restoreBackupIdentity(dir, backup))
+	if err != nil {
+		return ignorePebbleBackup, err
+	}
+	if owned {
+		return classifyOwnedPebbleBackup(backup)
+	}
+	moved, err := hasPebbleOwner(backup, pebbleDBIdentity(dir))
+	if err != nil {
+		return ignorePebbleBackup, err
+	}
+	if moved {
+		return recoverPebbleBackup, checkRestoreBackupClaim(backup)
+	}
+	return classifyUnownedPebbleBackup(backup, live)
+}
+
+func classifyOwnedPebbleBackup(backup string) (pebbleBackupDecision, error) {
+	if err := checkRestoreBackupClaim(backup); err != nil {
+		return ignorePebbleBackup, err
+	}
+	pending, err := restoreRollbackPending(backup)
+	if err != nil || pending {
+		return recoverPebbleBackup, err
+	}
+	return acceptedPebbleBackup, nil
+}
+
+func classifyUnownedPebbleBackup(backup string, live bool) (pebbleBackupDecision, error) {
+	independent, err := hasPebbleOwner(backup, pebbleDBIdentity(backup))
+	if err != nil || independent {
+		return ignorePebbleBackup, err
+	}
+	if !live {
+		// MkdirTemp reserves a backup name before the first rename. Only
+		// a proven empty directory can be excluded without ownership evidence.
+		f, err := os.OpenInRoot(backup, ".")
+		if err != nil {
+			return ignorePebbleBackup, errors.WithStack(err)
+		}
+		_, err = f.Readdirnames(1)
+		closeErr := f.Close()
+		if errors.Is(err, io.EOF) {
+			return emptyPebbleBackupReservation, errors.WithStack(closeErr)
+		}
+		if err != nil || closeErr != nil {
+			return ignorePebbleBackup, errors.Join(err, closeErr)
+		}
+		return recoverPebbleBackup, nil
+	}
+	description, err := pebble.Peek(backup, vfs.Default)
+	if err != nil {
+		return ignorePebbleBackup, errors.WithStack(err)
+	}
+	if description.Exists {
+		return recoverPebbleBackup, nil
+	}
+	return ignorePebbleBackup, nil
+}
+
+func validatePebbleRestoreBackup(backup string) error {
+	info, err := statRestoreEntry(backup)
+	if err != nil || !info.IsDir() {
+		return errors.Join(err, errors.Newf("invalid Pebble restore backup %s", backup))
+	}
+	description, err := pebble.Peek(backup, vfs.Default)
+	if err != nil || !description.Exists {
+		return errors.Join(err, errors.Newf("incomplete Pebble restore backup %s", backup))
 	}
 	return nil
+}
+
+func syncRestoreDirectory(path string) error {
+	dir, err := os.OpenInRoot(path, ".")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.Wrapf(errors.Join(dir.Sync(), dir.Close()), "sync restore directory %s", path)
 }
 
 func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
@@ -190,6 +357,9 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if s.db == nil {
+		return nil, s.unavailableDBError()
+	}
 
 	fallback := func(reason error) (Snapshot, error) {
 		snap, err := s.newLegacyPebbleSnapshotLocked()
@@ -209,12 +379,14 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	if err := s.db.LogData(nil, pebble.Sync); err != nil {
 		return fallback(errors.Wrap(err, "sync pebble WAL before SST checkpoint"))
 	}
-	checkpointDir, err := makeSiblingTempDir(s.dir, "sst-checkpoint")
+	prefix := filepath.Base(s.dir) + "-sst-checkpoint-"
+	artifact, err := newPebbleArtifact(filepath.Dir(s.dir), prefix)
 	if err != nil {
 		return fallback(err)
 	}
+	checkpointDir := filepath.Join(artifact, "checkpoint")
 	if err := s.db.Checkpoint(checkpointDir); err != nil {
-		_ = os.RemoveAll(checkpointDir)
+		_ = removeSnapshotArtifact(artifact, prefix)
 		return fallback(errors.Wrap(err, "create pebble SST checkpoint"))
 	}
 
@@ -222,16 +394,21 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	metadata, err := readPebbleSnapshotMetadata(pebbleSnap)
 	if err != nil {
 		_ = pebbleSnap.Close()
-		_ = os.RemoveAll(checkpointDir)
+		_ = removeSnapshotArtifact(artifact, prefix)
 		return nil, err
 	}
 	targetFileBytes := s.sstIngestTargetFileBytes
 	if targetFileBytes == 0 {
 		targetFileBytes = defaultSSTIngestTargetFileSize
 	}
+	if s.parent != nil {
+		s.parent.refs.Add(1)
+	}
 	return &pebbleSSTIngestSnapshot{
-		newWritable:   objstorageprovider.NewFileWritable,
-		checkpointDir: checkpointDir,
+		parent:           s.parent,
+		newWritable:      objstorageprovider.NewFileWritable,
+		checkpointDir:    checkpointDir,
+		checkpointPrefix: prefix,
 		fallback: &pebbleSnapshot{
 			snapshot:     pebbleSnap,
 			lastCommitTS: metadata.LastCommitTS,
@@ -324,8 +501,11 @@ func (s *pebbleSSTIngestSnapshot) Close() error {
 			s.fallback = nil
 		}
 		if s.checkpointDir != "" {
-			errs = append(errs, os.RemoveAll(s.checkpointDir))
+			errs = append(errs, removeSnapshotArtifact(filepath.Dir(s.checkpointDir), s.checkpointPrefix))
 			s.checkpointDir = ""
+		}
+		if s.parent != nil {
+			errs = append(errs, s.parent.close())
 		}
 		s.err = errors.Join(errs...)
 	})
@@ -341,6 +521,15 @@ func buildPebbleSSTIngestBundle(checkpointDir string, metadata pebbleSnapshotMet
 		return nil, errors.WithStack(err)
 	}
 
+	// Check after acquiring Pebble's read-only DB lock. An independent
+	// writer may have finished between capture and export. In that case
+	// WriteTo still has the capture-time snapshot for its stream fallback.
+	claimed, err := independentPebbleClaim(checkpointDir)
+	if err != nil || claimed {
+		closeErr := db.Close()
+		cache.Unref()
+		return nil, errors.Join(err, closeErr, errors.New("cannot export independently claimed SST checkpoint"))
+	}
 	bundle, err := buildSnapshotSSTs(db, db.TableFormat(), checkpointDir, "sst-export-", metadata, targetFileBytes, disableCompression, newWritable)
 	closeErr := db.Close()
 	cache.Unref()
@@ -359,11 +548,11 @@ type pebbleSnapshotIterSource interface {
 }
 
 func buildSnapshotSSTs(src pebbleSnapshotIterSource, format sstable.TableFormat, parent, pattern string, metadata pebbleSnapshotMetadata, targetFileBytes uint64, disableCompression bool, newWritable snapshotWritableConstructor) (*pebbleSSTIngestBundle, error) {
-	exportDir, err := os.MkdirTemp(parent, pattern)
+	exportDir, err := newPebbleArtifact(parent, pattern)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	bundle := &pebbleSSTIngestBundle{dir: exportDir}
+	bundle := &pebbleSSTIngestBundle{dir: exportDir, prefix: pattern}
 	manifest, err := exportPebbleSnapshotSSTs(src, format, exportDir, metadata, targetFileBytes, disableCompression, newWritable)
 	if err != nil {
 		_ = bundle.Close()
@@ -591,39 +780,43 @@ func (b *pebbleSSTIngestBundle) Close() error {
 	if b == nil || b.dir == "" {
 		return nil
 	}
-	err := os.RemoveAll(b.dir)
+	err := removeSnapshotArtifact(b.dir, b.prefix)
 	b.dir = ""
 	return errors.WithStack(err)
 }
 
-func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, validate func(string) error) error {
+func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, origin pebbleRestoreOrigin, validate func(string) error) error {
 	manifest, err := readPebbleSSTIngestManifest(r)
 	if err != nil {
 		return err
 	}
-	stageDir, err := os.MkdirTemp(filepath.Dir(filepath.Clean(s.dir)), filepath.Base(s.dir)+"-sst-receive-*")
+	stageDir, err := newRestoreStage(s.dir, "sst-receive-")
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	defer os.RemoveAll(stageDir)
+	defer func() {
+		if err := removeRestoreStage(stageDir); err != nil {
+			s.log.Warn("failed to remove SST receive stage", "path", stageDir, "error", err)
+		}
+	}()
 
 	paths, err := receiveSSTIngestFiles(r, stageDir, manifest)
 	if err != nil {
 		return err
 	}
-	tmpDir, err := makeSiblingTempDir(s.dir, "sst-ingest")
+	tmpDir, err := newRestoreStage(s.dir, "sst-ingest-")
 	if err != nil {
 		return err
 	}
 	metadata := metadataFromSSTIngestManifest(manifest)
 	if err := ingestSSTSnapshotIntoTempDB(tmpDir, paths, metadata, s.cipher != nil); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		_ = removeRestoreStage(tmpDir)
 		return err
 	}
 	if err := validateRestoreTempDB(tmpDir, validate); err != nil {
 		return err
 	}
-	if validate != nil {
+	if origin == pebbleRestoreExternalRebase {
 		// External validation removes the source lineage's Raft watermark.
 		// Ingest verified the original manifest before this rebasing step;
 		// publication must verify its absence, not restore the source index.
@@ -831,11 +1024,8 @@ func writePebbleSnapshotMetadata(db *pebble.DB, metadata pebbleSnapshotMetadata)
 	if err := setPebbleUint64InBatch(batch, metaPendingMinRetainedTSBytes, metadata.PendingMinRetainedTS); err != nil {
 		return err
 	}
-	if metadata.AppliedIndexPresent {
-		if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, metadata.AppliedIndex); err != nil {
-			return err
-		}
-	}
+	// The ingested rows carry the applied marker. Leave it intact so
+	// verifyPebbleSnapshotMetadata compares independent values.
 	return errors.WithStack(batch.Commit(pebble.Sync))
 }
 

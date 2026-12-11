@@ -137,9 +137,14 @@ func pipelineConfigurationWireChanges(data []byte, v2 bool) (int, error) {
 // oversized committed entry or expand the initial configuration. It is NOT a
 // bound on cumulative durable MemoryStorage, mixed-range fan-out, or Snapshot's
 // opaque data (InitialState exposes ConfState without cloning, not snapshot Data).
-func validatePipelineRecoveredStorage(storage *etcdraft.MemoryStorage) error {
+func validatePipelineRecoveredStorage(storage etcdraft.Storage) error {
 	if storage == nil {
 		return errors.WithStack(errStorageWorkInvalidReservation)
+	}
+	// This startup-only check borrows the configuration before admitting a
+	// clone. trackedMemoryStorage.InitialState returns a caller-owned copy.
+	if tracked, ok := storage.(*trackedMemoryStorage); ok {
+		storage = tracked.raftMemoryStorage
 	}
 	_, state, err := storage.InitialState()
 	if err != nil {
@@ -162,7 +167,7 @@ func validatePipelineConfigurationState(state *raftpb.ConfState) error {
 	return nil
 }
 
-func validatePipelineRecoveredEntries(storage *etcdraft.MemoryStorage) error {
+func validatePipelineRecoveredEntries(storage etcdraft.Storage) error {
 	first, err := storage.FirstIndex()
 	if err != nil {
 		return errors.WithStack(err)

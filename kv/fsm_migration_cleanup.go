@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
@@ -85,11 +86,28 @@ func (f *kvFSM) applyLegacyMigrationCleanupRequest(ctx context.Context, req *pb.
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
 		return f.applyLegacyMigrationMetadataClear(ctx, cleaner, req.GetJobId())
 	}
+	return f.applyLegacyMigrationVersionCleanup(ctx, cleaner, req)
+}
+
+func (f *kvFSM) applyLegacyMigrationVersionCleanup(ctx context.Context, cleaner store.MigrationCleaner, req *pb.CleanupMigrationRequest) any {
+	if err := checkCommittedCleanupSelector(req); err != nil {
+		if errors.Is(err, store.ErrLegacyAliasMigration) {
+			return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+		}
+		return err
+	}
+	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
+	if !privateMigrationRetirement(req) {
+		_, record, err := f.prepareMigrationVersionRetirement(ctx, req)
+		if err != nil {
+			return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+		}
+		opts.Retirement = record
+	}
 	guard, err := f.onlineMaintenanceGuard(ctx, req)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
-	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
 	opts.OnlineGuard = guard
 	result, err := cleaner.CleanupVersions(ctx, opts)
 	if err != nil {
@@ -138,14 +156,37 @@ func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.Cleanup
 }
 
 func isVersionIdentityCleanupVerdict(err error) bool {
+	if errors.Is(err, store.ErrLegacyAliasMigration) || errors.Is(err, store.ErrMigrationCleanupCutover) {
+		return false
+	}
 	return errors.Is(err, ErrMigrationConfigurationChanged) || errors.Is(err, store.ErrMigrationOwnership) ||
 		errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) ||
 		errors.Is(err, store.ErrVersionRetirementUnavailable) || errors.Is(err, store.ErrVersionRetirementConflict) ||
 		errors.Is(err, store.ErrValueTooLarge)
 }
 
+// A committed alias frame may have come from an older leader. Recording an
+// ordinary rejection at its index would let mixed voters serve different reads.
+func checkCommittedCleanupSelector(req *pb.CleanupMigrationRequest) error {
+	// Older leaders accepted additional families on ordinary user keys.
+	// On a direct, route-bound interval their matcher cannot reach an alias,
+	// private staging, or another internal family.
+	if !cleanupTouchesPrefix(req.GetRangeStart(), req.GetRangeEnd(), distribution.MigrationStagedDataScanPrefix()) &&
+		!store.MigrationRangeTouchesLegacyAlias(req.GetRangeStart(), req.GetRangeEnd()) && validateDirectCleanupRange(req) == nil {
+		return nil
+	}
+	err := ValidateMigrationCleanupSelector(req)
+	if err != nil && store.MigrationRangeTouchesLegacyAlias(req.GetRangeStart(), req.GetRangeEnd()) {
+		return errors.Join(store.ErrLegacyAliasMigration, err)
+	}
+	return err
+}
+
 func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) (store.CleanupVersionsResult, error) {
 	if err := f.verifyMigrationCleanupConfiguration(ctx, req); err != nil {
+		return store.CleanupVersionsResult{}, err
+	}
+	if err := checkCommittedCleanupSelector(req); err != nil {
 		return store.CleanupVersionsResult{}, err
 	}
 	if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
@@ -207,6 +248,75 @@ func isMigrationCleanupOrdinaryApplyError(err error) bool {
 		errors.Is(err, store.ErrSnapshotKeyTooLarge)
 }
 
+// ValidateMigrationCleanupSelector checks the wire selector against the
+// canonical bracket before proposal. V3 cannot authorize a new legacy job.
+func ValidateMigrationCleanupSelector(req *pb.CleanupMigrationRequest) error {
+	if req.GetKeyFamily() == distribution.MigrationFamilyLegacyListMetaDelta {
+		return errors.WithStack(store.ErrLegacyAliasMigration)
+	}
+	return validateCleanupBracket(req)
+}
+
+func withinCleanupBounds(start, end, lower, upper []byte) bool {
+	return bytes.Compare(start, lower) >= 0 && (len(upper) == 0 || (len(end) != 0 && bytes.Compare(end, upper) <= 0))
+}
+
+func cleanupTouchesPrefix(start, end, prefix []byte) bool {
+	return bytes.Compare(start, store.PrefixScanEnd(prefix)) < 0 && (len(end) == 0 || bytes.Compare(prefix, end) < 0)
+}
+
+func validateCleanupBracket(req *pb.CleanupMigrationRequest) error {
+	start, end := req.GetRangeStart(), req.GetRangeEnd()
+	if len(end) != 0 && bytes.Compare(start, end) >= 0 {
+		return errors.WithStack(store.ErrMigrationOwnership)
+	}
+	if cleanupTouchesPrefix(start, end, distribution.MigrationStagedDataScanPrefix()) {
+		prefix := distribution.MigrationStagedDataKeyPrefix(req.GetJobId())
+		if req.GetKeyFamily() == distribution.MigrationFamilyUser && withinCleanupBounds(start, end, prefix, store.PrefixScanEnd(prefix)) {
+			return nil
+		}
+		return errors.WithStack(store.ErrMigrationOwnership)
+	}
+	if req.GetKeyFamily() == 0 || (req.GetKeyFamily() == distribution.MigrationFamilyUser && !req.GetExcludeKnownInternal()) {
+		return validateDirectCleanupRange(req)
+	}
+	return validatePlannedCleanupBracket(req)
+}
+
+func validatePlannedCleanupBracket(req *pb.CleanupMigrationRequest) error {
+	brackets, err := distribution.PlanCleanupBrackets(req.GetRouteStart(), req.GetRouteEnd())
+	if err != nil {
+		return errors.Wrap(store.ErrMigrationOwnership, "invalid cleanup route")
+	}
+	for _, b := range brackets {
+		if cleanupMatchesBracket(req, b) {
+			return nil
+		}
+	}
+	return errors.WithStack(store.ErrMigrationOwnership)
+}
+
+// Older direct-key frames omit the family or route flags. Check their
+// entire interval before allowing the ordinary ownership coverage check.
+func validateDirectCleanupRange(req *pb.CleanupMigrationRequest) error {
+	start, end := req.GetRangeStart(), req.GetRangeEnd()
+	for _, prefix := range distribution.MigrationKnownInternalPrefixes() {
+		if cleanupTouchesPrefix(start, end, prefix) {
+			return errors.WithStack(store.ErrMigrationOwnership)
+		}
+	}
+	if req.GetRequiresDecodedS3() || (!req.GetRequiresRouteKeyCheck() && !withinCleanupBounds(start, end, req.GetRouteStart(), req.GetRouteEnd())) {
+		return errors.WithStack(store.ErrMigrationOwnership)
+	}
+	return nil
+}
+
+func cleanupMatchesBracket(req *pb.CleanupMigrationRequest, b distribution.MigrationBracket) bool {
+	return req.GetKeyFamily() == b.Family && withinCleanupBounds(req.GetRangeStart(), req.GetRangeEnd(), b.Start, b.End) &&
+		req.GetRequiresRouteKeyCheck() == b.RequiresRouteKeyCheck && req.GetRequiresDecodedS3() == b.RequiresDecodedS3 &&
+		req.GetExcludeKnownInternal() == b.ExcludeKnownInternal && slices.EqualFunc(req.GetExcludePrefixes(), b.ExcludePrefixes, bytes.Equal)
+}
+
 func migrationCleanupOptionsFromProto(req *pb.CleanupMigrationRequest, appliedIndex uint64) store.CleanupVersionsOptions {
 	maxVersions := int(req.GetMaxVersions())
 	if maxVersions <= 0 {
@@ -230,16 +340,17 @@ func migrationCleanupOptionsFromProto(req *pb.CleanupMigrationRequest, appliedIn
 		RequiresDecodedS3:     req.GetRequiresDecodedS3(),
 	}
 	return store.CleanupVersionsOptions{
-		JobID:           req.GetJobId(),
-		AppliedIndex:    appliedIndex,
-		StartKey:        bytes.Clone(req.GetRangeStart()),
-		EndKey:          bytes.Clone(req.GetRangeEnd()),
-		Cursor:          bytes.Clone(req.GetCursor()),
-		MaxCommitTS:     req.GetMaxCommitTs(),
-		MaxVersions:     maxVersions,
-		MaxBytes:        maxBytes,
-		MaxScannedBytes: maxScannedBytes,
-		KeyFamily:       req.GetKeyFamily(),
+		ExcludeLegacyAliases: req.GetKeyFamily() == distribution.MigrationFamilyListMeta || req.GetExcludeKnownInternal(),
+		JobID:                req.GetJobId(),
+		AppliedIndex:         appliedIndex,
+		StartKey:             bytes.Clone(req.GetRangeStart()),
+		EndKey:               bytes.Clone(req.GetRangeEnd()),
+		Cursor:               bytes.Clone(req.GetCursor()),
+		MaxCommitTS:          req.GetMaxCommitTs(),
+		MaxVersions:          maxVersions,
+		MaxBytes:             maxBytes,
+		MaxScannedBytes:      maxScannedBytes,
+		KeyFamily:            req.GetKeyFamily(),
 		AcceptVersion: func(key, value []byte) bool {
 			if IsPartitionedSQSKey(key) {
 				// routeKey collapses every partitioned SQS row to the single

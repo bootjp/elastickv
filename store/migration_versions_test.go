@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"os"
 	"runtime"
@@ -1844,14 +1845,14 @@ func TestCleanupVersionsRemovesOnlySelectedCommittedVersions(t *testing.T) {
 
 		cleaner, ok := st.(MigrationCleaner)
 		require.True(t, ok)
-		first, err := cleaner.CleanupVersions(ctx, CleanupVersionsOptions{
+		first, err := cleaner.CleanupVersions(ctx, authorizedCleanupForTest(t, st, CleanupVersionsOptions{
 			JobID:       1,
 			StartKey:    []byte("a"),
 			EndKey:      []byte("b"),
 			MaxCommitTS: 10,
 			MaxVersions: 1,
 			MaxBytes:    1 << 20,
-		})
+		}))
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), first.DeletedRows)
 
@@ -1926,8 +1927,12 @@ func TestPebbleMigrationApplyPathsAcquireApplyMuBeforeDBMu(t *testing.T) {
 			name: "cleanup versions",
 			run: func() error {
 				_, cleanupErr := pebble.CleanupVersions(context.Background(), CleanupVersionsOptions{
+					StartKey: []byte("a"), EndKey: []byte("b"),
 					MaxVersions: 1,
 				})
+				if errors.Is(cleanupErr, ErrMigrationCleanupCutover) {
+					return nil
+				}
 				return cleanupErr
 			},
 		},

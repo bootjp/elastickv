@@ -169,10 +169,10 @@ func (f *pipelineSnapshotFiles) removeUnreferenced(fsmSnapDir, snapDir string, i
 	return nil
 }
 
-func (f *pipelineSnapshotFiles) purge(env pipelineConfigurationEnvironment) error {
+func (f *pipelineSnapshotFiles) purge(env pipelineConfigurationEnvironment, selected uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return errors.WithStack(errors.CombineErrors(purgeOldSnapshotFilesProtected(filepath.Join(env.dataDir, snapDirName), env.fsmSnapDir, f.protectedIndexes()),
+	return errors.WithStack(errors.CombineErrors(purgeOldSnapshotFilesProtected(filepath.Join(env.dataDir, snapDirName), env.fsmSnapDir, selected, f.protectedIndexes()),
 		purgeOldWALFiles(filepath.Join(env.dataDir, walDirName), env.maxWALFiles)))
 }
 
@@ -188,11 +188,12 @@ func (e *Engine) initPipelineSnapshotFiles() {
 		mu:        &e.snapshotMu,
 		protected: e.protectedReceivedFSMSnaps,
 		currentSnapshotIndex: func() (uint64, error) {
-			if e.storage == nil {
+			storage := e.publishedStorage()
+			if storage == nil {
 				return 0, nil
 			}
-			snapshot, err := e.storage.Snapshot()
-			return snapshotIndex(snapshot), err
+			ref, err := installedSnapshotReference(storage)
+			return ref.metadata.GetIndex(), err
 		},
 	}
 }

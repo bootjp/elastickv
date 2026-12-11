@@ -148,6 +148,10 @@ func (p *engineStoragePipeline) connectOwnershipBudgets() {
 	for _, budget := range []*storageWorkBudget{p.diskControl, p.priorityIngressBudget, p.configurationBudget, p.configurationHistoryBudget} {
 		budget.parent = p.controlOwnership
 	}
+	// ReadIndex retains its permit while waiting for a quorum. Charge local
+	// and forwarded reads to the same slice, leaving room for voter replies.
+	p.readBudget = newStorageWorkBudget(p.priorityIngressBudget.maxBytes/pipelineControlIngressShare, p.priorityIngressBudget.maxItems/pipelineControlIngressShare)
+	p.readBudget.parent = p.priorityIngressBudget
 	// Actor queue permits only track occupancy. Their task's ownership permit
 	// already spans deferred/queued/executing/unconsumed completion stages.
 }

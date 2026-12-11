@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"encoding/binary"
 	"io"
 	"sync"
@@ -21,6 +22,31 @@ import (
 //	will fall through to the legacy-gob restore path and surface as a gob
 //	decode error.
 var pebbleSnapshotMagic = [8]byte{'E', 'K', 'V', 'P', 'B', 'B', 'L', '1'}
+
+// ValidateControlSnapshotFormat recognizes store formats capable of carrying
+// the complete replicated control namespace. Restore still validates the body.
+func ValidateControlSnapshotFormat(r *bufio.Reader) error {
+	const magicSize = len(pebbleSnapshotMagic)
+	magic, err := r.Peek(magicSize)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	switch [magicSize]byte(magic) {
+	case pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic:
+		return nil
+	case mvccSnapshotMagic:
+		const versionBytes = 4 // Little-endian uint32 after the magic.
+		header, err := r.Peek(magicSize + versionBytes)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		version := binary.LittleEndian.Uint32(header[magicSize:])
+		if version >= mvccSnapshotVersionV8 && version <= mvccSnapshotVersionV9 {
+			return nil
+		}
+	}
+	return errors.New("snapshot format lacks complete Raft control metadata")
+}
 
 type pebbleSnapshot struct {
 	snapshot     *pebble.Snapshot

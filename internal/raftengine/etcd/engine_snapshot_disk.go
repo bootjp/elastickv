@@ -19,14 +19,14 @@ type snapshotDiskPhase struct {
 	maxWALFiles int
 }
 
-func (d snapshotDiskPhase) persistCreated(snapshot raftpb.Snapshot) error {
+func (d snapshotDiskPhase) persistCreated(snapshot raftpb.Snapshot, protected map[uint64]bool) error {
 	if err := d.save(&snapshot); err != nil {
 		return err
 	}
 	if err := d.release(&snapshot); err != nil {
 		return err
 	}
-	d.purge()
+	d.purge(snapshotIndex(&snapshot), protected)
 	return nil
 }
 
@@ -39,9 +39,9 @@ func (d snapshotDiskPhase) release(snapshot *raftpb.Snapshot) error {
 }
 
 // Cleanup remains best-effort and runs only after successful persistence.
-func (d snapshotDiskPhase) purge() {
+func (d snapshotDiskPhase) purge(selected uint64, protected map[uint64]bool) {
 	snapDir := filepath.Join(d.dataDir, snapDirName)
-	if purgeErr := purgeOldSnapshotFiles(snapDir, d.fsmSnapDir); purgeErr != nil {
+	if purgeErr := purgeOldSnapshotFilesProtected(snapDir, d.fsmSnapDir, selected, protected); purgeErr != nil {
 		slog.Warn("failed to purge old snap files", "error", purgeErr)
 	}
 	walDir := filepath.Join(d.dataDir, walDirName)

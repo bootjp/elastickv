@@ -575,7 +575,7 @@ func startBootstrapE2ENode(
 		return nil, err
 	}
 	clock := kv.NewHLC()
-	runtimes, shardGroups, err := buildShardGroups(ep.id, baseDir, cfg.Groups, cfg.Multi, bootstrap,
+	runtimes, shardGroups, err := buildShardGroups(nil, ep.id, baseDir, cfg.Groups, cfg.Multi, bootstrap,
 		noderuntime.BootstrapConfig{LegacyServers: bootstrapServers}, factory, nil, clock, kv.NewActiveTimestampTracker(),
 		nil, nil, "", encryptionwiring.WriteWiring{}, cfg.Engine)
 	if err != nil {
@@ -665,7 +665,7 @@ func startBootstrapE2EMultiGroupNode(
 		return nil, err
 	}
 	clock := kv.NewHLC()
-	runtimes, shardGroups, err := buildShardGroups(ep.id, baseDir, cfg.Groups, cfg.Multi, bootstrap,
+	runtimes, shardGroups, err := buildShardGroups(nil, ep.id, baseDir, cfg.Groups, cfg.Multi, bootstrap,
 		bootstrapCfg, factory, nil, clock, kv.NewActiveTimestampTracker(), nil, nil, "",
 		encryptionwiring.WriteWiring{}, cfg.Engine)
 	if err != nil {

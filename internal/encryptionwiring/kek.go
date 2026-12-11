@@ -7,6 +7,7 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/kek"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/monitoring"
 	"github.com/cockroachdb/errors"
 )
@@ -67,14 +68,11 @@ func (f Flags) BootstrapRequest() noderuntime.BootstrapEncryptionRequest {
 }
 
 func LoadKEKAfterPreNonceStartupGuards(
-	cfg noderuntime.RuntimeConfig, raftID, raftDir string, f Flags, unwrapObserver monitoring.KEKUnwrapObserver,
+	defaultGroup uint64, selected *etcd.ReceivedSnapshotOpen, f Flags, unwrapObserver monitoring.KEKUnwrapObserver,
 ) (kek.Wrapper, error) {
 	if err := checkEnvelopeCutoverDivergenceBeforeNonceBump(
-		raftID,
-		raftDir,
-		cfg.Groups,
-		cfg.DefaultGroup,
-		cfg.Multi,
+		selected,
+		defaultGroup,
 		f.SidecarPath,
 		f.Enabled,
 	); err != nil {

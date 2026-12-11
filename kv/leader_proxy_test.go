@@ -121,7 +121,7 @@ func TestForwardLeaseReadHonorsCallerDeadlineDuringElection(t *testing.T) {
 func TestLeaderProxy_CommitLocalWhenLeader(t *testing.T) {
 	t.Parallel()
 
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "lp-local", NewKvFSMWithHLC(st, NewHLC()))
 	defer stop()
 

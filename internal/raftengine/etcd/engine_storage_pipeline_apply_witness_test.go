@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -28,7 +29,7 @@ func newOwnedPipelineApplyWitness(t *testing.T, fsm StateMachine) *Engine {
 	t.Cleanup(func() {
 		if p := e.storagePipeline; p != nil {
 			p.stopActorsOnFailure()
-			for _, actor := range []*storageWorker{p.disk, p.apply} {
+			for _, actor := range []*storageWorker{p.apply, p.disk} {
 				for completion := range actor.completions {
 					completion.Release()
 					task, ok := completion.token.(*pipelineTask)
@@ -154,4 +155,93 @@ func runOwnedPipelineApplyFailureWitness(t *testing.T, panicApply bool) {
 	// durability receipt or fabricated quorum ACK, and no more work is run.
 	require.NoError(t, e.rawNode.Step(response))
 	require.Equal(t, uint64(4), e.rawNode.BasicStatus().Applied)
+}
+
+func TestPipelineCommitAdvancingHeartbeatPressure(t *testing.T) {
+	const count = pipelineBulkItems + 1
+	fsm := &asyncStorageFSM{payload: []byte("hold"), applyEntered: make(chan uint64, 1), applyRelease: make(chan struct{}), applyReturned: make(chan struct{})}
+	defer fsm.unblock()
+	e := newOwnedPipelineApplyWitness(t, fsm)
+	p := e.storagePipeline
+	entries := nativeReceivedEntries(2, count+1, 2)
+	for _, entry := range entries {
+		entry.Data = encodeProposalEnvelope(0, []byte("tail"))
+	}
+	entries[0].Data = encodeProposalEnvelope(0, fsm.payload)
+	require.NoError(t, e.rawNode.Step(commitTestAppend(1, 2, 1, 1, 1, entries...)))
+	require.NoError(t, e.foldPipelineReady())
+	drainHeartbeatDisk(t, e)
+	p.started = true
+	q := commitResponseQueues()
+	e.transport = NewGRPCTransport(nil)
+	defer e.transport.Close()
+	e.peerDispatchers = map[uint64]*peerQueues{1: q}
+	q.readIndexResp = make(chan dispatchRequest, count)
+	var accepted []uint64
+	send := func(index uint64) bool {
+		p.updateAdmission()
+		message := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), Term: uint64Ptr(2), From: uint64Ptr(1), To: uint64Ptr(2), Commit: uint64Ptr(index), Context: encodeReadContext(index)}
+		err := e.enqueuePipelineStep(t.Context(), message)
+		if errors.Is(err, errStepQueueFull) {
+			return false
+		}
+		require.NoError(t, err)
+		select {
+		case input := <-p.priority:
+			require.NoError(t, e.consumePipelineIngress(input))
+		case input := <-p.bulk:
+			require.NoError(t, e.consumePipelineIngress(input))
+		default:
+			t.Fatal("accepted heartbeat missing from ingress")
+		}
+		accepted = append(accepted, index)
+		drainHeartbeatDisk(t, e)
+		require.NoError(t, p.flush())
+		return true
+	}
+	require.True(t, send(2))
+	require.EqualValues(t, 2, testutil.Recv(t, fsm.applyEntered, 5*time.Second, "first FSM apply"))
+	for index := uint64(3); index <= count+1; index++ {
+		send(index)
+	}
+	checkCommitResponseQueues(t, q)
+	require.NoError(t, p.firstFailure(nil))
+	fsm.unblock()
+	drainHeartbeatApply(t, e)
+	if e.rawNode.BasicStatus().GetCommit() < count+1 {
+		require.True(t, send(count+1), "retry after apply drains")
+		drainHeartbeatApply(t, e)
+	}
+	require.EqualValues(t, count+1, e.applied)
+	require.Len(t, fsm.Applied(), count)
+	var replied []uint64
+	for len(q.readIndexResp) > 0 {
+		req := <-q.readIndexResp
+		require.Equal(t, raftpb.MsgHeartbeatResp, req.msg.GetType())
+		index, ok := decodeReadContext(req.msg.Context)
+		replied = append(replied, index)
+		require.True(t, ok)
+		require.NoError(t, req.Close())
+	}
+	require.Equal(t, accepted, replied)
+	require.EqualValues(t, count+1, replied[len(replied)-1])
+	requireStorageWorkUsage(t, p.applyBudget, 0, 0)
+}
+
+func drainHeartbeatDisk(t *testing.T, e *Engine) {
+	t.Helper()
+	p := e.storagePipeline
+	for p.diskOutstanding > 0 {
+		require.NoError(t, p.flush())
+		require.NoError(t, e.completePipelineDisk(awaitOwnedPipelineCompletion(t, p.disk)))
+	}
+}
+
+func drainHeartbeatApply(t *testing.T, e *Engine) {
+	t.Helper()
+	p := e.storagePipeline
+	for p.applyOutstanding > 0 {
+		require.NoError(t, p.flush())
+		require.NoError(t, e.completePipelineApply(awaitOwnedPipelineCompletion(t, p.apply)))
+	}
 }

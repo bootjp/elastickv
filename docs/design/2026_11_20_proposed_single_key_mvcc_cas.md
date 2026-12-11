@@ -251,6 +251,45 @@ rules below pass on both v1 and v2 stores.
   and deletion position both hold. Acquire the read view atomically with that
   permission check so a delayed old-generation ACK cannot authorize reads.
 
+Legacy list metadata introduces a separate route-identity problem. A physical
+key can hold base metadata for one route at timestamp 10 and a legacy delta
+for another route at timestamp 20. Retiring the delta must not reveal the base
+on the source, while a later split of the base route must not export the base
+without the absence established at 20. Retaining the delta as a local anchor
+alone does not prove that absence to a new owner. The combined migration rule
+therefore requires a distinct activation and wire generation:
+
+- Before activation, drain or durably abort affected jobs. Require fresh
+  capability acknowledgements from every voter and applying learner, bound to
+  group, lineage, stable configuration, and the complete rule manifest. Persist
+  the activation index and reader/apply floor. Replay earlier entries with
+  their original semantics; reject old affected commands after activation.
+  A mixed-version apply set must never interpret one entry under two rules.
+- Derive the canonical family, route interval, physical bounds, exclusions,
+  private namespace, and reclamation policy from the replicated job and
+  ownership proof at both admission and apply. Caller-supplied family flags or
+  `NoReclaim` cannot expand that authority. Source cleanup requires a durable
+  post-cutover nonowner proof. Private staging cleanup requires committed
+  abandonment; promotion requires sealed evidence for every planned bracket.
+- Fence writes through the affected handoff and confirm a common history hold
+  and retention floor. Export each route's visible history as ordered value,
+  delete, or route-scoped absence events at their original timestamps. Include
+  the anchor and every transition within the proved interval, even when a
+  physical row belongs to another route. Bind bounded pages, logical cursors,
+  terminal digest, job, hold, cut, and ownership generation. Every source apply
+  member must confirm the same projected stream before target promotion.
+- Store absence barriers with a target-local adoption epoch. Point reads,
+  scans, version reads, compaction, snapshots, and subsequent exports must
+  select the same route-scoped view. Retirement of the alias family is logical
+  only; direct cleanup and delayed reclamation have no authority to delete its
+  physical anchor. A returning owner adopts the value or barrier at the
+  original timestamp with a fresh local epoch.
+
+Until this generation is implemented and activated, reject ambiguous legacy
+cleanup, export, and promotion before mutation. This is an availability limit,
+not completion of the migration feature. A rolling binary upgrade alone cannot
+make already committed entries compatible or repair an anchor deleted earlier.
+
 Integration tests must apply the same indexed log to v1 and v2 replicas and
 compare each verdict, visible value and token, retirement/adoption epoch, and
 logical cursor after every entry, including leadership transfer between

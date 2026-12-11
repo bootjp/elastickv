@@ -85,11 +85,11 @@ func TestAsyncStorageAppendWithoutResponses(t *testing.T) {
 	message.Commit = uint64Ptr(3)
 	storage := &asyncAppendRecordingStorage{}
 	require.NoError(t, persistAsyncStorageAppend(storage, message))
-	require.Equal(t, []string{"save"}, storage.operations)
+	require.Equal(t, []string{"save", "sync"}, storage.operations)
 	message.Commit = nil
 	message.Responses = []*raftpb.Message{{Type: messageTypePtr(raftpb.MsgStorageAppendResp)}}
 	require.NoError(t, persistAsyncStorageAppend(storage, message))
-	require.Equal(t, []string{"save", "sync"}, storage.operations, "later response flushes the prior prefix")
+	require.Equal(t, []string{"save", "sync", "sync"}, storage.operations, "response-only messages still flush the prefix")
 }
 
 func TestAsyncStorageAppendPreservesHardState(t *testing.T) {

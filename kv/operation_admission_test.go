@@ -265,7 +265,9 @@ func TestOperationAdmissionHLCContextAndLeaseValidation(t *testing.T) {
 	c := NewCoordinatorWithEngine(nil, engine, WithOperationAdmission(hook))
 	t.Cleanup(func() { _ = c.Close() })
 	require.ErrorIs(t, c.ProposeHLCLease(context.Background(), 42), revoked)
-	require.False(t, c.lease.valid(monoclock.Now()))
+	_, err := c.LeaseRead(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, engine.linearizableCalls.Load())
 	group := &ShardGroup{Engine: engine}
 	sc := &ShardedCoordinator{operationAdmission: hook}
 	require.ErrorIs(t, sc.proposeHLCLeaseForGroup(context.Background(), 7, group, 42), revoked)

@@ -271,6 +271,13 @@ func TestPebbleStoreCleansStaleSSTSnapshotArtifacts(t *testing.T) {
 		}
 		for _, path := range stale {
 			require.NoError(t, os.MkdirAll(path, 0755))
+			identity := snapshotArtifactIdentity(path, strings.TrimSuffix(filepath.Base(path), "stale"))
+			if path == dir+"-restore-backup-stale" {
+				identity = restoreBackupIdentity(dir, path)
+				require.NoError(t, markRestoreRollback(path))
+				require.NoError(t, acceptRestore(path, syncRestoreDirectory))
+			}
+			require.NoError(t, markPebbleOwner(path, identity))
 		}
 		restored := openSSTSnapshotTestStore(t, dir)
 		value, err := restored.GetAt(context.Background(), []byte("sentinel"), 10)

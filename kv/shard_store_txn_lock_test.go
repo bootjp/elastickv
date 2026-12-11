@@ -20,10 +20,10 @@ func setupTwoShardStore(t *testing.T) (*ShardStore, map[uint64]*ShardGroup, func
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 
-	st2 := store.NewMVCCStore()
+	st2 := newNativeRaftTestStore(t)
 	r2, stop2 := newSingleRaft(t, "g2", NewKvFSMWithHLC(st2, NewHLC()))
 
 	e1 := r1
@@ -93,7 +93,7 @@ func TestShardStoreGetAt_ReturnsTxnLockedForPendingLock(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -293,7 +293,7 @@ func TestShardStoreScanAt_ReturnsTxnLockedForPendingLock(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -323,7 +323,7 @@ func TestShardStoreScanAt_ReturnsTxnLockedForPendingLockWithoutCommittedValue(t 
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -354,7 +354,7 @@ func TestShardStoreScanAtWithReadFence_SkipsOutOfRoutePendingLock(t *testing.T) 
 	engine.UpdateRoute([]byte(""), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -392,7 +392,7 @@ func TestShardStoreScanAtWithReadFence_PagesPastForeignLocks(t *testing.T) {
 	engine.UpdateRoute([]byte(""), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -453,7 +453,7 @@ func TestShardStoreScanAtWithReadFence_BoundsLockScanToCurrentRawPage(t *testing
 	engine.UpdateRoute([]byte(""), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -494,7 +494,7 @@ func TestShardStoreScanAtWithReadFence_ReverseBoundsLockScanToPage(t *testing.T)
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -526,7 +526,7 @@ func TestShardStoreScanKeysAt_ReturnsTxnLockedForPendingLockWithoutCommittedValu
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 
@@ -588,7 +588,7 @@ func TestShardStoreScanAt_ReturnsTxnLockedWhenPendingLockExceedsUserLimit(t *tes
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(st1, NewHLC()))
 	defer stop1()
 

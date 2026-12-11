@@ -25,9 +25,9 @@ func setupLockResolverEnv(t *testing.T) (*LockResolver, *ShardStore, map[uint64]
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	st1 := store.NewMVCCStore()
+	st1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "lr-g1", NewKvFSMWithHLC(st1, NewHLC()))
-	st2 := store.NewMVCCStore()
+	st2 := newNativeRaftTestStore(t)
 	r2, stop2 := newSingleRaft(t, "lr-g2", NewKvFSMWithHLC(st2, NewHLC()))
 
 	e1 := r1
@@ -275,7 +275,7 @@ func TestLockResolver_LeaderOnlyExecution(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "lr-leader", NewKvFSMWithHLC(st, NewHLC()))
 	defer stop()
 
@@ -318,7 +318,7 @@ func TestLockResolver_CloseStopsBackground(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte(""), nil, 1)
 
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "lr-close", NewKvFSMWithHLC(st, NewHLC()))
 	defer stop()
 

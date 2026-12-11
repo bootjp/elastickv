@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/confchange"
@@ -51,7 +52,7 @@ func (e *Engine) frontPipelineReceivedSnapshot(request *pipelineSnapshotRequest)
 		request.reply <- err
 		return errors.WithStack(err)
 	}
-	plan.peers, err = snapshotPeerInventory(e.peers, state)
+	plan.peers, err = e.pipelineReceivedPeers(plan, state)
 	if err != nil {
 		request.reply <- err
 		return err
@@ -88,6 +89,20 @@ func (e *Engine) frontPipelineReceivedSnapshot(request *pipelineSnapshotRequest)
 	return nil
 }
 
+func (e *Engine) pipelineReceivedPeers(plan *pipelineSnapshotPlan, state *raftpb.ConfState) ([]Peer, error) {
+	if e.validateReceivedSnapshot == nil && !e.hasProtectedSnapshotRecovery() {
+		return snapshotPeerInventory(e.peers, state)
+	}
+	// Protected preflight consumes a stable voter/learner inventory. Use the
+	// same roster check as synchronous install before handing that view to it.
+	peers, err := e.receivedInstallPeers(state)
+	if err != nil {
+		return nil, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	plan.preflight = e.validateReceivedPayload
+	return peers, nil
+}
+
 func (e *Engine) queuePipelineReceivedSave(message *raftpb.Message) error {
 	p := e.storagePipeline
 	plan := p.receiving
@@ -115,6 +130,14 @@ func (e *Engine) queuePipelineReceivedSave(message *raftpb.Message) error {
 
 func (p *engineStoragePipeline) savePipelineReceivedSnapshot(plan *pipelineSnapshotPlan) error {
 	snapshot := plan.snapshot
+	if plan.preflight != nil {
+		reader, err := plan.openValidatedPayload()
+		if err != nil {
+			return err
+		}
+		plan.lease.reader = reader
+		return persistAsyncStorageAppend(p.persist, plan.message)
+	}
 	if isSnapshotToken(snapshot.GetData()) {
 		token, err := decodeSnapshotToken(snapshot.GetData())
 		if err != nil {
@@ -133,6 +156,27 @@ func (p *engineStoragePipeline) savePipelineReceivedSnapshot(plan *pipelineSnaps
 	return persistAsyncStorageAppend(p.persist, plan.message)
 }
 
+// Run protected validation on the disk worker immediately before WAL save.
+// Restore consumes the same pinned file, including when its pathname is replaced.
+func (plan *pipelineSnapshotPlan) openValidatedPayload() (io.ReadCloser, error) {
+	plan.files.mu.Lock()
+	body, err := pinReceivedPayload(plan.env.fsmSnapDir, plan.snapshot)
+	plan.files.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := plan.preflight(plan.peers, snapshotCut(plan.snapshot), body); err != nil {
+		return nil, errors.Join(err, body.close())
+	}
+	if err := body.verifyPath(); err != nil {
+		return nil, errors.Join(err, body.close())
+	}
+	if body.file != nil {
+		return &limitedReadCloser{Reader: body.reader(), Closer: body.file}, nil
+	}
+	return io.NopCloser(body.reader()), nil
+}
+
 func (p *engineStoragePipeline) restorePipelineSnapshot(plan *pipelineSnapshotPlan) error {
 	if err := p.snapshotRequest(pipelineSnapshotRequest{phase: pipelineReceivedFront, plan: plan}); err != nil {
 		return err
@@ -140,7 +184,8 @@ func (p *engineStoragePipeline) restorePipelineSnapshot(plan *pipelineSnapshotPl
 	if !plan.accepted {
 		return nil
 	}
-	if err := plan.env.fsm.Restore(plan.lease.reader); err != nil {
+	index := snapshotIndex(plan.snapshot)
+	if err := restoreSnapshotAt(plan.env.fsm, index, plan.lease.reader); err != nil {
 		return errors.WithStack(err)
 	}
 	// Verify/read all bytes even if a valid FSM parser stops before EOF. The
@@ -151,7 +196,6 @@ func (p *engineStoragePipeline) restorePipelineSnapshot(plan *pipelineSnapshotPl
 	if err := recoverNamespaceConfiguration(plan.env.fsm, *plan.snapshot); err != nil {
 		return err
 	}
-	index := plan.snapshot.GetMetadata().GetIndex()
 	if writer, ok := plan.env.fsm.(raftengine.AppliedIndexWriter); ok {
 		if err := writer.SetDurableAppliedIndex(index); err != nil {
 			return errors.WithStack(err)

@@ -149,7 +149,7 @@ func TestOpenAndRestoreFSMSnapshotGoodFile(t *testing.T) {
 	crc, _ := writeFSMFileForTest(t, dir, 42, payload)
 
 	fsm := &dummyFSM{}
-	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 42), crc)
+	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 42), 42, crc)
 	require.NoError(t, err)
 	require.Equal(t, payload, fsm.restored)
 }
@@ -181,7 +181,7 @@ func TestOpenAndRestoreFSMSnapshotBadFooter(t *testing.T) {
 	require.NoError(t, f2.Close())
 
 	fsm := &dummyFSM{}
-	err = openAndRestoreFSMSnapshot(fsm, path, storedCRC)
+	err = openAndRestoreFSMSnapshot(fsm, path, 10, storedCRC)
 	// The computed CRC won't match the footer bytes because the footer itself
 	// was corrupted — ErrFSMSnapshotFileCRC expected.
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
@@ -195,7 +195,7 @@ func TestOpenAndRestoreFSMSnapshotTokenMismatch(t *testing.T) {
 
 	fsm := &dummyFSM{}
 	wrongCRC := crc ^ 0xFFFFFFFF // flip all bits
-	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 7), wrongCRC)
+	err := openAndRestoreFSMSnapshot(fsm, fsmSnapPath(dir, 7), 7, wrongCRC)
 	require.ErrorIs(t, err, ErrFSMSnapshotTokenCRC)
 	// FSM should NOT have been restored.
 	require.Nil(t, fsm.restored)
@@ -209,7 +209,7 @@ func TestOpenAndRestoreFSMSnapshotTooSmall(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte{0x01, 0x02, 0x03}, 0o600))
 
 	fsm := &dummyFSM{}
-	err := openAndRestoreFSMSnapshot(fsm, path, 0)
+	err := openAndRestoreFSMSnapshot(fsm, path, 99, 0)
 	require.ErrorIs(t, err, ErrFSMSnapshotTooSmall)
 }
 
@@ -433,6 +433,55 @@ func TestPrepareFSMSnapshotWriteKeepsWALValidFallbackPair(t *testing.T) {
 	require.NoFileExists(t, fsmSnapPath(fsmSnapDir, 200))
 }
 
+func TestPrepareFSMSnapshotWriteAfterReceivedInlineCut(t *testing.T) {
+	smallReceivedWAL(t)
+	f := newReceivedCutFixture(t)
+	e := f.e
+	e.rawNode = mustRawNode(t, e.storage, 1)
+	e.raftCutoverIndex = orInertCutover(nil)
+	crc, path := writeFSMFileForTest(t, e.fsmSnapDir, 5, receivedValuePayload(t))
+	token := raftTestSnapshot(5, 2, []uint64{1, 2, 3}, encodeSnapshotToken(5, crc))
+	for _, snapshot := range []*raftpb.Snapshot{&token, f.snapshot} {
+		e.handleStep(raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: uint64Ptr(2), To: uint64Ptr(1), Term: uint64Ptr(2), Snapshot: snapshot})
+		require.NoError(t, e.Err())
+		require.Equal(t, snapshot.GetMetadata().GetIndex(), e.applied)
+	}
+	require.NoFileExists(t, filepath.Join(e.dataDir, receivedPendingName))
+	snapDir := filepath.Join(e.dataDir, snapDirName)
+	require.NoError(t, prepareFSMSnapshotWrite(snapDir, e.fsmSnapDir, 11))
+	require.FileExists(t, path)
+	require.FileExists(t, filepath.Join(snapDir, "0000000000000002-0000000000000005.snap"))
+	f.stop(t)
+	p, err := PrepareReceivedSnapshotOpen(f.cfg)
+	require.NoError(t, err)
+	defer p.Close()
+	require.EqualValues(t, 10, p.SnapshotIndex())
+	require.Equal(t, f.snapshot.Data, p.selected.snapshot.Data)
+}
+
+func TestPrepareFSMSnapshotWriteRejectsMisnamedDescriptor(t *testing.T) {
+	smallReceivedWAL(t)
+	f := newReceivedCutFixture(t)
+	snapDir := filepath.Join(f.cfg.DataDir, snapDirName)
+	require.NoError(t, f.e.persist.SaveSnap(f.snapshot))
+	require.NoError(t, f.e.persist.Save(f.state, nil))
+	f.stop(t)
+	old := filepath.Join(snapDir, "0000000000000001-0000000000000001.snap")
+	candidate := filepath.Join(snapDir, "0000000000000002-000000000000000a.snap")
+	b, err := os.ReadFile(old)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(candidate, b, 0600))
+	_, uncertain := writeFSMFileForTest(t, f.e.fsmSnapDir, 9, []byte("unclassified"))
+	for range 2 {
+		require.ErrorIs(t, prepareFSMSnapshotWrite(snapDir, f.e.fsmSnapDir, 11), ErrFSMSnapshotTokenInvalid)
+		got, err := os.ReadFile(candidate)
+		require.NoError(t, err)
+		require.Equal(t, b, got)
+		require.FileExists(t, old)
+		require.FileExists(t, uncertain)
+	}
+}
+
 func TestPrepareFSMSnapshotWriteKeepsWALTermMatchingFallbackPair(t *testing.T) {
 	snapDir := t.TempDir()
 	fsmSnapDir := t.TempDir()
@@ -499,14 +548,12 @@ func TestPrewriteRestorableCheckUsesSnapshotFooterOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	restorable, _ := fsmSnapshotPairRestorable(
-		snapDir,
-		fsmSnapDir,
-		"0000000000000001-0000000000000064.snap",
-		1,
-		100,
-	)
-	require.True(t, restorable)
+	entries, err := os.ReadDir(snapDir)
+	require.NoError(t, err)
+	candidates, err := collectPrewriteSnapCandidates(entries, snapDir, fsmSnapDir, 101, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.True(t, candidates[0].restorable)
 	require.ErrorIs(t, verifyFSMSnapshotFile(path, crc), ErrFSMSnapshotFileCRC)
 }
 
@@ -625,7 +672,7 @@ func TestWriteFSMSnapshotFileRoundTrip(t *testing.T) {
 
 	// openAndRestoreFSMSnapshot must recover the original payload.
 	fsm := &dummyFSM{}
-	require.NoError(t, openAndRestoreFSMSnapshot(fsm, path, crc))
+	require.NoError(t, openAndRestoreFSMSnapshot(fsm, path, 100, crc))
 	require.Equal(t, payload, fsm.restored)
 }
 

@@ -59,7 +59,7 @@ func onlyContextCanceled(err error) bool {
 	return errors.Is(err, context.Canceled)
 }
 
-func Run(flags *Flags) error {
+func Run(flags *Flags) (retErr error) {
 	cfg, engineType, bootstrapCfg, bootstrap, err := resolveNetworkRuntimeInputs(flags)
 	if err != nil {
 		return err
@@ -106,7 +106,12 @@ func Run(flags *Flags) error {
 	// The KEK source is decorated for §9.2
 	// elastickv_encryption_kek_unwrap_seconds inside this call, before
 	// the startup guards run their own unwraps.
-	kekUnwrapper, err := encryptionwiring.LoadKEKAfterPreNonceStartupGuards(cfg, flags.raft.id, flags.raft.dataDir, flags.encryption, metricsRegistry.KEKUnwrapObserver())
+	opens, err := prepareReceivedGroups(flags.raft.id, flags.raft.dataDir, cfg.Groups, cfg.Multi, bootstrap, bootstrapCfg)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, opens.close()) }()
+	kekUnwrapper, err := encryptionwiring.LoadKEKAfterPreNonceStartupGuards(cfg.DefaultGroup, opens.native(cfg.DefaultGroup), flags.encryption, metricsRegistry.KEKUnwrapObserver())
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -143,6 +148,7 @@ func Run(flags *Flags) error {
 	// pre-bootstrap binary the per-Put gate stays cleartext until a
 	// runtime Bootstrap + EnableStorageEnvelope flips it.
 	runtimes, shardGroups, encWiring, err := buildShardGroupsWithEncryptionWiring(
+		opens,
 		flags.raft.id,
 		flags.raft.dataDir,
 		cfg.Groups,
@@ -165,6 +171,9 @@ func Run(flags *Flags) error {
 		redisApplyObserver,
 		s3BlobBackfiller,
 	)
+	// The engines now own their root locks and WALs. Release borrowed
+	// snapshot descriptors before starting the serving lifetime.
+	err = errors.Join(err, opens.close())
 	if err = encryptionwiring.ChainStartupGuard(
 		err,
 		clusterbootstrap.RuntimeCores(runtimes),
@@ -172,6 +181,7 @@ func Run(flags *Flags) error {
 		flags.encryption.SidecarPath,
 		flags.encryption.Enabled,
 	); err != nil {
+		closeFailedStartupGroups(runtimes)
 		return errors.WithStack(err)
 	}
 	// Startup has hydrated every keystore, so the KEK unwrap cache has
@@ -193,9 +203,7 @@ func Run(flags *Flags) error {
 	shardStore := newStartupShardStore(cfg.Engine, shardGroups, flags.consistency.readWatermarkAdvance)
 	cleanup.Add(func() {
 		_ = shardStore.Close()
-		for _, rt := range runtimes {
-			rt.Close()
-		}
+		closeRaftGroupRuntimes(runtimes)
 	})
 	bootstrapDomain, resolverOptions := clusterbootstrap.ConfigureBootstrapOperations(ctx, runtimes, shardStore, &cleanup)
 	bootstrapNetwork, err := configureProtectedShardNetwork(ctx, flags, cfg, runtimes, shardStore, shardGroups, &cleanup)

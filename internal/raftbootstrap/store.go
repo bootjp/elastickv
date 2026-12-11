@@ -77,6 +77,8 @@ type Store struct {
 	staging *publicationStaging
 }
 
+func (s *Store) Directory() string { return s.dir }
+
 func NewStore(dir string) *Store { return &Store{dir: dir, ops: realFileOps()} }
 
 // UpgradeRequiredMarkerFence is an explicit offline-only V1 to V2 transition.

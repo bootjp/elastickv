@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 )
@@ -61,7 +62,7 @@ func TestRawPebbleOwnerPreventsStoreScratchCleanup(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db")
 	raw, err := pebble.Open(dir, &pebble.Options{})
 	require.NoError(t, err)
-	scratch, err := os.MkdirTemp(filepath.Dir(dir), "db-sst-ingest-")
+	scratch, err := newPebbleArtifact(filepath.Dir(dir), "db-sst-ingest-")
 	require.NoError(t, err)
 	_, openErr := NewPebbleStore(dir)
 	require.NoError(t, raw.Close())
@@ -124,10 +125,13 @@ func TestStoreOpenRecoveryFailureReleasesLock(t *testing.T) {
 	require.NoError(t, os.Rename(dir, backup))
 	extra := dir + "-restore-backup-ambiguous"
 	require.NoError(t, os.Mkdir(extra, dirPerms))
+	sentinel := filepath.Join(extra, "unknown")
+	require.NoError(t, os.WriteFile(sentinel, nil, 0600))
 	_, err = NewPebbleStore(dir)
 	require.ErrorContains(t, err, "2 restore backups")
 	require.NoDirExists(t, dir)
 	require.DirExists(t, backup)
+	require.NoError(t, os.Remove(sentinel))
 	require.NoError(t, os.Remove(extra))
 	reopened := openSSTSnapshotTestStore(t, dir)
 	reopenedLock, err := reopened.lifecycleLock.Stat()
@@ -173,6 +177,9 @@ func TestStoreMetadataOpenFailurePreservesRecovery(t *testing.T) {
 	require.NoError(t, raw.Close())
 	backup := dir + "-restore-backup-stale"
 	require.NoError(t, os.Mkdir(backup, dirPerms))
+	require.NoError(t, markPebbleOwner(backup, restoreBackupIdentity(dir, backup)))
+	require.NoError(t, markRestoreRollback(backup))
+	require.NoError(t, acceptRestore(backup, syncRestoreDirectory))
 	_, err = NewPebbleStore(dir)
 	require.Error(t, err)
 	require.DirExists(t, backup)
@@ -182,4 +189,41 @@ func TestStoreMetadataOpenFailurePreservesRecovery(t *testing.T) {
 	require.NoError(t, raw.Close())
 	openSSTSnapshotTestStore(t, dir)
 	require.NoDirExists(t, backup)
+}
+
+func TestPebblePinnedLockPreservesRawOwner(t *testing.T) {
+	const child = "ELASTICKV_TEST_PROBE_PEBBLE_LOCK"
+	if os.Getenv(child) == "1" {
+		lock, err := pebble.LockDirectory("db", vfs.Default)
+		if err == nil {
+			require.NoError(t, lock.Close())
+			t.Fatal("a failed duplicate open dropped the DB owner's lock")
+		}
+		return
+	}
+	dir := filepath.Join(t.TempDir(), "db")
+	checkChild := func() {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPebblePinnedLockPreservesRawOwner$")
+		cmd.Dir = filepath.Dir(dir)
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	raw, err := pebble.Open(dir, &pebble.Options{})
+	require.NoError(t, err)
+	for range 2 {
+		_, err := NewPebbleStore(dir)
+		require.Error(t, err)
+		checkChild()
+	}
+	require.NoError(t, raw.Close())
+	live := openSSTSnapshotTestStore(t, dir)
+	lock, err := pebble.LockDirectory(dir, vfs.Default)
+	if err == nil {
+		require.NoError(t, lock.Close())
+		t.Fatal("raw opener acquired the live store's DB lock")
+	}
+	checkChild()
+	require.NoError(t, live.Close())
 }

@@ -1,0 +1,120 @@
+package clusterbootstrap
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"math/big"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/encryptionwiring"
+	"github.com/bootjp/elastickv/internal/peersession"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestProtectedReceivedCutover(t *testing.T) {
+	config, intent, cfg := bootstrapStartupFixture()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	config.Local.Key = sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	config.Provisions[0].Node = config.Local
+	config.ServerTLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: x509.NewCertPool()}
+	config.ClientTLS = config.ServerTLS.Clone()
+	intent.Floor = raftbootstrap.Floor{ActivationIndex: 2, Generation: 1}
+	intent.Baseline.Members[0].PublicKeyDigest = config.Local.Key
+	envelope := &encryptionwiring.RaftEnvelopeRuntime{CutoverIndex: new(atomic.Uint64)}
+	envelope.CutoverIndex.Store(12)
+	domain := &BootstrapDomain{Owners: make(map[uint64]*peersession.Owner), Encryption: &bootstrapEncryptionDomain{wiring: encryptionwiring.WriteWiring{RaftEnvelope: envelope}}}
+	cfg.DataDir = t.TempDir()
+	peers := []etcd.Peer{{ID: cfg.LocalID, NodeID: config.Local.Member, Address: cfg.LocalAddress}}
+	transport := etcd.NewGRPCTransport(peers)
+	defer transport.Close()
+	st := store.NewMVCCStore()
+	defer st.Close()
+	startup, err := newBootstrapStartupForGroup(config, raftbootstrap.NewStore(cfg.DataDir), intent, st, nil, domain)(cfg, transport)
+	require.NoError(t, err)
+	defer startup.Close()
+	for _, cut := range []uint64{0, 12, 11, 13} {
+		header := binary.BigEndian.AppendUint16([]byte("EKVTHLC2"), 16)
+		header = binary.BigEndian.AppendUint64(header, 0)
+		header = binary.BigEndian.AppendUint64(header, cut)
+		err := startup.ValidateReceivedSnapshot(peers, etcd.SnapshotCut{Index: 12, Term: 2}, bytes.NewReader(append(header, []byte("EKVPBBL1")...)))
+		if cut != 0 && cut != 12 {
+			require.ErrorIs(t, err, encryption.ErrEnvelopeCutoverDivergence)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
+func TestLegacyMigrationCommitBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		marker uint64
+	}{{"equal", 7}, {"ahead", 8}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const address = "localhost:18001"
+			node := etcd.DeriveNodeID("local")
+			var encoded = binary.BigEndian.AppendUint32([]byte("EKVR"), 1)
+			for _, msg := range []proto.Message{&raftpb.HardState{Commit: proto.Uint64(7), Term: proto.Uint64(2)}, &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(7), Term: proto.Uint64(2), ConfState: &raftpb.ConfState{Voters: []uint64{node}}}}} {
+				raw, err := proto.Marshal(msg)
+				require.NoError(t, err)
+				encoded = binary.BigEndian.AppendUint32(encoded, uint32(len(raw)))
+				encoded = append(encoded, raw...)
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "etcd-raft-state.bin"), binary.BigEndian.AppendUint32(encoded, 0), 0600))
+			st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
+			require.NoError(t, err)
+			writer, ok := st.(raftengine.AppliedIndexWriter)
+			require.True(t, ok)
+			require.NoError(t, writer.SetDurableAppliedIndex(tc.marker))
+			require.NoError(t, st.Close())
+			cfg := raftengine.FactoryConfig{DataDir: dir, LocalID: "local", LocalAddress: address, GroupID: 1, Peers: []raftengine.Server{{ID: "local", Address: address}}}
+			open, err := PrepareGroupOpen(cfg, nil)
+			require.NoError(t, err)
+			defer open.Close()
+			err = open.LockStore(dir, 1)
+			if err == nil {
+				st, openStoreErr := open.Store.Open()
+				require.NoError(t, openStoreErr)
+				defer st.Close()
+				tracker := kv.NewActiveTimestampTracker()
+				defer tracker.Close()
+				sm := kv.NewKvFSMWithHLCAndTracker(st, nil, tracker)
+				engine, openErr := etcd.Open(t.Context(), etcd.OpenConfig{DataDir: dir, LocalID: "local", LocalAddress: address, NodeID: node, GroupID: 1, Peers: []etcd.Peer{{ID: "local", NodeID: node, Address: address}}, ReceivedSnapshotOpen: open.Native, StateMachine: sm})
+				err = openErr
+				if engine != nil {
+					defer engine.Close()
+				}
+			}
+			if tc.marker > 7 {
+				require.ErrorContains(t, err, "exceeds recovered commit 7")
+				require.NoDirExists(t, filepath.Join(dir, "wal"))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

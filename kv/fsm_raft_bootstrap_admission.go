@@ -35,7 +35,7 @@ func BootstrapApplyChangesAdmission(ctx context.Context, st store.MVCCStore, ide
 }
 
 func bootstrapActivationChangesAdmission(ctx context.Context, st store.MVCCStore, identity raftbootstrap.Identity, payload []byte) (bool, bool, error) {
-	_, matched, err := raftbootstrap.ParseActivationCommand(payload)
+	command, matched, err := raftbootstrap.ParseActivationCommand(payload)
 	if err != nil || !matched {
 		return false, matched, errors.WithStack(err)
 	}
@@ -49,11 +49,17 @@ func bootstrapActivationChangesAdmission(ctx context.Context, st store.MVCCStore
 	}
 	raw, err := metadata.ReadRaftControlMetadata(ctx, key)
 	if errors.Is(err, store.ErrKeyNotFound) {
+		if command.Proof != nil {
+			return false, true, errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
 		return true, true, nil
 	}
 	if err != nil {
 		return false, true, errors.WithStack(err)
 	}
+	return activePolicyChangesAdmission(identity, raw)
+}
+func activePolicyChangesAdmission(identity raftbootstrap.Identity, raw []byte) (bool, bool, error) {
 	policy, err := raftbootstrap.ParsePolicyRecord(raw)
 	if err != nil {
 		return false, true, errors.WithStack(err)

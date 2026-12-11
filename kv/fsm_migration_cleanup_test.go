@@ -10,17 +10,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestApplyMigrationCleanupCommandDeletesBoundedVersions(t *testing.T) {
+func TestLegacyMigrationCleanupRejectsRetiredJob(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := store.NewMVCCStore()
 	require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("old"), 10, 0))
 	require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("new"), 20, 0))
-	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1)).(*kvFSM)
 	require.True(t, ok)
 
+	require.NoError(t, fsm.RecordAppliedConfiguration(9))
+	ownership, ok := st.(store.MigrationOwnershipStore)
+	require.True(t, ok)
+	require.NoError(t, ownership.ClearMigrationStateWithOwnership(ctx, store.MigrationOwnershipState{
+		JobID: 1, LocalGroupID: 1, OwnerGroupID: 2, Role: store.MigrationNonOwner, Generation: "0123456789abcdef",
+		RouteStart: []byte("a"), RouteEnd: []byte("b"), ConfigurationIndex: 9, CatalogVersion: 2, RouteID: 2, DescriptorHash: make([]byte, 32), MinWriteTSExclusive: 10,
+	}, 10))
 	cmd, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{
-		JobId:           1,
+		JobId: 1, ExpectedConfigurationIndex: 9, RequireConfigurationIndex: true,
 		Mode:            pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
 		RangeStart:      []byte("a"),
 		RangeEnd:        []byte("b"),
@@ -31,16 +38,14 @@ func TestApplyMigrationCleanupCommandDeletesBoundedVersions(t *testing.T) {
 		KeyFamily:       1,
 	})
 	require.NoError(t, err)
-	result, ok := fsm.applyMigrationCleanup(ctx, cmd[1:]).(store.CleanupVersionsResult)
-	require.True(t, ok)
-	require.True(t, result.Done)
-	require.Equal(t, uint64(1), result.DeletedRows)
+	requireCASRejection(t, fsm.applyMigrationCleanup(ctx, cmd[1:]), store.ErrMigrationRetired)
 
 	value, err := st.GetAt(ctx, []byte("a"), 20)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), value)
-	_, err = st.GetAt(ctx, []byte("a"), 10)
-	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	value, err = st.GetAt(ctx, []byte("a"), 10)
+	require.NoError(t, err)
+	require.Equal(t, []byte("old"), value)
 }
 
 func TestVersionIdentityCleanupRejectsTombstoneRemovalWithDifferentRetainedHistory(t *testing.T) {
@@ -78,7 +83,7 @@ func TestVersionIdentityCleanupRejectsTombstoneRemovalWithDifferentRetainedHisto
 	}
 }
 
-func TestVersionIdentityCleanupAllowsAbandonedStagedRows(t *testing.T) {
+func TestVersionIdentityCleanupNonOwnerClearCannotAuthorizeStagedDeletion(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"memory", "pebble"} {
 		t.Run(name, func(t *testing.T) {
@@ -108,16 +113,25 @@ func TestVersionIdentityCleanupAllowsAbandonedStagedRows(t *testing.T) {
 			})
 			require.NoError(t, err)
 			fsm.SetApplyIndex(3)
+			require.ErrorIs(t, haltApplyOf(fsm.Apply(cmd)), store.ErrMigrationCleanupCutover)
+			staged, err := st.GetAt(ctx, distribution.MigrationStagedDataKey(jobID, key), 20)
+			require.NoError(t, err)
+			require.Equal(t, []byte("staged"), staged)
+			owner, ok := st.(store.MigrationOwnershipStore)
+			require.True(t, ok)
+			require.NoError(t, owner.ClearMigrationStateWithOwnership(ctx, store.MigrationOwnershipState{
+				Generation: "0123456789abcdef", JobID: jobID, LocalGroupID: 2, OwnerGroupID: 1, Role: store.MigrationNonOwner,
+				ConfigurationIndex: 1, CatalogVersion: 2, RouteID: 1, DescriptorHash: make([]byte, 32), WriteFloorKnown: true,
+			}, 4))
+			fsm.SetApplyIndex(5)
 			response := fsm.Apply(cmd)
-			cleaned, ok := response.(store.CleanupVersionsResult)
-			require.True(t, ok, "cleanup returned %v", response)
-			require.True(t, cleaned.Done)
-			require.Equal(t, uint64(1), cleaned.DeletedRows)
+			requireCASRejection(t, response, store.ErrMigrationRetired)
 			if name == "pebble" {
-				requireCASProgress(t, fsm, 3)
+				requireCASProgress(t, fsm, 5)
 			}
-			_, err = st.GetAt(ctx, distribution.MigrationStagedDataKey(jobID, key), 20)
-			require.ErrorIs(t, err, store.ErrKeyNotFound)
+			staged, err = st.GetAt(ctx, distribution.MigrationStagedDataKey(jobID, key), 20)
+			require.NoError(t, err)
+			require.Equal(t, []byte("staged"), staged)
 			live, err := store.GetVersionAt(ctx, st, key, 20)
 			require.NoError(t, err)
 			require.Equal(t, store.VersionedValue{TS: 11, Value: []byte("live")}, live)

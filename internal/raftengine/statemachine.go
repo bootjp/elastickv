@@ -138,13 +138,16 @@ type AppliedConfigurationReader interface {
 // back to the full restore path, preserving the strictly-additive
 // invariant.
 //
-// Returning a non-nil error MUST NOT abort cold start. The
-// fsmAlreadyAtIndex caller (restoreSnapshotState) intentionally
-// collapses (false, _, err) to "fall back to restore" rather than
-// surface the error, because over-restoring on a corrupt meta key is
-// strictly safer than skipping incorrectly.
+// A read error stops native recovery. Missing metadata permits a full restore.
 type AppliedIndexReader interface {
 	LastAppliedIndex() (uint64, bool, error)
+}
+
+// SnapshotMarkerReader exposes a durable bound for snapshot installation on
+// backings that cannot authorize replay skipping (such as a control namespace).
+// Native recovery compares this marker with the selected HardState commit.
+type SnapshotMarkerReader interface {
+	DurableSnapshotMarker() (index uint64, present bool, err error)
 }
 
 // AppliedIndexWriter is an OPTIONAL extension that lets the engine

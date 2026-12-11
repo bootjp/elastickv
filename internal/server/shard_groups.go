@@ -2,8 +2,8 @@ package server
 
 import (
 	"context"
+	"io"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -85,6 +85,7 @@ func startRaftEngineLifecycleWatchers(ctx context.Context, eg *errgroup.Group, r
 }
 
 func buildShardGroups(
+	opens receivedGroupOpens,
 	raftID string,
 	raftDir string,
 	groups []noderuntime.GroupSpec,
@@ -109,11 +110,21 @@ func buildShardGroups(
 	// breaking the shared-cache invariant 6D-6c-1 relies on.
 	encWiring = encWiring.WithDefaultedCache()
 	multi = noderuntime.EffectiveMultiDataDirs(groups, multi)
-	bootstrapSpecs, bootstrapDomain, err := clusterbootstrap.LoadProtectedBootstrapDomain(raftID, raftDir, groups, multi, bootstrapCfg, encWiring)
+	if opens == nil {
+		var err error
+		opens, err = prepareReceivedGroups(raftID, raftDir, groups, multi, bootstrap, bootstrapCfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer opens.close()
+	}
+	bootstrapSpecs := opens.bootstrapSpecs()
+	bootstrapDomain, err := clusterbootstrap.BuildLoadedBootstrapDomain(bootstrapSpecs, groups, bootstrapCfg, encWiring)
 	if err != nil {
 		return nil, nil, errors.WithStack(err)
 	}
 	builder := shardGroupBuilder{
+		opens:                    opens,
 		raftID:                   raftID,
 		raftDir:                  raftDir,
 		multi:                    multi,
@@ -157,6 +168,7 @@ func buildShardGroups(
 }
 
 type shardGroupBuilder struct {
+	opens                    receivedGroupOpens
 	raftID                   string
 	raftDir                  string
 	multi                    bool
@@ -176,29 +188,44 @@ type shardGroupBuilder struct {
 }
 
 func (b shardGroupBuilder) build(group noderuntime.GroupSpec) (*clusterbootstrap.GroupRuntime, *kv.ShardGroup, error) {
+	open := b.opens[group.ID]
+	if open == nil {
+		dir := noderuntime.GroupDataDir(b.raftDir, b.raftID, group.ID, b.multi)
+		var err error
+		open, err = prepareReceivedGroup(b.raftID, dir, group, b.bootstrap, b.bootstrapCfg, b.bootstrapSpecs[group.ID])
+		if err != nil {
+			return nil, nil, err
+		}
+		defer open.Close()
+		if err := open.LockStore(dir, group.ID); err != nil {
+			return nil, nil, errors.WithStack(err)
+		}
+	}
 	groupBootstrap, groupBootstrapServers, groupBootstrapSeed := noderuntime.BootstrapSettingsForGroup(b.bootstrapCfg, group.ID, b.bootstrap)
 	observer := observerForGroup(b.proposalObserverForGroup, group.ID)
 	if group.ID == noderuntime.DedicatedTSORaftGroupID {
 		if spec := b.bootstrapSpecs[group.ID]; spec != nil {
 			runtime, sg, err := clusterbootstrap.BuildProtectedDedicatedTSOGroup(b.raftID, group, b.raftDir, b.multi, groupBootstrap, b.bootstrapCfg.JoinAsLearner,
 				groupBootstrapServers, groupBootstrapSeed, b.factory, b.clock, observer,
-				spec, spec.Domain, clusterbootstrap.BootstrapPublicGRPCMethods(), b.encWiring.PebbleOptions()...)
+				spec, spec.Domain, clusterbootstrap.BootstrapPublicGRPCMethods(), open, b.encWiring.PebbleOptions()...)
 			return runtime, sg, errors.WithStack(err)
 		}
 		if b.bootstrapCfg.PeerConfigDir != "" {
 			return nil, nil, errors.New("protected timestamp group missing bootstrap domain configuration")
 		}
 		runtime, sg, err := buildDedicatedTSOGroup(
+			open.Native,
 			b.raftID, group, b.raftDir, b.multi, groupBootstrap, b.bootstrapCfg.JoinAsLearner,
 			groupBootstrapServers, groupBootstrapSeed,
 			b.factory, b.clock, observer,
 		)
 		return runtime, sg, errors.Wrap(err, "failed to start dedicated TSO group")
 	}
-	return b.buildDataGroup(group, groupBootstrap, groupBootstrapServers, groupBootstrapSeed, observer)
+	return b.buildDataGroup(open, group, groupBootstrap, groupBootstrapServers, groupBootstrapSeed, observer)
 }
 
 func (b shardGroupBuilder) buildDataGroup(
+	open *clusterbootstrap.GroupOpen,
 	group noderuntime.GroupSpec,
 	bootstrap bool,
 	bootstrapServers []raftengine.Server,
@@ -210,41 +237,34 @@ func (b shardGroupBuilder) buildDataGroup(
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return nil, nil, errors.Wrapf(err, "failed to create fsm store dir for group %d", group.ID)
-	}
-	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
-		return nil, nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group.ID)
-	}
-	st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"), b.encWiring.PebbleOptions()...)
+	st, err := b.openDataStore(open, dir, group.ID)
 	if err != nil {
-		return nil, nil, errors.Wrapf(err, "failed to open pebble fsm store for group %d", group.ID)
+		return nil, nil, err
 	}
 	factory, err := clusterbootstrap.BootstrapFactoryForGroup(b.factory, bootstrapSpec, st)
 	if err != nil {
-		_ = st.Close()
-		return nil, nil, errors.WithStack(err)
+		return nil, nil, errors.Join(err, st.Close())
 	}
 	reg, err := store.WriterRegistryFor(st)
 	if err != nil {
-		_ = st.Close()
-		return nil, nil, errors.Wrapf(err, "failed to construct writer registry for group %d", group.ID)
+		return nil, nil, errors.Join(errors.Wrapf(err, "failed to construct writer registry for group %d", group.ID), st.Close())
 	}
 	applierOpts := encryptionwiring.ApplierOptionsFor(b.kekWrapper, b.keystore, b.sidecarPath, b.encWiring)
 	applier, err := encryption.NewApplier(reg, applierOpts...)
 	if err != nil {
-		_ = st.Close()
-		return nil, nil, errors.Wrapf(err, "failed to construct encryption applier for group %d", group.ID)
+		return nil, nil, errors.Join(errors.Wrapf(err, "failed to construct encryption applier for group %d", group.ID), st.Close())
 	}
 	sm := b.newDataGroupFSM(st, applier, group.ID, bootstrapSpec)
+	if err := open.RestorePendingDataFSM(st, b.encWiring.Cipher, sm); err != nil {
+		return nil, nil, errors.Join(err, st.Close())
+	}
 	inner, err := noderuntime.BuildRuntimeForGroup(
 		b.raftID, group, b.raftDir, b.multi, bootstrap,
 		bootstrapServers, bootstrapSeed,
-		st, sm, factory, b.bootstrapCfg.JoinAsLearner,
+		st, sm, factory, b.bootstrapCfg.JoinAsLearner, open.Native,
 	)
 	if err != nil {
-		_ = st.Close()
-		return nil, nil, errors.Wrapf(err, "failed to start raft group %d", group.ID)
+		return nil, nil, errors.Join(errors.Wrapf(err, "failed to start raft group %d", group.ID), st.Close())
 	}
 	runtime := &clusterbootstrap.GroupRuntime{GroupRuntime: inner}
 	// Every group goes through the wrap-aware proposer so HLC renewals and
@@ -262,12 +282,31 @@ func (b shardGroupBuilder) buildDataGroup(
 	return runtime, sg, nil
 }
 
+func (b shardGroupBuilder) openDataStore(open *clusterbootstrap.GroupOpen, dir string, groupID uint64) (store.MVCCStore, error) {
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return nil, errors.Wrapf(err, "failed to create fsm store dir for group %d", groupID)
+	}
+	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
+		return nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", groupID)
+	}
+	st, err := open.Store.Open(b.encWiring.PebbleOptions()...)
+	return st, errors.Wrapf(err, "failed to open pebble fsm store for group %d", groupID)
+}
+
 func (b shardGroupBuilder) newDataGroupFSM(st store.MVCCStore, applier *encryption.Applier, groupID uint64, bootstrapSpec *clusterbootstrap.GroupBootstrapSpec) raftengine.StateMachine {
 	opts := fsmOptionsForGroup(applier, b.routeEngine, groupID, b.encWiring, b.applyObservers...)
 	if bootstrapSpec != nil {
 		opts = append(opts, kv.WithRaftBootstrapIdentity(bootstrapSpec.Config.Local.Cluster, groupID))
+		return kv.NewBootstrapCheckpointFSM(st, b.clock, b.readTracker, b.encWiring.Cipher, opts...)
 	}
 	return kv.NewKvFSMWithHLCAndTracker(st, b.clock, b.readTracker, opts...)
+}
+
+func closeFailedStartupGroups(runtimes []*clusterbootstrap.GroupRuntime) {
+	closeRaftGroupRuntimes(runtimes)
+	if len(runtimes) > 0 && runtimes[0].BootstrapDomain != nil {
+		runtimes[0].BootstrapDomain.Admission.Close()
+	}
 }
 
 func closeRaftGroupRuntimes(runtimes []*clusterbootstrap.GroupRuntime) {
@@ -283,6 +322,7 @@ func closeRaftGroupRuntimes(runtimes []*clusterbootstrap.GroupRuntime) {
 // ShardGroup still receives the normal proposer wrapper so lease renewals
 // participate in raft-envelope cutovers exactly like data-group proposals.
 func buildDedicatedTSOGroup(
+	open io.Closer,
 	raftID string,
 	group noderuntime.GroupSpec,
 	baseDir string,
@@ -299,7 +339,7 @@ func buildDedicatedTSOGroup(
 	inner, err := noderuntime.BuildRuntimeForGroup(
 		raftID, group, baseDir, multi, bootstrap,
 		bootstrapServers, bootstrapSeed,
-		nil, sm, factory, joinAsLearner,
+		nil, sm, factory, joinAsLearner, open,
 	)
 	if err != nil {
 		return nil, nil, errors.WithStack(err)
@@ -356,6 +396,7 @@ func postCutoverProposerForRuntime(rt *clusterbootstrap.GroupRuntime, shardGroup
 // buildShardGroups can replay committed Raft entries into encrypted
 // stores. The helper keeps run() to a single startup-fault branch.
 func buildShardGroupsWithEncryptionWiring(
+	opens receivedGroupOpens,
 	raftID string,
 	raftDir string,
 	groups []noderuntime.GroupSpec,
@@ -375,7 +416,20 @@ func buildShardGroupsWithEncryptionWiring(
 	encryptionObserver store.EncryptionObserver,
 	applyObservers ...kv.ApplyObserver,
 ) ([]*clusterbootstrap.GroupRuntime, map[uint64]*kv.ShardGroup, encryptionwiring.WriteWiring, error) {
+	if opens == nil {
+		var err error
+		opens, err = prepareReceivedGroups(raftID, raftDir, groups, multi, bootstrap, bootstrapCfg)
+		if err != nil {
+			return nil, nil, encryptionwiring.WriteWiring{}, err
+		}
+		defer opens.close()
+	}
+	selected := make(map[uint64]encryptionwiring.SelectedGroup, len(opens))
+	for id, open := range opens {
+		selected[id] = encryptionwiring.SelectedGroup{Native: open.Native, Legacy: open.Legacy, Store: open.Store, Exists: open.Exists, RegistryStage: open.RegistryStage}
+	}
 	if guardErr := encryptionwiring.CheckMembershipStartupGuardsBeforeEngine(encryptionwiring.MembershipStartupGuardInput{
+		Selected: selected, Unwrapper: kekWrapper, Keystore: keystore,
 		RaftID:            raftID,
 		RaftDir:           raftDir,
 		Groups:            groups,
@@ -392,7 +446,7 @@ func buildShardGroupsWithEncryptionWiring(
 		return nil, nil, encryptionwiring.WriteWiring{}, errors.WithStack(err)
 	}
 	encryptionwiring.ConfigureRaftEnvelopeFactory(factory, encWiring)
-	runtimes, shardGroups, err := buildShardGroups(raftID, raftDir, groups, multi, bootstrap, bootstrapCfg,
+	runtimes, shardGroups, err := buildShardGroups(opens, raftID, raftDir, groups, multi, bootstrap, bootstrapCfg,
 		factory, proposalObserverForGroup, clock, readTracker, kekWrapper, keystore, sidecarPath, encWiring,
 		routeEngine, applyObservers...)
 	if err != nil {

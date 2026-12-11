@@ -2,9 +2,10 @@ package clusterbootstrap
 
 import (
 	"context"
-	"path/filepath"
+	"io"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -12,11 +13,61 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
-	"github.com/cockroachdb/pebble/v2"
-	"github.com/cockroachdb/pebble/v2/vfs"
 )
 
 const DedicatedTSOControlStoreName = etcd.DedicatedTSOControlStoreName
+
+func (spec *GroupBootstrapSpec) validateReceivedTSOControl(ctx context.Context, peers []etcd.Peer, id etcd.WALIdentity, cut etcd.SnapshotCut, applied uint64, rows, retained kv.BootstrapMetadataReader) error {
+	if err := kv.ValidateReceivedTSOControlAtTerm(ctx, id.Identity, cut.Index, cut.Term, applied, rows, retained); err != nil {
+		return errors.WithStack(err)
+	}
+	return spec.validateTSOIntentFloor(ctx, peers, id, rows)
+}
+
+// The activation worker can advance the persisted intent after startup.
+func (spec *GroupBootstrapSpec) validateTSOIntentFloor(ctx context.Context, peers []etcd.Peer, id etcd.WALIdentity, rows kv.BootstrapMetadataReader) error {
+	intent, present, err := spec.Files.LoadIntent()
+	if err != nil || !present || intent.Identity != id.Identity {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return spec.validateReceivedTSOPolicy(ctx, peers, rows, id, intent.Floor)
+}
+
+func (spec *GroupBootstrapSpec) validateReceivedTSOPolicy(ctx context.Context, peers []etcd.Peer, rows kv.BootstrapMetadataReader, id etcd.WALIdentity, floor raftbootstrap.Floor) error {
+	key, err := kv.BootstrapPolicyMetadataKey(id.Identity)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	raw, err := rows.ReadRaftControlMetadata(ctx, key)
+	if errors.Is(err, store.ErrKeyNotFound) && floor.ActivationIndex == 0 {
+		return nil
+	}
+	if err != nil {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	policy, err := raftbootstrap.ParsePolicyRecord(raw)
+	if err != nil || (floor.ActivationIndex != 0 && policy.ActivationIndex != floor.ActivationIndex) || policy.Generation < floor.Generation {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return spec.validateSelectedTSOConfiguration(id, policy, peers)
+}
+
+func (spec *GroupBootstrapSpec) validateSelectedTSOConfiguration(id etcd.WALIdentity, policy raftbootstrap.PolicyRecord, peers []etcd.Peer) error {
+	if err := validateSnapshotConfiguration(policy.Configuration, peers); err != nil {
+		return err
+	}
+	if err := validateTSOWALBaseline(policy, id); err != nil {
+		return err
+	}
+	return validateProvisionedConfiguration(spec, id, policy.Configuration)
+}
+
+func validateTSOWALBaseline(policy raftbootstrap.PolicyRecord, id etcd.WALIdentity) error {
+	if policy.BaselineDigest != id.BaselineDigest {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return nil
+}
 
 // Proposed shared startup seam: recovery needs an identity/boundary-bound policy
 // loader, not an MVCC data store. The existing shared startup remains unchanged;
@@ -33,39 +84,42 @@ func BuildProtectedDedicatedTSOGroup(
 	bootstrapServers, bootstrapSeed []raftengine.Server, factory raftengine.Factory,
 	clock *kv.HLC, proposalObserver kv.ProposalObserver,
 	spec *GroupBootstrapSpec, domain *BootstrapDomain, publicMethods []string,
-	options ...store.PebbleStoreOption,
+	open *GroupOpen, options ...store.PebbleStoreOption,
 ) (*GroupRuntime, *kv.ShardGroup, error) {
 	dir := noderuntime.GroupDataDir(baseDir, raftID, group.ID, multi)
 	native, err := validateProtectedTSOFactory(raftID, group, dir, factory, spec, domain)
 	if err != nil {
 		return nil, nil, err
 	}
-	path := filepath.Join(dir, DedicatedTSOControlStoreName)
-	ownership, err := etcd.AcquireNamespaceRecoveryOwnership(dir)
-	if err != nil {
-		return nil, nil, errors.Wrap(err, "protected TSO requires an explicitly migrated control store and existing native WAL")
+	if open == nil {
+		open, err = PrepareGroupOpen(raftengine.FactoryConfig{DataDir: dir, GroupID: group.ID, LocalID: raftID, LocalAddress: group.Address, Bootstrap: bootstrap, JoinAsLearner: joinAsLearner, Peers: bootstrapServers, BootstrapSeed: bootstrapSeed}, spec)
+		if err != nil {
+			return nil, nil, errors.Wrap(err, "protected TSO requires an explicitly migrated control store and existing native WAL")
+		}
+		defer open.Close()
+		if err := open.LockStore(dir, group.ID); err != nil {
+			return nil, nil, errors.Wrap(err, "protected TSO requires an explicitly migrated control store")
+		}
 	}
-	defer ownership.Close()
-	description, err := pebble.Peek(path, vfs.Default)
-	if err != nil {
-		return nil, nil, errors.Wrap(err, "protected TSO requires an explicitly migrated control store")
-	}
-	if !description.Exists {
-		return nil, nil, errors.Wrap(kv.ErrTSODurableBacking, "protected TSO requires an explicitly migrated control store")
-	}
-	st, err := store.NewPebbleStore(path, options...)
+	st, err := open.Store.Open(options...)
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "open protected TSO control store")
 	}
-	sm, err := NewProtectedTSOStateMachine(st, clock, spec.Intent.Identity)
+	if err := open.ValidatePendingActivation(st, spec.snapshotCipher()); err != nil {
+		return nil, nil, errors.Join(err, st.Close())
+	}
+	sm, err := openProtectedTSOFSM(open, st, clock, spec)
 	if err != nil {
 		return nil, nil, errors.Join(err, st.Close())
 	}
+	if domain.Encryption != nil {
+		sm.checkpointCipher = domain.Encryption.wiring.Cipher
+	}
 	setup := NewProtectedTSOStartup(spec, st, sm, domain, publicMethods)
-	native = native.WithNamespaceRecovery(ownership, protectedTSONamespaceVerifier(dir, spec, sm))
+	native = native.WithNamespaceRecovery(open.Native, protectedTSONamespaceVerifier(dir, spec, sm, options, open.Native))
 	protected := &protectedGroupFactory{Factory: native.WithBootstrapStartup(setup), spec: spec}
 	inner, err := noderuntime.BuildRuntimeForGroup(raftID, group, baseDir, multi, bootstrap,
-		bootstrapServers, bootstrapSeed, st, sm, protected, joinAsLearner)
+		bootstrapServers, bootstrapSeed, st, sm, protected, joinAsLearner, open.Native)
 	if err != nil {
 		return nil, nil, errors.Join(err, st.Close())
 	}
@@ -75,6 +129,23 @@ func BuildProtectedDedicatedTSOGroup(
 	sg := &kv.ShardGroup{Engine: runtime.Engine, TSOState: sm.TSOStateMachine}
 	sg.Txn = kv.NewLeaderProxyForShardGroup(sg, kv.WithProposalObserver(proposalObserver))
 	return runtime, sg, nil
+}
+
+func openProtectedTSOFSM(open *GroupOpen, st store.MVCCStore, clock *kv.HLC, spec *GroupBootstrapSpec) (*protectedTSOStateMachine, error) {
+	if !open.Native.Pending() {
+		sm, err := NewProtectedTSOStateMachine(st, clock, spec.Intent.Identity)
+		if err != nil {
+			return nil, err
+		}
+		sm.SetSnapshotInspectionDirectory(spec.Dir)
+		sm.SetSnapshotInspectionCipher(spec.snapshotCipher())
+		return sm, nil
+	}
+	sm := &protectedTSOStateMachine{backing: st, identity: spec.Intent.Identity, recoveryClock: clock, groupDir: spec.Dir, checkpointCipher: spec.snapshotCipher()}
+	if err := open.Native.RestorePendingFSM(sm); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return sm, nil
 }
 
 func validateProtectedTSOFactory(raftID string, group noderuntime.GroupSpec, dir string, factory raftengine.Factory, spec *GroupBootstrapSpec, domain *BootstrapDomain) (*etcd.Factory, error) {
@@ -101,15 +172,62 @@ func validProtectedTSOWiring(group noderuntime.GroupSpec, dir string, spec *Grou
 
 type protectedTSOStateMachine struct {
 	*kv.GuardedTSOStateMachine
-	backing                store.MVCCStore
-	identity               raftbootstrap.Identity
-	verifiedLegacySnapshot uint64
-	verifiedLegacyRecovery bool
+	backing          store.MVCCStore
+	groupDir         string
+	checkpointCipher *encryption.Cipher
+	preparation      raftbootstrap.Digest
+	recoveryClock    *kv.HLC
+	identity         raftbootstrap.Identity
+	verifiedSnapshot uint64
+}
+
+// RestoreAt installs the indexed control image on this FSM's own backing.
+// During pending recovery the predecessor rows cannot initialize the guard.
+// Construct it from the installed image before native can accept this pointer.
+func (f *protectedTSOStateMachine) RestoreAt(index uint64, r io.Reader) error {
+	if f.GuardedTSOStateMachine != nil {
+		return errors.WithStack(f.GuardedTSOStateMachine.RestoreAt(index, r))
+	}
+	backing, ok := f.backing.(kv.TSODurableBacking)
+	if !ok {
+		return errors.WithStack(kv.ErrTSODurableBacking)
+	}
+	state, err := kv.NewDurableTSOStateMachine(nil, backing)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	guard, err := kv.NewGuardedTSOStateMachine(state, f.identity, nil)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	guard.SetSnapshotInspectionDirectory(f.groupDir)
+	guard.SetSnapshotInspectionCipher(f.checkpointCipher)
+	if err := guard.RestoreAt(index, r); err != nil {
+		return errors.WithStack(err)
+	}
+	sm, err := NewProtectedTSOStateMachine(f.backing, f.recoveryClock, f.identity)
+	if err != nil {
+		return err
+	}
+	sm.checkpointCipher = f.checkpointCipher
+	sm.BindPreparation(f.preparation, f.groupDir)
+	*f = *sm
+	return nil
 }
 
 // Protected scalar effects are part of the indexed full control image. They
 // must not be reapplied without entry identity by native's legacy HLC warmup.
 func (f *protectedTSOStateMachine) IsVolatileOnlyPayload([]byte) bool { return false }
+
+// DurableSnapshotMarker bounds installation without enabling replay skips.
+func (f *protectedTSOStateMachine) DurableSnapshotMarker() (uint64, bool, error) {
+	reader, ok := f.backing.(raftengine.AppliedIndexReader)
+	if !ok {
+		return 0, false, errors.WithStack(kv.ErrTSODurableBacking)
+	}
+	index, present, err := reader.LastAppliedIndex()
+	return index, present, errors.WithStack(err)
+}
 
 func (f *protectedTSOStateMachine) ApplyChangesAdmission(payload []byte) (bool, error) {
 	changed, err := kv.BootstrapApplyChangesAdmission(context.Background(), f.backing, f.identity, payload)
@@ -164,8 +282,8 @@ func (f *protectedTSOStateMachine) preparedTSOConfiguration(applied uint64) (kv.
 	if err != nil {
 		return zero, errors.WithStack(err)
 	}
-	if prepared.Probe.CommitIndex > applied || prepared.Probe.Watermark != f.AllocationFloor() || prepared.Probe.Configuration.Index != f.AppliedConfigurationIndex() {
-		return zero, errors.WithStack(kv.ErrBootstrapActivationPreparation)
+	if err := f.ValidatePreparedScalars(prepared.Probe.BaselineContext, applied, f.AppliedConfigurationIndex()); err != nil {
+		return zero, errors.Join(kv.ErrBootstrapActivationPreparation, err)
 	}
 	return prepared, nil
 }
@@ -216,15 +334,15 @@ func validatePreparedTSOCut(st store.MVCCStore, backing kv.TSODurableBacking, st
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if prepared.Probe.Watermark != state.AllocationFloor() || prepared.Probe.Configuration.Index != state.AppliedConfigurationIndex() {
-		return errors.WithStack(kv.ErrBootstrapActivationPreparation)
-	}
 	index, err := tsoBackingAppliedIndex(st)
 	if err != nil {
 		return err
 	}
 	if index != prepared.Probe.CommitIndex {
 		return errors.WithStack(kv.ErrBootstrapActivationPreparation)
+	}
+	if err := state.ValidatePreparedScalars(prepared.Probe.BaselineContext, index, state.AppliedConfigurationIndex()); err != nil {
+		return errors.Join(kv.ErrBootstrapActivationPreparation, err)
 	}
 	return nil
 }
@@ -273,9 +391,16 @@ func NewProtectedTSOStartup(spec *GroupBootstrapSpec, st store.MVCCStore, sm *pr
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
+		validate := startup.ValidateRecovered
+		startup.ValidateRecovered = func(state etcd.RecoveredState) error {
+			if err := validateProtectedTSORecoveryWithArtifact(sm, *startup.NativeIdentity, state, spec.Dir, spec.Config.Activation); err != nil {
+				return err
+			}
+			return validate(state)
+		}
 		recovered := startup.RecoveredAdmission
 		startup.RecoveredAdmission = func(state etcd.RecoveredState) error {
-			if err := validateProtectedTSORecoveryWithArtifact(sm, *startup.NativeIdentity, state, spec.Config.Activation); err != nil {
+			if err := validateProtectedTSORecoveryWithArtifact(sm, *startup.NativeIdentity, state, spec.Dir, spec.Config.Activation); err != nil {
 				domain.Admission.LatchFatal(err)
 				startup.Close()
 				return err
@@ -287,10 +412,10 @@ func NewProtectedTSOStartup(spec *GroupBootstrapSpec, st store.MVCCStore, sm *pr
 }
 
 func ValidateProtectedTSORecovery(sm *protectedTSOStateMachine, expected etcd.WALIdentity, state etcd.RecoveredState) error {
-	return validateProtectedTSORecoveryWithArtifact(sm, expected, state, nil)
+	return validateProtectedTSORecoveryWithArtifact(sm, expected, state, "", nil)
 }
 
-func validateProtectedTSORecoveryWithArtifact(sm *protectedTSOStateMachine, expected etcd.WALIdentity, state etcd.RecoveredState, activation []byte) error {
+func validateProtectedTSORecoveryWithArtifact(sm *protectedTSOStateMachine, expected etcd.WALIdentity, state etcd.RecoveredState, dir string, activation []byte) error {
 	actual, verified := state.Identity()
 	if !verified || actual != expected {
 		return errors.WithStack(etcd.ErrWALIdentity)
@@ -298,17 +423,17 @@ func validateProtectedTSORecoveryWithArtifact(sm *protectedTSOStateMachine, expe
 	policy, err := sm.PolicyLoader()(context.Background(), expected.Identity, state.AppliedIndex())
 	if err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
-			return validatePreparedTSORecovery(sm, expected, state, activation)
+			return validatePreparedTSORecovery(sm, expected, state, dir, activation)
 		}
 		return err
 	}
-	if policy.BaselineDigest != expected.BaselineDigest {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	if err := validateTSOWALBaseline(policy, expected); err != nil {
+		return err
 	}
 	return validateBootstrapRecoveredConfiguration(policy, state)
 }
 
-func validatePreparedTSORecovery(sm *protectedTSOStateMachine, expected etcd.WALIdentity, state etcd.RecoveredState, activation []byte) error {
+func validatePreparedTSORecovery(sm *protectedTSOStateMachine, expected etcd.WALIdentity, state etcd.RecoveredState, dir string, activation []byte) error {
 	prepared, err := sm.preparedTSOConfiguration(state.AppliedIndex())
 	if err != nil {
 		return err
@@ -316,7 +441,14 @@ func validatePreparedTSORecovery(sm *protectedTSOStateMachine, expected etcd.WAL
 	if err := state.VerifyPreparation(prepared.ManifestDigest); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := ValidateRuntimePreparedBootstrapIdentity(prepared, expected, activation); err != nil {
+	meta, ok := sm.backing.(kv.BootstrapMetadataReader)
+	if !ok {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if err := kv.ValidateUnactivatedCheckpoint(context.Background(), meta, prepared, state.AppliedIndex()); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := validateStoredPreparation(dir, meta, prepared, expected, activation); err != nil {
 		return err
 	}
 	// Only C is compared here. No synthetic P is stored or published; the
@@ -339,8 +471,8 @@ func (f *protectedTSOStateMachine) RecordAppliedNamespaceConfiguration(index uin
 }
 
 func (f *protectedTSOStateMachine) RecoverNamespaceConfiguration(snapshotIndex uint64, members []uint64) error {
-	if f.verifiedLegacyRecovery && snapshotIndex == f.verifiedLegacySnapshot {
-		f.verifiedLegacyRecovery = false
+	if f.verifiedSnapshot != 0 && snapshotIndex == f.verifiedSnapshot {
+		f.verifiedSnapshot = 0
 		index, err := tsoBackingAppliedIndex(f.backing)
 		if err != nil {
 			return err
@@ -358,8 +490,8 @@ func (f *protectedTSOStateMachine) validateConfigurationMembers(boundary uint64,
 	if err != nil {
 		return err
 	}
-	if index > boundary {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	if index != boundary {
+		return errors.Wrapf(raftbootstrap.ErrInconsistent, "TSO control image applied index %d differs from selected index %d", index, boundary)
 	}
 	policy, err := f.PolicyLoader()(context.Background(), f.identity, index)
 	if err != nil {
@@ -390,5 +522,19 @@ func matchTSOConfigurationMembers(configuration raftbootstrap.Configuration, mem
 }
 
 var _ raftengine.NamespaceConfigurationAware = (*protectedTSOStateMachine)(nil)
+var _ raftengine.SnapshotMarkerReader = (*protectedTSOStateMachine)(nil)
 var _ raftengine.ApplyNativeConfigurationAware = (*protectedTSOStateMachine)(nil)
 var _ raftengine.ApplyAdmissionChangeAware = (*protectedTSOStateMachine)(nil)
+
+func (f *protectedTSOStateMachine) BindPreparation(pin raftbootstrap.Digest, dir string) {
+	f.preparation, f.groupDir = pin, dir
+	f.SetSnapshotInspectionDirectory(dir)
+	f.SetSnapshotInspectionCipher(f.checkpointCipher)
+}
+
+func (f *protectedTSOStateMachine) CaptureOwnerSnapshotAt(index uint64) (raftengine.Snapshot, error) {
+	snap, err := kv.CaptureBootstrapCheckpoint(f.groupDir, f.backing, f.identity, index, f.preparation, f.checkpointCipher, func() (raftengine.Snapshot, error) {
+		return f.GuardedTSOStateMachine.CaptureOwnerSnapshotAt(index)
+	})
+	return snap, errors.WithStack(err)
+}

@@ -38,6 +38,12 @@ func TestBootstrapActivationPolicySeparatesBaselineAndPreparationDigests(t *test
 
 func activationApplyFixtureAtWatermark(t *testing.T, watermark uint64) (raftbootstrap.ActivationCommand, PreparedBootstrapActivation, BootstrapActivationNativeProof) {
 	t.Helper()
+	cmd, p, native, _ := activationSigningFixture(t, watermark)
+	return cmd, p, native
+}
+
+func activationSigningFixture(t *testing.T, watermark uint64) (raftbootstrap.ActivationCommand, PreparedBootstrapActivation, BootstrapActivationNativeProof, []ed25519.PrivateKey) {
+	t.Helper()
 	c := raftbootstrap.BaselineContext{Version: raftbootstrap.BaselineVersion,
 		Identity: raftbootstrap.Identity{Cluster: raftbootstrap.UUID{1}, Group: 7}, OperationID: raftbootstrap.OperationID{2},
 		Minimum: raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1}, CommitIndex: 10, CommitTerm: 3, Watermark: watermark,
@@ -78,7 +84,7 @@ func activationApplyFixtureAtWatermark(t *testing.T, watermark uint64) (raftboot
 		command.Readiness.Members = append(command.Readiness.Members, ack)
 	}
 	return command, PreparedBootstrapActivation{Probe: local, ManifestDigest: manifestDigest},
-		BootstrapActivationNativeProof{Identity: c.Identity, Configuration: c.Configuration}
+		BootstrapActivationNativeProof{Identity: c.Identity, Configuration: c.Configuration}, keys
 }
 
 func TestBootstrapActivationRejectsMissingOrBaselineOnlyReadiness(t *testing.T) {

@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
@@ -17,6 +19,7 @@ import (
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -27,22 +30,29 @@ const (
 	baselineConfV2Kind
 )
 
+type physicalEntrySlot struct {
+	index, term uint64
+}
+
 type baselineWALImage struct {
-	metadataSeen   bool
-	metadata       []byte
-	hardState      *raftpb.HardState
-	entries        map[uint64]*raftpb.Entry
-	entryDigests   map[uint64]raftbootstrap.Digest
-	entrySequence  hash.Hash
-	segmentPaths   []string
-	keepPayloads   bool
-	inspectEntry   func(*raftpb.Entry) error
-	recordSink     func(*walpb.Record) error
-	genesisAllowed bool
-	genesis        *raftpb.ConfState
-	entryCount     uint64
-	snapshots      []*walpb.Snapshot
-	fileDigest     raftbootstrap.Digest
+	displacedCommitted map[uint64]uint64 // First committed term displaced at each rewritten index.
+	physicalEntries    map[physicalEntrySlot]raftbootstrap.Digest
+	metadataSeen       bool
+	metadata           []byte
+	hardState          *raftpb.HardState
+	entries            map[uint64]*raftpb.Entry
+	entryDigests       map[uint64]raftbootstrap.Digest
+	entryIndexes       []uint64 // Retained map keys in increasing order.
+	entrySequence      hash.Hash
+	segmentPaths       []string
+	keepPayloads       bool
+	inspectEntry       func(*raftpb.Entry) error
+	recordSink         func(*walpb.Record) error
+	genesisAllowed     bool
+	genesis            *raftpb.ConfState
+	entryCount         uint64
+	snapshots          []*walpb.Snapshot
+	fileDigest         raftbootstrap.Digest
 }
 
 func (w *baselineWALImage) lastIndex() uint64 {
@@ -61,7 +71,14 @@ func readBaselineWAL(dir string) (*baselineWALImage, error) {
 }
 
 func newBaselineWALImage() *baselineWALImage {
-	return &baselineWALImage{hardState: &raftpb.HardState{}, entries: make(map[uint64]*raftpb.Entry), entryDigests: make(map[uint64]raftbootstrap.Digest), entrySequence: sha256.New()}
+	return &baselineWALImage{
+		physicalEntries:    make(map[physicalEntrySlot]raftbootstrap.Digest),
+		displacedCommitted: make(map[uint64]uint64),
+		hardState:          &raftpb.HardState{},
+		entries:            make(map[uint64]*raftpb.Entry),
+		entryDigests:       make(map[uint64]raftbootstrap.Digest),
+		entrySequence:      sha256.New(),
+	}
 }
 
 func readBaselineWALPayloads(dir string, keep bool) (*baselineWALImage, error) {
@@ -128,18 +145,22 @@ func baselineWALNames(dir string) ([]string, error) {
 }
 
 func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) (uint32, error) {
-	f, err := os.Open(path)
+	return scanWALSegment(path, priorCRC, image.consume)
+}
+
+func scanWALSegment(path string, priorCRC uint32, consume func(*walpb.Record) error) (uint32, error) {
+	f, err := openBaselineEntry(path, 0)
 	if err != nil {
-		return 0, errors.WithStack(err)
+		return 0, err
 	}
 	defer f.Close()
 	d := wal.NewDecoder(fileutil.NewFileReader(f))
-	first := true
-	for {
+	for ordinal := 0; ; ordinal++ {
+		start := d.LastOffset()
 		record := &walpb.Record{}
 		err := d.Decode(record)
 		if errors.Is(err, io.EOF) {
-			if first {
+			if ordinal == 0 {
 				return 0, errors.Wrap(ErrOfflineBaseline, "empty WAL segment")
 			}
 			if err := baselineZeroTail(f, d.LastOffset()); err != nil {
@@ -147,22 +168,32 @@ func readBaselineSegment(path string, image *baselineWALImage, priorCRC uint32) 
 			}
 			return d.LastCRC(), nil
 		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, checkTornRecordExtent(f, d.LastOffset())
+		}
 		if err != nil {
 			return 0, errors.WithStack(err)
 		}
-		if err := consumeBaselineSegmentRecord(image, d, record, first, priorCRC); err != nil {
+		if err := checkDecodedWALExtent(f, start, d.LastOffset(), record); err != nil {
 			return 0, err
 		}
-		first = false
+		if err := consumeSegmentRecord(d, record, ordinal, priorCRC, consume); err != nil {
+			return 0, err
+		}
 	}
 }
 
-func consumeBaselineSegmentRecord(image *baselineWALImage, d wal.Decoder, record *walpb.Record, first bool, priorCRC uint32) error {
-	if first && record.GetType() != wal.CrcType {
+var errTornWALTail = errors.Wrap(io.ErrUnexpectedEOF, "incomplete final WAL frame")
+
+func consumeSegmentRecord(d wal.Decoder, record *walpb.Record, ordinal int, priorCRC uint32, consume func(*walpb.Record) error) error {
+	if ordinal == 1 && record.GetType() != wal.MetadataType {
+		return errors.Wrap(ErrWALIdentity, "missing segment metadata")
+	}
+	if ordinal == 0 && record.GetType() != wal.CrcType {
 		return errors.Wrap(ErrOfflineBaseline, "missing segment CRC")
 	}
 	if record.GetType() != wal.CrcType {
-		return image.consume(record)
+		return consume(record)
 	}
 	crc := d.LastCRC()
 	if crc == 0 {
@@ -254,6 +285,15 @@ func (w *baselineWALImage) consumeState(data []byte) error {
 	if err := proto.Unmarshal(data, state); err != nil {
 		return errors.WithStack(err)
 	}
+	// Field 4 is Entry.Data. The legacy CRC alone cannot distinguish entry
+	// and state envelopes. Check the wire evidence before accepting Commit.
+	for fields := state.ProtoReflect().GetUnknown(); len(fields) > 0; {
+		number, _, n := protowire.ConsumeField(fields)
+		if n < 0 || number == 4 {
+			return errors.Wrap(ErrOfflineBaseline, "invalid HardState extension or entry data")
+		}
+		fields = fields[n:]
+	}
 	if state.GetTerm() < w.hardState.GetTerm() || state.GetCommit() < w.hardState.GetCommit() {
 		return errors.Wrap(ErrOfflineBaseline, "regressing HardState")
 	}
@@ -264,43 +304,77 @@ func (w *baselineWALImage) consumeState(data []byte) error {
 	return nil
 }
 
-func (w *baselineWALImage) consumeEntry(data []byte) error {
-	w.entryCount++
+func decodeBaselineEntry(data []byte) (*raftpb.Entry, byte, error) {
 	entry := &raftpb.Entry{}
 	if err := proto.Unmarshal(data, entry); err != nil {
-		return errors.WithStack(err)
+		return nil, 0, errors.WithStack(err)
 	}
 	if entry.GetIndex() == 0 || entry.GetTerm() == 0 {
-		return errors.Wrap(ErrOfflineBaseline, "invalid retained entry")
+		return nil, 0, errors.Wrap(ErrOfflineBaseline, "invalid retained entry")
 	}
-	if err := w.inspectBaselineEntry(entry); err != nil {
-		return err
-	}
-	digest := sha256.Sum256(entry.Data)
-	frame := baselineAppendUint64(nil, entry.GetIndex())
-	frame = baselineAppendUint64(frame, entry.GetTerm())
 	kind, err := baselineEntryKind(entry)
+	return entry, kind, err
+}
+
+// Raft log matching applies to physical rewrites too, including slots
+// dropped by a later suffix replacement.
+func (w *baselineWALImage) consumeEntry(data []byte) error {
+	entry, kind, err := decodeBaselineEntry(data)
 	if err != nil {
 		return err
 	}
+	digest := sha256.Sum256(entry.Data)
+	frame := baselineEntryFrame(entry, kind, digest)
+	slot := physicalEntrySlot{index: entry.GetIndex(), term: entry.GetTerm()}
+	identity := sha256.Sum256(frame)
+	if prior, seen := w.physicalEntries[slot]; seen && prior != identity {
+		return errors.Wrap(ErrOfflineBaseline, "conflicting WAL entries at the same index and term")
+	}
+	w.physicalEntries[slot] = identity
+	w.entryCount++
+
+	if err := w.inspectBaselineEntry(entry); err != nil {
+		return err
+	}
+	_, _ = w.entrySequence.Write(frame)
+	w.retainEntry(entry, digest)
+	return nil
+}
+
+func baselineEntryFrame(entry *raftpb.Entry, kind byte, digest raftbootstrap.Digest) []byte {
+	frame := baselineAppendUint64(nil, entry.GetIndex())
+	frame = baselineAppendUint64(frame, entry.GetTerm())
 	frame = append(frame, kind)
 	frame = append(frame, digest[:]...)
 	unknown := entry.ProtoReflect().GetUnknown()
 	frame = baselineAppendUint64(frame, uint64(len(unknown)))
 	frame = append(frame, unknown...)
-	_, _ = w.entrySequence.Write(frame)
-	for index := range w.entries {
-		if index >= entry.GetIndex() {
-			delete(w.entries, index)
-			delete(w.entryDigests, index)
+	return frame
+}
+
+func (w *baselineWALImage) retainEntry(entry *raftpb.Entry, digest raftbootstrap.Digest) {
+	index := entry.GetIndex()
+	for len(w.entryIndexes) > 0 {
+		last := len(w.entryIndexes) - 1
+		replaced := w.entryIndexes[last]
+		if replaced < index {
+			break
 		}
+		if replaced <= w.hardState.GetCommit() && w.displacedCommitted[replaced] == 0 {
+			// Terms are nonzero. The physical slot map already binds this
+			// (index, term) to its full entry identity across all reappends.
+			w.displacedCommitted[replaced] = w.entries[replaced].GetTerm()
+		}
+		delete(w.entries, replaced)
+		delete(w.entryDigests, replaced)
+		w.entryIndexes = w.entryIndexes[:last]
 	}
-	w.entryDigests[entry.GetIndex()] = digest
+	w.entryIndexes = append(w.entryIndexes, index)
+	w.entryDigests[index] = digest
 	if !w.keepPayloads && entry.GetType() == raftpb.EntryNormal {
 		entry.Data = nil
 	}
-	w.entries[entry.GetIndex()] = entry
-	return nil
+	w.entries[index] = entry
 }
 
 func (w *baselineWALImage) inspectBaselineEntry(entry *raftpb.Entry) error {
@@ -323,8 +397,62 @@ func baselineEntryKind(entry *raftpb.Entry) (byte, error) {
 	}
 }
 
+// Drop trailing separators so even a directory's final component is inspected
+// without following it. Preserve the operator's parent directory spelling.
+func baselineEntryParent(path string) (*os.Root, string, error) {
+	trimmed := strings.TrimRight(path, string(filepath.Separator))
+	dir, name := filepath.Split(trimmed)
+	if trimmed == "" && path != "" {
+		dir, name = path, "."
+	} else if dir == "" {
+		dir = "."
+	}
+	root, err := os.OpenRoot(dir)
+	return root, name, errors.WithStack(err)
+}
+
+func baselineLstat(path string) (os.FileInfo, error) {
+	root, name, err := baselineEntryParent(path)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	return info, errors.WithStack(err)
+}
+
+// Resolve both operations inside the same parent. Refuse special files before
+// open and verify the inode before decoding or syncing the resulting handle.
+func openBaselineEntry(path string, kind os.FileMode) (*os.File, error) {
+	root, name, err := baselineEntryParent(path)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	expected, err := root.Lstat(name)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if expected.Mode().Type() != kind {
+		return nil, errors.Wrap(ErrOfflineBaseline, "unexpected baseline file type")
+	}
+	// A FIFO swapped in after Lstat must not block recovery.
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	info, err := f.Stat()
+	if err == nil && !os.SameFile(expected, info) {
+		err = errors.Wrap(ErrOfflineBaseline, "baseline file replaced during open")
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
+}
+
 func baselineRegularFile(path string) error {
-	info, err := os.Lstat(path)
+	info, err := baselineLstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -335,7 +463,7 @@ func baselineRegularFile(path string) error {
 }
 
 func baselineRegularDirectory(path string) error {
-	info, err := os.Lstat(path)
+	info, err := baselineLstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}

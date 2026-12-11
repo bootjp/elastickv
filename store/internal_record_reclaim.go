@@ -57,7 +57,9 @@ func (s *pebbleStore) ReclaimInternalRecord(ctx context.Context, expected Intern
 	defer s.maintenanceMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return InternalRecordReclaimUnchanged, err
+	}
 	defer s.dbMu.RUnlock()
 
 	_, retainedTS := s.compactionWatermarks()
@@ -169,7 +171,9 @@ func seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key [
 // LatestExactCommitTS returns the newest physical MVCC version of key,
 // including tombstones and expired values. It ignores prefix-sharing keys.
 func (s *pebbleStore) LatestExactCommitTS(ctx context.Context, key []byte) (ts uint64, found bool, err error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return 0, false, err
+	}
 	defer s.dbMu.RUnlock()
 	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
 		LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key),

@@ -168,6 +168,9 @@ func (f *GuardedTSOStateMachine) applyActivation(ctx context.Context, identity r
 			if command.Manifest.Configuration.Index != f.AppliedConfigurationIndex() {
 				return errors.WithStack(ErrBootstrapActivationNativeProof)
 			}
+			if err := candidate.ValidatePreparedScalars(command.Manifest.BaselineContext, identity.Index, f.AppliedConfigurationIndex()); err != nil {
+				return errors.Join(ErrBootstrapActivationPreparation, err)
+			}
 		}
 		receipt, err = StageBootstrapActivation(ctx, metadata, identity, command, proof, candidate.AllocationFloor())
 		return err

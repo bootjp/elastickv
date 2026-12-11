@@ -15,7 +15,6 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
-	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -156,7 +155,7 @@ func TestEnginePipelineNativeEncryptedLargeQuorumSnapshotRestart(t *testing.T) {
 	for _, node := range c.nodes {
 		require.NoError(t, node.engine.Close())
 	}
-	selected, err := loadPersistedSnapshot(zap.NewNop(), filepath.Join(c.nodes[2].dir, walDirName), snap.New(zap.NewNop(), filepath.Join(c.nodes[2].dir, snapDirName)))
+	selected, err := loadPersistedSnapshot(zap.NewNop(), filepath.Join(c.nodes[2].dir, walDirName), filepath.Join(c.nodes[2].dir, snapDirName))
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, selected.GetMetadata().GetIndex(), checkpoint)
 	require.Equal(t, []uint64{1, 2, 3}, selected.GetMetadata().GetConfState().GetVoters())

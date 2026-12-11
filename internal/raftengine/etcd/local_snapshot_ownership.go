@@ -1,18 +1,101 @@
 package etcd
 
 import (
+	"io"
+
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
 
 // Request copies share this identity across the queue and worker. Only the
 // pending identity may be exported or closed, always under snapshotMu.
-type localSnapshotCapture struct{ Snapshot }
+type localSnapshotCapture struct {
+	Snapshot
+	index     uint64
+	leaseDone chan struct{}
+}
 
-func (e *Engine) captureLocalSnapshot() (Snapshot, error) {
-	if e.fsmSnapDir == "" || e.storagePipeline != nil {
-		snapshot, err := e.fsm.Snapshot()
+func (s *localSnapshotCapture) wakePublisher() {
+	if s.leaseDone != nil {
+		close(s.leaseDone)
+		s.leaseDone = nil
+	}
+}
+
+// Return holding snapshotMu. While the owner decides an inspected Step, the
+// worker may neither publish a different predecessor nor block a shutdown join.
+func (e *Engine) lockLocalSnapshotPublication(capture *localSnapshotCapture) bool {
+	e.snapshotMu.Lock()
+	for {
+		done := e.receivedStepDone
+		if done == nil {
+			if capture == nil || capture != e.pendingLocalSnapshot || e.protectedReceivedFSMSnaps[capture.index] == 0 {
+				return true
+			}
+			// Keep the original capture until the stream relinquishes its
+			// destination, even if the owner has not selected its Step yet.
+			if capture.leaseDone == nil {
+				capture.leaseDone = make(chan struct{})
+			}
+			done = capture.leaseDone
+		}
+		e.snapshotMu.Unlock()
+		select {
+		case <-done:
+			e.snapshotMu.Lock()
+		case <-e.snapshotStopCh:
+			e.snapshotMu.Lock()
+			return false
+		}
+	}
+}
+
+// The inline spool calls WriteTo and Close outside snapshotMu. Share the
+// pending identity with receive and shutdown, including after dequeue.
+type inlineSnapshotCapture struct {
+	engine *Engine
+	handle *localSnapshotCapture
+	index  uint64
+}
+
+func (s *inlineSnapshotCapture) WriteTo(w io.Writer) (int64, error) {
+	e := s.engine
+	e.snapshotMu.Lock()
+	defer e.snapshotMu.Unlock()
+	if s.handle == e.pendingLocalSnapshot {
+		n, err := s.handle.WriteTo(w)
+		return n, errors.WithStack(err)
+	}
+	if e.snapshotCloseErr != nil {
+		return 0, e.snapshotCloseErr
+	}
+	current, err := installedSnapshotReference(e.publishedStorage())
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	if current.metadata.GetIndex() < s.index {
+		return 0, errors.New("inline snapshot retired before publication")
+	}
+	// The installed index also fences the subsequent inline publication.
+	return 0, nil
+}
+
+func (s *inlineSnapshotCapture) Close() error {
+	s.engine.snapshotMu.Lock()
+	defer s.engine.snapshotMu.Unlock()
+	return s.engine.closeLocalSnapshotLocked(s.handle)
+}
+
+func (e *Engine) captureLocalSnapshot(index uint64) (Snapshot, error) {
+	if e.storagePipeline != nil {
+		snapshot, err := captureSnapshotAt(e.fsm, index, e.fsm.Snapshot)
 		return snapshot, errors.WithStack(err)
+	}
+	if e.fsmSnapDir == "" {
+		if _, indexed := indexedOwner(e.fsm); !indexed {
+			snapshot, err := e.fsm.Snapshot()
+			return snapshot, errors.WithStack(err)
+		}
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
@@ -26,14 +109,17 @@ func (e *Engine) captureLocalSnapshot() (Snapshot, error) {
 	if fsm, ok := e.fsm.(raftengine.OwnerSnapshotCapturer); ok {
 		capture = fsm.CaptureOwnerSnapshot
 	}
-	snapshot, err := capture()
+	snapshot, err := captureSnapshotAt(e.fsm, index, capture)
 	if err != nil {
 		return nil, err
 	}
 	if snapshot == nil {
 		return nil, errors.New("local snapshot capture returned a nil handle")
 	}
-	e.pendingLocalSnapshot = &localSnapshotCapture{snapshot}
+	e.pendingLocalSnapshot = &localSnapshotCapture{Snapshot: snapshot, index: index}
+	if e.fsmSnapDir == "" {
+		return &inlineSnapshotCapture{e, e.pendingLocalSnapshot, index}, nil
+	}
 	return e.pendingLocalSnapshot, nil
 }
 
@@ -46,22 +132,26 @@ func (e *Engine) localSnapshotExportReadyLocked(req snapshotRequest) (bool, erro
 		return false, e.closeLocalSnapshotLocked(req.snapshot)
 	default:
 	}
-	current, err := e.storage.Snapshot()
+	current, err := installedSnapshotReference(e.publishedStorage())
 	if err != nil {
 		return false, errors.Join(errors.WithStack(err), e.closeLocalSnapshotLocked(req.snapshot))
 	}
-	if req.index <= current.GetMetadata().GetIndex() || e.protectedReceivedFSMSnaps[req.index] > 0 {
+	if req.index <= current.metadata.GetIndex() || e.protectedReceivedFSMSnaps[req.index] > 0 {
 		return false, e.closeLocalSnapshotLocked(req.snapshot)
 	}
 	return true, nil
 }
 
 func (e *Engine) closeLocalSnapshotLocked(snapshot Snapshot) error {
+	if inline, ok := snapshot.(*inlineSnapshotCapture); ok {
+		snapshot = inline.handle
+	}
 	if capture, ok := snapshot.(*localSnapshotCapture); ok {
 		if capture != e.pendingLocalSnapshot {
 			return e.snapshotCloseErr
 		}
 		e.pendingLocalSnapshot = nil
+		capture.wakePublisher()
 		snapshot = capture.Snapshot
 		capture.Snapshot = nil
 	}

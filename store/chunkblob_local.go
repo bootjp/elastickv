@@ -88,7 +88,9 @@ func (s *mvccStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]byte
 }
 
 func (s *pebbleStore) ChunkBlobWrittenAt(ctx context.Context, sha [32]byte) (uint64, bool, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return 0, false, err
+	}
 	defer s.dbMu.RUnlock()
 	return s.chunkBlobWrittenAtLocked(ctx, s3keys.ChunkBlobKey(sha))
 }
@@ -123,10 +125,16 @@ func (s *pebbleStore) chunkBlobWrittenAtLocked(ctx context.Context, key []byte) 
 }
 
 func (s *pebbleStore) ListLocalChunkBlobs(ctx context.Context) ([]s3keys.LocalChunkBlob, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return nil, err
+	}
 	defer s.dbMu.RUnlock()
 	snap := s.db.NewSnapshot()
 	defer snap.Close()
+	return listSnapshotChunkBlobs(ctx, snap)
+}
+
+func listSnapshotChunkBlobs(ctx context.Context, snap *pebble.Snapshot) ([]s3keys.LocalChunkBlob, error) {
 	prefix := []byte(s3keys.ChunkBlobPrefix)
 	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
 	if err != nil {
@@ -165,7 +173,9 @@ func (s *pebbleStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]by
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return false, err
+	}
 	defer s.dbMu.RUnlock()
 	key := s3keys.ChunkBlobKey(sha)
 	currentTS, found, err := s.chunkBlobWrittenAtLocked(ctx, key)

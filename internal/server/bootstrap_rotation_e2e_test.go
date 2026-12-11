@@ -17,6 +17,7 @@ import (
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
 	"github.com/bootjp/elastickv/internal/encryption/kek"
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
 	"github.com/bootjp/elastickv/internal/noderuntime"
@@ -36,17 +37,23 @@ import (
 // projection and supervisor wiring; tests must not synthesize admission state.
 type bootstrapRotationE2EFixture struct {
 	base, dir, configDir, sidecarPath string
+	kekPath                           string
 	group                             noderuntime.GroupSpec
 	config                            *clusterbootstrap.BootstrapPeerConfig
 	manifest                          raftbootstrap.BaselineManifest
 	activation                        []byte
 	wrapper                           *kek.FileWrapper
 	storageWrapped, raftWrapped       []byte
-	activeEnvelopes                   bool
+	activeEnvelopes, storageOnly      bool
 	listener                          net.Listener
 }
 
 func newBootstrapRotationE2EFixture(t *testing.T, active ...bool) *bootstrapRotationE2EFixture {
+	t.Helper()
+	return newRotationFixture(t, len(active) != 0 && active[0], false)
+}
+
+func newRotationFixture(t *testing.T, active, storageOnly bool) *bootstrapRotationE2EFixture {
 	t.Helper()
 	raw, _ := enablementPeerConfig(t)
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -60,11 +67,12 @@ func newBootstrapRotationE2EFixture(t *testing.T, active ...bool) *bootstrapRota
 	cfg, err := loadBootstrapFixture(t, encoded)
 	require.NoError(t, err)
 	f := &bootstrapRotationE2EFixture{base: t.TempDir(), configDir: t.TempDir(), config: cfg,
-		group: noderuntime.GroupSpec{ID: 1, Address: cfg.Local.Address}, listener: listener, activeEnvelopes: len(active) != 0 && active[0]}
+		group: noderuntime.GroupSpec{ID: 1, Address: cfg.Local.Address}, listener: listener, activeEnvelopes: active, storageOnly: storageOnly}
 	f.dir = noderuntime.GroupDataDir(f.base, "n1", f.group.ID, false)
 	f.sidecarPath = filepath.Join(f.dir, "encryption", "keys.json")
 	require.NoError(t, os.MkdirAll(filepath.Dir(f.sidecarPath), 0o700))
 	kekPath := filepath.Join(t.TempDir(), "kek")
+	f.kekPath = kekPath
 	key := make([]byte, encryption.KeySize)
 	_, err = rand.Read(key)
 	require.NoError(t, err)
@@ -204,6 +212,18 @@ func (f *bootstrapRotationE2EFixture) enableEnvelopes(t *testing.T, runtime *clu
 	defer cancel()
 	_, err := server.EnableStorageEnvelope(ctx, &pb.EnableStorageEnvelopeRequest{ProposerNodeId: f.config.Local.Member, ProposerLocalEpoch: uint32(wiring.Epoch)})
 	require.NoError(t, err)
+	if f.storageOnly {
+		for _, id := range []uint32{1, 2} {
+			wrapped, err := encryptionwiring.WrapFreshStartupDEK(f.wrapper)
+			require.NoError(t, err)
+			cmd := fsmwire.RotationPayload{SubTag: fsmwire.RotateSubRotateDEK, Purpose: fsmwire.PurposeRaft, DEKID: id, Wrapped: wrapped,
+				ProposerRegistration: fsmwire.RegistrationPayload{FullNodeID: f.config.Local.Member, DEKID: id}}
+			result, err := runtime.Engine.Propose(ctx, append([]byte{fsmwire.OpRotation}, fsmwire.EncodeRotation(cmd)...))
+			require.NoError(t, err)
+			require.Nil(t, result.Response)
+		}
+		return
+	}
 	_, err = server.EnableRaftEnvelope(ctx, &pb.EnableRaftEnvelopeRequest{ProposerNodeId: f.config.Local.Member, ProposerLocalEpoch: uint32(wiring.RaftEpoch)})
 	require.NoError(t, err)
 	sc, err := encryption.ReadSidecar(f.sidecarPath)
@@ -273,7 +293,7 @@ func (f *bootstrapRotationE2EFixture) protected(t *testing.T) *bootstrapRotation
 	t.Helper()
 	clock, routes := kv.NewHLC(), distribution.NewEngine()
 	routes.UpdateRoute(nil, nil, f.group.ID)
-	runtimes, groups, wiring, err := buildShardGroupsWithEncryptionWiring("n1", f.base, []noderuntime.GroupSpec{f.group}, 1, false, false,
+	runtimes, groups, wiring, err := buildShardGroupsWithEncryptionWiring(nil, "n1", f.base, []noderuntime.GroupSpec{f.group}, 1, false, false,
 		noderuntime.BootstrapConfig{PeerConfigDir: f.configDir, Encryption: noderuntime.BootstrapEncryptionRequest{Configured: true, RotateOnStartup: true}},
 		enablementFactory(), nil, clock, f.wrapper, encryption.NewKeystore(), f.sidecarPath, true,
 		kv.NewActiveTimestampTracker(), routes, nil)

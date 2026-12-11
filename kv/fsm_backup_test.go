@@ -313,7 +313,7 @@ func TestFSMSnapshotRejectsActiveBackupPin(t *testing.T) {
 
 func TestBackupTimestampFloorRejectsDelayedRaftProposal(t *testing.T) {
 	t.Parallel()
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	tracker := NewActiveTimestampTracker(WithActiveTimestampTrackerSweepInterval(0))
 	r, stop := newSingleRaft(t, "backup-floor-delayed", NewKvFSMWithHLCAndTracker(st, NewHLC(), tracker))
 	t.Cleanup(stop)

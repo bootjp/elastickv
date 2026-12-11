@@ -118,7 +118,7 @@ func newOwnershipRuntimeClient(t *testing.T, st store.MVCCStore, groupID uint64)
 		Members: []kv.NamespaceMemberCapability{{MemberID: member, Version: kv.MigrationNamespaceVersion, ConfigurationIndex: 9}},
 	}))
 	i := NewInternalWithEngine(nil, ownershipRuntimeLeader{configuration: configuration}, nil, nil,
-		WithInternalStore(st), WithInternalMigrationProposer(proposer), WithInternalMigrationOwnershipReady(func() bool { return true }),
+		WithInternalStore(st), WithInternalMigrationExportRouting(groupID, nil), WithInternalMigrationProposer(proposer), WithInternalMigrationOwnershipReady(func() bool { return true }),
 		WithMigrationNamespaceAdmissionReady(func() bool { return kv.MigrationNamespaceInstalledVersion(st, fsm) == kv.MigrationNamespaceVersion }),
 		WithInternalMigrationCleanupGate(func(context.Context) error { return nil }))
 	return &ownershipRuntimeClient{internal: i}, configuration

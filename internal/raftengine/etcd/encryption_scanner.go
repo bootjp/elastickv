@@ -5,7 +5,6 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
-	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -41,7 +40,7 @@ const scanMaxBytes uint64 = 64 << 20 // 64 MiB
 // compacted entries". A sidecar that far behind is itself the
 // operator's primary problem; the scanner just reports honestly.
 type encryptionScanner struct {
-	storage *etcdraft.MemoryStorage
+	storage raftMemoryStorage
 	cipher  *encryption.Cipher
 	cutover RaftCutoverIndex
 }
@@ -177,5 +176,5 @@ func (e *Engine) EncryptionScanner() encryption.EncryptionRelevantScanner {
 	if e == nil {
 		return &encryptionScanner{}
 	}
-	return &encryptionScanner{storage: e.storage, cipher: e.raftCipher, cutover: e.raftCutoverIndex}
+	return &encryptionScanner{storage: e.publishedStorage(), cipher: e.raftCipher, cutover: e.raftCutoverIndex}
 }

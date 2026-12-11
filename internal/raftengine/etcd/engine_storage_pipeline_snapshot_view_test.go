@@ -24,7 +24,7 @@ func TestPipelineSnapshotViewClonePreservesJointAndUnknownMetadata(t *testing.T)
 	source.ProtoReflect().SetUnknown(unknown)
 	source.Metadata.ProtoReflect().SetUnknown(unknown)
 	require.NoError(t, storage.ApplySnapshot(source))
-	view := &pipelineSnapshotStorageView{MemoryStorage: storage, root: p.bulkOwnership, failure: p.firstFailure}
+	view := &pipelineSnapshotStorageView{Storage: storage, root: p.bulkOwnership, failure: p.firstFailure}
 	view.publish(source, true)
 	actual, err := view.Snapshot()
 	require.NoError(t, err)
@@ -51,7 +51,7 @@ func TestPipelineSnapshotViewCreatePreservesOldUnknownProjection(t *testing.T) {
 	old.Metadata.ProtoReflect().SetUnknown(unknown)
 	require.NoError(t, storage.ApplySnapshot(&old))
 	require.NoError(t, storage.Append([]*raftpb.Entry{{Index: uint64Ptr(2), Term: uint64Ptr(2)}}))
-	view := &pipelineSnapshotStorageView{MemoryStorage: storage, root: p.bulkOwnership, failure: p.firstFailure}
+	view := &pipelineSnapshotStorageView{Storage: storage, root: p.bulkOwnership, failure: p.firstFailure}
 	view.publish(&old, true)
 	next := raftTestSnapshot(2, 2, []uint64{1, 2}, encodeSnapshotToken(2, 456))
 	_, err := storage.CreateSnapshot(2, next.Metadata.ConfState, next.Data)
@@ -73,7 +73,7 @@ func TestPipelineSnapshotViewRejectsBeforeNativeClone(t *testing.T) {
 	storage := etcdraft.NewMemoryStorage()
 	source := raftTestSnapshot(1, 1, []uint64{1}, encodeSnapshotToken(1, 123))
 	require.NoError(t, storage.ApplySnapshot(&source))
-	view := &pipelineSnapshotStorageView{MemoryStorage: storage, root: p.bulkOwnership, failure: p.firstFailure}
+	view := &pipelineSnapshotStorageView{Storage: storage, root: p.bulkOwnership, failure: p.firstFailure}
 	_, err := view.Snapshot()
 	require.ErrorIs(t, err, etcdraft.ErrSnapshotTemporarilyUnavailable)
 	require.NoError(t, p.firstFailure(nil), "recovery fencing is temporary, not a fabricated completion or fatal result")

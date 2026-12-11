@@ -977,6 +977,10 @@ func (i *Internal) validateExportRangeVersionsRequest(req *pb.ExportRangeVersion
 	if req.GetKeyFamily() == 0 {
 		return errors.WithStack(status.Error(codes.InvalidArgument, "migration export key_family is required"))
 	}
+	start, end := migrationExportScanBounds(req)
+	if req.GetKeyFamily() == distribution.MigrationFamilyLegacyListMetaDelta || (store.MigrationRangeTouchesLegacyAlias(start, end) && !migrationExportExcludesLegacyAliases(req)) {
+		return errors.WithStack(status.Error(codes.FailedPrecondition, store.ErrLegacyAliasMigration.Error()))
+	}
 	if exportRangeVersionsRequestRouteUnbounded(req) {
 		return errors.WithStack(status.Error(codes.InvalidArgument, "migration export requires route bounds"))
 	}
@@ -1095,6 +1099,15 @@ func validateImportRangeVersionsRequest(req *pb.ImportRangeVersionsRequest) erro
 	if req.GetBracketId() == 0 {
 		return errors.WithStack(status.Error(codes.InvalidArgument, "import range versions bracket_id is required"))
 	}
+	if req.GetBracketId() == uint64(distribution.MigrationFamilyLegacyListMetaDelta) {
+		return errors.WithStack(status.Error(codes.FailedPrecondition, store.ErrLegacyAliasMigration.Error()))
+	}
+	// Block ambiguous rows before they can enter a legacy promotion job.
+	for _, row := range req.GetVersions() {
+		if store.ExtractLegacyListUserKeyFromDelta(row.GetKey()) != nil {
+			return errors.WithStack(status.Error(codes.FailedPrecondition, store.ErrLegacyAliasMigration.Error()))
+		}
+	}
 	return nil
 }
 
@@ -1123,6 +1136,9 @@ func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	}
 	if err := i.requireMigrationNamespaceAdmission(ctx); err != nil {
 		return nil, err
+	}
+	if err := kv.CheckMigrationPromotion(ctx, i.store, req.GetJobId()); err != nil {
+		return nil, errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
 	}
 	result, err := i.proposeMigrationPromote(ctx, req)
 	if err != nil {
@@ -1210,8 +1226,19 @@ func validateCleanupMigrationRequest(req *pb.CleanupMigrationRequest) error {
 	case req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS && req.GetKeyFamily() == 0:
 		return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup key_family is required"))
 	}
+	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
+		return validateCleanupSelectorRPC(req)
+	}
+
 	if ownershipCleanupMode(req.GetMode()) {
 		return validateOwnershipCleanupRequest(req)
+	}
+	return nil
+}
+
+func validateCleanupSelectorRPC(req *pb.CleanupMigrationRequest) error {
+	if err := kv.ValidateMigrationCleanupSelector(req); err != nil {
+		return errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
 	}
 	return nil
 }
@@ -1511,6 +1538,10 @@ func (i *Internal) proposeMigrationCommand(ctx context.Context, cmd []byte, labe
 	return result.Response, nil
 }
 
+func migrationExportExcludesLegacyAliases(req *pb.ExportRangeVersionsRequest) bool {
+	return req.GetKeyFamily() == distribution.MigrationFamilyUser || req.GetKeyFamily() == distribution.MigrationFamilyListMeta || req.GetExcludeKnownInternal()
+}
+
 func (i *Internal) exportRangeVersionsOptions(req *pb.ExportRangeVersionsRequest) store.ExportVersionsOptions {
 	chunkBytes := clampMigrationExportBound(
 		uint64(req.GetChunkBytes()), defaultMigrationExportChunkBytes, maxMigrationExportChunkBytes)
@@ -1518,6 +1549,7 @@ func (i *Internal) exportRangeVersionsOptions(req *pb.ExportRangeVersionsRequest
 		req.GetMaxScannedBytes(), chunkBytes*defaultMigrationExportScanFactor, maxMigrationExportScanBytes)
 	startKey, endKey := migrationExportScanBounds(req)
 	opts := store.ExportVersionsOptions{
+		ExcludeLegacyAliases: migrationExportExcludesLegacyAliases(req),
 		StartKey:             startKey,
 		EndKey:               endKey,
 		MinCommitTSExclusive: req.GetMinCommitTs(),

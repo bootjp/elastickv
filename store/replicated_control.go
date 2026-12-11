@@ -70,7 +70,9 @@ func (s *pebbleStore) ApplyReplicatedControlState(ctx context.Context, key, valu
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return false, err
+	}
 	defer s.dbMu.RUnlock()
 	if appliedIndex != 0 {
 		current, present, err := s.readAppliedIndexLocked()

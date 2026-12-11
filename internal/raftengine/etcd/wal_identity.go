@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 )
 
 // WALIdentity is independently provisioned, never inferred from a policy cache.
@@ -78,6 +81,56 @@ func verifyWALIdentity(metadata []byte, expected *WALIdentity) error {
 		return ErrWALIdentity
 	}
 	return nil
+}
+
+// The first two records of each native segment are its CRC and metadata.
+// Resolve only the missing v2 preparation field under exclusive root ownership.
+// The canonical WAL reader subsequently checks the full identity again.
+func receivedPreflightIdentity(dir string, hint *WALIdentity) (*WALIdentity, error) {
+	if hint.PreparationDigest != (raftbootstrap.Digest{}) || !wal.Exist(dir) {
+		return hint, nil
+	}
+	metadata, err := receivedWALMetadata(dir)
+	if err != nil {
+		return nil, err
+	}
+	resolved := *hint
+	if len(metadata) == walPreparationIdentitySize && bytes.HasPrefix(metadata, []byte("EKVWID02")) {
+		copy(resolved.PreparationDigest[:], metadata[walIdentitySize-sha256.Size:walPreparationIdentitySize-sha256.Size])
+	}
+	if err := verifyWALIdentity(metadata, &resolved); err != nil {
+		return nil, err
+	}
+	return &resolved, nil
+}
+
+func receivedWALMetadata(dir string) ([]byte, error) {
+	inv, err := inspectNamespaceWAL(dir)
+	if err != nil {
+		return nil, err
+	}
+	f, err := openBaselineEntry(filepath.Join(dir, inv.segments[0]), 0)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	var metadata []byte
+	found := errors.New("read segment metadata")
+	_, err = decodeReceivedSegment(f, info, 0, func(rec *walpb.Record) error {
+		metadata = rec.Data // decoder requires CRC followed by metadata
+		return found
+	})
+	if errors.Is(err, found) {
+		return metadata, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, ErrWALIdentity
 }
 
 func copyWALIdentity(ids []*WALIdentity) *WALIdentity {

@@ -259,33 +259,25 @@ func normalizeExternalSnapshotRestoreOptions(opts ExternalSnapshotRestoreOptions
 
 func prepareExternalSnapshotRestoreDest(destDataDir string) (string, string, error) {
 	destDataDir = filepath.Clean(destDataDir)
-	if err := ensureExternalRestorePathAbsent(destDataDir, "destination"); err != nil {
-		return "", "", err
+	parent, err := os.OpenRoot(filepath.Dir(destDataDir))
+	if err != nil {
+		return "", "", errors.WithStack(err)
 	}
-	tempDir := destDataDir + ".restore-prep"
-	if err := createExternalRestoreTempDir(tempDir); err != nil {
-		return "", "", err
+	defer parent.Close()
+	name := filepath.Base(destDataDir)
+	if _, err := parent.Lstat(name); err == nil {
+		return "", "", errors.Wrapf(ErrExternalSnapshotRestoreExists, "destination exists: %s", destDataDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", errors.WithStack(err)
 	}
-	return destDataDir, tempDir, nil
-}
-
-func createExternalRestoreTempDir(tempDir string) error {
-	if err := os.Mkdir(tempDir, defaultDirPerm); err != nil {
-		if os.IsExist(err) {
-			return errors.Wrapf(ErrExternalSnapshotRestoreExists, "temporary destination exists: %s", tempDir)
+	const suffix = ".restore-prep"
+	if err := parent.Mkdir(name+suffix, defaultDirPerm); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "", "", errors.Wrapf(ErrExternalSnapshotRestoreExists, "temporary destination exists: %s", destDataDir+suffix)
 		}
-		return errors.WithStack(err)
+		return "", "", errors.WithStack(err)
 	}
-	return nil
-}
-
-func ensureExternalRestorePathAbsent(path string, kind string) error {
-	if _, err := os.Stat(path); err == nil {
-		return errors.Wrapf(ErrExternalSnapshotRestoreExists, "%s exists: %s", kind, path)
-	} else if !os.IsNotExist(err) {
-		return errors.WithStack(err)
-	}
-	return nil
+	return destDataDir, destDataDir + suffix, nil
 }
 
 func writeExternalFSMSnapshotFile(

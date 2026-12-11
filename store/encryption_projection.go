@@ -15,10 +15,12 @@ type EncryptionWriteObservation struct {
 }
 
 func (s *pebbleStore) ObserveEncryptionWritePath() (EncryptionWriteObservation, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return EncryptionWriteObservation{}, err
+	}
 	defer s.dbMu.RUnlock()
 	var out EncryptionWriteObservation
-	if s.db == nil || s.cipher == nil || s.activeStorageKeyID == nil || s.storageEnvelopeActive == nil || s.storageRegistered == nil {
+	if s.cipher == nil || s.activeStorageKeyID == nil || s.storageEnvelopeActive == nil || s.storageRegistered == nil {
 		return out, errors.New("storage encryption observation: incomplete or closed write path")
 	}
 	nf, ok := s.nonceFactory.(*encryption.DeterministicNonceFactory)

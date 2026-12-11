@@ -8,6 +8,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	etcdsnap "go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.uber.org/zap"
 )
@@ -40,8 +40,6 @@ const (
 	// snapshotTokenMagicLen is the number of magic bytes at the start of a token.
 	snapshotTokenMagicLen = 4
 
-	// fsmRestoreReadAhead is the bufio read-ahead size used when restoring .fsm files.
-	fsmRestoreReadAhead = 1 << 20 // 1 MiB
 	// fsmSnapshotCRCReadBufferSize bounds the buffer for checksum-only reads.
 	fsmSnapshotCRCReadBufferSize = 12 << 20 // 12 MiB
 
@@ -279,58 +277,14 @@ func writeFSMSnapshotPayload(snapshot Snapshot, f *os.File) (uint32, error) {
 	return checksum, nil
 }
 
-// openAndRestoreFSMSnapshot opens the .fsm file at path, verifies the CRC, and
-// restores the FSM state in a single streaming pass.
-//
-// Token fail-fast: the on-disk footer is compared to tokenCRC BEFORE fsm.Restore
-// is called to avoid mutating the FSM with corrupt data.
-//
-// Returns typed errors (ErrFSMSnapshotFileCRC, ErrFSMSnapshotTokenCRC, etc.) to
-// allow the caller to take the correct recovery action.
-func openAndRestoreFSMSnapshot(fsm StateMachine, path string, tokenCRC uint32) error {
-	// Open before stat so the size and file content are guaranteed to be
-	// from the same inode (no TOCTOU between os.Stat and os.Open).
-	f, err := os.Open(path)
-	if err != nil {
-		return statFSMFileError(err)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if info.Size() < fsmMinFileSize {
-		return errors.Wrapf(ErrFSMSnapshotTooSmall,
-			"file too small: %d bytes (minimum %d)", info.Size(), fsmMinFileSize)
-	}
-
-	// Fail fast: read footer and compare to tokenCRC before calling fsm.Restore,
-	// so a corrupt token never causes FSM state mutation.
-	footer, err := readFSMFooter(f, info.Size())
+// Verify the complete body before the FSM can replace its backing store.
+func openAndRestoreFSMSnapshot(fsm StateMachine, path string, index uint64, tokenCRC uint32) (err error) {
+	p, err := pinReceivedFile(path, tokenCRC)
 	if err != nil {
 		return err
 	}
-	if footer != tokenCRC {
-		return errors.Wrapf(ErrFSMSnapshotTokenCRC,
-			"path=%s footer=%08x token=%08x", path, footer, tokenCRC)
-	}
-
-	// Seek back to start for the combined restore + CRC verification pass.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return errors.WithStack(err)
-	}
-
-	computed, err := restoreAndComputeCRC(f, info.Size(), fsm)
-	if err != nil {
-		return err
-	}
-	if computed != footer {
-		return errors.Wrapf(ErrFSMSnapshotFileCRC,
-			"path=%s footer=%08x computed=%08x", path, footer, computed)
-	}
-	// footer == tokenCRC was verified above; computed == footer is now confirmed.
-	return nil
+	defer func() { err = errors.Join(err, p.close()) }()
+	return errors.WithStack(restoreSnapshotAt(fsm, index, p.reader()))
 }
 
 // readFSMFooter seeks to the last fsmFooterSize bytes and reads the stored CRC.
@@ -343,24 +297,6 @@ func readFSMFooter(f *os.File, fileSize int64) (uint32, error) {
 		return 0, errors.WithStack(err)
 	}
 	return footer, nil
-}
-
-// restoreAndComputeCRC streams the payload (all bytes except the footer) through
-// a TeeReader that simultaneously feeds fsm.Restore and the CRC accumulator.
-// Returns the computed CRC32C of the payload.
-func restoreAndComputeCRC(f *os.File, fileSize int64, fsm StateMachine) (uint32, error) {
-	payloadSize := fileSize - fsmFooterSize
-	h := crc32.New(crc32cTable)
-	tee := io.TeeReader(io.LimitReader(f, payloadSize), h)
-	br := bufio.NewReaderSize(tee, fsmRestoreReadAhead)
-	if err := fsm.Restore(br); err != nil {
-		return 0, errors.WithStack(err)
-	}
-	// Drain bytes not consumed by fsm.Restore so the CRC covers the full payload.
-	if _, err := io.Copy(io.Discard, br); err != nil {
-		return 0, errors.WithStack(err)
-	}
-	return h.Sum32(), nil
 }
 
 func computeFSMSnapshotPayloadCRC(f *os.File, fileSize int64) (uint32, error) {
@@ -432,8 +368,8 @@ func OpenNewestFSMSnapshotPayload(dataDir string) (io.ReadCloser, bool, error) {
 	if !wal.Exist(walDir) {
 		return nil, false, nil
 	}
-	snapshotter := etcdsnap.New(zap.NewNop(), filepath.Join(dataDir, snapDirName))
-	snapshot, err := loadPersistedSnapshot(zap.NewNop(), walDir, snapshotter)
+	snapDir := filepath.Join(dataDir, snapDirName)
+	snapshot, err := loadPersistedSnapshot(zap.NewNop(), walDir, snapDir)
 	if err != nil {
 		return nil, false, err
 	}
@@ -443,7 +379,7 @@ func OpenNewestFSMSnapshotPayload(dataDir string) (io.ReadCloser, bool, error) {
 	if !isSnapshotToken(snapshot.Data) {
 		return io.NopCloser(bytes.NewReader(snapshot.Data)), true, nil
 	}
-	tok, err := decodeSnapshotToken(snapshot.Data)
+	tok, err := snapshotTokenForMetadata(&snapshot)
 	if err != nil {
 		return nil, false, err
 	}
@@ -587,15 +523,11 @@ func cleanupStaleFSMSnaps(snapDir, fsmSnapDir string, disableStartupCRCCheck boo
 		return err
 	}
 
-	liveIndexes, err := collectLiveSnapIndexes(snapDir)
+	liveIndexes, err := collectVerifiedSnapshotIndexes(snapDir)
 	if err != nil {
-		return err
-	}
-	if liveIndexes == nil {
-		// snapDir does not exist: cannot determine the authoritative live token
-		// set. Skip FSM orphan removal to avoid deleting all .fsm files based
-		// on incomplete information (e.g. misconfigured path or first-boot race).
-		slog.Warn("snapshot directory not found; skipping FSM orphan cleanup", "snap_dir", snapDir)
+		// An unreadable descriptor can still own a payload. Preserve the
+		// files until every retained reference can be verified.
+		slog.Warn("snapshot references uncertain; skipping FSM orphan cleanup", "snap_dir", snapDir, "error", err)
 		return nil
 	}
 
@@ -641,6 +573,7 @@ func prepareFSMSnapshotWriteProtected(
 type snapFileCandidate struct {
 	name       string
 	index      uint64
+	inline     bool
 	restorable bool
 	walValid   bool
 	tokenCRC   uint32
@@ -672,7 +605,10 @@ func purgeOlderSnapshotPairsBeforeWrite(
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	candidates := collectPrewriteSnapCandidates(entries, snapDir, fsmSnapDir, nextIndex, walValidIndexes)
+	candidates, err := collectPrewriteSnapCandidates(entries, snapDir, fsmSnapDir, nextIndex, walValidIndexes)
+	if err != nil {
+		return err
+	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].index == candidates[j].index {
 			return candidates[i].name < candidates[j].name
@@ -680,12 +616,7 @@ func purgeOlderSnapshotPairsBeforeWrite(
 		return candidates[i].index < candidates[j].index
 	})
 
-	retention := keepVerifiedPrewriteSnapshots(fsmSnapDir, candidates)
-	for _, candidate := range candidates {
-		if protectedIndexes[candidate.index] {
-			retention.keep[candidate.name] = true
-		}
-	}
+	retention := prewriteRetention(fsmSnapDir, candidates, protectedIndexes)
 	var combined error
 	combined = errors.CombineErrors(combined, purgeUnretainedPrewriteSnapshots(snapDir, fsmSnapDir, candidates, retention))
 	combined = errors.CombineErrors(combined, removePrewriteFSMOrphansBeforeIndex(
@@ -695,6 +626,24 @@ func purgeOlderSnapshotPairsBeforeWrite(
 		nextIndex,
 	))
 	return errors.WithStack(combined)
+}
+
+func prewriteRetention(fsmSnapDir string, candidates []snapFileCandidate, protectedIndexes map[uint64]bool) prewriteSnapshotRetention {
+	retention := keepVerifiedPrewriteSnapshots(fsmSnapDir, candidates)
+	// Inline Data has no .fsm footer. Keep the newest WAL-backed inline
+	// descriptor independently of the verified file-backed fallback.
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if candidates[i].inline && candidates[i].walValid {
+			retention.keep[candidates[i].name] = true
+			break
+		}
+	}
+	for _, candidate := range candidates {
+		if protectedIndexes[candidate.index] {
+			retention.keep[candidate.name] = true
+		}
+	}
+	return retention
 }
 
 func purgeUnretainedPrewriteSnapshots(
@@ -896,40 +845,69 @@ func collectPrewriteSnapCandidates(
 	fsmSnapDir string,
 	nextIndex uint64,
 	walValidIndexes map[walSnapshotKey]bool,
-) []snapFileCandidate {
+) ([]snapFileCandidate, error) {
 	candidates := make([]snapFileCandidate, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != snapFileExt {
 			continue
 		}
 		term, index := parseSnapFileTermIndex(e.Name())
+		if walValidIndexes != nil && !canonicalPrewriteDescriptor(e, term, index) {
+			return nil, errors.Errorf("unrecognized prewrite snapshot descriptor %s", e.Name())
+		}
 		if index == 0 || index >= nextIndex {
 			continue
 		}
-		restorable, tokenCRC := fsmSnapshotPairRestorable(snapDir, fsmSnapDir, e.Name(), term, index)
-		candidates = append(candidates, snapFileCandidate{
-			name:       e.Name(),
-			index:      index,
-			restorable: restorable,
-			walValid:   walValidIndexes == nil || walValidIndexes[walSnapshotKey{term: term, index: index}],
-			tokenCRC:   tokenCRC,
-		})
+		key := walSnapshotKey{term: term, index: index}
+		walValid := walValidIndexes == nil || walValidIndexes[key]
+		candidate, err := readPrewriteCandidate(snapDir, fsmSnapDir, e.Name(), key, walValidIndexes != nil, walValid)
+		if err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, candidate)
 	}
-	return candidates
+	return candidates, nil
 }
 
-func fsmSnapshotPairRestorable(snapDir, fsmSnapDir, snapName string, term, index uint64) (bool, uint32) {
-	if fsmSnapDir == "" {
-		return false, 0
+func canonicalPrewriteDescriptor(e os.DirEntry, term, index uint64) bool {
+	return e.Type().IsRegular() && e.Name() == (receivedCut{Term: term, Index: index}).name()
+}
+
+func readPrewriteCandidate(snapDir, fsmSnapDir, name string, key walSnapshotKey, strict, walValid bool) (snapFileCandidate, error) {
+	descriptor, err := readRetainedDescriptor(snapDir, name)
+	if errors.Is(err, errStorageWorkInvalidReservation) {
+		return snapFileCandidate{}, err
 	}
-	tok, ok := snapshotTokenFromSnapFile(snapDir, snapName, term, index)
-	if !ok {
-		return false, 0
+	matches := err == nil && descriptor.key == key
+	if strict && !matches {
+		return snapFileCandidate{}, errors.Wrapf(errors.Join(err, ErrFSMSnapshotTokenInvalid), "unverified WAL snapshot descriptor %s", name)
 	}
-	// Prewrite cleanup runs on the snapshot receive hot path before gRPC starts
-	// draining payload chunks. Only do a footer/token check here; full-payload
-	// CRC remains in the actual restore/open paths.
-	return fsmSnapshotFooterMatchesToken(fsmSnapPath(fsmSnapDir, index), tok.CRC32C) == nil, tok.CRC32C
+	var tok snapshotToken
+	if matches && descriptor.token != nil {
+		tok, err = prewriteDescriptorToken(descriptor.token, key.index, name, strict)
+		if err != nil {
+			return snapFileCandidate{}, err
+		}
+	}
+	restorable := prewriteFooterRestorable(fsmSnapDir, key.index, tok)
+	return snapFileCandidate{
+		name: name, index: key.index, restorable: restorable,
+		inline:   matches && descriptor.inline,
+		walValid: walValid, tokenCRC: tok.CRC32C,
+	}, nil
+}
+
+func prewriteFooterRestorable(fsmSnapDir string, index uint64, tok snapshotToken) bool {
+	return tok.Index == index && fsmSnapDir != "" &&
+		fsmSnapshotFooterMatchesToken(fsmSnapPath(fsmSnapDir, index), tok.CRC32C) == nil
+}
+
+func prewriteDescriptorToken(data []byte, index uint64, name string, strict bool) (snapshotToken, error) {
+	tok, err := decodeSnapshotToken(data)
+	if strict && (err != nil || tok.Index != index) {
+		return snapshotToken{}, errors.Wrapf(ErrFSMSnapshotTokenInvalid, "unverified WAL snapshot token %s", name)
+	}
+	return tok, nil
 }
 
 func fsmSnapshotFooterMatchesToken(path string, tokenCRC uint32) error {
@@ -956,21 +934,6 @@ func fsmSnapshotFooterMatchesToken(path string, tokenCRC uint32) error {
 			"path=%s footer=%08x token=%08x", path, footer, tokenCRC)
 	}
 	return nil
-}
-
-func snapshotTokenFromSnapFile(snapDir, snapName string, term, index uint64) (snapshotToken, bool) {
-	snapshot, err := etcdsnap.Read(zap.NewNop(), filepath.Join(snapDir, snapName))
-	if err != nil {
-		return snapshotToken{}, false
-	}
-	if snapshot.GetMetadata().GetTerm() != term || snapshot.GetMetadata().GetIndex() != index || !isSnapshotToken(snapshot.Data) {
-		return snapshotToken{}, false
-	}
-	tok, err := decodeSnapshotToken(snapshot.Data)
-	if err != nil || tok.Index != index {
-		return snapshotToken{}, false
-	}
-	return tok, true
 }
 
 func removeStaleFSMFilesBelowIndex(
@@ -1012,10 +975,16 @@ func shouldRemoveStaleFSMBelowIndex(
 }
 
 func removeFSMTmpOrphans(fsmSnapDir string) error {
-	// Use os.ReadDir + strings.HasSuffix instead of filepath.Glob to avoid
-	// misinterpretation of special characters (e.g. '[', ']') in fsmSnapDir
-	// that glob treats as pattern syntax.
-	entries, err := os.ReadDir(fsmSnapDir)
+	// Enumerate and unlink names relative to the same directory.
+	root, err := os.OpenRoot(fsmSnapDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return errors.WithStack(err)
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -1025,7 +994,7 @@ func removeFSMTmpOrphans(fsmSnapDir string) error {
 	var combined error
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), fsmTmpFileSuffix) {
-			if removeErr := os.Remove(filepath.Join(fsmSnapDir, e.Name())); removeErr != nil && !os.IsNotExist(removeErr) {
+			if removeErr := root.Remove(e.Name()); removeErr != nil && !os.IsNotExist(removeErr) {
 				combined = errors.CombineErrors(combined, errors.WithStack(removeErr))
 			}
 		}
@@ -1101,10 +1070,10 @@ func removeWithWarn(path, label string) {
 // A crash between snap-remove and fsm-remove leaves a .fsm with no token:
 // treated as an orphan on next startup by cleanupStaleFSMSnaps.
 func purgeOldSnapshotFiles(snapDir, fsmSnapDir string) error {
-	return purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir, nil)
+	return purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir, 0, nil)
 }
 
-func purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir string, protected map[uint64]bool) error {
+func purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir string, selected uint64, protected map[uint64]bool) error {
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1128,7 +1097,10 @@ func purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir string, protected map[ui
 	}
 	var combined error
 	for _, name := range snaps[:len(snaps)-maxKeep] {
-		if protected[parseSnapFileIndex(name)] {
+		// Orphan descriptors can sort ahead of the latest WAL cut. Keep
+		// every name sharing its payload index through the next durable cut.
+		index := parseSnapFileIndex(name)
+		if (selected != 0 && index == selected) || protected[index] {
 			continue
 		}
 		if err := purgeSnapPair(snapDir, fsmSnapDir, name); err != nil {

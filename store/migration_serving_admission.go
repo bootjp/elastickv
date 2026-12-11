@@ -129,6 +129,9 @@ func (s *pebbleStore) MigrationServingAdmissionState(ctx context.Context) (Migra
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	if s.restoreFence != nil {
+		return MigrationServingState{}, s.restoreFence
+	}
 	if sc := s.raftEntryScopeFrom(ctx); sc != nil && len(sc.readiness) != 0 {
 		return s.migrationAdmission.view(mergedEntryReadiness(s.migrationReadinessCache, sc.readiness)), nil
 	}
@@ -155,6 +158,9 @@ func (s *pebbleStore) MigrationServingSummary(ctx context.Context) (MigrationSer
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	if s.restoreFence != nil {
+		return MigrationServingSummary{}, s.restoreFence
+	}
 	view := s.migrationAdmission.withReadiness(s.migrationReadinessCache)
 	if sc := s.raftEntryScopeFrom(ctx); sc != nil {
 		view.Present = view.Present || len(sc.readiness) != 0

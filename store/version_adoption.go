@@ -12,7 +12,9 @@ const versionAdoptionMetadataKey = "version-adoption/v1"
 const versionAdoptionSchema byte = 1
 
 func (s *pebbleStore) VersionAdoptionReady(ctx context.Context) error {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	if s.versionRetirementFor(ctx).adoptionEpoch == 0 {
 		return errors.WithStack(ErrVersionRetirementUnavailable)
@@ -101,9 +103,11 @@ func stageVersionAdoptionEpoch(ctx context.Context, metadata RaftControlMetadata
 func (s *pebbleStore) StageVersionAdoptionActivation(ctx context.Context) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return scope.fail(err)
+	}
 	state := s.versionRetirementFor(ctx)
 	s.dbMu.RUnlock()
 	if state.adoptionEpoch != 0 {

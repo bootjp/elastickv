@@ -10,6 +10,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTSORestoreRejectsPendingFloorBelowRetainedAllocation(t *testing.T) {
+	t.Parallel()
+	source := NewTSOStateMachine(nil)
+	require.Nil(t, source.Apply(marshalTSOAllocationFloor(100)))
+	require.Nil(t, source.Apply(marshalTSOCutover()))
+	require.Nil(t, source.Apply(marshalTSOPendingPhaseD(100)))
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snapshot.WriteTo(&image)
+	require.NoError(t, err)
+
+	for _, withContext := range []bool{false, true} {
+		target := NewTSOStateMachine(nil)
+		require.Nil(t, target.Apply(marshalTSOAllocationFloor(120)))
+		require.Nil(t, target.Apply(marshalTSOCutover()))
+		if withContext {
+			err = target.RestoreWithContext(t.Context(), bytes.NewReader(image.Bytes()), raftengine.SnapshotRestoreOptions{Origin: raftengine.SnapshotRestoreRaft})
+		} else {
+			err = target.Restore(bytes.NewReader(image.Bytes()))
+		}
+		require.ErrorIs(t, err, ErrTSOStateMachineInvalidEntry)
+		require.EqualValues(t, 120, target.AllocationFloor())
+		require.Zero(t, target.PendingPhaseDFloor())
+	}
+}
+
 type testPhaseDGate struct {
 	checks     int
 	checkErr   error

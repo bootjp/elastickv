@@ -13,9 +13,13 @@ type ActivationCommand struct {
 	Witness   Witness
 	Manifest  BaselineManifest
 	Readiness PreparedCertificate
+	Proof     *SlotProof
 }
 
 func EncodeActivationCommand(command ActivationCommand) ([]byte, error) {
+	if command.Proof != nil {
+		return encodeSlotPublication(command)
+	}
 	manifest, err := MarshalBaselineManifest(command.Manifest)
 	if err != nil {
 		return nil, err
@@ -53,6 +57,10 @@ func ParseActivationCommand(payload []byte) (ActivationCommand, bool, error) {
 		!bytes.Equal(payload[1:3], controlMagic[:]) ||
 		int(binary.BigEndian.Uint32(payload[5:9])) != len(payload)-controlHeaderSize {
 		return ActivationCommand{}, true, errors.WithStack(ErrInvalid)
+	}
+	if payload[3] == slotPublicationVersion {
+		command, err := parseSlotPublication(payload[controlHeaderSize:])
+		return command, true, err
 	}
 	if payload[3] != controlVersion {
 		return ActivationCommand{}, true, errors.WithStack(ErrUnsupported)

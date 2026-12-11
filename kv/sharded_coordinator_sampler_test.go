@@ -8,7 +8,6 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/keyviz"
 	pb "github.com/bootjp/elastickv/proto"
-	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,10 +70,10 @@ func TestShardedCoordinatorObservesEveryDispatchedMutation(t *testing.T) {
 		},
 	}))
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "kv-sampler-g1", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
-	s2 := store.NewMVCCStore()
+	s2 := newNativeRaftTestStore(t)
 	r2, stop2 := newSingleRaft(t, "kv-sampler-g2", NewKvFSMWithHLC(s2, NewHLC()))
 	t.Cleanup(stop2)
 
@@ -206,7 +205,7 @@ func TestShardedCoordinatorWithoutSamplerStaysSafe(t *testing.T) {
 			engine := distribution.NewEngine()
 			engine.UpdateRoute([]byte("a"), nil, 1)
 
-			s1 := store.NewMVCCStore()
+			s1 := newNativeRaftTestStore(t)
 			r1, stop1 := newSingleRaft(t, "kv-sampler-nilsafe-"+tc.name, NewKvFSMWithHLC(s1, NewHLC()))
 			t.Cleanup(stop1)
 			groups := map[uint64]*ShardGroup{
@@ -240,7 +239,7 @@ func TestShardedCoordinatorObservesLeaseAndLinearizableReads(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte("a"), nil, 1)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "kv-sampler-read", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
 	groups := map[uint64]*ShardGroup{
@@ -276,7 +275,7 @@ func TestShardedCoordinatorKeyVizLabelGate(t *testing.T) {
 	ctx := context.Background()
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte("a"), nil, 1)
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "kv-sampler-label-gate", NewKvFSMWithHLC(st, NewHLC()))
 	t.Cleanup(stop)
 	groups := map[uint64]*ShardGroup{
@@ -332,7 +331,7 @@ func TestShardedCoordinatorSkipsObserveForLeadershipChecks(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte("a"), nil, 1)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "kv-sampler-leadership", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
 	groups := map[uint64]*ShardGroup{

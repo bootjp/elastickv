@@ -182,7 +182,7 @@ func TestInternalExportRangeVersionsExcludesPeerLocalChunkBlobsFromUserFamily(t 
 	require.Empty(t, stream.responses[0].GetVersions())
 }
 
-func TestInternalExportRangeVersionsUsesValueAwareLegacyListDeltaRouteFilter(t *testing.T) {
+func TestInternalExportRangeVersionsRejectsLegacyListAlias(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -203,11 +203,8 @@ func TestInternalExportRangeVersionsUsesValueAwareLegacyListDeltaRouteFilter(t *
 		RangeEnd:        testPrefixScanEnd([]byte(store.LegacyListMetaDeltaPrefix)),
 		MaxScannedBytes: 1 << 20,
 	}, stream)
-	require.NoError(t, err)
-	require.Len(t, stream.responses, 1)
-	require.Equal(t, []*pb.MVCCVersion{
-		{Key: key, CommitTs: 10, Value: value, KeyFamily: distribution.MigrationFamilyLegacyListMetaDelta},
-	}, stream.responses[0].GetVersions())
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Empty(t, stream.responses)
 }
 
 func TestInternalExportRangeVersionsUsesAppliedReadFence(t *testing.T) {
@@ -829,7 +826,7 @@ func TestInternalPromoteStagedVersionsRejectsInvalidCursorBeforePropose(t *testi
 	}
 }
 
-func TestInternalPromoteStagedVersionsAppliesStoreBatch(t *testing.T) {
+func TestInternalPromotionRequiresBracketProofForStagedRow(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -853,18 +850,14 @@ func TestInternalPromoteStagedVersionsAppliesStoreBatch(t *testing.T) {
 		JobId:       7,
 		MaxVersions: 10,
 	})
-	require.NoError(t, err)
-	require.True(t, resp.GetDone())
-	require.Equal(t, uint64(1), resp.GetPromotedRows())
-	require.Equal(t, uint64(30), resp.GetMaxPromotedTs())
-	require.Equal(t, before+1, proposer.calls)
-
-	got, err := st.GetAt(ctx, []byte("k"), 30)
+	require.Nil(t, resp)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, before, proposer.calls)
+	_, err = st.GetAt(ctx, []byte("k"), 30)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	got, err := st.GetAt(ctx, staged, 30)
 	require.NoError(t, err)
 	require.Equal(t, []byte("v"), got)
-	_, err = st.GetAt(ctx, staged, 30)
-	require.ErrorIs(t, err, store.ErrKeyNotFound)
-	require.GreaterOrEqual(t, clock.Current(), uint64(30))
 }
 
 // Storage accepts values well past the internal gRPC message limit, and the
@@ -1037,4 +1030,53 @@ func TestInternalCleanupMigrationRejectsWhenOpcodeGateClosed(t *testing.T) {
 	require.Nil(t, resp)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Zero(t, proposer.calls)
+}
+
+func TestCleanupMigrationRefusesLegacyAliasBeforeProposal(t *testing.T) {
+	prefix := []byte(store.LegacyListMetaDeltaPrefix)
+	for _, family := range []uint32{distribution.MigrationFamilyUser, distribution.MigrationFamilyLegacyListMetaDelta} {
+		proposer := &applyingMigrationProposer{}
+		internal := NewInternalWithEngine(nil, mockInternalLeader{}, nil, nil, WithInternalMigrationProposer(proposer))
+		_, err := internal.CleanupMigration(t.Context(), &pb.CleanupMigrationRequest{
+			JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, KeyFamily: family,
+			RangeStart: prefix, RangeEnd: store.PrefixScanEnd(prefix), RouteStart: []byte("m"), RouteEnd: []byte("z"),
+			RequiresRouteKeyCheck: family == distribution.MigrationFamilyLegacyListMetaDelta,
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.Zero(t, proposer.calls)
+	}
+}
+
+func TestInternalPromotionRefusesEmptyAcknowledgedLegacyBracket(t *testing.T) {
+	st := store.NewMVCCStore()
+	_, err := st.ImportVersions(t.Context(), store.ImportVersionsOptions{JobID: 7, BracketID: uint64(distribution.MigrationFamilyLegacyListMetaDelta), BatchSeq: 1})
+	require.NoError(t, err)
+	proposer := &applyingMigrationProposer{fsm: kv.NewKvFSMWithHLC(st, kv.NewHLC())}
+	internal := NewInternalWithEngine(nil, mockInternalLeader{}, nil, nil, WithInternalStore(st), WithInternalMigrationProposer(proposer), WithInternalMigrationPromoteGate(func(context.Context) error { return nil }))
+	activateInternalMigrationTestNamespace(t, internal, proposer)
+	before := proposer.calls
+	_, err = internal.PromoteStagedVersions(t.Context(), &pb.PromoteStagedVersionsRequest{JobId: 7})
+	require.ErrorContains(t, err, store.ErrLegacyAliasMigration.Error())
+	require.Equal(t, before, proposer.calls)
+}
+
+func TestCleanupMigrationPrivateNonOwnerClearCannotAuthorizeProposal(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	proposer := &applyingMigrationProposer{fsm: kv.NewKvFSMWithHLC(st, nil)}
+	internal := NewInternalWithEngine(nil, mockInternalLeader{}, nil, nil, WithInternalStore(st), WithInternalMigrationProposer(proposer))
+	activateInternalMigrationTestNamespace(t, internal, proposer)
+	ownership, ok := st.(store.MigrationOwnershipStore)
+	require.True(t, ok)
+	require.NoError(t, ownership.ClearMigrationStateWithOwnership(ctx, store.MigrationOwnershipState{
+		Generation: "0123456789abcdef", JobID: 7, LocalGroupID: 2, OwnerGroupID: 1, Role: store.MigrationNonOwner,
+		ConfigurationIndex: 9, CatalogVersion: 2, RouteID: 1, DescriptorHash: make([]byte, 32), WriteFloorKnown: true,
+	}, proposer.index+1))
+	before := proposer.calls
+	prefix := distribution.MigrationStagedDataKeyPrefix(7)
+	_, err := internal.CleanupMigration(ctx, &pb.CleanupMigrationRequest{JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
+		RangeStart: prefix, RangeEnd: store.PrefixScanEnd(prefix), KeyFamily: distribution.MigrationFamilyUser})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, store.ErrMigrationCleanupCutover.Error())
+	require.Equal(t, before, proposer.calls)
 }

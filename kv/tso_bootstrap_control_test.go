@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -100,8 +101,8 @@ func TestTSOControlSnapshotCarriesCompleteState(t *testing.T) {
 			_, err = snapshot.WriteTo(&image)
 			require.NoError(t, err)
 			require.NoError(t, snapshot.Close())
-			require.NoError(t, f.Restore(bytes.NewReader(image.Bytes())))
-			require.Equal(t, uint64(100), f.AllocationFloor(), "restore must replace, not merge newer scalars")
+			require.ErrorIs(t, f.Restore(bytes.NewReader(image.Bytes())), ErrTSODurableBacking)
+			require.Equal(t, uint64(200), f.AllocationFloor())
 			require.Equal(t, int64(123), f.ceilingMs.Load())
 			require.True(t, f.CutoverActive())
 			require.True(t, f.PhaseDActive())
@@ -116,7 +117,7 @@ func TestTSOControlSnapshotCarriesCompleteState(t *testing.T) {
 			require.Equal(t, f.AllocationFloor(), reloaded.AllocationFloor())
 			require.Equal(t, f.AppliedConfigurationIndex(), reloaded.AppliedConfigurationIndex())
 			require.Error(t, f.Restore(bytes.NewReader(make([]byte, tsoSnapshotV1Len))))
-			require.Equal(t, uint64(100), f.AllocationFloor())
+			require.Equal(t, uint64(200), f.AllocationFloor())
 		})
 	}
 }
@@ -144,6 +145,50 @@ func TestTSOControlRejectMalformedSnapshotBeforeSwap(t *testing.T) {
 			reloaded, err := NewDurableTSOStateMachine(nil, b)
 			require.NoError(t, err)
 			require.Equal(t, uint64(100), reloaded.AllocationFloor())
+		})
+	}
+}
+
+func TestTSOControlCaptureAndRestoreAtNativeIndex(t *testing.T) {
+	for name, factory := range tsoControlStores(t) {
+		t.Run(name, func(t *testing.T) {
+			b := tsoTestBacking(t, factory(t))
+			f, err := NewDurableTSOStateMachine(nil, b)
+			require.NoError(t, err)
+			guard := &GuardedTSOStateMachine{TSOStateMachine: f}
+			require.Nil(t, f.ApplyWithControl(t.Context(), 8, marshalTSOAllocationFloor(80), nil))
+			at8, err := guard.CaptureOwnerSnapshotAt(8)
+			if name == "memory" { // This backing cannot attest a durable marker.
+				require.ErrorIs(t, err, ErrTSODurableBacking)
+				return
+			}
+			require.NoError(t, err)
+			var stale bytes.Buffer
+			_, err = at8.WriteTo(&stale)
+			require.NoError(t, err)
+			require.NoError(t, at8.Close())
+			require.Nil(t, f.ApplyWithControl(t.Context(), 9, marshalTSOAllocationFloor(90), nil))
+			require.ErrorIs(t, guard.RestoreAt(10, bytes.NewReader(stale.Bytes())), ErrTSODurableBacking)
+			require.ErrorIs(t, RestoreTSOControlBacking(b, 10, bytes.NewReader(stale.Bytes())), ErrTSODurableBacking)
+			reopened, err := NewDurableTSOStateMachine(nil, b)
+			require.NoError(t, err)
+			require.EqualValues(t, 90, reopened.AllocationFloor())
+			reader, ok := b.(raftengine.AppliedIndexReader)
+			require.True(t, ok)
+			index, present, err := reader.LastAppliedIndex()
+			require.NoError(t, err)
+			require.True(t, present)
+			require.EqualValues(t, 9, index)
+			_, err = guard.CaptureOwnerSnapshotAt(8)
+			require.ErrorIs(t, err, ErrTSODurableBacking)
+			at10, err := guard.CaptureOwnerSnapshotAt(10) // entry 10 was a Raft no-op.
+			require.NoError(t, err)
+			var current bytes.Buffer
+			_, err = at10.WriteTo(&current)
+			require.NoError(t, err)
+			require.NoError(t, at10.Close())
+			require.NoError(t, guard.RestoreAt(10, &current))
+			require.EqualValues(t, 90, guard.AllocationFloor())
 		})
 	}
 }

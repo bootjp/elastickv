@@ -87,7 +87,7 @@ func TestSplitJobAbandonRestoresSourceBeforeUnavailableTarget(t *testing.T) {
 					require.Empty(t, states, "a proven source recovers without waiting for the target")
 					require.Nil(t, abandonedSplitJobFencedRoute(snapshot.Routes, job))
 					require.Equal(t, splitCleanupDoneCursor, job.SourceCutoverAckCursor)
-					require.ErrorContains(t, server.abandonSplitJob(ctx, job), "target offline")
+					require.ErrorIs(t, server.abandonSplitJob(ctx, job), errSplitMigrationVoterBarrierIncomplete, "the target must attest abandonment before any staged rows are removed")
 				} else {
 					require.Len(t, states, 1, "an unproven voter must retain the source guard")
 					require.NotNil(t, abandonedSplitJobFencedRoute(snapshot.Routes, job))

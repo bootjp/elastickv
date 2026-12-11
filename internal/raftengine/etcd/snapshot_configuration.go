@@ -69,11 +69,11 @@ func (e *Engine) ensureSnapshotConfigurationHistory() error {
 	if len(e.snapshotConfigurations.entries) != 0 {
 		return nil
 	}
-	snapshot, err := e.storage.Snapshot()
+	ref, err := installedSnapshotReference(e.storage)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	e.snapshotConfigurations.reset(snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetConfState())
+	e.snapshotConfigurations.reset(ref.metadata.GetIndex(), ref.metadata.GetConfState())
 	return nil
 }
 
@@ -102,11 +102,11 @@ func (e *Engine) snapshotConfigurationAt(index uint64) (*raftpb.ConfState, error
 	if err := e.ensureSnapshotConfigurationHistory(); err != nil {
 		return nil, err
 	}
-	current, err := e.storage.Snapshot()
+	current, err := installedSnapshotReference(e.storage)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	e.snapshotConfigurations.pruneThrough(current.GetMetadata().GetIndex())
+	e.snapshotConfigurations.pruneThrough(current.metadata.GetIndex())
 	return e.snapshotConfigurations.at(index)
 }
 
@@ -123,7 +123,7 @@ func (e *Engine) captureLocalSnapshotRequest(index uint64) (snapshotRequest, err
 	if err != nil {
 		return snapshotRequest{}, err
 	}
-	snapshot, err := e.captureLocalSnapshot()
+	snapshot, err := e.captureLocalSnapshot(index)
 	if err != nil {
 		return snapshotRequest{}, errors.WithStack(err)
 	}

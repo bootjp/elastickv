@@ -60,7 +60,7 @@ func TestEngineStoragePipelineControlIngressSurvivesBulkPressure(t *testing.T) {
 		bytes, items := p.priorityIngressBudget.usage()
 		require.Positive(t, bytes)
 		require.Equal(t, 1, items)
-		input.permit.Release()
+		input.release()
 	}
 	bytes, items := p.priorityIngressBudget.usage()
 	require.Zero(t, bytes)

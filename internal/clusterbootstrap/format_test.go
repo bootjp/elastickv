@@ -54,7 +54,7 @@ func TestPublishedBootstrapMarkerRejectsLegacyEngineBeforeFactory(t *testing.T) 
 	_, _, err = noderuntime.ReadRaftEngineMarker(marker)
 	require.ErrorIs(t, err, noderuntime.ErrUnsupportedRaftEngine)
 	factory := &bootstrapFormatFactory{}
-	runtime, err := noderuntime.BuildRuntimeForGroup("n1", noderuntime.GroupSpec{ID: 1}, base, false, true, nil, nil, nil, nil, factory, false)
+	runtime, err := noderuntime.BuildRuntimeForGroup("n1", noderuntime.GroupSpec{ID: 1}, base, false, true, nil, nil, nil, nil, factory, false, nil)
 	require.ErrorIs(t, err, noderuntime.ErrUnsupportedRaftEngine)
 	require.Nil(t, runtime)
 	require.Zero(t, factory.creates)

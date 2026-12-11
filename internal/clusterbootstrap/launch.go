@@ -51,23 +51,38 @@ func LoadProtectedBootstrapDomain(raftID, baseDir string, groups []noderuntime.G
 		return nil, nil, err
 	}
 	specs := make(map[uint64]*GroupBootstrapSpec, len(groups))
-	var cluster raftbootstrap.UUID
 	for _, group := range groups {
 		spec, err := LoadGroupBootstrapSpec(raftID, group, noderuntime.GroupDataDir(baseDir, raftID, group.ID, multi), bootstrapCfg.PeerConfigDir)
 		if err != nil {
 			return nil, nil, err
 		}
-		specs[group.ID], cluster = spec, spec.Intent.Identity.Cluster
+		specs[group.ID] = spec
+	}
+	domain, err := BuildLoadedBootstrapDomain(specs, groups, bootstrapCfg, encWiring...)
+	return specs, domain, err
+}
+
+func BuildLoadedBootstrapDomain(specs map[uint64]*GroupBootstrapSpec, groups []noderuntime.GroupSpec, bootstrapCfg noderuntime.BootstrapConfig, encWiring ...encryptionwiring.WriteWiring) (*BootstrapDomain, error) {
+	if bootstrapCfg.PeerConfigDir == "" {
+		return nil, nil
+	}
+	var cluster raftbootstrap.UUID
+	for _, group := range groups {
+		spec := specs[group.ID]
+		if spec == nil || cluster != (raftbootstrap.UUID{}) && cluster != spec.Intent.Identity.Cluster {
+			return nil, errors.New("protected groups must share a configured cluster identity")
+		}
+		cluster = spec.Intent.Identity.Cluster
 	}
 	domain, err := NewBootstrapDomain(cluster, groups, bootstrapCfg.Encryption, encWiring...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := attachBootstrapDomain(specs, domain, bootstrapCfg.ServiceTokenFiles); err != nil {
 		domain.Admission.Close()
-		return nil, nil, err
+		return nil, err
 	}
-	return specs, domain, nil
+	return domain, nil
 }
 
 func attachBootstrapDomain(specs map[uint64]*GroupBootstrapSpec, domain *BootstrapDomain, serviceTokenFiles []string) error {

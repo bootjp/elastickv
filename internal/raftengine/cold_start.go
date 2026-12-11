@@ -20,15 +20,16 @@ package raftengine
 //     the full restore re-did).
 //
 //   - RestoreFallback: the strictly-additive fallback path — the
-//     FSM did not expose AppliedIndexReader, LastAppliedIndex
-//     reported the meta key missing, or it returned an error. The
+//     FSM did not expose AppliedIndexReader or LastAppliedIndex
+//     reported the meta key missing. The
 //     full restore runs but the skip was never even attempted.
 //     `reason` carries a stable short label so Prometheus can
 //     surface why the optimisation could not engage:
 //
 //     not_reader   — FSM does not implement AppliedIndexReader
 //     missing_meta — meta key absent (pre-upgrade fsm.db)
-//     read_err     — LastAppliedIndex returned an error
+//
+// A durable marker read error stops recovery before the observer is called.
 //
 // Implementations MUST NOT block; the engine calls these on the
 // cold-start critical path. Treat all label/string arguments as

@@ -39,6 +39,16 @@ func (i *Internal) validateMigrationCleanupAdmission(ctx context.Context, req *p
 	if err := kv.RequireMigrationNamespaceAdmission(ctx, i.store); err != nil {
 		return errors.WithStack(err)
 	}
+	if req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
+		return nil
+	}
+	return i.checkVersionCleanupAuthority(ctx, req)
+}
+
+func (i *Internal) checkVersionCleanupAuthority(ctx context.Context, req *pb.CleanupMigrationRequest) error {
+	if err := kv.CheckMigrationCleanupAuthority(ctx, i.store, i.migrationExportGroupID, req); err != nil {
+		return errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
+	}
 	return nil
 }
 

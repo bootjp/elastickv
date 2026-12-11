@@ -208,7 +208,7 @@ func normalizeExportVersionsOptions(opts ExportVersionsOptions) ExportVersionsOp
 }
 
 func exportUsesSparseScanBudget(opts ExportVersionsOptions) bool {
-	return opts.AcceptKey != nil ||
+	return opts.ExcludeLegacyAliases || opts.AcceptKey != nil ||
 		opts.AcceptVersion != nil ||
 		opts.MaxCommitTSInclusive != 0 ||
 		opts.MinCommitTSExclusive != 0 ||
@@ -473,6 +473,9 @@ func (s *mvccStore) ExportVersions(ctx context.Context, opts ExportVersionsOptio
 func (s *mvccStore) exportVersionsLocked(ctx context.Context, opts ExportVersionsOptions, pos exportCursorPosition) (ExportVersionsResult, error) {
 	if !opts.includeRetired {
 		opts.retirement = &s.versionRetirement
+		if err := opts.checkLegacyExport(); err != nil {
+			return ExportVersionsResult{}, err
+		}
 	}
 	result := newExportVersionsResult(opts.MaxVersions)
 	it := s.entryTreeIterator()
@@ -602,7 +605,7 @@ func appendMemoryExportVersion(
 	if shouldSkipMigrationExportKey(key) {
 		return exportCursorTagScanned, false
 	}
-	if opts.AcceptKey != nil && !opts.AcceptKey(key) {
+	if opts.excludesExportKey(key) {
 		return exportCursorTagScanned, false
 	}
 	if opts.MaxCommitTSInclusive != 0 && version.TS > opts.MaxCommitTSInclusive {
@@ -846,4 +849,14 @@ func (s *mvccStore) RetireMigration(ctx context.Context, jobID uint64) error {
 
 func (s *mvccStore) RetireMigrationRaft(ctx context.Context, jobID, _ uint64) error {
 	return s.RetireMigration(ctx, jobID)
+}
+
+func (s *mvccStore) MigrationImportBracketPresent(ctx context.Context, job, bracket uint64) (bool, error) {
+	if staged := s.memoryEntryStore(ctx); staged != nil {
+		return staged.MigrationImportBracketPresent(ctx, job, bracket)
+	}
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	_, ok := s.migrationAcks[migrationAckID{jobID: job, bracketID: bracket}]
+	return ok, nil
 }

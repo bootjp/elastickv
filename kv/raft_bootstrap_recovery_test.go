@@ -23,6 +23,7 @@ func TestLoadAppliedBootstrapPolicyFromProtectedFSM(t *testing.T) {
 		wantError bool
 	}{
 		{name: "matching"},
+		{name: "changed-generation-at-activation", change: func(p *raftbootstrap.PolicyRecord) { p.ActivationIndex, p.Generation = 7, 2 }, wantError: true},
 		{name: "wrong-identity", change: func(p *raftbootstrap.PolicyRecord) { p.Identity.Group++ }, wantError: true},
 		{name: "future-activation", change: func(p *raftbootstrap.PolicyRecord) { p.ActivationIndex = 8 }, wantError: true},
 	} {

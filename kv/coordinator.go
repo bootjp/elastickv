@@ -89,20 +89,11 @@ func (c *Coordinate) TimestampAllocator() TimestampAllocator {
 	return c.tsAllocator
 }
 
-// LeaseReadObserver records lease-read fast-path vs slow-path outcomes
-// without coupling kv to a concrete monitoring backend. It is called once
-// per LeaseRead invocation that actually evaluates the lease (the initial
-// type-assertion/LeaseDuration==0 short-circuits are NOT counted because
-// they indicate the engine does not participate in lease reads at all).
-//
-// Implementations MUST be safe for concurrent use and MUST NOT block; the
-// observer is invoked on the Redis GET hot path.
+// LeaseReadObserver records whether a read used a cached lease.
+// Coordinate reports a miss for each fresh quorum read. Sharded callers
+// report outcomes when their engine participates in lease evaluation.
+// Implementations run on the read path and must be concurrent and nonblocking.
 type LeaseReadObserver interface {
-	// ObserveLeaseRead is called with hit=true when the lease fast path
-	// served the read from local AppliedIndex, or hit=false when the
-	// coordinator fell back to a full LinearizableRead (expired lease,
-	// engine reported non-leader, or leader-loss callback raced with
-	// the request).
 	ObserveLeaseRead(hit bool)
 }
 
@@ -189,24 +180,9 @@ func NewCoordinatorWithEngine(txm Transactional, engine raftengine.Engine, opts 
 	for _, opt := range opts {
 		opt(c)
 	}
-	// Resolve the optional LeaseProvider capability once here so the
-	// LeaseRead / refreshLeaseAfterDispatch hot paths test a cached
-	// field instead of repeating the interface type assertion per call.
-	// engine is never reassigned after construction, so the cached value
-	// stays valid for the Coordinate's lifetime.
-	// Register a leader-loss hook so the lease is invalidated the instant
-	// the engine notices a state transition out of the leader role,
-	// rather than waiting for wall-clock expiry of the current lease.
-	// Keep the deregister func so Close() can release the callback
-	// slot; owners with a shorter lifetime than the engine (tests,
-	// one-shot tools) MUST call Close() to avoid leaking a closure
-	// pointing into this Coordinate.
+	// A leader transition invalidates the local timestamp window.
 	if lp, ok := engine.(raftengine.LeaseProvider); ok {
-		c.lp = lp
-		c.deregisterLeaseCb = lp.RegisterLeaderLossCallback(func() {
-			c.lease.invalidate()
-			c.invalidateTimestampWindow()
-		})
+		c.deregisterLeaseCb = lp.RegisterLeaderLossCallback(c.invalidateTimestampWindow)
 	}
 	return c
 }
@@ -249,22 +225,13 @@ type Coordinate struct {
 	operationAdmission OperationAdmission
 	transactionManager Transactional
 	engine             raftengine.Engine
-	// lp caches the engine's optional LeaseProvider capability so the
-	// LeaseRead hot path (and refreshLeaseAfterDispatch) test a single
-	// field for nil instead of performing an interface type assertion on
-	// every call. It is set once in NewCoordinatorWithEngine and is nil
-	// when the engine does not implement raftengine.LeaseProvider. The
-	// engine field is never reassigned after construction, so this stays
-	// in sync without a lock.
-	lp    raftengine.LeaseProvider
-	clock *HLC
+	clock              *HLC
 	// tsAllocator is an optional TSO-backed timestamp source. It is used only
 	// on the leader-side allocation path; follower redirects continue to leave
 	// timestamps blank so the eventual leader allocates them.
 	tsAllocator TimestampAllocator
 	connCache   GRPCConnCache
 	log         *slog.Logger
-	lease       leaseState
 	// hlcRenewalBlocked lets startup code temporarily suppress background HLC
 	// lease proposals while another startup-only Raft mutation must run first.
 	hlcRenewalBlocked func() bool
@@ -850,29 +817,10 @@ func (c *Coordinate) dispatchAdmitted(ctx context.Context, reqs *OperationGroup[
 		reqs.CommitTS = 0
 	}
 
-	// Sample the clock AND the lease generation BEFORE dispatching.
-	//   * dispatchStart: any real quorum confirmation happens at or
-	//     after this instant, so using it as the lease-extension base
-	//     is strictly conservative (window can only be SHORTER than
-	//     the actual safety window, never longer). Sampled from the
-	//     monotonic-raw clock so NTP slew/step cannot push the lease
-	//     past its true safety window (see internal/monoclock).
-	//   * expectedGen: if a leader-loss callback fires between this
-	//     sample and the post-dispatch extend, the generation will
-	//     have advanced; extend(expectedGen) will see the mismatch
-	//     and refuse to resurrect the lease. Capturing gen INSIDE
-	//     extend would observe the post-invalidate value as current.
-	dispatchStart := monoclock.Now()
-	expectedGen := c.lease.generation()
-	var resp *CoordinateResponse
-	var err error
 	if reqs.IsTxn {
-		resp, err = c.dispatchTxn(ctx, reqs.Elems, reqs.ReadKeys, reqs.StartTS, reqs.CommitTS, reqs.PrevCommitTS, reqs.ObservedRouteVersion, reqs.KeyVizLabel, reqs.PrimaryKey)
-	} else {
-		resp, err = c.dispatchRaw(ctx, reqs.Elems, reqs.KeyVizLabel, reqs.OperationID)
+		return c.dispatchTxn(ctx, reqs.Elems, reqs.ReadKeys, reqs.StartTS, reqs.CommitTS, reqs.PrevCommitTS, reqs.ObservedRouteVersion, reqs.KeyVizLabel, reqs.PrimaryKey)
 	}
-	c.refreshLeaseAfterDispatch(resp, err, dispatchStart, expectedGen)
-	return resp, err
+	return c.dispatchRaw(ctx, reqs.Elems, reqs.KeyVizLabel, reqs.OperationID)
 }
 
 // isTransientLeaderError reports whether err is a transient
@@ -904,43 +852,6 @@ func isTransientLeaderError(err error) bool {
 		return true
 	}
 	return isLeadershipLossError(err)
-}
-
-// refreshLeaseAfterDispatch extends the lease only when the dispatch
-// produced a real Raft commit. CommitIndex == 0 means the underlying
-// transaction manager short-circuited (empty-input Commit, no-op
-// Abort), and refreshing would be unsound because no quorum
-// confirmation happened.
-//
-// On err != nil the lease is invalidated ONLY when isLeadershipLossError
-// reports a real leadership-loss signal (non-leader rejection,
-// ErrLeadershipLost, transfer-in-progress). Business-logic failures
-// such as write conflicts or validation errors are NOT leadership
-// signals and must not invalidate the lease -- doing so would force
-// every subsequent read onto the slow LinearizableRead path and defeat
-// the lease's purpose. RegisterLeaderLossCallback plus the
-// State()==StateLeader fast-path guard cover real leader loss.
-func (c *Coordinate) refreshLeaseAfterDispatch(resp *CoordinateResponse, err error, dispatchStart monoclock.Instant, expectedGen uint64) {
-	if err != nil {
-		// Only invalidate on errors that actually signal leadership
-		// loss. Write conflicts and validation errors are business-
-		// logic failures that do NOT mean this node stopped being
-		// leader; invalidating for them would force every subsequent
-		// read into the slow LinearizableRead path and defeat the
-		// lease. Engine.RegisterLeaderLossCallback and the fast-path
-		// State() == StateLeader guard cover real leader loss.
-		if isLeadershipLossError(err) {
-			c.lease.invalidate()
-		}
-		return
-	}
-	if resp == nil || resp.CommitIndex == 0 {
-		return
-	}
-	if c.lp == nil {
-		return
-	}
-	c.lease.extend(dispatchStart.Add(c.lp.LeaseDuration()), expectedGen)
 }
 
 func (c *Coordinate) IsLeader() bool {
@@ -981,39 +892,11 @@ func (c *Coordinate) Clock() *HLC {
 // ProposeHLCLease proposes a new physical ceiling to the Raft cluster.
 // Only the current leader should call this; followers silently ignore
 // proposals from non-leaders via Raft's leader-only write guarantee.
-//
-// A successful propose is a quorum-acked Raft commit, exactly the same
-// confirmation Dispatch relies on, so it also warms the leader-local
-// read lease. The lease-extension base (dispatchStart) and the
-// invalidation generation are sampled BEFORE the propose, mirroring
-// refreshLeaseAfterDispatch: the window can only ever be SHORTER than
-// the true safety window, and a leader-loss callback that fires during
-// the propose advances the generation so extend refuses to resurrect a
-// stale lease. This is the background warm-up that flattens the
-// read-only lease-expiry sawtooth on idle-write workloads -- no extra
-// goroutine, no change to the lease window/duration semantics.
-//
-// On a leadership-loss propose error the lease is invalidated eagerly,
-// mirroring refreshLeaseAfterDispatch's error branch exactly: when
-// Propose returns the loss before the async RegisterLeaderLossCallback
-// fires, a stale-warm lease must not survive on a non-leader node for
-// the callback latency window. Non-leadership errors (no quorum,
-// validation) are NOT leadership signals and must not tear down a warm
-// lease -- doing so would force every read onto the slow path.
 func (c *Coordinate) ProposeHLCLease(ctx context.Context, ceilingMs int64) error {
-	dispatchStart := monoclock.Now()
-	expectedGen := c.lease.generation()
 	_, err := admittedOperation(ctx, c.operationAdmission, coordinateSingleGroupID, AdmissionHLC, func(owned context.Context) (*raftengine.ProposalResult, error) {
 		return c.engine.Propose(owned, marshalHLCLeaseRenew(ceilingMs))
 	})
-	if err != nil {
-		if isLeadershipLossError(err) {
-			c.lease.invalidate()
-		}
-		return errors.WithStack(err)
-	}
-	c.extendLeaseAfterRenewal(dispatchStart, expectedGen)
-	return nil
+	return errors.WithStack(err)
 }
 
 func (c *Coordinate) RecoverHLCLease(ctx context.Context) error {
@@ -1035,22 +918,6 @@ func (c *Coordinate) RecoverHLCLease(ctx context.Context) error {
 	defer cancel()
 	ceilingMs := hlcRecoveryCeiling(c.clock)
 	return errors.Wrap(c.ProposeHLCLease(rctx, ceilingMs), "recover hlc lease")
-}
-
-// extendLeaseAfterRenewal warms the read lease after a successful HLC
-// ceiling propose. It is the renewal-path counterpart of
-// refreshLeaseAfterDispatch's success branch: the propose was a
-// quorum-acked commit, so the lease can be extended by LeaseDuration
-// measured from dispatchStart (sampled before the propose). extend
-// rejects the refresh if expectedGen no longer matches -- i.e. a
-// leader-loss invalidation raced the propose -- so a node that stopped
-// being leader during the propose cannot widen its lease-read window.
-func (c *Coordinate) extendLeaseAfterRenewal(dispatchStart monoclock.Instant, expectedGen uint64) {
-	lp, ok := c.engine.(raftengine.LeaseProvider)
-	if !ok {
-		return
-	}
-	c.lease.extend(dispatchStart.Add(lp.LeaseDuration()), expectedGen)
 }
 
 // RunHLCLeaseRenewal runs a background loop that periodically proposes a new
@@ -1159,80 +1026,12 @@ func (c *Coordinate) MarkUnattributableClientRead(routeID uint64) {
 	}
 }
 
-// LeaseRead returns a read fence backed by a leader-local lease when
-// available, falling back to a full LinearizableRead when no fast
-// path is live or the engine does not implement LeaseProvider.
-//
-// The PRIMARY lease path is maintained inside the engine from ongoing
-// MsgAppResp / MsgHeartbeatResp traffic, so that path does not rely
-// on callers sampling time.Now() before the slow path to "extend" a
-// lease afterwards. The earlier pre-read sampling was racy under
-// congestion: if a LinearizableRead took longer than LeaseDuration,
-// the extension would land already expired and the lease never
-// warmed up. The engine-driven anchor is refreshed every heartbeat
-// independent of read latency.
-//
-// The SECONDARY caller-side lease remains as a rollout fallback,
-// still populated by the original pre-read sampling; it covers the
-// narrow window between startup and the first quorum heartbeat round
-// landing on the engine.
-//
-// The returned index is the engine's current applied index (fast
-// path) or the index returned by LinearizableRead (slow path).
-// Callers that resolve timestamps via store.LastCommitTS may discard
-// the value.
+// LeaseRead confirms a fresh Raft ReadIndex and waits for local application.
 func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
-	lp := c.lp
-	if lp == nil {
-		return c.LinearizableRead(ctx)
-	}
-	leaseDur := lp.LeaseDuration()
-	if leaseDur <= 0 {
-		// Misconfigured tick settings: lease is disabled.
-		return c.LinearizableRead(ctx)
-	}
-	// Single monoclock.Now() sample so the primary, secondary, and
-	// extension steps all reason about the same monotonic-raw instant.
-	// Using CLOCK_MONOTONIC_RAW (via internal/monoclock) keeps the
-	// lease-vs-safety-window comparison immune to NTP rate adjustment
-	// and wall-clock steps; a misconfigured time daemon cannot slip
-	// the lease past electionTimeout - leaseSafetyMargin.
-	now := monoclock.Now()
-	state := c.engine.State()
-	if engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) {
-		c.observeLeaseRead(true)
-		return lp.AppliedIndex(), nil
-	}
-	// Secondary: caller-side lease warmed by a previous successful
-	// slow-path read. Preserved so tests can prime the lease directly
-	// and so we still benefit on paths where LastQuorumAck is not yet
-	// populated (e.g. very first read after startup before the first
-	// quorum heartbeat round has landed).
-	expectedGen := c.lease.generation()
-	if c.lease.valid(now) && state == raftengine.StateLeader {
-		c.observeLeaseRead(true)
-		return lp.AppliedIndex(), nil
-	}
-	c.observeLeaseRead(false)
-	idx, err := c.LinearizableRead(ctx)
-	if err != nil {
-		if isLeadershipLossError(err) {
-			c.lease.invalidate()
-		}
-		return 0, err
-	}
-	c.lease.extend(now.Add(leaseDur), expectedGen)
-	return idx, nil
-}
-
-// observeLeaseRead forwards a hit / miss signal to the configured
-// LeaseReadObserver. Nil-safe so the LeaseRead hot path stays a
-// single branch on a real nil interface (typed-nil is normalised at
-// wiring time in WithLeaseReadObserver).
-func (c *Coordinate) observeLeaseRead(hit bool) {
 	if c.leaseObserver != nil {
-		c.leaseObserver.ObserveLeaseRead(hit)
+		c.leaseObserver.ObserveLeaseRead(false)
 	}
+	return c.LinearizableRead(ctx)
 }
 
 // engineLeaseAckValid returns whether the engine-driven lease anchor

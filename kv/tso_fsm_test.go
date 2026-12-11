@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -656,72 +657,31 @@ func TestTSOStateMachineSetObserverPublishesExistingState(t *testing.T) {
 	require.Equal(t, [2]bool{true, false}, got)
 }
 
-// The Phase-D floor is immutable once active -- applyPhaseDMarker halts apply on
-// a marker that changes it -- so a snapshot carrying a lower floor is older than
-// what this replica already applied. Regressing to it reclassifies every
-// timestamp in between as post-Phase-D, and ValidateDurableTimestamp starts
-// accepting values it had been rejecting.
-func TestTSOStateMachineRestoreDoesNotRegressPhaseDFloor(t *testing.T) {
+func TestTSOStateMachineRestoreRequiresSameActivePhaseDFloor(t *testing.T) {
 	t.Parallel()
-
-	ceilingMs := time.Now().Add(time.Hour).UnixMilli()
-	oldFloor := tsoLeaseAllocationFloor(ceilingMs)
-	newFloor := oldFloor + 1_000
-
-	// A snapshot taken while the group was still at the older floor.
-	source := NewTSOStateMachine(NewHLC())
-	require.Nil(t, source.Apply(marshalHLCLeaseRenew(ceilingMs)))
-	require.Nil(t, source.Apply(marshalTSOAllocationFloor(oldFloor)))
-	require.Nil(t, source.Apply(marshalTSOCutover()))
-	require.Nil(t, source.Apply(marshalTSOPhaseD(oldFloor)))
-	snap, err := source.Snapshot()
-	require.NoError(t, err)
-	defer func() { require.NoError(t, snap.Close()) }()
-	var buf bytes.Buffer
-	_, err = snap.WriteTo(&buf)
-	require.NoError(t, err)
-
-	// A replica that has already applied the higher floor.
-	target := NewTSOStateMachine(NewHLC())
-	require.Nil(t, target.Apply(marshalHLCLeaseRenew(ceilingMs)))
-	require.Nil(t, target.Apply(marshalTSOAllocationFloor(newFloor)))
-	require.Nil(t, target.Apply(marshalTSOCutover()))
-	require.Nil(t, target.Apply(marshalTSOPhaseD(newFloor)))
-	require.Equal(t, newFloor, target.PhaseDFloor())
-
-	require.NoError(t, target.Restore(bytes.NewReader(buf.Bytes())))
-	require.Equal(t, newFloor, target.PhaseDFloor(),
-		"the older snapshot must not pull the floor back down")
-	require.True(t, target.PhaseDActive())
-}
-
-// A snapshot carrying a higher floor than this replica has applied still moves
-// the floor forward.
-func TestTSOStateMachineRestoreAdvancesPhaseDFloor(t *testing.T) {
-	t.Parallel()
-
-	ceilingMs := time.Now().Add(time.Hour).UnixMilli()
-	oldFloor := tsoLeaseAllocationFloor(ceilingMs)
-	newFloor := oldFloor + 1_000
-
-	source := NewTSOStateMachine(NewHLC())
-	require.Nil(t, source.Apply(marshalHLCLeaseRenew(ceilingMs)))
-	require.Nil(t, source.Apply(marshalTSOAllocationFloor(newFloor)))
-	require.Nil(t, source.Apply(marshalTSOCutover()))
-	require.Nil(t, source.Apply(marshalTSOPhaseD(newFloor)))
-	snap, err := source.Snapshot()
-	require.NoError(t, err)
-	defer func() { require.NoError(t, snap.Close()) }()
-	var buf bytes.Buffer
-	_, err = snap.WriteTo(&buf)
-	require.NoError(t, err)
-
-	target := NewTSOStateMachine(NewHLC())
-	require.Nil(t, target.Apply(marshalHLCLeaseRenew(ceilingMs)))
-	require.Nil(t, target.Apply(marshalTSOAllocationFloor(oldFloor)))
-	require.Nil(t, target.Apply(marshalTSOCutover()))
-	require.Nil(t, target.Apply(marshalTSOPhaseD(oldFloor)))
-
-	require.NoError(t, target.Restore(bytes.NewReader(buf.Bytes())))
-	require.Equal(t, newFloor, target.PhaseDFloor())
+	for _, floor := range []uint64{80, 90, 95} {
+		image := snapshotBytesFor(t, &tsoFSMSnapshot{
+			allocationFloor: 120, cutoverActive: true, phaseDActive: true, phaseDFloor: floor,
+		})
+		for _, withContext := range []bool{false, true} {
+			f := NewTSOStateMachine(nil)
+			require.Nil(t, f.Apply(marshalTSOCutover()))
+			require.Nil(t, f.Apply(marshalTSOPhaseD(90)))
+			require.Nil(t, f.Apply(marshalTSOAllocationFloor(100)))
+			var err error
+			if withContext {
+				err = f.RestoreWithContext(t.Context(), bytes.NewReader(image), raftengine.SnapshotRestoreOptions{Origin: raftengine.SnapshotRestoreRaft})
+			} else {
+				err = f.Restore(bytes.NewReader(image))
+			}
+			if floor == 90 {
+				require.NoError(t, err)
+				require.EqualValues(t, 120, f.AllocationFloor())
+			} else {
+				require.ErrorIs(t, err, ErrTSOStateMachineInvalidEntry)
+				require.EqualValues(t, 100, f.AllocationFloor())
+			}
+			require.EqualValues(t, 90, f.PhaseDFloor())
+		}
+	}
 }

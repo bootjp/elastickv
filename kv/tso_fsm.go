@@ -9,7 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
@@ -48,17 +50,19 @@ const (
 // TSO FSM's own applied state so unrelated shard-group lease renewals cannot
 // advance group-0 state outside the group-0 log.
 type TSOStateMachine struct {
-	controlMu          sync.Mutex
-	backing            TSODurableBacking
-	applyIndex         uint64
-	configurationIndex atomic.Uint64
-	hlc                *HLC
-	ceilingMs          atomic.Int64
-	allocationFloor    atomic.Uint64
-	cutoverActive      atomic.Bool
-	phaseDActive       atomic.Bool
-	phaseDFloor        atomic.Uint64
-	pendingPhaseDFloor atomic.Uint64
+	snapshotInspectionCipher *encryption.Cipher
+	snapshotInspectionDir    string
+	controlMu                sync.Mutex
+	backing                  TSODurableBacking
+	applyIndex               uint64
+	configurationIndex       atomic.Uint64
+	hlc                      *HLC
+	ceilingMs                atomic.Int64
+	allocationFloor          atomic.Uint64
+	cutoverActive            atomic.Bool
+	phaseDActive             atomic.Bool
+	phaseDFloor              atomic.Uint64
+	pendingPhaseDFloor       atomic.Uint64
 	// observer publishes durable marker state from the apply and restore
 	// paths. Without it the gauges only move on a successful reservation or a
 	// runtime mode transition, so a replica that applies a marker but serves no
@@ -330,7 +334,7 @@ func (f *TSOStateMachine) Snapshot() (raftengine.Snapshot, error) {
 
 func (f *TSOStateMachine) Restore(r io.Reader) error {
 	if f != nil && f.backing != nil {
-		return f.restoreControlSnapshot(r)
+		return f.restoreControlSnapshot(0, r, raftbootstrap.Identity{})
 	}
 	if r == nil {
 		return errors.New("tso fsm snapshot: reader is nil")
@@ -619,14 +623,8 @@ func (f *TSOStateMachine) restoreSnapshotState(
 		f.cutoverActive.Store(true)
 	}
 	if phaseDActive {
-		// The Phase-D floor is immutable once active: applyPhaseDMarker halts
-		// apply on a marker that changes it. A snapshot carrying a lower floor
-		// is therefore older than what this replica already applied, and
-		// regressing to it would reclassify every timestamp in between as
-		// post-Phase-D -- ValidateDurableTimestamp would start accepting values
-		// it had been rejecting. Take the higher, the way the ceiling and the
-		// allocation floor above already do.
-		storeMaxUint64(&f.phaseDFloor, phaseDFloor)
+		// The scalar restore validator enforces equality once active.
+		f.phaseDFloor.Store(phaseDFloor)
 		f.phaseDActive.Store(true)
 	}
 	if f.hlc != nil {

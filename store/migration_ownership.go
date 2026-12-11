@@ -213,7 +213,9 @@ func (s *pebbleStore) MigrationServingState(ctx context.Context) (MigrationServi
 		s.applyMu.Lock()
 		defer s.applyMu.Unlock()
 	}
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return MigrationServingState{}, err
+	}
 	defer s.dbMu.RUnlock()
 	states, err := s.readMigrationOwnership()
 	if err != nil {
@@ -417,6 +419,14 @@ func ownershipAcquisitionVersionMatches(state MigrationOwnershipState, guard Tar
 	return len(state.Generation) >= 16 && len(state.DescriptorHash) == 32 && state.CatalogVersion > guard.ExpectedCutoverVersion
 }
 
+func acquiredOwnershipAt(state MigrationOwnershipState, appliedIndex uint64) MigrationOwnershipState {
+	state.AppliedIndex = appliedIndex
+	if state.SourceTrackerVersion != 0 {
+		state.SourceAppliedIndex = appliedIndex
+	}
+	return state
+}
+
 func (s *mvccStore) AcquireMigrationOwnership(ctx context.Context, state MigrationOwnershipState, appliedIndex uint64) error {
 	if err := s.rejectMemoryEntry(ctx); err != nil {
 		return err
@@ -425,10 +435,7 @@ func (s *mvccStore) AcquireMigrationOwnership(ctx context.Context, state Migrati
 	s.mtx.Lock()
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
-	state.AppliedIndex = appliedIndex
-	if state.SourceTrackerVersion != 0 {
-		state.SourceAppliedIndex = appliedIndex
-	}
+	state = acquiredOwnershipAt(state, appliedIndex)
 	if partitionJobReplay(s.migrationPartitions, s.migrationOwnership, state, MigrationOwnershipAcquire) {
 		return nil
 	}
@@ -457,12 +464,11 @@ func (s *pebbleStore) AcquireMigrationOwnership(ctx context.Context, state Migra
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
-	state.AppliedIndex = appliedIndex
-	if state.SourceTrackerVersion != 0 {
-		state.SourceAppliedIndex = appliedIndex
+	if err := s.lockOpenDB(); err != nil {
+		return err
 	}
+	defer s.dbMu.RUnlock()
+	state = acquiredOwnershipAt(state, appliedIndex)
 	old, err := s.readMigrationOwnership()
 	if err != nil {
 		return err
@@ -525,7 +531,9 @@ func (s *pebbleStore) RefreshMigrationOwnership(ctx context.Context, state Migra
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	state.AppliedIndex = appliedIndex
 	if state.Generation == "" || state.RouteID == 0 {
@@ -631,7 +639,9 @@ func (s *pebbleStore) ClearMigrationStateWithOwnership(ctx context.Context, stat
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	state.AppliedIndex = appliedIndex
 	states, err := s.readMigrationOwnership()

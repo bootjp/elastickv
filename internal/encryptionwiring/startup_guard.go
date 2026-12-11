@@ -231,35 +231,33 @@ func CheckEnvelopeCutoverDivergenceStartupGuard(
 }
 
 func checkEnvelopeCutoverDivergenceBeforeNonceBump(
-	raftID string,
-	raftDir string,
-	groups []noderuntime.GroupSpec,
+	selected *etcdraftengine.ReceivedSnapshotOpen,
 	defaultGroup uint64,
-	multi bool,
 	sidecarPath string,
 	encryptionEnabled bool,
 ) error {
 	if !encryptionEnabled || sidecarPath == "" {
 		return nil
 	}
-	multi = noderuntime.EffectiveMultiDataDirs(groups, multi)
 	sc, err := readExistingSidecarForStartupGuard(sidecarPath)
 	if err != nil {
 		return err
 	}
+	return checkSelectedCutover(selected, defaultGroup, sc)
+}
+
+func checkSelectedCutover(selected *etcdraftengine.ReceivedSnapshotOpen, defaultGroup uint64, sc *encryption.Sidecar) error {
 	sidecarCutover := uint64(0)
 	if sc != nil {
 		sidecarCutover = sc.RaftEnvelopeCutoverIndex
 	}
-	dir := noderuntime.GroupDataDir(raftDir, raftID, defaultGroup, multi)
-	if !hasGroup(defaultGroup, groups) {
-		return nil
+	if selected == nil {
+		return pkgerrors.Errorf("encryption startup guard: missing selected root for default group %d", defaultGroup)
 	}
-	payload, ok, err := etcdraftengine.OpenNewestFSMSnapshotPayload(dir)
+	payload, ok, err := selected.Payload()
 	if err != nil || !ok {
 		return pkgerrors.Wrap(err, "encryption startup guard: open newest FSM snapshot payload")
 	}
-	defer payload.Close()
 	return checkEnvelopeCutoverDivergenceSnapshotPayload(payload, sidecarCutover, defaultGroup)
 }
 
@@ -268,21 +266,17 @@ func checkEnvelopeCutoverDivergenceSnapshotPayload(payload io.Reader, sidecarCut
 	if err != nil {
 		return pkgerrors.Wrap(err, "encryption startup guard: read restored snapshot header")
 	}
+	return CheckSnapshotCutover(snapshotCutover, sidecarCutover, defaultGroup)
+}
+
+// CheckSnapshotCutover compares a KV snapshot header with the locally pinned cutover.
+func CheckSnapshotCutover(snapshotCutover, sidecarCutover, defaultGroup uint64) error {
 	if snapshotCutover == 0 || snapshotCutover == sidecarCutover {
 		return nil
 	}
 	return pkgerrors.Wrapf(encryption.ErrEnvelopeCutoverDivergence,
 		"encryption startup guard: restored_snapshot_cutover=%d sidecar_raft_envelope_cutover=%d default_group=%d",
 		snapshotCutover, sidecarCutover, defaultGroup)
-}
-
-func hasGroup(groupID uint64, groups []noderuntime.GroupSpec) bool {
-	for _, g := range groups {
-		if g.ID == groupID {
-			return true
-		}
-	}
-	return false
 }
 
 func readExistingSidecarForStartupGuard(sidecarPath string) (*encryption.Sidecar, error) {
@@ -338,6 +332,9 @@ func checkEnvelopeCutoverDivergenceForRuntime(
 }
 
 type MembershipStartupGuardInput struct {
+	Selected          map[uint64]SelectedGroup
+	Unwrapper         encryption.KEKUnwrapper
+	Keystore          *encryption.Keystore
 	RaftID            string
 	RaftDir           string
 	Groups            []noderuntime.GroupSpec
@@ -368,11 +365,19 @@ func CheckMembershipStartupGuardsBeforeEngine(in MembershipStartupGuardInput) er
 	}
 	in.Multi = noderuntime.EffectiveMultiDataDirs(in.Groups, in.Multi)
 	sc, err := readExistingSidecarForStartupGuard(in.SidecarPath)
-	if err != nil || sc == nil {
+	if err != nil {
 		return err
 	}
-	if sc.Active.Storage == 0 {
+	if in.Selected != nil {
+		if err := checkAllSelectedCutovers(in, sc); err != nil {
+			return err
+		}
+	}
+	if sc == nil || sc.Active.Storage == 0 {
 		return nil
+	}
+	if in.Selected != nil {
+		return checkSelectedMembership(in, sc)
 	}
 	if err := checkNodeIDCollisionFromDisk(in.RaftID, in.RaftDir, in.Groups, in.Multi, in.BootstrapServers); err != nil {
 		return err
@@ -653,4 +658,29 @@ func (missingWriterRegistry) GetRegistryRow([]byte) ([]byte, bool, error) { retu
 
 func (missingWriterRegistry) SetRegistryRow(_, _ []byte) error {
 	return pkgerrors.New("missing writer registry is read-only")
+}
+
+func checkLegacyCutovers(selected map[uint64]SelectedGroup, sc *encryption.Sidecar) error {
+	var pin uint64
+	if sc != nil {
+		pin = sc.RaftEnvelopeCutoverIndex
+	}
+	for id, g := range selected {
+		if g.Legacy == nil || id == noderuntime.DedicatedTSORaftGroupID {
+			continue
+		}
+		if r, present := g.Legacy.payload(); present {
+			if err := checkEnvelopeCutoverDivergenceSnapshotPayload(r, pin, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkAllSelectedCutovers(in MembershipStartupGuardInput, sc *encryption.Sidecar) error {
+	if err := checkLegacyCutovers(in.Selected, sc); err != nil {
+		return err
+	}
+	return checkSelectedCutover(in.Selected[in.DefaultGroup].Native, in.DefaultGroup, sc)
 }

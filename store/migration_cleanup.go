@@ -9,8 +9,53 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
+// MigrationRangeTouchesLegacyAlias tests physical bounds before inspecting a page.
+func MigrationRangeTouchesLegacyAlias(start, end []byte) bool {
+	prefix := []byte(LegacyListMetaDeltaPrefix)
+	return bytes.Compare(start, PrefixScanEnd(prefix)) < 0 && (len(end) == 0 || bytes.Compare(prefix, end) < 0)
+}
+
+func (state versionRetirementState) bindCleanup(opts *CleanupVersionsOptions) error {
+	record := opts.Retirement
+	protected := MigrationRangeTouchesLegacyAlias(opts.StartKey, opts.EndKey)
+	if record == nil {
+		if protected {
+			return errors.WithStack(ErrVersionRetirementUnavailable)
+		}
+		return nil
+	}
+	if !cleanupMatchesRecord(opts, record) {
+		return errors.WithStack(ErrVersionRetirementConflict)
+	}
+	selector, err := compileVersionRetirement(state.compiler, record.Selector)
+	if err != nil {
+		return err
+	}
+	if selector.Match == nil || (protected && !opts.ExcludeLegacyAliases && !selector.NoReclaim) {
+		return errors.WithStack(ErrVersionRetirementUnavailable)
+	}
+	bound := *record
+	bound.NoReclaim = selector.NoReclaim || record.NoReclaim
+	opts.Retirement = &bound
+	opts.AcceptVersion = intersectCleanupFilters(selector.Match, opts.AcceptVersion)
+	return nil
+}
+
+func intersectCleanupFilters(canonical, narrow func([]byte, []byte) bool) func([]byte, []byte) bool {
+	if narrow == nil {
+		return canonical
+	}
+	return func(k, v []byte) bool { return canonical(k, v) && narrow(k, v) }
+}
+
+func cleanupMatchesRecord(opts *CleanupVersionsOptions, record *VersionRetirement) bool {
+	return validVersionRetirement(*record) && opts.JobID == record.JobID && opts.MaxCommitTS == record.CommitCeiling &&
+		bytes.Equal(opts.StartKey, record.StartKey) && bytes.Equal(opts.EndKey, record.EndKey)
+}
+
 func cleanupExportOptions(opts CleanupVersionsOptions) ExportVersionsOptions {
 	return ExportVersionsOptions{
+		ExcludeLegacyAliases: opts.ExcludeLegacyAliases,
 		StartKey:             opts.StartKey,
 		EndKey:               opts.EndKey,
 		Cursor:               opts.Cursor,
@@ -24,11 +69,11 @@ func cleanupExportOptions(opts CleanupVersionsOptions) ExportVersionsOptions {
 	}
 }
 
-func (state versionRetirementState) cleanupExportOptions(opts CleanupVersionsOptions) (ExportVersionsOptions, error) {
-	export := cleanupExportOptions(opts)
-	if state.adoptionEpoch == 0 {
-		return export, nil
+func (state versionRetirementState) cleanupExportOptions(opts *CleanupVersionsOptions) (ExportVersionsOptions, error) {
+	if err := state.bindCleanup(opts); err != nil {
+		return ExportVersionsOptions{}, err
 	}
+	export := cleanupExportOptions(*opts)
 	epoch := uint64(0)
 	if opts.Retirement != nil {
 		updated, record, err := prepareVersionRetirementEpoch(state, *opts.Retirement)
@@ -40,7 +85,9 @@ func (state versionRetirementState) cleanupExportOptions(opts CleanupVersionsOpt
 		}
 		epoch = record.Epoch
 	}
-	export.reclamation = &versionRetirementReclamation{epoch: epoch, current: state.adoptionEpoch}
+	if state.adoptionEpoch != 0 {
+		export.reclamation = &versionRetirementReclamation{epoch: epoch, current: state.adoptionEpoch}
+	}
 	return export, nil
 }
 
@@ -58,6 +105,16 @@ func cleanupResult(exported ExportVersionsResult) CleanupVersionsResult {
 	}
 }
 
+// With value-dependent routing, removing a retired head could expose a
+// differently routed predecessor. Keep the page's rows as visibility anchors,
+// but still report its scan progress and validate its cursor as usual.
+func cleanupDeletionPage(opts CleanupVersionsOptions, page ExportVersionsResult) ExportVersionsResult {
+	if opts.Retirement != nil && opts.Retirement.NoReclaim {
+		page.Versions = nil
+	}
+	return page
+}
+
 func (s *mvccStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
 	if err := s.rejectMemoryEntry(ctx); err != nil {
 		return CleanupVersionsResult{}, err
@@ -69,17 +126,80 @@ func (s *mvccStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOpt
 	return s.cleanupMemoryVersionsLocked(ctx, opts)
 }
 
-func (s *mvccStore) cleanupMemoryVersionsLocked(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
+// ErrMigrationCleanupCutover marks a committed cleanup that older voters
+// could have applied. A new voter cannot advance past it as a no-op.
+var ErrMigrationCleanupCutover = errors.Wrap(ErrMigrationOwnership, "cleanup requires durable cutover or abandonment")
+
+const stagingNamespace = "!dist|migstage|"
+
+func intersectsStagingNamespace(start, end []byte) bool {
+	namespace := []byte(stagingNamespace)
+	return bytes.Compare(start, PrefixScanEnd(namespace)) < 0 && (len(end) == 0 || bytes.Compare(namespace, end) < 0)
+}
+
+// V3 has no target-local catalog abandonment evidence. A NONOWNER clear
+// retires a job but cannot authorize deleting private staging. Retired jobs
+// retain the pre-v4 replay verdict before any cursor or page is inspected.
+func (state versionRetirementState) authorizeCleanup(opts CleanupVersionsOptions, view MigrationServingState, configuration uint64) error {
+	// Existing ownership or partition state on an unretired job remains a
+	// barrier, even if an overlapping NONOWNER descriptor can be compiled.
+	if len(view.Ownership) != 0 || len(view.Partitions.Partitions) != 0 || intersectsStagingNamespace(opts.StartKey, opts.EndKey) {
+		return errors.WithStack(ErrMigrationCleanupCutover)
+	}
+	if opts.Retirement == nil {
+		if MigrationRangeTouchesLegacyAlias(opts.StartKey, opts.EndKey) {
+			return errors.WithStack(ErrVersionRetirementUnavailable)
+		}
+		return errors.WithStack(ErrMigrationCleanupCutover)
+	}
+	selector, err := compileVersionRetirement(state.compiler, opts.Retirement.Selector)
+	if err != nil {
+		return err
+	}
+	if selector.AuthorizeCutover == nil {
+		return errors.WithStack(ErrMigrationCleanupCutover)
+	}
+	return selector.AuthorizeCutover(view, configuration, *opts.Retirement)
+}
+
+func (s *pebbleStore) checkCleanupJobLocked(ctx context.Context, opts CleanupVersionsOptions) error {
+	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
+		return err
+	}
+	view, err := s.MigrationServingAdmissionState(ctx)
+	if err != nil {
+		return err
+	}
+	configuration, err := s.partitionConfigurationLocked(ctx)
+	if err != nil {
+		return err
+	}
+	return s.versionRetirementFor(ctx).authorizeCleanup(opts, view, configuration)
+}
+
+func (s *mvccStore) checkCleanupJobLocked(opts CleanupVersionsOptions) error {
 	if _, retired := s.migrationRetired[opts.JobID]; retired {
-		return CleanupVersionsResult{}, errors.WithStack(ErrMigrationRetired)
+		return errors.WithStack(ErrMigrationRetired)
+	}
+	view := s.migrationAdmission.state
+	view.Readiness = mergedEntryReadiness(s.migrationReadinessCache, s.readinessOverlay)
+	configuration, err := s.partitionConfigurationLocked()
+	if err != nil {
+		return err
+	}
+	return s.versionRetirement.authorizeCleanup(opts, view, configuration)
+}
+
+func (s *mvccStore) cleanupMemoryVersionsLocked(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
+	if err := s.checkCleanupJobLocked(opts); err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	exportOpts, err := s.versionRetirement.cleanupExportOptions(&opts)
+	if err != nil {
+		return CleanupVersionsResult{}, err
 	}
 	if opts.MaxVersions <= 0 {
 		return CleanupVersionsResult{Done: true}, nil
-	}
-
-	exportOpts, err := s.versionRetirement.cleanupExportOptions(opts)
-	if err != nil {
-		return CleanupVersionsResult{}, err
 	}
 	exportOpts = normalizeExportVersionsOptions(exportOpts)
 	pos, err := decodeExportCursorForOptions(exportOpts)
@@ -90,6 +210,7 @@ func (s *mvccStore) cleanupMemoryVersionsLocked(ctx context.Context, opts Cleanu
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
+	exported = cleanupDeletionPage(opts, exported)
 	for _, version := range exported.Versions {
 		s.removeVersionLocked(version.Key, version.CommitTS)
 	}
@@ -124,15 +245,15 @@ func (sc *raftEntryScope) stageMigrationCleanup(ctx context.Context, opts Cleanu
 	if s.db != sc.db {
 		return CleanupVersionsResult{}, sc.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
-	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
+	if err := s.checkCleanupJobLocked(ctx, opts); err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	exportOpts, err := s.versionRetirementFor(ctx).cleanupExportOptions(&opts)
+	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	if opts.MaxVersions <= 0 {
 		return CleanupVersionsResult{Done: true}, nil
-	}
-	exportOpts, err := s.versionRetirementFor(ctx).cleanupExportOptions(opts)
-	if err != nil {
-		return CleanupVersionsResult{}, err
 	}
 	// Physical cleanup scans whatever remains. MaxCommitTS is a selection
 	// bound, not a historical read that requires complete retained history.
@@ -141,6 +262,7 @@ func (sc *raftEntryScope) stageMigrationCleanup(ctx context.Context, opts Cleanu
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
+	exported = cleanupDeletionPage(opts, exported)
 	if err := stageCleanupVersionDeletes(sc.batch, exported.Versions); err != nil {
 		return CleanupVersionsResult{}, sc.fail(err)
 	}
@@ -192,18 +314,19 @@ func upsertReadinessCacheWithoutJob(states []TargetStagedReadinessState, jobID u
 func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return CleanupVersionsResult{}, err
+	}
 	defer s.dbMu.RUnlock()
-	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
+	if err := s.checkCleanupJobLocked(ctx, opts); err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	exportOpts, err := s.versionRetirement.cleanupExportOptions(&opts)
+	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	if opts.MaxVersions <= 0 {
 		return CleanupVersionsResult{Done: true}, nil
-	}
-
-	exportOpts, err := s.versionRetirement.cleanupExportOptions(opts)
-	if err != nil {
-		return CleanupVersionsResult{}, err
 	}
 	exported, err := s.exportVersionsLocked(ctx, exportOpts)
 	if err != nil {
@@ -214,13 +337,12 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 	if err := s.stageOnlineMaintenanceGuard(batch, opts.OnlineGuard, exported.Versions); err != nil {
 		return CleanupVersionsResult{}, err
 	}
+	exported = cleanupDeletionPage(opts, exported)
 	if err := stageCleanupVersionDeletes(batch, exported.Versions); err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if opts.AppliedIndex > 0 {
-		if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, opts.AppliedIndex); err != nil {
-			return CleanupVersionsResult{}, err
-		}
+	if err := stagePebbleAppliedIndex(batch, opts.AppliedIndex); err != nil {
+		return CleanupVersionsResult{}, err
 	}
 	if err := batch.Commit(s.cleanupWriteOpts(opts.AppliedIndex)); err != nil {
 		return CleanupVersionsResult{}, errors.WithStack(err)
@@ -243,7 +365,9 @@ func (s *pebbleStore) ClearMigrationState(_ context.Context, jobID, appliedIndex
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 
 	metadata, err := s.migrationMetadataWithoutJob(jobID)

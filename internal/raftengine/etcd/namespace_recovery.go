@@ -100,7 +100,12 @@ func recoverVerifiedNamespace(selected *walRestoreState, image *baselineWALImage
 	snapshot := selected.snapshot
 	commit := selected.hardState.GetCommit()
 	start := snapshot.GetMetadata().GetIndex()
-	payload, err := openBaselineSnapshotPayload(dir, &snapshot)
+	var payload io.ReadCloser
+	if selected.payload != nil {
+		payload = io.NopCloser(selected.payload.reader())
+	} else {
+		payload, err = openBaselineSnapshotPayload(dir, &snapshot)
+	}
 	if err != nil {
 		return 0, false, err
 	}

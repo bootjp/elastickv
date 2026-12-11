@@ -67,7 +67,7 @@ func decodeTxnDecisionGCState(raw []byte) (state TxnDecisionGCState, err error) 
 func (s *pebbleStore) StageTxnDecisionGCState(ctx context.Context, state TxnDecisionGCState) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.controlOnly || scope.appliedIndex == 0 {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
 	raw, err := json.Marshal(state)
 	if err != nil {
@@ -105,7 +105,7 @@ type TxnDecisionHistoryReader interface {
 func (s *pebbleStore) CheckTxnDecisionHistory(ctx context.Context, key []byte) error {
 	start, _, valid := txnDecisionKeyParts(key)
 	if !valid {
-		return nil
+		return s.restoreErrorOr(nil)
 	}
 	state, err := s.TxnDecisionGCState(ctx)
 	if err != nil {
@@ -132,7 +132,9 @@ type TxnDecisionGCPage struct {
 }
 
 func (s *pebbleStore) PlanTxnDecisionGC(ctx context.Context, cursor []byte, floor uint64, physical bool) (page TxnDecisionGCPage, err error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return TxnDecisionGCPage{}, err
+	}
 	defer s.dbMu.RUnlock()
 	prefix := []byte(txnDecisionCommitPrefix)
 	if bytes.HasPrefix(cursor, []byte(txnDecisionRollbackPrefix)) {
@@ -222,9 +224,11 @@ func validTxnDecisionValue(key, value []byte, version uint64, physical bool) boo
 func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidates []InternalRecordTombstone) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.controlOnly || scope.appliedIndex == 0 {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return scope.fail(err)
+	}
 	defer s.dbMu.RUnlock()
 	for _, candidate := range candidates {
 		if err := s.stageTxnDecisionGCTombstone(ctx, scope.batch, candidate); err != nil {
@@ -274,7 +278,9 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	defer s.maintenanceMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return TxnDecisionGCReclaimResult{}, err
+	}
 	defer s.dbMu.RUnlock()
 
 	batch := s.db.NewBatch()

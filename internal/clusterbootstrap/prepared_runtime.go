@@ -34,7 +34,7 @@ func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.
 		return identity, errors.WithStack(err)
 	}
 	identity.PreparationDigest = prepared.ManifestDigest
-	if err := ValidateRuntimePreparedBootstrapIdentity(prepared, identity, config.Activation); err != nil {
+	if err := validateStoredPreparation(cfg.DataDir, metadata, prepared, identity, config.Activation); err != nil {
 		return identity, err
 	}
 	return identity, validateBootstrapActivationRequest(config.Activation, identity)
@@ -52,44 +52,52 @@ func ValidatePreparedBootstrapIdentity(prepared kv.PreparedBootstrapActivation, 
 }
 
 func PublishPreparedBootstrapRecovery(admission *raftadmission.Arbiter, ticket raftadmission.RecoveryTicket, owner *peersession.Owner, files *raftbootstrap.Store, st store.MVCCStore, identity etcd.WALIdentity, state etcd.RecoveredState, activation []byte) error {
-	actual, verified := state.Identity()
-	if !verified || actual != identity {
-		return errors.WithStack(etcd.ErrWALIdentity)
-	}
-	metadata, ok := st.(store.RaftControlMetadataStore)
-	if !ok {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	prepared, err := kv.ReadPreparedBootstrapActivation(context.Background(), metadata, identity.Identity)
+	prepared, err := validatePreparedRecovery(files, st, identity, state, activation)
 	if err != nil {
-		return errors.WithStack(err)
-	}
-	if err := state.VerifyPreparation(prepared.ManifestDigest); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := ValidateRuntimePreparedBootstrapIdentity(prepared, identity, activation); err != nil {
 		return err
-	}
-	inspection, err := files.Inspect(raftbootstrap.Evidence{Identity: &identity.Identity, BaselineDigest: &identity.BaselineDigest, RaftState: raftbootstrap.Intact})
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if !preparedInspectionMatches(inspection, prepared, state) {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	probe := prepared.Probe
 	projection := peersession.Group{ID: identity.Identity.Group, Configuration: probe.Configuration,
 		Policy: prepared.ManifestDigest, Minimum: probe.Minimum, State: peersession.Intact,
 		Stage: peersession.IdentityReady, Pending: peersession.PendingClear, MarkerReady: true}
-	policy := raftbootstrap.PolicyRecord{Configuration: probe.Configuration, LastConfigurationIndex: probe.Configuration.Index}
-	if err := validateBootstrapRecoveredConfiguration(policy, state); err != nil {
-		return err
-	}
 	return errors.WithStack(admission.PublishPreparedWith(ticket, probe, prepared.ManifestDigest,
 		func(stage peersession.Stage, generation uint64) (func(), error) {
 			projection.Stage, projection.Generation = stage, generation
 			return owner.UpdateGroupProjection(projection)
 		}))
+}
+
+func validatePreparedRecovery(files *raftbootstrap.Store, st store.MVCCStore, identity etcd.WALIdentity, state etcd.RecoveredState, activation []byte) (kv.PreparedBootstrapActivation, error) {
+	actual, verified := state.Identity()
+	if !verified || actual != identity {
+		return kv.PreparedBootstrapActivation{}, errors.WithStack(etcd.ErrWALIdentity)
+	}
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	if !ok {
+		return kv.PreparedBootstrapActivation{}, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	prepared, err := kv.ReadPreparedBootstrapActivation(context.Background(), metadata, identity.Identity)
+	if err != nil {
+		return kv.PreparedBootstrapActivation{}, errors.WithStack(err)
+	}
+	if err := state.VerifyPreparation(prepared.ManifestDigest); err != nil {
+		return kv.PreparedBootstrapActivation{}, errors.WithStack(err)
+	}
+	if err := validateOnlyPreparation(files, metadata, prepared, identity, activation, state.AppliedIndex()); err != nil {
+		return kv.PreparedBootstrapActivation{}, err
+	}
+	inspection, err := files.Inspect(raftbootstrap.Evidence{Identity: &identity.Identity, BaselineDigest: &identity.BaselineDigest, RaftState: raftbootstrap.Intact})
+	if err != nil {
+		return kv.PreparedBootstrapActivation{}, errors.WithStack(err)
+	}
+	if !preparedInspectionMatches(inspection, prepared, state) {
+		return kv.PreparedBootstrapActivation{}, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	policy := raftbootstrap.PolicyRecord{Configuration: prepared.Probe.Configuration, LastConfigurationIndex: prepared.Probe.Configuration.Index}
+	if err := validateBootstrapRecoveredConfiguration(policy, state); err != nil {
+		return kv.PreparedBootstrapActivation{}, err
+	}
+	return prepared, nil
 }
 
 func preparedInspectionMatches(inspection raftbootstrap.Inspection, prepared kv.PreparedBootstrapActivation, state etcd.RecoveredState) bool {
@@ -115,4 +123,11 @@ func MirrorRecoveredBootstrapFloor(files *raftbootstrap.Store, policy raftbootst
 	authoritative := raftbootstrap.Policy{Identity: policy.Identity, BaselineDigest: policy.BaselineDigest, Minimum: policy.Minimum, Floor: floor}
 	return errors.WithStack(files.RepairRequired(intent, raftbootstrap.Evidence{Identity: &policy.Identity,
 		BaselineDigest: &policy.BaselineDigest, RaftState: raftbootstrap.Intact, Policy: &authoritative}))
+}
+
+func validateOnlyPreparation(files *raftbootstrap.Store, metadata kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, identity etcd.WALIdentity, activation []byte, applied uint64) error {
+	if err := kv.ValidateUnactivatedCheckpoint(context.Background(), metadata, prepared, applied); err != nil {
+		return errors.WithStack(err)
+	}
+	return validateStoredPreparation(files.Directory(), metadata, prepared, identity, activation)
 }

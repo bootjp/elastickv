@@ -25,6 +25,7 @@ type BootstrapDomain struct {
 	Owners                   map[uint64]*peersession.Owner
 	StartupToken             string
 	activations              map[uint64][]byte
+	slots                    map[uint64]*witnessedSlot
 	cluster                  raftbootstrap.UUID
 	Encryption               *bootstrapEncryptionDomain
 	encryptionRequest        noderuntime.BootstrapEncryptionRequest

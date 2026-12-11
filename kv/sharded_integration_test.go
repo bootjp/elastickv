@@ -21,6 +21,15 @@ const (
 	testSingleRaftMaxInflight   = 256
 )
 
+// Native Raft bootstrap captures the KV store at a specific applied index.
+func newNativeRaftTestStore(t *testing.T) store.MVCCStore {
+	t.Helper()
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	return st
+}
+
 func newSingleRaftFactory() raftengine.Factory {
 	return etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
 		TickInterval:   testSingleRaftTickInterval,
@@ -76,11 +85,11 @@ func TestShardedCoordinatorDispatch(t *testing.T) {
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(s1, NewHLC()))
 	defer stop1()
 
-	s2 := store.NewMVCCStore()
+	s2 := newNativeRaftTestStore(t)
 	r2, stop2 := newSingleRaft(t, "g2", NewKvFSMWithHLC(s2, NewHLC()))
 	defer stop2()
 
@@ -131,11 +140,11 @@ func TestShardedCoordinatorDispatch_CrossShardTxnSucceeds(t *testing.T) {
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "g1", NewKvFSMWithHLC(s1, NewHLC()))
 	defer stop1()
 
-	s2 := store.NewMVCCStore()
+	s2 := newNativeRaftTestStore(t)
 	r2, stop2 := newSingleRaft(t, "g2", NewKvFSMWithHLC(s2, NewHLC()))
 	defer stop2()
 
@@ -178,10 +187,10 @@ func TestShardedCoordinatorStrictCrossShardTxnConfirmsEveryEffect(t *testing.T) 
 		{RouteID: 2, Start: []byte("m"), GroupID: 2},
 	})
 
-	first := store.NewMVCCStore()
+	first := newNativeRaftTestStore(t)
 	firstRaft, closeFirst := newSingleRaft(t, "strict-g1", NewKvFSMWithHLC(first, NewHLC()))
 	t.Cleanup(closeFirst)
-	second := store.NewMVCCStore()
+	second := newNativeRaftTestStore(t)
 	secondRaft, closeSecond := newSingleRaft(t, "strict-g2", NewKvFSMWithHLC(second, NewHLC()))
 	t.Cleanup(closeSecond)
 	groups := map[uint64]*ShardGroup{

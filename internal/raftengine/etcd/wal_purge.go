@@ -1,12 +1,13 @@
 package etcd
 
 import (
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
@@ -64,7 +65,7 @@ func maxWALFilesFromEnv() int {
 // Safety:
 //   - Segments still held under a flock by the active WAL writer (tail and
 //     any segments whose lock the wal package has NOT yet released via
-//     ReleaseLockTo) will refuse the TryLockFile acquire and are skipped.
+//     ReleaseLockTo) stop the purge at the first lock to preserve a contiguous suffix.
 //   - Filenames are sorted lexicographically; .wal names are
 //     %016x-%016x.wal (seq-index), so lex order == chronological order.
 //   - We never delete more than (N - keep) files, so when segments are held
@@ -78,11 +79,16 @@ func purgeOldWALFiles(walDir string, keep int) error {
 	if keep < 1 {
 		keep = 1
 	}
-	entries, err := os.ReadDir(walDir)
+	root, err := openOwnedRaftDirectory(walDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".") // sorted by segment name
+	if err != nil {
 		return errors.WithStack(err)
 	}
 
@@ -90,59 +96,73 @@ func purgeOldWALFiles(walDir string, keep int) error {
 	if len(names) <= keep {
 		return nil
 	}
-	sort.Strings(names)
-
 	victims := names[:len(names)-keep]
-	var combined error
 	for _, name := range victims {
-		if err := tryPurgeWALSegment(filepath.Join(walDir, name)); err != nil {
-			combined = errors.CombineErrors(combined, err)
+		err = tryPurgeWALSegment(root, name)
+		if errors.Is(err, fileutil.ErrLocked) {
+			err = nil
+			break
+		}
+		if err != nil {
+			break
 		}
 	}
-	combined = errors.CombineErrors(combined, syncDirIfExists(walDir))
-	return errors.WithStack(combined)
+	return errors.Join(err, syncRaftDirectoryRoot(root))
 }
 
-// tryPurgeWALSegment attempts to delete a single .wal segment, taking a
-// flock first so we never race the active writer. Returns nil on success
-// OR when the segment is skipped because it's still locked by the wal
-// package (a transient condition that the next purge pass will clear).
-// Non-lock errors (open/permission/I/O, rm, flock-close) are returned so
-// the caller can surface them; silently swallowing them would effectively
-// disable WAL retention under filesystem faults.
-func tryPurgeWALSegment(path string) error {
-	l, lockErr := fileutil.TryLockFile(path, os.O_WRONLY, walLockMode)
+// A lock conflict defers this segment and all newer victims until the next purge.
+func tryPurgeWALSegment(root *os.Root, name string) (err error) {
+	expected, err := root.Lstat(name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !expected.Mode().IsRegular() {
+		return errors.Errorf("wal purge: segment changed type: %s", name)
+	}
+	// etcd's platform-specific lock API takes a path. Verify the descriptor
+	// it locked against the entry in our pinned directory before unlinking.
+	path := filepath.Join(root.Name(), name)
+	l, lockErr := fileutil.TryLockFile(path, os.O_WRONLY|syscall.O_NONBLOCK, walLockMode)
 	if lockErr != nil {
 		if errors.Is(lockErr, fileutil.ErrLocked) {
 			slog.Debug("skipping locked wal segment", "path", path)
-			return nil
+			return fileutil.ErrLocked
 		}
 		slog.Warn("wal purge: TryLockFile failed with non-lock error",
 			"path", path, "error", lockErr)
 		return errors.WithStack(lockErr)
 	}
-	if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
-		_ = l.Close()
-		return errors.WithStack(rmErr)
+	defer func() { err = errors.CombineErrors(err, l.Close()) }()
+	return unlinkLockedWALSegment(root, name, expected, l)
+}
+
+func unlinkLockedWALSegment(root *os.Root, name string, expected os.FileInfo, l *fileutil.LockedFile) error {
+	locked, err := l.Stat()
+	if err != nil {
+		return errors.WithStack(err)
 	}
-	if closeErr := l.Close(); closeErr != nil {
-		return errors.WithStack(closeErr)
+	current, err := root.Lstat(name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !os.SameFile(expected, locked) || !os.SameFile(locked, current) {
+		return errors.Errorf("wal purge: locked segment changed: %s", name)
+	}
+	if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+		return errors.WithStack(err)
 	}
 	return nil
 }
 
-// collectWALNames returns the subset of entries that look like WAL segment
-// files. We filter by extension rather than regex-matching the full hex
-// format so that we remain forward-compatible with any future wal naming
-// tweaks — the worst case is that an unrecognised .wal file is treated as
-// an older segment, which is exactly what we want.
+// Only canonical regular segments count toward retention. A recovery file
+// sorting after the active tail must never displace it from the keep set.
 func collectWALNames(entries []os.DirEntry) []string {
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if !e.Type().IsRegular() {
 			continue
 		}
-		if filepath.Ext(e.Name()) != walFileExt {
+		if _, err := namespaceWALSequence(e.Name()); err != nil {
 			continue
 		}
 		names = append(names, e.Name())

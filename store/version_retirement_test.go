@@ -3,22 +3,33 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 )
 
-func retirementTestCompiler(selector []byte) (func([]byte, []byte) bool, error) {
+func retirementTestCompiler(selector []byte) (VersionRetirementSelector, error) {
 	if !bytes.Equal(selector, []byte("all/v1")) {
-		return nil, ErrVersionRetirementUnavailable
+		return VersionRetirementSelector{}, ErrVersionRetirementUnavailable
 	}
-	return func(_, _ []byte) bool { return true }, nil
+	return VersionRetirementSelector{AuthorizeCutover: func(MigrationServingState, uint64, VersionRetirement) error { return nil }, Match: func(_, _ []byte) bool { return true }}, nil
 }
 
 func retirementTestRecord() VersionRetirement {
 	return VersionRetirement{ID: "job/7/user", JobID: 7, GroupID: 1, ConfigurationIndex: 9,
 		Generation: "owner-1", CommitCeiling: 20, StartKey: []byte("n"), EndKey: []byte("o"), Selector: []byte("all/v1")}
+}
+
+// Supply explicit authority for store mechanics tests which exercise page selection.
+func authorizedCleanupForTest(t *testing.T, st MVCCStore, opts CleanupVersionsOptions) CleanupVersionsOptions {
+	t.Helper()
+	require.NoError(t, retirementStoreForTest(t, st).ConfigureVersionRetirement(retirementTestCompiler))
+	record := retirementTestRecord()
+	record.JobID, record.StartKey, record.EndKey, record.CommitCeiling = opts.JobID, opts.StartKey, opts.EndKey, opts.MaxCommitTS
+	opts.Retirement = &record
+	return opts
 }
 
 func retirementStoreForTest(t *testing.T, st MVCCStore) VersionRetirementStore {
@@ -160,6 +171,61 @@ func TestVersionRetirementEncryptedReopen(t *testing.T) {
 	require.ErrorIs(t, err, ErrKeyNotFound)
 }
 
+func TestVersionRetirementAnchorSurvivesSameTimestampReturn(t *testing.T) {
+	forEachRetirementStore(t, func(t *testing.T, st MVCCStore) {
+		ctx := t.Context()
+		activateVersionAdoptionForTest(t, st)
+		require.NoError(t, st.PutAt(ctx, []byte("n"), []byte("unchanged"), 10, 1000))
+		require.NoError(t, st.DeleteAt(ctx, []byte("n-deleted"), 12))
+		record := retirementTestRecord()
+		record.NoReclaim = true
+		retirement := retirementStoreForTest(t, st)
+		require.NoError(t, raftEntryApplier(t, st).ApplyRaftEntry(ctx, 2, func(ctx context.Context) error {
+			if _, err := StageRaftEntryProgress(ctx, 2); err != nil {
+				return err
+			}
+			result, err := StageRaftEntryMigrationCleanup(ctx, CleanupVersionsOptions{
+				Retirement: &record, JobID: record.JobID, AppliedIndex: 2, StartKey: record.StartKey,
+				EndKey: record.EndKey, MaxCommitTS: record.CommitCeiling, MaxVersions: 10,
+			})
+			require.NoError(t, err)
+			require.Zero(t, result.DeletedRows)
+			return retirement.StageVersionRetirement(ctx, record)
+		}))
+		stageAdoptionRowsForTest(t, st, 8, 3)
+		adoptRowsForTest(t, st, 8, 4)
+		sweep, err := retirement.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
+		require.NoError(t, err)
+		require.Equal(t, CleanupVersionsResult{Done: true}, sweep)
+		assertAdoptedRowsForTest(t, st, 3)
+	})
+}
+
+func TestVersionRetirementOldRecordReclaimPolicy(t *testing.T) {
+	record := retirementTestRecord()
+	data, err := json.Marshal([]VersionRetirement{record})
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "NoReclaim")
+	for _, anchor := range []bool{false, true} {
+		state, err := decodeVersionRetirements(data, func(selector []byte) (VersionRetirementSelector, error) {
+			compiled, err := retirementTestCompiler(selector)
+			compiled.NoReclaim = anchor
+			return compiled, err
+		})
+		require.NoError(t, err)
+		page, err := state.reclamationOptions(record.JobID, record.ID)
+		require.NoError(t, err)
+		require.Equal(t, anchor, page == nil)
+		encoded, err := encodeVersionRetirements(state.records)
+		require.NoError(t, err)
+		if anchor {
+			require.Contains(t, string(encoded), `"NoReclaim":true`)
+		} else {
+			require.JSONEq(t, string(data), string(encoded))
+		}
+	}
+}
+
 func TestVersionRetirementRejectsStaleImportsAndFiltersExports(t *testing.T) {
 	forEachRetirementStore(t, func(t *testing.T, st MVCCStore) {
 		require.NoError(t, st.PutAt(t.Context(), []byte("n"), []byte("old"), 10, 0))
@@ -207,7 +273,8 @@ func TestVersionRetirementRejectsStaleWritesBeforeAnyBatchEffects(t *testing.T) 
 func TestVersionRetirementReclamationAgreesAfterIndependentCompaction(t *testing.T) {
 	for _, compact := range []bool{false, true} {
 		t.Run(map[bool]string{false: "uncompacted", true: "compacted"}[compact], func(t *testing.T) {
-			api, err := NewPebbleStore(t.TempDir())
+			dir := t.TempDir()
+			api, err := NewPebbleStore(dir)
 			require.NoError(t, err)
 			st, ok := api.(*pebbleStore)
 			require.True(t, ok)
@@ -224,6 +291,7 @@ func TestVersionRetirementReclamationAgreesAfterIndependentCompaction(t *testing
 				require.NoError(t, st.Compact(t.Context(), 21))
 			}
 			applyRetirementForTest(t, st, 1)
+			record := retirementTestRecord()
 			var deleted uint64
 			var cursor []byte
 			for index := uint64(2); index < 6; index++ {
@@ -235,7 +303,7 @@ func TestVersionRetirementReclamationAgreesAfterIndependentCompaction(t *testing
 						return err
 					}
 					var err error
-					result, err = StageRaftEntryMigrationCleanup(ctx, CleanupVersionsOptions{JobID: 7, AppliedIndex: index,
+					result, err = StageRaftEntryMigrationCleanup(ctx, CleanupVersionsOptions{Retirement: &record, JobID: 7, AppliedIndex: index,
 						StartKey: []byte("n"), EndKey: []byte("o"), MaxCommitTS: 20, MaxVersions: 1, Cursor: cursor})
 					return err
 				}))
@@ -248,7 +316,6 @@ func TestVersionRetirementReclamationAgreesAfterIndependentCompaction(t *testing
 			require.NotZero(t, deleted, "physical reclamation must actually remove rows")
 			_, err = GetVersionAt(t.Context(), st, []byte("n"), 30)
 			require.ErrorIs(t, err, ErrKeyNotFound)
-			dir := st.dir
 			require.NoError(t, st.Close())
 			closed = true
 			reopened := openSSTSnapshotTestStore(t, dir)
@@ -257,4 +324,105 @@ func TestVersionRetirementReclamationAgreesAfterIndependentCompaction(t *testing
 			require.ErrorIs(t, err, ErrKeyNotFound)
 		})
 	}
+}
+
+func TestLegacyAliasCleanupAtStoreBoundary(t *testing.T) {
+	forEachRetirementStore(t, func(t *testing.T, st MVCCStore) {
+		ctx := t.Context()
+		key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
+		head := MarshalListMetaDelta(ListMetaDelta{LenDelta: 1})
+		require.NoError(t, st.PutAt(ctx, key, []byte("base"), 10, 0))
+		require.NoError(t, st.PutAt(ctx, key, head, 20, 0))
+		retirement := retirementStoreForTest(t, st)
+		require.NoError(t, retirement.ConfigureVersionRetirement(func(selector []byte) (VersionRetirementSelector, error) {
+			compiled, err := retirementTestCompiler(selector)
+			compiled.Match = func(_, v []byte) bool { return IsListMetaDeltaValue(v) }
+			compiled.NoReclaim = true
+			return compiled, err
+		}))
+		record := retirementTestRecord()
+		record.StartKey = []byte(LegacyListMetaDeltaPrefix)
+		record.EndKey = PrefixScanEnd(record.StartKey)
+		opts := CleanupVersionsOptions{JobID: record.JobID, StartKey: record.StartKey, EndKey: record.EndKey,
+			MaxVersions: 20, MaxCommitTS: 20, AcceptVersion: func(_, _ []byte) bool { return true }}
+		cleaner, ok := st.(MigrationCleaner)
+		require.True(t, ok)
+		_, err := cleaner.CleanupVersions(ctx, opts)
+		require.ErrorIs(t, err, ErrVersionRetirementUnavailable)
+		opts.AppliedIndex = 1
+		err = raftEntryApplier(t, st).ApplyRaftEntry(ctx, 1, func(ctx context.Context) error {
+			_, err := StageRaftEntryMigrationCleanup(ctx, opts)
+			return err
+		})
+		require.ErrorIs(t, err, ErrVersionRetirementUnavailable)
+		opts.AppliedIndex = 0
+		opts.Retirement = &record
+		result, err := cleaner.CleanupVersions(ctx, opts)
+		require.NoError(t, err)
+		require.Zero(t, result.DeletedRows)
+		opts.AppliedIndex = 1
+		require.NoError(t, raftEntryApplier(t, st).ApplyRaftEntry(ctx, 1, func(ctx context.Context) error {
+			if _, err := StageRaftEntryProgress(ctx, 1); err != nil {
+				return err
+			}
+			page, err := StageRaftEntryMigrationCleanup(ctx, opts)
+			require.NoError(t, err)
+			require.Zero(t, page.DeletedRows)
+			return retirement.StageVersionRetirement(ctx, record)
+		}))
+		_, err = st.GetAt(ctx, key, 30)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+		value, err := st.GetAt(ctx, key, 15)
+		require.NoError(t, err)
+		require.Equal(t, []byte("base"), value)
+		prefix := []byte("stage/")
+		require.NoError(t, st.PutAt(ctx, append(bytes.Clone(prefix), key...), value, 10, 0))
+		promoter, ok := st.(MigrationPromoter)
+		require.True(t, ok)
+		_, err = promoter.PromoteVersions(ctx, PromoteVersionsOptions{JobID: 8, StartKey: prefix, EndKey: PrefixScanEnd(prefix),
+			MaxVersions: 10, TargetKey: func(k []byte) ([]byte, bool) { return bytes.CutPrefix(k, prefix) }})
+		require.ErrorIs(t, err, ErrLegacyAliasMigration)
+	})
+}
+
+func TestCleanupCannotExcludeAliasesToDeleteBaseMetadata(t *testing.T) {
+	forEachRetirementStore(t, func(t *testing.T, st MVCCStore) {
+		key := ListMetaKey([]byte("d|plain"))
+		require.Nil(t, ExtractLegacyListUserKeyFromDelta(key))
+		require.NoError(t, st.PutAt(t.Context(), key, []byte("base"), 10, 0))
+		opts := CleanupVersionsOptions{JobID: 7, StartKey: key, EndKey: PrefixScanEnd(key), MaxVersions: 1, MaxCommitTS: 10, ExcludeLegacyAliases: true}
+		cleaner, ok := st.(MigrationCleaner)
+		require.True(t, ok)
+		_, err := cleaner.CleanupVersions(t.Context(), opts)
+		require.ErrorIs(t, err, ErrVersionRetirementUnavailable)
+		opts.AppliedIndex = 1
+		err = raftEntryApplier(t, st).ApplyRaftEntry(t.Context(), 1, func(ctx context.Context) error {
+			_, err := StageRaftEntryMigrationCleanup(ctx, opts)
+			return err
+		})
+		require.ErrorIs(t, err, ErrVersionRetirementUnavailable)
+		v, err := st.GetAt(t.Context(), key, 20)
+		require.NoError(t, err)
+		require.Equal(t, []byte("base"), v)
+	})
+}
+
+func TestPromotionCannotFinishWithMissingBracketProofs(t *testing.T) {
+	forEachRetirementStore(t, func(t *testing.T, st MVCCStore) {
+		for _, bracket := range []uint64{0, 999} {
+			if bracket != 0 {
+				_, err := st.ImportVersions(t.Context(), ImportVersionsOptions{JobID: 7, BracketID: bracket, BatchSeq: 1})
+				require.NoError(t, err)
+			}
+			promoter, ok := st.(MigrationPromoter)
+			require.True(t, ok)
+			_, err := promoter.PromoteVersions(t.Context(), PromoteVersionsOptions{JobID: 7, MaxVersions: 10, TargetKey: func(k []byte) ([]byte, bool) { return k, true }})
+			require.ErrorIs(t, err, ErrLegacyAliasMigration)
+			reader, ok := st.(MigrationPromotionStateReader)
+			require.True(t, ok)
+			_, exists, err := reader.MigrationPromotionState(t.Context(), 7)
+			require.NoError(t, err)
+			require.False(t, exists)
+		}
+	})
 }

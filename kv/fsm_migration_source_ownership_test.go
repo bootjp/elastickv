@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func installSourceOwnershipForTest(t *testing.T, f *kvFSM, floor uint64) {
+func installSourceGuardForTest(t *testing.T, f *kvFSM) {
 	t.Helper()
 	require.NoError(t, f.RecordAppliedConfiguration(9))
 	guard, err := MarshalTargetStagedReadinessCommand(&pb.TargetStagedReadinessRequest{JobId: 11, MigrationJobId: 11,
@@ -19,6 +19,16 @@ func installSourceOwnershipForTest(t *testing.T, f *kvFSM, floor uint64) {
 	require.NoError(t, err)
 	f.SetApplyIndex(10)
 	require.Nil(t, f.Apply(guard))
+}
+
+func installSourceOwnershipForTest(t *testing.T, f *kvFSM, floor uint64) {
+	t.Helper()
+	installSourceGuardForTest(t, f)
+	acquireSourceOwnershipForTest(t, f, floor)
+}
+
+func acquireSourceOwnershipForTest(t *testing.T, f *kvFSM, floor uint64) {
+	t.Helper()
 	route := distribution.RouteDescriptor{RouteID: 1, Start: []byte("a"), End: []byte("z"), GroupID: 1,
 		State: distribution.RouteStateActive, MinWriteTSExclusive: floor}
 	encoded, err := distribution.EncodeRouteDescriptorForCatalogWrite(route, true)

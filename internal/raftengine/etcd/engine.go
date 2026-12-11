@@ -1,7 +1,6 @@
 package etcd
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -37,12 +36,6 @@ const (
 	defaultTickInterval  = 10 * time.Millisecond
 	defaultHeartbeatTick = 10  // 100ms at 10ms interval
 	defaultElectionTick  = 100 // 1s at 10ms interval (10x heartbeat, etcd/raft recommended ratio)
-	// leaseSafetyMargin is subtracted from electionTimeout when computing the
-	// duration of a leader-local read lease. It absorbs goroutine scheduling
-	// delay between heartbeat ack and lease refresh, GC pauses on the leader,
-	// and bounded wall-clock skew between the leader and a partition's new
-	// leader candidate. See docs/design/2026_04_20_implemented_lease_read.md for the safety argument.
-	leaseSafetyMargin = 300 * time.Millisecond
 	// defaultMaxInflightMsg controls how many in-flight MsgApp messages Raft
 	// allows per peer before waiting for an ACK. It also sizes the inbound
 	// stepCh, dispatchReportCh, and the per-peer outbound "normal" dispatch
@@ -257,11 +250,15 @@ type Snapshot = raftengine.Snapshot
 type StateMachine = raftengine.StateMachine
 
 type OpenConfig struct {
-	asyncSnapshotView  *pipelineSnapshotStorageView
-	namespaceOwnership io.Closer
-	namespaceRecovery  NamespaceRecoveryVerifier
-	GroupID            uint64
-	NativeAdmission    raftengine.NativeAdmission
+	factoryTransport         func([]Peer) *GRPCTransport
+	ReceivedSnapshotOpen     *ReceivedSnapshotOpen
+	ValidateRecovered        func(RecoveredState) error
+	ValidateReceivedSnapshot func([]Peer, SnapshotCut, io.Reader) error
+	asyncSnapshotView        *pipelineSnapshotStorageView
+	namespaceOwnership       io.Closer
+	namespaceRecovery        NamespaceRecoveryVerifier
+	GroupID                  uint64
+	NativeAdmission          raftengine.NativeAdmission
 	// RecoveredAdmission runs synchronously after native startup replay and
 	// durable applied-index publication, before inbound delivery is enabled.
 	// It requires independently bound native WAL identity; nil keeps legacy startup.
@@ -321,6 +318,8 @@ type OpenConfig struct {
 
 type Engine struct {
 	baselineStartupGuard     io.Closer
+	validateRecovered        func(RecoveredState) error
+	validateReceivedSnapshot func([]Peer, SnapshotCut, io.Reader) error
 	recoveredAdmission       func(RecoveredState) error
 	admissionChanged         func()
 	beforeAdmissionChange    func(raftengine.AppliedEntryIdentity, []byte) error
@@ -353,7 +352,8 @@ type Engine struct {
 	// alerted by the metric counter. Stored as int32 for atomic CAS.
 	joinAlarmFired atomic.Bool
 
-	storage   *etcdraft.MemoryStorage
+	storageMu sync.Mutex // protects publication to off-owner readers
+	storage   raftMemoryStorage
 	rawNode   *etcdraft.RawNode
 	persist   etcdstorage.Storage
 	fsm       StateMachine
@@ -477,10 +477,14 @@ type Engine struct {
 	// Serialize source restore with file-backed capture, export, pin close and
 	// publication. The pending identity and close error are guarded by this lock.
 	snapshotMu                     sync.Mutex
+	receivedStepDone               chan struct{} // protected by snapshotMu
 	pendingLocalSnapshot           *localSnapshotCapture
 	snapshotCloseErr               error
 	snapshotWorkerErr              error // worker-owned; observed only after joining it
 	protectedReceivedFSMSnaps      map[uint64]int
+	receivedLeases                 map[uint64]*receivedSnapshotLease // snapshotMu
+	receivedInspection             *receivedStepInspection           // synchronous owner, from pre-Step through its Ready
+	steppedLease                   *receivedSnapshotLease            // synchronous Raft owner
 	pendingReceivedFSMSnapshotStep map[uint64]int
 	pendingReceivedFSMReleaseIndex atomic.Uint64
 	pendingReceivedFSMReleaseRun   atomic.Bool
@@ -502,30 +506,14 @@ type Engine struct {
 	// seek-storm goroutine spikes with raft backpressure.
 	stepQueueFullCount atomic.Uint64
 
-	// ackTracker records per-peer last-response times on the leader and
-	// publishes the majority-ack instant via quorumAckMonoNs. It is
-	// read lock-free from LastQuorumAck() on the hot lease-read path
-	// and updated inside the single event-loop goroutine from
-	// handleStep when a follower response arrives.
-	ackTracker quorumAckTracker
-	// singleNodeLeaderAckMonoNs short-circuits LastQuorumAck on the
-	// single-node leader path: self IS the quorum, so there are no
-	// follower responses to observe. refreshStatus keeps this value
-	// current (set to monoclock.Now().Nanos() each tick while leader
-	// and cluster size is 1; cleared otherwise) so the lease-read hot
-	// path never has to acquire e.mu to check peer count or leader
-	// state. Stored as int64 nanoseconds on the CLOCK_MONOTONIC_RAW
-	// scale so the lease comparison is immune to NTP rate adjustment
-	// and wall-clock steps (see internal/monoclock).
+	// Follower receipts are diagnostic only.
+	ackTracker                quorumAckTracker
 	singleNodeLeaderAckMonoNs atomic.Int64
-	// isLeader mirrors status.State == StateLeader for lock-free reads
-	// on the hot path. refreshStatus writes it on every tick;
-	// recordQuorumAck reads it before admitting a follower response
-	// into ackTracker (so late MsgAppResp / MsgHeartbeatResp arriving
-	// after a step-down cannot repopulate the tracker), and
-	// LastQuorumAck reads it to honor the LeaseProvider contract
-	// ("zero time when the local node is not the leader").
-	isLeader atomic.Bool
+	// Owner-only commit sampled immediately after a remote Step. A size-limited
+	// append may advertise more than the follower actually committed.
+	followerCommit uint64
+	syncReplies    []syncCommitReply
+	isLeader       atomic.Bool
 
 	// leaderLossCbsMu guards the slice of callbacks invoked when the node
 	// transitions out of the leader role (graceful transfer, partition
@@ -647,6 +635,7 @@ type snapshotResult struct {
 }
 
 type dispatchRequest struct {
+	commitReply       bool
 	msg               raftpb.Message
 	permit            *storageWorkPermit
 	snapshotUnpin     func()
@@ -666,6 +655,9 @@ type dispatchRequest struct {
 // within a given message type is preserved because a single peer's MsgApp
 // stream all share one lane and one worker.
 type peerQueues struct {
+	// Owner-only. The response whose commit interval contains this removal
+	// may consume the pre-removal route exactly once.
+	removedAt       uint64
 	normal          chan dispatchRequest
 	heartbeat       chan dispatchRequest
 	election        chan dispatchRequest
@@ -686,6 +678,13 @@ type preparedOpenState struct {
 	peersIndex uint64
 }
 
+func (p preparedOpenState) transportForOpen() *GRPCTransport {
+	if p.cfg.factoryTransport != nil {
+		return p.cfg.factoryTransport(p.peers)
+	}
+	return p.cfg.Transport
+}
+
 // Open starts the etcd/raft backend.
 //
 // Single-node bootstrap waits for local leadership so callers can use the
@@ -697,6 +696,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		return nil, err
 	}
 	defer guard.abandon()
+	prepared.cfg.Transport = prepared.transportForOpen()
 	rawNode, initialApplied, rawNodeApplied, err := recoveredRawNodeForOpen(prepared)
 	if err != nil {
 		_ = closePersist(prepared.disk.Persist)
@@ -723,51 +723,53 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 
 	// Reserve one protected normal queue slot for the owner's deferred boundary.
 	engine := &Engine{
-		baselineStartupGuard:    guard,
-		recoveredAdmission:      prepared.cfg.RecoveredAdmission,
-		admissionChanged:        prepared.cfg.AdmissionChanged,
-		beforeAdmissionChange:   prepared.cfg.BeforeAdmissionChange,
-		nativeAdmission:         prepared.cfg.NativeAdmission,
-		groupID:                 prepared.cfg.GroupID,
-		recoveredIdentity:       copyWALIdentity([]*WALIdentity{prepared.disk.VerifiedIdentity}),
-		nodeID:                  prepared.cfg.NodeID,
-		localID:                 prepared.cfg.LocalID,
-		localAddress:            prepared.cfg.LocalAddress,
-		redisFenceGCJointConfig: redisFenceGCJoint(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
-		dataDir:                 prepared.cfg.DataDir,
-		fsmSnapDir:              filepath.Join(prepared.cfg.DataDir, fsmSnapDirName),
-		tickInterval:            prepared.cfg.TickInterval,
-		electionTick:            prepared.cfg.ElectionTick,
-		joinAsLearner:           prepared.cfg.JoinAsLearner,
-		storage:                 prepared.disk.Storage,
-		rawNode:                 rawNode,
-		persist:                 prepared.disk.Persist,
-		fsm:                     prepared.cfg.StateMachine,
-		peers:                   peerMap,
-		transport:               prepared.cfg.Transport,
-		raftCipher:              prepared.cfg.RaftCipher,
-		raftCutoverIndex:        orInertCutover(prepared.cfg.RaftCutoverIndex),
-		proposeCh:               make(chan proposalRequest),
-		readCh:                  make(chan readRequest),
-		adminCh:                 make(chan adminRequest),
-		stepCh:                  make(chan raftpb.Message, inboundQueueCap),
-		protectedStepCh:         make(chan protectedStep, inboundQueueCap-1),
-		protectedPriorityStepCh: make(chan protectedStep, priorityStepQueueCapacity),
-		priorityStepCh:          make(chan raftpb.Message, priorityStepQueueCapacity),
-		dispatchReportCh:        make(chan dispatchReport, inboundQueueCap),
-		closeCh:                 make(chan struct{}),
-		doneCh:                  make(chan struct{}),
-		startedCh:               make(chan struct{}),
-		leaderReady:             make(chan struct{}),
-		config:                  configurationFromConfState(peerMap, confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
-		voterCount:              len(prepared.disk.LocalSnap.Metadata.GetConfState().GetVoters()),
-		isLearnerNode:           learnerSetFromConfState(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
-		applied:                 initialApplied,
-		dispatchCtx:             dispatchCtx,
-		dispatchCancel:          dispatchCancel,
-		pendingProposals:        map[uint64]proposalRequest{},
-		pendingReads:            map[uint64]readRequest{},
-		pendingConfigs:          map[uint64]adminRequest{},
+		baselineStartupGuard:     guard,
+		validateRecovered:        prepared.cfg.ValidateRecovered,
+		validateReceivedSnapshot: prepared.cfg.ValidateReceivedSnapshot,
+		recoveredAdmission:       prepared.cfg.RecoveredAdmission,
+		admissionChanged:         prepared.cfg.AdmissionChanged,
+		beforeAdmissionChange:    prepared.cfg.BeforeAdmissionChange,
+		nativeAdmission:          prepared.cfg.NativeAdmission,
+		groupID:                  prepared.cfg.GroupID,
+		recoveredIdentity:        copyWALIdentity([]*WALIdentity{prepared.disk.VerifiedIdentity}),
+		nodeID:                   prepared.cfg.NodeID,
+		localID:                  prepared.cfg.LocalID,
+		localAddress:             prepared.cfg.LocalAddress,
+		redisFenceGCJointConfig:  redisFenceGCJoint(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
+		dataDir:                  prepared.cfg.DataDir,
+		fsmSnapDir:               filepath.Join(prepared.cfg.DataDir, fsmSnapDirName),
+		tickInterval:             prepared.cfg.TickInterval,
+		electionTick:             prepared.cfg.ElectionTick,
+		joinAsLearner:            prepared.cfg.JoinAsLearner,
+		storage:                  prepared.disk.Storage,
+		rawNode:                  rawNode,
+		persist:                  prepared.disk.Persist,
+		fsm:                      prepared.cfg.StateMachine,
+		peers:                    peerMap,
+		transport:                prepared.cfg.Transport,
+		raftCipher:               prepared.cfg.RaftCipher,
+		raftCutoverIndex:         orInertCutover(prepared.cfg.RaftCutoverIndex),
+		proposeCh:                make(chan proposalRequest),
+		readCh:                   make(chan readRequest),
+		adminCh:                  make(chan adminRequest),
+		stepCh:                   make(chan raftpb.Message, inboundQueueCap),
+		protectedStepCh:          make(chan protectedStep, inboundQueueCap-1),
+		protectedPriorityStepCh:  make(chan protectedStep, priorityStepQueueCapacity),
+		priorityStepCh:           make(chan raftpb.Message, priorityStepQueueCapacity),
+		dispatchReportCh:         make(chan dispatchReport, inboundQueueCap),
+		closeCh:                  make(chan struct{}),
+		doneCh:                   make(chan struct{}),
+		startedCh:                make(chan struct{}),
+		leaderReady:              make(chan struct{}),
+		config:                   configurationFromConfState(peerMap, confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
+		voterCount:               len(prepared.disk.LocalSnap.Metadata.GetConfState().GetVoters()),
+		isLearnerNode:            learnerSetFromConfState(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
+		applied:                  initialApplied,
+		dispatchCtx:              dispatchCtx,
+		dispatchCancel:           dispatchCancel,
+		pendingProposals:         map[uint64]proposalRequest{},
+		pendingReads:             map[uint64]readRequest{},
+		pendingConfigs:           map[uint64]adminRequest{},
 		// Parse env-tunable retention/snapshot knobs once at Open. Both
 		// are consulted on hot paths (maybePersistLocalSnapshot runs per
 		// Ready-drain; purge runs after each snapshot persist) and the
@@ -779,12 +781,12 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	engine.configIndex.Store(maxAppliedIndex(prepared.disk.LocalSnap))
 	engine.persistedPeersIndex = prepared.peersIndex
 	engine.appliedIndex.Store(initialApplied)
-	if err := engine.recoverOpenConfiguration(prepared, rawNodeApplied); err != nil {
-		_ = closePersist(prepared.disk.Persist)
-		return nil, err
+	if err := engine.finishOpenRecovery(prepared, rawNodeApplied); err != nil {
+		return nil, errors.Join(err, closePersist(prepared.disk.Persist))
 	}
-	engine.nativeConfigurationIndex = engine.currentConfigIndex()
-	engine.initTransport(prepared.cfg)
+	if err := engine.initTransport(prepared.cfg); err != nil {
+		return nil, errors.Join(err, closePersist(prepared.disk.Persist))
+	}
 	engine.initSnapshotWorker()
 	engine.refreshStatus()
 	// Fire the join-as-learner alarm against the persisted snapshot's
@@ -798,11 +800,6 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	// once per process even if a later snapshot or conf change
 	// reapplies the same role assignment. See learner design doc §4.5.
 	engine.alarmIfJoinedAsVoter(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState()))
-	// Surface a misconfiguration where the tick settings produce a
-	// non-positive lease window: lease reads would never hit the fast
-	// path. Don't fail Open -- the engine is still functional via the
-	// slow LinearizableRead path -- but make the degradation visible.
-	engine.warnIfLeaseReadDisabled()
 
 	guard.transferred = true
 	go engine.run()
@@ -813,6 +810,18 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	}
 	opened = true
 	return openedEngine, nil
+}
+
+func (e *Engine) finishOpenRecovery(prepared preparedOpenState, rawNodeApplied uint64) error {
+	if err := e.recoverOpenConfiguration(prepared, rawNodeApplied); err != nil {
+		return err
+	}
+	e.nativeConfigurationIndex = e.currentConfigIndex()
+	p := prepared.cfg.ReceivedSnapshotOpen
+	if p == nil || !p.Pending() {
+		return nil
+	}
+	return e.completeReceivedInstall(p.record, &prepared.disk.LocalSnap)
 }
 
 func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApplied uint64) error {
@@ -836,21 +845,16 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 	return completeExternalRestoreOrigin(prepared.cfg.DataDir, prepared.disk.ExternalRestoreValidated)
 }
 
-func (e *Engine) warnIfLeaseReadDisabled() {
-	if lease := e.LeaseDuration(); lease <= 0 {
-		slog.Warn("etcd raft engine: lease read disabled (non-positive LeaseDuration)",
-			slog.Duration("tick_interval", e.tickInterval),
-			slog.Int("election_tick", e.electionTick),
-			slog.Duration("lease_safety_margin", leaseSafetyMargin),
-			slog.Duration("computed_lease", lease),
-		)
-	}
-}
-
 func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 	cfg, persistedPeers, persistedPeersOK, err := normalizeOpenConfig(cfg)
 	if err != nil {
 		return preparedOpenState{}, err
+	}
+	if p := cfg.ReceivedSnapshotOpen; p != nil && p.Pending() {
+		cfg.Peers, err = p.record.reconcileRoster(cfg, &p.selected.snapshot)
+		if err != nil {
+			return preparedOpenState{}, err
+		}
 	}
 	if err := validateConfig(cfg); err != nil {
 		return preparedOpenState{}, err
@@ -868,20 +872,22 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 	if err != nil {
 		return preparedOpenState{}, err
 	}
-	if cfg.RecoveredAdmission != nil && persistedPeersOK && persistedPeers.Index > disk.LocalSnap.GetMetadata().GetIndex() {
-		_ = closePersist(disk.Persist)
-		return preparedOpenState{}, errors.New("protected peers metadata is ahead of recovered snapshot")
-	}
-	if err := validateOpenPeers(disk.LocalSnap, peers, persistedPeers, persistedPeersOK); err != nil {
-		_ = closePersist(disk.Persist)
-		return preparedOpenState{}, err
-	}
-	peersIndex, err := saveOpenPeerInventory(cfg, disk.LocalSnap, peers, persistedPeers.Index)
+	peersIndex, err := reconcileOpenPeerInventory(cfg, disk.LocalSnap, peers, persistedPeers, persistedPeersOK)
 	if err != nil {
 		_ = closePersist(disk.Persist)
 		return preparedOpenState{}, err
 	}
 	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex}, nil
+}
+
+func reconcileOpenPeerInventory(cfg OpenConfig, snapshot raftpb.Snapshot, peers []Peer, persisted persistedPeers, present bool) (uint64, error) {
+	if cfg.RecoveredAdmission != nil && present && persisted.Index > snapshot.GetMetadata().GetIndex() {
+		return 0, errors.New("protected peers metadata is ahead of recovered snapshot")
+	}
+	if err := validateOpenPeers(snapshot, peers, persisted, present); err != nil {
+		return 0, err
+	}
+	return saveOpenPeerInventory(cfg, snapshot, peers, persisted.Index)
 }
 
 func saveOpenPeerInventory(cfg OpenConfig, snapshot raftpb.Snapshot, peers []Peer, persistedIndex uint64) (uint64, error) {
@@ -895,36 +901,57 @@ func saveOpenPeerInventory(cfg OpenConfig, snapshot raftpb.Snapshot, peers []Pee
 	return index, savePersistedPeersWithBootstrapSeed(cfg.DataDir, index, peers, cfg.BootstrapSeed)
 }
 
-func (e *Engine) initTransport(cfg OpenConfig) {
+func (e *Engine) initTransport(cfg OpenConfig) error {
 	if e.storagePipeline != nil {
 		e.initPipelineSnapshotFiles()
 	}
 	if e.transport == nil {
-		return
+		return nil
 	}
 	// Transport listeners may already be accepting RPCs when Open is called.
 	// Gate inbound delivery on startedCh so messages are not enqueued until the
 	// local run loop has completed startup.
+	if cfg.factoryTransport != nil {
+		if err := e.transport.bindRoster(e.peers); err != nil {
+			return err
+		}
+	}
 	e.peerDispatchers = make(map[uint64]*peerQueues, len(e.peers))
 	// Size the per-peer dispatch buffer to match the Raft inflight limit so that
 	// the channel never drops messages that Raft's flow-control would permit.
 	e.perPeerQueueSize = cfg.MaxInflightMsg
 	e.dispatcherLanesEnabled = dispatcherLanesEnabledFromEnv()
 	e.dispatchStopCh = make(chan struct{})
-	e.transport.SetSpoolDir(cfg.DataDir)
-	e.transport.SetFSMSnapDir(e.fsmSnapDir)
-	e.transport.SetFSMSnapshotPrepare(e.prepareFSMSnapshotWriteLocked)
+	if err := e.transport.bindEngine(e, cfg.DataDir); err != nil {
+		return err
+	}
+	e.transport.setRedisFenceGCObserver(e.observeRedisFenceGC)
+	e.startDispatchWorkers()
+	return nil
+}
+
+func (t *GRPCTransport) bindEngine(e *Engine, spoolDir string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.prepareEngineBindingLocked(); err != nil {
+		return err
+	}
+	t.plaintextSnapshotOwner = e
+	t.ownerDone = e.doneCh
+	t.spoolDir = spoolDir
+	t.fsmSnapDir = e.fsmSnapDir
+	t.prepareFSMWrite = e.prepareFSMSnapshotWriteLocked
+	t.syncSnapshotReceiver = e
 	if e.storagePipeline != nil {
 		files := e.storagePipeline.snapshotFiles
 		env := pipelineConfigurationEnvironment{dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir}
-		e.transport.SetFSMSnapshotPrepare(func(index uint64) error { return files.prepare(env, index) })
+		t.prepareFSMWrite = func(index uint64) error { return files.prepare(env, index) }
+		t.syncSnapshotReceiver = nil
 	}
-	e.transport.SetFSMSnapshotProtection(e.protectReceivedFSMSnapshot, e.unprotectReceivedFSMSnapshot)
-	e.transport.SetFSMPayloadReader(e.readFSMPayloadLocked)
-	e.transport.SetFSMPayloadOpener(e.openFSMPayloadLocked)
-	e.transport.SetHandler(e.handleTransportMessage)
-	e.transport.setRedisFenceGCObserver(e.observeRedisFenceGC)
-	e.startDispatchWorkers()
+	t.protectFSMWrite, t.unprotectFSMWrite = e.protectReceivedFSMSnapshot, e.unprotectReceivedFSMSnapshot
+	t.readFSMPayload, t.openFSMPayload = e.readFSMPayloadLocked, e.openFSMPayloadLocked
+	t.handler = e.handleTransportMessage
+	return nil
 }
 
 func (e *Engine) initSnapshotWorker() {
@@ -940,7 +967,7 @@ func (e *Engine) initSnapshotWorker() {
 	e.startSnapshotWorker()
 }
 
-func rawNodeAppliedForOpen(storage *etcdraft.MemoryStorage, applied uint64, cfg OpenConfig) (uint64, error) {
+func rawNodeAppliedForOpen(storage raftMemoryStorage, applied uint64, cfg OpenConfig) (uint64, error) {
 	if applied == 0 {
 		return 0, nil
 	}
@@ -960,7 +987,7 @@ func rawNodeAppliedForOpen(storage *etcdraft.MemoryStorage, applied uint64, cfg 
 	return rawApplied, nil
 }
 
-func rawNodeAppliedBounds(storage *etcdraft.MemoryStorage, applied uint64) (uint64, uint64, error) {
+func rawNodeAppliedBounds(storage raftMemoryStorage, applied uint64) (uint64, uint64, error) {
 	firstIndex, err := storage.FirstIndex()
 	if err != nil {
 		return 0, 0, errors.WithStack(err)
@@ -983,7 +1010,7 @@ func rawNodeAppliedBounds(storage *etcdraft.MemoryStorage, applied uint64) (uint
 	return baseApplied, applied, nil
 }
 
-func trimRawNodeAppliedForReplay(storage *etcdraft.MemoryStorage, baseApplied, applied uint64, cfg OpenConfig) uint64 {
+func trimRawNodeAppliedForReplay(storage raftMemoryStorage, baseApplied, applied uint64, cfg OpenConfig) uint64 {
 	entries, entriesErr := storage.Entries(baseApplied+1, applied+1, math.MaxUint64)
 	if entriesErr != nil {
 		return applied
@@ -1011,7 +1038,7 @@ func coldStartEntryRequiresReplay(entry *raftpb.Entry, cfg OpenConfig) bool {
 	return err != nil
 }
 
-func replayColdStartVolatileEntries(storage *etcdraft.MemoryStorage, lo, hi uint64, cfg OpenConfig) error {
+func replayColdStartVolatileEntries(storage raftMemoryStorage, lo, hi uint64, cfg OpenConfig) error {
 	entries, err := storage.Entries(lo, hi, math.MaxUint64)
 	if err != nil {
 		return errors.WithStack(err)
@@ -1066,18 +1093,18 @@ func coldStartPayloadIsVolatile(payload []byte, cfg OpenConfig) bool {
 	return classifier.IsVolatileOnlyPayload(payload)
 }
 
-func newRawNode(cfg OpenConfig, storage *etcdraft.MemoryStorage, applied uint64) (*etcdraft.RawNode, error) {
+func newRawNode(cfg OpenConfig, storage raftMemoryStorage, applied uint64) (*etcdraft.RawNode, error) {
 	return newRawNodeWithStorageMode(cfg, storage, applied, false)
 }
 
-func newStorageRawNode(cfg OpenConfig, storage *etcdraft.MemoryStorage, applied uint64) (*etcdraft.RawNode, error) {
+func newStorageRawNode(cfg OpenConfig, storage raftMemoryStorage, applied uint64) (*etcdraft.RawNode, error) {
 	if err := validatePipelineRecoveredStorage(storage); err != nil {
 		return nil, err
 	}
 	return newRawNodeWithStorageMode(cfg, storage, applied, true)
 }
 
-func newRawNodeWithStorageMode(cfg OpenConfig, storage *etcdraft.MemoryStorage, applied uint64, asynchronous bool) (*etcdraft.RawNode, error) {
+func newRawNodeWithStorageMode(cfg OpenConfig, storage raftMemoryStorage, applied uint64, asynchronous bool) (*etcdraft.RawNode, error) {
 	config := &etcdraft.Config{
 		ID:                        cfg.NodeID,
 		ElectionTick:              cfg.ElectionTick,
@@ -1142,7 +1169,7 @@ func (e *Engine) ReadinessState() raftengine.ReadinessState {
 	if e == nil {
 		return raftengine.ReadinessState{Stopped: true}
 	}
-	state := raftengine.ReadinessState{Restoring: e.snapshotRestoring.Load(), Failed: e.readinessFailed.Load(), Stopped: e.isClosing()}
+	state := raftengine.ReadinessState{Restoring: e.snapshotRestoring.Load() || e.snapshotTransition.Load(), Failed: e.readinessFailed.Load(), Stopped: e.isClosing()}
 	select {
 	case <-e.startedCh:
 		state.Started = true
@@ -1190,9 +1217,7 @@ func (e *Engine) Close() error {
 	if e == nil {
 		return nil
 	}
-	e.closeOnce.Do(func() {
-		close(e.closeCh)
-	})
+	e.requestShutdown()
 	<-e.doneCh
 	if err := e.currentError(); err != nil && (e.snapshotShutdownError() != nil || !errors.Is(err, errClosed)) {
 		return err
@@ -1347,39 +1372,11 @@ func (e *Engine) RecoveryLinearizableRead(ctx context.Context) (uint64, error) {
 	return e.submitReadRequest(ctx, true, true)
 }
 
-// LeaseDuration returns the time during which a lease holder can serve
-// reads from local state without re-confirming leadership via ReadIndex.
-// It is bounded by electionTimeout - leaseSafetyMargin so that the lease
-// expires before a successor leader could realistically be elected and
-// accept new writes elsewhere.
-func (e *Engine) LeaseDuration() time.Duration {
-	if e == nil {
-		return 0
-	}
-	tick := e.tickInterval
-	if tick <= 0 {
-		tick = defaultTickInterval
-	}
-	election := e.electionTick
-	if election <= 0 {
-		election = defaultElectionTick
-	}
-	d := time.Duration(election)*tick - leaseSafetyMargin
-	if d < 0 {
-		return 0
-	}
-	return d
-}
+// LeaseDuration disables cached read fences for every native engine consumer.
+func (*Engine) LeaseDuration() time.Duration { return 0 }
 
-// AppliedIndex returns the highest log index applied to the local FSM.
-// Suitable for callers that need a non-blocking read fence equivalent
-// to what LinearizableRead would have returned, paired with an
-// external quorum confirmation (e.g. a valid lease).
-//
-// Lock-free: reads the mirrored atomic.Uint64 written by the run
-// loop's apply path (and by Restore's snapshot installation), so the
-// lease-read fast path does not contend with refreshStatus's write
-// lock under high read concurrency.
+// AppliedIndex returns the local FSM's applied index. A linearizable reader
+// must first confirm its read index with the quorum and wait for local apply.
 func (e *Engine) AppliedIndex() uint64 {
 	if e == nil {
 		return 0
@@ -1387,34 +1384,9 @@ func (e *Engine) AppliedIndex() uint64 {
 	return e.appliedIndex.Load()
 }
 
-// LastQuorumAck returns the monotonic-raw instant by which a majority
-// of followers most recently responded to the leader, or the zero
-// Instant when no such observation exists (follower / candidate /
-// startup).
-//
-// Lock-free: reads atomic.Int64 values published by recordQuorumAck
-// (multi-node cluster) or refreshStatus (single-node cluster keeps
-// singleNodeLeaderAckMonoNs alive with monoclock.Now() while leader,
-// so the hot lease-read path performs zero lock work). The monotonic-
-// raw source keeps the lease safe against NTP-slew / wall-clock-step
-// events; see raftengine.LeaseProvider for the correctness contract.
-func (e *Engine) LastQuorumAck() monoclock.Instant {
-	if e == nil {
-		return monoclock.Zero
-	}
-	// Honor the LeaseProvider contract that non-leaders always return
-	// the zero Instant. Without this guard a late MsgAppResp that
-	// sneaks past recordQuorumAck (or a tracker entry that survived a
-	// brief step-down/step-up window) could leak stale liveness into
-	// the caller's fast-path validation.
-	if !e.isLeader.Load() || e.configurationTransition.Load() || e.snapshotTransition.Load() {
-		return monoclock.Zero
-	}
-	if ns := e.singleNodeLeaderAckMonoNs.Load(); ns != 0 {
-		return monoclock.FromNanos(ns)
-	}
-	return e.ackTracker.load()
-}
+// LastQuorumAck cannot certify a read. Even a current-term voter response
+// can arrive after a successor has committed a write.
+func (*Engine) LastQuorumAck() monoclock.Instant { return monoclock.Zero }
 
 // DispatchDropCount returns the total number of outbound raft messages
 // dropped before hitting the transport because the per-peer normal or
@@ -1541,16 +1513,13 @@ func (e *Engine) StepQueueFullCount() uint64 {
 // on shutdown() while the node was still leader. Callbacks are NOT
 // fired at the moment a transfer starts (LeadTransferee != 0); they
 // only fire once the transfer completes and state flips to follower.
-// Lease-read callers use this to invalidate cached lease state so the
-// next read takes the slow path.
+// Coordinators use this to discard a leader-owned timestamp window.
 //
 // Callbacks run synchronously from refreshStatus / shutdown / fail
 // and MUST be non-blocking (each should be a fast, lock-free
 // invalidation). A panic inside a callback is contained and logged
 // so a bug in one holder cannot crash the engine or break other
-// callbacks. LeaseRead also guards its fast path on
-// engine.State() == StateLeader so the small window between the
-// transition and this callback completing cannot serve stale reads.
+// callbacks.
 //
 // The returned deregister function removes this specific registration
 // and is safe to call multiple times. Long-lived callers (coordinators
@@ -1729,18 +1698,7 @@ func (e *Engine) invokeLeaderAcquiredCallback(fn func()) {
 func (e *Engine) invokeLeaderLossCallback(fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
-			// A buggy lease holder must not crash the node. Log the
-			// recovery so operators can see lease-invalidation hooks
-			// misbehaving in production; swallow the panic so the
-			// engine status loop / shutdown path continues.
-			//
-			// Note: if a callback panics before it invalidates its
-			// lease, fast-path reads on that lease keep succeeding
-			// until wall-clock expiry. Safety is then bounded by the
-			// lease duration (strictly shorter than electionTimeout),
-			// not by the slow-path re-verification. The slow path
-			// re-verifies leadership only once the lease has
-			// naturally expired.
+			// Keep notifying the remaining listeners after a callback panics.
 			if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelError) {
 				logger.Error("etcd raft engine: leader-loss callback panicked",
 					slog.String("node_id", e.localID),
@@ -2051,16 +2009,23 @@ func (e *Engine) run() {
 		return
 	}
 	e.markStarted()
+	e.runSyncEvents(ticker.C)
+}
 
+func (e *Engine) runSyncEvents(tick <-chan time.Time) {
 	for {
 		if err := e.drainReady(); err != nil {
 			e.fail(err)
 			return
 		}
 
-		ok, err := e.handleEvent(ticker.C)
+		ok, err := e.handleEvent(tick)
 		if err != nil {
 			e.fail(err)
+			return
+		}
+		if e.isClosing() && e.currentError() != nil {
+			// A fatal Step has already joined workers and closed persistence.
 			return
 		}
 		if !ok {
@@ -2645,6 +2610,7 @@ func (e *Engine) drainReady() error {
 		if err != nil {
 			return err
 		}
+		dispatchReady = e.holdSyncCommitReplies(dispatchReady)
 		if err := e.persistReady(rd); err != nil {
 			return err
 		}
@@ -2689,35 +2655,60 @@ func (e *Engine) persistReadyWithSnapshotLocked(rd etcdraft.Ready) error {
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 
-	if err := e.applyReadyLocked(rd); err != nil {
+	s := rd.Snapshot
+	if !isolatesReceivedCommit(rd, e.applied) {
+		return errors.New("received snapshot Ready does not isolate its native commit")
+	}
+	peers, p, err := e.prepareReceivedInstall(s)
+	if err != nil {
 		return err
 	}
-	if e.persist == nil {
-		e.releaseProtectedReceivedFSMSnapshotsUpToLocked(snapshotIndex(rd.Snapshot))
-		return nil
-	}
-	if err := persistReadyToWAL(e.persist, rd); err != nil {
+	defer p.close()
+	r, err := e.persistReceivedCandidate(rd, p, peers)
+	if err != nil {
 		return err
 	}
-	if err := e.persistReceivedSnapshotAppliedIndex(rd.Snapshot); err != nil {
+	if err = e.installReceivedSnapshot(s, peers, p); err != nil {
 		return err
 	}
-	e.releaseProtectedReceivedFSMSnapshotsUpToLocked(snapshotIndex(rd.Snapshot))
+	if err = e.applyReadyHardState(rd.HardState); err != nil {
+		return err
+	}
+	if r != nil {
+		if err = e.completeReceivedInstall(r, s); err != nil {
+			return err
+		}
+	} else if err = e.validateReceivedState(); err != nil {
+		return err
+	}
+	e.finishSnapshotReadyLocked(s)
+	e.snapshotRestoring.Store(false)
 	return nil
+}
+
+func isolatesReceivedCommit(rd etcdraft.Ready, applied uint64) bool {
+	index := snapshotIndex(rd.Snapshot)
+	term := rd.Snapshot.GetMetadata().GetTerm()
+	return index > applied && rd.GetCommit() == index && term != 0 && rd.GetTerm() >= term &&
+		len(rd.Entries) == 0 && len(rd.CommittedEntries) == 0
+}
+
+func (e *Engine) persistReceivedCandidate(rd etcdraft.Ready, p *receivedPayload, peers []Peer) (*receivedRecord, error) {
+	if e.persist == nil {
+		return nil, nil
+	}
+	r, image, err := e.prepareReceivedRecord(rd.Snapshot, rd.HardState, p, peers)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.persistReceivedCut(r, image, rd.Snapshot, rd.HardState); err != nil {
+		return nil, err
+	}
+	return r, r.checkCandidate(e.dataDir, p)
 }
 
 func (e *Engine) applyReady(rd etcdraft.Ready) error {
 	if err := e.applyReadySnapshot(rd.Snapshot); err != nil {
-		return err
-	}
-	if err := e.applyReadyEntries(rd.Entries); err != nil {
-		return err
-	}
-	return e.applyReadyHardState(rd.HardState)
-}
-
-func (e *Engine) applyReadyLocked(rd etcdraft.Ready) error {
-	if err := e.applyReadySnapshotLocked(rd.Snapshot); err != nil {
 		return err
 	}
 	if err := e.applyReadyEntries(rd.Entries); err != nil {
@@ -2732,95 +2723,120 @@ func (e *Engine) handleStep(msg raftpb.Message) {
 
 // The result reports error-free Step admission, not persistence or an ACK.
 func (e *Engine) handleStepWithAdmission(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error) bool {
+	return e.stepWithReceivedLease(msg, nil, request, admit)
+}
+
+func (e *Engine) stepWithReceivedLease(msg raftpb.Message, lease *receivedSnapshotLease, request *raftengine.NativeRequest, admit func(func() error) error) bool {
+	return e.stepReceivedObserved(msg, lease, request, admit, nil)
+}
+
+func (e *Engine) stepReceivedObserved(msg raftpb.Message, lease *receivedSnapshotLease, request *raftengine.NativeRequest, admit func(func() error) error, observed func()) bool {
+	ok := e.admitReceivedStep(msg, lease, request, admit)
+	if e.receivedInspection != nil {
+		defer e.finishReceivedInspection()
+	}
+	if observed != nil {
+		observed()
+	}
+	if ok && msg.GetType() == raftpb.MsgSnap && e.rawNode.HasReady() {
+		if err := e.drainReady(); err != nil {
+			e.fail(err)
+			return false
+		}
+	}
+	return ok
+}
+
+func (e *Engine) admitReceivedStep(msg raftpb.Message, lease *receivedSnapshotLease, request *raftengine.NativeRequest, admit func(func() error) error) bool {
+	if msg.GetType() != raftpb.MsgSnap {
+		return e.stepSelectedMessage(msg, request, admit, false)
+	}
+	hadReady := e.rawNode != nil && e.rawNode.HasReady()
+	if !e.selectReceivedSnapshot(lease) {
+		return false
+	}
+	if validateIncomingSnapshot(msg.Snapshot) != nil || validateReceivedInstallConfiguration(msg.Snapshot.GetMetadata().GetConfState()) != nil {
+		e.discardSnapshotStep(msg)
+		return false
+	}
+	if e.persist != nil && snapshotIndex(msg.Snapshot) > e.rawNode.BasicStatus().GetCommit() {
+		image, err := e.preflightReceivedStep(msg.Snapshot)
+		if err != nil {
+			if errors.Is(err, errReceivedPreflightCapacity) {
+				e.discardSnapshotStep(msg)
+			} else {
+				e.fail(err)
+			}
+			return false
+		}
+		e.receivedInspection = image
+	}
+	return e.stepSelectedMessage(msg, request, admit, hadReady)
+}
+
+func (e *Engine) stepSelectedMessage(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error, hadReady bool) bool {
 	if e.rawNode == nil {
 		return false
 	}
 	commitBeforeStep := e.rawNode.BasicStatus().GetCommit()
-	err := e.mutateNative(context.Background(), request, msg.GetType() == raftpb.MsgSnap, func() error {
+	invalidate := msg.GetType() == raftpb.MsgSnap && (hadReady || !e.coveredSyncSnapshot(&msg))
+	err := e.mutateNative(context.Background(), request, invalidate, func() error {
 		return admit(func() error {
 			e.recordLeaderContact(msg)
 			e.recordQuorumAck(msg)
-			return e.stepRawNode(&msg)
+			return e.stepPeerAndCaptureCommit(&msg)
 		})
 	})
 	if err != nil {
-		if errors.Is(err, peersession.ErrDenied) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) || errors.Is(err, context.Canceled) {
-			e.removeReceivedFSMSnapshotToken(msg)
-			e.unprotectReceivedFSMSnapshotToken(msg)
-			return false
-		}
-		if errors.Is(err, etcdraft.ErrStepPeerNotFound) {
-			e.removeReceivedFSMSnapshotToken(msg)
-			e.unprotectReceivedFSMSnapshotToken(msg)
-			return false
-		}
-		e.fail(errors.WithStack(err))
+		e.handleStepFailure(msg, err)
 		return false
 	}
-	if e.unprotectReceivedFSMSnapshotTokenIfCommitted(msg, commitBeforeStep) {
-		e.removeReceivedFSMSnapshotToken(msg)
-		return true
+	if receivedFSMSnapshotCommitted(msg, commitBeforeStep) || !e.rawNode.HasReady() {
+		e.discardSnapshotStep(msg)
+	} else if e.steppedLease == nil {
+		e.trackReceivedFSMSnapshotStep(msg)
+		e.unprotectReceivedFSMSnapshotTokenIfApplied(msg)
 	}
-	if !e.rawNode.HasReady() {
-		e.removeReceivedFSMSnapshotToken(msg)
-		e.unprotectReceivedFSMSnapshotToken(msg)
-		return true
-	}
-	e.trackReceivedFSMSnapshotStep(msg)
-	e.unprotectReceivedFSMSnapshotTokenIfApplied(msg)
 	return true
 }
 
-// recordQuorumAck updates the per-peer last-response time when msg is
-// a follower -> leader response, so LastQuorumAck() reflects ongoing
-// majority liveness without requiring a fresh ReadIndex.
-//
-// Called inside the event-loop goroutine (single writer to e.peers
-// and to the raft state), so the e.peers read is race-free.
-//
-// Gated on the atomic isLeader mirror: a transport-level MsgAppResp /
-// MsgHeartbeatResp can land shortly after a step-down (reset() has
-// already cleared ackTracker); admitting it here would repopulate
-// the tracker and leak a stale liveness instant into the next
-// re-election as a non-zero LastQuorumAck(). isLeader is written by
-// refreshStatus on every tick, which catches every role transition
-// before the next handleStep runs.
+func (e *Engine) stepPeerAndCaptureCommit(msg *raftpb.Message) error {
+	if err := e.stepRawNode(msg); err != nil {
+		return err
+	}
+	if isLeaderContactMessage(msg.GetType()) {
+		e.followerCommit = e.rawNode.BasicStatus().GetCommit()
+	}
+	return nil
+}
+
+func (e *Engine) handleStepFailure(msg raftpb.Message, err error) {
+	if errors.Is(err, peersession.ErrDenied) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, etcdraft.ErrStepPeerNotFound) {
+		e.discardSnapshotStep(msg)
+		return
+	}
+	e.fail(errors.WithStack(err))
+}
+
+// Record current-voter responses for owner diagnostics. Receipt time cannot fence a read.
 func (e *Engine) recordQuorumAck(msg raftpb.Message) {
-	if !isFollowerResponse(msg.GetType()) {
+	if !isFollowerResponse(msg.GetType()) || msg.GetFrom() == e.nodeID || e.voterCount <= 1 {
 		return
 	}
-	from := msg.GetFrom()
-	if from == 0 || from == e.nodeID {
+	if !e.currentLeaseTerm(msg.GetTerm()) {
 		return
 	}
-	if !e.isLeader.Load() {
+	voters := e.applyNativeTrackerConfig().Voters
+	if _, ok := voters[0][msg.GetFrom()]; !ok || len(voters[1]) != 0 {
 		return
 	}
-	// Reject acks from peers not in the current membership. Without
-	// this filter, a late MsgAppResp from a just-removed peer (which
-	// rawNode.Step will immediately reject with ErrStepPeerNotFound)
-	// would still land an ack in the tracker -- resurrecting the
-	// "ghost" entry that removePeer just pruned. Since we run on the
-	// event-loop goroutine (the sole writer to e.peers), the map read
-	// here is race-free.
-	if _, ok := e.peers[from]; !ok {
-		return
-	}
-	// Reject acks from learners. A learner does not vote and must not
-	// contribute to the voter-majority denominator on the lease-read
-	// fast path. See docs/design/2026_04_26_implemented_raft_learner.md
-	// §4.6. Both e.peers and e.isLearnerNode are written from the
-	// apply loop (single writer for both), so reading here under the
-	// run-loop goroutine is race-free for the same reason as e.peers
-	// above.
-	if e.isLearnerNode[from] {
-		return
-	}
-	voterCount := e.voterCount
-	if voterCount <= 1 {
-		return
-	}
-	e.ackTracker.recordAck(from, followerQuorumForClusterSize(voterCount))
+	e.ackTracker.recordAck(msg.GetFrom(), followerQuorumForClusterSize(e.voterCount))
+}
+
+func (e *Engine) currentLeaseTerm(term uint64) bool {
+	basic := e.rawNode.BasicStatus()
+	return e.isLeader.Load() && basic.RaftState == etcdraft.StateLeader && basic.GetTerm() == term && !e.snapshotTransition.Load() && !e.configurationTransition.Load()
 }
 
 // followerQuorumForClusterSize returns the number of non-self peer
@@ -2841,12 +2857,7 @@ func followerQuorumForClusterSize(clusterSize int) int {
 	return clusterSize / 2 //nolint:mnd
 }
 
-// isFollowerResponse reports whether a Raft message type represents a
-// follower acknowledging the leader. We use only the two response
-// types that ALL committed replication traffic passes through:
-// MsgAppResp (log append ack) and MsgHeartbeatResp (passive heartbeat
-// ack). Either one is proof that the peer's election timer has been
-// reset, which is what the lease relies on.
+// These native follower replies can acknowledge a newly committed prefix.
 func isFollowerResponse(t raftpb.MessageType) bool {
 	return t == raftpb.MsgAppResp || t == raftpb.MsgHeartbeatResp
 }
@@ -2933,7 +2944,7 @@ func (e *Engine) coalesceHeartbeatResp(ch chan dispatchRequest, msg raftpb.Messa
 		if !ok {
 			break
 		}
-		if !replaced {
+		if !replaced && !req.commitReply {
 			req, replaced = e.replacePlainHeartbeatResponse(req, msg)
 		}
 		drained = append(drained, req)
@@ -3063,28 +3074,86 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 	if etcdraft.IsEmptySnap(snapshot) {
 		return nil
 	}
+	peers, p, err := e.prepareReceivedInstall(snapshot)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	if err = e.installReceivedSnapshot(snapshot, peers, p); err != nil {
+		return err
+	}
+	e.snapshotRestoring.Store(false)
+	return nil
+}
+func (e *Engine) prepareReceivedInstall(snapshot *raftpb.Snapshot) ([]Peer, *receivedPayload, error) {
+	if err := validateReceivedMetadata(snapshot); err != nil {
+		return nil, nil, err
+	}
 	e.snapshotRestoring.Store(true)
 	e.invalidateAdmission()
 	if err := e.retireLocalSnapshotLocked(); err != nil {
+		return nil, nil, err
+	}
+	if len(snapshot.GetData()) == 0 {
+		return nil, nil, errors.WithStack(errSnapshotRequired)
+	}
+	if e.fsm == nil {
+		return nil, nil, errors.New("received snapshot restore requires an FSM")
+	}
+	peers, err := e.receivedInstallPeers(snapshot.GetMetadata().GetConfState())
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := pinReceivedPayload(e.fsmSnapDir, snapshot)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := e.validateReceivedPayload(peers, snapshotCut(snapshot), p); err != nil {
+		return nil, nil, errors.Join(err, p.close())
+	}
+	return peers, p, nil
+}
+
+func (e *Engine) receivedInstallPeers(state *raftpb.ConfState) ([]Peer, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	local := Peer{NodeID: e.nodeID, ID: e.localID, Address: e.localAddress}
+	if e.persist == nil && local.ID == "" && local.Address == "" {
+		local = e.peers[e.nodeID]
+	}
+	return receivedRoster(e.peers, state, local)
+}
+
+func (e *Engine) hasProtectedSnapshotRecovery() bool {
+	return e.recoveredIdentity != nil || e.recoveredAdmission != nil || e.admissionChanged != nil
+}
+
+func (e *Engine) validateReceivedPayload(peers []Peer, cut SnapshotCut, p *receivedPayload) error {
+	if e.persist != nil && e.hasProtectedSnapshotRecovery() {
+		if e.validateReceivedSnapshot == nil || e.validateRecovered == nil || e.recoveredAdmission == nil {
+			return errors.New("protected received snapshot requires preflight and recovery validators")
+		}
+		if err := requireReceivedMarker(e.fsm); err != nil {
+			return err
+		}
+	}
+	if e.validateReceivedSnapshot != nil {
+		return e.validateReceivedSnapshot(slices.Clone(peers), cut, p.reader())
+	}
+	return nil
+}
+func (e *Engine) installReceivedSnapshot(snapshot *raftpb.Snapshot, peers []Peer, p *receivedPayload) error {
+	confState := confStateValue(snapshot.GetMetadata().GetConfState())
+	if err := p.verifyPath(); err != nil {
 		return err
 	}
-	// etcdraft.IsEmptySnap only validates the raft metadata. This backend also
-	// requires FSM payload bytes so it can restore local state before applying
-	// the metadata snapshot to MemoryStorage.
-	if len(snapshot.GetData()) == 0 {
-		return errors.WithStack(errSnapshotRequired)
+	if err := restoreSnapshotAt(e.fsm, snapshotIndex(snapshot), p.reader()); err != nil {
+		return errors.Wrap(err, "restore received snapshot")
 	}
-	confState := confStateValue(snapshot.GetMetadata().GetConfState())
-	e.mu.RLock()
-	peers, err := peerListForConfState(e.peers, confState)
-	e.mu.RUnlock()
-	if err != nil {
-		return errors.Wrapf(err, "validate snapshot peers index=%d", snapshot.GetMetadata().GetIndex())
+	if err := guardReceivedMarker(e.fsm, snapshotIndex(snapshot)); err != nil {
+		return err
 	}
-	// Snapshot application is intentionally synchronous with the raft loop: the
-	// local FSM must reflect the incoming raft snapshot before Ready can advance
-	// and later committed entries can be applied safely.
-	if err := e.restoreReadySnapshotFSM(snapshot); err != nil {
+	if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
 		return err
 	}
 	configurationIndex, err := e.receivedSnapshotConfigurationIndex(snapshot.GetMetadata().GetIndex())
@@ -3092,7 +3161,9 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 		return err
 	}
 	if err := e.withNative(context.Background(), nil, func() error {
-		if err := e.storage.ApplySnapshot(snapshot); err != nil {
+		// MemoryStorage normalizes optional metadata fields in its argument.
+		// Advance and receive-lease matching must see the original Ready.
+		if err := e.storage.ApplySnapshot(proto.CloneOf(snapshot)); err != nil {
 			return errors.WithStack(err)
 		}
 		e.nativeConfigurationIndex = configurationIndex
@@ -3107,7 +3178,6 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 	e.snapshotMemberSince = nil
 	e.applied = snapshot.GetMetadata().GetIndex()
 	e.appliedIndex.Store(snapshot.GetMetadata().GetIndex())
-	e.clearPendingConfChange(snapshot.GetMetadata().GetIndex())
 	// Refresh the voter-cache from the snapshot's ConfState so
 	// downstream apply-loop reads (recordQuorumAck, refreshStatus,
 	// removePeer) see the post-snapshot voter set even before any
@@ -3127,29 +3197,6 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 		return err
 	}
 	e.alarmIfJoinedAsVoter(confState)
-	// Failed restores retain the not-ready fence until terminal shutdown.
-	e.snapshotRestoring.Store(false)
-	return nil
-}
-
-func (e *Engine) restoreReadySnapshotFSM(snapshot *raftpb.Snapshot) error {
-	if isSnapshotToken(snapshot.GetData()) {
-		tok, err := decodeSnapshotToken(snapshot.GetData())
-		if err != nil {
-			return errors.Wrapf(err, "decode snapshot token index=%d", snapshot.GetMetadata().GetIndex())
-		}
-		if err := openAndRestoreFSMSnapshot(e.fsm, fsmSnapPath(e.fsmSnapDir, tok.Index), tok.CRC32C); err != nil {
-			return errors.Wrapf(err, "restore fsm snapshot file index=%d crc=%08x", tok.Index, tok.CRC32C)
-		}
-	} else {
-		// Legacy format: full FSM payload in snapshot.Data.
-		if err := e.fsm.Restore(bytes.NewReader(snapshot.GetData())); err != nil {
-			return errors.Wrapf(err, "restore fsm from legacy snapshot payload index=%d", snapshot.GetMetadata().GetIndex())
-		}
-	}
-	if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
-		return errors.Wrap(err, "recover snapshot namespace configuration")
-	}
 	return nil
 }
 
@@ -3257,11 +3304,11 @@ func (e *Engine) maybePersistLocalSnapshot() error {
 		return nil
 	}
 
-	current, err := e.storage.Snapshot()
+	current, err := installedSnapshotReference(e.storage)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	currentIndex := snapshotIndex(current)
+	currentIndex := current.metadata.GetIndex()
 	required, due := e.localSnapshotDue(currentIndex)
 	if !due {
 		return nil
@@ -3688,6 +3735,8 @@ func nodeInVoters(confState raftpb.ConfState, nodeID uint64) bool {
 // docs/design/2026_04_26_implemented_raft_learner.md §4.6.
 func (e *Engine) refreshVoterCache(confState raftpb.ConfState) {
 	e.mu.Lock()
+	e.ackTracker.reset()
+	e.singleNodeLeaderAckMonoNs.Store(0)
 	e.voterCount = len(confState.Voters)
 	e.isLearnerNode = learnerSetFromConfState(confState)
 	e.redisFenceGCJointConfig = redisFenceGCJoint(confState)
@@ -3860,14 +3909,15 @@ func (e *Engine) prepareFSMSnapshotWrite(index uint64) error {
 }
 
 func (e *Engine) removeUnreferencedFSMSnapshot(index uint64, snapDir string) error {
-	if e.fsmSnapDir == "" || e.protectedReceivedFSMSnaps[index] > 0 || e.storage == nil {
+	storage := e.publishedStorage()
+	if e.fsmSnapDir == "" || e.protectedReceivedFSMSnaps[index] > 0 || storage == nil {
 		return nil
 	}
-	current, err := e.storage.Snapshot()
+	current, err := installedSnapshotReference(storage)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
-	if index <= snapshotIndex(current) {
+	if index <= current.metadata.GetIndex() {
 		return nil
 	}
 	live, err := collectLiveSnapIndexes(snapDir)
@@ -3890,23 +3940,30 @@ func (e *Engine) protectReceivedFSMSnapshot(index uint64) bool {
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
-	if index <= e.appliedIndex.Load() {
+	return e.protectReceivedFSMSnapshotLocked(index)
+}
+
+func (e *Engine) protectReceivedFSMSnapshotLocked(index uint64) bool {
+	if !e.canProtectReceivedFSMSnapshotLocked(index) {
 		return false
-	}
-	if e.storage != nil {
-		current, err := e.storage.Snapshot()
-		if err != nil || index <= snapshotIndex(current) {
-			return false
-		}
 	}
 	if e.protectedReceivedFSMSnaps == nil {
 		e.protectedReceivedFSMSnaps = make(map[uint64]int, 1)
 	}
-	if e.protectedReceivedFSMSnaps[index] > 0 {
-		return false
-	}
 	e.protectedReceivedFSMSnaps[index]++
 	return true
+}
+
+func (e *Engine) canProtectReceivedFSMSnapshotLocked(index uint64) bool {
+	if index <= e.appliedIndex.Load() || e.protectedReceivedFSMSnaps[index] > 0 {
+		return false
+	}
+	storage := e.publishedStorage()
+	if storage == nil {
+		return true
+	}
+	current, err := installedSnapshotReference(storage)
+	return err == nil && index > current.metadata.GetIndex()
 }
 
 func (e *Engine) unprotectReceivedFSMSnapshot(index uint64) {
@@ -3919,15 +3976,22 @@ func (e *Engine) unprotectReceivedFSMSnapshot(index uint64) {
 }
 
 func (e *Engine) unprotectReceivedFSMSnapshotLocked(index uint64) {
-	if e.protectedReceivedFSMSnaps == nil {
+	if e.receivedLeases[index] != nil || e.protectedReceivedFSMSnaps == nil {
 		return
 	}
 	count := e.protectedReceivedFSMSnaps[index]
 	if count <= 1 {
-		delete(e.protectedReceivedFSMSnaps, index)
+		e.releaseReceivedPinLocked(index)
 		return
 	}
 	e.protectedReceivedFSMSnaps[index] = count - 1
+}
+
+func (e *Engine) releaseReceivedPinLocked(index uint64) {
+	delete(e.protectedReceivedFSMSnaps, index)
+	if capture := e.pendingLocalSnapshot; capture != nil && capture.index == index {
+		capture.wakePublisher()
+	}
 }
 
 func (e *Engine) releaseProtectedReceivedFSMSnapshotsUpToLocked(index uint64) {
@@ -3935,8 +3999,8 @@ func (e *Engine) releaseProtectedReceivedFSMSnapshotsUpToLocked(index uint64) {
 		return
 	}
 	for protectedIndex := range e.protectedReceivedFSMSnaps {
-		if protectedIndex <= index {
-			delete(e.protectedReceivedFSMSnaps, protectedIndex)
+		if protectedIndex <= index && e.receivedLeases[protectedIndex] == nil {
+			e.releaseReceivedPinLocked(protectedIndex)
 		}
 	}
 }
@@ -3995,13 +4059,19 @@ func (e *Engine) unprotectReceivedFSMSnapshotTokenIfApplied(msg raftpb.Message) 
 	e.unprotectReceivedFSMSnapshot(index)
 }
 
-func (e *Engine) unprotectReceivedFSMSnapshotTokenIfCommitted(msg raftpb.Message, committedIndex uint64) bool {
+func receivedFSMSnapshotCommitted(msg raftpb.Message, committedIndex uint64) bool {
 	index, ok := receivedFSMSnapshotTokenIndex(msg)
-	if !ok || index > committedIndex {
-		return false
+	return ok && index <= committedIndex
+}
+
+func (e *Engine) discardSnapshotStep(msg raftpb.Message) {
+	if e.steppedLease != nil {
+		e.finishReceivedLease(e.steppedLease, false)
+		e.steppedLease = nil
+		return
 	}
-	e.unprotectReceivedFSMSnapshot(index)
-	return true
+	e.removeReceivedFSMSnapshotToken(msg)
+	e.unprotectReceivedFSMSnapshotToken(msg)
 }
 
 func (e *Engine) trackReceivedFSMSnapshotStep(msg raftpb.Message) {
@@ -4016,6 +4086,12 @@ func (e *Engine) trackReceivedFSMSnapshotStep(msg raftpb.Message) {
 }
 
 func (e *Engine) releaseIgnoredReceivedFSMSnapshotSteps(rd etcdraft.Ready) {
+	if e.steppedLease != nil {
+		// Snapshot Ready resolved its lease under snapshotMu. A successful
+		// Ready still carrying a stepped lease omitted that snapshot.
+		e.finishReceivedLease(e.steppedLease, false)
+		e.steppedLease = nil
+	}
 	if len(e.pendingReceivedFSMSnapshotStep) == 0 {
 		return
 	}
@@ -4044,6 +4120,9 @@ func (e *Engine) unprotectReceivedFSMSnapshotToken(msg raftpb.Message) {
 }
 
 func (e *Engine) removeReceivedFSMSnapshotToken(msg raftpb.Message) {
+	if msg.GetSnapshot().GetMetadata() == nil {
+		return
+	}
 	index, ok := receivedFSMSnapshotTokenIndex(msg)
 	if !ok {
 		return
@@ -4057,15 +4136,10 @@ func (e *Engine) removeReceivedFSMSnapshotIndex(index uint64) {
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
-	if e.storage != nil {
-		current, err := e.storage.Snapshot()
-		if err != nil || index == snapshotIndex(current) {
-			// An ignored receive may share the canonical path with the durable
-			// local snapshot, including while its applied index still lags.
-			return
-		}
+	if e.receivedLeases[index] != nil {
+		return
 	}
-	removeWithWarn(fsmSnapPath(e.fsmSnapDir, index), "ignored received fsm snapshot")
+	e.removeUnreferencedReceivedPathLocked(index)
 }
 
 func receivedFSMSnapshotTokenIndex(msg raftpb.Message) (uint64, bool) {
@@ -4074,6 +4148,9 @@ func receivedFSMSnapshotTokenIndex(msg raftpb.Message) (uint64, bool) {
 	}
 	tok, err := decodeSnapshotToken(msg.GetSnapshot().GetData())
 	if err != nil || tok.Index == 0 {
+		return 0, false
+	}
+	if meta := msg.GetSnapshot().GetMetadata(); meta != nil && tok.Index != meta.GetIndex() {
 		return 0, false
 	}
 	return tok.Index, true
@@ -4203,15 +4280,21 @@ func (e *Engine) peerProgress(state raftengine.State) map[uint64]raftengine.Peer
 }
 
 func (e *Engine) refreshStatus() {
+	if e.storagePipeline != nil && !e.storagePipeline.started {
+		return
+	}
+	before, status := e.observeNativeStatus()
+	e.publishStatus(before, status)
+}
+
+func (e *Engine) observeNativeStatus() (raftengine.State, raftengine.Status) {
 	e.mu.RLock()
 	oldStatus := e.status
-	previous := oldStatus.State
 	numPeers := numRemoteServers(e.config.Servers, e.localID)
 	e.mu.RUnlock()
 	basic := e.rawNode.BasicStatus()
 	lastLogIndex, _ := e.storage.LastIndex()
 	lastSnapshotIndex, _ := e.storedSnapshotIndex()
-	nativeConfiguration := e.captureApplyNativeConfiguration()
 	state := translateState(basic.RaftState)
 	leader := e.leaderInfo(basic.Lead)
 
@@ -4234,6 +4317,11 @@ func (e *Engine) refreshStatus() {
 
 	e.cancelStaleSnapshotWork(state, status.Term)
 	e.invalidateChangedStatus(oldStatus, status)
+	return oldStatus.State, status
+}
+
+func (e *Engine) publishStatus(previous raftengine.State, status raftengine.Status) {
+	nativeConfiguration := e.captureApplyNativeConfiguration()
 	e.mu.Lock()
 	if e.closed {
 		status.State = raftengine.StateShutdown
@@ -4249,21 +4337,7 @@ func (e *Engine) refreshStatus() {
 	voterCount := e.voterCount
 	e.mu.Unlock()
 
-	// Keep the lock-free single-node fast path in sync with the current
-	// role: populate while leader of a 1-node cluster, clear otherwise
-	// (including on leader loss, so LastQuorumAck transitions to the
-	// multi-node tracker or zero time atomically).
-	// Publish leader state atomically so recordQuorumAck / LastQuorumAck
-	// can gate on it without acquiring e.mu. MUST run before the
-	// single-node ack store below, otherwise a brand-new leader tick
-	// could publish a ack instant while isLeader is still false.
-	e.isLeader.Store(status.State == raftengine.StateLeader)
-
-	if status.State == raftengine.StateLeader && voterCount <= 1 {
-		e.singleNodeLeaderAckMonoNs.Store(monoclock.Now().Nanos())
-	} else {
-		e.singleNodeLeaderAckMonoNs.Store(0)
-	}
+	e.publishLeaderLease(status, voterCount)
 
 	if status.State == raftengine.StateLeader {
 		e.leaderOnce.Do(func() { close(e.leaderReady) })
@@ -4291,6 +4365,24 @@ func (e *Engine) refreshStatus() {
 		// reads from local state for up to LeaseDuration after a
 		// successor leader is already accepting writes.
 		e.fireLeaderLossCallbacks()
+	}
+}
+
+func (e *Engine) publishLeaderLease(status raftengine.Status, voterCount int) {
+	// Keep the lock-free single-node fast path in sync with the current
+	// role: populate while leader of a 1-node cluster, clear otherwise
+	// (including on leader loss, so LastQuorumAck transitions to the
+	// multi-node tracker or zero time atomically).
+	// Publish leader state atomically so recordQuorumAck / LastQuorumAck
+	// can gate on it without acquiring e.mu. MUST run before the
+	// single-node ack store below, otherwise a brand-new leader tick
+	// could publish a ack instant while isLeader is still false.
+	e.isLeader.Store(status.State == raftengine.StateLeader)
+
+	if status.State == raftengine.StateLeader && voterCount == 1 && !e.redisFenceGCJointConfig {
+		e.singleNodeLeaderAckMonoNs.Store(monoclock.Now().Nanos())
+	} else {
+		e.singleNodeLeaderAckMonoNs.Store(0)
 	}
 }
 
@@ -4327,7 +4419,9 @@ func (e *Engine) markStarted() {
 
 func (e *Engine) requestShutdown() {
 	e.closeOnce.Do(func() {
-		close(e.closeCh)
+		if e.closeCh != nil {
+			close(e.closeCh)
+		}
 	})
 }
 
@@ -4351,6 +4445,7 @@ func (e *Engine) publishShutdown(err error) bool {
 	e.isLeader.Store(false)
 	e.singleNodeLeaderAckMonoNs.Store(0)
 	e.mu.Unlock()
+	e.requestShutdown()
 	e.ackTracker.reset()
 	if wasLeader {
 		e.fireLeaderLossCallbacks()
@@ -4366,8 +4461,22 @@ func (e *Engine) shutdown() {
 // finishShutdown joins existing transport/snapshot workers and closes storage.
 // A storage pipeline must drain its own actors before entering this phase.
 func (e *Engine) finishShutdown(err error) {
-	e.stopDispatchWorkers()
-	if closeErr := e.stopSnapshotWorker(); closeErr != nil {
+	joinedReceivers, plaintext := e.transport.closeSnapshotIngress(e)
+	// A registered receiver may need snapshotMu while an export holds it.
+	// Cancel the export and dispatch contexts before waiting for either side.
+	e.signalDispatchStop()
+	e.signalSnapshotStop()
+	if joinedReceivers {
+		e.closeTransport()
+	}
+	for _, handler := range plaintext {
+		handler.abort()
+	}
+	for _, handler := range plaintext {
+		<-handler.done
+	}
+	e.dispatchWG.Wait()
+	if closeErr := e.joinSnapshotWorker(); closeErr != nil {
 		e.mu.Lock()
 		if !errors.Is(e.runErr, closeErr) {
 			e.runErr = errors.Join(e.runErr, closeErr)
@@ -4376,16 +4485,23 @@ func (e *Engine) finishShutdown(err error) {
 		e.mu.Unlock()
 		e.readinessFailed.Store(true)
 	}
+	if joinedReceivers {
+		e.abandonReceivedSnapshots()
+	}
 	_ = closePersist(e.persist)
-	if err := e.transport.Close(); err != nil {
-		slog.Warn("etcd raft engine: transport close",
-			slog.String("node_id", e.localID),
-			slog.Any("err", err),
-		)
+	if !joinedReceivers {
+		e.closeTransport()
 	}
 	e.failPending(err)
 	e.pendingProtectedStep = nil
 	e.pendingProtectedBatchEvent = nil
+	e.syncReplies = nil
+}
+
+func (e *Engine) closeTransport() {
+	if err := e.transport.Close(); err != nil {
+		slog.Warn("etcd raft engine: transport close", "node_id", e.localID, "err", err)
+	}
 }
 
 func (e *Engine) fail(err error) {
@@ -4725,6 +4841,19 @@ func (e *Engine) setConfigIndex(index uint64) {
 }
 
 func (e *Engine) setConfigurationFromConfState(conf raftpb.ConfState, index uint64) {
+	// The snapshot replaced the log and its address inventory. A reply to
+	// the previous leader carries its own one-use route across this boundary.
+	e.pendingConfChangeIndex.Store(0) // ApplySnapshot discarded the prior suffix.
+	if p := e.storagePipeline; p != nil && p.receiving != nil {
+		for _, entry := range p.receiving.message.Entries {
+			e.restorePendingConfChangeFenceFromEntry(entry)
+		}
+	}
+	for id := range e.peers {
+		if !slices.Contains(conf.GetVoters(), id) && !slices.Contains(conf.GetLearners(), id) && !slices.Contains(conf.GetVotersOutgoing(), id) && !slices.Contains(conf.GetLearnersNext(), id) {
+			e.removePeer(id)
+		}
+	}
 	e.mu.Lock()
 	e.config = configurationFromConfState(e.peers, conf)
 	e.mu.Unlock()
@@ -5054,19 +5183,43 @@ func (e *Engine) handleTransportMessage(ctx context.Context, msg raftpb.Message)
 	if msg.GetType() == raftpb.MsgProp {
 		return errors.WithStack(errPeerProposalForbidden)
 	}
+	if msg.GetType() == raftpb.MsgSnap {
+		if err := validateIncomingSnapshot(msg.Snapshot); err != nil {
+			return err
+		}
+	}
+	receive := snapshotReceiveFromContext(ctx, msg)
+	if err := e.waitForTransportStart(ctx, receive); err != nil {
+		return err
+	}
+	if receipt := peersession.CapturedReceipt(ctx); receipt != nil {
+		// The asynchronous pipeline has no receipt-bound native Step for
+		// deferred snapshot and control work. Refuse before taking ownership.
+		if e.storagePipeline != nil {
+			return errors.WithStack(peersession.ErrDenied)
+		}
+		return e.enqueueProtectedStep(ctx, msg, receipt, receive)
+	}
+	if receive != nil || e.recoveredAdmission != nil || e.admissionChanged != nil {
+		return errors.WithStack(peersession.ErrDenied)
+	}
+	return e.enqueueStep(ctx, msg)
+}
+
+func (e *Engine) waitForTransportStart(ctx context.Context, receive *snapshotReceive) error {
+	var closing <-chan struct{}
+	if receive != nil {
+		closing = e.closeCh
+	}
 	select {
+	case <-closing:
+		return e.currentErrorOrClosed()
 	case <-ctx.Done():
 		return errors.WithStack(ctx.Err())
 	case <-e.doneCh:
 		return e.currentErrorOrClosed()
 	case <-e.startedCh:
-		if receipt := peersession.CapturedReceipt(ctx); receipt != nil {
-			return e.enqueueProtectedStep(ctx, msg, receipt)
-		}
-		if e.recoveredAdmission != nil || e.admissionChanged != nil {
-			return errors.WithStack(peersession.ErrDenied)
-		}
-		return e.enqueueStep(ctx, msg)
+		return nil
 	}
 }
 
@@ -5322,6 +5475,11 @@ func (e *Engine) reportSuccessfulDispatch(msg raftpb.Message) {
 }
 
 func (e *Engine) stopDispatchWorkers() {
+	e.signalDispatchStop()
+	e.dispatchWG.Wait()
+}
+
+func (e *Engine) signalDispatchStop() {
 	e.dispatchOnce.Do(func() {
 		if e.dispatchCancel != nil {
 			e.dispatchCancel()
@@ -5329,7 +5487,6 @@ func (e *Engine) stopDispatchWorkers() {
 		if e.dispatchStopCh != nil {
 			close(e.dispatchStopCh)
 		}
-		e.dispatchWG.Wait()
 	})
 }
 
@@ -5371,6 +5528,11 @@ func (e *Engine) runSnapshotWorker(ctx context.Context) {
 }
 
 func (e *Engine) stopSnapshotWorker() error {
+	e.signalSnapshotStop()
+	return e.joinSnapshotWorker()
+}
+
+func (e *Engine) signalSnapshotStop() {
 	e.snapshotOnce.Do(func() {
 		if e.snapshotStopCh != nil {
 			close(e.snapshotStopCh)
@@ -5378,9 +5540,12 @@ func (e *Engine) stopSnapshotWorker() error {
 		if e.snapshotCancel != nil {
 			e.snapshotCancel()
 		}
-		e.snapshotWG.Wait()
-		e.drainLocalSnapshots()
 	})
+}
+
+func (e *Engine) joinSnapshotWorker() error {
+	e.snapshotWG.Wait()
+	e.drainLocalSnapshots()
 	return e.snapshotShutdownError()
 }
 
@@ -5637,6 +5802,7 @@ func (e *Engine) removePeer(nodeID uint64) {
 	}
 	if e.peerDispatchers != nil {
 		if pd, ok := e.peerDispatchers[nodeID]; ok {
+			pd.removedAt = max(e.nativeConfigurationIndex, e.applied)
 			delete(e.peerDispatchers, nodeID)
 			pd.cancel() // cancel any in-flight RPC for this peer immediately
 			closePeerLanes(pd)
@@ -5821,14 +5987,18 @@ func (e *Engine) persistLocalSnapshotWithContext(ctx context.Context, req snapsh
 		if err != nil {
 			return err
 		}
-		e.snapshotMu.Lock()
+		publish := e.lockLocalSnapshotPublication(nil)
 		defer e.snapshotMu.Unlock()
+		if !publish {
+			return nil // snapshotBytesAndClose already released the handle
+		}
 		return e.persistLocalSnapshotPayloadLocked(req.index, payload, req.confState)
 	}
-	e.snapshotMu.Lock()
+	capture, _ := req.snapshot.(*localSnapshotCapture)
+	publish := e.lockLocalSnapshotPublication(capture)
 	defer e.snapshotMu.Unlock()
 
-	if ctx.Err() != nil {
+	if !publish || ctx.Err() != nil {
 		return e.closeLocalSnapshotLocked(req.snapshot)
 	}
 	if ready, err := e.localSnapshotExportReadyLocked(req); !ready || err != nil {
@@ -5859,12 +6029,8 @@ func (s *catchUpSnapshotExport) retryableWrite(err error) bool {
 }
 
 func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotRequest) error {
-	if err := e.prepareFSMSnapshotWrite(req.index); err != nil {
-		slog.Warn("failed to prepare fsm snapshot write",
-			"index", req.index,
-			"error", err,
-		)
-	}
+	// Release and purge only after the new descriptor name and WAL record are
+	// durable. A failed local capture must preserve every previous pair.
 	snapshot := req.snapshot
 	var limited *catchUpSnapshotExport
 	start := time.Now()
@@ -5898,18 +6064,20 @@ func (e *Engine) persistLocalSnapshotPayload(index uint64, payload []byte) error
 	// Keep restore and local snapshot publication serialized end-to-end so a
 	// follower snapshot cannot swap in newer FSM state while an older local
 	// snapshot is still being published to raft storage and disk.
-	e.snapshotMu.Lock()
+	publish := e.lockLocalSnapshotPublication(nil)
 	defer e.snapshotMu.Unlock()
-
+	if !publish {
+		return nil
+	}
 	return e.persistLocalSnapshotPayloadLocked(index, payload, nil)
 }
 
 func (e *Engine) persistLocalSnapshotPayloadLocked(index uint64, payload []byte, confState *raftpb.ConfState) error {
-	current, err := e.storage.Snapshot()
+	current, err := installedSnapshotReference(e.storage)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if index <= current.GetMetadata().GetIndex() {
+	if index <= current.metadata.GetIndex() {
 		return nil
 	}
 
@@ -5918,17 +6086,17 @@ func (e *Engine) persistLocalSnapshotPayloadLocked(index uint64, payload []byte,
 	}
 
 	_, err = persistLocalSnapshotPayloadWithConfiguration(e.storage, e.persist, index, payload, confState)
-	if err := e.handleLocalSnapshotPersistResult(err); err != nil {
+	if err := e.handleLocalSnapshotPersistResult(index, err); err != nil {
 		return err
 	}
 	e.releaseProtectedReceivedFSMSnapshotsUpToLocked(index)
 	return nil
 }
 
-func (e *Engine) handleLocalSnapshotPersistResult(err error) error {
+func (e *Engine) handleLocalSnapshotPersistResult(index uint64, err error) error {
 	switch {
 	case err == nil:
-		e.snapshotDiskPhase().purge()
+		e.snapshotDiskPhase().purge(index, e.protectedReceivedFSMSnapshotIndexesLocked())
 		return nil
 	case errors.Is(err, etcdraft.ErrCompacted),
 		errors.Is(err, etcdraft.ErrUnavailable),

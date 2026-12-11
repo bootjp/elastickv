@@ -14,10 +14,7 @@ func baselineAtomicExchange(a, b string) error {
 }
 
 func baselineLockDirectory(path string) (*os.File, error) {
-	if err := baselineRegularDirectory(path); err != nil {
-		return nil, err
-	}
-	f, err := os.Open(path)
+	f, err := openBaselineEntry(path, os.ModeDir)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

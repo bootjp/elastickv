@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -38,11 +39,21 @@ func (s *cleanupFailureStore) MigrationTargetReadinessStates(ctx context.Context
 func cleanupCommand(t *testing.T, mode pb.MigrationCleanupMode) []byte {
 	t.Helper()
 	cmd, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{
-		JobId:      7,
+		JobId: 7, RangeStart: []byte("a"), RangeEnd: []byte("z"),
 		Mode:       mode,
 		RouteStart: []byte("a"),
 		RouteEnd:   []byte("z"),
 	})
+	require.NoError(t, err)
+	return cmd
+}
+
+// Fail inside the store on a private page, independently of source receipts.
+func privateCleanupCommand(t *testing.T, mode pb.MigrationCleanupMode) []byte {
+	t.Helper()
+	prefix := distribution.MigrationStagedDataKeyPrefix(7)
+	cmd, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 7, Mode: mode, KeyFamily: distribution.MigrationFamilyUser,
+		RangeStart: prefix, RangeEnd: store.PrefixScanEnd(prefix)})
 	require.NoError(t, err)
 	return cmd
 }
@@ -66,7 +77,7 @@ func TestApplyMigrationCleanupHaltsOnLocalStoreFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fsm := &kvFSM{store: &cleanupFailureStore{MVCCStore: store.NewMVCCStore(), err: local}}
-			halt := haltApplyOf(fsm.Apply(cleanupCommand(t, tc.mode)))
+			halt := haltApplyOf(fsm.Apply(privateCleanupCommand(t, tc.mode)))
 			require.Error(t, halt, "a replica-local cleanup failure must halt apply, not advance past it")
 			// cockroachdb errors.Is traverses Mark(); the stdlib one testify
 			// uses does not.
@@ -82,7 +93,7 @@ func TestApplyMigrationCleanupKeepsDeterministicErrorsOrdinary(t *testing.T) {
 	t.Parallel()
 
 	fsm := &kvFSM{store: &cleanupFailureStore{MVCCStore: store.NewMVCCStore(), err: store.ErrValueTooLarge}}
-	resp := fsm.Apply(cleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED))
+	resp := fsm.Apply(privateCleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED))
 	require.NoError(t, haltApplyOf(resp), "a deterministic request verdict must not halt apply")
 	err, ok := resp.(error)
 	require.True(t, ok)

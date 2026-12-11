@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/errors"
-	etcdsnap "go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
@@ -61,8 +60,8 @@ func OpenPersistedSnapshotExport(dataDir string) (*PersistedSnapshotExport, bool
 	if !wal.Exist(walDir) {
 		return nil, false, nil
 	}
-	snapshotter := etcdsnap.New(zap.NewNop(), filepath.Join(dataDir, snapDirName))
-	snapshot, err := loadPersistedSnapshot(zap.NewNop(), walDir, snapshotter)
+	snapDir := filepath.Join(dataDir, snapDirName)
+	snapshot, err := loadPersistedSnapshot(zap.NewNop(), walDir, snapDir)
 	if err != nil {
 		return nil, false, err
 	}

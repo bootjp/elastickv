@@ -49,6 +49,17 @@ func prepareOriginFixture(t *testing.T) (string, *ExternalSnapshotRestoreResult)
 	return dir, result
 }
 
+// A marker above the snapshot is eligible for skip only if committed history covers it.
+func commitOriginTail(t *testing.T, dir string) {
+	t.Helper()
+	d, err := readWALRestoreState(zap.NewNop(), filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName))
+	require.NoError(t, err)
+	state := proto.CloneOf(&d.hardState)
+	state.Commit = proto.Uint64(100)
+	require.NoError(t, d.w.Save(state, nativeReceivedEntries(43, 100, state.GetTerm())))
+	require.NoError(t, d.w.Close())
+}
+
 func loadOriginFixture(dir string, fsm StateMachine) (*diskState, error) {
 	return loadWalState(zap.NewNop(), filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName),
 		filepath.Join(dir, fsmSnapDirName), fsm)
@@ -57,6 +68,7 @@ func loadOriginFixture(dir string, fsm StateMachine) (*diskState, error) {
 func TestExternalOriginForcesValidatedFullRestore(t *testing.T) {
 	t.Parallel()
 	dir, _ := prepareOriginFixture(t)
+	commitOriginTail(t, dir)
 	fsm := &originRecordingFSM{skipGateFSM: skipGateFSM{applied: 100, appliedPresent: true}}
 	disk, err := loadOriginFixture(dir, fsm)
 	require.NoError(t, err)
@@ -179,6 +191,7 @@ func TestExternalOriginVerifiesCRCAndSHAOnSamePayload(t *testing.T) {
 func TestExternalOriginValidationFailureSurvivesRetry(t *testing.T) {
 	t.Parallel()
 	dir, _ := prepareOriginFixture(t)
+	commitOriginTail(t, dir)
 	rejected := errors.New("decoded migration-bearing restore unsupported")
 	for range 2 {
 		fsm := &originRecordingFSM{skipGateFSM: skipGateFSM{applied: 100, appliedPresent: true}, reject: rejected}
@@ -192,6 +205,7 @@ func TestExternalOriginValidationFailureSurvivesRetry(t *testing.T) {
 func TestExternalOriginMarkerlessUsesOrdinarySkip(t *testing.T) {
 	t.Parallel()
 	dir, _ := prepareOriginFixture(t)
+	commitOriginTail(t, dir)
 	require.NoError(t, os.Remove(filepath.Join(dir, externalRestoreOriginFile)))
 	fsm := &originRecordingFSM{skipGateFSM: skipGateFSM{applied: 100, appliedPresent: true}}
 	disk, err := loadOriginFixture(dir, fsm)

@@ -156,3 +156,57 @@ func TestRaftControlMemorySnapshotTracksLaterInnerIndex(t *testing.T) {
 	require.Equal(t, uint64(8), index)
 	require.Equal(t, uint64(10), target.LastCommitTS())
 }
+
+func TestNativeControlSSTPreservesAppliedMarker(t *testing.T) {
+	src := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(true))
+	require.NoError(t, src.ApplyRaftEntry(t.Context(), 11, func(ctx context.Context) error {
+		return src.StageRaftControlMetadata(ctx, []byte("R/11"), []byte("receipt"))
+	}))
+	image, snap := snapshotBytesForTest(t, src)
+	require.NoError(t, snap.Close())
+	require.True(t, bytes.HasPrefix(image, pebbleSSTIngestSnapshotMagic[:]))
+
+	dir := t.TempDir()
+	dst := openSSTSnapshotTestStore(t, dir)
+	require.NoError(t, dst.RestoreRaftControlSnapshot(t.Context(), bytes.NewReader(image), func(applied uint64, read func([]byte) ([]byte, error)) error {
+		require.EqualValues(t, 11, applied)
+		value, err := read([]byte("R/11"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("receipt"), value)
+		return nil
+	}))
+	require.NoError(t, dst.Close())
+	reopened := openSSTSnapshotTestStore(t, dir)
+	applied, present := raftEntryAppliedIndex(t, reopened)
+	require.True(t, present)
+	require.EqualValues(t, 11, applied)
+	value, err := reopened.ReadRaftControlMetadata(t.Context(), []byte("R/11"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("receipt"), value)
+}
+
+func TestControlSSTRejectsManifestMarkerMismatch(t *testing.T) {
+	src := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(true))
+	require.NoError(t, src.SetDurableAppliedIndex(11))
+	snap, err := src.Snapshot()
+	require.NoError(t, err)
+	sst, ok := snap.(*pebbleSSTIngestSnapshot)
+	require.True(t, ok)
+	sst.metadata.AppliedIndex = 12 // SST checkpoint still contains marker 11.
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	require.True(t, bytes.HasPrefix(image.Bytes(), pebbleSSTIngestSnapshotMagic[:]))
+
+	dst := openSSTSnapshotTestStore(t, t.TempDir())
+	require.NoError(t, dst.SetDurableAppliedIndex(4))
+	err = dst.RestoreRaftControlSnapshot(t.Context(), &image, func(uint64, func([]byte) ([]byte, error)) error {
+		t.Error("inconsistent SST reached the control validator")
+		return nil
+	})
+	require.Error(t, err)
+	applied, present := raftEntryAppliedIndex(t, dst)
+	require.True(t, present)
+	require.EqualValues(t, 4, applied)
+}

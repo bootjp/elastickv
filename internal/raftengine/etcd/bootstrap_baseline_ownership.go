@@ -222,8 +222,8 @@ func verifyBaselineOwnership(options OfflineBaselineOptions) (*baselineOfflineOw
 }
 
 func acquireBaselineEngineGuard(dir string) (io.Closer, error) {
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		return nil, nil
+	if err := os.MkdirAll(dir, defaultDirPerm); err != nil {
+		return nil, errors.WithStack(err)
 	}
 	return baselineLockDirectory(dir)
 }
@@ -249,7 +249,12 @@ func prepareBaselineOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngin
 	lease := &baselineEngineLease{}
 	var guard io.Closer
 	var err error
-	if cfg.namespaceOwnership != nil {
+	if p := cfg.ReceivedSnapshotOpen; p != nil {
+		if cfg.namespaceOwnership != nil && cfg.namespaceOwnership != p {
+			return preparedOpenState{}, nil, errors.New("conflicting received and namespace ownership")
+		}
+		guard, err = p.claim(cfg)
+	} else if cfg.namespaceOwnership != nil {
 		guard, err = claimNamespaceRecoveryOwnership(cfg)
 	} else {
 		guard, err = acquireBaselineEngineGuard(cfg.DataDir)
@@ -258,6 +263,16 @@ func prepareBaselineOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngin
 		return preparedOpenState{}, nil, err
 	}
 	lease.guard = guard
+	if cfg.ReceivedSnapshotOpen == nil {
+		p, err := preparePinnedReceived(cfg, guard)
+		if err != nil {
+			return preparedOpenState{}, nil, errors.Join(err, lease.Close())
+		}
+		p.claimed = true
+		p.root = nil
+		cfg.ReceivedSnapshotOpen = p
+	}
+	defer cfg.ReceivedSnapshotOpen.Close()
 	if err := validateBaselineStartupSource(cfg); err != nil {
 		_ = lease.Close()
 		return preparedOpenState{}, nil, err
@@ -267,13 +282,7 @@ func prepareBaselineOwnedOpen(cfg OpenConfig) (preparedOpenState, *baselineEngin
 		_ = lease.Close()
 		return preparedOpenState{}, nil, err
 	}
-	if lease.guard == nil {
-		lease.guard, err = acquireBaselineEngineGuard(cfg.DataDir)
-		if err != nil {
-			_ = closePersist(prepared.disk.Persist)
-			return preparedOpenState{}, nil, err
-		}
-	}
+
 	return prepared, lease, nil
 }
 

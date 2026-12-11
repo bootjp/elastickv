@@ -159,18 +159,18 @@ func TestEngineSnapshotDiskPhasesNoCallbacks(t *testing.T) {
 				events = append(events, stage)
 				return nil
 			}}
-			disk := e.snapshotDiskPhase()
 			e.snapshotMu.Lock()
 			defer e.snapshotMu.Unlock()
+			disk := e.snapshotDiskPhase()
 			if path == "created" {
-				require.NoError(t, disk.persistCreated(appliedIndexTestSnapshot(configPhaseIndex, []byte("snapshot"))))
+				require.NoError(t, disk.persistCreated(appliedIndexTestSnapshot(configPhaseIndex, []byte("snapshot")), e.protectedReceivedFSMSnapshotIndexesLocked()))
 			} else {
 				snapshot := appliedIndexTestSnapshot(configPhaseIndex, []byte("snapshot"))
 				before, err := e.storage.Snapshot()
 				require.NoError(t, err)
 				require.NoError(t, disk.save(&snapshot))
 				require.NoError(t, disk.release(&snapshot))
-				disk.purge()
+				disk.purge(snapshotIndex(&snapshot), e.protectedReceivedFSMSnapshotIndexesLocked())
 				after, err := e.storage.Snapshot()
 				require.NoError(t, err)
 				require.Equal(t, before, after, "disk operations must not publish MemoryStorage")
@@ -375,7 +375,7 @@ func TestLocalSnapshotPersistenceInterleavings(t *testing.T) {
 	}
 }
 
-func snapshotPhaseRequireMemoryState(t *testing.T, storage *etcdraft.MemoryStorage, index, term, firstIndex uint64) {
+func snapshotPhaseRequireMemoryState(t *testing.T, storage etcdraft.Storage, index, term, firstIndex uint64) {
 	t.Helper()
 	current, err := storage.Snapshot()
 	require.NoError(t, err)

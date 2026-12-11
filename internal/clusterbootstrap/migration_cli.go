@@ -83,7 +83,7 @@ func BootstrapLocalPreparation(member uint64, manifest raftbootstrap.BaselineMan
 	}
 	for _, evidence := range manifest.Members {
 		if evidence.MemberID == member {
-			return kv.PreparedBootstrapActivation{ManifestDigest: digest,
+			return kv.PreparedBootstrapActivation{ManifestDigest: digest, Manifest: &manifest,
 				Probe: raftbootstrap.BaselineProbe{BaselineContext: manifest.BaselineContext, Evidence: evidence}}, nil
 		}
 	}

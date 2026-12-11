@@ -107,7 +107,7 @@ func publishRestartNative(t *testing.T, dir string, disk *diskState, st store.MV
 	require.NoError(t, engine.persistLocalSnapshot(snapshotRequest{index: 43, snapshot: snapshot}))
 }
 
-func TestExternalOriginNativePublicationAndOriginalFallback(t *testing.T) {
+func TestExternalOriginNativePublicationRequiresLatestDescriptor(t *testing.T) {
 	t.Parallel()
 	for _, format := range []string{"mvcc", "native", "sst"} {
 		t.Run(format, func(t *testing.T) {
@@ -133,12 +133,12 @@ func TestExternalOriginNativePublicationAndOriginalFallback(t *testing.T) {
 			require.Len(t, states, 1)
 			newest := "0000000000000008-000000000000002b.snap"
 			require.NoError(t, os.Remove(filepath.Join(dir, snapDirName, newest)))
-			fallback := restartOriginStore(t, format)
-			disk, err = loadOriginFixture(dir, kv.NewKvFSMWithHLC(fallback, kv.NewHLC()))
-			require.NoError(t, err)
-			require.Equal(t, uint64(42), disk.LocalSnap.GetMetadata().GetIndex())
-			require.NoError(t, closePersist(disk.Persist))
-			assertRestartOriginEpochAbsent(t, fallback)
+			probe := &originRecordingFSM{}
+			disk, err = loadOriginFixture(dir, probe)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.Nil(t, disk)
+			require.Empty(t, probe.origins)
+			require.Empty(t, probe.bodyBytes)
 		})
 	}
 }

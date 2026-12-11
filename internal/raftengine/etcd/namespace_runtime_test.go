@@ -42,6 +42,21 @@ func TestRuntimeNamespacePreallocationPreservesStrictOfflineRules(t *testing.T) 
 	}
 }
 
+func TestBaselineSyncChecksEntryType(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "journal")
+	require.NoError(t, os.WriteFile(file, nil, baselinePrivateFile))
+	require.NoError(t, baselineSyncFile(file))
+	require.NoError(t, baselineSyncDirectory(dir))
+	require.ErrorIs(t, baselineSyncFile(dir), ErrOfflineBaseline)
+	require.ErrorIs(t, baselineSyncDirectory(file), ErrOfflineBaseline)
+
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(dir, link))
+	require.ErrorIs(t, baselineRegularDirectory(link+string(filepath.Separator)), ErrOfflineBaseline)
+	require.ErrorIs(t, baselineSyncDirectory(link+string(filepath.Separator)), ErrOfflineBaseline)
+}
+
 func TestRuntimeNamespacePreallocationNativeRecoveryAndFence(t *testing.T) {
 	t.Parallel()
 	o, identity, oldGuard := namespaceRecoveryFixture(t)
@@ -82,7 +97,7 @@ func TestRuntimeNamespacePreallocationNativeRecoveryAndFence(t *testing.T) {
 
 func TestRuntimeNamespacePreallocationRejectsUnsafeFiles(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"unknown", "symlink", "directory", "wal-alias", "snapshot-alias", "external-alias", "temporary-alias"} {
+	for _, kind := range []string{"unknown", "unknown-backup", "backup-alias", "symlink", "directory", "wal-alias", "snapshot-alias", "external-alias", "temporary-alias"} {
 		t.Run(kind, func(t *testing.T) {
 			o, _ := offlineBaselineFixture(t, true)
 			require.NoError(t, o.Ownership.Close())
@@ -106,10 +121,24 @@ func stageUnsafeNamespacePreallocation(t *testing.T, dir, kind string) {
 	switch kind {
 	case "unknown":
 		require.NoError(t, os.WriteFile(filepath.Join(wdir, "x.tmp"), nil, baselinePrivateFile))
+	case "unknown-backup":
+		require.NoError(t, os.WriteFile(filepath.Join(wdir, "x.wal.broken"), nil, baselinePrivateFile))
 	case "symlink":
 		require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), path))
 	case "directory":
 		require.NoError(t, os.Mkdir(path, baselinePrivateDirectory))
+	default:
+		stageNamespaceFileAlias(t, dir, path, kind)
+	}
+}
+
+func stageNamespaceFileAlias(t *testing.T, dir, path, kind string) {
+	t.Helper()
+	wdir := filepath.Dir(path)
+	switch kind {
+	case "backup-alias":
+		segment := lastWALFile(t, wdir)
+		require.NoError(t, os.Link(segment, segment+".broken"))
 	case "wal-alias":
 		names, err := baselineWALNames(wdir)
 		require.NoError(t, err)

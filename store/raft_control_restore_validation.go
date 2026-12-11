@@ -12,12 +12,12 @@ import (
 // RaftControlSnapshotValidator validates decoded metadata before replacing the
 // live database. The read function is valid only for the duration of validate.
 type RaftControlSnapshotValidator interface {
-	RestoreRaftControlSnapshot(context.Context, io.Reader, func(read func([]byte) ([]byte, error)) error) error
+	RestoreRaftControlSnapshot(context.Context, io.Reader, func(applied uint64, read func([]byte) ([]byte, error)) error) error
 }
 
-func (s *mvccStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(func([]byte) ([]byte, error)) error) error {
+func (s *mvccStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(uint64, func([]byte) ([]byte, error)) error) error {
 	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(_ *treemap.Map, meta mvccSnapshotMigrationMetadata) error {
-		return validate(func(key []byte) ([]byte, error) {
+		return validate(meta.controlAppliedIndex, func(key []byte) ([]byte, error) {
 			value, ok := meta.raftControl[string(key)]
 			if !ok {
 				return nil, ErrKeyNotFound
@@ -27,8 +27,8 @@ func (s *mvccStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader,
 	})
 }
 
-func (s *pebbleStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(func([]byte) ([]byte, error)) error) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(dir string) (retErr error) {
+func (s *pebbleStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(uint64, func([]byte) ([]byte, error)) error) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, pebbleRestoreNative, func(dir string) (retErr error) {
 		opts, cache := defaultPebbleOptionsWithCache(false)
 		db, err := pebble.Open(dir, opts)
 		if err != nil {
@@ -37,7 +37,11 @@ func (s *pebbleStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reade
 		}
 		defer cache.Unref()
 		defer func() { retErr = errors.Join(retErr, db.Close(), ctx.Err()) }()
-		return validate(func(key []byte) ([]byte, error) {
+		applied, err := readPebbleUint64(db, metaAppliedIndexBytes)
+		if err != nil {
+			return err
+		}
+		return validate(applied, func(key []byte) ([]byte, error) {
 			physical, err := raftControlKey(key)
 			if err != nil {
 				return nil, err

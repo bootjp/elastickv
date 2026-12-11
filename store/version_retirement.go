@@ -16,6 +16,10 @@ const maxVersionRetirementRecords = 4096
 const maxVersionRetirementMetadataBytes = 8 << 20
 
 var ErrVersionRetirementUnavailable = errors.New("store: version retirement selector is unavailable")
+
+// ErrLegacyAliasMigration requires a route-scoped absence barrier unavailable in v3.
+var ErrLegacyAliasMigration = errors.New("migration of legacy list aliases requires route-scoped absence barriers")
+
 var ErrVersionRetirementConflict = errors.New("store: version retirement identity conflict")
 
 // VersionRetirement is an immutable, replicated source-retirement decision.
@@ -32,9 +36,20 @@ type VersionRetirement struct {
 	EndKey             []byte
 	Selector           []byte
 	Epoch              uint64 `json:",omitempty"`
+	NoReclaim          bool   `json:",omitempty"`
 }
 
-type VersionRetirementCompiler func([]byte) (func(key, value []byte) bool, error)
+type VersionRetirementSelector struct {
+	// AuthorizeCutover checks the durable serving state and applied configuration
+	// before either physical cleanup or logical retirement.
+	AuthorizeCutover func(MigrationServingState, uint64, VersionRetirement) error
+	Match            func(key, value []byte) bool
+	// Recover the required physical anchor policy even for records written
+	// before NoReclaim was persisted.
+	NoReclaim bool
+}
+
+type VersionRetirementCompiler func([]byte) (VersionRetirementSelector, error)
 
 type VersionRetirementStore interface {
 	ConfigureVersionRetirement(VersionRetirementCompiler) error
@@ -126,6 +141,11 @@ func (state versionRetirementState) append(record VersionRetirement) (versionRet
 	if !validVersionRetirement(record) {
 		return state, errors.WithStack(ErrVersionRetirementConflict)
 	}
+	selector, err := compileVersionRetirement(state.compiler, record.Selector)
+	if err != nil {
+		return state, err
+	}
+	record.NoReclaim = record.NoReclaim || selector.NoReclaim
 	encoded, err := json.Marshal(record)
 	if err != nil {
 		return state, errors.WithStack(err)
@@ -148,26 +168,22 @@ func (state versionRetirementState) append(record VersionRetirement) (versionRet
 	owned := record
 	owned.StartKey, owned.EndKey = bytes.Clone(record.StartKey), bytes.Clone(record.EndKey)
 	owned.Selector = bytes.Clone(record.Selector)
-	entry := compiledVersionRetirement{record: owned}
-	entry.match, err = compileVersionRetirement(state.compiler, owned.Selector)
-	if err != nil {
-		return state, err
-	}
+	entry := compiledVersionRetirement{record: owned, match: selector.Match}
 	state.records = append(append([]compiledVersionRetirement(nil), state.records...), entry)
 	sort.Slice(state.records, func(i, j int) bool { return state.records[i].record.ID < state.records[j].record.ID })
 	return state, nil
 }
 
-func compileVersionRetirement(compiler VersionRetirementCompiler, selector []byte) (func([]byte, []byte) bool, error) {
+func compileVersionRetirement(compiler VersionRetirementCompiler, selector []byte) (VersionRetirementSelector, error) {
 	if compiler == nil {
-		return nil, nil
+		return VersionRetirementSelector{}, nil
 	}
 	match, err := compiler(bytes.Clone(selector))
 	if err != nil {
-		return nil, err
+		return VersionRetirementSelector{}, err
 	}
-	if match == nil {
-		return nil, errors.WithStack(ErrVersionRetirementUnavailable)
+	if match.Match == nil {
+		return VersionRetirementSelector{}, errors.WithStack(ErrVersionRetirementUnavailable)
 	}
 	return match, nil
 }
@@ -380,6 +396,9 @@ func (s *pebbleStore) ConfigureVersionRetirement(compiler VersionRetirementCompi
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if s.db == nil {
+		return s.unavailableDBError()
+	}
 	data, err := encodeVersionRetirements(s.versionRetirement.records)
 	if err != nil {
 		return err
@@ -391,22 +410,33 @@ func (s *pebbleStore) ConfigureVersionRetirement(compiler VersionRetirementCompi
 	return err
 }
 
+func (record *VersionRetirement) cleanupAuthorityOptions() CleanupVersionsOptions {
+	return CleanupVersionsOptions{JobID: record.JobID, StartKey: record.StartKey, EndKey: record.EndKey, Retirement: record}
+}
+
 func (s *pebbleStore) StageVersionRetirement(ctx context.Context, record VersionRetirement) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return scope.fail(err)
+	}
 	state := s.versionRetirementFor(ctx)
+	err := s.checkCleanupJobLocked(ctx, record.cleanupAuthorityOptions())
 	s.dbMu.RUnlock()
-	if state.compiler == nil {
-		return scope.fail(errors.WithStack(ErrVersionRetirementUnavailable))
-	}
-	state, record, err := prepareVersionRetirementEpoch(state, record)
 	if err != nil {
 		return scope.fail(err)
 	}
-	state, err = state.append(record)
+	state, record, err = prepareVersionRetirementEpoch(state, record)
+	if err != nil {
+		return scope.fail(err)
+	}
+	return s.stagePreparedVersionRetirement(ctx, scope, state, record)
+}
+
+func (s *pebbleStore) stagePreparedVersionRetirement(ctx context.Context, scope *raftEntryScope, state versionRetirementState, record VersionRetirement) error {
+	state, err := state.append(record)
 	if err != nil {
 		return scope.fail(err)
 	}
@@ -442,7 +472,9 @@ func validateVersionRetirementState(state versionRetirementState, record Version
 }
 
 func (s *pebbleStore) ValidateVersionRetirement(ctx context.Context, record VersionRetirement) error {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	return validateVersionRetirementState(s.versionRetirementFor(ctx), record)
 }
@@ -477,10 +509,10 @@ func (s *mvccStore) StageVersionRetirement(ctx context.Context, record VersionRe
 	if scope == nil || scope.index == 0 || scope.controlOnly {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	state := scope.staged.versionRetirement
-	if state.compiler == nil {
-		return scope.fail(errors.WithStack(ErrVersionRetirementUnavailable))
+	if err := scope.staged.checkCleanupJobLocked(record.cleanupAuthorityOptions()); err != nil {
+		return scope.fail(err)
 	}
+	state := scope.staged.versionRetirement
 	state, record, err := prepareVersionRetirementEpoch(state, record)
 	if err != nil {
 		return scope.fail(err)
@@ -502,4 +534,29 @@ func (s *mvccStore) StageVersionRetirement(ctx context.Context, record VersionRe
 	}
 	scope.staged.versionRetirement = state
 	return nil
+}
+
+func (opts ExportVersionsOptions) excludesExportKey(key []byte) bool {
+	return (opts.ExcludeLegacyAliases && ExtractLegacyListUserKeyFromDelta(key) != nil) ||
+		(opts.AcceptKey != nil && !opts.AcceptKey(key))
+}
+
+// V3 has no route-scoped absence event to send in place of a retired head.
+func (opts ExportVersionsOptions) checkLegacyExport() error {
+	if opts.ExcludeLegacyAliases || !MigrationRangeTouchesLegacyAlias(opts.StartKey, opts.EndKey) {
+		return nil
+	}
+	for _, entry := range opts.retirement.records {
+		record := entry.record
+		if (record.NoReclaim || entry.match == nil) && record.overlapsAliasExport(opts) {
+			return errors.WithStack(ErrVersionRetirementUnavailable)
+		}
+	}
+	return nil
+}
+
+func (record VersionRetirement) overlapsAliasExport(opts ExportVersionsOptions) bool {
+	return MigrationRangeTouchesLegacyAlias(record.StartKey, record.EndKey) &&
+		(len(opts.EndKey) == 0 || bytes.Compare(record.StartKey, opts.EndKey) < 0) &&
+		(len(record.EndKey) == 0 || bytes.Compare(opts.StartKey, record.EndKey) < 0)
 }

@@ -706,7 +706,7 @@ func TestSendSnapshot_ApplyFailureRemovesFinalizedFSMFile(t *testing.T) {
 
 	transport := NewGRPCTransport(nil)
 	transport.SetSpoolDir(t.TempDir())
-	transport.SetFSMSnapDir(fsmSnapDir)
+	require.NoError(t, transport.bindEngine(&Engine{fsmSnapDir: fsmSnapDir}, fsmSnapDir))
 	var protected []uint64
 	var unprotected []uint64
 	transport.SetFSMSnapshotProtection(
@@ -2153,4 +2153,52 @@ func TestDispatchSnapshotTokenNoOpenerFallsBackToBridge(t *testing.T) {
 		got = append(got, c.Chunk...)
 	}
 	require.Equal(t, token, got)
+}
+
+func TestStandaloneSnapshotCleanupRetainsPublishedFile(t *testing.T) {
+	smallReceivedWAL(t)
+	for _, stage := range []string{"handler", "unlink"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newReceivedCutFixture(t)
+			e := f.e
+			tail := nativeReceivedEntries(2, 10, 2)
+			require.NoError(t, e.persist.Save(f.state, tail))
+			require.NoError(t, e.storage.Append(tail))
+			require.NoError(t, e.storage.SetHardState(f.state))
+			// The independent checkpoint publisher adopts the linked inode.
+			// Even an identity match cannot authorize standalone cleanup.
+			publish := func(token []byte) error {
+				e.snapshotMu.Lock()
+				defer e.snapshotMu.Unlock()
+				if err := e.persistLocalSnapshotPayloadLocked(10, token, f.snapshot.Metadata.ConfState); err != nil {
+					return err
+				}
+				return io.ErrClosedPipe
+			}
+			if stage == "handler" {
+				tr := NewGRPCTransport(nil)
+				defer tr.Close()
+				tr.SetFSMSnapDir(e.fsmSnapDir)
+				tr.SetHandler(func(_ context.Context, msg raftpb.Message) error { return publish(msg.Snapshot.Data) })
+				stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{receivedChunk(t, 10, f.snapshot.Data)}}
+				require.ErrorIs(t, tr.SendSnapshot(stream), io.ErrClosedPipe)
+			} else {
+				crc, incoming := writeFSMFileForTest(t, t.TempDir(), 10, f.snapshot.Data)
+				spool := &snapshotSpool{path: incoming}
+				require.NoError(t, os.MkdirAll(e.fsmSnapDir, defaultDirPerm))
+				err := spool.publishLink(fsmSnapPath(e.fsmSnapDir, 10), 10, func(string) error { return publish(encodeSnapshotToken(10, crc)) })
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+			}
+			require.FileExists(t, fsmSnapPath(e.fsmSnapDir, 10))
+			f.stop(t)
+			for range 2 {
+				fsm := &testStateMachine{}
+				f.cfg.StateMachine = fsm
+				node, err := Open(t.Context(), f.cfg)
+				require.NoError(t, err)
+				require.NoError(t, node.Close())
+				require.Equal(t, [][]byte{[]byte("received value")}, fsm.Applied())
+			}
+		})
+	}
 }

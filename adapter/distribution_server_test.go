@@ -3212,7 +3212,7 @@ func TestDistributionServerRunSplitJobRunnerOnce_CompletesCrossGroupMigration(t 
 	require.ErrorIs(t, err, store.ErrKeyNotFound, "source cleanup must remove the transferred version")
 }
 
-func TestDistributionServerRunSplitJobRunnerOnce_CompletesAbandonCleanup(t *testing.T) {
+func TestDistributionServerRunSplitJobRunnerOnce_AwaitsTargetAbandonmentProof(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -3239,23 +3239,30 @@ func TestDistributionServerRunSplitJobRunnerOnce_CompletesAbandonCleanup(t *test
 
 	s, source, target := newSplitRuntimeRunner(t, baseStore, catalog, job)
 
+	key := distribution.MigrationStagedDataKey(job.JobID, []byte("n"))
+	_, err = target.internal.store.ImportVersions(ctx, store.ImportVersionsOptions{JobID: job.JobID, BracketID: 1, BatchSeq: 1,
+		Versions: []store.MVCCVersion{{Key: key, Value: []byte("staged"), CommitTS: 10}}})
+	require.NoError(t, err)
 	for range 10 {
-		require.NoError(t, s.RunSplitJobRunnerOnce(ctx))
-		current, found, loadErr := catalog.SplitJob(ctx, job.JobID)
-		require.NoError(t, loadErr)
-		require.True(t, found)
-		if current.Phase == distribution.SplitJobPhaseAbandoned {
+		err = s.RunSplitJobRunnerOnce(ctx)
+		if err != nil {
 			break
 		}
 	}
-	completed, found, err := catalog.SplitJob(ctx, job.JobID)
+	require.ErrorContains(t, err, store.ErrMigrationCleanupCutover.Error())
+	current, found, err := catalog.SplitJob(ctx, job.JobID)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, distribution.SplitJobPhaseAbandoned, completed.Phase)
-	require.Positive(t, completed.TerminalAtMs)
+	require.Equal(t, distribution.SplitJobPhaseAbandoning, current.Phase)
+	require.Zero(t, current.TerminalAtMs)
 	require.NotEmpty(t, source.cleanups)
 	require.NotEmpty(t, target.cleanups)
-	require.Equal(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, target.cleanups[0].GetMode())
+	require.Equal(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR, target.cleanups[0].GetMode())
+	require.Equal(t, pb.MigrationOwnershipRole_MIGRATION_OWNERSHIP_ROLE_NONOWNER, target.cleanups[0].GetOwnership().GetRole())
+	require.Equal(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, target.cleanups[1].GetMode())
+	value, err := target.internal.store.GetAt(ctx, key, 20)
+	require.NoError(t, err)
+	require.Equal(t, []byte("staged"), value)
 }
 
 func TestDistributionServerRunSplitJobRunnerOnce_PausesOnCapabilityRegression(t *testing.T) {

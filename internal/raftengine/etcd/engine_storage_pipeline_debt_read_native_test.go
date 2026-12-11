@@ -237,3 +237,61 @@ func TestPipelineDebtReadOwnershipSurvivesNativeTerms(t *testing.T) {
 	e.retirePipelineReadOwnership()
 	requireStorageWorkUsage(t, e.storagePipeline.controlOwnership, 0, 0)
 }
+
+func TestPipelineFreshReadsLeaveRoomForQuorum(t *testing.T) {
+	c := newDebtReadCluster(t)
+	c.partition = false
+	require.NoError(t, c.nodes[0].Campaign())
+	c.pump(t)
+	e := newPipelineAdmissionFixture(t)
+	e.rawNode, e.storage = c.nodes[0], c.stores[0]
+	e.status.State, e.applied = raftengine.StateLeader, e.rawNode.BasicStatus().Applied
+	e.pendingReads = make(map[uint64]readRequest)
+	p := e.storagePipeline
+	c.owner = e
+	var admitted []readRequest
+	for id := 1; id <= pipelineControlItems+1; id++ {
+		request := readRequest{id: uint64(id), ctx: t.Context(), done: make(chan readResult, 1)}
+		e.handlePipelineRead(request)
+		select {
+		case result := <-request.done:
+			require.ErrorIs(t, result.err, errStorageWorkBackpressure)
+			require.False(t, e.rawNode.HasReady(), "rejection precedes native issue")
+		default:
+			admitted = append(admitted, request)
+			require.NoError(t, e.foldPipelineReady(), "routing read %d", id)
+		}
+	}
+	require.NotEmpty(t, admitted)
+	require.Less(t, len(admitted), pipelineControlItems)
+	// All probes above were lost. A native retry elicits a real voter echo
+	// covering the pending ordinals, even while every read permit is held.
+	deliverPipelineReadQuorum(t, c, e)
+	e.resolveReadyReads()
+	for _, request := range admitted {
+		select {
+		case result := <-request.done:
+			require.NoError(t, result.err)
+			require.Equal(t, e.applied, result.index)
+		default:
+			t.Fatalf("read %d did not complete after quorum", request.id)
+		}
+	}
+	e.retirePipelineReadOwnership()
+	requireStorageWorkUsage(t, p.controlOwnership, 0, 0)
+}
+
+func deliverPipelineReadQuorum(t *testing.T, c *debtReadCluster, e *Engine) {
+	t.Helper()
+	e.rawNode.Tick()
+	for _, probe := range c.ready(t, 0) {
+		if probe.GetType() != raftpb.MsgHeartbeat || probe.GetTo() != 2 {
+			continue
+		}
+		require.NoError(t, c.nodes[1].Step(probe))
+		for _, reply := range c.ready(t, 1) {
+			require.NoError(t, e.enqueuePipelineStep(t.Context(), *reply))
+			require.NoError(t, e.consumePipelineIngress(<-e.storagePipeline.priority))
+		}
+	}
+}

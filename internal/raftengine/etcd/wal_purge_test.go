@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
+	"go.etcd.io/raft/v3/raftpb"
 )
 
 // writeDummyWALSegment creates a plausible-looking WAL filename in dir so
@@ -89,55 +90,38 @@ func TestPurgeOldWALFiles_NewestSurvivesKeepCutoff(t *testing.T) {
 	require.Equal(t, names[len(names)-1], got[0])
 }
 
-// TestPurgeOldWALFiles_SkipsLockedMidListSegment is the real fleet-facing
-// safety test: the wal package holds a flock on an active-but-not-tail
-// segment (e.g., one the follower still needs for catch-up). The purger
-// must skip that segment while still deleting older unlocked ones around
-// it. This specifically covers the TryLockFile path in purgeOldWALFiles.
 func TestPurgeOldWALFiles_SkipsLockedMidListSegment(t *testing.T) {
-	t.Parallel()
-	// fileutil flock semantics differ on Windows (per-handle mandatory
-	// locking via LockFileEx). Our production target is Linux/macOS, and
-	// wiring a second-process lock acquirer just to exercise Windows is
-	// beyond the scope of this unit test.
 	if runtime.GOOS == "windows" {
 		t.Skip("fileutil flock test is posix-only")
 	}
-	dir := t.TempDir()
-	const total = 5
-	var names []string
-	for i := uint64(0); i < total; i++ {
-		names = append(names, writeDummyWALSegment(t, dir, i, i*100))
+	smallReceivedWAL(t)
+	f := newReceivedCutFixture(t)
+	dir := filepath.Join(f.cfg.DataDir, walDirName)
+	for _, entry := range nativeReceivedEntries(2, 5, 2) {
+		entry.Data = make([]byte, 256<<10) // force a segment cut on each Save
+		require.NoError(t, f.e.persist.Save(&raftpb.HardState{Term: entry.Term, Commit: entry.Index}, []*raftpb.Entry{entry}))
 	}
-	sort.Strings(names)
+	checkpoint := raftTestSnapshot(5, 2, []uint64{1, 2, 3}, []byte("checkpoint"))
+	require.NoError(t, f.e.persist.SaveSnap(&checkpoint))
+	suffix := nativeReceivedEntries(6, 6, 2)
+	require.NoError(t, f.e.persist.Save(&raftpb.HardState{Term: suffix[0].Term, Commit: suffix[0].Index}, suffix))
+	f.stop(t)
+	names := listWALFiles(t, dir)
+	require.Len(t, names, 5)
+	lock, err := fileutil.TryLockFile(filepath.Join(dir, names[2]), os.O_WRONLY, walLockMode)
+	require.NoError(t, err)
+	purgeErr := purgeOldWALFiles(dir, 1)
+	require.NoError(t, lock.Close())
+	require.NoError(t, purgeErr)
 
-	// Lock a segment squarely in the victim range (not the newest, which
-	// is always preserved by the keep cutoff). This simulates the wal
-	// package holding an un-Released flock on a mid-list segment.
-	lockIdx := len(names) / 2
-	lockedName := names[lockIdx]
-	lockedPath := filepath.Join(dir, lockedName)
-	lf, err := fileutil.TryLockFile(lockedPath, os.O_WRONLY, walLockMode)
-	require.NoError(t, err, "test setup: must be able to grab flock")
-	t.Cleanup(func() {
-		_ = lf.Close()
-	})
-
-	// keep=1 wants to delete the 4 older segments. The locked mid-list
-	// one must survive; the others (older than it AND not locked) must
-	// be deleted.
-	require.NoError(t, purgeOldWALFiles(dir, 1))
-
-	got := listWALFiles(t, dir)
-	// Newest is always preserved, and the locked mid-list segment must
-	// also survive the purge.
-	require.Contains(t, got, names[len(names)-1], "newest segment must survive")
-	require.Contains(t, got, lockedName, "locked segment must survive")
-	// Segments older than the locked one AND not locked must be deleted.
-	for i := 0; i < lockIdx; i++ {
-		require.NotContains(t, got, names[i],
-			"older unlocked segment %q should have been purged", names[i])
-	}
+	p, err := PrepareReceivedSnapshotOpen(f.cfg)
+	require.NoError(t, err)
+	defer p.Close()
+	require.Equal(t, names[2:], listWALFiles(t, dir))
+	require.EqualValues(t, 5, p.SnapshotIndex())
+	require.EqualValues(t, 6, p.CommitIndex())
+	require.Len(t, p.selected.entries, 1)
+	require.Equal(t, suffix[0].Data, p.selected.entries[0].Data)
 }
 
 func TestPurgeOldWALFiles_MissingDirIsNoOp(t *testing.T) {

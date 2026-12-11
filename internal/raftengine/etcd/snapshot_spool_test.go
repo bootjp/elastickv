@@ -224,10 +224,30 @@ func TestPublishSnapshotSpoolFileRollsBackFailedUnlink(t *testing.T) {
 	finalPath := filepath.Join(dir, "incoming.fsm")
 	require.NoError(t, os.WriteFile(spoolPath, []byte("incoming"), 0o600))
 	unlinkErr := errors.New("unlink failed")
-	err := publishSnapshotSpoolFile(spoolPath, finalPath, func(string) error { return unlinkErr })
+	file, err := os.Open(spoolPath)
+	require.NoError(t, err)
+	defer file.Close()
+	spool := &snapshotSpool{path: spoolPath, pin: &plaintextSnapshotPin{file: file, owner: &Engine{fsmSnapDir: dir}}}
+	err = spool.publishLink(finalPath, 9, func(string) error { return unlinkErr })
 	require.ErrorIs(t, err, unlinkErr)
 	require.FileExists(t, spoolPath, "the caller retains ownership of the spool on failure")
 	require.NoFileExists(t, finalPath, "the failed receive must not leave a blocking canonical link")
+}
+
+func TestPublishSnapshotSpoolFailedUnlinkPreservesReplacement(t *testing.T) {
+	dir := t.TempDir()
+	spool, final, checkpoint := filepath.Join(dir, "incoming"), fsmSnapPath(dir, 10), filepath.Join(dir, "checkpoint")
+	require.NoError(t, os.WriteFile(spool, []byte("received"), 0o600))
+	require.NoError(t, os.WriteFile(checkpoint, []byte("local"), 0o600))
+	unlinkErr := errors.New("unlink failed")
+	err := (&snapshotSpool{path: spool}).publishLink(final, 10, func(string) error {
+		require.NoError(t, os.Rename(checkpoint, final))
+		return unlinkErr
+	})
+	require.ErrorIs(t, err, unlinkErr)
+	data, err := os.ReadFile(final)
+	require.NoError(t, err)
+	require.Equal(t, []byte("local"), data)
 }
 
 // TestFinalizeAsFSMFile_LinkFailureCleansUpSpool pins the partial-failure

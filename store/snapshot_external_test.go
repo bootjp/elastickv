@@ -179,8 +179,9 @@ func reopenExternalDestination(t *testing.T, s MVCCStore) MVCCStore {
 	if !ok {
 		return s
 	}
+	dir := filepath.Join(ps.parent.files[0].Name(), filepath.Base(ps.dir))
 	require.NoError(t, ps.Close())
-	reopened, err := NewPebbleStore(ps.dir)
+	reopened, err := NewPebbleStore(dir)
 	require.NoError(t, err)
 	return reopened
 }

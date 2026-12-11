@@ -2,6 +2,7 @@ package clusterbootstrap
 
 import (
 	"context"
+	"io"
 	"slices"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc"
 )
 
 type bootstrapStartupFactory = func(raftengine.FactoryConfig, *etcd.GRPCTransport) (*etcd.BootstrapStartup, error)
@@ -28,6 +30,7 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 		if len(domains) != 1 || domains[0] == nil {
 			return nil, errors.New("protected startup requires the process-wide admission arbiter")
 		}
+		bindCheckpointPreparation(cfg.StateMachine, identity.PreparationDigest, cfg.DataDir)
 		domain := domains[0]
 		admission := domain.Admission
 		owner, err := peersession.NewOwner(peersession.Config{
@@ -35,7 +38,7 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 			PublicMethods: publicMethods,
 			MethodFactory: func(owner *peersession.Owner) ([]peersession.Method, error) {
 				methods := append(etcd.PeerSessionMethodsForOwner(cfg.GroupID, owner), BootstrapSharedGRPCMethods(cfg.GroupID)...)
-				methods = append(methods, TTLInlinePeerMethod(cfg.GroupID))
+				methods = append(methods, TTLInlinePeerMethod(cfg.GroupID), slotPeerMethod(cfg.GroupID))
 				return append(methods, TimestampAdmissionPeerMethods(cfg.GroupID)...), nil
 			},
 		})
@@ -58,9 +61,20 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 		}
 		domain.registerActivation(cfg.GroupID, config.Activation)
 		var mu sync.Mutex
+		spec := &GroupBootstrapSpec{Config: config, Files: files, Intent: intent, Dir: cfg.DataDir, Domain: domain}
+		validate := func(state etcd.RecoveredState) error {
+			return validateBootstrapRecovery(spec, st, cfg.StateMachine, identity, state)
+		}
 		return &etcd.BootstrapStartup{
-			NativeAdmission: admission,
-			NativeIdentity:  &identity, ServerOptions: options, Register: owner.Register, Close: owner.Close,
+			BeforeAdmissionChange: func(entry raftengine.AppliedEntryIdentity, payload []byte) error {
+				return spec.recordCommittedActivation(identity, entry, payload)
+			},
+			ValidateReceivedSnapshot: func(peers []etcd.Peer, cut etcd.SnapshotCut, payload io.Reader) error {
+				return spec.validateActivationImage(peers, cut, payload, identity, st, spec.snapshotCipher())
+			},
+			ValidateRecovered: validate,
+			NativeAdmission:   admission,
+			NativeIdentity:    &identity, ServerOptions: options, Register: func(reg grpc.ServiceRegistrar) { owner.Register(reg); registerSlotService(reg, domain, cfg.GroupID) }, Close: owner.Close,
 			PublicReady: func() bool {
 				return bootstrapPublicReady(admission, owner, cfg.GroupID)
 			},
@@ -74,13 +88,12 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 				defer mu.Unlock()
 				// Any failed re-publication permanently closes this owner rather than
 				// retaining an earlier projection's authority.
-				if err := installTTLInlineRecoveryProof(context.Background(), cfg.StateMachine,
-					&GroupBootstrapSpec{Config: config, Files: files, Intent: intent, Dir: cfg.DataDir}, state); err != nil {
+				if err := installTTLInlineRecoveryProof(context.Background(), cfg.StateMachine, spec, state); err != nil {
 					admission.LatchFatal(err)
 					owner.Close()
 					return err
 				}
-				if err := publishBootstrapAdmissionRecovery(admission, owner, files, st, identity, state, config.Activation, domain.encryptionRequest.Configured); err != nil {
+				if err := publishBootstrapAdmissionRecovery(admission, owner, spec, st, identity, state, domain.encryptionRequest.Configured); err != nil {
 					admission.LatchFatal(err)
 					owner.Close()
 					return err
@@ -96,19 +109,125 @@ func bootstrapPublicReady(admission *raftadmission.Arbiter, owner *peersession.O
 	return admission.Stage(id) == peersession.DataReady && ok && group.Stage == peersession.DataReady && group.Pending == peersession.PendingClear
 }
 
+// validateBootstrapRecovery reads the installed cut while native admission is
+// fenced. In particular, Inspect checks the policy against the local floor
+// without repairing that floor or publishing a session projection.
+func validateBootstrapRecovery(spec *GroupBootstrapSpec, st store.MVCCStore, sm raftengine.StateMachine, expected etcd.WALIdentity, state etcd.RecoveredState) error {
+	if target, ok := sm.(ttlInlineRecoveryTarget); ok && target.TTLInlineCapabilityRecorded() {
+		if _, err := probeTTLInlineFence(spec, state); err != nil {
+			return errors.Wrap(err, "validate recovered TTL-inline capability")
+		}
+	}
+	policy, err := loadVerifiedBootstrapPolicy(st, expected, state)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		prepared, err := validatePreparedRecovery(spec.Files, st, expected, state, spec.Config.Activation)
+		if err != nil {
+			return err
+		}
+		return validateProvisionedConfiguration(spec, expected, prepared.Probe.Configuration)
+	}
+	if err != nil {
+		return err
+	}
+	return validateInstalledBootstrapPolicy(spec, st, expected, state, policy)
+}
+
+func validateInstalledBootstrapPolicy(spec *GroupBootstrapSpec, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState, policy raftbootstrap.PolicyRecord) error {
+	if expected.PreparationDigest != (raftbootstrap.Digest{}) {
+		if err := validateRecoveredPreparation(spec, st, expected, state, policy); err != nil {
+			return err
+		}
+	}
+	if err := validateProvisionedConfiguration(spec, expected, policy.Configuration); err != nil {
+		return err
+	}
+	floor := raftbootstrap.Floor{ActivationIndex: policy.ActivationIndex, Generation: policy.Generation}
+	p := raftbootstrap.Policy{Identity: policy.Identity, BaselineDigest: policy.BaselineDigest, Minimum: policy.Minimum, Floor: floor}
+	inspection, err := spec.Files.Inspect(raftbootstrap.Evidence{Identity: &expected.Identity, BaselineDigest: &expected.BaselineDigest, RaftState: raftbootstrap.Intact, Policy: &p})
+	if err != nil || inspection.Marker != raftbootstrap.MarkerRequired || inspection.Intent == nil {
+		return errors.Join(err, raftbootstrap.ErrInconsistent)
+	}
+	return nil
+}
+
+func validateProvisionedConfiguration(spec *GroupBootstrapSpec, expected etcd.WALIdentity, configuration raftbootstrap.Configuration) error {
+	provisions := bootstrapSessionNodes(spec.Config, expected.Identity.Group)
+	for _, member := range configuration.Members {
+		node, ok := provisions[member.ID]
+		if !ok || node.Address != member.Address || node.Key != member.PublicKeyDigest {
+			return errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+	}
+	if !bootstrapBaselineHasMember(configuration, expected.NodeID) {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return nil
+}
+
+func validateRecoveredPreparation(spec *GroupBootstrapSpec, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState, policy raftbootstrap.PolicyRecord) error {
+	index := policy.ActivationIndex
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	if !ok {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	prepared, err := kv.ReadPreparedBootstrapActivation(context.Background(), metadata, expected.Identity)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := state.VerifyPreparation(prepared.ManifestDigest); err != nil {
+		return errors.WithStack(err)
+	}
+	published, err := kv.ReadSlotPublication(context.Background(), metadata, expected.Identity)
+	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
+		return errors.WithStack(err)
+	}
+	if err := spec.validatePreparationSource(metadata, expected, state, prepared, policy, published); err != nil {
+		return err
+	}
+	return spec.validateActivationSlot(expected, state, index, published.Proof, func(slot raftbootstrap.EntryIdentity, payload []byte) error {
+		if err := kv.ValidateRecoveredActivationReceipt(context.Background(), metadata, prepared, index, slot); err != nil {
+			return errors.WithStack(err)
+		}
+		return spec.rememberSlot(metadata, slot, payload, published.Proof != nil)
+	})
+}
+
+func (spec *GroupBootstrapSpec) validatePreparationSource(metadata kv.BootstrapMetadataReader, expected etcd.WALIdentity, state etcd.RecoveredState, prepared kv.PreparedBootstrapActivation, policy raftbootstrap.PolicyRecord, published raftbootstrap.ActivationCommand) error {
+	if published.Proof != nil {
+		if err := validatePreparedManifest(prepared, expected, published.Manifest); err != nil {
+			return err
+		}
+	}
+	if published.Proof == nil || len(spec.Config.Activation) != 0 {
+		if err := spec.validateLocalPreparation(metadata, prepared, expected); err != nil {
+			return err
+		}
+	}
+	return spec.validateActivationPolicyGeneration(metadata, prepared, policy, state.AppliedIndex())
+}
+
 // encryptionConfigured is noderuntime.BootstrapEncryptionRequest.Configured: without it
 // the recovered registration is published as not configured.
-func publishBootstrapAdmissionRecovery(admission *raftadmission.Arbiter, owner *peersession.Owner, files *raftbootstrap.Store, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState, activation []byte, encryptionConfigured bool) error {
+func publishBootstrapAdmissionRecovery(admission *raftadmission.Arbiter, owner *peersession.Owner, spec *GroupBootstrapSpec, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState, encryptionConfigured bool) error {
+	files := spec.Files
 	ticket, err := admission.Ticket(expected.Identity.Group)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	policy, err := loadVerifiedBootstrapPolicy(files, st, expected, state)
+	policy, err := loadVerifiedBootstrapPolicy(st, expected, state)
 	if err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
-			return PublishPreparedBootstrapRecovery(admission, ticket, owner, files, st, expected, state, activation)
+			return PublishPreparedBootstrapRecovery(admission, ticket, owner, files, st, expected, state, spec.Config.Activation)
 		}
 		return errors.WithStack(err)
+	}
+	if expected.PreparationDigest != (raftbootstrap.Digest{}) {
+		if err := validateRecoveredPreparation(spec, st, expected, state, policy); err != nil {
+			return err
+		}
+	}
+	if err := MirrorRecoveredBootstrapFloor(files, policy); err != nil {
+		return err
 	}
 	projection, err := owner.RecoverPolicyProjection(files, expected.Identity.Group, policy, raftbootstrap.Intact)
 	if err != nil {
@@ -127,7 +246,7 @@ func publishBootstrapAdmissionRecovery(admission *raftadmission.Arbiter, owner *
 		}))
 }
 
-func loadVerifiedBootstrapPolicy(files *raftbootstrap.Store, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState) (raftbootstrap.PolicyRecord, error) {
+func loadVerifiedBootstrapPolicy(st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState) (raftbootstrap.PolicyRecord, error) {
 	actual, verified := state.Identity()
 	if !verified || actual != expected {
 		return raftbootstrap.PolicyRecord{}, errors.WithStack(etcd.ErrWALIdentity)
@@ -142,7 +261,7 @@ func loadVerifiedBootstrapPolicy(files *raftbootstrap.Store, st store.MVCCStore,
 	if err := validateBootstrapRecoveredConfiguration(policy, state); err != nil {
 		return policy, err
 	}
-	return policy, MirrorRecoveredBootstrapFloor(files, policy)
+	return policy, nil
 }
 
 func validateBootstrapStartupDependencies(files *raftbootstrap.Store, st store.MVCCStore, transport *etcd.GRPCTransport) error {
@@ -256,4 +375,12 @@ func validateBootstrapPeerAddresses(configuration raftbootstrap.Configuration, p
 		}
 	}
 	return nil
+}
+
+func bindCheckpointPreparation(sm raftengine.StateMachine, pin raftbootstrap.Digest, dir string) {
+	if gate, ok := sm.(interface {
+		BindPreparation(raftbootstrap.Digest, string)
+	}); ok {
+		gate.BindPreparation(pin, dir)
+	}
 }

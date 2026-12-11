@@ -223,28 +223,54 @@ func TestOfflineBaselineCryptoLogicalCutIsIndependentOfCiphertext(t *testing.T) 
 
 func TestOfflineBaselineCryptoAuthenticatesSupersededRecords(t *testing.T) {
 	t.Parallel()
-	o, _ := offlineCryptoFixture(t, true)
-	require.NoError(t, o.Ownership.Close())
-	w, err := wal.Open(zap.NewNop(), filepath.Join(o.DataDir, walDirName), &walpb.Snapshot{Index: proto.Uint64(3), Term: proto.Uint64(4)})
-	require.NoError(t, err)
-	_, _, _, err = w.ReadAll()
-	require.NoError(t, err)
-	valid := offlineCryptoSeal(t, o.Crypto.RaftCipher, 1, []byte("valid replacement"))
-	require.NoError(t, w.Save(&raftpb.HardState{}, []*raftpb.Entry{
-		{Index: proto.Uint64(3), Term: proto.Uint64(4), Type: raftpb.EntryNormal.Enum(), Data: encodeProposalEnvelope(3, valid)},
-		{Index: proto.Uint64(4), Term: proto.Uint64(4), Type: raftpb.EntryNormal.Enum(), Data: encodeProposalEnvelope(4, offlineCryptoSeal(t, o.Crypto.RaftCipher, 2, []byte("decrypted tail")))},
-		{Index: proto.Uint64(5), Term: proto.Uint64(4), Type: raftpb.EntryNormal.Enum()},
-	}))
-	require.NoError(t, w.Close())
-	o.Ownership, err = AcquireOfflineBaselineOwnership(o.DataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, o.Ownership.Close()) })
-	image, err := readBaselineWALPayloads(filepath.Join(o.DataDir, walDirName), true)
-	require.NoError(t, err)
-	_, err = offlineBaselineReplayPayload(image.entries[3], o.Crypto)
-	require.NoError(t, err, "final selected entry is authentic")
-	_, err = InspectOfflineBaseline(t.Context(), o)
-	require.ErrorIs(t, err, encryption.ErrIntegrity, "superseding an entry cannot hide retained invalid ciphertext")
+	for _, history := range []string{"authentic", "tampered"} {
+		t.Run(history, func(t *testing.T) {
+			tamper := history == "tampered"
+			o, _ := offlineCryptoFixture(t, false)
+			require.NoError(t, o.Ownership.Close())
+			dir := filepath.Join(o.DataDir, walDirName)
+			w, err := wal.Open(zap.NewNop(), dir, &walpb.Snapshot{Index: proto.Uint64(3), Term: proto.Uint64(4)})
+			require.NoError(t, err)
+			_, _, _, err = w.ReadAll()
+			require.NoError(t, err)
+
+			// Index 5 is committed. A later leader can replace the uncommitted entry at 6.
+			const index = uint64(6)
+			entry := func(term uint64, payload []byte) *raftpb.Entry {
+				return &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(term), Type: raftpb.EntryNormal.Enum(), Data: encodeProposalEnvelope(index, payload)}
+			}
+			first := offlineCryptoSeal(t, o.Crypto.RaftCipher, 1, []byte("superseded"))
+			if tamper {
+				first[len(first)-1] ^= 1
+			}
+			require.NoError(t, w.Save(&raftpb.HardState{}, []*raftpb.Entry{entry(9, first)}))
+			replacement := offlineCryptoSeal(t, o.Crypto.RaftCipher, 2, []byte("valid replacement"))
+			state := &raftpb.HardState{Term: proto.Uint64(10), Commit: proto.Uint64(index)}
+			require.NoError(t, w.Save(state, []*raftpb.Entry{entry(10, replacement)}))
+			require.NoError(t, w.Close())
+			o.Ownership, err = AcquireOfflineBaselineOwnership(o.DataDir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, o.Ownership.Close()) })
+			o.Expected.CommitIndex, o.Expected.CommitTerm = index, 10
+			probe := o.ProbeStore
+			o.ProbeStore = func(ctx context.Context) (BaselineStoreProof, error) {
+				proof, err := probe(ctx)
+				proof.AppliedIndex = index
+				return proof, err
+			}
+			image, err := readBaselineWALPayloads(dir, true)
+			require.NoError(t, err)
+			payload, err := offlineBaselineReplayPayload(image.entries[index], o.Crypto)
+			require.NoError(t, err)
+			require.Equal(t, []byte("valid replacement"), payload)
+			_, err = InspectOfflineBaseline(t.Context(), o)
+			if tamper {
+				require.ErrorIs(t, err, encryption.ErrIntegrity)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestOfflineBaselineCryptoObservationAndMigrationPreserveCiphertext(t *testing.T) {

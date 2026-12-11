@@ -140,7 +140,9 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
@@ -161,6 +163,16 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 	if err != nil {
 		return err
 	}
+	if err := s.persistPartitionTransition(updated, index); err != nil {
+		return err
+	}
+	s.mtx.Lock()
+	s.migrationAdmission = buildMigrationServingAdmission(legacy, updated)
+	s.mtx.Unlock()
+	return nil
+}
+
+func (s *pebbleStore) persistPartitionTransition(updated MigrationOwnershipPartitionState, index uint64) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := stageSnapshotPartitions(batch, updated); err != nil {
@@ -172,9 +184,6 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 	if err := batch.Commit(s.cleanupWriteOpts(index)); err != nil {
 		return errors.WithStack(err)
 	}
-	s.mtx.Lock()
-	s.migrationAdmission = buildMigrationServingAdmission(legacy, updated)
-	s.mtx.Unlock()
 	return nil
 }
 

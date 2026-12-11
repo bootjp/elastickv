@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/cockroachdb/errors"
-	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -211,7 +210,7 @@ func (e *Engine) installPipelineNormalizedStorage(snapshot *raftpb.Snapshot) err
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	replacement := etcdraft.NewMemoryStorage()
+	replacement := newTrackedMemoryStorage()
 	if err := replacement.ApplySnapshot(snapshot); err != nil {
 		return errors.WithStack(err)
 	}
@@ -221,8 +220,10 @@ func (e *Engine) installPipelineNormalizedStorage(snapshot *raftpb.Snapshot) err
 	if err := replacement.SetHardState(state); err != nil {
 		return errors.WithStack(err)
 	}
+	e.storageMu.Lock()
 	e.storage = replacement
-	e.storagePipeline.snapshotView.MemoryStorage = replacement
+	e.storageMu.Unlock()
+	e.storagePipeline.snapshotView.Storage = replacement
 	e.storagePipeline.snapshotView.publish(snapshot, true)
 	return nil
 }

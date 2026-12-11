@@ -47,6 +47,11 @@ func enablementPeerConfig(t *testing.T) (clusterbootstrap.BootstrapPeerJSON, *cl
 
 func enablementLegacyCut(t *testing.T, base string, group noderuntime.GroupSpec) string {
 	t.Helper()
+	return enablementLegacyCutWithSetup(t, base, group, nil)
+}
+
+func enablementLegacyCutWithSetup(t *testing.T, base string, group noderuntime.GroupSpec, setup func(raftengine.Engine)) string {
+	t.Helper()
 	clock := kv.NewHLC()
 	routes := distribution.NewEngine()
 	routes.UpdateRoute(nil, nil, group.ID)
@@ -63,6 +68,9 @@ func enablementLegacyCut(t *testing.T, base string, group noderuntime.GroupSpec)
 	require.NoError(t, err)
 	require.NotZero(t, snapshot.Version)
 	require.Len(t, snapshot.Routes, 1)
+	if setup != nil {
+		setup(runtime.Engine)
+	}
 	// A real proposal after legacy catalog initialization snapshots the complete
 	// populated store. No fabricated applied index or native recovery image.
 	enablementLegacyPut(t, runtime.Engine, clock.Next(), "cut-key", "quiesced")

@@ -7,7 +7,9 @@ import (
 	stderrors "errors"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,6 +125,11 @@ type GRPCTransport struct {
 
 	mu                      sync.RWMutex
 	closed                  bool
+	closeResult             *transportCloseResult
+	ownerDone               <-chan struct{}
+	syncSnapshotReceiver    *Engine
+	plaintextSnapshotOwner  *Engine
+	snapshotHandlers        map[*receivedSnapshotHandler]struct{}
 	lifecycleCtx            context.Context
 	lifecycleCancel         context.CancelFunc
 	peers                   map[uint64]Peer
@@ -349,6 +356,27 @@ func (t *GRPCTransport) SetSendStreamEnabled(enabled bool) {
 	}
 }
 
+// Called before workers start, before any outbound delivery. The selected WAL may
+// have superseded the inventory used to configure the listener.
+func (t *GRPCTransport) bindRoster(peers map[uint64]Peer) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.peerSession != nil && len(peers) > 0 {
+		if err := validateSessionPeerNodes(peers, t.peerSession.nodes); err != nil {
+			return err
+		}
+	}
+	for id, old := range t.peers {
+		if peer, ok := peers[id]; !ok || peer.Address != old.Address {
+			t.closePeerConnLocked(old.Address)
+		}
+	}
+	t.peers = make(map[uint64]Peer, len(peers))
+	maps.Copy(t.peers, peers)
+	t.peerGeneration++
+	return nil
+}
+
 func (t *GRPCTransport) UpsertPeer(peer Peer) {
 	if t == nil || peer.NodeID == 0 {
 		return
@@ -384,21 +412,58 @@ func (t *GRPCTransport) Close() error {
 		return nil
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.closed = true
-	if t.lifecycleCancel != nil {
-		t.lifecycleCancel()
+	previous := t.closeResult
+	if previous != nil && t.peerSession != nil {
+		t.mu.Unlock()
+		<-previous.done
+		return previous.err
 	}
+	result := &transportCloseResult{done: make(chan struct{})}
+	t.closeResult = result
+	if previous != nil {
+		// Plaintext can redial during teardown. Reserve this caller's turn,
+		// then detach the current cache once its predecessor has finished.
+		t.mu.Unlock()
+		<-previous.done
+		result.err = previous.err
+		t.mu.Lock()
+	}
+	t.closed = true
+	handlers := make([]*receivedSnapshotHandler, 0, len(t.snapshotHandlers))
+	for handler := range t.snapshotHandlers {
+		handlers = append(handlers, handler)
+	}
+	streams, conns, cancel := t.streams, t.conns, t.lifecycleCancel
+	t.streams = make(map[string]*peerStream)
+	t.conns = make(map[string]*grpc.ClientConn)
+	t.clients = make(map[string]pb.EtcdRaftClient)
+	t.mu.Unlock()
+	result.err = errors.CombineErrors(result.err, closeDetachedTransport(handlers, streams, conns, cancel))
+	t.mu.Lock()
+	close(result.done)
+	if t.peerSession == nil && t.closeResult == result {
+		t.closeResult = nil
+	}
+	t.mu.Unlock()
+	return result.err
+}
 
-	var err error
-	for addr, stream := range t.streams {
-		delete(t.streams, addr)
+func closeDetachedTransport(handlers []*receivedSnapshotHandler, streams map[string]*peerStream, conns map[string]*grpc.ClientConn, cancel context.CancelFunc) error {
+	if cancel != nil {
+		cancel()
+	}
+	for _, h := range handlers {
+		h.abort()
+	}
+	for _, stream := range streams {
 		stream.cancel()
 	}
-	for addr, conn := range t.conns {
-		delete(t.conns, addr)
-		delete(t.clients, addr)
+	var err error
+	for _, conn := range conns {
 		err = errors.CombineErrors(err, errors.WithStack(conn.Close()))
+	}
+	for _, h := range handlers {
+		<-h.done
 	}
 	return errors.WithStack(err)
 }
@@ -972,30 +1037,55 @@ func (t *GRPCTransport) DispatchSnapshotSpool(ctx context.Context, msg raftpb.Me
 }
 
 func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) error {
-	if t.snapshotReceiveSem != nil {
-		select {
-		case t.snapshotReceiveSem <- struct{}{}:
-			defer func() { <-t.snapshotReceiveSem }()
-		default:
-			return errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
-		}
-	}
-	msg, err := t.receiveSnapshotStream(stream)
+	receive, handler, err := t.beginSnapshotReceive(stream.Context())
 	if err != nil {
 		return err
 	}
-	if err := t.handle(stream.Context(), msg); err != nil {
-		// If receive finalized the snapshot as a .fsm file (token in
-		// Snapshot.Data), the engine refused to accept it into raft —
-		// likely a transient context cancel or closed engine. Remove the
-		// on-disk file so retries at later indexes don't leak orphan .fsm
-		// payloads into fsmSnapDir until the next startup runs cleanup.
-		// Same-index retries are already safe because os.Rename atomically
-		// replaces the prior file.
-		t.removeOrphanedFSMSnapshot(msg)
+	if t.snapshotReceiveSem != nil {
+		select {
+		case t.snapshotReceiveSem <- struct{}{}:
+		default:
+			t.finishSnapshotHandler(handler)
+			return errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
+		}
+	}
+	if receive.joinPlaintext {
+		return t.deliverPlaintextSnapshot(stream, &receive, handler)
+	}
+	defer t.finishSnapshotDelivery(handler)
+	if err := t.deliverSnapshotStream(stream, &receive); err != nil {
 		return err
 	}
 	return errors.WithStack(stream.SendAndClose(&pb.EtcdRaftAck{}))
+}
+
+func (t *GRPCTransport) deliverSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer, receive *snapshotReceive) error {
+	if receive.engine != nil {
+		defer receive.discard()
+	}
+	t.mu.RLock()
+	published := plaintextSnapshotPin{owner: t.plaintextSnapshotOwner}
+	t.mu.RUnlock()
+	defer func() {
+		if published.file != nil {
+			_ = published.file.Close()
+		}
+	}()
+	msg, err := receive.readPinned(stream, &published)
+	if err != nil {
+		return err
+	}
+	ctx := stream.Context()
+	if receive.lease != nil {
+		ctx = context.WithValue(ctx, receivedSnapshotContextKey{}, receive)
+	}
+	if err := t.handle(ctx, msg); err != nil {
+		if receive.engine == nil && receive.fsmSnapDir != "" && msg.GetSnapshot().GetMetadata().GetIndex() != 0 {
+			published.removeOrphanedFSMSnapshot(receive, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
@@ -1015,42 +1105,23 @@ func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
 	}
 }
 
-// removeOrphanedFSMSnapshot deletes the .fsm file that
-// receiveSnapshotStream finalized for `msg`, if any. Used by
-// SendSnapshot when the engine handler (`t.handle`) fails after the
-// receive succeeded. A non-nil return means the snapshot was not accepted into
-// raft, so the file is unreferenced and safe to remove.
-//
-// Best-effort: a cleanup failure here is logged but not returned because
-// the original apply error is the actionable signal; orphans get swept
-// by cleanupStaleFSMSnaps at the next engine restart even if Remove
-// races with another process.
-func (t *GRPCTransport) removeOrphanedFSMSnapshot(msg raftpb.Message) {
-	if msg.Snapshot == nil || !isSnapshotToken(msg.Snapshot.Data) {
-		return
-	}
-	tok, err := decodeSnapshotToken(msg.Snapshot.Data)
+// Hold the spool inode open across delivery. A checkpoint can replace the
+// canonical name while the handler is running, even at the same Raft index.
+func (pin *plaintextSnapshotPin) removeOrphanedFSMSnapshot(r *snapshotReceive, msg raftpb.Message) {
+	tok, err := snapshotTokenForMetadata(msg.Snapshot)
 	if err != nil {
 		return
 	}
-	t.mu.RLock()
-	fsmSnapDir := t.fsmSnapDir
-	unprotectFn := t.unprotectFSMWrite
-	t.mu.RUnlock()
-	if unprotectFn != nil {
-		defer unprotectFn(tok.Index)
+	if r.unprotect != nil {
+		defer r.unprotect(tok.Index)
 	}
-	if fsmSnapDir == "" {
+	if pin.file == nil {
 		return
 	}
-	path := fsmSnapPath(fsmSnapDir, tok.Index)
-	if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
-		slog.Warn("failed to remove orphaned fsm snapshot file after apply failure",
-			"path", path,
-			"index", tok.Index,
-			"err", rmErr,
-		)
+	if err := pin.removeIfUnreferenced(fsmSnapPath(r.fsmSnapDir, tok.Index), tok.Index); err != nil {
+		slog.Warn("plaintext snapshot cleanup failed", "index", tok.Index, "err", err)
 	}
+
 }
 
 func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.EtcdRaftAck, error) {
@@ -1426,47 +1497,96 @@ func (t *GRPCTransport) handle(ctx context.Context, msg raftpb.Message) error {
 	return errors.WithStack(handler(ctx, msg))
 }
 
-// snapshotSpoolPlacement returns the snapshot receive paths/callback under the
-// transport lock. When fsmSnapDir is wired, the spool itself is placed inside it so
-// FinalizeAsFSMFile's rename stays intra-filesystem and cannot fail with
-// EXDEV. Standard engine wiring puts both under cfg.DataDir, but the
-// receive code should not assume that. The legacy fallback path
-// (fsmSnapDir == "") keeps the spool in spoolDir because it never renames
-// — Bytes() materializes the payload in place.
-func (t *GRPCTransport) snapshotSpoolPlacement() (
-	placement string,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-	protectFn func(uint64) bool,
-	unprotectFn func(uint64),
-) {
+// Capture the receive mode and callbacks once at RPC entry. File-backed
+// streams spool beside the canonical destination for same-filesystem linking.
+func (t *GRPCTransport) snapshotReceive() snapshotReceive {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	fsmSnapDir = t.fsmSnapDir
-	prepareFn = t.prepareFSMWrite
-	protectFn = t.protectFSMWrite
-	unprotectFn = t.unprotectFSMWrite
-	if fsmSnapDir != "" {
-		return fsmSnapDir, fsmSnapDir, prepareFn, protectFn, unprotectFn
-	}
-	return t.spoolDir, "", prepareFn, protectFn, unprotectFn
+	return t.snapshotReceiveLocked()
 }
 
-func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, error) {
-	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
-	metadata, firstPayloadChunk, preparedFSMWrite, err := receiveSnapshotMetadata(stream, fsmSnapDir, prepareFn)
+func (t *GRPCTransport) snapshotReceiveLocked() snapshotReceive {
+	r := snapshotReceive{placement: t.spoolDir, fsmSnapDir: t.fsmSnapDir, prepare: t.prepareFSMWrite, protect: t.protectFSMWrite, unprotect: t.unprotectFSMWrite}
+	if t.fsmSnapDir != "" {
+		r.placement = t.fsmSnapDir
+		if t.peerSession != nil {
+			r.engine = t.syncSnapshotReceiver
+		}
+	}
+	r.joinPlaintext = r.engine == nil && (r.fsmSnapDir != "" || t.ownerDone != nil)
+	return r
+}
+
+func (r *snapshotReceive) read(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, error) {
+	return r.readPinned(stream, nil)
+}
+
+type plaintextSnapshotPin struct {
+	file  *os.File
+	owner *Engine
+}
+
+func (pin *plaintextSnapshotPin) removeIfUnreferenced(path string, index uint64) error {
+	// A standalone transport has no checkpoint publication lock or
+	// descriptor inventory. Only the directory owner can reclaim this link.
+	if pin.owner == nil {
+		return nil
+	}
+	pin.owner.snapshotMu.Lock()
+	defer pin.owner.snapshotMu.Unlock()
+	free, err := pin.owner.receivedPathUnreferencedLocked(index)
+	if !free || err != nil {
+		return err
+	}
+	file, err := pin.file.Stat()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !os.SameFile(file, current) {
+		return nil
+	}
+	if err := os.Remove(path); err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(snapshotSyncDir(filepath.Dir(path)))
+}
+
+func (pin *plaintextSnapshotPin) open(r *snapshotReceive, spool *snapshotSpool) error {
+	if pin == nil || r.engine != nil || r.fsmSnapDir == "" {
+		return nil
+	}
+	file, err := os.Open(spool.path)
+	pin.file = file
+	return errors.WithStack(err)
+}
+
+func (r *snapshotReceive) readPinned(stream pb.EtcdRaft_SendSnapshotServer, pin *plaintextSnapshotPin) (raftpb.Message, error) {
+	metadata, firstPayloadChunk, err := receiveSnapshotMetadata(stream)
 	if err != nil {
 		return raftpb.Message{}, err
 	}
-	protection, err := protectReceivedSnapshotMetadata(metadata, fsmSnapDir, protectFn, unprotectFn)
+	if err := r.acquire(metadata); err != nil {
+		return raftpb.Message{}, err
+	}
+	preparedFSMWrite := r.lease != nil || maybePrepareReceivedFSMSnapshotWrite(metadata, r.fsmSnapDir, r.prepare, true)
+	protection, err := protectReceivedSnapshotMetadata(metadata, r.fsmSnapDir, r.protect, r.unprotect)
 	if err != nil {
 		return raftpb.Message{}, err
 	}
 	defer protection.releaseUnlessHandedOff()
-	spool, err := newReceiveSnapshotSpool(spoolPlacement)
+	spool, err := newReceiveSnapshotSpool(r.placement)
 	if err != nil {
 		return raftpb.Message{}, err
 	}
+	spool.lease = r.lease
+	spool.pin = pin
 	defer func() {
 		// Log rather than swallow: a Close failure here points at a
 		// half-written spool file we couldn't clean up (disk full,
@@ -1475,32 +1595,32 @@ func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotSer
 		// the unhappy paths that actually need an operator to look.
 		if closeErr := spool.Close(); closeErr != nil {
 			slog.Warn("snapshot spool close failed",
-				"spool_dir", spoolPlacement,
+				"spool_dir", r.placement,
 				"err", closeErr,
 			)
 		}
 	}()
 
+	if err := pin.open(r, spool); err != nil {
+		return raftpb.Message{}, err
+	}
 	msg, payloadBytes, err := drainSnapshotChunksFrom(
 		stream,
 		spool,
-		fsmSnapDir,
-		prepareFn,
-		protectFn,
-		unprotectFn,
+		r.fsmSnapDir,
+		r.prepare,
+		r.protect,
+		r.unprotect,
 		metadata,
 		firstPayloadChunk,
 		preparedFSMWrite,
-		protection.protected,
+		protection.protected || r.lease != nil,
 	)
 	if err != nil {
 		return raftpb.Message{}, err
 	}
 	protection.handoff()
-	index := uint64(0)
-	if msg.Snapshot != nil {
-		index = msg.Snapshot.GetMetadata().GetIndex()
-	}
+	index := msg.GetSnapshot().GetMetadata().GetIndex()
 	slog.Info("etcd raft snapshot stream received",
 		"index", index,
 		"from", msg.GetFrom(),
@@ -1639,34 +1759,31 @@ func nextSnapshotChunk(
 
 func receiveSnapshotMetadata(
 	stream pb.EtcdRaft_SendSnapshotServer,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, bool, error) {
+) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
 	var metadata raftpb.Message
 	seenMetadata := false
 	for {
 		chunk, err := recvSnapshotChunk(stream)
 		if err != nil {
-			return raftpb.Message{}, nil, false, err
+			return raftpb.Message{}, nil, err
 		}
 		seen, err := appendSnapshotChunkMetadata(&metadata, chunk, seenMetadata)
 		if err != nil {
-			return raftpb.Message{}, nil, false, err
+			return raftpb.Message{}, nil, err
 		}
 		seenMetadata = seen
 		if !seenMetadata && len(chunk.Chunk) > 0 {
-			return raftpb.Message{}, nil, false, errors.WithStack(errSnapshotMetadataNil)
+			return raftpb.Message{}, nil, errors.WithStack(errSnapshotMetadataNil)
 		}
 		if seenMetadata {
-			prepared := maybePrepareReceivedFSMSnapshotWrite(metadata, fsmSnapDir, prepareFn, true)
 			firstPayloadChunk := &pb.EtcdRaftSnapshotChunk{
 				Chunk: chunk.Chunk,
 				Final: chunk.Final,
 			}
-			return metadata, firstPayloadChunk, prepared, nil
+			return metadata, firstPayloadChunk, nil
 		}
 		if chunk.Final {
-			return raftpb.Message{}, nil, false, errors.WithStack(errSnapshotMetadataNil)
+			return raftpb.Message{}, nil, errors.WithStack(errSnapshotMetadataNil)
 		}
 	}
 }
@@ -1701,14 +1818,12 @@ func finalizeReceivedSnapshot(
 	seenMetadata bool,
 	preprotected bool,
 ) (raftpb.Message, error) {
-	if !seenMetadata || metadata.Snapshot == nil {
+	if !seenMetadata || !validReceivedSnapshotMetadata(&metadata) {
 		return raftpb.Message{}, errors.WithStack(errSnapshotMetadataNil)
 	}
 	index := metadata.Snapshot.GetMetadata().GetIndex()
-	if fsmSnapDir == "" || index == 0 {
-		// Legacy fallback: full materialization. Used by tests that don't wire an
-		// fsmSnapDir and by the index=0 edge case (no canonical filename to
-		// rename to).
+	if fsmSnapDir == "" {
+		// Legacy receivers without a snapshot directory materialize the body.
 		return buildSnapshotMessage(metadata, spool, seenMetadata)
 	}
 	protected, err := protectReceivedSnapshotForFinalize(index, preprotected, protectFn)
@@ -1720,6 +1835,12 @@ func finalizeReceivedSnapshot(
 		return raftpb.Message{}, err
 	}
 	metadata.Snapshot.Data = encodeSnapshotToken(index, crc32c)
+	if lease := spool.lease; lease != nil {
+		lease.token = string(metadata.Snapshot.Data)
+		if !lease.matches(metadata.Snapshot) {
+			return raftpb.Message{}, errors.WithStack(errSnapshotMetadataNil)
+		}
+	}
 	return metadata, nil
 }
 
@@ -1796,6 +1917,12 @@ func appendSnapshotChunkMetadata(metadata *raftpb.Message, chunk *pb.EtcdRaftSna
 		}
 		if err := proto.Unmarshal(chunk.Metadata, metadata); err != nil {
 			return false, errors.WithStack(err)
+		}
+		if !validReceivedSnapshotMetadata(metadata) {
+			return false, errors.WithStack(errSnapshotMetadataNil)
+		}
+		if err := validateIncomingSnapshot(metadata.GetSnapshot()); err != nil {
+			return false, err
 		}
 		seenMetadata = true
 	}

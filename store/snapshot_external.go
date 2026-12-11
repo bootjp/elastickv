@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"os"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -26,7 +25,7 @@ func (s *mvccStore) RestoreExternal(ctx context.Context, r io.Reader) error {
 }
 
 func (s *pebbleStore) RestoreExternal(ctx context.Context, r io.Reader) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(dir string) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, pebbleRestoreExternalRebase, func(dir string) error {
 		return validateExternalPebbleDB(ctx, dir)
 	})
 }
@@ -49,7 +48,7 @@ func validateRestoreTempDB(dir string, validate func(string) error) error {
 		return nil
 	}
 	if err := validate(dir); err != nil {
-		_ = os.RemoveAll(dir)
+		_ = removeRestoreStage(dir)
 		return err
 	}
 	return nil

@@ -31,17 +31,19 @@ func TestMigrationVersionAdoptionPreservesVersionTwoReplay(t *testing.T) {
 	require.NoError(t, f.VersionRetirementReady())
 	installSourceOwnershipForTest(t, f, 0)
 	require.NoError(t, st.PutAt(t.Context(), []byte("n"), []byte("old"), 10, 0))
+	cutover := installCleanupCutoverForTest(t, f)
 	frame, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{
 		JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
 		RangeStart: []byte("n"), RangeEnd: []byte("o"), MaxCommitTs: 20,
+		RouteStart: []byte("m"), RouteEnd: []byte("z"), Ownership: cutover,
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9,
 	})
 	require.NoError(t, err)
-	f.SetApplyIndex(12)
+	f.SetApplyIndex(14)
 	result, ok := f.Apply(frame).(store.CleanupVersionsResult)
 	require.True(t, ok)
 	require.Equal(t, uint64(1), result.DeletedRows, "v2 replay must not require the new source-group field")
-	f.SetApplyIndex(13)
+	f.SetApplyIndex(15)
 	require.Nil(t, f.Apply(EncodeMigrationVersionIdentityActivation()))
 	active, err := MigrationVersionAdoptionEnabled(t.Context(), st)
 	require.NoError(t, err)

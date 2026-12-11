@@ -70,7 +70,9 @@ func encodeRedisFenceGCProgress(state RedisFenceGCProgress) []byte {
 }
 
 func (s *pebbleStore) RedisFenceGCProgress(ctx context.Context) (RedisFenceGCProgress, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return RedisFenceGCProgress{}, err
+	}
 	defer s.dbMu.RUnlock()
 	return s.redisFenceGCProgressWith(s.raftEntryReader(ctx))
 }
@@ -113,7 +115,7 @@ type RedisFenceGCBatch struct {
 func (s *pebbleStore) StageRedisFenceGC(ctx context.Context, cmd RedisFenceGCBatch) (RedisFenceGCProgress, error) {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return RedisFenceGCProgress{}, errors.WithStack(ErrRaftControlScopeRequired)
+		return RedisFenceGCProgress{}, s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
 
 	progress, err := s.RedisFenceGCProgress(ctx)
@@ -263,7 +265,9 @@ const redisFenceGCScanLimit = 512
 const redisFenceGCScanPrefix = "!redis|txn-wide-"
 
 func (s *pebbleStore) PlanRedisFenceGC(ctx context.Context, cursor []byte, physical bool) (RedisFenceGCPage, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return RedisFenceGCPage{}, err
+	}
 	defer s.dbMu.RUnlock()
 	_, retainedTS := s.compactionWatermarks()
 	progress, err := s.redisFenceGCProgressWith(s.db)
@@ -366,7 +370,9 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 	defer s.maintenanceMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 
 	progress, err := s.redisFenceGCProgressWith(s.db)
@@ -396,7 +402,7 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 func (s *pebbleStore) StageInheritedRedisFenceFloor(ctx context.Context, floor uint64) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
 	if floor == 0 || floor == math.MaxUint64 {
 		return errors.WithStack(ErrInvalidRedisFenceGCBatch)

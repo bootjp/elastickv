@@ -35,6 +35,7 @@ const (
 // Metadata and inventory are owner-captured immutable tuples. Payload is filled
 // exclusively by the disk actor, then handed back through its real completion.
 type pipelineSnapshotPlan struct {
+	preflight  func([]Peer, SnapshotCut, *receivedPayload) error
 	snapshot   *raftpb.Snapshot
 	message    *raftpb.Message
 	peers      []Peer
@@ -210,7 +211,7 @@ func (p *engineStoragePipeline) executePipelineSnapshotApply(plan *pipelineSnaps
 	if err != nil {
 		return err
 	}
-	snapshot, err := plan.env.fsm.Snapshot()
+	snapshot, err := captureSnapshotAt(plan.env.fsm, p.applyCursor, plan.env.fsm.Snapshot)
 	if errors.Is(err, raftengine.ErrSnapshotDeferred) {
 		plan.deferred = true
 		return nil
@@ -219,8 +220,17 @@ func (p *engineStoragePipeline) executePipelineSnapshotApply(plan *pipelineSnaps
 		return errors.WithStack(err)
 	}
 	plan.lease.snapshot = snapshot
-	if writer, ok := plan.env.fsm.(raftengine.AppliedIndexWriter); ok {
-		return errors.WithStack(writer.SetDurableAppliedIndex(plan.snapshot.GetMetadata().GetIndex()))
+	return fencePipelineCapture(plan.env.fsm, snapshot, plan.snapshot.GetMetadata().GetIndex())
+}
+
+// The apply owner still holds the cut here. Later publication fences may
+// cover newer writes and cannot use this capture's durability result.
+func fencePipelineCapture(fsm StateMachine, snapshot Snapshot, index uint64) error {
+	if durable, ok := snapshot.(interface{ DurableAt(uint64) bool }); ok && durable.DurableAt(index) {
+		return nil
+	}
+	if writer, ok := fsm.(raftengine.AppliedIndexWriter); ok {
+		return errors.WithStack(writer.SetDurableAppliedIndex(index))
 	}
 	return nil
 }
@@ -366,7 +376,7 @@ func (p *engineStoragePipeline) executePipelineSnapshotDisk(plan *pipelineSnapsh
 	case pipelineCheckpointCapture, pipelineReceivedRestore:
 		return errors.WithStack(errInvalidStorageWork)
 	}
-	if err := plan.files.purge(plan.env); err != nil {
+	if err := plan.files.purge(plan.env, snapshotIndex(plan.snapshot)); err != nil {
 		slog.Warn("async snapshot cleanup failed", "error", err)
 	}
 	return nil
@@ -383,7 +393,7 @@ func (p *engineStoragePipeline) finishPipelineReceivedSnapshot(plan *pipelineSna
 	if err := p.releasePipelineReceivedSnapshot(plan); err != nil {
 		return err
 	}
-	if err := plan.files.purge(plan.env); err != nil {
+	if err := plan.files.purge(plan.env, snapshotIndex(plan.snapshot)); err != nil {
 		slog.Warn("async snapshot cleanup failed", "error", err)
 	}
 	return nil
@@ -391,9 +401,7 @@ func (p *engineStoragePipeline) finishPipelineReceivedSnapshot(plan *pipelineSna
 
 func writePipelineCheckpoint(plan *pipelineSnapshotPlan) (err error) {
 	defer func() { err = errors.CombineErrors(err, plan.lease.close()) }()
-	if err := plan.files.prepare(plan.env, plan.snapshot.GetMetadata().GetIndex()); err != nil {
-		return err
-	}
+	// The checkpoint release stage owns retention after durable publication.
 	if plan.env.fsmSnapDir == "" {
 		return errors.Wrap(errInvalidStorageWork, "async checkpoint requires file backing")
 	}

@@ -125,33 +125,34 @@ func verifiedExternalRestorePayload(f *os.File, tokenCRC uint32) (string, int64,
 }
 
 func restoreWithExternalOrigin(fsm StateMachine, snapshot raftpb.Snapshot, dir string, marker *externalRestoreOrigin) (uint64, error) {
-	token, err := decodeSnapshotToken(snapshot.Data)
+	p, err := pinReceivedPayload(dir, &snapshot)
 	if err != nil {
 		return 0, err
 	}
-	if !marker.matchesSnapshot(snapshot, token) {
-		return 0, errors.WithStack(ErrExternalSnapshotRestoreOrigin)
-	}
-	f, err := os.Open(fsmSnapPath(dir, token.Index))
+	defer p.close()
+	return restorePinnedExternalOrigin(fsm, snapshot, p, marker)
+}
+
+func checkPinnedExternalOrigin(snapshot raftpb.Snapshot, p *receivedPayload, marker *externalRestoreOrigin) error {
+	token, err := snapshotTokenForMetadata(&snapshot)
 	if err != nil {
-		return 0, statFSMFileError(err)
+		return err
 	}
-	defer f.Close()
-	digest, size, err := verifiedExternalRestorePayload(f, token.CRC32C)
-	if err != nil {
+	if p.file == nil || !marker.matchesSnapshot(snapshot, token) || hex.EncodeToString(p.digest[:]) != marker.PayloadSHA256 {
+		return errors.WithStack(ErrExternalSnapshotRestoreOrigin)
+	}
+	return p.verifyPath()
+}
+
+func restorePinnedExternalOrigin(fsm StateMachine, snapshot raftpb.Snapshot, p *receivedPayload, marker *externalRestoreOrigin) (uint64, error) {
+	if err := checkPinnedExternalOrigin(snapshot, p, marker); err != nil {
 		return 0, err
-	}
-	if digest != marker.PayloadSHA256 {
-		return 0, errors.WithStack(ErrExternalSnapshotRestoreOrigin)
 	}
 	restorer, ok := fsm.(raftengine.ContextSnapshotRestorer)
 	if !ok {
 		return 0, errors.WithStack(ErrExternalSnapshotRestoreUnsupported)
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0, errors.WithStack(err)
-	}
-	if err := restorer.RestoreWithContext(context.Background(), io.LimitReader(f, size), raftengine.SnapshotRestoreOptions{
+	if err := restorer.RestoreWithContext(context.Background(), p.reader(), raftengine.SnapshotRestoreOptions{
 		Origin: raftengine.SnapshotRestoreExternalRebase,
 	}); err != nil {
 		return 0, errors.Wrap(err, "validate and restore external FSM snapshot")
@@ -218,5 +219,8 @@ func validateNativeAfterExternalRestore(selected *walRestoreState, marker *exter
 	// Validate the entire file even when the ordinary cold-start gate would
 	// use only its header. Neither copied epoch rows nor an applied index are
 	// evidence that an unvalidated snapshot belongs to this Raft lineage.
+	if selected.payload != nil {
+		return selected.payload.verifyPath()
+	}
 	return verifyFSMSnapshotFile(fsmSnapPath(dir, token.Index), token.CRC32C)
 }

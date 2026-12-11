@@ -44,17 +44,10 @@ func (s *DistributionServer) bindSplitSourceCleanup(ctx context.Context, job dis
 	if err != nil {
 		return err
 	}
-	if job.OnlineCaptureVersion != 0 && job.Phase == distribution.SplitJobPhaseCleanup {
-		prior, err := probeSplitSourceOwnershipState(ctx, source, job.JobID, index)
-		if err != nil {
-			return err
-		}
-		snapshot, err := s.loadCommittedMigrationCatalog(ctx)
-		if err != nil {
-			return err
-		}
-		req.Ownership, err = splitOwnershipProof(snapshot, job, job.SourceGroupID, prior.GetOwnership().GetGeneration())
-		if err != nil {
+	if job.Phase == distribution.SplitJobPhaseCleanup && req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
+		// Retire the fenced source job and install its NONOWNER receipt before
+		// the first data page. A retry refreshes the same cutover attestation.
+		if err := s.applySplitOwnership(ctx, job, job.SourceGroupID, source, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR, index); err != nil {
 			return err
 		}
 	}

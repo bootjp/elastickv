@@ -50,7 +50,7 @@ func TestSplitJobSQSOverlapDoesNotBlockRecovery(t *testing.T) {
 	}
 }
 
-func TestSplitJobAbandonsLegacySQSOverlapWithoutLosingData(t *testing.T) {
+func TestSplitJobAbandoningLegacySQSOverlapRestoresSourceService(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st, sourceStore := store.NewMVCCStore(), store.NewMVCCStore()
@@ -82,12 +82,16 @@ func TestSplitJobAbandonsLegacySQSOverlapWithoutLosingData(t *testing.T) {
 	}))
 	server := NewDistributionServer(engine, catalog, options...)
 	for range 8 {
-		require.NoError(t, server.RunSplitJobRunnerOnce(ctx))
+		err = server.RunSplitJobRunnerOnce(ctx)
+		if err != nil {
+			break
+		}
 	}
-	completed, found, err := catalog.SplitJob(ctx, job.JobID)
+	require.ErrorContains(t, err, store.ErrMigrationCleanupCutover.Error())
+	current, found, err := catalog.SplitJob(ctx, job.JobID)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, distribution.SplitJobPhaseAbandoned, completed.Phase)
+	require.Equal(t, distribution.SplitJobPhaseAbandoning, current.Phase)
 	sharded := kv.NewShardStore(server.engine, map[uint64]*kv.ShardGroup{7: {Store: sourceStore}})
 	value, err := sharded.GetGroupAt(ctx, 7, key, 100)
 	require.NoError(t, err)

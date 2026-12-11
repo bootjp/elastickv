@@ -21,7 +21,7 @@ func validateBootstrapActivationRequest(payload []byte, identity etcd.WALIdentit
 		return nil
 	}
 	command, matched, err := raftbootstrap.ParseActivationCommand(payload)
-	if err != nil || !matched {
+	if err != nil || !matched || command.Proof != nil {
 		return errors.Join(raftbootstrap.ErrInvalid, err)
 	}
 	digest, err := raftbootstrap.BaselineManifestDigest(command.Manifest)
@@ -56,9 +56,7 @@ func StartBootstrapActivationWorkers(ctx context.Context, eg *errgroup.Group, ru
 		domain.mu.Lock()
 		payload := bytes.Clone(domain.activations[runtime.Spec.ID])
 		domain.mu.Unlock()
-		if len(payload) == 0 {
-			continue
-		}
+
 		eg.Go(func() error { return runBootstrapActivation(ctx, runtime, groups, payload) })
 	}
 }
@@ -72,6 +70,10 @@ func runBootstrapActivation(ctx context.Context, runtime *GroupRuntime, groups m
 			return nil
 		case <-ticker.C:
 			if !runtime.BootstrapDomain.Admission.NeedsActivation(runtime.Spec.ID) {
+				publishWitnessedSlot(ctx, runtime, groups)
+				continue
+			}
+			if len(payload) == 0 {
 				continue
 			}
 			attemptBootstrapActivation(ctx, runtime, groups, payload)

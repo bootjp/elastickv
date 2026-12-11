@@ -1,14 +1,19 @@
 package raftengine
 
-import "google.golang.org/grpc"
+import (
+	"io"
+
+	"google.golang.org/grpc"
+)
 
 // FactoryConfig holds engine-agnostic parameters for creating a raft engine.
 type FactoryConfig struct {
-	GroupID      uint64
-	LocalID      string
-	LocalAddress string
-	DataDir      string
-	Peers        []Server
+	ReceivedSnapshotOpen io.Closer
+	GroupID              uint64
+	LocalID              string
+	LocalAddress         string
+	DataDir              string
+	Peers                []Server
 	// BootstrapSeed carries the original startup peer list when it
 	// came from the multi-group bootstrap surface. Engines may persist
 	// it to detect divergent bootstrap flags on restart. Empty keeps

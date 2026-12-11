@@ -228,7 +228,7 @@ func TestPipelineDebtControlExhaustionIsExplicitResourceFailure(t *testing.T) {
 	e := newPipelineAdmissionFixture(t)
 	e.rawNode, e.nodeID = w.node, 2
 	p := e.storagePipeline
-	full, err := p.priorityIngressBudget.tryAcquire(pipelineControlBytes)
+	full, err := p.controlOwnership.tryAcquire(pipelineControlBytes)
 	require.NoError(t, err)
 	t.Cleanup(full.Release)
 	t.Cleanup(func() {

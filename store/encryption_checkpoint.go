@@ -19,7 +19,9 @@ const encryptionCheckpointSize = 8 + 32
 func (s *pebbleStore) SaveEncryptionSnapshotCheckpoint(cp encryption.SnapshotCheckpoint) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer s.dbMu.RUnlock()
 	if cp.Index == 0 {
 		return errors.New("encryption snapshot checkpoint: zero durable index")
@@ -31,7 +33,9 @@ func (s *pebbleStore) SaveEncryptionSnapshotCheckpoint(cp encryption.SnapshotChe
 }
 
 func (s *pebbleStore) LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return encryption.SnapshotCheckpoint{}, false, err
+	}
 	defer s.dbMu.RUnlock()
 	var cp encryption.SnapshotCheckpoint
 	raw, closer, err := s.db.Get(encryptionCheckpointKey)

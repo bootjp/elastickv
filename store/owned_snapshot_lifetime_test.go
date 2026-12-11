@@ -10,7 +10,7 @@ import (
 func TestOwnedSnapshotPreventsSourceReplacement(t *testing.T) {
 	for _, operation := range []string{"restore", "close"} {
 		t.Run(operation, func(t *testing.T) {
-			ps, _, _ := newRaftDataWALSyncStore(t)
+			ps := openSSTSnapshotTestStore(t, t.TempDir())
 			snapshot, err := ps.CaptureOwnerSnapshot()
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, snapshot.Close()) })

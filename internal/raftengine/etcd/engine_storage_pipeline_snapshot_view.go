@@ -12,7 +12,7 @@ import (
 // cloning MemoryStorage: a published, preflighted token proof is required.
 // InitialState/Entries/Term remain the real MemoryStorage's native methods.
 type pipelineSnapshotStorageView struct {
-	*etcdraft.MemoryStorage
+	etcdraft.Storage
 	root         *storageWorkBudget
 	failure      func(error) error
 	ready        bool
@@ -33,7 +33,7 @@ func (v *pipelineSnapshotStorageView) Snapshot() (*raftpb.Snapshot, error) {
 		_ = v.failure(errors.Wrap(errStoragePipelineResource, "snapshot clone reservation"))
 		return nil, etcdraft.ErrSnapshotTemporarilyUnavailable
 	}
-	snapshot, err := v.MemoryStorage.Snapshot()
+	snapshot, err := v.Storage.Snapshot()
 	if err != nil {
 		permit.Release()
 		return nil, errors.WithStack(err)
@@ -81,7 +81,7 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if p == nil || e.rawNode == nil || selected == nil {
 		return errors.WithStack(errInvalidStorageWork)
 	}
-	view := &pipelineSnapshotStorageView{MemoryStorage: e.storage, root: p.bulkOwnership, failure: p.firstFailure}
+	view := &pipelineSnapshotStorageView{Storage: e.storage, root: p.bulkOwnership, failure: p.firstFailure}
 	p.snapshotView = view
 	view.index = selected.GetMetadata().GetIndex()
 	if err := e.seedPipelineSnapshotConfiguration(selected); err != nil {
@@ -135,6 +135,6 @@ func (e *Engine) storedSnapshotIndex() (uint64, error) {
 	if p := e.storagePipeline; p != nil && p.snapshotView != nil {
 		return p.snapshotView.index, nil
 	}
-	snapshot, err := e.storage.Snapshot()
-	return snapshot.GetMetadata().GetIndex(), errors.WithStack(err)
+	ref, err := installedSnapshotReference(e.storage)
+	return ref.metadata.GetIndex(), err
 }

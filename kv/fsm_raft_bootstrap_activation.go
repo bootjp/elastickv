@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"slices"
 
@@ -24,6 +25,8 @@ const bootstrapPreparationMagic = "BAP1"
 type PreparedBootstrapActivation struct {
 	Probe          raftbootstrap.BaselineProbe
 	ManifestDigest raftbootstrap.Digest
+	// Manifest authenticates every source probe, including after a snapshot moves to another voter.
+	Manifest *raftbootstrap.BaselineManifest
 }
 
 // BootstrapActivationNativeProof must come from the current native owner, not
@@ -198,6 +201,16 @@ func encodePreparedBootstrapActivation(identity raftbootstrap.Identity, prepared
 	if prepared.Probe.Identity != identity || prepared.ManifestDigest == (raftbootstrap.Digest{}) {
 		return nil, errors.WithStack(ErrBootstrapActivationPreparation)
 	}
+	if prepared.Manifest != nil {
+		raw, err := raftbootstrap.MarshalBaselineManifest(*prepared.Manifest)
+		if err != nil || sha256.Sum256(raw) != prepared.ManifestDigest || len(raw) > raftbootstrap.MaxFileSize-12 {
+			return nil, errors.Join(ErrBootstrapActivationPreparation, err)
+		}
+		if err := matchBootstrapLocalEvidence(prepared.Probe, *prepared.Manifest); err != nil {
+			return nil, err
+		}
+		return append(binary.BigEndian.AppendUint64([]byte("BAP2"), prepared.Probe.Evidence.MemberID), raw...), nil
+	}
 	probe, err := raftbootstrap.MarshalBaselineProbe(prepared.Probe)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -209,7 +222,7 @@ func encodePreparedBootstrapActivation(identity raftbootstrap.Identity, prepared
 	return append(raw, probe...), nil
 }
 
-func ReadPreparedBootstrapActivation(ctx context.Context, metadata store.RaftControlMetadataStore, identity raftbootstrap.Identity) (PreparedBootstrapActivation, error) {
+func ReadPreparedBootstrapActivation(ctx context.Context, metadata BootstrapMetadataReader, identity raftbootstrap.Identity) (PreparedBootstrapActivation, error) {
 	var prepared PreparedBootstrapActivation
 	if metadata == nil {
 		return prepared, errors.WithStack(ErrBootstrapActivationPreparation)
@@ -222,6 +235,14 @@ func ReadPreparedBootstrapActivation(ctx context.Context, metadata store.RaftCon
 	if err != nil {
 		return prepared, errors.Join(ErrBootstrapActivationPreparation, err)
 	}
+	if bytes.HasPrefix(raw, []byte("BAP2")) {
+		return decodeManifestPreparation(raw, identity)
+	}
+	return decodeProbePreparation(raw, identity)
+}
+func decodeProbePreparation(raw []byte, identity raftbootstrap.Identity) (PreparedBootstrapActivation, error) {
+	var prepared PreparedBootstrapActivation
+	var err error
 	const header = len(bootstrapPreparationMagic) + len(raftbootstrap.Digest{})
 	if len(raw) <= header || len(raw) > raftbootstrap.MaxFileSize || !bytes.Equal(raw[:len(bootstrapPreparationMagic)], []byte(bootstrapPreparationMagic)) {
 		return prepared, errors.WithStack(ErrBootstrapActivationPreparation)
@@ -236,6 +257,27 @@ func ReadPreparedBootstrapActivation(ctx context.Context, metadata store.RaftCon
 		return prepared, errors.Join(ErrBootstrapActivationPreparation, err)
 	}
 	return prepared, nil
+}
+
+func decodeManifestPreparation(raw []byte, identity raftbootstrap.Identity) (PreparedBootstrapActivation, error) {
+	const header = 12
+	if len(raw) <= header || len(raw) > raftbootstrap.MaxFileSize {
+		return PreparedBootstrapActivation{}, errors.WithStack(ErrBootstrapActivationPreparation)
+	}
+	manifest, err := raftbootstrap.ParseBaselineManifest(raw[header:])
+	if err != nil || manifest.Identity != identity {
+		return PreparedBootstrapActivation{}, errors.Join(ErrBootstrapActivationPreparation, err)
+	}
+	member := binary.BigEndian.Uint64(raw[4:header])
+	for _, evidence := range manifest.Members {
+		if evidence.MemberID == member {
+			return PreparedBootstrapActivation{
+				Probe:          raftbootstrap.BaselineProbe{BaselineContext: manifest.BaselineContext, Evidence: evidence},
+				ManifestDigest: sha256.Sum256(raw[header:]), Manifest: &manifest,
+			}, nil
+		}
+	}
+	return PreparedBootstrapActivation{}, errors.WithStack(ErrBootstrapActivationPreparation)
 }
 
 func (f *kvFSM) readBootstrapReceiptVariant(ctx context.Context, identity raftbootstrap.EntryIdentity, payload []byte) (any, bool, error) {
@@ -384,6 +426,9 @@ func stageNewBootstrapActivation(ctx context.Context, metadata store.RaftControl
 	if err != nil {
 		return receipt, err
 	}
+	if err := stageActivationEvidence(ctx, metadata, identity, command, verdict); err != nil {
+		return receipt, err
+	}
 	receipt.Verdict = verdict
 	receipt.PolicyDigest, err = raftbootstrap.PolicyDigest(policy)
 	if err != nil {
@@ -454,17 +499,12 @@ func NewBootstrapActivationPolicy(identity raftbootstrap.Identity, manifest raft
 	if _, err := raftbootstrap.BaselineManifestDigest(manifest); err != nil {
 		return raftbootstrap.PolicyRecord{}, errors.WithStack(err)
 	}
-	digest, err := raftbootstrap.ConfigurationDigest(manifest.Configuration)
-	if err != nil {
-		return raftbootstrap.PolicyRecord{}, errors.WithStack(err)
-	}
-	policy := raftbootstrap.PolicyRecord{Version: raftbootstrap.PolicyVersion, Identity: identity,
-		BaselineDigest: digest, Minimum: manifest.Minimum, ActivationIndex: index, Generation: 1,
-		LastConfigurationIndex: manifest.Configuration.Index, Configuration: manifest.Configuration}
-	if _, err := raftbootstrap.MarshalPolicyRecord(policy); err != nil {
-		return raftbootstrap.PolicyRecord{}, errors.WithStack(err)
-	}
-	return policy, nil
+	return initialActivationPolicy(manifest.BaselineContext, index)
+}
+
+func initialActivationPolicy(baseline raftbootstrap.BaselineContext, index uint64) (raftbootstrap.PolicyRecord, error) {
+	p, err := raftbootstrap.InitialActivationPolicy(baseline, index)
+	return p, errors.WithStack(err)
 }
 
 func matchBootstrapLocalEvidence(probe raftbootstrap.BaselineProbe, manifest raftbootstrap.BaselineManifest) error {

@@ -80,9 +80,12 @@ var snapshotSyncDir = syncDir
 
 var snapshotSpoolAvailableBytes = snapshotSpoolAvailableBytesFS
 
-const snapshotSpoolPattern = "elastickv-etcd-snapshot-*"
+const snapshotSpoolPrefix = "elastickv-etcd-snapshot-"
+const snapshotSpoolPattern = snapshotSpoolPrefix + "*"
 
 type snapshotSpool struct {
+	pin          *plaintextSnapshotPin
+	lease        *receivedSnapshotLease
 	file         *os.File
 	path         string
 	size         int64
@@ -214,6 +217,9 @@ func (s *snapshotSpool) FinalizeAsFSMFile(fsmSnapDir string, index uint64, crc32
 	if s == nil || s.file == nil {
 		return errors.New("snapshot spool: finalize on closed/nil spool")
 	}
+	if s.lease != nil && s.lease.index != index {
+		return errors.WithStack(errSnapshotMetadataNil)
+	}
 
 	// State is cleared at each successful step so a deferred caller-side
 	// spool.Close() never tries to operate on a resource we already
@@ -246,12 +252,15 @@ func (s *snapshotSpool) FinalizeAsFSMFile(fsmSnapDir string, index uint64, crc32
 	if closeErr != nil {
 		return errors.WithStack(closeErr)
 	}
+	return s.publishFSMFile(fsmSnapDir, index)
+}
 
+func (s *snapshotSpool) publishFSMFile(fsmSnapDir string, index uint64) error {
 	finalPath := fsmSnapPath(fsmSnapDir, index)
 	if mkErr := os.MkdirAll(fsmSnapDir, defaultDirPerm); mkErr != nil {
 		return errors.WithStack(mkErr)
 	}
-	if err := publishSnapshotSpoolFile(s.path, finalPath, os.Remove); err != nil {
+	if err := s.publishLink(finalPath, index, os.Remove); err != nil {
 		return err
 	}
 	s.path = "" // file no longer at this path; subsequent Close() must not try to remove it.
@@ -262,14 +271,25 @@ func (s *snapshotSpool) FinalizeAsFSMFile(fsmSnapDir string, index uint64, crc32
 	return nil
 }
 
-func publishSnapshotSpoolFile(spoolPath, finalPath string, removeSpool func(string) error) error {
-	// A local snapshot may publish this index after the receive was admitted.
-	// Linking fails if its canonical file already exists, unlike rename.
-	if err := os.Link(spoolPath, finalPath); err != nil {
+func (s *snapshotSpool) publishLink(finalPath string, index uint64, removeSpool func(string) error) error {
+	pin := s.pin
+	if s.lease == nil && (pin == nil || pin.file == nil) {
+		file, err := os.Open(s.path)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		defer file.Close()
+		pin = &plaintextSnapshotPin{file: file}
+	}
+	if err := os.Link(s.path, finalPath); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := removeSpool(spoolPath); err != nil {
-		return errors.WithStack(errors.CombineErrors(err, os.Remove(finalPath)))
+	if s.lease != nil {
+		s.lease.published = true
+		return errors.WithStack(removeSpool(s.path))
+	}
+	if err := removeSpool(s.path); err != nil {
+		return errors.WithStack(errors.CombineErrors(err, pin.removeIfUnreferenced(finalPath, index)))
 	}
 	return nil
 }
@@ -277,19 +297,7 @@ func publishSnapshotSpoolFile(spoolPath, finalPath string, removeSpool func(stri
 // cleanupStaleSnapshotSpools removes orphaned snapshot spool files left behind
 // by a previous engine instance that crashed before Close could run.
 func cleanupStaleSnapshotSpools(dir string) error {
-	matches, err := filepath.Glob(filepath.Join(dir, snapshotSpoolPattern))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	var combined error
-	for _, match := range matches {
-		removeErr := os.Remove(match)
-		if removeErr == nil || os.IsNotExist(removeErr) {
-			continue
-		}
-		combined = errors.CombineErrors(combined, errors.WithStack(removeErr))
-	}
-	return errors.WithStack(combined)
+	return cleanupOwnedTempFiles(dir, snapshotSpoolPrefix)
 }
 
 func (s *snapshotSpool) Close() error {

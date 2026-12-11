@@ -28,7 +28,7 @@ func TestEnginePipelineSnapshotFilesKeepPinnedOlderPair(t *testing.T) {
 		}
 	}
 	files.pin(100)
-	require.NoError(t, files.purge(env))
+	require.NoError(t, files.purge(env, 500))
 	require.NoError(t, files.prepare(env, 600))
 	reader, err := files.openReceived(env, 100, pinnedCRC)
 	require.NoError(t, err)

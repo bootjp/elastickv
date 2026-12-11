@@ -86,9 +86,11 @@ func ProbeBootstrapBaseline(ctx context.Context, st MVCCStore) (BootstrapBaselin
 	if !ok || s == nil {
 		return BootstrapBaselineProbe{}, errors.WithStack(ErrBootstrapBaselineUnsupported)
 	}
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return BootstrapBaselineProbe{}, err
+	}
 	defer s.dbMu.RUnlock()
-	if s.db == nil || s.cipher != nil {
+	if s.cipher != nil {
 		return BootstrapBaselineProbe{}, errors.WithStack(ErrBootstrapBaselineUnsupported)
 	}
 	snapshot := s.db.NewSnapshot()

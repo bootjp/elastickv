@@ -269,7 +269,7 @@ func TestEngineExplicitAsyncStoragePipelineCloseWhileUserSaveBlocked(t *testing.
 	fsm := &asyncStorageFSM{}
 	h := newExplicitAsyncStorageRuntime(t, fsm, gate)
 	beforeApplied := establishExplicitAsyncStorageLeader(t, h, fsm, gate, baseline)
-	require.False(t, h.engine.LastQuorumAck().IsZero(), "native follower must establish the lease anchor")
+	require.False(t, h.engine.ackTracker.load().IsZero(), "native follower receipt must be recorded")
 	var invalidations atomic.Int32
 	invalidated := make(chan struct{})
 	unregister := h.engine.RegisterLeaderLossCallback(func() {

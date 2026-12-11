@@ -59,6 +59,7 @@ func (d *asyncNativeAcceptanceDisk) Sync() error {
 	}
 	if d.pending != 0 {
 		d.synced.Store(d.pending)
+		d.pending = 0 // a later commit-only Sync has no new entry to gate
 	}
 	return nil
 }

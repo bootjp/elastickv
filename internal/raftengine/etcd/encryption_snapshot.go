@@ -13,7 +13,7 @@ import (
 // engine, never an unreferenced/newer file found by directory enumeration.
 // The caller may use its metadata only after the token and full payload agree.
 func (e *Engine) EncryptionSnapshot() (io.ReadCloser, uint64, error) {
-	if e == nil || e.storage == nil {
+	if e == nil {
 		return nil, 0, errors.New("encryption snapshot: engine storage unavailable")
 	}
 	source, err := e.openEncryptionSnapshotSource()
@@ -50,7 +50,11 @@ func (e *Engine) openEncryptionSnapshotSource() (encryptionSnapshotSource, error
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 	var source encryptionSnapshotSource
-	snapshot, err := e.storage.Snapshot()
+	storage := e.publishedStorage()
+	if storage == nil {
+		return source, errors.New("encryption snapshot: engine storage unavailable")
+	}
+	snapshot, err := storage.Snapshot()
 	if err != nil {
 		return source, errors.Wrap(err, "encryption snapshot: read installed snapshot")
 	}

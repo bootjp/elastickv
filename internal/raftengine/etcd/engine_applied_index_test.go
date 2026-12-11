@@ -12,6 +12,7 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/coreos/go-semver/semver"
 	"github.com/stretchr/testify/require"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
@@ -111,25 +112,41 @@ func appliedIndexTestSnapshot(index uint64, data []byte) raftpb.Snapshot {
 	}
 }
 
+type receivedOrderStorage struct {
+	etcdstorage.Storage
+	observe *recordingPersistStorage
+}
+
+func (s receivedOrderStorage) SaveSnap(snapshot *raftpb.Snapshot) error {
+	if err := s.Storage.SaveSnap(snapshot); err != nil {
+		return err
+	}
+	return s.observe.SaveSnap(snapshot)
+}
+
+func receivedOrderEngine(t *testing.T, fsm *recordingAppliedIndexFSM, observe *recordingPersistStorage) *Engine {
+	t.Helper()
+	smallReceivedWAL(t)
+	peer := Peer{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}
+	dir := t.TempDir()
+	prepared, err := prepareOpenState(OpenConfig{DataDir: dir, NodeID: peer.NodeID, LocalID: peer.ID, LocalAddress: peer.Address, Peers: []Peer{peer}, StateMachine: &testStateMachine{}, Bootstrap: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, prepared.disk.Persist.Close()) })
+	return &Engine{nodeID: peer.NodeID, localID: peer.ID, localAddress: peer.Address, storage: prepared.disk.Storage,
+		fsm: fsm, persist: receivedOrderStorage{prepared.disk.Persist, observe}, dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName), peers: map[uint64]Peer{1: peer}}
+}
+
+func isolatedReceivedReady(snapshot *raftpb.Snapshot) etcdraft.Ready {
+	return etcdraft.Ready{Snapshot: snapshot, HardState: &raftpb.HardState{Term: snapshot.Metadata.Term, Commit: snapshot.Metadata.Index}}
+}
+
 func TestPersistReadyWithSnapshotHoldsSnapshotMuThroughSaveSnap(t *testing.T) {
-	t.Parallel()
 	saveStarted := make(chan struct{})
 	releaseSave := make(chan struct{})
-	e := &Engine{
-		storage:    etcdraft.NewMemoryStorage(),
-		fsm:        &recordingAppliedIndexFSM{},
-		persist:    &recordingPersistStorage{saveStarted: saveStarted, saveRelease: releaseSave},
-		dataDir:    t.TempDir(),
-		fsmSnapDir: t.TempDir(),
-		peers: map[uint64]Peer{
-			1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-		},
-	}
+	e := receivedOrderEngine(t, &recordingAppliedIndexFSM{}, &recordingPersistStorage{saveStarted: saveStarted, saveRelease: releaseSave})
 	e.protectReceivedFSMSnapshot(7)
 	readySnapshot := appliedIndexTestSnapshot(7, []byte("payload"))
-	rd := etcdraft.Ready{
-		Snapshot: &readySnapshot,
-	}
+	rd := isolatedReceivedReady(&readySnapshot)
 
 	persistDone := make(chan error, 1)
 	go func() {
@@ -398,26 +415,14 @@ func TestReleaseIgnoredReceivedFSMSnapshotStepsKeepsSnapshotReadyProtected(t *te
 }
 
 func TestPersistReadyWithSnapshot_BumpsAppliedIndexAfterWALSnapshot(t *testing.T) {
-	t.Parallel()
 	rec := &applyIndexOrderRecorder{}
 	fsm := &recordingAppliedIndexFSM{rec: rec}
-	persist := &recordingPersistStorage{rec: rec}
-	fsmSnapDir := t.TempDir()
+	e := receivedOrderEngine(t, fsm, &recordingPersistStorage{rec: rec})
 	const index uint64 = 77
-	crc, _ := writeFSMFileForTest(t, fsmSnapDir, index, []byte("snapshot-payload"))
-	e := &Engine{
-		storage:    etcdraft.NewMemoryStorage(),
-		fsm:        fsm,
-		persist:    persist,
-		dataDir:    t.TempDir(),
-		fsmSnapDir: fsmSnapDir,
-		peers: map[uint64]Peer{
-			1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-		},
-	}
+	crc, _ := writeFSMFileForTest(t, e.fsmSnapDir, index, []byte("snapshot-payload"))
 
 	snap := appliedIndexTestSnapshot(index, encodeSnapshotToken(index, crc))
-	require.NoError(t, e.persistReadyWithSnapshotLocked(etcdraft.Ready{Snapshot: &snap}))
+	require.NoError(t, e.persistReadyWithSnapshotLocked(isolatedReceivedReady(&snap)))
 
 	require.Equal(t, []orderEvent{
 		{kind: "save", index: index},
@@ -428,26 +433,15 @@ func TestPersistReadyWithSnapshot_BumpsAppliedIndexAfterWALSnapshot(t *testing.T
 }
 
 func TestPersistReadyWithSnapshot_BumpErrorAfterWALSnapshotSurfaces(t *testing.T) {
-	t.Parallel()
 	rec := &applyIndexOrderRecorder{}
 	fsm := &recordingAppliedIndexFSM{rec: rec, failNext: true, failErr: io.ErrShortBuffer}
-	persist := &recordingPersistStorage{rec: rec}
-	fsmSnapDir := t.TempDir()
+	e := receivedOrderEngine(t, fsm, &recordingPersistStorage{rec: rec})
 	const index uint64 = 78
-	crc, _ := writeFSMFileForTest(t, fsmSnapDir, index, []byte("snapshot-payload"))
-	e := &Engine{
-		storage:    etcdraft.NewMemoryStorage(),
-		fsm:        fsm,
-		persist:    persist,
-		dataDir:    t.TempDir(),
-		fsmSnapDir: fsmSnapDir,
-		peers: map[uint64]Peer{
-			1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"},
-		},
-	}
+	crc, _ := writeFSMFileForTest(t, e.fsmSnapDir, index, []byte("snapshot-payload"))
 
 	snap := appliedIndexTestSnapshot(index, encodeSnapshotToken(index, crc))
-	err := e.persistReadyWithSnapshotLocked(etcdraft.Ready{Snapshot: &snap})
+	err := e.persistReadyWithSnapshotLocked(isolatedReceivedReady(&snap))
+	require.ErrorIs(t, err, io.ErrShortBuffer)
 	require.Error(t, err, "received snapshot bump failure MUST be surfaced")
 	require.Equal(t, []orderEvent{{kind: "save", index: index}}, rec.snapshot(),
 		"received snapshot path must not bump before the WAL snapshot is durable")

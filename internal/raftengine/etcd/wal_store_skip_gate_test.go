@@ -134,7 +134,7 @@ func TestSkipGate_SkipsWhenFSMFreshEnough(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, appliedIdx, dir, obs, nil)
 	require.NoError(t, gateErr)
 
 	require.Empty(t, fsm.bodyBytes, "skip path MUST NOT call fsm.Restore")
@@ -197,7 +197,7 @@ func TestSkipGate_ReturnsEffectiveAppliedOnSkip(t *testing.T) {
 		Data:     encodeSnapshotToken(snapIndex, crc),
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
-	effective, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, nil, nil)
+	effective, err := restoreSnapshotState(fsm, snap, appliedIdx, dir, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, appliedIdx, effective,
 		"skip path MUST return the FSM's durable applied index so Engine.Open seeds e.applied above snapshot.Index")
@@ -223,8 +223,8 @@ func TestSkipGate_EmitsAfterSuccess(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
-	require.Error(t, err, "CRC mismatch must surface")
+	_, err := restoreSnapshotState(fsm, snap, fsm.applied, dir, obs, nil)
+	require.ErrorIs(t, err, ErrFSMSnapshotTokenCRC, "CRC mismatch must surface")
 	require.Empty(t, obs.skipped, "skip metric MUST NOT fire when applyHeaderStateOnSkip errors")
 	require.Empty(t, obs.executed, "execute metric MUST NOT fire either")
 	require.Empty(t, obs.fallbacks)
@@ -337,10 +337,8 @@ func TestSkipGate_FallbackMissingMeta(t *testing.T) {
 	require.Equal(t, []string{"missing_meta"}, obs.fallbacks)
 }
 
-// TestSkipGate_FallbackReadErr covers the LastAppliedIndex-error
-// path. Engine MUST NOT propagate the error (we collapse to false
-// → fallback) — over-restoring is strictly safer.
-func TestSkipGate_FallbackReadErr(t *testing.T) {
+// An unreadable durable marker may conceal state beyond the recovered commit.
+func TestSkipGate_RejectsReadErr(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	payload := []byte("payload")
@@ -352,9 +350,10 @@ func TestSkipGate_FallbackReadErr(t *testing.T) {
 	}
 	obs := &recordingObs{}
 	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
-	require.NoError(t, gateErr)
-	require.Equal(t, payload, fsm.bodyBytes, "read_err MUST fall back to full restore")
-	require.Equal(t, []string{"read_err"}, obs.fallbacks)
+	require.ErrorIs(t, gateErr, io.ErrUnexpectedEOF)
+	require.Empty(t, fsm.bodyBytes)
+	require.False(t, fsm.restoredHeader)
+	require.Empty(t, obs.fallbacks)
 }
 
 // TestSkipGate_FallbackNotReader covers the legacy FSM path: the

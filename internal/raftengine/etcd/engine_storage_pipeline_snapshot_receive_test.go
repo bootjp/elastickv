@@ -1,10 +1,15 @@
 package etcd
 
 import (
+	"io"
+	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/storage/wal"
 	raftpb "go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -46,15 +51,20 @@ func TestEnginePipelineReceivedSnapshotWaitsForActualEarlierApply(t *testing.T) 
 	old := c.propose(t, []byte("earlier-held-data"))
 	c.pumpUntil(t, func() bool { return c.gates[2].used.Load() }, "older native Apply")
 	c.dropThird = true
-	// Do not deliver pre-partition append frames after reconnect: a durable
-	// ordinary append may legitimately ACK before Apply, and could cover the
-	// target snapshot so RawNode would no longer need to restore it at all.
-	// Empty append probes still pass so the leader learns it needs a snapshot.
+	// Keep the next data append partitioned until the snapshot has arrived.
 	c.dropAppendThird = true
 	newIndex := c.propose(t, []byte("snapshot-newer-data"))
 	c.pumpUntil(t, func() bool { first, _ := c.nodes[0].engine.storage.FirstIndex(); return first > newIndex }, "newer checkpoint")
 	c.dropThird = false
-	c.pumpUntil(t, func() bool { return c.nodes[0].engine.SnapshotStreamSendCount() > 0 }, "snapshot arrived behind executing Apply")
+	// The blocked follower cannot return the probes that normally trigger
+	// catch-up. Deliver the actual compacted leader checkpoint on its transport.
+	leader := c.nodes[0].engine
+	snap, err := leader.storage.Snapshot()
+	require.NoError(t, err)
+	require.NoError(t, leader.transport.Dispatch(t.Context(), raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(3),
+		Term: proto.Uint64(leader.Status().Term), Snapshot: snap,
+	}))
 	c.requireReceiverHeartbeats(t, func() {
 		require.Less(t, c.nodes[2].engine.AppliedIndex(), old)
 		require.Zero(t, c.fsms[2].restores.Load(), "restore overtook an executing earlier Apply")
@@ -64,4 +74,64 @@ func TestEnginePipelineReceivedSnapshotWaitsForActualEarlierApply(t *testing.T) 
 	c.pumpUntil(t, func() bool { return c.nodes[2].engine.AppliedIndex() >= newIndex }, "ordered restore after actual Apply")
 	require.Positive(t, c.fsms[2].restores.Load())
 	require.Equal(t, [][]byte{[]byte("earlier-held-data"), []byte("snapshot-newer-data")}, c.fsms[2].Applied())
+}
+
+func TestStableSnapshotRosterCannotAttestJointBaseline(t *testing.T) {
+	state := raftbootstrap.ConfState{Voters: []uint64{1, 2}, VotersOutgoing: []uint64{1, 2, 3}, LearnersNext: []uint64{3}}
+	peers := []Peer{{NodeID: 1, Suffrage: SuffrageVoter}, {NodeID: 2, Suffrage: SuffrageVoter}, {NodeID: 3, Suffrage: SuffrageVoter}}
+	require.ErrorIs(t, ValidateSnapshotSuffrage(peers, state), raftbootstrap.ErrInconsistent)
+}
+
+func TestEnginePipelineRejectsSnapshotPeerRoleBeforeSave(t *testing.T) {
+	for _, joint := range []bool{false, true} {
+		name := "stable"
+		if joint {
+			name = "joint"
+		}
+		t.Run(name, func(t *testing.T) { checkPipelineRejectedSnapshotRole(t, joint) })
+	}
+}
+
+func checkPipelineRejectedSnapshotRole(t *testing.T, joint bool) {
+	t.Helper()
+	smallReceivedWAL(t)
+	baseline := raftbootstrap.ConfState{Voters: []uint64{1, 2, 3}}
+	c := newNativeSnapshotClusterWithHook(t, "", "", nil, func(engine *Engine, i int) {
+		if i == 2 {
+			engine.validateReceivedSnapshot = func(peers []Peer, _ SnapshotCut, _ io.Reader) error {
+				return ValidateSnapshotSuffrage(peers, baseline)
+			}
+		}
+	})
+	c.dropThird = true
+	receiver := c.nodes[2]
+	c.failures[3] = raftbootstrap.ErrInconsistent
+	before, err := wal.ValidSnapshotEntries(zap.NewNop(), filepath.Join(receiver.dir, walDirName))
+	require.NoError(t, err)
+	index := c.propose(t, []byte("committed on quorum"))
+	leader := c.nodes[0].engine
+	c.pumpUntil(t, func() bool { first, _ := leader.storage.FirstIndex(); return first > index }, "source checkpoint")
+	s, err := leader.storage.Snapshot()
+	require.NoError(t, err)
+	candidate := proto.CloneOf(s)
+	candidate.Metadata.ConfState.Voters = []uint64{1, 3}
+	candidate.Metadata.ConfState.Learners = []uint64{2}
+	if joint {
+		candidate.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1, 2}, VotersOutgoing: []uint64{1, 2, 3}, LearnersNext: []uint64{3}}
+	}
+	_ = leader.transport.Dispatch(t.Context(), raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(3), Term: proto.Uint64(leader.Status().Term), Snapshot: candidate})
+	c.pumpUntil(t, func() bool { return receiver.engine.Err() != nil || receiver.engine.AppliedIndex() >= index }, "role preflight")
+	require.ErrorIs(t, receiver.engine.Close(), raftbootstrap.ErrInconsistent)
+	require.Zero(t, c.fsms[2].restores.Load())
+	require.Less(t, c.ackThird.Load(), index)
+	for range 2 {
+		cuts, err := wal.ValidSnapshotEntries(zap.NewNop(), filepath.Join(receiver.dir, walDirName))
+		require.NoError(t, err)
+		require.True(t, proto.Equal(before[len(before)-1], cuts[len(cuts)-1]))
+		fsm := &testStateMachine{}
+		node, err := Open(t.Context(), OpenConfig{NodeID: 3, LocalID: receiver.peer.ID, LocalAddress: receiver.peer.Address, DataDir: receiver.dir, StateMachine: fsm})
+		require.NoError(t, err)
+		require.Less(t, node.AppliedIndex(), index)
+		require.NoError(t, node.Close())
+	}
 }

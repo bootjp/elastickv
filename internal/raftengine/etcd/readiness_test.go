@@ -28,7 +28,7 @@ func (f *readinessRestoreFSM) Restore(io.Reader) error {
 func TestReadinessFenceCoversRealSnapshotRestoreFailure(t *testing.T) {
 	t.Parallel()
 	fsm := &readinessRestoreFSM{entered: make(chan struct{}), release: make(chan struct{})}
-	engine := &Engine{storage: etcdraft.NewMemoryStorage(), fsm: fsm, dataDir: t.TempDir(), startedCh: make(chan struct{}), doneCh: make(chan struct{}), peers: map[uint64]Peer{1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}}}
+	engine := &Engine{nodeID: 1, localID: "n1", localAddress: "127.0.0.1:7001", storage: etcdraft.NewMemoryStorage(), fsm: fsm, dataDir: t.TempDir(), startedCh: make(chan struct{}), doneCh: make(chan struct{}), peers: map[uint64]Peer{1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}}}
 	release := sync.OnceFunc(func() { close(fsm.release) })
 	t.Cleanup(release)
 	close(engine.startedCh)

@@ -27,11 +27,25 @@ type migrationPromotionPlan struct {
 	epoch    uint64
 }
 
+// CheckMigrationPromotion gates job-scoped promotion at every entry point.
+// Every v3 split includes the legacy alias bracket. The ACK map records
+// sequence and cursor, but cannot prove a sealed, complete bracket (even an
+// empty one). Neither scanning staging nor a cached Done can supply that proof.
+func CheckMigrationPromotion(job uint64) error {
+	if job != 0 {
+		return errors.WithStack(ErrLegacyAliasMigration)
+	}
+	return nil
+}
+
 func validatePromoteVersionsOptions(opts PromoteVersionsOptions) error {
 	if opts.TargetKey == nil {
 		return errors.New("migration promote target key mapper is required")
 	}
-	return nil
+	if intersectsStagingNamespace(opts.StartKey, opts.EndKey) {
+		return errors.WithStack(ErrLegacyAliasMigration)
+	}
+	return CheckMigrationPromotion(opts.JobID)
 }
 
 func promotedVersionsFromStaged(opts PromoteVersionsOptions, versions []MVCCVersion) ([]promotedVersion, PromoteVersionsResult, error) {
@@ -41,6 +55,9 @@ func promotedVersionsFromStaged(opts PromoteVersionsOptions, versions []MVCCVers
 		targetKey, ok := opts.TargetKey(staged.Key)
 		if !ok {
 			return nil, PromoteVersionsResult{}, errors.WithStack(errors.Newf("migration promote target key rejected staged key %q", string(staged.Key)))
+		}
+		if ExtractLegacyListUserKeyFromDelta(targetKey) != nil {
+			return nil, PromoteVersionsResult{}, errors.WithStack(ErrLegacyAliasMigration)
 		}
 		target := MVCCVersion{
 			Key:       bytes.Clone(targetKey),
@@ -218,6 +235,13 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 	defer s.applyMu.Unlock()
 	unlock := s.lockPromotionRetirement()
 	defer unlock()
+	if s.db == nil {
+		return PromoteVersionsResult{}, s.unavailableDBError()
+	}
+	return s.promoteVersionsLocked(ctx, opts)
+}
+
+func (s *pebbleStore) promoteVersionsLocked(ctx context.Context, opts PromoteVersionsOptions) (PromoteVersionsResult, error) {
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return PromoteVersionsResult{}, err
 	}
@@ -388,7 +412,9 @@ func (s *pebbleStore) pebblePromotionStateAndCursor(opts PromoteVersionsOptions)
 }
 
 func (s *pebbleStore) MigrationPromotionState(_ context.Context, jobID uint64) (PromotionState, bool, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return PromotionState{}, false, err
+	}
 	defer s.dbMu.RUnlock()
 	return s.readPebblePromotionState(jobID)
 }

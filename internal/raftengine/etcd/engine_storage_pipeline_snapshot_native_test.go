@@ -275,6 +275,7 @@ func testPipelineReceivedSnapshotFailure(t *testing.T, stage string) {
 		}
 	}, "native snapshot failure join")
 	e := c.nodes[2].engine
+	require.True(t, e.ReadinessState().Restoring)
 	require.ErrorIs(t, e.Err(), failure)
 	require.Less(t, c.ackThird.Load(), index)
 	require.Less(t, e.AppliedIndex(), index)
@@ -401,6 +402,28 @@ func (c *nativeSnapshotCluster) requireHeartbeats(t *testing.T, held func()) {
 
 func (c *nativeSnapshotCluster) requireReceiverHeartbeats(t *testing.T, held func()) {
 	t.Helper()
+	// A follower with a blocked committed prefix can process a fresh
+	// heartbeat, but its reply must wait for apply. Exercise the live quorum
+	// and watch the wire for that specific probe during the hold.
+	gate := c.gates[2]
+	if gate.used.Load() {
+		select {
+		case <-gate.release:
+		default:
+			probe := []byte("blocked receiver heartbeat")
+			require.NoError(t, c.nodes[2].engine.handleTransportMessage(t.Context(), raftpb.Message{
+				Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(3),
+				Term: proto.Uint64(c.nodes[0].engine.Status().Term), Context: probe,
+			}))
+			c.requireMatchingHeartbeats(t, held, func(envelope nativeSnapshotEnvelope) bool {
+				if envelope.from == 3 && envelope.message.GetType() == raftpb.MsgHeartbeatResp {
+					require.NotEqual(t, probe, envelope.message.Context)
+				}
+				return envelope.from == 1 && envelope.message.GetTo() == 3 && envelope.message.GetType() == raftpb.MsgHeartbeat
+			})
+			return
+		}
+	}
 	c.requireMatchingHeartbeats(t, held, func(envelope nativeSnapshotEnvelope) bool {
 		return envelope.from == 3 && envelope.message.GetType() == raftpb.MsgHeartbeatResp && len(envelope.message.GetContext()) == 0
 	})
@@ -493,6 +516,8 @@ func testPipelineStreamedSnapshotCatchup(t *testing.T, stage string) {
 	c.gates[2].minimum.Store(index)
 	c.dropThird = false
 	c.pumpUntil(t, func() bool { return c.gates[2].used.Load() }, "actual streamed snapshot restore")
+	require.True(t, c.nodes[2].engine.ReadinessState().Started)
+	require.True(t, c.nodes[2].engine.ReadinessState().Restoring)
 	c.requireReceiverHeartbeats(t, func() {
 		require.Less(t, c.ackThird.Load(), index, "opaque append response escaped before snapshot durability/publication")
 		require.Less(t, c.nodes[2].engine.AppliedIndex(), index)
@@ -503,6 +528,7 @@ func testPipelineStreamedSnapshotCatchup(t *testing.T, stage string) {
 	c.gates[2].unblock()
 	c.pumpUntil(t, func() bool { return c.nodes[2].engine.AppliedIndex() >= index }, "published native snapshot")
 	require.Equal(t, c.fsms[0].Applied(), c.fsms[2].Applied())
+	require.False(t, c.nodes[2].engine.ReadinessState().Restoring)
 	require.Positive(t, c.fsms[2].restores.Load())
 	require.Positive(t, c.nodes[0].engine.SnapshotStreamSendCount())
 	snapshot, err := c.nodes[2].engine.storage.Snapshot()

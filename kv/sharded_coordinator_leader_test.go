@@ -44,7 +44,7 @@ func TestShardedCoordinatorVerifyLeader_LeaderReturnsNil(t *testing.T) {
 	engine := distribution.NewEngine()
 	engine.UpdateRoute([]byte("a"), nil, 1)
 
-	st := store.NewMVCCStore()
+	st := newNativeRaftTestStore(t)
 	r, stop := newSingleRaft(t, "shard-leader", NewKvFSMWithHLC(st, NewHLC()))
 	t.Cleanup(stop)
 
@@ -106,11 +106,11 @@ func TestShardedCoordinatorLeaseReadAllGroups_FencesEveryLeader(t *testing.T) {
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	require.NoError(t, s1.PutAt(context.Background(), []byte("a"), []byte("one"), 70, 0))
 	r1, stop1 := newSingleRaft(t, "lrag-g1", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
-	s2 := store.NewMVCCStore()
+	s2 := newNativeRaftTestStore(t)
 	require.NoError(t, s2.PutAt(context.Background(), []byte("z"), []byte("two"), 90, 0))
 	r2, stop2 := newSingleRaft(t, "lrag-g2", NewKvFSMWithHLC(s2, NewHLC()))
 	t.Cleanup(stop2)
@@ -182,7 +182,7 @@ func TestShardedCoordinatorLeaseReadAllGroups_FailsClosedOnUnreadableGroup(t *te
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "lrag-fail-g1", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
 
@@ -220,7 +220,7 @@ func TestTimedSnapshotChecksEachDataGroup(t *testing.T) {
 	routes.UpdateRoute([]byte("m"), nil, 2)
 	groups := map[uint64]*ShardGroup{}
 	for _, id := range []uint64{1, 2} {
-		st := store.NewMVCCStore()
+		st := newNativeRaftTestStore(t)
 		require.NoError(t, st.PutAt(t.Context(), []byte("initial"), nil, 100/id, 0))
 		raft, stop := newSingleRaft(t, fmt.Sprintf("timed-%d", id), NewKvFSMWithHLC(st, NewHLC()))
 		t.Cleanup(stop)
@@ -350,4 +350,38 @@ func TestTimedBarrierRequiresFreshRead(t *testing.T) {
 	value, err = f.stores[1].GetAt(t.Context(), []byte("a"), 101)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), value)
+}
+
+type handoffReadEngine struct {
+	*fakeLeaseEngine
+	successor string
+}
+
+func (e *handoffReadEngine) LinearizableRead(ctx context.Context) (uint64, error) {
+	e.state.Store(raftengine.StateFollower)
+	return e.fakeLeaseEngine.LinearizableRead(ctx)
+}
+
+func (e *handoffReadEngine) Leader() raftengine.LeaderInfo {
+	if e.State() == raftengine.StateFollower {
+		return raftengine.LeaderInfo{ID: "successor", Address: e.successor}
+	}
+	return e.fakeLeaseEngine.Leader()
+}
+
+func TestShardedFreshReadForwardsOnLocalLeadershipLoss(t *testing.T) {
+	service := &leaseReadForwardServer{}
+	addr := grpctest.Serve(t, func(server *grpc.Server) { pb.RegisterInternalServer(server, service) })
+	local := &handoffReadEngine{&fakeLeaseEngine{applied: 11, linearizableErr: raftengine.ErrNotLeader}, addr}
+	group := &ShardGroup{Engine: local, lp: local}
+	proxy := NewLeaderProxyForShardGroup(group)
+	t.Cleanup(func() { require.NoError(t, proxy.Close()) })
+	for _, now := range []int64{100, 101} {
+		service.clockMillis.Store(now)
+		result, err := groupLeaseReadResult(t.Context(), group, nil)
+		require.NoError(t, err)
+		require.Equal(t, leaseReadResult{forwarded: true, appliedIndex: 44, lastCommitTS: 91, leaderUnixMillis: now}, result)
+	}
+	require.EqualValues(t, 1, local.linearizableCalls.Load())
+	require.EqualValues(t, 2, service.calls.Load())
 }

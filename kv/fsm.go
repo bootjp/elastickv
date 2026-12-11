@@ -1739,13 +1739,57 @@ var routeMappedRawPrefixes = append([][]byte{
 var ErrNotImplemented = errors.New("not implemented")
 
 func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
-	return f.captureSnapshot(false)
+	return f.captureSnapshot(f.store.Snapshot, false)
 }
 
 var _ raftengine.OwnerSnapshotCapturer = (*kvFSM)(nil)
 
 func (f *kvFSM) CaptureOwnerSnapshot() (raftengine.Snapshot, error) {
-	return f.captureSnapshot(true)
+	capture := f.store.Snapshot
+	if owner, ok := f.store.(store.OwnerSnapshotCapturer); ok {
+		capture = owner.CaptureOwnerSnapshot
+	}
+	return f.captureSnapshot(capture, true)
+}
+
+func (f *kvFSM) CaptureOwnerSnapshotAt(index uint64) (raftengine.Snapshot, error) {
+	return f.captureSnapshot(func() (store.Snapshot, error) {
+		return captureStoreSnapshotAt(f.store, index)
+	}, true)
+}
+
+// Ordinary native callers can use their legacy capture when the local store
+// has no indexed owner. Direct indexed requests remain strict.
+func (f *kvFSM) AllowUnindexedSnapshotFallback() bool {
+	return !supportsIndexedStoreSnapshot(f.store)
+}
+
+func supportsIndexedStoreSnapshot(st store.MVCCStore) bool {
+	if routed, ok := st.(interface{ SupportsIndexedOwnerSnapshot() bool }); ok {
+		return routed.SupportsIndexedOwnerSnapshot()
+	}
+	_, ok := st.(store.IndexedOwnerSnapshotCapturer)
+	return ok
+}
+
+func (s *LeaderRoutedStore) SupportsIndexedOwnerSnapshot() bool {
+	return s != nil && supportsIndexedStoreSnapshot(s.local)
+}
+
+func (s *LeaderRoutedStore) CaptureOwnerSnapshotAt(index uint64) (store.Snapshot, error) {
+	if s == nil {
+		return nil, errors.WithStack(store.ErrNotSupported)
+	}
+	return captureStoreSnapshotAt(s.local, index)
+}
+
+func captureStoreSnapshotAt(st store.MVCCStore, index uint64) (store.Snapshot, error) {
+	owner, ok := st.(store.IndexedOwnerSnapshotCapturer)
+	if !ok {
+		return nil, errors.Wrapf(store.ErrNotSupported, "indexed snapshot capture on %T", st)
+	}
+	snap, err := owner.CaptureOwnerSnapshotAt(index)
+	return snap, errors.WithStack(err)
 }
 
 // Guard the entire envelope, including the header and stores reached by fallback.
@@ -1775,16 +1819,12 @@ func (s *ownedKVSnapshot) Close() error {
 	return s.closeErr
 }
 
-func (f *kvFSM) captureSnapshot(owned bool) (raftengine.Snapshot, error) {
+func (f *kvFSM) captureSnapshot(capture func() (store.Snapshot, error), owned bool) (raftengine.Snapshot, error) {
 	if err := f.rejectSnapshotWithActiveBackupPin(); err != nil {
 		return nil, err
 	}
 	if err := f.checkSnapshotCheckpointConsistency(); err != nil {
 		return nil, err
-	}
-	capture := f.store.Snapshot
-	if owner, ok := f.store.(store.OwnerSnapshotCapturer); owned && ok {
-		capture = owner.CaptureOwnerSnapshot
 	}
 	snapshot, err := capture()
 	if err != nil {

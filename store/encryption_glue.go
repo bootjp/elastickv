@@ -48,7 +48,9 @@ type pebbleWriterRegistry struct {
 // applier halts apply rather than silently treating the row as
 // missing.
 func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) {
-	p.s.dbMu.RLock()
+	if err := p.s.lockOpenDB(); err != nil {
+		return nil, false, err
+	}
 	defer p.s.dbMu.RUnlock()
 	val, closer, err := p.s.db.Get(key)
 	if err != nil {
@@ -71,7 +73,9 @@ func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) 
 // blocks until the WAL is flushed to disk so the row survives a
 // crash that lands after the FSM apply returns.
 func (p *pebbleWriterRegistry) SetRegistryRow(key, value []byte) error {
-	p.s.dbMu.RLock()
+	if err := p.s.lockOpenDB(); err != nil {
+		return err
+	}
 	defer p.s.dbMu.RUnlock()
 	if err := p.s.db.Set(key, value, pebble.Sync); err != nil {
 		return errors.Wrap(err, "pebble: set writer registry row")
@@ -241,6 +245,12 @@ func WithEncryption(cipher *encryption.Cipher, nf NonceFactory, activeKeyID Acti
 		s.nonceFactory = nf
 		s.activeStorageKeyID = activeKeyID
 	}
+}
+
+// WithRecoveryDecryption allows a private snapshot decoder to read encrypted
+// rows before the process obtains a write epoch.
+func WithRecoveryDecryption(cipher *encryption.Cipher) PebbleStoreOption {
+	return func(s *pebbleStore) { s.cipher = cipher }
 }
 
 // WithStorageEnvelopeGate wires the Stage 6D-5 §6.2 cutover gate

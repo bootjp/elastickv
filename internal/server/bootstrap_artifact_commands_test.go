@@ -214,7 +214,7 @@ func bootstrapArtifactNativeFixture(t *testing.T) (clusterbootstrap.BootstrapBas
 	config, err := clusterbootstrap.BuildBootstrapPeerConfig(raw)
 	require.NoError(t, err)
 	base := t.TempDir()
-	runtime, _, err := buildDedicatedTSOGroup("n1", noderuntime.GroupSpec{ID: noderuntime.DedicatedTSORaftGroupID, Address: config.Local.Address},
+	runtime, _, err := buildDedicatedTSOGroup(nil, "n1", noderuntime.GroupSpec{ID: noderuntime.DedicatedTSORaftGroupID, Address: config.Local.Address},
 		base, true, true, false, nil, nil, etcd.NewFactory(etcd.FactoryConfig{}), kv.NewHLC(), nil)
 	require.NoError(t, err)
 	t.Cleanup(runtime.Close)

@@ -499,9 +499,9 @@ func readBaselineJournal(dir string) (baselineMigrationJournal, error) {
 }
 
 func baselineSyncDirectory(dir string) error {
-	f, err := os.Open(dir)
+	f, err := openBaselineEntry(dir, os.ModeDir)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	defer f.Close()
 	return errors.WithStack(f.Sync())

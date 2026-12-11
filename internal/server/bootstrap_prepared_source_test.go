@@ -32,7 +32,10 @@ func TestPreparedSnapshotSourceRequiresFullIndependentArtifact(t *testing.T) {
 	require.NotEqual(t, prepared.Probe.Evidence.MemberID, expected.NodeID)
 	require.Error(t, clusterbootstrap.ValidatePreparedBootstrapIdentity(prepared, expected), "original local-preparation check remains strict")
 	require.NoError(t, clusterbootstrap.ValidateRuntimePreparedBootstrapIdentity(prepared, expected, artifact))
-	require.Error(t, clusterbootstrap.ValidateRuntimePreparedBootstrapIdentity(prepared, expected, nil), "source probe alone is not local preparation authority")
+	require.NoError(t, clusterbootstrap.ValidateRuntimePreparedBootstrapIdentity(prepared, expected, nil))
+	probeOnly := prepared
+	probeOnly.Manifest = nil
+	require.Error(t, clusterbootstrap.ValidateRuntimePreparedBootstrapIdentity(probeOnly, expected, nil), "source probe alone is not local preparation authority")
 	command, matched, err := raftbootstrap.ParseActivationCommand(artifact)
 	require.True(t, matched)
 	require.NoError(t, err)
@@ -99,4 +102,15 @@ func TestPreparedSnapshotCannotPublishWithoutVerifiedLocalWAL(t *testing.T) {
 	_, expected, artifact, _ := bootstrapPreparedSourceFixture(t)
 	err := clusterbootstrap.PublishPreparedBootstrapRecovery(nil, raftadmission.RecoveryTicket{}, nil, nil, nil, expected, etcd.RecoveredState{}, artifact)
 	require.ErrorIs(t, err, etcd.ErrWALIdentity, "even a complete artifact cannot mint native lineage or readiness")
+}
+
+func TestLocalPreparedProbeMustBelongToPinnedManifest(t *testing.T) {
+	prepared, expected, _, source := bootstrapPreparedSourceFixture(t)
+	expected.NodeID = source.Local.Member
+	prepared.Probe.OperationID[15] ^= 1
+	signer := requireRestartType[crypto.Signer](t, source.ClientTLS.Certificates[0].PrivateKey)
+	probe, err := raftbootstrap.SignBaselineProbe(prepared.Probe, signer)
+	require.NoError(t, err)
+	prepared.Probe = probe
+	require.Error(t, clusterbootstrap.ValidateRuntimePreparedBootstrapIdentity(prepared, expected, nil))
 }

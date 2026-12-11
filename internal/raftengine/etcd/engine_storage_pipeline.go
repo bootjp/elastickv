@@ -20,19 +20,21 @@ var (
 )
 
 const (
-	pipelineBulkBytes        = 512 << 20
-	pipelineControlBytes     = 8 << 20
-	pipelineBulkItems        = 128
-	pipelineControlItems     = 256
-	pipelineActorQueue       = 16
-	pipelineEntryRoom        = 128 << 20
-	pipelineUncommittedBytes = 256 << 20
-	pipelineTaskOverhead     = 512
-	pipelineEntryOverhead    = 256
-	pipelineResponseOverhead = 64
+	pipelineBulkBytes           = 512 << 20
+	pipelineControlBytes        = 8 << 20
+	pipelineBulkItems           = 128
+	pipelineControlItems        = 256
+	pipelineControlIngressShare = 2 // split control capacity between ingress and the resulting Ready
+	pipelineActorQueue          = 16
+	pipelineEntryRoom           = 128 << 20
+	pipelineUncommittedBytes    = 256 << 20
+	pipelineTaskOverhead        = 512
+	pipelineEntryOverhead       = 256
+	pipelineResponseOverhead    = 64
 )
 
 type pipelineIngress struct {
+	reply   *storageWorkPermit
 	message raftpb.Message
 	permit  *storageWorkPermit
 	lease   *pipelineSnapshotLease
@@ -40,6 +42,7 @@ type pipelineIngress struct {
 }
 
 func (input *pipelineIngress) release() {
+	input.reply.Release()
 	permit, decode := input.permit, input.decode
 	if permit != nil {
 		*input = pipelineIngress{}
@@ -50,6 +53,14 @@ func (input *pipelineIngress) release() {
 	}
 	permit.Release()
 	decode.Release()
+}
+
+type pipelineCommitReply struct {
+	dispatcher       *peerQueues
+	index, diskFence uint64
+	routed           bool
+	route            removedLeaderRoute
+	request          dispatchRequest
 }
 
 type pipelineTask struct {
@@ -87,6 +98,7 @@ type engineStoragePipeline struct {
 	diskQueueBudget, applyQueueBudget  *storageWorkBudget
 	proposalBudget, bulkIngressBudget  *storageWorkBudget
 	priorityIngressBudget, readyBudget *storageWorkBudget
+	readBudget                         *storageWorkBudget
 	outboundBulk, outboundControl      *storageWorkBudget
 	bulkOwnership, controlOwnership    *storageWorkBudget
 	bulk, priority                     chan pipelineIngress
@@ -106,30 +118,37 @@ type engineStoragePipeline struct {
 	diskIssued, diskRetired           uint64
 	shutdownCommit                    uint64
 	applyCursor                       uint64 // apply actor only, seeded before first submission
-	failedReady                       *etcdraft.Ready
-	failedReadyPermit                 *storageWorkPermit
-	startupQueued, startupDone        bool
-	campaignChecked, started          bool
-	quiescing, actorsQuiesced         bool
-	configurationBudget               *storageWorkBudget
-	configurationHistoryBudget        *storageWorkBudget
-	configurationHistory              []pipelineConfigurationRetention
-	configuration                     *pipelineConfigurationPlan
-	snapshotResources                 *pipelineSnapshotResources
-	snapshotFiles                     *pipelineSnapshotFiles
-	snapshotBudget                    *storageWorkBudget
-	snapshotIngressBudget             *storageWorkBudget
-	snapshotPins                      map[*pipelineSnapshotPlan]uint64
-	checkpoint                        *pipelineSnapshotPlan
-	checkpointAttempt                 uint64
-	receiving                         *pipelineSnapshotPlan
-	heldSnapshotDisk                  []storageWorkCompletion
-	receivedApplyFloor                uint64 // apply actor only
-	publishedSnapshotFloor            uint64 // owner only
-	snapshotView                      *pipelineSnapshotStorageView
-	recoveryNormalization             *pipelineSnapshotNormalization
-	normalizingReceived               *pipelineSnapshotPlan
-	normalizations                    map[*pipelineSnapshotNormalization]bool
+	// Local response callbacks still run immediately. Only the peer message
+	// crosses the apply fence, charged against the outbound control budget.
+	commitIndex                atomic.Uint64 // also read by transport ingress to classify heartbeats
+	commitDisk                 uint64
+	stepReply, snapshotReply   *storageWorkPermit
+	commitReplies              []*pipelineCommitReply
+	commitMessages             map[*raftpb.Message]*pipelineCommitReply
+	failedReady                *etcdraft.Ready
+	failedReadyPermit          *storageWorkPermit
+	startupQueued, startupDone bool
+	campaignChecked, started   bool
+	quiescing, actorsQuiesced  bool
+	configurationBudget        *storageWorkBudget
+	configurationHistoryBudget *storageWorkBudget
+	configurationHistory       []pipelineConfigurationRetention
+	configuration              *pipelineConfigurationPlan
+	snapshotResources          *pipelineSnapshotResources
+	snapshotFiles              *pipelineSnapshotFiles
+	snapshotBudget             *storageWorkBudget
+	snapshotIngressBudget      *storageWorkBudget
+	snapshotPins               map[*pipelineSnapshotPlan]uint64
+	checkpoint                 *pipelineSnapshotPlan
+	checkpointAttempt          uint64
+	receiving                  *pipelineSnapshotPlan
+	heldSnapshotDisk           []storageWorkCompletion
+	receivedApplyFloor         uint64 // apply actor only
+	publishedSnapshotFloor     uint64 // owner only
+	snapshotView               *pipelineSnapshotStorageView
+	recoveryNormalization      *pipelineSnapshotNormalization
+	normalizingReceived        *pipelineSnapshotPlan
+	normalizations             map[*pipelineSnapshotNormalization]bool
 }
 
 func newEngineStoragePipeline(persist etcdstorage.Storage) (*engineStoragePipeline, error) {
@@ -152,15 +171,16 @@ func newEngineStoragePipeline(persist etcdstorage.Storage) (*engineStoragePipeli
 	}
 	p := &engineStoragePipeline{
 		persist: persist, disk: disk, apply: apply,
-		ledger:                newAsyncUnstableLedger(newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems)),
-		diskBulk:              newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
-		diskControl:           newStorageWorkBudget(pipelineControlBytes, pipelineControlItems),
-		applyBudget:           newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
-		diskQueueBudget:       newStorageWorkBudget(pipelineBulkBytes+pipelineControlBytes, pipelineBulkItems+pipelineControlItems),
-		applyQueueBudget:      newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
-		proposalBudget:        newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
-		bulkIngressBudget:     newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
-		priorityIngressBudget: newStorageWorkBudget(pipelineControlBytes, pipelineControlItems),
+		ledger:            newAsyncUnstableLedger(newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems)),
+		diskBulk:          newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
+		diskControl:       newStorageWorkBudget(pipelineControlBytes, pipelineControlItems),
+		applyBudget:       newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
+		diskQueueBudget:   newStorageWorkBudget(pipelineBulkBytes+pipelineControlBytes, pipelineBulkItems+pipelineControlItems),
+		applyQueueBudget:  newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
+		proposalBudget:    newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
+		bulkIngressBudget: newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
+		// Leave room for the Ready produced by a full control ingress queue.
+		priorityIngressBudget: newStorageWorkBudget(pipelineControlBytes/pipelineControlIngressShare, pipelineControlItems/pipelineControlIngressShare),
 		outboundBulk:          newStorageWorkBudget(pipelineBulkBytes, pipelineBulkItems),
 		outboundControl:       newStorageWorkBudget(pipelineControlBytes, pipelineControlItems),
 		// One owner-held Ready is charged while routing it. On a terminal
@@ -237,13 +257,14 @@ func validatePipelineIngress(message *raftpb.Message) error {
 func (e *Engine) admitPipelineStep(message raftpb.Message) error {
 	p := e.storagePipeline
 	budget, ch := p.bulkIngressBudget, p.bulk
-	// Append acknowledgments are control input, not bulk log payload. They
-	// must remain pumpable while data/deferred admission is paused.
-	if isInboundPriorityMsg(message.GetType()) || message.GetType() == raftpb.MsgAppResp {
+	if p.priorityStep(&message) {
 		budget, ch = p.priorityIngressBudget, p.priority
 	} else if p.bulkPaused.Load() {
 		e.stepQueueFullCount.Add(1)
 		return errors.WithStack(errStepQueueFull)
+	}
+	if message.GetType() == raftpb.MsgReadIndex {
+		budget = p.readBudget
 	}
 	if message.GetType() == raftpb.MsgSnap {
 		if p.bulkPaused.Load() {
@@ -254,8 +275,37 @@ func (e *Engine) admitPipelineStep(message raftpb.Message) error {
 	return e.reservePipelineIngress(message, budget, ch)
 }
 
+// A heartbeat that can advance commit can produce an apply task. Give it
+// the same admission and dequeue gates as an append. A stale lower local
+// watermark only sends extra traffic through the bounded bulk lane.
+func (p *engineStoragePipeline) priorityStep(message *raftpb.Message) bool {
+	if message.GetType() == raftpb.MsgHeartbeat {
+		return message.GetCommit() <= p.commitIndex.Load()
+	}
+	return isInboundPriorityMsg(message.GetType()) || message.GetType() == raftpb.MsgAppResp
+}
+
+// Reserve the original leader response before Step can commit a removal. The
+// Raft append reply has only scalars. A heartbeat echoes its request context.
+func (p *engineStoragePipeline) reserveIngressReply(msg *raftpb.Message) (*storageWorkPermit, error) {
+	const scalarReplyBytes = 2 << 10
+	if msg.GetType() == raftpb.MsgHeartbeat {
+		return p.outboundControl.tryAcquire(scalarReplyBytes + uint64(len(msg.Context))*outboundCapacityFactor)
+	}
+	if msg.GetType() == raftpb.MsgApp || msg.GetType() == raftpb.MsgSnap {
+		return p.outboundControl.tryAcquire(scalarReplyBytes)
+	}
+	return nil, nil
+}
+
 func (e *Engine) reservePipelineIngress(message raftpb.Message, budget *storageWorkBudget, ch chan pipelineIngress) error {
 	p := e.storagePipeline
+	reply, err := p.reserveIngressReply(&message)
+	if err != nil {
+		e.stepQueueFullCount.Add(1)
+		return errors.WithStack(errStepQueueFull)
+	}
+	defer func() { reply.Release() }()
 	decode, err := p.reservePipelineConfigurationDecode(&message)
 	if err != nil {
 		return err
@@ -276,8 +326,8 @@ func (e *Engine) reservePipelineIngress(message raftpb.Message, budget *storageW
 			return err
 		}
 		select {
-		case ch <- pipelineIngress{message: message, permit: permit, lease: lease, decode: decode}:
-			decode = nil
+		case ch <- pipelineIngress{message: message, permit: permit, lease: lease, decode: decode, reply: reply}:
+			decode, reply = nil, nil
 			return nil
 		default:
 			p.snapshotResources.forget(lease)
@@ -330,6 +380,12 @@ func (e *Engine) stepPipelineResponse(message *raftpb.Message) error {
 }
 
 func (e *Engine) sendPipelineMessage(message *raftpb.Message) error {
+	p := e.storagePipeline
+	if reply := p.commitMessages[message]; reply != nil {
+		reply.routed = true
+		delete(p.commitMessages, message)
+		return nil
+	}
 	if e.skipDispatchMessage(*message) {
 		return nil
 	}
@@ -421,6 +477,7 @@ func (p *engineStoragePipeline) reserveReadyOwnership(rd etcdraft.Ready, size ui
 }
 
 func (e *Engine) routePipelineReady(rd etcdraft.Ready) error {
+	e.fencePipelineCommitReplies(&rd)
 	for _, message := range rd.Messages {
 		if err := e.routePipelineReadyMessage(message); err != nil {
 			return err
@@ -428,6 +485,110 @@ func (e *Engine) routePipelineReady(rd etcdraft.Ready) error {
 	}
 	e.handlePipelineReadStates(rd.ReadStates)
 	return nil
+}
+
+// A heartbeat reply can precede the local append message in Ready.
+// Tag both standalone and nested responses before routing any message.
+func (e *Engine) fencePipelineCommitReplies(rd *etcdraft.Ready) {
+	p := e.storagePipeline
+	previous := p.commitIndex.Load()
+	if rd.GetCommit() > e.applied {
+		p.commitIndex.Store(rd.GetCommit())
+		p.commitDisk = p.diskIssued + 1
+	}
+	index := max(p.commitIndex.Load(), e.followerCommit)
+	if index <= e.applied && p.commitDisk <= p.diskRetired {
+		return
+	}
+	for _, msg := range rd.Messages {
+		if msg.GetType() == raftpb.MsgStorageAppend {
+			msg.Responses = e.tagPipelineCommitReplies(msg.Responses, previous, index, p.commitDisk)
+		}
+	}
+	rd.Messages = e.tagPipelineCommitReplies(rd.Messages, previous, index, p.commitDisk)
+}
+
+// Only safely retryable control responses can be withheld under pressure.
+// Keep local storage completions in their original order.
+func (e *Engine) tagPipelineCommitReplies(messages []*raftpb.Message, previous, index, disk uint64) []*raftpb.Message {
+	var keep []*raftpb.Message
+	for i, msg := range messages {
+		if isFollowerResponse(msg.GetType()) && !e.skipDispatchMessage(*msg) && !e.holdPipelineCommitReply(msg, previous, index, disk) {
+			e.dispatchDropCount.Add(1)
+			if keep == nil {
+				keep = make([]*raftpb.Message, 0, len(messages))
+				keep = append(keep, messages[:i]...)
+			}
+		} else if keep != nil {
+			keep = append(keep, msg)
+		}
+	}
+	if keep != nil {
+		return keep
+	}
+	return messages
+}
+
+func (e *Engine) holdPipelineCommitReply(msg *raftpb.Message, previous, index, disk uint64) bool {
+	var req dispatchRequest
+	p := e.storagePipeline
+	if p.stepReply != nil && outboundDispatchBytes(msg) <= p.stepReply.bytes {
+		req = dispatchRequest{msg: cloneDispatchMessage(*msg), permit: p.stepReply}
+		p.stepReply = nil
+	} else {
+		var ok bool
+		req, ok = e.tryPrepareOwnedDispatchRequest(*msg)
+		if !ok {
+			return false
+		}
+	}
+	req.commitReply = true
+	route := e.captureRemovedLeaderRoute(msg, previous, index)
+	reply := &pipelineCommitReply{dispatcher: e.peerDispatchers[msg.GetTo()], index: index, diskFence: disk, route: route, request: req}
+	if p.commitMessages == nil {
+		p.commitMessages = make(map[*raftpb.Message]*pipelineCommitReply)
+	}
+	p.commitMessages[msg] = reply
+	p.commitReplies = append(p.commitReplies, reply)
+	return true
+}
+
+func (e *Engine) releasePipelineCommitReplies() error {
+	p := e.storagePipeline
+	if len(p.commitReplies) > 0 {
+		if err := p.firstFailure(nil); err != nil {
+			return err
+		}
+	}
+	kept := p.commitReplies[:0]
+	for _, reply := range p.commitReplies {
+		if !reply.routed || p.diskRetired < reply.diskFence || e.applied < reply.index || e.snapshotTransition.Load() || !e.tryDispatchPipelineCommitReply(reply) {
+			kept = append(kept, reply)
+		}
+	}
+	clear(p.commitReplies[len(kept):])
+	p.commitReplies = kept
+	return nil
+}
+
+func (e *Engine) tryDispatchPipelineCommitReply(reply *pipelineCommitReply) bool {
+	req := reply.request
+	pd := e.peerDispatchers[req.msg.GetTo()]
+	if pd == nil || pd != reply.dispatcher {
+		if peer := reply.route.take(reply.dispatcher, reply.index); peer.NodeID != 0 {
+			e.sendRemovedLeaderReply(peer, req)
+		} else {
+			closeDispatchRequest(req)
+		}
+		return true
+	}
+	lane := e.selectDispatchLaneForMessage(pd, req.msg)
+	select {
+	case lane <- req:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Engine) routePipelineReadyMessage(message *raftpb.Message) error {
@@ -723,7 +884,10 @@ func (e *Engine) completePipelineApply(completion storageWorkCompletion) error {
 	if p.firstFailure(nil) != nil {
 		return nil
 	}
-	return e.routePipelineApplyResponses(task.message.Responses)
+	if err := e.routePipelineApplyResponses(task.message.Responses); err != nil {
+		return err
+	}
+	return e.releasePipelineCommitReplies()
 }
 
 func (e *Engine) publishPipelineReceipts(receipts []normalApplyReceipt) error {
@@ -749,7 +913,7 @@ func (e *Engine) stepPipelineOwner(message *raftpb.Message) error {
 		return e.queuePipelineReceivedFront(message)
 	}
 	e.recordLeaderContact(*message)
-	if err := e.stepRawNode(message); err != nil {
+	if err := e.stepPeerAndCaptureCommit(message); err != nil {
 		if errors.Is(err, etcdraft.ErrStepPeerNotFound) {
 			return nil
 		}
@@ -775,7 +939,14 @@ func (e *Engine) startupPipeline() error {
 	if !p.startupQueued {
 		return e.queuePipelineStartup()
 	} else if p.startupDone {
+		before, status := e.observeNativeStatus()
+		if err := e.publishRecoveredAdmission(); err != nil {
+			e.invalidateAdmission()
+			return err
+		}
+		e.admissionPublished, e.admissionDirty = true, false
 		p.started = true
+		e.publishStatus(before, status)
 		e.markStarted()
 	}
 	return nil
@@ -910,6 +1081,7 @@ func (e *Engine) runStoragePipeline() {
 		e.beginPipelineShutdown(errors.Wrap(errInvalidStorageWork, "async snapshot storage view required"))
 	}
 	p.applyCursor = e.applied
+	p.commitIndex.Store(e.rawNode.BasicStatus().GetCommit())
 	e.initPipelineSnapshotFiles()
 	ticker := time.NewTicker(e.tickInterval)
 	defer ticker.Stop()
@@ -928,7 +1100,7 @@ func (e *Engine) runStoragePipeline() {
 			return
 		}
 		p.updateAdmission()
-		if !p.quiescing {
+		if !p.quiescing && p.started {
 			e.refreshStatus()
 			e.resolveReadyReads()
 			e.handlePipelineAdmin()
@@ -977,7 +1149,7 @@ func (e *Engine) progressPipelineRecoveryActors() (bool, error) {
 	if err := e.completePipelineSnapshotRecovery(); err != nil {
 		return false, err
 	}
-	return again, nil
+	return again, e.releasePipelineCommitReplies()
 }
 
 func (e *Engine) queuePipelineRecoveryNormalization() error {
@@ -1032,6 +1204,12 @@ func (e *Engine) finishStoragePipeline() {
 	<-p.apply.done
 	e.nativeConfigurationCache = nil
 	e.rawNode = nil
+	for _, reply := range p.commitReplies {
+		closeDispatchRequest(reply.request)
+	}
+	p.commitReplies, p.commitMessages = nil, nil
+	p.snapshotReply.Release()
+	p.snapshotReply = nil
 	p.failedReady = nil
 	p.failedReadyPermit.Release()
 	p.failedReadyPermit = nil
@@ -1147,6 +1325,11 @@ func (e *Engine) consumePipelineApply(completion storageWorkCompletion, open boo
 		return nil
 	}
 	if request, ok := completion.token.(*pipelineSnapshotRequest); ok {
+		if request.phase == pipelineReceivedFront {
+			p := e.storagePipeline
+			p.stepReply, p.snapshotReply = p.snapshotReply, nil
+			defer p.finishStepReply()
+		}
 		return e.handlePipelineSnapshotRequest(request)
 	}
 	if request, ok := completion.token.(*pipelineConfigurationRequest); ok {
@@ -1180,22 +1363,32 @@ func (e *Engine) consumePipelineIngress(input pipelineIngress) error {
 		p.deferredSnapshots = append(p.deferredSnapshots, input)
 		return nil
 	}
+	p.stepReply, input.reply = input.reply, nil
+	defer p.finishStepReply()
 	e.retainPipelineNetworkRead(&input)
 	defer p.finishPipelineIngress(&input)
 	if err := e.storagePipeline.firstFailure(nil); err != nil {
 		return err
 	}
-	var err error
-	if input.lease != nil {
-		err = e.queuePipelineReceivedFrontWithLease(&input.message, input.lease)
-	} else {
-		err = e.stepPipelineOwner(&input.message)
-	}
-	if err != nil {
+	if err := e.stepPipelineIngress(&input); err != nil {
 		return err
 	}
 	// Transfer ownership to emitted work/unstable before ingress retirement.
 	return e.foldPipelineReady()
+}
+
+func (e *Engine) stepPipelineIngress(input *pipelineIngress) error {
+	p := e.storagePipeline
+	if input.message.GetType() != raftpb.MsgSnap {
+		return e.stepPipelineOwner(&input.message)
+	}
+	if err := e.queuePipelineReceivedFrontWithLease(&input.message, input.lease); err != nil {
+		return err
+	}
+	if p.normalizingReceived != nil {
+		p.snapshotReply, p.stepReply = p.stepReply, nil
+	}
+	return nil
 }
 
 func (p *engineStoragePipeline) finishPipelineIngress(input *pipelineIngress) {
@@ -1207,4 +1400,9 @@ func (p *engineStoragePipeline) finishPipelineIngress(input *pipelineIngress) {
 		return
 	}
 	input.release()
+}
+
+func (p *engineStoragePipeline) finishStepReply() {
+	p.stepReply.Release()
+	p.stepReply = nil
 }

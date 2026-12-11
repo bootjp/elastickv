@@ -108,6 +108,8 @@ type MVCCVersion struct {
 
 // ExportVersionsOptions selects a raw MVCC-version export window.
 type ExportVersionsOptions struct {
+	// ExcludeLegacyAliases excludes value-dependent legacy list keys at the store boundary.
+	ExcludeLegacyAliases bool
 	StartKey             []byte
 	EndKey               []byte
 	MinCommitTSExclusive uint64
@@ -211,19 +213,21 @@ type PromotionState struct {
 // by the migration bracket filter. It is cursor-resumable and is used only
 // after ownership has moved or while abandoning an unpublished migration.
 type CleanupVersionsOptions struct {
-	Retirement      *VersionRetirement
-	OnlineGuard     *OnlineMaintenanceGuard
-	JobID           uint64
-	AppliedIndex    uint64
-	StartKey        []byte
-	EndKey          []byte
-	Cursor          []byte
-	MaxCommitTS     uint64
-	MaxVersions     int
-	MaxBytes        uint64
-	MaxScannedBytes uint64
-	KeyFamily       uint32
-	AcceptVersion   func(key, value []byte) bool
+	// ExcludeLegacyAliases excludes value-dependent legacy list keys at the store boundary.
+	ExcludeLegacyAliases bool
+	Retirement           *VersionRetirement
+	OnlineGuard          *OnlineMaintenanceGuard
+	JobID                uint64
+	AppliedIndex         uint64
+	StartKey             []byte
+	EndKey               []byte
+	Cursor               []byte
+	MaxCommitTS          uint64
+	MaxVersions          int
+	MaxBytes             uint64
+	MaxScannedBytes      uint64
+	KeyFamily            uint32
+	AcceptVersion        func(key, value []byte) bool
 }
 
 // CleanupVersionsResult reports one bounded physical-delete chunk.

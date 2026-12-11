@@ -39,7 +39,7 @@ func TestShardedAbortRollback_PrepareFailOnShard2_CleansShard1Locks(t *testing.T
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
 	// Group 1: real raft + real store.
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "abort-g1", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
 
@@ -92,7 +92,7 @@ func TestShardedPrepareUnknownKeepsPriorParticipantIntents(t *testing.T) {
 	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
 	engine.UpdateRoute([]byte("m"), nil, 2)
 
-	s1 := store.NewMVCCStore()
+	s1 := newNativeRaftTestStore(t)
 	r1, stop1 := newSingleRaft(t, "unknown-prepare-g1", NewKvFSMWithHLC(s1, NewHLC()))
 	t.Cleanup(stop1)
 	s2 := store.NewMVCCStore()

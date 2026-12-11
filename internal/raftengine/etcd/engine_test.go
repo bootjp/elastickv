@@ -754,7 +754,7 @@ func TestHandleStepUnprotectsSnapshotTokenWhenCommittedAlreadyCoversIt(t *testin
 	snap := raftTestSnapshot(10, 1, []uint64{1}, nil)
 	require.NoError(t, storage.ApplySnapshot(&snap))
 	engine := &Engine{
-		rawNode: mustRawNode(t, storage, 1),
+		storage: storage, rawNode: mustRawNode(t, storage, 1),
 		protectedReceivedFSMSnaps: map[uint64]int{
 			9: 1,
 		},
@@ -777,10 +777,13 @@ func TestHandleStepUnprotectsSnapshotTokenWhenCommittedAlreadyCoversIt(t *testin
 
 func TestHandleStepKeepsAcceptedSnapshotTokenProtectedUntilReady(t *testing.T) {
 	t.Parallel()
+	dir := t.TempDir()
+	crc, _ := writeFSMFileForTest(t, dir, 11, []byte("accepted"))
 	storage := etcdraft.NewMemoryStorage()
 	snap := raftTestSnapshot(10, 1, []uint64{1}, nil)
 	require.NoError(t, storage.ApplySnapshot(&snap))
 	engine := &Engine{
+		storage: storage, fsm: &dummyFSM{}, fsmSnapDir: dir, dataDir: t.TempDir(), nodeID: 1, localID: "n1", localAddress: "local", peers: map[uint64]Peer{1: {NodeID: 1, ID: "n1", Address: "local"}},
 		rawNode: mustRawNode(t, storage, 1),
 		protectedReceivedFSMSnaps: map[uint64]int{
 			11: 1,
@@ -788,24 +791,19 @@ func TestHandleStepKeepsAcceptedSnapshotTokenProtectedUntilReady(t *testing.T) {
 	}
 	require.False(t, engine.rawNode.HasReady())
 
-	engine.handleStep(raftpb.Message{
-		Type: messageTypePtr(raftpb.MsgSnap),
-		From: uint64Ptr(2),
-		To:   uint64Ptr(1),
-		Snapshot: &raftpb.Snapshot{
-			Data:     encodeSnapshotToken(11, 0),
-			Metadata: testSnapshotMetadata(11, 2, []uint64{1}),
-		},
-	})
-
+	msg := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: uint64Ptr(2), To: uint64Ptr(1), Term: uint64Ptr(2), Snapshot: &raftpb.Snapshot{Data: encodeSnapshotToken(11, crc), Metadata: testSnapshotMetadata(11, 2, []uint64{1})}}
+	require.True(t, engine.stepReceivedObserved(msg, nil, &raftengine.NativeRequest{Operation: raftengine.NativePeerStep}, func(step func() error) error { return step() }, func() {
+		require.True(t, engine.rawNode.HasReady())
+		require.Equal(t, map[uint64]int{11: 1}, engine.protectedReceivedFSMSnaps)
+	}))
 	require.NoError(t, engine.currentError())
-	require.True(t, engine.rawNode.HasReady())
-	require.Equal(t, map[uint64]int{11: 1}, engine.protectedReceivedFSMSnaps)
+	require.False(t, engine.rawNode.HasReady())
+	require.Empty(t, engine.protectedReceivedFSMSnaps)
 }
 
 func TestApplyReadySnapshotAdvancesAppliedIndex(t *testing.T) {
 	t.Parallel()
-	engine := &Engine{
+	engine := &Engine{nodeID: 1, localID: "n1", localAddress: "127.0.0.1:7001",
 		storage: etcdraft.NewMemoryStorage(),
 		fsm:     &testStateMachine{},
 		dataDir: t.TempDir(),
@@ -2243,7 +2241,7 @@ func mustEncodeSnapshotData(t *testing.T, applied [][]byte) []byte {
 	return buf.Bytes()
 }
 
-func mustRawNode(t *testing.T, storage *etcdraft.MemoryStorage, nodeID uint64) *etcdraft.RawNode {
+func mustRawNode(t *testing.T, storage etcdraft.Storage, nodeID uint64) *etcdraft.RawNode {
 	t.Helper()
 	rawNode, err := etcdraft.NewRawNode(&etcdraft.Config{
 		ID:              nodeID,

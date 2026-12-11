@@ -76,7 +76,7 @@ func (e *Engine) admitPipelineRead(request readRequest) {
 		request.done <- readResult{err: errors.WithStack(errLeadershipTransferInProgress)}
 		return
 	}
-	permit, err := p.controlOwnership.tryAcquire(pipelineTaskOverhead)
+	permit, err := p.readBudget.tryAcquire(pipelineTaskOverhead)
 	if err != nil {
 		request.done <- readResult{err: err}
 		return

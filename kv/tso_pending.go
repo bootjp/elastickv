@@ -123,18 +123,45 @@ func decodePendingPhaseDSnapshot(payload []byte) (uint64, []byte, error) {
 
 func (f *TSOStateMachine) restorePendingPhaseDFloor(pending, allocation uint64, active bool, floor uint64) error {
 	old := f.pendingPhaseDFloor.Load()
+	if err := f.validateRetainedPhaseDFloor(old, pending, active, floor); err != nil {
+		return err
+	}
+	bound := max(old, pending)
+	if err := validatePendingPhaseDSnapshot(bound, max(allocation, f.AllocationFloor()), true, active, floor); err != nil {
+		return err
+	}
+	if pending != 0 {
+		f.pendingPhaseDFloor.Store(pending)
+	}
+	return nil
+}
+
+func (f *TSOStateMachine) validateRetainedPhaseDFloor(old, pending uint64, active bool, floor uint64) error {
+	if err := f.validateSnapshotActivation(active, floor); err != nil {
+		return err
+	}
 	if old != 0 && pending != 0 && old != pending {
 		return errors.Wrap(ErrTSOStateMachineInvalidEntry, "snapshot changed pending phase-D floor")
 	}
 	bound := max(old, pending)
-	if err := validatePendingPhaseDSnapshot(bound, allocation, true, active, floor); err != nil {
-		return err
-	}
 	if bound != 0 && f.PhaseDActive() && f.PhaseDFloor() != bound {
 		return errors.Wrap(ErrTSOStateMachineInvalidEntry, "snapshot conflicts with pending phase-D barrier")
 	}
-	if pending != 0 {
-		f.pendingPhaseDFloor.Store(pending)
+	return nil
+}
+
+// A snapshot can replace the activation entry during catch-up. Apply the
+// same allocation boundary on first activation and retain it thereafter.
+func (f *TSOStateMachine) validateSnapshotActivation(active bool, floor uint64) error {
+	if !active {
+		return nil
+	}
+	if f.PhaseDActive() {
+		if f.PhaseDFloor() != floor {
+			return errors.Wrapf(ErrTSOStateMachineInvalidEntry, "snapshot changes active Phase D floor from %d to %d", f.PhaseDFloor(), floor)
+		}
+	} else if floor < f.AllocationFloor() {
+		return errors.Wrapf(ErrTSOStateMachineInvalidEntry, "first Phase D floor %d below live allocation floor %d", floor, f.AllocationFloor())
 	}
 	return nil
 }

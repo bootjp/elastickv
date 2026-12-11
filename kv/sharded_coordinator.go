@@ -3077,21 +3077,18 @@ func groupLeaseReadResult(ctx context.Context, g *ShardGroup, observer LeaseRead
 		observeLeaseRead(observer, false)
 		return g.leaderRead(ctx)
 	}
-	// g.lp caches the LeaseProvider assertion done once at construction
-	// (NewShardedCoordinator); a nil group or an engine without the
-	// capability falls through to the linearizable slow path. The nil-g
-	// guard preserves engineForGroup's nil-safety since g.lp would panic
-	// on a nil receiver.
-	if g == nil || g.lp == nil {
-		idx, err := linearizableReadEngineCtx(ctx, engine)
-		return localLeaseReadResult(g, idx), err
+	var leaseDur time.Duration
+	if g != nil && g.lp != nil {
+		leaseDur = g.lp.LeaseDuration()
 	}
-	lp := g.lp
-	leaseDur := lp.LeaseDuration()
 	if leaseDur <= 0 {
 		idx, err := linearizableReadEngineCtx(ctx, engine)
-		return localLeaseReadResult(g, idx), err
+		if err != nil {
+			return handleGroupLeaseReadError(ctx, g, err)
+		}
+		return localLeaseReadResult(g, idx), nil
 	}
+	lp := g.lp
 	// Single monoclock.Now() sample so primary/secondary/extension
 	// all see the same monotonic-raw instant. Clock-skew safety
 	// delegated to engineLeaseAckValid (see Coordinate.LeaseRead).

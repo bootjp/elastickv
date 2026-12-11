@@ -2,13 +2,16 @@ package etcd
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/runtimehealth"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
 )
 
 type gatedLearnerSnapshotFSM struct {
@@ -168,15 +171,20 @@ func TestPromoteLearnerRequiresFSMApplyAfterLogMatch(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	nodes, peers := newTransportTestNodes(t, 2)
-	leader, learner := nodes[0], nodes[1]
+	nodes, peers := newTransportTestNodes(t, 3)
+	voters, learner := nodes[:2], nodes[2]
 	startTransportTestServers(nodes, peers)
 	t.Cleanup(func() { cleanupTransportTestNodes(t, nodes) })
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 
-	require.NoError(t, openTransportTestNode(ctx, leader, peers[:1], true))
+	require.NoError(t, openTransportTestNodes(ctx, voters, peers[:2]))
+	leader := waitForLeaderNode(t, voters)
+	follower := voters[0]
+	if follower == leader {
+		follower = voters[1]
+	}
 	fsm := pausedLearnerApply{testStateMachine: learner.fsm, started: make(chan struct{}), release: release}
 	engine, err := Open(ctx, OpenConfig{
 		NodeID: learner.peer.NodeID, LocalID: learner.peer.ID, LocalAddress: learner.peer.Address,
@@ -187,24 +195,86 @@ func TestPromoteLearnerRequiresFSMApplyAfterLogMatch(t *testing.T) {
 	learner.adminEngine.Store(engine)
 	add, err := leader.engine.AddLearner(ctx, learner.peer.ID, learner.peer.Address, 0)
 	require.NoError(t, err)
-	waitForConfigSize(t, learner.engine, 2)
+	waitForConfigSize(t, learner.engine, 3)
 
-	write, err := leader.engine.Propose(ctx, []byte("pause learner apply"))
-	require.NoError(t, err)
+	// Hold the other voter's ACK at the leader's transport ingress. The
+	// learner can acknowledge the durable append before the quorum commits it.
+	target := add + 1
+	ack := newInflightGate(t)
+	leader.transport.SetHandler(func(ctx context.Context, msg raftpb.Message) error {
+		if msg.GetFrom() == follower.peer.NodeID && msg.GetType() == raftpb.MsgAppResp && !msg.GetReject() && msg.GetIndex() >= target {
+			ack.hold()
+		}
+		return leader.engine.handleTransportMessage(ctx, msg)
+	})
+	var writeIndex uint64
+	done := startInflightCaller(t, cancel, []*inflightGate{ack}, func() error {
+		write, err := leader.engine.Propose(ctx, []byte("pause learner apply"))
+		if err == nil {
+			writeIndex = write.CommitIndex
+		}
+		return err
+	})
+	ack.wait(t)
+	require.Eventually(t, func() bool {
+		view := leader.engine.Status()
+		return view.CommitIndex < target && view.PerPeer[learner.peer.NodeID].Match == target
+	}, 5*time.Second, 10*time.Millisecond)
+	ack.open()
+	require.NoError(t, <-done)
+	require.Equal(t, target, writeIndex)
 	select {
 	case <-fsm.started:
 	case <-ctx.Done():
 		t.Fatal("learner did not start applying the write")
 	}
-	require.Eventually(t, func() bool {
-		return leader.engine.Status().PerPeer[learner.peer.NodeID].Match >= write.CommitIndex
-	}, 5*time.Second, 10*time.Millisecond)
-	require.Less(t, learner.engine.Status().AppliedIndex, write.CommitIndex)
+	status, err := leader.transport.learnerStatus(ctx, learner.peer)
+	require.NoError(t, err)
+	require.Equal(t, leader.engine.Status().Term, status.GetTerm())
+	require.Equal(t, leader.peer.ID, status.GetLeaderId())
+	require.Less(t, status.GetAppliedIndex(), target)
 
-	probe, stop := context.WithTimeout(ctx, 350*time.Millisecond)
-	defer stop()
-	_, err = leader.engine.PromoteLearner(probe, learner.peer.ID, add, write.CommitIndex, false)
-	require.ErrorIs(t, err, errPromoteLearnerNotCaughtUp)
+	progress := leader.engine.Status().PerPeer[learner.peer.NodeID]
+	require.True(t, progress.RecentActive)
+	require.Equal(t, target, progress.Match)
+	// A probe deadline can also expire during its status RPC. Require an
+	// observation that explicitly reports the learner's lagging applied index.
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		probe, stop := context.WithTimeout(ctx, 110*time.Millisecond)
+		defer stop()
+		_, err := leader.engine.PromoteLearner(probe, learner.peer.ID, add, target, false)
+		require.ErrorIs(check, err, errPromoteLearnerNotCaughtUp)
+		require.ErrorContains(check, err, fmt.Sprintf("applied=%d want>=%d", status.GetAppliedIndex(), target))
+	}, time.Second, time.Millisecond)
 	unblock()
-	requireLearnerPromoted(t, ctx, leader.engine, learner.peer.ID, add, write.CommitIndex)
+	requireLearnerPromoted(t, ctx, leader.engine, learner.peer.ID, add, target)
+}
+
+// An append can carry both a new entry and the commit that makes it
+// applicable. Inspect the dispatch queue from inside Apply, then again
+// after the whole Ready has drained.
+func TestCommittedAppendACKWaitsForApply(t *testing.T) {
+	e := identityElectionEngine(t, 1)
+	e.recoveredIdentity = nil
+	e.raftCutoverIndex = orInertCutover(nil)
+	e.persist = &asyncAppendRecordingStorage{}
+	replies := e.peerDispatchers[2].normal
+	applied := false
+	e.fsm = &commitReplyFSM{onApply: func() any {
+		require.Empty(t, replies)
+		applied = true
+		return nil
+	}}
+	entry := nativeReceivedEntries(2, 2, 2)[0]
+	entry.Data = encodeProposalEnvelope(0, []byte("committed append"))
+	require.NoError(t, e.stepPeerAndCaptureCommit(commitTestAppend(2, 1, 1, 1, 2, entry)))
+	require.NoError(t, e.drainReady())
+	require.True(t, applied)
+	require.EqualValues(t, 2, e.applied)
+	require.Len(t, replies, 1)
+	reply := <-replies
+	require.Equal(t, raftpb.MsgAppResp, reply.msg.GetType())
+	require.False(t, reply.msg.GetReject())
+	require.EqualValues(t, 2, reply.msg.GetIndex())
+	require.NoError(t, reply.Close())
 }

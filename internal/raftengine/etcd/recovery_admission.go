@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -66,6 +67,7 @@ func (e *Engine) receivedSnapshotConfigurationIndex(snapshotIndex uint64) (uint6
 // A zero value has no verified identity. Accessors return independent copies.
 // It proves this recovery prefix, not future admission or historical data equality.
 type RecoveredState struct {
+	cut                         SnapshotCut
 	identity                    *WALIdentity
 	hardState                   *raftpb.HardState
 	confState                   *raftpb.ConfState
@@ -89,6 +91,7 @@ func (s RecoveredState) Identity() (WALIdentity, bool) {
 	}
 	return *s.identity, true
 }
+func (s RecoveredState) SnapshotCut() SnapshotCut   { return s.cut }
 func (s RecoveredState) AppliedIndex() uint64       { return s.applied }
 func (s RecoveredState) ConfigurationIndex() uint64 { return s.configurationIndex }
 func (s RecoveredState) HardState() *raftpb.HardState {
@@ -111,6 +114,18 @@ func (e *Engine) publishRecoveredAdmission() error {
 	if e.recoveredAdmission == nil {
 		return nil
 	}
+	return e.withRecoveredState(e.recoveredAdmission, true)
+}
+func (e *Engine) validateReceivedState() error {
+	if e.validateRecovered == nil {
+		if e.persist != nil && (e.recoveredAdmission != nil || e.admissionChanged != nil) {
+			return errors.New("missing protected received recovery validator")
+		}
+		return nil
+	}
+	return e.withRecoveredState(e.validateRecovered, false)
+}
+func (e *Engine) withRecoveredState(consume func(RecoveredState) error, publish bool) error {
 	if e.recoveredIdentity == nil {
 		return errors.WithStack(ErrWALIdentity)
 	}
@@ -124,27 +139,29 @@ func (e *Engine) publishRecoveredAdmission() error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	snapshot, err := e.storage.Snapshot()
+	ref, err := installedSnapshotReference(e.storage)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if !validRecoveryPrefix(hardState, confState, e.applied, e.currentConfigIndex(), snapshot.GetMetadata().GetIndex()) {
+	if !validRecoveryPrefix(hardState, confState, e.applied, e.currentConfigIndex(), ref.metadata.GetIndex()) {
 		return errors.New("native recovery admission prefix is not reconciled")
 	}
 	peers, err := snapshotPeerInventory(e.peers, confState)
 	if err != nil {
 		return err
 	}
-	state := RecoveredState{identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
+	state := RecoveredState{cut: SnapshotCut{Index: ref.metadata.GetIndex(), Term: ref.metadata.GetTerm()}, identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
 		hardState: hardState, confState: confState,
 		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers}
 	state.hardState, state.confState = state.HardState(), state.ConfState()
 	// Seed A from actual native authority only after the durable recovery prefix
 	// has been verified, and release A before policy/owner publication callbacks.
-	if err := e.withNative(context.Background(), nil, func() error { return nil }); err != nil {
-		return err
+	if publish {
+		if err := e.withNative(context.Background(), nil, func() error { return nil }); err != nil {
+			return err
+		}
 	}
-	return errors.WithStack(e.recoveredAdmission(state))
+	return errors.WithStack(consume(state))
 }
 
 func validRecoveryPrefix(hardState *raftpb.HardState, confState *raftpb.ConfState, applied, configIndex, snapshotIndex uint64) bool {
@@ -207,15 +224,30 @@ func (e *Engine) reconcileIdentityAdmission() error {
 }
 
 func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
-	// Keep the legacy send-before-apply path for unprotected transports.
-	if e.admissionChanged == nil {
-		if err := e.sendReadyMessages(rd); err != nil {
+	if err := e.checkRemovalNotificationTransport(rd.CommittedEntries); err != nil {
+		return err
+	}
+	// A direct Open can supply only the recovery publication callback. Fence
+	// its snapshot installation and every outbound dispatch. A purely local
+	// Ready still uses the startup publication boundary for this configuration.
+	recoveryDispatch := e.recoveredAdmission != nil && (len(e.syncReplies) != 0 || len(rd.Messages) != 0 || !etcdraft.IsEmptySnap(rd.Snapshot))
+	if e.admissionChanged == nil && !recoveryDispatch {
+		if err := e.applyUnprotectedReady(rd); err != nil {
 			return err
 		}
-		return e.applyCommitted(entryValues(rd.CommittedEntries))
+		return e.releaseSyncCommitReplies()
 	}
+	return e.applyProtectedReady(rd)
+}
+
+func (e *Engine) applyProtectedReady(rd etcdraft.Ready) error {
 	if err := e.applyCommitted(entryValues(rd.CommittedEntries)); err != nil {
 		return err
+	}
+	// Advance the apply page with admission still closed. A later Ready
+	// publishes the complete prefix and releases the saved messages.
+	if len(e.syncReplies) > 0 && e.applied < e.syncReplies[0].index && len(rd.Messages) == 0 {
+		return nil
 	}
 	// Protected dispatch waits for durable native state and fresh policy
 	// reconciliation. The callback may reopen Identity only, not Control/Data.
@@ -223,7 +255,148 @@ func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
 	if err := e.reconcileIdentityAdmission(); err != nil {
 		return err
 	}
-	return e.sendReadyMessages(rd)
+	if err := e.sendReadyMessages(rd); err != nil {
+		return err
+	}
+	return e.releaseSyncCommitReplies()
+}
+
+func (e *Engine) applyUnprotectedReady(rd etcdraft.Ready) error {
+	if err := e.sendReadyMessages(rd); err != nil {
+		return err
+	}
+	return e.applyCommitted(entryValues(rd.CommittedEntries))
+}
+
+// A transport can have sessions even when Open has no native admission
+// callback. A detached removal notification uses a plaintext connection.
+func (e *Engine) checkRemovalNotificationTransport(entries []*raftpb.Entry) error {
+	if e.transport == nil || len(entries) == 0 {
+		return nil
+	}
+	removed, err := committedRemovalIndexes(entries)
+	if err != nil || len(removed) == 0 {
+		return err
+	}
+	t := e.transport
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.peerSession != nil {
+		return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
+	t.peerSessionConfigFrozen = true
+	return nil
+}
+
+// Capture the address before persistence or apply can retire the dispatcher.
+type syncCommitReply struct {
+	index      uint64
+	route      removedLeaderRoute
+	dispatcher *peerQueues
+	message    raftpb.Message
+}
+
+func (e *Engine) holdSyncCommitReplies(rd etcdraft.Ready) etcdraft.Ready {
+	index := max(e.followerCommit, rd.GetCommit())
+	if index <= e.applied || e.transport == nil {
+		return rd
+	}
+	var keep []*raftpb.Message
+	for i, msg := range rd.Messages {
+		if isFollowerResponse(msg.GetType()) && msg.GetTo() != e.nodeID {
+			if keep == nil {
+				keep = make([]*raftpb.Message, 0, len(rd.Messages))
+				keep = append(keep, rd.Messages[:i]...)
+			}
+			route := e.captureRemovedLeaderRoute(msg, e.applied, index)
+			e.syncReplies = append(e.syncReplies, syncCommitReply{index, route, e.peerDispatchers[msg.GetTo()], cloneDispatchMessage(*msg)})
+		} else if keep != nil {
+			keep = append(keep, msg)
+		}
+	}
+	if keep != nil {
+		rd.Messages = keep
+	}
+	return rd
+}
+
+func (e *Engine) releaseSyncCommitReplies() error {
+	for len(e.syncReplies) > 0 {
+		reply := e.syncReplies[0]
+		if reply.index > e.applied {
+			break
+		}
+		e.syncReplies[0] = syncCommitReply{}
+		e.syncReplies = e.syncReplies[1:]
+		if pd := e.peerDispatchers[reply.message.GetTo()]; pd != nil && pd == reply.dispatcher {
+			if err := e.sendMessages([]raftpb.Message{reply.message}); err != nil {
+				return err
+			}
+		} else if peer := reply.route.take(reply.dispatcher, reply.index); peer.NodeID != 0 {
+			e.sendRemovedLeaderReply(peer, dispatchRequest{msg: reply.message})
+		}
+	}
+	return nil
+}
+
+type removedLeaderRoute struct {
+	peer  Peer
+	after uint64 // native commit before the advancing Ready
+}
+
+func (route removedLeaderRoute) take(dispatcher *peerQueues, index uint64) Peer {
+	if route.peer.NodeID == 0 || dispatcher == nil || dispatcher.removedAt <= route.after || dispatcher.removedAt > index {
+		return Peer{}
+	}
+	dispatcher.removedAt = 0
+	return route.peer
+}
+
+func (e *Engine) captureRemovedLeaderRoute(msg *raftpb.Message, after, index uint64) removedLeaderRoute {
+	if after >= index || msg.GetReject() {
+		return removedLeaderRoute{}
+	}
+	return removedLeaderRoute{e.plaintextLeaderRoute(msg), after}
+}
+
+func (e *Engine) plaintextLeaderRoute(msg *raftpb.Message) Peer {
+	if !isFollowerResponse(msg.GetType()) || e.transport == nil || e.rawNode == nil || e.nativeAdmission != nil || e.admissionChanged != nil || e.recoveredAdmission != nil {
+		return Peer{}
+	}
+	basic := e.rawNode.BasicStatus()
+	if basic.Lead != msg.GetTo() || basic.GetTerm() != msg.GetTerm() {
+		return Peer{}
+	}
+	return e.transport.plaintextReplyPeer(msg.GetTo())
+}
+
+func (t *GRPCTransport) plaintextReplyPeer(to uint64) Peer {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.peerSession != nil {
+		return Peer{}
+	}
+	peer, ok := t.peers[to]
+	if ok {
+		t.peerSessionConfigFrozen = true
+	}
+	return peer
+}
+
+func (e *Engine) sendRemovedLeaderReply(peer Peer, request dispatchRequest) {
+	ctx := e.dispatchCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.dispatchWG.Add(1)
+	go func() {
+		defer e.dispatchWG.Done()
+		defer closeDispatchRequest(request)
+		err := dispatchRemovalNotification(ctx, removalNotification{peer: peer, messages: []raftpb.Message{request.msg}})
+		if err != nil {
+			slog.Warn("etcd raft removed leader reply failed", "to", peer.NodeID, "err", err)
+		}
+	}()
 }
 
 func (e *Engine) invalidateChangedStatus(before, after raftengine.Status) {

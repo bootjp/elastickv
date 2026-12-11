@@ -196,6 +196,7 @@ func TestSnapshotConfigurationHistorySeedsOnlySelectedStorageSnapshot(t *testing
 func TestSnapshotConfigurationHistoryReceivedSnapshotResetsBase(t *testing.T) {
 	fixture := newConfigPhaseFixture(t, false, &dummyFSM{}, mockstorage.NewStorageRecorder(""))
 	e := fixture.engine
+	e.nodeID, e.localID, e.localAddress = e.peers[1].NodeID, e.peers[1].ID, e.peers[1].Address
 	e.peers[fixture.joining.NodeID] = fixture.joining
 	e.snapshotConfigurations.reset(1, &raftpb.ConfState{Voters: []uint64{1}})
 	e.snapshotConfigurationReplayIndex = 4

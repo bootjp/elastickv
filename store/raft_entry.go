@@ -188,6 +188,9 @@ func (s *pebbleStore) ApplyRaftEntry(ctx context.Context, appliedIndex uint64, f
 
 func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, controlOnly bool, fn func(ctx context.Context) error) error {
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
+		if err := s.restoreErrorOr(nil); err != nil {
+			return scope.fail(err)
+		}
 		if scope.controlOnly != controlOnly {
 			return scope.fail(errors.WithStack(ErrRaftControlScopeRequired))
 		}
@@ -202,7 +205,10 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	scope := s.newRaftEntryScope(appliedIndex)
+	scope, err := s.newRaftEntryScope(appliedIndex)
+	if err != nil {
+		return err
+	}
 	scope.controlOnly = controlOnly
 	defer func() { _ = scope.batch.Close() }()
 
@@ -218,15 +224,17 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	return s.commitRaftEntryScope(scope)
 }
 
-func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) *raftEntryScope {
-	s.dbMu.RLock()
+func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, error) {
+	if err := s.lockOpenDB(); err != nil {
+		return nil, err
+	}
 	defer s.dbMu.RUnlock()
 	return &raftEntryScope{
 		store:        s,
 		db:           s.db,
 		batch:        s.db.NewIndexedBatch(),
 		appliedIndex: appliedIndex,
-	}
+	}, nil
 }
 
 // commitRaftEntryScope writes the entry's lastCommitTS and applied index

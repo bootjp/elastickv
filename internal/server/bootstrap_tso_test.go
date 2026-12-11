@@ -88,6 +88,7 @@ func TestProtectedTSOPolicyRecoveryUsesDurableBacking(t *testing.T) {
 	require.Equal(t, wantBytes, gotBytes)
 	require.NoError(t, sm.RecordAppliedNamespaceConfiguration(1, []uint64{spec.Config.Local.Member}))
 	require.NoError(t, sm.RecoverNamespaceConfiguration(7, []uint64{spec.Config.Local.Member}))
+	require.ErrorIs(t, sm.RecoverNamespaceConfiguration(8, []uint64{spec.Config.Local.Member}), raftbootstrap.ErrInconsistent)
 	require.Error(t, sm.RecoverNamespaceConfiguration(7, []uint64{spec.Config.Local.Member + 1}))
 	require.Error(t, sm.RecordAppliedNamespaceConfiguration(8, []uint64{spec.Config.Local.Member}))
 	require.Error(t, sm.RecoverNamespaceConfiguration(0, []uint64{spec.Config.Local.Member}))
@@ -141,24 +142,24 @@ func TestProtectedTSOFactoryNeverAutoMigrates(t *testing.T) {
 	group := noderuntime.GroupSpec{ID: noderuntime.DedicatedTSORaftGroupID, Address: spec.Config.Local.Address}
 	factory := etcd.NewFactory(etcd.FactoryConfig{})
 	runtime, shard, err := clusterbootstrap.BuildProtectedDedicatedTSOGroup("n1", group, base, true, false, false,
-		nil, nil, factory, nil, nil, spec, domain, nil)
+		nil, nil, factory, nil, nil, spec, domain, nil, nil)
 	require.ErrorContains(t, err, "explicitly migrated control store")
 	require.Nil(t, runtime)
 	require.Nil(t, shard)
 	require.NoDirExists(t, filepath.Join(dir, clusterbootstrap.DedicatedTSOControlStoreName))
 	_, _, err = clusterbootstrap.BuildProtectedDedicatedTSOGroup("n1", group, base, true, false, false,
-		nil, nil, factory, nil, nil, nil, domain, nil)
+		nil, nil, factory, nil, nil, nil, domain, nil, nil)
 	require.Error(t, err)
 	_, _, err = clusterbootstrap.BuildProtectedDedicatedTSOGroup("n1", group, base, true, false, false,
-		nil, nil, factory, nil, nil, spec, nil, nil)
+		nil, nil, factory, nil, nil, spec, nil, nil, nil)
 	require.Error(t, err)
 	_, _, err = clusterbootstrap.BuildProtectedDedicatedTSOGroup("n1", group, base, true, false, false,
-		nil, nil, nil, nil, nil, spec, domain, nil)
+		nil, nil, nil, nil, nil, spec, domain, nil, nil)
 	require.Error(t, err)
 	servers := []raftengine.Server{{ID: "wrong-node", Address: group.Address}}
 	_, _, err = clusterbootstrap.BuildProtectedDedicatedTSOGroup("wrong-node", group, base, false, true, false,
 		servers, servers, factory, kv.NewHLC(), protectedTSOTestObserver{}, spec, domain,
-		[]string{"/explicit/public/method"}, store.WithSSTIngestSnapshots(true))
+		[]string{"/explicit/public/method"}, nil, store.WithSSTIngestSnapshots(true))
 	require.Error(t, err)
 }
 
@@ -178,7 +179,7 @@ func TestProtectedTSOFactoryRejectsEmptyControlDatabase(t *testing.T) {
 	factory := etcd.NewFactory(etcd.FactoryConfig{})
 	group := noderuntime.GroupSpec{ID: noderuntime.DedicatedTSORaftGroupID, Address: spec.Config.Local.Address}
 	_, _, err = clusterbootstrap.BuildProtectedDedicatedTSOGroup("n1", group, base, true, false, false,
-		nil, nil, factory, nil, nil, spec, domain, nil)
+		nil, nil, factory, nil, nil, spec, domain, nil, nil)
 	require.Error(t, err)
 	// A failed constructor releases the DB lock and never imports scalar state.
 	st, err = store.NewPebbleStore(path)
@@ -227,9 +228,11 @@ func preparedTSOFixture(t *testing.T, commit uint64) (*clusterbootstrap.GroupBoo
 	state, err := kv.NewDurableTSOStateMachine(nil, backing)
 	require.NoError(t, err)
 	require.NoError(t, state.InitializeLegacyControl(t.Context(), commit, 1, &image, nil))
+	baseline, err := state.ScalarBaseline(commit, 1)
+	require.NoError(t, err)
 	c := raftbootstrap.BaselineContext{Version: raftbootstrap.BaselineVersion, Identity: spec.Intent.Identity,
 		OperationID: raftbootstrap.OperationID{9}, Configuration: spec.Intent.Baseline, Minimum: spec.Intent.Minimum,
-		CommitIndex: commit, CommitTerm: 1, Watermark: 42, DataDigest: raftbootstrap.Digest{8}}
+		CommitIndex: commit, CommitTerm: 1, Watermark: 42, DataDigest: baseline.DataDigest}
 	configurationDigest, err := raftbootstrap.ConfigurationDigest(c.Configuration)
 	require.NoError(t, err)
 	signer, ok := spec.Config.ClientTLS.Certificates[0].PrivateKey.(crypto.Signer)
@@ -264,6 +267,7 @@ func TestPreparedTSOExplicitFirstActivation(t *testing.T) {
 	require.Error(t, unready.RecoverNamespaceConfiguration(7, []uint64{spec.Config.Local.Member + 1}))
 	sm, err := clusterbootstrap.NewPreparedTSOStateMachine(st, nil, c.Identity, nil)
 	require.NoError(t, err)
+	preparedSnapshot := tsoPreflightCandidate(t, sm, c.Identity, 10, "", 42)
 	command := raftbootstrap.ActivationCommand{Manifest: manifest, Witness: raftbootstrap.Witness{
 		Cluster: c.Identity.Cluster, Group: c.Identity.Group, ConfigurationIndex: 1, ConfigurationDigest: configurationDigest}}
 	preparedImage, err := store.ProbeBootstrapBaseline(t.Context(), st)
@@ -291,6 +295,18 @@ func TestPreparedTSOExplicitFirstActivation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), policy.ActivationIndex)
 	require.Equal(t, uint64(42), sm.AllocationFloor())
+	t.Run("prepared snapshot cannot erase activation", func(t *testing.T) {
+		spec.Dir = t.TempDir()
+		spec.Files = raftbootstrap.NewStore(spec.Dir)
+		intent := spec.Intent
+		intent.Floor = raftbootstrap.Floor{ActivationIndex: policy.ActivationIndex, Generation: policy.Generation}
+		projection := raftbootstrap.Policy{Identity: c.Identity, BaselineDigest: policy.BaselineDigest, Minimum: c.Minimum, Floor: intent.Floor}
+		require.NoError(t, spec.Files.Publish(intent, raftbootstrap.Evidence{Identity: &c.Identity, BaselineDigest: &policy.BaselineDigest, RaftState: raftbootstrap.Intact, Policy: &projection}))
+		spec.Intent.Floor = raftbootstrap.Floor{} // startup's pre-activation view
+		checkTSOPreparedPreflight(t, spec, st, preparedSnapshot, kv.ErrTSODurableBacking)
+		require.ErrorIs(t, sm.RestoreAt(10, bytes.NewReader(preparedSnapshot)), kv.ErrTSODurableBacking)
+		require.NoError(t, kv.ValidateRecoveredActivationReceipt(t.Context(), requireRestartType[kv.BootstrapMetadataReader](t, st), prepared, 8, receipt.Entry))
+	})
 	changes, err = sm.ApplyChangesAdmission(payload)
 	require.NoError(t, err)
 	require.False(t, changes, "already-active rejection must not revoke healthy sessions")
@@ -298,6 +314,38 @@ func TestPreparedTSOExplicitFirstActivation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = clusterbootstrap.NewPreparedTSOStateMachine(st, nil, c.Identity, proof)
 	require.Error(t, err, "explicit preparation cannot replace active policy")
+}
+
+func TestTSOPreparedImageBelowPersistedActivationFloor(t *testing.T) {
+	spec, _, st, _ := preparedTSOFixture(t, 7)
+	sm, err := clusterbootstrap.NewProtectedTSOStateMachine(st, nil, spec.Intent.Identity)
+	require.NoError(t, err)
+	spec.Intent.Floor = raftbootstrap.Floor{}
+	image := tsoPreflightCandidate(t, sm, spec.Intent.Identity, 10, "", 42)
+	checkTSOPreparedPreflight(t, spec, st, image, raftbootstrap.ErrInconsistent)
+}
+
+func TestTSOV1ReceiveChecksWALBaselineWithMatchingLocalPolicy(t *testing.T) {
+	spec, _, policy := protectedTSOFixture(t, t.TempDir())
+	policy.BaselineDigest[0] ^= 1
+	st := protectedTSOStore(t)
+	state := seedProtectedTSO(t, st, policy)
+	image := tsoPreflightCandidate(t, state, policy.Identity, 10, "", 0)
+	checkTSOPreparedPreflight(t, spec, st, image, raftbootstrap.ErrInconsistent)
+}
+
+func checkTSOPreparedPreflight(t *testing.T, spec *clusterbootstrap.GroupBootstrapSpec, st store.MVCCStore, image []byte, want error) {
+	t.Helper()
+	sm, err := clusterbootstrap.NewProtectedTSOStateMachine(st, nil, spec.Intent.Identity)
+	require.NoError(t, err)
+	peers := []etcd.Peer{{ID: "n1", NodeID: spec.Config.Local.Member, Address: spec.Config.Local.Address}}
+	transport := etcd.NewGRPCTransport(peers)
+	t.Cleanup(func() { require.NoError(t, transport.Close()) })
+	startup, err := clusterbootstrap.NewProtectedTSOStartup(spec, st, sm, spec.Domain, nil)(
+		raftengine.FactoryConfig{DataDir: spec.Dir, LocalID: "n1", LocalAddress: spec.Config.Local.Address}, transport)
+	require.NoError(t, err)
+	t.Cleanup(startup.Close)
+	require.ErrorIs(t, startup.ValidateReceivedSnapshot(peers, etcd.SnapshotCut{Index: 10, Term: 2}, bytes.NewReader(image)), want)
 }
 
 func TestPreparedTSORecoveryRejectsFreshNativeSource(t *testing.T) {
@@ -315,10 +363,11 @@ func TestPreparedTSORecoveryRejectsFreshNativeSource(t *testing.T) {
 			if version == "wrong-v2" {
 				expected.PreparationDigest = raftbootstrap.Digest{99}
 			}
+			dir := t.TempDir()
 			called := false
 			engine, err := etcd.Open(t.Context(), etcd.OpenConfig{GroupID: noderuntime.DedicatedTSORaftGroupID,
 				NodeID: spec.Config.Local.Member, LocalID: "n1", LocalAddress: spec.Config.Local.Address,
-				DataDir: t.TempDir(), Bootstrap: true, StateMachine: sm, NativeIdentity: &expected, NativeAdmission: domain.Admission,
+				DataDir: dir, Bootstrap: true, StateMachine: sm, NativeIdentity: &expected, NativeAdmission: domain.Admission,
 				RecoveredAdmission: func(state etcd.RecoveredState) error {
 					called = true
 					return clusterbootstrap.ValidateProtectedTSORecovery(sm, expected, state)
@@ -326,8 +375,16 @@ func TestPreparedTSORecoveryRejectsFreshNativeSource(t *testing.T) {
 			if engine != nil {
 				require.NoError(t, engine.Close())
 			}
-			require.Equal(t, version == "v1", called, "v2 must be migrated, never bootstrapped from an empty source")
-			require.ErrorIs(t, err, etcd.ErrWALIdentity)
+			require.False(t, called, "fresh state must refuse before publishing native recovery")
+			if version == "v1" {
+				require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+				require.ErrorContains(t, err, "checkpoint preparation differs from WAL identity")
+			} else {
+				require.ErrorIs(t, err, etcd.ErrWALIdentity)
+			}
+			segments, globErr := filepath.Glob(filepath.Join(dir, "wal", "*.wal"))
+			require.NoError(t, globErr)
+			require.Empty(t, segments, "a failed bootstrap must not create a WAL")
 			key, keyErr := kv.BootstrapPolicyMetadataKey(spec.Intent.Identity)
 			require.NoError(t, keyErr)
 			metadata, ok := st.(store.RaftControlMetadataStore)

@@ -38,25 +38,29 @@ func (opts ExportVersionsOptions) retiredOrReclaimed(version MVCCVersion) (bool,
 	return opts.retirement.retired(version.Key, version.Value, version.CommitTS, version.adoptionEpoch)
 }
 
-func (state versionRetirementState) reclamationOptions(jobID uint64, id string) (ExportVersionsOptions, error) {
+// A nil page means the committed record requires no further physical work.
+func (state versionRetirementState) reclamationOptions(jobID uint64, id string) (*ExportVersionsOptions, error) {
 	for _, entry := range state.records {
 		if entry.record.ID != id || entry.record.JobID != jobID {
 			continue
 		}
 		if entry.match == nil {
-			return ExportVersionsOptions{}, errors.WithStack(ErrVersionRetirementUnavailable)
+			return nil, errors.WithStack(ErrVersionRetirementUnavailable)
 		}
-		return ExportVersionsOptions{
+		if entry.record.NoReclaim || state.reclamation[id].Done {
+			return nil, nil
+		}
+		return &ExportVersionsOptions{
 			StartKey: entry.record.StartKey, EndKey: entry.record.EndKey,
 			MaxCommitTSInclusive: entry.record.CommitCeiling, ReadTS: math.MaxUint64,
-			AcceptVersion: entry.match, includeRetired: true,
+			ExcludeLegacyAliases: true, AcceptVersion: entry.match, includeRetired: true,
 			reclamation: &versionRetirementReclamation{epoch: entry.record.Epoch, current: state.adoptionEpoch},
 			MaxVersions: retirementReclaimPageVersions, MaxBytes: retirementReclaimPageBytes,
 			MaxScannedBytes: retirementReclaimPageBytes,
 			Cursor:          bytes.Clone(state.reclamation[id].NextCursor),
 		}, nil
 	}
-	return ExportVersionsOptions{}, errors.WithStack(ErrVersionRetirementUnavailable)
+	return nil, errors.WithStack(ErrVersionRetirementUnavailable)
 }
 
 func (state *versionRetirementState) recordReclamation(id string, result CleanupVersionsResult) {
@@ -80,14 +84,17 @@ func (s *pebbleStore) ReclaimVersionRetirement(ctx context.Context, jobID uint64
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if s.db == nil {
+		return CleanupVersionsResult{}, s.unavailableDBError()
+	}
 	opts, err := s.versionRetirement.reclamationOptions(jobID, id)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if s.versionRetirement.reclamation[id].Done {
+	if opts == nil {
 		return CleanupVersionsResult{Done: true}, nil
 	}
-	exported, err := s.exportVersionsFromLocked(ctx, s.db, opts, true)
+	exported, err := s.exportVersionsFromLocked(ctx, s.db, *opts, true)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
@@ -112,14 +119,14 @@ func (s *mvccStore) ReclaimVersionRetirement(ctx context.Context, jobID uint64, 
 	defer s.applyMu.Unlock()
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
-	opts, err := s.versionRetirement.reclamationOptions(jobID, id)
+	page, err := s.versionRetirement.reclamationOptions(jobID, id)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if s.versionRetirement.reclamation[id].Done {
+	if page == nil {
 		return CleanupVersionsResult{Done: true}, nil
 	}
-	opts = normalizeExportVersionsOptions(opts)
+	opts := normalizeExportVersionsOptions(*page)
 	pos, err := decodeExportCursorForOptions(opts)
 	if err != nil {
 		return CleanupVersionsResult{}, err
