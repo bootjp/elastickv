@@ -107,6 +107,11 @@ func verifyMVCCLearnerEnrollment(id string, enrollment mvccLearnerEnrollment) er
 	if auth, err := loadMVCCRaftPeerAuthentication(trust, enrollment.Request.Group, peer); err != nil || auth == nil {
 		return errors.Join(errors.New("learner enrollment requires the pinned local Raft signing key"), err)
 	}
+	for _, voter := range enrollment.Voters {
+		if _, ok := trust.Members[voter]; !ok {
+			return errors.New("initial learner voter has no independent Raft signing key")
+		}
+	}
 	return nil
 }
 
@@ -122,7 +127,7 @@ func provisionMVCCLearnerEnrollment(dir, provision, id, raftAddress, protectedPe
 	if protectedPeers != "" {
 		return provisionProtectedLearner(dir, provision, id, raftAddress, protectedPeers, owner, enrollment)
 	}
-	return errors.WithStack(etcd.ProvisionMVCCLearner(context.Background(), dir, provision, owner, enrollment.Request, enrollment.Activation, enrollment.SenderGenerations))
+	return errors.WithStack(etcd.ProvisionMVCCLearner(context.Background(), dir, provision, owner, enrollment))
 }
 
 func provisionProtectedLearner(dir, provision, id, raftAddress, protectedPeers string, owner *etcd.RaftDirectoryOwnership, enrollment mvccLearnerEnrollment) error {

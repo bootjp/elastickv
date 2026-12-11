@@ -50,6 +50,7 @@ type mvccWALRecoveryReceipt struct {
 	Activation     raftengine.AppliedEntryIdentity
 	Enrollment     raftengine.LearnerSnapshotRequest `json:",omitzero"`
 	WaitingSenders [32]byte                          `json:",omitzero"`
+	WaitingVoters  [32]byte                          `json:",omitzero"`
 	Protected      WALIdentity                       `json:",omitzero"`
 	LearnerFloor   raftbootstrap.Floor               `json:",omitzero"`
 	LearnerMember  raftbootstrap.Member              `json:",omitzero"`
@@ -95,7 +96,7 @@ func (r mvccWALRecoveryReceipt) validEnrollmentScope() bool {
 		return false
 	}
 	if r.Enrollment.Peer == 0 {
-		return r.WaitingSenders == [32]byte{} && r.noProtectedLearnerScope()
+		return r.WaitingSenders == [32]byte{} && r.WaitingVoters == [32]byte{} && r.noProtectedLearnerScope()
 	}
 	if !r.validLearnerEnrollment() {
 		return false
@@ -123,7 +124,7 @@ func (r mvccWALRecoveryReceipt) noProtectedLearnerScope() bool {
 
 func (r mvccWALRecoveryReceipt) matchesEnrollment(s mvccWALRecoveryReceipt) bool {
 	return r.Protected == s.Protected && r.Enrollment == s.Enrollment &&
-		r.WaitingSenders == s.WaitingSenders && r.LearnerFloor == s.LearnerFloor && r.LearnerMember == s.LearnerMember
+		r.WaitingSenders == s.WaitingSenders && r.WaitingVoters == s.WaitingVoters && r.LearnerFloor == s.LearnerFloor && r.LearnerMember == s.LearnerMember
 }
 
 func (r mvccWALRecoveryReceipt) verify(keyID string, key [sha256.Size]byte, expected mvccWALRecoveryBinding,

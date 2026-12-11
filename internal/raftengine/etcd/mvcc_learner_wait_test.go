@@ -79,7 +79,7 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
 	a := raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}}
 	if !restarting {
-		require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, request, a, nil))
+		require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, raftengine.MVCCLearnerEnrollment{Request: request, Activation: a, Voters: []uint64{1}}))
 	}
 	leader, follower := waitingLearnerPeerKeys(t, request)
 
@@ -298,4 +298,84 @@ func (s waitingLearnerPowerCutStore) RestoreRaftSnapshotCandidateTail(r io.Reade
 		stopSnapshotCrashProcess()
 		return complete()
 	})
+}
+
+func TestWaitingLearnerWithoutTrustedVotersRejectsSnapshot(t *testing.T) {
+	waiting := mvccWaitingLearner{
+		request: raftengine.LearnerSnapshotRequest{Peer: 2, Minimum: 21},
+		peers:   map[uint64][32]byte{1: {}},
+	}
+	message := raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2),
+		Snapshot: &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(21), ConfState: &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}},
+		}},
+	}
+	require.False(t, waiting.admits(message), "the snapshot configuration cannot authorize its own sender")
+}
+
+func TestWaitingLearnerVoterAuthority(t *testing.T) {
+	participation := [32]byte{2}
+	waiting := mvccWaitingLearner{
+		request: raftengine.LearnerSnapshotRequest{Peer: 2, Minimum: 21, Participation: participation},
+		peers:   map[uint64][32]byte{1: {}, 3: {3}},
+		voters:  []uint64{1},
+	}
+	for _, tc := range []struct {
+		name   string
+		from   uint64
+		voters []uint64
+		ok     bool
+	}{
+		{name: "provisioned voter", from: 1, voters: []uint64{1}, ok: true},
+		{name: "provisioned voter absent from candidate", from: 1, voters: []uint64{3}},
+		{name: "known learner listed as voter in candidate", from: 3, voters: []uint64{1, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := raftpb.Message{
+				Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(tc.from), To: proto.Uint64(2),
+				Snapshot: &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+					Index: proto.Uint64(21), ConfState: &raftpb.ConfState{Voters: tc.voters, Learners: []uint64{2}},
+				}},
+			}
+			err := waiting.verifyPeerParticipation(msg, mvccPeerParticipation{From: waiting.peers[tc.from], To: participation})
+			if tc.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errMVCCPeerParticipation)
+		})
+	}
+	heartbeat := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(3), To: proto.Uint64(2)}
+	require.ErrorIs(t, waiting.verifyPeerParticipation(heartbeat, mvccPeerParticipation{From: [32]byte{3}, To: participation}), errMVCCPeerParticipation)
+}
+
+func TestWaitingLearnerVoterRosterBoundToProvision(t *testing.T) {
+	dir, provisionDir := t.TempDir(), t.TempDir()
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	enrollment := raftengine.MVCCLearnerEnrollment{
+		Request: raftengine.LearnerSnapshotRequest{Group: 7, Peer: 2, Lineage: [16]byte{1},
+			AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}},
+		Activation: raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}},
+	}
+	for _, voters := range [][]uint64{nil, {0}, {2}, {1, 1}} {
+		enrollment.Voters = voters
+		require.ErrorIs(t, ProvisionMVCCLearner(t.Context(), dir, provisionDir, owner, enrollment), errMVCCLearnerVoterRoster)
+		require.NoDirExists(t, filepath.Join(dir, mvccLearnerInitialWAL))
+	}
+	enrollment.Voters = []uint64{1, 5}
+	require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provisionDir, owner, enrollment))
+	path := mvccProvisionFile(provisionDir, enrollment.Request.Group)
+	provision, err := readMVCCProvision(path)
+	require.NoError(t, err)
+	_, err = verifyMVCCProvision(provision, enrollment.Request.Group, enrollment.Request.Peer)
+	require.NoError(t, err)
+	provision.Voters = []uint64{5, 1}
+	_, err = verifyMVCCProvision(provision, enrollment.Request.Group, enrollment.Request.Peer)
+	require.NoError(t, err)
+	provision.Voters = []uint64{1, 3}
+	_, err = verifyMVCCProvision(provision, enrollment.Request.Group, enrollment.Request.Peer)
+	require.ErrorContains(t, err, "voter roster differs from its authenticated provision")
 }

@@ -39,6 +39,9 @@ type MVCCLearnerEnrollment struct {
 	Request           LearnerSnapshotRequest
 	Activation        AppliedEntryIdentity
 	SenderGenerations map[uint64][32]byte
+	// Voters is the administrator's independent initial sender roster for
+	// an unprotected group. It is not taken from the received snapshot.
+	Voters []uint64 `json:",omitempty"`
 }
 
 type protectedLearnerControllerKey struct{}

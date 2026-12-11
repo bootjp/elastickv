@@ -23,6 +23,7 @@ type mvccRecoveryProvision struct {
 	Receipt           mvccWALRecoveryReceipt
 	Introduced        [32]byte
 	SenderGenerations map[uint64][32]byte `json:",omitempty"`
+	Voters            []uint64            `json:",omitempty"`
 }
 
 type mvccWALIntroduction struct {
@@ -185,6 +186,10 @@ func verifyMVCCProvision(provision mvccRecoveryProvision, group, replica uint64)
 	senders, err := waitingLearnerSenderDigest(provision.SenderGenerations)
 	if err != nil || senders != provision.Receipt.WaitingSenders {
 		return c, errors.Join(errors.New("MVCC learner sender generations differ from their authenticated provision"), err)
+	}
+	voters, err := waitingLearnerVoterDigest(replica, provision.Voters)
+	if err != nil || voters != provision.Receipt.WaitingVoters {
+		return c, errors.Join(errors.New("MVCC learner voter roster differs from its authenticated provision"), err)
 	}
 	return c, nil
 }

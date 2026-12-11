@@ -16,6 +16,7 @@ import (
 )
 
 var errMVCCLearnerWaiting = errors.New("Raft learner is waiting for its first authenticated snapshot")
+var errMVCCLearnerVoterRoster = errors.New("initial MVCC learner requires a valid independently provisioned voter roster")
 
 func (r mvccWALRecoveryReceipt) validLearnerEnrollment() bool {
 	p := r.Enrollment
@@ -43,9 +44,9 @@ func (r mvccWALRecoveryReceipt) learnerWALIdentity() *WALIdentity {
 // ProvisionMVCCLearner stages only the empty native WAL. The independent
 // provision is synced before startup may publish that WAL under its final name.
 func ProvisionMVCCLearner(ctx context.Context, dir, provisionDir string, owner *RaftDirectoryOwnership,
-	request raftengine.LearnerSnapshotRequest, activation raftengine.AppliedEntryIdentity, senderGenerations map[uint64][32]byte,
+	enrollment raftengine.MVCCLearnerEnrollment,
 ) error {
-	return provisionMVCCLearner(ctx, dir, provisionDir, owner, request, activation, senderGenerations, MVCCProtectedLearnerBaseline{})
+	return provisionMVCCLearner(ctx, dir, provisionDir, owner, enrollment, MVCCProtectedLearnerBaseline{})
 }
 
 func ProvisionProtectedMVCCLearner(ctx context.Context, dir, provisionDir string, owner *RaftDirectoryOwnership,
@@ -55,12 +56,13 @@ func ProvisionProtectedMVCCLearner(ctx context.Context, dir, provisionDir string
 	if baseline.identity == (WALIdentity{}) {
 		return errors.New("protected learner provisioning requires a verified signed group baseline")
 	}
-	return provisionMVCCLearner(ctx, dir, provisionDir, owner, request, activation, senderGenerations, baseline)
+	return provisionMVCCLearner(ctx, dir, provisionDir, owner, raftengine.MVCCLearnerEnrollment{
+		Request: request, Activation: activation, SenderGenerations: senderGenerations,
+	}, baseline)
 }
 
 func provisionMVCCLearner(ctx context.Context, dir, provisionDir string, owner *RaftDirectoryOwnership,
-	request raftengine.LearnerSnapshotRequest, activation raftengine.AppliedEntryIdentity, senderGenerations map[uint64][32]byte,
-	baseline MVCCProtectedLearnerBaseline,
+	enrollment raftengine.MVCCLearnerEnrollment, baseline MVCCProtectedLearnerBaseline,
 ) error {
 	if owner == nil {
 		return errors.New("MVCC learner provisioning requires exclusive directory ownership")
@@ -71,36 +73,35 @@ func provisionMVCCLearner(ctx context.Context, dir, provisionDir string, owner *
 	if err := verifyExternalMVCCProvisionDirectory(dir, provisionDir); err != nil {
 		return err
 	}
+	request := enrollment.Request
 	receipt := mvccWALRecoveryReceipt{
 		Binding:    mvccWALRecoveryBinding{Group: request.Group, Replica: request.Peer, Lineage: request.Lineage},
-		Activation: activation, Enrollment: request,
+		Activation: enrollment.Activation, Enrollment: request,
 		Protected: baseline.identity, LearnerFloor: baseline.floor, LearnerMember: baseline.member,
 	}
-	if err := validateInitialLearnerEnrollment(receipt, senderGenerations); err != nil {
+	if err := validateInitialLearnerEnrollment(receipt, enrollment); err != nil {
 		return err
 	}
 	if err := requireUnusedMVCCLearnerDirectory(dir, provisionDir, request.Group); err != nil {
 		return err
 	}
-	var err error
-	receipt.WaitingSenders, err = waitingLearnerSenderDigest(senderGenerations)
-	if err != nil {
+	if err := receipt.bindWaitingLearnerSenders(enrollment); err != nil {
 		return err
 	}
 	observed, err := stageInitialLearnerWAL(ctx, dir, receipt)
 	if err != nil {
 		return err
 	}
-	return writeInitialLearnerProvision(provisionDir, receipt, observed, senderGenerations)
+	return writeInitialLearnerProvision(provisionDir, receipt, observed, enrollment)
 }
 
-func validateInitialLearnerEnrollment(receipt mvccWALRecoveryReceipt, senderGenerations map[uint64][32]byte) error {
+func validateInitialLearnerEnrollment(receipt mvccWALRecoveryReceipt, enrollment raftengine.MVCCLearnerEnrollment) error {
 	// Validate the static scope before creating anything in the data directory.
 	if !receipt.validLearnerEnrollment() || !receipt.validEnrollmentScope() ||
 		receipt.Activation.Index == 0 || receipt.Activation.Term == 0 || receipt.Activation.Digest == [32]byte{} {
 		return errors.New("invalid initial MVCC learner enrollment")
 	}
-	for peer, generation := range senderGenerations {
+	for peer, generation := range enrollment.SenderGenerations {
 		if peer == 0 || peer == receipt.Enrollment.Peer || generation == [32]byte{} {
 			return errors.New("invalid waiting learner sender generation")
 		}
@@ -108,15 +109,46 @@ func validateInitialLearnerEnrollment(receipt mvccWALRecoveryReceipt, senderGene
 	return nil
 }
 
-func writeInitialLearnerProvision(provisionDir string, receipt mvccWALRecoveryReceipt, observed mvccWALRecoveryBoundary, senderGenerations map[uint64][32]byte) error {
+func (r *mvccWALRecoveryReceipt) bindWaitingLearnerSenders(enrollment raftengine.MVCCLearnerEnrollment) (err error) {
+	if r.Protected == (WALIdentity{}) && len(enrollment.Voters) == 0 {
+		return errMVCCLearnerVoterRoster
+	}
+	r.WaitingSenders, err = waitingLearnerSenderDigest(enrollment.SenderGenerations)
+	if err != nil {
+		return err
+	}
+	r.WaitingVoters, err = waitingLearnerVoterDigest(r.Enrollment.Peer, enrollment.Voters)
+	return err
+}
+
+func waitingLearnerVoterDigest(local uint64, voters []uint64) ([32]byte, error) {
+	if len(voters) == 0 {
+		return [32]byte{}, nil
+	}
+	ids := slices.Clone(voters)
+	slices.Sort(ids)
+	for i, id := range ids {
+		if id == 0 || id == local || (i != 0 && id == ids[i-1]) {
+			return [32]byte{}, errors.WithStack(errMVCCLearnerVoterRoster)
+		}
+	}
+	body, err := json.Marshal(ids)
+	if err != nil {
+		return [32]byte{}, errors.WithStack(err)
+	}
+	return sha256.Sum256(body), nil
+}
+
+func writeInitialLearnerProvision(provisionDir string, receipt mvccWALRecoveryReceipt, observed mvccWALRecoveryBoundary, enrollment raftengine.MVCCLearnerEnrollment) error {
 	request := receipt.Enrollment
 	provision, err := newInitialMVCCProvision(request.Group, request.Peer, request.Lineage, receipt.Activation, observed, request)
 	if err != nil {
 		return err
 	}
-	provision.SenderGenerations = senderGenerations
+	provision.SenderGenerations = enrollment.SenderGenerations
+	provision.Voters = enrollment.Voters
 	provision.Receipt.Protected, provision.Receipt.LearnerFloor, provision.Receipt.LearnerMember = receipt.Protected, receipt.LearnerFloor, receipt.LearnerMember
-	provision.Receipt.WaitingSenders = receipt.WaitingSenders
+	provision.Receipt.WaitingSenders, provision.Receipt.WaitingVoters = receipt.WaitingSenders, receipt.WaitingVoters
 	provision.Receipt.Tag, err = provision.Receipt.tag(provision.Key)
 	if err != nil {
 		return err
@@ -158,7 +190,15 @@ type mvccWaitingLearner struct {
 	request    raftengine.LearnerSnapshotRequest
 	activation raftengine.AppliedEntryIdentity
 	peers      map[uint64][32]byte
+	voters     []uint64
 	protected  raftengine.ProtectedLearnerSnapshotScope
+}
+
+func hasWaitingLearnerVoter(voters []uint64, peers map[uint64][32]byte, auth *MVCCPeerAuthentication) bool {
+	return slices.ContainsFunc(voters, func(id uint64) bool {
+		_, reachable := peers[id]
+		return reachable && len(auth.peers[id]) != 0
+	})
 }
 
 func (w mvccWaitingLearner) verifyCandidate(candidate StateMachine, index uint64, native raftengine.NativeConfiguration) error {
@@ -186,6 +226,11 @@ func (w mvccWaitingLearner) verifyCandidate(candidate StateMachine, index uint64
 }
 
 func (w mvccWaitingLearner) admits(msg raftpb.Message) bool {
+	// Protected traffic must already carry a live voter grant. The
+	// unprotected path uses the roster authenticated by the local provision.
+	if w.protected.PolicyActivationIndex == 0 && !slices.Contains(w.voters, msg.GetFrom()) {
+		return false
+	}
 	if msg.GetType() == raftpb.MsgHeartbeat {
 		return msg.GetCommit() == 0
 	}
@@ -193,7 +238,7 @@ func (w mvccWaitingLearner) admits(msg raftpb.Message) bool {
 		metadata := msg.GetSnapshot().GetMetadata()
 		conf := metadata.GetConfState()
 		id := w.request.Peer
-		if w.protected.PolicyActivationIndex != 0 && !slices.Contains(conf.GetVoters(), msg.GetFrom()) {
+		if !slices.Contains(conf.GetVoters(), msg.GetFrom()) {
 			return false
 		}
 		return metadata.GetIndex() >= w.request.Minimum && slices.Contains(conf.GetLearners(), id) &&

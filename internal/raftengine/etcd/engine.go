@@ -804,7 +804,10 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		snapshotEvery: snapshotEveryFromEnv(),
 		maxWALFiles:   maxWALFilesFromEnv(),
 	}
-	engine.configureWaitingLearner(prepared)
+	if err := engine.configureWaitingLearner(prepared); err != nil {
+		_ = closePersist(prepared.disk.Persist)
+		return nil, err
+	}
 	if err := engine.configureOpenRecovery(prepared, initialApplied, rawNodeApplied); err != nil {
 		_ = closePersist(prepared.disk.Persist)
 		return nil, err
@@ -840,22 +843,29 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	return openedEngine, nil
 }
 
-func (e *Engine) configureWaitingLearner(prepared preparedOpenState) {
-	if j := prepared.cfg.mvccWALJournal; j != nil && j.current.waitingLearner() {
-		senders := make(map[uint64][32]byte, len(prepared.peers))
-		for _, peer := range prepared.peers {
-			if peer.NodeID != prepared.cfg.NodeID {
-				senders[peer.NodeID] = j.introduction.provision.SenderGenerations[peer.NodeID]
-			}
-		}
-		e.awaitingMVCCLearner.Store(&mvccWaitingLearner{
-			request: j.current.Enrollment, activation: j.current.Activation, peers: senders,
-			protected: raftengine.ProtectedLearnerSnapshotScope{
-				Baseline: j.current.Protected.BaselineDigest, Preparation: j.current.Protected.PreparationDigest,
-				PolicyActivationIndex: j.current.LearnerFloor.ActivationIndex, MinimumPolicyGeneration: j.current.LearnerFloor.Generation,
-				MemberAddress: j.current.LearnerMember.Address, MemberKey: j.current.LearnerMember.PublicKeyDigest},
-		})
+func (e *Engine) configureWaitingLearner(prepared preparedOpenState) error {
+	j := prepared.cfg.mvccWALJournal
+	if j == nil || !j.current.waitingLearner() {
+		return nil
 	}
+	provision := j.introduction.provision
+	senders := make(map[uint64][32]byte, len(prepared.peers))
+	for _, peer := range prepared.peers {
+		if peer.NodeID != prepared.cfg.NodeID {
+			senders[peer.NodeID] = provision.SenderGenerations[peer.NodeID]
+		}
+	}
+	if j.current.Protected == (WALIdentity{}) && !hasWaitingLearnerVoter(provision.Voters, senders, prepared.cfg.peerMVCCAuth) {
+		return errors.WithStack(errMVCCLearnerVoterRoster)
+	}
+	e.awaitingMVCCLearner.Store(&mvccWaitingLearner{
+		request: j.current.Enrollment, activation: j.current.Activation, peers: senders, voters: slices.Clone(provision.Voters),
+		protected: raftengine.ProtectedLearnerSnapshotScope{
+			Baseline: j.current.Protected.BaselineDigest, Preparation: j.current.Protected.PreparationDigest,
+			PolicyActivationIndex: j.current.LearnerFloor.ActivationIndex, MinimumPolicyGeneration: j.current.LearnerFloor.Generation,
+			MemberAddress: j.current.LearnerMember.Address, MemberKey: j.current.LearnerMember.PublicKeyDigest},
+	})
+	return nil
 }
 
 func (e *Engine) configureOpenRecovery(prepared preparedOpenState, initialApplied, rawNodeApplied uint64) error {
