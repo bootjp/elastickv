@@ -101,22 +101,26 @@ func TestNativeGrantEnablesOnlyCatchupOnItsPhysicalConnection(t *testing.T) {
 func TestRemoteLearnerGrantRequiresTrustedRoles(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name    string
-		voters  []uint64
-		learner uint64
+		name       string
+		state      raftbootstrap.ConfState
+		extraVoter bool
 	}{
-		{name: "remote issuer is a learner", voters: []uint64{2}, learner: 1},
-		{name: "local candidate is a voter", voters: []uint64{1, 2}},
+		{
+			name: "remote issuer is a learner", extraVoter: true,
+			state: raftbootstrap.ConfState{Voters: []uint64{3}, Learners: []uint64{1, 2}},
+		},
+		{name: "local candidate is a voter", state: raftbootstrap.ConfState{Voters: []uint64{1, 2}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setupNative(t, fixtureOptions{clientState: Prejoin, learner: true, inMemory: true, grants: &testGrantRuntime{}})
 			view, ok := f.client.GroupProjection(testGroup)
 			require.True(t, ok)
 			view.Generation++
-			view.Configuration.State.Voters = tc.voters
-			view.Configuration.State.Learners = nil
-			if tc.learner != 0 {
-				view.Configuration.State.Learners = []uint64{tc.learner}
+			view.Configuration.State = tc.state
+			if tc.extraVoter {
+				view.Configuration.Members = append(view.Configuration.Members, raftbootstrap.Member{
+					ID: 3, Address: "voter.test:9002", PublicKeyDigest: raftbootstrap.Digest{3},
+				})
 			}
 			require.NoError(t, f.client.UpdateGroup(view))
 

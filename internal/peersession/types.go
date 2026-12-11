@@ -228,6 +228,8 @@ type OwnedGrant struct {
 // GrantAuthorizer is the trusted runtime policy owner. IssueGrant must fence
 // leadership and the candidate against current applied state. AcceptGrant must
 // verify G, D and their binding to the exact request, nonces and TLS transcript.
+// When a prejoin candidate is absent from the trusted configuration, both
+// RequestGrant and AcceptGrant must bind it to independently recovered local enrollment.
 // RecheckGrant validates the same owned grant against locally current authority,
 // including before confirmation. It may run concurrently on active streams.
 // All callbacks run outside the peer-session mutex and must honor cancellation.
