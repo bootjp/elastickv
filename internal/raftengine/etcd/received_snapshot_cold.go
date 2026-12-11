@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"path/filepath"
 	"slices"
 
@@ -30,7 +31,6 @@ func (p *ReceivedSnapshotOpen) openDisk(cfg OpenConfig) (*diskState, error) {
 		}
 	}
 	s := p.selected
-	s.payload = p.payload
 	if err := guardReceivedMarker(cfg.StateMachine, s.hardState.GetCommit()); err != nil {
 		return nil, err
 	}
@@ -45,18 +45,25 @@ func (p *ReceivedSnapshotOpen) openDisk(cfg OpenConfig) (*diskState, error) {
 	if err = guardReceivedMarker(cfg.StateMachine, p.CommitIndex()); err != nil {
 		return nil, err
 	}
+	if err := p.verifyPaths(); err != nil {
+		return nil, err
+	}
 	disk, err := diskFromReceivedSelection(zap.NewNop(), s, filepath.Join(dir, snapDirName), applied, origin)
 	s.w = nil // diskFromReceivedSelection consumes or closes the writer
 	return disk, err
 }
 
 func (p *ReceivedSnapshotOpen) recoverSelectedFSM(cfg OpenConfig, image *baselineWALImage, fsmDir string) (uint64, bool, error) {
-	var applied uint64
-	if p.Pending() {
-		if err := p.restoreSelectedPending(cfg, fsmDir); err != nil {
-			return 0, false, err
+	p.selected.payload = p.payload
+	if !p.Pending() {
+		if j := cfg.mvccWALJournal; j != nil && j.current.Binding != j.certificate.binding {
+			return p.selected.recoverPinnedMVCCGeneration(cfg, image, p.walMetadata, j.current.Boundary)
 		}
-		applied = p.SnapshotIndex()
+		return recoverWALSnapshot(zap.NewNop(), p.selected, image, filepath.Join(cfg.DataDir, walDirName), fsmDir,
+			cfg.StateMachine, cfg.ColdStartObserver, cfg.namespaceRecovery, nil, authenticatedMVCCStartupReceipt(cfg), p.CommitIndex())
+	}
+	if err := p.restoreSelectedPending(cfg, fsmDir); err != nil {
+		return 0, false, err
 	}
 	index, handled, err := recoverVerifiedNamespace(p.selected, image, cfg.DataDir, cfg.namespaceRecovery)
 	if err != nil {
@@ -66,10 +73,56 @@ func (p *ReceivedSnapshotOpen) recoverSelectedFSM(cfg OpenConfig, image *baselin
 	if handled {
 		return index, false, nil
 	}
-	if !p.Pending() {
-		return restoreSnapshotWithOrigin(cfg.StateMachine, p.selected, p.CommitIndex(), fsmDir, cfg.ColdStartObserver, zap.NewNop())
+	return p.SnapshotIndex(), false, nil
+}
+
+func (s *walRestoreState) recoverPinnedMVCCGeneration(cfg OpenConfig, image *baselineWALImage, walMetadata []byte, boundary mvccWALRecoveryBoundary) (uint64, bool, error) {
+	if err := s.verifyPinnedMVCCBoundary(walMetadata, boundary); err != nil {
+		return 0, false, err
 	}
-	return applied, false, nil
+	index, handled, err := recoverVerifiedNamespace(s, image, cfg.DataDir, cfg.namespaceRecovery)
+	if err != nil {
+		return 0, false, err
+	}
+	if handled {
+		return index, false, s.payload.verifyPath()
+	}
+	index, err = s.restorePinnedMVCCHeader(cfg.StateMachine, boundary)
+	return index, false, err
+}
+
+func (s *walRestoreState) verifyPinnedMVCCBoundary(walMetadata []byte, boundary mvccWALRecoveryBoundary) error {
+	if snapshotCut(&s.snapshot) != (SnapshotCut{Index: boundary.SnapshotIndex, Term: boundary.SnapshotTerm}) || s.hardState.GetCommit() != boundary.Commit {
+		return errors.New("Raft recovery did not select the authenticated snapshot boundary")
+	}
+	base, err := digestPinnedMVCCWALBase(context.Background(), walMetadata, &s.snapshot, s.payload)
+	if err != nil || base != boundary.BaseDigest {
+		return errors.Join(errors.New("pinned snapshot differs from authenticated WAL base"), err)
+	}
+	return s.payload.verifyPath()
+}
+
+func (s *walRestoreState) restorePinnedMVCCHeader(fsm StateMachine, boundary mvccWALRecoveryBoundary) (uint64, error) {
+	if _, err := snapshotTokenForMetadata(&s.snapshot); err != nil {
+		return 0, err
+	}
+	if s.payload.file == nil {
+		return 0, errors.New("authenticated snapshot generation requires a pinned file")
+	}
+	have, err := selectedMVCCAppliedIndex(fsm, boundary.SnapshotIndex, boundary.Commit)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.payload.verifyPath(); err != nil {
+		return 0, err
+	}
+	if err := applyVerifiedSnapshotHeader(fsm, s.payload.file, s.payload.size); err != nil {
+		return 0, err
+	}
+	if err := s.payload.verifyPath(); err != nil {
+		return 0, err
+	}
+	return have, nil
 }
 
 func (p *ReceivedSnapshotOpen) restoreSelectedPending(cfg OpenConfig, fsmDir string) error {

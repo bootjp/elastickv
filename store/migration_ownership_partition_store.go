@@ -8,7 +8,7 @@ import (
 )
 
 func (s *pebbleStore) readMigrationOwnershipPartitions() (MigrationOwnershipPartitionState, error) {
-	data, closer, err := s.db.Get(migrationOwnershipPartitionMetaKey)
+	data, closer, err := s.db.Get(s.keys.meta(migrationOwnershipPartitionMetaKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return MigrationOwnershipPartitionState{}, nil
 	}
@@ -175,7 +175,7 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 func (s *pebbleStore) persistPartitionTransition(updated MigrationOwnershipPartitionState, index uint64) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := stageSnapshotPartitions(batch, updated); err != nil {
+	if err := s.keys.stageSnapshotPartitions(batch, updated); err != nil {
 		return err
 	}
 	if err := s.stagePartitionAppliedIndex(batch, index); err != nil {
@@ -189,14 +189,14 @@ func (s *pebbleStore) persistPartitionTransition(updated MigrationOwnershipParti
 
 // Late receipt replay must never rewind the durable Raft watermark.
 func (s *pebbleStore) stagePartitionAppliedIndex(batch *pebble.Batch, index uint64) error {
-	persisted, err := readPebbleUint64(s.db, metaAppliedIndexBytes)
+	persisted, err := readPebbleUint64(s.db, s.keys.meta(metaAppliedIndexBytes))
 	if err != nil {
 		return err
 	}
 	if index < persisted {
 		index = persisted
 	}
-	return setPebbleUint64InBatch(batch, metaAppliedIndexBytes, index)
+	return setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), index)
 }
 
 var _ MigrationOwnershipPartitionStore = (*mvccStore)(nil)

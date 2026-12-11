@@ -10,7 +10,9 @@ import (
 )
 
 func TestRaftControlMetadataPrefixVisibility(t *testing.T) {
-	for name, factory := range absenceTestStores(t) {
+	stores := absenceTestStores(t)
+	stores["pebble-v2"] = func(t *testing.T) MVCCStore { return openTestMemComparableStore(t, pebbleMemComparableKeys) }
+	for name, factory := range stores {
 		t.Run(name, func(t *testing.T) {
 			s := factory(t)
 			meta := raftMetadata(t, s)
@@ -29,12 +31,16 @@ func TestRaftControlMetadataPrefixVisibility(t *testing.T) {
 			apply := raftEntryApplier(t, s).ApplyRaftEntry
 			require.NoError(t, apply(t.Context(), 1, func(ctx context.Context) error {
 				for _, key := range []string{prefix, prefix + "/1", "R/\x01"} {
-					require.NoError(t, meta.StageRaftControlMetadata(ctx, []byte(key), nil))
+					require.NoError(t, meta.StageRaftControlMetadata(ctx, []byte(key), []byte("receipt")))
 				}
 				check(ctx, prefix, true)
 				check(t.Context(), prefix, false)
 				return nil
 			}))
+			value, err := meta.ReadRaftControlMetadata(t.Context(), []byte(prefix+"/1"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("receipt"), value)
+			check(t.Context(), prefix, true)
 			require.NoError(t, apply(t.Context(), 2, func(ctx context.Context) error {
 				require.NoError(t, meta.DeleteRaftControlMetadata(ctx, []byte(prefix)))
 				check(ctx, prefix, true)

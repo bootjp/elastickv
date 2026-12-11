@@ -207,7 +207,7 @@ func TestExternalOriginNativeRequiresWALSelection(t *testing.T) {
 	require.NoError(t, closePersist(disk.Persist))
 	require.Equal(t, uint64(42), disk.LocalSnap.GetMetadata().GetIndex())
 	require.Equal(t, []raftengine.SnapshotRestoreOrigin{raftengine.SnapshotRestoreExternalRebase}, probe.origins)
-	_, _, err = restoreSnapshotWithOrigin(&originRecordingFSM{}, nil, 0, filepath.Join(dir, fsmSnapDirName), nil, nil)
+	_, _, err = restoreSnapshotWithOrigin(&originRecordingFSM{}, nil, 0, filepath.Join(dir, fsmSnapDirName), nil, nil, nil)
 	require.ErrorIs(t, err, ErrExternalSnapshotRestoreOrigin)
 }
 

@@ -15,6 +15,9 @@ func (s *pebbleStore) ExportVersions(ctx context.Context, opts ExportVersionsOpt
 	}
 	defer s.dbMu.RUnlock()
 
+	if err := s.checkMVCCReclamationScan(ctx, opts.StartKey, opts.EndKey); err != nil {
+		return ExportVersionsResult{}, err
+	}
 	return s.exportVersionsLocked(ctx, opts)
 }
 
@@ -31,10 +34,6 @@ func (s *pebbleStore) exportVersionsFromLocked(ctx context.Context, reader pebbl
 		}
 	}
 	opts = normalizeExportVersionsOptions(opts)
-	pos, err := decodeExportCursorForOptions(opts)
-	if err != nil {
-		return ExportVersionsResult{}, err
-	}
 	if opts.MaxVersions <= 0 {
 		return ExportVersionsResult{}, errors.WithStack(ErrInvalidExportBudget)
 	}
@@ -42,6 +41,13 @@ func (s *pebbleStore) exportVersionsFromLocked(ctx context.Context, reader pebbl
 		return ExportVersionsResult{}, ErrReadTSCompacted
 	}
 
+	if s.keys == pebbleMemComparableKeys {
+		return s.exportMemComparableFrom(ctx, reader, opts, checkIteratorClose)
+	}
+	pos, err := decodeExportCursorForOptions(opts)
+	if err != nil {
+		return ExportVersionsResult{}, err
+	}
 	iter, err := reader.NewIter(pebbleExportIterOptions(opts))
 	if err != nil {
 		return ExportVersionsResult{}, errors.WithStack(err)
@@ -288,7 +294,7 @@ func (s *pebbleStore) exportPebbleVersion(
 			tag = exportCursorTagEmitted
 		}
 	}
-	result.NextCursor = encodeExportCursor(userKey, commitTS, tag)
+	result.NextCursor = s.keys.encodeExportCursor(userKey, commitTS, tag)
 	if finishExportIfLimited(opts, result) {
 		result.Done = false
 		return false, nil
@@ -321,7 +327,7 @@ func (s *pebbleStore) appendExportedPebbleVersion(
 		return false, true, nil
 	}
 	if opts.AcceptVersion != nil && !opts.AcceptVersion(version.Key, version.Value) {
-		result.NextCursor = encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
+		result.NextCursor = s.keys.encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
 		if finishExportIfLimited(opts, result) {
 			result.Done = false
 			return false, false, nil
@@ -436,7 +442,7 @@ func (s *pebbleStore) commitPebbleImportAppliedIndex(appliedIndex uint64, writeO
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, appliedIndex); err != nil {
 		return err
 	}
 	return errors.WithStack(batch.Commit(writeOpts))
@@ -507,7 +513,7 @@ func (s *pebbleStore) commitPebbleImportBatch(opts ImportVersionsOptions, batchM
 		return err
 	}
 	defer unlock()
-	if err := stagePebbleAppliedIndex(batch, opts.AppliedIndex); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, opts.AppliedIndex); err != nil {
 		return err
 	}
 	if err := batch.Commit(writeOpts); err != nil {
@@ -519,13 +525,6 @@ func (s *pebbleStore) commitPebbleImportBatch(opts ImportVersionsOptions, batchM
 	return nil
 }
 
-func stagePebbleAppliedIndex(batch *pebble.Batch, appliedIndex uint64) error {
-	if appliedIndex == 0 {
-		return nil
-	}
-	return setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex)
-}
-
 func (s *pebbleStore) stageMigrationImportAck(batch *pebble.Batch, jobID, bracketID uint64, ack migrationImportAck) error {
 	acks, err := s.readMigrationImportAcks()
 	if err != nil {
@@ -535,7 +534,7 @@ func (s *pebbleStore) stageMigrationImportAck(batch *pebble.Batch, jobID, bracke
 		batchSeq: ack.batchSeq,
 		cursor:   bytes.Clone(ack.cursor),
 	}
-	return errors.WithStack(batch.Set(migrationAckMetaKeyBytes, encodeMigrationImportAcks(acks), nil))
+	return errors.WithStack(batch.Set(s.keys.meta(migrationAckMetaKeyBytes), encodeMigrationImportAcks(acks), nil))
 }
 
 func (s *pebbleStore) stageMigrationClockMetadataIfNeeded(batch *pebble.Batch, jobID, batchMax uint64) (func(), uint64, error) {
@@ -547,7 +546,7 @@ func (s *pebbleStore) stageMigrationClockMetadataIfNeeded(batch *pebble.Batch, j
 
 func (s *pebbleStore) applyImportVersionsBatch(batch *pebble.Batch, versions []MVCCVersion, gateRegistration bool) error {
 	for _, version := range versions {
-		k, err := encodePebbleUserVersionKey(version.Key, version.CommitTS)
+		k, err := s.encodeReclamationCheckedVersion(version.Key, version.CommitTS)
 		if err != nil {
 			return err
 		}
@@ -575,7 +574,7 @@ func (s *pebbleStore) stageMigrationClockMetadata(batch *pebble.Batch, jobID, ba
 	if batchMax > newLastTS {
 		newLastTS = batchMax
 	}
-	if err := setPebbleUint64InBatch(batch, metaLastCommitTSBytes, newLastTS); err != nil {
+	if err := setPebbleUint64InBatch(batch, s.keys.meta(metaLastCommitTSBytes), newLastTS); err != nil {
 		unlock()
 		return nil, 0, err
 	}
@@ -591,7 +590,7 @@ func (s *pebbleStore) stageMigrationClockMetadata(batch *pebble.Batch, jobID, ba
 			return nil, 0, err
 		}
 		floors[jobID] = batchMax
-		if err := batch.Set(migrationHLCFloorMetaKeyBytes, encodeMigrationHLCFloors(floors), nil); err != nil {
+		if err := batch.Set(s.keys.meta(migrationHLCFloorMetaKeyBytes), encodeMigrationHLCFloors(floors), nil); err != nil {
 			unlock()
 			return nil, 0, errors.WithStack(err)
 		}
@@ -609,7 +608,7 @@ func (s *pebbleStore) readMigrationImportAck(jobID, bracketID uint64) (migration
 }
 
 func (s *pebbleStore) readMigrationImportAcks() (map[migrationAckID]migrationImportAck, error) {
-	val, closer, err := s.db.Get(migrationAckMetaKeyBytes)
+	val, closer, err := s.db.Get(s.keys.meta(migrationAckMetaKeyBytes))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return make(map[migrationAckID]migrationImportAck), nil
@@ -633,11 +632,11 @@ func (s *pebbleStore) readMigrationHLCFloorLocked(jobID uint64) (uint64, error) 
 }
 
 func (s *pebbleStore) readMigrationHLCFloors() (map[uint64]uint64, error) {
-	return readEntryMigrationFloors(s.db)
+	return s.keys.readEntryMigrationFloors(s.db)
 }
 
-func readEntryMigrationFloors(reader pebble.Reader) (map[uint64]uint64, error) {
-	val, closer, err := reader.Get(migrationHLCFloorMetaKeyBytes)
+func (f pebbleKeyFormat) readEntryMigrationFloors(reader pebble.Reader) (map[uint64]uint64, error) {
+	val, closer, err := reader.Get(f.meta(migrationHLCFloorMetaKeyBytes))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return make(map[uint64]uint64), nil
@@ -657,7 +656,7 @@ func (s *pebbleStore) MigrationHLCFloor(ctx context.Context, jobID uint64) (uint
 		return 0, err
 	}
 	defer s.dbMu.RUnlock()
-	floors, err := readEntryMigrationFloors(s.raftEntryReader(ctx))
+	floors, err := s.keys.readEntryMigrationFloors(s.raftEntryReader(ctx))
 	if err != nil {
 		return 0, err
 	}
@@ -669,7 +668,7 @@ func (s *pebbleStore) MigrationImportMetadataPresent(ctx context.Context, jobID 
 		return false, err
 	}
 	defer s.dbMu.RUnlock()
-	floors, err := readEntryMigrationFloors(s.raftEntryReader(ctx))
+	floors, err := s.keys.readEntryMigrationFloors(s.raftEntryReader(ctx))
 	if err != nil {
 		return false, err
 	}
@@ -720,7 +719,7 @@ func (s *pebbleStore) retireMigrationWithOpts(ctx context.Context, jobID uint64,
 	if err := s.stageRetireMigrationPromotionState(batch, jobID); err != nil {
 		return err
 	}
-	if err := stagePebbleAppliedIndex(batch, appliedIndex); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, appliedIndex); err != nil {
 		return err
 	}
 	return errors.WithStack(batch.Commit(writeOpts))
@@ -736,7 +735,7 @@ func (s *pebbleStore) stageRetireMigrationImportAcks(batch *pebble.Batch, jobID 
 			delete(acks, id)
 		}
 	}
-	return stageMigrationMetadataMap(batch, migrationAckMetaKeyBytes, len(acks), encodeMigrationImportAcks(acks))
+	return stageMigrationMetadataMap(batch, s.keys.meta(migrationAckMetaKeyBytes), len(acks), encodeMigrationImportAcks(acks))
 }
 
 func (s *pebbleStore) stageRetireMigrationHLCFloor(batch *pebble.Batch, jobID uint64) error {
@@ -745,7 +744,7 @@ func (s *pebbleStore) stageRetireMigrationHLCFloor(batch *pebble.Batch, jobID ui
 		return err
 	}
 	delete(floors, jobID)
-	return stageMigrationMetadataMap(batch, migrationHLCFloorMetaKeyBytes, len(floors), encodeMigrationHLCFloors(floors))
+	return stageMigrationMetadataMap(batch, s.keys.meta(migrationHLCFloorMetaKeyBytes), len(floors), encodeMigrationHLCFloors(floors))
 }
 
 func (s *pebbleStore) stageRetireMigrationPromotionState(batch *pebble.Batch, jobID uint64) error {
@@ -754,7 +753,7 @@ func (s *pebbleStore) stageRetireMigrationPromotionState(batch *pebble.Batch, jo
 		return err
 	}
 	delete(states, jobID)
-	return stageMigrationMetadataMap(batch, migrationPromoteMetaKeyBytes, len(states), encodeMigrationPromotionStates(states))
+	return stageMigrationMetadataMap(batch, s.keys.meta(migrationPromoteMetaKeyBytes), len(states), encodeMigrationPromotionStates(states))
 }
 
 func stageMigrationMetadataMap(batch *pebble.Batch, key []byte, entries int, encoded []byte) error {
@@ -771,4 +770,39 @@ func (s *pebbleStore) MigrationImportBracketPresent(_ context.Context, job, brac
 	defer s.dbMu.RUnlock()
 	_, ok, err := s.readMigrationImportAck(job, bracket)
 	return ok, err
+}
+
+func (s *pebbleStore) exportMemComparableFrom(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions, checkClose bool) (_ ExportVersionsResult, err error) {
+	pos, err := decodeExportCursor(opts.Cursor)
+	if err != nil {
+		return ExportVersionsResult{}, err
+	}
+	if pos.hasKey && !pos.logical {
+		return ExportVersionsResult{}, errExportOrderChanged
+	}
+	if err := validateExportCursorRange(opts, pos); err != nil {
+		return ExportVersionsResult{}, err
+	}
+	result := newExportVersionsResult(opts.MaxVersions)
+	if pastScanEnd(opts.StartKey, opts.EndKey) {
+		result.Done = true
+		return result, nil
+	}
+	lower := s.keys.versionStart(opts.StartKey)
+	upper := []byte{mvccV2Version + 1}
+	if opts.EndKey != nil {
+		upper = s.keys.versionStart(opts.EndKey)
+	}
+	iter, err := reader.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	if err != nil {
+		return ExportVersionsResult{}, errors.WithStack(err)
+	}
+	defer func() {
+		closeErr := iter.Close()
+		if checkClose {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+
+	return s.collectMemComparableVersions(ctx, iter, opts, pos, result)
 }

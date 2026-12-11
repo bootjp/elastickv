@@ -41,12 +41,8 @@ func (s *pebbleStore) stagePreparedMutations(ctx context.Context, scope *raftEnt
 	if err := s.checkApplyConflictsWith(ctx, scope.batch, scope.hasCommitsAfter, conflicts, readKeys, startTS, true); err != nil {
 		return scope.failUnlessVerdict(err)
 	}
-	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
-	if err != nil {
-		return scope.failUnlessVerdict(err)
-	}
-	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
-		return scope.fail(err)
+	if _, err := s.stageRaftMutationData(scope, mutations, commitTS); err != nil {
+		return err
 	}
 	scope.observe(commitTS, true)
 	return nil
@@ -91,13 +87,19 @@ func (s *pebbleStore) comparePreparedVersions(ctx context.Context, reader pebble
 }
 
 func (s *pebbleStore) comparePreparedVersion(iter *pebble.Iterator, expected MVCCVersion) error {
-	if !iter.SeekGE(encodeKey(expected.Key, math.MaxUint64)) {
+	var found bool
+	if s.usesLogicalMVCCRules() {
+		found = s.seekLogicalVersion(iter, expected.Key, math.MaxUint64)
+	} else {
+		found = iter.SeekGE(encodeKey(expected.Key, math.MaxUint64))
+	}
+	if !found {
 		if err := iter.Error(); err != nil {
 			return errors.WithStack(err)
 		}
 		return NewWriteConflictError(expected.Key)
 	}
-	key, ts := decodeKeyView(iter.Key())
+	key, ts := s.keys.decode(iter.Key())
 	if !bytes.Equal(key, expected.Key) {
 		return NewWriteConflictError(expected.Key)
 	}

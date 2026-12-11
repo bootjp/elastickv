@@ -130,14 +130,11 @@ const (
 )
 
 // OpEncryptionMin / OpEncryptionMax delimit the FSM-internal opcode
-// range RESERVED for the encryption subsystem. kv/fsm.go's Apply
-// dispatcher routes EVERY byte in the closed range
-// [OpEncryptionMin, OpEncryptionMax] through applyEncryption, which
-// fails closed via ErrEncryptionApply for any byte that is not yet
-// implemented (Stage 4 implements only 0x03/0x04/0x05; 0x06/0x07 are
-// reserved for later stages). The widened range is the codex P1 fix
-// for PR748: previously only the three implemented opcodes were
-// routed, so a future leader emitting 0x06 against a stale follower
+// range with fail-closed handling in the FSM. The legacy Redis fence
+// retirement dispatcher claims 0x06. Remaining bytes in this range
+// reach applyEncryption, which halts on unimplemented opcodes.
+// PR #748 reserved the entire range so that a leader using a future
+// opcode such as 0x06 could not make a stale follower
 // would fall through to the legacy proto3 decoder rather than halting
 // the apply loop — the same divergence shape the §6.3 fail-closed
 // halt was added to prevent.

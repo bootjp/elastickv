@@ -128,6 +128,55 @@ func TestBootstrapBaselineProbeIncludesEveryVersionAndRawMetadata(t *testing.T) 
 	}
 }
 
+func TestBootstrapBaselineProbeIgnoresReplicaLocalRedisIndexCandidates(t *testing.T) {
+	t.Parallel()
+	a := newBaselineProbeStore(t)
+	st, err := NewPebbleStore(t.TempDir(), WithRedisKeyIndex())
+	require.NoError(t, err)
+	b, ok := st.(*pebbleStore)
+	require.True(t, ok)
+	t.Cleanup(func() { require.NoError(t, b.Close()) })
+	require.NoError(t, b.SetDurableAppliedIndex(100))
+
+	for _, s := range []*pebbleStore{a, b} {
+		require.NoError(t, s.PutAt(t.Context(), []byte("key"), []byte("value"), 20, 0))
+	}
+	view, ok := b.RedisKeyIndexView()
+	require.True(t, ok)
+	require.NoError(t, view.Backfill(t.Context(), [][]byte{[]byte("key"), []byte("old\x00candidate"), {}}))
+	candidates, err := view.Scan(t.Context(), nil, nil, 5)
+	require.NoError(t, err)
+	require.Len(t, candidates, 3)
+
+	want := baselineProbeImage(t, a)
+	require.Equal(t, uint64(1), want.MVCCVersions)
+	require.Equal(t, want, baselineProbeImage(t, b))
+	require.NoError(t, b.PutAt(t.Context(), []byte("other"), []byte("different data"), 20, 0))
+	require.NotEqual(t, want.DataDigest, baselineProbeImage(t, b).DataDigest)
+}
+
+func TestBootstrapBaselineProbeRejectsMalformedRedisIndexCandidates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		ts    uint64
+		value []byte
+	}{
+		{"timestamp", redisIndexCandidateTS + 1, encodeValue(nil, false, 0, encStateCleartext)},
+		{"tombstone", redisIndexCandidateTS, encodeValue(nil, true, 0, encStateCleartext)},
+		{"expiry", redisIndexCandidateTS, encodeValue(nil, false, 1, encStateCleartext)},
+		{"payload", redisIndexCandidateTS, encodeValue([]byte("value"), false, 0, encStateCleartext)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newBaselineProbeStore(t)
+			baselineProbeRaw(t, s, encodeKey(RedisKeyIndexKey([]byte("key")), tc.ts), tc.value)
+			got, err := ProbeBootstrapBaseline(t.Context(), s)
+			require.ErrorIs(t, err, ErrBootstrapBaselineInvalid)
+			require.Equal(t, BootstrapBaselineProbe{}, got)
+		})
+	}
+}
+
 func TestBootstrapBaselineProbeConfigurationProof(t *testing.T) {
 	t.Parallel()
 	s := newBaselineProbeStore(t)

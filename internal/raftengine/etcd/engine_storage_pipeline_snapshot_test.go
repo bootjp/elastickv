@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -74,6 +75,22 @@ func TestEnginePipelineSnapshotTupleOwnsJointPrefixAndPinsHistory(t *testing.T) 
 	bytes, items := e.storagePipeline.snapshotBudget.usage()
 	require.Zero(t, bytes)
 	require.Zero(t, items)
+}
+
+func TestEnginePipelineCheckpointRequiresPublishedApplyPosition(t *testing.T) {
+	e := newOwnedPipelineApplyWitness(t, &testStateMachine{})
+	plan, err := e.newPipelineSnapshotPlan(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { e.retirePipelineSnapshot(plan) })
+
+	published := e.applied
+	for _, index := range []uint64{published - 1, published + 1} {
+		reply := make(chan error, 1)
+		req := &pipelineSnapshotRequest{phase: pipelineCheckpointFront, plan: plan, index: index, reply: reply}
+		require.NoError(t, e.handlePipelineSnapshotRequest(req))
+		require.ErrorIs(t, <-reply, raftengine.ErrSnapshotDeferred)
+		require.Nil(t, plan.snapshot)
+	}
 }
 
 func TestEnginePipelineReceivedSnapshotSupersedesQueuedVolatileApply(t *testing.T) {

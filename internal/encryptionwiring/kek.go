@@ -70,6 +70,32 @@ func (f Flags) BootstrapRequest() noderuntime.BootstrapEncryptionRequest {
 func LoadKEKAfterPreNonceStartupGuards(
 	defaultGroup uint64, selected *etcd.ReceivedSnapshotOpen, f Flags, unwrapObserver monitoring.KEKUnwrapObserver,
 ) (kek.Wrapper, error) {
+	return loadKEKForSelectedGroups(defaultGroup, selected, f, unwrapObserver, nil)
+}
+
+func LoadKEKForSelectedGroups(cfg noderuntime.RuntimeConfig, selected func(uint64) *etcd.ReceivedSnapshotOpen,
+	provisionDir string, f Flags, unwrapObserver monitoring.KEKUnwrapObserver,
+) (kek.Wrapper, error) {
+	return loadKEKForSelectedGroups(cfg.DefaultGroup, selected(cfg.DefaultGroup), f, unwrapObserver, func(wrapper kek.Wrapper) error {
+		if !f.Enabled || f.SidecarPath == "" || wrapper == nil {
+			return nil
+		}
+		for _, group := range noderuntime.DataGroupIDs(cfg.Groups) {
+			open := selected(group)
+			if open == nil {
+				return errors.Errorf("missing selected root for group %d", group)
+			}
+			if err := open.RecoverSelectedSnapshotEncryption(context.Background(), provisionDir, f.SidecarPath, wrapper); err != nil {
+				return errors.Wrapf(err, "group %d", group)
+			}
+		}
+		return nil
+	})
+}
+
+func loadKEKForSelectedGroups(defaultGroup uint64, selected *etcd.ReceivedSnapshotOpen, f Flags,
+	unwrapObserver monitoring.KEKUnwrapObserver, recoverSnapshot func(kek.Wrapper) error,
+) (kek.Wrapper, error) {
 	if err := checkEnvelopeCutoverDivergenceBeforeNonceBump(
 		selected,
 		defaultGroup,
@@ -78,7 +104,7 @@ func LoadKEKAfterPreNonceStartupGuards(
 	); err != nil {
 		return nil, err
 	}
-	return loadKEKAndRunStartupGuards(f, unwrapObserver)
+	return loadKEKAndRunStartupGuards(f, unwrapObserver, recoverSnapshot)
 }
 
 // loadKEKAndRunStartupGuards loads the configured KEK wrapper and
@@ -103,7 +129,7 @@ func LoadKEKAfterPreNonceStartupGuards(
 // buildShardGroupsWithEncryptionWiring, still before Raft engine
 // startup; the sidecar-behind-raft-log gap guard remains later
 // because it needs an opened engine's applied index and scanner.
-func loadKEKAndRunStartupGuards(f Flags, unwrapObserver monitoring.KEKUnwrapObserver) (kek.Wrapper, error) {
+func loadKEKAndRunStartupGuards(f Flags, unwrapObserver monitoring.KEKUnwrapObserver, recoverSnapshot func(kek.Wrapper) error) (kek.Wrapper, error) {
 	kekWrapper, err := loadKEKWrapperFromFlags(f)
 	if err != nil {
 		return nil, err
@@ -124,6 +150,11 @@ func loadKEKAndRunStartupGuards(f Flags, unwrapObserver monitoring.KEKUnwrapObse
 	// not be recorded as a zero-duration KMS call, which would flatten
 	// elastickv_encryption_kek_unwrap_seconds.
 	kekWrapper = encryption.NewStartupUnwrapCache(kekWrapper)
+	if recoverSnapshot != nil {
+		if err := recoverSnapshot(kekWrapper); err != nil {
+			return nil, errors.Wrap(err, "recover selected snapshot encryption")
+		}
+	}
 	if err := encryption.CheckStartupGuards(encryption.StartupConfig{
 		EncryptionEnabled: f.Enabled,
 		KEKConfigured:     kekWrapper != nil,

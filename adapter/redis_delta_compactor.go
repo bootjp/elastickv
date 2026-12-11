@@ -336,28 +336,8 @@ func (c *DeltaCompactor) warnUrgentCompaction(ctx context.Context, message strin
 // time; under Redis migration load that can starve Raft heartbeats and cause
 // callers to see connection resets. Urgent single-key compaction and TTL
 // migration remain independently key-routed.
-func (c *DeltaCompactor) SyncOnce(ctx context.Context) (err error) {
-	if c.requestAdmission == nil || ctx.Value(redisOwnedRequestKey{}) != nil {
-		return c.syncOnceOwned(ctx)
-	}
-	owner, err := c.requestAdmission(ctx)
-	if owner != nil {
-		defer owner.CancelAndJoin()
-	}
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if owner == nil {
-		return errRedisAdmission
-	}
-	defer func() { err = errors.Join(err, owner.Finish(err)) }()
-	if owner.Context() == nil {
-		return errRedisAdmission
-	}
-	if err = owner.Validate(); err != nil {
-		return errors.WithStack(err)
-	}
-	return c.syncOnceOwned(context.WithValue(owner.Context(), redisOwnedRequestKey{}, true))
+func (c *DeltaCompactor) SyncOnce(ctx context.Context) error {
+	return withRedisRequestOwnership(ctx, c.requestAdmission, c.syncOnceOwned)
 }
 
 func (c *DeltaCompactor) syncOnceOwned(ctx context.Context) error {

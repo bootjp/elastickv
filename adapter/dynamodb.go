@@ -74,8 +74,6 @@ const (
 	dynamoGSIPrefix             = kv.DynamoGSIPrefix
 	dynamoScanPageLimit         = 1024
 	dynamoKeyEscapeByte         = byte(0x00)
-	dynamoKeyTerminatorByte     = byte(0x01)
-	dynamoKeyEscapedZeroByte    = byte(0xFF)
 	dynamoKeySegmentOverhead    = 2
 	dynamoOrderedKeyEncodingV2  = 2
 )

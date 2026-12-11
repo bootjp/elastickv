@@ -52,6 +52,7 @@ func TestProtectedReceivedCutover(t *testing.T) {
 	defer transport.Close()
 	st := store.NewMVCCStore()
 	defer st.Close()
+	cfg.StateMachine = kv.NewBootstrapCheckpointFSM(st, nil, nil, nil, kv.WithRaftBootstrapIdentity(intent.Identity.Cluster, intent.Identity.Group))
 	startup, err := newBootstrapStartupForGroup(config, raftbootstrap.NewStore(cfg.DataDir), intent, st, nil, domain)(cfg, transport)
 	require.NoError(t, err)
 	defer startup.Close()

@@ -1252,6 +1252,10 @@ func (s *ShardStore) ScanAtWithReadFence(ctx context.Context, start []byte, end 
 	return s.scanAtWithReadFence(ctx, start, end, limit, ts, groupID, readRouteVersion, routeStart, routeEnd)
 }
 
+func (s *ShardStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts ReverseKeyScanOptions) ([]*store.KVPair, error) {
+	return s.ScanAtWithReadFence(withReverseKeyRows(ctx), start, end, limit, ts, true, opts.GroupID, opts.ReadRouteVersion, opts.RouteStart, opts.RouteEnd)
+}
+
 func (s *ShardStore) scanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
 	ctx = migrationServingReadContext(ctx, readRouteVersion)
 	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
@@ -1319,6 +1323,31 @@ func (s *ShardStore) ScanKeysAtWithReadFence(ctx context.Context, start []byte, 
 	return out, nil
 }
 
+// ScanKeysPageAt advances through physical keys without changing the routes
+// selected by the original range. A cursor inside a Redis namespace does not
+// imply that the remainder of a whole-keyspace scan belongs to one shard.
+func (s *ShardStore) ScanKeysPageAt(ctx context.Context, start, cursor, end []byte, limit int, ts uint64) ([][]byte, error) {
+	if bytes.Equal(start, cursor) {
+		return s.ScanKeysAt(ctx, start, end, limit, ts)
+	}
+	if limit <= 0 {
+		return [][]byte{}, nil
+	}
+	if err := s.awaitReadRouteVersion(ctx, 0); err != nil {
+		return nil, err
+	}
+	routes, clamp, version := s.routesForScanWithVersion(start, end)
+	if redisWideColumnCanonicalizableScan(start) {
+		// Preserve the legacy wide-column reconciliation used by ScanKeysAt.
+		rows, err := s.scanRoutesAtWithReadFence(ctx, routes, cursor, end, limit, ts, clamp, version, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		return mergeAndTrimScanKeys(nil, keysFromKVs(rows), limit), nil
+	}
+	return s.scanKeyRoutesAtWithReadFence(ctx, routes, cursor, end, limit, ts, clamp, version)
+}
+
 func (s *ShardStore) canonicalizeRedisWideColumnScanResults(ctx context.Context, kvs []*store.KVPair, start []byte, ts uint64, readRouteVersion uint64) ([]*store.KVPair, error) {
 	if len(kvs) == 0 || !redisWideColumnCanonicalizableScan(start) {
 		return kvs, nil
@@ -1335,6 +1364,9 @@ func (s *ShardStore) canonicalizeRedisWideColumnScanResults(ctx context.Context,
 				continue
 			}
 			return nil, err
+		}
+		if reverseKeyRowsOnly(ctx) {
+			value = nil
 		}
 		out = append(out, &store.KVPair{Key: bytes.Clone(kvp.Key), Value: value})
 	}
@@ -3999,8 +4031,7 @@ func (s *ShardStore) scanRouteLocal(
 		return s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
 	}
 	if reverse {
-		kvs, err := g.Store.ReverseScanAt(ctx, start, end, limit, ts)
-		return kvs, errors.WithStack(err)
+		return localReverseScanRows(ctx, g.Store, start, end, limit, ts)
 	}
 	kvs, err := g.Store.ScanAt(ctx, start, end, limit, ts)
 	return kvs, errors.WithStack(err)
@@ -4055,7 +4086,7 @@ func (s *ShardStore) scanRouteAtLeader(
 	case routeHasStagedVisibility(route):
 		kvs, err = s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
 	case reverse:
-		kvs, err = g.Store.ReverseScanAt(ctx, start, end, limit, ts)
+		kvs, err = localReverseScanRows(ctx, g.Store, start, end, limit, ts)
 	default:
 		kvs, err = g.Store.ScanAt(ctx, start, end, limit, ts)
 	}
@@ -4143,7 +4174,7 @@ func (s *ShardStore) scanRouteWithStagedVisibilityPage(
 		if err != nil {
 			return nil, nil, false, err
 		}
-		out := visibleLogicalKVs(versions, ts, reverse)
+		out := visibleLogicalKVs(versions, ts, reverse, reverseKeyRowsOnly(ctx))
 		out = filterRouteScanKVs(out, route.Start, route.End)
 		liveExhausted := len(liveKVs) < window
 		stagedExhausted := len(stagedKVs) < window
@@ -4324,8 +4355,7 @@ func scanVisibleCandidates(ctx context.Context, st store.MVCCStore, start, end [
 		return []*store.KVPair{}, nil
 	}
 	if reverse {
-		kvs, err := st.ReverseScanAt(ctx, start, end, limit, ts)
-		return kvs, errors.WithStack(err)
+		return localReverseScanRows(ctx, st, start, end, limit, ts)
 	}
 	kvs, err := st.ScanAt(ctx, start, end, limit, ts)
 	return kvs, errors.WithStack(err)
@@ -4491,16 +4521,17 @@ func stagedVisibilityScanBounds(jobID uint64, start []byte, end []byte) ([]byte,
 	return scanStart, scanEnd
 }
 
-func visibleLogicalKVs(versions map[string]store.MVCCVersion, ts uint64, reverse bool) []*store.KVPair {
+func visibleLogicalKVs(versions map[string]store.MVCCVersion, ts uint64, reverse bool, keysOnly bool) []*store.KVPair {
 	out := make([]*store.KVPair, 0, len(versions))
 	for _, version := range versions {
 		if !migrationVersionVisible(version, ts) {
 			continue
 		}
-		out = append(out, &store.KVPair{
-			Key:   bytes.Clone(version.Key),
-			Value: bytes.Clone(version.Value),
-		})
+		row := &store.KVPair{Key: bytes.Clone(version.Key)}
+		if !keysOnly {
+			row.Value = bytes.Clone(version.Value)
+		}
+		out = append(out, row)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		cmp := bytes.Compare(out[i].Key, out[j].Key)
@@ -4533,7 +4564,7 @@ func (s *ShardStore) scanRouteAtLeaderRouteFilter(
 	case routeHasStagedVisibility(route):
 		kvs, err = s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
 	case reverse:
-		kvs, err = g.Store.ReverseScanAt(ctx, start, end, limit, ts)
+		kvs, err = localReverseScanRows(ctx, g.Store, start, end, limit, ts)
 	default:
 		kvs, err = g.Store.ScanAt(ctx, start, end, limit, ts)
 	}
@@ -5563,6 +5594,9 @@ func (s *ShardStore) materializeScanLockResults(ctx context.Context, g *ShardGro
 				continue
 			}
 			return nil, err
+		}
+		if reverseKeyRowsOnly(ctx) {
+			v = nil
 		}
 		out = append(out, &store.KVPair{Key: item.kvp.Key, Value: v})
 	}
@@ -6930,12 +6964,14 @@ func (s *ShardStore) proxyRawScanAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	keysOnly := reverse && reverseKeyRowsOnly(ctx)
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
 		Ts:                 ts,
 		Reverse:            reverse,
+		KeysOnly:           keysOnly,
 		GroupId:            groupID,
 		ReadRouteVersion:   readRouteVersion,
 		RouteStart:         bytes.Clone(routeStart),
@@ -6946,15 +6982,7 @@ func (s *ShardStore) proxyRawScanAt(
 		return nil, errors.WithStack(err)
 	}
 
-	out := make([]*store.KVPair, 0, len(resp.Kv))
-	for _, kvp := range resp.Kv {
-		out = append(out, &store.KVPair{
-			Key:   bytes.Clone(kvp.Key),
-			Value: bytes.Clone(kvp.Value),
-		})
-	}
-
-	return out, nil
+	return rawScanResponseRows(resp, keysOnly), nil
 }
 
 func (s *ShardStore) proxyRawScanKeysAt(
@@ -6987,7 +7015,7 @@ func (s *ShardStore) proxyRawScanKeysAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),

@@ -471,7 +471,7 @@ func scanRuntimeSegments(dir string, image *baselineWALImage, scan func(string, 
 	if err != nil {
 		return err
 	}
-	image.genesisAllowed = inventory.segments[0] == "0000000000000000-0000000000000000.wal"
+	image.genesisAllowed = inventory.segments[0] == genesisWALSegment
 	var crc uint32
 	for i, name := range inventory.segments {
 		path := filepath.Join(dir, name)

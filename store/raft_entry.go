@@ -52,6 +52,7 @@ func IsApplyVerdict(err error) bool {
 		errors.Is(err, ErrUnknownOp) ||
 		errors.Is(err, ErrValueTooLarge) ||
 		errors.Is(err, ErrMigrationRetired) ||
+		errors.Is(err, ErrMVCCReclaimedVersion) ||
 		errors.Is(err, errMVCCMetadataKeyCollision)
 }
 
@@ -88,13 +89,14 @@ type raftEntryScope struct {
 	// touched records staged writes, observations, or explicit entry
 	// progress. A rejection-only entry commits its index when its caller
 	// stages progress explicitly.
-	touched           bool
-	dataTouched       bool
-	forceSync         bool
-	controlOnly       bool
-	readiness         map[uint64]TargetStagedReadinessState
-	versionRetirement *versionRetirementState
-	capture           *migrationCaptureCollector
+	touched             bool
+	dataTouched         bool
+	forceSync           bool
+	controlOnly         bool
+	readiness           map[uint64]TargetStagedReadinessState
+	versionRetirement   *versionRetirementState
+	capture             *migrationCaptureCollector
+	mvccActivationIndex uint64
 	// failed is the first staging error; once set, every later staging call
 	// and the commit return it, so a partially staged request can never
 	// land.
@@ -299,7 +301,7 @@ func (sc *raftEntryScope) onlyRaftEntryProgress() bool {
 }
 
 func (s *pebbleStore) commitRaftEntryProgress(scope *raftEntryScope) error {
-	if err := stageAppliedIndexInBatch(scope.batch, scope.appliedIndex); err != nil {
+	if err := s.keys.stageAppliedIndex(scope.batch, scope.appliedIndex); err != nil {
 		return err
 	}
 	return errors.WithStack(scope.batch.Commit(s.raftApplyWriteOpts()))
@@ -315,6 +317,9 @@ func (sc *raftEntryScope) canCommitWithoutMetadataLock(watermark uint64) bool {
 func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS uint64) {
 	if scope.versionRetirement != nil {
 		s.versionRetirement = *scope.versionRetirement
+	}
+	if scope.mvccActivationIndex != 0 {
+		s.mvccActivationIndex.Store(scope.mvccActivationIndex)
 	}
 	if scope.advance {
 		s.updateLastCommitTS(newLastTS)
@@ -340,14 +345,11 @@ func (s *pebbleStore) validateRaftControlIndex(scope *raftEntryScope) error {
 
 func stageRaftEntryCommitMetadata(scope *raftEntryScope, lastTS uint64) error {
 	if scope.advance {
-		if err := setPebbleUint64InBatch(scope.batch, metaLastCommitTSBytes, lastTS); err != nil {
+		if err := setPebbleUint64InBatch(scope.batch, scope.store.keys.meta(metaLastCommitTSBytes), lastTS); err != nil {
 			return err
 		}
 	}
-	if scope.appliedIndex != 0 {
-		return setPebbleUint64InBatch(scope.batch, metaAppliedIndexBytes, scope.appliedIndex)
-	}
-	return nil
+	return scope.store.keys.stageAppliedIndex(scope.batch, scope.appliedIndex)
 }
 
 // stageMutationsInRaftEntry is ApplyMutationsRaftAt inside a Raft entry
@@ -381,18 +383,29 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 	if err := s.checkRaftEntryMutationConflicts(ctx, scope, mutations, readKeys, startTS, commitTS, fenced); err != nil {
 		return scope.failUnlessVerdict(err)
 	}
-	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
+	encoded, err := s.stageRaftMutationData(scope, mutations, commitTS)
 	if err != nil {
-		return scope.failUnlessVerdict(err)
-	}
-	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
-		return scope.fail(err)
+		return err
 	}
 	if err := captureStagedMigrationMutations(scope, encoded); err != nil {
 		return scope.fail(err)
 	}
 	scope.observe(commitTS, true)
 	return nil
+}
+
+func (s *pebbleStore) stageRaftMutationData(scope *raftEntryScope, mutations []*KVPairMutation, commitTS uint64) ([]encodedMutation, error) {
+	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
+	if err != nil {
+		return nil, scope.failUnlessVerdict(err)
+	}
+	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
+		return nil, scope.fail(err)
+	}
+	if err := s.stageRedisKeyIndex(scope.batch, scope.batch, mutations, false); err != nil {
+		return nil, scope.fail(err)
+	}
+	return encoded, nil
 }
 
 func (s *pebbleStore) checkRaftEntryMutationConflicts(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64, fenced bool) error {
@@ -420,12 +433,8 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	if err := s.checkApplyConflictsWith(ctx, scope.batch, scope.hasCommitsAfter, mutations, readKeys, startTS, true); err != nil {
 		return scope.failUnlessVerdict(err)
 	}
-	encoded, err := s.encodeMutationsForBatch(mutations, commitTS, false)
-	if err != nil {
-		return scope.failUnlessVerdict(err)
-	}
-	if err := stageEncodedMutations(scope.batch, encoded); err != nil {
-		return scope.fail(err)
+	if _, err := s.stageRaftMutationData(scope, mutations, commitTS); err != nil {
+		return err
 	}
 	scope.observe(commitTS, false)
 	return nil
@@ -466,7 +475,7 @@ func (sc *raftEntryScope) failUnlessVerdict(err error) error {
 // earlier request of the same entry wrote is tombstoned exactly as it is
 // after a per-request commit; the iterator does not observe the tombstones
 // this call stages, which matches the DB iterator of the per-request path.
-func (s *pebbleStore) stagePrefixDeletesInRaftEntry(scope *raftEntryScope, deletes []PrefixDelete, commitTS, appliedIndex uint64) error {
+func (s *pebbleStore) stagePrefixDeletesInRaftEntry(ctx context.Context, scope *raftEntryScope, deletes []PrefixDelete, commitTS, appliedIndex uint64) error {
 	if scope.controlOnly {
 		return scope.fail(errors.Wrap(ErrNotSupported, "prefix delete in journal-only scope"))
 	}
@@ -485,13 +494,13 @@ func (s *pebbleStore) stagePrefixDeletesInRaftEntry(scope *raftEntryScope, delet
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
 
-	iter, err := newDeletePrefixesIteratorWith(scope.batch, deletes)
+	iter, err := s.newDeletePrefixesIteratorWith(scope.batch, deletes)
 	if err != nil {
 		return scope.fail(errors.WithStack(err))
 	}
 	defer iter.Close()
 
-	if err := s.stageCaptureSafePrefixDeletes(scope, iter, deletes, commitTS); err != nil {
+	if err := s.stageCaptureSafePrefixDeletes(ctx, scope, iter, deletes, commitTS); err != nil {
 		return scope.fail(err)
 	}
 	scope.observe(commitTS, true)

@@ -113,6 +113,25 @@ func TestEncryptedBaselineWrongCipherMissingKeyTamperAndLocks(t *testing.T) {
 	}
 }
 
+func TestEncryptedBaselineAuthenticatesRedisIndexCandidates(t *testing.T) {
+	t.Parallel()
+	s, d := encryptedBaselineStore(t, 1, 3)
+	before := encryptedBaselineProof(t, s, d)
+	key := encodeKey(RedisKeyIndexKey([]byte("candidate")), redisIndexCandidateTS)
+	body, state, err := s.encryptForKey(key, nil, 0, false)
+	require.NoError(t, err)
+	require.Equal(t, encStateEncrypted, state)
+	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
+	require.Equal(t, before, encryptedBaselineProof(t, s, d))
+
+	body[len(body)-1] ^= 1
+	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
+	snapshot := s.db.NewSnapshot()
+	defer snapshot.Close()
+	_, err = ProbeBootstrapBaselineSnapshotWithDecoder(t.Context(), snapshot, d)
+	require.Error(t, err)
+}
+
 func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	t.Parallel()
 	s, d := encryptedBaselineStore(t, 1, 3)
@@ -121,7 +140,7 @@ func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	watermark, err := readPebbleSnapshotLastCommitTS(snapshot)
 	require.NoError(t, err)
 	var stream bytes.Buffer
-	_, err = newPebbleSnapshot(snapshot, watermark).WriteTo(&stream)
+	_, err = pebbleLegacyKeys.newSnapshot(snapshot, watermark).WriteTo(&stream)
 	require.NoError(t, err)
 	proof, err := ProbeBootstrapBaselineStreamWithDecoder(t.Context(), bytes.NewReader(stream.Bytes()), d)
 	require.NoError(t, err)

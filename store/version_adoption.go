@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 
 	"github.com/cockroachdb/errors"
-	"github.com/cockroachdb/pebble/v2"
 )
 
 const versionAdoptionMetadataKey = "version-adoption/v1"
@@ -134,25 +133,6 @@ func (s *mvccStore) StageVersionAdoptionActivation(ctx context.Context) error {
 	}
 	scope.staged.versionRetirement.adoptionEpoch = 1
 	return nil
-}
-
-func (s *pebbleStore) readVersionAdoptionEpochLocked(reader pebble.Reader) (uint64, error) {
-	key, err := raftControlKey([]byte(versionAdoptionMetadataKey))
-	if err != nil {
-		return 0, err
-	}
-	value, closer, err := reader.Get(key)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, errors.WithStack(err)
-	}
-	data, err := s.decodeRaftControlValue(key, value)
-	if err := errors.Join(err, closer.Close()); err != nil {
-		return 0, err
-	}
-	return decodeVersionAdoptionEpoch(data)
 }
 
 func validateVersionRetirementEpochs(state versionRetirementState, epoch uint64) (versionRetirementState, error) {

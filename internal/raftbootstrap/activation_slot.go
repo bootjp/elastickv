@@ -7,7 +7,7 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftentry"
 	"github.com/cockroachdb/errors"
 )
 
@@ -80,7 +80,7 @@ func (r ActivationReceipt) verifyOriginal(cmd ActivationCommand) error {
 	if err != nil {
 		return err
 	}
-	if raftengine.NewAppliedEntryIdentity(r.Entry.Index, r.Entry.Term, 0, raw).Digest != r.Entry.Digest {
+	if raftentry.Digest(0, raw) != r.Entry.Digest {
 		return ErrInconsistent
 	}
 	policy, err := InitialActivationPolicy(cmd.Manifest.BaselineContext, r.Entry.Index)

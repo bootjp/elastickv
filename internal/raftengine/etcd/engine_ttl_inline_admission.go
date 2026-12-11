@@ -86,6 +86,13 @@ func (e *Engine) authorizeTTLInlineMarkerProposal(req proposalRequest) error {
 	if req.ttlInlineCut == nil {
 		return e.rejectUnverifiedTTLInlineMarker(req.payload)
 	}
+	if e.protectedLearnerCandidate != nil {
+		// A TTL capability accepted behind an uncommitted Reserve could
+		// commit later and strand that reservation's exact AddLearner.
+		if _, err := e.protectedLearnerProposalSlot(); err != nil {
+			return errors.Join(errTTLInlineMarkerProposalUnauthorized, err)
+		}
+	}
 	marker, wrapped := e.ttlInlineCleartextMarker(req.payload)
 	validator, ok := e.fsm.(ttlInlineMarkerValidator)
 	if marker == nil || !ok || !validator.TTLInlineFenceReady() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
 
 	"github.com/bootjp/elastickv/adapter"
 	internalutil "github.com/bootjp/elastickv/internal"
@@ -111,7 +112,8 @@ func Run(flags *Flags) (retErr error) {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, opens.close()) }()
-	kekUnwrapper, err := encryptionwiring.LoadKEKAfterPreNonceStartupGuards(cfg.DefaultGroup, opens.native(cfg.DefaultGroup), flags.encryption, metricsRegistry.KEKUnwrapObserver())
+	kekUnwrapper, err := encryptionwiring.LoadKEKForSelectedGroups(cfg, opens.native, os.Getenv(mvccRecoveryProvisionDirEnv),
+		flags.encryption, metricsRegistry.KEKUnwrapObserver())
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -254,6 +256,7 @@ func Run(flags *Flags) (retErr error) {
 	eg, runCtx := errgroup.WithContext(ctx)
 	tsowiring.StartModeReloader(runCtx, eg, flags.tso, tsoWiring)
 	startRaftEngineLifecycleWatchers(runCtx, eg, runtimes)
+	startMVCCActivationWatchers(runCtx, eg, runtimes, shardGroups)
 	// setupDistributionCatalog + the Stage 7a process-start registration
 	// gate are bundled so run() has a single startup-fault path: a
 	// registry-read / behind-epoch failure fails the process

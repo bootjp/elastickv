@@ -80,7 +80,8 @@ var layerRules = []layerRule{
 	{Dir: "internal/rawtrace", Deny: []string{anyModulePackage}, Why: "diagnostic fingerprinting is a standard-library-only leaf shared across layers"},
 	{Dir: "internal/encryption/kek", Deny: []string{anyModulePackage}, Why: "KEK providers are leaves"},
 	{Dir: "internal/encryption/fsmwire", Deny: []string{anyModulePackage}, Why: "wire codec leaf"},
-	{Dir: "internal/raftbootstrap", Deny: []string{anyModulePackage}, Why: "bootstrap protocol types are shared leaves"},
+	{Dir: "internal/raftentry", Deny: []string{anyModulePackage}, Why: "canonical Raft entry digests use only the standard library"},
+	{Dir: "internal/raftbootstrap", Only: []string{"internal/raftentry"}, Why: "bootstrap proofs use the canonical Raft entry digest"},
 	{Dir: "internal/peersession/wire", Deny: []string{anyModulePackage}, Why: "wire codec leaf"},
 	{
 		Dir:  "store",
@@ -144,15 +145,18 @@ var importAllowlists = []layerRule{
 	{Dir: "internal/loadtest", Exact: true, Only: []string{"proto"}, Why: "the production load client uses only the public wire API"},
 	{Dir: "internal/casbenchmark", Exact: true, Only: []string{"adapter", "internal/casbenchmark/meter", "kv", "proto", "store"}, Why: "the isolated experimental frontend composes the real fenced read and transaction APIs, never production wiring"},
 	{Dir: "internal/casbenchmark/meter", Deny: []string{anyModulePackage}, Why: "explicit benchmark instrumentation is a leaf over runtime, gRPC and Pebble VFS"},
+	// Shared primitives. Neither package depends on another module package.
+	{Dir: "internal/atomicdir", Only: []string{}, Why: "atomic directory exchange and snapshot generation paths are filesystem primitives"},
+	{Dir: "internal/memcomparable", Only: []string{}, Why: "ordered byte segments are shared by storage and protocol encoders"},
 	// Data plane, bottom up.
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},
-	{Dir: "store", Only: []string{"internal/encryption", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
+	{Dir: "store", Only: []string{"internal/atomicdir", "internal/encryption", "internal/memcomparable", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
 	{Dir: "distribution", Exact: true, Only: []string{"internal/fskeys", "internal/s3keys", "proto", "store"}, Why: "the route catalog sits on storage, below the coordinator"},
-	{Dir: "internal/raftengine", Exact: true, Only: []string{"internal/monoclock"}, Why: "the engine-neutral interface knows nothing of a backend or the state machine"},
+	{Dir: "internal/raftengine", Exact: true, Only: []string{"internal/monoclock", "internal/raftbootstrap"}, Why: "the engine-neutral interface shares protected policy records without depending on a backend or state machine"},
 	{
 		Dir: "internal/raftengine/etcd",
 		Only: []string{
-			"internal", "internal/encryption", "internal/monoclock", "internal/pathsafety", "internal/peersession",
+			"internal", "internal/atomicdir", "internal/encryption", "internal/monoclock", "internal/pathsafety", "internal/peersession",
 			"internal/raftbootstrap", "internal/raftengine", "internal/rawtrace", "proto",
 		},
 		Why: "the etcd backend replicates opaque entries over authenticated peer sessions",
@@ -171,7 +175,7 @@ var importAllowlists = []layerRule{
 	{
 		Dir: "adapter",
 		Only: []string{
-			"distribution", "internal", "internal/admin", "internal/backup", "internal/encryption", "internal/fskeys",
+			"distribution", "internal", "internal/admin", "internal/backup", "internal/encryption", "internal/fskeys", "internal/memcomparable",
 			"internal/peersession", "internal/raftadmin", "internal/raftbootstrap", "internal/raftengine",
 			"internal/rawtrace", "internal/s3keys", "keyviz", "kv", "monitoring", "proto", "store",
 		},

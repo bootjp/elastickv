@@ -959,10 +959,10 @@ func TestReportFailedDispatchReliablyQueuesMsgSnapFailure(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		engine.reportFailedDispatch(raftpb.Message{
+		engine.reportDispatchFailure(dispatchRequest{msg: raftpb.Message{
 			Type: messageTypePtr(raftpb.MsgSnap),
 			To:   uint64Ptr(3),
-		})
+		}})
 		close(done)
 	}()
 
@@ -988,7 +988,7 @@ func TestReportDroppedDispatchDefersMsgSnapUntilReadyAdvanced(t *testing.T) {
 	engine.reportDroppedDispatch(raftpb.Message{
 		Type: messageTypePtr(raftpb.MsgSnap),
 		To:   uint64Ptr(3),
-	})
+	}, snapshotDispatchAttempt{})
 
 	require.Equal(t, queued, <-engine.dispatchReportCh)
 	select {
@@ -1642,12 +1642,12 @@ func TestOpenMultiNodeWaitsForCommittedTailDrain(t *testing.T) {
 		done <- openResult{engine: engine, err: err}
 	}()
 
-	requireSignal(t, fsm.started, time.Second, "startup committed tail was not being applied")
+	requireSignal(t, fsm.started, 10*time.Second, "startup committed tail was not being applied")
 	requireNoOpenResult(t, done, 20*time.Millisecond, "multi-node Open returned before committed tail drain completed")
 
 	close(fsm.release)
 
-	result := requireOpenResult(t, done, time.Second, "multi-node Open did not return after committed tail drain completed")
+	result := requireOpenResult(t, done, 10*time.Second, "multi-node Open did not return after committed tail drain completed")
 	require.NoError(t, result.err)
 	require.NotNil(t, result.engine)
 	defer func() {

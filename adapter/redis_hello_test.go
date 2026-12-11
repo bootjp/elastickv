@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -201,16 +202,18 @@ func TestHello_Proto3_RejectsWithNOPROTO(t *testing.T) {
 	require.Empty(t, conn.writes, "no reply body should be emitted on NOPROTO")
 }
 
-func TestHello_NonNumericProtover_RejectsWithNOPROTO(t *testing.T) {
+func TestHello_InvalidProtocolVersion(t *testing.T) {
 	t.Parallel()
 
 	r := newHelloTestServer(t, true)
-	conn := &helloRecordingConn{}
-
-	r.hello(conn, redcon.Command{Args: [][]byte{[]byte(cmdHello), []byte("foo")}})
-
-	require.Contains(t, conn.err, "NOPROTO",
-		"non-numeric protover must be rejected with NOPROTO")
+	for _, version := range []string{"foo", "02", "+2", "9223372036854775808"} {
+		t.Run(version, func(t *testing.T) {
+			conn := &helloRecordingConn{}
+			r.hello(conn, redcon.Command{Args: [][]byte{[]byte(cmdHello), []byte(version)}})
+			require.Equal(t, "ERR Protocol version is not an integer or out of range", conn.err)
+			require.Empty(t, conn.writes)
+		})
+	}
 }
 
 func TestHello_Auth_RejectsWithNOPERM(t *testing.T) {
@@ -286,7 +289,41 @@ func TestHello_SyntaxErrorOnDanglingSetName(t *testing.T) {
 	r.hello(conn, redcon.Command{Args: [][]byte{
 		[]byte(cmdHello), []byte("2"), []byte("SETNAME"),
 	}})
-	require.NotEmpty(t, conn.err)
+	require.Equal(t, "ERR Syntax error in HELLO option 'SETNAME'", conn.err)
+}
+
+func TestHelloRESP2WireHandshake(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"legacy", "protected"} {
+		t.Run(mode, func(t *testing.T) {
+			st := newRedisWireStore(t)
+			var options []RedisServerOption
+			if mode == "legacy" {
+				options = append(options, WithRedisRequestAdmission(nil))
+			}
+			server := startRedisWireServer(t, st, &kvtest.NopCoordinator{}, newRedisWireTestGate(t), options...)
+			conn := dialRedisWire(t, server)
+			helloReply := fmt.Sprintf("*14\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$%d\r\n%s\r\n"+
+				"$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n"+
+				"$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n", len(helloReplyVersion), helloReplyVersion)
+
+			conn.send(t, []string{"HELLO", "3", "SETNAME", "ignored"},
+				[]string{"CLIENT", "GETNAME"},
+				[]string{"HeLLo", "2", "sEtNaMe", "worker"},
+				[]string{"CLIENT", "ID"},
+				[]string{"HELLO", "2", "SETNAME", "temp", "SETNAME", "bad name"},
+				[]string{"CLIENT", "SETNAME", "bad name"},
+				[]string{"CLIENT", "GETNAME"},
+				[]string{"HELLO", "2", "SETNAME", ""},
+				[]string{"CLIENT", "GETNAME"},
+				[]string{"HELLO"})
+			conn.want(t, "-NOPROTO unsupported protocol version\r\n$-1\r\n")
+			conn.want(t, helloReply+":1\r\n")
+			conn.want(t, "-"+invalidClientNameReply+"\r\n-"+invalidClientNameReply+"\r\n$6\r\nworker\r\n")
+			conn.want(t, helloReply+"$-1\r\n"+helloReply)
+		})
+	}
 }
 
 func TestHello_SetNameNotPersistedOnLaterAuthError(t *testing.T) {

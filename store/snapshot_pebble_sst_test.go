@@ -12,6 +12,7 @@ import (
 	"testing/iotest"
 
 	internalutil "github.com/bootjp/elastickv/internal"
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/stretchr/testify/require"
@@ -46,6 +47,64 @@ func TestSSTExportCompressionPolicy(t *testing.T) {
 	t.Parallel()
 	require.Nil(t, sstExportCompression(false))
 	require.Same(t, sstable.NoCompression, sstExportCompression(true))
+}
+
+func TestRestoreOwnedStageGenerationExchange(t *testing.T) {
+	for name, sst := range map[string]bool{"native": false, "sst": true} {
+		t.Run(name, func(t *testing.T) {
+			src := openSSTSnapshotTestStore(t, filepath.Join(t.TempDir(), "source"))
+			src.sstIngestSnapshots = sst
+			require.NoError(t, src.PutAt(t.Context(), []byte("row"), []byte("received"), 7, 0))
+			stream := externalTestSnapshot(t, src)
+			if sst {
+				require.True(t, bytes.HasPrefix(stream, pebbleSSTIngestSnapshotMagic[:]))
+			}
+			parent := t.TempDir()
+			alias := filepath.Join(t.TempDir(), "parent")
+			require.NoError(t, os.Symlink(parent, alias))
+			dir := filepath.Join(parent, "live")
+			dst := openSSTSnapshotTestStore(t, filepath.Join(alias, "live"))
+			// Publication must still reach the pinned parent after the alias moves.
+			require.NoError(t, os.Remove(alias))
+			decoy := t.TempDir()
+			require.NoError(t, os.Symlink(decoy, alias))
+			completed := false
+			stamp := []byte("test generation")
+			require.NoError(t, dst.RestoreRaftSnapshotGeneration(bytes.NewReader(stream), 8, stamp, func() error {
+				completed = true
+				return nil
+			}))
+			require.True(t, completed)
+			entries, err := os.ReadDir(decoy)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+			got, err := dst.GetAt(t.Context(), []byte("row"), 7)
+			require.NoError(t, err)
+			require.Equal(t, []byte("received"), got)
+			installed, err := os.ReadFile(filepath.Join(dir, atomicdir.SnapshotGenerationFile))
+			require.NoError(t, err)
+			require.Equal(t, stamp, installed)
+			require.DirExists(t, filepath.Join(filepath.Dir(dir), atomicdir.SnapshotGenerationSwapDir))
+		})
+	}
+}
+
+func TestMoveRaftSnapshotCandidateRequiresOwnedStage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "live")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	stage, err := newRestoreStage(dir, "sst-ingest-")
+	require.NoError(t, err)
+	work := restoreWorkDir(dir)
+	exchange := filepath.Join(filepath.Dir(dir), atomicdir.SnapshotGenerationSwapDir)
+	unowned := filepath.Join(work, "other")
+	require.NoError(t, os.Mkdir(unowned, 0700))
+	require.ErrorContains(t, moveRaftSnapshotCandidate(dir, unowned, exchange), "unowned")
+	require.DirExists(t, unowned)
+	require.NoDirExists(t, exchange)
+	require.NoError(t, moveRaftSnapshotCandidate(dir, stage, exchange))
+	require.NoDirExists(t, stage)
+	require.DirExists(t, exchange)
+	require.DirExists(t, unowned)
 }
 
 func withSSTIngestTargetFileBytesForTest(target uint64) PebbleStoreOption {
@@ -267,6 +326,8 @@ func TestPebbleStoreCleansStaleSSTSnapshotArtifacts(t *testing.T) {
 			dir + "-sst-checkpoint-stale",
 			dir + "-sst-ingest-stale",
 			dir + "-sst-receive-stale",
+			dir + "-native-v2-stale",
+			dir + "-snapshot-v2-stale",
 			dir + "-restore-backup-stale",
 		}
 		for _, path := range stale {
@@ -322,7 +383,7 @@ func TestSwapInTempDBRollsBackOnMetadataFailure(t *testing.T) {
 	dst.maintenanceMu.Lock()
 	dst.dbMu.Lock()
 	dst.mtx.Lock()
-	err = dst.swapInTempDBWithMetadata(tmpDir, &pebbleSnapshotMetadata{LastCommitTS: 999})
+	err = dst.swapInTempDBWithMetadata(tmpDir, &pebbleSnapshotMetadata{LastCommitTS: 999}, nil)
 	dst.mtx.Unlock()
 	dst.dbMu.Unlock()
 	dst.maintenanceMu.Unlock()

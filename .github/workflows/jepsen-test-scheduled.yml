@@ -78,7 +78,9 @@ jobs:
   test:
     if: ${{ !inputs.faults-only }}
     name: test (${{ matrix.workload }})
-    runs-on: ubuntu-latest
+    # Keep apt package indexes available for graphviz, fuse3 and sqlite3.
+    # Some 26.04 hosted runners expose only the Microsoft apt source.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -230,6 +232,7 @@ jobs:
             --time-limit ${{ inputs.time-limit || '300' }} \
             --rate ${{ inputs.rate || '10' }} \
             --concurrency ${{ inputs.concurrency || '8' }} \
+            --member-count 32 \
             --ports 63791,63792,63793 \
             --host 127.0.0.1
       - name: Run DynamoDB Jepsen workload against elastickv

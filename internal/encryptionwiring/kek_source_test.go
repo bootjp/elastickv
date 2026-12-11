@@ -74,7 +74,7 @@ func TestStartupKEKSourceWiringCachesGuardUnwrapThroughHydration(t *testing.T) {
 	require.NoError(t, encryption.WriteSidecar(f.SidecarPath, sidecar))
 
 	observer := &countingKEKObserver{}
-	wrapper, err := loadKEKAndRunStartupGuards(f, observer)
+	wrapper, err := loadKEKAndRunStartupGuards(f, observer, nil)
 	require.NoError(t, err)
 	require.IsType(t, &encryption.StartupUnwrapCache{}, wrapper,
 		"production source wiring must retain the startup cache")

@@ -25,7 +25,7 @@ type regGateFixture struct {
 // fixtures.
 const regGateDEKID uint32 = 7
 
-func newRegGateStore(t *testing.T, registered *bool) *regGateFixture {
+func newRegGateStore(t *testing.T, registered *bool, options ...PebbleStoreOption) *regGateFixture {
 	t.Helper()
 	ks := encryption.NewKeystore()
 	dek := make([]byte, encryption.KeySize)
@@ -38,14 +38,15 @@ func newRegGateStore(t *testing.T, registered *bool) *regGateFixture {
 		t.Fatalf("NewCipher: %v", err)
 	}
 	dir := filepath.Join(t.TempDir(), "pebble")
-	mvcc, err := NewPebbleStore(dir,
+	defaults := []PebbleStoreOption{
 		WithEncryption(c,
 			encryption.NewDeterministicNonceFactory(0x00AA, 0x0005),
 			func() (uint32, bool) { return regGateDEKID, true }, // DEK always provisioned
 		),
 		WithStorageEnvelopeGate(func() bool { return true }), // cutover fired
 		WithStorageRegistrationGate(func() bool { return *registered }),
-	)
+	}
+	mvcc, err := NewPebbleStore(dir, append(defaults, options...)...)
 	if err != nil {
 		t.Fatalf("NewPebbleStore: %v", err)
 	}

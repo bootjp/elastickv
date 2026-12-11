@@ -1,9 +1,7 @@
 package store
 
 import (
-	"bytes"
 	"context"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -81,50 +79,59 @@ func RaftEntryCommitWatermark(ctx context.Context) (uint64, error) {
 // liveness at the replicated write timestamp.
 func RaftEntryLatestRecord(ctx context.Context, key []byte) (VersionedValue, error) {
 	if sc, _ := ctx.Value(raftEntryScopeKey{}).(*raftEntryScope); sc != nil {
-		return sc.latestRecord(key)
+		return sc.latestRecord(ctx, key)
 	}
 	if sc, _ := ctx.Value(memoryEntryKey{}).(*memoryRaftEntry); sc != nil {
 		version, exists := sc.staged.latestVersionLocked(key)
 		if !exists {
 			return VersionedValue{}, ErrKeyNotFound
 		}
+		retired, err := sc.staged.versionRetirement.retired(key, version.Value, version.TS, version.adoptionEpoch)
+		if err != nil {
+			return VersionedValue{}, err
+		}
+		if retired {
+			return VersionedValue{}, ErrKeyNotFound
+		}
+		version.adoptionEpoch = 0
 		version.Value = nil
 		return version, nil
 	}
 	return VersionedValue{}, errors.Wrap(ErrNotSupported, "Raft entry head read requires a data scope")
 }
 
-func (sc *raftEntryScope) latestRecord(key []byte) (VersionedValue, error) {
+func (sc *raftEntryScope) latestRecord(ctx context.Context, key []byte) (VersionedValue, error) {
 	s := sc.store
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if s.db != sc.db {
 		return VersionedValue{}, errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
+	start := s.keys.versionStart(key)
 	iter, err := sc.batch.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(key, math.MaxUint64),
-		UpperBound: keyUpperBound(key),
+		LowerBound: start,
+		UpperBound: s.keys.versionEnd(key),
 	})
 	if err != nil {
 		return VersionedValue{}, errors.WithStack(err)
 	}
-	record, err := s.readRaftEntryHead(iter, key)
+	record, err := s.readRaftEntryHead(ctx, iter, key, start)
 	if closeErr := iter.Close(); closeErr != nil {
 		return VersionedValue{}, errors.Wrap(closeErr, "close Raft entry head iterator")
 	}
 	return record, err
 }
 
-func (s *pebbleStore) readRaftEntryHead(iter *pebble.Iterator, key []byte) (VersionedValue, error) {
-	if !iter.First() || !skipPebbleMetadataForward(iter) {
+func (s *pebbleStore) readRaftEntryHead(ctx context.Context, iter *pebble.Iterator, key, start []byte) (VersionedValue, error) {
+	if !s.seekVisibleVersion(iter, key, start) || !s.skipMetadataForward(iter) {
 		if err := iter.Error(); err != nil {
 			return VersionedValue{}, errors.WithStack(err)
 		}
 		return VersionedValue{}, ErrKeyNotFound
 	}
 	k := iter.Key()
-	userKey, ts := decodeKeyView(k)
-	if !bytes.Equal(userKey, key) {
+	ts, exact := s.keys.exactVersion(k, key)
+	if !exact {
 		return VersionedValue{}, ErrKeyNotFound
 	}
 	raw, err := iter.ValueAndErr()
@@ -136,6 +143,9 @@ func (s *pebbleStore) readRaftEntryHead(iter *pebble.Iterator, key []byte) (Vers
 		return VersionedValue{}, errors.WithStack(err)
 	}
 	if _, _, err := s.decryptAuthenticatedForKey(k, value, value.Value); err != nil {
+		return VersionedValue{}, err
+	}
+	if err := s.requireRetainedIteratorEntry(ctx, iter); err != nil {
 		return VersionedValue{}, err
 	}
 	return VersionedValue{TS: ts, Tombstone: value.Tombstone, ExpireAt: value.ExpireAt}, nil

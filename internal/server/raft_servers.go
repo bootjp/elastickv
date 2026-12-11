@@ -172,10 +172,14 @@ func startRaftServers(
 				adapter.WithInternalRouteEngine(routeEngine),
 				adapter.WithInternalActiveTimestampTracker(readTracker),
 				adapter.WithInternalMigrationExportRouting(rt.Spec.ID, sqsPartitionResolver),
+				adapter.WithMVCCHistoryPeers(adminGRPCOpts.MigrationToken, clusterbootstrap.BootstrapRuntimeDialOptions(runtimes)),
+				adapter.WithInternalMVCCLearnerCompletion(rt.StateMachine),
 			)...,
 		))
 		pb.RegisterDistributionServer(gs, distServer)
 		registerAdminServerIfPresent(gs, adminServer)
+		registerLegacyRedisFenceGC(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token)
+		registerRedisTxnCleanup(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token, coordinate)
 		// full_node_id MUST be per-node-stable, not per-shard.
 		// rt.spec.id is the Raft group id which every replica of
 		// the same group shares; using it as full_node_id makes

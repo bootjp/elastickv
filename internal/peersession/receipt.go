@@ -16,6 +16,7 @@ type Receipt struct {
 	handle  *Handle
 	message Message
 	method  string
+	grant   *OwnedGrant
 }
 
 // LocalGeneration is the local projection sealed into the accepted session.
@@ -31,12 +32,20 @@ func (r *Receipt) Check(ctx context.Context) error {
 	if r == nil || r.handle == nil {
 		return ErrDenied
 	}
-	return r.handle.validate(ctx, r.message, false)
+	grant, err := r.handle.validateMessage(ctx, r.message, false)
+	if err != nil {
+		return err
+	}
+	if grant != r.grant {
+		return ErrDenied
+	}
+	return nil
 }
 
 // WithAdmission serializes a bounded terminal admission with session revocation.
 // The action must not call Owner APIs, perform I/O, or wait for other goroutines.
-// Catch-up requires a separate grant-owner scope and is deliberately denied here.
+// Catch-up is admitted only with the exact owned grant sealed at receive time.
+// Validation-only authorizers cannot provide a grant for terminal admission.
 func (r *Receipt) WithAdmission(ctx context.Context, action func() error) error {
 	if r == nil || r.handle == nil || !r.handle.owned() || action == nil {
 		return ErrDenied
@@ -46,6 +55,9 @@ func (r *Receipt) WithAdmission(ctx context.Context, action func() error) error 
 	defer h.owner.mu.Unlock()
 	if ctx.Err() != nil {
 		return errors.WithStack(ctx.Err())
+	}
+	if r.message.Traffic == Catchup && (r.grant == nil || h.s.grant != r.grant) {
+		return ErrDenied
 	}
 	if err := h.authorizationLocked(r.message, false); err != nil {
 		return ErrDenied

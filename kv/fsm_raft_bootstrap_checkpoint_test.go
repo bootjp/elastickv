@@ -3,11 +3,13 @@ package kv
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -229,4 +231,97 @@ func TestActivationInspectionCrashAfterSSTIngest(t *testing.T) {
 		require.NoError(t, f.Close())
 
 	}
+}
+
+func TestCheckpointCompletedLearnerPolicy(t *testing.T) {
+	command, prepared, native, keys := activationSigningFixture(t, 0)
+	initial, err := raftbootstrap.InitialActivationPolicy(prepared.Probe.BaselineContext, 11)
+	require.NoError(t, err)
+	intent := raftbootstrap.ProtectedLearnerIntent{PeerID: "learner", Candidate: raftbootstrap.Member{ID: 3, Address: "learner:9000", PublicKeyDigest: raftbootstrap.Digest{9}}}
+	op, err := intent.Operation(native.Identity)
+	require.NoError(t, err)
+	witness, err := initial.Witness()
+	require.NoError(t, err)
+	reserved, err := raftbootstrap.ReserveProtectedLearner(initial, raftbootstrap.GuardedCommand{Witness: witness, OperationID: op}, 13, intent)
+	require.NoError(t, err)
+	change, err := intent.ChangeContext(*reserved.Reservation)
+	require.NoError(t, err)
+	const added = 15
+	p, err := raftbootstrap.CompleteProtectedLearner(reserved, change, added)
+	require.NoError(t, err)
+	digest, err := raftbootstrap.PolicyDigest(p)
+	require.NoError(t, err)
+	// Model the independent verifier's exact authenticated policy commitment.
+	verify := func(_ BootstrapMetadataReader, got PreparedBootstrapActivation, current raftbootstrap.PolicyRecord, cut uint64) error {
+		gotDigest, err := raftbootstrap.PolicyDigest(current)
+		if err != nil || gotDigest != digest || got.ManifestDigest != prepared.ManifestDigest || cut != added {
+			return raftbootstrap.ErrInconsistent
+		}
+		return nil
+	}
+	req := learnerSnapshotRequestsForConfiguration(store.MVCCActivation{Group: p.Identity.Group, Lineage: p.Identity.Cluster}, added, []uint64{intent.Candidate.ID}, nil)[0]
+	before, err := raftbootstrap.PolicyDigest(reserved)
+	require.NoError(t, err)
+	add := raftengine.ProtectedLearnerAdd{
+		Request: req, Change: change, BeforePolicy: before, AfterPolicy: digest, Before: initial.Configuration, After: p.Configuration,
+		Entry: raftbootstrap.EntryIdentity{Cluster: p.Identity.Cluster, Group: p.Identity.Group, Index: added, Term: 4, Digest: raftbootstrap.Digest{7}},
+	}
+	st, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	meta := activationMetadata(t, st)
+	f := activationFSM(t, st, native.Identity, native)
+	require.NoError(t, StagePreparedBootstrapActivation(t.Context(), meta, native.Identity, prepared))
+	r := requireActivationReceipt(t, activationApply(t, f, command, 11))
+	command.Proof = &raftbootstrap.SlotProof{Receipt: r}
+	for i, key := range keys {
+		vote, err := raftbootstrap.SignSlotVote(r, uint64(i+1), key)
+		require.NoError(t, err)
+		command.Proof.Votes = append(command.Proof.Votes, vote)
+	}
+	published := requireActivationReceipt(t, activationApply(t, f, command, 12))
+	require.Equal(t, raftbootstrap.ActivationReceiptAlreadyActive, published.Verdict)
+	key, err := raftbootstrap.ReceiptKeyAt(p.Identity, added)
+	require.NoError(t, err)
+	rows := &checkpointProofReader{BootstrapMetadataReader: meta, rows: map[string][]byte{}}
+	check := func(current raftbootstrap.PolicyRecord, v checkpointPolicyValidator) error {
+		return validateCheckpointPolicy(t.Context(), rows, prepared, current, added, v)
+	}
+	require.ErrorIs(t, check(reserved, verify), raftengine.ErrSnapshotDeferred)
+	require.ErrorIs(t, check(p, nil), raftengine.ErrSnapshotDeferred)
+	require.ErrorIs(t, check(p, verify), store.ErrKeyNotFound)
+	raw, err := json.Marshal(add)
+	require.NoError(t, err)
+	applier := st.(store.RaftEntryApplier)
+	write := func(index uint64, data []byte) {
+		require.NoError(t, applier.ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
+			if err := f.stageProtectedLearnerPolicy(ctx, p); err != nil {
+				return err
+			}
+			return meta.StageRaftControlMetadata(ctx, key, data)
+		}))
+	}
+	write(added, raw)
+	require.NoError(t, check(p, verify))
+	require.Equal(t, raw, rows.rows[string(key)])
+	owner := &bootstrapCheckpointFSM{kvFSM: f}
+	owner.BindPreparation(prepared.ManifestDigest, t.TempDir())
+	_, err = owner.CaptureOwnerSnapshotAt(added)
+	require.ErrorIs(t, err, raftengine.ErrSnapshotDeferred)
+	owner.BindCheckpointPolicyValidator(verify)
+	snap, err := owner.CaptureOwnerSnapshotAt(added)
+	require.NoError(t, err)
+	_, err = snap.WriteTo(io.Discard)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	forged := p
+	forged.Configuration.Members = slices.Clone(p.Configuration.Members)
+	forged.Configuration.Members[len(forged.Configuration.Members)-1].PublicKeyDigest[0]++
+	require.ErrorIs(t, check(forged, verify), raftbootstrap.ErrInconsistent)
+	add.Request.Participation[0]++
+	stale, err := json.Marshal(add)
+	require.NoError(t, err)
+	write(added+1, stale)
+	rows.rows = map[string][]byte{}
+	require.ErrorIs(t, check(p, verify), raftbootstrap.ErrInconsistent)
 }

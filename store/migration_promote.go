@@ -31,6 +31,8 @@ type migrationPromotionPlan struct {
 // Every v3 split includes the legacy alias bracket. The ACK map records
 // sequence and cursor, but cannot prove a sealed, complete bracket (even an
 // empty one). Neither scanning staging nor a cached Done can supply that proof.
+// Admitting a job requires an activated v4 identity binding the route and
+// complete bracket manifest to the sealed source history, including absences.
 func CheckMigrationPromotion(job uint64) error {
 	if job != 0 {
 		return errors.WithStack(ErrLegacyAliasMigration)
@@ -248,6 +250,9 @@ func (s *pebbleStore) promoteVersionsLocked(ctx context.Context, opts PromoteVer
 	if err := validatePromoteVersionsOptions(opts); err != nil {
 		return PromoteVersionsResult{}, err
 	}
+	if s.usesLogicalMVCCRules() {
+		return PromoteVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	}
 	if opts.MaxVersions <= 0 {
 		return PromoteVersionsResult{Done: true}, nil
 	}
@@ -398,6 +403,9 @@ func finishPromotionResult(
 }
 
 func (s *pebbleStore) pebblePromotionStateAndCursor(opts PromoteVersionsOptions) (PromotionState, []byte, error) {
+	if err := CheckMigrationPromotion(opts.JobID); err != nil {
+		return PromotionState{}, nil, err
+	}
 	if opts.JobID == 0 {
 		return PromotionState{}, opts.Cursor, nil
 	}
@@ -429,7 +437,7 @@ func (s *pebbleStore) readPebblePromotionState(jobID uint64) (PromotionState, bo
 }
 
 func (s *pebbleStore) readPebblePromotionStates() (map[uint64]PromotionState, error) {
-	val, closer, err := s.db.Get(migrationPromoteMetaKeyBytes)
+	val, closer, err := s.db.Get(s.keys.meta(migrationPromoteMetaKeyBytes))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return make(map[uint64]PromotionState), nil
@@ -450,7 +458,7 @@ func (s *pebbleStore) stagePebblePromotionState(batch *pebble.Batch, jobID uint6
 		return err
 	}
 	states[jobID] = clonePromotionState(state)
-	return errors.WithStack(batch.Set(migrationPromoteMetaKeyBytes, encodeMigrationPromotionStates(states), nil))
+	return errors.WithStack(batch.Set(s.keys.meta(migrationPromoteMetaKeyBytes), encodeMigrationPromotionStates(states), nil))
 }
 
 func (s *pebbleStore) commitPebblePromoteVersions(
@@ -475,7 +483,7 @@ func (s *pebbleStore) commitPebblePromoteVersions(
 		return err
 	}
 	for _, version := range versions {
-		if err := batch.Delete(encodeKey(version.staged.Key, version.staged.CommitTS), nil); err != nil {
+		if err := batch.Delete(s.keys.point(version.staged.Key, version.staged.CommitTS), nil); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -498,7 +506,7 @@ func (s *pebbleStore) stagePromotionMetadata(batch *pebble.Batch, jobID, index, 
 			return err
 		}
 	}
-	if err := stagePebbleAppliedIndex(batch, index); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, index); err != nil {
 		return err
 	}
 	if epoch > s.versionRetirement.adoptionEpoch {
@@ -537,7 +545,7 @@ func (s *pebbleStore) commitPebblePromotionBatch(
 		if maxPromotedTS > newLastTS {
 			newLastTS = maxPromotedTS
 		}
-		if err := setPebbleUint64InBatch(batch, metaLastCommitTSBytes, newLastTS); err != nil {
+		if err := setPebbleUint64InBatch(batch, s.keys.meta(metaLastCommitTSBytes), newLastTS); err != nil {
 			return err
 		}
 		if err := batch.Commit(writeOpts); err != nil {

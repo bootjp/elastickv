@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"math"
 
 	"github.com/cockroachdb/errors"
@@ -41,20 +42,30 @@ func (opts ExportVersionsOptions) retiredOrReclaimed(version MVCCVersion) (bool,
 // A nil page means the committed record requires no further physical work.
 func (state versionRetirementState) reclamationOptions(jobID uint64, id string) (*ExportVersionsOptions, error) {
 	for _, entry := range state.records {
-		if entry.record.ID != id || entry.record.JobID != jobID {
+		record := entry.record
+		if record.ID != id || record.JobID != jobID {
 			continue
 		}
-		if entry.match == nil {
+		if entry.match == nil || record.Epoch > state.adoptionEpoch {
 			return nil, errors.WithStack(ErrVersionRetirementUnavailable)
 		}
-		if entry.record.NoReclaim || state.reclamation[id].Done {
+		// Use the same bounds for the identity check and for the whole page.
+		record.StartKey, record.EndKey = bytes.Clone(record.StartKey), bytes.Clone(record.EndKey)
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if !bytes.Equal(encoded, entry.encoded) {
+			return nil, errors.WithStack(ErrVersionRetirementConflict)
+		}
+		if record.NoReclaim || state.reclamation[id].Done {
 			return nil, nil
 		}
 		return &ExportVersionsOptions{
-			StartKey: entry.record.StartKey, EndKey: entry.record.EndKey,
-			MaxCommitTSInclusive: entry.record.CommitCeiling, ReadTS: math.MaxUint64,
+			StartKey: record.StartKey, EndKey: record.EndKey,
+			MaxCommitTSInclusive: record.CommitCeiling, ReadTS: math.MaxUint64,
 			ExcludeLegacyAliases: true, AcceptVersion: entry.match, includeRetired: true,
-			reclamation: &versionRetirementReclamation{epoch: entry.record.Epoch, current: state.adoptionEpoch},
+			reclamation: &versionRetirementReclamation{epoch: record.Epoch, current: state.adoptionEpoch},
 			MaxVersions: retirementReclaimPageVersions, MaxBytes: retirementReclaimPageBytes,
 			MaxScannedBytes: retirementReclaimPageBytes,
 			Cursor:          bytes.Clone(state.reclamation[id].NextCursor),
@@ -94,13 +105,16 @@ func (s *pebbleStore) ReclaimVersionRetirement(ctx context.Context, jobID uint64
 	if opts == nil {
 		return CleanupVersionsResult{Done: true}, nil
 	}
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
+		return CleanupVersionsResult{}, err
+	}
 	exported, err := s.exportVersionsFromLocked(ctx, s.db, *opts, true)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := stageCleanupVersionDeletes(batch, exported.Versions); err != nil {
+	if err := s.keys.stageCleanupVersionDeletes(batch, exported.Versions); err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	if err := batch.Commit(pebble.Sync); err != nil {
@@ -125,6 +139,9 @@ func (s *mvccStore) ReclaimVersionRetirement(ctx context.Context, jobID uint64, 
 	}
 	if page == nil {
 		return CleanupVersionsResult{Done: true}, nil
+	}
+	if _, held := s.raftControl[string(mvccHistoryHoldKey)]; held {
+		return CleanupVersionsResult{}, errors.WithStack(ErrMVCCHistoryHeld)
 	}
 	opts := normalizeExportVersionsOptions(*page)
 	pos, err := decodeExportCursorForOptions(opts)

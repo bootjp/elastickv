@@ -62,7 +62,9 @@ type VersionRetirementStore interface {
 
 type compiledVersionRetirement struct {
 	record VersionRetirement
-	match  func(key, value []byte) bool
+	// Keep the committed encoding separate from slices exposed to callbacks.
+	encoded json.RawMessage
+	match   func(key, value []byte) bool
 }
 
 type versionRetirementState struct {
@@ -77,9 +79,9 @@ type versionRetirementState struct {
 type versionRetirementStageKey struct{}
 
 func encodeVersionRetirements(records []compiledVersionRetirement) ([]byte, error) {
-	values := make([]VersionRetirement, len(records))
+	values := make([]json.RawMessage, len(records))
 	for i, entry := range records {
-		values[i] = entry.record
+		values[i] = entry.encoded
 	}
 	data, err := json.Marshal(values)
 	if err != nil {
@@ -152,11 +154,7 @@ func (state versionRetirementState) append(record VersionRetirement) (versionRet
 	}
 	for _, existing := range state.records {
 		if existing.record.ID == record.ID {
-			previous, err := json.Marshal(existing.record)
-			if err != nil {
-				return state, errors.WithStack(err)
-			}
-			if !bytes.Equal(previous, encoded) {
+			if !bytes.Equal(existing.encoded, encoded) {
 				return state, errors.WithStack(ErrVersionRetirementConflict)
 			}
 			return state, nil
@@ -168,7 +166,7 @@ func (state versionRetirementState) append(record VersionRetirement) (versionRet
 	owned := record
 	owned.StartKey, owned.EndKey = bytes.Clone(record.StartKey), bytes.Clone(record.EndKey)
 	owned.Selector = bytes.Clone(record.Selector)
-	entry := compiledVersionRetirement{record: owned, match: selector.Match}
+	entry := compiledVersionRetirement{record: owned, encoded: encoded, match: selector.Match}
 	state.records = append(append([]compiledVersionRetirement(nil), state.records...), entry)
 	sort.Slice(state.records, func(i, j int) bool { return state.records[i].record.ID < state.records[j].record.ID })
 	return state, nil
@@ -221,7 +219,10 @@ func (s *pebbleStore) retiredIteratorEntry(ctx context.Context, iter *pebble.Ite
 	if len(state.records) == 0 && (len(raw) == 0 || raw[0]&adoptedVersionMask == 0) {
 		return false, nil
 	}
-	key, timestamp := decodeKeyView(iter.Key())
+	key, timestamp := s.keys.decode(iter.Key())
+	if key == nil {
+		return false, errors.WithStack(ErrVersionRetirementUnavailable)
+	}
 	value, err := decodeValueView(iter.Value())
 	if err != nil {
 		return false, err
@@ -233,6 +234,9 @@ func (s *pebbleStore) retiredIteratorEntry(ctx context.Context, iter *pebble.Ite
 	plain, err = finishAuthenticatedValue(plain, flag)
 	if err != nil {
 		return false, err
+	}
+	if value.Tombstone {
+		plain = nil
 	}
 	return state.retired(key, plain, timestamp, value.AdoptionEpoch)
 }
@@ -260,15 +264,16 @@ func (s *pebbleStore) retainedConflictResult(ctx context.Context, iter *pebble.I
 }
 
 func (s *pebbleStore) retainedCommittedVersionAt(ctx context.Context, key []byte, ts uint64) (bool, error) {
-	if isPebbleOperationalKey(encodeKey(key, ts)) {
+	physical := s.keys.point(key, ts)
+	if s.keys.isMeta(physical) {
 		return false, nil
 	}
-	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{LowerBound: encodeKey(key, ts), UpperBound: keyUpperBound(key)})
+	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{LowerBound: physical, UpperBound: s.keys.versionEnd(key)})
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
 	defer iter.Close()
-	if !iter.First() || !bytes.Equal(iter.Key(), encodeKey(key, ts)) {
+	if !iter.First() || !bytes.Equal(iter.Key(), physical) {
 		return false, errors.WithStack(iter.Error())
 	}
 	retired, err := s.retiredIteratorEntry(ctx, iter)
@@ -357,28 +362,17 @@ func (s *mvccStore) validateRetirementAndCommitFence(mutations []*KVPairMutation
 }
 
 func (s *pebbleStore) loadVersionRetirements() error {
-	epoch, err := s.readVersionAdoptionEpochLocked(s.db)
+	epochBytes, err := s.readRetirementMetadata(versionAdoptionMetadataKey)
 	if err != nil {
 		return err
 	}
-	physical, err := raftControlKey([]byte(versionRetirementMetadataKey))
+	epoch, err := decodeVersionAdoptionEpoch(epochBytes)
 	if err != nil {
 		return err
 	}
-	value, closer, err := s.db.Get(physical)
-	if errors.Is(err, pebble.ErrNotFound) {
-		s.versionRetirement = versionRetirementState{compiler: s.versionRetirement.compiler, adoptionEpoch: epoch}
-		return nil
-	}
+	data, err := s.readRetirementMetadata(versionRetirementMetadataKey)
 	if err != nil {
-		return errors.WithStack(err)
-	}
-	data, decodeErr := s.decodeRaftControlValue(physical, value)
-	if err := errors.Join(decodeErr, closer.Close()); err != nil {
 		return err
-	}
-	if len(data) == 0 {
-		return errors.New("empty version retirement metadata")
 	}
 	state, err := decodeVersionRetirements(data, s.versionRetirement.compiler)
 	if err != nil {
@@ -389,6 +383,29 @@ func (s *pebbleStore) loadVersionRetirements() error {
 		return err
 	}
 	return nil
+}
+
+func (s *pebbleStore) readRetirementMetadata(name string) ([]byte, error) {
+	raw, err := raftControlKey([]byte(name))
+	if err != nil {
+		return nil, err
+	}
+	key := s.keys.meta(raw)
+	value, closer, err := s.db.Get(key)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	data, err := s.decodeRaftControlValue(key, value)
+	if err := errors.Join(err, closer.Close()); err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.WithStack(ErrVersionRetirementUnavailable)
+	}
+	return data, nil
 }
 
 func (s *pebbleStore) ConfigureVersionRetirement(compiler VersionRetirementCompiler) error {

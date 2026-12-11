@@ -203,6 +203,21 @@ func TestSkipGate_ReturnsEffectiveAppliedOnSkip(t *testing.T) {
 		"skip path MUST return the FSM's durable applied index so Engine.Open seeds e.applied above snapshot.Index")
 }
 
+func TestSkipGateRejectsFSMPositionAheadOfRecoveredCommit(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("last committed snapshot")
+	crc, _ := writeFSMFileForTest(t, dir, 100, payload)
+	fsm := &skipGateFSM{applied: 151, appliedPresent: true}
+	snapshot := raftTestSnapshot(100, 1, []uint64{1}, encodeSnapshotToken(100, crc))
+	observer := &recordingObs{}
+	effective, err := restoreSnapshotState(fsm, snapshot, 150, dir, observer, nil)
+	require.ErrorContains(t, err, "durable applied index 151 exceeds recovered commit 150")
+	require.Zero(t, effective)
+	require.Empty(t, fsm.bodyBytes)
+	require.Empty(t, observer.skipped)
+	require.Empty(t, observer.executed)
+}
+
 // TestSkipGate_EmitsAfterSuccess pins coderabbit Major #934 (emit-
 // after-success). reportColdStart must run AFTER the
 // applyHeaderStateOnSkip / openAndRestoreFSMSnapshot path completes,

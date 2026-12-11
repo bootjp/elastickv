@@ -26,7 +26,10 @@ func (e *Engine) recoverProtectedConfigurationIndex(prepared preparedOpenState) 
 	}
 	index, err := e.provenSnapshotConfigurationIndex(snapshotIndex)
 	if err != nil {
-		return err
+		index, err = e.recoverProtectedLearnerSnapshotIndex(&prepared.disk.LocalSnap, err)
+		if err != nil {
+			return err
+		}
 	}
 	e.configIndex.Store(index)
 	return nil
@@ -73,6 +76,8 @@ type RecoveredState struct {
 	confState                   *raftpb.ConfState
 	applied, configurationIndex uint64
 	peers                       []Peer
+	waiting                     *mvccWaitingLearner
+	learnerEnrollment           raftengine.LearnerSnapshotRequest
 }
 
 // VerifyPreparation must precede initial (floor-zero) policy publication. The
@@ -110,6 +115,22 @@ func (s RecoveredState) ConfState() *raftpb.ConfState {
 }
 func (s RecoveredState) Peers() []Peer { return slices.Clone(s.peers) }
 
+// WaitingMVCCLearner is present only after startup authentication and
+// synchronization of a protected learner's initial WAL and empty FSM.
+func (s RecoveredState) WaitingMVCCLearner() (raftengine.LearnerSnapshotRequest, raftengine.ProtectedLearnerSnapshotScope, bool) {
+	if w := s.waiting; w != nil && w.protected.PolicyActivationIndex != 0 {
+		return w.request, w.protected, true
+	}
+	return raftengine.LearnerSnapshotRequest{}, raftengine.ProtectedLearnerSnapshotScope{}, false
+}
+
+func (s RecoveredState) MVCCLearnerEnrollment() raftengine.LearnerSnapshotRequest {
+	if s.waiting != nil {
+		return s.waiting.request
+	}
+	return s.learnerEnrollment
+}
+
 func (e *Engine) publishRecoveredAdmission() error {
 	if e.recoveredAdmission == nil {
 		return nil
@@ -129,31 +150,10 @@ func (e *Engine) withRecoveredState(consume func(RecoveredState) error, publish 
 	if e.recoveredIdentity == nil {
 		return errors.WithStack(ErrWALIdentity)
 	}
-	e.storage.Lock()
-	hardState, confState, err := e.storage.InitialState()
-	if err == nil {
-		hardState, _ = proto.Clone(hardState).(*raftpb.HardState)
-		confState, _ = proto.Clone(confState).(*raftpb.ConfState)
-	}
-	e.storage.Unlock()
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	ref, err := installedSnapshotReference(e.storage)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if !validRecoveryPrefix(hardState, confState, e.applied, e.currentConfigIndex(), ref.metadata.GetIndex()) {
-		return errors.New("native recovery admission prefix is not reconciled")
-	}
-	peers, err := snapshotPeerInventory(e.peers, confState)
+	state, err := e.admissionRecoveryImage()
 	if err != nil {
 		return err
 	}
-	state := RecoveredState{cut: SnapshotCut{Index: ref.metadata.GetIndex(), Term: ref.metadata.GetTerm()}, identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
-		hardState: hardState, confState: confState,
-		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers}
-	state.hardState, state.confState = state.HardState(), state.ConfState()
 	// Seed A from actual native authority only after the durable recovery prefix
 	// has been verified, and release A before policy/owner publication callbacks.
 	if publish {
@@ -164,9 +164,49 @@ func (e *Engine) withRecoveredState(consume func(RecoveredState) error, publish 
 	return errors.WithStack(consume(state))
 }
 
+func (e *Engine) admissionRecoveryImage() (RecoveredState, error) {
+	if w := e.awaitingMVCCLearner.Load(); w != nil && e.applied == 0 {
+		return RecoveredState{identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}), waiting: w}, nil
+	}
+	return e.recoveredAdmissionState()
+}
+
+func (e *Engine) recoveredAdmissionState() (RecoveredState, error) {
+	e.storage.Lock()
+	hardState, confState, err := e.storage.InitialState()
+	if err == nil {
+		hardState, _ = proto.Clone(hardState).(*raftpb.HardState)
+		confState, _ = proto.Clone(confState).(*raftpb.ConfState)
+	}
+	e.storage.Unlock()
+	if err != nil {
+		return RecoveredState{}, errors.WithStack(err)
+	}
+	ref, err := installedSnapshotReference(e.storage)
+	if err != nil {
+		return RecoveredState{}, errors.WithStack(err)
+	}
+	if hasMVCCWALJournal(e.persist) {
+		confState = e.protectedNativeConfState()
+	}
+	if !validRecoveryPrefix(hardState, confState, e.applied, e.currentConfigIndex(), ref.metadata.GetIndex()) {
+		return RecoveredState{}, errors.New("native recovery admission prefix is not reconciled")
+	}
+	peers, err := snapshotPeerInventory(e.peers, confState)
+	if err != nil {
+		return RecoveredState{}, err
+	}
+	state := RecoveredState{cut: SnapshotCut{Index: ref.metadata.GetIndex(), Term: ref.metadata.GetTerm()}, identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
+		hardState: hardState, confState: confState,
+		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers,
+		learnerEnrollment: e.durableLearnerInstall().Request}
+	state.hardState, state.confState = state.HardState(), state.ConfState()
+	return state, nil
+}
+
 func validRecoveryPrefix(hardState *raftpb.HardState, confState *raftpb.ConfState, applied, configIndex, snapshotIndex uint64) bool {
 	return hardState != nil && confState != nil && hardState.GetTerm() != 0 && applied >= hardState.GetCommit() &&
-		configIndex <= snapshotIndex && snapshotIndex <= applied
+		configIndex <= applied && snapshotIndex <= applied
 }
 
 func recoveredRawNodeForOpen(prepared preparedOpenState) (*etcdraft.RawNode, uint64, uint64, error) {
@@ -223,7 +263,29 @@ func (e *Engine) reconcileIdentityAdmission() error {
 	return nil
 }
 
+// During startup RawNode may replay configuration entries after the selected
+// snapshot even though their indexes are durable in the FSM. Verify the
+// replayed bytes at their WAL positions. Normal apply still skips durable
+// changes, and the check never grants access beyond the confirmed commit.
+func (e *Engine) readyVerificationCursor(rd etcdraft.Ready) uint64 {
+	if !e.admissionPublished && len(rd.CommittedEntries) != 0 {
+		first := rd.CommittedEntries[0].GetIndex()
+		if first != 0 && first <= e.applied {
+			return first - 1
+		}
+	}
+	return e.applied
+}
+
 func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
+	if err := authorizeMVCCApply(e.persist, e.readyVerificationCursor(rd), rd.CommittedEntries); err != nil {
+		return err
+	}
+	// Protected admission callbacks read the canonical store. The staged
+	// prefix cannot publish identity or dispatch Raft traffic before exchange.
+	if e.startupReplayCleanup != nil {
+		return e.applyCommitted(entryValues(rd.CommittedEntries))
+	}
 	if err := e.checkRemovalNotificationTransport(rd.CommittedEntries); err != nil {
 		return err
 	}
@@ -262,7 +324,15 @@ func (e *Engine) applyProtectedReady(rd etcdraft.Ready) error {
 }
 
 func (e *Engine) applyUnprotectedReady(rd etcdraft.Ready) error {
-	if err := e.sendReadyMessages(rd); err != nil {
+	// The detached removal dial has no participation signer. Queue signed
+	// traffic on the normal dispatcher while the peer is still a member.
+	var err error
+	if e.peerMVCCAuth != nil {
+		err = e.sendMessages(messageValues(e.readProbeDispatchMessages(rd)))
+	} else {
+		err = e.sendReadyMessages(rd)
+	}
+	if err != nil {
 		return err
 	}
 	return e.applyCommitted(entryValues(rd.CommittedEntries))
@@ -290,10 +360,11 @@ func (e *Engine) checkRemovalNotificationTransport(entries []*raftpb.Entry) erro
 
 // Capture the address before persistence or apply can retire the dispatcher.
 type syncCommitReply struct {
-	index      uint64
-	route      removedLeaderRoute
-	dispatcher *peerQueues
-	message    raftpb.Message
+	index         uint64
+	route         removedLeaderRoute
+	dispatcher    *peerQueues
+	message       raftpb.Message
+	participation mvccPeerParticipation
 }
 
 func (e *Engine) holdSyncCommitReplies(rd etcdraft.Ready) etcdraft.Ready {
@@ -309,7 +380,16 @@ func (e *Engine) holdSyncCommitReplies(rd etcdraft.Ready) etcdraft.Ready {
 				keep = append(keep, rd.Messages[:i]...)
 			}
 			route := e.captureRemovedLeaderRoute(msg, e.applied, index)
-			e.syncReplies = append(e.syncReplies, syncCommitReply{index, route, e.peerDispatchers[msg.GetTo()], cloneDispatchMessage(*msg)})
+			reply := syncCommitReply{index: index, route: route, dispatcher: e.peerDispatchers[msg.GetTo()], message: cloneDispatchMessage(*msg)}
+			if e.peerMVCCAuth != nil {
+				participation, err := e.captureMVCCParticipation(*msg)
+				if err != nil {
+					e.dispatchDropCount.Add(1)
+					continue
+				}
+				reply.participation = participation
+			}
+			e.syncReplies = append(e.syncReplies, reply)
 		} else if keep != nil {
 			keep = append(keep, msg)
 		}
@@ -329,6 +409,15 @@ func (e *Engine) releaseSyncCommitReplies() error {
 		e.syncReplies[0] = syncCommitReply{}
 		e.syncReplies = e.syncReplies[1:]
 		if pd := e.peerDispatchers[reply.message.GetTo()]; pd != nil && pd == reply.dispatcher {
+			if e.peerMVCCAuth != nil {
+				current, err := e.captureMVCCParticipation(reply.message)
+				if err != nil {
+					return err
+				}
+				if current != reply.participation {
+					continue
+				}
+			}
 			if err := e.sendMessages([]raftpb.Message{reply.message}); err != nil {
 				return err
 			}
@@ -353,7 +442,7 @@ func (route removedLeaderRoute) take(dispatcher *peerQueues, index uint64) Peer 
 }
 
 func (e *Engine) captureRemovedLeaderRoute(msg *raftpb.Message, after, index uint64) removedLeaderRoute {
-	if after >= index || msg.GetReject() {
+	if after >= index || msg.GetReject() || e.peerMVCCAuth != nil {
 		return removedLeaderRoute{}
 	}
 	return removedLeaderRoute{e.plaintextLeaderRoute(msg), after}

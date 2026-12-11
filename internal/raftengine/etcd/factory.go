@@ -15,6 +15,12 @@ import (
 type FactoryConfig struct {
 	namespaceOwnership io.Closer
 	namespaceRecovery  NamespaceRecoveryVerifier
+	directoryOwnership *RaftDirectoryOwnership
+	mvccRecovery       *MVCCRecovery
+	peerMVCCAuth       *MVCCPeerAuthentication
+	// AsyncMVCCStorage opts provisioned MVCC groups into the ordered actors.
+	// Their authenticated snapshot exchange still has exclusive ownership.
+	AsyncMVCCStorage bool
 	// BootstrapStartup configures protected transport before any RawNode or
 	// dispatch worker starts. It must use explicitly provisioned identity.
 	BootstrapStartup func(raftengine.FactoryConfig, *GRPCTransport) (*BootstrapStartup, error)
@@ -36,17 +42,19 @@ type FactoryConfig struct {
 }
 
 type BootstrapStartup struct {
-	ValidateRecovered        func(RecoveredState) error
-	ValidateReceivedSnapshot func([]Peer, SnapshotCut, io.Reader) error
-	NativeAdmission          raftengine.NativeAdmission
-	NativeIdentity           *WALIdentity
-	RecoveredAdmission       func(RecoveredState) error
-	AdmissionChanged         func()
-	BeforeAdmissionChange    func(raftengine.AppliedEntryIdentity, []byte) error
-	PublicReady              func() bool
-	ServerOptions            []grpc.ServerOption
-	Register                 func(grpc.ServiceRegistrar)
-	Close                    func()
+	ValidateRecovered         func(RecoveredState) error
+	ValidateReceivedSnapshot  func([]Peer, SnapshotCut, io.Reader) error
+	EngineOpened              func(*Engine)
+	NativeAdmission           raftengine.NativeAdmission
+	ProtectedLearnerCandidate ProtectedLearnerCandidate
+	NativeIdentity            *WALIdentity
+	RecoveredAdmission        func(RecoveredState) error
+	AdmissionChanged          func()
+	BeforeAdmissionChange     func(raftengine.AppliedEntryIdentity, []byte) error
+	PublicReady               func() bool
+	ServerOptions             []grpc.ServerOption
+	Register                  func(grpc.ServiceRegistrar)
+	Close                     func()
 }
 
 // Factory creates etcd raft engine instances.
@@ -64,6 +72,24 @@ func NewFactory(cfg FactoryConfig) *Factory {
 func (f *Factory) WithBootstrapStartup(setup func(raftengine.FactoryConfig, *GRPCTransport) (*BootstrapStartup, error)) *Factory {
 	copy := *f
 	copy.cfg.BootstrapStartup = setup
+	return &copy
+}
+
+func (f *Factory) WithDirectoryOwnership(ownership *RaftDirectoryOwnership) *Factory {
+	copy := *f
+	copy.cfg.directoryOwnership = ownership
+	return &copy
+}
+
+func (f *Factory) WithMVCCRecovery(recovery *MVCCRecovery) *Factory {
+	copy := *f
+	copy.cfg.mvccRecovery = recovery
+	return &copy
+}
+
+func (f *Factory) WithMVCCPeerAuthentication(authentication *MVCCPeerAuthentication) *Factory {
+	copy := *f
+	copy.cfg.peerMVCCAuth = authentication
 	return &copy
 }
 
@@ -96,7 +122,9 @@ func factoryOpenPeers(cfg raftengine.FactoryConfig) ([]Peer, *ReceivedSnapshotOp
 
 func (f *Factory) initialTransport(peers []Peer) *GRPCTransport {
 	if len(peers) > 1 || f.cfg.BootstrapStartup != nil {
-		return NewGRPCTransport(peers)
+		transport := NewGRPCTransport(peers)
+		transport.setStartupIngressBlocked(true)
+		return transport
 	}
 	return nil
 }
@@ -119,45 +147,50 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		factoryTransport: func(selected []Peer) *GRPCTransport {
 			if transport == nil && len(selected) > 1 {
 				transport = NewGRPCTransport(selected)
+				transport.setStartupIngressBlocked(true)
 			}
 			return transport
 		},
-		ReceivedSnapshotOpen:     prepared,
-		ValidateRecovered:        startup.ValidateRecovered,
-		ValidateReceivedSnapshot: startup.ValidateReceivedSnapshot,
-		namespaceOwnership:       f.cfg.namespaceOwnership,
-		namespaceRecovery:        f.cfg.namespaceRecovery,
-		NativeAdmission:          startup.NativeAdmission,
-		GroupID:                  cfg.GroupID,
-		NativeIdentity:           startup.NativeIdentity,
-		RecoveredAdmission:       startup.RecoveredAdmission,
-		AdmissionChanged:         startup.AdmissionChanged,
-		BeforeAdmissionChange:    startup.BeforeAdmissionChange,
-		LocalID:                  cfg.LocalID,
-		LocalAddress:             cfg.LocalAddress,
-		DataDir:                  cfg.DataDir,
-		Peers:                    peers,
-		BootstrapSeed:            peersFromServers(cfg.BootstrapSeed),
-		Bootstrap:                cfg.Bootstrap,
-		JoinAsLearner:            cfg.JoinAsLearner,
-		Transport:                transport,
-		StateMachine:             cfg.StateMachine,
-		TickInterval:             f.cfg.TickInterval,
-		HeartbeatTick:            f.cfg.HeartbeatTick,
-		ElectionTick:             f.cfg.ElectionTick,
-		MaxSizePerMsg:            f.cfg.MaxSizePerMsg,
-		MaxInflightMsg:           f.cfg.MaxInflightMsg,
-		RaftCipher:               f.cfg.RaftCipher,
-		RaftCutoverIndex:         f.cfg.RaftCutoverIndex,
-		ColdStartObserver:        f.cfg.ColdStartObserver,
+		ReceivedSnapshotOpen:      prepared,
+		ValidateRecovered:         startup.ValidateRecovered,
+		ValidateReceivedSnapshot:  startup.ValidateReceivedSnapshot,
+		asyncMVCCStorage:          f.usesAsyncRecovery(startup),
+		namespaceOwnership:        f.cfg.namespaceOwnership,
+		namespaceRecovery:         f.cfg.namespaceRecovery,
+		directoryOwnership:        f.cfg.directoryOwnership,
+		mvccWALJournal:            f.mvccJournalForOpen(),
+		peerMVCCAuth:              f.cfg.peerMVCCAuth,
+		NativeAdmission:           startup.NativeAdmission,
+		ProtectedLearnerCandidate: startup.ProtectedLearnerCandidate,
+		GroupID:                   cfg.GroupID,
+		NativeIdentity:            startup.NativeIdentity,
+		RecoveredAdmission:        startup.RecoveredAdmission,
+		AdmissionChanged:          startup.AdmissionChanged,
+		BeforeAdmissionChange:     startup.BeforeAdmissionChange,
+		LocalID:                   cfg.LocalID,
+		LocalAddress:              cfg.LocalAddress,
+		DataDir:                   cfg.DataDir,
+		Peers:                     peers,
+		BootstrapSeed:             peersFromServers(cfg.BootstrapSeed),
+		Bootstrap:                 cfg.Bootstrap,
+		JoinAsLearner:             cfg.JoinAsLearner,
+		Transport:                 transport,
+		StateMachine:              cfg.StateMachine,
+		TickInterval:              f.cfg.TickInterval,
+		HeartbeatTick:             f.cfg.HeartbeatTick,
+		ElectionTick:              f.cfg.ElectionTick,
+		MaxSizePerMsg:             f.cfg.MaxSizePerMsg,
+		MaxInflightMsg:            f.cfg.MaxInflightMsg,
+		RaftCipher:                f.cfg.RaftCipher,
+		RaftCutoverIndex:          f.cfg.RaftCutoverIndex,
+		ColdStartObserver:         f.cfg.ColdStartObserver,
 	})
 	if err != nil {
-		closeBootstrapStartup(startup)
-		var closeErr error
-		if transport != nil {
-			closeErr = errors.WithStack(transport.Close())
-		}
-		return nil, errors.WithStack(errors.CombineErrors(err, closeErr))
+		return nil, closeFailedEngineOpen(startup, transport, err)
+	}
+
+	if startup.EngineOpened != nil {
+		startup.EngineOpened(engine)
 	}
 
 	var register func(grpc.ServiceRegistrar)
@@ -179,6 +212,26 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		RegisterTransport: register,
 		Close:             closeFunc,
 	}, nil
+}
+
+func closeFailedEngineOpen(startup *BootstrapStartup, transport *GRPCTransport, openErr error) error {
+	closeBootstrapStartup(startup)
+	var closeErr error
+	if transport != nil {
+		closeErr = errors.WithStack(transport.Close())
+	}
+	return errors.WithStack(errors.CombineErrors(openErr, closeErr))
+}
+
+func (f *Factory) usesAsyncRecovery(startup *BootstrapStartup) bool {
+	return f.cfg.AsyncMVCCStorage && f.cfg.mvccRecovery != nil && startup.NativeAdmission == nil
+}
+
+func (f *Factory) mvccJournalForOpen() *mvccWALJournal {
+	if f.cfg.mvccRecovery == nil {
+		return nil
+	}
+	return f.cfg.mvccRecovery.journal
 }
 
 func (f *Factory) prepareBootstrapStartup(cfg raftengine.FactoryConfig, transport *GRPCTransport) (*BootstrapStartup, error) {

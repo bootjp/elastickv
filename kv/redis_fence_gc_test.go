@@ -24,6 +24,7 @@ import (
 )
 
 type redisFenceGCTestNode struct {
+	fsm           FSM
 	peer          raftengine.Server
 	group         *ShardGroup
 	legacyProbe   *atomic.Bool
@@ -318,7 +319,7 @@ func newRedisFenceGCTestClusterForGroup(t *testing.T, groupID uint64) []*redisFe
 			server.Stop()
 			require.NoError(t, rt.Close())
 		})
-		nodes = append(nodes, &redisFenceGCTestNode{peer: peer, group: &ShardGroup{Engine: rt.Engine, Store: st}, legacyProbe: legacy, olderProtocol: olderProtocol, holdConf: holdConf, backupTracker: tracker})
+		nodes = append(nodes, &redisFenceGCTestNode{fsm: fsm, peer: peer, group: &ShardGroup{Engine: rt.Engine, Store: st}, legacyProbe: legacy, olderProtocol: olderProtocol, holdConf: holdConf, backupTracker: tracker})
 	}
 	return nodes
 }

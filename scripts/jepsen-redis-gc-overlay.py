@@ -22,13 +22,14 @@ def overlay(name, edits):
     replacements[str(source)] = str(changed)
 
 
-overlay("kv/compactor.go", [
-    ("defaultFSMCompactorInterval        = 5 * time.Minute",
-     "defaultFSMCompactorInterval        = 2 * time.Second"),
-    ("defaultFSMCompactorRetentionWindow = 30 * time.Minute",
-     "defaultFSMCompactorRetentionWindow = 8 * time.Second"),
-    ("defaultFSMCompactorLeaderCooldown  = 30 * time.Minute",
-     "defaultFSMCompactorLeaderCooldown  = 2 * time.Second"),
+# Keep the fixture's compaction schedule independent of the runner's PSI.
+# Pebble backpressure and the retention and Raft safety checks still apply.
+overlay("internal/server/background.go", [
+    ("kv.WithFSMCompactorActiveTimestampTracker(readTracker),",
+     """kv.WithFSMCompactorActiveTimestampTracker(readTracker),
+            kv.WithFSMCompactorInterval(2 * time.Second),
+            kv.WithFSMCompactorRetentionWindow(8 * time.Second),"""),
+    ("\t\t\tkv.WithFSMCompactorLinuxPressure(),\n", ""),
 ])
 overlay("kv/redis_fence_gc_worker.go", [
     ("var physicalCursor []byte", "var physicalCursor []byte\n\tvar activationObserved bool"),

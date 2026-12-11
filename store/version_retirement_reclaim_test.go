@@ -9,6 +9,107 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLocalReclaimPausesBetweenPagesForHistoryHold(t *testing.T) {
+	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(format.comparer().Name, func(t *testing.T) {
+			ctx := t.Context()
+			st := openTestMemComparableStore(t, format)
+			require.NoError(t, st.ConfigureVersionRetirement(retirementTestCompiler))
+			activateVersionAdoptionForTest(t, st)
+			for i := range retirementReclaimPageVersions + 1 {
+				require.NoError(t, st.PutAt(ctx, fmt.Appendf(nil, "n%04d", i), []byte("old"), 10, 0))
+			}
+			applyRetirementForTest(t, st, 2)
+			// Recover the descriptor and epoch from this format's physical keys.
+			require.NoError(t, st.loadVersionRetirements())
+			require.NoError(t, st.VersionAdoptionReady(ctx))
+			record := retirementTestRecord()
+			reclaim := func() (CleanupVersionsResult, error) {
+				return st.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
+			}
+			first, err := reclaim()
+			require.NoError(t, err)
+			require.EqualValues(t, retirementReclaimPageVersions, first.DeletedRows)
+			require.False(t, first.Done)
+			hold := prepareTestHistoryHoldRange(t, st, []byte("x"), []byte("z"))
+			assertHeld := func() {
+				t.Helper()
+				_, err := reclaim()
+				require.ErrorIs(t, err, ErrMVCCHistoryHeld)
+				require.Equal(t, first, st.versionRetirement.reclamation[record.ID])
+			}
+			assertHeld()
+			hold.Floor = 2
+			_, err = st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+			require.NoError(t, err)
+			assertHeld()
+			_, err = st.ApplyMVCCHistoryHold(ctx, 14, hold, MVCCHistoryRelease)
+			require.NoError(t, err)
+			last, err := reclaim()
+			require.NoError(t, err)
+			require.True(t, last.Done)
+			require.EqualValues(t, 1, last.DeletedRows)
+		})
+	}
+}
+
+func TestLocalReclaimRequiresKnownRowEpoch(t *testing.T) {
+	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(format.comparer().Name, func(t *testing.T) {
+			ctx := t.Context()
+			st := openTestMemComparableStore(t, format)
+			require.NoError(t, st.ConfigureVersionRetirement(retirementTestCompiler))
+			activateVersionAdoptionForTest(t, st)
+			for _, key := range []string{"n1", "n2"} {
+				require.NoError(t, st.PutAt(ctx, []byte(key), []byte("value"), 10, 0))
+			}
+			applyRetirementForTest(t, st, 2)
+			record := retirementTestRecord()
+			physical := format.point([]byte("n2"), 10)
+			// A row from an unproven adoption must abort the entire page.
+			require.NoError(t, st.db.Set(physical, encodeAdoptedValue([]byte("value"), false, 0, 0, 3), nil))
+			_, err := st.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
+			require.ErrorIs(t, err, ErrVersionRetirementUnavailable)
+			require.Empty(t, st.versionRetirement.reclamation)
+			// Advance the committed epoch in a disjoint range. The same key and
+			// timestamp now have a proven adoption newer than the old retirement.
+			require.NoError(t, st.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+				next := retirementTestRecord()
+				next.ID, next.JobID = "job/8/user", 8
+				next.StartKey, next.EndKey = []byte("x"), []byte("z")
+				return st.StageVersionRetirement(tx, next)
+			}))
+			page, err := st.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
+			require.NoError(t, err)
+			require.True(t, page.Done)
+			require.EqualValues(t, 1, page.DeletedRows)
+			found, err := st.CommittedVersionAt(ctx, []byte("n2"), 10)
+			require.NoError(t, err)
+			require.True(t, found)
+		})
+	}
+}
+
+func TestLocalReclaimRejectsChangedDescriptor(t *testing.T) {
+	ctx := t.Context()
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.ConfigureVersionRetirement(retirementTestCompiler))
+	require.NoError(t, st.PutAt(ctx, []byte("p"), []byte("outside"), 10, 0))
+	applyRetirementForTest(t, st, 1)
+	record := st.versionRetirement.records[0].record
+	record.EndKey[0] = 'z'
+	_, err := st.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
+	require.ErrorIs(t, err, ErrVersionRetirementConflict)
+	require.Empty(t, st.versionRetirement.reclamation)
+	require.NoError(t, st.ConfigureVersionRetirement(retirementTestCompiler))
+	page, err := st.ReclaimVersionRetirement(ctx, record.JobID, record.ID)
+	require.NoError(t, err)
+	require.Zero(t, page.DeletedRows)
+	value, err := st.GetAt(ctx, []byte("p"), 10)
+	require.NoError(t, err)
+	require.Equal(t, []byte("outside"), value)
+}
+
 func TestVersionRetirementLocalReclaimIsBoundedAndRequiresCommittedAuthority(t *testing.T) {
 	forEachRetirementStore(t, func(t *testing.T, st MVCCStore) {
 		retirement := retirementStoreForTest(t, st)

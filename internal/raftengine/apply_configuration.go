@@ -17,6 +17,37 @@ type NativeConfiguration struct {
 	Members                                        []NativeConfigurationMember
 }
 
+type LearnerSnapshotRequest struct {
+	Group, Peer, AddedIndex, Minimum uint64
+	Lineage                          [16]byte
+	Participation                    [32]byte
+}
+
+// ProtectedLearnerSnapshotScope comes from independent local enrollment.
+// It accompanies, but is not inferred from, the incoming Raft snapshot.
+type ProtectedLearnerSnapshotScope struct {
+	Baseline, Preparation                          [32]byte
+	PolicyActivationIndex, MinimumPolicyGeneration uint64
+	MemberAddress                                  string
+	MemberKey                                      [32]byte
+}
+
+// LearnerSnapshotCompletion binds a durable install to exactly one membership
+// incarnation. Snapshot transport acknowledgments cannot supply this receipt.
+type LearnerSnapshotCompletion struct {
+	Request       LearnerSnapshotRequest
+	Index, Term   uint64
+	FSMGeneration [16]byte
+	Signature     []byte
+}
+
+// LearnerSnapshotConfigurationAware persists initial snapshot requests in
+// the same FSM batch as the membership change that creates them.
+type LearnerSnapshotConfigurationAware interface {
+	RecordAppliedConfigurationWithLearners(index uint64, members, learners []uint64) error
+	PendingLearnerSnapshots(context.Context) ([]LearnerSnapshotRequest, error)
+}
+
 // TTLInlineCapabilityProposer admits a configuration-bound capability marker
 // only through the native owner loop. The caller must first verify every
 // member of the supplied cut; ordinary Propose and ProposeAdmin reject it.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"path/filepath"
 
@@ -17,9 +18,10 @@ import (
 // Embed the concrete data FSM to preserve every native optional capability.
 type bootstrapCheckpointFSM struct {
 	*kvFSM
-	groupDir    string
-	cipher      *encryption.Cipher
-	preparation raftbootstrap.Digest
+	groupDir       string
+	cipher         *encryption.Cipher
+	preparation    raftbootstrap.Digest
+	validatePolicy checkpointPolicyValidator
 }
 
 func NewBootstrapCheckpointFSM(st store.MVCCStore, clock *HLC, tracker *ActiveTimestampTracker, cipher *encryption.Cipher, opts ...FSMOption) FSM {
@@ -33,6 +35,14 @@ func NewBootstrapCheckpointFSM(st store.MVCCStore, clock *HLC, tracker *ActiveTi
 func (f *bootstrapCheckpointFSM) BindPreparation(pin raftbootstrap.Digest, dir string) {
 	f.preparation, f.groupDir = pin, dir
 }
+
+// BindCheckpointPolicyValidator installs the startup owner's independent WAL
+// or persisted learner-grant verifier before snapshot capture starts.
+func (f *bootstrapCheckpointFSM) BindCheckpointPolicyValidator(validate func(BootstrapMetadataReader, PreparedBootstrapActivation, raftbootstrap.PolicyRecord, uint64) error) {
+	f.validatePolicy = validate
+}
+
+type checkpointPolicyValidator = func(BootstrapMetadataReader, PreparedBootstrapActivation, raftbootstrap.PolicyRecord, uint64) error
 
 // Validate the staged stream or SST before replacing the live DB. Only a
 // successful restore may apply the envelope header and publish this cut.
@@ -57,7 +67,7 @@ func (f *bootstrapCheckpointFSM) CaptureOwnerSnapshotAt(index uint64) (raftengin
 	if !supportsIndexedStoreSnapshot(f.store) {
 		return nil, errors.WithStack(store.ErrNotSupported)
 	}
-	return CaptureBootstrapCheckpoint(f.groupDir, f.store, f.NativeGroupIdentity(), index, f.preparation, f.cipher, func() (raftengine.Snapshot, error) {
+	return captureBootstrapCheckpoint(f.groupDir, f.store, f.NativeGroupIdentity(), index, f.preparation, f.cipher, f.validatePolicy, func() (raftengine.Snapshot, error) {
 		return f.kvFSM.CaptureOwnerSnapshotAt(index)
 	})
 }
@@ -73,7 +83,11 @@ type slotCheckpoint struct {
 }
 
 func CaptureBootstrapCheckpoint(dir string, st store.MVCCStore, id raftbootstrap.Identity, index uint64, pin raftbootstrap.Digest, cipher *encryption.Cipher, capture func() (raftengine.Snapshot, error)) (raftengine.Snapshot, error) {
-	checkpoint, err := bootstrapCheckpointRows(st, id, index, pin)
+	return captureBootstrapCheckpoint(dir, st, id, index, pin, cipher, nil, capture)
+}
+
+func captureBootstrapCheckpoint(dir string, st store.MVCCStore, id raftbootstrap.Identity, index uint64, pin raftbootstrap.Digest, cipher *encryption.Cipher, validate checkpointPolicyValidator, capture func() (raftengine.Snapshot, error)) (raftengine.Snapshot, error) {
+	checkpoint, err := bootstrapCheckpointRows(st, id, index, pin, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -85,13 +99,14 @@ func CaptureBootstrapCheckpoint(dir string, st store.MVCCStore, id raftbootstrap
 	return checkpoint, nil
 }
 
-func bootstrapCheckpointRows(st store.MVCCStore, id raftbootstrap.Identity, index uint64, pin raftbootstrap.Digest) (*slotCheckpoint, error) {
+func bootstrapCheckpointRows(st store.MVCCStore, id raftbootstrap.Identity, index uint64, pin raftbootstrap.Digest, validate checkpointPolicyValidator) (*slotCheckpoint, error) {
 	metadata, ok := st.(store.RaftControlMetadataStore)
 	if !ok {
 		return nil, errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	ctx := context.Background()
-	prepared, err := ReadPreparedBootstrapActivation(ctx, metadata, id)
+	rows := &checkpointProofReader{BootstrapMetadataReader: metadata, rows: make(map[string][]byte)}
+	prepared, err := ReadPreparedBootstrapActivation(ctx, rows, id)
 	if errors.Is(err, store.ErrKeyNotFound) && pin == (raftbootstrap.Digest{}) {
 		return nil, nil
 	} // Activated v1 groups that predate preparation.
@@ -101,17 +116,17 @@ func bootstrapCheckpointRows(st store.MVCCStore, id raftbootstrap.Identity, inde
 	if prepared.ManifestDigest != pin {
 		return nil, errors.Wrap(raftbootstrap.ErrInconsistent, "checkpoint preparation differs from WAL identity")
 	}
-	p, err := readAppliedBootstrapPolicy(ctx, metadata, id, index)
+	p, err := readAppliedBootstrapPolicy(ctx, rows, id, index)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, ValidateUnactivatedCheckpoint(ctx, metadata, prepared, index)
 	} // Activation is still in the future.
 	if err != nil {
 		return nil, err
 	}
-	return activeCheckpointRows(ctx, metadata, id, index, prepared, p)
+	return activeCheckpointRows(ctx, rows, id, index, prepared, p, validate)
 }
 
-func activeCheckpointRows(ctx context.Context, metadata BootstrapMetadataReader, id raftbootstrap.Identity, index uint64, prepared PreparedBootstrapActivation, p raftbootstrap.PolicyRecord) (*slotCheckpoint, error) {
+func activeCheckpointRows(ctx context.Context, metadata *checkpointProofReader, id raftbootstrap.Identity, index uint64, prepared PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, validate checkpointPolicyValidator) (*slotCheckpoint, error) {
 	cmd, err := ReadSlotPublication(ctx, metadata, id)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, errors.Wrap(raftengine.ErrSnapshotDeferred, "waiting for committed activation certificate")
@@ -129,50 +144,80 @@ func activeCheckpointRows(ctx context.Context, metadata BootstrapMetadataReader,
 	if err := ValidateRecoveredActivationReceipt(ctx, metadata, prepared, p.ActivationIndex, r.Entry); err != nil {
 		return nil, err
 	}
-	if err := validateCheckpointPolicy(prepared.Probe.BaselineContext, p); err != nil {
-		return nil, err
-	}
-	rows, err := captureProofRows(ctx, metadata, id, r)
-	if err != nil {
-		return nil, err
-	}
-	return &slotCheckpoint{activation: r.Entry.Index, cut: index, rows: rows, tso: id.Group == 0}, nil
-}
-
-func validateCheckpointPolicy(baseline raftbootstrap.BaselineContext, p raftbootstrap.PolicyRecord) error {
-	// Compaction would discard the independent WAL evidence needed to
-	// authenticate a later reservation on recovery. Only activation has a
-	// portable quorum certificate in this format.
-	if p.Generation != 1 {
-		if p.Reservation == nil {
-			return errors.Wrap(raftbootstrap.ErrInconsistent, "policy generation lacks a replicated transition")
-		}
-		return errors.Wrap(raftengine.ErrSnapshotDeferred, "retain committed membership reservation")
-	}
-	return ValidateInitialActivationPolicy(baseline, p)
-}
-
-func captureProofRows(ctx context.Context, metadata BootstrapMetadataReader, id raftbootstrap.Identity, r raftbootstrap.ActivationReceipt) (map[string][]byte, error) {
-	rows := make(map[string][]byte)
-	for _, prefix := range []string{slotPublicationPrefix, "J/activation-prepared/", "P/"} {
-		key, err := bootstrapActivationMetadataKey(prefix, id)
-		if err != nil {
-			return nil, err
-		}
-		rows[string(key)], err = metadata.ReadRaftControlMetadata(ctx, key)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-	}
+	// Keep the exported receipt byte-for-byte equal to the signed slot proof.
 	key, err := raftbootstrap.ReceiptKey(r.Entry)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	rows[string(key)], err = raftbootstrap.EncodeActivationReceipt(r)
-	if err != nil {
-		return nil, errors.WithStack(err)
+	signed, err := raftbootstrap.EncodeActivationReceipt(r)
+	if err != nil || !bytes.Equal(metadata.rows[string(key)], signed) {
+		return nil, errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
-	return rows, nil
+	if err := validateCheckpointPolicy(ctx, metadata, prepared, p, index, validate); err != nil {
+		return nil, err
+	}
+	return &slotCheckpoint{activation: r.Entry.Index, cut: index, rows: metadata.rows, tso: id.Group == 0}, nil
+}
+
+// Retain the exact proof bytes consumed during validation for the exported
+// body check, including the receipt rows read by the native policy verifier.
+type checkpointProofReader struct {
+	BootstrapMetadataReader
+	rows map[string][]byte
+}
+
+func (r *checkpointProofReader) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
+	raw, err := r.BootstrapMetadataReader.ReadRaftControlMetadata(ctx, key)
+	if err == nil {
+		if prev, ok := r.rows[string(key)]; ok && !bytes.Equal(prev, raw) {
+			return nil, errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		r.rows[string(key)] = bytes.Clone(raw)
+	}
+	return raw, err
+}
+
+func validateCheckpointPolicy(ctx context.Context, metadata BootstrapMetadataReader, prepared PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, index uint64, validate checkpointPolicyValidator) error {
+	if p.Generation == 1 {
+		return ValidateInitialActivationPolicy(prepared.Probe.BaselineContext, p)
+	}
+	if p.Reservation != nil {
+		return errors.Wrap(raftengine.ErrSnapshotDeferred, "retain committed membership reservation")
+	}
+	if p.Identity.Group == 0 || p.Generation != 3 || len(p.TerminalOperations) != 1 || p.TerminalOperations[0].Outcome != raftbootstrap.MembershipCompleted {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if validate == nil {
+		return errors.Wrap(raftengine.ErrSnapshotDeferred, "missing independent learner admission verifier")
+	}
+	if err := validate(metadata, prepared, p, index); err != nil {
+		return err
+	}
+	// The applied add records the participation derived for this exact admission.
+	// A nonzero participation from a prior add of the same member is stale.
+	op := p.TerminalOperations[0]
+	added := p.LastConfigurationIndex
+	key, err := raftbootstrap.ReceiptKeyAt(p.Identity, added)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	raw, err := metadata.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	var add raftengine.ProtectedLearnerAdd
+	if err := json.Unmarshal(raw, &add); err != nil {
+		return errors.WithStack(err)
+	}
+	digest, err := raftbootstrap.PolicyDigest(p)
+	if err != nil || add.AfterPolicy != digest || !matchesActivationIndex(add.Entry, p.Identity, added) || add.Entry.Term == 0 || add.Entry.Digest == (raftbootstrap.Digest{}) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	expected := learnerSnapshotRequestsForConfiguration(store.MVCCActivation{Group: p.Identity.Group, Lineage: p.Identity.Cluster}, added, []uint64{op.Member}, nil)
+	if len(expected) != 1 || add.Request != expected[0] || add.Change.ID != op.ID || add.Change.Transition != raftbootstrap.TransitionAddLearner || add.Change.Candidate.ID != op.Member {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return nil
 }
 
 func ValidateUnactivatedCheckpoint(ctx context.Context, metadata BootstrapMetadataReader, prepared PreparedBootstrapActivation, applied uint64) error {

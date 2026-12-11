@@ -120,12 +120,19 @@ fi
     --raftadmin-bin "$work/raftadmin" --raft-addresses "$raft_addresses" \
     --time-limit 40 --rate 20 --concurrency 6 --key-count 24 --max-writes-per-key 128
 )
+
+# HLC timestamps can lead wall time across a leadership transfer. Keep the
+# nodes alive for the retention window and subsequent bounded GC passes.
+reclamation_deadline=$((SECONDS + 60))
 require_reclamation() {
   local group=$1 key_pattern=$2
-  if ! grep -Eq "Jepsen Redis fence physically reclaimed.*group_id=$group key=$key_pattern" "$logs"/n?.log; then
-    echo "Missing physical Redis fence reclamation in group $group for $key_pattern ($topology)" >&2
-    exit 1
-  fi
+  while ! grep -Eq "Jepsen Redis fence physically reclaimed.*group_id=$group key=$key_pattern" "$logs"/n?.log; do
+    if ((SECONDS >= reclamation_deadline)); then
+      echo "Missing physical Redis fence reclamation in group $group for $key_pattern ($topology)" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 require_reclamation 1 'a-'
 if [[ "$topology" == multi ]]; then

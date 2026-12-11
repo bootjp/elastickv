@@ -2,13 +2,20 @@ package etcd
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
+	"github.com/coreos/go-semver/semver"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
@@ -19,9 +26,149 @@ import (
 )
 
 const (
-	walDirName  = "wal"
-	snapDirName = "snap"
+	walDirName          = "wal"
+	snapDirName         = "snap"
+	snapshotStagePrefix = ".raft-snap-stage-"
 )
+
+// nativeRaftStorage makes the name of the snapshot file durable before its
+// WAL marker. etcd's storage implementation syncs file contents but does not
+// sync the directory between saving the file and writing the WAL marker.
+type nativeRaftStorage struct {
+	etcdstorage.Storage
+	mu          sync.Mutex
+	w           *wal.WAL
+	logger      *zap.Logger
+	snapDir     string
+	mvccJournal *mvccWALJournal
+}
+
+func newNativeRaftStorage(logger *zap.Logger, w *wal.WAL, snapDir string) *nativeRaftStorage {
+	return &nativeRaftStorage{Storage: etcdstorage.NewStorage(logger, w, snap.New(logger, snapDir)), w: w, logger: logger, snapDir: snapDir}
+}
+
+func (s *nativeRaftStorage) SaveSnap(snapshot *raftpb.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if etcdraft.IsEmptySnap(snapshot) {
+		return nil
+	}
+	if s.mvccJournal != nil {
+		return s.saveMVCCJournalSnapshot(snapshot)
+	}
+	if err := s.persistRaftSnapshotFile(snapshot); err != nil {
+		return err
+	}
+	return s.writeRaftSnapshotMarker(snapshot)
+}
+
+func (s *nativeRaftStorage) persistRaftSnapshotFile(snapshot *raftpb.Snapshot) error {
+	stage, err := os.MkdirTemp(s.snapDir, snapshotStagePrefix)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() { _ = atomicdir.RemoveAll(stage) }()
+	if err := snap.New(s.logger, stage).SaveSnap(snapshot); err != nil {
+		return errors.WithStack(err)
+	}
+	name := raftSnapshotFileName(snapshot)
+	root, err := os.OpenRoot(s.snapDir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer root.Close()
+	if _, err := root.Lstat(name + pipelineSnapshotBackupSuffix); err == nil {
+		// A normalization owns the vacant canonical name until its new
+		// descriptor and WAL marker are durable.
+		if err := renameDirNoReplace(filepath.Join(stage, name), filepath.Join(s.snapDir, name)); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.WithStack(err)
+	} else if err := root.Rename(filepath.Join(filepath.Base(stage), name), name); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := syncDir(s.snapDir); err != nil {
+		return err
+	}
+	// The Raft and FSM snapshot directories can both have been created on
+	// this boot. Their names must also survive before a marker refers to them.
+	return syncDir(filepath.Dir(s.snapDir))
+}
+
+func (s *nativeRaftStorage) writeRaftSnapshotMarker(snapshot *raftpb.Snapshot) error {
+	return errors.WithStack(s.w.SaveSnapshot(raftSnapshotMarker(snapshot)))
+}
+
+func raftSnapshotFileName(snapshot *raftpb.Snapshot) string {
+	meta := snapshot.GetMetadata()
+	return fmt.Sprintf("%016x-%016x.snap", meta.GetTerm(), meta.GetIndex())
+}
+
+func raftSnapshotMarker(snapshot *raftpb.Snapshot) *walpb.Snapshot {
+	meta := snapshot.GetMetadata()
+	return &walpb.Snapshot{Index: meta.Index, Term: meta.Term, ConfState: meta.GetConfState()}
+}
+
+func (s *nativeRaftStorage) Save(state *raftpb.HardState, entries []*raftpb.Entry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mvccJournal != nil {
+		return s.mvccJournal.save(state, entries, s.Storage.Save, s.Storage.Sync)
+	}
+	if err := s.Storage.Save(state, entries); err != nil {
+		return errors.WithStack(err)
+	}
+	// etcd need not sync a commit-only HardState advance. The FSM can make
+	// that advance durable immediately after Save returns, so sync it here.
+	if len(entries) == 0 && !etcdraft.IsEmptyHardState(state) {
+		return errors.WithStack(s.Storage.Sync())
+	}
+	return nil
+}
+
+func (s *nativeRaftStorage) Sync() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return errors.WithStack(s.Storage.Sync())
+}
+
+// A version query reopens the WAL. Keep the snapshot marker writer and
+// the combined etcd storage on that same handle.
+func (s *nativeRaftStorage) MinimalEtcdVersion() *semver.Version {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cut, err := s.w.LatestSnapshotEntry()
+	if err != nil {
+		panic(err)
+	}
+	w, err := s.w.Reopen(s.logger, cut)
+	if err != nil {
+		panic(err)
+	}
+	s.w = w
+	s.Storage = etcdstorage.NewStorage(s.logger, w, snap.New(s.logger, s.snapDir))
+	version, err := wal.ReadWALVersion(w)
+	if err != nil {
+		panic(err)
+	}
+	return version.MinimalEtcdVersion()
+}
+
+func (s *nativeRaftStorage) Release(snapshot *raftpb.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return errors.WithStack(s.Storage.Release(snapshot))
+}
+
+func (s *nativeRaftStorage) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Storage == nil {
+		return nil
+	}
+	return errors.WithStack(s.Storage.Close())
+}
 
 type diskState struct {
 	VerifiedIdentity *WALIdentity
@@ -97,11 +244,20 @@ func openUnselectedDiskState(cfg OpenConfig, peers []Peer, walDir string) (*disk
 // Public Open selects under the stable root lock. Standalone disk opens
 // also need that lock before restoring a normalization name or sweeping files.
 func openExistingDiskState(cfg OpenConfig, walDir, snapDir, fsmSnapDir string) (*diskState, error) {
-	root, err := baselineLockDirectory(cfg.DataDir)
-	if err != nil {
-		return nil, err
+	if cfg.directoryOwnership != nil {
+		if err := cfg.directoryOwnership.verify(cfg.DataDir); err != nil {
+			return nil, err
+		}
+	} else {
+		root, err := baselineLockDirectory(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
 	}
-	defer root.Close()
+	if absent, err := pathAbsent(filepath.Join(cfg.DataDir, receivedPendingName)); err != nil || !absent {
+		return nil, errors.Join(err, errors.New("pending received snapshot requires owned startup selection"))
+	}
 	if err := recoverPipelineSnapshotBackups(snapDir, cfg.NativeIdentity, nil, nil); err != nil {
 		return nil, err
 	}
@@ -129,6 +285,12 @@ func prepareDataDirs(dataDir, snapDir, fsmSnapDir string) error {
 	if err := os.MkdirAll(snapDir, defaultDirPerm); err != nil {
 		return errors.WithStack(err)
 	}
+	if err := syncDir(dataDir); err != nil {
+		return err
+	}
+	if err := cleanupSnapshotFileStages(snapDir); err != nil {
+		return err
+	}
 	if err := cleanupStaleSnapshotSpools(dataDir); err != nil {
 		return errors.Wrap(err, "cleanup stale snapshot spools")
 	}
@@ -146,6 +308,21 @@ func prepareDataDirs(dataDir, snapDir, fsmSnapDir string) error {
 	// integrity is enforced at restore time by openAndRestoreFSMSnapshot.
 	if err := cleanupStaleFSMSnaps(snapDir, fsmSnapDir, true); err != nil {
 		return errors.Wrap(err, "cleanup stale fsm snapshots")
+	}
+	return nil
+}
+
+func cleanupSnapshotFileStages(snapDir string) error {
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotStagePrefix) {
+			if err := os.RemoveAll(filepath.Join(snapDir, entry.Name())); err != nil {
+				return errors.WithStack(err)
+			}
+		}
 	}
 	return nil
 }
@@ -201,6 +378,7 @@ func bootstrapWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, f
 // walRestoreState carries the selected descriptor into recovery. The ordinary
 // startup owner pins its payload before opening the WAL from that exact cut.
 type walRestoreState struct {
+	walMetadata      []byte
 	replay           *validatedWALReplay
 	tornTail         bool
 	payload          *receivedPayload
@@ -256,6 +434,7 @@ func openWALWithPayload(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, 
 	if err != nil {
 		return nil, err
 	}
+	selected.walMetadata = selected.replay.metadata
 	selected.payload, err = pinReceivedPayload(fsmSnapDir, &selected.snapshot)
 	if err != nil {
 		return nil, err
@@ -267,6 +446,12 @@ func openWALWithPayload(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, 
 }
 
 func loadWalStateRecovery(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine, obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, identity ...*WALIdentity) (*diskState, error) {
+	return loadWalStateWithRecoveryJournal(logger, walDir, snapDir, fsmSnapDir, fsm, obs, verify, nil, nil, identity...)
+}
+
+func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine,
+	obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, journal *mvccWALJournal, receipt *mvccWALRecoveryReceipt, identity ...*WALIdentity,
+) (*diskState, error) {
 	image, err := readNamespaceRecoveryImage(walDir, verify)
 	if err != nil {
 		return nil, err
@@ -280,13 +465,15 @@ func loadWalStateRecovery(logger *zap.Logger, walDir, snapDir, fsmSnapDir string
 	if err := guardReceivedMarker(fsm, selected.hardState.GetCommit()); err != nil {
 		return nil, errors.Join(err, selected.w.Close())
 	}
-	effectiveApplied, handled, err := recoverVerifiedNamespace(selected, image, filepath.Dir(walDir), verify)
-	externalValidated := false
-	if err == nil && !handled {
-		effectiveApplied, externalValidated, err = restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger)
+	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, receipt, committedReplayTarget)
+	if err == nil {
+		effectiveApplied, err = finalizeWALRecoveryPosition(fsm, selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
 	}
 	if err == nil {
 		err = guardReceivedMarker(fsm, selected.hardState.GetCommit())
+	}
+	if err == nil {
+		err = selected.payload.verifyPath()
 	}
 	if err != nil {
 		if closeErr := selected.w.Close(); closeErr != nil {
@@ -318,7 +505,7 @@ func diskFromReceivedSelection(logger *zap.Logger, selected *walRestoreState, sn
 
 	return &diskState{
 		Storage:                  storage,
-		Persist:                  newCheckpointStorage(logger, selected.w, snapDir),
+		Persist:                  newNativeRaftStorage(logger, selected.w, snapDir),
 		LocalSnap:                selected.snapshot,
 		EffectiveApplied:         effectiveApplied,
 		ExternalRestoreValidated: externalValidated,
@@ -326,7 +513,63 @@ func diskFromReceivedSelection(logger *zap.Logger, selected *walRestoreState, sn
 	}, nil
 }
 
-func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, target uint64, dir string, obs raftengine.ColdStartObserver, logger *zap.Logger) (uint64, bool, error) {
+func finalizeWALRecoveryPosition(fsm StateMachine, selected *walRestoreState, applied, target uint64, snapDir, fsmSnapDir string) (uint64, error) {
+	if etcdraft.IsEmptySnap(&selected.snapshot) && requiresStartupReplay(fsm) {
+		if reader, ok := fsm.(raftengine.AppliedIndexReader); ok {
+			have, _, err := reader.LastAppliedIndex()
+			if err != nil {
+				return 0, errors.WithStack(err)
+			}
+			applied = have
+		}
+	}
+	if applied > target {
+		return 0, errors.WithStack(errors.Newf("FSM applied index %d is ahead of WAL commit %d", applied, target))
+	}
+	return applied, discardUncommittedSnapshotFiles(snapDir, fsmSnapDir, selected.hardState.GetCommit())
+}
+
+func recoverWALSnapshot(logger *zap.Logger, selected *walRestoreState, image *baselineWALImage,
+	walDir, fsmSnapDir string, fsm StateMachine, obs raftengine.ColdStartObserver,
+	verify NamespaceRecoveryVerifier, journal *mvccWALJournal, receipt *mvccWALRecoveryReceipt, committedReplayTarget uint64,
+) (uint64, bool, error) {
+	if journal != nil && journal.current.Binding != journal.certificate.binding {
+		cfg := OpenConfig{DataDir: filepath.Dir(walDir), StateMachine: fsm, namespaceRecovery: verify}
+		return selected.recoverPinnedMVCCGeneration(cfg, image, selected.walMetadata, journal.current.Boundary)
+	}
+	index, handled, err := recoverVerifiedNamespace(selected, image, filepath.Dir(walDir), verify)
+	if err != nil || handled {
+		return index, false, err
+	}
+	return restoreSnapshotWithOrigin(fsm, selected, committedReplayTarget, fsmSnapDir, obs, logger, receipt)
+}
+
+// Remove files above the recovered commit before an unrelated commit can
+// make the abandoned snapshot eligible for replay.
+func discardUncommittedSnapshotFiles(snapDir, fsmSnapDir string, commit uint64) error {
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	removed := false
+	for _, name := range collectSnapNames(entries) {
+		if parseSnapFileIndex(name) <= commit {
+			continue
+		}
+		if err := purgeSnapPair(snapDir, fsmSnapDir, name); err != nil {
+			return errors.Wrap(err, "discard uncommitted snapshot")
+		}
+		removed = true
+	}
+	if !removed {
+		return nil
+	}
+	return errors.Join(syncDir(snapDir), syncDirIfExists(fsmSnapDir))
+}
+
+func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, target uint64, dir string,
+	obs raftengine.ColdStartObserver, logger *zap.Logger, receipt *mvccWALRecoveryReceipt,
+) (uint64, bool, error) {
 	if selected == nil || selected.w == nil {
 		return 0, false, errors.Wrap(ErrExternalSnapshotRestoreOrigin, "restore requires WAL-selected state")
 	}
@@ -347,12 +590,21 @@ func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, targ
 		if err := validateNativeAfterExternalRestore(selected, marker, dir); err != nil {
 			return 0, false, err
 		}
+		receipt = nil // External restore keeps its original validation path.
+	}
+	index, err := recoverMigratedInlineSnapshotHeader(fsm, snapshot, target, receipt)
+	if err != nil {
+		return 0, false, err
+	}
+	if index != 0 {
+		reportColdStart(obs, logger, coldStartSkip, snapshotIndex(&snapshot), target, index)
+		return index, false, nil
 	}
 	if selected.payload != nil {
 		index, err := restorePinnedSnapshot(fsm, selected, target, obs, logger)
 		return index, false, err
 	}
-	index, err := restoreSnapshotState(fsm, snapshot, target, dir, obs, logger)
+	index, err = restoreSnapshotState(fsm, snapshot, target, dir, obs, logger)
 	return index, false, err
 }
 
@@ -388,10 +640,8 @@ func reportColdStartExecute(obs raftengine.ColdStartObserver, logger *zap.Logger
 
 // coldStartReplayTarget returns the maximum log index cold-start replay
 // can deliver via Ready.CommittedEntries on this node:
-// max(snapshot.Metadata.Index, hardState.Commit). The skip gate uses the
-// snapshot index for safety; this target is still reported in metrics and
-// used by RawNode initialization to replay only the entries still needed
-// after e.applied is seeded from the FSM's durable applied index.
+// max(snapshot.Metadata.Index, hardState.Commit). It is the upper bound
+// for accepting an existing FSM without restoring the snapshot.
 //
 // Followers can carry an UNCOMMITTED WAL suffix
 // (entries[n-1].Index > hardState.Commit). Raft does NOT surface
@@ -465,6 +715,9 @@ func openValidatedWAL(logger *zap.Logger, walDir string, walSnap walpb.Snapshot,
 	if err == nil {
 		err = replay.compare(metadata, hardState, entries)
 	}
+	if err == nil {
+		err = validateWALReplayBoundary(walSnap.GetIndex(), hardState.GetCommit(), entries)
+	}
 	if err != nil {
 		if closeErr := w.Close(); closeErr != nil {
 			logger.Warn("WAL close failed after ReadAll error",
@@ -475,6 +728,22 @@ func openValidatedWAL(logger *zap.Logger, walDir string, walSnap walpb.Snapshot,
 		return nil, raftpb.HardState{}, nil, errors.WithStack(err)
 	}
 	return w, hardStateValue(hardState), entryValues(entries), nil
+}
+
+// Validate the recovery boundary before handing the WAL to RawNode or making
+// changes to the FSM. This also applies after repairing a torn tail.
+func validateWALReplayBoundary(base, commit uint64, entries []*raftpb.Entry) error {
+	last := base
+	for _, entry := range entries {
+		if last == math.MaxUint64 || entry.GetIndex() != last+1 {
+			return errors.WithStack(errors.Newf("non-contiguous Raft WAL after index %d: got %d", last, entry.GetIndex()))
+		}
+		last = entry.GetIndex()
+	}
+	if commit < base || commit > last {
+		return errors.WithStack(errors.Newf("Raft WAL commit %d is outside the recovered range [%d,%d]", commit, base, last))
+	}
+	return nil
 }
 
 func loadPersistedSnapshot(logger *zap.Logger, walDir, snapDir string) (raftpb.Snapshot, error) {
@@ -534,6 +803,9 @@ func restoreSnapshotStateFromToken(fsm StateMachine, snapshot raftpb.Snapshot, r
 	tok, err := snapshotTokenForMetadata(&snapshot)
 	if err != nil {
 		return 0, err
+	}
+	if tok.Index != snapshotIndex(&snapshot) {
+		return 0, errors.WithStack(ErrFSMSnapshotTokenInvalid)
 	}
 	decision, have, err := decideSkipOutcome(fsm, tok.Index)
 	if err != nil {
@@ -812,7 +1084,7 @@ func persistBootState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fs
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	persist := newCheckpointStorage(logger, w, snapDir)
+	persist := newNativeRaftStorage(logger, w, snapDir)
 
 	if err := saveBootstrapState(persist, state); err != nil {
 		_ = persist.Close()

@@ -250,15 +250,24 @@ type Snapshot = raftengine.Snapshot
 type StateMachine = raftengine.StateMachine
 
 type OpenConfig struct {
-	factoryTransport         func([]Peer) *GRPCTransport
-	ReceivedSnapshotOpen     *ReceivedSnapshotOpen
-	ValidateRecovered        func(RecoveredState) error
-	ValidateReceivedSnapshot func([]Peer, SnapshotCut, io.Reader) error
-	asyncSnapshotView        *pipelineSnapshotStorageView
-	namespaceOwnership       io.Closer
-	namespaceRecovery        NamespaceRecoveryVerifier
-	GroupID                  uint64
-	NativeAdmission          raftengine.NativeAdmission
+	factoryTransport          func([]Peer) *GRPCTransport
+	ReceivedSnapshotOpen      *ReceivedSnapshotOpen
+	ValidateRecovered         func(RecoveredState) error
+	ValidateReceivedSnapshot  func([]Peer, SnapshotCut, io.Reader) error
+	ProtectedLearnerCandidate ProtectedLearnerCandidate
+
+	asyncMVCCStorage       bool
+	asyncSnapshotView      *pipelineSnapshotStorageView
+	receivedConfiguration  *receivedSnapshotConfiguration
+	receivedCommit         uint64
+	namespaceOwnership     io.Closer
+	namespaceRecovery      NamespaceRecoveryVerifier
+	directoryOwnership     *RaftDirectoryOwnership
+	mvccStartupCertificate *mvccStartupCertificate
+	mvccWALJournal         *mvccWALJournal
+	peerMVCCAuth           *MVCCPeerAuthentication
+	GroupID                uint64
+	NativeAdmission        raftengine.NativeAdmission
 	// RecoveredAdmission runs synchronously after native startup replay and
 	// durable applied-index publication, before inbound delivery is enabled.
 	// It requires independently bound native WAL identity; nil keeps legacy startup.
@@ -317,6 +326,10 @@ type OpenConfig struct {
 }
 
 type Engine struct {
+	startupReplayCleanup      func() error
+	startupReplayPeers        *configApplyPlan
+	protectedLearnerCandidate ProtectedLearnerCandidate
+
 	baselineStartupGuard     io.Closer
 	validateRecovered        func(RecoveredState) error
 	validateReceivedSnapshot func([]Peer, SnapshotCut, io.Reader) error
@@ -340,6 +353,7 @@ type Engine struct {
 	dataDir                         string
 	fsmSnapDir                      string
 	tickInterval                    time.Duration
+	snapshotRawConfig               OpenConfig
 	electionTick                    int
 	// joinAsLearner is captured from OpenConfig; consulted by
 	// alarmIfJoinedAsVoter on every post-apply ConfState. See §4.5 of
@@ -417,9 +431,15 @@ type Engine struct {
 	// Multi-node Open must return before this so callers can register the
 	// transport listener; service startup waits through WaitStarted instead.
 	startedCh            chan struct{}
+	peerMVCCAuth         *MVCCPeerAuthentication
+	mvccPeerView         atomic.Pointer[mvccPeerParticipationView]
+	awaitingMVCCLearner  atomic.Pointer[mvccWaitingLearner]
 	snapshotRestoring    atomic.Bool
 	statusObservedMonoNs atomic.Int64
 	readinessFailed      atomic.Bool
+	// The Raft owner can publish a leadership change while applying a Ready.
+	// Only the normal refresh boundary may fail the remaining requests.
+	leadershipLossPending bool
 
 	leaderReady  chan struct{}
 	leaderOnce   sync.Once
@@ -553,6 +573,11 @@ type Engine struct {
 	snapshotInFlight     bool
 	snapshotMemberSince  map[uint64]uint64 // Retained for current members added after the snapshot base.
 	snapshotDemandByPeer map[uint64]uint64 // Minimum snapshot index required by each pending recipient.
+	snapshotAttempts     map[uint64]snapshotDispatchAttempt
+	nextSnapshotAttempt  uint64
+	learnerRequestTerm   uint64
+	learnerRequests      []raftengine.LearnerSnapshotRequest
+	learnerSnapshotSends map[uint64]learnerSnapshotSend // Retry timing is scoped to the leader term and learner participation.
 	snapshotRetryAt      time.Time
 	snapshotTerm         uint64
 	snapshotSendContext  context.Context
@@ -572,6 +597,8 @@ const (
 )
 
 type adminRequest struct {
+	protectedLearner *protectedLearnerAdmin
+
 	ctx                context.Context
 	id                 uint64
 	minAppliedIndex    uint64
@@ -641,6 +668,8 @@ type dispatchRequest struct {
 	snapshotUnpin     func()
 	snapshotCloseOnce *sync.Once
 	snapshotContext   context.Context
+	snapshotAttempt   snapshotDispatchAttempt
+	participation     mvccPeerParticipation
 }
 
 // peerQueues holds separate dispatch channels per peer so that heartbeats
@@ -672,10 +701,11 @@ type peerQueues struct {
 }
 
 type preparedOpenState struct {
-	cfg        OpenConfig
-	peers      []Peer
-	disk       *diskState
-	peersIndex uint64
+	startupReplayCleanup func() error
+	cfg                  OpenConfig
+	peers                []Peer
+	disk                 *diskState
+	peersIndex           uint64
 }
 
 func (p preparedOpenState) transportForOpen() *GRPCTransport {
@@ -691,12 +721,16 @@ func (p preparedOpenState) transportForOpen() *GRPCTransport {
 // engine immediately. Multi-node startup returns after the local node is
 // running; leadership is established asynchronously through raft transport.
 func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
+	if cfg.Transport != nil {
+		cfg.Transport.setStartupIngressBlocked(true)
+	}
 	prepared, guard, err := prepareBaselineOwnedOpen(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer guard.abandon()
 	prepared.cfg.Transport = prepared.transportForOpen()
+	defer abandonStartupReplay(prepared.startupReplayCleanup, guard)
 	rawNode, initialApplied, rawNodeApplied, err := recoveredRawNodeForOpen(prepared)
 	if err != nil {
 		_ = closePersist(prepared.disk.Persist)
@@ -723,53 +757,61 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 
 	// Reserve one protected normal queue slot for the owner's deferred boundary.
 	engine := &Engine{
-		baselineStartupGuard:     guard,
-		validateRecovered:        prepared.cfg.ValidateRecovered,
-		validateReceivedSnapshot: prepared.cfg.ValidateReceivedSnapshot,
-		recoveredAdmission:       prepared.cfg.RecoveredAdmission,
-		admissionChanged:         prepared.cfg.AdmissionChanged,
-		beforeAdmissionChange:    prepared.cfg.BeforeAdmissionChange,
-		nativeAdmission:          prepared.cfg.NativeAdmission,
-		groupID:                  prepared.cfg.GroupID,
-		recoveredIdentity:        copyWALIdentity([]*WALIdentity{prepared.disk.VerifiedIdentity}),
-		nodeID:                   prepared.cfg.NodeID,
-		localID:                  prepared.cfg.LocalID,
-		localAddress:             prepared.cfg.LocalAddress,
-		redisFenceGCJointConfig:  redisFenceGCJoint(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
-		dataDir:                  prepared.cfg.DataDir,
-		fsmSnapDir:               filepath.Join(prepared.cfg.DataDir, fsmSnapDirName),
-		tickInterval:             prepared.cfg.TickInterval,
-		electionTick:             prepared.cfg.ElectionTick,
-		joinAsLearner:            prepared.cfg.JoinAsLearner,
-		storage:                  prepared.disk.Storage,
-		rawNode:                  rawNode,
-		persist:                  prepared.disk.Persist,
-		fsm:                      prepared.cfg.StateMachine,
-		peers:                    peerMap,
-		transport:                prepared.cfg.Transport,
-		raftCipher:               prepared.cfg.RaftCipher,
-		raftCutoverIndex:         orInertCutover(prepared.cfg.RaftCutoverIndex),
-		proposeCh:                make(chan proposalRequest),
-		readCh:                   make(chan readRequest),
-		adminCh:                  make(chan adminRequest),
-		stepCh:                   make(chan raftpb.Message, inboundQueueCap),
-		protectedStepCh:          make(chan protectedStep, inboundQueueCap-1),
-		protectedPriorityStepCh:  make(chan protectedStep, priorityStepQueueCapacity),
-		priorityStepCh:           make(chan raftpb.Message, priorityStepQueueCapacity),
-		dispatchReportCh:         make(chan dispatchReport, inboundQueueCap),
-		closeCh:                  make(chan struct{}),
-		doneCh:                   make(chan struct{}),
-		startedCh:                make(chan struct{}),
-		leaderReady:              make(chan struct{}),
-		config:                   configurationFromConfState(peerMap, confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
-		voterCount:               len(prepared.disk.LocalSnap.Metadata.GetConfState().GetVoters()),
-		isLearnerNode:            learnerSetFromConfState(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
-		applied:                  initialApplied,
-		dispatchCtx:              dispatchCtx,
-		dispatchCancel:           dispatchCancel,
-		pendingProposals:         map[uint64]proposalRequest{},
-		pendingReads:             map[uint64]readRequest{},
-		pendingConfigs:           map[uint64]adminRequest{},
+		validateRecovered:         prepared.cfg.ValidateRecovered,
+		validateReceivedSnapshot:  prepared.cfg.ValidateReceivedSnapshot,
+		protectedLearnerCandidate: prepared.cfg.ProtectedLearnerCandidate,
+
+		baselineStartupGuard:    guard,
+		startupReplayCleanup:    prepared.startupReplayCleanup,
+		recoveredAdmission:      prepared.cfg.RecoveredAdmission,
+		admissionChanged:        prepared.cfg.AdmissionChanged,
+		beforeAdmissionChange:   prepared.cfg.BeforeAdmissionChange,
+		nativeAdmission:         prepared.cfg.NativeAdmission,
+		groupID:                 prepared.cfg.GroupID,
+		peerMVCCAuth:            prepared.cfg.peerMVCCAuth,
+		recoveredIdentity:       copyWALIdentity([]*WALIdentity{prepared.disk.VerifiedIdentity}),
+		nodeID:                  prepared.cfg.NodeID,
+		localID:                 prepared.cfg.LocalID,
+		localAddress:            prepared.cfg.LocalAddress,
+		redisFenceGCJointConfig: redisFenceGCJoint(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
+		dataDir:                 prepared.cfg.DataDir,
+		fsmSnapDir:              filepath.Join(prepared.cfg.DataDir, fsmSnapDirName),
+		tickInterval:            prepared.cfg.TickInterval,
+		snapshotRawConfig: OpenConfig{
+			NodeID: prepared.cfg.NodeID, ElectionTick: prepared.cfg.ElectionTick, HeartbeatTick: prepared.cfg.HeartbeatTick,
+			MaxSizePerMsg: prepared.cfg.MaxSizePerMsg, MaxInflightMsg: prepared.cfg.MaxInflightMsg,
+		},
+		electionTick:            prepared.cfg.ElectionTick,
+		joinAsLearner:           prepared.cfg.JoinAsLearner,
+		storage:                 prepared.disk.Storage,
+		rawNode:                 rawNode,
+		persist:                 prepared.disk.Persist,
+		fsm:                     prepared.cfg.StateMachine,
+		peers:                   peerMap,
+		transport:               prepared.cfg.Transport,
+		raftCipher:              prepared.cfg.RaftCipher,
+		raftCutoverIndex:        orInertCutover(prepared.cfg.RaftCutoverIndex),
+		proposeCh:               make(chan proposalRequest),
+		readCh:                  make(chan readRequest),
+		adminCh:                 make(chan adminRequest),
+		stepCh:                  make(chan raftpb.Message, inboundQueueCap),
+		protectedStepCh:         make(chan protectedStep, inboundQueueCap-1),
+		protectedPriorityStepCh: make(chan protectedStep, priorityStepQueueCapacity),
+		priorityStepCh:          make(chan raftpb.Message, priorityStepQueueCapacity),
+		dispatchReportCh:        make(chan dispatchReport, inboundQueueCap),
+		closeCh:                 make(chan struct{}),
+		doneCh:                  make(chan struct{}),
+		startedCh:               make(chan struct{}),
+		leaderReady:             make(chan struct{}),
+		config:                  configurationFromConfState(peerMap, confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
+		voterCount:              len(prepared.disk.LocalSnap.Metadata.GetConfState().GetVoters()),
+		isLearnerNode:           learnerSetFromConfState(confStateValue(prepared.disk.LocalSnap.GetMetadata().GetConfState())),
+		applied:                 initialApplied,
+		dispatchCtx:             dispatchCtx,
+		dispatchCancel:          dispatchCancel,
+		pendingProposals:        map[uint64]proposalRequest{},
+		pendingReads:            map[uint64]readRequest{},
+		pendingConfigs:          map[uint64]adminRequest{},
 		// Parse env-tunable retention/snapshot knobs once at Open. Both
 		// are consulted on hot paths (maybePersistLocalSnapshot runs per
 		// Ready-drain; purge runs after each snapshot persist) and the
@@ -778,13 +820,11 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		snapshotEvery: snapshotEveryFromEnv(),
 		maxWALFiles:   maxWALFilesFromEnv(),
 	}
-	engine.configIndex.Store(maxAppliedIndex(prepared.disk.LocalSnap))
-	engine.persistedPeersIndex = prepared.peersIndex
-	engine.appliedIndex.Store(initialApplied)
-	if err := engine.finishOpenRecovery(prepared, rawNodeApplied); err != nil {
+	if err := engine.configureOpenRecovery(prepared, initialApplied, rawNodeApplied); err != nil {
 		return nil, errors.Join(err, closePersist(prepared.disk.Persist))
 	}
 	if err := engine.initTransport(prepared.cfg); err != nil {
+		engine.stopUnstartedStoragePipeline()
 		return nil, errors.Join(err, closePersist(prepared.disk.Persist))
 	}
 	engine.initSnapshotWorker()
@@ -812,20 +852,69 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	return openedEngine, nil
 }
 
-func (e *Engine) finishOpenRecovery(prepared preparedOpenState, rawNodeApplied uint64) error {
+func (e *Engine) configureWaitingLearner(prepared preparedOpenState) error {
+	j := prepared.cfg.mvccWALJournal
+	if j == nil || !j.current.waitingLearner() {
+		return nil
+	}
+	provision := j.introduction.provision
+	senders := make(map[uint64][32]byte, len(prepared.peers))
+	for _, peer := range prepared.peers {
+		if peer.NodeID != prepared.cfg.NodeID {
+			senders[peer.NodeID] = provision.SenderGenerations[peer.NodeID]
+		}
+	}
+	if j.current.Protected == (WALIdentity{}) && !hasWaitingLearnerVoter(provision.Voters, senders, prepared.cfg.peerMVCCAuth) {
+		return errors.WithStack(errMVCCLearnerVoterRoster)
+	}
+	e.awaitingMVCCLearner.Store(&mvccWaitingLearner{
+		request: j.current.Enrollment, activation: j.current.Activation, peers: senders, voters: slices.Clone(provision.Voters),
+		protected: raftengine.ProtectedLearnerSnapshotScope{
+			Baseline: j.current.Protected.BaselineDigest, Preparation: j.current.Protected.PreparationDigest,
+			PolicyActivationIndex: j.current.LearnerFloor.ActivationIndex, MinimumPolicyGeneration: j.current.LearnerFloor.Generation,
+			MemberAddress: j.current.LearnerMember.Address, MemberKey: j.current.LearnerMember.PublicKeyDigest},
+	})
+	return nil
+}
+
+func (e *Engine) configureOpenRecovery(prepared preparedOpenState, initialApplied, rawNodeApplied uint64) error {
+	if err := e.configureWaitingLearner(prepared); err != nil {
+		return err
+	}
+	e.configIndex.Store(maxAppliedIndex(prepared.disk.LocalSnap))
+	e.persistedPeersIndex = prepared.peersIndex
+	e.appliedIndex.Store(initialApplied)
 	if err := e.recoverOpenConfiguration(prepared, rawNodeApplied); err != nil {
 		return err
 	}
 	e.nativeConfigurationIndex = e.currentConfigIndex()
-	p := prepared.cfg.ReceivedSnapshotOpen
-	if p == nil || !p.Pending() {
-		return nil
+	if p := prepared.cfg.ReceivedSnapshotOpen; p != nil && p.Pending() {
+		if err := e.completeReceivedInstall(p.record, &prepared.disk.LocalSnap); err != nil {
+			return err
+		}
 	}
-	return e.completeReceivedInstall(p.record, &prepared.disk.LocalSnap)
+	if prepared.cfg.asyncMVCCStorage {
+		if err := e.attachAuthenticatedStoragePipeline(prepared.cfg, &prepared.disk.LocalSnap); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApplied uint64) error {
-	if err := recoverNamespaceConfiguration(e.fsm, prepared.disk.LocalSnap); err != nil {
+	snapshot := &prepared.disk.LocalSnap
+	if config := prepared.cfg.receivedConfiguration; config != nil {
+		snapshot = &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(config.Index), ConfState: config.State}}
+		e.refreshVoterCache(*config.State)
+		e.setConfigurationFromConfState(*config.State, config.Index)
+		if err := e.ensureSnapshotConfigurationHistory(); err != nil {
+			return err
+		}
+		if err := e.recordSnapshotConfiguration(configApplyPlan{index: config.Index, confState: *config.State}); err != nil {
+			return err
+		}
+	}
+	if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
 		return errors.Wrap(err, "recover namespace configuration")
 	}
 	if err := e.recoverProtectedConfigurationIndex(prepared); err != nil {
@@ -845,7 +934,7 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 	return completeExternalRestoreOrigin(prepared.cfg.DataDir, prepared.disk.ExternalRestoreValidated)
 }
 
-func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
+func prepareOpenState(cfg OpenConfig) (_ preparedOpenState, retErr error) {
 	cfg, persistedPeers, persistedPeersOK, err := normalizeOpenConfig(cfg)
 	if err != nil {
 		return preparedOpenState{}, err
@@ -868,26 +957,93 @@ func prepareOpenState(cfg OpenConfig) (preparedOpenState, error) {
 	cfg.LocalID = localPeer.ID
 	cfg.LocalAddress = localPeer.Address
 
+	if err := configureOpenLearner(&cfg, len(peers)); err != nil {
+		return preparedOpenState{}, err
+	}
+	cleanup, err := prepareAuthenticatedMVCCStartup(cfg)
+	if err != nil {
+		return preparedOpenState{}, err
+	}
+	defer func() { retErr = cleanFailedStartupReplay(cleanup, retErr) }()
+
 	disk, err := openDiskState(cfg, peers)
 	if err != nil {
 		return preparedOpenState{}, err
 	}
-	peersIndex, err := reconcileOpenPeerInventory(cfg, disk.LocalSnap, peers, persistedPeers, persistedPeersOK)
+	if err := verifyPromotedLearnerRestart(cfg, &disk.LocalSnap); err != nil {
+		_ = closePersist(disk.Persist)
+		return preparedOpenState{}, err
+	}
+	peers, err = recoverOpenSnapshotPeers(&cfg, disk, peers, &persistedPeers, &persistedPeersOK)
 	if err != nil {
 		_ = closePersist(disk.Persist)
 		return preparedOpenState{}, err
 	}
-	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex}, nil
+	peersIndex, err := finishOpenPeerState(cfg, disk, peers, persistedPeers, persistedPeersOK)
+	if err != nil {
+		_ = closePersist(disk.Persist)
+		return preparedOpenState{}, err
+	}
+	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex, startupReplayCleanup: cleanup}, nil
 }
 
-func reconcileOpenPeerInventory(cfg OpenConfig, snapshot raftpb.Snapshot, peers []Peer, persisted persistedPeers, present bool) (uint64, error) {
-	if cfg.RecoveredAdmission != nil && present && persisted.Index > snapshot.GetMetadata().GetIndex() {
-		return 0, errors.New("protected peers metadata is ahead of recovered snapshot")
+func recoverOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
+	persistedPeers *persistedPeers, persistedPeersOK *bool,
+) ([]Peer, error) {
+	config, snapshotPeers, commit, err := authenticatedReceivedConfiguration(cfg.mvccWALJournal, &disk.LocalSnap)
+	if err != nil {
+		return nil, err
 	}
-	if err := validateOpenPeers(snapshot, peers, persisted, present); err != nil {
+	if commit != 0 {
+		if coldStartApplied(disk) < commit {
+			return nil, errors.New("recovered FSM is behind the selected snapshot generation's applied position")
+		}
+		cfg.receivedConfiguration, cfg.receivedCommit = config, commit
+		index := snapshotIndex(&disk.LocalSnap)
+		if config != nil {
+			index, snapshotPeers = config.Index, config.Peers
+		}
+		if len(snapshotPeers) != 0 && persistedPeers.Index <= index {
+			peers = snapshotPeers
+			persistedPeers.Index = index
+			*persistedPeersOK = true
+		}
+	}
+	return peers, nil
+}
+
+func matchesLocalMVCCPeer(auth *MVCCPeerAuthentication, group, node uint64) bool {
+	return auth == nil || (auth.group == group && auth.member == node)
+}
+
+func configureLearnerWALIdentity(cfg *OpenConfig, receipt mvccWALRecoveryReceipt) error {
+	if receipt.Protected != (WALIdentity{}) {
+		if cfg.NativeIdentity == nil || *cfg.NativeIdentity != receipt.Protected || cfg.RecoveredAdmission == nil ||
+			cfg.LocalAddress != receipt.LearnerMember.Address {
+			return errors.New("protected learner enrollment requires matching protected runtime admission")
+		}
+		return nil
+	}
+	if cfg.NativeIdentity != nil {
+		return errors.New("unprotected learner enrollment cannot open a protected Raft group")
+	}
+	cfg.NativeIdentity = receipt.learnerWALIdentity()
+	return nil
+}
+
+func finishOpenPeerState(cfg OpenConfig, disk *diskState, peers []Peer, persistedPeers persistedPeers, persistedPeersOK bool) (uint64, error) {
+	if err := bindMVCCWALJournal(disk, cfg.mvccWALJournal); err != nil {
 		return 0, err
 	}
-	return saveOpenPeerInventory(cfg, snapshot, peers, persisted.Index)
+	if cfg.RecoveredAdmission != nil && persistedPeersOK && persistedPeers.Index > disk.LocalSnap.GetMetadata().GetIndex() {
+		if err := verifyProtectedLearnerPeerInventory(cfg, disk, persistedPeers); err != nil {
+			return 0, err
+		}
+	}
+	if err := validateOpenPeers(disk.LocalSnap, peers, persistedPeers, persistedPeersOK); err != nil {
+		return 0, err
+	}
+	return saveOpenPeerInventory(cfg, disk.LocalSnap, peers, persistedPeers.Index)
 }
 
 func saveOpenPeerInventory(cfg OpenConfig, snapshot raftpb.Snapshot, peers []Peer, persistedIndex uint64) (uint64, error) {
@@ -978,7 +1134,7 @@ func rawNodeAppliedForOpen(storage raftMemoryStorage, applied uint64, cfg OpenCo
 	if applied <= baseApplied {
 		return applied, nil
 	}
-	rawApplied := trimRawNodeAppliedForReplay(storage, baseApplied, applied, cfg)
+	rawApplied := trimRawNodeAppliedForReplay(storage, max(baseApplied, cfg.receivedCommit), applied, cfg)
 	if rawApplied > baseApplied {
 		if err := replayColdStartVolatileEntries(storage, baseApplied+1, rawApplied+1, cfg); err != nil {
 			return 0, err
@@ -1054,7 +1210,11 @@ func replayColdStartVolatileEntries(storage raftMemoryStorage, lo, hi uint64, cf
 		if !ok || !coldStartPayloadIsVolatile(payload, cfg) {
 			continue
 		}
-		cfg.StateMachine.Apply(payload)
+		if response, ok := cfg.StateMachine.Apply(payload).(interface{ HaltApply() error }); ok {
+			if err := response.HaltApply(); err != nil {
+				return errors.Wrap(err, "recover volatile FSM state from the committed WAL")
+			}
+		}
 	}
 	return nil
 }
@@ -1135,6 +1295,9 @@ func newRawNodeWithStorageMode(cfg OpenConfig, storage raftMemoryStorage, applie
 		// Raft requires the window to accommodate the configured message target.
 		config.MaxInflightBytes = max(uint64(syncInflightBytes), cfg.MaxSizePerMsg)
 	}
+	if cfg.receivedConfiguration != nil {
+		config.Storage = snapshotConfigurationStorage{Storage: config.Storage, configuration: cfg.receivedConfiguration.State}
+	}
 	rawNode, err := etcdraft.NewRawNode(config)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -1169,7 +1332,10 @@ func (e *Engine) ReadinessState() raftengine.ReadinessState {
 	if e == nil {
 		return raftengine.ReadinessState{Stopped: true}
 	}
-	state := raftengine.ReadinessState{Restoring: e.snapshotRestoring.Load() || e.snapshotTransition.Load(), Failed: e.readinessFailed.Load(), Stopped: e.isClosing()}
+	state := raftengine.ReadinessState{
+		Restoring: e.snapshotRestoring.Load() || e.snapshotTransition.Load() || e.awaitingMVCCLearner.Load() != nil,
+		Failed:    e.readinessFailed.Load(), Stopped: e.isClosing(),
+	}
 	select {
 	case <-e.startedCh:
 		state.Started = true
@@ -1383,6 +1549,8 @@ func (e *Engine) AppliedIndex() uint64 {
 	}
 	return e.appliedIndex.Load()
 }
+
+func (e *Engine) MVCCHistoryReplica() uint64 { return e.nodeID }
 
 // LastQuorumAck cannot certify a read. Even a current-term voter response
 // can arrive after a successor has committed a write.
@@ -1776,6 +1944,9 @@ func (e *Engine) Configuration(ctx context.Context) (raftengine.Configuration, e
 }
 
 func (e *Engine) AddVoter(ctx context.Context, id string, address string, prevIndex uint64) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return 0, errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
 	peer, err := e.resolveAdminPeer(id, address)
 	if err != nil {
 		return 0, err
@@ -1792,6 +1963,9 @@ func (e *Engine) AddVoter(ctx context.Context, id string, address string, prevIn
 // immediately, but does not contribute to the voter quorum until
 // promoted with PromoteLearner.
 func (e *Engine) AddLearner(ctx context.Context, id string, address string, prevIndex uint64) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return e.addProtectedLearner(ctx, id, address, prevIndex)
+	}
 	peer, err := e.resolveAdminPeer(id, address)
 	if err != nil {
 		return 0, err
@@ -1806,6 +1980,9 @@ func (e *Engine) AddLearner(ctx context.Context, id string, address string, prev
 // PromoteLearner requires a fresh observation of the learner's applied index
 // and rechecks the same term/configuration and native match before proposing.
 func (e *Engine) PromoteLearner(ctx context.Context, id string, prevIndex uint64, minAppliedIndex uint64, skipMinAppliedCheck bool) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return 0, errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
 	if id == "" {
 		return 0, errors.WithStack(errPeerIDRequired)
 	}
@@ -1830,6 +2007,9 @@ func (e *Engine) PromoteLearner(ctx context.Context, id string, prevIndex uint64
 }
 
 func (e *Engine) RemoveServer(ctx context.Context, id string, prevIndex uint64) (uint64, error) {
+	if e.UsesProtectedMembership() {
+		return 0, errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
 	result, err := e.submitAdmin(ctx, adminActionRemoveServer, Peer{ID: id}, prevIndex)
 	if err != nil {
 		return 0, err
@@ -1907,14 +2087,20 @@ func (e *Engine) submitAdminEx(ctx context.Context, req adminRequest) (adminResu
 		e.cancelPendingConfig(req.id)
 		return adminResult{}, errors.WithStack(ctx.Err())
 	case res := <-req.done:
-		if res.err != nil {
-			return adminResult{}, res.err
-		}
+		return e.finishAdminRequest(ctx, req, res)
+	}
+}
+
+func (e *Engine) finishAdminRequest(ctx context.Context, req adminRequest, res adminResult) (adminResult, error) {
+	if res.err != nil {
+		return adminResult{}, res.err
+	}
+	if req.protectedLearner == nil {
 		if err := e.validateNativeResult(ctx); err != nil {
 			return adminResult{}, err
 		}
-		return res, nil
 	}
+	return res, nil
 }
 
 func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) error {
@@ -1988,6 +2174,7 @@ func (e *Engine) run() {
 			_ = e.baselineStartupGuard.Close()
 		}
 	}()
+	defer closeStartupReplay(e.startupReplayCleanup)
 	if e.storagePipeline != nil {
 		e.runStoragePipeline()
 		return
@@ -1996,19 +2183,10 @@ func (e *Engine) run() {
 	ticker := time.NewTicker(e.tickInterval)
 	defer ticker.Stop()
 
-	if err := e.startup(); err != nil {
+	if err := e.startSynchronousOwner(); err != nil {
 		e.fail(err)
 		return
 	}
-	if err := e.persistStartupAppliedIndex(); err != nil {
-		e.fail(err)
-		return
-	}
-	if err := e.reconcileIdentityAdmission(); err != nil {
-		e.fail(err)
-		return
-	}
-	e.markStarted()
 	e.runSyncEvents(ticker.C)
 }
 
@@ -2017,6 +2195,11 @@ func (e *Engine) runSyncEvents(tick <-chan time.Time) {
 		if err := e.drainReady(); err != nil {
 			e.fail(err)
 			return
+		}
+		// MsgSnap can advance the commit without producing a Ready snapshot.
+		// Hold the fence until all Ready work it produced has been processed.
+		if e.snapshotTransition.Swap(false) {
+			e.resolveReadyReads()
 		}
 
 		ok, err := e.handleEvent(tick)
@@ -2035,9 +2218,40 @@ func (e *Engine) runSyncEvents(tick <-chan time.Time) {
 	}
 }
 
+func (e *Engine) startSynchronousOwner() error {
+	if err := e.startup(); err != nil {
+		return err
+	}
+	if err := e.persistStartupAppliedIndex(); err != nil {
+		return err
+	}
+	if err := e.finishStartupRecovery(); err != nil {
+		return err
+	}
+	if err := e.reconcileIdentityAdmission(); err != nil {
+		return err
+	}
+	e.markStarted()
+	// The campaign may have made a checkpoint due while local recovery
+	// suppressed captures. An idle single-member group may see no new Ready.
+	return e.maybePersistLocalSnapshot()
+}
+
 func (e *Engine) startup() error {
 	if err := e.drainReady(); err != nil {
 		return err
+	}
+	if needsPreCampaignRecovery(e.fsm) {
+		if err := e.persistStartupAppliedIndex(); err != nil {
+			return err
+		}
+		if err := completeStartupRecovery(e.persist, e.fsm, e.dataDir, e.applied); err != nil {
+			return err
+		}
+		if err := finishStartupReplayPublication(e.fsm, e.dataDir, e.startupReplayPeers); err != nil {
+			return err
+		}
+		e.finishStartupReplayPeers()
 	}
 	if e.State() == raftengine.StateLeader {
 		return nil
@@ -2160,9 +2374,10 @@ type dispatchReport struct {
 	appendTerm     uint64
 	appendLast     uint64
 	msgType        raftpb.MessageType
-	snapshotFinish bool
 	snapshotTerm   uint64
+	snapshotFinish bool
 	snapshotRetry  bool
+	attempt        snapshotDispatchAttempt
 }
 
 func (e *Engine) failedDispatchReport(msg raftpb.Message) dispatchReport {
@@ -2243,6 +2458,9 @@ func (e *Engine) handleDispatchReport(report dispatchReport) {
 }
 
 func (e *Engine) handleSnapshotDispatchReport(report dispatchReport) {
+	if !e.consumeSnapshotDispatchAttempt(report) {
+		return
+	}
 	if report.snapshotTerm != 0 && report.snapshotTerm != e.rawNode.BasicStatus().GetTerm() {
 		return
 	}
@@ -2400,6 +2618,12 @@ func (e *Engine) handleAdmin(req adminRequest) {
 		req.done <- adminResult{err: errors.WithStack(errNotLeader)}
 		return
 	}
+	if req.protectedLearner != nil {
+		if err := e.handleProtectedLearner(req); err != nil {
+			req.done <- adminResult{err: err}
+		}
+		return
+	}
 	currentIndex := e.currentConfigIndex()
 	if req.prevIndex != 0 && req.prevIndex != currentIndex {
 		req.done <- adminResult{err: errors.Wrapf(errConfigIndexMismatch, "got %d want %d", req.prevIndex, currentIndex)}
@@ -2451,7 +2675,26 @@ func (e *Engine) handlePromoteLearner(req adminRequest) {
 		req.done <- adminResult{err: errors.Wrapf(errPromoteLearnerNotCaughtUp, "id=%q match=%d want>=%d", req.peer.ID, progress.Match, req.minAppliedIndex)}
 		return
 	}
+	if err := e.checkLearnerSnapshotComplete(req.peer.NodeID); err != nil {
+		req.done <- adminResult{err: err}
+		return
+	}
 	e.proposeMembershipChange(req, raftpb.ConfChangeAddNode, req.peer)
+}
+
+func (e *Engine) checkLearnerSnapshotComplete(peer uint64) error {
+	aware, ok := e.fsm.(raftengine.LearnerSnapshotConfigurationAware)
+	if e.peerMVCCAuth == nil || !ok {
+		return nil
+	}
+	pending, err := aware.PendingLearnerSnapshots(context.Background())
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if slices.ContainsFunc(pending, func(request raftengine.LearnerSnapshotRequest) bool { return request.Peer == peer }) {
+		return errors.Wrap(errPromoteLearnerNotCaughtUp, "learner snapshot completion is pending")
+	}
+	return nil
 }
 
 // proposeMembershipChange wraps the encode + storePendingConfig +
@@ -2606,33 +2849,57 @@ func (e *Engine) drainReady() error {
 			e.syncObserver.observeReady(rd.Messages)
 		}
 		e.invalidateNativeAuthority()
-		dispatchReady, err := e.dispatchParallelAppend(rd)
-		if err != nil {
+		if hasMVCCWALJournal(e.persist) && !etcdraft.IsEmptySnap(rd.Snapshot) {
+			if err := e.installReceivedMVCCReady(rd); err != nil {
+				return err
+			}
+			e.snapshotMu.Lock()
+			e.finishSnapshotReadyLocked(rd.Snapshot)
+			e.snapshotMu.Unlock()
+			e.releaseIgnoredReceivedFSMSnapshotSteps(rd)
+			if !e.rawNode.HasReady() {
+				return nil
+			}
+			continue
+		}
+		if err := e.persistAndAdvanceReady(rd); err != nil {
 			return err
 		}
-		dispatchReady = e.holdSyncCommitReplies(dispatchReady)
-		if err := e.persistReady(rd); err != nil {
-			return err
-		}
-		e.releaseIgnoredReceivedFSMSnapshotSteps(rd)
-		if err := e.applyAndDispatchReady(dispatchReady); err != nil {
-			return err
-		}
-		e.releaseProtectedReceivedFSMSnapshotsUpTo(e.appliedIndex.Load())
-		e.handleReadStates(rd.ReadStates)
-		if err := e.withNative(context.Background(), nil, func() error { e.rawNode.Advance(rd); return nil }); err != nil {
-			return err
-		}
-		e.flushDeferredDispatchReports()
-		if err := e.maybePersistLocalSnapshot(); err != nil {
-			return err
-		}
-		e.refreshStatus()
-		e.resolveReadyReads()
 		if !e.rawNode.HasReady() {
 			return nil
 		}
 	}
+}
+
+func (e *Engine) persistAndAdvanceReady(rd etcdraft.Ready) error {
+	dispatchReady := rd
+	if e.startupReplayCleanup == nil {
+		var err error
+		dispatchReady, err = e.dispatchParallelAppend(rd)
+		if err != nil {
+			return err
+		}
+		dispatchReady = e.holdSyncCommitReplies(dispatchReady)
+	}
+	if err := e.persistReady(rd); err != nil {
+		return err
+	}
+	e.releaseIgnoredReceivedFSMSnapshotSteps(rd)
+	if err := e.applyAndDispatchReady(dispatchReady); err != nil {
+		return err
+	}
+	e.releaseProtectedReceivedFSMSnapshotsUpTo(e.appliedIndex.Load())
+	e.handleReadStates(rd.ReadStates)
+	if err := e.withNative(context.Background(), nil, func() error { e.rawNode.Advance(rd); return nil }); err != nil {
+		return err
+	}
+	e.flushDeferredDispatchReports()
+	if err := e.maybePersistLocalSnapshot(); err != nil {
+		return err
+	}
+	e.refreshStatus()
+	e.resolveReadyReads()
+	return nil
 }
 
 func (e *Engine) persistReady(rd etcdraft.Ready) error {
@@ -2652,6 +2919,9 @@ func (e *Engine) persistReady(rd etcdraft.Ready) error {
 }
 
 func (e *Engine) persistReadyWithSnapshotLocked(rd etcdraft.Ready) error {
+	if hasMVCCWALJournal(e.persist) {
+		return errors.WithStack(errMVCCSnapshotGenerationRequired)
+	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 
@@ -2664,11 +2934,11 @@ func (e *Engine) persistReadyWithSnapshotLocked(rd etcdraft.Ready) error {
 		return err
 	}
 	defer p.close()
-	r, err := e.persistReceivedCandidate(rd, p, peers)
+	r, err := e.restoreReceivedCandidate(rd, p, peers)
 	if err != nil {
 		return err
 	}
-	if err = e.installReceivedSnapshot(s, peers, p); err != nil {
+	if err = e.finishReceivedRestore(s, peers); err != nil {
 		return err
 	}
 	if err = e.applyReadyHardState(rd.HardState); err != nil {
@@ -2693,18 +2963,22 @@ func isolatesReceivedCommit(rd etcdraft.Ready, applied uint64) bool {
 		len(rd.Entries) == 0 && len(rd.CommittedEntries) == 0
 }
 
-func (e *Engine) persistReceivedCandidate(rd etcdraft.Ready, p *receivedPayload, peers []Peer) (*receivedRecord, error) {
+func (e *Engine) restoreReceivedCandidate(rd etcdraft.Ready, p *receivedPayload, peers []Peer) (*receivedRecord, error) {
 	if e.persist == nil {
-		return nil, nil
+		return nil, e.restorePinnedSnapshot(rd.Snapshot, p, nil)
 	}
 	r, image, err := e.prepareReceivedRecord(rd.Snapshot, rd.HardState, p, peers)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.persistReceivedCut(r, image, rd.Snapshot, rd.HardState); err != nil {
-		return nil, err
+	defer image.spool.close()
+	commit := func() error {
+		if err := e.persistReceivedCut(r, image, rd.Snapshot, rd.HardState); err != nil {
+			return err
+		}
+		return r.checkCandidate(e.dataDir, p)
 	}
-	return r, r.checkCandidate(e.dataDir, p)
+	return r, e.restorePinnedSnapshot(rd.Snapshot, p, commit)
 }
 
 func (e *Engine) applyReady(rd etcdraft.Ready) error {
@@ -2759,7 +3033,7 @@ func (e *Engine) admitReceivedStep(msg raftpb.Message, lease *receivedSnapshotLe
 		e.discardSnapshotStep(msg)
 		return false
 	}
-	if e.persist != nil && snapshotIndex(msg.Snapshot) > e.rawNode.BasicStatus().GetCommit() {
+	if e.persist != nil && !hasMVCCWALJournal(e.persist) && snapshotIndex(msg.Snapshot) > e.rawNode.BasicStatus().GetCommit() {
 		image, err := e.preflightReceivedStep(msg.Snapshot)
 		if err != nil {
 			if errors.Is(err, errReceivedPreflightCapacity) {
@@ -2782,9 +3056,7 @@ func (e *Engine) stepSelectedMessage(msg raftpb.Message, request *raftengine.Nat
 	invalidate := msg.GetType() == raftpb.MsgSnap && (hadReady || !e.coveredSyncSnapshot(&msg))
 	err := e.mutateNative(context.Background(), request, invalidate, func() error {
 		return admit(func() error {
-			e.recordLeaderContact(msg)
-			e.recordQuorumAck(msg)
-			return e.stepPeerAndCaptureCommit(&msg)
+			return e.stepAdmittedMessage(&msg)
 		})
 	})
 	if err != nil {
@@ -2800,6 +3072,20 @@ func (e *Engine) stepSelectedMessage(msg raftpb.Message, request *raftengine.Nat
 	return true
 }
 
+func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
+	verified, err := e.unwrapMVCCPeerMessage(context.Background(), *msg)
+	if err != nil {
+		return err
+	}
+	*msg = verified
+	if msg.GetType() == raftpb.MsgSnap && hasMVCCWALJournal(e.persist) {
+		e.snapshotTransition.Store(true)
+	}
+	e.recordLeaderContact(*msg)
+	e.recordQuorumAck(*msg)
+	return e.stepPeerAndCaptureCommit(msg)
+}
+
 func (e *Engine) stepPeerAndCaptureCommit(msg *raftpb.Message) error {
 	if err := e.stepRawNode(msg); err != nil {
 		return err
@@ -2811,7 +3097,7 @@ func (e *Engine) stepPeerAndCaptureCommit(msg *raftpb.Message) error {
 }
 
 func (e *Engine) handleStepFailure(msg raftpb.Message, err error) {
-	if errors.Is(err, peersession.ErrDenied) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) ||
+	if errors.Is(err, errMVCCPeerParticipation) || errors.Is(err, peersession.ErrDenied) || errors.Is(err, raftengine.ErrNativeAdmissionDenied) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, etcdraft.ErrStepPeerNotFound) {
 		e.discardSnapshotStep(msg)
 		return
@@ -2886,13 +3172,17 @@ func (e *Engine) skipDispatchMessage(msg raftpb.Message) bool {
 // that calls removePeer. The delete-then-close ordering in removePeer therefore
 // guarantees that no send can race with a channel close.
 func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
+	attempt := e.beginSnapshotDispatch(msg)
+	if msg.GetType() == raftpb.MsgSnap && e.rawNode != nil && attempt.sequence == 0 {
+		return nil
+	}
 	pd, ok := e.peerDispatchers[msg.GetTo()]
 	if !ok {
-		e.recordDroppedDispatch(msg, false)
+		e.recordDroppedDispatch(msg, attempt, false)
 		return nil
 	}
 	if msg.GetType() == raftpb.MsgSnap && time.Now().Before(pd.snapshotRetryAt) {
-		e.deferReadyDispatchReport(dispatchReport{to: msg.GetTo(), msgType: raftpb.MsgSnap})
+		e.deferReadyDispatchReport(snapshotOutcome(msg, attempt))
 		return nil
 	}
 	ch := e.selectDispatchLaneForMessage(pd, msg)
@@ -2900,30 +3190,40 @@ func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 	// is already full. The len/cap check is safe here because this function is
 	// only ever called from the single engine event-loop goroutine.
 	if len(ch) >= cap(ch) {
-		if msg.GetType() == raftpb.MsgHeartbeatResp && ch != pd.readIndexResp && e.coalesceHeartbeatResp(ch, msg) {
+		if e.peerMVCCAuth == nil && msg.GetType() == raftpb.MsgHeartbeatResp && ch != pd.readIndexResp && e.coalesceHeartbeatResp(ch, msg) {
 			return nil
 		}
-		e.recordDroppedDispatch(msg, ch != nil)
+		e.recordDroppedDispatch(msg, attempt, ch != nil)
 		return nil
 	}
-	return e.queueDispatchRequest(ch, msg)
+	return e.queueOwnedDispatchRequest(ch, msg, attempt)
 }
 
-func (e *Engine) queueDispatchRequest(ch chan dispatchRequest, msg raftpb.Message) error {
+func (e *Engine) queueOwnedDispatchRequest(ch chan dispatchRequest, msg raftpb.Message, attempt snapshotDispatchAttempt) error {
 	dispatchReq, admitted := e.tryPrepareOwnedDispatchRequest(msg)
 	if !admitted {
-		e.recordDroppedDispatch(msg, false)
+		e.recordDroppedDispatch(msg, attempt, false)
 		return nil
 	}
 	if msg.GetType() == raftpb.MsgSnap && e.dispatchCtx != nil && e.rawNode != nil {
 		dispatchReq.snapshotContext = e.snapshotContextForTerm(msg.GetTerm())
+	}
+	dispatchReq.snapshotAttempt = attempt
+	if e.peerMVCCAuth != nil {
+		participation, err := e.captureMVCCParticipation(msg)
+		if err != nil {
+			closeDispatchRequest(dispatchReq)
+			e.recordDroppedDispatch(msg, attempt, false)
+			return err
+		}
+		dispatchReq.participation = participation
 	}
 	select {
 	case ch <- dispatchReq:
 		return nil
 	default:
 		_ = dispatchReq.Close()
-		e.recordDroppedDispatch(msg, ch != nil)
+		e.recordDroppedDispatch(msg, attempt, ch != nil)
 		return nil
 	}
 }
@@ -3067,7 +3367,11 @@ func (e *Engine) applyReadySnapshot(snapshot *raftpb.Snapshot) error {
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
-	return e.applyReadySnapshotLocked(snapshot)
+	if err := e.applyReadySnapshotLocked(snapshot); err != nil {
+		return err
+	}
+	e.snapshotRestoring.Store(false)
+	return nil
 }
 
 func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
@@ -3079,7 +3383,10 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 		return err
 	}
 	defer p.close()
-	if err = e.installReceivedSnapshot(snapshot, peers, p); err != nil {
+	if err = e.restorePinnedSnapshot(snapshot, p, nil); err != nil {
+		return err
+	}
+	if err = e.finishReceivedRestore(snapshot, peers); err != nil {
 		return err
 	}
 	e.snapshotRestoring.Store(false)
@@ -3142,20 +3449,71 @@ func (e *Engine) validateReceivedPayload(peers []Peer, cut SnapshotCut, p *recei
 	}
 	return nil
 }
-func (e *Engine) installReceivedSnapshot(snapshot *raftpb.Snapshot, peers []Peer, p *receivedPayload) error {
-	confState := confStateValue(snapshot.GetMetadata().GetConfState())
+func (e *Engine) restorePinnedSnapshot(snapshot *raftpb.Snapshot, p *receivedPayload, commit func() error) error {
 	if err := p.verifyPath(); err != nil {
 		return err
 	}
-	if err := restoreSnapshotAt(e.fsm, snapshotIndex(snapshot), p.reader()); err != nil {
-		return errors.Wrap(err, "restore received snapshot")
+	return errors.Wrap(restoreReceivedPayload(e.fsm, snapshotIndex(snapshot), p.reader(), commit), "restore received snapshot")
+}
+
+func restoreReceivedPayload(fsm StateMachine, index uint64, payload io.Reader, commit func() error) error {
+	if indexed, ok := fsm.(raftengine.IndexedSnapshotCommitRestorer); ok {
+		return errors.WithStack(indexed.RestoreWithRaftSnapshotCommitAt(payload, index, commit))
 	}
+	if commit != nil {
+		if staged, ok := fsm.(raftengine.SnapshotCommitRestorer); ok {
+			return errors.WithStack(staged.RestoreWithRaftSnapshotCommit(payload, commit))
+		}
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	return restoreSnapshotAt(fsm, index, payload)
+}
+
+func (e *Engine) finishReceivedRestore(snapshot *raftpb.Snapshot, peers []Peer) error {
 	if err := guardReceivedMarker(e.fsm, snapshotIndex(snapshot)); err != nil {
 		return err
 	}
 	if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
 		return err
 	}
+	return e.publishInstalledSnapshot(snapshot, peers)
+}
+
+func (e *Engine) installReadySnapshotLocked(snapshot *raftpb.Snapshot, restore func() error) error {
+	if err := validateReceivedMetadata(snapshot); err != nil {
+		return err
+	}
+	e.snapshotRestoring.Store(true)
+	e.invalidateAdmission()
+	if err := e.retireLocalSnapshotLocked(); err != nil {
+		return err
+	}
+	e.mu.RLock()
+	peers, err := snapshotPeerInventory(e.peers, snapshot.GetMetadata().GetConfState())
+	e.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	if e.validateReceivedSnapshot != nil {
+		payload, err := pinReceivedPayload(e.fsmSnapDir, snapshot)
+		if err != nil {
+			return err
+		}
+		defer payload.close()
+		if err := e.validateReceivedSnapshot(peers, snapshotCut(snapshot), payload.reader()); err != nil {
+			return err
+		}
+	}
+	if err := restore(); err != nil {
+		return err
+	}
+	return e.publishInstalledSnapshot(snapshot, peers)
+}
+
+func (e *Engine) publishInstalledSnapshot(snapshot *raftpb.Snapshot, peers []Peer) error {
+	confState := confStateValue(snapshot.GetMetadata().GetConfState())
 	configurationIndex, err := e.receivedSnapshotConfigurationIndex(snapshot.GetMetadata().GetIndex())
 	if err != nil {
 		return err
@@ -3176,6 +3534,7 @@ func (e *Engine) installReceivedSnapshot(snapshot *raftpb.Snapshot, peers []Peer
 	e.snapshotConfigurationReplayIndex = 0
 	e.snapshotDemandByPeer = nil
 	e.snapshotMemberSince = nil
+	e.snapshotAttempts = nil
 	e.applied = snapshot.GetMetadata().GetIndex()
 	e.appliedIndex.Store(snapshot.GetMetadata().GetIndex())
 	// Refresh the voter-cache from the snapshot's ConfState so
@@ -3295,13 +3654,11 @@ func (e *Engine) applyReadyHardState(hardState *raftpb.HardState) error {
 }
 
 func (e *Engine) maybePersistLocalSnapshot() error {
-	if e.applied == 0 || e.snapshotInFlight {
+	if !e.canPersistLocalSnapshot() {
 		return nil
 	}
-	if e.persist == nil || e.snapshotReqCh == nil {
-		// Snapshot persistence is optional in this prototype; engines without a
-		// disk-backed etcd storage simply skip local snapshot publication.
-		return nil
+	if err := e.reloadLearnerSnapshotDemand(); err != nil {
+		return err
 	}
 
 	current, err := installedSnapshotReference(e.storage)
@@ -3309,11 +3666,26 @@ func (e *Engine) maybePersistLocalSnapshot() error {
 		return errors.WithStack(err)
 	}
 	currentIndex := current.metadata.GetIndex()
+	if err := e.sendPendingLearnerSnapshots(currentIndex); err != nil {
+		return err
+	}
 	required, due := e.localSnapshotDue(currentIndex)
 	if !due {
 		return nil
 	}
 	return e.captureAndQueueLocalSnapshot(required)
+}
+
+func (e *Engine) canPersistLocalSnapshot() bool {
+	// Do not pin a Pebble view until local replay and replacement complete.
+	if _, ok := e.fsm.(raftengine.StartupRecoveryCompleter); ok && e.startedCh != nil {
+		select {
+		case <-e.startedCh:
+		default:
+			return false
+		}
+	}
+	return e.applied != 0 && !e.snapshotInFlight && e.persist != nil && e.snapshotReqCh != nil
 }
 
 func (e *Engine) localSnapshotDue(currentIndex uint64) (catchUp, due bool) {
@@ -3436,6 +3808,12 @@ func (e *Engine) applyConfChangeCommitted(entry raftpb.Entry) error {
 	if err := proto.Unmarshal(entry.GetData(), &cc); err != nil {
 		return errors.WithStack(err)
 	}
+	if e.UsesProtectedMembership() && (e.recoveredAdmission != nil || e.admissionChanged != nil) {
+		if cc.GetType() != raftpb.ConfChangeAddLearnerNode {
+			return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+		}
+		return e.applyProtectedLearner(entry, &cc, cc.GetNodeId(), cc.GetContext())
+	}
 	plan, err := e.transitionConfChange(entry.GetIndex(), cc)
 	if err != nil {
 		return err
@@ -3447,8 +3825,6 @@ func (e *Engine) applyConfChangeCommitted(entry raftpb.Entry) error {
 		return err
 	}
 	e.applyConfigChange(cc.GetType(), cc.GetNodeId(), cc.GetContext(), plan.index, plan.confState)
-	e.clearPendingConfChange(plan.index)
-	e.setApplied(plan.index)
 	return nil
 }
 
@@ -3461,6 +3837,9 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 	if err := proto.Unmarshal(entry.GetData(), &cc); err != nil {
 		return errors.WithStack(err)
 	}
+	if e.UsesProtectedMembership() && (e.recoveredAdmission != nil || e.admissionChanged != nil) {
+		return e.applyProtectedConfChangeV2(entry, &cc)
+	}
 	plan, err := e.transitionConfChangeV2(entry.GetIndex(), cc)
 	if err != nil {
 		return err
@@ -3472,9 +3851,15 @@ func (e *Engine) applyConfChangeV2Committed(entry raftpb.Entry) error {
 		return err
 	}
 	e.applyConfigChangeV2(cc, plan.index, plan.confState)
-	e.clearPendingConfChange(plan.index)
-	e.setApplied(plan.index)
 	return nil
+}
+
+func (e *Engine) applyProtectedConfChangeV2(entry raftpb.Entry, cc *raftpb.ConfChangeV2) error {
+	changes := cc.GetChanges()
+	if len(changes) != 1 || cc.GetTransition() != raftpb.ConfChangeTransitionAuto || changes[0].GetType() != raftpb.ConfChangeAddLearnerNode {
+		return errors.WithStack(raftengine.ErrNativeAdmissionDenied)
+	}
+	return e.applyProtectedLearner(entry, cc, changes[0].GetNodeId(), cc.GetContext())
 }
 
 // configApplyPlan owns its ConfState and peer inventory. Treat both as immutable
@@ -3545,7 +3930,7 @@ func (e *Engine) persistConfigApplyPlan(plan configApplyPlan) error {
 	if err := e.recordFSMConfiguration(plan.index, plan.confState); err != nil {
 		return err
 	}
-	if plan.index <= e.persistedPeersIndex {
+	if plan.index <= e.persistedPeersIndex || e.stageStartupReplayPeers(plan) {
 		return nil
 	}
 	if err := writeCurrentPersistedPeers(e.dataDir, plan.index, plan.peers); err != nil {
@@ -3658,6 +4043,8 @@ func (e *Engine) popPendingProposalMatching(id uint64, digest [32]byte) (proposa
 // synchronization is needed.
 func (e *Engine) applyConfigChange(changeType raftpb.ConfChangeType, nodeID uint64, context []byte, index uint64, confState raftpb.ConfState) {
 	e.publishConfigChange(changeType, nodeID, context, index, confState)
+	e.clearPendingConfChange(index)
+	e.setApplied(index)
 	e.resolveConfigChange(index, context)
 	e.alarmIfJoinedAsVoter(confState)
 }
@@ -3672,6 +4059,8 @@ func (e *Engine) publishConfigChange(changeType raftpb.ConfChangeType, nodeID ui
 
 func (e *Engine) applyConfigChangeV2(cc raftpb.ConfChangeV2, index uint64, confState raftpb.ConfState) {
 	e.publishConfigChangeV2(cc, index, confState)
+	e.clearPendingConfChange(index)
+	e.setApplied(index)
 	e.resolveConfigChange(index, cc.GetContext())
 	e.alarmIfJoinedAsVoter(confState)
 }
@@ -4201,6 +4590,64 @@ func (e *Engine) persistStartupAppliedIndex() error {
 	return e.setDurableAppliedIndex(e.applied)
 }
 
+func needsPreCampaignRecovery(fsm StateMachine) bool {
+	required, ok := fsm.(interface{ RequiresPreCampaignRecovery() bool })
+	return ok && required.RequiresPreCampaignRecovery()
+}
+
+func (e *Engine) finishStartupRecovery() error {
+	if needsPreCampaignRecovery(e.fsm) {
+		return syncStartupRecovery(e.persist, e.fsm, e.dataDir)
+	}
+	return completeStartupRecovery(e.persist, e.fsm, e.dataDir, e.applied)
+}
+
+func completeStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dir string, index uint64) error {
+	if err := syncStartupRecovery(persist, fsm, dir); err != nil {
+		return err
+	}
+	if native, ok := persist.(*nativeRaftStorage); ok && native.mvccJournal != nil && native.mvccJournal.current.waitingLearner() {
+		if index != 0 {
+			return errors.New("waiting learner has no verified empty FSM")
+		}
+		return nil
+	}
+	completer, ok := fsm.(raftengine.StartupRecoveryCompleter)
+	if !ok {
+		return nil
+	}
+	changed, err := completer.CompleteRaftStartupRecovery(context.Background(), index)
+	if err != nil {
+		return errors.Wrap(err, "complete recovered FSM before Raft ingress")
+	}
+	if !changed {
+		return nil
+	}
+	return syncStartupRecovery(nil, fsm, dir)
+}
+
+func syncStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dataDir string) error {
+	if persist != nil {
+		if err := persist.Sync(); err != nil {
+			return errors.Wrap(err, "sync startup Raft WAL")
+		}
+	}
+	if store, ok := fsm.(raftengine.StartupSyncer); ok {
+		if err := store.SyncRaftStartup(); err != nil {
+			return errors.Wrap(err, "sync startup FSM")
+		}
+	}
+	if dataDir == "" {
+		return nil
+	}
+	for _, dir := range []string{walDirName, snapDirName, fsmSnapDirName} {
+		if err := syncDirIfExists(filepath.Join(dataDir, dir)); err != nil {
+			return errors.Wrapf(err, "sync startup Raft directory %s", dir)
+		}
+	}
+	return errors.Wrap(syncDir(dataDir), "sync startup Raft data directory")
+}
+
 // persistReceivedSnapshotAppliedIndex runs only after persistReadyToWAL has
 // saved the incoming raft snapshot. A crash before this point must fall back to
 // a full FSM restore instead of letting the FSM meta index get ahead of the
@@ -4285,6 +4732,12 @@ func (e *Engine) refreshStatus() {
 	}
 	before, status := e.observeNativeStatus()
 	e.publishStatus(before, status)
+	if e.leadershipLossPending {
+		e.leadershipLossPending = false
+		// These proposals passed the pre-append leader check and may have
+		// entered the replicated log. Their outcome is unknown to this node.
+		e.failPending(errors.WithStack(raftengine.ErrLeadershipLost))
+	}
 }
 
 func (e *Engine) observeNativeStatus() (raftengine.State, raftengine.Status) {
@@ -4351,11 +4804,7 @@ func (e *Engine) publishStatus(previous raftengine.State, status raftengine.Stat
 		e.fireLeaderAcquiredCallbacks()
 	}
 	if previous == raftengine.StateLeader && status.State != raftengine.StateLeader {
-		// Pending proposals have already passed the pre-append leader check.
-		// Some may have entered the replicated log before this transition;
-		// callers must resolve their outcome instead of treating them as a
-		// definitive not-leader rejection.
-		e.failPending(errors.WithStack(raftengine.ErrLeadershipLost))
+		e.leadershipLossPending = true
 		// Drop the per-peer ack map so a future re-election cannot
 		// surface a stale majority-ack instant before the new term's
 		// heartbeats have actually confirmed liveness.
@@ -4414,7 +4863,12 @@ func (e *Engine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, 
 }
 
 func (e *Engine) markStarted() {
-	e.startOnce.Do(func() { close(e.startedCh) })
+	e.startOnce.Do(func() {
+		if e.transport != nil {
+			e.transport.setStartupIngressBlocked(false)
+		}
+		close(e.startedCh)
+	})
 }
 
 func (e *Engine) requestShutdown() {
@@ -5192,6 +5646,14 @@ func (e *Engine) handleTransportMessage(ctx context.Context, msg raftpb.Message)
 	if err := e.waitForTransportStart(ctx, receive); err != nil {
 		return err
 	}
+	return e.admitTransportMessage(ctx, msg)
+}
+
+func (e *Engine) admitTransportMessage(ctx context.Context, msg raftpb.Message) error {
+	if err := e.verifyMVCCPeerPayload(ctx, msg); err != nil {
+		return err
+	}
+	receive := snapshotReceiveFromContext(ctx, msg)
 	if receipt := peersession.CapturedReceipt(ctx); receipt != nil {
 		// The asynchronous pipeline has no receipt-bound native Step for
 		// deferred snapshot and control work. Refuse before taking ownership.
@@ -5430,7 +5892,7 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 		return
 	}
 	if dispatchErr == nil {
-		e.reportSuccessfulDispatch(req.msg)
+		e.reportSnapshotDispatchSuccess(req)
 		return
 	}
 	if errors.Is(dispatchErr, ctx.Err()) {
@@ -5442,7 +5904,7 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 	if req.msg.GetType() == raftpb.MsgHeartbeat && isHeartbeatIngressFull(dispatchErr) {
 		return
 	}
-	e.reportFailedDispatch(req.msg)
+	e.reportDispatchFailure(req)
 }
 
 func (e *Engine) recordDispatchFailure(msg *raftpb.Message, dispatchErr error) {
@@ -5462,16 +5924,13 @@ func (e *Engine) recordDispatchFailure(msg *raftpb.Message, dispatchErr error) {
 	}
 }
 
-func (e *Engine) reportSuccessfulDispatch(msg raftpb.Message) {
-	if msg.GetType() != raftpb.MsgSnap {
+func (e *Engine) reportSnapshotDispatchSuccess(req dispatchRequest) {
+	if req.msg.GetType() != raftpb.MsgSnap {
 		return
 	}
-	e.postReliableDispatchReport(dispatchReport{
-		to:             msg.GetTo(),
-		msgType:        msg.GetType(),
-		snapshotFinish: true,
-		snapshotTerm:   msg.GetTerm(),
-	})
+	report := snapshotOutcome(req.msg, req.snapshotAttempt)
+	report.snapshotFinish = true
+	e.postReliableDispatchReport(report)
 }
 
 func (e *Engine) stopDispatchWorkers() {
@@ -5571,6 +6030,10 @@ func (e *Engine) resolveConfigChange(index uint64, context []byte) {
 	if !ok {
 		return
 	}
+	// A caller may immediately use this index to promote the learner. Publish
+	// its configuration and peer progress together before waking the caller.
+	// Committed entries still in this Ready can resolve other requests.
+	e.publishStatus(e.observeNativeStatus())
 	req.done <- adminResult{
 		index: index,
 		peer:  peer,
@@ -5836,7 +6299,7 @@ func shouldLogDispatchEvent(count uint64) bool {
 	return count == 1 || count%128 == 0
 }
 
-func (e *Engine) recordDroppedDispatch(msg raftpb.Message, laneFull bool) {
+func (e *Engine) recordDroppedDispatch(msg raftpb.Message, attempt snapshotDispatchAttempt, laneFull bool) {
 	count := e.dispatchDropCount.Add(1)
 	if shouldLogDispatchEvent(count) {
 		if logger := slog.Default(); logger.Enabled(context.Background(), slog.LevelWarn) {
@@ -5853,13 +6316,13 @@ func (e *Engine) recordDroppedDispatch(msg raftpb.Message, laneFull bool) {
 	if laneFull && msg.GetType() == raftpb.MsgHeartbeat {
 		return
 	}
-	e.reportDroppedDispatch(msg)
+	e.reportDroppedDispatch(msg, attempt)
 }
 
-func (e *Engine) reportDroppedDispatch(msg raftpb.Message) {
+func (e *Engine) reportDroppedDispatch(msg raftpb.Message, attempt snapshotDispatchAttempt) {
 	report := e.failedDispatchReport(msg)
 	if msg.GetType() == raftpb.MsgSnap {
-		e.deferReadyDispatchReport(report)
+		e.deferReadyDispatchReport(snapshotOutcome(msg, attempt))
 		return
 	}
 	if e.dispatchReportCh == nil {
@@ -5869,9 +6332,14 @@ func (e *Engine) reportDroppedDispatch(msg raftpb.Message) {
 }
 
 func (e *Engine) reportFailedDispatch(msg raftpb.Message) {
-	report := e.failedDispatchReport(msg)
-	if msg.GetType() == raftpb.MsgSnap {
-		report.snapshotTerm = msg.GetTerm()
+	e.reportDispatchFailure(dispatchRequest{msg: msg})
+}
+
+func (e *Engine) reportDispatchFailure(req dispatchRequest) {
+	report := e.failedDispatchReport(req.msg)
+	if req.msg.GetType() == raftpb.MsgSnap {
+		report = snapshotOutcome(req.msg, req.snapshotAttempt)
+		report.snapshotTerm = req.msg.GetTerm()
 		report.snapshotRetry = true
 		e.postReliableDispatchReport(report)
 		return
@@ -5915,6 +6383,16 @@ func dispatchErrorCodeOf(err error) string {
 }
 
 func (e *Engine) dispatchTransport(ctx context.Context, req dispatchRequest) error {
+	if a := e.peerMVCCAuth; a != nil {
+		digest, err := e.mvccPeerSnapshotDigest(ctx, req.msg)
+		if err != nil {
+			return err
+		}
+		req.msg, err = a.sign(req.msg, req.participation, digest)
+		if err != nil {
+			return err
+		}
+	}
 	if e.dispatchFn != nil {
 		return e.dispatchFn(ctx, req)
 	}

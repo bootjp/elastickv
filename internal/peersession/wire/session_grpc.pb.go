@@ -19,8 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PeerSession_Begin_FullMethodName  = "/elastickv.peersession.v1.PeerSession/Begin"
-	PeerSession_Finish_FullMethodName = "/elastickv.peersession.v1.PeerSession/Finish"
+	PeerSession_Begin_FullMethodName                   = "/elastickv.peersession.v1.PeerSession/Begin"
+	PeerSession_Finish_FullMethodName                  = "/elastickv.peersession.v1.PeerSession/Finish"
+	PeerSession_AuthorizeLearnerCatchup_FullMethodName = "/elastickv.peersession.v1.PeerSession/AuthorizeLearnerCatchup"
 )
 
 // PeerSessionClient is the client API for PeerSession service.
@@ -29,6 +30,7 @@ const (
 type PeerSessionClient interface {
 	Begin(ctx context.Context, in *Frame, opts ...grpc.CallOption) (*Frame, error)
 	Finish(ctx context.Context, in *Frame, opts ...grpc.CallOption) (*Frame, error)
+	AuthorizeLearnerCatchup(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Frame, Frame], error)
 }
 
 type peerSessionClient struct {
@@ -59,12 +61,26 @@ func (c *peerSessionClient) Finish(ctx context.Context, in *Frame, opts ...grpc.
 	return out, nil
 }
 
+func (c *peerSessionClient) AuthorizeLearnerCatchup(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Frame, Frame], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &PeerSession_ServiceDesc.Streams[0], PeerSession_AuthorizeLearnerCatchup_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[Frame, Frame]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type PeerSession_AuthorizeLearnerCatchupClient = grpc.BidiStreamingClient[Frame, Frame]
+
 // PeerSessionServer is the server API for PeerSession service.
 // All implementations must embed UnimplementedPeerSessionServer
 // for forward compatibility.
 type PeerSessionServer interface {
 	Begin(context.Context, *Frame) (*Frame, error)
 	Finish(context.Context, *Frame) (*Frame, error)
+	AuthorizeLearnerCatchup(grpc.BidiStreamingServer[Frame, Frame]) error
 	mustEmbedUnimplementedPeerSessionServer()
 }
 
@@ -80,6 +96,9 @@ func (UnimplementedPeerSessionServer) Begin(context.Context, *Frame) (*Frame, er
 }
 func (UnimplementedPeerSessionServer) Finish(context.Context, *Frame) (*Frame, error) {
 	return nil, status.Error(codes.Unimplemented, "method Finish not implemented")
+}
+func (UnimplementedPeerSessionServer) AuthorizeLearnerCatchup(grpc.BidiStreamingServer[Frame, Frame]) error {
+	return status.Error(codes.Unimplemented, "method AuthorizeLearnerCatchup not implemented")
 }
 func (UnimplementedPeerSessionServer) mustEmbedUnimplementedPeerSessionServer() {}
 func (UnimplementedPeerSessionServer) testEmbeddedByValue()                     {}
@@ -138,6 +157,13 @@ func _PeerSession_Finish_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PeerSession_AuthorizeLearnerCatchup_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(PeerSessionServer).AuthorizeLearnerCatchup(&grpc.GenericServerStream[Frame, Frame]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type PeerSession_AuthorizeLearnerCatchupServer = grpc.BidiStreamingServer[Frame, Frame]
+
 // PeerSession_ServiceDesc is the grpc.ServiceDesc for PeerSession service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -154,6 +180,13 @@ var PeerSession_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _PeerSession_Finish_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "AuthorizeLearnerCatchup",
+			Handler:       _PeerSession_AuthorizeLearnerCatchup_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "session.proto",
 }

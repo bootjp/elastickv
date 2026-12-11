@@ -57,6 +57,16 @@
     (is (= :notleader (:error result)))
     (is (= (:value op) (:value result)))))
 
+(deftest top-level-read-fence-error-remains-indeterminate
+  (let [op {:type :invoke :f :txn :value [[:append 7 1] [:r 7 nil]]}
+        err (ex-info "ERR read fence unavailable" {:prefix :err})
+        result (#'workload/with-read-fence-outcome op #(throw err))]
+    (is (= (assoc op :type :info :error :read-fence-unavailable) result))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (#'workload/with-read-fence-outcome op #(throw (ex-info "ERR unrelated" {:prefix :err})))))
+    (let [partial (#'workload/complete-exec-results nil op [1 err])]
+      (is (= :unknown (:valid? (elle/check-exec-replies {:valid? true} [op partial])))))))
+
 (deftest exec-replies-preserve-every-requested-operation
   (let [op {:type :invoke :f :txn :value [[:r 0 nil] [:append 1 7]]}
         reply #(#'workload/complete-exec-results nil op %)]

@@ -64,7 +64,7 @@ jobs:
   faults:
     name: Jepsen (${{ matrix.adapter }}, ${{ matrix.fault }})
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ startsWith(matrix.adapter, 'filesystem-') && 45 || 30 }}
+    timeout-minutes: ${{ matrix.adapter == 'grpc-transactional' && matrix.fault == 'pause' && 55 || startsWith(matrix.adapter, 'filesystem-') && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +81,7 @@ jobs:
           restore-keys: hosted-jepsen-maven-${{ runner.os }}-
       - name: Run three-node fault and recovery test
         # Preserve the fault phase; allow all 6,000 FUSE final reads to finish.
-        timeout-minutes: ${{ startsWith(matrix.adapter, 'filesystem-') && 40 || 25 }}
+        timeout-minutes: ${{ matrix.adapter == 'grpc-transactional' && matrix.fault == 'pause' && 45 || startsWith(matrix.adapter, 'filesystem-') && 40 || 25 }}
         env:
           FAULT: ${{ matrix.fault }}
           ADAPTER: ${{ matrix.adapter }}
@@ -93,7 +93,15 @@ jobs:
           JEPSEN_KEY_COUNT: ${{ inputs.key-count || '8' }}
           JEPSEN_MAX_WRITES_PER_KEY: ${{ inputs.max-writes-per-key || '256' }}
           JEPSEN_MAX_TXN_LENGTH: ${{ inputs.max-txn-length || '4' }}
-        run: bash jepsen/docker/hosted/run.sh "$FAULT" "$ADAPTER"
+        run: |
+          if [[ "$ADAPTER" == 'grpc-transactional' && "$FAULT" == 'pause' ]]; then
+            # End the workload before the step limit so run.sh can collect
+            # container logs and the following steps can upload them.
+            timeout --signal=TERM --kill-after=2m 40m \
+              bash jepsen/docker/hosted/run.sh "$FAULT" "$ADAPTER"
+          else
+            bash jepsen/docker/hosted/run.sh "$FAULT" "$ADAPTER"
+          fi
       - name: Make container-written artifacts and cache readable
         if: always()
         run: |

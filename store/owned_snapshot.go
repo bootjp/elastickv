@@ -81,9 +81,10 @@ func (s *pebbleStore) captureOwnerSnapshot(index *uint64) (Snapshot, error) {
 		newWritable:        newTransientSnapshotWritable,
 		owner:              s,
 		pin:                pin,
+		keys:               s.keys,
 		format:             s.db.TableFormat(),
 		storeDir:           s.dir,
-		useSST:             s.sstIngestSnapshots,
+		useSST:             s.sstIngestSnapshots && s.keys == pebbleLegacyKeys,
 		targetFileBytes:    s.sstIngestTargetFileBytes,
 		disableCompression: s.cipher != nil,
 		log:                s.log,
@@ -96,6 +97,7 @@ type ownedPebbleSnapshot struct {
 	mu                 sync.Mutex // orders serialization and release of the pin
 	owner              *pebbleStore
 	pin                *pebble.Snapshot
+	keys               pebbleKeyFormat
 	format             sstable.TableFormat
 	storeDir           string
 	useSST             bool
@@ -129,13 +131,13 @@ func (s *ownedPebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 		if s.log != nil {
 			s.log.Warn("failed to build owned SST ingest snapshot; using legacy stream", "error", err)
 		}
-		return (&pebbleSnapshot{snapshot: s.pin, lastCommitTS: metadata.LastCommitTS}).WriteTo(w)
+		return s.keys.newSnapshot(s.pin, metadata.LastCommitTS).WriteTo(w)
 	}
-	lastCommitTS, err := readPebbleSnapshotLastCommitTS(s.pin)
+	lastCommitTS, err := readPebbleUint64(s.pin, s.keys.meta(metaLastCommitTSBytes))
 	if err != nil {
 		return 0, err
 	}
-	return (&pebbleSnapshot{snapshot: s.pin, lastCommitTS: lastCommitTS}).WriteTo(w)
+	return s.keys.newSnapshot(s.pin, lastCommitTS).WriteTo(w)
 }
 
 func (s *ownedPebbleSnapshot) Close() error {

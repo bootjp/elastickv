@@ -163,6 +163,7 @@ func (s *pebbleStore) stageVersionAdoptionEpochBatch(batch *pebble.Batch, epoch 
 	if err != nil {
 		return err
 	}
+	key = s.keys.meta(key)
 	body, state, err := s.encryptForKey(key, encodeVersionAdoptionEpoch(epoch), 0, false)
 	if err != nil {
 		return err

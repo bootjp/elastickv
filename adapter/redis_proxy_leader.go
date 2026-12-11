@@ -266,7 +266,7 @@ func handleProxyTxnError(conn redcon.Conn, err error) bool {
 	return false
 }
 
-// handleProxyTxnCommandError promotes transient leadership failures returned
+// handleProxyTxnCommandError promotes transaction-level failures returned
 // by the proxied EXEC target to a top-level EXEC error. go-redis can surface a
 // target's EXEC-level error on the queued command handles; writing those as
 // EXEC array elements makes clients treat leadership churn like command data.
@@ -295,9 +295,16 @@ func handleProxyTxnCommandError(conn redcon.Conn, cmds []*redis.Cmd) bool {
 func isTerminalProxyTxnError(err error) bool {
 	return isProxyTransactionOutcomeUnknown(err) ||
 		isRedisExecTerminalProxyError(err) ||
+		isRedisReadFenceUnavailable(err) ||
 		isTransientLeaderRedisError(err) ||
 		isRedisNotLeaderReply(err) ||
 		isIndeterminateMutationDispatchFailure(err)
+}
+
+func isRedisReadFenceUnavailable(err error) bool {
+	var reply redis.Error
+	return errors.Is(err, kv.ErrTSOCommitFloorUnavailable) ||
+		(errors.As(err, &reply) && reply.Error() == redisReadFenceUnavailableReply)
 }
 
 func isRedisExecTerminalProxyError(err error) bool {

@@ -2,6 +2,7 @@ package clusterbootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"slices"
 	"sync"
@@ -21,19 +22,27 @@ type bootstrapStartupFactory = func(raftengine.FactoryConfig, *etcd.GRPCTranspor
 
 // The parent supplies the exact public method list for this shared listener.
 func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent, st store.MVCCStore, publicMethods []string, domains ...*BootstrapDomain) bootstrapStartupFactory {
+	return newBootstrapStartupForGroupWithLearner(config, files, intent, st, publicMethods, nil, domains...)
+}
+
+func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent, st store.MVCCStore, publicMethods []string, learner *etcd.WALIdentity, domains ...*BootstrapDomain) bootstrapStartupFactory {
 	publicMethods = slices.Clone(publicMethods)
 	return func(cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport) (*etcd.BootstrapStartup, error) {
-		identity, err := bootstrapRuntimeIdentity(config, files, intent, st, cfg, transport)
+		identity, err := bootstrapRuntimeIdentity(config, files, intent, st, cfg, transport, learner)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
 		if len(domains) != 1 || domains[0] == nil {
 			return nil, errors.New("protected startup requires the process-wide admission arbiter")
 		}
-		bindCheckpointPreparation(cfg.StateMachine, identity.PreparationDigest, cfg.DataDir)
 		domain := domains[0]
+		spec := &GroupBootstrapSpec{Config: config, Files: files, Intent: intent, Dir: cfg.DataDir, Domain: domain, LearnerRecovery: learner}
+		grants := newMVCCLearnerGrantOwner(domain, cfg, config, identity)
+		if err := spec.bindCheckpoint(cfg.StateMachine, identity, grants); err != nil {
+			return nil, err
+		}
 		admission := domain.Admission
-		owner, err := peersession.NewOwner(peersession.Config{
+		sessionConfig := peersession.Config{
 			Local: config.Local, Provisioned: config.Provisions, Versions: intent.Minimum,
 			PublicMethods: publicMethods,
 			MethodFactory: func(owner *peersession.Owner) ([]peersession.Method, error) {
@@ -41,27 +50,21 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 				methods = append(methods, TTLInlinePeerMethod(cfg.GroupID), slotPeerMethod(cfg.GroupID))
 				return append(methods, TimestampAdmissionPeerMethods(cfg.GroupID)...), nil
 			},
-		})
+		}
+		if grants != nil {
+			sessionConfig.Grants = &snapshotGrantOwner{mvccLearnerGrantOwner: grants, dir: cfg.DataDir}
+		}
+		owner, err := peersession.NewOwner(sessionConfig)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		options, err := owner.ServerOptions(config.ServerTLS)
+		options, nodes, err := attachBootstrapSessionOwner(owner, grants, config, domain, transport, cfg.GroupID)
 		if err != nil {
-			owner.Close()
-			return nil, errors.WithStack(err)
-		}
-		nodes := bootstrapSessionNodes(config, cfg.GroupID)
-		if err := transport.ConfigurePeerSessions(owner, cfg.GroupID, config.ClientTLS, nodes); err != nil {
-			owner.Close()
-			return nil, errors.WithStack(err)
-		}
-		if err := domain.register(cfg.GroupID, owner); err != nil {
 			owner.Close()
 			return nil, err
 		}
 		domain.registerActivation(cfg.GroupID, config.Activation)
 		var mu sync.Mutex
-		spec := &GroupBootstrapSpec{Config: config, Files: files, Intent: intent, Dir: cfg.DataDir, Domain: domain}
 		validate := func(state etcd.RecoveredState) error {
 			return validateBootstrapRecovery(spec, st, cfg.StateMachine, identity, state)
 		}
@@ -75,6 +78,12 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 			ValidateRecovered: validate,
 			NativeAdmission:   admission,
 			NativeIdentity:    &identity, ServerOptions: options, Register: func(reg grpc.ServiceRegistrar) { owner.Register(reg); registerSlotService(reg, domain, cfg.GroupID) }, Close: owner.Close,
+			EngineOpened: func(engine *etcd.Engine) {
+				if grants != nil {
+					grants.engine.Store(engine)
+				}
+			},
+			ProtectedLearnerCandidate: protectedLearnerCandidate(config, nodes),
 			PublicReady: func() bool {
 				return bootstrapPublicReady(admission, owner, cfg.GroupID)
 			},
@@ -83,25 +92,69 @@ func newBootstrapStartupForGroup(config *BootstrapPeerConfig, files *raftbootstr
 				defer mu.Unlock()
 				owner.SuspendGroup(cfg.GroupID)
 			},
-			RecoveredAdmission: func(state etcd.RecoveredState) error {
-				mu.Lock()
-				defer mu.Unlock()
-				// Any failed re-publication permanently closes this owner rather than
-				// retaining an earlier projection's authority.
-				if err := installTTLInlineRecoveryProof(context.Background(), cfg.StateMachine, spec, state); err != nil {
-					admission.LatchFatal(err)
-					owner.Close()
-					return err
-				}
-				if err := publishBootstrapAdmissionRecovery(admission, owner, spec, st, identity, state, domain.encryptionRequest.Configured); err != nil {
-					admission.LatchFatal(err)
-					owner.Close()
-					return err
-				}
-				return domain.Refresh()
-			},
+			RecoveredAdmission: recoveredBootstrapRuntime(&mu, cfg, domain, owner, grants, spec, st, identity),
 		}, nil
 	}
+}
+
+func recoveredBootstrapRuntime(mu *sync.Mutex, cfg raftengine.FactoryConfig, domain *BootstrapDomain,
+	owner *peersession.Owner, grants *mvccLearnerGrantOwner, spec *GroupBootstrapSpec, st store.MVCCStore,
+	identity etcd.WALIdentity,
+) func(etcd.RecoveredState) error {
+	return func(state etcd.RecoveredState) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if grants != nil {
+			if request := state.MVCCLearnerEnrollment(); request.Peer != 0 {
+				grants.enrollment.Store(&request)
+			} else {
+				grants.enrollment.Store(nil)
+			}
+		}
+		if _, _, waiting := state.WaitingMVCCLearner(); waiting {
+			err := publishMVCCWaitingLearner(domain.Admission, owner, spec.Files, spec.Intent, spec.Config.Local, identity, state)
+			if err != nil {
+				domain.Admission.LatchFatal(err)
+				owner.Close()
+			}
+			return err
+		}
+		if err := reconcileBootstrapRuntime(cfg, domain, owner, spec, st, identity, state); err != nil {
+			domain.Admission.LatchFatal(err)
+			owner.Close()
+			return err
+		}
+		return domain.Refresh()
+	}
+}
+
+func attachBootstrapSessionOwner(owner *peersession.Owner, grants *mvccLearnerGrantOwner, config *BootstrapPeerConfig,
+	domain *BootstrapDomain, transport *etcd.GRPCTransport, group uint64,
+) ([]grpc.ServerOption, map[uint64]peersession.Node, error) {
+	options, err := owner.ServerOptions(config.ServerTLS)
+	if err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	nodes := bootstrapSessionNodes(config, group)
+	if err := transport.ConfigurePeerSessions(owner, group, config.ClientTLS, nodes); err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	if grants != nil {
+		if err := grants.configurePeerTransport(owner, transport); err != nil {
+			return nil, nil, err
+		}
+	}
+	return options, nodes, domain.register(group, owner)
+}
+
+func reconcileBootstrapRuntime(cfg raftengine.FactoryConfig, domain *BootstrapDomain, owner *peersession.Owner,
+	spec *GroupBootstrapSpec, st store.MVCCStore, identity etcd.WALIdentity, state etcd.RecoveredState,
+) error {
+	if err := installTTLInlineRecoveryProof(context.Background(), cfg.StateMachine, spec, state); err != nil {
+		return err
+	}
+	return publishBootstrapAdmissionRecovery(domain.Admission, owner, spec, st, identity, state,
+		domain.encryptionRequest.Configured)
 }
 
 func bootstrapPublicReady(admission *raftadmission.Arbiter, owner *peersession.Owner, id uint64) bool {
@@ -194,14 +247,24 @@ func validateRecoveredPreparation(spec *GroupBootstrapSpec, st store.MVCCStore, 
 
 func (spec *GroupBootstrapSpec) validatePreparationSource(metadata kv.BootstrapMetadataReader, expected etcd.WALIdentity, state etcd.RecoveredState, prepared kv.PreparedBootstrapActivation, policy raftbootstrap.PolicyRecord, published raftbootstrap.ActivationCommand) error {
 	if published.Proof != nil {
-		if err := validatePreparedManifest(prepared, expected, published.Manifest); err != nil {
+		if err := validateImageSourceManifest(prepared, expected, published.Manifest); err != nil {
 			return err
 		}
 	}
-	if published.Proof == nil || len(spec.Config.Activation) != 0 {
+	if published.Proof == nil {
 		if err := spec.validateLocalPreparation(metadata, prepared, expected); err != nil {
 			return err
 		}
+	} else if err := validateBootstrapActivationRequest(spec.Config.Activation, expected); err != nil {
+		return err
+	}
+	if expected.Identity.Group != 0 && !bootstrapBaselineHasMember(prepared.Probe.Configuration, expected.NodeID) {
+		if policy.Reservation != nil || published.Proof == nil {
+			return errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		request := state.MVCCLearnerEnrollment()
+		cut := etcd.SnapshotCut{Index: state.AppliedIndex(), Term: state.HardState().GetTerm()}
+		return spec.validateLearnerGrantPolicy(metadata, prepared, policy, cut, &request)
 	}
 	return spec.validateActivationPolicyGeneration(metadata, prepared, policy, state.AppliedIndex())
 }
@@ -377,10 +440,83 @@ func validateBootstrapPeerAddresses(configuration raftbootstrap.Configuration, p
 	return nil
 }
 
-func bindCheckpointPreparation(sm raftengine.StateMachine, pin raftbootstrap.Digest, dir string) {
-	if gate, ok := sm.(interface {
-		BindPreparation(raftbootstrap.Digest, string)
-	}); ok {
-		gate.BindPreparation(pin, dir)
+type checkpointValidator = func(kv.BootstrapMetadataReader, kv.PreparedBootstrapActivation, raftbootstrap.PolicyRecord, uint64) error
+
+type checkpointOwner interface {
+	BindPreparation(raftbootstrap.Digest, string)
+	BindCheckpointPolicyValidator(checkpointValidator)
+}
+
+func (spec *GroupBootstrapSpec) bindCheckpoint(sm raftengine.StateMachine, id etcd.WALIdentity, grants *mvccLearnerGrantOwner) error {
+	owner, ok := sm.(checkpointOwner)
+	if !ok {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "missing protected checkpoint owner")
 	}
+	owner.BindPreparation(id.PreparationDigest, spec.Dir)
+	owner.BindCheckpointPolicyValidator(func(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, policy raftbootstrap.PolicyRecord, index uint64) error {
+		ctx := context.Background()
+		cmd, err := kv.ReadSlotPublication(ctx, rows, id.Identity)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if err := validateImageSourceManifest(prepared, id, cmd.Manifest); err != nil {
+			return err
+		}
+		if policy.Identity != id.Identity || policy.BaselineDigest != id.BaselineDigest {
+			return errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		if !bootstrapBaselineHasMember(prepared.Probe.Configuration, id.NodeID) {
+			if grants == nil {
+				return errors.WithStack(raftbootstrap.ErrInconsistent)
+			}
+			enrollment := grants.enrollment.Load()
+			if enrollment == nil {
+				return errors.Wrap(raftengine.ErrSnapshotDeferred, "waiting for native learner enrollment")
+			}
+			if err := spec.validateLearnerGrantPolicy(rows, prepared, policy, etcd.SnapshotCut{Index: index}, enrollment); err != nil {
+				return err
+			}
+		} else if err := spec.validateActivationPolicyGeneration(rows, prepared, policy, index); err != nil {
+			return err
+		}
+		if policy.Generation == 1 {
+			return nil
+		}
+		return validateCurrentCheckpointParticipation(ctx, sm, rows, policy)
+	})
+	return nil
+}
+
+func validateCurrentCheckpointParticipation(ctx context.Context, sm raftengine.StateMachine, rows kv.BootstrapMetadataReader, policy raftbootstrap.PolicyRecord) error {
+	source, ok := sm.(interface {
+		MVCCPeerParticipations(context.Context) ([]raftengine.LearnerSnapshotRequest, error)
+	})
+	if !ok {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	raw, err := readLearnerAddRow(rows, policy.Identity, policy.LastConfigurationIndex)
+	if err != nil {
+		return err
+	}
+	var add raftengine.ProtectedLearnerAdd
+	if err := json.Unmarshal(raw, &add); err != nil {
+		return errors.WithStack(err)
+	}
+	requests, err := source.MVCCPeerParticipations(ctx)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	found := false
+	for _, request := range requests {
+		if request.Peer == add.Request.Peer {
+			if found || request != add.Request {
+				return errors.WithStack(raftbootstrap.ErrInconsistent)
+			}
+			found = true
+		}
+	}
+	if !found {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "missing current learner participation")
+	}
+	return nil
 }

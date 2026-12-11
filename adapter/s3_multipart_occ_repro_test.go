@@ -774,6 +774,10 @@ func (h *s3OCCReproHarness) checkSamePartUploadsInWindow(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	vB, ok := h.part1Descriptor(u)
 	require.True(t, ok)
+	// B can return while its deletion of v0 is in flight. Finish that write
+	// before A takes its commit snapshot so the test isolates the replacement
+	// of B's part and can check exactly which blobs A cleans.
+	h.waitCleanups()
 
 	park.releaseNow()
 	recA := h.waitDone(doneA)

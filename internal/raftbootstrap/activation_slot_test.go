@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftentry"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,7 +20,7 @@ func TestSlotProofJointQuorum(t *testing.T) {
 	require.NoError(t, err)
 	digest, err := PolicyDigest(p)
 	require.NoError(t, err)
-	r := ActivationReceipt{Entry: EntryIdentity{Cluster: m.Identity.Cluster, Group: m.Identity.Group, Index: index, Term: term, Digest: raftengine.NewAppliedEntryIdentity(index, term, 0, raw).Digest}, Witness: cmd.Witness, ManifestDigest: cert.ManifestDigest, OperationID: m.OperationID, PolicyDigest: digest, Verdict: ActivationReceiptApplied}
+	r := ActivationReceipt{Entry: EntryIdentity{Cluster: m.Identity.Cluster, Group: m.Identity.Group, Index: index, Term: term, Digest: raftentry.Digest(0, raw)}, Witness: cmd.Witness, ManifestDigest: cert.ManifestDigest, OperationID: m.OperationID, PolicyDigest: digest, Verdict: ActivationReceiptApplied}
 	var votes []SlotVote
 	for i, key := range keys {
 		v, err := SignSlotVote(r, uint64(i+1), key)

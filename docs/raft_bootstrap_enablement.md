@@ -118,6 +118,13 @@ proposals from all members; retain the agreed proposal as `/ops/expected.json`.
 Any different cut, role, data digest or watermark requires investigation before
 migration. Do not edit evidence or normalize a differing cut.
 
+Redis key index candidates are rebuilt from local data and can differ between
+members at the same applied cut. The probe validates their format and
+authenticates encrypted rows, then excludes these candidates from the agreed
+data digest and MVCC version count. All retained authoritative MVCC rows and
+raw metadata still participate. Preparation and resume still compare physical
+rows against each member's original image, including its candidates.
+
 Collect the public signed probes and assemble one manifest:
 
 ```sh
@@ -173,6 +180,14 @@ manifest and separately verify this receiver's own version-2 WAL identity and
 preparation digest. A snapshot never establishes local preparation by itself.
 
 ## Start And Verify
+
+For protected MVCC learner additions, configure `learner_controller_token_file`
+on every replica eligible to lead the group if additions should remain available
+after failover. Apply the same setting to the protected groups sharing a listener.
+Issue the credential to membership operators separately from startup, Admin,
+migration, and S3 peer credentials. Send `RaftAdmin.AddLearner` to the current
+group leader over mTLS with the `x-elastickv-learner-controller-token` gRPC metadata.
+With no configured controller token, protected additions return `PermissionDenied`.
 
 Start all members with their original identities and the protected per-group
 configuration directory, using `--raftBootstrapPeerConfigDir=/ops/protected`.

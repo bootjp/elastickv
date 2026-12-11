@@ -40,6 +40,12 @@ func queueCertificate(t *testing.T, serial int64) (tls.Certificate, *x509.Certif
 
 func protectedQueueFixture(t *testing.T) (*Engine, *peersession.Owner, pb.EtcdRaftClient) {
 	t.Helper()
+	e, owner, client, _ := openProtectedQueueFixture(t, false)
+	return e, owner, client
+}
+
+func openProtectedQueueFixture(t *testing.T, waiting bool) (*Engine, *peersession.Owner, pb.EtcdRaftClient, func() error) {
+	t.Helper()
 	serverCert, serverLeaf := queueCertificate(t, 1)
 	clientCert, clientLeaf := queueCertificate(t, 2)
 	roots := x509.NewCertPool()
@@ -50,16 +56,31 @@ func protectedQueueFixture(t *testing.T) (*Engine, *peersession.Owner, pb.EtcdRa
 	versions := raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1}
 	provisions := []peersession.Provision{{Node: local, Groups: []uint64{1}}, {Node: remote, Groups: []uint64{1}}}
 	makeOwner := func(node peersession.Node) *peersession.Owner {
-		o, err := peersession.NewOwner(peersession.Config{Local: node, Versions: versions, Provisioned: provisions,
+		var grants peersession.GrantAuthorizer
+		if waiting {
+			grants = queueLearnerGrant{}
+		}
+		o, err := peersession.NewOwner(peersession.Config{Local: node, Versions: versions, Provisioned: provisions, Grants: grants,
 			MethodFactory: func(o *peersession.Owner) ([]peersession.Method, error) { return PeerSessionMethodsForOwner(1, o), nil }})
 		require.NoError(t, err)
 		t.Cleanup(o.Close)
-		require.NoError(t, o.UpdateGroup(peersession.Group{ID: 1, Generation: 1, Minimum: versions,
+		projection := peersession.Group{ID: 1, Generation: 1, Minimum: versions,
 			Stage: peersession.IdentityReady, State: peersession.Intact, Pending: peersession.PendingClear, MarkerReady: true,
 			Floor: raftbootstrap.Floor{ActivationIndex: 1, Generation: 1},
 			Configuration: raftbootstrap.Configuration{Index: 1, State: raftbootstrap.ConfState{Voters: []uint64{1, 2}}, Members: []raftbootstrap.Member{
 				{ID: 1, Address: local.Address, PublicKeyDigest: local.Key}, {ID: 2, Address: remote.Address, PublicKeyDigest: remote.Key},
-			}}}))
+			}}}
+		if waiting {
+			projection.Configuration.State = raftbootstrap.ConfState{Voters: []uint64{2}}
+			projection.Policy = raftbootstrap.Digest{1}
+			if node == local {
+				projection.State = peersession.Prejoin
+				projection.Configuration.Members = projection.Configuration.Members[1:]
+			} else {
+				projection.Configuration.State.Learners = []uint64{1}
+			}
+		}
+		require.NoError(t, o.UpdateGroup(projection))
 		return o
 	}
 	owner, clientOwner := makeOwner(local), makeOwner(remote)
@@ -93,7 +114,9 @@ func protectedQueueFixture(t *testing.T) (*Engine, *peersession.Owner, pb.EtcdRa
 	defer cancel()
 	h, err := clientOwner.Handshake(ctx, cc, 1, local)
 	require.NoError(t, err)
-	return e, owner, pb.NewEtcdRaftClient(&sessionClientConn{conn: cc, handle: h})
+	client := pb.NewEtcdRaftClient(&sessionClientConn{conn: cc, handle: h})
+	authorize := func() error { return h.AuthorizeLearnerCatchup(t.Context(), cc, remote) }
+	return e, owner, client, authorize
 }
 
 func TestProtectedQueueRevocation(t *testing.T) {

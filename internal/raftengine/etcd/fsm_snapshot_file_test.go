@@ -185,6 +185,7 @@ func TestOpenAndRestoreFSMSnapshotBadFooter(t *testing.T) {
 	// The computed CRC won't match the footer bytes because the footer itself
 	// was corrupted — ErrFSMSnapshotFileCRC expected.
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
+	require.Nil(t, fsm.restored)
 }
 
 func TestOpenAndRestoreFSMSnapshotTokenMismatch(t *testing.T) {

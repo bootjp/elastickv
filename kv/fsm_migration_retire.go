@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
@@ -34,6 +35,12 @@ func (f *kvFSM) applyMigrationRetire(ctx context.Context, data []byte) any {
 	jobID := binary.BigEndian.Uint64(data)
 	if jobID == 0 {
 		return errors.Wrap(ErrInvalidRequest, "kv/fsm: apply migration retire")
+	}
+	if err := f.checkMigrationHistoryBeforeRetirement(ctx, jobID); err != nil {
+		if errors.Is(err, store.ErrMVCCHistoryHeld) {
+			return err
+		}
+		return haltErr(errors.Mark(err, ErrMigrationRetireApply))
 	}
 	if err := f.store.RetireMigrationRaft(ctx, jobID, f.pendingApplyIdx); err != nil {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationRetireApply), "kv/fsm: apply migration retire"))

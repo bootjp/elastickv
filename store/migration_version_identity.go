@@ -2,7 +2,6 @@ package store
 
 import (
 	"bytes"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -97,32 +96,11 @@ func (s *mvccStore) lookupMigrationHead(key []byte, ts uint64) (VersionedValue, 
 }
 
 func (s *pebbleStore) lookupMigrationHead(key []byte, ts uint64) (VersionedValue, bool, error) {
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(key, math.MaxUint64),
-		UpperBound: keyUpperBound(key),
-	})
-	if err != nil {
-		return VersionedValue{}, false, errors.WithStack(err)
-	}
-	defer iter.Close()
-	if !iter.First() || !skipPebbleMetadataForward(iter) {
-		return VersionedValue{}, false, errors.WithStack(iter.Error())
-	}
-	physical := iter.Key()
-	userKey, latest := decodeKeyView(physical)
-	if latest != ts || !bytes.Equal(userKey, key) {
-		return VersionedValue{}, false, nil
-	}
-	data, err := iter.ValueAndErr()
-	if err != nil {
-		return VersionedValue{}, false, errors.WithStack(err)
-	}
-	record, err := s.decodeMigrationVersion(physical, ts, data)
-	return record, err == nil, err
+	return s.lookupLogicalMigrationHead(key, ts)
 }
 
 func (s *pebbleStore) lookupMigrationVersion(key []byte, ts uint64) (VersionedValue, bool, error) {
-	physical, err := encodePebbleUserVersionKey(key, ts)
+	physical, err := s.keys.encodeVersion(key, ts)
 	if err != nil {
 		return VersionedValue{}, false, err
 	}

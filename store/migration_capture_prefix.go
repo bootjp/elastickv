@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"math"
 
 	"github.com/cockroachdb/errors"
@@ -26,6 +27,14 @@ func (s *pebbleStore) verifyUncapturedPrefixDeletes(scope *raftEntryScope, iter 
 }
 
 func (s *pebbleStore) verifyUncapturedPrefix(scope *raftEntryScope, iter *pebble.Iterator, del PrefixDelete) error {
+	if s.keys == pebbleMemComparableKeys {
+		return s.walkLogicalPrefix(iter, del, func(key []byte) error {
+			if scope.capture.accept(key) {
+				return errors.WithStack(ErrNotSupported)
+			}
+			return nil
+		})
+	}
 	for iter.SeekGE(encodeKey(del.Prefix, math.MaxUint64)); iter.Valid(); {
 		key, _, ok := nextScannableUserKey(iter)
 		if !ok {
@@ -45,15 +54,15 @@ func (s *pebbleStore) verifyUncapturedPrefix(scope *raftEntryScope, iter *pebble
 	return errors.WithStack(iter.Error())
 }
 
-func (s *pebbleStore) stageCaptureSafePrefixDeletes(scope *raftEntryScope, iter *pebble.Iterator, deletes []PrefixDelete, commitTS uint64) error {
+func (s *pebbleStore) stageCaptureSafePrefixDeletes(ctx context.Context, scope *raftEntryScope, iter *pebble.Iterator, deletes []PrefixDelete, commitTS uint64) error {
 	if scope.capture == nil {
-		return s.stageDeletePrefixes(iter, scope.batch, deletes, commitTS)
+		return s.stageDeletePrefixes(ctx, iter, scope.batch, deletes, commitTS)
 	}
 	if err := s.verifyUncapturedPrefixDeletes(scope, iter, deletes); err != nil {
 		return err
 	}
 	before := scope.batch.Count()
-	if err := s.stageDeletePrefixes(iter, scope.batch, deletes, commitTS); err != nil {
+	if err := s.stageDeletePrefixes(ctx, iter, scope.batch, deletes, commitTS); err != nil {
 		return err
 	}
 	if scope.batch.Count() != before {

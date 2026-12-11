@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"crypto/sha256"
 	"io"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	etcdsnap "go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
@@ -27,6 +30,7 @@ type ReceivedSnapshotOpen struct {
 	descriptorDir, payloadDir os.FileInfo
 	walSet                    namespaceWALInventory
 	selected                  *walRestoreState
+	walMetadata               []byte
 	record                    *receivedRecord
 	payload                   *receivedPayload
 	restoredFSM               StateMachine
@@ -34,6 +38,128 @@ type ReceivedSnapshotOpen struct {
 	claimed                   bool
 	preservedQuarantine       bool
 	predecessorReplay         *pendingPredecessorReplay
+}
+
+// RetainDirectoryOwnership gives the FSM startup owner an independently
+// closeable reference to the same flock held by the selection.
+func (p *ReceivedSnapshotOpen) RetainDirectoryOwnership() (*RaftDirectoryOwnership, error) {
+	if p == nil || p.claimed {
+		return nil, errors.New("received startup ownership unavailable")
+	}
+	root, ok := p.root.(*os.File)
+	if !ok || root == nil {
+		return nil, errors.New("received startup root lock unavailable")
+	}
+	if err := p.verifyPaths(); err != nil {
+		return nil, err
+	}
+	file, err := retainReceivedDirectory(root)
+	if err != nil {
+		return nil, err
+	}
+	return &RaftDirectoryOwnership{root: file}, nil
+}
+
+// RecoverSelectedSnapshotEncryption publishes the authenticated sidecar for
+// this selection before write wiring loads keys or advances nonce epochs.
+func (p *ReceivedSnapshotOpen) RecoverSelectedSnapshotEncryption(ctx context.Context, provisionDir, sidecarPath string, kek encryption.KEKUnwrapper) (err error) {
+	owner, err := p.RetainDirectoryOwnership()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, owner.Close()) }()
+	var g mvccSnapshotGeneration
+	dir := p.cfg.DataDir
+	err = readMVCCWALJournalRecord(filepath.Join(dir, "fsm.db"), atomicdir.SnapshotGenerationFile, &g)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	recovery, err := OpenMVCCRecovery(dir, provisionDir, p.cfg.GroupID, p.cfg.NodeID, owner)
+	if err != nil {
+		return err
+	}
+	if recovery == nil {
+		return errors.New("selected snapshot generation requires MVCC recovery provisioning")
+	}
+	j := recovery.journal
+	if err := g.authenticate(j.certificate); err != nil || g.Encryption == nil {
+		return err
+	}
+	b := g.Next.Boundary
+	return errors.WithStack(g.Encryption.Recover(sidecarPath, kek, b.SnapshotIndex, b.Commit, func() error {
+		return p.confirmSnapshotEncryptionWAL(ctx, &g)
+	}))
+}
+
+// Startup has already exposed this selection to pre-nonce checks. A staged
+// WAL cannot replace its writer or authorize publication of different keys.
+func (p *ReceivedSnapshotOpen) confirmSnapshotEncryptionWAL(ctx context.Context, g *mvccSnapshotGeneration) error {
+	b := g.Next.Boundary
+	if p.selected == nil || p.SnapshotCut() != (SnapshotCut{Index: b.SnapshotIndex, Term: b.SnapshotTerm}) || p.CommitIndex() != b.Commit {
+		return errors.New("snapshot encryption generation differs from pinned Raft selection")
+	}
+	dir := p.cfg.DataDir
+	var receipt mvccWALRecoveryReceipt
+	if err := readMVCCWALJournalRecord(dir, mvccWALCommitFile, &receipt); err != nil {
+		return err
+	}
+	if receipt != g.Previous && receipt != g.Next {
+		return errors.New("unpublished snapshot sidecar does not match the current WAL receipt")
+	}
+	if _, err := atomicdir.Lstat(filepath.Join(dir, mvccWALPrepareFile)); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(errors.New("unpublished snapshot sidecar has an unresolved WAL preparation"), err)
+	}
+	if err := p.verifyPaths(); err != nil {
+		return err
+	}
+	image, err := readActiveMVCCWAL(filepath.Join(dir, walDirName), "")
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(image.metadata, p.walMetadata) {
+		return errors.New("snapshot encryption WAL metadata differs from pinned selection")
+	}
+	base, err := p.digestPinnedWALBase(ctx)
+	if err != nil {
+		return err
+	}
+	active, _, err := boundaryFromWALImage(ctx, image, b.SnapshotIndex, b.SnapshotTerm, base, mvccWALCommittedHash{})
+	if err != nil || active.boundary != b {
+		return errors.Join(errors.New("snapshot encryption generation differs from pinned WAL"), err)
+	}
+	if err := p.verifyPaths(); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	return writeMVCCWALJournalRecord(dir, mvccWALCommitFile, g.Next)
+}
+
+// Use the receipt's WAL-base encoding, reading only the selected payload.
+func (p *ReceivedSnapshotOpen) digestPinnedWALBase(ctx context.Context) ([sha256.Size]byte, error) {
+	return digestPinnedMVCCWALBase(ctx, p.walMetadata, &p.selected.snapshot, p.payload)
+}
+
+func digestPinnedMVCCWALBase(ctx context.Context, walMetadata []byte, snapshot *raftpb.Snapshot, payload *receivedPayload) ([sha256.Size]byte, error) {
+	if payload == nil {
+		return [sha256.Size]byte{}, errors.New("selected WAL base has no pinned payload")
+	}
+	metadata, err := proto.MarshalOptions{Deterministic: true}.Marshal(snapshot.GetMetadata())
+	if err != nil {
+		return [sha256.Size]byte{}, errors.WithStack(err)
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("elastickv/mvcc/wal-base/v1\x00"))
+	hashMVCCWALField(h, walMetadata)
+	hashMVCCWALField(h, metadata)
+	if _, err := io.Copy(h, migrationContextReader{ctx, payload.reader()}); err != nil {
+		return [sha256.Size]byte{}, errors.WithStack(err)
+	}
+	return [sha256.Size]byte(h.Sum(nil)), nil
 }
 
 func PrepareReceivedSnapshotOpen(cfg OpenConfig) (*ReceivedSnapshotOpen, error) {
@@ -147,6 +273,7 @@ func (p *ReceivedSnapshotOpen) openPinnedOrdinaryWAL(walDir, snapDir string) err
 		return err
 	}
 	p.selected = selected
+	p.walMetadata = selected.replay.metadata
 	if err := p.pinSelectedSnapshot(); err != nil {
 		return err
 	}
@@ -518,6 +645,7 @@ func (p *ReceivedSnapshotOpen) openPredecessorWriter(walDir string, r *receivedR
 		return err
 	}
 	p.selected.replay, p.selected.tornTail = replay, torn
+	p.walMetadata = replay.metadata
 	return p.selected.openWriter(zap.NewNop(), walDir)
 }
 
@@ -661,6 +789,7 @@ func (p *ReceivedSnapshotOpen) selectCandidate(walDir string, r *receivedRecord,
 		return err
 	}
 	p.selected = &walRestoreState{snapshot: *s, hardState: *image.hardState, verifiedIdentity: p.cfg.NativeIdentity}
+	p.walMetadata = image.metadata
 	if err := p.pinSelectedSnapshot(); err != nil {
 		return err
 	}

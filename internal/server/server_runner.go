@@ -418,6 +418,10 @@ func (r *runtimeServerRunner) startRaftTransport() error {
 	); err != nil {
 		return r.startupFailure(err)
 	}
+	if err := startMVCCLearnerCompletionWatchers(r.ctx, r.eg, r.runtimes, r.shardGroups,
+		etcdraftengine.DeriveNodeID(r.raftID), adminGRPCOpts.Token); err != nil {
+		return r.startupFailure(err)
+	}
 	return nil
 }
 

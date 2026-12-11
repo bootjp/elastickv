@@ -149,10 +149,13 @@ func retireBootstrapMigrationFence(t *testing.T, nodes []*bootstrapE2ENode, grou
 		require.True(t, ok)
 		retention.SetMinRetainedTS(fenceTS)
 	}
+	// The GC worker scans every two seconds and can need additional Raft
+	// capability checks under the race detector. Keep the physical removal
+	// assertion, but allow bounded convergence after raising retention.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		progress, err := reader.RedisFenceGCProgress(ctx)
 		require.NoError(c, err)
-		require.Equal(c, fenceTS, progress.ReadFloor)
+		require.Equal(c, fenceTS, progress.ReadFloor, "fence GC progress=%+v", progress)
 		for _, node := range nodes {
 			local := node.runtimes[groupID-1].Store
 			require.GreaterOrEqual(c, local.LastCommitTS(), fenceTS)
@@ -160,7 +163,7 @@ func retireBootstrapMigrationFence(t *testing.T, nodes []*bootstrapE2ENode, grou
 			require.NoError(c, err)
 			require.False(c, found, "every replica must physically remove the fence")
 		}
-	}, 15*time.Second, 50*time.Millisecond)
+	}, 60*time.Second, 100*time.Millisecond)
 	return fenceTS
 }
 

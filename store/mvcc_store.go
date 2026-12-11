@@ -608,8 +608,16 @@ func seekForwardIteratorStart(it *treemap.Iterator, start []byte) bool {
 }
 
 func (s *mvccStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
+	return s.reverseScanAt(ctx, start, end, limit, ts, false)
+}
+
+func (s *mvccStore) ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error) {
+	return s.reverseScanAt(ctx, start, end, limit, ts, true)
+}
+
+func (s *mvccStore) reverseScanAt(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*KVPair, error) {
 	if staged := s.memoryEntryStore(ctx); staged != nil {
-		return staged.ReverseScanAt(ctx, start, end, limit, ts)
+		return staged.reverseScanAt(ctx, start, end, limit, ts, keysOnly)
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
@@ -621,21 +629,16 @@ func (s *mvccStore) ReverseScanAt(ctx context.Context, start []byte, end []byte,
 		return []*KVPair{}, nil
 	}
 
-	capHint := boundedScanResultCapacity(limit)
-	if size := s.tree.Size(); size < capHint {
-		capHint = size
-	}
-	if capHint < 0 {
-		capHint = 0
-	}
-
+	capHint := computeScanCapHint(s.tree.Size(), limit)
 	result := make([]*KVPair, 0, capHint)
 	it := s.entryTreeIterator()
 	if !seekReverseIteratorStart(&it, end) {
 		return result, nil
 	}
-	_, err := s.collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, limit, 0, ts, &result)
-	return result, err
+	if _, err := s.collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, limit, 0, ts, &result, keysOnly); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *mvccStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
@@ -669,7 +672,7 @@ func (s *mvccStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte
 	if !seekReverseIteratorStart(&it, end) {
 		return result, false, nil
 	}
-	limitReached, err := s.collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, visibleLimit, physicalLimit, ts, &result)
+	limitReached, err := s.collectReverseVisibleKVsWithPhysicalLimit(ctx, &it, start, visibleLimit, physicalLimit, ts, &result, false)
 	return result, limitReached, err
 }
 
@@ -692,6 +695,7 @@ func (s *mvccStore) collectReverseVisibleKVsWithPhysicalLimit(
 	physicalLimit int,
 	ts uint64,
 	result *[]*KVPair,
+	keysOnly bool,
 ) (bool, error) {
 	visited := 0
 	for ok := true; ok && len(*result) < limit; ok = it.Prev() {
@@ -709,14 +713,14 @@ func (s *mvccStore) collectReverseVisibleKVsWithPhysicalLimit(
 			return true, nil
 		}
 		visited++
-		if err := s.appendVisibleReverseKV(it, k, ts, result); err != nil {
+		if err := s.appendVisibleReverseKV(it, k, ts, result, keysOnly); err != nil {
 			return false, err
 		}
 	}
 	return false, nil
 }
 
-func (s *mvccStore) appendVisibleReverseKV(it *treemap.Iterator, key []byte, ts uint64, result *[]*KVPair) error {
+func (s *mvccStore) appendVisibleReverseKV(it *treemap.Iterator, key []byte, ts uint64, result *[]*KVPair, keysOnly bool) error {
 	versions, _ := it.Value().([]VersionedValue)
 	val, visible, err := s.visibleRetainedValue(key, versions, ts)
 	if err != nil {
@@ -725,10 +729,11 @@ func (s *mvccStore) appendVisibleReverseKV(it *treemap.Iterator, key []byte, ts 
 	if !visible {
 		return nil
 	}
-	*result = append(*result, &KVPair{
-		Key:   bytes.Clone(key),
-		Value: bytes.Clone(val),
-	})
+	row := &KVPair{Key: bytes.Clone(key)}
+	if !keysOnly {
+		row.Value = bytes.Clone(val)
+	}
+	*result = append(*result, row)
 	return nil
 }
 
@@ -1049,6 +1054,12 @@ func (s *mvccStore) Snapshot() (Snapshot, error) {
 
 func (s *mvccStore) Restore(r io.Reader) error {
 	return s.restoreSnapshot(r, nil)
+}
+
+func (s *mvccStore) RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error {
+	return s.restoreSnapshot(r, func(*treemap.Map, mvccSnapshotMigrationMetadata) error {
+		return commit()
+	})
 }
 
 func (s *mvccStore) restoreSnapshot(r io.Reader, validate func(*treemap.Map, mvccSnapshotMigrationMetadata) error) error {

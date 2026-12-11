@@ -11,7 +11,7 @@ import (
 // HasRaftControlMetadataPrefix reports whether the current entry view contains
 // a readable control row with this logical key prefix.
 func (s *pebbleStore) HasRaftControlMetadataPrefix(ctx context.Context, prefix []byte) (bool, error) {
-	physical, err := raftControlKey(prefix)
+	rawPrefix, err := raftControlKey(prefix)
 	if err != nil {
 		return false, s.failControlRead(ctx, err)
 	}
@@ -31,6 +31,7 @@ func (s *pebbleStore) HasRaftControlMetadataPrefix(ctx context.Context, prefix [
 			return false, scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 		}
 	}
+	physical := s.keys.meta(rawPrefix)
 	iter, err := s.raftEntryReader(ctx).NewIterWithContext(ctx, &pebble.IterOptions{
 		LowerBound: physical, UpperBound: PrefixScanEnd(physical),
 	})

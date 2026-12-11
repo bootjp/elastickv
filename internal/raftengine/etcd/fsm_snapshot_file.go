@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.uber.org/zap"
@@ -208,7 +209,8 @@ func (c *crc32CWriter) Sum32() uint32 { return c.h.Sum32() }
 // Returns the CRC32C of the payload (excluding the footer) so the caller can
 // embed it in the raftpb.Snapshot.Data token.
 func writeFSMSnapshotFile(snapshot Snapshot, fsmSnapDir string, index uint64) (uint32, error) {
-	if err := os.MkdirAll(fsmSnapDir, defaultDirPerm); err != nil {
+	// The Raft owner prepares the group data directory before snapshotting.
+	if err := ensureFSMSnapshotDir(fsmSnapDir); err != nil {
 		return 0, errors.WithStack(err)
 	}
 
@@ -225,7 +227,7 @@ func writeFSMSnapshotFile(snapshot Snapshot, fsmSnapDir string, index uint64) (u
 	defer func() {
 		if !closed {
 			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
+			_ = atomicdir.Remove(tmpPath)
 		}
 	}()
 
@@ -238,12 +240,12 @@ func writeFSMSnapshotFile(snapshot Snapshot, fsmSnapDir string, index uint64) (u
 	// ensure all buffered data is visible to the rename target.
 	closed = true
 	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = atomicdir.Remove(tmpPath)
 		return 0, errors.WithStack(err)
 	}
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := atomicdir.RenameSibling(tmpPath, finalPath); err != nil {
+		_ = atomicdir.Remove(tmpPath)
 		return 0, errors.WithStack(err)
 	}
 	if err := syncDir(fsmSnapDir); err != nil {
@@ -251,6 +253,15 @@ func writeFSMSnapshotFile(snapshot Snapshot, fsmSnapDir string, index uint64) (u
 	}
 
 	return checksum, nil
+}
+
+func ensureFSMSnapshotDir(dir string) error {
+	parent, err := os.OpenRoot(filepath.Dir(dir))
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer parent.Close()
+	return errors.WithStack(parent.MkdirAll(filepath.Base(dir), defaultDirPerm))
 }
 
 // writeFSMSnapshotPayload streams the snapshot into f, appends the CRC32C
@@ -297,6 +308,26 @@ func readFSMFooter(f *os.File, fileSize int64) (uint32, error) {
 		return 0, errors.WithStack(err)
 	}
 	return footer, nil
+}
+
+func verifySnapshotDescriptor(file *os.File, path string, tokenCRC uint32) error {
+	info, err := file.Stat()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	footer, err := verifyFSMSnapshotPrefix(file, info.Size(), path, tokenCRC)
+	if err != nil {
+		return err
+	}
+	computed, err := computeFSMSnapshotPayloadCRC(file, info.Size())
+	if err != nil {
+		return err
+	}
+	if computed != footer {
+		return errors.Wrapf(ErrFSMSnapshotFileCRC, "path=%s footer=%08x computed=%08x", path, footer, computed)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	return errors.WithStack(err)
 }
 
 func computeFSMSnapshotPayloadCRC(f *os.File, fileSize int64) (uint32, error) {

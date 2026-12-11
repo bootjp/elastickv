@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -85,6 +86,22 @@ func TestTSOReceiptWalkSparseMaxCut(t *testing.T) {
 	}))
 	require.Equal(t, []uint64{index}, indices)
 	require.Less(t, rows.seeks, 5000)
+}
+
+func TestTSOReceiptCutV2(t *testing.T) {
+	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(t.TempDir(), "fsm.db"), [32]byte{1})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	rows := tsoTestBacking(t, st)
+	id := raftbootstrap.Identity{Cluster: raftbootstrap.UUID{1}}
+	prefix, err := bootstrapActivationMetadataKey(store.RaftControlReceiptKeyPrefix, id)
+	require.NoError(t, err)
+	key := binary.BigEndian.AppendUint64(prefix, 257)
+	require.NoError(t, rows.ApplyRaftEntry(t.Context(), 257, func(ctx context.Context) error {
+		return rows.StageRaftControlMetadata(ctx, key, []byte("receipt"))
+	}))
+	require.NoError(t, validateTSOReceiptCut(t.Context(), rows, id, 257))
+	require.ErrorIs(t, validateTSOReceiptCut(t.Context(), rows, id, 256), ErrTSODurableBacking)
 }
 
 func TestTSOEncryptedReceiptInspection(t *testing.T) {

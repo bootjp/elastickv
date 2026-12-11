@@ -249,7 +249,7 @@ func TestFSMCompactorSkipsLaggingRuntime(t *testing.T) {
 	require.Equal(t, []byte("v10"), val)
 }
 
-func TestFSMCompactorSkipsMultiPeerLeaderRuntimeDuringCooldown(t *testing.T) {
+func TestFSMCompactorRunsMultiPeerLeaderWithoutDefaultCooldown(t *testing.T) {
 	t.Parallel()
 	st := &deadlineCapturingStore{lastCommitTS: 20}
 	ctx := context.Background()
@@ -271,7 +271,7 @@ func TestFSMCompactorSkipsMultiPeerLeaderRuntimeDuringCooldown(t *testing.T) {
 	)
 
 	require.NoError(t, compactor.SyncOnce(ctx))
-	require.False(t, st.compactCalled)
+	require.True(t, st.compactCalled)
 }
 
 func TestFSMCompactorCompactsMultiPeerLeaderRuntimeAfterCooldown(t *testing.T) {
@@ -633,4 +633,54 @@ func TestFSMCompactorIgnoresDisarmedMigrationRetentionPin(t *testing.T) {
 	require.NoError(t, compactor.SyncOnce(context.Background()))
 	require.True(t, st.compactCalled)
 	require.Greater(t, st.compactMinTS, uint64(42))
+}
+
+type slicedCompactionStore struct {
+	store.MVCCStore
+	contexts []context.Context
+	cancel   context.CancelFunc
+}
+
+func (s *slicedCompactionStore) CompactSlice(ctx context.Context, _ uint64) (bool, error) {
+	s.contexts = append(s.contexts, ctx)
+	if len(s.contexts) == 1 {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func TestCompactInSlicesSharesDeadline(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	st := &slicedCompactionStore{}
+	complete, err := compactInSlices(ctx, st, 10, func() bool { return true })
+	require.NoError(t, err)
+	require.True(t, complete)
+	require.Equal(t, []context.Context{ctx, ctx}, st.contexts)
+}
+
+func TestCompactInSlicesStopsBetweenSlices(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st := &slicedCompactionStore{cancel: cancel}
+	complete, err := compactInSlices(ctx, st, 10, func() bool { return true })
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.Len(t, st.contexts, 1)
+}
+
+func TestCompactInSlicesYieldsWhenEligibilityChanges(t *testing.T) {
+	t.Parallel()
+	st := &slicedCompactionStore{}
+	complete, err := compactInSlices(t.Context(), st, 10, func() bool {
+		return len(st.contexts) == 0
+	})
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.Len(t, st.contexts, 1)
 }

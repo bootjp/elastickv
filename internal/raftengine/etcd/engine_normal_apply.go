@@ -88,15 +88,23 @@ func (input normalApplyInput) applyNormalEntry() (any, error) {
 	// The cutover entry itself is plaintext. Only its successors are wrapped;
 	// read after all earlier applies, then unwrap before classifying duplicates,
 	// including ones we will drop. Never cache this value at enqueue time.
-	cutover := input.cutover()
+	cipher := input.cipher
+	var cutover uint64
+	if candidate, ok := input.fsm.(interface {
+		SnapshotCandidateRaftEncryption() (*encryption.Cipher, uint64)
+	}); ok {
+		cipher, cutover = candidate.SnapshotCandidateRaftEncryption()
+	} else {
+		cutover = input.cutover()
+	}
 	if input.index > cutover {
-		if input.cipher == nil {
+		if cipher == nil {
 			slog.Error("raft envelope cutover active but no cipher configured; halting apply",
 				slog.Uint64("entry_index", input.index), slog.Uint64("cutover_index", cutover))
 			return nil, errors.Wrap(ErrRaftUnwrapFailed,
 				"raftengine/etcd: entry past raft envelope cutover but no raft cipher wired")
 		}
-		plain, err := unwrapRaftPayload(input.cipher, payload)
+		plain, err := unwrapRaftPayload(cipher, payload)
 		if err != nil {
 			slog.Error("raft envelope unwrap failed; halting apply",
 				slog.Uint64("entry_index", input.index), slog.Any("err", err))
@@ -144,7 +152,13 @@ func (e *Engine) publishNormalApply(receipt normalApplyReceipt) error {
 	if receipt.duplicate {
 		return nil
 	}
+	if _, completed := receipt.response.(raftengine.LearnerSnapshotRequest); completed {
+		e.learnerRequestTerm = 0
+	}
 	e.setApplied(receipt.index)
 	e.resolveProposal(receipt.index, receipt.data, receipt.response)
+	if e.UsesProtectedMembership() {
+		e.resolveProtectedLearnerReserve(receipt.data, receipt.response)
+	}
 	return nil
 }

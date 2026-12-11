@@ -7,7 +7,9 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeApplier records every call and lets tests inject a per-handler
@@ -311,12 +313,16 @@ func TestApply_DecodeFailure_Halts(t *testing.T) {
 // every byte produces a haltApplyResponse wrapping
 // ErrEncryptionApply. The known opcodes (0x03/0x04/0x05) ride this
 // path because no applier is wired; the future-reserved opcodes
-// (0x06/0x07) ride it because applyEncryption's default case fails
+// (0x07) rides it because applyEncryption's default case fails
 // closed for any byte not yet implemented.
 func TestApply_ReservedRange_FutureOpcodes_Halt(t *testing.T) {
 	t.Parallel()
 	f := newFSMWithFake(nil)
 	for op := fsmwire.OpEncryptionMin; op <= fsmwire.OpEncryptionMax; op++ {
+		if op == raftEncodeLegacyRedisFenceGC {
+			require.ErrorIs(t, haltApplyOf(f.Apply([]byte{op})), store.ErrInvalidRedisFenceGCBatch)
+			continue
+		}
 		// Single-byte payload (no need to be well-formed — the
 		// no-applier dispatcher fails closed before any decode).
 		err := haltApplyOf(f.Apply([]byte{op}))

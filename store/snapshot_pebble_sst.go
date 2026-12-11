@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/objstorage"
@@ -124,6 +125,10 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 		base + "-sst-ingest-",
 		base + "-sst-receive-",
 		base + "-restore-backup-",
+		base + "-pebble-native-",
+		base + "-native-v2-",
+		base + "-snapshot-v2-",
+		base + "-" + waitingMVCCFSMStage + "-",
 	}
 	for _, prefix := range prefixes {
 		matches, err := siblingPathsWithPrefix(parent, prefix)
@@ -335,12 +340,56 @@ func validatePebbleRestoreBackup(backup string) error {
 	return nil
 }
 
+func syncPebbleDirectory(path string) error {
+	dir, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return errors.Wrapf(err, "open Pebble directory %s", path)
+	}
+	return errors.Wrapf(errors.Join(dir.Sync(), dir.Close()), "sync Pebble directory %s", path)
+}
+
 func syncRestoreDirectory(path string) error {
 	dir, err := os.OpenInRoot(path, ".")
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	return errors.Wrapf(errors.Join(dir.Sync(), dir.Close()), "sync restore directory %s", path)
+}
+
+// Move the prepared DB to the reserved sibling before directory exchange.
+// Legacy restore stages remain owned by the predecessor until this rename.
+func moveRaftSnapshotCandidate(live, candidate, exchange string) error {
+	parent := filepath.Dir(live)
+	if exchange != filepath.Join(parent, atomicdir.SnapshotGenerationSwapDir) {
+		return errors.New("invalid Raft snapshot exchange path")
+	}
+	if filepath.Dir(candidate) == parent {
+		return atomicdir.RenameSibling(candidate, exchange)
+	}
+	work := restoreWorkDir(live)
+	if filepath.Dir(candidate) != work {
+		return errors.New("unexpected Raft snapshot candidate directory")
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer root.Close()
+	workName := filepath.Join(filepath.Base(live), restoreWorkName)
+	stageName := filepath.Join(workName, filepath.Base(candidate))
+	owned, err := hasPebbleOwnerAt(root, workName, restoreWorkName)
+	if err != nil || !owned {
+		return errors.Join(err, errors.New("unowned Raft snapshot restore workspace"))
+	}
+	owned, err = hasPebbleOwnerAt(root, stageName, restoreStageIdentity(candidate))
+	if err != nil || !owned {
+		return errors.Join(err, errors.New("unowned Raft snapshot candidate"))
+	}
+	if err := root.Rename(stageName, filepath.Base(exchange)); err != nil {
+		return errors.WithStack(err)
+	}
+	// The caller syncs the destination parent before exchanging generations.
+	return syncRestoreDirectory(work)
 }
 
 func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
@@ -469,8 +518,8 @@ func readPebbleUint64Present(src pebbleUint64Getter, key []byte) (uint64, bool, 
 		return 0, false, errors.WithStack(err)
 	}
 	defer func() { _ = closer.Close() }()
-	if len(val) < timestampSize {
-		return 0, false, nil
+	if len(val) != timestampSize {
+		return 0, false, errors.Errorf("snapshot applied index has %d bytes, expected %d", len(val), timestampSize)
 	}
 	return binary.LittleEndian.Uint64(val), true, nil
 }
@@ -602,7 +651,8 @@ func exportPebbleSnapshotSSTs(src pebbleSnapshotIterSource, format sstable.Table
 	defer iter.Close()
 
 	for iter.First(); iter.Valid(); iter.Next() {
-		if err := exporter.Add(iter.Key(), iter.Value()); err != nil {
+		key := iter.Key()
+		if err := exporter.Add(key, snapshotRetentionValue(key, iter.Value())); err != nil {
 			exporter.Abort()
 			return exporter.manifest, err
 		}
@@ -785,7 +835,7 @@ func (b *pebbleSSTIngestBundle) Close() error {
 	return errors.WithStack(err)
 }
 
-func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, origin pebbleRestoreOrigin, validate func(string) error) error {
+func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, origin pebbleRestoreOrigin, validate func(string) error, commit *snapshotRestoreCommit) error {
 	manifest, err := readPebbleSSTIngestManifest(r)
 	if err != nil {
 		return err
@@ -823,7 +873,7 @@ func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, origin pebbleRes
 		metadata.AppliedIndex = 0
 		metadata.AppliedIndexPresent = false
 	}
-	return s.swapInTempDBWithMetadata(tmpDir, &metadata)
+	return s.publishLegacySnapshotDB(tmpDir, &metadata, commit)
 }
 
 func readPebbleSSTIngestManifest(r io.Reader) (pebbleSSTIngestManifest, error) {
@@ -950,7 +1000,12 @@ func receiveSSTIngestFiles(r io.Reader, stageDir string, manifest pebbleSSTInges
 
 func receiveSSTIngestFile(r io.Reader, stageDir string, fileMeta pebbleSSTIngestFileMeta) (_ string, retErr error) {
 	path := filepath.Join(stageDir, fileMeta.Name)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, sstIngestFilePerm)
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return "", errors.WithStack(err)
+	}
+	defer root.Close()
+	file, err := root.OpenFile(fileMeta.Name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, sstIngestFilePerm)
 	if err != nil {
 		return "", errors.WithStack(err)
 	}
@@ -1029,7 +1084,7 @@ func writePebbleSnapshotMetadata(db *pebble.DB, metadata pebbleSnapshotMetadata)
 	return errors.WithStack(batch.Commit(pebble.Sync))
 }
 
-func verifyPebbleSnapshotMetadata(db *pebble.DB, expected pebbleSnapshotMetadata) error {
+func verifyPebbleSnapshotMetadata(db pebbleUint64Getter, expected pebbleSnapshotMetadata) error {
 	actual, err := readPebbleMetadata(db)
 	if err != nil {
 		return err

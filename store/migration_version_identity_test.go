@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -60,6 +61,53 @@ func TestMigrationVersionIdentityImportIsAtomic(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, original.Value, got)
 	})
+}
+
+func TestPebbleMigrationImportVersionIdentity(t *testing.T) {
+	for _, format := range []struct {
+		name string
+		keys pebbleKeyFormat
+	}{{"v1", pebbleLegacyKeys}, {"v2", pebbleMemComparableKeys}} {
+		for _, path := range []struct {
+			name  string
+			apply func(*pebbleStore, context.Context, ImportVersionsOptions) (ImportVersionsResult, error)
+		}{{"direct", (*pebbleStore).ImportVersions}, {"raft", (*pebbleStore).ImportVersionsRaft}} {
+			for _, tc := range []struct {
+				name, key, value    string
+				conflict, extension bool
+			}{
+				{"conflict", "a", "two", true, false},
+				{"conflict-with-extension", "a", "two", true, true},
+				{"equal-replay", "a", "one", false, false},
+				{"distinct-binary-key", "\x01a\x00\x01", "two", false, false},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s", format.name, path.name, tc.name), func(t *testing.T) {
+					s := openTestMemComparableStore(t, format.keys)
+					ctx := t.Context()
+					require.NoError(t, s.PutAt(ctx, []byte("a"), []byte("one"), 10, 0))
+					if tc.extension {
+						// On v1 this extension sorts before the requested key's head.
+						require.NoError(t, s.PutAt(ctx, []byte("a\x00"), []byte("extension"), 11, 0))
+					}
+					opts := ImportVersionsOptions{JobID: 1, BracketID: 1, BatchSeq: 1,
+						Versions: []MVCCVersion{{Key: []byte(tc.key), CommitTS: 10, Value: []byte(tc.value)}}}
+					result, err := path.apply(s, ctx, opts)
+					if tc.conflict {
+						require.ErrorIs(t, err, ErrMigrationVersionConflict)
+					} else {
+						require.NoError(t, err)
+						require.False(t, result.Duplicate)
+						got, err := s.GetAt(ctx, []byte(tc.key), 10)
+						require.NoError(t, err)
+						require.Equal(t, []byte(tc.value), got)
+					}
+					got, err := s.GetAt(ctx, []byte("a"), 10)
+					require.NoError(t, err)
+					require.Equal(t, []byte("one"), got)
+				})
+			}
+		}
+	}
 }
 
 func TestMigrationVersionIdentityRaftVerdictIgnoresPrunedHistory(t *testing.T) {

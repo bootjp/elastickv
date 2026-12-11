@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 func (spec *GroupBootstrapSpec) snapshotCipher() *encryption.Cipher {
@@ -54,17 +56,11 @@ func (spec *GroupBootstrapSpec) validateActivationImage(peers []etcd.Peer, cut e
 	if err := spec.validateSnapshotHeader(r); err != nil {
 		return err
 	}
-	// Activated v1 carries its current configuration in the selected policy.
-	if id.Identity.Group == 0 && id.PreparationDigest == (raftbootstrap.Digest{}) {
+	// Prepared images carry the current configuration in their control rows.
+	if id.Identity.Group == 0 || id.PreparationDigest != (raftbootstrap.Digest{}) {
 		return spec.inspectReceivedRows(peers, id, cut, st, r, cipher)
 	}
-	if err := validateSnapshotConfiguration(spec.Intent.Baseline, peers); err != nil {
-		return err
-	}
-	if id.PreparationDigest == (raftbootstrap.Digest{}) {
-		return nil
-	}
-	return spec.inspectReceivedRows(peers, id, cut, st, r, cipher)
+	return validateSnapshotConfiguration(spec.Intent.Baseline, peers)
 }
 
 func validateSnapshotConfiguration(config raftbootstrap.Configuration, peers []etcd.Peer) error {
@@ -90,7 +86,7 @@ func (spec *GroupBootstrapSpec) inspectReceivedRows(peers []etcd.Peer, id etcd.W
 	}
 	return errors.WithStack(kv.InspectBootstrapSnapshotMetadata(spec.Dir, body, cipher, func(applied uint64, rows kv.BootstrapMetadataReader) error {
 		if id.PreparationDigest != (raftbootstrap.Digest{}) {
-			if err := spec.validateCandidateRows(ctx, id, cut, applied, rows, local, p, hasLocal); err != nil {
+			if err := spec.validateCandidateRows(ctx, id, cut, applied, rows, local, p, hasLocal, peers); err != nil {
 				return err
 			}
 		} else {
@@ -106,7 +102,7 @@ func (spec *GroupBootstrapSpec) inspectReceivedRows(peers []etcd.Peer, id etcd.W
 	}))
 }
 
-func (spec *GroupBootstrapSpec) validateCandidateRows(ctx context.Context, id etcd.WALIdentity, cut etcd.SnapshotCut, applied uint64, rows, local kv.BootstrapMetadataReader, p kv.PreparedBootstrapActivation, hasLocal bool) error {
+func (spec *GroupBootstrapSpec) validateCandidateRows(ctx context.Context, id etcd.WALIdentity, cut etcd.SnapshotCut, applied uint64, rows, local kv.BootstrapMetadataReader, p kv.PreparedBootstrapActivation, hasLocal bool, peers []etcd.Peer) error {
 	if applied != cut.Index {
 		err := errors.Wrap(raftbootstrap.ErrInconsistent, "snapshot body applied index differs from selected cut")
 		if id.Identity.Group == 0 {
@@ -115,7 +111,7 @@ func (spec *GroupBootstrapSpec) validateCandidateRows(ctx context.Context, id et
 		return err
 	}
 
-	if err := spec.validateImageRows(ctx, id, cut, rows); err != nil {
+	if err := spec.validateImageRows(ctx, id, cut, rows, peers); err != nil {
 		return err
 	}
 	if !hasLocal {
@@ -125,7 +121,7 @@ func (spec *GroupBootstrapSpec) validateCandidateRows(ctx context.Context, id et
 	// and comparing its digest with the independent preparation pin.
 	cmd, err := kv.ReadSlotPublication(ctx, rows, id.Identity)
 	if err == nil {
-		return validatePreparedManifest(p, id, cmd.Manifest)
+		return validateImageSourceManifest(p, id, cmd.Manifest)
 	}
 	if !errors.Is(err, store.ErrKeyNotFound) {
 		return errors.WithStack(err)
@@ -140,7 +136,7 @@ func (spec *GroupBootstrapSpec) validateCandidateRows(ctx context.Context, id et
 	return spec.validateLocalPreparation(local, p, id)
 }
 
-func (spec *GroupBootstrapSpec) validateImageRows(ctx context.Context, id etcd.WALIdentity, cut etcd.SnapshotCut, rows kv.BootstrapMetadataReader) error {
+func (spec *GroupBootstrapSpec) validateImageRows(ctx context.Context, id etcd.WALIdentity, cut etcd.SnapshotCut, rows kv.BootstrapMetadataReader, peers []etcd.Peer) error {
 	prepared, err := kv.ReadPreparedBootstrapActivation(ctx, rows, id.Identity)
 	if err != nil {
 		return errors.WithStack(err)
@@ -154,6 +150,9 @@ func (spec *GroupBootstrapSpec) validateImageRows(ctx context.Context, id etcd.W
 	}
 	raw, err := rows.ReadRaftControlMetadata(ctx, key)
 	if errors.Is(err, store.ErrKeyNotFound) {
+		if err := validateSnapshotConfiguration(spec.Intent.Baseline, peers); err != nil {
+			return err
+		}
 		if err := kv.ValidateUnactivatedCheckpoint(ctx, rows, prepared, cut.Index); err != nil {
 			return errors.WithStack(err)
 		}
@@ -166,10 +165,19 @@ func (spec *GroupBootstrapSpec) validateImageRows(ctx context.Context, id etcd.W
 	if err != nil || p.Identity != id.Identity || p.ActivationIndex > cut.Index {
 		return errors.Join(err, raftbootstrap.ErrInconsistent)
 	}
+	if p.BaselineDigest != id.BaselineDigest {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if err := validateSnapshotConfiguration(p.Configuration, peers); err != nil {
+		return err
+	}
+	if err := validateProvisionedConfiguration(spec, id, p.Configuration); err != nil {
+		return err
+	}
 	return spec.validateImagePolicy(ctx, id, cut, rows, prepared, p)
 }
 func (spec *GroupBootstrapSpec) validateImagePolicy(ctx context.Context, id etcd.WALIdentity, cut etcd.SnapshotCut, rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord) error {
-	if err := spec.validateActivationPolicyGeneration(rows, prepared, p, cut.Index); err != nil {
+	if err := spec.validatePolicyAtCut(rows, prepared, p, cut); err != nil {
 		return err
 	}
 	cmd, err := kv.ReadSlotPublication(ctx, rows, id.Identity)
@@ -179,7 +187,7 @@ func (spec *GroupBootstrapSpec) validateImagePolicy(ctx context.Context, id etcd
 	if cut.Index <= cmd.Proof.Receipt.Entry.Index || cmd.Proof.Receipt.Entry.Term > cut.Term {
 		return errors.Wrap(raftbootstrap.ErrInconsistent, "activation proof exceeds selected snapshot cut")
 	}
-	if err := validatePreparedManifest(prepared, id, cmd.Manifest); err != nil {
+	if err := validateImageSourceManifest(prepared, id, cmd.Manifest); err != nil {
 		return err
 	}
 	if len(spec.Config.Activation) != 0 {
@@ -191,6 +199,13 @@ func (spec *GroupBootstrapSpec) validateImagePolicy(ctx context.Context, id etcd
 		return err
 	}
 	return errors.WithStack(kv.ValidateRecoveredActivationReceipt(ctx, rows, prepared, p.ActivationIndex, cmd.Proof.Receipt.Entry))
+}
+
+// The original signatory owns this preparation row. The destination's
+// membership is checked against the separately authenticated current policy.
+func validateImageSourceManifest(p kv.PreparedBootstrapActivation, id etcd.WALIdentity, manifest raftbootstrap.BaselineManifest) error {
+	id.NodeID = p.Probe.Evidence.MemberID
+	return validatePreparedManifest(p, id, manifest)
 }
 
 func (g *GroupOpen) RestorePendingDataFSM(st store.MVCCStore, cipher *encryption.Cipher, sm raftengine.StateMachine) error {
@@ -231,13 +246,21 @@ func (spec *GroupBootstrapSpec) compareCachedSlot(id etcd.WALIdentity, expected 
 	return nil
 }
 
-// The replicated policy applier currently supports one transition from the
-// initial policy: a guarded reservation. Verify its independently committed
-// plaintext and its applied receipt before accepting the resulting generation.
 func (spec *GroupBootstrapSpec) validateActivationPolicyGeneration(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, applied uint64) error {
+	return spec.validatePolicyAtCut(rows, prepared, p, etcd.SnapshotCut{Index: applied})
+}
+
+func (spec *GroupBootstrapSpec) validatePolicyAtCut(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, cut etcd.SnapshotCut) error {
+	applied := cut.Index
 	baseline := prepared.Probe.BaselineContext
 	if p.Generation == 1 {
 		return errors.WithStack(kv.ValidateInitialActivationPolicy(baseline, p))
+	}
+	if p.Identity.Group != 0 && p.Reservation == nil {
+		if bootstrapBaselineHasMember(baseline.Configuration, spec.Config.Local.Member) {
+			return spec.validateCommittedLearnerPolicy(rows, baseline, p, cut)
+		}
+		return spec.validateLearnerGrantPolicy(rows, prepared, p, cut, nil)
 	}
 	reservation := p.Reservation
 	if reservation == nil || reservation.ID.ReserveIndex <= p.ActivationIndex || reservation.ID.ReserveIndex > applied {
@@ -273,11 +296,92 @@ func (spec *GroupBootstrapSpec) verifyCommittedReservation(rows kv.BootstrapMeta
 	slot := raftbootstrap.EntryIdentity{Index: index, Term: entry.GetTerm(), Group: p.Identity.Group, Cluster: p.Identity.Cluster, Digest: raftengine.NewAppliedEntryIdentity(index, entry.GetTerm(), 0, payload).Digest}
 	return verifyReserveReceipt(rows, command, slot)
 }
+
+// An original voter can witness the transition directly in its committed
+// suffix, including before any learner has opened a catch-up session.
+func (spec *GroupBootstrapSpec) validateCommittedLearnerPolicy(rows kv.BootstrapMetadataReader, baseline raftbootstrap.BaselineContext, p raftbootstrap.PolicyRecord, cut etcd.SnapshotCut) error {
+	index := p.LastConfigurationIndex
+	if index <= p.ActivationIndex || index > cut.Index {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	entry, err := readCommittedActivation(filepath.Join(spec.Dir, "wal"), index)
+	if err != nil || entry == nil || entry.GetType() != raftpb.EntryConfChange || (cut.Term != 0 && entry.GetTerm() > cut.Term) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	var cc raftpb.ConfChange
+	if err := proto.Unmarshal(entry.Data, &cc); err != nil || cc.GetType() != raftpb.ConfChangeAddLearnerNode {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	change, err := raftbootstrap.ParseMembershipChangeContext(cc.Context)
+	if err != nil || cc.GetNodeId() != change.Candidate.ID {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	initial, err := raftbootstrap.InitialActivationPolicy(baseline, p.ActivationIndex)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	intent := raftbootstrap.ProtectedLearnerIntent{PeerID: change.PeerID, Candidate: change.Candidate}
+	cmd := raftbootstrap.GuardedCommand{Witness: change.Expected, OperationID: change.ID.OperationID}
+	reserved, err := raftbootstrap.ReserveProtectedLearner(initial, cmd, change.ID.ReserveIndex, intent)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := spec.verifyCommittedReservation(rows, reserved); err != nil {
+		return err
+	}
+	complete, err := raftbootstrap.CompleteProtectedLearner(reserved, change, index)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := equalLearnerPolicy(complete, p); err != nil {
+		return err
+	}
+	raw, err := readLearnerAddRow(rows, p.Identity, index)
+	if err != nil {
+		return err
+	}
+	var receipt raftengine.ProtectedLearnerAdd
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return errors.WithStack(err)
+	}
+	before, err := raftbootstrap.PolicyDigest(reserved)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	after, err := raftbootstrap.PolicyDigest(complete)
+	witness := raftengine.NewAppliedEntryIdentity(index, entry.GetTerm(), int32(entry.GetType()), entry.Data)
+	if err != nil || receipt.BeforePolicy != before || receipt.AfterPolicy != after || receipt.Change != change ||
+		receipt.Entry != (raftbootstrap.EntryIdentity{Cluster: p.Identity.Cluster, Group: p.Identity.Group, Index: index, Term: witness.Term, Digest: witness.Digest}) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	if receipt.Request.Peer != change.Candidate.ID || receipt.Request.Group != p.Identity.Group || receipt.Request.Lineage != p.Identity.Cluster ||
+		receipt.Request.AddedIndex != index || receipt.Request.Minimum != index || receipt.Request.Participation == ([32]byte{}) {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if err := equalLearnerConfiguration(receipt.Before, reserved.Configuration); err != nil {
+		return err
+	}
+	return equalLearnerConfiguration(receipt.After, p.Configuration)
+}
+
 func reservationCommand(p raftbootstrap.PolicyRecord, payload []byte) (raftbootstrap.GuardedCommand, error) {
 	reservation := p.Reservation
 	command, matched, err := kv.ParseGuardedBootstrapCommand(payload)
 	if err != nil || !matched || command.Kind != raftbootstrap.ControlReserve || command.Witness != reservation.Expected || command.OperationID != reservation.ID.OperationID {
 		return command, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	if intent, protected, err := raftbootstrap.ParseProtectedLearnerIntent(command.Inner); protected {
+		if err != nil {
+			return command, errors.WithStack(err)
+		}
+		previous := p
+		previous.Reservation = nil
+		previous.Generation--
+		reserved, err := raftbootstrap.ReserveProtectedLearner(previous, command, reservation.ID.ReserveIndex, intent)
+		if err != nil {
+			return command, errors.WithStack(err)
+		}
+		return command, equalLearnerPolicy(reserved, p)
 	}
 	raw, err := raftbootstrap.MarshalPolicyRecord(p)
 	if err != nil || !bytes.Equal(command.Inner, raw) {

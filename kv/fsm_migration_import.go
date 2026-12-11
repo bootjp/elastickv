@@ -144,7 +144,8 @@ func validateStagedKeySizes(versions []store.MVCCVersion) error {
 // apply. An I/O or decryption failure must halt this replica so it cannot skip
 // versions that another voter successfully imported.
 func isMigrationImportOrdinaryApplyError(err error) bool {
-	return errors.Is(err, store.ErrOnlineMigrationIdentity) ||
+	return errors.Is(err, store.ErrMVCCReclaimedVersion) ||
+		errors.Is(err, store.ErrOnlineMigrationIdentity) ||
 		errors.Is(err, store.ErrOnlineMigrationTargetClosed) ||
 		errors.Is(err, store.ErrMigrationCaptureConflict) ||
 		errors.Is(err, store.ErrMigrationRetired) ||

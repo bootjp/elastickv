@@ -29,7 +29,7 @@ func (s *pebbleStore) SaveEncryptionSnapshotCheckpoint(cp encryption.SnapshotChe
 	var raw [encryptionCheckpointSize]byte
 	binary.BigEndian.PutUint64(raw[:8], cp.Index)
 	copy(raw[8:], cp.State[:])
-	return errors.Wrap(s.db.Set(encryptionCheckpointKey, raw[:], pebble.Sync), "persist encryption snapshot checkpoint")
+	return errors.Wrap(s.db.Set(s.keys.meta(encryptionCheckpointKey), raw[:], pebble.Sync), "persist encryption snapshot checkpoint")
 }
 
 func (s *pebbleStore) LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error) {
@@ -38,7 +38,7 @@ func (s *pebbleStore) LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotChe
 	}
 	defer s.dbMu.RUnlock()
 	var cp encryption.SnapshotCheckpoint
-	raw, closer, err := s.db.Get(encryptionCheckpointKey)
+	raw, closer, err := s.db.Get(s.keys.meta(encryptionCheckpointKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return cp, false, nil
 	}

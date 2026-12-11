@@ -146,15 +146,18 @@ const (
 )
 
 type RedisServer struct {
-	listen      net.Listener
-	store       store.MVCCStore
-	coordinator kv.Coordinator
-	readTracker *kv.ActiveTimestampTracker
-	pubsub      *redisPubSub
-	scriptMu    sync.RWMutex
-	scriptCache map[string]string
-	luaPool     *luaStatePool
-	luaPoolOnce sync.Once
+	listen               net.Listener
+	store                store.MVCCStore
+	coordinator          kv.Coordinator
+	readTracker          *kv.ActiveTimestampTracker
+	redisKeyIndexEnabled bool
+	redisIndexCoverage   atomic.Pointer[redisKeyIndexCoverage]
+	redisIndexCursors    redisIndexCursors
+	pubsub               *redisPubSub
+	scriptMu             sync.RWMutex
+	scriptCache          map[string]string
+	luaPool              *luaStatePool
+	luaPoolOnce          sync.Once
 	// luaPoolMaxIdle is the configured cap on idle pooled *lua.LStates.
 	// Set via WithLuaPoolMaxIdle before NewRedisServer materializes the
 	// pool; getLuaPool falls back to DefaultLuaPoolMaxIdle when the
@@ -397,6 +400,7 @@ func (c *redisMetricsConn) WriteError(msg string) {
 
 const redisOutcomeUnknownReply = "ERR operation outcome unknown"
 const redisNotLeaderReply = "NOTLEADER leader unavailable"
+const redisReadFenceUnavailableReply = "ERR read fence unavailable"
 
 // writeRedisError writes a RESP error reply for err, prepending the
 // Redis-protocol semantic code NOTLEADER when err is a transient
@@ -428,6 +432,10 @@ func writeRedisError(conn redcon.Conn, err error) {
 			return
 		}
 		conn.WriteError("NOTLEADER " + msg)
+		return
+	}
+	if errors.Is(err, kv.ErrTSOCommitFloorUnavailable) {
+		conn.WriteError(redisReadFenceUnavailableReply)
 		return
 	}
 	conn.WriteError(msg)
@@ -856,6 +864,18 @@ func (r *RedisServer) RegisterLuaPoolMetrics(registerer prometheus.Registerer) e
 }
 
 func (r *RedisServer) Run() error {
+	if r.redisKeyIndexEnabled {
+		ctx, cancel := context.WithCancel(r.baseCtx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.runRedisKeyIndexBuilder(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	err := redcon.Serve(r.listen,
 		r.handleRedisCommand,
 		func(conn redcon.Conn) bool {

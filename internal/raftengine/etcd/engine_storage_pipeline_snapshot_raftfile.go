@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -47,7 +48,7 @@ type pipelineRaftFileSnapshot struct {
 func (*pipelineRaftFileSnapshot) Close() error { return nil }
 
 func (s *pipelineRaftFileSnapshot) WriteTo(w io.Writer) (written int64, err error) {
-	file, err := os.Open(s.path)
+	file, err := atomicdir.OpenFile(s.path, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}

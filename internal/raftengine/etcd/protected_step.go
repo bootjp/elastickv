@@ -106,7 +106,11 @@ func (e *Engine) handleProtectedStep(request protectedStep) bool {
 	}
 	// The apply loop owns Step and invalidation ordering. The RPC may already
 	// have completed; retain session generation, not the RPC's short lifetime.
-	nativeRequest := &raftengine.NativeRequest{Operation: raftengine.NativePeerStep, SessionGeneration: request.receipt.LocalGeneration()}
+	operation := raftengine.NativePeerStep
+	if request.receipt.Message().Traffic == peersession.Catchup {
+		operation = raftengine.NativeLearnerCatchupStep
+	}
+	nativeRequest := &raftengine.NativeRequest{Operation: operation, SessionGeneration: request.receipt.LocalGeneration()}
 	return e.stepReceivedObserved(request.message, request.lease, nativeRequest, func(action func() error) error {
 		return request.receipt.WithAdmission(context.Background(), action)
 	}, observedSnapshot)

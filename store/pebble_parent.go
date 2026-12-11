@@ -61,6 +61,11 @@ func (p *pebbleParent) pinAncestorHandles(dir string) error {
 	return nil
 }
 
+// sync persists sibling entries through the handle authenticated at acquisition.
+func (p *pebbleParent) sync() error {
+	return errors.Wrapf(p.files[0].Sync(), "sync pinned Pebble parent %s", p.path)
+}
+
 func (p *pebbleParent) close() error {
 	if p.refs.Add(-1) == 0 {
 		return p.closeFiles()

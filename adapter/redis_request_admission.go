@@ -23,6 +23,31 @@ func WithRedisRequestAdmission(hook RequestAdmission) RedisServerOption {
 var errRedisAdmission = errors.New("ERR request admission unavailable or expired")
 var errRedisOwnershipUnsupported = errors.New("ERR command request ownership is not implemented")
 
+func withRedisRequestOwnership(ctx context.Context, admission RequestAdmission, work func(context.Context) error) (err error) {
+	if admission == nil || ctx.Value(redisOwnedRequestKey{}) != nil {
+		return work(ctx)
+	}
+	owner, err := admission(ctx)
+	if owner != nil {
+		defer owner.CancelAndJoin()
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if owner == nil {
+		return errRedisAdmission
+	}
+	defer func() { err = errors.Join(err, owner.Finish(err)) }()
+	owned := owner.Context()
+	if owned == nil {
+		return errRedisAdmission
+	}
+	if err = owner.Validate(); err != nil {
+		return errors.WithStack(err)
+	}
+	return work(context.WithValue(owned, redisOwnedRequestKey{}, true))
+}
+
 func redisOwnedCommandSupported(name string) bool {
 	switch name {
 	case cmdPing, cmdGet, cmdSet, cmdSetEx, cmdSetNX, cmdGetDel, cmdIncr, cmdDel, cmdExists,

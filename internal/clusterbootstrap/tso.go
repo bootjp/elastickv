@@ -172,13 +172,14 @@ func validProtectedTSOWiring(group noderuntime.GroupSpec, dir string, spec *Grou
 
 type protectedTSOStateMachine struct {
 	*kv.GuardedTSOStateMachine
-	backing          store.MVCCStore
-	groupDir         string
-	checkpointCipher *encryption.Cipher
-	preparation      raftbootstrap.Digest
-	recoveryClock    *kv.HLC
-	identity         raftbootstrap.Identity
-	verifiedSnapshot uint64
+	backing            store.MVCCStore
+	groupDir           string
+	checkpointCipher   *encryption.Cipher
+	preparation        raftbootstrap.Digest
+	validateCheckpoint checkpointValidator
+	recoveryClock      *kv.HLC
+	identity           raftbootstrap.Identity
+	verifiedSnapshot   uint64
 }
 
 // RestoreAt installs the indexed control image on this FSM's own backing.
@@ -209,6 +210,7 @@ func (f *protectedTSOStateMachine) RestoreAt(index uint64, r io.Reader) error {
 	if err != nil {
 		return err
 	}
+	sm.validateCheckpoint = f.validateCheckpoint
 	sm.checkpointCipher = f.checkpointCipher
 	sm.BindPreparation(f.preparation, f.groupDir)
 	*f = *sm
@@ -387,6 +389,10 @@ func (f *protectedTSOStateMachine) PolicyLoader() tsoBootstrapRecoveryLoader {
 func NewProtectedTSOStartup(spec *GroupBootstrapSpec, st store.MVCCStore, sm *protectedTSOStateMachine, domain *BootstrapDomain, publicMethods []string) bootstrapStartupFactory {
 	base := newBootstrapStartupForGroup(spec.Config, spec.Files, spec.Intent, st, publicMethods, domain)
 	return func(cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport) (*etcd.BootstrapStartup, error) {
+		if sm == nil || (cfg.StateMachine != nil && cfg.StateMachine != sm) {
+			return nil, errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		cfg.StateMachine = sm
 		startup, err := base(cfg, transport)
 		if err != nil {
 			return nil, errors.WithStack(err)
@@ -532,8 +538,38 @@ func (f *protectedTSOStateMachine) BindPreparation(pin raftbootstrap.Digest, dir
 	f.SetSnapshotInspectionCipher(f.checkpointCipher)
 }
 
+func (f *protectedTSOStateMachine) BindCheckpointPolicyValidator(validate checkpointValidator) {
+	f.validateCheckpoint = validate
+}
+
+func (f *protectedTSOStateMachine) validateTSOCheckpoint(index uint64) error {
+	if f.preparation == (raftbootstrap.Digest{}) {
+		return nil
+	}
+	ctx := context.Background()
+	policy, err := kv.LoadAppliedBootstrapPolicy(ctx, f.backing, f.identity, index)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return nil // The enclosing checkpoint verifies the unactivated cut.
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	rows, ok := f.backing.(kv.BootstrapMetadataReader)
+	if !ok || f.validateCheckpoint == nil {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	prepared, err := kv.ReadPreparedBootstrapActivation(ctx, rows, f.identity)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return f.validateCheckpoint(rows, prepared, policy, index)
+}
+
 func (f *protectedTSOStateMachine) CaptureOwnerSnapshotAt(index uint64) (raftengine.Snapshot, error) {
 	snap, err := kv.CaptureBootstrapCheckpoint(f.groupDir, f.backing, f.identity, index, f.preparation, f.checkpointCipher, func() (raftengine.Snapshot, error) {
+		if err := f.validateTSOCheckpoint(index); err != nil {
+			return nil, err
+		}
 		return f.GuardedTSOStateMachine.CaptureOwnerSnapshotAt(index)
 	})
 	return snap, errors.WithStack(err)

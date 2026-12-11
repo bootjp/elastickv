@@ -400,8 +400,10 @@ message CleanupMigrationRequest {
   // Versioned namespace activation/prejoin control. Never propose until every
   // apply member (including learners) acknowledged support at this ConfChange.
   bytes namespace_admission = 21;
+  // Typed MVCC history retention request. Only the leader collects ACKs.
+  bytes mvcc_history_hold = 22;
   // Prevent a source cleanup from being replayed against a returning owner.
-  uint64 expected_source_group_id = 22;
+  uint64 expected_source_group_id = 23;
 }
 
 message CleanupMigrationResponse {
@@ -410,8 +412,9 @@ message CleanupMigrationResponse {
   uint64 deleted_rows = 3;
   uint64 deleted_bytes = 4;
   uint64 scanned_bytes = 5;
+  bytes mvcc_history_hold = 6;
   // A committed logical retirement, not an all-member physical completion ACK.
-  string retirement_id = 6;
+  string retirement_id = 7;
 }
 
 enum MigrationStateProbeKind {
@@ -428,8 +431,9 @@ enum MigrationStateProbeKind {
   MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED = 8;
   MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED = 9;
   MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION = 10;
+  MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD = 11;
   // Bounded, local-only GC authorized exclusively by an existing retirement.
-  MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS = 11;
+  MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS = 12;
 }
 
 message ProbeMigrationStateRequest {
@@ -461,7 +465,8 @@ message ProbeMigrationStateRequest {
   // Canonical, immutable source seal required by the current apply members.
   bytes online_sealed_manifest = 23;
   uint64 redis_fence_read_floor = 24;
-  string retirement_id = 25;
+  bytes mvcc_history_hold = 25;
+  string retirement_id = 26;
 }
 
 message ProbeMigrationStateResponse {
@@ -485,8 +490,14 @@ message ProbeMigrationStateResponse {
   // Resume nonce for this job's capture session before ownership activation.
   string online_source_generation = 14;
   uint64 redis_fence_read_floor = 15;
+  uint64 mvcc_history_replica = 16;
+  uint64 mvcc_history_prepare_index = 17;
+  uint64 mvcc_history_pending_ts = 18;
+  uint64 mvcc_history_retained_ts = 19;
+  bytes mvcc_reclamation_generation = 20;
+  uint64 mvcc_reclamation_delete_index = 21;
   // Durable row-generation activation, not merely local binary support.
-  bool version_adoption_active = 16;
+  bool version_adoption_active = 22;
 }
 
 message IssueMigrationTimestampRequest {

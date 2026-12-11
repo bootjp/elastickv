@@ -116,7 +116,7 @@ func TestOwnerSnapshotEncryptedAdoptedCut(t *testing.T) {
 		ref := st.db.NewSnapshot()
 		defer func() { require.NoError(t, ref.Close()) }()
 		var b bytes.Buffer
-		require.NoError(t, writePebbleSnapshotEntries(ref, &b))
+		require.NoError(t, st.keys.writePebbleSnapshotEntries(ref, &b))
 		return b.Bytes()
 	}
 	wantRows := rows(src)

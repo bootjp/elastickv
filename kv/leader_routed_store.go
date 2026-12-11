@@ -196,12 +196,14 @@ func (s *LeaderRoutedStore) proxyRawScanAtWithReadFence(
 	cli := pb.NewRawKVClient(conn)
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	keysOnly := reverse && reverseKeyRowsOnly(ctx)
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
 		Ts:                 ts,
 		Reverse:            reverse,
+		KeysOnly:           keysOnly,
 		ReadRouteVersion:   readRouteVersion,
 		RouteStart:         bytes.Clone(routeStart),
 		RouteEnd:           bytes.Clone(routeEnd),
@@ -211,14 +213,7 @@ func (s *LeaderRoutedStore) proxyRawScanAtWithReadFence(
 		return nil, errors.WithStack(err)
 	}
 
-	out := make([]*store.KVPair, 0, len(resp.Kv))
-	for _, kvp := range resp.Kv {
-		out = append(out, &store.KVPair{
-			Key:   bytes.Clone(kvp.Key),
-			Value: bytes.Clone(kvp.Value),
-		})
-	}
-	return out, nil
+	return rawScanResponseRows(resp, keysOnly), nil
 }
 
 func (s *LeaderRoutedStore) proxyRawScanKeysAtWithReadFence(
@@ -242,7 +237,7 @@ func (s *LeaderRoutedStore) proxyRawScanKeysAtWithReadFence(
 	cli := pb.NewRawKVClient(conn)
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawScanAt(ctx, &pb.RawScanAtRequest{
+	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:         start,
 		EndKey:           end,
 		Limit:            int64(limit),
@@ -283,11 +278,14 @@ func (s *LeaderRoutedStore) ScanAtWithReadFence(ctx context.Context, start []byt
 		return s.scanLocalRouteFilteredAt(ctx, start, end, limit, readTS, reverse, routeStart, routeEnd)
 	}
 	if reverse {
-		kvs, err := s.local.ReverseScanAt(ctx, start, end, limit, readTS)
-		return kvs, errors.WithStack(err)
+		return localReverseScanRows(ctx, s.local, start, end, limit, readTS)
 	}
 	kvs, err := s.local.ScanAt(ctx, start, end, limit, readTS)
 	return kvs, errors.WithStack(err)
+}
+
+func (s *LeaderRoutedStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts ReverseKeyScanOptions) ([]*store.KVPair, error) {
+	return s.ScanAtWithReadFence(withReverseKeyRows(ctx), start, end, limit, ts, true, opts.GroupID, opts.ReadRouteVersion, opts.RouteStart, opts.RouteEnd)
 }
 
 func (s *LeaderRoutedStore) scanLocalRouteFilteredAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64, reverse bool, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
@@ -301,7 +299,7 @@ func (s *LeaderRoutedStore) scanLocalRouteFilteredAt(ctx context.Context, start 
 			err error
 		)
 		if reverse {
-			kvs, err = s.local.ReverseScanAt(ctx, scanStart, scanEnd, batchLimit, ts)
+			kvs, err = localReverseScanRows(ctx, s.local, scanStart, scanEnd, batchLimit, ts)
 		} else {
 			kvs, err = s.local.ScanAt(ctx, scanStart, scanEnd, batchLimit, ts)
 		}

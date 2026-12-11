@@ -82,8 +82,9 @@ func (e *Engine) recordSnapshotConfiguration(plan configApplyPlan) error {
 	if err := e.snapshotConfigurations.record(plan.index, &plan.confState); err != nil {
 		return err
 	}
-	if e.storagePipeline == nil && len(previous) > 0 && plan.index > previous[len(previous)-1].index {
+	if len(previous) > 0 && plan.index > previous[len(previous)-1].index {
 		e.recordSnapshotMemberChanges(plan.index, previous[len(previous)-1].state, &plan.confState)
+		e.learnerRequestTerm = 0
 	}
 	if e.storagePipeline == nil {
 		// Synchronous capture always runs at the current applied prefix and

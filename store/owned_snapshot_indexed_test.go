@@ -78,6 +78,32 @@ func requireIndexedCut(t *testing.T, db *pebbleStore) {
 	require.Equal(t, "cut", string(v))
 }
 
+func TestOwnedSnapshotV2PinnedWatermark(t *testing.T) {
+	for name, sst := range map[string]bool{"native": false, "sst-enabled": true} {
+		t.Run(name, func(t *testing.T) {
+			src := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			src.sstIngestSnapshots = sst
+			key := []byte("row")
+			require.NoError(t, src.PutAt(t.Context(), key, []byte("before"), 12, 0))
+			pin, err := src.CaptureOwnerSnapshotAt(7)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, pin.Close()) })
+			require.NoError(t, src.PutAt(t.Context(), key, []byte("after"), 15, 0))
+			var out bytes.Buffer
+			_, err = pin.WriteTo(&out)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, out.Len(), 16)
+			require.Equal(t, pebbleSnapshotV2Magic[:], out.Bytes()[:8])
+			require.Equal(t, uint64(12), binary.LittleEndian.Uint64(out.Bytes()[8:16]))
+			dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			require.NoError(t, dst.Restore(&out))
+			got, err := dst.GetAt(t.Context(), key, 15)
+			require.NoError(t, err)
+			require.Equal(t, []byte("before"), got)
+		})
+	}
+}
+
 func TestIndexedOwnerSnapshotApplyAndExport(t *testing.T) {
 	src, fs, release := newRaftDataWALSyncStore(t)
 	src.sstIngestSnapshots = true
