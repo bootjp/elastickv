@@ -23,13 +23,23 @@ func TestExternalSnapshotRejectsCleartextLabelledEnvelopeWithoutDestinationCiphe
 	// The catalog delta and route codecs legitimately share an envelope-like
 	// prefix. Only records whose embedded ID matches the physical key qualify.
 	deltaKey := binary.BigEndian.AppendUint64([]byte("!dist|delta|"), 2)
-	delta := make([]byte, 25+encryption.TagSize)
+	delta := make([]byte, 25+17)
 	delta[0] = 1
 	binary.BigEndian.PutUint64(delta[1:9], 1)
 	binary.BigEndian.PutUint64(delta[9:17], 2)
+	binary.BigEndian.PutUint64(delta[17:25], 1)
+	delta[25] = 2 // delete mutation, followed by its route ID and zero payload length
+	binary.BigEndian.PutUint64(delta[26:34], 1)
 	require.True(t, isKnownPlaintextCatalogRecord(encodeKey(deltaKey, 3), delta))
 	binary.BigEndian.PutUint64(delta[9:17], 3)
 	require.False(t, isKnownPlaintextCatalogRecord(encodeKey(deltaKey, 3), delta))
+	routeEnvelope, err := (&encryption.Envelope{Version: encryption.EnvelopeVersionV2, KeyID: 1,
+		Body: make([]byte, encryption.TagSize+64)}).Encode()
+	require.NoError(t, err)
+	routeID := binary.BigEndian.Uint64(routeEnvelope[1:9])
+	routeKey := binary.BigEndian.AppendUint64([]byte("!dist|route|"), routeID)
+	require.False(t, isKnownPlaintextCatalogRecord(encodeKey(routeKey, 3), routeEnvelope),
+		"matching route ID alone must not exempt a ciphertext envelope")
 }
 
 func TestExternalSnapshotEncryptedPebbleBoundary(t *testing.T) {

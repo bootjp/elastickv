@@ -284,7 +284,8 @@ func isKnownCatalogDelta(key, value []byte) bool {
 	version := binary.BigEndian.Uint64(key[len(prefix):])
 	previous := binary.BigEndian.Uint64(value[1 : 1+versionSize])
 	return version != 0 && previous == version-1 &&
-		binary.BigEndian.Uint64(value[1+versionSize:1+2*versionSize]) == version
+		binary.BigEndian.Uint64(value[1+versionSize:1+2*versionSize]) == version &&
+		validCatalogDeltaValue(value)
 }
 
 func isKnownCatalogRoute(key, value []byte) bool {
@@ -298,8 +299,9 @@ func isKnownCatalogRoute(key, value []byte) bool {
 		len(value) < headerSize || value[0] < 1 || value[0] > maxVersion {
 		return false
 	}
-	return binary.BigEndian.Uint64(key[len(prefix):]) != 0 &&
-		binary.BigEndian.Uint64(value[1:1+versionSize]) == binary.BigEndian.Uint64(key[len(prefix):])
+	id := binary.BigEndian.Uint64(key[len(prefix):])
+	return id != 0 && binary.BigEndian.Uint64(value[1:1+versionSize]) == id &&
+		validCatalogRouteValue(value, id)
 }
 
 func validateExternalMigrationRow(key, value []byte) error {
