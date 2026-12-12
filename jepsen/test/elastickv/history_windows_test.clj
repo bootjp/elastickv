@@ -15,3 +15,14 @@
                   (when-not (:required op) [state (dissoc remaining id)]))]
     (is (false? (binding [windows/*candidate-budget* 5000]
                   (windows/serial-witness actions advance))))))
+
+(deftest preferred-read-can-wait-for-a-mutation
+  (let [actions [{:start 0 :end 2 :write true}
+                 {:start 0 :end 3 :read 1}]
+        advance (fn [state remaining [id op]]
+                  (cond
+                    (:write op) [(assoc state :value 1) (dissoc remaining id)]
+                    (= (:read op) (:value state)) [state (dissoc remaining id)]))]
+    (is (true? (windows/serial-witness actions advance :read)))
+    (is (false? (windows/serial-witness
+                  (assoc-in actions [1 :read] 2) advance :read)))))
