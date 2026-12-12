@@ -2,10 +2,12 @@ package etcd
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -424,6 +426,16 @@ func makeMVCCInstallSnapshot(t *testing.T, dir string, activation store.MVCCActi
 	}))
 	require.NoError(t, source.PutAt(t.Context(), []byte("key"), []byte("received"), 2, 0))
 	for _, request := range requests {
+		change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(request.Peer)})
+		require.NoError(t, err)
+		identity := raftengine.NewAppliedEntryIdentity(request.AddedIndex, term, int32(raftpb.EntryConfChange), change)
+		body, err := json.Marshal(identity)
+		require.NoError(t, err)
+		key := []byte(store.RaftControlReceiptKeyPrefix + "mvcc/learner-add-identity/v1/" + strconv.FormatUint(request.Peer, 10))
+		metadata := testutil.RequireType[store.RaftControlMetadataStore](t, source)
+		require.NoError(t, replay.ApplyRaftEntry(t.Context(), request.AddedIndex, func(ctx context.Context) error {
+			return metadata.StageRaftControlMetadata(ctx, key, body)
+		}))
 		writePendingLearnerRequest(t, source, snapshotCrashIndex, request)
 	}
 	clock := kv.NewHLC()

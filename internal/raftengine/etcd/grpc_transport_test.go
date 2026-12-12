@@ -49,6 +49,59 @@ func TestTransportContextPreservesExistingDeadline(t *testing.T) {
 	require.Equal(t, parentDeadline, deadline)
 }
 
+func TestSnapshotRejectsLearnerHeaderBeforeReceiveSlotAndSpool(t *testing.T) {
+	t.Parallel()
+	f := newMVCCPromotionTestFixture(t)
+	receiver := f.node(t, 1, 1, f.before, nil)
+	message := raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), From: uint64Ptr(3), To: uint64Ptr(1),
+		Snapshot: &raftpb.Snapshot{Metadata: testSnapshotMetadata(2, 1, f.before.Voters)}}
+	wire, err := f.auth[3].signFrame(message, mvccPeerWireContext{
+		Participation: mvccPeerParticipation{From: f.request.Participation}, Payload: [32]byte{1},
+	})
+	require.NoError(t, err)
+	header, err := snapshotMessageHeader(wire)
+	require.NoError(t, err)
+	transport := NewGRPCTransport(nil)
+	spoolDir := t.TempDir()
+	transport.SetSpoolDir(spoolDir)
+	transport.SetFSMSnapDir(t.TempDir())
+	transport.SetSnapshotPreflight(func(ctx context.Context, metadata raftpb.Message) error {
+		_, err := receiver.verifyMVCCPeerContext(ctx, metadata)
+		return err
+	})
+	stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{
+		{Metadata: header}, {Chunk: []byte("payload must remain unread"), Final: true},
+	}}
+	require.ErrorIs(t, transport.SendSnapshot(stream), errMVCCPeerParticipation)
+	require.Equal(t, 1, stream.index)
+	files, err := os.ReadDir(spoolDir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestSnapshotRejectsSignedFollowerResponseAsHeader(t *testing.T) {
+	t.Parallel()
+	f := newMVCCPromotionTestFixture(t)
+	response := raftpb.Message{Type: messageTypePtr(raftpb.MsgHeartbeatResp), From: uint64Ptr(3), To: uint64Ptr(1)}
+	wire, err := f.auth[3].signFrame(response, mvccPeerWireContext{
+		Participation: mvccPeerParticipation{From: f.request.Participation},
+	})
+	require.NoError(t, err)
+	header, err := proto.Marshal(&wire)
+	require.NoError(t, err)
+	transport := NewGRPCTransport(nil)
+	spoolDir := t.TempDir()
+	transport.SetSpoolDir(spoolDir)
+	stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{
+		{Metadata: header}, {Chunk: []byte("payload must remain unread"), Final: true},
+	}}
+	require.ErrorIs(t, transport.SendSnapshot(stream), errSnapshotMetadataNil)
+	require.Equal(t, 1, stream.index)
+	files, err := os.ReadDir(spoolDir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
 func TestSplitSnapshotMessageReusesClonedPayload(t *testing.T) {
 	t.Parallel()
 	msg := raftpb.Message{

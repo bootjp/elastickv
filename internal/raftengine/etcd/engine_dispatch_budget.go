@@ -12,22 +12,39 @@ const outboundCapacityFactor = 2
 // Reserve before copying payloads. A queue handoff, an RPC return or a retained
 // completion report is not retirement: Close follows the last dispatch use.
 func (e *Engine) tryPrepareOwnedDispatchRequest(message raftpb.Message) (dispatchRequest, bool) {
+	return e.tryOwnDispatchRequest(dispatchRequest{msg: message})
+}
+
+func (e *Engine) tryOwnDispatchRequest(request dispatchRequest) (dispatchRequest, bool) {
+	message := request.msg
 	if e.storagePipeline == nil {
-		return prepareDispatchRequest(message), true
+		request.msg = cloneDispatchMessage(message)
+		return request, true
 	}
 	p := e.storagePipeline
 	budget := p.outboundBulk
 	if isPriorityMsg(message.GetType()) || message.GetType() == raftpb.MsgAppResp {
 		budget = p.outboundControl
 	}
-	permit, err := budget.tryAcquire(outboundDispatchBytes(&message))
+	bytes := pipelineAddBytes(outboundDispatchBytes(&message), outboundPromotionBytes(request))
+	permit, err := budget.tryAcquire(bytes)
 	if err != nil {
 		return dispatchRequest{}, false
 	}
-	request := dispatchRequest{permit: permit}
+	request.permit = permit
 	e.pinDispatchSnapshot(&request, message)
 	request.msg = cloneDispatchMessage(message)
 	return request, true
+}
+
+func outboundPromotionBytes(request dispatchRequest) uint64 {
+	const sliceHeaderBytes = 3 * pipelinePointerBytes
+	bytes := pipelineArrayBytes(cap(request.promotionGrants), sliceHeaderBytes)
+	bytes = pipelineAddBytes(bytes, uint64(len(request.promotionProof))*outboundCapacityFactor)
+	for _, grant := range request.promotionGrants {
+		bytes = pipelineAddBytes(bytes, uint64(len(grant))*outboundCapacityFactor)
+	}
+	return bytes
 }
 
 func (e *Engine) pinDispatchSnapshot(request *dispatchRequest, message raftpb.Message) {

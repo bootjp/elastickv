@@ -29,7 +29,11 @@ type protectedLearnerAdmin struct {
 }
 
 func (e *Engine) UsesProtectedMembership() bool {
-	return e != nil && e.recoveredIdentity != nil
+	return e != nil && e.recoveredIdentity != nil && !e.unprotectedLearnerIdentity
+}
+
+func hasUnprotectedLearnerWALIdentity(j *mvccWALJournal) bool {
+	return j != nil && j.current.Enrollment.Peer != 0 && j.current.Protected == (WALIdentity{})
 }
 
 func (e *Engine) addProtectedLearner(ctx context.Context, id, address string, prevIndex uint64) (uint64, error) {

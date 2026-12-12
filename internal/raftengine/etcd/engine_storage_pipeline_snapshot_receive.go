@@ -302,6 +302,9 @@ func (e *Engine) finishPipelinePublishedSnapshot(plan *pipelineSnapshotPlan, sta
 	if err := e.flushPublishedSnapshotDisk(); err != nil {
 		return err
 	}
+	if err := e.refreshMVCCSenderCutoverAfterSnapshot(context.Background()); err != nil {
+		return err
+	}
 	return e.completePipelineSnapshotRecovery()
 }
 

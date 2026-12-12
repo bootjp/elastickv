@@ -161,7 +161,11 @@ func (p *engineStoragePipeline) executePipelineConfiguration(task *pipelineTask,
 	if err != nil {
 		return err
 	}
-	if err := recordNamespaceConfiguration(task.configEnv.fsm, plan.index, plan.confState); err != nil {
+	fsm := task.configEnv.fsm
+	clear := (&Engine{fsm: fsm}).deliverApplyIdentity(*entry, entry.GetData())
+	err = recordNamespaceConfigurationWithPromotion(fsm, plan.index, plan.confState, plan.promotion)
+	clear()
+	if err != nil {
 		return err
 	}
 	request := pipelineConfigurationRequest{task: task, plan: plan}

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
@@ -20,6 +21,30 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
+
+func TestExternalV1RestoreSelectsLogicalHistoryProposalMode(t *testing.T) {
+	ctx := t.Context()
+	source, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, source.Close()) }()
+	require.NoError(t, source.PutAt(ctx, []byte("history"), []byte("value"), 10, 0))
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	var body bytes.Buffer
+	_, err = snapshot.WriteTo(&body)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.Close())
+	destination, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, destination.Close()) }()
+	restorer := testutil.RequireType[store.ExternalSnapshotRestorer](t, destination)
+	require.NoError(t, restorer.RestoreExternal(ctx, bytes.NewReader(body.Bytes())))
+	internal := NewInternalWithEngine(nil, nil, nil, nil, WithInternalStore(destination))
+	activation, logical, err := internal.readMVCCHistoryMode(ctx)
+	require.NoError(t, err)
+	require.True(t, logical)
+	require.Zero(t, activation, "the new lineage must activate separately")
+}
 
 func TestActivatedHistoryPromotionRPCUsesLogicalOrder(t *testing.T) {
 	ctx := t.Context()

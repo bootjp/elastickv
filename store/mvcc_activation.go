@@ -32,6 +32,24 @@ type MVCCActivationStore interface {
 	StageMVCCActivation(context.Context, MVCCActivation) error
 }
 
+// MVCCHistoryRuleReader reports the effective key-history semantics after an
+// external restore, even before the destination lineage commits activation.
+type MVCCHistoryRuleReader interface {
+	ReadMVCCHistoryLogicalRules(context.Context) (bool, error)
+}
+
+func (s *pebbleStore) ReadMVCCHistoryLogicalRules(ctx context.Context) (bool, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, errors.WithStack(err)
+	}
+	return s.usesLogicalMVCCRules(), nil
+}
+
 func (a MVCCActivation) valid() bool {
 	return a.Index > a.ConfigurationIndex && a.ConfigurationIndex != 0 && a.Term != 0 &&
 		a.Lineage != [16]byte{} && a.EntryDigest != [32]byte{}

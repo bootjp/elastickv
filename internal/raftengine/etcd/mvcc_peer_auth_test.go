@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
+	etcdraft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -111,6 +113,137 @@ func TestMVCCWaitingLearnerChecksVoterAtIngressAndStep(t *testing.T) {
 	require.ErrorIs(t, learner.admitTransportMessage(t.Context(), wire), errMVCCPeerParticipation)
 	require.Empty(t, learner.stepCh)
 	require.ErrorIs(t, learner.stepAdmittedMessage(&wire), errMVCCPeerParticipation)
+}
+
+func TestMVCCEnrolledLearnerCannotInitiateVoterTraffic(t *testing.T) {
+	t.Parallel()
+	request := raftengine.LearnerSnapshotRequest{Group: 7, Peer: 2, Lineage: [16]byte{3},
+		Participation: [32]byte{8}, AddedIndex: 1, Minimum: 1}
+	voter, learner := waitingLearnerPeerKeys(t, request)
+	storage := promotionTestStorage(t, 1, &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}})
+	raw := promotionTestRawNode(t, 1, 1, storage)
+	e := &Engine{nodeID: 1, storage: storage, rawNode: raw, peerMVCCAuth: voter,
+		stepCh: make(chan raftpb.Message, 1)}
+	e.mvccPeerView.Store(&mvccPeerParticipationView{members: map[uint64]raftengine.LearnerSnapshotRequest{
+		1: {Group: 7, Peer: 1, Lineage: [16]byte{3}, Participation: [32]byte{7}},
+		2: request,
+	}})
+	message := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(2),
+		To: proto.Uint64(1), Term: proto.Uint64(2)}
+	wire, err := learner.sign(message, mvccPeerParticipation{From: request.Participation, To: [32]byte{7}}, [32]byte{})
+	require.NoError(t, err)
+	require.ErrorIs(t, e.admitTransportMessage(t.Context(), wire), errMVCCPeerParticipation)
+	require.Empty(t, e.stepCh)
+	require.ErrorIs(t, e.stepAdmittedMessage(&wire), errMVCCPeerParticipation)
+}
+
+func TestMVCCSignedLearnerReplicationResponsesReachRawNode(t *testing.T) {
+	t.Parallel()
+	request := raftengine.LearnerSnapshotRequest{Group: 7, Peer: 2, Lineage: [16]byte{3},
+		Participation: [32]byte{8}, AddedIndex: 1, Minimum: 1}
+	voter, learner := waitingLearnerPeerKeys(t, request)
+	for _, kind := range []raftpb.MessageType{raftpb.MsgHeartbeatResp, raftpb.MsgAppResp} {
+		t.Run(kind.String(), func(t *testing.T) {
+			storage := promotionTestStorage(t, 1, &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}})
+			raw := promotionTestRawNode(t, 1, 1, storage)
+			require.NoError(t, raw.Campaign())
+			for raw.HasReady() {
+				advancePromotionTestReady(t, raw, storage)
+			}
+			require.Equal(t, etcdraft.StateLeader, raw.BasicStatus().RaftState)
+			require.False(t, raw.Status().Progress[2].RecentActive)
+			e := &Engine{nodeID: 1, rawNode: raw, peerMVCCAuth: voter, stepCh: make(chan raftpb.Message, 1)}
+			e.mvccPeerView.Store(&mvccPeerParticipationView{members: map[uint64]raftengine.LearnerSnapshotRequest{2: request}})
+			response := raftpb.Message{Type: kind.Enum(), From: proto.Uint64(2), To: proto.Uint64(1),
+				Term: proto.Uint64(raw.BasicStatus().GetTerm())}
+			if kind == raftpb.MsgAppResp {
+				response.Index = proto.Uint64(1)
+			}
+			wire, err := learner.sign(response, mvccPeerParticipation{From: request.Participation}, [32]byte{})
+			require.NoError(t, err)
+			require.NoError(t, e.admitTransportMessage(t.Context(), wire))
+			require.Len(t, e.stepCh, 1)
+			queued := <-e.stepCh
+			require.NoError(t, e.stepAdmittedMessage(&queued))
+			progress := raw.Status().Progress[2]
+			require.True(t, progress.IsLearner)
+			require.True(t, progress.RecentActive)
+			require.Equal(t, response.GetIndex(), progress.Match)
+		})
+	}
+}
+
+func TestRaftPromotedLearnerCanWinElectionWithLaggingVoter(t *testing.T) {
+	t.Parallel()
+	// The old leader (1) committed the entry on {1,2} and informed learner 3
+	// before failing. Voter 2 has the entry but has yet to learn its commit.
+	lagging := promotionTestStorage(t, 1, &raftpb.ConfState{Voters: []uint64{1, 2}, Learners: []uint64{3}})
+	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(3)})
+	require.NoError(t, err)
+	require.NoError(t, lagging.Append([]*raftpb.Entry{{Type: raftpb.EntryConfChange.Enum(),
+		Index: proto.Uint64(2), Term: proto.Uint64(1), Data: change}}))
+	follower := promotionTestRawNode(t, 2, 1, lagging)
+	require.Contains(t, follower.Status().Config.Learners, uint64(3))
+	require.Equal(t, uint64(1), follower.BasicStatus().GetCommit())
+
+	// The promoted member can restart from a snapshot beyond the promotion.
+	promoted := promotionTestStorage(t, 3, &raftpb.ConfState{Voters: []uint64{1, 2, 3}})
+	_, err = promoted.Entries(2, 3, 0)
+	require.ErrorIs(t, err, etcdraft.ErrCompacted)
+	candidate := promotionTestRawNode(t, 3, 3, promoted)
+	require.NoError(t, candidate.Campaign())
+	for _, round := range []struct{ request, response raftpb.MessageType }{
+		{raftpb.MsgPreVote, raftpb.MsgPreVoteResp},
+		{raftpb.MsgVote, raftpb.MsgVoteResp},
+	} {
+		vote := promotionTestReadyMessage(t, candidate, promoted, round.request, 2)
+		require.NoError(t, follower.Step(vote))
+		response := promotionTestReadyMessage(t, follower, lagging, round.response, 3)
+		require.False(t, response.GetReject())
+		require.NoError(t, candidate.Step(response))
+	}
+	require.Equal(t, etcdraft.StateLeader, candidate.BasicStatus().RaftState)
+	require.Contains(t, follower.Status().Config.Learners, uint64(3))
+}
+
+func promotionTestStorage(t *testing.T, index uint64, conf *raftpb.ConfState) *etcdraft.MemoryStorage {
+	t.Helper()
+	storage := etcdraft.NewMemoryStorage()
+	require.NoError(t, storage.ApplySnapshot(&raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(index), Term: proto.Uint64(1), ConfState: conf,
+	}}))
+	require.NoError(t, storage.SetHardState(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(index)}))
+	return storage
+}
+
+func promotionTestRawNode(t *testing.T, id, applied uint64, storage *etcdraft.MemoryStorage) *etcdraft.RawNode {
+	t.Helper()
+	raw, err := etcdraft.NewRawNode(&etcdraft.Config{ID: id, Applied: applied, Storage: storage,
+		ElectionTick: defaultElectionTick, HeartbeatTick: defaultHeartbeatTick,
+		MaxInflightMsgs: defaultMaxInflightMsg, MaxSizePerMsg: defaultMaxSizePerMsg, PreVote: true, CheckQuorum: true})
+	require.NoError(t, err)
+	return raw
+}
+
+func promotionTestReadyMessage(t *testing.T, node *etcdraft.RawNode, storage *etcdraft.MemoryStorage,
+	kind raftpb.MessageType, to uint64,
+) *raftpb.Message {
+	t.Helper()
+	messages := advancePromotionTestReady(t, node, storage)
+	i := slices.IndexFunc(messages, func(m *raftpb.Message) bool { return m.GetType() == kind && m.GetTo() == to })
+	require.NotEqual(t, -1, i)
+	return messages[i]
+}
+
+func advancePromotionTestReady(t *testing.T, node *etcdraft.RawNode, storage *etcdraft.MemoryStorage) []*raftpb.Message {
+	t.Helper()
+	rd := node.Ready()
+	require.NoError(t, storage.Append(rd.Entries))
+	if !etcdraft.IsEmptyHardState(rd.HardState) {
+		require.NoError(t, storage.SetHardState(rd.HardState))
+	}
+	node.Advance(rd)
+	return rd.Messages
 }
 
 func TestMVCCSignedRaftFrameCodecProperty(t *testing.T) {

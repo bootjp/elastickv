@@ -146,7 +146,8 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		if mode == "cut-install" {
 			backend = waitingLearnerPowerCutStore{testutil.RequireType[waitingLearnerSnapshotStore](t, st)}
 		}
-		fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify)
+		fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify,
+			kv.WithMVCCActivationAuthorizer(func(context.Context, kv.MVCCActivationCommand) error { return nil }))
 		cfg := OpenConfig{GroupID: request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
 			Peers:   []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}, {NodeID: 2, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner}},
 			DataDir: dir, StateMachine: fsm, JoinAsLearner: join, directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: follower, asyncMVCCStorage: asynchronous}
@@ -199,7 +200,7 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		return
 	}
 	engine, st = restartFreshLearnerAsVoter(t, engine, st, open, leader, request, appendMessage)
-	checkLearnerRestartedAsVoter(t, engine)
+	checkLearnerRestartedAsVoter(t, engine, request)
 }
 
 func replaceWaitingLearnerFSM(t *testing.T, dir string, request raftengine.LearnerSnapshotRequest, activation raftengine.AppliedEntryIdentity) {
@@ -270,18 +271,44 @@ func restartFreshLearnerAsVoter(t *testing.T, engine *Engine, st store.MVCCStore
 	require.NoError(t, err)
 	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
 	require.Eventually(t, func() bool { return engine.AppliedIndex() == snapshotCrashIndex+2 }, mvccLearnerTestWait, 10*time.Millisecond)
+	fsm := testutil.RequireType[raftengine.MVCCLearnerPromotionStateMachine](t, engine.fsm)
+	receipt, found, err := fsm.MVCCLearnerPromotionReceipt(t.Context(), request.Peer)
+	require.NoError(t, err)
+	require.True(t, found)
+	grant, err := SignMVCCUnprotectedLearnerPromotionCertificate(leader.promotionStatement(receipt, 1), leader.key)
+	require.NoError(t, err)
+	ack := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(request.Peer),
+		Term: proto.Uint64(4), Commit: proto.Uint64(snapshotCrashIndex + 2)}
+	withGrant, err := leader.signFrame(ack, mvccPeerWireContext{Participation: mvccPeerParticipation{To: request.Participation}, Grants: [][]byte{grant}})
+	require.NoError(t, err)
+	require.NoError(t, engine.handleTransportMessage(t.Context(), withGrant))
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(engine.mvccPromotionProofPath(request.Peer))
+		return err == nil
+	}, mvccLearnerTestWait, 10*time.Millisecond)
 	require.NoError(t, engine.Close())
 	require.NoError(t, st.Close())
 
 	return open(false)
 }
 
-func checkLearnerRestartedAsVoter(t *testing.T, engine *Engine) {
+func checkLearnerRestartedAsVoter(t *testing.T, engine *Engine, request raftengine.LearnerSnapshotRequest) {
 	t.Helper()
 	require.NoError(t, engine.WaitStarted(t.Context()))
+	require.False(t, engine.UsesProtectedMembership(), "unprotected learner's synthetic WAL identity is not a protected roster")
 	require.True(t, slices.ContainsFunc(engine.currentConfiguration().Servers, func(server raftengine.Server) bool {
 		return server.ID == "n2" && server.Suffrage == SuffrageVoter
 	}))
+	// Dispatch capture is owner-only while running. Stop the owner before
+	// asserting the durable restarted role and promotion proof directly.
+	require.NoError(t, engine.Close())
+	message := raftpb.Message{Type: raftpb.MsgPreVote.Enum(), From: proto.Uint64(engine.nodeID),
+		To: proto.Uint64(1), Term: proto.Uint64(engine.Status().Term + 1)}
+	participation, err := engine.captureMVCCParticipation(message)
+	require.NoError(t, err)
+	require.Equal(t, request.Participation, participation.From)
+	require.NoError(t, engine.captureMVCCDispatch(&dispatchRequest{msg: message}),
+		"restarted voter must be able to send election traffic after promotion")
 }
 
 const mvccLearnerTestWait = 15 * time.Second

@@ -70,6 +70,50 @@ func (f *kvFSM) VerifyMVCCLearnerCompletion(ctx context.Context, proof raftengin
 	return nil
 }
 
+// PreflightMVCCLearnerCompletion rejects replay and unrelated signed installs
+// before they can consume quorum WAL bandwidth. Apply still repeats every
+// check against the state at the committed log position.
+func (f *kvFSM) PreflightMVCCLearnerCompletion(ctx context.Context, proof raftengine.LearnerSnapshotCompletion) error {
+	if err := f.VerifyMVCCLearnerCompletion(ctx, proof); err != nil {
+		return err
+	}
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	reader, ok := f.store.(raftengine.AppliedIndexReader)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	applied, present, err := reader.LastAppliedIndex()
+	if err != nil || !present || proof.Index > applied {
+		return errors.Join(ErrMVCCLearnerCompletion, err)
+	}
+	return f.preflightMVCCLearnerCompletionState(ctx, metadata, proof)
+}
+
+func (f *kvFSM) preflightMVCCLearnerCompletionState(ctx context.Context, metadata store.RaftControlMetadataStore,
+	proof raftengine.LearnerSnapshotCompletion,
+) error {
+	completed, err := f.readMVCCLearnerCompletions(ctx, metadata)
+	if err != nil {
+		return err
+	}
+	for _, previous := range completed {
+		if previous.Request.Peer == proof.Request.Peer {
+			return errors.WithStack(ErrMVCCLearnerCompletion)
+		}
+	}
+	requests, err := f.PendingLearnerSnapshots(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(requests, proof.Request) {
+		return errors.WithStack(ErrMVCCLearnerCompletion)
+	}
+	return nil
+}
+
 func (f *kvFSM) applyMVCCLearnerCompletion(ctx context.Context, raw []byte) any {
 	proof, matched, err := DecodeMVCCLearnerCompletion(raw)
 	if err != nil || !matched || proof.Index >= f.pendingApplyIdx {
