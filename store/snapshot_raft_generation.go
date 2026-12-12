@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -16,12 +17,18 @@ import (
 // runtime finalization while public store operations are fenced.
 type SnapshotGenerationReader interface {
 	selectedSnapshotMetadataReader
-	encryption.WriterRegistryReader
+	snapshotRegistryReader
 }
 
 type selectedSnapshotReader struct {
 	selectedSnapshotMetadataReader
+	snapshotRegistryReader
+}
+
+type snapshotRegistryReader interface {
 	encryption.WriterRegistryReader
+	// SnapshotWriterRegistry detaches the rows needed for Raft wrap installation.
+	SnapshotWriterRegistry() (encryption.WriterRegistryReader, error)
 }
 
 type selectedSnapshotMetadataReader interface {
@@ -214,7 +221,7 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 	// Verify the selected metadata against the candidate keys before the WAL
 	// receipt authorizes publication of encryption and FSM runtime state.
 	view := s.selectedSnapshotRuntimeView(tail)
-	if err := view.reloadInstalledSnapshot(expected); err != nil {
+	if err := view.loadInstalledSnapshot(expected); err != nil {
 		return err
 	}
 	if err := prepareSelectedSnapshotRuntime(view, tail); err != nil {
@@ -226,12 +233,7 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 	if err := s.finalizeSelectedSnapshotRuntime(view, tail); err != nil {
 		return err
 	}
-	s.versionRetirement.compiler = view.versionRetirement.compiler
-	if err := s.reloadInstalledSnapshotWithCipher(expected, tail.cipher); err != nil {
-		return err
-	}
-	// The selected handle stays private until its final metadata reload succeeds.
-	s.restoreFence = nil
+	s.publishInstalledSnapshot(view)
 	return nil
 }
 
@@ -263,6 +265,41 @@ func (s *pebbleStore) selectedSnapshotRuntimeView(tail *snapshotCandidateTail) *
 		view.versionRetirement.compiler = tail.retirementCompiler
 	}
 	return view
+}
+
+// The Raft wrap installer queries registration evidence after encryption
+// publication. Capture those rows before the WAL receipt.
+type snapshotWriterRegistry map[string][]byte
+
+func (rows snapshotWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) {
+	value, ok := rows[string(key)]
+	return bytes.Clone(value), ok, nil
+}
+
+func (p *pebbleWriterRegistry) SnapshotWriterRegistry() (encryption.WriterRegistryReader, error) {
+	s := p.s
+	if err := s.lockOpenDB(); err != nil {
+		return nil, err
+	}
+	defer s.dbMu.RUnlock()
+	prefix := s.keys.meta(encryption.WriterRegistryPrefix)
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	rows := snapshotWriterRegistry{}
+	for ok := it.First(); ok; ok = it.Next() {
+		key := s.keys.rawMetadata(it.Key())
+		if !isPebbleWriterRegistryKey(key) {
+			continue
+		}
+		value, err := it.ValueAndErr()
+		if err != nil {
+			return nil, errors.Join(err, it.Close())
+		}
+		rows[string(key)] = bytes.Clone(value)
+	}
+	return rows, errors.Join(it.Error(), it.Close())
 }
 
 // Keep lifecycle ownership while releasing the DB and metadata locks around

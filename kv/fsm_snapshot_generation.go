@@ -40,24 +40,85 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	var publishesEncryption bool
-	finalCheckpoint := checkpoint
+	var publishRuntime func() error
 	applyCandidate := func(st store.MVCCStore) error {
-		var err error
-		finalCheckpoint, publishesEncryption, err = f.applySnapshotTailCandidate(st, index, commit, ceiling, cutover, checkpoint, apply)
+		finalCheckpoint, encrypted, err := f.applySnapshotTailCandidate(st, index, commit, ceiling, cutover, checkpoint, apply)
 		if err != nil {
 			return err
 		}
 		return store.SetSnapshotCandidateRuntimePreparer(st, func(selected store.SnapshotGenerationReader) error {
-			f.InvalidateTTLInlineRecoveryProof()
-			return f.restoreSnapshotRuntimeFrom(selected, ceiling, cutover, finalCheckpoint)
+			publishRuntime, err = f.prepareSelectedSnapshotRuntime(selected, ceiling, cutover, finalCheckpoint, encrypted)
+			return err
 		})
 	}
-	finalizeRuntime := func(selected store.SnapshotGenerationReader) error {
-		return f.installReceivedSnapshotRaftWrap(publishesEncryption, selected)
+	finalizeRuntime := func(store.SnapshotGenerationReader) error {
+		if publishRuntime == nil {
+			return errors.New("received snapshot runtime was not prepared")
+		}
+		return publishRuntime()
 	}
 	return errors.WithStack(restorer.RestoreRaftSnapshotCandidateTailChecked(br, index, commit, stamp,
 		applyCandidate, complete, checkpoint, compileMigrationRetirementSelector, finalizeRuntime))
+}
+
+// Read the exchanged generation through its private reader. The live store is
+// only the eventual write target of the pin journal. All clock observations,
+// tracker notifications and control-state changes belong to the probe.
+func (f *kvFSM) prepareSelectedSnapshotRuntime(selected store.SnapshotGenerationReader, ceiling, cutover uint64,
+	checkpoint encryption.SnapshotCheckpoint, encrypted bool,
+) (func() error, error) {
+	probe := &kvFSM{store: f.store, hlc: NewHLC(), shardGroupID: f.shardGroupID,
+		ttlInlineCapabilityDisabled: f.ttlInlineCapabilityDisabled,
+		readTracker:                 NewActiveTimestampTracker(WithActiveTimestampTrackerSweepInterval(0))}
+	var notifyFloor uint64
+	probe.readTracker.SetBackupTimestampFloorObserver(func(ts uint64) { notifyFloor = ts })
+	if err := probe.restoreSnapshotRuntimeFrom(selected, ceiling, cutover, checkpoint); err != nil {
+		return nil, err
+	}
+	var registry encryption.WriterRegistryReader
+	if encrypted {
+		var err error
+		registry, err = selected.SnapshotWriterRegistry()
+		if err != nil {
+			return nil, errors.Wrap(err, "stage received snapshot writer registry")
+		}
+	}
+	return func() error {
+		if err := f.installReceivedSnapshotRaftWrap(registry); err != nil {
+			return err
+		}
+		f.publishSelectedSnapshotRuntime(probe, ceiling, notifyFloor)
+		return nil
+	}, nil
+}
+
+func (f *kvFSM) publishSelectedSnapshotRuntime(probe *kvFSM, ceiling, notifyFloor uint64) {
+	f.InvalidateTTLInlineRecoveryProof()
+	f.ApplySnapshotHeader(ceiling, probe.restoredCutover)
+	f.encryptionCheckpoint = probe.encryptionCheckpoint
+	f.readTracker.ClearBackupPinsForGroup(f.shardGroupID)
+	f.migrationConfigurationIndex.Store(probe.migrationConfigurationIndex.Load())
+	f.migrationNamespaceVersion.Store(probe.migrationNamespaceVersion.Load())
+	f.migrationNamespaceMembers = probe.migrationNamespaceMembers
+	f.prepareEvidenceEnabled.Store(probe.prepareEvidenceEnabled.Load())
+	f.prepareCreationSealed.Store(probe.prepareCreationSealed.Load())
+	f.prepareEvidenceReleaseFloor.Store(probe.prepareEvidenceReleaseFloor.Load())
+	f.prepareEvidenceTimestampFloor.Store(probe.prepareEvidenceTimestampFloor.Load())
+	f.commitTSFenceEnabled.Store(probe.commitTSFenceEnabled.Load())
+	f.backupTimestampFloor.Store(probe.backupTimestampFloor.Load())
+	f.backupFloorLoadErr = nil
+	f.versionRetirementConfigured = probe.versionRetirementConfigured
+	f.versionRetirementLoadErr = nil
+	f.replicatedPins = probe.replicatedPins
+	f.replicatedPinLoadErr = nil
+	f.ttlInlineCapabilityRecorded.Store(probe.ttlInlineCapabilityRecorded.Load())
+	f.ttlInlineCapabilityLoadErr = nil
+	if f.hlc != nil {
+		f.hlc.Observe(probe.hlc.Current())
+	}
+	if notifyFloor != 0 {
+		f.readTracker.observeReplicatedBackupTimestampFloor(notifyFloor)
+	}
 }
 
 func (f *kvFSM) applySnapshotTailCandidate(st store.MVCCStore, index, commit, ceiling, cutover uint64,
@@ -102,15 +163,15 @@ func (f *kvFSM) validateSnapshotTailRuntime(commit uint64) error {
 	return f.validateSnapshotTailCheckpoint(commit)
 }
 
-func (f *kvFSM) installReceivedSnapshotRaftWrap(published bool, selected encryption.WriterRegistryReader) error {
-	if !published {
+func (f *kvFSM) installReceivedSnapshotRaftWrap(registry encryption.WriterRegistryReader) error {
+	if registry == nil {
 		return nil
 	}
 	applier, ok := f.encryption.(*encryption.Applier)
 	if !ok {
 		return nil
 	}
-	return errors.WithStack(applier.InstallPublishedSnapshotRaftWrap(selected))
+	return errors.WithStack(applier.InstallPublishedSnapshotRaftWrap(registry))
 }
 
 // InvalidateSnapshotRuntime fences direct store access after the Raft/FSM

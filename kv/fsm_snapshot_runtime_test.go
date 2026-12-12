@@ -3,8 +3,10 @@ package kv
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -36,6 +38,77 @@ func TestReceivedSnapshotRuntimeReload(t *testing.T) {
 	require.Equal(t, state, fsm.replicatedPins.snapshot())
 	require.Equal(t, uint64(12), fsm.backupTimestampFloor.Load())
 	require.NoError(t, fsm.replicatedPins.reload(t.Context()))
+}
+
+func TestReceivedSnapshotRuntimeWALReceipt(t *testing.T) {
+	source := newSnapshotRuntimeTestFSM(t)
+	source.hlc.SetPhysicalCeiling(200)
+	require.NoError(t, source.RecordAppliedConfiguration(1))
+	require.NoError(t, source.store.PutAt(t.Context(), []byte("selected"), []byte("value"), 30, 0))
+	image := jointRecoverySnapshot(t, source)
+	walFailure := errors.New("injected WAL completion failure")
+	for _, tc := range []struct {
+		name       string
+		receiptErr error
+	}{{"failure", walFailure}, {"success", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSnapshotRuntimeTestFSM(t)
+			f.hlc.SetPhysicalCeiling(100)
+			f.hlc.Observe(5)
+			f.shardGroupID = 7
+			f.readTracker = NewActiveTimestampTracker(WithActiveTimestampTrackerSweepInterval(0))
+			require.NoError(t, f.readTracker.ApplyPinWithDeadlineForGroup(BackupPinID{1}, 7, 5, time.Now().Add(time.Hour)))
+			require.NoError(t, f.InstallTTLInlineRecoveryProof(t.Context(), true, raftengine.NativeConfiguration{}))
+			journal := f.replicatedPins
+			var notifications []uint64
+			f.readTracker.SetBackupTimestampFloorObserver(func(ts uint64) {
+				notifications = append(notifications, ts)
+			})
+			checkPredecessor := func() {
+				t.Helper()
+				require.EqualValues(t, 100, f.hlc.PhysicalCeiling())
+				require.EqualValues(t, 5, f.hlc.Current())
+				require.EqualValues(t, 5, f.readTracker.OldestBackupForGroup(7))
+				require.True(t, f.TTLInlineFenceReady())
+				require.Zero(t, f.AppliedConfigurationIndex())
+				require.Same(t, journal, f.replicatedPins)
+				require.Zero(t, f.backupTimestampFloor.Load())
+				require.Empty(t, notifications)
+			}
+			called := false
+			err := f.RestoreRaftSnapshotGenerationTail(bytes.NewReader(image), 1, 2, []byte("selected"), func(sm raftengine.StateMachine) error {
+				state := replicatedPinStateRecord{Version: replicatedPinStateVersion, AppliedIndex: 2,
+					Pins: replicatedBackupPins{Epoch: 4, WriteTimestampFloor: 12}}
+				raw, err := json.Marshal(state)
+				require.NoError(t, err)
+				writeSnapshotRuntimeControl(t, testutil.RequireType[*kvFSM](t, sm), replicatedPinStateKey, raw, 2)
+				return nil
+			}, func() error {
+				called = true
+				checkPredecessor()
+				return tc.receiptErr
+			})
+			require.True(t, called)
+			if tc.receiptErr != nil {
+				require.ErrorIs(t, err, tc.receiptErr)
+				checkPredecessor()
+				_, err = f.store.GetAt(t.Context(), []byte("selected"), 30)
+				require.ErrorContains(t, err, "requires recovery before serving operations")
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 200, f.hlc.PhysicalCeiling())
+			require.EqualValues(t, 30, f.hlc.Current())
+			require.Zero(t, f.readTracker.OldestBackupForGroup(7))
+			require.False(t, f.TTLInlineFenceReady())
+			require.EqualValues(t, 1, f.AppliedConfigurationIndex())
+			require.EqualValues(t, 12, f.backupTimestampFloor.Load())
+			require.Equal(t, []uint64{12}, notifications)
+			value, err := f.store.GetAt(t.Context(), []byte("selected"), 30)
+			require.NoError(t, err)
+			require.Equal(t, []byte("value"), value)
+		})
+	}
 }
 
 func TestReceivedSnapshotRejectsMalformedFinalRuntimeBeforePublication(t *testing.T) {

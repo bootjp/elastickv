@@ -33,6 +33,30 @@ func TestReceivedSnapshotRuntimePublicationFence(t *testing.T) {
 	}
 }
 
+func TestReceivedSnapshotWriterRegistryIsDetached(t *testing.T) {
+	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(keys.comparer().Name, func(t *testing.T) {
+			st := openTestMemComparableStore(t, keys)
+			registry := &pebbleWriterRegistry{s: st}
+			key := encryption.RegistryKey(3, 1)
+			require.NoError(t, registry.SetRegistryRow(key, []byte("selected")))
+			rows, err := registry.SnapshotWriterRegistry()
+			require.NoError(t, err)
+			require.NoError(t, registry.SetRegistryRow(key, []byte("changed")))
+			later := encryption.RegistryKey(3, 2)
+			require.NoError(t, registry.SetRegistryRow(later, []byte("added")))
+
+			value, present, err := rows.GetRegistryRow(key)
+			require.NoError(t, err)
+			require.True(t, present)
+			require.Equal(t, []byte("selected"), value)
+			_, present, err = rows.GetRegistryRow(later)
+			require.NoError(t, err)
+			require.False(t, present)
+		})
+	}
+}
+
 func TestReceivedSnapshotRuntimePreparationPrecedesWALAndEncryption(t *testing.T) {
 	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
 		t.Run(keys.comparer().Name, func(t *testing.T) {

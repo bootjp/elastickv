@@ -4122,41 +4122,39 @@ func commitSnapshotRestoreBackup(storeDir, backupDir string, rollbackSafe bool) 
 }
 
 func (s *pebbleStore) reloadInstalledSnapshot(expected *pebbleSnapshotMetadata) error {
-	return s.reloadInstalledSnapshotWithCipher(expected, nil)
+	view := &pebbleStore{db: s.db, keys: s.keys, cipher: s.cipher, log: s.log,
+		dir: s.dir, encryptionObserver: s.encryptionObserver, versionRetirement: s.versionRetirement}
+	if err := view.loadInstalledSnapshot(expected); err != nil {
+		return err
+	}
+	s.publishInstalledSnapshot(view)
+	return nil
 }
 
-func (s *pebbleStore) reloadInstalledSnapshotWithCipher(expected *pebbleSnapshotMetadata, cipher *encryption.Cipher) error {
-	reader := &pebbleStore{db: s.db, keys: s.keys, cipher: s.cipher, log: s.log,
-		dir: s.dir, encryptionObserver: s.encryptionObserver, versionRetirement: s.versionRetirement}
-	if cipher != nil {
-		// The candidate may contain control records encrypted with a newly
-		// committed DEK; keep that key view private until publication.
-		reader.cipher = cipher
-	}
-	lastCommitTS, minRetainedTS, pendingMinRetainedTS, err := reader.metadataAfterSwap(expected)
+// loadInstalledSnapshot loads all serving metadata into a private view.
+func (s *pebbleStore) loadInstalledSnapshot(expected *pebbleSnapshotMetadata) error {
+	lastCommitTS, minRetainedTS, pendingMinRetainedTS, err := s.metadataAfterSwap(expected)
 	if err != nil {
 		return err
 	}
-	readinessStates, admission, err := reader.readMigrationServingMetadata()
+	readinessStates, admission, err := s.readMigrationServingMetadata()
 	if err != nil {
 		return err
 	}
-	if err := reader.loadVersionRetirements(); err != nil {
+	if err := s.loadVersionRetirements(); err != nil {
 		return err
 	}
-	activation, err := reader.loadMVCCActivationIndex()
+	activation, err := s.loadMVCCActivationIndex()
 	if err != nil {
 		return err
 	}
-	rebased, err := reader.readMVCCRebasedLogicalRules()
+	rebased, err := s.readMVCCRebasedLogicalRules()
 	if err != nil {
 		return err
 	}
-	if err := reader.loadMVCCReclamations(); err != nil {
+	if err := s.loadMVCCReclamations(); err != nil {
 		return err
 	}
-	s.mvccReclamations = reader.mvccReclamations
-	s.mvccReclamationAcks = reader.mvccReclamationAcks
 	s.mvccActivationIndex.Store(activation)
 	s.mvccRebasedLogicalRules.Store(rebased)
 	s.lastCommitTS = lastCommitTS
@@ -4164,8 +4162,20 @@ func (s *pebbleStore) reloadInstalledSnapshotWithCipher(expected *pebbleSnapshot
 	s.pendingMinRetainedTS = pendingMinRetainedTS
 	s.migrationReadinessCache = readinessStates
 	s.migrationAdmission = admission
-	s.versionRetirement = reader.versionRetirement
 	return nil
+}
+
+func (s *pebbleStore) publishInstalledSnapshot(view *pebbleStore) {
+	s.mvccReclamations = view.mvccReclamations
+	s.mvccReclamationAcks = view.mvccReclamationAcks
+	s.mvccActivationIndex.Store(view.mvccActivationIndex.Load())
+	s.mvccRebasedLogicalRules.Store(view.mvccRebasedLogicalRules.Load())
+	s.lastCommitTS = view.lastCommitTS
+	s.minRetainedTS = view.minRetainedTS
+	s.pendingMinRetainedTS = view.pendingMinRetainedTS
+	s.migrationReadinessCache = view.migrationReadinessCache
+	s.migrationAdmission = view.migrationAdmission
+	s.versionRetirement = view.versionRetirement
 }
 
 func (s *pebbleStore) loadMigrationServingMetadata() ([]TargetStagedReadinessState, error) {
