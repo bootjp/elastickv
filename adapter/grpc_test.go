@@ -201,6 +201,22 @@ func TestResolveSequenceMutationAfterUnknownReply(t *testing.T) {
 	}
 }
 
+func TestResolveSequenceMutationDoesNotRetryUnclassifiedError(t *testing.T) {
+	t.Parallel()
+	wantErr := status.Error(codes.Unknown, "Operation outcome unknown")
+	mutations, reads := 0, 0
+	err := resolveSequenceMutation(t.Context(), func() error {
+		mutations++
+		return wantErr
+	}, func() ([]byte, error) {
+		reads++
+		return nil, nil
+	}, []byte("new"))
+	require.ErrorIs(t, err, wantErr)
+	require.Equal(t, 1, mutations)
+	require.Zero(t, reads)
+}
+
 func Test_value_can_be_deleted(t *testing.T) {
 	t.Parallel()
 	nodes, adders, _ := createNode(t, 3)
