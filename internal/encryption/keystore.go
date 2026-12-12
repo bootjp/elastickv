@@ -3,7 +3,9 @@ package encryption
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -26,27 +28,33 @@ type keyEntry struct {
 //
 // Reads on the hot path take a single atomic load and observe an
 // immutable snapshot of the map. Writes (rotation, bootstrap, retire)
-// allocate a new map and CAS it in via atomic.Pointer.Store.
+// serialize on writeMu and publish a new immutable map with an atomic store.
 //
 // Per §10 self-review lens 2: this avoids contending a mutex on the hot
 // path while keeping rotation atomic with respect to readers.
 //
-// Zero-value safety: a `var ks Keystore` (or a nil *Keystore) is
-// degraded but does not panic — read methods (AEAD, DEK, Has, IDs,
-// Len) treat it as the empty keystore, Delete is a no-op, and Set
-// returns ErrNilKeystore for a nil receiver. Always prefer NewKeystore
-// so an unwrap path that needs to install keys reports the wiring
-// mistake immediately.
+// The zero value is an empty Keystore. A nil receiver also reads as
+// empty, ignores Delete, and returns ErrNilKeystore from Set.
 type Keystore struct {
-	snap atomic.Pointer[map[uint32]*keyEntry]
+	writeMu sync.Mutex
+	snap    atomic.Pointer[map[uint32]*keyEntry]
 }
 
 // NewKeystore returns an empty Keystore.
 func NewKeystore() *Keystore {
-	ks := &Keystore{}
-	empty := map[uint32]*keyEntry{}
-	ks.snap.Store(&empty)
-	return ks
+	return &Keystore{}
+}
+
+// snapshotFork seeds a private writer with the same immutable map. This
+// initial store happens before any other goroutine can access the fork.
+func (k *Keystore) snapshotFork() (*Keystore, *map[uint32]*keyEntry) {
+	if k == nil {
+		return nil, nil
+	}
+	base := k.snap.Load()
+	fork := NewKeystore()
+	fork.snap.Store(base)
+	return fork, base
 }
 
 // loadMap returns the current snapshot map, or nil for a nil receiver
@@ -114,8 +122,8 @@ func (k *Keystore) Has(keyID uint32) bool {
 // ErrKeyConflict. Replacing live key bytes for a keyID would render
 // every envelope already persisted under that id undecryptable.
 //
-// A nil receiver returns ErrNilKeystore; zero-value Keystores are
-// rejected at the same boundary as Cipher.
+// A nil receiver returns ErrNilKeystore. The first Set on a zero-value
+// Keystore initializes its map.
 func (k *Keystore) Set(keyID uint32, dek []byte) error {
 	if k == nil {
 		return errors.WithStack(ErrNilKeystore)
@@ -124,28 +132,20 @@ func (k *Keystore) Set(keyID uint32, dek []byte) error {
 	if err != nil {
 		return err
 	}
-	for {
-		cur := k.snap.Load()
-		var src map[uint32]*keyEntry
-		if cur != nil {
-			src = *cur
-		}
-		if done, err := checkExistingEntry(src, keyID, entry); done || err != nil {
-			return err
-		}
-		m := make(map[uint32]*keyEntry, len(src)+1)
-		for id, v := range src {
-			m[id] = v
-		}
-		m[keyID] = entry
-		if k.snap.CompareAndSwap(cur, &m) {
-			return nil
-		}
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	src := k.loadMap()
+	if done, err := checkExistingEntry(src, keyID, entry); done {
+		return err
 	}
+	m := make(map[uint32]*keyEntry, len(src)+1)
+	maps.Copy(m, src)
+	m[keyID] = entry
+	k.snap.Store(&m)
+	return nil
 }
 
 // buildKeyEntry validates keyID/dek and pre-initializes the AEAD.
-// Hoisted out of Set so the CAS retry loop stays cyclomatically simple.
 func buildKeyEntry(keyID uint32, dek []byte) (*keyEntry, error) {
 	if keyID == ReservedKeyID {
 		return nil, errors.WithStack(ErrReservedKeyID)
@@ -171,7 +171,7 @@ func buildKeyEntry(keyID uint32, dek []byte) (*keyEntry, error) {
 // rule. Returns (done=true, nil) if keyID is already present with the
 // same DEK bytes (Set is a no-op), (true, ErrKeyConflict) if it is
 // present with different bytes, or (false, nil) to indicate the
-// caller should proceed with the CAS insert.
+// caller should insert the entry.
 func checkExistingEntry(src map[uint32]*keyEntry, keyID uint32, entry *keyEntry) (bool, error) {
 	existing, ok := src[keyID]
 	if !ok {
@@ -189,24 +189,15 @@ func (k *Keystore) Delete(keyID uint32) {
 	if k == nil {
 		return
 	}
-	for {
-		cur := k.snap.Load()
-		if cur == nil {
-			return
-		}
-		if _, ok := (*cur)[keyID]; !ok {
-			return
-		}
-		m := make(map[uint32]*keyEntry, len(*cur))
-		for id, v := range *cur {
-			if id != keyID {
-				m[id] = v
-			}
-		}
-		if k.snap.CompareAndSwap(cur, &m) {
-			return
-		}
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	src := k.loadMap()
+	if _, ok := src[keyID]; !ok {
+		return
 	}
+	m := maps.Clone(src)
+	delete(m, keyID)
+	k.snap.Store(&m)
 }
 
 // IDs returns a sorted snapshot of all currently-loaded key_ids.

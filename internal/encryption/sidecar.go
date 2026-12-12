@@ -237,7 +237,11 @@ func validateSidecarKey(idStr string, k SidecarKey) error {
 //
 // The temp file is created with mode 0o600 so a stale tmp left behind
 // after a crash is not world-readable.
-func WriteSidecar(path string, sc *Sidecar) (retErr error) {
+func WriteSidecar(path string, sc *Sidecar) error {
+	return writeSidecar(path, sc, syncDir)
+}
+
+func writeSidecar(path string, sc *Sidecar, syncDirectory func(string) error) (retErr error) {
 	if sc == nil {
 		return pkgerrors.New("encryption: WriteSidecar: sc is nil")
 	}
@@ -276,7 +280,10 @@ func WriteSidecar(path string, sc *Sidecar) (retErr error) {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return pkgerrors.Wrapf(err, "encryption: rename %q -> %q", tmpPath, path)
 	}
-	if err := syncDir(dir); err != nil {
+	if syncDirectory == nil {
+		syncDirectory = syncDir
+	}
+	if err := syncDirectory(dir); err != nil {
 		return err
 	}
 	return nil

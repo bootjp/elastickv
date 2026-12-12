@@ -433,11 +433,6 @@ func (t *encryptionRotateOnStartupTask) rotatePurposeIfActive(
 	t.Mu.Lock()
 	t.advanceNextKeyIDLocked(keyID)
 	t.Mu.Unlock()
-	if purpose == pb.RotateDEKRequest_PURPOSE_RAFT && t.RaftEnvelope != nil {
-		if err := t.RaftEnvelope.installRotatedRaftDEK(keyID); err != nil {
-			return errors.Wrap(err, "encryption rotate-on-startup: install rotated raft envelope wrapper")
-		}
-	}
 	t.markPurposeDone(purpose)
 	return nil
 }

@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"os"
@@ -17,18 +16,12 @@ import (
 // runtime finalization while public store operations are fenced.
 type SnapshotGenerationReader interface {
 	selectedSnapshotMetadataReader
-	snapshotRegistryReader
+	encryption.WriterRegistryReader
 }
 
 type selectedSnapshotReader struct {
 	selectedSnapshotMetadataReader
-	snapshotRegistryReader
-}
-
-type snapshotRegistryReader interface {
 	encryption.WriterRegistryReader
-	// SnapshotWriterRegistry detaches the rows needed for Raft wrap installation.
-	SnapshotWriterRegistry() (encryption.WriterRegistryReader, error)
 }
 
 type selectedSnapshotMetadataReader interface {
@@ -46,7 +39,9 @@ type snapshotCandidateTail struct {
 	commit             uint64
 	apply              func(MVCCStore) error
 	cipher             *encryption.Cipher
-	publishEncryption  func() error
+	sidecarChanged     bool
+	checkExchange      func() error
+	onExchange         func()
 }
 
 type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher, uint32) (*encryption.MVCCResealReservation, error)
@@ -110,10 +105,22 @@ func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail *snapshotCandi
 	if !observed.AppliedIndexPresent || observed.AppliedIndex != tail.commit {
 		return nil, errors.New("applied index differs from the snapshot candidate commit")
 	}
+	if err := candidate.prepareSnapshotCandidateWriter(); err != nil {
+		return nil, err
+	}
 	tail.cipher = candidate.cipher
-	tail.publishEncryption = candidate.snapshotTailPublish
+	tail.sidecarChanged = candidate.snapshotSidecarChanged
 	tail.prepareRuntime = candidate.snapshotTailPrepare
+	tail.checkExchange = candidate.snapshotCheckExchange
+	tail.onExchange = candidate.snapshotOnExchange
 	return &observed, nil
+}
+
+func (s *pebbleStore) prepareSnapshotCandidateWriter() error {
+	if s.snapshotPrepareWriter == nil {
+		return nil
+	}
+	return errors.Wrap(s.snapshotPrepareWriter(&pebbleWriterRegistry{s: s}), "prepare candidate Raft writer")
 }
 
 // The stage is either a sibling of the live database or a child of its
@@ -171,8 +178,8 @@ func (f formattedSnapshotMetadata) Get(key []byte) ([]byte, io.Closer, error) {
 func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (retErr error) {
 	parent := filepath.Dir(s.dir)
 	exchange := filepath.Join(parent, atomicdir.SnapshotGenerationSwapDir)
-	if _, err := atomicdir.Lstat(exchange); !errors.Is(err, os.ErrNotExist) {
-		return errors.Join(errors.New("an unresolved FSM snapshot exchange exists"), err)
+	if err := checkSnapshotGenerationExchange(exchange, commit.tail); err != nil {
+		return err
 	}
 	if err := moveRaftSnapshotCandidate(s.dir, candidate, exchange); err != nil {
 		return errors.WithStack(err)
@@ -185,6 +192,7 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := s.exchangeClosedStore(exchange); err != nil {
 		return err
 	}
+	commit.tail.notifyExchanged()
 	// The canonical directory now contains the selected generation. On failure
 	// leave both directories for WAL recovery and retire the live handle.
 	published := false
@@ -209,9 +217,25 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	return nil
 }
 
+func (tail *snapshotCandidateTail) notifyExchanged() {
+	if tail != nil && tail.onExchange != nil {
+		tail.onExchange()
+	}
+}
+
+func checkSnapshotGenerationExchange(exchange string, tail *snapshotCandidateTail) error {
+	if _, err := atomicdir.Lstat(exchange); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(errors.New("an unresolved FSM snapshot exchange exists"), err)
+	}
+	if tail != nil && tail.checkExchange != nil {
+		return errors.Wrap(tail.checkExchange(), "validate received snapshot publication")
+	}
+	return nil
+}
+
 func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
 	tail := commit.tail
-	if tail == nil || (tail.publishEncryption == nil && tail.finalizeRuntime == nil) {
+	if tail == nil {
 		if err := s.reloadInstalledSnapshot(expected); err != nil {
 			return err
 		}
@@ -239,7 +263,7 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 
 func completeSnapshotReceipt(commit *snapshotRestoreCommit, tail *snapshotCandidateTail) error {
 	if err := commit.complete(); err != nil {
-		if tail.publishEncryption != nil {
+		if tail.sidecarChanged {
 			return errors.Join(err, encryption.ErrSidecarBehindRaftLog)
 		}
 		return errors.WithStack(err)
@@ -256,56 +280,21 @@ func prepareSelectedSnapshotRuntime(view *pebbleStore, tail *snapshotCandidateTa
 }
 
 func (s *pebbleStore) selectedSnapshotRuntimeView(tail *snapshotCandidateTail) *pebbleStore {
-	view := &pebbleStore{dir: s.dir, db: s.db, keys: s.keys, cipher: s.cipher,
+	view := &pebbleStore{dir: s.dir, db: s.db, keys: s.keys, cipher: tail.cipher,
 		log: s.log, versionRetirement: s.versionRetirement}
-	if tail.publishEncryption != nil {
-		view.cipher = tail.cipher
-	}
 	if tail.retirementCompiler != nil {
 		view.versionRetirement.compiler = tail.retirementCompiler
 	}
 	return view
 }
 
-// The Raft wrap installer queries registration evidence after encryption
-// publication. Capture those rows before the WAL receipt.
-type snapshotWriterRegistry map[string][]byte
-
-func (rows snapshotWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) {
-	value, ok := rows[string(key)]
-	return bytes.Clone(value), ok, nil
-}
-
-func (p *pebbleWriterRegistry) SnapshotWriterRegistry() (encryption.WriterRegistryReader, error) {
-	s := p.s
-	if err := s.lockOpenDB(); err != nil {
-		return nil, err
-	}
-	defer s.dbMu.RUnlock()
-	prefix := s.keys.meta(encryption.WriterRegistryPrefix)
-	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	rows := snapshotWriterRegistry{}
-	for ok := it.First(); ok; ok = it.Next() {
-		key := s.keys.rawMetadata(it.Key())
-		if !isPebbleWriterRegistryKey(key) {
-			continue
-		}
-		value, err := it.ValueAndErr()
-		if err != nil {
-			return nil, errors.Join(err, it.Close())
-		}
-		rows[string(key)] = bytes.Clone(value)
-	}
-	return rows, errors.Join(it.Error(), it.Close())
-}
-
 // Keep lifecycle ownership while releasing the DB and metadata locks around
 // callbacks. Encryption callbacks may synchronously check the public store,
 // which must fail closed. Only the private reader can access the selected DB.
 func (s *pebbleStore) finalizeSelectedSnapshotRuntime(view *pebbleStore, tail *snapshotCandidateTail) error {
+	if tail.finalizeRuntime == nil {
+		return nil
+	}
 	s.finalizingSnapshot.Store(true)
 	s.restoreFence = errPebbleSnapshotFinalizing
 	s.db = nil
@@ -321,38 +310,35 @@ func (s *pebbleStore) finalizeSelectedSnapshotRuntime(view *pebbleStore, tail *s
 		view.mtx.Unlock()
 		view.dbMu.Unlock()
 	}()
-	if tail.publishEncryption != nil {
-		if err := tail.publishEncryption(); err != nil {
-			return errors.Wrap(err, "publish received snapshot encryption")
-		}
-	}
-	if tail.finalizeRuntime != nil {
-		reader := selectedSnapshotReader{view, &pebbleWriterRegistry{s: view}}
-		return errors.Wrap(tail.finalizeRuntime(reader), "finalize received snapshot runtime")
-	}
-	return nil
+	reader := selectedSnapshotReader{view, &pebbleWriterRegistry{s: view}}
+	return errors.Wrap(tail.finalizeRuntime(reader), "finalize received snapshot runtime")
 }
 
-// SetSnapshotCandidateEncryptionPublisher schedules live publication after
-// installed metadata verification and durable WAL selection.
-func SetSnapshotCandidateEncryptionPublisher(st MVCCStore, publish func() error) error {
+// SetSnapshotCandidateRuntimePreparer registers writer preparation on the
+// synced private candidate and runtime validation on the reopened generation.
+func SetSnapshotCandidateRuntimePreparer(st MVCCStore, sidecarChanged bool, prepareWriter func(encryption.WriterRegistryReader) error,
+	prepare func(SnapshotGenerationReader) error,
+) error {
 	s, err := snapshotCandidateStore(st)
 	if err != nil {
 		return err
 	}
-	s.snapshotTailPublish = publish
-	return nil
-}
-
-// SetSnapshotCandidateRuntimePreparer validates the selected runtime before
-// the WAL receipt and live encryption publication. The reader is private to
-// the selected generation and expires when the callback returns.
-func SetSnapshotCandidateRuntimePreparer(st MVCCStore, prepare func(SnapshotGenerationReader) error) error {
-	s, err := snapshotCandidateStore(st)
-	if err != nil {
-		return err
-	}
+	s.snapshotPrepareWriter = prepareWriter
 	s.snapshotTailPrepare = prepare
+	s.snapshotSidecarChanged = sidecarChanged
+	return nil
+}
+
+// SetSnapshotCandidateExchangeCallbacks registers the last validation before
+// exchange and an infallible notification immediately after it. Both run under
+// the live store locks and the caller's encryption guard.
+func SetSnapshotCandidateExchangeCallbacks(st MVCCStore, check func() error, onExchange func()) error {
+	s, err := snapshotCandidateStore(st)
+	if err != nil {
+		return err
+	}
+	s.snapshotCheckExchange = check
+	s.snapshotOnExchange = onExchange
 	return nil
 }
 

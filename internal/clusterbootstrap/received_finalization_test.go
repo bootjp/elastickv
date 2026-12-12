@@ -93,7 +93,7 @@ func TestLegacyMigrationCommitBoundary(t *testing.T) {
 			require.NoError(t, writer.SetDurableAppliedIndex(tc.marker))
 			require.NoError(t, st.Close())
 			cfg := raftengine.FactoryConfig{DataDir: dir, LocalID: "local", LocalAddress: address, GroupID: 1, Peers: []raftengine.Server{{ID: "local", Address: address}}}
-			open, err := PrepareGroupOpen(cfg, nil)
+			open, err := PrepareGroupOpen(cfg, nil, "")
 			require.NoError(t, err)
 			defer open.Close()
 			err = open.LockStore(dir, 1)

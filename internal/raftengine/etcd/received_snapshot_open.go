@@ -167,6 +167,22 @@ func digestPinnedMVCCWALBase(ctx context.Context, walMetadata []byte, snapshot *
 }
 
 func PrepareReceivedSnapshotOpen(cfg OpenConfig) (*ReceivedSnapshotOpen, error) {
+	return prepareReceivedSnapshotOpen(cfg, nil)
+}
+
+// PrepareDataGroupSnapshotOpen reconciles an introduced MVCC journal before
+// startup pins a WAL writer or exposes its payload. lockFSM resolves the
+// canonical Pebble directory and retains its lifecycle lock through store open.
+func PrepareDataGroupSnapshotOpen(cfg OpenConfig, provisionDir string, lockFSM func() (bool, error)) (*ReceivedSnapshotOpen, error) {
+	if lockFSM == nil {
+		return nil, errors.New("data group recovery requires Pebble lifecycle ownership")
+	}
+	return prepareReceivedSnapshotOpen(cfg, func(resolved OpenConfig, root *os.File) error {
+		return reconcileStartupWAL(resolved, provisionDir, root, lockFSM)
+	})
+}
+
+func prepareReceivedSnapshotOpen(cfg OpenConfig, beforePin func(OpenConfig, *os.File) error) (*ReceivedSnapshotOpen, error) {
 	if cfg.DataDir == "" {
 		return nil, errors.New("received snapshot recovery requires a group directory")
 	}
@@ -186,12 +202,60 @@ func PrepareReceivedSnapshotOpen(cfg OpenConfig) (*ReceivedSnapshotOpen, error) 
 		}
 		cfg.NativeIdentity = id
 	}
+	if beforePin != nil {
+		if err := beforePin(cfg, root); err != nil {
+			return nil, errors.Join(err, root.Close())
+		}
+	}
 	p, err := preparePinnedReceived(cfg, root)
 	if err != nil {
 		return nil, errors.Join(err, root.Close())
 	}
 	return p, nil
 }
+
+func reconcileStartupWAL(cfg OpenConfig, provisionDir string, root *os.File, lockFSM func() (bool, error)) error {
+	exists, err := lockFSM()
+	if err != nil {
+		return err
+	}
+	present, err := hasWALRecoveryArtifacts(cfg.DataDir)
+	if err != nil || !present {
+		return err
+	}
+	if !exists {
+		return errors.New("WAL recovery requires an existing canonical FSM")
+	}
+	recovery, err := OpenMVCCRecovery(cfg.DataDir, provisionDir, cfg.GroupID, cfg.NodeID, &RaftDirectoryOwnership{root: root})
+	if err != nil {
+		return err
+	}
+	if recovery == nil || recovery.journal.introduction.provision.Introduced == ([32]byte{}) {
+		return errors.New("WAL recovery requires an introduced MVCC recovery provision")
+	}
+	j := recovery.journal
+	if err := j.validateStartupBinding(cfg); err != nil {
+		return err
+	}
+	return j.recoverKeepingStages(context.Background(), cfg.NativeIdentity)
+}
+
+// Ordinary journal redo can exchange the WAL even before the first received
+// snapshot. Snapshot recovery can leave either a staged WAL or an FSM stamp.
+func hasWALRecoveryArtifacts(dir string) (bool, error) {
+	for _, path := range []string{
+		filepath.Join(dir, mvccWALPrepareFile),
+		filepath.Join(dir, mvccReceivedWALDir),
+		filepath.Join(dir, "fsm.db", atomicdir.SnapshotGenerationFile),
+	} {
+		absent, err := pathAbsent(path)
+		if err != nil || !absent {
+			return !absent, err
+		}
+	}
+	return false, nil
+}
+
 func preparePinnedReceived(cfg OpenConfig, root io.Closer) (*ReceivedSnapshotOpen, error) {
 	return preparePinnedReceivedWithSync(cfg, root, (*os.File).Sync)
 }

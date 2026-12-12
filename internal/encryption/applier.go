@@ -78,14 +78,17 @@ type WriterRegistryReader interface {
 // coherent by durable write-then-cache ordering inside each
 // apply path.
 type Applier struct {
-	registry                 WriterRegistryStore
-	kek                      KEKUnwrapper
-	keystore                 *Keystore
-	sidecarPath              string
-	now                      func() time.Time
-	reservedMVCCWriters      map[uint16]bool
-	snapshotCandidateBase    uint64
-	snapshotCandidateSidecar **Sidecar
+	registry                      WriterRegistryStore
+	kek                           KEKUnwrapper
+	keystore                      *Keystore
+	sidecarPath                   string
+	now                           func() time.Time
+	reservedMVCCWriters           map[uint16]bool
+	snapshotCandidateBase         uint64
+	snapshotCandidateSidecar      **Sidecar
+	sealedSnapshot                *snapshotPublication
+	snapshotRegistrationAuthority bool
+	snapshotSidecarSync           func(string) error
 	// stateCache is the process-shared mirror of the sidecar fields
 	// the storage hot path consults on every Put. See StateCache for
 	// the full contract; in short, a single instance is owned by
@@ -158,8 +161,8 @@ type Applier struct {
 	//
 	// nil disables the hook — preserves the pre-6E-2e-1 test
 	// surface (no behavior change for callers that don't opt in).
-	raftCutoverWrapInstaller  RaftCutoverWrapInstaller
-	snapshotRaftWrapInstaller func(uint64, uint32, WriterRegistryReader) error
+	raftCutoverWrapInstaller RaftCutoverWrapInstaller
+	snapshotRaftWrap         *snapshotRaftWrapPreparer
 }
 
 // RaftCutoverWrapInstaller is the Stage 6E-2e-1 callback the Applier
@@ -240,6 +243,9 @@ type StateCache struct {
 	// activeStorageDEKID and re-registers, which Registered()'s
 	// equality check handles without a reset.
 	registeredStorageDEKID atomic.Uint32
+	registrationMu         sync.Mutex
+	registrationGeneration atomic.Uint64
+	registrationFenced     bool // under registrationMu, from directory exchange until runtime publication
 	// activeRaftDEKID mirrors sidecar.Active.Raft, and
 	// sidecarRaftAppliedIndex mirrors sidecar.RaftAppliedIndex.
 	// Neither participates in a decision: they exist so the §9.2
@@ -339,12 +345,41 @@ func (c *StateCache) StorageEnvelopeActive() bool {
 // no-op so a not-bootstrapped caller cannot accidentally mark the
 // "no DEK" sentinel as registered.
 func (c *StateCache) MarkRegistered(dekID uint32) {
+	c.MarkRegisteredAtGeneration(dekID, c.RegistrationGeneration())
+}
+
+// RegistrationGeneration identifies the installed snapshot for an asynchronous
+// registry lookup or proposal. Capture it before obtaining writer evidence.
+func (c *StateCache) RegistrationGeneration() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.registrationGeneration.Load()
+}
+
+func (c *StateCache) MarkRegisteredAtGeneration(dekID uint32, generation uint64) bool {
 	if c == nil || dekID == 0 {
-		return
+		return false
 	}
 	end := c.beginEncryptionChange()
 	defer end()
+	c.registrationMu.Lock()
+	defer c.registrationMu.Unlock()
+	if c.registrationFenced || c.registrationGeneration.Load() != generation {
+		return false
+	}
 	c.registeredStorageDEKID.Store(dekID)
+	return true
+}
+
+func (c *StateCache) publishSnapshotRegistration(dekID uint32) {
+	end := c.beginEncryptionChange()
+	defer end()
+	c.registrationMu.Lock()
+	defer c.registrationMu.Unlock()
+	c.registeredStorageDEKID.Store(dekID)
+	c.registrationFenced = false
+	c.registrationGeneration.Add(1)
 }
 
 // Registered reports whether this process load has confirmed its §4.1
@@ -483,6 +518,12 @@ func WithRaftLocalEpoch(epoch uint16) ApplierOption {
 	return func(a *Applier) { a.raftLocalEpoch = epoch }
 }
 
+// WithSnapshotRegistrationAuthority identifies the group whose writer rows
+// authorize process-wide storage writes after a received snapshot.
+func WithSnapshotRegistrationAuthority(authoritative bool) ApplierOption {
+	return func(a *Applier) { a.snapshotRegistrationAuthority = authoritative }
+}
+
 // WithRaftCutoverWrapInstaller installs the Stage 6E-2e-1 hook the
 // Applier invokes from applyEnableRaftEnvelope and post-cutover raft
 // RotateDEK applies to publish the wrap closure on this node. nil is
@@ -513,7 +554,7 @@ func NewApplier(registry WriterRegistryStore, opts ...ApplierOption) (*Applier, 
 	if registry == nil {
 		return nil, errors.New("encryption: NewApplier: registry is nil")
 	}
-	a := &Applier{registry: registry, now: time.Now}
+	a := &Applier{registry: registry, now: time.Now, snapshotRegistrationAuthority: true}
 	for i, opt := range opts {
 		if opt == nil {
 			return nil, errors.Errorf("encryption: NewApplier: opts[%d] is nil", i)

@@ -149,6 +149,7 @@ func buildShardGroups(
 		routeEngine:              routeEngine,
 		applyObservers:           applyObservers,
 		bootstrapSpecs:           bootstrapSpecs,
+		defaultGroup:             noderuntime.DefaultGroupID(groups),
 	}
 	runtimes := make([]*clusterbootstrap.GroupRuntime, 0, len(groups))
 	shardGroups := make(map[uint64]*kv.ShardGroup, len(groups))
@@ -195,6 +196,7 @@ type shardGroupBuilder struct {
 	routeEngine              *distribution.Engine
 	applyObservers           []kv.ApplyObserver
 	bootstrapSpecs           map[uint64]*clusterbootstrap.GroupBootstrapSpec
+	defaultGroup             uint64
 }
 
 func redisKeyIndexForGroups(groups []noderuntime.GroupSpec) bool {
@@ -446,6 +448,7 @@ func (b shardGroupBuilder) dataGroupEncryptionApplier(st store.MVCCStore, group 
 		return nil, errors.Wrapf(err, "failed to construct writer registry for group %d", group)
 	}
 	options := encryptionwiring.ApplierOptionsFor(b.kekWrapper, b.keystore, b.sidecarPath, b.encWiring)
+	options = append(options, encryption.WithSnapshotRegistrationAuthority(group == b.defaultGroup))
 	if b.mvccReseal != nil {
 		if err := b.mvccReseal.verifyOldRegistrations(b.sidecarPath, reg); err != nil {
 			return nil, err

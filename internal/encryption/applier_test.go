@@ -178,6 +178,26 @@ func TestApplyRegistration_Case2_IdempotentReplay(t *testing.T) {
 	}
 }
 
+func TestApplyRegistrationRejectsInvertedEpochsOnReplay(t *testing.T) {
+	const dekID, nodeID, epoch = 3, 0x10007, 7
+	reg := newMapRegistryStore()
+	key := encryption.RegistryKey(dekID, encryption.NodeID16(nodeID))
+	row := encryption.EncodeRegistryValue(encryption.RegistryValue{
+		FullNodeID: nodeID, FirstSeenLocalEpoch: epoch + 1, LastSeenLocalEpoch: epoch,
+	})
+	if err := reg.SetRegistryRow(key, row); err != nil {
+		t.Fatal(err)
+	}
+	app, err := encryption.NewApplier(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.ApplyRegistration(fsmwire.RegistrationPayload{DEKID: dekID, FullNodeID: nodeID, LocalEpoch: epoch})
+	if !errors.Is(err, encryption.ErrRegistryValueMalformed) {
+		t.Fatalf("equal-epoch replay of inverted row returned %v", err)
+	}
+}
+
 // TestApplyRegistration_Case4_Uint16Collision pins §6.1's uniqueness
 // invariant at apply time: two distinct full_node_ids whose lower
 // 16 bits collide MUST halt apply. The startup ErrNodeIDCollision

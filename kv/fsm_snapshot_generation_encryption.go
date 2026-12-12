@@ -11,7 +11,7 @@ type encryptedSnapshotCandidate struct {
 	*kvFSM
 	applier        *encryption.Applier
 	cipher         *encryption.Cipher
-	sealEncryption func() (*encryption.PreparedSnapshotEncryption, func() error, error)
+	sealEncryption encryption.SealSnapshotEncryption
 	sealGeneration func(*encryption.PreparedSnapshotEncryption) ([]byte, error)
 }
 
@@ -23,19 +23,43 @@ func (c *encryptedSnapshotCandidate) BindSnapshotCandidateEncryption(seal func(*
 	c.sealGeneration = seal
 }
 
-func (c *encryptedSnapshotCandidate) prepareEncryptionPublication() (func() error, error) {
-	if c.sealEncryption == nil {
+func (f *kvFSM) prepareCandidateRaftWrap(candidate *encryptedSnapshotCandidate, registry encryption.WriterRegistryReader) (func(), error) {
+	if candidate == nil {
 		return nil, nil
 	}
-	prepared, publish, err := c.sealEncryption()
-	if err != nil || prepared == nil || c.sealGeneration == nil {
-		return publish, err
+	live, ok := f.encryption.(*encryption.Applier)
+	if !ok {
+		return nil, errors.New("received snapshot requires a live encryption applier")
 	}
-	stamp, err := c.sealGeneration(prepared)
+	publish, err := live.PrepareSnapshotRaftWrap(candidate.applier, registry)
+	return publish, errors.WithStack(err)
+}
+
+func (c *encryptedSnapshotCandidate) prepareEncryptionPublication(guard *encryption.SnapshotGenerationGuard,
+	publish *encryption.SnapshotEncryptionPublisher,
+) (bool, error) {
+	if c == nil || c.sealEncryption == nil {
+		return false, nil
+	}
+	prepared, _, err := c.sealEncryption()
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	return publish, errors.WithStack(store.SetSnapshotCandidateGenerationStamp(c.store, stamp))
+	if prepared != nil && c.sealGeneration != nil {
+		stamp, err := c.sealGeneration(prepared)
+		if err != nil {
+			return false, err
+		}
+		if err := store.SetSnapshotCandidateGenerationStamp(c.store, stamp); err != nil {
+			return false, errors.WithStack(err)
+		}
+	}
+	err = store.SetSnapshotCandidateExchangeCallbacks(c.store, func() error {
+		pub, err := guard.PreparePublication(c.applier)
+		*publish = pub
+		return errors.WithStack(err)
+	}, guard.FenceExchangedRegistration)
+	return prepared != nil, errors.WithStack(err)
 }
 
 func (f *kvFSM) validateSnapshotTailCheckpoint(commit uint64) error {
@@ -67,7 +91,7 @@ func (f *kvFSM) validateSnapshotTailCheckpoint(commit uint64) error {
 
 type snapshotEncryptionFork struct {
 	applier *encryption.Applier
-	seal    func() (*encryption.PreparedSnapshotEncryption, func() error, error)
+	seal    encryption.SealSnapshotEncryption
 	cipher  *encryption.Cipher
 }
 

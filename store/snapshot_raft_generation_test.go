@@ -33,30 +33,6 @@ func TestReceivedSnapshotRuntimePublicationFence(t *testing.T) {
 	}
 }
 
-func TestReceivedSnapshotWriterRegistryIsDetached(t *testing.T) {
-	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		t.Run(keys.comparer().Name, func(t *testing.T) {
-			st := openTestMemComparableStore(t, keys)
-			registry := &pebbleWriterRegistry{s: st}
-			key := encryption.RegistryKey(3, 1)
-			require.NoError(t, registry.SetRegistryRow(key, []byte("selected")))
-			rows, err := registry.SnapshotWriterRegistry()
-			require.NoError(t, err)
-			require.NoError(t, registry.SetRegistryRow(key, []byte("changed")))
-			later := encryption.RegistryKey(3, 2)
-			require.NoError(t, registry.SetRegistryRow(later, []byte("added")))
-
-			value, present, err := rows.GetRegistryRow(key)
-			require.NoError(t, err)
-			require.True(t, present)
-			require.Equal(t, []byte("selected"), value)
-			_, present, err = rows.GetRegistryRow(later)
-			require.NoError(t, err)
-			require.False(t, present)
-		})
-	}
-}
-
 func TestReceivedSnapshotRuntimePreparationPrecedesWALAndEncryption(t *testing.T) {
 	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
 		t.Run(keys.comparer().Name, func(t *testing.T) {
@@ -70,13 +46,7 @@ func TestReceivedSnapshotRuntimePreparationPrecedesWALAndEncryption(t *testing.T
 			completed, published := false, false
 			err := target.RestoreRaftSnapshotCandidateTailChecked(bytes.NewReader(image), 1, 2, []byte("selected"),
 				func(candidate MVCCStore) error {
-					if err := SetSnapshotCandidateEncryptionPublisher(candidate, func() error {
-						published = true
-						return nil
-					}); err != nil {
-						return err
-					}
-					return SetSnapshotCandidateRuntimePreparer(candidate, func(selected SnapshotGenerationReader) error {
+					return SetSnapshotCandidateRuntimePreparer(candidate, true, nil, func(selected SnapshotGenerationReader) error {
 						value, err := selected.GetAt(ctx, []byte("key"), 3)
 						require.NoError(t, err)
 						require.Equal(t, "selected", string(value))
@@ -87,7 +57,10 @@ func TestReceivedSnapshotRuntimePreparationPrecedesWALAndEncryption(t *testing.T
 					return nil
 				}, encryption.SnapshotCheckpoint{}, func([]byte) (VersionRetirementSelector, error) {
 					return VersionRetirementSelector{}, errors.New("unexpected version retirement record")
-				}, func(SnapshotGenerationReader) error { return nil })
+				}, func(SnapshotGenerationReader) error {
+					published = true
+					return nil
+				})
 			require.ErrorIs(t, err, prepareErr)
 			require.False(t, completed)
 			require.False(t, published)

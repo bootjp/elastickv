@@ -32,10 +32,14 @@ func (g *GroupOpen) Close() error {
 	if g.Store != nil {
 		err = g.Store.Close()
 	}
-	return errors.Join(err, g.Legacy.Close(), g.Native.Close())
+	err = errors.Join(err, g.Legacy.Close())
+	if g.Native != nil {
+		err = errors.Join(err, g.Native.Close())
+	}
+	return err
 }
 
-func PrepareGroupOpen(cfg raftengine.FactoryConfig, spec *GroupBootstrapSpec) (*GroupOpen, error) {
+func PrepareGroupOpen(cfg raftengine.FactoryConfig, spec *GroupBootstrapSpec, provisionDir string) (*GroupOpen, error) {
 	open := etcd.OpenConfig{DataDir: cfg.DataDir, GroupID: cfg.GroupID, LocalID: cfg.LocalID, LocalAddress: cfg.LocalAddress,
 		NodeID: etcd.DeriveNodeID(cfg.LocalID), Bootstrap: cfg.Bootstrap, JoinAsLearner: cfg.JoinAsLearner,
 		Peers: configuredPeers(cfg.Peers), BootstrapSeed: configuredPeers(cfg.BootstrapSeed)}
@@ -47,26 +51,37 @@ func PrepareGroupOpen(cfg raftengine.FactoryConfig, spec *GroupBootstrapSpec) (*
 	if err := os.MkdirAll(cfg.DataDir, noderuntime.RaftDirPerm); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	native, err := etcd.PrepareReceivedSnapshotOpen(open)
-	if err != nil {
-		return nil, errors.WithStack(err)
+	group := &GroupOpen{Spec: spec}
+	if err := group.prepareNative(open, provisionDir); err != nil {
+		return nil, errors.Join(err, group.Close())
 	}
 	if err := spec.reclaimInspections(cfg.DataDir); err != nil {
-		return nil, errors.Join(err, native.Close())
+		return nil, errors.Join(err, group.Close())
 	}
-	group := &GroupOpen{Native: native, Spec: spec}
-	if spec == nil && native.CommitIndex() == 0 {
+	if spec == nil && group.Native.CommitIndex() == 0 {
 		group.Legacy, err = encryptionwiring.SelectLegacyState(cfg.DataDir)
 		if err != nil {
-			return nil, errors.Join(err, native.Close())
+			return nil, errors.Join(err, group.Close())
 		}
 	}
-	if native.Pending() {
+	if group.Native.Pending() {
 		if err := group.preparePending(cfg); err != nil {
-			return nil, errors.Join(err, native.Close())
+			return nil, errors.Join(err, group.Close())
 		}
 	}
 	return group, nil
+}
+
+func (g *GroupOpen) prepareNative(cfg etcd.OpenConfig, provisionDir string) error {
+	var err error
+	if cfg.GroupID == noderuntime.DedicatedTSORaftGroupID {
+		g.Native, err = etcd.PrepareReceivedSnapshotOpen(cfg)
+	} else {
+		g.Native, err = etcd.PrepareDataGroupSnapshotOpen(cfg, provisionDir, func() (bool, error) {
+			return g.recoverStore(filepath.Join(cfg.DataDir, "fsm.db"), false)
+		})
+	}
+	return errors.WithStack(err)
 }
 
 func (spec *GroupBootstrapSpec) receivedOpenIdentity(cfg raftengine.FactoryConfig) (*etcd.WALIdentity, error) {
@@ -181,16 +196,24 @@ func (g *GroupOpen) LockStore(dir string, group uint64) error {
 		}
 		name = DedicatedTSOControlStoreName
 	}
-	lock, err := store.AcquirePebbleLifecycle(filepath.Join(dir, name))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	g.Store = lock
-	g.Exists, err = lock.RecoverExisting(protectedTSO || g.Native.Pending())
+	var err error
+	g.Exists, err = g.recoverStore(filepath.Join(dir, name), protectedTSO || g.Native.Pending())
 	if err != nil || !g.Exists {
-		return errors.WithStack(err)
+		return err
 	}
-	return errors.WithStack(lock.InspectRecovery(g.validateStoreAppliedIndex))
+	return errors.WithStack(g.Store.InspectRecovery(g.validateStoreAppliedIndex))
+}
+
+func (g *GroupOpen) recoverStore(path string, required bool) (bool, error) {
+	if g.Store == nil {
+		var err error
+		g.Store, err = store.AcquirePebbleLifecycle(path)
+		if err != nil {
+			return false, errors.WithStack(err)
+		}
+	}
+	exists, err := g.Store.RecoverExisting(required)
+	return exists, errors.WithStack(err)
 }
 
 func (g *GroupOpen) validateStoreAppliedIndex(st store.MVCCStore) error {

@@ -6,41 +6,55 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+// SnapshotEncryptionPublisher validates the live baseline and publishes the
+// prepared runtime while excluding live bootstrap and rotation.
+type SnapshotEncryptionPublisher func(publishRuntime func()) error
+
+// SealSnapshotEncryption returns recovery data only for a sidecar change.
+// Both changed and unchanged candidates get a baseline-checking publisher.
+type SealSnapshotEncryption func() (*PreparedSnapshotEncryption, SnapshotEncryptionPublisher, error)
+
 // SnapshotCandidate forks the production applier onto the candidate registry
 // and a sidecar inside the candidate directory. The keystore's immutable map
 // is shared initially, with subsequent installs confined to the fork.
-func (a *Applier) SnapshotCandidate(registry WriterRegistryStore, path string, index, cutover uint64, checkpoint SnapshotCheckpoint) (*Applier, func() (*PreparedSnapshotEncryption, func() error, error), error) {
+func (a *Applier) SnapshotCandidate(registry WriterRegistryStore, path string, index, cutover uint64, checkpoint SnapshotCheckpoint) (*Applier, SealSnapshotEncryption, error) {
 	fork := *a
 	fork.registry = registry
 	fork.stateCache = NewStateCache()
 	fork.raftCutoverWrapInstaller = nil
-	fork.snapshotRaftWrapInstaller = nil
+	fork.snapshotRaftWrap = nil
+	fork.sealedSnapshot = nil
 	base, baseline, err := a.snapshotCandidateBaseSidecar(index, cutover, checkpoint)
 	if err != nil {
 		return nil, nil, err
 	}
+	var baseKeys *map[uint32]*keyEntry
+	fork.keystore, baseKeys = a.keystore.snapshotFork()
 	if a.sidecarPath == "" {
 		return &fork, nil, nil
 	}
 	fork.sidecarPath = path
 	var candidateSidecar *Sidecar
 	fork.snapshotCandidateSidecar = &candidateSidecar
-	if err := a.prepareSnapshotCandidateFork(&fork, path, baseline, &candidateSidecar); err != nil {
+	if err := fork.prepareSnapshotCandidateSidecar(baseline); err != nil {
 		return nil, nil, err
 	}
 
 	initial := normalizedSnapshotSidecar(baseline)
 	checkpointAdvanced := base != nil && baseline != nil && baseline.RaftAppliedIndex > base.RaftAppliedIndex
-	return &fork, func() (*PreparedSnapshotEncryption, func() error, error) {
+	return &fork, func() (*PreparedSnapshotEncryption, SnapshotEncryptionPublisher, error) {
 		next := candidateSidecar
-		if reflect.DeepEqual(initial, next) && !checkpointAdvanced {
-			return nil, nil, nil
+		changed := checkpointAdvanced || !reflect.DeepEqual(initial, next)
+		publication := &snapshotPublication{live: a, baseKeys: baseKeys, base: base, next: next, changed: changed}
+		if fork.keystore != nil {
+			publication.nextKeys = fork.keystore.snap.Load()
 		}
-		prepared, err := prepareSnapshotEncryption(base, next)
-		if err == nil && checkpointAdvanced {
-			prepared.Snapshot = &checkpoint
+		prepared, err := publication.recoveryData(checkpointAdvanced, checkpoint)
+		if err != nil {
+			return nil, nil, err
 		}
-		return prepared, func() error { return a.publishSnapshotCandidate(&fork, base, next) }, err
+		fork.sealedSnapshot = publication
+		return prepared, publication.publish, nil
 	}, nil
 }
 
@@ -53,17 +67,13 @@ func normalizedSnapshotSidecar(sidecar *Sidecar) *Sidecar {
 	return &normalized
 }
 
-func (a *Applier) prepareSnapshotCandidateFork(fork *Applier, path string, baseline *Sidecar, candidateSidecar **Sidecar) error {
-	if a.keystore != nil {
-		fork.keystore = NewKeystore()
-		fork.keystore.snap.Store(a.keystore.snap.Load())
-	}
+func (fork *Applier) prepareSnapshotCandidateSidecar(baseline *Sidecar) error {
 	if baseline != nil {
 		fork.snapshotCandidateBase = baseline.RaftAppliedIndex
 		initial := *baseline
 		initial.Version = SidecarVersion
-		*candidateSidecar = &initial
-		if err := WriteSidecar(path, *candidateSidecar); err != nil {
+		*fork.snapshotCandidateSidecar = &initial
+		if err := WriteSidecar(fork.sidecarPath, &initial); err != nil {
 			return err
 		}
 		fork.stateCache.RefreshFromSidecar(baseline)
@@ -117,12 +127,121 @@ func validateSnapshotEncryptionBase(base *Sidecar, index, cutover uint64, checkp
 	return base, nil
 }
 
-// publishSnapshotCandidate is invoked while the selected FSM's reader fence is
-// held. The caller installs the wrapper with the selected registry during
-// runtime finalization.
-func (a *Applier) publishSnapshotCandidate(fork *Applier, base, next *Sidecar) error {
+type snapshotPublication struct {
+	live               *Applier
+	baseKeys, nextKeys *map[uint32]*keyEntry
+	base, next         *Sidecar
+	changed            bool
+}
+
+func (p *snapshotPublication) recoveryData(advanced bool, checkpoint SnapshotCheckpoint) (*PreparedSnapshotEncryption, error) {
+	if !p.changed {
+		return nil, nil
+	}
+	prepared, err := prepareSnapshotEncryption(p.base, p.next)
+	if err == nil && advanced {
+		prepared.Snapshot = &checkpoint
+	}
+	return prepared, err
+}
+
+// SnapshotGenerationGuard excludes live sidecar and key writers through replay,
+// directory exchange, WAL receipt and runtime publication.
+type SnapshotGenerationGuard struct {
+	live      *Applier
+	endChange func()
+}
+
+// LockSnapshotGeneration must run before taking any live store locks:
+// a bootstrap or rotation holding sidecarMutation can access its registry.
+// Candidate replay uses a private state cache, keystore and registry.
+func (a *Applier) LockSnapshotGeneration() *SnapshotGenerationGuard {
+	if a == nil || a.sidecarPath == "" {
+		return nil
+	}
 	a.stateCache.sidecarMutation.Lock()
-	defer a.stateCache.sidecarMutation.Unlock()
+	if a.keystore != nil {
+		a.keystore.writeMu.Lock()
+	}
+	g := &SnapshotGenerationGuard{live: a}
+	if a.snapshotRegistrationAuthority {
+		// Enter admission before Pebble takes its locks. The exchange callback
+		// must only touch the in-memory registration gate under those locks.
+		g.endChange = a.stateCache.beginEncryptionChange()
+	}
+	return g
+}
+
+func (g *SnapshotGenerationGuard) Release() {
+	if g == nil {
+		return
+	}
+	if g.live.keystore != nil {
+		g.live.keystore.writeMu.Unlock()
+	}
+	g.live.stateCache.sidecarMutation.Unlock()
+	if g.endChange != nil {
+		g.endChange()
+	}
+}
+
+// FenceExchangedRegistration revokes the predecessor as soon as the FSM
+// directory is exchanged. Release alone cannot reopen the registration gate.
+func (g *SnapshotGenerationGuard) FenceExchangedRegistration() {
+	if !g.live.snapshotRegistrationAuthority {
+		return
+	}
+	c := g.live.stateCache
+	c.registrationMu.Lock()
+	defer c.registrationMu.Unlock()
+	c.registeredStorageDEKID.Store(0)
+	c.registrationFenced = true
+	c.registrationGeneration.Add(1)
+}
+
+// PreparePublication checks the sealed baseline immediately before exchange.
+// The caller must retain the guard until the returned publisher completes.
+func (g *SnapshotGenerationGuard) PreparePublication(fork *Applier) (SnapshotEncryptionPublisher, error) {
+	p := fork.sealedSnapshot
+	if p == nil || g == nil || p.live != g.live {
+		return nil, errors.New("snapshot encryption publication requires the sealed candidate's live guard")
+	}
+	if err := g.live.checkSnapshotBaseline(p.base, p.baseKeys); err != nil {
+		return nil, err
+	}
+	return p.publishLocked, nil
+}
+
+// The standalone publisher acquires the same locks outside the store locks.
+func (p *snapshotPublication) publish(runtime func()) error {
+	guard := p.live.LockSnapshotGeneration()
+	defer guard.Release()
+	return p.publishLocked(runtime)
+}
+
+func (p *snapshotPublication) publishLocked(publishRuntime func()) error {
+	if publishRuntime == nil {
+		return errors.New("received snapshot has no prepared runtime")
+	}
+	if err := p.live.checkSnapshotBaseline(p.base, p.baseKeys); err != nil {
+		return err
+	}
+	if p.changed {
+		// An error can follow rename if the parent directory sync failed.
+		// Leave the visible file for recovery and keep registration fenced.
+		if err := writeSidecar(p.live.sidecarPath, p.next, p.live.snapshotSidecarSync); err != nil {
+			return errors.Wrap(err, "write received snapshot sidecar")
+		}
+		if p.live.keystore != nil {
+			p.live.keystore.snap.Store(p.nextKeys)
+		}
+		p.live.stateCache.RefreshFromSidecar(p.next)
+	}
+	publishRuntime()
+	return nil
+}
+
+func (a *Applier) checkSnapshotBaseline(base *Sidecar, baseKeys *map[uint32]*keyEntry) error {
 	live, err := readOptionalSidecar(a.sidecarPath)
 	if err != nil {
 		return err
@@ -130,47 +249,90 @@ func (a *Applier) publishSnapshotCandidate(fork *Applier, base, next *Sidecar) e
 	if !reflect.DeepEqual(base, live) {
 		return errors.New("live encryption sidecar changed during received snapshot replay")
 	}
-	for _, keyID := range fork.keystore.IDs() {
-		dek, _ := fork.keystore.DEK(keyID)
-		err := a.keystore.Set(keyID, dek[:])
-		clear(dek[:])
-		if err != nil {
-			return err
-		}
-	}
-	if err := a.persistSidecar(next, "received snapshot"); err != nil {
-		return err
+	if a.keystore != nil && a.keystore.snap.Load() != baseKeys {
+		return errors.New("live keystore changed during received snapshot replay")
 	}
 	return nil
 }
 
-// WithSnapshotRaftWrapInstaller installs the received-snapshot hook. The
-// registry is valid only for the duration of the call.
-func WithSnapshotRaftWrapInstaller(install func(uint64, uint32, WriterRegistryReader) error) ApplierOption {
-	return func(a *Applier) { a.snapshotRaftWrapInstaller = install }
+type snapshotRaftWrapPreparer struct {
+	fullNodeID uint64
+	epoch      uint16
+	prepare    func(uint64, uint32, bool) (func(), error)
 }
 
-// InstallPublishedSnapshotRaftWrap uses the selected registry while public
-// store access remains fenced.
-func (a *Applier) InstallPublishedSnapshotRaftWrap(registry WriterRegistryReader) error {
-	if a.sidecarPath == "" {
-		return nil
+// WithSnapshotRaftWrapPreparer wires a pure constructor. Only its returned
+// closure may mutate the runtime, after durable WAL selection.
+func WithSnapshotRaftWrapPreparer(fullNodeID uint64, epoch uint16, prepare func(uint64, uint32, bool) (func(), error)) ApplierOption {
+	return func(a *Applier) { a.snapshotRaftWrap = &snapshotRaftWrapPreparer{fullNodeID, epoch, prepare} }
+}
+
+// PrepareSnapshotRaftWrap uses the replayed sidecar and cipher, and the
+// selected generation's writer rows. No reader escapes preflight.
+func (a *Applier) PrepareSnapshotRaftWrap(candidate *Applier, selected WriterRegistryReader) (func(), error) {
+	if candidate.snapshotCandidateSidecar == nil {
+		return nil, nil
 	}
-	sidecar, err := ReadSidecar(a.sidecarPath)
+	sc := *candidate.snapshotCandidateSidecar
+	registeredStorage, err := a.snapshotStorageWriter(sc, selected)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if sidecar.RaftEnvelopeCutoverIndex == 0 {
-		return nil
+	publishWrap, err := a.prepareCandidateRaftWriter(candidate, sc, selected)
+	if err != nil {
+		return nil, err
 	}
-	if a.snapshotRaftWrapInstaller == nil {
-		if a.raftCutoverWrapInstaller != nil {
-			return errors.New("applier: received snapshot requires a selected-registry wrap installer")
+	return func() {
+		if a.snapshotRegistrationAuthority {
+			a.stateCache.publishSnapshotRegistration(registeredStorage)
 		}
-		return nil
+		if publishWrap != nil {
+			publishWrap()
+		}
+	}, nil
+}
+
+func (a *Applier) snapshotStorageWriter(sc *Sidecar, selected WriterRegistryReader) (uint32, error) {
+	if !a.snapshotRegistrationAuthority || sc == nil || sc.Active.Storage == 0 || a.snapshotRaftWrap == nil {
+		return 0, nil
 	}
-	return errors.Wrap(a.snapshotRaftWrapInstaller(sidecar.RaftEnvelopeCutoverIndex, sidecar.Active.Raft, registry),
-		"applier: install raft-cutover wrap on received snapshot")
+	registered, err := WriterRegisteredAtEpoch(selected, sc.Active.Storage, a.snapshotRaftWrap.fullNodeID, a.localEpoch)
+	if err != nil || !registered {
+		return 0, errors.Wrap(err, "prepare snapshot storage writer")
+	}
+	return sc.Active.Storage, nil
+}
+
+func (a *Applier) prepareCandidateRaftWriter(candidate *Applier, sc *Sidecar, selected WriterRegistryReader) (func(), error) {
+	if sc == nil || sc.RaftEnvelopeCutoverIndex == 0 {
+		return nil, nil
+	}
+	if !candidate.keystore.Has(sc.Active.Raft) {
+		return nil, errors.Wrapf(ErrUnknownKeyID, "snapshot active raft DEK %d", sc.Active.Raft)
+	}
+	w := a.snapshotRaftWrap
+	if w == nil && a.raftCutoverWrapInstaller == nil {
+		return nil, nil
+	}
+	if w == nil || w.prepare == nil {
+		return nil, errors.New("applier: received snapshot requires a selected-registry wrap preparer")
+	}
+	return w.prepareSelected(sc, selected)
+}
+
+func (w *snapshotRaftWrapPreparer) prepareSelected(sc *Sidecar, selected WriterRegistryReader) (func(), error) {
+	registered, err := WriterRegisteredAtEpoch(selected, sc.Active.Raft, w.fullNodeID, w.epoch)
+	if err != nil {
+		return nil, err
+	}
+	publish, err := w.prepare(sc.RaftEnvelopeCutoverIndex, sc.Active.Raft, registered)
+	if err != nil {
+		return nil, errors.Wrap(err, "prepare received snapshot raft wrapper")
+	}
+	if publish == nil {
+		return nil, errors.New("received snapshot raft wrapper has no publisher")
+	}
+	return publish, nil
 }
 
 func (a *Applier) SnapshotCandidateCipher() (*Cipher, error) {

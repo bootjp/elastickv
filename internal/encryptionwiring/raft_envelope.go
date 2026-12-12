@@ -34,6 +34,8 @@ type RaftEnvelopeRuntime struct {
 }
 
 type RaftRegistrationGate struct {
+	mu                     sync.Mutex
+	generation             atomic.Uint64
 	registered             atomic.Uint64
 	beforeEncryptionChange atomic.Pointer[func() func()]
 }
@@ -42,6 +44,46 @@ func (g *RaftRegistrationGate) MarkRegistered(dekID uint32, epoch uint16) {
 	if g == nil || dekID == 0 {
 		return
 	}
+	g.mutateRegistration(func() { g.registered.Store(packRaftRegistration(dekID, epoch)) })
+}
+
+// Registry readers capture generation before reading. Serialize their final
+// check and mark with snapshot publication, including for an unchanged DEK/epoch.
+func (g *RaftRegistrationGate) markRegisteredAtGeneration(dekID uint32, epoch uint16, generation uint64) bool {
+	marked := false
+	g.mutateRegistration(func() {
+		if g.generation.Load() == generation {
+			g.registered.Store(packRaftRegistration(dekID, epoch))
+			marked = true
+		}
+	})
+	return marked
+}
+
+// Generation and MarkRegisteredAtGeneration bind external registry reads to
+// the snapshot generation whose writer evidence they observed.
+func (g *RaftRegistrationGate) Generation() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.generation.Load()
+}
+
+func (g *RaftRegistrationGate) MarkRegisteredAtGeneration(dekID uint32, epoch uint16, generation uint64) bool {
+	if g == nil || dekID == 0 {
+		return false
+	}
+	return g.markRegisteredAtGeneration(dekID, epoch, generation)
+}
+
+func (g *RaftRegistrationGate) publishSnapshotRegistration(value uint64) {
+	g.mutateRegistration(func() {
+		g.registered.Store(value)
+		g.generation.Add(1)
+	})
+}
+
+func (g *RaftRegistrationGate) mutateRegistration(update func()) {
 	if callback := g.beforeEncryptionChange.Load(); callback != nil {
 		end := (*callback)()
 		if end == nil {
@@ -49,7 +91,9 @@ func (g *RaftRegistrationGate) MarkRegistered(dekID uint32, epoch uint16) {
 		}
 		defer end()
 	}
-	g.registered.Store(packRaftRegistration(dekID, epoch))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	update()
 }
 
 func (g *RaftRegistrationGate) Registered(dekID uint32, epoch uint16) bool {
@@ -132,51 +176,55 @@ func (r *RaftEnvelopeRuntime) AttachGroup(groupID uint64, g *kv.ShardGroup) {
 }
 
 func (r *RaftEnvelopeRuntime) installFromApply(cutoverIdx uint64, activeRaftDEKID uint32) error {
-	return r.installRaftWrap(cutoverIdx, activeRaftDEKID, func(dekID uint32, epoch uint16) (bool, error) {
-		r.Mu.Lock()
-		registered := r.Registered
-		r.Mu.Unlock()
-		return registered != nil && registered(dekID, epoch), nil
-	})
-}
-
-func (r *RaftEnvelopeRuntime) installFromSnapshot(cutoverIdx uint64, activeRaftDEKID uint32, registry encryption.WriterRegistryReader) error {
-	return r.installRaftWrap(cutoverIdx, activeRaftDEKID, func(dekID uint32, epoch uint16) (bool, error) {
-		return registrationCommittedAtEpoch(registry, dekID, r.FullNodeID, epoch)
-	})
-}
-
-func (r *RaftEnvelopeRuntime) installRaftWrap(cutoverIdx uint64, activeRaftDEKID uint32, verify func(uint32, uint16) (bool, error)) error {
-	if cutoverIdx == 0 {
-		return errors.New("raft envelope runtime: cutover index must be non-zero")
-	}
-	if activeRaftDEKID == 0 {
-		return errors.New("raft envelope runtime: active raft DEK must be non-zero")
-	}
-	wrap, err := r.wrapFor(activeRaftDEKID)
+	wrap, err := r.prepareCutoverWrap(cutoverIdx, activeRaftDEKID)
 	if err != nil {
 		return err
 	}
 	mutation := r.beginEncryptionChange()
 	defer mutation.Close()
-	if r.Registration != nil {
-		registered, err := verify(activeRaftDEKID, r.RaftEpoch)
-		if err != nil {
-			return err
-		}
-		if registered {
-			r.Registration.MarkRegistered(activeRaftDEKID, r.RaftEpoch)
-		}
+	r.seedCommittedRegistration(activeRaftDEKID)
+	r.publishCutoverWrap(cutoverIdx, activeRaftDEKID, wrap, mutation)
+	return nil
+}
+
+func (r *RaftEnvelopeRuntime) prepareSnapshotWrap(cutoverIdx uint64, activeRaftDEKID uint32, registered bool) (func(), error) {
+	wrap, err := r.prepareCutoverWrap(cutoverIdx, activeRaftDEKID)
+	if err != nil {
+		return nil, err
 	}
+	return func() {
+		mutation := r.beginEncryptionChange()
+		defer mutation.Close()
+		if r.Registration != nil {
+			var value uint64
+			if registered {
+				value = packRaftRegistration(activeRaftDEKID, r.RaftEpoch)
+			}
+			r.Registration.publishSnapshotRegistration(value)
+		}
+		r.publishCutoverWrap(cutoverIdx, activeRaftDEKID, wrap, mutation)
+	}, nil
+}
+
+func (r *RaftEnvelopeRuntime) prepareCutoverWrap(cutoverIdx uint64, activeRaftDEKID uint32) (kv.RaftPayloadWrapper, error) {
+	if r.CutoverIndex == nil || cutoverIdx == 0 {
+		return nil, errors.New("raft envelope runtime: cutover requires a cell and non-zero index")
+	}
+	if activeRaftDEKID == 0 {
+		return nil, errors.New("raft envelope runtime: active raft DEK must be non-zero")
+	}
+	return r.wrapFor(activeRaftDEKID)
+}
+
+func (r *RaftEnvelopeRuntime) publishCutoverWrap(cutoverIdx uint64, activeRaftDEKID uint32, wrap kv.RaftPayloadWrapper, mutation *kv.RaftPayloadWrapMutation) {
 	r.Mu.Lock()
-	r.activeWrap = wrap
 	defer r.Mu.Unlock()
+	r.activeWrap = wrap
 	r.ActiveRaftDEKID = activeRaftDEKID
 	for _, g := range r.Groups {
 		r.installObservedWrap(g, wrap, mutation)
 	}
 	r.CutoverIndex.Store(cutoverIdx)
-	return nil
 }
 
 func (r *RaftEnvelopeRuntime) installRotatedRaftDEK(activeRaftDEKID uint32) error {
@@ -198,12 +246,7 @@ func (r *RaftEnvelopeRuntime) installRotatedRaftDEK(activeRaftDEKID uint32) erro
 	}
 	mutation := r.beginEncryptionChange()
 	defer mutation.Close()
-	r.Mu.Lock()
-	registered := r.Registered
-	r.Mu.Unlock()
-	if r.Registration != nil && registered != nil && registered(activeRaftDEKID, r.RaftEpoch) {
-		r.Registration.MarkRegistered(activeRaftDEKID, r.RaftEpoch)
-	}
+	r.seedCommittedRegistration(activeRaftDEKID)
 	r.Mu.Lock()
 	r.activeWrap = wrap
 	defer r.Mu.Unlock()
@@ -212,6 +255,19 @@ func (r *RaftEnvelopeRuntime) installRotatedRaftDEK(activeRaftDEKID uint32) erro
 		r.installObservedWrap(g, wrap, mutation)
 	}
 	return nil
+}
+
+func (r *RaftEnvelopeRuntime) seedCommittedRegistration(dekID uint32) {
+	if r.Registration == nil {
+		return
+	}
+	r.Mu.Lock()
+	verify := r.Registered
+	r.Mu.Unlock()
+	generation := r.Registration.generation.Load()
+	if verify != nil && verify(dekID, r.RaftEpoch) {
+		r.Registration.markRegisteredAtGeneration(dekID, r.RaftEpoch, generation)
+	}
 }
 
 func (r *RaftEnvelopeRuntime) wrapInstalledFor(activeRaftDEKID uint32) bool {

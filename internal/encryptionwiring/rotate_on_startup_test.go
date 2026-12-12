@@ -462,6 +462,42 @@ func TestEncryptionRotateOnStartupTask_RunRotatesStorageAndRaft(t *testing.T) {
 	assertRotateProposal(t, rec.proposals[1], pb.RotateDEKRequest_PURPOSE_RAFT, 10, 12)
 }
 
+func TestEncryptionRotateOnStartupTask_DoesNotInstallBeforeLocalApply(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, encryption.SidecarFilename)
+	requireSidecar := &encryption.Sidecar{
+		RaftAppliedIndex: 1,
+		Active:           encryption.ActiveKeys{Raft: 4},
+		Keys: map[string]encryption.SidecarKey{
+			"4": {Purpose: encryption.SidecarPurposeRaft, Wrapped: []byte("raft"), Created: "2026-07-07T00:00:00Z", LocalEpoch: 3},
+		},
+	}
+	if err := encryption.WriteSidecar(path, requireSidecar); err != nil {
+		t.Fatal(err)
+	}
+	proposer := &recordingRotateProposer{}
+	server := adapterServerForRotateStartup(t, path, proposer)
+	cipher, nonceFactory := newTestRaftEnvelopeRuntimeDeps(t)
+	var cutover atomic.Uint64
+	runtime, err := NewRaftEnvelopeRuntime(cipher, nonceFactory, 1, 4, &cutover, 7, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &encryptionRotateOnStartupTask{
+		server: server, SidecarPath: path, kekWrapper: fakeStartupKEK{}, FullNodeID: 0xCAFE,
+		StorageEpoch: 11, RaftEpoch: 12, RaftEnvelope: runtime,
+	}
+	if err := task.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(proposer.proposals) != 1 {
+		t.Fatalf("proposals=%d, want 1", len(proposer.proposals))
+	}
+	if !runtime.wrapInstalledFor(4) {
+		t.Fatal("rotation proposal changed the wrapper before local apply")
+	}
+}
+
 func TestEncryptionRotateOnStartupTask_DoneDoesNotWaitForRotateDEK(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -825,7 +825,7 @@ const (
 	raftEncodeTargetReadiness byte = 0x0f
 	// raftEncodeMigrationCleanup carries one bounded source/target physical
 	// cleanup chunk or a per-job proof-record cleanup.
-	raftEncodeMigrationCleanup byte = 0x0d
+	raftEncodeMigrationCleanup byte = raftengine.MigrationCleanupFrameOpcode
 )
 
 func decodeRaftRequests(data []byte) ([]*pb.Request, error) {

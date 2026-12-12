@@ -92,7 +92,7 @@ func BuildProtectedDedicatedTSOGroup(
 		return nil, nil, err
 	}
 	if open == nil {
-		open, err = PrepareGroupOpen(raftengine.FactoryConfig{DataDir: dir, GroupID: group.ID, LocalID: raftID, LocalAddress: group.Address, Bootstrap: bootstrap, JoinAsLearner: joinAsLearner, Peers: bootstrapServers, BootstrapSeed: bootstrapSeed}, spec)
+		open, err = PrepareGroupOpen(raftengine.FactoryConfig{DataDir: dir, GroupID: group.ID, LocalID: raftID, LocalAddress: group.Address, Bootstrap: bootstrap, JoinAsLearner: joinAsLearner, Peers: bootstrapServers, BootstrapSeed: bootstrapSeed}, spec, "")
 		if err != nil {
 			return nil, nil, errors.Wrap(err, "protected TSO requires an explicitly migrated control store and existing native WAL")
 		}

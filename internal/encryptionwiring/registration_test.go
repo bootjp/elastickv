@@ -2,17 +2,23 @@ package encryptionwiring
 
 import (
 	"context"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -49,6 +55,196 @@ func TestRunWriterRegistration_VerifyCommittedClosesBarrier(t *testing.T) {
 	// direct-path gate, not only the propose-success site (claude P1).
 	if !cache.Registered() {
 		t.Error("verify-committed path closed the barrier but did not MarkRegistered (Registered() = false)")
+	}
+}
+
+func TestWriterRegistrationRejectsInvalidEvidence(t *testing.T) {
+	const dekID, nodeID, epoch = 3, 0x10007, 7
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"truncated", []byte{1}},
+		{"inverted equal epoch", encryption.EncodeRegistryValue(encryption.RegistryValue{
+			FullNodeID: nodeID, FirstSeenLocalEpoch: epoch + 1, LastSeenLocalEpoch: epoch,
+		})},
+		{"collision", encryption.EncodeRegistryValue(encryption.RegistryValue{FullNodeID: nodeID + 0x10000, LastSeenLocalEpoch: epoch})},
+		{"future epoch", encryption.EncodeRegistryValue(encryption.RegistryValue{FullNodeID: nodeID, LastSeenLocalEpoch: epoch + 1})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg, err := store.WriterRegistryFor(newRegistrationTestStore(t))
+			require.NoError(t, err)
+			require.NoError(t, reg.SetRegistryRow(encryption.RegistryKey(dekID, encryption.NodeID16(nodeID)), tc.raw))
+			cache := wiringFor(t, dekID, true, epoch).Cache
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			barrier := make(chan struct{})
+			verify := func() (bool, error) {
+				registered, readErr := registrationCommittedAtEpoch(reg, dekID, nodeID, epoch)
+				cancel() // Stop after this attempt.
+				return registered, readErr
+			}
+			propose := func(context.Context, *kv.ShardedCoordinator, raftengine.Proposer, *kv.GRPCConnCache, []byte, *pb.RegisterEncryptionWriterRequest) error {
+				t.Fatal("proposed with invalid evidence")
+				return nil
+			}
+			runWriterRegistrationWithProposer(ctx, nil, nil, cache, dekID, nil,
+				RegistrationRequest(dekID, nodeID, epoch), barrier, verify, propose)
+			require.False(t, cache.Registered())
+			select {
+			case <-barrier:
+				t.Fatal("invalid evidence released the barrier")
+			default:
+			}
+		})
+	}
+}
+
+func TestWriterRegistrationRetriesReadBeforeProposing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const dekID, nodeID, epoch = 3, 0x10007, 7
+		cache := wiringFor(t, dekID, true, epoch).Cache
+		barrier := make(chan struct{})
+		reads, proposals := 0, 0
+		verify := func() (bool, error) {
+			reads++
+			if reads == 1 {
+				return false, errors.New("registry temporarily unavailable")
+			}
+			return false, nil
+		}
+		propose := func(context.Context, *kv.ShardedCoordinator, raftengine.Proposer, *kv.GRPCConnCache, []byte, *pb.RegisterEncryptionWriterRequest) error {
+			require.Equal(t, 2, reads)
+			require.False(t, cache.Registered())
+			proposals++
+			return nil
+		}
+		runWriterRegistrationWithProposer(t.Context(), nil, nil, cache, dekID, nil,
+			RegistrationRequest(dekID, nodeID, epoch), barrier, verify, propose)
+		require.Equal(t, 1, proposals)
+		require.True(t, cache.Registered())
+		select {
+		case <-barrier:
+		default:
+			t.Fatal("successful registration did not release the barrier")
+		}
+	})
+}
+
+// The callback has observed predecessor evidence (or received a proposal ACK)
+// but has not yet marked the gate when the selected registry is published.
+func TestSnapshotStorageRegistrationSupersedesDelayedCompletion(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		name := "proposal"
+		if verified {
+			name = "verified row"
+		}
+		t.Run(name, func(t *testing.T) {
+			const storageKey, nodeID, epoch = 3, 0x10007, 7
+			selectedStore := newRegistrationTestStore(t)
+			selected, err := store.WriterRegistryFor(selectedStore)
+			require.NoError(t, err)
+			path := writeActiveStorageSidecar(t, epoch)
+			w := WriteWiring{Epoch: epoch, Cache: encryption.NewStateCache(), RaftEnvelope: &RaftEnvelopeRuntime{FullNodeID: nodeID}}
+			live, err := encryption.NewApplier(selected, ApplierOptionsFor(wiringFakeKEK{}, encryption.NewKeystore(), path, w)...)
+			require.NoError(t, err)
+			candidate, seal, err := live.SnapshotCandidate(selected, filepath.Join(t.TempDir(), "keys.json"), 1, 0, encryption.SnapshotCheckpoint{})
+			require.NoError(t, err)
+			prepared, publish, err := seal()
+			require.NoError(t, err)
+			require.Nil(t, prepared, "the sidecar and storage DEK are unchanged")
+			w.Cache.MarkRegistered(storageKey)
+			update, err := live.PrepareSnapshotRaftWrap(candidate, selected)
+			require.NoError(t, err)
+			require.True(t, w.Cache.Registered(), "preflight must leave the live gate alone")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ready, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			barrier := make(chan struct{})
+			pause := func() { close(ready); <-resume }
+			verify := func() (bool, error) {
+				if verified {
+					pause()
+				}
+				return verified, nil
+			}
+			propose := func(context.Context, *kv.ShardedCoordinator, raftengine.Proposer, *kv.GRPCConnCache, []byte, *pb.RegisterEncryptionWriterRequest) error {
+				pause()
+				return nil
+			}
+			go func() {
+				defer close(done)
+				runWriterRegistrationWithProposer(ctx, nil, nil, w.Cache, storageKey, nil,
+					RegistrationRequest(storageKey, nodeID, epoch), barrier, verify, propose)
+			}()
+			<-ready
+			err = publish(update)
+			cancel() // finish this attempt without issuing a fresh one
+			close(resume)
+			<-done
+			require.NoError(t, err)
+			require.False(t, w.Cache.Registered())
+			select {
+			case <-barrier:
+				t.Fatal("predecessor evidence released the first-write barrier")
+			default:
+			}
+
+			preSeedRegistryRow(t, selectedStore, storageKey, nodeID, epoch)
+			update, err = live.PrepareSnapshotRaftWrap(candidate, selected)
+			require.NoError(t, err)
+			require.False(t, w.Cache.Registered())
+			require.NoError(t, publish(update))
+			require.True(t, w.Cache.Registered(), "the exact selected row opens the gate")
+		})
+	}
+}
+
+func TestSecondarySnapshotDoesNotPublishStorageRegistration(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		registered bool
+		selected   bool
+	}{
+		{name: "missing secondary row", registered: true},
+		{name: "secondary row cannot authorize default group", selected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const storageKey, nodeID, epoch = 3, 0x10007, 7
+			st := newRegistrationTestStore(t)
+			registry, err := store.WriterRegistryFor(st)
+			require.NoError(t, err)
+			if test.selected {
+				preSeedRegistryRow(t, st, storageKey, nodeID, epoch)
+			}
+			cache := encryption.NewStateCache()
+			w := WriteWiring{Epoch: epoch, Cache: cache, RaftEnvelope: &RaftEnvelopeRuntime{FullNodeID: nodeID}}
+			opts := append(ApplierOptionsFor(wiringFakeKEK{}, encryption.NewKeystore(), writeActiveStorageSidecar(t, epoch), w),
+				encryption.WithSnapshotRegistrationAuthority(false))
+			live, err := encryption.NewApplier(registry, opts...)
+			require.NoError(t, err)
+			if test.registered {
+				cache.MarkRegistered(storageKey)
+			}
+			generation := cache.RegistrationGeneration()
+			guard := live.LockSnapshotGeneration()
+			defer guard.Release()
+			candidate, seal, err := live.SnapshotCandidate(registry, filepath.Join(t.TempDir(), "keys.json"), 1, 0, encryption.SnapshotCheckpoint{})
+			require.NoError(t, err)
+			_, _, err = seal()
+			require.NoError(t, err)
+			update, err := live.PrepareSnapshotRaftWrap(candidate, registry)
+			require.NoError(t, err)
+			publish, err := guard.PreparePublication(candidate)
+			require.NoError(t, err)
+			guard.FenceExchangedRegistration()
+			require.Equal(t, generation, cache.RegistrationGeneration())
+			require.Equal(t, test.registered, cache.Registered())
+			require.NoError(t, publish(update))
+			require.Equal(t, generation, cache.RegistrationGeneration())
+			require.Equal(t, test.registered, cache.Registered())
+		})
 	}
 }
 
@@ -210,11 +406,8 @@ func TestRegistryLastSeen(t *testing.T) {
 }
 
 // TestRegistrationCommittedAtEpoch locks down the codex P1 round-1
-// fix (PR #853): registrationCommittedAtEpoch returns true only on an
-// exact (full_node_id, epoch) match. Higher lastSeen, lower lastSeen,
-// missing row, and FullNodeID mismatch all must return false so the
-// verifyRegistered short-circuit cannot fail-OPEN the storage gate on
-// a stale-sidecar load or a §6.1 uint16-collision.
+// Only an exact (full_node_id, epoch) match opens the gate. Missing and
+// older rows are unregistered; future epochs and collisions are errors.
 func TestRegistrationCommittedAtEpoch(t *testing.T) {
 	t.Parallel()
 	fullNodeID := etcdraftengine.DeriveNodeID("n1")
@@ -223,13 +416,11 @@ func TestRegistrationCommittedAtEpoch(t *testing.T) {
 		writeLast  *uint16 // nil → no row
 		queryEpoch uint16
 		want       bool
+		wantErr    error
 	}{
 		{name: "missing_row", writeLast: nil, queryEpoch: 3, want: false},
 		{name: "exact_match", writeLast: u16ptr(3), queryEpoch: 3, want: true},
-		// lastSeen > epoch: the codex P1 round-1 fail-OPEN case — must
-		// be false so verifyRegistered's short-circuit cannot bypass a
-		// stale-sidecar load's required propose.
-		{name: "lastSeen_above_epoch", writeLast: u16ptr(5), queryEpoch: 3, want: false},
+		{name: "lastSeen_above_epoch", writeLast: u16ptr(5), queryEpoch: 3, wantErr: encryption.ErrLocalEpochRollback},
 		{name: "lastSeen_below_epoch", writeLast: u16ptr(2), queryEpoch: 3, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,7 +429,7 @@ func TestRegistrationCommittedAtEpoch(t *testing.T) {
 			if tc.writeLast != nil {
 				writeRegistryRow(t, st, fullNodeID, *tc.writeLast)
 			}
-			assertRegistrationCommitted(t, st, fullNodeID, tc.queryEpoch, tc.want)
+			assertRegistrationCommitted(t, st, fullNodeID, tc.queryEpoch, tc.want, tc.wantErr)
 		})
 	}
 	t.Run("full_node_id_mismatch", func(t *testing.T) {
@@ -249,15 +440,15 @@ func TestRegistrationCommittedAtEpoch(t *testing.T) {
 
 func u16ptr(v uint16) *uint16 { return &v }
 
-func assertRegistrationCommitted(t *testing.T, st store.MVCCStore, fullNodeID uint64, epoch uint16, want bool) {
+func assertRegistrationCommitted(t *testing.T, st store.MVCCStore, fullNodeID uint64, epoch uint16, want bool, wantErr error) {
 	t.Helper()
 	reg, err := store.WriterRegistryFor(st)
 	if err != nil {
 		t.Fatalf("WriterRegistryFor: %v", err)
 	}
 	got, err := registrationCommittedAtEpoch(reg, testRegDEKID, fullNodeID, epoch)
-	if err != nil {
-		t.Fatalf("registrationCommittedAtEpoch: %v", err)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("registrationCommittedAtEpoch error = %v, want %v", err, wantErr)
 	}
 	if got != want {
 		t.Errorf("registrationCommittedAtEpoch(epoch=%d) = %v, want %v", epoch, got, want)
@@ -267,8 +458,7 @@ func assertRegistrationCommitted(t *testing.T, st store.MVCCStore, fullNodeID ui
 // assertFullNodeIDMismatchReturnsFalse writes a registry row under
 // FullNodeID A, then queries with a different FullNodeID B that
 // truncates to the same uint16 (§6.1 collision). The strict helper
-// must return false so the applier's case-4 halt-apply path runs
-// instead of fail-OPENing the storage gate.
+// must reject the collision instead of opening the storage gate.
 func assertFullNodeIDMismatchReturnsFalse(t *testing.T) {
 	t.Helper()
 	st := newRegistrationTestStore(t)
@@ -290,8 +480,8 @@ func assertFullNodeIDMismatchReturnsFalse(t *testing.T) {
 		t.Fatalf("colliding FullNodeID accidentally equals stored: %#x", stored)
 	}
 	ok, err := registrationCommittedAtEpoch(reg, testRegDEKID, colliding, 3)
-	if err != nil {
-		t.Fatalf("registrationCommittedAtEpoch: %v", err)
+	if !errors.Is(err, encryption.ErrWriterUint16Collision) {
+		t.Fatalf("registrationCommittedAtEpoch error = %v, want collision", err)
 	}
 	if ok {
 		t.Error("full_node_id_mismatch: want false (§6.1 uint16-collision must not short-circuit), got true")
@@ -806,6 +996,91 @@ func TestRuntimeRaftRegistrationTick_LeaderUsesBarrieredPropose(t *testing.T) {
 	}
 	if !gate.Registered(raftDEKID, raftEpoch) {
 		t.Fatal("successful raft registration propose did not mark the raft registration gate")
+	}
+}
+
+func TestRuntimeRaftRegistrationTick_SnapshotDiscardsPausedWatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed bool
+	}{
+		{"committed row", true},
+		{"proposal completed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const dekID, epoch, cutoverIndex = 4, 7, 99
+			nodeID := etcdraftengine.DeriveNodeID("n1")
+			path := writeRaftCutoverSidecarForStartup(t, dekID, 0, cutoverIndex)
+			st := newRegistrationTestStore(t)
+			if tc.committed {
+				preSeedRegistryRow(t, st, dekID, nodeID, epoch)
+			}
+			cipher, nonceFactory := newTestRaftEnvelopeRuntimeDeps(t)
+			gate := &RaftRegistrationGate{}
+			runtime, err := NewRaftEnvelopeRuntime(cipher, nonceFactory, cutoverIndex, dekID, &atomic.Uint64{}, epoch, nodeID, gate)
+			require.NoError(t, err)
+			proposer := &recordingMembershipProposer{}
+			group := &kv.ShardGroup{Store: st, Engine: proposer}
+			runtime.AttachGroup(1, group)
+			coord := kv.NewShardedCoordinator(distribution.NewEngine(), map[uint64]*kv.ShardGroup{1: group}, 1, kv.NewHLC(), nil)
+			w := WriteWiring{RaftRegistration: gate, RaftEpoch: epoch, RaftEnvelope: runtime}
+			tick := func() { runtimeRaftRegistrationTick(t.Context(), coord, group, w, nodeID, path) }
+			// A tick started after preparation still observes the old registry
+			// until the selected snapshot is published.
+			publish, err := runtime.prepareSnapshotWrap(cutoverIndex, dekID, false)
+			require.NoError(t, err)
+
+			// Stop the first registration mutation after the tick has its
+			// evidence. Let snapshot publication pass through the same fence.
+			paused, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var first atomic.Bool
+			fence := func() func() {
+				if first.CompareAndSwap(false, true) {
+					close(paused)
+					<-resume
+				}
+				return func() {}
+			}
+			gate.beforeEncryptionChange.Store(&fence)
+			go func() {
+				defer close(done)
+				tick()
+			}()
+			release := sync.OnceFunc(func() { close(resume) })
+			defer func() {
+				release()
+				<-done
+			}()
+			select {
+			case <-paused:
+			case <-done:
+				t.Fatal("watcher exited before marking registration")
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not reach registration fence")
+			}
+
+			// The selected generation has the same DEK and epoch, but no
+			// matching row. Its wrapper must still reject ordinary proposals
+			// after the old tick finishes.
+			preSeedRegistryRow(t, st, dekID, nodeID, epoch-1)
+			publish()
+			release()
+			<-done
+			require.False(t, gate.Registered(dekID, epoch))
+			_, err = group.RaftPayloadWrap()([]byte("proposal"))
+			require.ErrorIs(t, err, store.ErrWriterNotRegistered)
+			if tc.committed {
+				require.Zero(t, proposer.proposeCalls)
+			} else {
+				require.Equal(t, 1, proposer.proposeCalls)
+			}
+
+			preSeedRegistryRow(t, st, dekID, nodeID, epoch)
+			tick()
+			_, err = group.RaftPayloadWrap()([]byte("proposal"))
+			require.NoError(t, err)
+		})
 	}
 }
 

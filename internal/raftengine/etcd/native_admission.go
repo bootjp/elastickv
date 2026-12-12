@@ -8,8 +8,11 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 func (e *Engine) ownedNativeProposal(ctx context.Context, data []byte) (proposalRequest, error) {
@@ -138,35 +141,75 @@ func (e *Engine) nativeProposalResult(ctx context.Context, result proposalResult
 // checkVersionCASProposal runs on the RawNode owner immediately before append.
 // Protected payload inspection also requires a proof when the frame is encrypted.
 func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
-	if e.disabledRouteScopedMigrationProposal(req.payload) {
-		return raftengine.ErrVersionCASUnavailable
+	plain, err := e.plaintextMigrationProposal(req.payload)
+	if err != nil {
+		return err
+	}
+	if err := checkDisabledMigrationProposal(plain); err != nil {
+		return err
 	}
 	proof, ok := raftengine.VersionCASProposalProof(req.ctx)
 	if !ok {
-		if raftengine.RequiresVersionCASProof(req.payload) {
+		if raftengine.RequiresVersionCASProof(plain) {
 			return raftengine.ErrVersionCASUnavailable
 		}
 		return nil
 	}
-	if proof.Term == 0 || proof.ConfigurationIndex == 0 ||
-		proof.Term != e.rawNode.BasicStatus().GetTerm() ||
-		proof.ConfigurationIndex != e.currentConfigIndex() ||
-		proof.ConfigurationIndex != e.nativeConfigurationIndex || e.hasPendingConfChange() {
+	if !e.validVersionCASProof(proof) {
 		return raftengine.ErrVersionCASUnavailable
 	}
 	return nil
 }
 
-// The v4 apply handler remains disabled. Reject its cleartext and valid Raft
-// envelopes before append, including direct Engine.Propose/Admin callers.
-func (e *Engine) disabledRouteScopedMigrationProposal(payload []byte) bool {
-	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
+func (e *Engine) validVersionCASProof(proof raftengine.VersionCASProof) bool {
+	return proof.Term != 0 && proof.ConfigurationIndex != 0 &&
+		proof.Term == e.rawNode.BasicStatus().GetTerm() &&
+		proof.ConfigurationIndex == e.currentConfigIndex() &&
+		proof.ConfigurationIndex == e.nativeConfigurationIndex && !e.hasPendingConfChange()
+}
+
+func checkDisabledMigrationProposal(plain []byte) error {
+	if bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	if disabledVersionCleanupFrame(plain) {
+		return store.ErrMigrationCleanupCutover
+	}
+	return nil
+}
+
+// Version cleanup is disabled at the typed RPC until a replicated cleanup
+// protocol boundary can distinguish historical physical-only entries. Native
+// callers must not bypass that gate by proposing the same frame directly.
+func disabledVersionCleanupFrame(plain []byte) bool {
+	if len(plain) == 0 || plain[0] != raftengine.MigrationCleanupFrameOpcode {
+		return false
+	}
+	req := &pb.CleanupMigrationRequest{}
+	if err := proto.Unmarshal(plain[1:], req); err != nil {
 		return true
+	}
+	// Current non-version controls occupy [2,8]. Unknown future modes
+	// remain closed until admission is updated for their semantics.
+	return req.GetMode() < pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA ||
+		req.GetMode() > pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_NAMESPACE_ADMISSION
+}
+
+// Once cutover is active every new proposal must decrypt before admission.
+// Before cutover, reject malformed envelope-shaped proposals as well: a
+// preceding committed cutover could make them executable at apply time.
+func (e *Engine) plaintextMigrationProposal(payload []byte) ([]byte, error) {
+	if e.raftCutoverIndex != nil && e.raftCutoverIndex() != inertRaftCutoverIndex() {
+		if e.raftCipher == nil {
+			return nil, errors.Wrap(raftengine.ErrNativeAdmissionDenied, "raft proposal requires an envelope cipher")
+		}
+		plain, err := encryption.UnwrapRaftPayload(e.raftCipher, payload)
+		return plain, errors.Wrap(err, "native proposal raft envelope unwrap")
 	}
 	if e.raftCipher == nil || len(payload) < encryption.EnvelopeOverhead ||
 		payload[0] != encryption.EnvelopeVersionV1 || payload[1] != 0 {
-		return false
+		return payload, nil
 	}
 	plain, err := encryption.UnwrapRaftPayload(e.raftCipher, payload)
-	return err == nil && bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame))
+	return plain, errors.Wrap(err, "native proposal raft envelope unwrap")
 }

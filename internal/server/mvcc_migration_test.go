@@ -30,7 +30,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
+func provisionServerTestGroup(t *testing.T, beforeClose func(*clusterbootstrap.GroupRuntime, net.Listener)) (string, noderuntime.GroupSpec) {
+	t.Helper()
 	root := t.TempDir()
 	provisionDir := t.TempDir()
 	activationDir := t.TempDir()
@@ -40,7 +41,6 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	group := noderuntime.GroupSpec{ID: 7, Address: listener.Addr().String()}
 	const id = "n1"
 	dir := noderuntime.GroupDataDir(root, id, group.ID, false)
-	fsmDir := filepath.Join(dir, "fsm.db")
 	pub, key, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	member := raftengine.DeriveNodeID(id)
@@ -84,7 +84,7 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 	require.NotZero(t, activation.Index)
-	checkMVCCHistoryRoundTrip(t, runtime, listener)
+	beforeClose(runtime, listener)
 	require.NoError(t, runtime.Store.PutAt(t.Context(), []byte("persisted-key"), []byte("persisted-value"), 55, 0))
 	runtime.Close()
 
@@ -95,6 +95,16 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, output.Bytes())
 	t.Setenv(mvccRecoveryProvisionDirEnv, provisionDir)
+	return root, group
+}
+
+func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
+	root, group := provisionServerTestGroup(t, func(runtime *clusterbootstrap.GroupRuntime, listener net.Listener) {
+		checkMVCCHistoryRoundTrip(t, runtime, listener)
+	})
+	const id = "n1"
+	dir := noderuntime.GroupDataDir(root, id, group.ID, false)
+	fsmDir := filepath.Join(dir, "fsm.db")
 	for _, async := range []string{"0", "1"} {
 		t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
 		factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
@@ -113,7 +123,7 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	commit := filepath.Join(dir, "mvcc-wal.commit")
 	recovered := commit + ".preserved"
 	require.NoError(t, os.Rename(commit, recovered))
-	factory, err = newRaftFactory(noderuntime.RaftEngineEtcd, nil)
+	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 	require.NoError(t, err)
 	_, _, err = buildShardGroups(nil, id, root, []noderuntime.GroupSpec{group}, false, false,
 		noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)

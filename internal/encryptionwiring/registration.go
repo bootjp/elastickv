@@ -208,6 +208,7 @@ func runtimeRaftRegistrationTick(
 	fullNodeID uint64,
 	sidecarPath string,
 ) {
+	generation := w.RaftRegistration.generation.Load()
 	activeRaftDEKID, ok := runtimeRaftRegistrationTarget(sidecarPath, w.RaftRegistration, w.RaftEpoch)
 	if !ok {
 		return
@@ -219,7 +220,7 @@ func runtimeRaftRegistrationTick(
 	if !ok {
 		return
 	}
-	if markRaftRegistrationIfCommitted(reg, w.RaftRegistration, activeRaftDEKID, fullNodeID, w.RaftEpoch) {
+	if markRaftRegistrationIfCommitted(reg, w.RaftRegistration, activeRaftDEKID, fullNodeID, w.RaftEpoch, generation) {
 		return
 	}
 	lastSeen, err := registryLastSeen(reg, activeRaftDEKID, fullNodeID)
@@ -250,7 +251,7 @@ func runtimeRaftRegistrationTick(
 		proposeWriterRegistrationBlockingOnCutover)
 	select {
 	case <-barrier:
-		w.RaftRegistration.MarkRegistered(activeRaftDEKID, w.RaftEpoch)
+		w.RaftRegistration.markRegisteredAtGeneration(activeRaftDEKID, w.RaftEpoch, generation)
 	default:
 	}
 }
@@ -276,7 +277,7 @@ func writerRegistryForRaftRegistration(defaultGroup *kv.ShardGroup) (encryption.
 	return reg, true
 }
 
-func markRaftRegistrationIfCommitted(reg encryption.WriterRegistryStore, gate *RaftRegistrationGate, activeRaftDEKID uint32, fullNodeID uint64, raftEpoch uint16) bool {
+func markRaftRegistrationIfCommitted(reg encryption.WriterRegistryStore, gate *RaftRegistrationGate, activeRaftDEKID uint32, fullNodeID uint64, raftEpoch uint16, generation uint64) bool {
 	registered, err := registrationCommittedAtEpoch(reg, activeRaftDEKID, fullNodeID, raftEpoch)
 	if err != nil {
 		warnEncryptionError("encryption: raft writer registration watcher failed to verify registry row; will retry", err)
@@ -285,7 +286,7 @@ func markRaftRegistrationIfCommitted(reg encryption.WriterRegistryStore, gate *R
 	if !registered {
 		return false
 	}
-	gate.MarkRegistered(activeRaftDEKID, raftEpoch)
+	gate.markRegisteredAtGeneration(activeRaftDEKID, raftEpoch, generation)
 	slog.Info("encryption: raft writer registration skipped (already current)",
 		slog.Uint64("dek_id", uint64(activeRaftDEKID)),
 		slog.Uint64("full_node_id", fullNodeID),
@@ -387,40 +388,17 @@ func buildProcessStartRegistrationGate(
 	if err != nil {
 		return nil, errors.Wrap(err, "writer registration: registry handle")
 	}
-	lastSeen, err := registryLastSeen(reg, activeDEK, fullNodeID)
+	generation := w.Cache.RegistrationGeneration()
+	registered, err := registrationCommittedAtEpoch(reg, activeDEK, fullNodeID, w.Epoch)
 	if err != nil {
 		return nil, err
 	}
-	// §4.1 case 2 monotonic advance:
-	//   - epoch == last_seen → already registered (bootstrap cohort /
-	//     no-op restart) → skip, ungated.
-	//   - epoch  < last_seen → strictly behind. The §9.1
-	//     ErrLocalEpochRollback startup guard should have refused boot;
-	//     reaching here means a stale sidecar slipped past it. Fail
-	//     closed (refuse startup) rather than serving with a behind
-	//     epoch — proceeding ungated would let this load emit nonces
-	//     under a recycled (node_id, local_epoch) (codex P1).
-	//   - epoch  > last_seen → propose (the trigger).
-	switch {
-	case w.Epoch == lastSeen:
-		// Already registered (bootstrap cohort / no-op restart). This
-		// branch returns ungated WITHOUT starting runWriterRegistration,
-		// so it must seed the Stage 7a-2 direct-path gate itself —
-		// otherwise Registered() stays false on every steady-state
-		// restart and the direct bootstrap Save would wrongly fail-closed
-		// with ErrWriterNotRegistered despite a current registry (codex
-		// P1 on PR #843). MarkRegistered is a no-op when activeDEK == 0,
-		// but we are past the not-bootstrapped guard so it is non-zero.
-		w.Cache.MarkRegistered(activeDEK)
+	if registered && w.Cache.MarkRegisteredAtGeneration(activeDEK, generation) {
 		slog.Info("encryption: writer registration skipped (already current)",
 			slog.Uint64("dek_id", uint64(activeDEK)),
 			slog.Uint64("full_node_id", fullNodeID),
 			slog.Uint64("local_epoch", uint64(w.Epoch)))
 		return &kv.RegistrationGate{}, nil
-	case w.Epoch < lastSeen:
-		return nil, errors.Errorf(
-			"encryption: writer registration: local_epoch %d is behind registry last_seen %d for dek_id %d node %#x (stale sidecar past the §9.1 rollback guard)",
-			w.Epoch, lastSeen, activeDEK, fullNodeID)
 	}
 
 	barrier := make(chan struct{})
@@ -486,26 +464,11 @@ func registryLastSeen(reg encryption.WriterRegistryStore, dekID uint32, fullNode
 // remains pinned to the lower epoch — a previous load's (node, epoch)
 // nonces could then collide with this load's emissions.
 //
-// A FullNodeID mismatch indicates the §6.1 uint16-collision case the
-// applier rejects via case-4 halt apply; this helper returns false
-// (rather than true) so runWriterRegistration's propose path drives the
-// halt, instead of fail-OPENing the gate via the short-circuit branch.
+// Collisions, future epochs, and malformed rows are verification errors.
+// Only a successful read of an absent or older row permits a proposal.
 func registrationCommittedAtEpoch(reg encryption.WriterRegistryReader, dekID uint32, fullNodeID uint64, epoch uint16) (bool, error) {
-	raw, ok, err := reg.GetRegistryRow(encryption.RegistryKey(dekID, encryption.NodeID16(fullNodeID)))
-	if err != nil {
-		return false, errors.Wrap(err, "writer registration: read registry row")
-	}
-	if !ok {
-		return false, nil
-	}
-	val, err := encryption.DecodeRegistryValue(raw)
-	if err != nil {
-		return false, errors.Wrap(err, "writer registration: decode registry value")
-	}
-	if val.FullNodeID != fullNodeID {
-		return false, nil
-	}
-	return val.LastSeenLocalEpoch == epoch, nil
+	registered, err := encryption.WriterRegisteredAtEpoch(reg, dekID, fullNodeID, epoch)
+	return registered, errors.WithStack(err)
 }
 
 // RegistrationEntry composes the §11.3 0x03 OpRegistration Raft entry
@@ -528,28 +491,13 @@ func RegistrationRequest(dekID uint32, fullNodeID uint64, epoch uint16) *pb.Regi
 	}
 }
 
-// releaseBarrier is the single barrier-close site for the Stage 7a
-// registration goroutine. It marks the Stage 7a-2 direct-path gate
-// registered for dekID BEFORE closing the channel, so any write the
-// barrier close releases (coordinator-gated client writes) observes
-// Registered() == true rather than racing a still-false gate that would
-// fail-close the first encrypted direct write. MarkRegistered is a
-// no-op for dekID == 0 (the gate condition is then false anyway).
-func releaseBarrier(barrier chan struct{}, cache *encryption.StateCache, dekID uint32) {
-	if cache != nil {
-		cache.MarkRegistered(dekID)
-	}
-	close(barrier)
-}
-
 // runWriterRegistration drives the §4.1 registration to commit, then
 // closes the barrier. It retries transient failures (no leader yet,
 // proposal dropped, transport blip) with bounded backoff against ctx;
 // on ctx cancellation it returns WITHOUT closing the barrier — never
 // releasing writes on an uncommitted registration (7a §3.2).
 //
-// cache + dekID feed releaseBarrier so both close sites (verify-before-
-// propose and propose-success) seed the Stage 7a-2 direct-path gate.
+// Each attempt binds its verification and proposal to one snapshot generation.
 func runWriterRegistration(
 	ctx context.Context,
 	coordinate *kv.ShardedCoordinator,
@@ -597,24 +545,34 @@ func runWriterRegistrationWithProposer(
 		}
 	}()
 
+	attempt := func() error {
+		generation := cache.RegistrationGeneration()
+		registered, err := verifyRegistered()
+		if err != nil {
+			return err
+		}
+		if !registered {
+			if err := propose(ctx, coordinate, defaultProposer, connCache, entry, req); err != nil {
+				return err
+			}
+		}
+		if cache != nil && !cache.MarkRegisteredAtGeneration(dekID, generation) {
+			// Retry against the current registry before releasing the barrier.
+			return errors.New("writer registration snapshot generation changed")
+		}
+		return nil
+	}
+	retryWriterRegistration(ctx, req.GetDekId(), barrier, attempt)
+}
+
+func retryWriterRegistration(ctx context.Context, dekID uint32, barrier chan struct{}, attempt func() error) {
 	backoff := registrationRetryInitial
 	for {
-		// Verify-before-propose: a prior attempt may have timed out yet
-		// still committed (Raft applies after the waiter is removed), or
-		// another path registered us. Closing on durable registration
-		// avoids retrying-without-committing forever under high commit
-		// latency (codex P2 #6).
-		if registered, verr := verifyRegistered(); verr == nil && registered {
-			releaseBarrier(barrier, cache, dekID)
-			slog.Info("encryption: writer registration confirmed committed; first-write barrier released",
-				slog.Uint64("dek_id", uint64(req.GetDekId())))
-			return
-		}
-		err := propose(ctx, coordinate, defaultProposer, connCache, entry, req)
+		err := attempt()
 		if err == nil {
-			releaseBarrier(barrier, cache, dekID)
+			close(barrier)
 			slog.Info("encryption: writer registration committed; first-write barrier released",
-				slog.Uint64("dek_id", uint64(req.GetDekId())))
+				slog.Uint64("dek_id", uint64(dekID)))
 			return
 		}
 		// On shutdown the failure is just the cancelled ctx — return
@@ -931,18 +889,15 @@ func runtimeRegistrationTick(
 	// same-raftID instance that bumped to a newer epoch and registered
 	// there. Treating that as "already registered" would MarkRegistered
 	// without a propose, opening the storage gate while this load's
-	// nonce factory still emits at the lower epoch — and the previous
-	// load's (node, epoch=this.w.epoch, *) nonces would collide with
-	// this load's emissions. The strict equality forces a propose on
-	// >epoch, which Raft applies via §4.1 case 3 (rollback halt) —
-	// loud, fail-closed, no nonce reuse.
+	// nonce factory still emits at the lower epoch. Verification rejects
+	// the future epoch and leaves the registration gate closed.
 	verifyRegistered := func() (bool, error) {
 		return registrationCommittedAtEpoch(reg, activeDEK, fullNodeID, w.Epoch)
 	}
 	// Synchronous propose in this goroutine. The barrier passed to
 	// runWriterRegistration is solely to satisfy its signature; this
 	// watcher does NOT select on it. Only the MarkRegistered side
-	// effect (via releaseBarrier on success) matters here.
+	// effect on successful registration matters here.
 	//
 	// Per-tick bounded timeout (gemini HIGH on PR #853): if the inner
 	// retry loop is stuck (no leader, partition), this returns control

@@ -32,6 +32,17 @@ func newTestRaftEnvelopeRuntimeDeps(t *testing.T) (*encryption.Cipher, *encrypti
 	return cipher, encryption.NewDeterministicNonceFactory(0xCAFE, 7)
 }
 
+func TestRaftRegistrationGateRejectsStaleReconciliation(t *testing.T) {
+	const keyID, epoch = 4, 7
+	gate := &RaftRegistrationGate{}
+	observed := gate.Generation()
+	gate.publishSnapshotRegistration(0)
+	require.False(t, gate.MarkRegisteredAtGeneration(keyID, epoch, observed))
+	require.False(t, gate.Registered(keyID, epoch))
+	require.True(t, gate.MarkRegisteredAtGeneration(keyID, epoch, gate.Generation()))
+	require.True(t, gate.Registered(keyID, epoch))
+}
+
 func TestRaftEnvelopeRuntime_StartupCutoverInstallsWrapOnAttach(t *testing.T) {
 	t.Parallel()
 	const keyID uint32 = 4
@@ -104,7 +115,7 @@ func TestRaftEnvelopeRuntime_InstallFromApplyPublishesWrap(t *testing.T) {
 	}
 }
 
-func TestRaftEnvelopeRuntime_InstallFromSnapshotUsesSelectedRegistry(t *testing.T) {
+func TestRaftEnvelopeRuntime_PrepareSnapshotWrap(t *testing.T) {
 	t.Parallel()
 	const keyID, epoch, nodeID = 4, 7, 0xCAFE
 	cipher, nonceFactory := newTestRaftEnvelopeRuntimeDeps(t)
@@ -116,20 +127,30 @@ func TestRaftEnvelopeRuntime_InstallFromSnapshotUsesSelectedRegistry(t *testing.
 		t.Fatal("snapshot wrapper installer consulted the public registry")
 		return false
 	})
-	selected, err := store.NewPebbleStore(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, selected.Close()) })
-	registry, err := store.WriterRegistryFor(selected)
-	require.NoError(t, err)
-	require.NoError(t, registry.SetRegistryRow(encryption.RegistryKey(keyID, nodeID),
-		encryption.EncodeRegistryValue(encryption.RegistryValue{FullNodeID: nodeID, LastSeenLocalEpoch: epoch})))
-
 	group := &kv.ShardGroup{}
 	runtime.AttachGroup(1, group)
-	require.NoError(t, runtime.installFromSnapshot(2, keyID, registry))
+	publish, err := runtime.prepareSnapshotWrap(2, keyID, true)
+	require.NoError(t, err)
+	require.False(t, gate.Registered(keyID, epoch))
+	require.Zero(t, cutover.Load())
+	require.Nil(t, group.RaftPayloadWrap())
+	publish()
 	require.True(t, gate.Registered(keyID, epoch))
 	require.Equal(t, uint64(2), cutover.Load())
 	require.NotNil(t, group.RaftPayloadWrap())
+	publish, err = runtime.prepareSnapshotWrap(2, keyID, false)
+	require.NoError(t, err)
+	require.True(t, gate.Registered(keyID, epoch))
+	publish()
+	_, err = group.RaftPayloadWrap()([]byte("proposal"))
+	require.ErrorIs(t, err, store.ErrWriterNotRegistered)
+
+	runtime.NonceFactory = nil
+	publish, err = runtime.prepareSnapshotWrap(3, keyID, true)
+	require.ErrorContains(t, err, "nonce factory")
+	require.Nil(t, publish)
+	require.Equal(t, uint64(2), cutover.Load())
+	require.False(t, gate.Registered(keyID, epoch))
 }
 
 func TestRaftEnvelopeRuntime_InstallRotatedRaftDEKRepublishesWrap(t *testing.T) {

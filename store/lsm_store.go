@@ -314,8 +314,11 @@ type pebbleStore struct {
 	activeStorageKeyID      ActiveStorageKeyID
 	mvccResealEpoch         MVCCResealEpochProvider
 	snapshotTailResealEpoch MVCCSnapshotTailResealEpochProvider
-	snapshotTailPublish     func() error
+	snapshotSidecarChanged  bool
+	snapshotPrepareWriter   func(encryption.WriterRegistryReader) error
 	snapshotTailPrepare     func(SnapshotGenerationReader) error
+	snapshotCheckExchange   func() error
+	snapshotOnExchange      func()
 	snapshotTailCandidate   bool
 	snapshotTailStamp       *[]byte
 	snapshotTailDurableKey  uint32

@@ -243,6 +243,10 @@ func (io *BootstrapEncryptionRuntimeIO) verifyMaterial(ctx context.Context, id u
 }
 
 func (io *BootstrapEncryptionRuntimeIO) installAndVerify(ctx context.Context, id uint32, key encryption.SidecarKey) error {
+	var registrationGeneration uint64
+	if gate := io.Config.Wiring.RaftRegistration; gate != nil && key.Purpose == encryption.SidecarPurposeRaft {
+		registrationGeneration = gate.Generation()
+	}
 	if err := io.ValidateEpoch(id, key.LocalEpoch); err != nil {
 		return err
 	}
@@ -253,19 +257,26 @@ func (io *BootstrapEncryptionRuntimeIO) installAndVerify(ctx context.Context, id
 	if err := io.verifyMaterial(ctx, id, key); err != nil {
 		return err
 	}
-	if _, err := encryptionwiring.ReadBootstrapWriterRegistration(io.registry, id, io.Config.NodeID, key.LocalEpoch); err != nil {
-		return errors.WithStack(err)
-	}
-	if key.Purpose == encryption.SidecarPurposeRaft && sc.RaftEnvelopeCutoverIndex != 0 {
-		if err := io.repairRaftWrapper(ctx, id, sc.RaftEnvelopeCutoverIndex); err != nil {
-			return err
-		}
+	if err := io.verifyAndRepairRegistration(ctx, id, key, sc, registrationGeneration); err != nil {
+		return err
 	}
 	if err := io.verifyInstalledPurpose(id, key, sc); err != nil {
 		return err
 	}
 	_, err = io.activeKey(ctx, id, key)
 	return err
+}
+
+func (io *BootstrapEncryptionRuntimeIO) verifyAndRepairRegistration(ctx context.Context, id uint32, key encryption.SidecarKey,
+	sc *encryption.Sidecar, generation uint64,
+) error {
+	if _, err := encryptionwiring.ReadBootstrapWriterRegistration(io.registry, id, io.Config.NodeID, key.LocalEpoch); err != nil {
+		return errors.WithStack(err)
+	}
+	if key.Purpose == encryption.SidecarPurposeRaft && sc.RaftEnvelopeCutoverIndex != 0 {
+		return io.repairRaftWrapper(ctx, id, sc.RaftEnvelopeCutoverIndex, generation)
+	}
+	return nil
 }
 
 // Reconcile verifies storage before raft. A per-purpose installer must not
@@ -324,7 +335,7 @@ func (io *BootstrapEncryptionRuntimeIO) activeKey(ctx context.Context, id uint32
 	return sc, nil
 }
 
-func (io *BootstrapEncryptionRuntimeIO) repairRaftWrapper(ctx context.Context, id uint32, cutover uint64) error {
+func (io *BootstrapEncryptionRuntimeIO) repairRaftWrapper(ctx context.Context, id uint32, cutover, registrationGeneration uint64) error {
 	r := io.Config.Wiring.RaftEnvelope
 	r.Mu.Lock()
 	installed := r.ActiveRaftDEKID == id && r.GroupWrapInstalled(io.Config.Group)
@@ -346,7 +357,9 @@ func (io *BootstrapEncryptionRuntimeIO) repairRaftWrapper(ctx context.Context, i
 		r.ReinstallActiveWrap()
 	}
 	if !r.Registration.Registered(id, io.Config.Wiring.RaftEpoch) {
-		r.Registration.MarkRegistered(id, io.Config.Wiring.RaftEpoch)
+		if !r.Registration.MarkRegisteredAtGeneration(id, io.Config.Wiring.RaftEpoch, registrationGeneration) {
+			return errors.Wrap(encryptionwiring.ErrBootstrapEncryptionProjectionPending, "raft writer evidence belongs to a superseded snapshot")
+		}
 	}
 	return nil
 }

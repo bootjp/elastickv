@@ -77,26 +77,24 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	var cutover uint64
 	walCalled := false
 	wrapperErr := errors.New("test wrapper installation failed")
-	installer := func(index uint64, key uint32, selected encryption.WriterRegistryReader) error {
+	prepareWrap := func(index uint64, key uint32, registered bool) (func(), error) {
 		require.Equal(t, uint32(3), key)
-		require.True(t, walCalled)
-		require.True(t, keys.Has(key))
-		// Wrapper installation can verify the selected registry while
-		// public access remains fenced.
-		registryKey := encryption.RegistryKey(key, 1)
-		_, present, readErr := selected.GetRegistryRow(registryKey)
-		require.NoError(t, readErr)
-		require.True(t, present)
-		_, _, readErr = registry.GetRegistryRow(registryKey)
-		require.ErrorContains(t, readErr, "installing selected snapshot encryption and FSM runtime")
+		require.True(t, registered)
+		require.False(t, walCalled)
+		require.False(t, keys.Has(key))
 		if failure == "wrapper-installation" {
-			return wrapperErr
+			return nil, wrapperErr
 		}
-		cutover = index
-		return nil
+		return func() {
+			require.True(t, walCalled)
+			require.True(t, keys.Has(key))
+			_, _, readErr := registry.GetRegistryRow(encryption.RegistryKey(key, 1))
+			require.ErrorContains(t, readErr, "installing selected snapshot encryption and FSM runtime")
+			cutover = index
+		}, nil
 	}
 	applier, err := encryption.NewApplier(registry, encryption.WithKEK(wrapper), encryption.WithKeystore(keys),
-		encryption.WithSidecarPath(sidecarPath), encryption.WithStateCache(cache), encryption.WithSnapshotRaftWrapInstaller(installer))
+		encryption.WithSidecarPath(sidecarPath), encryption.WithStateCache(cache), encryption.WithSnapshotRaftWrapPreparer(1, 1, prepareWrap))
 	require.NoError(t, err)
 	observer := &receivedEncryptionApplyObserver{}
 	fsm := kv.NewKvFSMWithHLC(target, kv.NewHLC(), kv.WithEncryption(applier), kv.WithApplyObserver(observer))
@@ -153,9 +151,11 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 		return
 	case "wrapper-installation":
 		require.ErrorIs(t, err, wrapperErr)
-		require.Zero(t, cutover)
-		_, readErr := target.GetAt(t.Context(), []byte("key"), 3)
-		require.ErrorContains(t, readErr, "requires recovery before serving operations")
+		require.False(t, walCalled)
+		assertLiveCryptoUntouched()
+		value, readErr := target.GetAt(t.Context(), []byte("sentinel"), 1)
+		require.NoError(t, readErr)
+		require.Equal(t, []byte("live"), value)
 		return
 	case "invalid-suffix", "missing-storage-nonce-grant":
 		assertLiveCryptoUntouched()

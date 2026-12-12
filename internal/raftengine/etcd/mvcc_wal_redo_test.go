@@ -275,35 +275,50 @@ func interruptMVCCWALOrdinaryUpdate(t *testing.T, dir, phase string, segments bo
 		want = [2][]byte{bytes.Repeat([]byte("b"), 8<<10), bytes.Repeat([]byte("c"), 8<<10)}
 	}
 	entries := []*raftpb.Entry{testMVCCWALEntry(n, term, string(want[0])), testMVCCWALEntry(n+1, term, string(want[1]))}
-	state := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(n + 1)}
+	p := leaveOrdinaryWALPreparation(t, j, storage, entries, phase, segments)
+	return j, p, want, originalLen
+}
+
+func leaveOrdinaryWALPreparation(t *testing.T, j *mvccWALJournal, storage *nativeRaftStorage, entries []*raftpb.Entry, phase string, segments bool) mvccWALPreparation {
+	t.Helper()
+	before := j.current.Boundary
+	state := &raftpb.HardState{Term: entries[1].Term, Vote: proto.Uint64(j.certificate.binding.Replica), Commit: entries[1].Index}
 	p, err := j.prepare(t.Context(), state, entries)
 	require.NoError(t, err)
-	require.NoError(t, writeMVCCWALJournalRecord(dir, mvccWALPrepareFile, p))
+	require.NoError(t, writeMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, p))
+	walDir := filepath.Join(j.dir, walDirName)
+	firstState := proto.CloneOf(state)
+	firstState.Commit = proto.Uint64(before.Commit)
+	require.NoError(t, storage.Storage.Save(firstState, entries[:1]))
+	require.NoError(t, storage.Storage.Sync())
+	first, _, err := readMVCCWALWithHash(t.Context(), j.dir, walDir, before.FirstSegment)
+	require.NoError(t, err)
 	switch phase {
 	case "later-torn":
-		physicalState := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(before.Commit)}
-		require.NoError(t, storage.Storage.Save(physicalState, entries[:1]))
-		require.NoError(t, storage.Storage.Sync())
-		first, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
-		require.NoError(t, err)
 		require.NoError(t, storage.Storage.Save(nil, entries[1:]))
-		require.NoError(t, storage.Storage.Sync())
-		second, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
-		require.NoError(t, err)
-		if segments {
-			require.NotEqual(t, first.boundary.LastSegment, second.boundary.LastSegment)
-		}
-		require.NoError(t, storage.Close())
+	case "synced":
+		require.NoError(t, storage.Storage.Save(state, entries[1:]))
+	default:
+		t.Fatalf("unknown interruption phase %q", phase)
+	}
+	require.NoError(t, storage.Storage.Sync())
+	second, _, err := readMVCCWALWithHash(t.Context(), j.dir, walDir, before.FirstSegment)
+	require.NoError(t, err)
+	if segments {
+		require.NotEqual(t, first.boundary.LastSegment, second.boundary.LastSegment)
+	}
+	require.NoError(t, storage.Close())
+	if phase == "later-torn" {
 		segment, end := second.boundary.LastSegment, second.boundary.LastRecordEnd-12
 		if segments {
 			// etcd rolls over only after writing the large entry. The new
 			// segment holds its prologue; the entry is in the old segment.
 			segment, end = first.boundary.LastSegment, first.boundary.LastRecordEnd+12
 		}
-		path := filepath.Join(dir, walDirName, segment)
+		path := filepath.Join(walDir, segment)
 		beforeTear, err := os.ReadFile(path)
 		require.NoError(t, err)
-		require.True(t, bytes.Contains(beforeTear, want[1]), "tear the second entry, not the rollover prologue")
+		require.True(t, bytes.Contains(beforeTear, entries[1].GetData()), "tear the second entry, not the rollover prologue")
 		file, err := os.OpenFile(path, os.O_WRONLY, 0)
 		require.NoError(t, err)
 		require.NoError(t, file.Truncate(end))
@@ -311,25 +326,9 @@ func interruptMVCCWALOrdinaryUpdate(t *testing.T, dir, phase string, segments bo
 		require.NoError(t, file.Close())
 		afterTear, err := os.ReadFile(path)
 		require.NoError(t, err)
-		require.False(t, bytes.Contains(afterTear, want[1]), "second entry must actually be torn")
-	case "synced":
-		firstState := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(before.Commit)}
-		require.NoError(t, storage.Storage.Save(firstState, entries[:1]))
-		require.NoError(t, storage.Storage.Sync())
-		first, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
-		require.NoError(t, err)
-		require.NoError(t, storage.Storage.Save(state, entries[1:]))
-		require.NoError(t, storage.Storage.Sync())
-		second, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
-		require.NoError(t, err)
-		if segments {
-			require.NotEqual(t, first.boundary.LastSegment, second.boundary.LastSegment)
-		}
-		require.NoError(t, storage.Close())
-	default:
-		t.Fatalf("unknown interruption phase %q", phase)
+		require.False(t, bytes.Contains(afterTear, entries[1].GetData()), "second entry must actually be torn")
 	}
-	return j, p, want, originalLen
+	return p
 }
 
 func interruptMVCCWALUpdate(t *testing.T, dir string) (*mvccWALJournal, mvccWALPreparation) {

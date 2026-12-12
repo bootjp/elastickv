@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"os"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
@@ -67,6 +68,6 @@ func prepareReceivedGroups(raftID, base string, groups []noderuntime.GroupSpec, 
 
 func prepareReceivedGroup(raftID, dir string, group noderuntime.GroupSpec, bootstrap bool, cfg noderuntime.BootstrapConfig, spec *clusterbootstrap.GroupBootstrapSpec) (*clusterbootstrap.GroupOpen, error) {
 	start, peers, seed := noderuntime.BootstrapSettingsForGroup(cfg, group.ID, bootstrap)
-	open, err := clusterbootstrap.PrepareGroupOpen(raftengine.FactoryConfig{LocalID: raftID, LocalAddress: group.Address, DataDir: dir, GroupID: group.ID, Bootstrap: start, Peers: peers, BootstrapSeed: seed, JoinAsLearner: cfg.JoinAsLearner}, spec)
+	open, err := clusterbootstrap.PrepareGroupOpen(raftengine.FactoryConfig{LocalID: raftID, LocalAddress: group.Address, DataDir: dir, GroupID: group.ID, Bootstrap: start, Peers: peers, BootstrapSeed: seed, JoinAsLearner: cfg.JoinAsLearner}, spec, os.Getenv(mvccRecoveryProvisionDirEnv))
 	return open, errors.WithStack(err)
 }

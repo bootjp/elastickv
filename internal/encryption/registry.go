@@ -120,6 +120,28 @@ type RegistryValue struct {
 	LastSeenLocalEpoch  uint16
 }
 
+// WriterRegisteredAtEpoch verifies the exact local identity and epoch against
+// the single registry row for this DEK. Malformed evidence fails closed.
+func WriterRegisteredAtEpoch(reg WriterRegistryReader, dekID uint32, fullNodeID uint64, epoch uint16) (bool, error) {
+	raw, ok, err := reg.GetRegistryRow(RegistryKey(dekID, NodeID16(fullNodeID)))
+	if err != nil || !ok {
+		return false, errors.Wrap(err, "writer registration: read registry row")
+	}
+	val, err := DecodeRegistryValue(raw)
+	if err != nil {
+		return false, errors.Wrap(err, "writer registration: decode registry value")
+	}
+	if val.FullNodeID != fullNodeID {
+		return false, errors.Wrapf(ErrWriterUint16Collision,
+			"writer registration: slot belongs to full_node_id %d, expected %d", val.FullNodeID, fullNodeID)
+	}
+	if val.LastSeenLocalEpoch > epoch {
+		return false, errors.Wrapf(ErrLocalEpochRollback,
+			"writer registration: last_seen %d exceeds local epoch %d", val.LastSeenLocalEpoch, epoch)
+	}
+	return val.LastSeenLocalEpoch == epoch, nil
+}
+
 // EncodeRegistryValue serialises rv to its on-disk byte form.
 // Always returns exactly registryValueSize bytes (12).
 func EncodeRegistryValue(rv RegistryValue) []byte {
@@ -131,7 +153,7 @@ func EncodeRegistryValue(rv RegistryValue) []byte {
 }
 
 // DecodeRegistryValue parses an on-disk row value. Fails closed on
-// length mismatch — a truncated or padded row is operational
+// length mismatch or inverted epoch bounds. An invalid row is operational
 // corruption, not a "missing" entry, so the caller surfaces
 // ErrRegistryValueMalformed rather than silently treating the
 // node as un-registered.
@@ -140,9 +162,14 @@ func DecodeRegistryValue(raw []byte) (RegistryValue, error) {
 		return RegistryValue{}, errors.Wrapf(ErrRegistryValueMalformed,
 			"got %d bytes, want %d", len(raw), registryValueSize)
 	}
-	return RegistryValue{
+	val := RegistryValue{
 		FullNodeID:          binary.BigEndian.Uint64(raw[0:8]),
 		FirstSeenLocalEpoch: binary.BigEndian.Uint16(raw[8:10]),
 		LastSeenLocalEpoch:  binary.BigEndian.Uint16(raw[10:12]),
-	}, nil
+	}
+	if val.FirstSeenLocalEpoch > val.LastSeenLocalEpoch {
+		return RegistryValue{}, errors.Wrapf(ErrRegistryValueMalformed,
+			"first_seen %d exceeds last_seen %d", val.FirstSeenLocalEpoch, val.LastSeenLocalEpoch)
+	}
+	return val, nil
 }

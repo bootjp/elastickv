@@ -40,14 +40,28 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	var publishRuntime func() error
+	live, _ := f.encryption.(*encryption.Applier)
+	guard := live.LockSnapshotGeneration()
+	defer guard.Release()
+
+	var publishRuntime func()
+	var publishEncryption encryption.SnapshotEncryptionPublisher
 	applyCandidate := func(st store.MVCCStore) error {
-		finalCheckpoint, encrypted, err := f.applySnapshotTailCandidate(st, index, commit, ceiling, cutover, checkpoint, apply)
+		finalCheckpoint, candidate, err := f.applySnapshotTailCandidate(st, index, commit, ceiling, cutover, checkpoint, apply)
 		if err != nil {
 			return err
 		}
-		return store.SetSnapshotCandidateRuntimePreparer(st, func(selected store.SnapshotGenerationReader) error {
-			publishRuntime, err = f.prepareSelectedSnapshotRuntime(selected, ceiling, cutover, finalCheckpoint, encrypted)
+		changed, err := candidate.prepareEncryptionPublication(guard, &publishEncryption)
+		if err != nil {
+			return err
+		}
+		var publishWrap func()
+		prepareWriter := func(registry encryption.WriterRegistryReader) error {
+			publishWrap, err = f.prepareCandidateRaftWrap(candidate, registry)
+			return err
+		}
+		return store.SetSnapshotCandidateRuntimePreparer(st, changed, prepareWriter, func(selected store.SnapshotGenerationReader) error {
+			publishRuntime, err = f.prepareSelectedSnapshotRuntime(selected, ceiling, cutover, finalCheckpoint, publishWrap)
 			return err
 		})
 	}
@@ -55,7 +69,11 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 		if publishRuntime == nil {
 			return errors.New("received snapshot runtime was not prepared")
 		}
-		return publishRuntime()
+		if publishEncryption != nil {
+			return errors.WithStack(publishEncryption(publishRuntime))
+		}
+		publishRuntime()
+		return nil
 	}
 	return errors.WithStack(restorer.RestoreRaftSnapshotCandidateTailChecked(br, index, commit, stamp,
 		applyCandidate, complete, checkpoint, compileMigrationRetirementSelector, finalizeRuntime))
@@ -65,8 +83,8 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 // only the eventual write target of the pin journal. All clock observations,
 // tracker notifications and control-state changes belong to the probe.
 func (f *kvFSM) prepareSelectedSnapshotRuntime(selected store.SnapshotGenerationReader, ceiling, cutover uint64,
-	checkpoint encryption.SnapshotCheckpoint, encrypted bool,
-) (func() error, error) {
+	checkpoint encryption.SnapshotCheckpoint, publishWrap func(),
+) (func(), error) {
 	probe := &kvFSM{store: f.store, hlc: NewHLC(), shardGroupID: f.shardGroupID,
 		ttlInlineCapabilityDisabled: f.ttlInlineCapabilityDisabled,
 		readTracker:                 NewActiveTimestampTracker(WithActiveTimestampTrackerSweepInterval(0))}
@@ -75,20 +93,11 @@ func (f *kvFSM) prepareSelectedSnapshotRuntime(selected store.SnapshotGeneration
 	if err := probe.restoreSnapshotRuntimeFrom(selected, ceiling, cutover, checkpoint); err != nil {
 		return nil, err
 	}
-	var registry encryption.WriterRegistryReader
-	if encrypted {
-		var err error
-		registry, err = selected.SnapshotWriterRegistry()
-		if err != nil {
-			return nil, errors.Wrap(err, "stage received snapshot writer registry")
-		}
-	}
-	return func() error {
-		if err := f.installReceivedSnapshotRaftWrap(registry); err != nil {
-			return err
+	return func() {
+		if publishWrap != nil {
+			publishWrap()
 		}
 		f.publishSelectedSnapshotRuntime(probe, ceiling, notifyFloor)
-		return nil
 	}, nil
 }
 
@@ -123,32 +132,21 @@ func (f *kvFSM) publishSelectedSnapshotRuntime(probe *kvFSM, ceiling, notifyFloo
 
 func (f *kvFSM) applySnapshotTailCandidate(st store.MVCCStore, index, commit, ceiling, cutover uint64,
 	checkpoint encryption.SnapshotCheckpoint, apply func(raftengine.StateMachine) error,
-) (encryption.SnapshotCheckpoint, bool, error) {
+) (encryption.SnapshotCheckpoint, *encryptedSnapshotCandidate, error) {
 	candidate, target, err := f.prepareSnapshotTailCandidate(st, index, ceiling, cutover, checkpoint)
 	if err != nil {
-		return checkpoint, false, err
+		return checkpoint, nil, err
 	}
 	if err := apply(target); err != nil {
-		return checkpoint, false, err
+		return checkpoint, nil, err
 	}
 	// Read the final durable state through the candidate's store and cipher.
 	// The replay caches may not reflect every write in the committed suffix.
 	if err := candidate.validateSnapshotTailRuntime(commit); err != nil {
-		return checkpoint, false, errors.Wrap(err, "validate received snapshot suffix")
+		return checkpoint, nil, errors.Wrap(err, "validate received snapshot suffix")
 	}
-	finalCheckpoint := candidate.encryptionCheckpoint
-	encrypted, ok := target.(*encryptedSnapshotCandidate)
-	if !ok {
-		return finalCheckpoint, false, nil
-	}
-	publish, err := encrypted.prepareEncryptionPublication()
-	if err != nil {
-		return checkpoint, false, err
-	}
-	if err := store.SetSnapshotCandidateEncryptionPublisher(st, publish); err != nil {
-		return checkpoint, false, errors.WithStack(err)
-	}
-	return finalCheckpoint, publish != nil, nil
+	encrypted, _ := target.(*encryptedSnapshotCandidate)
+	return candidate.encryptionCheckpoint, encrypted, nil
 }
 
 func (f *kvFSM) validateSnapshotTailRuntime(commit uint64) error {
@@ -161,17 +159,6 @@ func (f *kvFSM) validateSnapshotTailRuntime(commit uint64) error {
 		}
 	}
 	return f.validateSnapshotTailCheckpoint(commit)
-}
-
-func (f *kvFSM) installReceivedSnapshotRaftWrap(registry encryption.WriterRegistryReader) error {
-	if registry == nil {
-		return nil
-	}
-	applier, ok := f.encryption.(*encryption.Applier)
-	if !ok {
-		return nil
-	}
-	return errors.WithStack(applier.InstallPublishedSnapshotRaftWrap(registry))
 }
 
 // InvalidateSnapshotRuntime fences direct store access after the Raft/FSM
