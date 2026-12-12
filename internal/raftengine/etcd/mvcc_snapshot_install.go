@@ -75,6 +75,7 @@ func (e *Engine) restoreReceivedMVCCReadyOrInvalidate(ctx context.Context, nativ
 		return err
 	}
 	e.snapshotRestoring.Store(true)
+	e.readFenceGeneration.Add(1)
 	e.invalidateAdmission()
 	if err := e.retireLocalSnapshotLocked(); err != nil {
 		return err
@@ -160,10 +161,7 @@ func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.
 	if err := e.restoreReceivedVolatileTail(rd); err != nil {
 		return err
 	}
-	e.setApplied(rd.GetCommit())
-	if err := e.reconcilePendingConfChangeFence(); err != nil {
-		return err
-	}
+	e.applied = rd.GetCommit()
 	if err := e.publishReceivedConfiguration(configuration); err != nil {
 		return err
 	}
@@ -175,6 +173,9 @@ func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.
 		return err
 	}
 	if err := native.retireReceivedSnapshotStages(); err != nil {
+		return err
+	}
+	if err := e.reconcilePendingConfChangeFenceAt(e.applied); err != nil {
 		return err
 	}
 	return e.publishReceivedMVCCNode(raw)
@@ -195,8 +196,10 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 			return err
 		}
 	}
+	e.appliedIndex.Store(e.applied)
 	e.awaitingMVCCLearner.Store(nil)
 	e.snapshotRestoring.Store(false)
+	e.refreshStatus()
 	return nil
 }
 

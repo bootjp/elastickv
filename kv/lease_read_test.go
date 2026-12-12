@@ -30,6 +30,9 @@ type fakeLeaseEngine struct {
 	proposeApply             func([]byte) // invoked after a successful propose (FSM apply simulation)
 	state                    atomic.Value // stores raftengine.State; default Leader
 	lastQuorumAckMonoNs      atomic.Int64 // 0 = no ack yet. Updated by setQuorumAck().
+	restoring                atomic.Bool
+	readFenceGeneration      atomic.Uint64
+	appliedHook              func()
 	leaderLossCallbacksMu    sync.Mutex
 	leaderLossCallbacks      []fakeLeaseEngineCb
 	registerLeaderLossCalled atomic.Int32
@@ -49,6 +52,10 @@ func (e *fakeLeaseEngine) State() raftengine.State {
 	}
 	return raftengine.StateLeader
 }
+func (e *fakeLeaseEngine) ReadinessState() raftengine.ReadinessState {
+	return raftengine.ReadinessState{Restoring: e.restoring.Load()}
+}
+func (e *fakeLeaseEngine) ReadFenceGeneration() uint64 { return e.readFenceGeneration.Load() }
 func (e *fakeLeaseEngine) Leader() raftengine.LeaderInfo {
 	return raftengine.LeaderInfo{ID: "n1", Address: "127.0.0.1:0"}
 }
@@ -88,7 +95,12 @@ func (e *fakeLeaseEngine) ProposeAdmin(ctx context.Context, data []byte) (*rafte
 }
 func (e *fakeLeaseEngine) Close() error                 { return nil }
 func (e *fakeLeaseEngine) LeaseDuration() time.Duration { return e.leaseDur }
-func (e *fakeLeaseEngine) AppliedIndex() uint64         { return e.applied }
+func (e *fakeLeaseEngine) AppliedIndex() uint64 {
+	if e.appliedHook != nil {
+		e.appliedHook()
+	}
+	return e.applied
+}
 func (e *fakeLeaseEngine) LastQuorumAck() monoclock.Instant {
 	// Honor the raftengine.LeaseProvider contract that non-leaders
 	// return the zero Instant, mirroring the production etcd engine.
@@ -212,20 +224,212 @@ func applyHLCLeaseEntryToClock(t testing.TB, clock *HLC) func([]byte) {
 
 // --- Coordinate.LeaseRead -----------------------------------------------
 
-// A delayed receipt, successful read or write cannot satisfy a later read.
-func TestCoordinate_LeaseRead_CachedLeaseRequiresReadIndex(t *testing.T) {
+// TestCoordinate_LeaseRead_EngineAckFastPath covers the engine-driven
+// primary path introduced in feat/engine-driven-lease: a fresh
+// LastQuorumAck alone (cold caller-side lease, no prior
+// LinearizableRead) must satisfy LeaseRead without consulting the
+// engine's slow-path read API.
+func TestCoordinate_LeaseRead_EngineAckFastPath(t *testing.T) {
+	t.Parallel()
+	eng := &fakeLeaseEngine{applied: 123, leaseDur: time.Hour}
+	eng.setQuorumAck(monoclock.Now())
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	require.False(t, c.lease.valid(monoclock.Now()),
+		"caller-side lease must start cold so the fast-path hit is attributable to the engine ack")
+
+	idx, err := c.LeaseRead(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(123), idx)
+	require.Equal(t, int32(0), eng.linearizableCalls.Load(),
+		"engine-driven ack alone must skip LinearizableRead")
+	require.False(t, c.lease.valid(monoclock.Now()),
+		"engine-driven fast path must not warm the caller-side lease")
+}
+
+// TestCoordinate_LeaseRead_EngineAckStaleFallsThrough covers the
+// stale-ack case: if the engine's ack has aged past LeaseDuration we
+// must NOT serve from AppliedIndex alone, and instead take the slow
+// path through LinearizableRead.
+func TestCoordinate_LeaseRead_EngineAckStaleFallsThrough(t *testing.T) {
+	t.Parallel()
+	eng := &fakeLeaseEngine{applied: 7, leaseDur: 50 * time.Millisecond}
+	// Set the ack far enough in the past that time.Since(ack) > leaseDur.
+	eng.setQuorumAck(monoclock.Now().Add(-time.Hour))
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	_, err := c.LeaseRead(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load(),
+		"stale engine ack must fall through to LinearizableRead")
+}
+
+// TestCoordinate_LeaseRead_EngineAckIgnoredWhenNotLeader covers the
+// engine-state guard: even with a fresh ack, if the engine reports a
+// non-leader role the fast path must NOT fire -- the ack could be
+// inherited state from a just-lost leader term.
+func TestCoordinate_LeaseRead_EngineAckIgnoredWhenNotLeader(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("not leader")
+	eng := &fakeLeaseEngine{applied: 7, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.state.Store(raftengine.StateFollower)
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load(),
+		"non-leader state must bypass the engine ack fast path")
+}
+
+func TestCoordinate_LeaseRead_FastPathSkipsEngine(t *testing.T) {
 	t.Parallel()
 	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour}
 	c := NewCoordinatorWithEngine(nil, eng)
-	eng.setQuorumAck(monoclock.Now())
+
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+
 	idx, err := c.LeaseRead(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), idx)
+	require.Equal(t, int32(0), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_RestoreBypassesBothLeases(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.restoring.Store(true)
+	c := NewCoordinatorWithEngine(nil, eng)
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
 	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestLeaseReadEngineCtx_RestoreBypassesLease(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.restoring.Store(true)
+	_, err := leaseReadEngineCtx(context.Background(), eng)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_SnapshotGenerationChangeFallsBack(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("snapshot crossed lease read")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.appliedHook = func() { eng.readFenceGeneration.Add(1) }
+	c := NewCoordinatorWithEngine(nil, eng)
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestLeaseReadEngineCtx_SnapshotGenerationChangeFallsBack(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("snapshot crossed lease read")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.appliedHook = func() { eng.readFenceGeneration.Add(1) }
+	_, err := leaseReadEngineCtx(context.Background(), eng)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_SlowPathRefreshesLease(t *testing.T) {
+	t.Parallel()
+	eng := &fakeLeaseEngine{applied: 50, leaseDur: time.Hour}
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	idx, err := c.LeaseRead(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(50), idx)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+
+	require.True(t, c.lease.valid(monoclock.Now()))
+
+	idx2, err := c.LeaseRead(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(50), idx2)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load(), "second read should hit fast path")
+}
+
+func TestCoordinate_LeaseRead_ErrorInvalidatesLease(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("read-index failed")
+	eng := &fakeLeaseEngine{applied: 7, leaseDur: time.Hour, linearizableErr: sentinel}
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	c.lease.invalidate() // force slow path
+
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.False(t, c.lease.valid(monoclock.Now()))
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+
+	// Subsequent call also takes slow path because lease is invalidated.
+	_, err = c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(2), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_FallbackWhenEngineNotLeader(t *testing.T) {
+	t.Parallel()
+	// Even with a currently-valid lease, if the engine already reports
+	// a non-leader state (e.g. a leader-loss transition that has not
+	// yet triggered the async invalidation callback), LeaseRead must
+	// NOT return the fast-path AppliedIndex -- it must fall through
+	// to LinearizableRead, which will fail fast on a non-leader.
+	sentinel := errors.New("not leader")
+	eng := &fakeLeaseEngine{applied: 7, leaseDur: time.Hour, linearizableErr: sentinel}
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	// Warm the lease so valid() returns true.
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	require.True(t, c.lease.valid(monoclock.Now()))
+
+	// Engine transitioned to follower (or unknown); async invalidate
+	// hasn't run yet.
+	eng.state.Store(raftengine.StateFollower)
+
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel,
+		"fast path must not hide an already-known non-leader state")
+	require.Equal(t, int32(1), eng.linearizableCalls.Load(),
+		"non-leader state must force the slow path")
+}
+
+func TestCoordinate_LeaseRead_FallbackWhenLeaseDurationZero(t *testing.T) {
+	t.Parallel()
+	// Misconfigured tick settings can produce LeaseDuration <= 0.
+	// The implementation must short-circuit to LinearizableRead
+	// without touching lease state; otherwise extend(now+0, ...) would
+	// run on every slow-path call for no benefit.
+	eng := &fakeLeaseEngine{applied: 3, leaseDur: 0}
+	eng.setQuorumAck(monoclock.Now())
+	obs := &countingLeaseObserver{}
+	c := NewCoordinatorWithEngine(nil, eng, WithLeaseReadObserver(obs))
+
+	idx, err := c.LeaseRead(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), idx)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+	require.False(t, c.lease.valid(monoclock.Now()),
+		"lease must not have been extended when LeaseDuration <= 0")
+
+	// Every subsequent call must still take the slow path.
 	eng.linearizableErr = raftengine.ErrNotLeader
 	_, err = c.LeaseReadForKey(context.Background(), []byte("key"))
 	require.ErrorIs(t, err, raftengine.ErrNotLeader)
 	require.Equal(t, int32(2), eng.linearizableCalls.Load())
+	require.Equal(t, int32(2), obs.misses.Load())
 }
 
 func TestCoordinate_LeaseRead_FallbackWhenEngineLacksLeaseProvider(t *testing.T) {
@@ -255,8 +459,52 @@ func TestCoordinate_CloseDeregistersLeaderLossCallback(t *testing.T) {
 
 	require.NoError(t, c.Close())
 
-	require.Empty(t, eng.leaderLossCallbacks)
+	// After Close, firing leader-loss must NOT invoke this Coordinate's
+	// invalidate (it must have been removed from the engine's slice).
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	require.True(t, c.lease.valid(monoclock.Now()))
+	eng.fireLeaderLoss()
+	require.True(t, c.lease.valid(monoclock.Now()),
+		"Close must remove the callback so subsequent leader-loss firings do NOT touch this Coordinate's lease")
+
+	// Close is idempotent.
 	require.NoError(t, c.Close())
+}
+
+func TestCoordinate_RegistersLeaderLossCallback(t *testing.T) {
+	t.Parallel()
+	eng := &fakeLeaseEngine{applied: 1, leaseDur: time.Hour}
+	c := NewCoordinatorWithEngine(nil, eng)
+	require.Equal(t, int32(1), eng.registerLeaderLossCalled.Load())
+
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	require.True(t, c.lease.valid(monoclock.Now()))
+
+	eng.fireLeaderLoss()
+	require.False(t, c.lease.valid(monoclock.Now()),
+		"leader-loss callback must invalidate the lease")
+}
+
+// --- Amortization end-to-end ---------------------------------------------
+
+// TestCoordinate_LeaseRead_AmortizesLinearizableRead is the Phase-4 design
+// item proving the lease actually amortizes the cost: N calls within a
+// single lease window must trigger only the first slow-path
+// LinearizableRead and N-1 fast-path returns.
+func TestCoordinate_LeaseRead_AmortizesLinearizableRead(t *testing.T) {
+	t.Parallel()
+	const N = 100
+	eng := &fakeLeaseEngine{applied: 9, leaseDur: time.Hour}
+	c := NewCoordinatorWithEngine(nil, eng)
+
+	for i := 0; i < N; i++ {
+		idx, err := c.LeaseRead(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, uint64(9), idx)
+	}
+
+	require.Equal(t, int32(1), eng.linearizableCalls.Load(),
+		"100 LeaseRead calls inside the lease window should trigger exactly 1 LinearizableRead")
 }
 
 // countingLeaseObserver records hits and misses for assertion purposes.
@@ -273,7 +521,7 @@ func (o *countingLeaseObserver) ObserveLeaseRead(hit bool) {
 	o.misses.Add(1)
 }
 
-func TestCoordinate_LeaseRead_ObserverCountsReadIndex(t *testing.T) {
+func TestCoordinate_LeaseRead_ObserverSeparatesHitsFromMisses(t *testing.T) {
 	t.Parallel()
 	eng := &fakeLeaseEngine{applied: 77, leaseDur: time.Hour}
 	obs := &countingLeaseObserver{}
@@ -285,13 +533,13 @@ func TestCoordinate_LeaseRead_ObserverCountsReadIndex(t *testing.T) {
 	require.Equal(t, int32(0), obs.hits.Load())
 	require.Equal(t, int32(1), obs.misses.Load())
 
-	// Every later call also needs its own confirmation.
+	// The slow path refreshed the lease; the next N calls must all be hits.
 	for i := 0; i < 5; i++ {
 		_, err := c.LeaseRead(context.Background())
 		require.NoError(t, err)
 	}
-	require.Equal(t, int32(0), obs.hits.Load())
-	require.Equal(t, int32(6), obs.misses.Load())
+	require.Equal(t, int32(5), obs.hits.Load())
+	require.Equal(t, int32(1), obs.misses.Load())
 }
 
 // --- leaseReadEngineCtx -------------------------------------------------

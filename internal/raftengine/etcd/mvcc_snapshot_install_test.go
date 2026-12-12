@@ -195,6 +195,11 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 		commit++
 	}
 	entries = append(entries, mvccSnapshotValueEntry(t, commit, term, 3, "committed"), mvccSnapshotValueEntry(t, commit+1, term, 4, "uncommitted"))
+	if withConfiguration {
+		remove, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeRemoveNode.Enum(), NodeId: proto.Uint64(2)})
+		require.NoError(t, err)
+		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(commit + 2), Term: proto.Uint64(term), Type: raftpb.EntryConfChange.Enum(), Data: remove})
+	}
 	err = e.installReceivedMVCCReady(etcdraft.Ready{
 		Snapshot: snapshot, HardState: &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(commit)},
 		Entries: entries,
@@ -204,6 +209,7 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 	require.Equal(t, commit, e.rawNode.BasicStatus().Applied)
 	if withConfiguration {
 		require.Contains(t, e.rawNode.Status().Config.Learners, uint64(2))
+		require.Equal(t, commit+2, e.pendingConfChangeIndex.Load(), "publishing the committed add must preserve the uncommitted removal fence")
 	}
 	value, err := st.GetAt(t.Context(), []byte("key"), 4)
 	require.NoError(t, err)
@@ -231,7 +237,7 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 	require.Empty(t, selected.Metadata.ConfState.Learners)
 	last, err := prepared.disk.Storage.LastIndex()
 	require.NoError(t, err)
-	require.Equal(t, commit+1, last)
+	require.Equal(t, entries[len(entries)-1].GetIndex(), last)
 	value, err = st.GetAt(t.Context(), []byte("key"), 4)
 	require.NoError(t, err)
 	require.Equal(t, "committed", string(value))

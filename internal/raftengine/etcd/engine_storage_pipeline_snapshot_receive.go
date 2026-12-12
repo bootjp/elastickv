@@ -53,6 +53,11 @@ func (p *engineStoragePipeline) waitingForAuthenticatedSnapshot() bool {
 // snapshot Ready itself so an old actor receipt cannot reach the new RawNode.
 func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (retErr error) {
 	p := e.storagePipeline
+	defer func() {
+		if retErr == nil && len(p.deferredSnapshots) == 0 && p.receiving == nil && p.normalizingReceived == nil {
+			e.snapshotTransition.Store(false)
+		}
+	}()
 	if input.lease != nil {
 		defer p.snapshotResources.forget(input.lease)
 		defer func() { retErr = errors.Join(retErr, input.lease.close()) }()
@@ -64,15 +69,7 @@ func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (r
 	if err != nil {
 		return err
 	}
-	e.snapshotTransition.Store(true)
-	defer func() {
-		if retErr == nil {
-			e.snapshotTransition.Store(false)
-		}
-	}()
-	e.ackTracker.reset()
-	e.singleNodeLeaderAckMonoNs.Store(0)
-	e.fireLeaderLossCallbacks()
+	e.beginSnapshotTransition()
 	if err := e.withNative(context.Background(), nil, func() error {
 		e.recordLeaderContact(verified)
 		return e.stepPeerAndCaptureCommit(&verified)
@@ -141,10 +138,7 @@ func (e *Engine) frontPipelineReceivedSnapshot(request *pipelineSnapshotRequest)
 	if p.normalizingReceived == plan {
 		p.normalizingReceived = nil
 	}
-	e.snapshotTransition.Store(true)
-	e.ackTracker.reset()
-	e.singleNodeLeaderAckMonoNs.Store(0)
-	e.fireLeaderLossCallbacks()
+	e.beginSnapshotTransition()
 	e.recordLeaderContact(*plan.message)
 	if err := e.stepRawNode(plan.message); err != nil {
 		request.reply <- err
@@ -333,7 +327,7 @@ func (e *Engine) publishPipelineReceivedSnapshot(plan *pipelineSnapshotPlan) err
 	}
 	e.snapshotConfigurationReplayIndex = 0
 	e.applied = snapshot.GetMetadata().GetIndex()
-	e.clearPendingConfChange(e.applied)
+	e.resetSnapshotConfChangeFence()
 	state := confStateValue(snapshot.GetMetadata().GetConfState())
 	e.refreshVoterCache(state)
 	e.setConfigurationFromConfState(state, configurationIndex)

@@ -463,6 +463,9 @@ type Engine struct {
 	snapshotConfigurationReplayIndex uint64
 	configurationTransition          atomic.Bool
 	snapshotTransition               atomic.Bool
+	// readFenceGeneration changes before a received snapshot may replace the
+	// FSM. Lease readers compare it across their complete local read.
+	readFenceGeneration atomic.Uint64
 	// voterCount is the count of nodes in the latest applied
 	// ConfState.Voters (including self if voter). isLearnerNode is the
 	// matching set membership lookup keyed by node ID. Both are written
@@ -1412,6 +1415,15 @@ func (e *Engine) ReadinessState() raftengine.ReadinessState {
 	default:
 	}
 	return state
+}
+
+// ReadFenceGeneration changes whenever a received snapshot can replace the
+// current FSM view. A lease reader must validate it after reading local state.
+func (e *Engine) ReadFenceGeneration() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.readFenceGeneration.Load()
 }
 
 func (e *Engine) WaitStarted(ctx context.Context) error {
@@ -3022,6 +3034,7 @@ func (e *Engine) persistReadyWithSnapshotLocked(rd etcdraft.Ready) error {
 	} else if err = e.validateReceivedState(); err != nil {
 		return err
 	}
+	e.appliedIndex.Store(e.applied)
 	e.finishSnapshotReadyLocked(s)
 	e.snapshotRestoring.Store(false)
 	return nil
@@ -3157,12 +3170,20 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 		return err
 	}
 	*msg = verified
-	if msg.GetType() == raftpb.MsgSnap && hasMVCCWALJournal(e.persist) {
-		e.snapshotTransition.Store(true)
+	if msg.GetType() == raftpb.MsgSnap && (e.storagePipeline == nil || hasMVCCWALJournal(e.persist)) {
+		e.beginSnapshotTransition()
 	}
 	e.recordLeaderContact(*msg)
 	e.recordQuorumAck(*msg)
 	return e.stepPeerAndCaptureCommit(msg)
+}
+
+func (e *Engine) beginSnapshotTransition() {
+	e.snapshotTransition.Store(true)
+	e.readFenceGeneration.Add(1)
+	e.ackTracker.reset()
+	e.singleNodeLeaderAckMonoNs.Store(0)
+	e.fireLeaderLossCallbacks()
 }
 
 func (e *Engine) stepPeerAndCaptureCommit(msg *raftpb.Message) error {
@@ -3450,11 +3471,7 @@ func (e *Engine) applyReadySnapshot(snapshot *raftpb.Snapshot) error {
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
-	if err := e.applyReadySnapshotLocked(snapshot); err != nil {
-		return err
-	}
-	e.snapshotRestoring.Store(false)
-	return nil
+	return e.applyReadySnapshotLocked(snapshot)
 }
 
 func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
@@ -3472,14 +3489,17 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot) error {
 	if err = e.finishReceivedRestore(snapshot, peers); err != nil {
 		return err
 	}
+	e.appliedIndex.Store(e.applied)
 	e.snapshotRestoring.Store(false)
 	return nil
 }
+
 func (e *Engine) prepareReceivedInstall(snapshot *raftpb.Snapshot) ([]Peer, *receivedPayload, error) {
 	if err := validateReceivedMetadata(snapshot); err != nil {
 		return nil, nil, err
 	}
 	e.snapshotRestoring.Store(true)
+	e.readFenceGeneration.Add(1)
 	e.invalidateAdmission()
 	if err := e.retireLocalSnapshotLocked(); err != nil {
 		return nil, nil, err
@@ -3601,7 +3621,6 @@ func (e *Engine) publishInstalledSnapshot(snapshot *raftpb.Snapshot, peers []Pee
 	e.snapshotMemberSince = nil
 	e.snapshotAttempts = nil
 	e.applied = snapshot.GetMetadata().GetIndex()
-	e.appliedIndex.Store(snapshot.GetMetadata().GetIndex())
 	// Refresh the voter-cache from the snapshot's ConfState so
 	// downstream apply-loop reads (recordQuorumAck, refreshStatus,
 	// removePeer) see the post-snapshot voter set even before any
@@ -3609,6 +3628,7 @@ func (e *Engine) publishInstalledSnapshot(snapshot *raftpb.Snapshot, peers []Pee
 	// sequence in applyConfigChange. The order matches §4.6:
 	// voterCache first, then config.Servers.
 	e.refreshVoterCache(confState)
+	e.resetSnapshotConfChangeFence()
 	e.setConfigurationFromConfState(confState, configurationIndex)
 	// Persist the post-snapshot peers file with suffrage drawn from
 	// the snapshot's ConfState so a learner that received catch-up
@@ -4815,16 +4835,17 @@ func (e *Engine) observeNativeStatus() (raftengine.State, raftengine.Status) {
 	lastSnapshotIndex, _ := e.storedSnapshotIndex()
 	state := translateState(basic.RaftState)
 	leader := e.leaderInfo(basic.Lead)
+	publishedApplied := e.appliedIndex.Load()
 
 	status := raftengine.Status{
 		State:              state,
 		Leader:             leader,
 		Term:               basic.GetTerm(),
 		CommitIndex:        basic.GetCommit(),
-		AppliedIndex:       e.applied,
+		AppliedIndex:       publishedApplied,
 		LastLogIndex:       lastLogIndex,
 		LastSnapshotIndex:  lastSnapshotIndex,
-		FSMPending:         pendingEntries(basic.GetCommit(), e.applied),
+		FSMPending:         pendingEntries(basic.GetCommit(), publishedApplied),
 		NumPeers:           numPeers,
 		LastContact:        lastContactFor(state, basic.Lead, e.lastLeaderContactFrom, e.lastLeaderContactAt),
 		ConfigurationIndex: e.currentConfigIndex(),
@@ -5251,6 +5272,10 @@ func (e *Engine) hasPendingConfChange() bool {
 // loss. A missing index is not enough: the proposal may still live only in
 // raft's unstable log, so the fence remains until storage covers the index.
 func (e *Engine) reconcilePendingConfChangeFence() error {
+	return e.reconcilePendingConfChangeFenceAt(e.appliedIndex.Load())
+}
+
+func (e *Engine) reconcilePendingConfChangeFenceAt(applied uint64) error {
 	pending := e.pendingConfChangeIndex.Load()
 	if pending == 0 {
 		return nil
@@ -5258,7 +5283,7 @@ func (e *Engine) reconcilePendingConfChangeFence() error {
 	if e.storage == nil {
 		return nil
 	}
-	if e.appliedIndex.Load() >= pending {
+	if applied >= pending {
 		e.clearPendingConfChange(pending)
 		return nil
 	}
@@ -5359,7 +5384,7 @@ func (e *Engine) setConfigIndex(index uint64) {
 	}
 }
 
-func (e *Engine) setConfigurationFromConfState(conf raftpb.ConfState, index uint64) {
+func (e *Engine) resetSnapshotConfChangeFence() {
 	// The snapshot replaced the log and its address inventory. A reply to
 	// the previous leader carries its own one-use route across this boundary.
 	e.pendingConfChangeIndex.Store(0) // ApplySnapshot discarded the prior suffix.
@@ -5368,6 +5393,9 @@ func (e *Engine) setConfigurationFromConfState(conf raftpb.ConfState, index uint
 			e.restorePendingConfChangeFenceFromEntry(entry)
 		}
 	}
+}
+
+func (e *Engine) setConfigurationFromConfState(conf raftpb.ConfState, index uint64) {
 	for id := range e.peers {
 		if !slices.Contains(conf.GetVoters(), id) && !slices.Contains(conf.GetLearners(), id) && !slices.Contains(conf.GetVotersOutgoing(), id) && !slices.Contains(conf.GetLearnersNext(), id) {
 			e.removePeer(id)

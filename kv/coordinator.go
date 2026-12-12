@@ -180,9 +180,13 @@ func NewCoordinatorWithEngine(txm Transactional, engine raftengine.Engine, opts 
 	for _, opt := range opts {
 		opt(c)
 	}
-	// A leader transition invalidates the local timestamp window.
+	// A leader transition invalidates both leader-local caches.
 	if lp, ok := engine.(raftengine.LeaseProvider); ok {
-		c.deregisterLeaseCb = lp.RegisterLeaderLossCallback(c.invalidateTimestampWindow)
+		c.lp = lp
+		c.deregisterLeaseCb = lp.RegisterLeaderLossCallback(func() {
+			c.lease.invalidate()
+			c.invalidateTimestampWindow()
+		})
 	}
 	return c
 }
@@ -232,6 +236,8 @@ type Coordinate struct {
 	tsAllocator TimestampAllocator
 	connCache   GRPCConnCache
 	log         *slog.Logger
+	lp          raftengine.LeaseProvider
+	lease       leaseState
 	// hlcRenewalBlocked lets startup code temporarily suppress background HLC
 	// lease proposals while another startup-only Raft mutation must run first.
 	hlcRenewalBlocked func() bool
@@ -1026,12 +1032,64 @@ func (c *Coordinate) MarkUnattributableClientRead(routeID uint64) {
 	}
 }
 
-// LeaseRead confirms a fresh Raft ReadIndex and waits for local application.
+// LeaseRead uses a fenced lease when the engine enables it. Otherwise it
+// confirms a fresh Raft ReadIndex and waits for local application.
 func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
-	if c.leaseObserver != nil {
-		c.leaseObserver.ObserveLeaseRead(false)
+	var leaseDur time.Duration
+	if c.lp != nil {
+		leaseDur = c.lp.LeaseDuration()
 	}
-	return c.LinearizableRead(ctx)
+	if leaseDur <= 0 {
+		// The native etcd engine requires a fresh ReadIndex for every read.
+		c.observeLeaseRead(false)
+		return c.LinearizableRead(ctx)
+	}
+	fence, ready := leaseReadFenceStart(c.engine)
+	if !ready {
+		c.lease.invalidate()
+		c.observeLeaseRead(false)
+		return c.LinearizableRead(ctx)
+	}
+	// Anchor a successful slow read at its start so its latency cannot
+	// extend the lease beyond the original quorum window.
+	now := monoclock.Now()
+	expectedGen := c.lease.generation()
+	if index, ok := c.leaseFastIndex(now, leaseDur, fence); ok {
+		c.observeLeaseRead(true)
+		return index, nil
+	}
+	c.observeLeaseRead(false)
+	idx, err := c.LinearizableRead(ctx)
+	if err != nil {
+		if isLeadershipLossError(err) {
+			c.lease.invalidate()
+		}
+		return 0, err
+	}
+	c.lease.extend(now.Add(leaseDur), expectedGen)
+	return idx, nil
+}
+
+func (c *Coordinate) leaseFastIndex(now monoclock.Instant, leaseDur time.Duration, fence leaseReadFence) (uint64, bool) {
+	state := c.engine.State()
+	// The caller lease covers the first read after startup, before a quorum
+	// heartbeat has populated LastQuorumAck.
+	if !engineLeaseAckValid(state, c.lp.LastQuorumAck(), now, leaseDur) &&
+		(!c.lease.valid(now) || state != raftengine.StateLeader) {
+		return 0, false
+	}
+	index := c.lp.AppliedIndex()
+	if leaseReadFenceValid(c.engine, fence) {
+		return index, true
+	}
+	c.lease.invalidate()
+	return 0, false
+}
+
+func (c *Coordinate) observeLeaseRead(hit bool) {
+	if c.leaseObserver != nil {
+		c.leaseObserver.ObserveLeaseRead(hit)
+	}
 }
 
 // engineLeaseAckValid returns whether the engine-driven lease anchor
