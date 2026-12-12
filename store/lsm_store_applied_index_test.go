@@ -253,7 +253,7 @@ func TestRetireMigrationRaft_BundlesMetaAppliedIndex(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	seedPromotionState(t, ctx, ps, 9, []byte("promote|"), []byte("promoted"))
+	seedPromotionState(t, ps, 9, PromotionState{Done: true, PromotedRows: 1, MaxPromotedTS: 19})
 
 	const entryIdx uint64 = 125
 	require.NoError(t, ps.RetireMigrationRaft(ctx, 9, entryIdx))

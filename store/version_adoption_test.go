@@ -48,9 +48,7 @@ func adoptRowsForTest(t *testing.T, st MVCCStore, jobID, index uint64) {
 		authorized++
 		return nil
 	}
-	promoter, ok := st.(MigrationPromoter)
-	require.True(t, ok)
-	result, err := promoter.PromoteVersions(t.Context(), opts)
+	result, err := promotePageForTest(t, st, opts)
 	require.NoError(t, err)
 	require.True(t, result.Done)
 	require.Equal(t, uint64(2), result.PromotedRows)
@@ -83,9 +81,7 @@ func TestVersionAdoptionRequiresAuthorityAndPreservesOriginalVersion(t *testing.
 		stageAdoptionRowsForTest(t, st, 8, 3)
 		_, err := st.GetAt(t.Context(), []byte("n"), 30)
 		require.ErrorIs(t, err, ErrKeyNotFound)
-		promoter, ok := st.(MigrationPromoter)
-		require.True(t, ok)
-		_, err = promoter.PromoteVersions(t.Context(), adoptionPromotionForTest(8, 4))
+		_, err = promotePageForTest(t, st, adoptionPromotionForTest(8, 4))
 		require.ErrorIs(t, err, ErrMigrationRetired)
 		adoptRowsForTest(t, st, 8, 4)
 		assertAdoptedRowsForTest(t, st, 3)

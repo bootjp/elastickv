@@ -184,15 +184,16 @@ func TestMigrationVersionIdentityPromotionConflictIsAtomic(t *testing.T) {
 		promoter, ok := st.(MigrationPromoter)
 		require.True(t, ok)
 		_, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
-			JobID: 1, AppliedIndex: 1, StartKey: stagedPrefix, EndKey: PrefixScanEnd(stagedPrefix), MaxVersions: 16,
+			JobID: 0, AppliedIndex: 1, StartKey: stagedPrefix, EndKey: PrefixScanEnd(stagedPrefix), MaxVersions: 16,
 			TargetKey: func(key []byte) ([]byte, bool) { return key[len(stagedPrefix):], true },
 		})
 		require.ErrorIs(t, err, ErrMigrationVersionConflict)
-		_, err = st.GetAt(ctx, live, 10)
+		got, err := st.GetAt(ctx, live, 10)
 		require.NoError(t, err)
+		require.Empty(t, got)
 		_, err = st.GetAt(ctx, []byte("a"), 10)
 		require.ErrorIs(t, err, ErrKeyNotFound)
-		got, err := st.GetAt(ctx, firstStaged, 10)
+		got, err = st.GetAt(ctx, firstStaged, 10)
 		require.NoError(t, err)
 		require.Equal(t, []byte("first"), got)
 		found, err := st.CommittedVersionAt(ctx, conflictingStaged, 10)

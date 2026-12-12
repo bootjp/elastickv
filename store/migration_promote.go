@@ -258,7 +258,10 @@ func (s *pebbleStore) promoteVersionsLocked(ctx context.Context, opts PromoteVer
 	if opts.MaxVersions <= 0 {
 		return PromoteVersionsResult{Done: true}, nil
 	}
+	return s.promotePebblePageLocked(ctx, opts)
+}
 
+func (s *pebbleStore) promotePebblePageLocked(ctx context.Context, opts PromoteVersionsOptions) (PromoteVersionsResult, error) {
 	state, cursor, replayed, err := s.pebblePromotionProgress(opts)
 	if err != nil {
 		return PromoteVersionsResult{}, err
@@ -409,10 +412,8 @@ func finishPromotionResult(
 	return promoted, &state
 }
 
+// Caller must check job admission before reading promotion progress.
 func (s *pebbleStore) pebblePromotionStateAndCursor(opts PromoteVersionsOptions) (PromotionState, []byte, error) {
-	if err := CheckMigrationPromotion(opts.JobID); err != nil {
-		return PromotionState{}, nil, err
-	}
 	if opts.JobID == 0 {
 		return PromotionState{}, opts.Cursor, nil
 	}

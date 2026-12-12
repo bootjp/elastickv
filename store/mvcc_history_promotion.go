@@ -54,6 +54,9 @@ func (s *pebbleStore) PlanMVCCPromotion(ctx context.Context, opts PromoteVersion
 	if err := s.verifyPromotionHistoryHold(opts, plan); err != nil {
 		return plan, err
 	}
+	if err := CheckMigrationPromotion(opts.JobID); err != nil {
+		return plan, err
+	}
 	state, _, err := s.pebblePromotionStateAndCursor(opts)
 	if err != nil {
 		return plan, err
@@ -156,6 +159,13 @@ func (s *pebbleStore) ApplyMVCCPromotionPlan(ctx context.Context, opts PromoteVe
 	if err := s.validateMVCCPromotionAuthority(opts, plan); err != nil {
 		return PromoteVersionsResult{}, err
 	}
+	if err := CheckMigrationPromotion(opts.JobID); err != nil {
+		return PromoteVersionsResult{}, err
+	}
+	return s.applyMVCCPromotionPlanLocked(ctx, opts, plan)
+}
+
+func (s *pebbleStore) applyMVCCPromotionPlanLocked(ctx context.Context, opts PromoteVersionsOptions, plan MVCCPromotionPlan) (PromoteVersionsResult, error) {
 	state, _, replayed, err := s.pebblePromotionProgress(opts)
 	if err != nil {
 		return PromoteVersionsResult{}, err

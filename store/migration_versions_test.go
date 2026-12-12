@@ -859,8 +859,8 @@ func TestRetireMigrationRemovesOnlySelectedJobMetadata(t *testing.T) {
 	t.Parallel()
 	runMigrationStoreSuite(t, func(t *testing.T, st MVCCStore) {
 		ctx := context.Background()
-		seedPromotionState(t, ctx, st, 1, []byte("stage|job1|"), []byte("job1-promoted"))
-		seedPromotionState(t, ctx, st, 2, []byte("stage|job2|"), []byte("job2-promoted"))
+		seedPromotionState(t, st, 1, PromotionState{Done: true, PromotedRows: 1, MaxPromotedTS: 11})
+		seedPromotionState(t, st, 2, PromotionState{Done: true, PromotedRows: 1, MaxPromotedTS: 12})
 
 		_, err := st.ImportVersions(ctx, ImportVersionsOptions{
 			JobID:     1,
@@ -941,24 +941,6 @@ func TestRetireMigrationRemovesOnlySelectedJobMetadata(t *testing.T) {
 	})
 }
 
-func seedPromotionState(t *testing.T, ctx context.Context, st MVCCStore, jobID uint64, prefix []byte, target []byte) {
-	t.Helper()
-	promoter, ok := st.(MigrationPromoter)
-	require.True(t, ok)
-	require.NoError(t, st.PutAt(ctx, append(bytes.Clone(prefix), 'k'), []byte("v"), 10+jobID, 0))
-	result, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
-		JobID:       jobID,
-		StartKey:    prefix,
-		EndKey:      PrefixScanEnd(prefix),
-		MaxVersions: 10,
-		TargetKey: func(staged []byte) ([]byte, bool) {
-			return target, bytes.HasPrefix(staged, prefix)
-		},
-	})
-	require.NoError(t, err)
-	require.True(t, result.Done)
-}
-
 func migrationPromotionState(t *testing.T, ctx context.Context, reader MigrationPromotionStateReader, jobID uint64) (PromotionState, bool) {
 	t.Helper()
 	state, ok, err := reader.MigrationPromotionState(ctx, jobID)
@@ -1027,8 +1009,8 @@ func TestPebbleRetireMigrationPersistsAcrossReopen(t *testing.T) {
 		Versions:  []MVCCVersion{{Key: []byte("kept-k"), CommitTS: 109, Value: []byte("v109")}},
 	})
 	require.NoError(t, err)
-	seedPromotionState(t, ctx, st, 9, []byte("stage|job9|"), []byte("job9-promoted"))
-	seedPromotionState(t, ctx, st, 10, []byte("stage|job10|"), []byte("job10-promoted"))
+	seedPromotionState(t, st, 9, PromotionState{Done: true, PromotedRows: 1, MaxPromotedTS: 19})
+	seedPromotionState(t, st, 10, PromotionState{Done: true, PromotedRows: 1, MaxPromotedTS: 20})
 	require.NoError(t, st.RetireMigration(ctx, 9))
 	require.NoError(t, st.Close())
 
@@ -1241,8 +1223,6 @@ func TestPromoteVersionsMovesStagedVersionsAndDeletesStagedRows(t *testing.T) {
 	t.Parallel()
 	runMigrationStoreSuite(t, func(t *testing.T, st MVCCStore) {
 		ctx := context.Background()
-		promoter, ok := st.(MigrationPromoter)
-		require.True(t, ok)
 		stateReader, ok := st.(MigrationPromotionStateReader)
 		require.True(t, ok)
 
@@ -1260,7 +1240,7 @@ func TestPromoteVersionsMovesStagedVersionsAndDeletesStagedRows(t *testing.T) {
 		require.NoError(t, st.DeleteAt(ctx, stage("k"), 30))
 		require.NoError(t, st.PutAt(ctx, stage("z"), []byte("z15"), 15, 0))
 
-		first, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+		first, err := promotePageForTest(t, st, PromoteVersionsOptions{
 			JobID:       99,
 			StartKey:    prefix,
 			EndKey:      PrefixScanEnd(prefix),
@@ -1298,7 +1278,7 @@ func TestPromoteVersionsMovesStagedVersionsAndDeletesStagedRows(t *testing.T) {
 			{Key: stage("z"), CommitTS: 15, Value: []byte("z15")},
 		}, stagedLeft.Versions)
 
-		second, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+		second, err := promotePageForTest(t, st, PromoteVersionsOptions{
 			JobID:       99,
 			StartKey:    prefix,
 			EndKey:      PrefixScanEnd(prefix),
@@ -1319,7 +1299,7 @@ func TestPromoteVersionsMovesStagedVersionsAndDeletesStagedRows(t *testing.T) {
 		require.Equal(t, uint64(4), state.PromotedRows)
 		require.Equal(t, uint64(30), state.MaxPromotedTS)
 
-		retry, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+		retry, err := promotePageForTest(t, st, PromoteVersionsOptions{
 			JobID:       99,
 			StartKey:    prefix,
 			EndKey:      PrefixScanEnd(prefix),
@@ -1354,8 +1334,6 @@ func TestPromoteVersionsIgnoresClientCursorWhenStateMissing(t *testing.T) {
 	t.Parallel()
 	runMigrationStoreSuite(t, func(t *testing.T, st MVCCStore) {
 		ctx := context.Background()
-		promoter, ok := st.(MigrationPromoter)
-		require.True(t, ok)
 		stateReader, ok := st.(MigrationPromotionStateReader)
 		require.True(t, ok)
 
@@ -1371,7 +1349,7 @@ func TestPromoteVersionsIgnoresClientCursorWhenStateMissing(t *testing.T) {
 		require.NoError(t, st.PutAt(ctx, stage("z"), []byte("z20"), 20, 0))
 		staleCursor := encodeExportCursor(stage("m"), 1, exportCursorTagEmitted)
 
-		result, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+		result, err := promotePageForTest(t, st, PromoteVersionsOptions{
 			JobID:       202,
 			StartKey:    prefix,
 			EndKey:      PrefixScanEnd(prefix),
@@ -1435,7 +1413,7 @@ func TestPebblePromoteVersionsAdvancesLastCommitTS(t *testing.T) {
 	require.NoError(t, ps.db.Set(encodeKey(stage("k"), promotedTS), encodeValue([]byte("v100"), false, 0, encStateCleartext), pebble.NoSync))
 	require.Zero(t, ps.LastCommitTS())
 
-	result, err := ps.PromoteVersions(ctx, PromoteVersionsOptions{
+	result, err := promotePageForTest(t, ps, PromoteVersionsOptions{
 		JobID:       101,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -1468,9 +1446,7 @@ func TestPebblePromoteVersionsAdvancesLastCommitTS(t *testing.T) {
 	val, err = reopened.GetAt(ctx, []byte("k"), reopened.LastCommitTS())
 	require.NoError(t, err)
 	require.Equal(t, []byte("v100"), val)
-	reopenedPromoter, ok := reopened.(MigrationPromoter)
-	require.True(t, ok)
-	retry, err := reopenedPromoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	retry, err := promotePageForTest(t, reopened, PromoteVersionsOptions{
 		JobID:       101,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -1517,8 +1493,6 @@ func TestPebbleRestoreStreamingSnapshotPreservesMigrationPromotionState(t *testi
 	t.Parallel()
 	ctx := context.Background()
 	src := NewMVCCStore()
-	promoter, ok := src.(MigrationPromoter)
-	require.True(t, ok)
 
 	prefix := []byte("stage|")
 	targetKey := func(staged []byte) ([]byte, bool) {
@@ -1527,7 +1501,7 @@ func TestPebbleRestoreStreamingSnapshotPreservesMigrationPromotionState(t *testi
 	require.NoError(t, src.PutAt(ctx, []byte("stage|a"), []byte("va"), 100, 0))
 	require.NoError(t, src.PutAt(ctx, []byte("stage|b"), []byte("vb"), 110, 0))
 
-	first, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	first, err := promotePageForTest(t, src, PromoteVersionsOptions{
 		JobID:       12,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -1551,8 +1525,6 @@ func TestPebbleRestoreStreamingSnapshotPreservesMigrationPromotionState(t *testi
 	t.Cleanup(func() { require.NoError(t, dst.Close()) })
 	require.NoError(t, dst.Restore(bytes.NewReader(raw)))
 
-	dstPromoter, ok := any(dst).(MigrationPromoter)
-	require.True(t, ok)
 	stateReader, ok := any(dst).(MigrationPromotionStateReader)
 	require.True(t, ok)
 	state, ok, err := stateReader.MigrationPromotionState(ctx, 12)
@@ -1563,7 +1535,7 @@ func TestPebbleRestoreStreamingSnapshotPreservesMigrationPromotionState(t *testi
 	require.Equal(t, uint64(1), state.PromotedRows)
 	require.Equal(t, uint64(100), state.MaxPromotedTS)
 
-	restored, err := dstPromoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	restored, err := promotePageForTest(t, dst, PromoteVersionsOptions{
 		JobID:       12,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),

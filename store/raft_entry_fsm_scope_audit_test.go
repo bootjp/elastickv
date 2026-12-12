@@ -9,6 +9,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -22,6 +23,7 @@ type scopeAuditBackend interface {
 	store.ReplicatedControlStore
 	store.MigrationPromoter
 	store.MigrationCleaner
+	store.PhysicalCleanupReplayerForTest
 	store.MigrationOwnershipStore
 	store.MigrationOwnershipRefresher
 	store.MigrationOwnershipPartitionStore
@@ -202,6 +204,13 @@ func TestActualFSMRawControlAndSnapshotScopeRouting(t *testing.T) {
 
 func TestActualFSMMigrationsBypassIndexedScope(t *testing.T) {
 	t.Parallel()
+	t.Run("import and refused promotion", auditImportAndPromotion)
+	t.Run("cleanup", auditMigrationCleanup)
+	t.Run("metadata retirement", auditMigrationRetirement)
+	t.Run("readiness", auditMigrationReadiness)
+}
+
+func auditImportAndPromotion(t *testing.T) {
 	s, fsm := newScopeAuditFSM(t)
 	importPayload, err := kv.MarshalMigrationImportCommand(&pb.ImportRangeVersionsRequest{
 		JobId: 9, BracketId: 1, BatchSeq: 1, Versions: []*pb.MVCCVersion{{Key: []byte("user|key"), Value: []byte("migrated"), CommitTs: 10, KeyFamily: distribution.MigrationFamilyUser}},
@@ -216,20 +225,52 @@ func TestActualFSMMigrationsBypassIndexedScope(t *testing.T) {
 	require.Equal(t, []byte("migrated"), value)
 	promote, err := kv.MarshalMigrationPromoteCommand(&pb.PromoteStagedVersionsRequest{JobId: 9})
 	require.NoError(t, err)
-	promoted, ok := fsm.Apply(promote).(store.PromoteVersionsResult)
+	halt, ok := fsm.Apply(promote).(interface{ HaltApply() error })
 	require.True(t, ok)
-	require.Equal(t, uint64(1), promoted.PromotedRows)
-	value, err = s.GetAt(t.Context(), []byte("user|key"), 10)
+	err = halt.HaltApply()
+	require.True(t, errors.Is(err, kv.ErrMigrationPromoteApply), "missing promotion halt marker: %v", err)
+	require.ErrorIs(t, err, store.ErrLegacyAliasMigration)
+	value, err = s.GetAt(t.Context(), distribution.MigrationStagedDataKey(9, []byte("user|key")), 10)
 	require.NoError(t, err)
 	require.Equal(t, []byte("migrated"), value)
-	cleanup, err := kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 9, MaxCommitTs: 10, KeyFamily: distribution.MigrationFamilyUser})
+	_, err = s.GetAt(t.Context(), []byte("user|key"), 10)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	require.Zero(t, s.scopes)
+}
+
+func auditMigrationCleanup(t *testing.T) {
+	s, fsm := newScopeAuditFSM(t)
+	key := []byte("user|key")
+	require.NoError(t, s.PutAt(t.Context(), key, []byte("migrated"), 10, 0))
+	cleanup, err := kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 9, RangeStart: key,
+		RangeEnd: store.PrefixScanEnd(key), MaxCommitTs: 10, KeyFamily: distribution.MigrationFamilyUser})
 	require.NoError(t, err)
 	cleaned, ok := fsm.Apply(cleanup).(store.CleanupVersionsResult)
 	require.True(t, ok)
 	require.Equal(t, uint64(1), cleaned.DeletedRows)
+	_, err = s.GetAt(t.Context(), key, 10)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	require.Zero(t, s.scopes)
+}
+
+func auditMigrationRetirement(t *testing.T) {
+	s, fsm := newScopeAuditFSM(t)
+	_, err := s.ImportVersions(t.Context(), store.ImportVersionsOptions{JobID: 9, BracketID: 1, BatchSeq: 1})
+	require.NoError(t, err)
+	present, err := s.MigrationImportMetadataPresent(t.Context(), 9)
+	require.NoError(t, err)
+	require.True(t, present)
 	retire, err := kv.MarshalMigrationRetireCommand(9)
 	require.NoError(t, err)
 	require.Nil(t, fsm.Apply(retire))
+	present, err = s.MigrationImportMetadataPresent(t.Context(), 9)
+	require.NoError(t, err)
+	require.False(t, present)
+	require.Zero(t, s.scopes)
+}
+
+func auditMigrationReadiness(t *testing.T) {
+	s, fsm := newScopeAuditFSM(t)
 	readiness, err := kv.MarshalTargetStagedReadinessCommand(&pb.TargetStagedReadinessRequest{JobId: 77, MigrationJobId: 77, Armed: true, MinWriteTsExclusive: 40})
 	require.NoError(t, err)
 	require.Nil(t, fsm.Apply(readiness))

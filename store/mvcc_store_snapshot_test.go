@@ -108,8 +108,6 @@ func TestMVCCStore_RestoreClearsMigrationMetadata(t *testing.T) {
 
 	ctx := context.Background()
 	st := newTestMVCCStore(t)
-	promoter, ok := any(st).(MigrationPromoter)
-	require.True(t, ok)
 	stateReader, ok := any(st).(MigrationPromotionStateReader)
 	require.True(t, ok)
 
@@ -141,7 +139,7 @@ func TestMVCCStore_RestoreClearsMigrationMetadata(t *testing.T) {
 	require.Equal(t, uint64(50), floor)
 
 	require.NoError(t, st.PutAt(ctx, stage("stale"), []byte("old"), 70, 0))
-	promoted, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	promoted, err := promotePageForTest(t, st, PromoteVersionsOptions{
 		JobID:       7,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -166,7 +164,7 @@ func TestMVCCStore_RestoreClearsMigrationMetadata(t *testing.T) {
 	require.ErrorIs(t, err, ErrKeyNotFound)
 
 	require.NoError(t, st.PutAt(ctx, stage("fresh"), []byte("new"), 80, 0))
-	promoted, err = promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	promoted, err = promotePageForTest(t, st, PromoteVersionsOptions{
 		JobID:       7,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -249,8 +247,6 @@ func TestMVCCStore_SnapshotRestorePreservesMigrationPromotionState(t *testing.T)
 
 	ctx := context.Background()
 	st := newTestMVCCStore(t)
-	promoter, ok := any(st).(MigrationPromoter)
-	require.True(t, ok)
 	stateReader, ok := any(st).(MigrationPromotionStateReader)
 	require.True(t, ok)
 
@@ -261,7 +257,7 @@ func TestMVCCStore_SnapshotRestorePreservesMigrationPromotionState(t *testing.T)
 	require.NoError(t, st.PutAt(ctx, []byte("stage|a"), []byte("va"), 100, 0))
 	require.NoError(t, st.PutAt(ctx, []byte("stage|b"), []byte("vb"), 110, 0))
 
-	first, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	first, err := promotePageForTest(t, st, PromoteVersionsOptions{
 		JobID:       11,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -278,7 +274,7 @@ func TestMVCCStore_SnapshotRestorePreservesMigrationPromotionState(t *testing.T)
 	defer snap.Close()
 	raw := snapshotBytes(t, snap)
 
-	rest, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	rest, err := promotePageForTest(t, st, PromoteVersionsOptions{
 		JobID:       11,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
@@ -298,7 +294,7 @@ func TestMVCCStore_SnapshotRestorePreservesMigrationPromotionState(t *testing.T)
 	require.Equal(t, uint64(1), state.PromotedRows)
 	require.Equal(t, uint64(100), state.MaxPromotedTS)
 
-	restored, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	restored, err := promotePageForTest(t, st, PromoteVersionsOptions{
 		JobID:       11,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
