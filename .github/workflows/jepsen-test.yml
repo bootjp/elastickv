@@ -51,7 +51,9 @@ jobs:
           command -v dot >/dev/null || packages+=(graphviz)
           command -v strace >/dev/null || packages+=(strace)
           if ((${#packages[@]})); then
-            sudo apt-get update
+            sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources \
+              -o Dir::Etc::sourceparts=- -o Acquire::Languages=none \
+              -o Acquire::Retries=5 update
             sudo apt-get install -y "${packages[@]}"
           fi
       # See jepsen-test-scheduled.yml for the rationale: Maven Central
