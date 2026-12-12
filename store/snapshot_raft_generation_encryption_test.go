@@ -10,8 +10,64 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSnapshotTailReloadUsesCandidateStorageKey(t *testing.T) {
+	const oldKey, newKey = 1, 2
+	oldKeys := encryption.NewKeystore()
+	require.NoError(t, oldKeys.Set(oldKey, bytes.Repeat([]byte{1}, encryption.KeySize)))
+	oldCipher, err := encryption.NewCipher(oldKeys)
+	require.NoError(t, err)
+	newKeys := encryption.NewKeystore()
+	require.NoError(t, newKeys.Set(oldKey, bytes.Repeat([]byte{1}, encryption.KeySize)))
+	require.NoError(t, newKeys.Set(newKey, bytes.Repeat([]byte{2}, encryption.KeySize)))
+	newCipher, err := encryption.NewCipher(newKeys)
+	require.NoError(t, err)
+	newStore := func() *pebbleStore {
+		opened, err := NewPebbleStore(t.TempDir(), WithEncryption(oldCipher,
+			encryption.NewDeterministicNonceFactory(3, 1), func() (uint32, bool) { return oldKey, true }))
+		require.NoError(t, err)
+		return testutil.RequireType[*pebbleStore](t, opened)
+	}
+	source := newStore()
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	require.NoError(t, source.SetDurableAppliedIndex(1))
+	snap, err := source.Snapshot()
+	require.NoError(t, err)
+	var body bytes.Buffer
+	_, err = snap.WriteTo(&body)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+
+	target := newStore()
+	t.Cleanup(func() { require.NoError(t, target.Close()) })
+	hold := MVCCHistoryHold{Source: MigrationCaptureIdentity{JobID: 1, SourceGroupID: 1, Generation: 1,
+		Index: 1, Lineage: [32]byte{1}}, ConfigurationIndex: 1, PrepareIndex: 2, Floor: 3,
+		Start: []byte("a"), End: []byte("z")}
+	state := mvccReclamationState{MVCCHistoryReclamation: MVCCHistoryReclamation{
+		Hold: hold, Key: []byte("b"), AnchorTS: 3, AnchorDigest: [32]byte{1}, DeleteIndex: 4}, ReleaseIndex: 5}
+	err = target.RestoreRaftSnapshotCandidateTail(bytes.NewReader(body.Bytes()), 1, 6, []byte("candidate-key-test"),
+		func(st MVCCStore) error {
+			candidate := testutil.RequireType[*pebbleStore](t, st)
+			candidate.cipher = newCipher
+			candidate.activeStorageKeyID = func() (uint32, bool) { return newKey, true }
+			candidate.snapshotTailDurableKey = newKey
+			batch := candidate.db.NewBatch()
+			defer batch.Close()
+			if err := candidate.stageOnlineMetadataBatch(batch, mvccHistoryReclamationKey, []mvccReclamationState{state}); err != nil {
+				return err
+			}
+			return batch.Commit(pebble.Sync)
+		}, func() error {
+			require.Same(t, oldCipher, target.cipher, "the live cipher must not change during generation exchange")
+			return oldKeys.Set(newKey, bytes.Repeat([]byte{2}, encryption.KeySize))
+		})
+	require.NoError(t, err)
+	require.Len(t, target.mvccReclamations, 1)
+	require.Equal(t, uint64(5), target.mvccReclamations[0].ReleaseIndex)
+}
 
 func TestSnapshotCandidateStorageNonceUsesDedicatedRestoreWriter(t *testing.T) {
 	const originalKey, rotatedKey, reservedWriter = 1, 2, 7

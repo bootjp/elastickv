@@ -276,6 +276,9 @@ type pebbleStore struct {
 	markRollback            func(string) error
 	restoreFence            error                // Writers hold dbMu and mtx. Readers hold either.
 	lifecycleLock           *fileutil.LockedFile // protects restore recovery and sibling artifacts across DB swaps
+	redisFenceCursorMu      sync.Mutex
+	redisFenceCursors       [2]map[[32]byte]redisFenceGCCursorState
+	redisFenceLargeAttempts map[[32]byte]struct{}
 	keys                    pebbleKeyFormat
 	// sstIngestSnapshots enables the cluster-wide opt-in snapshot format
 	// implemented in snapshot_pebble_sst.go. Receivers always understand the
@@ -4118,31 +4121,49 @@ func commitSnapshotRestoreBackup(storeDir, backupDir string, rollbackSafe bool) 
 }
 
 func (s *pebbleStore) reloadInstalledSnapshot(expected *pebbleSnapshotMetadata) error {
-	lastCommitTS, minRetainedTS, pendingMinRetainedTS, err := s.metadataAfterSwap(expected)
+	return s.reloadInstalledSnapshotWithCipher(expected, nil)
+}
+
+func (s *pebbleStore) reloadInstalledSnapshotWithCipher(expected *pebbleSnapshotMetadata, cipher *encryption.Cipher) error {
+	reader := &pebbleStore{db: s.db, keys: s.keys, cipher: s.cipher, log: s.log,
+		dir: s.dir, encryptionObserver: s.encryptionObserver, versionRetirement: s.versionRetirement}
+	if cipher != nil {
+		// The candidate may contain control records encrypted with a newly
+		// committed DEK; keep that key view private until publication.
+		reader.cipher = cipher
+	}
+	lastCommitTS, minRetainedTS, pendingMinRetainedTS, err := reader.metadataAfterSwap(expected)
 	if err != nil {
 		return err
 	}
-	readinessStates, err := s.loadMigrationAndRetirementMetadata()
+	readinessStates, admission, err := reader.readMigrationServingMetadata()
 	if err != nil {
 		return err
 	}
-	activation, err := s.loadMVCCActivationIndex()
+	if err := reader.loadVersionRetirements(); err != nil {
+		return err
+	}
+	activation, err := reader.loadMVCCActivationIndex()
 	if err != nil {
 		return err
 	}
-	rebased, err := s.readMVCCRebasedLogicalRules()
+	rebased, err := reader.readMVCCRebasedLogicalRules()
 	if err != nil {
 		return err
 	}
-	if err := s.loadMVCCReclamations(); err != nil {
+	if err := reader.loadMVCCReclamations(); err != nil {
 		return err
 	}
+	s.mvccReclamations = reader.mvccReclamations
+	s.mvccReclamationAcks = reader.mvccReclamationAcks
 	s.mvccActivationIndex.Store(activation)
 	s.mvccRebasedLogicalRules.Store(rebased)
 	s.lastCommitTS = lastCommitTS
 	s.minRetainedTS = minRetainedTS
 	s.pendingMinRetainedTS = pendingMinRetainedTS
 	s.migrationReadinessCache = readinessStates
+	s.migrationAdmission = admission
+	s.versionRetirement = reader.versionRetirement
 	return nil
 }
 
@@ -4488,11 +4509,18 @@ func (s *pebbleStore) unavailableDBError() error {
 	return pebble.ErrClosed
 }
 
-// Called before publication or with dbMu held exclusively. Restore may replace
-// the DB several times while the store retains its lifecycle lock.
-func (s *pebbleStore) closeStoreDBLocked() error { return s.closeStoreDB() }
+// closeStoreDBLocked requires exclusive dbMu and maintenanceMu ownership.
+func (s *pebbleStore) closeStoreDBLocked() error {
+	return s.closeStoreDB()
+}
 
 func (s *pebbleStore) closeStoreDB() error {
+	s.redisFenceCursorMu.Lock()
+	for _, cursors := range s.redisFenceCursors {
+		clear(cursors)
+	}
+	clear(s.redisFenceLargeAttempts)
+	s.redisFenceCursorMu.Unlock()
 	var err error
 	if s.db != nil {
 		err = s.db.Close()

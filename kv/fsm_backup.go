@@ -132,7 +132,7 @@ func (f *kvFSM) reloadBackupTimestampFloorFrom(ctx context.Context, source store
 	if err := f.reloadCommitTSFenceFrom(ctx, source); err != nil {
 		return err
 	}
-	value, err := source.GetAt(ctx, backupTimestampFloorKey, ^uint64(0))
+	value, err := source.GetAt(store.WithInternalControlRead(ctx, backupTimestampFloorKey), backupTimestampFloorKey, ^uint64(0))
 	if err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
 			f.backupTimestampFloor.Store(0)

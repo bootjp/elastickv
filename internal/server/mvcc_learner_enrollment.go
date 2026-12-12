@@ -22,8 +22,11 @@ const (
 )
 
 func loadMVCCRaftPeerAuthentication(trust *mvccActivationTrust, group, member uint64) (*etcd.MVCCPeerAuthentication, error) {
-	if os.Getenv(mvccRaftPeerAuthEnv) != "1" || trust == nil {
+	if os.Getenv(mvccRaftPeerAuthEnv) != "1" {
 		return nil, nil
+	}
+	if trust == nil {
+		return nil, fmt.Errorf("MVCC Raft peer authentication requires activation trust for group %d", group)
 	}
 	dir := os.Getenv(mvccLearnerSigningDirEnv)
 	if !filepath.IsAbs(dir) {

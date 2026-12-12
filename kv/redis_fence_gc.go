@@ -112,6 +112,9 @@ func (f *kvFSM) stageRedisFenceGCEntry(ctx context.Context, st redisFenceGCStore
 	if err := f.verifyRedisFenceGCAdmission(ctx, cmd.CatalogGroupID != 0, len(cmd.Candidates) != 0 || current.Sequence == 0); err != nil {
 		return current, err
 	}
+	if len(cmd.NextCursor) == 0 && len(cmd.Candidates) == 1 {
+		ctx = store.WithRedisFenceGCOriginalCandidate(ctx, cmd.Candidates[0].Key)
+	}
 	if cmd.CatalogGroupID != 0 && len(cmd.Candidates) != 0 {
 		cmd.Candidates, err = f.ownedRedisFenceGCCandidates(ctx, cmd)
 		if err != nil {

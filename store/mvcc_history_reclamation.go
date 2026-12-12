@@ -178,12 +178,20 @@ func (s *pebbleStore) reclamationOpen(state mvccReclamationState) bool {
 }
 
 type mvccReplicatedApplyKey struct{}
+type mvccInternalControlReadKey struct{}
 
 // WithReplicatedApply identifies internal reads belonging to a committed Raft
 // entry. Those reads use the replicated deletion boundary, independent of
 // whether this replica has confirmed the current FSM directory for serving.
 func WithReplicatedApply(ctx context.Context) context.Context {
 	return context.WithValue(ctx, mvccReplicatedApplyKey{}, true)
+}
+
+// WithInternalControlRead lets the named replicated control key be recovered
+// before this replica has rechecked a newly installed FSM generation. Only
+// that exact key bypasses the local serving fence.
+func WithInternalControlRead(ctx context.Context, key []byte) context.Context {
+	return context.WithValue(ctx, mvccInternalControlReadKey{}, string(key))
 }
 
 func (s *pebbleStore) encodeReclamationCheckedVersion(key []byte, ts uint64) ([]byte, error) {
@@ -196,7 +204,7 @@ func (s *pebbleStore) encodeReclamationCheckedVersion(key []byte, ts uint64) ([]
 }
 
 func (s *pebbleStore) checkMVCCReclamationKey(ctx context.Context, key []byte) error {
-	if len(s.mvccReclamations) == 0 || ctx.Value(mvccReplicatedApplyKey{}) != nil {
+	if len(s.mvccReclamations) == 0 || ctx.Value(mvccReplicatedApplyKey{}) != nil || ctx.Value(mvccInternalControlReadKey{}) == string(key) {
 		return nil
 	}
 	for _, state := range s.mvccReclamations {

@@ -224,11 +224,13 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 	if err := s.finalizeSelectedSnapshotRuntime(view, tail); err != nil {
 		return err
 	}
-	// Finalization has returned and the public locks are held again. Allow
-	// the metadata loaders to use the handle under those locks.
-	s.restoreFence = nil
 	s.versionRetirement.compiler = view.versionRetirement.compiler
-	return s.reloadInstalledSnapshot(expected)
+	if err := s.reloadInstalledSnapshotWithCipher(expected, tail.cipher); err != nil {
+		return err
+	}
+	// The selected handle stays private until its final metadata reload succeeds.
+	s.restoreFence = nil
+	return nil
 }
 
 func (s *pebbleStore) selectedSnapshotRuntimeView(tail *snapshotCandidateTail) *pebbleStore {

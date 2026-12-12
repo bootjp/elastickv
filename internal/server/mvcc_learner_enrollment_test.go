@@ -12,6 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMVCCPeerAuthenticationRequiresTrustWhenEnabled(t *testing.T) {
+	t.Setenv(mvccRaftPeerAuthEnv, "1")
+	auth, err := loadMVCCRaftPeerAuthentication(nil, 7, 2)
+	require.ErrorContains(t, err, "requires activation trust for group 7")
+	require.Nil(t, auth)
+
+	t.Setenv(mvccRaftPeerAuthEnv, "")
+	auth, err = loadMVCCRaftPeerAuthentication(nil, 7, 2)
+	require.NoError(t, err)
+	require.Nil(t, auth)
+}
+
 func TestMVCCLearnerProvisionCLIValidatesVoterPins(t *testing.T) {
 	const id = "learner"
 	peer := raftengine.DeriveNodeID(id)

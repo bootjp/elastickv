@@ -33,9 +33,10 @@ func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup, cat
 			return
 		case <-ticker.C:
 		}
-		stepCtx, cancel := context.WithTimeout(ctx, redisFenceGCWorkTimeout)
-		err := runRedisFenceGCStep(stepCtx, group, &physicalCursor, catalogGroupID)
-		cancel()
+		// Pebble scanning has its own row/time budget. Keep the scan under
+		// the parent lifetime so a slow Next cannot expire the proposal's
+		// deadline after work has already been collected.
+		err := runRedisFenceGCStep(ctx, group, &physicalCursor, catalogGroupID)
 		if err != nil && !errors.Is(err, ErrRedisFenceGCUnsafe) && ctx.Err() == nil {
 			slog.DebugContext(ctx, "Redis fence GC yielded", "group_id", groupID, "error", err)
 		}
@@ -77,7 +78,9 @@ func reclaimRedisFenceGCPage(ctx context.Context, group *ShardGroup, st redisFen
 		return errors.WithStack(store.ErrNotSupported)
 	}
 	term := group.Engine.Status().Term
-	index, err := verifier.VerifyRedisFenceGCReplicas(ctx, term)
+	verifyCtx, cancel := context.WithTimeout(ctx, redisFenceGCWorkTimeout)
+	index, err := verifier.VerifyRedisFenceGCReplicas(verifyCtx, term)
+	cancel()
 	if err != nil {
 		return errors.Wrap(err, "confirm Redis fence GC support before physical reclamation")
 	}
@@ -103,7 +106,9 @@ func stepRedisFenceGCLeader(ctx context.Context, group *ShardGroup, st redisFenc
 		return err
 	}
 	cmd.CatalogGroupID = catalogGroupID
-	return proposeRedisFenceGCCommand(ctx, group, status.Term, cmd)
+	proposeCtx, cancel := context.WithTimeout(ctx, redisFenceGCWorkTimeout)
+	defer cancel()
+	return proposeRedisFenceGCCommand(proposeCtx, group, status.Term, cmd)
 }
 
 func planRedisFenceGCCommand(ctx context.Context, st redisFenceGCWorkerStore, current store.RedisFenceGCProgress) (store.RedisFenceGCBatch, bool, error) {

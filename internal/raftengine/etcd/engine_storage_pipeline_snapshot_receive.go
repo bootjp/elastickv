@@ -333,7 +333,6 @@ func (e *Engine) publishPipelineReceivedSnapshot(plan *pipelineSnapshotPlan) err
 	}
 	e.snapshotConfigurationReplayIndex = 0
 	e.applied = snapshot.GetMetadata().GetIndex()
-	e.appliedIndex.Store(e.applied)
 	e.clearPendingConfChange(e.applied)
 	state := confStateValue(snapshot.GetMetadata().GetConfState())
 	e.refreshVoterCache(state)
@@ -341,6 +340,8 @@ func (e *Engine) publishPipelineReceivedSnapshot(plan *pipelineSnapshotPlan) err
 	p.configurationEpoch.Add(1)
 	p.publishedSnapshotFloor = e.applied
 	p.receiving = nil
+	// An observer of AppliedIndex must also see the snapshot's membership.
+	e.appliedIndex.Store(e.applied)
 	return e.finishPipelinePublishedSnapshot(plan, state)
 }
 

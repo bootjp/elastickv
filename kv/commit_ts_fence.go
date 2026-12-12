@@ -40,7 +40,7 @@ func CommitTSFenceEnabled(ctx context.Context, st store.MVCCPointReader) (bool, 
 	if st == nil {
 		return false, nil
 	}
-	value, err := st.GetAt(ctx, commitTSFenceEnabledKey, ^uint64(0))
+	value, err := st.GetAt(store.WithInternalControlRead(ctx, commitTSFenceEnabledKey), commitTSFenceEnabledKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return false, nil
 	}

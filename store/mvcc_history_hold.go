@@ -55,6 +55,9 @@ func (s *pebbleStore) ReadMVCCHistoryHold(ctx context.Context) (MVCCHistoryHold,
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return MVCCHistoryHold{}, MVCCHistoryWatermarks{}, false, err
+	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 	state, exists, err := s.readMVCCHistoryHold()
@@ -150,6 +153,9 @@ func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, ho
 	defer s.dbMu.RUnlock()
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return MVCCHistoryWatermarks{}, err
+	}
 
 	if err := ctx.Err(); err != nil {
 		return MVCCHistoryWatermarks{}, errors.WithStack(err)
