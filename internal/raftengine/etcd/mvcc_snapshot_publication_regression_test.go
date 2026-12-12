@@ -1,0 +1,105 @@
+package etcd
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/stretchr/testify/require"
+	etcdraft "go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+)
+
+type failingReceivedSnapshotSync struct {
+	StateMachine
+	raftengine.SnapshotGenerationRestorer
+	raftengine.SnapshotGenerationTailRestorer
+}
+
+func (failingReceivedSnapshotSync) SyncRaftStartup() error {
+	return errors.New("injected post-install sync failure")
+}
+
+func TestDiscardedDeferredAuthenticatedSnapshotUnblocksReads(t *testing.T) {
+	for _, queued := range []int{1, 2} {
+		t.Run(strconv.Itoa(queued), func(t *testing.T) {
+			e := newPipelineAdmissionFixture(t)
+			e.peerMVCCAuth = &MVCCPeerAuthentication{member: 1}
+			e.storagePipeline.persist = &nativeRaftStorage{mvccJournal: &mvccWALJournal{}}
+			e.storagePipeline.diskOutstanding = 1
+			snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
+			message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: uint64Ptr(2), To: uint64Ptr(1), Snapshot: &snapshot}
+			for range queued {
+				require.NoError(t, e.consumePipelineIngress(pipelineIngress{message: message}))
+			}
+			require.True(t, e.ReadinessState().Restoring)
+			e.storagePipeline.diskOutstanding = 0
+			for remaining := queued - 1; remaining >= 0; remaining-- {
+				consumed, err := e.consumeDeferredPipelineSnapshot()
+				require.NoError(t, err)
+				require.True(t, consumed)
+				require.Len(t, e.storagePipeline.deferredSnapshots, remaining)
+				require.Equal(t, remaining > 0, e.ReadinessState().Restoring,
+					"read gate follows remaining authenticated snapshots")
+			}
+		})
+	}
+}
+
+func TestSnapshotPeerPersistenceFailureDoesNotPublishAppliedIndex(t *testing.T) {
+	dir := t.TempDir()
+	invalidDir := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(invalidDir, nil, 0o600))
+	peer := Peer{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}
+	e := &Engine{storage: etcdraft.NewMemoryStorage(), dataDir: invalidDir,
+		peers: map[uint64]Peer{1: peer}}
+	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
+	require.Error(t, e.installReadySnapshotLocked(&snapshot, func() error { return nil }))
+	require.Zero(t, e.AppliedIndex(), "the public applied position must wait for configuration persistence")
+}
+
+func TestReceivedMVCCConfigurationFailureDoesNotPublishAppliedIndex(t *testing.T) {
+	dir := t.TempDir()
+	invalidDir := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(invalidDir, nil, 0o600))
+	peer := Peer{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}
+	e := &Engine{storage: etcdraft.NewMemoryStorage(), dataDir: invalidDir,
+		peers: map[uint64]Peer{1: peer}}
+	config := &receivedSnapshotConfiguration{Index: 7, State: &raftpb.ConfState{Voters: []uint64{1}}, Peers: []Peer{peer}}
+	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
+	require.Error(t, e.finishReceivedMVCCReady(etcdraft.Ready{Snapshot: &snapshot,
+		HardState: &raftpb.HardState{Commit: uint64Ptr(7)}}, config))
+	require.Zero(t, e.AppliedIndex(), "the public applied position must wait for the committed membership")
+}
+
+func TestReceivedMVCCBaseDoesNotPublishBeforeRecoverySync(t *testing.T) {
+	dir := t.TempDir()
+	activation, receipt := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	j := mvccSnapshotCrashJournal(dir, receipt)
+	require.NoError(t, j.initialize(t.Context()))
+	st, cfg := openMVCCSnapshotTarget(t, dir, owner, j)
+	defer func() { require.NoError(t, st.Close()) }()
+	prepared, err := prepareOpenState(cfg)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, closePersist(prepared.disk.Persist)) }()
+	base := cfg.StateMachine
+	peer := prepared.peers[0]
+	e := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName), snapshotRawConfig: prepared.cfg,
+		storage: prepared.disk.Storage, persist: prepared.disk.Persist, peers: map[uint64]Peer{peer.NodeID: peer},
+		fsm: failingReceivedSnapshotSync{StateMachine: base,
+			SnapshotGenerationRestorer:     testutil.RequireType[raftengine.SnapshotGenerationRestorer](t, base),
+			SnapshotGenerationTailRestorer: testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, base)},
+		raftCutoverIndex: orInertCutover(nil), nodeID: peer.NodeID}
+	snapshot := makeMVCCInstallSnapshot(t, dir, activation, j.current.Boundary.Term+1)
+	err = e.installReceivedMVCCReady(etcdraft.Ready{Snapshot: snapshot,
+		HardState: &raftpb.HardState{Term: snapshot.Metadata.Term, Commit: snapshot.Metadata.Index}})
+	require.ErrorContains(t, err, "injected post-install sync failure")
+	require.Zero(t, e.AppliedIndex(), "the base snapshot must stay private until final recovery sync")
+}

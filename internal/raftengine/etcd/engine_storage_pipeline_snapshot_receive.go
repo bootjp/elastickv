@@ -40,6 +40,11 @@ func (p *engineStoragePipeline) waitingForAuthenticatedSnapshot() bool {
 // snapshot Ready itself so an old actor receipt cannot reach the new RawNode.
 func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (retErr error) {
 	p := e.storagePipeline
+	defer func() {
+		if retErr == nil && len(p.deferredSnapshots) == 0 && p.receiving == nil && p.normalizingReceived == nil {
+			e.snapshotTransition.Store(false)
+		}
+	}()
 	if input.lease != nil {
 		defer p.snapshotResources.forget(input.lease)
 		defer func() { retErr = errors.Join(retErr, input.lease.close()) }()
@@ -52,11 +57,6 @@ func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (r
 		return err
 	}
 	e.snapshotTransition.Store(true)
-	defer func() {
-		if retErr == nil {
-			e.snapshotTransition.Store(false)
-		}
-	}()
 	e.ackTracker.reset()
 	e.singleNodeLeaderAckMonoNs.Store(0)
 	e.fireLeaderLossCallbacks()

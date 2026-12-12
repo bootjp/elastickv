@@ -3328,11 +3328,11 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot, commit func
 }
 
 func (e *Engine) installReadySnapshotLocked(snapshot *raftpb.Snapshot, restore func() error) error {
-	return e.installReadySnapshotLockedWithProof(snapshot, restore, nil)
+	return e.installReadySnapshotLockedWithProof(snapshot, restore, nil, true)
 }
 
 func (e *Engine) installReadySnapshotLockedWithProof(snapshot *raftpb.Snapshot, restore func() error,
-	baseConfigurationIndex *uint64,
+	baseConfigurationIndex *uint64, publishApplied bool,
 ) error {
 	if etcdraft.IsEmptySnap(snapshot) {
 		return nil
@@ -3378,7 +3378,6 @@ func (e *Engine) installReadySnapshotLockedWithProof(snapshot *raftpb.Snapshot, 
 	e.snapshotMemberSince = nil
 	e.snapshotAttempts = nil
 	e.applied = snapshot.GetMetadata().GetIndex()
-	e.appliedIndex.Store(snapshot.GetMetadata().GetIndex())
 	e.clearPendingConfChange(snapshot.GetMetadata().GetIndex())
 	// Refresh the voter-cache from the snapshot's ConfState so
 	// downstream apply-loop reads (recordQuorumAck, refreshStatus,
@@ -3397,6 +3396,9 @@ func (e *Engine) installReadySnapshotLockedWithProof(snapshot *raftpb.Snapshot, 
 	// pre-AddLearner suffrage forever. See learner design doc §4.3.
 	if err := e.savePeersFileForSnapshot(snapshot, peers); err != nil {
 		return err
+	}
+	if publishApplied {
+		e.appliedIndex.Store(e.applied)
 	}
 	e.alarmIfJoinedAsVoter(confState)
 	return nil

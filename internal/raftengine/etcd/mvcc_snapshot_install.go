@@ -74,7 +74,7 @@ func (e *Engine) restoreReceivedMVCCReadyOrInvalidate(ctx context.Context, nativ
 	selected := false
 	err := e.installReadySnapshotLockedWithProof(rd.Snapshot, func() error {
 		return e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes, baseConfigurationIndex, &selected)
-	}, baseConfigurationIndex)
+	}, baseConfigurationIndex, false)
 	if err != nil && selected {
 		return e.invalidateReceivedMVCCSnapshotRuntime(err)
 	}
@@ -106,10 +106,7 @@ func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *recei
 	if err := e.restoreReceivedVolatileTail(rd); err != nil {
 		return err
 	}
-	e.setApplied(rd.GetCommit())
-	if err := e.reconcilePendingConfChangeFence(); err != nil {
-		return err
-	}
+	e.applied = rd.GetCommit()
 	if err := e.publishReceivedConfiguration(configuration); err != nil {
 		return err
 	}
@@ -118,6 +115,10 @@ func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *recei
 		return err
 	}
 	if err := syncStartupRecovery(e.persist, e.fsm, e.dataDir); err != nil {
+		return err
+	}
+	e.appliedIndex.Store(e.applied)
+	if err := e.reconcilePendingConfChangeFence(); err != nil {
 		return err
 	}
 	return e.publishReceivedMVCCNode(raw)
