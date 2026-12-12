@@ -3,8 +3,10 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"math"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -111,6 +113,14 @@ type RedisFenceGCBatch struct {
 	Legacy         *LegacyRedisFenceBatch `json:",omitempty"`
 }
 
+type redisFenceGCOriginalCandidateKey struct{}
+
+// WithRedisFenceGCOriginalCandidate preserves the proposed singleton across
+// ownership filtering so a rejected large key cannot pin later owned keys.
+func WithRedisFenceGCOriginalCandidate(ctx context.Context, key []byte) context.Context {
+	return context.WithValue(ctx, redisFenceGCOriginalCandidateKey{}, bytes.Clone(key))
+}
+
 // StageRedisFenceGC requires a Raft entry scope. The caller owns the proof
 // that these namespaces contain Redis fences, that old raw readers are
 // excluded, and that the group cannot migrate the data without its floor.
@@ -139,7 +149,28 @@ func (s *pebbleStore) StageRedisFenceGC(ctx context.Context, cmd RedisFenceGCBat
 	if err := s.StageRaftControlMetadata(ctx, []byte(redisFenceGCMetadataSuffix), encodeRedisFenceGCProgress(progress)); err != nil {
 		return RedisFenceGCProgress{}, err
 	}
+	s.rememberRedisFenceLargeAttempt(ctx, cmd)
 	return progress, nil
+}
+
+func (s *pebbleStore) rememberRedisFenceLargeAttempt(ctx context.Context, cmd RedisFenceGCBatch) {
+	var key []byte
+	if original, ok := ctx.Value(redisFenceGCOriginalCandidateKey{}).([]byte); ok {
+		key = original
+	} else if len(cmd.Candidates) == 1 {
+		key = cmd.Candidates[0].Key
+	}
+	if len(cmd.NextCursor) != 0 || len(key) <= MaxRedisFenceGCBatchBytes-(1+sha256.Size) {
+		return
+	}
+	// A singleton may fill the proposal. Remember each attempted key so a
+	// no-op rewrite cannot pin a later fence. The next full pass retries it.
+	s.redisFenceCursorMu.Lock()
+	defer s.redisFenceCursorMu.Unlock()
+	if s.redisFenceLargeAttempts == nil {
+		s.redisFenceLargeAttempts = make(map[[32]byte]struct{})
+	}
+	s.redisFenceLargeAttempts[sha256.Sum256(key)] = struct{}{}
 }
 
 func (s *pebbleStore) stageRedisFenceGCEffect(ctx context.Context, scope *raftEntryScope, cmd RedisFenceGCBatch, progress *RedisFenceGCProgress) error {
@@ -200,8 +231,7 @@ func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEnt
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if err := s.requireOpenDBLocked(); err != nil {
-		var dbRecoveryZero0 bool
-		return dbRecoveryZero0, err
+		return false, err
 	}
 	if scope.db != s.db {
 		return false, errors.WithStack(ErrRaftEntryStoreSwapped)
@@ -267,8 +297,9 @@ func (s *pebbleStore) redisFenceConflictFloorReader(reader pebble.Reader) func([
 	}
 }
 
-// RedisFenceGCPage is a read-only plan. Cursor names the first raw key not yet
-// visited. A nil cursor begins a new pass.
+// RedisFenceGCPage is a read-only plan. New cursors name the first key/version
+// not yet visited, directly or through a local oversized-key token. Older
+// physical cursors remain readable.
 type RedisFenceGCPage struct {
 	Candidates []RedisFenceRetirement
 	Cursor     []byte
@@ -276,6 +307,25 @@ type RedisFenceGCPage struct {
 
 const redisFenceGCScanLimit = 512
 const redisFenceGCScanPrefix = "!redis|txn-wide-"
+const redisFenceGCLogicalCursor = 0x02
+const redisFenceGCOpaqueCursor = 0x03
+const redisFenceGCExclusiveCursor = 0x04
+const redisFenceGCMaxLogicalKeyBytes = MaxRedisFenceGCBatchBytes
+const redisFenceGCScanByteLimit = 4 << 20
+const redisFenceGCScanTimeLimit = 100 * time.Millisecond
+const redisFenceGCCursorCacheLimit = 8
+const redisFenceGCDeadlineReserve = 250 * time.Millisecond
+
+const (
+	redisFenceGCLogicalMode = iota
+	redisFenceGCPhysicalMode
+)
+
+type redisFenceGCCursorState struct {
+	key  []byte
+	db   *pebble.DB
+	keys pebbleKeyFormat
+}
 
 func (s *pebbleStore) PlanRedisFenceGC(ctx context.Context, cursor []byte, physical bool) (RedisFenceGCPage, error) {
 	s.dbMu.RLock()
@@ -298,38 +348,190 @@ func (s *pebbleStore) PlanRedisFenceGC(ctx context.Context, cursor []byte, physi
 }
 
 func (s *pebbleStore) scanRedisFenceGC(ctx context.Context, cursor []byte, after, through uint64, physical bool) (page RedisFenceGCPage, err error) {
+	return s.scanRedisFenceGCWithStart(ctx, cursor, after, through, physical, time.Now())
+}
+
+func (s *pebbleStore) scanRedisFenceGCWithStart(ctx context.Context, cursor []byte, after, through uint64,
+	physical bool, scanStarted time.Time,
+) (page RedisFenceGCPage, err error) {
+	seek, err := s.redisFenceGCSeekCursor(cursor, physical)
+	if err != nil {
+		return page, err
+	}
 	prefix := []byte(redisFenceGCScanPrefix)
 	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
 	if err != nil {
 		return page, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, errors.WithStack(iter.Close())) }()
-	keyBytes := 0
-	for scanned, ok := 0, firstMaintenanceCursor(iter, cursor); ok; scanned, ok = scanned+1, iter.Next() {
+	keyBytes, scannedBytes := 0, 0
+	for scanned, ok := 0, firstMaintenanceCursor(iter, seek); ok; scanned, ok = scanned+1, iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return RedisFenceGCPage{}, errors.WithStack(err)
 		}
-		if scanned >= redisFenceGCScanLimit {
-			page.Cursor = redisFenceGCBoundedCursor(iter.Key())
+		if redisFenceGCScanBudgetExceeded(ctx, scanStarted, scanned, scannedBytes, len(iter.Key())) {
+			page.Cursor = s.redisFenceGCCursor(iter.Key(), keyBytes, physical, false)
 			return page, nil
 		}
-		if len(iter.Key()) > MaxRedisFenceGCBatchBytes/2 {
-			continue
-		}
-		if len(page.Candidates) >= MaxRedisFenceGCCandidates || keyBytes+len(iter.Key()) > MaxRedisFenceGCBatchBytes/2 {
-			page.Cursor = bytes.Clone(iter.Key())
-			return page, nil
-		}
-		candidate, err := s.redisFenceCandidate(iter, after, through, physical)
+		scannedBytes += len(iter.Key())
+		full, err := s.scanRedisFenceGCRow(iter, after, through, physical, &page, &keyBytes)
 		if err != nil {
 			return RedisFenceGCPage{}, err
 		}
-		if candidate.Key != nil {
-			keyBytes += len(candidate.Key)
-			page.Candidates = append(page.Candidates, candidate)
+		if full {
+			return page, nil
+		}
+		// Checkpoint a completed row before Next, which may itself block.
+		if redisFenceGCScanBudgetExceeded(ctx, scanStarted, scanned+1, scannedBytes, 0) {
+			page.Cursor = s.redisFenceGCCursor(iter.Key(), keyBytes, physical, true)
+			return page, nil
 		}
 	}
-	return page, errors.WithStack(iter.Error())
+	if err := iter.Error(); err != nil {
+		return page, errors.WithStack(err)
+	}
+	s.finishRedisFenceGCSweep(physical)
+	return page, nil
+}
+
+func (s *pebbleStore) finishRedisFenceGCSweep(physical bool) {
+	if physical {
+		return
+	}
+	s.redisFenceCursorMu.Lock()
+	clear(s.redisFenceLargeAttempts)
+	s.redisFenceCursorMu.Unlock()
+}
+
+func (s *pebbleStore) scanRedisFenceGCRow(iter *pebble.Iterator, after, through uint64,
+	physical bool, page *RedisFenceGCPage, keyBytes *int,
+) (bool, error) {
+	logicalKey, _ := s.keys.decode(iter.Key())
+	if !redisFenceGCCursorKey(logicalKey) {
+		// Keys larger than a proposal cannot be retired by this sweep.
+		return false, nil
+	}
+	if redisFenceGCPageFull(*page, *keyBytes, len(logicalKey)) {
+		page.Cursor = s.redisFenceGCCursor(iter.Key(), *keyBytes, physical, false)
+		return true, nil
+	}
+	candidate, err := s.redisFenceCandidate(iter, after, through, physical)
+	if err != nil {
+		return false, err
+	}
+	if candidate.Key != nil {
+		*keyBytes += len(candidate.Key)
+		page.Candidates = append(page.Candidates, candidate)
+	}
+	return false, nil
+}
+
+func redisFenceGCPageFull(page RedisFenceGCPage, keyBytes, nextKeyBytes int) bool {
+	if len(page.Candidates) >= MaxRedisFenceGCCandidates {
+		return true
+	}
+	if len(page.Candidates) == 0 {
+		return nextKeyBytes > MaxRedisFenceGCBatchBytes
+	}
+	return keyBytes+nextKeyBytes > MaxRedisFenceGCBatchBytes-(1+sha256.Size)
+}
+
+func redisFenceGCScanBudgetExceeded(ctx context.Context, started time.Time, scanned, scannedBytes, nextBytes int) bool {
+	if scanned == 0 {
+		return false
+	}
+	deadline, haveDeadline := ctx.Deadline()
+	return scanned >= redisFenceGCScanLimit || scannedBytes+nextBytes > redisFenceGCScanByteLimit ||
+		time.Since(started) >= redisFenceGCScanTimeLimit ||
+		(haveDeadline && time.Until(deadline) <= redisFenceGCDeadlineReserve)
+}
+
+func redisFenceGCCursorKey(key []byte) bool {
+	return bytes.HasPrefix(key, []byte(redisFenceGCScanPrefix)) && len(key) <= redisFenceGCMaxLogicalKeyBytes
+}
+
+func redisFenceGCMode(physical bool) int {
+	if physical {
+		return redisFenceGCPhysicalMode
+	}
+	return redisFenceGCLogicalMode
+}
+
+func (s *pebbleStore) redisFenceGCSeekCursor(cursor []byte, physical bool) ([]byte, error) {
+	if len(cursor) == 0 {
+		return cursor, nil
+	}
+	if physical {
+		// The physical cursor is local to this worker; it is not stored in
+		// Raft and has no proposal size limit.
+		return cursor, nil
+	}
+	if cursor[0] == redisFenceGCOpaqueCursor || cursor[0] == redisFenceGCExclusiveCursor {
+		return s.redisFenceGCSeekOpaqueCursor(cursor, physical)
+	}
+	if cursor[0] != redisFenceGCLogicalCursor {
+		return cursor, nil
+	}
+	if len(cursor) < 1+timestampSize || !redisFenceGCCursorKey(cursor[1:len(cursor)-timestampSize]) {
+		return nil, errors.WithStack(ErrInvalidRedisFenceGCBatch)
+	}
+	key := cursor[1 : len(cursor)-timestampSize]
+	version := binary.BigEndian.Uint64(cursor[len(cursor)-timestampSize:])
+	return s.keys.point(key, version), nil
+}
+
+func (s *pebbleStore) redisFenceGCSeekOpaqueCursor(cursor []byte, physical bool) ([]byte, error) {
+	if len(cursor) != 1+sha256.Size {
+		return nil, errors.WithStack(ErrInvalidRedisFenceGCBatch)
+	}
+	var digest [sha256.Size]byte
+	copy(digest[:], cursor[1:])
+	s.redisFenceCursorMu.Lock()
+	state, ok := s.redisFenceCursors[redisFenceGCMode(physical)][digest]
+	s.redisFenceCursorMu.Unlock()
+	if !ok || state.db != s.db || state.keys != s.keys {
+		// A new leader or FSM generation restarts its sweep safely.
+		return nil, nil
+	}
+	if cursor[0] == redisFenceGCExclusiveCursor {
+		return append(bytes.Clone(state.key), 0), nil
+	}
+	return bytes.Clone(state.key), nil
+}
+
+func (s *pebbleStore) redisFenceGCCursor(rawKey []byte, candidateBytes int, physical, exclusive bool) []byte {
+	if physical {
+		if exclusive {
+			return append(bytes.Clone(rawKey), 0)
+		}
+		return bytes.Clone(rawKey)
+	}
+	key, version := s.keys.decode(rawKey)
+	if !exclusive && redisFenceGCCursorKey(key) && candidateBytes+1+len(key)+timestampSize <= MaxRedisFenceGCBatchBytes {
+		cursor := append([]byte{redisFenceGCLogicalCursor}, key...)
+		return binary.BigEndian.AppendUint64(cursor, version)
+	}
+	if candidateBytes+1+sha256.Size > MaxRedisFenceGCBatchBytes {
+		// This page has a valid large candidate but cannot carry a cursor.
+		// After retirement, restarting the sweep can pass it.
+		return nil
+	}
+	digest := sha256.Sum256(rawKey)
+	s.redisFenceCursorMu.Lock()
+	cursors := &s.redisFenceCursors[redisFenceGCMode(physical)]
+	if len(*cursors) >= redisFenceGCCursorCacheLimit {
+		clear(*cursors)
+	}
+	if *cursors == nil {
+		*cursors = make(map[[32]byte]redisFenceGCCursorState)
+	}
+	(*cursors)[digest] = redisFenceGCCursorState{key: bytes.Clone(rawKey), db: s.db, keys: s.keys}
+	s.redisFenceCursorMu.Unlock()
+	tag := byte(redisFenceGCOpaqueCursor)
+	if exclusive {
+		tag = redisFenceGCExclusiveCursor
+	}
+	return append([]byte{tag}, digest[:]...)
 }
 
 func firstMaintenanceCursor(iter *pebble.Iterator, cursor []byte) bool {
@@ -344,8 +546,8 @@ func redisFenceGCBoundedCursor(rawKey []byte) []byte {
 	if len(rawKey) <= maxCursorBytes {
 		return bytes.Clone(rawKey)
 	}
-	// Oversize keys can't be encoded in a bounded proposal. Leave this
-	// prefix for a later maintenance implementation and keep scanning.
+	// Logically oversized keys cannot fit the proposal. Skip their physical
+	// prefix while keeping the cursor bounded for the next page.
 	return keyUpperBound(rawKey[:maxCursorBytes])
 }
 
@@ -366,7 +568,21 @@ func (s *pebbleStore) redisFenceCandidate(iter *pebble.Iterator, after, through 
 	if err != nil || !eligible {
 		return RedisFenceRetirement{}, err
 	}
+	if s.skipAttemptedLargeRedisFence(key, physical) {
+		return RedisFenceRetirement{}, nil
+	}
 	return RedisFenceRetirement{Key: bytes.Clone(key), CommitTS: version}, nil
+}
+
+func (s *pebbleStore) skipAttemptedLargeRedisFence(key []byte, physical bool) bool {
+	return !physical && len(key) > MaxRedisFenceGCBatchBytes-(1+sha256.Size) && s.redisFenceLargeAttempted(key)
+}
+
+func (s *pebbleStore) redisFenceLargeAttempted(key []byte) bool {
+	s.redisFenceCursorMu.Lock()
+	defer s.redisFenceCursorMu.Unlock()
+	_, attempted := s.redisFenceLargeAttempts[sha256.Sum256(key)]
+	return attempted
 }
 
 func (s *pebbleStore) redisFenceValueMatches(key []byte, value storedValue, physical bool) (bool, error) {

@@ -262,6 +262,9 @@ type pebbleStore struct {
 	mtx                     sync.RWMutex
 	applyMu                 sync.Mutex // serializes ApplyMutations: conflict check → commit
 	maintenanceMu           sync.Mutex
+	redisFenceCursorMu      sync.Mutex
+	redisFenceCursors       [2]map[[32]byte]redisFenceGCCursorState
+	redisFenceLargeAttempts map[[32]byte]struct{}
 	dir                     string
 	keys                    pebbleKeyFormat
 	// sstIngestSnapshots enables the cluster-wide opt-in snapshot format
@@ -3591,8 +3594,15 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 		return err
 	}
 	if commit != nil && len(commit.stamp) != 0 {
+		// Candidate-tail writes can use a DEK committed after the snapshot
+		// index. Reload the selected FSM with the candidate key view without
+		// changing the live store's cipher, which other readers may inspect.
+		var reloadCipher *encryption.Cipher
+		if commit.tail != nil && commit.tail.reloadCipher != nil {
+			reloadCipher = commit.tail.reloadCipher
+		}
 		commit.selected = true
-		if err := s.exchangeRaftSnapshotGeneration(tmpDir, keys, expected); err != nil {
+		if err := s.exchangeRaftSnapshotGeneration(tmpDir, keys, expected, reloadCipher); err != nil {
 			return err
 		}
 		return errors.WithStack(commit.complete())
@@ -3863,24 +3873,40 @@ func (s *pebbleStore) restoreRollbackMemoryState(state pebbleRollbackMemoryState
 }
 
 func (s *pebbleStore) reloadInstalledSnapshot(expected *pebbleSnapshotMetadata) error {
-	lastCommitTS, minRetainedTS, pendingMinRetainedTS, err := s.metadataAfterSwap(expected)
+	return s.reloadInstalledSnapshotWithCipher(expected, nil)
+}
+
+func (s *pebbleStore) reloadInstalledSnapshotWithCipher(expected *pebbleSnapshotMetadata, cipher *encryption.Cipher) error {
+	reader := s
+	if cipher != nil {
+		// The candidate may contain control records encrypted with a newly
+		// committed DEK. A separate read view avoids racing lock-free readers
+		// of the live store's cipher during the generation exchange.
+		reader = &pebbleStore{db: s.db, keys: s.keys, cipher: cipher, log: s.log,
+			dir: s.dir, encryptionObserver: s.encryptionObserver}
+	}
+	lastCommitTS, minRetainedTS, pendingMinRetainedTS, err := reader.metadataAfterSwap(expected)
 	if err != nil {
 		return err
 	}
-	readinessStates, admission, err := s.readMigrationServingMetadata()
+	readinessStates, admission, err := reader.readMigrationServingMetadata()
 	if err != nil {
 		return err
 	}
-	activation, err := s.loadMVCCActivationIndex()
+	activation, err := reader.loadMVCCActivationIndex()
 	if err != nil {
 		return err
 	}
-	rebased, err := s.readMVCCRebasedLogicalRules()
+	rebased, err := reader.readMVCCRebasedLogicalRules()
 	if err != nil {
 		return err
 	}
-	if err := s.loadMVCCReclamations(); err != nil {
+	if err := reader.loadMVCCReclamations(); err != nil {
 		return err
+	}
+	if reader != s {
+		s.mvccReclamations = reader.mvccReclamations
+		s.mvccReclamationAcks = reader.mvccReclamationAcks
 	}
 	s.mvccActivationIndex.Store(activation)
 	s.mvccRebasedLogicalRules.Store(rebased)
@@ -3925,7 +3951,7 @@ func (s *pebbleStore) stageSnapshotCommit(dir string, expected *pebbleSnapshotMe
 	}
 	if commit.tail != nil {
 		var err error
-		expected, err = s.applySnapshotCandidateTail(dir, *commit.tail, &commit.stamp)
+		expected, err = s.applySnapshotCandidateTail(dir, commit.tail, &commit.stamp)
 		if err != nil {
 			return nil, err
 		}
@@ -4053,6 +4079,12 @@ func (s *pebbleStore) Close() error {
 
 // closeStoreDBLocked requires exclusive dbMu and maintenanceMu ownership.
 func (s *pebbleStore) closeStoreDBLocked() error {
+	s.redisFenceCursorMu.Lock()
+	for _, cursors := range s.redisFenceCursors {
+		clear(cursors)
+	}
+	clear(s.redisFenceLargeAttempts)
+	s.redisFenceCursorMu.Unlock()
 	var err error
 	if s.db != nil {
 		err = s.db.Close()

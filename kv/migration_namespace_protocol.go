@@ -45,7 +45,9 @@ type NamespaceAdmissionCommand struct {
 type namespaceConfiguration = store.MigrationNamespaceConfiguration
 
 func readNamespaceConfiguration(ctx context.Context, st store.MVCCStore) (namespaceConfiguration, error) {
-	value, err := st.GetAt(ctx, migrationConfigurationIndexKey, ^uint64(0))
+	// The configuration is replicated control state. A newly installed FSM
+	// must load it before its local reclamation receipt can open user reads.
+	value, err := st.GetAt(store.WithInternalControlRead(ctx, migrationConfigurationIndexKey), migrationConfigurationIndexKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return namespaceConfiguration{}, nil
 	}

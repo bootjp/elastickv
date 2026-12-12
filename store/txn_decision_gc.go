@@ -291,8 +291,7 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if err := s.requireOpenDBLocked(); err != nil {
-		var dbRecoveryZero0 TxnDecisionGCReclaimResult
-		return dbRecoveryZero0, err
+		return TxnDecisionGCReclaimResult{}, err
 	}
 	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return result, err

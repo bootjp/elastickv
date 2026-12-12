@@ -43,6 +43,9 @@ func (s *pebbleStore) PlanMVCCCleanup(ctx context.Context, opts CleanupVersionsO
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return MVCCCleanupPlan{}, err
+	}
 
 	plan := MVCCCleanupPlan{Hold: hold, Scope: scope}
 	state, exists, err := s.readMVCCHistoryHold()

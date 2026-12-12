@@ -40,6 +40,9 @@ func (s *pebbleStore) PlanMVCCPromotion(ctx context.Context, opts PromoteVersion
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return MVCCPromotionPlan{}, err
+	}
 
 	target, err := s.mvccPromotionTarget(opts.JobID)
 	if err != nil {

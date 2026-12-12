@@ -44,6 +44,18 @@ func TestMVCCReclamationClosesRangeUntilNewGenerationIsRechecked(t *testing.T) {
 	require.Equal(t, "old", string(value))
 }
 
+func TestMVCCHistoryReadersFailClosedAfterSnapshotRuntimeInvalidation(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.InvalidateSnapshotRuntime())
+
+	_, _, _, err := s.ReadMVCCHistoryHold(t.Context())
+	require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
+	_, err = s.PlanMVCCCleanup(t.Context(), CleanupVersionsOptions{}, MVCCHistoryHold{}, nil)
+	require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
+	_, err = s.PlanMVCCPromotion(t.Context(), PromoteVersionsOptions{}, MVCCHistoryHold{})
+	require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
+}
+
 func prepareMVCCReclamation(t *testing.T, s *pebbleStore) (MVCCHistoryReclamation, MVCCHistoryReclamationEvidence) {
 	t.Helper()
 	ctx := t.Context()

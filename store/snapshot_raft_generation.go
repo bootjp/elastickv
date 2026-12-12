@@ -13,8 +13,9 @@ import (
 )
 
 type snapshotCandidateTail struct {
-	commit uint64
-	apply  func(MVCCStore) error
+	commit       uint64
+	apply        func(MVCCStore) error
+	reloadCipher *encryption.Cipher
 }
 
 type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher, uint32) (*encryption.MVCCResealReservation, error)
@@ -48,7 +49,7 @@ func (s *pebbleStore) restoreRaftSnapshotCandidateTail(r io.Reader, index, commi
 		checkpoint: checkpoint})
 }
 
-func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
+func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail *snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
 	candidate, err := newPebbleStoreInFormat(dir, s.keys, s.snapshotTailOptions(stamp))
 	if err != nil {
 		return nil, err
@@ -57,6 +58,7 @@ func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandid
 	if err := tail.apply(candidate); err != nil {
 		return nil, err
 	}
+	tail.reloadCipher = candidate.cipher
 	if err := candidate.SetDurableAppliedIndex(tail.commit); err != nil {
 		return nil, err
 	}
@@ -104,7 +106,9 @@ func (f formattedSnapshotMetadata) Get(key []byte) ([]byte, io.Closer, error) {
 
 // The generation stamp moves with the FSM. The Raft owner keeps the other
 // directory until the canonical WAL and its recovery receipt are durable.
-func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata) error {
+func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata,
+	reloadCipher *encryption.Cipher,
+) error {
 	parent := filepath.Dir(s.dir)
 	exchange := filepath.Join(parent, atomicdir.SnapshotGenerationSwapDir)
 	if _, err := atomicdir.Lstat(exchange); !errors.Is(err, os.ErrNotExist) {
@@ -126,7 +130,7 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := s.reopenStoreDB(s.dir); err != nil {
 		return err
 	}
-	return s.reloadInstalledSnapshot(expected)
+	return s.reloadInstalledSnapshotWithCipher(expected, reloadCipher)
 }
 
 // exchangeClosedStore requires the caller to hold dbMu and maintenanceMu.
