@@ -188,8 +188,11 @@ func namespaceConfigurationForMembers(state namespaceConfiguration, index uint64
 // before activation; never label the snapshot's data index a configuration.
 func (f *kvFSM) RecoverNamespaceConfiguration(snapshotIndex uint64, members []uint64) error {
 	state, err := readNamespaceConfiguration(context.Background(), f.store)
-	if err != nil || state.Index == 0 || state.Index > snapshotIndex {
+	if err != nil || state.Index == 0 {
 		return err
+	}
+	if state.Index > snapshotIndex {
+		return errors.WithStack(ErrMigrationNamespaceProtocol)
 	}
 	members = slices.Clone(members)
 	slices.Sort(members)

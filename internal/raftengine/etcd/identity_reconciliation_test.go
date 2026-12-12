@@ -37,6 +37,10 @@ func identityElectionEngine(t *testing.T, id uint64) *Engine {
 }
 
 func TestProtectedStartupReplayDoesNotPublishIntermediateReady(t *testing.T) {
+	protected := OpenConfig{RecoveredAdmission: func(RecoveredState) error { return nil }}
+	require.True(t, protectedStartupReplayRequired(protected, 100, 100, 103), "ordinary crash replay must stay closed")
+	require.True(t, protectedStartupReplayRequired(protected, 100, 103, 103), "configuration replay must stay closed")
+	require.False(t, protectedStartupReplayRequired(protected, 103, 103, 103))
 	e := identityElectionEngine(t, 1)
 	e.startupAdmissionReplay = true
 	e.nativeConfigurationIndex = 1
@@ -44,8 +48,12 @@ func TestProtectedStartupReplayDoesNotPublishIntermediateReady(t *testing.T) {
 	called := 0
 	e.recoveredAdmission = func(RecoveredState) error { called++; return nil }
 	e.admissionChanged = func() {}
-	rd := etcdraft.Ready{Messages: []*raftpb.Message{{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2)}}}
+	rd := etcdraft.Ready{
+		CommittedEntries: []*raftpb.Entry{{Index: proto.Uint64(2), Term: proto.Uint64(1), Type: raftpb.EntryNormal.Enum(), Data: []byte("replayed")}},
+		Messages:         []*raftpb.Message{{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2)}},
+	}
 	require.NoError(t, e.applyAndDispatchReady(rd))
+	require.Equal(t, uint64(2), e.applied)
 	require.Zero(t, called)
 	require.Empty(t, e.peerDispatchers[2].heartbeat)
 	require.Error(t, e.publishRecoveredAdmission())

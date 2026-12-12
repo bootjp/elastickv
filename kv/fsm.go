@@ -1840,6 +1840,34 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespace(r io.Reader, index u
 	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
 }
 
+func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, index uint64, members []uint64,
+	minimum uint64, commit func() error,
+) error {
+	if minimum == 0 || minimum > index {
+		return errors.WithStack(ErrMigrationNamespaceProtocol)
+	}
+	if _, ok := f.store.(interface {
+		RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
+			encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+	}); !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	validate := func(candidate store.MVCCStore) error {
+		if err := f.validateSnapshotCandidate(candidate); err != nil {
+			return err
+		}
+		state, err := readNamespaceConfiguration(context.Background(), candidate)
+		if err != nil {
+			return err
+		}
+		if state.Index < minimum || state.Index > index {
+			return errors.WithStack(ErrMigrationNamespaceProtocol)
+		}
+		return (&kvFSM{store: candidate}).RecoverNamespaceConfiguration(index, members)
+	}
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+}
+
 func (f *kvFSM) restoreWithRaftSnapshotCommitAtValidated(r io.Reader, index uint64, commit func() error,
 	validate func(store.MVCCStore) error,
 ) error {

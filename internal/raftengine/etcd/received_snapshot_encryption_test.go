@@ -112,7 +112,8 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	walCalled := false
 	err = testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, fsm).RestoreRaftSnapshotGenerationTail(
 		bytes.NewReader(snapshot.Bytes()), snapshotIndex, commit, []byte("test-generation"), func(candidate StateMachine) error {
-			err := e.applyReceivedCandidateTail(candidate, rd, nil)
+			var baseConfigurationIndex uint64
+			err := e.applyReceivedCandidateTail(candidate, rd, nil, &baseConfigurationIndex)
 			assertLiveCryptoUntouched()
 			return err
 		}, func() error {

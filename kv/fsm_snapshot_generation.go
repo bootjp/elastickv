@@ -118,3 +118,12 @@ func (f *kvFSM) invalidateFailedSnapshotRuntime(err error) error {
 	}
 	return err
 }
+
+// InvalidateSnapshotRuntime fences direct store access after the Raft/FSM
+// generation was selected but an outer recovery step failed.
+func (f *kvFSM) InvalidateSnapshotRuntime() error {
+	if invalidator, ok := f.store.(interface{ InvalidateSnapshotRuntime() error }); ok {
+		return errors.WithStack(invalidator.InvalidateSnapshotRuntime())
+	}
+	return nil
+}

@@ -28,7 +28,9 @@ func (e *Engine) recoverProtectedConfigurationIndex(prepared preparedOpenState) 
 	// configuration in the suffix after the snapshot base. The FSM was already
 	// reconciled with that final ConfState above; do not compare its final
 	// configuration index against the earlier snapshot base.
-	if final := prepared.cfg.receivedConfiguration; final != nil && final.Index > snapshotIndex {
+	final := prepared.cfg.receivedConfiguration
+	aware, _ := e.fsm.(raftengine.AppliedConfigurationAware)
+	if final != nil && (final.Index > snapshotIndex || (aware != nil && aware.AppliedConfigurationIndex() > snapshotIndex)) {
 		index, err := e.recoverReceivedProtectedConfigurationIndex(prepared, final)
 		if err != nil {
 			return err
@@ -125,6 +127,21 @@ func verifyPostReceiveProtectedLearnerReserve(fsm StateMachine, disk *diskState,
 	if index <= r.Before.Index || index >= r.Entry.Index {
 		return raftbootstrap.ErrInconsistent
 	}
+	if index <= disk.LocalSnap.GetMetadata().GetIndex() {
+		verifier, ok := fsm.(raftengine.ProtectedLearnerSnapshotReservationVerifier)
+		if !ok {
+			return raftbootstrap.ErrInconsistent
+		}
+		return errors.WithStack(verifier.VerifyProtectedLearnerSnapshotReservation(context.Background(),
+			disk.LocalSnap.GetMetadata().GetIndex(), r.Change))
+	}
+	return verifyPostReceiveProtectedLearnerReserveWAL(fsm, disk, r, cfg)
+}
+
+func verifyPostReceiveProtectedLearnerReserveWAL(fsm StateMachine, disk *diskState,
+	r raftengine.ProtectedLearnerAdd, cfg OpenConfig,
+) error {
+	index := r.Change.ID.ReserveIndex
 	entry, err := protectedLearnerInventoryEntry(disk, index)
 	if err != nil {
 		return err
@@ -289,7 +306,13 @@ func (e *Engine) receivedSnapshotConfigurationIndexFromProof(snapshotIndex, inde
 
 func (e *Engine) resolveReceivedSnapshotConfigurationIndex(snapshotIndex uint64, baseConfigurationIndex *uint64) (uint64, error) {
 	if baseConfigurationIndex != nil && *baseConfigurationIndex != 0 {
-		return e.receivedSnapshotConfigurationIndexFromProof(snapshotIndex, *baseConfigurationIndex)
+		if *baseConfigurationIndex > snapshotIndex {
+			return 0, errors.New("protected snapshot base configuration is ahead of its data index")
+		}
+		if *baseConfigurationIndex < e.currentConfigIndex() {
+			return 0, errors.New("protected snapshot base configuration regressed")
+		}
+		return *baseConfigurationIndex, nil
 	}
 	return e.receivedSnapshotConfigurationIndex(snapshotIndex)
 }
@@ -432,6 +455,11 @@ func recoveredRawNodeForOpen(prepared preparedOpenState) (*etcdraft.RawNode, uin
 	}
 	node, err := newRawNode(prepared.cfg, prepared.disk.Storage, rawApplied)
 	return node, initialApplied, rawApplied, err
+}
+
+func protectedStartupReplayRequired(cfg OpenConfig, rawApplied, fsmApplied, committed uint64) bool {
+	return cfg.RecoveredAdmission != nil && !cfg.asyncMVCCStorage &&
+		(rawApplied < fsmApplied || fsmApplied < committed)
 }
 
 // Called without e.mu or transport locks. Reconciliation, not this callback,

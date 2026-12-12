@@ -105,6 +105,27 @@ func TestMigrationNamespacePrejoinAndConfigurationMonotonicity(t *testing.T) {
 	require.Equal(t, uint64(8), f.AppliedConfigurationIndex())
 }
 
+func TestRecoverNamespaceConfigurationRejectsFutureCandidateIndex(t *testing.T) {
+	t.Parallel()
+	f := &kvFSM{store: store.NewMVCCStore()}
+	require.NoError(t, f.RecordAppliedNamespaceConfiguration(7, []uint64{1, 2}))
+	require.ErrorIs(t, f.RecoverNamespaceConfiguration(6, []uint64{1, 2}), ErrMigrationNamespaceProtocol)
+	require.NoError(t, f.RecoverNamespaceConfiguration(7, []uint64{1, 2}))
+}
+
+func TestInvalidatedSnapshotRuntimeRejectsDirectWrites(t *testing.T) {
+	t.Parallel()
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	defer st.Close()
+	f, ok := NewKvFSMWithHLC(st, nil).(*kvFSM)
+	require.True(t, ok)
+	require.NoError(t, f.InvalidateSnapshotRuntime())
+	require.Error(t, st.PutAt(t.Context(), []byte("lost"), []byte("value"), 1, 0))
+	_, err = st.GetAt(t.Context(), []byte("lost"), 1)
+	require.Error(t, err)
+}
+
 func TestMigrationNamespaceActivationSnapshotRestartAndExternalRebase(t *testing.T) {
 	t.Parallel()
 	for _, backend := range []string{"mvcc", "pebble"} {

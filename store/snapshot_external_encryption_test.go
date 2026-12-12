@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 
@@ -10,6 +11,26 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExternalSnapshotRejectsCleartextLabelledEnvelopeWithoutDestinationCipher(t *testing.T) {
+	t.Parallel()
+	envelope, err := (&encryption.Envelope{Version: encryption.EnvelopeVersionV1, KeyID: 1,
+		Body: make([]byte, encryption.TagSize)}).Encode()
+	require.NoError(t, err)
+	value := append(make([]byte, valueHeaderSize), envelope...)
+	plain := &pebbleStore{}
+	require.ErrorIs(t, plain.authenticateExternalSnapshotValue(encodeKey([]byte("user"), 1), value), ErrEncryptedReadIntegrity)
+	// The catalog delta and route codecs legitimately share an envelope-like
+	// prefix. Only records whose embedded ID matches the physical key qualify.
+	deltaKey := binary.BigEndian.AppendUint64([]byte("!dist|delta|"), 2)
+	delta := make([]byte, 25+encryption.TagSize)
+	delta[0] = 1
+	binary.BigEndian.PutUint64(delta[1:9], 1)
+	binary.BigEndian.PutUint64(delta[9:17], 2)
+	require.True(t, isKnownPlaintextCatalogRecord(encodeKey(deltaKey, 3), delta))
+	binary.BigEndian.PutUint64(delta[9:17], 3)
+	require.False(t, isKnownPlaintextCatalogRecord(encodeKey(deltaKey, 3), delta))
+}
 
 func TestExternalSnapshotEncryptedPebbleBoundary(t *testing.T) {
 	t.Parallel()

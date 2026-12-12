@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -253,16 +254,52 @@ func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte) error
 	if err != nil {
 		return err
 	}
-	// An external source may use a DEK absent from this destination. In that
-	// case trial decryption cannot detect a ciphertext whose state byte was
-	// changed to cleartext, so reject a structurally valid envelope outright.
+	// A small number of catalog records use binary codecs whose prefixes
+	// resemble an envelope. Bind those values to their versioned keys before
+	// exempting them; all other cleartext-labelled envelopes fail closed.
 	if row.EncState == encStateCleartext {
-		if _, err := encryption.DecodeEnvelope(row.Value); err == nil {
+		if _, err := encryption.DecodeEnvelope(row.Value); err == nil && !isKnownPlaintextCatalogRecord(key, row.Value) {
 			return errors.Wrap(ErrEncryptedReadIntegrity, "external snapshot contains cleartext-labelled envelope")
 		}
 	}
 	_, _, err = s.decryptAuthenticatedForKey(key, row, row.Value)
 	return err
+}
+
+func isKnownPlaintextCatalogRecord(rawKey, value []byte) bool {
+	key, _ := decodeKeyView(rawKey)
+	return isKnownCatalogDelta(key, value) || isKnownCatalogRoute(key, value)
+}
+
+func isKnownCatalogDelta(key, value []byte) bool {
+	const (
+		versionSize = 8
+		prefix      = "!dist|delta|"
+		headerSize  = 1 + 3*versionSize
+	)
+	if len(key) != len(prefix)+versionSize || !bytes.HasPrefix(key, []byte(prefix)) ||
+		len(value) < headerSize || value[0] != 1 {
+		return false
+	}
+	version := binary.BigEndian.Uint64(key[len(prefix):])
+	previous := binary.BigEndian.Uint64(value[1 : 1+versionSize])
+	return version != 0 && previous == version-1 &&
+		binary.BigEndian.Uint64(value[1+versionSize:1+2*versionSize]) == version
+}
+
+func isKnownCatalogRoute(key, value []byte) bool {
+	const (
+		versionSize = 8
+		prefix      = "!dist|route|"
+		headerSize  = 1 + 4*versionSize + 2
+		maxVersion  = 3
+	)
+	if len(key) != len(prefix)+versionSize || !bytes.HasPrefix(key, []byte(prefix)) ||
+		len(value) < headerSize || value[0] < 1 || value[0] > maxVersion {
+		return false
+	}
+	return binary.BigEndian.Uint64(key[len(prefix):]) != 0 &&
+		binary.BigEndian.Uint64(value[1:1+versionSize]) == binary.BigEndian.Uint64(key[len(prefix):])
 }
 
 func validateExternalMigrationRow(key, value []byte) error {

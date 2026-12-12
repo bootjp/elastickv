@@ -394,7 +394,7 @@ func (e *Engine) recoverProtectedLearnerSnapshotIndex(snapshot *raftpb.Snapshot,
 	if err != nil || entry == nil {
 		return 0, errors.Join(original, err)
 	}
-	return verifyProtectedLearnerSnapshotIndex(fsm, base, entry, original)
+	return verifyProtectedLearnerSnapshotIndex(fsm, snapshot, entry, original)
 }
 
 func firstProtectedLearnerReplayEntry(storage *etcdraft.MemoryStorage, base, commit uint64) (*raftpb.Entry, error) {
@@ -414,12 +414,21 @@ func firstProtectedLearnerReplayEntry(storage *etcdraft.MemoryStorage, base, com
 	return nil, nil
 }
 
-func verifyProtectedLearnerSnapshotIndex(fsm raftengine.ProtectedLearnerMembershipFSM, base uint64, entry *raftpb.Entry, original error) (uint64, error) {
+func verifyProtectedLearnerSnapshotIndex(fsm raftengine.ProtectedLearnerMembershipFSM, snapshot *raftpb.Snapshot,
+	entry *raftpb.Entry, original error,
+) (uint64, error) {
+	base := snapshot.GetMetadata().GetIndex()
 	r, found, err := fsm.ReadProtectedLearnerAdd(context.Background(), entry.GetIndex())
 	if err != nil || !found || r.Before.Index == 0 || r.Before.Index > base {
 		return 0, errors.Join(original, err)
 	}
 	if !protectedLearnerReceiptMatchesEntry(r, entry) {
+		return 0, errors.Join(original, raftbootstrap.ErrInconsistent)
+	}
+	before := &raftpb.ConfState{Voters: r.Before.State.Voters, VotersOutgoing: r.Before.State.VotersOutgoing,
+		Learners: r.Before.State.Learners, LearnersNext: r.Before.State.LearnersNext,
+		AutoLeave: &r.Before.State.AutoLeave}
+	if !baselineSameConfState(snapshot.GetMetadata().GetConfState(), before) {
 		return 0, errors.Join(original, raftbootstrap.ErrInconsistent)
 	}
 	return r.Before.Index, nil
@@ -496,29 +505,33 @@ func protectedLearnerEntryMatchesChange(entry *raftpb.Entry, expected raftbootst
 }
 
 func protectedLearnerEntryContext(entry *raftpb.Entry, nodeID uint64) ([]byte, bool) {
+	contextBytes, actualNode, ok := protectedLearnerEntryContextAndNode(entry)
+	return contextBytes, ok && actualNode == nodeID
+}
+
+func protectedLearnerEntryContextAndNode(entry *raftpb.Entry) ([]byte, uint64, bool) {
 	switch entry.GetType() {
 	case raftpb.EntryConfChange:
 		var cc raftpb.ConfChange
-		if proto.Unmarshal(entry.GetData(), &cc) != nil || cc.GetType() != raftpb.ConfChangeAddLearnerNode || cc.GetNodeId() != nodeID {
-			return nil, false
+		if proto.Unmarshal(entry.GetData(), &cc) != nil || cc.GetType() != raftpb.ConfChangeAddLearnerNode {
+			return nil, 0, false
 		}
-		return cc.GetContext(), true
+		return cc.GetContext(), cc.GetNodeId(), true
 	case raftpb.EntryConfChangeV2:
-		return protectedLearnerV2Context(entry.GetData(), nodeID)
+		return protectedLearnerV2Context(entry.GetData())
 	case raftpb.EntryNormal:
-		return nil, false
+		return nil, 0, false
 	}
-	return nil, false
+	return nil, 0, false
 }
 
-func protectedLearnerV2Context(data []byte, nodeID uint64) ([]byte, bool) {
+func protectedLearnerV2Context(data []byte) ([]byte, uint64, bool) {
 	var cc raftpb.ConfChangeV2
 	if proto.Unmarshal(data, &cc) != nil || cc.GetTransition() != raftpb.ConfChangeTransitionAuto ||
-		len(cc.GetChanges()) != 1 || cc.GetChanges()[0].GetType() != raftpb.ConfChangeAddLearnerNode ||
-		cc.GetChanges()[0].GetNodeId() != nodeID {
-		return nil, false
+		len(cc.GetChanges()) != 1 || cc.GetChanges()[0].GetType() != raftpb.ConfChangeAddLearnerNode {
+		return nil, 0, false
 	}
-	return cc.GetContext(), true
+	return cc.GetContext(), cc.GetChanges()[0].GetNodeId(), true
 }
 
 func matchesProtectedLearnerPersistedPeer(r raftengine.ProtectedLearnerAdd, peer Peer) bool {

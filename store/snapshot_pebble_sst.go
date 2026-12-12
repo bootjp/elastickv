@@ -376,6 +376,9 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	if err := s.requireOpenDBLocked(); err != nil {
 		return nil, err
 	}
+	if s.keys != pebbleLegacyKeys {
+		return s.newPebbleSnapshotLocked()
+	}
 
 	fallback := func(reason error) (Snapshot, error) {
 		snap, err := s.newLegacyPebbleSnapshotLocked()

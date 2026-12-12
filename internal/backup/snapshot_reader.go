@@ -128,6 +128,7 @@ const (
 // type of their own data: most call sites convert to a byte slice
 // via `[]byte(PebbleSnapshotMagic)` at the comparison point.
 const PebbleSnapshotMagic = "EKVPBBL1"
+const PebbleSnapshotV2Magic = "EKVPBBL2"
 
 // ErrSnapshotBadMagic is returned when the first 8 bytes of the
 // reader do not match `EKVPBBL1`. The decoder caller should treat
@@ -198,7 +199,8 @@ type SnapshotEntry struct {
 // before iteration begins so the caller can record the snapshot's
 // commit-time horizon in its MANIFEST.json (per design §380-422).
 type SnapshotHeader struct {
-	LastCommitTS uint64
+	LastCommitTS  uint64
+	memComparable bool
 }
 
 // ReadSnapshot reads the EKVPBBL1 header from r, then yields every
@@ -239,7 +241,15 @@ func ReadSnapshot(r io.Reader, fn func(SnapshotHeader, SnapshotEntry) error) err
 // ReadSnapshotFile, which strips the framing and dispatches on the
 // store format.
 func ReadSnapshotWithHeader(r io.Reader, fn func(SnapshotHeader, SnapshotEntry) error) (SnapshotHeader, error) {
-	return readPebbleStream(bufio.NewReader(r), fn)
+	br := bufio.NewReader(r)
+	magic, err := br.Peek(PebbleSnapshotMagicLen)
+	if err != nil {
+		return SnapshotHeader{}, cockroachdberr.WithStack(err)
+	}
+	if string(magic) == PebbleSnapshotV2Magic {
+		return readPebbleV2Stream(br, fn)
+	}
+	return readPebbleStream(br, fn)
 }
 
 // readPebbleStream reads one EKVPBBL1 stream from br: the header, then
@@ -421,7 +431,7 @@ func readEntryKey(r *bufio.Reader, scratch []byte) ([]byte, bool, error) {
 // to flow into decodeSnapshotEntry with vLen=0 and surface as the
 // wrong error). Applies MaxSnapshotEncodedValueSize before allocation
 // (same rationale as readEntryKey).
-func readEntryValue(r *bufio.Reader, valBuf *[]byte) ([]byte, error) {
+func readEntryValue(r io.Reader, valBuf *[]byte) ([]byte, error) {
 	vLen, vEof, err := readEntryLen(r)
 	if err != nil {
 		return nil, err

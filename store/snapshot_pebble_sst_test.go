@@ -421,6 +421,12 @@ func TestRaftSnapshotCandidateRejectionLeavesOriginalAndWALUnchanged(t *testing.
 	value, err := destination.GetAt(t.Context(), []byte("original"), 10)
 	require.NoError(t, err)
 	require.Equal(t, []byte("keep"), value)
+	err = destination.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(
+		bytes.NewReader(payload.Bytes()), 10, func() error { return ErrInvalidImportVersion },
+		encryption.SnapshotCheckpoint{}, func(MVCCStore) error { return nil })
+	require.ErrorIs(t, err, ErrInvalidImportVersion)
+	_, err = destination.GetAt(t.Context(), []byte("original"), 10)
+	require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
 }
 
 func TestSwapInTempDBRollsBackOnMetadataFailure(t *testing.T) {

@@ -17,7 +17,8 @@ import (
 
 type postReceiveLearnerProofFSM struct {
 	*protectedCandidateReplayRecorder
-	receipts map[uint64]raftengine.ProtectedLearnerAdd
+	receipts             map[uint64]raftengine.ProtectedLearnerAdd
+	snapshotReservations []uint64
 }
 
 type protectedCandidateReplayRecorder struct{ *recoveryProofFSM }
@@ -55,6 +56,16 @@ func (*postReceiveLearnerProofFSM) VerifyProtectedLearnerReservation(_ context.C
 	if applied.Index != change.ID.ReserveIndex || applied.Term == 0 {
 		return raftbootstrap.ErrInconsistent
 	}
+	return nil
+}
+
+func (f *postReceiveLearnerProofFSM) VerifyProtectedLearnerSnapshotReservation(_ context.Context,
+	snapshotIndex uint64, change raftbootstrap.MembershipChangeContext,
+) error {
+	if change.ID.ReserveIndex > snapshotIndex {
+		return raftbootstrap.ErrInconsistent
+	}
+	f.snapshotReservations = append(f.snapshotReservations, change.ID.ReserveIndex)
 	return nil
 }
 
@@ -127,6 +138,30 @@ func TestProtectedReceivedConfigurationAllowsLaterCommittedLearnerAdd(t *testing
 	require.Equal(t, finalPeers, recoveredPeers)
 	require.Equal(t, added, persisted.Index)
 	require.Equal(t, finalPeers, persisted.Peers)
+	// Compaction may remove the reserve entry after a snapshot covers it.
+	// The persisted FSM receipt still proves that committed reservation.
+	compacted := etcdraft.NewMemoryStorage()
+	compactedSnapshot := raftTestSnapshot(reserved, 2, []uint64{1, 2}, []byte("base"))
+	compactedSnapshot.Metadata.ConfState = baseState
+	require.NoError(t, compacted.ApplySnapshot(&compactedSnapshot))
+	require.NoError(t, compacted.Append([]*raftpb.Entry{entry}))
+	compacted.SetHardState(&raftpb.HardState{Commit: proto.Uint64(added)})
+	prepared.disk.Storage = compacted
+	prepared.disk.LocalSnap = compactedSnapshot
+	require.True(t, e.hasPostSnapshotProtectedAdd(prepared))
+	require.NoError(t, e.recoverProtectedConfigurationIndex(prepared))
+	require.Equal(t, []uint64{reserved}, fsm.snapshotReservations)
+	// A later local checkpoint no longer has the received-generation receipt.
+	// The committed add and its FSM receipt still prove the base configuration.
+	receivedConfiguration := prepared.cfg.receivedConfiguration
+	prepared.cfg.receivedConfiguration = nil
+	e.storage = compacted
+	require.True(t, e.hasPostSnapshotProtectedAdd(prepared))
+	require.NoError(t, e.recoverProtectedConfigurationIndex(prepared))
+	require.Equal(t, received, e.currentConfigIndex())
+	prepared.cfg.receivedConfiguration = receivedConfiguration
+	prepared.disk.Storage = storage
+	prepared.disk.LocalSnap = baseSnapshot
 	persisted = persistedPeers{Index: added, Peers: append([]Peer(nil), finalPeers...)}
 	recoveredPeers, err = recoverOpenSnapshotPeers(&cfg, prepared.disk, finalPeers, &persisted, &persistedOK)
 	require.NoError(t, err)
@@ -213,6 +248,20 @@ func TestProtectedReceivedSnapshotRetainsConfigurationProof(t *testing.T) {
 			require.Equal(t, [][]byte{[]byte("received data")}, restored.Applied())
 		})
 	}
+}
+
+func TestReceivedCandidateRejectsConfigurationBelowCurrentBeforeExchange(t *testing.T) {
+	t.Parallel()
+	candidate := &recoveryProofFSM{}
+	require.NoError(t, candidate.RecordAppliedNamespaceConfiguration(9, []uint64{1}))
+	e := &Engine{recoveredIdentity: identityFixture(), peers: map[uint64]Peer{
+		1: {NodeID: 1, Address: "127.0.0.1:7001", Suffrage: SuffrageVoter},
+	}}
+	e.configIndex.Store(10)
+	snapshot := raftTestSnapshot(20, 2, []uint64{1}, []byte("candidate"))
+	var base uint64
+	err := e.applyReceivedCandidateTail(candidate, etcdraft.Ready{Snapshot: &snapshot}, nil, &base)
+	require.ErrorContains(t, err, "protected base configuration proof")
 }
 
 func TestProtectedReceivedSuffixConfigurationRestartsFromAuthenticatedFinalIndex(t *testing.T) {

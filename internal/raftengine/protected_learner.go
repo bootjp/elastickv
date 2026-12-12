@@ -39,6 +39,12 @@ type ProtectedLearnerReservationVerifier interface {
 	VerifyProtectedLearnerReservation(context.Context, AppliedEntryIdentity, raftbootstrap.MembershipChangeContext) error
 }
 
+// ProtectedLearnerSnapshotReservationVerifier checks a reservation receipt
+// included in the authenticated FSM snapshot after its WAL entry is compacted.
+type ProtectedLearnerSnapshotReservationVerifier interface {
+	VerifyProtectedLearnerSnapshotReservation(context.Context, uint64, raftbootstrap.MembershipChangeContext) error
+}
+
 // MVCCLearnerEnrollment is the offline provisioning input returned to the
 // authorized controller after its learner addition commits.
 type MVCCLearnerEnrollment struct {

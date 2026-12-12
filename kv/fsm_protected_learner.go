@@ -70,6 +70,34 @@ func (f *kvFSM) VerifyProtectedLearnerReservation(ctx context.Context, applied r
 	return nil
 }
 
+func (f *kvFSM) VerifyProtectedLearnerSnapshotReservation(ctx context.Context, snapshotIndex uint64,
+	change raftbootstrap.MembershipChangeContext,
+) error {
+	if change.ID.ReserveIndex == 0 || change.ID.ReserveIndex > snapshotIndex {
+		return errors.WithStack(ErrGuardedBootstrapReceiptConflict)
+	}
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	key, err := raftbootstrap.ReceiptKeyAt(f.NativeGroupIdentity(), change.ID.ReserveIndex)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	raw, err := metadata.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return errors.Join(ErrGuardedBootstrapReceiptMissing, err)
+	}
+	receipt, err := raftbootstrap.ParseGuardedReceipt(raw)
+	expected := f.protectedLearnerEntry(change.ID.ReserveIndex)
+	expected.Term, expected.Digest = receipt.Entry.Term, receipt.Entry.Digest
+	if err != nil || expected.Term == 0 || expected.Digest == (raftbootstrap.Digest{}) ||
+		!matchesProtectedLearnerReservationReceipt(receipt, expected, change) {
+		return errors.Join(ErrGuardedBootstrapReceiptConflict, err)
+	}
+	return nil
+}
+
 func matchesProtectedLearnerReservationReceipt(receipt raftbootstrap.GuardedReceipt, expected raftbootstrap.EntryIdentity,
 	change raftbootstrap.MembershipChangeContext,
 ) bool {

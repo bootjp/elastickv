@@ -2955,14 +2955,20 @@ func (s *pebbleStore) compactLocked(ctx context.Context, minTS uint64, scanLimit
 }
 
 func (s *pebbleStore) Snapshot() (Snapshot, error) {
-	if s.sstIngestSnapshots && s.keys == pebbleLegacyKeys {
-		return s.newSSTIngestSnapshot()
-	}
 	s.dbMu.RLock()
-	defer s.dbMu.RUnlock()
 	if err := s.requireOpenDBLocked(); err != nil {
+		s.dbMu.RUnlock()
 		return nil, err
 	}
+	if s.sstIngestSnapshots && s.keys == pebbleLegacyKeys {
+		s.dbMu.RUnlock()
+		return s.newSSTIngestSnapshot()
+	}
+	defer s.dbMu.RUnlock()
+	return s.newPebbleSnapshotLocked()
+}
+
+func (s *pebbleStore) newPebbleSnapshotLocked() (Snapshot, error) {
 	snap := s.db.NewSnapshot()
 	lastCommitTS, err := readPebbleUint64(snap, s.keys.meta(metaLastCommitTSBytes))
 	if err != nil {
@@ -3209,9 +3215,10 @@ type snapshotRestoreCommit struct {
 	external          bool
 	metadataOnly      bool
 	validateCandidate func(MVCCStore) error
+	selected          bool
 }
 
-func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) error {
+func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) (retErr error) {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 	restoreLock, err := lockPebbleRestoreDir(s.dir)
@@ -3228,6 +3235,11 @@ func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(strin
 
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
+	// A callback may have advanced the Raft recovery boundary even if it
+	// returns an error. Once selection starts, no reader or writer may use
+	// either generation until the next startup has reconciled FSM and WAL.
+	markRestoreSelection(commit)
+	defer func() { retErr = s.finishRestoreError(commit, retErr) }()
 	if s.db == nil {
 		return errors.New("Pebble restore requires an open store; complete local recovery before retry")
 	}
@@ -3253,6 +3265,24 @@ func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(strin
 	default:
 		return errors.WithStack(errors.Newf("unrecognized snapshot format: unknown magic header"))
 	}
+}
+
+func markRestoreSelection(commit *snapshotRestoreCommit) {
+	if commit == nil || commit.publish == nil {
+		return
+	}
+	publish := commit.publish
+	commit.publish = func() error {
+		commit.selected = true
+		return publish()
+	}
+}
+
+func (s *pebbleStore) finishRestoreError(commit *snapshotRestoreCommit, err error) error {
+	if err != nil && commit != nil && commit.selected {
+		return errors.Join(err, s.invalidateRestoredDB())
+	}
+	return err
 }
 
 // handleRestorePeekError processes the error from the initial Peek in Restore.
@@ -3560,6 +3590,7 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 		return err
 	}
 	if commit != nil && len(commit.stamp) != 0 {
+		commit.selected = true
 		if err := s.exchangeRaftSnapshotGeneration(tmpDir, keys, expected); err != nil {
 			return err
 		}
@@ -3688,13 +3719,29 @@ func (s *pebbleStore) swapSnapshotWithBackup(tmpDir string, keys pebbleKeyFormat
 }
 
 func (s *pebbleStore) invalidateRestoredDB() error {
-	err := s.db.Close()
-	s.db = nil
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+		s.db = nil
+	}
 	if s.cache != nil {
 		s.cache.Unref()
 		s.cache = nil
 	}
 	return errors.WithStack(err)
+}
+
+// InvalidateSnapshotRuntime closes the public handle after the outer FSM
+// fails to restore clocks, configuration, or encryption state. Recovery must
+// reopen and validate the selected generation before operations resume.
+func (s *pebbleStore) InvalidateSnapshotRuntime() error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	return s.invalidateRestoredDB()
 }
 
 var errPebbleRestoreRecoveryRequired = errors.New("Pebble restore requires recovery before serving operations")

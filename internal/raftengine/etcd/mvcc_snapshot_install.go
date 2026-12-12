@@ -13,6 +13,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
@@ -49,19 +50,50 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	if err != nil {
 		return err
 	}
+	if final := changes.final(); final != nil && final.Index < e.currentConfigIndex() {
+		return errors.New("received snapshot configuration regressed")
+	}
 	// The accepted snapshot can replace the applied policy even when the Raft
 	// term has not changed. Retire the pre-snapshot projection before exchanging
 	// the durable generations, and require re-publication after recovery sync.
 	if e.recoveredAdmission != nil {
 		e.invalidateAdmission()
 	}
-	err = e.installReadySnapshotLocked(rd.Snapshot, func() error {
-		return e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes)
-	})
+	var baseConfigurationIndex uint64
+	err = e.restoreReceivedMVCCReadyOrInvalidate(ctx, native, restorer, rd, changes, &baseConfigurationIndex)
 	if err != nil {
 		return err
 	}
-	return e.finishReceivedMVCCReady(rd, changes.final())
+	return e.finishReceivedMVCCReadyOrInvalidate(rd, changes.final())
+}
+
+func (e *Engine) restoreReceivedMVCCReadyOrInvalidate(ctx context.Context, native *nativeRaftStorage,
+	restorer raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
+	baseConfigurationIndex *uint64,
+) error {
+	selected := false
+	err := e.installReadySnapshotLockedWithProof(rd.Snapshot, func() error {
+		return e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes, baseConfigurationIndex, &selected)
+	}, baseConfigurationIndex)
+	if err != nil && selected {
+		return e.invalidateReceivedMVCCSnapshotRuntime(err)
+	}
+	return err
+}
+
+func (e *Engine) finishReceivedMVCCReadyOrInvalidate(rd etcdraft.Ready, configuration *receivedSnapshotConfiguration) error {
+	err := e.finishReceivedMVCCReady(rd, configuration)
+	if err == nil {
+		return nil
+	}
+	return e.invalidateReceivedMVCCSnapshotRuntime(err)
+}
+
+func (e *Engine) invalidateReceivedMVCCSnapshotRuntime(err error) error {
+	if invalidator, ok := e.fsm.(interface{ InvalidateSnapshotRuntime() error }); ok {
+		return errors.Join(err, invalidator.InvalidateSnapshotRuntime())
+	}
+	return err
 }
 
 func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *receivedSnapshotConfiguration) error {
@@ -155,6 +187,7 @@ func (e *Engine) rebuildSnapshotRawNode(snapshot *raftpb.Snapshot, config *recei
 
 func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nativeRaftStorage,
 	restorer raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
+	baseConfigurationIndex *uint64, generationSelected *bool,
 ) (err error) {
 	request, err := e.expectedLearnerInstall(ctx, rd.Snapshot, changes)
 	if err != nil {
@@ -176,15 +209,32 @@ func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nati
 	complete := func() error {
 		return native.reopenReceivedWAL(ctx, e.recoveredIdentity)
 	}
-	if err := e.restoreReceivedSnapshotCandidate(reader, restorer, rd, changes, request, stamp, native.bindReceivedSnapshotEncryption, complete); err != nil {
+	if err := e.restoreReceivedSnapshotCandidate(reader, restorer, rd, changes, request, stamp, native.bindReceivedSnapshotEncryption,
+		baseConfigurationIndex, complete); err != nil {
 		return errors.WithStack(err)
 	}
-	return errors.Wrap(recoverNamespaceConfiguration(e.fsm, *rd.Snapshot), "recover received snapshot configuration")
+	*generationSelected = true
+	if *baseConfigurationIndex == 0 && e.recoveredAdmission != nil {
+		*baseConfigurationIndex, err = e.provenSnapshotConfigurationIndex(snapshotIndex(rd.Snapshot))
+		if err != nil {
+			return err
+		}
+	}
+	selected := *rd.Snapshot
+	if final := changes.final(); final != nil {
+		selected.Metadata = &raftpb.SnapshotMetadata{Index: proto.Uint64(rd.GetCommit()), ConfState: final.State}
+	} else {
+		// Without a verified configuration in the tail, retain the normal
+		// monotonic check against the receiver's current configuration.
+		*baseConfigurationIndex = 0
+	}
+	return errors.Wrap(recoverNamespaceConfiguration(e.fsm, selected), "recover received snapshot configuration")
 }
 
 func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready,
 	changes receivedSnapshotChanges, request *raftengine.LearnerSnapshotRequest, stamp []byte,
-	bindEncryption func([]byte, *encryption.PreparedSnapshotEncryption) ([]byte, error), complete func() error,
+	bindEncryption func([]byte, *encryption.PreparedSnapshotEncryption) ([]byte, error), baseConfigurationIndex *uint64,
+	complete func() error,
 ) error {
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	waiting := e.awaitingMVCCLearner.Load()
@@ -203,13 +253,13 @@ func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.S
 				return bindEncryption(stamp, prepared)
 			})
 		}
-		return e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting, request)
+		return e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting, request, baseConfigurationIndex)
 	}, complete)
 	return errors.WithStack(err)
 }
 
 func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcdraft.Ready,
-	changes receivedSnapshotChanges, waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest,
+	changes receivedSnapshotChanges, waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest, baseConfigurationIndex *uint64,
 ) error {
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	if waiting != nil {
@@ -221,7 +271,7 @@ func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcd
 	if err := verifyReceivedLearnerParticipation(candidate, request); err != nil {
 		return err
 	}
-	if err := e.applyReceivedCandidateTail(candidate, rd, changes); err != nil {
+	if err := e.applyReceivedCandidateTail(candidate, rd, changes, baseConfigurationIndex); err != nil {
 		return err
 	}
 	if err := e.verifyReceivedCandidateMVCCActivation(candidate); err != nil {
@@ -289,20 +339,27 @@ func receivedCommittedTail(rd etcdraft.Ready) []*raftpb.Entry {
 	return rd.Entries[:rd.GetCommit()-snapshotIndex(rd.Snapshot)]
 }
 
-func (e *Engine) applyReceivedCandidateTail(candidate StateMachine, rd etcdraft.Ready, changes receivedSnapshotChanges) error {
+func (e *Engine) applyReceivedCandidateTail(candidate StateMachine, rd etcdraft.Ready, changes receivedSnapshotChanges,
+	baseConfigurationIndex *uint64,
+) error {
 	if err := recoverNamespaceConfiguration(candidate, *rd.Snapshot); err != nil {
 		return err
 	}
 	conf := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), e.peers)
+	if e.UsesProtectedMembership() && (conf.Index == 0 || conf.Index > snapshotIndex(rd.Snapshot) ||
+		conf.Index < e.currentConfigIndex()) {
+		return errors.New("received snapshot has no protected base configuration proof")
+	}
+	*baseConfigurationIndex = conf.Index
 	for _, entry := range receivedCommittedTail(rd) {
 		if change := changes[entry.GetIndex()]; change != nil {
-			clear := (&Engine{fsm: candidate}).deliverApplyIdentity(*entry, entry.GetData())
-			err := recordNamespaceConfiguration(candidate, change.Index, *change.State)
-			clear()
+			next := candidateNativeConfiguration(candidate, change.State, makeSnapshotPeerMap(change.Peers))
+			next.Index = change.Index
+			err := e.applyReceivedCandidateConfiguration(candidate, *entry, conf, next)
 			if err != nil {
 				return err
 			}
-			conf = candidateNativeConfiguration(candidate, change.State, makeSnapshotPeerMap(change.Peers))
+			conf = next
 			continue
 		}
 		input := e.prepareNormalApply(*entry, false)
@@ -312,6 +369,34 @@ func (e *Engine) applyReceivedCandidateTail(candidate StateMachine, rd etcdraft.
 		}
 	}
 	return nil
+}
+
+func (e *Engine) applyReceivedCandidateConfiguration(candidate StateMachine, entry raftpb.Entry,
+	before, after raftengine.NativeConfiguration,
+) error {
+	if e.UsesProtectedMembership() {
+		contextBytes, nodeID, ok := protectedLearnerEntryContextAndNode(&entry)
+		if !ok {
+			return raftengine.ErrNativeAdmissionDenied
+		}
+		change, err := raftbootstrap.ParseMembershipChangeContext(contextBytes)
+		if err != nil || !validProtectedLearnerChange(change, nodeID) ||
+			!protectedLearnerEntryMatchesChange(&entry, change) {
+			return errors.Join(raftengine.ErrNativeAdmissionDenied, err)
+		}
+		fsm, ok := candidate.(raftengine.ProtectedLearnerMembershipFSM)
+		if !ok {
+			return raftengine.ErrNativeAdmissionDenied
+		}
+		identity := raftengine.NewAppliedEntryIdentity(entry.GetIndex(), entry.GetTerm(), int32(entry.GetType()), entry.GetData())
+		return errors.WithStack(fsm.ApplyProtectedLearnerAdd(context.Background(), identity, change, before, after))
+	}
+	clear := (&Engine{fsm: candidate}).deliverApplyIdentity(entry, entry.GetData())
+	defer clear()
+	return recordNamespaceConfiguration(candidate, after.Index, raftpb.ConfState{
+		Voters: after.Voters, VotersOutgoing: after.VotersOutgoing, Learners: after.Learners,
+		LearnersNext: after.LearnersNext, AutoLeave: &after.AutoLeave,
+	})
 }
 
 func candidateNativeConfiguration(fsm StateMachine, conf *raftpb.ConfState, peers map[uint64]Peer) raftengine.NativeConfiguration {

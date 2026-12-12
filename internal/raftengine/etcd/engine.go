@@ -877,7 +877,11 @@ func (e *Engine) configureOpenRecovery(prepared preparedOpenState, initialApplie
 	e.configIndex.Store(maxAppliedIndex(prepared.disk.LocalSnap))
 	e.persistedPeersIndex = prepared.peersIndex
 	e.appliedIndex.Store(initialApplied)
-	e.startupAdmissionReplay = prepared.cfg.RecoveredAdmission != nil && rawNodeApplied < initialApplied && !prepared.cfg.asyncMVCCStorage
+	hardState, _, err := prepared.disk.Storage.InitialState()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	e.startupAdmissionReplay = protectedStartupReplayRequired(prepared.cfg, rawNodeApplied, initialApplied, hardState.GetCommit())
 	if err := e.recoverOpenConfiguration(prepared, rawNodeApplied); err != nil {
 		return err
 	}
@@ -909,8 +913,14 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 			return err
 		}
 	}
-	if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
-		return errors.Wrap(err, "recover namespace configuration")
+	// A protected learner add committed after the selected snapshot advances
+	// the FSM configuration beyond the received base. Its authenticated receipt
+	// chain, checked below, binds both configurations; comparing the final FSM
+	// directly with the older snapshot would reject a valid replay.
+	if !e.hasPostSnapshotProtectedAdd(prepared) {
+		if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
+			return errors.Wrap(err, "recover namespace configuration")
+		}
 	}
 	if err := e.recoverProtectedConfigurationIndex(prepared); err != nil {
 		return err
@@ -927,6 +937,18 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 		}
 	}
 	return completeExternalRestoreOrigin(prepared.cfg.DataDir, prepared.disk.ExternalRestoreValidated)
+}
+
+func (e *Engine) hasPostSnapshotProtectedAdd(prepared preparedOpenState) bool {
+	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	if prepared.cfg.RecoveredAdmission == nil || !ok {
+		return false
+	}
+	base := prepared.disk.LocalSnap.GetMetadata().GetIndex()
+	if config := prepared.cfg.receivedConfiguration; config != nil {
+		base = config.Index
+	}
+	return aware.AppliedConfigurationIndex() > base
 }
 
 func (e *Engine) warnIfLeaseReadDisabled() {
