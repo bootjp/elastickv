@@ -71,7 +71,9 @@ func TestSynchronousSnapshotStepFencesLeaseBeforeReady(t *testing.T) {
 	incoming.Metadata.ConfState.Voters = []uint64{1, 2}
 	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: uint64Ptr(2), To: uint64Ptr(1),
 		Term: uint64Ptr(2), Snapshot: &incoming}
+	before := e.ReadFenceGeneration()
 	require.NoError(t, e.stepAdmittedMessage(&message))
+	require.Greater(t, e.ReadFenceGeneration(), before)
 	require.True(t, e.ReadinessState().Restoring)
 	require.True(t, called, "snapshot Step must revoke caller-side lease caches")
 	require.Zero(t, e.singleNodeLeaderAckMonoNs.Load())
@@ -148,5 +150,22 @@ func TestReceivedMVCCBaseDoesNotPublishBeforeAdmissionIndex(t *testing.T) {
 	err = e.publishReceivedMVCCNode(raw)
 	require.ErrorIs(t, err, io.ErrShortBuffer)
 	require.Zero(t, e.AppliedIndex(), "admission failure must keep the received snapshot position private")
+	require.Zero(t, e.Status().AppliedIndex, "status must not expose the received snapshot before admission")
 	require.True(t, e.ReadinessState().Restoring)
+}
+
+func TestReceivedMVCCBasePublishesStatusAfterAdmission(t *testing.T) {
+	storage := etcdraft.NewMemoryStorage()
+	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
+	require.NoError(t, storage.ApplySnapshot(&snapshot))
+	raw, err := etcdraft.NewRawNode(&etcdraft.Config{ID: 1, Storage: storage, Applied: 7,
+		ElectionTick: defaultElectionTick, HeartbeatTick: defaultHeartbeatTick,
+		MaxInflightMsgs: defaultMaxInflightMsg, MaxSizePerMsg: defaultMaxSizePerMsg})
+	require.NoError(t, err)
+	e := &Engine{storage: storage, nodeID: 1, applied: 7}
+	e.snapshotRestoring.Store(true)
+	require.NoError(t, e.publishReceivedMVCCNode(raw))
+	require.Equal(t, uint64(7), e.AppliedIndex())
+	require.Equal(t, uint64(7), e.Status().AppliedIndex)
+	require.False(t, e.ReadinessState().Restoring)
 }

@@ -94,6 +94,20 @@ func TestShardedCoordinator_LeaseReadForKey_RestoreBypassesBothLeases(t *testing
 	require.Equal(t, int32(1), eng1.linearizableCalls.Load())
 }
 
+func TestShardedCoordinator_LeaseReadForKey_SnapshotGenerationChangeFallsBack(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("snapshot crossed lease read")
+	eng1 := newShardedLeaseEngine(100)
+	eng2 := newShardedLeaseEngine(200)
+	eng1.linearizableErr = sentinel
+	eng1.setQuorumAck(monoclock.Now())
+	eng1.appliedHook = func() { eng1.readFenceGeneration.Add(1) }
+	coord := mustShardedLeaseCoord(t, eng1, eng2)
+	_, err := coord.LeaseReadForKey(context.Background(), []byte("apple"))
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng1.linearizableCalls.Load())
+}
+
 func TestShardedCoordinator_LeaseReadForKey_ErrorOnlyInvalidatesShard(t *testing.T) {
 	t.Parallel()
 

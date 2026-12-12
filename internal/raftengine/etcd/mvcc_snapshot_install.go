@@ -29,6 +29,7 @@ import (
 const mvccReceivedWALDir = ".mvcc-received-wal"
 
 func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
+	e.readFenceGeneration.Add(1)
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 	native, ok := e.persist.(*nativeRaftStorage)
@@ -141,6 +142,7 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 	e.appliedIndex.Store(e.applied)
 	e.awaitingMVCCLearner.Store(nil)
 	e.snapshotRestoring.Store(false)
+	e.refreshStatus()
 	return nil
 }
 

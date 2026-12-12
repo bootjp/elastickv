@@ -1244,6 +1244,7 @@ func (e *Engine) consumePipelineIngress(input pipelineIngress) error {
 	if input.message.GetType() == raftpb.MsgSnap && hasMVCCWALJournal(p.persist) {
 		if p.diskOutstanding != 0 || p.applyOutstanding != 0 {
 			p.deferredSnapshots = append(p.deferredSnapshots, input)
+			e.readFenceGeneration.Add(1)
 			e.snapshotTransition.Store(true)
 			e.ackTracker.reset()
 			e.singleNodeLeaderAckMonoNs.Store(0)

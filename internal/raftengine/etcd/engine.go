@@ -459,6 +459,9 @@ type Engine struct {
 	snapshotConfigurationReplayIndex uint64
 	configurationTransition          atomic.Bool
 	snapshotTransition               atomic.Bool
+	// readFenceGeneration changes before a received snapshot may replace the
+	// FSM. Lease readers compare it across their complete local read.
+	readFenceGeneration atomic.Uint64
 	// voterCount is the count of nodes in the latest applied
 	// ConfState.Voters (including self if voter). isLearnerNode is the
 	// matching set membership lookup keyed by node ID. Both are written
@@ -1378,6 +1381,15 @@ func (e *Engine) ReadinessState() raftengine.ReadinessState {
 	default:
 	}
 	return state
+}
+
+// ReadFenceGeneration changes whenever a received snapshot can replace the
+// current FSM view. A lease reader must validate it after reading local state.
+func (e *Engine) ReadFenceGeneration() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.readFenceGeneration.Load()
 }
 
 func (e *Engine) WaitStarted(ctx context.Context) error {
@@ -3001,6 +3013,7 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 	}
 	*msg = verified
 	if msg.GetType() == raftpb.MsgSnap && (e.storagePipeline == nil || hasMVCCWALJournal(e.persist)) {
+		e.readFenceGeneration.Add(1)
 		e.snapshotTransition.Store(true)
 		e.ackTracker.reset()
 		e.singleNodeLeaderAckMonoNs.Store(0)
@@ -3342,6 +3355,7 @@ func (e *Engine) installReadySnapshotLockedWithProof(snapshot *raftpb.Snapshot, 
 	if etcdraft.IsEmptySnap(snapshot) {
 		return nil
 	}
+	e.readFenceGeneration.Add(1)
 	e.snapshotRestoring.Store(true)
 	e.invalidateAdmission()
 	// etcdraft.IsEmptySnap only validates the raft metadata. This backend also
@@ -4672,16 +4686,17 @@ func (e *Engine) publishStatus() {
 	nativeConfiguration := e.captureApplyNativeConfiguration()
 	state := translateState(basic.RaftState)
 	leader := e.leaderInfo(basic.Lead)
+	publishedApplied := e.appliedIndex.Load()
 
 	status := raftengine.Status{
 		State:              state,
 		Leader:             leader,
 		Term:               basic.GetTerm(),
 		CommitIndex:        basic.GetCommit(),
-		AppliedIndex:       e.applied,
+		AppliedIndex:       publishedApplied,
 		LastLogIndex:       lastLogIndex,
 		LastSnapshotIndex:  lastSnapshotIndex,
-		FSMPending:         pendingEntries(basic.GetCommit(), e.applied),
+		FSMPending:         pendingEntries(basic.GetCommit(), publishedApplied),
 		NumPeers:           numPeers,
 		LastContact:        lastContactFor(state, basic.Lead, e.lastLeaderContactFrom, e.lastLeaderContactAt),
 		ConfigurationIndex: e.currentConfigIndex(),

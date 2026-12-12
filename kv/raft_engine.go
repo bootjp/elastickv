@@ -115,19 +115,52 @@ func leaseReadEngineCtx(ctx context.Context, engine raftengine.LeaderView) (uint
 	if engine == nil {
 		return 0, errors.WithStack(ErrLeaderNotFound)
 	}
-	if lp, ok := engine.(raftengine.LeaseProvider); ok && !leaseReadBlocked(engine) {
-		if leaseDur := lp.LeaseDuration(); leaseDur > 0 {
-			now := monoclock.Now()
-			if engineLeaseAckValid(engine.State(), lp.LastQuorumAck(), now, leaseDur) {
-				return lp.AppliedIndex(), nil
-			}
-		}
+	if index, ok := engineLeaseFastIndex(engine); ok {
+		return index, nil
 	}
 	index, err := engine.LinearizableRead(ctx)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
 	return index, nil
+}
+
+func engineLeaseFastIndex(engine raftengine.LeaderView) (uint64, bool) {
+	fence, ready := leaseReadFenceStart(engine)
+	lp, ok := engine.(raftengine.LeaseProvider)
+	if !ready || !ok {
+		return 0, false
+	}
+	leaseDur := lp.LeaseDuration()
+	if leaseDur <= 0 || !engineLeaseAckValid(engine.State(), lp.LastQuorumAck(), monoclock.Now(), leaseDur) {
+		return 0, false
+	}
+	index := lp.AppliedIndex()
+	return index, leaseReadFenceValid(engine, fence)
+}
+
+type leaseReadFence struct {
+	generation uint64
+	present    bool
+}
+
+func leaseReadFenceStart(engine any) (leaseReadFence, bool) {
+	fence := leaseReadFence{}
+	if reader, ok := engine.(interface{ ReadFenceGeneration() uint64 }); ok {
+		fence.generation, fence.present = reader.ReadFenceGeneration(), true
+	}
+	return fence, !leaseReadBlocked(engine)
+}
+
+func leaseReadFenceValid(engine any, fence leaseReadFence) bool {
+	if leaseReadBlocked(engine) {
+		return false
+	}
+	if !fence.present {
+		return true
+	}
+	reader, ok := engine.(interface{ ReadFenceGeneration() uint64 })
+	return ok && reader.ReadFenceGeneration() == fence.generation
 }
 
 func leaseReadBlocked(engine any) bool {
