@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,6 +50,31 @@ func TestDiscardedDeferredAuthenticatedSnapshotUnblocksReads(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSynchronousSnapshotStepFencesLeaseBeforeReady(t *testing.T) {
+	storage := etcdraft.NewMemoryStorage()
+	base := appliedIndexTestSnapshot(1, []byte("base"))
+	base.Metadata.ConfState.Voters = []uint64{1, 2}
+	require.NoError(t, storage.ApplySnapshot(&base))
+	raw, err := etcdraft.NewRawNode(&etcdraft.Config{ID: 1, Storage: storage, Applied: 1,
+		ElectionTick: defaultElectionTick, HeartbeatTick: defaultHeartbeatTick,
+		MaxInflightMsgs: defaultMaxInflightMsg, MaxSizePerMsg: defaultMaxSizePerMsg})
+	require.NoError(t, err)
+	e := &Engine{nodeID: 1, rawNode: raw}
+	e.isLeader.Store(true)
+	e.singleNodeLeaderAckMonoNs.Store(1)
+	called := false
+	deregister := e.RegisterLeaderLossCallback(func() { called = true })
+	defer deregister()
+	incoming := appliedIndexTestSnapshot(2, []byte("replacement"))
+	incoming.Metadata.ConfState.Voters = []uint64{1, 2}
+	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: uint64Ptr(2), To: uint64Ptr(1),
+		Term: uint64Ptr(2), Snapshot: &incoming}
+	require.NoError(t, e.stepAdmittedMessage(&message))
+	require.True(t, e.ReadinessState().Restoring)
+	require.True(t, called, "snapshot Step must revoke caller-side lease caches")
+	require.Zero(t, e.singleNodeLeaderAckMonoNs.Load())
 }
 
 func TestSnapshotPeerPersistenceFailureDoesNotPublishAppliedIndex(t *testing.T) {
@@ -105,4 +131,22 @@ func TestReceivedMVCCBaseDoesNotPublishBeforeRecoverySync(t *testing.T) {
 		HardState: &raftpb.HardState{Term: snapshot.Metadata.Term, Commit: snapshot.Metadata.Index}})
 	require.ErrorContains(t, err, "injected post-install sync failure")
 	require.Zero(t, e.AppliedIndex(), "the base snapshot must stay private until final recovery sync")
+}
+
+func TestReceivedMVCCBaseDoesNotPublishBeforeAdmissionIndex(t *testing.T) {
+	storage := etcdraft.NewMemoryStorage()
+	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
+	require.NoError(t, storage.ApplySnapshot(&snapshot))
+	raw, err := etcdraft.NewRawNode(&etcdraft.Config{ID: 1, Storage: storage, Applied: 7,
+		ElectionTick: defaultElectionTick, HeartbeatTick: defaultHeartbeatTick,
+		MaxInflightMsgs: defaultMaxInflightMsg, MaxSizePerMsg: defaultMaxSizePerMsg})
+	require.NoError(t, err)
+	e := &Engine{storage: storage, fsm: &recordingAppliedIndexFSM{failNext: true, failErr: io.ErrShortBuffer},
+		nodeID: 1, applied: 7,
+		recoveredAdmission: func(RecoveredState) error { return nil }}
+	e.snapshotRestoring.Store(true)
+	err = e.publishReceivedMVCCNode(raw)
+	require.ErrorIs(t, err, io.ErrShortBuffer)
+	require.Zero(t, e.AppliedIndex(), "admission failure must keep the received snapshot position private")
+	require.True(t, e.ReadinessState().Restoring)
 }

@@ -1182,6 +1182,11 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 		// Misconfigured tick settings: lease is disabled.
 		return c.LinearizableRead(ctx)
 	}
+	if leaseReadBlocked(c.engine) {
+		c.lease.invalidate()
+		c.observeLeaseRead(false)
+		return c.LinearizableRead(ctx)
+	}
 	// Single monoclock.Now() sample so the primary, secondary, and
 	// extension steps all reason about the same monotonic-raw instant.
 	// Using CLOCK_MONOTONIC_RAW (via internal/monoclock) keeps the

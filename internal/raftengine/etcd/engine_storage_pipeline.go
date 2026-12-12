@@ -1245,6 +1245,9 @@ func (e *Engine) consumePipelineIngress(input pipelineIngress) error {
 		if p.diskOutstanding != 0 || p.applyOutstanding != 0 {
 			p.deferredSnapshots = append(p.deferredSnapshots, input)
 			e.snapshotTransition.Store(true)
+			e.ackTracker.reset()
+			e.singleNodeLeaderAckMonoNs.Store(0)
+			e.fireLeaderLossCallbacks()
 			return nil
 		}
 		defer p.finishPipelineIngress(&input)

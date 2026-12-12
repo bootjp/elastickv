@@ -49,9 +49,11 @@ func (r *applyIndexOrderRecorder) snapshot() []orderEvent {
 // raftengine.AppliedIndexWriter. It records every
 // SetDurableAppliedIndex call into the shared recorder.
 type recordingAppliedIndexFSM struct {
-	rec      *applyIndexOrderRecorder
-	failNext bool
-	failErr  error
+	rec         *applyIndexOrderRecorder
+	failNext    bool
+	failErr     error
+	bumpStarted chan struct{}
+	bumpRelease <-chan struct{}
 }
 
 var _ raftengine.AppliedIndexWriter = (*recordingAppliedIndexFSM)(nil)
@@ -61,6 +63,10 @@ func (f *recordingAppliedIndexFSM) Snapshot() (Snapshot, error) { return nil, io
 func (f *recordingAppliedIndexFSM) Restore(_ io.Reader) error   { return nil }
 
 func (f *recordingAppliedIndexFSM) SetDurableAppliedIndex(idx uint64) error {
+	if f.bumpStarted != nil {
+		close(f.bumpStarted)
+		<-f.bumpRelease
+	}
 	if f.failNext {
 		f.failNext = false
 		return f.failErr
@@ -449,10 +455,33 @@ func TestPersistReadyWithSnapshot_BumpErrorAfterWALSnapshotSurfaces(t *testing.T
 
 	snap := appliedIndexTestSnapshot(index, encodeSnapshotToken(index, crc))
 	err := e.persistReadyWithSnapshotLocked(etcdraft.Ready{Snapshot: &snap})
-	require.Error(t, err, "received snapshot bump failure MUST be surfaced")
+	require.ErrorIs(t, err, io.ErrShortBuffer, "received snapshot bump failure MUST be surfaced")
 	require.Equal(t, []orderEvent{{kind: "save", index: index}}, rec.snapshot(),
 		"received snapshot path must not bump before the WAL snapshot is durable")
 	require.Zero(t, e.AppliedIndex(), "a failed durable FSM index update cannot publish the snapshot")
+}
+
+func TestPersistReadyWithSnapshot_KeepsReadGateUntilDurableIndex(t *testing.T) {
+	t.Parallel()
+	bumpStarted := make(chan struct{})
+	bumpRelease := make(chan struct{})
+	fsm := &recordingAppliedIndexFSM{bumpStarted: bumpStarted, bumpRelease: bumpRelease}
+	fsmSnapDir := t.TempDir()
+	const index uint64 = 79
+	crc, _ := writeFSMFileForTest(t, fsmSnapDir, index, []byte("snapshot-payload"))
+	e := &Engine{storage: etcdraft.NewMemoryStorage(), fsm: fsm, persist: &recordingPersistStorage{},
+		dataDir: t.TempDir(), fsmSnapDir: fsmSnapDir,
+		peers: map[uint64]Peer{1: {NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}}}
+	snap := appliedIndexTestSnapshot(index, encodeSnapshotToken(index, crc))
+	done := make(chan error, 1)
+	go func() { done <- e.persistReadyWithSnapshotLocked(etcdraft.Ready{Snapshot: &snap}) }()
+	testutil.Closed(t, bumpStarted, time.Second, "durable index writer was not reached")
+	require.Zero(t, e.AppliedIndex())
+	require.True(t, e.ReadinessState().Restoring)
+	close(bumpRelease)
+	require.NoError(t, <-done)
+	require.Equal(t, index, e.AppliedIndex())
+	require.False(t, e.ReadinessState().Restoring)
 }
 
 // These tests exercise the engine's

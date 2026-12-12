@@ -117,8 +117,7 @@ func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *recei
 	if err := syncStartupRecovery(e.persist, e.fsm, e.dataDir); err != nil {
 		return err
 	}
-	e.appliedIndex.Store(e.applied)
-	if err := e.reconcilePendingConfChangeFence(); err != nil {
+	if err := e.reconcilePendingConfChangeFenceAt(e.applied); err != nil {
 		return err
 	}
 	return e.publishReceivedMVCCNode(raw)
@@ -139,6 +138,7 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 			return err
 		}
 	}
+	e.appliedIndex.Store(e.applied)
 	e.awaitingMVCCLearner.Store(nil)
 	e.snapshotRestoring.Store(false)
 	return nil

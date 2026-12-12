@@ -3054,15 +3054,11 @@ func groupLeaseReadResult(ctx context.Context, g *ShardGroup, observer LeaseRead
 	// delegated to engineLeaseAckValid (see Coordinate.LeaseRead).
 	now := monoclock.Now()
 	state := engine.State()
-	if engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) {
+	if index, ok := groupLeaseFastIndex(g, engine, lp, state, now, leaseDur); ok {
 		observeLeaseRead(observer, true)
-		return localLeaseReadResult(g, lp.AppliedIndex()), nil
+		return localLeaseReadResult(g, index), nil
 	}
 	expectedGen := g.lease.generation()
-	if g.lease.valid(now) && state == raftengine.StateLeader {
-		observeLeaseRead(observer, true)
-		return localLeaseReadResult(g, lp.AppliedIndex()), nil
-	}
 	observeLeaseRead(observer, false)
 	idx, err := linearizableReadEngineCtx(ctx, engine)
 	if err != nil {
@@ -3070,6 +3066,20 @@ func groupLeaseReadResult(ctx context.Context, g *ShardGroup, observer LeaseRead
 	}
 	g.lease.extend(now.Add(leaseDur), expectedGen)
 	return localLeaseReadResult(g, idx), nil
+}
+
+func groupLeaseFastIndex(g *ShardGroup, engine raftengine.LeaderView, lp raftengine.LeaseProvider,
+	state raftengine.State, now monoclock.Instant, leaseDur time.Duration,
+) (uint64, bool) {
+	if leaseReadBlocked(engine) {
+		g.lease.invalidate()
+		return 0, false
+	}
+	if engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) ||
+		(g.lease.valid(now) && state == raftengine.StateLeader) {
+		return lp.AppliedIndex(), true
+	}
+	return 0, false
 }
 
 func (c *ShardedCoordinator) Clock() *HLC {

@@ -30,6 +30,7 @@ type fakeLeaseEngine struct {
 	proposeApply             func([]byte) // invoked after a successful propose (FSM apply simulation)
 	state                    atomic.Value // stores raftengine.State; default Leader
 	lastQuorumAckMonoNs      atomic.Int64 // 0 = no ack yet. Updated by setQuorumAck().
+	restoring                atomic.Bool
 	leaderLossCallbacksMu    sync.Mutex
 	leaderLossCallbacks      []fakeLeaseEngineCb
 	registerLeaderLossCalled atomic.Int32
@@ -48,6 +49,9 @@ func (e *fakeLeaseEngine) State() raftengine.State {
 		return v.(raftengine.State) //nolint:forcetypeassert
 	}
 	return raftengine.StateLeader
+}
+func (e *fakeLeaseEngine) ReadinessState() raftengine.ReadinessState {
+	return raftengine.ReadinessState{Restoring: e.restoring.Load()}
 }
 func (e *fakeLeaseEngine) Leader() raftengine.LeaderInfo {
 	return raftengine.LeaderInfo{ID: "n1", Address: "127.0.0.1:0"}
@@ -281,6 +285,30 @@ func TestCoordinate_LeaseRead_FastPathSkipsEngine(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), idx)
 	require.Equal(t, int32(0), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_RestoreBypassesBothLeases(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.restoring.Store(true)
+	c := NewCoordinatorWithEngine(nil, eng)
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestLeaseReadEngineCtx_RestoreBypassesLease(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.restoring.Store(true)
+	_, err := leaseReadEngineCtx(context.Background(), eng)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
 }
 
 func TestCoordinate_LeaseRead_SlowPathRefreshesLease(t *testing.T) {

@@ -78,6 +78,22 @@ func TestShardedCoordinator_LeaseReadForKey_PerShardIsolation(t *testing.T) {
 	require.Equal(t, int32(0), eng1.linearizableCalls.Load())
 }
 
+func TestShardedCoordinator_LeaseReadForKey_RestoreBypassesBothLeases(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng1 := newShardedLeaseEngine(100)
+	eng2 := newShardedLeaseEngine(200)
+	eng1.linearizableErr = sentinel
+	eng1.setQuorumAck(monoclock.Now())
+	eng1.restoring.Store(true)
+	coord := mustShardedLeaseCoord(t, eng1, eng2)
+	g1 := coord.groups[1]
+	g1.lease.extend(monoclock.Now().Add(time.Hour), g1.lease.generation())
+	_, err := coord.LeaseReadForKey(context.Background(), []byte("apple"))
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng1.linearizableCalls.Load())
+}
+
 func TestShardedCoordinator_LeaseReadForKey_ErrorOnlyInvalidatesShard(t *testing.T) {
 	t.Parallel()
 

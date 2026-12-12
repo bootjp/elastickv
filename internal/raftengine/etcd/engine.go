@@ -3000,8 +3000,11 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 		return err
 	}
 	*msg = verified
-	if msg.GetType() == raftpb.MsgSnap && hasMVCCWALJournal(e.persist) {
+	if msg.GetType() == raftpb.MsgSnap && (e.storagePipeline == nil || hasMVCCWALJournal(e.persist)) {
 		e.snapshotTransition.Store(true)
+		e.ackTracker.reset()
+		e.singleNodeLeaderAckMonoNs.Store(0)
+		e.fireLeaderLossCallbacks()
 	}
 	e.recordLeaderContact(*msg)
 	e.recordQuorumAck(*msg)
@@ -5051,6 +5054,10 @@ func (e *Engine) hasPendingConfChange() bool {
 // loss. A missing index is not enough: the proposal may still live only in
 // raft's unstable log, so the fence remains until storage covers the index.
 func (e *Engine) reconcilePendingConfChangeFence() error {
+	return e.reconcilePendingConfChangeFenceAt(e.appliedIndex.Load())
+}
+
+func (e *Engine) reconcilePendingConfChangeFenceAt(applied uint64) error {
 	pending := e.pendingConfChangeIndex.Load()
 	if pending == 0 {
 		return nil
@@ -5058,7 +5065,7 @@ func (e *Engine) reconcilePendingConfChangeFence() error {
 	if e.storage == nil {
 		return nil
 	}
-	if e.appliedIndex.Load() >= pending {
+	if applied >= pending {
 		e.clearPendingConfChange(pending)
 		return nil
 	}

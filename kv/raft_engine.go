@@ -115,7 +115,7 @@ func leaseReadEngineCtx(ctx context.Context, engine raftengine.LeaderView) (uint
 	if engine == nil {
 		return 0, errors.WithStack(ErrLeaderNotFound)
 	}
-	if lp, ok := engine.(raftengine.LeaseProvider); ok {
+	if lp, ok := engine.(raftengine.LeaseProvider); ok && !leaseReadBlocked(engine) {
 		if leaseDur := lp.LeaseDuration(); leaseDur > 0 {
 			now := monoclock.Now()
 			if engineLeaseAckValid(engine.State(), lp.LastQuorumAck(), now, leaseDur) {
@@ -128,6 +128,17 @@ func leaseReadEngineCtx(ctx context.Context, engine raftengine.LeaderView) (uint
 		return 0, errors.WithStack(err)
 	}
 	return index, nil
+}
+
+func leaseReadBlocked(engine any) bool {
+	reader, ok := engine.(interface {
+		ReadinessState() raftengine.ReadinessState
+	})
+	if !ok {
+		return false
+	}
+	state := reader.ReadinessState()
+	return state.Restoring || state.Failed || state.Stopped
 }
 
 func leaderAddrFromEngine(engine raftengine.LeaderView) string {
