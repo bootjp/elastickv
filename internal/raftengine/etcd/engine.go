@@ -6281,7 +6281,11 @@ func (e *Engine) dispatchTransport(ctx context.Context, req dispatchRequest) err
 		if err != nil {
 			return err
 		}
-		req.msg, err = a.signFrame(req.msg, mvccPeerWireContext{Participation: req.participation, AppliedIndex: e.appliedIndex.Load(), Payload: digest,
+		var appliedIndex uint64
+		if !e.UsesProtectedMembership() {
+			appliedIndex = e.appliedIndex.Load()
+		}
+		req.msg, err = a.signFrame(req.msg, mvccPeerWireContext{Participation: req.participation, AppliedIndex: appliedIndex, Payload: digest,
 			Promotion: req.promotionProof, Grants: req.promotionGrants})
 		if err != nil {
 			return err

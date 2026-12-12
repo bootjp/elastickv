@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -41,6 +42,18 @@ func TestMVCCProtectedLearnerSenderAuthority(t *testing.T) {
 	e.status.State = raftengine.StateLeader
 	e.status.Term = term
 	e.mu.Unlock()
+	e.appliedIndex.Store(1)
+	e.dispatchFn = func(_ context.Context, req dispatchRequest) error {
+		encoded, err := proto.Marshal(&req.msg)
+		require.NoError(t, err)
+		_, err = peerDecodeRaft(encoded)
+		require.NoError(t, err, "protected Raft traffic must pass peer-session decoding")
+		return nil
+	}
+	require.NoError(t, e.dispatchTransport(t.Context(), dispatchRequest{msg: raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(term),
+	}}))
+	e.dispatchFn = nil
 	for _, kind := range []raftpb.MessageType{raftpb.MsgHeartbeat, raftpb.MsgPreVote, raftpb.MsgVoteResp, raftpb.MsgTimeoutNow} {
 		t.Run(kind.String(), func(t *testing.T) {
 			wire := signedMVCCLearnerMessage(t, learner, request, 1, term, kind)
