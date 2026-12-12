@@ -33,8 +33,8 @@ overlay("internal/server/background.go", [
 ])
 overlay("kv/redis_fence_gc_worker.go", [
     ("var physicalCursor []byte", "var physicalCursor []byte\n\tvar activationObserved bool"),
-    ("err := runRedisFenceGCStep(stepCtx, group, &physicalCursor, catalogGroupID)",
-     """err := runRedisFenceGCStep(store.JepsenRedisFenceGCContext(stepCtx, groupID), group, &physicalCursor, catalogGroupID)
+    ("err := runRedisFenceGCStep(ctx, group, &physicalCursor, catalogGroupID)",
+     """err := runRedisFenceGCStep(store.JepsenRedisFenceGCContext(ctx, groupID), group, &physicalCursor, catalogGroupID)
         if !activationObserved {
             if reader, ok := group.Store.(store.RedisFenceGCStateReader); ok {
                 if progress, err := reader.RedisFenceGCProgress(ctx); err == nil && progress.Sequence > 0 {
