@@ -72,6 +72,19 @@ type IndexedSnapshotCommitRestorer interface {
 	RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commit func() error) error
 }
 
+// NamespaceCheckedSnapshotCommitRestorer validates the candidate's durable
+// namespace against the incoming ConfState before the Raft WAL is selected.
+type NamespaceCheckedSnapshotCommitRestorer interface {
+	RestoreWithRaftSnapshotCommitAtAndNamespace(r io.Reader, index uint64, members []uint64, commit func() error) error
+}
+
+// NamespaceFloorCheckedSnapshotCommitRestorer also binds a protected
+// receiver's current configuration index to the isolated candidate.
+type NamespaceFloorCheckedSnapshotCommitRestorer interface {
+	RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, index uint64, members []uint64,
+		minimum uint64, commit func() error) error
+}
+
 // SnapshotGenerationRestorer durably installs the authenticated generation
 // stamp and indexed snapshot in one directory exchange. It holds the FSM
 // reader fence through completion of the selected WAL.
@@ -120,6 +133,16 @@ type AppliedEntryIdentity struct {
 	Term   uint64
 	Type   int32
 	Digest [sha256.Size]byte
+}
+
+// MVCCActivationIdentity is the durable FSM projection compared with the
+// Raft owner's independently authenticated activation receipt.
+type MVCCActivationIdentity struct {
+	Group   uint64
+	Lineage [16]byte
+	Index   uint64
+	Term    uint64
+	Digest  [sha256.Size]byte
 }
 
 // NewAppliedEntryIdentity constructs the canonical identity used by protected

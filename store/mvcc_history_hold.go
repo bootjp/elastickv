@@ -216,7 +216,7 @@ func (h MVCCHistoryHold) SameHistoryJob(other MVCCHistoryHold) bool {
 func (s *pebbleStore) stageMVCCHistoryHold(batch *pebble.Batch, index uint64, hold MVCCHistoryHold,
 	phase MVCCHistoryHoldPhase, state mvccHistoryState,
 ) error {
-	if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), index); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, index); err != nil {
 		return err
 	}
 	if phase == MVCCHistoryRelease {

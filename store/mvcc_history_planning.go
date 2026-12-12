@@ -84,23 +84,36 @@ func (s *pebbleStore) walkHistoryVersions(ctx context.Context, start, end, curso
 	}
 	defer lookup.Close()
 
-	key, ceiling := s.firstHistoryKey(ctx, scan, lookup, start, pos)
+	key, ceiling, err := s.firstHistoryKey(ctx, scan, lookup, start, pos)
+	if err != nil {
+		return false, err
+	}
+	return s.walkHistoryKeys(ctx, scan, lookup, key, ceiling, end, bounds, visit)
+}
+
+func (s *pebbleStore) walkHistoryKeys(ctx context.Context, scan, lookup *pebble.Iterator, key []byte, ceiling uint64,
+	end []byte, bounds *historyPlanBounds, visit func(MVCCVersion) (nextKey, stop bool, err error),
+) (bool, error) {
 	for key != nil && !pastScanEnd(key, end) {
 		stop, err := s.walkHistoryKey(ctx, lookup, key, ceiling, bounds, visit)
 		if stop || err != nil {
 			return false, err
 		}
-		key = s.nextHistoryKey(ctx, scan, lookup, append(key, 0))
+		key, err = s.nextHistoryKey(ctx, scan, lookup, append(key, 0))
+		if err != nil {
+			return false, err
+		}
 		ceiling = math.MaxUint64
 	}
 	return true, errors.Join(scan.Error(), lookup.Error(), ctx.Err())
 }
 
-func (s *pebbleStore) firstHistoryKey(ctx context.Context, scan, lookup *pebble.Iterator, start []byte, pos exportCursorPosition) ([]byte, uint64) {
+func (s *pebbleStore) firstHistoryKey(ctx context.Context, scan, lookup *pebble.Iterator, start []byte, pos exportCursorPosition) ([]byte, uint64, error) {
 	if pos.hasKey {
-		return bytes.Clone(pos.key), pos.commitTS - 1
+		return bytes.Clone(pos.key), pos.commitTS - 1, nil
 	}
-	return s.nextHistoryKey(ctx, scan, lookup, start), math.MaxUint64
+	key, err := s.nextHistoryKey(ctx, scan, lookup, start)
+	return key, math.MaxUint64, err
 }
 
 func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, key []byte, ceiling uint64,
@@ -129,20 +142,20 @@ func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, k
 	return false, errors.WithStack(it.Error())
 }
 
-func (s *pebbleStore) nextHistoryKey(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte) []byte {
+func (s *pebbleStore) nextHistoryKey(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte) ([]byte, error) {
 	return s.nextHistoryKeyWithPrefixLimit(ctx, scan, lookup, lower, math.MaxInt)
 }
 
 // prefixLimit bounds the v1 proper-prefix lookups for callers that skip
 // longer logical keys. The physical scan candidate may still be longer.
-func (s *pebbleStore) nextHistoryKeyWithPrefixLimit(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte, prefixLimit int) []byte {
+func (s *pebbleStore) nextHistoryKeyWithPrefixLimit(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte, prefixLimit int) ([]byte, error) {
 	seek := s.keys.prefixStart(lower)
 	if s.keys == pebbleMemComparableKeys {
 		seek = s.keys.versionStart(lower)
 	}
 	for ok := scan.SeekGE(seek); ok; ok = scan.Next() {
 		if ctx.Err() != nil {
-			return nil
+			return nil, errors.WithStack(ctx.Err())
 		}
 		if s.keys.isMeta(scan.Key()) {
 			continue
@@ -154,22 +167,29 @@ func (s *pebbleStore) nextHistoryKeyWithPrefixLimit(ctx context.Context, scan, l
 		if s.keys == pebbleLegacyKeys {
 			return s.firstLegacyHistoryPrefix(ctx, lookup, key, lower, prefixLimit)
 		}
-		return bytes.Clone(key)
+		return bytes.Clone(key), nil
 	}
-	return nil
+	return nil, errors.WithStack(scan.Error())
 }
 
 // Any earlier in-range logical key must be a proper prefix of the candidate.
 // Otherwise all its physical versions would sort before the candidate row.
-func (s *pebbleStore) firstLegacyHistoryPrefix(ctx context.Context, lookup *pebble.Iterator, key, lower []byte, prefixLimit int) []byte {
+func (s *pebbleStore) firstLegacyHistoryPrefix(ctx context.Context, lookup *pebble.Iterator, key, lower []byte, prefixLimit int) ([]byte, error) {
 	for n := range min(len(key), prefixLimit) {
 		if ctx.Err() != nil {
-			return nil
+			return nil, errors.WithStack(ctx.Err())
 		}
 		prefix := key[:n]
-		if bytes.Compare(prefix, lower) >= 0 && s.seekLogicalVersion(lookup, prefix, math.MaxUint64) {
-			return bytes.Clone(prefix)
+		if bytes.Compare(prefix, lower) < 0 {
+			continue
+		}
+		found := s.seekLogicalVersion(lookup, prefix, math.MaxUint64)
+		if err := lookup.Error(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if found {
+			return bytes.Clone(prefix), nil
 		}
 	}
-	return bytes.Clone(key)
+	return bytes.Clone(key), nil
 }

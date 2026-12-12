@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"reflect"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -23,6 +24,18 @@ func (e *Engine) recoverProtectedConfigurationIndex(prepared preparedOpenState) 
 		e.configIndex.Store(0) // Committed bootstrap ConfChanges will replay.
 		return nil
 	}
+	// The authenticated received-generation receipt can bind a committed
+	// configuration in the suffix after the snapshot base. The FSM was already
+	// reconciled with that final ConfState above; do not compare its final
+	// configuration index against the earlier snapshot base.
+	if final := prepared.cfg.receivedConfiguration; final != nil && final.Index > snapshotIndex {
+		index, err := e.recoverReceivedProtectedConfigurationIndex(prepared, final)
+		if err != nil {
+			return err
+		}
+		e.configIndex.Store(index)
+		return nil
+	}
 	index, err := e.provenSnapshotConfigurationIndex(snapshotIndex)
 	if err != nil {
 		index, err = e.recoverProtectedLearnerSnapshotIndex(&prepared.disk.LocalSnap, err)
@@ -32,6 +45,208 @@ func (e *Engine) recoverProtectedConfigurationIndex(prepared preparedOpenState) 
 	}
 	e.configIndex.Store(index)
 	return nil
+}
+
+func (e *Engine) recoverReceivedProtectedConfigurationIndex(prepared preparedOpenState,
+	final *receivedSnapshotConfiguration,
+) (uint64, error) {
+	denied := errors.New("protected received configuration differs from authenticated suffix")
+	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	if !ok || final.Index > prepared.cfg.receivedCommit {
+		return 0, denied
+	}
+	index := aware.AppliedConfigurationIndex()
+	if index < final.Index {
+		return 0, denied
+	}
+	if index > final.Index {
+		if err := verifyPostReceiveProtectedLearnerChain(e.fsm, prepared, final, index); err != nil {
+			return 0, errors.Wrap(err, denied.Error())
+		}
+	}
+	return index, nil
+}
+
+// A later committed learner add may advance the FSM beyond the received
+// generation's authenticated configuration. Follow its durable receipts back
+// to that configuration; each link must be an applied, committed WAL entry.
+func verifyPostReceiveProtectedLearnerChain(fsm StateMachine, prepared preparedOpenState,
+	base *receivedSnapshotConfiguration, finalIndex uint64,
+) error {
+	if prepared.peersIndex != finalIndex {
+		return raftbootstrap.ErrInconsistent
+	}
+	receipts, err := postReceiveProtectedLearnerReceipts(fsm, prepared.disk, base, finalIndex, prepared.cfg)
+	if err != nil {
+		return err
+	}
+	if !matchesProtectedLearnerInventory(receipts[0], prepared.peers) {
+		return raftbootstrap.ErrInconsistent
+	}
+	return nil
+}
+
+// Receipts are returned newest first. A reservation may change the policy
+// digest between consecutive additions without changing the configuration.
+func postReceiveProtectedLearnerReceipts(fsm StateMachine, disk *diskState,
+	base *receivedSnapshotConfiguration, finalIndex uint64, cfg OpenConfig,
+) ([]raftengine.ProtectedLearnerAdd, error) {
+	reader, ok := fsm.(raftengine.ProtectedLearnerMembershipFSM)
+	if !ok || finalIndex <= base.Index {
+		return nil, raftbootstrap.ErrInconsistent
+	}
+	receipts := make([]raftengine.ProtectedLearnerAdd, 0)
+	var next *raftengine.ProtectedLearnerAdd
+	for index := finalIndex; index > base.Index; {
+		r, err := readPostReceiveProtectedLearnerReceipt(reader, disk, index, base.Index)
+		if err != nil {
+			return nil, err
+		}
+		if next != nil && !reflect.DeepEqual(r.After, next.Before) {
+			return nil, raftbootstrap.ErrInconsistent
+		}
+		if err := verifyPostReceiveProtectedLearnerReserve(fsm, disk, r, cfg); err != nil {
+			return nil, err
+		}
+		receipts = append(receipts, r)
+		next = &r
+		index = r.Before.Index
+	}
+	if next == nil || !matchesReceivedProtectedConfiguration(next.Before, base) {
+		return nil, raftbootstrap.ErrInconsistent
+	}
+	return receipts, nil
+}
+
+func verifyPostReceiveProtectedLearnerReserve(fsm StateMachine, disk *diskState,
+	r raftengine.ProtectedLearnerAdd, cfg OpenConfig,
+) error {
+	index := r.Change.ID.ReserveIndex
+	if index <= r.Before.Index || index >= r.Entry.Index {
+		return raftbootstrap.ErrInconsistent
+	}
+	entry, err := protectedLearnerInventoryEntry(disk, index)
+	if err != nil {
+		return err
+	}
+	if entry.GetType() != raftpb.EntryNormal {
+		return raftbootstrap.ErrInconsistent
+	}
+	payload, ok, err := coldStartNormalPayload(entry, cfg)
+	if err != nil || !ok || !matchesProtectedLearnerReservePayload(payload, r.Change) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	verifier, ok := fsm.(raftengine.ProtectedLearnerReservationVerifier)
+	if !ok {
+		return raftbootstrap.ErrInconsistent
+	}
+	identity := raftengine.NewAppliedEntryIdentity(entry.GetIndex(), entry.GetTerm(), int32(entry.GetType()), payload)
+	return errors.WithStack(verifier.VerifyProtectedLearnerReservation(context.Background(), identity, r.Change))
+}
+
+func matchesProtectedLearnerReservePayload(payload []byte, change raftbootstrap.MembershipChangeContext) bool {
+	var intent raftbootstrap.ProtectedLearnerIntent
+	command, matched, err := raftbootstrap.ParseGuardedCommand(payload, func(kind raftbootstrap.ControlKind, inner []byte) error {
+		if kind != raftbootstrap.ControlReserve {
+			return raftbootstrap.ErrInconsistent
+		}
+		parsed, found, parseErr := raftbootstrap.ParseProtectedLearnerIntent(inner)
+		if !found {
+			return raftbootstrap.ErrInconsistent
+		}
+		intent = parsed
+		return errors.WithStack(parseErr)
+	})
+	return matched && err == nil && command.Kind == raftbootstrap.ControlReserve &&
+		command.OperationID == change.ID.OperationID && command.Witness == change.Expected &&
+		intent.PeerID == change.PeerID && intent.Candidate == change.Candidate
+}
+
+func recoverPostReceiveProtectedLearnerPeers(fsm StateMachine, disk *diskState,
+	base *receivedSnapshotConfiguration, finalIndex uint64, cfg OpenConfig,
+) ([]Peer, error) {
+	receipts, err := postReceiveProtectedLearnerReceipts(fsm, disk, base, finalIndex, cfg)
+	if err != nil {
+		return nil, err
+	}
+	peers := slices.Clone(base.Peers)
+	for i := len(receipts) - 1; i >= 0; i-- {
+		r := receipts[i]
+		member := r.Change.Candidate
+		if _, exists := makeSnapshotPeerMap(peers)[member.ID]; exists {
+			return nil, raftbootstrap.ErrInconsistent
+		}
+		peers = append(peers, Peer{ID: r.Change.PeerID, NodeID: member.ID, Address: member.Address, Suffrage: SuffrageLearner})
+		state := r.After.State
+		peers, err = snapshotPeerInventory(makeSnapshotPeerMap(peers), &raftpb.ConfState{
+			Voters: state.Voters, VotersOutgoing: state.VotersOutgoing, Learners: state.Learners,
+			LearnersNext: state.LearnersNext, AutoLeave: &state.AutoLeave,
+		})
+		if err != nil || !matchesProtectedLearnerInventory(r, peers) {
+			return nil, errors.Join(raftbootstrap.ErrInconsistent, err)
+		}
+	}
+	return peers, nil
+}
+
+func sameProtectedPeerInventory(a, b []Peer) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byNode := makeSnapshotPeerMap(b)
+	for _, peer := range a {
+		want, found := byNode[peer.NodeID]
+		if !found || peer != want {
+			return false
+		}
+	}
+	return true
+}
+
+func readPostReceiveProtectedLearnerReceipt(reader raftengine.ProtectedLearnerMembershipFSM,
+	disk *diskState, index, base uint64,
+) (raftengine.ProtectedLearnerAdd, error) {
+	entry, err := protectedLearnerInventoryEntry(disk, index)
+	if err != nil {
+		return raftengine.ProtectedLearnerAdd{}, err
+	}
+	r, found, err := reader.ReadProtectedLearnerAdd(context.Background(), index)
+	if err != nil || !found {
+		return raftengine.ProtectedLearnerAdd{}, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	if !validPostReceiveLearnerReceipt(r, entry, index, base) {
+		return raftengine.ProtectedLearnerAdd{}, raftbootstrap.ErrInconsistent
+	}
+	digest, err := raftbootstrap.ConfigurationDigest(r.After)
+	if err != nil || digest != r.Change.TargetDigest {
+		return raftengine.ProtectedLearnerAdd{}, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return r, nil
+}
+
+func validPostReceiveLearnerReceipt(r raftengine.ProtectedLearnerAdd, entry *raftpb.Entry, index, base uint64) bool {
+	if !protectedLearnerReceiptMatchesEntry(r, entry) || r.After.Index != index || r.Before.Index < base || r.Before.Index >= index {
+		return false
+	}
+	return validProtectedLearnerChange(r.Change, r.Change.Candidate.ID) && protectedLearnerEntryMatchesChange(entry, r.Change)
+}
+
+func matchesReceivedProtectedConfiguration(config raftbootstrap.Configuration, base *receivedSnapshotConfiguration) bool {
+	if config.Index != base.Index || base.State == nil || !baselineSameConfState(base.State, &raftpb.ConfState{
+		Voters: config.State.Voters, VotersOutgoing: config.State.VotersOutgoing,
+		Learners: config.State.Learners, LearnersNext: config.State.LearnersNext,
+		AutoLeave: &config.State.AutoLeave,
+	}) || len(config.Members) != len(base.Peers) {
+		return false
+	}
+	peers := makeSnapshotPeerMap(base.Peers)
+	for _, member := range config.Members {
+		peer, ok := peers[member.ID]
+		if !ok || peer.Address != member.Address {
+			return false
+		}
+	}
+	return true
 }
 
 // The caller must first restore the FSM and reconcile its namespace membership
@@ -59,10 +274,24 @@ func (e *Engine) receivedSnapshotConfigurationIndex(snapshotIndex uint64) (uint6
 	if err != nil {
 		return 0, err
 	}
+	return e.receivedSnapshotConfigurationIndexFromProof(snapshotIndex, index)
+}
+
+func (e *Engine) receivedSnapshotConfigurationIndexFromProof(snapshotIndex, index uint64) (uint64, error) {
+	if index == 0 || index > snapshotIndex {
+		return 0, errors.New("protected snapshot configuration index is inconsistent")
+	}
 	if index < e.currentConfigIndex() {
 		return 0, errors.New("protected snapshot configuration index regressed")
 	}
 	return index, nil
+}
+
+func (e *Engine) resolveReceivedSnapshotConfigurationIndex(snapshotIndex uint64, baseConfigurationIndex *uint64) (uint64, error) {
+	if baseConfigurationIndex != nil && *baseConfigurationIndex != 0 {
+		return e.receivedSnapshotConfigurationIndexFromProof(snapshotIndex, *baseConfigurationIndex)
+	}
+	return e.receivedSnapshotConfigurationIndex(snapshotIndex)
 }
 
 // RecoveredState is minted at a native post-persist/post-apply boundary.
@@ -129,6 +358,9 @@ func (s RecoveredState) MVCCLearnerEnrollment() raftengine.LearnerSnapshotReques
 }
 
 func (e *Engine) publishRecoveredAdmission() error {
+	if e.startupAdmissionReplay {
+		return errors.New("protected startup replay has not reached the committed configuration")
+	}
 	if e.recoveredAdmission == nil {
 		return nil
 	}
@@ -275,6 +507,12 @@ func (e *Engine) applyAndDispatchReady(rd etcdraft.Ready) error {
 	}
 	if err := e.applyCommitted(entryValues(rd.CommittedEntries)); err != nil {
 		return err
+	}
+	// A recovered FSM may already be at D2 while RawNode replays D1 and D2
+	// in separate Ready batches. Keep both admission and dispatch closed until
+	// the native configuration catches up at the end of startup.
+	if e.startupAdmissionReplay {
+		return nil
 	}
 	// Protected dispatch waits for durable native state and fresh policy
 	// reconciliation. The callback may reopen Identity only, not Control/Data.

@@ -116,6 +116,11 @@ func validateTSOLegacyStore(ctx context.Context, r io.Reader, st store.MVCCStore
 	if !ok {
 		return errors.WithStack(ErrTSOExternalLegacySnapshotUnsupported)
 	}
+	if metadata, ok := st.(interface {
+		ValidateExternalSnapshotMetadata(context.Context, io.Reader) error
+	}); ok {
+		return errors.WithStack(metadata.ValidateExternalSnapshotMetadata(ctx, r))
+	}
 	return errors.WithStack(gate.RestoreExternal(ctx, r))
 }
 

@@ -146,7 +146,10 @@ func (c mvccResealConfig) grantFor(ctx context.Context, activation store.MVCCAct
 	if err := ctx.Err(); err != nil {
 		return mvccResealGrant{}, errors.WithStack(err)
 	}
-	if activation.Group != target.Group {
+	// An external snapshot may come from another Raft group. A grant
+	// explicitly binds the destination group and the source lineage, so
+	// the source group is not used as the authorization target.
+	if activation.Group != target.Group && target.Purpose != encryption.MVCCResealExternalRestore {
 		return mvccResealGrant{}, errors.New("MVCC reseal activation identifies a different Raft group")
 	}
 	match := slices.IndexFunc(c.Grants, func(g mvccResealGrant) bool {

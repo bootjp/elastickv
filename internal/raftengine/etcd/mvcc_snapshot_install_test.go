@@ -22,6 +22,29 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type activationReceiptCandidate struct {
+	StateMachine
+	activation raftengine.MVCCActivationIdentity
+}
+
+func (c activationReceiptCandidate) MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, bool, error) {
+	return c.activation, true, nil
+}
+
+func TestReceivedSnapshotChecksActivationEntryDigestBeforeExchange(t *testing.T) {
+	dir := t.TempDir()
+	activation, receipt := seedMVCCStartupReceipt(t, dir)
+	identity := raftengine.MVCCActivationIdentity{Group: activation.Group, Lineage: activation.Lineage,
+		Index: activation.Index, Term: activation.Term, Digest: activation.EntryDigest}
+	e := &Engine{persist: &nativeRaftStorage{mvccJournal: mvccSnapshotCrashJournal(dir, receipt)}}
+	require.True(t, e.hasAuthenticatedMVCCActivation())
+	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: identity}))
+	other := identity
+	other.Digest[0] ^= 1
+	require.ErrorContains(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: other}),
+		"differs from authenticated Raft receipt")
+}
+
 func TestMVCCReceivedSnapshotAppliesOnlyCommittedCandidateTail(t *testing.T) {
 	for _, withConfiguration := range []bool{false, true} {
 		name := "data"
@@ -293,9 +316,16 @@ func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 func (s mvccSnapshotCrashRestorer) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(StateMachine) error, complete func() error,
 ) error {
+	if s.phase == "before-fsm-exchange" {
+		stopSnapshotCrashProcess()
+	}
 	restorer, ok := s.StateMachine.(raftengine.SnapshotGenerationTailRestorer)
 	require.True(s.t, ok)
 	return restorer.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
+		if s.phase == "after-wal-exchange" {
+			require.NoError(s.t, atomicdir.Exchange(filepath.Join(s.dir, walDirName), filepath.Join(s.dir, mvccReceivedWALDir)))
+			require.NoError(s.t, syncDir(s.dir))
+		}
 		stopSnapshotCrashProcess()
 		return complete()
 	})

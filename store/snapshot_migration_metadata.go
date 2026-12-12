@@ -34,24 +34,23 @@ func readSnapshotPartitions(r io.Reader, version uint32) (MigrationOwnershipPart
 	return decodeMigrationOwnershipPartitions(data)
 }
 
-func (s *pebbleStore) loadMigrationServingMetadata() ([]TargetStagedReadinessState, error) {
+func (s *pebbleStore) readMigrationServingMetadata() ([]TargetStagedReadinessState, migrationServingAdmissionIndex, error) {
 	readiness, err := s.loadPebbleTargetReadinessStatesFromDB()
 	if err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
 	if _, err := s.readMigrationRetiredJobs(); err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
 	ownership, err := s.readMigrationOwnership()
 	if err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
 	partitions, err := s.readMigrationOwnershipPartitions()
 	if err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
-	s.migrationAdmission = buildMigrationServingAdmission(ownership, partitions)
-	return readiness, nil
+	return readiness, buildMigrationServingAdmission(ownership, partitions), nil
 }
 
 func (f pebbleKeyFormat) stageSnapshotPartitions(batch *pebble.Batch, state MigrationOwnershipPartitionState) error {

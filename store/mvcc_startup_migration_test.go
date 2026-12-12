@@ -118,6 +118,61 @@ func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 	require.Equal(t, []byte("latest"), value)
 }
 
+func TestTTLDoesNotResurrectOlderVersionAcrossV2Migration(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	s, err := newPebbleStoreInFormat(dir, pebbleLegacyKeys)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	key := []byte("ttl/history")
+	require.NoError(t, s.PutAt(ctx, key, []byte("older-live"), 100, 0))
+	require.NoError(t, s.PutAt(ctx, key, []byte("newer-expiring"), 200, 250))
+	checkPhysicalVersions := func() {
+		t.Helper()
+		checkMigrationValue(t, s.db, s.keys.point(key, 100), encodeValue([]byte("older-live"), false, 0, encStateCleartext))
+		checkMigrationValue(t, s.db, s.keys.point(key, 200), encodeValue([]byte("newer-expiring"), false, 250, encStateCleartext))
+	}
+	checkPhysicalVersions()
+
+	check := func(stage string, beforeCleanup bool) {
+		t.Helper()
+		if beforeCleanup {
+			value, getErr := s.GetAt(ctx, key, 249)
+			require.NoError(t, getErr, stage)
+			require.Equal(t, []byte("newer-expiring"), value, stage)
+		}
+		for _, ts := range []uint64{250, 300} {
+			_, getErr := s.GetAt(ctx, key, ts)
+			require.ErrorIs(t, getErr, ErrKeyNotFound, stage)
+			rows, scanErr := s.ScanAt(ctx, []byte("ttl/"), []byte("ttl0"), 10, ts)
+			require.NoError(t, scanErr, stage)
+			require.Empty(t, rows, stage)
+		}
+	}
+	check("legacy before cleanup", true)
+	cut := startupMigrationCutFixture()
+	require.NoError(t, s.ApplyRaftEntry(ctx, cut.Activation.Index, func(ctx context.Context) error {
+		return s.StageMVCCActivation(ctx, cut.Activation)
+	}))
+	require.NoError(t, s.SetDurableAppliedIndex(cut.Commit))
+	require.NoError(t, s.CompleteMVCCStartupMigration(ctx, cut))
+	require.Equal(t, pebbleMemComparableKeys, s.keys)
+	checkPhysicalVersions()
+	check("activated v2 before cleanup", true)
+	require.NoError(t, s.Compact(ctx, 250))
+	_, closer, err := s.db.Get(s.keys.point(key, 100))
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+	if closer != nil {
+		require.NoError(t, closer.Close())
+	}
+	check("activated v2 after cleanup", false)
+	require.NoError(t, s.Close())
+	s, err = newPebbleStoreInFormat(dir, pebbleMemComparableKeys)
+	require.NoError(t, err)
+	require.NoError(t, s.CompleteMVCCStartupMigration(ctx, cut))
+	check("activated v2 after reopen", false)
+}
+
 func TestMVCCSnapshotCannotDropActivatedRules(t *testing.T) {
 	ctx := t.Context()
 	current := openTestMemComparableStore(t, pebbleLegacyKeys)

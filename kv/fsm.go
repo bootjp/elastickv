@@ -1796,7 +1796,14 @@ func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
 }
 
 func (f *kvFSM) Restore(r io.Reader) error {
-	return f.restoreSnapshot(r, f.store.Restore)
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		if checked, ok := f.store.(interface {
+			RestoreChecked(io.Reader, encryption.SnapshotCheckpoint) error
+		}); ok {
+			return checked.RestoreChecked(payload, checkpoint)
+		}
+		return f.store.Restore(payload)
+	})
 }
 
 func (f *kvFSM) RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error {
@@ -1808,13 +1815,47 @@ func (f *kvFSM) RestoreRaftSnapshotGeneration(r io.Reader, index uint64, stamp [
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return f.restoreSnapshot(r, func(payload io.Reader) error {
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		if checked, ok := f.store.(interface {
+			RestoreRaftSnapshotGenerationChecked(io.Reader, uint64, []byte, func() error, encryption.SnapshotCheckpoint) error
+		}); ok {
+			return checked.RestoreRaftSnapshotGenerationChecked(payload, index, stamp, complete, checkpoint)
+		}
 		return restorer.RestoreRaftSnapshotGeneration(payload, index, stamp, complete)
 	})
 }
 
 func (f *kvFSM) RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commit func() error) error {
-	return f.restoreSnapshot(r, func(payload io.Reader) error {
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, f.validateSnapshotCandidate)
+}
+
+func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespace(r io.Reader, index uint64, members []uint64, commit func() error) error {
+	validate := func(candidate store.MVCCStore) error {
+		if err := f.validateSnapshotCandidate(candidate); err != nil {
+			return err
+		}
+		probe := &kvFSM{store: candidate}
+		return probe.RecoverNamespaceConfiguration(index, members)
+	}
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+}
+
+func (f *kvFSM) restoreWithRaftSnapshotCommitAtValidated(r io.Reader, index uint64, commit func() error,
+	validate func(store.MVCCStore) error,
+) error {
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		if checked, ok := f.store.(interface {
+			RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
+				encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+		}); ok {
+			return checked.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(payload, index, commit, checkpoint,
+				validate)
+		}
+		if checked, ok := f.store.(interface {
+			RestoreWithRaftSnapshotCommitAtChecked(io.Reader, uint64, func() error, encryption.SnapshotCheckpoint) error
+		}); ok {
+			return checked.RestoreWithRaftSnapshotCommitAtChecked(payload, index, commit, checkpoint)
+		}
 		if restorer, ok := f.store.(raftengine.IndexedSnapshotCommitRestorer); ok {
 			return restorer.RestoreWithRaftSnapshotCommitAt(payload, index, commit)
 		}
@@ -1830,7 +1871,9 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commi
 	})
 }
 
-func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error) error {
+func (f *kvFSM) restoreSnapshot(r io.Reader,
+	restoreStore func(io.Reader, encryption.SnapshotCheckpoint) error,
+) error {
 	f.InvalidateTTLInlineRecoveryProof()
 	// Stage 8a §3.2: the bufio.Reader is owned by the caller (us) and
 	// MUST be passed unchanged to the inner-store path on every branch
@@ -1847,7 +1890,7 @@ func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if err := restoreStore(io.NopCloser(br)); err != nil {
+	if err := restoreStore(io.NopCloser(br), checkpoint); err != nil {
 		return errors.WithStack(err)
 	}
 	return f.restoreSnapshotRuntime(ceilingU, cutover, checkpoint)

@@ -26,8 +26,15 @@ type receivedEncryptionApplyObserver struct{ writes int }
 
 func (o *receivedEncryptionApplyObserver) OnApply(pb.Op, []byte) { o.writes++ }
 
+func TestNoJournalPipelineRejectsKVSnapshotBeforeWALAppend(t *testing.T) {
+	fsm := kv.NewKvFSMWithHLC(store.NewMVCCStore(), kv.NewHLC())
+	pipeline := &engineStoragePipeline{}
+	plan := &pipelineSnapshotPlan{env: pipelineConfigurationEnvironment{fsm: fsm}}
+	require.ErrorIs(t, pipeline.savePipelineReceivedSnapshot(plan), errMVCCSnapshotGenerationRequired)
+}
+
 func TestReceivedSnapshotCandidateEncryption(t *testing.T) {
-	for _, failure := range []string{"", "invalid-suffix", "missing-storage-nonce-grant", "wal-publication"} {
+	for _, failure := range []string{"", "invalid-suffix", "missing-storage-nonce-grant", "wal-publication", "sidecar-publication"} {
 		name := failure
 		if name == "" {
 			name = "publish"
@@ -70,6 +77,12 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	var cutover uint64
 	installer := func(index uint64, key uint32) error {
 		require.Equal(t, uint32(3), key)
+		// Production registration verification reads the selected Pebble
+		// registry. This must run after the snapshot exchange releases dbMu.
+		_, _, readErr := registry.GetRegistryRow(encryption.RegistryKey(3, 1))
+		if readErr != nil {
+			return readErr
+		}
 		cutover = index
 		return nil
 	}
@@ -108,17 +121,29 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 			if failure == "wal-publication" {
 				return walFailure
 			}
+			if failure == "sidecar-publication" {
+				return os.WriteFile(sidecarPath, []byte("{"), 0o600)
+			}
 			return nil
 		})
-	if failure != "" {
+	switch failure {
+	case "wal-publication":
 		assertLiveCryptoUntouched()
-		if failure == "wal-publication" {
-			require.True(t, walCalled)
-			require.ErrorIs(t, err, walFailure)
-			header := testutil.RequireType[interface{ RestoreSnapshotHeader(io.Reader) error }](t, fsm)
-			require.ErrorIs(t, header.RestoreSnapshotHeader(bytes.NewReader(snapshot.Bytes())), encryption.ErrSidecarBehindRaftLog)
-			return
-		}
+		require.True(t, walCalled)
+		require.ErrorIs(t, err, walFailure)
+		header := testutil.RequireType[interface{ RestoreSnapshotHeader(io.Reader) error }](t, fsm)
+		require.ErrorContains(t, header.RestoreSnapshotHeader(bytes.NewReader(snapshot.Bytes())), "requires recovery before serving operations")
+		_, readErr := target.GetAt(t.Context(), []byte("sentinel"), 1)
+		require.ErrorContains(t, readErr, "requires recovery before serving operations")
+		return
+	case "sidecar-publication":
+		require.True(t, walCalled)
+		require.ErrorContains(t, err, "parse sidecar")
+		_, readErr := target.GetAt(t.Context(), []byte("sentinel"), 1)
+		require.ErrorContains(t, readErr, "requires recovery before serving operations")
+		return
+	case "invalid-suffix", "missing-storage-nonce-grant":
+		assertLiveCryptoUntouched()
 		if failure == "missing-storage-nonce-grant" {
 			require.ErrorContains(t, err, "verified MVCC restore nonce grant")
 		} else {

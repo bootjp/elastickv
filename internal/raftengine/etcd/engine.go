@@ -343,6 +343,7 @@ type Engine struct {
 	nativeConfigurationView         *raftengine.NativeConfiguration
 	admissionDirty                  bool // owned by the native loop, like RawNode
 	admissionPublished              bool
+	startupAdmissionReplay          bool
 	recoveredIdentity               *WALIdentity
 	pipelineSnapshotRecoveryPending bool
 	nodeID                          uint64
@@ -876,10 +877,17 @@ func (e *Engine) configureOpenRecovery(prepared preparedOpenState, initialApplie
 	e.configIndex.Store(maxAppliedIndex(prepared.disk.LocalSnap))
 	e.persistedPeersIndex = prepared.peersIndex
 	e.appliedIndex.Store(initialApplied)
+	e.startupAdmissionReplay = prepared.cfg.RecoveredAdmission != nil && rawNodeApplied < initialApplied && !prepared.cfg.asyncMVCCStorage
 	if err := e.recoverOpenConfiguration(prepared, rawNodeApplied); err != nil {
 		return err
 	}
 	e.nativeConfigurationIndex = e.currentConfigIndex()
+	// The FSM may already contain a protected learner add that RawNode must
+	// replay from the authenticated received configuration. Keep the native
+	// predecessor at C until replay advances it to D.
+	if final := prepared.cfg.receivedConfiguration; final != nil && rawNodeApplied < e.currentConfigIndex() {
+		e.nativeConfigurationIndex = final.Index
+	}
 	if prepared.cfg.asyncMVCCStorage {
 		if err := e.attachAuthenticatedStoragePipeline(prepared.cfg, &prepared.disk.LocalSnap); err != nil {
 			return err
@@ -998,8 +1006,34 @@ func recoverOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
 		if len(snapshotPeers) != 0 && persistedPeers.Index <= index {
 			peers = snapshotPeers
 			persistedPeers.Index = index
+			persistedPeers.Peers = slices.Clone(snapshotPeers)
 			*persistedPeersOK = true
 		}
+	}
+	if cfg.RecoveredAdmission != nil && cfg.receivedConfiguration != nil {
+		return recoverProtectedOpenSnapshotPeers(cfg, disk, peers, persistedPeers, persistedPeersOK)
+	}
+	return peers, nil
+}
+
+func recoverProtectedOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
+	persistedPeers *persistedPeers, persistedPeersOK *bool,
+) ([]Peer, error) {
+	aware, ok := cfg.StateMachine.(raftengine.AppliedConfigurationAware)
+	if !ok {
+		return nil, errors.New("protected received configuration lacks an FSM index")
+	}
+	if final := aware.AppliedConfigurationIndex(); final > cfg.receivedConfiguration.Index {
+		recovered, recoveryErr := recoverPostReceiveProtectedLearnerPeers(cfg.StateMachine, disk, cfg.receivedConfiguration, final, *cfg)
+		if recoveryErr != nil {
+			return nil, errors.Wrap(recoveryErr, "recover protected learner peers after received snapshot")
+		}
+		if persistedPeers.Index > final || (persistedPeers.Index == final && !sameProtectedPeerInventory(persistedPeers.Peers, recovered)) {
+			return nil, errors.New("protected learner peers differ from committed configuration")
+		}
+		peers = recovered
+		persistedPeers.Index, persistedPeers.Peers = final, slices.Clone(peers)
+		*persistedPeersOK = true
 	}
 	return peers, nil
 }
@@ -2254,6 +2288,12 @@ func (e *Engine) startSynchronousOwner() error {
 	if err := e.finishStartupRecovery(); err != nil {
 		return err
 	}
+	if e.startupAdmissionReplay {
+		if e.rawNode.BasicStatus().Applied < e.applied || e.nativeConfigurationIndex != e.currentConfigIndex() {
+			return errors.New("protected startup replay did not reach the committed configuration")
+		}
+		e.startupAdmissionReplay = false
+	}
 	if err := e.reconcileIdentityAdmission(); err != nil {
 		return err
 	}
@@ -3257,6 +3297,12 @@ func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot, commit func
 }
 
 func (e *Engine) installReadySnapshotLocked(snapshot *raftpb.Snapshot, restore func() error) error {
+	return e.installReadySnapshotLockedWithProof(snapshot, restore, nil)
+}
+
+func (e *Engine) installReadySnapshotLockedWithProof(snapshot *raftpb.Snapshot, restore func() error,
+	baseConfigurationIndex *uint64,
+) error {
 	if etcdraft.IsEmptySnap(snapshot) {
 		return nil
 	}
@@ -3281,7 +3327,7 @@ func (e *Engine) installReadySnapshotLocked(snapshot *raftpb.Snapshot, restore f
 	if err := restore(); err != nil {
 		return err
 	}
-	configurationIndex, err := e.receivedSnapshotConfigurationIndex(snapshot.GetMetadata().GetIndex())
+	configurationIndex, err := e.resolveReceivedSnapshotConfigurationIndex(snapshot.GetMetadata().GetIndex(), baseConfigurationIndex)
 	if err != nil {
 		return err
 	}
@@ -3371,12 +3417,7 @@ func restoreIndexedSnapshot(fsm StateMachine, r io.Reader, index uint64) error {
 }
 
 func (e *Engine) restoreStagedSnapshot(snapshot *raftpb.Snapshot, restorer raftengine.SnapshotCommitRestorer, commit func() error) (err error) {
-	restore := restorer.RestoreWithRaftSnapshotCommit
-	if indexed, ok := e.fsm.(raftengine.IndexedSnapshotCommitRestorer); ok {
-		restore = func(r io.Reader, commit func() error) error {
-			return indexed.RestoreWithRaftSnapshotCommitAt(r, snapshotIndex(snapshot), commit)
-		}
-	}
+	restore := e.stagedSnapshotRestoreFunc(snapshot, restorer)
 	data := snapshot.GetData()
 	if !isSnapshotToken(data) {
 		return restore(bytes.NewReader(data), commit)
@@ -3402,6 +3443,31 @@ func (e *Engine) restoreStagedSnapshot(snapshot *raftpb.Snapshot, restorer rafte
 	}
 	defer func() { err = errors.Join(err, reader.Close()) }()
 	return restore(reader, commit)
+}
+
+func (e *Engine) stagedSnapshotRestoreFunc(snapshot *raftpb.Snapshot,
+	restorer raftengine.SnapshotCommitRestorer,
+) func(io.Reader, func() error) error {
+	restore := restorer.RestoreWithRaftSnapshotCommit
+	if indexed, ok := e.fsm.(raftengine.IndexedSnapshotCommitRestorer); ok {
+		restore = func(r io.Reader, commit func() error) error {
+			return indexed.RestoreWithRaftSnapshotCommitAt(r, snapshotIndex(snapshot), commit)
+		}
+	}
+	if checked, ok := e.fsm.(raftengine.NamespaceCheckedSnapshotCommitRestorer); ok {
+		restore = func(r io.Reader, commit func() error) error {
+			return checked.RestoreWithRaftSnapshotCommitAtAndNamespace(r, snapshotIndex(snapshot),
+				namespaceApplyMembers(confStateValue(snapshot.GetMetadata().GetConfState())), commit)
+		}
+	}
+	if checked, ok := e.fsm.(raftengine.NamespaceFloorCheckedSnapshotCommitRestorer); ok &&
+		(e.recoveredAdmission != nil || e.admissionChanged != nil) {
+		restore = func(r io.Reader, commit func() error) error {
+			return checked.RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r, snapshotIndex(snapshot),
+				namespaceApplyMembers(confStateValue(snapshot.GetMetadata().GetConfState())), e.currentConfigIndex(), commit)
+		}
+	}
+	return restore
 }
 
 // savePeersFileForSnapshot writes the v2 peers file with suffrage

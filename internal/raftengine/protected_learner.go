@@ -33,6 +33,12 @@ type ProtectedLearnerMembershipFSM interface {
 	ApplyProtectedLearnerAdd(context.Context, AppliedEntryIdentity, raftbootstrap.MembershipChangeContext, NativeConfiguration, NativeConfiguration) error
 }
 
+// ProtectedLearnerReservationVerifier checks the applied guarded reservation
+// against the exact committed WAL entry used before a protected learner add.
+type ProtectedLearnerReservationVerifier interface {
+	VerifyProtectedLearnerReservation(context.Context, AppliedEntryIdentity, raftbootstrap.MembershipChangeContext) error
+}
+
 // MVCCLearnerEnrollment is the offline provisioning input returned to the
 // authorized controller after its learner addition commits.
 type MVCCLearnerEnrollment struct {

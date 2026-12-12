@@ -22,6 +22,7 @@ type MVCCResealPurpose uint8
 const (
 	MVCCResealMigration MVCCResealPurpose = iota + 1
 	MVCCResealRestore
+	MVCCResealExternalRestore
 )
 
 type MVCCResealTarget struct {
@@ -176,7 +177,8 @@ func verifyMVCCResealGrant(key ed25519.PublicKey, ks *Keystore, keyID uint32, gr
 
 func matchesMVCCResealTarget(grant MVCCResealGrant, target MVCCResealTarget) bool {
 	return target == grant.Target && target.Replica != 0 && target.Lineage != [16]byte{} &&
-		(target.Purpose == MVCCResealMigration || target.Purpose == MVCCResealRestore) && grant.Ledger != [16]byte{}
+		(target.Purpose == MVCCResealMigration || target.Purpose == MVCCResealRestore ||
+			target.Purpose == MVCCResealExternalRestore) && grant.Ledger != [16]byte{}
 }
 
 func consumeMVCCResealEpoch(path string, key [32]byte, grant MVCCResealGrant) (uint16, error) {

@@ -178,6 +178,14 @@ func (e *Engine) queuePipelineReceivedSave(message *raftpb.Message) error {
 }
 
 func (p *engineStoragePipeline) savePipelineReceivedSnapshot(plan *pipelineSnapshotPlan) error {
+	// A KV FSM must validate the isolated candidate before the snapshot marker
+	// reaches the WAL. The asynchronous no-journal path writes that marker in
+	// this disk phase and restores the FSM later, so refuse this unsupported
+	// combination before any persistence. Production KV pipelines attach only
+	// with an authenticated MVCC WAL journal.
+	if _, kvSnapshot := plan.env.fsm.(raftengine.SnapshotGenerationTailRestorer); kvSnapshot && !hasMVCCWALJournal(p.persist) {
+		return errors.WithStack(errMVCCSnapshotGenerationRequired)
+	}
 	snapshot := plan.snapshot
 	if isSnapshotToken(snapshot.GetData()) {
 		token, err := decodeSnapshotToken(snapshot.GetData())

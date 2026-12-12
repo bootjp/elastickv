@@ -90,6 +90,11 @@ func (s *mvccStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]byte
 func (s *pebbleStore) ChunkBlobWrittenAt(ctx context.Context, sha [32]byte) (uint64, bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 uint64
+		var dbRecoveryZero1 bool
+		return dbRecoveryZero0, dbRecoveryZero1, err
+	}
 	return s.chunkBlobWrittenAtLocked(ctx, s3keys.ChunkBlobKey(sha))
 }
 
@@ -125,38 +130,11 @@ func (s *pebbleStore) chunkBlobWrittenAtLocked(ctx context.Context, key []byte) 
 func (s *pebbleStore) ListLocalChunkBlobs(ctx context.Context) ([]s3keys.LocalChunkBlob, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	snap := s.db.NewSnapshot()
-	defer snap.Close()
-	prefix := []byte(s3keys.ChunkBlobPrefix)
-	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
-	if err != nil {
-		return nil, errors.WithStack(err)
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, err
 	}
-	defer it.Close()
-	var blobs []s3keys.LocalChunkBlob
-	var previous []byte
-	for ok := it.First(); ok; ok = it.Next() {
-		if err := ctx.Err(); err != nil {
-			return nil, errors.WithStack(err)
-		}
-		key, ts := s.keys.decode(it.Key())
-		if bytes.Equal(key, previous) {
-			continue
-		}
-		previous = bytes.Clone(key)
-		sha, valid := s3keys.ParseChunkBlobKey(key)
-		if !valid || !bytes.Equal(key, s3keys.ChunkBlobKey(sha)) {
-			continue
-		}
-		value, err := decodeValue(it.Value())
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		if !value.Tombstone && value.ExpireAt == 0 {
-			blobs = append(blobs, s3keys.LocalChunkBlob{ContentSHA256: sha, WrittenAtTS: ts})
-		}
-	}
-	return blobs, errors.WithStack(it.Error())
+	return s.ListLocalChunkBlobsAfterOpen(ctx)
+
 }
 
 func (s *pebbleStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]byte, writtenAtTS uint64) (bool, error) {
@@ -167,6 +145,10 @@ func (s *pebbleStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]by
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	key := s3keys.ChunkBlobKey(sha)
 	currentTS, found, err := s.chunkBlobWrittenAtLocked(ctx, key)
 	if err != nil || !found || currentTS != writtenAtTS {
@@ -207,4 +189,39 @@ func (s *pebbleStore) deleteChunkBlobVersions(ctx context.Context, key []byte) e
 		return errors.WithStack(err)
 	}
 	return nil
+}
+func (s *pebbleStore) ListLocalChunkBlobsAfterOpen(ctx context.Context) ([]s3keys.LocalChunkBlob, error) {
+
+	snap := s.db.NewSnapshot()
+	defer snap.Close()
+	prefix := []byte(s3keys.ChunkBlobPrefix)
+	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer it.Close()
+	var blobs []s3keys.LocalChunkBlob
+	var previous []byte
+	for ok := it.First(); ok; ok = it.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		key, ts := s.keys.decode(it.Key())
+		if bytes.Equal(key, previous) {
+			continue
+		}
+		previous = bytes.Clone(key)
+		sha, valid := s3keys.ParseChunkBlobKey(key)
+		if !valid || !bytes.Equal(key, s3keys.ChunkBlobKey(sha)) {
+			continue
+		}
+		value, err := decodeValue(it.Value())
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if !value.Tombstone && value.ExpireAt == 0 {
+			blobs = append(blobs, s3keys.LocalChunkBlob{ContentSHA256: sha, WrittenAtTS: ts})
+		}
+	}
+	return blobs, errors.WithStack(it.Error())
 }

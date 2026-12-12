@@ -220,6 +220,114 @@ func TestMVCCWALRedoReplacesPartiallyWrittenUncommittedTail(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
 }
 
+func TestMVCCWALOrdinaryUpdateInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase string
+		segments    bool
+	}{
+		{name: "later record torn", phase: "later-torn"},
+		{name: "later record torn across segments", phase: "later-torn", segments: true},
+		{name: "WAL synced before authenticated commit", phase: "synced"},
+		{name: "WAL synced across segments before authenticated commit", phase: "synced", segments: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.segments {
+				old := wal.SegmentSizeBytes
+				wal.SegmentSizeBytes = 4 << 10
+				t.Cleanup(func() { wal.SegmentSizeBytes = old })
+			}
+			j, p, want, originalLen := interruptMVCCWALOrdinaryUpdate(t, t.TempDir(), tc.phase, tc.segments)
+			for restart := 0; restart < 2; restart++ {
+				reopened := &mvccWALJournal{dir: j.dir, certificate: j.certificate}
+				require.NoError(t, reopened.recover(t.Context(), nil))
+				checkMVCCWALOrdinaryUpdate(t, reopened, p, want, originalLen)
+			}
+		})
+	}
+}
+
+func checkMVCCWALOrdinaryUpdate(t *testing.T, j *mvccWALJournal, p mvccWALPreparation, want [2][]byte, originalLen int) {
+	t.Helper()
+	require.Equal(t, p.Sequence, j.current.Sequence)
+	require.Equal(t, p.After, j.current.Boundary.logical())
+	require.Len(t, j.log, originalLen+2, "restart must not duplicate committed entries")
+	require.Equal(t, want[0], j.log[originalLen].GetData())
+	require.Equal(t, want[1], j.log[originalLen+1].GetData())
+	require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+	storage := openMVCCWALTestStorage(t, j)
+	require.NoError(t, authorizeMVCCApply(storage, j.log[originalLen].GetIndex()-1, j.log[originalLen:]))
+	require.ErrorContains(t, authorizeMVCCApply(storage, p.After.Commit, j.log[originalLen+1:]), "outside")
+	require.NoError(t, storage.Close())
+}
+
+func interruptMVCCWALOrdinaryUpdate(t *testing.T, dir, phase string, segments bool) (*mvccWALJournal, mvccWALPreparation, [2][]byte, int) {
+	t.Helper()
+	j, storage := openMVCCWALTestJournal(t, dir)
+	before := j.current.Boundary
+	n, term := before.Last+1, before.Term+1
+	originalLen := len(j.log)
+	want := [2][]byte{[]byte("first"), []byte("second")}
+	if segments {
+		want = [2][]byte{bytes.Repeat([]byte("b"), 8<<10), bytes.Repeat([]byte("c"), 8<<10)}
+	}
+	entries := []*raftpb.Entry{testMVCCWALEntry(n, term, string(want[0])), testMVCCWALEntry(n+1, term, string(want[1]))}
+	state := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(n + 1)}
+	p, err := j.prepare(t.Context(), state, entries)
+	require.NoError(t, err)
+	require.NoError(t, writeMVCCWALJournalRecord(dir, mvccWALPrepareFile, p))
+	switch phase {
+	case "later-torn":
+		physicalState := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(before.Commit)}
+		require.NoError(t, storage.Storage.Save(physicalState, entries[:1]))
+		require.NoError(t, storage.Storage.Sync())
+		first, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
+		require.NoError(t, err)
+		require.NoError(t, storage.Storage.Save(nil, entries[1:]))
+		require.NoError(t, storage.Storage.Sync())
+		second, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
+		require.NoError(t, err)
+		if segments {
+			require.NotEqual(t, first.boundary.LastSegment, second.boundary.LastSegment)
+		}
+		require.NoError(t, storage.Close())
+		segment, end := second.boundary.LastSegment, second.boundary.LastRecordEnd-12
+		if segments {
+			// etcd rolls over only after writing the large entry. The new
+			// segment holds its prologue; the entry is in the old segment.
+			segment, end = first.boundary.LastSegment, first.boundary.LastRecordEnd+12
+		}
+		path := filepath.Join(dir, walDirName, segment)
+		beforeTear, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.True(t, bytes.Contains(beforeTear, want[1]), "tear the second entry, not the rollover prologue")
+		file, err := os.OpenFile(path, os.O_WRONLY, 0)
+		require.NoError(t, err)
+		require.NoError(t, file.Truncate(end))
+		require.NoError(t, file.Sync())
+		require.NoError(t, file.Close())
+		afterTear, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.False(t, bytes.Contains(afterTear, want[1]), "second entry must actually be torn")
+	case "synced":
+		firstState := &raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(1), Commit: proto.Uint64(before.Commit)}
+		require.NoError(t, storage.Storage.Save(firstState, entries[:1]))
+		require.NoError(t, storage.Storage.Sync())
+		first, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
+		require.NoError(t, err)
+		require.NoError(t, storage.Storage.Save(state, entries[1:]))
+		require.NoError(t, storage.Storage.Sync())
+		second, _, err := readMVCCWALWithHash(t.Context(), dir, filepath.Join(dir, walDirName), before.FirstSegment)
+		require.NoError(t, err)
+		if segments {
+			require.NotEqual(t, first.boundary.LastSegment, second.boundary.LastSegment)
+		}
+		require.NoError(t, storage.Close())
+	default:
+		t.Fatalf("unknown interruption phase %q", phase)
+	}
+	return j, p, want, originalLen
+}
+
 func interruptMVCCWALUpdate(t *testing.T, dir string) (*mvccWALJournal, mvccWALPreparation) {
 	t.Helper()
 	j, storage := openMVCCWALTestJournal(t, dir)
@@ -272,9 +380,12 @@ func TestMVCCWALRedoReopensAfterExchangeBeforeConfirm(t *testing.T) {
 }
 
 type mvccWALPowerFixture struct {
-	Initial  mvccWALRecoveryReceipt
-	After    mvccWALRecoveryBoundary
-	Snapshot uint64
+	Initial     mvccWALRecoveryReceipt
+	After       mvccWALRecoveryBoundary
+	Snapshot    uint64
+	OriginalLen int
+	First       []byte
+	Second      []byte
 }
 
 func TestMVCCWALJournalPowerCut(t *testing.T) {
@@ -293,6 +404,8 @@ func TestMVCCWALJournalPowerCut(t *testing.T) {
 		case "torn":
 			j, p := interruptMVCCWALUpdate(t, dir)
 			fixture.Initial, fixture.After = j.certificate.receipt, p.After
+		case "ordinary-later-torn", "ordinary-later-torn-segments", "ordinary-synced", "ordinary-synced-segments":
+			fixture = cutMVCCWALOrdinaryPhase(t, dir, phase)
 		case "prepared", "marker-synced", "committed":
 			j, index := interruptMVCCWALCheckpoint(t, dir, phase)
 			fixture.Initial, fixture.Snapshot = j.certificate.receipt, index
@@ -316,7 +429,35 @@ func TestMVCCWALJournalPowerCut(t *testing.T) {
 		return
 	}
 	require.NoError(t, j.recover(t.Context(), nil))
+	if fixture.First != nil {
+		var p mvccWALPreparation
+		p.Sequence, p.After = 1, fixture.After
+		checkMVCCWALOrdinaryUpdate(t, j, p, [2][]byte{fixture.First, fixture.Second}, fixture.OriginalLen)
+		restarted := &mvccWALJournal{dir: dir, certificate: cert}
+		require.NoError(t, restarted.recover(t.Context(), nil))
+		checkMVCCWALOrdinaryUpdate(t, restarted, p, [2][]byte{fixture.First, fixture.Second}, fixture.OriginalLen)
+		return
+	}
 	checkMVCCWALUpdateResult(t, j, fixture.After)
+}
+
+func cutMVCCWALOrdinaryPhase(t *testing.T, dir, phase string) mvccWALPowerFixture {
+	t.Helper()
+	segments := strings.HasSuffix(phase, "-segments")
+	if segments {
+		old := wal.SegmentSizeBytes
+		wal.SegmentSizeBytes = 4 << 10
+		t.Cleanup(func() { wal.SegmentSizeBytes = old })
+	}
+	ordinaryPhase := "later-torn"
+	if strings.Contains(phase, "synced") {
+		ordinaryPhase = "synced"
+	}
+	j, p, want, originalLen := interruptMVCCWALOrdinaryUpdate(t, dir, ordinaryPhase, segments)
+	return mvccWALPowerFixture{
+		Initial: j.certificate.receipt, After: p.After, OriginalLen: originalLen,
+		First: want[0], Second: want[1],
+	}
 }
 
 func TestMVCCWALRedoRejectsChangedPreparationBeforeTouchingWAL(t *testing.T) {

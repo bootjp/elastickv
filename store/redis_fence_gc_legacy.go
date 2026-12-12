@@ -92,6 +92,10 @@ func (s *pebbleStore) InspectLegacyRedisFence(ctx context.Context, candidate Red
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 LegacyRedisFenceObservation
+		return dbRecoveryZero0, err
+	}
 	var reader pebble.Reader
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		reader = scope.batch
@@ -114,6 +118,10 @@ func (s *pebbleStore) LegacyRedisFenceEligibilityAt(ctx context.Context, index u
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 uint16
+		return dbRecoveryZero0, err
+	}
 	snapshot := s.db.NewSnapshot()
 	defer func() { err = errors.Join(err, snapshot.Close()) }()
 	durable, err := readPebbleUint64(snapshot, s.keys.meta(metaAppliedIndexBytes))
@@ -409,6 +417,10 @@ func (s *pebbleStore) stageLegacyRedisFence(scope *raftEntryScope,
 ) (retired bool, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	// The predecessor proof establishes that this version is still latest.
 	// Recheck the exact physical record through the indexed batch so a prior
 	// occurrence of the same candidate in this entry sees its tombstone.

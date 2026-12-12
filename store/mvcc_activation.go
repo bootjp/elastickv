@@ -15,6 +15,10 @@ var ErrMVCCHistoryNotDrained = errors.New("legacy MVCC history jobs must finish 
 
 var mvccActivationKey = []byte("mvcc-format/activation")
 
+// This physical namespace was reserved before v2. A new _meta_ key could
+// alias an existing v1 user version (whose trailing bytes encode its TS).
+var mvccRebasedLogicalRulesKey = []byte(RaftControlMetadataPrefix + "mvcc-format/rebased-logical-rules")
+
 // MVCCActivation identifies the committed Raft entry that separates the old
 // apply rules from the logical rules. It is part of the FSM snapshot.
 type MVCCActivation struct {
@@ -65,6 +69,11 @@ func decodeMVCCActivation(buf []byte) (MVCCActivation, error) {
 func (s *pebbleStore) ReadMVCCActivation(ctx context.Context) (MVCCActivation, bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 MVCCActivation
+		var dbRecoveryZero1 bool
+		return dbRecoveryZero0, dbRecoveryZero1, err
+	}
 	return s.readMVCCActivation(s.raftEntryReader(ctx))
 }
 
@@ -148,6 +157,87 @@ func (s *pebbleStore) StageMVCCActivation(ctx context.Context, a MVCCActivation)
 func (s *pebbleStore) checkLegacyMVCCHistoryDrained() error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	return s.checkLegacyMVCCHistoryDrainedAfterOpen()
+
+}
+
+func (s *pebbleStore) loadMVCCActivationIndex() (uint64, error) {
+	a, have, err := s.readMVCCActivation(s.db)
+	if err != nil || !have {
+		return 0, err
+	}
+	index, present, err := s.readAppliedIndexLocked()
+	if err != nil {
+		return 0, err
+	}
+	if !present || a.Index > index {
+		return 0, errors.New("MVCC activation is ahead of the durable FSM index")
+	}
+	return a.Index, nil
+}
+
+func (s *pebbleStore) usesLogicalMVCCRules() bool {
+	return s.keys == pebbleMemComparableKeys || s.mvccActivationIndex.Load() != 0 || s.mvccRebasedLogicalRules.Load()
+}
+
+func (s *pebbleStore) loadMVCCRebasedLogicalRules() error {
+	rebased, err := s.readMVCCRebasedLogicalRules()
+	if err != nil {
+		return err
+	}
+	s.mvccRebasedLogicalRules.Store(rebased)
+	return nil
+}
+
+func (s *pebbleStore) readMVCCRebasedLogicalRules() (bool, error) {
+	raw, closer, err := s.db.Get(s.keys.meta(mvccRebasedLogicalRulesKey))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	if !validMVCCRebasedLogicalRulesValue(raw) {
+		return false, errors.Join(errors.New("invalid rebased MVCC logical-rules marker"), closer.Close())
+	}
+	if err := closer.Close(); err != nil {
+		return false, errors.WithStack(err)
+	}
+	return true, nil
+}
+
+func validMVCCRebasedLogicalRulesValue(raw []byte) bool {
+	row, err := decodeValue(raw)
+	return err == nil && !row.Tombstone && row.ExpireAt == 0 && row.EncState == encStateCleartext &&
+		len(row.Value) == 1 && row.Value[0] == 1
+}
+
+func (s *pebbleStore) verifySnapshotMVCCActivation(candidate pebble.Reader, index uint64) error {
+	activation := s.mvccActivationIndex.Load()
+	if activation == 0 || index < activation {
+		return nil
+	}
+	old, present, err := s.readMVCCActivation(s.db)
+	if err != nil {
+		return err
+	}
+	if !present || old.Index != activation {
+		return errors.New("active FSM's MVCC activation record is inconsistent")
+	}
+	next, present, err := s.readMVCCActivation(candidate)
+	if err != nil {
+		return err
+	}
+	if !present || next != old {
+		return errors.New("Raft snapshot crosses the MVCC activation without its matching proof")
+	}
+	return nil
+}
+func (s *pebbleStore) checkLegacyMVCCHistoryDrainedAfterOpen() error {
+
 	retired, err := s.readMigrationRetiredJobs()
 	if err != nil {
 		return err
@@ -169,47 +259,6 @@ func (s *pebbleStore) checkLegacyMVCCHistoryDrained() error {
 		if _, done := retired[state.JobID]; !done && state.Staged {
 			return errors.WithStack(ErrMVCCHistoryNotDrained)
 		}
-	}
-	return nil
-}
-
-func (s *pebbleStore) loadMVCCActivationIndex() (uint64, error) {
-	a, have, err := s.readMVCCActivation(s.db)
-	if err != nil || !have {
-		return 0, err
-	}
-	index, present, err := s.readAppliedIndexLocked()
-	if err != nil {
-		return 0, err
-	}
-	if !present || a.Index > index {
-		return 0, errors.New("MVCC activation is ahead of the durable FSM index")
-	}
-	return a.Index, nil
-}
-
-func (s *pebbleStore) usesLogicalMVCCRules() bool {
-	return s.keys == pebbleMemComparableKeys || s.mvccActivationIndex.Load() != 0
-}
-
-func (s *pebbleStore) verifySnapshotMVCCActivation(candidate pebble.Reader, index uint64) error {
-	activation := s.mvccActivationIndex.Load()
-	if activation == 0 || index < activation {
-		return nil
-	}
-	old, present, err := s.readMVCCActivation(s.db)
-	if err != nil {
-		return err
-	}
-	if !present || old.Index != activation {
-		return errors.New("active FSM's MVCC activation record is inconsistent")
-	}
-	next, present, err := s.readMVCCActivation(candidate)
-	if err != nil {
-		return err
-	}
-	if !present || next != old {
-		return errors.New("Raft snapshot crosses the MVCC activation without its matching proof")
 	}
 	return nil
 }

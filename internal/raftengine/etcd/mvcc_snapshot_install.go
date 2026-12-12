@@ -188,7 +188,7 @@ func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.S
 ) error {
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	waiting := e.awaitingMVCCLearner.Load()
-	if index == commit && waiting == nil && request == nil {
+	if index == commit && waiting == nil && request == nil && !e.hasAuthenticatedMVCCActivation() {
 		return errors.WithStack(base.RestoreRaftSnapshotGeneration(r, index, stamp, complete))
 	}
 	withTail, ok := base.(raftengine.SnapshotGenerationTailRestorer)
@@ -224,10 +224,49 @@ func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcd
 	if err := e.applyReceivedCandidateTail(candidate, rd, changes); err != nil {
 		return err
 	}
+	if err := e.verifyReceivedCandidateMVCCActivation(candidate); err != nil {
+		return err
+	}
 	if commit == index {
 		return nil
 	}
 	return e.verifyReceivedCandidateAtCommit(candidate, rd, changes, waiting, request)
+}
+
+func (e *Engine) hasAuthenticatedMVCCActivation() bool {
+	native, ok := e.persist.(*nativeRaftStorage)
+	return ok && native.mvccJournal != nil && native.mvccJournal.certificate.receipt.Activation.Index != 0
+}
+
+func (e *Engine) verifyReceivedCandidateMVCCActivation(candidate StateMachine) error {
+	if !e.hasAuthenticatedMVCCActivation() {
+		return nil
+	}
+	native, ok := e.persist.(*nativeRaftStorage)
+	if !ok {
+		return errors.New("authenticated MVCC snapshot requires native Raft storage")
+	}
+	reader, ok := candidate.(interface {
+		MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, bool, error)
+	})
+	if !ok {
+		return errors.New("received MVCC snapshot cannot expose its activation")
+	}
+	activation, present, err := reader.MVCCSnapshotActivation()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	receipt := native.mvccJournal.certificate.receipt
+	if !present || !matchesReceivedMVCCActivation(activation, receipt) {
+		return errors.New("received MVCC snapshot activation differs from authenticated Raft receipt")
+	}
+	return nil
+}
+
+func matchesReceivedMVCCActivation(activation raftengine.MVCCActivationIdentity, receipt mvccWALRecoveryReceipt) bool {
+	return activation.Group == receipt.Binding.Group && activation.Lineage == receipt.Binding.Lineage &&
+		activation.Index == receipt.Activation.Index && activation.Term == receipt.Activation.Term &&
+		activation.Digest == receipt.Activation.Digest
 }
 
 func (e *Engine) verifyReceivedCandidateAtCommit(candidate StateMachine, rd etcdraft.Ready,

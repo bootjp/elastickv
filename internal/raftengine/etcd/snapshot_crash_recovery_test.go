@@ -58,7 +58,7 @@ func (f snapshotCrashFSM) RestoreWithRaftSnapshotCommitAt(r io.Reader, index uin
 		if err := commit(); err != nil {
 			return err
 		}
-		if f.phase == "synced-wal-before-fsm-swap" {
+		if f.phase == "synced-wal-before-fsm-swap" || f.phase == "forward-first-rename-before-candidate" {
 			stopSnapshotCrashProcess()
 		}
 		return nil
@@ -83,7 +83,7 @@ func stopSnapshotCrashProcess() {
 }
 
 func TestReceivedSnapshotRecoversAfterProcessCrash(t *testing.T) {
-	for _, phase := range []string{"wal-marker-before-hard-state", "synced-wal-before-fsm-swap", "fsm-swap-before-applied-index"} {
+	for _, phase := range []string{"wal-marker-before-hard-state", "synced-wal-before-fsm-swap", "forward-first-rename-before-candidate", "fsm-swap-before-applied-index"} {
 		t.Run(phase, func(t *testing.T) {
 			dir := t.TempDir()
 			oldIndex := seedSnapshotCrashFixture(t, dir)
@@ -94,6 +94,11 @@ func TestReceivedSnapshotRecoversAfterProcessCrash(t *testing.T) {
 			var stopped *exec.ExitError
 			require.ErrorAs(t, err, &stopped, "%s", out)
 			require.Equal(t, syscall.SIGKILL, testutil.RequireType[syscall.WaitStatus](t, stopped.Sys()).Signal(), "%s", out)
+			if phase == "forward-first-rename-before-candidate" {
+				fsmDir := filepath.Join(dir, "fsm.db")
+				require.NoError(t, os.Rename(fsmDir, fsmDir+"-restore-backup-forward-power-cut"))
+				require.NoError(t, syncDir(dir))
+			}
 
 			for range 2 {
 				checkSnapshotCrashRestart(t, dir, oldIndex, phase != "wal-marker-before-hard-state")

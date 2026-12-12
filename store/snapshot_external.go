@@ -1,11 +1,15 @@
 package store
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/emirpasic/gods/maps/treemap"
@@ -20,15 +24,85 @@ type ExternalSnapshotRestorer interface {
 var ErrExternalSnapshotMigrationState = errors.New("external snapshot contains migration state")
 
 func (s *mvccStore) RestoreExternal(ctx context.Context, r io.Reader) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
 		return validateExternalMVCCTree(ctx, tree, meta)
 	})
 }
 
-func (s *pebbleStore) RestoreExternal(ctx context.Context, r io.Reader) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(dir string) error {
-		return validateExternalPebbleDB(ctx, dir)
+func (s *mvccStore) RestoreExternalCheckedWithCandidateValidation(ctx context.Context, r io.Reader,
+	_ encryption.SnapshotCheckpoint, validate func(MVCCStore) error,
+) error {
+	if validate == nil {
+		return errors.New("external snapshot candidate validator is required")
+	}
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+		if err := validateExternalMVCCTree(ctx, tree, meta); err != nil {
+			return err
+		}
+		candidate := &mvccStore{tree: tree, raftControl: meta.raftControl, controlAppliedIndex: meta.controlAppliedIndex,
+			migrationAcks: meta.acks, migrationHLCFloors: meta.floors, migrationPromotions: meta.promotions,
+			migrationReadiness: targetReadinessStateMap(meta.readiness), migrationRetired: meta.retired,
+			migrationOwnership: meta.ownership, migrationPartitions: meta.partitions}
+		return validate(candidate)
 	})
+}
+
+func (s *pebbleStore) RestoreExternal(ctx context.Context, r io.Reader) error {
+	return s.restoreExternal(ctx, r, nil)
+}
+
+// ValidateExternalSnapshotMetadata is for a disposable TSO compatibility
+// validator. It checks the snapshot framing and control state but does not
+// authorize publication of KV data without the source decryption keys.
+func (*pebbleStore) ValidateExternalSnapshotMetadata(ctx context.Context, r io.Reader) (retErr error) {
+	// This method may be called on a live store. Always run the format and
+	// control-state validation in a throwaway store, never on the receiver.
+	temp, err := os.MkdirTemp("", "elastickv-external-metadata-*")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer os.RemoveAll(temp)
+	probeStore, err := NewPebbleStore(filepath.Join(temp, "fsm"))
+	if err != nil {
+		return err
+	}
+	probe, ok := probeStore.(*pebbleStore)
+	if !ok {
+		return errors.Join(errors.New("unexpected external snapshot validator store"), probeStore.Close())
+	}
+	defer func() { retErr = errors.Join(retErr, probe.Close()) }()
+	return probe.restoreExternal(ctx, r, &snapshotRestoreCommit{external: true, validationOnly: true, metadataOnly: true})
+}
+
+func (s *pebbleStore) RestoreExternalChecked(ctx context.Context, r io.Reader,
+	checkpoint encryption.SnapshotCheckpoint,
+) error {
+	return s.restoreExternal(ctx, r, &snapshotRestoreCommit{checkpoint: &checkpoint, validationOnly: true, external: true})
+}
+
+// RestoreExternalCheckedWithCandidateValidation verifies FSM control state on
+// the isolated candidate before the destination directory is exchanged.
+func (s *pebbleStore) RestoreExternalCheckedWithCandidateValidation(ctx context.Context, r io.Reader,
+	checkpoint encryption.SnapshotCheckpoint, validate func(MVCCStore) error,
+) error {
+	if validate == nil {
+		return errors.New("external snapshot candidate validator is required")
+	}
+	return s.restoreExternal(ctx, r, &snapshotRestoreCommit{
+		checkpoint: &checkpoint, validationOnly: true, external: true, validateCandidate: validate,
+	})
+}
+
+func (s *pebbleStore) restoreExternal(ctx context.Context, r io.Reader, commit *snapshotRestoreCommit) error {
+	br := bufio.NewReader(&externalSnapshotReader{ctx: ctx, r: r})
+	if commit == nil {
+		commit = &snapshotRestoreCommit{external: true}
+	} else {
+		commit.external = true
+	}
+	return s.restoreSnapshotWithCommit(br, func(dir string) error {
+		return s.validateExternalPebbleDB(ctx, dir, true, !commit.metadataOnly)
+	}, commit)
 }
 
 type externalSnapshotReader struct {
@@ -55,9 +129,9 @@ func validateRestoreTempDB(dir string, validate func(string) error) error {
 	return nil
 }
 
-func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta mvccSnapshotMigrationMetadata) error {
-	if len(meta.raftControl) != 0 || meta.controlAppliedIndex != 0 {
-		return errors.WithStack(ErrExternalSnapshotControlState)
+func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+	if err := stripExternalMVCCActivation(meta); err != nil {
+		return err
 	}
 	if len(meta.acks)+len(meta.floors)+len(meta.promotions)+len(meta.readiness)+len(meta.retired)+len(meta.ownership) != 0 || partitionHasEvidence(meta.partitions) {
 		return errors.WithStack(ErrExternalSnapshotMigrationState)
@@ -79,7 +153,17 @@ func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta mvccS
 	return nil
 }
 
-func validateExternalPebbleDB(ctx context.Context, dir string) (retErr error) {
+func stripExternalMVCCActivation(meta *mvccSnapshotMigrationMetadata) error {
+	if len(meta.raftControl) > 1 || (len(meta.raftControl) == 1 && meta.raftControl[string(mvccActivationKey)] == nil) ||
+		(len(meta.raftControl) == 0 && meta.controlAppliedIndex != 0) {
+		return errors.WithStack(ErrExternalSnapshotControlState)
+	}
+	delete(meta.raftControl, string(mvccActivationKey))
+	meta.controlAppliedIndex = 0
+	return nil
+}
+
+func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, allowActivation, authenticate bool) (retErr error) {
 	opts, cache := defaultPebbleOptionsWithCache(false)
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
@@ -90,30 +174,56 @@ func validateExternalPebbleDB(ctx context.Context, dir string) (retErr error) {
 	defer func() {
 		retErr = errors.Join(retErr, errors.WithStack(db.Close()), errors.WithStack(ctx.Err()))
 	}()
-	if err := validateExternalPebbleRows(ctx, db); err != nil {
+	if err := s.validateExternalPebbleRows(ctx, db, allowActivation, authenticate); err != nil {
 		return err
+	}
+	if allowActivation {
+		key, err := raftControlKey(mvccActivationKey)
+		if err != nil {
+			return err
+		}
+		if err := db.Delete(key, pebble.Sync); err != nil {
+			return errors.WithStack(err)
+		}
 	}
 	return sanitizeExternalConfigurationEpoch(ctx, db)
 }
 
-func validateExternalPebbleRows(ctx context.Context, db *pebble.DB) error {
+func (s *pebbleStore) validateExternalPebbleRows(ctx context.Context, db *pebble.DB, allowActivation, authenticate bool) error {
 	iter, err := db.NewIter(nil)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer iter.Close()
+	activationKey, err := raftControlKey(mvccActivationKey)
+	if err != nil {
+		return err
+	}
 	for valid := iter.First(); valid; valid = iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		if err := validateExternalPebbleRow(iter.Key(), iter.Value()); err != nil {
+		if err := s.validateExternalPebbleSnapshotRow(iter.Key(), iter.Value(), activationKey, allowActivation, authenticate); err != nil {
 			return err
 		}
 	}
 	return errors.Join(errors.WithStack(iter.Error()), errors.WithStack(ctx.Err()))
 }
 
-func validateExternalPebbleRow(key, value []byte) error {
+func (s *pebbleStore) validateExternalPebbleSnapshotRow(key, value, activationKey []byte, allowActivation, authenticate bool) error {
+	if bytes.Equal(key, mvccRebasedLogicalRulesKey) {
+		if !validMVCCRebasedLogicalRulesValue(value) {
+			return errors.New("invalid rebased MVCC logical-rules marker")
+		}
+		return nil
+	}
+	if allowActivation && bytes.Equal(key, activationKey) {
+		return nil
+	}
+	return s.validateExternalPebbleRow(key, value, authenticate)
+}
+
+func (s *pebbleStore) validateExternalPebbleRow(key, value []byte, authenticate bool) error {
 	if IsRaftControlMetadataKey(key) {
 		return errors.WithStack(ErrExternalSnapshotControlState)
 	}
@@ -129,7 +239,30 @@ func validateExternalPebbleRow(key, value []byte) error {
 	}
 	// Decoded MVCC keys are logical keys, not the raw metadata namespace.
 	// In particular, _migack/_mighlc/_migpromote remain ordinary user keys.
-	return validateExternalTypedMigrationKey(userKey)
+	if err := validateExternalTypedMigrationKey(userKey); err != nil {
+		return err
+	}
+	if !authenticate {
+		return nil
+	}
+	return s.authenticateExternalSnapshotValue(key, value)
+}
+
+func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte) error {
+	row, err := decodeValue(value)
+	if err != nil {
+		return err
+	}
+	// An external source may use a DEK absent from this destination. In that
+	// case trial decryption cannot detect a ciphertext whose state byte was
+	// changed to cleartext, so reject a structurally valid envelope outright.
+	if row.EncState == encStateCleartext {
+		if _, err := encryption.DecodeEnvelope(row.Value); err == nil {
+			return errors.Wrap(ErrEncryptedReadIntegrity, "external snapshot contains cleartext-labelled envelope")
+		}
+	}
+	_, _, err = s.decryptAuthenticatedForKey(key, row, row.Value)
+	return err
 }
 
 func validateExternalMigrationRow(key, value []byte) error {

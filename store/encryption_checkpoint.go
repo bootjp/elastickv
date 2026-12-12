@@ -21,6 +21,9 @@ func (s *pebbleStore) SaveEncryptionSnapshotCheckpoint(cp encryption.SnapshotChe
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if cp.Index == 0 {
 		return errors.New("encryption snapshot checkpoint: zero durable index")
 	}
@@ -33,8 +36,15 @@ func (s *pebbleStore) SaveEncryptionSnapshotCheckpoint(cp encryption.SnapshotChe
 func (s *pebbleStore) LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return encryption.SnapshotCheckpoint{}, false, err
+	}
+	return readEncryptionSnapshotCheckpoint(s.db, s.keys)
+}
+
+func readEncryptionSnapshotCheckpoint(db pebble.Reader, keys pebbleKeyFormat) (encryption.SnapshotCheckpoint, bool, error) {
 	var cp encryption.SnapshotCheckpoint
-	raw, closer, err := s.db.Get(s.keys.meta(encryptionCheckpointKey))
+	raw, closer, err := db.Get(keys.meta(encryptionCheckpointKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return cp, false, nil
 	}
@@ -51,4 +61,23 @@ func (s *pebbleStore) LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotChe
 		return cp, false, errors.New("encryption snapshot checkpoint: zero durable index")
 	}
 	return cp, true, nil
+}
+
+func verifySnapshotCandidateCheckpoint(dir string, keys pebbleKeyFormat, header encryption.SnapshotCheckpoint) (err error) {
+	db, err := openMigrationDB(dir, keys.comparer(), true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	stored, present, err := readEncryptionSnapshotCheckpoint(db, keys)
+	if err != nil {
+		return err
+	}
+	if header.Index != 0 && !present {
+		return errors.New("encryption checkpoint: physical snapshot header has no FSM record")
+	}
+	if present && stored != header {
+		return errors.New("encryption checkpoint: physical snapshot header and FSM record disagree")
+	}
+	return nil
 }

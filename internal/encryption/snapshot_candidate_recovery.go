@@ -10,8 +10,9 @@ import (
 // Sidecar includes wrapped keys and node-local epochs, which a replicated
 // SnapshotCheckpoint deliberately excludes.
 type PreparedSnapshotEncryption struct {
-	Base    *SnapshotCheckpoint
-	Sidecar []byte
+	Base     *SnapshotCheckpoint
+	Snapshot *SnapshotCheckpoint `json:"Snapshot,omitempty"`
+	Sidecar  []byte
 }
 
 func prepareSnapshotEncryption(base, next *Sidecar) (*PreparedSnapshotEncryption, error) {
@@ -42,14 +43,40 @@ func (p *PreparedSnapshotEncryption) sidecar(snapshot, commit uint64) (*Sidecar,
 	if err := json.Unmarshal(p.Sidecar, &sc); err != nil {
 		return nil, errors.Wrap(err, "decode prepared snapshot sidecar")
 	}
-	if sc.Version != SidecarVersion || sc.RaftAppliedIndex <= snapshot || sc.RaftAppliedIndex > commit ||
-		(p.Base != nil && p.Base.Index >= sc.RaftAppliedIndex) {
-		return nil, errors.New("prepared sidecar lies outside the committed snapshot suffix")
+	if err := p.validateSidecarBounds(&sc, snapshot, commit); err != nil {
+		return nil, err
+	}
+	if err := p.validateSidecarCheckpoint(&sc, snapshot); err != nil {
+		return nil, err
 	}
 	if err := validateSidecar(&sc); err != nil {
 		return nil, err
 	}
 	return &sc, nil
+}
+
+func (p *PreparedSnapshotEncryption) validateSidecarBounds(sc *Sidecar, snapshot, commit uint64) error {
+	if sc.Version != SidecarVersion || sc.RaftAppliedIndex > commit ||
+		(p.Base != nil && p.Base.Index >= sc.RaftAppliedIndex) {
+		return errors.New("prepared sidecar lies outside the committed snapshot suffix")
+	}
+	if p.Snapshot != nil && (p.Snapshot.Index > snapshot || (p.Base != nil && p.Base.Index >= p.Snapshot.Index)) {
+		return errors.New("prepared sidecar snapshot checkpoint is outside its authenticated baseline")
+	}
+	return nil
+}
+
+func (p *PreparedSnapshotEncryption) validateSidecarCheckpoint(sc *Sidecar, snapshot uint64) error {
+	if sc.RaftAppliedIndex <= snapshot {
+		if p.Snapshot == nil || p.Snapshot.Index != sc.RaftAppliedIndex {
+			return errors.New("prepared sidecar has no matching snapshot checkpoint")
+		}
+		checkpoint, err := SidecarCheckpoint(sc)
+		if err != nil || checkpoint != *p.Snapshot {
+			return errors.Join(errors.New("prepared sidecar differs from snapshot checkpoint"), err)
+		}
+	}
+	return nil
 }
 
 // Recover publishes the sidecar from an authenticated generation. The caller

@@ -12,6 +12,9 @@ import (
 func (s *pebbleStore) ExportVersions(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return ExportVersionsResult{}, err
+	}
 
 	if err := s.checkMVCCReclamationScan(ctx, opts.StartKey, opts.EndKey); err != nil {
 		return ExportVersionsResult{}, err
@@ -366,6 +369,9 @@ func (s *pebbleStore) importVersionsWithOpts(ctx context.Context, opts ImportVer
 
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return ImportVersionsResult{}, err
+	}
 
 	online, receipt, err := s.validateOnlineImport(opts)
 	if err != nil {
@@ -605,6 +611,10 @@ func (f pebbleKeyFormat) readEntryMigrationFloors(reader pebble.Reader) (map[uin
 func (s *pebbleStore) MigrationHLCFloor(ctx context.Context, jobID uint64) (uint64, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 uint64
+		return dbRecoveryZero0, err
+	}
 	floors, err := s.keys.readEntryMigrationFloors(s.raftEntryReader(ctx))
 	if err != nil {
 		return 0, err
@@ -615,6 +625,10 @@ func (s *pebbleStore) MigrationHLCFloor(ctx context.Context, jobID uint64) (uint
 func (s *pebbleStore) MigrationImportMetadataPresent(ctx context.Context, jobID uint64) (bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	floors, err := s.keys.readEntryMigrationFloors(s.raftEntryReader(ctx))
 	if err != nil {
 		return false, err
@@ -648,6 +662,9 @@ func (s *pebbleStore) retireMigrationWithOpts(ctx context.Context, jobID uint64,
 	}
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if _, err := s.readMigrationRetiredJobs(); err != nil {
 		return err
 	}

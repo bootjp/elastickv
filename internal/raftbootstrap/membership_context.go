@@ -14,6 +14,12 @@ const (
 	membershipContextFixedSize       = membershipContextPrefixSize + WitnessSize + 4 + checksumSize + checksumSize + 8 + 4 + 4
 )
 
+// IsMembershipChangeContext identifies the framed protected learner context.
+// The caller must still parse and validate the complete frame.
+func IsMembershipChangeContext(data []byte) bool {
+	return len(data) != 0 && data[0] == membershipContextVersion
+}
+
 // MembershipChangeContext binds a native ConfChange to one replicated
 // reservation. The native change type and resulting configuration must still
 // be checked against the reserved transition before RawNode applies it.

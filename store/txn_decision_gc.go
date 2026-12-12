@@ -134,6 +134,9 @@ type TxnDecisionGCPage struct {
 func (s *pebbleStore) PlanTxnDecisionGC(ctx context.Context, cursor []byte, floor uint64, physical bool) (page TxnDecisionGCPage, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return page, err
+	}
 	// Until activation, a v1 leader may run the legacy planner. Local
 	// reclamation always uses a separate, physical cursor.
 	if !physical && s.usesLogicalMVCCRules() {
@@ -231,6 +234,9 @@ func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidat
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return err
 	}
@@ -284,6 +290,10 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 TxnDecisionGCReclaimResult
+		return dbRecoveryZero0, err
+	}
 	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return result, err
 	}

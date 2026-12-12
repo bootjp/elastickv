@@ -28,11 +28,24 @@ func WithMVCCSnapshotTailResealEpochProvider(reserve MVCCSnapshotTailResealEpoch
 func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(MVCCStore) error, complete func() error,
 ) error {
+	return s.restoreRaftSnapshotCandidateTail(r, index, commit, stamp, apply, complete, nil)
+}
+
+func (s *pebbleStore) RestoreRaftSnapshotCandidateTailChecked(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(MVCCStore) error, complete func() error, checkpoint encryption.SnapshotCheckpoint,
+) error {
+	return s.restoreRaftSnapshotCandidateTail(r, index, commit, stamp, apply, complete, &checkpoint)
+}
+
+func (s *pebbleStore) restoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(MVCCStore) error, complete func() error, checkpoint *encryption.SnapshotCheckpoint,
+) error {
 	if index == 0 || commit < index || len(stamp) == 0 || apply == nil || complete == nil {
 		return errors.New("snapshot candidate requires a committed tail and a generation stamp")
 	}
 	tail := &snapshotCandidateTail{commit: commit, apply: apply}
-	return s.restoreSnapshotWithCommit(r, nil, &snapshotRestoreCommit{index: index, stamp: stamp, complete: complete, tail: tail})
+	return s.restoreSnapshotWithCommit(r, nil, &snapshotRestoreCommit{index: index, stamp: stamp, complete: complete, tail: tail,
+		checkpoint: checkpoint})
 }
 
 func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {

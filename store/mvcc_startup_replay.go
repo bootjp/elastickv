@@ -30,6 +30,10 @@ func (s *pebbleStore) BeginMVCCStartupReplay() (*MVCCStartupReplay, error) {
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 *MVCCStartupReplay
+		return dbRecoveryZero0, err
+	}
 
 	if s.keys != pebbleLegacyKeys {
 		return nil, errors.New("pre-activation startup replay requires a v1 FSM")

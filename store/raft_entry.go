@@ -202,7 +202,10 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	scope := s.newRaftEntryScope(appliedIndex)
+	scope, err := s.newRaftEntryScope(appliedIndex)
+	if err != nil {
+		return err
+	}
 	scope.controlOnly = controlOnly
 	defer func() { _ = scope.batch.Close() }()
 
@@ -218,15 +221,18 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	return s.commitRaftEntryScope(scope)
 }
 
-func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) *raftEntryScope {
+func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, err
+	}
 	return &raftEntryScope{
 		store:        s,
 		db:           s.db,
 		batch:        s.db.NewIndexedBatch(),
 		appliedIndex: appliedIndex,
-	}
+	}, nil
 }
 
 // commitRaftEntryScope writes the entry's lastCommitTS and applied index
@@ -239,6 +245,9 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
@@ -326,6 +335,9 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
@@ -387,6 +399,9 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
@@ -447,6 +462,9 @@ func (s *pebbleStore) stagePrefixDeletesInRaftEntry(scope *raftEntryScope, delet
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}

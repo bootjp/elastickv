@@ -14,6 +14,7 @@ import (
 var ErrSnapshotProtectedControlMetadata = cockroachdberr.New("protected control metadata requires a v5 manifest-aware export")
 
 const pebbleRaftControlMetadataPrefix = "!txn|meta|raft-control|"
+const pebbleRebasedLogicalRulesKey = pebbleRaftControlMetadataPrefix + "mvcc-format/rebased-logical-rules"
 
 // snapshot_reader.go consumes the native Pebble snapshot format
 // produced by store/lsm_store.go::pebbleSnapshotMagic +
@@ -364,6 +365,12 @@ func readOneEntry(
 // the value header, so decoding one fails the whole read; they carry no
 // user data, so the reader skips them.
 func emitRawEntry(key, value []byte, header SnapshotHeader, fn func(SnapshotHeader, SnapshotEntry) error) error {
+	if bytes.Equal(key, []byte(pebbleRebasedLogicalRulesKey)) {
+		if !bytes.Equal(value, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 1}) {
+			return cockroachdberr.WithStack(ErrSnapshotProtectedControlMetadata)
+		}
+		return nil
+	}
 	if bytes.HasPrefix(key, []byte(pebbleRaftControlMetadataPrefix)) {
 		return cockroachdberr.WithStack(ErrSnapshotProtectedControlMetadata)
 	}

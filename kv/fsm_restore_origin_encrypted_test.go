@@ -2,6 +2,9 @@ package kv
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 
@@ -10,6 +13,62 @@ import (
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExternalRestoreEncryptedV2SnapshotSeedsTSO(t *testing.T) {
+	keys := encryption.NewKeystore()
+	key := bytes.Repeat([]byte{0x37}, encryption.KeySize)
+	require.NoError(t, keys.Set(1, key))
+	require.NoError(t, keys.Set(2, bytes.Repeat([]byte{0x38}, encryption.KeySize)))
+	cipher, err := encryption.NewCipher(keys)
+	require.NoError(t, err)
+	activation := store.MVCCActivation{Group: 7, Term: 3, ConfigurationIndex: 1, Index: 20,
+		Lineage: [16]byte{7}, EntryDigest: [32]byte{8}}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	grant := encryption.MVCCResealGrant{
+		Target: encryption.MVCCResealTarget{Group: activation.Group, Replica: 1,
+			Lineage: activation.Lineage, Purpose: encryption.MVCCResealMigration},
+		Fingerprint: sha256.Sum256(bytes.Repeat([]byte{0x38}, encryption.KeySize)),
+		Ledger:      [16]byte{1}, Writer: 100,
+	}
+	body, err := grant.SigningBytes()
+	require.NoError(t, err)
+	grant.Signature = ed25519.Sign(priv, body)
+	ledger := t.TempDir()
+	ledgerKey := [32]byte{9}
+	require.NoError(t, encryption.ProvisionMVCCResealLedger(ledger, ledgerKey, pub, keys, 2, grant, grant.Target))
+	active := uint32(1)
+	provider := func(_ context.Context, incoming store.MVCCActivation, purpose encryption.MVCCResealPurpose) (*encryption.MVCCResealReservation, error) {
+		require.Equal(t, activation, incoming)
+		require.Equal(t, encryption.MVCCResealMigration, purpose)
+		return encryption.ReserveMVCCResealEpoch(ledger, ledgerKey, pub, keys, 2, grant, grant.Target)
+	}
+	source, err := store.NewPebbleStore(t.TempDir(),
+		store.WithEncryption(cipher, encryption.NewDeterministicNonceFactory(1, 1), func() (uint32, bool) { return active, true }),
+		store.WithMVCCResealEpochProvider(provider))
+	require.NoError(t, err)
+	defer source.Close()
+	require.NoError(t, source.PutAt(t.Context(), []byte("ordinary"), []byte("encrypted"), 5, 0))
+	migrator, ok := source.(interface {
+		ApplyRaftEntry(context.Context, uint64, func(context.Context) error) error
+		StageMVCCActivation(context.Context, store.MVCCActivation) error
+		CompleteMVCCStartupMigration(context.Context, store.MVCCStartupCut) error
+	})
+	require.True(t, ok)
+	require.NoError(t, migrator.ApplyRaftEntry(t.Context(), activation.Index, func(ctx context.Context) error {
+		return migrator.StageMVCCActivation(ctx, activation)
+	}))
+	active = 2
+	require.NoError(t, migrator.CompleteMVCCStartupMigration(t.Context(), store.MVCCStartupCut{
+		Activation: activation, Commit: activation.Index, WALDigest: [32]byte{4},
+	}))
+	snapshot := encryptedRestoreSnapshot(t, source)
+	require.True(t, bytes.Contains(snapshot, []byte("EKVPBBL2")))
+	prefix := make([]byte, hlcSnapshotHeaderLen)
+	copy(prefix, hlcSnapshotMagic[:])
+	binary.BigEndian.PutUint64(prefix[len(hlcSnapshotMagic):], 9000)
+	verifyEncryptedTSORestore(t, "proof-free", true, bytes.Join([][]byte{prefix, snapshot}, nil))
+}
 
 func encryptedRestoreStore(t *testing.T, cipher *encryption.Cipher, sst bool, nonceEpoch uint16) store.MVCCStore {
 	t.Helper()

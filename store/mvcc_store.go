@@ -992,12 +992,12 @@ func (s *mvccStore) Restore(r io.Reader) error {
 }
 
 func (s *mvccStore) RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error {
-	return s.restoreSnapshot(r, func(*treemap.Map, mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(r, func(*treemap.Map, *mvccSnapshotMigrationMetadata) error {
 		return commit()
 	})
 }
 
-func (s *mvccStore) restoreSnapshot(r io.Reader, validate func(*treemap.Map, mvccSnapshotMigrationMetadata) error) error {
+func (s *mvccStore) restoreSnapshot(r io.Reader, validate func(*treemap.Map, *mvccSnapshotMigrationMetadata) error) error {
 	br := bufio.NewReader(r)
 	streaming, err := isStreamingMVCCSnapshot(br)
 	if err != nil {
@@ -1318,7 +1318,7 @@ func mvccSnapshotTombstoneByte(tombstone bool) byte {
 	return 0
 }
 
-func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap.Map, mvccSnapshotMigrationMetadata) error) error {
+func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap.Map, *mvccSnapshotMigrationMetadata) error) error {
 	version, expected, err := readMVCCSnapshotHeader(r)
 	if err != nil {
 		return err
@@ -1336,7 +1336,7 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
 	if validate != nil {
-		if err := validate(tree, meta); err != nil {
+		if err := validate(tree, &meta); err != nil {
 			return err
 		}
 	}

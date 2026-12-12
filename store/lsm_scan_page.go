@@ -41,6 +41,9 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -84,6 +87,9 @@ func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebble
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, false, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}

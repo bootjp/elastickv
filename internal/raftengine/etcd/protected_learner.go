@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"maps"
+	"reflect"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -14,6 +15,7 @@ import (
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
+	"google.golang.org/protobuf/proto"
 )
 
 // ProtectedLearnerCandidate authorizes the controller and resolves the
@@ -431,12 +433,22 @@ func verifyProtectedLearnerPeerInventory(cfg OpenConfig, disk *diskState, persis
 	if !ok || cfg.NativeIdentity == nil || !hasMVCCWALJournal(disk.Persist) {
 		return denied
 	}
+	return verifyProtectedLearnerPeerReceipt(cfg, disk, persisted, fsm, denied)
+}
+
+func verifyProtectedLearnerPeerReceipt(cfg OpenConfig, disk *diskState, persisted persistedPeers,
+	fsm raftengine.ProtectedLearnerMembershipFSM, denied error,
+) error {
 	entry, err := protectedLearnerInventoryEntry(disk, persisted.Index)
 	if err != nil {
 		return errors.Join(denied, err)
 	}
 	r, found, err := fsm.ReadProtectedLearnerAdd(context.Background(), persisted.Index)
-	if err != nil || !found || !protectedLearnerReceiptMatchesEntry(r, entry) || !matchesProtectedLearnerInventory(r, persisted.Peers) {
+	if err != nil || !found || !protectedLearnerReceiptMatchesEntry(r, entry) ||
+		!protectedLearnerEntryMatchesChange(entry, r.Change) || !matchesProtectedLearnerInventory(r, persisted.Peers) {
+		return errors.Join(denied, err)
+	}
+	if err := verifyPostReceiveProtectedLearnerReserve(cfg.StateMachine, disk, r, cfg); err != nil {
 		return errors.Join(denied, err)
 	}
 	return nil
@@ -472,6 +484,41 @@ func protectedLearnerReceiptMatchesEntry(r raftengine.ProtectedLearnerAdd, entry
 	}
 	identity := raftengine.NewAppliedEntryIdentity(entry.GetIndex(), entry.GetTerm(), int32(entry.GetType()), entry.GetData())
 	return r.Entry.Index == identity.Index && r.Entry.Term == identity.Term && r.Entry.Digest == identity.Digest
+}
+
+func protectedLearnerEntryMatchesChange(entry *raftpb.Entry, expected raftbootstrap.MembershipChangeContext) bool {
+	contextBytes, ok := protectedLearnerEntryContext(entry, expected.Candidate.ID)
+	if !ok {
+		return false
+	}
+	actual, err := raftbootstrap.ParseMembershipChangeContext(contextBytes)
+	return err == nil && reflect.DeepEqual(actual, expected) && validProtectedLearnerChange(actual, expected.Candidate.ID)
+}
+
+func protectedLearnerEntryContext(entry *raftpb.Entry, nodeID uint64) ([]byte, bool) {
+	switch entry.GetType() {
+	case raftpb.EntryConfChange:
+		var cc raftpb.ConfChange
+		if proto.Unmarshal(entry.GetData(), &cc) != nil || cc.GetType() != raftpb.ConfChangeAddLearnerNode || cc.GetNodeId() != nodeID {
+			return nil, false
+		}
+		return cc.GetContext(), true
+	case raftpb.EntryConfChangeV2:
+		return protectedLearnerV2Context(entry.GetData(), nodeID)
+	case raftpb.EntryNormal:
+		return nil, false
+	}
+	return nil, false
+}
+
+func protectedLearnerV2Context(data []byte, nodeID uint64) ([]byte, bool) {
+	var cc raftpb.ConfChangeV2
+	if proto.Unmarshal(data, &cc) != nil || cc.GetTransition() != raftpb.ConfChangeTransitionAuto ||
+		len(cc.GetChanges()) != 1 || cc.GetChanges()[0].GetType() != raftpb.ConfChangeAddLearnerNode ||
+		cc.GetChanges()[0].GetNodeId() != nodeID {
+		return nil, false
+	}
+	return cc.GetContext(), true
 }
 
 func matchesProtectedLearnerPersistedPeer(r raftengine.ProtectedLearnerAdd, peer Peer) bool {

@@ -257,7 +257,7 @@ func (s *pebbleStore) commitMVCCCleanupPlan(ctx context.Context, opts CleanupVer
 	if err := s.stageOnlineMetadataBatch(batch, mvccHistoryHoldKey, state); err != nil {
 		return err
 	}
-	if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), opts.AppliedIndex); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, opts.AppliedIndex); err != nil {
 		return err
 	}
 	return errors.WithStack(batch.Commit(pebble.Sync))
