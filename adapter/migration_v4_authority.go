@@ -10,6 +10,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"google.golang.org/protobuf/proto"
@@ -302,7 +303,7 @@ func (d migrationV4Descriptor) matchesVersion(key, value []byte) (bool, error) {
 // of the other participant's wire header. The store compares them at open.
 func (d migrationV4Descriptor) storeProjection() *store.MigrationV4BracketProjection {
 	h := proto.CloneOf(d.header)
-	projection := &store.MigrationV4BracketProjection{Header: h}
+	projection := &store.MigrationV4BracketProjection{Header: migrationwire.DomainJobHeader(h)}
 	if d.bracket.Family != distribution.MigrationFamilyLegacyListMetaDelta {
 		d.header = proto.CloneOf(h)
 		d.bracket = d.bracket.Clone()

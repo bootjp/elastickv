@@ -7,9 +7,8 @@ import (
 	"encoding/binary"
 	"math"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 )
 
 // MigrationV4PageEvidence contains the canonical page digest and the ordered
@@ -17,7 +16,7 @@ import (
 // skipped positions on terminal pages, which have no wire cursor.
 type MigrationV4PageEvidence struct {
 	Digest  [sha256.Size]byte
-	Skipped []*pb.MigrationV4Cursor
+	Skipped []*v4.Cursor
 }
 
 type v4SourcePageEvidence func(context.Context, [sha256.Size]byte, uint64, MigrationV4PageLimits) (MigrationV4PageEvidence, error)
@@ -81,7 +80,7 @@ func (s *v4Staging) readProfile(ctx context.Context, st RaftControlMetadataStore
 	return limits, nil
 }
 
-func (s *v4Staging) verifyPageEvidence(ctx context.Context, page *pb.MigrationV4Page, digest [sha256.Size]byte, limits MigrationV4PageLimits, authenticate v4SourcePageEvidence) error {
+func (s *v4Staging) verifyPageEvidence(ctx context.Context, page *v4.Page, digest [sha256.Size]byte, limits MigrationV4PageLimits, authenticate v4SourcePageEvidence) error {
 	if authenticate == nil {
 		return errors.Wrap(ErrMigrationOwnership, "missing authenticated v4 page scan evidence")
 	}
@@ -106,20 +105,20 @@ func (s *v4Staging) verifyPageEvidence(ctx context.Context, page *pb.MigrationV4
 // position advances from the prior cursor and obeys the same floor rule as
 // the source walker. The final charged position must match a nonterminal
 // page's resume cursor.
-func (s *v4Staging) verifyScanPositions(page *pb.MigrationV4Page, skipped []*pb.MigrationV4Cursor, limits MigrationV4PageLimits) error {
+func (s *v4Staging) verifyScanPositions(page *v4.Page, skipped []*v4.Cursor, limits MigrationV4PageLimits) error {
 	events := page.OrderedEvents.Events
-	envelope := &pb.MigrationV4Page{
+	envelope := &v4.Page{
 		Sequence: page.Sequence, PriorCursor: page.PriorCursor, HeaderDigest: page.HeaderDigest,
-		EventDigest: page.EventDigest, OrderedEvents: &pb.MigrationV4Events{},
+		EventDigest: page.EventDigest, OrderedEvents: &v4.Events{},
 	}
-	budget := v4PageBuilder{limits: limits, envelope: proto.Size(envelope)}
+	budget := v4PageBuilder{projection: s.v4AliasProjection, limits: limits, envelope: s.codec.PageSize(envelope)}
 	cursor := page.PriorCursor
 	for len(events) > 0 || len(skipped) > 0 {
-		var next *pb.MigrationV4Cursor
+		var next *v4.Cursor
 		added := 0
 		if v4EventPrecedesSkipped(events, skipped) {
-			next = &pb.MigrationV4Cursor{RawKey: events[0].RawKey, OriginalTs: events[0].OriginalTs}
-			added = proto.Size(&pb.MigrationV4Events{Events: events[:1]})
+			next = &v4.Cursor{RawKey: events[0].RawKey, OriginalTS: events[0].OriginalTS}
+			added = s.codec.EventSize(events[0])
 			events = events[1:]
 		} else {
 			next = skipped[0]
@@ -133,27 +132,27 @@ func (s *v4Staging) verifyScanPositions(page *pb.MigrationV4Page, skipped []*pb.
 		}
 		cursor = next
 	}
-	if next := page.NextCursor; next != nil && (!bytes.Equal(cursor.GetRawKey(), next.RawKey) || cursor.GetOriginalTs() != next.OriginalTs) {
+	if next := page.NextCursor; next != nil && (!bytes.Equal(cursor.Key(), next.RawKey) || cursor.Timestamp() != next.OriginalTS) {
 		return errV4Stream
 	}
 	return nil
 }
 
-func v4EventPrecedesSkipped(events []*pb.MigrationV4Event, skipped []*pb.MigrationV4Cursor) bool {
-	return len(skipped) == 0 || len(events) > 0 && v4PositionBefore(events[0].RawKey, events[0].OriginalTs, skipped[0].GetRawKey(), skipped[0].GetOriginalTs())
+func v4EventPrecedesSkipped(events []*v4.Event, skipped []*v4.Cursor) bool {
+	return len(skipped) == 0 || len(events) > 0 && v4PositionBefore(events[0].RawKey, events[0].OriginalTS, skipped[0].Key(), skipped[0].Timestamp())
 }
 
-func (s *v4Staging) validSkippedPosition(cursor *pb.MigrationV4Cursor) bool {
-	if cursor == nil || len(cursor.ProtoReflect().GetUnknown()) != 0 || !s.validCursor(cursor) || cursor.OriginalTs == 0 {
+func (s *v4Staging) validSkippedPosition(cursor *v4.Cursor) bool {
+	if cursor == nil || !s.validCursor(cursor) || cursor.OriginalTS == 0 {
 		return false
 	}
-	base, delta := s.aliases(cursor.RawKey, cursor.OriginalTs)
+	base, delta := s.aliases(cursor.RawKey, cursor.OriginalTS)
 	return !base && !delta
 }
 
-func (s *v4Staging) chargeScanPosition(budget *v4PageBuilder, cursor, next *pb.MigrationV4Cursor, added int) error {
-	key, ts := cursor.GetRawKey(), cursor.GetOriginalTs()
-	if !v4PositionBefore(key, ts, next.RawKey, next.OriginalTs) || bytes.Equal(key, next.RawKey) && ts <= s.floor {
+func (s *v4Staging) chargeScanPosition(budget *v4PageBuilder, cursor, next *v4.Cursor, added int) error {
+	key, ts := cursor.Key(), cursor.Timestamp()
+	if !v4PositionBefore(key, ts, next.RawKey, next.OriginalTS) || bytes.Equal(key, next.RawKey) && ts <= s.floor {
 		return errV4Stream
 	}
 	if !budget.fits(added, next) {

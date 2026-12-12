@@ -5,9 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 )
 
 // v4ManifestSource reads only the nonempty directory slots of a previously
@@ -15,7 +14,7 @@ import (
 // selects the new (possibly narrower) child interval.
 type v4ManifestSource struct{ *v4PrivateView }
 
-func (v v4ManifestSource) manifestSlot(slot uint64) (*pb.MigrationV4Page, error) {
+func (v v4ManifestSource) manifestSlot(slot uint64) (*v4.Page, error) {
 	seq, err := v.directoryPage(v.ctx, v.st, slot)
 	if err != nil {
 		return nil, err
@@ -40,7 +39,7 @@ func (v v4ManifestSource) seekManifestSlot(key []byte, ts uint64) (uint64, error
 		}
 		events := page.OrderedEvents.Events
 		last := events[len(events)-1]
-		if v4PositionBefore(last.RawKey, last.OriginalTs, key, ts) {
+		if v4PositionBefore(last.RawKey, last.OriginalTS, key, ts) {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -98,7 +97,7 @@ func (v v4ManifestSource) visitManifestPages(ctx context.Context, start []byte, 
 	return true, nil
 }
 
-func trimManifestPage(page *pb.MigrationV4Page, end []byte) bool {
+func trimManifestPage(page *v4.Page, end []byte) bool {
 	events := page.OrderedEvents.Events
 	n := len(events)
 	for n > 0 && pastScanEnd(events[n-1].RawKey, end) {
@@ -119,15 +118,15 @@ func (v v4ManifestSource) nextManifestSlot(slot uint64, lastKey, skip []byte) (u
 // Manifest-selected brackets use the same private records, directory, ACK,
 // admission budget and seal format as the original alias stream. Every read
 // of a durable page rechecks the selector derived by the local participant.
-func decodeV4ProjectedPage(raw []byte) (*pb.MigrationV4Page, error) {
-	page := new(pb.MigrationV4Page)
-	if err := pb.UnmarshalMigrationV4(raw, page); err != nil {
+func (s *v4Staging) decodeV4ProjectedPage(raw []byte) (*v4.Page, error) {
+	page := new(v4.Page)
+	if err := s.codec.DecodePage(raw, page); err != nil {
 		return nil, errors.Wrap(err, "decode v4 manifest page")
 	}
 	return page, nil
 }
 
-func (s *v4Staging) readProjectedPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*pb.MigrationV4Page, error) {
+func (s *v4Staging) readProjectedPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*v4.Page, error) {
 	record, err := readV4Metadata(ctx, st, s.key('p', seq))
 	if err != nil {
 		return nil, err
@@ -140,7 +139,7 @@ func (s *v4Staging) readProjectedPage(ctx context.Context, st RaftControlMetadat
 	if !bytes.Equal(digest[:], record[:sha256.Size]) {
 		return nil, errV4Stream
 	}
-	page, err := decodeV4ProjectedPage(raw)
+	page, err := s.decodeV4ProjectedPage(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +149,7 @@ func (s *v4Staging) readProjectedPage(ctx context.Context, st RaftControlMetadat
 	return page, s.validateProjectedPage(page)
 }
 
-func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size]byte) (*pb.MigrationV4PageAck, error) {
+func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size]byte) (*v4.PageAck, error) {
 	s := t.job
 	if len(raw) > maxSnapshotValueSize-sha256.Size {
 		return nil, ErrValueTooLarge
@@ -165,7 +164,7 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 	if err != nil {
 		return nil, err
 	}
-	ack := &pb.MigrationV4PageAck{HeaderDigest: page.HeaderDigest, Sequence: page.Sequence, PageDigest: digest[:]}
+	ack := &v4.PageAck{HeaderDigest: page.HeaderDigest, Sequence: page.Sequence, PageDigest: digest[:]}
 	count, replay, err := t.resumeProjectedPage(page, raw, digest, first)
 	if err != nil {
 		return nil, err
@@ -182,14 +181,14 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 	return ack, nil
 }
 
-func (s *v4Staging) decodeIncomingPage(raw []byte, digest [sha256.Size]byte, limits MigrationV4PageLimits) (*pb.MigrationV4Page, error) {
+func (s *v4Staging) decodeIncomingPage(raw []byte, digest [sha256.Size]byte, limits MigrationV4PageLimits) (*v4.Page, error) {
 	if len(raw) > limits.Bytes {
 		return nil, ErrInvalidExportBudget
 	}
 	if sha256.Sum256(raw) != digest {
 		return nil, errV4Stream
 	}
-	page, err := decodeV4ProjectedPage(raw)
+	page, err := s.decodeV4ProjectedPage(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +198,7 @@ func (s *v4Staging) decodeIncomingPage(raw []byte, digest [sha256.Size]byte, lim
 	return page, s.validateProjectedPage(page)
 }
 
-func (t *MigrationV4Transfer) resumeProjectedPage(page *pb.MigrationV4Page, raw []byte, digest [sha256.Size]byte, first bool) (uint64, bool, error) {
+func (t *MigrationV4Transfer) resumeProjectedPage(page *v4.Page, raw []byte, digest [sha256.Size]byte, first bool) (uint64, bool, error) {
 	if first {
 		if page.Sequence != 1 {
 			return 0, false, errV4Stream
@@ -221,13 +220,13 @@ func (t *MigrationV4Transfer) resumeProjectedPage(page *pb.MigrationV4Page, raw 
 	if err != nil {
 		return 0, false, err
 	}
-	if prev.Terminal || !proto.Equal(prev.NextCursor, page.PriorCursor) {
+	if prev.Terminal || !prev.NextCursor.Equal(page.PriorCursor) {
 		return 0, false, errV4Stream
 	}
 	return count, false, nil
 }
 
-func (t *MigrationV4Transfer) verifyProjectedEvidence(page *pb.MigrationV4Page, digest [sha256.Size]byte, limits MigrationV4PageLimits) error {
+func (t *MigrationV4Transfer) verifyProjectedEvidence(page *v4.Page, digest [sha256.Size]byte, limits MigrationV4PageLimits) error {
 	if t.authority.SourcePageEvidence == nil {
 		return ErrMigrationOwnership
 	}
@@ -242,13 +241,13 @@ func (t *MigrationV4Transfer) verifyProjectedEvidence(page *pb.MigrationV4Page, 
 	return s.verifyScanPositions(page, nil, limits)
 }
 
-func (l MigrationV4PageLimits) checkEventBudget(page *pb.MigrationV4Page) error {
+func (l MigrationV4PageLimits) checkEventBudget(page *v4.Page) error {
 	emitted := len(page.OrderedEvents.Events)
 	limit := min(l.Rows, l.ScanRows)
 	if emitted > limit {
 		return ErrInvalidExportBudget
 	}
-	if len(page.PriorCursor.GetRawKey()) > l.KeyBytes || len(page.NextCursor.GetRawKey()) > l.KeyBytes {
+	if len(page.PriorCursor.Key()) > l.KeyBytes || len(page.NextCursor.Key()) > l.KeyBytes {
 		return ErrInvalidExportBudget
 	}
 	remaining := l.KeyBytes
@@ -268,8 +267,8 @@ func (t *MigrationV4Transfer) stageProjectedSeal(raw []byte) error {
 	if err := validateValueSize(raw); err != nil {
 		return err
 	}
-	var expected pb.MigrationV4Seal
-	if err := pb.UnmarshalMigrationV4(raw, &expected); err != nil {
+	var expected v4.Seal
+	if err := t.job.codec.DecodeSeal(raw, &expected); err != nil {
 		return errors.Wrap(err, "decode manifest seal")
 	}
 	if err := t.verifyProjectedSeal(&expected); err != nil {
@@ -278,7 +277,7 @@ func (t *MigrationV4Transfer) stageProjectedSeal(raw []byte) error {
 	return t.persistProjectedSeal(raw)
 }
 
-func (t *MigrationV4Transfer) verifyProjectedSeal(expected *pb.MigrationV4Seal) error {
+func (t *MigrationV4Transfer) verifyProjectedSeal(expected *v4.Seal) error {
 	s := t.job
 	last, count, err := s.progress(t.ctx, t.st)
 	if err != nil {
@@ -297,10 +296,10 @@ func (t *MigrationV4Transfer) verifyProjectedSeal(expected *pb.MigrationV4Seal) 
 	return t.checkProjectedChain(expected, last, count)
 }
 
-func (t *MigrationV4Transfer) checkProjectedChain(expected *pb.MigrationV4Seal, last, count uint64) error {
+func (t *MigrationV4Transfer) checkProjectedChain(expected *v4.Seal, last, count uint64) error {
 	s := t.job
 	var slot uint64
-	actual, err := computeV4Seal(s.v4AliasProjection, func(seq uint64, _ *pb.MigrationV4Cursor) (*pb.MigrationV4Page, error) {
+	actual, err := computeV4Seal(s.v4AliasProjection, func(seq uint64, _ *v4.Cursor) (*v4.Page, error) {
 		if seq > last {
 			return nil, errV4Stream
 		}
@@ -321,7 +320,7 @@ func (t *MigrationV4Transfer) checkProjectedChain(expected *pb.MigrationV4Seal, 
 	if err != nil {
 		return err
 	}
-	if slot != count || !proto.Equal(actual, expected) {
+	if slot != count || !actual.Equal(expected) {
 		return errV4Stream
 	}
 	return nil

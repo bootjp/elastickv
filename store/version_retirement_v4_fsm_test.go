@@ -302,7 +302,7 @@ func TestV4SourceRetirementRequiresPriorReceipt(t *testing.T) {
 			}
 			err := applier.ApplyRaftEntry(ctx, 11, func(entry context.Context) error {
 				require.NoError(t, stageReceipt(entry))
-				_, _, err := store.StageV4SourceRetirement(entry, 11, 1, frame[2:])
+				_, _, err := kv.StageV4SourceRetirement(entry, 11, 1, frame[2:])
 				return err
 			})
 			require.ErrorIs(t, err, store.ErrMigrationCleanupCutover)
@@ -353,7 +353,7 @@ func TestV4SourceRetirementAuthorityAndRollback(t *testing.T) {
 			applier, ok := st.(store.RaftEntryApplier)
 			require.True(t, ok)
 			err := applier.ApplyRaftEntry(ctx, 11, func(entry context.Context) error {
-				result, conflict, err := store.StageV4SourceRetirement(entry, 11, 1, frame[2:])
+				result, conflict, err := kv.StageV4SourceRetirement(entry, 11, 1, frame[2:])
 				require.NoError(t, err)
 				require.False(t, conflict)
 				require.NotEmpty(t, result.RetirementId)

@@ -47,7 +47,7 @@ func registerS3BlobFetchServer(
 }
 
 func raftGRPCServerOptions(adminGRPCOpts nodeauth.AdminGRPCInterceptors) []grpc.ServerOption {
-	return append(raftGRPCServerOptionsWithBase(adminGRPCOpts, internalutil.GRPCServerOptions()), migrationV4CodecOption(false))
+	return append(raftGRPCServerOptionsWithBase(adminGRPCOpts, internalutil.GRPCServerOptions()), adapter.MigrationV4CodecOption(false))
 }
 
 func raftGRPCServerOptionsWithBase(adminGRPCOpts nodeauth.AdminGRPCInterceptors, baseOpts []grpc.ServerOption) []grpc.ServerOption {
@@ -76,7 +76,7 @@ func raftRuntimeServerOptions(transport []grpc.ServerOption, auth nodeauth.Admin
 		return raftGRPCServerOptions(auth)
 	}
 	opts := append(slices.Clone(transport), raftGRPCServerOptionsWithBase(auth, internalutil.GRPCApplicationServerOptions())...)
-	return append(opts, migrationV4CodecOption(true))
+	return append(opts, adapter.MigrationV4CodecOption(true))
 }
 
 // internalOptionsForGroup builds the Internal server options for one runtime.

@@ -6,21 +6,20 @@ import (
 	"fmt"
 	"testing"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestV4TransferRejectsUnauthenticatedPage(t *testing.T) {
 	src, dst := newMVCCStore(), newMVCCStore()
 	h := projectionHeader("d", "m", 12, 40)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	job, header := v4StageFixture(t, h)
 	limits := MigrationV4PageLimits{1, 1, 1024, 2048}
 	_, pages := projectionPages(t, src, h, limits)
 	raw := pages[0]
 	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
-		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, limits, v4TestPageAuthority(job, limits, nil))
+		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, v4TestPageAuthority(job, limits, nil))
 		require.NoError(t, err)
 		_, err = target.StagePage(raw, sha256.Sum256(raw))
 		require.ErrorIs(t, err, ErrMigrationOwnership)
@@ -58,7 +57,7 @@ func checkV4MoveBackTransfer(t *testing.T, src projectionTestStore) {
 	require.NoError(t, origin.PutAt(ctx, key, MarshalListMetaDelta(ListMetaDelta{LenDelta: 1}), 20, 0))
 	require.NoError(t, src.PutAt(ctx, key, []byte("old owner"), 8, 0))
 	h := projectionHeader("d", "m", 12, 40)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	old, _ := v4StageFixture(t, h)
 	limits := MigrationV4PageLimits{1, 1, 1024, 2048}
 	_, pages := projectionPages(t, origin, h, limits)
@@ -71,49 +70,50 @@ func checkV4MoveBackTransfer(t *testing.T, src projectionTestStore) {
 		}
 		return old.stageSeal(tx, meta, v4Wire(t, seal))
 	}))
-	next := proto.CloneOf(h)
-	next.JobId, next.OwnershipGeneration = 2, "move-back"
-	next.SourceGroupId, next.TargetGroupId = h.TargetGroupId, h.SourceGroupId
+	next := h.Clone()
+	next.JobID, next.OwnershipGeneration = 2, "move-back"
+	next.SourceGroupID, next.TargetGroupID = h.TargetGroupID, h.SourceGroupID
 	next.SourceLineage, next.TargetLineage = h.TargetLineage, h.SourceLineage
-	header := v4Wire(t, &pb.MigrationV4AuthenticatedHeader{Header: next, AuthorityProof: []byte("fixture")})
+	header := v4Wire(t, &v4.AuthenticatedHeader{Header: next, AuthorityProof: []byte("fixture")})
 	live := MigrationV4TransferAuthority{
+		Codec:        testV4Codec,
 		VerifyHeader: verifyV4Fixture,
 		PageProfile: func(context.Context, [32]byte) (MigrationV4PageLimits, error) {
 			return limits, nil
 		},
-		ResolveSource: func(context.Context, *pb.MigrationV4JobHeader) (MigrationV4SourceSelection, error) {
+		ResolveSource: func(context.Context, *v4.JobHeader) (MigrationV4SourceSelection, error) {
 			return MigrationV4SourceSelection{ImportedHeader: h}, nil
 		},
 	}
 	require.NoError(t, applier.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
-		noSource := MigrationV4TransferAuthority{VerifyHeader: verifyV4Fixture}
-		_, err := OpenMigrationV4Transfer(tx, meta, next.SourceGroupId, header, limits, noSource)
+		noSource := MigrationV4TransferAuthority{Codec: testV4Codec, VerifyHeader: verifyV4Fixture}
+		_, err := OpenMigrationV4Transfer(tx, meta, next.SourceGroupID, header, limits, noSource)
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 
-		stale := proto.CloneOf(h)
+		stale := h.Clone()
 		stale.OwnershipGeneration = "different"
 		staleAuthority := live
-		staleAuthority.ResolveSource = func(context.Context, *pb.MigrationV4JobHeader) (MigrationV4SourceSelection, error) {
+		staleAuthority.ResolveSource = func(context.Context, *v4.JobHeader) (MigrationV4SourceSelection, error) {
 			return MigrationV4SourceSelection{ImportedHeader: stale}, nil
 		}
-		_, err = OpenMigrationV4Transfer(tx, meta, next.SourceGroupId, header, limits, staleAuthority)
+		_, err = OpenMigrationV4Transfer(tx, meta, next.SourceGroupID, header, limits, staleAuthority)
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 
-		laterCut := proto.CloneOf(next)
+		laterCut := next.Clone()
 		laterCut.FencedCut++
-		laterHeader := v4Wire(t, &pb.MigrationV4AuthenticatedHeader{Header: laterCut, AuthorityProof: []byte("fixture")})
-		_, err = OpenMigrationV4Transfer(tx, meta, next.SourceGroupId, laterHeader, limits, live)
+		laterHeader := v4Wire(t, &v4.AuthenticatedHeader{Header: laterCut, AuthorityProof: []byte("fixture")})
+		_, err = OpenMigrationV4Transfer(tx, meta, next.SourceGroupID, laterHeader, limits, live)
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 
-		source, err := OpenMigrationV4Transfer(tx, meta, next.SourceGroupId, header, limits, live)
+		source, err := OpenMigrationV4Transfer(tx, meta, next.SourceGroupID, header, limits, live)
 		require.NoError(t, err)
 		raw, _, err := source.ExportPage(1, nil)
 		require.NoError(t, err)
-		var page pb.MigrationV4Page
-		require.NoError(t, pb.UnmarshalMigrationV4(raw, &page))
+		var page v4.Page
+		require.NoError(t, testV4Codec.DecodePage(raw, &page))
 		require.Len(t, page.OrderedEvents.Events, 1)
 		require.Equal(t, v4Absent, page.OrderedEvents.Events[0].Kind)
-		require.EqualValues(t, 20, page.OrderedEvents.Events[0].OriginalTs)
+		require.EqualValues(t, 20, page.OrderedEvents.Events[0].OriginalTS)
 		actual, err := source.SourceSeal()
 		require.NoError(t, err)
 		require.Equal(t, seal.EventCount, actual.EventCount)
@@ -126,7 +126,7 @@ func TestV4IndexedMemoryPageDoesNotCopyBaseTree(t *testing.T) {
 	ctx := t.Context()
 	src := newMVCCStore()
 	h := projectionHeader("d", "m", 12, 40)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	job, _ := v4StageFixture(t, h)
 	for i := range 4096 {
 		require.NoError(t, src.PutAt(ctx, []byte(fmt.Sprintf("unrelated/%04d", i)), []byte("v"), 10, 0))
@@ -143,7 +143,7 @@ func TestV4IndexedMemoryPageDoesNotCopyBaseTree(t *testing.T) {
 			require.Equal(t, []byte("indexed"), page.OrderedEvents.Events[0].Payload)
 		})
 		require.Less(t, allocs, float64(512))
-		page, err := job.page(tx, src, 2, &pb.MigrationV4Cursor{RawKey: key, OriginalTs: 20}, limits)
+		page, err := job.page(tx, src, 2, &v4.Cursor{RawKey: key, OriginalTS: 20}, limits)
 		require.NoError(t, err)
 		require.Len(t, page.OrderedEvents.Events, 1)
 		require.Equal(t, []byte("published"), page.OrderedEvents.Events[0].Payload)
@@ -158,7 +158,7 @@ func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
 	ctx := t.Context()
 	src, dst := newMVCCStore(), newMVCCStore()
 	h := projectionHeader("w", "z", 12, 40)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	job, header := v4StageFixture(t, h)
 	other := LegacyListMetaDeltaKey([]byte("a"), 20, 0)
 	require.NoError(t, src.PutAt(ctx, other, []byte("outside route"), 20, 0))
@@ -166,23 +166,23 @@ func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
 	_, pages := projectionPages(t, src, h, limits)
 	raw := pages[0]
 	digest := sha256.Sum256(raw)
-	var changed pb.MigrationV4Page
-	require.NoError(t, pb.UnmarshalMigrationV4(raw, &changed))
+	var changed v4.Page
+	require.NoError(t, testV4Codec.DecodePage(raw, &changed))
 	require.Empty(t, changed.OrderedEvents.Events)
 	require.True(t, changed.Terminal)
 	changed.Terminal = false
-	changed.NextCursor = &pb.MigrationV4Cursor{RawKey: other, OriginalTs: 20}
+	changed.NextCursor = &v4.Cursor{RawKey: other, OriginalTS: 20}
 	forged := v4Wire(t, &changed)
 	forgedDigest := sha256.Sum256(forged)
-	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: forgedDigest, Skipped: []*pb.MigrationV4Cursor{changed.NextCursor}}}
+	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: forgedDigest, Skipped: []*v4.Cursor{changed.NextCursor}}}
 	authority := v4TestPageAuthority(job, limits, receipts)
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, limits, authority)
+		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, authority)
 		require.NoError(t, err)
 		ack, err := target.StagePage(forged, forgedDigest)
 		require.ErrorIs(t, err, errV4Stream)
 		require.Nil(t, ack)
-		receipts[1] = MigrationV4PageEvidence{Digest: digest, Skipped: []*pb.MigrationV4Cursor{changed.NextCursor}}
+		receipts[1] = MigrationV4PageEvidence{Digest: digest, Skipped: []*v4.Cursor{changed.NextCursor}}
 		_, err = target.StagePage(raw, digest)
 		require.ErrorIs(t, err, errV4Stream)
 		require.Empty(t, dst.memoryEntryScope(tx).staged.controlOverlay)
@@ -198,7 +198,7 @@ func TestV4TransferSparseScanFailsClosed(t *testing.T) {
 	ctx := t.Context()
 	src := newMVCCStore()
 	h := projectionHeader("w", "z", 5, 30)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	job, header := v4StageFixture(t, h)
 	for _, name := range []string{"a", "b", "x"} {
 		key := LegacyListMetaDeltaKey([]byte(name), 20, 0)
@@ -208,7 +208,7 @@ func TestV4TransferSparseScanFailsClosed(t *testing.T) {
 	authority := v4TestPageAuthority(job, profile, nil)
 	authority.ResolveSource = ordinaryV4Fixture
 	require.NoError(t, src.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-		source, err := OpenMigrationV4Transfer(tx, src, h.SourceGroupId, header, profile, authority)
+		source, err := OpenMigrationV4Transfer(tx, src, h.SourceGroupID, header, profile, authority)
 		require.NoError(t, err)
 		raw, receipt, err := source.ExportPageEvidence(1, nil)
 		require.ErrorIs(t, err, ErrInvalidExportBudget)

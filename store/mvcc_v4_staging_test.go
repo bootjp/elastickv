@@ -12,19 +12,39 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/encryptiontest"
-	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/kv/migrationwire"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
-func v4Wire(t *testing.T, m proto.Message) []byte {
+var testV4Codec = migrationwire.Codec{}
+
+func newV4Staging(raw []byte, verify func(*v4.AuthenticatedHeader) error) (*v4Staging, error) {
+	return openV4TransferStaging(testV4Codec, raw, verify, nil)
+}
+
+func v4Wire(t *testing.T, value any) []byte {
 	t.Helper()
+	var m proto.Message
+	switch v := value.(type) {
+	case *v4.AuthenticatedHeader:
+		m = migrationwire.WireAuthenticatedHeader(v)
+	case *v4.Page:
+		m = migrationwire.WirePage(v)
+	case *v4.Events:
+		m = migrationwire.WireEvents(v)
+	case *v4.Seal:
+		m = migrationwire.WireSeal(v)
+	default:
+		t.Fatalf("unexpected migration fixture %T", v)
+	}
 	b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
 	require.NoError(t, err)
 	return b
 }
 
-func verifyV4Fixture(h *pb.MigrationV4AuthenticatedHeader) error {
+func verifyV4Fixture(h *v4.AuthenticatedHeader) error {
 	switch string(h.AuthorityProof) {
 	case "fixture", "fresh":
 		return nil
@@ -32,25 +52,25 @@ func verifyV4Fixture(h *pb.MigrationV4AuthenticatedHeader) error {
 	return ErrMigrationOwnership
 }
 
-func v4StageFixture(t *testing.T, h *pb.MigrationV4JobHeader) (*v4Staging, []byte) {
+func v4StageFixture(t *testing.T, h *v4.JobHeader) (*v4Staging, []byte) {
 	t.Helper()
-	h.SourceGroupId = 3
-	h.TargetGroupId = 4
+	h.SourceGroupID = 3
+	h.TargetGroupID = 4
 	h.SourceLineage = []byte("source")
 	h.TargetLineage = []byte("target")
 	h.SourceConfigurationIndex = 11
 	h.TargetConfigurationIndex = 12
-	h.SourceHoldId = []byte("hold1")
-	h.TargetHoldId = []byte("hold2")
-	raw := v4Wire(t, &pb.MigrationV4AuthenticatedHeader{Header: h, AuthorityProof: []byte("fixture")})
+	h.SourceHoldID = []byte("hold1")
+	h.TargetHoldID = []byte("hold2")
+	raw := v4Wire(t, &v4.AuthenticatedHeader{Header: h, AuthorityProof: []byte("fixture")})
 	s, err := newV4Staging(raw, verifyV4Fixture)
 	require.NoError(t, err)
 	return s, raw
 }
 
-func v4SourceSeal(t *testing.T, s *v4Staging, source projectionTestStore, limits v4ProjectionLimits) (*pb.MigrationV4Seal, error) {
+func v4SourceSeal(t *testing.T, s *v4Staging, source projectionTestStore, limits v4ProjectionLimits) (*v4.Seal, error) {
 	t.Helper()
-	var seal *pb.MigrationV4Seal
+	var seal *v4.Seal
 	err := raftEntryApplier(t, source).ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
 		var err error
 		seal, err = s.sourceSeal(tx, source, limits)
@@ -84,7 +104,7 @@ func TestV4PrivateGeneration(t *testing.T) {
 			require.NoError(t, src.PutAt(ctx, key, []byte{}, 30, 35))
 			require.NoError(t, src.DeleteAt(ctx, key, 40))
 			h := projectionHeader("d", "m", 12, 50)
-			h.JobId, h.OwnershipGeneration = 1, "second"
+			h.JobID, h.OwnershipGeneration = 1, "second"
 			s, _ := v4StageFixture(t, h)
 			limits := v4ProjectionLimits{1, 1, 1024, 2048}
 			events, pages := projectionPages(t, src, h, limits)
@@ -103,11 +123,11 @@ func TestV4PrivateGeneration(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					var staged pb.MigrationV4Page
-					require.NoError(t, proto.Unmarshal(raw, &staged))
-					require.Equal(t, staged.Sequence, ack.GetSequence())
-					require.Equal(t, s.headerDigest[:], ack.GetHeaderDigest())
-					require.Equal(t, digest[:], ack.GetPageDigest())
+					var staged v4.Page
+					require.NoError(t, testV4Codec.DecodePage(raw, &staged))
+					require.Equal(t, staged.Sequence, ack.Sequence)
+					require.Equal(t, s.headerDigest[:], ack.HeaderDigest)
+					require.Equal(t, digest[:], ack.PageDigest)
 					return nil
 				})
 			}
@@ -129,8 +149,8 @@ func TestV4PrivateGeneration(t *testing.T) {
 				return err
 			}))
 			require.NoError(t, page(pages[0]))
-			var conflict pb.MigrationV4Page
-			require.NoError(t, proto.Unmarshal(pages[0], &conflict))
+			var conflict v4.Page
+			require.NoError(t, testV4Codec.DecodePage(pages[0], &conflict))
 			conflict.OrderedEvents.Events = nil
 			empty := sha256.Sum256(nil)
 			conflict.EventDigest = empty[:]
@@ -138,7 +158,7 @@ func TestV4PrivateGeneration(t *testing.T) {
 			for _, raw := range pages[1:] {
 				require.NoError(t, page(raw))
 			}
-			bad := proto.CloneOf(seal)
+			bad := seal.Clone()
 			bad.EventCount++
 			require.Error(t, apply(func(tx context.Context, st RaftControlMetadataStore) error {
 				return s.stageSeal(tx, st, v4Wire(t, bad))
@@ -185,19 +205,19 @@ func TestV4MoveBackBeforeOwnershipPublication(t *testing.T) {
 	require.NoError(t, src.PutAt(ctx, key, []byte("base"), 10, 0))
 	require.NoError(t, src.PutAt(ctx, key, MarshalListMetaDelta(ListMetaDelta{LenDelta: 1}), 20, 0))
 	h := projectionHeader("d", "m", 12, 30)
-	h.JobId, h.OwnershipGeneration = 1, "second"
+	h.JobID, h.OwnershipGeneration = 1, "second"
 	second, _ := v4StageFixture(t, h)
 	limits := v4ProjectionLimits{ScanRows: 1, Rows: 1, KeyBytes: 1024, Bytes: 2048}
 	events, pages := projectionPages(t, src, h, limits)
 	require.Len(t, events, 2)
 	require.Equal(t, v4Absent, events[0].Kind)
-	require.Equal(t, uint64(20), events[0].OriginalTs)
+	require.Equal(t, uint64(20), events[0].OriginalTS)
 	seal, err := v4SourceSeal(t, second, src, limits)
 	require.NoError(t, err)
 	sealWire := v4Wire(t, seal)
 
-	h3 := proto.CloneOf(h)
-	h3.JobId, h3.OwnershipGeneration, h3.FencedCut = 2, "third", 50
+	h3 := h.Clone()
+	h3.JobID, h3.OwnershipGeneration, h3.FencedCut = 2, "third", 50
 	third, _ := v4StageFixture(t, h3)
 	for _, tc := range []struct {
 		name string
@@ -251,14 +271,14 @@ func TestV4MoveBackBeforeOwnershipPublication(t *testing.T) {
 func TestV4EmptyBracketRequiresSeal(t *testing.T) {
 	st := newMVCCStore()
 	h := projectionHeader("d", "m", 10, 30)
-	h.JobId, h.OwnershipGeneration = 1, "empty"
+	h.JobID, h.OwnershipGeneration = 1, "empty"
 	s, _ := v4StageFixture(t, h)
 	_, pages := projectionPages(t, st, h, v4ProjectionLimits{1, 1, 1024, 2048})
 	require.Len(t, pages, 1)
 	digest := sha256.Sum256(nil)
-	raw := v4Wire(t, &pb.MigrationV4Seal{HeaderDigest: s.headerDigest[:], TerminalSequence: 1, RangeEnd: s.end, StreamDigest: digest[:]})
-	oldHeader := proto.CloneOf(h)
-	oldHeader.JobId, oldHeader.OwnershipGeneration = 2, "prior"
+	raw := v4Wire(t, &v4.Seal{HeaderDigest: s.headerDigest[:], TerminalSequence: 1, RangeEnd: s.end, StreamDigest: digest[:]})
+	oldHeader := h.Clone()
+	oldHeader.JobID, oldHeader.OwnershipGeneration = 2, "prior"
 	old, _ := v4StageFixture(t, oldHeader)
 	prior := newMVCCStore()
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
@@ -305,7 +325,7 @@ func TestV4EncryptedRestartAndScanOrder(t *testing.T) {
 		require.NoError(t, source.PutAt(ctx, key, []byte("mask"), 25, 0))
 	}
 	h := projectionHeader("w", "z", 8, 30)
-	h.OwnershipGeneration, h.JobId = "return", 2
+	h.OwnershipGeneration, h.JobID = "return", 2
 	s, _ := v4StageFixture(t, h)
 	limits := v4ProjectionLimits{1, 1, 512, 1024}
 	_, pages := projectionPages(t, source, h, limits)
@@ -400,7 +420,7 @@ func TestV4RejectBrokenChainAndOmittedMask(t *testing.T) {
 	require.NoError(t, source.PutAt(ctx, key, MarshalListMetaDelta(ListMetaDelta{LenDelta: 1}), 20, 0))
 	require.NoError(t, source.PutAt(ctx, key, []byte("latest"), 30, 0))
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 1, "incoming"
+	h.JobID, h.OwnershipGeneration = 1, "incoming"
 	s, _ := v4StageFixture(t, h)
 	limits := v4ProjectionLimits{1, 1, 512, 1024}
 	_, pages := projectionPages(t, source, h, limits)
@@ -417,12 +437,12 @@ func TestV4RejectBrokenChainAndOmittedMask(t *testing.T) {
 	}
 	require.Error(t, stage(pages[1], sha256.Sum256(pages[1]))) // skipped first event
 	require.NoError(t, stage(pages[0], sha256.Sum256(pages[0])))
-	p := new(pb.MigrationV4Page)
-	require.NoError(t, proto.Unmarshal(pages[1], p))
-	p.PriorCursor.OriginalTs--
+	p := new(v4.Page)
+	require.NoError(t, testV4Codec.DecodePage(pages[1], p))
+	p.PriorCursor.OriginalTS--
 	bad := v4Wire(t, p)
 	require.Error(t, stage(bad, sha256.Sum256(bad)))
-	require.NoError(t, proto.Unmarshal(pages[1], p))
+	require.NoError(t, testV4Codec.DecodePage(pages[1], p))
 	require.Equal(t, v4Absent, p.OrderedEvents.Events[0].Kind)
 	p.OrderedEvents.Events = nil
 	digest := sha256.Sum256(nil)
@@ -434,7 +454,7 @@ func TestV4RejectBrokenChainAndOmittedMask(t *testing.T) {
 
 	// Even a self-consistent page that passes the scan charge must match
 	// the independent source seal before a private reader can open it.
-	require.NoError(t, proto.Unmarshal(pages[1], p))
+	require.NoError(t, testV4Codec.DecodePage(pages[1], p))
 	p.OrderedEvents.Events[0].Kind = v4Delete
 	digest = sha256.Sum256(v4Wire(t, p.OrderedEvents))
 	p.EventDigest = digest[:]
@@ -450,7 +470,7 @@ func TestV4RejectBrokenChainAndOmittedMask(t *testing.T) {
 func TestV4SourceSealReadsIndexedWrites(t *testing.T) {
 	ctx := t.Context()
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 7, "held"
+	h.JobID, h.OwnershipGeneration = 7, "held"
 	s, _ := v4StageFixture(t, h)
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	limits := v4ProjectionLimits{1, 1, 512, 1024}
@@ -481,7 +501,7 @@ func TestV4IndexedReplayRollbackAndProofRefresh(t *testing.T) {
 	ctx := t.Context()
 	src := newMVCCStore()
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 7, "held"
+	h.JobID, h.OwnershipGeneration = 7, "held"
 	original, header := v4StageFixture(t, h)
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	route := ExtractListUserKey(key)
@@ -494,11 +514,11 @@ func TestV4IndexedReplayRollbackAndProofRefresh(t *testing.T) {
 	seal, err := v4SourceSeal(t, original, src, limits)
 	require.NoError(t, err)
 	wire := v4Wire(t, seal)
-	refreshed, err := newV4Staging(v4Wire(t, &pb.MigrationV4AuthenticatedHeader{Header: h, AuthorityProof: []byte("fresh")}), verifyV4Fixture)
+	refreshed, err := newV4Staging(v4Wire(t, &v4.AuthenticatedHeader{Header: h, AuthorityProof: []byte("fresh")}), verifyV4Fixture)
 	require.NoError(t, err)
-	other := proto.CloneOf(h)
-	other.SourceHoldId = []byte("different")
-	swapped, err := newV4Staging(v4Wire(t, &pb.MigrationV4AuthenticatedHeader{Header: other, AuthorityProof: []byte("fresh")}), verifyV4Fixture)
+	other := h.Clone()
+	other.SourceHoldID = []byte("different")
+	swapped, err := newV4Staging(v4Wire(t, &v4.AuthenticatedHeader{Header: other, AuthorityProof: []byte("fresh")}), verifyV4Fixture)
 	require.NoError(t, err)
 	_, changedPages := projectionPages(t, src, other, limits)
 	for _, dst := range []projectionTestStore{newMVCCStore(), openTestMemComparableStore(t, pebbleLegacyKeys), openTestMemComparableStore(t, pebbleMemComparableKeys)} {
@@ -585,7 +605,7 @@ func TestV4IndexedReplayRollbackAndProofRefresh(t *testing.T) {
 func TestV4ControlAdmissionBeforeMutation(t *testing.T) {
 	src := newMVCCStore()
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 7, "held"
+	h.JobID, h.OwnershipGeneration = 7, "held"
 	s, _ := v4StageFixture(t, h)
 	require.NoError(t, src.PutAt(t.Context(), LegacyListMetaDeltaKey([]byte("x"), 20, 0), []byte("data"), 10, 0))
 	_, pages := projectionPages(t, src, h, v4ProjectionLimits{8, 8, 512, 1024})
@@ -627,7 +647,7 @@ func TestV4ControlBudgetRejectsLengthOverflow(t *testing.T) {
 func TestV4SealBudgetIncludesEntryOverlay(t *testing.T) {
 	src := newMVCCStore()
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 7, "held"
+	h.JobID, h.OwnershipGeneration = 7, "held"
 	s, _ := v4StageFixture(t, h)
 	limits := v4ProjectionLimits{8, 8, 512, 1024}
 	_, pages := projectionPages(t, src, h, limits)
@@ -695,15 +715,15 @@ func checkV4PrivateReads(t *testing.T, v *v4PrivateView, route, key []byte) {
 
 }
 
-func checkV4NextGeneration(t *testing.T, tx context.Context, v *v4PrivateView, h *pb.MigrationV4JobHeader, limits v4ProjectionLimits, events []*pb.MigrationV4Event, newStore func() projectionTestStore, route, key []byte) error {
+func checkV4NextGeneration(t *testing.T, tx context.Context, v *v4PrivateView, h *v4.JobHeader, limits v4ProjectionLimits, events []*v4.Event, newStore func() projectionTestStore, route, key []byte) error {
 	t.Helper()
-	h3 := proto.CloneOf(h)
-	h3.JobId, h3.OwnershipGeneration = 2, "third"
+	h3 := h.Clone()
+	h3.JobID, h3.OwnershipGeneration = 2, "third"
 	third, _ := v4StageFixture(t, h3)
 	rows, thirdPages := projectionPages(t, v, h3, limits)
 	require.Len(t, rows, len(events))
 	for i := range rows {
-		require.True(t, proto.Equal(rows[i], events[i]))
+		require.Equal(t, rows[i], events[i])
 	}
 	nextSeal, err := third.sourceSeal(tx, v, limits)
 	require.NoError(t, err)
@@ -746,8 +766,8 @@ func checkV4ReplayProgress(t *testing.T, tx context.Context, st RaftControlMetad
 	if i >= 4 {
 		require.Nil(t, p.NextCursor)
 	} else {
-		require.Equal(t, key, p.NextCursor.GetRawKey())
-		require.EqualValues(t, 10, p.NextCursor.GetOriginalTs())
+		require.Equal(t, key, p.NextCursor.Key())
+		require.EqualValues(t, 10, p.NextCursor.Timestamp())
 	}
 }
 
@@ -761,7 +781,7 @@ func TestV4PrivateScanAliasRoute(t *testing.T) {
 	require.NoError(t, src.PutAt(ctx, key, []byte("base"), 10, 0))
 	require.NoError(t, src.PutAt(ctx, key, delta, 20, 0))
 	h := projectionHeader("d", "z", 5, 30)
-	h.JobId, h.OwnershipGeneration = 1, "both"
+	h.JobID, h.OwnershipGeneration = 1, "both"
 	s, _ := v4StageFixture(t, h)
 	limits := v4ProjectionLimits{1, 1, 512, 1024}
 	_, pages := projectionPages(t, src, h, limits)
@@ -797,21 +817,21 @@ func TestV4PrivateScanAliasRoute(t *testing.T) {
 	}))
 }
 
-func (s *v4Staging) stagePage(ctx context.Context, st RaftControlMetadataStore, raw []byte, sourceDigest [32]byte) (*pb.MigrationV4PageAck, error) {
+func (s *v4Staging) stagePage(ctx context.Context, st RaftControlMetadataStore, raw []byte, sourceDigest [32]byte) (*v4.PageAck, error) {
 	// Private staging tests exercise storage and replay using fixture authority.
 	profile := func(context.Context, [32]byte) (MigrationV4PageLimits, error) {
 		return MigrationV4PageLimits{1 << 20, 1 << 20, 256 << 20, 256 << 20}, nil
 	}
 	evidence := func(context.Context, [32]byte, uint64, MigrationV4PageLimits) (MigrationV4PageEvidence, error) {
-		var page pb.MigrationV4Page
-		if err := pb.UnmarshalMigrationV4(raw, &page); err != nil {
+		var page v4.Page
+		if err := testV4Codec.DecodePage(raw, &page); err != nil {
 			return MigrationV4PageEvidence{}, err
 		}
 		proof := MigrationV4PageEvidence{Digest: sourceDigest}
 		events := page.OrderedEvents.Events
 		if next := page.NextCursor; next != nil && (len(events) == 0 ||
-			!bytes.Equal(events[len(events)-1].RawKey, next.RawKey) || events[len(events)-1].OriginalTs != next.OriginalTs) {
-			proof.Skipped = []*pb.MigrationV4Cursor{next}
+			!bytes.Equal(events[len(events)-1].RawKey, next.RawKey) || events[len(events)-1].OriginalTS != next.OriginalTS) {
+			proof.Skipped = []*v4.Cursor{next}
 		}
 		return proof, nil
 	}
@@ -823,7 +843,7 @@ func TestV4PageAdmissionUsesPointReads(t *testing.T) {
 	src := newMVCCStore()
 	dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 7, "held"
+	h.JobID, h.OwnershipGeneration = 7, "held"
 	job, _ := v4StageFixture(t, h)
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	require.NoError(t, src.PutAt(ctx, key, []byte("data"), 10, 0))

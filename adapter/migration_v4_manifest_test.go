@@ -13,8 +13,10 @@ import (
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -78,16 +80,17 @@ func TestMigrationV4ManifestTransfer(t *testing.T) {
 			profile := store.MigrationV4PageLimits{ScanRows: 32, Rows: 16, KeyBytes: 4096, Bytes: 8192}
 			authority := func(p *migrationV4OpenProof, desc *migrationV4Descriptor) store.MigrationV4TransferAuthority {
 				return store.MigrationV4TransferAuthority{
+					Codec:      migrationwire.Codec{},
 					Projection: desc.storeProjection(),
-					VerifyHeader: func(a *pb.MigrationV4AuthenticatedHeader) error {
-						_, err := validateMigrationV4Header(p, id, a.Header)
+					VerifyHeader: func(a *v4.AuthenticatedHeader) error {
+						_, err := validateMigrationV4Header(p, id, migrationwire.WireJobHeader(a.Header))
 						return err
 					},
 					PageProfile: func(context.Context, [32]byte) (store.MigrationV4PageLimits, error) { return profile, nil },
 				}
 			}
 			source := authority(sourceProof, d)
-			source.ResolveSource = func(context.Context, *pb.MigrationV4JobHeader) (store.MigrationV4SourceSelection, error) {
+			source.ResolveSource = func(context.Context, *v4.JobHeader) (store.MigrationV4SourceSelection, error) {
 				return store.MigrationV4SourceSelection{OrdinaryMVCC: true}, nil
 			}
 			var wire, seal []byte
@@ -100,7 +103,7 @@ func TestMigrationV4ManifestTransfer(t *testing.T) {
 				require.NoError(t, err)
 				end, err := session.SourceSeal()
 				require.NoError(t, err)
-				seal = manifestWire(t, end)
+				seal = manifestWire(t, migrationwire.WireSeal(end))
 				return nil
 			}))
 			var page pb.MigrationV4Page
@@ -133,7 +136,7 @@ func TestMigrationV4ManifestTransfer(t *testing.T) {
 				session, err := store.OpenMigrationV4Transfer(tx, dstMeta, d.header.TargetGroupId, header, profile, target)
 				require.NoError(t, err)
 				if entry.Family == distribution.MigrationFamilyTxnIntent {
-					conflict := &pb.MigrationV4Cursor{RawKey: expected[entry.Family], OriginalTs: 20}
+					conflict := &v4.Cursor{RawKey: expected[entry.Family], OriginalTS: 20}
 					evidence.Skipped = append(evidence.Skipped, conflict)
 					_, err = session.StagePage(wire, evidence.Digest)
 					require.Error(t, err)
@@ -230,18 +233,19 @@ func exportManifestAt(t *testing.T, src store.MVCCStore, p *migrationV4OpenProof
 	header := manifestWire(t, &pb.MigrationV4AuthenticatedHeader{Header: d.header, AuthorityProof: []byte("fixture")})
 	profile := store.MigrationV4PageLimits{ScanRows: scanRows, Rows: 4, KeyBytes: 512, Bytes: 4096}
 	auth := store.MigrationV4TransferAuthority{
+		Codec:      migrationwire.Codec{},
 		Projection: d.storeProjection(),
-		VerifyHeader: func(a *pb.MigrationV4AuthenticatedHeader) error {
-			_, err := validateMigrationV4Header(p, id, a.Header)
+		VerifyHeader: func(a *v4.AuthenticatedHeader) error {
+			_, err := validateMigrationV4Header(p, id, migrationwire.WireJobHeader(a.Header))
 			return err
 		},
-		ResolveSource: func(context.Context, *pb.MigrationV4JobHeader) (store.MigrationV4SourceSelection, error) {
+		ResolveSource: func(context.Context, *v4.JobHeader) (store.MigrationV4SourceSelection, error) {
 			return store.MigrationV4SourceSelection{OrdinaryMVCC: true}, nil
 		},
 		PageProfile: func(context.Context, [32]byte) (store.MigrationV4PageLimits, error) { return profile, nil },
 	}
 	var evidence store.MigrationV4PageEvidence
-	var seal *pb.MigrationV4Seal
+	var seal *v4.Seal
 	var wire []byte
 	meta := testutil.RequireType[store.RaftControlMetadataStore](t, src)
 	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, src).ApplyRaftEntry(t.Context(), index, func(tx context.Context) error {
@@ -254,7 +258,7 @@ func exportManifestAt(t *testing.T, src store.MVCCStore, p *migrationV4OpenProof
 	}))
 	var page pb.MigrationV4Page
 	require.NoError(t, pb.UnmarshalMigrationV4(wire, &page))
-	return &page, evidence, seal
+	return &page, evidence, migrationwire.WireSeal(seal)
 }
 
 func TestMigrationV4UndecodableBucketMetaAndCommit(t *testing.T) {
@@ -324,9 +328,10 @@ func TestMigrationV4PostCutOtherRouteRetryAfterRestart(t *testing.T) {
 	header := manifestWire(t, &pb.MigrationV4AuthenticatedHeader{Header: d.header, AuthorityProof: []byte("fixture")})
 	profile := store.MigrationV4PageLimits{ScanRows: 1, Rows: 4, KeyBytes: 512, Bytes: 4096}
 	auth := store.MigrationV4TransferAuthority{
+		Codec:      migrationwire.Codec{},
 		Projection: d.storeProjection(),
-		VerifyHeader: func(a *pb.MigrationV4AuthenticatedHeader) error {
-			_, err := validateMigrationV4Header(p, uint64(family), a.Header)
+		VerifyHeader: func(a *v4.AuthenticatedHeader) error {
+			_, err := validateMigrationV4Header(p, uint64(family), migrationwire.WireJobHeader(a.Header))
 			return err
 		},
 		PageProfile: func(context.Context, [32]byte) (store.MigrationV4PageLimits, error) { return profile, nil },

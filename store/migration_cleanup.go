@@ -5,6 +5,7 @@ import (
 	"context"
 	"math"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -177,7 +178,7 @@ func (s *pebbleStore) replayPhysicalCleanup(ctx context.Context, opts CleanupVer
 }
 
 // ErrMigrationCleanupCutover fences new cleanup until replicated job authority is available.
-var ErrMigrationCleanupCutover = errors.Wrap(ErrMigrationOwnership, "cleanup requires durable cutover or abandonment")
+var ErrMigrationCleanupCutover = raftbootstrap.ErrMigrationCleanupCutover
 
 const stagingNamespace = "!dist|migstage|"
 

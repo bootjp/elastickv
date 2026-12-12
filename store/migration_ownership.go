@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"sort"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
 
 var migrationOwnershipMetaKeyBytes = []byte("!migstage|ownership")
 
-var ErrMigrationOwnership = errors.New("migration ownership evidence mismatch; retry attestation")
+var ErrMigrationOwnership = raftbootstrap.ErrMigrationOwnership
 
 type MigrationOwnershipRole uint8
 

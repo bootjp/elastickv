@@ -47,19 +47,25 @@ overlay("kv/redis_fence_gc_worker.go", [
 overlay("store/redis_fence_gc.go", [
     ('\t"math"\n', '\t"math"\n\t"log/slog"\n'),
     ("""\tfor _, candidate := range candidates {
-\t\tif candidate.CommitTS > min(retainedTS, progress.ReadFloor) {""",
-     """var reclaimed [][]byte
-    for _, candidate := range candidates {
-        before := batch.Len()
-        if candidate.CommitTS > min(retainedTS, progress.ReadFloor) {"""),
-    ("""return err
+\t\tif candidate.CommitTS > floor {
+\t\t\tcontinue
+\t\t}
+\t\tif _, err := s.addRetiredInternalRecordHistoryDeletes(ctx, batch, InternalRecordTombstone(candidate), internalRecordRedisFence); err != nil {
+\t\t\treturn err
 \t\t}
 \t}
 \tif batch.Empty() {
 \t\treturn nil
 \t}
 \treturn errors.WithStack(batch.Commit(pebble.Sync))""",
-     """return err
+     """    var reclaimed [][]byte
+    for _, candidate := range candidates {
+        if candidate.CommitTS > floor {
+            continue
+        }
+        before := batch.Len()
+        if _, err := s.addRetiredInternalRecordHistoryDeletes(ctx, batch, InternalRecordTombstone(candidate), internalRecordRedisFence); err != nil {
+            return err
         }
         if batch.Len() > before {
             reclaimed = append(reclaimed, candidate.Key)

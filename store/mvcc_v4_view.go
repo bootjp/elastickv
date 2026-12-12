@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 )
 
@@ -70,7 +70,7 @@ func (s *v4Staging) openSealedSource(ctx context.Context, st RaftControlMetadata
 	return &v4PrivateView{s, ctx, st, count}, nil
 }
 
-func (s *v4Staging) readPrivateSeal(ctx context.Context, st RaftControlMetadataStore) (*pb.MigrationV4Seal, error) {
+func (s *v4Staging) readPrivateSeal(ctx context.Context, st RaftControlMetadataStore) (*v4.Seal, error) {
 	if v4IndexedScope(ctx, st) == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
@@ -78,14 +78,14 @@ func (s *v4Staging) readPrivateSeal(ctx context.Context, st RaftControlMetadataS
 	if err != nil {
 		return nil, err
 	}
-	var seal pb.MigrationV4Seal
-	if err = pb.UnmarshalMigrationV4(b, &seal); err != nil {
+	var seal v4.Seal
+	if err = s.codec.DecodeSeal(b, &seal); err != nil {
 		return nil, errors.Wrap(err, "decode private view seal")
 	}
 	return &seal, nil
 }
 
-func (v *v4PrivateView) eventPage(slot uint64) (*pb.MigrationV4Page, error) {
+func (v *v4PrivateView) eventPage(slot uint64) (*v4.Page, error) {
 	if v4IndexedScope(v.ctx, v.st) == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
@@ -116,7 +116,7 @@ func (v *v4PrivateView) seek(key []byte, ts uint64) (uint64, error) {
 		events := p.OrderedEvents.Events
 		c := events[len(events)-1]
 		cmp := bytes.Compare(c.RawKey, key)
-		if cmp < 0 || cmp == 0 && c.OriginalTs > ts {
+		if cmp < 0 || cmp == 0 && c.OriginalTS > ts {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -125,7 +125,7 @@ func (v *v4PrivateView) seek(key []byte, ts uint64) (uint64, error) {
 	return lo, nil
 }
 
-func (v *v4PrivateView) point(route, key []byte, ts uint64) (*pb.MigrationV4Event, error) {
+func (v *v4PrivateView) point(route, key []byte, ts uint64) (*v4.Event, error) {
 	if v4IndexedScope(v.ctx, v.st) == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
@@ -141,7 +141,7 @@ func (v *v4PrivateView) point(route, key []byte, ts uint64) (*pb.MigrationV4Even
 	return v.findPoint(route, key, ts)
 }
 
-func (v *v4PrivateView) findPoint(route, key []byte, ts uint64) (*pb.MigrationV4Event, error) {
+func (v *v4PrivateView) findPoint(route, key []byte, ts uint64) (*v4.Event, error) {
 	seq, err := v.seek(key, ts)
 	if err != nil {
 		return nil, err
@@ -156,11 +156,11 @@ func (v *v4PrivateView) findPoint(route, key []byte, ts uint64) (*pb.MigrationV4
 			if cmp > 0 {
 				return nil, ErrKeyNotFound
 			}
-			if cmp == 0 && e.OriginalTs <= ts {
+			if cmp == 0 && e.OriginalTS <= ts {
 				return v4RouteEvent(route, e)
 			}
 		}
-		if seq == v.pages || bytes.Compare(p.NextCursor.GetRawKey(), key) > 0 {
+		if seq == v.pages || bytes.Compare(p.NextCursor.Key(), key) > 0 {
 			return nil, ErrKeyNotFound
 		}
 		seq++
@@ -172,7 +172,7 @@ func v4RouteMatches(route, key []byte) bool {
 	return route != nil && delta != nil && (bytes.Equal(route, delta) || bytes.Equal(route, ExtractListUserKey(key)))
 }
 
-func v4RouteEvent(route []byte, e *pb.MigrationV4Event) (*pb.MigrationV4Event, error) {
+func v4RouteEvent(route []byte, e *v4.Event) (*v4.Event, error) {
 	if e.Kind == v4Absent {
 		return nil, ErrKeyNotFound
 	}
@@ -187,7 +187,7 @@ func (v *v4PrivateView) record(route, key []byte, ts uint64) (VersionedValue, er
 	if err != nil {
 		return VersionedValue{}, err
 	}
-	return VersionedValue{TS: e.OriginalTs, Value: e.Payload, ExpireAt: e.ExpireAt, Tombstone: e.Kind == v4Delete}, nil
+	return VersionedValue{TS: e.OriginalTS, Value: e.Payload, ExpireAt: e.ExpireAt, Tombstone: e.Kind == v4Delete}, nil
 }
 
 // Scan visits one logical route. Reverse page traversal sees older versions
@@ -339,7 +339,7 @@ func (sc *raftEntryScope) activeV4Scope() bool {
 	return sc != nil && !sc.closed && sc.failed == nil && sc.appliedIndex != 0 && !sc.controlOnly
 }
 
-func v4ValueRoute(e *pb.MigrationV4Event) []byte {
+func v4ValueRoute(e *v4.Event) []byte {
 	if IsListMetaDeltaValue(e.Payload) {
 		return ExtractLegacyListUserKeyFromDelta(e.RawKey)
 	}
@@ -351,7 +351,35 @@ type v4RouteScan struct {
 	ts                uint64
 	reverse, keysOnly bool
 	emit              func([]byte, VersionedValue) error
-	candidate         *pb.MigrationV4Event
+	candidate         *v4.Event
+	candidateValue    v4.Event
+	candidateMatches  bool
+}
+
+func (s *v4RouteScan) ownCandidate() {
+	if s.candidate == nil || s.candidate == &s.candidateValue {
+		return
+	}
+	s.candidateValue = *s.candidate
+	s.candidateValue.RawKey = bytes.Clone(s.candidate.RawKey)
+	if s.keysOnly {
+		s.candidateValue.Payload = nil
+	} else {
+		s.candidateValue.Payload = bytes.Clone(s.candidate.Payload)
+	}
+	s.candidate = &s.candidateValue
+}
+
+func (s *v4RouteScan) selectCandidate(e *v4.Event) {
+	s.candidate = e
+	s.candidateMatches = s.keysOnly && e.Kind == v4Value && bytes.Equal(s.route, v4ValueRoute(e))
+}
+
+func (s *v4RouteScan) matchesCandidate(e *v4.Event, cached bool) bool {
+	if s.keysOnly {
+		return cached
+	}
+	return bytes.Equal(s.route, v4ValueRoute(e))
 }
 
 func (s *v4RouteScan) flush() error {
@@ -359,22 +387,29 @@ func (s *v4RouteScan) flush() error {
 		return nil
 	}
 	e := s.candidate
+	matches := s.candidateMatches
 	s.candidate = nil
+	s.candidateMatches = false
 	if e.Kind != v4Value || e.ExpireAt != 0 && e.ExpireAt <= s.ts {
 		return nil
 	}
 	// A newer value on the other alias masks older values for this route.
-	if !bytes.Equal(s.route, v4ValueRoute(e)) {
+	if !s.matchesCandidate(e, matches) {
 		return nil
 	}
-	row := VersionedValue{TS: e.OriginalTs, ExpireAt: e.ExpireAt}
+	row := VersionedValue{TS: e.OriginalTS, ExpireAt: e.ExpireAt}
 	if !s.keysOnly {
 		row.Value = e.Payload
 	}
-	return s.emit(e.RawKey, row)
+	key := e.RawKey
+	if e != &s.candidateValue {
+		key = bytes.Clone(key)
+		row.Value = bytes.Clone(row.Value)
+	}
+	return s.emit(key, row)
 }
 
-func (s *v4RouteScan) visitPage(events []*pb.MigrationV4Event) error {
+func (s *v4RouteScan) visitPage(events []*v4.Event) error {
 	for i := range events {
 		n := i
 		if s.reverse {
@@ -390,19 +425,20 @@ func (s *v4RouteScan) visitPage(events []*pb.MigrationV4Event) error {
 			}
 		}
 		if s.candidate == nil || s.reverse {
-			s.candidate = e
+			s.selectCandidate(e)
 		}
 	}
+	s.ownCandidate()
 	return nil
 }
 
-func visitV4ViewPage(page *pb.MigrationV4Page, key []byte, ts uint64, hasCursor bool, skip *[]byte, visit v4ProjectionVisit) (bool, error) {
+func visitV4ViewPage(page *v4.Page, key []byte, ts uint64, hasCursor bool, skip *[]byte, visit v4ProjectionVisit) (bool, error) {
 	for _, e := range page.OrderedEvents.Events {
 		cmp := bytes.Compare(e.RawKey, key)
-		if cmp < 0 || cmp == 0 && hasCursor && e.OriginalTs >= ts || bytes.Equal(*skip, e.RawKey) {
+		if cmp < 0 || cmp == 0 && hasCursor && e.OriginalTS >= ts || bytes.Equal(*skip, e.RawKey) {
 			continue
 		}
-		row := v4SourceVersion{MVCCVersion: MVCCVersion{Key: e.RawKey, Value: e.Payload, CommitTS: e.OriginalTs, Tombstone: e.Kind == v4Delete, ExpireAt: e.ExpireAt}, scopedAbsent: e.Kind == v4Absent}
+		row := v4SourceVersion{MVCCVersion: MVCCVersion{Key: e.RawKey, Value: e.Payload, CommitTS: e.OriginalTS, Tombstone: e.Kind == v4Delete, ExpireAt: e.ExpireAt}, scopedAbsent: e.Kind == v4Absent}
 		next, stop, err := visit(row, versionRetirementState{})
 		if err != nil || stop {
 			return true, err
@@ -421,6 +457,6 @@ func (v *v4PrivateView) coversProjection(p *v4AliasProjection) bool {
 	return len(v.routeEnd) == 0 || len(p.routeEnd) > 0 && bytes.Compare(p.routeEnd, v.routeEnd) <= 0
 }
 
-func (s *v4RouteScan) includes(e *pb.MigrationV4Event) bool {
-	return e.OriginalTs <= s.ts && bytes.Compare(e.RawKey, s.start) >= 0 && !pastScanEnd(e.RawKey, s.end) && v4RouteMatches(s.route, e.RawKey)
+func (s *v4RouteScan) includes(e *v4.Event) bool {
+	return e.OriginalTS <= s.ts && bytes.Compare(e.RawKey, s.start) >= 0 && !pastScanEnd(e.RawKey, s.end) && v4RouteMatches(s.route, e.RawKey)
 }

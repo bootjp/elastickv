@@ -8,9 +8,8 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/s3keys"
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 )
 
 type projectionTestStore interface {
@@ -24,10 +23,10 @@ func TestV4ProjectionReclaimedDecision(t *testing.T) {
 	key := binary.BigEndian.AppendUint64(append(bytes.Clone(prefix), 'k'), 10)
 	decision := InternalRecordTombstone{Key: key, CommitTS: 20}
 	h := ordinaryManifestHeader()
-	h.BracketId, h.HistoryFloor = 3, 30 // txn commit, cut 40
+	h.BracketID, h.HistoryFloor = 3, 30 // txn commit, cut 40
 	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
 	h.PhysicalStart, h.PhysicalEnd = prefix, PrefixScanEnd(prefix)
-	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
+	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
 		return bytes.Equal(k, key), nil
 	}})
 	require.NoError(t, err)
@@ -97,10 +96,10 @@ func TestV4ProjectionDecisionMarkerScanBudget(t *testing.T) {
 		return st.StageTxnDecisionGCState(tx, TxnDecisionGCState{Groups: []uint64{2}, Floor: 20, DrainedIndex: 2, RetiredIndex: 3})
 	}))
 	h := ordinaryManifestHeader()
-	h.BracketId, h.HistoryFloor = 3, 30
+	h.BracketID, h.HistoryFloor = 3, 30
 	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
 	h.PhysicalStart, h.PhysicalEnd = prefix, PrefixScanEnd(prefix)
-	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func([]byte) (bool, error) {
+	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func([]byte) (bool, error) {
 		t.Fatal("certified marker reached the selector")
 		return false, nil
 	}})
@@ -128,10 +127,10 @@ func TestV4ProjectionReclaimedRedisFence(t *testing.T) {
 	key := []byte("!redis|txn-wide-set|k")
 	candidates := []RedisFenceRetirement{{Key: key, CommitTS: 20}}
 	h := ordinaryManifestHeader()
-	h.BracketId, h.HistoryFloor = 12, 30 // Redis legacy bracket, cut 40.
+	h.BracketID, h.HistoryFloor = 12, 30 // Redis legacy bracket, cut 40.
 	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
 	h.PhysicalStart, h.PhysicalEnd = []byte("!redis|"), PrefixScanEnd([]byte("!redis|"))
-	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
+	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
 		return bytes.Equal(k, key), nil
 	}})
 	require.NoError(t, err)
@@ -191,7 +190,7 @@ func TestV4ProjectionResumesAcrossLocalBlobs(t *testing.T) {
 	left, right := []byte("!s3|a"), PrefixScanEnd(prefix)
 	h := ordinaryManifestHeader()
 	h.PhysicalStart, h.PhysicalEnd = left, PrefixScanEnd(right)
-	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func(key []byte) (bool, error) {
+	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func(key []byte) (bool, error) {
 		require.False(t, bytes.HasPrefix(key, prefix))
 		return true, nil
 	}})
@@ -202,7 +201,7 @@ func TestV4ProjectionResumesAcrossLocalBlobs(t *testing.T) {
 		for _, key := range [][]byte{left, local, right} {
 			require.NoError(t, src.PutAt(t.Context(), key, []byte("v"), 20, 0))
 		}
-		var prior *pb.MigrationV4Cursor
+		var prior *v4.Cursor
 		for i, key := range [][]byte{left, right} {
 			page, err := p.page(t.Context(), src, uint64(i+1), prior, limits)
 			require.NoError(t, err)
@@ -213,7 +212,7 @@ func TestV4ProjectionResumesAcrossLocalBlobs(t *testing.T) {
 		page, err := p.page(t.Context(), src, 3, prior, limits)
 		require.NoError(t, err)
 		require.True(t, page.Terminal)
-		_, err = p.page(t.Context(), src, 2, &pb.MigrationV4Cursor{RawKey: local, OriginalTs: 20}, limits)
+		_, err = p.page(t.Context(), src, 2, &v4.Cursor{RawKey: local, OriginalTS: 20}, limits)
 		require.ErrorIs(t, err, ErrInvalidExportCursor)
 	}
 }
@@ -228,25 +227,25 @@ func TestV4ProjectionRejectsMalformedZeroSlot(t *testing.T) {
 	}
 }
 
-func projectionHeader(start, end string, floor, cut uint64) *pb.MigrationV4JobHeader {
+func projectionHeader(start, end string, floor, cut uint64) *v4.JobHeader {
 	prefix := []byte(LegacyListMetaDeltaPrefix)
-	return &pb.MigrationV4JobHeader{BracketId: 43, DescriptorDigest: make([]byte, sha256.Size), PhysicalStart: prefix, PhysicalEnd: PrefixScanEnd(prefix), RouteStart: []byte(start), RouteEnd: []byte(end), HistoryFloor: floor, FencedCut: cut}
+	return &v4.JobHeader{BracketID: 43, DescriptorDigest: make([]byte, sha256.Size), PhysicalStart: prefix, PhysicalEnd: PrefixScanEnd(prefix), RouteStart: []byte(start), RouteEnd: []byte(end), HistoryFloor: floor, FencedCut: cut}
 }
 
-func projectionPages(t *testing.T, s v4ProjectionSource, h *pb.MigrationV4JobHeader, limits v4ProjectionLimits) ([]*pb.MigrationV4Event, [][]byte) {
+func projectionPages(t *testing.T, s v4ProjectionSource, h *v4.JobHeader, limits v4ProjectionLimits) ([]*v4.Event, [][]byte) {
 	t.Helper()
-	p, err := newV4AliasProjection(h)
+	p, err := newV4Projection(testV4Codec, h, nil)
 	require.NoError(t, err)
-	var prior *pb.MigrationV4Cursor
-	var events []*pb.MigrationV4Event
+	var prior *v4.Cursor
+	var events []*v4.Event
 	var pages [][]byte
 	for seq := uint64(1); seq <= 100; seq++ {
 		page, err := p.page(t.Context(), s, seq, prior, limits)
 		require.NoError(t, err)
-		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(page)
+		raw, err := testV4Codec.EncodePage(page)
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(raw), limits.Bytes)
-		require.NoError(t, pb.UnmarshalMigrationV4(raw, &pb.MigrationV4Page{}))
+		require.NoError(t, testV4Codec.DecodePage(raw, &v4.Page{}))
 		pages = append(pages, raw)
 		events = append(events, page.OrderedEvents.Events...)
 		if page.Terminal {
@@ -269,7 +268,7 @@ func TestV4ProjectionSecondSplit(t *testing.T) {
 		rows, _ := projectionPages(t, s, projectionHeader("m", "z", 5, 30), limits)
 		require.Len(t, rows, 2)
 		require.Equal(t, v4Value, rows[0].Kind)
-		require.Equal(t, uint64(20), rows[0].OriginalTs)
+		require.Equal(t, uint64(20), rows[0].OriginalTS)
 		require.Equal(t, delta, rows[0].Payload)
 		require.Equal(t, v4Absent, rows[1].Kind)
 		// The first transfer retired the delta on the source. Its physical
@@ -286,10 +285,10 @@ func TestV4ProjectionSecondSplit(t *testing.T) {
 		require.Equal(t, v4Absent, rows[0].Kind)
 		require.Nil(t, rows[0].Payload)
 		require.Zero(t, rows[0].ExpireAt)
-		require.Equal(t, uint64(20), rows[0].OriginalTs)
+		require.Equal(t, uint64(20), rows[0].OriginalTS)
 		require.Equal(t, v4Value, rows[1].Kind)
 		require.Equal(t, base, rows[1].Payload)
-		require.Equal(t, uint64(10), rows[1].OriginalTs)
+		require.Equal(t, uint64(10), rows[1].OriginalTS)
 		for _, page := range pages {
 			require.False(t, bytes.Contains(page, delta))
 		}
@@ -317,15 +316,15 @@ func TestV4ProjectionCommonAnchorAndResume(t *testing.T) {
 		}
 		rows, pages := projectionPages(t, s, projectionHeader("d", "m", 12, 50), limits)
 		require.Len(t, pages, 5) // four events and exhaustion
-		first := &pb.MigrationV4Page{}
-		require.NoError(t, proto.Unmarshal(pages[0], first))
+		first := &v4.Page{}
+		require.NoError(t, testV4Codec.DecodePage(pages[0], first))
 		require.Len(t, first.OrderedEvents.Events, 1)
 		require.Equal(t, key, first.NextCursor.RawKey)
-		require.Equal(t, uint64(40), first.NextCursor.OriginalTs)
+		require.Equal(t, uint64(40), first.NextCursor.OriginalTS)
 		require.Len(t, rows, 4)
-		for j, kind := range []pb.MigrationV4EventKind{v4Delete, v4Value, v4Absent, v4Value} {
+		for j, kind := range []v4.EventKind{v4Delete, v4Value, v4Absent, v4Value} {
 			require.Equal(t, kind, rows[j].Kind)
-			require.Equal(t, uint64(40-10*j), rows[j].OriginalTs)
+			require.Equal(t, uint64(40-10*j), rows[j].OriginalTS)
 		}
 		require.Nil(t, rows[0].Payload)
 		require.Equal(t, []byte{}, rows[1].Payload)
@@ -347,7 +346,7 @@ func TestV4ProjectionBudgetsAndScope(t *testing.T) {
 		require.NoError(t, s.PutAt(ctx, key, value, ts, 0))
 	}
 	h := projectionHeader("d", "m", 5, 20)
-	p, err := newV4AliasProjection(h)
+	p, err := newV4Projection(testV4Codec, h, nil)
 	require.NoError(t, err)
 	limits := v4ProjectionLimits{ScanRows: 10, Rows: 10, KeyBytes: 512, Bytes: 410}
 	rows, pages := projectionPages(t, s, h, limits)
@@ -361,10 +360,10 @@ func TestV4ProjectionBudgetsAndScope(t *testing.T) {
 	limits.KeyBytes = len(key) - 1
 	_, err = p.page(ctx, s, 1, nil, limits)
 	require.ErrorIs(t, err, ErrInvalidExportBudget)
-	_, err = p.page(ctx, s, 2, &pb.MigrationV4Cursor{RawKey: []byte("outside"), OriginalTs: 10}, limits)
+	_, err = p.page(ctx, s, 2, &v4.Cursor{RawKey: []byte("outside"), OriginalTS: 10}, limits)
 	require.ErrorIs(t, err, ErrInvalidExportCursor)
 	h.PhysicalStart = nil
-	_, err = newV4AliasProjection(h)
+	_, err = newV4Projection(testV4Codec, h, nil)
 	require.ErrorIs(t, err, ErrMigrationOwnership)
 }
 
@@ -385,12 +384,12 @@ func TestV4ProjectionSparseRange(t *testing.T) {
 		require.Equal(t, key, rows[0].RawKey)
 		require.Equal(t, delta, rows[0].Payload)
 		require.Len(t, pages, 1)
-		first := &pb.MigrationV4Page{}
-		require.NoError(t, proto.Unmarshal(pages[0], first))
+		first := &v4.Page{}
+		require.NoError(t, testV4Codec.DecodePage(pages[0], first))
 		require.True(t, first.Terminal)
 		require.NotContains(t, string(pages[0]), string(other))
 		require.NoError(t, s.Compact(ctx, 15))
-		p, err := newV4AliasProjection(h)
+		p, err := newV4Projection(testV4Codec, h, nil)
 		require.NoError(t, err)
 		_, err = p.page(ctx, s, 1, nil, v4ProjectionLimits{ScanRows: 2, Rows: 2, KeyBytes: 1024, Bytes: 1024})
 		require.ErrorIs(t, err, ErrReadTSCompacted)
@@ -400,14 +399,14 @@ func TestV4ProjectionSparseRange(t *testing.T) {
 // A future scoped history reader supplies this transition after selecting the
 // source generation. No target namespace or serving path is needed here.
 func TestV4ProjectionResolvedBarrier(t *testing.T) {
-	p, err := newV4AliasProjection(projectionHeader("d", "m", 12, 40))
+	p, err := newV4Projection(testV4Codec, projectionHeader("d", "m", 12, 40), nil)
 	require.NoError(t, err)
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	row := v4SourceVersion{MVCCVersion: MVCCVersion{Key: key, CommitTS: 20}, scopedAbsent: true}
 	event, err := p.event(row, versionRetirementState{})
 	require.NoError(t, err)
 	require.Equal(t, v4Absent, event.Kind)
-	require.Equal(t, uint64(20), event.OriginalTs)
+	require.Equal(t, uint64(20), event.OriginalTS)
 	require.Nil(t, event.Payload)
 	require.Zero(t, event.ExpireAt)
 }

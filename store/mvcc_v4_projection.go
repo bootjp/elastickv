@@ -7,24 +7,22 @@ import (
 	"sort"
 
 	"github.com/bootjp/elastickv/internal/s3keys"
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
-	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
-	v4Value  = pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE
-	v4Delete = pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_DELETE
-	v4Absent = pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_ABSENT
+	v4Value  = v4.Value
+	v4Delete = v4.Delete
+	v4Absent = v4.Absent
 )
 
 // MigrationV4BracketProjection binds a participant's locally derived catalog
 // selector to its exact header. The alias uses value-dependent routing in the
 // store. All other export brackets require SelectKey on both participants.
 type MigrationV4BracketProjection struct {
-	Header    *pb.MigrationV4JobHeader
+	Header    *v4.JobHeader
 	SelectKey func([]byte) (bool, error)
 }
 
@@ -32,43 +30,40 @@ const v4LegacyAliasBracket = 43 // distribution.MigrationFamilyLegacyListMetaDel
 
 // v4AliasProjection also carries the planner selector for ordinary brackets.
 type v4AliasProjection struct {
+	codec                            v4.Codec
 	start, end, routeStart, routeEnd []byte
 	floor, cut                       uint64
 	headerDigest                     [sha256.Size]byte
 	selectKey                        func([]byte) (bool, error)
 }
 
-func newV4AliasProjection(h *pb.MigrationV4JobHeader) (*v4AliasProjection, error) {
-	return newV4Projection(h, nil)
-}
-
-func newV4Projection(h *pb.MigrationV4JobHeader, local *MigrationV4BracketProjection) (*v4AliasProjection, error) {
+func newV4Projection(codec v4.Codec, h *v4.JobHeader, local *MigrationV4BracketProjection) (*v4AliasProjection, error) {
 	if !validV4ProjectionScope(h) {
 		return nil, ErrMigrationOwnership
 	}
-	if local != nil && !proto.Equal(local.Header, h) {
+	if local != nil && !codec.EqualJobHeaders(local.Header, h) {
 		return nil, ErrMigrationOwnership
 	}
 	selectKey, err := local.selector(h)
 	if err != nil {
 		return nil, err
 	}
-	wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(h)
+	wire, err := codec.EncodeJobHeader(h)
 	if err != nil {
 		return nil, errors.Wrap(err, "marshal projection header")
 	}
-	return &v4AliasProjection{start: bytes.Clone(h.PhysicalStart), end: bytes.Clone(h.PhysicalEnd), selectKey: selectKey,
+	return &v4AliasProjection{codec: codec, start: bytes.Clone(h.PhysicalStart), end: bytes.Clone(h.PhysicalEnd), selectKey: selectKey,
 		routeStart: bytes.Clone(h.RouteStart), routeEnd: bytes.Clone(h.RouteEnd),
 		floor: h.HistoryFloor, cut: h.FencedCut, headerDigest: sha256.Sum256(wire)}, nil
 }
 
-func validV4ProjectionScope(h *pb.MigrationV4JobHeader) bool {
+func validV4ProjectionScope(h *v4.JobHeader) bool {
 	return h != nil && len(h.DescriptorDigest) == sha256.Size && h.HistoryFloor > 0 && h.HistoryFloor <= h.FencedCut &&
 		(len(h.RouteEnd) == 0 || bytes.Compare(h.RouteStart, h.RouteEnd) < 0)
 }
 
-func (local *MigrationV4BracketProjection) selector(h *pb.MigrationV4JobHeader) (func([]byte) (bool, error), error) {
-	if h.BracketId == v4LegacyAliasBracket {
+func (local *MigrationV4BracketProjection) selector(h *v4.JobHeader) (func([]byte) (bool, error), error) {
+	if h.BracketID == v4LegacyAliasBracket {
 		start := []byte(LegacyListMetaDeltaPrefix)
 		if !bytes.Equal(h.PhysicalStart, start) || !bytes.Equal(h.PhysicalEnd, PrefixScanEnd(start)) || local != nil && local.SelectKey != nil {
 			return nil, ErrMigrationOwnership
@@ -106,7 +101,7 @@ func (p *v4AliasProjection) aliases(key []byte, ts uint64) (baseOwned, deltaOwne
 
 // A tombstone applies to both interpretations. A non-tombstone empty value
 // belongs to the base interpretation, even if the decoder returned nil bytes.
-func (p *v4AliasProjection) event(row v4SourceVersion, state versionRetirementState) (*pb.MigrationV4Event, error) {
+func (p *v4AliasProjection) event(row v4SourceVersion, state versionRetirementState) (*v4.Event, error) {
 	baseOwned, deltaOwned, err := p.selectedRoutes(row.Key, row.CommitTS)
 	if err != nil {
 		return nil, err
@@ -114,7 +109,7 @@ func (p *v4AliasProjection) event(row v4SourceVersion, state versionRetirementSt
 	if !baseOwned && !deltaOwned {
 		return nil, nil
 	}
-	e := &pb.MigrationV4Event{RawKey: row.Key, OriginalTs: row.CommitTS, Kind: v4Absent}
+	e := &v4.Event{RawKey: row.Key, OriginalTS: row.CommitTS, Kind: v4Absent}
 	if row.scopedAbsent {
 		return e, nil
 	}
@@ -146,8 +141,8 @@ func (p *v4AliasProjection) selectedRoutes(key []byte, ts uint64) (base, delta b
 	return owned, owned, err
 }
 
-func (p *v4AliasProjection) acceptsEvent(e *pb.MigrationV4Event) bool {
-	base, delta, err := p.selectedRoutes(e.RawKey, e.OriginalTs)
+func (p *v4AliasProjection) acceptsEvent(e *v4.Event) bool {
+	base, delta, err := p.selectedRoutes(e.RawKey, e.OriginalTS)
 	if err != nil {
 		return false
 	}
@@ -167,7 +162,7 @@ func (p *v4AliasProjection) containsPosition(key []byte) bool {
 // The canonical decoder has already checked ordering, event payloads, and
 // cursor presence. Both new pages and durable pages must agree with this
 // participant's physical interval, route ownership and retained anchor.
-func (p *v4AliasProjection) validateProjectedPage(page *pb.MigrationV4Page) error {
+func (p *v4AliasProjection) validateProjectedPage(page *v4.Page) error {
 	if !bytes.Equal(page.HeaderDigest, p.headerDigest[:]) {
 		return errV4Stream
 	}
@@ -177,29 +172,29 @@ func (p *v4AliasProjection) validateProjectedPage(page *pb.MigrationV4Page) erro
 	return p.validateProjectedEvents(page)
 }
 
-func (p *v4AliasProjection) containsCursor(c *pb.MigrationV4Cursor) bool {
+func (p *v4AliasProjection) containsCursor(c *v4.Cursor) bool {
 	if c == nil {
 		return true
 	}
-	base, delta, err := p.selectedRoutes(c.RawKey, c.OriginalTs)
+	base, delta, err := p.selectedRoutes(c.RawKey, c.OriginalTS)
 	return err == nil && (base || delta)
 }
 
-func (p *v4AliasProjection) validateProjectedEvents(page *pb.MigrationV4Page) error {
-	key, ts := page.PriorCursor.GetRawKey(), page.PriorCursor.GetOriginalTs()
+func (p *v4AliasProjection) validateProjectedEvents(page *v4.Page) error {
+	key, ts := page.PriorCursor.Key(), page.PriorCursor.Timestamp()
 	for _, e := range page.OrderedEvents.Events {
 		if !p.acceptsEvent(e) || bytes.Equal(e.RawKey, key) && ts <= p.floor {
 			return errV4Stream
 		}
-		key, ts = e.RawKey, e.OriginalTs
+		key, ts = e.RawKey, e.OriginalTS
 	}
-	if c := page.NextCursor; c != nil && (len(page.OrderedEvents.Events) == 0 || !bytes.Equal(c.RawKey, key) || c.OriginalTs != ts) {
+	if c := page.NextCursor; c != nil && (len(page.OrderedEvents.Events) == 0 || !bytes.Equal(c.RawKey, key) || c.OriginalTS != ts) {
 		return errV4Stream
 	}
 	return nil
 }
 
-func setV4Value(e *pb.MigrationV4Event, row v4SourceVersion, baseOwned, deltaOwned bool) {
+func setV4Value(e *v4.Event, row v4SourceVersion, baseOwned, deltaOwned bool) {
 	value := row.Value
 	if value == nil {
 		value = []byte{}
@@ -228,24 +223,24 @@ type v4ProjectionSource interface {
 	walkV4Projection(context.Context, *v4AliasProjection, []byte, []byte, v4ProjectionVisit) (bool, error)
 }
 
-func (p *v4AliasProjection) page(ctx context.Context, source v4ProjectionSource, seq uint64, prior *pb.MigrationV4Cursor, limits v4ProjectionLimits) (*pb.MigrationV4Page, error) {
+func (p *v4AliasProjection) page(ctx context.Context, source v4ProjectionSource, seq uint64, prior *v4.Cursor, limits v4ProjectionLimits) (*v4.Page, error) {
 	if !limits.valid() {
 		return nil, ErrInvalidExportBudget
 	}
 	if seq == 0 || (seq == 1) != (prior == nil) {
 		return nil, ErrInvalidExportCursor
 	}
-	if len(prior.GetRawKey()) > limits.KeyBytes {
+	if len(prior.Key()) > limits.KeyBytes {
 		return nil, ErrInvalidExportBudget
 	}
 	start, cursor, err := p.pageStart(prior)
 	if err != nil {
 		return nil, err
 	}
-	page := &pb.MigrationV4Page{Sequence: seq, PriorCursor: proto.CloneOf(prior), HeaderDigest: bytes.Clone(p.headerDigest[:]), EventDigest: make([]byte, sha256.Size), OrderedEvents: &pb.MigrationV4Events{}}
+	page := &v4.Page{Sequence: seq, PriorCursor: prior.Clone(), HeaderDigest: bytes.Clone(p.headerDigest[:]), EventDigest: make([]byte, sha256.Size), OrderedEvents: &v4.Events{}}
 	// The empty envelope already includes the events field and a one-byte
 	// length. Add the nested event bytes and the change in that length prefix.
-	builder := v4PageBuilder{projection: p, page: page, limits: limits, envelope: proto.Size(page)}
+	builder := v4PageBuilder{projection: p, page: page, limits: limits, envelope: p.codec.PageSize(page)}
 	done, err := source.walkV4Projection(ctx, p, start, cursor, builder.visit)
 	if err != nil {
 		return nil, err
@@ -254,10 +249,10 @@ func (p *v4AliasProjection) page(ctx context.Context, source v4ProjectionSource,
 		page.NextCursor = nil
 		page.Terminal = true
 	}
-	if proto.Size(page) > limits.Bytes {
+	if p.codec.PageSize(page) > limits.Bytes {
 		return nil, ErrInvalidExportBudget
 	}
-	wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(page.OrderedEvents)
+	wire, err := p.codec.EncodeEvents(page.OrderedEvents)
 	if err != nil {
 		return nil, errors.Wrap(err, "marshal projection events")
 	}
@@ -442,19 +437,19 @@ func (s *mvccStore) v4MemoryOverlayKeys(start, end []byte) []string {
 	return overlay
 }
 
-func (p *v4AliasProjection) pageStart(prior *pb.MigrationV4Cursor) ([]byte, []byte, error) {
+func (p *v4AliasProjection) pageStart(prior *v4.Cursor) ([]byte, []byte, error) {
 	start := p.start
 	var cursor []byte
 	if prior != nil {
-		if len(prior.ProtoReflect().GetUnknown()) != 0 || len(prior.RawKey) == 0 || prior.OriginalTs == 0 || !p.containsCursor(prior) {
+		if len(prior.RawKey) == 0 || prior.OriginalTS == 0 || !p.containsCursor(prior) {
 			return nil, nil, ErrInvalidExportCursor
 		}
-		cursor = pebbleMemComparableKeys.encodeExportCursor(prior.RawKey, prior.OriginalTs, exportCursorTagEmitted)
+		cursor = pebbleMemComparableKeys.encodeExportCursor(prior.RawKey, prior.OriginalTS, exportCursorTagEmitted)
 		if err := ValidateMVCCHistoryCursorForRange(cursor, start, p.end); err != nil {
 			return nil, nil, err
 		}
 		start = prior.RawKey
-		if prior.OriginalTs <= p.floor {
+		if prior.OriginalTS <= p.floor {
 			// The anchor finished this key, regardless of surplus predecessors.
 			start = append(bytes.Clone(prior.RawKey), 0)
 			cursor = nil
@@ -465,13 +460,13 @@ func (p *v4AliasProjection) pageStart(prior *pb.MigrationV4Cursor) ([]byte, []by
 
 type v4PageBuilder struct {
 	projection                               *v4AliasProjection
-	page                                     *pb.MigrationV4Page
+	page                                     *v4.Page
 	limits                                   v4ProjectionLimits
 	scannedKeyBytes                          int
 	envelope, scanned, keyBytes, eventsBytes int
 }
 
-func (b *v4PageBuilder) fits(added int, next *pb.MigrationV4Cursor) bool {
+func (b *v4PageBuilder) fits(added int, next *v4.Cursor) bool {
 	if added < 0 || added > b.limits.Bytes-b.eventsBytes || len(next.RawKey) > b.limits.KeyBytes-b.keyBytes {
 		return false
 	}
@@ -480,11 +475,11 @@ func (b *v4PageBuilder) fits(added int, next *pb.MigrationV4Cursor) bool {
 		return false
 	}
 	remaining := b.limits.Bytes - size
-	prefixGrowth := protowire.SizeVarint(uint64(size)) - 1
+	prefixGrowth := b.projection.codec.EventsPrefixGrowth(uint64(size))
 	if b.envelope > remaining || prefixGrowth > remaining-b.envelope {
 		return false
 	}
-	return proto.Size(&pb.MigrationV4Page{NextCursor: next}) <= remaining-b.envelope-prefixGrowth
+	return b.projection.codec.PageSize(&v4.Page{NextCursor: next}) <= remaining-b.envelope-prefixGrowth
 }
 
 func (b *v4PageBuilder) advances(row v4SourceVersion) bool {
@@ -492,8 +487,8 @@ func (b *v4PageBuilder) advances(row v4SourceVersion) bool {
 	if prev == nil {
 		prev = b.page.PriorCursor
 	}
-	return row.CommitTS != 0 && v4PositionBefore(prev.GetRawKey(), prev.GetOriginalTs(), row.Key, row.CommitTS) &&
-		(!bytes.Equal(prev.GetRawKey(), row.Key) || prev.GetOriginalTs() > b.projection.floor)
+	return row.CommitTS != 0 && v4PositionBefore(prev.Key(), prev.Timestamp(), row.Key, row.CommitTS) &&
+		(!bytes.Equal(prev.Key(), row.Key) || prev.Timestamp() > b.projection.floor)
 }
 
 func (b *v4PageBuilder) visit(row v4SourceVersion, state versionRetirementState) (bool, bool, error) {
@@ -535,9 +530,9 @@ func (b *v4PageBuilder) chargeScannedKey(key []byte) error {
 	return nil
 }
 
-func (b *v4PageBuilder) emit(event *pb.MigrationV4Event) (bool, bool, error) {
-	next := &pb.MigrationV4Cursor{RawKey: event.RawKey, OriginalTs: event.OriginalTs}
-	added := proto.Size(&pb.MigrationV4Events{Events: []*pb.MigrationV4Event{event}})
+func (b *v4PageBuilder) emit(event *v4.Event) (bool, bool, error) {
+	next := &v4.Cursor{RawKey: event.RawKey, OriginalTS: event.OriginalTS}
+	added := b.projection.codec.EventSize(event)
 	if !b.fits(added, next) {
 		if b.page.NextCursor == nil {
 			return false, false, ErrInvalidExportBudget
@@ -551,7 +546,7 @@ func (b *v4PageBuilder) emit(event *pb.MigrationV4Event) (bool, bool, error) {
 	b.keyBytes += len(event.RawKey)
 	b.eventsBytes += added
 	b.page.NextCursor = next
-	return event.OriginalTs <= b.projection.floor, len(b.page.OrderedEvents.Events) == min(b.limits.Rows, b.limits.ScanRows), nil
+	return event.OriginalTS <= b.projection.floor, len(b.page.OrderedEvents.Events) == min(b.limits.Rows, b.limits.ScanRows), nil
 }
 
 func (s *mvccStore) visitV4Versions(ctx context.Context, key []byte, versions []VersionedValue, pos exportCursorPosition, visit v4ProjectionVisit) (bool, error) {

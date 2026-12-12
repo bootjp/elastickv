@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
@@ -23,8 +25,37 @@ type retirementFixture struct {
 	Record     VersionRetirement
 }
 
-func resolveRetirementFixture(ctx context.Context, st RaftControlMetadataReader, req *pb.MigrationV4RetireSourceBracketRequest) (VersionRetirement, error) {
-	raw, err := st.ReadRaftControlMetadata(ctx, []byte("test/retire/"+v4RetirementID(req)))
+func TestV4RecoveryRejectsUnsupportedAndCorruptRecords(t *testing.T) {
+	record := retirementTestRecord()
+	digest := bytes.Repeat([]byte{1}, sha256.Size)
+	request := &pb.MigrationV4RetireSourceBracketRequest{
+		JobId: record.JobID, SourceGroupId: record.GroupID, BracketId: 3, SourceLineage: digest,
+		HeaderDigest: digest, ManifestDigest: digest, ActivationDigest: digest, ReceiptDigest: digest,
+	}
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(request)
+	require.NoError(t, err)
+	ref, err := migrationwire.DecodeRetirementReference(raw)
+	require.NoError(t, err)
+	record.ID, record.V4Request, record.Epoch = ref.SlotID(), raw, 2
+	recoverRecord := func() error {
+		data, err := json.Marshal([]VersionRetirement{record})
+		require.NoError(t, err)
+		_, err = recoverVersionRetirements(nil, data, nil)
+		return err
+	}
+	err = recoverRecord()
+	require.ErrorIs(t, err, ErrMigrationCleanupCutover)
+	require.ErrorIs(t, err, ErrMigrationOwnership)
+	record.V4Request = raw[:len(raw)-1]
+	require.ErrorIs(t, recoverRecord(), ErrVersionRetirementConflict)
+}
+
+func resolveRetirementFixture(ctx context.Context, st RaftControlMetadataReader, reference *v4.RetirementReference) (VersionRetirement, error) {
+	var req pb.MigrationV4RetireSourceBracketRequest
+	if err := pb.UnmarshalMigrationV4(reference.Canonical, &req); err != nil {
+		return VersionRetirement{}, err
+	}
+	raw, err := st.ReadRaftControlMetadata(ctx, []byte("test/retire/"+reference.SlotID()))
 	if err != nil {
 		return VersionRetirement{}, errors.WithStack(err)
 	}
@@ -36,7 +67,7 @@ func resolveRetirementFixture(ctx context.Context, st RaftControlMetadataReader,
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		return VersionRetirement{}, errors.WithStack(err)
 	}
-	ref := proto.CloneOf(req)
+	ref := proto.CloneOf(&req)
 	ref.ReceiptDigest = nil
 	wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(ref)
 	if err != nil || !bytes.Equal(wire, fixture.References) {
@@ -45,11 +76,11 @@ func resolveRetirementFixture(ctx context.Context, st RaftControlMetadataReader,
 	return fixture.Record, nil
 }
 
-func (s *mvccStore) resolveSourceRetirement(ctx context.Context, req *pb.MigrationV4RetireSourceBracketRequest) (VersionRetirement, error) {
+func (s *mvccStore) resolveSourceRetirement(ctx context.Context, req *v4.RetirementReference) (VersionRetirement, error) {
 	return resolveRetirementFixture(ctx, s, req)
 }
 
-func (s *pebbleStore) resolveSourceRetirement(ctx context.Context, req *pb.MigrationV4RetireSourceBracketRequest) (VersionRetirement, error) {
+func (s *pebbleStore) resolveSourceRetirement(ctx context.Context, req *v4.RetirementReference) (VersionRetirement, error) {
 	return resolveRetirementFixture(ctx, s, req)
 }
 
@@ -93,7 +124,11 @@ func RetirementReceiptForTest(t *testing.T, req *pb.MigrationV4RetireSourceBrack
 	require.NoError(t, err)
 	receipt := sha256.Sum256(raw)
 	req.ReceiptDigest = receipt[:]
-	return []byte("test/retire/" + v4RetirementID(req)), raw
+	wire, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req)
+	require.NoError(t, err)
+	refID, err := migrationwire.DecodeRetirementReference(wire)
+	require.NoError(t, err)
+	return []byte("test/retire/" + refID.SlotID()), raw
 }
 
 func InitializeRetirementEpochForTest(t *testing.T, st MVCCStore) {
@@ -157,9 +192,9 @@ func RequireRetiredAliasProjectionForTest(t *testing.T, st MVCCStore) {
 		MigrationV4PageLimits{Rows: 1, ScanRows: 1, KeyBytes: 1024, Bytes: 1024})
 	require.Len(t, events, 2)
 	require.Equal(t, v4Absent, events[0].Kind)
-	require.EqualValues(t, 20, events[0].OriginalTs)
+	require.EqualValues(t, 20, events[0].OriginalTS)
 	require.Equal(t, v4Value, events[1].Kind)
-	require.EqualValues(t, 10, events[1].OriginalTs)
+	require.EqualValues(t, 10, events[1].OriginalTS)
 }
 
 // Keep the previously synced prefix and force the next pebble.Sync batch to fail.

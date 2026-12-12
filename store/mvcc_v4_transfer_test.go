@@ -5,15 +5,14 @@ import (
 	"crypto/sha256"
 	"testing"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestV4TransferReplay(t *testing.T) {
 	src, dst := newMVCCStore(), openTestMemComparableStore(t, pebbleMemComparableKeys)
 	h := projectionHeader("d", "m", 12, 40)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	job, raw := v4StageFixture(t, h)
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	ctx := t.Context()
@@ -28,15 +27,15 @@ func TestV4TransferReplay(t *testing.T) {
 	var pageCount int
 	var seal []byte
 	require.NoError(t, src.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-		export, err := OpenMigrationV4Transfer(tx, src, h.SourceGroupId, raw, limits, sourceAuthority)
+		export, err := OpenMigrationV4Transfer(tx, src, h.SourceGroupID, raw, limits, sourceAuthority)
 		require.NoError(t, err)
-		var prior *pb.MigrationV4Cursor
+		var prior *v4.Cursor
 		for seq := uint64(1); seq <= 4; seq++ {
 			wire, evidence, err := export.ExportPageEvidence(seq, prior)
 			digest := evidence.Digest
 			require.NoError(t, err)
-			var p pb.MigrationV4Page
-			require.NoError(t, pb.UnmarshalMigrationV4(wire, &p))
+			var p v4.Page
+			require.NoError(t, testV4Codec.DecodePage(wire, &p))
 			pageCount++
 			receipts[seq] = evidence
 			for retry := range uint64(2) {
@@ -47,7 +46,7 @@ func TestV4TransferReplay(t *testing.T) {
 						authority.PageProfile = nil
 						authority.SourcePageEvidence = nil
 					}
-					target, err := OpenMigrationV4Transfer(next, dst, h.TargetGroupId, raw, localLimits, authority)
+					target, err := OpenMigrationV4Transfer(next, dst, h.TargetGroupID, raw, localLimits, authority)
 					require.NoError(t, err)
 					ack, err := target.StagePage(wire, digest)
 					require.NoError(t, err)
@@ -68,7 +67,7 @@ func TestV4TransferReplay(t *testing.T) {
 	}))
 	require.Equal(t, 4, pageCount)
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 9, func(tx context.Context) error {
-		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, raw, limits, targetAuthority)
+		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, raw, limits, targetAuthority)
 		require.NoError(t, err)
 		require.NoError(t, target.StageSeal(seal))
 		view, err := job.openPrivateView(tx, dst)
@@ -89,20 +88,23 @@ func TestV4TransferReplay(t *testing.T) {
 func TestV4TransferRejectsUnknownProof(t *testing.T) {
 	st := newMVCCStore()
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	_, raw := v4StageFixture(t, h)
-	var auth pb.MigrationV4AuthenticatedHeader
-	require.NoError(t, proto.Unmarshal(raw, &auth))
+	var auth v4.AuthenticatedHeader
+	require.NoError(t, testV4Codec.DecodeAuthenticatedHeader(raw, &auth))
 	auth.AuthorityProof = []byte("unknown")
 	require.NoError(t, st.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
 		limits := MigrationV4PageLimits{1, 1, 1024, 2048}
-		session, err := OpenMigrationV4Transfer(tx, st, h.TargetGroupId, raw, limits, MigrationV4TransferAuthority{})
+		session, err := OpenMigrationV4Transfer(tx, st, h.TargetGroupID, raw, limits, MigrationV4TransferAuthority{})
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 		require.Nil(t, session)
-		session, err = OpenMigrationV4Transfer(tx, st, h.TargetGroupId, v4Wire(t, &auth), limits, MigrationV4TransferAuthority{VerifyHeader: verifyV4Fixture})
+		session, err = OpenMigrationV4Transfer(tx, st, h.TargetGroupID, raw, limits, MigrationV4TransferAuthority{Codec: testV4Codec})
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 		require.Nil(t, session)
-		session, err = OpenMigrationV4Transfer(tx, st, 99, raw, limits, MigrationV4TransferAuthority{VerifyHeader: verifyV4Fixture})
+		session, err = OpenMigrationV4Transfer(tx, st, h.TargetGroupID, v4Wire(t, &auth), limits, MigrationV4TransferAuthority{Codec: testV4Codec, VerifyHeader: verifyV4Fixture})
+		require.ErrorIs(t, err, ErrMigrationOwnership)
+		require.Nil(t, session)
+		session, err = OpenMigrationV4Transfer(tx, st, 99, raw, limits, MigrationV4TransferAuthority{Codec: testV4Codec, VerifyHeader: verifyV4Fixture})
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 		require.Nil(t, session)
 		return nil
@@ -112,7 +114,7 @@ func TestV4TransferRejectsUnknownProof(t *testing.T) {
 func TestV4TransferTargetBudgets(t *testing.T) {
 	src, dst := newMVCCStore(), newMVCCStore()
 	h := projectionHeader("d", "m", 5, 30)
-	h.JobId, h.OwnershipGeneration = 1, "private"
+	h.JobID, h.OwnershipGeneration = 1, "private"
 	job, header := v4StageFixture(t, h)
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	for _, ts := range []uint64{10, 20} {
@@ -126,7 +128,7 @@ func TestV4TransferTargetBudgets(t *testing.T) {
 		for _, limits := range []MigrationV4PageLimits{
 			{1, 2, 1024, 2048}, {2, 1, 1024, 2048}, {2, 2, 2*len(key) - 1, 2048}, {2, 2, 1024, len(raw) - 1},
 		} {
-			target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, limits, receipts))
+			target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, limits, receipts))
 			require.NoError(t, err)
 			ack, err := target.StagePage(raw, digest)
 			require.ErrorIs(t, err, ErrInvalidExportBudget)
@@ -135,19 +137,20 @@ func TestV4TransferTargetBudgets(t *testing.T) {
 			require.ErrorIs(t, err, ErrKeyNotFound)
 		}
 		exact := MigrationV4PageLimits{2, 2, 2 * len(key), len(raw)}
-		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, exact, receipts))
+		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, exact, receipts))
 		require.NoError(t, err)
 		_, err = target.StagePage(raw, digest)
 		return err
 	}))
 }
 
-func ordinaryV4Fixture(context.Context, *pb.MigrationV4JobHeader) (MigrationV4SourceSelection, error) {
+func ordinaryV4Fixture(context.Context, *v4.JobHeader) (MigrationV4SourceSelection, error) {
 	return MigrationV4SourceSelection{OrdinaryMVCC: true}, nil
 }
 
 func v4TestPageAuthority(job *v4Staging, limits MigrationV4PageLimits, receipts map[uint64]MigrationV4PageEvidence) MigrationV4TransferAuthority {
 	return MigrationV4TransferAuthority{
+		Codec:        testV4Codec,
 		VerifyHeader: verifyV4Fixture,
 		PageProfile: func(_ context.Context, header [32]byte) (MigrationV4PageLimits, error) {
 			if header != job.headerDigest {

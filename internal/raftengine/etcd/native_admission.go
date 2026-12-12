@@ -8,9 +8,9 @@ import (
 	"fmt"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
-	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -178,7 +178,7 @@ func checkDisabledMigrationProposal(plain []byte) error {
 		return raftengine.ErrVersionCASUnavailable
 	}
 	if disabledVersionCleanupFrame(plain) {
-		return store.ErrMigrationCleanupCutover
+		return raftbootstrap.ErrMigrationCleanupCutover
 	}
 	return nil
 }

@@ -6,9 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 )
 
 // v4Staging is private even after seal. Its caller must independently establish
@@ -18,33 +17,12 @@ type v4Staging struct {
 	*v4AliasProjection
 	job      []byte
 	header   []byte
-	identity *pb.MigrationV4JobHeader
+	identity *v4.JobHeader
 }
 
-func newV4Staging(raw []byte, verify func(*pb.MigrationV4AuthenticatedHeader) error) (*v4Staging, error) {
-	var auth pb.MigrationV4AuthenticatedHeader
-	if err := validateValueSize(raw); err != nil {
-		return nil, err
-	}
-	if err := pb.UnmarshalMigrationV4(raw, &auth); err != nil {
-		return nil, errors.Wrap(err, "decode authenticated header")
-	}
-	if verify == nil {
-		return nil, ErrMigrationOwnership
-	}
-	if err := verify(proto.CloneOf(&auth)); err != nil {
-		return nil, errors.Wrap(err, "verify v4 header")
-	}
-	p, err := newV4AliasProjection(auth.Header)
-	if err != nil {
-		return nil, err
-	}
-	return &v4Staging{p, v4JobKey(auth.Header), bytes.Clone(raw), auth.Header}, nil
-}
-
-func v4JobKey(h *pb.MigrationV4JobHeader) []byte {
-	job := binary.BigEndian.AppendUint64([]byte("migration-v4/"), h.JobId)
-	return binary.BigEndian.AppendUint64(job, h.BracketId)
+func v4JobKey(h *v4.JobHeader) []byte {
+	job := binary.BigEndian.AppendUint64([]byte("migration-v4/"), h.JobID)
+	return binary.BigEndian.AppendUint64(job, h.BracketID)
 }
 
 // Both envelopes must be independently authorized by the caller. Retain the
@@ -53,8 +31,8 @@ func (s *v4Staging) matchesHeader(raw []byte) bool {
 	if bytes.Equal(raw, s.header) {
 		return true
 	}
-	var stored pb.MigrationV4AuthenticatedHeader
-	return pb.UnmarshalMigrationV4(raw, &stored) == nil && proto.Equal(stored.Header, s.identity)
+	var stored v4.AuthenticatedHeader
+	return s.codec.DecodeAuthenticatedHeader(raw, &stored) == nil && s.codec.EqualJobHeaders(stored.Header, s.identity)
 }
 
 func (s *v4Staging) key(kind byte, seq uint64) []byte {
@@ -67,7 +45,7 @@ func v4MetadataKey(job []byte, kind byte, seq uint64) []byte {
 
 var errV4Stream = errors.New("store: inconsistent migration v4 stream")
 
-func (s *v4Staging) stageBoundedPage(ctx context.Context, st RaftControlMetadataStore, raw []byte, sourceDigest [32]byte, profile v4PageProfile, authenticated v4SourcePageEvidence) (*pb.MigrationV4PageAck, error) {
+func (s *v4Staging) stageBoundedPage(ctx context.Context, st RaftControlMetadataStore, raw []byte, sourceDigest [32]byte, profile v4PageProfile, authenticated v4SourcePageEvidence) (*v4.PageAck, error) {
 	if v4IndexedScope(ctx, st) == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
@@ -78,17 +56,17 @@ func (s *v4Staging) stageBoundedPage(ctx context.Context, st RaftControlMetadata
 	if digest != sourceDigest {
 		return nil, errV4Stream
 	}
-	var page pb.MigrationV4Page
+	var page v4.Page
 	if err := s.decodePage(raw, &page); err != nil {
 		return nil, err
 	}
 	if err := s.storePage(ctx, st, &page, raw, digest, profile, authenticated); err != nil {
 		return nil, err
 	}
-	return &pb.MigrationV4PageAck{HeaderDigest: page.HeaderDigest, Sequence: page.Sequence, PageDigest: digest[:]}, nil
+	return &v4.PageAck{HeaderDigest: page.HeaderDigest, Sequence: page.Sequence, PageDigest: digest[:]}, nil
 }
 
-func (s *v4Staging) storePage(ctx context.Context, st RaftControlMetadataStore, page *pb.MigrationV4Page, raw []byte, digest [sha256.Size]byte, profile v4PageProfile, authenticated v4SourcePageEvidence) error {
+func (s *v4Staging) storePage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, digest [sha256.Size]byte, profile v4PageProfile, authenticated v4SourcePageEvidence) error {
 	limits, first, err := s.admissionProfile(ctx, st, page.Sequence, profile)
 	if err != nil {
 		return err
@@ -138,7 +116,7 @@ func (s *v4Staging) admissionProfile(ctx context.Context, st RaftControlMetadata
 	return limits, true, err
 }
 
-func (s *v4Staging) replayPage(ctx context.Context, st RaftControlMetadataStore, page *pb.MigrationV4Page, raw []byte, sourceDigest [sha256.Size]byte, last, count uint64) error {
+func (s *v4Staging) replayPage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, sourceDigest [sha256.Size]byte, last, count uint64) error {
 	prev, err := readV4Metadata(ctx, st, s.key('p', page.Sequence))
 	if err != nil {
 		return err
@@ -150,7 +128,7 @@ func (s *v4Staging) replayPage(ctx context.Context, st RaftControlMetadataStore,
 	return stageV4Metadata(ctx, st, s.key('n', 0), v4Progress(last, count))
 }
 
-func (s *v4Staging) checkPrevious(ctx context.Context, st RaftControlMetadataStore, page *pb.MigrationV4Page, last uint64) error {
+func (s *v4Staging) checkPrevious(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, last uint64) error {
 	if page.Sequence-1 != last {
 		return errV4Stream
 	}
@@ -158,13 +136,13 @@ func (s *v4Staging) checkPrevious(ctx context.Context, st RaftControlMetadataSto
 	if err != nil {
 		return err
 	}
-	if prev.Terminal || !proto.Equal(prev.NextCursor, page.PriorCursor) {
+	if prev.Terminal || !prev.NextCursor.Equal(page.PriorCursor) {
 		return errV4Stream
 	}
 	return nil
 }
 
-func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore, page *pb.MigrationV4Page, raw []byte, sourceDigest [sha256.Size]byte, count uint64, first bool, limits MigrationV4PageLimits) error {
+func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, sourceDigest [sha256.Size]byte, count uint64, first bool, limits MigrationV4PageLimits) error {
 	// Charge the complete update before staging its first record.
 	progressKey := s.key('n', 0)
 	pageKey := s.key('p', page.Sequence)
@@ -239,8 +217,8 @@ func (s *v4Staging) progress(ctx context.Context, st RaftControlMetadataStore) (
 	return binary.BigEndian.Uint64(b), binary.BigEndian.Uint64(b[v4SequenceBytes:]), nil
 }
 
-func (s *v4Staging) decodePage(raw []byte, p *pb.MigrationV4Page) error {
-	if err := pb.UnmarshalMigrationV4(raw, p); err != nil {
+func (s *v4Staging) decodePage(raw []byte, p *v4.Page) error {
+	if err := s.codec.DecodePage(raw, p); err != nil {
 		return errors.Wrap(err, "decode migration page")
 	}
 	if !bytes.Equal(p.HeaderDigest, s.headerDigest[:]) {
@@ -252,25 +230,25 @@ func (s *v4Staging) decodePage(raw []byte, p *pb.MigrationV4Page) error {
 	return s.checkPageEvents(p)
 }
 
-func (s *v4Staging) validCursor(c *pb.MigrationV4Cursor) bool {
+func (s *v4Staging) validCursor(c *v4.Cursor) bool {
 	return c == nil || bytes.Compare(c.RawKey, s.start) >= 0 && bytes.Compare(c.RawKey, s.end) < 0
 }
 
-func (s *v4Staging) checkPageEvents(p *pb.MigrationV4Page) error {
-	key, ts := p.PriorCursor.GetRawKey(), p.PriorCursor.GetOriginalTs()
+func (s *v4Staging) checkPageEvents(p *v4.Page) error {
+	key, ts := p.PriorCursor.Key(), p.PriorCursor.Timestamp()
 	for _, e := range p.OrderedEvents.Events {
-		if !s.validEvent(e) || e.OriginalTs > s.cut || bytes.Equal(key, e.RawKey) && ts <= s.floor {
+		if !s.validEvent(e) || e.OriginalTS > s.cut || bytes.Equal(key, e.RawKey) && ts <= s.floor {
 			return errV4Stream
 		}
-		key, ts = e.RawKey, e.OriginalTs
+		key, ts = e.RawKey, e.OriginalTS
 	}
-	if c := p.NextCursor; c != nil && bytes.Equal(c.RawKey, key) && c.OriginalTs < ts && ts <= s.floor {
+	if c := p.NextCursor; c != nil && bytes.Equal(c.RawKey, key) && c.OriginalTS < ts && ts <= s.floor {
 		return errV4Stream
 	}
 	return nil
 }
 
-func (s *v4Staging) readPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*pb.MigrationV4Page, error) {
+func (s *v4Staging) readPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*v4.Page, error) {
 	b, err := readV4Metadata(ctx, st, s.key('p', seq))
 	if err != nil {
 		return nil, err
@@ -283,7 +261,7 @@ func (s *v4Staging) readPage(ctx context.Context, st RaftControlMetadataStore, s
 	if !bytes.Equal(b[:sha256.Size], digest[:]) {
 		return nil, errV4Stream
 	}
-	p := new(pb.MigrationV4Page)
+	p := new(v4.Page)
 	if err = s.decodePage(raw, p); err != nil {
 		return nil, err
 	}
@@ -295,19 +273,19 @@ func (s *v4Staging) readPage(ctx context.Context, st RaftControlMetadataStore, s
 
 // computeV4Seal hashes the concatenation of repeated event fields. This is
 // exactly the encoding of one MigrationV4Events independent of pagination.
-func computeV4Seal(p *v4AliasProjection, next func(uint64, *pb.MigrationV4Cursor) (*pb.MigrationV4Page, error)) (*pb.MigrationV4Seal, error) {
+func computeV4Seal(p *v4AliasProjection, next func(uint64, *v4.Cursor) (*v4.Page, error)) (*v4.Seal, error) {
 	h := sha256.New()
-	seal := &pb.MigrationV4Seal{HeaderDigest: bytes.Clone(p.headerDigest[:]), RangeEnd: bytes.Clone(p.end)}
-	var prior *pb.MigrationV4Cursor
+	seal := &v4.Seal{HeaderDigest: bytes.Clone(p.headerDigest[:]), RangeEnd: bytes.Clone(p.end)}
+	var prior *v4.Cursor
 	for seq := uint64(1); seq != 0; seq++ {
 		page, err := next(seq, prior)
 		if err != nil {
 			return nil, err
 		}
-		if page.Sequence != seq || !proto.Equal(page.PriorCursor, prior) {
+		if page.Sequence != seq || !page.PriorCursor.Equal(prior) {
 			return nil, errV4Stream
 		}
-		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(page.OrderedEvents)
+		raw, err := p.codec.EncodeEvents(page.OrderedEvents)
 		if err != nil {
 			return nil, errors.Wrap(err, "marshal seal events")
 		}
@@ -332,8 +310,8 @@ func (s *v4Staging) stageSeal(ctx context.Context, st RaftControlMetadataStore, 
 	if err := validateValueSize(raw); err != nil {
 		return err
 	}
-	var expected pb.MigrationV4Seal
-	if err := pb.UnmarshalMigrationV4(raw, &expected); err != nil {
+	var expected v4.Seal
+	if err := s.codec.DecodeSeal(raw, &expected); err != nil {
 		return errors.Wrap(err, "decode migration seal")
 	}
 	if _, err := s.verifySeal(ctx, st, &expected); err != nil {
@@ -361,7 +339,7 @@ func (s *v4Staging) stageSeal(ctx context.Context, st RaftControlMetadataStore, 
 	return stageV4Metadata(ctx, st, key, raw)
 }
 
-func (s *v4Staging) verifySeal(ctx context.Context, st RaftControlMetadataStore, expected *pb.MigrationV4Seal) (uint64, error) {
+func (s *v4Staging) verifySeal(ctx context.Context, st RaftControlMetadataStore, expected *v4.Seal) (uint64, error) {
 	last, count, err := s.progress(ctx, st)
 	if err != nil {
 		return 0, err
@@ -380,13 +358,13 @@ func (s *v4Staging) verifySeal(ctx context.Context, st RaftControlMetadataStore,
 		return 0, err
 	}
 	var nonempty uint64
-	actual, err := computeV4Seal(s.v4AliasProjection, func(seq uint64, _ *pb.MigrationV4Cursor) (*pb.MigrationV4Page, error) {
+	actual, err := computeV4Seal(s.v4AliasProjection, func(seq uint64, _ *v4.Cursor) (*v4.Page, error) {
 		return s.sealPage(ctx, st, seq, last, &nonempty)
 	})
 	if err != nil {
 		return 0, err
 	}
-	if nonempty != count || !proto.Equal(expected, actual) {
+	if nonempty != count || !expected.Equal(actual) {
 		return 0, errors.Wrap(errV4Stream, "terminal seal mismatch")
 	}
 	return count, nil
@@ -405,7 +383,7 @@ func (s *v4Staging) directoryPage(ctx context.Context, st RaftControlMetadataSto
 
 // sourceSeal is computed independently by each source apply member over its
 // own held view. A previously imported source must supply the scoped view.
-func (s *v4Staging) sourceSeal(ctx context.Context, source v4ProjectionSource, limits v4ProjectionLimits) (*pb.MigrationV4Seal, error) {
+func (s *v4Staging) sourceSeal(ctx context.Context, source v4ProjectionSource, limits v4ProjectionLimits) (*v4.Seal, error) {
 	switch owner := source.(type) {
 	case RaftControlMetadataStore:
 		if v4IndexedScope(ctx, owner) == nil {
@@ -418,7 +396,7 @@ func (s *v4Staging) sourceSeal(ctx context.Context, source v4ProjectionSource, l
 	default:
 		return nil, ErrRaftControlScopeRequired
 	}
-	return computeV4Seal(s.v4AliasProjection, func(seq uint64, prior *pb.MigrationV4Cursor) (*pb.MigrationV4Page, error) {
+	return computeV4Seal(s.v4AliasProjection, func(seq uint64, prior *v4.Cursor) (*v4.Page, error) {
 		return s.page(ctx, source, seq, prior, limits)
 	})
 }
@@ -432,7 +410,7 @@ func stageV4Metadata(ctx context.Context, st RaftControlMetadataStore, key, valu
 	return errors.Wrap(st.StageRaftControlMetadata(ctx, key, value), "stage migration v4 metadata")
 }
 
-func (s *v4Staging) validEvent(e *pb.MigrationV4Event) bool {
+func (s *v4Staging) validEvent(e *v4.Event) bool {
 	delta := ExtractLegacyListUserKeyFromDelta(e.RawKey)
 	if delta == nil {
 		return false
@@ -443,7 +421,7 @@ func (s *v4Staging) validEvent(e *pb.MigrationV4Event) bool {
 	return s.owns(ExtractListUserKey(e.RawKey)) || s.owns(delta)
 }
 
-func (s *v4Staging) sealPage(ctx context.Context, st RaftControlMetadataStore, seq, last uint64, nonempty *uint64) (*pb.MigrationV4Page, error) {
+func (s *v4Staging) sealPage(ctx context.Context, st RaftControlMetadataStore, seq, last uint64, nonempty *uint64) (*v4.Page, error) {
 	if seq > last {
 		return nil, errV4Stream
 	}
