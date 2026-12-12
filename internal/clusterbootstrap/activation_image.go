@@ -161,6 +161,10 @@ func (spec *GroupBootstrapSpec) validateImageRows(ctx context.Context, id etcd.W
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	return spec.validateActivatedImageRows(ctx, id, cut, rows, peers, prepared, raw)
+}
+
+func (spec *GroupBootstrapSpec) validateActivatedImageRows(ctx context.Context, id etcd.WALIdentity, cut etcd.SnapshotCut, rows kv.BootstrapMetadataReader, peers []etcd.Peer, prepared kv.PreparedBootstrapActivation, raw []byte) error {
 	p, err := raftbootstrap.ParsePolicyRecord(raw)
 	if err != nil || p.Identity != id.Identity || p.ActivationIndex > cut.Index {
 		return errors.Join(err, raftbootstrap.ErrInconsistent)
@@ -304,17 +308,13 @@ func (spec *GroupBootstrapSpec) validateCommittedLearnerPolicy(rows kv.Bootstrap
 	if index <= p.ActivationIndex || index > cut.Index {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
-	entry, err := readCommittedActivation(filepath.Join(spec.Dir, "wal"), index)
-	if err != nil || entry == nil || entry.GetType() != raftpb.EntryConfChange || (cut.Term != 0 && entry.GetTerm() > cut.Term) {
-		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	entry, err := spec.committedLearnerEntry(index, cut)
+	if err != nil {
+		return err
 	}
-	var cc raftpb.ConfChange
-	if err := proto.Unmarshal(entry.Data, &cc); err != nil || cc.GetType() != raftpb.ConfChangeAddLearnerNode {
-		return errors.Join(raftbootstrap.ErrInconsistent, err)
-	}
-	change, err := raftbootstrap.ParseMembershipChangeContext(cc.Context)
-	if err != nil || cc.GetNodeId() != change.Candidate.ID {
-		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	change, err := committedLearnerChange(entry)
+	if err != nil {
+		return err
 	}
 	initial, err := raftbootstrap.InitialActivationPolicy(baseline, p.ActivationIndex)
 	if err != nil {
@@ -336,7 +336,32 @@ func (spec *GroupBootstrapSpec) validateCommittedLearnerPolicy(rows kv.Bootstrap
 	if err := equalLearnerPolicy(complete, p); err != nil {
 		return err
 	}
-	raw, err := readLearnerAddRow(rows, p.Identity, index)
+	return validateCommittedLearnerReceipt(rows, reserved, complete, change, entry)
+}
+
+func (spec *GroupBootstrapSpec) committedLearnerEntry(index uint64, cut etcd.SnapshotCut) (*raftpb.Entry, error) {
+	entry, err := readCommittedActivation(filepath.Join(spec.Dir, "wal"), index)
+	if err != nil || entry == nil || entry.GetType() != raftpb.EntryConfChange || (cut.Term != 0 && entry.GetTerm() > cut.Term) {
+		return nil, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return entry, nil
+}
+
+func committedLearnerChange(entry *raftpb.Entry) (raftbootstrap.MembershipChangeContext, error) {
+	var cc raftpb.ConfChange
+	if err := proto.Unmarshal(entry.Data, &cc); err != nil || cc.GetType() != raftpb.ConfChangeAddLearnerNode {
+		return raftbootstrap.MembershipChangeContext{}, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	change, err := raftbootstrap.ParseMembershipChangeContext(cc.Context)
+	if err != nil || cc.GetNodeId() != change.Candidate.ID {
+		return raftbootstrap.MembershipChangeContext{}, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return change, nil
+}
+
+func validateCommittedLearnerReceipt(rows kv.BootstrapMetadataReader, reserved, complete raftbootstrap.PolicyRecord, change raftbootstrap.MembershipChangeContext, entry *raftpb.Entry) error {
+	index := complete.LastConfigurationIndex
+	raw, err := readLearnerAddRow(rows, complete.Identity, index)
 	if err != nil {
 		return err
 	}
@@ -344,6 +369,25 @@ func (spec *GroupBootstrapSpec) validateCommittedLearnerPolicy(rows kv.Bootstrap
 	if err := json.Unmarshal(raw, &receipt); err != nil {
 		return errors.WithStack(err)
 	}
+	if err := validateLearnerReceiptEntry(receipt, reserved, complete, change, entry); err != nil {
+		return err
+	}
+	if receipt.Request.AddedIndex != index || !learnerRequestMatches(receipt.Request, change.Candidate.ID, complete.Identity) {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if err := equalLearnerConfiguration(receipt.Before, reserved.Configuration); err != nil {
+		return err
+	}
+	return equalLearnerConfiguration(receipt.After, complete.Configuration)
+}
+
+func learnerRequestMatches(request raftengine.LearnerSnapshotRequest, peer uint64, id raftbootstrap.Identity) bool {
+	return request.Peer == peer && request.Group == id.Group && request.Lineage == id.Cluster &&
+		request.Minimum == request.AddedIndex && request.Participation != ([32]byte{})
+}
+
+func validateLearnerReceiptEntry(receipt raftengine.ProtectedLearnerAdd, reserved, complete raftbootstrap.PolicyRecord, change raftbootstrap.MembershipChangeContext, entry *raftpb.Entry) error {
+	index := complete.LastConfigurationIndex
 	before, err := raftbootstrap.PolicyDigest(reserved)
 	if err != nil {
 		return errors.WithStack(err)
@@ -351,17 +395,10 @@ func (spec *GroupBootstrapSpec) validateCommittedLearnerPolicy(rows kv.Bootstrap
 	after, err := raftbootstrap.PolicyDigest(complete)
 	witness := raftengine.NewAppliedEntryIdentity(index, entry.GetTerm(), int32(entry.GetType()), entry.Data)
 	if err != nil || receipt.BeforePolicy != before || receipt.AfterPolicy != after || receipt.Change != change ||
-		receipt.Entry != (raftbootstrap.EntryIdentity{Cluster: p.Identity.Cluster, Group: p.Identity.Group, Index: index, Term: witness.Term, Digest: witness.Digest}) {
+		receipt.Entry != (raftbootstrap.EntryIdentity{Cluster: complete.Identity.Cluster, Group: complete.Identity.Group, Index: index, Term: witness.Term, Digest: witness.Digest}) {
 		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
-	if receipt.Request.Peer != change.Candidate.ID || receipt.Request.Group != p.Identity.Group || receipt.Request.Lineage != p.Identity.Cluster ||
-		receipt.Request.AddedIndex != index || receipt.Request.Minimum != index || receipt.Request.Participation == ([32]byte{}) {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	if err := equalLearnerConfiguration(receipt.Before, reserved.Configuration); err != nil {
-		return err
-	}
-	return equalLearnerConfiguration(receipt.After, p.Configuration)
+	return nil
 }
 
 func reservationCommand(p raftbootstrap.PolicyRecord, payload []byte) (raftbootstrap.GuardedCommand, error) {
@@ -370,25 +407,30 @@ func reservationCommand(p raftbootstrap.PolicyRecord, payload []byte) (raftboots
 	if err != nil || !matched || command.Kind != raftbootstrap.ControlReserve || command.Witness != reservation.Expected || command.OperationID != reservation.ID.OperationID {
 		return command, errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
+	return command, validateReservationPayload(p, command)
+}
+
+func validateReservationPayload(p raftbootstrap.PolicyRecord, command raftbootstrap.GuardedCommand) error {
 	if intent, protected, err := raftbootstrap.ParseProtectedLearnerIntent(command.Inner); protected {
 		if err != nil {
-			return command, errors.WithStack(err)
+			return errors.WithStack(err)
 		}
 		previous := p
 		previous.Reservation = nil
 		previous.Generation--
-		reserved, err := raftbootstrap.ReserveProtectedLearner(previous, command, reservation.ID.ReserveIndex, intent)
+		reserved, err := raftbootstrap.ReserveProtectedLearner(previous, command, p.Reservation.ID.ReserveIndex, intent)
 		if err != nil {
-			return command, errors.WithStack(err)
+			return errors.WithStack(err)
 		}
-		return command, equalLearnerPolicy(reserved, p)
+		return equalLearnerPolicy(reserved, p)
 	}
 	raw, err := raftbootstrap.MarshalPolicyRecord(p)
 	if err != nil || !bytes.Equal(command.Inner, raw) {
-		return command, errors.Join(raftbootstrap.ErrInconsistent, err)
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
-	return command, nil
+	return nil
 }
+
 func verifyReserveReceipt(rows kv.BootstrapMetadataReader, command raftbootstrap.GuardedCommand, slot raftbootstrap.EntryIdentity) error {
 	key, err := raftbootstrap.ReceiptKey(slot)
 	if err != nil {

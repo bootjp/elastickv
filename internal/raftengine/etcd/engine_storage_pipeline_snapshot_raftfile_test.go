@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -40,23 +41,31 @@ func TestPipelineSnapshotRaftFilePreservesExactTuple(t *testing.T) {
 	inner = protowire.AppendBytes(inner, data)
 	path := writePipelineRaftEnvelope(t, inner, crc32.Checksum(inner, crc32.MakeTable(crc32.Castagnoli)))
 	var output bytes.Buffer
-	count, err := (&pipelineRaftFileSnapshot{path: path, expected: metadata}).WriteTo(&output)
+	count, err := openTestPipelineRaftFile(t, path, metadata, data).WriteTo(&output)
 	require.NoError(t, err)
 	require.Equal(t, int64(len(data)), count)
 	require.Equal(t, data, output.Bytes())
 	wrong := proto.CloneOf(metadata)
 	wrong.ConfState.AutoLeave = proto.Bool(false)
 	output.Reset()
-	_, err = (&pipelineRaftFileSnapshot{path: path, expected: wrong}).WriteTo(&output)
+	_, err = openTestPipelineRaftFile(t, path, wrong, data).WriteTo(&output)
 	require.ErrorIs(t, err, errInvalidStorageWork)
 	require.Empty(t, output.Bytes(), "tuple validation precedes output publication")
 	corrupt := writePipelineRaftEnvelope(t, inner, 1)
-	_, err = (&pipelineRaftFileSnapshot{path: corrupt, expected: metadata}).WriteTo(&output)
+	_, err = openTestPipelineRaftFile(t, corrupt, metadata, data).WriteTo(&output)
 	require.ErrorIs(t, err, snap.ErrCRCMismatch)
 	require.Empty(t, output.Bytes(), "CRC covers the entire native protobuf, not just the body")
 	zero := writePipelineRaftEnvelope(t, inner, 0)
-	_, err = (&pipelineRaftFileSnapshot{path: zero, expected: metadata}).WriteTo(&output)
+	_, err = openTestPipelineRaftFile(t, zero, metadata, data).WriteTo(&output)
 	require.ErrorIs(t, err, snap.ErrEmptySnapshot, "native zero-CRC rejection is unchanged")
+}
+
+func openTestPipelineRaftFile(t *testing.T, path string, metadata *raftpb.SnapshotMetadata, data []byte) *pipelineRaftFileSnapshot {
+	t.Helper()
+	source, err := openPipelineRaftFile(path, metadata, sha256.Sum256(data))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	return source
 }
 
 func writePipelineRaftEnvelope(t *testing.T, inner []byte, checksum uint32) string {

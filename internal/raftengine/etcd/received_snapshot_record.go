@@ -182,9 +182,16 @@ func readReceivedRecord(dir string) (*receivedRecord, error) {
 }
 
 func pendingReceivedRecord(dir string) (*receivedRecord, error) {
-	path := filepath.Join(dir, receivedPendingName)
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	root, err := openOwnedRaftDirectory(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(receivedPendingName)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -193,13 +200,16 @@ func pendingReceivedRecord(dir string) (*receivedRecord, error) {
 	if !info.Mode().IsRegular() || info.Size() > receivedRecordLimit {
 		return nil, errors.New("irregular received record")
 	}
-	f, err := os.Open(path)
+	f, err := openVerifiedBaselineEntry(root, receivedPendingName, os.O_RDONLY, info)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	data, err := io.ReadAll(io.LimitReader(f, receivedRecordLimit+1))
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, err
+	}
+	if len(data) > receivedRecordLimit {
+		return nil, errors.New("irregular received record")
 	}
 	return decodeReceivedRecord(data)
 }
@@ -227,8 +237,8 @@ func decodeReceivedRecord(data []byte) (*receivedRecord, error) {
 	return &r, nil
 }
 func pathAbsent(path string) (bool, error) {
-	_, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	_, err := baselineLstat(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	}
 	return false, errors.WithStack(err)

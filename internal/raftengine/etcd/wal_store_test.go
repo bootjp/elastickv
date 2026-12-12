@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,6 +20,30 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestNativeStorageConstructorReleasesWALLock(t *testing.T) {
+	smallReceivedWAL(t)
+	dir := t.TempDir()
+	logger := zap.NewNop()
+	walDir := filepath.Join(dir, walDirName)
+	w, err := wal.Create(logger, walDir, nil)
+	require.NoError(t, err)
+	segment := lastWALFile(t, walDir)
+	snapDir := filepath.Join(dir, snapDirName)
+	writer, err := newNativeRaftStorage(logger, w, snapDir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Nil(t, writer)
+
+	lock, err := fileutil.TryLockFile(segment, os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, lock.Close())
+	require.NoError(t, os.Mkdir(snapDir, 0700))
+	w, _, _, err = openAndReadWAL(logger, walDir, walpb.Snapshot{})
+	require.NoError(t, err)
+	writer, err = newNativeRaftStorage(logger, w, snapDir)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+}
 
 func TestPersistReadyVoteWithoutEntries(t *testing.T) {
 	t.Parallel()
@@ -337,7 +362,8 @@ func TestOpenRejectsWALCommitPastRecoveredTail(t *testing.T) {
 
 	fsm := &testStateMachine{}
 	_, err = Open(t.Context(), OpenConfig{NodeID: 1, LocalID: "n1", LocalAddress: "127.0.0.1:0", DataDir: dir, StateMachine: fsm})
-	require.ErrorContains(t, err, "is outside the recovered range")
+	require.ErrorIs(t, err, ErrOfflineBaseline)
+	require.ErrorContains(t, err, fmt.Sprintf("suffix through %d do not cover commit %d", state.hardState.GetCommit(), badState.GetCommit()))
 	require.Empty(t, fsm.Applied())
 }
 

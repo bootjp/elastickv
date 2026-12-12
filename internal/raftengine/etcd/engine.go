@@ -737,10 +737,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		return nil, err
 	}
 
-	peerMap := make(map[uint64]Peer, len(prepared.peers))
-	for _, peer := range prepared.peers {
-		peerMap[peer.NodeID] = peer
-	}
+	peerMap := makeSnapshotPeerMap(prepared.peers)
 	var dispatchCtx context.Context
 	var dispatchCancel context.CancelFunc
 	if prepared.cfg.Transport != nil {
@@ -934,18 +931,23 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 	return completeExternalRestoreOrigin(prepared.cfg.DataDir, prepared.disk.ExternalRestoreValidated)
 }
 
+func validateOpenRoster(cfg *OpenConfig) error {
+	if p := cfg.ReceivedSnapshotOpen; p != nil && p.Pending() {
+		peers, err := p.record.reconcileRoster(*cfg, &p.selected.snapshot)
+		if err != nil {
+			return err
+		}
+		cfg.Peers = peers
+	}
+	return validateConfig(*cfg)
+}
+
 func prepareOpenState(cfg OpenConfig) (_ preparedOpenState, retErr error) {
 	cfg, persistedPeers, persistedPeersOK, err := normalizeOpenConfig(cfg)
 	if err != nil {
 		return preparedOpenState{}, err
 	}
-	if p := cfg.ReceivedSnapshotOpen; p != nil && p.Pending() {
-		cfg.Peers, err = p.record.reconcileRoster(cfg, &p.selected.snapshot)
-		if err != nil {
-			return preparedOpenState{}, err
-		}
-	}
-	if err := validateConfig(cfg); err != nil {
+	if err := validateOpenRoster(&cfg); err != nil {
 		return preparedOpenState{}, err
 	}
 
@@ -3033,19 +3035,27 @@ func (e *Engine) admitReceivedStep(msg raftpb.Message, lease *receivedSnapshotLe
 		e.discardSnapshotStep(msg)
 		return false
 	}
-	if e.persist != nil && !hasMVCCWALJournal(e.persist) && snapshotIndex(msg.Snapshot) > e.rawNode.BasicStatus().GetCommit() {
-		image, err := e.preflightReceivedStep(msg.Snapshot)
-		if err != nil {
-			if errors.Is(err, errReceivedPreflightCapacity) {
-				e.discardSnapshotStep(msg)
-			} else {
-				e.fail(err)
-			}
-			return false
-		}
-		e.receivedInspection = image
+	if !e.inspectReceivedStep(msg) {
+		return false
 	}
 	return e.stepSelectedMessage(msg, request, admit, hadReady)
+}
+
+func (e *Engine) inspectReceivedStep(msg raftpb.Message) bool {
+	if e.persist == nil || hasMVCCWALJournal(e.persist) || snapshotIndex(msg.Snapshot) <= e.rawNode.BasicStatus().GetCommit() {
+		return true
+	}
+	image, err := e.preflightReceivedStep(msg.Snapshot)
+	if err != nil {
+		if errors.Is(err, errReceivedPreflightCapacity) {
+			e.discardSnapshotStep(msg)
+		} else {
+			e.fail(err)
+		}
+		return false
+	}
+	e.receivedInspection = image
+	return true
 }
 
 func (e *Engine) stepSelectedMessage(msg raftpb.Message, request *raftengine.NativeRequest, admit func(func() error) error, hadReady bool) bool {
@@ -3190,7 +3200,7 @@ func (e *Engine) enqueueDispatchMessage(msg raftpb.Message) error {
 	// is already full. The len/cap check is safe here because this function is
 	// only ever called from the single engine event-loop goroutine.
 	if len(ch) >= cap(ch) {
-		if e.peerMVCCAuth == nil && msg.GetType() == raftpb.MsgHeartbeatResp && ch != pd.readIndexResp && e.coalesceHeartbeatResp(ch, msg) {
+		if e.tryCoalesceDispatch(pd, ch, msg) {
 			return nil
 		}
 		e.recordDroppedDispatch(msg, attempt, ch != nil)
@@ -3226,6 +3236,10 @@ func (e *Engine) queueOwnedDispatchRequest(ch chan dispatchRequest, msg raftpb.M
 		e.recordDroppedDispatch(msg, attempt, ch != nil)
 		return nil
 	}
+}
+
+func (e *Engine) tryCoalesceDispatch(pd *peerQueues, ch chan dispatchRequest, msg raftpb.Message) bool {
+	return e.peerMVCCAuth == nil && msg.GetType() == raftpb.MsgHeartbeatResp && ch != pd.readIndexResp && e.coalesceHeartbeatResp(ch, msg)
 }
 
 func (e *Engine) coalesceHeartbeatResp(ch chan dispatchRequest, msg raftpb.Message) bool {

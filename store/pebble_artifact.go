@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -91,26 +92,100 @@ func snapshotArtifactIdentity(dir, prefix string) string {
 
 // Serialize claims, restore renames and collection of operation-owned names.
 func lockSnapshotNamespace(dir string) (*fileutil.LockedFile, error) {
-	lockDir := filepath.Dir(pebbleLifecycleLockPath(dir))
-	if err := os.MkdirAll(lockDir, dirPerms); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	// The namespace directory itself is a reserved sibling name. Its lock
-	// cannot alias the per-name lock of an independent sibling database.
-	lock, err := fileutil.LockFile(filepath.Join(lockDir, storeLifecycleLockDir), os.O_CREATE|os.O_RDWR, storeLifecycleLockPerms)
-	return lock, errors.WithStack(err)
+	return lockPebbleNamespaceAt(filepath.Dir(dir))
 }
 
 // The checkpoint collector locks the namespace beside the primary. Reach
 // that same directory from the pinned checkpoint parent, including when a
 // symlink or inode path was used. Keep ".." for the kernel to resolve.
 func lockCheckpointCollector(parent string) (*fileutil.LockedFile, error) {
-	lockDir := parent + string(os.PathSeparator) + filepath.Join("..", storeLifecycleLockDir)
-	if err := os.MkdirAll(lockDir, dirPerms); err != nil {
+	return lockPebbleNamespaceAt(parent + string(os.PathSeparator) + "..")
+}
+
+func lockPebbleNamespaceAt(dir string) (*fileutil.LockedFile, error) {
+	parent, err := os.OpenRoot(dir)
+	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	lock, err := fileutil.LockFile(lockDir+string(os.PathSeparator)+storeLifecycleLockDir, os.O_CREATE|os.O_RDWR, storeLifecycleLockPerms)
+	defer parent.Close()
+	if err := parent.Mkdir(storeLifecycleLockDir, dirPerms); err != nil && !os.IsExist(err) {
+		return nil, errors.WithStack(err)
+	}
+	namespace, err := openPebbleChildRoot(parent, storeLifecycleLockDir)
+	if err != nil {
+		return nil, err
+	}
+	defer namespace.Close()
+	return lockPebbleNamespaceFile(namespace)
+}
+
+func lockPebbleNamespaceFile(namespace *os.Root) (*fileutil.LockedFile, error) {
+	// Only create at the reserved name itself. On an existing entry, open
+	// without O_CREATE so a dangling symlink cannot create a second lock.
+	file, err := namespace.OpenFile(storeLifecycleLockDir, os.O_CREATE|os.O_EXCL|os.O_RDWR, storeLifecycleLockPerms)
+	if os.IsExist(err) {
+		file, err = namespace.Open(storeLifecycleLockDir)
+	}
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	entry, err := namespace.Lstat(storeLifecycleLockDir)
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, entry) {
+		return nil, errors.Join(err, errors.New("invalid Pebble namespace lock"))
+	}
+	if runtime.GOOS == "windows" {
+		// The kernel path on Windows is the ordinary pathname. Hold the
+		// namespace and the authenticated leaf without delete sharing while
+		// fileutil reopens it. os.Root's relative handles allow deletion.
+		pin, err := pinPebbleParent(namespace.Name())
+		if err != nil {
+			return nil, err
+		}
+		defer pin.close()
+		return lockWindowsNamespaceEntry(pin, info)
+	}
+	lock, err := fileutil.LockFile(pinnedDirectoryPath(file, info), os.O_RDWR, storeLifecycleLockPerms)
 	return lock, errors.WithStack(err)
+}
+
+func lockWindowsNamespaceEntry(namespace *pebbleParent, expected os.FileInfo) (*fileutil.LockedFile, error) {
+	path := filepath.Join(namespace.path, storeLifecycleLockDir)
+	file, err := os.DirFS(namespace.path).Open(storeLifecycleLockDir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(info, expected) {
+		return nil, errors.Join(err, errors.New("Pebble namespace lock changed while pinning"))
+	}
+	entry, err := statRestoreEntry(path)
+	if err != nil || !os.SameFile(info, entry) {
+		return nil, errors.Join(err, errors.New("Pebble namespace lock entry changed while pinning"))
+	}
+	lock, err := fileutil.LockFile(path, os.O_RDWR, storeLifecycleLockPerms)
+	return lock, errors.WithStack(err)
+}
+
+func openPebbleChildRoot(parent *os.Root, name string) (*os.Root, error) {
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	info, err := child.Stat(".")
+	if err != nil {
+		return nil, errors.Join(err, child.Close())
+	}
+	entry, err := parent.Lstat(name)
+	if err != nil || !os.SameFile(info, entry) {
+		return nil, errors.Join(err, child.Close(), errors.Errorf("Pebble directory changed while opening %s", name))
+	}
+	return child, nil
 }
 
 // The permanent lifecycle lock records a claim even before the DB's

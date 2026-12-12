@@ -5,7 +5,6 @@ import (
 	"context"
 	"io"
 
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -25,7 +24,6 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	var publishEncryption func() error
 	finalCheckpoint := checkpoint
 	if err := restorer.RestoreRaftSnapshotCandidateTail(br, index, commit, stamp, func(st store.MVCCStore) error {
 		candidate, target, err := f.prepareSnapshotTailCandidate(st, index, ceiling, cutover, checkpoint)
@@ -37,24 +35,20 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 		}
 		finalCheckpoint = candidate.encryptionCheckpoint
 		if encrypted, ok := target.(*encryptedSnapshotCandidate); ok {
-			publishEncryption, err = encrypted.prepareEncryptionPublication()
+			publish, err := encrypted.prepareEncryptionPublication()
+			if err != nil {
+				return err
+			}
+			return store.SetSnapshotCandidateEncryptionPublisher(st, publish)
 		}
-		return err
+		return nil
 	}, complete); err != nil {
 		return errors.WithStack(err)
 	}
-	return f.restorePublishedSnapshotTail(ceiling, cutover, finalCheckpoint, publishEncryption)
-}
 
-func (f *kvFSM) restorePublishedSnapshotTail(ceiling, cutover uint64, checkpoint encryption.SnapshotCheckpoint, publishEncryption func() error) error {
 	f.InvalidateTTLInlineRecoveryProof()
-	if publishEncryption != nil {
-		if err := publishEncryption(); err != nil {
-			return errors.Wrap(err, "publish received snapshot encryption")
-		}
-	}
 	if err := f.reloadMigrationConfiguration(context.Background()); err != nil {
 		return err
 	}
-	return f.restoreSnapshotRuntime(ceiling, cutover, checkpoint)
+	return f.restoreSnapshotRuntime(ceiling, cutover, finalCheckpoint)
 }

@@ -325,6 +325,33 @@ func TestPebbleRestoreFencesUnavailableDB(t *testing.T) {
 	}
 }
 
+func TestPebbleClosedScanEntrypoints(t *testing.T) {
+	for name, format := range map[string]pebbleKeyFormat{"v1": pebbleLegacyKeys, "v2": pebbleMemComparableKeys} {
+		t.Run(name, func(t *testing.T) {
+			st := openTestMemComparableStore(t, format)
+			require.NoError(t, st.Close())
+			ctx := t.Context()
+			for _, limit := range []int{-1, 0, 1} {
+				_, err := st.ScanAt(ctx, nil, nil, limit, 1)
+				require.ErrorIs(t, err, pebble.ErrClosed)
+				_, err = st.ScanKeysAt(ctx, nil, nil, limit, 1)
+				require.ErrorIs(t, err, pebble.ErrClosed)
+				_, err = st.ReverseScanAt(ctx, nil, nil, limit, 1)
+				require.ErrorIs(t, err, pebble.ErrClosed)
+				_, err = st.ReverseScanKeyRowsAt(ctx, nil, nil, limit, 1)
+				require.ErrorIs(t, err, pebble.ErrClosed)
+
+				for _, budget := range []int{-1, 0, 1} {
+					_, _, err = st.ScanAtPhysicalLimit(ctx, nil, nil, limit, budget, 1)
+					require.ErrorIs(t, err, pebble.ErrClosed)
+					_, _, err = st.ReverseScanAtPhysicalLimit(ctx, nil, nil, limit, budget, 1)
+					require.ErrorIs(t, err, pebble.ErrClosed)
+				}
+			}
+		})
+	}
+}
+
 func checkFencedRestoreOperations(t *testing.T, st *pebbleStore) {
 	t.Helper()
 	for range 2 {
@@ -350,6 +377,9 @@ func checkFencedRestoreOperations(t *testing.T, st *pebbleStore) {
 			"get":              func() error { _, e := st.GetAt(t.Context(), []byte("key"), 1); return e },
 			"put":              func() error { return st.PutAt(t.Context(), []byte("key"), []byte("value"), 1, 0) },
 			"scan":             func() error { _, e := st.ScanAt(t.Context(), nil, nil, 0, 1); return e },
+			"reverse-scan":     func() error { _, e := st.ReverseScanAt(t.Context(), nil, nil, 0, 1); return e },
+			"physical-scan":    func() error { _, _, e := st.ScanAtPhysicalLimit(t.Context(), nil, nil, 1, 0, 1); return e },
+			"batch-get-empty":  func() error { _, e := st.GetAtBatch(t.Context(), nil, 1); return e },
 			"stage-control":    func() error { return st.StageRaftControlMetadata(t.Context(), []byte("marker"), []byte("value")) },
 			"decision-history": func() error { return st.CheckTxnDecisionHistory(t.Context(), []byte("key")) },
 			"checkpoint":       func() error { _, _, e := st.LoadEncryptionSnapshotCheckpoint(); return e },
@@ -429,4 +459,27 @@ func TestPebbleLifecycleRotatedResolvedParent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPebbleLifecycleCreateNestedParentThroughAlias(t *testing.T) {
+	root := t.TempDir()
+	canonical := filepath.Join(root, "canonical")
+	require.NoError(t, os.Mkdir(canonical, dirPerms))
+	alias := filepath.Join(root, "alias")
+	require.NoError(t, os.Symlink(canonical, alias))
+
+	owner, err := AcquirePebbleLifecycle(alias + "/a/./b/db")
+	require.NoError(t, err)
+	defer owner.Close()
+	_, err = AcquirePebbleLifecycle(filepath.Join(canonical, "a", "b", "db"))
+	require.ErrorIs(t, err, fileutil.ErrLocked)
+}
+
+func TestPebbleLifecycleRejectsTraversalInMissingParent(t *testing.T) {
+	root := t.TempDir()
+	path := root + "/missing/../new/db"
+	_, err := AcquirePebbleLifecycle(path)
+	require.Error(t, err)
+	require.NoDirExists(t, filepath.Join(root, "missing"))
+	require.NoDirExists(t, filepath.Join(root, "new"))
 }

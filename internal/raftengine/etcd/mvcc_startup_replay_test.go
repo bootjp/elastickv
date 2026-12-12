@@ -234,15 +234,20 @@ func seedMVCCStartupReplay(t *testing.T, dir string, inline, config bool) (uint6
 func inlineMVCCStartupSnapshot(t *testing.T, dir string) {
 	t.Helper()
 	logger := zap.NewNop()
-	snapshotter := snap.New(logger, filepath.Join(dir, snapDirName))
-	selected, err := loadPersistedSnapshot(logger, filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName))
+	snapDir := filepath.Join(dir, snapDirName)
+	state, err := readWALRestoreState(logger, filepath.Join(dir, walDirName), snapDir)
 	require.NoError(t, err)
-	payload, err := openBaselineSnapshotPayload(dir, &selected)
+	defer func() { require.NoError(t, state.w.Close()) }()
+	selected := &state.snapshot
+	payload, err := openBaselineSnapshotPayload(dir, selected)
 	require.NoError(t, err)
 	selected.Data, err = io.ReadAll(payload)
 	require.NoError(t, err)
 	require.NoError(t, payload.Close())
-	require.NoError(t, snapshotter.SaveSnap(&selected))
+	// Seed the historical inline form directly. The live writer preserves
+	// the existing token descriptor when a save tries to rebind this cut.
+	require.NoError(t, snap.New(logger, snapDir).SaveSnap(selected))
+	require.NoError(t, state.w.SaveSnapshot(raftSnapshotMarker(selected)))
 }
 
 func readMVCCStartupBase(t *testing.T, st store.MVCCStore) []byte {

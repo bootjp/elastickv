@@ -105,12 +105,42 @@ func validateMVCCActivationKeys(members map[uint64][]byte) error {
 }
 
 func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationCommand) error {
-	conf := cmd.Configuration
 	if !t.matchesMVCCActivationGroup(cmd) {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
+	return t.verifyMemberApprovals(cmd.Configuration, cmd.Authorization, func(id uint64) ([]byte, error) {
+		return mvccActivationStatement(cmd, id)
+	})
+}
+
+// verifyRouteScopedApprovals checks offline evidence only. No proposal or
+// recovery path in this release may install the v4 floor.
+func (t mvccActivationTrust) verifyRouteScopedApprovals(cmd kv.RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, attempt [32]byte, logicalIndex uint64) error {
+	if cmd.Attempt != attempt || cmd.LogicalActivationIndex != logicalIndex {
+		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
+	}
+	if cmd.Group != t.Group || cmd.Lineage != t.Lineage || !kv.MVCCActivationConfigurationMatches(cmd.Configuration, actual) {
+		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
+	}
+	authorization := cmd.Authorization
+	cmd.Authorization = nil
+	frame, err := kv.MarshalRouteScopedMigrationActivation(cmd)
+	if err != nil {
+		return errors.Wrap(err, "marshal unsigned route-scoped migration activation")
+	}
+	return t.verifyMemberApprovals(cmd.Configuration, authorization, func(id uint64) ([]byte, error) {
+		return routeScopedActivationStatement(frame, id), nil
+	})
+}
+
+func routeScopedActivationStatement(unsignedFrame []byte, member uint64) []byte {
+	statement := binary.BigEndian.AppendUint64([]byte("elastickv/migration/route-scoped/v4\x00"), member)
+	return append(statement, unsignedFrame...)
+}
+
+func (t mvccActivationTrust) verifyMemberApprovals(conf raftengine.NativeConfiguration, authorization []byte, statement func(uint64) ([]byte, error)) error {
 	var approvals []mvccActivationApproval
-	if err := json.Unmarshal(cmd.Authorization, &approvals); err != nil {
+	if err := json.Unmarshal(authorization, &approvals); err != nil {
 		return errors.Join(kv.ErrMVCCActivationUnauthorized, err)
 	}
 	ids := append(slices.Clone(conf.Voters), conf.Learners...)
@@ -122,7 +152,7 @@ func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationC
 		if !matchesMVCCActivationMember(conf.Members[i], ids, i) {
 			return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 		}
-		if err := t.verifyApproval(cmd, id, approvals[i]); err != nil {
+		if err := t.verifyApproval(statement, id, approvals[i]); err != nil {
 			return err
 		}
 	}
@@ -140,12 +170,12 @@ func (t mvccActivationTrust) matchesMVCCActivationGroup(cmd kv.MVCCActivationCom
 		len(conf.VotersOutgoing) == 0 && len(conf.LearnersNext) == 0 && !conf.AutoLeave
 }
 
-func (t mvccActivationTrust) verifyApproval(cmd kv.MVCCActivationCommand, id uint64, approval mvccActivationApproval) error {
+func (t mvccActivationTrust) verifyApproval(signingBytes func(uint64) ([]byte, error), id uint64, approval mvccActivationApproval) error {
 	key := t.Members[id]
 	if len(key) != ed25519.PublicKeySize || approval.Member != id {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
-	statement, err := mvccActivationStatement(cmd, id)
+	statement, err := signingBytes(id)
 	if err != nil {
 		return err
 	}

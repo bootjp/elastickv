@@ -98,16 +98,7 @@ func TestStandaloneColdJournalPinnedHeader(t *testing.T) {
 				require.NoError(t, disk.Persist.Close())
 			}
 			require.Equal(t, receipt, j.current)
-			switch scenario {
-			case "selected":
-				require.NoError(t, err)
-				require.Equal(t, uint64(11), disk.EffectiveApplied)
-			case "receipt-mismatch":
-				require.ErrorContains(t, err, "authenticated WAL base")
-			default:
-				require.ErrorContains(t, err, "received payload replaced")
-			}
-			require.Equal(t, scenario == "selected" || scenario == "swap-during" || scenario == "swap-after-header", called)
+			checkColdJournalResult(t, scenario, disk, err, called)
 		})
 	}
 }
@@ -179,4 +170,18 @@ func TestReceivedSnapshotColdJournalPinnedHeader(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkColdJournalResult(t *testing.T, scenario string, disk *diskState, err error, called bool) {
+	t.Helper()
+	switch scenario {
+	case "selected":
+		require.NoError(t, err)
+		require.Equal(t, uint64(11), disk.EffectiveApplied)
+	case "receipt-mismatch":
+		require.ErrorContains(t, err, "authenticated WAL base")
+	default:
+		require.ErrorContains(t, err, "received payload replaced")
+	}
+	require.Equal(t, scenario == "selected" || scenario == "swap-during" || scenario == "swap-after-header", called)
 }

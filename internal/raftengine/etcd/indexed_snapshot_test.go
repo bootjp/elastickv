@@ -98,9 +98,19 @@ func TestKVIndexedBootstrapDispatch(t *testing.T) {
 
 // The image carries the cut at which it was frozen. The legacy methods
 // reject every call so a missed dispatch cannot pass via the test fallback.
-type indexedTestFSM struct{ testStateMachine }
+type indexedTestFSM struct {
+	testStateMachine
+	captures []uint64
+	fences   []uint64
+}
 
-func (*indexedTestFSM) CaptureOwnerSnapshotAt(index uint64) (Snapshot, error) {
+func (f *indexedTestFSM) SetDurableAppliedIndex(index uint64) error {
+	f.fences = append(f.fences, index)
+	return nil
+}
+
+func (f *indexedTestFSM) CaptureOwnerSnapshotAt(index uint64) (Snapshot, error) {
+	f.captures = append(f.captures, index)
 	return &testSnapshot{data: binary.BigEndian.AppendUint64(nil, index)}, nil
 }
 
@@ -136,23 +146,44 @@ func TestIndexedSnapshotOwnerCuts(t *testing.T) {
 	}
 	t.Run("sync", func(t *testing.T) {
 		owner := &Engine{storage: e.storage, fsm: fsm, fsmSnapDir: e.fsmSnapDir, applied: cut}
+		before := len(fsm.captures)
 		req, err := owner.captureLocalSnapshotRequest(owner.applied)
 		require.NoError(t, err)
+		require.Equal(t, []uint64{cut}, fsm.captures[before:])
 		check(req.snapshot, req.index)
 		require.NoError(t, owner.closeLocalSnapshotLocked(req.snapshot))
 	})
 	t.Run("async-checkpoint", func(t *testing.T) {
-		plan, err := e.newPipelineSnapshotPlan(nil)
-		require.NoError(t, err)
-		defer e.retirePipelineSnapshot(plan)
 		p := e.storagePipeline
 		p.applyCursor = cut
-		done := make(chan error, 1)
-		go func() { done <- p.executePipelineSnapshotApply(plan, pipelineCheckpointCapture) }()
-		req, ok := awaitOwnedPipelineCompletion(t, p.apply).token.(*pipelineSnapshotRequest)
-		require.True(t, ok)
-		require.NoError(t, e.handlePipelineSnapshotRequest(req))
-		require.NoError(t, <-done)
+		attempt := func() *pipelineSnapshotPlan {
+			t.Helper()
+			plan, err := e.newPipelineSnapshotPlan(nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { e.retirePipelineSnapshot(plan) })
+			done := make(chan error, 1)
+			go func() { done <- p.executePipelineSnapshotApply(plan, pipelineCheckpointCapture) }()
+			req, ok := awaitOwnedPipelineCompletion(t, p.apply).token.(*pipelineSnapshotRequest)
+			require.True(t, ok)
+			require.NoError(t, e.handlePipelineSnapshotRequest(req))
+			require.NoError(t, <-done)
+			return plan
+		}
+
+		captures, fences := len(fsm.captures), len(fsm.fences)
+		require.Less(t, e.applied, cut)
+		deferred := attempt()
+		require.True(t, deferred.deferred)
+		require.Nil(t, deferred.snapshot)
+		require.Nil(t, deferred.lease.snapshot)
+		require.Len(t, fsm.captures, captures)
+		require.Len(t, fsm.fences, fences)
+
+		e.setApplied(cut)
+		plan := attempt()
+		require.False(t, plan.deferred)
+		require.Equal(t, []uint64{cut}, fsm.captures[captures:])
+		require.Equal(t, []uint64{cut}, fsm.fences[fences:])
 		check(plan.lease.snapshot, snapshotIndex(plan.snapshot))
 		require.NoError(t, plan.lease.close())
 	})

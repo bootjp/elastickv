@@ -111,17 +111,14 @@ func prepareExternalSnapshotRestore(
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	destDataDir, tempDir, err := prepareExternalSnapshotRestoreDest(opts.DataDir)
+	dirs, err := prepareExternalSnapshotRestoreDest(opts.DataDir)
 	if err != nil {
 		return nil, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(tempDir)
-		}
-	}()
+	defer dirs.close()
 
+	tempDir := filepath.Join(dirs.parent.Name(), dirs.stage)
+	destDataDir := filepath.Join(dirs.parent.Name(), dirs.destination)
 	fsmSnapDir := filepath.Join(tempDir, fsmSnapDirName)
 	crc, payloadBytes, payloadSHA, err := writeSnapshot(ctx, opts.InputFSMPath, fsmSnapDir, opts.Index, opts.SnapshotCeilingMs)
 	if err != nil {
@@ -138,10 +135,9 @@ func prepareExternalSnapshotRestore(
 	if err := seedExternalSnapshotRestoreWithOrigin(ctx, tempDir, opts, token, crc); err != nil {
 		return nil, err
 	}
-	if err := finalizeExternalSnapshotRestoreDir(ctx, tempDir, destDataDir); err != nil {
+	if err := finalizeExternalSnapshotRestoreDir(ctx, dirs); err != nil {
 		return nil, err
 	}
-	committed = true
 
 	return &ExternalSnapshotRestoreResult{
 		DataDir:       destDataDir,
@@ -161,13 +157,13 @@ func seedExternalSnapshotRestoreWithOrigin(ctx context.Context, tempDir string, 
 	return seedExternalSnapshotRestoreDir(ctx, tempDir, opts, token)
 }
 
-func finalizeExternalSnapshotRestoreDir(ctx context.Context, tempDir string, destDataDir string) error {
+func finalizeExternalSnapshotRestoreDir(ctx context.Context, dirs *externalRestoreDirectory) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	if err := finalizeMigrationDir(tempDir, destDataDir); err != nil {
+	if err := dirs.publish(); err != nil {
 		if errors.Is(err, errMigrationDestinationExists) {
-			return errors.Wrapf(ErrExternalSnapshotRestoreExists, "destination exists: %s", destDataDir)
+			return errors.Wrapf(ErrExternalSnapshotRestoreExists, "destination exists: %s", filepath.Join(dirs.parent.Name(), dirs.destination))
 		}
 		return err
 	}
@@ -257,27 +253,50 @@ func normalizeExternalSnapshotRestoreOptions(opts ExternalSnapshotRestoreOptions
 	return opts, nil
 }
 
-func prepareExternalSnapshotRestoreDest(destDataDir string) (string, string, error) {
+type externalRestoreDirectory struct {
+	parent             *os.Root
+	stage, destination string
+	staged             *os.Root
+}
+
+func (d *externalRestoreDirectory) close() {
+	d.removeStage(d.stage)
+	_ = d.staged.Close()
+	_ = d.parent.Close()
+}
+
+func prepareExternalSnapshotRestoreDest(destDataDir string) (*externalRestoreDirectory, error) {
 	destDataDir = filepath.Clean(destDataDir)
-	parent, err := os.OpenRoot(filepath.Dir(destDataDir))
+	parent, err := openOwnedRaftDirectory(filepath.Dir(destDataDir))
 	if err != nil {
-		return "", "", errors.WithStack(err)
+		return nil, err
 	}
-	defer parent.Close()
-	name := filepath.Base(destDataDir)
+	dirs, err := createExternalRestoreStage(parent, filepath.Base(destDataDir))
+	if err != nil {
+		return nil, errors.Join(err, parent.Close())
+	}
+	return dirs, nil
+}
+
+func createExternalRestoreStage(parent *os.Root, name string) (*externalRestoreDirectory, error) {
+	destDataDir := filepath.Join(parent.Name(), name)
 	if _, err := parent.Lstat(name); err == nil {
-		return "", "", errors.Wrapf(ErrExternalSnapshotRestoreExists, "destination exists: %s", destDataDir)
+		return nil, errors.Wrapf(ErrExternalSnapshotRestoreExists, "destination exists: %s", destDataDir)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
-	const suffix = ".restore-prep"
-	if err := parent.Mkdir(name+suffix, defaultDirPerm); err != nil {
+	stage := name + ".restore-prep"
+	if err := parent.Mkdir(stage, defaultDirPerm); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return "", "", errors.Wrapf(ErrExternalSnapshotRestoreExists, "temporary destination exists: %s", destDataDir+suffix)
+			return nil, errors.Wrapf(ErrExternalSnapshotRestoreExists, "temporary destination exists: %s", filepath.Join(parent.Name(), stage))
 		}
-		return "", "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
-	return destDataDir, destDataDir + suffix, nil
+	staged, err := openOwnedRaftChild(parent, stage)
+	if err != nil {
+		return nil, err
+	}
+	return &externalRestoreDirectory{parent: parent, stage: stage, destination: name, staged: staged}, nil
 }
 
 func writeExternalFSMSnapshotFile(
@@ -523,19 +542,44 @@ func formatSnapName(term, index uint64) string {
 // directory already exists; the restore never replaces one.
 var errMigrationDestinationExists = errors.New("etcd migration: destination already exists")
 
-// finalizeMigrationDir publishes a fully written temporary data directory at
-// destDataDir without replacing an existing one, and syncs the parent.
-func finalizeMigrationDir(tempDir string, destDataDir string) error {
-	if err := renameDirNoReplace(tempDir, destDataDir); err != nil {
-		_ = os.RemoveAll(tempDir)
+// publish installs the staged directory and syncs its parent before returning.
+func (d *externalRestoreDirectory) publish() error {
+	if err := (checkpointDirectory{d.parent}).verify(); err != nil {
+		return err
+	}
+	if err := d.verifyStage(d.stage); err != nil {
+		return err
+	}
+	if err := renameOwnedEntryNoReplace(d.parent, d.stage, d.destination); err != nil {
 		if isRenameNoReplaceExists(err) {
-			return errors.Wrapf(errMigrationDestinationExists, "%s", destDataDir)
+			return errors.Wrap(errMigrationDestinationExists, d.destination)
 		}
 		return errors.WithStack(err)
 	}
-	if err := syncDir(filepath.Dir(destDataDir)); err != nil {
-		_ = os.RemoveAll(destDataDir)
+	if err := errors.Join(syncRaftDirectoryRoot(d.parent), (checkpointDirectory{d.parent}).verify(), d.verifyStage(d.destination)); err != nil {
+		d.removeStage(d.destination)
 		return err
 	}
 	return nil
+}
+
+func (d *externalRestoreDirectory) verifyStage(name string) error {
+	info, err := d.parent.Lstat(name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	owned, err := d.staged.Stat(".")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !info.IsDir() || !os.SameFile(info, owned) {
+		return errors.Wrap(ErrExternalSnapshotRestoreInvalid, "staging directory changed")
+	}
+	return nil
+}
+
+func (d *externalRestoreDirectory) removeStage(name string) {
+	if d.verifyStage(name) == nil {
+		_ = d.parent.RemoveAll(name)
+	}
 }

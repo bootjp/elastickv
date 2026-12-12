@@ -7,10 +7,12 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -179,4 +181,24 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 	})
 	require.NoError(t, err, "a pre-submission mismatch survives dedicated follower forwarding")
 	require.True(t, res.GetMismatch())
+}
+
+func TestMigrationFloorBeforeOptionalVersionCAS(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	api, ok := st.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	rt := &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Store: st}}
+	for _, version := range []byte{3, 4} {
+		require.NoError(t, api.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+			return api.StageRaftControlMetadata(ctx, []byte("migration-version-identity"), []byte{version})
+		}))
+		err := configureVersionCASGroup(rt, nil, t.TempDir(), "member", nil)
+		if version == 3 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "reader/apply floor")
+		}
+		require.False(t, rt.VersionCASCapable)
+	}
 }

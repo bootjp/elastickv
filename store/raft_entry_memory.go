@@ -16,6 +16,7 @@ type memoryRaftEntry struct {
 	failed      error
 	controlOnly bool
 	touched     bool
+	closed      bool // v4 scoped readers expire when the owning callback exits
 }
 
 func (s *mvccStore) memoryEntryScope(ctx context.Context) *memoryRaftEntry {
@@ -114,6 +115,7 @@ func (s *mvccStore) applyMemoryRaftEntry(ctx context.Context, index uint64, cont
 	staged := s.newMemoryEntryOverlayLocked()
 	s.mtx.RUnlock()
 	sc := &memoryRaftEntry{owner: s, staged: staged, index: index, controlOnly: controlOnly}
+	defer func() { sc.closed = true }()
 	if err := fn(context.WithValue(ctx, memoryEntryKey{}, sc)); err != nil {
 		return err
 	}

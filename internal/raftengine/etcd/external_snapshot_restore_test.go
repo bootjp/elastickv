@@ -236,29 +236,48 @@ func TestPrepareExternalSnapshotRestoreCreatesTempRootAtomically(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	dest := filepath.Join(root, "raft")
-	gotDest, tempDir, err := prepareExternalSnapshotRestoreDest(dest)
+	dirs, err := prepareExternalSnapshotRestoreDest(dest)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
-	require.Equal(t, dest, gotDest)
-	require.DirExists(t, tempDir)
+	defer dirs.close()
+	require.Equal(t, dest, filepath.Join(dirs.parent.Name(), dirs.destination))
+	require.DirExists(t, filepath.Join(dirs.parent.Name(), dirs.stage))
 
-	_, _, err = prepareExternalSnapshotRestoreDest(dest)
+	_, err = prepareExternalSnapshotRestoreDest(dest)
 	require.ErrorIs(t, err, ErrExternalSnapshotRestoreExists)
 }
 
 func TestFinalizeMigrationDirRefusesExistingDestination(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	tempDir := filepath.Join(root, "temp")
 	destDir := filepath.Join(root, "dest")
-	require.NoError(t, os.Mkdir(tempDir, 0o755))
+	dirs, err := prepareExternalSnapshotRestoreDest(destDir)
+	require.NoError(t, err)
+	tempDir := filepath.Join(root, dirs.stage)
 	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "marker"), []byte("temp"), 0o600))
 	require.NoError(t, os.Mkdir(destDir, 0o755))
 
-	err := finalizeMigrationDir(tempDir, destDir)
+	err = dirs.publish()
+	dirs.close()
 	require.ErrorIs(t, err, errMigrationDestinationExists)
 	require.DirExists(t, destDir)
 	require.NoFileExists(t, filepath.Join(destDir, "marker"))
 	_, statErr := os.Stat(tempDir)
 	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestExternalRestoreCleanupPreservesReplacementStage(t *testing.T) {
+	root := t.TempDir()
+	dirs, err := prepareExternalSnapshotRestoreDest(filepath.Join(root, "dest"))
+	require.NoError(t, err)
+	t.Cleanup(dirs.close)
+	stage := filepath.Join(root, dirs.stage)
+	require.NoError(t, os.Rename(stage, stage+".original"))
+	require.NoError(t, os.Mkdir(stage, 0o700))
+	marker := filepath.Join(stage, "replacement")
+	require.NoError(t, os.WriteFile(marker, []byte("replacement"), 0o600))
+
+	require.ErrorIs(t, dirs.publish(), ErrExternalSnapshotRestoreInvalid)
+	dirs.removeStage(dirs.stage)
+	require.FileExists(t, marker)
+	require.NoDirExists(t, filepath.Join(root, dirs.destination))
 }

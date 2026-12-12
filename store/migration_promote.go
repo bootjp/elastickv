@@ -257,11 +257,7 @@ func (s *pebbleStore) promoteVersionsLocked(ctx context.Context, opts PromoteVer
 		return PromoteVersionsResult{Done: true}, nil
 	}
 
-	state, cursor, err := s.pebblePromotionStateAndCursor(opts)
-	if err != nil {
-		return PromoteVersionsResult{}, err
-	}
-	replayed, err := s.pebblePromotionReplayed(opts.AppliedIndex)
+	state, cursor, replayed, err := s.pebblePromotionProgress(opts)
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}
@@ -303,6 +299,15 @@ func (s *pebbleStore) finishCompletedPebblePromotion(opts PromoteVersionsOptions
 
 func (state versionRetirementState) promotionReplayed(index, persisted uint64) bool {
 	return state.adoptionEpoch != 0 && index != 0 && index <= persisted
+}
+
+func (s *pebbleStore) pebblePromotionProgress(opts PromoteVersionsOptions) (PromotionState, []byte, bool, error) {
+	state, cursor, err := s.pebblePromotionStateAndCursor(opts)
+	if err != nil {
+		return PromotionState{}, nil, false, err
+	}
+	replayed, err := s.pebblePromotionReplayed(opts.AppliedIndex)
+	return state, cursor, replayed, err
 }
 
 func (s *pebbleStore) pebblePromotionReplayed(index uint64) (bool, error) {

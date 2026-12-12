@@ -43,7 +43,10 @@ type VersionRetirementSelector struct {
 	// AuthorizeCutover checks the durable serving state and applied configuration
 	// before either physical cleanup or logical retirement.
 	AuthorizeCutover func(MigrationServingState, uint64, VersionRetirement) error
-	Match            func(key, value []byte) bool
+	// AuthorizeHistoricalReplay checks ordered historical frames against
+	// the live adoption marker and durable lineage.
+	AuthorizeHistoricalReplay func(context.Context, MigrationServingState, uint64, bool, VersionRetirement) error
+	Match                     func(key, value []byte) bool
 	// Recover the required physical anchor policy even for records written
 	// before NoReclaim was persisted.
 	NoReclaim bool
@@ -526,7 +529,7 @@ func (s *mvccStore) StageVersionRetirement(ctx context.Context, record VersionRe
 	if scope == nil || scope.index == 0 || scope.controlOnly {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	if err := scope.staged.checkCleanupJobLocked(record.cleanupAuthorityOptions()); err != nil {
+	if err := scope.staged.checkCleanupJobLocked(ctx, record.cleanupAuthorityOptions()); err != nil {
 		return scope.fail(err)
 	}
 	state := scope.staged.versionRetirement

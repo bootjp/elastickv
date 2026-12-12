@@ -28,6 +28,9 @@ func MarshalMigrationCleanupCommand(req *pb.CleanupMigrationRequest) ([]byte, er
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
+		b = appendCurrentCleanupWireMarker(b)
+	}
 	if len(b) >= maxMarshaledCommandSize {
 		return nil, errors.New("marshaled migration cleanup request too large")
 	}
@@ -52,10 +55,10 @@ func (f *kvFSM) applyMigrationCleanup(ctx context.Context, data []byte) any {
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_PARTITION {
 		return f.applyMigrationPartitionControl(ctx, req)
 	}
-	return f.applyMigrationCleanupRequest(ctx, req)
+	return f.applyMigrationCleanupRequest(ctx, req, data)
 }
 
-func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest) any {
+func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte) any {
 	if migrationOwnershipControlMode(req.GetMode()) || req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
 		return f.applyLegacyMigrationCleanupRequest(ctx, req)
 	}
@@ -64,7 +67,7 @@ func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.Cleanu
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: load migration version identity"))
 	}
 	if protected {
-		return f.applyVersionIdentityCleanup(ctx, req)
+		return f.applyVersionIdentityCleanup(ctx, req, data)
 	}
 	return f.applyLegacyMigrationCleanupRequest(ctx, req)
 }
@@ -119,8 +122,8 @@ func (f *kvFSM) applyLegacyMigrationVersionCleanup(ctx context.Context, cleaner 
 	return result
 }
 
-func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) any {
-	active, err := MigrationVersionRetirementEnabled(ctx, f.store)
+func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte) any {
+	version, err := migrationVersionIdentityVersion(ctx, f.store)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
@@ -134,25 +137,52 @@ func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.Cleanup
 		if err != nil || replayed {
 			return errors.WithStack(err)
 		}
-		if !active {
-			response = errors.WithStack(store.ErrVersionRetirementUnavailable)
-			return nil
-		}
-		result, err := f.stageVersionIdentityCleanup(ctx, req)
-		if err == nil {
-			response = result
-			return nil
-		}
-		if isVersionIdentityCleanupVerdict(err) {
-			response = err
-			return nil
-		}
+		response, err = f.applyCommittedVersionCleanup(ctx, req, data, version)
 		return err
 	})
 	if err != nil {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: apply version identity cleanup"))
 	}
 	return response
+}
+
+func (f *kvFSM) applyCommittedVersionCleanup(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte, version byte) (any, error) {
+	if version < migrationIdentityRetirementVersion {
+		return errors.WithStack(store.ErrVersionRetirementUnavailable), nil
+	}
+	if err := f.verifyMigrationCleanupConfiguration(ctx, req); err != nil {
+		if errors.Is(err, ErrMigrationConfigurationChanged) {
+			return err, nil
+		}
+		return nil, err
+	}
+	ctx, req, err := f.committedVersionCleanupRequest(ctx, req, data, version)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := f.stageVersionIdentityCleanup(ctx, req)
+	if err == nil {
+		return result, nil
+	}
+	if isVersionIdentityCleanupVerdict(err) {
+		return err, nil
+	}
+	return nil, err
+}
+
+func (f *kvFSM) committedVersionCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte, version byte) (context.Context, *pb.CleanupMigrationRequest, error) {
+	if version != migrationIdentityRetirementVersion && !hasHistoricalCleanupSourceGroup(data) {
+		return ctx, req, nil
+	}
+	old, err := decodeHistoricalCleanup(data)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if version == migrationIdentityRetirementVersion && old.GetExpectedSourceGroupId() != 0 && old.GetExpectedSourceGroupId() != f.shardGroupID {
+		return ctx, nil, errors.WithStack(store.ErrMigrationCleanupCutover)
+	}
+	return context.WithValue(ctx, versionTwoCleanupKey{}, versionTwoCleanupAuthority{request: old, groupID: f.shardGroupID}), old, nil
 }
 
 func isVersionIdentityCleanupVerdict(err error) bool {
@@ -183,11 +213,11 @@ func checkCommittedCleanupSelector(req *pb.CleanupMigrationRequest) error {
 }
 
 func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) (store.CleanupVersionsResult, error) {
-	if err := f.verifyMigrationCleanupConfiguration(ctx, req); err != nil {
-		return store.CleanupVersionsResult{}, err
-	}
-	if err := checkCommittedCleanupSelector(req); err != nil {
-		return store.CleanupVersionsResult{}, err
+	replay, _ := ctx.Value(versionTwoCleanupKey{}).(versionTwoCleanupAuthority)
+	if replay.request != req {
+		if err := checkCommittedCleanupSelector(req); err != nil {
+			return store.CleanupVersionsResult{}, err
+		}
 	}
 	if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
 		return store.CleanupVersionsResult{}, err
@@ -201,6 +231,10 @@ func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.Cleanup
 			return store.CleanupVersionsResult{}, errors.WithStack(err)
 		}
 	}
+	return f.stageVersionCleanupAndRetirement(ctx, req, retirement, record)
+}
+
+func (f *kvFSM) stageVersionCleanupAndRetirement(ctx context.Context, req *pb.CleanupMigrationRequest, retirement store.VersionRetirementStore, record *store.VersionRetirement) (store.CleanupVersionsResult, error) {
 	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
 	opts.Retirement = record
 	result, err := store.StageRaftEntryMigrationCleanup(ctx, opts)

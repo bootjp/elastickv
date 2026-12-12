@@ -1,13 +1,15 @@
 package etcd
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"hash/crc32"
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 
-	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -41,18 +43,50 @@ func (r pipelineFileByteReader) ReadByte() (byte, error) {
 // Locate ranges without materializing the body; CRC covers the ENTIRE inner
 // protobuf before a byte is published into the new verified FSM file.
 type pipelineRaftFileSnapshot struct {
-	path     string
+	root     *os.Root
+	file     *os.File
+	info     os.FileInfo
+	name     string
 	expected *raftpb.SnapshotMetadata
+	digest   [sha256.Size]byte
 }
 
-func (*pipelineRaftFileSnapshot) Close() error { return nil }
-
-func (s *pipelineRaftFileSnapshot) WriteTo(w io.Writer) (written int64, err error) {
-	file, err := atomicdir.OpenFile(s.path, os.O_RDONLY, 0)
+func openPipelineRaftFile(path string, expected *raftpb.SnapshotMetadata, digest [sha256.Size]byte) (*pipelineRaftFileSnapshot, error) {
+	root, err := openOwnedRaftDirectory(filepath.Dir(path))
 	if err != nil {
-		return 0, errors.WithStack(err)
+		return nil, err
 	}
-	defer func() { err = errors.CombineErrors(err, file.Close()) }()
+	name := filepath.Base(path)
+	file, info, err := openNormalizationDescriptor(root, name)
+	if err != nil {
+		return nil, errors.Join(err, root.Close())
+	}
+	return &pipelineRaftFileSnapshot{root: root, file: file, info: info, name: name, expected: expected, digest: digest}, nil
+}
+
+func openNormalizationDescriptor(root *os.Root, name string) (*os.File, os.FileInfo, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	if !info.Mode().IsRegular() || namespacePreallocationUnlinked(info) != nil {
+		return nil, nil, errors.Wrapf(errInvalidStorageWork, "unowned normalization descriptor %q", name)
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	actual, err := file.Stat()
+	if err != nil || !os.SameFile(info, actual) {
+		return nil, nil, errors.Join(errInvalidStorageWork, err, file.Close())
+	}
+	return file, info, nil
+}
+
+func (s *pipelineRaftFileSnapshot) Close() error { return errors.Join(s.file.Close(), s.root.Close()) }
+
+func (s *pipelineRaftFileSnapshot) WriteTo(w io.Writer) (int64, error) {
+	file := s.file
 	data, err := verifiedPipelineRaftFile(file)
 	if err != nil {
 		return 0, err
@@ -68,7 +102,11 @@ func (s *pipelineRaftFileSnapshot) WriteTo(w io.Writer) (written int64, err erro
 	if !ok {
 		return 0, errors.WithStack(errSnapshotRequired)
 	}
-	written, err = io.CopyBuffer(w, io.NewSectionReader(file, body.offset, body.length), make([]byte, pipelineSnapshotCopyBuffer))
+	hash := sha256.New()
+	written, err := io.CopyBuffer(io.MultiWriter(w, hash), io.NewSectionReader(file, body.offset, body.length), make([]byte, pipelineSnapshotCopyBuffer))
+	if err == nil && (written != body.length || !bytes.Equal(hash.Sum(nil), s.digest[:])) {
+		return written, errors.Wrap(errInvalidStorageWork, "selected Raft snapshot body changed")
+	}
 	return written, errors.WithStack(err)
 }
 

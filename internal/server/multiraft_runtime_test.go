@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -39,7 +40,7 @@ func TestBuildShardGroupOwnsDirectoryBeforeRecoveringFSM(t *testing.T) {
 	owner, err := etcdraftengine.AcquireRaftDirectoryOwnership(dataDir)
 	require.NoError(t, err)
 	runtimes, err := open()
-	require.ErrorContains(t, err, "lock Raft directory before recovering FSM")
+	require.ErrorIs(t, err, syscall.EWOULDBLOCK)
 	require.Empty(t, runtimes)
 	require.NoDirExists(t, storeDir)
 	require.DirExists(t, backup)

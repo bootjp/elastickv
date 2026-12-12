@@ -153,11 +153,7 @@ func (s *pebbleStore) ApplyMVCCPromotionPlan(ctx context.Context, opts PromoteVe
 	if err := s.validateMVCCPromotionAuthority(opts, plan); err != nil {
 		return PromoteVersionsResult{}, err
 	}
-	state, _, err := s.pebblePromotionStateAndCursor(opts)
-	if err != nil {
-		return PromoteVersionsResult{}, err
-	}
-	replayed, err := s.pebblePromotionReplayed(opts.AppliedIndex)
+	state, _, replayed, err := s.pebblePromotionProgress(opts)
 	if err != nil {
 		return PromoteVersionsResult{}, err
 	}

@@ -379,17 +379,7 @@ func (e *Engine) holdSyncCommitReplies(rd etcdraft.Ready) etcdraft.Ready {
 				keep = make([]*raftpb.Message, 0, len(rd.Messages))
 				keep = append(keep, rd.Messages[:i]...)
 			}
-			route := e.captureRemovedLeaderRoute(msg, e.applied, index)
-			reply := syncCommitReply{index: index, route: route, dispatcher: e.peerDispatchers[msg.GetTo()], message: cloneDispatchMessage(*msg)}
-			if e.peerMVCCAuth != nil {
-				participation, err := e.captureMVCCParticipation(*msg)
-				if err != nil {
-					e.dispatchDropCount.Add(1)
-					continue
-				}
-				reply.participation = participation
-			}
-			e.syncReplies = append(e.syncReplies, reply)
+			e.holdSyncCommitReply(msg, index)
 		} else if keep != nil {
 			keep = append(keep, msg)
 		}
@@ -400,6 +390,20 @@ func (e *Engine) holdSyncCommitReplies(rd etcdraft.Ready) etcdraft.Ready {
 	return rd
 }
 
+func (e *Engine) holdSyncCommitReply(msg *raftpb.Message, index uint64) {
+	route := e.captureRemovedLeaderRoute(msg, e.applied, index)
+	reply := syncCommitReply{index: index, route: route, dispatcher: e.peerDispatchers[msg.GetTo()], message: cloneDispatchMessage(*msg)}
+	if e.peerMVCCAuth != nil {
+		participation, err := e.captureMVCCParticipation(*msg)
+		if err != nil {
+			e.dispatchDropCount.Add(1)
+			return
+		}
+		reply.participation = participation
+	}
+	e.syncReplies = append(e.syncReplies, reply)
+}
+
 func (e *Engine) releaseSyncCommitReplies() error {
 	for len(e.syncReplies) > 0 {
 		reply := e.syncReplies[0]
@@ -408,24 +412,31 @@ func (e *Engine) releaseSyncCommitReplies() error {
 		}
 		e.syncReplies[0] = syncCommitReply{}
 		e.syncReplies = e.syncReplies[1:]
-		if pd := e.peerDispatchers[reply.message.GetTo()]; pd != nil && pd == reply.dispatcher {
-			if e.peerMVCCAuth != nil {
-				current, err := e.captureMVCCParticipation(reply.message)
-				if err != nil {
-					return err
-				}
-				if current != reply.participation {
-					continue
-				}
-			}
-			if err := e.sendMessages([]raftpb.Message{reply.message}); err != nil {
-				return err
-			}
-		} else if peer := reply.route.take(reply.dispatcher, reply.index); peer.NodeID != 0 {
-			e.sendRemovedLeaderReply(peer, dispatchRequest{msg: reply.message})
+		if err := e.releaseSyncCommitReply(reply); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (e *Engine) releaseSyncCommitReply(reply syncCommitReply) error {
+	pd := e.peerDispatchers[reply.message.GetTo()]
+	if pd == nil || pd != reply.dispatcher {
+		if peer := reply.route.take(reply.dispatcher, reply.index); peer.NodeID != 0 {
+			e.sendRemovedLeaderReply(peer, dispatchRequest{msg: reply.message})
+		}
+		return nil
+	}
+	if e.peerMVCCAuth != nil {
+		current, err := e.captureMVCCParticipation(reply.message)
+		if err != nil {
+			return err
+		}
+		if current != reply.participation {
+			return nil
+		}
+	}
+	return e.sendMessages([]raftpb.Message{reply.message})
 }
 
 type removedLeaderRoute struct {

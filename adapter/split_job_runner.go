@@ -1186,7 +1186,10 @@ func (s *DistributionServer) finishSplitJobHistory(ctx context.Context, job dist
 	if err != nil {
 		return splitJobCatalogStatusError(err)
 	}
-	if current.Phase != job.Phase {
+	// Cleanup and abandonment both inspect evidence before entering this
+	// transaction. A runner may refresh or invalidate that evidence without
+	// changing the phase. Retry from the new job before archiving it.
+	if !distribution.SplitJobsEquivalent(current, job) {
 		return nil
 	}
 	nowMs := time.Now().UnixMilli()

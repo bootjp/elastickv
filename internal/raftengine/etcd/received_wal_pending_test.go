@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
@@ -114,7 +115,10 @@ func pendingHeapCrashChild(t *testing.T, root, phase string) {
 		candidate := raftTestSnapshot(pendingHeapCut, 2, []uint64{1, 2, 3}, receivedValuePayload(t))
 		hs := proto.CloneOf(&d.hardState)
 		hs.Term, hs.Commit, hs.Vote = proto.Uint64(2), proto.Uint64(pendingHeapCut), nil
-		require.NoError(t, saveReceivedCut(newCheckpointStorage(logger, d.w, snapDir), root, &candidate, hs))
+		rootDir, err := openOwnedRaftDirectory(snapDir)
+		require.NoError(t, err)
+		writer := newCheckpointStorage(logger, d.w, rootDir)
+		require.NoError(t, saveReceivedCut(writer, root, &candidate, hs))
 	} else {
 		require.Equal(t, "select", phase)
 		selectPendingHeapCut(t, cfg)
@@ -152,7 +156,11 @@ func TestReceivedWALPendingConflictingSnapshot(t *testing.T) {
 	f.stage(t)
 	other := proto.CloneOf(f.snapshot)
 	other.Metadata.ConfState.Voters = []uint64{1, 2}
-	require.NoError(t, f.e.persist.SaveSnap(other))
+	// Seed the legacy conflicting marker while leaving the candidate name
+	// vacant for the live writer.
+	storage, ok := f.e.persist.(*nativeRaftStorage)
+	require.True(t, ok)
+	require.NoError(t, storage.writeRaftSnapshotMarker(other))
 	require.NoError(t, saveReceivedCut(f.e.persist, f.cfg.DataDir, f.snapshot, f.state))
 	f.stop(t)
 	for range 2 {
@@ -170,9 +178,9 @@ func TestReceivedPendingSnapshotAboveCommit(t *testing.T) {
 	require.NoError(t, saveReceivedCut(f.e.persist, f.cfg.DataDir, f.snapshot, f.state))
 	other := walSnapshotFor(*f.snapshot)
 	other.Index = proto.Uint64(12)
-	storage, ok := f.e.persist.(*checkpointStorage)
-	require.True(t, ok)
-	require.NoError(t, storage.writer.SaveSnapshot(&other))
+	storage, ok := f.e.persist.(*nativeRaftStorage)
+	require.True(t, ok, "expected native storage, got %T", f.e.persist)
+	require.NoError(t, storage.w.SaveSnapshot(&other))
 	f.stop(t)
 	p, err := PrepareReceivedSnapshotOpen(f.cfg)
 	if p != nil {
@@ -340,5 +348,43 @@ func TestReceivedPendingPredecessorCrashBeforeRename(t *testing.T) {
 		require.NoDirExists(t, r.rollbackStage(dir)+".compact")
 		require.NoFileExists(t, filepath.Join(dir, receivedPendingName))
 		require.NoFileExists(t, filepath.Join(dir, r.Sibling+receivedReclaimSuffix))
+	}
+}
+
+func TestReceivedSiblingRejectsReplacedCheckpointDirectory(t *testing.T) {
+	smallReceivedWAL(t)
+	f := newReceivedCutFixture(t)
+	entries := nativeReceivedEntries(2, 12, 1)
+	require.NoError(t, f.e.persist.Save(nil, entries))
+	r, image := f.stage(t)
+	require.True(t, r.Replace)
+	w, err := r.seedSibling(f.cfg.DataDir, image)
+	require.NoError(t, err)
+	dir := filepath.Join(f.cfg.DataDir, snapDirName)
+	replaceCheckpointDirectory(t, dir, r.Before.name())
+	active := filepath.Join(f.cfg.DataDir, walDirName)
+	before, err := os.Stat(active)
+	require.NoError(t, err)
+	segment := lastWALFile(t, filepath.Join(f.cfg.DataDir, r.Sibling, walDirName))
+	require.ErrorContains(t, f.e.installReceivedSibling(r, w, f.snapshot, f.state), "checkpoint directory changed")
+	lock, err := fileutil.TryLockFile(segment, os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, lock.Close())
+	after, err := os.Stat(active)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+	for _, path := range []string{dir, dir + ".original"} {
+		require.NoFileExists(t, filepath.Join(path, r.Descriptor))
+	}
+	f.stop(t)
+	require.NoError(t, os.Rename(dir, dir+".foreign"))
+	require.NoError(t, os.Rename(dir+".original", dir))
+	p, err := PrepareReceivedSnapshotOpen(f.cfg)
+	require.NoError(t, err)
+	defer p.Close()
+	require.Equal(t, r.Before.Index, p.SnapshotIndex())
+	require.Len(t, p.selected.entries, len(entries))
+	for i := range entries {
+		require.True(t, proto.Equal(entries[i], &p.selected.entries[i]))
 	}
 }

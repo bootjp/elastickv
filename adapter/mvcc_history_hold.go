@@ -70,7 +70,7 @@ func (i *Internal) confirmOrReleaseMVCCHistoryHold(ctx context.Context, request 
 	if !ok || i.mvccHistoryProbe == nil || i.migrationProposer == nil {
 		return nil, errors.WithStack(store.ErrNotSupported)
 	}
-	conf, err := i.mvccHistoryConfiguration()
+	conf, err := i.mvccHistoryHoldConfiguration(request)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +92,17 @@ func (i *Internal) confirmOrReleaseMVCCHistoryHold(ctx context.Context, request 
 	return &pb.CleanupMigrationResponse{MvccHistoryHold: encoded}, errors.WithStack(err)
 }
 
+func (i *Internal) mvccHistoryHoldConfiguration(request MVCCHistoryHoldRequest) (raftengine.NativeConfiguration, error) {
+	conf, err := i.mvccHistoryConfiguration()
+	if err != nil {
+		return conf, err
+	}
+	if expected := request.Hold.ConfigurationIndex; !request.Release && expected != 0 && expected != conf.Index {
+		return conf, errors.WithStack(kv.ErrMigrationConfigurationChanged)
+	}
+	return conf, nil
+}
+
 func (i *Internal) mvccHistoryConfiguration() (raftengine.NativeConfiguration, error) {
 	reader, ok := i.leader.(interface {
 		NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool)
@@ -101,10 +112,45 @@ func (i *Internal) mvccHistoryConfiguration() (raftengine.NativeConfiguration, e
 	}
 	conf, _, valid := reader.NativeConfigurationSnapshot()
 	if !valid || conf.Index == 0 || conf.AutoLeave || len(conf.VotersOutgoing) != 0 || len(conf.LearnersNext) != 0 ||
-		len(conf.Voters) == 0 || len(conf.Voters)+len(conf.Learners) != len(conf.Members) {
+		len(conf.Voters) == 0 || !completeHistoryRoster(conf) {
 		return conf, errors.WithStack(kv.ErrMigrationConfigurationChanged)
 	}
 	return conf, nil
+}
+
+// A member count alone permits a duplicate voter or an unconfigured peer
+// to substitute for a learner in every round of probing.
+func completeHistoryRoster(conf raftengine.NativeConfiguration) bool {
+	if len(conf.Voters)+len(conf.Learners) != len(conf.Members) {
+		return false
+	}
+	members := make(map[uint64]bool, len(conf.Members))
+	for _, member := range conf.Members {
+		if member.ID == 0 || member.Address == "" || members[member.ID] {
+			return false
+		}
+		members[member.ID] = true
+	}
+	for _, role := range [][]uint64{conf.Voters, conf.Learners} {
+		for _, id := range role {
+			if !members[id] {
+				return false
+			}
+			delete(members, id)
+		}
+	}
+	return true
+}
+
+func (i *Internal) checkHistoryConfiguration(expected raftengine.NativeConfiguration) error {
+	current, err := i.mvccHistoryConfiguration()
+	if err != nil {
+		return err
+	}
+	if !kv.MVCCActivationConfigurationMatches(expected, current) {
+		return errors.WithStack(kv.ErrMigrationConfigurationChanged)
+	}
+	return nil
 }
 
 func (i *Internal) startOrReadMVCCHistoryHold(ctx context.Context, reader store.MVCCHistoryRetainer,
@@ -138,19 +184,10 @@ func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.
 	hold store.MVCCHistoryHold, oldest uint64,
 ) (store.MVCCHistoryHold, error) {
 	if hold.Floor == 0 {
-		acks, err := i.collectMVCCHistoryReports(ctx, conf, hold, 0)
+		var err error
+		hold, err = i.publishPreparedMVCCHistoryFloor(ctx, conf, hold, oldest)
 		if err != nil {
 			return hold, err
-		}
-		hold.Floor = 1
-		for _, ack := range acks {
-			hold.Floor = max(hold.Floor, ack.Watermarks.Pending, ack.Watermarks.Committed)
-		}
-		if err := i.confirmPreparedMVCCHistoryFloor(ctx, conf, hold, oldest, acks); err != nil {
-			prepared := hold
-			prepared.Floor = 0
-			return hold, errors.Join(err, i.proposeMVCCHistoryHold(ctx,
-				kv.MVCCHistoryHoldCommand{Hold: prepared, Phase: store.MVCCHistoryRelease}))
 		}
 	}
 	if hold.Floor > oldest {
@@ -164,6 +201,29 @@ func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.
 		if report.Watermarks.Committed != hold.Floor || report.Watermarks.Pending != 0 {
 			return hold, errors.WithStack(store.ErrStaleMVCCHistoryHold)
 		}
+	}
+	return hold, nil
+}
+
+func (i *Internal) publishPreparedMVCCHistoryFloor(ctx context.Context, conf raftengine.NativeConfiguration,
+	hold store.MVCCHistoryHold, oldest uint64,
+) (store.MVCCHistoryHold, error) {
+	acks, err := i.collectMVCCHistoryReports(ctx, conf, hold, 0)
+	if err != nil {
+		return hold, err
+	}
+	hold.Floor = 1
+	for _, ack := range acks {
+		hold.Floor = max(hold.Floor, ack.Watermarks.Pending, ack.Watermarks.Committed)
+	}
+	if err := i.confirmPreparedMVCCHistoryFloor(ctx, conf, hold, oldest, acks); err != nil {
+		if errors.Is(err, kv.ErrMigrationConfigurationChanged) {
+			return hold, err
+		}
+		prepared := hold
+		prepared.Floor = 0
+		return hold, errors.Join(err, i.proposeMVCCHistoryHold(ctx,
+			kv.MVCCHistoryHoldCommand{Hold: prepared, Phase: store.MVCCHistoryRelease}))
 	}
 	return hold, nil
 }
@@ -207,6 +267,12 @@ func (i *Internal) proposeMVCCHistoryHold(ctx context.Context, command kv.MVCCHi
 func (i *Internal) collectMVCCHistoryReports(ctx context.Context, conf raftengine.NativeConfiguration,
 	hold store.MVCCHistoryHold, floor uint64,
 ) ([]kv.MVCCHistoryAcknowledgment, error) {
+	if hold.ConfigurationIndex != conf.Index {
+		return nil, errors.WithStack(kv.ErrMigrationConfigurationChanged)
+	}
+	if err := i.checkHistoryConfiguration(conf); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(hold)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -223,8 +289,9 @@ func (i *Internal) collectMVCCHistoryReports(ctx context.Context, conf raftengin
 			return err
 		})
 	}
-	if err := group.Wait(); err != nil {
-		return nil, errors.WithStack(err)
+	probeErr := group.Wait()
+	if err := errors.Join(probeErr, i.checkHistoryConfiguration(conf)); err != nil {
+		return nil, err
 	}
 	return acks, nil
 }

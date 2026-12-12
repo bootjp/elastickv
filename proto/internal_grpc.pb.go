@@ -929,3 +929,187 @@ var Internal_ServiceDesc = grpc.ServiceDesc{
 	},
 	Metadata: "internal.proto",
 }
+
+const (
+	MigrationV4_OpenJob_FullMethodName     = "/MigrationV4/OpenJob"
+	MigrationV4_StagePage_FullMethodName   = "/MigrationV4/StagePage"
+	MigrationV4_SealBracket_FullMethodName = "/MigrationV4/SealBracket"
+)
+
+// MigrationV4Client is the client API for MigrationV4 service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Reserved for the fenced migration protocol. Registration and admission require
+// both groups' activation and independent verification of the job authority.
+type MigrationV4Client interface {
+	OpenJob(ctx context.Context, in *MigrationV4AuthenticatedHeader, opts ...grpc.CallOption) (*MigrationV4HeaderAck, error)
+	StagePage(ctx context.Context, in *MigrationV4Page, opts ...grpc.CallOption) (*MigrationV4PageAck, error)
+	SealBracket(ctx context.Context, in *MigrationV4Seal, opts ...grpc.CallOption) (*MigrationV4SealAck, error)
+}
+
+type migrationV4Client struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewMigrationV4Client(cc grpc.ClientConnInterface) MigrationV4Client {
+	return &migrationV4Client{cc}
+}
+
+func (c *migrationV4Client) OpenJob(ctx context.Context, in *MigrationV4AuthenticatedHeader, opts ...grpc.CallOption) (*MigrationV4HeaderAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MigrationV4HeaderAck)
+	err := c.cc.Invoke(ctx, MigrationV4_OpenJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *migrationV4Client) StagePage(ctx context.Context, in *MigrationV4Page, opts ...grpc.CallOption) (*MigrationV4PageAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MigrationV4PageAck)
+	err := c.cc.Invoke(ctx, MigrationV4_StagePage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *migrationV4Client) SealBracket(ctx context.Context, in *MigrationV4Seal, opts ...grpc.CallOption) (*MigrationV4SealAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MigrationV4SealAck)
+	err := c.cc.Invoke(ctx, MigrationV4_SealBracket_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// MigrationV4Server is the server API for MigrationV4 service.
+// All implementations must embed UnimplementedMigrationV4Server
+// for forward compatibility.
+//
+// Reserved for the fenced migration protocol. Registration and admission require
+// both groups' activation and independent verification of the job authority.
+type MigrationV4Server interface {
+	OpenJob(context.Context, *MigrationV4AuthenticatedHeader) (*MigrationV4HeaderAck, error)
+	StagePage(context.Context, *MigrationV4Page) (*MigrationV4PageAck, error)
+	SealBracket(context.Context, *MigrationV4Seal) (*MigrationV4SealAck, error)
+	mustEmbedUnimplementedMigrationV4Server()
+}
+
+// UnimplementedMigrationV4Server must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedMigrationV4Server struct{}
+
+func (UnimplementedMigrationV4Server) OpenJob(context.Context, *MigrationV4AuthenticatedHeader) (*MigrationV4HeaderAck, error) {
+	return nil, status.Error(codes.Unimplemented, "method OpenJob not implemented")
+}
+func (UnimplementedMigrationV4Server) StagePage(context.Context, *MigrationV4Page) (*MigrationV4PageAck, error) {
+	return nil, status.Error(codes.Unimplemented, "method StagePage not implemented")
+}
+func (UnimplementedMigrationV4Server) SealBracket(context.Context, *MigrationV4Seal) (*MigrationV4SealAck, error) {
+	return nil, status.Error(codes.Unimplemented, "method SealBracket not implemented")
+}
+func (UnimplementedMigrationV4Server) mustEmbedUnimplementedMigrationV4Server() {}
+func (UnimplementedMigrationV4Server) testEmbeddedByValue()                     {}
+
+// UnsafeMigrationV4Server may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to MigrationV4Server will
+// result in compilation errors.
+type UnsafeMigrationV4Server interface {
+	mustEmbedUnimplementedMigrationV4Server()
+}
+
+func RegisterMigrationV4Server(s grpc.ServiceRegistrar, srv MigrationV4Server) {
+	// If the following call panics, it indicates UnimplementedMigrationV4Server was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&MigrationV4_ServiceDesc, srv)
+}
+
+func _MigrationV4_OpenJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MigrationV4AuthenticatedHeader)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MigrationV4Server).OpenJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MigrationV4_OpenJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MigrationV4Server).OpenJob(ctx, req.(*MigrationV4AuthenticatedHeader))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MigrationV4_StagePage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MigrationV4Page)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MigrationV4Server).StagePage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MigrationV4_StagePage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MigrationV4Server).StagePage(ctx, req.(*MigrationV4Page))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MigrationV4_SealBracket_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MigrationV4Seal)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MigrationV4Server).SealBracket(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MigrationV4_SealBracket_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MigrationV4Server).SealBracket(ctx, req.(*MigrationV4Seal))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// MigrationV4_ServiceDesc is the grpc.ServiceDesc for MigrationV4 service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var MigrationV4_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "MigrationV4",
+	HandlerType: (*MigrationV4Server)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "OpenJob",
+			Handler:    _MigrationV4_OpenJob_Handler,
+		},
+		{
+			MethodName: "StagePage",
+			Handler:    _MigrationV4_StagePage_Handler,
+		},
+		{
+			MethodName: "SealBracket",
+			Handler:    _MigrationV4_SealBracket_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "internal.proto",
+}

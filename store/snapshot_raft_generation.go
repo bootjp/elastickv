@@ -13,8 +13,10 @@ import (
 )
 
 type snapshotCandidateTail struct {
-	commit uint64
-	apply  func(MVCCStore) error
+	commit            uint64
+	apply             func(MVCCStore) error
+	cipher            *encryption.Cipher
+	publishEncryption func() error
 }
 
 type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher, uint32) (*encryption.MVCCResealReservation, error)
@@ -35,13 +37,17 @@ func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commi
 	return s.restoreSnapshotWithCommit(r, nil, &snapshotRestoreCommit{index: index, stamp: stamp, complete: complete, tail: tail})
 }
 
-func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
-	candidate, err := newPebbleStoreInFormat(dir, s.keys, s.snapshotTailOptions(stamp))
+func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail *snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
+	candidate, err := s.openSnapshotTailCandidate(dir, stamp)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { retErr = errors.Join(retErr, candidate.Close()) }()
 	if err := tail.apply(candidate); err != nil {
+		return nil, err
+	}
+	// Replay can change both the policy floor and the candidate's cipher.
+	if err := candidate.verifyMigrationReaderFloor(candidate.db); err != nil {
 		return nil, err
 	}
 	if err := candidate.SetDurableAppliedIndex(tail.commit); err != nil {
@@ -57,7 +63,30 @@ func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail snapshotCandid
 	if !observed.AppliedIndexPresent || observed.AppliedIndex != tail.commit {
 		return nil, errors.New("applied index differs from the snapshot candidate commit")
 	}
+	tail.cipher = candidate.cipher
+	tail.publishEncryption = candidate.snapshotTailPublish
 	return &observed, nil
+}
+
+// The stage is either a sibling of the live database or a child of its
+// private restore workspace. Keep the existing kernel path for sibling stages.
+func (s *pebbleStore) openSnapshotTailCandidate(dir string, stamp *[]byte) (*pebbleStore, error) {
+	var owner *PebbleLifecycle
+	var err error
+	if filepath.Dir(dir) == s.parent.path {
+		s.parent.refs.Add(1)
+		owner, err = acquirePinnedPebbleLifecycle(s.parent, dir, true)
+	} else {
+		owner, err = acquireResolvedPebbleLifecycle(dir, true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := atomicdir.Lstat(owner.dir)
+	if err != nil || !info.IsDir() {
+		return nil, errors.Join(errors.New("invalid snapshot tail candidate directory"), err, owner.Close())
+	}
+	return owner.openInFormat(s.keys, s.snapshotTailOptions(stamp))
 }
 
 func (s *pebbleStore) snapshotTailOptions(stamp *[]byte) PebbleStoreOption {
@@ -91,7 +120,7 @@ func (f formattedSnapshotMetadata) Get(key []byte) ([]byte, io.Closer, error) {
 
 // The generation stamp moves with the FSM. The Raft owner keeps the other
 // directory until the canonical WAL and its recovery receipt are durable.
-func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata) error {
+func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (retErr error) {
 	parent := filepath.Dir(s.dir)
 	exchange := filepath.Join(parent, atomicdir.SnapshotGenerationSwapDir)
 	if _, err := atomicdir.Lstat(exchange); !errors.Is(err, os.ErrNotExist) {
@@ -108,6 +137,14 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := s.exchangeClosedStore(exchange); err != nil {
 		return err
 	}
+	// The canonical directory now contains the selected generation. On failure
+	// leave both directories for WAL recovery and retire the live handle.
+	defer func() {
+		if retErr != nil {
+			s.restoreFence = errors.Wrap(retErr, "selected snapshot requires recovery")
+			retErr = errors.Join(retErr, s.closeStoreDBLocked())
+		}
+	}()
 	s.keys = keys
 	if err := syncRestoreDirectory(parent); err != nil {
 		return err
@@ -115,7 +152,58 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := s.reopenStoreDB(s.dir); err != nil {
 		return err
 	}
-	return s.reloadInstalledSnapshot(expected)
+	return s.completeSelectedSnapshotGeneration(expected, commit)
+}
+
+func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
+	if commit.tail != nil && commit.tail.publishEncryption != nil {
+		// Authenticate all installed metadata before completing the WAL. This
+		// private view never replaces the live cipher or its nonce writer.
+		view := pebbleStore{dir: s.dir, db: s.db, keys: s.keys, cipher: commit.tail.cipher,
+			log: s.log, versionRetirement: s.versionRetirement}
+		if err := view.reloadInstalledSnapshot(expected); err != nil {
+			return err
+		}
+		if err := commit.complete(); err != nil {
+			return errors.Join(err, encryption.ErrSidecarBehindRaftLog)
+		}
+		if err := s.publishSelectedEncryption(commit.tail.publishEncryption); err != nil {
+			return err
+		}
+		return s.reloadInstalledSnapshot(expected)
+	}
+	if err := s.reloadInstalledSnapshot(expected); err != nil {
+		return err
+	}
+	return errors.WithStack(commit.complete())
+}
+
+// The publisher can call back into store readers. Keep ownership and the
+// maintenance lock, but withdraw the handle while installing the live keys.
+func (s *pebbleStore) publishSelectedEncryption(publish func() error) error {
+	db := s.db
+	s.restoreFence = errors.New("installing selected snapshot encryption")
+	s.db = nil
+	s.mtx.Unlock()
+	s.dbMu.Unlock()
+	defer func() {
+		s.dbMu.Lock()
+		s.mtx.Lock()
+		s.db = db
+		s.restoreFence = nil
+	}()
+	return errors.Wrap(publish(), "publish received snapshot encryption")
+}
+
+// SetSnapshotCandidateEncryptionPublisher schedules live publication after
+// installed metadata verification and durable WAL selection.
+func SetSnapshotCandidateEncryptionPublisher(st MVCCStore, publish func() error) error {
+	s, err := snapshotCandidateStore(st)
+	if err != nil {
+		return err
+	}
+	s.snapshotTailPublish = publish
+	return nil
 }
 
 // exchangeClosedStore requires the caller to hold dbMu and maintenanceMu.

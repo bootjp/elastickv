@@ -18,7 +18,9 @@ func TestPebbleLifecycleWaitingRaftHandoff(t *testing.T) {
 		require.NoError(t, owner.Close())
 		_, err = AcquirePebbleLifecycle(dir)
 		require.Error(t, err)
-		require.NoError(t, db.(*pebbleStore).VerifyMVCCWaitingFSM(binding))
+		opened, ok := db.(*pebbleStore)
+		require.True(t, ok)
+		require.NoError(t, opened.VerifyMVCCWaitingFSM(binding))
 		require.NoError(t, db.Close())
 	}
 	owner, err := AcquirePebbleLifecycle(dir)

@@ -17,6 +17,19 @@ func startOnlineCaptureTest(t *testing.T, s *pebbleStore) OnlineMigrationSession
 	return session
 }
 
+func TestOnlineMaintenanceGuardRejectsSealedSource(t *testing.T) {
+	t.Parallel()
+	s := openSSTSnapshotTestStore(t, t.TempDir())
+	batch := s.db.NewBatch()
+	t.Cleanup(func() { require.NoError(t, batch.Close()) })
+	guard := &OnlineMaintenanceGuard{
+		Sessions:   []OnlineMigrationSession{{Sealed: true}},
+		Intersects: func(key []byte, _ OnlineMigrationSession) bool { return bytes.Equal(key, []byte("x")) },
+	}
+	require.NoError(t, s.stageOnlineMaintenanceGuard(batch, guard, []MVCCVersion{{Key: []byte("a")}}))
+	require.ErrorIs(t, s.stageOnlineMaintenanceGuard(batch, guard, []MVCCVersion{{Key: []byte("x")}}), ErrOnlineMigrationSealed)
+}
+
 func captureOnlineTestWrite(t *testing.T, s *pebbleStore, index, ts uint64, key, value string) MigrationCaptureEntry {
 	t.Helper()
 	entry, err := CaptureOnlineMigrationEntry(t.Context(), s, 9, index, sha256.Sum256([]byte(key+value)), func(key []byte) bool {

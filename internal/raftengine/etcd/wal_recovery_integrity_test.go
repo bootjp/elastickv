@@ -3,6 +3,7 @@ package etcd
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,23 +102,26 @@ func TestWALRecoveryCommittedTailIntegrity(t *testing.T) {
 func TestWALRecoveryTearAfterDataTag(t *testing.T) {
 	smallReceivedWAL(t)
 	f := newReceivedCutFixture(t)
-	spacer := nativeReceivedEntries(10, 10, 2)
-	spacer[0].Data = make([]byte, 296) // Align the next entry header to 496 mod 512.
-	require.NoError(t, f.e.persist.Save(nil, spacer))
 	require.NoError(t, f.e.persist.SaveSnap(f.snapshot))
-	require.NoError(t, f.e.persist.Save(f.state, nil))
-	entry := nativeReceivedEntries(11, 11, 2)
-	entry[0].Data = []byte("tail-29") // Produces a four-byte CRC varint.
-	require.NoError(t, f.e.persist.Save(nil, entry))
-	f.stop(t)
 	path := lastWALFile(t, filepath.Join(f.cfg.DataDir, walDirName))
+	entry, tear := alignWALTearAfterDataTag(t, f, path)
+	require.NoError(t, f.e.persist.Save(nil, []*raftpb.Entry{entry}))
+	f.stop(t)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	offsets := writtenFrameOffsets(t, data)
-	start := offsets[len(offsets)-2]
-	require.Equal(t, 496, start%512)
-	require.EqualValues(t, 0x1a, data[start+15])
-	clear(data[start+16:])
+	start := offsets[len(offsets)-2] + walFrameWord
+	// Parse the intact type and CRC fields to check the tear really leaves
+	// the data tag on disk and removes its length and value.
+	for range 2 {
+		_, _, n := protowire.ConsumeField(data[start:])
+		require.Positive(t, n)
+		start += n
+	}
+	require.EqualValues(t, walRecordDataTag, data[start])
+	require.Equal(t, start+1, tear)
+	require.Zero(t, tear%walSectorSize)
+	clear(data[tear:])
 	require.NoError(t, os.WriteFile(path, data, 0600))
 	for range 2 {
 		p, err := PrepareReceivedSnapshotOpen(f.cfg)
@@ -130,6 +134,45 @@ func TestWALRecoveryTearAfterDataTag(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, data, backup)
 	}
+}
+
+// Measure the actual end of the digest-bearing checkpoint and HardState.
+// Repeating the same HardState advances the frame boundary without changing
+// the committed cut or adding entries. Choose a tail CRC whose encoded width
+// places the data tag in the last byte of the sector.
+func alignWALTearAfterDataTag(t *testing.T, f *receivedCutFixture, path string) (*raftpb.Entry, int) {
+	t.Helper()
+	entry := nativeReceivedEntries(11, 11, 2)[0]
+	entry.Data = make([]byte, 4)
+	table := crc32.MakeTable(crc32.Castagnoli)
+	for range walSectorSize / walFrameWord {
+		require.NoError(t, f.e.persist.Save(f.state, nil))
+		require.NoError(t, f.e.persist.Sync())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		offsets := writtenFrameOffsets(t, data)
+		last, end := offsets[len(offsets)-2], offsets[len(offsets)-1]
+		size, _, ok := walFrameLength(data[last:])
+		require.True(t, ok)
+		state := &walpb.Record{}
+		require.NoError(t, proto.Unmarshal(data[last+walFrameWord:last+walFrameWord+int(size)], state))
+		tear := (end + walSectorSize) &^ (walSectorSize - 1)
+		width := tear - (end + walFrameWord + walCRCValueOffset + protowire.SizeTag(3))
+		if width < 1 || width > binary.MaxVarintLen32 {
+			continue
+		}
+		for nonce := range uint32(4096) {
+			binary.LittleEndian.PutUint32(entry.Data, nonce)
+			raw, err := proto.Marshal(entry)
+			require.NoError(t, err)
+			crc := crc32.Update(state.GetCrc(), table, raw)
+			if protowire.SizeVarint(uint64(crc)) == width {
+				return entry, tear
+			}
+		}
+	}
+	t.Fatal("could not align WAL data tag with a sector boundary")
+	return nil, 0
 }
 
 func TestRollbackStageMissingMiddleSegment(t *testing.T) {

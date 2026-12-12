@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,33 +19,74 @@ func restoreWorkDir(dir string) string {
 }
 
 func prepareRestoreWork(dir string) (string, error) {
-	work := restoreWorkDir(dir)
-	root, err := os.OpenRoot(dir)
+	work, err := openRestoreWork(dir)
 	if err != nil {
-		return "", errors.WithStack(err)
+		return "", err
+	}
+	return restoreWorkDir(dir), errors.WithStack(work.Close())
+}
+
+// Keep the authenticated workspace open through stage creation and cleanup.
+func openRestoreWork(dir string) (*os.Root, error) {
+	parent, err := os.OpenRoot(filepath.Dir(dir))
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer parent.Close()
+	root, err := openPebbleChildRoot(parent, filepath.Base(dir))
+	if err != nil {
+		return nil, err
 	}
 	defer root.Close()
 	err = root.Mkdir(restoreWorkName, restoreWorkPerms)
 	if os.IsExist(err) {
-		owned, err := hasPebbleOwner(work, restoreWorkName)
-		if err != nil {
-			return "", err
-		}
-		if owned {
-			return work, syncRestoreDirectory(work)
-		}
-		if err := replaceEmptyRestoreWorkspace(root); err != nil {
-			return "", err
+		work, err := reuseRestoreWork(root)
+		if work != nil || err != nil {
+			return work, err
 		}
 	} else if err != nil {
-		return "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
-	if err := markPebbleOwner(work, restoreWorkName); err != nil {
-		return "", errors.Join(err, root.Remove(restoreWorkName))
+	work, err := openPebbleChildRoot(root, restoreWorkName)
+	if err != nil {
+		return nil, err
 	}
-	// Persist ownership before creating any children. A crash in the
-	// creation window can then leave at most an empty unmarked workspace.
-	return work, syncRestoreDirectory(work)
+	if err := work.Mkdir(pebbleOwnerMarker(restoreWorkName), restoreWorkPerms); err != nil {
+		return nil, errors.Join(err, work.Close(), root.Remove(restoreWorkName))
+	}
+	return syncOpenedRestoreWork(work)
+}
+
+// A nil workspace means the empty, unmarked entry has been replaced.
+func reuseRestoreWork(root *os.Root) (*os.Root, error) {
+	work, err := openPebbleChildRoot(root, restoreWorkName)
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid Pebble restore workspace")
+	}
+	owned, err := hasPebbleOwnerAt(work, ".", restoreWorkName)
+	if err != nil {
+		return nil, errors.Join(err, work.Close())
+	}
+	if owned {
+		return syncOpenedRestoreWork(work)
+	}
+	if err := work.Close(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return nil, replaceEmptyRestoreWorkspace(root)
+}
+
+// Persist ownership before creating any children. A crash in the
+// creation window can then leave at most an empty unmarked workspace.
+func syncOpenedRestoreWork(work *os.Root) (*os.Root, error) {
+	file, err := work.Open(".")
+	if err != nil {
+		return nil, errors.Join(err, work.Close())
+	}
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return nil, errors.Join(err, work.Close())
+	}
+	return work, nil
 }
 
 // Mkdir can survive a crash before the owner marker. Only the empty real
@@ -170,18 +212,26 @@ func quarantineRestoreCandidate(dir, backup, rollback string, rename func(string
 }
 
 func newRestoreStage(dir, prefix string) (string, error) {
-	work, err := prepareRestoreWork(dir)
+	root, err := openRestoreWork(dir)
 	if err != nil {
 		return "", err
 	}
-	stage, err := os.MkdirTemp(work, prefix)
-	if err != nil {
+	defer root.Close()
+	name := prefix + rand.Text()
+	if !filepath.IsLocal(name) || name != filepath.Base(name) {
+		return "", errors.New("invalid Pebble restore stage prefix")
+	}
+	if err := root.Mkdir(name, restoreWorkPerms); err != nil {
 		return "", errors.WithStack(err)
 	}
-	if err := markPebbleOwner(stage, restoreStageIdentity(stage)); err != nil {
-		return "", errors.Join(err, os.Remove(stage))
+	stage, err := openPebbleChildRoot(root, name)
+	if err != nil {
+		return "", err
 	}
-	return stage, nil
+	if err := stage.Mkdir(pebbleOwnerMarker(restoreStageIdentity(name)), restoreWorkPerms); err != nil {
+		return "", errors.Join(err, stage.Close(), root.Remove(name))
+	}
+	return filepath.Join(restoreWorkDir(dir), name), errors.WithStack(stage.Close())
 }
 
 func restoreStageIdentity(stage string) string {

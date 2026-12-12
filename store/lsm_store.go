@@ -309,6 +309,7 @@ type pebbleStore struct {
 	activeStorageKeyID      ActiveStorageKeyID
 	mvccResealEpoch         MVCCResealEpochProvider
 	snapshotTailResealEpoch MVCCSnapshotTailResealEpochProvider
+	snapshotTailPublish     func() error
 	snapshotTailCandidate   bool
 	snapshotTailStamp       *[]byte
 	snapshotTailDurableKey  uint32
@@ -449,11 +450,36 @@ type PebbleLifecycle struct {
 func AcquirePebbleLifecycle(dir string) (*PebbleLifecycle, error) {
 	// Restore renames the live directory itself. Resolve a directory symlink
 	// before choosing either the restore destination or its sibling lock.
-	dir, missingLinkTarget, err := resolvePebbleLifecycleDir(dir)
-	if err != nil {
-		return nil, err
+	seen := make(map[string]bool)
+	for {
+		path, err := physicalPebblePath(dir, len(seen) == 0)
+		if err != nil {
+			return nil, err
+		}
+		if seen[path] {
+			return nil, errors.Errorf("Pebble store symlink cycle at %q", path)
+		}
+		parent, err := pinPebbleParent(filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
+		target, missing, err := inspectPebbleLifecycleChild(parent, filepath.Base(path))
+		if err != nil {
+			return nil, errors.Join(err, parent.close())
+		}
+		if target == "" {
+			return acquirePinnedPebbleLifecycle(parent, path, missing && len(seen) != 0)
+		}
+		if err := parent.close(); err != nil {
+			return nil, err
+		}
+		seen[path] = true
+		dir = target
+		if !filepath.IsAbs(target) {
+			// Resolve symlinks before interpreting any .. in the target.
+			dir = filepath.Dir(path) + string(os.PathSeparator) + target
+		}
 	}
-	return acquireResolvedPebbleLifecycle(dir, missingLinkTarget)
 }
 
 func acquireResolvedPebbleLifecycle(dir string, missingLinkTarget bool) (*PebbleLifecycle, error) {
@@ -461,6 +487,11 @@ func acquireResolvedPebbleLifecycle(dir string, missingLinkTarget bool) (*Pebble
 	if err != nil {
 		return nil, err
 	}
+	return acquirePinnedPebbleLifecycle(parent, dir, missingLinkTarget)
+}
+
+// Takes ownership of one parent reference, including on lock failure.
+func acquirePinnedPebbleLifecycle(parent *pebbleParent, dir string, missingLinkTarget bool) (*PebbleLifecycle, error) {
 	pinnedDir := filepath.Join(parent.path, filepath.Base(dir))
 	lock, err := lockPebbleStoreLifecycle(pinnedDir, filepath.Dir(dir))
 	if err != nil {
@@ -469,43 +500,27 @@ func acquireResolvedPebbleLifecycle(dir string, missingLinkTarget bool) (*Pebble
 	return &PebbleLifecycle{dir: pinnedDir, parent: parent, lock: lock, missingLinkTarget: missingLinkTarget}, nil
 }
 
-func resolvePebbleLifecycleDir(dir string) (string, bool, error) {
-	dir, err := physicalPebblePath(dir, true)
+func inspectPebbleLifecycleChild(parent *pebbleParent, name string) (string, bool, error) {
+	if !filepath.IsLocal(name) || name == "." || name != filepath.Base(name) {
+		return "", false, errors.New("Pebble store must be a named child of its parent")
+	}
+	root, err := os.OpenRoot(parent.path)
 	if err != nil {
-		return "", false, err
+		return "", false, errors.WithStack(err)
 	}
-	seen := make(map[string]bool)
-	for {
-		info, err := os.Lstat(dir)
-		if os.IsNotExist(err) {
-			return dir, len(seen) != 0, nil
-		}
-		if err == nil && info.Mode()&os.ModeSymlink == 0 {
-			return dir, false, nil
-		}
-		if err != nil {
-			return "", false, errors.WithStack(err)
-		}
-		if seen[dir] {
-			return "", false, errors.Errorf("Pebble store symlink cycle at %q", dir)
-		}
-		seen[dir] = true
-		dir, err = pebbleLifecycleLinkTarget(dir)
-		if err != nil {
-			return "", false, err
-		}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", true, nil
 	}
-}
-
-func pebbleLifecycleLinkTarget(dir string) (string, error) {
-	target, err := os.Readlink(dir)
 	if err != nil {
-		return "", errors.WithStack(err)
+		return "", false, errors.WithStack(err)
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Dir(dir) + string(os.PathSeparator) + target
+	if info.Mode()&os.ModeSymlink == 0 {
+		return "", false, nil
 	}
-	return physicalPebblePath(target, false)
+	target, err := root.Readlink(name)
+	return target, false, errors.WithStack(err)
 }
 
 // Pin all parent symlinks before choosing the sibling lock and restore names.
@@ -523,7 +538,7 @@ func physicalPebblePath(path string, createParent bool) (string, error) {
 		parent = "."
 	}
 	if createParent {
-		if err := os.MkdirAll(parent, dirPerms); err != nil {
+		if err := createPebbleParent(parent); err != nil {
 			return "", errors.WithStack(err)
 		}
 	}
@@ -536,6 +551,35 @@ func physicalPebblePath(path string, createParent bool) (string, error) {
 		return "", errors.WithStack(err)
 	}
 	return filepath.Join(parent, name), nil
+}
+
+// Existing configured directories may be symlink aliases. Create a missing
+// suffix relative to the nearest existing ancestor, confining every mkdir
+// to that directory even if another process installs a symlink in the suffix.
+func createPebbleParent(path string) error {
+	var suffix string
+	for {
+		root, err := os.OpenRoot(path)
+		if err == nil {
+			defer root.Close()
+			if suffix == "" {
+				return nil
+			}
+			return errors.WithStack(root.MkdirAll(suffix, dirPerms))
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return errors.WithStack(err)
+		}
+		parent, name := filepath.Split(strings.TrimRight(path, string(os.PathSeparator)))
+		if !filepath.IsLocal(name) {
+			return errors.Wrap(err, "invalid missing Pebble parent component")
+		}
+		suffix = filepath.Join(name, suffix)
+		path = parent
+		if path == "" {
+			path = "."
+		}
+	}
 }
 
 func (p *PebbleLifecycle) Close() error {
@@ -622,19 +666,8 @@ func (p *PebbleLifecycle) openInFormat(format pebbleKeyFormat, opts ...PebbleSto
 			retErr = errors.Join(retErr, s.closeStoreDB(), lock.Close(), s.parent.close())
 		}
 	}()
-	if err := recoverPebbleRestoreBackup(dir); err != nil {
+	if err := p.prepareOpen(); err != nil {
 		return nil, err
-	}
-	// A previous owner may have closed after a rollback rename whose parent
-	// sync failed. Stabilize the canonical name before enabling writes.
-	if err := p.parent.sync(); err != nil {
-		return nil, err
-	}
-	if p.missingLinkTarget {
-		// Pebble.Open can create the directory even with ErrorIfNotExists.
-		if _, err := os.Lstat(dir); err != nil {
-			return nil, errors.WithStack(err)
-		}
 	}
 
 	if s.cipher != nil && format == pebbleMemComparableKeys && s.mvccResealEpoch == nil {
@@ -650,6 +683,25 @@ func (p *PebbleLifecycle) openInFormat(format pebbleKeyFormat, opts ...PebbleSto
 		return nil, err
 	}
 	return s, nil
+}
+
+func (p *PebbleLifecycle) prepareOpen() error {
+	if err := recoverPebbleRestoreBackup(p.dir); err != nil {
+		return err
+	}
+	// A previous owner may have closed after a rollback rename whose parent
+	// sync failed. Stabilize the canonical name before enabling writes.
+	if err := p.parent.sync(); err != nil {
+		return err
+	}
+	if p.missingLinkTarget {
+		// Pebble.Open can create the directory even with ErrorIfNotExists.
+		if _, err := atomicdir.Lstat(p.dir); err != nil {
+			return errors.Wrap(err, "inspect recovered Pebble store")
+		}
+	}
+
+	return nil
 }
 
 // InspectRecovery reads existing durable rows before write wiring is enabled.
@@ -3443,6 +3495,16 @@ const (
 )
 
 func (s *pebbleStore) restoreSnapshot(r io.Reader, origin pebbleRestoreOrigin, validate func(string) error) error {
+	if validate != nil {
+		// Validators inspect the legacy-format staging DB before translation or rebase.
+		inspect := validate
+		validate = func(dir string) error {
+			if err := s.verifySnapshotDirectoryFloor(dir, pebbleLegacyKeys); err != nil {
+				return err
+			}
+			return inspect(dir)
+		}
+	}
 	return s.restoreSnapshotOriginWithCommit(r, origin, validate, nil)
 }
 
@@ -3785,6 +3847,12 @@ func (s *pebbleStore) swapInTempDBWithMetadata(tmpDir string, expected *pebbleSn
 
 func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
 	defer func() { _ = removeRestoreStage(tmpDir) }()
+	// Indexed restores check the floor when binding the candidate to its Raft index.
+	if commit == nil || commit.index == 0 {
+		if err := s.verifySnapshotDirectoryFloor(tmpDir, keys); err != nil {
+			return err
+		}
+	}
 	expected, err := s.prepareSnapshotSwap(tmpDir, expected, commit)
 	if err != nil {
 		return err
@@ -3793,10 +3861,7 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 	// the candidate starts exchanging, including on an error reopening it.
 	s.mvccReclamationAcks = mvccReclamationReceipts{}
 	if commit != nil && len(commit.stamp) != 0 {
-		if err := s.exchangeRaftSnapshotGeneration(tmpDir, keys, expected); err != nil {
-			return err
-		}
-		return errors.WithStack(commit.complete())
+		return s.exchangeRaftSnapshotGeneration(tmpDir, keys, expected, commit)
 	}
 	return s.installRestoredDB(tmpDir, expected, s.syncRestoreDir)
 }
@@ -3820,6 +3885,15 @@ func (s *pebbleStore) reloadInstalledSnapshot(expected *pebbleSnapshotMetadata) 
 	s.pendingMinRetainedTS = pendingMinRetainedTS
 	s.migrationReadinessCache = readinessStates
 	return s.loadMVCCReclamations()
+}
+
+func (s *pebbleStore) verifySnapshotDirectoryFloor(dir string, keys pebbleKeyFormat) error {
+	db, err := openMigrationDB(dir, keys.comparer(), true)
+	if err != nil {
+		return err
+	}
+	view := pebbleStore{keys: keys, cipher: s.cipher}
+	return errors.Join(view.verifyMigrationReaderFloor(db), db.Close())
 }
 
 func (s *pebbleStore) prepareSnapshotSwap(dir string, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (*pebbleSnapshotMetadata, error) {
@@ -3860,7 +3934,7 @@ func (s *pebbleStore) stageSnapshotCommit(dir string, expected *pebbleSnapshotMe
 	}
 	if commit.tail != nil {
 		var err error
-		expected, err = s.applySnapshotCandidateTail(dir, *commit.tail, &commit.stamp)
+		expected, err = s.applySnapshotCandidateTail(dir, commit.tail, &commit.stamp)
 		if err != nil {
 			return nil, err
 		}

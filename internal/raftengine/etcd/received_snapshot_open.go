@@ -112,10 +112,20 @@ func (p *ReceivedSnapshotOpen) confirmSnapshotEncryptionWAL(ctx context.Context,
 	if _, err := atomicdir.Lstat(filepath.Join(dir, mvccWALPrepareFile)); !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(errors.New("unpublished snapshot sidecar has an unresolved WAL preparation"), err)
 	}
+	if err := p.verifyEncryptionWALBoundary(ctx, b); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	return writeMVCCWALJournalRecord(dir, mvccWALCommitFile, g.Next)
+}
+
+func (p *ReceivedSnapshotOpen) verifyEncryptionWALBoundary(ctx context.Context, b mvccWALRecoveryBoundary) error {
 	if err := p.verifyPaths(); err != nil {
 		return err
 	}
-	image, err := readActiveMVCCWAL(filepath.Join(dir, walDirName), "")
+	image, err := readActiveMVCCWAL(filepath.Join(p.cfg.DataDir, walDirName), "")
 	if err != nil {
 		return err
 	}
@@ -130,13 +140,7 @@ func (p *ReceivedSnapshotOpen) confirmSnapshotEncryptionWAL(ctx context.Context,
 	if err != nil || active.boundary != b {
 		return errors.Join(errors.New("snapshot encryption generation differs from pinned WAL"), err)
 	}
-	if err := p.verifyPaths(); err != nil {
-		return err
-	}
-	if err := syncDir(dir); err != nil {
-		return err
-	}
-	return writeMVCCWALJournalRecord(dir, mvccWALCommitFile, g.Next)
+	return p.verifyPaths()
 }
 
 // Use the receipt's WAL-base encoding, reading only the selected payload.
@@ -211,7 +215,7 @@ func preparePinnedReceivedWithSync(cfg OpenConfig, root io.Closer, syncFile func
 
 func (p *ReceivedSnapshotOpen) prepareStartupSelection(cfg OpenConfig, syncFile func(*os.File) error) error {
 	var err error
-	p.rootInfo, err = os.Lstat(cfg.DataDir)
+	p.rootInfo, err = baselineLstat(cfg.DataDir)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -254,7 +258,7 @@ func (p *ReceivedSnapshotOpen) selectStartupWAL(cfg OpenConfig, r *receivedRecor
 		}
 		// Recover any interrupted descriptor normalization under the same root lock.
 		snapDir := filepath.Join(cfg.DataDir, snapDirName)
-		if err = recoverPipelineSnapshotBackups(snapDir, cfg.NativeIdentity, nil, nil); err != nil {
+		if err = prepareExistingCheckpointDirectory(walDir, snapDir, cfg.NativeIdentity); err != nil {
 			return err
 		}
 		return p.openPinnedOrdinaryWAL(walDir, snapDir)
@@ -333,13 +337,13 @@ func (p *ReceivedSnapshotOpen) pinSelectedSnapshot() error {
 			return errors.Join(err, errors.New("selected snapshot descriptor differs from canonical file"))
 		}
 	}
-	return p.pinSelectedPayload(s)
+	return p.pinSelectedPayload()
 }
 
-func (p *ReceivedSnapshotOpen) pinSelectedPayload(s *raftpb.Snapshot) error {
+func (p *ReceivedSnapshotOpen) pinSelectedPayload() error {
 	var err error
 	fsmDir := filepath.Join(p.cfg.DataDir, fsmSnapDirName)
-	if isSnapshotToken(s.Data) {
+	if isSnapshotToken(p.selected.snapshot.Data) {
 		p.payloadDir, err = selectedDirectory(fsmDir)
 		if errors.Is(err, os.ErrNotExist) {
 			return errors.Join(ErrFSMSnapshotNotFound, err)
@@ -348,7 +352,7 @@ func (p *ReceivedSnapshotOpen) pinSelectedPayload(s *raftpb.Snapshot) error {
 			return err
 		}
 	}
-	p.payload, err = pinReceivedPayload(fsmDir, s)
+	p.payload, err = p.selected.pinPayload(filepath.Join(p.cfg.DataDir, snapDirName), fsmDir)
 	return err
 }
 
@@ -671,7 +675,7 @@ func (p *ReceivedSnapshotOpen) pinPredecessor(r *receivedRecord, image *baseline
 	if err != nil || cut != r.Before {
 		return errors.Join(err, errors.New("received predecessor descriptor mismatch"))
 	}
-	return p.pinSelectedPayload(s)
+	return p.pinSelectedPayload()
 }
 
 // Allocate the selected inline body once, for the native restore. Read the
@@ -853,7 +857,7 @@ func syncReceivedSelection(dir string, segments []string) error {
 }
 
 func (p *ReceivedSnapshotOpen) verifyPaths() error {
-	info, err := os.Lstat(p.cfg.DataDir)
+	info, err := baselineLstat(p.cfg.DataDir)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -910,7 +914,7 @@ func (p *ReceivedSnapshotOpen) verifySelectedSegments(walDir string) error {
 		if filepath.Ext(segment.name) != ".wal" {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(walDir, segment.name))
+		info, err := baselineLstat(filepath.Join(walDir, segment.name))
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -922,7 +926,7 @@ func (p *ReceivedSnapshotOpen) verifySelectedSegments(walDir string) error {
 }
 
 func verifySelectedPath(path string, expected os.FileInfo) error {
-	current, err := os.Lstat(path)
+	current, err := baselineLstat(path)
 	if err != nil {
 		return errors.WithStack(err)
 	}

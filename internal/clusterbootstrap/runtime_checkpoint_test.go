@@ -66,7 +66,9 @@ func TestStartupCheckpointOwners(t *testing.T) {
 	data := kv.NewBootstrapCheckpointFSM(st, nil, nil, nil, kv.WithRaftBootstrapIdentity(id.Identity.Cluster, id.Identity.Group))
 	require.NoError(t, spec.bindCheckpoint(data, id, nil))
 	id.Identity.Group = 0
-	durable, err := kv.NewDurableTSOStateMachine(nil, st.(kv.TSODurableBacking))
+	backing, ok := st.(kv.TSODurableBacking)
+	require.True(t, ok)
+	durable, err := kv.NewDurableTSOStateMachine(nil, backing)
 	require.NoError(t, err)
 	guard, err := kv.NewGuardedTSOStateMachine(durable, id.Identity, nil)
 	require.NoError(t, err)

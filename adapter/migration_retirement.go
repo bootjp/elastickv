@@ -10,6 +10,11 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+const (
+	retirementReclaimProtocolVersion = 1
+	versionAdoptionProtocolVersion   = 1
+)
+
 func (i *Internal) decorateVersionAdoptionProbe(ctx context.Context, response *pb.ProbeMigrationStateResponse) error {
 	active, err := kv.MigrationVersionAdoptionEnabled(ctx, i.store)
 	if err != nil || !active {
@@ -23,6 +28,7 @@ func (i *Internal) decorateVersionAdoptionProbe(ctx context.Context, response *p
 		return errors.WithStack(err)
 	}
 	response.VersionAdoptionActive = true
+	response.VersionAdoptionProtocolVersion = versionAdoptionProtocolVersion
 	return nil
 }
 
@@ -41,8 +47,11 @@ func (s *DistributionServer) prepareSplitVersionAdoption(ctx context.Context, jo
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if !response.GetVersionAdoptionActive() {
+	if response.GetVersionAdoptionProtocolVersion() == 0 && !response.GetVersionAdoptionActive() {
 		return nil
+	}
+	if response.GetVersionAdoptionProtocolVersion() != versionAdoptionProtocolVersion || !response.GetVersionAdoptionActive() {
+		return errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
 	}
 	if !response.GetReady() || response.GetAppliedConfigurationIndex() == 0 {
 		return errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
@@ -76,6 +85,9 @@ func (s *DistributionServer) confirmSplitSourceRetirement(ctx context.Context, j
 func (i *Internal) reclaimMigrationRetirement(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
 	index := i.migrationAppliedConfigurationIndex()
 	response := &pb.ProbeMigrationStateResponse{AppliedConfigurationIndex: index}
+	if req.GetRetirementReclaimProtocolVersion() != retirementReclaimProtocolVersion {
+		return response, nil
+	}
 	if !req.GetRequireConfigurationIndex() || index == 0 || index != req.GetExpectedConfigurationIndex() {
 		return response, nil
 	}
@@ -108,6 +120,7 @@ func (s *DistributionServer) confirmMigrationRetirement(ctx context.Context, gro
 	req := &pb.ProbeMigrationStateRequest{
 		JobId: jobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS,
 		RetirementId: id, RequireConfigurationIndex: true, ExpectedConfigurationIndex: configuration,
+		RetirementReclaimProtocolVersion: retirementReclaimProtocolVersion,
 	}
 	complete := true
 	for _, member := range members.Members {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -63,9 +64,15 @@ func decodeMVCCActivation(buf []byte) (MVCCActivation, error) {
 }
 
 func (s *pebbleStore) ReadMVCCActivation(ctx context.Context) (MVCCActivation, bool, error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return MVCCActivation{}, false, err
+	}
 	defer s.dbMu.RUnlock()
-	return s.readMVCCActivation(s.raftEntryReader(ctx))
+	db := s.raftEntryReader(ctx)
+	if err := s.verifyMigrationReaderFloor(db); err != nil {
+		return MVCCActivation{}, false, err
+	}
+	return s.readMVCCActivation(db)
 }
 
 // ProbeOfflineMVCCActivation reads a synchronized v1 activation
@@ -87,6 +94,9 @@ func ProbeOfflineMVCCActivation(dir string, cipher *encryption.Cipher) (activati
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	view := pebbleStore{keys: keys, cipher: cipher}
+	if err := view.verifyMigrationReaderFloor(db); err != nil {
+		return activation, err
+	}
 	activation, present, err := view.readMVCCActivation(db)
 	if err != nil {
 		return activation, err
@@ -173,7 +183,74 @@ func (s *pebbleStore) checkLegacyMVCCHistoryDrained() error {
 	return nil
 }
 
+// The physical encoding and logical MVCC activation do not establish migration
+// replay capability. Inspect the marker and every identity-scoped policy in
+// this generation, even on first install when there is no predecessor proof.
+func (s *pebbleStore) verifyMigrationReaderFloor(db pebble.Reader) (err error) {
+	if err := s.verifyMigrationIdentityMarker(db); err != nil {
+		return err
+	}
+	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + "P/"))
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, iter.Close()) }()
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if len(iter.Key()) != len(prefix)+len(raftbootstrap.UUID{})+8 {
+			continue
+		}
+		raw, err := iter.ValueAndErr()
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		body, err := s.decodeRaftControlValue(iter.Key(), raw)
+		if err != nil {
+			return err
+		}
+		if _, err := ParseMigrationReaderPolicy(body); err != nil {
+			return err
+		}
+	}
+	return errors.WithStack(iter.Error())
+}
+
+// ParseMigrationReaderPolicy checks this binary's apply capability independently
+// of the policy codec, which may learn to decode future versions first.
+func ParseMigrationReaderPolicy(raw []byte) (raftbootstrap.PolicyRecord, error) {
+	policy, err := raftbootstrap.ParsePolicyRecord(raw)
+	if err != nil {
+		return raftbootstrap.PolicyRecord{}, errors.Wrap(err, "verify migration reader/apply policy floor")
+	}
+	if policy.Version > raftbootstrap.PolicyAdoptionVersion {
+		return raftbootstrap.PolicyRecord{}, errors.Wrap(raftbootstrap.ErrUnsupported, "migration reader/apply policy floor")
+	}
+	return policy, nil
+}
+
+func (s *pebbleStore) verifyMigrationIdentityMarker(db pebble.Reader) error {
+	key := s.keys.meta([]byte(RaftControlMetadataPrefix + "migration-version-identity"))
+	raw, closer, err := db.Get(key)
+	switch {
+	case err == nil:
+		body, decodeErr := s.decodeRaftControlValue(key, raw)
+		if err := errors.Join(decodeErr, closer.Close()); err != nil {
+			return err
+		}
+		if len(body) != 1 || body[0] == 0 || uint32(body[0]) > raftbootstrap.PolicyAdoptionVersion {
+			return errors.New("unsupported migration version identity reader/apply floor")
+		}
+	case !errors.Is(err, pebble.ErrNotFound):
+		return errors.WithStack(err)
+	}
+
+	return nil
+}
+
 func (s *pebbleStore) loadMVCCActivationIndex() (uint64, error) {
+	if err := s.verifyMigrationReaderFloor(s.db); err != nil {
+		return 0, err
+	}
 	a, have, err := s.readMVCCActivation(s.db)
 	if err != nil || !have {
 		return 0, err
@@ -193,6 +270,9 @@ func (s *pebbleStore) usesLogicalMVCCRules() bool {
 }
 
 func (s *pebbleStore) verifySnapshotMVCCActivation(candidate pebble.Reader, index uint64) error {
+	if err := s.verifyMigrationReaderFloor(candidate); err != nil {
+		return err
+	}
 	activation := s.mvccActivationIndex.Load()
 	if activation == 0 || index < activation {
 		return nil

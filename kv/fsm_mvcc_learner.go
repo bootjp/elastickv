@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -14,10 +15,44 @@ import (
 
 var mvccLearnerRequestsKey = []byte(store.RaftControlReceiptKeyPrefix + "mvcc/learner-bootstrap/v1")
 
+// ValidateMigrationReaderFloor checks the selected FSM or current entry view.
+// A protected policy may already exist before migration identity activation.
+func ValidateMigrationReaderFloor(ctx context.Context, st store.MVCCStore, id raftbootstrap.Identity) error {
+	if _, err := migrationVersionIdentityVersion(ctx, st); err != nil {
+		return err
+	}
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	if !ok || id.Cluster == (raftbootstrap.UUID{}) {
+		return nil
+	}
+	key, err := BootstrapPolicyMetadataKey(id)
+	if err != nil {
+		return err
+	}
+	raw, err := metadata.ReadRaftControlMetadata(ctx, key)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	policy, err := store.ParseMigrationReaderPolicy(raw)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if policy.Identity != id {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return nil
+}
+
 func (f *kvFSM) PendingLearnerSnapshots(ctx context.Context) ([]raftengine.LearnerSnapshotRequest, error) {
 	metadata, ok := f.store.(store.RaftControlMetadataStore)
 	if !ok {
 		return nil, nil
+	}
+	if err := ValidateMigrationReaderFloor(ctx, f.store, f.raftBootstrapIdentity); err != nil {
+		return nil, err
 	}
 	encoded, err := metadata.ReadRaftControlMetadata(ctx, mvccLearnerRequestsKey)
 	if errors.Is(err, store.ErrKeyNotFound) {

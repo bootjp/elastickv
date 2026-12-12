@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,7 +86,7 @@ func TestReceivedDirectoryOwnedOpenClaimsPinnedSelection(t *testing.T) {
 			require.NotNil(t, p.selected.w)
 
 			cfg.StateMachine = fsm
-			selectionRoot := p.root.(*os.File)
+			selectionRoot := testutil.RequireType[*os.File](t, p.root)
 			if outcome == "failure after claim" {
 				cfg.ElectionTick, cfg.HeartbeatTick = 1, 1
 			}

@@ -131,13 +131,18 @@ func (s *ownedPebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 		if s.log != nil {
 			s.log.Warn("failed to build owned SST ingest snapshot; using legacy stream", "error", err)
 		}
-		return s.keys.newSnapshot(s.pin, metadata.LastCommitTS).WriteTo(w)
+		return s.writeLegacySnapshot(w, metadata.LastCommitTS)
 	}
 	lastCommitTS, err := readPebbleUint64(s.pin, s.keys.meta(metaLastCommitTSBytes))
 	if err != nil {
 		return 0, err
 	}
-	return s.keys.newSnapshot(s.pin, lastCommitTS).WriteTo(w)
+	return s.writeLegacySnapshot(w, lastCommitTS)
+}
+
+func (s *ownedPebbleSnapshot) writeLegacySnapshot(w io.Writer, lastCommitTS uint64) (int64, error) {
+	n, err := s.keys.newSnapshot(s.pin, lastCommitTS).WriteTo(w)
+	return n, errors.Wrap(err, "write owned Pebble snapshot")
 }
 
 func (s *ownedPebbleSnapshot) Close() error {

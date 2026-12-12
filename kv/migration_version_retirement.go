@@ -15,7 +15,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const migrationRetirementSelectorVersion byte = 1
+const historicalRetirementSelectorVersion byte = 1
+const migrationRetirementSelectorVersion byte = 2
+
+type retirementAuthorization byte
+
+const (
+	currentRetirement retirementAuthorization = iota
+	historicalRetirement
+	historicalRetirementWithAdoption
+)
 
 func (f *kvFSM) VersionRetirementReady() error {
 	if f.versionRetirementLoadErr != nil {
@@ -43,18 +52,77 @@ func compileMigrationRetirementSelector(data []byte) (store.VersionRetirementSel
 	if err != nil {
 		return store.VersionRetirementSelector{}, err
 	}
-	if store.MigrationRangeTouchesLegacyAlias(request.GetRangeStart(), request.GetRangeEnd()) {
+	if store.MigrationRangeTouchesLegacyAlias(request.GetRangeStart(), request.GetRangeEnd()) && !retirementSelectorExcludesAlias(request) {
 		if err := validateCleanupBracket(request); err != nil {
 			return store.VersionRetirementSelector{}, err
 		}
 	}
-	return store.VersionRetirementSelector{
-		AuthorizeCutover: func(view store.MigrationServingState, configuration uint64, record store.VersionRetirement) error {
-			return authorizeRetirementSelector(request, view, configuration, record)
-		},
+	selector := store.VersionRetirementSelector{
 		Match:     migrationCleanupOptionsFromProto(request, 0).AcceptVersion,
 		NoReclaim: request.GetKeyFamily() == distribution.MigrationFamilyLegacyListMetaDelta,
-	}, nil
+	}
+	if data[0] == historicalRetirementSelectorVersion {
+		selector.AuthorizeHistoricalReplay = authorizeHistoricalReplay
+	} else {
+		selector.AuthorizeCutover = func(view store.MigrationServingState, configuration uint64, record store.VersionRetirement) error {
+			return authorizeRetirementSelector(request, view, configuration, record)
+		}
+	}
+	return selector, nil
+}
+
+// Historical user selectors can contain redundant exclusions. Their matcher
+// still excludes aliases, and write authorization validates separately.
+func retirementSelectorExcludesAlias(req *pb.CleanupMigrationRequest) bool {
+	return req.GetKeyFamily() == distribution.MigrationFamilyUser && (req.GetExcludeKnownInternal() ||
+		versionTwoPrefixExcluded([]byte(store.LegacyListMetaDeltaPrefix), req.GetRangeStart(), req.GetRangeEnd(), req.GetExcludePrefixes()))
+}
+
+// versionTwoCleanupKey is private to committed historical cleanup apply. It
+// never enters a proposal, exact-history plan, or persisted retirement selector.
+type versionTwoCleanupKey struct{}
+
+type versionTwoCleanupAuthority struct {
+	request *pb.CleanupMigrationRequest
+	groupID uint64
+}
+
+func (a versionTwoCleanupAuthority) matches(record store.VersionRetirement) bool {
+	req := a.request
+	return a.groupID == record.GroupID && req.GetExpectedConfigurationIndex() == record.ConfigurationIndex &&
+		req.GetJobId() == record.JobID && req.GetMaxCommitTs() == record.CommitCeiling &&
+		bytes.Equal(req.GetRangeStart(), record.StartKey) && bytes.Equal(req.GetRangeEnd(), record.EndKey)
+}
+
+func authorizeHistoricalReplay(ctx context.Context, view store.MigrationServingState, configuration uint64, adopting bool, record store.VersionRetirement) error {
+	authority, ok := ctx.Value(versionTwoCleanupKey{}).(versionTwoCleanupAuthority)
+	if !ok || configuration != record.ConfigurationIndex || !authority.matches(record) {
+		return errors.WithStack(store.ErrMigrationCleanupCutover)
+	}
+	selector, err := encodeRetirementSelector(authority.request, historicalRetirementSelectorVersion)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(selector, record.Selector) {
+		return errors.WithStack(store.ErrVersionRetirementConflict)
+	}
+	generation, err := retirementGenerationFromView(view, record.GroupID, authority.request, historicalRetirementAuthorization(adopting))
+	if err != nil {
+		return err
+	}
+	if generation != record.Generation {
+		return errors.WithStack(store.ErrVersionRetirementConflict)
+	}
+	return nil
+}
+
+func cleanupReadinessArmed(view store.MigrationServingState, start, end []byte) bool {
+	for _, guard := range view.Readiness {
+		if guard.Armed && routeRangeIntersects(start, end, guard.RouteStart, guard.RouteEnd) {
+			return true
+		}
+	}
+	return false
 }
 
 func authorizeRetirementSelector(request *pb.CleanupMigrationRequest, view store.MigrationServingState, configuration uint64, record store.VersionRetirement) error {
@@ -62,10 +130,8 @@ func authorizeRetirementSelector(request *pb.CleanupMigrationRequest, view store
 		return errors.WithStack(store.ErrMigrationCleanupCutover)
 	}
 	start, end := cleanupRouteBounds(request)
-	for _, guard := range view.Readiness {
-		if guard.Armed && routeRangeIntersects(start, end, guard.RouteStart, guard.RouteEnd) {
-			return errors.WithStack(store.ErrMigrationCleanupCutover)
-		}
+	if cleanupReadinessArmed(view, start, end) {
+		return errors.WithStack(store.ErrMigrationCleanupCutover)
 	}
 	if !bytes.Equal(request.GetRangeStart(), record.StartKey) || !bytes.Equal(request.GetRangeEnd(), record.EndKey) {
 		return errors.WithStack(store.ErrVersionRetirementConflict)
@@ -75,7 +141,7 @@ func authorizeRetirementSelector(request *pb.CleanupMigrationRequest, view store
 	}
 	bound := proto.CloneOf(request)
 	bound.JobId, bound.ExpectedConfigurationIndex, bound.MaxCommitTs = record.JobID, record.ConfigurationIndex, record.CommitCeiling
-	generation, err := retirementGenerationFromView(view, record.GroupID, bound)
+	generation, err := retirementGenerationFromView(view, record.GroupID, bound, currentRetirement)
 	if err != nil {
 		return err
 	}
@@ -86,7 +152,7 @@ func authorizeRetirementSelector(request *pb.CleanupMigrationRequest, view store
 }
 
 func decodeMigrationRetirementSelector(data []byte) (*pb.CleanupMigrationRequest, error) {
-	if len(data) == 0 || data[0] != migrationRetirementSelectorVersion {
+	if len(data) == 0 || (data[0] != migrationRetirementSelectorVersion && data[0] != historicalRetirementSelectorVersion) {
 		return nil, errors.WithStack(store.ErrVersionRetirementUnavailable)
 	}
 	request := &pb.CleanupMigrationRequest{}
@@ -100,6 +166,10 @@ func decodeMigrationRetirementSelector(data []byte) (*pb.CleanupMigrationRequest
 }
 
 func encodeMigrationRetirementSelector(req *pb.CleanupMigrationRequest) ([]byte, error) {
+	return encodeRetirementSelector(req, migrationRetirementSelectorVersion)
+}
+
+func encodeRetirementSelector(req *pb.CleanupMigrationRequest, version byte) ([]byte, error) {
 	selector := &pb.CleanupMigrationRequest{
 		RangeStart: bytes.Clone(req.GetRangeStart()), RangeEnd: bytes.Clone(req.GetRangeEnd()),
 		KeyFamily: req.GetKeyFamily(), ExcludePrefixes: cloneMigrationByteSlices(req.GetExcludePrefixes()),
@@ -107,7 +177,7 @@ func encodeMigrationRetirementSelector(req *pb.CleanupMigrationRequest) ([]byte,
 		RequiresDecodedS3: req.GetRequiresDecodedS3(), RouteStart: bytes.Clone(req.GetRouteStart()), RouteEnd: bytes.Clone(req.GetRouteEnd()),
 	}
 	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(selector)
-	return append([]byte{migrationRetirementSelectorVersion}, data...), errors.WithStack(err)
+	return append([]byte{version}, data...), errors.WithStack(err)
 }
 
 func (f *kvFSM) configureVersionRetirement() error {
@@ -131,21 +201,37 @@ func (f *kvFSM) prepareMigrationVersionRetirement(ctx context.Context, req *pb.C
 	if req.GetMaxCommitTs() == 0 || !req.GetRequireConfigurationIndex() || f.shardGroupID == 0 {
 		return nil, nil, errors.WithStack(store.ErrVersionRetirementUnavailable)
 	}
-	if err := f.validateRetirementSourceGroup(ctx, req); err != nil {
+	adopting, err := MigrationVersionAdoptionEnabled(ctx, f.store)
+	if err != nil {
 		return nil, nil, err
+	}
+	if adopting && req.GetExpectedSourceGroupId() != f.shardGroupID {
+		return nil, nil, errors.WithStack(store.ErrMigrationOwnership)
 	}
 	if err := f.verifyRetirementSourceSessions(ctx, req); err != nil {
 		return nil, nil, err
 	}
+	return f.buildMigrationVersionRetirement(ctx, req, adopting)
+}
+
+func (f *kvFSM) buildMigrationVersionRetirement(ctx context.Context, req *pb.CleanupMigrationRequest, adopting bool) (store.VersionRetirementStore, *store.VersionRetirement, error) {
 	retirement, ok := f.store.(store.VersionRetirementStore)
 	if !ok {
 		return nil, nil, errors.WithStack(store.ErrNotSupported)
 	}
-	generation, err := migrationRetirementGeneration(ctx, f.store, f.shardGroupID, req)
+	authorization, selectorVersion := currentRetirement, migrationRetirementSelectorVersion
+	replay, _ := ctx.Value(versionTwoCleanupKey{}).(versionTwoCleanupAuthority)
+	if replay.request == req && replay.groupID == f.shardGroupID {
+		if err := checkCleanupNotRetired(ctx, f.store, req.GetJobId()); err != nil {
+			return nil, nil, err
+		}
+		authorization, selectorVersion = historicalRetirementAuthorization(adopting), historicalRetirementSelectorVersion
+	}
+	generation, err := migrationRetirementGeneration(ctx, f.store, f.shardGroupID, req, authorization)
 	if err != nil {
 		return nil, nil, err
 	}
-	selector, err := encodeMigrationRetirementSelector(req)
+	selector, err := encodeRetirementSelector(req, selectorVersion)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -157,15 +243,11 @@ func (f *kvFSM) prepareMigrationVersionRetirement(ctx context.Context, req *pb.C
 	}, nil
 }
 
-func (f *kvFSM) validateRetirementSourceGroup(ctx context.Context, req *pb.CleanupMigrationRequest) error {
-	adopting, err := MigrationVersionAdoptionEnabled(ctx, f.store)
-	if err != nil {
-		return err
+func historicalRetirementAuthorization(adopting bool) retirementAuthorization {
+	if adopting {
+		return historicalRetirementWithAdoption
 	}
-	if adopting && req.GetExpectedSourceGroupId() != f.shardGroupID {
-		return errors.WithStack(store.ErrMigrationOwnership)
-	}
-	return nil
+	return historicalRetirement
 }
 
 func privateMigrationRetirement(req *pb.CleanupMigrationRequest) bool {
@@ -201,21 +283,24 @@ func cleanupRouteBounds(req *pb.CleanupMigrationRequest) ([]byte, []byte) {
 	return req.GetRouteStart(), req.GetRouteEnd()
 }
 
-func migrationRetirementGeneration(ctx context.Context, st store.MVCCStore, groupID uint64, req *pb.CleanupMigrationRequest) (string, error) {
+func migrationRetirementGeneration(ctx context.Context, st store.MVCCStore, groupID uint64, req *pb.CleanupMigrationRequest, authorization retirementAuthorization) (string, error) {
 	view, err := readMigrationServingState(ctx, st)
 	if err != nil {
 		return "", err
 	}
-	return retirementGenerationFromView(view, groupID, req)
+	return retirementGenerationFromView(view, groupID, req, authorization)
 }
 
-func retirementGenerationFromView(view store.MigrationServingState, groupID uint64, req *pb.CleanupMigrationRequest) (string, error) {
+func retirementGenerationFromView(view store.MigrationServingState, groupID uint64, req *pb.CleanupMigrationRequest, authorization retirementAuthorization) (string, error) {
 	start, end := cleanupRouteBounds(req)
+	if authorization != currentRetirement && !safeHistoricalCleanupRange(req) {
+		return "", errors.WithStack(store.ErrMigrationCleanupCutover)
+	}
 	proofs, err := migrationAdmissionRangeProofs(view, migrationApplyRange{start: start, end: end})
 	if err != nil || len(proofs) == 0 {
 		return "", errors.Wrap(errors.Join(store.ErrMigrationOwnership, err), "retirement requires replicated ownership lineage")
 	}
-	identities, err := retirementProofIdentities(view, proofs, groupID, req)
+	identities, err := retirementProofIdentities(view, proofs, groupID, req, authorization)
 	if err != nil {
 		return "", err
 	}
@@ -228,18 +313,29 @@ func retirementGenerationFromView(view store.MigrationServingState, groupID uint
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func retirementProofIdentities(view store.MigrationServingState, proofs []migrationAdmissionProof, groupID uint64, req *pb.CleanupMigrationRequest) ([]string, error) {
+func retirementProofIdentities(view store.MigrationServingState, proofs []migrationAdmissionProof, groupID uint64, req *pb.CleanupMigrationRequest, authorization retirementAuthorization) ([]string, error) {
 	identities := make([]string, 0, len(proofs))
 	for _, proof := range proofs {
 		if proof.Generation == "" || proof.LocalGroupID != groupID || !proof.evidenceValid(view) {
 			return nil, errors.WithStack(store.ErrMigrationOwnership)
 		}
-		if proof.JobID != req.GetJobId() || proof.ConfigurationIndex != req.GetExpectedConfigurationIndex() || proof.Role != store.MigrationNonOwner || req.GetMaxCommitTs() > proof.MinWriteTSExclusive {
+		// The historical adoption check used the marker at the entry's
+		// position. A re-used retirement ID can still carry epoch zero.
+		if authorization == historicalRetirementWithAdoption && proof.JobID != req.GetJobId() {
+			return nil, errors.WithStack(store.ErrMigrationOwnership)
+		}
+		if authorization == currentRetirement && !retirementProofMatchesCutover(proof, req) {
 			return nil, errors.WithStack(store.ErrMigrationCleanupCutover)
 		}
 		identities = append(identities, proof.Generation+"/"+proof.identity)
 	}
 	return identities, nil
+}
+
+func retirementProofMatchesCutover(proof migrationAdmissionProof, req *pb.CleanupMigrationRequest) bool {
+	return proof.JobID == req.GetJobId() &&
+		proof.ConfigurationIndex == req.GetExpectedConfigurationIndex() &&
+		proof.Role == store.MigrationNonOwner && req.GetMaxCommitTs() <= proof.MinWriteTSExclusive
 }
 
 // CheckMigrationCleanupAuthority checks the proposal against the group's
@@ -248,20 +344,27 @@ func CheckMigrationCleanupAuthority(ctx context.Context, st store.MVCCStore, gro
 	if privateMigrationRetirement(req) {
 		return errors.WithStack(store.ErrMigrationCleanupCutover)
 	}
+	if err := checkCleanupNotRetired(ctx, st, req.GetJobId()); err != nil {
+		return err
+	}
+	if _, err := migrationRetirementGeneration(ctx, st, groupID, req, currentRetirement); err != nil {
+		return err
+	}
+	// V3 also fences nonretired jobs with live ownership or partition state.
+	return errors.WithStack(store.ErrMigrationCleanupCutover)
+}
+
+func checkCleanupNotRetired(ctx context.Context, st store.MVCCStore, jobID uint64) error {
 	reader, ok := st.(store.MigrationRetirementReader)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	retired, err := reader.MigrationRetired(ctx, req.GetJobId())
+	retired, err := reader.MigrationRetired(ctx, jobID)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	if retired {
 		return errors.WithStack(store.ErrMigrationRetired)
 	}
-	if _, err := migrationRetirementGeneration(ctx, st, groupID, req); err != nil {
-		return err
-	}
-	// V3 also fences nonretired jobs with live ownership or partition state.
-	return errors.WithStack(store.ErrMigrationCleanupCutover)
+	return nil
 }

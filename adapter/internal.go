@@ -19,6 +19,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -1150,11 +1151,8 @@ func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	if err := validatePromoteStagedVersionsRequest(req, active); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if err := i.requireMigrationNamespaceAdmission(ctx); err != nil {
+	if err := i.checkPromotionAdmission(ctx, req.GetJobId()); err != nil {
 		return nil, err
-	}
-	if err := kv.CheckMigrationPromotion(ctx, i.store, req.GetJobId()); err != nil {
-		return nil, errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
 	}
 	result, err := i.proposeMigrationPromote(ctx, req, active)
 	if err != nil {
@@ -1169,6 +1167,16 @@ func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 		PromotedRows:  result.PromotedRows,
 		MaxPromotedTs: result.MaxPromotedTS,
 	}, nil
+}
+
+func (i *Internal) checkPromotionAdmission(ctx context.Context, jobID uint64) error {
+	if err := i.requireMigrationNamespaceAdmission(ctx); err != nil {
+		return err
+	}
+	if err := kv.CheckMigrationPromotion(ctx, i.store, jobID); err != nil {
+		return errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
+	}
+	return nil
 }
 
 func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.TargetStagedReadinessRequest) (*pb.TargetStagedReadinessResponse, error) {
@@ -1201,6 +1209,9 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 }
 
 func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigrationRequest) (*pb.CleanupMigrationResponse, error) {
+	if err := validateCleanupMigrationWire(req); err != nil {
+		return nil, err
+	}
 	if len(req.GetMvccHistoryHold()) != 0 {
 		return i.confirmMVCCHistoryHold(ctx, req)
 	}
@@ -1228,6 +1239,23 @@ func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigratio
 		DeletedBytes: result.DeletedBytes,
 		ScannedBytes: result.ScannedBytes,
 	}, nil
+}
+
+func validateCleanupMigrationWire(req *pb.CleanupMigrationRequest) error {
+	if req == nil {
+		return errors.WithStack(status.Error(codes.InvalidArgument, "missing migration cleanup request"))
+	}
+	const sourceGroupField = 22
+	// A legacy history hold at field 22 survives decoding as unknown bytes.
+	// Reject it before dispatch, even if the frame also has a valid source group.
+	for unknown := req.ProtoReflect().GetUnknown(); len(unknown) != 0; {
+		number, _, size := protowire.ConsumeField(unknown)
+		if size < 0 || number == sourceGroupField {
+			return errors.WithStack(status.Error(codes.InvalidArgument, "conflicting migration cleanup wire fields"))
+		}
+		unknown = unknown[size:]
+	}
+	return nil
 }
 
 func validateCleanupMigrationRequest(req *pb.CleanupMigrationRequest) error {

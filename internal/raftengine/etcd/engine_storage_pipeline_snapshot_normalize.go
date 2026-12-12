@@ -2,7 +2,7 @@ package etcd
 
 import (
 	"bytes"
-	"fmt"
+	"crypto/sha256"
 	"io"
 	"path/filepath"
 
@@ -23,6 +23,7 @@ type pipelineSnapshotNormalization struct {
 	snapshot           *raftpb.Snapshot
 	inline             []byte
 	path               string
+	digest             [sha256.Size]byte
 	env                pipelineConfigurationEnvironment
 	files              *pipelineSnapshotFiles
 	plan               *pipelineSnapshotPlan
@@ -30,7 +31,6 @@ type pipelineSnapshotNormalization struct {
 	index              uint64
 	install            bool
 	keepRecoverySource bool
-	recovered          bool
 	queued             bool
 	wasToken           bool
 }
@@ -59,18 +59,23 @@ func (e *Engine) newPipelineNormalization(source *raftpb.Snapshot, env pipelineC
 	}
 	e.initPipelineSnapshotFiles()
 	n := &pipelineSnapshotNormalization{snapshot: proto.CloneOf(&metadata), env: pipelineSnapshotEnvironment(env),
-		files: e.storagePipeline.snapshotFiles, plan: plan, permit: permit, index: source.GetMetadata().GetIndex(), install: recovered, recovered: recovered, wasToken: isSnapshotToken(source.Data)}
-	if recovered {
-		n.path = filepath.Join(env.dataDir, snapDirName, fmt.Sprintf("%016x-%016x.snap", source.GetMetadata().GetTerm(), n.index))
-	} else if !isSnapshotToken(source.Data) {
-		n.inline = source.Data
-	}
+		files: e.storagePipeline.snapshotFiles, plan: plan, permit: permit, index: source.GetMetadata().GetIndex(), install: recovered, wasToken: isSnapshotToken(source.Data)}
+	n.captureSource(source, env.dataDir)
 	if e.storagePipeline.normalizations == nil {
 		e.storagePipeline.normalizations = make(map[*pipelineSnapshotNormalization]bool)
 	}
 	e.storagePipeline.normalizations[n] = true
 	n.files.pin(n.index)
 	return n, nil
+}
+
+func (n *pipelineSnapshotNormalization) captureSource(source *raftpb.Snapshot, dataDir string) {
+	if n.install && !n.wasToken {
+		n.digest = sha256.Sum256(source.Data)
+		n.path = filepath.Join(dataDir, snapDirName, formatSnapName(source.GetMetadata().GetTerm(), n.index))
+	} else if !n.wasToken {
+		n.inline = source.Data
+	}
 }
 
 func pipelineNormalizationMetadata(source *raftpb.Snapshot) (raftpb.Snapshot, error) {
@@ -98,16 +103,7 @@ func (e *Engine) queuePipelineNormalization(n *pipelineSnapshotNormalization) er
 			return nil, err
 		}
 		_, err := runStorageWork(func() (any, error) {
-			if err := writePipelineNormalizedSnapshot(n); err != nil {
-				return nil, err
-			}
-			if n.install && !n.wasToken && !n.keepRecoverySource {
-				if n.recovered {
-					return nil, persistPipelineRecoveredSnapshot(persist, n)
-				}
-				return nil, persist.SaveSnap(n.snapshot)
-			}
-			return nil, nil
+			return nil, normalizePipelineSnapshot(persist, n)
 		})
 		if err != nil {
 			err = p.firstFailure(err)
@@ -131,7 +127,30 @@ func (s pipelineInlineSnapshot) WriteTo(w io.Writer) (int64, error) {
 
 func (pipelineInlineSnapshot) Close() error { return nil }
 
-func writePipelineNormalizedSnapshot(n *pipelineSnapshotNormalization) error {
+func normalizePipelineSnapshot(persist interface{ SaveSnap(*raftpb.Snapshot) error }, n *pipelineSnapshotNormalization) (err error) {
+	var source Snapshot = pipelineInlineSnapshot(n.inline)
+	var descriptor *pipelineRaftFileSnapshot
+	if n.path != "" {
+		descriptor, err = openPipelineRaftFile(n.path, n.snapshot.GetMetadata(), n.digest)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, descriptor.Close()) }()
+		source = descriptor
+	}
+	if err := writePipelineNormalizedSnapshot(n, source); err != nil {
+		return err
+	}
+	if !n.install || n.wasToken || n.keepRecoverySource {
+		return nil
+	}
+	if descriptor != nil {
+		return persistPipelineRecoveredSnapshot(persist, n, descriptor)
+	}
+	return errors.Wrap(persist.SaveSnap(n.snapshot), "save normalized snapshot")
+}
+
+func writePipelineNormalizedSnapshot(n *pipelineSnapshotNormalization, source Snapshot) error {
 	if n.env.fsmSnapDir == "" {
 		return errors.Wrap(errInvalidStorageWork, "snapshot normalization requires a data directory")
 	}
@@ -150,10 +169,6 @@ func writePipelineNormalizedSnapshot(n *pipelineSnapshotNormalization) error {
 		if err := n.files.prepare(n.env, n.index); err != nil {
 			return err
 		}
-	}
-	var source Snapshot = pipelineInlineSnapshot(n.inline)
-	if n.path != "" {
-		source = &pipelineRaftFileSnapshot{path: n.path, expected: n.snapshot.GetMetadata()}
 	}
 	n.files.mu.Lock()
 	defer n.files.mu.Unlock()

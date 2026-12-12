@@ -65,6 +65,13 @@ func unsupportedVersionCASGroup(enabled bool, reason string) error {
 }
 
 func configureVersionCASGroup(rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, conns *kv.GRPCConnCache) error {
+	if err := validateMigrationReaderFloor(rt); err != nil {
+		return err
+	}
+	return configureProtectedVersionCASGroup(rt, group, dir, localID, conns)
+}
+
+func configureProtectedVersionCASGroup(rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, conns *kv.GRPCConnCache) error {
 	// A connection cache is installed only with --versionCAS.
 	enabled := conns != nil
 	if rt.BootstrapNetwork == nil || rt.BootstrapPeerConfig == nil {
@@ -97,6 +104,20 @@ func configureVersionCASGroup(rt *clusterbootstrap.GroupRuntime, group *kv.Shard
 		return nil
 	}
 	return installVersionCASAdmission(rt, group, localID, conns)
+}
+
+func validateMigrationReaderFloor(rt *clusterbootstrap.GroupRuntime) error {
+	if rt.GroupRuntime == nil {
+		return nil
+	}
+	identity := raftbootstrap.Identity{Group: rt.Spec.ID}
+	if rt.BootstrapPeerConfig != nil {
+		identity.Cluster = rt.BootstrapPeerConfig.Local.Cluster
+	}
+	if err := kv.ValidateMigrationReaderFloor(context.Background(), rt.Store, identity); err != nil {
+		return errors.Wrap(err, "validate migration reader/apply floor before public readiness")
+	}
+	return nil
 }
 
 func versionCASStoreCapable(st store.MVCCStore) bool {
@@ -142,8 +163,8 @@ func validateVersionAdoptionReaderFloor(ctx context.Context, st store.MVCCStore,
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if policyVersion < raftbootstrap.PolicyRetirementVersion || (adopting && policyVersion != raftbootstrap.PolicyAdoptionVersion) {
-		return errors.Wrap(kv.ErrVersionCASUnavailable, "retirement reader floor was downgraded")
+	if policyVersion > raftbootstrap.PolicyAdoptionVersion || policyVersion < raftbootstrap.PolicyRetirementVersion || (adopting && policyVersion != raftbootstrap.PolicyAdoptionVersion) {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "incompatible retirement reader floor")
 	}
 	return nil
 }

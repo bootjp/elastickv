@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,7 +41,7 @@ const (
 	quorumAcceptancePhases         = 5 // configuration, snapshot, restore, guard, resolution
 )
 
-// Real data-group elections, WAL, transport, ConfChanges and native snapshots.
+// Real data-group elections, WAL, transport, ConfChanges, Pebble and native snapshots.
 // Internal handlers are called directly; this is NOT peer-auth/TLS acceptance.
 // The root below is an authoritative immutable manifest stub, NOT a root Raft
 // quorum or proof of atomic root-catalog publication. No production gate opens.
@@ -180,7 +181,12 @@ func newQuorumAcceptanceCluster(t *testing.T, ctx context.Context) *quorumAccept
 }
 
 func (n *quorumAcceptanceNode) open(ctx context.Context, peers []etcdraft.Peer, bootstrap bool) error {
-	n.store = store.NewMVCCStore()
+	// Received snapshot finalization verifies the FSM's persisted applied index.
+	st, err := store.NewPebbleStore(filepath.Join(n.dir, "fsm.db"))
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	n.store = st
 	n.fsm = kv.NewKvFSMWithHLC(n.store, nil, kv.WithRouteHistory(nil, quorumAcceptanceGroup))
 	engine, err := etcdraft.Open(ctx, etcdraft.OpenConfig{NodeID: n.peer.NodeID, LocalID: n.peer.ID, LocalAddress: n.peer.Address,
 		DataDir: n.dir, Peers: peers, Bootstrap: bootstrap, JoinAsLearner: !bootstrap && len(peers) != 0, Transport: n.transport, StateMachine: n.fsm,
@@ -500,11 +506,22 @@ func (c *quorumAcceptanceCluster) exerciseLearner(t *testing.T, ctx context.Cont
 		}, []NamespaceAdmissionPeer{{MemberID: joining.peer.NodeID, Address: joining.peer.Address, Client: joining.client}})
 	})
 	require.NoError(t, kv.CheckMigrationNamespacePrejoin(ctx, leader.store, oldEpoch, joining.peer.NodeID, kv.MigrationNamespaceVersion))
+	streamsBeforeJoin := leader.engine.SnapshotStreamSendCount()
 	newEpoch, err := leader.engine.AddLearner(ctx, joining.peer.ID, joining.peer.Address, oldEpoch)
 	require.NoError(t, err)
 	require.Greater(t, newEpoch, oldEpoch, "test must observe a real ConfChange, not reuse old ACKs")
 	t.Logf("real ConfChange: epoch %d -> %d; three voters plus one learner", oldEpoch, newEpoch)
 	require.Equal(t, newEpoch, c.waitConfiguration(t, 4))
+	quorumAcceptanceEventually(t, func() error {
+		if leader.engine.SnapshotStreamSendCount() <= streamsBeforeJoin {
+			return errors.New("leader has not streamed a snapshot to the joining learner")
+		}
+		installedIndex := joining.engine.Status().LastSnapshotIndex
+		if installedIndex < newEpoch {
+			return errors.Errorf("learner snapshot index %d has not reached join index %d", installedIndex, newEpoch)
+		}
+		return quorumAcceptanceCheckDurableApplied(joining, installedIndex)
+	})
 	cfg, err := leader.engine.Configuration(ctx)
 	require.NoError(t, err)
 	var voters, learners int
@@ -686,8 +703,23 @@ func (c *quorumAcceptanceCluster) retainedAndRestart(t *testing.T, root quorumAc
 	large := make([]byte, store.MigrationPagePayloadBudget+(1<<19))
 	err := c.rejectOversizedMovingWrite(t, ctx, large, epoch)
 	require.ErrorIs(t, err, kv.ErrMigrationTransferTooLarge)
-	_, _, err = c.write(ctx, "u", []byte("moving-small"), 101)
+	_, catchupIndex, err := c.write(ctx, "u", []byte("moving-small"), 101)
 	require.NoError(t, err, "moving-range creation must remain available below the transfer budget")
+	require.Greater(t, catchupIndex, epoch)
+	joining := c.nodes[3]
+	quorumAcceptanceEventually(t, func() error {
+		if err := quorumAcceptanceCheckDurableApplied(joining, catchupIndex); err != nil {
+			return err
+		}
+		value, err := joining.store.GetAt(ctx, []byte("u"), 101)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(value, []byte("moving-small")) {
+			return errors.New("learner is missing the post-join write")
+		}
+		return nil
+	})
 	leader, target, err := c.write(ctx, "b", large, 110)
 	require.NoError(t, err, "retained-left writes keep the global size contract")
 	require.Positive(t, target)
@@ -769,6 +801,21 @@ func (c *quorumAcceptanceCluster) retainedAndRestart(t *testing.T, root quorumAc
 	c.checkNoQuorum(t, ctx, leader)
 	require.NoError(t, ctx.Err(), "restart/admission phase must finish within its own budget")
 	t.Logf("restart/admission phase completed in %s", time.Since(started))
+}
+
+func quorumAcceptanceCheckDurableApplied(n *quorumAcceptanceNode, index uint64) error {
+	reader, ok := n.store.(raftengine.AppliedIndexReader)
+	if !ok {
+		return errors.New("quorum store cannot read the durable applied index")
+	}
+	applied, present, err := reader.LastAppliedIndex()
+	if err != nil {
+		return err
+	}
+	if !present || applied < index {
+		return errors.Errorf("durable applied index %d (present %t), want at least %d", applied, present, index)
+	}
+	return nil
 }
 
 func quorumAcceptancePhase(t *testing.T, parent context.Context, name string) (context.Context, context.CancelFunc) {

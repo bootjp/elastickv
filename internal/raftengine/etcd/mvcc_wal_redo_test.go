@@ -87,7 +87,7 @@ func TestMVCCWALJournalAuthenticatesRaftStartupAndApply(t *testing.T) {
 }
 
 func TestMVCCWALCheckpointRedoAndNextUpdateUseSameBoundary(t *testing.T) {
-	for _, phase := range []string{"prepared", "marker-synced", "committed"} {
+	for _, phase := range []string{"prepared", "marker-synced", "committed", "committed-after-writer-reopen"} {
 		t.Run(phase, func(t *testing.T) {
 			j, next := interruptMVCCWALCheckpoint(t, t.TempDir(), phase)
 			checkMVCCWALCheckpointRestart(t, j, next)
@@ -150,7 +150,10 @@ func interruptMVCCWALCheckpoint(t *testing.T, dir, phase string) (*mvccWALJourna
 	ahead.Metadata.Index = proto.Uint64(n + 1)
 	require.ErrorContains(t, storage.SaveSnap(ahead), "committed interval")
 	require.NoFileExists(t, filepath.Join(dir, snapDirName, raftSnapshotFileName(ahead)))
-	if phase == "committed" {
+	if phase == "committed-after-writer-reopen" {
+		require.NoError(t, storage.reopenReceivedWAL(t.Context(), nil))
+	}
+	if phase == "committed" || phase == "committed-after-writer-reopen" {
 		require.NoError(t, storage.SaveSnap(snapshot))
 		return j, n
 	}
@@ -203,7 +206,8 @@ func openMVCCWALTestStorage(t *testing.T, j *mvccWALJournal) *nativeRaftStorage 
 	base := walpb.Snapshot{Index: proto.Uint64(j.current.Boundary.SnapshotIndex), Term: proto.Uint64(j.current.Boundary.SnapshotTerm)}
 	w, _, _, err := openAndReadWAL(zap.NewNop(), filepath.Join(j.dir, walDirName), base)
 	require.NoError(t, err)
-	storage := newNativeRaftStorage(zap.NewNop(), w, filepath.Join(j.dir, snapDirName))
+	storage, err := newNativeRaftStorage(zap.NewNop(), w, filepath.Join(j.dir, snapDirName))
+	require.NoError(t, err)
 	storage.mvccJournal = j
 	return storage
 }
@@ -269,6 +273,36 @@ func TestMVCCWALRedoReopensAfterExchangeBeforeConfirm(t *testing.T) {
 	require.NoError(t, j.recover(t.Context(), nil))
 	checkMVCCWALUpdateResult(t, j, p.After)
 	require.NoDirExists(t, stage)
+}
+
+func TestMVCCWALRedoPreservesPriorWALWhenPublishedStageDiffers(t *testing.T) {
+	dir := t.TempDir()
+	j, p := interruptMVCCWALUpdate(t, dir)
+	walDir := filepath.Join(dir, walDirName)
+	before := j.current
+	prior, err := os.Stat(walDir)
+	require.NoError(t, err)
+	var exchanged string
+	err = j.replayPreparation(t.Context(), p, nil, func(active, stage string) error {
+		exchanged = stage
+		require.NoError(t, os.Rename(stage, stage+".verified"))
+		require.NoError(t, os.Mkdir(stage, 0700))
+		return baselineAtomicExchange(active, stage)
+	})
+	require.ErrorContains(t, err, "published WAL differs from the authenticated preparation")
+	require.NotEmpty(t, exchanged)
+	retained, err := os.Stat(exchanged)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(prior, retained))
+	require.Equal(t, before, j.current)
+	var committed mvccWALRecoveryReceipt
+	require.NoError(t, readMVCCWALJournalRecord(dir, mvccWALCommitFile, &committed))
+	require.Equal(t, before, committed)
+	require.FileExists(t, filepath.Join(dir, mvccWALPrepareFile))
+	// Put the retained WAL back as canonical and exercise normal redo.
+	require.NoError(t, baselineAtomicExchange(walDir, exchanged))
+	require.NoError(t, j.recover(t.Context(), nil))
+	checkMVCCWALUpdateResult(t, j, p.After)
 }
 
 type mvccWALPowerFixture struct {
@@ -537,7 +571,8 @@ func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeR
 	require.NoError(b, os.Mkdir(snapDir, 0o700))
 	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, walDirName), []byte("benchmark"))
 	require.NoError(b, err)
-	storage := newNativeRaftStorage(zap.NewNop(), w, snapDir)
+	storage, err := newNativeRaftStorage(zap.NewNop(), w, snapDir)
+	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, storage.Close()) })
 	entries := []*raftpb.Entry{
 		testMVCCWALEntry(1, 1, "checkpoint"),

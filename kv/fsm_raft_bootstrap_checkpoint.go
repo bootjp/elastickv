@@ -144,19 +144,26 @@ func activeCheckpointRows(ctx context.Context, metadata *checkpointProofReader, 
 	if err := ValidateRecoveredActivationReceipt(ctx, metadata, prepared, p.ActivationIndex, r.Entry); err != nil {
 		return nil, err
 	}
-	// Keep the exported receipt byte-for-byte equal to the signed slot proof.
-	key, err := raftbootstrap.ReceiptKey(r.Entry)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	signed, err := raftbootstrap.EncodeActivationReceipt(r)
-	if err != nil || !bytes.Equal(metadata.rows[string(key)], signed) {
-		return nil, errors.Join(raftbootstrap.ErrInconsistent, err)
+	if err := verifySignedCheckpointReceipt(metadata, r); err != nil {
+		return nil, err
 	}
 	if err := validateCheckpointPolicy(ctx, metadata, prepared, p, index, validate); err != nil {
 		return nil, err
 	}
 	return &slotCheckpoint{activation: r.Entry.Index, cut: index, rows: metadata.rows, tso: id.Group == 0}, nil
+}
+
+func verifySignedCheckpointReceipt(metadata *checkpointProofReader, r raftbootstrap.ActivationReceipt) error {
+	// Keep the exported receipt byte-for-byte equal to the signed slot proof.
+	key, err := raftbootstrap.ReceiptKey(r.Entry)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	signed, err := raftbootstrap.EncodeActivationReceipt(r)
+	if err != nil || !bytes.Equal(metadata.rows[string(key)], signed) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return nil
 }
 
 // Retain the exact proof bytes consumed during validation for the exported
@@ -174,7 +181,7 @@ func (r *checkpointProofReader) ReadRaftControlMetadata(ctx context.Context, key
 		}
 		r.rows[string(key)] = bytes.Clone(raw)
 	}
-	return raw, err
+	return raw, errors.WithStack(err)
 }
 
 func validateCheckpointPolicy(ctx context.Context, metadata BootstrapMetadataReader, prepared PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, index uint64, validate checkpointPolicyValidator) error {
@@ -193,9 +200,12 @@ func validateCheckpointPolicy(ctx context.Context, metadata BootstrapMetadataRea
 	if err := validate(metadata, prepared, p, index); err != nil {
 		return err
 	}
+	return validateCheckpointLearnerAdd(ctx, metadata, p)
+}
+
+func validateCheckpointLearnerAdd(ctx context.Context, metadata BootstrapMetadataReader, p raftbootstrap.PolicyRecord) error {
 	// The applied add records the participation derived for this exact admission.
 	// A nonzero participation from a prior add of the same member is stale.
-	op := p.TerminalOperations[0]
 	added := p.LastConfigurationIndex
 	key, err := raftbootstrap.ReceiptKeyAt(p.Identity, added)
 	if err != nil {
@@ -213,7 +223,12 @@ func validateCheckpointPolicy(ctx context.Context, metadata BootstrapMetadataRea
 	if err != nil || add.AfterPolicy != digest || !matchesActivationIndex(add.Entry, p.Identity, added) || add.Entry.Term == 0 || add.Entry.Digest == (raftbootstrap.Digest{}) {
 		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
-	expected := learnerSnapshotRequestsForConfiguration(store.MVCCActivation{Group: p.Identity.Group, Lineage: p.Identity.Cluster}, added, []uint64{op.Member}, nil)
+	return validateCheckpointLearnerRequest(p, add)
+}
+
+func validateCheckpointLearnerRequest(p raftbootstrap.PolicyRecord, add raftengine.ProtectedLearnerAdd) error {
+	op := p.TerminalOperations[0]
+	expected := learnerSnapshotRequestsForConfiguration(store.MVCCActivation{Group: p.Identity.Group, Lineage: p.Identity.Cluster}, p.LastConfigurationIndex, []uint64{op.Member}, nil)
 	if len(expected) != 1 || add.Request != expected[0] || add.Change.ID != op.ID || add.Change.Transition != raftbootstrap.TransitionAddLearner || add.Change.Candidate.ID != op.Member {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}

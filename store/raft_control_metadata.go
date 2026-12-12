@@ -104,6 +104,9 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+	if bytes.Equal(key, []byte(migrationDrainInventoryKey)) && ctx.Value(migrationDrainStageKey{}) != true {
+		return nil, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires typed Raft publication")
+	}
 	if (bytes.Equal(key, []byte(versionRetirementMetadataKey)) || bytes.Equal(key, []byte(versionAdoptionMetadataKey))) && ctx.Value(versionRetirementStageKey{}) != true {
 		return nil, errors.WithStack(ErrVersionRetirementConflict)
 	}

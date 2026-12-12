@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -68,7 +69,8 @@ func TestOwnedCatchUpSnapshotWorkerFailures(t *testing.T) {
 				for _, err := range []error{ownerErr, shutdownErr} {
 					var linkErr *os.LinkError
 					require.ErrorAs(t, err, &linkErr)
-					require.Equal(t, "rename", linkErr.Op)
+					require.Contains(t, []string{"rename", "renameat"}, linkErr.Op)
+					require.Equal(t, filepath.Base(fsmSnapPath(e.fsmSnapDir, req.index)), filepath.Base(linkErr.New))
 				}
 			}
 			require.EqualValues(t, 1, f.fsm.probe.closes.Load())

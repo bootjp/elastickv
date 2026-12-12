@@ -99,9 +99,7 @@ func purgeWALAfterCheckpoint(persist any, walDir string, keep int) error {
 }
 
 func purgeRetainedWALFiles(walDir string, keep int, protectedFrom string) error {
-	if keep < 1 {
-		keep = 1
-	}
+	keep = max(1, keep)
 	root, err := openOwnedRaftDirectory(walDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

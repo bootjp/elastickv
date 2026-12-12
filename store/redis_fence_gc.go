@@ -380,7 +380,7 @@ func (s *pebbleStore) redisFenceValueMatches(key []byte, value storedValue, phys
 // ReclaimRedisFenceGC removes histories with a replicated GC tombstone after
 // the replica's own retention floor passes it. The effect is local and does
 // not affect replicated scan progress or the virtual OCC floor.
-func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []RedisFenceRetirement) (err error) {
+func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []RedisFenceRetirement) error {
 	if err := validateRedisFenceGCBatch(RedisFenceGCBatch{Candidates: candidates}); err != nil {
 		return err
 	}
@@ -404,10 +404,14 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 		return err
 	}
 	_, retainedTS := s.compactionWatermarks()
+	return s.reclaimRedisFenceCandidatesLocked(ctx, candidates, min(retainedTS, progress.ReadFloor))
+}
+
+func (s *pebbleStore) reclaimRedisFenceCandidatesLocked(ctx context.Context, candidates []RedisFenceRetirement, floor uint64) (err error) {
 	batch := s.db.NewBatch()
 	defer func() { err = errors.Join(err, errors.WithStack(batch.Close())) }()
 	for _, candidate := range candidates {
-		if candidate.CommitTS > min(retainedTS, progress.ReadFloor) {
+		if candidate.CommitTS > floor {
 			continue
 		}
 		if _, err := s.addRetiredInternalRecordHistoryDeletes(ctx, batch, InternalRecordTombstone(candidate), internalRecordRedisFence); err != nil {

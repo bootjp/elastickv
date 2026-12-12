@@ -292,10 +292,7 @@ func (b shardGroupBuilder) buildDataGroup(
 	if err != nil {
 		return nil, nil, errors.Join(errors.Wrapf(err, "failed to start raft group %d", group.ID), st.Close())
 	}
-	if recovery.owner != nil {
-		inner.CloseDirectoryOwner = recovery.owner.Close
-		recovery.owner = nil
-	}
+	recovery.transferDirectoryOwner(inner)
 	runtime := &clusterbootstrap.GroupRuntime{GroupRuntime: inner}
 	// Every group goes through the wrap-aware proposer so HLC renewals and
 	// transactional proposals observe raft-envelope cutovers uniformly.
@@ -320,6 +317,13 @@ type dataGroupMVCCStartup struct {
 	owner     *etcdraftengine.RaftDirectoryOwnership
 	provision *etcdraftengine.MVCCRecovery
 	protected *protectedMVCCStartup
+}
+
+func (r *dataGroupMVCCStartup) transferDirectoryOwner(inner *noderuntime.GroupRuntime) {
+	if r.owner != nil {
+		inner.CloseDirectoryOwner = r.owner.Close
+		r.owner = nil
+	}
 }
 
 func (r *dataGroupMVCCStartup) closeOwner() {
@@ -421,16 +425,19 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 			store.WithMVCCResealEpochProvider(b.mvccReseal.provider(b.keystore, replica, group)),
 			store.WithMVCCSnapshotTailResealEpochProvider(b.mvccReseal.snapshotTailProvider(replica, group)))
 	}
-	if recovery.lifecycle == nil {
-		return store.NewPebbleStore(filepath.Join(dir, "fsm.db"), options...)
+	var st store.MVCCStore
+	var err error
+	switch {
+	case recovery.lifecycle == nil:
+		st, err = store.NewPebbleStore(filepath.Join(dir, "fsm.db"), options...)
+	case recovery.provision == nil:
+		st, err = recovery.lifecycle.Open(options...)
+	case recovery.provision.HasLearnerEnrollment():
+		st, err = recovery.lifecycle.OpenWaitingRaftPebbleStore(recovery.provision.LearnerFSMEnrollmentBinding(), options...)
+	default:
+		st, err = recovery.lifecycle.OpenRecoveredRaftPebbleStore(options...)
 	}
-	if recovery.provision == nil {
-		return recovery.lifecycle.Open(options...)
-	}
-	if recovery.provision.HasLearnerEnrollment() {
-		return recovery.lifecycle.OpenWaitingRaftPebbleStore(recovery.provision.LearnerFSMEnrollmentBinding(), options...)
-	}
-	return recovery.lifecycle.OpenRecoveredRaftPebbleStore(options...)
+	return st, errors.Wrapf(err, "open FSM store for group %d", group)
 }
 
 func (b shardGroupBuilder) dataGroupEncryptionApplier(st store.MVCCStore, group uint64) (*encryption.Applier, error) {

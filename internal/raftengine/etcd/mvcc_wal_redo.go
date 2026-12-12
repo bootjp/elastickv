@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -80,7 +81,7 @@ func (j *mvccWALJournal) recoverWALRecords(ctx context.Context, identity *WALIde
 		}
 		return removeMVCCWALPreparation(j.dir)
 	}
-	return j.replayPreparation(ctx, p, identity)
+	return j.replayPreparation(ctx, p, identity, baselineAtomicExchange)
 }
 
 func (j *mvccWALJournal) loadCurrentWAL(ctx context.Context) error {
@@ -95,39 +96,64 @@ func (j *mvccWALJournal) loadCurrentWAL(ctx context.Context) error {
 	return nil
 }
 
-func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPreparation, identity *WALIdentity) error {
+func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPreparation, identity *WALIdentity, exchange func(string, string) error) error {
 	walDir := filepath.Join(j.dir, walDirName)
 	stage, err := os.MkdirTemp(j.dir, mvccWALRedoPrefix)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	defer func() { _ = os.RemoveAll(stage) }()
-	if err := copyMVCCWALPrefix(walDir, stage, j.current.Boundary); err != nil {
-		return err
-	}
-	if err := j.replayWALStage(ctx, stage, p, identity); err != nil {
-		return err
-	}
-	observed, entries, err := j.readPreparedResult(ctx, stage, p)
+	exchanged := false
+	defer func() {
+		// After exchange, stage may hold the only copy of the previous WAL.
+		// Recovery retires it after authenticating and confirming the new WAL.
+		if !exchanged {
+			_ = atomicdir.RemoveAll(stage)
+		}
+	}()
+	staged, err := j.prepareWALRedoStage(ctx, walDir, stage, p, identity)
 	if err != nil {
 		return err
 	}
-	if observed.boundary.logical() != p.After {
-		return errors.New("rebuilt WAL differs from the authenticated preparation")
-	}
-	if err := baselineAtomicExchange(walDir, stage); err != nil {
+	if err := exchange(walDir, stage); err != nil {
 		return errors.Wrap(err, "publish rebuilt WAL")
 	}
+	exchanged = true
 	if err := syncDir(j.dir); err != nil {
 		return err
 	}
+	observed, entries, err := j.readPreparedResult(ctx, walDir, p)
+	if err != nil || observed.boundary != staged.boundary {
+		return errors.Join(errors.New("published WAL differs from the authenticated preparation"), err)
+	}
 	return j.confirm(p, observed, entries)
+}
+
+func (j *mvccWALJournal) prepareWALRedoStage(ctx context.Context, walDir, stage string, p mvccWALPreparation, identity *WALIdentity) (mvccWALCommittedHash, error) {
+	if err := copyMVCCWALPrefix(walDir, stage, j.current.Boundary); err != nil {
+		return mvccWALCommittedHash{}, err
+	}
+	if err := j.replayWALStage(ctx, stage, p, identity); err != nil {
+		return mvccWALCommittedHash{}, err
+	}
+	staged, _, err := j.readPreparedResult(ctx, stage, p)
+	if err != nil {
+		return mvccWALCommittedHash{}, err
+	}
+	if staged.boundary.logical() != p.After {
+		return mvccWALCommittedHash{}, errors.New("rebuilt WAL differs from the authenticated preparation")
+	}
+	return staged, nil
 }
 
 // Retire staged WALs only after canonical recovery has authenticated the
 // selected boundary. This also reclaims the pre-exchange WAL after a crash.
 func removeRetiredWALStages(dir string) error {
-	entries, err := os.ReadDir(dir)
+	root, err := openOwnedRaftDirectory(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -136,13 +162,13 @@ func removeRetiredWALStages(dir string) error {
 		if !entry.IsDir() || !isRetiredWALStage(entry.Name()) {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+		if err := root.RemoveAll(entry.Name()); err != nil {
 			return errors.WithStack(err)
 		}
 		removed = true
 	}
 	if removed {
-		return syncDir(dir)
+		return syncRaftDirectoryRoot(root)
 	}
 	return nil
 }
@@ -211,6 +237,16 @@ func copyMVCCWALPrefix(source, stage string, boundary mvccWALRecoveryBoundary) e
 	if err != nil {
 		return err
 	}
+	sourceRoot, err := openOwnedRaftDirectory(source)
+	if err != nil {
+		return err
+	}
+	defer sourceRoot.Close()
+	stageRoot, err := openOwnedRaftDirectory(stage)
+	if err != nil {
+		return err
+	}
+	defer stageRoot.Close()
 	first := slices.Index(names, boundary.FirstSegment)
 	last := slices.Index(names, boundary.LastSegment)
 	if first < 0 || last < first || boundary.LastRecordEnd <= 0 {
@@ -221,20 +257,20 @@ func copyMVCCWALPrefix(source, stage string, boundary mvccWALRecoveryBoundary) e
 		if name == boundary.LastSegment {
 			end = boundary.LastRecordEnd
 		}
-		if err := copyMVCCWALSegment(filepath.Join(source, name), filepath.Join(stage, name), end); err != nil {
+		if err := copyMVCCWALSegment(sourceRoot, stageRoot, name, end); err != nil {
 			return err
 		}
 	}
 	return syncDir(stage)
 }
 
-func copyMVCCWALSegment(source, target string, end int64) (err error) {
-	in, err := os.Open(source)
+func copyMVCCWALSegment(source, target *os.Root, name string, end int64) (err error) {
+	in, err := source.OpenFile(name, os.O_RDONLY, 0)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, in.Close()) }()
-	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, walLockMode)
+	out, err := target.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, walLockMode)
 	if err != nil {
 		return errors.WithStack(err)
 	}

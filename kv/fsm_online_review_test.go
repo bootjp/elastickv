@@ -80,11 +80,7 @@ func TestOnlineMaintenanceRespectsSealedSource(t *testing.T) {
 	for _, key := range []string{"a", "x"} {
 		opts := store.CleanupVersionsOptions{JobID: 22, AppliedIndex: 17, StartKey: []byte(key), EndKey: nextScanCursor([]byte(key)), MaxVersions: 5, MaxCommitTS: 20, OnlineGuard: guard}
 		_, err := cleaner.CleanupVersions(t.Context(), opts)
-		if key == "a" {
-			require.NoError(t, err)
-		} else {
-			require.ErrorIs(t, err, store.ErrOnlineMigrationSealed)
-		}
+		require.ErrorIs(t, err, store.ErrMigrationCleanupCutover)
 	}
 	value, err := st.GetAt(t.Context(), []byte("x"), 20)
 	require.NoError(t, err)

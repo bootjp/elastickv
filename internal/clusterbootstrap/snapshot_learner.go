@@ -75,6 +75,11 @@ func (spec *GroupBootstrapSpec) readSnapshotGrant(baseline raftbootstrap.Configu
 	if err != nil || len(raw) > raftbootstrap.MaxFileSize {
 		return zero, errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
+	return verifySnapshotGrant(raw, baseline)
+}
+
+func verifySnapshotGrant(raw []byte, baseline raftbootstrap.Configuration) (learnerGrantRecord, error) {
+	var zero learnerGrantRecord
 	var envelope signedLearnerRecord
 	var routing struct{ Route learnerGrantRoute }
 	if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -97,33 +102,11 @@ func (spec *GroupBootstrapSpec) validateLearnerGrantPolicy(rows kv.BootstrapMeta
 	if enrollment != nil && *enrollment != g.Add.Request {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
-	policy, err := raftbootstrap.PolicyDigest(p)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if err := equalLearnerConfiguration(g.Configuration, p.Configuration); err != nil {
+	if err := spec.validateSnapshotGrant(g, prepared, p, cut); err != nil {
 		return err
 	}
-	if p.LastConfigurationIndex > cut.Index || g.Policy != policy ||
-		(cut.Term != 0 && g.Add.Entry.Term > cut.Term) ||
-		g.Add.Request.Peer != spec.Config.Local.Member || g.Add.Request.Group != p.Identity.Group ||
-		g.Add.Request.Lineage != p.Identity.Cluster || g.Add.Request.Participation == ([32]byte{}) || g.Add.Request.Minimum != g.Add.Request.AddedIndex ||
-		g.Route.Group != p.Identity.Group || g.Route.Leader.Cluster != p.Identity.Cluster ||
-		g.Route.Candidate != spec.Config.Local || g.Preparation != prepared.ManifestDigest ||
-		g.Floor != (raftbootstrap.Floor{ActivationIndex: p.ActivationIndex, Generation: p.Generation}) ||
-		!g.matchesAppliedAdd() || !g.validPosition(g.Add.Request.AddedIndex) ||
-		!grantLearner(p.Configuration, spec.Config.Local) || !grantVoter(p.Configuration, g.Route.Leader) {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	if !slices.Contains(p.TerminalOperations, raftbootstrap.TerminalMembershipOperation{ID: g.Add.Change.ID, Member: g.Add.Request.Peer, Outcome: raftbootstrap.MembershipCompleted}) {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	if spec.Files == nil {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	intent, present, err := spec.Files.LoadIntent()
-	if err != nil || !present || intent.Identity != p.Identity || intent.Floor.ActivationIndex != p.ActivationIndex || intent.Floor.Generation > p.Generation {
-		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	if err := spec.validateLearnerIntentFloor(p); err != nil {
+		return err
 	}
 	add, err := readLearnerAddRow(rows, p.Identity, g.Add.Request.AddedIndex)
 	if err != nil {
@@ -134,6 +117,45 @@ func (spec *GroupBootstrapSpec) validateLearnerGrantPolicy(rows kv.BootstrapMeta
 		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
 	return nil
+}
+
+func (spec *GroupBootstrapSpec) validateLearnerIntentFloor(p raftbootstrap.PolicyRecord) error {
+	if spec.Files == nil {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	intent, present, err := spec.Files.LoadIntent()
+	if err != nil || !present || intent.Identity != p.Identity || intent.Floor.ActivationIndex != p.ActivationIndex || intent.Floor.Generation > p.Generation {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return nil
+}
+
+func (spec *GroupBootstrapSpec) validateSnapshotGrant(g learnerGrantRecord, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, cut etcd.SnapshotCut) error {
+	policy, err := raftbootstrap.PolicyDigest(p)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := equalLearnerConfiguration(g.Configuration, p.Configuration); err != nil {
+		return err
+	}
+	if p.LastConfigurationIndex > cut.Index || g.Policy != policy ||
+		(cut.Term != 0 && g.Add.Entry.Term > cut.Term) ||
+		!learnerRequestMatches(g.Add.Request, spec.Config.Local.Member, p.Identity) ||
+		!spec.snapshotGrantMembershipMatches(g, prepared, p) {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if !slices.Contains(p.TerminalOperations, raftbootstrap.TerminalMembershipOperation{ID: g.Add.Change.ID, Member: g.Add.Request.Peer, Outcome: raftbootstrap.MembershipCompleted}) {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return nil
+}
+
+func (spec *GroupBootstrapSpec) snapshotGrantMembershipMatches(g learnerGrantRecord, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord) bool {
+	return g.Route.Group == p.Identity.Group && g.Route.Leader.Cluster == p.Identity.Cluster &&
+		g.Route.Candidate == spec.Config.Local && g.Preparation == prepared.ManifestDigest &&
+		g.Floor == (raftbootstrap.Floor{ActivationIndex: p.ActivationIndex, Generation: p.Generation}) &&
+		g.matchesAppliedAdd() && g.validPosition(g.Add.Request.AddedIndex) &&
+		grantLearner(p.Configuration, spec.Config.Local) && grantVoter(p.Configuration, g.Route.Leader)
 }
 
 func readLearnerAddRow(rows kv.BootstrapMetadataReader, id raftbootstrap.Identity, index uint64) ([]byte, error) {

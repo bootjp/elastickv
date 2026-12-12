@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type mockInternalLeader struct {
@@ -1030,6 +1031,46 @@ func TestInternalCleanupMigrationRejectsWhenOpcodeGateClosed(t *testing.T) {
 	require.Nil(t, resp)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Zero(t, proposer.calls)
+}
+
+func TestCleanupMigrationRejectsLegacyHoldWireBeforeProposal(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	proposer := &applyingMigrationProposer{fsm: kv.NewKvFSMWithHLC(st, nil)}
+	i := NewInternalWithEngine(nil, mockInternalLeader{}, nil, nil, WithInternalStore(st),
+		WithInternalMigrationProposer(proposer), WithInternalMigrationCleanupGate(func(context.Context) error { return nil }))
+	activateInternalMigrationTestNamespace(t, i, proposer)
+	request := &pb.CleanupMigrationRequest{JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA}
+	legacyHold := []byte{0xb2, 1, 2, '{', '}'} // field 22, length-delimited
+	before := proposer.calls
+	for _, group := range []uint64{0, 9} {
+		request.ExpectedSourceGroupId = group
+		wire, err := proto.Marshal(request)
+		require.NoError(t, err)
+		var decoded pb.CleanupMigrationRequest
+		require.NoError(t, proto.Unmarshal(append(wire, legacyHold...), &decoded))
+		require.Equal(t, group, decoded.GetExpectedSourceGroupId())
+		require.Empty(t, decoded.GetMvccHistoryHold())
+		resp, err := i.CleanupMigration(t.Context(), &decoded)
+		require.Nil(t, resp)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Equal(t, before, proposer.calls)
+	}
+	wire, err := proto.Marshal(request)
+	require.NoError(t, err)
+	var decoded pb.CleanupMigrationRequest
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	resp, err := i.CleanupMigration(t.Context(), &decoded)
+	require.NoError(t, err)
+	require.True(t, resp.GetDone())
+	require.Equal(t, before+1, proposer.calls)
+}
+
+func TestCleanupMigrationRejectsNilBeforeProposal(t *testing.T) {
+	i := NewInternalWithEngine(nil, mockInternalLeader{}, nil, nil)
+	response, err := i.CleanupMigration(t.Context(), nil)
+	require.Nil(t, response)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
 func TestCleanupMigrationRefusesLegacyAliasBeforeProposal(t *testing.T) {

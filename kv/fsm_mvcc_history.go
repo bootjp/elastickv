@@ -198,34 +198,9 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 	if rejection := f.rejectRetiredMVCCHistoryJob(ctx, opts.JobID); rejection != nil {
 		return rejection
 	}
-	if req == nil {
-		// The old frame contains no selector or replicated cutover proof.
-		return haltErr(errors.Mark(store.ErrMigrationCleanupCutover, ErrMigrationCleanupApply))
-	}
-	if err := checkCommittedCleanupSelector(req); err != nil {
+	if err := f.prepareMVCCCleanupGuards(ctx, req, &opts); err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
-	active, err := MigrationVersionRetirementEnabled(ctx, f.store)
-	if err != nil {
-		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-	}
-	if active {
-		if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
-			return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-		}
-	}
-	_, opts.Retirement, err = f.prepareMigrationVersionRetirement(ctx, req)
-	if err != nil {
-		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-	}
-	if opts.Retirement == nil {
-		return haltErr(errors.Mark(store.ErrMigrationCleanupCutover, ErrMigrationCleanupApply))
-	}
-	guard, err := f.onlineMaintenanceGuard(ctx, req)
-	if err != nil {
-		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-	}
-	opts.OnlineGuard = guard
 	result, err := cleaner.ApplyMVCCCleanupPlan(ctx, opts, plan)
 	if errors.Is(err, store.ErrStaleMVCCCleanupPlan) || isMigrationCleanupOrdinaryApplyError(err) {
 		return errors.WithStack(err)
@@ -234,6 +209,38 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
 	return result
+}
+
+func (f *kvFSM) prepareMVCCCleanupGuards(ctx context.Context, req *pb.CleanupMigrationRequest, opts *store.CleanupVersionsOptions) error {
+	if req == nil {
+		// The old frame contains no selector or replicated cutover proof.
+		return errors.WithStack(store.ErrMigrationCleanupCutover)
+	}
+	if err := checkCommittedCleanupSelector(req); err != nil {
+		return err
+	}
+	active, err := MigrationVersionRetirementEnabled(ctx, f.store)
+	if err != nil {
+		return err
+	}
+	if active {
+		if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
+			return err
+		}
+	}
+	_, opts.Retirement, err = f.prepareMigrationVersionRetirement(ctx, req)
+	if err != nil {
+		return err
+	}
+	if opts.Retirement == nil {
+		return errors.WithStack(store.ErrMigrationCleanupCutover)
+	}
+	guard, err := f.onlineMaintenanceGuard(ctx, req)
+	if err != nil {
+		return err
+	}
+	opts.OnlineGuard = guard
+	return nil
 }
 
 func (f *kvFSM) verifyMVCCHistoryCleanupConfiguration(ctx context.Context, req *pb.CleanupMigrationRequest) any {

@@ -71,11 +71,17 @@ type legacyCheckpointFSM struct {
 
 func TestPipelineCheckpointMarkerSync(t *testing.T) {
 	t.Setenv("ELASTICKV_FSM_SYNC_MODE", "nosync")
-	for _, path := range []string{"regular", "configuration"} {
+	for _, path := range []string{"regular", "regular-encrypted", "regular-owner-behind", "configuration"} {
 		for _, indexed := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/indexed=%t", path, indexed), func(t *testing.T) {
-				st, err := store.NewPebbleStore(t.TempDir())
-				require.NoError(t, err)
+				var st store.MVCCStore
+				if path == "regular-encrypted" {
+					st = newAsyncNativeEncryptedStore(t, t.TempDir(), 1, 1, &asyncNativeEncryptionObserver{})
+				} else {
+					var err error
+					st, err = store.NewPebbleStore(t.TempDir())
+					require.NoError(t, err)
+				}
 				t.Cleanup(func() { require.NoError(t, st.Close()) })
 				var fsm StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC())
 				if !indexed {
@@ -117,13 +123,27 @@ func TestPipelineCheckpointMarkerSync(t *testing.T) {
 				} else {
 					p := e.storagePipeline
 					p.applyCursor = cut
+					// Regular capture requires the owner to have published the worker's cut.
+					if path != "regular-owner-behind" {
+						e.setApplied(cut)
+					}
 					done := make(chan error, 1)
 					go func() { done <- p.executePipelineSnapshotApply(plan, pipelineCheckpointCapture) }()
 					req, ok := awaitOwnedPipelineCompletion(t, p.apply).token.(*pipelineSnapshotRequest)
 					require.True(t, ok)
 					require.NoError(t, e.handlePipelineSnapshotRequest(req))
 					require.NoError(t, <-done)
+					if path == "regular-owner-behind" {
+						require.True(t, plan.deferred)
+						require.Nil(t, plan.snapshot)
+						require.Nil(t, plan.lease.snapshot)
+						require.Equal(t, before, syncs())
+						return
+					}
 				}
+				require.False(t, plan.deferred)
+				require.Equal(t, cut, snapshotIndex(plan.snapshot))
+				require.NotNil(t, plan.lease.snapshot)
 				require.NoError(t, plan.lease.close())
 				require.EqualValues(t, 1, syncs()-before)
 			})

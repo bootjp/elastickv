@@ -624,11 +624,16 @@ func purgeOlderSnapshotPairsBeforeWrite(
 	if snapDir == "" {
 		return nil
 	}
-	entries, err := os.ReadDir(snapDir)
+	root, err := openOwnedRaftDirectory(snapDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
 		return errors.WithStack(err)
 	}
 
@@ -649,7 +654,7 @@ func purgeOlderSnapshotPairsBeforeWrite(
 
 	retention := prewriteRetention(fsmSnapDir, candidates, protectedIndexes)
 	var combined error
-	combined = errors.CombineErrors(combined, purgeUnretainedPrewriteSnapshots(snapDir, fsmSnapDir, candidates, retention))
+	combined = errors.CombineErrors(combined, purgeUnretainedPrewriteSnapshots(root, fsmSnapDir, candidates, retention))
 	combined = errors.CombineErrors(combined, removePrewriteFSMOrphansBeforeIndex(
 		snapDir,
 		fsmSnapDir,
@@ -678,7 +683,7 @@ func prewriteRetention(fsmSnapDir string, candidates []snapFileCandidate, protec
 }
 
 func purgeUnretainedPrewriteSnapshots(
-	snapDir string,
+	snapRoot *os.Root,
 	fsmSnapDir string,
 	candidates []snapFileCandidate,
 	retention prewriteSnapshotRetention,
@@ -691,9 +696,9 @@ func purgeUnretainedPrewriteSnapshots(
 			}
 			var err error
 			if retainedPrewriteSnapshotIndex(candidates, retention, candidate.index) {
-				err = purgeSnapFile(snapDir, candidate.name)
+				err = removeOwnedSnapshotFile(snapRoot, candidate.name)
 			} else {
-				err = purgeSnapPair(snapDir, fsmSnapDir, candidate.name)
+				err = purgeSnapPair(snapRoot, fsmSnapDir, candidate.name)
 			}
 			if err != nil {
 				combined = errors.CombineErrors(combined, err)
@@ -1105,11 +1110,20 @@ func purgeOldSnapshotFiles(snapDir, fsmSnapDir string) error {
 }
 
 func purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir string, selected uint64, protected map[uint64]bool) error {
-	entries, err := os.ReadDir(snapDir)
+	root, err := openOwnedRaftDirectory(snapDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+		return err
+	}
+	defer root.Close()
+	return purgeOldSnapshotFilesInRoot(root, fsmSnapDir, selected, protected)
+}
+
+func purgeOldSnapshotFilesInRoot(root *os.Root, fsmSnapDir string, selected uint64, protected map[uint64]bool) error {
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
 		return errors.WithStack(err)
 	}
 
@@ -1134,12 +1148,12 @@ func purgeOldSnapshotFilesProtected(snapDir, fsmSnapDir string, selected uint64,
 		if (selected != 0 && index == selected) || protected[index] {
 			continue
 		}
-		if err := purgeSnapPair(snapDir, fsmSnapDir, name); err != nil {
+		if err := purgeSnapPair(root, fsmSnapDir, name); err != nil {
 			combined = errors.CombineErrors(combined, err)
 		}
 	}
 
-	combined = errors.CombineErrors(combined, syncDirIfExists(snapDir))
+	combined = errors.CombineErrors(combined, syncRaftDirectoryRoot(root))
 	combined = errors.CombineErrors(combined, syncDirIfExists(fsmSnapDir))
 	return errors.WithStack(combined)
 }
@@ -1208,11 +1222,11 @@ func collectSnapNames(entries []os.DirEntry) []string {
 	return snaps
 }
 
-func purgeSnapPair(snapDir, fsmSnapDir, snapName string) error {
+func purgeSnapPair(snapRoot *os.Root, fsmSnapDir, snapName string) error {
 	idx := parseSnapFileIndex(snapName)
 
 	// Remove the .snap file first; skip .fsm removal if snap removal fails.
-	if err := purgeSnapFile(snapDir, snapName); err != nil {
+	if err := removeOwnedSnapshotFile(snapRoot, snapName); err != nil {
 		return err
 	}
 
@@ -1220,17 +1234,24 @@ func purgeSnapPair(snapDir, fsmSnapDir, snapName string) error {
 	// Guard fsmSnapDir: when disk offloading is not configured (e.g. unit tests),
 	// fsmSnapDir may be empty and fsmSnapPath would return a relative path.
 	if idx > 0 && fsmSnapDir != "" {
-		fsmPath := fsmSnapPath(fsmSnapDir, idx)
-		if removeErr := os.Remove(fsmPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			return errors.WithStack(removeErr)
+		root, err := openOwnedRaftDirectory(fsmSnapDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return removeOwnedSnapshotFile(root, fsmSnapPath("", idx))
 	}
 	return nil
 }
 
-func purgeSnapFile(snapDir, snapName string) error {
-	snapPath := filepath.Join(snapDir, snapName)
-	if removeErr := os.Remove(snapPath); removeErr != nil && !os.IsNotExist(removeErr) {
+func removeOwnedSnapshotFile(root *os.Root, name string) error {
+	if !filepath.IsLocal(name) || name == "." || name != filepath.Base(name) {
+		return errors.New("snapshot name must be a single directory entry")
+	}
+	if removeErr := root.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 		return errors.WithStack(removeErr)
 	}
 	return nil

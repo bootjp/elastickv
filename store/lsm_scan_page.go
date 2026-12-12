@@ -33,9 +33,6 @@ type pebbleScanPage struct {
 }
 
 func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
-	if limit <= 0 {
-		return []*KVPair{}, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -43,6 +40,9 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 		return nil, err
 	}
 	defer s.dbMu.RUnlock()
+	if limit <= 0 {
+		return []*KVPair{}, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -78,9 +78,6 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 }
 
 func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebbleScanOptions) ([]*KVPair, bool, error) {
-	if scan.limit <= 0 || scan.workLimit <= 0 {
-		return []*KVPair{}, false, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}
@@ -88,6 +85,9 @@ func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebble
 		return nil, false, err
 	}
 	defer s.dbMu.RUnlock()
+	if scan.limit <= 0 || scan.workLimit <= 0 {
+		return []*KVPair{}, false, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}

@@ -438,9 +438,9 @@ const (
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED    MigrationStateProbeKind = 8
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED    MigrationStateProbeKind = 9
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION  MigrationStateProbeKind = 10
-	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD    MigrationStateProbeKind = 11
+	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD    MigrationStateProbeKind = 12
 	// Bounded, local-only GC authorized exclusively by an existing retirement.
-	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS MigrationStateProbeKind = 12
+	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS MigrationStateProbeKind = 11
 )
 
 // Enum value maps for MigrationStateProbeKind.
@@ -457,8 +457,8 @@ var (
 		8:  "MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED",
 		9:  "MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED",
 		10: "MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION",
-		11: "MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD",
-		12: "MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS",
+		12: "MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD",
+		11: "MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS",
 	}
 	MigrationStateProbeKind_value = map[string]int32{
 		"MIGRATION_STATE_PROBE_KIND_UNSPECIFIED":               0,
@@ -472,8 +472,8 @@ var (
 		"MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED":         8,
 		"MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED":         9,
 		"MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION":       10,
-		"MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD":         11,
-		"MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS":  12,
+		"MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD":         12,
+		"MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS":  11,
 	}
 )
 
@@ -502,6 +502,58 @@ func (x MigrationStateProbeKind) Number() protoreflect.EnumNumber {
 // Deprecated: Use MigrationStateProbeKind.Descriptor instead.
 func (MigrationStateProbeKind) EnumDescriptor() ([]byte, []int) {
 	return file_internal_proto_rawDescGZIP(), []int{7}
+}
+
+type MigrationV4EventKind int32
+
+const (
+	MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_UNSPECIFIED MigrationV4EventKind = 0
+	MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE       MigrationV4EventKind = 1
+	MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_DELETE      MigrationV4EventKind = 2
+	MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_ABSENT      MigrationV4EventKind = 3
+)
+
+// Enum value maps for MigrationV4EventKind.
+var (
+	MigrationV4EventKind_name = map[int32]string{
+		0: "MIGRATION_V4_EVENT_KIND_UNSPECIFIED",
+		1: "MIGRATION_V4_EVENT_KIND_VALUE",
+		2: "MIGRATION_V4_EVENT_KIND_DELETE",
+		3: "MIGRATION_V4_EVENT_KIND_ABSENT",
+	}
+	MigrationV4EventKind_value = map[string]int32{
+		"MIGRATION_V4_EVENT_KIND_UNSPECIFIED": 0,
+		"MIGRATION_V4_EVENT_KIND_VALUE":       1,
+		"MIGRATION_V4_EVENT_KIND_DELETE":      2,
+		"MIGRATION_V4_EVENT_KIND_ABSENT":      3,
+	}
+)
+
+func (x MigrationV4EventKind) Enum() *MigrationV4EventKind {
+	p := new(MigrationV4EventKind)
+	*p = x
+	return p
+}
+
+func (x MigrationV4EventKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MigrationV4EventKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_proto_enumTypes[8].Descriptor()
+}
+
+func (MigrationV4EventKind) Type() protoreflect.EnumType {
+	return &file_internal_proto_enumTypes[8]
+}
+
+func (x MigrationV4EventKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MigrationV4EventKind.Descriptor instead.
+func (MigrationV4EventKind) EnumDescriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{8}
 }
 
 type Mutation struct {
@@ -2610,9 +2662,10 @@ type CleanupMigrationRequest struct {
 	// apply member (including learners) acknowledged support at this ConfChange.
 	NamespaceAdmission []byte `protobuf:"bytes,21,opt,name=namespace_admission,json=namespaceAdmission,proto3" json:"namespace_admission,omitempty"`
 	// Typed MVCC history retention request. Only the leader collects ACKs.
-	MvccHistoryHold []byte `protobuf:"bytes,22,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
+	MvccHistoryHold []byte `protobuf:"bytes,24,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
 	// Prevent a source cleanup from being replayed against a returning owner.
-	ExpectedSourceGroupId uint64 `protobuf:"varint,23,opt,name=expected_source_group_id,json=expectedSourceGroupId,proto3" json:"expected_source_group_id,omitempty"`
+	// Legacy history-hold RPCs used field 22 with the length-delimited wire type.
+	ExpectedSourceGroupId uint64 `protobuf:"varint,22,opt,name=expected_source_group_id,json=expectedSourceGroupId,proto3" json:"expected_source_group_id,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -2815,9 +2868,9 @@ type CleanupMigrationResponse struct {
 	DeletedRows     uint64                 `protobuf:"varint,3,opt,name=deleted_rows,json=deletedRows,proto3" json:"deleted_rows,omitempty"`
 	DeletedBytes    uint64                 `protobuf:"varint,4,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
 	ScannedBytes    uint64                 `protobuf:"varint,5,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
-	MvccHistoryHold []byte                 `protobuf:"bytes,6,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
+	MvccHistoryHold []byte                 `protobuf:"bytes,7,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
 	// A committed logical retirement, not an all-member physical completion ACK.
-	RetirementId  string `protobuf:"bytes,7,opt,name=retirement_id,json=retirementId,proto3" json:"retirement_id,omitempty"`
+	RetirementId  string `protobuf:"bytes,6,opt,name=retirement_id,json=retirementId,proto3" json:"retirement_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2931,10 +2984,12 @@ type ProbeMigrationStateRequest struct {
 	// Canonical, immutable source seal required by the current apply members.
 	OnlineSealedManifest []byte `protobuf:"bytes,23,opt,name=online_sealed_manifest,json=onlineSealedManifest,proto3" json:"online_sealed_manifest,omitempty"`
 	RedisFenceReadFloor  uint64 `protobuf:"varint,24,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
-	MvccHistoryHold      []byte `protobuf:"bytes,25,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
-	RetirementId         string `protobuf:"bytes,26,opt,name=retirement_id,json=retirementId,proto3" json:"retirement_id,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	MvccHistoryHold      []byte `protobuf:"bytes,26,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
+	RetirementId         string `protobuf:"bytes,25,opt,name=retirement_id,json=retirementId,proto3" json:"retirement_id,omitempty"`
+	// Required for reclaim because legacy history-hold probes used kind 11 and field 25.
+	RetirementReclaimProtocolVersion uint32 `protobuf:"varint,27,opt,name=retirement_reclaim_protocol_version,json=retirementReclaimProtocolVersion,proto3" json:"retirement_reclaim_protocol_version,omitempty"`
+	unknownFields                    protoimpl.UnknownFields
+	sizeCache                        protoimpl.SizeCache
 }
 
 func (x *ProbeMigrationStateRequest) Reset() {
@@ -3149,6 +3204,13 @@ func (x *ProbeMigrationStateRequest) GetRetirementId() string {
 	return ""
 }
 
+func (x *ProbeMigrationStateRequest) GetRetirementReclaimProtocolVersion() uint32 {
+	if x != nil {
+		return x.RetirementReclaimProtocolVersion
+	}
+	return 0
+}
+
 type ProbeMigrationStateResponse struct {
 	state                     protoimpl.MessageState   `protogen:"open.v1"`
 	Ready                     bool                     `protobuf:"varint,1,opt,name=ready,proto3" json:"ready,omitempty"`
@@ -3171,16 +3233,18 @@ type ProbeMigrationStateResponse struct {
 	// Resume nonce for this job's capture session before ownership activation.
 	OnlineSourceGeneration     string `protobuf:"bytes,14,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
 	RedisFenceReadFloor        uint64 `protobuf:"varint,15,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
-	MvccHistoryReplica         uint64 `protobuf:"varint,16,opt,name=mvcc_history_replica,json=mvccHistoryReplica,proto3" json:"mvcc_history_replica,omitempty"`
-	MvccHistoryPrepareIndex    uint64 `protobuf:"varint,17,opt,name=mvcc_history_prepare_index,json=mvccHistoryPrepareIndex,proto3" json:"mvcc_history_prepare_index,omitempty"`
-	MvccHistoryPendingTs       uint64 `protobuf:"varint,18,opt,name=mvcc_history_pending_ts,json=mvccHistoryPendingTs,proto3" json:"mvcc_history_pending_ts,omitempty"`
-	MvccHistoryRetainedTs      uint64 `protobuf:"varint,19,opt,name=mvcc_history_retained_ts,json=mvccHistoryRetainedTs,proto3" json:"mvcc_history_retained_ts,omitempty"`
-	MvccReclamationGeneration  []byte `protobuf:"bytes,20,opt,name=mvcc_reclamation_generation,json=mvccReclamationGeneration,proto3" json:"mvcc_reclamation_generation,omitempty"`
-	MvccReclamationDeleteIndex uint64 `protobuf:"varint,21,opt,name=mvcc_reclamation_delete_index,json=mvccReclamationDeleteIndex,proto3" json:"mvcc_reclamation_delete_index,omitempty"`
+	MvccHistoryReplica         uint64 `protobuf:"varint,17,opt,name=mvcc_history_replica,json=mvccHistoryReplica,proto3" json:"mvcc_history_replica,omitempty"`
+	MvccHistoryPrepareIndex    uint64 `protobuf:"varint,18,opt,name=mvcc_history_prepare_index,json=mvccHistoryPrepareIndex,proto3" json:"mvcc_history_prepare_index,omitempty"`
+	MvccHistoryPendingTs       uint64 `protobuf:"varint,19,opt,name=mvcc_history_pending_ts,json=mvccHistoryPendingTs,proto3" json:"mvcc_history_pending_ts,omitempty"`
+	MvccHistoryRetainedTs      uint64 `protobuf:"varint,20,opt,name=mvcc_history_retained_ts,json=mvccHistoryRetainedTs,proto3" json:"mvcc_history_retained_ts,omitempty"`
+	MvccReclamationGeneration  []byte `protobuf:"bytes,21,opt,name=mvcc_reclamation_generation,json=mvccReclamationGeneration,proto3" json:"mvcc_reclamation_generation,omitempty"`
+	MvccReclamationDeleteIndex uint64 `protobuf:"varint,22,opt,name=mvcc_reclamation_delete_index,json=mvccReclamationDeleteIndex,proto3" json:"mvcc_reclamation_delete_index,omitempty"`
 	// Durable row-generation activation, not merely local binary support.
-	VersionAdoptionActive bool `protobuf:"varint,22,opt,name=version_adoption_active,json=versionAdoptionActive,proto3" json:"version_adoption_active,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	VersionAdoptionActive bool `protobuf:"varint,16,opt,name=version_adoption_active,json=versionAdoptionActive,proto3" json:"version_adoption_active,omitempty"`
+	// Required to interpret field 16, which previously carried a history replica ID.
+	VersionAdoptionProtocolVersion uint32 `protobuf:"varint,23,opt,name=version_adoption_protocol_version,json=versionAdoptionProtocolVersion,proto3" json:"version_adoption_protocol_version,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *ProbeMigrationStateResponse) Reset() {
@@ -3365,6 +3429,13 @@ func (x *ProbeMigrationStateResponse) GetVersionAdoptionActive() bool {
 		return x.VersionAdoptionActive
 	}
 	return false
+}
+
+func (x *ProbeMigrationStateResponse) GetVersionAdoptionProtocolVersion() uint32 {
+	if x != nil {
+		return x.VersionAdoptionProtocolVersion
+	}
+	return 0
 }
 
 type IssueMigrationTimestampRequest struct {
@@ -4863,6 +4934,742 @@ func (x *GetTTLInlineCapabilityResponse) GetChallenge() []byte {
 	return nil
 }
 
+// SHA-256 digests below cover deterministic protobuf encodings. V4 accepts
+// only the canonical encoding with known fields, selected by the method path.
+type MigrationV4AuthenticatedHeader struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Header *MigrationV4JobHeader  `protobuf:"bytes,101,opt,name=header,proto3" json:"header,omitempty"`
+	// Opaque proof over the canonical header. The application verifies its
+	// signer, scope and freshness against the replicated authority.
+	AuthorityProof []byte `protobuf:"bytes,102,opt,name=authority_proof,json=authorityProof,proto3" json:"authority_proof,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *MigrationV4AuthenticatedHeader) Reset() {
+	*x = MigrationV4AuthenticatedHeader{}
+	mi := &file_internal_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4AuthenticatedHeader) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4AuthenticatedHeader) ProtoMessage() {}
+
+func (x *MigrationV4AuthenticatedHeader) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4AuthenticatedHeader.ProtoReflect.Descriptor instead.
+func (*MigrationV4AuthenticatedHeader) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *MigrationV4AuthenticatedHeader) GetHeader() *MigrationV4JobHeader {
+	if x != nil {
+		return x.Header
+	}
+	return nil
+}
+
+func (x *MigrationV4AuthenticatedHeader) GetAuthorityProof() []byte {
+	if x != nil {
+		return x.AuthorityProof
+	}
+	return nil
+}
+
+type MigrationV4JobHeader struct {
+	state                    protoimpl.MessageState `protogen:"open.v1"`
+	JobId                    uint64                 `protobuf:"varint,111,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	SourceGroupId            uint64                 `protobuf:"varint,112,opt,name=source_group_id,json=sourceGroupId,proto3" json:"source_group_id,omitempty"`
+	SourceLineage            []byte                 `protobuf:"bytes,113,opt,name=source_lineage,json=sourceLineage,proto3" json:"source_lineage,omitempty"`
+	TargetGroupId            uint64                 `protobuf:"varint,114,opt,name=target_group_id,json=targetGroupId,proto3" json:"target_group_id,omitempty"`
+	TargetLineage            []byte                 `protobuf:"bytes,115,opt,name=target_lineage,json=targetLineage,proto3" json:"target_lineage,omitempty"`
+	OwnershipGeneration      string                 `protobuf:"bytes,116,opt,name=ownership_generation,json=ownershipGeneration,proto3" json:"ownership_generation,omitempty"`
+	DescriptorDigest         []byte                 `protobuf:"bytes,117,opt,name=descriptor_digest,json=descriptorDigest,proto3" json:"descriptor_digest,omitempty"`
+	SourceConfigurationIndex uint64                 `protobuf:"varint,118,opt,name=source_configuration_index,json=sourceConfigurationIndex,proto3" json:"source_configuration_index,omitempty"`
+	TargetConfigurationIndex uint64                 `protobuf:"varint,119,opt,name=target_configuration_index,json=targetConfigurationIndex,proto3" json:"target_configuration_index,omitempty"`
+	BracketId                uint64                 `protobuf:"varint,120,opt,name=bracket_id,json=bracketId,proto3" json:"bracket_id,omitempty"`
+	// Half-open intervals. Empty end means unbounded.
+	RouteStart    []byte `protobuf:"bytes,121,opt,name=route_start,json=routeStart,proto3" json:"route_start,omitempty"`
+	RouteEnd      []byte `protobuf:"bytes,122,opt,name=route_end,json=routeEnd,proto3" json:"route_end,omitempty"`
+	PhysicalStart []byte `protobuf:"bytes,123,opt,name=physical_start,json=physicalStart,proto3" json:"physical_start,omitempty"`
+	PhysicalEnd   []byte `protobuf:"bytes,124,opt,name=physical_end,json=physicalEnd,proto3" json:"physical_end,omitempty"`
+	SourceHoldId  []byte `protobuf:"bytes,125,opt,name=source_hold_id,json=sourceHoldId,proto3" json:"source_hold_id,omitempty"`
+	TargetHoldId  []byte `protobuf:"bytes,126,opt,name=target_hold_id,json=targetHoldId,proto3" json:"target_hold_id,omitempty"`
+	HistoryFloor  uint64 `protobuf:"varint,127,opt,name=history_floor,json=historyFloor,proto3" json:"history_floor,omitempty"`
+	FencedCut     uint64 `protobuf:"varint,128,opt,name=fenced_cut,json=fencedCut,proto3" json:"fenced_cut,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4JobHeader) Reset() {
+	*x = MigrationV4JobHeader{}
+	mi := &file_internal_proto_msgTypes[53]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4JobHeader) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4JobHeader) ProtoMessage() {}
+
+func (x *MigrationV4JobHeader) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[53]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4JobHeader.ProtoReflect.Descriptor instead.
+func (*MigrationV4JobHeader) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{53}
+}
+
+func (x *MigrationV4JobHeader) GetJobId() uint64 {
+	if x != nil {
+		return x.JobId
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetSourceGroupId() uint64 {
+	if x != nil {
+		return x.SourceGroupId
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetSourceLineage() []byte {
+	if x != nil {
+		return x.SourceLineage
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetTargetGroupId() uint64 {
+	if x != nil {
+		return x.TargetGroupId
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetTargetLineage() []byte {
+	if x != nil {
+		return x.TargetLineage
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetOwnershipGeneration() string {
+	if x != nil {
+		return x.OwnershipGeneration
+	}
+	return ""
+}
+
+func (x *MigrationV4JobHeader) GetDescriptorDigest() []byte {
+	if x != nil {
+		return x.DescriptorDigest
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetSourceConfigurationIndex() uint64 {
+	if x != nil {
+		return x.SourceConfigurationIndex
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetTargetConfigurationIndex() uint64 {
+	if x != nil {
+		return x.TargetConfigurationIndex
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetBracketId() uint64 {
+	if x != nil {
+		return x.BracketId
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetRouteStart() []byte {
+	if x != nil {
+		return x.RouteStart
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetRouteEnd() []byte {
+	if x != nil {
+		return x.RouteEnd
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetPhysicalStart() []byte {
+	if x != nil {
+		return x.PhysicalStart
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetPhysicalEnd() []byte {
+	if x != nil {
+		return x.PhysicalEnd
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetSourceHoldId() []byte {
+	if x != nil {
+		return x.SourceHoldId
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetTargetHoldId() []byte {
+	if x != nil {
+		return x.TargetHoldId
+	}
+	return nil
+}
+
+func (x *MigrationV4JobHeader) GetHistoryFloor() uint64 {
+	if x != nil {
+		return x.HistoryFloor
+	}
+	return 0
+}
+
+func (x *MigrationV4JobHeader) GetFencedCut() uint64 {
+	if x != nil {
+		return x.FencedCut
+	}
+	return 0
+}
+
+type MigrationV4HeaderAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	HeaderDigest  []byte                 `protobuf:"bytes,131,opt,name=header_digest,json=headerDigest,proto3" json:"header_digest,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4HeaderAck) Reset() {
+	*x = MigrationV4HeaderAck{}
+	mi := &file_internal_proto_msgTypes[54]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4HeaderAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4HeaderAck) ProtoMessage() {}
+
+func (x *MigrationV4HeaderAck) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[54]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4HeaderAck.ProtoReflect.Descriptor instead.
+func (*MigrationV4HeaderAck) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{54}
+}
+
+func (x *MigrationV4HeaderAck) GetHeaderDigest() []byte {
+	if x != nil {
+		return x.HeaderDigest
+	}
+	return nil
+}
+
+// Last examined logical position, including skipped versions.
+type MigrationV4Cursor struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RawKey        []byte                 `protobuf:"bytes,141,opt,name=raw_key,json=rawKey,proto3" json:"raw_key,omitempty"`
+	OriginalTs    uint64                 `protobuf:"varint,142,opt,name=original_ts,json=originalTs,proto3" json:"original_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4Cursor) Reset() {
+	*x = MigrationV4Cursor{}
+	mi := &file_internal_proto_msgTypes[55]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4Cursor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4Cursor) ProtoMessage() {}
+
+func (x *MigrationV4Cursor) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[55]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4Cursor.ProtoReflect.Descriptor instead.
+func (*MigrationV4Cursor) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{55}
+}
+
+func (x *MigrationV4Cursor) GetRawKey() []byte {
+	if x != nil {
+		return x.RawKey
+	}
+	return nil
+}
+
+func (x *MigrationV4Cursor) GetOriginalTs() uint64 {
+	if x != nil {
+		return x.OriginalTs
+	}
+	return 0
+}
+
+type MigrationV4Event struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	RawKey     []byte                 `protobuf:"bytes,151,opt,name=raw_key,json=rawKey,proto3" json:"raw_key,omitempty"`
+	OriginalTs uint64                 `protobuf:"varint,152,opt,name=original_ts,json=originalTs,proto3" json:"original_ts,omitempty"`
+	Kind       MigrationV4EventKind   `protobuf:"varint,153,opt,name=kind,proto3,enum=MigrationV4EventKind" json:"kind,omitempty"`
+	// VALUE always carries payload presence, including an empty value.
+	Payload       []byte `protobuf:"bytes,154,opt,name=payload,proto3,oneof" json:"payload,omitempty"`
+	ExpireAt      uint64 `protobuf:"varint,155,opt,name=expire_at,json=expireAt,proto3" json:"expire_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4Event) Reset() {
+	*x = MigrationV4Event{}
+	mi := &file_internal_proto_msgTypes[56]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4Event) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4Event) ProtoMessage() {}
+
+func (x *MigrationV4Event) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[56]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4Event.ProtoReflect.Descriptor instead.
+func (*MigrationV4Event) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{56}
+}
+
+func (x *MigrationV4Event) GetRawKey() []byte {
+	if x != nil {
+		return x.RawKey
+	}
+	return nil
+}
+
+func (x *MigrationV4Event) GetOriginalTs() uint64 {
+	if x != nil {
+		return x.OriginalTs
+	}
+	return 0
+}
+
+func (x *MigrationV4Event) GetKind() MigrationV4EventKind {
+	if x != nil {
+		return x.Kind
+	}
+	return MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_UNSPECIFIED
+}
+
+func (x *MigrationV4Event) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *MigrationV4Event) GetExpireAt() uint64 {
+	if x != nil {
+		return x.ExpireAt
+	}
+	return 0
+}
+
+// Ascending raw keys, descending timestamps within a key.
+type MigrationV4Events struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Events        []*MigrationV4Event    `protobuf:"bytes,161,rep,name=events,proto3" json:"events,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4Events) Reset() {
+	*x = MigrationV4Events{}
+	mi := &file_internal_proto_msgTypes[57]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4Events) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4Events) ProtoMessage() {}
+
+func (x *MigrationV4Events) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[57]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4Events.ProtoReflect.Descriptor instead.
+func (*MigrationV4Events) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *MigrationV4Events) GetEvents() []*MigrationV4Event {
+	if x != nil {
+		return x.Events
+	}
+	return nil
+}
+
+type MigrationV4Page struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	HeaderDigest  []byte                 `protobuf:"bytes,171,opt,name=header_digest,json=headerDigest,proto3" json:"header_digest,omitempty"`
+	Sequence      uint64                 `protobuf:"varint,172,opt,name=sequence,proto3" json:"sequence,omitempty"`                         // One-based.
+	PriorCursor   *MigrationV4Cursor     `protobuf:"bytes,173,opt,name=prior_cursor,json=priorCursor,proto3" json:"prior_cursor,omitempty"` // Absent on the first page.
+	NextCursor    *MigrationV4Cursor     `protobuf:"bytes,174,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`    // Absent exactly at range exhaustion.
+	Terminal      bool                   `protobuf:"varint,175,opt,name=terminal,proto3" json:"terminal,omitempty"`
+	EventDigest   []byte                 `protobuf:"bytes,176,opt,name=event_digest,json=eventDigest,proto3" json:"event_digest,omitempty"`       // SHA-256 of ordered_events.
+	OrderedEvents *MigrationV4Events     `protobuf:"bytes,177,opt,name=ordered_events,json=orderedEvents,proto3" json:"ordered_events,omitempty"` // Present even on empty pages.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4Page) Reset() {
+	*x = MigrationV4Page{}
+	mi := &file_internal_proto_msgTypes[58]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4Page) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4Page) ProtoMessage() {}
+
+func (x *MigrationV4Page) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[58]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4Page.ProtoReflect.Descriptor instead.
+func (*MigrationV4Page) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{58}
+}
+
+func (x *MigrationV4Page) GetHeaderDigest() []byte {
+	if x != nil {
+		return x.HeaderDigest
+	}
+	return nil
+}
+
+func (x *MigrationV4Page) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *MigrationV4Page) GetPriorCursor() *MigrationV4Cursor {
+	if x != nil {
+		return x.PriorCursor
+	}
+	return nil
+}
+
+func (x *MigrationV4Page) GetNextCursor() *MigrationV4Cursor {
+	if x != nil {
+		return x.NextCursor
+	}
+	return nil
+}
+
+func (x *MigrationV4Page) GetTerminal() bool {
+	if x != nil {
+		return x.Terminal
+	}
+	return false
+}
+
+func (x *MigrationV4Page) GetEventDigest() []byte {
+	if x != nil {
+		return x.EventDigest
+	}
+	return nil
+}
+
+func (x *MigrationV4Page) GetOrderedEvents() *MigrationV4Events {
+	if x != nil {
+		return x.OrderedEvents
+	}
+	return nil
+}
+
+type MigrationV4PageAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	HeaderDigest  []byte                 `protobuf:"bytes,181,opt,name=header_digest,json=headerDigest,proto3" json:"header_digest,omitempty"`
+	Sequence      uint64                 `protobuf:"varint,182,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	PageDigest    []byte                 `protobuf:"bytes,183,opt,name=page_digest,json=pageDigest,proto3" json:"page_digest,omitempty"` // Binds the accepted cursors, terminal flag and events.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4PageAck) Reset() {
+	*x = MigrationV4PageAck{}
+	mi := &file_internal_proto_msgTypes[59]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4PageAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4PageAck) ProtoMessage() {}
+
+func (x *MigrationV4PageAck) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[59]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4PageAck.ProtoReflect.Descriptor instead.
+func (*MigrationV4PageAck) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{59}
+}
+
+func (x *MigrationV4PageAck) GetHeaderDigest() []byte {
+	if x != nil {
+		return x.HeaderDigest
+	}
+	return nil
+}
+
+func (x *MigrationV4PageAck) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *MigrationV4PageAck) GetPageDigest() []byte {
+	if x != nil {
+		return x.PageDigest
+	}
+	return nil
+}
+
+type MigrationV4Seal struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	HeaderDigest     []byte                 `protobuf:"bytes,191,opt,name=header_digest,json=headerDigest,proto3" json:"header_digest,omitempty"`
+	TerminalSequence uint64                 `protobuf:"varint,192,opt,name=terminal_sequence,json=terminalSequence,proto3" json:"terminal_sequence,omitempty"`
+	RangeEnd         []byte                 `protobuf:"bytes,193,opt,name=range_end,json=rangeEnd,proto3" json:"range_end,omitempty"` // Exclusive physical end from the header.
+	EventCount       uint64                 `protobuf:"varint,194,opt,name=event_count,json=eventCount,proto3" json:"event_count,omitempty"`
+	StreamDigest     []byte                 `protobuf:"bytes,195,opt,name=stream_digest,json=streamDigest,proto3" json:"stream_digest,omitempty"` // SHA-256 of MigrationV4Events across all pages.
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *MigrationV4Seal) Reset() {
+	*x = MigrationV4Seal{}
+	mi := &file_internal_proto_msgTypes[60]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4Seal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4Seal) ProtoMessage() {}
+
+func (x *MigrationV4Seal) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[60]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4Seal.ProtoReflect.Descriptor instead.
+func (*MigrationV4Seal) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{60}
+}
+
+func (x *MigrationV4Seal) GetHeaderDigest() []byte {
+	if x != nil {
+		return x.HeaderDigest
+	}
+	return nil
+}
+
+func (x *MigrationV4Seal) GetTerminalSequence() uint64 {
+	if x != nil {
+		return x.TerminalSequence
+	}
+	return 0
+}
+
+func (x *MigrationV4Seal) GetRangeEnd() []byte {
+	if x != nil {
+		return x.RangeEnd
+	}
+	return nil
+}
+
+func (x *MigrationV4Seal) GetEventCount() uint64 {
+	if x != nil {
+		return x.EventCount
+	}
+	return 0
+}
+
+func (x *MigrationV4Seal) GetStreamDigest() []byte {
+	if x != nil {
+		return x.StreamDigest
+	}
+	return nil
+}
+
+type MigrationV4SealAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	HeaderDigest  []byte                 `protobuf:"bytes,201,opt,name=header_digest,json=headerDigest,proto3" json:"header_digest,omitempty"`
+	SealDigest    []byte                 `protobuf:"bytes,202,opt,name=seal_digest,json=sealDigest,proto3" json:"seal_digest,omitempty"` // Digest of the seal recomputed by the target.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MigrationV4SealAck) Reset() {
+	*x = MigrationV4SealAck{}
+	mi := &file_internal_proto_msgTypes[61]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MigrationV4SealAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MigrationV4SealAck) ProtoMessage() {}
+
+func (x *MigrationV4SealAck) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[61]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MigrationV4SealAck.ProtoReflect.Descriptor instead.
+func (*MigrationV4SealAck) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{61}
+}
+
+func (x *MigrationV4SealAck) GetHeaderDigest() []byte {
+	if x != nil {
+		return x.HeaderDigest
+	}
+	return nil
+}
+
+func (x *MigrationV4SealAck) GetSealDigest() []byte {
+	if x != nil {
+		return x.SealDigest
+	}
+	return nil
+}
+
 var File_internal_proto protoreflect.FileDescriptor
 
 const file_internal_proto_rawDesc = "" +
@@ -5075,8 +5882,8 @@ const file_internal_proto_rawDesc = "" +
 	"\townership\x18\x13 \x01(\v2\x18.MigrationOwnershipProofR\townership\x121\n" +
 	"\x14partition_transition\x18\x14 \x01(\fR\x13partitionTransition\x12/\n" +
 	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\x12*\n" +
-	"\x11mvcc_history_hold\x18\x16 \x01(\fR\x0fmvccHistoryHold\x127\n" +
-	"\x18expected_source_group_id\x18\x17 \x01(\x04R\x15expectedSourceGroupId\"\x8d\x02\n" +
+	"\x11mvcc_history_hold\x18\x18 \x01(\fR\x0fmvccHistoryHold\x127\n" +
+	"\x18expected_source_group_id\x18\x16 \x01(\x04R\x15expectedSourceGroupId\"\x8d\x02\n" +
 	"\x18CleanupMigrationResponse\x12\x1f\n" +
 	"\vnext_cursor\x18\x01 \x01(\fR\n" +
 	"nextCursor\x12\x12\n" +
@@ -5084,8 +5891,9 @@ const file_internal_proto_rawDesc = "" +
 	"\fdeleted_rows\x18\x03 \x01(\x04R\vdeletedRows\x12#\n" +
 	"\rdeleted_bytes\x18\x04 \x01(\x04R\fdeletedBytes\x12#\n" +
 	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\x12*\n" +
-	"\x11mvcc_history_hold\x18\x06 \x01(\fR\x0fmvccHistoryHold\x12#\n" +
-	"\rretirement_id\x18\a \x01(\tR\fretirementId\"\xd8\t\n" +
+	"\x11mvcc_history_hold\x18\a \x01(\fR\x0fmvccHistoryHold\x12#\n" +
+	"\rretirement_id\x18\x06 \x01(\tR\fretirementId\"\xa7\n" +
+	"\n" +
 	"\x1aProbeMigrationStateRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12,\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x18.MigrationStateProbeKindR\x04kind\x12\x1f\n" +
@@ -5113,8 +5921,10 @@ const file_internal_proto_rawDesc = "" +
 	"\fonline_ready\x18\x16 \x01(\bR\vonlineReady\x124\n" +
 	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\x123\n" +
 	"\x16redis_fence_read_floor\x18\x18 \x01(\x04R\x13redisFenceReadFloor\x12*\n" +
-	"\x11mvcc_history_hold\x18\x19 \x01(\fR\x0fmvccHistoryHold\x12#\n" +
-	"\rretirement_id\x18\x1a \x01(\tR\fretirementId\"\xbd\t\n" +
+	"\x11mvcc_history_hold\x18\x1a \x01(\fR\x0fmvccHistoryHold\x12#\n" +
+	"\rretirement_id\x18\x19 \x01(\tR\fretirementId\x12M\n" +
+	"#retirement_reclaim_protocol_version\x18\x1b \x01(\rR retirementReclaimProtocolVersion\"\x88\n" +
+	"\n" +
 	"\x1bProbeMigrationStateResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12'\n" +
 	"\x0fcatalog_version\x18\x02 \x01(\x04R\x0ecatalogVersion\x12&\n" +
@@ -5132,13 +5942,14 @@ const file_internal_proto_rawDesc = "" +
 	"\x16online_capture_version\x18\r \x01(\rR\x14onlineCaptureVersion\x128\n" +
 	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\x123\n" +
 	"\x16redis_fence_read_floor\x18\x0f \x01(\x04R\x13redisFenceReadFloor\x120\n" +
-	"\x14mvcc_history_replica\x18\x10 \x01(\x04R\x12mvccHistoryReplica\x12;\n" +
-	"\x1amvcc_history_prepare_index\x18\x11 \x01(\x04R\x17mvccHistoryPrepareIndex\x125\n" +
-	"\x17mvcc_history_pending_ts\x18\x12 \x01(\x04R\x14mvccHistoryPendingTs\x127\n" +
-	"\x18mvcc_history_retained_ts\x18\x13 \x01(\x04R\x15mvccHistoryRetainedTs\x12>\n" +
-	"\x1bmvcc_reclamation_generation\x18\x14 \x01(\fR\x19mvccReclamationGeneration\x12A\n" +
-	"\x1dmvcc_reclamation_delete_index\x18\x15 \x01(\x04R\x1amvccReclamationDeleteIndex\x126\n" +
-	"\x17version_adoption_active\x18\x16 \x01(\bR\x15versionAdoptionActive\"U\n" +
+	"\x14mvcc_history_replica\x18\x11 \x01(\x04R\x12mvccHistoryReplica\x12;\n" +
+	"\x1amvcc_history_prepare_index\x18\x12 \x01(\x04R\x17mvccHistoryPrepareIndex\x125\n" +
+	"\x17mvcc_history_pending_ts\x18\x13 \x01(\x04R\x14mvccHistoryPendingTs\x127\n" +
+	"\x18mvcc_history_retained_ts\x18\x14 \x01(\x04R\x15mvccHistoryRetainedTs\x12>\n" +
+	"\x1bmvcc_reclamation_generation\x18\x15 \x01(\fR\x19mvccReclamationGeneration\x12A\n" +
+	"\x1dmvcc_reclamation_delete_index\x18\x16 \x01(\x04R\x1amvccReclamationDeleteIndex\x126\n" +
+	"\x17version_adoption_active\x18\x10 \x01(\bR\x15versionAdoptionActive\x12I\n" +
+	"!version_adoption_protocol_version\x18\x17 \x01(\rR\x1eversionAdoptionProtocolVersion\"U\n" +
 	"\x1eIssueMigrationTimestampRequest\x123\n" +
 	"\x16redis_fence_floor_only\x18\x01 \x01(\bR\x13redisFenceFloorOnly\"\xba\x01\n" +
 	"\x1fIssueMigrationTimestampResponse\x12\x1c\n" +
@@ -5257,7 +6068,74 @@ const file_internal_proto_rawDesc = "" +
 	"\x06fenced\x18\n" +
 	" \x01(\bR\x06fenced\x12\x1c\n" +
 	"\tsupported\x18\v \x01(\bR\tsupported\x12\x1c\n" +
-	"\tchallenge\x18\f \x01(\fR\tchallenge*<\n" +
+	"\tchallenge\x18\f \x01(\fR\tchallenge\"x\n" +
+	"\x1eMigrationV4AuthenticatedHeader\x12-\n" +
+	"\x06header\x18e \x01(\v2\x15.MigrationV4JobHeaderR\x06header\x12'\n" +
+	"\x0fauthority_proof\x18f \x01(\fR\x0eauthorityProof\"\xdf\x05\n" +
+	"\x14MigrationV4JobHeader\x12\x15\n" +
+	"\x06job_id\x18o \x01(\x04R\x05jobId\x12&\n" +
+	"\x0fsource_group_id\x18p \x01(\x04R\rsourceGroupId\x12%\n" +
+	"\x0esource_lineage\x18q \x01(\fR\rsourceLineage\x12&\n" +
+	"\x0ftarget_group_id\x18r \x01(\x04R\rtargetGroupId\x12%\n" +
+	"\x0etarget_lineage\x18s \x01(\fR\rtargetLineage\x121\n" +
+	"\x14ownership_generation\x18t \x01(\tR\x13ownershipGeneration\x12+\n" +
+	"\x11descriptor_digest\x18u \x01(\fR\x10descriptorDigest\x12<\n" +
+	"\x1asource_configuration_index\x18v \x01(\x04R\x18sourceConfigurationIndex\x12<\n" +
+	"\x1atarget_configuration_index\x18w \x01(\x04R\x18targetConfigurationIndex\x12\x1d\n" +
+	"\n" +
+	"bracket_id\x18x \x01(\x04R\tbracketId\x12\x1f\n" +
+	"\vroute_start\x18y \x01(\fR\n" +
+	"routeStart\x12\x1b\n" +
+	"\troute_end\x18z \x01(\fR\brouteEnd\x12%\n" +
+	"\x0ephysical_start\x18{ \x01(\fR\rphysicalStart\x12!\n" +
+	"\fphysical_end\x18| \x01(\fR\vphysicalEnd\x12$\n" +
+	"\x0esource_hold_id\x18} \x01(\fR\fsourceHoldId\x12$\n" +
+	"\x0etarget_hold_id\x18~ \x01(\fR\ftargetHoldId\x12#\n" +
+	"\rhistory_floor\x18\x7f \x01(\x04R\fhistoryFloor\x12\x1e\n" +
+	"\n" +
+	"fenced_cut\x18\x80\x01 \x01(\x04R\tfencedCut\"<\n" +
+	"\x14MigrationV4HeaderAck\x12$\n" +
+	"\rheader_digest\x18\x83\x01 \x01(\fR\fheaderDigest\"O\n" +
+	"\x11MigrationV4Cursor\x12\x18\n" +
+	"\araw_key\x18\x8d\x01 \x01(\fR\x06rawKey\x12 \n" +
+	"\voriginal_ts\x18\x8e\x01 \x01(\x04R\n" +
+	"originalTs\"\xc4\x01\n" +
+	"\x10MigrationV4Event\x12\x18\n" +
+	"\araw_key\x18\x97\x01 \x01(\fR\x06rawKey\x12 \n" +
+	"\voriginal_ts\x18\x98\x01 \x01(\x04R\n" +
+	"originalTs\x12*\n" +
+	"\x04kind\x18\x99\x01 \x01(\x0e2\x15.MigrationV4EventKindR\x04kind\x12\x1e\n" +
+	"\apayload\x18\x9a\x01 \x01(\fH\x00R\apayload\x88\x01\x01\x12\x1c\n" +
+	"\texpire_at\x18\x9b\x01 \x01(\x04R\bexpireAtB\n" +
+	"\n" +
+	"\b_payload\"?\n" +
+	"\x11MigrationV4Events\x12*\n" +
+	"\x06events\x18\xa1\x01 \x03(\v2\x11.MigrationV4EventR\x06events\"\xbf\x02\n" +
+	"\x0fMigrationV4Page\x12$\n" +
+	"\rheader_digest\x18\xab\x01 \x01(\fR\fheaderDigest\x12\x1b\n" +
+	"\bsequence\x18\xac\x01 \x01(\x04R\bsequence\x126\n" +
+	"\fprior_cursor\x18\xad\x01 \x01(\v2\x12.MigrationV4CursorR\vpriorCursor\x124\n" +
+	"\vnext_cursor\x18\xae\x01 \x01(\v2\x12.MigrationV4CursorR\n" +
+	"nextCursor\x12\x1b\n" +
+	"\bterminal\x18\xaf\x01 \x01(\bR\bterminal\x12\"\n" +
+	"\fevent_digest\x18\xb0\x01 \x01(\fR\veventDigest\x12:\n" +
+	"\x0eordered_events\x18\xb1\x01 \x01(\v2\x12.MigrationV4EventsR\rorderedEvents\"y\n" +
+	"\x12MigrationV4PageAck\x12$\n" +
+	"\rheader_digest\x18\xb5\x01 \x01(\fR\fheaderDigest\x12\x1b\n" +
+	"\bsequence\x18\xb6\x01 \x01(\x04R\bsequence\x12 \n" +
+	"\vpage_digest\x18\xb7\x01 \x01(\fR\n" +
+	"pageDigest\"\xcb\x01\n" +
+	"\x0fMigrationV4Seal\x12$\n" +
+	"\rheader_digest\x18\xbf\x01 \x01(\fR\fheaderDigest\x12,\n" +
+	"\x11terminal_sequence\x18\xc0\x01 \x01(\x04R\x10terminalSequence\x12\x1c\n" +
+	"\trange_end\x18\xc1\x01 \x01(\fR\brangeEnd\x12 \n" +
+	"\vevent_count\x18\xc2\x01 \x01(\x04R\n" +
+	"eventCount\x12$\n" +
+	"\rstream_digest\x18\xc3\x01 \x01(\fR\fstreamDigest\"\\\n" +
+	"\x12MigrationV4SealAck\x12$\n" +
+	"\rheader_digest\x18\xc9\x01 \x01(\fR\fheaderDigest\x12 \n" +
+	"\vseal_digest\x18\xca\x01 \x01(\fR\n" +
+	"sealDigest*<\n" +
 	"\x02Op\x12\a\n" +
 	"\x03PUT\x10\x00\x12\a\n" +
 	"\x03DEL\x10\x01\x12\x0e\n" +
@@ -5317,8 +6195,13 @@ const file_internal_proto_rawDesc = "" +
 	",MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED\x10\t\x122\n" +
 	".MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION\x10\n" +
 	"\x120\n" +
-	",MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD\x10\v\x127\n" +
-	"3MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS\x10\f2\xbd\x0e\n" +
+	",MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD\x10\f\x127\n" +
+	"3MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS\x10\v*\xaa\x01\n" +
+	"\x14MigrationV4EventKind\x12'\n" +
+	"#MIGRATION_V4_EVENT_KIND_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dMIGRATION_V4_EVENT_KIND_VALUE\x10\x01\x12\"\n" +
+	"\x1eMIGRATION_V4_EVENT_KIND_DELETE\x10\x02\x12\"\n" +
+	"\x1eMIGRATION_V4_EVENT_KIND_ABSENT\x10\x032\xbd\x0e\n" +
 	"\bInternal\x12.\n" +
 	"\aForward\x12\x0f.ForwardRequest\x1a\x10.ForwardResponse\"\x00\x12<\n" +
 	"\x15ForwardCompareAndSwap\x12\x0f.ForwardRequest\x1a\x10.ForwardResponse\"\x00\x12>\n" +
@@ -5341,7 +6224,11 @@ const file_internal_proto_rawDesc = "" +
 	"\x16ProposeTwoGroupPrepare\x12\x1e.ProposeTwoGroupPrepareRequest\x1a\x1f.ProposeTwoGroupPrepareResponse\"\x00\x12X\n" +
 	"\x15VerifyTwoGroupPrepare\x12\x1d.VerifyTwoGroupPrepareRequest\x1a\x1e.VerifyTwoGroupPrepareResponse\"\x00\x12^\n" +
 	"\x17ProposeTwoGroupTerminal\x12\x1f.ProposeTwoGroupTerminalRequest\x1a .ProposeTwoGroupTerminalResponse\"\x00\x12m\n" +
-	"\x1cProbeTwoGroupPrepareEvidence\x12$.ProbeTwoGroupPrepareEvidenceRequest\x1a%.ProbeTwoGroupPrepareEvidenceResponse\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
+	"\x1cProbeTwoGroupPrepareEvidence\x12$.ProbeTwoGroupPrepareEvidenceRequest\x1a%.ProbeTwoGroupPrepareEvidenceResponse\"\x002\xc0\x01\n" +
+	"\vMigrationV4\x12C\n" +
+	"\aOpenJob\x12\x1f.MigrationV4AuthenticatedHeader\x1a\x15.MigrationV4HeaderAck\"\x00\x124\n" +
+	"\tStagePage\x12\x10.MigrationV4Page\x1a\x13.MigrationV4PageAck\"\x00\x126\n" +
+	"\vSealBracket\x12\x10.MigrationV4Seal\x1a\x13.MigrationV4SealAck\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
 
 var (
 	file_internal_proto_rawDescOnce sync.Once
@@ -5355,8 +6242,8 @@ func file_internal_proto_rawDescGZIP() []byte {
 	return file_internal_proto_rawDescData
 }
 
-var file_internal_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
-var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 52)
+var file_internal_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
+var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 62)
 var file_internal_proto_goTypes = []any{
 	(Op)(0),                                      // 0: Op
 	(Phase)(0),                                   // 1: Phase
@@ -5366,138 +6253,161 @@ var file_internal_proto_goTypes = []any{
 	(MigrationCleanupMode)(0),                    // 5: MigrationCleanupMode
 	(MigrationOwnershipRole)(0),                  // 6: MigrationOwnershipRole
 	(MigrationStateProbeKind)(0),                 // 7: MigrationStateProbeKind
-	(*Mutation)(nil),                             // 8: Mutation
-	(*Request)(nil),                              // 9: Request
-	(*RaftCommand)(nil),                          // 10: RaftCommand
-	(*ForwardRequest)(nil),                       // 11: ForwardRequest
-	(*ForwardResponse)(nil),                      // 12: ForwardResponse
-	(*ForwardFailureDetail)(nil),                 // 13: ForwardFailureDetail
-	(*ForwardAdminProposalRequest)(nil),          // 14: ForwardAdminProposalRequest
-	(*ForwardAdminProposalResponse)(nil),         // 15: ForwardAdminProposalResponse
-	(*ForwardLeaseReadRequest)(nil),              // 16: ForwardLeaseReadRequest
-	(*ForwardLeaseReadResponse)(nil),             // 17: ForwardLeaseReadResponse
-	(*PrepareEvidenceStateRequest)(nil),          // 18: PrepareEvidenceStateRequest
-	(*PrepareEvidenceStateResponse)(nil),         // 19: PrepareEvidenceStateResponse
-	(*RelayPublishRequest)(nil),                  // 20: RelayPublishRequest
-	(*RelayPublishResponse)(nil),                 // 21: RelayPublishResponse
-	(*ExportRangeVersionsRequest)(nil),           // 22: ExportRangeVersionsRequest
-	(*ExportRangeVersionsResponse)(nil),          // 23: ExportRangeVersionsResponse
-	(*MVCCVersion)(nil),                          // 24: MVCCVersion
-	(*ImportRangeVersionsRequest)(nil),           // 25: ImportRangeVersionsRequest
-	(*ImportRangeVersionsResponse)(nil),          // 26: ImportRangeVersionsResponse
-	(*PromoteStagedVersionsRequest)(nil),         // 27: PromoteStagedVersionsRequest
-	(*PromoteStagedVersionsResponse)(nil),        // 28: PromoteStagedVersionsResponse
-	(*TargetStagedReadinessRequest)(nil),         // 29: TargetStagedReadinessRequest
-	(*TargetStagedReadinessResponse)(nil),        // 30: TargetStagedReadinessResponse
-	(*ProbeMigrationLocksRequest)(nil),           // 31: ProbeMigrationLocksRequest
-	(*ProbeMigrationLocksResponse)(nil),          // 32: ProbeMigrationLocksResponse
-	(*MigrationOwnershipProof)(nil),              // 33: MigrationOwnershipProof
-	(*CleanupMigrationRequest)(nil),              // 34: CleanupMigrationRequest
-	(*CleanupMigrationResponse)(nil),             // 35: CleanupMigrationResponse
-	(*ProbeMigrationStateRequest)(nil),           // 36: ProbeMigrationStateRequest
-	(*ProbeMigrationStateResponse)(nil),          // 37: ProbeMigrationStateResponse
-	(*IssueMigrationTimestampRequest)(nil),       // 38: IssueMigrationTimestampRequest
-	(*IssueMigrationTimestampResponse)(nil),      // 39: IssueMigrationTimestampResponse
-	(*IssueBoundTimestampRequest)(nil),           // 40: IssueBoundTimestampRequest
-	(*IssueBoundTimestampResponse)(nil),          // 41: IssueBoundTimestampResponse
-	(*LookupTimestampBindingRequest)(nil),        // 42: LookupTimestampBindingRequest
-	(*LookupTimestampBindingResponse)(nil),       // 43: LookupTimestampBindingResponse
-	(*TwoGroupPrepareParticipant)(nil),           // 44: TwoGroupPrepareParticipant
-	(*TwoGroupPrepareManifest)(nil),              // 45: TwoGroupPrepareManifest
-	(*ProposeTwoGroupPrepareRequest)(nil),        // 46: ProposeTwoGroupPrepareRequest
-	(*ProposeTwoGroupPrepareResponse)(nil),       // 47: ProposeTwoGroupPrepareResponse
-	(*VerifyTwoGroupPrepareRequest)(nil),         // 48: VerifyTwoGroupPrepareRequest
-	(*VerifyTwoGroupPrepareResponse)(nil),        // 49: VerifyTwoGroupPrepareResponse
-	(*ProposeTwoGroupTerminalRequest)(nil),       // 50: ProposeTwoGroupTerminalRequest
-	(*ProposeTwoGroupTerminalResponse)(nil),      // 51: ProposeTwoGroupTerminalResponse
-	(*ProbeTwoGroupPrepareEvidenceRequest)(nil),  // 52: ProbeTwoGroupPrepareEvidenceRequest
-	(*ProbeTwoGroupPrepareEvidenceResponse)(nil), // 53: ProbeTwoGroupPrepareEvidenceResponse
-	(*TwoGroupHomeAdmissionRecord)(nil),          // 54: TwoGroupHomeAdmissionRecord
-	(*TwoGroupPrepareEntry)(nil),                 // 55: TwoGroupPrepareEntry
-	(*TwoGroupTerminalRecord)(nil),               // 56: TwoGroupTerminalRecord
-	(*TwoGroupTerminalEntry)(nil),                // 57: TwoGroupTerminalEntry
-	(*GetTTLInlineCapabilityRequest)(nil),        // 58: GetTTLInlineCapabilityRequest
-	(*GetTTLInlineCapabilityResponse)(nil),       // 59: GetTTLInlineCapabilityResponse
+	(MigrationV4EventKind)(0),                    // 8: MigrationV4EventKind
+	(*Mutation)(nil),                             // 9: Mutation
+	(*Request)(nil),                              // 10: Request
+	(*RaftCommand)(nil),                          // 11: RaftCommand
+	(*ForwardRequest)(nil),                       // 12: ForwardRequest
+	(*ForwardResponse)(nil),                      // 13: ForwardResponse
+	(*ForwardFailureDetail)(nil),                 // 14: ForwardFailureDetail
+	(*ForwardAdminProposalRequest)(nil),          // 15: ForwardAdminProposalRequest
+	(*ForwardAdminProposalResponse)(nil),         // 16: ForwardAdminProposalResponse
+	(*ForwardLeaseReadRequest)(nil),              // 17: ForwardLeaseReadRequest
+	(*ForwardLeaseReadResponse)(nil),             // 18: ForwardLeaseReadResponse
+	(*PrepareEvidenceStateRequest)(nil),          // 19: PrepareEvidenceStateRequest
+	(*PrepareEvidenceStateResponse)(nil),         // 20: PrepareEvidenceStateResponse
+	(*RelayPublishRequest)(nil),                  // 21: RelayPublishRequest
+	(*RelayPublishResponse)(nil),                 // 22: RelayPublishResponse
+	(*ExportRangeVersionsRequest)(nil),           // 23: ExportRangeVersionsRequest
+	(*ExportRangeVersionsResponse)(nil),          // 24: ExportRangeVersionsResponse
+	(*MVCCVersion)(nil),                          // 25: MVCCVersion
+	(*ImportRangeVersionsRequest)(nil),           // 26: ImportRangeVersionsRequest
+	(*ImportRangeVersionsResponse)(nil),          // 27: ImportRangeVersionsResponse
+	(*PromoteStagedVersionsRequest)(nil),         // 28: PromoteStagedVersionsRequest
+	(*PromoteStagedVersionsResponse)(nil),        // 29: PromoteStagedVersionsResponse
+	(*TargetStagedReadinessRequest)(nil),         // 30: TargetStagedReadinessRequest
+	(*TargetStagedReadinessResponse)(nil),        // 31: TargetStagedReadinessResponse
+	(*ProbeMigrationLocksRequest)(nil),           // 32: ProbeMigrationLocksRequest
+	(*ProbeMigrationLocksResponse)(nil),          // 33: ProbeMigrationLocksResponse
+	(*MigrationOwnershipProof)(nil),              // 34: MigrationOwnershipProof
+	(*CleanupMigrationRequest)(nil),              // 35: CleanupMigrationRequest
+	(*CleanupMigrationResponse)(nil),             // 36: CleanupMigrationResponse
+	(*ProbeMigrationStateRequest)(nil),           // 37: ProbeMigrationStateRequest
+	(*ProbeMigrationStateResponse)(nil),          // 38: ProbeMigrationStateResponse
+	(*IssueMigrationTimestampRequest)(nil),       // 39: IssueMigrationTimestampRequest
+	(*IssueMigrationTimestampResponse)(nil),      // 40: IssueMigrationTimestampResponse
+	(*IssueBoundTimestampRequest)(nil),           // 41: IssueBoundTimestampRequest
+	(*IssueBoundTimestampResponse)(nil),          // 42: IssueBoundTimestampResponse
+	(*LookupTimestampBindingRequest)(nil),        // 43: LookupTimestampBindingRequest
+	(*LookupTimestampBindingResponse)(nil),       // 44: LookupTimestampBindingResponse
+	(*TwoGroupPrepareParticipant)(nil),           // 45: TwoGroupPrepareParticipant
+	(*TwoGroupPrepareManifest)(nil),              // 46: TwoGroupPrepareManifest
+	(*ProposeTwoGroupPrepareRequest)(nil),        // 47: ProposeTwoGroupPrepareRequest
+	(*ProposeTwoGroupPrepareResponse)(nil),       // 48: ProposeTwoGroupPrepareResponse
+	(*VerifyTwoGroupPrepareRequest)(nil),         // 49: VerifyTwoGroupPrepareRequest
+	(*VerifyTwoGroupPrepareResponse)(nil),        // 50: VerifyTwoGroupPrepareResponse
+	(*ProposeTwoGroupTerminalRequest)(nil),       // 51: ProposeTwoGroupTerminalRequest
+	(*ProposeTwoGroupTerminalResponse)(nil),      // 52: ProposeTwoGroupTerminalResponse
+	(*ProbeTwoGroupPrepareEvidenceRequest)(nil),  // 53: ProbeTwoGroupPrepareEvidenceRequest
+	(*ProbeTwoGroupPrepareEvidenceResponse)(nil), // 54: ProbeTwoGroupPrepareEvidenceResponse
+	(*TwoGroupHomeAdmissionRecord)(nil),          // 55: TwoGroupHomeAdmissionRecord
+	(*TwoGroupPrepareEntry)(nil),                 // 56: TwoGroupPrepareEntry
+	(*TwoGroupTerminalRecord)(nil),               // 57: TwoGroupTerminalRecord
+	(*TwoGroupTerminalEntry)(nil),                // 58: TwoGroupTerminalEntry
+	(*GetTTLInlineCapabilityRequest)(nil),        // 59: GetTTLInlineCapabilityRequest
+	(*GetTTLInlineCapabilityResponse)(nil),       // 60: GetTTLInlineCapabilityResponse
+	(*MigrationV4AuthenticatedHeader)(nil),       // 61: MigrationV4AuthenticatedHeader
+	(*MigrationV4JobHeader)(nil),                 // 62: MigrationV4JobHeader
+	(*MigrationV4HeaderAck)(nil),                 // 63: MigrationV4HeaderAck
+	(*MigrationV4Cursor)(nil),                    // 64: MigrationV4Cursor
+	(*MigrationV4Event)(nil),                     // 65: MigrationV4Event
+	(*MigrationV4Events)(nil),                    // 66: MigrationV4Events
+	(*MigrationV4Page)(nil),                      // 67: MigrationV4Page
+	(*MigrationV4PageAck)(nil),                   // 68: MigrationV4PageAck
+	(*MigrationV4Seal)(nil),                      // 69: MigrationV4Seal
+	(*MigrationV4SealAck)(nil),                   // 70: MigrationV4SealAck
 }
 var file_internal_proto_depIdxs = []int32{
 	0,  // 0: Mutation.op:type_name -> Op
 	1,  // 1: Request.phase:type_name -> Phase
-	8,  // 2: Request.mutations:type_name -> Mutation
-	9,  // 3: RaftCommand.requests:type_name -> Request
-	9,  // 4: ForwardRequest.requests:type_name -> Request
+	9,  // 2: Request.mutations:type_name -> Mutation
+	10, // 3: RaftCommand.requests:type_name -> Request
+	10, // 4: ForwardRequest.requests:type_name -> Request
 	2,  // 5: ForwardFailureDetail.phase:type_name -> ForwardFailurePhase
 	3,  // 6: ForwardFailureDetail.reason:type_name -> ForwardFailureReason
 	4,  // 7: ForwardFailureDetail.decision:type_name -> ForwardDecisionClass
-	24, // 8: ExportRangeVersionsResponse.versions:type_name -> MVCCVersion
-	24, // 9: ImportRangeVersionsRequest.versions:type_name -> MVCCVersion
+	25, // 8: ExportRangeVersionsResponse.versions:type_name -> MVCCVersion
+	25, // 9: ImportRangeVersionsRequest.versions:type_name -> MVCCVersion
 	6,  // 10: MigrationOwnershipProof.role:type_name -> MigrationOwnershipRole
 	5,  // 11: CleanupMigrationRequest.mode:type_name -> MigrationCleanupMode
-	33, // 12: CleanupMigrationRequest.ownership:type_name -> MigrationOwnershipProof
+	34, // 12: CleanupMigrationRequest.ownership:type_name -> MigrationOwnershipProof
 	7,  // 13: ProbeMigrationStateRequest.kind:type_name -> MigrationStateProbeKind
-	33, // 14: ProbeMigrationStateRequest.ownership:type_name -> MigrationOwnershipProof
-	33, // 15: ProbeMigrationStateResponse.ownership:type_name -> MigrationOwnershipProof
+	34, // 14: ProbeMigrationStateRequest.ownership:type_name -> MigrationOwnershipProof
+	34, // 15: ProbeMigrationStateResponse.ownership:type_name -> MigrationOwnershipProof
 	1,  // 16: LookupTimestampBindingResponse.phase:type_name -> Phase
-	9,  // 17: TwoGroupPrepareParticipant.prepare:type_name -> Request
-	44, // 18: TwoGroupPrepareManifest.participants:type_name -> TwoGroupPrepareParticipant
-	45, // 19: ProposeTwoGroupPrepareRequest.manifest:type_name -> TwoGroupPrepareManifest
-	45, // 20: VerifyTwoGroupPrepareRequest.manifest:type_name -> TwoGroupPrepareManifest
-	45, // 21: ProposeTwoGroupTerminalRequest.manifest:type_name -> TwoGroupPrepareManifest
+	10, // 17: TwoGroupPrepareParticipant.prepare:type_name -> Request
+	45, // 18: TwoGroupPrepareManifest.participants:type_name -> TwoGroupPrepareParticipant
+	46, // 19: ProposeTwoGroupPrepareRequest.manifest:type_name -> TwoGroupPrepareManifest
+	46, // 20: VerifyTwoGroupPrepareRequest.manifest:type_name -> TwoGroupPrepareManifest
+	46, // 21: ProposeTwoGroupTerminalRequest.manifest:type_name -> TwoGroupPrepareManifest
 	1,  // 22: ProposeTwoGroupTerminalRequest.decision:type_name -> Phase
-	45, // 23: TwoGroupHomeAdmissionRecord.manifest:type_name -> TwoGroupPrepareManifest
-	45, // 24: TwoGroupPrepareEntry.manifest:type_name -> TwoGroupPrepareManifest
-	45, // 25: TwoGroupTerminalRecord.manifest:type_name -> TwoGroupPrepareManifest
+	46, // 23: TwoGroupHomeAdmissionRecord.manifest:type_name -> TwoGroupPrepareManifest
+	46, // 24: TwoGroupPrepareEntry.manifest:type_name -> TwoGroupPrepareManifest
+	46, // 25: TwoGroupTerminalRecord.manifest:type_name -> TwoGroupPrepareManifest
 	1,  // 26: TwoGroupTerminalRecord.decision:type_name -> Phase
-	45, // 27: TwoGroupTerminalEntry.manifest:type_name -> TwoGroupPrepareManifest
+	46, // 27: TwoGroupTerminalEntry.manifest:type_name -> TwoGroupPrepareManifest
 	1,  // 28: TwoGroupTerminalEntry.decision:type_name -> Phase
-	11, // 29: Internal.Forward:input_type -> ForwardRequest
-	11, // 30: Internal.ForwardCompareAndSwap:input_type -> ForwardRequest
-	11, // 31: Internal.ForwardCompareAndSwapV2:input_type -> ForwardRequest
-	14, // 32: Internal.ForwardAdminProposal:input_type -> ForwardAdminProposalRequest
-	16, // 33: Internal.ForwardLeaseRead:input_type -> ForwardLeaseReadRequest
-	18, // 34: Internal.GetPrepareEvidenceState:input_type -> PrepareEvidenceStateRequest
-	58, // 35: Internal.GetTTLInlineCapability:input_type -> GetTTLInlineCapabilityRequest
-	20, // 36: Internal.RelayPublish:input_type -> RelayPublishRequest
-	22, // 37: Internal.ExportRangeVersions:input_type -> ExportRangeVersionsRequest
-	25, // 38: Internal.ImportRangeVersions:input_type -> ImportRangeVersionsRequest
-	27, // 39: Internal.PromoteStagedVersions:input_type -> PromoteStagedVersionsRequest
-	29, // 40: Internal.ApplyTargetStagedReadiness:input_type -> TargetStagedReadinessRequest
-	31, // 41: Internal.ProbeMigrationLocks:input_type -> ProbeMigrationLocksRequest
-	34, // 42: Internal.CleanupMigration:input_type -> CleanupMigrationRequest
-	36, // 43: Internal.ProbeMigrationState:input_type -> ProbeMigrationStateRequest
-	38, // 44: Internal.IssueMigrationTimestamp:input_type -> IssueMigrationTimestampRequest
-	40, // 45: Internal.IssueBoundTimestamp:input_type -> IssueBoundTimestampRequest
-	42, // 46: Internal.LookupTimestampBinding:input_type -> LookupTimestampBindingRequest
-	46, // 47: Internal.ProposeTwoGroupPrepare:input_type -> ProposeTwoGroupPrepareRequest
-	48, // 48: Internal.VerifyTwoGroupPrepare:input_type -> VerifyTwoGroupPrepareRequest
-	50, // 49: Internal.ProposeTwoGroupTerminal:input_type -> ProposeTwoGroupTerminalRequest
-	52, // 50: Internal.ProbeTwoGroupPrepareEvidence:input_type -> ProbeTwoGroupPrepareEvidenceRequest
-	12, // 51: Internal.Forward:output_type -> ForwardResponse
-	12, // 52: Internal.ForwardCompareAndSwap:output_type -> ForwardResponse
-	12, // 53: Internal.ForwardCompareAndSwapV2:output_type -> ForwardResponse
-	15, // 54: Internal.ForwardAdminProposal:output_type -> ForwardAdminProposalResponse
-	17, // 55: Internal.ForwardLeaseRead:output_type -> ForwardLeaseReadResponse
-	19, // 56: Internal.GetPrepareEvidenceState:output_type -> PrepareEvidenceStateResponse
-	59, // 57: Internal.GetTTLInlineCapability:output_type -> GetTTLInlineCapabilityResponse
-	21, // 58: Internal.RelayPublish:output_type -> RelayPublishResponse
-	23, // 59: Internal.ExportRangeVersions:output_type -> ExportRangeVersionsResponse
-	26, // 60: Internal.ImportRangeVersions:output_type -> ImportRangeVersionsResponse
-	28, // 61: Internal.PromoteStagedVersions:output_type -> PromoteStagedVersionsResponse
-	30, // 62: Internal.ApplyTargetStagedReadiness:output_type -> TargetStagedReadinessResponse
-	32, // 63: Internal.ProbeMigrationLocks:output_type -> ProbeMigrationLocksResponse
-	35, // 64: Internal.CleanupMigration:output_type -> CleanupMigrationResponse
-	37, // 65: Internal.ProbeMigrationState:output_type -> ProbeMigrationStateResponse
-	39, // 66: Internal.IssueMigrationTimestamp:output_type -> IssueMigrationTimestampResponse
-	41, // 67: Internal.IssueBoundTimestamp:output_type -> IssueBoundTimestampResponse
-	43, // 68: Internal.LookupTimestampBinding:output_type -> LookupTimestampBindingResponse
-	47, // 69: Internal.ProposeTwoGroupPrepare:output_type -> ProposeTwoGroupPrepareResponse
-	49, // 70: Internal.VerifyTwoGroupPrepare:output_type -> VerifyTwoGroupPrepareResponse
-	51, // 71: Internal.ProposeTwoGroupTerminal:output_type -> ProposeTwoGroupTerminalResponse
-	53, // 72: Internal.ProbeTwoGroupPrepareEvidence:output_type -> ProbeTwoGroupPrepareEvidenceResponse
-	51, // [51:73] is the sub-list for method output_type
-	29, // [29:51] is the sub-list for method input_type
-	29, // [29:29] is the sub-list for extension type_name
-	29, // [29:29] is the sub-list for extension extendee
-	0,  // [0:29] is the sub-list for field type_name
+	62, // 29: MigrationV4AuthenticatedHeader.header:type_name -> MigrationV4JobHeader
+	8,  // 30: MigrationV4Event.kind:type_name -> MigrationV4EventKind
+	65, // 31: MigrationV4Events.events:type_name -> MigrationV4Event
+	64, // 32: MigrationV4Page.prior_cursor:type_name -> MigrationV4Cursor
+	64, // 33: MigrationV4Page.next_cursor:type_name -> MigrationV4Cursor
+	66, // 34: MigrationV4Page.ordered_events:type_name -> MigrationV4Events
+	12, // 35: Internal.Forward:input_type -> ForwardRequest
+	12, // 36: Internal.ForwardCompareAndSwap:input_type -> ForwardRequest
+	12, // 37: Internal.ForwardCompareAndSwapV2:input_type -> ForwardRequest
+	15, // 38: Internal.ForwardAdminProposal:input_type -> ForwardAdminProposalRequest
+	17, // 39: Internal.ForwardLeaseRead:input_type -> ForwardLeaseReadRequest
+	19, // 40: Internal.GetPrepareEvidenceState:input_type -> PrepareEvidenceStateRequest
+	59, // 41: Internal.GetTTLInlineCapability:input_type -> GetTTLInlineCapabilityRequest
+	21, // 42: Internal.RelayPublish:input_type -> RelayPublishRequest
+	23, // 43: Internal.ExportRangeVersions:input_type -> ExportRangeVersionsRequest
+	26, // 44: Internal.ImportRangeVersions:input_type -> ImportRangeVersionsRequest
+	28, // 45: Internal.PromoteStagedVersions:input_type -> PromoteStagedVersionsRequest
+	30, // 46: Internal.ApplyTargetStagedReadiness:input_type -> TargetStagedReadinessRequest
+	32, // 47: Internal.ProbeMigrationLocks:input_type -> ProbeMigrationLocksRequest
+	35, // 48: Internal.CleanupMigration:input_type -> CleanupMigrationRequest
+	37, // 49: Internal.ProbeMigrationState:input_type -> ProbeMigrationStateRequest
+	39, // 50: Internal.IssueMigrationTimestamp:input_type -> IssueMigrationTimestampRequest
+	41, // 51: Internal.IssueBoundTimestamp:input_type -> IssueBoundTimestampRequest
+	43, // 52: Internal.LookupTimestampBinding:input_type -> LookupTimestampBindingRequest
+	47, // 53: Internal.ProposeTwoGroupPrepare:input_type -> ProposeTwoGroupPrepareRequest
+	49, // 54: Internal.VerifyTwoGroupPrepare:input_type -> VerifyTwoGroupPrepareRequest
+	51, // 55: Internal.ProposeTwoGroupTerminal:input_type -> ProposeTwoGroupTerminalRequest
+	53, // 56: Internal.ProbeTwoGroupPrepareEvidence:input_type -> ProbeTwoGroupPrepareEvidenceRequest
+	61, // 57: MigrationV4.OpenJob:input_type -> MigrationV4AuthenticatedHeader
+	67, // 58: MigrationV4.StagePage:input_type -> MigrationV4Page
+	69, // 59: MigrationV4.SealBracket:input_type -> MigrationV4Seal
+	13, // 60: Internal.Forward:output_type -> ForwardResponse
+	13, // 61: Internal.ForwardCompareAndSwap:output_type -> ForwardResponse
+	13, // 62: Internal.ForwardCompareAndSwapV2:output_type -> ForwardResponse
+	16, // 63: Internal.ForwardAdminProposal:output_type -> ForwardAdminProposalResponse
+	18, // 64: Internal.ForwardLeaseRead:output_type -> ForwardLeaseReadResponse
+	20, // 65: Internal.GetPrepareEvidenceState:output_type -> PrepareEvidenceStateResponse
+	60, // 66: Internal.GetTTLInlineCapability:output_type -> GetTTLInlineCapabilityResponse
+	22, // 67: Internal.RelayPublish:output_type -> RelayPublishResponse
+	24, // 68: Internal.ExportRangeVersions:output_type -> ExportRangeVersionsResponse
+	27, // 69: Internal.ImportRangeVersions:output_type -> ImportRangeVersionsResponse
+	29, // 70: Internal.PromoteStagedVersions:output_type -> PromoteStagedVersionsResponse
+	31, // 71: Internal.ApplyTargetStagedReadiness:output_type -> TargetStagedReadinessResponse
+	33, // 72: Internal.ProbeMigrationLocks:output_type -> ProbeMigrationLocksResponse
+	36, // 73: Internal.CleanupMigration:output_type -> CleanupMigrationResponse
+	38, // 74: Internal.ProbeMigrationState:output_type -> ProbeMigrationStateResponse
+	40, // 75: Internal.IssueMigrationTimestamp:output_type -> IssueMigrationTimestampResponse
+	42, // 76: Internal.IssueBoundTimestamp:output_type -> IssueBoundTimestampResponse
+	44, // 77: Internal.LookupTimestampBinding:output_type -> LookupTimestampBindingResponse
+	48, // 78: Internal.ProposeTwoGroupPrepare:output_type -> ProposeTwoGroupPrepareResponse
+	50, // 79: Internal.VerifyTwoGroupPrepare:output_type -> VerifyTwoGroupPrepareResponse
+	52, // 80: Internal.ProposeTwoGroupTerminal:output_type -> ProposeTwoGroupTerminalResponse
+	54, // 81: Internal.ProbeTwoGroupPrepareEvidence:output_type -> ProbeTwoGroupPrepareEvidenceResponse
+	63, // 82: MigrationV4.OpenJob:output_type -> MigrationV4HeaderAck
+	68, // 83: MigrationV4.StagePage:output_type -> MigrationV4PageAck
+	70, // 84: MigrationV4.SealBracket:output_type -> MigrationV4SealAck
+	60, // [60:85] is the sub-list for method output_type
+	35, // [35:60] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_init() }
@@ -5506,15 +6416,16 @@ func file_internal_proto_init() {
 		return
 	}
 	file_internal_proto_msgTypes[31].OneofWrappers = []any{}
+	file_internal_proto_msgTypes[56].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_rawDesc), len(file_internal_proto_rawDesc)),
-			NumEnums:      8,
-			NumMessages:   52,
+			NumEnums:      9,
+			NumMessages:   62,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_internal_proto_goTypes,
 		DependencyIndexes: file_internal_proto_depIdxs,

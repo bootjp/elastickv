@@ -114,6 +114,48 @@ func openOwnedRaftDirectory(path string) (*os.Root, error) {
 	return root, nil
 }
 
+func openOwnedRaftChild(parent *os.Root, name string) (*os.Root, error) {
+	expected, err := parent.Lstat(name)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if !expected.IsDir() {
+		return nil, errors.Wrapf(ErrOfflineBaseline, "expected owned child directory at %s", name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	actual, err := child.Stat(".")
+	if err != nil || !os.SameFile(expected, actual) {
+		return nil, errors.Join(err, errors.Wrapf(ErrOfflineBaseline, "child directory changed at %s", name), child.Close())
+	}
+	return child, nil
+}
+
+func mkdirOwnedRaftChild(parent *os.Root, name string, perm os.FileMode) (*os.Root, error) {
+	if err := parent.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, errors.WithStack(err)
+	}
+	return openOwnedRaftChild(parent, name)
+}
+
+// Create missing components relative to the nearest existing directory.
+func ensureOwnedRaftDirectory(path string, perm os.FileMode) (*os.Root, error) {
+	path = filepath.Clean(path)
+	root, err := openOwnedRaftDirectory(path)
+	parentPath := filepath.Dir(path)
+	if !errors.Is(err, os.ErrNotExist) || parentPath == path {
+		return root, err
+	}
+	parent, err := ensureOwnedRaftDirectory(parentPath, perm)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	return mkdirOwnedRaftChild(parent, filepath.Base(path), perm)
+}
+
 func cleanupOwnedTempFiles(dir string, prefixes ...string) error {
 	root, err := openOwnedRaftDirectory(dir)
 	if errors.Is(err, os.ErrNotExist) {

@@ -3,9 +3,12 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,4 +212,114 @@ func TestControlSSTRejectsManifestMarkerMismatch(t *testing.T) {
 	applied, present := raftEntryAppliedIndex(t, dst)
 	require.True(t, present)
 	require.EqualValues(t, 4, applied)
+}
+
+func TestRaftControlSnapshotSupportedMigrationFloors(t *testing.T) {
+	cluster := raftbootstrap.UUID{1}
+	policyKey := string(binary.BigEndian.AppendUint64(append([]byte("P/"), cluster[:]...), 1))
+	policy, err := raftbootstrap.InitialActivationPolicy(raftbootstrap.BaselineContext{
+		Identity: raftbootstrap.Identity{Cluster: cluster, Group: 1},
+		Minimum:  raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1},
+		Configuration: raftbootstrap.Configuration{Index: 1,
+			State:   raftbootstrap.ConfState{Voters: []uint64{1}},
+			Members: []raftbootstrap.Member{{ID: 1, Address: "node:9000", PublicKeyDigest: sha256.Sum256([]byte("key"))}},
+		},
+	}, 2)
+	require.NoError(t, err)
+	for _, version := range []uint32{1, 2, 3} {
+		policy.Version = version
+		body, err := raftbootstrap.MarshalPolicyRecord(policy)
+		require.NoError(t, err)
+		records := map[string][]byte{policyKey: body, "migration-version-identity": {byte(version)}}
+		var image bytes.Buffer
+		require.NoError(t, writeRaftControlSnapshot(&image, records, 2))
+		got, index, err := readRaftControlSnapshot(&image, mvccSnapshotVersionV8)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, index)
+		require.Equal(t, records, got)
+	}
+}
+
+func TestSnapshotRestoreRejectsMigrationV4Floor(t *testing.T) {
+	// A future policy frame with a valid checksum and its own identity-scoped key.
+	frame := binary.BigEndian.AppendUint32([]byte("EKVBP001"), 4)
+	frame = binary.BigEndian.AppendUint32(frame, 0)
+	checksum := sha256.Sum256(frame)
+	for _, tc := range []struct {
+		name, key string
+		value     []byte
+		wantErr   string
+	}{
+		{"marker", "migration-version-identity", []byte{4}, "reader/apply floor"},
+		{"policy", "P/" + string(make([]byte, 24)), append(frame, checksum[:]...), "reader/apply policy floor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stage := func(st MVCCStore, index uint64) error {
+				return raftEntryApplier(t, st).ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
+					return raftMetadata(t, st).StageRaftControlMetadata(ctx, []byte(tc.key), tc.value)
+				})
+			}
+			unexpectedPublish := func() error {
+				t.Error("published incompatible recovery source")
+				return nil
+			}
+			checkPredecessor := func(st MVCCStore) {
+				t.Helper()
+				got, err := st.GetAt(t.Context(), []byte("old"), 1)
+				require.NoError(t, err)
+				require.Equal(t, []byte("live"), got)
+				_, err = raftMetadata(t, st).ReadRaftControlMetadata(t.Context(), []byte(tc.key))
+				require.ErrorIs(t, err, ErrKeyNotFound)
+			}
+			t.Run("memory", func(t *testing.T) {
+				source := NewMVCCStore()
+				defer source.Close()
+				require.NoError(t, stage(source, 1))
+				snap, err := source.Snapshot()
+				require.NoError(t, err)
+				defer snap.Close()
+				var image bytes.Buffer
+				_, err = snap.WriteTo(&image)
+				require.NoError(t, err)
+				target, ok := NewMVCCStore().(*mvccStore)
+				require.True(t, ok)
+				defer target.Close()
+				require.NoError(t, target.PutAt(t.Context(), []byte("old"), []byte("live"), 1, 0))
+				err = target.RestoreWithRaftSnapshotCommit(&image, unexpectedPublish)
+				require.ErrorContains(t, err, tc.wantErr)
+				checkPredecessor(target)
+			})
+			t.Run("unindexed-encrypted", func(t *testing.T) {
+				fixture := newEncryptedStoreFixture(t, 1)
+				require.NoError(t, stage(fixture.mvcc, 1))
+				image, snap := snapshotBytesForTest(t, pebbleStoreApplied(t, fixture.mvcc))
+				require.NoError(t, snap.Close())
+				target := openTestMemComparableStore(t, pebbleLegacyKeys, WithEncryption(fixture.cipher,
+					encryption.NewDeterministicNonceFactory(2, 2), func() (uint32, bool) { return 1, true }))
+				require.NoError(t, target.PutAt(t.Context(), []byte("old"), []byte("live"), 1, 0))
+				err := target.RestoreWithRaftSnapshotCommit(bytes.NewReader(image), unexpectedPublish)
+				require.ErrorContains(t, err, tc.wantErr)
+				err = target.RestoreRaftControlSnapshot(t.Context(), bytes.NewReader(image), func(uint64, func([]byte) ([]byte, error)) error {
+					t.Error("exposed incompatible control records")
+					return nil
+				})
+				require.ErrorContains(t, err, tc.wantErr)
+				checkPredecessor(target)
+			})
+			t.Run("candidate-tail", func(t *testing.T) {
+				target := openTestMemComparableStore(t, pebbleMemComparableKeys)
+				image, snap := snapshotBytesForTest(t, target)
+				require.NoError(t, snap.Close())
+				require.NoError(t, target.PutAt(t.Context(), []byte("old"), []byte("live"), 1, 0))
+				replayed := false
+				err := target.RestoreRaftSnapshotCandidateTail(bytes.NewReader(image), 1, 2, []byte("candidate"), func(candidate MVCCStore) error {
+					replayed = true
+					return stage(candidate, 2)
+				}, unexpectedPublish)
+				require.True(t, replayed, "tail not reached: %v", err)
+				require.ErrorContains(t, err, tc.wantErr)
+				checkPredecessor(target)
+			})
+		})
+	}
 }

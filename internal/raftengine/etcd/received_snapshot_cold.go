@@ -17,18 +17,10 @@ func (p *ReceivedSnapshotOpen) SnapshotMembers() []uint64 {
 }
 
 func (p *ReceivedSnapshotOpen) openDisk(cfg OpenConfig) (*diskState, error) {
-	if !p.claimed {
-		return nil, errors.New("received WAL has not been claimed")
-	}
-	if err := p.verifyPaths(); err != nil {
-		return nil, err
-	}
 	dir := cfg.DataDir
 	fsmDir := filepath.Join(dir, fsmSnapDirName)
-	if !p.Pending() && !p.preservedQuarantine {
-		if err := prepareDataDirs(dir, filepath.Join(dir, snapDirName), fsmDir); err != nil {
-			return nil, err
-		}
+	if err := p.prepareClaimedDirectories(dir, fsmDir); err != nil {
+		return nil, err
 	}
 	s := p.selected
 	if err := guardReceivedMarker(cfg.StateMachine, s.hardState.GetCommit()); err != nil {
@@ -51,6 +43,19 @@ func (p *ReceivedSnapshotOpen) openDisk(cfg OpenConfig) (*diskState, error) {
 	disk, err := diskFromReceivedSelection(zap.NewNop(), s, filepath.Join(dir, snapDirName), applied, origin)
 	s.w = nil // diskFromReceivedSelection consumes or closes the writer
 	return disk, err
+}
+
+func (p *ReceivedSnapshotOpen) prepareClaimedDirectories(dir, fsmDir string) error {
+	if !p.claimed {
+		return errors.New("received WAL has not been claimed")
+	}
+	if err := p.verifyPaths(); err != nil {
+		return err
+	}
+	if p.Pending() || p.preservedQuarantine {
+		return nil
+	}
+	return prepareDataDirs(dir, filepath.Join(dir, snapDirName), fsmDir)
 }
 
 func (p *ReceivedSnapshotOpen) recoverSelectedFSM(cfg OpenConfig, image *baselineWALImage, fsmDir string) (uint64, bool, error) {

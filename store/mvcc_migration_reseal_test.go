@@ -61,7 +61,7 @@ func TestEncryptedMVCCStartupResealsValueUnderNewPhysicalKey(t *testing.T) {
 		physical := s.keys.point(logical, 6)
 		body, state, err := s.encryptVersionForKey(physical, plain, 0, false, tombstone, 3)
 		require.NoError(t, err)
-		require.Equal(t, byte(encStateEncrypted), state)
+		require.Equal(t, encStateEncrypted, state)
 		require.NoError(t, s.db.Set(physical, encodeAdoptedValue(body, tombstone, 0, state, 3), pebble.Sync))
 	}
 	require.NoError(t, s.ApplyRaftEntry(ctx, activation.Index, func(ctx context.Context) error {

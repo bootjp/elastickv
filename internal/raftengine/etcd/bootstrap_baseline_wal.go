@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -482,6 +483,10 @@ func openBaselineEntry(path string, kind os.FileMode) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
+	return openBaselineRootEntry(root, name, kind)
+}
+
+func openBaselineRootEntry(root *os.Root, name string, kind os.FileMode) (*os.File, error) {
 	expected, err := root.Lstat(name)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -490,7 +495,11 @@ func openBaselineEntry(path string, kind os.FileMode) (*os.File, error) {
 		return nil, errors.Wrap(ErrOfflineBaseline, "unexpected baseline file type")
 	}
 	// A FIFO swapped in after Lstat must not block recovery.
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	return openVerifiedBaselineEntry(root, name, os.O_RDONLY, expected)
+}
+
+func openVerifiedBaselineEntry(root *os.Root, name string, flags int, expected os.FileInfo) (*os.File, error) {
+	f, err := root.OpenFile(name, flags|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -530,18 +539,59 @@ func baselineRegularDirectory(path string) error {
 // including metadata and retained history, without trusting a selected row.
 func baselineTreeDigest(ctx context.Context, root, skip string) (raftbootstrap.Digest, error) {
 	var zero raftbootstrap.Digest
-	if err := baselineRegularDirectory(root); err != nil {
+	dir, err := openOwnedRaftDirectory(root)
+	if err != nil {
 		return zero, err
 	}
+	defer dir.Close()
 	h := sha256.New()
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		return baselineHashTreeEntry(ctx, h, root, skip, path, entry, walkErr)
-	})
-	if err != nil {
+	if err := baselineHashDirectory(ctx, h, dir, "", skip); err != nil {
 		return zero, errors.WithStack(err)
 	}
 	copy(zero[:], h.Sum(nil))
 	return zero, nil
+}
+
+// Read entries in lexical order to preserve the baseline digest format.
+func baselineHashDirectory(ctx context.Context, h io.Writer, dir *os.Root, prefix, skip string) error {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
+		name := entry.Name()
+		rel := filepath.Join(prefix, name)
+		switch {
+		case entry.IsDir():
+			err = baselineHashSubdirectory(ctx, h, dir, name, rel, skip)
+		case entry.Type().IsRegular():
+			err = baselineHashRootFile(h, dir, name, filepath.ToSlash(rel))
+		default:
+			return errors.Wrap(ErrOfflineBaseline, "non-regular source file")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func baselineHashSubdirectory(ctx context.Context, h io.Writer, parent *os.Root, name, rel, skip string) error {
+	if rel == skip {
+		return nil
+	}
+	child, err := openOwnedRaftChild(parent, name)
+	if err != nil {
+		return err
+	}
+	defer child.Close()
+	return baselineHashDirectory(ctx, h, child, rel, skip)
 }
 
 func baselineHashTreeEntry(ctx context.Context, h io.Writer, root, skip, path string, entry os.DirEntry, walkErr error) error {
@@ -571,10 +621,16 @@ func baselineHashTreeEntry(ctx context.Context, h io.Writer, root, skip, path st
 }
 
 func baselineHashFile(w io.Writer, path, name string) error {
-	if err := baselineRegularFile(path); err != nil {
+	root, entry, err := baselineEntryParent(path)
+	if err != nil {
 		return err
 	}
-	f, err := openBaselineEntry(path, 0)
+	defer root.Close()
+	return baselineHashRootFile(w, root, entry, name)
+}
+
+func baselineHashRootFile(w io.Writer, root *os.Root, entry, name string) error {
+	f, err := openBaselineRootEntry(root, entry, 0)
 	if err != nil {
 		return errors.WithStack(err)
 	}

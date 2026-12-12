@@ -103,15 +103,30 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		DataDir: dir, StateMachine: fsm, JoinAsLearner: true, directoryOwnership: owner, mvccWALJournal: recovery.journal,
 		peerMVCCAuth: learner, NativeIdentity: &id, NativeAdmission: fixtureNativeAdmission{},
 		RecoveredAdmission: func(state RecoveredState) error {
-			if _, _, waiting := state.WaitingMVCCLearner(); waiting {
-				return nil
-			}
-			checked, err := kv.LoadAppliedBootstrapPolicy(ctx, st, id.Identity, state.AppliedIndex())
-			if err == nil {
-				recovered.Store(checked.LastConfigurationIndex)
-			}
-			return err
+			return recordProtectedLearnerConfiguration(ctx, state, st, id, &recovered)
 		}}
+	if mode == "" {
+		snapDir := filepath.Join(dir, snapDirName)
+		_, err := os.Lstat(snapDir)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		// A dangling link also fails Stat with ENOENT, but it occupies the
+		// checkpoint name and must not be accepted as a fresh directory.
+		target := filepath.Join(root, "missing-target")
+		require.NoError(t, os.Symlink(target, snapDir))
+		_, err = Open(ctx, cfg)
+		require.ErrorIs(t, err, ErrOfflineBaseline)
+		link, err := os.Readlink(snapDir)
+		require.NoError(t, err)
+		require.Equal(t, target, link)
+		require.NoError(t, os.Remove(snapDir))
+		// Exercise the early selection used by PrepareGroupOpen under the
+		// directory ownership already held by this fixture.
+		selection, err := preparePinnedReceived(cfg, nil)
+		require.NoError(t, err)
+		require.Zero(t, selection.SnapshotIndex())
+		require.Zero(t, selection.CommitIndex())
+		require.NoError(t, selection.Close())
+	}
 	engine, err := Open(ctx, cfg)
 	require.NoError(t, err)
 	defer func() {
@@ -143,6 +158,17 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 		require.Contains(t, native.Voters, request.Peer)
 		require.NotContains(t, native.Learners, request.Peer)
 	}
+}
+
+func recordProtectedLearnerConfiguration(ctx context.Context, state RecoveredState, st store.MVCCStore, id WALIdentity, recovered *atomic.Uint64) error {
+	if _, _, waiting := state.WaitingMVCCLearner(); waiting {
+		return nil
+	}
+	checked, err := kv.LoadAppliedBootstrapPolicy(ctx, st, id.Identity, state.AppliedIndex())
+	if err == nil {
+		recovered.Store(checked.LastConfigurationIndex)
+	}
+	return err
 }
 
 func verifyingProtectedLearnerPowerCut(mode string) bool {

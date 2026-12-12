@@ -42,6 +42,10 @@ type historyPlanBounds struct {
 	next                     []byte
 }
 
+func (b *historyPlanBounds) valid() bool {
+	return b == nil || (b.maxRows > 0 && b.maxBytes > 0)
+}
+
 func (b *historyPlanBounds) add(row MVCCVersion) (bool, error) {
 	size := versionExportSize(row.Key, len(row.Value))
 	keySize := lenAsUint64(len(row.Key))
@@ -63,17 +67,24 @@ func (b *historyPlanBounds) add(row MVCCVersion) (bool, error) {
 
 // walkHistoryVersions walks exact logical versions in cursor order. The
 // visitor can skip the rest of a key when its older versions are irrelevant.
+// Pass nil bounds when the visitor budgets examined positions itself.
 func (s *pebbleStore) walkHistoryVersions(ctx context.Context, start, end, cursor []byte, bounds *historyPlanBounds,
 	visit func(MVCCVersion) (nextKey, stop bool, err error),
 ) (bool, error) {
-	if bounds.maxRows <= 0 || bounds.maxBytes == 0 {
+	return s.walkHistoryVersionsWith(ctx, s.db, start, end, cursor, bounds, visit)
+}
+
+func (s *pebbleStore) walkHistoryVersionsWith(ctx context.Context, reader pebble.Reader, start, end, cursor []byte, bounds *historyPlanBounds,
+	visit func(MVCCVersion) (nextKey, stop bool, err error),
+) (bool, error) {
+	if !bounds.valid() {
 		return false, errors.WithStack(ErrInvalidExportBudget)
 	}
 	pos, err := decodeMVCCHistoryCursor(cursor)
 	if err != nil {
 		return false, err
 	}
-	scan, err := s.db.NewIter(nil)
+	scan, err := reader.NewIter(nil)
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -115,7 +126,9 @@ func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, k
 			// Timestamp zero is a control slot outside history plans and cursors.
 			break
 		}
-		bounds.scanned += versionExportSize(key, len(it.Value()))
+		if bounds != nil {
+			bounds.scanned += versionExportSize(key, len(it.Value()))
+		}
 		row, err := s.decodeExportedPebbleVersion(it, key, ts, 0)
 		if err != nil {
 			return false, err

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -44,20 +45,42 @@ func (s *DistributionServer) bindSplitSourceCleanup(ctx context.Context, job dis
 	if err != nil {
 		return err
 	}
-	if job.Phase == distribution.SplitJobPhaseCleanup && req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
-		// Retire the fenced source job and install its NONOWNER receipt before
-		// the first data page. A retry refreshes the same cutover attestation.
-		if err := s.applySplitOwnership(ctx, job, job.SourceGroupID, source, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR, index); err != nil {
-			return err
-		}
-	}
-	req.RequireConfigurationIndex = true
-	req.ExpectedConfigurationIndex = index
-	req.ExpectedSourceGroupId, err = s.splitJobSourceGroupID(ctx, job)
+	groupID, err := s.splitJobSourceGroupID(ctx, job)
 	if err != nil {
 		return err
 	}
+	if job.Phase == distribution.SplitJobPhaseCleanup && req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
+		proof, err := s.bindSplitSourceCutover(ctx, job, source, groupID, index, req)
+		if err != nil {
+			return err
+		}
+		req.Ownership = proof
+	}
+	req.RequireConfigurationIndex = true
+	req.ExpectedConfigurationIndex = index
+	req.ExpectedSourceGroupId = groupID
 	return nil
+}
+
+func (s *DistributionServer) bindSplitSourceCutover(ctx context.Context, job distribution.SplitJob, source SplitMigrationClient, groupID, configuration uint64, req *pb.CleanupMigrationRequest) (*pb.MigrationOwnershipProof, error) {
+	if groupID != job.SourceGroupID {
+		return nil, errors.WithStack(distribution.ErrMigrationSourceRouteChanged)
+	}
+	index, proof, err := s.prepareSplitOwnership(ctx, job, groupID, source, configuration)
+	if err != nil {
+		return nil, err
+	}
+	if proof.GetRole() != pb.MigrationOwnershipRole_MIGRATION_OWNERSHIP_ROLE_NONOWNER ||
+		req.GetJobId() != job.JobID || req.GetMaxCommitTs() != proof.GetMinWriteTsExclusive() ||
+		!bytes.Equal(req.GetRouteStart(), proof.GetRouteStart()) || !bytes.Equal(req.GetRouteEnd(), proof.GetRouteEnd()) {
+		return nil, errors.WithStack(distribution.ErrMigrationSourceRouteChanged)
+	}
+	// Carry the exact descriptor acknowledged after the ordered source clear.
+	// A cleanup command must still verify this proof against current apply state.
+	if err := s.commitSplitOwnership(ctx, job.JobID, source, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_CLEAR, index, proof); err != nil {
+		return nil, err
+	}
+	return proof, nil
 }
 
 func (s *DistributionServer) splitCompletedSourceConfiguration(ctx context.Context, job distribution.SplitJob) (uint64, error) {

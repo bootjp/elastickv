@@ -244,3 +244,64 @@ func (s *DistributionServer) verifyPreflightNamespace(ctx context.Context, expec
 	}
 	return s.ensureSplitJobNamespaceAdmission(ctx, expected)
 }
+
+// validateSplitV4OpenCatalog checks the catalog portion of a trusted fence
+// receipt at one committed read timestamp. It grants no permission to scan.
+func (s *DistributionServer) validateSplitV4OpenCatalog(ctx context.Context, proof *migrationV4OpenProof, bracketID uint64, header *pb.MigrationV4JobHeader) (*migrationV4Descriptor, error) {
+	if proof == nil || proof.Binding == nil || proof.Binding.JobID == 0 || header == nil {
+		return nil, errV4Authority
+	}
+	snapshot, err := s.loadCommittedMigrationCatalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	job, found, err := s.catalog.SplitJobAt(ctx, proof.Binding.JobID, snapshot.ReadTS)
+	if err != nil {
+		return nil, errors.Wrap(err, "read committed v4 split job")
+	}
+	if !found {
+		return nil, errV4Authority
+	}
+	return validateSplitV4OpenSnapshot(snapshot, job, proof, bracketID, header)
+}
+
+func validateSplitV4OpenSnapshot(snapshot distribution.CatalogSnapshot, job distribution.SplitJob, proof *migrationV4OpenProof, bracketID uint64, header *pb.MigrationV4JobHeader) (*migrationV4Descriptor, error) {
+	if proof == nil || proof.Binding == nil || snapshot.ReadTS == 0 || snapshot.Version != job.FenceCatalogVersion ||
+		!distribution.SplitJobsEquivalent(job, proof.Job) {
+		return nil, errV4Authority
+	}
+	pinned := *proof
+	pinned.Job = job
+	route, err := pinnedV4Route(snapshot.Routes, proof.Route, job.JobID)
+	if err != nil {
+		return nil, err
+	}
+	pinned.Route = route
+	return validateMigrationV4Header(&pinned, bracketID, header)
+}
+
+func pinnedV4Route(routes []distribution.RouteDescriptor, expected distribution.RouteDescriptor, jobID uint64) (distribution.RouteDescriptor, error) {
+	var pinned distribution.RouteDescriptor
+	var matches int
+	for _, route := range routes {
+		if route.RouteID == expected.RouteID {
+			if !route.Equal(expected) || !sameV4End(route.End, expected.End) || (route.MigrationJobID != 0 && route.MigrationJobID != jobID) {
+				return distribution.RouteDescriptor{}, errV4Authority
+			}
+			pinned = route
+			matches++
+			continue
+		}
+		if v4RoutesOverlap(expected, route) {
+			return distribution.RouteDescriptor{}, errV4Authority
+		}
+	}
+	if matches != 1 {
+		return distribution.RouteDescriptor{}, errV4Authority
+	}
+	return pinned, nil
+}
+
+func v4RoutesOverlap(a, b distribution.RouteDescriptor) bool {
+	return (a.End == nil || bytes.Compare(b.Start, a.End) < 0) && (b.End == nil || bytes.Compare(a.Start, b.End) < 0)
+}

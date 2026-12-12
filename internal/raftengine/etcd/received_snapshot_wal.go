@@ -31,11 +31,20 @@ func latestCommittedSnapshot(records []*walpb.Snapshot, commit uint64) *walpb.Sn
 }
 
 func selectedReceivedDescriptor(dir string, image *baselineWALImage) (*raftpb.Snapshot, error) {
-	return restoreDescriptorForRecord(filepath.Join(dir, snapDirName), latestCommittedSnapshot(image.snapshots, image.hardState.GetCommit()))
+	snapDir := filepath.Join(dir, snapDirName)
+	record := latestCommittedSnapshot(image.snapshots, image.hardState.GetCommit())
+	s, err := readRestoreDescriptor(snapDir, record)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyCheckpointBody(snapDir, s, record); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
-func restoreDescriptorForRecord(dir string, record *walpb.Snapshot) (*raftpb.Snapshot, error) {
-	s, err := descriptorForRecord(dir, record)
+func readRestoreDescriptor(dir string, record *walpb.Snapshot) (*raftpb.Snapshot, error) {
+	s, err := readCheckpointDescriptor(dir, record)
 	if err != nil {
 		return nil, err
 	}
@@ -46,6 +55,17 @@ func restoreDescriptorForRecord(dir string, record *walpb.Snapshot) (*raftpb.Sna
 }
 
 func descriptorForRecord(dir string, record *walpb.Snapshot) (*raftpb.Snapshot, error) {
+	s, err := readCheckpointDescriptor(dir, record)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyCheckpointBody(dir, s, record); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func readCheckpointDescriptor(dir string, record *walpb.Snapshot) (*raftpb.Snapshot, error) {
 	if record.GetIndex() == 0 {
 		return &raftpb.Snapshot{}, nil
 	}
@@ -220,7 +240,8 @@ func (e *Engine) inspectReceivedCandidate(s *raftpb.Snapshot) (*receivedStepInsp
 	// The native HardState has only three uint64 fields. The variable-sized
 	// ConfState must fit with the eventual running CRC before native Step.
 	cut := walSnapshotFor(*s)
-	if err := checkReceivedRewriteSize(proto.Size(&cut)); err != nil {
+	digestSize := protowire.SizeTag(checkpointBodyField) + protowire.SizeBytes(1+sha256.Size)
+	if err := checkReceivedRewriteSize(proto.Size(&cut) + digestSize); err != nil {
 		return nil, errors.Wrap(err, "candidate snapshot WAL record")
 	}
 	image, err := e.inspectReceivedPredecessor(s)
@@ -557,37 +578,62 @@ func (e *Engine) persistReceivedCut(r *receivedRecord, image *receivedWALInspect
 	if err != nil {
 		return err
 	}
+	return e.installReceivedSibling(r, w, s, hs)
+}
+
+func (e *Engine) installReceivedSibling(r *receivedRecord, w *wal.WAL, s *raftpb.Snapshot, hs *raftpb.HardState) (result error) {
 	logger := zap.NewNop()
 	snapDir := filepath.Join(e.dataDir, snapDirName)
 	sibling := filepath.Join(e.dataDir, r.Sibling, walDirName)
 	active := filepath.Join(e.dataDir, walDirName)
-	writer := newCheckpointStorage(logger, w, snapDir)
+	root, err := pinCheckpointSuccessor(e.persist, snapDir)
+	if err != nil {
+		return errors.Join(err, closeCheckpointWAL(w))
+	}
+	defer func() {
+		if root != nil {
+			result = errors.Join(result, root.Close())
+		}
+	}()
+	writer := newCheckpointStorage(logger, w, root)
 	err = saveReceivedCut(writer, e.dataDir, s, hs)
-	if err = errors.Join(err, writer.Close()); err != nil {
+	if err = errors.Join(err, closeCheckpointWAL(w)); err != nil {
 		return err
 	}
 	if err := e.stabilizeReceivedSibling(r, sibling, s); err != nil {
 		return err
 	}
-	if err = e.persist.Close(); err != nil {
-		return errors.WithStack(err)
-	}
-	e.persist = nil
-	if err = baselineAtomicExchange(active, sibling); err != nil {
+	if err := writer.descriptors.verify(); err != nil {
 		return err
 	}
-	if err = baselineSyncDirectory(filepath.Dir(sibling)); err != nil {
-		return err
-	}
-	if err = baselineSyncDirectory(e.dataDir); err != nil {
+	if err := e.exchangeReceivedWAL(active, sibling); err != nil {
 		return err
 	}
 	w, err = r.verifySelected(active, s, e.recoveredIdentity)
 	if err != nil {
 		return err
 	}
-	e.persist = newCheckpointStorage(logger, w, snapDir)
+	writer = newCheckpointStorage(logger, w, root)
+	if err := writer.descriptors.verify(); err != nil {
+		return errors.Join(err, closeCheckpointWAL(w))
+	}
+	e.persist = writer
+	root = nil
 	return nil
+}
+
+func (e *Engine) exchangeReceivedWAL(active, sibling string) error {
+	if err := e.persist.Close(); err != nil {
+		return errors.WithStack(err)
+	}
+	e.persist = nil
+	if err := baselineAtomicExchange(active, sibling); err != nil {
+		return err
+	}
+	if err := baselineSyncDirectory(filepath.Dir(sibling)); err != nil {
+		return err
+	}
+	return baselineSyncDirectory(e.dataDir)
 }
 
 func (e *Engine) persistReceivedInPlace(r *receivedRecord, s *raftpb.Snapshot, hs *raftpb.HardState) error {

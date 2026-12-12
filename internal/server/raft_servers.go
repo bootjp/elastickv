@@ -47,7 +47,7 @@ func registerS3BlobFetchServer(
 }
 
 func raftGRPCServerOptions(adminGRPCOpts nodeauth.AdminGRPCInterceptors) []grpc.ServerOption {
-	return raftGRPCServerOptionsWithBase(adminGRPCOpts, internalutil.GRPCServerOptions())
+	return append(raftGRPCServerOptionsWithBase(adminGRPCOpts, internalutil.GRPCServerOptions()), migrationV4CodecOption(false))
 }
 
 func raftGRPCServerOptionsWithBase(adminGRPCOpts nodeauth.AdminGRPCInterceptors, baseOpts []grpc.ServerOption) []grpc.ServerOption {
@@ -75,7 +75,8 @@ func raftRuntimeServerOptions(transport []grpc.ServerOption, auth nodeauth.Admin
 	if len(transport) == 0 {
 		return raftGRPCServerOptions(auth)
 	}
-	return append(slices.Clone(transport), raftGRPCServerOptionsWithBase(auth, internalutil.GRPCApplicationServerOptions())...)
+	opts := append(slices.Clone(transport), raftGRPCServerOptionsWithBase(auth, internalutil.GRPCApplicationServerOptions())...)
+	return append(opts, migrationV4CodecOption(true))
 }
 
 // internalOptionsForGroup builds the Internal server options for one runtime.
@@ -177,6 +178,7 @@ func startRaftServers(
 			)...,
 		))
 		pb.RegisterDistributionServer(gs, distServer)
+		registerMigrationV4Server(gs, adminGRPCOpts.MigrationToken)
 		registerAdminServerIfPresent(gs, adminServer)
 		registerLegacyRedisFenceGC(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token)
 		registerRedisTxnCleanup(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token, coordinate)

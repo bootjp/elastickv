@@ -299,7 +299,12 @@ func TestFinalizationAsyncStartupSignals(t *testing.T) {
 	blocked, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	p.persist = &commitTestStorage{e.persist, func() error { close(blocked); <-release; return nil }}
+	signalBlocked := sync.OnceFunc(func() { close(blocked) })
+	p.persist = &commitTestStorage{e.persist, func() error {
+		signalBlocked()
+		<-release
+		return e.persist.Sync()
+	}}
 	require.NoError(t, p.flush())
 	require.NoError(t, e.completePipelineDisk(awaitOwnedPipelineCompletion(t, p.disk)))
 	require.NoError(t, p.flush())

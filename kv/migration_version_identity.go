@@ -15,10 +15,9 @@ import (
 
 var migrationVersionIdentityKey = []byte("migration-version-identity")
 
+const migrationIdentityLegacyVersion byte = 1
 const migrationIdentityRetirementVersion byte = 2
 const migrationIdentityAdoptionVersion byte = 3
-
-var migrationVersionIdentityValue = []byte{migrationIdentityAdoptionVersion}
 
 var errMigrationRetirementActivationBusy = errors.New("migration retirement activation overlaps a membership reservation")
 
@@ -47,7 +46,7 @@ func MigrationVersionRetirementEnabled(ctx context.Context, st store.MVCCStore) 
 
 func MigrationVersionAdoptionEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
 	version, err := migrationVersionIdentityVersion(ctx, st)
-	return version == migrationVersionIdentityValue[0], err
+	return version >= migrationIdentityAdoptionVersion, err
 }
 
 func migrationVersionIdentityVersion(ctx context.Context, st store.MVCCStore) (byte, error) {
@@ -62,20 +61,24 @@ func migrationVersionIdentityVersion(ctx context.Context, st store.MVCCStore) (b
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
-	if len(value) != 1 || value[0] < 1 || value[0] > migrationVersionIdentityValue[0] {
+	if len(value) != 1 || value[0] < migrationIdentityLegacyVersion || value[0] > migrationIdentityAdoptionVersion {
 		return 0, errors.New("invalid migration version identity marker")
 	}
 	return value[0], nil
 }
 
 func (f *kvFSM) applyMigrationVersionIdentityActivation(ctx context.Context, data []byte) any {
-	version := migrationVersionIdentityValue[0]
+	var version byte
 	switch {
 	case bytes.Equal(data, []byte(raftengine.LegacyMigrationVersionIdentityFrame)):
-		version = 1
+		version = migrationIdentityLegacyVersion
 	case bytes.Equal(data, []byte(raftengine.RetirementMigrationVersionIdentityFrame)):
 		version = migrationIdentityRetirementVersion
-	case !bytes.Equal(data, []byte(raftengine.MigrationVersionIdentityFrame)):
+	case bytes.Equal(data, []byte(raftengine.MigrationVersionIdentityFrame)):
+		version = migrationIdentityAdoptionVersion
+	case bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)):
+		return f.applyRouteScopedMigrationActivation(ctx, data)
+	default:
 		return haltErr(errors.Mark(errors.New("invalid migration version identity frame"), ErrRaftEntryApply))
 	}
 	err := f.persistMigrationVersionIdentity(ctx, version)

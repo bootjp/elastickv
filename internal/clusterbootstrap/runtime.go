@@ -465,18 +465,7 @@ func (spec *GroupBootstrapSpec) bindCheckpoint(sm raftengine.StateMachine, id et
 		if policy.Identity != id.Identity || policy.BaselineDigest != id.BaselineDigest {
 			return errors.WithStack(raftbootstrap.ErrInconsistent)
 		}
-		if !bootstrapBaselineHasMember(prepared.Probe.Configuration, id.NodeID) {
-			if grants == nil {
-				return errors.WithStack(raftbootstrap.ErrInconsistent)
-			}
-			enrollment := grants.enrollment.Load()
-			if enrollment == nil {
-				return errors.Wrap(raftengine.ErrSnapshotDeferred, "waiting for native learner enrollment")
-			}
-			if err := spec.validateLearnerGrantPolicy(rows, prepared, policy, etcd.SnapshotCut{Index: index}, enrollment); err != nil {
-				return err
-			}
-		} else if err := spec.validateActivationPolicyGeneration(rows, prepared, policy, index); err != nil {
+		if err := spec.validateCheckpointGeneration(rows, prepared, policy, index, id.NodeID, grants); err != nil {
 			return err
 		}
 		if policy.Generation == 1 {
@@ -485,6 +474,20 @@ func (spec *GroupBootstrapSpec) bindCheckpoint(sm raftengine.StateMachine, id et
 		return validateCurrentCheckpointParticipation(ctx, sm, rows, policy)
 	})
 	return nil
+}
+
+func (spec *GroupBootstrapSpec) validateCheckpointGeneration(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, policy raftbootstrap.PolicyRecord, index, nodeID uint64, grants *mvccLearnerGrantOwner) error {
+	if bootstrapBaselineHasMember(prepared.Probe.Configuration, nodeID) {
+		return spec.validateActivationPolicyGeneration(rows, prepared, policy, index)
+	}
+	if grants == nil {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	enrollment := grants.enrollment.Load()
+	if enrollment == nil {
+		return errors.Wrap(raftengine.ErrSnapshotDeferred, "waiting for native learner enrollment")
+	}
+	return spec.validateLearnerGrantPolicy(rows, prepared, policy, etcd.SnapshotCut{Index: index}, enrollment)
 }
 
 func validateCurrentCheckpointParticipation(ctx context.Context, sm raftengine.StateMachine, rows kv.BootstrapMetadataReader, policy raftbootstrap.PolicyRecord) error {

@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"io"
 	"sort"
+	"strings"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -59,7 +61,8 @@ func readRaftControlSnapshot(r io.Reader, version uint32) (map[string][]byte, ui
 		if err != nil {
 			return nil, 0, err
 		}
-		if len(key) == 0 || string(key) <= previous {
+		// previous starts empty, so this also rejects an empty first key.
+		if string(key) <= previous {
 			return nil, 0, errors.New("store: noncanonical raft control snapshot keys")
 		}
 		value, err := readRaftControlSnapshotField(r, maxSnapshotValueSize)
@@ -67,9 +70,23 @@ func readRaftControlSnapshot(r io.Reader, version uint32) (map[string][]byte, ui
 			return nil, 0, err
 		}
 		previous = string(key)
+		if err := verifySnapshotControlFloor(previous, value); err != nil {
+			return nil, 0, err
+		}
 		records[previous] = value
 	}
 	return records, index, nil
+}
+
+func verifySnapshotControlFloor(key string, value []byte) error {
+	if key == "migration-version-identity" && (len(value) != 1 || value[0] == 0 || uint32(value[0]) > raftbootstrap.PolicyAdoptionVersion) {
+		return errors.New("unsupported migration version identity reader/apply floor")
+	}
+	if strings.HasPrefix(key, "P/") && len(key) == len("P/")+len(raftbootstrap.UUID{})+8 {
+		_, err := ParseMigrationReaderPolicy(value)
+		return err
+	}
+	return nil
 }
 
 func readRaftControlSnapshotField(r io.Reader, limit int) ([]byte, error) {

@@ -15,8 +15,6 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
-	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
-	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	etcdraft "go.etcd.io/raft/v3"
@@ -587,7 +585,7 @@ func (s *nativeRaftStorage) reopenReceivedWAL(ctx context.Context, identity *WAL
 	if err := s.Storage.Close(); err != nil {
 		return errors.WithStack(err)
 	}
-	s.Storage, s.w = nil, nil
+	s.Storage, s.w, s.saveMarker = nil, nil, nil
 	j := s.mvccJournal
 	if err := j.recover(ctx, identity); err != nil {
 		return err
@@ -598,34 +596,8 @@ func (s *nativeRaftStorage) reopenReceivedWAL(ctx context.Context, identity *WAL
 	if err != nil {
 		return err
 	}
-	s.w = w
-	s.Storage = etcdstorage.NewStorage(s.logger, w, snap.New(s.logger, s.snapDir))
+	s.bindWAL(w)
 	return nil
-}
-
-// The authenticated directory exchange already installed this FSM. Restore
-// the process-local state from the verified snapshot header and let startup
-// replay only the remaining committed entries.
-func recoverSelectedMVCCSnapshot(fsm StateMachine, selected *walRestoreState, commit uint64,
-	fsmSnapDir string, boundary mvccWALRecoveryBoundary,
-) (uint64, error) {
-	snap := &selected.snapshot
-	index := snapshotIndex(snap)
-	if index != boundary.SnapshotIndex || snap.GetMetadata().GetTerm() != boundary.SnapshotTerm || commit != boundary.Commit {
-		return 0, errors.New("Raft recovery did not select the authenticated snapshot boundary")
-	}
-	have, err := selectedMVCCAppliedIndex(fsm, index, commit)
-	if err != nil {
-		return 0, err
-	}
-	token, err := decodeSnapshotToken(snap.GetData())
-	if err != nil || token.Index != index {
-		return 0, errors.Join(ErrFSMSnapshotTokenInvalid, err)
-	}
-	if err := applyHeaderStateOnSkip(fsm, fsmSnapPath(fsmSnapDir, index), token.CRC32C); err != nil {
-		return 0, err
-	}
-	return have, nil
 }
 
 func selectedMVCCAppliedIndex(fsm StateMachine, index, commit uint64) (uint64, error) {

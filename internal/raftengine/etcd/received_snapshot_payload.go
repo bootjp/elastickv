@@ -40,7 +40,7 @@ func (p *receivedPayload) verifyPath() error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	b, err := os.Lstat(p.path)
+	b, err := baselineLstat(p.path)
 	if err != nil {
 		return errors.WithStack(err)
 	}

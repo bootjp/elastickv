@@ -364,7 +364,7 @@ func moveRaftSnapshotCandidate(live, candidate, exchange string) error {
 		return errors.New("invalid Raft snapshot exchange path")
 	}
 	if filepath.Dir(candidate) == parent {
-		return atomicdir.RenameSibling(candidate, exchange)
+		return errors.Wrap(atomicdir.RenameSibling(candidate, exchange), "move Raft snapshot candidate")
 	}
 	work := restoreWorkDir(live)
 	if filepath.Dir(candidate) != work {

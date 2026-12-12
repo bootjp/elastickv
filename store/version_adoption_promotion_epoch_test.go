@@ -55,7 +55,7 @@ func TestPromotionEpochEncryptedReopen(t *testing.T) {
 			value, err := decodeValue(data)
 			require.NoError(t, closer.Close())
 			require.NoError(t, err)
-			require.Equal(t, byte(encStateEncrypted), value.EncState)
+			require.Equal(t, encStateEncrypted, value.EncState)
 			if format == pebbleMemComparableKeys {
 				_, closer, err := s.db.Get(raw)
 				if err == nil {

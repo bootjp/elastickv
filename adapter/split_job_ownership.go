@@ -159,31 +159,40 @@ func probeSplitOwnershipCapability(ctx context.Context, voter SplitMigrationVote
 }
 
 func (s *DistributionServer) applySplitOwnership(ctx context.Context, job distribution.SplitJob, groupID uint64, client SplitMigrationClient, mode pb.MigrationCleanupMode, expectedConfiguration ...uint64) error {
-	index, generation, err := s.splitOwnershipConfiguration(ctx, job.JobID, groupID, client)
+	index, proof, err := s.prepareSplitOwnership(ctx, job, groupID, client, expectedConfiguration...)
 	if err != nil {
 		return err
 	}
+	return s.commitSplitOwnership(ctx, job.JobID, client, mode, index, proof)
+}
+
+func (s *DistributionServer) prepareSplitOwnership(ctx context.Context, job distribution.SplitJob, groupID uint64, client SplitMigrationClient, expectedConfiguration ...uint64) (uint64, *pb.MigrationOwnershipProof, error) {
+	index, generation, err := s.splitOwnershipConfiguration(ctx, job.JobID, groupID, client)
+	if err != nil {
+		return 0, nil, err
+	}
 	if len(expectedConfiguration) > 0 && expectedConfiguration[0] != index {
-		return errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
+		return 0, nil, errors.WithStack(errSplitMigrationVoterBarrierIncomplete)
 	}
 	snapshot, err := s.loadCommittedMigrationCatalog(ctx)
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	proof, err := splitOwnershipProof(snapshot, job, groupID, generation)
+	return index, proof, err
+}
+
+func (s *DistributionServer) commitSplitOwnership(ctx context.Context, jobID uint64, client SplitMigrationClient, mode pb.MigrationCleanupMode, index uint64, proof *pb.MigrationOwnershipProof) error {
+	mode, err := splitOwnershipOperation(ctx, client, jobID, index, mode)
 	if err != nil {
 		return err
 	}
-	mode, err = splitOwnershipOperation(ctx, client, job.JobID, index, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := cleanupSplitMigration(ctx, client, &pb.CleanupMigrationRequest{JobId: job.JobID, Mode: mode,
+	if _, err := cleanupSplitMigration(ctx, client, &pb.CleanupMigrationRequest{JobId: jobID, Mode: mode,
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: index, Ownership: proof}); err != nil {
 		return err
 	}
-	_, ready, err := s.syncSplitMigrationVoterBarrier(ctx, groupID, nil, client, &pb.ProbeMigrationStateRequest{
-		JobId: job.JobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED,
+	_, ready, err := s.syncSplitMigrationVoterBarrier(ctx, proof.GetLocalGroupId(), nil, client, &pb.ProbeMigrationStateRequest{
+		JobId: jobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED,
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: index, Ownership: proof,
 	})
 	if err != nil {

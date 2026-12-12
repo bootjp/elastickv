@@ -200,6 +200,7 @@ func TestReceivedSnapshotCrashChild(t *testing.T) {
 	restorer, ok := cfg.StateMachine.(raftengine.IndexedSnapshotCommitRestorer)
 	require.True(t, ok)
 	engine := &Engine{
+		nodeID: cfg.NodeID, localID: cfg.LocalID, localAddress: cfg.LocalAddress,
 		dataDir: dir, fsmSnapDir: fsmSnapDir,
 		peers: map[uint64]Peer{cfg.NodeID: peer}, storage: disk.Storage,
 		fsm:     snapshotCrashFSM{StateMachine: cfg.StateMachine, restorer: restorer, phase: phase},
@@ -241,7 +242,24 @@ func checkSnapshotCrashRestart(t *testing.T, dir string, oldIndex uint64, useSna
 	defer func() { require.NoError(t, st.Close()) }()
 	engine, err := Open(t.Context(), cfg)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, engine.Close()) }()
+	defer func() {
+		require.NoError(t, engine.Close())
+		wal, err := readBaselineWAL(filepath.Join(dir, walDirName))
+		require.NoError(t, err)
+		commit := wal.hardState.GetCommit()
+		if useSnapshot {
+			require.GreaterOrEqual(t, commit, uint64(snapshotCrashIndex))
+			marker := latestCommittedSnapshot(wal.snapshots, commit)
+			require.EqualValues(t, snapshotCrashIndex, marker.GetIndex())
+			require.EqualValues(t, 3, marker.GetTerm())
+		} else {
+			require.GreaterOrEqual(t, commit, oldIndex)
+			require.Less(t, commit, uint64(snapshotCrashIndex))
+			for _, marker := range wal.snapshots {
+				require.Less(t, marker.GetIndex(), uint64(snapshotCrashIndex))
+			}
+		}
+	}()
 	value, err := st.GetAt(t.Context(), []byte("key"), 2)
 	require.NoError(t, err)
 	index, present, err := testutil.RequireType[raftengine.AppliedIndexReader](t, cfg.StateMachine).LastAppliedIndex()
@@ -253,7 +271,9 @@ func checkSnapshotCrashRestart(t *testing.T, dir string, oldIndex uint64, useSna
 		require.EqualValues(t, snapshotCrashCeiling, clock.PhysicalCeiling())
 	} else {
 		require.NoFileExists(t, filepath.Join(dir, snapDirName, fmt.Sprintf("%016x-%016x.snap", 3, snapshotCrashIndex)))
-		require.NoFileExists(t, fsmSnapPath(filepath.Join(dir, fsmSnapDirName), snapshotCrashIndex))
+		// Rollback may retain the FSM payload alongside its quarantined descriptor.
+		require.Zero(t, clock.PhysicalCeiling())
+		require.Less(t, engine.AppliedIndex(), uint64(snapshotCrashIndex))
 		require.Equal(t, "old", string(value))
 		require.GreaterOrEqual(t, index, oldIndex)
 		require.Less(t, index, uint64(snapshotCrashIndex))

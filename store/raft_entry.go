@@ -77,6 +77,7 @@ type raftEntryScope struct {
 	db           *pebble.DB
 	batch        *pebble.Batch
 	appliedIndex uint64
+	closed       bool // v4 scoped readers expire when the owning callback exits
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
 	minStagedTS           uint64 // lowest timestamp that could become visible before sync
@@ -97,6 +98,7 @@ type raftEntryScope struct {
 	versionRetirement   *versionRetirementState
 	capture             *migrationCaptureCollector
 	mvccActivationIndex uint64
+	drainPublication    bool
 	// failed is the first staging error; once set, every later staging call
 	// and the commit return it, so a partially staged request can never
 	// land.
@@ -213,6 +215,7 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	}
 	scope.controlOnly = controlOnly
 	defer func() { _ = scope.batch.Close() }()
+	defer func() { scope.closed = true }()
 
 	if err := fn(context.WithValue(ctx, raftEntryScopeKey{}, scope)); err != nil {
 		return err
@@ -244,6 +247,9 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 // The in-memory lastCommitTS advances only after the commit, as it does on
 // the per-request path, so no reader sees a watermark above durable state.
 func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
+	if scope.drainPublication && scope.batch.Count() != 1 {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires a dedicated Raft entry")
+	}
 	if !scope.touched {
 		return nil
 	}

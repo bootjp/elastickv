@@ -292,7 +292,8 @@ func TestCheckpointCompletedLearnerPolicy(t *testing.T) {
 	require.ErrorIs(t, check(p, verify), store.ErrKeyNotFound)
 	raw, err := json.Marshal(add)
 	require.NoError(t, err)
-	applier := st.(store.RaftEntryApplier)
+	applier, ok := st.(store.RaftEntryApplier)
+	require.True(t, ok)
 	write := func(index uint64, data []byte) {
 		require.NoError(t, applier.ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
 			if err := f.stageProtectedLearnerPolicy(ctx, p); err != nil {

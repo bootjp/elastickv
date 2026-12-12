@@ -79,6 +79,16 @@ func TestPebbleScanCanceledBeforeWaitingForLock(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled scan is waiting for the storage lock")
 	}
+	go func() {
+		_, _, err := disk.ScanAtPhysicalLimit(ctx, nil, nil, 1, 1, 10)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("canceled physical-limit scan is waiting for the storage lock")
+	}
 }
 
 func TestPebbleScanLongEndIncludesPrefix(t *testing.T) {

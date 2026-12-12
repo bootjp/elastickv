@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -508,58 +509,67 @@ func baselineSyncDirectory(dir string) error {
 }
 
 func copyBaselineTree(ctx context.Context, source, destination string) error {
-	var directories []string
-	err := filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return errors.WithStack(walkErr)
-		}
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	src, err := openOwnedRaftDirectory(source)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := ensureOwnedRaftDirectory(destination, baselinePrivateDirectory)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	return copyBaselineDirectory(ctx, src, dst)
+}
+
+func copyBaselineDirectory(ctx context.Context, source, destination *os.Root) error {
+	entries, err := fs.ReadDir(source.FS(), ".")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		rel, err := filepath.Rel(source, path)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		target := filepath.Join(destination, rel)
 		if entry.IsDir() {
-			if err := os.MkdirAll(target, baselinePrivateDirectory); err != nil {
-				return errors.WithStack(err)
+			if err := copyBaselineSubdirectory(ctx, source, destination, entry.Name()); err != nil {
+				return err
 			}
-			directories = append(directories, target)
-			return baselineRegularDirectory(target)
+			continue
 		}
-		return copyBaselineFile(path, target)
-	})
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	for i := len(directories) - 1; i >= 0; i-- {
-		if err := baselineSyncDirectory(directories[i]); err != nil {
+		if err := copyBaselineFile(source, destination, entry.Name()); err != nil {
 			return err
 		}
 	}
-	return nil
+	return syncRaftDirectoryRoot(destination)
 }
 
-func copyBaselineFile(source, destination string) error {
-	if err := baselineRegularFile(source); err != nil {
+func copyBaselineSubdirectory(ctx context.Context, source, destination *os.Root, name string) error {
+	src, err := openOwnedRaftChild(source, name)
+	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(destination); err == nil {
-		if err := baselineRegularFile(destination); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return errors.WithStack(err)
-	}
-	src, err := os.Open(source)
+	defer src.Close()
+	dst, err := mkdirOwnedRaftChild(destination, name, baselinePrivateDirectory)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
+	}
+	defer dst.Close()
+	return copyBaselineDirectory(ctx, src, dst)
+}
+
+func copyBaselineFile(source, destination *os.Root, name string) error {
+	src, err := openBaselineRootEntry(source, name, 0)
+	if err != nil {
+		return err
 	}
 	defer src.Close()
-	dst, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, baselinePrivateFile)
+	dst, err := openBaselineBackupFile(destination, name)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	_, copyErr := io.Copy(dst, src)
 	if copyErr == nil {
@@ -569,5 +579,27 @@ func copyBaselineFile(source, destination string) error {
 	if err := errors.CombineErrors(copyErr, closeErr); err != nil {
 		return errors.WithStack(err)
 	}
-	return baselineSyncDirectory(filepath.Dir(destination))
+	return syncRaftDirectoryRoot(destination)
+}
+
+func openBaselineBackupFile(root *os.Root, name string) (*os.File, error) {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, baselinePrivateFile)
+		return f, errors.WithStack(err)
+	}
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.Wrap(ErrOfflineBaseline, "non-regular backup file")
+	}
+	f, err := openVerifiedBaselineEntry(root, name, os.O_WRONLY, info)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Truncate(0); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
 }

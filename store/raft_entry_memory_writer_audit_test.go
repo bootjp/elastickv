@@ -93,7 +93,8 @@ func memoryFenceWriters() []memoryFenceWriter {
 		}},
 		{"cleanup", "CleanupVersions", func(_ *testing.T, s *mvccStore) func() error {
 			return func() error {
-				_, err := s.CleanupVersions(ctx, CleanupVersionsOptions{JobID: 99, MaxVersions: 100, MaxCommitTS: 10})
+				key := []byte("published")
+				_, err := s.CleanupVersions(ctx, CleanupVersionsOptions{JobID: 99, StartKey: key, EndKey: PrefixScanEnd(key), MaxVersions: 100, MaxCommitTS: 10})
 				return err
 			}
 		}},
@@ -102,7 +103,7 @@ func memoryFenceWriters() []memoryFenceWriter {
 		}},
 		{"promote", "PromoteVersions", func(_ *testing.T, s *mvccStore) func() error {
 			return func() error {
-				_, err := s.PromoteVersions(ctx, PromoteVersionsOptions{JobID: 99, StartKey: []byte("stage/"), EndKey: []byte("stage0"), MaxVersions: 100,
+				_, err := s.PromoteVersions(ctx, PromoteVersionsOptions{StartKey: []byte("stage/"), EndKey: []byte("stage0"), MaxVersions: 100,
 					TargetKey: func([]byte) ([]byte, bool) { return []byte("promoted"), true }})
 				return err
 			}
@@ -283,11 +284,26 @@ func testMemoryFenceWriter(t *testing.T, writer memoryFenceWriter, journal bool)
 		err = s.ApplyRaftEntry(t.Context(), 99, callback)
 	}
 	require.NoError(t, err)
+	checkMemoryFenceWriterResult(t, s, writer, result)
+	<-finished
+}
+
+func checkMemoryFenceWriterResult(t *testing.T, s *mvccStore, writer memoryFenceWriter, result <-chan error) {
+	t.Helper()
 	select {
 	case err := <-result:
-		require.NoError(t, err)
+		if writer.name == "cleanup" {
+			// Importing a batch for job 99 does not authorize cleanup.
+			require.ErrorIs(t, err, ErrMigrationCleanupCutover)
+			for ts := uint64(1); ts <= 3; ts++ {
+				value, err := s.GetAt(t.Context(), []byte("published"), ts)
+				require.NoError(t, err)
+				require.Equal(t, []byte{byte(ts)}, value)
+			}
+		} else {
+			require.NoError(t, err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("writer did not finish after entry released applyMu")
 	}
-	<-finished
 }

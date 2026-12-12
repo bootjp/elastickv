@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/store"
@@ -124,4 +127,74 @@ func TestMVCCLearnerCompletionCodec(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, matched)
 	})
+}
+
+func TestLearnerMigrationReaderFloor(t *testing.T) {
+	policy := guardedNewPolicy()
+	policy.Version = raftbootstrap.PolicyAdoptionVersion
+	key, err := BootstrapPolicyMetadataKey(policy.Identity)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name          string
+		marker, floor byte
+		wantErr       bool
+	}{{"adoption", 3, 3, false}, {"unsupported marker", 4, 3, true}, {"unsupported policy", 3, 4, true}, {"policy alone", 0, 4, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := store.NewPebbleStore(dir)
+			require.NoError(t, err)
+			applier, ok := st.(store.RaftEntryApplier)
+			require.True(t, ok)
+			activationStore, ok := st.(store.MVCCActivationStore)
+			require.True(t, ok)
+			activation := store.MVCCActivation{Group: policy.Identity.Group, Index: 8, Term: 2, ConfigurationIndex: 5,
+				Lineage: policy.Identity.Cluster, EntryDigest: [32]byte{1}}
+			require.NoError(t, applier.ApplyRaftEntry(t.Context(), 8, func(ctx context.Context) error {
+				return activationStore.StageMVCCActivation(ctx, activation)
+			}))
+			f, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+			require.True(t, ok)
+			f.raftBootstrapIdentity = policy.Identity
+			control, ok := st.(store.RaftControlMetadataStore)
+			require.True(t, ok)
+			raw, err := raftbootstrap.MarshalPolicyRecord(policy)
+			require.NoError(t, err)
+			// A future writer can persist the same policy frame with a higher floor.
+			binary.BigEndian.PutUint32(raw[8:12], uint32(tc.floor))
+			sum := sha256.Sum256(raw[:len(raw)-sha256.Size])
+			copy(raw[len(raw)-sha256.Size:], sum[:])
+			require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+				if tc.marker != 0 {
+					if err := control.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, []byte{tc.marker}); err != nil {
+						return err
+					}
+				}
+				return control.StageRaftControlMetadata(ctx, key, raw)
+			}))
+			_, err = f.PendingLearnerSnapshots(t.Context())
+			stageErr := applier.ApplyRaftEntry(t.Context(), 10, func(ctx context.Context) error {
+				return f.stageLearnerSnapshotRequests(ctx, 10, []uint64{1, 2}, []uint64{2})
+			})
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Error(t, stageErr)
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, stageErr)
+				requests, err := f.PendingLearnerSnapshots(t.Context())
+				require.NoError(t, err)
+				require.Len(t, requests, 1)
+				require.EqualValues(t, 2, requests[0].Peer)
+			}
+			require.NoError(t, st.Close())
+			reopened, err := store.NewPebbleStore(dir)
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Nil(t, reopened)
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, reopened.Close())
+			}
+		})
+	}
 }

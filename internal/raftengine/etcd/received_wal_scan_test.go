@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
@@ -244,7 +245,8 @@ func TestReceivedWALSelectedDescriptorBeforeSeed(t *testing.T) {
 	s, err := descriptorForRecord(filepath.Dir(path), image.cut)
 	require.NoError(t, err)
 	s.Data = []byte("different descriptor with same metadata")
-	require.NoError(t, f.e.persist.SaveSnap(s))
+	// Inject a descriptor replacement independently of the checkpoint writer.
+	require.NoError(t, snap.New(zap.NewNop(), filepath.Dir(path)).SaveSnap(s))
 	_, err = r.seedSibling(f.cfg.DataDir, image)
 	require.ErrorContains(t, err, "descriptor changed")
 	require.NoDirExists(t, filepath.Join(f.cfg.DataDir, r.Sibling))
