@@ -2928,7 +2928,7 @@ func (e *Engine) persistReadyWithSnapshotLocked(rd etcdraft.Ready) error {
 			return errors.Wrap(e.persist.Sync(), "sync received snapshot WAL")
 		}
 	}
-	if err := e.applyReadySnapshotLocked(rd.Snapshot, commit); err != nil {
+	if err := e.applyReadySnapshotLocked(rd.Snapshot, commit, false); err != nil {
 		return err
 	}
 	if err := e.applyReadyEntries(rd.Entries); err != nil {
@@ -2942,6 +2942,7 @@ func (e *Engine) persistReadyWithSnapshotLocked(rd etcdraft.Ready) error {
 			return err
 		}
 	}
+	e.appliedIndex.Store(e.applied)
 	e.releaseProtectedReceivedFSMSnapshotsUpToLocked(snapshotIndex(rd.Snapshot))
 	e.snapshotRestoring.Store(false)
 	return nil
@@ -3316,15 +3317,16 @@ func (e *Engine) applyReadySnapshot(snapshot *raftpb.Snapshot) error {
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
-	if err := e.applyReadySnapshotLocked(snapshot, nil); err != nil {
+	if err := e.applyReadySnapshotLocked(snapshot, nil, true); err != nil {
 		return err
 	}
 	e.snapshotRestoring.Store(false)
 	return nil
 }
 
-func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot, commit func() error) error {
-	return e.installReadySnapshotLocked(snapshot, func() error { return e.restoreReadySnapshotFSM(snapshot, commit) })
+func (e *Engine) applyReadySnapshotLocked(snapshot *raftpb.Snapshot, commit func() error, publishApplied bool) error {
+	return e.installReadySnapshotLockedWithProof(snapshot,
+		func() error { return e.restoreReadySnapshotFSM(snapshot, commit) }, nil, publishApplied)
 }
 
 func (e *Engine) installReadySnapshotLocked(snapshot *raftpb.Snapshot, restore func() error) error {

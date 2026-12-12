@@ -425,6 +425,7 @@ func TestPersistReadyWithSnapshot_BumpsAppliedIndexAfterWALSnapshot(t *testing.T
 	}, rec.snapshot(),
 		"received snapshot restore MUST publish its applied index only after the raft snapshot is durable")
 	require.Equal(t, index, e.applied)
+	require.Equal(t, index, e.AppliedIndex())
 }
 
 func TestPersistReadyWithSnapshot_BumpErrorAfterWALSnapshotSurfaces(t *testing.T) {
@@ -451,6 +452,7 @@ func TestPersistReadyWithSnapshot_BumpErrorAfterWALSnapshotSurfaces(t *testing.T
 	require.Error(t, err, "received snapshot bump failure MUST be surfaced")
 	require.Equal(t, []orderEvent{{kind: "save", index: index}}, rec.snapshot(),
 		"received snapshot path must not bump before the WAL snapshot is durable")
+	require.Zero(t, e.AppliedIndex(), "a failed durable FSM index update cannot publish the snapshot")
 }
 
 // These tests exercise the engine's

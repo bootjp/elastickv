@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -70,9 +71,11 @@ func TestReceivedMVCCConfigurationFailureDoesNotPublishAppliedIndex(t *testing.T
 	e := &Engine{storage: etcdraft.NewMemoryStorage(), dataDir: invalidDir,
 		peers: map[uint64]Peer{1: peer}}
 	config := &receivedSnapshotConfiguration{Index: 7, State: &raftpb.ConfState{Voters: []uint64{1}}, Peers: []Peer{peer}}
+	e.snapshotConfigurations.reset(7, config.State)
 	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
-	require.Error(t, e.finishReceivedMVCCReady(etcdraft.Ready{Snapshot: &snapshot,
-		HardState: &raftpb.HardState{Commit: uint64Ptr(7)}}, config))
+	err := e.finishReceivedMVCCReady(etcdraft.Ready{Snapshot: &snapshot,
+		HardState: &raftpb.HardState{Commit: uint64Ptr(7)}}, config)
+	require.ErrorIs(t, err, syscall.ENOTDIR, "the failure must come from peers-file persistence")
 	require.Zero(t, e.AppliedIndex(), "the public applied position must wait for the committed membership")
 }
 
