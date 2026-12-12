@@ -217,6 +217,16 @@ func (f *kvFSM) stageGuardedBootstrapNonReserve(ctx context.Context, command raf
 }
 
 func (f *kvFSM) stageGuardedMembershipReserve(ctx context.Context, identity raftbootstrap.EntryIdentity, previous raftbootstrap.PolicyRecord, command raftbootstrap.GuardedCommand) error {
+	if intent, matched, err := raftbootstrap.ParseProtectedLearnerIntent(command.Inner); matched {
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		next, err := raftbootstrap.ReserveProtectedLearner(previous, command, identity.Index, intent)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		return f.stageProtectedLearnerPolicy(ctx, next)
+	}
 	next, err := raftbootstrap.ParsePolicyRecord(command.Inner)
 	if err != nil {
 		return errors.WithStack(err)
@@ -229,7 +239,11 @@ func (f *kvFSM) stageGuardedMembershipReserve(ctx context.Context, identity raft
 	if err := raftbootstrap.ValidateReservationTransition(previous, next); err != nil {
 		return errors.WithStack(err)
 	}
-	key, err := BootstrapPolicyMetadataKey(previous.Identity)
+	return f.stageGuardedReservationRecord(ctx, previous.Identity, command.Inner)
+}
+
+func (f *kvFSM) stageGuardedReservationRecord(ctx context.Context, identity raftbootstrap.Identity, payload []byte) error {
+	key, err := BootstrapPolicyMetadataKey(identity)
 	if err != nil {
 		return err
 	}
@@ -237,7 +251,7 @@ func (f *kvFSM) stageGuardedMembershipReserve(ctx context.Context, identity raft
 	if !ok {
 		return errors.WithStack(ErrGuardedBootstrapApply)
 	}
-	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, key, command.Inner))
+	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, key, payload))
 }
 
 func (f *kvFSM) stageGuardedCatalogTransaction(ctx context.Context, request *pb.Request, commitTS uint64) error {

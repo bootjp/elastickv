@@ -31,6 +31,8 @@ const (
 	Recovery
 	Rotation
 	Maintenance
+	LearnerCompletion
+	MVCCActivation
 )
 
 type RegistrationState uint8
@@ -62,6 +64,7 @@ type group struct {
 	native                                          raftengine.NativeState
 	generation                                      uint64
 	observed, reconciled, joined, loaded            bool
+	waitingLearner                                  bool
 	policy                                          raftbootstrap.Digest
 	activation, policyGeneration, sessionGeneration uint64
 	reservation                                     bool
@@ -228,7 +231,7 @@ func (a *Arbiter) invalidateLocked(id uint64) {
 	if g.generation == 0 || (id == a.config.DefaultGroup && a.permissionGeneration == math.MaxUint64) {
 		a.latchFatalLocked(ErrClosed)
 	}
-	g.reconciled = false
+	g.reconciled, g.waitingLearner = false, false
 	if id == a.config.DefaultGroup {
 		g.loaded = false
 		a.permissionGeneration++
@@ -337,8 +340,19 @@ func (s nativeScope) Check(ctx context.Context, request raftengine.NativeRequest
 		return errors.WithStack(ErrClosed)
 	}
 	if request.Operation == raftengine.NativePeerStep {
-		return checkPeerGeneration(g, request.SessionGeneration)
+		return checkPeerGeneration(g.reconciled, g.sessionGeneration, request.SessionGeneration)
 	}
+	if request.Operation == raftengine.NativeLearnerCatchupStep {
+		return checkPeerGeneration(g.reconciled || g.waitingLearner, g.sessionGeneration, request.SessionGeneration)
+	}
+	if request.Operation == raftengine.NativeMembership || request.Operation == raftengine.NativeMembershipReserve {
+		return s.checkProtectedLearner(ctx, request)
+	}
+	return s.checkOwnedOperation(ctx, g, request)
+}
+
+func (s nativeScope) checkOwnedOperation(ctx context.Context, g *group, request raftengine.NativeRequest) error {
+	a := s.owner
 	op := operationFrom(ctx)
 	if err := a.validateWithHeldPeerLocked(op, s.group, s.heldPeer); err != nil {
 		return err
@@ -357,34 +371,37 @@ func (s nativeScope) Check(ctx context.Context, request raftengine.NativeRequest
 	return nil
 }
 
-func checkPeerGeneration(g *group, generation uint64) error {
-	if !g.reconciled || generation == 0 || generation != g.sessionGeneration {
+func checkPeerGeneration(ready bool, expected, supplied uint64) error {
+	if !ready || supplied == 0 || supplied != expected {
 		return errors.WithStack(ErrStale)
 	}
 	return nil
 }
 
 func (s nativeScope) checkOwnedRequest(ctx context.Context, op *Operation, request raftengine.NativeRequest) error {
-	switch request.Operation {
-	case raftengine.NativeProposal:
-		if !proposalSealMatches(ctx, op, s.group, request.PayloadDigest) {
-			return errors.WithStack(ErrClosed)
-		}
-	case raftengine.NativeReadIndex:
-	case raftengine.NativeRecoveryReadIndex:
-		if op.kind != Recovery {
-			return errors.WithStack(ErrClosed)
-		}
-	case raftengine.NativeTransfer:
-		if op.kind != Control {
-			return errors.WithStack(ErrClosed)
-		}
-	case raftengine.NativeMembership, raftengine.NativePeerStep:
-		return errors.WithStack(ErrClosed)
-	default:
-		return errors.WithStack(ErrClosed)
+	if request.Operation == raftengine.NativeProposal && proposalSealMatches(ctx, op, s.group, request.PayloadDigest) {
+		return nil
 	}
-	return nil
+	if allowsOwnedRequest(op.kind, request.Operation) {
+		return nil
+	}
+	return errors.WithStack(ErrClosed)
+}
+
+func allowsOwnedRequest(kind Kind, operation raftengine.NativeOperation) bool {
+	switch operation {
+	case raftengine.NativeReadIndex:
+		return kind != MVCCActivation
+	case raftengine.NativeRecoveryReadIndex:
+		return kind == Recovery
+	case raftengine.NativeTransfer:
+		return kind == Control
+	case raftengine.NativeProposal, raftengine.NativeMembership, raftengine.NativeMembershipReserve,
+		raftengine.NativePeerStep, raftengine.NativeLearnerCatchupStep:
+		return false
+	default:
+		return false
+	}
 }
 
 func proposalSealMatches(ctx context.Context, op *Operation, group uint64, digest [32]byte) bool {

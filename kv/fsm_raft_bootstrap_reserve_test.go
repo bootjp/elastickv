@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -122,4 +123,28 @@ func readReserveTestPolicy(t *testing.T, st store.MVCCStore, identity raftbootst
 	policy, err := readAppliedBootstrapPolicy(t.Context(), metadata, identity, applied)
 	require.NoError(t, err)
 	return policy
+}
+
+// Production callers cannot predict the Raft index assigned to Reserve.
+func TestGuardedMembershipReserveBindsActualEntryIndex(t *testing.T) {
+	st := store.NewMVCCStore()
+	previous := guardedNewPolicy()
+	seedGuardedNewPolicy(t, st, previous, 10)
+	fsm := newGuardedApplyFSM(t, st)
+	witness, err := previous.Witness()
+	require.NoError(t, err)
+	intent := raftbootstrap.ProtectedLearnerIntent{
+		PeerID:    "candidate",
+		Candidate: raftbootstrap.Member{ID: 2, Address: "node2:9000", PublicKeyDigest: raftbootstrap.Digest{4}},
+	}
+	op, err := intent.Operation(previous.Identity)
+	require.NoError(t, err)
+	payload, err := raftbootstrap.EncodeProtectedLearnerReserve(witness, op, intent)
+	require.NoError(t, err)
+	fsm.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(15, 3, 0, payload))
+	require.IsType(t, raftbootstrap.GuardedReceipt{}, fsm.Apply(payload))
+	reserved := readReserveTestPolicy(t, st, previous.Identity, 15)
+	require.NotNil(t, reserved.Reservation)
+	require.Equal(t, raftbootstrap.ReservationID{ReserveIndex: 15, OperationID: op}, reserved.Reservation.ID)
+	require.Equal(t, intent.Candidate, reserved.Reservation.Candidate)
 }

@@ -1182,6 +1182,12 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 		// Misconfigured tick settings: lease is disabled.
 		return c.LinearizableRead(ctx)
 	}
+	fence, ready := leaseReadFenceStart(c.engine)
+	if !ready {
+		c.lease.invalidate()
+		c.observeLeaseRead(false)
+		return c.LinearizableRead(ctx)
+	}
 	// Single monoclock.Now() sample so the primary, secondary, and
 	// extension steps all reason about the same monotonic-raw instant.
 	// Using CLOCK_MONOTONIC_RAW (via internal/monoclock) keeps the
@@ -1190,19 +1196,10 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 	// the lease past electionTimeout - leaseSafetyMargin.
 	now := monoclock.Now()
 	state := c.engine.State()
-	if engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) {
-		c.observeLeaseRead(true)
-		return lp.AppliedIndex(), nil
-	}
-	// Secondary: caller-side lease warmed by a previous successful
-	// slow-path read. Preserved so tests can prime the lease directly
-	// and so we still benefit on paths where LastQuorumAck is not yet
-	// populated (e.g. very first read after startup before the first
-	// quorum heartbeat round has landed).
 	expectedGen := c.lease.generation()
-	if c.lease.valid(now) && state == raftengine.StateLeader {
+	if index, ok := c.leaseFastIndex(lp, state, now, leaseDur, fence); ok {
 		c.observeLeaseRead(true)
-		return lp.AppliedIndex(), nil
+		return index, nil
 	}
 	c.observeLeaseRead(false)
 	idx, err := c.LinearizableRead(ctx)
@@ -1214,6 +1211,23 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 	}
 	c.lease.extend(now.Add(leaseDur), expectedGen)
 	return idx, nil
+}
+
+func (c *Coordinate) leaseFastIndex(lp raftengine.LeaseProvider, state raftengine.State,
+	now monoclock.Instant, leaseDur time.Duration, fence leaseReadFence,
+) (uint64, bool) {
+	// The caller lease covers the first read after startup, before a quorum
+	// heartbeat has populated LastQuorumAck.
+	if !engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) &&
+		(!c.lease.valid(now) || state != raftengine.StateLeader) {
+		return 0, false
+	}
+	index := lp.AppliedIndex()
+	if leaseReadFenceValid(c.engine, fence) {
+		return index, true
+	}
+	c.lease.invalidate()
+	return 0, false
 }
 
 // observeLeaseRead forwards a hit / miss signal to the configured

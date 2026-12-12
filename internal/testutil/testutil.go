@@ -64,3 +64,13 @@ func Listen(tb testing.TB) net.Listener {
 	tb.Cleanup(func() { _ = lis.Close() })
 	return lis
 }
+
+// RequireType returns value as T or fails the test with the actual type.
+func RequireType[T any](tb testing.TB, value any) T {
+	tb.Helper()
+	typed, ok := value.(T)
+	if !ok {
+		tb.Fatalf("got type %T, want %T", value, (*T)(nil))
+	}
+	return typed
+}

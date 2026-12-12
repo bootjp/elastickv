@@ -137,7 +137,7 @@ func (f *kvFSM) TTLInlineCertifiedLearner(ctx context.Context, member uint64, na
 	if member == 0 || !f.TTLInlineCapabilityRecorded() || f.store == nil {
 		return false, nil
 	}
-	raw, err := f.store.GetAt(ctx, ttlInlineCapabilityKey, math.MaxUint64)
+	raw, err := f.store.GetAt(store.WithInternalControlRead(ctx, ttlInlineCapabilityKey), ttlInlineCapabilityKey, math.MaxUint64)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return false, nil
 	}
@@ -198,7 +198,7 @@ func (f *kvFSM) reloadTTLInlineCapability(ctx context.Context) error {
 	if f.store == nil {
 		return nil
 	}
-	raw, err := f.store.GetAt(ctx, ttlInlineCapabilityKey, math.MaxUint64)
+	raw, err := f.store.GetAt(store.WithInternalControlRead(ctx, ttlInlineCapabilityKey), ttlInlineCapabilityKey, math.MaxUint64)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil
 	}

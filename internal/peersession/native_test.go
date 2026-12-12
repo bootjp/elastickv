@@ -25,6 +25,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 const sendMethod = "/test.Peer/Send"
@@ -101,6 +102,7 @@ type nativeService struct {
 	retryClose          atomic.Bool
 	spoofReply          atomic.Bool
 	requireControlToken atomic.Bool
+	received            chan *Receipt
 }
 
 func (*nativeService) testPeerMarker() {}
@@ -111,6 +113,9 @@ func (s *nativeService) unary(ctx context.Context, req *wire.Frame) (*wire.Frame
 		if len(values) != 1 || values[0] != "test-only-control" {
 			return nil, denied()
 		}
+	}
+	if s.received != nil {
+		s.received <- CapturedReceipt(ctx)
 	}
 	s.delivered.Add(1)
 	if s.retryClose.CompareAndSwap(true, false) {
@@ -202,11 +207,17 @@ type nativeFixture struct {
 	service                *nativeService
 	large                  *largeService
 	address                string
+	buf                    *bufconn.Listener
 }
 type fixtureOptions struct {
 	clientState   State
 	learner       bool
 	authorizer    CatchupAuthorizer
+	grants        GrantAuthorizer
+	serverLearner bool
+	inMemory      bool
+	capture       bool
+	beforeApply   bool
 	wrap          func(*Owner) wire.PeerSessionServer
 	old           bool
 	preactivation bool
@@ -219,32 +230,31 @@ func setupNative(t *testing.T, options fixtureOptions) *nativeFixture {
 	clientCert, clientKey := pki.certificate(t, 3)
 	cluster, err := raftbootstrap.ParseUUID("c40d2835-d4be-4b78-91d8-1528dc544415")
 	require.NoError(t, err)
-	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	serverNode := Node{Cluster: cluster, Member: 1, Address: lis.Addr().String(), Key: serverKey}
+	var lis net.Listener
+	var buf *bufconn.Listener
+	address := "server.test:9000"
+	if options.inMemory {
+		buf = bufconn.Listen(64 * 1024)
+		lis = buf
+	} else {
+		lis, err = (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		address = lis.Addr().String()
+	}
+	serverNode := Node{Cluster: cluster, Member: 1, Address: address, Key: serverKey}
 	clientNode := Node{Cluster: cluster, Member: 2, Address: "client.test:9001", Key: clientKey}
 	provisions := []Provision{{Node: serverNode, Groups: []uint64{testGroup}}, {Node: clientNode, Groups: []uint64{testGroup}}}
 	methods := []Method{{Name: sendMethod, Request: decodeMessage, Reply: decodeReply}, {Name: otherMethod, Request: decodeMessage, Reply: decodeReply}, {Name: streamMethod, Request: decodeMessage, Reply: decodeReply}, {Name: snapshotMethod, Request: decodeMessage, Reply: decodeReply}}
 	methods = append(methods, largeRaftMethod(), snapshotMethodSpec())
 	versions := raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1}
-	client, err := NewOwner(Config{Local: clientNode, Provisioned: provisions, Versions: versions, Methods: methods, Catchup: options.authorizer})
+	client, err := NewOwner(Config{Local: clientNode, Provisioned: provisions, Versions: versions, Methods: methods, Catchup: options.authorizer, Grants: options.grants})
 	require.NoError(t, err)
-	server, err := NewOwner(Config{Local: serverNode, Provisioned: provisions, Versions: versions, Methods: methods, Catchup: options.authorizer, PublicMethods: []string{healthpb.Health_Check_FullMethodName, publicEchoMethod}})
+	server, err := NewOwner(Config{Local: serverNode, Provisioned: provisions, Versions: versions, Methods: methods, Catchup: options.authorizer, Grants: options.grants, PublicMethods: []string{healthpb.Health_Check_FullMethodName, publicEchoMethod}})
 	require.NoError(t, err)
 	g := Group{ID: testGroup, Generation: 1, Minimum: versions, State: Intact, Stage: DataReady, Pending: PendingClear, MarkerReady: true, Policy: sha256.Sum256([]byte("policy")), Configuration: raftbootstrap.Configuration{Index: 5, State: raftbootstrap.ConfState{Voters: []uint64{1, 2}}, Members: []raftbootstrap.Member{{ID: 1, Address: serverNode.Address, PublicKeyDigest: serverKey}, {ID: 2, Address: clientNode.Address, PublicKeyDigest: clientKey}}}}
 	g.Floor = raftbootstrap.Floor{ActivationIndex: 6, Generation: 1}
-	if options.preactivation {
-		g.Floor = raftbootstrap.Floor{}
-	}
-	if options.learner {
-		g.Configuration.State.Voters = []uint64{1}
-		g.Configuration.State.Learners = []uint64{2}
-	}
-	require.NoError(t, server.UpdateGroup(g))
-	cg := g
-	if options.clientState != 0 {
-		cg.State = options.clientState
-	}
+	sg, cg := nativeGroups(g, options)
+	require.NoError(t, server.UpdateGroup(sg))
 	require.NoError(t, client.UpdateGroup(cg))
 	clientTLS := &tls.Config{RootCAs: pki.roots, Certificates: []tls.Certificate{clientCert}, MinVersion: tls.VersionTLS13}
 	serverTLS := &tls.Config{ClientCAs: pki.roots, ClientAuth: tls.VerifyClientCertIfGiven, Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
@@ -265,6 +275,9 @@ func setupNative(t *testing.T, options fixtureOptions) *nativeFixture {
 	}
 	healthpb.RegisterHealthServer(grpcServer, health.NewServer())
 	service := &nativeService{owner: server, spoolDir: t.TempDir(), spools: make(chan string, 8), ended: make(chan struct{}, 8)}
+	if options.capture {
+		service.received = make(chan *Receipt, 8)
+	}
 	var large *largeService
 	if !options.old {
 		registerNative(grpcServer, service)
@@ -281,7 +294,40 @@ func setupNative(t *testing.T, options fixtureOptions) *nativeFixture {
 		require.Equal(t, Counts{}, client.Counts())
 		require.Equal(t, Counts{}, server.Counts())
 	})
-	return &nativeFixture{client: client, server: server, clientNode: clientNode, serverNode: serverNode, group: g, pki: pki, clientTLS: clientTLS, serverTLS: serverTLS, service: service, large: large, address: lis.Addr().String()}
+	return &nativeFixture{client: client, server: server, clientNode: clientNode, serverNode: serverNode, group: sg, pki: pki, clientTLS: clientTLS, serverTLS: serverTLS, service: service, large: large, address: address, buf: buf}
+}
+
+func nativeGroups(g Group, options fixtureOptions) (Group, Group) {
+	if options.preactivation {
+		g.Floor = raftbootstrap.Floor{}
+	}
+	if options.serverLearner {
+		g.Configuration.State.Voters = []uint64{2}
+		g.Configuration.State.Learners = []uint64{1}
+		g.State = Prejoin
+	} else if options.learner {
+		g.Configuration.State.Voters = []uint64{1}
+		g.Configuration.State.Learners = []uint64{2}
+	}
+	sg, cg := g, g
+	if options.beforeApply {
+		if options.serverLearner {
+			sg.Stage, sg.Floor = IdentityReady, raftbootstrap.Floor{}
+			sg.Configuration.State.Learners = nil
+			sg.Configuration.Members = sg.Configuration.Members[1:]
+		} else {
+			cg.Stage, cg.Floor = IdentityReady, raftbootstrap.Floor{}
+			cg.Configuration.State.Learners = nil
+			cg.Configuration.Members = cg.Configuration.Members[:1]
+		}
+	}
+	if options.serverLearner {
+		cg.State = Intact
+	}
+	if options.clientState != 0 {
+		cg.State = options.clientState
+	}
+	return sg, cg
 }
 
 func (f *nativeFixture) dial(t *testing.T) *grpc.ClientConn {
@@ -294,7 +340,12 @@ func (f *nativeFixture) dialCredentials(t *testing.T, tc credentials.TransportCr
 	t.Helper()
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(tc), grpc.WithAuthority("server.test")}
 	opts = append(opts, extra...)
-	cc, err := grpc.NewClient(f.address, opts...)
+	address := f.address
+	if f.buf != nil {
+		address = "passthrough:///" + address
+		opts = append(opts, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return f.buf.DialContext(ctx) }))
+	}
+	cc, err := grpc.NewClient(address, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cc.Close() })
 	return cc

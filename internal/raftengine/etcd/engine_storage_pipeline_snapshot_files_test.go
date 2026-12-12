@@ -28,7 +28,7 @@ func TestEnginePipelineSnapshotFilesKeepPinnedOlderPair(t *testing.T) {
 		}
 	}
 	files.pin(100)
-	require.NoError(t, files.purge(env))
+	require.NoError(t, files.purge(env, nil))
 	require.NoError(t, files.prepare(env, 600))
 	reader, err := files.openReceived(env, 100, pinnedCRC)
 	require.NoError(t, err)
@@ -93,6 +93,10 @@ func TestEnginePipelineSnapshotFilesValidateFullChecksum(t *testing.T) {
 
 func TestEnginePipelineSnapshotDispatchPinLivesUntilRequestClose(t *testing.T) {
 	e := newOwnedPipelineApplyWitness(t, &testStateMachine{})
+	// This test supplies a synthetic message to exercise queue ownership.
+	// Native snapshot attempt admission is exercised with a real Ready below
+	// the RawNode boundary in the dispatch integration tests.
+	e.rawNode = nil
 	e.initPipelineSnapshotFiles()
 	queue := make(chan dispatchRequest, 1)
 	e.peerDispatchers = map[uint64]*peerQueues{1: {normal: queue}}

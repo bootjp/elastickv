@@ -28,6 +28,8 @@ const (
 	exportCursorTagPrunedKey
 	exportCursorTagSkippedKey
 
+	exportCursorLogicalOrder = 0x80
+
 	migrationAckMetaKey      = "_migack"
 	migrationHLCFloorMetaKey = "_mighlc"
 	migrationPromoteMetaKey  = "_migpromote"
@@ -52,6 +54,7 @@ type exportCursorPosition struct {
 	commitTS uint64
 	tag      byte
 	hasKey   bool
+	logical  bool
 }
 
 type migrationAckID struct {
@@ -62,6 +65,19 @@ type migrationAckID struct {
 type migrationImportAck struct {
 	batchSeq uint64
 	cursor   []byte
+}
+
+// A history mutation planned independently by each replica can select
+// different versions after a format change or local GC.
+var ErrLogicalHistoryCommandRequired = errors.New("MemComparable history changes require a replicated exact-version plan")
+
+var errExportOrderChanged = errors.Wrap(ErrInvalidExportCursor, "export cursor uses a different scan order; restart the export")
+
+func (f pebbleKeyFormat) encodeExportCursor(key []byte, commitTS uint64, tag byte) []byte {
+	if f == pebbleMemComparableKeys {
+		tag |= exportCursorLogicalOrder
+	}
+	return encodeExportCursor(key, commitTS, tag)
 }
 
 func encodeExportCursor(key []byte, commitTS uint64, tag byte) []byte {
@@ -95,14 +111,15 @@ func decodeExportCursor(cursor []byte) (exportCursorPosition, error) {
 	if len(rest) != 1 {
 		return exportCursorPosition{}, errors.WithStack(ErrInvalidExportCursor)
 	}
-	tag := rest[0]
+	logical := rest[0]&exportCursorLogicalOrder != 0
+	tag := rest[0] &^ exportCursorLogicalOrder
 	if tag != exportCursorTagEmitted &&
 		tag != exportCursorTagScanned &&
 		tag != exportCursorTagPrunedKey &&
 		tag != exportCursorTagSkippedKey {
 		return exportCursorPosition{}, errors.WithStack(ErrInvalidExportCursor)
 	}
-	return exportCursorPosition{key: key, commitTS: commitTS, tag: tag, hasKey: true}, nil
+	return exportCursorPosition{key: key, commitTS: commitTS, tag: tag, hasKey: true, logical: logical}, nil
 }
 
 // ValidateExportCursorForRange verifies that an export cursor decodes and
@@ -127,7 +144,7 @@ func ValidatePromotionCursorForRange(cursor, startKey, endKey []byte) error {
 	if !pos.hasKey {
 		return nil
 	}
-	if pos.tag != exportCursorTagEmitted {
+	if pos.logical || pos.tag != exportCursorTagEmitted {
 		return errors.WithStack(ErrInvalidExportCursor)
 	}
 	return validateExportCursorPositionForRange(pos, startKey, endKey)
@@ -157,6 +174,9 @@ func decodeExportCursorForOptions(opts ExportVersionsOptions) (exportCursorPosit
 	pos, err := decodeExportCursor(opts.Cursor)
 	if err != nil {
 		return exportCursorPosition{}, err
+	}
+	if pos.logical {
+		return exportCursorPosition{}, errExportOrderChanged
 	}
 	if err := validateExportCursorRange(opts, pos); err != nil {
 		return exportCursorPosition{}, err

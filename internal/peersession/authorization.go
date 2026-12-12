@@ -74,17 +74,50 @@ func (o *Owner) incoming(ctx context.Context, method string) (*Handle, error) {
 }
 
 func (h *Handle) validate(ctx context.Context, message Message, outbound bool) error {
+	_, err := h.validateMessage(ctx, message, outbound)
+	return err
+}
+
+// validateMessage returns the exact grant that admitted the message, if any.
+func (h *Handle) validateMessage(ctx context.Context, message Message, outbound bool) (*OwnedGrant, error) {
 	if !h.owned() {
-		return denied()
+		return nil, denied()
 	}
 	o := h.owner
 	o.mu.Lock()
 	decision := h.authorizationLocked(message, outbound)
+	var grant *OwnedGrant
+	if decision == nil && message.Traffic == Catchup {
+		grant = h.s.grant
+	}
 	o.mu.Unlock()
 	if errors.Is(decision, errCatchupRequired) {
-		return h.recheckCatchup(ctx, message, outbound)
+		return nil, h.recheckCatchup(ctx, message, outbound)
 	}
 	if decision != nil {
+		return nil, denied()
+	}
+	if grant != nil {
+		if err := h.recheckMessageGrant(ctx, message, outbound, grant); err != nil {
+			return nil, err
+		}
+	}
+	return grant, nil
+}
+
+func (h *Handle) recheckMessageGrant(ctx context.Context, message Message, outbound bool, grant *OwnedGrant) error {
+	owned, cancel := boundContext(ctx, h.s.ctx)
+	defer cancel()
+	if err := h.recheckOwnedGrant(owned, *grant); err != nil {
+		if owned.Err() == nil {
+			h.Close()
+		}
+		return denied()
+	}
+	o := h.owner
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if owned.Err() != nil || h.s.grant != grant || h.authorizationLocked(message, outbound) != nil {
 		return denied()
 	}
 	return nil
@@ -98,7 +131,18 @@ func (h *Handle) authorizationLocked(message Message, outbound bool) error {
 	if !o.validRouteLocked(h, message, outbound) {
 		return ErrDenied
 	}
+	if message.Traffic == Catchup && !grantMatchesRaftMessage(h.s.grant, message) {
+		return ErrDenied
+	}
 	return o.authorizeLocked(h.s, message.Traffic)
+}
+
+func grantMatchesRaftMessage(grant *OwnedGrant, message Message) bool {
+	if grant == nil || grant.Claims.AddedIndex == 0 {
+		return true
+	}
+	return message.RaftTerm == grant.Claims.LeaderTerm &&
+		(message.SnapshotIndex == 0 || message.SnapshotIndex >= grant.Claims.AddedIndex)
 }
 
 func (h *Handle) recheckCatchup(ctx context.Context, message Message, outbound bool) error {
@@ -151,13 +195,15 @@ func (o *Owner) authorizeTrafficLocked(s *session, g Group, traffic Traffic) err
 	case Probe:
 		return nil
 	case Catchup:
-		return o.needsCatchupLocked(g)
+		return o.authorizeCatchupLocked(s, g)
 	case Replication:
 		return o.authorizeReplicationLocked(s, g)
 	case Vote, PolicyControl:
 		return requireVoters(s, g, IdentityReady)
 	case Registration:
 		return requireMembers(s, g)
+	case LearnerCompletion:
+		return authorizeLearnerCompletion(s, g)
 	case Control, Data:
 		return requireActivated(s, g, traffic)
 	default:
@@ -165,10 +211,31 @@ func (o *Owner) authorizeTrafficLocked(s *session, g Group, traffic Traffic) err
 	}
 }
 
+func authorizeLearnerCompletion(s *session, g Group) error {
+	local, remote := s.binding.Local, s.binding.Remote
+	if g.Stage >= ControlReady && g.Floor.ActivationIndex != 0 && intactMembers(s, g) &&
+		((learner(local, g) && voter(remote, g)) || (voter(local, g) && learner(remote, g))) {
+		return nil
+	}
+	return ErrDenied
+}
+
+func (o *Owner) authorizeCatchupLocked(s *session, g Group) error {
+	if o.grants == nil {
+		return o.needsCatchupLocked(g)
+	}
+	if s.grant == nil {
+		return ErrDenied
+	}
+	return nil
+}
+
 func (o *Owner) authorizeReplicationLocked(s *session, g Group) error {
 	if intactVoters(s, g) {
 		return nil
 	}
+	// Retain the validation-only fallback for legacy callers. An owned grant
+	// is usable only when the trusted decoder classified the payload as Catchup.
 	return o.needsCatchupLocked(g)
 }
 

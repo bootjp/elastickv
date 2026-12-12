@@ -161,7 +161,11 @@ func (p *engineStoragePipeline) executePipelineConfiguration(task *pipelineTask,
 	if err != nil {
 		return err
 	}
-	if err := recordNamespaceConfiguration(task.configEnv.fsm, plan.index, plan.confState); err != nil {
+	fsm := task.configEnv.fsm
+	clear := (&Engine{fsm: fsm}).deliverApplyIdentity(*entry, entry.GetData())
+	err = recordNamespaceConfigurationWithPromotion(fsm, plan.index, plan.confState, plan.promotion)
+	clear()
+	if err != nil {
 		return err
 	}
 	request := pipelineConfigurationRequest{task: task, plan: plan}
@@ -343,8 +347,8 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	plan.skipPersistence = e.currentConfigIndex() >= plan.index
-	plan.capture = plan.index >= e.applied && plan.index > snapshotIndex
+	plan.skipPersistence = e.currentConfigIndex() >= plan.index || e.stageStartupReplayPeers(plan.configApplyPlan)
+	plan.capture = e.shouldCapturePipelineConfiguration(plan.index, snapshotIndex)
 	if plan.capture {
 		captured, err := e.newPipelineSnapshotPlan(nil)
 		if err != nil {
@@ -358,6 +362,10 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 	}
 	e.storagePipeline.configuration = plan
 	return plan, e.foldPipelineReady()
+}
+
+func (e *Engine) shouldCapturePipelineConfiguration(index, snapshotIndex uint64) bool {
+	return index >= e.applied && index > snapshotIndex && e.startupReplayCleanup == nil
 }
 
 func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationRequest) error {
@@ -410,7 +418,7 @@ func runPipelineConfigurationDisk(p *engineStoragePipeline, env pipelineConfigur
 			return errors.WithStack(err)
 		}
 		if request.plan.snapshotPlan != nil {
-			_ = request.plan.snapshotPlan.files.purge(env)
+			_ = request.plan.snapshotPlan.files.purge(env, p.persist)
 		}
 		return nil
 	case pipelineConfigurationFront, pipelineConfigurationNormalPrefix, pipelineConfigurationPublish:

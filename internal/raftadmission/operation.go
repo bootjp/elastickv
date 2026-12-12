@@ -22,6 +22,11 @@ type boundPayload struct {
 	digest    [32]byte
 }
 
+type activationDeclaration struct {
+	group  uint64
+	digest [32]byte
+}
+
 type Operation struct {
 	owner              *Arbiter
 	kind               Kind
@@ -34,6 +39,7 @@ type Operation struct {
 	cancel             context.CancelFunc
 	permission         uint64
 	rotationRecipe     raftbootstrap.Digest
+	mvccActivation     *activationDeclaration
 	snapshot           map[uint64]uint64
 	used               map[uint64]bool
 	peer               *peersession.Receipt
@@ -79,17 +85,51 @@ func (a *Arbiter) Begin(ctx context.Context, kind Kind) (context.Context, *Opera
 		return nil, nil, err
 	}
 	peer := peersession.CapturedReceipt(ctx)
-	if err := a.validatePeerLocked(ctx, peer); err != nil {
+	if err := a.validateBeginPeerLocked(ctx, kind, peer); err != nil {
 		return nil, nil, err
 	}
 	return a.newOperationLocked(ctx, kind, id, ancestor, peer)
 }
 
-func validBegin(ctx context.Context, kind Kind) bool {
-	return ctx != nil && ctx.Err() == nil && validKind(kind) && kind != Rotation
+// BeginMVCCActivation owns one exact, locally authorized activation. The
+// watcher checks the signed approvals before supplying the plaintext here;
+// final-payload inspection checks the lane and scope after any encryption.
+func (a *Arbiter) BeginMVCCActivation(ctx context.Context, group uint64, plaintext []byte) (context.Context, *Operation, error) {
+	if ctx == nil || ctx.Err() != nil || len(plaintext) == 0 || operationFrom(ctx) != nil ||
+		peersession.CapturedReceipt(ctx) != nil {
+		return nil, nil, errors.WithStack(ErrClosed)
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	declaration := activationDeclaration{group: group, digest: sha256.Sum256(plaintext)}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.kindReadyLocked(MVCCActivation, group) {
+		return nil, nil, errors.WithStack(ErrClosed)
+	}
+	owned, op, err := a.newOperationLocked(ctx, MVCCActivation, id, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	op.mvccActivation = &declaration
+	a.markUsedLocked(op, group)
+	return owned, op, nil
 }
 
-func validKind(kind Kind) bool { return kind >= Data && kind <= Maintenance }
+func (a *Arbiter) validateBeginPeerLocked(ctx context.Context, kind Kind, peer *peersession.Receipt) error {
+	if kind == LearnerCompletion && (peer == nil || peer.Message().Traffic != peersession.LearnerCompletion) {
+		return errors.WithStack(ErrClosed)
+	}
+	return a.validatePeerLocked(ctx, peer)
+}
+
+func validBegin(ctx context.Context, kind Kind) bool {
+	return ctx != nil && ctx.Err() == nil && validKind(kind) && kind != Rotation && kind != MVCCActivation
+}
+
+func validKind(kind Kind) bool { return kind >= Data && kind <= MVCCActivation }
 
 func (a *Arbiter) newOperationLocked(ctx context.Context, kind Kind, id [16]byte, ancestor *Operation, peer *peersession.Receipt) (context.Context, *Operation, error) {
 	// Parent cancellation enters A before canceling the owned context. A
@@ -151,6 +191,9 @@ func (a *Arbiter) validatePeerLocked(ctx context.Context, peer *peersession.Rece
 }
 
 func allowedChild(parent, child Kind) bool {
+	if child == MVCCActivation {
+		return false
+	}
 	if parent == child {
 		return true
 	}
@@ -165,7 +208,7 @@ func allowedChild(parent, child Kind) bool {
 		return child == Recovery
 	case Rotation:
 		return slices.Contains([]Kind{Registration, Control, Recovery}, child)
-	case Recovery:
+	case Recovery, LearnerCompletion, MVCCActivation:
 		return false
 	default:
 		return false
@@ -177,7 +220,7 @@ func (a *Arbiter) kindReadyLocked(kind Kind, id uint64) bool {
 	switch kind {
 	case Data, Maintenance:
 		return a.allDataReadyLocked()
-	case Control, Catalog, Allocator, HLC:
+	case Control, Catalog, Allocator, HLC, LearnerCompletion, MVCCActivation:
 		return stage >= peersession.ControlReady
 	case Registration, Recovery:
 		return stage >= peersession.IdentityReady
@@ -206,20 +249,25 @@ func (a *Arbiter) validateLocked(op *Operation, id uint64) error {
 }
 
 func (a *Arbiter) validateWithHeldPeerLocked(op *Operation, id uint64, held *peersession.Receipt) error {
+	if op != nil && op.mvccActivation != nil && id != op.mvccActivation.group {
+		return errors.WithStack(ErrClosed)
+	}
 	g := a.groups[id]
 	if !a.operationLiveLocked(op) || g == nil || op.snapshot[id] != g.generation ||
 		!a.kindReadyLocked(op.kind, id) {
 		return errors.WithStack(ErrStale)
 	}
-	if op.peer != nil && op.peer != held {
-		if err := op.peer.WithAdmission(op.ctx, func() error { return nil }); err != nil {
-			return errors.WithStack(ErrStale)
-		}
+	if !op.peerAdmitted(held) {
+		return errors.WithStack(ErrStale)
 	}
 	if op.ancestor != nil {
 		return a.validateWithHeldPeerLocked(op.ancestor, id, held)
 	}
 	return nil
+}
+
+func (op *Operation) peerAdmitted(held *peersession.Receipt) bool {
+	return op.peer == nil || op.peer == held || op.peer.WithAdmission(op.ctx, func() error { return nil }) == nil
 }
 
 func (a *Arbiter) operationLiveLocked(op *Operation) bool {
@@ -305,7 +353,7 @@ func (a *Arbiter) BindProposal(ctx context.Context, id uint64, payload []byte) (
 	if inspection.ProjectionGeneration != 0 && inspection.ProjectionGeneration != op.permission {
 		return nil, errors.WithStack(ErrStale)
 	}
-	if err := registrationDeclarationMatches(op, inspection.PlaintextDigest); err != nil {
+	if err := proposalDeclarationMatches(op, id, inspection.PlaintextDigest); err != nil {
 		return nil, err
 	}
 	a.markUsedLocked(op, id)
@@ -322,26 +370,42 @@ func (a *Arbiter) inspectProposal(op *Operation, id uint64, payload []byte) (Pay
 	return PayloadInspection{PlaintextDigest: sha256.Sum256(payload)}, nil
 }
 
-func registrationDeclarationMatches(op *Operation, plain raftbootstrap.Digest) error {
+func proposalDeclarationMatches(op *Operation, group uint64, plain raftbootstrap.Digest) error {
+	if op.mvccActivation != nil && op.mvccActivation.digest != plain {
+		return errors.WithStack(ErrClosed)
+	}
 	if op.peer == nil {
 		return nil
 	}
 	message := op.peer.Message()
-	if op.kind == Registration {
-		if message.Traffic != peersession.Registration || message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
-			return errors.WithStack(ErrClosed)
-		}
-	} else if message.Traffic == peersession.Registration {
+	if op.kind == LearnerCompletion || message.Traffic == peersession.LearnerCompletion {
+		return matchProposalDeclaration(op.kind == LearnerCompletion && message.Group == group, message, peersession.LearnerCompletion, plain)
+	}
+	if op.kind == Registration || message.Traffic == peersession.Registration {
+		return matchProposalDeclaration(op.kind == Registration, message, peersession.Registration, plain)
+	}
+	return nil
+}
+
+func matchProposalDeclaration(kindMatches bool, message peersession.Message, traffic peersession.Traffic, plain raftbootstrap.Digest) error {
+	if !kindMatches || message.Traffic != traffic || message.Declaration == (raftbootstrap.Digest{}) || message.Declaration != plain {
 		return errors.WithStack(ErrClosed)
 	}
 	return nil
+}
+
+func (a *Arbiter) operationRootGroup(op *Operation) uint64 {
+	if op != nil && op.mvccActivation != nil {
+		return op.mvccActivation.group
+	}
+	return a.config.DefaultGroup
 }
 
 func (a *Arbiter) ValidateResult(ctx context.Context) error {
 	op := operationFrom(ctx)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.validateLocked(op, a.config.DefaultGroup); err != nil {
+	if err := a.validateLocked(op, a.operationRootGroup(op)); err != nil {
 		return err
 	}
 	for id := range op.used {
@@ -361,7 +425,7 @@ func (op *Operation) Go(action func(context.Context)) error {
 	a := op.owner
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.validateLocked(op, a.config.DefaultGroup); err != nil {
+	if err := a.validateLocked(op, a.operationRootGroup(op)); err != nil {
 		return err
 	}
 	if op.retiring {
@@ -387,7 +451,7 @@ func (op *Operation) Finish() error {
 	op.stopParent()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	err := a.validateLocked(op, a.config.DefaultGroup)
+	err := a.validateLocked(op, a.operationRootGroup(op))
 	if err == nil {
 		for id := range op.used {
 			if err = a.validateLocked(op, id); err != nil {

@@ -8,7 +8,9 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
+	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"golang.org/x/time/rate"
 )
 
@@ -31,7 +33,10 @@ func (e *Engine) deferSnapshotForNewMember(msg raftpb.Message) bool {
 		e.snapshotDemandByPeer = make(map[uint64]uint64)
 	}
 	e.snapshotDemandByPeer[to] = max(e.snapshotDemandByPeer[to], e.currentConfigIndex())
-	e.deferReadyDispatchReport(dispatchReport{to: to, msgType: raftpb.MsgSnap})
+	attempt := e.beginSnapshotDispatch(msg)
+	if attempt.sequence != 0 || e.rawNode == nil {
+		e.deferReadyDispatchReport(snapshotOutcome(msg, attempt))
+	}
 	return true
 }
 
@@ -42,6 +47,91 @@ func (e *Engine) hasSnapshotDemand(snapshotIndex uint64) bool {
 		}
 	}
 	return len(e.snapshotDemandByPeer) != 0
+}
+
+func (e *Engine) reloadLearnerSnapshotDemand() error {
+	if e.rawNode == nil || !hasMVCCWALJournal(e.persist) {
+		return nil
+	}
+	status := e.rawNode.BasicStatus()
+	if status.RaftState != etcdraft.StateLeader || status.GetTerm() == e.learnerRequestTerm {
+		return nil
+	}
+	aware, ok := e.fsm.(raftengine.LearnerSnapshotConfigurationAware)
+	if !ok {
+		return nil
+	}
+	requests, err := aware.PendingLearnerSnapshots(context.Background())
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	e.learnerRequests = requests
+	e.recordLearnerSnapshotDemand(requests)
+	e.learnerRequestTerm = status.GetTerm()
+	return nil
+}
+
+func (e *Engine) recordLearnerSnapshotDemand(requests []raftengine.LearnerSnapshotRequest) {
+	for _, request := range requests {
+		if !e.isLearnerNode[request.Peer] {
+			continue
+		}
+		if e.snapshotDemandByPeer == nil {
+			e.snapshotDemandByPeer = make(map[uint64]uint64)
+		}
+		if e.snapshotMemberSince == nil {
+			e.snapshotMemberSince = make(map[uint64]uint64)
+		}
+		e.snapshotDemandByPeer[request.Peer] = max(e.snapshotDemandByPeer[request.Peer], request.Minimum)
+		e.snapshotMemberSince[request.Peer] = max(e.snapshotMemberSince[request.Peer], request.AddedIndex)
+	}
+}
+
+type learnerSnapshotSend struct {
+	term          uint64
+	participation [32]byte
+	time          time.Time
+}
+
+func (e *Engine) sendPendingLearnerSnapshots(available uint64) error {
+	if e.rawNode == nil || len(e.learnerRequests) == 0 {
+		return nil
+	}
+	status := e.rawNode.BasicStatus()
+	if status.RaftState != etcdraft.StateLeader || status.GetTerm() != e.learnerRequestTerm {
+		return nil
+	}
+	now := time.Now()
+	for _, request := range e.learnerRequests {
+		if !e.shouldSendLearnerSnapshot(request, available, status.GetTerm(), now) {
+			continue
+		}
+		if err := e.requestLearnerSnapshot(request, status.GetTerm(), now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) shouldSendLearnerSnapshot(request raftengine.LearnerSnapshotRequest, available, term uint64, now time.Time) bool {
+	if request.Minimum > available || !e.isLearnerNode[request.Peer] || e.snapshotMemberSince[request.Peer] != request.AddedIndex {
+		return false
+	}
+	sent := e.learnerSnapshotSends[request.Peer]
+	return sent.term != term || sent.participation != request.Participation || now.Sub(sent.time) >= snapshotTransferRetryDelay
+}
+
+func (e *Engine) requestLearnerSnapshot(request raftengine.LearnerSnapshotRequest, term uint64, now time.Time) error {
+	return e.withNative(context.Background(), nil, func() error {
+		if !e.rawNode.RequestLearnerSnapshot(request.Peer, request.Minimum) {
+			return nil
+		}
+		if e.learnerSnapshotSends == nil {
+			e.learnerSnapshotSends = make(map[uint64]learnerSnapshotSend)
+		}
+		e.learnerSnapshotSends[request.Peer] = learnerSnapshotSend{term: term, participation: request.Participation, time: now}
+		return nil
+	})
 }
 
 func (e *Engine) snapshotCanReachMember(conf *raftpb.ConfState, to uint64) bool {
@@ -146,6 +236,18 @@ func (e *Engine) snapshotContextForTerm(term uint64) context.Context {
 func (e *Engine) recordSnapshotMemberChanges(index uint64, previous, current *raftpb.ConfState) {
 	before := namespaceApplyMembers(confStateValue(previous))
 	after := namespaceApplyMembers(confStateValue(current))
+	e.pruneSnapshotMembers(after)
+	for _, id := range after {
+		if !slices.Contains(before, id) {
+			if e.snapshotMemberSince == nil {
+				e.snapshotMemberSince = make(map[uint64]uint64)
+			}
+			e.snapshotMemberSince[id] = index
+		}
+	}
+}
+
+func (e *Engine) pruneSnapshotMembers(after []uint64) {
 	for id := range e.snapshotMemberSince {
 		if !slices.Contains(after, id) {
 			delete(e.snapshotMemberSince, id)
@@ -156,14 +258,72 @@ func (e *Engine) recordSnapshotMemberChanges(index uint64, previous, current *ra
 			delete(e.snapshotDemandByPeer, id)
 		}
 	}
-	for _, id := range after {
-		if !slices.Contains(before, id) {
-			if e.snapshotMemberSince == nil {
-				e.snapshotMemberSince = make(map[uint64]uint64)
-			}
-			e.snapshotMemberSince[id] = index
+	for id := range e.snapshotAttempts {
+		if !slices.Contains(after, id) {
+			delete(e.snapshotAttempts, id)
 		}
 	}
+	for id := range e.learnerSnapshotSends {
+		if !slices.Contains(after, id) {
+			delete(e.learnerSnapshotSends, id)
+		}
+	}
+}
+
+type snapshotDispatchAttempt struct {
+	sequence, term, index, memberSince uint64
+}
+
+func snapshotOutcome(msg raftpb.Message, attempt snapshotDispatchAttempt) dispatchReport {
+	return dispatchReport{to: msg.GetTo(), msgType: raftpb.MsgSnap, attempt: attempt}
+}
+
+// beginSnapshotDispatch is on the RawNode owner. The immutable result identity
+// travels with the queued request, including local failures before transport.
+func (e *Engine) beginSnapshotDispatch(msg raftpb.Message) snapshotDispatchAttempt {
+	if msg.GetType() != raftpb.MsgSnap || e.rawNode == nil {
+		return snapshotDispatchAttempt{}
+	}
+	peer, index := msg.GetTo(), msg.GetSnapshot().GetMetadata().GetIndex()
+	attempt := snapshotDispatchAttempt{term: msg.GetTerm(), index: index, memberSince: e.snapshotMemberSince[peer]}
+	if !e.snapshotDispatchStillPending(peer, attempt) {
+		return snapshotDispatchAttempt{}
+	}
+	previous := e.snapshotAttempts[peer]
+	attempt.sequence = previous.sequence
+	if attempt.sequence != 0 && attempt == previous {
+		return snapshotDispatchAttempt{}
+	}
+	e.nextSnapshotAttempt++
+	attempt.sequence = e.nextSnapshotAttempt
+	if e.snapshotAttempts == nil {
+		e.snapshotAttempts = make(map[uint64]snapshotDispatchAttempt)
+	}
+	e.snapshotAttempts[peer] = attempt
+	return attempt
+}
+
+func (e *Engine) snapshotDispatchStillPending(peer uint64, attempt snapshotDispatchAttempt) bool {
+	status := e.rawNode.BasicStatus()
+	if status.RaftState != etcdraft.StateLeader || status.GetTerm() != attempt.term ||
+		e.snapshotMemberSince[peer] != attempt.memberSince {
+		return false
+	}
+	waiting := false
+	e.rawNode.WithProgress(func(id uint64, _ etcdraft.ProgressType, progress tracker.Progress) {
+		if id == peer {
+			waiting = progress.State == tracker.StateSnapshot && progress.PendingSnapshot == attempt.index
+		}
+	})
+	return waiting
+}
+
+func (e *Engine) consumeSnapshotDispatchAttempt(report dispatchReport) bool {
+	if report.attempt.sequence == 0 || e.snapshotAttempts[report.to] != report.attempt {
+		return false
+	}
+	delete(e.snapshotAttempts, report.to)
+	return e.snapshotDispatchStillPending(report.to, report.attempt)
 }
 
 func snapshotTermContext(ctx, leadership context.Context) (context.Context, func()) {

@@ -67,6 +67,7 @@ type restoreConfig struct {
 	expectGroupID                uint64
 	expectCluster                string
 	allowLegacySourceClusterless bool
+	approvedCatalogPayloadSHA256 string
 }
 
 func main() {
@@ -176,6 +177,8 @@ func parseRestoreFlags(argv []string) (*restoreConfig, error) {
 			"records the group, so the wrong group's FSM would start under this group's identity.")
 	fs.BoolVar(&cfg.allowLegacySourceClusterless, "allow-legacy-source-clusterless", false,
 		"allow an older nonzero-group manifest without source_cluster; source identity cannot be verified")
+	fs.StringVar(&cfg.approvedCatalogPayloadSHA256, "approve-catalog-payload-sha256", "",
+		"Independent SHA-256 approval for legacy catalog plaintext that resembles encrypted data")
 	if err := fs.Parse(argv); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -309,6 +312,7 @@ func runRestore(ctx context.Context, cfg *restoreConfig, logger *slog.Logger) (r
 		ExpectGroupID:                &cfg.expectGroupID,
 		ExpectSourceCluster:          cfg.expectCluster,
 		AllowLegacySourceClusterless: cfg.allowLegacySourceClusterless,
+		ApprovedCatalogPayloadSHA256: cfg.approvedCatalogPayloadSHA256,
 	})
 	if err != nil {
 		return errors.Wrap(err, "restore physical snapshot")

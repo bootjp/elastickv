@@ -143,7 +143,7 @@ func (s *pebbleStore) applyTargetStagedReadiness(state TargetStagedReadinessStat
 
 	batch := s.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if err := stageTargetReadinessGuard(batch, state, appliedIndex, writeAppliedIndex); err != nil {
+	if err := s.keys.stageTargetReadinessGuard(batch, state, appliedIndex, writeAppliedIndex); err != nil {
 		return err
 	}
 
@@ -170,12 +170,12 @@ func (s *pebbleStore) applyTargetStagedReadiness(state TargetStagedReadinessStat
 	return nil
 }
 
-func stageTargetReadinessGuard(batch *pebble.Batch, state TargetStagedReadinessState, appliedIndex uint64, writeAppliedIndex bool) error {
-	if err := batch.Set(migrationReadyKey(state.JobID), encodeTargetStagedReadinessState(state), nil); err != nil {
+func (f pebbleKeyFormat) stageTargetReadinessGuard(batch *pebble.Batch, state TargetStagedReadinessState, appliedIndex uint64, writeAppliedIndex bool) error {
+	if err := batch.Set(f.meta(migrationReadyKey(state.JobID)), encodeTargetStagedReadinessState(state), nil); err != nil {
 		return errors.WithStack(err)
 	}
 	if writeAppliedIndex {
-		return setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex)
+		return setPebbleUint64InBatch(batch, f.meta(metaAppliedIndexBytes), appliedIndex)
 	}
 	return nil
 }
@@ -191,8 +191,8 @@ func (s *pebbleStore) MigrationTargetReadinessStates(ctx context.Context) ([]Tar
 
 func (s *pebbleStore) loadPebbleTargetReadinessStatesFromDB() ([]TargetStagedReadinessState, error) {
 	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte(migrationReadyPrefix),
-		UpperBound: PrefixScanEnd([]byte(migrationReadyPrefix)),
+		LowerBound: s.keys.meta([]byte(migrationReadyPrefix)),
+		UpperBound: PrefixScanEnd(s.keys.meta([]byte(migrationReadyPrefix))),
 	})
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -201,7 +201,7 @@ func (s *pebbleStore) loadPebbleTargetReadinessStatesFromDB() ([]TargetStagedRea
 
 	var out []TargetStagedReadinessState
 	for valid := iter.First(); valid; valid = iter.Next() {
-		if !isTargetReadinessRecordKey(iter.Key()) {
+		if !isTargetReadinessRecordKey(s.keys.rawMetadata(iter.Key())) {
 			continue
 		}
 		state, ok := decodeTargetStagedReadinessState(iter.Value())

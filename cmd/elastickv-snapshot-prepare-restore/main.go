@@ -50,16 +50,17 @@ const (
 )
 
 type config struct {
-	inputPath               string
-	encodeInfoPath          string
-	dataDir                 string
-	index                   uint64
-	term                    uint64
-	peerCSV                 string
-	targetClusterID         string
-	freshCluster            bool
-	allowMissingClusterID   bool
-	allowUnverifiedSelfTest bool
+	inputPath                    string
+	encodeInfoPath               string
+	dataDir                      string
+	index                        uint64
+	term                         uint64
+	peerCSV                      string
+	targetClusterID              string
+	freshCluster                 bool
+	allowMissingClusterID        bool
+	allowUnverifiedSelfTest      bool
+	approvedCatalogPayloadSHA256 string
 }
 
 func main() {
@@ -123,6 +124,8 @@ func parseFlags(argv []string) (*config, error) {
 	fs.StringVar(&cfg.targetClusterID, "target-cluster-id", "", "Expected target cluster_id for non-fresh restores")
 	fs.BoolVar(&cfg.freshCluster, "fresh-cluster", false, "Allow restoring into a brand-new cluster with no target cluster_id yet")
 	fs.BoolVar(&cfg.allowMissingClusterID, "allow-missing-cluster-id", false, "Allow ENCODE_INFO without manifest_cluster_id")
+	fs.StringVar(&cfg.approvedCatalogPayloadSHA256, "approve-catalog-payload-sha256", "",
+		"Independent SHA-256 approval for legacy catalog plaintext that resembles encrypted data")
 	fs.BoolVar(&cfg.allowUnverifiedSelfTest, "allow-unverified-self-test", false, "Allow ENCODE_INFO where encoder self-test did not run")
 	if err := fs.Parse(argv); err != nil {
 		return nil, errors.WithStack(err)
@@ -172,13 +175,14 @@ func prepare(cfg *config, logger *slog.Logger) error {
 		return err
 	}
 	result, err := etcd.PrepareExternalSnapshotRestore(etcd.ExternalSnapshotRestoreOptions{
-		InputFSMPath:          cfg.inputPath,
-		DataDir:               cfg.dataDir,
-		Index:                 cfg.index,
-		Term:                  cfg.term,
-		Peers:                 peers,
-		SnapshotCeilingMs:     snapshotCeilingMs,
-		ExpectedPayloadSHA256: info.OutputFSMSHA256,
+		InputFSMPath:                 cfg.inputPath,
+		DataDir:                      cfg.dataDir,
+		Index:                        cfg.index,
+		Term:                         cfg.term,
+		Peers:                        peers,
+		SnapshotCeilingMs:            snapshotCeilingMs,
+		ExpectedPayloadSHA256:        info.OutputFSMSHA256,
+		ApprovedCatalogPayloadSHA256: cfg.approvedCatalogPayloadSHA256,
 	})
 	if err != nil {
 		return errors.Wrap(err, "prepare external snapshot restore")

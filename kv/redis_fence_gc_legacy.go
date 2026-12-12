@@ -45,14 +45,7 @@ func (f *kvFSM) applyLegacyRedisFenceGC(ctx context.Context, st redisFenceGCStor
 		receipt, err = legacy.StageLegacyRedisFenceGC(tx, *cmd.Legacy)
 		return errors.WithStack(err)
 	})
-	switch {
-	case err == nil:
-		return receipt
-	case errors.Is(err, ErrRedisFenceGCUnsafe), errors.Is(err, store.ErrInvalidRedisFenceGCBatch):
-		return errors.WithStack(err)
-	default:
-		return haltErr(errors.Wrap(errors.Mark(err, ErrRaftEntryApply), "apply legacy Redis fence retirement"))
-	}
+	return redisFenceGCApplyResult(receipt, err, "apply legacy Redis fence retirement")
 }
 
 func (f *kvFSM) legacyRedisFenceApplyBoundaryMatches(batch store.LegacyRedisFenceBatch) bool {

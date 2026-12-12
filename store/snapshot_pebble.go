@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"sync"
@@ -21,17 +22,20 @@ import (
 //	will fall through to the legacy-gob restore path and surface as a gob
 //	decode error.
 var pebbleSnapshotMagic = [8]byte{'E', 'K', 'V', 'P', 'B', 'B', 'L', '1'}
+var pebbleSnapshotV2Magic = [8]byte{'E', 'K', 'V', 'P', 'B', 'B', 'L', '2'}
 
 type pebbleSnapshot struct {
 	snapshot     *pebble.Snapshot
+	keys         pebbleKeyFormat
 	lastCommitTS uint64
 	once         sync.Once
 	err          error
 }
 
-func newPebbleSnapshot(snapshot *pebble.Snapshot, lastCommitTS uint64) Snapshot {
+func (f pebbleKeyFormat) newSnapshot(snapshot *pebble.Snapshot, lastCommitTS uint64) Snapshot {
 	return &pebbleSnapshot{
 		snapshot:     snapshot,
+		keys:         f,
 		lastCommitTS: lastCommitTS,
 	}
 }
@@ -45,16 +49,43 @@ func (s *pebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 		return 0, errors.New("snapshot is not available")
 	}
 	cw := &countingWriter{w: w}
-	if _, err := cw.Write(pebbleSnapshotMagic[:]); err != nil {
+	magic := pebbleSnapshotMagic
+	if s.keys == pebbleMemComparableKeys {
+		magic = pebbleSnapshotV2Magic
+	}
+	if _, err := cw.Write(magic[:]); err != nil {
 		return cw.n, errors.WithStack(err)
+	}
+	if s.keys == pebbleMemComparableKeys {
+		err := s.writeMemComparablePayload(cw)
+		return cw.n, err
 	}
 	if err := binary.Write(cw, binary.LittleEndian, s.lastCommitTS); err != nil {
 		return cw.n, errors.WithStack(err)
 	}
-	if err := writePebbleSnapshotEntries(s.snapshot, cw); err != nil {
+	if err := s.keys.writePebbleSnapshotEntries(s.snapshot, cw); err != nil {
 		return cw.n, err
 	}
 	return cw.n, nil
+}
+
+// Zero key length terminates the v2 stream. Include that marker and
+// the watermark in the checksum so ending on a row boundary cannot publish
+// an incomplete snapshot.
+func (s *pebbleSnapshot) writeMemComparablePayload(w io.Writer) error {
+	sum := sha256.New()
+	body := io.MultiWriter(w, sum)
+	if err := binary.Write(body, binary.LittleEndian, s.lastCommitTS); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := s.keys.writePebbleSnapshotEntries(s.snapshot, body); err != nil {
+		return err
+	}
+	if err := binary.Write(body, binary.LittleEndian, uint64(0)); err != nil {
+		return errors.WithStack(err)
+	}
+	_, err := w.Write(sum.Sum(nil))
+	return errors.WithStack(err)
 }
 
 func (s *pebbleSnapshot) Close() error {
@@ -70,7 +101,7 @@ func (s *pebbleSnapshot) Close() error {
 	return s.err
 }
 
-func writePebbleSnapshotEntries(snap *pebble.Snapshot, w io.Writer) error {
+func (f pebbleKeyFormat) writePebbleSnapshotEntries(snap *pebble.Snapshot, w io.Writer) error {
 	iter, err := snap.NewIter(nil)
 	if err != nil {
 		return errors.WithStack(err)
@@ -78,7 +109,7 @@ func writePebbleSnapshotEntries(snap *pebble.Snapshot, w io.Writer) error {
 
 	for iter.First(); iter.Valid(); iter.Next() {
 		k := iter.Key()
-		v := snapshotRetentionValue(k, iter.Value())
+		v := f.snapshotRetentionValue(k, iter.Value())
 
 		if err := binary.Write(w, binary.LittleEndian, uint64(len(k))); err != nil {
 			_ = iter.Close()

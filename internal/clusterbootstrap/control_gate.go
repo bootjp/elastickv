@@ -40,6 +40,9 @@ func HandleBootstrapStartupControl(ctx context.Context, token string, admission 
 	if receipt.Message().Traffic == peersession.PolicyControl {
 		kind = raftadmission.Recovery
 	}
+	if receipt.Message().Traffic == peersession.LearnerCompletion {
+		kind = raftadmission.LearnerCompletion
+	}
 	if admission == nil || next == nil {
 		return nil, true, errors.WithStack(status.Error(codes.Unavailable, "startup control admission is unavailable"))
 	}
@@ -117,8 +120,12 @@ func ValidateBootstrapStartupControl(ctx context.Context, token, method string, 
 }
 
 func BootstrapStartupTokenMatches(ctx context.Context, token string) bool {
+	return bootstrapTokenMatches(ctx, BootstrapControlHeader, token)
+}
+
+func bootstrapTokenMatches(ctx context.Context, header, token string) bool {
 	md, _ := metadata.FromIncomingContext(ctx)
-	values := md.Get(BootstrapControlHeader)
+	values := md.Get(header)
 	if token == "" || len(values) != 1 || values[0] == "" {
 		return false
 	}

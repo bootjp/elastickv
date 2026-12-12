@@ -56,7 +56,8 @@ const (
 // Group is an owner-published projection, NOT a received peer assertion. Every
 // update revokes old sessions before publishing the new generation. A default
 // Pending/Stage keeps restricted traffic closed. Configuration comes from the
-// locally recovered applied roster, never the provisioned prospective roster.
+// locally recovered applied roster or the independently accepted baseline
+// used while waiting for the first snapshot.
 // Group.Pending concerns local journal/publication reconciliation. A replicated
 // learner reservation does not stop voter replication: the candidate transition
 // is checked separately by CatchupStatus.Pending.
@@ -84,6 +85,7 @@ const (
 	Control
 	Data
 	PolicyControl // Identity-lane activation/reconfiguration, no user timestamps.
+	LearnerCompletion
 )
 
 // Message must be decoded from the actual payload by a trusted method adapter.
@@ -93,10 +95,12 @@ type Message struct {
 	Group    uint64
 	From, To uint64
 	Traffic  Traffic
-	// Declaration seals the canonical Registration Raft entry (including opcode)
-	// for exact identity/epoch revalidation. Other traffic leaves it zero.
+	// Declaration seals the canonical Raft entry for registration or learner
+	// completion. Other traffic leaves it zero.
 	// It is derived by a trusted decoder, never RPC metadata.
 	Declaration raftbootstrap.Digest
+	// RaftTerm and SnapshotIndex are decoded from the native Raft header.
+	RaftTerm, SnapshotIndex uint64
 }
 
 type Decoder func(any) (Message, error)
@@ -163,11 +167,12 @@ func decodersForStream(h *Handle, m Method) (Method, error) {
 // Binding is minted from the accepted physical connection and its transcript.
 // It is supplied TO the trusted authorizer, not accepted from an RPC caller.
 type Binding struct {
-	Session               raftbootstrap.Digest
-	Group, Generation     uint64
-	Local, Remote         Node
-	LocalBoot, RemoteBoot Nonce
-	Configuration, Policy raftbootstrap.Digest
+	Session                           raftbootstrap.Digest
+	Group, Generation                 uint64
+	Local, Remote                     Node
+	LocalBoot, RemoteBoot             Nonce
+	Configuration, Policy             raftbootstrap.Digest
+	RemoteConfiguration, RemotePolicy raftbootstrap.Digest
 }
 
 type GrantPhase uint8
@@ -196,6 +201,53 @@ type CatchupAuthorizer interface {
 	Recheck(context.Context, Binding) (CatchupStatus, error)
 }
 
+// GrantAttempt binds runtime request and grant records to one TLS transcript.
+type GrantAttempt struct {
+	Binding
+	Leader, Candidate Node
+	Challenge         Nonce
+}
+
+// GrantClaims are verified facts about the signed grant G and applied-add D.
+type GrantClaims struct {
+	LeaderTerm, Barrier uint64
+	AppliedAdd          raftbootstrap.Digest
+	AddedIndex          uint64
+	Participation       [32]byte
+}
+
+// OwnedGrant identifies the exact exchange bytes and their verified scope.
+// Digest is SHA-256 of the opaque grant envelope (including G and D).
+type OwnedGrant struct {
+	GrantAttempt
+	LeaderNonce Nonce
+	Claims      GrantClaims
+	Digest      raftbootstrap.Digest
+}
+
+// GrantAuthorizer is the trusted runtime policy owner. IssueGrant must fence
+// leadership and the candidate against current applied state. AcceptGrant must
+// verify G, D and their binding to the exact request, nonces and TLS transcript.
+// When a prejoin candidate is absent from the trusted configuration, both
+// RequestGrant and AcceptGrant must bind it to independently recovered local enrollment.
+// RecheckGrant validates the same owned grant against locally current authority,
+// including before confirmation. It may run concurrently on active streams.
+// All callbacks run outside the peer-session mutex and must honor cancellation.
+// RequestGrant returns the opaque signed epoch request. IssueGrant returns the
+// opaque envelope containing G and D. The runtime defines both record formats;
+// each must fit a single Frame, including the peer-session header and nonce.
+// The runtime must revoke the peer session before publishing any authority
+// change, using UpdateGroupProjection, SuspendGroup or RevokeGroup. Terminal
+// admission can then check the same grant under the peer-session mutex even
+// when the caller already holds the runtime's admission lock.
+type GrantAuthorizer interface {
+	AuthenticateGrant(ctx context.Context, binding Binding) error // Server-side startup credential check.
+	RequestGrant(ctx context.Context, attempt GrantAttempt) (request []byte, err error)
+	IssueGrant(ctx context.Context, attempt GrantAttempt, leaderNonce Nonce, request []byte) (grant []byte, claims GrantClaims, err error)
+	AcceptGrant(ctx context.Context, attempt GrantAttempt, leaderNonce Nonce, request, grant []byte) (GrantClaims, error)
+	RecheckGrant(ctx context.Context, grant OwnedGrant) error
+}
+
 type Config struct {
 	Local       Node
 	Provisioned []Provision
@@ -205,8 +257,9 @@ type Config struct {
 	// current applied projection. It must not publish the owner before NewOwner
 	// succeeds, and cannot be combined with Methods.
 	MethodFactory func(*Owner) ([]Method, error)
-	PublicMethods []string // Exact allowlist; all other unknown methods deny.
-	Catchup       CatchupAuthorizer
+	PublicMethods []string          // Exact allowlist; all other unknown methods deny.
+	Catchup       CatchupAuthorizer // Compatibility path for validation-only authorizers.
+	Grants        GrantAuthorizer   // Enables the owned exchange. Mutually exclusive with Catchup.
 }
 
 var (

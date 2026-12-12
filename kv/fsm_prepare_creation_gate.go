@@ -68,7 +68,7 @@ func prepareCreationPersistenceTimestamp(request *pb.Request) (uint64, error) {
 }
 
 func readPrepareEvidenceCreationGate(ctx context.Context, st store.MVCCStore) (bool, uint64, error) {
-	value, err := st.GetAt(ctx, prepareEvidenceGateKey, ^uint64(0))
+	value, err := st.GetAt(store.WithInternalControlRead(ctx, prepareEvidenceGateKey), prepareEvidenceGateKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return false, 0, nil
 	}

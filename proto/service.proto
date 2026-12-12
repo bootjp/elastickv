@@ -295,6 +295,9 @@ message RaftAdminRemoveServerRequest {
 
 message RaftAdminConfigurationChangeResponse {
   uint64 index = 1;
+  // JSON enrollment accepted by provision-mvcc-learner, present for a
+  // committed protected learner addition.
+  bytes mvcc_enrollment = 2;
 }
 
 message RaftAdminTransferLeadershipRequest {

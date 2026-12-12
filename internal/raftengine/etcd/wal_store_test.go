@@ -3,14 +3,21 @@ package etcd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestPersistReadyVoteWithoutEntries(t *testing.T) {
@@ -177,6 +184,12 @@ func TestRestoreSnapshotStateTokenFileNotFound(t *testing.T) {
 func seedWAL(t *testing.T, proposals [][]byte) string {
 	t.Helper()
 	dir := t.TempDir()
+	seedWALInDir(t, dir, proposals)
+	return dir
+}
+
+func seedWALInDir(t *testing.T, dir string, proposals [][]byte) {
+	t.Helper()
 	fsm := &testStateMachine{}
 	engine, err := Open(context.Background(), OpenConfig{
 		NodeID:       1,
@@ -192,7 +205,6 @@ func seedWAL(t *testing.T, proposals [][]byte) string {
 		require.NoError(t, err)
 	}
 	require.NoError(t, engine.Close())
-	return dir
 }
 
 // truncateInsideLastRecord scans walPath for the end of written record
@@ -268,6 +280,92 @@ func TestLoadWalStateRepairsTruncatedTail(t *testing.T) {
 	// Entries committed before the torn write must survive.
 	require.GreaterOrEqual(t, len(fsm.Applied()), 1,
 		"repair should preserve entries committed before the torn write")
+}
+
+func TestInterruptedWALUpdateDoesNotPublishTornCommit(t *testing.T) {
+	dir := seedWAL(t, [][]byte{[]byte("one"), []byte("two")})
+	before, entry := interruptWALCommit(t, dir)
+	walDir, snapDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName)
+	for range 2 {
+		recovered, err := readWALRestoreState(zap.NewNop(), walDir, snapDir)
+		require.NoError(t, err)
+		require.NoError(t, recovered.w.Close())
+		require.Equal(t, before.hardState.GetCommit(), recovered.hardState.GetCommit())
+		require.Len(t, recovered.entries, len(before.entries)+1)
+		for i := range before.entries {
+			require.True(t, proto.Equal(&recovered.entries[i], &before.entries[i]))
+		}
+		require.True(t, proto.Equal(&recovered.entries[len(before.entries)], entry))
+	}
+}
+
+func interruptWALCommit(t *testing.T, dir string) (*walRestoreState, *raftpb.Entry) {
+	t.Helper()
+	walDir, snapDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName)
+	logger := zap.NewNop()
+	before, err := readWALRestoreState(logger, walDir, snapDir)
+	require.NoError(t, err)
+	priorCommit := before.hardState.GetCommit()
+	require.NotEmpty(t, before.entries)
+	require.Equal(t, priorCommit, before.entries[len(before.entries)-1].GetIndex())
+	newCommit := priorCommit + 1
+	entry := &raftpb.Entry{Index: uint64Ptr(newCommit), Term: uint64Ptr(before.hardState.GetTerm()), Data: []byte("unconfirmed")}
+	state := proto.CloneOf(&before.hardState)
+	state.Commit = uint64Ptr(newCommit)
+	require.NoError(t, before.w.Save(state, []*raftpb.Entry{entry}))
+	require.NoError(t, before.w.Close())
+
+	path := lastWALFile(t, walDir)
+	offset := walHardStateTornOffset(t, path)
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate(offset))
+	require.NoError(t, file.Sync())
+	require.NoError(t, file.Close())
+	return before, entry
+}
+
+func TestOpenRejectsWALCommitPastRecoveredTail(t *testing.T) {
+	dir := seedWAL(t, [][]byte{[]byte("one")})
+	walDir, snapDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName)
+	state, err := readWALRestoreState(zap.NewNop(), walDir, snapDir)
+	require.NoError(t, err)
+	badState := proto.CloneOf(&state.hardState)
+	badState.Commit = uint64Ptr(badState.GetCommit() + 1)
+	require.NoError(t, state.w.Save(badState, nil))
+	require.NoError(t, state.w.Close())
+
+	fsm := &testStateMachine{}
+	_, err = Open(t.Context(), OpenConfig{NodeID: 1, LocalID: "n1", LocalAddress: "127.0.0.1:0", DataDir: dir, StateMachine: fsm})
+	require.ErrorContains(t, err, "is outside the recovered range")
+	require.Empty(t, fsm.Applied())
+}
+
+func walHardStateTornOffset(t *testing.T, path string) int64 {
+	t.Helper()
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, file.Close()) }()
+	decoder := wal.NewDecoder(fileutil.NewFileReader(file))
+	var record walpb.Record
+	var start int64
+	var recordType int64
+	for {
+		previousOffset := decoder.LastOffset()
+		err := decoder.Decode(&record)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		if record.GetType() == wal.CrcType {
+			decoder.UpdateCRC(record.GetCrc())
+		}
+		start = previousOffset
+		recordType = record.GetType()
+	}
+	require.EqualValues(t, wal.StateType, recordType)
+	require.Greater(t, decoder.LastOffset()-start, int64(9))
+	return start + 9
 }
 
 func TestLoadWalStateUnrepairableCRCMismatchReturnsError(t *testing.T) {

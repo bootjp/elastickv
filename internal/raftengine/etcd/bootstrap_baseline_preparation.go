@@ -94,6 +94,13 @@ func baselineImmutablePreparationDigest(ctx context.Context, root string, prepar
 		if err != nil {
 			return errors.WithStack(err)
 		}
+		lock, err := validatePebbleRestoreLock(rel, entry)
+		if err != nil {
+			return err
+		}
+		if lock {
+			return nil
+		}
 		if baselinePreparationPathMutable(rel, preparation) {
 			if entry.Type()&os.ModeSymlink != 0 {
 				return errors.Wrap(ErrOfflineBaseline, "symlink preparation path")
@@ -111,6 +118,22 @@ func baselineImmutablePreparationDigest(ctx context.Context, root string, prepar
 	var digest raftbootstrap.Digest
 	copy(digest[:], h.Sum(nil))
 	return digest, nil
+}
+
+// The sibling restore lock is created when a Pebble store is opened during
+// preparation. It carries no data and is not part of the signed source image.
+func validatePebbleRestoreLock(rel string, entry os.DirEntry) (bool, error) {
+	if !strings.HasSuffix(rel, ".restore.lock") || strings.Contains(rel, string(filepath.Separator)) {
+		return false, nil
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return true, errors.WithStack(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		return true, errors.Wrap(ErrOfflineBaseline, "invalid Pebble restore lock")
+	}
+	return true, nil
 }
 
 func baselinePreparationPathMutable(path string, preparation *BaselinePreparationCallbacks) bool {

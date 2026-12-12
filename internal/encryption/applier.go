@@ -3,6 +3,7 @@ package encryption
 import (
 	"bytes"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,11 +73,14 @@ type WriterRegistryStore interface {
 // coherent by durable write-then-cache ordering inside each
 // apply path.
 type Applier struct {
-	registry    WriterRegistryStore
-	kek         KEKUnwrapper
-	keystore    *Keystore
-	sidecarPath string
-	now         func() time.Time
+	registry                 WriterRegistryStore
+	kek                      KEKUnwrapper
+	keystore                 *Keystore
+	sidecarPath              string
+	now                      func() time.Time
+	reservedMVCCWriters      map[uint16]bool
+	snapshotCandidateBase    uint64
+	snapshotCandidateSidecar **Sidecar
 	// stateCache is the process-shared mirror of the sidecar fields
 	// the storage hot path consults on every Put. See StateCache for
 	// the full contract; in short, a single instance is owned by
@@ -200,6 +204,7 @@ type RaftCutoverWrapInstaller func(cutoverIdx uint64, activeRaftDEKID uint32) er
 // DEK, envelope gate off) so a freshly-constructed StateCache is
 // safe to use before any apply or prime has run.
 type StateCache struct {
+	sidecarMutation        sync.Mutex
 	beforeEncryptionChange atomic.Pointer[func() func()]
 	// activeStorageDEKID mirrors sidecar.Active.Storage. Zero means
 	// "not bootstrapped"; readers surface (0, false) and the storage
@@ -237,6 +242,7 @@ type StateCache struct {
 	// same RefreshFromSidecar call that maintains the decision
 	// mirrors above, so they cannot drift from them.
 	activeRaftDEKID         atomic.Uint32
+	raftEnvelopeCutover     atomic.Uint64
 	sidecarRaftAppliedIndex atomic.Uint64
 }
 
@@ -263,6 +269,7 @@ func (c *StateCache) RefreshFromSidecar(sc *Sidecar) {
 	c.activeStorageDEKID.Store(sc.Active.Storage)
 	c.storageEnvelopeActive.Store(sc.StorageEnvelopeActive)
 	c.activeRaftDEKID.Store(sc.Active.Raft)
+	c.raftEnvelopeCutover.Store(sc.RaftEnvelopeCutoverIndex)
 	c.sidecarRaftAppliedIndex.Store(sc.RaftAppliedIndex)
 }
 
@@ -389,6 +396,17 @@ type KEKUnwrapper interface {
 // byte-for-byte while letting production main.go layer in the
 // new dependencies.
 type ApplierOption func(*Applier)
+
+// WithReservedMVCCWriters excludes dedicated resealing writer IDs from the
+// normal registration namespace, independently of the DEK's configured ID.
+func WithReservedMVCCWriters(writers []uint16) ApplierOption {
+	return func(a *Applier) {
+		a.reservedMVCCWriters = make(map[uint16]bool, len(writers))
+		for _, writer := range writers {
+			a.reservedMVCCWriters[writer] = true
+		}
+	}
+}
 
 // WithKEK wires the KEKUnwrapper used by ApplyBootstrap /
 // ApplyRotation. Passing nil leaves the Applier in the Stage 6A
@@ -618,6 +636,9 @@ func (a *Applier) bootstrapAndRotationConfigured() bool {
 // the gate, or in a forensic / corruption scenario) still halts
 // rather than silently advancing setApplied.
 func (a *Applier) ApplyRegistration(p fsmwire.RegistrationPayload) error {
+	if err := a.checkMVCCWriterReservation(p.FullNodeID); err != nil {
+		return err
+	}
 	key := RegistryKey(p.DEKID, NodeID16(p.FullNodeID))
 	existing, ok, err := a.registry.GetRegistryRow(key)
 	if err != nil {
@@ -678,6 +699,13 @@ func (a *Applier) ApplyRegistration(p fsmwire.RegistrationPayload) error {
 	return nil
 }
 
+func (a *Applier) checkMVCCWriterReservation(nodeID uint64) error {
+	if a.reservedMVCCWriters[NodeID16(nodeID)] {
+		return errors.Wrap(ErrEncryptionApply, "writer ID is reserved for MVCC resealing")
+	}
+	return nil
+}
+
 // ApplyBootstrap implements §5.6 step 1a's initial bootstrap apply:
 //
 //  1. KEK-unwrap the wrapped storage + raft DEK pair.
@@ -724,6 +752,11 @@ func (a *Applier) ApplyRegistration(p fsmwire.RegistrationPayload) error {
 // correct and matches the Stage 6A ApplyRegistration semantics
 // row-for-row.
 func (a *Applier) ApplyBootstrap(raftIdx uint64, p fsmwire.BootstrapPayload) error {
+	if a.snapshotCandidateBase != 0 && raftIdx <= a.snapshotCandidateBase {
+		return errors.Wrap(ErrEncryptionApply, "received encryption change does not extend the local sidecar index")
+	}
+	a.stateCache.sidecarMutation.Lock()
+	defer a.stateCache.sidecarMutation.Unlock()
 	if err := a.validateBootstrap(p); err != nil {
 		return err
 	}
@@ -744,7 +777,11 @@ func (a *Applier) ApplyBootstrap(raftIdx uint64, p fsmwire.BootstrapPayload) err
 	if err := a.writeBootstrapSidecar(raftIdx, p); err != nil {
 		return err
 	}
-	for i, reg := range p.BatchRegistry {
+	return a.applyBootstrapRegistry(p.BatchRegistry)
+}
+
+func (a *Applier) applyBootstrapRegistry(registrations []fsmwire.RegistrationPayload) error {
+	for i, reg := range registrations {
 		if err := a.ApplyRegistration(reg); err != nil {
 			return errors.Wrapf(err, "applier: bootstrap batch registry insert at index %d (dek_id=%d, full_node_id=%#x)",
 				i, reg.DEKID, reg.FullNodeID)
@@ -779,6 +816,9 @@ func (a *Applier) validateBootstrap(p fsmwire.BootstrapPayload) error {
 			"applier: bootstrap requires distinct storage and raft DEK IDs (got %d for both)", p.StorageDEKID)
 	}
 	for i, reg := range p.BatchRegistry {
+		if err := a.checkMVCCWriterReservation(reg.FullNodeID); err != nil {
+			return err
+		}
 		if reg.DEKID != p.StorageDEKID && reg.DEKID != p.RaftDEKID {
 			return errors.Wrapf(ErrEncryptionApply,
 				"applier: bootstrap BatchRegistry[%d].dek_id=%d does not match storage=%d or raft=%d",
@@ -923,6 +963,11 @@ func (a *Applier) persistSidecar(sc *Sidecar, context string) error {
 		return errors.Wrapf(err, "applier: write sidecar for %s", context)
 	}
 	a.stateCache.RefreshFromSidecar(sc)
+	if a.snapshotCandidateSidecar != nil {
+		prepared := *sc
+		prepared.Version = SidecarVersion
+		*a.snapshotCandidateSidecar = &prepared
+	}
 	return nil
 }
 
@@ -982,6 +1027,11 @@ func advanceRaftAppliedIndex(sc *Sidecar, raftIdx uint64) {
 // as ApplyBootstrap; partial wiring returns ErrKEKNotConfigured
 // at apply time.
 func (a *Applier) ApplyRotation(raftIdx uint64, p fsmwire.RotationPayload) error {
+	if a.snapshotCandidateBase != 0 && raftIdx <= a.snapshotCandidateBase {
+		return errors.Wrap(ErrEncryptionApply, "received encryption change does not extend the local sidecar index")
+	}
+	a.stateCache.sidecarMutation.Lock()
+	defer a.stateCache.sidecarMutation.Unlock()
 	if !a.bootstrapAndRotationConfigured() {
 		return errors.Wrap(ErrKEKNotConfigured, "applier: rotation requires WithKEK + WithKeystore + WithSidecarPath")
 	}
@@ -1009,6 +1059,9 @@ func (a *Applier) ApplyRotation(raftIdx uint64, p fsmwire.RotationPayload) error
 //     §4.1 case-2 monotonicity check covers its first encrypted
 //     write under the new DEK.
 func (a *Applier) applyRotateDEK(raftIdx uint64, p fsmwire.RotationPayload) error {
+	if err := a.checkMVCCWriterReservation(p.ProposerRegistration.FullNodeID); err != nil {
+		return err
+	}
 	// The proposer-registration row MUST target the rotated DEK ID
 	// — that is the whole point of including it atomically with the
 	// rotate-dek entry (§5.2): cover the proposer's first encrypted

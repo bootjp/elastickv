@@ -5,6 +5,7 @@ package etcd
 import (
 	"os"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sys/unix"
 )
@@ -17,7 +18,7 @@ func baselineLockDirectory(path string) (*os.File, error) {
 	if err := baselineRegularDirectory(path); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
+	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

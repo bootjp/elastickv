@@ -54,7 +54,8 @@ func peerDecodeRoute(group uint64, raw []byte, learner func(uint64) bool) (peers
 		}
 		traffic = peersession.Catchup
 	}
-	return peersession.Message{Group: group, From: msg.GetFrom(), To: msg.GetTo(), Traffic: traffic}, nil
+	return peersession.Message{Group: group, From: msg.GetFrom(), To: msg.GetTo(), Traffic: traffic,
+		RaftTerm: msg.GetTerm(), SnapshotIndex: msg.GetSnapshot().GetMetadata().GetIndex()}, nil
 }
 
 // PeerSessionMethodsForOwner reads the same applied projection used by session
@@ -66,7 +67,7 @@ func PeerSessionMethodsForOwner(group uint64, owner *peersession.Owner) []peerse
 		if err != nil {
 			return peersession.Message{}, err
 		}
-		learners := peerProjectionLearners(g)
+		learners := peerProjectionLearners(g, owner.LocalMember())
 		return peerMessageRequest(v, func(raw []byte) (peersession.Message, error) {
 			return peerDecodeRoute(group, raw, func(id uint64) bool { return slices.Contains(learners, id) })
 		})
@@ -104,8 +105,11 @@ func peerAppliedProjection(owner *peersession.Owner, group uint64) (peersession.
 	return g, nil
 }
 
-func peerProjectionLearners(g peersession.Group) []uint64 {
+func peerProjectionLearners(g peersession.Group, local uint64) []uint64 {
 	var learners []uint64
+	if g.State == peersession.Prejoin {
+		learners = append(learners, local)
+	}
 	s := g.Configuration.State
 	for _, id := range s.Learners {
 		if !slices.Contains(s.Voters, id) && !slices.Contains(s.VotersOutgoing, id) && !slices.Contains(s.LearnersNext, id) {
@@ -124,7 +128,7 @@ func peerRefreshTraffic(owner *peersession.Owner, group uint64, m peersession.Me
 		return m, nil
 	}
 	m.Traffic = peersession.Replication
-	learners := peerProjectionLearners(g)
+	learners := peerProjectionLearners(g, owner.LocalMember())
 	if slices.Contains(learners, m.From) || slices.Contains(learners, m.To) {
 		m.Traffic = peersession.Catchup
 	}

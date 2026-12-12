@@ -30,6 +30,9 @@ type fakeLeaseEngine struct {
 	proposeApply             func([]byte) // invoked after a successful propose (FSM apply simulation)
 	state                    atomic.Value // stores raftengine.State; default Leader
 	lastQuorumAckMonoNs      atomic.Int64 // 0 = no ack yet. Updated by setQuorumAck().
+	restoring                atomic.Bool
+	readFenceGeneration      atomic.Uint64
+	appliedHook              func()
 	leaderLossCallbacksMu    sync.Mutex
 	leaderLossCallbacks      []fakeLeaseEngineCb
 	registerLeaderLossCalled atomic.Int32
@@ -49,6 +52,10 @@ func (e *fakeLeaseEngine) State() raftengine.State {
 	}
 	return raftengine.StateLeader
 }
+func (e *fakeLeaseEngine) ReadinessState() raftengine.ReadinessState {
+	return raftengine.ReadinessState{Restoring: e.restoring.Load()}
+}
+func (e *fakeLeaseEngine) ReadFenceGeneration() uint64 { return e.readFenceGeneration.Load() }
 func (e *fakeLeaseEngine) Leader() raftengine.LeaderInfo {
 	return raftengine.LeaderInfo{ID: "n1", Address: "127.0.0.1:0"}
 }
@@ -88,7 +95,12 @@ func (e *fakeLeaseEngine) ProposeAdmin(ctx context.Context, data []byte) (*rafte
 }
 func (e *fakeLeaseEngine) Close() error                 { return nil }
 func (e *fakeLeaseEngine) LeaseDuration() time.Duration { return e.leaseDur }
-func (e *fakeLeaseEngine) AppliedIndex() uint64         { return e.applied }
+func (e *fakeLeaseEngine) AppliedIndex() uint64 {
+	if e.appliedHook != nil {
+		e.appliedHook()
+	}
+	return e.applied
+}
 func (e *fakeLeaseEngine) LastQuorumAck() monoclock.Instant {
 	// Honor the raftengine.LeaseProvider contract that non-leaders
 	// return the zero Instant, mirroring the production etcd engine.
@@ -281,6 +293,53 @@ func TestCoordinate_LeaseRead_FastPathSkipsEngine(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), idx)
 	require.Equal(t, int32(0), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_RestoreBypassesBothLeases(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.restoring.Store(true)
+	c := NewCoordinatorWithEngine(nil, eng)
+	c.lease.extend(monoclock.Now().Add(time.Hour), c.lease.generation())
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestLeaseReadEngineCtx_RestoreBypassesLease(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("restore in progress")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.restoring.Store(true)
+	_, err := leaseReadEngineCtx(context.Background(), eng)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestCoordinate_LeaseRead_SnapshotGenerationChangeFallsBack(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("snapshot crossed lease read")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.appliedHook = func() { eng.readFenceGeneration.Add(1) }
+	c := NewCoordinatorWithEngine(nil, eng)
+	_, err := c.LeaseRead(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
+}
+
+func TestLeaseReadEngineCtx_SnapshotGenerationChangeFallsBack(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("snapshot crossed lease read")
+	eng := &fakeLeaseEngine{applied: 100, leaseDur: time.Hour, linearizableErr: sentinel}
+	eng.setQuorumAck(monoclock.Now())
+	eng.appliedHook = func() { eng.readFenceGeneration.Add(1) }
+	_, err := leaseReadEngineCtx(context.Background(), eng)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng.linearizableCalls.Load())
 }
 
 func TestCoordinate_LeaseRead_SlowPathRefreshesLease(t *testing.T) {

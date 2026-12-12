@@ -13,13 +13,19 @@ import (
 // or synthesizing one from wall time or a different Raft snapshot.
 type RedisFenceCapture struct {
 	db           *pebble.DB
+	keys         pebbleKeyFormat
 	cache        *pebble.Cache
 	AppliedIndex uint64
 	Through      uint64
 }
 
 func OpenRedisFenceCapture(dir string) (_ *RedisFenceCapture, err error) {
+	keys, err := detectPebbleKeyFormat(dir)
+	if err != nil {
+		return nil, err
+	}
 	options, cache := defaultPebbleOptionsWithCache(false)
+	options.Comparer = keys.comparer()
 	options.ReadOnly = true
 	options.ErrorIfNotExists = true
 	db, err := pebble.Open(dir, options)
@@ -27,17 +33,17 @@ func OpenRedisFenceCapture(dir string) (_ *RedisFenceCapture, err error) {
 		cache.Unref()
 		return nil, errors.WithStack(err)
 	}
-	capture := &RedisFenceCapture{db: db, cache: cache}
+	capture := &RedisFenceCapture{db: db, cache: cache, keys: keys}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, capture.Close())
 		}
 	}()
-	capture.AppliedIndex, err = readPebbleUint64(db, metaAppliedIndexBytes)
+	capture.AppliedIndex, err = readPebbleUint64(db, keys.meta(metaAppliedIndexBytes))
 	if err != nil {
 		return nil, err
 	}
-	capture.Through, err = readPebbleUint64(db, metaLastCommitTSBytes)
+	capture.Through, err = readPebbleUint64(db, keys.meta(metaLastCommitTSBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -59,13 +65,13 @@ func (c *RedisFenceCapture) Version(ctx context.Context, key []byte) (ts uint64,
 	if len(legacyRedisFenceUserKey(key)) == 0 {
 		return 0, nil
 	}
-	iter, err := c.db.NewIter(&pebble.IterOptions{LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key)})
+	iter, err := c.db.NewIter(&pebble.IterOptions{LowerBound: c.keys.versionStart(key), UpperBound: c.keys.versionEnd(key)})
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, key)
+	version, found, err := c.keys.seekInternalRecordVersion(ctx, iter, key)
 	if err != nil || !found || version == 0 || version > c.Through {
 		return 0, err
 	}

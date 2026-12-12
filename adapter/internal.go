@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -201,6 +202,9 @@ type Internal struct {
 	migrationImportGate             func(context.Context) error
 	migrationPromoteGate            func(context.Context) error
 	migrationCleanupGate            func(context.Context) error
+	mvccHistoryProbe                mvccHistoryPeerProbe
+	mvccLearnerCompletionVerifier   func(context.Context, raftengine.LearnerSnapshotCompletion) error
+	mvccLearnerCompletionMu         sync.Mutex
 	migrationOwnershipReady         func() bool
 	migrationPartitionProtocolReady func() bool
 	migrationNamespaceReady         func() bool
@@ -452,6 +456,9 @@ func migrationProbeConfigurationMatches(req *pb.ProbeMigrationStateRequest, resp
 }
 
 func (i *Internal) probeMigrationStateKind(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD {
+		return i.probeMVCCHistoryHold(ctx, req)
+	}
 	if req.GetKind() == pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION {
 		return i.probeMigrationNamespace(ctx, req)
 	}
@@ -474,7 +481,8 @@ func (i *Internal) probeLegacyMigrationStateKind(ctx context.Context, req *pb.Pr
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_CAPABILITY,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED,
 		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION,
-		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED:
+		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED,
+		pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD:
 		return i.probeMigrationStateKind(ctx, req)
 	case pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED:
 		return i.probeMigrationControl(ctx, req)
@@ -781,6 +789,12 @@ func (i *Internal) ForwardAdminProposal(
 	if reply, matched, err := i.forwardBootstrapActivation(ctx, req); matched {
 		return reply, err
 	}
+	if proof, matched, err := kv.DecodeMVCCLearnerCompletion(req.GetPayload()); matched {
+		if err != nil {
+			return nil, errors.WithStack(status.Error(codes.PermissionDenied, kv.ErrMVCCLearnerCompletion.Error()))
+		}
+		return i.forwardMVCCLearnerCompletion(ctx, req, proof)
+	}
 	return i.forwardSupportedAdminProposal(ctx, req)
 }
 
@@ -1048,15 +1062,19 @@ func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	if err := i.verifyMigrationPromoteProposal(ctx); err != nil {
 		return nil, err
 	}
-	if err := validatePromoteStagedVersionsRequest(req); err != nil {
+	_, active, err := i.readMVCCHistoryMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePromoteStagedVersionsRequest(req, active); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if err := i.requireMigrationNamespaceAdmission(ctx); err != nil {
 		return nil, err
 	}
-	result, err := i.proposeMigrationPromote(ctx, req)
+	result, err := i.proposeMigrationPromote(ctx, req, active)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, migrationHistoryRPCError(err)
 	}
 	if i.clock != nil && result.MaxPromotedTS > 0 {
 		i.clock.Observe(result.MaxPromotedTS)
@@ -1099,6 +1117,9 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 }
 
 func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigrationRequest) (*pb.CleanupMigrationResponse, error) {
+	if len(req.GetMvccHistoryHold()) != 0 {
+		return i.confirmMVCCHistoryHold(ctx, req)
+	}
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_NAMESPACE_ADMISSION {
 		return i.applyMigrationNamespaceAdmission(ctx, req)
 	}
@@ -1113,10 +1134,7 @@ func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigratio
 	}
 	result, err := i.proposeMigrationCleanup(ctx, req)
 	if err != nil {
-		if errors.Is(err, kv.ErrMigrationConfigurationChanged) || errors.Is(err, store.ErrMigrationOwnership) {
-			return nil, errors.WithStack(status.Error(codes.Aborted, err.Error()))
-		}
-		return nil, errors.WithStack(err)
+		return nil, migrationHistoryRPCError(err)
 	}
 	return &pb.CleanupMigrationResponse{
 		NextCursor:   result.NextCursor,
@@ -1236,13 +1254,14 @@ func (i *Internal) verifyMigrationCleanupEnabled(ctx context.Context) error {
 	return nil
 }
 
-func validatePromoteStagedVersionsRequest(req *pb.PromoteStagedVersionsRequest) error {
+func validatePromoteStagedVersionsRequest(req *pb.PromoteStagedVersionsRequest, active bool) error {
 	prefix := distribution.MigrationStagedDataKeyPrefix(req.GetJobId())
-	if err := store.ValidatePromotionCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix)); err != nil {
-		if errors.Is(err, store.ErrInvalidExportCursor) {
-			return errors.WithStack(status.Error(codes.InvalidArgument, store.ErrInvalidExportCursor.Error()))
-		}
-		return errors.WithStack(status.Errorf(codes.Internal, "validate promote cursor: %v", err))
+	err := store.ValidatePromotionCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix))
+	if err != nil && active {
+		err = store.ValidateMVCCHistoryCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix))
+	}
+	if err != nil {
+		return migrationHistoryRPCError(err)
 	}
 	return nil
 }
@@ -1360,34 +1379,55 @@ func (i *Internal) proposeMigrationImport(ctx context.Context, req *pb.ImportRan
 	}
 }
 
-func (i *Internal) proposeMigrationPromote(ctx context.Context, req *pb.PromoteStagedVersionsRequest) (store.PromoteVersionsResult, error) {
-	cmd, err := kv.MarshalMigrationPromoteCommand(req)
+func (i *Internal) proposeMigrationPromote(ctx context.Context, req *pb.PromoteStagedVersionsRequest, active bool) (store.PromoteVersionsResult, error) {
+	var hold store.MVCCHistoryHold
+	var cmd []byte
+	var err error
+	if active {
+		if err := i.verifyInternalLeaderApplied(ctx); err != nil {
+			return store.PromoteVersionsResult{}, err
+		}
+		completed, readErr := i.completedMigrationHistoryPromotion(ctx, req.GetJobId())
+		if readErr != nil {
+			return store.PromoteVersionsResult{}, readErr
+		}
+		if completed != nil {
+			return *completed, nil
+		}
+		cmd, hold, err = i.migrationPromoteHistoryCommand(ctx, req)
+	} else {
+		cmd, err = kv.MarshalMigrationPromoteCommand(req)
+	}
 	if err != nil {
-		return store.PromoteVersionsResult{}, errors.WithStack(err)
+		return store.PromoteVersionsResult{}, i.rejectMigrationHistoryPage(ctx, hold, err)
 	}
 	resp, err := i.proposeMigrationCommand(ctx, cmd, "migration promote")
 	if err != nil {
 		return store.PromoteVersionsResult{}, errors.WithStack(err)
 	}
+	return i.finishMigrationPromotion(ctx, hold, resp)
+}
+
+func (i *Internal) finishMigrationPromotion(ctx context.Context, hold store.MVCCHistoryHold, resp any) (store.PromoteVersionsResult, error) {
 	switch resp := resp.(type) {
 	case store.PromoteVersionsResult:
-		return resp, nil
+		return resp, i.finishMigrationHistoryPage(ctx, hold, resp.Done)
 	case *store.PromoteVersionsResult:
 		if resp == nil {
 			return store.PromoteVersionsResult{}, errors.New("migration promote apply returned nil result")
 		}
-		return *resp, nil
+		return *resp, i.finishMigrationHistoryPage(ctx, hold, resp.Done)
 	case error:
-		return store.PromoteVersionsResult{}, errors.WithStack(resp)
+		return store.PromoteVersionsResult{}, i.rejectMigrationHistoryPage(ctx, hold, resp)
 	default:
 		return store.PromoteVersionsResult{}, errors.WithStack(errors.Newf("unexpected migration promote apply response type %T", resp))
 	}
 }
 
 func (i *Internal) proposeMigrationCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) (store.CleanupVersionsResult, error) {
-	cmd, err := kv.MarshalMigrationCleanupCommand(req)
+	cmd, hold, err := i.migrationCleanupHistoryCommand(ctx, req)
 	if err != nil {
-		return store.CleanupVersionsResult{}, errors.WithStack(err)
+		return store.CleanupVersionsResult{}, i.rejectMigrationHistoryPage(ctx, hold, err)
 	}
 	resp, err := i.proposeMigrationCommand(ctx, cmd, "migration cleanup")
 	if err != nil {
@@ -1398,14 +1438,14 @@ func (i *Internal) proposeMigrationCleanup(ctx context.Context, req *pb.CleanupM
 	}
 	switch resp := resp.(type) {
 	case store.CleanupVersionsResult:
-		return resp, nil
+		return resp, i.finishMigrationHistoryPage(ctx, hold, resp.Done)
 	case *store.CleanupVersionsResult:
 		if resp == nil {
 			return store.CleanupVersionsResult{}, errors.New("migration cleanup apply returned nil result")
 		}
-		return *resp, nil
+		return *resp, i.finishMigrationHistoryPage(ctx, hold, resp.Done)
 	case error:
-		return store.CleanupVersionsResult{}, errors.WithStack(resp)
+		return store.CleanupVersionsResult{}, i.rejectMigrationHistoryPage(ctx, hold, resp)
 	default:
 		return store.CleanupVersionsResult{}, errors.WithStack(errors.Newf("unexpected migration cleanup apply response type %T", resp))
 	}

@@ -43,7 +43,7 @@ func TestProtectedDataGroupFSMBindsIdentityBeforeReceiptReplay(t *testing.T) {
 	}))
 	builder := shardGroupBuilder{clock: kv.NewHLC()}
 	spec := &clusterbootstrap.GroupBootstrapSpec{Config: &clusterbootstrap.BootstrapPeerConfig{Local: peersession.Node{Cluster: cluster}}}
-	fsm := builder.newDataGroupFSM(st, nil, 7, spec)
+	fsm := builder.newDataGroupFSM(st, nil, 7, spec, nil, nil)
 	aware, ok := fsm.(raftengine.ApplyEntryIdentityAware)
 	require.True(t, ok)
 	aware.SetApplyEntryIdentity(pending)

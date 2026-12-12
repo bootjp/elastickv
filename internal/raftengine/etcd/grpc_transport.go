@@ -139,6 +139,8 @@ type GRPCTransport struct {
 	sendStreamCtx           context.Context
 	sendStreamCancel        context.CancelFunc
 	handler                 MessageHandler
+	snapshotPreflight       func(context.Context, raftpb.Message) error
+	startupIngressBlocked   bool
 	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
 	snapshotChunkSize       int
 	spoolDir                string
@@ -262,6 +264,17 @@ func (t *GRPCTransport) SetHandler(handler MessageHandler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.handler = handler
+}
+
+// SetSnapshotPreflight verifies signed snapshot metadata before the receive
+// slot or spool is allocated. The ordinary handler rechecks the full payload.
+func (t *GRPCTransport) SetSnapshotPreflight(preflight func(context.Context, raftpb.Message) error) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.snapshotPreflight = preflight
+	t.mu.Unlock()
 }
 
 func (t *GRPCTransport) SetSpoolDir(dir string) {
@@ -970,6 +983,13 @@ func (t *GRPCTransport) DispatchSnapshotSpool(ctx context.Context, msg raftpb.Me
 }
 
 func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) error {
+	if err := t.checkStartupIngress(); err != nil {
+		return err
+	}
+	metadata, firstPayloadChunk, err := t.preflightSnapshotStream(stream)
+	if err != nil {
+		return err
+	}
 	if t.snapshotReceiveSem != nil {
 		select {
 		case t.snapshotReceiveSem <- struct{}{}:
@@ -978,7 +998,7 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 			return errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
 		}
 	}
-	msg, err := t.receiveSnapshotStream(stream)
+	msg, err := t.receiveSnapshotStreamFromMetadata(stream, metadata, firstPayloadChunk, false)
 	if err != nil {
 		return err
 	}
@@ -996,7 +1016,31 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 	return errors.WithStack(stream.SendAndClose(&pb.EtcdRaftAck{}))
 }
 
+func (t *GRPCTransport) preflightSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
+	*pb.EtcdRaftSnapshotChunk, error,
+) {
+	metadata, firstPayloadChunk, _, err := receiveSnapshotMetadata(stream, "", nil)
+	if err != nil {
+		return raftpb.Message{}, nil, err
+	}
+	if metadata.GetType() != raftpb.MsgSnap || metadata.GetSnapshot() == nil || metadata.GetSnapshot().GetMetadata() == nil {
+		return raftpb.Message{}, nil, errors.WithStack(errSnapshotMetadataNil)
+	}
+	t.mu.RLock()
+	preflight := t.snapshotPreflight
+	t.mu.RUnlock()
+	if preflight != nil {
+		if err := preflight(stream.Context(), metadata); err != nil {
+			return raftpb.Message{}, nil, err
+		}
+	}
+	return metadata, firstPayloadChunk, nil
+}
+
 func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
+	if err := t.checkStartupIngress(); err != nil {
+		return err
+	}
 	for {
 		req, err := stream.Recv()
 		switch {
@@ -1052,6 +1096,9 @@ func (t *GRPCTransport) removeOrphanedFSMSnapshot(msg raftpb.Message) {
 }
 
 func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.EtcdRaftAck, error) {
+	if err := t.checkStartupIngress(); err != nil {
+		return nil, err
+	}
 	if req == nil {
 		return &pb.EtcdRaftAck{}, nil
 	}
@@ -1059,6 +1106,22 @@ func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.
 		return nil, err
 	}
 	return &pb.EtcdRaftAck{}, nil
+}
+
+func (t *GRPCTransport) setStartupIngressBlocked(blocked bool) {
+	t.mu.Lock()
+	t.startupIngressBlocked = blocked
+	t.mu.Unlock()
+}
+
+func (t *GRPCTransport) checkStartupIngress() error {
+	t.mu.RLock()
+	blocked := t.startupIngressBlocked
+	t.mu.RUnlock()
+	if blocked {
+		return errors.WithStack(status.Error(codes.Unavailable, "etcd raft local startup is incomplete"))
+	}
+	return nil
 }
 
 func (t *GRPCTransport) handleRaftRequest(ctx context.Context, req *pb.EtcdRaftMessage) error {
@@ -1420,6 +1483,25 @@ func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotSer
 	metadata, firstPayloadChunk, preparedFSMWrite, err := receiveSnapshotMetadata(stream, fsmSnapDir, prepareFn)
 	if err != nil {
 		return raftpb.Message{}, err
+	}
+	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
+		metadata, firstPayloadChunk, preparedFSMWrite)
+}
+
+func (t *GRPCTransport) receiveSnapshotStreamFromMetadata(stream pb.EtcdRaft_SendSnapshotServer,
+	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
+) (raftpb.Message, error) {
+	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
+	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
+		metadata, firstPayloadChunk, preparedFSMWrite)
+}
+
+func (t *GRPCTransport) receiveSnapshotStreamWithPlacement(stream pb.EtcdRaft_SendSnapshotServer,
+	spoolPlacement, fsmSnapDir string, prepareFn func(uint64) error, protectFn func(uint64) bool, unprotectFn func(uint64),
+	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
+) (raftpb.Message, error) {
+	if !preparedFSMWrite {
+		preparedFSMWrite = maybePrepareReceivedFSMSnapshotWrite(metadata, fsmSnapDir, prepareFn, true)
 	}
 	protection, err := protectReceivedSnapshotMetadata(metadata, fsmSnapDir, protectFn, unprotectFn)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -45,7 +46,9 @@ type NamespaceAdmissionCommand struct {
 type namespaceConfiguration = store.MigrationNamespaceConfiguration
 
 func readNamespaceConfiguration(ctx context.Context, st store.MVCCStore) (namespaceConfiguration, error) {
-	value, err := st.GetAt(ctx, migrationConfigurationIndexKey, ^uint64(0))
+	// The configuration is replicated control state. A newly installed FSM
+	// must load it before its local reclamation receipt can open user reads.
+	value, err := st.GetAt(store.WithInternalControlRead(ctx, migrationConfigurationIndexKey), migrationConfigurationIndexKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return namespaceConfiguration{}, nil
 	}
@@ -76,12 +79,24 @@ func validNamespaceJoining(ids, members []uint64) bool {
 }
 
 func (f *kvFSM) persistNamespaceConfiguration(ctx context.Context, state namespaceConfiguration, applyIndex uint64) error {
+	return f.persistNamespaceConfigurationAndLearners(ctx, state, applyIndex, nil, nil)
+}
+
+func (f *kvFSM) persistNamespaceConfigurationAndLearners(ctx context.Context, state namespaceConfiguration, applyIndex uint64, learners *[]uint64,
+	promotion *raftengine.MVCCLearnerPromotionTransition,
+) error {
 	value, err := store.EncodeMigrationNamespaceConfiguration(state)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	ts := max(f.store.LastCommitTS(), 1)
-	if err := f.store.ApplyMutationsRaftAt(ctx, []*store.KVPairMutation{{Op: store.OpTypePut, Key: migrationConfigurationIndexKey, Value: value}}, nil, ts, ts, applyIndex); err != nil {
+	mutation := []*store.KVPairMutation{{Op: store.OpTypePut, Key: migrationConfigurationIndexKey, Value: value}}
+	if learners == nil {
+		err = f.store.ApplyMutationsRaftAt(ctx, mutation, nil, ts, ts, applyIndex)
+	} else {
+		err = f.stageNamespaceWithLearners(ctx, applyIndex, ts, mutation, state.Members, *learners, promotion)
+	}
+	if err != nil {
 		return errors.WithStack(err)
 	}
 	f.migrationConfigurationIndex.Store(state.Index)
@@ -89,9 +104,59 @@ func (f *kvFSM) persistNamespaceConfiguration(ctx context.Context, state namespa
 	return nil
 }
 
+func (f *kvFSM) stageNamespaceWithLearners(ctx context.Context, index, ts uint64, mutation []*store.KVPairMutation, members, learners []uint64,
+	promotion *raftengine.MVCCLearnerPromotionTransition,
+) error {
+	applier, ok := f.store.(store.RaftEntryApplier)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	return errors.WithStack(applier.ApplyRaftEntry(ctx, index, func(ctx context.Context) error {
+		if promotion != nil {
+			if err := f.stageMVCCLearnerPromotion(ctx, index, *promotion); err != nil {
+				return err
+			}
+		}
+		if err := f.stageLearnerSnapshotRequests(ctx, index, members, learners); err != nil {
+			return err
+		}
+		return f.store.ApplyMutationsRaftAt(ctx, mutation, nil, ts, ts, index)
+	}))
+}
+
 // RecordAppliedNamespaceConfiguration is called on the serial Raft apply loop,
 // never by a local watcher. All current/joint voters and learners are required.
 func (f *kvFSM) RecordAppliedNamespaceConfiguration(index uint64, members []uint64) error {
+	return f.recordAppliedConfigurationWithLearners(index, members, nil, nil)
+}
+
+func (f *kvFSM) RecordAppliedConfigurationWithLearners(index uint64, members, learners []uint64) error {
+	return f.RecordAppliedMVCCConfiguration(index, members, learners, nil)
+}
+
+func (f *kvFSM) RecordAppliedMVCCConfiguration(index uint64, members, learners []uint64, promotion *raftengine.MVCCLearnerPromotionTransition) error {
+	if f.mvccActivationAuthorizer == nil {
+		return f.RecordAppliedNamespaceConfiguration(index, members)
+	}
+	return f.recordAppliedConfigurationWithLearners(index, members, &learners, promotion)
+}
+
+func (f *kvFSM) recordAppliedConfigurationWithLearners(index uint64, members []uint64, learners *[]uint64,
+	promotion *raftengine.MVCCLearnerPromotionTransition,
+) error {
+	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
+		r.shadow.SetApplyEntryIdentity(f.pendingApplyIdentity)
+		defer r.shadow.ClearApplyEntryIdentity()
+		if err := r.shadow.recordAppliedConfigurationWithLearners(index, members, learners, promotion); err != nil {
+			return err
+		}
+	}
+	return f.persistAppliedConfiguration(index, members, learners, promotion)
+}
+
+func (f *kvFSM) persistAppliedConfiguration(index uint64, members []uint64, learners *[]uint64,
+	promotion *raftengine.MVCCLearnerPromotionTransition,
+) error {
 	if f.backupFloorLoadErr != nil {
 		return errors.WithStack(f.backupFloorLoadErr)
 	}
@@ -115,7 +180,7 @@ func (f *kvFSM) RecordAppliedNamespaceConfiguration(index uint64, members []uint
 		return nil
 	}
 	state.Index, state.Members = index, members
-	if err := f.persistNamespaceConfiguration(context.Background(), state, index); err != nil {
+	if err := f.persistNamespaceConfigurationAndLearners(context.Background(), state, index, learners, promotion); err != nil {
 		return err
 	}
 	f.migrationNamespaceMembers = members
@@ -145,8 +210,11 @@ func namespaceConfigurationForMembers(state namespaceConfiguration, index uint64
 // before activation; never label the snapshot's data index a configuration.
 func (f *kvFSM) RecoverNamespaceConfiguration(snapshotIndex uint64, members []uint64) error {
 	state, err := readNamespaceConfiguration(context.Background(), f.store)
-	if err != nil || state.Index == 0 || state.Index > snapshotIndex {
+	if err != nil || state.Index == 0 {
 		return err
+	}
+	if state.Index > snapshotIndex {
+		return errors.WithStack(ErrMigrationNamespaceProtocol)
 	}
 	members = slices.Clone(members)
 	slices.Sort(members)

@@ -48,7 +48,10 @@ type pebbleWriterRegistry struct {
 func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) {
 	p.s.dbMu.RLock()
 	defer p.s.dbMu.RUnlock()
-	val, closer, err := p.s.db.Get(key)
+	if err := p.s.requireOpenDBLocked(); err != nil {
+		return nil, false, err
+	}
+	val, closer, err := p.s.db.Get(p.s.keys.meta(key))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return nil, false, nil
@@ -71,7 +74,10 @@ func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) 
 func (p *pebbleWriterRegistry) SetRegistryRow(key, value []byte) error {
 	p.s.dbMu.RLock()
 	defer p.s.dbMu.RUnlock()
-	if err := p.s.db.Set(key, value, pebble.Sync); err != nil {
+	if err := p.s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	if err := p.s.db.Set(p.s.keys.meta(key), value, pebble.Sync); err != nil {
 		return errors.Wrap(err, "pebble: set writer registry row")
 	}
 	return nil
@@ -323,6 +329,9 @@ func WithStorageRegistrationGate(registered StorageRegistered) PebbleStoreOption
 // replicated apply is never blocked (design §1).
 func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, encrypt bool, err error) {
 	if s.cipher == nil || s.activeStorageKeyID == nil {
+		if s.snapshotTailCandidate && s.storageEnvelopeActive != nil && s.storageEnvelopeActive() {
+			return 0, false, errors.New("received snapshot tail enabled storage encryption without a storage cipher")
+		}
 		return 0, false, nil
 	}
 	id, ok := s.activeStorageKeyID()
@@ -348,10 +357,14 @@ func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, 
 	// writer-registry row exists, the exact pre-registration emission
 	// 7a-2 closes. The FSM-apply path passes gateRegistration=false and
 	// is never blocked here (design §1).
-	if gateRegistration && s.storageRegistered != nil && !s.storageRegistered() {
+	if s.missingEnvelopeRegistration(gateRegistration) {
 		return 0, false, errors.WithStack(ErrWriterNotRegistered)
 	}
 	return id, true, nil
+}
+
+func (s *pebbleStore) missingEnvelopeRegistration(gateRegistration bool) bool {
+	return gateRegistration && s.storageRegistered != nil && !s.storageRegistered()
 }
 
 // encryptForKey wraps plaintext in the §4.1 storage envelope when an
@@ -390,6 +403,18 @@ func (s *pebbleStore) resolveEnvelopeEmit(gateRegistration bool) (keyID uint32, 
 // in resolveEnvelopeEmit so this function stays within the cyclop
 // budget.
 func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) ([]byte, byte, error) {
+	payload, state, err := s.sealValueForKey(pebbleKey, plaintext, expireAt, gateRegistration)
+	return payload, state, s.snapshotTailEncryptionError(err)
+}
+
+func (s *pebbleStore) snapshotTailEncryptionError(err error) error {
+	if s.snapshotTailCandidate && err != nil {
+		return errors.WithStack(errors.Mark(err, encryption.ErrEncryptionApply))
+	}
+	return err
+}
+
+func (s *pebbleStore) sealValueForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration bool) ([]byte, byte, error) {
 	keyID, encrypt, err := s.resolveEnvelopeEmit(gateRegistration)
 	if err != nil {
 		return nil, 0, err
@@ -397,7 +422,7 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 	if !encrypt {
 		return plaintext, encStateCleartext, nil
 	}
-	nonceArr, err := s.nonceFactory.Next()
+	keyID, nonceArr, err := s.envelopeWriteNonce(keyID)
 	if err != nil {
 		return nil, 0, errors.Wrap(err, "store: nonce factory")
 	}
@@ -435,6 +460,14 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 		s.encryptionObserver.ObserveEncryptionWrite(keyID, len(plaintext), len(encoded))
 	}
 	return encoded, encStateEncrypted, nil
+}
+
+func (s *pebbleStore) envelopeWriteNonce(keyID uint32) (uint32, [encryption.NonceSize]byte, error) {
+	if s.snapshotTailCandidate {
+		return s.snapshotTailWriteNonce(keyID)
+	}
+	nonce, err := s.nonceFactory.Next()
+	return keyID, nonce, errors.WithStack(err)
 }
 
 // decryptForKey is the read-side counterpart of encryptForKey.
@@ -488,7 +521,10 @@ func (s *pebbleStore) decryptForKeyMode(pebbleKey []byte, sv storedValue, body [
 // finishAuthenticatedValue entirely for a version it is going to discard. The
 // AAD still covers the value header, so the security property that motivates
 // decrypting before branching is unchanged; only the decompression moves.
-func (s *pebbleStore) decryptAuthenticatedForKey(pebbleKey []byte, sv storedValue, body []byte) ([]byte, byte, error) {
+func (s *pebbleStore) decryptAuthenticatedForKey(pebbleKey []byte, sv storedValue, body []byte) (_ []byte, _ byte, retErr error) {
+	if s.snapshotTailCandidate {
+		defer func() { retErr = s.snapshotTailEncryptionError(retErr) }()
+	}
 	if sv.EncState == encStateCleartext {
 		if err := s.rejectRebadgedEnvelope(pebbleKey, sv, body); err != nil {
 			return nil, 0, err

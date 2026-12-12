@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/errors"
 )
 
@@ -273,24 +274,11 @@ func invertBytes(in []byte) []byte {
 }
 
 func encodeDynamoKeySegment(raw []byte) []byte {
-	out := encodeDynamoKeySegmentPrefix(raw)
-	out = append(out, dynamoKeyEscapeByte, dynamoKeyTerminatorByte)
-	return out
+	return memcomparable.AppendSegment(make([]byte, 0, len(raw)+dynamoKeySegmentOverhead), raw)
 }
 
 func encodeDynamoKeySegmentPrefix(raw []byte) []byte {
-	return appendEscapedDynamoKeyBytes(make([]byte, 0, len(raw)+dynamoKeySegmentOverhead), raw)
-}
-
-func appendEscapedDynamoKeyBytes(dst []byte, raw []byte) []byte {
-	for _, b := range raw {
-		if b == dynamoKeyEscapeByte {
-			dst = append(dst, dynamoKeyEscapeByte, dynamoKeyEscapedZeroByte)
-			continue
-		}
-		dst = append(dst, b)
-	}
-	return dst
+	return memcomparable.AppendPrefix(make([]byte, 0, len(raw)+dynamoKeySegmentOverhead), raw)
 }
 
 func attributeValueEqual(left attributeValue, right attributeValue) bool {

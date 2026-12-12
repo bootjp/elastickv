@@ -49,27 +49,22 @@ func ValidateBootstrapAdmissionPayload(kind raftadmission.Kind, payload []byte) 
 	return nil
 }
 
+var bootstrapAdmissionPayloadValidators = map[raftadmission.Kind]func([]byte) error{
+	raftadmission.Data:              validateBootstrapDataPayload,
+	raftadmission.Maintenance:       validateBootstrapDataPayload,
+	raftadmission.HLC:               validateBootstrapHLCPayload,
+	raftadmission.Allocator:         validateBootstrapAllocatorPayload,
+	raftadmission.Catalog:           validateBootstrapCatalogPayload,
+	raftadmission.Registration:      validateBootstrapRegistrationPayload,
+	raftadmission.Control:           validateBootstrapControlPayload,
+	raftadmission.LearnerCompletion: validateBootstrapLearnerCompletionPayload,
+	raftadmission.MVCCActivation:    validateBootstrapMVCCActivationPayload,
+	raftadmission.Recovery:          validateBootstrapActivationPayload,
+	raftadmission.Rotation:          ValidateBootstrapRotationPayload,
+}
+
 func bootstrapAdmissionPayloadValidator(kind raftadmission.Kind) func([]byte) error {
-	switch kind {
-	case raftadmission.Data, raftadmission.Maintenance:
-		return validateBootstrapDataPayload
-	case raftadmission.HLC:
-		return validateBootstrapHLCPayload
-	case raftadmission.Allocator:
-		return validateBootstrapAllocatorPayload
-	case raftadmission.Catalog:
-		return validateBootstrapCatalogPayload
-	case raftadmission.Registration:
-		return validateBootstrapRegistrationPayload
-	case raftadmission.Control:
-		return validateBootstrapControlPayload
-	case raftadmission.Recovery:
-		return validateBootstrapActivationPayload
-	case raftadmission.Rotation:
-		return ValidateBootstrapRotationPayload
-	default:
-		return nil
-	}
+	return bootstrapAdmissionPayloadValidators[kind]
 }
 
 func validateBootstrapActivationPayload(payload []byte) error {
@@ -83,6 +78,22 @@ func validateBootstrapActivationPayload(payload []byte) error {
 func validateBootstrapControlPayload(payload []byte) error {
 	if !bootstrapPreparePayload(payload) {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
+	}
+	return nil
+}
+
+func validateBootstrapMVCCActivationPayload(payload []byte) error {
+	_, matched, err := kv.DecodeMVCCActivationCommand(payload)
+	if err != nil || !matched {
+		return errors.Join(ErrBootstrapAdmissionPayload, err)
+	}
+	return nil
+}
+
+func validateBootstrapLearnerCompletionPayload(payload []byte) error {
+	_, matched, err := kv.DecodeMVCCLearnerCompletion(payload)
+	if err != nil || !matched {
+		return errors.Join(ErrBootstrapAdmissionPayload, err)
 	}
 	return nil
 }
@@ -237,6 +248,9 @@ func validateBootstrapReplicatedBackupPayload(payload []byte) error {
 }
 
 func validateBootstrapMigrationPayload(payload []byte) error {
+	if _, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
+		return errors.WithStack(err)
+	}
 	var message proto.Message
 	switch payload[0] {
 	case BootstrapPayloadImport:
@@ -248,10 +262,7 @@ func validateBootstrapMigrationPayload(payload []byte) error {
 	case BootstrapPayloadReadiness:
 		message = &pb.TargetStagedReadinessRequest{}
 	case bootstrapPayloadRetire:
-		if len(payload) == 1+bootstrapPayloadScalarSize && binary.BigEndian.Uint64(payload[1:]) != 0 {
-			return nil
-		}
-		return errors.WithStack(ErrBootstrapAdmissionPayload)
+		return validateBootstrapRetirePayload(payload)
 	default:
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
@@ -259,6 +270,13 @@ func validateBootstrapMigrationPayload(payload []byte) error {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
 	return decodeBootstrapAdmissionProto(payload[1:], message)
+}
+
+func validateBootstrapRetirePayload(payload []byte) error {
+	if len(payload) == 1+bootstrapPayloadScalarSize && binary.BigEndian.Uint64(payload[1:]) != 0 {
+		return nil
+	}
+	return errors.WithStack(ErrBootstrapAdmissionPayload)
 }
 
 func decodeBootstrapAdmissionProto(payload []byte, message proto.Message) error {

@@ -62,7 +62,7 @@ func TestEnginePipelineDispatchActualSnapshotOwnershipSurvivesNewerCheckpoint(t 
 	oldPath := fsmSnapPath(e.fsmSnapDir, token.Index)
 	require.FileExists(t, oldPath, "newer prewrite/purge cannot unlink the held old request's payload")
 	restored := &testStateMachine{}
-	require.NoError(t, openAndRestoreFSMSnapshot(restored, oldPath, token.CRC32C))
+	require.NoError(t, openAndRestoreFSMSnapshot(restored, oldPath, token.CRC32C, token.Index))
 	require.Equal(t, [][]byte{[]byte("held-transport-prefix")}, restored.Applied())
 	unblock()
 	c.pumpUntil(t, func() bool { return dispatchSnapshotPinCount(files, old) == 0 }, "actual dispatch/report retirement")

@@ -1,0 +1,214 @@
+package server
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const protectedLearnerTestControllerToken = "protected-learner-controller-e2e"
+
+func TestProtectedMVCCLearnerCompletesThroughRuntimeTLS(t *testing.T) {
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	base, artifacts := t.TempDir(), t.TempDir()
+	identities := multiEnablementIdentities(t, base)
+	source, learner := identities[0], identities[1]
+	source.raw.LearnerControllerTokenFile = filepath.Join(artifacts, "learner-controller-token")
+	require.NoError(t, os.WriteFile(source.raw.LearnerControllerTokenFile, []byte(protectedLearnerTestControllerToken), 0o600))
+	group := noderuntime.GroupSpec{ID: 1, Address: source.address}
+	enablementLegacyCut(t, base, group)
+	manifest := enablementSignedBaseline(t, source.dir, source.config, group)
+	baselineSigner := *source.config
+	baselineSigner.Provisions = source.config.Provisions[:1]
+	activation := enablementMigrateAndCertify(t, source.dir, &baselineSigner, manifest)
+	setLearnerTestActivationArtifact(t, artifacts, activation, source, learner)
+	enablementStartProtected(t, base, source.configDir, group).close()
+	trust := installLearnerTestTrust(t, artifacts, source, learner, manifest)
+	// The recovery provision must authenticate A before a checkpoint
+	// advances its selected WAL base past the activation.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
+	node := enablementStartProtected(t, base, source.configDir, group)
+	publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
+	node.close()
+
+	sourceProvision := t.TempDir()
+	require.NoError(t, provisionOfflineMVCCRecovery(t.Context(), source.dir, sourceProvision, source.id, offlineMVCCKeys{}, source.configDir))
+	setLearnerTestRuntimeConfig(t, source, sourceProvision)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	leader := openProtectedLearnerTestRuntime(t, base, source, nil)
+	require.Eventually(t, leader.runtime.PublicReady, enablementE2EWait, 20*time.Millisecond)
+	enrollment := requestProtectedTestLearner(t, leader, learner)
+	startProtectedLearnerFromEnrollment(t, base, leader, source, learner, enrollment)
+}
+
+func setLearnerTestActivationArtifact(t *testing.T, dir string, payload []byte, identities ...*multiEnablementIdentity) {
+	t.Helper()
+	path := filepath.Join(dir, "activation.bin")
+	require.NoError(t, os.WriteFile(path, payload, 0o600))
+	for _, id := range identities {
+		id.raw.ActivationFile = path
+		multiEnablementWriteConfig(t, id)
+	}
+}
+
+func installLearnerTestTrust(t *testing.T, artifacts string, source, candidate *multiEnablementIdentity, manifest raftbootstrap.BaselineManifest) mvccActivationTrust {
+	t.Helper()
+	sourceKey, candidateKey := learnerTestSigningKey(t, source), learnerTestSigningKey(t, candidate)
+	trust := mvccActivationTrust{Group: 1, Lineage: source.config.Local.Cluster,
+		Members: map[uint64][]byte{source.raw.Local: sourceKey[ed25519.SeedSize:], candidate.raw.Local: candidateKey[ed25519.SeedSize:]}}
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.trust.json", trust)
+	baseline, err := raftbootstrap.MarshalBaselineManifest(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(artifacts, "group-1.baseline"), baseline, 0o600))
+	t.Setenv(mvccActivationDirEnv, artifacts)
+	t.Setenv(mvccProtectedBaselineDirEnv, artifacts)
+	return trust
+}
+
+func publishLearnerTestMVCCActivation(t *testing.T, source *enablementProtectedNode, trust *mvccActivationTrust, artifacts string) {
+	t.Helper()
+	engine, ok := source.runtime.Engine.(interface {
+		NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool)
+	})
+	require.True(t, ok)
+	configuration, _, authoritative := engine.NativeConfigurationSnapshot()
+	require.True(t, authoritative)
+	cmd := kv.MVCCActivationCommand{Group: trust.Group, Lineage: trust.Lineage, Configuration: configuration}
+	key, ok := source.runtime.BootstrapPeerConfig.ServerTLS.Certificates[0].PrivateKey.(ed25519.PrivateKey)
+	require.True(t, ok)
+	require.NoError(t, trust.addApproval(&cmd, source.runtime.BootstrapPeerConfig.Local.Member, key))
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.request.json", cmd)
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	require.NoError(t, watchMVCCActivation(ctx, source.runtime, source.runtime.Engine, artifacts))
+}
+
+func learnerTestSigningKey(t *testing.T, id *multiEnablementIdentity) ed25519.PrivateKey {
+	t.Helper()
+	key, ok := id.config.ServerTLS.Certificates[0].PrivateKey.(ed25519.PrivateKey)
+	require.True(t, ok)
+	return key
+}
+
+func setLearnerTestRuntimeConfig(t *testing.T, id *multiEnablementIdentity, provision string) {
+	t.Helper()
+	signing := t.TempDir()
+	key, err := x509.MarshalPKCS8PrivateKey(learnerTestSigningKey(t, id))
+	require.NoError(t, err)
+	multiEnablementPEM(t, filepath.Join(signing, "group-1.pem"), "PRIVATE KEY", key)
+	t.Setenv(mvccRaftPeerAuthEnv, "1")
+	t.Setenv(mvccLearnerSigningDirEnv, signing)
+	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
+}
+
+func openProtectedLearnerTestRuntime(t *testing.T, base string, identity *multiEnablementIdentity, joining []raftengine.Server) *multiEnablementProcess {
+	t.Helper()
+	group := noderuntime.GroupSpec{ID: 1, Address: identity.address}
+	bootstrap := noderuntime.BootstrapConfig{PeerConfigDir: identity.configDir, JoinAsLearner: len(joining) != 0, JoinServers: joining}
+	specs, domain, err := clusterbootstrap.LoadProtectedBootstrapDomain(identity.id, base, []noderuntime.GroupSpec{group}, false, bootstrap)
+	require.NoError(t, err)
+	t.Cleanup(domain.Admission.Close)
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, nil, group.ID)
+	clock := kv.NewHLC()
+	builder := shardGroupBuilder{raftID: identity.id, raftDir: base, factory: enablementFactory(), bootstrapCfg: bootstrap,
+		clock: clock, readTracker: kv.NewActiveTimestampTracker(), routeEngine: routes, bootstrapSpecs: specs}
+	runtime, shard, err := builder.build(group)
+	require.NoError(t, err)
+	t.Cleanup(runtime.Close)
+	process := &multiEnablementProcess{runtime: runtime, shard: shard, domain: domain, served: make(chan error, 1)}
+	process.ctx, process.cancel = context.WithCancel(t.Context())
+	process.eg, process.ctx = errgroup.WithContext(process.ctx)
+	options := append([]grpc.ServerOption{}, runtime.TransportServerOptions...)
+	options = append(options, multiEnablementNetwork(t, process, routes, clock)...)
+	process.server = grpc.NewServer(options...)
+	clusterbootstrap.RuntimeCore(runtime).RegisterGRPC(process.server)
+	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServer(runtime.Engine))
+	pb.RegisterInternalServer(process.server, adapter.NewInternalWithEngine(nil, runtime.Engine, clock, nil,
+		adapter.WithInternalAdminProposer(shard.Proposer()), adapter.WithInternalMVCCLearnerCompletion(runtime.StateMachine)))
+	go func() { process.served <- process.server.Serve(identity.listener) }()
+	t.Cleanup(func() { multiEnablementStop(t, []*multiEnablementProcess{process}) })
+	return process
+}
+
+func requestProtectedTestLearner(t *testing.T, leader *multiEnablementProcess, learner *multiEnablementIdentity) mvccLearnerEnrollment {
+	t.Helper()
+	cfg := leader.runtime.BootstrapPeerConfig
+	conn, err := grpc.NewClient(cfg.Local.Address, grpc.WithTransportCredentials(credentials.NewTLS(learner.config.ClientTLS)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	admin := pb.NewRaftAdminClient(conn)
+	request := &pb.RaftAdminAddLearnerRequest{
+		Id: learner.id, Address: learner.address, PreviousIndex: leader.runtime.Engine.Status().ConfigurationIndex,
+	}
+	peerContext := metadata.AppendToOutgoingContext(ctx, clusterbootstrap.BootstrapControlHeader, cfg.StartupToken)
+	_, err = admin.AddLearner(peerContext, request)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	controllerContext := metadata.AppendToOutgoingContext(ctx, clusterbootstrap.LearnerControllerHeader, protectedLearnerTestControllerToken)
+	resp, err := admin.AddLearner(controllerContext, request)
+	require.NoError(t, err)
+	var enrollment mvccLearnerEnrollment
+	require.NoError(t, json.Unmarshal(resp.GetMvccEnrollment(), &enrollment))
+	require.Equal(t, resp.GetIndex(), enrollment.Request.AddedIndex)
+	require.Equal(t, learner.raw.Local, enrollment.Request.Peer)
+	return enrollment
+}
+
+func startProtectedLearnerFromEnrollment(t *testing.T, base string, leader *multiEnablementProcess,
+	source, learner *multiEnablementIdentity, enrollment mvccLearnerEnrollment,
+) {
+	t.Helper()
+	intent, present, err := raftbootstrap.NewStore(source.dir).LoadIntent()
+	require.NoError(t, err)
+	require.True(t, present)
+	baseline, err := raftbootstrap.ConfigurationDigest(intent.Baseline)
+	require.NoError(t, err)
+	policy := raftbootstrap.Policy{Identity: intent.Identity, BaselineDigest: baseline, Minimum: intent.Minimum, Floor: intent.Floor}
+	require.NoError(t, os.MkdirAll(learner.dir, 0o700))
+	require.NoError(t, raftbootstrap.NewStore(learner.dir).RepairRequired(intent, raftbootstrap.Evidence{
+		Identity: &intent.Identity, BaselineDigest: &baseline, Policy: &policy,
+	}))
+	provision := t.TempDir()
+	setLearnerTestRuntimeConfig(t, learner, provision)
+	require.NoError(t, provisionMVCCLearnerEnrollment(learner.dir, provision, learner.id, learner.address, learner.configDir, enrollment))
+	member := openProtectedLearnerTestRuntime(t, base, learner, []raftengine.Server{
+		{ID: source.id, Address: source.address, Suffrage: noderuntime.VoterSuffrage},
+		{ID: learner.id, Address: learner.address, Suffrage: "learner"},
+	})
+	cache := prepareAdminConnCache(member.ctx, member.eg, true, member.runtime)
+	require.NoError(t, startMVCCLearnerCompletionWatcher(member.ctx, member.eg, member.runtime, member.shard.Proposer(),
+		cache, learner.raw.Local, "learner-test-admin-token", learnerTestSigningKey(t, learner)))
+	aware, ok := leader.runtime.StateMachine.(raftengine.LearnerSnapshotConfigurationAware)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		requests, err := aware.PendingLearnerSnapshots(t.Context())
+		return err == nil && len(requests) == 0 && member.runtime.Engine.Status().AppliedIndex >= enrollment.Request.Minimum
+	}, 40*time.Second, 50*time.Millisecond, "a real protected first snapshot and completion must reach the Raft leader")
+	value, err := member.runtime.Store.GetAt(t.Context(), []byte("legacy-key"), ^uint64(0))
+	require.NoError(t, err)
+	require.Equal(t, "original-value", string(value))
+}

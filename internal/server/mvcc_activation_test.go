@@ -1,0 +1,158 @@
+package server
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+)
+
+func TestProtectedMVCCActivationWatcher(t *testing.T) {
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	base, configDir, artifacts := t.TempDir(), t.TempDir(), t.TempDir()
+	raw, cfg := enablementPeerConfig(t)
+	group := noderuntime.GroupSpec{ID: 1, Address: cfg.Local.Address}
+	dir := enablementLegacyCut(t, base, group)
+	manifest := enablementSignedBaseline(t, dir, cfg, group)
+	payload := enablementMigrateAndCertify(t, dir, cfg, manifest)
+	raw.ActivationFile = filepath.Join(configDir, "activation.bin")
+	require.NoError(t, os.WriteFile(raw.ActivationFile, payload, 0o600))
+	writeMVCCActivationTestJSON(t, configDir, "group-1.json", raw)
+	enablementStartProtected(t, base, configDir, group).close()
+
+	pub, key, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	trust := mvccActivationTrust{Group: group.ID, Lineage: cfg.Local.Cluster, Members: map[uint64][]byte{cfg.Local.Member: pub}}
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.trust.json", trust)
+	baseline, err := raftbootstrap.MarshalBaselineManifest(manifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(artifacts, "group-1.baseline"), baseline, 0o600))
+	t.Setenv(mvccActivationDirEnv, artifacts)
+	t.Setenv(mvccProtectedBaselineDirEnv, artifacts)
+	node := enablementStartProtected(t, base, configDir, group)
+	runtime := node.runtime
+	engine, ok := runtime.Engine.(interface {
+		NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool)
+	})
+	require.True(t, ok)
+	native, _, authoritative := engine.NativeConfigurationSnapshot()
+	require.True(t, authoritative)
+	cmd := kv.MVCCActivationCommand{Group: group.ID, Lineage: trust.Lineage, Configuration: native}
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.request.json", cmd)
+	issued, err := submitMVCCActivation(t.Context(), runtime, runtime.Engine, artifacts, &trust)
+	require.ErrorIs(t, err, kv.ErrMVCCActivationUnauthorized)
+	require.False(t, issued)
+	require.NoError(t, trust.addApproval(&cmd, cfg.Local.Member, key))
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.request.json", cmd)
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	issued, err = submitMVCCActivation(ctx, runtime, runtime.Engine, artifacts, &trust)
+	require.NoError(t, err)
+	require.True(t, issued)
+	require.NoError(t, watchMVCCActivation(ctx, runtime, runtime.Engine, artifacts))
+	activationStore, ok := runtime.Store.(store.MVCCActivationStore)
+	require.True(t, ok)
+	a, exists, err := activationStore.ReadMVCCActivation(ctx)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Greater(t, a.Index, native.Index)
+}
+
+func writeMVCCActivationTestJSON(t *testing.T, dir, name string, value any) {
+	t.Helper()
+	body, err := json.Marshal(value)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), body, 0o600))
+}
+
+func TestProtectedMVCCActivationAdmissionScope(t *testing.T) {
+	domain, fixture := readyMVCCActivationEncryption(t)
+	const group = uint64(1)
+	pub, key, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	trust := mvccActivationTrust{Group: group, Lineage: [16]byte{1}, Members: map[uint64][]byte{1: pub}}
+	cmd := kv.MVCCActivationCommand{Group: group, Lineage: trust.Lineage,
+		Configuration: raftengine.NativeConfiguration{Index: 1, Voters: []uint64{1},
+			Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "localhost:9000"}}}}
+	require.NoError(t, trust.addApproval(&cmd, 1, key))
+	require.NoError(t, trust.authorize(t.Context(), cmd))
+	plain, err := kv.MarshalMVCCActivationCommand(cmd)
+	require.NoError(t, err)
+	ctx, op, err := domain.Admission.BeginMVCCActivation(t.Context(), group, plain)
+	require.NoError(t, err)
+	defer op.CancelAndJoin()
+	_, _, err = domain.Admission.Begin(t.Context(), raftadmission.MVCCActivation)
+	require.ErrorIs(t, err, raftadmission.ErrClosed)
+	wrap := fixture.group.RaftPayloadWrap()
+	final, err := wrap(plain)
+	require.NoError(t, err)
+	_, err = domain.Admission.BindProposal(ctx, group, plain)
+	require.Error(t, err, "encrypted admission must reject cleartext")
+	bound, err := domain.Admission.BindProposal(ctx, group, final)
+	require.NoError(t, err)
+	check := func(request raftengine.NativeRequest) error {
+		return domain.Admission.WithNative(ctx, group, func(scope raftengine.NativeScope) error { return scope.Check(bound, request) })
+	}
+	require.NoError(t, check(raftengine.NativeRequest{Operation: raftengine.NativeProposal, PayloadDigest: sha256.Sum256(final)}))
+	require.ErrorIs(t, check(raftengine.NativeRequest{Operation: raftengine.NativeProposal, PayloadDigest: sha256.Sum256(plain)}), raftadmission.ErrClosed)
+	require.ErrorIs(t, check(raftengine.NativeRequest{Operation: raftengine.NativeReadIndex}), raftadmission.ErrClosed)
+	changed := cmd
+	changed.Configuration.Index++
+	require.NoError(t, trust.addApproval(&changed, 1, key))
+	alternate, err := kv.MarshalMVCCActivationCommand(changed)
+	require.NoError(t, err)
+	alternate, err = wrap(alternate)
+	require.NoError(t, err)
+	_, err = domain.Admission.BindProposal(ctx, group, alternate)
+	require.ErrorIs(t, err, raftadmission.ErrClosed, "only the authorized plaintext may be sealed")
+	_, child, err := domain.Admission.Begin(ctx, raftadmission.Recovery)
+	require.ErrorIs(t, err, raftadmission.ErrClosed)
+	require.Nil(t, child)
+	for _, changed := range []kv.MVCCActivationCommand{
+		{Group: group + 1, Lineage: cmd.Lineage, Configuration: cmd.Configuration, Authorization: cmd.Authorization},
+		{Group: group, Lineage: [16]byte{2}, Configuration: cmd.Configuration, Authorization: cmd.Authorization},
+	} {
+		other, err := kv.MarshalMVCCActivationCommand(changed)
+		require.NoError(t, err)
+		other, err = wrap(other)
+		require.NoError(t, err)
+		_, err = domain.Admission.BindProposal(ctx, group, other)
+		require.ErrorIs(t, err, raftadmission.ErrClosed)
+	}
+	for _, kind := range []raftadmission.Kind{raftadmission.Control, raftadmission.Recovery, raftadmission.HLC} {
+		other, otherOp, err := domain.Admission.Begin(t.Context(), kind)
+		require.NoError(t, err)
+		_, err = domain.Admission.BindProposal(other, group, final)
+		otherOp.CancelAndJoin()
+		require.ErrorIs(t, err, clusterbootstrap.ErrBootstrapAdmissionPayload)
+	}
+}
+
+func readyMVCCActivationEncryption(t *testing.T) (*clusterbootstrap.BootstrapDomain, *encryptionRuntimeIOFixture) {
+	t.Helper()
+	fixture := newEncryptionRuntimeIOFixture(t)
+	request := bootstrapEncryptionDomainRequest(true, false, fixture.cfg.SidecarPath)
+	domain, err := clusterbootstrap.NewBootstrapDomain(raftbootstrap.UUID{1}, []noderuntime.GroupSpec{{ID: 1}},
+		request, bootstrapEncryptionDomainWiring(fixture))
+	require.NoError(t, err)
+	t.Cleanup(domain.Admission.Close)
+	bootstrapIngressObserve(t, domain.Admission, 1)
+	bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: domain})
+	require.NoError(t, domain.AttachEncryptionGroup(1, fixture.group))
+	ticket, err := domain.Admission.EncryptionTicket()
+	require.NoError(t, err)
+	require.NoError(t, domain.Admission.PublishEncryption(ticket, raftbootstrap.Digest{1}))
+	return domain, fixture
+}

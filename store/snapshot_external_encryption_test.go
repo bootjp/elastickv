@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 
@@ -10,6 +11,73 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExternalSnapshotRejectsCleartextLabelledEnvelopeWithoutDestinationCipher(t *testing.T) {
+	t.Parallel()
+	envelope, err := (&encryption.Envelope{Version: encryption.EnvelopeVersionV1, KeyID: 1,
+		Body: make([]byte, encryption.TagSize)}).Encode()
+	require.NoError(t, err)
+	value := append(make([]byte, valueHeaderSize), envelope...)
+	plain := &pebbleStore{}
+	require.ErrorIs(t, plain.authenticateExternalSnapshotValue(encodeKey([]byte("user"), 1), value, false), ErrEncryptedReadIntegrity)
+	// The catalog delta and route codecs legitimately share an envelope-like
+	// prefix. Only records whose embedded ID matches the physical key qualify.
+	deltaKey := binary.BigEndian.AppendUint64([]byte("!dist|delta|"), 2)
+	delta := make([]byte, 25+17)
+	delta[0] = 1
+	binary.BigEndian.PutUint64(delta[1:9], 1)
+	binary.BigEndian.PutUint64(delta[9:17], 2)
+	binary.BigEndian.PutUint64(delta[17:25], 1)
+	delta[25] = 2 // delete mutation, followed by its route ID and zero payload length
+	binary.BigEndian.PutUint64(delta[26:34], 1)
+	require.True(t, isKnownPlaintextCatalogRecord(encodeKey(deltaKey, 3), delta))
+	binary.BigEndian.PutUint64(delta[9:17], 3)
+	require.False(t, isKnownPlaintextCatalogRecord(encodeKey(deltaKey, 3), delta))
+	routeEnvelope, err := (&encryption.Envelope{Version: encryption.EnvelopeVersionV2, KeyID: 1,
+		Body: make([]byte, encryption.TagSize+64)}).Encode()
+	require.NoError(t, err)
+	routeID := binary.BigEndian.Uint64(routeEnvelope[1:9])
+	routeKey := binary.BigEndian.AppendUint64([]byte("!dist|route|"), routeID)
+	require.False(t, isKnownPlaintextCatalogRecord(encodeKey(routeKey, 3), routeEnvelope),
+		"matching route ID alone must not exempt a ciphertext envelope")
+	// A normal V1 route can also be a syntactically valid envelope. A
+	// structure-only exception would accept a mislabeled ciphertext here.
+	dual := make([]byte, 35)
+	dual[0] = 1
+	binary.BigEndian.PutUint64(dual[1:9], 1)  // route ID
+	binary.BigEndian.PutUint64(dual[9:17], 1) // group ID
+	dualKey := encodeKey(binary.BigEndian.AppendUint64([]byte("!dist|route|"), 1), 3)
+	_, err = encryption.DecodeEnvelope(dual)
+	require.NoError(t, err)
+	require.True(t, isKnownPlaintextCatalogRecord(dualKey, dual))
+	dualStored := append(make([]byte, valueHeaderSize), dual...)
+	require.ErrorIs(t, plain.authenticateExternalSnapshotValue(dualKey, dualStored, false), ErrEncryptedReadIntegrity)
+	require.NoError(t, plain.authenticateExternalSnapshotValue(dualKey, dualStored, true))
+}
+
+func TestExternalRestoreRejectsAmbiguousCatalogWithoutPinnedPayload(t *testing.T) {
+	t.Parallel()
+	source, err := NewPebbleStore(filepath.Join(t.TempDir(), "source"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, source.Close()) }()
+	routeKey := binary.BigEndian.AppendUint64([]byte("!dist|route|"), 1)
+	route := make([]byte, 35)
+	route[0] = 1
+	binary.BigEndian.PutUint64(route[1:9], 1)
+	binary.BigEndian.PutUint64(route[9:17], 1)
+	require.NoError(t, source.PutAt(t.Context(), routeKey, route, 3, 0))
+	raw := externalTestSnapshot(t, source)
+	destination, err := NewPebbleStore(filepath.Join(t.TempDir(), "destination"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, destination.Close()) }()
+	require.NoError(t, destination.PutAt(t.Context(), []byte("sentinel"), []byte("present"), 2, 0))
+	restorer, ok := destination.(ExternalSnapshotRestorer)
+	require.True(t, ok)
+	require.ErrorIs(t, restorer.RestoreExternal(t.Context(), bytes.NewReader(raw)), ErrEncryptedReadIntegrity)
+	value, err := destination.GetAt(t.Context(), []byte("sentinel"), 2)
+	require.NoError(t, err)
+	require.Equal(t, []byte("present"), value)
+}
 
 func TestExternalSnapshotEncryptedPebbleBoundary(t *testing.T) {
 	t.Parallel()

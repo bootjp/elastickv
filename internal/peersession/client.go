@@ -67,7 +67,7 @@ func (h *Handle) GetRequestMetadata(ctx context.Context, _ ...string) (map[strin
 	o := h.owner
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if _, ok := o.methods[ri.Method]; !ok {
+	if _, ok := o.methods[ri.Method]; !ok && ri.Method != grantMethod {
 		return nil, denied()
 	}
 	if !o.currentLocked(h.c, h.s) || h.s.phase != complete {
@@ -148,13 +148,14 @@ func (h *Handle) NewStream(ctx context.Context, cc grpc.ClientConnInterface, des
 		cancel()
 		return nil, errors.WithStack(err)
 	}
-	return &clientStream{ClientStream: stream, handle: h, method: m, cancel: cancel, validation: validation, serverStreams: desc.ServerStreams}, nil
+	return &clientStream{ClientStream: stream, handle: h, method: m, scope: owned, cancel: cancel, validation: validation, serverStreams: desc.ServerStreams}, nil
 }
 
 type clientStream struct {
 	grpc.ClientStream
 	handle        *Handle
 	method        Method
+	scope         context.Context
 	cancel        context.CancelFunc
 	mu            sync.Mutex
 	request       Message
@@ -209,7 +210,9 @@ func (s *clientStream) RecvMsg(m any) error {
 	if err != nil {
 		return err
 	}
-	err = s.handle.validate(s.Context(), msg, false)
+	// gRPC can cancel its transport context as soon as the final reply is
+	// decoded. The caller and peer session still own this reply check.
+	err = s.handle.validate(s.scope, msg, false)
 	if !s.serverStreams {
 		s.cancel()
 	}

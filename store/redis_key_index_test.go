@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"testing"
 
@@ -72,4 +73,36 @@ func TestRedisKeyIndexBackfillRequiresWriterRegistration(t *testing.T) {
 	keys, err = view.Scan(ctx, nil, nil, 3)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("legacy"), []byte("raft")}, keys)
+}
+
+func TestRedisKeyIndexSurvivesMVCCStartupMigration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, err := newPebbleStoreInFormat(t.TempDir(), pebbleLegacyKeys, WithRedisKeyIndex())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	base, ok := db.RedisKeyIndexView()
+	require.True(t, ok)
+	require.NoError(t, base.Backfill(ctx, [][]byte{[]byte("legacy\x00")}))
+	activation := MVCCActivation{Group: 7, Index: 8, Term: 3, ConfigurationIndex: 1,
+		Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
+	require.NoError(t, db.ApplyRaftEntry(ctx, activation.Index, func(ctx context.Context) error {
+		return db.StageMVCCActivation(ctx, activation)
+	}))
+	require.NoError(t, db.CompleteMVCCStartupMigration(ctx, MVCCStartupCut{
+		Activation: activation, Commit: activation.Index, WALDigest: [32]byte{3},
+	}))
+	_, err = base.Scan(ctx, nil, nil, 10)
+	require.ErrorIs(t, err, ErrRedisKeyIndexViewChanged)
+
+	current, ok := db.RedisKeyIndexView()
+	require.True(t, ok)
+	require.NoError(t, db.ApplyPreparedMutationsRaftAt(ctx, []*KVPairMutation{
+		{Op: OpTypePut, Key: []byte("prepared"), Value: []byte("v")},
+	}, nil, 1, 2, nil, 9))
+	require.NoError(t, current.Backfill(ctx, [][]byte{[]byte("backfill\xff")}))
+	keys, err := current.Scan(ctx, nil, nil, 10)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("backfill\xff"), []byte("legacy\x00"), []byte("prepared")}, keys)
 }

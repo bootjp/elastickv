@@ -181,6 +181,14 @@ preparation digest. A snapshot never establishes local preparation by itself.
 
 ## Start And Verify
 
+For protected MVCC learner additions, configure `learner_controller_token_file`
+on every replica eligible to lead the group if additions should remain available
+after failover. Apply the same setting to the protected groups sharing a listener.
+Issue the credential to membership operators separately from startup, Admin,
+migration, and S3 peer credentials. Send `RaftAdmin.AddLearner` to the current
+group leader over mTLS with the `x-elastickv-learner-controller-token` gRPC metadata.
+With no configured controller token, protected additions return `PermissionDenied`.
+
 Start all members with their original identities and the protected per-group
 configuration directory, using `--raftBootstrapPeerConfigDir=/ops/protected`.
 That directory contains `group-N.json` for every local group, including group

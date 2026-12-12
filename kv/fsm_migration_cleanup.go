@@ -90,6 +90,12 @@ func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner s
 		}
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: inspect legacy metadata clear"))
 	}
+	if err := f.checkMigrationHistoryBeforeRetirement(ctx, jobID); err != nil {
+		if errors.Is(err, store.ErrMVCCHistoryHeld) {
+			return err
+		}
+		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+	}
 	if err := cleaner.ClearMigrationState(ctx, jobID, f.pendingApplyIdx); err != nil {
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: clear migration state"))
 	}
@@ -107,7 +113,7 @@ func isMigrationCleanupOrdinaryApplyError(err error) bool {
 		errors.Is(err, store.ErrInvalidImportVersion) ||
 		// A malformed or out-of-range cursor is decided from the request alone,
 		// so every replica rejects it identically.
-		errors.Is(err, store.ErrInvalidExportCursor) ||
+		errors.Is(err, store.ErrInvalidExportCursor) || errors.Is(err, store.ErrLogicalHistoryCommandRequired) ||
 		errors.Is(err, store.ErrInvalidExportBudget) ||
 		errors.Is(err, store.ErrValueTooLarge) ||
 		errors.Is(err, store.ErrSnapshotKeyTooLarge)
