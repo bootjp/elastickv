@@ -58,7 +58,7 @@ func (c *encryptedSnapshotCandidate) prepareEncryptionPublication(guard *encrypt
 		pub, err := guard.PreparePublication(c.applier)
 		*publish = pub
 		return errors.WithStack(err)
-	}, guard.FenceExchangedRegistration)
+	}, guard.ExchangeSnapshot)
 	return prepared != nil, errors.WithStack(err)
 }
 

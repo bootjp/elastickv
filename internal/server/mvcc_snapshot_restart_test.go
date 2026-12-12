@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
 	"net"
 	"os"
@@ -210,4 +212,71 @@ func replaceServerSnapshotTail(t *testing.T, stage string) {
 	entries[0].Data = bytes.Replace(data, []byte("committed-tail"), []byte("different-tail"), 1)
 	require.NoError(t, w.Save(hard, entries))
 	require.NoError(t, w.Sync())
+}
+
+func TestServerRestartsLearnerAfterFirstMVCCSnapshot(t *testing.T) {
+	child := buildServerWALFixtureBinary(t)
+	smallRestartWAL(t)
+	root, provision, trustDir := t.TempDir(), t.TempDir(), t.TempDir()
+	group := noderuntime.GroupSpec{ID: 7, Address: "127.0.0.1:7002"}
+	dir := noderuntime.GroupDataDir(root, "n2", group.ID, false)
+	local, voter := raftengine.DeriveNodeID("n2"), raftengine.DeriveNodeID("n1")
+	request := raftengine.LearnerSnapshotRequest{Group: group.ID, Peer: local, Lineage: [16]byte{1},
+		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
+	enrollment := mvccLearnerEnrollment{Request: request, Voters: []uint64{voter},
+		Activation: raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}}}
+	require.NoError(t, provisionMVCCLearnerEnrollment(dir, provision, "n2", "", "", enrollment))
+	cmd := exec.CommandContext(t.Context(), child, "-test.run=^TestServerFirstLearnerSnapshotChild$")
+	cmd.Env = append(os.Environ(), "ELASTICKV_TEST_SERVER_LEARNER_DIR="+dir, "ELASTICKV_TEST_SERVER_PROVISION="+provision)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.FileExists(t, filepath.Join(dir, "fsm.db", atomicdir.SnapshotGenerationFile))
+	index, commit := readServerWALCut(t, filepath.Join(dir, "wal"))
+	require.Positive(t, index)
+	require.Equal(t, index, commit)
+
+	voterKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	localKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	writeMVCCActivationTestJSON(t, trustDir, "group-7.trust.json", mvccActivationTrust{Group: group.ID, Lineage: request.Lineage,
+		Members: map[uint64][]byte{voter: voterKey[ed25519.SeedSize:], local: localKey[ed25519.SeedSize:]}})
+	key, err := x509.MarshalPKCS8PrivateKey(localKey)
+	require.NoError(t, err)
+	multiEnablementPEM(t, filepath.Join(trustDir, "group-7.pem"), "PRIVATE KEY", key)
+	t.Setenv(mvccRaftPeerAuthEnv, "1")
+	t.Setenv(mvccActivationDirEnv, trustDir)
+	t.Setenv(mvccLearnerSigningDirEnv, trustDir)
+	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
+	cfg := noderuntime.BootstrapConfig{JoinAsLearner: true, JoinServers: []raftengine.Server{
+		{ID: "n1", Address: "127.0.0.1:7001", Suffrage: "voter"}, {ID: "n2", Address: group.Address, Suffrage: "learner"},
+	}}
+	groups := []noderuntime.GroupSpec{group}
+	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
+	require.NoError(t, err)
+	runtimes, _, err := buildShardGroups(nil, "n2", root, groups, false, false, cfg,
+		factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
+	require.NoError(t, err)
+	require.Len(t, runtimes, 1)
+	t.Cleanup(runtimes[0].Close)
+	require.Equal(t, commit, runtimes[0].Engine.Status().AppliedIndex)
+	value, err := runtimes[0].Store.GetAt(t.Context(), []byte("key"), 2)
+	require.NoError(t, err)
+	require.Equal(t, "received", string(value))
+	proof, ready, err := requireRestartType[mvccLearnerInstallReader](t, runtimes[0].Engine).PendingMVCCLearnerInstall(t.Context())
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, request, proof.Request)
+	require.Equal(t, index, proof.Index)
+
+	require.NoError(t, requireRestartType[raftengine.AppliedIndexWriter](t, runtimes[0].Store).SetDurableAppliedIndex(commit+1))
+	runtimes[0].Close()
+	// A readable WAL with the right identity still needs its independent
+	// receipt. Restoring the receipt also restores the applied-index check.
+	receipt := filepath.Join(dir, "mvcc-wal.commit")
+	require.NoError(t, os.Rename(receipt, receipt+".saved"))
+	_, err = prepareReceivedGroups("n2", root, groups, false, false, cfg)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoFileExists(t, receipt)
+	require.NoError(t, os.Rename(receipt+".saved", receipt))
+	_, err = prepareReceivedGroups("n2", root, groups, false, false, cfg)
+	require.ErrorContains(t, err, "exceeds recovered commit")
 }

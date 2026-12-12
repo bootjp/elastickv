@@ -44,7 +44,7 @@ func (p *ttlInlineWrappedProposalRecorder) ProposeTTLInlineCapability(_ context.
 func TestDynamicWrappedProposerTTLInlineCapability(t *testing.T) {
 	t.Parallel()
 	inner := &ttlInlineWrappedProposalRecorder{}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	var wrap RaftPayloadWrapper = func(payload []byte) ([]byte, error) {
 		return append([]byte("wrapped:"), payload...), nil
 	}
@@ -106,6 +106,29 @@ func TestApplyRaftPayloadWrap_NilIsPassThrough(t *testing.T) {
 	}
 }
 
+func TestDynamicWrappedProposerRejectsReplacedPlaintextPublication(t *testing.T) {
+	group := &ShardGroup{}
+	p := &dynamicWrappedProposer{wrapPtr: &group.raftPayloadWrap}
+	ctx, _, err := p.wrapProposal(t.Context(), []byte("queued"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	group.SetRaftPayloadWrap(func(data []byte) ([]byte, error) { return data, nil })
+	group.SetRaftPayloadWrap(nil)
+	appends := 0
+	appendEntry := func() error { appends++; return nil }
+	if err := raftengine.AppendWithProposalPayloadFence(ctx, appendEntry); !errors.Is(err, raftengine.ErrEnvelopeCutoverInProgress) {
+		t.Fatalf("superseded plaintext proposal returned %v", err)
+	}
+	fresh, _, err := p.wrapProposal(t.Context(), []byte("retry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raftengine.AppendWithProposalPayloadFence(fresh, appendEntry); err != nil || appends != 1 {
+		t.Fatalf("fresh plaintext publication: appends=%d err=%v", appends, err)
+	}
+}
+
 func TestApplyRaftPayloadWrap_PropagatesError(t *testing.T) {
 	t.Parallel()
 	sentinel := errors.New("wrap-side fail")
@@ -120,7 +143,7 @@ func TestDynamicWrappedProposer_PropagatesWrapperError(t *testing.T) {
 	t.Parallel()
 	sentinel := errors.New("wrapper denied")
 	inner := &fakeProposer{}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	var wrap RaftPayloadWrapper = func([]byte) ([]byte, error) { return nil, sentinel }
 	wrapPtr.Store(&wrap)
 	wp := newDynamicWrappedProposer(inner, &wrapPtr)
@@ -145,7 +168,7 @@ func TestDynamicWrappedProposer_RoundTripWithRealCipher(t *testing.T) {
 	const kid uint32 = 0x42
 	c := encryptiontest.NewCipher(t, kid)
 
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	var wrap RaftPayloadWrapper = func(p []byte) ([]byte, error) {
 		nonce := make([]byte, encryption.NonceSize)
 		if _, err := rand.Read(nonce); err != nil {
@@ -191,7 +214,7 @@ func TestDynamicWrappedProposer_NilPointerReturnsInnerVerbatim(t *testing.T) {
 // ProposeAdmin correctly.
 func TestDynamicWrappedProposer_NilStoredIsPassThrough(t *testing.T) {
 	t.Parallel()
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	inner := &fakeProposer{}
 	wp := newDynamicWrappedProposer(inner, &wrapPtr)
 
@@ -223,7 +246,7 @@ func TestDynamicWrappedProposer_NilStoredIsPassThrough(t *testing.T) {
 // proposer.
 func TestDynamicWrappedProposer_LoadsCurrentWrapEveryCall(t *testing.T) {
 	t.Parallel()
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	inner := &fakeProposer{}
 	wp := newDynamicWrappedProposer(inner, &wrapPtr)
 
@@ -402,7 +425,7 @@ func (e *recordingEngineForShardGroup) ProposeAdmin(ctx context.Context, data []
 // post-cutover cleartext admin entries halt apply on integrity failure.
 func TestDynamicWrappedProposer_ProposeAdminAppliesCurrentWrap(t *testing.T) {
 	t.Parallel()
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	var wrapCalls atomic.Int32
 	var wrap RaftPayloadWrapper = func(p []byte) ([]byte, error) {
 		wrapCalls.Add(1)
@@ -444,7 +467,7 @@ func TestDynamicWrappedProposer_ProposeAdminAppliesCurrentWrap(t *testing.T) {
 func TestDynamicWrappedProposer_BarrierBlocksPropose(t *testing.T) {
 	t.Parallel()
 	inner := &fakeProposer{}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")
@@ -471,7 +494,7 @@ func TestDynamicWrappedProposer_BarrierBlocksPropose(t *testing.T) {
 func TestDynamicWrappedProposer_BarrierAllowsProposeAdmin(t *testing.T) {
 	t.Parallel()
 	inner := &fakeProposer{}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")
@@ -496,7 +519,7 @@ func TestDynamicWrappedProposer_BarrierAllowsProposeAdmin(t *testing.T) {
 func TestDynamicWrappedProposer_BarrierEndReopens(t *testing.T) {
 	t.Parallel()
 	inner := &fakeProposer{}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")
@@ -522,7 +545,7 @@ func TestDynamicWrappedProposer_BarrierEndReopens(t *testing.T) {
 func TestDynamicWrappedProposer_WaitDrainedNoBarrier(t *testing.T) {
 	t.Parallel()
 	inner := &fakeProposer{}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")
@@ -561,7 +584,7 @@ func TestDynamicWrappedProposer_BarrierDrainsInflight(t *testing.T) {
 	t.Cleanup(closeRelease)
 	entered := make(chan struct{})
 	inner := &blockingFakeProposer{enter: entered, release: release}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")
@@ -619,7 +642,7 @@ func TestDynamicWrappedProposer_EndReleasesPendingDrain(t *testing.T) {
 	t.Cleanup(closeRelease)
 	entered := make(chan struct{})
 	inner := &blockingFakeProposer{enter: entered, release: release}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")
@@ -692,7 +715,7 @@ func TestDynamicWrappedProposer_WaitDrainedRespectsCtx(t *testing.T) {
 	defer close(release)
 	entered := make(chan struct{})
 	inner := &blockingFakeProposer{enter: entered, release: release}
-	var wrapPtr atomic.Pointer[RaftPayloadWrapper]
+	var wrapPtr raftPayloadCell
 	wp, ok := newDynamicWrappedProposer(inner, &wrapPtr).(*dynamicWrappedProposer)
 	if !ok {
 		t.Fatal("newDynamicWrappedProposer should return *dynamicWrappedProposer when wrapPtr is non-nil")

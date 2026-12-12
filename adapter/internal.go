@@ -19,7 +19,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -1209,10 +1208,10 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 }
 
 func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigrationRequest) (*pb.CleanupMigrationResponse, error) {
-	if err := validateCleanupMigrationWire(req); err != nil {
-		return nil, err
-	}
 	if len(req.GetMvccHistoryHold()) != 0 {
+		if req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED {
+			return nil, errors.WithStack(status.Error(codes.InvalidArgument, "history hold requires unspecified cleanup mode"))
+		}
 		return i.confirmMVCCHistoryHold(ctx, req)
 	}
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_NAMESPACE_ADMISSION {
@@ -1241,50 +1240,27 @@ func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigratio
 	}, nil
 }
 
-func validateCleanupMigrationWire(req *pb.CleanupMigrationRequest) error {
-	if req == nil {
-		return errors.WithStack(status.Error(codes.InvalidArgument, "missing migration cleanup request"))
-	}
-	const sourceGroupField = 22
-	// A legacy history hold at field 22 survives decoding as unknown bytes.
-	// Reject it before dispatch, even if the frame also has a valid source group.
-	for unknown := req.ProtoReflect().GetUnknown(); len(unknown) != 0; {
-		number, _, size := protowire.ConsumeField(unknown)
-		if size < 0 || number == sourceGroupField {
-			return errors.WithStack(status.Error(codes.InvalidArgument, "conflicting migration cleanup wire fields"))
-		}
-		unknown = unknown[size:]
-	}
-	return nil
-}
-
 func validateCleanupMigrationRequest(req *pb.CleanupMigrationRequest) error {
 	switch {
 	case req == nil:
 		return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup request is nil"))
 	case req.GetJobId() == 0:
 		return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup job_id is required"))
-	case req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS &&
-		req.GetMode() != pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA && !ownershipCleanupMode(req.GetMode()):
-		return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup mode is invalid"))
-	case req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS && req.GetKeyFamily() == 0:
-		return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup key_family is required"))
-	}
-	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
-		return validateCleanupSelectorRPC(req)
-	}
-
-	if ownershipCleanupMode(req.GetMode()) {
+	case req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA:
+		return nil
+	case ownershipCleanupMode(req.GetMode()):
 		return validateOwnershipCleanupRequest(req)
+	case req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS:
+		if req.GetKeyFamily() == 0 {
+			return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup key_family is required"))
+		}
+		if err := kv.ValidateMigrationCleanupSelector(req); err != nil {
+			return errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
+		}
+		return errors.WithStack(status.Error(codes.FailedPrecondition, store.ErrMigrationCleanupCutover.Error()))
+	default:
+		return errors.WithStack(status.Error(codes.InvalidArgument, "migration cleanup mode is invalid"))
 	}
-	return nil
-}
-
-func validateCleanupSelectorRPC(req *pb.CleanupMigrationRequest) error {
-	if err := kv.ValidateMigrationCleanupSelector(req); err != nil {
-		return errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
-	}
-	return nil
 }
 
 func validateOwnershipCleanupRequest(req *pb.CleanupMigrationRequest) error {

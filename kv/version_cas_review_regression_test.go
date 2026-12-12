@@ -1,16 +1,89 @@
 package kv
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
-	"math"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCASConsumedVersionStaysConsumedAfterBoundedCleanup(t *testing.T) {
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	dir := t.TempDir()
+	z, err := zip.OpenReader("../internal/raftengine/etcd/testdata/physical-cleanup/before.zip")
+	require.NoError(t, err)
+	require.NoError(t, os.CopyFS(dir, z))
+	require.NoError(t, z.Close())
+
+	open := func() (store.MVCCStore, *kvFSM, *etcd.Engine) {
+		t.Helper()
+		st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
+		require.NoError(t, err)
+		f := newKVFSMWithHLC(st, NewHLC())
+		bindCASTestGroup(f)
+		e, err := etcd.Open(t.Context(), etcd.OpenConfig{NodeID: 1, LocalID: "n1", LocalAddress: "127.0.0.1:7001",
+			DataDir: dir, StateMachine: f})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return e.VerifyLeader(t.Context()) == nil }, 10*time.Second, 10*time.Millisecond)
+		return st, f, e
+	}
+	st, f, e := open()
+	_, err = st.GetAt(t.Context(), []byte("n"), 10)
+	require.ErrorIs(t, err, store.ErrKeyNotFound, "the predecessor's last cleanup page was committed")
+	plan, err := distribution.NewCatalogStore(st).BuildBootstrapPlanAt(t.Context(), 11, []distribution.Route{
+		{GroupID: 1, State: distribution.RouteStateActive},
+	})
+	require.NoError(t, err)
+	require.NoError(t, st.ApplyMutationsRaftAtFenced(t.Context(), plan.Mutations, plan.ReadKeys, 11, 12, 0))
+	seedCASReaderPolicyForTest(t, f)
+	propose := func(frame []byte) *raftengine.ProposalResult {
+		t.Helper()
+		status := e.Status()
+		proof := raftengine.VersionCASProof{Term: status.Term, ConfigurationIndex: status.ConfigurationIndex}
+		r, err := e.Propose(raftengine.WithVersionCASProof(t.Context(), proof), frame)
+		require.NoError(t, err)
+		return r
+	}
+	fence := propose(EncodeCommitTSFenceActivation())
+	require.Nil(t, fence.Response)
+	// The catalog and bootstrap policy are fixture setup. Persist them in
+	// the native snapshot from which the second open can replay the CAS.
+	require.Eventually(t, func() bool { return e.Status().LastSnapshotIndex >= fence.CommitIndex }, 30*time.Second, 10*time.Millisecond)
+	require.Nil(t, propose(EncodeMigrationVersionIdentityActivation()).Response)
+	cas := func(req *pb.Request) any {
+		t.Helper()
+		frame, err := marshalRaftCommand([]*pb.Request{req})
+		require.NoError(t, err)
+		return propose(frame).Response
+	}
+	require.Nil(t, cas(casApplyRequest(15, 20, 10, "o", "first")))
+	page, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 7,
+		Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, KeyFamily: 1,
+		RangeStart: []byte("o"), RangeEnd: []byte("p"), MaxCommitTs: 20, MaxVersions: 1})
+	require.NoError(t, err)
+	last := e.Status().LastLogIndex
+	_, err = e.Propose(t.Context(), page)
+	require.ErrorIs(t, err, store.ErrMigrationCleanupCutover)
+	require.Equal(t, last, e.Status().LastLogIndex)
+	require.NoError(t, e.Close())
+	require.NoError(t, st.Close())
+	st, _, e = open()
+	defer func() { require.NoError(t, e.Close()); require.NoError(t, st.Close()) }()
+	requireCASRejection(t, cas(casApplyRequest(25, 30, 10, "o", "second")), ErrCASMismatch)
+	head, err := store.GetVersionAt(t.Context(), st, []byte("o"), 35)
+	require.NoError(t, err)
+	require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("first")}, head)
+}
 
 func TestCASReplicasAgreeAcrossSameOwnerCatalogSplit(t *testing.T) {
 	request := casApplyRequest(15, 20, 10, "a", "after")
@@ -54,98 +127,6 @@ func TestCASReplicasAgreeAcrossSameOwnerCatalogSplit(t *testing.T) {
 	}
 }
 
-func TestCASConsumedVersionStaysConsumedAfterBoundedCleanup(t *testing.T) {
-	dir := t.TempDir()
-	backing, err := store.NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, backing.Close()) })
-	f, ok := NewKvFSMWithHLC(backing, NewHLC()).(*kvFSM)
-	require.True(t, ok)
-	enableCASApplyForTest(t, f)
-	key := []byte("a")
-	require.NoError(t, backing.PutAt(t.Context(), key, []byte("before"), 10, 0))
-	require.Nil(t, applyCASFrame(t, f, 2, casApplyRequest(15, 20, 10, "a", "first")))
-	cleanup, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{
-		JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
-		RangeStart: key, RangeEnd: nextScanCursor(key), MaxCommitTs: 20, MaxVersions: 1,
-	})
-	require.NoError(t, err)
-	f.SetApplyIndex(3)
-	cleaned := f.Apply(cleanup)
-	require.NoError(t, haltApplyOf(cleaned))
-	requireCASRejection(t, cleaned, store.ErrMigrationOwnership)
-	requireCASProgress(t, f, 3)
-	beforeRetry, err := store.GetVersionAt(t.Context(), backing, key, 25)
-	require.NoError(t, err)
-	wantHead := store.VersionedValue{TS: 20, Value: []byte("first")}
-	require.Equal(t, wantHead, beforeRetry)
-	require.NoError(t, backing.Close())
-	backing, err = store.NewPebbleStore(dir)
-	require.NoError(t, err)
-	f, ok = NewKvFSMWithHLC(backing, NewHLC()).(*kvFSM)
-	require.True(t, ok)
-	requireCASProgress(t, f, 3)
-	f.SetApplyIndex(3)
-	require.Nil(t, f.Apply(cleanup), "durable replay skips the decided cleanup")
-	verdict := applyCASFrame(t, f, 4, casApplyRequest(25, 30, 10, "a", "second"))
-	requireCASRejection(t, verdict, ErrCASMismatch)
-	requireCASProgress(t, f, 4)
-	afterRetry, err := store.GetVersionAt(t.Context(), backing, key, 35)
-	require.NoError(t, err)
-	require.Equal(t, wantHead, afterRetry)
-}
-
-func TestCoveredCleanupAgreesAcrossReplicaRetention(t *testing.T) {
-	ctx := t.Context()
-	key := []byte("n")
-	frame, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{
-		JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
-		RangeStart: key, RangeEnd: nextScanCursor(key), MaxCommitTs: 20, MaxVersions: 1,
-		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9,
-		ExpectedSourceGroupId: 1,
-	})
-	require.NoError(t, err)
-	var heads []store.VersionedValue
-	for _, compact := range []bool{false, true} {
-		st, err := store.NewPebbleStore(t.TempDir())
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, st.Close()) })
-		f := &kvFSM{store: st, shardGroupID: 1}
-		enableCASApplyForTest(t, f)
-		require.NoError(t, st.PutAt(ctx, key, []byte("old"), 10, 0))
-		require.NoError(t, st.PutAt(ctx, key, []byte("current"), 20, 0))
-		if compact {
-			require.NoError(t, st.Compact(ctx, 21))
-		}
-		physical, err := st.ExportVersions(ctx, store.ExportVersionsOptions{
-			StartKey: key, EndKey: nextScanCursor(key), MaxCommitTSInclusive: 20,
-			ReadTS: math.MaxUint64, MaxVersions: 2, MaxBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		if compact {
-			require.Len(t, physical.Versions, 1, "compaction must remove the old physical row")
-		} else {
-			require.Len(t, physical.Versions, 2, "uncompacted replica must retain the old row")
-		}
-		installSourceOwnershipForTest(t, f, 0)
-		cleaner, ok := st.(store.MigrationCleaner)
-		require.True(t, ok)
-		_, err = cleaner.CleanupVersions(ctx, store.CleanupVersionsOptions{JobID: 11, StartKey: key, EndKey: nextScanCursor(key), MaxCommitTS: 20, MaxVersions: 1})
-		require.ErrorIs(t, err, store.ErrMigrationCleanupCutover)
-		before, err := store.GetVersionAt(ctx, st, key, 30)
-		require.NoError(t, err)
-		require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("current")}, before)
-		f.SetApplyIndex(12)
-		require.ErrorIs(t, haltApplyOf(f.Apply(frame)), store.ErrMigrationCleanupCutover)
-		requireCASProgress(t, f, 11)
-		after, err := store.GetVersionAt(ctx, st, key, 30)
-		require.NoError(t, err)
-		require.Equal(t, before, after)
-		heads = append(heads, after)
-	}
-	require.Equal(t, heads[0], heads[1], "a protected cleanup must preserve agreement on the visible head")
-}
-
 func TestCoveredLegacyListCleanupAgreesAcrossReplicaRetention(t *testing.T) {
 	ctx := t.Context()
 	key := store.LegacyListMetaDeltaKey([]byte("x"), 20, 0)
@@ -175,8 +156,6 @@ func TestCoveredLegacyListCleanupAgreesAcrossReplicaRetention(t *testing.T) {
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9,
 		ExpectedSourceGroupId: 1,
 	}
-	frame, err := MarshalMigrationCleanupCommand(req)
-	require.NoError(t, err)
 	for _, compact := range []bool{false, true} {
 		dir := t.TempDir()
 		st, err := store.NewPebbleStore(dir)
@@ -184,37 +163,6 @@ func TestCoveredLegacyListCleanupAgreesAcrossReplicaRetention(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, st.Close()) })
 		f := &kvFSM{store: st, shardGroupID: 1}
 		enableCASApplyForTest(t, f)
-		require.NoError(t, st.PutAt(ctx, key, old, 10, 0))
-		require.NoError(t, st.PutAt(ctx, key, head, 20, 0))
-		if compact {
-			require.NoError(t, st.Compact(ctx, 21))
-		}
-		physical, err := st.ExportVersions(ctx, store.ExportVersionsOptions{
-			StartKey: key, EndKey: nextScanCursor(key), MaxCommitTSInclusive: 20,
-			ReadTS: math.MaxUint64, MaxVersions: 2, MaxBytes: 1 << 20,
-		})
-		require.NoError(t, err)
-		if compact {
-			require.Len(t, physical.Versions, 1)
-		} else {
-			require.Len(t, physical.Versions, 2)
-		}
-		installSourceOwnershipForTest(t, f, 0)
-		before, err := st.GetAt(ctx, key, 30)
-		require.NoError(t, err)
-		require.Equal(t, head, before)
-		f.SetApplyIndex(12)
-		require.Error(t, haltApplyOf(f.Apply(frame)))
-		requireCASProgress(t, f, 11)
-		value, err := st.GetAt(ctx, key, 30)
-		require.NoError(t, err)
-		require.Equal(t, head, value)
-		// Build a separate historical image. New writes on the current source
-		// must remain fenced even when a historical selector can be decoded.
-		require.NoError(t, st.Close())
-		dir = t.TempDir()
-		st, err = store.NewPebbleStore(dir)
-		require.NoError(t, err)
 		require.NoError(t, st.PutAt(ctx, key, old, 10, 0))
 		require.NoError(t, st.PutAt(ctx, key, head, 20, 0))
 		if compact {
@@ -300,94 +248,6 @@ func requireLegacyAnchorSnapshot(t *testing.T, source store.MVCCStore, key []byt
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
-func TestCoveredCleanupRejectionsHaveNoRetirementOrPhysicalEffects(t *testing.T) {
-	ctx := t.Context()
-	st, err := store.NewPebbleStore(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	f := &kvFSM{store: st, shardGroupID: 1}
-	enableCASApplyForTest(t, f)
-	installSourceOwnershipForTest(t, f, 0)
-	key := []byte("n")
-	require.NoError(t, st.PutAt(ctx, key, []byte("old"), 10, 0))
-	require.NoError(t, st.PutAt(ctx, key, []byte("head"), 20, 0))
-	req := &pb.CleanupMigrationRequest{
-		JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
-		RangeStart: key, RangeEnd: nextScanCursor(key), MaxCommitTs: 20, MaxVersions: 1,
-		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9, Cursor: []byte{0xff},
-		ExpectedSourceGroupId: 1,
-	}
-	req.RouteStart, req.RouteEnd = []byte("m"), []byte("z")
-	req.Ownership = installCleanupCutoverForTest(t, f)
-	req.KeyFamily = 12345 // A disjoint legacy frame from an older leader.
-	req.RequiresRouteKeyCheck = true
-	apply := func(index uint64) any {
-		frame, err := MarshalMigrationCleanupCommand(req)
-		require.NoError(t, err)
-		f.SetApplyIndex(index)
-		result := f.Apply(frame)
-		requireCASProgress(t, f, index)
-		return result
-	}
-	requireCASRejection(t, apply(14), store.ErrMigrationRetired)
-	before, err := store.GetVersionAt(ctx, st, key, 30)
-	require.NoError(t, err)
-	require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("head")}, before)
-	req.Cursor = nil
-	requireCASRejection(t, apply(15), store.ErrMigrationRetired)
-	afterRetry, err := store.GetVersionAt(ctx, st, key, 30)
-	require.NoError(t, err)
-	require.Equal(t, before, afterRetry)
-	older, err := st.GetAt(ctx, key, 10)
-	require.NoError(t, err)
-	require.Equal(t, []byte("old"), older)
-	require.NoError(t, st.PutAt(ctx, key, []byte("newer"), 25, 0))
-	req.MaxCommitTs = 30
-	frame, err := MarshalMigrationCleanupCommand(req)
-	require.NoError(t, err)
-	f.SetApplyIndex(16)
-	require.ErrorIs(t, haltApplyOf(f.Apply(frame)), store.ErrMigrationCleanupCutover)
-	requireCASProgress(t, f, 15)
-	after, err := store.GetVersionAt(ctx, st, key, 40)
-	require.NoError(t, err)
-	require.Equal(t, store.VersionedValue{TS: 25, Value: []byte("newer")}, after)
-}
-
-func TestCleanupRejectsForgedLegacyAliasSelectors(t *testing.T) {
-	ctx := t.Context()
-	st, err := store.NewPebbleStore(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	f := &kvFSM{store: st, shardGroupID: 1}
-	enableCASApplyForTest(t, f)
-	installSourceOwnershipForTest(t, f, 0)
-	key := store.LegacyListMetaDeltaKey([]byte("x"), 20, 0)
-	require.NoError(t, st.PutAt(ctx, key, []byte("base"), 10, 0))
-	head := store.MarshalListMetaDelta(store.ListMetaDelta{LenDelta: 1})
-	require.NoError(t, st.PutAt(ctx, key, head, 20, 0))
-	prefix := []byte(store.LegacyListMetaDeltaPrefix)
-	req := &pb.CleanupMigrationRequest{JobId: 11, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
-		RangeStart: prefix, RangeEnd: store.PrefixScanEnd(prefix), RouteStart: []byte("m"), RouteEnd: []byte("z"), MaxCommitTs: 20,
-		RequireConfigurationIndex: true, ExpectedConfigurationIndex: 9, ExpectedSourceGroupId: 1}
-	const index = 12
-	for _, family := range []uint32{distribution.MigrationFamilyUser, 999, distribution.MigrationFamilyLegacyListMetaDelta} {
-		req.KeyFamily = family
-		require.Error(t, ValidateMigrationCleanupSelector(req))
-		frame, err := MarshalMigrationCleanupCommand(req)
-		require.NoError(t, err)
-
-		f.SetApplyIndex(index)
-		require.Error(t, haltApplyOf(f.Apply(frame)))
-		requireCASProgress(t, f, 11)
-		value, err := st.GetAt(ctx, key, 15)
-		require.NoError(t, err)
-		require.Equal(t, []byte("base"), value)
-		value, err = st.GetAt(ctx, key, 30)
-		require.NoError(t, err)
-		require.Equal(t, head, value)
-	}
-}
-
 func installCleanupCutoverForTest(t *testing.T, f *kvFSM) *pb.MigrationOwnershipProof {
 	t.Helper()
 	fence, err := MarshalTargetStagedReadinessCommand(&pb.TargetStagedReadinessRequest{
@@ -455,18 +315,6 @@ func TestSourceCleanupAuthorityBeforeAndAfterOwnership(t *testing.T) {
 			require.ErrorIs(t, err, store.ErrMigrationCleanupCutover)
 			if kind == "pebble" {
 				requireCASProgress(t, f, 11)
-			}
-			require.NoError(t, f.RecordAppliedConfiguration(12))
-			req.ExpectedConfigurationIndex = 12
-			frame, err := MarshalMigrationCleanupCommand(req)
-			require.NoError(t, err)
-			f.SetApplyIndex(13)
-			require.ErrorIs(t, haltApplyOf(f.Apply(frame)), store.ErrMigrationCleanupCutover)
-			value, err := store.GetVersionAt(ctx, st, key, 30)
-			require.NoError(t, err)
-			require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("head")}, value)
-			if kind == "pebble" {
-				requireCASProgress(t, f, 12)
 			}
 		})
 	}

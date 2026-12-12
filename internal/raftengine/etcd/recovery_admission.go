@@ -322,6 +322,7 @@ func (e *Engine) resolveReceivedSnapshotConfigurationIndex(snapshotIndex uint64,
 // A zero value has no verified identity. Accessors return independent copies.
 // It proves this recovery prefix, not future admission or historical data equality.
 type RecoveredState struct {
+	selected                    raftengine.ReceivedSnapshotReader
 	cut                         SnapshotCut
 	identity                    *WALIdentity
 	hardState                   *raftpb.HardState
@@ -348,9 +349,10 @@ func (s RecoveredState) Identity() (WALIdentity, bool) {
 	}
 	return *s.identity, true
 }
-func (s RecoveredState) SnapshotCut() SnapshotCut   { return s.cut }
-func (s RecoveredState) AppliedIndex() uint64       { return s.applied }
-func (s RecoveredState) ConfigurationIndex() uint64 { return s.configurationIndex }
+func (s RecoveredState) SelectedSnapshotReader() raftengine.ReceivedSnapshotReader { return s.selected }
+func (s RecoveredState) SnapshotCut() SnapshotCut                                  { return s.cut }
+func (s RecoveredState) AppliedIndex() uint64                                      { return s.applied }
+func (s RecoveredState) ConfigurationIndex() uint64                                { return s.configurationIndex }
 func (s RecoveredState) HardState() *raftpb.HardState {
 	if s.hardState == nil {
 		return nil
@@ -384,13 +386,20 @@ func (s RecoveredState) MVCCLearnerEnrollment() raftengine.LearnerSnapshotReques
 }
 
 func (e *Engine) publishRecoveredAdmission() error {
+	return e.publishRecoveredAdmissionFrom(nil)
+}
+
+func (e *Engine) publishRecoveredAdmissionFrom(selected raftengine.ReceivedSnapshotReader) error {
 	if e.startupAdmissionReplay {
 		return errors.New("protected startup replay has not reached the committed configuration")
 	}
 	if e.recoveredAdmission == nil {
 		return nil
 	}
-	return e.withRecoveredState(e.recoveredAdmission, true)
+	return e.withRecoveredState(func(state RecoveredState) error {
+		state.selected = selected
+		return e.recoveredAdmission(state)
+	}, true)
 }
 func (e *Engine) validateReceivedState() error {
 	if e.validateRecovered == nil {
@@ -454,7 +463,9 @@ func (e *Engine) recoveredAdmissionState() (RecoveredState, error) {
 	state := RecoveredState{cut: SnapshotCut{Index: ref.metadata.GetIndex(), Term: ref.metadata.GetTerm()}, identity: copyWALIdentity([]*WALIdentity{e.recoveredIdentity}),
 		hardState: hardState, confState: confState,
 		applied: e.applied, configurationIndex: e.currentConfigIndex(), peers: peers,
-		learnerEnrollment: e.durableLearnerInstall().Request}
+		// Admission verifies the owner's applied prefix before the snapshot
+		// transition publishes that index to concurrent completion readers.
+		learnerEnrollment: e.durableLearnerInstallAt(e.applied).Request}
 	state.hardState, state.confState = state.HardState(), state.ConfState()
 	return state, nil
 }
@@ -505,21 +516,38 @@ func (e *Engine) invalidateNativeAuthority() {
 // RecoveredAdmission must revalidate policy and publish IdentityReady only.
 // A failed callback keeps admission closed and prevents Ready dispatch.
 func (e *Engine) reconcileIdentityAdmission() error {
+	return e.reconcileIdentityAdmissionFrom(nil)
+}
+
+func (e *Engine) reconcileIdentityAdmissionFrom(selected raftengine.ReceivedSnapshotReader) error {
 	if e.admissionPublished && !e.admissionDirty {
 		return nil
 	}
 	if e.recoveredAdmission != nil {
-		if err := e.persistStartupAppliedIndex(); err != nil {
+		if err := e.confirmRecoveryAppliedIndex(selected); err != nil {
 			e.invalidateAdmission()
 			return err
 		}
 	}
-	if err := e.publishRecoveredAdmission(); err != nil {
+	if err := e.publishRecoveredAdmissionFrom(selected); err != nil {
 		e.invalidateAdmission()
 		return err
 	}
 	e.admissionPublished = true
 	e.admissionDirty = false
+	return nil
+}
+
+func (e *Engine) confirmRecoveryAppliedIndex(selected raftengine.ReceivedSnapshotReader) error {
+	if selected == nil {
+		return e.persistStartupAppliedIndex()
+	}
+	// The candidate synced this exact commit before the receipt. Admission
+	// must only confirm it, even if an incorrect caller supplies a later cut.
+	index, known, err := selected.LastAppliedIndex()
+	if err != nil || !known || index != e.applied {
+		return errors.Join(errors.New("received snapshot applied marker differs from verified commit"), err)
+	}
 	return nil
 }
 

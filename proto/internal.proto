@@ -401,10 +401,9 @@ message CleanupMigrationRequest {
   // apply member (including learners) acknowledged support at this ConfChange.
   bytes namespace_admission = 21;
   // Typed MVCC history retention request. Only the leader collects ACKs.
-  bytes mvcc_history_hold = 24;
+  bytes mvcc_history_hold = 22;
   // Prevent a source cleanup from being replayed against a returning owner.
-  // Legacy history-hold RPCs used field 22 with the length-delimited wire type.
-  uint64 expected_source_group_id = 22;
+  uint64 expected_source_group_id = 23;
 }
 
 message CleanupMigrationResponse {
@@ -413,9 +412,9 @@ message CleanupMigrationResponse {
   uint64 deleted_rows = 3;
   uint64 deleted_bytes = 4;
   uint64 scanned_bytes = 5;
-  bytes mvcc_history_hold = 7;
+  bytes mvcc_history_hold = 6;
   // A committed logical retirement, not an all-member physical completion ACK.
-  string retirement_id = 6;
+  string retirement_id = 7;
 }
 
 enum MigrationStateProbeKind {
@@ -432,9 +431,9 @@ enum MigrationStateProbeKind {
   MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED = 8;
   MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED = 9;
   MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION = 10;
-  MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD = 12;
+  MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD = 11;
   // Bounded, local-only GC authorized exclusively by an existing retirement.
-  MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS = 11;
+  MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS = 12;
 }
 
 message ProbeMigrationStateRequest {
@@ -466,9 +465,8 @@ message ProbeMigrationStateRequest {
   // Canonical, immutable source seal required by the current apply members.
   bytes online_sealed_manifest = 23;
   uint64 redis_fence_read_floor = 24;
-  bytes mvcc_history_hold = 26;
-  string retirement_id = 25;
-  // Required for reclaim because legacy history-hold probes used kind 11 and field 25.
+  bytes mvcc_history_hold = 25;
+  string retirement_id = 26;
   uint32 retirement_reclaim_protocol_version = 27;
 }
 
@@ -493,15 +491,14 @@ message ProbeMigrationStateResponse {
   // Resume nonce for this job's capture session before ownership activation.
   string online_source_generation = 14;
   uint64 redis_fence_read_floor = 15;
-  uint64 mvcc_history_replica = 17;
-  uint64 mvcc_history_prepare_index = 18;
-  uint64 mvcc_history_pending_ts = 19;
-  uint64 mvcc_history_retained_ts = 20;
-  bytes mvcc_reclamation_generation = 21;
-  uint64 mvcc_reclamation_delete_index = 22;
+  uint64 mvcc_history_replica = 16;
+  uint64 mvcc_history_prepare_index = 17;
+  uint64 mvcc_history_pending_ts = 18;
+  uint64 mvcc_history_retained_ts = 19;
+  bytes mvcc_reclamation_generation = 20;
+  uint64 mvcc_reclamation_delete_index = 21;
   // Durable row-generation activation, not merely local binary support.
-  bool version_adoption_active = 16;
-  // Required to interpret field 16, which previously carried a history replica ID.
+  bool version_adoption_active = 22;
   uint32 version_adoption_protocol_version = 23;
 }
 
@@ -672,6 +669,7 @@ service MigrationV4 {
   rpc OpenJob(MigrationV4AuthenticatedHeader) returns (MigrationV4HeaderAck) {}
   rpc StagePage(MigrationV4Page) returns (MigrationV4PageAck) {}
   rpc SealBracket(MigrationV4Seal) returns (MigrationV4SealAck) {}
+  rpc RetireSourceBracket(MigrationV4RetireSourceBracketRequest) returns (MigrationV4RetireSourceBracketResult) {}
 }
 
 // SHA-256 digests below cover deterministic protobuf encodings. V4 accepts
@@ -763,4 +761,22 @@ message MigrationV4Seal {
 message MigrationV4SealAck {
   bytes header_digest = 201;
   bytes seal_digest = 202; // Digest of the seal recomputed by the target.
+}
+
+// References only. The ordered source receipt supplies the complete scope.
+message MigrationV4RetireSourceBracketRequest {
+  uint64 source_group_id = 211;
+  bytes source_lineage = 212;
+  uint64 job_id = 213;
+  uint64 bracket_id = 214;
+  bytes activation_digest = 215;
+  bytes manifest_digest = 216;
+  bytes header_digest = 217;
+  bytes receipt_digest = 218;
+}
+
+message MigrationV4RetireSourceBracketResult {
+  // Lowercase hexadecimal SHA-256 of the stable source bracket slot.
+  string retirement_id = 221;
+  uint64 epoch = 222;
 }

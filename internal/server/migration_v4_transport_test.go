@@ -46,6 +46,10 @@ func migrationV4TestCalls(t *testing.T) []migrationV4Call {
 	digest := sha256.Sum256(headerWire)
 	empty := sha256.Sum256(nil)
 	return []migrationV4Call{
+		{pb.MigrationV4_RetireSourceBracket_FullMethodName, &pb.MigrationV4RetireSourceBracketRequest{
+			JobId: header.JobId, BracketId: header.BracketId, SourceGroupId: header.SourceGroupId, SourceLineage: header.SourceLineage,
+			ActivationDigest: digest[:], ManifestDigest: digest[:], HeaderDigest: digest[:], ReceiptDigest: digest[:],
+		}, &pb.MigrationV4RetireSourceBracketResult{}},
 		{pb.MigrationV4_OpenJob_FullMethodName, &pb.MigrationV4AuthenticatedHeader{Header: header, AuthorityProof: []byte("caller-supplied proof")}, &pb.MigrationV4HeaderAck{}},
 		{pb.MigrationV4_StagePage_FullMethodName, &pb.MigrationV4Page{HeaderDigest: digest[:], Sequence: 1, Terminal: true, EventDigest: empty[:], OrderedEvents: &pb.MigrationV4Events{}}, &pb.MigrationV4PageAck{}},
 		{pb.MigrationV4_SealBracket_FullMethodName, &pb.MigrationV4Seal{HeaderDigest: digest[:], TerminalSequence: 1, StreamDigest: empty[:]}, &pb.MigrationV4SealAck{}},

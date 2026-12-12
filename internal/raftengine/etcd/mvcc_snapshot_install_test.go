@@ -79,7 +79,7 @@ func checkMVCCReceivedSnapshotRejectsPayloadChange(t *testing.T, change string) 
 	fsm := changingMVCCSnapshotPayload{
 		StateMachine:               cfg.StateMachine,
 		SnapshotGenerationRestorer: testutil.RequireType[raftengine.SnapshotGenerationRestorer](t, cfg.StateMachine),
-		tailRestorer:               testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, cfg.StateMachine),
+		tailRestorer:               testutil.RequireType[raftengine.PendingSnapshotTailRestorer](t, cfg.StateMachine),
 		beforeProof: func() {
 			require.True(t, preflightCalled)
 			require.DirExists(t, filepath.Join(dir, mvccReceivedWALDir))
@@ -141,14 +141,14 @@ func checkMVCCReceivedSnapshotRejectsPayloadChange(t *testing.T, change string) 
 type changingMVCCSnapshotPayload struct {
 	StateMachine
 	raftengine.SnapshotGenerationRestorer
-	tailRestorer raftengine.SnapshotGenerationTailRestorer
+	tailRestorer raftengine.PendingSnapshotTailRestorer
 	beforeProof  func()
 }
 
-func (f changingMVCCSnapshotPayload) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
+func (f changingMVCCSnapshotPayload) RestorePendingRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(StateMachine) error, complete func() error,
-) error {
-	return f.tailRestorer.RestoreRaftSnapshotGenerationTail(
+) (raftengine.ReceivedSnapshotOwner, error) {
+	return f.tailRestorer.RestorePendingRaftSnapshotGenerationTail(
 		r, index, commit, stamp, func(candidate StateMachine) error {
 			f.beforeProof()
 			return apply(candidate)
@@ -178,9 +178,12 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 	prepared, err := prepareOpenState(cfg)
 	require.NoError(t, err)
 	peer := prepared.peers[0]
+	tracker := kv.NewActiveTimestampTracker(kv.WithActiveTimestampTrackerSweepInterval(0))
+	t.Cleanup(tracker.Close)
+	clock := kv.NewHLC()
 	e := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName), snapshotRawConfig: prepared.cfg,
 		storage: prepared.disk.Storage, persist: prepared.disk.Persist, peers: map[uint64]Peer{peer.NodeID: peer},
-		fsm: cfg.StateMachine, raftCutoverIndex: orInertCutover(nil), nodeID: peer.NodeID}
+		fsm: kv.NewKvFSMWithHLCAndTracker(st, clock, tracker), raftCutoverIndex: orInertCutover(nil), nodeID: peer.NodeID}
 	term := j.current.Boundary.Term + 1
 	snapshot := makeMVCCInstallSnapshot(t, dir, activation, term)
 	commit := uint64(snapshotCrashIndex + 1)
@@ -194,7 +197,15 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(commit), Term: proto.Uint64(term), Type: raftpb.EntryConfChange.Enum(), Data: payload})
 		commit++
 	}
-	entries = append(entries, mvccSnapshotValueEntry(t, commit, term, 3, "committed"), mvccSnapshotValueEntry(t, commit+1, term, 4, "uncommitted"))
+	entries = append(entries, mvccSnapshotValueEntry(t, commit, term, 3, "committed"))
+	const readTS uint64 = 5
+	for _, payload := range [][]byte{kv.EncodeBackupPinEntry(kv.BackupPinEntry{
+		PinID: kv.BackupPinID{1}, ReadTS: readTS, Deadline: time.Now().Add(time.Hour),
+	}), kv.EncodeWatermarkAdvance(readTS + 1)} {
+		commit++
+		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(commit), Term: proto.Uint64(term), Data: encodeProposalEnvelope(1, payload)})
+	}
+	entries = append(entries, mvccSnapshotValueEntry(t, commit+1, term, 4, "uncommitted"))
 	if withConfiguration {
 		remove, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeRemoveNode.Enum(), NodeId: proto.Uint64(2)})
 		require.NoError(t, err)
@@ -207,6 +218,9 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 	require.NoError(t, err)
 	require.Equal(t, commit, e.AppliedIndex())
 	require.Equal(t, commit, e.rawNode.BasicStatus().Applied)
+	require.Equal(t, readTS, tracker.OldestBackupForGroup(0))
+	require.Equal(t, readTS+1, st.LastCommitTS())
+	require.GreaterOrEqual(t, clock.Current(), readTS+1)
 	if withConfiguration {
 		require.Contains(t, e.rawNode.Status().Config.Learners, uint64(2))
 		require.Equal(t, commit+2, e.pendingConfChangeIndex.Load(), "publishing the committed add must preserve the uncommitted removal fence")
@@ -218,7 +232,9 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 	require.NoError(t, st.Close())
 
 	j = mvccSnapshotCrashJournal(dir, receipt)
-	st, cfg = openMVCCSnapshotTarget(t, dir, owner, j)
+	reopenedTracker := kv.NewActiveTimestampTracker(kv.WithActiveTimestampTrackerSweepInterval(0))
+	t.Cleanup(reopenedTracker.Close)
+	st, cfg = openMVCCSnapshotTarget(t, dir, owner, j, kv.WithActiveTimestampTracker(reopenedTracker))
 	defer func() { require.NoError(t, st.Close()) }()
 	// Prepare storage without campaigning: election may legitimately advance
 	// the recovered commit and apply the previously uncommitted version.
@@ -229,6 +245,7 @@ func checkMVCCReceivedCommittedCandidateTail(t *testing.T, withConfiguration boo
 	raw, _, rawApplied, err := recoveredRawNodeForOpen(prepared)
 	require.NoError(t, err)
 	require.Equal(t, commit, rawApplied)
+	require.Equal(t, readTS, reopenedTracker.OldestBackupForGroup(0))
 	if withConfiguration {
 		require.Contains(t, raw.Status().Config.Learners, uint64(2))
 	}
@@ -307,7 +324,7 @@ func checkMVCCReceivedSnapshotReopens(t *testing.T, async bool) {
 const mvccSnapshotCrashFixtureFile = "snapshot-generation-test-receipt.json"
 
 func TestMVCCReceivedSnapshotRecoversAfterProcessCrash(t *testing.T) {
-	for _, phase := range []string{"before-fsm-exchange", "after-fsm-exchange", "after-wal-exchange", "async-fsm-exchange", "committed-tail-exchange", "learner-fsm-exchange"} {
+	for _, phase := range receivedCrashPhases {
 		t.Run(phase, func(t *testing.T) {
 			dir := t.TempDir()
 			seedMVCCReceivedCrashFixture(t, dir)
@@ -324,6 +341,8 @@ func TestMVCCReceivedSnapshotRecoversAfterProcessCrash(t *testing.T) {
 		})
 	}
 }
+
+var receivedCrashPhases = []string{"before-fsm-exchange", "after-fsm-exchange", "after-wal-exchange", "async-fsm-exchange", "committed-tail-exchange", "learner-fsm-exchange", "post-restore", "async-post-retirement"}
 
 func TestMVCCReceivedSnapshotCrashChild(t *testing.T) {
 	dir := os.Getenv("ELASTICKV_TEST_SNAPSHOT_CRASH_DIR")
@@ -372,7 +391,7 @@ func mvccSnapshotCrashJournal(dir string, receipt mvccWALRecoveryReceipt) *mvccW
 
 func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 	t.Helper()
-	require.Contains(t, []string{"before-fsm-exchange", "after-fsm-exchange", "after-wal-exchange", "async-fsm-exchange", "committed-tail-exchange", "learner-fsm-exchange"}, phase)
+	require.Contains(t, receivedCrashPhases, phase)
 	var fixture mvccStartupFixture
 	require.NoError(t, readMVCCWALJournalRecord(dir, mvccSnapshotCrashFixtureFile, &fixture))
 	owner, err := AcquireRaftDirectoryOwnership(dir)
@@ -388,9 +407,9 @@ func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 	}
 	restorer, ok := cfg.StateMachine.(raftengine.SnapshotGenerationRestorer)
 	require.True(t, ok)
-	fsm := mvccSnapshotCrashRestorer{StateMachine: cfg.StateMachine, restorer: restorer, phase: phase, dir: dir, t: t,
+	fsm := mvccSnapshotCrashRestorer{StateMachine: cfg.StateMachine, restorer: restorer, phase: phase, dir: dir, t: t, st: st,
 		LearnerSnapshotConfigurationAware: testutil.RequireType[raftengine.LearnerSnapshotConfigurationAware](t, cfg.StateMachine)}
-	if phase == "async-fsm-exchange" {
+	if phase == "async-fsm-exchange" || phase == "async-post-retirement" {
 		cfg.StateMachine, cfg.asyncMVCCStorage = fsm, true
 		e, err := Open(t.Context(), cfg)
 		require.NoError(t, err)
@@ -429,15 +448,40 @@ func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 	t.Fatal("snapshot generation crash point was not reached")
 }
 
-func (s mvccSnapshotCrashRestorer) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
+func (s mvccSnapshotCrashRestorer) RestorePendingRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(StateMachine) error, complete func() error,
-) error {
+) (raftengine.ReceivedSnapshotOwner, error) {
 	if s.phase == "before-fsm-exchange" {
 		stopSnapshotCrashProcess()
 	}
-	restorer, ok := s.StateMachine.(raftengine.SnapshotGenerationTailRestorer)
+	restorer, ok := s.StateMachine.(raftengine.PendingSnapshotTailRestorer)
 	require.True(s.t, ok)
-	return restorer.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
+	if s.phase == "post-restore" || s.phase == "async-post-retirement" {
+		owner, err := restorer.RestorePendingRaftSnapshotGenerationTail(r, index, commit, stamp, apply, complete)
+		if err != nil {
+			return nil, err
+		}
+		cut := func() {
+			capture := testutil.RequireType[store.IndexedOwnerSnapshotCapturer](s.t, s.st)
+			handle, err := capture.CaptureOwnerSnapshotAt(commit + 1)
+			require.ErrorContains(s.t, err, "requires recovery")
+			require.Nil(s.t, handle)
+			idx, present, err := owner.Reader().LastAppliedIndex()
+			require.NoError(s.t, err)
+			require.True(s.t, present)
+			require.Equal(s.t, commit, idx)
+			stopSnapshotCrashProcess()
+		}
+		if s.phase == "post-restore" {
+			cut()
+		}
+		return crashBeforeOwnerRelease{owner, func() {
+			require.NoDirExists(s.t, filepath.Join(s.dir, mvccReceivedWALDir))
+			require.NoDirExists(s.t, filepath.Join(s.dir, atomicdir.SnapshotGenerationSwapDir))
+			cut()
+		}}, nil
+	}
+	return restorer.RestorePendingRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
 		if s.phase == "after-wal-exchange" {
 			require.NoError(s.t, atomicdir.Exchange(filepath.Join(s.dir, walDirName), filepath.Join(s.dir, mvccReceivedWALDir)))
 			require.NoError(s.t, syncDir(s.dir))
@@ -447,7 +491,18 @@ func (s mvccSnapshotCrashRestorer) RestoreRaftSnapshotGenerationTail(r io.Reader
 	})
 }
 
+type crashBeforeOwnerRelease struct {
+	raftengine.ReceivedSnapshotOwner
+	cut func()
+}
+
+func (o crashBeforeOwnerRelease) Publish() {
+	o.cut()
+	o.ReceivedSnapshotOwner.Publish()
+}
+
 type mvccSnapshotCrashRestorer struct {
+	st store.MVCCStore
 	StateMachine
 	raftengine.LearnerSnapshotConfigurationAware
 	restorer raftengine.SnapshotGenerationRestorer
@@ -483,6 +538,17 @@ func checkMVCCReceivedCrashRecovery(t *testing.T, dir, phase string) {
 	j := mvccSnapshotCrashJournal(dir, fixture.Receipt)
 	st, cfg := openMVCCSnapshotTarget(t, dir, owner, j)
 	defer func() { require.NoError(t, st.Close()) }()
+	if phase == "post-restore" || phase == "async-post-retirement" {
+		idx, present, err := testutil.RequireType[interface{ LastAppliedIndex() (uint64, bool, error) }](t, st).LastAppliedIndex()
+		require.NoError(t, err)
+		require.True(t, present)
+		// A normal first reopen can campaign and commit its leader no-op.
+		// At either reopen the marker must agree with the actual WAL receipt.
+		var receipt mvccWALRecoveryReceipt
+		require.NoError(t, readMVCCWALJournalRecord(dir, mvccWALCommitFile, &receipt))
+		require.EqualValues(t, snapshotCrashIndex, receipt.Boundary.SnapshotIndex)
+		require.Equal(t, receipt.Boundary.Commit, idx)
+	}
 	if phase == "learner-fsm-exchange" {
 		checkLearnerAfterPowerCut(t, cfg, fixture)
 		return
@@ -510,7 +576,7 @@ func checkMVCCReceivedCrashRecovery(t *testing.T, dir, phase string) {
 	require.NoDirExists(t, filepath.Join(dir, atomicdir.SnapshotGenerationSwapDir))
 }
 
-func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwnership, j *mvccWALJournal) (store.MVCCStore, OpenConfig) {
+func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwnership, j *mvccWALJournal, opts ...kv.FSMOption) (store.MVCCStore, OpenConfig) {
 	t.Helper()
 	st, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"))
 	require.NoError(t, err)
@@ -519,7 +585,7 @@ func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwners
 	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, _ store.MVCCActivation, _ uint64) ([32]byte, error) {
 		return j.current.Tag, nil
 	})
-	cfg := testMVCCStartupConfig(dir, kv.NewKvFSMWithHLC(st, kv.NewHLC(), verify), nil)
+	cfg := testMVCCStartupConfig(dir, kv.NewKvFSMWithHLC(st, kv.NewHLC(), append(opts, verify)...), nil)
 	cfg.directoryOwnership, cfg.mvccWALJournal = owner, j
 	return st, cfg
 }

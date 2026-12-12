@@ -2444,108 +2444,91 @@ func TestDistributionServerStartSplitMigrationCapabilityGateRunsOutsideCatalogLo
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
-func TestDistributionServerStartSplitMigration_CreatesPlannedJobWhenGateOpen(t *testing.T) {
+func TestDistributionServerStartSplitMigration_RejectsEmptyAliasBracket(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
-	baseStore := store.NewMVCCStore()
-	catalog := distribution.NewCatalogStore(baseStore)
-	saved, err := catalog.Save(ctx, 0, []distribution.RouteDescriptor{{
-		RouteID:       1,
-		Start:         []byte("a"),
-		End:           []byte("m"),
-		GroupID:       1,
-		State:         distribution.RouteStateActive,
-		ParentRouteID: 0,
-	}})
+	ctx := t.Context()
+	r := newResplitAcceptanceRuntime(t)
+	catalog := r.server.catalog
+	before, err := catalog.Snapshot(ctx)
 	require.NoError(t, err)
+	nextID, err := catalog.NextSplitJobID(ctx)
+	require.NoError(t, err)
+	alias := []byte(store.LegacyListMetaDeltaPrefix)
+	rows, err := r.groups[1].Store.ScanAt(ctx, alias, store.PrefixScanEnd(alias), 1, math.MaxUint64)
+	require.NoError(t, err)
+	require.Empty(t, rows)
 
-	coordinator := newDistributionCoordinatorStub(baseStore, true)
-	gateCalls := 0
-	s := NewDistributionServer(
-		distribution.NewEngine(),
-		catalog,
-		WithDistributionCoordinator(coordinator),
-		WithDistributionKnownRaftGroups(1, 2),
-		WithSplitMigrationCapabilityGate(func(context.Context) error {
-			gateCalls++
-			return nil
-		}),
-	)
+	indexes := make(map[*ownershipRuntimeProposer]uint64)
+	for _, id := range []uint64{1, 2} {
+		proposer, ok := r.clients[id].internal.migrationProposer.(*ownershipRuntimeProposer)
+		require.True(t, ok)
+		indexes[proposer] = proposer.index
+	}
 
-	resp, err := s.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
-		ExpectedCatalogVersion: saved.Version,
-		RouteId:                1,
-		SplitKey:               []byte("g"),
-		TargetGroupId:          2,
+	resp, err := r.client.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
+		ExpectedCatalogVersion: before.Version, RouteId: 1, SplitKey: []byte("m"), TargetGroupId: 2,
 	})
-	require.NoError(t, err)
-	require.Equal(t, saved.Version, resp.CatalogVersion)
-	require.Equal(t, uint64(1), resp.JobId)
-	require.Equal(t, 1, gateCalls)
-	require.Equal(t, 1, coordinator.dispatchCalls)
-	require.ElementsMatch(t, []string{
-		string(distribution.CatalogSplitJobKey(1)),
-		string(distribution.CatalogNextSplitJobIDKey()),
-		string(distribution.CatalogVersionKey()),
-		string(distribution.CatalogRouteKey(1)),
-	}, byteSliceStrings(coordinator.lastReadKeys))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, store.ErrLegacyAliasMigration.Error())
+	require.Nil(t, resp)
+	require.NoError(t, r.server.RunSplitJobRunnerOnce(ctx))
 
+	coordinator, ok := r.server.coordinator.(*ownershipCatalogCoordinator)
+	require.True(t, ok)
+	require.Zero(t, coordinator.dispatchCalls)
+	after, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 	jobs, err := catalog.ListSplitJobs(ctx)
 	require.NoError(t, err)
-	require.Len(t, jobs, 1)
-	job := jobs[0]
-	require.Equal(t, uint64(1), job.JobID)
-	require.Equal(t, uint64(1), job.SourceRouteID)
-	require.Equal(t, []byte("g"), job.SplitKey)
-	require.Equal(t, uint64(2), job.TargetGroupID)
-	require.Equal(t, distribution.SplitJobPhasePlanned, job.Phase)
-	require.NotZero(t, job.StartedAtMs)
-	require.NotZero(t, job.UpdatedAtMs)
-	require.NotEmpty(t, job.BracketProgress)
+	require.Empty(t, jobs)
 	next, err := catalog.NextSplitJobID(ctx)
 	require.NoError(t, err)
-	require.Equal(t, uint64(2), next)
+	require.Equal(t, nextID, next)
+	for proposer, beforeIndex := range indexes {
+		require.Equal(t, beforeIndex, proposer.index, "migration proposal appended")
+	}
+	for _, id := range []uint64{1, 2} {
+		st := r.groups[id].Store
+		owners, ok := st.(store.MigrationOwnershipStore)
+		require.True(t, ok)
+		state, err := owners.MigrationServingState(ctx)
+		require.NoError(t, err)
+		require.Empty(t, state.Readiness, "group %d armed migration retention", id)
+		require.Empty(t, state.Ownership)
+		staged := distribution.MigrationStagedDataScanPrefix()
+		rows, err := st.ScanAt(ctx, staged, store.PrefixScanEnd(staged), 1, math.MaxUint64)
+		require.NoError(t, err)
+		require.Empty(t, rows)
+	}
 }
 
-func TestDistributionServerStartSplitMigration_NormalizesFilesystemChunkSplitKey(t *testing.T) {
+func TestDistributionServerNewSplitMigrationJob_NormalizesFilesystemChunkSplitKey(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
-	baseStore := store.NewMVCCStore()
-	catalog := distribution.NewCatalogStore(baseStore)
-	saved, err := catalog.Save(ctx, 0, []distribution.RouteDescriptor{{
+	ctx := t.Context()
+	catalog := distribution.NewCatalogStore(store.NewMVCCStore())
+	parent := distribution.RouteDescriptor{
 		RouteID: 1,
 		Start:   fskeys.ChunkRouteKey(11, 21),
 		End:     fskeys.ChunkRouteKey(11, 23),
 		GroupID: 1,
 		State:   distribution.RouteStateActive,
-	}})
+	}
+	_, err := catalog.Save(ctx, 0, []distribution.RouteDescriptor{parent})
 	require.NoError(t, err)
-
-	s := NewDistributionServer(
-		distribution.NewEngine(),
-		catalog,
-		WithDistributionCoordinator(newDistributionCoordinatorStub(baseStore, true)),
-		WithDistributionKnownRaftGroups(1, 2),
-		WithSplitMigrationCapabilityGate(func(context.Context) error { return nil }),
-	)
-	wantBoundary := fskeys.ChunkRouteKey(11, 22)
-
-	resp, err := s.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
-		ExpectedCatalogVersion: saved.Version,
+	snapshot, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	s := NewDistributionServer(distribution.NewEngine(), catalog)
+	job, err := s.newSplitMigrationJob(ctx, snapshot, parent, &pb.StartSplitMigrationRequest{
+		ExpectedCatalogVersion: snapshot.Version,
 		RouteId:                1,
 		SplitKey:               fskeys.ChunkKey(11, 22, 99),
 		TargetGroupId:          2,
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(1), resp.JobId)
-
-	jobs, err := catalog.ListSplitJobs(ctx)
-	require.NoError(t, err)
-	require.Len(t, jobs, 1)
-	require.Equal(t, wantBoundary, jobs[0].SplitKey)
-	require.NotEqual(t, fskeys.ChunkKey(11, 22, 99), jobs[0].SplitKey)
+	require.Equal(t, fskeys.ChunkRouteKey(11, 22), job.SplitKey)
 }
 
 func TestDistributionServerStartSplitMigration_RejectsUnknownTargetGroup(t *testing.T) {
@@ -3572,14 +3555,6 @@ func splitJobIDs(jobs []*pb.SplitJob) []uint64 {
 		ids = append(ids, job.GetJobId())
 	}
 	return ids
-}
-
-func byteSliceStrings(in [][]byte) []string {
-	out := make([]string, 0, len(in))
-	for _, item := range in {
-		out = append(out, string(item))
-	}
-	return out
 }
 
 type splitPromotionClientStub struct {

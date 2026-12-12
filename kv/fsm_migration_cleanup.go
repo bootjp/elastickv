@@ -28,9 +28,6 @@ func MarshalMigrationCleanupCommand(req *pb.CleanupMigrationRequest) ([]byte, er
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS {
-		b = appendCurrentCleanupWireMarker(b)
-	}
 	if len(b) >= maxMarshaledCommandSize {
 		return nil, errors.New("marshaled migration cleanup request too large")
 	}
@@ -40,10 +37,6 @@ func MarshalMigrationCleanupCommand(req *pb.CleanupMigrationRequest) ([]byte, er
 func (f *kvFSM) applyMigrationCleanup(ctx context.Context, data []byte) any {
 	req := &pb.CleanupMigrationRequest{}
 	if err := proto.Unmarshal(data, req); err != nil {
-		protected, markerErr := MigrationVersionIdentityEnabled(ctx, f.store)
-		if protected || markerErr != nil {
-			return haltErr(errors.Wrap(errors.Mark(errors.Join(err, markerErr), ErrMigrationCleanupApply), "kv/fsm: decode migration cleanup"))
-		}
 		return errors.WithStack(err)
 	}
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_NAMESPACE_ADMISSION {
@@ -55,24 +48,10 @@ func (f *kvFSM) applyMigrationCleanup(ctx context.Context, data []byte) any {
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_PARTITION {
 		return f.applyMigrationPartitionControl(ctx, req)
 	}
-	return f.applyMigrationCleanupRequest(ctx, req, data)
+	return f.applyMigrationCleanupRequest(ctx, req)
 }
 
-func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte) any {
-	if migrationOwnershipControlMode(req.GetMode()) || req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
-		return f.applyLegacyMigrationCleanupRequest(ctx, req)
-	}
-	protected, err := MigrationVersionIdentityEnabled(ctx, f.store)
-	if err != nil {
-		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: load migration version identity"))
-	}
-	if protected {
-		return f.applyVersionIdentityCleanup(ctx, req, data)
-	}
-	return f.applyLegacyMigrationCleanupRequest(ctx, req)
-}
-
-func (f *kvFSM) applyLegacyMigrationCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest) any {
+func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest) any {
 	if err := f.verifyMigrationCleanupConfiguration(ctx, req); err != nil {
 		if errors.Is(err, ErrMigrationConfigurationChanged) {
 			return err
@@ -89,30 +68,13 @@ func (f *kvFSM) applyLegacyMigrationCleanupRequest(ctx context.Context, req *pb.
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
 		return f.applyLegacyMigrationMetadataClear(ctx, cleaner, req.GetJobId())
 	}
-	return f.applyLegacyMigrationVersionCleanup(ctx, cleaner, req)
-}
-
-func (f *kvFSM) applyLegacyMigrationVersionCleanup(ctx context.Context, cleaner store.MigrationCleaner, req *pb.CleanupMigrationRequest) any {
-	if err := checkCommittedCleanupSelector(req); err != nil {
-		if errors.Is(err, store.ErrLegacyAliasMigration) {
-			return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-		}
-		return err
-	}
-	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
-	if !privateMigrationRetirement(req) {
-		_, record, err := f.prepareMigrationVersionRetirement(ctx, req)
-		if err != nil {
-			return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-		}
-		opts.Retirement = record
-	}
 	guard, err := f.onlineMaintenanceGuard(ctx, req)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
+	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
 	opts.OnlineGuard = guard
-	result, err := cleaner.CleanupVersions(ctx, opts)
+	result, err := store.ReplayCommittedMigrationCleanup(ctx, cleaner, opts)
 	if err != nil {
 		if isMigrationCleanupOrdinaryApplyError(err) {
 			return errors.Wrap(err, "kv/fsm: apply migration cleanup")
@@ -120,136 +82,6 @@ func (f *kvFSM) applyLegacyMigrationVersionCleanup(ctx context.Context, cleaner 
 		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: apply migration cleanup"))
 	}
 	return result
-}
-
-func (f *kvFSM) applyVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte) any {
-	version, err := migrationVersionIdentityVersion(ctx, f.store)
-	if err != nil {
-		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
-	}
-	applier, ok := f.store.(store.RaftEntryApplier)
-	if !ok || f.pendingApplyIdx == 0 {
-		return haltErr(errors.Mark(store.ErrRaftControlScopeRequired, ErrMigrationCleanupApply))
-	}
-	var response any
-	err = applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
-		replayed, err := store.StageRaftEntryProgress(ctx, f.pendingApplyIdx)
-		if err != nil || replayed {
-			return errors.WithStack(err)
-		}
-		response, err = f.applyCommittedVersionCleanup(ctx, req, data, version)
-		return err
-	})
-	if err != nil {
-		return haltErr(errors.Wrap(errors.Mark(err, ErrMigrationCleanupApply), "kv/fsm: apply version identity cleanup"))
-	}
-	return response
-}
-
-func (f *kvFSM) applyCommittedVersionCleanup(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte, version byte) (any, error) {
-	if version < migrationIdentityRetirementVersion {
-		return errors.WithStack(store.ErrVersionRetirementUnavailable), nil
-	}
-	if err := f.verifyMigrationCleanupConfiguration(ctx, req); err != nil {
-		if errors.Is(err, ErrMigrationConfigurationChanged) {
-			return err, nil
-		}
-		return nil, err
-	}
-	ctx, req, err := f.committedVersionCleanupRequest(ctx, req, data, version)
-	if err != nil {
-		return nil, err
-	}
-
-	result, err := f.stageVersionIdentityCleanup(ctx, req)
-	if err == nil {
-		return result, nil
-	}
-	if isVersionIdentityCleanupVerdict(err) {
-		return err, nil
-	}
-	return nil, err
-}
-
-func (f *kvFSM) committedVersionCleanupRequest(ctx context.Context, req *pb.CleanupMigrationRequest, data []byte, version byte) (context.Context, *pb.CleanupMigrationRequest, error) {
-	if version != migrationIdentityRetirementVersion && !hasHistoricalCleanupSourceGroup(data) {
-		return ctx, req, nil
-	}
-	old, err := decodeHistoricalCleanup(data)
-	if err != nil {
-		return ctx, nil, err
-	}
-	if version == migrationIdentityRetirementVersion && old.GetExpectedSourceGroupId() != 0 && old.GetExpectedSourceGroupId() != f.shardGroupID {
-		return ctx, nil, errors.WithStack(store.ErrMigrationCleanupCutover)
-	}
-	return context.WithValue(ctx, versionTwoCleanupKey{}, versionTwoCleanupAuthority{request: old, groupID: f.shardGroupID}), old, nil
-}
-
-func isVersionIdentityCleanupVerdict(err error) bool {
-	if errors.Is(err, store.ErrLegacyAliasMigration) || errors.Is(err, store.ErrMigrationCleanupCutover) {
-		return false
-	}
-	return errors.Is(err, ErrMigrationConfigurationChanged) || errors.Is(err, store.ErrMigrationOwnership) ||
-		errors.Is(err, store.ErrMigrationRetired) || errors.Is(err, store.ErrInvalidExportCursor) ||
-		errors.Is(err, store.ErrVersionRetirementUnavailable) || errors.Is(err, store.ErrVersionRetirementConflict) ||
-		errors.Is(err, store.ErrValueTooLarge)
-}
-
-// A committed alias frame may have come from an older leader. Recording an
-// ordinary rejection at its index would let mixed voters serve different reads.
-func checkCommittedCleanupSelector(req *pb.CleanupMigrationRequest) error {
-	// Older leaders accepted additional families on ordinary user keys.
-	// On a direct, route-bound interval their matcher cannot reach an alias,
-	// private staging, or another internal family.
-	if !cleanupTouchesPrefix(req.GetRangeStart(), req.GetRangeEnd(), distribution.MigrationStagedDataScanPrefix()) &&
-		!store.MigrationRangeTouchesLegacyAlias(req.GetRangeStart(), req.GetRangeEnd()) && validateDirectCleanupRange(req) == nil {
-		return nil
-	}
-	err := ValidateMigrationCleanupSelector(req)
-	if err != nil && store.MigrationRangeTouchesLegacyAlias(req.GetRangeStart(), req.GetRangeEnd()) {
-		return errors.Join(store.ErrLegacyAliasMigration, err)
-	}
-	return err
-}
-
-func (f *kvFSM) stageVersionIdentityCleanup(ctx context.Context, req *pb.CleanupMigrationRequest) (store.CleanupVersionsResult, error) {
-	replay, _ := ctx.Value(versionTwoCleanupKey{}).(versionTwoCleanupAuthority)
-	if replay.request != req {
-		if err := checkCommittedCleanupSelector(req); err != nil {
-			return store.CleanupVersionsResult{}, err
-		}
-	}
-	if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
-		return store.CleanupVersionsResult{}, err
-	}
-	retirement, record, err := f.prepareMigrationVersionRetirement(ctx, req)
-	if err != nil {
-		return store.CleanupVersionsResult{}, err
-	}
-	if record != nil {
-		if err := retirement.ValidateVersionRetirement(ctx, *record); err != nil {
-			return store.CleanupVersionsResult{}, errors.WithStack(err)
-		}
-	}
-	return f.stageVersionCleanupAndRetirement(ctx, req, retirement, record)
-}
-
-func (f *kvFSM) stageVersionCleanupAndRetirement(ctx context.Context, req *pb.CleanupMigrationRequest, retirement store.VersionRetirementStore, record *store.VersionRetirement) (store.CleanupVersionsResult, error) {
-	opts := migrationCleanupOptionsFromProto(req, f.pendingApplyIdx)
-	opts.Retirement = record
-	result, err := store.StageRaftEntryMigrationCleanup(ctx, opts)
-	if err != nil {
-		return result, errors.WithStack(err)
-	}
-	if record != nil {
-		// Neither staged physical deletes nor this logical decision is visible
-		// until the same synced batch publishes both with the applied index.
-		if err := retirement.StageVersionRetirement(ctx, *record); err != nil {
-			return store.CleanupVersionsResult{}, errors.WithStack(err)
-		}
-		result.RetirementID = record.ID
-	}
-	return result, nil
 }
 
 func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner store.MigrationCleaner, jobID uint64) any {
@@ -286,6 +118,23 @@ func isMigrationCleanupOrdinaryApplyError(err error) bool {
 		errors.Is(err, store.ErrInvalidExportBudget) ||
 		errors.Is(err, store.ErrValueTooLarge) ||
 		errors.Is(err, store.ErrSnapshotKeyTooLarge)
+}
+
+// A committed alias frame may have come from an older leader. Recording an
+// ordinary rejection at its index would let mixed voters serve different reads.
+func checkCommittedCleanupSelector(req *pb.CleanupMigrationRequest) error {
+	// Older leaders accepted additional families on ordinary user keys.
+	// On a direct, route-bound interval their matcher cannot reach an alias,
+	// private staging, or another internal family.
+	if !cleanupTouchesPrefix(req.GetRangeStart(), req.GetRangeEnd(), distribution.MigrationStagedDataScanPrefix()) &&
+		!store.MigrationRangeTouchesLegacyAlias(req.GetRangeStart(), req.GetRangeEnd()) && validateDirectCleanupRange(req) == nil {
+		return nil
+	}
+	err := ValidateMigrationCleanupSelector(req)
+	if err != nil && store.MigrationRangeTouchesLegacyAlias(req.GetRangeStart(), req.GetRangeEnd()) {
+		return errors.Join(store.ErrLegacyAliasMigration, err)
+	}
+	return err
 }
 
 // ValidateMigrationCleanupSelector checks the wire selector against the
@@ -370,7 +219,23 @@ func migrationCleanupOptionsFromProto(req *pb.CleanupMigrationRequest, appliedIn
 	if maxScannedBytes == 0 {
 		maxScannedBytes = defaultMigrationPromoteMaxScannedBytes
 	}
-	bracket := distribution.MigrationBracket{
+	return store.CleanupVersionsOptions{
+		JobID:           req.GetJobId(),
+		AppliedIndex:    appliedIndex,
+		StartKey:        bytes.Clone(req.GetRangeStart()),
+		EndKey:          bytes.Clone(req.GetRangeEnd()),
+		Cursor:          bytes.Clone(req.GetCursor()),
+		MaxCommitTS:     req.GetMaxCommitTs(),
+		MaxVersions:     maxVersions,
+		MaxBytes:        maxBytes,
+		MaxScannedBytes: maxScannedBytes,
+		KeyFamily:       req.GetKeyFamily(),
+		AcceptVersion:   cleanupVersionFilter(req, migrationCleanupBracket(req).ContainsPhysicalCleanupVersion),
+	}
+}
+
+func migrationCleanupBracket(req *pb.CleanupMigrationRequest) distribution.MigrationBracket {
+	return distribution.MigrationBracket{
 		Family:                req.GetKeyFamily(),
 		Start:                 bytes.Clone(req.GetRangeStart()),
 		End:                   bytes.Clone(req.GetRangeEnd()),
@@ -379,36 +244,28 @@ func migrationCleanupOptionsFromProto(req *pb.CleanupMigrationRequest, appliedIn
 		RequiresRouteKeyCheck: req.GetRequiresRouteKeyCheck(),
 		RequiresDecodedS3:     req.GetRequiresDecodedS3(),
 	}
-	return store.CleanupVersionsOptions{
-		ExcludeLegacyAliases: req.GetKeyFamily() == distribution.MigrationFamilyListMeta || req.GetExcludeKnownInternal(),
-		JobID:                req.GetJobId(),
-		AppliedIndex:         appliedIndex,
-		StartKey:             bytes.Clone(req.GetRangeStart()),
-		EndKey:               bytes.Clone(req.GetRangeEnd()),
-		Cursor:               bytes.Clone(req.GetCursor()),
-		MaxCommitTS:          req.GetMaxCommitTs(),
-		MaxVersions:          maxVersions,
-		MaxBytes:             maxBytes,
-		MaxScannedBytes:      maxScannedBytes,
-		KeyFamily:            req.GetKeyFamily(),
-		AcceptVersion: func(key, value []byte) bool {
-			if IsPartitionedSQSKey(key) {
-				// routeKey collapses every partitioned SQS row to the single
-				// global SQS route key, so a migrated interval covering that
-				// key would look like it owns every partition -- including the
-				// ones the resolver still routes to this group, whose rows the
-				// export never claimed. Deleting those loses messages that are
-				// still being served from here. Apply cannot ask the resolver
-				// which partitions moved: it is process-local config
-				// (--sqsFifoPartitionMap), not replicated, so a per-node answer
-				// would make apply diverge across replicas. Catalog route
-				// cleanup therefore deletes only catalog-routed data and leaves
-				// the resolver-owned keyspace alone; retiring a partition's
-				// rows belongs to the resolver's own migration path.
-				return false
-			}
-			return bracket.ContainsRoutedVersion(key, value, req.GetRouteStart(), req.GetRouteEnd(), routeKey)
-		},
+}
+
+type migrationVersionMatcher func([]byte, []byte, []byte, []byte, func([]byte) []byte) bool
+
+func cleanupVersionFilter(req *pb.CleanupMigrationRequest, matches migrationVersionMatcher) func(key, value []byte) bool {
+	return func(key, value []byte) bool {
+		if IsPartitionedSQSKey(key) {
+			// routeKey collapses every partitioned SQS row to the single
+			// global SQS route key, so a migrated interval covering that
+			// key would look like it owns every partition -- including the
+			// ones the resolver still routes to this group, whose rows the
+			// export never claimed. Deleting those loses messages that are
+			// still being served from here. Apply cannot ask the resolver
+			// which partitions moved: it is process-local config
+			// (--sqsFifoPartitionMap), not replicated, so a per-node answer
+			// would make apply diverge across replicas. Catalog route
+			// cleanup therefore deletes only catalog-routed data and leaves
+			// the resolver-owned keyspace alone; retiring a partition's
+			// rows belongs to the resolver's own migration path.
+			return false
+		}
+		return matches(key, value, req.GetRouteStart(), req.GetRouteEnd(), routeKey)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
@@ -23,6 +24,30 @@ import (
 // observes one consistent (cipher, key_id, nonce_factory) tuple per
 // call.
 type RaftPayloadWrapper func(payload []byte) ([]byte, error)
+
+type raftPayloadCell struct {
+	atomic.Pointer[RaftPayloadWrapper]
+	publication   sync.RWMutex
+	snapshotCache atomic.Pointer[encryption.StateCache]
+}
+
+func (c *raftPayloadCell) Store(wrap *RaftPayloadWrapper) {
+	c.publication.Lock()
+	defer c.publication.Unlock()
+	// Retain a fresh identity even when switching back to plaintext.
+	if wrap == nil {
+		wrap = new(RaftPayloadWrapper)
+	}
+	c.Pointer.Store(wrap)
+}
+
+// SetRaftSnapshotWriteFence attaches the process-wide snapshot generation to
+// proposal selection, including groups whose wrapper is currently inactive.
+func (g *ShardGroup) SetRaftSnapshotWriteFence(cache *encryption.StateCache) {
+	g.raftPayloadWrap.publication.Lock()
+	defer g.raftPayloadWrap.publication.Unlock()
+	g.raftPayloadWrap.snapshotCache.Store(cache)
+}
 
 // applyRaftPayloadWrap is a coordinator-internal helper that runs
 // the configured wrapper, or returns the payload verbatim when no
@@ -66,7 +91,7 @@ func applyRaftPayloadWrap(wrap RaftPayloadWrapper, payload []byte) ([]byte, erro
 // the cutover marker itself across its own barrier.
 type dynamicWrappedProposer struct {
 	inner   raftengine.Proposer
-	wrapPtr *atomic.Pointer[RaftPayloadWrapper]
+	wrapPtr *raftPayloadCell
 
 	// barrierMu guards barrierOpen, inflightUser, and drainSig. Held
 	// only briefly on Propose entry/exit (the engine.Propose call
@@ -114,7 +139,7 @@ type dynamicWrappedProposer struct {
 // that accidentally drops the pointer downgrades to a no-wrap
 // proposer rather than crashing the engine loop on first use. The
 // caller owns the storage lifetime of the pointer when non-nil.
-func newDynamicWrappedProposer(inner raftengine.Proposer, wrapPtr *atomic.Pointer[RaftPayloadWrapper]) raftengine.Proposer {
+func newDynamicWrappedProposer(inner raftengine.Proposer, wrapPtr *raftPayloadCell) raftengine.Proposer {
 	if wrapPtr == nil {
 		// Defensive degradation: passing a nil pointer would NPE
 		// on the first Propose. Treat as no-wrap so callers
@@ -125,11 +150,34 @@ func newDynamicWrappedProposer(inner raftengine.Proposer, wrapPtr *atomic.Pointe
 	return &dynamicWrappedProposer{inner: inner, wrapPtr: wrapPtr}
 }
 
-func (p *dynamicWrappedProposer) currentWrap() RaftPayloadWrapper {
-	if loaded := p.wrapPtr.Load(); loaded != nil {
-		return *loaded
+func (p *dynamicWrappedProposer) wrapProposal(ctx context.Context, data []byte) (context.Context, []byte, error) {
+	cell := p.wrapPtr
+	cache := cell.snapshotCache.Load()
+	generation := cache.RegistrationGeneration()
+	if cache.SnapshotWritesFenced() {
+		return ctx, nil, raftengine.ErrEnvelopeCutoverInProgress
 	}
-	return nil
+	selected := cell.Load()
+	var wrap RaftPayloadWrapper
+	if selected != nil {
+		wrap = *selected
+	}
+	encoded, err := applyRaftPayloadWrap(wrap, data)
+	if err != nil {
+		return ctx, nil, err
+	}
+	ctx = raftengine.WithProposalPayloadFence(ctx, func(appendEntry func() error) error {
+		if !cell.publication.TryRLock() {
+			return raftengine.ErrEnvelopeCutoverInProgress
+		}
+		defer cell.publication.RUnlock()
+		if cell.Load() != selected || cell.snapshotCache.Load() != cache || !cache.TrySnapshotAppend(generation) {
+			return raftengine.ErrEnvelopeCutoverInProgress
+		}
+		defer cache.EndSnapshotWrite()
+		return appendEntry()
+	})
+	return ctx, encoded, nil
 }
 
 // Propose runs the §7.1 quiescence-barrier gate, then forwards the
@@ -150,7 +198,7 @@ func (p *dynamicWrappedProposer) Propose(ctx context.Context, data []byte) (*raf
 	}
 	defer p.endUserPropose()
 
-	wrapped, err := applyRaftPayloadWrap(p.currentWrap(), data)
+	ctx, wrapped, err := p.wrapProposal(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +219,7 @@ func (p *dynamicWrappedProposer) ProposeIfTerm(ctx context.Context, term uint64,
 	if !ok {
 		return nil, raftengine.ErrStaleAdmissionTerm
 	}
-	wrapped, err := applyRaftPayloadWrap(p.currentWrap(), data)
+	ctx, wrapped, err := p.wrapProposal(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +387,7 @@ func (p *dynamicWrappedProposer) EndCutoverBarrier() {
 // itself must remain cleartext at index == cutover and bypasses this
 // proposer via the raw engine at the call site, not at the method level.
 func (p *dynamicWrappedProposer) ProposeAdmin(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
-	wrapped, err := applyRaftPayloadWrap(p.currentWrap(), data)
+	ctx, wrapped, err := p.wrapProposal(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +403,7 @@ func (p *dynamicWrappedProposer) ProposeTTLInlineCapability(ctx context.Context,
 	if !ok {
 		return nil, errors.New("kv: TTL-inline capability proposal is unsupported")
 	}
-	wrapped, err := applyRaftPayloadWrap(p.currentWrap(), data)
+	ctx, wrapped, err := p.wrapProposal(ctx, data)
 	if err != nil {
 		return nil, err
 	}

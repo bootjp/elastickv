@@ -92,7 +92,7 @@ func validatePreparedRecovery(files *raftbootstrap.Store, st store.MVCCStore, id
 	if !verified || actual != identity {
 		return kv.PreparedBootstrapActivation{}, errors.WithStack(etcd.ErrWALIdentity)
 	}
-	metadata, ok := st.(store.RaftControlMetadataStore)
+	metadata, ok := bootstrapRecoveryReader(st, state)
 	if !ok {
 		return kv.PreparedBootstrapActivation{}, errors.WithStack(raftbootstrap.ErrInconsistent)
 	}

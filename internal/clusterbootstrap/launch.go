@@ -196,7 +196,8 @@ func LoadProtectedStartupCatalog(ctx context.Context, runtimes []*GroupRuntime, 
 }
 
 func DeferBootstrapCatalogObservation(ctx context.Context, domain *BootstrapDomain, id uint64, err error) error {
-	if !BootstrapCatalogObservationStale(err) || domain == nil {
+	retry := BootstrapCatalogObservationStale(err) || stderrors.Is(err, store.ErrSnapshotPublicationPending)
+	if domain == nil || !retry {
 		return err
 	}
 	if ctx.Err() != nil {
@@ -230,7 +231,11 @@ func loadProtectedRuntimeCatalog(ctx context.Context, runtime *GroupRuntime, cat
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	snapshot, err := catalog.Snapshot(ctx)
+	ts, err := protectedCatalogReadTimestamp(runtime.Store, catalog)
+	if err != nil {
+		return err
+	}
+	snapshot, err := catalog.SnapshotAt(ctx, ts)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -246,4 +251,12 @@ func loadProtectedRuntimeCatalog(ctx context.Context, runtime *GroupRuntime, cat
 		return errors.WithStack(err)
 	}
 	return runtime.BootstrapDomain.CatalogLoaded(ticket)
+}
+
+func protectedCatalogReadTimestamp(st store.MVCCStore, catalog *distribution.CatalogStore) (uint64, error) {
+	if source, ok := st.(interface{ PublishedCommitTS() (uint64, error) }); ok {
+		ts, err := source.PublishedCommitTS()
+		return ts, errors.WithStack(err)
+	}
+	return catalog.LatestCommitTS(), nil
 }

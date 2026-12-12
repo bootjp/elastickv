@@ -22,10 +22,13 @@ type MigrationV4Transfer struct {
 }
 
 // MigrationV4SourceSelection identifies the authoritative view for the entire
-// bracket and held interval. Exactly one field must be set.
+// bracket and held interval. Select either ordinary MVCC or an imported header.
 type MigrationV4SourceSelection struct {
 	OrdinaryMVCC   bool
 	ImportedHeader *pb.MigrationV4JobHeader
+	// ImportedProjection binds the previous selector when reading an ordinary
+	// bracket from a sealed generation.
+	ImportedProjection *MigrationV4BracketProjection
 }
 
 // MigrationV4TransferAuthority is supplied by trusted apply code. VerifyHeader
@@ -37,7 +40,12 @@ type MigrationV4SourceSelection struct {
 // header digest. SourcePageEvidence verifies source evidence independently of
 // staging input, bound to the header digest, sequence and exact profile.
 // Both callbacks must use evidence available during deterministic apply.
+// A retry seeks the last emitted key and timestamp in the durable held history.
+// If unrelated rows exhaust the fixed scan budget before the canonical boundary,
+// export and seal fail closed. Continuing such a job requires a durable
+// route-scoped index or equivalent evidence for that header and profile.
 type MigrationV4TransferAuthority struct {
+	Projection         *MigrationV4BracketProjection
 	VerifyHeader       func(*pb.MigrationV4AuthenticatedHeader) error
 	ResolveSource      func(context.Context, *pb.MigrationV4JobHeader) (MigrationV4SourceSelection, error)
 	PageProfile        func(context.Context, [sha256.Size]byte) (MigrationV4PageLimits, error)
@@ -50,7 +58,7 @@ func OpenMigrationV4Transfer(ctx context.Context, st RaftControlMetadataStore, l
 	if v4IndexedScope(ctx, st) == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
-	job, err := newV4Staging(raw, authority.VerifyHeader)
+	job, err := openV4TransferStaging(raw, authority.VerifyHeader, authority.Projection)
 	if err != nil {
 		return nil, err
 	}
@@ -79,11 +87,35 @@ func OpenMigrationV4Transfer(ctx context.Context, st RaftControlMetadataStore, l
 	return t, nil
 }
 
+func openV4TransferStaging(raw []byte, verify func(*pb.MigrationV4AuthenticatedHeader) error, local *MigrationV4BracketProjection) (*v4Staging, error) {
+	if local == nil {
+		return newV4Staging(raw, verify)
+	}
+	if err := validateValueSize(raw); err != nil {
+		return nil, err
+	}
+	var auth pb.MigrationV4AuthenticatedHeader
+	if err := pb.UnmarshalMigrationV4(raw, &auth); err != nil {
+		return nil, errors.Wrap(err, "decode authenticated header")
+	}
+	if verify == nil {
+		return nil, ErrMigrationOwnership
+	}
+	if err := verify(proto.CloneOf(&auth)); err != nil {
+		return nil, errors.Wrap(err, "verify v4 header")
+	}
+	p, err := newV4Projection(auth.Header, local)
+	if err != nil {
+		return nil, err
+	}
+	return &v4Staging{p, v4JobKey(auth.Header), bytes.Clone(raw), auth.Header}, nil
+}
+
 func (t *MigrationV4Transfer) resolveSource(selection MigrationV4SourceSelection) (v4ProjectionSource, error) {
 	prior := selection.ImportedHeader
 	if selection.OrdinaryMVCC {
 		source, ok := t.st.(v4ProjectionSource)
-		if !ok || prior != nil {
+		if !ok || prior != nil || selection.ImportedProjection != nil {
 			return nil, ErrMigrationOwnership
 		}
 		return source, nil
@@ -91,13 +123,12 @@ func (t *MigrationV4Transfer) resolveSource(selection MigrationV4SourceSelection
 	if prior == nil {
 		return nil, ErrMigrationOwnership
 	}
-	return t.openImportedSource(prior)
+	return t.openImportedSource(prior, selection.ImportedProjection)
 }
 
-func (t *MigrationV4Transfer) openImportedSource(prior *pb.MigrationV4JobHeader) (*v4PrivateView, error) {
+func (t *MigrationV4Transfer) openImportedSource(prior *pb.MigrationV4JobHeader, projection *MigrationV4BracketProjection) (v4ProjectionSource, error) {
 	h := t.job.identity
-	if prior.JobId == h.JobId || prior.BracketId != h.BracketId ||
-		prior.TargetGroupId != h.SourceGroupId || !bytes.Equal(prior.TargetLineage, h.SourceLineage) {
+	if !v4SourcePredecessor(prior, h) {
 		return nil, ErrMigrationOwnership
 	}
 	jobKey := v4JobKey(prior)
@@ -105,12 +136,12 @@ func (t *MigrationV4Transfer) openImportedSource(prior *pb.MigrationV4JobHeader)
 	if err != nil {
 		return nil, errors.Wrap(err, "read selected v4 source header")
 	}
-	imported, err := newV4Staging(raw, func(auth *pb.MigrationV4AuthenticatedHeader) error {
+	imported, err := openV4TransferStaging(raw, func(auth *pb.MigrationV4AuthenticatedHeader) error {
 		if !proto.Equal(auth.Header, prior) {
 			return ErrMigrationOwnership
 		}
 		return nil
-	})
+	}, projection)
 	if err != nil {
 		return nil, err
 	}
@@ -121,18 +152,26 @@ func (t *MigrationV4Transfer) openImportedSource(prior *pb.MigrationV4JobHeader)
 	if !view.coversProjection(t.job.v4AliasProjection) {
 		return nil, ErrMigrationOwnership
 	}
+	if imported.selectKey != nil {
+		return v4ManifestSource{view}, nil
+	}
 	return view, nil
 }
 
+func v4SourcePredecessor(prior, h *pb.MigrationV4JobHeader) bool {
+	return prior.JobId != h.JobId && prior.BracketId == h.BracketId &&
+		prior.TargetGroupId == h.SourceGroupId && bytes.Equal(prior.TargetLineage, h.SourceLineage)
+}
+
 // ExportPage returns canonical source bytes and their digest. A non-nil
-// cursor resumes after the last examined row, including scan-only rows.
+// cursor resumes after the last emitted event in the held route.
 func (t *MigrationV4Transfer) ExportPage(seq uint64, prior *pb.MigrationV4Cursor) ([]byte, [sha256.Size]byte, error) {
 	raw, evidence, err := t.ExportPageEvidence(seq, prior)
 	return raw, evidence.Digest, err
 }
 
-// ExportPageEvidence reconstructs the complete scan charge from the held
-// source view. Trusted source apply must attest the result before target use.
+// ExportPageEvidence reconstructs the canonical page from the held source
+// view. Trusted source apply must attest the result before target use.
 func (t *MigrationV4Transfer) ExportPageEvidence(seq uint64, prior *pb.MigrationV4Cursor) ([]byte, MigrationV4PageEvidence, error) {
 	var evidence MigrationV4PageEvidence
 	if t.source == nil {
@@ -141,7 +180,7 @@ func (t *MigrationV4Transfer) ExportPageEvidence(seq uint64, prior *pb.Migration
 	if v4IndexedScope(t.ctx, t.st) == nil {
 		return nil, evidence, ErrRaftControlScopeRequired
 	}
-	page, err := t.job.buildPage(t.ctx, t.source, seq, prior, t.limits, &evidence)
+	page, err := t.job.page(t.ctx, t.source, seq, prior, t.limits)
 	if err != nil {
 		return nil, MigrationV4PageEvidence{}, err
 	}
@@ -153,18 +192,29 @@ func (t *MigrationV4Transfer) ExportPageEvidence(seq uint64, prior *pb.Migration
 	return wire, evidence, nil
 }
 
-// StagePage verifies the source evidence and exact scan charge before staging.
+// StagePage verifies the bound source evidence and emitted event budgets before staging.
 func (t *MigrationV4Transfer) StagePage(raw []byte, digest [sha256.Size]byte) (*pb.MigrationV4PageAck, error) {
 	if t.source != nil {
 		return nil, ErrMigrationOwnership
 	}
-	return t.job.stageBoundedPage(t.ctx, t.st, raw, digest, t.authority.PageProfile, t.authority.SourcePageEvidence)
+	if v4IndexedScope(t.ctx, t.st) == nil {
+		return nil, ErrRaftControlScopeRequired
+	}
+	return t.stageProjectedPage(raw, digest)
 }
 
 // SourceSeal recomputes the stream from the local member's indexed view.
 func (t *MigrationV4Transfer) SourceSeal() (*pb.MigrationV4Seal, error) {
 	if t.source == nil {
 		return nil, ErrMigrationOwnership
+	}
+	if _, ok := t.source.(v4ManifestSource); ok {
+		if v4IndexedScope(t.ctx, t.st) == nil {
+			return nil, ErrRaftControlScopeRequired
+		}
+		return computeV4Seal(t.job.v4AliasProjection, func(seq uint64, prior *pb.MigrationV4Cursor) (*pb.MigrationV4Page, error) {
+			return t.job.page(t.ctx, t.source, seq, prior, t.limits)
+		})
 	}
 	return t.job.sourceSeal(t.ctx, t.source, t.limits)
 }
@@ -173,6 +223,12 @@ func (t *MigrationV4Transfer) SourceSeal() (*pb.MigrationV4Seal, error) {
 func (t *MigrationV4Transfer) StageSeal(raw []byte) error {
 	if t.source != nil {
 		return ErrMigrationOwnership
+	}
+	if t.authority.Projection != nil {
+		if v4IndexedScope(t.ctx, t.st) == nil {
+			return ErrRaftControlScopeRequired
+		}
+		return t.stageProjectedSeal(raw)
 	}
 	return t.job.stageSeal(t.ctx, t.st, raw)
 }

@@ -2,9 +2,11 @@ package encryption
 
 import (
 	"bytes"
+	"errors"
 	"path/filepath"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,4 +124,54 @@ func waitForSnapshotKeyWriters(t *testing.T) {
 		}
 		return set && del
 	}, 5*time.Second, time.Millisecond, "Set and Delete must both wait at publication")
+}
+
+func TestSnapshotExchangeDrainsAdmittedWrite(t *testing.T) {
+	cache := NewStateCache()
+	live := &Applier{stateCache: cache, sidecarPath: filepath.Join(t.TempDir(), "keys.json"), snapshotRegistrationAuthority: true}
+	guard := live.LockSnapshotGeneration()
+	defer guard.Release()
+	failed := errors.New("directory exchange failed")
+	require.ErrorIs(t, guard.ExchangeSnapshot(func() error { return failed }), failed)
+	require.Zero(t, cache.RegistrationGeneration())
+	require.True(t, cache.BeginSnapshotWrite(), "failed directory exchange preserves the predecessor")
+	// Hold a predecessor write past the point at which exchange requests
+	// exclusive ownership. A queued RWMutex writer excludes new readers.
+	release := sync.OnceFunc(cache.EndSnapshotWrite)
+	defer release()
+	exchanged := make(chan bool, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- guard.ExchangeSnapshot(func() error { exchanged <- true; return nil })
+	}()
+	require.Eventually(t, func() bool {
+		if !cache.snapshotWrites.TryRLock() {
+			return true
+		}
+		cache.snapshotWrites.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond)
+	require.Empty(t, exchanged)
+	release()
+	require.NoError(t, <-done)
+	require.True(t, <-exchanged)
+	require.False(t, cache.BeginSnapshotWrite())
+	require.EqualValues(t, 1, cache.RegistrationGeneration())
+}
+
+func TestDelayedSnapshotPublicationCannotReleaseNewWriterFence(t *testing.T) {
+	cache := NewStateCache()
+	live := &Applier{stateCache: cache, sidecarPath: filepath.Join(t.TempDir(), "keys.json"), snapshotRegistrationAuthority: true}
+	exchange := func() *SnapshotGenerationGuard {
+		g := live.LockSnapshotGeneration()
+		defer g.Release()
+		require.NoError(t, g.ExchangeSnapshot(func() error { return nil }))
+		return g
+	}
+	first := exchange()
+	second := exchange()
+	first.CompletePublication()
+	require.True(t, cache.SnapshotWritesFenced())
+	second.CompletePublication()
+	require.False(t, cache.SnapshotWritesFenced())
 }

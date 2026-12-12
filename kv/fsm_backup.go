@@ -29,6 +29,10 @@ var backupTimestampFloorKey = []byte(txnBackupPrefix + "timestamp_floor")
 const backupTimestampFloorValueSize = 8
 
 func (f *kvFSM) applyBackup(data []byte) any {
+	return f.volatileApply().applyBackup(data)
+}
+
+func (f volatileApply) applyBackup(data []byte) any {
 	if result, handled := f.applyPrepareEvidenceBackup(data); handled {
 		return result
 	}
@@ -52,7 +56,7 @@ func (f *kvFSM) applyBackup(data []byte) any {
 	return haltErr(errors.Wrap(errors.Mark(err, ErrBackupApply), "kv/fsm: apply backup entry"))
 }
 
-func (f *kvFSM) applyPrepareEvidenceBackup(data []byte) (any, bool) {
+func (f volatileApply) applyPrepareEvidenceBackup(data []byte) (any, bool) {
 	if len(data) == 0 || !isPrepareEvidenceControlSubtype(data[0]) {
 		return nil, false
 	}
@@ -66,7 +70,7 @@ func (f *kvFSM) applyPrepareEvidenceBackup(data []byte) (any, bool) {
 	return nil, true
 }
 
-func (f *kvFSM) applyDecodedBackup(entry backupEntry) error {
+func (f volatileApply) applyDecodedBackup(entry backupEntry) error {
 	switch entry.subtype {
 	case backupSubtypePin:
 		err := f.readTracker.ApplyPinWithDeadlineForGroup(entry.pin.PinID, f.shardGroupID, entry.pin.ReadTS, entry.pin.Deadline)
@@ -86,7 +90,7 @@ func (f *kvFSM) applyDecodedBackup(entry backupEntry) error {
 	}
 }
 
-func (f *kvFSM) applyBackupTimestampFence(readTS uint64, applyErr error) error {
+func (f volatileApply) applyBackupTimestampFence(readTS uint64, applyErr error) error {
 	if applyErr != nil {
 		return applyErr
 	}
@@ -97,6 +101,10 @@ func (f *kvFSM) applyBackupTimestampFence(readTS uint64, applyErr error) error {
 }
 
 func (f *kvFSM) persistBackupTimestampFloor(ctx context.Context, readTS uint64) error {
+	return f.volatileApply().persistBackupTimestampFloor(ctx, readTS)
+}
+
+func (f volatileApply) persistBackupTimestampFloor(ctx context.Context, readTS uint64) error {
 	if readTS <= f.backupTimestampFloor.Load() {
 		return nil
 	}

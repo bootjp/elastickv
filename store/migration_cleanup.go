@@ -126,8 +126,57 @@ func (s *mvccStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOpt
 	return s.cleanupMemoryVersionsLocked(ctx, opts)
 }
 
-// ErrMigrationCleanupCutover marks a committed cleanup that older voters
-// could have applied. A new voter cannot advance past it as a no-op.
+// ReplayCommittedMigrationCleanup applies the physical page encoded by a
+// predecessor leader. New proposals are fenced at RPC and native admission.
+// Logical retirement requires a distinct replicated opcode.
+func ReplayCommittedMigrationCleanup(ctx context.Context, cleaner MigrationCleaner, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
+	if replay, ok := cleaner.(interface {
+		replayPhysicalCleanup(context.Context, CleanupVersionsOptions) (CleanupVersionsResult, error)
+	}); ok {
+		return replay.replayPhysicalCleanup(ctx, opts)
+	}
+	page, err := cleaner.CleanupVersions(ctx, opts)
+	return page, errors.WithStack(err)
+}
+
+func (s *mvccStore) replayPhysicalCleanup(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
+	if err := s.rejectMemoryEntry(ctx); err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	if _, retired := s.migrationRetired[opts.JobID]; retired {
+		return CleanupVersionsResult{}, errors.WithStack(ErrMigrationRetired)
+	}
+	return s.deleteMemoryCleanupPage(ctx, opts, cleanupExportOptions(opts))
+}
+
+func (s *pebbleStore) replayPhysicalCleanup(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if err := s.lockOpenDB(); err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	defer s.dbMu.RUnlock()
+	if s.usesLogicalMVCCRules() {
+		return CleanupVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	}
+	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	if opts.MaxVersions <= 0 {
+		return CleanupVersionsResult{Done: true}, nil
+	}
+	page, err := s.exportVersionsLocked(ctx, cleanupExportOptions(opts))
+	if err != nil {
+		return CleanupVersionsResult{}, err
+	}
+	return s.commitLegacyCleanup(opts, page)
+}
+
+// ErrMigrationCleanupCutover fences new cleanup until replicated job authority is available.
 var ErrMigrationCleanupCutover = errors.Wrap(ErrMigrationOwnership, "cleanup requires durable cutover or abandonment")
 
 const stagingNamespace = "!dist|migstage|"
@@ -140,12 +189,12 @@ func intersectsStagingNamespace(start, end []byte) bool {
 // V3 has no target-local catalog abandonment evidence. A NONOWNER clear
 // retires a job but cannot authorize deleting private staging. Retired jobs
 // retain the pre-v4 replay verdict before any cursor or page is inspected.
-func (state versionRetirementState) authorizeCleanup(ctx context.Context, opts CleanupVersionsOptions, view MigrationServingState, configuration uint64) error {
+func (state versionRetirementState) authorizeCleanup(opts CleanupVersionsOptions, view MigrationServingState, configuration uint64) error {
 	if intersectsStagingNamespace(opts.StartKey, opts.EndKey) {
 		return errors.WithStack(ErrMigrationCleanupCutover)
 	}
 	if len(view.Ownership) != 0 || len(view.Partitions.Partitions) != 0 {
-		return state.authorizeHistoricalReplay(ctx, opts, view, configuration)
+		return errors.WithStack(ErrMigrationCleanupCutover)
 	}
 	if opts.Retirement == nil {
 		if MigrationRangeTouchesLegacyAlias(opts.StartKey, opts.EndKey) {
@@ -163,19 +212,6 @@ func (state versionRetirementState) authorizeCleanup(ctx context.Context, opts C
 	return selector.AuthorizeCutover(view, configuration, *opts.Retirement)
 }
 
-// Live ownership normally fences cleanup. Both the physical page and the
-// retirement record must independently pass the ordered historical replay check.
-func (state versionRetirementState) authorizeHistoricalReplay(ctx context.Context, opts CleanupVersionsOptions, view MigrationServingState, configuration uint64) error {
-	if opts.Retirement == nil {
-		return errors.WithStack(ErrMigrationCleanupCutover)
-	}
-	selector, err := compileVersionRetirement(state.compiler, opts.Retirement.Selector)
-	if err != nil || selector.AuthorizeHistoricalReplay == nil {
-		return errors.WithStack(errors.Join(ErrMigrationCleanupCutover, err))
-	}
-	return selector.AuthorizeHistoricalReplay(ctx, view, configuration, state.adoptionEpoch != 0, *opts.Retirement)
-}
-
 func (s *pebbleStore) checkCleanupJobLocked(ctx context.Context, opts CleanupVersionsOptions) error {
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return err
@@ -188,10 +224,10 @@ func (s *pebbleStore) checkCleanupJobLocked(ctx context.Context, opts CleanupVer
 	if err != nil {
 		return err
 	}
-	return s.versionRetirementFor(ctx).authorizeCleanup(ctx, opts, view, configuration)
+	return s.versionRetirementFor(ctx).authorizeCleanup(opts, view, configuration)
 }
 
-func (s *mvccStore) checkCleanupJobLocked(ctx context.Context, opts CleanupVersionsOptions) error {
+func (s *mvccStore) checkCleanupJobLocked(opts CleanupVersionsOptions) error {
 	if _, retired := s.migrationRetired[opts.JobID]; retired {
 		return errors.WithStack(ErrMigrationRetired)
 	}
@@ -201,17 +237,21 @@ func (s *mvccStore) checkCleanupJobLocked(ctx context.Context, opts CleanupVersi
 	if err != nil {
 		return err
 	}
-	return s.versionRetirement.authorizeCleanup(ctx, opts, view, configuration)
+	return s.versionRetirement.authorizeCleanup(opts, view, configuration)
 }
 
 func (s *mvccStore) cleanupMemoryVersionsLocked(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
-	if err := s.checkCleanupJobLocked(ctx, opts); err != nil {
+	if err := s.checkCleanupJobLocked(opts); err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	exportOpts, err := s.versionRetirement.cleanupExportOptions(&opts)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
+	return s.deleteMemoryCleanupPage(ctx, opts, exportOpts)
+}
+
+func (s *mvccStore) deleteMemoryCleanupPage(ctx context.Context, opts CleanupVersionsOptions, exportOpts ExportVersionsOptions) (CleanupVersionsResult, error) {
 	if opts.MaxVersions <= 0 {
 		return CleanupVersionsResult{Done: true}, nil
 	}

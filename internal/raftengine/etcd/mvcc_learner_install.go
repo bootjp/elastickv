@@ -145,6 +145,10 @@ func (e *Engine) PendingMVCCLearnerInstall(ctx context.Context) (raftengine.Lear
 }
 
 func (e *Engine) durableLearnerInstall() raftengine.LearnerSnapshotCompletion {
+	return e.durableLearnerInstallAt(e.AppliedIndex())
+}
+
+func (e *Engine) durableLearnerInstallAt(applied uint64) raftengine.LearnerSnapshotCompletion {
 	native, ok := e.persist.(*nativeRaftStorage)
 	if !ok || native.mvccJournal == nil {
 		return raftengine.LearnerSnapshotCompletion{}
@@ -154,7 +158,7 @@ func (e *Engine) durableLearnerInstall() raftengine.LearnerSnapshotCompletion {
 	var proof raftengine.LearnerSnapshotCompletion
 	if generation := journal.received; generation != nil && generation.LearnerInstall != nil &&
 		generation.Next.Binding == journal.current.Binding && journal.current.Boundary.Commit >= generation.Next.Boundary.Commit &&
-		e.AppliedIndex() >= generation.Next.Boundary.Commit {
+		applied >= generation.Next.Boundary.Commit {
 		proof = *generation.LearnerInstall
 	}
 	native.mu.Unlock()

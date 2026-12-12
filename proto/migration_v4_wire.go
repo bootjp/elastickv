@@ -3,11 +3,16 @@ package proto
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	pb "google.golang.org/protobuf/proto"
 )
+
+// Retirement requests carry only fixed-size references and four scalar IDs.
+const MaxMigrationV4RetirementBytes = 256
 
 // UnmarshalMigrationV4 decodes original RPC bytes using the message type chosen
 // by the v4 method. On error dst is unusable. Invoke before ordinary protobuf
@@ -17,6 +22,12 @@ import (
 func UnmarshalMigrationV4(raw []byte, dst pb.Message) error {
 	if dst == nil || !dst.ProtoReflect().IsValid() {
 		return errors.New("missing migration v4 destination")
+	}
+	switch dst.(type) {
+	case *MigrationV4RetireSourceBracketRequest, *MigrationV4RetireSourceBracketResult:
+		if len(raw) > MaxMigrationV4RetirementBytes {
+			return errors.New("oversized migration v4 retirement")
+		}
 	}
 	// Discarding unknowns makes them fail the byte comparison at any depth.
 	if err := (pb.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, dst); err != nil {
@@ -34,12 +45,26 @@ func UnmarshalMigrationV4(raw []byte, dst pb.Message) error {
 
 func validateV4Message(dst pb.Message) error {
 	switch m := dst.(type) {
+	case *MigrationV4JobHeader:
+		return m.validate()
+	case *MigrationV4RetireSourceBracketRequest:
+		return m.validate()
 	case *MigrationV4AuthenticatedHeader:
 		return m.validate()
 	case *MigrationV4Page:
 		return m.validate()
 	case *MigrationV4Seal:
 		return m.validate()
+	default:
+		return validateV4Result(dst)
+	}
+}
+
+func validateV4Result(dst pb.Message) error {
+	switch m := dst.(type) {
+	case *MigrationV4RetireSourceBracketResult:
+		id, err := hex.DecodeString(m.RetirementId)
+		return validateV4DigestOrSequence(m, err == nil && validV4Digests(id) && m.RetirementId == strings.ToLower(m.RetirementId) && m.Epoch != 0)
 	case *MigrationV4HeaderAck:
 		return validateV4DigestOrSequence(m, validV4Digests(m.HeaderDigest))
 	case *MigrationV4PageAck:
@@ -49,6 +74,14 @@ func validateV4Message(dst pb.Message) error {
 	default:
 		return fmt.Errorf("unexpected migration v4 RPC message %T", dst)
 	}
+}
+
+func (m *MigrationV4RetireSourceBracketRequest) validate() error {
+	if m.SourceGroupId == 0 || m.JobId == 0 || m.BracketId == 0 ||
+		len(m.SourceLineage) != sha256.Size || bytes.Equal(m.SourceLineage, make([]byte, sha256.Size)) {
+		return errors.New("invalid migration v4 source retirement identity")
+	}
+	return validateV4DigestOrSequence(m, validV4Digests(m.ActivationDigest, m.ManifestDigest, m.HeaderDigest, m.ReceiptDigest))
 }
 
 func (m *MigrationV4AuthenticatedHeader) validate() error {

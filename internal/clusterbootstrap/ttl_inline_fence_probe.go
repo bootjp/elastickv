@@ -10,6 +10,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/store"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -65,7 +66,19 @@ func installTTLInlineRecoveryProof(ctx context.Context, sm raftengine.StateMachi
 	for _, peer := range state.Peers() {
 		native.Members = append(native.Members, raftengine.NativeConfigurationMember{ID: peer.NodeID, Address: peer.Address})
 	}
-	if err := target.InstallTTLInlineRecoveryProof(ctx, report.Fenced, native); err != nil {
+	install := target.InstallTTLInlineRecoveryProof
+	if recovered, ok := state.(etcd.RecoveredState); ok && recovered.SelectedSnapshotReader() != nil {
+		scoped, ok := sm.(interface {
+			InstallTTLInlineRecoveryProofFrom(context.Context, bool, raftengine.NativeConfiguration, store.MVCCPointReader) error
+		})
+		if !ok {
+			return errors.New("received TTL-inline proof requires a selected snapshot reader")
+		}
+		install = func(ctx context.Context, fenced bool, native raftengine.NativeConfiguration) error {
+			return scoped.InstallTTLInlineRecoveryProofFrom(ctx, fenced, native, recovered.SelectedSnapshotReader())
+		}
+	}
+	if err := install(ctx, report.Fenced, native); err != nil {
 		return fmt.Errorf("install TTL-inline recovery proof: %w", err)
 	}
 	return nil

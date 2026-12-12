@@ -238,10 +238,11 @@ func TestSecondarySnapshotDoesNotPublishStorageRegistration(t *testing.T) {
 			require.NoError(t, err)
 			publish, err := guard.PreparePublication(candidate)
 			require.NoError(t, err)
-			guard.FenceExchangedRegistration()
+			require.NoError(t, guard.ExchangeSnapshot(func() error { return nil }))
 			require.Equal(t, generation, cache.RegistrationGeneration())
 			require.Equal(t, test.registered, cache.Registered())
-			require.NoError(t, publish(update))
+			require.Nil(t, update, "secondary registry has no process-wide writer authority")
+			require.NoError(t, publish(func() {}))
 			require.Equal(t, generation, cache.RegistrationGeneration())
 			require.Equal(t, test.registered, cache.Registered())
 		})
@@ -1017,18 +1018,35 @@ func TestRuntimeRaftRegistrationTick_SnapshotDiscardsPausedWatcher(t *testing.T)
 				preSeedRegistryRow(t, st, dekID, nodeID, epoch)
 			}
 			cipher, nonceFactory := newTestRaftEnvelopeRuntimeDeps(t)
-			gate := &RaftRegistrationGate{}
+			cache := encryption.NewStateCache()
+			gate := &RaftRegistrationGate{snapshotWriteCache: cache}
 			runtime, err := NewRaftEnvelopeRuntime(cipher, nonceFactory, cutoverIndex, dekID, &atomic.Uint64{}, epoch, nodeID, gate)
 			require.NoError(t, err)
 			proposer := &recordingMembershipProposer{}
 			group := &kv.ShardGroup{Store: st, Engine: proposer}
 			runtime.AttachGroup(1, group)
 			coord := kv.NewShardedCoordinator(distribution.NewEngine(), map[uint64]*kv.ShardGroup{1: group}, 1, kv.NewHLC(), nil)
-			w := WriteWiring{RaftRegistration: gate, RaftEpoch: epoch, RaftEnvelope: runtime}
+			w := WriteWiring{Cache: cache, RaftRegistration: gate, RaftEpoch: epoch, RaftEnvelope: runtime}
 			tick := func() { runtimeRaftRegistrationTick(t.Context(), coord, group, w, nodeID, path) }
 			// A tick started after preparation still observes the old registry
 			// until the selected snapshot is published.
-			publish, err := runtime.prepareSnapshotWrap(cutoverIndex, dekID, false)
+			registry, err := store.WriterRegistryFor(st)
+			require.NoError(t, err)
+			keys := encryption.NewKeystore()
+			require.NoError(t, keys.Set(dekID, make([]byte, encryption.KeySize)))
+			live, err := encryption.NewApplier(registry, ApplierOptionsFor(wiringFakeKEK{}, keys, path, w)...)
+			require.NoError(t, err)
+			guard := live.LockSnapshotGeneration()
+			defer guard.Release()
+			selected, err := store.WriterRegistryFor(newRegistrationTestStore(t))
+			require.NoError(t, err)
+			candidate, seal, err := live.SnapshotCandidate(selected, filepath.Join(t.TempDir(), "candidate.json"), cutoverIndex, cutoverIndex, encryption.SnapshotCheckpoint{})
+			require.NoError(t, err)
+			_, _, err = seal()
+			require.NoError(t, err)
+			update, err := live.PrepareSnapshotRaftWrap(candidate, selected)
+			require.NoError(t, err)
+			publish, err := guard.PreparePublication(candidate)
 			require.NoError(t, err)
 
 			// Stop the first registration mutation after the tick has its
@@ -1064,7 +1082,8 @@ func TestRuntimeRaftRegistrationTick_SnapshotDiscardsPausedWatcher(t *testing.T)
 			// matching row. Its wrapper must still reject ordinary proposals
 			// after the old tick finishes.
 			preSeedRegistryRow(t, st, dekID, nodeID, epoch-1)
-			publish()
+			require.NoError(t, guard.ExchangeSnapshot(func() error { return nil }))
+			// Complete the old registry read/proposal while the receipt is pending.
 			release()
 			<-done
 			require.False(t, gate.Registered(dekID, epoch))
@@ -1076,6 +1095,10 @@ func TestRuntimeRaftRegistrationTick_SnapshotDiscardsPausedWatcher(t *testing.T)
 				require.Equal(t, 1, proposer.proposeCalls)
 			}
 
+			require.NoError(t, publish(update))
+			require.True(t, cache.SnapshotWritesFenced())
+			guard.CompletePublication()
+			require.False(t, gate.Registered(dekID, epoch))
 			preSeedRegistryRow(t, st, dekID, nodeID, epoch)
 			tick()
 			_, err = group.RaftPayloadWrap()([]byte("proposal"))

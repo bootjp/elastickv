@@ -48,9 +48,6 @@ func (s *pebbleStore) PlanMVCCCleanup(ctx context.Context, opts CleanupVersionsO
 	}
 
 	plan := MVCCCleanupPlan{Hold: hold, Scope: scope}
-	if err := s.requireOpenDBLocked(); err != nil {
-		return plan, err
-	}
 	state, exists, err := s.readMVCCHistoryHold()
 	if err != nil {
 		return plan, err
@@ -139,74 +136,31 @@ func (s *pebbleStore) ApplyMVCCCleanupPlan(ctx context.Context, opts CleanupVers
 		return CleanupVersionsResult{}, err
 	}
 	defer s.maintenanceMu.Unlock()
-	var result CleanupVersionsResult
-	err := s.ApplyRaftEntry(ctx, opts.AppliedIndex, func(entry context.Context) error {
-		scope := s.raftEntryScopeFrom(entry)
-		page, err := s.stageExactCleanupPage(entry, scope, opts, plan)
-		if err != nil {
-			return err
-		}
-		if err := s.StageVersionRetirement(entry, *opts.Retirement); err != nil {
-			return err
-		}
-		result = page
-		return nil
-	})
-	if err != nil {
-		return CleanupVersionsResult{}, err
-	}
-	return result, nil
-}
-
-func (s *pebbleStore) stageExactCleanupPage(ctx context.Context, scope *raftEntryScope, opts CleanupVersionsOptions, plan MVCCCleanupPlan) (CleanupVersionsResult, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	if err := s.lockOpenDB(); err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	defer s.dbMu.RUnlock()
-	if s.db != scope.db {
-		return CleanupVersionsResult{}, errors.WithStack(ErrRaftEntryStoreSwapped)
-	}
-	state, err := s.validateExactCleanupPageLocked(ctx, opts, plan)
+
+	state, exists, err := s.readMVCCHistoryHold()
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	record := opts.Retirement
-	export, err := s.versionRetirementFor(ctx).cleanupExportOptions(&opts)
-	if err != nil {
+	if !exists || !validMVCCCleanupApply(state, opts, plan) {
+		return CleanupVersionsResult{}, errors.WithStack(ErrStaleMVCCCleanupPlan)
+	}
+	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	result, err := checkMVCCHistoryCleanup(opts, plan)
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if opts.Retirement.NoReclaim {
-		result.DeletedRows, result.DeletedBytes = 0, 0
-	}
-	if err := s.stageMVCCCleanupPlan(ctx, scope.batch, opts, export.reclamation, state, plan); err != nil {
+	if err := s.commitMVCCCleanupPlan(ctx, opts, state, plan); err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	scope.touched = true
-	result.RetirementID = record.ID
 	return result, nil
-}
-
-func (s *pebbleStore) validateExactCleanupPageLocked(ctx context.Context, opts CleanupVersionsOptions, plan MVCCCleanupPlan) (mvccHistoryState, error) {
-	state, exists, err := s.readMVCCHistoryHold()
-	if err != nil {
-		return mvccHistoryState{}, err
-	}
-	if !exists || !validMVCCCleanupApply(state, opts, plan) {
-		return mvccHistoryState{}, errors.WithStack(ErrStaleMVCCCleanupPlan)
-	}
-	if err := s.checkCleanupJobLocked(ctx, opts); err != nil {
-		return mvccHistoryState{}, err
-	}
-	record := opts.Retirement
-	if record == nil || record.GroupID != plan.Hold.Source.SourceGroupID || record.ConfigurationIndex != plan.Hold.ConfigurationIndex ||
-		!validMVCCHistoryCleanupRange(opts, plan.Hold) {
-		return mvccHistoryState{}, errors.WithStack(ErrVersionRetirementConflict)
-	}
-	return state, nil
 }
 
 func matchesMVCCCleanupHold(state mvccHistoryState, opts CleanupVersionsOptions, plan MVCCCleanupPlan) bool {
@@ -283,8 +237,7 @@ func checkMVCCCleanupVersion(opts CleanupVersionsOptions, hold MVCCHistoryHold, 
 }
 
 func mvccCleanupCandidate(opts CleanupVersionsOptions, key []byte, ts uint64) bool {
-	return (!opts.ExcludeLegacyAliases || ExtractLegacyListUserKeyFromDelta(key) == nil) &&
-		!bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) &&
+	return !bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) &&
 		!shouldSkipMigrationExportKey(key) && (opts.MaxCommitTS == 0 || ts <= opts.MaxCommitTS)
 }
 
@@ -294,25 +247,33 @@ func validMVCCCleanupVersion(hold MVCCHistoryHold, row MVCCCleanupVersion, befor
 		afterMVCCPromotionCursor(MVCCPromotionVersion{Key: row.Key, CommitTS: row.CommitTS}, before)
 }
 
-func (s *pebbleStore) stageMVCCCleanupPlan(ctx context.Context, batch *pebble.Batch, opts CleanupVersionsOptions, reclamation *versionRetirementReclamation, state mvccHistoryState, plan MVCCCleanupPlan) error {
+func (s *pebbleStore) commitMVCCCleanupPlan(ctx context.Context, opts CleanupVersionsOptions, state mvccHistoryState, plan MVCCCleanupPlan) error {
 	it, err := s.db.NewIter(nil)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer it.Close()
+	batch := s.db.NewBatch()
+	defer batch.Close()
 	for _, row := range plan.Versions {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		if err := s.stageMVCCCleanupVersion(it, batch, opts, reclamation, plan.Hold.Floor, row); err != nil {
+		if err := s.stageMVCCCleanupVersion(it, batch, opts, plan.Hold.Floor, row); err != nil {
 			return err
 		}
 	}
 	state.Cursor, state.Done, state.Scope = plan.Next, plan.Done, plan.Scope
-	return s.stageOnlineMetadataBatch(batch, mvccHistoryHoldKey, state)
+	if err := s.stageOnlineMetadataBatch(batch, mvccHistoryHoldKey, state); err != nil {
+		return err
+	}
+	if err := s.keys.stageAppliedIndex(batch, opts.AppliedIndex); err != nil {
+		return err
+	}
+	return errors.WithStack(batch.Commit(pebble.Sync))
 }
 
-func (s *pebbleStore) stageMVCCCleanupVersion(it *pebble.Iterator, batch *pebble.Batch, opts CleanupVersionsOptions, reclamation *versionRetirementReclamation, floor uint64, row MVCCCleanupVersion) error {
+func (s *pebbleStore) stageMVCCCleanupVersion(it *pebble.Iterator, batch *pebble.Batch, opts CleanupVersionsOptions, floor uint64, row MVCCCleanupVersion) error {
 	anchor, err := s.readMVCCHistoryCleanupAnchor(it, row.Key, floor)
 	if errors.Is(err, errMissingMVCCCleanupAnchor) && reclaimableInternalRecordKey(row.Key) {
 		// Atomic local reclamation can remove the entire retired record before
@@ -326,10 +287,6 @@ func (s *pebbleStore) stageMVCCCleanupVersion(it *pebble.Iterator, batch *pebble
 	if anchor.CommitTS != row.AnchorTS || MVCCPromotionDigest(anchor) != row.AnchorDigest {
 		return errors.New("confirmed MVCC cleanup anchor differs from the retained version")
 	}
-	return s.stageAnchoredCleanupVersion(it, batch, opts, reclamation, row)
-}
-
-func (s *pebbleStore) stageAnchoredCleanupVersion(it *pebble.Iterator, batch *pebble.Batch, opts CleanupVersionsOptions, reclamation *versionRetirementReclamation, row MVCCCleanupVersion) error {
 	point := s.keys.point(row.Key, row.CommitTS)
 	if !it.SeekGE(point) || !bytes.Equal(it.Key(), point) {
 		return errors.WithStack(it.Error()) // Local GC already removed this redundant version.
@@ -340,12 +297,6 @@ func (s *pebbleStore) stageAnchoredCleanupVersion(it *pebble.Iterator, batch *pe
 	}
 	if err := verifyMVCCCleanupVersionBody(opts, row, old); err != nil {
 		return err
-	}
-	if keep, err := reclamation.retain(old.adoptionEpoch); keep || err != nil {
-		return err
-	}
-	if opts.Retirement.NoReclaim {
-		return nil
 	}
 	return errors.WithStack(batch.Delete(point, nil))
 }

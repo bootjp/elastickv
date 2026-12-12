@@ -1,17 +1,56 @@
 package etcd
 
 import (
+	"crypto/sha256"
 	"io"
 	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestEnginePipelineDeferredSnapshotParticipationChange(t *testing.T) {
+	request := raftengine.LearnerSnapshotRequest{Group: 7, Peer: 2, Lineage: [16]byte{3}, Participation: [32]byte{8}}
+	receiver, sender := waitingLearnerPeerKeys(t, request)
+	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
+	message, err := sender.sign(raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(2),
+		To: proto.Uint64(1), Snapshot: &snapshot}, mvccPeerParticipation{From: request.Participation}, sha256.Sum256(snapshot.Data))
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name            string
+		recoveryPending bool
+	}{{"idle", false}, {"recovering", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPipelineAdmissionFixture(t)
+			e.peerMVCCAuth = receiver
+			e.mvccPeerView.Store(&mvccPeerParticipationView{members: map[uint64]raftengine.LearnerSnapshotRequest{2: request}})
+			require.NoError(t, e.verifyMVCCPeerPayload(t.Context(), message))
+			p := e.storagePipeline
+			p.persist = &nativeRaftStorage{mvccJournal: &mvccWALJournal{}}
+			p.diskOutstanding = 1
+			require.NoError(t, e.consumePipelineIngress(pipelineIngress{message: message}))
+			require.Len(t, p.deferredSnapshots, 1)
+			require.True(t, e.snapshotTransition.Load())
+
+			// The sender's participation expires before the owner retries Step.
+			e.mvccPeerView.Store(&mvccPeerParticipationView{})
+			p.diskOutstanding = 0
+			e.pipelineSnapshotRecoveryPending = tc.recoveryPending
+			consumed, err := e.consumeDeferredPipelineSnapshot()
+			require.NoError(t, err)
+			require.True(t, consumed)
+			require.Empty(t, p.deferredSnapshots)
+			require.Equal(t, tc.recoveryPending, e.snapshotTransition.Load())
+		})
+	}
+}
 
 func TestEnginePipelineOldTermSnapshotReceiptStillAppliesSnapshot(t *testing.T) {
 	c := newNativeSnapshotCluster(t, "", "save")

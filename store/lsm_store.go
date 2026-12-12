@@ -266,10 +266,11 @@ type pebbleStore struct {
 	mvccReclamations        []mvccReclamationState
 	mvccReclamationAcks     mvccReclamationReceipts
 	mtx                     sync.RWMutex
-	applyMu                 sync.Mutex // serializes ApplyMutations: conflict check → commit
+	applyMu                 pebbleApplyMutex // serializes ApplyMutations: conflict check → commit
 	maintenanceMu           sync.Mutex
-	finalizingSnapshot      atomic.Bool // rejects maintenance reentry while restore holds maintenanceMu
-	dir                     string      // addressed through parent throughout the open
+	finalizingSnapshot      atomic.Bool                // rejects maintenance reentry while restore holds maintenanceMu
+	pendingSnapshot         *PendingSnapshotGeneration // guarded by maintenanceMu
+	dir                     string                     // addressed through parent throughout the open
 	parent                  *pebbleParent
 	renameRestoreDir        func(string, string) error
 	syncRestoreDir          func(string) error
@@ -318,7 +319,7 @@ type pebbleStore struct {
 	snapshotPrepareWriter   func(encryption.WriterRegistryReader) error
 	snapshotTailPrepare     func(SnapshotGenerationReader) error
 	snapshotCheckExchange   func() error
-	snapshotOnExchange      func()
+	snapshotExchange        func(func() error) error
 	snapshotTailCandidate   bool
 	snapshotTailStamp       *[]byte
 	snapshotTailDurableKey  uint32
@@ -349,7 +350,8 @@ type pebbleStore struct {
 	// node's own registration entry commits (design §1). A nil closure
 	// preserves the pre-7a-2 posture (no direct-path gating); the
 	// production main.go wiring threads cache.Registered in.
-	storageRegistered StorageRegistered
+	storageRegistered  StorageRegistered
+	snapshotWriteCache *encryption.StateCache
 	// encryptionObserver receives the §9.2 envelope telemetry: one
 	// call per emitted envelope and one per decrypt-path failure. A
 	// nil observer (the default, and what an embedded/test store
@@ -1413,6 +1415,17 @@ func (s *pebbleStore) LastCommitTS() uint64 {
 	return s.lastCommitTS
 }
 
+// PublishedCommitTS returns a read timestamp only while the public DB is
+// available. A catalog reload must not carry a fenced zero watermark across
+// a successful handoff and interpret the selected catalog as empty.
+func (s *pebbleStore) PublishedCommitTS() (uint64, error) {
+	if err := s.lockOpenDB(); err != nil {
+		return 0, err
+	}
+	defer s.dbMu.RUnlock()
+	return s.LastCommitTS(), nil
+}
+
 // FSMApplySyncModeLabel returns the resolved FSM sync-mode label
 // ("sync" or "nosync") for this store. Consumed by monitoring to
 // surface the current durability posture as a gauge with a mode label.
@@ -2039,13 +2052,12 @@ func (s *pebbleStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []by
 func (s *pebbleStore) PutAt(ctx context.Context, key []byte, value []byte, commitTS uint64, expireAt uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if err := s.lockOpenDB(); err != nil {
+	cache := s.snapshotWriteCache
+	if err := s.lockWriteDB(cache); err != nil {
 		return err
 	}
-	defer s.dbMu.RUnlock()
-	if err := s.requireOpenDBLocked(); err != nil {
-		return err
-	}
+	defer s.unlockWriteDB(cache)
+
 	if err := validateValueSize(value); err != nil {
 		return err
 	}
@@ -2077,13 +2089,12 @@ func (s *pebbleStore) PutAt(ctx context.Context, key []byte, value []byte, commi
 func (s *pebbleStore) DeleteAt(ctx context.Context, key []byte, commitTS uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if err := s.lockOpenDB(); err != nil {
+	cache := s.snapshotWriteCache
+	if err := s.lockWriteDB(cache); err != nil {
 		return err
 	}
-	defer s.dbMu.RUnlock()
-	if err := s.requireOpenDBLocked(); err != nil {
-		return err
-	}
+	defer s.unlockWriteDB(cache)
+
 	k, err := s.encodeReclamationCheckedVersion(key, commitTS)
 	if err != nil {
 		return err
@@ -2111,13 +2122,12 @@ func (s *pebbleStore) PutWithTTLAt(ctx context.Context, key []byte, value []byte
 func (s *pebbleStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64, commitTS uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if err := s.lockOpenDB(); err != nil {
+	cache := s.snapshotWriteCache
+	if err := s.lockWriteDB(cache); err != nil {
 		return err
 	}
-	defer s.dbMu.RUnlock()
-	if err := s.requireOpenDBLocked(); err != nil {
-		return err
-	}
+	defer s.unlockWriteDB(cache)
+
 	k, err := s.encodeReclamationCheckedVersion(key, commitTS)
 	if err != nil {
 		return err
@@ -2703,13 +2713,11 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	if err := s.lockOpenDB(); err != nil {
+	cache := s.directSnapshotWriteCache(gateRegistration)
+	if err := s.lockWriteDB(cache); err != nil {
 		return err
 	}
-	defer s.dbMu.RUnlock()
-	if err := s.requireOpenDBLocked(); err != nil {
-		return err
-	}
+	defer s.unlockWriteDB(cache)
 
 	fastPathDone, err := s.staleRaftApplyFastPathLocked(mutations, commitTS, appliedIndex, writeOpts)
 	if err != nil {
@@ -2831,7 +2839,7 @@ func (s *pebbleStore) stageLastCommitTSInBatch(b *pebble.Batch, commitTS uint64,
 // ELASTICKV_FSM_SYNC_MODE=nosync. Raft-apply callers must use
 // DeletePrefixAtRaft instead.
 func (s *pebbleStore) DeletePrefixAt(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS uint64) error {
-	return s.deletePrefixesAtWithOpts(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, s.directApplyWriteOpts(), 0)
+	return s.deletePrefixesAtWithOpts(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, s.directApplyWriteOpts(), 0, s.snapshotWriteCache)
 }
 
 // DeletePrefixAtRaft is the raft-apply variant of DeletePrefixAt. Durability
@@ -2842,7 +2850,7 @@ func (s *pebbleStore) DeletePrefixAt(ctx context.Context, prefix []byte, exclude
 // DeletePrefixAtRaftAt to bundle metaAppliedIndex atomically — see
 // PR #910 design §2 "why both leaves".
 func (s *pebbleStore) DeletePrefixAtRaft(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS uint64) error {
-	return s.deletePrefixesAtWithOpts(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, s.raftApplyWriteOpts(), 0)
+	return s.deletePrefixesAtWithOpts(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, s.raftApplyWriteOpts(), 0, nil)
 }
 
 // DeletePrefixAtRaftAt is DeletePrefixAtRaft with the raft entry
@@ -2860,18 +2868,18 @@ func (s *pebbleStore) DeletePrefixesAtRaftAt(ctx context.Context, deletes []Pref
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		return s.stagePrefixDeletesInRaftEntry(ctx, scope, deletes, commitTS, appliedIndex)
 	}
-	return s.deletePrefixesAtWithOpts(ctx, deletes, commitTS, s.raftApplyWriteOpts(), appliedIndex)
+	return s.deletePrefixesAtWithOpts(ctx, deletes, commitTS, s.raftApplyWriteOpts(), appliedIndex, nil)
 }
 
-func (s *pebbleStore) deletePrefixesAtWithOpts(ctx context.Context, deletes []PrefixDelete, commitTS uint64, writeOpts *pebble.WriteOptions, appliedIndex uint64) error {
+func (s *pebbleStore) deletePrefixesAtWithOpts(ctx context.Context, deletes []PrefixDelete, commitTS uint64, writeOpts *pebble.WriteOptions, appliedIndex uint64, cache *encryption.StateCache) error {
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	if err := s.lockOpenDB(); err != nil {
+	if err := s.lockWriteDB(cache); err != nil {
 		return err
 	}
-	defer s.dbMu.RUnlock()
+	defer s.unlockWriteDB(cache)
 	if len(deletes) == 0 {
 		return nil
 	}
@@ -3631,10 +3639,13 @@ func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(strin
 		s.maintenanceMu.Unlock()
 	}()
 
-	// Acquire dbMu exclusively before mtx to respect the global lock ordering
-	// (dbMu before mtx).  This prevents any concurrent DB read/write from
-	// observing a partially swapped or closed database handle.
+	// Drain indexed batches, which can pin the storage key across multiple
+	// dbMu sections. Once dbMu is exclusive, no new batch can stage a write
+	// or pin a key before exchange. Finalizers can then release dbMu for
+	// synchronous public calls without holding applyMu.
+	s.applyMu.Lock()
 	s.dbMu.Lock()
+	s.applyMu.Unlock()
 	defer s.dbMu.Unlock()
 	if s.restoreFence != nil {
 		return s.restoreFence
@@ -4075,6 +4086,10 @@ func (s *pebbleStore) lockMaintenance() error {
 		return errPebbleSnapshotFinalizing
 	}
 	s.maintenanceMu.Lock()
+	if s.pendingSnapshot != nil {
+		s.maintenanceMu.Unlock()
+		return errPebbleRestoreRecoveryRequired
+	}
 	return nil
 }
 

@@ -29,7 +29,7 @@ type witnessedSlot struct {
 // Called only after both the recovered receipt and the retained committed entry
 // have been verified. The RPC returns this immutable vote; callers cannot ask a
 // member to sign their proposed slot.
-func (spec *GroupBootstrapSpec) rememberSlot(metadata store.RaftControlMetadataStore, entry raftbootstrap.EntryIdentity, payload []byte, published bool) error {
+func (spec *GroupBootstrapSpec) rememberSlot(metadata store.RaftControlMetadataReader, entry raftbootstrap.EntryIdentity, payload []byte, published bool) error {
 	d := spec.Domain
 	if d == nil {
 		return nil
@@ -64,7 +64,7 @@ func (spec *GroupBootstrapSpec) rememberSlot(metadata store.RaftControlMetadataS
 	return nil
 }
 
-func (spec *GroupBootstrapSpec) signWitnessedSlot(metadata store.RaftControlMetadataStore, entry raftbootstrap.EntryIdentity, cmd raftbootstrap.ActivationCommand) (*witnessedSlot, error) {
+func (spec *GroupBootstrapSpec) signWitnessedSlot(metadata store.RaftControlMetadataReader, entry raftbootstrap.EntryIdentity, cmd raftbootstrap.ActivationCommand) (*witnessedSlot, error) {
 	key, err := raftbootstrap.ReceiptKey(entry)
 	if err != nil {
 		return nil, errors.WithStack(err)

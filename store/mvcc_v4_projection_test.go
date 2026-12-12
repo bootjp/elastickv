@@ -2,9 +2,12 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/s3keys"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -13,6 +16,216 @@ import (
 type projectionTestStore interface {
 	MVCCStore
 	v4ProjectionSource
+}
+
+func TestV4ProjectionReclaimedDecision(t *testing.T) {
+	ctx := t.Context()
+	prefix := []byte(txnDecisionCommitPrefix)
+	key := binary.BigEndian.AppendUint64(append(bytes.Clone(prefix), 'k'), 10)
+	decision := InternalRecordTombstone{Key: key, CommitTS: 20}
+	h := ordinaryManifestHeader()
+	h.BracketId, h.HistoryFloor = 3, 30 // txn commit, cut 40
+	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
+	h.PhysicalStart, h.PhysicalEnd = prefix, PrefixScanEnd(prefix)
+	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
+		return bytes.Equal(k, key), nil
+	}})
+	require.NoError(t, err)
+	limits := MigrationV4PageLimits{ScanRows: 1, Rows: 1, KeyBytes: 512, Bytes: 1024}
+	var reference []byte
+	for i := range 2 {
+		st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+		require.NoError(t, st.PutAt(ctx, key, []byte("predecessor"), 12, 0))
+		require.NoError(t, st.PutAt(ctx, key, binary.BigEndian.AppendUint64([]byte{1}, 20), 20, 0))
+		require.NoError(t, st.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+			if err := st.StageTxnDecisionGCTombstones(tx, []InternalRecordTombstone{decision}); err != nil {
+				return err
+			}
+			return st.StageTxnDecisionGCState(tx, TxnDecisionGCState{Groups: []uint64{2}, Floor: 20, DrainedIndex: 2, RetiredIndex: 3})
+		}))
+		st.SetMinRetainedTS(20)
+		if i == 0 {
+			_, err := st.ReclaimTxnDecisionGC(ctx, []InternalRecordTombstone{decision}, nil)
+			require.NoError(t, err)
+		}
+		present, err := st.CommittedVersionAt(ctx, key, 20)
+		require.NoError(t, err)
+		require.Equal(t, i == 1, present)
+		hold := prepareTestHistoryHoldRange(t, st, h.RouteStart, h.RouteEnd)
+		hold.Floor = h.HistoryFloor
+		_, err = st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+		require.NoError(t, err)
+		require.NoError(t, st.ApplyRaftEntry(ctx, 14, func(tx context.Context) error {
+			page, err := p.page(tx, st, 1, nil, limits)
+			require.NoError(t, err)
+			require.True(t, page.Terminal)
+			require.Empty(t, page.OrderedEvents.Events)
+			seal, err := (&v4Staging{v4AliasProjection: p}).sourceSeal(tx, st, limits)
+			require.NoError(t, err)
+			require.Zero(t, seal.EventCount)
+			if i == 0 {
+				reference = v4Wire(t, seal)
+			} else {
+				require.Equal(t, reference, v4Wire(t, seal))
+			}
+			return nil
+		}))
+	}
+
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.DeleteAt(ctx, key, 20))
+	page, err := p.page(ctx, st, 1, nil, limits)
+	require.NoError(t, err)
+	require.Len(t, page.OrderedEvents.Events, 1)
+	require.Equal(t, v4Delete, page.OrderedEvents.Events[0].Kind)
+}
+
+func TestV4ProjectionDecisionMarkerScanBudget(t *testing.T) {
+	ctx := t.Context()
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	prefix := []byte(txnDecisionCommitPrefix)
+	var candidates []InternalRecordTombstone
+	for _, start := range []uint64{10, 11} {
+		key := binary.BigEndian.AppendUint64(append(bytes.Clone(prefix), 'k'), start)
+		require.NoError(t, st.PutAt(ctx, key, binary.BigEndian.AppendUint64([]byte{1}, 20), 20, 0))
+		candidates = append(candidates, InternalRecordTombstone{Key: key, CommitTS: 20})
+	}
+	require.NoError(t, st.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+		if err := st.StageTxnDecisionGCTombstones(tx, candidates); err != nil {
+			return err
+		}
+		return st.StageTxnDecisionGCState(tx, TxnDecisionGCState{Groups: []uint64{2}, Floor: 20, DrainedIndex: 2, RetiredIndex: 3})
+	}))
+	h := ordinaryManifestHeader()
+	h.BracketId, h.HistoryFloor = 3, 30
+	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
+	h.PhysicalStart, h.PhysicalEnd = prefix, PrefixScanEnd(prefix)
+	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func([]byte) (bool, error) {
+		t.Fatal("certified marker reached the selector")
+		return false, nil
+	}})
+	require.NoError(t, err)
+	keyBytes := len(candidates[0].Key) + len(candidates[1].Key)
+	require.NoError(t, st.ApplyRaftEntry(ctx, 4, func(tx context.Context) error {
+		for _, limits := range []MigrationV4PageLimits{{1, 1, keyBytes, 1024}, {2, 2, keyBytes - 1, 1024}} {
+			page, err := p.page(tx, st, 1, nil, limits)
+			require.ErrorIs(t, err, ErrInvalidExportBudget)
+			require.Nil(t, page)
+			seal, err := (&v4Staging{v4AliasProjection: p}).sourceSeal(tx, st, limits)
+			require.ErrorIs(t, err, ErrInvalidExportBudget)
+			require.Nil(t, seal)
+		}
+		page, err := p.page(tx, st, 1, nil, MigrationV4PageLimits{2, 2, keyBytes, 1024})
+		require.NoError(t, err)
+		require.True(t, page.Terminal)
+		require.Empty(t, page.OrderedEvents.Events)
+		return nil
+	}))
+}
+
+func TestV4ProjectionReclaimedRedisFence(t *testing.T) {
+	ctx := t.Context()
+	key := []byte("!redis|txn-wide-set|k")
+	candidates := []RedisFenceRetirement{{Key: key, CommitTS: 20}}
+	h := ordinaryManifestHeader()
+	h.BracketId, h.HistoryFloor = 12, 30 // Redis legacy bracket, cut 40.
+	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
+	h.PhysicalStart, h.PhysicalEnd = []byte("!redis|"), PrefixScanEnd([]byte("!redis|"))
+	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
+		return bytes.Equal(k, key), nil
+	}})
+	require.NoError(t, err)
+	limits := MigrationV4PageLimits{1, 1, len(key), 1024}
+	var firstPage, firstSeal []byte
+	for i := range 2 {
+		st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+		require.NoError(t, st.PutAt(ctx, key, []byte("predecessor"), 12, 0))
+		stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
+		require.NoError(t, st.PutAt(ctx, key, []byte(RedisFenceValue), 20, 0))
+		gc := stageRedisFenceGCForTest(t, st, 2, RedisFenceGCBatch{ExpectedSequence: 1, Candidates: candidates})
+		require.EqualValues(t, 1, gc.Retired)
+		require.NoError(t, st.ApplyRaftEntry(ctx, 3, func(tx context.Context) error { return st.StageInheritedRedisFenceFloor(tx, 25) }))
+		st.SetMinRetainedTS(25)
+		if i == 0 {
+			require.NoError(t, st.ReclaimRedisFenceGC(ctx, candidates))
+		}
+		found, err := st.CommittedVersionAt(ctx, key, 20)
+		require.NoError(t, err)
+		require.Equal(t, i == 1, found)
+		hold := prepareTestHistoryHoldRange(t, st, h.RouteStart, h.RouteEnd)
+		hold.Floor = h.HistoryFloor
+		_, err = st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+		require.NoError(t, err)
+		require.NoError(t, st.ApplyRaftEntry(ctx, 14, func(tx context.Context) error {
+			page, err := p.page(tx, st, 1, nil, limits)
+			require.NoError(t, err)
+			require.True(t, page.Terminal)
+			require.Empty(t, page.OrderedEvents.Events)
+			seal, err := (&v4Staging{v4AliasProjection: p}).sourceSeal(tx, st, limits)
+			require.NoError(t, err)
+			require.Zero(t, seal.EventCount)
+			if i == 0 {
+				firstPage, firstSeal = v4Wire(t, page), v4Wire(t, seal)
+			} else {
+				require.Equal(t, firstPage, v4Wire(t, page))
+				require.Equal(t, firstSeal, v4Wire(t, seal))
+			}
+			return nil
+		}))
+	}
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.PutAt(ctx, key, []byte(redisFenceGCTombstoneValue), 20, 0))
+	page, err := p.page(ctx, st, 1, nil, limits)
+	require.NoError(t, err)
+	require.Len(t, page.OrderedEvents.Events, 1)
+	require.Equal(t, v4Value, page.OrderedEvents.Events[0].Kind)
+	require.NoError(t, st.DeleteAt(ctx, key, 20))
+	page, err = p.page(ctx, st, 1, nil, limits)
+	require.NoError(t, err)
+	require.Len(t, page.OrderedEvents.Events, 1)
+	require.Equal(t, v4Delete, page.OrderedEvents.Events[0].Kind)
+}
+
+func TestV4ProjectionResumesAcrossLocalBlobs(t *testing.T) {
+	prefix := []byte(s3keys.ChunkBlobPrefix)
+	left, right := []byte("!s3|a"), PrefixScanEnd(prefix)
+	h := ordinaryManifestHeader()
+	h.PhysicalStart, h.PhysicalEnd = left, PrefixScanEnd(right)
+	p, err := newV4Projection(h, &MigrationV4BracketProjection{Header: h, SelectKey: func(key []byte) (bool, error) {
+		require.False(t, bytes.HasPrefix(key, prefix))
+		return true, nil
+	}})
+	require.NoError(t, err)
+	local := s3keys.ChunkBlobKey([32]byte{1})
+	limits := MigrationV4PageLimits{ScanRows: 1, Rows: 1, KeyBytes: 128, Bytes: 512}
+	for _, src := range []projectionTestStore{newMVCCStore(), openTestMemComparableStore(t, pebbleLegacyKeys), openTestMemComparableStore(t, pebbleMemComparableKeys)} {
+		for _, key := range [][]byte{left, local, right} {
+			require.NoError(t, src.PutAt(t.Context(), key, []byte("v"), 20, 0))
+		}
+		var prior *pb.MigrationV4Cursor
+		for i, key := range [][]byte{left, right} {
+			page, err := p.page(t.Context(), src, uint64(i+1), prior, limits)
+			require.NoError(t, err)
+			require.Len(t, page.OrderedEvents.Events, 1)
+			require.Equal(t, key, page.NextCursor.RawKey)
+			prior = page.NextCursor
+		}
+		page, err := p.page(t.Context(), src, 3, prior, limits)
+		require.NoError(t, err)
+		require.True(t, page.Terminal)
+		_, err = p.page(t.Context(), src, 2, &pb.MigrationV4Cursor{RawKey: local, OriginalTs: 20}, limits)
+		require.ErrorIs(t, err, ErrInvalidExportCursor)
+	}
+}
+
+func TestV4ProjectionRejectsMalformedZeroSlot(t *testing.T) {
+	key := []byte(ReplicatedControlPrefix + "state")
+	for _, versions := range [][]VersionedValue{nil, {{TS: 0, Tombstone: true}}, {{TS: 0, ExpireAt: 1}}, {{}, {}}} {
+		src := newMVCCStore()
+		src.tree.Put(key, versions)
+		_, err := src.walkV4Keys(t.Context(), key, PrefixScanEnd(key), exportCursorPosition{}, nil)
+		require.ErrorIs(t, err, errV4Stream)
+	}
 }
 
 func projectionHeader(start, end string, floor, cut uint64) *pb.MigrationV4JobHeader {
@@ -89,7 +302,7 @@ func TestV4ProjectionCommonAnchorAndResume(t *testing.T) {
 	ctx := t.Context()
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	delta := MarshalListMetaDelta(ListMetaDelta{LenDelta: 1})
-	limits := v4ProjectionLimits{ScanRows: 1, Rows: 4, KeyBytes: 512, Bytes: 512}
+	limits := v4ProjectionLimits{ScanRows: 2, Rows: 1, KeyBytes: 512, Bytes: 512}
 	var reference [][]byte
 	for i, s := range []projectionTestStore{newMVCCStore(), openTestMemComparableStore(t, pebbleLegacyKeys), openTestMemComparableStore(t, pebbleMemComparableKeys)} {
 		for _, ts := range []uint64{1, 3, 10} {
@@ -103,12 +316,12 @@ func TestV4ProjectionCommonAnchorAndResume(t *testing.T) {
 			require.NoError(t, s.Compact(ctx, 12))
 		}
 		rows, pages := projectionPages(t, s, projectionHeader("d", "m", 12, 50), limits)
-		require.Len(t, pages, 6) // future-only scan, four events, exhaustion
+		require.Len(t, pages, 5) // four events and exhaustion
 		first := &pb.MigrationV4Page{}
 		require.NoError(t, proto.Unmarshal(pages[0], first))
-		require.Empty(t, first.OrderedEvents.Events)
+		require.Len(t, first.OrderedEvents.Events, 1)
 		require.Equal(t, key, first.NextCursor.RawKey)
-		require.Equal(t, uint64(60), first.NextCursor.OriginalTs)
+		require.Equal(t, uint64(40), first.NextCursor.OriginalTs)
 		require.Len(t, rows, 4)
 		for j, kind := range []pb.MigrationV4EventKind{v4Delete, v4Value, v4Absent, v4Value} {
 			require.Equal(t, kind, rows[j].Kind)
@@ -171,12 +384,11 @@ func TestV4ProjectionSparseRange(t *testing.T) {
 		require.Len(t, rows, 1)
 		require.Equal(t, key, rows[0].RawKey)
 		require.Equal(t, delta, rows[0].Payload)
-		require.Len(t, pages, 3)
+		require.Len(t, pages, 1)
 		first := &pb.MigrationV4Page{}
 		require.NoError(t, proto.Unmarshal(pages[0], first))
-		require.Empty(t, first.OrderedEvents.Events)
-		require.Equal(t, other, first.NextCursor.RawKey)
-		require.Equal(t, uint64(20), first.NextCursor.OriginalTs)
+		require.True(t, first.Terminal)
+		require.NotContains(t, string(pages[0]), string(other))
 		require.NoError(t, s.Compact(ctx, 15))
 		p, err := newV4AliasProjection(h)
 		require.NoError(t, err)

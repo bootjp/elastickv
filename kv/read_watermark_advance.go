@@ -96,6 +96,10 @@ func decodeWatermarkAdvanceBody(body []byte) (uint64, error) {
 // it after a restart; the watermark write is then a no-op and the replay
 // restores the ceiling the restored HLC would otherwise lack.
 func (f *kvFSM) applyWatermarkAdvance(ctx context.Context, body []byte) any {
+	return f.volatileApply().applyWatermarkAdvance(ctx, body)
+}
+
+func (f volatileApply) applyWatermarkAdvance(ctx context.Context, body []byte) any {
 	ts, err := decodeWatermarkAdvanceBody(body)
 	if err != nil {
 		return err

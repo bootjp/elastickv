@@ -337,8 +337,8 @@ func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAu
 	activation := store.MVCCActivation{Group: request.Group, Index: a.Index, Term: a.Term,
 		EntryDigest: a.Digest, ConfigurationIndex: 10, Lineage: request.Lineage}
 	snap := makeMVCCInstallSnapshot(t, dir, activation, 4, request)
-	snap.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}}
-	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4), Snapshot: snap}
+	snap.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{leader.member}, Learners: []uint64{request.Peer}}
+	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(leader.member), To: proto.Uint64(request.Peer), Term: proto.Uint64(4), Snapshot: snap}
 	digest, err := engine.mvccPeerSnapshotDigest(t.Context(), message)
 	require.NoError(t, err)
 	signed, err = leader.sign(message, mvccPeerParticipation{To: request.Participation}, digest)
@@ -367,17 +367,17 @@ func waitingLearnerPeerKeys(t *testing.T, request raftengine.LearnerSnapshotRequ
 type waitingLearnerSnapshotStore interface {
 	mvccStartupPowerStore
 	VerifyMVCCWaitingFSM([32]byte) error
-	RestoreRaftSnapshotCandidateTailChecked(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error,
-		encryption.SnapshotCheckpoint, store.VersionRetirementCompiler, func(store.SnapshotGenerationReader) error) error
+	RestorePendingRaftSnapshotCandidateTail(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error,
+		encryption.SnapshotCheckpoint, store.VersionRetirementCompiler, func(store.SnapshotGenerationReader) error) (*store.PendingSnapshotGeneration, error)
 }
 
 type waitingLearnerPowerCutStore struct{ waitingLearnerSnapshotStore }
 
-func (s waitingLearnerPowerCutStore) RestoreRaftSnapshotCandidateTailChecked(r io.Reader, index, commit uint64, stamp []byte,
+func (s waitingLearnerPowerCutStore) RestorePendingRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(store.MVCCStore) error, complete func() error, checkpoint encryption.SnapshotCheckpoint,
 	compiler store.VersionRetirementCompiler, finalize func(store.SnapshotGenerationReader) error,
-) error {
-	return s.waitingLearnerSnapshotStore.RestoreRaftSnapshotCandidateTailChecked(r, index, commit, stamp, apply, func() error {
+) (*store.PendingSnapshotGeneration, error) {
+	return s.waitingLearnerSnapshotStore.RestorePendingRaftSnapshotCandidateTail(r, index, commit, stamp, apply, func() error {
 		stopSnapshotCrashProcess()
 		return complete()
 	}, checkpoint, compiler, finalize)

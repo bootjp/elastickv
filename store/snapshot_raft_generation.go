@@ -33,6 +33,7 @@ type selectedSnapshotMetadataReader interface {
 }
 
 type snapshotCandidateTail struct {
+	pending            *PendingSnapshotGeneration
 	prepareRuntime     func(SnapshotGenerationReader) error
 	finalizeRuntime    func(SnapshotGenerationReader) error
 	retirementCompiler VersionRetirementCompiler
@@ -41,7 +42,7 @@ type snapshotCandidateTail struct {
 	cipher             *encryption.Cipher
 	sidecarChanged     bool
 	checkExchange      func() error
-	onExchange         func()
+	exchange           func(func() error) error
 }
 
 type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher, uint32) (*encryption.MVCCResealReservation, error)
@@ -62,11 +63,27 @@ func (s *pebbleStore) RestoreRaftSnapshotCandidateTailChecked(r io.Reader, index
 	apply func(MVCCStore) error, complete func() error, checkpoint encryption.SnapshotCheckpoint,
 	compiler VersionRetirementCompiler, finalizeRuntime func(SnapshotGenerationReader) error,
 ) error {
+	pending, err := s.RestorePendingRaftSnapshotCandidateTail(r, index, commit, stamp, apply, complete, checkpoint, compiler, finalizeRuntime)
+	if err != nil {
+		return err
+	}
+	pending.Publish()
+	return nil
+}
+
+func (s *pebbleStore) RestorePendingRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(MVCCStore) error, complete func() error, checkpoint encryption.SnapshotCheckpoint,
+	compiler VersionRetirementCompiler, finalizeRuntime func(SnapshotGenerationReader) error,
+) (*PendingSnapshotGeneration, error) {
 	if finalizeRuntime == nil || compiler == nil {
-		return errors.New("received snapshot requires a runtime finalizer and retirement compiler")
+		return nil, errors.New("received snapshot requires a runtime finalizer and retirement compiler")
 	}
 	tail := &snapshotCandidateTail{commit: commit, apply: apply, finalizeRuntime: finalizeRuntime, retirementCompiler: compiler}
-	return s.restoreRaftSnapshotCandidateTail(r, index, commit, stamp, tail, complete, &checkpoint)
+	err := s.restoreRaftSnapshotCandidateTail(r, index, commit, stamp, tail, complete, &checkpoint)
+	if err != nil && tail.pending != nil {
+		return nil, errors.Join(err, tail.pending.Abort())
+	}
+	return tail.pending, err
 }
 
 func (s *pebbleStore) restoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
@@ -112,7 +129,7 @@ func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail *snapshotCandi
 	tail.sidecarChanged = candidate.snapshotSidecarChanged
 	tail.prepareRuntime = candidate.snapshotTailPrepare
 	tail.checkExchange = candidate.snapshotCheckExchange
-	tail.onExchange = candidate.snapshotOnExchange
+	tail.exchange = candidate.snapshotExchange
 	return &observed, nil
 }
 
@@ -189,10 +206,9 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := syncRestoreDirectory(parent); err != nil {
 		return err
 	}
-	if err := s.exchangeClosedStore(exchange); err != nil {
+	if err := commit.tail.exchangeGeneration(func() error { return s.exchangeClosedStore(exchange) }); err != nil {
 		return err
 	}
-	commit.tail.notifyExchanged()
 	// The canonical directory now contains the selected generation. On failure
 	// leave both directories for WAL recovery and retire the live handle.
 	published := false
@@ -212,15 +228,18 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := s.completeSelectedSnapshotGeneration(expected, commit); err != nil {
 		return err
 	}
-	s.restoreFence = nil
+	if s.pendingSnapshot == nil {
+		s.restoreFence = nil
+	}
 	published = true
 	return nil
 }
 
-func (tail *snapshotCandidateTail) notifyExchanged() {
-	if tail != nil && tail.onExchange != nil {
-		tail.onExchange()
+func (tail *snapshotCandidateTail) exchangeGeneration(exchange func() error) error {
+	if tail != nil && tail.exchange != nil {
+		return tail.exchange(exchange)
 	}
+	return exchange()
 }
 
 func checkSnapshotGenerationExchange(exchange string, tail *snapshotCandidateTail) error {
@@ -248,17 +267,127 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 	if err := view.loadInstalledSnapshot(expected); err != nil {
 		return err
 	}
-	if err := prepareSelectedSnapshotRuntime(view, tail); err != nil {
+	if err := s.installSelectedSnapshotRuntime(view, commit); err != nil {
 		return err
 	}
-	if err := completeSnapshotReceipt(commit, tail); err != nil {
-		return err
+	if tail.finalizeRuntime == nil {
+		s.publishInstalledSnapshot(view)
+	} else {
+		s.holdSelectedSnapshot(view, tail)
 	}
-	if err := s.finalizeSelectedSnapshotRuntime(view, tail); err != nil {
-		return err
-	}
-	s.publishInstalledSnapshot(view)
 	return nil
+}
+
+func (s *pebbleStore) installSelectedSnapshotRuntime(view *pebbleStore, commit *snapshotRestoreCommit) error {
+	// A callback may retain its reader even when preparation or the receipt
+	// fails. Drain it before the caller transfers or closes the selected DB.
+	defer func() {
+		view.dbMu.Lock()
+		view.mtx.Lock()
+		view.db = nil
+		view.restoreFence = pebble.ErrClosed
+		view.mtx.Unlock()
+		view.dbMu.Unlock()
+	}()
+	if err := prepareSelectedSnapshotRuntime(view, commit.tail); err != nil {
+		return err
+	}
+	if err := completeSnapshotReceipt(commit, commit.tail); err != nil {
+		return err
+	}
+	return s.finalizeSelectedSnapshotRuntime(view, commit.tail)
+}
+
+// ErrSnapshotPublicationPending signals that the selected DB is owned by
+// an installer. A new catalog observation can retry after the handoff.
+var ErrSnapshotPublicationPending = errors.Wrap(errPebbleRestoreRecoveryRequired, "waiting for snapshot owner publication")
+
+// PendingSnapshotGeneration owns the selected DB until the Raft installer completes.
+type PendingSnapshotGeneration struct {
+	store *pebbleStore
+	view  *pebbleStore
+}
+
+// SnapshotRecoveryStore is limited to verified suffix replay and owner
+// recovery. No public capture, maintenance or raw database access is granted.
+type SnapshotRecoveryStore interface {
+	MVCCPointReader
+	RaftControlMetadataReader
+	LastAppliedIndex() (uint64, bool, error)
+	LastCommitTS() uint64
+	SyncRaftStartup() error
+	ApplyMutationsRaftAt(context.Context, []*KVPairMutation, [][]byte, uint64, uint64, uint64) error
+}
+
+type recoveryStore struct{ SnapshotRecoveryStore }
+
+// The entire committed suffix is already durable. Volatile replay may
+// persist a control floor but cannot advance the selected applied marker.
+func (r recoveryStore) ApplyMutationsRaftAt(ctx context.Context, mutations []*KVPairMutation, reads [][]byte, start, commit, index uint64) error {
+	if index != 0 {
+		return errors.New("received snapshot replay cannot change the applied index")
+	}
+	return errors.WithStack(r.SnapshotRecoveryStore.ApplyMutationsRaftAt(ctx, mutations, reads, start, commit, 0))
+}
+
+func (p *PendingSnapshotGeneration) Recovery() SnapshotRecoveryStore {
+	return recoveryStore{p.view}
+}
+
+func (s *pebbleStore) holdSelectedSnapshot(metadata *pebbleStore, tail *snapshotCandidateTail) {
+	// A distinct view prevents retained prepare/finalize readers from
+	// regaining access. Borrow the parent's pinned directory for startup sync.
+	view := &pebbleStore{db: s.db, dir: s.dir, parent: s.parent, keys: s.keys, log: s.log,
+		cipher: s.cipher, nonceFactory: s.nonceFactory, activeStorageKeyID: s.activeStorageKeyID,
+		storageEnvelopeActive: s.storageEnvelopeActive, storageEnvelopeV2Active: s.storageEnvelopeV2Active,
+		snapshotWriteCache: s.snapshotWriteCache, storageRegistered: s.storageRegistered,
+		fsmApplyWriteOpts: s.fsmApplyWriteOpts, writeConflicts: s.writeConflicts, redisKeyIndex: s.redisKeyIndex}
+	view.publishInstalledSnapshot(metadata)
+	s.db = nil
+	s.restoreFence = ErrSnapshotPublicationPending
+	s.pendingSnapshot = &PendingSnapshotGeneration{store: s, view: view}
+	tail.pending = s.pendingSnapshot
+}
+
+func (p *PendingSnapshotGeneration) Publish() {
+	p.finish(func(s *pebbleStore) {
+		s.publishInstalledSnapshot(p.view)
+		s.restoreFence = nil
+	})
+}
+
+func (p *PendingSnapshotGeneration) Abort() error {
+	var err error
+	p.finish(func(s *pebbleStore) {
+		s.restoreFence = errPebbleRestoreRecoveryRequired
+		err = s.closeStoreDB()
+	})
+	return err
+}
+
+// Revoke and drain the private view before releasing or closing its DB.
+// Pointer identity binds the handoff to one exchange, even on retry.
+func (p *PendingSnapshotGeneration) finish(transfer func(*pebbleStore)) {
+	s, view := p.store, p.view
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if s.pendingSnapshot != p {
+		return
+	}
+	view.applyMu.Lock()
+	defer view.applyMu.Unlock()
+	view.dbMu.Lock()
+	defer view.dbMu.Unlock()
+	view.mtx.Lock()
+	defer view.mtx.Unlock()
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	s.db, view.db = view.db, nil
+	view.restoreFence = pebble.ErrClosed
+	s.pendingSnapshot = nil
+	transfer(s)
 }
 
 func completeSnapshotReceipt(commit *snapshotRestoreCommit, tail *snapshotCandidateTail) error {
@@ -301,14 +430,9 @@ func (s *pebbleStore) finalizeSelectedSnapshotRuntime(view *pebbleStore, tail *s
 	s.mtx.Unlock()
 	s.dbMu.Unlock()
 	defer func() {
-		view.dbMu.Lock()
-		view.mtx.Lock()
 		s.dbMu.Lock()
 		s.mtx.Lock()
-		s.db, view.db = view.db, nil
-		view.restoreFence = pebble.ErrClosed
-		view.mtx.Unlock()
-		view.dbMu.Unlock()
+		s.db = view.db
 	}()
 	reader := selectedSnapshotReader{view, &pebbleWriterRegistry{s: view}}
 	return errors.Wrap(tail.finalizeRuntime(reader), "finalize received snapshot runtime")
@@ -330,21 +454,24 @@ func SetSnapshotCandidateRuntimePreparer(st MVCCStore, sidecarChanged bool, prep
 }
 
 // SetSnapshotCandidateExchangeCallbacks registers the last validation before
-// exchange and an infallible notification immediately after it. Both run under
+// exchange and a fence around the exchange itself. Both run under
 // the live store locks and the caller's encryption guard.
-func SetSnapshotCandidateExchangeCallbacks(st MVCCStore, check func() error, onExchange func()) error {
+func SetSnapshotCandidateExchangeCallbacks(st MVCCStore, check func() error, exchange func(func() error) error) error {
 	s, err := snapshotCandidateStore(st)
 	if err != nil {
 		return err
 	}
 	s.snapshotCheckExchange = check
-	s.snapshotOnExchange = onExchange
+	s.snapshotExchange = exchange
 	return nil
 }
 
 // exchangeClosedStore requires the caller to hold dbMu and maintenanceMu.
 // The caller owns the parent-directory sync and final reopen after exchange.
 func (s *pebbleStore) exchangeClosedStore(candidate string) error {
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if err := s.closeStoreDBLocked(); err != nil {
 		return err
 	}

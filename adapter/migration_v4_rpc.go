@@ -59,3 +59,7 @@ func (s *migrationV4Server) rejectMutation(ctx context.Context) error {
 	// transfer API depends on trusted apply callbacks for the rest.
 	return errors.WithStack(status.Error(codes.Unavailable, "migration v4 requires replicated activation and current all-member job authority"))
 }
+
+func (s *migrationV4Server) RetireSourceBracket(ctx context.Context, _ *pb.MigrationV4RetireSourceBracketRequest) (*pb.MigrationV4RetireSourceBracketResult, error) {
+	return nil, s.rejectMutation(ctx)
+}

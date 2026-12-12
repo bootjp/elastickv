@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
@@ -73,19 +74,26 @@ func recoveredReceiptMatchesPreparation(receipt raftbootstrap.ActivationReceipt,
 // This reads the FSM projection; the caller still owes native WAL identity,
 // configuration/manifest and transition-journal reconciliation.
 func LoadAppliedBootstrapPolicy(ctx context.Context, st store.MVCCStore, identity raftbootstrap.Identity, applied uint64) (raftbootstrap.PolicyRecord, error) {
+	reader, ok := st.(raftengine.ReceivedSnapshotReader)
+	if !ok {
+		return raftbootstrap.PolicyRecord{}, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return LoadAppliedBootstrapPolicyFrom(ctx, reader, identity, applied)
+}
+
+func LoadAppliedBootstrapPolicyFrom(ctx context.Context, reader raftengine.ReceivedSnapshotReader, identity raftbootstrap.Identity, applied uint64) (raftbootstrap.PolicyRecord, error) {
 	var zero raftbootstrap.PolicyRecord
-	metadata, index, err := bootstrapRecoveryStores(st, applied)
+	if applied == 0 {
+		return zero, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if err := verifyBootstrapAppliedIndex(reader, applied); err != nil {
+		return zero, err
+	}
+	policy, err := readAppliedBootstrapPolicy(ctx, reader, identity, applied)
 	if err != nil {
 		return zero, err
 	}
-	if err := verifyBootstrapAppliedIndex(index, applied); err != nil {
-		return zero, err
-	}
-	policy, err := readAppliedBootstrapPolicy(ctx, metadata, identity, applied)
-	if err != nil {
-		return zero, err
-	}
-	if err := verifyBootstrapAppliedIndex(index, applied); err != nil {
+	if err := verifyBootstrapAppliedIndex(reader, applied); err != nil {
 		return zero, err
 	}
 	return policy, nil
@@ -111,15 +119,6 @@ func readAppliedBootstrapPolicy(ctx context.Context, metadata BootstrapMetadataR
 		return zero, errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	return policy, nil
-}
-
-func bootstrapRecoveryStores(st store.MVCCStore, applied uint64) (store.RaftControlMetadataStore, durableBootstrapIndex, error) {
-	metadata, ok := st.(store.RaftControlMetadataStore)
-	index, indexed := st.(durableBootstrapIndex)
-	if !ok || !indexed || applied == 0 {
-		return nil, nil, errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	return metadata, index, nil
 }
 
 func verifyBootstrapAppliedIndex(st durableBootstrapIndex, applied uint64) error {

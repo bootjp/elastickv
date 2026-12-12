@@ -57,7 +57,7 @@ type ShardGroup struct {
 	// 6E-2d) can activate the wrap the instant the cutover entry
 	// commits, without rebuilding the TransactionManager or
 	// stalling in-flight proposals.
-	raftPayloadWrap            atomic.Pointer[RaftPayloadWrapper]
+	raftPayloadWrap            raftPayloadCell
 	raftPayloadWrapInvalidator atomic.Pointer[func() func()]
 	// proposer is the wrap-aware proposer chain for this shard
 	// group. Set by NewLeaderProxyForShardGroup so direct shard

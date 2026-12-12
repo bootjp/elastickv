@@ -14,18 +14,89 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
+	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/peersession"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestControlReadyBeforeReceivedSnapshotHandoff(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		t.Run(map[bool]string{false: "publish", true: "abort"}[abort], func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"))
+			require.NoError(t, err)
+			defer st.Close()
+			catalog := distribution.NewCatalogStore(st)
+			_, err = catalog.Save(ctx, 0, []distribution.RouteDescriptor{{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive}})
+			require.NoError(t, err)
+			fsm := kv.NewKvFSMWithHLC(st, kv.NewHLC())
+			snap, err := fsm.Snapshot()
+			require.NoError(t, err)
+			var image bytes.Buffer
+			_, err = snap.WriteTo(&image)
+			require.NoError(t, err)
+			require.NoError(t, snap.Close())
+			owner, err := testutil.RequireType[raftengine.PendingSnapshotTailRestorer](t, fsm).RestorePendingRaftSnapshotGenerationTail(
+				&image, 2, 2, []byte("selected"), func(raftengine.StateMachine) error { return nil }, func() error { return nil })
+			require.NoError(t, err)
+			defer owner.Abort()
+			domain := controlReadySnapshotDomain(t)
+			runtimes := []*GroupRuntime{{BootstrapDomain: domain, GroupRuntime: &noderuntime.GroupRuntime{
+				Spec: noderuntime.GroupSpec{ID: 1}, Store: st, PublicReady: func() bool { return domain.Admission.Stage(1) == peersession.DataReady },
+			}}}
+			engine := distribution.NewEngine()
+			engine.UpdateRoute(nil, nil, 1)
+			_, err = protectedCatalogReadTimestamp(st, catalog)
+			require.ErrorIs(t, err, store.ErrSnapshotPublicationPending, "a read cannot carry a fenced timestamp past handoff")
+			require.NoError(t, ReconcileBootstrapReadiness(ctx, domain, runtimes, catalog, engine))
+			require.Equal(t, peersession.ControlReady, domain.Admission.Stage(1))
+			if abort {
+				require.NoError(t, owner.Abort())
+				require.Error(t, ReconcileBootstrapReadiness(ctx, domain, runtimes, catalog, engine))
+				require.Equal(t, peersession.ControlReady, domain.Admission.Stage(1))
+				return
+			}
+			owner.Publish()
+			require.NoError(t, ReconcileBootstrapReadiness(ctx, domain, runtimes, catalog, engine))
+			require.Equal(t, peersession.DataReady, domain.Admission.Stage(1))
+		})
+	}
+}
+
+func controlReadySnapshotDomain(t *testing.T) *BootstrapDomain {
+	t.Helper()
+	config, intent, _ := bootstrapStartupFixture()
+	d, err := NewBootstrapDomain(intent.Identity.Cluster, []noderuntime.GroupSpec{{ID: 1}}, noderuntime.BootstrapEncryptionRequest{})
+	require.NoError(t, err)
+	t.Cleanup(d.Admission.Close)
+	require.NoError(t, d.Admission.WithNative(t.Context(), 1, func(scope raftengine.NativeScope) error {
+		scope.Observe(raftengine.NativeState{Term: 1, Role: raftengine.StateLeader, LeaderID: config.Local.Member, ConfigurationIndex: 1})
+		return nil
+	}))
+	intent.Baseline.Index = 1
+	digest, err := raftbootstrap.ConfigurationDigest(intent.Baseline)
+	require.NoError(t, err)
+	ticket, err := d.Admission.Ticket(1)
+	require.NoError(t, err)
+	require.NoError(t, d.Admission.PublishRecovery(ticket, raftbootstrap.PolicyRecord{
+		Version: raftbootstrap.PolicyVersion, Identity: intent.Identity, BaselineDigest: digest, Minimum: intent.Minimum,
+		ActivationIndex: 1, Generation: 1, LastConfigurationIndex: 1, Configuration: intent.Baseline,
+	}, 1, raftadmission.RegistrationNotConfigured))
+	require.Equal(t, peersession.ControlReady, d.Admission.Stage(1))
+	return d
+}
 
 func TestProtectedReceivedCutover(t *testing.T) {
 	config, intent, cfg := bootstrapStartupFixture()

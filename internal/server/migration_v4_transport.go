@@ -36,17 +36,26 @@ type migrationV4Codec struct {
 
 func (c migrationV4Codec) Unmarshal(data mem.BufferSlice, dst any) error {
 	switch dst.(type) {
-	case *pb.MigrationV4AuthenticatedHeader, *pb.MigrationV4Page, *pb.MigrationV4Seal:
-		raw := data.MaterializeToBuffer(mem.DefaultBufferPool())
-		defer raw.Free()
-		msg, ok := dst.(proto.Message)
-		if !ok {
-			return errors.New("migration v4 codec destination is not a protobuf message")
+	case *pb.MigrationV4RetireSourceBracketRequest:
+		if data.Len() > pb.MaxMigrationV4RetirementBytes {
+			return errors.New("oversized migration v4 retirement")
 		}
-		return errors.WithStack(pb.UnmarshalMigrationV4(raw.ReadOnlyData(), msg))
+		return c.unmarshalV4(data, dst)
+	case *pb.MigrationV4AuthenticatedHeader, *pb.MigrationV4Page, *pb.MigrationV4Seal:
+		return c.unmarshalV4(data, dst)
 	default:
 		return errors.WithStack(c.CodecV2.Unmarshal(data, dst))
 	}
+}
+
+func (c migrationV4Codec) unmarshalV4(data mem.BufferSlice, dst any) error {
+	raw := data.MaterializeToBuffer(mem.DefaultBufferPool())
+	defer raw.Free()
+	msg, ok := dst.(proto.Message)
+	if !ok {
+		return errors.New("migration v4 codec destination is not a protobuf message")
+	}
+	return errors.WithStack(pb.UnmarshalMigrationV4(raw.ReadOnlyData(), msg))
 }
 
 type migrationV4PeerCodec struct {

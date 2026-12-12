@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -169,7 +170,11 @@ func (e *Engine) validVersionCASProof(proof raftengine.VersionCASProof) bool {
 }
 
 func checkDisabledMigrationProposal(plain []byte) error {
-	if bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame)) {
+	if bytes.HasPrefix(plain, []byte("\x06MVI")) {
+		switch string(plain) {
+		case raftengine.LegacyMigrationVersionIdentityFrame, raftengine.RetirementMigrationVersionIdentityFrame, raftengine.MigrationVersionIdentityFrame:
+			return nil
+		}
 		return raftengine.ErrVersionCASUnavailable
 	}
 	if disabledVersionCleanupFrame(plain) {
@@ -178,11 +183,18 @@ func checkDisabledMigrationProposal(plain []byte) error {
 	return nil
 }
 
-// Version cleanup is disabled at the typed RPC until a replicated cleanup
-// protocol boundary can distinguish historical physical-only entries. Native
-// callers must not bypass that gate by proposing the same frame directly.
 func disabledVersionCleanupFrame(plain []byte) bool {
-	if len(plain) == 0 || plain[0] != raftengine.MigrationCleanupFrameOpcode {
+	if len(plain) == 0 {
+		return false
+	}
+	if plain[0] == raftengine.RetireV4SourceBracketOpcode {
+		return true
+	}
+	if plain[0] == raftengine.MVCCHistoryFrameOpcode {
+		var op struct{ Cleanup *json.RawMessage }
+		return json.Unmarshal(plain[1:], &op) != nil || op.Cleanup != nil
+	}
+	if plain[0] != raftengine.MigrationCleanupFrameOpcode {
 		return false
 	}
 	req := &pb.CleanupMigrationRequest{}

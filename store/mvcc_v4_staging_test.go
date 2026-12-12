@@ -398,7 +398,7 @@ func TestV4RejectBrokenChainAndOmittedMask(t *testing.T) {
 	key := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
 	require.NoError(t, source.PutAt(ctx, key, []byte("base"), 10, 0))
 	require.NoError(t, source.PutAt(ctx, key, MarshalListMetaDelta(ListMetaDelta{LenDelta: 1}), 20, 0))
-	require.NoError(t, source.PutAt(ctx, key, []byte("future"), 40, 0))
+	require.NoError(t, source.PutAt(ctx, key, []byte("latest"), 30, 0))
 	h := projectionHeader("d", "m", 5, 30)
 	h.JobId, h.OwnershipGeneration = 1, "incoming"
 	s, _ := v4StageFixture(t, h)
@@ -415,7 +415,7 @@ func TestV4RejectBrokenChainAndOmittedMask(t *testing.T) {
 			return err
 		})
 	}
-	require.Error(t, stage(pages[1], sha256.Sum256(pages[1]))) // skipped empty scan page
+	require.Error(t, stage(pages[1], sha256.Sum256(pages[1]))) // skipped first event
 	require.NoError(t, stage(pages[0], sha256.Sum256(pages[0])))
 	p := new(pb.MigrationV4Page)
 	require.NoError(t, proto.Unmarshal(pages[1], p))

@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -10,7 +11,6 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestVersionCASConfigurationCheckedAtAppend(t *testing.T) {
@@ -132,12 +132,32 @@ func TestVersionCleanupRejectedAtNativeAppend(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, engine.Close()) })
 			before := engine.Status()
 			req := &pb.CleanupMigrationRequest{JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS}
-			marked, err := kv.MarshalMigrationCleanupCommand(req)
+			version, err := kv.MarshalMigrationCleanupCommand(req)
 			require.NoError(t, err)
-			old, err := proto.Marshal(req)
+			exact, err := kv.MarshalMVCCCleanupPlan(store.MVCCCleanupPlan{Done: true})
 			require.NoError(t, err)
-			old = append([]byte{raftengine.MigrationCleanupFrameOpcode}, old...)
-			for _, frame := range [][]byte{marked, old} {
+			digest := sha256.Sum256([]byte("unissued"))
+			logical, err := kv.MarshalRetireV4SourceBracket(&pb.MigrationV4RetireSourceBracketRequest{JobId: 7,
+				SourceGroupId: 1, BracketId: 1, SourceLineage: digest[:], HeaderDigest: digest[:],
+				ActivationDigest: digest[:], ManifestDigest: digest[:], ReceiptDigest: digest[:]})
+			require.NoError(t, err)
+			for _, tc := range []struct {
+				frame []byte
+				want  error
+			}{
+				{version, store.ErrMigrationCleanupCutover},
+				{logical, store.ErrMigrationCleanupCutover},
+				{[]byte{raftengine.RetireV4SourceBracketOpcode, 1}, store.ErrMigrationCleanupCutover},
+				{[]byte{0x0d}, store.ErrMigrationCleanupCutover},
+				{[]byte{0x0d, 0x10, 0x7f}, store.ErrMigrationCleanupCutover},
+				{[]byte{0x0d, 0xff}, store.ErrMigrationCleanupCutover},
+				{exact, store.ErrMigrationCleanupCutover},
+				{[]byte("\x06MVI\x04"), raftengine.ErrVersionCASUnavailable},
+				{[]byte("\x06MVI\x05retired-transition"), raftengine.ErrVersionCASUnavailable},
+				{[]byte("\x06MVI\x7f"), raftengine.ErrVersionCASUnavailable},
+				{[]byte("\x06MVI\x03junk"), raftengine.ErrVersionCASUnavailable},
+			} {
+				frame := tc.frame
 				payload := frame
 				if encrypted {
 					payload, err = encryption.WrapRaftPayload(cipher, keyID, newRaftNonce(t), frame)
@@ -153,7 +173,7 @@ func TestVersionCleanupRejectedAtNativeAppend(t *testing.T) {
 						return err
 					},
 				} {
-					require.ErrorIs(t, propose(), store.ErrMigrationCleanupCutover)
+					require.ErrorIs(t, propose(), tc.want)
 					require.Equal(t, before.LastLogIndex, engine.Status().LastLogIndex)
 				}
 			}
@@ -161,13 +181,20 @@ func TestVersionCleanupRejectedAtNativeAppend(t *testing.T) {
 				JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA,
 			})
 			require.NoError(t, err)
+			hold, err := kv.MarshalMVCCHistoryHold(kv.MVCCHistoryHoldCommand{})
+			require.NoError(t, err)
 			if encrypted {
+				hold, err = encryption.WrapRaftPayload(cipher, keyID, newRaftNonce(t), hold)
+				require.NoError(t, err)
 				metadata, err = encryption.WrapRaftPayload(cipher, keyID, newRaftNonce(t), metadata)
 				require.NoError(t, err)
 			}
 			result, err := engine.Propose(t.Context(), metadata)
 			require.NoError(t, err)
 			require.Equal(t, before.LastLogIndex+1, result.CommitIndex)
+			result, err = engine.Propose(t.Context(), hold)
+			require.NoError(t, err)
+			require.Equal(t, before.LastLogIndex+2, result.CommitIndex)
 		})
 	}
 }

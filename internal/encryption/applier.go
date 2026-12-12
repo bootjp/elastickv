@@ -78,17 +78,18 @@ type WriterRegistryReader interface {
 // coherent by durable write-then-cache ordering inside each
 // apply path.
 type Applier struct {
-	registry                      WriterRegistryStore
-	kek                           KEKUnwrapper
-	keystore                      *Keystore
-	sidecarPath                   string
-	now                           func() time.Time
-	reservedMVCCWriters           map[uint16]bool
-	snapshotCandidateBase         uint64
-	snapshotCandidateSidecar      **Sidecar
-	sealedSnapshot                *snapshotPublication
-	snapshotRegistrationAuthority bool
-	snapshotSidecarSync           func(string) error
+	registry                           WriterRegistryStore
+	kek                                KEKUnwrapper
+	keystore                           *Keystore
+	sidecarPath                        string
+	now                                func() time.Time
+	reservedMVCCWriters                map[uint16]bool
+	snapshotCandidateBase              uint64
+	snapshotCandidateSidecar           **Sidecar
+	sealedSnapshot                     *snapshotPublication
+	snapshotRegistrationAuthority      bool
+	invalidateSnapshotRaftRegistration func()
+	snapshotSidecarSync                func(string) error
 	// stateCache is the process-shared mirror of the sidecar fields
 	// the storage hot path consults on every Put. See StateCache for
 	// the full contract; in short, a single instance is owned by
@@ -242,10 +243,13 @@ type StateCache struct {
 	// storage DEK is active at a time; 7b's rotate-dek re-points
 	// activeStorageDEKID and re-registers, which Registered()'s
 	// equality check handles without a reset.
-	registeredStorageDEKID atomic.Uint32
-	registrationMu         sync.Mutex
-	registrationGeneration atomic.Uint64
-	registrationFenced     bool // under registrationMu, from directory exchange until runtime publication
+	registeredStorageDEKID    atomic.Uint32
+	registrationMu            sync.Mutex
+	registrationGeneration    atomic.Uint64
+	snapshotOwner             atomic.Pointer[SnapshotGenerationGuard]
+	snapshotWrites            sync.RWMutex // drains direct writes before directory exchange
+	storageApply              sync.RWMutex // held across batches that select a storage envelope
+	storageApplyNeedsRecovery bool         // protected by storageApply
 	// activeRaftDEKID mirrors sidecar.Active.Raft, and
 	// sidecarRaftAppliedIndex mirrors sidecar.RaftAppliedIndex.
 	// Neither participates in a decision: they exist so the §9.2
@@ -365,7 +369,7 @@ func (c *StateCache) MarkRegisteredAtGeneration(dekID uint32, generation uint64)
 	defer end()
 	c.registrationMu.Lock()
 	defer c.registrationMu.Unlock()
-	if c.registrationFenced || c.registrationGeneration.Load() != generation {
+	if c.SnapshotWritesFenced() || c.registrationGeneration.Load() != generation {
 		return false
 	}
 	c.registeredStorageDEKID.Store(dekID)
@@ -378,8 +382,62 @@ func (c *StateCache) publishSnapshotRegistration(dekID uint32) {
 	c.registrationMu.Lock()
 	defer c.registrationMu.Unlock()
 	c.registeredStorageDEKID.Store(dekID)
-	c.registrationFenced = false
 	c.registrationGeneration.Add(1)
+}
+
+// BeginSnapshotWrite admits a direct write or Raft wrap against the live
+// generation. Hold admission through the commit or nonce use. Replicated
+// apply and private candidate replay do not participate.
+func (c *StateCache) BeginSnapshotWrite() bool {
+	if c == nil {
+		return true
+	}
+	c.snapshotWrites.RLock()
+	if c.SnapshotWritesFenced() {
+		c.snapshotWrites.RUnlock()
+		return false
+	}
+	return true
+}
+
+// SnapshotWritesFenced reports whether an exchanged generation awaits publication.
+func (c *StateCache) SnapshotWritesFenced() bool { return c != nil && c.snapshotOwner.Load() != nil }
+
+// BeginStorageApply pins the encryption decision through the Pebble batch
+// commit. A failed exchange publication requires authenticated restart before
+// this process can encode more replicated data.
+func (c *StateCache) BeginStorageApply() error {
+	c.storageApply.RLock()
+	if c.storageApplyNeedsRecovery {
+		c.storageApply.RUnlock()
+		return errors.Wrap(ErrEncryptionApply, "selected snapshot storage encryption requires recovery")
+	}
+	return nil
+}
+
+func (c *StateCache) EndStorageApply() { c.storageApply.RUnlock() }
+
+// EndSnapshotWrite releases a successful BeginSnapshotWrite.
+func (c *StateCache) EndSnapshotWrite() {
+	if c != nil {
+		c.snapshotWrites.RUnlock()
+	}
+}
+
+// TrySnapshotAppend never waits inside native admission. An exchange in
+// progress invalidates this attempt, including a pre-cutover plaintext one.
+func (c *StateCache) TrySnapshotAppend(generation uint64) bool {
+	if c == nil {
+		return true
+	}
+	if !c.snapshotWrites.TryRLock() {
+		return false
+	}
+	if c.SnapshotWritesFenced() || c.RegistrationGeneration() != generation {
+		c.snapshotWrites.RUnlock()
+		return false
+	}
+	return true
 }
 
 // Registered reports whether this process load has confirmed its §4.1
@@ -400,13 +458,13 @@ func (c *StateCache) publishSnapshotRegistration(dekID uint32) {
 // is the startup catalog bootstrap Save, which is covered by
 // retryUntilRegistered + the already-registered MarkRegistered seed.
 //
-// Lock-free: two atomic loads. Returns false when there is no active
+// Lock-free. Returns false when there is no active
 // storage DEK (id == 0) so a pre-bootstrap process never claims to be
 // registered; once a DEK is active, returns true only when this load
 // has marked that exact id (so 7b's rotate-dek to a new id re-arms
 // the gate until the post-rotation registration marks the new id).
 func (c *StateCache) Registered() bool {
-	if c == nil {
+	if c == nil || c.SnapshotWritesFenced() {
 		return false
 	}
 	id := c.activeStorageDEKID.Load()

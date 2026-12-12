@@ -34,17 +34,20 @@ type RaftEnvelopeRuntime struct {
 }
 
 type RaftRegistrationGate struct {
+	snapshotWriteCache     *encryption.StateCache
 	mu                     sync.Mutex
 	generation             atomic.Uint64
 	registered             atomic.Uint64
 	beforeEncryptionChange atomic.Pointer[func() func()]
 }
 
+// MarkRegistered seeds the initial runtime. After a snapshot exchange, new
+// evidence must carry the generation captured before its registry lookup.
 func (g *RaftRegistrationGate) MarkRegistered(dekID uint32, epoch uint16) {
 	if g == nil || dekID == 0 {
 		return
 	}
-	g.mutateRegistration(func() { g.registered.Store(packRaftRegistration(dekID, epoch)) })
+	g.markRegisteredAtGeneration(dekID, epoch, 0)
 }
 
 // Registry readers capture generation before reading. Serialize their final
@@ -52,7 +55,7 @@ func (g *RaftRegistrationGate) MarkRegistered(dekID uint32, epoch uint16) {
 func (g *RaftRegistrationGate) markRegisteredAtGeneration(dekID uint32, epoch uint16, generation uint64) bool {
 	marked := false
 	g.mutateRegistration(func() {
-		if g.generation.Load() == generation {
+		if g.generation.Load() == generation && !g.snapshotWriteCache.SnapshotWritesFenced() {
 			g.registered.Store(packRaftRegistration(dekID, epoch))
 			marked = true
 		}
@@ -74,6 +77,14 @@ func (g *RaftRegistrationGate) MarkRegisteredAtGeneration(dekID uint32, epoch ui
 		return false
 	}
 	return g.markRegisteredAtGeneration(dekID, epoch, generation)
+}
+
+// The snapshot guard already holds encryption admission and the store locks.
+func (g *RaftRegistrationGate) invalidateSnapshotRegistration() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.registered.Store(0)
+	g.generation.Add(1)
 }
 
 func (g *RaftRegistrationGate) publishSnapshotRegistration(value uint64) {
@@ -100,7 +111,7 @@ func (g *RaftRegistrationGate) Registered(dekID uint32, epoch uint16) bool {
 	if g == nil || dekID == 0 {
 		return false
 	}
-	return g.registered.Load() == packRaftRegistration(dekID, epoch)
+	return !g.snapshotWriteCache.SnapshotWritesFenced() && g.registered.Load() == packRaftRegistration(dekID, epoch)
 }
 
 func packRaftRegistration(dekID uint32, epoch uint16) uint64 {
@@ -168,6 +179,9 @@ func (r *RaftEnvelopeRuntime) AttachGroup(groupID uint64, g *kv.ShardGroup) {
 		begin = *callback
 	}
 	g.SetRaftPayloadWrapInvalidator(begin)
+	if r.Registration != nil {
+		g.SetRaftSnapshotWriteFence(r.Registration.snapshotWriteCache)
+	}
 	r.Groups[groupID] = g
 	wrap := r.activeWrap
 	if wrap != nil {
@@ -305,10 +319,16 @@ func (r *RaftEnvelopeRuntime) wrapFor(activeRaftDEKID uint32) (kv.RaftPayloadWra
 		return nil, errors.New("raft envelope runtime: raft nonce factory is not configured")
 	}
 	return func(payload []byte) ([]byte, error) {
-		if r.Registration != nil && !r.Registration.Registered(activeRaftDEKID, r.RaftEpoch) && !isLocalRaftWriterRegistrationPayload(payload, activeRaftDEKID, r.RaftEpoch, r.FullNodeID) {
-			return nil, errors.Wrapf(store.ErrWriterNotRegistered,
-				"raft envelope runtime: writer registration not committed for raft dek_id %d local_epoch %d",
-				activeRaftDEKID, r.RaftEpoch)
+		if g := r.Registration; g != nil {
+			if !g.snapshotWriteCache.BeginSnapshotWrite() {
+				return nil, errors.WithStack(store.ErrWriterNotRegistered)
+			}
+			defer g.snapshotWriteCache.EndSnapshotWrite()
+			if !g.Registered(activeRaftDEKID, r.RaftEpoch) && !isLocalRaftWriterRegistrationPayload(payload, activeRaftDEKID, r.RaftEpoch, r.FullNodeID) {
+				return nil, errors.Wrapf(store.ErrWriterNotRegistered,
+					"raft envelope runtime: writer registration not committed for raft dek_id %d local_epoch %d",
+					activeRaftDEKID, r.RaftEpoch)
+			}
 		}
 		nonce, err := r.NonceFactory.Next()
 		if err != nil {

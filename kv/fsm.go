@@ -769,6 +769,8 @@ func (f *kvFSM) applyMigrationOpcode(ctx context.Context, data []byte) (any, boo
 		return f.applyTargetStagedReadiness(ctx, data[1:]), true
 	case raftEncodeMigrationCleanup:
 		return f.applyMigrationCleanup(ctx, data[1:]), true
+	case raftengine.RetireV4SourceBracketOpcode:
+		return f.applyV4SourceRetirement(ctx, data[1:]), true
 	default:
 		return nil, false
 	}

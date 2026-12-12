@@ -50,6 +50,9 @@ func ApplierOptionsFor(kekWrapper encryption.KEKUnwrapper, keystore *encryption.
 		opts = append(opts, encryption.WithRaftCutoverWrapInstaller(w.RaftEnvelope.installFromApply),
 			encryption.WithSnapshotRaftWrapPreparer(w.RaftEnvelope.FullNodeID, w.RaftEnvelope.RaftEpoch, w.RaftEnvelope.prepareSnapshotWrap))
 	}
+	if g := w.RaftRegistration; g != nil {
+		opts = append(opts, encryption.WithSnapshotRaftRegistrationInvalidator(g.invalidateSnapshotRegistration))
+	}
 	return opts
 }
 
@@ -135,16 +138,15 @@ func (w WriteWiring) WithDefaultedCache() WriteWiring {
 	return w
 }
 
-// PebbleOptions returns the PebbleStore options for the storage
-// envelope. When the cipher is nil (encryption not enabled) it
-// returns no options, leaving the store in cleartext mode. When set,
-// it wires WithEncryption (cipher + nonce factory + active-key gate)
-// and WithStorageEnvelopeGate (the §7.1 cutover gate); both read the
-// shared cache so runtime Bootstrap / cutover applies take effect
-// without a restart.
+// PebbleOptions wires every group to the shared snapshot write fence, including
+// cleartext stores. Configured groups also consult the cache for key selection,
+// envelope cutover and encrypted-writer registration.
 func (w WriteWiring) PebbleOptions() []store.PebbleStoreOption {
 	if w.Cipher == nil || w.NonceFactory == nil {
-		return nil
+		if w.Cache == nil {
+			return nil
+		}
+		return []store.PebbleStoreOption{store.WithSnapshotWriteFence(w.Cache)}
 	}
 	return []store.PebbleStoreOption{
 		store.WithEncryption(w.Cipher, w.NonceFactory, w.Cache.ActiveStorageKeyID),
@@ -159,6 +161,7 @@ func (w WriteWiring) PebbleOptions() []store.PebbleStoreOption {
 		// fail-OPEN fallback, so unregistered loads are gated — see the
 		// Registered() doc for the deferred runtime-registration cases.
 		store.WithStorageRegistrationGate(w.Cache.Registered),
+		store.WithSnapshotWriteFence(w.Cache),
 		// §9.2 telemetry. Metrics-only: nothing in the storage
 		// path reads it back, so a nil observer changes no bytes
 		// and no apply outcome.
@@ -237,7 +240,7 @@ func BuildWriteWiring(encryptionEnabled bool, raftID, sidecarPath string, kekWra
 	w.NonceFactory = encryption.NewDeterministicNonceFactory(nodeID, epoch)
 	w.RaftNonceFactory = encryption.NewDeterministicNonceFactory(nodeID, raftEpoch)
 	w.raftCutoverIndex = &atomic.Uint64{}
-	w.RaftRegistration = &RaftRegistrationGate{}
+	w.RaftRegistration = &RaftRegistrationGate{snapshotWriteCache: w.Cache}
 	runtime, err := NewRaftEnvelopeRuntime(cipher, w.RaftNonceFactory, cutoverIdx, activeRaftDEKID, w.raftCutoverIndex, w.RaftEpoch, fullNodeID, w.RaftRegistration)
 	if err != nil {
 		return w, err

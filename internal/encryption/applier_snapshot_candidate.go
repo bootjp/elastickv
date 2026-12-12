@@ -23,6 +23,7 @@ func (a *Applier) SnapshotCandidate(registry WriterRegistryStore, path string, i
 	fork.stateCache = NewStateCache()
 	fork.raftCutoverWrapInstaller = nil
 	fork.snapshotRaftWrap = nil
+	fork.invalidateSnapshotRaftRegistration = nil
 	fork.sealedSnapshot = nil
 	base, baseline, err := a.snapshotCandidateBaseSidecar(index, cutover, checkpoint)
 	if err != nil {
@@ -148,8 +149,10 @@ func (p *snapshotPublication) recoveryData(advanced bool, checkpoint SnapshotChe
 // SnapshotGenerationGuard excludes live sidecar and key writers through replay,
 // directory exchange, WAL receipt and runtime publication.
 type SnapshotGenerationGuard struct {
-	live      *Applier
-	endChange func()
+	live           *Applier
+	endChange      func()
+	storageChanges bool
+	storageLocked  bool
 }
 
 // LockSnapshotGeneration must run before taking any live store locks:
@@ -176,6 +179,9 @@ func (g *SnapshotGenerationGuard) Release() {
 	if g == nil {
 		return
 	}
+	if g.storageLocked {
+		g.live.stateCache.storageApply.Unlock()
+	}
 	if g.live.keystore != nil {
 		g.live.keystore.writeMu.Unlock()
 	}
@@ -185,18 +191,46 @@ func (g *SnapshotGenerationGuard) Release() {
 	}
 }
 
-// FenceExchangedRegistration revokes the predecessor as soon as the FSM
-// directory is exchanged. Release alone cannot reopen the registration gate.
-func (g *SnapshotGenerationGuard) FenceExchangedRegistration() {
-	if !g.live.snapshotRegistrationAuthority {
-		return
-	}
+// ExchangeSnapshot serializes the directory exchange and writer revocation
+// with direct storage commits and Raft nonce use across all groups. The
+// caller holds the live store locks; writers take admission inside those locks.
+func (g *SnapshotGenerationGuard) ExchangeSnapshot(exchange func() error) error {
 	c := g.live.stateCache
+	if g.live.snapshotRegistrationAuthority {
+		c.snapshotWrites.Lock()
+		defer c.snapshotWrites.Unlock()
+	}
+	if g.storageChanges {
+		c.storageApply.Lock()
+		g.storageLocked = true
+		if c.storageApplyNeedsRecovery {
+			return errors.Wrap(ErrEncryptionApply, "selected snapshot storage encryption requires recovery")
+		}
+	}
+	if err := exchange(); err != nil {
+		return err
+	}
+	if g.storageLocked {
+		c.storageApplyNeedsRecovery = true
+	}
+	if !g.live.snapshotRegistrationAuthority {
+		return nil
+	}
 	c.registrationMu.Lock()
-	defer c.registrationMu.Unlock()
+	c.snapshotOwner.Store(g)
 	c.registeredStorageDEKID.Store(0)
-	c.registrationFenced = true
 	c.registrationGeneration.Add(1)
+	c.registrationMu.Unlock()
+	if invalidate := g.live.invalidateSnapshotRaftRegistration; invalidate != nil {
+		invalidate()
+	}
+	return nil
+}
+
+// WithSnapshotRaftRegistrationInvalidator revokes registration and advances
+// the Raft callback generation under the process-wide snapshot write fence.
+func WithSnapshotRaftRegistrationInvalidator(invalidate func()) ApplierOption {
+	return func(a *Applier) { a.invalidateSnapshotRaftRegistration = invalidate }
 }
 
 // PreparePublication checks the sealed baseline immediately before exchange.
@@ -209,7 +243,31 @@ func (g *SnapshotGenerationGuard) PreparePublication(fork *Applier) (SnapshotEnc
 	if err := g.live.checkSnapshotBaseline(p.base, p.baseKeys); err != nil {
 		return nil, err
 	}
+	g.storageChanges = snapshotStorageEnvelopeKey(p.base) != snapshotStorageEnvelopeKey(p.next)
 	return p.publishLocked, nil
+}
+
+func snapshotStorageEnvelopeKey(sc *Sidecar) uint32 {
+	if sc == nil || !sc.StorageEnvelopeActive {
+		return 0
+	}
+	return sc.Active.Storage
+}
+
+// StorageRuntimeInstalled runs under the storage apply lock, after Pebble
+// and the live cache both select the candidate's encryption state.
+func (g *SnapshotGenerationGuard) StorageRuntimeInstalled() {
+	if g != nil && g.storageLocked {
+		g.live.stateCache.storageApplyNeedsRecovery = false
+	}
+}
+
+// CompletePublication admits writers after the Raft owner publishes the
+// selected generation. A late completion cannot reopen a newer exchange.
+func (g *SnapshotGenerationGuard) CompletePublication() {
+	if g != nil {
+		g.live.stateCache.snapshotOwner.CompareAndSwap(g, nil)
+	}
 }
 
 // The standalone publisher acquires the same locks outside the store locks.
@@ -279,15 +337,16 @@ func (a *Applier) PrepareSnapshotRaftWrap(candidate *Applier, selected WriterReg
 		return nil, err
 	}
 	publishWrap, err := a.prepareCandidateRaftWriter(candidate, sc, selected)
-	if err != nil {
+	if err != nil || !a.snapshotRegistrationAuthority {
 		return nil, err
 	}
 	return func() {
-		if a.snapshotRegistrationAuthority {
-			a.stateCache.publishSnapshotRegistration(registeredStorage)
-		}
+		a.stateCache.publishSnapshotRegistration(registeredStorage)
 		if publishWrap != nil {
 			publishWrap()
+		} else if invalidate := a.invalidateSnapshotRaftRegistration; invalidate != nil {
+			// No active wrap to publish. Discard observations from the fenced interval.
+			invalidate()
 		}
 	}, nil
 }
@@ -311,7 +370,7 @@ func (a *Applier) prepareCandidateRaftWriter(candidate *Applier, sc *Sidecar, se
 		return nil, errors.Wrapf(ErrUnknownKeyID, "snapshot active raft DEK %d", sc.Active.Raft)
 	}
 	w := a.snapshotRaftWrap
-	if w == nil && a.raftCutoverWrapInstaller == nil {
+	if !a.snapshotRegistrationAuthority || (w == nil && a.raftCutoverWrapInstaller == nil) {
 		return nil, nil
 	}
 	if w == nil || w.prepare == nil {

@@ -177,12 +177,12 @@ func PrepareDataGroupSnapshotOpen(cfg OpenConfig, provisionDir string, lockFSM f
 	if lockFSM == nil {
 		return nil, errors.New("data group recovery requires Pebble lifecycle ownership")
 	}
-	return prepareReceivedSnapshotOpen(cfg, func(resolved OpenConfig, root *os.File) error {
+	return prepareReceivedSnapshotOpen(cfg, func(resolved *OpenConfig, root *os.File) error {
 		return reconcileStartupWAL(resolved, provisionDir, root, lockFSM)
 	})
 }
 
-func prepareReceivedSnapshotOpen(cfg OpenConfig, beforePin func(OpenConfig, *os.File) error) (*ReceivedSnapshotOpen, error) {
+func prepareReceivedSnapshotOpen(cfg OpenConfig, beforePin func(*OpenConfig, *os.File) error) (*ReceivedSnapshotOpen, error) {
 	if cfg.DataDir == "" {
 		return nil, errors.New("received snapshot recovery requires a group directory")
 	}
@@ -203,7 +203,8 @@ func prepareReceivedSnapshotOpen(cfg OpenConfig, beforePin func(OpenConfig, *os.
 		cfg.NativeIdentity = id
 	}
 	if beforePin != nil {
-		if err := beforePin(cfg, root); err != nil {
+		cfg = normalizeIdentity(cfg)
+		if err := beforePin(&cfg, root); err != nil {
 			return nil, errors.Join(err, root.Close())
 		}
 	}
@@ -214,27 +215,27 @@ func prepareReceivedSnapshotOpen(cfg OpenConfig, beforePin func(OpenConfig, *os.
 	return p, nil
 }
 
-func reconcileStartupWAL(cfg OpenConfig, provisionDir string, root *os.File, lockFSM func() (bool, error)) error {
+func reconcileStartupWAL(cfg *OpenConfig, provisionDir string, root *os.File, lockFSM func() (bool, error)) error {
 	exists, err := lockFSM()
 	if err != nil {
 		return err
 	}
-	present, err := hasWALRecoveryArtifacts(cfg.DataDir)
-	if err != nil || !present {
+	present, err := needsStartupWALRecovery(cfg.DataDir, exists)
+	if err != nil {
 		return err
-	}
-	if !exists {
-		return errors.New("WAL recovery requires an existing canonical FSM")
 	}
 	recovery, err := OpenMVCCRecovery(cfg.DataDir, provisionDir, cfg.GroupID, cfg.NodeID, &RaftDirectoryOwnership{root: root})
 	if err != nil {
 		return err
 	}
-	if recovery == nil || recovery.journal.introduction.provision.Introduced == ([32]byte{}) {
+	if present && (recovery == nil || recovery.journal.introduction.provision.Introduced == ([32]byte{})) {
 		return errors.New("WAL recovery requires an introduced MVCC recovery provision")
 	}
+	if err := recovery.prepareLearnerWALForPin(cfg); err != nil || !present {
+		return err
+	}
 	j := recovery.journal
-	if err := j.validateStartupBinding(cfg); err != nil {
+	if err := j.validateStartupBinding(*cfg); err != nil {
 		return err
 	}
 	return j.recoverKeepingStages(context.Background(), cfg.NativeIdentity)
@@ -242,15 +243,21 @@ func reconcileStartupWAL(cfg OpenConfig, provisionDir string, root *os.File, loc
 
 // Ordinary journal redo can exchange the WAL even before the first received
 // snapshot. Snapshot recovery can leave either a staged WAL or an FSM stamp.
-func hasWALRecoveryArtifacts(dir string) (bool, error) {
+func needsStartupWALRecovery(dir string, fsmExists bool) (bool, error) {
 	for _, path := range []string{
 		filepath.Join(dir, mvccWALPrepareFile),
 		filepath.Join(dir, mvccReceivedWALDir),
 		filepath.Join(dir, "fsm.db", atomicdir.SnapshotGenerationFile),
 	} {
 		absent, err := pathAbsent(path)
-		if err != nil || !absent {
-			return !absent, err
+		if err != nil {
+			return false, err
+		}
+		if !absent {
+			if !fsmExists {
+				return false, errors.New("WAL recovery requires an existing canonical FSM")
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -1104,6 +1111,11 @@ func (p *ReceivedSnapshotOpen) claim(cfg OpenConfig) (io.Closer, error) {
 	cfg = normalizeIdentity(cfg)
 	if p.claimed || p.root == nil || !p.matchesStartupGroup(cfg) {
 		return nil, errors.New("received startup ownership mismatch")
+	}
+	// Derive the claimant's identity from its own verified provision. The
+	// pinned WAL's metadata alone cannot authorize an unprotected learner.
+	if err := cfg.mvccWALJournal.bindLearnerWALIdentity(&cfg); err != nil {
+		return nil, err
 	}
 	if !sameReceivedIdentity(cfg.NativeIdentity, p.cfg.NativeIdentity) {
 		return nil, errors.WithStack(ErrWALIdentity)

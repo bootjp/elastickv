@@ -269,6 +269,8 @@ func (s DistributionSplitter) SplitRange(ctx context.Context, req autosplit.Spli
 		return autosplit.SplitResult{}, errors.New("autosplit: distribution server is not configured")
 	}
 	if req.TargetGroupID != 0 {
+		// Cross-group decisions use the same job admission as manual splits.
+		// A rejected migration must not fall back to a catalog-only split.
 		resp, err := s.Server.StartSplitMigration(ctx, splitMigrationRequest(req))
 		if err != nil {
 			return autosplit.SplitResult{}, errors.Wrap(err, "autosplit: start split migration")

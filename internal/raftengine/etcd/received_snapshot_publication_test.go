@@ -3,11 +3,16 @@ package etcd
 import (
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	etcdraft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -17,32 +22,37 @@ import (
 type receivedSnapshotWALBoundaryFSM struct {
 	StateMachine
 	afterReceipt func() error
+	afterRestore func(raftengine.ReceivedSnapshotOwner) error
 }
 
-func (f receivedSnapshotWALBoundaryFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
+func (f receivedSnapshotWALBoundaryFSM) RestorePendingRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(StateMachine) error, complete func() error,
-) error {
-	restorer, ok := f.StateMachine.(raftengine.SnapshotGenerationTailRestorer)
+) (raftengine.ReceivedSnapshotOwner, error) {
+	restorer, ok := f.StateMachine.(raftengine.PendingSnapshotTailRestorer)
 	if !ok {
-		return errMVCCSnapshotGenerationRequired
+		return nil, errMVCCSnapshotGenerationRequired
 	}
-	return restorer.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
+	owner, err := restorer.RestorePendingRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
 		if err := complete(); err != nil {
 			return err
 		}
 		return f.afterReceipt()
 	})
+	if err == nil {
+		err = f.afterRestore(owner)
+	}
+	return owner, err
 }
 
 func TestReceivedSnapshotRetiresExchangeArtifactsAfterPublication(t *testing.T) {
-	for _, name := range []string{"success", "failure-after-receipt"} {
+	for _, name := range []string{"success", "failure-after-receipt", "failure-after-restore", "payload-removed", "peer-file-failure"} {
 		t.Run(name, func(t *testing.T) {
-			checkReceivedSnapshotExchangeArtifacts(t, name != "success")
+			checkReceivedSnapshotExchangeArtifacts(t, name)
 		})
 	}
 }
 
-func checkReceivedSnapshotExchangeArtifacts(t *testing.T, fail bool) {
+func checkReceivedSnapshotExchangeArtifacts(t *testing.T, phase string) {
 	t.Helper()
 	dir := t.TempDir()
 	activation, initial := seedMVCCStartupReceipt(t, dir)
@@ -70,8 +80,32 @@ func checkReceivedSnapshotExchangeArtifacts(t *testing.T, fail bool) {
 		require.DirExists(t, fsmSwap)
 		require.DirExists(t, walSwap)
 		receiptObserved = true
-		if fail {
+		if phase == "failure-after-receipt" {
 			return afterReceiptErr
+		}
+		return nil
+	}, afterRestore: func(selected raftengine.ReceivedSnapshotOwner) error {
+		// The real KV restore has returned and released its maintenance lock.
+		// Wait for a caller holding the original store to attempt every access.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			assertReceivedStoreFenced(t, st, snapshotCrashIndex)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("public access waited for its Raft publication callback")
+		}
+		index, present, err := selected.Reader().LastAppliedIndex()
+		require.NoError(t, err)
+		require.True(t, present)
+		require.EqualValues(t, snapshotCrashIndex, index)
+		if phase == "failure-after-restore" {
+			return afterReceiptErr
+		}
+		if phase == "payload-removed" {
+			return os.Remove(fsmSnapPath(filepath.Join(dir, fsmSnapDirName), snapshotCrashIndex))
 		}
 		return nil
 	}}
@@ -81,19 +115,50 @@ func checkReceivedSnapshotExchangeArtifacts(t *testing.T, fail bool) {
 		fsm: fsm, raftCutoverIndex: orInertCutover(nil), nodeID: peer.NodeID}
 	term := j.current.Boundary.Term + 1
 	snapshot := makeMVCCInstallSnapshot(t, dir, activation, term)
+	wantErr := afterReceiptErr
+	switch phase {
+	case "peer-file-failure":
+		engine.dataDir = filepath.Join(dir, "occupied")
+		require.NoError(t, os.WriteFile(engine.dataDir, nil, 0600))
+		wantErr = syscall.ENOTDIR
+	case "payload-removed":
+		wantErr = os.ErrNotExist
+	}
 	err = engine.installReceivedMVCCReady(etcdraft.Ready{
 		Snapshot: snapshot, HardState: &raftpb.HardState{Term: proto.Uint64(term), Commit: snapshot.Metadata.Index},
 	})
 	require.True(t, receiptObserved)
-	if fail {
-		require.ErrorIs(t, err, afterReceiptErr)
+	if phase != "success" {
+		require.ErrorIs(t, err, wantErr)
 		require.DirExists(t, fsmSwap)
 		require.DirExists(t, walSwap)
-		_, err := st.GetAt(t.Context(), []byte("key"), 2)
-		require.ErrorContains(t, err, "requires recovery before serving operations")
+		assertReceivedStoreFenced(t, st, snapshotCrashIndex)
+		require.Zero(t, engine.AppliedIndex())
+		require.True(t, engine.ReadinessState().Restoring)
 		return
 	}
 	require.NoError(t, err)
 	require.NoDirExists(t, fsmSwap)
 	require.NoDirExists(t, walSwap)
+	handle, err := testutil.RequireType[store.IndexedOwnerSnapshotCapturer](t, st).CaptureOwnerSnapshotAt(snapshotCrashIndex)
+	require.NoError(t, err)
+	_, err = handle.WriteTo(io.Discard)
+	require.NoError(t, err)
+	require.NoError(t, handle.Close())
+}
+
+func assertReceivedStoreFenced(t *testing.T, st store.MVCCStore, commit uint64) {
+	t.Helper()
+	key := []byte("key")
+	_, err := st.GetAt(t.Context(), key, 2)
+	require.ErrorContains(t, err, "requires recovery")
+	require.ErrorContains(t, st.PutAt(t.Context(), key, []byte("interleaved"), 4, 0), "requires recovery")
+	indexed := testutil.RequireType[store.IndexedOwnerSnapshotCapturer](t, st)
+	for _, capture := range []func() (store.Snapshot, error){st.Snapshot,
+		testutil.RequireType[store.OwnerSnapshotCapturer](t, st).CaptureOwnerSnapshot,
+		func() (store.Snapshot, error) { return indexed.CaptureOwnerSnapshotAt(commit + 1) }} {
+		handle, err := capture()
+		require.Nil(t, handle)
+		require.ErrorContains(t, err, "requires recovery")
+	}
 }

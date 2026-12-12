@@ -1428,7 +1428,7 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 			return err
 		}
 	}
-	retirement, err := decodeVersionRetirements(meta.raftControl[versionRetirementMetadataKey], s.versionRetirement.compiler)
+	retirement, err := recoverVersionRetirements(s, meta.raftControl[versionRetirementMetadataKey], s.versionRetirement.compiler)
 	if err != nil {
 		return err
 	}

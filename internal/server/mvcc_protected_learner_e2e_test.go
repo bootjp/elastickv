@@ -19,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -44,7 +45,15 @@ func TestProtectedMVCCLearnerCompletesThroughRuntimeTLS(t *testing.T) {
 	baselineSigner.Provisions = source.config.Provisions[:1]
 	activation := enablementMigrateAndCertify(t, source.dir, &baselineSigner, manifest)
 	setLearnerTestActivationArtifact(t, artifacts, activation, source, learner)
-	enablementStartProtected(t, base, source.configDir, group).close()
+	activated := enablementStartProtected(t, base, source.configDir, group)
+	// Snapshot creation needs the committed certificate. Keep its publication
+	// worker alive until it has run, even if the node is already DataReady.
+	metadata := requireRestartType[store.RaftControlMetadataStore](t, activated.runtime.Store)
+	require.Eventually(t, func() bool {
+		_, err := kv.ReadSlotPublication(t.Context(), metadata, manifest.Identity)
+		return err == nil
+	}, enablementE2EWait, 20*time.Millisecond)
+	activated.close()
 	trust := installLearnerTestTrust(t, artifacts, source, learner, manifest)
 	// The recovery provision must authenticate A before a checkpoint
 	// advances its selected WAL base past the activation.

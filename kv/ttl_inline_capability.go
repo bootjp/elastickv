@@ -164,6 +164,10 @@ func (f *kvFSM) IsTTLInlineCapabilityMarkerPayload(payload []byte) bool {
 // verified directory fence and recovered native configuration. It must run
 // before serving begins; a later snapshot restore discards this proof.
 func (f *kvFSM) InstallTTLInlineRecoveryProof(ctx context.Context, fenced bool, native raftengine.NativeConfiguration) error {
+	return f.InstallTTLInlineRecoveryProofFrom(ctx, fenced, native, f.store)
+}
+
+func (f *kvFSM) InstallTTLInlineRecoveryProofFrom(ctx context.Context, fenced bool, native raftengine.NativeConfiguration, source store.MVCCPointReader) error {
 	f.ttlInlineFenceReady.Store(false)
 	native.Voters = slices.Clone(native.Voters)
 	native.VotersOutgoing = slices.Clone(native.VotersOutgoing)
@@ -171,7 +175,7 @@ func (f *kvFSM) InstallTTLInlineRecoveryProof(ctx context.Context, fenced bool, 
 	native.LearnersNext = slices.Clone(native.LearnersNext)
 	native.Members = slices.Clone(native.Members)
 	f.ttlInlineRecoveryProof = func() (bool, raftengine.NativeConfiguration) { return fenced, native }
-	if err := f.reloadTTLInlineCapability(ctx); err != nil {
+	if err := f.reloadTTLInlineCapabilityFrom(ctx, source); err != nil {
 		f.InvalidateTTLInlineRecoveryProof()
 		return err
 	}

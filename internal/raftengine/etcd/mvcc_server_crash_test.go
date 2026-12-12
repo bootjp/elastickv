@@ -1,7 +1,9 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"io"
 	"os"
 	"path/filepath"
@@ -82,7 +84,7 @@ func TestServerSnapshotExchangeCrashChild(t *testing.T) {
 		Entries: []*raftpb.Entry{mvccSnapshotValueEntry(t, commit, term, 3, "committed-tail")}}))
 
 	out := make(chan dispatchRequest, 8)
-	restorer := serverCrashRestorer{StateMachine: fsm, restorer: testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, fsm), before: os.Getenv("ELASTICKV_TEST_SERVER_EXCHANGE_PHASE") == "before", cut: func() {
+	restorer := serverCrashRestorer{StateMachine: fsm, restorer: testutil.RequireType[raftengine.PendingSnapshotTailRestorer](t, fsm), before: os.Getenv("ELASTICKV_TEST_SERVER_EXCHANGE_PHASE") == "before", cut: func() {
 		for len(out) > 0 {
 			msg := (<-out).msg
 			require.False(t, msg.GetType() == raftpb.MsgAppResp && !msg.GetReject() && msg.GetIndex() >= snapshotCrashIndex,
@@ -100,18 +102,54 @@ func TestServerSnapshotExchangeCrashChild(t *testing.T) {
 
 type serverCrashRestorer struct {
 	StateMachine
-	restorer raftengine.SnapshotGenerationTailRestorer
+	restorer raftengine.PendingSnapshotTailRestorer
 	before   bool
 	cut      func()
 }
 
-func (s serverCrashRestorer) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
-	apply func(StateMachine) error, complete func() error) error {
+func (s serverCrashRestorer) RestorePendingRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(StateMachine) error, complete func() error) (raftengine.ReceivedSnapshotOwner, error) {
 	if s.before {
 		s.cut()
 	}
-	return s.restorer.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
+	return s.restorer.RestorePendingRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
 		s.cut()
 		return complete()
 	})
+}
+
+// Install one authenticated snapshot, then close the learner before the parent
+// opens the resulting group with the server's normal preflight and factory.
+func TestServerFirstLearnerSnapshotChild(t *testing.T) {
+	dir := os.Getenv("ELASTICKV_TEST_SERVER_LEARNER_DIR")
+	if dir == "" {
+		t.Skip("requires a provisioned server learner")
+	}
+	useSmallMVCCStartupWAL(t)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	local, voter := DeriveNodeID("n2"), DeriveNodeID("n1")
+	recovery, err := OpenMVCCRecovery(dir, os.Getenv("ELASTICKV_TEST_SERVER_PROVISION"), 7, local, owner)
+	require.NoError(t, err)
+	require.NotNil(t, recovery)
+	receipt := recovery.journal.certificate.receipt
+	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	fsm := kv.NewKvFSMWithHLC(st, kv.NewHLC(), kv.WithRouteHistory(nil, 7))
+	voterKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	localKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	keys := map[uint64][]byte{local: localKey[ed25519.SeedSize:], voter: voterKey[ed25519.SeedSize:]}
+	sender, err := NewMVCCPeerAuthentication(7, receipt.Binding.Lineage, voter, voterKey, keys)
+	require.NoError(t, err)
+	receiver, err := NewMVCCPeerAuthentication(7, receipt.Binding.Lineage, local, localKey, keys)
+	require.NoError(t, err)
+	peers := []Peer{{NodeID: voter, ID: "n1", Address: "127.0.0.1:7001"}, {NodeID: local, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner}}
+	engine, err := Open(t.Context(), OpenConfig{DataDir: dir, NodeID: local, LocalID: "n2", LocalAddress: peers[1].Address, GroupID: 7,
+		Peers: peers, JoinAsLearner: true, StateMachine: fsm, directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: receiver})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	heartbeat := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: &voter, To: &local, Term: proto.Uint64(4)}
+	verifyFreshLearnerSnapshot(t, engine, sender, receipt.Enrollment, receipt.Activation, dir, heartbeat)
 }

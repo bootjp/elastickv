@@ -6,10 +6,10 @@ The two [FSM regressions](../../docs/evidence/2026_11_20_single_key_mvcc_cas_rev
 
 | Model | ElasticKV |
 | --- | --- |
-| Shared log, indexed apply, durable image, replay | The log is committed by Raft. `applyCASEntry` and `applyVersionIdentityCleanup` stage the result and applied index together. `StageRaftEntryProgress` skips already durable entries. A local apply error aborts the scope and halts at that index. [CAS FSM](../../kv/fsm_cas.go), [cleanup FSM](../../kv/fsm_migration_cleanup.go), [entry progress](../../store/raft_entry_cas.go) |
+| Shared log, indexed apply, durable image, replay | Raft commits the log. `applyCASEntry` stages the CAS result and applied index together. `StageRaftEntryProgress` skips already durable entries. A local apply error aborts the scope and halts at that index. [CAS FSM](../../kv/fsm_cas.go), [cleanup FSM](../../kv/fsm_migration_cleanup.go), [entry progress](../../store/raft_entry_cas.go) |
 | Replicated catalog and independent watcher | Public routing selects a candidate group. The frame binds the request to that group and an admitted catalog version. `checkAppliedVersionCASRoute` reads the group's own catalog inside indexed apply and checks the version floor and authority. A same-owner split preserves the write right. A real fence or ownership loss records an indexed route rejection. A missing authoritative catalog or an unmet version floor prevents progress on an injected frame. [CAS routing](../../kv/version_cas_route.go), [CAS FSM](../../kv/fsm_cas.go) |
-| Activation, temporary readiness, permanent coverage | The replicated migration version-identity marker turns on the cleanup guard. A cleanup affecting a direct key requires durable evidence covering its entire effective interval. Retirement preserves legacy certificates and partition transitions preserve or expand the covered union. Temporary readiness excludes the key from CAS while armed. Only permanent coverage authorizes protected cleanup of a direct key. The model projects permanent coverage of the effective interval to a boolean for its single key. [Activation and coverage](../../kv/migration_version_identity.go), [CAS routing](../../kv/version_cas_route.go) |
-| Exact comparison, versions, bounded cleanup | `compareAndStageCAS` checks the commit watermark, compares the live head with the expected version, and stages the replacement. The model orders rows newest first and selects up to the page limit at or below the ceiling after a cursor. Coverage is checked before scanning, independently of page contents. Legacy cleanup can run before activation. [CAS FSM](../../kv/fsm_cas.go), [cleanup FSM](../../kv/fsm_migration_cleanup.go), [cleanup store](../../store/migration_cleanup.go) |
+| Activation, temporary readiness, permanent coverage | The model enables its cleanup guard at activation. Upgraded leaders already reject fresh version-cleanup pages before append. A cleanup affecting a direct key requires durable evidence covering its entire effective interval. Retirement preserves legacy certificates and partition transitions preserve or expand the covered union. Temporary readiness excludes the key from CAS while armed. Only permanent coverage authorizes protected cleanup of a direct key. The model projects permanent coverage of the effective interval to a boolean for its single key. [Activation and coverage](../../kv/migration_version_identity.go), [CAS routing](../../kv/version_cas_route.go) |
+| Exact comparison, versions, bounded cleanup | `compareAndStageCAS` checks the commit watermark, compares the live head with the expected version, and stages the replacement. The model orders rows newest first and selects up to the page limit at or below the ceiling after a cursor. Coverage is checked before scanning, independently of page contents. Replicas apply committed #1636 pages physically, including a previous leader’s final page. CAS activation requires an ordered all-member capability barrier. [CAS FSM](../../kv/fsm_cas.go), [cleanup FSM](../../kv/fsm_migration_cleanup.go), [cleanup store](../../store/migration_cleanup.go) |
 
 ## Claims and bounds
 
@@ -30,7 +30,7 @@ tests separately cover stale hints, failed fences, locks, route changes,
 same-key contenders, local/forwarded sharing, cancellation and leadership retry.
 
 [`LogicalRetirement.lean`](../../lean/LogicalRetirement.lean) specifies the
-visibility boundary implemented by the replacement protocol. Its retirement ceiling is assumed
+visibility boundary for a future retirement command. This command requires a distinct opcode and replicated job authority. Neither committed cleanup opcode creates a retirement. Its retirement ceiling is assumed
 to be authorized, replicated, durable and restored before reads are admitted.
 It proves that removing any subset of rows at or below that ceiling preserves
 the visible rows, even if replicas select different pages or deletion counts.
@@ -47,10 +47,7 @@ physical cleanup on both voters, with a newer surviving row. The old
 
 The proof does not establish range authorization, capability negotiation,
 snapshot pin fencing, storage metadata recovery or enforcement by every Go
-read/export/import path. Those remain implementation and acceptance gates. In
-particular, the original Go regression still requires real physical deletion
-and logical absence on both independently compacted replicas. It is not skipped
-or changed into an expected failure. Go tests separately exercise encrypted
+read/export/import path. Those remain implementation and acceptance gates. Go tests separately exercise encrypted
 reopen, snapshots, bounded local GC, stale-write rejection and learner/configuration
 completion barriers.
 

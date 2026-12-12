@@ -31,7 +31,7 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 	native, ok := e.persist.(*nativeRaftStorage)
-	restorer, canRestore := e.fsm.(raftengine.SnapshotGenerationTailRestorer)
+	restorer, canRestore := e.fsm.(raftengine.PendingSnapshotTailRestorer)
 	if !ok || !canRestore {
 		return errors.WithStack(errMVCCSnapshotGenerationRequired)
 	}
@@ -42,7 +42,6 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 		}
 		rd.Snapshot = snapshot
 	}
-	ctx := context.Background()
 	// Project the committed configuration from the same accepted entry slice
 	// used to construct the candidate WAL and FSM.
 	changes, err := projectReceivedSnapshotConfiguration(rd, e.peers)
@@ -58,17 +57,37 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	if e.recoveredAdmission != nil {
 		e.invalidateAdmission()
 	}
-	var baseConfigurationIndex uint64
-	err = e.restoreReceivedMVCCReadyOrInvalidate(ctx, native, restorer, rd, changes, &baseConfigurationIndex)
-	if err != nil {
-		return err
-	}
-	return e.finishReceivedMVCCReadyOrInvalidate(native, rd, changes.final())
+	return e.publishReceivedMVCCReady(native, restorer, rd, changes)
 }
 
-func (e *Engine) restoreReceivedMVCCReadyOrInvalidate(ctx context.Context, native *nativeRaftStorage,
-	restorer raftengine.SnapshotGenerationTailRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
-	baseConfigurationIndex *uint64,
+func (e *Engine) publishReceivedMVCCReady(native *nativeRaftStorage, restorer raftengine.PendingSnapshotTailRestorer,
+	rd etcdraft.Ready, changes receivedSnapshotChanges,
+) (err error) {
+	var publication receivedSnapshotPublication
+	defer func() {
+		if err != nil && publication.owner != nil {
+			err = errors.Join(err, publication.owner.Abort())
+		}
+	}()
+	if err := e.restoreReceivedMVCCReady(context.Background(), native, restorer, rd, changes, &publication); err != nil {
+		return err
+	}
+	if err := e.finishReceivedMVCCReady(native, rd, changes.final(), publication.owner); err != nil {
+		return err
+	}
+	publication.owner.Publish()
+	e.snapshotRestoring.Store(false)
+	return nil
+}
+
+type receivedSnapshotPublication struct {
+	owner                  raftengine.ReceivedSnapshotOwner
+	baseConfigurationIndex uint64
+}
+
+func (e *Engine) restoreReceivedMVCCReady(ctx context.Context, native *nativeRaftStorage,
+	restorer raftengine.PendingSnapshotTailRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
+	publication *receivedSnapshotPublication,
 ) (err error) {
 	snapshot := rd.Snapshot
 	if err := validateReceivedMetadata(snapshot); err != nil {
@@ -90,23 +109,17 @@ func (e *Engine) restoreReceivedMVCCReadyOrInvalidate(ctx context.Context, nativ
 	if err != nil {
 		return err
 	}
-	selected := false
-	defer func() {
-		err = errors.Join(err, payload.close())
-		if err != nil && selected {
-			err = e.invalidateReceivedMVCCSnapshotRuntime(err)
-		}
-	}()
+	defer func() { err = errors.Join(err, payload.close()) }()
 	if err := e.validateReceivedMVCCPayload(peers, snapshot, payload); err != nil {
 		return err
 	}
-	if err := e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes, peers, payload, baseConfigurationIndex, &selected); err != nil {
+	if err := e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes, peers, payload, publication); err != nil {
 		return err
 	}
 	if err := payload.verifyPath(); err != nil {
 		return err
 	}
-	return e.publishInstalledSnapshot(snapshot, peers, baseConfigurationIndex)
+	return e.publishInstalledSnapshot(snapshot, peers, &publication.baseConfigurationIndex)
 }
 
 func (e *Engine) validateReceivedMVCCPayload(peers []Peer, snapshot *raftpb.Snapshot, payload *receivedPayload) error {
@@ -136,29 +149,14 @@ func checkedReceivedGenerationReader(payload *receivedPayload) (io.Reader, func(
 	}
 }
 
-func (e *Engine) finishReceivedMVCCReadyOrInvalidate(native *nativeRaftStorage, rd etcdraft.Ready, configuration *receivedSnapshotConfiguration) error {
-	err := e.finishReceivedMVCCReady(native, rd, configuration)
-	if err == nil {
-		return nil
-	}
-	return e.invalidateReceivedMVCCSnapshotRuntime(err)
-}
-
-func (e *Engine) invalidateReceivedMVCCSnapshotRuntime(err error) error {
-	if invalidator, ok := e.fsm.(interface{ InvalidateSnapshotRuntime() error }); ok {
-		return errors.Join(err, invalidator.InvalidateSnapshotRuntime())
-	}
-	return err
-}
-
-func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.Ready, configuration *receivedSnapshotConfiguration) error {
+func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.Ready, configuration *receivedSnapshotConfiguration, owner raftengine.ReceivedSnapshotOwner) error {
 	if err := e.applyReadyEntries(rd.Entries); err != nil {
 		return err
 	}
 	if err := e.applyReadyHardState(rd.HardState); err != nil {
 		return err
 	}
-	if err := e.restoreReceivedVolatileTail(rd); err != nil {
+	if err := e.restoreReceivedVolatileTail(rd, owner); err != nil {
 		return err
 	}
 	e.applied = rd.GetCommit()
@@ -169,7 +167,7 @@ func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.
 	if err != nil {
 		return err
 	}
-	if err := syncStartupRecovery(e.persist, e.fsm, e.dataDir); err != nil {
+	if err := syncStartupRecoveryWith(e.persist, owner, e.dataDir); err != nil {
 		return err
 	}
 	if err := native.retireReceivedSnapshotStages(); err != nil {
@@ -178,10 +176,10 @@ func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.
 	if err := e.reconcilePendingConfChangeFenceAt(e.applied); err != nil {
 		return err
 	}
-	return e.publishReceivedMVCCNode(raw)
+	return e.publishReceivedMVCCNode(raw, owner.Reader())
 }
 
-func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
+func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode, selected raftengine.ReceivedSnapshotReader) error {
 	// No Ready or storage responses from the old RawNode are advanced.
 	e.rawNode = raw
 	if e.storagePipeline == nil {
@@ -192,21 +190,24 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
 	// Reconcile afterwards so that it cannot suspend the new generation.
 	e.refreshStatus()
 	if e.recoveredAdmission != nil {
-		if err := e.reconcileIdentityAdmission(); err != nil {
+		if err := e.reconcileIdentityAdmissionFrom(selected); err != nil {
 			return err
 		}
 	}
 	e.appliedIndex.Store(e.applied)
 	e.awaitingMVCCLearner.Store(nil)
-	e.snapshotRestoring.Store(false)
 	e.refreshStatus()
 	return nil
 }
 
-func (e *Engine) restoreReceivedVolatileTail(rd etcdraft.Ready) error {
+func (e *Engine) restoreReceivedVolatileTail(rd etcdraft.Ready, owner raftengine.ReceivedSnapshotOwner) error {
 	for _, entry := range receivedCommittedTail(rd) {
 		if entry.GetType() == raftpb.EntryNormal {
-			if receipt := executeNormalApply(e.prepareNormalApply(*entry, true)); receipt.err != nil {
+			input := e.prepareNormalApply(*entry, true)
+			if owner != nil {
+				input.replayReceived = owner.ReplayVolatile
+			}
+			if receipt := executeNormalApply(input); receipt.err != nil {
 				return receipt.err
 			}
 		}
@@ -246,9 +247,9 @@ func (e *Engine) rebuildSnapshotRawNode(snapshot *raftpb.Snapshot, config *recei
 }
 
 func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nativeRaftStorage,
-	restorer raftengine.SnapshotGenerationTailRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
+	restorer raftengine.PendingSnapshotTailRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
 	peers []Peer, payload *receivedPayload,
-	baseConfigurationIndex *uint64, generationSelected *bool,
+	publication *receivedSnapshotPublication,
 ) (err error) {
 	request, err := e.expectedLearnerInstall(ctx, rd.Snapshot, changes)
 	if err != nil {
@@ -265,10 +266,13 @@ func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nati
 		return native.reopenReceivedWAL(ctx, e.recoveredIdentity)
 	}
 	if err := e.restoreReceivedSnapshotCandidate(payload, restorer, rd, changes, request, stamp, native.bindReceivedSnapshotEncryption,
-		baseConfigurationIndex, complete); err != nil {
+		publication, complete); err != nil {
 		return errors.WithStack(err)
 	}
-	*generationSelected = true
+	if publication.owner == nil {
+		return errors.New("received snapshot did not transfer its selected generation")
+	}
+	baseConfigurationIndex := &publication.baseConfigurationIndex
 	if *baseConfigurationIndex == 0 && e.recoveredAdmission != nil {
 		*baseConfigurationIndex, err = e.provenSnapshotConfigurationIndex(snapshotIndex(rd.Snapshot))
 		if err != nil {
@@ -283,18 +287,19 @@ func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nati
 		// monotonic check against the receiver's current configuration.
 		*baseConfigurationIndex = 0
 	}
-	return errors.Wrap(recoverNamespaceConfiguration(e.fsm, selected), "recover received snapshot configuration")
+	members := namespaceApplyMembers(confStateValue(selected.GetMetadata().GetConfState()))
+	return errors.Wrap(publication.owner.RecoverNamespaceConfiguration(snapshotIndex(&selected), members), "recover received snapshot configuration")
 }
 
-func (e *Engine) restoreReceivedSnapshotCandidate(payload *receivedPayload, restorer raftengine.SnapshotGenerationTailRestorer, rd etcdraft.Ready,
+func (e *Engine) restoreReceivedSnapshotCandidate(payload *receivedPayload, restorer raftengine.PendingSnapshotTailRestorer, rd etcdraft.Ready,
 	changes receivedSnapshotChanges, request *raftengine.LearnerSnapshotRequest, stamp []byte,
-	bindEncryption func([]byte, *encryption.PreparedSnapshotEncryption) ([]byte, error), baseConfigurationIndex *uint64,
+	bindEncryption func([]byte, *encryption.PreparedSnapshotEncryption) ([]byte, error), publication *receivedSnapshotPublication,
 	complete func() error,
 ) error {
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	waiting := e.awaitingMVCCLearner.Load()
 	reader, verify := checkedReceivedGenerationReader(payload)
-	err := restorer.RestoreRaftSnapshotGenerationTail(reader, index, commit, stamp, func(candidate StateMachine) error {
+	owner, err := restorer.RestorePendingRaftSnapshotGenerationTail(reader, index, commit, stamp, func(candidate StateMachine) error {
 		if err := verify(); err != nil {
 			return err
 		}
@@ -305,7 +310,7 @@ func (e *Engine) restoreReceivedSnapshotCandidate(payload *receivedPayload, rest
 				return bindEncryption(stamp, prepared)
 			})
 		}
-		if err := e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting, request, baseConfigurationIndex); err != nil {
+		if err := e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting, request, &publication.baseConfigurationIndex); err != nil {
 			return err
 		}
 		// The path and contents must still match after applying the tail.
@@ -326,6 +331,7 @@ func (e *Engine) restoreReceivedSnapshotCandidate(payload *receivedPayload, rest
 		}
 		return nil
 	}, complete)
+	publication.owner = owner
 	return errors.WithStack(err)
 }
 

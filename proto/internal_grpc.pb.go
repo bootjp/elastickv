@@ -931,9 +931,10 @@ var Internal_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	MigrationV4_OpenJob_FullMethodName     = "/MigrationV4/OpenJob"
-	MigrationV4_StagePage_FullMethodName   = "/MigrationV4/StagePage"
-	MigrationV4_SealBracket_FullMethodName = "/MigrationV4/SealBracket"
+	MigrationV4_OpenJob_FullMethodName             = "/MigrationV4/OpenJob"
+	MigrationV4_StagePage_FullMethodName           = "/MigrationV4/StagePage"
+	MigrationV4_SealBracket_FullMethodName         = "/MigrationV4/SealBracket"
+	MigrationV4_RetireSourceBracket_FullMethodName = "/MigrationV4/RetireSourceBracket"
 )
 
 // MigrationV4Client is the client API for MigrationV4 service.
@@ -946,6 +947,7 @@ type MigrationV4Client interface {
 	OpenJob(ctx context.Context, in *MigrationV4AuthenticatedHeader, opts ...grpc.CallOption) (*MigrationV4HeaderAck, error)
 	StagePage(ctx context.Context, in *MigrationV4Page, opts ...grpc.CallOption) (*MigrationV4PageAck, error)
 	SealBracket(ctx context.Context, in *MigrationV4Seal, opts ...grpc.CallOption) (*MigrationV4SealAck, error)
+	RetireSourceBracket(ctx context.Context, in *MigrationV4RetireSourceBracketRequest, opts ...grpc.CallOption) (*MigrationV4RetireSourceBracketResult, error)
 }
 
 type migrationV4Client struct {
@@ -986,6 +988,16 @@ func (c *migrationV4Client) SealBracket(ctx context.Context, in *MigrationV4Seal
 	return out, nil
 }
 
+func (c *migrationV4Client) RetireSourceBracket(ctx context.Context, in *MigrationV4RetireSourceBracketRequest, opts ...grpc.CallOption) (*MigrationV4RetireSourceBracketResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MigrationV4RetireSourceBracketResult)
+	err := c.cc.Invoke(ctx, MigrationV4_RetireSourceBracket_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MigrationV4Server is the server API for MigrationV4 service.
 // All implementations must embed UnimplementedMigrationV4Server
 // for forward compatibility.
@@ -996,6 +1008,7 @@ type MigrationV4Server interface {
 	OpenJob(context.Context, *MigrationV4AuthenticatedHeader) (*MigrationV4HeaderAck, error)
 	StagePage(context.Context, *MigrationV4Page) (*MigrationV4PageAck, error)
 	SealBracket(context.Context, *MigrationV4Seal) (*MigrationV4SealAck, error)
+	RetireSourceBracket(context.Context, *MigrationV4RetireSourceBracketRequest) (*MigrationV4RetireSourceBracketResult, error)
 	mustEmbedUnimplementedMigrationV4Server()
 }
 
@@ -1014,6 +1027,9 @@ func (UnimplementedMigrationV4Server) StagePage(context.Context, *MigrationV4Pag
 }
 func (UnimplementedMigrationV4Server) SealBracket(context.Context, *MigrationV4Seal) (*MigrationV4SealAck, error) {
 	return nil, status.Error(codes.Unimplemented, "method SealBracket not implemented")
+}
+func (UnimplementedMigrationV4Server) RetireSourceBracket(context.Context, *MigrationV4RetireSourceBracketRequest) (*MigrationV4RetireSourceBracketResult, error) {
+	return nil, status.Error(codes.Unimplemented, "method RetireSourceBracket not implemented")
 }
 func (UnimplementedMigrationV4Server) mustEmbedUnimplementedMigrationV4Server() {}
 func (UnimplementedMigrationV4Server) testEmbeddedByValue()                     {}
@@ -1090,6 +1106,24 @@ func _MigrationV4_SealBracket_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MigrationV4_RetireSourceBracket_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MigrationV4RetireSourceBracketRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MigrationV4Server).RetireSourceBracket(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MigrationV4_RetireSourceBracket_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MigrationV4Server).RetireSourceBracket(ctx, req.(*MigrationV4RetireSourceBracketRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MigrationV4_ServiceDesc is the grpc.ServiceDesc for MigrationV4 service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1108,6 +1142,10 @@ var MigrationV4_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SealBracket",
 			Handler:    _MigrationV4_SealBracket_Handler,
+		},
+		{
+			MethodName: "RetireSourceBracket",
+			Handler:    _MigrationV4_RetireSourceBracket_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

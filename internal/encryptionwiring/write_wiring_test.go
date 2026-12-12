@@ -185,8 +185,8 @@ func TestBuildEncryptionWriteWiring_DisabledOrUnconfigured_Cleartext(t *testing.
 			if w.Cipher != nil || w.NonceFactory != nil || w.RaftNonceFactory != nil {
 				t.Errorf("cipher/nonce factories should be nil when encryption is off/unconfigured")
 			}
-			if opts := w.PebbleOptions(); opts != nil {
-				t.Errorf("pebbleOptions = %d, want nil (cleartext)", len(opts))
+			if opts := w.PebbleOptions(); len(opts) != 1 {
+				t.Errorf("pebbleOptions = %d, want only the snapshot write fence", len(opts))
 			}
 		})
 	}
@@ -210,9 +210,9 @@ func TestBuildEncryptionWriteWiring_ActiveDEK_WiresCipher(t *testing.T) {
 		t.Errorf("raft epoch = %d, want 1 (bumped from 0)", w.RaftEpoch)
 	}
 	// WithEncryption plus storage cutover, V2 capability, and
-	// registration gates, plus the §9.2 metrics observer.
-	if opts := w.PebbleOptions(); len(opts) != 5 {
-		t.Errorf("pebbleOptions = %d, want 5", len(opts))
+	// registration gates, the snapshot write fence and the metrics observer.
+	if opts := w.PebbleOptions(); len(opts) != 6 {
+		t.Errorf("pebbleOptions = %d, want 6", len(opts))
 	}
 	assertStorageEnvelopeV2Activation(t, w)
 	// Cache must reflect the on-disk active DEK + cutover gate.

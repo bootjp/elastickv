@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -35,6 +36,13 @@ type migrationV4FenceBinding struct {
 	JobID, CatalogVersion, Cut            uint64
 	Generation                            string
 	RouteHash, SourceHoldID, TargetHoldID []byte
+	ManifestDigest                        [sha256.Size]byte
+	// Attests the route-scoped lock drain at this receipt's fenced cut.
+	DrainedBracketID uint64
+	// Attests from replicated write provenance that the fenced route has no
+	// retained public writes under ChunkBlobPrefix. Local blob contents or
+	// digest-shaped keys cannot establish this fact. No live producer exists.
+	NoPublicChunkBlobHistory bool
 }
 
 type migrationV4Descriptor struct {
@@ -43,6 +51,7 @@ type migrationV4Descriptor struct {
 	catalogVersion uint64
 	privatePrefix  []byte
 	noReclaim      bool
+	manifestDigest [sha256.Size]byte
 }
 
 var errV4Authority = errors.New("missing or inconsistent migration v4 open authority")
@@ -91,6 +100,7 @@ func deriveMigrationV4Descriptor(p *migrationV4OpenProof, bracketID uint64) (*mi
 		catalogVersion: receipt.CatalogVersion,
 		privatePrefix:  distribution.MigrationStagedDataKeyPrefix(j.JobID),
 		noReclaim:      bracket.Family == distribution.MigrationFamilyLegacyListMetaDelta,
+		manifestDigest: receipt.ManifestDigest,
 	}
 	h.DescriptorDigest = d.digest(wire, hash)
 	return d, nil
@@ -130,7 +140,7 @@ func (p *migrationV4OpenProof) matchesOwnerEvidence(hash []byte) bool {
 // validateBinding cross-checks the committed receipt with the pinned records.
 func (p *migrationV4OpenProof) validateBinding() ([]byte, error) {
 	r := p.Route
-	if !p.hasDrainedFence() || !p.matchesFencedRoute() {
+	if !p.hasDrainedFence() || !p.matchesFencedRoute() || !p.coversChunkBlobHistory() {
 		return nil, errV4Authority
 	}
 	hash, err := distribution.OwnershipPartitionDescriptorHash(r)
@@ -141,6 +151,13 @@ func (p *migrationV4OpenProof) validateBinding() ([]byte, error) {
 		return nil, errV4Authority
 	}
 	return hash, nil
+}
+
+func (p *migrationV4OpenProof) coversChunkBlobHistory() bool {
+	prefix := []byte(s3keys.ChunkBlobPrefix)
+	r := p.Route
+	return bytes.Compare(r.Start, store.PrefixScanEnd(prefix)) >= 0 ||
+		(len(r.End) != 0 && bytes.Compare(r.End, prefix) <= 0) || p.Binding.NoPublicChunkBlobHistory
 }
 
 func (p *migrationV4OpenProof) matchesHoldRanges() bool {
@@ -161,44 +178,44 @@ func (p *migrationV4OpenProof) matchesFenceReceipt(hash []byte) bool {
 
 func (p *migrationV4OpenProof) plannedBracket(bracketID uint64) (distribution.MigrationBracket, error) {
 	r := p.Route
-	if err := distribution.ValidateSplitMigrationRouteRange(r.Start, r.End); err != nil {
-		return distribution.MigrationBracket{}, fmt.Errorf("validate v4 route range: %w", err)
-	}
-	plan, err := distribution.PlanMigrationBrackets(r.Start, r.End)
+	manifest, err := distribution.PlanMigrationV4Manifest(r.Start, r.End)
 	if err != nil {
 		return distribution.MigrationBracket{}, fmt.Errorf("plan v4 migration brackets: %w", err)
 	}
-	return scheduledV4Bracket(plan, p.Job.BracketProgress, bracketID)
+	if manifest.Digest() != p.Binding.ManifestDigest {
+		return distribution.MigrationBracket{}, errV4Authority
+	}
+	return p.scheduledBracket(manifest, bracketID)
 }
 
-func scheduledV4Bracket(plan []distribution.MigrationBracket, checkpoints []distribution.SplitJobBracketProgress, bracketID uint64) (distribution.MigrationBracket, error) {
+func (p *migrationV4OpenProof) scheduledBracket(manifest distribution.MigrationV4Manifest, bracketID uint64) (distribution.MigrationBracket, error) {
+	checkpoints := p.Job.BracketProgress
 	index := 0
 	var bracket distribution.MigrationBracket
-	for _, b := range plan {
-		if b.DrainOnly {
+	for _, entry := range manifest.Entries() {
+		b := entry.MigrationBracket
+		if entry.Disposition == distribution.MigrationV4DrainedLocks {
+			if p.Binding.DrainedBracketID != b.BracketID {
+				return distribution.MigrationBracket{}, errV4Authority
+			}
 			continue
 		}
-		if index >= len(checkpoints) {
+		if index >= len(checkpoints) || !migrationV4CheckpointMatches(checkpoints[index], b) {
 			return distribution.MigrationBracket{}, errV4Authority
 		}
-		progress := checkpoints[index]
-		if progress.BracketID != b.BracketID || progress.Family != b.Family || progress.ExportPhase != distribution.SplitJobExportPhaseDeltaCopy {
-			return distribution.MigrationBracket{}, errV4Authority
-		}
-		if b.BracketID == bracketID {
+		if b.BracketID == bracketID && entry.Disposition == distribution.MigrationV4Export {
 			bracket = b
 		}
 		index++
 	}
-	if index != len(checkpoints) || !supportedV4Bracket(bracket) {
+	if index != len(checkpoints) || bracket.BracketID == 0 {
 		return distribution.MigrationBracket{}, errV4Authority
 	}
 	return bracket, nil
 }
 
-// The SQS partition resolver is process-local, outside this route proof.
-func supportedV4Bracket(b distribution.MigrationBracket) bool {
-	return b.Family != 0 && (b.Family < distribution.MigrationFamilySQSPartitionedMessageData || b.Family > distribution.MigrationFamilySQSPartitionedMessageByAge)
+func migrationV4CheckpointMatches(p distribution.SplitJobBracketProgress, b distribution.MigrationBracket) bool {
+	return p.BracketID == b.BracketID && p.Family == b.Family && p.ExportPhase == distribution.SplitJobExportPhaseDeltaCopy
 }
 
 func sameV4End(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, b) }
@@ -229,8 +246,8 @@ func appendV4Field(dst, field []byte) []byte {
 // The header preimage has descriptor_digest absent to avoid a circular hash.
 func (d migrationV4Descriptor) digest(header, routeHash []byte) []byte {
 	b := d.bracket
-	data := []byte("migration/v4/open-bracket\x00")
-	for _, field := range [][]byte{header, routeHash, d.privatePrefix, b.Start, b.End} {
+	data := []byte("migration/v4/open-bracket/owned-event-cursor-v1\x00")
+	for _, field := range [][]byte{header, routeHash, d.manifestDigest[:], d.privatePrefix, b.Start, b.End} {
 		data = appendV4Field(data, field)
 	}
 	data = binary.BigEndian.AppendUint64(data, d.catalogVersion)
@@ -260,14 +277,36 @@ func (d migrationV4Descriptor) matchesVersion(key, value []byte) (bool, error) {
 	if !b.ContainsRawKey(key) {
 		return false, nil
 	}
-	if (b.Family == distribution.MigrationFamilyLegacyListMetaDelta && value == nil) || kv.IsPartitionedSQSKey(key) {
+	if b.RequiresDecodedS3 {
+		// Use the same catalog key as the transaction wrapper, including the
+		// physical-key fallback for a publicly writable, undecodable suffix.
+		return keyInRouteRange(kv.RouteOwnershipKey(key), d.header.RouteStart, d.header.RouteEnd), nil
+	}
+	if b.Family == distribution.MigrationFamilyLegacyListMetaDelta && value == nil {
 		return false, errV4Authority
 	}
 	if kv.IsTxnInternalKey(key) {
 		embedded := kv.ExtractTxnUserKey(key)
-		if len(embedded) == 0 || kv.IsPartitionedSQSKey(embedded) {
+		if len(embedded) == 0 {
 			return false, errV4Authority
 		}
+		if kv.IsPartitionedSQSKey(embedded) {
+			return false, nil // Same resolver exclusion as the unwrapped row.
+		}
+		return b.ContainsRoutedKey(key, d.header.RouteStart, d.header.RouteEnd, kv.RouteOwnershipKey), nil
 	}
 	return b.ContainsRoutedVersion(key, value, d.header.RouteStart, d.header.RouteEnd, kv.RouteKey), nil
+}
+
+// storeProjection captures the validated participant descriptor, independent
+// of the other participant's wire header. The store compares them at open.
+func (d migrationV4Descriptor) storeProjection() *store.MigrationV4BracketProjection {
+	h := proto.CloneOf(d.header)
+	projection := &store.MigrationV4BracketProjection{Header: h}
+	if d.bracket.Family != distribution.MigrationFamilyLegacyListMetaDelta {
+		d.header = proto.CloneOf(h)
+		d.bracket = d.bracket.Clone()
+		projection.SelectKey = func(key []byte) (bool, error) { return d.matchesVersion(key, nil) }
+	}
+	return projection
 }

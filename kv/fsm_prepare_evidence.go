@@ -93,6 +93,10 @@ func (f *kvFSM) reloadPrepareEvidenceFrom(ctx context.Context, source store.MVCC
 }
 
 func (f *kvFSM) applyPrepareEvidenceFence(floor uint64) error {
+	return f.volatileApply().applyPrepareEvidenceFence(floor)
+}
+
+func (f volatileApply) applyPrepareEvidenceFence(floor uint64) error {
 	if released := f.prepareEvidenceReleaseFloor.Load(); released != 0 && floor != 0 && floor != released {
 		return errors.Wrap(ErrTxnInvalidMeta, "released prepare timestamp floor cannot change")
 	}

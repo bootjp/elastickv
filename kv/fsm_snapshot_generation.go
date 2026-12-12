@@ -28,17 +28,28 @@ func (f *kvFSM) MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, boo
 func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(raftengine.StateMachine) error, complete func() error,
 ) error {
+	owner, err := f.RestorePendingRaftSnapshotGenerationTail(r, index, commit, stamp, apply, complete)
+	if err != nil {
+		return err
+	}
+	owner.Publish()
+	return nil
+}
+
+func (f *kvFSM) RestorePendingRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(raftengine.StateMachine) error, complete func() error,
+) (raftengine.ReceivedSnapshotOwner, error) {
 	restorer, ok := f.store.(interface {
-		RestoreRaftSnapshotCandidateTailChecked(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error,
-			encryption.SnapshotCheckpoint, store.VersionRetirementCompiler, func(store.SnapshotGenerationReader) error) error
+		RestorePendingRaftSnapshotCandidateTail(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error,
+			encryption.SnapshotCheckpoint, store.VersionRetirementCompiler, func(store.SnapshotGenerationReader) error) (*store.PendingSnapshotGeneration, error)
 	})
 	if !ok || f.migrationCaptureShadow != nil {
-		return errors.Wrap(store.ErrNotSupported, "isolate the received snapshot's committed suffix")
+		return nil, errors.Wrap(store.ErrNotSupported, "isolate the received snapshot's committed suffix")
 	}
 	br := bufio.NewReader(r)
 	ceiling, cutover, checkpoint, err := ReadSnapshotHeaderWithCheckpoint(br)
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 	live, _ := f.encryption.(*encryption.Applier)
 	guard := live.LockSnapshotGeneration()
@@ -75,8 +86,16 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 		publishRuntime()
 		return nil
 	}
-	return errors.WithStack(restorer.RestoreRaftSnapshotCandidateTailChecked(br, index, commit, stamp,
-		applyCandidate, complete, checkpoint, compileMigrationRetirementSelector, finalizeRuntime))
+	pending, err := restorer.RestorePendingRaftSnapshotCandidateTail(br, index, commit, stamp,
+		applyCandidate, complete, checkpoint, compileMigrationRetirementSelector, finalizeRuntime)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if pending == nil {
+		return nil, errors.New("missing selected snapshot generation")
+	}
+	guard.StorageRuntimeInstalled()
+	return &receivedSnapshotOwner{live: f, pending: pending, source: pending.Recovery(), encryption: guard}, nil
 }
 
 // Read the exchanged generation through its private reader. The live store is

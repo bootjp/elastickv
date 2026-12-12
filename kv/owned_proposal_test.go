@@ -2,7 +2,6 @@ package kv
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,7 +35,7 @@ func TestOwnedRawProposalPreservesReceiverContextThroughWrapper(t *testing.T) {
 		p := &ownedContextProposer{fakeProposer: &fakeProposer{}, owned: true}
 		var proposer raftengine.Proposer = p
 		if wrap {
-			var pointer atomic.Pointer[RaftPayloadWrapper]
+			var pointer raftPayloadCell
 			proposer = newDynamicWrappedProposer(p, &pointer)
 		}
 		manager := NewTransactionWithProposer(proposer)

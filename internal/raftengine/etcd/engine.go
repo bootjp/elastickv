@@ -1084,21 +1084,6 @@ func matchesLocalMVCCPeer(auth *MVCCPeerAuthentication, group, node uint64) bool
 	return auth == nil || (auth.group == group && auth.member == node)
 }
 
-func configureLearnerWALIdentity(cfg *OpenConfig, receipt mvccWALRecoveryReceipt) error {
-	if receipt.Protected != (WALIdentity{}) {
-		if cfg.NativeIdentity == nil || *cfg.NativeIdentity != receipt.Protected || cfg.RecoveredAdmission == nil ||
-			cfg.LocalAddress != receipt.LearnerMember.Address {
-			return errors.New("protected learner enrollment requires matching protected runtime admission")
-		}
-		return nil
-	}
-	if cfg.NativeIdentity != nil {
-		return errors.New("unprotected learner enrollment cannot open a protected Raft group")
-	}
-	cfg.NativeIdentity = receipt.learnerWALIdentity()
-	return nil
-}
-
 func finishOpenPeerState(cfg OpenConfig, disk *diskState, peers []Peer, persistedPeers persistedPeers, persistedPeersOK bool) (uint64, error) {
 	if err := bindMVCCWALJournal(disk, cfg.mvccWALJournal); err != nil {
 		return 0, err
@@ -2628,10 +2613,12 @@ func (e *Engine) handleProposal(req proposalRequest) {
 	request := &raftengine.NativeRequest{Operation: raftengine.NativeProposal, Payload: req.payload, PayloadDigest: req.payloadDigest}
 	envelope := encodeProposalEnvelope(req.id, req.payload)
 	if err := e.withNative(req.ctx, request, func() error {
-		if err := e.checkVersionCASProposal(req); err != nil {
-			return err
-		}
-		return e.rawNode.Propose(envelope)
+		return raftengine.AppendWithProposalPayloadFence(req.ctx, func() error {
+			if err := e.checkVersionCASProposal(req); err != nil {
+				return err
+			}
+			return e.rawNode.Propose(envelope)
+		})
 	}); err != nil {
 		e.cancelPendingProposal(req.id)
 		req.done <- proposalResult{err: errors.WithStack(err)}
@@ -4712,13 +4699,18 @@ func completeStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dir 
 }
 
 func syncStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dataDir string) error {
+	syncer, _ := fsm.(raftengine.StartupSyncer)
+	return syncStartupRecoveryWith(persist, syncer, dataDir)
+}
+
+func syncStartupRecoveryWith(persist etcdstorage.Storage, syncer raftengine.StartupSyncer, dataDir string) error {
 	if persist != nil {
 		if err := persist.Sync(); err != nil {
 			return errors.Wrap(err, "sync startup Raft WAL")
 		}
 	}
-	if store, ok := fsm.(raftengine.StartupSyncer); ok {
-		if err := store.SyncRaftStartup(); err != nil {
+	if syncer != nil {
+		if err := syncer.SyncRaftStartup(); err != nil {
 			return errors.Wrap(err, "sync startup FSM")
 		}
 	}

@@ -219,7 +219,7 @@ func validateProvisionedConfiguration(spec *GroupBootstrapSpec, expected etcd.WA
 
 func validateRecoveredPreparation(spec *GroupBootstrapSpec, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState, policy raftbootstrap.PolicyRecord) error {
 	index := policy.ActivationIndex
-	metadata, ok := st.(store.RaftControlMetadataStore)
+	metadata, ok := bootstrapRecoveryReader(st, state)
 	if !ok {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
@@ -309,12 +309,24 @@ func publishBootstrapAdmissionRecovery(admission *raftadmission.Arbiter, owner *
 		}))
 }
 
+func bootstrapRecoveryReader(st store.MVCCStore, state etcd.RecoveredState) (raftengine.ReceivedSnapshotReader, bool) {
+	if reader := state.SelectedSnapshotReader(); reader != nil {
+		return reader, true
+	}
+	reader, ok := st.(raftengine.ReceivedSnapshotReader)
+	return reader, ok
+}
+
 func loadVerifiedBootstrapPolicy(st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState) (raftbootstrap.PolicyRecord, error) {
 	actual, verified := state.Identity()
 	if !verified || actual != expected {
 		return raftbootstrap.PolicyRecord{}, errors.WithStack(etcd.ErrWALIdentity)
 	}
-	policy, err := kv.LoadAppliedBootstrapPolicy(context.Background(), st, expected.Identity, state.AppliedIndex())
+	reader, ok := bootstrapRecoveryReader(st, state)
+	if !ok {
+		return raftbootstrap.PolicyRecord{}, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	policy, err := kv.LoadAppliedBootstrapPolicyFrom(context.Background(), reader, expected.Identity, state.AppliedIndex())
 	if err != nil {
 		return policy, errors.WithStack(err)
 	}

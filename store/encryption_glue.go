@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/binary"
+	"sync"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
@@ -326,6 +327,65 @@ func WithStorageRegistrationGate(registered StorageRegistered) PebbleStoreOption
 	}
 }
 
+// WithSnapshotWriteFence shares direct-write admission with the authoritative
+// encryption applier. Every group retains admission through its Pebble commit.
+func WithSnapshotWriteFence(cache *encryption.StateCache) PebbleStoreOption {
+	return func(s *pebbleStore) { s.snapshotWriteCache = cache }
+}
+
+// A writer holds applyMu across encoding, staging, and commit. Pin the
+// process-wide storage decision at the first value encoding in that
+// transaction, including metadata encodings and indexed multi-request batches.
+// Private snapshot candidates have their own crypto state and no shared fence.
+type pebbleApplyMutex struct {
+	sync.Mutex
+	pinned *encryption.StateCache
+}
+
+func (m *pebbleApplyMutex) pinStorage(cache *encryption.StateCache) error {
+	if cache == nil || m.pinned != nil {
+		return nil
+	}
+	if err := cache.BeginStorageApply(); err != nil {
+		return errors.WithStack(err)
+	}
+	m.pinned = cache
+	return nil
+}
+
+func (m *pebbleApplyMutex) Unlock() {
+	if m.pinned != nil {
+		m.pinned.EndStorageApply()
+		m.pinned = nil
+	}
+	m.Mutex.Unlock()
+}
+
+// Take snapshot admission after the store locks, matching ExchangeSnapshot.
+// Keep it across the envelope decision, nonce allocation and Pebble commit.
+func (s *pebbleStore) lockWriteDB(cache *encryption.StateCache) error {
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
+	if !cache.BeginSnapshotWrite() {
+		s.dbMu.RUnlock()
+		return errors.WithStack(ErrWriterNotRegistered)
+	}
+	return nil
+}
+
+func (s *pebbleStore) unlockWriteDB(cache *encryption.StateCache) {
+	cache.EndSnapshotWrite()
+	s.dbMu.RUnlock()
+}
+
+func (s *pebbleStore) directSnapshotWriteCache(direct bool) *encryption.StateCache {
+	if direct {
+		return s.snapshotWriteCache
+	}
+	return nil
+}
+
 // resolveEnvelopeEmit folds the cipher-wired / active-DEK / §6.2
 // cutover-gate checks and the Stage 7a-2 §4.1 registration gate into a
 // single decision for encryptForKey. It returns (keyID, true, nil) when
@@ -419,6 +479,9 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 }
 
 func (s *pebbleStore) encryptVersionForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration, tombstone bool, adoptionEpoch uint64) ([]byte, byte, error) {
+	if err := s.applyMu.pinStorage(s.snapshotWriteCache); err != nil {
+		return nil, 0, err
+	}
 	payload, state, err := s.sealValueForKey(pebbleKey, plaintext, expireAt, gateRegistration, tombstone, adoptionEpoch)
 	return payload, state, s.snapshotTailEncryptionError(err)
 }

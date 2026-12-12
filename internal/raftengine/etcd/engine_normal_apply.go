@@ -17,16 +17,17 @@ import (
 // Async execution derives duplicate from the apply actor's ordered cursor,
 // not a stale owner-published applied index. Both paths capture on the owner.
 type normalApplyInput struct {
-	index        uint64
-	entry        raftpb.Entry
-	data         []byte
-	duplicate    bool
-	cutover      RaftCutoverIndex
-	cipher       *encryption.Cipher
-	fsm          StateMachine
-	nativeConfig *raftengine.NativeConfiguration
-	configEpoch  uint64
-	beforeApply  func(raftpb.Entry, []byte) error
+	index          uint64
+	entry          raftpb.Entry
+	data           []byte
+	duplicate      bool
+	replayReceived func([]byte) any
+	cutover        RaftCutoverIndex
+	cipher         *encryption.Cipher
+	fsm            StateMachine
+	nativeConfig   *raftengine.NativeConfiguration
+	configEpoch    uint64
+	beforeApply    func(raftpb.Entry, []byte) error
 }
 
 // normalApplyReceipt is execution's verdict, not a published applied index or
@@ -111,6 +112,9 @@ func (input normalApplyInput) applyNormalEntry() (any, error) {
 			return nil, err
 		}
 		payload = plain
+	}
+	if input.replayReceived != nil {
+		return input.replayReceived(payload), nil
 	}
 	if input.duplicate && !isVolatilePayload(input.fsm, payload) {
 		return nil, nil

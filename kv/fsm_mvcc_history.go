@@ -11,10 +11,11 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
-const raftEncodeMVCCHistory byte = 0x60
+const raftEncodeMVCCHistory = raftengine.MVCCHistoryFrameOpcode
 
 type MVCCHistoryAcknowledgment struct {
 	Replica, PrepareIndex uint64
@@ -195,12 +196,11 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 	if rejection := f.verifyMVCCHistoryCleanupConfiguration(ctx, req); rejection != nil {
 		return rejection
 	}
-	if rejection := f.rejectRetiredMVCCHistoryJob(ctx, opts.JobID); rejection != nil {
-		return rejection
-	}
-	if err := f.prepareMVCCCleanupGuards(ctx, req, &opts); err != nil {
+	guard, err := f.onlineMaintenanceGuard(ctx, req)
+	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
+	opts.OnlineGuard = guard
 	result, err := cleaner.ApplyMVCCCleanupPlan(ctx, opts, plan)
 	if errors.Is(err, store.ErrStaleMVCCCleanupPlan) || isMigrationCleanupOrdinaryApplyError(err) {
 		return errors.WithStack(err)
@@ -209,38 +209,6 @@ func (f *kvFSM) applyMVCCCleanupPlan(ctx context.Context, plan store.MVCCCleanup
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
 	}
 	return result
-}
-
-func (f *kvFSM) prepareMVCCCleanupGuards(ctx context.Context, req *pb.CleanupMigrationRequest, opts *store.CleanupVersionsOptions) error {
-	if req == nil {
-		// The old frame contains no selector or replicated cutover proof.
-		return errors.WithStack(store.ErrMigrationCleanupCutover)
-	}
-	if err := checkCommittedCleanupSelector(req); err != nil {
-		return err
-	}
-	active, err := MigrationVersionRetirementEnabled(ctx, f.store)
-	if err != nil {
-		return err
-	}
-	if active {
-		if err := verifyMigrationVersionCleanupCoverage(ctx, f.store, req); err != nil {
-			return err
-		}
-	}
-	_, opts.Retirement, err = f.prepareMigrationVersionRetirement(ctx, req)
-	if err != nil {
-		return err
-	}
-	if opts.Retirement == nil {
-		return errors.WithStack(store.ErrMigrationCleanupCutover)
-	}
-	guard, err := f.onlineMaintenanceGuard(ctx, req)
-	if err != nil {
-		return err
-	}
-	opts.OnlineGuard = guard
-	return nil
 }
 
 func (f *kvFSM) verifyMVCCHistoryCleanupConfiguration(ctx context.Context, req *pb.CleanupMigrationRequest) any {
@@ -317,7 +285,7 @@ func mvccCleanupApplyOptions(plan store.MVCCCleanupPlan, request []byte, index u
 			MaxVersions: defaultMigrationPromoteMaxVersions, MaxBytes: defaultMigrationPromoteMaxBytes}, nil, nil
 	}
 	req := &pb.CleanupMigrationRequest{}
-	if err := proto.Unmarshal(request, req); err != nil {
+	if err := decodePhysicalCleanupSelection(request, req); err != nil {
 		return store.CleanupVersionsOptions{}, nil, errors.Join(store.ErrStaleMVCCCleanupPlan, err)
 	}
 	if err := validateMVCCHistoryCleanupRequest(req, plan.Hold); err != nil {
@@ -328,6 +296,29 @@ func mvccCleanupApplyOptions(plan store.MVCCCleanupPlan, request []byte, index u
 		return store.CleanupVersionsOptions{}, nil, errors.Join(store.ErrStaleMVCCCleanupPlan, err)
 	}
 	return mvccCleanupOptions(req, index), req, nil
+}
+
+// #1636 hashed the deterministic encoding of fields 1–22 followed by its
+// unknown fields in wire order. Preserve even fields later added to this RPC.
+func decodePhysicalCleanupSelection(raw []byte, req *pb.CleanupMigrationRequest) error {
+	const lastPhysicalCleanupField = 22 // mvcc_history_hold
+	decoder := proto.UnmarshalOptions{Merge: true}
+	for len(raw) > 0 {
+		field, _, n := protowire.ConsumeField(raw)
+		if n < 0 {
+			return errors.WithStack(protowire.ParseError(n))
+		}
+		if field <= lastPhysicalCleanupField {
+			if err := decoder.Unmarshal(raw[:n], req); err != nil {
+				return errors.WithStack(err)
+			}
+		} else {
+			msg := req.ProtoReflect()
+			msg.SetUnknown(append(msg.GetUnknown(), raw[:n]...))
+		}
+		raw = raw[n:]
+	}
+	return nil
 }
 
 func (f *kvFSM) mvccHistoryRetentionLimit(ctx context.Context, limit uint64) (uint64, error) {

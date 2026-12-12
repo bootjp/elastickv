@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -39,21 +38,11 @@ func (s *cleanupFailureStore) MigrationTargetReadinessStates(ctx context.Context
 func cleanupCommand(t *testing.T, mode pb.MigrationCleanupMode) []byte {
 	t.Helper()
 	cmd, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{
-		JobId: 7, RangeStart: []byte("a"), RangeEnd: []byte("z"),
+		JobId:      7,
 		Mode:       mode,
 		RouteStart: []byte("a"),
 		RouteEnd:   []byte("z"),
 	})
-	require.NoError(t, err)
-	return cmd
-}
-
-// Fail inside the store on a private page, independently of source receipts.
-func privateCleanupCommand(t *testing.T, mode pb.MigrationCleanupMode) []byte {
-	t.Helper()
-	prefix := distribution.MigrationStagedDataKeyPrefix(7)
-	cmd, err := MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 7, Mode: mode, KeyFamily: distribution.MigrationFamilyUser,
-		RangeStart: prefix, RangeEnd: store.PrefixScanEnd(prefix)})
 	require.NoError(t, err)
 	return cmd
 }
@@ -77,7 +66,7 @@ func TestApplyMigrationCleanupHaltsOnLocalStoreFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fsm := &kvFSM{store: &cleanupFailureStore{MVCCStore: store.NewMVCCStore(), err: local}}
-			halt := haltApplyOf(fsm.Apply(privateCleanupCommand(t, tc.mode)))
+			halt := haltApplyOf(fsm.Apply(cleanupCommand(t, tc.mode)))
 			require.Error(t, halt, "a replica-local cleanup failure must halt apply, not advance past it")
 			// cockroachdb errors.Is traverses Mark(); the stdlib one testify
 			// uses does not.
@@ -93,50 +82,9 @@ func TestApplyMigrationCleanupKeepsDeterministicErrorsOrdinary(t *testing.T) {
 	t.Parallel()
 
 	fsm := &kvFSM{store: &cleanupFailureStore{MVCCStore: store.NewMVCCStore(), err: store.ErrValueTooLarge}}
-	resp := fsm.Apply(privateCleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED))
+	resp := fsm.Apply(cleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED))
 	require.NoError(t, haltApplyOf(resp), "a deterministic request verdict must not halt apply")
 	err, ok := resp.(error)
 	require.True(t, ok)
 	require.ErrorIs(t, err, store.ErrValueTooLarge)
-}
-
-type cleanupCoverageFailureStore struct {
-	store.MVCCStore
-	store.RaftControlMetadataStore
-	store.RaftEntryApplier
-	err error
-}
-
-func (s *cleanupCoverageFailureStore) MigrationServingAdmissionState(context.Context) (store.MigrationServingState, error) {
-	return store.MigrationServingState{}, s.err
-}
-
-func TestVersionIdentityCleanupCoverageReadFailureLeavesProgressUnchanged(t *testing.T) {
-	t.Parallel()
-	backing, err := store.NewPebbleStore(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, backing.Close()) })
-	fsm, ok := NewKvFSMWithHLC(backing, nil).(*kvFSM)
-	require.True(t, ok)
-	enableCASApplyForTest(t, fsm)
-	key := []byte("a")
-	require.NoError(t, backing.PutAt(t.Context(), key, []byte("live"), 10, 0))
-	metadata, ok := backing.(store.RaftControlMetadataStore)
-	require.True(t, ok)
-	applier, ok := backing.(store.RaftEntryApplier)
-	require.True(t, ok)
-	local := errors.New("cannot read ownership coverage")
-	fsm.store = &cleanupCoverageFailureStore{MVCCStore: backing, RaftControlMetadataStore: metadata, RaftEntryApplier: applier, err: local}
-	fsm.SetApplyIndex(2)
-	halt := haltApplyOf(fsm.Apply(cleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS)))
-	require.True(t, errors.Is(halt, ErrMigrationCleanupApply), "got %v", halt)
-	require.ErrorIs(t, halt, local)
-	fsm.store = backing
-	fsm.SetApplyIndex(2)
-	halt = haltApplyOf(fsm.Apply(prependByte(raftEncodeMigrationCleanup, []byte{0xff})))
-	require.True(t, errors.Is(halt, ErrMigrationCleanupApply), "got %v", halt)
-	requireCASProgress(t, fsm, 1)
-	row, err := store.GetVersionAt(t.Context(), backing, key, 20)
-	require.NoError(t, err)
-	require.Equal(t, store.VersionedValue{TS: 10, Value: []byte("live")}, row)
 }

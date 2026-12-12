@@ -28,14 +28,14 @@ const snapshotEncryptionCrashDirEnv = "ELASTICKV_TEST_SNAPSHOT_ENCRYPTION_CRASH_
 type encryptionPublicationCrashFSM struct {
 	StateMachine
 	raftengine.SnapshotGenerationRestorer
-	raftengine.SnapshotGenerationTailRestorer
+	raftengine.PendingSnapshotTailRestorer
 	afterWAL bool
 }
 
-func (f encryptionPublicationCrashFSM) RestoreRaftSnapshotGenerationTail(
+func (f encryptionPublicationCrashFSM) RestorePendingRaftSnapshotGenerationTail(
 	r io.Reader, index, commit uint64, stamp []byte, apply func(StateMachine) error, complete func() error,
-) error {
-	return f.SnapshotGenerationTailRestorer.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
+) (raftengine.ReceivedSnapshotOwner, error) {
+	return f.PendingSnapshotTailRestorer.RestorePendingRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
 		if f.afterWAL {
 			if err := complete(); err != nil {
 				return err
@@ -143,10 +143,10 @@ func TestSelectedSnapshotEncryptionCrashChild(t *testing.T) {
 	fsm := cfg.StateMachine
 	restorer, ok := fsm.(raftengine.SnapshotGenerationRestorer)
 	require.True(t, ok)
-	tail, ok := fsm.(raftengine.SnapshotGenerationTailRestorer)
+	tail, ok := fsm.(raftengine.PendingSnapshotTailRestorer)
 	require.True(t, ok)
 	crash := encryptionPublicationCrashFSM{StateMachine: fsm, SnapshotGenerationRestorer: restorer,
-		SnapshotGenerationTailRestorer: tail, afterWAL: afterWAL}
+		PendingSnapshotTailRestorer: tail, afterWAL: afterWAL}
 	peer := prepared.peers[0]
 	e := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName),
 		storage: prepared.disk.Storage, persist: prepared.disk.Persist, peers: map[uint64]Peer{peer.NodeID: peer},

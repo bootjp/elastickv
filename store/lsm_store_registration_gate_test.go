@@ -200,8 +200,9 @@ func TestRegistrationGate_PromoteVersionsNeverGated(t *testing.T) {
 		t.Fatalf("expected MigrationPromoter, got %T", f.mvcc)
 	}
 
+	// Job-scoped v3 promotion requires route authority. Exercise the
+	// registration-independent apply path with a jobless, non-alias range.
 	result, err := promoter.PromoteVersions(ctx, PromoteVersionsOptions{
-		JobID:       11,
 		StartKey:    []byte("stage|"),
 		EndKey:      PrefixScanEnd([]byte("stage|")),
 		MaxVersions: 10,

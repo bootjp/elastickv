@@ -2,12 +2,14 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -20,6 +22,13 @@ import (
 
 func TestMVCCProtectedLearnerGenerationRecovery(t *testing.T) {
 	checkMVCCProtectedLearnerGeneration(t, t.TempDir(), "")
+}
+
+func TestMVCCProtectedLearnerAdmissionAbortReopens(t *testing.T) {
+	root := t.TempDir()
+	checkMVCCProtectedLearnerGeneration(t, root, "reject-admission")
+	checkMVCCProtectedLearnerGeneration(t, root, "verify")
+	checkMVCCProtectedLearnerGeneration(t, root, "verify")
 }
 
 func TestMVCCProtectedLearnerRestartsAfterPromotedSnapshot(t *testing.T) {
@@ -97,13 +106,14 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify,
 		kv.WithRaftBootstrapIdentity(intent.Identity.Cluster, intent.Identity.Group))
 	var recovered atomic.Uint64
+	rejected := errors.New("reject selected generation at protected admission")
 	cfg := OpenConfig{GroupID: request.Group, NodeID: request.Peer, LocalID: "n2", LocalAddress: member.Address,
 		Peers: []Peer{{NodeID: original.ID, ID: "n1", Address: original.Address},
 			{NodeID: member.ID, ID: "n2", Address: member.Address, Suffrage: SuffrageLearner}},
 		DataDir: dir, StateMachine: fsm, JoinAsLearner: true, directoryOwnership: owner, mvccWALJournal: recovery.journal,
 		peerMVCCAuth: learner, NativeIdentity: &id, NativeAdmission: fixtureNativeAdmission{},
 		RecoveredAdmission: func(state RecoveredState) error {
-			return recordProtectedLearnerConfiguration(ctx, state, st, id, &recovered)
+			return recordProtectedLearnerConfiguration(ctx, state, st, id, &recovered, mode, rejected)
 		}}
 	if mode == "" {
 		snapDir := filepath.Join(dir, snapDirName)
@@ -134,6 +144,12 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 			require.NoError(t, engine.Close())
 		}
 	}()
+	if mode == "reject-admission" {
+		submitProtectedLearnerFixtureSnapshot(t, engine, source, floor, member, request, leader, false)
+		checkRejectedAdmission(t, engine, st, dir, request.Minimum, rejected)
+		engine = nil
+		return
+	}
 	verifyProtectedLearnerFixtureInstall(t, engine, recovery, &recovered, dir, mode, source, floor, member, request, leader)
 	if mode == "verify" {
 		openProtectedMVCCFixture(t, leaderDir, false)
@@ -160,15 +176,47 @@ func checkMVCCProtectedLearnerGeneration(t *testing.T, root, mode string) {
 	}
 }
 
-func recordProtectedLearnerConfiguration(ctx context.Context, state RecoveredState, st store.MVCCStore, id WALIdentity, recovered *atomic.Uint64) error {
+func checkRejectedAdmission(t *testing.T, engine *Engine, st store.MVCCStore, dir string, commit uint64, rejected error) {
+	t.Helper()
+	select {
+	case <-engine.Done():
+	case <-time.After(15 * time.Second):
+		t.Fatal("protected admission did not reject the received generation")
+	}
+	require.ErrorIs(t, engine.Err(), rejected)
+	require.Zero(t, engine.AppliedIndex())
+	require.True(t, engine.ReadinessState().Restoring)
+	require.NoDirExists(t, filepath.Join(dir, atomicdir.SnapshotGenerationSwapDir))
+	require.NoDirExists(t, filepath.Join(dir, mvccReceivedWALDir))
+	assertReceivedStoreFenced(t, st, commit)
+	require.ErrorIs(t, engine.Close(), rejected)
+}
+
+func recordProtectedLearnerConfiguration(ctx context.Context, state RecoveredState, st store.MVCCStore, id WALIdentity, recovered *atomic.Uint64, mode string, rejected error) error {
 	if _, _, waiting := state.WaitingMVCCLearner(); waiting {
 		return nil
 	}
-	checked, err := kv.LoadAppliedBootstrapPolicy(ctx, st, id.Identity, state.AppliedIndex())
-	if err == nil {
-		recovered.Store(checked.LastConfigurationIndex)
+	reader := state.SelectedSnapshotReader()
+	if reader == nil {
+		var ok bool
+		reader, ok = st.(raftengine.ReceivedSnapshotReader)
+		if !ok {
+			return store.ErrNotSupported
+		}
+	} else {
+		if _, err := st.GetAt(ctx, []byte("key"), 1); err == nil {
+			return errors.New("public store opened before protected admission")
+		}
 	}
-	return err
+	checked, err := kv.LoadAppliedBootstrapPolicyFrom(ctx, reader, id.Identity, state.AppliedIndex())
+	if err != nil {
+		return err
+	}
+	if mode == "reject-admission" && state.SelectedSnapshotReader() != nil {
+		return rejected
+	}
+	recovered.Store(checked.LastConfigurationIndex)
+	return nil
 }
 
 func verifyingProtectedLearnerPowerCut(mode string) bool {

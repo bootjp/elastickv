@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/s3keys"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -13,6 +15,50 @@ import (
 )
 
 const v4AliasBracket = uint64(distribution.MigrationFamilyLegacyListMetaDelta)
+
+func TestMigrationV4PublicFamilyValues(t *testing.T) {
+	for _, tc := range []struct {
+		key    string
+		family uint32
+	}{
+		{"!lst|delta|plain", distribution.MigrationFamilyListMetaDelta},
+		{"!ddb|seal|plain", distribution.MigrationFamilyDynamoSnapshotSeal},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			key := []byte(tc.key)
+			require.NoError(t, validatePublicMutationKey(key))
+			require.Equal(t, key, kv.RouteOwnershipKey(key))
+			st := store.NewMVCCStore()
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			require.NoError(t, st.PutAt(t.Context(), key, []byte("public"), 20, 0))
+			p := v4OpenRangeFixture(t, key, store.PrefixScanEnd(key))
+			user, _, _ := exportManifestFixture(t, st, p, distribution.MigrationFamilyUser, 4)
+			require.Empty(t, user.OrderedEvents.Events)
+			page, _, seal := exportManifestFixture(t, st, p, tc.family, 4)
+			require.True(t, page.Terminal)
+			require.EqualValues(t, 1, seal.EventCount)
+			require.Len(t, page.OrderedEvents.Events, 1)
+			require.Equal(t, key, page.OrderedEvents.Events[0].RawKey)
+			require.Equal(t, []byte("public"), page.OrderedEvents.Events[0].Payload)
+		})
+	}
+}
+
+func TestMigrationV4PublicChunkBlobBlocksEveryBracket(t *testing.T) {
+	for _, key := range [][]byte{[]byte("!s3|chunkblob|plain"), s3keys.ChunkBlobKey([32]byte{1})} {
+		require.NoError(t, validatePublicMutationKey(key))
+		require.Equal(t, key, kv.RouteOwnershipKey(key))
+		st := store.NewMVCCStore()
+		t.Cleanup(func() { require.NoError(t, st.Close()) })
+		require.NoError(t, st.PutAt(t.Context(), key, []byte("public"), 20, 0))
+		p := v4OpenRangeFixture(t, key, store.PrefixScanEnd(key))
+		for _, checkpoint := range p.Job.BracketProgress {
+			d, err := deriveMigrationV4Descriptor(p, checkpoint.BracketID)
+			require.ErrorIs(t, err, errV4Authority)
+			require.Nil(t, d)
+		}
+	}
+}
 
 func v4OpenFixture(t *testing.T) *migrationV4OpenProof {
 	t.Helper()
@@ -24,8 +70,12 @@ func v4OpenRangeFixture(t *testing.T, start, end []byte) *migrationV4OpenProof {
 	r := distribution.RouteDescriptor{RouteID: 3, ParentRouteID: 1, GroupID: 7, State: distribution.RouteStateWriteFenced, Start: start, End: end}
 	hash, err := distribution.OwnershipPartitionDescriptorHash(r)
 	require.NoError(t, err)
-	plan, err := distribution.PlanMigrationBrackets(r.Start, r.End)
+	manifest, err := distribution.PlanMigrationV4Manifest(start, end)
 	require.NoError(t, err)
+	var plan []distribution.MigrationBracket
+	for _, entry := range manifest.Entries() {
+		plan = append(plan, entry.MigrationBracket)
+	}
 	j := distribution.SplitJob{JobID: 5, SourceGroupID: 7, TargetGroupID: 8, SourceRouteID: 1, WorkingSourceRouteID: 3, SplitKey: r.Start,
 		Phase: distribution.SplitJobPhaseDeltaCopy, FenceTS: 30, FenceCatalogVersion: 6, PostFenceDrainCompleted: true,
 		BracketProgress: distribution.SplitJobBracketProgressForPlan(plan, distribution.SplitJobExportPhaseDeltaCopy)}
@@ -43,6 +93,7 @@ func v4OpenRangeFixture(t *testing.T, start, end []byte) *migrationV4OpenProof {
 	src := hold(j.SourceGroupID, 1, r.Start, r.End)
 	dst := hold(j.TargetGroupID, 2, staged, store.PrefixScanEnd(staged))
 	return &migrationV4OpenProof{Job: j, Route: r, Owner: o, SourceHold: src, TargetHold: dst, Binding: &migrationV4FenceBinding{
+		ManifestDigest: manifest.Digest(), DrainedBracketID: uint64(distribution.MigrationFamilyTxnLock),
 		JobID: 5, CatalogVersion: 6, Cut: 30, Generation: o.Generation, RouteHash: hash, SourceHoldID: migrationV4HoldID(src), TargetHoldID: migrationV4HoldID(dst)}}
 }
 
@@ -118,6 +169,8 @@ func TestMigrationV4AuthorityRejectsUnboundProof(t *testing.T) {
 		"other job hold":            func(p *migrationV4OpenProof) { p.TargetHold.Source.JobID++ },
 		"unknown family":            func(p *migrationV4OpenProof) { p.Job.BracketProgress[0].Family = 999 },
 		"missing bracket":           func(p *migrationV4OpenProof) { p.Job.BracketProgress = p.Job.BracketProgress[1:] },
+		"foreign manifest":          func(p *migrationV4OpenProof) { p.Binding.ManifestDigest[0]++ },
+		"missing lock drain":        func(p *migrationV4OpenProof) { p.Binding.DrainedBracketID = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := v4OpenFixture(t)

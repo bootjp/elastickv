@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -14,23 +15,30 @@ func TestKVFSMReservedOpcodesAreDistinct(t *testing.T) {
 	t.Parallel()
 
 	opcodes := map[string]byte{
-		"single":                raftEncodeSingle,
-		"batch":                 raftEncodeBatch,
-		"hlc lease":             raftEncodeHLCLease,
-		"migration import":      raftEncodeMigrationImport,
-		"migration promote":     raftEncodeMigrationPromote,
-		"migration retire":      raftEncodeMigrationRetire,
-		"migration cleanup":     raftEncodeMigrationCleanup,
-		"backup":                raftEncodeBackup,
-		"read watermark":        raftEncodeWatermarkAdvance,
-		"target readiness":      raftEncodeTargetReadiness,
-		"replicated backup":     raftEncodeReplicatedBackup,
-		"commit-ts fence":       raftEncodeCommitTSFenceActivation,
-		"two-group prepare":     raftEncodeTwoGroupPrepare,
-		"two-group terminal":    raftEncodeTwoGroupTerminal,
-		"ttl-inline capability": raftEncodeTTLInlineCapability,
+		"v4 source retirement":    raftengine.RetireV4SourceBracketOpcode,
+		"mvcc history":            raftEncodeMVCCHistory,
+		"mvcc activation":         raftEncodeMVCCActivation,
+		"mvcc promotion":          raftEncodeMVCCPromotion,
+		"mvcc learner completion": raftEncodeMVCCLearnerCompletion,
+		"single":                  raftEncodeSingle,
+		"batch":                   raftEncodeBatch,
+		"hlc lease":               raftEncodeHLCLease,
+		"migration import":        raftEncodeMigrationImport,
+		"migration promote":       raftEncodeMigrationPromote,
+		"migration retire":        raftEncodeMigrationRetire,
+		"migration cleanup":       raftEncodeMigrationCleanup,
+		"backup":                  raftEncodeBackup,
+		"read watermark":          raftEncodeWatermarkAdvance,
+		"target readiness":        raftEncodeTargetReadiness,
+		"replicated backup":       raftEncodeReplicatedBackup,
+		"commit-ts fence":         raftEncodeCommitTSFenceActivation,
+		"two-group prepare":       raftEncodeTwoGroupPrepare,
+		"two-group terminal":      raftEncodeTwoGroupTerminal,
+		"ttl-inline capability":   raftEncodeTTLInlineCapability,
 	}
 	owner := make(map[byte]string, len(opcodes))
+	require.Equal(t, byte(0x67), raftengine.RetireV4SourceBracketOpcode)
+	require.Equal(t, byte(7), raftengine.RetireV4SourceBracketOpcode&7, "invalid bare protobuf wire type")
 	for name, op := range opcodes {
 		require.Falsef(t, op >= fsmwire.OpEncryptionMin && op <= fsmwire.OpEncryptionMax,
 			"%s opcode 0x%02x is inside the encryption range", name, op)

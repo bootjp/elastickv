@@ -31,6 +31,11 @@ func TestNoJournalPipelineRejectsKVSnapshotBeforeWALAppend(t *testing.T) {
 	pipeline := &engineStoragePipeline{}
 	plan := &pipelineSnapshotPlan{env: pipelineConfigurationEnvironment{fsm: fsm}}
 	require.ErrorIs(t, pipeline.savePipelineReceivedSnapshot(plan), errMVCCSnapshotGenerationRequired)
+	plan.env.fsm = struct {
+		StateMachine
+		raftengine.PendingSnapshotTailRestorer
+	}{fsm, testutil.RequireType[raftengine.PendingSnapshotTailRestorer](t, fsm)}
+	require.ErrorIs(t, pipeline.savePipelineReceivedSnapshot(plan), errMVCCSnapshotGenerationRequired)
 }
 
 func TestReceivedSnapshotCandidateEncryption(t *testing.T) {
@@ -185,7 +190,7 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	value, err := encryption.DecodeRegistryValue(row)
 	require.NoError(t, err)
 	require.Equal(t, uint16(1), value.LastSeenLocalEpoch)
-	require.NoError(t, e.restoreReceivedVolatileTail(rd))
+	require.NoError(t, e.restoreReceivedVolatileTail(rd, nil))
 	require.Zero(t, observer.writes, "the live duplicate pass must skip committed data entries")
 	after, present, err := registry.GetRegistryRow(encryption.RegistryKey(3, 1))
 	require.NoError(t, err)

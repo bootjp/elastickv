@@ -21,75 +21,40 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-func TestActivatedHistoryPromotionRPCUsesLogicalOrder(t *testing.T) {
+func TestActivatedHistoryPromotionRPCRejectsBeforeMutation(t *testing.T) {
 	ctx := t.Context()
-	server, st, proposer, conf := activatedHistoryRPC(t)
+	server, st, proposer, _ := activatedHistoryRPC(t)
 	const job = 7
 	const floor = 1 << 56
-	source := store.OnlineMigrationSession{
-		Version: store.OnlineMigrationVersion, Identity: historyRPCSource(job), StartIndex: 8, LastIndex: 8,
-		ConfigurationIndex: conf.Index, RouteStart: []byte("a"), RouteEnd: []byte("z"),
-	}
-	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, 12, func(tx context.Context) error {
-		return store.PrepareOnlineMigrationTarget(tx, st, source, conf.Index, func([]byte) bool { return false })
-	}))
-	source.Sealed = true
-	require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, st).ApplyRaftEntry(ctx, 13, func(tx context.Context) error {
-		return store.ReadyOnlineMigrationTarget(tx, st, source, conf.Index, 0)
-	}))
-	proposer.index = 13
-
 	staged := distribution.MigrationStagedDataKey(job, []byte("a"))
 	require.NoError(t, st.PutAt(ctx, staged, []byte("old"), 1, 0))
 	require.NoError(t, st.DeleteAt(ctx, staged, floor))
-	require.NoError(t, st.PutAt(ctx, distribution.MigrationStagedDataKey(job, []byte("a\x00")), []byte("extension"), 2, 0))
+	extension := distribution.MigrationStagedDataKey(job, []byte("a\x00"))
+	require.NoError(t, st.PutAt(ctx, extension, []byte("extension"), 2, 0))
 	req := &pb.PromoteStagedVersionsRequest{JobId: job, MaxVersions: 2}
 	client := historyRPCClient(t, server)
 	proposals := proposer.calls
-	runtime := testutil.RequireType[*reclamationReplica](t, server.leader)
-	runtime.ReadErr = raftengine.ErrLeadershipLost
-	_, err := client.PromoteStagedVersions(ctx, req)
-	require.Equal(t, codes.Unavailable, status.Code(err))
+	for range 2 {
+		reply, err := client.PromoteStagedVersions(ctx, req)
+		require.Nil(t, reply)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.ErrorContains(t, err, store.ErrLegacyAliasMigration.Error())
+	}
 	require.Equal(t, proposals, proposer.calls)
-	runtime.ReadErr = nil
-
-	first, err := client.PromoteStagedVersions(ctx, req)
-	require.NoError(t, err)
-	require.False(t, first.GetDone())
-	require.Equal(t, uint64(2), first.GetPromotedRows())
-	require.NotEmpty(t, first.GetNextCursor())
-	retainer := testutil.RequireType[store.MVCCHistoryRetainer](t, st)
-	hold, _, present, err := retainer.ReadMVCCHistoryHold(ctx)
-	require.NoError(t, err)
-	require.True(t, present)
-	require.Equal(t, source.Identity, hold.Source)
-	require.EqualValues(t, 1, hold.Floor)
-
-	value, err := st.GetAt(ctx, []byte("a"), 1)
+	value, err := st.GetAt(ctx, staged, 1)
 	require.NoError(t, err)
 	require.Equal(t, []byte("old"), value)
-	_, err = st.GetAt(ctx, []byte("a\x00"), floor)
+	_, err = st.GetAt(ctx, staged, floor)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
-
-	// The real runner starts with an empty cursor when it resumes promotion.
-	require.NoError(t, promoteSplitJobTarget(ctx, client, distribution.SplitJob{JobID: job}))
-	_, _, present, err = retainer.ReadMVCCHistoryHold(ctx)
-	require.NoError(t, err)
-	require.False(t, present)
-	value, err = st.GetAt(ctx, []byte("a\x00"), floor)
+	value, err = st.GetAt(ctx, extension, floor)
 	require.NoError(t, err)
 	require.Equal(t, []byte("extension"), value)
-
-	req.Cursor = first.GetNextCursor()
-	proposals = proposer.calls
-	retried, err := client.PromoteStagedVersions(ctx, req)
+	_, _, held, err := testutil.RequireType[store.MVCCHistoryRetainer](t, st).ReadMVCCHistoryHold(ctx)
 	require.NoError(t, err)
-	require.True(t, retried.GetDone())
-	require.Zero(t, retried.GetPromotedRows())
-	require.Equal(t, proposals, proposer.calls)
+	require.False(t, held)
 }
 
-func TestActivatedHistoryCleanupRPCUsesConfirmedHold(t *testing.T) {
+func TestActivatedHistoryCleanupRPCRejectsBeforeHoldOrProgress(t *testing.T) {
 	ctx := t.Context()
 	server, st, proposer, conf := activatedHistoryRPC(t)
 	const floor = 1 << 56
@@ -107,26 +72,60 @@ func TestActivatedHistoryCleanupRPCUsesConfirmedHold(t *testing.T) {
 	client := historyRPCClient(t, server)
 	retainer := testutil.RequireType[store.MVCCHistoryRetainer](t, st)
 
-	first, err := cleanupSplitMigration(ctx, client, req)
+	opts := store.ExportVersionsOptions{StartKey: req.RangeStart, EndKey: req.RangeEnd, ReadTS: floor, MaxVersions: 10}
+	before, err := st.ExportVersions(ctx, opts)
 	require.NoError(t, err)
-	require.False(t, first.GetDone())
-	require.Equal(t, uint64(1), first.GetDeletedRows())
-	require.NotEmpty(t, first.GetNextCursor())
-	req.Cursor = first.GetNextCursor()
-	req.MaxCommitTs = 1
-	_, err = cleanupSplitMigration(ctx, client, req)
-	require.Equal(t, codes.Aborted, status.Code(err))
-	req.MaxCommitTs = floor
-	old, _, present, err := retainer.ReadMVCCHistoryHold(ctx)
+	require.Len(t, before.Versions, 4)
+	calls := proposer.calls
+	applied := testutil.RequireType[raftengine.AppliedIndexReader](t, st)
+	index, present, err := applied.LastAppliedIndex()
 	require.NoError(t, err)
 	require.True(t, present)
-	require.EqualValues(t, floor, old.Floor)
-	require.Equal(t, req.JobId, old.Source.JobID)
-	require.Equal(t, req.RangeStart, old.Start)
-	require.Equal(t, req.RangeEnd, old.End)
+	for range 2 { // Retrying the same page must hit the same admission gate.
+		resp, err := cleanupSplitMigration(ctx, client, req)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.ErrorContains(t, err, store.ErrMigrationCleanupCutover.Error())
+		require.Nil(t, resp)
+		require.Equal(t, calls, proposer.calls)
+		_, marks, held, err := retainer.ReadMVCCHistoryHold(ctx)
+		require.NoError(t, err)
+		require.False(t, held)
+		require.Equal(t, store.MVCCHistoryWatermarks{Committed: floor}, marks)
+		got, present, err := applied.LastAppliedIndex()
+		require.NoError(t, err)
+		require.True(t, present)
+		require.Equal(t, index, got)
+		after, err := st.ExportVersions(ctx, opts)
+		require.NoError(t, err)
+		require.Equal(t, before.Versions, after.Versions)
+	}
+}
 
-	// The runner must rebind its voter barrier before this bracket can
-	// rebuild the hold. The already-deleted row stays deleted.
+func TestActivatedHistoryHoldRebindAndRelease(t *testing.T) {
+	ctx := t.Context()
+	server, st, proposer, conf := activatedHistoryRPC(t)
+	const floor = 1 << 56
+	testutil.RequireType[store.RetentionController](t, st).SetMinRetainedTS(floor)
+	retainer := testutil.RequireType[store.MVCCHistoryRetainer](t, st)
+	want := store.MVCCHistoryHold{Source: historyRPCSource(7), Start: []byte("a"), End: []byte("b")}
+	old, err := server.acquireMigrationHistoryHold(ctx, want, conf.Index)
+	require.NoError(t, err)
+	require.EqualValues(t, floor, old.Floor)
+	require.Equal(t, want.Source, old.Source)
+	require.Equal(t, want.Start, old.Start)
+	require.Equal(t, want.End, old.End)
+	require.Equal(t, conf.Index, old.ConfigurationIndex)
+	current, marks, present, err := retainer.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, old, current)
+	require.Equal(t, store.MVCCHistoryWatermarks{Committed: floor}, marks)
+
+	other := want
+	other.End = []byte("c")
+	_, err = server.acquireMigrationHistoryHold(ctx, other, conf.Index)
+	require.ErrorIs(t, err, store.ErrStaleMVCCHistoryHold)
+
 	conf.Index = proposer.index + 1
 	proposer.index = conf.Index
 	runtime := testutil.RequireType[*reclamationReplica](t, server.leader)
@@ -134,46 +133,30 @@ func TestActivatedHistoryCleanupRPCUsesConfirmedHold(t *testing.T) {
 	require.NoError(t, testutil.RequireType[raftengine.NamespaceConfigurationAware](t, proposer.fsm).
 		RecordAppliedNamespaceConfiguration(conf.Index, conf.Voters))
 	server.migrationProposer = historyRPCProposer{applyingMigrationProposer: proposer, conf: conf}
-	_, err = cleanupSplitMigration(ctx, client, req)
-	require.Equal(t, codes.Aborted, status.Code(err))
-	req.ExpectedConfigurationIndex = conf.Index
+	calls := proposer.calls
+	_, err = server.acquireMigrationHistoryHold(ctx, want, old.ConfigurationIndex)
+	require.ErrorIs(t, err, kv.ErrMigrationConfigurationChanged)
+	require.Equal(t, calls, proposer.calls)
 
-	resumed, err := cleanupSplitMigration(ctx, client, req)
+	rebuilt, err := server.acquireMigrationHistoryHold(ctx, want, conf.Index)
 	require.NoError(t, err)
-	require.False(t, resumed.GetDone())
-	require.EqualValues(t, 1, resumed.GetDeletedRows())
-	rebuilt, _, present, err := retainer.ReadMVCCHistoryHold(ctx)
-	require.NoError(t, err)
-	require.True(t, present)
 	require.Greater(t, rebuilt.PrepareIndex, old.PrepareIndex)
 	require.Equal(t, conf.Index, rebuilt.ConfigurationIndex)
+	require.Equal(t, old.Floor, rebuilt.Floor)
 	require.NoError(t, server.releaseCompletedMigrationHistoryHold(ctx, old))
-	current, _, present, err := retainer.ReadMVCCHistoryHold(ctx)
+	current, _, present, err = retainer.ReadMVCCHistoryHold(ctx)
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, rebuilt, current)
 
-	req.Cursor = resumed.GetNextCursor()
-	last, err := cleanupSplitMigration(ctx, client, req)
-	require.NoError(t, err)
-	require.True(t, last.GetDone())
-	require.Equal(t, uint64(1), last.GetDeletedRows())
-	retried, err := cleanupSplitMigration(ctx, client, req)
-	require.NoError(t, err)
-	require.True(t, retried.GetDone())
-	require.Zero(t, retried.GetDeletedRows())
+	require.NoError(t, server.releaseCompletedMigrationHistoryHold(ctx, rebuilt))
+	require.NoError(t, server.releaseCompletedMigrationHistoryHold(ctx, rebuilt))
 	_, _, present, err = retainer.ReadMVCCHistoryHold(ctx)
 	require.NoError(t, err)
 	require.False(t, present)
-	req.RangeStart, req.RangeEnd, req.Cursor = []byte("b"), []byte("c"), nil
-	next, err := cleanupSplitMigration(ctx, client, req)
-	require.NoError(t, err)
-	require.True(t, next.GetDone())
-	_, err = st.GetAt(ctx, []byte("a"), floor)
-	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
-func TestActivatedHistoryCleanupRPCRespectsActiveRead(t *testing.T) {
+func TestActivatedHistoryHoldRespectsLearnerActiveRead(t *testing.T) {
 	ctx := t.Context()
 	server, st, proposer, conf := activatedHistoryRPC(t)
 	leader := testutil.RequireType[*reclamationReplica](t, server.leader)
@@ -203,27 +186,28 @@ func TestActivatedHistoryCleanupRPCRespectsActiveRead(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("current"), 10, 0))
 	pin := tracker.Pin(1)
 	defer pin.Release()
-	client := historyRPCClient(t, server)
-	req := &pb.CleanupMigrationRequest{
-		JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
-		KeyFamily: distribution.MigrationFamilyUser, RangeStart: []byte("a"), RangeEnd: []byte("b"),
-		RouteStart: []byte("a"), RouteEnd: []byte("b"),
-	}
-	_, err := client.CleanupMigration(ctx, req)
-	require.Equal(t, codes.Aborted, status.Code(err))
+	want := store.MVCCHistoryHold{Source: historyRPCSource(7), Start: []byte("a"), End: []byte("b")}
+	_, err := server.acquireMigrationHistoryHold(ctx, want, conf.Index)
+	require.ErrorIs(t, err, store.ErrStaleMVCCHistoryHold)
 	require.Zero(t, testutil.RequireType[store.RetentionController](t, st).MinRetainedTS())
 	value, err := st.GetAt(ctx, []byte("a"), 1)
 	require.NoError(t, err)
 	require.Equal(t, []byte("old"), value)
-	_, _, held, err := testutil.RequireType[store.MVCCHistoryRetainer](t, st).ReadMVCCHistoryHold(ctx)
+	retainer := testutil.RequireType[store.MVCCHistoryRetainer](t, st)
+	_, _, held, err := retainer.ReadMVCCHistoryHold(ctx)
 	require.NoError(t, err)
 	require.False(t, held)
 
 	pin.Release()
-	reply, err := client.CleanupMigration(ctx, req)
+	hold, err := server.acquireMigrationHistoryHold(ctx, want, conf.Index)
 	require.NoError(t, err)
-	require.True(t, reply.GetDone())
-	require.EqualValues(t, 1, reply.GetDeletedRows())
+	require.EqualValues(t, 10, hold.Floor)
+	current, marks, held, err := retainer.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.True(t, held)
+	require.Equal(t, hold, current)
+	require.Equal(t, store.MVCCHistoryWatermarks{Committed: 10}, marks)
+	require.NoError(t, server.releaseCompletedMigrationHistoryHold(ctx, hold))
 }
 
 func historyRPCSource(job uint64) store.MigrationCaptureIdentity {

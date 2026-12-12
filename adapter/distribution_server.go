@@ -1029,6 +1029,12 @@ func (s *DistributionServer) StartSplitMigration(ctx context.Context, req *pb.St
 	if err != nil {
 		return nil, err
 	}
+	// Every V3 export plan includes the legacy list alias bracket. Even an
+	// empty bracket needs a seal from both groups before it can be promoted.
+	// Check the promotion protocol before giving the runner a durable job.
+	if err := store.CheckMigrationPromotion(job.JobID); err != nil {
+		return nil, grpcStatusErrorf(codes.FailedPrecondition, "cannot start split migration from group %d to group %d: %v", job.SourceGroupID, job.TargetGroupID, err)
+	}
 	if err := s.createSplitJobViaCoordinator(ctx, snapshot.ReadTS, job); err != nil {
 		return nil, err
 	}

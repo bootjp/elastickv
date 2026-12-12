@@ -1033,7 +1033,7 @@ func TestInternalCleanupMigrationRejectsWhenOpcodeGateClosed(t *testing.T) {
 	require.Zero(t, proposer.calls)
 }
 
-func TestCleanupMigrationRejectsLegacyHoldWireBeforeProposal(t *testing.T) {
+func TestCleanupMigrationRejectsMixedHoldAndMetadataBeforeProposal(t *testing.T) {
 	t.Parallel()
 	st := store.NewMVCCStore()
 	proposer := &applyingMigrationProposer{fsm: kv.NewKvFSMWithHLC(st, nil)}
@@ -1050,7 +1050,7 @@ func TestCleanupMigrationRejectsLegacyHoldWireBeforeProposal(t *testing.T) {
 		var decoded pb.CleanupMigrationRequest
 		require.NoError(t, proto.Unmarshal(append(wire, legacyHold...), &decoded))
 		require.Equal(t, group, decoded.GetExpectedSourceGroupId())
-		require.Empty(t, decoded.GetMvccHistoryHold())
+		require.Equal(t, []byte("{}"), decoded.GetMvccHistoryHold())
 		resp, err := i.CleanupMigration(t.Context(), &decoded)
 		require.Nil(t, resp)
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -1071,6 +1071,25 @@ func TestCleanupMigrationRejectsNilBeforeProposal(t *testing.T) {
 	response, err := i.CleanupMigration(t.Context(), nil)
 	require.Nil(t, response)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestPhysicalCleanupRPCRejectsBeforeHistoryHold(t *testing.T) {
+	server, st, proposer, conf := activatedHistoryRPC(t)
+	before := proposer.calls
+	client := historyRPCClient(t, server)
+	_, err := client.CleanupMigration(t.Context(), &pb.CleanupMigrationRequest{
+		JobId: 7, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
+		RangeStart: []byte("n"), RangeEnd: []byte("p"), KeyFamily: distribution.MigrationFamilyUser,
+		RequireConfigurationIndex: true, ExpectedConfigurationIndex: conf.Index,
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, store.ErrMigrationCleanupCutover.Error())
+	require.Equal(t, before, proposer.calls)
+	retainer, ok := st.(store.MVCCHistoryRetainer)
+	require.True(t, ok)
+	_, _, present, err := retainer.ReadMVCCHistoryHold(t.Context())
+	require.NoError(t, err)
+	require.False(t, present)
 }
 
 func TestCleanupMigrationRefusesLegacyAliasBeforeProposal(t *testing.T) {

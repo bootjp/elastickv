@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -73,6 +74,53 @@ func TestMigrationV4RoundTrip(t *testing.T) {
 		out := msg.ProtoReflect().New().Interface()
 		if err := UnmarshalMigrationV4(v4TestWire(t, msg), out); err != nil || !pb.Equal(msg, out) {
 			t.Fatalf("%T round trip: %v, got %v", msg, err, out)
+		}
+	}
+}
+
+func TestMigrationV4RetireSourceBracketWire(t *testing.T) {
+	digest := bytes.Repeat([]byte{1}, sha256.Size)
+	request := &MigrationV4RetireSourceBracketRequest{SourceGroupId: 1, JobId: 7, BracketId: 3, SourceLineage: digest,
+		HeaderDigest: digest, ManifestDigest: digest, ActivationDigest: digest, ReceiptDigest: digest}
+	check := func(raw []byte, valid bool) {
+		t.Helper()
+		var decoded MigrationV4RetireSourceBracketRequest
+		err := UnmarshalMigrationV4(raw, &decoded)
+		if (err == nil) != valid {
+			t.Fatalf("unexpected decode verdict for %x: %v", raw, err)
+		}
+	}
+	canonical := v4TestWire(t, request)
+	check(canonical, true)
+	_, _, size := protowire.ConsumeField(canonical)
+	check(append(bytes.Clone(canonical), canonical[:size]...), false)
+	check(append(bytes.Clone(canonical[size:]), canonical[:size]...), false)
+	check(protowire.AppendVarint(protowire.AppendTag(bytes.Clone(canonical), 219, protowire.VarintType), 1), false)
+	check(make([]byte, MaxMigrationV4RetirementBytes+1), false)
+	for _, mutate := range []func(*MigrationV4RetireSourceBracketRequest){
+		func(m *MigrationV4RetireSourceBracketRequest) { m.JobId = 0 },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.SourceGroupId = 0 },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.BracketId = 0 },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.SourceLineage = make([]byte, sha256.Size) },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.ReceiptDigest = digest[:31] },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.HeaderDigest = nil },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.ActivationDigest = digest[:1] },
+		func(m *MigrationV4RetireSourceBracketRequest) { m.ManifestDigest = nil },
+	} {
+		invalid := pb.CloneOf(request)
+		mutate(invalid)
+		check(v4TestWire(t, invalid), false)
+	}
+	id := strings.Repeat("ab", sha256.Size)
+	for _, tc := range []struct {
+		id    string
+		epoch uint64
+		valid bool
+	}{{id, 2, true}, {id, 0, false}, {"", 2, false}, {"broken", 2, false}, {strings.ToUpper(id), 2, false}} {
+		raw := v4TestWire(t, &MigrationV4RetireSourceBracketResult{RetirementId: tc.id, Epoch: tc.epoch})
+		err := UnmarshalMigrationV4(raw, new(MigrationV4RetireSourceBracketResult))
+		if (err == nil) != tc.valid {
+			t.Fatalf("retirement result %q, epoch %d: %v", tc.id, tc.epoch, err)
 		}
 	}
 }
@@ -203,22 +251,25 @@ func TestMigrationV4HistoricalCollisions(t *testing.T) {
 }
 
 func TestMigrationHistoricalWireNumbersPreserved(t *testing.T) {
-	request := &CleanupMigrationRequest{}
-	if err := pb.Unmarshal([]byte{0xb0, 0x01, 1}, request); err != nil || request.GetExpectedSourceGroupId() != 1 {
-		t.Fatalf("source group field 22: %v, %d", err, request.GetExpectedSourceGroupId())
-	}
-	response := &CleanupMigrationResponse{}
-	if err := pb.Unmarshal([]byte{0x32, 1, 'x'}, response); err != nil || response.GetRetirementId() != "x" {
-		t.Fatalf("retirement field 6: %v, %q", err, response.GetRetirementId())
-	}
-	probe := &ProbeMigrationStateRequest{}
-	if err := pb.Unmarshal([]byte{0x10, 11, 0xca, 1, 1, 'x'}, probe); err != nil ||
-		probe.GetKind() != MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_RECLAIM_RETIRED_VERSIONS || probe.GetRetirementId() != "x" {
-		t.Fatalf("reclaim probe fields: %v, %v, %q", err, probe.GetKind(), probe.GetRetirementId())
-	}
-	probeResponse := &ProbeMigrationStateResponse{}
-	if err := pb.Unmarshal([]byte{0x80, 1, 1}, probeResponse); err != nil || !probeResponse.GetVersionAdoptionActive() {
-		t.Fatalf("adoption field 16: %v, %t", err, probeResponse.GetVersionAdoptionActive())
+	// Literal history-hold messages from the schema at c058eb4c7 (#1636).
+	for _, tc := range []struct {
+		wire []byte
+		want pb.Message
+	}{
+		{[]byte{0xb2, 1, 1, 'x'}, &CleanupMigrationRequest{MvccHistoryHold: []byte("x")}},
+		{[]byte{0x32, 1, 'x'}, &CleanupMigrationResponse{MvccHistoryHold: []byte("x")}},
+		{[]byte{0x10, 11, 0xca, 1, 1, 'x'}, &ProbeMigrationStateRequest{
+			Kind: MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD, MvccHistoryHold: []byte("x"),
+		}},
+		{[]byte{0x80, 1, 2, 0x88, 1, 3, 0x90, 1, 4, 0x98, 1, 5, 0xa2, 1, 1, 'g', 0xa8, 1, 6}, &ProbeMigrationStateResponse{
+			MvccHistoryReplica: 2, MvccHistoryPrepareIndex: 3, MvccHistoryPendingTs: 4, MvccHistoryRetainedTs: 5,
+			MvccReclamationGeneration: []byte("g"), MvccReclamationDeleteIndex: 6,
+		}},
+	} {
+		got := tc.want.ProtoReflect().New().Interface()
+		if err := pb.Unmarshal(tc.wire, got); err != nil || !pb.Equal(got, tc.want) {
+			t.Errorf("%T decoding #1636 bytes %x: got %v, want %v, error %v", got, tc.wire, got, tc.want, err)
+		}
 	}
 }
 

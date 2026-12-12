@@ -154,7 +154,7 @@ func TestV4IndexedMemoryPageDoesNotCopyBaseTree(t *testing.T) {
 	}))
 }
 
-func TestV4TransferAuthenticatesScanOnlyCursor(t *testing.T) {
+func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
 	ctx := t.Context()
 	src, dst := newMVCCStore(), newMVCCStore()
 	h := projectionHeader("w", "z", 12, 40)
@@ -169,19 +169,24 @@ func TestV4TransferAuthenticatesScanOnlyCursor(t *testing.T) {
 	var changed pb.MigrationV4Page
 	require.NoError(t, pb.UnmarshalMigrationV4(raw, &changed))
 	require.Empty(t, changed.OrderedEvents.Events)
-	require.EqualValues(t, 20, changed.NextCursor.GetOriginalTs())
-	authority := v4TestPageAuthority(job, limits, map[uint64]MigrationV4PageEvidence{1: {Digest: digest, Skipped: []*pb.MigrationV4Cursor{proto.CloneOf(changed.NextCursor)}}})
-	changed.NextCursor.OriginalTs--
+	require.True(t, changed.Terminal)
+	changed.Terminal = false
+	changed.NextCursor = &pb.MigrationV4Cursor{RawKey: other, OriginalTs: 20}
 	forged := v4Wire(t, &changed)
-	require.NoError(t, pb.UnmarshalMigrationV4(forged, &pb.MigrationV4Page{}))
+	forgedDigest := sha256.Sum256(forged)
+	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: forgedDigest, Skipped: []*pb.MigrationV4Cursor{changed.NextCursor}}}
+	authority := v4TestPageAuthority(job, limits, receipts)
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, limits, authority)
 		require.NoError(t, err)
-		ack, err := target.StagePage(forged, sha256.Sum256(forged))
+		ack, err := target.StagePage(forged, forgedDigest)
 		require.ErrorIs(t, err, errV4Stream)
 		require.Nil(t, ack)
-		_, err = dst.ReadRaftControlMetadata(tx, job.key('h', 0))
-		require.ErrorIs(t, err, ErrKeyNotFound)
+		receipts[1] = MigrationV4PageEvidence{Digest: digest, Skipped: []*pb.MigrationV4Cursor{changed.NextCursor}}
+		_, err = target.StagePage(raw, digest)
+		require.ErrorIs(t, err, errV4Stream)
+		require.Empty(t, dst.memoryEntryScope(tx).staged.controlOverlay)
+		receipts[1] = MigrationV4PageEvidence{Digest: digest}
 		ack, err = target.StagePage(raw, digest)
 		require.NoError(t, err)
 		require.Equal(t, digest[:], ack.PageDigest)
@@ -189,70 +194,29 @@ func TestV4TransferAuthenticatesScanOnlyCursor(t *testing.T) {
 	}))
 }
 
-func TestV4TransferRejectsForgedSkippedCharge(t *testing.T) {
+func TestV4TransferSparseScanFailsClosed(t *testing.T) {
 	ctx := t.Context()
-	src, dst := newMVCCStore(), newMVCCStore()
+	src := newMVCCStore()
 	h := projectionHeader("w", "z", 5, 30)
 	h.JobId, h.OwnershipGeneration = 1, "private"
 	job, header := v4StageFixture(t, h)
-	// Two hidden positions precede the only event. Neither position is in
-	// the wire page, whose last examined position equals the event cursor.
-	skippedKey := LegacyListMetaDeltaKey([]byte("a"), 20, 0)
-	eventKey := LegacyListMetaDeltaKey([]byte("x"), 20, 0)
-	for _, ts := range []uint64{10, 20} {
-		require.NoError(t, src.PutAt(ctx, skippedKey, []byte("outside"), ts, 0))
+	for _, name := range []string{"a", "b", "x"} {
+		key := LegacyListMetaDeltaKey([]byte(name), 20, 0)
+		require.NoError(t, src.PutAt(ctx, key, MarshalListMetaDelta(ListMetaDelta{LenDelta: 1}), 20, 0))
 	}
-	require.NoError(t, src.PutAt(ctx, eventKey, MarshalListMetaDelta(ListMetaDelta{LenDelta: 1}), 20, 0))
-
-	profile := MigrationV4PageLimits{3, 1, 1024, 2048}
-	sourceAuthority := v4TestPageAuthority(job, profile, nil)
-	sourceAuthority.ResolveSource = ordinaryV4Fixture
-	var raw []byte
-	var receipt MigrationV4PageEvidence
+	profile := MigrationV4PageLimits{2, 1, 1024, 2048}
+	authority := v4TestPageAuthority(job, profile, nil)
+	authority.ResolveSource = ordinaryV4Fixture
 	require.NoError(t, src.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-		source, err := OpenMigrationV4Transfer(tx, src, h.SourceGroupId, header, MigrationV4PageLimits{}, sourceAuthority)
+		source, err := OpenMigrationV4Transfer(tx, src, h.SourceGroupId, header, profile, authority)
 		require.NoError(t, err)
-		raw, receipt, err = source.ExportPageEvidence(1, nil)
-		return err
-	}))
-	require.Len(t, receipt.Skipped, 2)
-	var page pb.MigrationV4Page
-	require.NoError(t, pb.UnmarshalMigrationV4(raw, &page))
-	require.Len(t, page.OrderedEvents.Events, 1)
-	require.Equal(t, eventKey, page.NextCursor.RawKey)
-
-	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-		for _, budget := range []MigrationV4PageLimits{
-			{2, 1, 1024, 2048},
-			{3, 1, len(eventKey) + len(skippedKey), 2048},
-		} {
-			// A digest over just the wire page still matches after an
-			// intermediary drops one skipped position from its claim.
-			forged := receipt
-			forged.Skipped = receipt.Skipped[1:]
-			require.Equal(t, receipt.Digest, forged.Digest)
-			digestOnly := v4TestPageAuthority(job, budget, nil)
-			target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, profile, digestOnly)
-			require.NoError(t, err)
-			ack, err := target.StagePage(raw, forged.Digest)
-			require.ErrorIs(t, err, ErrMigrationOwnership)
-			require.Nil(t, ack)
-
-			// When the authority supplies all positions, the same page
-			// exceeds the authenticated budget in spite of local limits.
-			authority := v4TestPageAuthority(job, budget, map[uint64]MigrationV4PageEvidence{1: receipt})
-			target, err = OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, profile, authority)
-			require.NoError(t, err)
-			ack, err = target.StagePage(raw, forged.Digest)
-			require.ErrorIs(t, err, ErrInvalidExportBudget)
-			require.Nil(t, ack)
-		}
-		_, err := dst.ReadRaftControlMetadata(tx, job.key('l', 0))
-		require.ErrorIs(t, err, ErrKeyNotFound)
-		valid := v4TestPageAuthority(job, profile, map[uint64]MigrationV4PageEvidence{1: receipt})
-		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupId, header, MigrationV4PageLimits{}, valid)
-		require.NoError(t, err)
-		_, err = target.StagePage(raw, receipt.Digest)
-		return err
+		raw, receipt, err := source.ExportPageEvidence(1, nil)
+		require.ErrorIs(t, err, ErrInvalidExportBudget)
+		require.Nil(t, raw)
+		require.Zero(t, receipt)
+		seal, err := source.SourceSeal()
+		require.ErrorIs(t, err, ErrInvalidExportBudget)
+		require.Nil(t, seal)
+		return nil
 	}))
 }

@@ -22,7 +22,7 @@ func isPrepareEvidenceControlSubtype(subtype byte) bool {
 	return subtype >= backupSubtypePrepareEvidence && subtype <= backupSubtypePrepareRelease
 }
 
-func (f *kvFSM) applyPrepareEvidenceControl(entry backupEntry) error {
+func (f volatileApply) applyPrepareEvidenceControl(entry backupEntry) error {
 	switch entry.subtype {
 	case backupSubtypePrepareEvidence:
 		return f.applyPrepareEvidenceFence(entry.prepareFloor)
@@ -89,7 +89,7 @@ func readPrepareEvidenceCreationGate(ctx context.Context, st store.MVCCPointRead
 	}
 }
 
-func (f *kvFSM) persistPrepareCreationGate(phase byte, floor uint64) error {
+func (f volatileApply) persistPrepareCreationGate(phase byte, floor uint64) error {
 	stamp := max(uint64(1), f.store.LastCommitTS(), floor)
 	value := binary.BigEndian.AppendUint64([]byte{phase}, floor)
 	return errors.WithStack(f.store.ApplyMutationsRaftAt(context.Background(), []*store.KVPairMutation{{
@@ -98,6 +98,10 @@ func (f *kvFSM) persistPrepareCreationGate(phase byte, floor uint64) error {
 }
 
 func (f *kvFSM) applyPrepareCreationSeal() error {
+	return f.volatileApply().applyPrepareCreationSeal()
+}
+
+func (f volatileApply) applyPrepareCreationSeal() error {
 	if !f.prepareEvidenceEnabled.Load() {
 		return errors.Wrap(ErrTSOProtocolUnsupported, "prepare protocol must be enabled before sealing")
 	}
@@ -112,6 +116,10 @@ func (f *kvFSM) applyPrepareCreationSeal() error {
 }
 
 func (f *kvFSM) applyPrepareCreationRelease(floor uint64) error {
+	return f.volatileApply().applyPrepareCreationRelease(floor)
+}
+
+func (f volatileApply) applyPrepareCreationRelease(floor uint64) error {
 	if floor == 0 || f.prepareEvidenceTimestampFloor.Load() < floor || !f.prepareEvidenceEnabled.Load() {
 		return errors.Wrap(ErrTxnInvalidMeta, "prepare creation release requires its durable timestamp fence")
 	}

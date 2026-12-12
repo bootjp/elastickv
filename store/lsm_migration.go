@@ -392,13 +392,11 @@ func (s *pebbleStore) importVersionsWithOpts(ctx context.Context, opts ImportVer
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	if err := s.lockOpenDB(); err != nil {
+	cache := s.directSnapshotWriteCache(gateRegistration)
+	if err := s.lockWriteDB(cache); err != nil {
 		return ImportVersionsResult{}, err
 	}
-	defer s.dbMu.RUnlock()
-	if err := s.requireOpenDBLocked(); err != nil {
-		return ImportVersionsResult{}, err
-	}
+	defer s.unlockWriteDB(cache)
 
 	online, receipt, err := s.validateOnlineImport(opts)
 	if err != nil {

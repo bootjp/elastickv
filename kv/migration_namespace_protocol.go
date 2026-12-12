@@ -189,7 +189,11 @@ func namespaceConfigurationForMembers(state namespaceConfiguration, index uint64
 // snapshot ConfState. A store ahead of that snapshot must replay its ConfChange
 // before activation; never label the snapshot's data index a configuration.
 func (f *kvFSM) RecoverNamespaceConfiguration(snapshotIndex uint64, members []uint64) error {
-	state, err := readNamespaceConfiguration(context.Background(), f.store)
+	return f.recoverNamespaceFrom(f.store, snapshotIndex, members)
+}
+
+func (f *kvFSM) recoverNamespaceFrom(source store.MVCCPointReader, snapshotIndex uint64, members []uint64) error {
+	state, err := readNamespaceConfiguration(context.Background(), source)
 	if err != nil || state.Index == 0 {
 		return err
 	}

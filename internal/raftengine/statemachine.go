@@ -109,6 +109,28 @@ type SnapshotGenerationTailRestorer interface {
 	RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte, apply func(StateMachine) error, complete func() error) error
 }
 
+// ReceivedSnapshotReader borrows the installed generation until its owner
+// publishes or aborts it. Admission can only inspect the selected evidence.
+type ReceivedSnapshotReader interface {
+	GetAt(context.Context, []byte, uint64) ([]byte, error)
+	ReadRaftControlMetadata(context.Context, []byte) ([]byte, error)
+	LastAppliedIndex() (uint64, bool, error)
+}
+
+type ReceivedSnapshotOwner interface {
+	StartupSyncer
+	Reader() ReceivedSnapshotReader
+	RecoverNamespaceConfiguration(uint64, []uint64) error
+	ReplayVolatile([]byte) any
+	Publish()
+	Abort() error
+}
+
+// PendingSnapshotTailRestorer returns the selected generation still fenced.
+type PendingSnapshotTailRestorer interface {
+	RestorePendingRaftSnapshotGenerationTail(io.Reader, uint64, uint64, []byte, func(StateMachine) error, func() error) (ReceivedSnapshotOwner, error)
+}
+
 // ApplyIndexAware is an OPTIONAL extension of StateMachine that lets
 // the engine communicate the Raft entry index of the entry being
 // applied. The engine calls SetApplyIndex IMMEDIATELY before each

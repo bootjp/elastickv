@@ -24,7 +24,49 @@ func configureOpenLearner(cfg *OpenConfig, peerCount int) error {
 	if err := validateOpenLearnerEnrollment(cfg, j, peerCount); err != nil {
 		return err
 	}
-	return configureLearnerWALIdentity(cfg, j.certificate.receipt)
+	if j.certificate.receipt.Protected != (WALIdentity{}) && cfg.RecoveredAdmission == nil {
+		return errors.New("protected learner enrollment requires matching protected runtime admission")
+	}
+	return j.bindLearnerWALIdentity(cfg)
+}
+
+func (r *MVCCRecovery) prepareLearnerWALForPin(cfg *OpenConfig) error {
+	if r == nil || !r.HasLearnerEnrollment() {
+		return nil
+	}
+	j := r.journal
+	if err := j.bindLearnerWALIdentity(cfg); err != nil {
+		return err
+	}
+	if j.introduction.provision.Introduced != ([32]byte{}) {
+		return nil
+	}
+	// Publish the authenticated empty WAL before pinning it on a fresh join.
+	// A later publication would invalidate a selection that observed no WAL.
+	if !cfg.JoinAsLearner || cfg.Bootstrap {
+		return errors.WithStack(errMVCCLearnerJoinRequired)
+	}
+	return j.publishInitialLearnerWAL(context.Background())
+}
+
+// NativeIdentity normally comes from protected startup. An unprotected
+// learner instead binds its WAL to its independently authenticated enrollment.
+func (j *mvccWALJournal) bindLearnerWALIdentity(cfg *OpenConfig) error {
+	if j == nil || j.certificate.receipt.Enrollment.Peer == 0 {
+		return nil
+	}
+	receipt := j.certificate.receipt
+	if receipt.Protected != (WALIdentity{}) {
+		if cfg.NativeIdentity == nil || *cfg.NativeIdentity != receipt.Protected || cfg.LocalAddress != receipt.LearnerMember.Address {
+			return errors.New("protected learner enrollment requires matching protected runtime admission")
+		}
+		return nil
+	}
+	if cfg.NativeIdentity != nil {
+		return errors.New("unprotected learner enrollment cannot open a protected Raft group")
+	}
+	cfg.NativeIdentity = receipt.learnerWALIdentity()
+	return nil
 }
 
 func validateOpenLearnerEnrollment(cfg *OpenConfig, j *mvccWALJournal, peerCount int) error {

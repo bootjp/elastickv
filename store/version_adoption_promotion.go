@@ -88,7 +88,7 @@ func (state versionRetirementState) authorizeVersionAdoption(opts PromoteVersion
 		if opts.AdoptionAuthority == nil || opts.AppliedIndex == 0 || state.adoptionEpoch == 0 || opts.JobID == record.record.JobID {
 			return false, errors.WithStack(ErrMigrationRetired)
 		}
-		if err := opts.AdoptionAuthority(version, record.record); err != nil {
+		if err := opts.AdoptionAuthority(version, record.record.clone()); err != nil {
 			return false, err
 		}
 		adopt = true

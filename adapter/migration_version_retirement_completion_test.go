@@ -64,22 +64,21 @@ func TestMigrationRetirementProbeRequiresProtocolOnWire(t *testing.T) {
 	t.Parallel()
 	st := &reclaimProbeStore{MVCCStore: store.NewMVCCStore()}
 	i := NewInternalWithEngine(nil, migrationConfigurationLeader{index: 9}, nil, nil, WithInternalStore(st))
-	// Kind 11, configuration index 9, and UTF-8 field 25 decode as a
-	// configuration-bound reclaim with a retirement ID on the current server.
-	legacy := []byte{0x08, 11, 0x10, 11, 0x78, 1, 0x80, 1, 9, 0xca, 1, 2, '{', '}'}
+	// Kind 12 and field 26 carry the reclaim request.
+	reclaim := []byte{0x08, 11, 0x10, 12, 0x78, 1, 0x80, 1, 9, 0xd2, 1, 2, '{', '}'}
 	for _, tc := range []struct {
 		name   string
 		marker []byte
 		ready  bool
 	}{
-		{name: "legacy history hold"},
+		{name: "missing marker"},
 		{name: "forged marker with wrong wire type", marker: []byte{0xda, 1, 1, 1}},
 		{name: "unsupported marker", marker: []byte{0xd8, 1, 2}},
 		{name: "current reclaim", marker: []byte{0xd8, 1, 1}, ready: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var req pb.ProbeMigrationStateRequest
-			require.NoError(t, proto.Unmarshal(append(legacy, tc.marker...), &req))
+			require.NoError(t, proto.Unmarshal(append(reclaim, tc.marker...), &req))
 			require.Equal(t, "{}", req.GetRetirementId())
 			before := st.calls
 			resp, err := i.ProbeMigrationState(t.Context(), &req)
@@ -125,12 +124,18 @@ func TestMigrationVersionAdoptionIgnoresLegacyProbeResponse(t *testing.T) {
 	for _, marker := range [][]byte{nil, {0xb8, 1, 2}} {
 		var resp pb.ProbeMigrationStateResponse
 		require.NoError(t, proto.Unmarshal(append(legacy, marker...), &resp))
-		require.True(t, resp.GetVersionAdoptionActive())
+		require.False(t, resp.GetVersionAdoptionActive())
+		require.EqualValues(t, 42, resp.GetMvccHistoryReplica())
 		client := &splitMigrationClientStub{probeFn: func(*pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
 			return &resp, nil
 		}}
 		s := &DistributionServer{}
-		require.ErrorIs(t, s.prepareSplitVersionAdoption(t.Context(), distribution.SplitJob{JobID: 7}, client), errSplitMigrationVoterBarrierIncomplete)
+		err := s.prepareSplitVersionAdoption(t.Context(), distribution.SplitJob{JobID: 7}, client)
+		if marker == nil {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, errSplitMigrationVoterBarrierIncomplete)
+		}
 		require.Empty(t, client.cleanups)
 	}
 }
