@@ -1,10 +1,12 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/raftpb"
@@ -136,6 +138,9 @@ func (e *Engine) nativeProposalResult(ctx context.Context, result proposalResult
 // checkVersionCASProposal runs on the RawNode owner immediately before append.
 // Protected payload inspection also requires a proof when the frame is encrypted.
 func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
+	if e.disabledRouteScopedMigrationProposal(req.payload) {
+		return raftengine.ErrVersionCASUnavailable
+	}
 	proof, ok := raftengine.VersionCASProposalProof(req.ctx)
 	if !ok {
 		if raftengine.RequiresVersionCASProof(req.payload) {
@@ -150,4 +155,18 @@ func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
 		return raftengine.ErrVersionCASUnavailable
 	}
 	return nil
+}
+
+// The v4 apply handler remains disabled. Reject its cleartext and valid Raft
+// envelopes before append, including direct Engine.Propose/Admin callers.
+func (e *Engine) disabledRouteScopedMigrationProposal(payload []byte) bool {
+	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return true
+	}
+	if e.raftCipher == nil || len(payload) < encryption.EnvelopeOverhead ||
+		payload[0] != encryption.EnvelopeVersionV1 || payload[1] != 0 {
+		return false
+	}
+	plain, err := encryption.UnwrapRaftPayload(e.raftCipher, payload)
+	return err == nil && bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame))
 }
