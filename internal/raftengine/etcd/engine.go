@@ -917,10 +917,8 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 	// the FSM configuration beyond the received base. Its authenticated receipt
 	// chain, checked below, binds both configurations; comparing the final FSM
 	// directly with the older snapshot would reject a valid replay.
-	if !e.hasPostSnapshotProtectedAdd(prepared) {
-		if err := recoverNamespaceConfiguration(e.fsm, *snapshot); err != nil {
-			return errors.Wrap(err, "recover namespace configuration")
-		}
+	if err := e.recoverOpenNamespaceConfiguration(prepared, snapshot); err != nil {
+		return err
 	}
 	if err := e.recoverProtectedConfigurationIndex(prepared); err != nil {
 		return err
@@ -937,6 +935,17 @@ func (e *Engine) recoverOpenConfiguration(prepared preparedOpenState, rawNodeApp
 		}
 	}
 	return completeExternalRestoreOrigin(prepared.cfg.DataDir, prepared.disk.ExternalRestoreValidated)
+}
+
+func (e *Engine) recoverOpenNamespaceConfiguration(prepared preparedOpenState, snapshot *raftpb.Snapshot) error {
+	if e.hasPostSnapshotProtectedAdd(prepared) {
+		return nil
+	}
+	verified, err := recoverableNamespaceSnapshot(prepared, e.fsm, snapshot)
+	if err != nil {
+		return errors.Wrap(err, "verify recovered namespace configuration")
+	}
+	return errors.Wrap(recoverNamespaceConfiguration(e.fsm, verified), "recover namespace configuration")
 }
 
 func (e *Engine) hasPostSnapshotProtectedAdd(prepared preparedOpenState) bool {

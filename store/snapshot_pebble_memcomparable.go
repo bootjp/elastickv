@@ -407,7 +407,7 @@ func (s *pebbleStore) validateExternalMemComparableMetadata(dir string) (retErr 
 		if err != nil {
 			return err
 		}
-		return s.validateExternalPebbleSnapshotRow(legacy, value, activationKey, true, false)
+		return s.validateExternalPebbleSnapshotRow(legacy, value, activationKey, true, false, false)
 	})
 }
 

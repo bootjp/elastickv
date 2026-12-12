@@ -181,7 +181,7 @@ var importAllowlists = []layerRule{
 
 	// Between the data plane and the binaries.
 	{Dir: "internal", Exact: true, Only: []string{"proto"}, Why: "shared helpers (token files, gRPC options) are imported by every layer, so they stay a leaf over proto"},
-	{Dir: "internal/backup", Only: []string{"internal/pathsafety", "internal/s3keys", "proto"}, Why: "the backup format is a codec that adapters and offline tools share"},
+	{Dir: "internal/backup", Only: []string{"internal/memcomparable", "internal/pathsafety", "internal/s3keys", "proto"}, Why: "the backup format is a codec that adapters and offline tools share"},
 	{Dir: "internal/peersession", Only: []string{"internal", "internal/raftbootstrap", "proto"}, Why: "peer-session authentication sits below the Raft transport that uses it"},
 	{Dir: "internal/raftadmin", Only: []string{"internal/raftengine", "proto"}, Why: "the Raft admin service works through the engine-neutral interface"},
 	{Dir: "internal/raftadmission", Only: []string{"internal", "internal/peersession", "internal/raftbootstrap", "internal/raftengine", "proto"}, Why: "Raft admission checks work through the engine-neutral interface"},

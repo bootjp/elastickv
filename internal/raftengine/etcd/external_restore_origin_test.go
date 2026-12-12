@@ -23,12 +23,14 @@ import (
 
 type originRecordingFSM struct {
 	skipGateFSM
-	origins []raftengine.SnapshotRestoreOrigin
-	reject  error
+	origins              []raftengine.SnapshotRestoreOrigin
+	pinnedPayloadDigests []bool
+	reject               error
 }
 
 func (f *originRecordingFSM) RestoreWithContext(_ context.Context, r io.Reader, opts raftengine.SnapshotRestoreOptions) error {
 	f.origins = append(f.origins, opts.Origin)
+	f.pinnedPayloadDigests = append(f.pinnedPayloadDigests, opts.PinnedPayloadDigest)
 	if f.reject != nil {
 		return f.reject
 	}
@@ -62,10 +64,90 @@ func TestExternalOriginForcesValidatedFullRestore(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, closePersist(disk.Persist)) })
 	require.Equal(t, []raftengine.SnapshotRestoreOrigin{raftengine.SnapshotRestoreExternalRebase}, fsm.origins)
+	require.Equal(t, []bool{false}, fsm.pinnedPayloadDigests)
 	require.Equal(t, uint64(42), disk.EffectiveApplied)
 	require.Equal(t, []byte("EKVTHLC1proof-free-payload"), fsm.bodyBytes)
 	require.False(t, fsm.restoredHeader, "external restore must not use the header-only skip")
 	require.FileExists(t, filepath.Join(dir, externalRestoreOriginFile), "full restore alone cannot consume the marker")
+}
+
+func TestExternalOriginForwardsOperatorPinnedDigest(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	input := filepath.Join(root, "payload")
+	payload := []byte("EKVTHLC1operator-pinned-payload")
+	require.NoError(t, os.WriteFile(input, payload, 0o600))
+	digest := sha256.Sum256(payload)
+	dir := filepath.Join(root, "raft")
+	_, err := PreparePhysicalSnapshotRestore(PhysicalSnapshotRestoreOptions{
+		InputFSMPath: input, DataDir: dir, Index: 42, Term: 7,
+		Peers:                        []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:12001"}},
+		ExpectedPayloadSHA256:        hex.EncodeToString(digest[:]),
+		ApprovedCatalogPayloadSHA256: hex.EncodeToString(digest[:]),
+	})
+	require.NoError(t, err)
+	fsm := &originRecordingFSM{}
+	disk, err := loadOriginFixture(dir, fsm)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closePersist(disk.Persist)) })
+	require.Equal(t, []bool{true}, fsm.pinnedPayloadDigests)
+}
+
+func TestExternalOriginDoesNotApproveCatalogFromExpectedDigest(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	input := filepath.Join(root, "payload")
+	payload := []byte("EKVTHLC1sidecar-matches-payload")
+	require.NoError(t, os.WriteFile(input, payload, 0o600))
+	digest := sha256.Sum256(payload)
+	dir := filepath.Join(root, "raft")
+	_, err := PreparePhysicalSnapshotRestore(PhysicalSnapshotRestoreOptions{
+		InputFSMPath: input, DataDir: dir, Index: 42, Term: 7,
+		Peers:                 []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:12001"}},
+		ExpectedPayloadSHA256: hex.EncodeToString(digest[:]),
+	})
+	require.NoError(t, err)
+	fsm := &originRecordingFSM{}
+	disk, err := loadOriginFixture(dir, fsm)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closePersist(disk.Persist)) })
+	require.Equal(t, []bool{false}, fsm.pinnedPayloadDigests)
+}
+
+func TestExternalOriginLegacyMarkerRetainsCatalogCompatibility(t *testing.T) {
+	t.Parallel()
+	for _, completed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pending", true: "completed"}[completed], func(t *testing.T) {
+			dir, _ := prepareOriginFixture(t)
+			marker, err := readExternalRestoreOrigin(dir)
+			require.NoError(t, err)
+			marker.Version = 1
+			marker.Completed = completed
+			data, err := json.Marshal(marker)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, externalRestoreOriginFile), data, 0o600))
+			fsm := &originRecordingFSM{}
+			disk, err := loadOriginFixture(dir, fsm)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, closePersist(disk.Persist)) })
+			require.Equal(t, []bool{true}, fsm.pinnedPayloadDigests)
+		})
+	}
+}
+
+func TestExternalOriginRejectsIncorrectCatalogApprovalBeforePublishing(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	input := filepath.Join(root, "payload")
+	require.NoError(t, os.WriteFile(input, []byte("EKVTHLC1approved-content"), 0o600))
+	dir := filepath.Join(root, "raft")
+	_, err := PreparePhysicalSnapshotRestore(PhysicalSnapshotRestoreOptions{
+		InputFSMPath: input, DataDir: dir, Index: 42, Term: 7,
+		Peers:                        []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:12001"}},
+		ApprovedCatalogPayloadSHA256: hex.EncodeToString(make([]byte, sha256.Size)),
+	})
+	require.ErrorIs(t, err, ErrExternalSnapshotRestoreSHA256)
+	require.NoDirExists(t, dir)
 }
 
 func TestExternalOriginRejectsUnsupportedFSM(t *testing.T) {

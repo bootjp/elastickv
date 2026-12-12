@@ -219,6 +219,9 @@ func restoreOffloadAcceptanceCluster(t *testing.T, objects *snapshotoffload.Loca
 		result, err := snapshotoffload.RestorePhysicalSnapshot(context.Background(), snapshotoffload.RestoreOptions{
 			Store: objects, ManifestKey: manifest.ManifestKey, DataDir: dest, Peers: peers,
 			ExpectGroupID: &manifest.GroupID, ExpectSourceCluster: "cluster-a",
+			// This is the publisher result retained before the restore. The
+			// restore implementation does not derive approval from the object.
+			ApprovedCatalogPayloadSHA256: manifest.Payload.SHA256,
 		})
 		require.NoError(t, err)
 		require.Equal(t, manifest.Payload.SHA256, result.PayloadSHA256)

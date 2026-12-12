@@ -94,6 +94,21 @@ func (s *pebbleStore) RestoreExternalCheckedWithCandidateValidation(ctx context.
 	})
 }
 
+// RestorePinnedExternalCheckedWithCandidateValidation permits a valid catalog
+// record to share the envelope byte shape only when the external payload was
+// pinned to an operator-supplied digest before publication.
+func (s *pebbleStore) RestorePinnedExternalCheckedWithCandidateValidation(ctx context.Context, r io.Reader,
+	checkpoint encryption.SnapshotCheckpoint, validate func(MVCCStore) error,
+) error {
+	if validate == nil {
+		return errors.New("external snapshot candidate validator is required")
+	}
+	return s.restoreExternal(ctx, r, &snapshotRestoreCommit{
+		checkpoint: &checkpoint, validationOnly: true, external: true,
+		validateCandidate: validate, pinnedPayloadDigest: true,
+	})
+}
+
 func (s *pebbleStore) restoreExternal(ctx context.Context, r io.Reader, commit *snapshotRestoreCommit) error {
 	br := bufio.NewReader(&externalSnapshotReader{ctx: ctx, r: r})
 	if commit == nil {
@@ -102,7 +117,7 @@ func (s *pebbleStore) restoreExternal(ctx context.Context, r io.Reader, commit *
 		commit.external = true
 	}
 	return s.restoreSnapshotWithCommit(br, func(dir string) error {
-		return s.validateExternalPebbleDB(ctx, dir, true, !commit.metadataOnly)
+		return s.validateExternalPebbleDB(ctx, dir, true, !commit.metadataOnly, commit.pinnedPayloadDigest)
 	}, commit)
 }
 
@@ -164,7 +179,7 @@ func stripExternalMVCCActivation(meta *mvccSnapshotMigrationMetadata) error {
 	return nil
 }
 
-func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, allowActivation, authenticate bool) (retErr error) {
+func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, allowActivation, authenticate, pinnedPayloadDigest bool) (retErr error) {
 	opts, cache := defaultPebbleOptionsWithCache(false)
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
@@ -175,7 +190,7 @@ func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, 
 	defer func() {
 		retErr = errors.Join(retErr, errors.WithStack(db.Close()), errors.WithStack(ctx.Err()))
 	}()
-	if err := s.validateExternalPebbleRows(ctx, db, allowActivation, authenticate); err != nil {
+	if err := s.validateExternalPebbleRows(ctx, db, allowActivation, authenticate, pinnedPayloadDigest); err != nil {
 		return err
 	}
 	if allowActivation {
@@ -190,7 +205,7 @@ func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, 
 	return sanitizeExternalConfigurationEpoch(ctx, db)
 }
 
-func (s *pebbleStore) validateExternalPebbleRows(ctx context.Context, db *pebble.DB, allowActivation, authenticate bool) error {
+func (s *pebbleStore) validateExternalPebbleRows(ctx context.Context, db *pebble.DB, allowActivation, authenticate, pinnedPayloadDigest bool) error {
 	iter, err := db.NewIter(nil)
 	if err != nil {
 		return errors.WithStack(err)
@@ -204,14 +219,14 @@ func (s *pebbleStore) validateExternalPebbleRows(ctx context.Context, db *pebble
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		if err := s.validateExternalPebbleSnapshotRow(iter.Key(), iter.Value(), activationKey, allowActivation, authenticate); err != nil {
+		if err := s.validateExternalPebbleSnapshotRow(iter.Key(), iter.Value(), activationKey, allowActivation, authenticate, pinnedPayloadDigest); err != nil {
 			return err
 		}
 	}
 	return errors.Join(errors.WithStack(iter.Error()), errors.WithStack(ctx.Err()))
 }
 
-func (s *pebbleStore) validateExternalPebbleSnapshotRow(key, value, activationKey []byte, allowActivation, authenticate bool) error {
+func (s *pebbleStore) validateExternalPebbleSnapshotRow(key, value, activationKey []byte, allowActivation, authenticate, pinnedPayloadDigest bool) error {
 	if bytes.Equal(key, mvccRebasedLogicalRulesKey) {
 		if !validMVCCRebasedLogicalRulesValue(value) {
 			return errors.New("invalid rebased MVCC logical-rules marker")
@@ -221,10 +236,10 @@ func (s *pebbleStore) validateExternalPebbleSnapshotRow(key, value, activationKe
 	if allowActivation && bytes.Equal(key, activationKey) {
 		return nil
 	}
-	return s.validateExternalPebbleRow(key, value, authenticate)
+	return s.validateExternalPebbleRow(key, value, authenticate, pinnedPayloadDigest)
 }
 
-func (s *pebbleStore) validateExternalPebbleRow(key, value []byte, authenticate bool) error {
+func (s *pebbleStore) validateExternalPebbleRow(key, value []byte, authenticate, pinnedPayloadDigest bool) error {
 	if IsRaftControlMetadataKey(key) {
 		return errors.WithStack(ErrExternalSnapshotControlState)
 	}
@@ -246,19 +261,20 @@ func (s *pebbleStore) validateExternalPebbleRow(key, value []byte, authenticate 
 	if !authenticate {
 		return nil
 	}
-	return s.authenticateExternalSnapshotValue(key, value)
+	return s.authenticateExternalSnapshotValue(key, value, pinnedPayloadDigest)
 }
 
-func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte) error {
+func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte, pinnedPayloadDigest bool) error {
 	row, err := decodeValue(value)
 	if err != nil {
 		return err
 	}
-	// A small number of catalog records use binary codecs whose prefixes
-	// resemble an envelope. Bind those values to their versioned keys before
-	// exempting them; all other cleartext-labelled envelopes fail closed.
+	// Catalog codecs can be indistinguishable from an envelope even after full
+	// decoding. Only a payload pinned to an operator-supplied digest may use
+	// the catalog exception; all other ambiguous values fail closed.
 	if row.EncState == encStateCleartext {
-		if _, err := encryption.DecodeEnvelope(row.Value); err == nil && !isKnownPlaintextCatalogRecord(key, row.Value) {
+		if _, err := encryption.DecodeEnvelope(row.Value); err == nil &&
+			(!pinnedPayloadDigest || !isKnownPlaintextCatalogRecord(key, row.Value)) {
 			return errors.Wrap(ErrEncryptedReadIntegrity, "external snapshot contains cleartext-labelled envelope")
 		}
 	}

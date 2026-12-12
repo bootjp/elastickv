@@ -25,29 +25,45 @@ func (f *kvFSM) RestoreWithContext(ctx context.Context, r io.Reader, opts raften
 	case raftengine.SnapshotRestoreRaft:
 		return f.Restore(r)
 	case raftengine.SnapshotRestoreExternalRebase:
-		st, ok := f.store.(store.ExternalSnapshotRestorer)
-		if !ok {
+		if _, ok := f.store.(store.ExternalSnapshotRestorer); !ok {
 			return errors.WithStack(ErrExternalSnapshotRestoreUnsupported)
 		}
 		return f.restoreSnapshot(r, func(body io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
-			if err := ctx.Err(); err != nil {
-				return errors.WithStack(err)
-			}
-			if checked, ok := f.store.(interface {
-				RestoreExternalCheckedWithCandidateValidation(context.Context, io.Reader, encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
-			}); ok {
-				return checked.RestoreExternalCheckedWithCandidateValidation(ctx, body, checkpoint, f.validateSnapshotCandidate)
-			}
-			if checked, ok := f.store.(interface {
-				RestoreExternalChecked(context.Context, io.Reader, encryption.SnapshotCheckpoint) error
-			}); ok {
-				return checked.RestoreExternalChecked(ctx, body, checkpoint)
-			}
-			return st.RestoreExternal(ctx, body)
+			return f.restoreExternalSnapshotBody(ctx, body, checkpoint, opts.PinnedPayloadDigest)
 		})
 	default:
 		return errors.New("unknown snapshot restore origin")
 	}
+}
+
+func (f *kvFSM) restoreExternalSnapshotBody(ctx context.Context, body io.Reader,
+	checkpoint encryption.SnapshotCheckpoint, pinnedPayloadDigest bool,
+) error {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if pinnedPayloadDigest {
+		if checked, ok := f.store.(interface {
+			RestorePinnedExternalCheckedWithCandidateValidation(context.Context, io.Reader, encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+		}); ok {
+			return errors.WithStack(checked.RestorePinnedExternalCheckedWithCandidateValidation(ctx, body, checkpoint, f.validateSnapshotCandidate))
+		}
+	}
+	if checked, ok := f.store.(interface {
+		RestoreExternalCheckedWithCandidateValidation(context.Context, io.Reader, encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+	}); ok {
+		return errors.WithStack(checked.RestoreExternalCheckedWithCandidateValidation(ctx, body, checkpoint, f.validateSnapshotCandidate))
+	}
+	if checked, ok := f.store.(interface {
+		RestoreExternalChecked(context.Context, io.Reader, encryption.SnapshotCheckpoint) error
+	}); ok {
+		return errors.WithStack(checked.RestoreExternalChecked(ctx, body, checkpoint))
+	}
+	st, ok := f.store.(store.ExternalSnapshotRestorer)
+	if !ok {
+		return errors.WithStack(ErrExternalSnapshotRestoreUnsupported)
+	}
+	return errors.WithStack(st.RestoreExternal(ctx, body))
 }
 
 func (f *kvFSM) validateSnapshotCandidate(candidate store.MVCCStore) error {

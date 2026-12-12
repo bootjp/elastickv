@@ -3205,17 +3205,18 @@ func (s *pebbleStore) RestoreRaftSnapshotGenerationChecked(r io.Reader, index ui
 }
 
 type snapshotRestoreCommit struct {
-	index             uint64
-	publish           func() error
-	stamp             []byte
-	complete          func() error
-	tail              *snapshotCandidateTail
-	checkpoint        *encryption.SnapshotCheckpoint
-	validationOnly    bool
-	external          bool
-	metadataOnly      bool
-	validateCandidate func(MVCCStore) error
-	selected          bool
+	index               uint64
+	publish             func() error
+	stamp               []byte
+	complete            func() error
+	tail                *snapshotCandidateTail
+	checkpoint          *encryption.SnapshotCheckpoint
+	validationOnly      bool
+	external            bool
+	metadataOnly        bool
+	pinnedPayloadDigest bool
+	validateCandidate   func(MVCCStore) error
+	selected            bool
 }
 
 func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) (retErr error) {

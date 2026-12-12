@@ -346,9 +346,8 @@ func (e *Engine) applyReceivedCandidateTail(candidate StateMachine, rd etcdraft.
 		return err
 	}
 	conf := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), e.peers)
-	if e.UsesProtectedMembership() && (conf.Index == 0 || conf.Index > snapshotIndex(rd.Snapshot) ||
-		conf.Index < e.currentConfigIndex()) {
-		return errors.New("received snapshot has no protected base configuration proof")
+	if err := e.validateReceivedBaseConfiguration(conf, snapshotIndex(rd.Snapshot)); err != nil {
+		return err
 	}
 	*baseConfigurationIndex = conf.Index
 	for _, entry := range receivedCommittedTail(rd) {
@@ -371,10 +370,29 @@ func (e *Engine) applyReceivedCandidateTail(candidate StateMachine, rd etcdraft.
 	return nil
 }
 
+func (e *Engine) validateReceivedBaseConfiguration(conf raftengine.NativeConfiguration, snapshotIndex uint64) error {
+	// A newly enrolled learner can have a WAL identity before a protected
+	// membership policy exists. Its initial snapshot is authenticated by the
+	// enrollment request, but it has no configuration epoch to carry yet.
+	if e.unprotectedWaitingLearner() {
+		return nil
+	}
+	if e.UsesProtectedMembership() && (conf.Index == 0 || conf.Index > snapshotIndex ||
+		conf.Index < e.currentConfigIndex()) {
+		return errors.New("received snapshot has no protected base configuration proof")
+	}
+	return nil
+}
+
+func (e *Engine) unprotectedWaitingLearner() bool {
+	waiting := e.awaitingMVCCLearner.Load()
+	return waiting != nil && waiting.protected.PolicyActivationIndex == 0
+}
+
 func (e *Engine) applyReceivedCandidateConfiguration(candidate StateMachine, entry raftpb.Entry,
 	before, after raftengine.NativeConfiguration,
 ) error {
-	if e.UsesProtectedMembership() {
+	if e.UsesProtectedMembership() && !e.unprotectedWaitingLearner() {
 		contextBytes, nodeID, ok := protectedLearnerEntryContextAndNode(&entry)
 		if !ok {
 			return raftengine.ErrNativeAdmissionDenied

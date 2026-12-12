@@ -16,6 +16,10 @@ const (
 
 type SnapshotRestoreOptions struct {
 	Origin SnapshotRestoreOrigin
+	// PinnedPayloadDigest is true only when the external FSM payload matched
+	// an independently approved SHA-256, or a legacy origin marker requires
+	// the catalog compatibility rule already accepted by the older release.
+	PinnedPayloadDigest bool
 }
 
 // ContextSnapshotRestorer is required for externally rebased snapshots. Success
