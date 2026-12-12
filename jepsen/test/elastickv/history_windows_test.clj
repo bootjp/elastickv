@@ -8,6 +8,18 @@
     (is (false? (binding [windows/*candidate-budget* 2]
                   (windows/serial-witness actions (fn [& _] nil)))))))
 
+(deftest preferred-search-does-not-sort-future-actions
+  (let [actions (concat [{:start 0 :end 1} {:start 0 :end 2}]
+                        (for [i (range 100)] {:start (+ 100 i) :end (+ 101 i)}))]
+    (is (false?
+          (binding [windows/*candidate-budget* 2]
+            (windows/serial-witness
+              actions (fn [& _] nil)
+              (fn [op]
+                (when (pos? (:start op))
+                  (throw (ex-info "Future action was sorted" {:op op})))
+                false)))))))
+
 (deftest equivalent-prefixes-are-explored-only-once
   (let [actions (cons {:start 8 :end 9 :required true}
                       (for [i (range 8)] {:start i :end Long/MAX_VALUE}))

@@ -42,14 +42,14 @@
              (let [deadline (ffirst (first remaining))]
                (if (or (nil? deadline) (= Long/MAX_VALUE deadline))
                  true
-                 (let [candidates (if prefer?
-                                    (sort-by (fn [[_ op]] (if (prefer? op) 0 1)) remaining)
-                                    remaining)
+                 (let [enabled (filter (fn [[_ op]] (<= (:start op) deadline)) remaining)
+                       candidates (if prefer?
+                                    (sort-by (fn [[_ op]] (if (prefer? op) 0 1)) enabled)
+                                    enabled)
                        branches (keep (fn [[_ op :as candidate]]
-                                        (when (<= (:start op) deadline)
-                                          (when (neg? (vswap! budget dec))
-                                            (throw (ex-info "Candidate budget exhausted" {:reason ::budget})))
-                                          (advance state remaining candidate)))
+                                        (when (neg? (vswap! budget dec))
+                                          (throw (ex-info "Candidate budget exhausted" {:reason ::budget})))
+                                        (advance state remaining candidate))
                                       candidates)]
                    (recur (concat branches (rest todo)) (conj visited [state remaining]))))))
            false))
