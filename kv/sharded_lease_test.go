@@ -11,6 +11,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/monoclock"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,6 +20,16 @@ import (
 // the registered leader-loss callback so tests can fire it on demand.
 type shardedLeaseEngine struct {
 	*fakeLeaseEngine
+}
+
+type generationChangingStore struct {
+	store.MVCCStore
+	change func()
+}
+
+func (s generationChangingStore) LastCommitTS() uint64 {
+	s.change()
+	return 42
 }
 
 func newShardedLeaseEngine(applied uint64) *shardedLeaseEngine {
@@ -103,6 +114,20 @@ func TestShardedCoordinator_LeaseReadForKey_SnapshotGenerationChangeFallsBack(t 
 	eng1.setQuorumAck(monoclock.Now())
 	eng1.appliedHook = func() { eng1.readFenceGeneration.Add(1) }
 	coord := mustShardedLeaseCoord(t, eng1, eng2)
+	_, err := coord.LeaseReadForKey(context.Background(), []byte("apple"))
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, int32(1), eng1.linearizableCalls.Load())
+}
+
+func TestShardedCoordinator_LeaseReadForKey_StoreReplacementFallsBack(t *testing.T) {
+	t.Parallel()
+	sentinel := errors.New("snapshot replaced store during read")
+	eng1 := newShardedLeaseEngine(100)
+	eng2 := newShardedLeaseEngine(200)
+	eng1.linearizableErr = sentinel
+	eng1.setQuorumAck(monoclock.Now())
+	coord := mustShardedLeaseCoord(t, eng1, eng2)
+	coord.groups[1].Store = generationChangingStore{change: func() { eng1.readFenceGeneration.Add(1) }}
 	_, err := coord.LeaseReadForKey(context.Background(), []byte("apple"))
 	require.ErrorIs(t, err, sentinel)
 	require.Equal(t, int32(1), eng1.linearizableCalls.Load())
