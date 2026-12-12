@@ -1375,12 +1375,16 @@
     (when next-db [next-db (dissoc remaining id)])))
 
 (defn- zset-witness [mutations reads]
-  (windows/serial-witness
-    (concat (for [m mutations :when (not= :fail (:type m))]
-              (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
-            (for [{:keys [invoke complete]} reads]
-              {:start (:index invoke) :end (:index complete) :read complete}))
-    advance-zset))
+  (let [actions (concat (for [m mutations :when (not= :fail (:type m))]
+                          (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
+                        (for [{:keys [invoke complete]} reads]
+                          {:start (:index invoke) :end (:index complete) :read complete}))
+        ;; Open-ended :info mutations remain eligible at every later read.
+        ;; Budget for those candidates grows with the history, while a cap
+        ;; bounds the cost of genuinely inconclusive searches.
+        budget (max windows/*candidate-budget* (min 500000 (* 96 (count actions))))]
+    (binding [windows/*candidate-budget* budget]
+      (windows/serial-witness actions advance-zset :read))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a
