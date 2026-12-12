@@ -315,6 +315,7 @@ type pebbleStore struct {
 	mvccResealEpoch         MVCCResealEpochProvider
 	snapshotTailResealEpoch MVCCSnapshotTailResealEpochProvider
 	snapshotTailPublish     func() error
+	snapshotTailPrepare     func(SnapshotGenerationReader) error
 	snapshotTailCandidate   bool
 	snapshotTailStamp       *[]byte
 	snapshotTailDurableKey  uint32

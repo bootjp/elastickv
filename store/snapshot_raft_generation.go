@@ -33,6 +33,7 @@ type selectedSnapshotMetadataReader interface {
 }
 
 type snapshotCandidateTail struct {
+	prepareRuntime     func(SnapshotGenerationReader) error
 	finalizeRuntime    func(SnapshotGenerationReader) error
 	retirementCompiler VersionRetirementCompiler
 	commit             uint64
@@ -104,6 +105,7 @@ func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail *snapshotCandi
 	}
 	tail.cipher = candidate.cipher
 	tail.publishEncryption = candidate.snapshotTailPublish
+	tail.prepareRuntime = candidate.snapshotTailPrepare
 	return &observed, nil
 }
 
@@ -215,11 +217,11 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 	if err := view.reloadInstalledSnapshot(expected); err != nil {
 		return err
 	}
-	if err := commit.complete(); err != nil {
-		if tail.publishEncryption != nil {
-			return errors.Join(err, encryption.ErrSidecarBehindRaftLog)
-		}
-		return errors.WithStack(err)
+	if err := prepareSelectedSnapshotRuntime(view, tail); err != nil {
+		return err
+	}
+	if err := completeSnapshotReceipt(commit, tail); err != nil {
+		return err
 	}
 	if err := s.finalizeSelectedSnapshotRuntime(view, tail); err != nil {
 		return err
@@ -231,6 +233,24 @@ func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapsho
 	// The selected handle stays private until its final metadata reload succeeds.
 	s.restoreFence = nil
 	return nil
+}
+
+func completeSnapshotReceipt(commit *snapshotRestoreCommit, tail *snapshotCandidateTail) error {
+	if err := commit.complete(); err != nil {
+		if tail.publishEncryption != nil {
+			return errors.Join(err, encryption.ErrSidecarBehindRaftLog)
+		}
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func prepareSelectedSnapshotRuntime(view *pebbleStore, tail *snapshotCandidateTail) error {
+	if tail.prepareRuntime == nil {
+		return nil
+	}
+	reader := selectedSnapshotReader{view, &pebbleWriterRegistry{s: view}}
+	return errors.Wrap(tail.prepareRuntime(reader), "prepare received snapshot runtime")
 }
 
 func (s *pebbleStore) selectedSnapshotRuntimeView(tail *snapshotCandidateTail) *pebbleStore {
@@ -284,6 +304,18 @@ func SetSnapshotCandidateEncryptionPublisher(st MVCCStore, publish func() error)
 		return err
 	}
 	s.snapshotTailPublish = publish
+	return nil
+}
+
+// SetSnapshotCandidateRuntimePreparer validates the selected runtime before
+// the WAL receipt and live encryption publication. The reader is private to
+// the selected generation and expires when the callback returns.
+func SetSnapshotCandidateRuntimePreparer(st MVCCStore, prepare func(SnapshotGenerationReader) error) error {
+	s, err := snapshotCandidateStore(st)
+	if err != nil {
+		return err
+	}
+	s.snapshotTailPrepare = prepare
 	return nil
 }
 

@@ -45,14 +45,16 @@ func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uin
 	applyCandidate := func(st store.MVCCStore) error {
 		var err error
 		finalCheckpoint, publishesEncryption, err = f.applySnapshotTailCandidate(st, index, commit, ceiling, cutover, checkpoint, apply)
-		return err
-	}
-	finalizeRuntime := func(selected store.SnapshotGenerationReader) error {
-		if err := f.installReceivedSnapshotRaftWrap(publishesEncryption, selected); err != nil {
+		if err != nil {
 			return err
 		}
-		f.InvalidateTTLInlineRecoveryProof()
-		return f.restoreSnapshotRuntimeFrom(selected, ceiling, cutover, finalCheckpoint)
+		return store.SetSnapshotCandidateRuntimePreparer(st, func(selected store.SnapshotGenerationReader) error {
+			f.InvalidateTTLInlineRecoveryProof()
+			return f.restoreSnapshotRuntimeFrom(selected, ceiling, cutover, finalCheckpoint)
+		})
+	}
+	finalizeRuntime := func(selected store.SnapshotGenerationReader) error {
+		return f.installReceivedSnapshotRaftWrap(publishesEncryption, selected)
 	}
 	return errors.WithStack(restorer.RestoreRaftSnapshotCandidateTailChecked(br, index, commit, stamp,
 		applyCandidate, complete, checkpoint, compileMigrationRetirementSelector, finalizeRuntime))

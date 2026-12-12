@@ -33,6 +33,46 @@ func TestReceivedSnapshotRuntimePublicationFence(t *testing.T) {
 	}
 }
 
+func TestReceivedSnapshotRuntimePreparationPrecedesWALAndEncryption(t *testing.T) {
+	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		t.Run(keys.comparer().Name, func(t *testing.T) {
+			ctx := t.Context()
+			source := openTestMemComparableStore(t, keys)
+			require.NoError(t, source.PutAt(ctx, []byte("key"), []byte("selected"), 2, 0))
+			image, snap := snapshotBytesForTest(t, source)
+			require.NoError(t, snap.Close())
+			target := openTestMemComparableStore(t, keys)
+			prepareErr := errors.New("selected runtime is invalid")
+			completed, published := false, false
+			err := target.RestoreRaftSnapshotCandidateTailChecked(bytes.NewReader(image), 1, 2, []byte("selected"),
+				func(candidate MVCCStore) error {
+					if err := SetSnapshotCandidateEncryptionPublisher(candidate, func() error {
+						published = true
+						return nil
+					}); err != nil {
+						return err
+					}
+					return SetSnapshotCandidateRuntimePreparer(candidate, func(selected SnapshotGenerationReader) error {
+						value, err := selected.GetAt(ctx, []byte("key"), 3)
+						require.NoError(t, err)
+						require.Equal(t, "selected", string(value))
+						return prepareErr
+					})
+				}, func() error {
+					completed = true
+					return nil
+				}, encryption.SnapshotCheckpoint{}, func([]byte) (VersionRetirementSelector, error) {
+					return VersionRetirementSelector{}, errors.New("unexpected version retirement record")
+				}, func(SnapshotGenerationReader) error { return nil })
+			require.ErrorIs(t, err, prepareErr)
+			require.False(t, completed)
+			require.False(t, published)
+			_, err = target.GetAt(ctx, []byte("key"), 3)
+			require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
+		})
+	}
+}
+
 func checkReceivedSnapshotRuntimePublicationFence(t *testing.T, keys pebbleKeyFormat, finalizeErr error) {
 	t.Helper()
 	ctx := t.Context()
