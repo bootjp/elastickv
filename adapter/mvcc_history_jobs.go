@@ -86,7 +86,7 @@ func (i *Internal) migrationCleanupHistoryCommand(ctx context.Context, req *pb.C
 		cmd, err := kv.MarshalMigrationCleanupCommand(req)
 		return cmd, store.MVCCHistoryHold{}, errors.WithStack(err)
 	}
-	activation, active, err := i.readMVCCActivation(ctx)
+	activation, active, err := i.readMVCCHistoryMode(ctx)
 	if err != nil {
 		return nil, store.MVCCHistoryHold{}, err
 	}
@@ -169,12 +169,22 @@ func (i *Internal) migrationCleanupHistoryIdentity(ctx context.Context, req *pb.
 	return source, nil
 }
 
-func (i *Internal) readMVCCActivation(ctx context.Context) (store.MVCCActivation, bool, error) {
+func (i *Internal) readMVCCHistoryMode(ctx context.Context) (store.MVCCActivation, bool, error) {
 	reader, ok := i.store.(store.MVCCActivationStore)
 	if !ok {
 		return store.MVCCActivation{}, false, nil
 	}
 	activation, active, err := reader.ReadMVCCActivation(ctx)
+	if err != nil || active {
+		return activation, active, errors.WithStack(err)
+	}
+	logical, ok := i.store.(store.MVCCHistoryRuleReader)
+	if !ok {
+		return activation, false, nil
+	}
+	// A rebased external snapshot has logical history rules but no activation
+	// from the new Raft lineage yet. Plan exact-version commands in that state.
+	active, err = logical.ReadMVCCHistoryLogicalRules(ctx)
 	return activation, active, errors.WithStack(err)
 }
 

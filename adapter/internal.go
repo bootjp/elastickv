@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -202,7 +203,8 @@ type Internal struct {
 	migrationPromoteGate            func(context.Context) error
 	migrationCleanupGate            func(context.Context) error
 	mvccHistoryProbe                mvccHistoryPeerProbe
-	mvccLearnerCompletionVerifier   func(context.Context, raftengine.LearnerSnapshotCompletion) error
+	mvccLearnerCompletionVerifier   func(context.Context, raftengine.LearnerSnapshotCompletion) (uint64, error)
+	mvccLearnerCompletionMu         sync.Mutex
 	migrationOwnershipReady         func() bool
 	migrationPartitionProtocolReady func() bool
 	migrationNamespaceReady         func() bool
@@ -1143,7 +1145,7 @@ func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	if err := i.verifyMigrationPromoteProposal(ctx); err != nil {
 		return nil, err
 	}
-	_, active, err := i.readMVCCActivation(ctx)
+	_, active, err := i.readMVCCHistoryMode(ctx)
 	if err != nil {
 		return nil, err
 	}

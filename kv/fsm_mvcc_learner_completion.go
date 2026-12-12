@@ -70,6 +70,65 @@ func (f *kvFSM) VerifyMVCCLearnerCompletion(ctx context.Context, proof raftengin
 	return nil
 }
 
+// PreflightMVCCLearnerCompletion returns a committed index for a verified
+// retry and zero when the pending install still needs a proposal.
+func (f *kvFSM) PreflightMVCCLearnerCompletion(ctx context.Context, proof raftengine.LearnerSnapshotCompletion) (uint64, error) {
+	if err := f.VerifyMVCCLearnerCompletion(ctx, proof); err != nil {
+		return 0, err
+	}
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	if !ok {
+		return 0, errors.WithStack(store.ErrNotSupported)
+	}
+	completed, err := f.readMVCCLearnerCompletions(ctx, metadata)
+	if err != nil {
+		return 0, err
+	}
+	reader, ok := f.store.(raftengine.AppliedIndexReader)
+	if !ok {
+		return 0, errors.WithStack(store.ErrNotSupported)
+	}
+	applied, present, err := reader.LastAppliedIndex()
+	if err != nil || !present || proof.Index > applied {
+		return 0, errors.Join(ErrMVCCLearnerCompletion, err)
+	}
+	return f.preflightMVCCLearnerCompletionState(ctx, completed, proof, applied)
+}
+
+func (f *kvFSM) preflightMVCCLearnerCompletionState(ctx context.Context, completed []mvccCommittedLearnerInstall,
+	proof raftengine.LearnerSnapshotCompletion, applied uint64,
+) (uint64, error) {
+	for _, previous := range completed {
+		if previous.Request.Peer != proof.Request.Peer {
+			continue
+		}
+		if !sameMVCCLearnerInstall(previous.LearnerSnapshotCompletion, proof) {
+			return 0, errors.WithStack(ErrMVCCLearnerCompletion)
+		}
+		if err := ValidateMigrationReaderFloor(ctx, f.store, f.raftBootstrapIdentity); err != nil {
+			return 0, err
+		}
+		index := previous.CommitIndex
+		if index == 0 {
+			// Older receipts omit the entry index. The durable applied
+			// index read after the receipt also covers its commit.
+			index = applied
+		}
+		if index <= proof.Index || index > applied {
+			return 0, errors.WithStack(ErrMVCCLearnerCompletion)
+		}
+		return index, nil
+	}
+	requests, err := f.PendingLearnerSnapshots(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !slices.Contains(requests, proof.Request) {
+		return 0, errors.WithStack(ErrMVCCLearnerCompletion)
+	}
+	return 0, nil
+}
+
 func (f *kvFSM) applyMVCCLearnerCompletion(ctx context.Context, raw []byte) any {
 	proof, matched, err := DecodeMVCCLearnerCompletion(raw)
 	if err != nil || !matched || proof.Index >= f.pendingApplyIdx {
@@ -105,8 +164,8 @@ func (f *kvFSM) stageMVCCLearnerCompletion(ctx context.Context, metadata store.R
 		if previous.Request.Peer != proof.Request.Peer {
 			continue
 		}
-		if sameMVCCLearnerInstall(previous, proof) {
-			return nil
+		if sameMVCCLearnerInstall(previous.LearnerSnapshotCompletion, proof) {
+			return ValidateMigrationReaderFloor(ctx, f.store, f.raftBootstrapIdentity)
 		}
 		return errors.WithStack(ErrMVCCLearnerCompletion)
 	}
@@ -118,7 +177,8 @@ func (f *kvFSM) stageMVCCLearnerCompletion(ctx context.Context, metadata store.R
 	if current == -1 {
 		return errors.WithStack(ErrMVCCLearnerCompletion)
 	}
-	if err := stageMVCCLearnerCompletions(ctx, metadata, append(completed, proof)); err != nil {
+	record := mvccCommittedLearnerInstall{LearnerSnapshotCompletion: proof, CommitIndex: f.pendingApplyIdx}
+	if err := stageMVCCLearnerCompletions(ctx, metadata, append(completed, record)); err != nil {
 		return err
 	}
 	return stageMVCCLearnerRequests(ctx, metadata, slices.Delete(requests, current, current+1))
@@ -128,7 +188,13 @@ func sameMVCCLearnerInstall(a, b raftengine.LearnerSnapshotCompletion) bool {
 	return a.Request == b.Request && a.Index == b.Index && a.Term == b.Term && a.FSMGeneration == b.FSMGeneration
 }
 
-func (f *kvFSM) readMVCCLearnerCompletions(ctx context.Context, metadata store.RaftControlMetadataStore) ([]raftengine.LearnerSnapshotCompletion, error) {
+// The embedded proof preserves the JSON shape of existing receipt records.
+type mvccCommittedLearnerInstall struct {
+	raftengine.LearnerSnapshotCompletion
+	CommitIndex uint64 `json:",omitempty"`
+}
+
+func (f *kvFSM) readMVCCLearnerCompletions(ctx context.Context, metadata store.RaftControlMetadataStore) ([]mvccCommittedLearnerInstall, error) {
 	body, err := metadata.ReadRaftControlMetadata(ctx, mvccLearnerCompletionsKey)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, nil
@@ -136,13 +202,13 @@ func (f *kvFSM) readMVCCLearnerCompletions(ctx context.Context, metadata store.R
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	var completions []raftengine.LearnerSnapshotCompletion
+	var completions []mvccCommittedLearnerInstall
 	err = json.Unmarshal(body, &completions)
 	return completions, errors.WithStack(err)
 }
 
 func stageMVCCLearnerCompletions(ctx context.Context, metadata store.RaftControlMetadataStore,
-	completions []raftengine.LearnerSnapshotCompletion,
+	completions []mvccCommittedLearnerInstall,
 ) error {
 	if len(completions) == 0 {
 		return errors.WithStack(metadata.DeleteRaftControlMetadata(ctx, mvccLearnerCompletionsKey))

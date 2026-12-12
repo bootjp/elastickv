@@ -23,7 +23,7 @@ type snapshotReceive struct {
 	prepare               func(uint64) error
 	protect               func(uint64) bool
 	unprotect             func(uint64)
-	joinPlaintext         bool
+	preflight             func(context.Context, raftpb.Message) error
 	engine                *Engine
 	lease                 *receivedSnapshotLease
 }

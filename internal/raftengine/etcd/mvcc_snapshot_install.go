@@ -173,6 +173,9 @@ func (e *Engine) finishReceivedMVCCReady(native *nativeRaftStorage, rd etcdraft.
 	if err := native.retireReceivedSnapshotStages(); err != nil {
 		return err
 	}
+	if err := e.refreshMVCCSenderCutoverAfterSnapshot(context.Background()); err != nil {
+		return err
+	}
 	if err := e.reconcilePendingConfChangeFenceAt(e.applied); err != nil {
 		return err
 	}
@@ -186,6 +189,7 @@ func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode, selected rafteng
 		e.releaseProtectedReceivedFSMSnapshotsUpToLocked(e.applied)
 	}
 	e.mvccPeerView.Store(nil)
+	e.mvccPeerApplied = nil
 	// Refresh can invalidate the old leadership/configuration projection.
 	// Reconcile afterwards so that it cannot suspend the new generation.
 	e.refreshStatus()
@@ -486,12 +490,23 @@ func (e *Engine) applyReceivedCandidateConfiguration(candidate StateMachine, ent
 		identity := raftengine.NewAppliedEntryIdentity(entry.GetIndex(), entry.GetTerm(), int32(entry.GetType()), entry.GetData())
 		return errors.WithStack(fsm.ApplyProtectedLearnerAdd(context.Background(), identity, change, before, after))
 	}
+	return e.recordReceivedMVCCConfiguration(candidate, entry, before, after)
+}
+
+func (e *Engine) recordReceivedMVCCConfiguration(candidate StateMachine, entry raftpb.Entry, before, after raftengine.NativeConfiguration) error {
 	clear := (&Engine{fsm: candidate}).deliverApplyIdentity(entry, entry.GetData())
 	defer clear()
-	return recordNamespaceConfiguration(candidate, after.Index, raftpb.ConfState{
+	var promotion *raftengine.MVCCLearnerPromotionTransition
+	if e.peerMVCCAuth != nil && !e.UsesProtectedMembership() {
+		promotion = mvccPromotionTransition(&before, after)
+		if promotion != nil && !isMVCCPromotionEntry(&entry, promotion.Peer) {
+			promotion = nil
+		}
+	}
+	return recordNamespaceConfigurationChange(candidate, after.Index, raftpb.ConfState{
 		Voters: after.Voters, VotersOutgoing: after.VotersOutgoing, Learners: after.Learners,
 		LearnersNext: after.LearnersNext, AutoLeave: &after.AutoLeave,
-	})
+	}, raftengine.MVCCLearnerConfiguration{Added: addedMVCCLearners(before, after.Learners), Promotion: promotion})
 }
 
 func candidateNativeConfiguration(fsm StateMachine, conf *raftpb.ConfState, peers map[uint64]Peer) raftengine.NativeConfiguration {

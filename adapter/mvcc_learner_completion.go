@@ -14,9 +14,9 @@ import (
 func WithInternalMVCCLearnerCompletion(fsm raftengine.StateMachine) InternalOption {
 	return func(i *Internal) {
 		if authorizer, ok := fsm.(interface {
-			VerifyMVCCLearnerCompletion(context.Context, raftengine.LearnerSnapshotCompletion) error
+			PreflightMVCCLearnerCompletion(context.Context, raftengine.LearnerSnapshotCompletion) (uint64, error)
 		}); ok {
-			i.mvccLearnerCompletionVerifier = authorizer.VerifyMVCCLearnerCompletion
+			i.mvccLearnerCompletionVerifier = authorizer.PreflightMVCCLearnerCompletion
 		}
 	}
 }
@@ -27,15 +27,27 @@ func (i *Internal) forwardMVCCLearnerCompletion(ctx context.Context, req *pb.For
 	if i.mvccLearnerCompletionVerifier == nil || i.adminProposer == nil {
 		return nil, errors.WithStack(status.Error(codes.FailedPrecondition, "MVCC learner completion is disabled"))
 	}
-	if err := i.mvccLearnerCompletionVerifier(ctx, proof); err != nil {
+	if !i.mvccLearnerCompletionMu.TryLock() {
+		return nil, errors.WithStack(status.Error(codes.ResourceExhausted, "MVCC learner completion already in flight"))
+	}
+	defer i.mvccLearnerCompletionMu.Unlock()
+	committed, err := i.mvccLearnerCompletionVerifier(ctx, proof)
+	if err != nil {
 		return nil, errors.WithStack(status.Error(codes.PermissionDenied, kv.ErrMVCCLearnerCompletion.Error()))
+	}
+	if committed != 0 {
+		return &pb.ForwardAdminProposalResponse{CommitIndex: committed}, nil
 	}
 	result, err := i.adminProposer.ProposeAdmin(ctx, req.GetPayload())
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	return mvccLearnerCompletionResponse(result, proof.Request)
+}
+
+func mvccLearnerCompletionResponse(result *raftengine.ProposalResult, request raftengine.LearnerSnapshotRequest) (*pb.ForwardAdminProposalResponse, error) {
 	if result != nil {
-		if completed, ok := result.Response.(raftengine.LearnerSnapshotRequest); ok && completed == proof.Request {
+		if completed, ok := result.Response.(raftengine.LearnerSnapshotRequest); ok && completed == request {
 			return &pb.ForwardAdminProposalResponse{CommitIndex: result.CommitIndex}, nil
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -47,6 +48,63 @@ func TestTransportContextPreservesExistingDeadline(t *testing.T) {
 	deadline, ok := ctx.Deadline()
 	require.True(t, ok)
 	require.Equal(t, parentDeadline, deadline)
+}
+
+func TestSnapshotRejectsLearnerHeaderBeforeReceiveSlotAndSpool(t *testing.T) {
+	t.Parallel()
+	f := newMVCCPromotionTestFixture(t)
+	receiver := f.node(t, 1, 1, f.before, nil)
+	message := raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), From: uint64Ptr(3), To: uint64Ptr(1),
+		Snapshot: &raftpb.Snapshot{Metadata: testSnapshotMetadata(2, 1, f.before.Voters)}}
+	wire, err := f.auth[3].signFrame(message, mvccPeerWireContext{
+		Participation: mvccPeerParticipation{From: f.request.Participation}, Payload: [32]byte{1},
+	})
+	require.NoError(t, err)
+	header, err := snapshotMessageHeader(wire)
+	require.NoError(t, err)
+	transport := NewGRPCTransport(nil)
+	spoolDir := t.TempDir()
+	transport.SetSpoolDir(spoolDir)
+	transport.SetFSMSnapDir(t.TempDir())
+	transport.SetSnapshotPreflight(func(ctx context.Context, metadata raftpb.Message) error {
+		_, err := receiver.verifyMVCCPeerContext(ctx, metadata)
+		return err
+	})
+	// A valid transfer already owns the slot. The rejected sender must
+	// receive the authority error without disturbing that transfer.
+	transport.snapshotReceiveSem <- struct{}{}
+	stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{
+		{Metadata: header}, {Chunk: []byte("payload must remain unread"), Final: true},
+	}}
+	require.ErrorIs(t, transport.SendSnapshot(stream), errMVCCPeerParticipation)
+	require.Len(t, transport.snapshotReceiveSem, 1)
+	require.Equal(t, 1, stream.index)
+	files, err := os.ReadDir(spoolDir)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestSnapshotRejectsSignedFollowerResponseAsHeader(t *testing.T) {
+	t.Parallel()
+	f := newMVCCPromotionTestFixture(t)
+	response := raftpb.Message{Type: messageTypePtr(raftpb.MsgHeartbeatResp), From: uint64Ptr(3), To: uint64Ptr(1)}
+	wire, err := f.auth[3].signFrame(response, mvccPeerWireContext{
+		Participation: mvccPeerParticipation{From: f.request.Participation},
+	})
+	require.NoError(t, err)
+	header, err := proto.Marshal(&wire)
+	require.NoError(t, err)
+	transport := NewGRPCTransport(nil)
+	spoolDir := t.TempDir()
+	transport.SetSpoolDir(spoolDir)
+	stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{
+		{Metadata: header}, {Chunk: []byte("payload must remain unread"), Final: true},
+	}}
+	require.ErrorIs(t, transport.SendSnapshot(stream), errSnapshotMetadataNil)
+	require.Equal(t, 1, stream.index)
+	files, err := os.ReadDir(spoolDir)
+	require.NoError(t, err)
+	require.Empty(t, files)
 }
 
 func TestSplitSnapshotMessageReusesClonedPayload(t *testing.T) {
@@ -2200,5 +2258,85 @@ func TestStandaloneSnapshotCleanupRetainsPublishedFile(t *testing.T) {
 				require.Equal(t, [][]byte{[]byte("received value")}, fsm.Applied())
 			}
 		})
+	}
+}
+
+type stalledSnapshotHeader struct {
+	testSendSnapshotServer
+	entered, resume chan struct{}
+}
+
+func (s *stalledSnapshotHeader) Recv() (*pb.EtcdRaftSnapshotChunk, error) {
+	close(s.entered)
+	<-s.resume
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestSnapshotPreflightBoundsPlaintextOwnerHandlers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := NewGRPCTransport(nil)
+		resume := make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		result := make(chan error, 2)
+		for range 2 {
+			s := &stalledSnapshotHeader{entered: make(chan struct{}), resume: resume}
+			go func() { result <- tr.SendSnapshot(s) }()
+			<-s.entered
+		}
+		time.Sleep(snapshotHeaderTimeout)
+		for range 2 {
+			require.Equal(t, codes.DeadlineExceeded, status.Code(<-result))
+		}
+		extra := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{{}}}
+		require.Equal(t, codes.ResourceExhausted, status.Code(tr.SendSnapshot(extra)))
+		require.Zero(t, extra.index)
+		require.Len(t, tr.snapshotHandlers, 2)
+		require.Len(t, tr.snapshotHeaderSlots, 2)
+		require.Empty(t, tr.snapshotReceiveSem)
+		require.ErrorContains(t, tr.bindEngine(&Engine{}, ""), "snapshot receive in progress")
+		closed := make(chan error, 1)
+		go func() { closed <- tr.Close() }()
+		synctest.Wait()
+		require.Empty(t, closed)
+		release()
+		require.NoError(t, <-closed)
+		require.Empty(t, tr.snapshotHandlers)
+		require.Empty(t, tr.snapshotHeaderSlots)
+		require.NoError(t, tr.bindEngine(&Engine{}, ""))
+	})
+}
+
+func TestStandaloneSnapshotBlocksBindingAndJoinsBeforeReopen(t *testing.T) {
+	transport := NewGRPCTransport(nil)
+	transport.SetSnapshotPreflight(func(context.Context, raftpb.Message) error { return io.ErrClosedPipe })
+	stalled := &stalledSnapshotHeader{entered: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(stalled.resume) })
+	defer resume()
+	rpc := make(chan error, 1)
+	go func() { rpc <- transport.SendSnapshot(stalled) }()
+	testutil.Closed(t, stalled.entered, time.Second, "standalone receive entered Recv")
+
+	require.ErrorContains(t, transport.bindEngine(&Engine{}, ""), "snapshot receive in progress")
+	closed := make(chan error, 1)
+	go func() { closed <- transport.Close() }()
+	require.ErrorIs(t, testutil.Recv(t, rpc, time.Second, "shutdown released RPC"), errClosed)
+	require.Empty(t, closed, "Close must still join the blocked receive")
+	require.Error(t, transport.bindEngine(&Engine{}, ""))
+	resume()
+	require.NoError(t, testutil.Recv(t, closed, time.Second, "standalone receive joined"))
+
+	cfg := OpenConfig{NodeID: 1, LocalID: "n1", LocalAddress: "localhost:7001", DataDir: t.TempDir(),
+		Peers: []Peer{{NodeID: 1, ID: "n1", Address: "localhost:7001"}}, Bootstrap: true, Transport: transport}
+	for range 2 {
+		cfg.StateMachine = &testStateMachine{}
+		engine, err := Open(t.Context(), cfg)
+		require.NoError(t, err)
+		require.Nil(t, transport.snapshotReceive().preflight, "binding replaces the previous owner's preflight")
+		transport.SetSnapshotPreflight(func(context.Context, raftpb.Message) error { return io.ErrUnexpectedEOF })
+		stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{receivedChunk(t, 10, nil)}}
+		require.ErrorIs(t, transport.SendSnapshot(stream), io.ErrUnexpectedEOF)
+		require.NoError(t, engine.Close())
+		cfg.Bootstrap = false
 	}
 }

@@ -3,16 +3,21 @@ package etcd
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/peersession"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type receivedSnapshotHandler struct {
-	abort func()
-	done  chan struct{}
-	stop  chan struct{}
+	abort    func()
+	done     chan struct{}
+	stop     chan struct{}
+	heldSlot <-chan struct{}
 }
 
 type transportCloseResult struct {
@@ -94,14 +99,19 @@ func (t *GRPCTransport) beginSnapshotReceive(ctx context.Context) (snapshotRecei
 		return snapshotReceive{}, nil, errors.WithStack(errClosed)
 	}
 	r := t.snapshotReceiveLocked()
-	if !r.joinPlaintext && r.engine == nil {
-		return r, nil, nil
+	if r.engine != nil && abortErr != nil {
+		return snapshotReceive{}, nil, errors.WithStack(abortErr)
 	}
-	h := &receivedSnapshotHandler{done: make(chan struct{})}
+	if t.snapshotHeaderSlots == nil {
+		t.snapshotHeaderSlots = make(chan struct{}, snapshotHeaderLimit)
+	}
+	select {
+	case t.snapshotHeaderSlots <- struct{}{}:
+	default:
+		return snapshotReceive{}, nil, errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot preflight busy"))
+	}
+	h := &receivedSnapshotHandler{done: make(chan struct{}), heldSlot: t.snapshotHeaderSlots}
 	if r.engine != nil {
-		if abortErr != nil {
-			return snapshotReceive{}, nil, errors.WithStack(abortErr)
-		}
 		h.abort = abort
 	} else {
 		h.stop = make(chan struct{})
@@ -114,31 +124,90 @@ func (t *GRPCTransport) beginSnapshotReceive(ctx context.Context) (snapshotRecei
 	return r, h, nil
 }
 
-func (t *GRPCTransport) finishSnapshotHandler(h *receivedSnapshotHandler) {
-	if h == nil {
-		return
-	}
+func (t *GRPCTransport) finishSnapshotDelivery(h *receivedSnapshotHandler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	<-h.heldSlot
 	delete(t.snapshotHandlers, h)
 	close(h.done)
 }
 
-func (t *GRPCTransport) finishSnapshotDelivery(h *receivedSnapshotHandler) {
-	if t.snapshotReceiveSem != nil {
-		<-t.snapshotReceiveSem
+type snapshotHeader struct {
+	metadata raftpb.Message
+	first    *pb.EtcdRaftSnapshotChunk
+	err      error
+}
+
+// Returning the RPC interrupts a real gRPC Recv. Until Recv (or verification)
+// returns, the reader owns the header slot and registration. Only the RPC can
+// start payload delivery, after the reader hands back the authenticated header.
+func (t *GRPCTransport) awaitSnapshotHeader(stream pb.EtcdRaft_SendSnapshotServer, receive *snapshotReceive,
+	h *receivedSnapshotHandler,
+) (snapshotHeader, plaintextSnapshotPin, error) {
+	ctx, cancel := context.WithTimeout(stream.Context(), snapshotHeaderTimeout)
+	defer cancel()
+	ready := make(chan snapshotHeader)
+	abandoned := make(chan struct{})
+	defer close(abandoned)
+	go func() {
+		metadata, first, err := receive.preflightSnapshotStream(ctx, stream)
+		select {
+		case ready <- snapshotHeader{metadata, first, err}:
+		case <-abandoned:
+			t.finishSnapshotDelivery(h)
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return snapshotHeader{}, plaintextSnapshotPin{}, errors.WithStack(status.FromContextError(ctx.Err()).Err())
+	case <-h.stop:
+		return snapshotHeader{}, plaintextSnapshotPin{}, errors.WithStack(errClosed)
+	case header := <-ready:
+		pin, err := t.admitSnapshotPayload(ctx, h, header.err)
+		if err != nil {
+			t.finishSnapshotDelivery(h)
+		}
+		return header, pin, err
 	}
-	t.finishSnapshotHandler(h)
+}
+
+func (t *GRPCTransport) admitSnapshotPayload(ctx context.Context, h *receivedSnapshotHandler, headerErr error) (plaintextSnapshotPin, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return plaintextSnapshotPin{}, errors.WithStack(errClosed)
+	}
+	if err := ctx.Err(); err != nil {
+		return plaintextSnapshotPin{}, errors.WithStack(status.FromContextError(err).Err())
+	}
+	// The timer's notification can lag the absolute deadline.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return plaintextSnapshotPin{}, errors.WithStack(status.Error(codes.DeadlineExceeded, "etcd raft snapshot header timeout"))
+	}
+	if headerErr != nil {
+		return plaintextSnapshotPin{}, headerErr
+	}
+	if t.snapshotReceiveSem == nil {
+		t.snapshotReceiveSem = make(chan struct{}, 1)
+	}
+	select {
+	case t.snapshotReceiveSem <- struct{}{}:
+		<-h.heldSlot
+		h.heldSlot = t.snapshotReceiveSem
+		return plaintextSnapshotPin{owner: t.plaintextSnapshotOwner}, nil
+	default:
+		return plaintextSnapshotPin{}, errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
+	}
 }
 
 // Plaintext has no authenticated connection-abort capability. Returning the
 // RPC on shutdown lets gRPC cancel a blocked Recv. Keep ownership registered
 // until both the RPC and the file-backed delivery have finished.
-func (t *GRPCTransport) deliverPlaintextSnapshot(stream pb.EtcdRaft_SendSnapshotServer, receive *snapshotReceive, h *receivedSnapshotHandler) error {
+func (t *GRPCTransport) deliverPlaintextSnapshot(stream pb.EtcdRaft_SendSnapshotServer, h *receivedSnapshotHandler, deliver func() error) error {
 	abandoned := make(chan struct{})
 	result := make(chan error)
 	go func() {
-		err := t.deliverSnapshotStream(stream, receive)
+		err := deliver()
 		select {
 		case result <- err:
 			// The RPC now owns the slot through SendAndClose.

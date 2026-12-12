@@ -166,6 +166,17 @@ The learner status is queried outside the Raft loop. Before proposing, the
 leader rechecks the term, configuration index, and replication progress.
 Retry `FailedPrecondition` as the learner catches up.
 
+For an unprotected MVCC group with Raft peer authentication, promotion also
+waits for a signed applied-index response from **every predecessor voter** at
+or beyond the learner-add configuration. Upgrade all voters before promoting;
+an older binary does not send this response. If a voter is permanently lost,
+remove it through Raft membership while a quorum remains, then retry the
+promotion against the new voter roster. Keep the predecessor voters available
+until the promoted member has received its signed promotion grant and the
+remaining voters have applied the promotion. A learner added before upgrade
+can use its recorded participation even when the original add entry has been
+compacted, but only after the upgraded voters have established this cut.
+
 Pass a nonzero `min_applied_index` in regular operation. The existing
 `skip_min_applied_check=true` flag permits omitting the caller's minimum.
 When the caller omits the minimum, the leader uses its observed commit index.
@@ -300,6 +311,12 @@ large learner join. Before rolling a voter back to a version with the
 synchronous configuration path, verify its local durable snapshot covers
 its latest configuration index. This ensures that the older binary has a
 complete membership and address inventory at its recovery boundary.
+Pause learner additions, removals, and promotions from the first voter
+rollback until every voter has been upgraded again. The older binary cannot
+record the exact learner-add identity required by the new sender protocol;
+an add made during this interval can leave the learner unable to promote after
+re-upgrade, even if the older voter has applied the add. If a membership
+change is required, finish re-upgrading all voters first.
 
 ## Observability
 

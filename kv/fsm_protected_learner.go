@@ -323,7 +323,8 @@ func stageProtectedLearnerAddReceipt(ctx context.Context, metadata store.RaftCon
 }
 
 func (f *kvFSM) stageProtectedLearnerConfiguration(ctx context.Context, state namespaceConfiguration, receipt *raftengine.ProtectedLearnerAdd) error {
-	if err := f.stageLearnerSnapshotRequests(ctx, state.Index, state.Members, []uint64{receipt.Change.Candidate.ID}); err != nil {
+	added := []uint64{receipt.Change.Candidate.ID}
+	if err := f.stageLearnerSnapshotRequests(ctx, state.Index, state.Members, raftengine.MVCCLearnerConfiguration{Learners: added, Added: added}); err != nil {
 		return err
 	}
 	pending, err := f.PendingLearnerSnapshots(ctx)

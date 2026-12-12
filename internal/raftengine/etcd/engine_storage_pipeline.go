@@ -544,26 +544,24 @@ func (e *Engine) tagPipelineCommitReplies(messages []*raftpb.Message, previous, 
 }
 
 func (e *Engine) holdPipelineCommitReply(msg *raftpb.Message, previous, index, disk uint64) bool {
-	var req dispatchRequest
-	p := e.storagePipeline
-	if p.stepReply != nil && outboundDispatchBytes(msg) <= p.stepReply.bytes {
-		req = dispatchRequest{msg: cloneDispatchMessage(*msg), permit: p.stepReply}
-		p.stepReply = nil
-	} else {
-		var ok bool
-		req, ok = e.tryPrepareOwnedDispatchRequest(*msg)
-		if !ok {
+	req := dispatchRequest{msg: *msg, commitReply: true}
+	if e.peerMVCCAuth != nil {
+		if err := e.captureMVCCDispatch(&req); err != nil {
 			return false
 		}
 	}
-	req.commitReply = true
-	if e.peerMVCCAuth != nil {
-		participation, err := e.captureMVCCParticipation(*msg)
-		if err != nil {
-			closeDispatchRequest(req)
+	p := e.storagePipeline
+	bytes := pipelineAddBytes(outboundDispatchBytes(&req.msg), outboundPromotionBytes(req))
+	if p.stepReply != nil && bytes <= p.stepReply.bytes {
+		req.msg = cloneDispatchMessage(req.msg)
+		req.permit = p.stepReply
+		p.stepReply = nil
+	} else {
+		var ok bool
+		req, ok = e.tryOwnDispatchRequest(req)
+		if !ok {
 			return false
 		}
-		req.participation = participation
 	}
 	route := e.captureRemovedLeaderRoute(msg, previous, index)
 	reply := &pipelineCommitReply{dispatcher: e.peerDispatchers[msg.GetTo()], index: index, diskFence: disk, route: route, request: req}

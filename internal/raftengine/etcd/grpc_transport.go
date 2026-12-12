@@ -32,6 +32,8 @@ const defaultSnapshotChunkSize = 16 << 20
 
 const defaultDispatchTimeout = 5 * time.Second
 const defaultSnapshotDispatchTimeout = 30 * time.Minute
+const snapshotHeaderTimeout = 5 * time.Second
+const snapshotHeaderLimit = 2
 const defaultSendStreamReprobeInterval = 30 * time.Second
 const sendStreamEnabledEnvVar = "ELASTICKV_RAFT_SEND_STREAM"
 
@@ -148,6 +150,7 @@ type GRPCTransport struct {
 	sendStreamCtx           context.Context
 	sendStreamCancel        context.CancelFunc
 	handler                 MessageHandler
+	snapshotPreflight       func(context.Context, raftpb.Message) error
 	startupIngressBlocked   bool
 	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
 	snapshotChunkSize       int
@@ -166,9 +169,10 @@ type GRPCTransport struct {
 	// bridgeSem limits concurrent bridge-mode snapshot materializations so
 	// that aggregate in-memory allocation stays bounded even when multiple
 	// dispatch workers run simultaneously.
-	bridgeSem          chan struct{}
-	snapshotSendSem    chan struct{}
-	snapshotReceiveSem chan struct{}
+	bridgeSem           chan struct{}
+	snapshotSendSem     chan struct{}
+	snapshotReceiveSem  chan struct{}
+	snapshotHeaderSlots chan struct{}
 
 	sendStreamOpenCount      atomic.Uint64
 	sendStreamReconnectCount atomic.Uint64
@@ -272,6 +276,17 @@ func (t *GRPCTransport) SetHandler(handler MessageHandler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.handler = handler
+}
+
+// SetSnapshotPreflight verifies signed snapshot metadata before the receive
+// slot or spool is allocated. The ordinary handler rechecks the full payload.
+func (t *GRPCTransport) SetSnapshotPreflight(preflight func(context.Context, raftpb.Message) error) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.snapshotPreflight = preflight
+	t.mu.Unlock()
 }
 
 func (t *GRPCTransport) SetSpoolDir(dir string) {
@@ -1045,37 +1060,35 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 	if err != nil {
 		return err
 	}
-	if t.snapshotReceiveSem != nil {
-		select {
-		case t.snapshotReceiveSem <- struct{}{}:
-		default:
-			t.finishSnapshotHandler(handler)
-			return errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
-		}
+	header, pin, err := t.awaitSnapshotHeader(stream, &receive, handler)
+	if err != nil {
+		return err
 	}
-	if receive.joinPlaintext {
-		return t.deliverPlaintextSnapshot(stream, &receive, handler)
+	deliver := func() error {
+		return t.deliverSnapshotPayload(stream, &receive, header, pin)
+	}
+	if receive.engine == nil {
+		return t.deliverPlaintextSnapshot(stream, handler, deliver)
 	}
 	defer t.finishSnapshotDelivery(handler)
-	if err := t.deliverSnapshotStream(stream, &receive); err != nil {
+	if err := deliver(); err != nil {
 		return err
 	}
 	return errors.WithStack(stream.SendAndClose(&pb.EtcdRaftAck{}))
 }
 
-func (t *GRPCTransport) deliverSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer, receive *snapshotReceive) error {
+func (t *GRPCTransport) deliverSnapshotPayload(stream pb.EtcdRaft_SendSnapshotServer, receive *snapshotReceive,
+	header snapshotHeader, published plaintextSnapshotPin,
+) error {
 	if receive.engine != nil {
 		defer receive.discard()
 	}
-	t.mu.RLock()
-	published := plaintextSnapshotPin{owner: t.plaintextSnapshotOwner}
-	t.mu.RUnlock()
 	defer func() {
 		if published.file != nil {
 			_ = published.file.Close()
 		}
 	}()
-	msg, err := receive.readPinned(stream, &published)
+	msg, err := receive.readPinned(stream, &published, header.metadata, header.first)
 	if err != nil {
 		return err
 	}
@@ -1084,12 +1097,28 @@ func (t *GRPCTransport) deliverSnapshotStream(stream pb.EtcdRaft_SendSnapshotSer
 		ctx = context.WithValue(ctx, receivedSnapshotContextKey{}, receive)
 	}
 	if err := t.handle(ctx, msg); err != nil {
-		if receive.engine == nil && receive.fsmSnapDir != "" && msg.GetSnapshot().GetMetadata().GetIndex() != 0 {
-			published.removeOrphanedFSMSnapshot(receive, msg)
-		}
+		published.removeOrphanedFSMSnapshot(receive, msg)
 		return err
 	}
 	return nil
+}
+
+func (r *snapshotReceive) preflightSnapshotStream(ctx context.Context, stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
+	*pb.EtcdRaftSnapshotChunk, error,
+) {
+	metadata, firstPayloadChunk, err := receiveSnapshotMetadata(ctx, stream)
+	if err != nil {
+		return raftpb.Message{}, nil, err
+	}
+	if r.preflight != nil {
+		if err := ctx.Err(); err != nil {
+			return raftpb.Message{}, nil, errors.WithStack(err)
+		}
+		if err := r.preflight(ctx, metadata); err != nil {
+			return raftpb.Message{}, nil, err
+		}
+	}
+	return metadata, firstPayloadChunk, nil
 }
 
 func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
@@ -1115,6 +1144,9 @@ func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
 // Hold the spool inode open across delivery. A checkpoint can replace the
 // canonical name while the handler is running, even at the same Raft index.
 func (pin *plaintextSnapshotPin) removeOrphanedFSMSnapshot(r *snapshotReceive, msg raftpb.Message) {
+	if r.engine != nil || r.fsmSnapDir == "" || msg.GetSnapshot().GetMetadata().GetIndex() == 0 {
+		return
+	}
 	tok, err := snapshotTokenForMetadata(msg.Snapshot)
 	if err != nil {
 		return
@@ -1533,18 +1565,22 @@ func (t *GRPCTransport) snapshotReceive() snapshotReceive {
 
 func (t *GRPCTransport) snapshotReceiveLocked() snapshotReceive {
 	r := snapshotReceive{placement: t.spoolDir, fsmSnapDir: t.fsmSnapDir, prepare: t.prepareFSMWrite, protect: t.protectFSMWrite, unprotect: t.unprotectFSMWrite}
+	r.preflight = t.snapshotPreflight
 	if t.fsmSnapDir != "" {
 		r.placement = t.fsmSnapDir
 		if t.peerSession != nil {
 			r.engine = t.syncSnapshotReceiver
 		}
 	}
-	r.joinPlaintext = r.engine == nil && (r.fsmSnapDir != "" || t.ownerDone != nil)
 	return r
 }
 
 func (r *snapshotReceive) read(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, error) {
-	return r.readPinned(stream, nil)
+	metadata, first, err := r.preflightSnapshotStream(stream.Context(), stream)
+	if err != nil {
+		return raftpb.Message{}, err
+	}
+	return r.readPinned(stream, nil, metadata, first)
 }
 
 type plaintextSnapshotPin struct {
@@ -1593,11 +1629,9 @@ func (pin *plaintextSnapshotPin) open(r *snapshotReceive, spool *snapshotSpool) 
 	return errors.WithStack(err)
 }
 
-func (r *snapshotReceive) readPinned(stream pb.EtcdRaft_SendSnapshotServer, pin *plaintextSnapshotPin) (raftpb.Message, error) {
-	metadata, firstPayloadChunk, err := receiveSnapshotMetadata(stream)
-	if err != nil {
-		return raftpb.Message{}, err
-	}
+func (r *snapshotReceive) readPinned(stream pb.EtcdRaft_SendSnapshotServer, pin *plaintextSnapshotPin,
+	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk,
+) (raftpb.Message, error) {
 	if err := r.acquire(metadata); err != nil {
 		return raftpb.Message{}, err
 	}
@@ -1784,11 +1818,15 @@ func nextSnapshotChunk(
 }
 
 func receiveSnapshotMetadata(
+	ctx context.Context,
 	stream pb.EtcdRaft_SendSnapshotServer,
 ) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
 	var metadata raftpb.Message
 	seenMetadata := false
 	for {
+		if err := ctx.Err(); err != nil {
+			return raftpb.Message{}, nil, errors.WithStack(err)
+		}
 		chunk, err := recvSnapshotChunk(stream)
 		if err != nil {
 			return raftpb.Message{}, nil, err
