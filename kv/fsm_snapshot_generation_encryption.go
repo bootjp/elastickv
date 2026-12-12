@@ -1,8 +1,6 @@
 package kv
 
 import (
-	"context"
-
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
@@ -38,6 +36,33 @@ func (c *encryptedSnapshotCandidate) prepareEncryptionPublication() (func() erro
 		return nil, err
 	}
 	return publish, errors.WithStack(store.SetSnapshotCandidateGenerationStamp(c.store, stamp))
+}
+
+func (f *kvFSM) validateSnapshotTailCheckpoint(commit uint64) error {
+	source, ok := f.store.(encryptionSnapshotCheckpointReader)
+	if !ok {
+		return errors.Wrap(store.ErrNotSupported, "read received snapshot encryption checkpoint")
+	}
+	stored, present, err := source.LoadEncryptionSnapshotCheckpoint()
+	if err != nil {
+		return errors.Wrap(err, "read received snapshot encryption checkpoint")
+	}
+	expected := f.encryptionCheckpoint
+	if stored != expected || present != (expected.Index != 0) || expected.Index > commit {
+		return errors.New("received snapshot encryption checkpoint disagrees with the committed candidate")
+	}
+	if !present {
+		return nil
+	}
+	applier, ok := f.encryption.(*encryption.Applier)
+	if !ok {
+		return errors.New("received snapshot encryption checkpoint requires a candidate applier")
+	}
+	sidecar, err := applier.SnapshotCheckpoint()
+	if err != nil || sidecar != stored {
+		return errors.Join(errors.New("received snapshot encryption checkpoint disagrees with the candidate sidecar"), err)
+	}
+	return nil
 }
 
 type snapshotEncryptionFork struct {
@@ -83,7 +108,8 @@ func (f *kvFSM) prepareSnapshotTailCandidate(st store.MVCCStore, index, ceiling,
 	if err != nil {
 		return nil, nil, err
 	}
-	candidate := newKVFSMWithHLC(st, NewHLC(), WithActiveTimestampTracker(NewActiveTimestampTracker()), WithRouteHistory(f.routes, f.shardGroupID),
+	candidate := newKVFSMWithHLC(st, NewHLC(), WithActiveTimestampTracker(NewActiveTimestampTracker(WithActiveTimestampTrackerSweepInterval(0))),
+		WithRouteHistory(f.routes, f.shardGroupID),
 		WithMVCCActivationAuthorizer(f.mvccActivationAuthorizer), WithMVCCLearnerCompletionAuthorizer(f.mvccLearnerAuthorizer),
 		WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
 	var target raftengine.StateMachine = candidate
@@ -92,9 +118,6 @@ func (f *kvFSM) prepareSnapshotTailCandidate(st store.MVCCStore, index, ceiling,
 		target = &encryptedSnapshotCandidate{kvFSM: candidate, applier: fork.applier, cipher: fork.cipher, sealEncryption: fork.seal}
 	}
 	candidate.ttlInlineCapabilityDisabled = f.ttlInlineCapabilityDisabled
-	if err := candidate.reloadMigrationConfiguration(context.Background()); err != nil {
-		return nil, nil, err
-	}
 	if err := candidate.restoreSnapshotRuntime(ceiling, cutover, checkpoint); err != nil {
 		return nil, nil, err
 	}

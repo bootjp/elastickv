@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -80,6 +82,90 @@ func TestEncryptionSnapshotCheckpointRejectsTruncationWithoutMutation(t *testing
 	before := fsm.encryptionCheckpoint
 	require.Error(t, fsm.RestoreSnapshotHeader(bytes.NewReader(payload.Bytes()[:snapshotCheckpointHeaderLen-1])))
 	require.Equal(t, before, fsm.encryptionCheckpoint)
+}
+
+func TestPebbleRestoreRejectsCheckpointMismatchBeforeSwap(t *testing.T) {
+	testPebbleRestoreRejectsCheckpointBeforeSwap(t, false)
+}
+
+func TestPebbleRestoreRejectsMissingCheckpointBeforeSwap(t *testing.T) {
+	testPebbleRestoreRejectsCheckpointBeforeSwap(t, true)
+}
+
+func testPebbleRestoreRejectsCheckpointBeforeSwap(t *testing.T, missing bool) {
+	t.Helper()
+	cp := encryption.SnapshotCheckpoint{Index: 6, State: [32]byte{1, 2, 3}}
+	sourceStore, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "source"))
+	require.NoError(t, err)
+	require.NoError(t, sourceStore.PutAt(t.Context(), []byte("incoming"), []byte("new"), 5, 0))
+	checkpointStore, ok := sourceStore.(interface {
+		SaveEncryptionSnapshotCheckpoint(encryption.SnapshotCheckpoint) error
+	})
+	require.True(t, ok)
+	if !missing {
+		require.NoError(t, checkpointStore.SaveEncryptionSnapshotCheckpoint(cp))
+	}
+	source, ok := NewKvFSMWithHLC(sourceStore, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	source.encryptionCheckpoint = cp
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	var payload bytes.Buffer
+	_, err = snapshot.WriteTo(&payload)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.Close())
+	require.NoError(t, sourceStore.Close())
+	corrupt := bytes.Clone(payload.Bytes())
+	want := "physical snapshot header and FSM record disagree"
+	if missing {
+		want = "physical snapshot header has no FSM record"
+	} else {
+		corrupt[42] ^= 1 // Change the state while keeping the header and body well formed.
+	}
+	_, _, headerCheckpoint, err := ReadSnapshotHeaderWithCheckpoint(bufio.NewReader(bytes.NewReader(corrupt)))
+	require.NoError(t, err)
+	require.Equal(t, cp.Index, headerCheckpoint.Index)
+	if !missing {
+		require.NotEqual(t, cp.State, headerCheckpoint.State)
+	}
+	for _, mode := range []string{"plain", "indexed", "generation", "external", "tail"} {
+		t.Run(mode, func(t *testing.T) {
+			targetStore, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "target"))
+			require.NoError(t, err)
+			defer targetStore.Close()
+			require.NoError(t, targetStore.PutAt(t.Context(), []byte("existing"), []byte("retained"), 5, 0))
+			target, ok := NewKvFSMWithHLC(targetStore, NewHLC()).(*kvFSM)
+			require.True(t, ok)
+			var called bool
+			switch mode {
+			case "plain":
+				err = target.Restore(bytes.NewReader(corrupt))
+			case "indexed":
+				err = target.RestoreWithRaftSnapshotCommitAt(bytes.NewReader(corrupt), cp.Index, func() error {
+					called = true
+					return nil
+				})
+			case "generation":
+				err = target.RestoreRaftSnapshotGeneration(bytes.NewReader(corrupt), cp.Index, []byte("stamp"), func() error {
+					called = true
+					return nil
+				})
+			case "external":
+				err = target.RestoreWithContext(t.Context(), bytes.NewReader(corrupt), raftengine.SnapshotRestoreOptions{
+					Origin: raftengine.SnapshotRestoreExternalRebase,
+				})
+			case "tail":
+				err = target.RestoreRaftSnapshotGenerationTail(bytes.NewReader(corrupt), cp.Index, cp.Index, []byte("stamp"),
+					func(raftengine.StateMachine) error { called = true; return nil },
+					func() error { called = true; return nil })
+			}
+			require.ErrorContains(t, err, want)
+			require.False(t, called)
+			got, err := targetStore.GetAt(t.Context(), []byte("existing"), 5)
+			require.NoError(t, err)
+			require.Equal(t, []byte("retained"), got)
+		})
+	}
 }
 
 func TestEncryptionCheckpointAllowsTrailingV2Extensions(t *testing.T) {

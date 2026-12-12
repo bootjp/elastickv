@@ -76,12 +76,17 @@ func removePebbleArtifact(dir, identity string) error {
 }
 
 func newPebbleArtifact(parent, prefix string) (string, error) {
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return "", errors.WithStack(err)
+	}
+	defer root.Close()
 	dir, err := os.MkdirTemp(parent, prefix)
 	if err != nil {
 		return "", errors.WithStack(err)
 	}
 	if err := markPebbleOwner(dir, snapshotArtifactIdentity(dir, prefix)); err != nil {
-		return "", errors.Join(err, os.Remove(dir))
+		return "", errors.Join(err, root.Remove(filepath.Base(dir)))
 	}
 	return dir, nil
 }

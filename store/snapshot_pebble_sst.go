@@ -24,6 +24,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 )
 
 const (
@@ -35,6 +36,7 @@ const (
 	sstIngestSnapshotMaxFiles      = 1 << 20
 	defaultSSTIngestTargetFileSize = 64 << 20
 	sstIngestFilePerm              = 0600
+	pebbleRestoreLockFilePerm      = 0600
 )
 
 var pebbleSSTIngestSnapshotMagic = [8]byte{'E', 'K', 'V', 'S', 'S', 'T', 'I', '1'}
@@ -128,6 +130,7 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 		base + "-pebble-native-",
 		base + "-native-v2-",
 		base + "-snapshot-v2-",
+		base + "-restore-reservation-",
 		base + "-" + waitingMVCCFSMStage + "-",
 	}
 	for _, prefix := range prefixes {
@@ -148,6 +151,20 @@ func cleanupPebbleSnapshotArtifacts(dir string) error {
 		}
 	}
 	return removePebbleArtifact(restoreWorkDir(dir), restoreWorkName)
+}
+
+// lockPebbleRestoreDir serializes startup recovery with an active restore's
+// directory exchange. The lock lives beside the DB so renaming the DB cannot
+// change the lock inode. It must remain present across process restarts.
+func lockPebbleRestoreDir(dir string) (*fileutil.LockedFile, error) {
+	clean := filepath.Clean(dir)
+	parent := filepath.Dir(clean)
+	// #nosec G703 -- the configured Pebble directory is already the filesystem target of this store.
+	if err := os.MkdirAll(parent, dirPerms); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	lock, err := fileutil.LockFile(filepath.Join(parent, filepath.Base(clean)+".restore.lock"), os.O_RDWR|os.O_CREATE, pebbleRestoreLockFilePerm)
+	return lock, errors.WithStack(err)
 }
 
 func siblingPathsWithPrefix(parent, prefix string) ([]string, error) {
@@ -406,8 +423,11 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
-	if s.db == nil {
-		return nil, s.unavailableDBError()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, err
+	}
+	if s.keys != pebbleLegacyKeys {
+		return s.newPebbleSnapshotLocked()
 	}
 
 	fallback := func(reason error) (Snapshot, error) {
@@ -421,29 +441,17 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 		return snap, nil
 	}
 
-	// A checkpoint replays its copied WAL when opened for SST export. Forcing
-	// a memtable flush here would stall the Raft owner on unrelated SST I/O.
-	// Explicit LogData also rejects WAL-free stores, which need the legacy
-	// in-memory snapshot rather than an incomplete WAL-based checkpoint.
-	if err := s.db.LogData(nil, pebble.Sync); err != nil {
-		return fallback(errors.Wrap(err, "sync pebble WAL before SST checkpoint"))
-	}
 	prefix := filepath.Base(s.dir) + "-sst-checkpoint-"
-	artifact, err := newPebbleArtifact(filepath.Dir(s.dir), prefix)
+	checkpointDir, err := s.createSSTCheckpointLocked(prefix)
 	if err != nil {
 		return fallback(err)
-	}
-	checkpointDir := filepath.Join(artifact, "checkpoint")
-	if err := s.db.Checkpoint(checkpointDir); err != nil {
-		_ = removeSnapshotArtifact(artifact, prefix)
-		return fallback(errors.Wrap(err, "create pebble SST checkpoint"))
 	}
 
 	pebbleSnap := s.db.NewSnapshot()
 	metadata, err := readPebbleSnapshotMetadata(pebbleSnap)
 	if err != nil {
 		_ = pebbleSnap.Close()
-		_ = removeSnapshotArtifact(artifact, prefix)
+		_ = removeSnapshotArtifact(filepath.Dir(checkpointDir), prefix)
 		return nil, err
 	}
 	targetFileBytes := s.sstIngestTargetFileBytes
@@ -467,6 +475,26 @@ func (s *pebbleStore) newSSTIngestSnapshot() (Snapshot, error) {
 		disableCompression: s.cipher != nil,
 		log:                s.log,
 	}, nil
+}
+
+func (s *pebbleStore) createSSTCheckpointLocked(prefix string) (string, error) {
+	// A checkpoint replays its copied WAL when opened for SST export. Forcing
+	// a memtable flush here would stall the Raft owner on unrelated SST I/O.
+	// Explicit LogData also rejects WAL-free stores, which need the legacy
+	// in-memory snapshot rather than an incomplete WAL-based checkpoint.
+	if err := s.db.LogData(nil, pebble.Sync); err != nil {
+		return "", errors.Wrap(err, "sync pebble WAL before SST checkpoint")
+	}
+	artifact, err := newPebbleArtifact(filepath.Dir(s.dir), prefix)
+	if err != nil {
+		return "", err
+	}
+	checkpointDir := filepath.Join(artifact, "checkpoint")
+	if err := s.db.Checkpoint(checkpointDir); err != nil {
+		_ = removeSnapshotArtifact(artifact, prefix)
+		return "", errors.Wrap(err, "create pebble SST checkpoint")
+	}
+	return checkpointDir, nil
 }
 
 func (s *pebbleStore) newLegacyPebbleSnapshotLocked() (*pebbleSnapshot, error) {
@@ -835,7 +863,7 @@ func (b *pebbleSSTIngestBundle) Close() error {
 	return errors.WithStack(err)
 }
 
-func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, origin pebbleRestoreOrigin, validate func(string) error, commit *snapshotRestoreCommit) error {
+func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) error {
 	manifest, err := readPebbleSSTIngestManifest(r)
 	if err != nil {
 		return err
@@ -854,26 +882,35 @@ func (s *pebbleStore) restorePebbleSSTIngestAtomic(r io.Reader, origin pebbleRes
 	if err != nil {
 		return err
 	}
-	tmpDir, err := newRestoreStage(s.dir, "sst-ingest-")
-	if err != nil {
-		return err
-	}
 	metadata := metadataFromSSTIngestManifest(manifest)
-	if err := ingestSSTSnapshotIntoTempDB(tmpDir, paths, metadata, s.cipher != nil); err != nil {
-		_ = removeRestoreStage(tmpDir)
+	tmpDir, err := s.prepareSSTIngestRestoreDB(paths, metadata)
+	if err != nil {
 		return err
 	}
 	if err := validateRestoreTempDB(tmpDir, validate); err != nil {
 		return err
 	}
-	if origin == pebbleRestoreExternalRebase {
+	external := commit != nil && commit.external
+	if external {
 		// External validation removes the source lineage's Raft watermark.
 		// Ingest verified the original manifest before this rebasing step;
 		// publication must verify its absence, not restore the source index.
 		metadata.AppliedIndex = 0
 		metadata.AppliedIndexPresent = false
 	}
-	return s.publishLegacySnapshotDB(tmpDir, &metadata, commit)
+	return s.publishLegacySnapshotDB(tmpDir, &metadata, commit, external)
+}
+
+func (s *pebbleStore) prepareSSTIngestRestoreDB(paths []string, metadata pebbleSnapshotMetadata) (string, error) {
+	tmpDir, err := newRestoreStage(s.dir, "sst-ingest-")
+	if err != nil {
+		return "", err
+	}
+	if err := ingestSSTSnapshotIntoTempDB(tmpDir, paths, metadata, s.cipher != nil); err != nil {
+		_ = removeRestoreStage(tmpDir)
+		return "", err
+	}
+	return tmpDir, nil
 }
 
 func readPebbleSSTIngestManifest(r io.Reader) (pebbleSSTIngestManifest, error) {

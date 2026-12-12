@@ -27,6 +27,10 @@ func (f *kvFSM) applyBackupOpcode(ctx context.Context, opcode byte, payload []by
 }
 
 func (f *kvFSM) reloadReplicatedBackupPins(ctx context.Context) error {
+	return f.reloadReplicatedBackupPinsFrom(ctx, f.store)
+}
+
+func (f *kvFSM) reloadReplicatedBackupPinsFrom(ctx context.Context, source store.MVCCPointReader) error {
 	if f.store == nil {
 		f.replicatedPins = nil
 		return nil
@@ -35,7 +39,7 @@ func (f *kvFSM) reloadReplicatedBackupPins(ctx context.Context) error {
 		f.replicatedPins = nil
 		return nil
 	}
-	journal, err := openReplicatedPinJournal(ctx, f.store)
+	journal, err := openReplicatedPinJournalFrom(ctx, f.store, source)
 	if err != nil {
 		return err
 	}

@@ -44,7 +44,9 @@ func validatePromoteVersionsOptions(opts PromoteVersionsOptions) error {
 	if opts.TargetKey == nil {
 		return errors.New("migration promote target key mapper is required")
 	}
-	if intersectsStagingNamespace(opts.StartKey, opts.EndKey) {
+	// Promotion deletes the source rows after copying. Reject alias ranges
+	// before scanning so pruned history cannot change the verdict.
+	if intersectsStagingNamespace(opts.StartKey, opts.EndKey) || MigrationRangeTouchesLegacyAlias(opts.StartKey, opts.EndKey) {
 		return errors.WithStack(ErrLegacyAliasMigration)
 	}
 	return CheckMigrationPromotion(opts.JobID)

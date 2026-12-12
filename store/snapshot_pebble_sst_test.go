@@ -299,28 +299,82 @@ func TestPebbleStoreSSTIngestSnapshotFallsBackBeforeStreaming(t *testing.T) {
 
 func TestPebbleStoreCleansStaleSSTSnapshotArtifacts(t *testing.T) {
 	setPebbleCacheBytesForTest(t, 8<<20)
-	t.Run("recovers interrupted swap", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "fsm.db")
+	interruptedRestore := func(t *testing.T) (dir, backup string) {
+		t.Helper()
+		dir = filepath.Join(t.TempDir(), "fsm.db")
 		original := openSSTSnapshotTestStore(t, dir)
-		require.NoError(t, original.PutAt(context.Background(), []byte("sentinel"), []byte("keep"), 5, 0))
+		require.NoError(t, original.PutAt(t.Context(), []byte("sentinel"), []byte("keep"), 5, 0))
 		require.NoError(t, original.Close())
-		original.db = nil
-
-		backup := dir + "-restore-backup-interrupted"
+		backup = dir + "-restore-backup-pending-interrupted"
+		require.NoError(t, markPebbleOwner(dir, restoreBackupIdentity(dir, backup)))
 		require.NoError(t, os.Rename(dir, backup))
+		require.NoError(t, markRestoreRollback(backup))
+		return dir, backup
+	}
+	newCandidate := func(t *testing.T, dir, backup string) string {
+		t.Helper()
+		path := dir + "-candidate"
+		candidate := openSSTSnapshotTestStore(t, path)
+		require.NoError(t, candidate.PutAt(t.Context(), []byte("replacement"), []byte("discard"), 9, 0))
+		require.NoError(t, candidate.Close())
+		require.NoError(t, markPebbleOwner(path, "candidate/"+filepath.Base(backup)))
+		return path
+	}
+	checkRollback := func(t *testing.T, dir, backup string) {
+		t.Helper()
 		restored := openSSTSnapshotTestStore(t, dir)
-		value, err := restored.GetAt(context.Background(), []byte("sentinel"), 10)
+		value, err := restored.GetAt(t.Context(), []byte("sentinel"), 10)
 		require.NoError(t, err)
 		require.Equal(t, []byte("keep"), value)
+		_, err = restored.GetAt(t.Context(), []byte("replacement"), 10)
+		require.ErrorIs(t, err, ErrKeyNotFound)
 		require.NoDirExists(t, backup)
+		require.NoDirExists(t, restoreWorkDir(dir))
+	}
+
+	t.Run("recovers backup when an owned candidate is empty", func(t *testing.T) {
+		dir, backup := interruptedRestore(t)
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, markPebbleOwner(dir, "candidate/"+filepath.Base(backup)))
+		checkRollback(t, dir, backup)
+	})
+	t.Run("preserves an unowned empty live directory", func(t *testing.T) {
+		dir, backup := interruptedRestore(t)
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		restored, err := NewPebbleStore(dir)
+		require.Nil(t, restored)
+		require.ErrorContains(t, err, "unexpected live Pebble database during restore rollback")
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+		require.DirExists(t, backup)
+	})
+	t.Run("recovers backup after candidate quarantine", func(t *testing.T) {
+		dir, backup := interruptedRestore(t)
+		candidate := newCandidate(t, dir, backup)
+		rejected := filepath.Join(restoreWorkDir(backup), "rollback", "rejected")
+		require.NoError(t, os.Rename(candidate, rejected))
+		checkRollback(t, dir, backup)
+	})
+	t.Run("pending backup wins over a complete but unaccepted candidate", func(t *testing.T) {
+		dir, backup := interruptedRestore(t)
+		staleStable := dir + "-restore-backup-stable-older"
+		require.NoError(t, os.Mkdir(staleStable, 0o700))
+		candidate := newCandidate(t, dir, backup)
+		require.NoError(t, os.Rename(candidate, dir))
+		checkRollback(t, dir, backup)
+		require.DirExists(t, staleStable)
+	})
+	t.Run("recovers interrupted swap", func(t *testing.T) {
+		dir, backup := interruptedRestore(t)
+		checkRollback(t, dir, backup)
 	})
 
-	t.Run("removes stale artifacts around live store", func(t *testing.T) {
+	t.Run("removes owned stale artifacts and preserves unowned evidence", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "fsm[1].db")
 		original := openSSTSnapshotTestStore(t, dir)
-		require.NoError(t, original.PutAt(context.Background(), []byte("sentinel"), []byte("keep"), 5, 0))
+		require.NoError(t, original.PutAt(t.Context(), []byte("sentinel"), []byte("keep"), 5, 0))
 		require.NoError(t, original.Close())
-		original.db = nil
 
 		stale := []string{
 			dir + "-sst-checkpoint-stale",
@@ -328,24 +382,45 @@ func TestPebbleStoreCleansStaleSSTSnapshotArtifacts(t *testing.T) {
 			dir + "-sst-receive-stale",
 			dir + "-native-v2-stale",
 			dir + "-snapshot-v2-stale",
-			dir + "-restore-backup-stale",
+			dir + "-restore-reservation-stale",
 		}
 		for _, path := range stale {
-			require.NoError(t, os.MkdirAll(path, 0755))
+			require.NoError(t, os.Mkdir(path, 0o700))
 			identity := snapshotArtifactIdentity(path, strings.TrimSuffix(filepath.Base(path), "stale"))
-			if path == dir+"-restore-backup-stale" {
-				identity = restoreBackupIdentity(dir, path)
-				require.NoError(t, markRestoreRollback(path))
-				require.NoError(t, acceptRestore(path, syncRestoreDirectory))
-			}
 			require.NoError(t, markPebbleOwner(path, identity))
 		}
+		accepted := dir + "-restore-backup-accepted"
+		require.NoError(t, os.Mkdir(accepted, 0o700))
+		require.NoError(t, markPebbleOwner(accepted, restoreBackupIdentity(dir, accepted)))
+		require.NoError(t, markRestoreRollback(accepted))
+		require.NoError(t, acceptRestore(accepted, syncRestoreDirectory))
+
+		unownedBackup := dir + "-restore-backup-unowned"
+		unownedDiscard := dir + "-restore-discard-stale"
+		unowned := []string{unownedBackup, unownedDiscard}
+		for _, path := range unowned {
+			require.NoError(t, os.Mkdir(path, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "evidence"), []byte("keep"), 0o600))
+		}
+		// Exercise an accepted backup name without operation-specific ownership.
+		require.NoError(t, markRestoreRollback(unownedBackup))
+		require.NoError(t, acceptRestore(unownedBackup, syncRestoreDirectory))
+		discardIdentity := snapshotArtifactIdentity(unownedDiscard, filepath.Base(dir)+"-restore-discard-")
+		require.NoError(t, markPebbleOwner(unownedDiscard, discardIdentity))
+
 		restored := openSSTSnapshotTestStore(t, dir)
-		value, err := restored.GetAt(context.Background(), []byte("sentinel"), 10)
+		value, err := restored.GetAt(t.Context(), []byte("sentinel"), 10)
 		require.NoError(t, err)
 		require.Equal(t, []byte("keep"), value)
 		for _, path := range stale {
 			require.NoDirExists(t, path)
+		}
+		require.NoDirExists(t, accepted)
+		require.NoDirExists(t, restoreWorkDir(dir))
+		for _, path := range unowned {
+			evidence, err := os.ReadFile(filepath.Join(path, "evidence"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("keep"), evidence)
 		}
 	})
 
@@ -356,14 +431,88 @@ func TestPebbleStoreCleansStaleSSTSnapshotArtifacts(t *testing.T) {
 			dir + "-restore-backup-second",
 		}
 		for _, backup := range backups {
-			require.NoError(t, os.MkdirAll(backup, 0755))
+			require.NoError(t, os.Mkdir(backup, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(backup, "evidence"), []byte("keep"), 0o600))
 		}
-		require.Error(t, cleanupPebbleSnapshotArtifacts(dir))
+		restored, err := NewPebbleStore(dir)
+		require.Nil(t, restored)
+		require.ErrorContains(t, err, "2 restore backups")
 		for _, backup := range backups {
-			require.DirExists(t, backup)
+			evidence, err := os.ReadFile(filepath.Join(backup, "evidence"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("keep"), evidence)
 		}
 		require.NoDirExists(t, dir)
 	})
+}
+
+func TestSnapshotBackupPromotionUsesStoreBasename(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "restore-backup-pending-parent")
+	require.NoError(t, os.Mkdir(parent, 0o700))
+	dir := filepath.Join(parent, "fsm-restore-backup-pending-name")
+	backup, err := makeSnapshotRestoreBackup(dir, true)
+	require.NoError(t, err)
+	require.NoDirExists(t, backup, "a reservation must not look like a usable backup")
+	require.NoError(t, os.Mkdir(backup, 0o700))
+	stable, err := commitSnapshotRestoreBackup(dir, backup, true)
+	require.NoError(t, err)
+	require.Equal(t, parent, filepath.Dir(stable))
+	require.True(t, strings.HasPrefix(filepath.Base(stable), filepath.Base(dir)+"-restore-backup-stable-"))
+	require.NoDirExists(t, backup)
+	require.DirExists(t, stable)
+}
+
+func TestSnapshotSwapPreservesUnownedBackupLikeDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "destination")
+	destination := openSSTSnapshotTestStore(t, dir)
+	require.NoError(t, destination.PutAt(t.Context(), []byte("old"), []byte("value"), 4, 0))
+	stale := dir + "-restore-backup-stable-older"
+	require.NoError(t, os.Mkdir(stale, 0o700))
+	source := openSSTSnapshotTestStore(t, filepath.Join(t.TempDir(), "source"))
+	require.NoError(t, source.PutAt(t.Context(), []byte("incoming"), []byte("value"), 5, 0))
+	raw := externalTestSnapshot(t, source)
+	require.NoError(t, destination.Restore(bytes.NewReader(raw)))
+	require.DirExists(t, stale, "a backup-like name does not prove ownership")
+	value, err := destination.GetAt(t.Context(), []byte("incoming"), 5)
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+}
+
+func TestRaftSnapshotCandidateRejectionLeavesOriginalAndWALUnchanged(t *testing.T) {
+	source := openSSTSnapshotTestStore(t, filepath.Join(t.TempDir(), "source"))
+	require.NoError(t, source.PutAt(t.Context(), []byte("incoming"), []byte("candidate"), 9, 0))
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	defer snapshot.Close()
+	var payload bytes.Buffer
+	_, err = snapshot.WriteTo(&payload)
+	require.NoError(t, err)
+
+	destination := openSSTSnapshotTestStore(t, filepath.Join(t.TempDir(), "destination"))
+	require.NoError(t, destination.PutAt(t.Context(), []byte("original"), []byte("keep"), 5, 0))
+	committed := false
+	validated := false
+	err = destination.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(
+		bytes.NewReader(payload.Bytes()), 10, func() error { committed = true; return nil },
+		encryption.SnapshotCheckpoint{}, func(candidate MVCCStore) error {
+			validated = true
+			value, readErr := candidate.GetAt(t.Context(), []byte("incoming"), 10)
+			require.NoError(t, readErr)
+			require.Equal(t, []byte("candidate"), value)
+			return ErrInvalidImportVersion
+		})
+	require.ErrorIs(t, err, ErrInvalidImportVersion)
+	require.True(t, validated)
+	require.False(t, committed)
+	value, err := destination.GetAt(t.Context(), []byte("original"), 10)
+	require.NoError(t, err)
+	require.Equal(t, []byte("keep"), value)
+	err = destination.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(
+		bytes.NewReader(payload.Bytes()), 10, func() error { return ErrInvalidImportVersion },
+		encryption.SnapshotCheckpoint{}, func(MVCCStore) error { return nil })
+	require.ErrorIs(t, err, ErrInvalidImportVersion)
+	_, err = destination.GetAt(t.Context(), []byte("original"), 10)
+	require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
 }
 
 func TestSwapInTempDBRollsBackOnMetadataFailure(t *testing.T) {

@@ -73,7 +73,6 @@ type mvccReclamationReceipts struct {
 }
 
 func (s *pebbleStore) loadMVCCReclamations() error {
-	s.mvccReclamationAcks = mvccReclamationReceipts{}
 	applied, _, err := s.readAppliedIndexLocked()
 	if err != nil {
 		return err
@@ -82,6 +81,7 @@ func (s *pebbleStore) loadMVCCReclamations() error {
 	if err != nil {
 		return err
 	}
+	s.mvccReclamationAcks = mvccReclamationReceipts{}
 	s.mvccReclamations = states
 	if len(states) == 0 {
 		return nil
@@ -226,35 +226,14 @@ func (s *pebbleStore) BeginMVCCHistoryReclamation(ctx context.Context, reclaim M
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	return s.BeginMVCCHistoryReclamationAfterOpen(ctx, reclaim)
 
-	hold, exists, err := s.readMVCCHistoryHold()
-	if err != nil {
-		return err
-	}
-	if !exists || !reclaim.validTarget() || !hold.Hold.samePreparation(reclaim.Hold) || hold.Hold.Floor != reclaim.Hold.Floor {
-		return errors.WithStack(ErrStaleMVCCHistoryHold)
-	}
-	if s.reclamationForKey(reclaim) != -1 {
-		return errors.WithStack(ErrStaleMVCCHistoryHold)
-	}
-	if !s.mvccReclamationSourceFenced(reclaim.Hold) {
-		return errors.WithStack(ErrMVCCHistoryRangeFence)
-	}
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	if err := s.verifyMVCCReclamationAnchor(reclaim); err != nil {
-		return err
-	}
 	// Remove the anchor and every value it could hide in one FSM commit.
 	// Physical rows may already be absent on a replica whose GC ran earlier.
-	if err := s.visitReclaimedVersions(ctx, s.db, reclaim, func(key []byte) error { return batch.Delete(key, nil) }); err != nil {
-		return err
-	}
-	reclaim.Key = bytes.Clone(reclaim.Key)
-	reclaim.Hold.Start = bytes.Clone(reclaim.Hold.Start)
-	reclaim.Hold.End = bytes.Clone(reclaim.Hold.End)
-	states := append(slices.Clone(s.mvccReclamations), mvccReclamationState{MVCCHistoryReclamation: reclaim})
-	return s.commitMVCCReclamations(batch, reclaim.DeleteIndex, states)
+
 }
 
 // ReadMVCCHistoryReclamation also verifies the pre-deletion source fence if
@@ -262,29 +241,11 @@ func (s *pebbleStore) BeginMVCCHistoryReclamation(ctx context.Context, reclaim M
 func (s *pebbleStore) ReadMVCCHistoryReclamation(ctx context.Context, reclaim MVCCHistoryReclamation) (MVCCHistoryReclamation, bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if err := ctx.Err(); err != nil {
-		return MVCCHistoryReclamation{}, false, errors.WithStack(err)
-	}
-	if i := s.reclamationForKey(reclaim); i >= 0 {
-		if !s.mvccReclamations[i].sameTarget(reclaim) {
-			return MVCCHistoryReclamation{}, false, errors.WithStack(ErrStaleMVCCHistoryHold)
-		}
-		return s.mvccReclamations[i].MVCCHistoryReclamation, s.mvccReclamations[i].ReleaseIndex != 0, nil
-	}
-	hold := reclaim.Hold
-	s.mtx.RLock()
-	defer s.mtx.RUnlock()
-	current, found, err := s.readMVCCHistoryHold()
-	if err != nil {
+	if err := s.requireOpenDBLocked(); err != nil {
 		return MVCCHistoryReclamation{}, false, err
 	}
-	if !found || !reclaim.validTarget() || !current.Hold.samePreparation(hold) || current.Hold.Floor != hold.Floor {
-		return MVCCHistoryReclamation{}, false, errors.WithStack(ErrStaleMVCCHistoryHold)
-	}
-	if !s.mvccReclamationSourceFenced(hold) {
-		return MVCCHistoryReclamation{}, false, errors.WithStack(ErrMVCCHistoryRangeFence)
-	}
-	return reclaim, false, nil
+	return s.ReadMVCCHistoryReclamationAfterOpen(ctx, reclaim)
+
 }
 
 func (s *pebbleStore) mvccReclamationSourceFenced(h MVCCHistoryHold) bool {
@@ -364,6 +325,9 @@ func (s *pebbleStore) commitMVCCReclamations(batch *pebble.Batch, index uint64, 
 func (s *pebbleStore) RecheckMVCCHistoryReclamation(ctx context.Context, reclaim MVCCHistoryReclamation, replica uint64) (MVCCHistoryReclamationEvidence, error) {
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return MVCCHistoryReclamationEvidence{}, err
+	}
 	i := s.reclamationForKey(reclaim)
 	if replica == 0 || i < 0 || !s.mvccReclamations[i].matches(reclaim) {
 		return MVCCHistoryReclamationEvidence{}, errors.WithStack(ErrStaleMVCCHistoryHold)
@@ -425,6 +389,9 @@ func (s *pebbleStore) ReleaseMVCCHistoryReclamation(ctx context.Context, index u
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
@@ -441,4 +408,61 @@ func (s *pebbleStore) ReleaseMVCCHistoryReclamation(ctx context.Context, index u
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	return s.commitMVCCReclamations(batch, index, states)
+}
+func (s *pebbleStore) BeginMVCCHistoryReclamationAfterOpen(ctx context.Context, reclaim MVCCHistoryReclamation) error {
+
+	hold, exists, err := s.readMVCCHistoryHold()
+	if err != nil {
+		return err
+	}
+	if !exists || !reclaim.validTarget() || !hold.Hold.samePreparation(reclaim.Hold) || hold.Hold.Floor != reclaim.Hold.Floor {
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	if s.reclamationForKey(reclaim) != -1 {
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	if !s.mvccReclamationSourceFenced(reclaim.Hold) {
+		return errors.WithStack(ErrMVCCHistoryRangeFence)
+	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := s.verifyMVCCReclamationAnchor(reclaim); err != nil {
+		return err
+	}
+
+	if err := s.visitReclaimedVersions(ctx, s.db, reclaim, func(key []byte) error { return batch.Delete(key, nil) }); err != nil {
+		return err
+	}
+	reclaim.Key = bytes.Clone(reclaim.Key)
+	reclaim.Hold.Start = bytes.Clone(reclaim.Hold.Start)
+	reclaim.Hold.End = bytes.Clone(reclaim.Hold.End)
+	states := append(slices.Clone(s.mvccReclamations), mvccReclamationState{MVCCHistoryReclamation: reclaim})
+	return s.commitMVCCReclamations(batch, reclaim.DeleteIndex, states)
+}
+
+func (s *pebbleStore) ReadMVCCHistoryReclamationAfterOpen(ctx context.Context, reclaim MVCCHistoryReclamation) (MVCCHistoryReclamation, bool, error) {
+
+	if err := ctx.Err(); err != nil {
+		return MVCCHistoryReclamation{}, false, errors.WithStack(err)
+	}
+	if i := s.reclamationForKey(reclaim); i >= 0 {
+		if !s.mvccReclamations[i].sameTarget(reclaim) {
+			return MVCCHistoryReclamation{}, false, errors.WithStack(ErrStaleMVCCHistoryHold)
+		}
+		return s.mvccReclamations[i].MVCCHistoryReclamation, s.mvccReclamations[i].ReleaseIndex != 0, nil
+	}
+	hold := reclaim.Hold
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	current, found, err := s.readMVCCHistoryHold()
+	if err != nil {
+		return MVCCHistoryReclamation{}, false, err
+	}
+	if !found || !reclaim.validTarget() || !current.Hold.samePreparation(hold) || current.Hold.Floor != hold.Floor {
+		return MVCCHistoryReclamation{}, false, errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	if !s.mvccReclamationSourceFenced(hold) {
+		return MVCCHistoryReclamation{}, false, errors.WithStack(ErrMVCCHistoryRangeFence)
+	}
+	return reclaim, false, nil
 }

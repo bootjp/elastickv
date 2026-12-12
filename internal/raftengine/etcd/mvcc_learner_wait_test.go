@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -366,18 +367,20 @@ func waitingLearnerPeerKeys(t *testing.T, request raftengine.LearnerSnapshotRequ
 type waitingLearnerSnapshotStore interface {
 	mvccStartupPowerStore
 	VerifyMVCCWaitingFSM([32]byte) error
-	RestoreRaftSnapshotCandidateTail(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error) error
+	RestoreRaftSnapshotCandidateTailChecked(io.Reader, uint64, uint64, []byte, func(store.MVCCStore) error, func() error,
+		encryption.SnapshotCheckpoint, store.VersionRetirementCompiler, func(store.SnapshotGenerationReader) error) error
 }
 
 type waitingLearnerPowerCutStore struct{ waitingLearnerSnapshotStore }
 
-func (s waitingLearnerPowerCutStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
-	apply func(store.MVCCStore) error, complete func() error,
+func (s waitingLearnerPowerCutStore) RestoreRaftSnapshotCandidateTailChecked(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(store.MVCCStore) error, complete func() error, checkpoint encryption.SnapshotCheckpoint,
+	compiler store.VersionRetirementCompiler, finalize func(store.SnapshotGenerationReader) error,
 ) error {
-	return s.waitingLearnerSnapshotStore.RestoreRaftSnapshotCandidateTail(r, index, commit, stamp, apply, func() error {
+	return s.waitingLearnerSnapshotStore.RestoreRaftSnapshotCandidateTailChecked(r, index, commit, stamp, apply, func() error {
 		stopSnapshotCrashProcess()
 		return complete()
-	})
+	}, checkpoint, compiler, finalize)
 }
 
 func TestWaitingLearnerWithoutTrustedVotersRejectsSnapshot(t *testing.T) {

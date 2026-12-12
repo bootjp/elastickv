@@ -73,6 +73,13 @@ elastickv-snapshot-prepare-restore \
   --fresh-cluster
 ```
 
+Some legacy catalog records have the same byte shape as encrypted values. If
+startup validation reports an ambiguous catalog value, verify the payload SHA-256
+against a digest recorded independently of `ENCODE_INFO.json`, then rerun with
+`--approve-catalog-payload-sha256=<verified digest>`. The sidecar's own digest
+does not authorize this exception. Existing version-1 restore markers retain
+their earlier validation rule when a prepared restore is resumed.
+
 The command creates:
 
 - `fsm-snap/<index>.fsm`: the encoded payload plus the runtime CRC32C footer.

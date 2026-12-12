@@ -195,11 +195,11 @@ func (f *kvFSM) checkOnlineMigrationLocks(ctx context.Context, lockConflict erro
 
 // Read the same replicated manifests after snapshot installation and when
 // authorizing prospective apply members. Both roles have an armed guard.
-func (f *kvFSM) hasActiveOnlineMigration(ctx context.Context) (bool, error) {
-	if _, ok := f.store.(store.RaftControlMetadataStore); !ok {
+func hasActiveOnlineMigration(ctx context.Context, source store.MVCCPointReader) (bool, error) {
+	if _, ok := source.(store.RaftControlMetadataReader); !ok {
 		return false, nil
 	}
-	r, ok := f.store.(store.MigrationTargetReadinessReader)
+	r, ok := source.(store.MigrationTargetReadinessReader)
 	if !ok {
 		return false, nil
 	}
@@ -213,10 +213,10 @@ func (f *kvFSM) hasActiveOnlineMigration(ctx context.Context) (bool, error) {
 		}
 		var closed bool
 		if g.TrackWrites {
-			source, e := store.ReadOnlineMigrationSession(ctx, f.store, g.JobID)
-			closed, err = source.Closed, e
+			session, e := store.ReadOnlineMigrationSession(ctx, source, g.JobID)
+			closed, err = session.Closed, e
 		} else {
-			target, e := store.ReadOnlineMigrationTarget(ctx, f.store, g.JobID)
+			target, e := store.ReadOnlineMigrationTarget(ctx, source, g.JobID)
 			closed, err = target.Closed, e
 		}
 		if errors.Is(err, store.ErrKeyNotFound) {

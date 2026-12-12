@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	cockroachdberr "github.com/cockroachdb/errors"
 )
 
@@ -27,9 +28,29 @@ var ErrSnapshotUnsorted = cockroachdberr.New("backup: snapshot entries are not i
 // only user keys that are prefixes of the current encoded key, so it stays
 // as small as the deepest such nesting.
 type latestVersionFilter struct {
-	open     [][]byte
-	enc      []byte
-	previous []byte
+	open      [][]byte
+	enc       []byte
+	previous  []byte
+	v2LastKey []byte
+}
+
+func (f *latestVersionFilter) keepWithHeader(header SnapshotHeader, entry SnapshotEntry) (bool, error) {
+	if header.memComparable {
+		return f.keepMemComparable(entry)
+	}
+	return f.keep(entry)
+}
+
+func (f *latestVersionFilter) keepMemComparable(e SnapshotEntry) (bool, error) {
+	f.enc = memcomparable.AppendSegment(f.enc[:0], e.UserKey)
+	f.enc = binary.BigEndian.AppendUint64(f.enc, ^e.CommitTS)
+	if f.previous != nil && bytes.Compare(f.enc, f.previous) <= 0 {
+		return false, cockroachdberr.Wrapf(ErrSnapshotUnsorted, "key %q at commit_ts %d", e.UserKey, e.CommitTS)
+	}
+	newest := f.previous == nil || !bytes.Equal(f.v2LastKey, e.UserKey)
+	f.previous = append(f.previous[:0], f.enc...)
+	f.v2LastKey = append(f.v2LastKey[:0], e.UserKey...)
+	return newest, nil
 }
 
 // keep reports whether e is the newest version of its user key. It fails

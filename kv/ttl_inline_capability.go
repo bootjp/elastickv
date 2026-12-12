@@ -194,11 +194,15 @@ func (f *kvFSM) InvalidateTTLInlineRecoveryProof() {
 }
 
 func (f *kvFSM) reloadTTLInlineCapability(ctx context.Context) error {
+	return f.reloadTTLInlineCapabilityFrom(ctx, f.store)
+}
+
+func (f *kvFSM) reloadTTLInlineCapabilityFrom(ctx context.Context, source store.MVCCPointReader) error {
 	f.ttlInlineCapability.Store(false)
-	if f.store == nil {
+	if source == nil {
 		return nil
 	}
-	raw, err := f.store.GetAt(ctx, ttlInlineCapabilityKey, math.MaxUint64)
+	raw, err := source.GetAt(ctx, ttlInlineCapabilityKey, math.MaxUint64)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil
 	}

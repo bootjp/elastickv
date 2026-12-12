@@ -29,18 +29,23 @@ import (
 // through the FSM's `pebble.Sync` Set path; the in-memory
 // MapWriterRegistryStore used in tests trivially satisfies it.
 type WriterRegistryStore interface {
-	// GetRegistryRow returns the value at the supplied registry
-	// key. The boolean is true iff the row exists; on a missing
-	// row both `value` and the boolean are zero. The error path
-	// is reserved for storage faults (Pebble error, etc.); a
-	// missing row is NOT an error.
-	GetRegistryRow(key []byte) (value []byte, ok bool, err error)
+	WriterRegistryReader
 
 	// SetRegistryRow writes a registry row durably. Overwrites
 	// any existing value at the same key. Idempotent at the
 	// (key, value) tuple level — writing the same value twice
 	// has no observable effect.
 	SetRegistryRow(key []byte, value []byte) error
+}
+
+// WriterRegistryReader reads committed registration evidence.
+type WriterRegistryReader interface {
+	// GetRegistryRow returns the value at the supplied registry
+	// key. The boolean is true iff the row exists; on a missing
+	// row both `value` and the boolean are zero. The error path
+	// is reserved for storage faults (Pebble error, etc.); a
+	// missing row is NOT an error.
+	GetRegistryRow(key []byte) (value []byte, ok bool, err error)
 }
 
 // Applier is the §6.3 EncryptionApplier concrete implementation.
@@ -153,7 +158,8 @@ type Applier struct {
 	//
 	// nil disables the hook — preserves the pre-6E-2e-1 test
 	// surface (no behavior change for callers that don't opt in).
-	raftCutoverWrapInstaller RaftCutoverWrapInstaller
+	raftCutoverWrapInstaller  RaftCutoverWrapInstaller
+	snapshotRaftWrapInstaller func(uint64, uint32, WriterRegistryReader) error
 }
 
 // RaftCutoverWrapInstaller is the Stage 6E-2e-1 callback the Applier

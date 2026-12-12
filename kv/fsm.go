@@ -32,7 +32,7 @@ func hlcCeilingFromHLC(hlc *HLC) int64 {
 	return hlc.PhysicalCeiling()
 }
 
-func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
+func observeStoreLastCommitTS(hlc *HLC, st interface{ LastCommitTS() uint64 }) {
 	if hlc == nil || st == nil {
 		return
 	}
@@ -258,7 +258,11 @@ func (f *kvFSM) ClearApplyEntryIdentity() {
 // "missing" as "fall back to full restore." See
 // docs/design/2026_06_02_implemented_idempotent_snapshot_restore.md §3 / §4.
 func (f *kvFSM) LastAppliedIndex() (uint64, bool, error) {
-	r, ok := f.store.(raftengine.AppliedIndexReader)
+	return readFSMAppliedIndex(f.store)
+}
+
+func readFSMAppliedIndex(source store.MVCCPointReader) (uint64, bool, error) {
+	r, ok := source.(raftengine.AppliedIndexReader)
 	if !ok {
 		return 0, false, nil
 	}
@@ -1902,7 +1906,14 @@ func (f *kvFSM) captureSnapshot(capture func() (store.Snapshot, error), owned bo
 }
 
 func (f *kvFSM) Restore(r io.Reader) error {
-	return f.restoreSnapshot(r, f.store.Restore)
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		if checked, ok := f.store.(interface {
+			RestoreChecked(io.Reader, encryption.SnapshotCheckpoint) error
+		}); ok {
+			return checked.RestoreChecked(payload, checkpoint)
+		}
+		return f.store.Restore(payload)
+	})
 }
 
 func (f *kvFSM) RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error {
@@ -1914,13 +1925,75 @@ func (f *kvFSM) RestoreRaftSnapshotGeneration(r io.Reader, index uint64, stamp [
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return f.restoreSnapshot(r, func(payload io.Reader) error {
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		if checked, ok := f.store.(interface {
+			RestoreRaftSnapshotGenerationChecked(io.Reader, uint64, []byte, func() error, encryption.SnapshotCheckpoint) error
+		}); ok {
+			return checked.RestoreRaftSnapshotGenerationChecked(payload, index, stamp, complete, checkpoint)
+		}
 		return restorer.RestoreRaftSnapshotGeneration(payload, index, stamp, complete)
 	})
 }
 
 func (f *kvFSM) RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commit func() error) error {
-	return f.restoreSnapshot(r, func(payload io.Reader) error {
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, f.validateSnapshotCandidate)
+}
+
+func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespace(r io.Reader, index uint64, members []uint64, commit func() error) error {
+	validate := func(candidate store.MVCCStore) error {
+		if err := f.validateSnapshotCandidate(candidate); err != nil {
+			return err
+		}
+		probe := &kvFSM{store: candidate}
+		return probe.RecoverNamespaceConfiguration(index, members)
+	}
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+}
+
+func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, index uint64, members []uint64,
+	minimum uint64, commit func() error,
+) error {
+	if minimum == 0 || minimum > index {
+		return errors.WithStack(ErrMigrationNamespaceProtocol)
+	}
+	if _, ok := f.store.(interface {
+		RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
+			encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+	}); !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	validate := func(candidate store.MVCCStore) error {
+		if err := f.validateSnapshotCandidate(candidate); err != nil {
+			return err
+		}
+		state, err := readNamespaceConfiguration(context.Background(), candidate)
+		if err != nil {
+			return err
+		}
+		if state.Index < minimum || state.Index > index {
+			return errors.WithStack(ErrMigrationNamespaceProtocol)
+		}
+		return (&kvFSM{store: candidate}).RecoverNamespaceConfiguration(index, members)
+	}
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+}
+
+func (f *kvFSM) restoreWithRaftSnapshotCommitAtValidated(r io.Reader, index uint64, commit func() error,
+	validate func(store.MVCCStore) error,
+) error {
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		if checked, ok := f.store.(interface {
+			RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
+				encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+		}); ok {
+			return checked.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(payload, index, commit, checkpoint,
+				validate)
+		}
+		if checked, ok := f.store.(interface {
+			RestoreWithRaftSnapshotCommitAtChecked(io.Reader, uint64, func() error, encryption.SnapshotCheckpoint) error
+		}); ok {
+			return checked.RestoreWithRaftSnapshotCommitAtChecked(payload, index, commit, checkpoint)
+		}
 		if restorer, ok := f.store.(raftengine.IndexedSnapshotCommitRestorer); ok {
 			return restorer.RestoreWithRaftSnapshotCommitAt(payload, index, commit)
 		}
@@ -1936,7 +2009,9 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commi
 	})
 }
 
-func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error) error {
+func (f *kvFSM) restoreSnapshot(r io.Reader,
+	restoreStore func(io.Reader, encryption.SnapshotCheckpoint) error,
+) error {
 	f.InvalidateTTLInlineRecoveryProof()
 	// Stage 8a §3.2: the bufio.Reader is owned by the caller (us) and
 	// MUST be passed unchanged to the inner-store path on every branch
@@ -1953,13 +2028,22 @@ func (f *kvFSM) restoreSnapshot(r io.Reader, restoreStore func(io.Reader) error)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if err := restoreStore(io.NopCloser(br)); err != nil {
+	if err := restoreStore(io.NopCloser(br), checkpoint); err != nil {
 		return errors.WithStack(err)
 	}
 	return f.restoreSnapshotRuntime(ceilingU, cutover, checkpoint)
 }
 
+type snapshotRuntimeReader interface {
+	store.MVCCPointReader
+	LastCommitTS() uint64
+}
+
 func (f *kvFSM) restoreSnapshotRuntime(ceilingU, cutover uint64, checkpoint encryption.SnapshotCheckpoint) error {
+	return f.restoreSnapshotRuntimeFrom(f.store, ceilingU, cutover, checkpoint)
+}
+
+func (f *kvFSM) restoreSnapshotRuntimeFrom(source snapshotRuntimeReader, ceilingU, cutover uint64, checkpoint encryption.SnapshotCheckpoint) error {
 	if f.hlc != nil && ceilingU > 0 {
 		f.hlc.SetPhysicalCeiling(int64(ceilingU)) //nolint:gosec // ceiling is a Unix ms timestamp encoded as uint64
 	}
@@ -1967,7 +2051,7 @@ func (f *kvFSM) restoreSnapshotRuntime(ceilingU, cutover uint64, checkpoint encr
 	// 6E's apply-hook to read on the next apply. Stays 0 for v1 and
 	// headerless-legacy restores.
 	f.restoredCutover = cutover
-	checkpoint, err := f.checkpointForDurableFSM(checkpoint, false)
+	checkpoint, err := checkpointForDurableFSM(source, checkpoint, false)
 	if err != nil {
 		return err
 	}
@@ -1981,27 +2065,34 @@ func (f *kvFSM) restoreSnapshotRuntime(ceilingU, cutover uint64, checkpoint encr
 	if f.readTracker != nil {
 		f.readTracker.ClearBackupPinsForGroup(f.shardGroupID)
 	}
-	if err := f.reloadSnapshotControlState(); err != nil {
+	if err := f.reloadSnapshotControlState(source); err != nil {
 		return err
 	}
-	observeStoreLastCommitTS(f.hlc, f.store)
+	observeStoreLastCommitTS(f.hlc, source)
 	return nil
 }
 
-func (f *kvFSM) reloadSnapshotControlState() error {
-	f.backupFloorLoadErr = f.reloadBackupTimestampFloor(context.Background())
+func (f *kvFSM) reloadSnapshotControlState(source snapshotRuntimeReader) error {
+	ctx := context.Background()
+	f.backupFloorLoadErr = f.reloadBackupTimestampFloorFrom(ctx, source)
 	if f.backupFloorLoadErr != nil {
 		return errors.Wrap(f.backupFloorLoadErr, "restore backup timestamp floor")
 	}
-	f.versionRetirementLoadErr = f.configureVersionRetirement()
-	if f.versionRetirementLoadErr != nil {
-		return errors.Wrap(f.versionRetirementLoadErr, "restore version retirement")
+	if _, selected := source.(store.SnapshotGenerationReader); selected {
+		// The store has already loaded the selected metadata with our compiler.
+		f.versionRetirementLoadErr = nil
+		f.versionRetirementConfigured = true
+	} else {
+		f.versionRetirementLoadErr = f.configureVersionRetirement()
+		if f.versionRetirementLoadErr != nil {
+			return errors.Wrap(f.versionRetirementLoadErr, "restore version retirement")
+		}
 	}
-	f.replicatedPinLoadErr = f.reloadReplicatedBackupPins(context.Background())
+	f.replicatedPinLoadErr = f.reloadReplicatedBackupPinsFrom(ctx, source)
 	if f.replicatedPinLoadErr != nil {
 		return errors.Wrap(f.replicatedPinLoadErr, "restore replicated backup pins")
 	}
-	f.ttlInlineCapabilityLoadErr = f.reloadTTLInlineCapability(context.Background())
+	f.ttlInlineCapabilityLoadErr = f.reloadTTLInlineCapabilityFrom(ctx, source)
 	if f.ttlInlineCapabilityLoadErr != nil {
 		return errors.Wrap(f.ttlInlineCapabilityLoadErr, "restore TTL-inline capability")
 	}

@@ -47,7 +47,8 @@ func ApplierOptionsFor(kekWrapper encryption.KEKUnwrapper, keystore *encryption.
 		encryption.WithLocalEpoch(w.Epoch),
 		encryption.WithRaftLocalEpoch(w.RaftEpoch))
 	if w.RaftEnvelope != nil {
-		opts = append(opts, encryption.WithRaftCutoverWrapInstaller(w.RaftEnvelope.installFromApply))
+		opts = append(opts, encryption.WithRaftCutoverWrapInstaller(w.RaftEnvelope.installFromApply),
+			encryption.WithSnapshotRaftWrapInstaller(w.RaftEnvelope.installFromSnapshot))
 	}
 	return opts
 }

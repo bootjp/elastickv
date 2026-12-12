@@ -113,19 +113,26 @@ func (f *kvFSM) persistBackupTimestampFloor(ctx context.Context, readTS uint64) 
 }
 
 func (f *kvFSM) reloadBackupTimestampFloor(ctx context.Context) error {
-	if f == nil || f.store == nil {
+	if f == nil {
 		return nil
 	}
-	if err := f.reloadMigrationConfiguration(ctx); err != nil {
+	return f.reloadBackupTimestampFloorFrom(ctx, f.store)
+}
+
+func (f *kvFSM) reloadBackupTimestampFloorFrom(ctx context.Context, source store.MVCCPointReader) error {
+	if source == nil {
+		return nil
+	}
+	if err := f.reloadMigrationConfigurationFrom(ctx, source); err != nil {
 		return err
 	}
-	if err := f.reloadPrepareEvidence(ctx); err != nil {
+	if err := f.reloadPrepareEvidenceFrom(ctx, source); err != nil {
 		return err
 	}
-	if err := f.reloadCommitTSFence(ctx); err != nil {
+	if err := f.reloadCommitTSFenceFrom(ctx, source); err != nil {
 		return err
 	}
-	value, err := f.store.GetAt(ctx, backupTimestampFloorKey, ^uint64(0))
+	value, err := source.GetAt(ctx, backupTimestampFloorKey, ^uint64(0))
 	if err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
 			f.backupTimestampFloor.Store(0)

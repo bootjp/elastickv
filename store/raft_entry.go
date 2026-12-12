@@ -260,6 +260,9 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 		s.dbMu.RLock()
 		defer s.dbMu.RUnlock()
 	}
+	if s.db == nil {
+		return s.unavailableDBError()
+	}
 	if s.db != scope.db {
 		return errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
@@ -372,6 +375,9 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
@@ -433,6 +439,9 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
@@ -496,6 +505,9 @@ func (s *pebbleStore) stagePrefixDeletesInRaftEntry(ctx context.Context, scope *
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}

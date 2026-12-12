@@ -58,11 +58,18 @@ func (s *pebbleStore) ReadMVCCHistoryHold(ctx context.Context) (MVCCHistoryHold,
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 	state, exists, err := s.readMVCCHistoryHold()
-	return state.Hold, MVCCHistoryWatermarks{Pending: s.pendingMinRetainedTS, Committed: s.minRetainedTS}, exists, err
+	if err != nil {
+		return MVCCHistoryHold{}, MVCCHistoryWatermarks{}, false, err
+	}
+	return state.Hold, MVCCHistoryWatermarks{Pending: s.pendingMinRetainedTS, Committed: s.minRetainedTS}, exists, nil
 }
 
+// The caller holds dbMu for the metadata read.
 func (s *pebbleStore) readMVCCHistoryHold() (mvccHistoryState, bool, error) {
 	var state mvccHistoryState
+	if err := s.requireOpenDBLocked(); err != nil {
+		return state, false, err
+	}
 	if !s.usesLogicalMVCCRules() {
 		return state, false, nil
 	}
@@ -216,7 +223,7 @@ func (h MVCCHistoryHold) SameHistoryJob(other MVCCHistoryHold) bool {
 func (s *pebbleStore) stageMVCCHistoryHold(batch *pebble.Batch, index uint64, hold MVCCHistoryHold,
 	phase MVCCHistoryHoldPhase, state mvccHistoryState,
 ) error {
-	if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), index); err != nil {
+	if err := s.keys.stageAppliedIndex(batch, index); err != nil {
 		return err
 	}
 	if phase == MVCCHistoryRelease {

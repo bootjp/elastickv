@@ -44,7 +44,7 @@ type NamespaceAdmissionCommand struct {
 // activation it retains the legacy eight-byte value and snapshot compatibility.
 type namespaceConfiguration = store.MigrationNamespaceConfiguration
 
-func readNamespaceConfiguration(ctx context.Context, st store.MVCCStore) (namespaceConfiguration, error) {
+func readNamespaceConfiguration(ctx context.Context, st store.MVCCPointReader) (namespaceConfiguration, error) {
 	value, err := st.GetAt(ctx, migrationConfigurationIndexKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return namespaceConfiguration{}, nil
@@ -188,8 +188,11 @@ func namespaceConfigurationForMembers(state namespaceConfiguration, index uint64
 // before activation; never label the snapshot's data index a configuration.
 func (f *kvFSM) RecoverNamespaceConfiguration(snapshotIndex uint64, members []uint64) error {
 	state, err := readNamespaceConfiguration(context.Background(), f.store)
-	if err != nil || state.Index == 0 || state.Index > snapshotIndex {
+	if err != nil || state.Index == 0 {
 		return err
+	}
+	if state.Index > snapshotIndex {
+		return errors.WithStack(ErrMigrationNamespaceProtocol)
 	}
 	members = slices.Clone(members)
 	slices.Sort(members)
@@ -292,7 +295,7 @@ func (f *kvFSM) checkJoiningOnlineCapabilities(ctx context.Context, joining []Na
 	if len(joining) == 0 {
 		return nil
 	}
-	active, err := f.hasActiveOnlineMigration(ctx)
+	active, err := hasActiveOnlineMigration(ctx, f.store)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrRaftEntryApply))
 	}

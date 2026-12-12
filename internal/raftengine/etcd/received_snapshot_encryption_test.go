@@ -26,8 +26,15 @@ type receivedEncryptionApplyObserver struct{ writes int }
 
 func (o *receivedEncryptionApplyObserver) OnApply(pb.Op, []byte) { o.writes++ }
 
+func TestNoJournalPipelineRejectsKVSnapshotBeforeWALAppend(t *testing.T) {
+	fsm := kv.NewKvFSMWithHLC(store.NewMVCCStore(), kv.NewHLC())
+	pipeline := &engineStoragePipeline{}
+	plan := &pipelineSnapshotPlan{env: pipelineConfigurationEnvironment{fsm: fsm}}
+	require.ErrorIs(t, pipeline.savePipelineReceivedSnapshot(plan), errMVCCSnapshotGenerationRequired)
+}
+
 func TestReceivedSnapshotCandidateEncryption(t *testing.T) {
-	for _, failure := range []string{"", "invalid-suffix", "missing-storage-nonce-grant", "wal-publication"} {
+	for _, failure := range []string{"", "invalid-suffix", "missing-storage-nonce-grant", "wal-publication", "sidecar-publication", "wrapper-installation"} {
 		name := failure
 		if name == "" {
 			name = "publish"
@@ -68,13 +75,28 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 	registry, err := store.WriterRegistryFor(target)
 	require.NoError(t, err)
 	var cutover uint64
-	installer := func(index uint64, key uint32) error {
+	walCalled := false
+	wrapperErr := errors.New("test wrapper installation failed")
+	installer := func(index uint64, key uint32, selected encryption.WriterRegistryReader) error {
 		require.Equal(t, uint32(3), key)
+		require.True(t, walCalled)
+		require.True(t, keys.Has(key))
+		// Wrapper installation can verify the selected registry while
+		// public access remains fenced.
+		registryKey := encryption.RegistryKey(key, 1)
+		_, present, readErr := selected.GetRegistryRow(registryKey)
+		require.NoError(t, readErr)
+		require.True(t, present)
+		_, _, readErr = registry.GetRegistryRow(registryKey)
+		require.ErrorContains(t, readErr, "installing selected snapshot encryption and FSM runtime")
+		if failure == "wrapper-installation" {
+			return wrapperErr
+		}
 		cutover = index
 		return nil
 	}
 	applier, err := encryption.NewApplier(registry, encryption.WithKEK(wrapper), encryption.WithKeystore(keys),
-		encryption.WithSidecarPath(sidecarPath), encryption.WithStateCache(cache), encryption.WithRaftCutoverWrapInstaller(installer))
+		encryption.WithSidecarPath(sidecarPath), encryption.WithStateCache(cache), encryption.WithSnapshotRaftWrapInstaller(installer))
 	require.NoError(t, err)
 	observer := &receivedEncryptionApplyObserver{}
 	fsm := kv.NewKvFSMWithHLC(target, kv.NewHLC(), kv.WithEncryption(applier), kv.WithApplyObserver(observer))
@@ -96,10 +118,10 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 		require.Zero(t, cutover)
 	}
 	walFailure := errors.New("test WAL publication failed")
-	walCalled := false
 	err = testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, fsm).RestoreRaftSnapshotGenerationTail(
 		bytes.NewReader(snapshot.Bytes()), snapshotIndex, commit, []byte("test-generation"), func(candidate StateMachine) error {
-			err := e.applyReceivedCandidateTail(candidate, rd, nil)
+			var baseConfigurationIndex uint64
+			err := e.applyReceivedCandidateTail(candidate, rd, nil, &baseConfigurationIndex)
 			assertLiveCryptoUntouched()
 			return err
 		}, func() error {
@@ -108,17 +130,35 @@ func checkReceivedSnapshotCandidateEncryption(t *testing.T, failure string) {
 			if failure == "wal-publication" {
 				return walFailure
 			}
+			if failure == "sidecar-publication" {
+				return os.WriteFile(sidecarPath, []byte("{"), 0o600)
+			}
 			return nil
 		})
-	if failure != "" {
+	switch failure {
+	case "wal-publication":
 		assertLiveCryptoUntouched()
-		if failure == "wal-publication" {
-			require.True(t, walCalled)
-			require.ErrorIs(t, err, walFailure)
-			header := testutil.RequireType[interface{ RestoreSnapshotHeader(io.Reader) error }](t, fsm)
-			require.ErrorIs(t, header.RestoreSnapshotHeader(bytes.NewReader(snapshot.Bytes())), encryption.ErrSidecarBehindRaftLog)
-			return
-		}
+		require.True(t, walCalled)
+		require.ErrorIs(t, err, walFailure)
+		header := testutil.RequireType[interface{ RestoreSnapshotHeader(io.Reader) error }](t, fsm)
+		require.ErrorContains(t, header.RestoreSnapshotHeader(bytes.NewReader(snapshot.Bytes())), "requires recovery before serving operations")
+		_, readErr := target.GetAt(t.Context(), []byte("sentinel"), 1)
+		require.ErrorContains(t, readErr, "requires recovery before serving operations")
+		return
+	case "sidecar-publication":
+		require.True(t, walCalled)
+		require.ErrorContains(t, err, "parse sidecar")
+		_, readErr := target.GetAt(t.Context(), []byte("sentinel"), 1)
+		require.ErrorContains(t, readErr, "requires recovery before serving operations")
+		return
+	case "wrapper-installation":
+		require.ErrorIs(t, err, wrapperErr)
+		require.Zero(t, cutover)
+		_, readErr := target.GetAt(t.Context(), []byte("key"), 3)
+		require.ErrorContains(t, readErr, "requires recovery before serving operations")
+		return
+	case "invalid-suffix", "missing-storage-nonce-grant":
+		assertLiveCryptoUntouched()
 		if failure == "missing-storage-nonce-grant" {
 			require.ErrorContains(t, err, "verified MVCC restore nonce grant")
 		} else {

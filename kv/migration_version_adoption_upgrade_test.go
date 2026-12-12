@@ -447,6 +447,7 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 		{"stale address", raftbootstrap.ErrInconsistent.Error()},
 		{"wrong logical activation", ErrMVCCActivationUnauthorized.Error()},
 		{"missing inventory", store.ErrMigrationDrainEvidenceUnavailable.Error()},
+		{"ready inventory", "route-scoped migration activation unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := store.NewPebbleStore(t.TempDir())
@@ -475,6 +476,18 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 				}
 				return control.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, []byte{3})
 			}))
+			applied := logical.Index
+			if tc.name == "ready inventory" {
+				applied++
+				inventory, ok := st.(store.MigrationDrainInventoryStore)
+				require.True(t, ok)
+				require.NoError(t, applier.ApplyRaftEntry(t.Context(), applied, func(ctx context.Context) error {
+					return inventory.StageMigrationDrainInventory(ctx, store.MigrationDrainInventory{
+						Group: logical.Group, Lineage: logical.Lineage, Index: applied, CatalogIndex: 1,
+						FenceDigest: [32]byte{1}, Jobs: []store.MigrationDrainJob{},
+					})
+				}))
+			}
 			conf := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "node1:9000"}}}
 			if tc.name == "stale address" {
 				conf.Members[0].Address = "old:9000"
@@ -488,19 +501,19 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 				Manifest: RouteScopedMigrationManifest(), Attempt: [32]byte{1}, Authorization: []byte{1},
 			})
 			require.NoError(t, err)
-			before, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 11)
+			before, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, applied)
 			require.NoError(t, err)
-			f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(12, 1, 0, frame))
+			f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(applied+1, 1, 0, frame))
 			f.SetApplyNativeConfiguration(conf)
 			result := f.Apply(frame)
 			halt, ok := result.(*haltApplyResponse)
 			require.True(t, ok)
 			require.ErrorContains(t, halt.HaltApply(), tc.rejection)
-			requireCASProgress(t, f, 11)
+			requireCASProgress(t, f, applied)
 			version, err := migrationVersionIdentityVersion(t.Context(), st)
 			require.NoError(t, err)
 			require.EqualValues(t, 3, version)
-			got, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 11)
+			got, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, applied)
 			require.NoError(t, err)
 			require.Equal(t, before, got)
 		})

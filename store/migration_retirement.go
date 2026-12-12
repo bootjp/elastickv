@@ -95,6 +95,10 @@ func (s *pebbleStore) MigrationRetired(_ context.Context, jobID uint64) (bool, e
 		return false, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	jobs, err := s.readMigrationRetiredJobs()
 	_, retired := jobs[jobID]
 	return retired, err

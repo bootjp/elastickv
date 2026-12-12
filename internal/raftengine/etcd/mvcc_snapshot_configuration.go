@@ -1,6 +1,8 @@
 package etcd
 
 import (
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	etcdraft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/confchange"
@@ -68,8 +70,8 @@ func projectReceivedConfigurationTail(p tracker.ProgressTracker, last uint64, pe
 		if err := baselineApplyConfChange(&p, change, last); err != nil {
 			return nil, err
 		}
-		for _, single := range change.Changes {
-			applyConfigPeerChangeToMap(peers, single.GetType(), single.GetNodeId(), change.GetContext())
+		if err := projectReceivedConfigurationPeers(peers, change); err != nil {
+			return nil, err
 		}
 		state := p.ConfState()
 		inventory, err := snapshotPeerInventory(peers, state)
@@ -79,6 +81,21 @@ func projectReceivedConfigurationTail(p tracker.ProgressTracker, last uint64, pe
 		changes[entry.GetIndex()] = &receivedSnapshotConfiguration{Index: entry.GetIndex(), State: state, Peers: inventory}
 	}
 	return changes, nil
+}
+
+func projectReceivedConfigurationPeers(peers map[uint64]Peer, change *raftpb.ConfChangeV2) error {
+	for _, single := range change.Changes {
+		if single.GetType() == raftpb.ConfChangeAddLearnerNode && raftbootstrap.IsMembershipChangeContext(change.GetContext()) {
+			protected, err := raftbootstrap.ParseMembershipChangeContext(change.GetContext())
+			if err != nil || !validProtectedLearnerChange(protected, single.GetNodeId()) {
+				return errors.Join(raftengine.ErrNativeAdmissionDenied, err)
+			}
+			peers[single.GetNodeId()] = Peer{ID: protected.PeerID, NodeID: single.GetNodeId(), Address: protected.Candidate.Address}
+			continue
+		}
+		applyConfigPeerChangeToMap(peers, single.GetType(), single.GetNodeId(), change.GetContext())
+	}
+	return nil
 }
 
 func (e *Engine) recordPipelineReceivedConfiguration(config *receivedSnapshotConfiguration) error {

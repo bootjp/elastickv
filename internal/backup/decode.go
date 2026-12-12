@@ -168,8 +168,8 @@ func DecodeSnapshot(r io.Reader, opts DecodeOptions) (DecodeResult, error) {
 		return DecodeResult{}, err
 	}
 	var versions latestVersionFilter
-	hdr, framing, err := ReadSnapshotFile(r, func(_ SnapshotHeader, e SnapshotEntry) error {
-		newest, err := versions.keep(e)
+	hdr, framing, err := ReadSnapshotFile(r, func(header SnapshotHeader, e SnapshotEntry) error {
+		newest, err := versions.keepWithHeader(header, e)
 		if err != nil {
 			return err
 		}

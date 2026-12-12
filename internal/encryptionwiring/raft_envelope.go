@@ -132,6 +132,21 @@ func (r *RaftEnvelopeRuntime) AttachGroup(groupID uint64, g *kv.ShardGroup) {
 }
 
 func (r *RaftEnvelopeRuntime) installFromApply(cutoverIdx uint64, activeRaftDEKID uint32) error {
+	return r.installRaftWrap(cutoverIdx, activeRaftDEKID, func(dekID uint32, epoch uint16) (bool, error) {
+		r.Mu.Lock()
+		registered := r.Registered
+		r.Mu.Unlock()
+		return registered != nil && registered(dekID, epoch), nil
+	})
+}
+
+func (r *RaftEnvelopeRuntime) installFromSnapshot(cutoverIdx uint64, activeRaftDEKID uint32, registry encryption.WriterRegistryReader) error {
+	return r.installRaftWrap(cutoverIdx, activeRaftDEKID, func(dekID uint32, epoch uint16) (bool, error) {
+		return registrationCommittedAtEpoch(registry, dekID, r.FullNodeID, epoch)
+	})
+}
+
+func (r *RaftEnvelopeRuntime) installRaftWrap(cutoverIdx uint64, activeRaftDEKID uint32, verify func(uint32, uint16) (bool, error)) error {
 	if cutoverIdx == 0 {
 		return errors.New("raft envelope runtime: cutover index must be non-zero")
 	}
@@ -144,11 +159,14 @@ func (r *RaftEnvelopeRuntime) installFromApply(cutoverIdx uint64, activeRaftDEKI
 	}
 	mutation := r.beginEncryptionChange()
 	defer mutation.Close()
-	r.Mu.Lock()
-	registered := r.Registered
-	r.Mu.Unlock()
-	if r.Registration != nil && registered != nil && registered(activeRaftDEKID, r.RaftEpoch) {
-		r.Registration.MarkRegistered(activeRaftDEKID, r.RaftEpoch)
+	if r.Registration != nil {
+		registered, err := verify(activeRaftDEKID, r.RaftEpoch)
+		if err != nil {
+			return err
+		}
+		if registered {
+			r.Registration.MarkRegistered(activeRaftDEKID, r.RaftEpoch)
+		}
 	}
 	r.Mu.Lock()
 	r.activeWrap = wrap

@@ -51,7 +51,7 @@ func (f *bootstrapCheckpointFSM) RestoreAt(index uint64, r io.Reader) error {
 	if !ok || index == 0 {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
-	return f.restoreSnapshot(r, func(body io.Reader) error {
+	return f.restoreSnapshot(r, func(body io.Reader, _ encryption.SnapshotCheckpoint) error {
 		return validator.RestoreRaftControlSnapshot(context.Background(), body, func(applied uint64, _ func([]byte) ([]byte, error)) error {
 			if applied != index {
 				return errors.Wrapf(raftbootstrap.ErrInconsistent, "snapshot body applied index %d differs from selected cut %d", applied, index)

@@ -33,10 +33,18 @@ type MVCCStartupMigrator interface {
 func (s *pebbleStore) CompleteMVCCStartupMigration(ctx context.Context, cut MVCCStartupCut) error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
+	restoreLock, err := lockPebbleRestoreDir(s.dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = restoreLock.Close() }()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
@@ -188,21 +196,11 @@ func (s *pebbleStore) copyRaftGenerationStamp(candidate string) error {
 // caller's Raft directory ownership. Its FSM must verify any v2 store before
 // allowing Raft traffic.
 func OpenRecoveredRaftPebbleStore(dir string, options ...PebbleStoreOption) (MVCCStore, error) {
-	if err := recoverPebbleRestoreBackup(dir); err != nil {
-		return nil, err
-	}
-	keys, err := detectPebbleKeyFormat(dir)
+	owner, err := AcquirePebbleLifecycle(dir)
 	if err != nil {
 		return nil, err
 	}
-	s, err := newPebbleStoreInFormat(dir, keys, options...)
-	if err != nil {
-		return nil, err
-	}
-	if s.RequiresMVCCStartupVerification() && s.mvccActivationIndex.Load() == 0 {
-		return nil, errors.Join(errors.New("v2 Raft FSM has no durable activation"), s.Close())
-	}
-	return s, nil
+	return owner.OpenRecoveredRaftPebbleStore(options...)
 }
 
 func (s *pebbleStore) RequiresMVCCStartupVerification() bool {
@@ -223,24 +221,11 @@ func OpenWaitingRaftPebbleStore(dir string, binding [sha256.Size]byte, options .
 	if binding == [sha256.Size]byte{} {
 		return nil, errors.New("waiting learner FSM enrollment binding is required")
 	}
-	if err := recoverPebbleRestoreBackup(dir); err != nil {
+	owner, err := AcquirePebbleLifecycle(dir)
+	if err != nil {
 		return nil, err
 	}
-	info, err := atomicdir.Lstat(dir)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		if err := createWaitingMVCCFSM(dir, binding, options); err != nil {
-			return nil, err
-		}
-		if err := syncPebbleDirectory(filepath.Dir(dir)); err != nil {
-			return nil, err
-		}
-	case err != nil:
-		return nil, errors.WithStack(err)
-	case !info.IsDir():
-		return nil, errors.New("waiting learner FSM path is not a directory")
-	}
-	return newPebbleStoreInFormat(dir, pebbleMemComparableKeys, options...)
+	return owner.OpenWaitingRaftPebbleStore(binding, options...)
 }
 
 func createWaitingMVCCFSM(dir string, binding [sha256.Size]byte, options []PebbleStoreOption) error {
@@ -267,6 +252,9 @@ func createWaitingMVCCFSM(dir string, binding [sha256.Size]byte, options []Pebbl
 func (s *pebbleStore) VerifyMVCCWaitingFSM(binding [sha256.Size]byte) error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.keys != pebbleMemComparableKeys || binding == [sha256.Size]byte{} {
 		return errors.New("waiting learner requires a v2 FSM with an authenticated enrollment")
 	}

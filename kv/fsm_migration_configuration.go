@@ -52,17 +52,21 @@ func (f *kvFSM) RecordAppliedConfiguration(index uint64) error {
 }
 
 func (f *kvFSM) reloadMigrationConfiguration(ctx context.Context) error {
-	state, err := readNamespaceConfiguration(ctx, f.store)
+	return f.reloadMigrationConfigurationFrom(ctx, f.store)
+}
+
+func (f *kvFSM) reloadMigrationConfigurationFrom(ctx context.Context, source store.MVCCPointReader) error {
+	state, err := readNamespaceConfiguration(ctx, source)
 	if err != nil {
 		return err
 	}
 	f.migrationConfigurationIndex.Store(state.Index)
 	f.migrationNamespaceVersion.Store(state.Version)
 	f.migrationNamespaceMembers = state.Members
-	if state.Version == 0 || store.OnlineMigrationSupported(f.store) {
+	if state.Version == 0 || store.OnlineMigrationSupported(source) {
 		return nil
 	}
-	active, err := f.hasActiveOnlineMigration(ctx)
+	active, err := hasActiveOnlineMigration(ctx, source)
 	if err != nil {
 		return err
 	}

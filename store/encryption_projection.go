@@ -19,6 +19,15 @@ func (s *pebbleStore) ObserveEncryptionWritePath() (EncryptionWriteObservation, 
 		return EncryptionWriteObservation{}, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 EncryptionWriteObservation
+		return dbRecoveryZero0, err
+	}
+	return s.ObserveEncryptionWritePathAfterOpen()
+
+}
+func (s *pebbleStore) ObserveEncryptionWritePathAfterOpen() (EncryptionWriteObservation, error) {
+
 	var out EncryptionWriteObservation
 	if s.cipher == nil || s.activeStorageKeyID == nil || s.storageEnvelopeActive == nil || s.storageRegistered == nil {
 		return out, errors.New("storage encryption observation: incomplete or closed write path")

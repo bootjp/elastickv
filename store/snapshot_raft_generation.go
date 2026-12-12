@@ -12,11 +12,33 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
+// SnapshotGenerationReader exposes the selected generation for synchronous
+// runtime finalization while public store operations are fenced.
+type SnapshotGenerationReader interface {
+	selectedSnapshotMetadataReader
+	encryption.WriterRegistryReader
+}
+
+type selectedSnapshotReader struct {
+	selectedSnapshotMetadataReader
+	encryption.WriterRegistryReader
+}
+
+type selectedSnapshotMetadataReader interface {
+	MVCCPointReader
+	MigrationTargetReadinessReader
+	RaftControlMetadataReader
+	LastCommitTS() uint64
+	LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error)
+}
+
 type snapshotCandidateTail struct {
-	commit            uint64
-	apply             func(MVCCStore) error
-	cipher            *encryption.Cipher
-	publishEncryption func() error
+	finalizeRuntime    func(SnapshotGenerationReader) error
+	retirementCompiler VersionRetirementCompiler
+	commit             uint64
+	apply              func(MVCCStore) error
+	cipher             *encryption.Cipher
+	publishEncryption  func() error
 }
 
 type MVCCSnapshotTailResealEpochProvider func(context.Context, MVCCActivation, *encryption.Cipher, uint32) (*encryption.MVCCResealReservation, error)
@@ -30,11 +52,28 @@ func WithMVCCSnapshotTailResealEpochProvider(reserve MVCCSnapshotTailResealEpoch
 func (s *pebbleStore) RestoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(MVCCStore) error, complete func() error,
 ) error {
-	if index == 0 || commit < index || len(stamp) == 0 || apply == nil || complete == nil {
+	return s.restoreRaftSnapshotCandidateTail(r, index, commit, stamp, &snapshotCandidateTail{commit: commit, apply: apply}, complete, nil)
+}
+
+func (s *pebbleStore) RestoreRaftSnapshotCandidateTailChecked(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(MVCCStore) error, complete func() error, checkpoint encryption.SnapshotCheckpoint,
+	compiler VersionRetirementCompiler, finalizeRuntime func(SnapshotGenerationReader) error,
+) error {
+	if finalizeRuntime == nil || compiler == nil {
+		return errors.New("received snapshot requires a runtime finalizer and retirement compiler")
+	}
+	tail := &snapshotCandidateTail{commit: commit, apply: apply, finalizeRuntime: finalizeRuntime, retirementCompiler: compiler}
+	return s.restoreRaftSnapshotCandidateTail(r, index, commit, stamp, tail, complete, &checkpoint)
+}
+
+func (s *pebbleStore) restoreRaftSnapshotCandidateTail(r io.Reader, index, commit uint64, stamp []byte,
+	tail *snapshotCandidateTail, complete func() error, checkpoint *encryption.SnapshotCheckpoint,
+) error {
+	if index == 0 || commit < index || len(stamp) == 0 || tail.apply == nil || complete == nil {
 		return errors.New("snapshot candidate requires a committed tail and a generation stamp")
 	}
-	tail := &snapshotCandidateTail{commit: commit, apply: apply}
-	return s.restoreSnapshotWithCommit(r, nil, &snapshotRestoreCommit{index: index, stamp: stamp, complete: complete, tail: tail})
+	return s.restoreSnapshotWithCommit(r, nil, &snapshotRestoreCommit{index: index, stamp: stamp, complete: complete, tail: tail,
+		checkpoint: checkpoint})
 }
 
 func (s *pebbleStore) applySnapshotCandidateTail(dir string, tail *snapshotCandidateTail, stamp *[]byte) (metadata *pebbleSnapshotMetadata, retErr error) {
@@ -139,9 +178,10 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	}
 	// The canonical directory now contains the selected generation. On failure
 	// leave both directories for WAL recovery and retire the live handle.
+	published := false
 	defer func() {
-		if retErr != nil {
-			s.restoreFence = errors.Wrap(retErr, "selected snapshot requires recovery")
+		if !published {
+			s.restoreFence = errors.Join(errPebbleRestoreRecoveryRequired, retErr)
 			retErr = errors.Join(retErr, s.closeStoreDBLocked())
 		}
 	}()
@@ -152,47 +192,86 @@ func (s *pebbleStore) exchangeRaftSnapshotGeneration(candidate string, keys pebb
 	if err := s.reopenStoreDB(s.dir); err != nil {
 		return err
 	}
-	return s.completeSelectedSnapshotGeneration(expected, commit)
+	if err := s.completeSelectedSnapshotGeneration(expected, commit); err != nil {
+		return err
+	}
+	s.restoreFence = nil
+	published = true
+	return nil
 }
 
 func (s *pebbleStore) completeSelectedSnapshotGeneration(expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
-	if commit.tail != nil && commit.tail.publishEncryption != nil {
-		// Authenticate all installed metadata before completing the WAL. This
-		// private view never replaces the live cipher or its nonce writer.
-		view := pebbleStore{dir: s.dir, db: s.db, keys: s.keys, cipher: commit.tail.cipher,
-			log: s.log, versionRetirement: s.versionRetirement}
-		if err := view.reloadInstalledSnapshot(expected); err != nil {
+	tail := commit.tail
+	if tail == nil || (tail.publishEncryption == nil && tail.finalizeRuntime == nil) {
+		if err := s.reloadInstalledSnapshot(expected); err != nil {
 			return err
 		}
-		if err := commit.complete(); err != nil {
-			return errors.Join(err, encryption.ErrSidecarBehindRaftLog)
-		}
-		if err := s.publishSelectedEncryption(commit.tail.publishEncryption); err != nil {
-			return err
-		}
-		return s.reloadInstalledSnapshot(expected)
+		return errors.WithStack(commit.complete())
 	}
-	if err := s.reloadInstalledSnapshot(expected); err != nil {
+
+	// Verify the selected metadata against the candidate keys before the WAL
+	// receipt authorizes publication of encryption and FSM runtime state.
+	view := s.selectedSnapshotRuntimeView(tail)
+	if err := view.reloadInstalledSnapshot(expected); err != nil {
 		return err
 	}
-	return errors.WithStack(commit.complete())
+	if err := commit.complete(); err != nil {
+		if tail.publishEncryption != nil {
+			return errors.Join(err, encryption.ErrSidecarBehindRaftLog)
+		}
+		return errors.WithStack(err)
+	}
+	if err := s.finalizeSelectedSnapshotRuntime(view, tail); err != nil {
+		return err
+	}
+	// Finalization has returned and the public locks are held again. Allow
+	// the metadata loaders to use the handle under those locks.
+	s.restoreFence = nil
+	s.versionRetirement.compiler = view.versionRetirement.compiler
+	return s.reloadInstalledSnapshot(expected)
 }
 
-// The publisher can call back into store readers. Keep ownership and the
-// maintenance lock, but withdraw the handle while installing the live keys.
-func (s *pebbleStore) publishSelectedEncryption(publish func() error) error {
-	db := s.db
-	s.restoreFence = errors.New("installing selected snapshot encryption")
+func (s *pebbleStore) selectedSnapshotRuntimeView(tail *snapshotCandidateTail) *pebbleStore {
+	view := &pebbleStore{dir: s.dir, db: s.db, keys: s.keys, cipher: s.cipher,
+		log: s.log, versionRetirement: s.versionRetirement}
+	if tail.publishEncryption != nil {
+		view.cipher = tail.cipher
+	}
+	if tail.retirementCompiler != nil {
+		view.versionRetirement.compiler = tail.retirementCompiler
+	}
+	return view
+}
+
+// Keep lifecycle ownership while releasing the DB and metadata locks around
+// callbacks. Encryption callbacks may synchronously check the public store,
+// which must fail closed. Only the private reader can access the selected DB.
+func (s *pebbleStore) finalizeSelectedSnapshotRuntime(view *pebbleStore, tail *snapshotCandidateTail) error {
+	s.finalizingSnapshot.Store(true)
+	s.restoreFence = errPebbleSnapshotFinalizing
 	s.db = nil
 	s.mtx.Unlock()
 	s.dbMu.Unlock()
 	defer func() {
+		view.dbMu.Lock()
+		view.mtx.Lock()
 		s.dbMu.Lock()
 		s.mtx.Lock()
-		s.db = db
-		s.restoreFence = nil
+		s.db, view.db = view.db, nil
+		view.restoreFence = pebble.ErrClosed
+		view.mtx.Unlock()
+		view.dbMu.Unlock()
 	}()
-	return errors.Wrap(publish(), "publish received snapshot encryption")
+	if tail.publishEncryption != nil {
+		if err := tail.publishEncryption(); err != nil {
+			return errors.Wrap(err, "publish received snapshot encryption")
+		}
+	}
+	if tail.finalizeRuntime != nil {
+		reader := selectedSnapshotReader{view, &pebbleWriterRegistry{s: view}}
+		return errors.Wrap(tail.finalizeRuntime(reader), "finalize received snapshot runtime")
+	}
+	return nil
 }
 
 // SetSnapshotCandidateEncryptionPublisher schedules live publication after

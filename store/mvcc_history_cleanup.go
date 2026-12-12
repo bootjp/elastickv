@@ -45,6 +45,9 @@ func (s *pebbleStore) PlanMVCCCleanup(ctx context.Context, opts CleanupVersionsO
 	defer s.dbMu.RUnlock()
 
 	plan := MVCCCleanupPlan{Hold: hold, Scope: scope}
+	if err := s.requireOpenDBLocked(); err != nil {
+		return plan, err
+	}
 	state, exists, err := s.readMVCCHistoryHold()
 	if err != nil {
 		return plan, err
@@ -129,7 +132,9 @@ func (s *pebbleStore) ApplyMVCCCleanupPlan(ctx context.Context, opts CleanupVers
 	if s.raftEntryScopeFrom(ctx) != nil {
 		return CleanupVersionsResult{}, errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	s.maintenanceMu.Lock()
+	if err := s.lockMaintenance(); err != nil {
+		return CleanupVersionsResult{}, err
+	}
 	defer s.maintenanceMu.Unlock()
 	var result CleanupVersionsResult
 	err := s.ApplyRaftEntry(ctx, opts.AppliedIndex, func(entry context.Context) error {

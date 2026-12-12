@@ -92,6 +92,11 @@ func (s *pebbleStore) ChunkBlobWrittenAt(ctx context.Context, sha [32]byte) (uin
 		return 0, false, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 uint64
+		var dbRecoveryZero1 bool
+		return dbRecoveryZero0, dbRecoveryZero1, err
+	}
 	return s.chunkBlobWrittenAtLocked(ctx, s3keys.ChunkBlobKey(sha))
 }
 
@@ -177,6 +182,10 @@ func (s *pebbleStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]by
 		return false, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	key := s3keys.ChunkBlobKey(sha)
 	currentTS, found, err := s.chunkBlobWrittenAtLocked(ctx, key)
 	if err != nil || !found || currentTS != writtenAtTS {

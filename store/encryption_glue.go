@@ -52,6 +52,9 @@ func (p *pebbleWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) 
 		return nil, false, err
 	}
 	defer p.s.dbMu.RUnlock()
+	if err := p.s.requireOpenDBLocked(); err != nil {
+		return nil, false, err
+	}
 	val, closer, err := p.s.db.Get(p.s.keys.meta(key))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
@@ -77,6 +80,9 @@ func (p *pebbleWriterRegistry) SetRegistryRow(key, value []byte) error {
 		return err
 	}
 	defer p.s.dbMu.RUnlock()
+	if err := p.s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if err := p.s.db.Set(p.s.keys.meta(key), value, pebble.Sync); err != nil {
 		return errors.Wrap(err, "pebble: set writer registry row")
 	}

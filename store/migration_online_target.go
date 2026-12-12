@@ -25,9 +25,9 @@ type OnlineMigrationTarget struct {
 	CleanupSequence    uint64
 }
 
-func ReadOnlineMigrationTarget(ctx context.Context, st MVCCStore, job uint64) (OnlineMigrationTarget, error) {
+func ReadOnlineMigrationTarget(ctx context.Context, st MVCCPointReader, job uint64) (OnlineMigrationTarget, error) {
 	var target OnlineMigrationTarget
-	metadata, ok := st.(RaftControlMetadataStore)
+	metadata, ok := st.(RaftControlMetadataReader)
 	if !ok {
 		return target, errors.WithStack(ErrNotSupported)
 	}

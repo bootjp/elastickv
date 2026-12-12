@@ -28,6 +28,7 @@ var ErrExternalSnapshotControlState = errors.New("store: protected control state
 // A rejection receipt is staged followed by a nil callback result; returning
 // any callback error aborts ALL changes, including the receipt.
 type RaftControlMetadataStore interface {
+	RaftControlMetadataReader
 	// ApplyRaftControlMetadata is a synced metadata-only transaction for J's
 	// PREPARED/PUBLISHED phases. It cannot mutate data or advance applied index.
 	ApplyRaftControlMetadata(context.Context, func(context.Context) error) error
@@ -38,9 +39,13 @@ type RaftControlMetadataStore interface {
 	// before staging any mutation, even if the caller ignores the error.
 	// Unlike the unchanged direct auxiliary-write API, it requires an indexed scope.
 	StageRaftEntryMutationsPreservingLastCommitTS(context.Context, []*KVPairMutation, [][]byte, uint64, uint64) error
-	ReadRaftControlMetadata(context.Context, []byte) ([]byte, error)
 	StageRaftControlMetadata(context.Context, []byte, []byte) error
 	DeleteRaftControlMetadata(context.Context, []byte) error
+}
+
+// RaftControlMetadataReader reads committed control metadata.
+type RaftControlMetadataReader interface {
+	ReadRaftControlMetadata(context.Context, []byte) ([]byte, error)
 }
 
 func (s *pebbleStore) StageRaftEntryMutationsPreservingLastCommitTS(ctx context.Context, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {

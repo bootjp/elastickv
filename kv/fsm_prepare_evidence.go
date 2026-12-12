@@ -58,7 +58,7 @@ func PrepareRequestCommitTimestamp(request *pb.Request) (uint64, error) {
 }
 
 // PrepareEvidenceEnabled is monotonic for an upgraded data group's store.
-func PrepareEvidenceEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
+func PrepareEvidenceEnabled(ctx context.Context, st store.MVCCPointReader) (bool, error) {
 	value, err := st.GetAt(ctx, prepareEvidenceEnabledKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return false, nil
@@ -72,19 +72,19 @@ func PrepareEvidenceEnabled(ctx context.Context, st store.MVCCStore) (bool, erro
 	return true, nil
 }
 
-func (f *kvFSM) reloadPrepareEvidence(ctx context.Context) error {
-	enabled, err := PrepareEvidenceEnabled(ctx, f.store)
+func (f *kvFSM) reloadPrepareEvidenceFrom(ctx context.Context, source store.MVCCPointReader) error {
+	enabled, err := PrepareEvidenceEnabled(ctx, source)
 	if err != nil {
 		return err
 	}
 	f.prepareEvidenceEnabled.Store(enabled)
-	sealed, released, err := readPrepareEvidenceCreationGate(ctx, f.store)
+	sealed, released, err := readPrepareEvidenceCreationGate(ctx, source)
 	if err != nil {
 		return err
 	}
 	f.prepareCreationSealed.Store(sealed)
 	f.prepareEvidenceReleaseFloor.Store(released)
-	floor, err := readPrepareEvidenceFenceFloor(ctx, f.store)
+	floor, err := readPrepareEvidenceFenceFloor(ctx, source)
 	if err != nil {
 		return err
 	}

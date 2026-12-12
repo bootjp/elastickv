@@ -14,6 +14,9 @@ func (s *pebbleStore) ExportVersions(ctx context.Context, opts ExportVersionsOpt
 		return ExportVersionsResult{}, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return ExportVersionsResult{}, err
+	}
 
 	if err := s.checkMVCCReclamationScan(ctx, opts.StartKey, opts.EndKey); err != nil {
 		return ExportVersionsResult{}, err
@@ -393,6 +396,9 @@ func (s *pebbleStore) importVersionsWithOpts(ctx context.Context, opts ImportVer
 		return ImportVersionsResult{}, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return ImportVersionsResult{}, err
+	}
 
 	online, receipt, err := s.validateOnlineImport(opts)
 	if err != nil {
@@ -407,9 +413,6 @@ func (s *pebbleStore) importVersionsWithOpts(ctx context.Context, opts ImportVer
 	duplicate, ackedCursor, err := s.validatePebbleImportBatch(opts)
 	if err != nil {
 		return ImportVersionsResult{}, err
-	}
-	if duplicate && opts.OnlineSequence != 0 {
-		return ImportVersionsResult{}, errors.WithStack(ErrMigrationCaptureCorrupt)
 	}
 	if duplicate {
 		return s.ackDuplicateImport(opts.AppliedIndex, writeOpts, ackedCursor)
@@ -461,6 +464,9 @@ func (s *pebbleStore) validatePebbleImportBatch(opts ImportVersionsOptions) (boo
 		return false, nil, err
 	}
 	if duplicate {
+		if opts.OnlineSequence != 0 {
+			return false, nil, errors.WithStack(ErrMigrationCaptureCorrupt)
+		}
 		return true, bytes.Clone(existing.cursor), nil
 	}
 	for _, version := range opts.Versions {
@@ -656,6 +662,10 @@ func (s *pebbleStore) MigrationHLCFloor(ctx context.Context, jobID uint64) (uint
 		return 0, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 uint64
+		return dbRecoveryZero0, err
+	}
 	floors, err := s.keys.readEntryMigrationFloors(s.raftEntryReader(ctx))
 	if err != nil {
 		return 0, err
@@ -668,6 +678,10 @@ func (s *pebbleStore) MigrationImportMetadataPresent(ctx context.Context, jobID 
 		return false, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	floors, err := s.keys.readEntryMigrationFloors(s.raftEntryReader(ctx))
 	if err != nil {
 		return false, err

@@ -386,12 +386,17 @@ type ReverseKeyRowScanner interface {
 	ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error)
 }
 
+// MVCCPointReader reads a key at a given MVCC timestamp.
+type MVCCPointReader interface {
+	// GetAt returns the newest version whose commit timestamp is <= ts.
+	GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error)
+}
+
 // MVCCStore extends Store with multi-version concurrency control helpers.
 // The interface is timestamp-explicit; callers must supply the snapshot or
 // commit timestamp for every operation.
 type MVCCStore interface {
-	// GetAt returns the newest version whose commit timestamp is <= ts.
-	GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error)
+	MVCCPointReader
 	// ExistsAt reports whether a visible, non-tombstone version exists at ts.
 	ExistsAt(ctx context.Context, key []byte, ts uint64) (bool, error)
 	// ScanAt returns versions visible at the given timestamp.

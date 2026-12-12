@@ -29,7 +29,7 @@ func TestSnapshotTailRotatedPolicy(t *testing.T) {
 		restoreRotatedPolicy(t, dir, "crash")
 		t.Fatal("missed crash point")
 	}
-	for _, mode := range []string{"success", "wal-error", "publish-error", "crash"} {
+	for _, mode := range []string{"success", "wal-error", "publish-error", "malformed-journal", "crash"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			if mode == "crash" {
@@ -42,7 +42,9 @@ func TestSnapshotTailRotatedPolicy(t *testing.T) {
 			} else {
 				restoreRotatedPolicy(t, dir, mode)
 			}
-			reopenRotatedPolicy(t, dir, mode != "success")
+			if mode != "malformed-journal" {
+				reopenRotatedPolicy(t, dir, mode != "success")
+			}
 		})
 	}
 }
@@ -107,11 +109,16 @@ func restoreRotatedPolicy(t *testing.T, dir, mode string) {
 		require.True(t, ok)
 		c.BindSnapshotCandidateEncryption(func(p *encryption.PreparedSnapshotEncryption) ([]byte, error) { return json.Marshal(p) })
 		apply(c.kvFSM, 9, fsmwire.OpRotation, rotation(fsmwire.RotateSubRotateDEK, 3, wrapped(3)))
+		if mode == "malformed-journal" {
+			writeSnapshotRuntimeControl(t, c.kvFSM, replicatedPinStateKey, []byte("{"), 10)
+			return nil
+		}
 		c.SetApplyIndex(10)
 		require.Nil(t, c.Apply(EncodeMigrationVersionIdentityActivation()))
 		return nil
 	}, func() error {
 		require.False(t, keys.Has(3))
+		require.NotEqual(t, "malformed-journal", mode, "an invalid encrypted journal must reject before WAL publication")
 		switch mode {
 		case "success":
 			cache.SetBeforeEncryptionChange(func() func() {
@@ -135,6 +142,10 @@ func restoreRotatedPolicy(t *testing.T, dir, mode string) {
 		}
 		return nil
 	})
+	if mode == "malformed-journal" {
+		checkRejectedRotatedJournal(t, err, st, dir, sidecar, keys)
+		return
+	}
 	if mode == "success" {
 		require.NoError(t, err)
 		require.True(t, publicationChecked)
@@ -150,6 +161,18 @@ func restoreRotatedPolicy(t *testing.T, dir, mode string) {
 	require.Error(t, st.PutAt(t.Context(), []byte("unselected"), []byte("write"), 20, 0))
 	_, err = st.GetAt(t.Context(), []byte("unselected"), 20)
 	require.Error(t, err)
+}
+
+func checkRejectedRotatedJournal(t *testing.T, err error, st store.MVCCStore, dir, sidecar string, keys *encryption.Keystore) {
+	t.Helper()
+	require.ErrorContains(t, err, "validate received snapshot suffix: restore replicated backup pins: decode replicated backup pins")
+	require.False(t, keys.Has(3))
+	require.NoFileExists(t, filepath.Join(dir, "fsm.db", atomicdir.SnapshotGenerationFile))
+	sc, err := encryption.ReadSidecar(sidecar)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, sc.Active.Storage)
+	_, err = st.GetAt(t.Context(), replicatedPinStateKey, ^uint64(0))
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
 func rotatedPolicyNonceGrant(t *testing.T, a store.MVCCActivation) store.PebbleStoreOption {

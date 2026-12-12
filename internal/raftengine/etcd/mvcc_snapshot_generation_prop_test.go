@@ -2,16 +2,56 @@ package etcd
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
 )
+
+func TestLegacyEncryptedSnapshotGenerationRetainsAuthenticatedBytes(t *testing.T) {
+	// This is the generation layout before PreparedSnapshotEncryption gained
+	// an optional snapshot checkpoint. Its MAC must still verify after decode.
+	type legacyPrepared struct {
+		Base    *encryption.SnapshotCheckpoint
+		Sidecar []byte
+	}
+	type legacyGeneration struct {
+		Previous       mvccWALRecoveryReceipt
+		Next           mvccWALRecoveryReceipt
+		Tag            [sha256.Size]byte
+		SnapshotPeers  []Peer                                `json:",omitempty"`
+		Configuration  *receivedSnapshotConfiguration        `json:",omitempty"`
+		LearnerInstall *raftengine.LearnerSnapshotCompletion `json:",omitempty"`
+		Encryption     *legacyPrepared                       `json:",omitempty"`
+	}
+	old := legacyGeneration{Encryption: &legacyPrepared{Sidecar: []byte("legacy-sidecar")}}
+	body, err := json.Marshal(old)
+	require.NoError(t, err)
+	mac := hmac.New(sha256.New, testMVCCReceiptKey[:])
+	_, err = mac.Write([]byte("elastickv/mvcc/received-snapshot-generation/v1\x00"))
+	require.NoError(t, err)
+	_, err = mac.Write(body)
+	require.NoError(t, err)
+	copy(old.Tag[:], mac.Sum(nil))
+	raw, err := json.Marshal(old)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, atomicdir.SnapshotGenerationFile), raw, 0o600))
+	var decoded mvccSnapshotGeneration
+	require.NoError(t, readMVCCWALJournalRecord(dir, atomicdir.SnapshotGenerationFile, &decoded))
+	computed, err := decoded.tag(testMVCCReceiptKey)
+	require.NoError(t, err)
+	require.Equal(t, old.Tag, computed)
+}
 
 func TestMVCCSnapshotGenerationCodecProperty(t *testing.T) {
 	t.Parallel()

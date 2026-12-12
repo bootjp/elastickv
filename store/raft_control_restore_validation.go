@@ -16,7 +16,7 @@ type RaftControlSnapshotValidator interface {
 }
 
 func (s *mvccStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(uint64, func([]byte) ([]byte, error)) error) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(_ *treemap.Map, meta mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(_ *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
 		return validate(meta.controlAppliedIndex, func(key []byte) ([]byte, error) {
 			value, ok := meta.raftControl[string(key)]
 			if !ok {
@@ -28,7 +28,7 @@ func (s *mvccStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader,
 }
 
 func (s *pebbleStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(uint64, func([]byte) ([]byte, error)) error) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, pebbleRestoreNative, func(dir string) (retErr error) {
+	return s.restoreSnapshotWithCommit(&externalSnapshotReader{ctx: ctx, r: r}, func(dir string) (retErr error) {
 		opts, cache := defaultPebbleOptionsWithCache(false)
 		db, err := pebble.Open(dir, opts)
 		if err != nil {
@@ -56,5 +56,5 @@ func (s *pebbleStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reade
 			decoded, err := s.decodeRaftControlValue(physical, value)
 			return decoded, errors.Join(err, closer.Close())
 		})
-	})
+	}, nil)
 }

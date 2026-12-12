@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"io"
@@ -8,6 +9,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
@@ -170,6 +176,98 @@ func TestReceivedSnapshotColdJournalPinnedHeader(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReceivedSnapshotColdPinnedHeaderRejectsMalformedBackupJournal(t *testing.T) {
+	for _, name := range []string{"plaintext", "encrypted"} {
+		t.Run(name, func(t *testing.T) {
+			checkColdPinnedBackupJournal(t, name == "encrypted")
+		})
+	}
+}
+
+func checkColdPinnedBackupJournal(t *testing.T, encrypted bool) {
+	t.Helper()
+	const snapshotIndex, commit, term = 10, 11, 2
+	dir := t.TempDir()
+	fsmDir := filepath.Join(dir, fsmSnapDirName)
+	require.NoError(t, os.Mkdir(fsmDir, 0700))
+	snap, err := kv.NewKvFSMWithHLC(store.NewMVCCStore(), kv.NewHLC()).Snapshot()
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	crc := crc32.Checksum(image.Bytes(), crc32cTable)
+	require.NoError(t, os.WriteFile(fsmSnapPath(fsmDir, snapshotIndex), binary.BigEndian.AppendUint32(image.Bytes(), crc), 0600))
+	snapshot := raftpb.Snapshot{Data: encodeSnapshotToken(snapshotIndex, crc),
+		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(snapshotIndex), Term: proto.Uint64(term)}}
+	metadata := []byte("wal metadata")
+	base, err := digestMVCCWALBase(t.Context(), dir, metadata, &snapshot)
+	require.NoError(t, err)
+	journal := &mvccWALJournal{}
+	journal.current.Binding.Generation[0] = 1
+	journal.current.Boundary = mvccWALRecoveryBoundary{SnapshotIndex: snapshotIndex, SnapshotTerm: term, Commit: commit, BaseDigest: base}
+	path := filepath.Join(dir, "fsm.db")
+	opts := coldBackupJournalStoreOptions(t, encrypted)
+	st, err := store.NewPebbleStore(path, opts...)
+	require.NoError(t, err)
+	control := testutil.RequireType[store.ReplicatedControlStore](t, st)
+	applied, err := control.ApplyReplicatedControlState(t.Context(), []byte(store.ReplicatedControlPrefix+"backup-pins"), []byte("{"), commit)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.NoError(t, st.Close())
+	for range 2 {
+		checkColdPinnedBackupJournalRestart(t, dir, fsmDir, path, opts, &snapshot, metadata, journal)
+	}
+}
+
+func coldBackupJournalStoreOptions(t *testing.T, encrypted bool) []store.PebbleStoreOption {
+	t.Helper()
+	if !encrypted {
+		return nil
+	}
+	keys := encryption.NewKeystore()
+	require.NoError(t, keys.Set(1, bytes.Repeat([]byte{7}, encryption.KeySize)))
+	cipher, err := encryption.NewCipher(keys)
+	require.NoError(t, err)
+	return []store.PebbleStoreOption{store.WithEncryption(cipher, encryption.NewDeterministicNonceFactory(1, 0), func() (uint32, bool) { return 1, true })}
+}
+
+func checkColdPinnedBackupJournalRestart(t *testing.T, dir, fsmDir, path string, opts []store.PebbleStoreOption,
+	snapshot *raftpb.Snapshot, metadata []byte, journal *mvccWALJournal,
+) {
+	t.Helper()
+	st, err := store.NewPebbleStore(path, opts...)
+	require.NoError(t, err)
+	defer st.Close()
+	state := kv.NewKvFSMWithHLC(st, kv.NewHLC())
+	fsm := coldJournalHeaderOnlyFSM{coldJournalRecoveryFSM: testutil.RequireType[coldJournalRecoveryFSM](t, state)}
+	s := &walRestoreState{snapshot: *snapshot, hardState: raftpb.HardState{Commit: proto.Uint64(journal.current.Boundary.Commit)}}
+	payload, err := pinReceivedPayload(fsmDir, snapshot)
+	require.NoError(t, err)
+	p := &ReceivedSnapshotOpen{selected: s, payload: payload, walMetadata: metadata}
+	defer p.Close()
+	receipt := journal.current
+	index, external, err := p.recoverSelectedFSM(OpenConfig{DataDir: dir, StateMachine: fsm, mvccWALJournal: journal}, nil, fsmDir)
+	require.ErrorContains(t, err, "restore verified snapshot header: recover replicated backup pins: decode replicated backup pins")
+	require.Zero(t, index)
+	require.False(t, external)
+	require.Equal(t, receipt, journal.current)
+}
+
+type coldJournalRecoveryFSM interface {
+	StateMachine
+	raftengine.AppliedIndexReader
+	RestoreSnapshotHeader(io.Reader) error
+}
+
+type coldJournalHeaderOnlyFSM struct{ coldJournalRecoveryFSM }
+
+func (coldJournalHeaderOnlyFSM) Apply([]byte) any { panic("cold pinned recovery must skip apply") }
+
+func (coldJournalHeaderOnlyFSM) Restore(io.Reader) error {
+	panic("cold pinned recovery must skip body restore")
 }
 
 func checkColdJournalResult(t *testing.T, scenario string, disk *diskState, err error, called bool) {

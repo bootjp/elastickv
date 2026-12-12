@@ -14,6 +14,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
 )
 
 func newTestRaftEnvelopeRuntimeDeps(t *testing.T) (*encryption.Cipher, *encryption.DeterministicNonceFactory) {
@@ -101,6 +102,34 @@ func TestRaftEnvelopeRuntime_InstallFromApplyPublishesWrap(t *testing.T) {
 	if wrap := sg.RaftPayloadWrap(); wrap == nil {
 		t.Fatal("installFromApply did not publish wrap to attached group")
 	}
+}
+
+func TestRaftEnvelopeRuntime_InstallFromSnapshotUsesSelectedRegistry(t *testing.T) {
+	t.Parallel()
+	const keyID, epoch, nodeID = 4, 7, 0xCAFE
+	cipher, nonceFactory := newTestRaftEnvelopeRuntimeDeps(t)
+	var cutover atomic.Uint64
+	gate := &RaftRegistrationGate{}
+	runtime, err := NewRaftEnvelopeRuntime(cipher, nonceFactory, 0, 0, &cutover, epoch, nodeID, gate)
+	require.NoError(t, err)
+	runtime.setRegistrationVerifier(func(uint32, uint16) bool {
+		t.Fatal("snapshot wrapper installer consulted the public registry")
+		return false
+	})
+	selected, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, selected.Close()) })
+	registry, err := store.WriterRegistryFor(selected)
+	require.NoError(t, err)
+	require.NoError(t, registry.SetRegistryRow(encryption.RegistryKey(keyID, nodeID),
+		encryption.EncodeRegistryValue(encryption.RegistryValue{FullNodeID: nodeID, LastSeenLocalEpoch: epoch})))
+
+	group := &kv.ShardGroup{}
+	runtime.AttachGroup(1, group)
+	require.NoError(t, runtime.installFromSnapshot(2, keyID, registry))
+	require.True(t, gate.Registered(keyID, epoch))
+	require.Equal(t, uint64(2), cutover.Load())
+	require.NotNil(t, group.RaftPayloadWrap())
 }
 
 func TestRaftEnvelopeRuntime_InstallRotatedRaftDEKRepublishesWrap(t *testing.T) {

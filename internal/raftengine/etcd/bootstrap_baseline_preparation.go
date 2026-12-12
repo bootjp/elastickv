@@ -139,8 +139,15 @@ func baselineImmutablePreparationDigest(ctx context.Context, root string, prepar
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		if tso && (rel == baselineStoreLockDir || strings.HasPrefix(rel, baselineStoreLockDir+string(filepath.Separator))) {
+		if tso && isBaselineStoreLockPath(rel) {
 			return tree.visitTSOLock(rel, entry) // Keep walking the container.
+		}
+		lock, err := validatePebbleRestoreLock(rel, entry)
+		if err != nil {
+			return err
+		}
+		if lock {
+			return nil
 		}
 		if baselinePreparationPathMutable(rel, preparation) {
 			return skipBaselineMutableEntry(entry)
@@ -155,6 +162,10 @@ func baselineImmutablePreparationDigest(ctx context.Context, root string, prepar
 	}
 	copy(tree.digest[:], h.Sum(nil))
 	return tree, nil
+}
+
+func isBaselineStoreLockPath(rel string) bool {
+	return rel == baselineStoreLockDir || strings.HasPrefix(rel, baselineStoreLockDir+string(filepath.Separator))
 }
 
 func skipBaselineMutableEntry(entry os.DirEntry) error {
@@ -177,6 +188,22 @@ func hashBaselinePreparationDirectory(h io.Writer, rel string, entry os.DirEntry
 	frame := baselineAppendUint64(nil, uint64(len(name)))
 	_, err := h.Write(baselineAppendUint64(append(frame, name...), 0))
 	return errors.WithStack(err)
+}
+
+// The sibling restore lock is created when a Pebble store is opened during
+// preparation. It carries no data and is not part of the signed source image.
+func validatePebbleRestoreLock(rel string, entry os.DirEntry) (bool, error) {
+	if !strings.HasSuffix(rel, ".restore.lock") || strings.Contains(rel, string(filepath.Separator)) {
+		return false, nil
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return true, errors.WithStack(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		return true, errors.Wrap(ErrOfflineBaseline, "invalid Pebble restore lock")
+	}
+	return true, nil
 }
 
 func baselinePreparationPathMutable(path string, preparation *BaselinePreparationCallbacks) bool {

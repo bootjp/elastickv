@@ -74,6 +74,9 @@ func (s *pebbleStore) RedisFenceGCProgress(ctx context.Context) (RedisFenceGCPro
 		return RedisFenceGCProgress{}, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return RedisFenceGCProgress{}, err
+	}
 	return s.redisFenceGCProgressWith(s.raftEntryReader(ctx))
 }
 
@@ -198,6 +201,10 @@ func validateRedisFenceGCBatch(cmd RedisFenceGCBatch) error {
 func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEntryScope, candidate RedisFenceRetirement) (deleted bool, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	if scope.db != s.db {
 		return false, errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
@@ -277,6 +284,9 @@ func (s *pebbleStore) PlanRedisFenceGC(ctx context.Context, cursor []byte, physi
 		return RedisFenceGCPage{}, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return RedisFenceGCPage{}, err
+	}
 	_, retainedTS := s.compactionWatermarks()
 	progress, err := s.redisFenceGCProgressWith(s.db)
 	if err != nil {
@@ -395,6 +405,34 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 		return err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	return s.ReclaimRedisFenceGCAfterOpen(ctx, candidates)
+}
+
+// StageInheritedRedisFenceFloor installs the source group's conservative
+// timestamp witness before the target publishes readiness. It survives
+// promotion, rollback of an unpublished route, and later migration cleanup.
+func (s *pebbleStore) StageInheritedRedisFenceFloor(ctx context.Context, floor uint64) error {
+	scope := s.raftEntryScopeFrom(ctx)
+	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
+		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
+	}
+	if floor == 0 || floor == math.MaxUint64 {
+		return errors.WithStack(ErrInvalidRedisFenceGCBatch)
+	}
+	progress, err := s.RedisFenceGCProgress(ctx)
+	if err != nil || floor <= progress.ReadFloor {
+		return err
+	}
+	// The fast path in OCC assumes LastCommitTS bounds conflict evidence.
+	scope.observe(floor, true)
+	progress.ReadFloor = floor
+	return s.StageRaftControlMetadata(ctx, []byte(redisFenceGCMetadataSuffix), encodeRedisFenceGCProgress(progress))
+}
+
+func (s *pebbleStore) ReclaimRedisFenceGCAfterOpen(ctx context.Context, candidates []RedisFenceRetirement) (err error) {
 	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return err
 	}
@@ -422,25 +460,4 @@ func (s *pebbleStore) reclaimRedisFenceCandidatesLocked(ctx context.Context, can
 		return nil
 	}
 	return errors.WithStack(batch.Commit(pebble.Sync))
-}
-
-// StageInheritedRedisFenceFloor installs the source group's conservative
-// timestamp witness before the target publishes readiness. It survives
-// promotion, rollback of an unpublished route, and later migration cleanup.
-func (s *pebbleStore) StageInheritedRedisFenceFloor(ctx context.Context, floor uint64) error {
-	scope := s.raftEntryScopeFrom(ctx)
-	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
-	}
-	if floor == 0 || floor == math.MaxUint64 {
-		return errors.WithStack(ErrInvalidRedisFenceGCBatch)
-	}
-	progress, err := s.RedisFenceGCProgress(ctx)
-	if err != nil || floor <= progress.ReadFloor {
-		return err
-	}
-	// The fast path in OCC assumes LastCommitTS bounds conflict evidence.
-	scope.observe(floor, true)
-	progress.ReadFloor = floor
-	return s.StageRaftControlMetadata(ctx, []byte(redisFenceGCMetadataSuffix), encodeRedisFenceGCProgress(progress))
 }

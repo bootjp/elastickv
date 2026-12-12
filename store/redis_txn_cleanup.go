@@ -12,7 +12,9 @@ import (
 // general point read can encounter an extension of the key first because the
 // MVCC timestamp is appended without a delimiter.
 func (s *pebbleStore) ExactTxnCleanupRecord(ctx context.Context, key []byte) (_ []byte, _ uint64, err error) {
-	s.dbMu.RLock()
+	if err := s.lockOpenDB(); err != nil {
+		return nil, 0, err
+	}
 	defer s.dbMu.RUnlock()
 	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
 		LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key),

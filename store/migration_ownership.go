@@ -217,6 +217,10 @@ func (s *pebbleStore) MigrationServingState(ctx context.Context) (MigrationServi
 		return MigrationServingState{}, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 MigrationServingState
+		return dbRecoveryZero0, err
+	}
 	states, err := s.readMigrationOwnership()
 	if err != nil {
 		return MigrationServingState{}, err
@@ -468,36 +472,7 @@ func (s *pebbleStore) AcquireMigrationOwnership(ctx context.Context, state Migra
 		return err
 	}
 	defer s.dbMu.RUnlock()
-	state = acquiredOwnershipAt(state, appliedIndex)
-	old, err := s.readMigrationOwnership()
-	if err != nil {
-		return err
-	}
-	partitions, err := s.readMigrationOwnershipPartitions()
-	if err != nil {
-		return err
-	}
-	if partitionJobReplay(partitions, old, state, MigrationOwnershipAcquire) {
-		return s.persistMigrationOwnershipLocked(old, appliedIndex, partitions)
-	}
-	if err := s.checkMigrationNotRetiredLocked(state.JobID); err != nil {
-		return err
-	}
-	s.mtx.RLock()
-	err = validateOwnershipAcquisition(state, s.migrationReadinessCache)
-	s.mtx.RUnlock()
-	if err != nil {
-		return err
-	}
-	states, err := replaceMigrationOwnership(old, state, MigrationOwnershipAcquire)
-	if err != nil {
-		return err
-	}
-	partitions, err = s.syncPartitionJobLocked(ctx, partitions, old, states, state, MigrationOwnershipAcquire, appliedIndex)
-	if err != nil {
-		return err
-	}
-	return s.persistMigrationOwnershipLocked(states, appliedIndex, partitions)
+	return s.AcquireMigrationOwnershipAfterOpen(ctx, state, appliedIndex)
 }
 
 func (s *mvccStore) RefreshMigrationOwnership(ctx context.Context, state MigrationOwnershipState, appliedIndex uint64) error {
@@ -535,6 +510,9 @@ func (s *pebbleStore) RefreshMigrationOwnership(ctx context.Context, state Migra
 		return err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	state.AppliedIndex = appliedIndex
 	if state.Generation == "" || state.RouteID == 0 {
 		return errors.WithStack(ErrMigrationOwnership)
@@ -643,6 +621,9 @@ func (s *pebbleStore) ClearMigrationStateWithOwnership(ctx context.Context, stat
 		return err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	state.AppliedIndex = appliedIndex
 	states, err := s.readMigrationOwnership()
 	if err != nil {
@@ -728,4 +709,37 @@ func (s *pebbleStore) clearMigrationStateWithOwnershipLocked(jobID, appliedIndex
 	s.migrationReadinessCache = upsertReadinessCacheWithoutJob(s.migrationReadinessCache, jobID)
 	s.mtx.Unlock()
 	return nil
+}
+
+func (s *pebbleStore) AcquireMigrationOwnershipAfterOpen(ctx context.Context, state MigrationOwnershipState, appliedIndex uint64) error {
+	state = acquiredOwnershipAt(state, appliedIndex)
+	old, err := s.readMigrationOwnership()
+	if err != nil {
+		return err
+	}
+	partitions, err := s.readMigrationOwnershipPartitions()
+	if err != nil {
+		return err
+	}
+	if partitionJobReplay(partitions, old, state, MigrationOwnershipAcquire) {
+		return s.persistMigrationOwnershipLocked(old, appliedIndex, partitions)
+	}
+	if err := s.checkMigrationNotRetiredLocked(state.JobID); err != nil {
+		return err
+	}
+	s.mtx.RLock()
+	err = validateOwnershipAcquisition(state, s.migrationReadinessCache)
+	s.mtx.RUnlock()
+	if err != nil {
+		return err
+	}
+	states, err := replaceMigrationOwnership(old, state, MigrationOwnershipAcquire)
+	if err != nil {
+		return err
+	}
+	partitions, err = s.syncPartitionJobLocked(ctx, partitions, old, states, state, MigrationOwnershipAcquire, appliedIndex)
+	if err != nil {
+		return err
+	}
+	return s.persistMigrationOwnershipLocked(states, appliedIndex, partitions)
 }

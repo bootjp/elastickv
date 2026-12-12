@@ -39,12 +39,7 @@ func (j *mvccWALJournal) initialize(ctx context.Context) error {
 // recover must run under exclusive directory ownership before etcd opens a
 // writer or performs WAL repair.
 func (j *mvccWALJournal) recover(ctx context.Context, identity *WALIdentity) error {
-	j.pending = true
-	binding, err := j.recoverReceivedSnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	if err := j.recoverWALRecords(ctx, identity, binding); err != nil {
+	if err := j.recoverKeepingStages(ctx, identity); err != nil {
 		return err
 	}
 	if err := removeRetiredWALStages(j.dir); err != nil {
@@ -52,6 +47,17 @@ func (j *mvccWALJournal) recover(ctx context.Context, identity *WALIdentity) err
 	}
 	j.pending = false
 	return nil
+}
+
+// Keep the exchanged directories while in-process snapshot finalization can
+// still fail. Startup recovery can retire them once it authenticates the WAL.
+func (j *mvccWALJournal) recoverKeepingStages(ctx context.Context, identity *WALIdentity) error {
+	j.pending = true
+	binding, err := j.recoverReceivedSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	return j.recoverWALRecords(ctx, identity, binding)
 }
 
 func (j *mvccWALJournal) recoverWALRecords(ctx context.Context, identity *WALIdentity, binding mvccWALRecoveryBinding) error {

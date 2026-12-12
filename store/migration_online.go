@@ -50,7 +50,7 @@ func onlineMigrationKey(kind string, job, seq uint64) []byte {
 	return key
 }
 
-func readOnlineJSON(ctx context.Context, st RaftControlMetadataStore, key []byte, value any) error {
+func readOnlineJSON(ctx context.Context, st RaftControlMetadataReader, key []byte, value any) error {
 	encoded, err := st.ReadRaftControlMetadata(ctx, key)
 	if err != nil {
 		return errors.WithStack(err)
@@ -78,9 +78,9 @@ func stageOnlineJSON(ctx context.Context, st RaftControlMetadataStore, key []byt
 	return errors.WithStack(st.StageRaftControlMetadata(ctx, key, encoded))
 }
 
-func ReadOnlineMigrationSession(ctx context.Context, st MVCCStore, job uint64) (OnlineMigrationSession, error) {
+func ReadOnlineMigrationSession(ctx context.Context, st MVCCPointReader, job uint64) (OnlineMigrationSession, error) {
 	var session OnlineMigrationSession
-	metadata, ok := st.(RaftControlMetadataStore)
+	metadata, ok := st.(RaftControlMetadataReader)
 	if !ok {
 		return session, errors.WithStack(ErrNotSupported)
 	}
@@ -324,7 +324,10 @@ func publishOnlineMigrationFrame(ctx context.Context, backend migrationCaptureBa
 }
 
 // OnlineMigrationSupported identifies the persistent, indexed implementation.
-func OnlineMigrationSupported(st MVCCStore) bool {
+func OnlineMigrationSupported(st MVCCPointReader) bool {
+	if selected, ok := st.(selectedSnapshotReader); ok {
+		st = selected.selectedSnapshotMetadataReader
+	}
 	s, ok := st.(*pebbleStore)
 	return ok && s.cipher == nil
 }

@@ -37,27 +37,54 @@ type replicatedPinJournal struct {
 }
 
 func openReplicatedPinJournal(ctx context.Context, st store.MVCCStore) (*replicatedPinJournal, error) {
-	j := &replicatedPinJournal{store: st}
-	if err := j.reload(ctx); err != nil {
+	return openReplicatedPinJournalFrom(ctx, st, st)
+}
+
+func openReplicatedPinJournalFrom(ctx context.Context, st store.MVCCStore, source store.MVCCPointReader) (*replicatedPinJournal, error) {
+	state, err := readReplicatedPinState(ctx, source)
+	if err != nil {
 		return nil, err
 	}
-	return j, nil
+	return &replicatedPinJournal{store: st, state: state}, nil
 }
 
 func (j *replicatedPinJournal) reload(ctx context.Context) error {
-	value, err := j.store.GetAt(ctx, replicatedPinStateKey, math.MaxUint64)
+	state, err := readReplicatedPinState(ctx, j.store)
+	if err == nil {
+		j.state = state
+	}
+	return err
+}
+
+func readReplicatedPinState(ctx context.Context, source store.MVCCPointReader) (replicatedPinStateRecord, error) {
+	value, err := source.GetAt(ctx, replicatedPinStateKey, math.MaxUint64)
 	if errors.Is(err, store.ErrKeyNotFound) {
-		j.state = replicatedPinStateRecord{}
-		return nil
+		return replicatedPinStateRecord{}, nil
 	}
 	if err != nil {
-		return errors.Wrap(err, "read replicated backup pins")
+		return replicatedPinStateRecord{}, errors.Wrap(err, "read replicated backup pins")
 	}
-	record, err := decodeReplicatedPinState(value)
-	if err != nil {
+	return decodeReplicatedPinState(value)
+}
+
+// Header-only recovery skips data replay, so it checks the durable journal
+// even when no subsequent Apply will surface a startup load error.
+func validateDurableReplicatedPinState(ctx context.Context, source store.MVCCPointReader) error {
+	record, err := readReplicatedPinState(ctx, source)
+	if err != nil || record.AppliedIndex == 0 {
 		return err
 	}
-	j.state = record
+	applied, present, err := readFSMAppliedIndex(source)
+	if err != nil || !present {
+		return err
+	}
+	return record.validateAppliedBound(applied)
+}
+
+func (r replicatedPinStateRecord) validateAppliedBound(applied uint64) error {
+	if r.AppliedIndex > applied {
+		return errors.Errorf("replicated backup pin state at index %d exceeds applied boundary %d", r.AppliedIndex, applied)
+	}
 	return nil
 }
 

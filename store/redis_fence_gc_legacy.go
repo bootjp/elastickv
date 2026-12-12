@@ -94,6 +94,10 @@ func (s *pebbleStore) InspectLegacyRedisFence(ctx context.Context, candidate Red
 		return obs, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 LegacyRedisFenceObservation
+		return dbRecoveryZero0, err
+	}
 	var reader pebble.Reader
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		reader = scope.batch
@@ -110,7 +114,7 @@ func (s *pebbleStore) InspectLegacyRedisFence(ctx context.Context, candidate Red
 // apply. The caller fences the snapshot with the engine's applied index.
 func (s *pebbleStore) LegacyRedisFenceEligibilityAt(ctx context.Context, index uint64,
 	b LegacyRedisFenceBatch,
-) (mask uint16, err error) {
+) (_ uint16, err error) {
 	if index == 0 || !b.ValidCursor() {
 		return 0, errors.WithStack(ErrInvalidRedisFenceGCBatch)
 	}
@@ -118,6 +122,9 @@ func (s *pebbleStore) LegacyRedisFenceEligibilityAt(ctx context.Context, index u
 		return 0, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return 0, err
+	}
 	snapshot := s.db.NewSnapshot()
 	defer func() { err = errors.Join(err, snapshot.Close()) }()
 	durable, err := readPebbleUint64(snapshot, s.keys.meta(metaAppliedIndexBytes))
@@ -129,6 +136,11 @@ func (s *pebbleStore) LegacyRedisFenceEligibilityAt(ctx context.Context, index u
 	if durable == 0 || durable > index {
 		return 0, errors.Wrap(ErrInvalidRedisFenceGCBatch, "snapshot does not match the observed Raft state")
 	}
+	return s.legacyRedisFenceEligibilityMask(ctx, snapshot, b)
+}
+
+func (s *pebbleStore) legacyRedisFenceEligibilityMask(ctx context.Context, snapshot *pebble.Snapshot, b LegacyRedisFenceBatch) (uint16, error) {
+	var mask uint16
 	for i, candidate := range b.Candidates {
 		obs, err := s.inspectLegacyRedisFence(ctx, snapshot, candidate, b.CaptureThrough, b.RetainedThrough)
 		if err != nil {
@@ -415,6 +427,10 @@ func (s *pebbleStore) stageLegacyRedisFence(scope *raftEntryScope,
 		return false, err
 	}
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	// The predecessor proof establishes that this version is still latest.
 	// Recheck the exact physical record through the indexed batch so a prior
 	// occurrence of the same candidate in this entry sees its tombstone.

@@ -3,10 +3,12 @@ package kv
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
@@ -58,15 +60,19 @@ func (f *kvFSM) captureEncryptionCheckpoint(index uint64) error {
 	return nil
 }
 
-// RestoreSnapshotHeader is used only after the engine has verified the whole
-// physical snapshot against its Raft token. Parse errors leave state untouched.
+type encryptionSnapshotCheckpointReader interface {
+	LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error)
+}
+
+// RestoreSnapshotHeader checks the already-selected FSM before installing the
+// verified snapshot's header. Recovery can skip replay of the selected data.
 func (f *kvFSM) RestoreSnapshotHeader(r io.Reader) error {
 	ceiling, cutover, checkpoint, err := ReadSnapshotHeaderWithCheckpoint(bufio.NewReader(r))
 	if err != nil {
 		return err
 	}
 	base := checkpoint
-	checkpoint, err = f.checkpointForDurableFSM(checkpoint, true)
+	checkpoint, err = checkpointForDurableFSM(f.store, checkpoint, true)
 	if err != nil {
 		return err
 	}
@@ -75,15 +81,18 @@ func (f *kvFSM) RestoreSnapshotHeader(r io.Reader) error {
 			return err
 		}
 	}
+	if f.store != nil {
+		if err := validateDurableReplicatedPinState(context.Background(), f.store); err != nil {
+			return errors.Wrap(err, "recover replicated backup pins")
+		}
+	}
 	f.ApplySnapshotHeader(ceiling, cutover)
 	f.encryptionCheckpoint = checkpoint
 	return nil
 }
 
-func (f *kvFSM) checkpointForDurableFSM(snapshot encryption.SnapshotCheckpoint, skip bool) (encryption.SnapshotCheckpoint, error) {
-	source, ok := f.store.(interface {
-		LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error)
-	})
+func checkpointForDurableFSM(reader store.MVCCPointReader, snapshot encryption.SnapshotCheckpoint, skip bool) (encryption.SnapshotCheckpoint, error) {
+	source, ok := reader.(encryptionSnapshotCheckpointReader)
 	if !ok {
 		return snapshot, nil
 	}
@@ -100,7 +109,7 @@ func (f *kvFSM) checkpointForDurableFSM(snapshot encryption.SnapshotCheckpoint, 
 	if !skip || stored.Index <= snapshot.Index {
 		return snapshot, errors.New("encryption checkpoint: physical snapshot header and FSM record disagree")
 	}
-	applied, present, err := f.LastAppliedIndex()
+	applied, present, err := readFSMAppliedIndex(reader)
 	if err != nil {
 		return snapshot, err
 	}
@@ -113,9 +122,7 @@ func (f *kvFSM) checkpointForDurableFSM(snapshot encryption.SnapshotCheckpoint, 
 }
 
 func (f *kvFSM) checkSnapshotCheckpointConsistency() error {
-	source, ok := f.store.(interface {
-		LoadEncryptionSnapshotCheckpoint() (encryption.SnapshotCheckpoint, bool, error)
-	})
+	source, ok := f.store.(encryptionSnapshotCheckpointReader)
 	if !ok {
 		return nil
 	}

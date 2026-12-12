@@ -36,7 +36,7 @@ func EncodeCommitTSFenceActivation() []byte {
 }
 
 // CommitTSFenceEnabled reports whether st has applied the fence activation.
-func CommitTSFenceEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
+func CommitTSFenceEnabled(ctx context.Context, st store.MVCCPointReader) (bool, error) {
 	if st == nil {
 		return false, nil
 	}
@@ -53,8 +53,8 @@ func CommitTSFenceEnabled(ctx context.Context, st store.MVCCStore) (bool, error)
 	return true, nil
 }
 
-func (f *kvFSM) reloadCommitTSFence(ctx context.Context) error {
-	enabled, err := CommitTSFenceEnabled(ctx, f.store)
+func (f *kvFSM) reloadCommitTSFenceFrom(ctx context.Context, source store.MVCCPointReader) error {
+	enabled, err := CommitTSFenceEnabled(ctx, source)
 	if err != nil {
 		return err
 	}

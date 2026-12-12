@@ -37,7 +37,7 @@ func InspectPrepareEvidence(ctx context.Context, st store.MVCCStore, floor uint6
 	return enabled, false, fencedFloor, nil
 }
 
-func readPrepareEvidenceFenceFloor(ctx context.Context, st store.MVCCStore) (uint64, error) {
+func readPrepareEvidenceFenceFloor(ctx context.Context, st store.MVCCPointReader) (uint64, error) {
 	value, err := st.GetAt(ctx, prepareEvidenceTimestampFloorKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return 0, nil

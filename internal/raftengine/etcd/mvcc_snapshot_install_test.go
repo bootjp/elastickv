@@ -22,6 +22,139 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type activationReceiptCandidate struct {
+	StateMachine
+	activation raftengine.MVCCActivationIdentity
+}
+
+func (c activationReceiptCandidate) MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, bool, error) {
+	return c.activation, true, nil
+}
+
+func TestReceivedSnapshotChecksActivationEntryDigestBeforeExchange(t *testing.T) {
+	dir := t.TempDir()
+	activation, receipt := seedMVCCStartupReceipt(t, dir)
+	identity := raftengine.MVCCActivationIdentity{Group: activation.Group, Lineage: activation.Lineage,
+		Index: activation.Index, Term: activation.Term, Digest: activation.EntryDigest}
+	e := &Engine{persist: &nativeRaftStorage{mvccJournal: mvccSnapshotCrashJournal(dir, receipt)}}
+	require.True(t, e.hasAuthenticatedMVCCActivation())
+	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: identity}))
+	other := identity
+	other.Digest[0] ^= 1
+	require.ErrorContains(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: other}),
+		"differs from authenticated Raft receipt")
+}
+
+func TestMVCCReceivedSnapshotRejectsPayloadChangeBeforeExchange(t *testing.T) {
+	for _, change := range []string{"replacement", "symlink", "in-place", "footer"} {
+		t.Run(change, func(t *testing.T) {
+			checkMVCCReceivedSnapshotRejectsPayloadChange(t, change)
+		})
+	}
+}
+
+func checkMVCCReceivedSnapshotRejectsPayloadChange(t *testing.T, change string) {
+	t.Helper()
+	dir := t.TempDir()
+	activation, initial := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	j := mvccSnapshotCrashJournal(dir, initial)
+	require.NoError(t, j.initialize(t.Context()))
+	st, cfg := openMVCCSnapshotTarget(t, dir, owner, j)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	prepared, err := prepareOpenState(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closePersist(prepared.disk.Persist)) })
+
+	initial = j.current
+	term := initial.Boundary.Term + 1
+	snapshot := makeMVCCInstallSnapshot(t, dir, activation, term)
+	fsmDir := filepath.Join(dir, fsmSnapDirName)
+	path := fsmSnapPath(fsmDir, snapshotCrashIndex)
+	original, err := os.ReadFile(path)
+	require.NoError(t, err)
+	preflightCalled, candidateOpened := false, false
+	fsm := changingMVCCSnapshotPayload{
+		StateMachine:               cfg.StateMachine,
+		SnapshotGenerationRestorer: testutil.RequireType[raftengine.SnapshotGenerationRestorer](t, cfg.StateMachine),
+		tailRestorer:               testutil.RequireType[raftengine.SnapshotGenerationTailRestorer](t, cfg.StateMachine),
+		beforeProof: func() {
+			require.True(t, preflightCalled)
+			require.DirExists(t, filepath.Join(dir, mvccReceivedWALDir))
+			candidateOpened = true
+			switch change {
+			case "replacement":
+				require.NoError(t, os.Rename(path, path+".original"))
+				require.NoError(t, os.WriteFile(path, original, 0o600))
+			case "symlink":
+				require.NoError(t, os.Rename(path, path+".original"))
+				require.NoError(t, os.Symlink(path+".original", path))
+			case "in-place", "footer":
+				changed := append([]byte(nil), original...)
+				offset := 0
+				if change == "footer" {
+					offset = len(changed) - 1
+				}
+				changed[offset] ^= 1
+				require.NoError(t, os.WriteFile(path, changed, 0o600))
+			}
+		},
+	}
+	peer := prepared.peers[0]
+	voter := peer
+	voter.Suffrage = SuffrageVoter
+	e := &Engine{dataDir: dir, fsmSnapDir: fsmDir, snapshotRawConfig: prepared.cfg,
+		storage: prepared.disk.Storage, persist: prepared.disk.Persist, peers: map[uint64]Peer{peer.NodeID: peer},
+		fsm: fsm, raftCutoverIndex: orInertCutover(nil), nodeID: peer.NodeID,
+		validateReceivedSnapshot: func(peers []Peer, cut SnapshotCut, reader io.Reader) error {
+			require.Equal(t, []Peer{voter}, peers)
+			require.Equal(t, snapshotCut(snapshot), cut)
+			body, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Equal(t, original[:len(original)-fsmFooterSize], body)
+			preflightCalled = true
+			return nil
+		}}
+	err = e.installReceivedMVCCReady(etcdraft.Ready{
+		Snapshot: snapshot, HardState: &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(snapshotCrashIndex)},
+	})
+	switch change {
+	case "in-place":
+		require.ErrorContains(t, err, "received payload contents changed")
+	case "footer":
+		require.ErrorIs(t, err, ErrFSMSnapshotTokenCRC)
+	default:
+		require.ErrorContains(t, err, "received payload replaced")
+	}
+	require.True(t, candidateOpened)
+	require.Equal(t, initial, j.current)
+	var durable mvccWALRecoveryReceipt
+	require.NoError(t, readMVCCWALJournalRecord(dir, mvccWALCommitFile, &durable))
+	require.Equal(t, initial, durable)
+	require.NoFileExists(t, filepath.Join(dir, "fsm.db", atomicdir.SnapshotGenerationFile))
+	require.Zero(t, e.AppliedIndex())
+	require.Nil(t, e.rawNode)
+}
+
+type changingMVCCSnapshotPayload struct {
+	StateMachine
+	raftengine.SnapshotGenerationRestorer
+	tailRestorer raftengine.SnapshotGenerationTailRestorer
+	beforeProof  func()
+}
+
+func (f changingMVCCSnapshotPayload) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
+	apply func(StateMachine) error, complete func() error,
+) error {
+	return f.tailRestorer.RestoreRaftSnapshotGenerationTail(
+		r, index, commit, stamp, func(candidate StateMachine) error {
+			f.beforeProof()
+			return apply(candidate)
+		}, complete)
+}
+
 func TestMVCCReceivedSnapshotAppliesOnlyCommittedCandidateTail(t *testing.T) {
 	for _, withConfiguration := range []bool{false, true} {
 		name := "data"
@@ -293,9 +426,16 @@ func interruptMVCCReceivedSnapshot(t *testing.T, dir, phase string) {
 func (s mvccSnapshotCrashRestorer) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(StateMachine) error, complete func() error,
 ) error {
+	if s.phase == "before-fsm-exchange" {
+		stopSnapshotCrashProcess()
+	}
 	restorer, ok := s.StateMachine.(raftengine.SnapshotGenerationTailRestorer)
 	require.True(s.t, ok)
 	return restorer.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, func() error {
+		if s.phase == "after-wal-exchange" {
+			require.NoError(s.t, atomicdir.Exchange(filepath.Join(s.dir, walDirName), filepath.Join(s.dir, mvccReceivedWALDir)))
+			require.NoError(s.t, syncDir(s.dir))
+		}
 		stopSnapshotCrashProcess()
 		return complete()
 	})

@@ -490,7 +490,7 @@ func registryLastSeen(reg encryption.WriterRegistryStore, dekID uint32, fullNode
 // applier rejects via case-4 halt apply; this helper returns false
 // (rather than true) so runWriterRegistration's propose path drives the
 // halt, instead of fail-OPENing the gate via the short-circuit branch.
-func registrationCommittedAtEpoch(reg encryption.WriterRegistryStore, dekID uint32, fullNodeID uint64, epoch uint16) (bool, error) {
+func registrationCommittedAtEpoch(reg encryption.WriterRegistryReader, dekID uint32, fullNodeID uint64, epoch uint16) (bool, error) {
 	raw, ok, err := reg.GetRegistryRow(encryption.RegistryKey(dekID, encryption.NodeID16(fullNodeID)))
 	if err != nil {
 		return false, errors.Wrap(err, "writer registration: read registry row")
