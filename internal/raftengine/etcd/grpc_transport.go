@@ -986,20 +986,9 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 	if err := t.checkStartupIngress(); err != nil {
 		return err
 	}
-	metadata, firstPayloadChunk, _, err := receiveSnapshotMetadata(stream, "", nil)
+	metadata, firstPayloadChunk, err := t.preflightSnapshotStream(stream)
 	if err != nil {
 		return err
-	}
-	if metadata.GetType() != raftpb.MsgSnap || metadata.GetSnapshot() == nil || metadata.GetSnapshot().GetMetadata() == nil {
-		return errors.WithStack(errSnapshotMetadataNil)
-	}
-	t.mu.RLock()
-	preflight := t.snapshotPreflight
-	t.mu.RUnlock()
-	if preflight != nil {
-		if err := preflight(stream.Context(), metadata); err != nil {
-			return err
-		}
 	}
 	if t.snapshotReceiveSem != nil {
 		select {
@@ -1025,6 +1014,27 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 		return err
 	}
 	return errors.WithStack(stream.SendAndClose(&pb.EtcdRaftAck{}))
+}
+
+func (t *GRPCTransport) preflightSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
+	*pb.EtcdRaftSnapshotChunk, error,
+) {
+	metadata, firstPayloadChunk, _, err := receiveSnapshotMetadata(stream, "", nil)
+	if err != nil {
+		return raftpb.Message{}, nil, err
+	}
+	if metadata.GetType() != raftpb.MsgSnap || metadata.GetSnapshot() == nil || metadata.GetSnapshot().GetMetadata() == nil {
+		return raftpb.Message{}, nil, errors.WithStack(errSnapshotMetadataNil)
+	}
+	t.mu.RLock()
+	preflight := t.snapshotPreflight
+	t.mu.RUnlock()
+	if preflight != nil {
+		if err := preflight(stream.Context(), metadata); err != nil {
+			return raftpb.Message{}, nil, err
+		}
+	}
+	return metadata, firstPayloadChunk, nil
 }
 
 func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
