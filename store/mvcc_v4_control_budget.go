@@ -12,12 +12,15 @@ import (
 
 // Admission uses logical snapshot bytes, independent of encryption, compression
 // and physical key format. Include the index/count and both field lengths.
-type v4ControlBudget struct{ records, remainingBytes int64 }
+type v4ControlBudget struct {
+	records, remainingBytes int64
+	certified               bool
+}
 
 const v4ControlFieldPairBytes = 16 // two uint64 fields
 
 func newV4ControlBudget() v4ControlBudget {
-	return v4ControlBudget{maxSnapshotVersionCount, int64(max(0, maxSnapshotValueSize)) - v4ControlFieldPairBytes}
+	return v4ControlBudget{records: maxSnapshotVersionCount, remainingBytes: int64(max(0, maxSnapshotValueSize)) - v4ControlFieldPairBytes}
 }
 
 func (b *v4ControlBudget) add(key, value int) {
@@ -44,19 +47,27 @@ func (b v4ControlBudget) err() error {
 const v4ControlBudgetKey = "migration-v4-budget"
 const v4ControlBudgetBytes = 2 * v4SequenceBytes
 
-// Refresh the shared allowance at stream creation and seal. Appends debit it
-// in the same indexed entry as the records, using a single point read. Generic
-// control writers do not participate in this ledger, so the seal refresh also
-// accounts for unrelated writes made since stream creation.
+// Counts are bounded by maxSnapshotVersionCount. The high bit distinguishes
+// a replicated reservation from a legacy measured ledger of the same size.
+const v4CertifiedBudget = uint64(1) << 63
+
+// Legacy streams refresh at creation and seal to account for unrelated
+// writes. All streams debit their ledger in the same entry as their records.
 func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, refresh bool) (v4ControlBudget, error) {
 	budget := newV4ControlBudget()
 	key := []byte(v4ControlBudgetKey)
-	if !refresh {
-		err := budget.read(ctx, st, key)
+	raw, err := readV4Metadata(ctx, st, key)
+	if err == nil {
+		// A local refresh could reclaim space reserved on another member.
+		// All stream writers debit a certified ledger until the next attestation.
+		reuse, err := budget.loadLedger(raw, refresh)
+		if err != nil || reuse {
+			return budget, err
+		}
+	} else if !refresh || !errors.Is(err, ErrKeyNotFound) {
 		return budget, err
 	}
 	budget.add(len(key), v4ControlBudgetBytes)
-	var err error
 	switch owner := st.(type) {
 	case *mvccStore:
 		err = budget.checkMemory(ctx, owner.memoryEntryScope(ctx).staged, key)
@@ -65,28 +76,32 @@ func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, refresh
 	default:
 		err = ErrRaftControlScopeRequired
 	}
-	return budget, err
+	if err != nil {
+		return budget, err
+	}
+	return budget, budget.err()
 }
 
-func (b *v4ControlBudget) read(ctx context.Context, st RaftControlMetadataStore, key []byte) error {
-	raw, err := readV4Metadata(ctx, st, key)
-	if err != nil {
-		return err
-	}
+func (b *v4ControlBudget) loadLedger(raw []byte, refresh bool) (bool, error) {
 	if len(raw) != v4ControlBudgetBytes {
-		return ErrInvalidExportBudget
+		return false, ErrInvalidExportBudget
 	}
 	records := binary.BigEndian.Uint64(raw)
+	b.certified = records&v4CertifiedBudget != 0
+	if refresh && !b.certified {
+		return false, nil
+	}
+	records &^= v4CertifiedBudget
 	usedBytes := binary.BigEndian.Uint64(raw[v4SequenceBytes:])
 	if records > maxSnapshotVersionCount || usedBytes > math.MaxInt64 {
-		return ErrInvalidExportBudget
+		return false, ErrInvalidExportBudget
 	}
 	if int64(usedBytes) > b.remainingBytes {
-		return ErrInvalidExportBudget
+		return false, ErrInvalidExportBudget
 	}
 	b.records -= int64(records)
 	b.remainingBytes -= int64(usedBytes)
-	return b.err()
+	return true, b.err()
 }
 
 func (b v4ControlBudget) stage(ctx context.Context, st RaftControlMetadataStore) error {
@@ -99,9 +114,28 @@ func (b v4ControlBudget) stage(ctx context.Context, st RaftControlMetadataStore)
 	if records < 0 || usedBytes < 0 {
 		return ErrInvalidExportBudget
 	}
-	raw := binary.BigEndian.AppendUint64(nil, uint64(records))
+	count := uint64(records)
+	if b.certified {
+		count |= v4CertifiedBudget
+	}
+	raw := binary.BigEndian.AppendUint64(nil, count)
 	raw = binary.BigEndian.AppendUint64(raw, uint64(usedBytes))
-	return stageV4Metadata(ctx, st, []byte(v4ControlBudgetKey), raw)
+	key := []byte(v4ControlBudgetKey)
+	switch sc := v4IndexedScope(ctx, st).(type) {
+	case *memoryRaftEntry:
+		if sc.index < sc.staged.controlAppliedIndex {
+			return sc.fail(errors.WithStack(ErrRaftControlStaleIndex))
+		}
+		sc.writeControlMetadata(key, raw, false)
+		return nil
+	case *raftEntryScope:
+		physical, err := raftControlKey(key)
+		if err != nil {
+			return sc.fail(err)
+		}
+		return sc.writeControlMetadata(physical, raw, false)
+	}
+	return ErrRaftControlScopeRequired
 }
 
 func (b *v4ControlBudget) checkPebble(ctx context.Context, s *pebbleStore, replacement []byte) (err error) {

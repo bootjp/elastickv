@@ -161,24 +161,28 @@ type onlineMigrationImportReceipt struct {
 }
 
 func (s *pebbleStore) readOnlineMetadataLocked(key []byte, value any) error {
-	physical, err := raftControlKey(key)
-	if err != nil {
-		return err
-	}
-	physical = s.keys.meta(physical)
-	encoded, closer, err := s.db.Get(physical)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return errors.WithStack(ErrKeyNotFound)
-	}
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	decoded, err := s.decodeRaftControlValue(physical, encoded)
-	err = errors.Join(err, errors.WithStack(closer.Close()))
+	decoded, err := s.readControlMetadataLocked(key)
 	if err != nil {
 		return err
 	}
 	return decodeOnlineTransfer(decoded, value)
+}
+
+func (s *pebbleStore) readControlMetadataLocked(key []byte) ([]byte, error) {
+	physical, err := raftControlKey(key)
+	if err != nil {
+		return nil, err
+	}
+	physical = s.keys.meta(physical)
+	encoded, closer, err := s.db.Get(physical)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, errors.WithStack(ErrKeyNotFound)
+	}
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	decoded, err := s.decodeRaftControlValue(physical, encoded)
+	return decoded, errors.Join(err, errors.WithStack(closer.Close()))
 }
 
 func (s *pebbleStore) stageOnlineMetadataBatch(batch *pebble.Batch, key []byte, value any) error {

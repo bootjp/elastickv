@@ -92,6 +92,7 @@ type raftEntryScope struct {
 	// stages progress explicitly.
 	touched             bool
 	dataTouched         bool
+	participantReceipt  bool
 	forceSync           bool
 	controlOnly         bool
 	readiness           map[uint64]TargetStagedReadinessState
@@ -253,7 +254,10 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	if !scope.touched {
 		return nil
 	}
-	if scope.versionRetirement != nil {
+	// Receipt readers, prefix iterators and snapshot pins all acquire dbMu.
+	// Hold it exclusively through the synced commit: Pebble can publish a
+	// sequence before its WAL sync returns.
+	if scope.needsExclusivePublication() {
 		s.dbMu.Lock()
 		defer s.dbMu.Unlock()
 	} else {
@@ -279,6 +283,10 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 		return s.commitIndexedRaftDataBatch(scope.batch, s.raftApplyWriteOpts(), max(watermark, scope.maxAdvertisedCommitTS), scope.appliedIndex)
 	}
 	return s.commitRaftEntryMetadata(scope)
+}
+
+func (sc *raftEntryScope) needsExclusivePublication() bool {
+	return sc.versionRetirement != nil || sc.participantReceipt
 }
 
 // The caller holds applyMu and dbMu through the commit and publication.

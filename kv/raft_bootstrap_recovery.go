@@ -13,11 +13,8 @@ import (
 // BootstrapPolicyMetadataKey is the protected, identity-scoped FSM policy key.
 // It is not a filesystem policy-cache key or an ordinary MVCC key.
 func BootstrapPolicyMetadataKey(identity raftbootstrap.Identity) ([]byte, error) {
-	if identity.Cluster == (raftbootstrap.UUID{}) {
-		return nil, errors.WithStack(raftbootstrap.ErrInvalid)
-	}
-	key := append([]byte("P/"), identity.Cluster[:]...)
-	return binary.BigEndian.AppendUint64(key, identity.Group), nil
+	key, err := raftbootstrap.PolicyMetadataKey(identity)
+	return key, errors.WithStack(err)
 }
 
 type BootstrapMetadataReader interface {
@@ -115,7 +112,7 @@ func readAppliedBootstrapPolicy(ctx context.Context, metadata BootstrapMetadataR
 	if err != nil {
 		return zero, errors.Wrap(err, "decode applied bootstrap policy")
 	}
-	if policy.Identity != identity || !bootstrapPolicyWithinApplied(policy, applied) {
+	if policy.Identity != identity || !policy.WithinApplied(applied) {
 		return zero, errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	return policy, nil
@@ -130,24 +127,6 @@ func verifyBootstrapAppliedIndex(st durableBootstrapIndex, applied uint64) error
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	return nil
-}
-
-func bootstrapPolicyWithinApplied(policy raftbootstrap.PolicyRecord, applied uint64) bool {
-	if policy.ActivationIndex == applied && policy.Generation != 1 {
-		return false
-	}
-	if policy.ActivationIndex > applied || policy.LastConfigurationIndex > applied {
-		return false
-	}
-	if policy.Reservation != nil && policy.Reservation.ID.ReserveIndex > applied {
-		return false
-	}
-	for _, operation := range policy.TerminalOperations {
-		if operation.ID.ReserveIndex > applied {
-			return false
-		}
-	}
-	return true
 }
 
 func ValidateInitialActivationPolicy(baseline raftbootstrap.BaselineContext, policy raftbootstrap.PolicyRecord) error {

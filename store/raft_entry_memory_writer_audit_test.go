@@ -64,9 +64,8 @@ func memoryFenceWriters() []memoryFenceWriter {
 		{"retention", "SetMinRetainedTS", func(_ *testing.T, s *mvccStore) func() error {
 			return func() error { s.SetMinRetainedTS(2); return nil }
 		}},
-		{"gc-versions", "compactPhase2", func(_ *testing.T, s *mvccStore) func() error {
-			pending := s.compactPhase1(2)
-			return func() error { s.compactPhase2(pending, 2); return nil }
+		{"gc-versions", "Compact", func(_ *testing.T, s *mvccStore) func() error {
+			return func() error { return s.Compact(ctx, 2) }
 		}},
 		{"gc-frontier", "Compact", func(_ *testing.T, s *mvccStore) func() error {
 			return func() error { return s.Compact(ctx, 0) }

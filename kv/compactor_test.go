@@ -27,6 +27,7 @@ type deadlineCapturingStore struct {
 	lastCommitTS  uint64
 	minRetainedTS uint64
 	compactCalled bool
+	compactErr    error
 	compactMinTS  uint64
 	hasDeadline   bool
 	deadline      time.Time
@@ -48,7 +49,7 @@ func (s *deadlineCapturingStore) Compact(ctx context.Context, minTS uint64) erro
 	s.compactCalled = true
 	s.compactMinTS = minTS
 	s.deadline, s.hasDeadline = ctx.Deadline()
-	return nil
+	return s.compactErr
 }
 
 type metricsCapturingStore struct {
@@ -661,6 +662,14 @@ func TestCompactInSlicesSharesDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, complete)
 	require.Equal(t, []context.Context{ctx, ctx}, st.contexts)
+}
+
+func TestCompactInSlicesPausesForHistoryHold(t *testing.T) {
+	st := &deadlineCapturingStore{compactErr: store.ErrMVCCHistoryHeld}
+	complete, err := compactInSlices(t.Context(), st, 10, func() bool { return true })
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.True(t, st.compactCalled)
 }
 
 func TestCompactInSlicesStopsBetweenSlices(t *testing.T) {

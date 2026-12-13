@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math"
 	"path/filepath"
@@ -642,6 +643,64 @@ func TestV4ControlBudgetRejectsLengthOverflow(t *testing.T) {
 	require.ErrorIs(t, budget.err(), ErrInvalidExportBudget)
 	budget.add(0, 0)
 	require.ErrorIs(t, budget.err(), ErrInvalidExportBudget)
+}
+
+func TestV4StreamRefreshRejectsTruncatedCertifiedBudget(t *testing.T) {
+	ctx := t.Context()
+	src := newMVCCStore()
+	h := projectionHeader("d", "m", 5, 30)
+	h.JobID, h.OwnershipGeneration = 7, "held"
+	s, _ := v4StageFixture(t, h)
+	limits := v4ProjectionLimits{8, 8, 512, 1024}
+	_, pages := projectionPages(t, src, h, limits)
+	raw := pages[0]
+	seal, err := v4SourceSeal(t, s, src, limits)
+	require.NoError(t, err)
+	wire := v4Wire(t, seal)
+
+	for _, backend := range []string{"memory", "pebble"} {
+		for _, op := range []string{"create", "seal"} {
+			t.Run(backend+"/"+op, func(t *testing.T) {
+				f := openParticipantFixture(t, backend, t.TempDir(), "target")
+				st := f.RaftControlMetadataStore
+				if op == "seal" {
+					require.NoError(t, f.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+						_, err := s.stagePage(tx, st, raw, sha256.Sum256(raw))
+						return err
+					}))
+				}
+				key := []byte(v4ControlBudgetKey)
+				truncated := make([]byte, v4ControlBudgetBytes-1)
+				binary.BigEndian.PutUint64(truncated, v4CertifiedBudget|2)
+				// Inject persisted corruption below the typed ledger writer.
+				require.NoError(t, f.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+					switch sc := v4IndexedScope(tx, st).(type) {
+					case *memoryRaftEntry:
+						sc.writeControlMetadata(key, truncated, false)
+						return nil
+					case *raftEntryScope:
+						physical, err := raftControlKey(key)
+						require.NoError(t, err)
+						return sc.writeControlMetadata(physical, truncated, false)
+					default:
+						return ErrRaftControlScopeRequired
+					}
+				}))
+				require.ErrorIs(t, f.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+					if op == "seal" {
+						return s.stageSeal(tx, st, wire)
+					}
+					_, err := s.stagePage(tx, st, raw, sha256.Sum256(raw))
+					return err
+				}), ErrInvalidExportBudget)
+				got, err := st.ReadRaftControlMetadata(ctx, key)
+				require.NoError(t, err)
+				require.Equal(t, truncated, got)
+				applied, _, _ := RetirementProgressForTest(t, f.MVCCStore)
+				require.EqualValues(t, 2, applied)
+			})
+		}
+	}
 }
 
 func TestV4SealBudgetIncludesEntryOverlay(t *testing.T) {

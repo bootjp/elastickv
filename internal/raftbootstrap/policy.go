@@ -76,6 +76,56 @@ type PolicyRecord struct {
 	TerminalOperations     []TerminalMembershipOperation
 }
 
+// PolicyMetadataKey names the identity's replicated FSM policy row.
+func PolicyMetadataKey(identity Identity) ([]byte, error) {
+	if identity.Cluster == (UUID{}) {
+		return nil, errors.WithStack(ErrInvalid)
+	}
+	key := append([]byte("P/"), identity.Cluster[:]...)
+	return binary.BigEndian.AppendUint64(key, identity.Group), nil
+}
+
+// WithinApplied checks that the policy and its membership history can belong
+// to the given applied cut. Activation starts at generation one.
+func (policy PolicyRecord) WithinApplied(applied uint64) bool {
+	if policy.ActivationIndex == applied && policy.Generation != 1 {
+		return false
+	}
+	if policy.ActivationIndex > applied || policy.LastConfigurationIndex > applied {
+		return false
+	}
+	latest := applied
+	if r := policy.Reservation; r != nil {
+		if r.ID.ReserveIndex <= policy.ActivationIndex || r.ID.ReserveIndex > latest {
+			return false
+		}
+		latest = r.ID.ReserveIndex - 1
+	}
+	return policy.terminalOperationsWithin(latest)
+}
+
+// Each reservation closes in a separate entry before the next can open.
+// Work backwards through the canonical log order. The latest completion
+// has a known terminal index because it installed the current configuration.
+func (policy PolicyRecord) terminalOperationsWithin(latest uint64) bool {
+	lastCompletion := true
+	for _, operation := range slices.Backward(policy.TerminalOperations) {
+		if lastCompletion && operation.Outcome == MembershipCompleted {
+			if policy.LastConfigurationIndex > latest {
+				return false
+			}
+			latest = policy.LastConfigurationIndex
+			lastCompletion = false
+		}
+		reserved := operation.ID.ReserveIndex
+		if reserved <= policy.ActivationIndex || reserved >= latest {
+			return false
+		}
+		latest = reserved - 1
+	}
+	return true
+}
+
 func validMembershipTransition(v MembershipTransition) bool {
 	return v >= TransitionAddLearner && v <= TransitionLeaveJoint
 }

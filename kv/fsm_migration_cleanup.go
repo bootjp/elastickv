@@ -103,14 +103,14 @@ func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner s
 	return nil
 }
 
-// isMigrationCleanupOrdinaryApplyError separates deterministic verdicts on the
-// request itself -- every replica reaches them for the same entry, so they are
+// isMigrationCleanupOrdinaryApplyError separates verdicts determined by the
+// request and replicated state -- every replica reaches them for the same entry, so they are
 // safe to return as an ordinary response -- from replica-local store failures
 // (Pebble read, decrypt, batch, commit), which must halt rather than let this
 // voter skip a committed cleanup.
 func isMigrationCleanupOrdinaryApplyError(err error) bool {
 	return errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrMigrationRetired) ||
-		errors.Is(err, ErrInvalidRequest) ||
+		errors.Is(err, store.ErrMVCCHistoryHeld) || errors.Is(err, ErrInvalidRequest) ||
 		errors.Is(err, store.ErrInvalidImportVersion) ||
 		// A malformed or out-of-range cursor is decided from the request alone,
 		// so every replica rejects it identically.

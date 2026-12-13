@@ -295,6 +295,9 @@ func compactInSlices(ctx context.Context, st store.MVCCStore, minTS uint64, elig
 			return false, nil
 		}
 		err := st.Compact(ctx, minTS)
+		if errors.Is(err, store.ErrMVCCHistoryHeld) {
+			return false, nil
+		}
 		return err == nil, errors.WithStack(err)
 	}
 	for ctx.Err() == nil && eligible() {

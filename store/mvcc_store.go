@@ -137,9 +137,15 @@ func (s *mvccStore) SetMinRetainedTS(ts uint64) {
 	s.mtx.Lock()
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
-	if ts > s.minRetainedTS {
+	if !s.historyHeldLocked() && ts > s.minRetainedTS {
 		s.minRetainedTS = ts
 	}
+}
+
+// The published hold cannot change while applyMu is held.
+func (s *mvccStore) historyHeldLocked() bool {
+	_, held := s.raftControl[string(mvccHistoryHoldKey)]
+	return held
 }
 
 // MVCCStoreOption configures the MVCCStore.
@@ -1423,6 +1429,10 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 	s.mtx.Lock()
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
+	candidate := &mvccStore{tree: tree, minRetainedTS: minRetainedTS, raftControl: meta.raftControl, controlAppliedIndex: meta.controlAppliedIndex}
+	if err := s.verifyParticipantSnapshot(candidate); err != nil {
+		return err
+	}
 	if validate != nil {
 		if err := validate(tree, &meta); err != nil {
 			return err
@@ -1856,7 +1866,7 @@ func (s *mvccStore) compactPhase1(minTS uint64) []compactEntry {
 	return pending
 }
 
-func (s *mvccStore) compactPhase2(pending []compactEntry, minTS uint64) int {
+func (s *mvccStore) compactPhase2Locked(pending []compactEntry, minTS uint64) int {
 	updatedTotal := 0
 	for i := 0; i < len(pending); i += compactScanBatchSize {
 		end := i + compactScanBatchSize
@@ -1865,7 +1875,6 @@ func (s *mvccStore) compactPhase2(pending []compactEntry, minTS uint64) int {
 		}
 		batch := pending[i:end]
 
-		s.applyMu.Lock()
 		s.mtx.Lock()
 		for _, e := range batch {
 			cur, found := s.entryTreeGet(e.key)
@@ -1883,7 +1892,6 @@ func (s *mvccStore) compactPhase2(pending []compactEntry, minTS uint64) int {
 			}
 		}
 		s.mtx.Unlock()
-		s.applyMu.Unlock()
 	}
 	return updatedTotal
 }
@@ -1892,14 +1900,16 @@ func (s *mvccStore) Compact(ctx context.Context, minTS uint64) error {
 	if err := s.rejectMemoryEntry(ctx); err != nil {
 		return err
 	}
-	pending := s.compactPhase1(minTS)
-
-	updatedTotal := 0
-	if len(pending) > 0 {
-		updatedTotal = s.compactPhase2(pending, minTS)
-	}
-
+	// Serialize the hold check, every pruning batch and the floor update
+	// with Raft entries. A prepare must never observe a partial compaction.
 	s.applyMu.Lock()
+	if s.historyHeldLocked() {
+		s.applyMu.Unlock()
+		return errors.WithStack(ErrMVCCHistoryHeld)
+	}
+	pending := s.compactPhase1(minTS)
+	updatedTotal := s.compactPhase2Locked(pending, minTS)
+
 	s.mtx.Lock()
 	if minTS > s.minRetainedTS {
 		s.minRetainedTS = minTS

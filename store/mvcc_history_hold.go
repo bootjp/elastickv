@@ -15,6 +15,10 @@ var (
 
 var mvccHistoryHoldKey = []byte(RaftControlReceiptKeyPrefix + "mvcc/history-hold/v1")
 
+func isMVCCHistoryControlKey(key []byte) bool {
+	return bytes.Equal(key, mvccHistoryHoldKey) || bytes.Equal(key, mvccHistoryReclamationKey)
+}
+
 type MVCCHistoryHoldPhase uint8
 
 const (
@@ -45,6 +49,8 @@ type MVCCHistoryWatermarks struct {
 }
 
 type MVCCHistoryRetainer interface {
+	// A transition consumes a new Raft index. An index already covered by
+	// the durable marker returns ErrStaleMVCCHistoryHold without writing.
 	ApplyMVCCHistoryHold(context.Context, uint64, MVCCHistoryHold, MVCCHistoryHoldPhase) (MVCCHistoryWatermarks, error)
 	ReadMVCCHistoryHold(context.Context) (MVCCHistoryHold, MVCCHistoryWatermarks, bool, error)
 }
@@ -73,9 +79,7 @@ func (s *pebbleStore) readMVCCHistoryHold() (mvccHistoryState, bool, error) {
 	if err := s.requireOpenDBLocked(); err != nil {
 		return state, false, err
 	}
-	if !s.usesLogicalMVCCRules() {
-		return state, false, nil
-	}
+	// A legacy-format database can inherit a hold from a memory snapshot.
 	err := s.readOnlineMetadataLocked(mvccHistoryHoldKey, &state)
 	if errors.Is(err, ErrKeyNotFound) {
 		return state, false, nil
@@ -98,6 +102,14 @@ func (s *pebbleStore) checkMVCCHistoryUnheldLocked() error {
 func (s *pebbleStore) checkMVCCHistoryUnheld() error {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	return s.checkMVCCHistoryUnheldLocked()
+}
+
+// Legacy cleanup and promotion both remove their input versions.
+func (s *pebbleStore) checkPhysicalMigrationCleanupLocked() error {
+	if s.usesLogicalMVCCRules() {
+		return errors.WithStack(ErrLogicalHistoryCommandRequired)
+	}
 	return s.checkMVCCHistoryUnheldLocked()
 }
 
@@ -168,6 +180,11 @@ func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, ho
 	if err := s.validateMVCCHistoryHold(index, hold, phase, state, exists); err != nil {
 		return report, err
 	}
+	if phase == MVCCHistoryRelease {
+		if err := s.checkV4ParticipantUnprepared(hold.Source.JobID); err != nil {
+			return report, err
+		}
+	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := s.stageMVCCHistoryHold(batch, index, hold, phase, state); err != nil {
@@ -182,8 +199,30 @@ func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, ho
 	return report, nil
 }
 
+// Called with dbMu held. Receipt publication takes dbMu exclusively.
+// An unresolved prepare pins both the hold and its retained anchor.
+func (s *pebbleStore) checkV4ParticipantUnprepared(job uint64) error {
+	var receipt v4ParticipantReceipt
+	err := s.readOnlineMetadataLocked(v4ParticipantKey(job), &receipt)
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.WithStack(ErrMVCCHistoryHeld)
+}
+
 func (s *pebbleStore) validateMVCCHistoryHold(index uint64, proposed MVCCHistoryHold, phase MVCCHistoryHoldPhase, state mvccHistoryState, exists bool) error {
-	if !s.usesLogicalMVCCRules() || !proposed.valid() || index < proposed.PrepareIndex {
+	applied, _, err := s.readAppliedIndexWithWidthLocked(true)
+	if err != nil {
+		return err
+	}
+	if index <= applied {
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	// A legacy store can release a matching hold inherited by restore.
+	if (!s.usesLogicalMVCCRules() && phase != MVCCHistoryRelease) || !proposed.valid() || index < proposed.PrepareIndex {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
 	if !validMVCCHistoryHoldTransition(index, proposed, phase, state, exists) {

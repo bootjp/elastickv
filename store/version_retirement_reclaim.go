@@ -140,7 +140,7 @@ func (s *mvccStore) ReclaimVersionRetirement(ctx context.Context, jobID uint64, 
 	if page == nil {
 		return CleanupVersionsResult{Done: true}, nil
 	}
-	if _, held := s.raftControl[string(mvccHistoryHoldKey)]; held {
+	if s.historyHeldLocked() {
 		return CleanupVersionsResult{}, errors.WithStack(ErrMVCCHistoryHeld)
 	}
 	opts := normalizeExportVersionsOptions(*page)

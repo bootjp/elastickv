@@ -112,6 +112,10 @@ func (s *pebbleStore) readMVCCReclamations(db pebble.Reader, applied uint64) ([]
 	if err := errors.Join(err, closer.Close()); err != nil {
 		return nil, err
 	}
+	return decodeMVCCReclamations(data, applied)
+}
+
+func decodeMVCCReclamations(data []byte, applied uint64) ([]mvccReclamationState, error) {
 	var states []mvccReclamationState
 	if err := decodeOnlineTransfer(data, &states); err != nil {
 		return nil, err
@@ -237,11 +241,7 @@ func (s *pebbleStore) BeginMVCCHistoryReclamation(ctx context.Context, reclaim M
 	if err := s.requireOpenDBLocked(); err != nil {
 		return err
 	}
-	return s.BeginMVCCHistoryReclamationAfterOpen(ctx, reclaim)
-
-	// Remove the anchor and every value it could hide in one FSM commit.
-	// Physical rows may already be absent on a replica whose GC ran earlier.
-
+	return s.beginMVCCHistoryReclamationLocked(ctx, reclaim)
 }
 
 // ReadMVCCHistoryReclamation also verifies the pre-deletion source fence if
@@ -252,8 +252,7 @@ func (s *pebbleStore) ReadMVCCHistoryReclamation(ctx context.Context, reclaim MV
 	if err := s.requireOpenDBLocked(); err != nil {
 		return MVCCHistoryReclamation{}, false, err
 	}
-	return s.ReadMVCCHistoryReclamationAfterOpen(ctx, reclaim)
-
+	return s.readMVCCHistoryReclamationLocked(ctx, reclaim)
 }
 
 func (s *pebbleStore) mvccReclamationSourceFenced(h MVCCHistoryHold) bool {
@@ -417,20 +416,12 @@ func (s *pebbleStore) ReleaseMVCCHistoryReclamation(ctx context.Context, index u
 	defer batch.Close()
 	return s.commitMVCCReclamations(batch, index, states)
 }
-func (s *pebbleStore) BeginMVCCHistoryReclamationAfterOpen(ctx context.Context, reclaim MVCCHistoryReclamation) error {
-
-	hold, exists, err := s.readMVCCHistoryHold()
-	if err != nil {
-		return err
-	}
-	if !exists || !reclaim.validTarget() || !hold.Hold.samePreparation(reclaim.Hold) || hold.Hold.Floor != reclaim.Hold.Floor {
-		return errors.WithStack(ErrStaleMVCCHistoryHold)
-	}
+func (s *pebbleStore) beginMVCCHistoryReclamationLocked(ctx context.Context, reclaim MVCCHistoryReclamation) error {
 	if s.reclamationForKey(reclaim) != -1 {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
-	if !s.mvccReclamationSourceFenced(reclaim.Hold) {
-		return errors.WithStack(ErrMVCCHistoryRangeFence)
+	if err := s.checkNewMVCCReclamation(reclaim); err != nil {
+		return err
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
@@ -448,8 +439,7 @@ func (s *pebbleStore) BeginMVCCHistoryReclamationAfterOpen(ctx context.Context, 
 	return s.commitMVCCReclamations(batch, reclaim.DeleteIndex, states)
 }
 
-func (s *pebbleStore) ReadMVCCHistoryReclamationAfterOpen(ctx context.Context, reclaim MVCCHistoryReclamation) (MVCCHistoryReclamation, bool, error) {
-
+func (s *pebbleStore) readMVCCHistoryReclamationLocked(ctx context.Context, reclaim MVCCHistoryReclamation) (MVCCHistoryReclamation, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return MVCCHistoryReclamation{}, false, errors.WithStack(err)
 	}
@@ -459,18 +449,25 @@ func (s *pebbleStore) ReadMVCCHistoryReclamationAfterOpen(ctx context.Context, r
 		}
 		return s.mvccReclamations[i].MVCCHistoryReclamation, s.mvccReclamations[i].ReleaseIndex != 0, nil
 	}
-	hold := reclaim.Hold
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
-	current, found, err := s.readMVCCHistoryHold()
-	if err != nil {
+	if err := s.checkNewMVCCReclamation(reclaim); err != nil {
 		return MVCCHistoryReclamation{}, false, err
 	}
+	return reclaim, false, nil
+}
+
+func (s *pebbleStore) checkNewMVCCReclamation(reclaim MVCCHistoryReclamation) error {
+	hold := reclaim.Hold
+	current, found, err := s.readMVCCHistoryHold()
+	if err != nil {
+		return err
+	}
 	if !found || !reclaim.validTarget() || !current.Hold.samePreparation(hold) || current.Hold.Floor != hold.Floor {
-		return MVCCHistoryReclamation{}, false, errors.WithStack(ErrStaleMVCCHistoryHold)
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
 	if !s.mvccReclamationSourceFenced(hold) {
-		return MVCCHistoryReclamation{}, false, errors.WithStack(ErrMVCCHistoryRangeFence)
+		return errors.WithStack(ErrMVCCHistoryRangeFence)
 	}
-	return reclaim, false, nil
+	return s.checkV4ParticipantUnprepared(hold.Source.JobID)
 }

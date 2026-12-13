@@ -49,6 +49,55 @@ func policyFixture(t testing.TB) PolicyRecord {
 	return policy
 }
 
+func TestPolicyWithinAppliedReservationBoundary(t *testing.T) {
+	policy := policyFixture(t)
+	policy.TerminalOperations = nil
+	reserved := policy.Reservation.ID.ReserveIndex
+	for _, invalid := range []uint64{policy.ActivationIndex - 1, policy.ActivationIndex} {
+		policy.Reservation.ID.ReserveIndex = invalid
+		require.False(t, policy.WithinApplied(reserved))
+	}
+	policy.Reservation.ID.ReserveIndex = reserved
+	require.False(t, policy.WithinApplied(reserved-1))
+	require.True(t, policy.WithinApplied(reserved))
+	operation := policy.Reservation.ID
+	member := policy.Reservation.Candidate.ID
+	policy.Reservation = nil
+	policy.TerminalOperations = []TerminalMembershipOperation{{ID: operation, Outcome: MembershipAborted, Member: member}}
+	require.False(t, policy.WithinApplied(reserved))
+	require.True(t, policy.WithinApplied(reserved+1))
+
+	policy.TerminalOperations[0].Outcome = MembershipCompleted
+	require.False(t, policy.WithinApplied(reserved+1), "configuration predates the reservation")
+	policy.LastConfigurationIndex, policy.Configuration.Index = reserved, reserved
+	require.False(t, policy.WithinApplied(reserved+1), "reservation alone cannot install the member")
+	policy.LastConfigurationIndex, policy.Configuration.Index = reserved+1, reserved+1
+	require.False(t, policy.WithinApplied(reserved))
+	require.True(t, policy.WithinApplied(reserved+1))
+}
+
+func TestPolicyWithinAppliedRequiresSeparateTerminalEntries(t *testing.T) {
+	policy := PolicyRecord{ActivationIndex: 3, LastConfigurationIndex: 2, Generation: 5,
+		TerminalOperations: []TerminalMembershipOperation{
+			{ID: ReservationID{ReserveIndex: 4}, Outcome: MembershipAborted},
+			{ID: ReservationID{ReserveIndex: 5}, Outcome: MembershipAborted},
+		}}
+	require.False(t, policy.WithinApplied(8))
+	policy.TerminalOperations[1].ID.ReserveIndex = 6
+	require.True(t, policy.WithinApplied(7))
+
+	policy.Reservation = &MembershipReservation{ID: ReservationID{ReserveIndex: 7}}
+	require.False(t, policy.WithinApplied(8))
+	policy.Reservation.ID.ReserveIndex = 8
+	require.True(t, policy.WithinApplied(8))
+
+	policy.TerminalOperations[0].Outcome = MembershipCompleted
+	policy.LastConfigurationIndex = 6
+	require.False(t, policy.WithinApplied(8))
+	policy.LastConfigurationIndex = 5
+	require.True(t, policy.WithinApplied(8))
+}
+
 func TestPolicyRecordCanonicalRoundTrip(t *testing.T) {
 	t.Parallel()
 	policy := policyFixture(t)

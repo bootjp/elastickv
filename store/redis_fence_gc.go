@@ -624,7 +624,7 @@ func (s *pebbleStore) ReclaimRedisFenceGC(ctx context.Context, candidates []Redi
 	if err := s.requireOpenDBLocked(); err != nil {
 		return err
 	}
-	return s.ReclaimRedisFenceGCAfterOpen(ctx, candidates)
+	return s.reclaimRedisFenceGCLocked(ctx, candidates)
 }
 
 // StageInheritedRedisFenceFloor installs the source group's conservative
@@ -648,7 +648,7 @@ func (s *pebbleStore) StageInheritedRedisFenceFloor(ctx context.Context, floor u
 	return s.StageRaftControlMetadata(ctx, []byte(redisFenceGCMetadataSuffix), encodeRedisFenceGCProgress(progress))
 }
 
-func (s *pebbleStore) ReclaimRedisFenceGCAfterOpen(ctx context.Context, candidates []RedisFenceRetirement) (err error) {
+func (s *pebbleStore) reclaimRedisFenceGCLocked(ctx context.Context, candidates []RedisFenceRetirement) (err error) {
 	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
 		return err
 	}

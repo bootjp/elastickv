@@ -105,13 +105,17 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 		return haltErr(errors.WithStack(store.ErrNotSupported))
 	}
 	watermarks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, command.Hold, command.Phase)
-	if errors.Is(err, store.ErrStaleMVCCHistoryHold) {
+	if isMVCCHistoryHoldVerdict(err) {
 		return errors.WithStack(err)
 	}
 	if err != nil {
 		return haltErr(errors.Wrap(err, "apply MVCC history hold"))
 	}
 	return watermarks
+}
+
+func isMVCCHistoryHoldVerdict(err error) bool {
+	return errors.Is(err, store.ErrStaleMVCCHistoryHold) || errors.Is(err, store.ErrMVCCHistoryHeld)
 }
 
 func (f *kvFSM) prepareMVCCHistoryHold(ctx context.Context, command *MVCCHistoryHoldCommand) any {

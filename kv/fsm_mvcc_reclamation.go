@@ -61,7 +61,7 @@ func (f *kvFSM) applyMVCCHistoryReclamation(ctx context.Context, cmd MVCCHistory
 		}
 		err = reclaimer.ReleaseMVCCHistoryReclamation(ctx, f.pendingApplyIdx, reclaim)
 	}
-	if errors.Is(err, store.ErrStaleMVCCHistoryHold) || errors.Is(err, store.ErrMVCCHistoryRangeFence) {
+	if isMVCCHistoryHoldVerdict(err) || errors.Is(err, store.ErrMVCCHistoryRangeFence) {
 		return errors.WithStack(err)
 	}
 	if err != nil {

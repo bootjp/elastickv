@@ -81,10 +81,10 @@ func TestApplyMigrationCleanupHaltsOnLocalStoreFailure(t *testing.T) {
 func TestApplyMigrationCleanupKeepsDeterministicErrorsOrdinary(t *testing.T) {
 	t.Parallel()
 
-	fsm := &kvFSM{store: &cleanupFailureStore{MVCCStore: store.NewMVCCStore(), err: store.ErrValueTooLarge}}
-	resp := fsm.Apply(cleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED))
-	require.NoError(t, haltApplyOf(resp), "a deterministic request verdict must not halt apply")
-	err, ok := resp.(error)
-	require.True(t, ok)
-	require.ErrorIs(t, err, store.ErrValueTooLarge)
+	for _, verdict := range []error{store.ErrValueTooLarge, store.ErrMVCCHistoryHeld} {
+		fsm := &kvFSM{store: &cleanupFailureStore{MVCCStore: store.NewMVCCStore(), err: errors.WithStack(verdict)}}
+		resp := fsm.Apply(cleanupCommand(t, pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_UNSPECIFIED))
+		require.NoError(t, haltApplyOf(resp))
+		requireCASRejection(t, resp, verdict)
+	}
 }

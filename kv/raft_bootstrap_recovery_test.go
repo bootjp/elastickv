@@ -23,6 +23,13 @@ func TestLoadAppliedBootstrapPolicyFromProtectedFSM(t *testing.T) {
 		wantError bool
 	}{
 		{name: "matching"},
+		{name: "configuration-predates-completed-reservation", change: func(p *raftbootstrap.PolicyRecord) {
+			p.Generation = 3
+			p.TerminalOperations = []raftbootstrap.TerminalMembershipOperation{{
+				ID:      raftbootstrap.ReservationID{ReserveIndex: 6, OperationID: raftbootstrap.OperationID{1}},
+				Outcome: raftbootstrap.MembershipCompleted, Member: 1,
+			}}
+		}, wantError: true},
 		{name: "changed-generation-at-activation", change: func(p *raftbootstrap.PolicyRecord) { p.ActivationIndex, p.Generation = 7, 2 }, wantError: true},
 		{name: "wrong-identity", change: func(p *raftbootstrap.PolicyRecord) { p.Identity.Group++ }, wantError: true},
 		{name: "future-activation", change: func(p *raftbootstrap.PolicyRecord) { p.ActivationIndex = 8 }, wantError: true},

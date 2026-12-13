@@ -103,6 +103,9 @@ func (s *mvccStore) PromoteVersions(ctx context.Context, opts PromoteVersionsOpt
 	if opts.MaxVersions <= 0 {
 		return PromoteVersionsResult{Done: true}, nil
 	}
+	if s.historyHeldLocked() {
+		return PromoteVersionsResult{}, errors.WithStack(ErrMVCCHistoryHeld)
+	}
 	return s.promoteMemoryVersionsLocked(ctx, opts)
 }
 
@@ -252,8 +255,8 @@ func (s *pebbleStore) promoteVersionsLocked(ctx context.Context, opts PromoteVer
 	if err := validatePromoteVersionsOptions(opts); err != nil {
 		return PromoteVersionsResult{}, err
 	}
-	if s.usesLogicalMVCCRules() {
-		return PromoteVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	if err := s.checkPhysicalMigrationCleanupLocked(); err != nil {
+		return PromoteVersionsResult{}, err
 	}
 	if opts.MaxVersions <= 0 {
 		return PromoteVersionsResult{Done: true}, nil

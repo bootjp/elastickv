@@ -279,6 +279,8 @@ func TestMVCCCleanupWithFullyReclaimedInternalHistory(t *testing.T) {
 		_, err := st.GetAt(ctx, target.Key, hold.Floor)
 		require.ErrorIs(t, err, ErrKeyNotFound)
 	}
+	// This same-hold snapshot legitimately has no internal tombstone.
+	require.NoError(t, leader.Restore(snapshotReclamation(t, follower)))
 }
 
 func TestMVCCHistoryHoldDefersLogicalRetirement(t *testing.T) {

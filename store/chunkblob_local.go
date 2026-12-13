@@ -83,6 +83,9 @@ func (s *mvccStore) DeleteChunkBlobIfUnchanged(ctx context.Context, sha [32]byte
 	if !ok || ver.Tombstone || ver.ExpireAt != 0 || ver.TS != writtenAtTS {
 		return false, nil
 	}
+	if s.historyHeldLocked() {
+		return false, errors.WithStack(ErrMVCCHistoryHeld)
+	}
 	s.entryTreeRemove(key)
 	return true, nil
 }

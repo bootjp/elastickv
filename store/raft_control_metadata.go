@@ -25,6 +25,8 @@ var ErrExternalSnapshotControlState = errors.New("store: protected control state
 // Staging requires ApplyRaftEntry with a nonzero index and its callback context.
 // Read returns private bytes and ErrKeyNotFound for a missing record. The
 // caller owns record codecs, provenance, duplicate validation and retention.
+// Participant receipts, history holds and the V4 budget ledger have typed
+// writers. Generic sets and deletes of those keys abort the transaction.
 // A rejection receipt is staged followed by a nil callback result; returning
 // any callback error aborts ALL changes, including the receipt.
 type RaftControlMetadataStore interface {
@@ -108,20 +110,26 @@ func raftControlKey(key []byte) ([]byte, error) {
 	return append([]byte(RaftControlMetadataPrefix), key...), nil
 }
 
-func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+func validateRaftControlStage(ctx context.Context, key, value []byte) error {
+	if bytes.Equal(key, []byte(v4ControlBudgetKey)) {
+		return errors.WithStack(ErrInvalidExportBudget)
+	}
+	if isV4ParticipantKey(key) {
+		return errors.WithStack(errV4ParticipantEvidence)
+	}
+	if isMVCCHistoryControlKey(key) {
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
 	if bytes.Equal(key, []byte(migrationDrainInventoryKey)) && ctx.Value(migrationDrainStageKey{}) != true {
-		return nil, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires typed Raft publication")
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires typed Raft publication")
 	}
 	if (bytes.Equal(key, []byte(versionRetirementMetadataKey)) || bytes.Equal(key, []byte(versionAdoptionMetadataKey))) && ctx.Value(versionRetirementStageKey{}) != true {
-		return nil, errors.WithStack(ErrVersionRetirementConflict)
+		return errors.WithStack(ErrVersionRetirementConflict)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
-	if err := validateValueSize(value); err != nil {
-		return nil, err
-	}
-	return raftControlKey(key)
+	return validateValueSize(value)
 }
 
 func validateOrdinaryControlKey(key []byte) error {
@@ -213,26 +221,36 @@ func (s *pebbleStore) DeleteRaftControlMetadata(ctx context.Context, key []byte)
 }
 
 func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value []byte, remove bool) error {
+	physical, err := raftControlKey(key)
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil {
 		return s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
 	}
-	if err := validateRaftControlScope(scope.appliedIndex, scope.controlOnly, key); err != nil {
-		return scope.fail(err)
-	}
 	if scope.failed != nil {
 		return scope.failed
 	}
-	physical, err := validateRaftControlStage(ctx, key, value)
 	if err != nil {
 		return scope.fail(err)
 	}
+	key = physical[len(RaftControlMetadataPrefix):]
+	if err := validateRaftControlScope(scope.appliedIndex, scope.controlOnly, key); err != nil {
+		return scope.fail(err)
+	}
+	if err := validateRaftControlStage(ctx, key, value); err != nil {
+		return scope.fail(err)
+	}
+	return scope.writeControlMetadata(physical, value, remove)
+}
+
+func (scope *raftEntryScope) writeControlMetadata(physical, value []byte, remove bool) error {
+	s := scope.store
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
 	physical = s.keys.meta(physical)
+	var err error
 	if remove {
 		err = scope.batch.Delete(physical, nil)
 	} else {
@@ -292,22 +310,32 @@ func (s *mvccStore) DeleteRaftControlMetadata(ctx context.Context, key []byte) e
 }
 
 func (s *mvccStore) stageMemoryControlMetadata(ctx context.Context, key, value []byte, remove bool) error {
+	physical, err := raftControlKey(key)
 	scope := s.memoryEntryScope(ctx)
 	if scope == nil {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	if err := validateRaftControlScope(scope.index, scope.controlOnly, key); err != nil {
-		return scope.fail(err)
-	}
 	if scope.failed != nil {
 		return scope.failed
+	}
+	if err != nil {
+		return scope.fail(err)
+	}
+	key = physical[len(RaftControlMetadataPrefix):]
+	if err := validateRaftControlScope(scope.index, scope.controlOnly, key); err != nil {
+		return scope.fail(err)
 	}
 	if !scope.controlOnly && scope.index < scope.staged.controlAppliedIndex {
 		return scope.fail(errors.WithStack(ErrRaftControlStaleIndex))
 	}
-	if _, err := validateRaftControlStage(ctx, key, value); err != nil {
+	if err := validateRaftControlStage(ctx, key, value); err != nil {
 		return scope.fail(err)
 	}
+	scope.writeControlMetadata(key, value, remove)
+	return nil
+}
+
+func (scope *memoryRaftEntry) writeControlMetadata(key, value []byte, remove bool) {
 	if remove {
 		scope.staged.controlOverlay[string(key)] = memoryControlValue{removed: true}
 	} else {
@@ -315,7 +343,6 @@ func (s *mvccStore) stageMemoryControlMetadata(ctx context.Context, key, value [
 	}
 	scope.staged.controlAppliedIndex = max(scope.staged.controlAppliedIndex, scope.index)
 	scope.touched = true
-	return nil
 }
 
 func validateRaftControlScope(index uint64, controlOnly bool, key []byte) error {

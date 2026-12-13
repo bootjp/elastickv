@@ -161,8 +161,8 @@ func (s *pebbleStore) replayPhysicalCleanup(ctx context.Context, opts CleanupVer
 		return CleanupVersionsResult{}, err
 	}
 	defer s.dbMu.RUnlock()
-	if s.usesLogicalMVCCRules() {
-		return CleanupVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	if err := s.checkPhysicalMigrationCleanupLocked(); err != nil {
+		return CleanupVersionsResult{}, err
 	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return CleanupVersionsResult{}, err
@@ -256,6 +256,9 @@ func (s *mvccStore) deleteMemoryCleanupPage(ctx context.Context, opts CleanupVer
 	if opts.MaxVersions <= 0 {
 		return CleanupVersionsResult{Done: true}, nil
 	}
+	if s.historyHeldLocked() {
+		return CleanupVersionsResult{}, errors.WithStack(ErrMVCCHistoryHeld)
+	}
 	exportOpts = normalizeExportVersionsOptions(exportOpts)
 	pos, err := decodeExportCursorForOptions(exportOpts)
 	if err != nil {
@@ -303,8 +306,8 @@ func (sc *raftEntryScope) stageMigrationCleanup(ctx context.Context, opts Cleanu
 	if err := s.checkCleanupJobLocked(ctx, opts); err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if s.usesLogicalMVCCRules() {
-		return CleanupVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	if err := s.checkPhysicalMigrationCleanupLocked(); err != nil {
+		return CleanupVersionsResult{}, err
 	}
 	exportOpts, err := s.versionRetirementFor(ctx).cleanupExportOptions(&opts)
 	if err != nil {
@@ -379,8 +382,8 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 	if err := s.checkCleanupJobLocked(ctx, opts); err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	if s.usesLogicalMVCCRules() {
-		return CleanupVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	if err := s.checkPhysicalMigrationCleanupLocked(); err != nil {
+		return CleanupVersionsResult{}, err
 	}
 	exportOpts, err := s.versionRetirement.cleanupExportOptions(&opts)
 	if err != nil {

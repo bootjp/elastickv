@@ -3967,7 +3967,7 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 	if err := s.validatePreparedSnapshotCandidate(tmpDir, keys, expected, commit); err != nil {
 		return err
 	}
-	expected, err := s.prepareSnapshotSwap(tmpDir, expected, commit)
+	expected, err := s.prepareSnapshotSwap(tmpDir, keys, expected, commit)
 	if err != nil {
 		return err
 	}
@@ -4214,7 +4214,7 @@ func (s *pebbleStore) verifySnapshotDirectoryFloor(dir string, keys pebbleKeyFor
 	return errors.Join(view.verifyMigrationReaderFloor(db), db.Close())
 }
 
-func (s *pebbleStore) prepareSnapshotSwap(dir string, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (*pebbleSnapshotMetadata, error) {
+func (s *pebbleStore) prepareSnapshotSwap(dir string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) (*pebbleSnapshotMetadata, error) {
 	if commit != nil {
 		var err error
 		expected, err = s.stageSnapshotCommit(dir, expected, commit)
@@ -4223,6 +4223,9 @@ func (s *pebbleStore) prepareSnapshotSwap(dir string, expected *pebbleSnapshotMe
 		}
 	}
 	if err := s.prepareSnapshotProtectedMVCCProof(dir, commit); err != nil {
+		return nil, err
+	}
+	if err := s.verifyParticipantSnapshotDirectory(dir, keys, commit); err != nil {
 		return nil, err
 	}
 	if err := syncRestoreDirectory(dir); err != nil {
