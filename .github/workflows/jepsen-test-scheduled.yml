@@ -80,7 +80,7 @@ jobs:
     name: test (${{ matrix.workload }})
     # Keep apt package indexes available for graphviz, fuse3 and sqlite3.
     # Some 26.04 hosted runners expose only the Microsoft apt source.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
