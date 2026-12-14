@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -205,6 +206,135 @@ func TestExecDedup_SelfInflictedReuseConflict_ReturnsSuccess(t *testing.T) {
 	val, _, err := decodeRedisStr(rawVal)
 	require.NoError(t, err)
 	require.Equal(t, []byte("v1"), val)
+}
+
+type redisReuseCollisionCoordinator struct {
+	*dedupTestCoordinator
+	collide func(*kv.OperationGroup[kv.OP])
+}
+
+func (c *redisReuseCollisionCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	if req.PrevCommitTS != 0 && c.collide != nil {
+		c.collide(req)
+		c.collide = nil
+	}
+	return c.dedupTestCoordinator.Dispatch(ctx, req)
+}
+
+func TestExecDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, pushedValue string }{
+		{"different append value", "other"},
+		{"matching first append value", "ours"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testExecDedupReuseCollision(t, tc.pushedValue)
+		})
+	}
+}
+
+func testExecDedupReuseCollision(t *testing.T, pushedValue string) {
+	t.Helper()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	key := []byte("list:reuse-collision")
+	otherKey := []byte("list:second-exec-write")
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		// The new leader uses the reuse attempt's timestamp for a different
+		// push. The item key collides, so the reuse itself is rejected.
+		ops, _, err := srv.buildRPushOps(store.ListMeta{}, key, [][]byte{[]byte(pushedValue)}, req.PrevCommitTS, 0)
+		require.NoError(t, err)
+		require.Equal(t, listItemKey(key, 0), firstWriteKey(req.Elems))
+		_, err = coord.occAdapterCoordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{
+			IsTxn: true, StartTS: req.StartTS, CommitTS: req.CommitTS, Elems: ops,
+		})
+		require.NoError(t, err)
+	}
+	_, err := srv.runTransaction([]redcon.Command{
+		{Args: [][]byte{[]byte(cmdRPush), key, []byte("ours")}},
+		{Args: [][]byte{[]byte(cmdRPush), otherKey, []byte("side-effect")}},
+	})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Equal(t, 2, coord.dispatches, "do not replay an unproven EXEC")
+	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{pushedValue}, items)
+	items, err = srv.rangeList(ctx, otherKey, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Empty(t, items)
+}
+
+func TestListPushDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	key := []byte("list:reuse-collision")
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		ops, _, err := srv.buildRPushOps(store.ListMeta{}, key, [][]byte{[]byte("other")}, req.CommitTS, 0)
+		require.NoError(t, err)
+		_, err = coord.occAdapterCoordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{
+			IsTxn: true, StartTS: req.StartTS, CommitTS: req.CommitTS, Elems: ops,
+		})
+		require.NoError(t, err)
+	}
+	_, err := srv.listRPush(ctx, key, [][]byte{[]byte("ours")})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, items)
+}
+
+func TestExecDedup_RejectsCompleteReuseVersionsWithDifferentValue(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	firstKey := []byte("list:a")
+	secondKey := []byte("list:b")
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		// Preserve the original delta keys so the exact-version checks all hit.
+		// Only the value of the second list item differs from the retry.
+		ops := make([]*kv.Elem[kv.OP], len(req.Elems))
+		for i, elem := range req.Elems {
+			copy := *elem
+			copy.Key = bytes.Clone(elem.Key)
+			copy.Value = bytes.Clone(elem.Value)
+			ops[i] = &copy
+		}
+		var changed bool
+		for i := len(ops) - 1; i >= 0; i-- {
+			if bytes.Equal(ops[i].Key, listItemKey(secondKey, 0)) {
+				require.Equal(t, kv.Put, ops[i].Op)
+				ops[i].Value = []byte("foreign")
+				changed = true
+				break
+			}
+		}
+		require.True(t, changed)
+		_, err := coord.occAdapterCoordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{
+			IsTxn: true, StartTS: req.StartTS, CommitTS: req.CommitTS, Elems: ops,
+		})
+		require.NoError(t, err)
+		for _, elem := range req.Elems {
+			found, err := st.CommittedVersionAt(ctx, elem.Key, req.CommitTS)
+			require.NoError(t, err)
+			require.True(t, found, "the receipt must be rejected on value alone")
+		}
+	}
+	_, err := srv.runTransaction([]redcon.Command{
+		{Args: [][]byte{[]byte(cmdRPush), firstKey, []byte("first")}},
+		{Args: [][]byte{[]byte(cmdRPush), secondKey, []byte("expected")}},
+	})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Equal(t, 2, coord.dispatches, "do not replay an unproven EXEC")
+	items, err := srv.rangeList(ctx, secondKey, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"foreign"}, items)
 }
 
 // TestExecDedup_MultiMopLandedPriorAttempt_ReturnsCachedResults extends the

@@ -3215,21 +3215,13 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 		return nil, false, errors.WithStack(errRedisExecRouteChangedAfterAmbiguousAttempt)
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		// Self-inflicted-conflict guard (mirrors dispatchListPushReuse):
-		// the apply might have landed at this fresh commitTS but bubbled
-		// up as WriteConflict due to leadership churn. Probe whether our
-		// reused write set actually landed; if yes, return the cached
-		// results unchanged (they describe the EXEC body's outcome
-		// against attempt 1's snapshot, which is the outcome whether
-		// the bytes hit MVCC at attempt-1's commitTS or at this fresh
-		// commitTS — the OCC fence on readKeys guarantees no
-		// intervening cross-txn write slipped past).
-		if probeKey := firstWriteKey(pending.elems); len(probeKey) > 0 {
-			landed, perr := r.store.CommittedVersionAt(ctx, probeKey, commitTS)
-			if perr == nil && landed {
-				pending.commitTS = commitTS
-				return pending.results, false, nil
-			}
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, commitTS, dispErr)
+		if probeErr != nil {
+			return nil, false, probeErr
+		}
+		if landed {
+			pending.commitTS = commitTS
+			return pending.results, false, nil
 		}
 		// Our attempt did not land at commitTS and a key collides with
 		// another txn — genuine conflict. Drop pending so the next
@@ -3409,7 +3401,7 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 
 func isAmbiguousRedisExecDispatchErr(err error) bool {
 	return !isRedisIndeterminate(err) &&
-		errors.Is(err, store.ErrWriteConflict)
+		errors.Is(err, store.ErrWriteConflict) && !kv.IsCertifiedOnePhaseConflict(err)
 }
 
 func (r *RedisServer) beginTxnReadTimestamp(ctx context.Context, label string) (kv.ReadTimestamp, error) {
