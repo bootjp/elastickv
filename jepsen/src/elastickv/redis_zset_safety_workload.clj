@@ -1374,6 +1374,35 @@
                       (if (:present? after) (assoc db member (:score after)) (dissoc db member)))))]
     (when next-db [next-db (dissoc remaining id)])))
 
+(defn- zset-search-priority [db remaining]
+  ;; A full read is a state checkpoint. Try mutations that move a mismatched
+  ;; member toward that checkpoint before unrelated open-ended :info writes.
+  ;; This only changes DFS order; failed candidates and all alternatives
+  ;; remain in the search.
+  (let [read (-> remaining first val :read)]
+    (if (= :zrange-all (:f read))
+      (let [expected (into {} (:value read))
+            mismatched (into #{}
+                             (filter #(not= (get db %) (get expected %)))
+                             (concat (keys db) (keys expected)))]
+        (fn [op]
+          (let [member (:member op)
+                wanted (get expected member)
+                current (get db member)
+                reaches-target?
+                (case (:f op)
+                  :zadd (= wanted (:score op))
+                  :zincrby (and (some? wanted)
+                                (score-eq? wanted (+ (or current 0.0) (:delta op))))
+                  :zrem (nil? wanted)
+                  false)]
+            (cond
+              (:read op) 0
+              (and (contains? mismatched member) reaches-target?) 1
+              (contains? mismatched member) 2
+              :else 3))))
+      (fn [op] (if (:read op) 0 1)))))
+
 (defn- zset-witness [mutations reads]
   (let [actions (concat (for [m mutations :when (not= :fail (:type m))]
                           (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
@@ -1384,7 +1413,7 @@
         ;; bounds the cost of genuinely inconclusive searches.
         budget (max windows/*candidate-budget* (min 500000 (* 96 (count actions))))]
     (binding [windows/*candidate-budget* budget]
-      (windows/serial-witness actions advance-zset :read))))
+      (windows/serial-witness actions advance-zset :read zset-search-priority))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a
