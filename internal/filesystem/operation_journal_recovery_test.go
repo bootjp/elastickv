@@ -111,6 +111,43 @@ func TestRecoverClosedSessionRetriesOnlyDefinitiveCancellationConflicts(t *testi
 	}
 }
 
+func TestAcknowledgeAfterReplyRetriesDefinitiveCancellationConflict(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		failure  error
+		want     error
+		attempts int
+	}{
+		{"definitive conflict", store.ErrWriteConflict, nil, 2},
+		{"unknown outcome", errors.Join(store.ErrWriteConflict, kv.ErrTransactionOutcomeUnknown), kv.ErrTransactionOutcomeUnknown, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			journal, _, _ := testOperationJournal(t)
+			id := testOperationID(t, journal, 1)
+			_, err := journal.Admit(t.Context(), id, []byte("open"), 128, 1024)
+			require.NoError(t, err)
+			_, err = journal.BeginAttempt(t.Context(), id)
+			require.NoError(t, err)
+			backend := &recoveryConflictBackend{operationJournalBackend: journal.backend, err: tc.failure, remaining: 1}
+			err = newOperationJournalWithBackend(backend).acknowledgeAfterReply(t.Context(), id)
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+				_, err = journal.Resolve(t.Context(), id)
+				require.ErrorIs(t, err, ErrOperationPending)
+			} else {
+				require.NoError(t, err)
+				_, err = journal.Resolve(t.Context(), id)
+				require.ErrorIs(t, err, ErrOperationRetired)
+			}
+			require.Len(t, backend.ids, tc.attempts)
+			for _, got := range backend.ids {
+				require.Equal(t, id, got)
+			}
+		})
+	}
+}
+
 func TestRecoverClosedSessionCancellationInterruptsConflictBackoff(t *testing.T) {
 	t.Parallel()
 	journal, _, _ := testOperationJournal(t)
