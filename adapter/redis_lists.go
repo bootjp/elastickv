@@ -237,30 +237,13 @@ func (r *RedisServer) dispatchListPushReuse(ctx context.Context, key []byte, pen
 		return 0, false, dispErr
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		// Self-inflicted-conflict guard (codex P1): the apply might have
-		// landed at this fresh commitTS but bubbled up as WriteConflict due
-		// to leadership churn (the original bug class the doc's "Resolved"
-		// section identifies). Without this probe, dropping pending here
-		// would recompute and append a second copy. Ask the store: did
-		// our just-attempted commit_ts land? If yes, this conflict is
-		// against our own commit — return success and keep pending pointing
-		// at THIS commit_ts so any subsequent retry probes the right point.
-		//
-		// Length resolution (codex P2 round-11): pending.length was computed
-		// during the prior attempt and is stale w.r.t. any non-conflicting
-		// list-modifying writes that landed between attempt 1 and this fresh
-		// apply. Probing pending.commitTS would hit for the fresh apply and
-		// (under the old resolveReuseLength shortcut) silently return the
-		// prior-attempt length — understating the count. Always re-read meta
-		// in the self-conflict path. resolveListMeta failure falls back to
-		// pending.length to honor codex P2 round-10 ("avoid failing after a
-		// reuse apply").
-		if probeKey := firstWriteKey(pending.ops); len(probeKey) > 0 {
-			landed, perr := r.store.CommittedVersionAt(ctx, probeKey, commitTS)
-			if perr == nil && landed {
-				pending.commitTS = commitTS
-				return r.resolveLengthAfterFreshApply(ctx, key, pending), false, nil
-			}
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.ops, commitTS, dispErr)
+		if probeErr != nil {
+			return 0, false, probeErr
+		}
+		if landed {
+			pending.commitTS = commitTS
+			return r.resolveLengthAfterFreshApply(ctx, key, pending), false, nil
 		}
 		// Our attempt did not land at commitTS and the target seq is taken
 		// by another txn — a genuine conflict. Drop pending; the next
@@ -337,11 +320,7 @@ func (r *RedisServer) resolveLengthAfterFreshApply(ctx context.Context, key []by
 	return currentMeta.Len
 }
 
-// firstWriteKey returns the first non-empty Put element key from ops, or nil
-// when there is none. Used after a successful reuse dispatch to probe
-// whether our prior attempt's commit_ts actually landed: attempt 1 writes
-// all its elem keys atomically at the same commit_ts, so any one of them
-// answers the question.
+// firstWriteKey returns the first non-empty Put key as a candidate to probe.
 func firstWriteKey(ops []*kv.Elem[kv.OP]) []byte {
 	for _, e := range ops {
 		if e != nil && e.Op == kv.Put && len(e.Key) > 0 {

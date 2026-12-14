@@ -207,6 +207,86 @@ func TestExecDedup_SelfInflictedReuseConflict_ReturnsSuccess(t *testing.T) {
 	require.Equal(t, []byte("v1"), val)
 }
 
+type redisReuseCollisionCoordinator struct {
+	*dedupTestCoordinator
+	collide func(*kv.OperationGroup[kv.OP])
+}
+
+func (c *redisReuseCollisionCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	if req.PrevCommitTS != 0 && c.collide != nil {
+		c.collide(req)
+		c.collide = nil
+	}
+	return c.dedupTestCoordinator.Dispatch(ctx, req)
+}
+
+func TestExecDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, pushedValue string }{
+		{"different append value", "other"},
+		{"matching first append value", "ours"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testExecDedupReuseCollision(t, tc.pushedValue)
+		})
+	}
+}
+
+func testExecDedupReuseCollision(t *testing.T, pushedValue string) {
+	t.Helper()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	key := []byte("list:reuse-collision")
+	otherKey := []byte("list:second-exec-write")
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		// The new leader uses the reuse attempt's timestamp for a different
+		// push. The item key collides, so the reuse itself is rejected.
+		ops, _, err := srv.buildRPushOps(store.ListMeta{}, key, [][]byte{[]byte(pushedValue)}, req.PrevCommitTS, 0)
+		require.NoError(t, err)
+		require.Equal(t, listItemKey(key, 0), firstWriteKey(req.Elems))
+		_, err = coord.occAdapterCoordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{
+			IsTxn: true, StartTS: req.StartTS, CommitTS: req.CommitTS, Elems: ops,
+		})
+		require.NoError(t, err)
+	}
+	_, err := srv.runTransaction([]redcon.Command{
+		{Args: [][]byte{[]byte(cmdRPush), key, []byte("ours")}},
+		{Args: [][]byte{[]byte(cmdRPush), otherKey, []byte("side-effect")}},
+	})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Equal(t, 2, coord.dispatches, "do not replay an unproven EXEC")
+	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{pushedValue}, items)
+	items, err = srv.rangeList(ctx, otherKey, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Empty(t, items)
+}
+
+func TestListPushDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	key := []byte("list:reuse-collision")
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		ops, _, err := srv.buildRPushOps(store.ListMeta{}, key, [][]byte{[]byte("other")}, req.CommitTS, 0)
+		require.NoError(t, err)
+		_, err = coord.occAdapterCoordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{
+			IsTxn: true, StartTS: req.StartTS, CommitTS: req.CommitTS, Elems: ops,
+		})
+		require.NoError(t, err)
+	}
+	_, err := srv.listRPush(ctx, key, [][]byte{[]byte("ours")})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, items)
+}
+
 // TestExecDedup_MultiMopLandedPriorAttempt_ReturnsCachedResults extends the
 // single-mop dedup coverage to a 3-command MULTI/EXEC body: SET + SET + DEL
 // on three different keys. The PR #884 design doc scopes the first PR to
