@@ -26,6 +26,7 @@ import (
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type testStateMachine = raftenginetest.TestStateMachine
@@ -2738,4 +2739,45 @@ type erroringSnapshotStateMachine struct {
 
 func (m *erroringSnapshotStateMachine) Snapshot() (raftengine.Snapshot, error) {
 	return nil, m.err
+}
+
+func TestPipelineInheritedConfigurationFencesProposals(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []raftpb.EntryType{raftpb.EntryConfChange, raftpb.EntryConfChangeV2} {
+		p := &engineStoragePipeline{}
+		engine := &Engine{storage: committedTailStorageWithEntries(t, 10, 11, nil), storagePipeline: p}
+		engine.appliedIndex.Store(10)
+		index := engine.currentConfigIndex()
+		require.True(t, engine.proposalConfigurationMatches(index))
+		entry := &raftpb.Entry{Type: entryTypePtr(kind), Index: proto.Uint64(12), Term: proto.Uint64(2)}
+		task := &pipelineTask{message: &raftpb.Message{Entries: []*raftpb.Entry{entry}}}
+		p.queuePipelineAppendWork(task, storageWork{}, 1)
+		require.False(t, engine.proposalConfigurationMatches(index))
+		p.diskRetired = task.diskSequence
+		require.NoError(t, engine.publishPipelineAppend(task, nil))
+		require.False(t, engine.proposalConfigurationMatches(index))
+		replacement := &raftpb.Entry{Type: entryTypePtr(raftpb.EntryNormal), Index: proto.Uint64(12), Term: proto.Uint64(3)}
+		require.NoError(t, engine.publishPipelineAppend(&pipelineTask{message: &raftpb.Message{Entries: []*raftpb.Entry{replacement}}}, nil))
+		require.True(t, engine.proposalConfigurationMatches(index))
+	}
+}
+
+func TestPipelineShorterSuffixRetainsOnlySurvivingConfiguration(t *testing.T) {
+	t.Parallel()
+	engine := &Engine{storage: committedTailStorageWithEntries(t, 10, 11, nil), storagePipeline: &engineStoragePipeline{}}
+	engine.appliedIndex.Store(10)
+	publish := func(start, term uint64, kinds ...raftpb.EntryType) {
+		msg := &raftpb.Message{}
+		for _, kind := range kinds {
+			msg.Entries = append(msg.Entries, &raftpb.Entry{Type: entryTypePtr(kind), Index: proto.Uint64(start), Term: proto.Uint64(term)})
+			start++
+		}
+		require.NoError(t, engine.publishPipelineAppend(&pipelineTask{message: msg}, nil))
+	}
+	publish(12, 2, raftpb.EntryConfChange, raftpb.EntryNormal, raftpb.EntryNormal, raftpb.EntryConfChangeV2)
+	require.EqualValues(t, 15, engine.pendingConfChangeIndex.Load())
+	publish(13, 3, raftpb.EntryNormal)
+	require.EqualValues(t, 12, engine.pendingConfChangeIndex.Load())
+	publish(11, 4, raftpb.EntryNormal)
+	require.False(t, engine.hasPendingConfChange())
 }

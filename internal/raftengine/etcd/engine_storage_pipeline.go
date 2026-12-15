@@ -105,6 +105,7 @@ type engineStoragePipeline struct {
 	diskDeferred, applyDeferred       []*pipelineTask
 	diskOutstanding, applyOutstanding int
 	diskIssued, diskRetired           uint64
+	configurationDiskFence            uint64
 	shutdownCommit                    uint64
 	applyCursor                       uint64 // durable FSM frontier, apply actor only
 	walApplyCursor                    uint64 // native replay frontier, apply actor only
@@ -562,6 +563,13 @@ func (p *engineStoragePipeline) queuePipelineAppendWork(task *pipelineTask, work
 	task.work = work
 	p.diskIssued++
 	task.diskSequence = p.diskIssued
+	// A follower can inherit a membership change and win leadership before
+	// its disk actor publishes the append. Fence that interval as well.
+	for _, entry := range task.message.GetEntries() {
+		if entry.GetType() == raftpb.EntryConfChange || entry.GetType() == raftpb.EntryConfChangeV2 {
+			p.configurationDiskFence = task.diskSequence
+		}
+	}
 	p.diskDeferred = append(p.diskDeferred, task)
 	p.diskOutstanding++
 }
@@ -748,7 +756,7 @@ func (e *Engine) publishPipelineAppend(task *pipelineTask, err error) error {
 	if err := e.pipelineMemoryStorageMutable(); err != nil {
 		return err
 	}
-	if err := e.storage.Append(message.Entries); err != nil {
+	if err := e.applyReadyEntries(message.Entries); err != nil {
 		return errors.WithStack(err)
 	}
 	hs := &raftpb.HardState{Term: message.Term, Vote: message.Vote, Commit: message.Commit}

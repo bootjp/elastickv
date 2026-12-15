@@ -414,7 +414,10 @@ func (r *RedisServer) listMetaExpireElems(ctx context.Context, key []byte, readT
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
-	elems := []*kv.Elem[kv.OP]{{Op: kv.Put, Key: store.ListMetaKey(key), Value: metaBytes}}
+	elems := []*kv.Elem[kv.OP]{
+		{Op: kv.Put, Key: store.ListMetaKey(key), Value: metaBytes},
+		redisTxnWideListFenceElem(key),
+	}
 	return appendDeltaDeletes(elems, deltas), true, nil
 }
 
@@ -454,7 +457,10 @@ func listMetaTTLUpdateElem(key []byte, meta store.ListMeta, expireAtMs uint64) (
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
-	return []*kv.Elem[kv.OP]{{Op: kv.Put, Key: store.ListMetaKey(key), Value: metaBytes}}, true, nil
+	return []*kv.Elem[kv.OP]{
+		{Op: kv.Put, Key: store.ListMetaKey(key), Value: metaBytes},
+		redisTxnWideListFenceElem(key),
+	}, true, nil
 }
 
 func (r *RedisServer) simpleMetaExpireElems(

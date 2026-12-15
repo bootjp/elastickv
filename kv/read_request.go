@@ -496,7 +496,15 @@ func requestTargetFloor(ctx context.Context, reader interface {
 		if _, seen := groups[target.GroupID]; seen {
 			continue
 		}
-		floor, err := reader.GroupCommittedTimestampFloor(ctx, target.GroupID)
+		var floor uint64
+		var err error
+		if authoritative, ok := reader.(interface {
+			AuthoritativeGroupCommittedTimestampFloor(context.Context, uint64) (uint64, error)
+		}); ok {
+			floor, err = authoritative.AuthoritativeGroupCommittedTimestampFloor(ctx, target.GroupID)
+		} else {
+			floor, err = reader.GroupCommittedTimestampFloor(ctx, target.GroupID)
+		}
 		if err != nil {
 			return 0, nil, errors.WithStack(err)
 		}

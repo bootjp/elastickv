@@ -276,7 +276,7 @@ func (e *Engine) publishPipelineReceivedSnapshot(plan *pipelineSnapshotPlan) err
 	if p.snapshotView != nil {
 		p.snapshotView.publish(snapshot, true)
 	}
-	if err := e.storage.Append(plan.message.Entries); err != nil {
+	if err := e.applyReadyEntries(plan.message.Entries); err != nil {
 		return errors.WithStack(err)
 	}
 	if err := e.applyReadyHardState(&raftpb.HardState{Term: plan.message.Term, Vote: plan.message.Vote, Commit: plan.message.Commit}); err != nil {

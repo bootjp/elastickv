@@ -61,6 +61,9 @@ func (e *Engine) captureApplyNativeConfiguration() *raftengine.NativeConfigurati
 }
 
 func (e *Engine) needsApplyNativeConfiguration() bool {
+	if _, ok := e.fsm.(attemptProposalValidator); ok {
+		return true
+	}
 	if e.recoveredIdentity != nil {
 		return true
 	}

@@ -858,7 +858,7 @@ func (c *Coordinate) dispatchAdmitted(ctx context.Context, reqs *OperationGroup[
 	var resp *CoordinateResponse
 	var err error
 	if reqs.IsTxn {
-		resp, err = c.dispatchTxn(ctx, reqs.Elems, reqs.ReadKeys, reqs.StartTS, reqs.CommitTS, reqs.PrevCommitTS, reqs.ObservedRouteVersion, reqs.KeyVizLabel, reqs.PrimaryKey)
+		resp, err = c.dispatchTxn(ctx, reqs.Elems, reqs.ReadKeys, reqs.StartTS, reqs.CommitTS, reqs.PrevCommitTS, reqs.ObservedRouteVersion, reqs.KeyVizLabel, reqs.PrimaryKey, reqs.TxnAttemptID)
 	} else {
 		resp, err = c.dispatchRaw(ctx, reqs.Elems, reqs.KeyVizLabel, reqs.OperationID)
 	}
@@ -1393,7 +1393,7 @@ func (c *Coordinate) dispatchTxn(ctx context.Context, reqs []*Elem[OP], readKeys
 	// carries the option-2 one-phase dedup probe key for a retry that reuses
 	// a failed attempt's write set.
 	r, err := c.transactionManager.Commit(ctx, []*pb.Request{
-		onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS, primary, reqs, readKeys, observedRouteVersion, nil),
+		onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS, primary, reqs, readKeys, observedRouteVersion, nil, operationIDFromTxnOptions(selectedPrimary)),
 	})
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -1403,6 +1403,13 @@ func (c *Coordinate) dispatchTxn(ctx context.Context, reqs []*Elem[OP], readKeys
 		CommitIndex: r.CommitIndex,
 		CommitTS:    commitTS,
 	}, nil
+}
+
+func operationIDFromTxnOptions(options [][]byte) []byte {
+	if len(options) > 1 {
+		return options[1]
+	}
+	return nil
 }
 
 func (c *Coordinate) dispatchRaw(ctx context.Context, req []*Elem[OP], label keyviz.Label, operationID []byte) (*CoordinateResponse, error) {
@@ -1676,7 +1683,7 @@ func (c *Coordinate) buildRedirectRequests(reqs *OperationGroup[OP]) ([]*pb.Requ
 		commitTS = 0
 	}
 	return []*pb.Request{
-		onePhaseTxnRequestWithPrevCommit(reqs.StartTS, commitTS, reqs.PrevCommitTS, primary, reqs.Elems, reqs.ReadKeys, reqs.ObservedRouteVersion, nil),
+		onePhaseTxnRequestWithPrevCommit(reqs.StartTS, commitTS, reqs.PrevCommitTS, primary, reqs.Elems, reqs.ReadKeys, reqs.ObservedRouteVersion, nil, reqs.TxnAttemptID),
 	}, nil
 }
 
@@ -1739,8 +1746,8 @@ func elemToMutation(req *Elem[OP]) *pb.Mutation {
 // route catalog snapshot at txn-begin (M1 plumbing, see
 // docs/design/2026_05_29_implemented_composed1_cross_group_commit_guard.md).
 // Zero is the legacy "unpinned" sentinel.
-func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, reqs []*Elem[OP], readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte) *pb.Request {
-	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(reqs), readKeys, observedRouteVersion, writeFenceBypassKeys)
+func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, reqs []*Elem[OP], readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) *pb.Request {
+	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(reqs), readKeys, observedRouteVersion, writeFenceBypassKeys, operationID...)
 	for _, elem := range reqs {
 		request.Mutations = append(request.Mutations, elemToMutation(elem))
 	}
@@ -1753,12 +1760,16 @@ func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, pr
 
 // newOnePhaseTxnRequest reserves room for the ordered mutations after the
 // transaction metadata. The sharded coordinator already encoded them during routing.
-func newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, mutationCount int, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte) *pb.Request {
+func newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, mutationCount int, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) *pb.Request {
 	muts := make([]*pb.Mutation, 1, mutationCount+1)
+	var id []byte
+	if len(operationID) != 0 {
+		id = operationID[0]
+	}
 	muts[0] = &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: prevCommitTS}),
+		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: prevCommitTS, AttemptID: id}),
 	}
 	return &pb.Request{
 		IsTxn:                true,

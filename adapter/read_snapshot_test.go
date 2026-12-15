@@ -19,6 +19,38 @@ type fencedSnapshotTestStore struct {
 	samples  int
 }
 
+type authoritativeTargetFloorStore struct {
+	store.MVCCStore
+	forwarded int
+}
+
+func (*authoritativeTargetFloorStore) GroupCommittedTimestampFloor(context.Context, uint64) (uint64, error) {
+	return 0, errors.New("target group is led by another node")
+}
+
+func (s *authoritativeTargetFloorStore) AuthoritativeGroupCommittedTimestampFloor(context.Context, uint64) (uint64, error) {
+	s.forwarded++
+	return 42, nil
+}
+
+func TestRedisTargetSnapshotUsesRemoteGroupLeaderFloor(t *testing.T) {
+	base := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, base.Close()) })
+	st := &authoritativeTargetFloorStore{MVCCStore: base}
+	coord := newLocalAdapterCoordinator(base)
+	r := &RedisServer{store: st, coordinator: coord}
+	targets := []kv.ReadFenceTarget{{GroupID: 7, Key: []byte("legacy-physical-range")}}
+	stamp, err := r.beginTargetReadSnapshot(t.Context(), targets, "test")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, stamp.Timestamp(), uint64(42))
+	request := kv.NewReadRequest(t.Context(), coord, st, nil)
+	defer request.Close()
+	stamp, err = r.beginTargetReadSnapshot(request.Context(), targets, "test")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, stamp.Timestamp(), uint64(42))
+	require.Equal(t, 2, st.forwarded)
+}
+
 func (s *fencedSnapshotTestStore) LastCommitTS() uint64 { s.samples++; return 2 }
 func (s *fencedSnapshotTestStore) GlobalLastCommitTS(context.Context) uint64 {
 	panic("best-effort fallback is forbidden")
@@ -65,6 +97,25 @@ func TestAdapterLatestSnapshotsUseStrictCommittedFloors(t *testing.T) {
 			require.Zero(t, st.samples, "failed fences must never use local/best-effort timestamps")
 		})
 	}
+}
+
+func TestRedisCollectionWriteTimestampIgnoresUnrelatedGroupOutage(t *testing.T) {
+	base := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, base.Close()) })
+	st := &keyedReadScopeStore{MVCCStore: base}
+	r := &RedisServer{store: st, coordinator: newLocalAdapterCoordinator(base)}
+	for _, tc := range []struct {
+		key    []byte
+		ranges []redisReadFenceRange
+	}{
+		{[]byte("list"), redisTypeCheckedReadFenceRanges([]byte("list"), redisListReadFenceRanges([]byte("list")))},
+		{[]byte("stream"), redisTypeCheckedReadFenceRanges([]byte("stream"), redisStreamReadFenceRanges([]byte("stream")))},
+	} {
+		stamp, err := r.beginCollectionWriteTimestamp(t.Context(), tc.key, tc.ranges, "test")
+		require.NoError(t, err)
+		require.NotZero(t, stamp.Timestamp())
+	}
+	require.NotEmpty(t, st.keys)
 }
 
 func TestSnapshotFactoryFencesBeforeSamplingBareStore(t *testing.T) {

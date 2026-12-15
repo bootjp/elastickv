@@ -64,6 +64,17 @@ func (s *stubLeaderCoordinator) LinearizableRead(context.Context) (uint64, error
 	return 0, s.linearizableErr
 }
 
+func TestLeaderRoutedAttemptProbeRequiresSuccessfulReadIndex(t *testing.T) {
+	local := store.NewMVCCStore()
+	coord := &stubLeaderCoordinator{isLeader: false}
+	routed := NewLeaderRoutedStore(local, coord)
+	t.Cleanup(func() { _ = routed.Close() })
+	_, err := routed.CommittedVersionAtAuthoritative(t.Context(), []byte("k"), 20)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+	_, err = routed.TxnAttemptCommitted(t.Context(), []byte("foreign-attempt!"), 20, []byte("k"))
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+}
+
 func TestLeaderRoutedStore_GlobalCommittedTimestampFloorWaitsForApply(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

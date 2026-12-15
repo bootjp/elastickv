@@ -392,6 +392,30 @@ func (s *LeaderRoutedStore) CommittedVersionAt(ctx context.Context, key []byte, 
 	return exists, errors.WithStack(err)
 }
 
+// CommittedVersionAtAuthoritative is for retry decisions. A failed ReadIndex
+// cannot be interpreted as a missing version.
+func (s *LeaderRoutedStore) CommittedVersionAtAuthoritative(ctx context.Context, key []byte, commitTS uint64) (bool, error) {
+	if s == nil || s.local == nil || !s.leaderOKForKey(ctx, key) && !s.tryLinearizableFence(ctx) {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	landed, err := s.local.CommittedVersionAt(ctx, key, commitTS)
+	return landed, errors.WithStack(err)
+}
+
+func (s *LeaderRoutedStore) TxnAttemptCommitted(ctx context.Context, id []byte, commitTS uint64, primary []byte) (bool, error) {
+	if s == nil || s.local == nil || !s.leaderOKForKey(ctx, primary) && !s.tryLinearizableFence(ctx) {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	return txnAttemptReceiptAt(ctx, s.local, id, commitTS, primary)
+}
+
+func (s *LeaderRoutedStore) TxnAttemptCommittedLatest(ctx context.Context, id []byte, primary []byte) (bool, error) {
+	if s == nil || s.local == nil || !s.leaderOKForKey(ctx, primary) && !s.tryLinearizableFence(ctx) {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	return txnAttemptReceiptLatest(ctx, s.local, id, primary)
+}
+
 // tryLinearizableFence submits a Raft ReadIndex via the coordinator and
 // reports whether it succeeded. After a successful ReadIndex the local
 // applied index is caught up to the current leader's commit point, so a
@@ -728,6 +752,13 @@ func (s *LeaderRoutedStore) GroupCommittedTimestampFloor(ctx context.Context, gr
 		return 0, errors.WithStack(err)
 	}
 	return s.local.LastCommitTS(), nil
+}
+
+func (s *LeaderRoutedStore) AuthoritativeGroupCommittedTimestampFloor(ctx context.Context, groupID uint64) (uint64, error) {
+	if groupID != coordinateSingleGroupID {
+		return 0, errors.WithStack(ErrTSOCommitFloorUnavailable)
+	}
+	return s.GlobalCommittedTimestampFloor(ctx)
 }
 
 // ReadFenceTargetsForRange resolves ordinary scans to this store's sole data

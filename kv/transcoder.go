@@ -77,6 +77,10 @@ type OperationGroup[T OP] struct {
 	// OperationID identifies one raw write across client retries. It is
 	// unavailable until durable Phase-D admission is enabled.
 	OperationID []byte
+	// TxnAttemptID is a server-generated identity for one Redis one-phase
+	// transaction and its retries. It never enters the raw timestamp-binding
+	// path used by OperationID.
+	TxnAttemptID []byte
 	// PrimaryKey optionally selects a written key as the transaction's
 	// primary. Empty preserves the lexicographically smallest-key default.
 	// Callers that use it must keep the same key across every attempt.

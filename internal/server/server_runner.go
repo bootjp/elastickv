@@ -496,7 +496,7 @@ func (r *runtimeServerRunner) preparePublicServices() error {
 	redisServer, redisCompactor, redisListener, err := prepareRedisServer(
 		r.ctx, r.lc, r.redisAddress, r.shardStore, r.coordinate,
 		r.leaderRedis, r.pubsubRelay, r.metricsRegistry, r.readTracker,
-		r.redisApplyObserver, r.redisLuaMaxIdle,
+		r.redisApplyObserver, r.redisLuaMaxIdle, r.redisTxnAttemptGate(),
 	)
 	if err != nil {
 		return err
@@ -549,6 +549,36 @@ func (r *runtimeServerRunner) preparePublicServices() error {
 	r.pprofListener = pprofListener
 	r.pprofBindAddr = pprofAddr
 	return nil
+}
+
+func (r *runtimeServerRunner) redisTxnAttemptGate() func(context.Context, []byte) error {
+	probe := func(ctx context.Context, address string) error {
+		return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes))
+	}
+	var hook kv.OperationAdmission
+	if domain := clusterbootstrap.BootstrapDomainForRuntimes(r.runtimes); domain != nil {
+		hook = domain.OperationAdmission
+	}
+	for id, group := range r.shardGroups {
+		if id != 0 && group != nil && group.Engine != nil {
+			r.eg.Go(func() error { return group.RunTxnAttemptActivation(r.ctx, id, hook, probe) })
+		}
+	}
+	return func(ctx context.Context, primary []byte) error {
+		resolver, ok := r.coordinate.(interface{ ResolveOperationGroupForKey([]byte) (uint64, error) })
+		if !ok || len(primary) == 0 {
+			return errors.WithStack(kv.ErrOperationGroupResolverUnavailable)
+		}
+		groupID, err := resolver.ResolveOperationGroupForKey(primary)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		gate := r.shardGroups[groupID]
+		if gate == nil {
+			return errors.WithStack(kv.ErrOperationGroupResolverUnavailable)
+		}
+		return gate.CheckTxnAttempt(ctx)
+	}
 }
 
 func (r *runtimeServerRunner) closePreparedExternalListeners() {

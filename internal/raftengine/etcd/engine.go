@@ -2667,7 +2667,7 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		req.done <- proposalResult{err: err}
 		return
 	}
-	if err := e.authorizeTTLInlineMarkerProposal(req); err != nil {
+	if err := e.authorizeGroupProposal(req); err != nil {
 		req.done <- proposalResult{err: err}
 		return
 	}
@@ -2704,6 +2704,9 @@ func (e *Engine) handleProposal(req proposalRequest) {
 }
 
 func (e *Engine) proposalConfigurationMatches(index uint64) bool {
+	if p := e.storagePipeline; p != nil && p.configurationDiskFence > p.diskRetired {
+		return false
+	}
 	e.mu.RLock()
 	joint := e.redisFenceGCJointConfig
 	e.mu.RUnlock()
@@ -3761,15 +3764,49 @@ func (e *Engine) applyReadyEntries(entries []*raftpb.Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
+	pending := e.pendingConfChangeIndex.Load()
+	replaced, err := e.overwritesPublishedConfiguration(entries[0].GetIndex(), pending)
+	if err != nil {
+		return err
+	}
 	if err := e.storage.Append(entries); err != nil {
 		return errors.WithStack(err)
 	}
-	for _, entry := range entries {
-		if entry.GetType() == raftpb.EntryConfChange || entry.GetType() == raftpb.EntryConfChangeV2 {
-			e.markPendingConfChange(entry.GetIndex())
+	if replaced {
+		// Append truncates the entire suffix, even beyond the new last
+		// entry. Rebuild from the surviving prefix as well as the new tail.
+		entries, err = e.pendingConfChangeRestoreEntries(e.appliedIndex.Load())
+		if err != nil {
+			return err
 		}
+		// Never expose a transient zero to concurrent capability readers.
+		e.pendingConfChangeIndex.CompareAndSwap(pending, highestPendingConfiguration(entries))
+	} else {
+		e.markPendingConfChange(highestPendingConfiguration(entries))
 	}
 	return e.reconcilePendingConfChangeFence()
+}
+
+func highestPendingConfiguration(entries []*raftpb.Entry) uint64 {
+	for i := len(entries) - 1; i >= 0; i-- {
+		switch entries[i].GetType() {
+		case raftpb.EntryNormal:
+			continue
+		case raftpb.EntryConfChange, raftpb.EntryConfChangeV2:
+			return entries[i].GetIndex()
+		}
+	}
+	return 0
+}
+
+// A missing unstable proposal is not evidence of truncation. Require the
+// old configuration entry to exist before the replacing append.
+func (e *Engine) overwritesPublishedConfiguration(first, pending uint64) (bool, error) {
+	if pending == 0 || first > pending {
+		return false, nil
+	}
+	covered, change, err := e.persistedPendingConfChange(pending)
+	return covered && change, err
 }
 
 func (e *Engine) restorePendingConfChangeFenceFromStorage(applied uint64) error {

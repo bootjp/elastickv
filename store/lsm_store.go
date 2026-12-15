@@ -1516,6 +1516,40 @@ func (s *pebbleStore) committedVersionAtWith(r pebble.Reader, key []byte, commit
 	return true, nil
 }
 
+func (s *pebbleStore) CommittedValueAt(ctx context.Context, key []byte, commitTS uint64) ([]byte, bool, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, false, err
+	}
+	encoded := s.keys.point(key, commitTS)
+	if s.keys.isMeta(encoded) {
+		return nil, false, nil
+	}
+	value, closer, err := s.raftEntryReader(ctx).Get(encoded)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	sv, decodeErr := decodeValueView(value)
+	var plain []byte
+	if decodeErr == nil {
+		plain, decodeErr = s.decryptForKey(encoded, sv, sv.Value)
+	}
+	// The plaintext path aliases Pebble's Get buffer. Copy it while the
+	// closer still owns the buffer, before releasing that lifetime.
+	plain = bytes.Clone(plain)
+	if err := errors.Join(decodeErr, closer.Close()); err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	if sv.Tombstone {
+		return nil, false, nil
+	}
+	return plain, true, nil
+}
+
 func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, ts uint64) (*KVPair, error) {
 	valBytes := iter.Value()
 	sv, err := decodeValue(valBytes)

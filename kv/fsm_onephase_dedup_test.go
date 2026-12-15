@@ -2,6 +2,8 @@ package kv
 
 import (
 	"context"
+	"crypto/sha256"
+	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -16,6 +18,7 @@ import (
 // idempotency dedup probe key. The mutation set is a single PUT of key=value,
 // mirroring the failed attempt's reused write set on a retry.
 func onePhaseReq(startTS, commitTS, prevCommitTS uint64, key, value []byte) *pb.Request {
+	identity := sha256.Sum256(append(append([]byte(nil), key...), value...))
 	return &pb.Request{
 		IsTxn: true,
 		Phase: pb.Phase_NONE,
@@ -25,6 +28,7 @@ func onePhaseReq(startTS, commitTS, prevCommitTS uint64, key, value []byte) *pb.
 				PrimaryKey:   key,
 				CommitTS:     commitTS,
 				PrevCommitTS: prevCommitTS,
+				AttemptID:    identity[:16],
 			})},
 			{Op: pb.Op_PUT, Key: key, Value: value},
 		},
@@ -69,6 +73,60 @@ func TestOnePhaseDedup_NoOpsWhenPriorAttemptLanded(t *testing.T) {
 	require.Equal(t, uint64(20), latest, "newest version must remain attempt 1's at 20")
 }
 
+func TestOnePhaseDedup_NoOpsAfterAmbiguousNoOpRetry(t *testing.T) {
+	st := store.NewMVCCStore()
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	key := []byte("list-item")
+	for _, req := range []*pb.Request{
+		onePhaseReq(10, 20, 0, key, []byte("v")),
+		onePhaseReq(10, 40, 20, key, []byte("v")),
+		// The second entry returned an ambiguous result after no-op apply.
+		// Its timestamp has no receipt version, but the first one does.
+		onePhaseReq(10, 60, 40, key, []byte("v")),
+	} {
+		require.NoError(t, applyFSMRequest(t, fsm, req))
+	}
+	for _, ts := range []uint64{40, 60} {
+		landed, err := st.CommittedVersionAt(t.Context(), key, ts)
+		require.NoError(t, err)
+		require.False(t, landed)
+	}
+}
+
+func TestOnePhaseDedupLegacyV2RetryAppliesWhenPriorMissing(t *testing.T) {
+	st := store.NewMVCCStore()
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	key := []byte("legacy-retry")
+	req := onePhaseReq(10, 40, 20, key, []byte("v"))
+	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+	require.NoError(t, err)
+	meta.AttemptID = nil
+	req.Mutations[0].Value = EncodeTxnMeta(meta)
+	require.NoError(t, applyFSMRequest(t, fsm, req))
+	landed, err := st.CommittedVersionAt(t.Context(), key, 40)
+	require.NoError(t, err)
+	require.True(t, landed)
+}
+
+func TestOnePhaseReceiptSupersededByNewerWriteReturnsUnknown(t *testing.T) {
+	st := store.NewMVCCStore()
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	key := []byte("same-primary")
+	require.NoError(t, applyFSMRequest(t, fsm, onePhaseReq(10, 20, 0, key, []byte("old"))))
+	require.NoError(t, applyFSMRequest(t, fsm, onePhaseReq(30, 40, 0, key, []byte("new"))))
+	err := applyFSMRequest(t, fsm, onePhaseReq(10, 60, 20, key, []byte("old")))
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+	landed, err := st.CommittedVersionAt(t.Context(), key, 60)
+	require.NoError(t, err)
+	require.False(t, landed)
+	value, err := st.GetAt(t.Context(), key, 60)
+	require.NoError(t, err)
+	require.Equal(t, []byte("new"), value)
+}
+
 func TestOnePhaseDedup_DifferentWriteAtPriorTimestampIsNotOurAttempt(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -81,10 +139,90 @@ func TestOnePhaseDedup_DifferentWriteAtPriorTimestampIsNotOurAttempt(t *testing.
 	// A second append allocated the same timestamp, but its first attempt
 	// never landed. Its retry must not mistake the first append for itself.
 	err := applyFSMRequest(t, fsm, onePhaseReq(10, 40, 20, key, []byte("44")))
-	require.ErrorIs(t, err, store.ErrWriteConflict)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	got, err := st.GetAt(ctx, key, 40)
 	require.NoError(t, err)
 	require.Equal(t, []byte("45"), got)
+}
+
+func TestOnePhaseDedup_IdenticalValueFromDifferentAttemptDoesNotAuthorizeRetry(t *testing.T) {
+	st := store.NewMVCCStore()
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	key := []byte("result")
+	require.NoError(t, applyFSMRequest(t, fsm, onePhaseReq(10, 20, 0, key, []byte("same"))))
+	retry := onePhaseReq(10, 40, 20, key, []byte("same"))
+	meta, err := DecodeTxnMeta(retry.Mutations[0].Value)
+	require.NoError(t, err)
+	meta.AttemptID = []byte("foreign-attempt!")
+	retry.Mutations[0].Value = EncodeTxnMeta(meta)
+	err = applyFSMRequest(t, fsm, retry)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+	landed, err := st.CommittedVersionAt(t.Context(), key, 40)
+	require.NoError(t, err)
+	require.False(t, landed)
+}
+
+func TestOnePhaseReceiptSurvivesPebbleCompactionAndReopen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+	st, err := store.NewPebbleStore(dir)
+	require.NoError(t, err)
+	key := []byte("result")
+	first := onePhaseReq(10, 20, 0, key, []byte("value"))
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	require.NoError(t, applyFSMRequest(t, fsm, first))
+	meta, err := DecodeTxnMeta(first.Mutations[0].Value)
+	require.NoError(t, err)
+	require.NoError(t, st.Compact(t.Context(), 30))
+	_, err = st.GetAt(t.Context(), key, 20)
+	require.ErrorIs(t, err, store.ErrReadTSCompacted)
+	landed, err := TxnAttemptCommitted(t.Context(), st, meta.AttemptID, 20, key)
+	require.NoError(t, err)
+	require.True(t, landed)
+	require.NoError(t, st.Close())
+	st, err = store.NewPebbleStore(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	fsm, ok = NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	require.NoError(t, applyFSMRequest(t, fsm, onePhaseReq(10, 40, 20, key, []byte("value"))))
+	landed, err = st.CommittedVersionAt(t.Context(), key, 40)
+	require.NoError(t, err)
+	require.False(t, landed)
+}
+
+func TestOnePhaseDedup_MatchingPutDoesNotProveMissingDelete(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("same"), 20, 0))
+	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("must survive"), 10, 0))
+	retry := onePhaseReq(15, 40, 20, []byte("a"), []byte("same"))
+	retry.Mutations = append(retry.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte("b")})
+	err := applyFSMRequest(t, fsm, retry)
+	require.ErrorIs(t, err, store.ErrWriteConflict, "a matching PUT cannot certify an absent DEL")
+	value, err := st.GetAt(ctx, []byte("b"), 40)
+	require.NoError(t, err)
+	require.Equal(t, []byte("must survive"), value)
+}
+
+func TestOnePhaseDedup_ExactDeleteTombstoneProvesPriorAttempt(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("old"), 10, 0))
+	first := onePhaseReq(15, 20, 0, []byte("a"), []byte("same"))
+	first.Mutations = append(first.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte("b")})
+	require.NoError(t, applyFSMRequest(t, fsm, first))
+	retry := onePhaseReq(30, 40, 20, []byte("a"), []byte("same"))
+	retry.Mutations = append(retry.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte("b")})
+	require.NoError(t, applyFSMRequest(t, fsm, retry))
+	landed, err := st.CommittedVersionAt(ctx, []byte("b"), 40)
+	require.NoError(t, err)
+	require.False(t, landed, "a verified prior delete must not be applied twice")
 }
 
 func TestOnePhaseDedup_DifferentScalarWriteAtPriorTimestampIsNotOurAttempt(t *testing.T) {
@@ -97,7 +235,7 @@ func TestOnePhaseDedup_DifferentScalarWriteAtPriorTimestampIsNotOurAttempt(t *te
 	require.NoError(t, applyFSMRequest(t, fsm, onePhaseReq(10, 20, 0, key, []byte("45"))))
 
 	err := applyFSMRequest(t, fsm, onePhaseReq(10, 40, 20, key, []byte("44")))
-	require.ErrorIs(t, err, store.ErrWriteConflict)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	got, err := st.GetAt(ctx, key, 40)
 	require.NoError(t, err)
 	require.Equal(t, []byte("45"), got)
@@ -128,6 +266,11 @@ func TestOnePhaseDedup_NoOpsWhenPriorAttemptLandedAsStagedVersion(t *testing.T) 
 	require.NoError(t, st.PutAt(ctx, distribution.MigrationStagedDataKey(9, key), []byte("v"), 20, 0))
 
 	req := onePhaseReq(30, 40, 20, key, []byte("v"))
+	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+	require.NoError(t, err)
+	receipt, err := TxnAttemptReceiptMutation(meta.AttemptID, key)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(ctx, receipt.Key, receipt.Value, 20, 0))
 	req.ReadKeys = [][]byte{distribution.MigrationStagedDataKey(9, key)}
 	require.NoError(t, applyFSMRequest(t, fsm, req))
 
@@ -151,6 +294,11 @@ func TestOnePhaseDedup_NoOpsWhenS3AuxiliaryPriorAttemptLandedAsStagedVersion(t *
 	require.NoError(t, st.PutAt(ctx, distribution.MigrationStagedDataKey(9, key), []byte("v"), 20, 0))
 
 	req := onePhaseReq(30, 40, 20, key, []byte("v"))
+	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+	require.NoError(t, err)
+	receipt, err := TxnAttemptReceiptMutation(meta.AttemptID, key)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(ctx, receipt.Key, receipt.Value, 20, 0))
 	req.ReadKeys = [][]byte{distribution.MigrationStagedDataKey(9, key)}
 	require.NoError(t, applyFSMRequest(t, fsm, req))
 
@@ -263,4 +411,39 @@ func TestOnePhaseDedup_OtherTxnVersionDoesNotMaskRetry(t *testing.T) {
 	val, err := st.GetAt(ctx, key, ^uint64(0))
 	require.NoError(t, err)
 	require.Equal(t, []byte("v"), val, "retry's write must be readable; exactness loss would have lost it")
+}
+
+func TestTxnAttemptReceiptUsesStableCollectionIdentity(t *testing.T) {
+	t.Parallel()
+	id := []byte("1234567890abcdef")
+	key := []byte("list")
+	first, err := TxnAttemptReceiptMutation(id, store.ListMetaDeltaKey(key, 10, 0))
+	require.NoError(t, err)
+	second, err := TxnAttemptReceiptMutation(id, store.ListMetaDeltaKey(key, 20, 0))
+	require.NoError(t, err)
+	require.Equal(t, first.Key, second.Key)
+	first, err = TxnAttemptReceiptMutation(id, store.StreamEntryKey(key, 10, 0))
+	require.NoError(t, err)
+	second, err = TxnAttemptReceiptMutation(id, store.StreamEntryKey(key, 20, 0))
+	require.NoError(t, err)
+	require.Equal(t, first.Key, second.Key)
+	creation, err := TxnAttemptReceiptMutation(id, append([]byte("!redis|txn-wide-hash|"), key...))
+	require.NoError(t, err)
+	require.Equal(t, first.Key, creation.Key)
+}
+
+func TestTxnAttemptRetryIgnoresForeignReceiptBeforeStart(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	key := []byte("key")
+	foreign := []byte("foreign-attempt!")
+	receipt, err := TxnAttemptReceiptMutation(foreign, key)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(t.Context(), receipt.Key, receipt.Value, 20, 0))
+	landed, err := txnAttemptReceiptLatestForRetry(t.Context(), st, []byte("current-attempt!"), 30, key)
+	require.NoError(t, err)
+	require.False(t, landed)
+	_, err = txnAttemptReceiptLatestForRetry(t.Context(), st, []byte("current-attempt!"), 10, key)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }

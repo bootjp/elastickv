@@ -51,7 +51,7 @@ func ValidateBootstrapAdmissionPayload(kind raftadmission.Kind, payload []byte) 
 
 var bootstrapAdmissionPayloadValidators = map[raftadmission.Kind]func([]byte) error{
 	raftadmission.Data:              validateBootstrapDataPayload,
-	raftadmission.Maintenance:       validateBootstrapDataPayload,
+	raftadmission.Maintenance:       validateMaintenancePayload,
 	raftadmission.HLC:               validateBootstrapHLCPayload,
 	raftadmission.Allocator:         validateBootstrapAllocatorPayload,
 	raftadmission.Catalog:           validateBootstrapCatalogPayload,
@@ -327,4 +327,11 @@ func bootstrapAdmissionKnownValue(field protoreflect.FieldDescriptor, value prot
 		return bootstrapAdmissionKnownFields(value.Message())
 	}
 	return true
+}
+
+func validateMaintenancePayload(payload []byte) error {
+	if kv.IsTxnAttemptActivation(payload) {
+		return nil
+	}
+	return validateBootstrapDataPayload(payload)
 }

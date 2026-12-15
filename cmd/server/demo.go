@@ -60,12 +60,13 @@ const (
 	kvParts             = 2
 	defaultFileMode     = 0755
 	raftObserveInterval = 5 * time.Second
-	demoTickInterval    = 10 * time.Millisecond
-	demoHeartbeatTick   = 1
-	demoElectionTick    = 10
-	demoMaxSizePerMsg   = 1 << 20
-	demoMaxInflightMsg  = 256
-	demoS3Region        = "us-east-1"
+
+	demoTickInterval   = 10 * time.Millisecond
+	demoHeartbeatTick  = 1
+	demoElectionTick   = 10
+	demoMaxSizePerMsg  = 1 << 20
+	demoMaxInflightMsg = 256
+	demoS3Region       = "us-east-1"
 )
 
 func init() {
@@ -361,11 +362,15 @@ func setupGRPC(ctx context.Context, engine raftengine.Engine, registerTransport 
 		adapter.WithInternalForwardWriteObserver(coordinator.ObserveForwardedRequests),
 	))
 	pb.RegisterDistributionServer(s, distServer)
-	internalraftadmin.RegisterOperationalServices(ctx, s, engine, []string{"RawKV"})
+	attemptMembers := adapter.NewMigrationMembershipGate(nil, true,
+		func(ctx context.Context, address string) error {
+			return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address)
+		}, nil)
+	internalraftadmin.RegisterOperationalServicesWithInterceptor(ctx, s, engine, []string{"RawKV"}, attemptMembers)
 	return s, gs
 }
 
-func setupRedis(ctx context.Context, lc net.ListenConfig, st store.MVCCStore, coordinator *kv.Coordinate, addr, redisAddr, raftRedisMapStr string, relay *adapter.RedisPubSubRelay, readTracker *kv.ActiveTimestampTracker, deltaCompactor *adapter.DeltaCompactor, applyObserver *adapter.RedisApplyObserver) (*adapter.RedisServer, error) {
+func setupRedis(ctx context.Context, lc net.ListenConfig, st store.MVCCStore, coordinator *kv.Coordinate, engine raftengine.Engine, addr, redisAddr, raftRedisMapStr string, relay *adapter.RedisPubSubRelay, readTracker *kv.ActiveTimestampTracker, deltaCompactor *adapter.DeltaCompactor, applyObserver *adapter.RedisApplyObserver) (*adapter.RedisServer, error) {
 	leaderRedis := make(map[string]string)
 	if raftRedisMapStr != "" {
 		parts := strings.SplitSeq(raftRedisMapStr, ",")
@@ -384,10 +389,12 @@ func setupRedis(ctx context.Context, lc net.ListenConfig, st store.MVCCStore, co
 		return nil, errors.WithStack(err)
 	}
 	routedStore := kv.NewLeaderRoutedStore(st, coordinator)
+	group := &kv.ShardGroup{Engine: engine, Store: st}
 	return adapter.NewRedisServer(l, redisAddr, routedStore, coordinator, leaderRedis, relay,
 		adapter.WithRedisActiveTimestampTracker(readTracker),
 		adapter.WithRedisCompactor(deltaCompactor),
 		adapter.WithRedisApplyObserver(applyObserver),
+		adapter.WithRedisTxnAttemptCapabilityGate(func(ctx context.Context, _ []byte) error { return group.CheckTxnAttempt(ctx) }),
 	), nil
 }
 
@@ -603,7 +610,7 @@ func run(ctx context.Context, eg *errgroup.Group, cfg config) error {
 
 	deltaCompactor := adapter.NewDeltaCompactor(st, coordinator)
 
-	rd, err := setupRedis(ctx, lc, st, coordinator, cfg.address, cfg.redisAddress, cfg.raftRedisMap, relay, readTracker, deltaCompactor, redisApplyObserver)
+	rd, err := setupRedis(ctx, lc, st, coordinator, engine, cfg.address, cfg.redisAddress, cfg.raftRedisMap, relay, readTracker, deltaCompactor, redisApplyObserver)
 	if err != nil {
 		return err
 	}
@@ -629,6 +636,12 @@ func run(ctx context.Context, eg *errgroup.Group, cfg config) error {
 	}))
 	serverwiring.StartFlusher(ctx, eg, sampler)
 	serverwiring.StartScheduler(ctx, eg, distCatalog, distServer, coordinator, sampler, autoSplitCfg)
+	attemptGroup := &kv.ShardGroup{Engine: engine, Store: st}
+	eg.Go(func() error {
+		return attemptGroup.RunTxnAttemptActivation(ctx, 1, nil, func(ctx context.Context, address string) error {
+			return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address)
+		})
+	})
 	eg.Go(func() error { return compactor.Run(ctx) })
 	eg.Go(func() error { return deltaCompactor.Run(ctx) })
 	eg.Go(grpcShutdownTask(ctx, s, grpcSock, cfg.address, grpcSvc))
