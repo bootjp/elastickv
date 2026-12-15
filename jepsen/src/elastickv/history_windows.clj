@@ -28,25 +28,30 @@
   "Search for a single execution of all mandatory actions. The earliest
    outstanding completion bounds the next choice. Optional actions have an
    open deadline and may be omitted once every mandatory action is satisfied.
-   advance returns the next [state remaining-actions], or nil on a mismatch."
-  [actions advance]
-  (let [initial (into (sorted-map) (map (fn [op] [[(:end op) (:start op)] op]) actions))
-        budget (volatile! *candidate-budget*)]
-    (try
-      (loop [todo (list [{} initial]), visited #{}]
-        (if-let [[state remaining] (first todo)]
-          (if (contains? visited [state remaining])
-            (recur (rest todo) visited)
-            (let [deadline (ffirst (first remaining))]
-              (if (or (nil? deadline) (= Long/MAX_VALUE deadline))
-                true
-                (let [branches (keep (fn [[_ op :as candidate]]
-                                       (when (<= (:start op) deadline)
-                                         (when (neg? (vswap! budget dec))
-                                           (throw (ex-info "Candidate budget exhausted" {:reason ::budget})))
-                                         (advance state remaining candidate)))
-                                     remaining)]
-                  (recur (concat branches (rest todo)) (conj visited [state remaining]))))))
-          false))
-      (catch clojure.lang.ExceptionInfo e
-        (if (= ::budget (:reason (ex-data e))) :unknown (throw e))))))
+   advance returns the next [state remaining-actions], or nil on a mismatch.
+   prefer? changes search order only; every candidate remains eligible."
+  ([actions advance] (serial-witness actions advance nil))
+  ([actions advance prefer?]
+   (let [initial (into (sorted-map) (map (fn [op] [[(:end op) (:start op)] op]) actions))
+         budget (volatile! *candidate-budget*)]
+     (try
+       (loop [todo (list [{} initial]), visited #{}]
+         (if-let [[state remaining] (first todo)]
+           (if (contains? visited [state remaining])
+             (recur (rest todo) visited)
+             (let [deadline (ffirst (first remaining))]
+               (if (or (nil? deadline) (= Long/MAX_VALUE deadline))
+                 true
+                 (let [enabled (filter (fn [[_ op]] (<= (:start op) deadline)) remaining)
+                       candidates (if prefer?
+                                    (sort-by (fn [[_ op]] (if (prefer? op) 0 1)) enabled)
+                                    enabled)
+                       branches (keep (fn [[_ op :as candidate]]
+                                        (when (neg? (vswap! budget dec))
+                                          (throw (ex-info "Candidate budget exhausted" {:reason ::budget})))
+                                        (advance state remaining candidate))
+                                      candidates)]
+                   (recur (concat branches (rest todo)) (conj visited [state remaining]))))))
+           false))
+       (catch clojure.lang.ExceptionInfo e
+         (if (= ::budget (:reason (ex-data e))) :unknown (throw e)))))))

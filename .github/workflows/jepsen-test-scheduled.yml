@@ -117,7 +117,11 @@ jobs:
             # The runner needs package indexes, not translated descriptions.
             # Translation-en intermittently returns 404; package downloads
             # can also return 503 while the Ubuntu mirrors synchronize.
-            sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=5 update
+            # The hosted image includes third-party repositories unrelated to
+            # these Ubuntu packages. Their outages must not block the suite.
+            sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources \
+              -o Dir::Etc::sourceparts=- -o Acquire::Languages=none \
+              -o Acquire::Retries=5 update
             sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=5 install -y "${packages[@]}"
           fi
       # Cache Maven artifacts across runs. Maven Central (repo1.maven.org)

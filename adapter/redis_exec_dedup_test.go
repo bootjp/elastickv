@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -371,6 +372,55 @@ func TestListPushDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testin
 	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"other"}, items)
+}
+
+func TestExecDedup_RejectsCompleteReuseVersionsWithDifferentValue(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	firstKey := []byte("list:a")
+	secondKey := []byte("list:b")
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		// Preserve the original delta keys so the exact-version checks all hit.
+		// Only the value of the second list item differs from the retry.
+		ops := make([]*kv.Elem[kv.OP], len(req.Elems))
+		for i, elem := range req.Elems {
+			copy := *elem
+			copy.Key = bytes.Clone(elem.Key)
+			copy.Value = bytes.Clone(elem.Value)
+			ops[i] = &copy
+		}
+		var changed bool
+		for i := len(ops) - 1; i >= 0; i-- {
+			if bytes.Equal(ops[i].Key, listItemKey(secondKey, 0)) {
+				require.Equal(t, kv.Put, ops[i].Op)
+				ops[i].Value = []byte("foreign")
+				changed = true
+				break
+			}
+		}
+		require.True(t, changed)
+		_, err := coord.occAdapterCoordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{
+			IsTxn: true, StartTS: req.StartTS, CommitTS: req.CommitTS, Elems: ops,
+		})
+		require.NoError(t, err)
+		for _, elem := range req.Elems {
+			found, err := st.CommittedVersionAt(ctx, elem.Key, req.CommitTS)
+			require.NoError(t, err)
+			require.True(t, found, "the receipt must be rejected on value alone")
+		}
+	}
+	_, err := srv.runTransaction([]redcon.Command{
+		{Args: [][]byte{[]byte(cmdRPush), firstKey, []byte("first")}},
+		{Args: [][]byte{[]byte(cmdRPush), secondKey, []byte("expected")}},
+	})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Equal(t, 2, coord.dispatches, "do not replay an unproven EXEC")
+	items, err := srv.rangeList(ctx, secondKey, []byte("0"), []byte("-1"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"foreign"}, items)
 }
 
 // TestExecDedup_MultiMopLandedPriorAttempt_ReturnsCachedResults extends the

@@ -178,6 +178,7 @@ var historicalRequestReadScopes = map[string]bool{
 	"dynamodb_lease.go:resolveTransactGetItemKeys":     true,
 	"dynamodb_locks.go:sealedReadTimestamp":            true,
 	"dynamodb_query_scan.go:resolveDynamoReadSnapshot": true,
+	"redis_reuse_receipt.go:redisReuseMutationMatches": true,
 	"s3_blob_backfill.go:loadS3BlobBackfillRef":        true,
 	"s3_blob_backfill.go:scanChunkRefsInStore":         true,
 	"s3_blob_fetch.go:currentChunkBlobPayload":         true,
