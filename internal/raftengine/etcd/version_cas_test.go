@@ -150,6 +150,10 @@ func TestVersionCleanupRejectedAtNativeAppend(t *testing.T) {
 			require.NoError(t, err)
 			exact, err := kv.MarshalMVCCCleanupPlan(store.MVCCCleanupPlan{Done: true})
 			require.NoError(t, err)
+			promotion, err := kv.MarshalMigrationPromoteCommand(&pb.PromoteStagedVersionsRequest{JobId: 7})
+			require.NoError(t, err)
+			planned, err := kv.MarshalMVCCPromotionPlan(store.MVCCPromotionPlan{})
+			require.NoError(t, err)
 			digest := sha256.Sum256([]byte("unissued"))
 			logical, err := kv.MarshalRetireV4SourceBracket(&pb.MigrationV4RetireSourceBracketRequest{JobId: 7,
 				SourceGroupId: 1, BracketId: 1, SourceLineage: digest[:], HeaderDigest: digest[:],
@@ -166,6 +170,8 @@ func TestVersionCleanupRejectedAtNativeAppend(t *testing.T) {
 				{[]byte{0x0d, 0x10, 0x7f}, store.ErrMigrationCleanupCutover},
 				{[]byte{0x0d, 0xff}, store.ErrMigrationCleanupCutover},
 				{exact, store.ErrMigrationCleanupCutover},
+				{promotion, store.ErrMigrationCleanupCutover},
+				{planned, store.ErrMigrationCleanupCutover},
 				{[]byte("\x06MVI\x04"), raftengine.ErrVersionCASUnavailable},
 				{[]byte("\x06MVI\x05retired-transition"), raftengine.ErrVersionCASUnavailable},
 				{[]byte("\x06MVI\x7f"), raftengine.ErrVersionCASUnavailable},

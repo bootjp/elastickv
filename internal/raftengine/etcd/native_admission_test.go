@@ -189,6 +189,12 @@ func TestNativeProposalBindingOwnedCopy(t *testing.T) {
 		req := <-e.proposeCh
 		data[0] = 'X'
 		require.Equal(t, []byte("owned data"), req.payload)
+		wire := req.raftEnvelope()
+		require.Same(t, &req.payload[0], &wire[envelopeHeaderSize])
+		require.Equal(t, encodeProposalEnvelope(req.id, []byte("owned data")), wire)
+		other := req
+		other.payload = []byte("other data")
+		require.Equal(t, encodeProposalEnvelope(req.id, other.payload), other.raftEnvelope())
 		require.Equal(t, sha256.Sum256(req.payload), req.payloadDigest)
 		require.Equal(t, req.payloadDigest, req.ctx.Value(nativeTestDigestKey{}))
 		req.done <- proposalResult{result: &raftengine.ProposalResult{CommitIndex: 10}}

@@ -633,6 +633,7 @@ type proposalRequest struct {
 	id            uint64
 	expectedTerm  uint64
 	payload       []byte
+	envelope      []byte
 	payloadDigest [32]byte
 	ttlInlineCut  *ttlInlineProposalCut
 	done          chan proposalResult
@@ -1567,7 +1568,7 @@ func (e *Engine) proposeWithTermAndTTLInlineCut(ctx context.Context, term uint64
 		return nil, e.currentErrorOrClosed()
 	case e.proposeCh <- req:
 	}
-	req.payload = nil
+	req.releaseInput()
 
 	select {
 	case <-ctx.Done():
@@ -2644,7 +2645,7 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		return
 	}
 	request := &raftengine.NativeRequest{Operation: raftengine.NativeProposal, Payload: req.payload, PayloadDigest: req.payloadDigest}
-	envelope := encodeProposalEnvelope(req.id, req.payload)
+	envelope := req.raftEnvelope()
 	if err := e.withNative(req.ctx, request, func() error {
 		return raftengine.AppendWithProposalPayloadFence(req.ctx, func() error {
 			if err := e.checkVersionCASProposal(req, preflight); err != nil {
@@ -5152,7 +5153,7 @@ func (e *Engine) failPending(err error) {
 }
 
 func (e *Engine) storePendingProposal(req proposalRequest) bool {
-	req.payload = nil
+	req.releaseInput()
 	e.pending.Lock()
 	defer e.pending.Unlock()
 	if err := contextErr(req.ctx); err != nil {
@@ -6462,6 +6463,20 @@ func (e *Engine) hasPeer(nodeID uint64) bool {
 	defer e.mu.RUnlock()
 	_, ok := e.peers[nodeID]
 	return ok
+}
+
+func (r *proposalRequest) releaseInput() {
+	r.payload, r.envelope = nil, nil
+}
+
+// Only reuse a frame whose body is the very slice checked by admission.
+// Directly constructed requests may have no prebuilt envelope.
+func (r proposalRequest) raftEnvelope() []byte {
+	id, body, ok := decodeProposalEnvelope(r.envelope)
+	if ok && id == r.id && len(body) == len(r.payload) && (len(body) == 0 || &body[0] == &r.payload[0]) {
+		return r.envelope
+	}
+	return encodeProposalEnvelope(r.id, r.payload)
 }
 
 func encodeProposalEnvelope(id uint64, payload []byte) []byte {

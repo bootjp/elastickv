@@ -91,11 +91,13 @@ func TestEngineStoragePipelineProposalReservationPrecedesCopy(t *testing.T) {
 
 func TestEnginePendingProposalDoesNotRetainInputPayload(t *testing.T) {
 	e := &Engine{pendingProposals: map[uint64]proposalRequest{}}
-	request := proposalRequest{id: 7, payload: []byte("input"), done: make(chan proposalResult, 1)}
+	wire := encodeProposalEnvelope(7, []byte("input"))
+	request := proposalRequest{id: 7, envelope: wire, payload: wire[envelopeHeaderSize:], done: make(chan proposalResult, 1)}
 	e.storePendingProposal(request)
 	stored, ok := e.popPendingProposal(request.id)
 	require.True(t, ok)
 	require.Nil(t, stored.payload)
+	require.Nil(t, stored.envelope)
 	require.Equal(t, request.done, stored.done)
 	require.Equal(t, []byte("input"), request.payload, "owner still encodes its original request copy")
 }

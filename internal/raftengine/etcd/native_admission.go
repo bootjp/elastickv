@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 
@@ -24,7 +25,10 @@ func (e *Engine) RouteV4TrustDigest() [32]byte {
 }
 
 func (e *Engine) ownedNativeProposal(ctx context.Context, data []byte) (proposalRequest, error) {
-	payload := append([]byte(nil), data...)
+	// Copy once under the caller's reservation, outside the RawNode loop.
+	// Binding and proposal digest cover only the body, not the local ID.
+	envelope := encodeProposalEnvelope(0, data)
+	payload := envelope[envelopeHeaderSize:]
 	digest := sha256.Sum256(payload)
 	if e.nativeAdmission != nil {
 		bound, err := e.nativeAdmission.BindProposal(ctx, e.groupID, payload)
@@ -36,7 +40,9 @@ func (e *Engine) ownedNativeProposal(ctx context.Context, data []byte) (proposal
 		}
 		ctx = bound
 	}
-	return proposalRequest{ctx: ctx, id: e.nextID(), payload: payload, payloadDigest: digest,
+	id := e.nextID()
+	binary.BigEndian.PutUint64(envelope[1:envelopeHeaderSize], id)
+	return proposalRequest{ctx: ctx, id: id, envelope: envelope, payload: payload, payloadDigest: digest,
 		done: make(chan proposalResult, 1)}, nil
 }
 
@@ -265,7 +271,8 @@ func disabledVersionCleanupFrame(plain []byte) bool {
 	if len(plain) == 0 {
 		return false
 	}
-	if plain[0] == raftengine.RetireV4SourceBracketOpcode {
+	switch plain[0] {
+	case raftengine.RetireV4SourceBracketOpcode, raftengine.MigrationPromoteFrameOpcode, raftengine.MVCCPromotionFrameOpcode:
 		return true
 	}
 	if plain[0] == raftengine.MVCCHistoryFrameOpcode {

@@ -1,5 +1,11 @@
 package raftengine
 
+// Neither legacy promotion format carries a complete V4 bracket seal.
+const (
+	MigrationPromoteFrameOpcode byte = 0x0b
+	MVCCPromotionFrameOpcode    byte = 0x5e
+)
+
 // MigrationCleanupFrameOpcode prefixes replicated cleanup controls. Keep this
 // shared with the FSM and native proposal admission.
 const MigrationCleanupFrameOpcode byte = 0x0d

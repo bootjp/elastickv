@@ -812,7 +812,7 @@ const (
 	// raftEncodeMigrationPromote carries a target-group range-migration staged
 	// data promotion chunk. Every target voter atomically copies staged MVCC
 	// versions into the live keyspace and removes the promoted staged rows.
-	raftEncodeMigrationPromote byte = 0x0b
+	raftEncodeMigrationPromote byte = raftengine.MigrationPromoteFrameOpcode
 	// raftEncodeTargetReadiness carries the target-local staged-readiness
 	// guard. It must be replicated through the target Raft group before the
 	// migration controller can treat a target as fail-closed for cutover.

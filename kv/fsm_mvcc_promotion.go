@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
-const raftEncodeMVCCPromotion byte = 0x5e
+const raftEncodeMVCCPromotion byte = raftengine.MVCCPromotionFrameOpcode
 
 func MarshalMVCCPromotionPlan(plan store.MVCCPromotionPlan) ([]byte, error) {
 	raw, err := json.Marshal(plan)
