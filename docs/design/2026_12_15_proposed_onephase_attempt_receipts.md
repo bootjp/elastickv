@@ -1,6 +1,7 @@
 # One-phase retry receipts
 
-Status: proposed
+Status: Proposed
+Author: bootjp
 Date: 2026-12-15
 
 ## Failure

@@ -8,6 +8,8 @@ Date: 2026-12-11
 
 Encode the logical key portion of MVCC keys stored in Pebble in a self-terminating format that preserves byte order. All versions of a logical key are contiguous in physical order, so a range scan can seek directly to the next logical key once it resolves the visible version. The change applies to the common store used by RawKV and the adapters. Preserve logical key names, client transaction requests, the HLC, and the time used to evaluate TTL. Within Raft, version the apply rules and history-processing commands that depend on the physical format. Continue to use the Redis logical key index.
 
+The one-phase retry receipt and its group capability gate are specified separately in [One-phase retry receipts](2026_12_15_proposed_onephase_attempt_receipts.md). The TTL-inline capability follows the same group-level compatibility principle. Their rollout and acceptance tests are tracked under their own behavior, in addition to the migration checks below.
+
 The current format, `K || BE64(^ts)`, lets readers separate the key and timestamp by reading from the end. Pebble's bytewise comparison ignores that boundary. For example, the following three keys sort in the order shown.
 
 ```text

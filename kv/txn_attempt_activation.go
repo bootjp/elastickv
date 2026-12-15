@@ -87,7 +87,7 @@ func (g *ShardGroup) RunTxnAttemptActivation(ctx context.Context, group uint64, 
 			bounded, cancel := context.WithTimeout(ctx, probeTimeout)
 			_, err := admittedOperation(bounded, hook, group, AdmissionMaintenance, func(owned context.Context) (struct{}, error) { return struct{}{}, g.activateAttempts(owned, probe) })
 			if err != nil && ctx.Err() == nil {
-				slog.Warn("transaction receipt activation deferred", "group", group, "err", err)
+				slog.Warn("transaction receipt activation deferred", "group_id", group, "error", err)
 			}
 			cancel()
 		}

@@ -6,8 +6,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -145,7 +147,20 @@ func (s *pebbleStore) validateMVCCStartupCut(ctx context.Context, cut MVCCStartu
 	return nil
 }
 
-func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCStartupCut) error {
+func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCStartupCut) (err error) {
+	started := time.Now()
+	phase := "create_candidate"
+	var result MemComparableMigrationResult
+	defer func() {
+		attrs := []any{"group_id", cut.Activation.Group, "source_format", "v1", "destination_format", "v2",
+			"phase", phase, "elapsed", time.Since(started), "rows", result.Rows,
+			"source_bytes", result.SourceBytes, "candidate_bytes", result.CandidateBytes, "applied_index", cut.Commit}
+		if err != nil {
+			slog.Error("MVCC startup migration failed", append(attrs, "error", err)...)
+		} else {
+			slog.Info("MVCC startup migration completed", attrs...)
+		}
+	}()
 	stage, err := makeSiblingTempDir(s.dir, "snapshot-v2")
 	if err != nil {
 		return err
@@ -162,11 +177,13 @@ func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCSt
 	if err != nil {
 		return err
 	}
-	result, err := buildMemComparableCandidate(ctx, s.db, stage, conversion, reseal)
+	phase = "build_candidate"
+	result, err = buildMemComparableCandidate(ctx, s.db, stage, conversion, reseal)
 	if err != nil {
 		return err
 	}
 	if s.protectedMVCC != nil {
+		phase = "seal_protected_evidence"
 		if err := s.sealProtectedMVCCMigration(ctx, stage, cut, result); err != nil {
 			return err
 		}
@@ -177,7 +194,12 @@ func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCSt
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	return s.swapPreparedDB(stage, pebbleMemComparableKeys, nil, nil)
+	phase = "publish_candidate"
+	err = s.swapPreparedDB(stage, pebbleMemComparableKeys, nil, nil)
+	if err == nil {
+		phase = "complete"
+	}
+	return err
 }
 
 func (s *pebbleStore) copyRaftGenerationStamp(candidate string) error {
