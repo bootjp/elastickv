@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"testing"
 
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -21,9 +22,13 @@ func TestV4TransferRejectsUnauthenticatedPage(t *testing.T) {
 	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, v4TestPageAuthority(job, limits, nil))
 		require.NoError(t, err)
+		_, err = target.StageHeader()
+		require.NoError(t, err)
+		before := maps.Clone(dst.memoryEntryScope(tx).staged.controlOverlay)
 		_, err = target.StagePage(raw, sha256.Sum256(raw))
 		require.ErrorIs(t, err, ErrMigrationOwnership)
-		_, err = dst.ReadRaftControlMetadata(tx, job.key('h', 0))
+		require.Equal(t, before, dst.memoryEntryScope(tx).staged.controlOverlay)
+		_, err = dst.ReadRaftControlMetadata(tx, job.key('p', 1))
 		require.ErrorIs(t, err, ErrKeyNotFound)
 		return nil
 	}))
@@ -179,13 +184,16 @@ func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, authority)
 		require.NoError(t, err)
+		_, err = target.StageHeader()
+		require.NoError(t, err)
+		before := maps.Clone(dst.memoryEntryScope(tx).staged.controlOverlay)
 		ack, err := target.StagePage(forged, forgedDigest)
 		require.ErrorIs(t, err, errV4Stream)
 		require.Nil(t, ack)
 		receipts[1] = MigrationV4PageEvidence{Digest: digest, Skipped: []*v4.Cursor{changed.NextCursor}}
 		_, err = target.StagePage(raw, digest)
 		require.ErrorIs(t, err, errV4Stream)
-		require.Empty(t, dst.memoryEntryScope(tx).staged.controlOverlay)
+		require.Equal(t, before, dst.memoryEntryScope(tx).staged.controlOverlay)
 		receipts[1] = MigrationV4PageEvidence{Digest: digest}
 		ack, err = target.StagePage(raw, digest)
 		require.NoError(t, err)

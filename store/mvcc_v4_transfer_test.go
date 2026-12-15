@@ -48,6 +48,10 @@ func TestV4TransferReplay(t *testing.T) {
 					}
 					target, err := OpenMigrationV4Transfer(next, dst, h.TargetGroupID, raw, localLimits, authority)
 					require.NoError(t, err)
+					if seq == 1 && retry == 0 {
+						_, err = target.StageHeader()
+						require.NoError(t, err)
+					}
 					ack, err := target.StagePage(wire, digest)
 					require.NoError(t, err)
 					require.Equal(t, digest[:], ack.PageDigest)
@@ -128,16 +132,23 @@ func TestV4TransferTargetBudgets(t *testing.T) {
 		for _, limits := range []MigrationV4PageLimits{
 			{1, 2, 1024, 2048}, {2, 1, 1024, 2048}, {2, 2, 2*len(key) - 1, 2048}, {2, 2, 1024, len(raw) - 1},
 		} {
-			target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, limits, receipts))
-			require.NoError(t, err)
-			ack, err := target.StagePage(raw, digest)
-			require.ErrorIs(t, err, ErrInvalidExportBudget)
-			require.Nil(t, ack)
-			_, err = dst.ReadRaftControlMetadata(tx, job.key('h', 0))
+			trial := newMVCCStore()
+			require.ErrorIs(t, trial.ApplyRaftEntry(t.Context(), 1, func(ctx context.Context) error {
+				target, err := OpenMigrationV4Transfer(ctx, trial, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, limits, receipts))
+				require.NoError(t, err)
+				_, err = target.StageHeader()
+				require.NoError(t, err)
+				ack, err := target.StagePage(raw, digest)
+				require.Nil(t, ack)
+				return err
+			}), ErrInvalidExportBudget)
+			_, err := trial.ReadRaftControlMetadata(t.Context(), job.key('h', 0))
 			require.ErrorIs(t, err, ErrKeyNotFound)
 		}
 		exact := MigrationV4PageLimits{2, 2, 2 * len(key), len(raw)}
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, exact, receipts))
+		require.NoError(t, err)
+		_, err = target.StageHeader()
 		require.NoError(t, err)
 		_, err = target.StagePage(raw, digest)
 		return err

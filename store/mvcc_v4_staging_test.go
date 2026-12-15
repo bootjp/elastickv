@@ -404,7 +404,10 @@ func TestV4EncryptedRestartAndScanOrder(t *testing.T) {
 				}
 				_, err = v.latestRecord(route, keys[0])
 				require.ErrorIs(t, err, ErrKeyNotFound)
-				require.NoError(t, st.DeleteRaftControlMetadata(tx, s.key('p', 1)))
+				// Simulate a missing page below the typed metadata guard.
+				physical, err := raftControlKey(s.key('p', 1))
+				require.NoError(t, err)
+				require.NoError(t, target.raftEntryScopeFrom(tx).writeControlMetadata(physical, nil, true))
 				_, err = s.openPrivateView(tx, st)
 				require.Error(t, err)
 				return nil

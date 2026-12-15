@@ -45,6 +45,70 @@ func v4MetadataKey(job []byte, kind byte, seq uint64) []byte {
 
 var errV4Stream = errors.New("store: inconsistent migration v4 stream")
 
+// StageHeader reserves this target slot before any pages arrive. The caller
+// may acknowledge the digest only after the enclosing Raft entry commits.
+func (t *MigrationV4Transfer) StageHeader() ([sha256.Size]byte, error) {
+	if t.source != nil {
+		return [sha256.Size]byte{}, ErrMigrationOwnership
+	}
+	if v4IndexedScope(t.ctx, t.st) == nil {
+		return [sha256.Size]byte{}, ErrRaftControlScopeRequired
+	}
+	s := t.job
+	limits, err := s.authenticateProfile(t.ctx, t.authority.PageProfile)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	if err := s.reserveHeader(t.ctx, t.st, limits); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return s.headerDigest, nil
+}
+
+func (s *v4Staging) reserveHeader(ctx context.Context, st RaftControlMetadataStore, limits MigrationV4PageLimits) error {
+	header, err := readV4Metadata(ctx, st, s.key('h', 0))
+	if err == nil {
+		stored, err := s.readProfile(ctx, st)
+		if err != nil {
+			return err
+		}
+		if !s.matchesHeader(header) || limits != stored {
+			return errV4Stream
+		}
+		last, count, err := s.progress(ctx, st)
+		if err != nil {
+			return err
+		}
+		return stageV4Metadata(ctx, st, s.key('n', 0), v4Progress(last, count))
+	}
+	if !errors.Is(err, ErrKeyNotFound) {
+		return err
+	}
+	return s.createHeader(ctx, st, limits)
+}
+
+func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStore, limits MigrationV4PageLimits) error {
+	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0)} {
+		if _, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {
+			return errors.Join(errV4Stream, err)
+		}
+	}
+	budget, err := v4AdmissionBudget(ctx, st, true)
+	if err != nil {
+		return err
+	}
+	budget.add(len(s.key('h', 0)), len(s.header))
+	budget.add(len(s.key('l', 0)), v4ProfileBytes)
+	budget.add(len(s.key('n', 0)), v4ProgressBytes)
+	if err := budget.stage(ctx, st); err != nil {
+		return err
+	}
+	if err := s.stageProfile(ctx, st, limits); err != nil {
+		return err
+	}
+	return stageV4Metadata(ctx, st, s.key('n', 0), v4Progress(0, 0))
+}
+
 func (s *v4Staging) stageBoundedPage(ctx context.Context, st RaftControlMetadataStore, raw []byte, sourceDigest [32]byte, profile v4PageProfile, authenticated v4SourcePageEvidence) (*v4.PageAck, error) {
 	if v4IndexedScope(ctx, st) == nil {
 		return nil, ErrRaftControlScopeRequired
@@ -211,7 +275,7 @@ func (s *v4Staging) progress(ctx context.Context, st RaftControlMetadataStore) (
 	if err != nil {
 		return 0, 0, err
 	}
-	if len(b) != v4ProgressBytes || binary.BigEndian.Uint64(b) == 0 || binary.BigEndian.Uint64(b[v4SequenceBytes:]) > binary.BigEndian.Uint64(b) {
+	if len(b) != v4ProgressBytes || binary.BigEndian.Uint64(b[v4SequenceBytes:]) > binary.BigEndian.Uint64(b) {
 		return 0, 0, errV4Stream
 	}
 	return binary.BigEndian.Uint64(b), binary.BigEndian.Uint64(b[v4SequenceBytes:]), nil
@@ -406,7 +470,10 @@ func readV4Metadata(ctx context.Context, st RaftControlMetadataStore, key []byte
 	return value, errors.Wrap(err, "read migration v4 metadata")
 }
 
+type v4MetadataScope struct{}
+
 func stageV4Metadata(ctx context.Context, st RaftControlMetadataStore, key, value []byte) error {
+	ctx = context.WithValue(ctx, v4MetadataScope{}, true)
 	return errors.Wrap(st.StageRaftControlMetadata(ctx, key, value), "stage migration v4 metadata")
 }
 

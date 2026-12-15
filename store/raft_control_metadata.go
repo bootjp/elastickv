@@ -110,12 +110,22 @@ func raftControlKey(key []byte) ([]byte, error) {
 	return append([]byte(RaftControlMetadataPrefix), key...), nil
 }
 
-func validateRaftControlStage(ctx context.Context, key, value []byte) error {
+func validateV4ControlStage(ctx context.Context, key []byte) error {
+	if (bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/"))) && ctx.Value(v4MetadataScope{}) != true {
+		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
 	if bytes.Equal(key, []byte(v4ControlBudgetKey)) {
 		return errors.WithStack(ErrInvalidExportBudget)
 	}
 	if isV4ParticipantKey(key) {
 		return errors.WithStack(errV4ParticipantEvidence)
+	}
+	return nil
+}
+
+func validateRaftControlStage(ctx context.Context, key, value []byte) error {
+	if err := validateV4ControlStage(ctx, key); err != nil {
+		return err
 	}
 	if isMVCCHistoryControlKey(key) {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)

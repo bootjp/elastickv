@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"testing"
 
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -46,11 +47,14 @@ func TestV4ManifestOversizedRawPage(t *testing.T) {
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, auth)
 		require.NoError(t, err)
+		_, err = target.StageHeader()
+		require.NoError(t, err)
+		before := maps.Clone(dst.memoryEntryScope(tx).staged.controlOverlay)
 		ack, err := target.StagePage(raw, digest)
 		require.ErrorIs(t, err, ErrInvalidExportBudget)
 		require.Nil(t, ack)
 		require.Zero(t, calls)
-		require.Empty(t, dst.memoryEntryScope(tx).staged.controlOverlay)
+		require.Equal(t, before, dst.memoryEntryScope(tx).staged.controlOverlay)
 		return nil
 	}))
 }
@@ -98,10 +102,13 @@ func requireManifestBudgetRejection(t *testing.T, limits MigrationV4PageLimits, 
 	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
 		session, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, auth)
 		require.NoError(t, err)
+		_, err = session.StageHeader()
+		require.NoError(t, err)
+		before := maps.Clone(dst.memoryEntryScope(tx).staged.controlOverlay)
 		ack, err := session.StagePage(raw, sha256.Sum256(raw))
 		require.ErrorIs(t, err, ErrInvalidExportBudget)
 		require.Nil(t, ack)
-		require.Empty(t, dst.memoryEntryScope(tx).staged.controlOverlay)
+		require.Equal(t, before, dst.memoryEntryScope(tx).staged.controlOverlay)
 		return nil
 	}))
 }
@@ -156,6 +163,9 @@ func TestV4ManifestOrdinaryTransfer(t *testing.T) {
 		require.ErrorIs(t, err, ErrMigrationOwnership)
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, profile, auth)
 		require.NoError(t, err)
+		_, err = target.StageHeader()
+		require.NoError(t, err)
+		before := dst.raftEntryScopeFrom(tx).batch.Len()
 		var forged v4.Page
 		require.NoError(t, testV4Codec.DecodePage(pages[0], &forged))
 		forged.OrderedEvents.Events[0].RawKey = []byte("p")
@@ -168,7 +178,8 @@ func TestV4ManifestOrdinaryTransfer(t *testing.T) {
 		_, err = target.StagePage(wire, receipts[1].Digest)
 		require.ErrorIs(t, err, errV4Stream)
 		receipts[1] = prev
-		_, err = dst.ReadRaftControlMetadata(tx, job.key('h', 0))
+		require.Equal(t, before, dst.raftEntryScopeFrom(tx).batch.Len())
+		_, err = dst.ReadRaftControlMetadata(tx, job.key('p', 1))
 		require.ErrorIs(t, err, ErrKeyNotFound)
 		for _, page := range pages {
 			digest := sha256.Sum256(page)

@@ -154,9 +154,16 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 	if len(raw) > maxSnapshotValueSize-sha256.Size {
 		return nil, ErrValueTooLarge
 	}
-	// Resolve the durable profile, or authenticate the profile for page one
-	// of a new stream, before hashing or decoding the untrusted page.
-	limits, first, err := s.admissionProfile(t.ctx, t.st, 1, t.authority.PageProfile)
+	// Never infer an opening from the first page. The prior Raft entry
+	// fixes the authenticated header and its resource limits.
+	header, err := readV4Metadata(t.ctx, t.st, s.key('h', 0))
+	if err != nil {
+		return nil, err
+	}
+	if !s.matchesHeader(header) {
+		return nil, errV4Stream
+	}
+	limits, err := s.readProfile(t.ctx, t.st)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +172,7 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 		return nil, err
 	}
 	ack := &v4.PageAck{HeaderDigest: page.HeaderDigest, Sequence: page.Sequence, PageDigest: digest[:]}
-	count, replay, err := t.resumeProjectedPage(page, raw, digest, first)
+	count, replay, err := t.resumeProjectedPage(page, raw, digest)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +182,7 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 	if err := t.verifyProjectedEvidence(page, digest, limits); err != nil {
 		return nil, err
 	}
-	if err := s.appendPage(t.ctx, t.st, page, raw, digest, count, first, limits); err != nil {
+	if err := s.appendPage(t.ctx, t.st, page, raw, digest, count, false, limits); err != nil {
 		return nil, err
 	}
 	return ack, nil
@@ -198,13 +205,7 @@ func (s *v4Staging) decodeIncomingPage(raw []byte, digest [sha256.Size]byte, lim
 	return page, s.validateProjectedPage(page)
 }
 
-func (t *MigrationV4Transfer) resumeProjectedPage(page *v4.Page, raw []byte, digest [sha256.Size]byte, first bool) (uint64, bool, error) {
-	if first {
-		if page.Sequence != 1 {
-			return 0, false, errV4Stream
-		}
-		return 0, false, nil
-	}
+func (t *MigrationV4Transfer) resumeProjectedPage(page *v4.Page, raw []byte, digest [sha256.Size]byte) (uint64, bool, error) {
 	s := t.job
 	last, count, err := s.progress(t.ctx, t.st)
 	if err != nil {
@@ -215,6 +216,9 @@ func (t *MigrationV4Transfer) resumeProjectedPage(page *v4.Page, raw []byte, dig
 	}
 	if page.Sequence-1 != last {
 		return 0, false, errV4Stream
+	}
+	if last == 0 {
+		return 0, false, nil
 	}
 	prev, err := s.readProjectedPage(t.ctx, t.st, last)
 	if err != nil {
