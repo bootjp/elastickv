@@ -42,6 +42,12 @@ func txnAttemptReceiptIdentity(primary []byte) []byte {
 	if key := store.ExtractLegacyListUserKeyFromDelta(primary); key != nil {
 		return key
 	}
+	// DynamoDB routes all items in a table together, but an attempt belongs
+	// to one item and generation. A table-wide receipt creates false OCC
+	// conflicts and can make an unrelated retry outcome-unknown.
+	if bytes.HasPrefix(primary, dynamoItemPrefixBytes) {
+		return primary
+	}
 	return normalizeRouteKey(primary)
 }
 

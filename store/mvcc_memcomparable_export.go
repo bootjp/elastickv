@@ -15,7 +15,7 @@ func (s *pebbleStore) exportMemComparableVersions(ctx context.Context, opts Expo
 		return ExportVersionsResult{}, err
 	}
 	if pos.hasKey && !pos.logical {
-		return ExportVersionsResult{}, errExportOrderChanged
+		return ExportVersionsResult{}, ErrExportOrderChanged
 	}
 	if err := validateExportCursorRange(opts, pos); err != nil {
 		return ExportVersionsResult{}, err

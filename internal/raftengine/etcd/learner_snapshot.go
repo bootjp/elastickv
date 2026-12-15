@@ -67,7 +67,11 @@ func (e *Engine) reloadLearnerSnapshotDemand() error {
 		return nil
 	}
 	status := e.rawNode.BasicStatus()
-	if status.RaftState != etcdraft.StateLeader || status.GetTerm() == e.learnerRequestTerm {
+	if status.RaftState != etcdraft.StateLeader {
+		return nil
+	}
+	now := time.Now()
+	if status.GetTerm() == e.learnerRequestTerm && now.Sub(e.learnerRequestRefresh) < time.Second {
 		return nil
 	}
 	aware, ok := e.fsm.(raftengine.LearnerSnapshotConfigurationAware)
@@ -78,10 +82,24 @@ func (e *Engine) reloadLearnerSnapshotDemand() error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	e.learnerRequests = requests
+	e.replaceLearnerSnapshotRequests(requests)
 	e.recordLearnerSnapshotDemand(requests)
 	e.learnerRequestTerm = status.GetTerm()
+	e.learnerRequestRefresh = now
 	return nil
+}
+
+func (e *Engine) replaceLearnerSnapshotRequests(requests []raftengine.LearnerSnapshotRequest) {
+	for _, old := range e.learnerRequests {
+		if slices.ContainsFunc(requests, func(next raftengine.LearnerSnapshotRequest) bool {
+			return next.Peer == old.Peer && next.Participation == old.Participation
+		}) {
+			continue
+		}
+		delete(e.snapshotDemandByPeer, old.Peer)
+		delete(e.learnerSnapshotSends, old.Peer)
+	}
+	e.learnerRequests = requests
 }
 
 func (e *Engine) recordLearnerSnapshotDemand(requests []raftengine.LearnerSnapshotRequest) {

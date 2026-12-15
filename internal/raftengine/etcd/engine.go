@@ -591,25 +591,26 @@ type Engine struct {
 	leaderAcquiredCbsMu sync.Mutex
 	leaderAcquiredCbs   []leaderAcquiredSlot
 
-	pendingProposals     map[uint64]proposalRequest
-	pendingReads         map[uint64]readRequest
-	pendingReadBatches   map[uint64]*readIndexBatch
-	pendingConfigs       map[uint64]adminRequest
-	snapshotInFlight     bool
-	snapshotRosterMu     sync.Mutex // Pairs synchronous MemoryStorage publication with its roster.
-	snapshotRoster       retainedSnapshotRoster
-	snapshotMemberSince  map[uint64]uint64 // Retained for current members added after the snapshot base.
-	snapshotDemandByPeer map[uint64]uint64 // Minimum snapshot index required by each pending recipient.
-	snapshotAttempts     map[uint64]snapshotDispatchAttempt
-	nextSnapshotAttempt  uint64
-	learnerRequestTerm   uint64
-	learnerRequests      []raftengine.LearnerSnapshotRequest
-	learnerSnapshotSends map[uint64]learnerSnapshotSend // Retry timing is scoped to the leader term and learner participation.
-	snapshotRetryAt      time.Time
-	snapshotTerm         uint64
-	snapshotSendContext  context.Context
-	snapshotSendCancel   context.CancelFunc
-	dispatchFn           func(context.Context, dispatchRequest) error
+	pendingProposals      map[uint64]proposalRequest
+	pendingReads          map[uint64]readRequest
+	pendingReadBatches    map[uint64]*readIndexBatch
+	pendingConfigs        map[uint64]adminRequest
+	snapshotInFlight      bool
+	snapshotRosterMu      sync.Mutex // Pairs synchronous MemoryStorage publication with its roster.
+	snapshotRoster        retainedSnapshotRoster
+	snapshotMemberSince   map[uint64]uint64 // Retained for current members added after the snapshot base.
+	snapshotDemandByPeer  map[uint64]uint64 // Minimum snapshot index required by each pending recipient.
+	snapshotAttempts      map[uint64]snapshotDispatchAttempt
+	nextSnapshotAttempt   uint64
+	learnerRequestTerm    uint64
+	learnerRequests       []raftengine.LearnerSnapshotRequest
+	learnerRequestRefresh time.Time
+	learnerSnapshotSends  map[uint64]learnerSnapshotSend // Retry timing is scoped to the leader term and learner participation.
+	snapshotRetryAt       time.Time
+	snapshotTerm          uint64
+	snapshotSendContext   context.Context
+	snapshotSendCancel    context.CancelFunc
+	dispatchFn            func(context.Context, dispatchRequest) error
 }
 
 type adminAction byte
