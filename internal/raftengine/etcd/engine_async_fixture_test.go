@@ -420,7 +420,7 @@ type asyncStorageRuntimeFactory func(*testing.T, *asyncStorageFSM, *asyncStorage
 
 func runEngineHeldUserSaveScenario(t *testing.T, factory asyncStorageRuntimeFactory) {
 	t.Helper()
-	baseline, payload := []byte("durable-leader-baseline"), []byte("gated-user-entry")
+	baseline, payload := []byte("durable-leader-baseline"), []byte("user-entry-held-at-save")
 	gate := &asyncStorageSaveGate{
 		payload: payload, entered: make(chan uint64, 1),
 		release: make(chan struct{}), saved: make(chan struct{}),

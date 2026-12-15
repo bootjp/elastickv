@@ -27,7 +27,7 @@ func TestProtectedLearnerSnapshotUsesOwnedGrantAtNativeStep(t *testing.T) {
 			_, _ = stream.CloseAndRecv()
 			return err
 		}
-		if err := stream.Send(&pb.EtcdRaftSnapshotChunk{Chunk: []byte("snapshot bytes"), Final: true}); err != nil {
+		if err := stream.Send(&pb.EtcdRaftSnapshotChunk{Chunk: []byte{0, 0, 0, 0}, Final: true}); err != nil {
 			_, _ = stream.CloseAndRecv()
 			return err
 		}
@@ -40,6 +40,7 @@ func TestProtectedLearnerSnapshotUsesOwnedGrantAtNativeStep(t *testing.T) {
 	require.NoError(t, send(10, 1))
 	require.Len(t, protectedTestQueue(e, raftpb.MsgSnap), 1)
 	consumeProtectedTestStep(t, e, raftpb.MsgSnap)
+	require.EqualValues(t, 10, e.AppliedIndex())
 	require.Equal(t, uint64(2), e.lastLeaderContactFrom)
 	require.Error(t, send(9, 1))
 	require.Empty(t, protectedTestQueue(e, raftpb.MsgSnap))

@@ -63,7 +63,7 @@ func TestEnginePipelineThreeVoterInlineSnapshotNormalizesBeforeRestore(t *testin
 		}
 	})
 	c.dropThird = true
-	index := c.propose(t, []byte("genuine-native-inline-snapshot-prefix"))
+	index := c.propose(t, []byte("inline-snapshot-prefix"))
 	c.pumpUntil(t, func() bool { first, _ := c.nodes[0].engine.storage.FirstIndex(); return first > index }, "source checkpoint compaction")
 	c.gates[2].minimum.Store(index)
 	c.dropThird = false

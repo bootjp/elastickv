@@ -85,6 +85,7 @@ func openProtectedQueueFixture(t *testing.T, waiting bool) (*Engine, *peersessio
 	}
 	owner, clientOwner := makeOwner(local), makeOwner(remote)
 	e := identityElectionEngine(t, 1)
+	e.dataDir = t.TempDir()
 	e.fsmSnapDir = t.TempDir()
 	e.protectedStepCh = make(chan protectedStep, 8)
 	e.protectedPriorityStepCh = make(chan protectedStep, 8)
@@ -148,7 +149,7 @@ func TestProtectedQueueRevocation(t *testing.T) {
 					stream, err = client.SendSnapshot(ctx)
 					require.NoError(t, err)
 					require.NoError(t, stream.Send(&pb.EtcdRaftSnapshotChunk{Metadata: raw}))
-					require.NoError(t, stream.Send(&pb.EtcdRaftSnapshotChunk{Chunk: []byte("snapshot bytes"), Final: true}))
+					require.NoError(t, stream.Send(&pb.EtcdRaftSnapshotChunk{Chunk: []byte{0, 0, 0, 0}, Final: true}))
 					_, err = stream.CloseAndRecv()
 				}
 				require.NoError(t, err)
@@ -159,18 +160,26 @@ func TestProtectedQueueRevocation(t *testing.T) {
 				}
 				consumeProtectedTestStep(t, e, msg.GetType())
 				if revoke {
-					require.Zero(t, e.lastLeaderContactFrom)
-					require.Equal(t, uint64(1), e.rawNode.BasicStatus().GetCommit())
-					if mode == "snapshot" {
-						_, err := os.Stat(fsmSnapPath(e.fsmSnapDir, 10))
-						require.ErrorIs(t, err, os.ErrNotExist)
-						require.Empty(t, e.protectedReceivedFSMSnaps)
-					}
+					assertRevokedStep(t, e, msg)
 				} else {
 					require.Equal(t, uint64(2), e.lastLeaderContactFrom)
+					if mode == "snapshot" {
+						require.EqualValues(t, 10, e.AppliedIndex())
+					}
 				}
 			})
 		}
+	}
+}
+
+func assertRevokedStep(t *testing.T, e *Engine, msg *raftpb.Message) {
+	t.Helper()
+	require.Zero(t, e.lastLeaderContactFrom)
+	require.Equal(t, uint64(1), e.rawNode.BasicStatus().GetCommit())
+	if msg.GetType() == raftpb.MsgSnap {
+		_, err := os.Stat(fsmSnapPath(e.fsmSnapDir, msg.GetSnapshot().GetMetadata().GetIndex()))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.Empty(t, e.protectedReceivedFSMSnaps)
 	}
 }
 

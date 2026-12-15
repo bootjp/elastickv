@@ -5,12 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/pebble/v2"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
@@ -104,12 +106,12 @@ func TestPipelineCheckpointMarkerSync(t *testing.T) {
 				require.Equal(t, cut, index)
 				metrics, ok := st.(interface{ Metrics() *pebble.Metrics })
 				require.True(t, ok)
-				syncs := func() uint64 {
+				syncs := func(t require.TestingT) uint64 {
 					var metric dto.Metric
 					require.NoError(t, metrics.Metrics().LogWriter.FsyncLatency.Write(&metric))
 					return metric.GetHistogram().GetSampleCount()
 				}
-				before := syncs()
+				before := syncs(t)
 				plan, err := e.newPipelineSnapshotPlan(nil)
 				require.NoError(t, err)
 				defer e.retirePipelineSnapshot(plan)
@@ -137,7 +139,7 @@ func TestPipelineCheckpointMarkerSync(t *testing.T) {
 						require.True(t, plan.deferred)
 						require.Nil(t, plan.snapshot)
 						require.Nil(t, plan.lease.snapshot)
-						require.Equal(t, before, syncs())
+						require.Equal(t, before, syncs(t))
 						return
 					}
 				}
@@ -145,7 +147,10 @@ func TestPipelineCheckpointMarkerSync(t *testing.T) {
 				require.Equal(t, cut, snapshotIndex(plan.snapshot))
 				require.NotNil(t, plan.lease.snapshot)
 				require.NoError(t, plan.lease.close())
-				require.EqualValues(t, 1, syncs()-before)
+				// Pebble can wake the Sync waiter before recording the fsync sample.
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					require.EqualValues(c, 1, syncs(c)-before)
+				}, time.Second, time.Millisecond)
 			})
 		}
 	}

@@ -30,7 +30,9 @@ func TestEnginePipelineDeferredSnapshotParticipationChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newPipelineAdmissionFixture(t)
 			e.peerMVCCAuth = receiver
-			e.mvccPeerView.Store(&mvccPeerParticipationView{members: map[uint64]raftengine.LearnerSnapshotRequest{2: request}})
+			e.fsm = &promotionReceiptTestFSM{request: request}
+			conf := &raftpb.ConfState{Voters: []uint64{1, 2}}
+			e.mvccPeerConf.Store(conf)
 			require.NoError(t, e.verifyMVCCPeerPayload(t.Context(), message))
 			p := e.storagePipeline
 			p.persist = &nativeRaftStorage{mvccJournal: &mvccWALJournal{}}
@@ -40,7 +42,8 @@ func TestEnginePipelineDeferredSnapshotParticipationChange(t *testing.T) {
 			require.True(t, e.snapshotTransition.Load())
 
 			// The sender's participation expires before the owner retries Step.
-			e.mvccPeerView.Store(&mvccPeerParticipationView{})
+			e.mvccPeerView.Store(&mvccPeerParticipationView{conf: conf})
+			require.ErrorIs(t, e.verifyMVCCPeerPayload(t.Context(), message), errMVCCPeerParticipation)
 			p.diskOutstanding = 0
 			e.pipelineSnapshotRecoveryPending = tc.recoveryPending
 			consumed, err := e.consumeDeferredPipelineSnapshot()

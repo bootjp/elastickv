@@ -68,15 +68,22 @@ func (s *TestStateMachine) Restore(r io.Reader) error {
 		return err
 	}
 
-	applied := make([][]byte, 0, count)
+	// Grow both the index and each item only as their bytes arrive.
+	applied := make([][]byte, 0)
+	var scratch [4096]byte
 	for range count {
 		var length uint32
 		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
 			return err
 		}
-		item := make([]byte, length)
-		if _, err := io.ReadFull(r, item); err != nil {
-			return err
+		item := make([]byte, 0)
+		for remaining := int64(length); remaining > 0; {
+			chunk := scratch[:min(remaining, int64(len(scratch)))]
+			if _, err := io.ReadFull(r, chunk); err != nil {
+				return err
+			}
+			item = append(item, chunk...)
+			remaining -= int64(len(chunk))
 		}
 		applied = append(applied, item)
 	}
