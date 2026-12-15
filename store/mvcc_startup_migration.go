@@ -188,11 +188,8 @@ func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCSt
 			return err
 		}
 	}
-	if err := s.copyRaftGenerationStamp(stage); err != nil {
+	if err := s.prepareMemComparableCandidateForPublish(ctx, stage); err != nil {
 		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return errors.WithStack(err)
 	}
 	phase = "publish_candidate"
 	err = s.swapPreparedDB(stage, pebbleMemComparableKeys, nil, nil)
@@ -200,6 +197,16 @@ func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCSt
 		phase = "complete"
 	}
 	return err
+}
+
+func (s *pebbleStore) prepareMemComparableCandidateForPublish(ctx context.Context, stage string) error {
+	if err := s.copyRaftGenerationStamp(stage); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	return nil
 }
 
 func (s *pebbleStore) copyRaftGenerationStamp(candidate string) error {
