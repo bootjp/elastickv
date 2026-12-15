@@ -19,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
@@ -110,7 +111,22 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
 	ids := multiEnablementIdentities(t, base)
-	members := startVersionCASStressCluster(t, base, ids)
+	initial := startVersionCASStressCluster(t, base, ids)
+	// The activation worker must publish its certificate before shutdown.
+	leader := multiEnablementLeader(t, initial)
+	activeIndex := leader.runtime.Engine.Status().AppliedIndex
+	require.Eventually(t, func() bool {
+		return leader.runtime.Engine.Status().LastSnapshotIndex >= activeIndex
+	}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
+	multiEnablementStop(t, initial)
+	// Keep the leader's log available for Append while the receiver holds
+	// the snapshot RPC. Only the third voter checkpoints every entry.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "100000")
+	wires := make([]ignoredSnapshotWire, len(ids))
+	for i := range ids {
+		ids[i].protectedStreamInterceptor = wires[i].intercept
+	}
+	members := multiEnablementStart(t, base, ids, true)
 	defer multiEnablementStop(t, members)
 	a := multiEnablementLeader(t, members)
 	var ai int
@@ -120,20 +136,18 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 		}
 	}
 	bi := (ai + 1) % len(members)
-	// The bootstrap fixture checkpoints every index. Use the ordinary cadence
-	// on B so local creation of S.fsm cannot collide with the received S.fsm.
-	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "")
+	ci := (ai + 2) % len(members)
 	cfg, err := a.runtime.Engine.Configuration(t.Context())
 	require.NoError(t, err)
-	multiEnablementStop(t, []*multiEnablementProcess{members[bi]})
-	wire := &ignoredSnapshotWire{
-		appendRelease: make(chan struct{}), bodyEntered: make(chan struct{}), bodyRelease: make(chan struct{}),
-		enqueued: make(chan struct{}), otherSnapshots: make(chan struct{}),
-	}
+	multiEnablementStop(t, []*multiEnablementProcess{members[ci]})
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	members[ci] = multiEnablementStartMember(t, base, ids[ci], cfg.Servers, true)
+	require.Eventually(t, members[ci].runtime.PublicReady, bootstrapE2EWaitTimeout, time.Millisecond)
+	wire := &wires[bi]
+	wire.appendRelease, wire.bodyEntered, wire.bodyRelease = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	wire.enqueued, wire.otherSnapshots = make(chan struct{}), make(chan struct{})
 	defer close(wire.otherSnapshots)
-	ids[bi].protectedStreamInterceptor = wire.intercept
-	b := multiEnablementStartMember(t, base, ids[bi], cfg.Servers, true)
-	members[bi] = b
+	b := members[bi]
 	require.Eventually(t, b.runtime.PublicReady, bootstrapE2EWaitTimeout, time.Millisecond)
 	start := b.runtime.Engine.Status()
 	require.Equal(t, raftengine.StateFollower, start.State)
@@ -154,8 +168,8 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 	defer releaseBody()
 	wire.enabled.Store(true)
 	cut := put("checkpoint")
-	require.Eventually(t, func() bool { return a.runtime.Engine.Status().LastSnapshotIndex >= cut }, bootstrapE2EWaitTimeout, time.Millisecond)
-	source, exists, err := etcd.OpenPersistedSnapshotExport(ids[ai].dir)
+	require.Eventually(t, func() bool { return members[ci].runtime.Engine.Status().LastSnapshotIndex >= cut }, bootstrapE2EWaitTimeout, time.Millisecond)
+	source, exists, err := etcd.OpenPersistedSnapshotExport(ids[ci].dir)
 	require.NoError(t, err)
 	require.True(t, exists)
 	defer func() { require.NoError(t, source.Close()) }()
@@ -167,7 +181,7 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, body.Bytes())
 
-	// A separate transfer of the leader's exact WAL-valid checkpoint allows
+	// A separate transfer of the third voter's WAL-valid checkpoint allows
 	// native Append to progress independently of the slow snapshot stream.
 	remote := ids[bi].config.Local
 	transport := etcd.NewGRPCTransport([]etcd.Peer{{ID: ids[bi].id, NodeID: remote.Member, Address: remote.Address}})
@@ -198,6 +212,11 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 	}
 	require.Less(t, b.runtime.Engine.Status().AppliedIndex, meta.Index)
 	releaseAppend()
+	// Verify that B catches up by Append with the snapshot body still blocked.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		s := b.runtime.Engine.Status()
+		require.GreaterOrEqual(c, s.AppliedIndex, meta.Index, "follower: %+v leader: %+v", s, a.runtime.Engine.Status())
+	}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 	put("past checkpoint")
 	multiEnablementReplicatedRead(t, b, key, "past checkpoint")
 	require.Eventually(t, func() bool {
