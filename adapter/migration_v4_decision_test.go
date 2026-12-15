@@ -5,6 +5,7 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,7 @@ func TestMigrationV4PrepareCatalog(t *testing.T) {
 	cut, err := pinnedPrepareCut(ctx, catalog, snapshot, j.JobID)
 	require.NoError(t, err)
 	require.Nil(t, cut.Decision)
+	checkPrepareCatalogPin(t, db, catalog, j.JobID)
 	snapshot.Routes = append(snapshot.Routes, distribution.RouteDescriptor{RouteID: 99, Start: r.Start, End: r.End})
 	_, err = pinnedPrepareCut(ctx, catalog, snapshot, j.JobID)
 	require.ErrorIs(t, err, errV4Authority)
@@ -76,4 +78,23 @@ func TestMigrationV4PrepareCatalog(t *testing.T) {
 	require.NoError(t, db.PutAt(ctx, versionKey, distribution.EncodeCatalogVersion(j.FenceCatalogVersion+1), 6, 0))
 	_, err = reopened.ReadV4PrepareCutAt(ctx, j.JobID, 6)
 	require.ErrorIs(t, err, distribution.ErrCatalogSplitJobConflict)
+}
+
+func checkPrepareCatalogPin(t *testing.T, db store.MVCCStore, catalog *distribution.CatalogStore, job uint64) {
+	t.Helper()
+	coord := &ownershipCatalogCoordinator{distributionCoordinatorStub: newDistributionCoordinatorStub(db, true)}
+	s := &DistributionServer{catalog: catalog, coordinator: coord}
+	_, _, err := s.committedV4PrepareCut(t.Context(), job)
+	require.ErrorIs(t, err, store.ErrNotSupported)
+	s.readTracker = kv.NewActiveTimestampTracker()
+	idle := s.readTracker.Oldest()
+	cut, release, err := s.committedV4PrepareCut(t.Context(), job)
+	require.NoError(t, err)
+	require.Equal(t, cut.ReadTS, s.readTracker.Oldest())
+	release()
+	require.Equal(t, idle, s.readTracker.Oldest())
+	_, _, err = s.committedV4PrepareCut(t.Context(), job+1)
+	require.Error(t, err)
+	require.Equal(t, idle, s.readTracker.Oldest())
+	require.Equal(t, 2, coord.reads)
 }

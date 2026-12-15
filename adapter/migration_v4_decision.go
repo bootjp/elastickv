@@ -10,12 +10,20 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-func (s *DistributionServer) committedV4PrepareCut(ctx context.Context, job uint64) (distribution.V4PrepareCut, error) {
-	snapshot, err := s.loadCommittedMigrationCatalog(ctx)
-	if err != nil {
-		return distribution.V4PrepareCut{}, err
+func (s *DistributionServer) committedV4PrepareCut(ctx context.Context, job uint64) (distribution.V4PrepareCut, func(), error) {
+	if s.readTracker == nil {
+		return distribution.V4PrepareCut{}, nil, errors.WithStack(store.ErrNotSupported)
 	}
-	return pinnedPrepareCut(ctx, s.catalog, snapshot, job)
+	snapshot, release, err := s.loadCommittedMigrationPartitionCatalog(ctx)
+	if err != nil {
+		return distribution.V4PrepareCut{}, nil, err
+	}
+	cut, err := pinnedPrepareCut(ctx, s.catalog, snapshot, job)
+	if err != nil {
+		release()
+		return distribution.V4PrepareCut{}, nil, err
+	}
+	return cut, release, nil
 }
 
 func pinnedPrepareCut(ctx context.Context, catalog *distribution.CatalogStore, snapshot distribution.CatalogSnapshot, job uint64) (distribution.V4PrepareCut, error) {
@@ -36,10 +44,11 @@ func (s *DistributionServer) RecordV4PreparePair(ctx context.Context, job uint64
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	c, err := s.committedV4PrepareCut(ctx, job)
+	c, release, err := s.committedV4PrepareCut(ctx, job)
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	defer release()
 	op, err := preparePairOperation(c, d)
 	if err != nil || op == nil {
 		return err
@@ -69,9 +78,13 @@ func preparePairOperation(c distribution.V4PrepareCut, d store.V4PrepareDecision
 // RecoverV4PreparePair verifies the catalog witness against fresh local
 // snapshots. A successful read cannot replace revalidation at indexed apply.
 func (s *DistributionServer) RecoverV4PreparePair(ctx context.Context, job uint64, attempt [32]byte, source, target store.V4PreparedReader) (store.MVCCHistoryHold, store.MVCCHistoryHold, error) {
-	c, err := s.committedV4PrepareCut(ctx, job)
-	if err != nil || c.Decision == nil || c.Decision.Attempt != attempt {
+	c, release, err := s.committedV4PrepareCut(ctx, job)
+	if err != nil {
 		return store.MVCCHistoryHold{}, store.MVCCHistoryHold{}, errors.Join(distribution.ErrCatalogSplitJobConflict, err)
+	}
+	release() // The decoded decision owns its data. Never pin the root across participant reads.
+	if c.Decision == nil || c.Decision.Attempt != attempt {
+		return store.MVCCHistoryHold{}, store.MVCCHistoryHold{}, errors.WithStack(distribution.ErrCatalogSplitJobConflict)
 	}
 	left, right, err := c.Decision.RecoverV4Holds(ctx, source, target)
 	return left, right, errors.Wrapf(err, "recover migration job %d prepare pair", job)
