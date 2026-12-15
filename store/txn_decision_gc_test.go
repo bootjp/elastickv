@@ -122,7 +122,7 @@ func txnDecisionGCDiskTrial(t *testing.T, reclaim bool) txnDecisionGCDiskReport 
 	}
 	compactInternalRecordTrial(t, st)
 	require.NoError(t, st.Close())
-	report := txnDecisionGCDiskReport{compacted: measureInternalRecordTrial(t, st)}
+	report := txnDecisionGCDiskReport{compacted: measureInternalRecordTrial(t, st, dir)}
 	reopened, err := NewPebbleStore(dir)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
@@ -158,7 +158,7 @@ func txnDecisionGCDiskTrial(t *testing.T, reclaim bool) txnDecisionGCDiskReport 
 	}, 5*time.Second, 25*time.Millisecond)
 	live := reopenedPebble.db.Metrics().Total().TablesSize
 	require.NoError(t, reopenedPebble.Close())
-	report.reopened = measureInternalRecordTrial(t, reopenedPebble)
+	report.reopened = measureInternalRecordTrial(t, reopenedPebble, dir)
 	require.EqualValues(t, live, report.reopened.SST)
 	return report
 }

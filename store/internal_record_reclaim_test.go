@@ -134,7 +134,7 @@ func runInternalRecordDiskTrial(t *testing.T, count int, reclaim bool) (before, 
 	require.NoError(t, st.ApplyMutationsRaftAt(ctx, records, nil, 1, 2, 1))
 	compactInternalRecordTrial(t, st)
 	require.NoError(t, st.Close())
-	before = measureInternalRecordTrial(t, st)
+	before = measureInternalRecordTrial(t, st, dir)
 
 	st = openInternalRecordTrial(t, dir)
 	for _, rec := range records {
@@ -151,7 +151,7 @@ func runInternalRecordDiskTrial(t *testing.T, count int, reclaim bool) (before, 
 	}
 	compactInternalRecordTrial(t, st)
 	require.NoError(t, st.Close())
-	after = measureInternalRecordTrial(t, st)
+	after = measureInternalRecordTrial(t, st, dir)
 
 	reopened := openInternalRecordTrial(t, dir)
 	val, err := reopened.GetAt(ctx, keep, math.MaxUint64)
@@ -168,11 +168,11 @@ func compactInternalRecordTrial(t *testing.T, st *pebbleStore) {
 	require.NoError(t, st.db.Compact(t.Context(), []byte{0}, []byte{0xff}, false))
 }
 
-func measureInternalRecordTrial(t *testing.T, st *pebbleStore) internalRecordDiskBytes {
+func measureInternalRecordTrial(t *testing.T, st *pebbleStore, dir string) internalRecordDiskBytes {
 	t.Helper()
 	require.True(t, st.db == nil && st.lifecycleLock == nil, "close the Pebble store before measuring disk usage")
 	var result internalRecordDiskBytes
-	require.NoError(t, filepath.WalkDir(st.dir, func(path string, entry fs.DirEntry, err error) error {
+	require.NoError(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}

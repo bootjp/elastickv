@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -213,6 +214,14 @@ func prepareTSOEnablementProfile(t *testing.T) (string, []noderuntime.GroupSpec,
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
 	raw, _ := enablementPeerConfig(t)
+	// The restart subprocess binds this address. Select it before creating
+	// the signed profile so every restart uses the same peer identity.
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "localhost:0")
+	require.NoError(t, err)
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, listener.Close())
+	require.NoError(t, err)
+	raw.Members[0].Address = net.JoinHostPort("localhost", port)
 	raw.Members[0].Groups = []uint64{0, 1}
 	encoded, err := json.Marshal(raw)
 	require.NoError(t, err)
