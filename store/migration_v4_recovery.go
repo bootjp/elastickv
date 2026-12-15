@@ -62,7 +62,14 @@ func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Id
 	if err != nil {
 		return cut, err
 	}
-	return recoverV4Prepared(ctx, v4PinnedMetadata{s, view}, id, job, record.Entry, meta)
+	cut, err = recoverV4Prepared(ctx, v4PinnedMetadata{s, view}, id, job, record.Entry, meta)
+	if err != nil {
+		return V4PreparedCut{}, err
+	}
+	if err := s.verifyV4SourceOwner(view, cut.participant.receipt); err != nil {
+		return V4PreparedCut{}, err
+	}
+	return cut, nil
 }
 
 type v4RecoveryRows interface {

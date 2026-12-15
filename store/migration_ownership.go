@@ -179,7 +179,11 @@ func validOwnershipReceipt(state MigrationOwnershipState, receipt MigrationOwner
 }
 
 func (s *pebbleStore) readMigrationOwnership() ([]MigrationOwnershipState, error) {
-	data, closer, err := s.db.Get(s.keys.meta(migrationOwnershipMetaKeyBytes))
+	return s.readMigrationOwnershipFrom(s.db)
+}
+
+func (s *pebbleStore) readMigrationOwnershipFrom(view pebble.Reader) ([]MigrationOwnershipState, error) {
+	data, closer, err := view.Get(s.keys.meta(migrationOwnershipMetaKeyBytes))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, nil
 	}

@@ -8,7 +8,11 @@ import (
 )
 
 func (s *pebbleStore) readMigrationOwnershipPartitions() (MigrationOwnershipPartitionState, error) {
-	data, closer, err := s.db.Get(s.keys.meta(migrationOwnershipPartitionMetaKey))
+	return s.readMigrationOwnershipPartitionsFrom(s.db)
+}
+
+func (s *pebbleStore) readMigrationOwnershipPartitionsFrom(view pebble.Reader) (MigrationOwnershipPartitionState, error) {
+	data, closer, err := view.Get(s.keys.meta(migrationOwnershipPartitionMetaKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return MigrationOwnershipPartitionState{}, nil
 	}
