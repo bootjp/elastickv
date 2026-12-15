@@ -65,7 +65,7 @@ type MigrationDrainInventory struct {
 
 type MigrationDrainInventoryStore interface {
 	StageMigrationDrainInventory(context.Context, MigrationDrainInventory) error
-	CheckRouteScopedMigrationJobs(context.Context, uint64) error
+	CheckRouteScopedMigrationJobs(context.Context, uint64, [32]byte) error
 }
 
 var _ MigrationDrainInventoryStore = (*pebbleStore)(nil)
@@ -169,7 +169,7 @@ func (inventory MigrationDrainInventory) coversDrainPlan(job MigrationDrainJob) 
 	})
 }
 
-func (s *pebbleStore) CheckRouteScopedMigrationJobs(ctx context.Context, index uint64) error {
+func (s *pebbleStore) CheckRouteScopedMigrationJobs(ctx context.Context, index uint64, fence [32]byte) error {
 	scope := s.raftEntryScopeFrom(ctx)
 	if !validMigrationDrainScope(scope, index) {
 		return errors.WithStack(ErrRaftControlScopeRequired)
@@ -187,6 +187,11 @@ func (s *pebbleStore) CheckRouteScopedMigrationJobs(ctx context.Context, index u
 	}
 	if err := s.checkMigrationDrainCut(ctx, inventory, index); err != nil {
 		return err
+	}
+	// A terminal inventory from a different catalog fence cannot satisfy
+	// the activation approved by the voters and applying learners.
+	if fence == [32]byte{} || inventory.FenceDigest != fence {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "activation drain fence mismatch")
 	}
 	if err := inventory.checkTerminal(); err != nil {
 		return err

@@ -98,7 +98,8 @@ func TestRouteScopedMigrationActivationRejectedBeforeAppend(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, engine.Close()) })
 			before := engine.Status()
 			activation, err := kv.MarshalRouteScopedMigrationActivation(kv.RouteScopedMigrationActivation{
-				Group: 1, Lineage: [16]byte{1}, Attempt: [32]byte{1},
+				DrainFence: [32]byte{2},
+				Group:      1, Lineage: [16]byte{1}, Attempt: [32]byte{1},
 				Configuration:          raftengine.NativeConfiguration{Index: before.ConfigurationIndex, Voters: []uint64{1}},
 				LogicalActivationIndex: 1, Manifest: kv.RouteScopedMigrationManifest(), Authorization: []byte("test"),
 			})

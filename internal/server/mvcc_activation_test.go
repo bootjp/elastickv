@@ -161,7 +161,8 @@ func TestRouteScopedActivationApprovals(t *testing.T) {
 	conf := raftengine.NativeConfiguration{Index: 7, Voters: []uint64{1, 2}, Learners: []uint64{3},
 		Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "a"}, {ID: 2, Address: "b"}, {ID: 3, Address: "c"}}}
 	trust := mvccActivationTrust{Group: 2, Lineage: [16]byte{1}, Members: map[uint64][]byte{}}
-	cmd := kv.RouteScopedMigrationActivation{Group: 2, Lineage: trust.Lineage, Configuration: conf, Attempt: [32]byte{9}, LogicalActivationIndex: 6, Manifest: kv.RouteScopedMigrationManifest()}
+	cmd := kv.RouteScopedMigrationActivation{Group: 2, Lineage: trust.Lineage, Configuration: conf, Attempt: [32]byte{9},
+		DrainFence: [32]byte{2}, LogicalActivationIndex: 6, Manifest: kv.RouteScopedMigrationManifest()}
 	unsigned, err := kv.MarshalRouteScopedMigrationActivation(cmd)
 	require.NoError(t, err)
 	var approvals []mvccActivationApproval
@@ -188,13 +189,15 @@ func TestRouteScopedActivationApprovals(t *testing.T) {
 		require.ErrorIs(t, trust.verifyRouteScopedApprovals(partial, conf, cmd.Attempt, cmd.LogicalActivationIndex), kv.ErrMVCCActivationUnauthorized)
 	}
 	for name, mutate := range map[string]func(*kv.RouteScopedMigrationActivation){
-		"group":              func(c *kv.RouteScopedMigrationActivation) { c.Group++ },
-		"lineage":            func(c *kv.RouteScopedMigrationActivation) { c.Lineage[1]++ },
-		"attempt":            func(c *kv.RouteScopedMigrationActivation) { c.Attempt[1]++ },
-		"logical activation": func(c *kv.RouteScopedMigrationActivation) { c.LogicalActivationIndex++ },
-		"manifest":           func(c *kv.RouteScopedMigrationActivation) { c.Manifest[1]++ },
-		"configuration":      func(c *kv.RouteScopedMigrationActivation) { c.Configuration.Index++ },
-		"joint":              func(c *kv.RouteScopedMigrationActivation) { c.Configuration.VotersOutgoing = []uint64{1} },
+		"group":               func(c *kv.RouteScopedMigrationActivation) { c.Group++ },
+		"lineage":             func(c *kv.RouteScopedMigrationActivation) { c.Lineage[1]++ },
+		"attempt":             func(c *kv.RouteScopedMigrationActivation) { c.Attempt[1]++ },
+		"drain fence":         func(c *kv.RouteScopedMigrationActivation) { c.DrainFence[1]++ },
+		"missing drain fence": func(c *kv.RouteScopedMigrationActivation) { c.DrainFence = [32]byte{} },
+		"logical activation":  func(c *kv.RouteScopedMigrationActivation) { c.LogicalActivationIndex++ },
+		"manifest":            func(c *kv.RouteScopedMigrationActivation) { c.Manifest[1]++ },
+		"configuration":       func(c *kv.RouteScopedMigrationActivation) { c.Configuration.Index++ },
+		"joint":               func(c *kv.RouteScopedMigrationActivation) { c.Configuration.VotersOutgoing = []uint64{1} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := cmd

@@ -263,7 +263,13 @@ therefore requires a distinct activation and wire generation:
 
 - Before activation, drain or durably abort affected jobs. Require fresh
   capability acknowledgements from every voter and applying learner, bound to
-  group, lineage, stable configuration, and the complete rule manifest. Persist
+  group, lineage, stable configuration, logical activation index, attempt,
+  complete rule manifest and the nonzero catalog drain fence digest. Check
+  the signed digest against the inventory at the durable pre-entry cut, even
+  when the job set is empty. A mismatch requires fresh approvals. Matching
+  digests alone do not prove the catalog fence remains held: activation must
+  stay disabled until the replicated reservation prevents intervening jobs,
+  changes of membership and reuse of an earlier attempt. Persist
   the activation index and reader/apply floor. Replay earlier entries with
   their original semantics; reject old affected commands after activation.
   A mixed-version apply set must never interpret one entry under two rules.

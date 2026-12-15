@@ -177,6 +177,7 @@ type RouteScopedMigrationActivation struct {
 	Lineage                [16]byte
 	Configuration          raftengine.NativeConfiguration
 	Attempt                [32]byte
+	DrainFence             [32]byte
 	LogicalActivationIndex uint64
 	Manifest               [32]byte
 	Authorization          []byte
@@ -193,7 +194,7 @@ func stableMigrationConfiguration(conf raftengine.NativeConfiguration) bool {
 }
 
 func MarshalRouteScopedMigrationActivation(cmd RouteScopedMigrationActivation) ([]byte, error) {
-	if cmd.Lineage == [16]byte{} || cmd.Attempt == [32]byte{} || cmd.LogicalActivationIndex == 0 ||
+	if cmd.Lineage == [16]byte{} || cmd.Attempt == [32]byte{} || cmd.DrainFence == [32]byte{} || cmd.LogicalActivationIndex == 0 ||
 		cmd.Manifest != RouteScopedMigrationManifest() || !stableMigrationConfiguration(cmd.Configuration) {
 		return nil, errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
@@ -273,7 +274,7 @@ func (f *kvFSM) CheckRouteScopedMigrationActivation(ctx context.Context, activat
 		BootstrapMetadataReader
 		store.MVCCActivationStore
 		durableBootstrapIndex
-		CheckRouteScopedMigrationJobs(context.Context, uint64) error
+		CheckRouteScopedMigrationJobs(context.Context, uint64, [32]byte) error
 	})
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
@@ -295,5 +296,5 @@ func (f *kvFSM) CheckRouteScopedMigrationActivation(ctx context.Context, activat
 	if err := checkLogicalActivation(ctx, st, activation, applied, policy.Configuration.Index); err != nil {
 		return err
 	}
-	return errors.Wrap(st.CheckRouteScopedMigrationJobs(ctx, f.pendingApplyIdx), "check route-scoped migration jobs")
+	return errors.Wrap(st.CheckRouteScopedMigrationJobs(ctx, f.pendingApplyIdx, activation.DrainFence), "check route-scoped migration jobs")
 }
