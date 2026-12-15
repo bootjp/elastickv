@@ -132,7 +132,9 @@ func TestMigrationV4ManifestTransfer(t *testing.T) {
 				return evidence, nil
 			}
 			dstMeta := testutil.RequireType[store.RaftControlMetadataStore](t, dst)
-			require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, dst).ApplyRaftEntry(ctx, uint64(i+1), func(tx context.Context) error {
+			index := uint64(i+1) * 2
+			stageManifestHeader(t, dst, index-1, d.header.TargetGroupId, header, profile, target)
+			require.NoError(t, testutil.RequireType[store.RaftEntryApplier](t, dst).ApplyRaftEntry(ctx, index, func(tx context.Context) error {
 				session, err := store.OpenMigrationV4Transfer(tx, dstMeta, d.header.TargetGroupId, header, profile, target)
 				require.NoError(t, err)
 				if entry.Family == distribution.MigrationFamilyTxnIntent {
@@ -153,6 +155,20 @@ func TestMigrationV4ManifestTransfer(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, visible)
 	}
+}
+
+func stageManifestHeader(t *testing.T, dst store.MVCCStore, index, group uint64, header []byte, profile store.MigrationV4PageLimits, auth store.MigrationV4TransferAuthority) {
+	t.Helper()
+	meta := testutil.RequireType[store.RaftControlMetadataStore](t, dst)
+	applier := testutil.RequireType[store.RaftEntryApplier](t, dst)
+	require.NoError(t, applier.ApplyRaftEntry(t.Context(), index, func(tx context.Context) error {
+		session, err := store.OpenMigrationV4Transfer(tx, meta, group, header, profile, auth)
+		if err != nil {
+			return err
+		}
+		_, err = session.StageHeader()
+		return err
+	}))
 }
 
 func TestMigrationV4ManifestDecodedS3(t *testing.T) {
@@ -354,7 +370,8 @@ func TestMigrationV4PostCutOtherRouteRetryAfterRestart(t *testing.T) {
 			return session.StageSeal(manifestWire(t, seal))
 		}))
 	}
-	stage(1, page, nil)
+	stageManifestHeader(t, dst, 1, d.header.TargetGroupId, header, profile, auth)
+	stage(2, page, nil)
 	otherKey := s3keys.ObjectManifestKey("a", 1, "o")
 	require.NoError(t, src.PutAt(ctx, otherKey, []byte("other"), 41, 0))
 	require.NoError(t, src.Close())
@@ -368,7 +385,7 @@ func TestMigrationV4PostCutOtherRouteRetryAfterRestart(t *testing.T) {
 	require.Equal(t, manifestWire(t, page), manifestWire(t, gotPage))
 	require.Equal(t, receipt, gotReceipt)
 	require.True(t, proto.Equal(seal, gotSeal))
-	stage(2, gotPage, gotSeal)
+	stage(3, gotPage, gotSeal)
 }
 
 func TestMigrationV4PeerLocalChunkBlobSeal(t *testing.T) {

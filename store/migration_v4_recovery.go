@@ -1,0 +1,117 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+// V4PreparedCut is a local observation, not a decision or promotion grant.
+// The catalog must compare the pair digest against its replicated decision.
+type V4PreparedCut struct{ participant v4SnapshotParticipant }
+
+type V4PreparedReader interface {
+	ReadV4PreparedCut(context.Context, raftbootstrap.Identity, uint64) (V4PreparedCut, error)
+}
+
+type v4PinnedMetadata struct {
+	store *pebbleStore
+	view  pebble.Reader
+}
+
+func (m v4PinnedMetadata) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	body, err := m.store.readMigrationControl(m.view, string(key))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, ErrKeyNotFound
+	}
+	return body, err
+}
+
+// Read every local predicate from the same generation and sequence number.
+// Do not retain a database lock or snapshot across the other group's read.
+func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Identity, job uint64) (cut V4PreparedCut, err error) {
+	if err := s.lockOpenDB(); err != nil {
+		return cut, err
+	}
+	defer s.dbMu.RUnlock()
+	view := s.db.NewSnapshot()
+	defer func() { err = errors.Join(err, view.Close()) }()
+	if err := s.verifyMigrationReaderFloor(view); err != nil {
+		return cut, err
+	}
+	record, err := s.routeRecord(view)
+	if err != nil || record.Entry.Index == 0 {
+		return cut, errors.Join(errV4ParticipantEvidence, err)
+	}
+	meta, err := readPebbleMetadata(formattedSnapshotMetadata{view, s.keys})
+	if err != nil {
+		return cut, err
+	}
+	return recoverV4Prepared(ctx, v4PinnedMetadata{s, view}, id, job, record.Entry, meta)
+}
+
+func recoverV4Prepared(ctx context.Context, rows RaftControlMetadataReader, id raftbootstrap.Identity, job uint64, activation MVCCActivation, meta pebbleSnapshotMetadata) (V4PreparedCut, error) {
+	var p v4SnapshotParticipant
+	if !meta.AppliedIndexPresent {
+		return V4PreparedCut{}, errV4ParticipantEvidence
+	}
+	key := v4ParticipantKey(job)
+	raw, err := rows.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return V4PreparedCut{}, errors.Join(errV4ParticipantEvidence, err)
+	}
+	if err := p.read(key, raw); err != nil {
+		return V4PreparedCut{}, err
+	}
+	if !p.receipt.matchesParticipant(id, job) || p.receipt.Prepare.Activation != activation {
+		return V4PreparedCut{}, errV4ParticipantEvidence
+	}
+	budget, err := rows.ReadRaftControlMetadata(ctx, []byte(v4ControlBudgetKey))
+	if err != nil {
+		return V4PreparedCut{}, errors.Join(errV4ParticipantEvidence, err)
+	}
+	if err := p.readBudget(budget); err != nil {
+		return V4PreparedCut{}, err
+	}
+	marks := MVCCHistoryWatermarks{Pending: meta.PendingMinRetainedTS, Committed: meta.MinRetainedTS}
+	if err := p.verify(ctx, rows, meta.AppliedIndex, marks); err != nil {
+		return V4PreparedCut{}, err
+	}
+	if err := checkV4ParticipantRoster(ctx, rows, id, meta.AppliedIndex, p.receipt.Prepare.Roster); err != nil {
+		return V4PreparedCut{}, err
+	}
+	return V4PreparedCut{participant: p}, nil
+}
+
+// V4PreparedPairDigest binds both ordered receipts, including their independent
+// Raft indices and hold identities. Never compare Raft indices across groups.
+func V4PreparedPairDigest(source, target V4PreparedCut, job uint64, attempt [32]byte) ([32]byte, error) {
+	a, b := source.participant, target.participant
+	x, y := a.receipt.Prepare, b.receipt.Prepare
+	if x.Role != v4SourceRole || y.Role != v4TargetRole || x.JobID != job || x.Attempt != attempt || x.Hold.Floor != y.Hold.Floor {
+		return [32]byte{}, errV4ParticipantEvidence
+	}
+	left, err := json.Marshal(x.v4ParticipantFence)
+	if err != nil {
+		return [32]byte{}, errors.WithStack(err)
+	}
+	right, err := json.Marshal(y.v4ParticipantFence)
+	if err != nil || !bytes.Equal(left, right) {
+		return [32]byte{}, errors.Join(errV4ParticipantEvidence, err)
+	}
+	h := sha256.New()
+	h.Write([]byte("elastickv/migration/v4/prepare-pair\x00"))
+	for _, raw := range [][]byte{a.raw, b.raw} {
+		d := sha256.Sum256(raw)
+		h.Write(d[:])
+	}
+	return [32]byte(h.Sum(nil)), nil
+}
