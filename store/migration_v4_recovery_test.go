@@ -1,10 +1,21 @@
 package store
 
 import (
+	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
 )
+
+type preparedCutReader struct{ cut V4PreparedCut }
+
+func (r preparedCutReader) ReadV4PreparedCut(_ context.Context, id raftbootstrap.Identity, job uint64) (V4PreparedCut, error) {
+	if !r.cut.participant.receipt.matchesParticipant(id, job) {
+		return V4PreparedCut{}, errV4ParticipantEvidence
+	}
+	return r.cut, nil
+}
 
 func TestV4PreparedPairRecovery(t *testing.T) {
 	ctx := t.Context()
@@ -33,6 +44,10 @@ func TestV4PreparedPairRecovery(t *testing.T) {
 		_, err = readAt()
 		require.Error(t, err)
 		// The fixture's logical activation alone cannot authorize recovery.
+		p.Activation.EntryDigest[0]++
+		require.NoError(t, f.PutAt(ctx, MigrationConfigurationIndexKey(), []byte{0, 0, 0, 0, 0, 0, 0, 3}, 11, 0))
+		_, err = readAt()
+		require.ErrorIs(t, err, errV4ParticipantEvidence)
 		reader, ok := f.MVCCStore.(V4PreparedReader)
 		require.True(t, ok)
 		_, err = reader.ReadV4PreparedCut(ctx, e.Local, p.JobID)
@@ -44,6 +59,34 @@ func TestV4PreparedPairRecovery(t *testing.T) {
 	digest, err := V4PreparedPairDigest(a, b, 11, attempt)
 	require.NoError(t, err)
 	require.NotZero(t, digest)
+	t.Run("catalog decision", func(t *testing.T) {
+		f := a.participant.receipt.Prepare
+		d := V4PrepareDecision{JobID: f.JobID, CatalogVersion: f.CatalogVersion, ParentRouteID: f.ParentRouteID,
+			ChildRouteID: f.ChildRouteID, Source: f.Source, Target: f.Target, Attempt: attempt, PairDigest: digest,
+			ChildHash: f.ChildHash, Manifest: f.Manifest, OwnershipGeneration: f.OwnershipGeneration, Cut: f.Cut, Profile: f.Profile}
+		source, target := preparedCutReader{a}, preparedCutReader{b}
+		x, y, err := d.RecoverV4Holds(ctx, source, target)
+		require.NoError(t, err)
+		require.Equal(t, f.Hold, x)
+		require.Equal(t, b.participant.receipt.Prepare.Hold, y)
+		x.Start[0]++
+		require.NotEqual(t, f.Hold, x)
+		for _, change := range []func(*V4PrepareDecision){
+			func(p *V4PrepareDecision) { p.PairDigest[0]++ },
+			func(p *V4PrepareDecision) { p.Target.Cluster[0]++ },
+			func(p *V4PrepareDecision) { p.ChildRouteID++ },
+			func(p *V4PrepareDecision) { p.CatalogVersion++ },
+			func(p *V4PrepareDecision) { p.Profile.Rows++ },
+			func(p *V4PrepareDecision) { p.OwnershipGeneration += "x" },
+		} {
+			bad := d
+			change(&bad)
+			left, right, err := bad.RecoverV4Holds(ctx, source, target)
+			require.ErrorIs(t, err, errV4ParticipantEvidence)
+			require.Zero(t, left)
+			require.Zero(t, right)
+		}
+	})
 	_, err = V4PreparedPairDigest(b, a, 11, attempt)
 	require.Error(t, err)
 	_, err = V4PreparedPairDigest(a, V4PreparedCut{}, 11, attempt)

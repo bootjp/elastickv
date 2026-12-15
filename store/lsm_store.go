@@ -1600,8 +1600,12 @@ func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64, version 
 		return nil, ErrReadTSCompacted
 	}
 
+	return s.getAtFrom(ctx, s.raftEntryReader(ctx), key, ts, version)
+}
+
+func (s *pebbleStore) getAtFrom(ctx context.Context, reader pebble.Reader, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	seekKey := s.keys.point(key, ts)
-	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
+	iter, err := reader.NewIter(&pebble.IterOptions{
 		LowerBound: seekKey,
 		UpperBound: s.keys.versionEnd(key),
 	})

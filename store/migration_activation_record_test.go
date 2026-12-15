@@ -35,6 +35,13 @@ func TestRouteScopedRecordBindsRestoredCut(t *testing.T) {
 	}
 	require.NoError(t, decoded.VerifyCut(logical, inventory, 21))
 	require.Error(t, decoded.VerifyCut(logical, inventory, 20))
+	later := decoded
+	later.Entry.Index++
+	require.Error(t, later.VerifyCut(logical, inventory, later.Entry.Index))
+	require.False(t, routeSnapshotCompatible(later, decoded, decoded.Entry.Index))
+	require.True(t, routeSnapshotCompatible(later, RouteActivationRecord{}, decoded.Entry.Index))
+	require.False(t, routeSnapshotCompatible(decoded, RouteActivationRecord{}, decoded.Entry.Index))
+	require.True(t, routeSnapshotCompatible(decoded, decoded, decoded.Entry.Index))
 	other := logical
 	other.EntryDigest[0]++
 	require.Error(t, decoded.VerifyCut(other, inventory, 21))

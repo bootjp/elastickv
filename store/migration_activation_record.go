@@ -65,7 +65,7 @@ func DecodeRouteActivationRecord(data []byte) (RouteActivationRecord, error) {
 
 func (r RouteActivationRecord) covers(d MigrationDrainInventory) bool {
 	return d.Group == r.Logical.Group && d.Lineage == r.Logical.Lineage &&
-		d.Index > r.Logical.Index && d.Index < r.Entry.Index
+		d.Index > r.Logical.Index && d.Index == r.Entry.Index-1
 }
 
 func (r RouteActivationRecord) VerifyCut(logical MVCCActivation, inventory MigrationDrainInventory, applied uint64) error {

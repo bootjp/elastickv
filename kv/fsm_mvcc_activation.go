@@ -242,7 +242,7 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 }
 
 func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte) error {
-	cmd, err := DecodeRouteScopedMigrationActivation(data)
+	cmd, inventory, err := decodeRouteCommand(data)
 	if err != nil {
 		return err
 	}
@@ -261,6 +261,14 @@ func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte) error {
 	if cmd.LogicalActivationIndex != logical.Index {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
+	if inventory != nil {
+		return f.stageDrainRequest(ctx, st, logical, cmd, *inventory)
+	}
+	return f.stageApprovedRoute(ctx, st, logical, cmd)
+}
+
+func (f *kvFSM) stageApprovedRoute(ctx context.Context, st routeActivationStore, logical store.MVCCActivation, cmd RouteScopedMigrationActivation) error {
+	actual := f.pendingNativeConfiguration
 	attempt, err := st.VerifiedMigrationDrainAttempt(ctx, f.pendingApplyIdx, cmd.DrainFence)
 	if err != nil {
 		return errors.Wrap(err, "verify migration drain attempt")
@@ -278,7 +286,7 @@ func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte) error {
 	return f.persistRouteActivation(ctx, st, record)
 }
 
-func (f *kvFSM) persistRouteActivation(ctx context.Context, st routeActivationStore, record store.RouteActivationRecord) error {
+func (f *kvFSM) requireRoutePredecessor(ctx context.Context, st routeActivationStore, index uint64) error {
 	version, err := readMigrationVersionIdentity(ctx, st)
 	if err != nil {
 		return err
@@ -287,12 +295,19 @@ func (f *kvFSM) persistRouteActivation(ctx context.Context, st routeActivationSt
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	policy, err := readAppliedBootstrapPolicy(ctx, st, f.raftBootstrapIdentity, record.Entry.Index-1)
+	policy, err := readAppliedBootstrapPolicy(ctx, st, f.raftBootstrapIdentity, index-1)
 	if err != nil {
 		return err
 	}
 	if version != migrationIdentityAdoptionVersion || epoch == 0 || policy.Version != raftbootstrap.PolicyAdoptionVersion {
 		return errRouteActivationDisabled
+	}
+	return nil
+}
+
+func (f *kvFSM) persistRouteActivation(ctx context.Context, st routeActivationStore, record store.RouteActivationRecord) error {
+	if err := f.requireRoutePredecessor(ctx, st, record.Entry.Index); err != nil {
+		return err
 	}
 	if err := f.stageRetirementReaderFloor(ctx, st, store.RouteScopedVersion); err != nil {
 		return err

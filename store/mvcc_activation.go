@@ -306,15 +306,20 @@ func (s *pebbleStore) verifyMigrationReaderFloor(db pebble.Reader) (err error) {
 	if err != nil {
 		return err
 	}
+	var applied uint64
 	if r.Entry.Index != 0 {
-		if err := s.verifyRouteRecord(db, r); err != nil {
+		applied, err = s.routeAppliedIndex(db)
+		if err != nil {
+			return err
+		}
+		if err := s.verifyRouteRecord(db, r, applied); err != nil {
 			return err
 		}
 	}
-	return s.verifyReaderPolicies(db, r)
+	return s.verifyReaderPolicies(db, r, applied)
 }
 
-func (s *pebbleStore) verifyReaderPolicies(db pebble.Reader, r RouteActivationRecord) (err error) {
+func (s *pebbleStore) verifyReaderPolicies(db pebble.Reader, r RouteActivationRecord, applied uint64) (err error) {
 	var found bool
 	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + "P/"))
 	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
@@ -334,7 +339,7 @@ func (s *pebbleStore) verifyReaderPolicies(db pebble.Reader, r RouteActivationRe
 		if err != nil {
 			return err
 		}
-		matched, err := s.verifyRoutePolicy(iter.Key(), body, r)
+		matched, err := s.verifyRoutePolicy(iter.Key(), body, r, applied)
 		if err != nil {
 			return err
 		}

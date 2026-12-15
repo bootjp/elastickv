@@ -110,7 +110,7 @@ func (s *pebbleStore) routeRecord(db pebble.Reader) (RouteActivationRecord, erro
 	return r, errors.Wrap(err, "unsupported migration version identity reader/apply floor")
 }
 
-func (s *pebbleStore) verifyRouteRecord(db pebble.Reader, r RouteActivationRecord) error {
+func (s *pebbleStore) verifyRouteRecord(db pebble.Reader, r RouteActivationRecord, index uint64) error {
 	logical, present, err := s.readMVCCActivation(db)
 	if err != nil || !present {
 		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
@@ -123,21 +123,22 @@ func (s *pebbleStore) verifyRouteRecord(db pebble.Reader, r RouteActivationRecor
 	if err != nil {
 		return err
 	}
-	applied, closer, err := db.Get(s.keys.meta(metaAppliedIndexBytes))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if len(applied) != timestampSize {
-		return errors.Join(ErrMigrationDrainEvidenceUnavailable, closer.Close())
-	}
-	index := binary.LittleEndian.Uint64(applied)
-	if err := closer.Close(); err != nil {
-		return errors.WithStack(err)
-	}
 	if err := r.VerifyCut(logical, inventory, index); err != nil {
 		return err
 	}
 	return s.verifyRouteEpoch(db)
+}
+
+func (s *pebbleStore) routeAppliedIndex(db pebble.Reader) (uint64, error) {
+	applied, closer, err := db.Get(s.keys.meta(metaAppliedIndexBytes))
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	if len(applied) != timestampSize {
+		return 0, errors.Join(ErrMigrationDrainEvidenceUnavailable, closer.Close())
+	}
+	index := binary.LittleEndian.Uint64(applied)
+	return index, errors.WithStack(closer.Close())
 }
 
 func (s *pebbleStore) verifyRouteEpoch(db pebble.Reader) error {
@@ -161,12 +162,25 @@ func (s *pebbleStore) verifyRouteSnapshot(candidate pebble.Reader, index uint64)
 	if err != nil {
 		return err
 	}
-	if next.Entry.Index > index || (old.Entry.Index != 0 && index >= old.Entry.Index && old != next) {
+	if !routeSnapshotCompatible(old, next, index) {
 		return errors.Wrap(raftbootstrap.ErrInconsistent, "Raft snapshot crosses V4 cut without matching activation")
 	}
 	return nil
 }
-func (s *pebbleStore) verifyRoutePolicy(key, body []byte, r RouteActivationRecord) (bool, error) {
+func routeSnapshotCompatible(old, next RouteActivationRecord, index uint64) bool {
+	if next.Entry.Index > index {
+		return false
+	}
+	if old.Entry.Index == 0 {
+		return true
+	}
+	if index < old.Entry.Index {
+		return next.Entry.Index == 0
+	}
+	return old == next
+}
+
+func (s *pebbleStore) verifyRoutePolicy(key, body []byte, r RouteActivationRecord, applied uint64) (bool, error) {
 	p, err := ParseMigrationReaderPolicy(body)
 	if err != nil {
 		return false, err
@@ -179,7 +193,7 @@ func (s *pebbleStore) verifyRoutePolicy(key, body []byte, r RouteActivationRecor
 		return false, errors.WithStack(err)
 	}
 	if !bytes.Equal(key, s.keys.meta(append([]byte(RaftControlMetadataPrefix), expected...))) ||
-		p.Identity.Group != r.Entry.Group || p.Identity.Cluster != r.Entry.Lineage || p.Configuration.Index < r.Entry.ConfigurationIndex || r.Entry.Index == 0 {
+		p.Identity.Group != r.Entry.Group || p.Identity.Cluster != r.Entry.Lineage || p.Configuration.Index < r.Entry.ConfigurationIndex || !p.WithinApplied(applied) {
 		return false, errors.Wrap(raftbootstrap.ErrInconsistent, "V4 policy and activation disagree")
 	}
 	return true, nil

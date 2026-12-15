@@ -13,6 +13,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRouteScopedPreflightHintIsNotAuthority(t *testing.T) {
+	e := &Engine{}
+	ctx := raftengine.WithVersionCASProof(t.Context(), raftengine.VersionCASProof{Term: 1, ConfigurationIndex: 1})
+	req := proposalRequest{ctx: ctx, payload: []byte(raftengine.RouteScopedMigrationFrame)}
+	index, err := e.preflightRouteProposal(req)
+	require.NoError(t, err)
+	require.Zero(t, index)
+	require.ErrorIs(t, e.checkVersionCASProposal(req, index), raftengine.ErrVersionCASUnavailable)
+	req.ctx = raftengine.WithRoutePreflight(ctx)
+	_, err = e.preflightRouteProposal(req)
+	require.ErrorIs(t, err, raftengine.ErrVersionCASUnavailable)
+}
+
 func TestVersionCASConfigurationCheckedAtAppend(t *testing.T) {
 	engine, err := Open(t.Context(), OpenConfig{
 		NodeID: 1, LocalID: "n1", LocalAddress: "127.0.0.1:7001",

@@ -30,6 +30,18 @@ func RequiresVersionCASProof(payload []byte) bool {
 
 type versionCASProofKey struct{}
 
+type routePreflightKey struct{}
+
+// WithRoutePreflight requests a dry run before native admission. This is
+// only a scheduling hint: append rejects V4 frames without a successful probe.
+func WithRoutePreflight(ctx context.Context) context.Context {
+	return context.WithValue(ctx, routePreflightKey{}, true)
+}
+
+func RoutePreflightRequested(ctx context.Context) bool {
+	return ctx.Value(routePreflightKey{}) == true
+}
+
 type VersionCASProof struct {
 	Term               uint64
 	ConfigurationIndex uint64

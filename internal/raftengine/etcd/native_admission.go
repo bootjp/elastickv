@@ -141,13 +141,16 @@ func (e *Engine) nativeProposalResult(ctx context.Context, result proposalResult
 
 // checkVersionCASProposal runs on the RawNode owner immediately before append.
 // Protected payload inspection also requires a proof when the frame is encrypted.
-func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
+func (e *Engine) checkVersionCASProposal(req proposalRequest, preflight uint64) error {
+	if preflight != 0 {
+		return e.recheckRouteProposal(req, preflight)
+	}
 	plain, err := e.plaintextMigrationProposal(req.payload)
 	if err != nil {
 		return err
 	}
 	if bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame)) {
-		return e.checkRouteActivationProposal(req, plain)
+		return raftengine.ErrVersionCASUnavailable
 	}
 	if err := checkDisabledMigrationProposal(plain); err != nil {
 		return err
@@ -165,8 +168,30 @@ func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
 	return nil
 }
 
-// Admission runs on the owner. The simulated entry must be the next log
-// position, not merely the next application-visible command.
+// The owner retains the immutable proposal through append. Do not take
+// applyMu under WithNative or the payload fence: revocation shares those locks.
+func (e *Engine) preflightRouteProposal(req proposalRequest) (uint64, error) {
+	if _, ok := raftengine.VersionCASProposalProof(req.ctx); !ok || !raftengine.RoutePreflightRequested(req.ctx) {
+		return 0, nil
+	}
+	plain, err := e.plaintextMigrationProposal(req.payload)
+	if err != nil || !bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return 0, err
+	}
+	if err := e.checkRouteActivationProposal(req, plain); err != nil {
+		return 0, err
+	}
+	return e.applied, nil
+}
+
+func (e *Engine) recheckRouteProposal(req proposalRequest, applied uint64) error {
+	proof, ok := raftengine.VersionCASProposalProof(req.ctx)
+	if !ok || !e.validVersionCASProof(proof) || e.applied != applied || !e.routeActivationIdle() {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	return errors.WithStack(req.ctx.Err())
+}
+
 func (e *Engine) checkRouteActivationProposal(req proposalRequest, plain []byte) error {
 	proof, ok := raftengine.VersionCASProposalProof(req.ctx)
 	if !ok || e.nativeAdmission == nil || e.recoveredIdentity == nil || !e.validVersionCASProof(proof) {

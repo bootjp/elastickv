@@ -172,6 +172,9 @@ func validateBootstrapCatalogPayload(payload []byte) error {
 }
 
 func validateBootstrapDataPayload(payload []byte) error {
+	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return errors.Wrap(kv.ValidateRouteFrame(payload), "decode V4 activation")
+	}
 	if bytes.Equal(payload, kv.EncodeCommitTSFenceActivation()) {
 		return nil
 	}
@@ -184,6 +187,10 @@ func validateBootstrapDataPayload(payload []byte) error {
 	if raftengine.IsVersionCASRaftPayload(payload) {
 		return validateBootstrapVersionCASPayload(payload)
 	}
+	return validateBootstrapDataOpcode(payload)
+}
+
+func validateBootstrapDataOpcode(payload []byte) error {
 	switch payload[0] {
 	case BootstrapPayloadSingle:
 		return validateBootstrapKVSingle(payload[1:])

@@ -2635,6 +2635,11 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		req.done <- proposalResult{err: errors.WithStack(errLeadershipTransferInProgress)}
 		return
 	}
+	preflight, err := e.preflightRouteProposal(req)
+	if err != nil {
+		req.done <- proposalResult{err: err}
+		return
+	}
 	if !e.storePendingProposal(req) {
 		return
 	}
@@ -2642,7 +2647,7 @@ func (e *Engine) handleProposal(req proposalRequest) {
 	envelope := encodeProposalEnvelope(req.id, req.payload)
 	if err := e.withNative(req.ctx, request, func() error {
 		return raftengine.AppendWithProposalPayloadFence(req.ctx, func() error {
-			if err := e.checkVersionCASProposal(req); err != nil {
+			if err := e.checkVersionCASProposal(req, preflight); err != nil {
 				return err
 			}
 			return e.rawNode.Propose(envelope)

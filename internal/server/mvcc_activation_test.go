@@ -157,6 +157,31 @@ func readyMVCCActivationEncryption(t *testing.T) (*clusterbootstrap.BootstrapDom
 	return domain, fixture
 }
 
+func TestRouteScopedRequestSigning(t *testing.T) {
+	conf := raftengine.NativeConfiguration{Index: 7, Voters: []uint64{1}, Learners: []uint64{2},
+		Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "a"}, {ID: 2, Address: "b"}}}
+	d := store.MigrationDrainInventory{Group: 2, Lineage: [16]byte{1}, Index: 13, CatalogIndex: 1,
+		FenceDigest: [32]byte{1}, Jobs: []store.MigrationDrainJob{}}
+	attempt, err := d.ActivationAttempt()
+	require.NoError(t, err)
+	r := kv.RouteDrainRequest{Inventory: d, Activation: kv.RouteScopedMigrationActivation{
+		Group: d.Group, Lineage: d.Lineage, Configuration: conf, Attempt: attempt, DrainFence: d.FenceDigest,
+		LogicalActivationIndex: 6, Manifest: kv.RouteScopedMigrationManifest()}}
+	trust := mvccActivationTrust{Group: d.Group, Lineage: d.Lineage, Members: map[uint64][]byte{}}
+	pub, voter, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	pub2, learner, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	trust.Members[1], trust.Members[2] = pub, pub2
+	require.NoError(t, trust.signRoute(&r, 1, voter))
+	require.ErrorIs(t, trust.verifyRouteScopedApprovals(r.Activation, conf, attempt, 6), kv.ErrMVCCActivationUnauthorized)
+	require.NoError(t, trust.signRoute(&r, 2, learner))
+	require.NoError(t, trust.verifyRouteScopedApprovals(r.Activation, conf, attempt, 6))
+	r.Inventory.CatalogIndex++
+	r.Activation.Authorization = nil
+	require.ErrorIs(t, trust.signRoute(&r, 1, voter), kv.ErrMVCCActivationUnauthorized)
+}
+
 func TestRouteScopedActivationApprovals(t *testing.T) {
 	conf := raftengine.NativeConfiguration{Index: 7, Voters: []uint64{1, 2}, Learners: []uint64{3},
 		Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "a"}, {ID: 2, Address: "b"}, {ID: 3, Address: "c"}}}

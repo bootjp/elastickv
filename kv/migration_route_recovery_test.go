@@ -30,7 +30,6 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	drains, ok := st.(store.MigrationDrainInventoryStore)
 	require.True(t, ok)
 	publish := func(ctx context.Context) error { return drains.StageMigrationDrainInventory(ctx, inventory) }
-	require.NoError(t, applier.ApplyRaftEntry(t.Context(), 13, publish))
 	attempt, err := inventory.ActivationAttempt()
 	require.NoError(t, err)
 	conf := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "node1:9000"}}}
@@ -41,6 +40,29 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error {
 		return nil
 	})(f)
+	cmd, err := DecodeRouteScopedMigrationActivation(frame)
+	require.NoError(t, err)
+	request := RouteDrainRequest{Activation: cmd, Inventory: inventory}
+	drain, err := request.MarshalFrame()
+	require.NoError(t, err)
+	next, done, err := NextRouteActivationFrame(t.Context(), st, request)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Equal(t, drain, next)
+	request.Inventory.CatalogIndex++
+	_, err = request.MarshalFrame()
+	require.ErrorIs(t, err, ErrMVCCActivationUnauthorized)
+	require.NoError(t, f.PreflightRouteActivation(t.Context(), conf, 12, 2, drain))
+	requireGuardedNewIndex(t, st, 12)
+	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(13, 2, 0, drain))
+	f.SetApplyNativeConfiguration(conf)
+	require.Nil(t, f.Apply(drain))
+	request.Inventory = inventory
+	next, done, err = NextRouteActivationFrame(t.Context(), st, request)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Equal(t, frame, next)
+	require.Error(t, f.PreflightRouteActivation(t.Context(), conf, 13, 2, drain))
 	identity := raftengine.NewAppliedEntryIdentity(14, 2, 0, frame)
 	require.Error(t, f.PreflightRouteActivation(t.Context(), conf, 12, 2, frame))
 	require.NoError(t, f.PreflightRouteActivation(t.Context(), conf, 13, 2, frame))
@@ -51,6 +73,10 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	f.SetApplyEntryIdentity(identity)
 	f.SetApplyNativeConfiguration(conf)
 	require.Nil(t, f.Apply(frame))
+	next, done, err = NextRouteActivationFrame(t.Context(), st, request)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.Nil(t, next)
 	inventory.Index = 15
 	require.ErrorIs(t, applier.ApplyRaftEntry(t.Context(), 15, publish), store.ErrMigrationDrainEvidenceUnavailable)
 	control, ok := st.(store.RaftControlMetadataStore)

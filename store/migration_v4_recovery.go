@@ -24,6 +24,13 @@ type v4PinnedMetadata struct {
 	view  pebble.Reader
 }
 
+func (m v4PinnedMetadata) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	if !bytes.Equal(key, MigrationConfigurationIndexKey()) {
+		return nil, errV4ParticipantEvidence
+	}
+	return m.store.getAtFrom(ctx, m.view, key, ts, nil)
+}
+
 func (m v4PinnedMetadata) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
@@ -58,7 +65,12 @@ func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Id
 	return recoverV4Prepared(ctx, v4PinnedMetadata{s, view}, id, job, record.Entry, meta)
 }
 
-func recoverV4Prepared(ctx context.Context, rows RaftControlMetadataReader, id raftbootstrap.Identity, job uint64, activation MVCCActivation, meta pebbleSnapshotMetadata) (V4PreparedCut, error) {
+type v4RecoveryRows interface {
+	RaftControlMetadataReader
+	MVCCPointReader
+}
+
+func recoverV4Prepared(ctx context.Context, rows v4RecoveryRows, id raftbootstrap.Identity, job uint64, activation MVCCActivation, meta pebbleSnapshotMetadata) (V4PreparedCut, error) {
 	var p v4SnapshotParticipant
 	if !meta.AppliedIndexPresent {
 		return V4PreparedCut{}, errV4ParticipantEvidence
@@ -85,10 +97,17 @@ func recoverV4Prepared(ctx context.Context, rows RaftControlMetadataReader, id r
 	if err := p.verify(ctx, rows, meta.AppliedIndex, marks); err != nil {
 		return V4PreparedCut{}, err
 	}
-	if err := checkV4ParticipantRoster(ctx, rows, id, meta.AppliedIndex, p.receipt.Prepare.Roster); err != nil {
+	if err := p.checkRecoveryConfiguration(ctx, rows, id, meta.AppliedIndex); err != nil {
 		return V4PreparedCut{}, err
 	}
 	return V4PreparedCut{participant: p}, nil
+}
+
+func (p v4SnapshotParticipant) checkRecoveryConfiguration(ctx context.Context, rows v4RecoveryRows, id raftbootstrap.Identity, applied uint64) error {
+	if err := checkV4ConfigurationIndex(ctx, rows, p.receipt.Prepare.ConfigurationIndex); err != nil {
+		return err
+	}
+	return checkV4ParticipantRoster(ctx, rows, id, applied, p.receipt.Prepare.Roster)
 }
 
 // V4PreparedPairDigest binds both ordered receipts, including their independent
@@ -114,4 +133,58 @@ func V4PreparedPairDigest(source, target V4PreparedCut, job uint64, attempt [32]
 		h.Write(d[:])
 	}
 	return [32]byte(h.Sum(nil)), nil
+}
+
+// V4PrepareDecision is the binding expected from the committed catalog.
+// A pair digest alone is not sufficient: the current job and fenced route
+// must still match the decision. This is not an RPC input or a cutover grant.
+type V4PrepareDecision struct {
+	JobID, CatalogVersion, ParentRouteID, ChildRouteID uint64
+	Source, Target                                     raftbootstrap.Identity
+	Attempt, PairDigest, ChildHash, Manifest           [32]byte
+	OwnershipGeneration                                string
+	Cut                                                uint64
+	Profile                                            MigrationV4PageLimits
+}
+
+func (d V4PrepareDecision) hasPair() bool {
+	return d.PairDigest != [32]byte{} && d.JobID != 0 && d.Attempt != [32]byte{}
+}
+
+// RecoverV4Holds reopens each participant independently, without spanning
+// a remote read with a local snapshot. Only return holds from the exact
+// prepared pair. The caller must revalidate the catalog at publication.
+func (d V4PrepareDecision) RecoverV4Holds(ctx context.Context, source, target V4PreparedReader) (MVCCHistoryHold, MVCCHistoryHold, error) {
+	var empty MVCCHistoryHold
+	if source == nil || target == nil || !d.hasPair() {
+		return empty, empty, errV4ParticipantEvidence
+	}
+	a, err := source.ReadV4PreparedCut(ctx, d.Source, d.JobID)
+	if err != nil {
+		return empty, empty, errors.Wrap(err, "recover source prepare")
+	}
+	b, err := target.ReadV4PreparedCut(ctx, d.Target, d.JobID)
+	if err != nil {
+		return empty, empty, errors.Wrap(err, "recover target prepare")
+	}
+	digest, err := V4PreparedPairDigest(a, b, d.JobID, d.Attempt)
+	if err != nil || digest != d.PairDigest || !d.matches(a.participant.receipt.Prepare.v4ParticipantFence) {
+		return empty, empty, errors.Join(errV4ParticipantEvidence, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, empty, errors.WithStack(err)
+	}
+	return a.recoveredHold(), b.recoveredHold(), nil
+}
+
+func (d V4PrepareDecision) matches(f v4ParticipantFence) bool {
+	return d.Source == f.Source && d.Target == f.Target && d.CatalogVersion == f.CatalogVersion &&
+		d.ParentRouteID == f.ParentRouteID && d.ChildRouteID == f.ChildRouteID && d.ChildHash == f.ChildHash &&
+		d.Manifest == f.Manifest && d.OwnershipGeneration == f.OwnershipGeneration && d.Cut == f.Cut && d.Profile == f.Profile
+}
+
+func (c V4PreparedCut) recoveredHold() MVCCHistoryHold {
+	h := c.participant.receipt.Prepare.Hold
+	h.Start, h.End = bytes.Clone(h.Start), bytes.Clone(h.End)
+	return h
 }
