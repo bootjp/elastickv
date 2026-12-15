@@ -108,6 +108,7 @@ func (f *kvFSM) mvccStartupReferenceFSM() *kvFSM {
 	}
 	reference := newKVFSMWithHLC(f.store, clock, WithActiveTimestampTracker(tracker), WithRouteHistory(f.routes, f.shardGroupID),
 		WithMVCCActivationAuthorizer(f.mvccActivationAuthorizer), WithMVCCLearnerCompletionAuthorizer(f.mvccLearnerAuthorizer),
+		WithRouteActivationAuthorizer(f.routeActivationAuthorizer),
 		WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
 	reference.migrationConfigurationIndex.Store(f.migrationConfigurationIndex.Load())
 	reference.migrationNamespaceVersion.Store(f.migrationNamespaceVersion.Load())

@@ -58,11 +58,12 @@ func TestRouteScopedDrainWithCatalogOnlyReservation(t *testing.T) {
 		targetState, ok := st.(interface {
 			store.RaftEntryApplier
 			LastAppliedIndex() (uint64, bool, error)
-			CheckRouteScopedMigrationJobs(context.Context, uint64, [32]byte) error
+			store.MigrationDrainInventoryStore
 		})
 		require.True(t, ok)
 		err := targetState.ApplyRaftEntry(ctx, 11, func(ctx context.Context) error {
-			return targetState.CheckRouteScopedMigrationJobs(ctx, 11, [32]byte{2})
+			_, err := targetState.VerifiedMigrationDrainAttempt(ctx, 11, [32]byte{2})
+			return err
 		})
 		require.ErrorIs(t, err, store.ErrMigrationDrainEvidenceUnavailable)
 		index, found, err := targetState.LastAppliedIndex()

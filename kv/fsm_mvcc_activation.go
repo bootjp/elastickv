@@ -183,6 +183,105 @@ type RouteScopedMigrationActivation struct {
 	Authorization          []byte
 }
 
+type RouteActivationAuthorizer func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error
+
+func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOption {
+	return func(f *kvFSM) { f.routeActivationAuthorizer = authorize }
+}
+
+type routeActivationStore interface {
+	store.RaftControlMetadataStore
+	store.MVCCActivationStore
+	store.MigrationDrainInventoryStore
+	durableBootstrapIndex
+}
+
+var errRouteActivationDisabled = errors.New("route-scoped migration activation unavailable")
+
+func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []byte) any {
+	applier, ok := f.store.(store.RaftEntryApplier)
+	if !ok || f.pendingApplyIdx == 0 {
+		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
+	}
+	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
+		if err := f.verifyRouteActivation(ctx, data); err != nil {
+			return err
+		}
+		// Never persist progress without a durable reader and replay floor.
+		return errRouteActivationDisabled
+	})
+	if err == nil {
+		err = errRouteActivationDisabled
+	}
+	return haltErr(errors.Mark(err, ErrRaftEntryApply))
+}
+
+// verifyRouteActivation checks a committed frame inside its indexed apply
+// callback. This is not a grant to promote data or to publish a reader floor.
+func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte) error {
+	cmd, err := DecodeRouteScopedMigrationActivation(data)
+	if err != nil {
+		return err
+	}
+	actual := f.pendingNativeConfiguration
+	if f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntry(cmd, data) {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	st, ok := f.store.(routeActivationStore)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	logical, err := f.routeActivationCut(ctx, st, *actual)
+	if err != nil {
+		return err
+	}
+	if cmd.LogicalActivationIndex != logical.Index {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	attempt, err := st.VerifiedMigrationDrainAttempt(ctx, f.pendingApplyIdx, cmd.DrainFence)
+	if err != nil {
+		return errors.Wrap(err, "verify migration drain attempt")
+	}
+	if cmd.Attempt != attempt {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	return f.routeActivationAuthorizer(cmd, *actual, attempt, logical.Index)
+}
+
+func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {
+	actual := f.pendingNativeConfiguration
+	return actual != nil && cmd.Group == f.raftBootstrapIdentity.Group && cmd.Lineage == f.raftBootstrapIdentity.Cluster &&
+		MVCCActivationConfigurationMatches(cmd.Configuration, *actual) &&
+		matchesMVCCActivationEntry(f.pendingApplyIdentity, actual.Index, f.pendingApplyIdx, data)
+}
+
+func (f *kvFSM) routeActivationCut(ctx context.Context, st routeActivationStore, actual raftengine.NativeConfiguration) (store.MVCCActivation, error) {
+	applied, known, err := st.LastAppliedIndex()
+	if err != nil || !known || applied >= f.pendingApplyIdx {
+		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	policy, err := readAppliedBootstrapPolicy(ctx, st, f.raftBootstrapIdentity, applied)
+	if err != nil {
+		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	if policy.Reservation != nil {
+		return store.MVCCActivation{}, errors.WithStack(errMigrationRetirementActivationBusy)
+	}
+	if err := verifyProtectedLearnerNative(actual, policy.Configuration); err != nil {
+		return store.MVCCActivation{}, err
+	}
+	return readRouteLogicalActivation(ctx, st, applied, actual.Index, policy.Identity.Group, policy.Identity.Cluster)
+}
+
+func readRouteLogicalActivation(ctx context.Context, st routeActivationStore, applied, config, group uint64, lineage [16]byte) (store.MVCCActivation, error) {
+	logical, found, err := st.ReadMVCCActivation(ctx)
+	if err != nil || !found || logical.Index > applied || logical.ConfigurationIndex > config ||
+		logical.Group != group || logical.Lineage != lineage {
+		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	return logical, nil
+}
+
 // RouteScopedMigrationManifest is the digest of the exact required rule set.
 // Adding or changing a component requires a new protocol generation.
 func RouteScopedMigrationManifest() [32]byte {
@@ -224,77 +323,4 @@ func DecodeRouteScopedMigrationActivation(frame []byte) (RouteScopedMigrationAct
 		return cmd, errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
 	return cmd, nil
-}
-
-func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []byte) any {
-	activation, err := DecodeRouteScopedMigrationActivation(data)
-	if err != nil {
-		return haltErr(errors.Mark(err, ErrRaftEntryApply))
-	}
-	applier, ok := f.store.(store.RaftEntryApplier)
-	if !ok || !matchesMVCCActivationEntry(f.pendingApplyIdentity, activation.Configuration.Index, f.pendingApplyIdx, data) {
-		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
-	}
-	disabled := errors.New("route-scoped migration activation unavailable")
-	err = applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
-		if err := f.CheckRouteScopedMigrationActivation(ctx, activation); err != nil {
-			return err
-		}
-		// Keep the protocol gate independent of the readiness verdict.
-		return disabled
-	})
-	if err == nil {
-		err = disabled
-	}
-	return haltErr(errors.Mark(err, ErrRaftEntryApply))
-}
-
-func (f *kvFSM) matchesRouteScopedMigrationConfiguration(activation RouteScopedMigrationActivation) bool {
-	return activation.Group == f.raftBootstrapIdentity.Group && activation.Lineage == f.raftBootstrapIdentity.Cluster &&
-		stableMigrationConfiguration(activation.Configuration) && f.pendingNativeConfiguration != nil &&
-		MVCCActivationConfigurationMatches(activation.Configuration, *f.pendingNativeConfiguration)
-}
-
-func checkLogicalActivation(ctx context.Context, st store.MVCCActivationStore, activation RouteScopedMigrationActivation, applied, configurationIndex uint64) error {
-	logical, present, err := st.ReadMVCCActivation(ctx)
-	if err != nil || !present || logical.Group != activation.Group || logical.Lineage != activation.Lineage ||
-		logical.Index != activation.LogicalActivationIndex || logical.Index > applied || logical.ConfigurationIndex > configurationIndex {
-		return errors.Join(ErrMVCCActivationUnauthorized, err)
-	}
-	return nil
-}
-
-// CheckRouteScopedMigrationActivation checks the pre-entry durable cut inside
-// ApplyRaftEntry, before its caller stages progress, a marker or a policy floor.
-func (f *kvFSM) CheckRouteScopedMigrationActivation(ctx context.Context, activation RouteScopedMigrationActivation) error {
-	if !f.matchesRouteScopedMigrationConfiguration(activation) {
-		return errors.WithStack(ErrMVCCActivationUnauthorized)
-	}
-	st, ok := f.store.(interface {
-		BootstrapMetadataReader
-		store.MVCCActivationStore
-		durableBootstrapIndex
-		CheckRouteScopedMigrationJobs(context.Context, uint64, [32]byte) error
-	})
-	if !ok {
-		return errors.WithStack(store.ErrNotSupported)
-	}
-	applied, known, err := st.LastAppliedIndex()
-	if err != nil || !known || applied >= f.pendingApplyIdx {
-		return errors.Join(ErrMVCCActivationUnauthorized, err)
-	}
-	policy, err := readAppliedBootstrapPolicy(ctx, st, f.raftBootstrapIdentity, applied)
-	if err != nil {
-		return err
-	}
-	if policy.Reservation != nil {
-		return errors.WithStack(errMigrationRetirementActivationBusy)
-	}
-	if err := verifyProtectedLearnerNative(activation.Configuration, policy.Configuration); err != nil {
-		return err
-	}
-	if err := checkLogicalActivation(ctx, st, activation, applied, policy.Configuration.Index); err != nil {
-		return err
-	}
-	return errors.Wrap(st.CheckRouteScopedMigrationJobs(ctx, f.pendingApplyIdx, activation.DrainFence), "check route-scoped migration jobs")
 }

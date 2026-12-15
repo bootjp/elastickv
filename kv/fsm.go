@@ -40,12 +40,13 @@ func observeStoreLastCommitTS(hlc *HLC, st interface{ LastCommitTS() uint64 }) {
 }
 
 type kvFSM struct {
-	mvccStartupVerifier      MVCCStartupVerifier
-	mvccStartupReplay        *mvccStartupReplay
-	mvccActivationAuthorizer MVCCActivationAuthorizer
-	mvccLearnerAuthorizer    MVCCLearnerCompletionAuthorizer
-	store                    store.MVCCStore
-	log                      *slog.Logger
+	mvccStartupVerifier       MVCCStartupVerifier
+	mvccStartupReplay         *mvccStartupReplay
+	mvccActivationAuthorizer  MVCCActivationAuthorizer
+	routeActivationAuthorizer RouteActivationAuthorizer
+	mvccLearnerAuthorizer     MVCCLearnerCompletionAuthorizer
+	store                     store.MVCCStore
+	log                       *slog.Logger
 	// Set only by the replicated protocol activation, never by a process flag.
 	ttlInlineCapability         atomic.Bool
 	ttlInlineCapabilityRecorded atomic.Bool

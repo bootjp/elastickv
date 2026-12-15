@@ -13,9 +13,6 @@ const VersionCASFrame = "\x06CAS\x02"
 
 const versionCASFramePrefix = "\x06CAS"
 
-// RouteScopedMigrationFrame prefixes the payload-bearing v4 activation command.
-const RouteScopedMigrationFrame = "\x06MVI\x04"
-
 const MigrationVersionIdentityFrame = "\x06MVI\x03"
 
 const RetirementMigrationVersionIdentityFrame = "\x06MVI\x02"

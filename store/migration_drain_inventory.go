@@ -65,7 +65,7 @@ type MigrationDrainInventory struct {
 
 type MigrationDrainInventoryStore interface {
 	StageMigrationDrainInventory(context.Context, MigrationDrainInventory) error
-	CheckRouteScopedMigrationJobs(context.Context, uint64, [32]byte) error
+	VerifiedMigrationDrainAttempt(context.Context, uint64, [32]byte) ([32]byte, error)
 }
 
 var _ MigrationDrainInventoryStore = (*pebbleStore)(nil)
@@ -169,37 +169,56 @@ func (inventory MigrationDrainInventory) coversDrainPlan(job MigrationDrainJob) 
 	})
 }
 
-func (s *pebbleStore) CheckRouteScopedMigrationJobs(ctx context.Context, index uint64, fence [32]byte) error {
+// ActivationAttempt binds member approvals to one exact inventory publication.
+// Reattesting the same fence at another index requires new signatures.
+func (inventory MigrationDrainInventory) ActivationAttempt() ([32]byte, error) {
+	record, err := encodeMigrationDrainInventory(inventory)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	h := sha256.New()
+	h.Write([]byte("elastickv/migration/v4/drain-attempt\x00"))
+	h.Write(record)
+	return [32]byte(h.Sum(nil)), nil
+}
+
+func (s *pebbleStore) VerifiedMigrationDrainAttempt(ctx context.Context, index uint64, fence [32]byte) ([32]byte, error) {
 	scope := s.raftEntryScopeFrom(ctx)
 	if !validMigrationDrainScope(scope, index) {
-		return errors.WithStack(ErrRaftControlScopeRequired)
+		return [32]byte{}, errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	if scope.touched {
-		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "drain check requires the pre-entry Raft cut")
+	if scope.touched || scope.batch.Count() != 0 {
+		return [32]byte{}, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "drain check requires the pre-entry Raft cut")
 	}
+	return s.verifyDrainInventory(ctx, scope, fence)
+}
 
+func (s *pebbleStore) verifyDrainInventory(ctx context.Context, scope *raftEntryScope, fence [32]byte) ([32]byte, error) {
 	inventory, err := s.readDrainInventory(ctx)
 	if errors.Is(err, ErrKeyNotFound) {
-		return s.checkMigrationDrainPromotions(scope, nil)
+		return [32]byte{}, s.checkMigrationDrainPromotions(scope, nil)
 	}
 	if err != nil {
-		return err
+		return [32]byte{}, err
 	}
-	if err := s.checkMigrationDrainCut(ctx, inventory, index); err != nil {
-		return err
+	if err := s.checkMigrationDrainCut(ctx, inventory, scope.appliedIndex); err != nil {
+		return [32]byte{}, err
 	}
 	// A terminal inventory from a different catalog fence cannot satisfy
 	// the activation approved by the voters and applying learners.
 	if fence == [32]byte{} || inventory.FenceDigest != fence {
-		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "activation drain fence mismatch")
+		return [32]byte{}, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "activation drain fence mismatch")
 	}
 	if err := inventory.checkTerminal(); err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	if err := s.checkMigrationDrainPromotions(scope, &inventory); err != nil {
-		return err
+		return [32]byte{}, err
 	}
-	return s.checkLocalMigrationDrainEvidence(ctx, scope, inventory.Jobs)
+	if err := s.checkLocalMigrationDrainEvidence(ctx, scope, inventory.Jobs); err != nil {
+		return [32]byte{}, err
+	}
+	return inventory.ActivationAttempt()
 }
 
 func (s *pebbleStore) checkMigrationDrainCut(ctx context.Context, inventory MigrationDrainInventory, index uint64) error {

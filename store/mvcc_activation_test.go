@@ -103,7 +103,8 @@ func TestMigrationFloorStartupAndRestore(t *testing.T) {
 func TestRouteScopedMigrationJobEvidence(t *testing.T) {
 	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
 		s := openTestMemComparableStore(t, format)
-		require.ErrorIs(t, s.CheckRouteScopedMigrationJobs(t.Context(), 10, [32]byte{2}), ErrRaftControlScopeRequired)
+		_, scopeErr := s.VerifiedMigrationDrainAttempt(t.Context(), 10, [32]byte{2})
+		require.ErrorIs(t, scopeErr, ErrRaftControlScopeRequired)
 		for _, tc := range []struct {
 			state PromotionState
 			want  error
@@ -111,13 +112,11 @@ func TestRouteScopedMigrationJobEvidence(t *testing.T) {
 			{PromotionState{Cursor: []byte("partial"), PromotedRows: 1}, ErrMVCCHistoryNotDrained},
 			{PromotionState{Done: true, PromotedRows: 2}, ErrMigrationDrainEvidenceUnavailable},
 		} {
+			raw := encodeMigrationPromotionStates(map[uint64]PromotionState{7: tc.state})
+			require.NoError(t, s.db.Set(s.keys.meta(migrationPromoteMetaKeyBytes), raw, nil))
 			err := s.ApplyRaftEntry(t.Context(), 10, func(ctx context.Context) error {
-				raw := encodeMigrationPromotionStates(map[uint64]PromotionState{7: tc.state})
-				scope := s.raftEntryScopeFrom(ctx)
-				if err := scope.batch.Set(s.keys.meta(migrationPromoteMetaKeyBytes), raw, nil); err != nil {
-					return err
-				}
-				return s.CheckRouteScopedMigrationJobs(ctx, 10, [32]byte{2})
+				_, checkErr := s.VerifiedMigrationDrainAttempt(ctx, 10, [32]byte{2})
+				return checkErr
 			})
 			require.ErrorIs(t, err, tc.want)
 		}

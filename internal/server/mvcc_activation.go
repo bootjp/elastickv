@@ -113,8 +113,7 @@ func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationC
 	})
 }
 
-// verifyRouteScopedApprovals checks offline evidence only. No proposal or
-// recovery path in this release may install the v4 floor.
+// The expected attempt and logical index must come from the local durable cut.
 func (t mvccActivationTrust) verifyRouteScopedApprovals(cmd kv.RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, attempt [32]byte, logicalIndex uint64) error {
 	if cmd.Attempt != attempt || cmd.LogicalActivationIndex != logicalIndex {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)

@@ -29,7 +29,8 @@ func publishDrainInventory(t *testing.T, s *pebbleStore, inventory MigrationDrai
 func checkDrainInventory(t *testing.T, s *pebbleStore, index uint64) error {
 	t.Helper()
 	return s.ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
-		return s.CheckRouteScopedMigrationJobs(ctx, index, [32]byte{2})
+		_, err := s.VerifiedMigrationDrainAttempt(ctx, index, [32]byte{2})
+		return err
 	})
 }
 
@@ -225,7 +226,8 @@ func TestRouteScopedMigrationDrainScope(t *testing.T) {
 		if err := s.StageMigrationDrainInventory(ctx, inventory); err != nil {
 			return err
 		}
-		return s.CheckRouteScopedMigrationJobs(ctx, 20, [32]byte{2})
+		_, err := s.VerifiedMigrationDrainAttempt(ctx, 20, [32]byte{2})
+		return err
 	}), ErrMigrationDrainEvidenceUnavailable)
 	require.ErrorIs(t, checkDrainInventory(t, s, 21), ErrMigrationDrainEvidenceUnavailable)
 	require.ErrorIs(t, s.ApplyRaftEntry(t.Context(), 20, func(ctx context.Context) error {

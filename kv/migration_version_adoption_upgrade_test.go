@@ -155,15 +155,22 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 				return control.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, []byte{3})
 			}))
 			applied := logical.Index
+			attempt := [32]byte{1}
+			WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error {
+				return nil
+			})(f)
 			if tc.name == "ready inventory" || tc.name == "wrong fence" {
 				applied++
 				inventory, ok := st.(store.MigrationDrainInventoryStore)
 				require.True(t, ok)
+				cut := store.MigrationDrainInventory{
+					Group: logical.Group, Lineage: logical.Lineage, Index: applied, CatalogIndex: 1,
+					FenceDigest: [32]byte{1}, Jobs: []store.MigrationDrainJob{},
+				}
+				attempt, err = cut.ActivationAttempt()
+				require.NoError(t, err)
 				require.NoError(t, applier.ApplyRaftEntry(t.Context(), applied, func(ctx context.Context) error {
-					return inventory.StageMigrationDrainInventory(ctx, store.MigrationDrainInventory{
-						Group: logical.Group, Lineage: logical.Lineage, Index: applied, CatalogIndex: 1,
-						FenceDigest: [32]byte{1}, Jobs: []store.MigrationDrainJob{},
-					})
+					return inventory.StageMigrationDrainInventory(ctx, cut)
 				}))
 			}
 			conf := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "node1:9000"}}}
@@ -181,7 +188,7 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 			frame, err := MarshalRouteScopedMigrationActivation(RouteScopedMigrationActivation{
 				DrainFence: fence,
 				Group:      logical.Group, Lineage: logical.Lineage, LogicalActivationIndex: logicalIndex, Configuration: conf,
-				Manifest: RouteScopedMigrationManifest(), Attempt: [32]byte{1}, Authorization: []byte{1},
+				Manifest: RouteScopedMigrationManifest(), Attempt: attempt, Authorization: []byte{1},
 			})
 			require.NoError(t, err)
 			before, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, applied)
