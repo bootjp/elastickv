@@ -8,6 +8,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMigrationV4AuxiliaryOwner(t *testing.T) {
+	const bucket = "bucket-b"
+	for family, key := range map[uint32][]byte{
+		MigrationFamilyS3BucketMeta:       s3keys.BucketMetaKey(bucket),
+		MigrationFamilyS3BucketGeneration: s3keys.BucketGenerationKey(bucket),
+		MigrationFamilyS3BucketCleanup:    s3keys.BucketCleanupKey(bucket, 7),
+	} {
+		owner := s3keys.RoutePrefixForBucketAnyGeneration(bucket)
+		for _, start := range [][]byte{key, owner} {
+			end := prefixScanEnd(start)
+			manifest, err := PlanMigrationV4Manifest(start, end)
+			require.NoError(t, err)
+			found := false
+			for _, entry := range manifest.Entries() {
+				if entry.Family != family {
+					continue
+				}
+				found = true
+				want := bytes.Equal(start, owner)
+				require.Equal(t, want, entry.ContainsRoutedKey(key, start, end, nil))
+				require.Equal(t, want, entry.ContainsRoutedVersion(key, []byte("value"), start, end, nil))
+			}
+			require.True(t, found)
+		}
+	}
+}
+
 func TestMigrationV4FullManifest(t *testing.T) {
 	start, end := []byte("d"), []byte("m")
 	plan, err := PlanMigrationBrackets(start, end)
@@ -36,6 +63,7 @@ func TestMigrationV4FullManifest(t *testing.T) {
 			plan[i].excludeCommitFence = true
 		}
 		plan[i].includeRawListDelta = plan[i].Family == MigrationFamilyListMetaDelta
+		plan[i].ownerOnlyS3 = plan[i].RequiresDecodedS3
 		require.Equal(t, plan[i], entry.MigrationBracket)
 		require.False(t, seen[entry.BracketID])
 		seen[entry.BracketID] = true

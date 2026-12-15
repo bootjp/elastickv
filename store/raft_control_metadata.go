@@ -104,6 +104,9 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+	if (bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey) && ctx.Value(v4MetadataScope{}) != true {
+		return nil, errors.WithStack(ErrRaftControlScopeRequired)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}

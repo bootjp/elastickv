@@ -72,6 +72,7 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
+	closed       bool
 	store        *pebbleStore
 	db           *pebble.DB
 	batch        *pebble.Batch
@@ -208,6 +209,7 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	}
 	scope.controlOnly = controlOnly
 	defer func() { _ = scope.batch.Close() }()
+	defer func() { scope.closed = true }()
 
 	if err := fn(context.WithValue(ctx, raftEntryScopeKey{}, scope)); err != nil {
 		return err

@@ -289,6 +289,7 @@ type MigrationBracket struct {
 	// V4 also exports publicly writable suffixes of the modern delta prefix.
 	includeRawListDelta bool
 	excludeCommitFence  bool
+	ownerOnlyS3         bool
 }
 
 func (b MigrationBracket) Clone() MigrationBracket {
@@ -369,6 +370,7 @@ func PlanMigrationV4Manifest(routeStart, routeEnd []byte) (MigrationV4Manifest, 
 	for _, b := range plan {
 		b.includeRawListDelta = b.Family == MigrationFamilyListMetaDelta
 		b.excludeCommitFence = b.Family == MigrationFamilyTxnMeta
+		b.ownerOnlyS3 = b.RequiresDecodedS3
 		disposition := migrationV4Disposition(b.Family)
 		m.entries = append(m.entries, MigrationV4ManifestEntry{b, disposition})
 		data = binary.BigEndian.AppendUint64(data, b.BracketID)
@@ -600,6 +602,9 @@ func MigrationStagedDataKeyParts(key []byte) (uint64, []byte, bool) {
 }
 
 func (b MigrationBracket) containsDecodedS3Route(rawKey, routeStart, routeEnd []byte) bool {
+	if b.ownerOnlyS3 {
+		return b.ContainsS3BucketOwner(rawKey, routeStart, routeEnd)
+	}
 	bucket, ok := b.decodedS3Bucket(rawKey)
 	if !ok {
 		return false
