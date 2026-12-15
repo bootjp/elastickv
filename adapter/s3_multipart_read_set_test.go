@@ -78,6 +78,9 @@ func TestS3CommitUploadPartReadSet(t *testing.T) {
 				rec = h.uploadPart1Racing(u, "latest", u.uploadMetaKey, func() {
 					concurrent := h.uploadPart1(u, "window")
 					require.Equal(t, http.StatusOK, concurrent.Code, concurrent.Body.String())
+					// Keep the replacement inside the preparation window, but
+					// finish its asynchronous blob cleanup before StartTS.
+					h.waitCleanups()
 				})
 			} else {
 				rec = h.uploadPart1(u, "latest")

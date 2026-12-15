@@ -70,9 +70,14 @@ jobs:
       - name: Run native migration large-value race acceptance
         if: matrix.shard == 'adapter'
         run: go test -race -timeout=30m ./adapter -run "$RAFT_NATIVE_MEMORY_TESTS"
-      - name: Run encrypted native large-value race acceptance
+      # Release the encrypted restart fixture's heap and race shadow before
+      # starting the three-replica transport-limit test.
+      - name: Run native large-value race acceptance
         if: matrix.shard == 'raft-crypto'
-        run: go test -race -v -timeout=30m ./internal/raftengine/etcd -run "$RAFT_NATIVE_MEMORY_TESTS"
+        run: |
+          limit_test='^TestSyncInflightMessageTargets$'
+          go test -race -v -timeout=30m ./internal/raftengine/etcd -run "$RAFT_NATIVE_MEMORY_TESTS" -skip "$limit_test"
+          go test -race -v -timeout=30m ./internal/raftengine/etcd -run "$limit_test"
   # Branch protection requires the "test (ubuntu-latest)" check, so this
   # job keeps that name and passes only when every shard passed.
   test:
