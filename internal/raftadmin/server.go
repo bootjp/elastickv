@@ -50,6 +50,18 @@ func NewServerWithInterceptor(engine raftengine.Engine, interceptor MembershipCh
 	}
 }
 
+func (s *Server) routeV4TrustDigest(state raftengine.State) []byte {
+	if !s.versionCASCapable || state == raftengine.StateShutdown {
+		return nil
+	}
+	if e, ok := s.engine.(interface{ RouteV4TrustDigest() [32]byte }); ok {
+		if d := e.RouteV4TrustDigest(); d != [32]byte{} {
+			return d[:]
+		}
+	}
+	return nil
+}
+
 func (s *Server) Status(context.Context, *pb.RaftAdminStatusRequest) (*pb.RaftAdminStatusResponse, error) {
 	if s == nil || s.engine == nil {
 		return nil, grpcStatus(codes.FailedPrecondition, "raft engine is not configured")
@@ -73,6 +85,7 @@ func (s *Server) Status(context.Context, *pb.RaftAdminStatusRequest) (*pb.RaftAd
 		SupportsReplicatedCatalogCas: s.versionCASCapable && current.State != raftengine.StateShutdown,
 		SupportsVersionRetirement:    s.versionCASCapable && current.State != raftengine.StateShutdown,
 		SupportsVersionAdoption:      s.versionCASCapable && current.State != raftengine.StateShutdown,
+		RouteV4TrustDigest:           s.routeV4TrustDigest(current.State),
 	}, nil
 }
 

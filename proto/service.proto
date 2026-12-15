@@ -275,6 +275,8 @@ message RaftAdminStatusResponse {
   bool supports_replicated_catalog_cas = 15;
   bool supports_version_retirement = 16;
   bool supports_version_adoption = 17;
+  // Empty unless the live FSM supports the signed V4 drain and activation.
+  bytes route_v4_trust_digest = 18;
 }
 
 message RaftAdminConfigurationRequest {}

@@ -17,6 +17,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type routeDigestEngine struct {
+	raftengine.Engine
+	digest [32]byte
+}
+
+func (e routeDigestEngine) RouteV4TrustDigest() [32]byte { return e.digest }
+
+func TestRouteScopedPeerCapability(t *testing.T) {
+	trust := mvccActivationTrust{Group: 2, Lineage: [16]byte{1}, Members: map[uint64][]byte{1: {1}, 2: {2}}}
+	e := routeDigestEngine{digest: trust.routeDigest()}
+	status := &pb.RaftAdminStatusResponse{}
+	require.False(t, routePeerReady(e, status))
+	status.RouteV4TrustDigest = e.digest[:]
+	require.True(t, routePeerReady(e, status))
+	trust.Members[2][0]++
+	other := trust.routeDigest()
+	status.RouteV4TrustDigest = other[:]
+	require.False(t, routePeerReady(e, status))
+	require.False(t, routePeerReady(nil, status))
+}
+
 func TestVersionCASStartupRequiresCommitTSFence(t *testing.T) {
 	flags := defaultServerFlags()
 	require.False(t, flags.consistency.versionCAS)

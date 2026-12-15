@@ -139,6 +139,7 @@ func V4PreparedPairDigest(source, target V4PreparedCut, job uint64, attempt [32]
 // A pair digest alone is not sufficient: the current job and fenced route
 // must still match the decision. This is not an RPC input or a cutover grant.
 type V4PrepareDecision struct {
+	ChildStart, ChildEnd                               []byte
 	JobID, CatalogVersion, ParentRouteID, ChildRouteID uint64
 	Source, Target                                     raftbootstrap.Identity
 	Attempt, PairDigest, ChildHash, Manifest           [32]byte
@@ -177,9 +178,13 @@ func (d V4PrepareDecision) RecoverV4Holds(ctx context.Context, source, target V4
 	return a.recoveredHold(), b.recoveredHold(), nil
 }
 
+func (d V4PrepareDecision) matchesRange(f v4ParticipantFence) bool {
+	return d.ParentRouteID == f.ParentRouteID && d.ChildRouteID == f.ChildRouteID && d.ChildHash == f.ChildHash &&
+		bytes.Equal(d.ChildStart, f.ChildStart) && bytes.Equal(d.ChildEnd, f.ChildEnd) && (d.ChildEnd == nil) == (f.ChildEnd == nil)
+}
+
 func (d V4PrepareDecision) matches(f v4ParticipantFence) bool {
-	return d.Source == f.Source && d.Target == f.Target && d.CatalogVersion == f.CatalogVersion &&
-		d.ParentRouteID == f.ParentRouteID && d.ChildRouteID == f.ChildRouteID && d.ChildHash == f.ChildHash &&
+	return d.matchesRange(f) && d.Source == f.Source && d.Target == f.Target && d.CatalogVersion == f.CatalogVersion &&
 		d.Manifest == f.Manifest && d.OwnershipGeneration == f.OwnershipGeneration && d.Cut == f.Cut && d.Profile == f.Profile
 }
 

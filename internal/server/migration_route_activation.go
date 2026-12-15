@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -16,6 +17,16 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	"github.com/cockroachdb/errors"
 )
+
+func (t mvccActivationTrust) routeDigest() [32]byte {
+	// encoding/json orders member keys. Bind the capability to the exact
+	// drain decoder revision as well as the group, lineage and public keys.
+	raw, err := json.Marshal(t)
+	if err != nil {
+		return [32]byte{}
+	}
+	return sha256.Sum256(append([]byte("elastickv/route-v4/drain-1\x00"), raw...))
+}
 
 func signRouteRequest(dir string, group, member uint64, keyPath string, out io.Writer) error {
 	trust, err := loadMVCCActivationTrust(dir, group)
@@ -125,7 +136,23 @@ func submitRouteRequest(ctx context.Context, rt *clusterbootstrap.GroupRuntime, 
 	if err := trust.verifyRouteScopedApprovals(req.Activation, conf, req.Activation.Attempt, req.Activation.LogicalActivationIndex); err != nil {
 		return false, err
 	}
-	return false, proposeRouteFrame(ctx, rt, p, payload)
+	return false, submitRouteFrames(ctx, rt, p, req, payload, trust.routeDigest())
+}
+
+func submitRouteFrames(ctx context.Context, rt *clusterbootstrap.GroupRuntime, p raftengine.Proposer, req kv.RouteDrainRequest, payload []byte, digest [32]byte) error {
+	live, ok := rt.SnapshotEngine().(interface{ RouteV4TrustDigest() [32]byte })
+	if !ok || digest == [32]byte{} || live.RouteV4TrustDigest() != digest {
+		return errors.WithStack(kv.ErrVersionCASUnavailable)
+	}
+	ctx = raftengine.WithRoutePreflight(ctx)
+	if err := proposeRouteFrame(ctx, rt, p, payload); err != nil {
+		return err
+	}
+	next, done, err := kv.NextRouteActivationFrame(ctx, rt.Store, req)
+	if err != nil || done {
+		return errors.WithStack(err)
+	}
+	return proposeRouteFrame(ctx, rt, p, next)
 }
 
 func proposeRouteFrame(ctx context.Context, rt *clusterbootstrap.GroupRuntime, p raftengine.Proposer, payload []byte) error {
@@ -138,7 +165,7 @@ func proposeRouteFrame(ctx context.Context, rt *clusterbootstrap.GroupRuntime, p
 		op.CancelAndJoin()
 		return errors.WithStack(err)
 	}
-	result, err := p.Propose(raftengine.WithRoutePreflight(admitted), payload)
+	result, err := p.Propose(admitted, payload)
 	if err != nil {
 		op.CancelAndJoin()
 		return errors.WithStack(err)

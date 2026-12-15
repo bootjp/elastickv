@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -323,6 +324,15 @@ func (g versionCASGate) checkConfiguration(ctx context.Context, cfg raftengine.C
 	return nil
 }
 
+func routePeerReady(engine raftengine.Engine, status *pb.RaftAdminStatusResponse) bool {
+	live, ok := engine.(interface{ RouteV4TrustDigest() [32]byte })
+	if !ok {
+		return false
+	}
+	d := live.RouteV4TrustDigest()
+	return d != [32]byte{} && bytes.Equal(status.GetRouteV4TrustDigest(), d[:])
+}
+
 func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime, conns *kv.GRPCConnCache) func(context.Context, raftengine.Server, uint64) error {
 	return func(ctx context.Context, peer raftengine.Server, index uint64) error {
 		if !versionCASPeerProvisioned(rt, peer) {
@@ -335,6 +345,9 @@ func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime, conns *kv.GRPCConnCa
 		status, err := pb.NewRaftAdminClient(conn).Status(ctx, &pb.RaftAdminStatusRequest{}, grpc.WaitForReady(false))
 		if err != nil {
 			return errors.Wrapf(err, "check replica %s", peer.ID)
+		}
+		if raftengine.RoutePreflightRequested(ctx) && !routePeerReady(rt.SnapshotEngine(), status) {
+			return errors.Newf("replica %s lacks matching V4 drain support", peer.ID)
 		}
 		if !versionCASPeerStatusReady(status, index) {
 			return errors.Newf("replica %s lacks version CAS capability at configuration %d", peer.ID, index)

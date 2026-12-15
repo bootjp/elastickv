@@ -44,6 +44,7 @@ type kvFSM struct {
 	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
 	routeActivationAuthorizer RouteActivationAuthorizer
+	routeTrustDigest          [32]byte
 	mvccLearnerAuthorizer     MVCCLearnerCompletionAuthorizer
 	store                     store.MVCCStore
 	log                       *slog.Logger

@@ -62,6 +62,7 @@ func TestV4PreparedPairRecovery(t *testing.T) {
 	t.Run("catalog decision", func(t *testing.T) {
 		f := a.participant.receipt.Prepare
 		d := V4PrepareDecision{JobID: f.JobID, CatalogVersion: f.CatalogVersion, ParentRouteID: f.ParentRouteID,
+			ChildStart: f.ChildStart, ChildEnd: f.ChildEnd,
 			ChildRouteID: f.ChildRouteID, Source: f.Source, Target: f.Target, Attempt: attempt, PairDigest: digest,
 			ChildHash: f.ChildHash, Manifest: f.Manifest, OwnershipGeneration: f.OwnershipGeneration, Cut: f.Cut, Profile: f.Profile}
 		source, target := preparedCutReader{a}, preparedCutReader{b}
@@ -75,6 +76,8 @@ func TestV4PreparedPairRecovery(t *testing.T) {
 			func(p *V4PrepareDecision) { p.PairDigest[0]++ },
 			func(p *V4PrepareDecision) { p.Target.Cluster[0]++ },
 			func(p *V4PrepareDecision) { p.ChildRouteID++ },
+			func(p *V4PrepareDecision) { p.ChildStart = []byte("n") },
+			func(p *V4PrepareDecision) { p.ChildEnd = nil },
 			func(p *V4PrepareDecision) { p.CatalogVersion++ },
 			func(p *V4PrepareDecision) { p.Profile.Rows++ },
 			func(p *V4PrepareDecision) { p.OwnershipGeneration += "x" },

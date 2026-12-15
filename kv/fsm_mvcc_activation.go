@@ -185,6 +185,17 @@ type RouteScopedMigrationActivation struct {
 
 type RouteActivationAuthorizer func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error
 
+func WithRouteTrustDigest(digest [32]byte) FSMOption {
+	return func(f *kvFSM) { f.routeTrustDigest = digest }
+}
+
+func (f *kvFSM) RouteV4TrustDigest() [32]byte {
+	if _, ok := f.store.(routeActivationStore); !ok || f.routeActivationAuthorizer == nil {
+		return [32]byte{}
+	}
+	return f.routeTrustDigest
+}
+
 func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOption {
 	return func(f *kvFSM) { f.routeActivationAuthorizer = authorize }
 }

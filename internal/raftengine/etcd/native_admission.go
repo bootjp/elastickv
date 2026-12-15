@@ -16,6 +16,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func (e *Engine) RouteV4TrustDigest() [32]byte {
+	if f, ok := e.fsm.(interface{ RouteV4TrustDigest() [32]byte }); ok && e.nativeAdmission != nil && e.recoveredIdentity != nil {
+		return f.RouteV4TrustDigest()
+	}
+	return [32]byte{}
+}
+
 func (e *Engine) ownedNativeProposal(ctx context.Context, data []byte) (proposalRequest, error) {
 	payload := append([]byte(nil), data...)
 	digest := sha256.Sum256(payload)
