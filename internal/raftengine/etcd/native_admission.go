@@ -146,6 +146,9 @@ func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
 	if err != nil {
 		return err
 	}
+	if bytes.HasPrefix(plain, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return e.checkRouteActivationProposal(req, plain)
+	}
 	if err := checkDisabledMigrationProposal(plain); err != nil {
 		return err
 	}
@@ -160,6 +163,49 @@ func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
 		return raftengine.ErrVersionCASUnavailable
 	}
 	return nil
+}
+
+// Admission runs on the owner. The simulated entry must be the next log
+// position, not merely the next application-visible command.
+func (e *Engine) checkRouteActivationProposal(req proposalRequest, plain []byte) error {
+	proof, ok := raftengine.VersionCASProposalProof(req.ctx)
+	if !ok || e.nativeAdmission == nil || e.recoveredIdentity == nil || !e.validVersionCASProof(proof) {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	if !e.routeActivationIdle() {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	if !e.routeActivationEnvelopeMatches(plain, req.payload) {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	probe, ok := e.fsm.(interface {
+		PreflightRouteActivation(context.Context, raftengine.NativeConfiguration, uint64, uint64, []byte) error
+	})
+	conf := e.captureApplyNativeConfiguration()
+	if !ok || conf == nil {
+		return raftengine.ErrVersionCASUnavailable
+	}
+	if err := probe.PreflightRouteActivation(req.ctx, *conf, e.applied, proof.Term, plain); err != nil {
+		return errors.Join(raftengine.ErrVersionCASUnavailable, err)
+	}
+	return nil
+}
+
+// Before cutover, apply consumes the original bytes even when admission
+// could decode an envelope. Never validate one frame and append another.
+func (e *Engine) routeActivationEnvelopeMatches(plain, payload []byte) bool {
+	return bytes.Equal(plain, payload) || (e.raftCutoverIndex != nil && e.raftCutoverIndex() != inertRaftCutoverIndex())
+}
+
+func (e *Engine) routeActivationIdle() bool {
+	if e.snapshotTransition.Load() || e.rawNode.HasReady() || e.rawNode.BasicStatus().GetCommit() != e.applied {
+		return false
+	}
+	if p := e.storagePipeline; p != nil && (p.diskIssued != p.diskRetired || p.diskOutstanding != 0 || p.applyOutstanding != 0 || len(p.applyDeferred) != 0) {
+		return false
+	}
+	last, err := e.storage.LastIndex()
+	return err == nil && last == e.applied
 }
 
 func (e *Engine) validVersionCASProof(proof raftengine.VersionCASProof) bool {

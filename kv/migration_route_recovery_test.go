@@ -42,6 +42,12 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 		return nil
 	})(f)
 	identity := raftengine.NewAppliedEntryIdentity(14, 2, 0, frame)
+	require.Error(t, f.PreflightRouteActivation(t.Context(), conf, 12, 2, frame))
+	require.NoError(t, f.PreflightRouteActivation(t.Context(), conf, 13, 2, frame))
+	requireGuardedNewIndex(t, st, 13)
+	before, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 13)
+	require.NoError(t, err)
+	require.Equal(t, raftbootstrap.PolicyAdoptionVersion, before.Version)
 	f.SetApplyEntryIdentity(identity)
 	f.SetApplyNativeConfiguration(conf)
 	require.Nil(t, f.Apply(frame))

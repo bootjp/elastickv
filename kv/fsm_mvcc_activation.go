@@ -190,6 +190,7 @@ func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOptio
 }
 
 type routeActivationStore interface {
+	store.RaftEntryApplier
 	StageRouteActivation(context.Context, store.RouteActivationRecord) error
 	store.RaftControlMetadataStore
 	store.MVCCActivationStore
@@ -198,6 +199,33 @@ type routeActivationStore interface {
 }
 
 var errRouteActivationDisabled = errors.New("route-scoped migration activation unavailable")
+
+// PreflightRouteActivation uses a separate apply context and always rolls
+// back. The owner supplies the next index only at a quiescent committed cut.
+func (f *kvFSM) PreflightRouteActivation(ctx context.Context, conf raftengine.NativeConfiguration, applied, term uint64, data []byte) error {
+	st, ok := f.store.(routeActivationStore)
+	if !ok || applied == 0 || applied+1 == 0 {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	index, known, err := st.LastAppliedIndex()
+	if err != nil || !known || index != applied {
+		return errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	probe := &kvFSM{store: f.store, raftBootstrapIdentity: f.raftBootstrapIdentity, routeActivationAuthorizer: f.routeActivationAuthorizer}
+	probe.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(applied+1, term, 0, data))
+	probe.SetApplyNativeConfiguration(conf)
+	rollback := errors.New("discard route activation preflight")
+	err = st.ApplyRaftEntry(store.WithReplicatedApply(ctx), applied+1, func(tx context.Context) error {
+		if err := probe.stageRouteActivation(tx, data); err != nil {
+			return err
+		}
+		return rollback
+	})
+	if errors.Is(err, rollback) {
+		return errors.WithStack(ctx.Err())
+	}
+	return errors.Join(ErrMVCCActivationUnauthorized, err)
+}
 
 func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []byte) any {
 	applier, ok := f.store.(store.RaftEntryApplier)
