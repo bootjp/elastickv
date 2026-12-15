@@ -58,6 +58,43 @@ func TestMemComparableStoreSeekAcrossVersionsAndPrefixes(t *testing.T) {
 	require.Equal(t, []byte("a"), reverse[2].Key)
 }
 
+func TestMemComparablePointReadsExactKey(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	for _, row := range []struct {
+		key, value string
+		ts         uint64
+	}{
+		{"a", "early", 1},
+		{"a\x00", "zero", 2},
+		{"a\x00b", "nested", 3},
+		{"a\xff", "high", 4},
+		{"a", "late", 5},
+	} {
+		require.NoError(t, s.PutAt(ctx, []byte(row.key), []byte(row.value), row.ts, 0))
+	}
+	for _, row := range []struct {
+		key, value string
+		ts         uint64
+	}{
+		{"a", "early", 4},
+		{"a", "late", 5},
+		{"a\x00", "zero", 5},
+		{"a\x00b", "nested", 5},
+		{"a\xff", "high", 5},
+	} {
+		value, err := s.GetAt(ctx, []byte(row.key), row.ts)
+		require.NoError(t, err)
+		require.Equal(t, row.value, string(value))
+	}
+	batch, err := s.GetAtBatch(ctx, [][]byte{[]byte("a\xff"), []byte("a\x00b"), []byte("a"), []byte("a\x00"), []byte("a\x00\x00")}, 4)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]byte{"a": []byte("early"), "a\x00": []byte("zero"), "a\x00b": []byte("nested"), "a\xff": []byte("high")}, batch)
+	exists, err := s.VersionExistsAtOrBefore(ctx, []byte("a\x00\x00"), 5)
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
 func TestMemComparableStoreRaftBatchAndVersionGC(t *testing.T) {
 	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	ctx := t.Context()

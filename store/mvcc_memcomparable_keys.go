@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/memcomparable"
@@ -23,6 +24,8 @@ const (
 	mvccV2ComparerName = "elastickv.mvcc.memcomparable.v2"
 	mvccV2Metadata     = 0x00
 	mvccV2Version      = 0x01
+	// One namespace byte and the two-byte escaped-segment terminator.
+	mvccV2EncodingOverhead = 3
 )
 
 var mvccV2Comparer = func() *pebble.Comparer {
@@ -32,6 +35,7 @@ var mvccV2Comparer = func() *pebble.Comparer {
 }()
 
 func encodeMVCCV2Key(dst, key []byte, ts uint64) []byte {
+	dst = slices.Grow(dst, len(key)+bytes.Count(key, []byte{0})+mvccV2EncodingOverhead+timestampSize)
 	dst = memcomparable.AppendSegment(append(dst, mvccV2Version), key)
 	return binary.BigEndian.AppendUint64(dst, ^ts)
 }
@@ -83,6 +87,27 @@ func (f pebbleKeyFormat) point(key []byte, ts uint64) []byte {
 		return encodeMVCCV2Key(nil, key, ts)
 	}
 	return encodeKey(key, ts)
+}
+
+func (f pebbleKeyFormat) pointBounds(key []byte, ts uint64) (seek, end []byte) {
+	seek = f.point(key, ts)
+	if f == pebbleMemComparableKeys {
+		// The encoded segment ends just before the timestamp. Incrementing
+		// its terminator gives the exclusive bound for exactly this user key.
+		end = bytes.Clone(seek[:len(seek)-timestampSize])
+		end[len(end)-1]++
+		return seek, end
+	}
+	return seek, f.versionEnd(key)
+}
+
+func (f pebbleKeyFormat) matchesPointKey(raw, key, seek []byte) bool {
+	if f == pebbleMemComparableKeys && len(seek) != 0 {
+		return len(raw) == len(seek) &&
+			bytes.Equal(raw[:len(raw)-timestampSize], seek[:len(seek)-timestampSize])
+	}
+	userKey, _ := f.decode(raw)
+	return bytes.Equal(userKey, key)
 }
 
 func (f pebbleKeyFormat) appendPoint(dst, key []byte, ts uint64) []byte {
