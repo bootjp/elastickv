@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"slices"
 
@@ -167,4 +168,153 @@ func (f *kvFSM) MVCCLearnerActivation(ctx context.Context) (raftengine.AppliedEn
 		return raftengine.AppliedEntryIdentity{}, errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
 	return raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, nil
+}
+
+// RouteScopedMigrationActivation binds the complete v4 rule to a single
+// activation attempt and to the earlier logical MVCC activation on this group.
+type RouteScopedMigrationActivation struct {
+	Group                  uint64
+	Lineage                [16]byte
+	Configuration          raftengine.NativeConfiguration
+	Attempt                [32]byte
+	DrainFence             [32]byte
+	LogicalActivationIndex uint64
+	Manifest               [32]byte
+	Authorization          []byte
+}
+
+type RouteActivationAuthorizer func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error
+
+func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOption {
+	return func(f *kvFSM) { f.routeActivationAuthorizer = authorize }
+}
+
+type routeActivationStore interface {
+	store.RaftControlMetadataStore
+	store.MVCCActivationStore
+	store.MigrationDrainInventoryStore
+	durableBootstrapIndex
+}
+
+var errRouteActivationDisabled = errors.New("route-scoped migration activation unavailable")
+
+func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []byte) any {
+	applier, ok := f.store.(store.RaftEntryApplier)
+	if !ok || f.pendingApplyIdx == 0 {
+		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
+	}
+	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
+		if err := f.verifyRouteActivation(ctx, data); err != nil {
+			return err
+		}
+		// Never persist progress without a durable reader and replay floor.
+		return errRouteActivationDisabled
+	})
+	if err == nil {
+		err = errRouteActivationDisabled
+	}
+	return haltErr(errors.Mark(err, ErrRaftEntryApply))
+}
+
+// verifyRouteActivation checks a committed frame inside its indexed apply
+// callback. This is not a grant to promote data or to publish a reader floor.
+func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte) error {
+	cmd, err := DecodeRouteScopedMigrationActivation(data)
+	if err != nil {
+		return err
+	}
+	actual := f.pendingNativeConfiguration
+	if f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntry(cmd, data) {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	st, ok := f.store.(routeActivationStore)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	logical, err := f.routeActivationCut(ctx, st, *actual)
+	if err != nil {
+		return err
+	}
+	attempt, err := st.VerifiedMigrationDrainAttempt(ctx, f.pendingApplyIdx, cmd.DrainFence)
+	if err != nil {
+		return errors.Wrap(err, "verify migration drain attempt")
+	}
+	if cmd.Attempt != attempt || cmd.LogicalActivationIndex != logical.Index {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	return f.routeActivationAuthorizer(cmd, *actual, attempt, logical.Index)
+}
+
+func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {
+	actual := f.pendingNativeConfiguration
+	return actual != nil && cmd.Group == f.raftBootstrapIdentity.Group && cmd.Lineage == f.raftBootstrapIdentity.Cluster &&
+		MVCCActivationConfigurationMatches(cmd.Configuration, *actual) &&
+		matchesMVCCActivationEntry(f.pendingApplyIdentity, actual.Index, f.pendingApplyIdx, data)
+}
+
+func (f *kvFSM) routeActivationCut(ctx context.Context, st routeActivationStore, actual raftengine.NativeConfiguration) (store.MVCCActivation, error) {
+	applied, known, err := st.LastAppliedIndex()
+	if err != nil || !known || applied >= f.pendingApplyIdx {
+		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	policy, err := readAppliedBootstrapPolicy(ctx, st, f.raftBootstrapIdentity, applied)
+	if err != nil || policy.Reservation != nil {
+		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	if err := verifyProtectedLearnerNative(actual, policy.Configuration); err != nil {
+		return store.MVCCActivation{}, err
+	}
+	return readRouteLogicalActivation(ctx, st, applied, actual.Index, policy.Identity.Group, policy.Identity.Cluster)
+}
+
+func readRouteLogicalActivation(ctx context.Context, st routeActivationStore, applied, config, group uint64, lineage [16]byte) (store.MVCCActivation, error) {
+	logical, found, err := st.ReadMVCCActivation(ctx)
+	if err != nil || !found || logical.Index > applied || logical.ConfigurationIndex > config ||
+		logical.Group != group || logical.Lineage != lineage {
+		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	return logical, nil
+}
+
+// RouteScopedMigrationManifest is the digest of the exact required rule set.
+// Adding or changing a component requires a new protocol generation.
+func RouteScopedMigrationManifest() [32]byte {
+	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot"))
+}
+
+func stableMigrationConfiguration(conf raftengine.NativeConfiguration) bool {
+	return conf.Index != 0 && len(conf.Voters) != 0 && len(conf.VotersOutgoing) == 0 && len(conf.LearnersNext) == 0 && !conf.AutoLeave
+}
+
+func MarshalRouteScopedMigrationActivation(cmd RouteScopedMigrationActivation) ([]byte, error) {
+	if cmd.Lineage == [16]byte{} || cmd.Attempt == [32]byte{} || cmd.DrainFence == [32]byte{} || cmd.LogicalActivationIndex == 0 ||
+		cmd.Manifest != RouteScopedMigrationManifest() || !stableMigrationConfiguration(cmd.Configuration) {
+		return nil, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	body, err := json.Marshal(cmd)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if len(body) > maxMarshaledCommandSize-len(raftengine.RouteScopedMigrationFrame) {
+		return nil, errors.New("route-scoped migration activation command is too large")
+	}
+	return append([]byte(raftengine.RouteScopedMigrationFrame), body...), nil
+}
+
+// DecodeRouteScopedMigrationActivation accepts only complete canonical frames.
+// Approval verification requires independently provisioned group trust.
+func DecodeRouteScopedMigrationActivation(frame []byte) (RouteScopedMigrationActivation, error) {
+	var cmd RouteScopedMigrationActivation
+	prefix := []byte(raftengine.RouteScopedMigrationFrame)
+	if !bytes.HasPrefix(frame, prefix) || len(frame) > maxMarshaledCommandSize {
+		return cmd, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	if err := json.Unmarshal(frame[len(prefix):], &cmd); err != nil {
+		return cmd, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	canonical, err := MarshalRouteScopedMigrationActivation(cmd)
+	if err != nil || len(cmd.Authorization) == 0 || !bytes.Equal(frame, canonical) {
+		return cmd, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	return cmd, nil
 }

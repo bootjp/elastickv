@@ -430,6 +430,7 @@ func (b shardGroupBuilder) newDataGroupFSM(st store.MVCCStore, applier *encrypti
 	}
 	if trust != nil {
 		opts = append(opts, kv.WithMVCCActivationAuthorizer(trust.authorize), kv.WithMVCCLearnerCompletionAuthorizer(trust.authorizeLearnerCompletion))
+		opts = append(opts, kv.WithRouteActivationAuthorizer(trust.verifyRouteScopedApprovals))
 	}
 	if recovery != nil {
 		opts = append(opts, kv.WithAuthenticatedMVCCActivationReplay(recovery.AuthorizeReplay),

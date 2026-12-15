@@ -72,11 +72,12 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
-	closed       bool
-	store        *pebbleStore
-	db           *pebble.DB
-	batch        *pebble.Batch
-	appliedIndex uint64
+	drainPublication bool
+	closed           bool
+	store            *pebbleStore
+	db               *pebble.DB
+	batch            *pebble.Batch
+	appliedIndex     uint64
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
 	minStagedTS           uint64 // lowest timestamp that could become visible before sync
@@ -242,6 +243,9 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 // The in-memory lastCommitTS advances only after the commit, as it does on
 // the per-request path, so no reader sees a watermark above durable state.
 func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
+	if scope.drainPublication && scope.batch.Count() != 1 {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires a dedicated Raft entry")
+	}
 	if !scope.touched {
 		return nil
 	}
@@ -260,7 +264,10 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	if scope.canCommitWithoutMetadataLock(watermark) {
 		return s.commitIndexedRaftDataBatch(scope.batch, s.raftApplyWriteOpts(), max(watermark, scope.maxAdvertisedCommitTS), scope.appliedIndex)
 	}
+	return s.commitRaftEntryWithMetadata(scope)
+}
 
+func (s *pebbleStore) commitRaftEntryWithMetadata(scope *raftEntryScope) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	newLastTS := s.lastCommitTS
