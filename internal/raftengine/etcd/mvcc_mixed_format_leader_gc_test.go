@@ -152,7 +152,7 @@ func TestMixedMVCCFormatsWithDivergentGCProgressAcrossLeaderSwitch(t *testing.T)
 		Source: store.MigrationCaptureIdentity{
 			JobID: 9, SourceGroupID: groupID, Generation: 1, Index: activation.Index, Lineage: [32]byte{2},
 		},
-		ConfigurationIndex: configuration.Index,
+		ConfigurationIndex: configuration.Index, Start: []byte("a"), End: []byte("b"),
 	}
 	preparePayload, err := kv.MarshalMVCCHistoryHold(kv.MVCCHistoryHoldCommand{
 		Hold: hold, Phase: store.MVCCHistoryPrepare,
@@ -195,7 +195,7 @@ func TestMixedMVCCFormatsWithDivergentGCProgressAcrossLeaderSwitch(t *testing.T)
 
 	planner := stores[0].(store.MVCCCleanupPlanner)
 	plan, err := planner.PlanMVCCCleanup(ctx, store.CleanupVersionsOptions{
-		JobID: hold.Source.JobID, MaxVersions: 2, MaxBytes: 1024,
+		JobID: hold.Source.JobID, StartKey: hold.Start, EndKey: hold.End, MaxVersions: 2, MaxBytes: 1024,
 		AcceptVersion: func(_, _ []byte) bool { return true },
 	}, hold, nil)
 	require.NoError(t, err)
@@ -204,8 +204,16 @@ func TestMixedMVCCFormatsWithDivergentGCProgressAcrossLeaderSwitch(t *testing.T)
 	require.Equal(t, []byte("a"), plan.Versions[0].Key)
 	require.Equal(t, uint64(1), plan.Versions[0].CommitTS)
 	require.Equal(t, uint64(2), plan.Versions[0].AnchorTS)
-	cleanupPayload, err := kv.MarshalMVCCCleanupPlan(plan)
+	cleanupPayload, err := kv.PlanMigrationCleanup(ctx, stores[0], &pb.CleanupMigrationRequest{
+		JobId: hold.Source.JobID, Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS,
+		RangeStart: hold.Start, RangeEnd: hold.End, MaxVersions: 2, MaxBytes: 1024, KeyFamily: 1,
+		RequireConfigurationIndex: true, ExpectedConfigurationIndex: hold.ConfigurationIndex,
+	}, hold)
 	require.NoError(t, err)
+	cleanupGroup, matched, err := kv.MigrationHistoryPayloadScope(cleanupPayload)
+	require.NoError(t, err)
+	require.True(t, matched, "production migration-history admission guard must recognize cleanup payload")
+	require.Equal(t, groupID, cleanupGroup)
 
 	// Switch to the v2 replica which already lacks the selected version. It
 	// must still replicate and apply the v1 leader's exact cleanup plan, while
