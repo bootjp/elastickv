@@ -66,6 +66,11 @@ func TestV4PreparedPairRecovery(t *testing.T) {
 			ChildRouteID: f.ChildRouteID, Source: f.Source, Target: f.Target, Attempt: attempt, PairDigest: digest,
 			ChildHash: f.ChildHash, Manifest: f.Manifest, OwnershipGeneration: f.OwnershipGeneration, Cut: f.Cut, Profile: f.Profile}
 		source, target := preparedCutReader{a}, preparedCutReader{b}
+		candidate, err := V4DecisionFromCuts(a, b, f.JobID, attempt)
+		require.NoError(t, err)
+		require.Equal(t, d, candidate)
+		_, err = V4DecisionFromCuts(b, a, f.JobID, attempt)
+		require.Error(t, err)
 		x, y, err := d.RecoverV4Holds(ctx, source, target)
 		require.NoError(t, err)
 		require.Equal(t, f.Hold, x)

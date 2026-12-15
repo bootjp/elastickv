@@ -29,25 +29,17 @@ func snapshotHeaderVersion(t *testing.T, raw []byte) uint32 {
 func TestMVCCStoreSnapshotEmitsOldestSufficientVersion(t *testing.T) {
 	t.Parallel()
 
-	prefix := []byte("stage|")
-	seedPromotion := func(t *testing.T, st MVCCStore) {
+	legacy := PromotionState{Cursor: []byte{}, Done: true, PromotedRows: 1, MaxPromotedTS: 70}
+	seedPromotion := func(t *testing.T, st *mvccStore) {
 		t.Helper()
-		promoter, ok := any(st).(MigrationPromoter)
-		require.True(t, ok)
-		require.NoError(t, st.PutAt(context.Background(), append(bytes.Clone(prefix), []byte("k")...), []byte("v"), 70, 0))
-		promoted, err := promoter.PromoteVersions(context.Background(), PromoteVersionsOptions{
-			JobID:       7,
-			StartKey:    prefix,
-			EndKey:      PrefixScanEnd(prefix),
-			MaxVersions: 10,
-			TargetKey: func(staged []byte) ([]byte, bool) {
-				return bytes.TrimPrefix(staged, prefix), bytes.HasPrefix(staged, prefix)
-			},
-		})
-		require.NoError(t, err)
-		require.True(t, promoted.Done)
+		// Model a job completed before the upgrade. New promotions cannot
+		// create this state without the route-scoped seals.
+		require.NoError(t, st.PutAt(t.Context(), []byte("k"), []byte("v"), 70, 0))
+		st.mtx.Lock()
+		st.migrationPromotions[7] = legacy
+		st.mtx.Unlock()
 	}
-	seedImport := func(t *testing.T, st MVCCStore) {
+	seedImport := func(t *testing.T, st *mvccStore) {
 		t.Helper()
 		_, err := st.ImportVersions(context.Background(), ImportVersionsOptions{
 			JobID:     7,
@@ -61,7 +53,7 @@ func TestMVCCStoreSnapshotEmitsOldestSufficientVersion(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		seed func(*testing.T, MVCCStore)
+		seed func(*testing.T, *mvccStore)
 		want uint32
 	}{
 		{
@@ -103,6 +95,20 @@ func TestMVCCStoreSnapshotEmitsOldestSufficientVersion(t *testing.T) {
 			got, err := dst.GetAt(ctx, []byte("base"), 10)
 			require.NoError(t, err)
 			require.Equal(t, []byte("v1"), got)
+			if tc.want == mvccSnapshotVersionV3 {
+				state, found, err := dst.MigrationPromotionState(ctx, 7)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, legacy, state)
+				got, err = dst.GetAt(ctx, []byte("k"), 70)
+				require.NoError(t, err)
+				require.Equal(t, []byte("v"), got)
+				_, err = dst.PromoteVersions(ctx, PromoteVersionsOptions{
+					JobID: 7, StartKey: []byte("stage|"), EndKey: PrefixScanEnd([]byte("stage|")), MaxVersions: 10,
+					TargetKey: func(key []byte) ([]byte, bool) { return bytes.TrimPrefix(key, []byte("stage|")), true },
+				})
+				require.ErrorIs(t, err, ErrLegacyAliasMigration)
+			}
 		})
 	}
 }

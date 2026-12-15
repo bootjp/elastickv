@@ -1,0 +1,79 @@
+package adapter
+
+import (
+	"testing"
+
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMigrationV4PrepareCatalog(t *testing.T) {
+	ctx := t.Context()
+	p := v4OpenFixture(t)
+	j, r := p.Job, p.Route
+	db := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	catalog := distribution.NewCatalogStore(db)
+	raw, err := distribution.EncodeSplitJob(j)
+	require.NoError(t, err)
+	require.NoError(t, db.PutAt(ctx, distribution.CatalogSplitJobKey(j.JobID), raw, 1, 0))
+	raw, err = distribution.EncodeRouteDescriptor(r)
+	require.NoError(t, err)
+	require.NoError(t, db.PutAt(ctx, distribution.CatalogRouteKey(r.RouteID), raw, 2, 0))
+	versionKey := distribution.CatalogVersionKey()
+	require.NoError(t, db.PutAt(ctx, versionKey, distribution.EncodeCatalogVersion(j.FenceCatalogVersion), 3, 0))
+	snapshot, err := catalog.SnapshotAt(ctx, 3)
+	require.NoError(t, err)
+	cut, err := pinnedPrepareCut(ctx, catalog, snapshot, j.JobID)
+	require.NoError(t, err)
+	require.Nil(t, cut.Decision)
+	snapshot.Routes = append(snapshot.Routes, distribution.RouteDescriptor{RouteID: 99, Start: r.Start, End: r.End})
+	_, err = pinnedPrepareCut(ctx, catalog, snapshot, j.JobID)
+	require.ErrorIs(t, err, errV4Authority)
+	d := store.V4PrepareDecision{
+		JobID: j.JobID, CatalogVersion: j.FenceCatalogVersion, Cut: j.FenceTS,
+		Source:     raftbootstrap.Identity{Group: j.SourceGroupID, Cluster: raftbootstrap.UUID{1}},
+		Target:     raftbootstrap.Identity{Group: j.TargetGroupID, Cluster: raftbootstrap.UUID{2}},
+		ChildStart: r.Start, ChildEnd: r.End, ParentRouteID: r.ParentRouteID, ChildRouteID: r.RouteID,
+		Attempt: [32]byte{1}, PairDigest: [32]byte{2}, Manifest: p.Binding.ManifestDigest,
+		OwnershipGeneration: "0123456789abcdef", Profile: store.MigrationV4PageLimits{ScanRows: 10, Rows: 8, KeyBytes: 128, Bytes: 1024},
+	}
+	copy(d.ChildHash[:], p.Binding.RouteHash)
+	op, err := preparePairOperation(cut, d)
+	require.NoError(t, err)
+	require.True(t, op.IsTxn)
+	require.Equal(t, uint64(3), op.StartTS)
+	key := distribution.CatalogV4PrepareKey(j.JobID)
+	require.ElementsMatch(t, [][]byte{versionKey, distribution.CatalogSplitJobKey(j.JobID), distribution.CatalogRouteKey(r.RouteID), key}, op.ReadKeys)
+	require.Len(t, op.Elems, 1)
+	require.Equal(t, key, op.Elems[0].Key)
+	require.True(t, splitJobControlMutation(&pb.Mutation{Op: pb.Op_PUT, Key: key}))
+	require.True(t, splitJobControlMutation(&pb.Mutation{Op: pb.Op_DEL_PREFIX, Key: []byte("!dist|meta|v4-")}))
+	_, err = distribution.DecodeCatalogV4Prepare(distribution.CatalogV4PrepareKey(j.JobID+1), op.Elems[0].Value)
+	require.ErrorIs(t, err, distribution.ErrCatalogInvalidSplitJobRecord)
+	require.NoError(t, db.PutAt(ctx, key, op.Elems[0].Value, 4, 0))
+	reopened := distribution.NewCatalogStore(db)
+	snapshot, err = reopened.SnapshotAt(ctx, 4)
+	require.NoError(t, err)
+	saved, err := pinnedPrepareCut(ctx, reopened, snapshot, j.JobID)
+	require.NoError(t, err)
+	require.Equal(t, &d, saved.Decision)
+	retry, err := preparePairOperation(saved, d)
+	require.NoError(t, err)
+	require.Nil(t, retry)
+	d.PairDigest[0]++
+	_, err = preparePairOperation(saved, d)
+	require.ErrorIs(t, err, distribution.ErrCatalogSplitJobConflict)
+	d.ChildEnd = nil
+	_, err = preparePairOperation(cut, d)
+	require.ErrorIs(t, err, distribution.ErrCatalogSplitJobConflict)
+	require.NoError(t, db.PutAt(ctx, key, append(op.Elems[0].Value, ' '), 5, 0))
+	_, err = reopened.ReadV4PrepareCutAt(ctx, j.JobID, 5)
+	require.ErrorIs(t, err, distribution.ErrCatalogInvalidSplitJobRecord)
+	require.NoError(t, db.PutAt(ctx, versionKey, distribution.EncodeCatalogVersion(j.FenceCatalogVersion+1), 6, 0))
+	_, err = reopened.ReadV4PrepareCutAt(ctx, j.JobID, 6)
+	require.ErrorIs(t, err, distribution.ErrCatalogSplitJobConflict)
+}

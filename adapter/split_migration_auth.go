@@ -137,11 +137,15 @@ func splitJobControlMutation(mutation *pb.Mutation) bool {
 }
 
 func splitMigrationControlKey(key []byte) bool {
-	return distribution.IsMigrationOnlyControlKey(key) || distribution.IsCatalogOwnershipPartitionKey(key) || distribution.IsCatalogSplitJobKey(key) ||
+	return distribution.IsMigrationOnlyControlKey(key) || distribution.IsCatalogV4PrepareKey(key) ||
+		distribution.IsCatalogOwnershipPartitionKey(key) || distribution.IsCatalogSplitJobKey(key) ||
 		distribution.IsCatalogSplitJobHistoryKey(key) || bytes.Equal(key, distribution.CatalogNextSplitJobIDKey())
 }
 
 func splitPartitionControlPrefix(key, embedded []byte) bool {
+	if distribution.CatalogV4PreparePrefixIntersects(key) || (embedded != nil && distribution.CatalogV4PreparePrefixIntersects(embedded)) {
+		return true
+	}
 	return distribution.CatalogOwnershipPartitionPrefixIntersects(key) ||
 		(embedded != nil && distribution.CatalogOwnershipPartitionPrefixIntersects(embedded))
 }

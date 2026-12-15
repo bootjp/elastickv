@@ -148,8 +148,31 @@ type V4PrepareDecision struct {
 	Profile                                            MigrationV4PageLimits
 }
 
-func (d V4PrepareDecision) hasPair() bool {
-	return d.PairDigest != [32]byte{} && d.JobID != 0 && d.Attempt != [32]byte{}
+// V4DecisionFromCuts derives the catalog candidate from two independently
+// verified receipts, never from a remote caller's claimed pair digest.
+func V4DecisionFromCuts(source, target V4PreparedCut, job uint64, attempt [32]byte) (V4PrepareDecision, error) {
+	digest, err := V4PreparedPairDigest(source, target, job, attempt)
+	if err != nil {
+		return V4PrepareDecision{}, err
+	}
+	f := source.participant.receipt.Prepare.v4ParticipantFence
+	return V4PrepareDecision{
+		JobID: job, Attempt: attempt, PairDigest: digest, CatalogVersion: f.CatalogVersion,
+		ParentRouteID: f.ParentRouteID, ChildRouteID: f.ChildRouteID, ChildHash: f.ChildHash,
+		ChildStart: bytes.Clone(f.ChildStart), ChildEnd: bytes.Clone(f.ChildEnd),
+		Source: f.Source, Target: f.Target, Manifest: f.Manifest,
+		OwnershipGeneration: f.OwnershipGeneration, Cut: f.Cut, Profile: f.Profile,
+	}, nil
+}
+
+func (d V4PrepareDecision) Valid() bool {
+	f := v4ParticipantFence{
+		JobID: d.JobID, Attempt: d.Attempt, CatalogVersion: d.CatalogVersion,
+		ParentRouteID: d.ParentRouteID, ChildRouteID: d.ChildRouteID, ChildHash: d.ChildHash,
+		ChildStart: d.ChildStart, ChildEnd: d.ChildEnd, Source: d.Source, Target: d.Target,
+		Manifest: d.Manifest, OwnershipGeneration: d.OwnershipGeneration, Cut: d.Cut, Profile: d.Profile,
+	}
+	return f.valid() && d.PairDigest != [32]byte{} && d.Cut != 0
 }
 
 // RecoverV4Holds reopens each participant independently, without spanning
@@ -157,7 +180,7 @@ func (d V4PrepareDecision) hasPair() bool {
 // prepared pair. The caller must revalidate the catalog at publication.
 func (d V4PrepareDecision) RecoverV4Holds(ctx context.Context, source, target V4PreparedReader) (MVCCHistoryHold, MVCCHistoryHold, error) {
 	var empty MVCCHistoryHold
-	if source == nil || target == nil || !d.hasPair() {
+	if source == nil || target == nil || !d.Valid() {
 		return empty, empty, errV4ParticipantEvidence
 	}
 	a, err := source.ReadV4PreparedCut(ctx, d.Source, d.JobID)
