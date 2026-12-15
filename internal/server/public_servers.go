@@ -134,7 +134,7 @@ func runRedisServer(ctx context.Context, eg *errgroup.Group, redisServer *adapte
 	})
 }
 
-func newDynamoDBServer(shardStore *kv.ShardStore, coordinate kv.Coordinator, leaderDynamo map[string]string, metricsRegistry *monitoring.Registry, readTracker *kv.ActiveTimestampTracker) *adapter.DynamoDBServer {
+func newDynamoDBServer(shardStore *kv.ShardStore, coordinate kv.Coordinator, leaderDynamo map[string]string, metricsRegistry *monitoring.Registry, readTracker *kv.ActiveTimestampTracker, attemptGate func(context.Context, []byte) error) *adapter.DynamoDBServer {
 	return adapter.NewDynamoDBServer(
 		nil,
 		shardStore,
@@ -143,6 +143,7 @@ func newDynamoDBServer(shardStore *kv.ShardStore, coordinate kv.Coordinator, lea
 		adapter.WithDynamoDBRequestObserver(metricsRegistry.DynamoDBObserver()),
 		adapter.WithDynamoDBLeaderMap(leaderDynamo),
 		adapter.WithDynamoDBRequestAdmission(clusterbootstrap.BootstrapRequestAdmissionForCoordinator(coordinate)),
+		adapter.WithDynamoTxnAttemptCapabilityGate(attemptGate),
 	)
 }
 

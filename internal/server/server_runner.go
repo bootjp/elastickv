@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
@@ -354,7 +355,8 @@ type runtimeServerRunner struct {
 	nodeAuth nodeauth.Flags
 	raftID   string
 	// readWatermarkAdvance enables the Internal watermark-advance RPC.
-	readWatermarkAdvance bool
+	readWatermarkAdvance  bool
+	txnAttemptWorkersOnce sync.Once
 }
 
 func (r *runtimeServerRunner) startRaftTransport() error {
@@ -441,7 +443,7 @@ func prepareAdminConnCache(ctx context.Context, eg *errgroup.Group, enabled bool
 }
 
 func (r *runtimeServerRunner) prepareAdminForwardServers() error {
-	r.dynamoServer = newDynamoDBServer(r.shardStore, r.coordinate, r.leaderDynamo, r.metricsRegistry, r.readTracker)
+	r.dynamoServer = newDynamoDBServer(r.shardStore, r.coordinate, r.leaderDynamo, r.metricsRegistry, r.readTracker, r.redisTxnAttemptGate())
 	blobCluster, err := r.newS3BlobCluster()
 	if err != nil {
 		return err
@@ -493,6 +495,7 @@ func (r *runtimeServerRunner) newS3BlobCluster() (adapter.S3BlobCluster, error) 
 }
 
 func (r *runtimeServerRunner) preparePublicServices() error {
+	r.startTxnAttemptActivationWorkers()
 	redisServer, redisCompactor, redisListener, err := prepareRedisServer(
 		r.ctx, r.lc, r.redisAddress, r.shardStore, r.coordinate,
 		r.leaderRedis, r.pubsubRelay, r.metricsRegistry, r.readTracker,
@@ -552,18 +555,6 @@ func (r *runtimeServerRunner) preparePublicServices() error {
 }
 
 func (r *runtimeServerRunner) redisTxnAttemptGate() func(context.Context, []byte) error {
-	probe := func(ctx context.Context, address string) error {
-		return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes))
-	}
-	var hook kv.OperationAdmission
-	if domain := clusterbootstrap.BootstrapDomainForRuntimes(r.runtimes); domain != nil {
-		hook = domain.OperationAdmission
-	}
-	for id, group := range r.shardGroups {
-		if id != 0 && group != nil && group.Engine != nil {
-			r.eg.Go(func() error { return group.RunTxnAttemptActivation(r.ctx, id, hook, probe) })
-		}
-	}
 	return func(ctx context.Context, primary []byte) error {
 		resolver, ok := r.coordinate.(interface{ ResolveOperationGroupForKey([]byte) (uint64, error) })
 		if !ok || len(primary) == 0 {
@@ -579,6 +570,23 @@ func (r *runtimeServerRunner) redisTxnAttemptGate() func(context.Context, []byte
 		}
 		return gate.CheckTxnAttempt(ctx)
 	}
+}
+
+func (r *runtimeServerRunner) startTxnAttemptActivationWorkers() {
+	r.txnAttemptWorkersOnce.Do(func() {
+		probe := func(ctx context.Context, address string) error {
+			return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes))
+		}
+		var hook kv.OperationAdmission
+		if domain := clusterbootstrap.BootstrapDomainForRuntimes(r.runtimes); domain != nil {
+			hook = domain.OperationAdmission
+		}
+		for id, group := range r.shardGroups {
+			if id != 0 && group != nil && group.Engine != nil {
+				r.eg.Go(func() error { return group.RunTxnAttemptActivation(r.ctx, id, hook, probe) })
+			}
+		}
+	})
 }
 
 func (r *runtimeServerRunner) closePreparedExternalListeners() {

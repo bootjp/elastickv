@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bootjp/elastickv/kv"
@@ -152,6 +153,63 @@ func TestItemWriteDedup_PriorAttemptDidNotLand_Applies(t *testing.T) {
 	require.Len(t, coord.attemptIDs, 2)
 	require.Len(t, coord.attemptIDs[0], txnAttemptIDSize)
 	require.Equal(t, coord.attemptIDs[0], coord.attemptIDs[1], "reuse must preserve the initial attempt identity")
+}
+
+func TestItemWriteDedup_InactiveGateUsesLegacyInitialWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := store.NewMVCCStore()
+	coord := newDedupTestCoordinator(st, 0, false)
+	schema, server := newDedupItemWriteServer(st, coord, true)
+	WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error {
+		return kv.ErrTxnAttemptInactive
+	})(server)
+	seedDedupItem(t, st, schema, "1", "2")
+
+	plan, err := server.updateItemWithRetry(ctx, appendListInput())
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	require.Equal(t, 1, coord.dispatches)
+	require.Len(t, coord.attemptIDs, 1)
+	require.Empty(t, coord.attemptIDs[0], "inactive groups must receive the legacy transaction format")
+}
+
+func TestItemWriteDedup_InactiveGateDoesNotRetryAmbiguousLegacyWriteAsV4(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := store.NewMVCCStore()
+	coord := newDedupTestCoordinator(st, 1, false)
+	schema, server := newDedupItemWriteServer(st, coord, true)
+	WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error {
+		return kv.ErrTxnAttemptInactive
+	})(server)
+	seedDedupItem(t, st, schema, "1", "2")
+
+	plan, err := server.updateItemWithRetry(ctx, appendListInput())
+	require.Nil(t, plan)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Equal(t, 1, coord.dispatches, "an ambiguous legacy attempt must not be retried in V4 format")
+	require.Len(t, coord.attemptIDs, 1)
+	require.Empty(t, coord.attemptIDs[0])
+}
+
+func TestItemWriteDedup_GateErrorFailsClosedBeforeDispatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := store.NewMVCCStore()
+	coord := newDedupTestCoordinator(st, 0, false)
+	schema, server := newDedupItemWriteServer(st, coord, true)
+	gateErr := errors.New("capability read failed")
+	WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error {
+		return gateErr
+	})(server)
+	seedDedupItem(t, st, schema, "1", "2")
+
+	plan, err := server.updateItemWithRetry(ctx, appendListInput())
+	require.Nil(t, plan)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.ErrorIs(t, err, gateErr)
+	require.Zero(t, coord.dispatches, "a failed capability check must not dispatch any transaction format")
 }
 
 func TestItemWriteDedup_PhaseDVouchesReuse(t *testing.T) {

@@ -320,6 +320,16 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	if plan.req == nil {
 		return plan, nil, nil
 	}
+	legacy := false
+	if d.txnAttemptCapabilityGate != nil {
+		gateErr := d.txnAttemptCapabilityGate(ctx, kv.PrimaryKeyForElems(plan.req.Elems))
+		switch {
+		case errors.Is(gateErr, kv.ErrTxnAttemptInactive):
+			legacy = true
+		case gateErr != nil:
+			return nil, nil, errors.WithStack(errors.Join(kv.ErrTransactionOutcomeUnknown, gateErr))
+		}
+	}
 	// Allocate through the coordinator so TSO-enabled deployments use the
 	// same timestamp source as Dispatch. The fallback still honors the HLC
 	// physical-ceiling fence.
@@ -329,13 +339,18 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	}
 	plan.req.StartTS = readTS
 	plan.req.CommitTS = commitTS
-	attemptID, err := newTxnAttemptID()
-	if err != nil {
-		return nil, nil, errors.WithStack(err)
+	if !legacy {
+		attemptID, idErr := newTxnAttemptID()
+		if idErr != nil {
+			return nil, nil, errors.WithStack(idErr)
+		}
+		plan.req.TxnAttemptID = attemptID
 	}
-	plan.req.TxnAttemptID = attemptID
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
 		// dispErr is already wrapped by commitItemWrite; return it raw.
+		if legacy && shouldPreserveTransactWriteAttempt(dispErr) {
+			return nil, nil, errors.WithStack(errors.Join(kv.ErrTransactionOutcomeUnknown, dispErr))
+		}
 		if shouldPreserveTransactWriteAttempt(dispErr) {
 			return nil, &reusableItemWrite{
 				plan:          plan,

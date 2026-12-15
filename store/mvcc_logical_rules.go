@@ -9,6 +9,12 @@ import (
 )
 
 func (s *pebbleStore) seekVisibleVersion(iter *pebble.Iterator, key []byte, seek []byte) bool {
+	// V2 groups every version of a logical key in one physical interval.
+	// The iterator bounds and readVisibleVersion enforce exact-key visibility,
+	// so the legacy overlap walk is unnecessary for point reads.
+	if s.keys == pebbleMemComparableKeys {
+		return iter.SeekGE(seek)
+	}
 	if s.usesLogicalMVCCRules() {
 		return s.seekLogicalVersionFrom(iter, key, seek)
 	}

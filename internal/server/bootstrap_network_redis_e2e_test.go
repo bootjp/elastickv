@@ -101,7 +101,7 @@ func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
 		require.True(t, process.runtime.BootstrapNetwork.DataReady())
 	}
 	runner := runtimeServerRunner{ctx: leader.ctx, eg: leader.eg, shardGroups: map[uint64]*kv.ShardGroup{1: leader.shard}, runtimes: []*clusterbootstrap.GroupRuntime{leader.runtime}, coordinate: leader.coordinate}
-	runner.redisTxnAttemptGate()
+	runner.startTxnAttemptActivationWorkers()
 	require.Eventually(t, func() bool { return follower.shard.CheckTxnAttempt(ctx) == nil }, bootstrapE2EWaitTimeout, 25*time.Millisecond)
 	// Real Redis ingress/forwarding retains Data ownership at each receiver.
 	// Redis TCP forwarding is distinct from the pinned gRPC network tests.
