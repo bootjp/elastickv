@@ -488,7 +488,7 @@ func (r *RedisServer) dispatchXAddReuse(
 		return "", false, dispErr
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, pending.attemptID, commitTS, pending.observedRoute.attemptRouteVersion(), dispErr)
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, pending.attemptID, commitTS, pending.observedRoute.attemptRouteVersion())
 		if routeErr := r.ensureRedisReadFenceRouteStable(pending.observedRoute); routeErr != nil {
 			return "", false, errors.Join(kv.ErrTransactionOutcomeUnknown, routeErr)
 		}

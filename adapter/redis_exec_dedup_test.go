@@ -42,7 +42,7 @@ func TestExecDedupFindsReceiptBeforeAmbiguousNoOpRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.PutAt(t.Context(), receipt.Key, receipt.Value, 20, 0))
 	srv := &RedisServer{store: st}
-	landed, err := srv.confirmRedisReuse(t.Context(), []*kv.Elem[kv.OP]{{Op: kv.Put, Key: primary, Value: []byte("v")}}, id, 60, 0, store.ErrWriteConflict)
+	landed, err := srv.confirmRedisReuse(t.Context(), []*kv.Elem[kv.OP]{{Op: kv.Put, Key: primary, Value: []byte("v")}}, id, 60, 0)
 	require.NoError(t, err)
 	require.True(t, landed, "an intermediate no-op leaves no receipt at its own timestamp")
 }
@@ -312,7 +312,7 @@ func TestRedisReuseMatchingValuesNeedAttemptReceipt(t *testing.T) {
 				{Op: kv.Put, Key: []byte("a"), Value: []byte("same")},
 				{Op: kv.Del, Key: []byte("b")},
 			}
-			confirmed, err := srv.confirmRedisReuse(ctx, elems, []byte("foreign-attempt!"), 20, 0, nil)
+			confirmed, err := srv.confirmRedisReuse(ctx, elems, []byte("foreign-attempt!"), 20, 0)
 			require.False(t, confirmed)
 			require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 		})

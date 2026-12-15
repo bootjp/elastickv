@@ -3231,7 +3231,7 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 		return nil, false, errors.WithStack(errRedisExecRouteChangedAfterAmbiguousAttempt)
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, pending.attemptID, commitTS, pending.observedRouteVersion, dispErr)
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, pending.attemptID, commitTS, pending.observedRouteVersion)
 		if probeErr != nil {
 			return nil, false, probeErr
 		}

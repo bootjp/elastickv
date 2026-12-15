@@ -249,7 +249,7 @@ func (r *RedisServer) dispatchListPushReuse(ctx context.Context, pending *reusab
 		return 0, false, dispErr
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		landed, probeErr := r.confirmRedisReuse(ctx, pending.ops, pending.attemptID, commitTS, pending.observedRouteVersion, dispErr)
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.ops, pending.attemptID, commitTS, pending.observedRouteVersion)
 		if probeErr != nil {
 			return 0, false, probeErr
 		}

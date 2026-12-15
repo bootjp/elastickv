@@ -11,7 +11,7 @@ import (
 // retry chain's successful Raft apply. User values and tombstones can match a
 // different transaction at the same timestamp, so they cannot certify EXEC's
 // cached read result.
-func (r *RedisServer) confirmRedisReuse(ctx context.Context, elems []*kv.Elem[kv.OP], id []byte, commitTS, observedRouteVersion uint64, conflict error) (bool, error) {
+func (r *RedisServer) confirmRedisReuse(ctx context.Context, elems []*kv.Elem[kv.OP], id []byte, commitTS, observedRouteVersion uint64) (bool, error) {
 	if err := r.ensureRedisReuseRouteStable(observedRouteVersion); err != nil {
 		return false, err
 	}
@@ -25,9 +25,6 @@ func (r *RedisServer) confirmRedisReuse(ctx context.Context, elems []*kv.Elem[kv
 	}
 	if landed {
 		return true, nil
-	}
-	if kv.IsCertifiedOnePhaseConflict(conflict) {
-		return false, nil
 	}
 	foreign, err := r.anyRedisWriteVersionAt(ctx, elems, commitTS)
 	if err != nil || foreign {
