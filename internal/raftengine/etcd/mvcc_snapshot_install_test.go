@@ -396,7 +396,7 @@ func checkMVCCReceivedCrashRecovery(t *testing.T, dir, phase string) {
 	require.NoDirExists(t, filepath.Join(dir, atomicdir.SnapshotGenerationSwapDir))
 }
 
-func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwnership, j *mvccWALJournal) (store.MVCCStore, OpenConfig) {
+func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwnership, j *mvccWALJournal, opts ...kv.FSMOption) (store.MVCCStore, OpenConfig) {
 	t.Helper()
 	st, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"))
 	require.NoError(t, err)
@@ -405,13 +405,27 @@ func openMVCCSnapshotTarget(t *testing.T, dir string, owner *RaftDirectoryOwners
 	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, _ store.MVCCActivation, _ uint64) ([32]byte, error) {
 		return j.current.Tag, nil
 	})
-	cfg := testMVCCStartupConfig(dir, kv.NewKvFSMWithHLC(st, kv.NewHLC(), verify), nil)
+	cfg := testMVCCStartupConfig(dir, kv.NewKvFSMWithHLC(st, kv.NewHLC(), append(opts, verify)...), nil)
 	cfg.directoryOwnership, cfg.mvccWALJournal = owner, j
 	return st, cfg
 }
 
 func makeMVCCInstallSnapshot(t *testing.T, dir string, activation store.MVCCActivation, term uint64,
 	requests ...raftengine.LearnerSnapshotRequest,
+) *raftpb.Snapshot {
+	t.Helper()
+	return makeMVCCInstallSnapshotAt(t, dir, activation, snapshotCrashIndex, term, requests...)
+}
+
+func makeMVCCInstallSnapshotAt(t *testing.T, dir string, activation store.MVCCActivation, index, term uint64,
+	requests ...raftengine.LearnerSnapshotRequest,
+) *raftpb.Snapshot {
+	t.Helper()
+	return makeMVCCInstallSnapshotWithControl(t, dir, activation, index, term, nil, requests...)
+}
+
+func makeMVCCInstallSnapshotWithControl(t *testing.T, dir string, activation store.MVCCActivation, index, term uint64,
+	stageControl func(store.MVCCStore), requests ...raftengine.LearnerSnapshotRequest,
 ) *raftpb.Snapshot {
 	t.Helper()
 	source, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"))
@@ -436,16 +450,21 @@ func makeMVCCInstallSnapshot(t *testing.T, dir string, activation store.MVCCActi
 		require.NoError(t, replay.ApplyRaftEntry(t.Context(), request.AddedIndex, func(ctx context.Context) error {
 			return metadata.StageRaftControlMetadata(ctx, key, body)
 		}))
-		writePendingLearnerRequest(t, source, snapshotCrashIndex, request)
+	}
+	if stageControl != nil {
+		stageControl(source)
+	}
+	if len(requests) != 0 {
+		writeLearnerInstallState(t, source, index, requests, nil)
 	}
 	clock := kv.NewHLC()
 	clock.SetPhysicalCeiling(snapshotCrashCeiling)
 	handle, err := kv.NewKvFSMWithHLC(source, clock).Snapshot()
 	require.NoError(t, err)
-	crc, err := writeFSMSnapshotFile(handle, filepath.Join(dir, fsmSnapDirName), snapshotCrashIndex)
+	crc, err := writeFSMSnapshotFile(handle, filepath.Join(dir, fsmSnapDirName), index)
 	require.NoError(t, err)
 	require.NoError(t, handle.Close())
-	return &raftpb.Snapshot{Data: encodeSnapshotToken(snapshotCrashIndex, crc), Metadata: &raftpb.SnapshotMetadata{
-		Index: proto.Uint64(snapshotCrashIndex), Term: proto.Uint64(term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+	return &raftpb.Snapshot{Data: encodeSnapshotToken(index, crc), Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(index), Term: proto.Uint64(term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
 	}}
 }

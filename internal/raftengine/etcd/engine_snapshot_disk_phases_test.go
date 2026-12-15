@@ -354,7 +354,9 @@ func TestLocalSnapshotPersistenceInterleavings(t *testing.T) {
 				var snapshot raftpb.Snapshot
 				snapshot, err = buildLocalSnapshot(storage, configPhaseIndex, []byte("prefix"))
 				require.NoError(t, err)
-				result, err = persistCapturedLocalSnapshot(fault, persist, snapshot)
+				result, err = persistCapturedLocalSnapshot(persist, snapshot, func(descriptor *raftpb.Snapshot) error {
+					return publishLocalSnapshot(fault, descriptor)
+				})
 			} else {
 				result, err = persistLocalSnapshotPayload(storage, persist, configPhaseIndex, []byte("prefix"))
 			}

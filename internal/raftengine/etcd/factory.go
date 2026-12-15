@@ -13,6 +13,8 @@ import (
 
 // FactoryConfig holds etcd-specific engine parameters.
 type FactoryConfig struct {
+	// SharedGRPCListener means Raft peers also serve KV forwarding on their Raft endpoint.
+	SharedGRPCListener bool
 	namespaceOwnership io.Closer
 	namespaceRecovery  NamespaceRecoveryVerifier
 	directoryOwnership *RaftDirectoryOwnership
@@ -100,14 +102,13 @@ func (f *Factory) SetRaftEnvelope(cipher *encryption.Cipher, cutover RaftCutover
 
 func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResult, error) {
 	peers := peersFromServers(cfg.Peers)
-	if persistedPeers, ok, err := LoadPersistedPeers(cfg.DataDir); err != nil {
-		return nil, errors.WithStack(err)
-	} else if ok {
-		peers = persistedPeers
-	}
-
 	var transport *GRPCTransport
-	if len(peers) > 1 || f.cfg.BootstrapStartup != nil {
+	if f.cfg.BootstrapStartup != nil {
+		if persistedPeers, ok, err := LoadPersistedPeers(cfg.DataDir); err != nil {
+			return nil, errors.WithStack(err)
+		} else if ok {
+			peers = persistedPeers
+		}
 		transport = NewGRPCTransport(peers)
 		transport.setStartupIngressBlocked(true)
 	}
@@ -120,6 +121,8 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	}
 
 	engine, err := Open(context.Background(), OpenConfig{
+		factoryTransport:          true,
+		SharedGRPCListener:        f.cfg.SharedGRPCListener,
 		asyncMVCCStorage:          f.usesAsyncRecovery(startup),
 		namespaceOwnership:        f.cfg.namespaceOwnership,
 		namespaceRecovery:         f.cfg.namespaceRecovery,
@@ -154,6 +157,7 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	if err != nil {
 		return nil, closeFailedEngineOpen(startup, transport, err)
 	}
+	transport = engine.transport
 
 	if startup.EngineOpened != nil {
 		startup.EngineOpened(engine)

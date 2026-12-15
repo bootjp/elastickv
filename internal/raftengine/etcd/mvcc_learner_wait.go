@@ -252,15 +252,14 @@ func (w mvccWaitingLearner) admits(msg raftpb.Message) bool {
 		return msg.GetCommit() == 0
 	}
 	if msg.GetType() == raftpb.MsgSnap {
-		metadata := msg.GetSnapshot().GetMetadata()
-		conf := metadata.GetConfState()
-		id := w.request.Peer
-		if !slices.Contains(conf.GetVoters(), msg.GetFrom()) {
-			return false
-		}
-		return metadata.GetIndex() >= w.request.Minimum && slices.Contains(conf.GetLearners(), id) &&
-			!slices.Contains(conf.GetVoters(), id) && !slices.Contains(conf.GetVotersOutgoing(), id) &&
-			!slices.Contains(conf.GetLearnersNext(), id)
+		return eligibleFirstLearnerSnapshot(msg.GetSnapshot().GetMetadata(), msg.GetFrom(), w.request.Peer, w.request.Minimum)
 	}
 	return false
+}
+
+func eligibleFirstLearnerSnapshot(metadata *raftpb.SnapshotMetadata, sender, learner, minimum uint64) bool {
+	conf := metadata.GetConfState()
+	return metadata.GetIndex() >= minimum && slices.Contains(conf.GetVoters(), sender) &&
+		slices.Contains(conf.GetLearners(), learner) && !slices.Contains(conf.GetVoters(), learner) &&
+		!slices.Contains(conf.GetVotersOutgoing(), learner) && !slices.Contains(conf.GetLearnersNext(), learner)
 }

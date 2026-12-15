@@ -14,11 +14,11 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// etcd/raft refuses to install a snapshot whose ConfState excludes the
-// recipient. Finish that send attempt locally and let Raft retry after the
-// regular snapshot worker publishes a prefix containing the new member.
+// Finish a send attempt locally when the retained snapshot cannot reach the
+// recipient or lacks a usable roster. Raft can retry after a new checkpoint.
 func (e *Engine) deferSnapshotForNewMember(msg raftpb.Message) bool {
-	if msg.GetType() != raftpb.MsgSnap || e.snapshotReqCh == nil {
+	if msg.GetType() != raftpb.MsgSnap || (e.snapshotReqCh == nil &&
+		(e.storagePipeline == nil || !e.requiresMVCCSnapshotRoutes())) {
 		return false
 	}
 	metadata := msg.GetSnapshot().GetMetadata()
@@ -26,18 +26,31 @@ func (e *Engine) deferSnapshotForNewMember(msg raftpb.Message) bool {
 	if _, ok := e.peers[to]; !ok {
 		return false
 	}
-	if metadata.GetIndex() >= e.snapshotMemberSince[to] && e.snapshotCanReachMember(metadata.GetConfState(), to) {
+	if e.snapshotDispatchEligible(msg, metadata) {
 		return false
 	}
 	if e.snapshotDemandByPeer == nil {
 		e.snapshotDemandByPeer = make(map[uint64]uint64)
 	}
-	e.snapshotDemandByPeer[to] = max(e.snapshotDemandByPeer[to], e.currentConfigIndex())
+	e.snapshotDemandByPeer[to] = max(e.snapshotDemandByPeer[to], e.currentConfigIndex(), metadata.GetIndex()+1)
 	attempt := e.beginSnapshotDispatch(msg)
 	if attempt.sequence != 0 || e.rawNode == nil {
 		e.deferReadyDispatchReport(snapshotOutcome(msg, attempt))
 	}
 	return true
+}
+
+func (e *Engine) snapshotDispatchEligible(msg raftpb.Message, metadata *raftpb.SnapshotMetadata) bool {
+	to := msg.GetTo()
+	if metadata.GetIndex() < e.snapshotMemberSince[to] || !e.snapshotCanReachMember(metadata, to) {
+		return false
+	}
+	if e.peerMVCCAuth == nil || !e.isLearnerNode[to] {
+		return true
+	}
+	// A learner can still be waiting for its first snapshot, even if a
+	// retained snapshot already covers its enrollment index.
+	return eligibleFirstLearnerSnapshot(metadata, msg.GetFrom(), to, e.snapshotDemandByPeer[to])
 }
 
 func (e *Engine) hasSnapshotDemand(snapshotIndex uint64) bool {
@@ -134,7 +147,19 @@ func (e *Engine) requestLearnerSnapshot(request raftengine.LearnerSnapshotReques
 	})
 }
 
-func (e *Engine) snapshotCanReachMember(conf *raftpb.ConfState, to uint64) bool {
+func (e *Engine) snapshotCanReachMember(metadata *raftpb.SnapshotMetadata, to uint64) bool {
+	conf := metadata.GetConfState()
+	if e.requiresMVCCSnapshotRoutes() {
+		if !validSnapshotPeerConfState(conf) {
+			return false
+		}
+		if peers := e.retainedSnapshotPeers(metadata); len(peers) != 0 {
+			return slices.ContainsFunc(peers, func(peer Peer) bool { return peer.NodeID == to })
+		}
+		if e.snapshotRosterNeedsCheckpoint(metadata) {
+			return false
+		}
+	}
 	found := false
 	for _, members := range [][]uint64{conf.GetVoters(), conf.GetLearners(), conf.GetVotersOutgoing()} {
 		for _, member := range members {
