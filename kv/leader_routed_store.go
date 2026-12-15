@@ -756,7 +756,7 @@ func (s *LeaderRoutedStore) GroupCommittedTimestampFloor(ctx context.Context, gr
 
 func (s *LeaderRoutedStore) AuthoritativeGroupCommittedTimestampFloor(ctx context.Context, groupID uint64) (uint64, error) {
 	if groupID != coordinateSingleGroupID {
-		return 0, errors.WithStack(ErrTSOCommitFloorUnavailable)
+		return 0, errors.WithStack(ErrLeaderNotFound)
 	}
 	return s.GlobalCommittedTimestampFloor(ctx)
 }

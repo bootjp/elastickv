@@ -329,6 +329,11 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	}
 	plan.req.StartTS = readTS
 	plan.req.CommitTS = commitTS
+	attemptID, err := newTxnAttemptID()
+	if err != nil {
+		return nil, nil, errors.WithStack(err)
+	}
+	plan.req.TxnAttemptID = attemptID
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
 		// dispErr is already wrapped by commitItemWrite; return it raw.
 		if shouldPreserveTransactWriteAttempt(dispErr) {

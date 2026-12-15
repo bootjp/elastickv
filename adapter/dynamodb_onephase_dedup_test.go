@@ -149,6 +149,9 @@ func TestItemWriteDedup_PriorAttemptDidNotLand_Applies(t *testing.T) {
 	require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, schema))
 	require.Equal(t, 2, coord.dispatches, "attempt 1 pre-rejects + reuse applies")
 	require.Equal(t, 0, coord.probeNoOps, "nothing landed, so the probe must miss and the reuse applies")
+	require.Len(t, coord.attemptIDs, 2)
+	require.Len(t, coord.attemptIDs[0], txnAttemptIDSize)
+	require.Equal(t, coord.attemptIDs[0], coord.attemptIDs[1], "reuse must preserve the initial attempt identity")
 }
 
 func TestItemWriteDedup_PhaseDVouchesReuse(t *testing.T) {

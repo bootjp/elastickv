@@ -381,7 +381,17 @@ func TestKernelMountReaddirPagesLargeDirectory(t *testing.T) {
 	want := make([]string, 0, count)
 	for i := range count {
 		name := "entry-" + strconv.Itoa(i)
-		require.NoError(t, os.WriteFile(filepath.Join(mountPoint, name), nil, 0o600))
+		path := filepath.Join(mountPoint, name)
+		err := os.WriteFile(path, nil, 0o600)
+		if errors.Is(err, syscall.EINTR) {
+			// Close can report EINTR after the empty file was created. Confirm
+			// the file exists before counting it toward the directory page test.
+			info, statErr := os.Stat(path)
+			require.NoError(t, statErr)
+			require.Zero(t, info.Size())
+		} else {
+			require.NoError(t, err)
+		}
 		want = append(want, name)
 	}
 	sort.Strings(want)

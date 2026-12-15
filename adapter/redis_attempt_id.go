@@ -8,10 +8,13 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-const redisAttemptIDSize = 16
+const (
+	txnAttemptIDSize   = 16
+	redisAttemptIDSize = txnAttemptIDSize
+)
 
-func newRedisAttemptID() ([]byte, error) {
-	id := make([]byte, redisAttemptIDSize)
+func newTxnAttemptID() ([]byte, error) {
+	id := make([]byte, txnAttemptIDSize)
 	if _, err := rand.Read(id); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -45,7 +48,7 @@ func (r *RedisServer) dispatchInitialAttempt(ctx context.Context, group *kv.Oper
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	id, err := newRedisAttemptID()
+	id, err := newTxnAttemptID()
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

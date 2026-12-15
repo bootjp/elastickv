@@ -53,6 +53,7 @@ type dedupTestCoordinator struct {
 	composedErrAtDispatch int
 	dispatches            int
 	probeNoOps            int
+	attemptIDs            [][]byte
 	// beforeDispatch, if set, runs at the start of each Dispatch with the
 	// 1-based dispatch number — lets a test inject a concurrent commit
 	// between the adapter's attempts.
@@ -329,6 +330,7 @@ func (c *dedupTestCoordinator) Dispatch(ctx context.Context, req *kv.OperationGr
 		return c.occAdapterCoordinator.Dispatch(ctx, req)
 	}
 	c.dispatches++
+	c.attemptIDs = append(c.attemptIDs, bytes.Clone(req.TxnAttemptID))
 	n := c.dispatches
 	if c.beforeDispatch != nil {
 		c.beforeDispatch(n)
