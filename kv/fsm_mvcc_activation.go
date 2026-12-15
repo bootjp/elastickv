@@ -3,7 +3,6 @@ package kv
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"slices"
 
@@ -279,7 +278,7 @@ func readRouteLogicalActivation(ctx context.Context, st routeActivationStore, ap
 // RouteScopedMigrationManifest is the digest of the exact required rule set.
 // Adding or changing a component requires a new protocol generation.
 func RouteScopedMigrationManifest() [32]byte {
-	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot"))
+	return store.RouteScopedMigrationManifest()
 }
 
 func stableMigrationConfiguration(conf raftengine.NativeConfiguration) bool {
