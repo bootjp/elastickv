@@ -15,6 +15,7 @@ const (
 	PolicyVersion            uint32 = 1
 	PolicyRetirementVersion  uint32 = 2
 	PolicyAdoptionVersion    uint32 = 3
+	PolicyRouteVersion       uint32 = 4
 	policyFrameOverhead             = len(policyMagic) + 4 + 4 + checksumSize
 	policyHeaderSize                = len(policyMagic) + 4 + 4
 	policyGenerationMinimum         = 2
@@ -172,7 +173,7 @@ func canonicalPolicy(in PolicyRecord) (PolicyRecord, error) {
 }
 
 func validatePolicyHeader(in PolicyRecord) error {
-	if in.Version < PolicyVersion || in.Version > PolicyAdoptionVersion {
+	if in.Version < PolicyVersion || in.Version > PolicyRouteVersion {
 		return errors.WithStack(ErrUnsupported)
 	}
 	if in.Identity.Cluster == (UUID{}) || in.BaselineDigest == (Digest{}) ||
@@ -764,7 +765,7 @@ func parsePolicyFrame(data []byte) (uint32, []byte, error) {
 		return 0, nil, errors.WithStack(ErrUnsupported)
 	}
 	version := binary.BigEndian.Uint32(data[len(policyMagic):])
-	if version < PolicyVersion || version > PolicyAdoptionVersion {
+	if version < PolicyVersion || version > PolicyRouteVersion {
 		return 0, nil, errors.WithStack(ErrUnsupported)
 	}
 	bodyLen := binary.BigEndian.Uint32(data[len(policyMagic)+4:])
@@ -791,6 +792,9 @@ func PolicyDigest(policy PolicyRecord) (Digest, error) {
 	}
 	if policy.Version == PolicyAdoptionVersion {
 		body = append([]byte("EKV-policy-adoption-v3\x00"), body...)
+	}
+	if policy.Version == PolicyRouteVersion {
+		body = append([]byte("EKV-policy-route-v4\x00"), body...)
 	}
 	return sha256.Sum256(body), nil
 }

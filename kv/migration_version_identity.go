@@ -62,6 +62,12 @@ func readMigrationVersionIdentity(ctx context.Context, metadata BootstrapMetadat
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
+	if len(value) > 1 && value[0] == store.RouteScopedVersion {
+		if _, err := store.DecodeRouteActivationRecord(value); err != nil {
+			return 0, errors.WithStack(err)
+		}
+		return store.RouteScopedVersion, nil
+	}
 	if len(value) != 1 || value[0] < migrationIdentityLegacyVersion || value[0] > migrationIdentityAdoptionVersion {
 		return 0, errors.New("invalid migration version identity marker")
 	}
@@ -177,6 +183,8 @@ func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.R
 // Called with a decoded migration identity, or zero for an absent marker.
 func migrationPolicyReaderFloor(version byte) uint32 {
 	switch version {
+	case store.RouteScopedVersion:
+		return raftbootstrap.PolicyRouteVersion
 	case migrationIdentityAdoptionVersion:
 		return raftbootstrap.PolicyAdoptionVersion
 	case migrationIdentityRetirementVersion:

@@ -19,19 +19,30 @@ var mvccLearnerRequestsKey = []byte(store.RaftControlReceiptKeyPrefix + "mvcc/le
 // ValidateMigrationReaderFloor checks the selected FSM or current entry view.
 // A protected policy may already exist before migration identity activation.
 func ValidateMigrationReaderFloor(ctx context.Context, st store.MVCCStore, id raftbootstrap.Identity) error {
-	if _, err := migrationVersionIdentityVersion(ctx, st); err != nil {
+	version, err := migrationVersionIdentityVersion(ctx, st)
+	if err != nil {
 		return err
 	}
 	metadata, ok := st.(store.RaftControlMetadataStore)
 	if !ok || id.Cluster == (raftbootstrap.UUID{}) {
+		if version == store.RouteScopedVersion {
+			return errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
 		return nil
 	}
+	return validateReaderPolicy(ctx, metadata, id, version)
+}
+
+func validateReaderPolicy(ctx context.Context, metadata BootstrapMetadataReader, id raftbootstrap.Identity, version byte) error {
 	key, err := BootstrapPolicyMetadataKey(id)
 	if err != nil {
 		return err
 	}
 	raw, err := metadata.ReadRaftControlMetadata(ctx, key)
 	if errors.Is(err, store.ErrKeyNotFound) {
+		if version == store.RouteScopedVersion {
+			return errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
 		return nil
 	}
 	if err != nil {
@@ -41,7 +52,7 @@ func ValidateMigrationReaderFloor(ctx context.Context, st store.MVCCStore, id ra
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if policy.Identity != id {
+	if policy.Identity != id || (policy.Version == raftbootstrap.PolicyRouteVersion) != (version == store.RouteScopedVersion) {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	return nil

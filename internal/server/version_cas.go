@@ -163,7 +163,7 @@ func validateVersionAdoptionReaderFloor(ctx context.Context, st store.MVCCStore,
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if policyVersion > raftbootstrap.PolicyAdoptionVersion || policyVersion < raftbootstrap.PolicyRetirementVersion || (adopting && policyVersion != raftbootstrap.PolicyAdoptionVersion) {
+	if policyVersion > raftbootstrap.PolicyRouteVersion || policyVersion < raftbootstrap.PolicyRetirementVersion || (adopting && policyVersion < raftbootstrap.PolicyAdoptionVersion) {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "incompatible retirement reader floor")
 	}
 	return nil

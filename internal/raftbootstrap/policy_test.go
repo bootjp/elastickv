@@ -147,7 +147,7 @@ func TestPolicyRecordStrictFrame(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalid)
 
 	unknown := bytes.Clone(valid)
-	binary.BigEndian.PutUint32(unknown[len(policyMagic):], PolicyAdoptionVersion+1)
+	binary.BigEndian.PutUint32(unknown[len(policyMagic):], PolicyRouteVersion+1)
 	rechecksumPolicy(unknown)
 	_, err = ParsePolicyRecord(unknown)
 	require.ErrorIs(t, err, ErrUnsupported)
@@ -193,7 +193,7 @@ func TestPolicyRecordValidation(t *testing.T) {
 		change func(*PolicyRecord)
 		want   error
 	}{
-		{"unknown-version", func(p *PolicyRecord) { p.Version = PolicyAdoptionVersion + 1 }, ErrUnsupported},
+		{"unknown-version", func(p *PolicyRecord) { p.Version = PolicyRouteVersion + 1 }, ErrUnsupported},
 		{"zero-cluster", func(p *PolicyRecord) { p.Identity.Cluster = UUID{} }, ErrInvalid},
 		{"zero-baseline", func(p *PolicyRecord) { p.BaselineDigest = Digest{} }, ErrInvalid},
 		{"zero-minimum", func(p *PolicyRecord) { p.Minimum.Entry = 0 }, ErrInvalid},
@@ -337,7 +337,7 @@ func TestValidateReservationTransition(t *testing.T) {
 		change func(*PolicyRecord, *PolicyRecord)
 		want   error
 	}{
-		{"invalid-previous", func(p, _ *PolicyRecord) { p.Version = PolicyAdoptionVersion + 1 }, ErrUnsupported},
+		{"invalid-previous", func(p, _ *PolicyRecord) { p.Version = PolicyRouteVersion + 1 }, ErrUnsupported},
 		{"invalid-next", func(_, n *PolicyRecord) { n.Reservation.EvidenceDigest = Digest{} }, ErrInvalid},
 		{"previous-reserved", func(p, _ *PolicyRecord) { p.Reservation = reservedPrevious }, ErrInvalid},
 		{"next-unreserved", func(_, n *PolicyRecord) { n.Reservation = nil }, ErrInvalid},

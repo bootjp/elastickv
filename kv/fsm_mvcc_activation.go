@@ -3,10 +3,10 @@ package kv
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -190,6 +190,7 @@ func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOptio
 }
 
 type routeActivationStore interface {
+	StageRouteActivation(context.Context, store.RouteActivationRecord) error
 	store.RaftControlMetadataStore
 	store.MVCCActivationStore
 	store.MigrationDrainInventoryStore
@@ -204,21 +205,15 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
 	}
 	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
-		if err := f.verifyRouteActivation(ctx, data); err != nil {
-			return err
-		}
-		// Never persist progress without a durable reader and replay floor.
-		return errRouteActivationDisabled
+		return f.stageRouteActivation(ctx, data)
 	})
 	if err == nil {
-		err = errRouteActivationDisabled
+		return nil
 	}
 	return haltErr(errors.Mark(err, ErrRaftEntryApply))
 }
 
-// verifyRouteActivation checks a committed frame inside its indexed apply
-// callback. This is not a grant to promote data or to publish a reader floor.
-func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte) error {
+func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte) error {
 	cmd, err := DecodeRouteScopedMigrationActivation(data)
 	if err != nil {
 		return err
@@ -245,7 +240,36 @@ func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte) error {
 	if cmd.Attempt != attempt {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
-	return f.routeActivationAuthorizer(cmd, *actual, attempt, logical.Index)
+	if err := f.routeActivationAuthorizer(cmd, *actual, attempt, logical.Index); err != nil {
+		return err
+	}
+	entry := f.pendingApplyIdentity
+	record := store.RouteActivationRecord{Logical: logical, Attempt: attempt, Entry: store.MVCCActivation{
+		Group: cmd.Group, Lineage: cmd.Lineage, Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest, ConfigurationIndex: actual.Index,
+	}}
+	return f.persistRouteActivation(ctx, st, record)
+}
+
+func (f *kvFSM) persistRouteActivation(ctx context.Context, st routeActivationStore, record store.RouteActivationRecord) error {
+	version, err := readMigrationVersionIdentity(ctx, st)
+	if err != nil {
+		return err
+	}
+	epoch, err := store.ReadVersionAdoptionEpoch(ctx, st)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	policy, err := readAppliedBootstrapPolicy(ctx, st, f.raftBootstrapIdentity, record.Entry.Index-1)
+	if err != nil {
+		return err
+	}
+	if version != migrationIdentityAdoptionVersion || epoch == 0 || policy.Version != raftbootstrap.PolicyAdoptionVersion {
+		return errRouteActivationDisabled
+	}
+	if err := f.stageRetirementReaderFloor(ctx, st, store.RouteScopedVersion); err != nil {
+		return err
+	}
+	return errors.Wrap(st.StageRouteActivation(ctx, record), "stage V4 activation")
 }
 
 func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {
@@ -285,7 +309,7 @@ func readRouteLogicalActivation(ctx context.Context, st routeActivationStore, ap
 // RouteScopedMigrationManifest is the digest of the exact required rule set.
 // Adding or changing a component requires a new protocol generation.
 func RouteScopedMigrationManifest() [32]byte {
-	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot"))
+	return store.RouteScopedMigrationManifest()
 }
 
 func stableMigrationConfiguration(conf raftengine.NativeConfiguration) bool {

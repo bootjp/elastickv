@@ -170,11 +170,19 @@ func validateGenerationOneFloor(ctx context.Context, rows BootstrapMetadataReade
 	if err != nil {
 		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
-	if (floor == raftbootstrap.PolicyAdoptionVersion) != (epoch != 0) {
+	if (floor >= raftbootstrap.PolicyAdoptionVersion) != (epoch != 0) {
 		return errors.Wrap(raftbootstrap.ErrInconsistent, "adoption epoch presence differs from reader floor")
 	}
 	// Activation of adoption consumes one entry for epoch one. Each later
 	// promotion or retirement advances at most once, regardless of page size.
+	if floor == raftbootstrap.PolicyRouteVersion {
+		// A dedicated drain publication and activation cannot advance the epoch.
+		const routeActivationEntries = 2
+		if entries < routeActivationEntries {
+			return errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		entries -= routeActivationEntries
+	}
 	if epoch > entries {
 		return errors.Wrap(raftbootstrap.ErrInconsistent, "adoption epoch exceeds available Raft entries")
 	}

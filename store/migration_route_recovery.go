@@ -1,0 +1,186 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+const migrationMarker = "migration-version-identity"
+
+func (s *pebbleStore) checkMigrationMarkerWrite(ctx context.Context, value []byte) error {
+	if len(value) > 1 && value[0] == RouteScopedVersion {
+		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
+	old, err := s.ReadRaftControlMetadata(ctx, []byte(migrationMarker))
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if len(old) > 1 && old[0] == RouteScopedVersion {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "V4 marker is immutable")
+	}
+	return nil
+}
+
+// StageRouteActivation runs after the policy upgrade in the same indexed batch.
+func (s *pebbleStore) StageRouteActivation(ctx context.Context, r RouteActivationRecord) error {
+	scope := s.raftEntryScopeFrom(ctx)
+	if !validMigrationDrainScope(scope, r.Entry.Index) {
+		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
+	body, err := r.MarshalBinary()
+	if err != nil {
+		return scope.fail(err)
+	}
+	old, err := s.ReadRaftControlMetadata(ctx, []byte(migrationMarker))
+	if err != nil || !bytes.Equal(old, []byte{byte(raftbootstrap.PolicyAdoptionVersion)}) {
+		return scope.fail(errors.Join(ErrMigrationDrainEvidenceUnavailable, err))
+	}
+	if err := s.checkRoutePublication(ctx, r); err != nil {
+		return scope.fail(err)
+	}
+	return scope.writeControlMetadata([]byte(RaftControlMetadataPrefix+migrationMarker), body, false)
+}
+
+func (s *pebbleStore) checkRoutePublication(ctx context.Context, r RouteActivationRecord) error {
+	inventory, err := s.readDrainInventory(ctx)
+	if err != nil {
+		return err
+	}
+	raw, err := s.ReadRaftControlMetadata(ctx, mvccActivationKey)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	logical, err := decodeMVCCActivation(raw)
+	if err != nil {
+		return err
+	}
+	if err := r.VerifyCut(logical, inventory, r.Entry.Index); err != nil {
+		return err
+	}
+	return s.checkRoutePolicyUpgrade(ctx, r)
+}
+
+func (s *pebbleStore) checkRoutePolicyUpgrade(ctx context.Context, r RouteActivationRecord) error {
+	id := raftbootstrap.Identity{Group: r.Entry.Group, Cluster: r.Entry.Lineage}
+	key, err := raftbootstrap.PolicyMetadataKey(id)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	raw, err := s.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	p, err := ParseMigrationReaderPolicy(raw)
+	if err != nil || p.Version != raftbootstrap.PolicyRouteVersion || p.Identity != id || p.Configuration.Index != r.Entry.ConfigurationIndex {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return nil
+}
+
+func (s *pebbleStore) readMigrationControl(db pebble.Reader, name string) ([]byte, error) {
+	key := s.keys.meta([]byte(RaftControlMetadataPrefix + name))
+	raw, closer, err := db.Get(key)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	body, err := s.decodeRaftControlValue(key, raw)
+	return body, errors.Join(err, closer.Close())
+}
+
+func (s *pebbleStore) routeRecord(db pebble.Reader) (RouteActivationRecord, error) {
+	body, err := s.readMigrationControl(db, migrationMarker)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return RouteActivationRecord{}, nil
+	}
+	if err != nil {
+		return RouteActivationRecord{}, err
+	}
+	if len(body) == 1 && body[0] > 0 && body[0] < RouteScopedVersion {
+		return RouteActivationRecord{}, nil
+	}
+	r, err := DecodeRouteActivationRecord(body)
+	return r, errors.Wrap(err, "unsupported migration version identity reader/apply floor")
+}
+
+func (s *pebbleStore) verifyRouteRecord(db pebble.Reader, r RouteActivationRecord) error {
+	logical, present, err := s.readMVCCActivation(db)
+	if err != nil || !present {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	body, err := s.readMigrationControl(db, migrationDrainInventoryKey)
+	if err != nil {
+		return err
+	}
+	inventory, err := decodeMigrationDrainInventory(body)
+	if err != nil {
+		return err
+	}
+	applied, closer, err := db.Get(s.keys.meta(metaAppliedIndexBytes))
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if len(applied) != timestampSize {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, closer.Close())
+	}
+	index := binary.LittleEndian.Uint64(applied)
+	if err := closer.Close(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := r.VerifyCut(logical, inventory, index); err != nil {
+		return err
+	}
+	return s.verifyRouteEpoch(db)
+}
+
+func (s *pebbleStore) verifyRouteEpoch(db pebble.Reader) error {
+	raw, err := s.readMigrationControl(db, versionAdoptionMetadataKey)
+	if err != nil {
+		return err
+	}
+	epoch, err := decodeVersionAdoptionEpoch(raw)
+	if err != nil || epoch == 0 {
+		return errors.Join(ErrVersionRetirementUnavailable, err)
+	}
+	return nil
+}
+
+func (s *pebbleStore) verifyRouteSnapshot(candidate pebble.Reader, index uint64) error {
+	old, err := s.routeRecord(s.db)
+	if err != nil {
+		return err
+	}
+	next, err := s.routeRecord(candidate)
+	if err != nil {
+		return err
+	}
+	if next.Entry.Index > index || (old.Entry.Index != 0 && index >= old.Entry.Index && old != next) {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "Raft snapshot crosses V4 cut without matching activation")
+	}
+	return nil
+}
+func (s *pebbleStore) verifyRoutePolicy(key, body []byte, r RouteActivationRecord) (bool, error) {
+	p, err := ParseMigrationReaderPolicy(body)
+	if err != nil {
+		return false, err
+	}
+	if p.Version != raftbootstrap.PolicyRouteVersion {
+		return false, nil
+	}
+	expected, err := raftbootstrap.PolicyMetadataKey(p.Identity)
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	if !bytes.Equal(key, s.keys.meta(append([]byte(RaftControlMetadataPrefix), expected...))) ||
+		p.Identity.Group != r.Entry.Group || p.Identity.Cluster != r.Entry.Lineage || p.Configuration.Index < r.Entry.ConfigurationIndex || r.Entry.Index == 0 {
+		return false, errors.Wrap(raftbootstrap.ErrInconsistent, "V4 policy and activation disagree")
+	}
+	return true, nil
+}

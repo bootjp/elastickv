@@ -106,6 +106,13 @@ func validMigrationDrainScope(scope *raftEntryScope, index uint64) bool {
 }
 
 func (s *pebbleStore) validateDrainPublication(ctx context.Context, inventory MigrationDrainInventory) error {
+	record, err := s.ReadRaftControlMetadata(ctx, []byte(migrationMarker))
+	if err != nil && !errors.Is(err, ErrKeyNotFound) {
+		return errors.WithStack(err)
+	}
+	if len(record) > 1 || (len(record) == 1 && record[0] >= RouteScopedVersion) {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "activation inventory is immutable")
+	}
 	applied, known, err := s.LastAppliedIndex()
 	if err != nil {
 		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)

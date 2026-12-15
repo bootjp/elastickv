@@ -249,6 +249,11 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 	if err := validateRaftControlStage(ctx, key, value); err != nil {
 		return scope.fail(err)
 	}
+	if string(key) == migrationMarker {
+		if err := s.checkMigrationMarkerWrite(ctx, value); err != nil {
+			return scope.fail(err)
+		}
+	}
 	return scope.writeControlMetadata(physical, value, remove)
 }
 

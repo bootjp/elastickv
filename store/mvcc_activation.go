@@ -241,9 +241,16 @@ func validMVCCRebasedLogicalRulesValue(raw []byte) bool {
 }
 
 func (s *pebbleStore) verifySnapshotMVCCActivation(candidate pebble.Reader, index uint64) error {
+	if err := s.verifyRouteSnapshot(candidate, index); err != nil {
+		return err
+	}
 	if err := s.verifyMigrationReaderFloor(candidate); err != nil {
 		return err
 	}
+	return s.verifySnapshotLogicalActivation(candidate, index)
+}
+
+func (s *pebbleStore) verifySnapshotLogicalActivation(candidate pebble.Reader, index uint64) error {
 	activation := s.mvccActivationIndex.Load()
 	if activation == 0 || index < activation {
 		return nil
@@ -295,9 +302,20 @@ func (s *pebbleStore) checkLegacyMVCCHistoryDrainedAfterOpen() error {
 // replay capability. Inspect the marker and every identity-scoped policy in
 // this generation, even on first install when there is no predecessor proof.
 func (s *pebbleStore) verifyMigrationReaderFloor(db pebble.Reader) (err error) {
-	if err := s.verifyMigrationIdentityMarker(db); err != nil {
+	r, err := s.routeRecord(db)
+	if err != nil {
 		return err
 	}
+	if r.Entry.Index != 0 {
+		if err := s.verifyRouteRecord(db, r); err != nil {
+			return err
+		}
+	}
+	return s.verifyReaderPolicies(db, r)
+}
+
+func (s *pebbleStore) verifyReaderPolicies(db pebble.Reader, r RouteActivationRecord) (err error) {
+	var found bool
 	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + "P/"))
 	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
 	if err != nil {
@@ -316,9 +334,14 @@ func (s *pebbleStore) verifyMigrationReaderFloor(db pebble.Reader) (err error) {
 		if err != nil {
 			return err
 		}
-		if _, err := ParseMigrationReaderPolicy(body); err != nil {
+		matched, err := s.verifyRoutePolicy(iter.Key(), body, r)
+		if err != nil {
 			return err
 		}
+		found = found || matched
+	}
+	if r.Entry.Index != 0 && !found {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "missing V4 policy")
 	}
 	return errors.WithStack(iter.Error())
 }
@@ -330,27 +353,8 @@ func ParseMigrationReaderPolicy(raw []byte) (raftbootstrap.PolicyRecord, error) 
 	if err != nil {
 		return raftbootstrap.PolicyRecord{}, errors.Wrap(err, "verify migration reader/apply policy floor")
 	}
-	if policy.Version > raftbootstrap.PolicyAdoptionVersion {
+	if policy.Version > raftbootstrap.PolicyRouteVersion {
 		return raftbootstrap.PolicyRecord{}, errors.Wrap(raftbootstrap.ErrUnsupported, "migration reader/apply policy floor")
 	}
 	return policy, nil
-}
-
-func (s *pebbleStore) verifyMigrationIdentityMarker(db pebble.Reader) error {
-	key := s.keys.meta([]byte(RaftControlMetadataPrefix + "migration-version-identity"))
-	raw, closer, err := db.Get(key)
-	switch {
-	case err == nil:
-		body, decodeErr := s.decodeRaftControlValue(key, raw)
-		if err := errors.Join(decodeErr, closer.Close()); err != nil {
-			return err
-		}
-		if len(body) != 1 || body[0] == 0 || uint32(body[0]) > raftbootstrap.PolicyAdoptionVersion {
-			return errors.New("unsupported migration version identity reader/apply floor")
-		}
-	case !errors.Is(err, pebble.ErrNotFound):
-		return errors.WithStack(err)
-	}
-
-	return nil
 }
