@@ -567,10 +567,16 @@ func (f *protectedTSOStateMachine) validateTSOCheckpoint(index uint64) error {
 
 func (f *protectedTSOStateMachine) CaptureOwnerSnapshotAt(index uint64) (raftengine.Snapshot, error) {
 	snap, err := kv.CaptureBootstrapCheckpoint(f.groupDir, f.backing, f.identity, index, f.preparation, f.checkpointCipher, func() (raftengine.Snapshot, error) {
-		if err := f.validateTSOCheckpoint(index); err != nil {
-			return nil, err
+		// The native owner serializes capture with apply. Guarded capture
+		// advances the scalar and backing marker across committed no-ops.
+		snapshot, err := f.GuardedTSOStateMachine.CaptureOwnerSnapshotAt(index)
+		if err != nil {
+			return nil, errors.WithStack(err)
 		}
-		return f.GuardedTSOStateMachine.CaptureOwnerSnapshotAt(index)
+		if err := f.validateTSOCheckpoint(index); err != nil {
+			return nil, errors.Join(err, snapshot.Close())
+		}
+		return snapshot, nil
 	})
 	return snap, errors.WithStack(err)
 }

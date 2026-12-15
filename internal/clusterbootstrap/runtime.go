@@ -266,7 +266,7 @@ func (spec *GroupBootstrapSpec) validatePreparationSource(metadata kv.BootstrapM
 		cut := etcd.SnapshotCut{Index: state.AppliedIndex(), Term: state.HardState().GetTerm()}
 		return spec.validateLearnerGrantPolicy(metadata, prepared, policy, cut, &request)
 	}
-	return spec.validateActivationPolicyGeneration(metadata, prepared, policy, state.AppliedIndex())
+	return spec.validateActivationPolicyGeneration(metadata, prepared, policy, etcd.SnapshotCut{Index: state.AppliedIndex()}, published.Proof != nil)
 }
 
 // encryptionConfigured is noderuntime.BootstrapEncryptionRequest.Configured: without it
@@ -490,7 +490,7 @@ func (spec *GroupBootstrapSpec) bindCheckpoint(sm raftengine.StateMachine, id et
 
 func (spec *GroupBootstrapSpec) validateCheckpointGeneration(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, policy raftbootstrap.PolicyRecord, index, nodeID uint64, grants *mvccLearnerGrantOwner) error {
 	if bootstrapBaselineHasMember(prepared.Probe.Configuration, nodeID) {
-		return spec.validateActivationPolicyGeneration(rows, prepared, policy, index)
+		return spec.validatePolicyAtCut(rows, prepared, policy, etcd.SnapshotCut{Index: index})
 	}
 	if grants == nil {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)

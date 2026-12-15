@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -314,6 +315,60 @@ func TestPreparedTSOExplicitFirstActivation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = clusterbootstrap.NewPreparedTSOStateMachine(st, nil, c.Identity, proof)
 	require.Error(t, err, "explicit preparation cannot replace active policy")
+
+	t.Run("active checkpoint after committed no-op", func(t *testing.T) {
+		vote, err := raftbootstrap.SignSlotVote(receipt, spec.Config.Local.Member, signer)
+		require.NoError(t, err)
+		command.Proof = &raftbootstrap.SlotProof{Receipt: receipt, Votes: []raftbootstrap.SlotVote{vote}}
+		publication, err := raftbootstrap.EncodeActivationCommand(command)
+		require.NoError(t, err)
+		sm.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(9, 2, 0, publication))
+		published := requireRestartType[raftbootstrap.ActivationReceipt](t, sm.Apply(publication))
+		sm.ClearApplyEntryIdentity()
+		require.Equal(t, raftbootstrap.ActivationReceiptAlreadyActive, published.Verdict)
+		sm.BindPreparation(prepared.ManifestDigest, t.TempDir())
+		// A missing validator fails after guarded capture. The backing's
+		// Close at cleanup also checks for leaked Pebble snapshots.
+		snap, err := sm.CaptureOwnerSnapshotAt(10)
+		require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+		require.Nil(t, snap)
+		called := false
+		sm.BindCheckpointPolicyValidator(func(rows kv.BootstrapMetadataReader, p kv.PreparedBootstrapActivation, live raftbootstrap.PolicyRecord, cut uint64) error {
+			called = true
+			require.EqualValues(t, 11, cut)
+			return kv.ValidateGenerationOnePolicy(t.Context(), rows, p.Probe.BaselineContext, live, cut)
+		})
+		snap, err = sm.CaptureOwnerSnapshotAt(11)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, snap.Close()) }()
+		require.True(t, called)
+		_, err = snap.WriteTo(io.Discard)
+		require.NoError(t, err)
+	})
+}
+
+func TestPreparedTSOCheckpointAfterNoOp(t *testing.T) {
+	spec, _, st, prepared := preparedTSOFixture(t, 7)
+	sm, err := clusterbootstrap.NewProtectedTSOStateMachine(st, nil, spec.Intent.Identity)
+	require.NoError(t, err)
+	sm.BindPreparation(prepared.ManifestDigest, spec.Dir)
+	snap, err := sm.CaptureOwnerSnapshotAt(8)
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	dst := requireRestartType[kv.TSODurableBacking](t, protectedTSOStore(t))
+	require.NoError(t, kv.RestoreTSOControlBacking(dst, 8, &image))
+
+	snap, err = sm.CaptureOwnerSnapshotAt(7)
+	require.ErrorIs(t, err, kv.ErrTSODurableBacking)
+	require.Nil(t, snap)
+	// Advance only the backing marker. The scalar is still at 8.
+	require.NoError(t, requireRestartType[raftengine.AppliedIndexWriter](t, st).SetDurableAppliedIndex(9))
+	snap, err = sm.CaptureOwnerSnapshotAt(10)
+	require.ErrorIs(t, err, kv.ErrTSODurableBacking)
+	require.Nil(t, snap)
 }
 
 func TestTSOPreparedImageBelowPersistedActivationFloor(t *testing.T) {

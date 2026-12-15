@@ -9,6 +9,22 @@ import (
 
 const versionAdoptionMetadataKey = "version-adoption/v1"
 const versionAdoptionSchema byte = 1
+const InitialVersionAdoptionEpoch uint64 = 1
+
+// ReadVersionAdoptionEpoch returns zero only when the row is absent at this cut.
+func ReadVersionAdoptionEpoch(ctx context.Context, rows RaftControlMetadataReader) (uint64, error) {
+	raw, err := rows.ReadRaftControlMetadata(ctx, []byte(versionAdoptionMetadataKey))
+	if errors.Is(err, ErrKeyNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, errors.Wrap(err, "read version adoption epoch")
+	}
+	if len(raw) == 0 {
+		return 0, errors.WithStack(ErrVersionRetirementUnavailable)
+	}
+	return decodeVersionAdoptionEpoch(raw)
+}
 
 func (s *pebbleStore) VersionAdoptionReady(ctx context.Context) error {
 	if err := s.lockOpenDB(); err != nil {
@@ -112,7 +128,7 @@ func (s *pebbleStore) StageVersionAdoptionActivation(ctx context.Context) error 
 	if state.adoptionEpoch != 0 {
 		return nil
 	}
-	state.adoptionEpoch = 1
+	state.adoptionEpoch = InitialVersionAdoptionEpoch
 	if err := stageVersionAdoptionEpoch(ctx, s, state.adoptionEpoch); err != nil {
 		return err
 	}
@@ -128,10 +144,10 @@ func (s *mvccStore) StageVersionAdoptionActivation(ctx context.Context) error {
 	if scope.staged.versionRetirement.adoptionEpoch != 0 {
 		return nil
 	}
-	if err := stageVersionAdoptionEpoch(ctx, s, 1); err != nil {
+	if err := stageVersionAdoptionEpoch(ctx, s, InitialVersionAdoptionEpoch); err != nil {
 		return err
 	}
-	scope.staged.versionRetirement.adoptionEpoch = 1
+	scope.staged.versionRetirement.adoptionEpoch = InitialVersionAdoptionEpoch
 	return nil
 }
 

@@ -366,6 +366,18 @@ func (n *bootstrapRotationE2ENode) read(t *testing.T, key, expected string) {
 	require.Equal(t, expected, string(value))
 }
 
+func (f *bootstrapRotationE2EFixture) requireEncryptedBusinessKey(t *testing.T, key []byte) {
+	t.Helper()
+	lock, err := store.AcquirePebbleLifecycle(filepath.Join(f.dir, "fsm.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, lock.Close()) }()
+	require.NoError(t, lock.InspectRecovery(func(st store.MVCCStore) error {
+		_, err := st.GetAt(t.Context(), key, ^uint64(0))
+		require.ErrorContains(t, err, "no cipher configured", "cipherless read of %q", key)
+		return nil
+	}))
+}
+
 func TestBootstrapRotationE2EActiveEnvelopesBusinessRestart(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	f := newBootstrapRotationE2EFixture(t, true)
@@ -385,11 +397,7 @@ func TestBootstrapRotationE2EActiveEnvelopesBusinessRestart(t *testing.T) {
 	node.read(t, "rotated-business", "encrypted-durable")
 	node.read(t, "legacy-key", "original-value")
 	node.close()
-	plain, err := store.NewPebbleStore(filepath.Join(f.dir, "fsm.db"))
-	require.NoError(t, err)
-	_, err = plain.GetAt(t.Context(), []byte("rotated-business"), ^uint64(0))
-	require.ErrorContains(t, err, "no cipher configured", "business data must actually be encrypted at rest")
-	require.NoError(t, plain.Close())
+	f.requireEncryptedBusinessKey(t, []byte("rotated-business"))
 	restarted := f.protected(t)
 	restarted.read(t, "rotated-business", "encrypted-durable")
 	restarted.read(t, "legacy-key", "original-value")

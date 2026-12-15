@@ -129,11 +129,69 @@ func verifyBootstrapAppliedIndex(st durableBootstrapIndex, applied uint64) error
 	return nil
 }
 
+// ValidateGenerationOnePolicy checks a generation-one policy at a published cut.
+func ValidateGenerationOnePolicy(ctx context.Context, rows BootstrapMetadataReader, baseline raftbootstrap.BaselineContext, policy raftbootstrap.PolicyRecord, applied uint64) error {
+	return ValidateRecoveredGenerationOnePolicy(ctx, rows, baseline, policy, applied, true)
+}
+
+// ValidateRecoveredGenerationOnePolicy checks the live policy against rows at
+// the applied cut. WAL recovery can observe a floor upgrade before publication.
+func ValidateRecoveredGenerationOnePolicy(ctx context.Context, rows BootstrapMetadataReader, baseline raftbootstrap.BaselineContext, policy raftbootstrap.PolicyRecord, applied uint64, published bool) error {
+	if policy.ActivationIndex <= baseline.CommitIndex || !policy.WithinApplied(applied) {
+		return errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	entries := applied - policy.ActivationIndex
+	if published {
+		if entries == 0 {
+			return errors.Wrap(raftbootstrap.ErrInconsistent, "cut too early for certificate publication")
+		}
+		entries--
+	}
+	floor := raftbootstrap.PolicyVersion
+	if baseline.Identity.Group != 0 {
+		version, err := readMigrationVersionIdentity(ctx, rows)
+		if err != nil {
+			return errors.Join(raftbootstrap.ErrInconsistent, err)
+		}
+		floor = migrationPolicyReaderFloor(version)
+	}
+	if err := validateGenerationOneFloor(ctx, rows, floor, entries); err != nil {
+		return err
+	}
+	return validateActivationPolicyAtVersion(baseline, policy, floor)
+}
+
+// entries excludes activation and, when present, certificate publication.
+func validateGenerationOneFloor(ctx context.Context, rows BootstrapMetadataReader, floor uint32, entries uint64) error {
+	if floor != raftbootstrap.PolicyVersion && entries == 0 {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "cut too early for reader floor upgrade")
+	}
+	epoch, err := store.ReadVersionAdoptionEpoch(ctx, rows)
+	if err != nil {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	if (floor == raftbootstrap.PolicyAdoptionVersion) != (epoch != 0) {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "adoption epoch presence differs from reader floor")
+	}
+	// Activation of adoption consumes one entry for epoch one. Each later
+	// promotion or retirement advances at most once, regardless of page size.
+	if epoch > entries {
+		return errors.Wrap(raftbootstrap.ErrInconsistent, "adoption epoch exceeds available Raft entries")
+	}
+	return nil
+}
+
+// ValidateInitialActivationPolicy checks the original policy at activation.
 func ValidateInitialActivationPolicy(baseline raftbootstrap.BaselineContext, policy raftbootstrap.PolicyRecord) error {
+	return validateActivationPolicyAtVersion(baseline, policy, raftbootstrap.PolicyVersion)
+}
+
+func validateActivationPolicyAtVersion(baseline raftbootstrap.BaselineContext, policy raftbootstrap.PolicyRecord, floor uint32) error {
 	initial, err := initialActivationPolicy(baseline, policy.ActivationIndex)
 	if err != nil {
 		return err
 	}
+	initial.Version = floor
 	want, err := raftbootstrap.PolicyDigest(initial)
 	if err != nil {
 		return errors.WithStack(err)

@@ -175,18 +175,25 @@ type checkpointProofReader struct {
 
 func (r *checkpointProofReader) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
 	raw, err := r.BootstrapMetadataReader.ReadRaftControlMetadata(ctx, key)
-	if err == nil {
-		if prev, ok := r.rows[string(key)]; ok && !bytes.Equal(prev, raw) {
-			return nil, errors.WithStack(raftbootstrap.ErrInconsistent)
-		}
-		r.rows[string(key)] = bytes.Clone(raw)
+	// Missing migration identity and adoption epoch rows also attest the
+	// reader floor. Use nil for absence, distinct from a present empty row.
+	var proof []byte
+	switch {
+	case err == nil:
+		proof = append([]byte{}, raw...)
+	case !errors.Is(err, store.ErrKeyNotFound):
+		return nil, errors.WithStack(err)
 	}
+	if prev, ok := r.rows[string(key)]; ok && ((prev == nil) != (proof == nil) || !bytes.Equal(prev, proof)) {
+		return nil, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	r.rows[string(key)] = proof
 	return raw, errors.WithStack(err)
 }
 
 func validateCheckpointPolicy(ctx context.Context, metadata BootstrapMetadataReader, prepared PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, index uint64, validate checkpointPolicyValidator) error {
 	if p.Generation == 1 {
-		return ValidateInitialActivationPolicy(prepared.Probe.BaselineContext, p)
+		return ValidateGenerationOnePolicy(ctx, metadata, prepared.Probe.BaselineContext, p, index)
 	}
 	if p.Reservation != nil {
 		return errors.Wrap(raftengine.ErrSnapshotDeferred, "retain committed membership reservation")
@@ -304,14 +311,21 @@ func (s *slotCheckpoint) verify(input io.Reader) (retErr error) {
 		if applied <= s.activation || applied != s.cut {
 			return errors.WithStack(raftbootstrap.ErrInconsistent)
 		}
-		for k, want := range s.rows {
-			got, err := read([]byte(k))
-			if err != nil || !bytes.Equal(got, want) {
-				return errors.Join(raftbootstrap.ErrInconsistent, err)
-			}
-		}
-		return nil
+		return s.verifyProofRows(read)
 	})
+}
+
+func (s *slotCheckpoint) verifyProofRows(read func([]byte) ([]byte, error)) error {
+	for k, want := range s.rows {
+		got, err := read([]byte(k))
+		if want == nil && errors.Is(err, store.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil || want == nil || !bytes.Equal(got, want) {
+			return errors.Join(raftbootstrap.ErrInconsistent, err)
+		}
+	}
+	return nil
 }
 
 // InspectBootstrapSnapshotBody decodes a candidate on private storage. The caller

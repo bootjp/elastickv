@@ -6,31 +6,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
-func proposeAdoptionRecoveryFrame(t *testing.T, process *multiEnablementProcess, frame []byte, err error) any {
+func proposeAdoptionRecoveryFrame(t *testing.T, process *multiEnablementProcess, frame []byte) (*raftengine.ProposalResult, error) {
 	t.Helper()
-	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
 	defer cancel()
 	owned, finish, err := process.domain.OperationAdmission(ctx, 1, kv.AdmissionMaintenance)
 	require.NoError(t, err)
 	result, err := process.shard.Proposer().Propose(owned, frame)
-	err = finish(err)
-	require.NoError(t, err)
-	if verdict, ok := result.Response.(error); ok {
-		require.NoError(t, verdict)
-	}
-	return result.Response
+	return result, finish(err)
 }
 
-// Native voters replicate the typed store controls and restore their real
-// snapshots. The attestation fixture is synthetic; catalog production and
-// routing of a complete move-back are covered separately in adapter tests.
+// Native admission fences new version cleanup. Previously adopted versions
+// are exercised by the store's snapshot restore and retirement GC tests.
 func TestVersionAdoptionNativeVotersColdRestart(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
@@ -46,7 +40,10 @@ func TestVersionAdoptionNativeVotersColdRestart(t *testing.T) {
 		JobId: 11, MigrationJobId: 11, Armed: true, TrackWrites: true, RouteStart: []byte("p"), RouteEnd: []byte("q"),
 		ExpectedCutoverVersion: 1, MinWriteTsExclusive: before.TS, RetentionPinTs: 1,
 	})
-	proposeAdoptionRecoveryFrame(t, leader, frame, err)
+	require.NoError(t, err)
+	result, err := proposeAdoptionRecoveryFrame(t, leader, frame)
+	require.NoError(t, err)
+	require.Nil(t, result.Response)
 	proof := &pb.MigrationOwnershipProof{Generation: "0123456789abcdef0123456789abcdef", LocalGroupId: 1, OwnerGroupId: 1,
 		CatalogVersion: 1, RouteId: 1, RouteStart: []byte("p"), RouteEnd: []byte("q"), WriteFloorKnown: true,
 		MinWriteTsExclusive: before.TS, SourceTrackerVersion: 1, DescriptorHash: bytes.Repeat([]byte{1}, 32),
@@ -54,54 +51,36 @@ func TestVersionAdoptionNativeVotersColdRestart(t *testing.T) {
 	frame, err = kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 11,
 		Mode:                      pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_SOURCE_OWNERSHIP_ACQUIRE,
 		RequireConfigurationIndex: true, ExpectedConfigurationIndex: configuration, Ownership: proof})
-	proposeAdoptionRecoveryFrame(t, leader, frame, err)
+	require.NoError(t, err)
+	result, err = proposeAdoptionRecoveryFrame(t, leader, frame)
+	require.NoError(t, err)
+	require.Equal(t, store.CleanupVersionsResult{Done: true}, result.Response)
+	ownershipIndex := result.CommitIndex
 	frame, err = kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 11,
 		Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, RangeStart: key, RangeEnd: []byte("protected-kez"),
 		MaxCommitTs: before.TS, MaxVersions: 1, RequireConfigurationIndex: true, ExpectedConfigurationIndex: configuration,
 		ExpectedSourceGroupId: 1})
-	retirement, ok := proposeAdoptionRecoveryFrame(t, leader, frame, err).(store.CleanupVersionsResult)
-	require.True(t, ok)
-	require.NotEmpty(t, retirement.RetirementID)
-	frame, err = kv.MarshalTargetStagedReadinessCommand(&pb.TargetStagedReadinessRequest{JobId: 12, MigrationJobId: 12,
-		Armed: true, RouteStart: []byte("p"), RouteEnd: []byte("q"), ExpectedCutoverVersion: 2, MinWriteTsExclusive: before.TS + 1})
-	proposeAdoptionRecoveryFrame(t, leader, frame, err)
-	proof.CatalogVersion, proof.Staged, proof.SourceTrackerVersion = 2, true, 0
-	proof.MinWriteTsExclusive = before.TS + 1
-	frame, err = kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: 12,
-		Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_OWNERSHIP_ACQUIRE, RequireConfigurationIndex: true,
-		ExpectedConfigurationIndex: configuration, Ownership: proof})
-	proposeAdoptionRecoveryFrame(t, leader, frame, err)
-	frame, err = kv.MarshalMigrationImportCommand(&pb.ImportRangeVersionsRequest{JobId: 12, BatchSeq: 1,
-		Versions: []*pb.MVCCVersion{{Key: key, CommitTs: before.TS, Value: before.Value, ExpireAt: before.ExpireAt}}})
-	proposeAdoptionRecoveryFrame(t, leader, frame, err)
-	frame, err = kv.MarshalMigrationPromoteCommand(&pb.PromoteStagedVersionsRequest{JobId: 12})
-	proposeAdoptionRecoveryFrame(t, leader, frame, err)
-	assertRecoveredAdoption(t, processes, before, retirement.RetirementID)
+	require.NoError(t, err)
+	result, err = proposeAdoptionRecoveryFrame(t, leader, frame)
+	require.ErrorIs(t, err, store.ErrMigrationCleanupCutover)
+	require.Nil(t, result)
 	for _, process := range processes {
 		require.Eventually(t, func() bool {
-			return process.runtime.Engine.Status().LastSnapshotIndex >= process.runtime.Engine.Status().AppliedIndex
+			return process.runtime.Engine.Status().LastSnapshotIndex >= ownershipIndex
 		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 	}
+	assertSourceVersion := func() {
+		t.Helper()
+		for _, process := range processes {
+			retirement := requireRestartType[store.VersionRetirementStore](t, process.runtime.Store)
+			require.NoError(t, retirement.VersionAdoptionReady(t.Context()))
+			value, err := store.GetVersionAt(t.Context(), process.runtime.Store, key, ^uint64(0))
+			require.NoError(t, err)
+			require.Equal(t, before, value)
+		}
+	}
+	assertSourceVersion()
 	multiEnablementStop(t, processes)
 	processes = multiEnablementStart(t, base, identities, true)
-	assertRecoveredAdoption(t, processes, before, retirement.RetirementID)
-}
-
-func assertRecoveredAdoption(t *testing.T, processes []*multiEnablementProcess, before store.VersionedValue, id string) {
-	t.Helper()
-	for _, process := range processes {
-		require.Eventually(t, func() bool {
-			value, err := store.GetVersionAt(t.Context(), process.runtime.Store, []byte("protected-key"), ^uint64(0))
-			return err == nil && bytes.Equal(value.Value, before.Value) && value.TS == before.TS && value.ExpireAt == before.ExpireAt
-		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
-		retirement, ok := process.runtime.Store.(store.VersionRetirementStore)
-		require.True(t, ok)
-		require.NoError(t, retirement.VersionAdoptionReady(t.Context()))
-		gc, err := retirement.ReclaimVersionRetirement(t.Context(), 11, id)
-		require.NoError(t, err)
-		require.True(t, gc.Done, "old predecessors may be collected, but the adopted head must survive")
-		value, err := store.GetVersionAt(t.Context(), process.runtime.Store, []byte("protected-key"), ^uint64(0))
-		require.NoError(t, err)
-		require.Equal(t, before, value)
-	}
+	assertSourceVersion()
 }

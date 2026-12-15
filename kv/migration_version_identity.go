@@ -51,6 +51,10 @@ func migrationVersionIdentityVersion(ctx context.Context, st store.MVCCStore) (b
 	if !ok {
 		return 0, nil
 	}
+	return readMigrationVersionIdentity(ctx, metadata)
+}
+
+func readMigrationVersionIdentity(ctx context.Context, metadata BootstrapMetadataReader) (byte, error) {
 	value, err := metadata.ReadRaftControlMetadata(ctx, migrationVersionIdentityKey)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return 0, nil
@@ -151,10 +155,7 @@ func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.R
 	if err != nil {
 		return err
 	}
-	floor := raftbootstrap.PolicyRetirementVersion
-	if version >= migrationIdentityAdoptionVersion {
-		floor = raftbootstrap.PolicyAdoptionVersion
-	}
+	floor := migrationPolicyReaderFloor(version)
 	if policy.Version >= floor {
 		return nil
 	}
@@ -171,4 +172,16 @@ func (f *kvFSM) stageRetirementReaderFloor(ctx context.Context, metadata store.R
 		return err
 	}
 	return errors.WithStack(metadata.StageRaftControlMetadata(ctx, key, data))
+}
+
+// Called with a decoded migration identity, or zero for an absent marker.
+func migrationPolicyReaderFloor(version byte) uint32 {
+	switch version {
+	case migrationIdentityAdoptionVersion:
+		return raftbootstrap.PolicyAdoptionVersion
+	case migrationIdentityRetirementVersion:
+		return raftbootstrap.PolicyRetirementVersion
+	default:
+		return raftbootstrap.PolicyVersion
+	}
 }

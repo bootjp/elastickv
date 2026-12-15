@@ -250,15 +250,16 @@ func (spec *GroupBootstrapSpec) compareCachedSlot(id etcd.WALIdentity, expected 
 	return nil
 }
 
-func (spec *GroupBootstrapSpec) validateActivationPolicyGeneration(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, applied uint64) error {
-	return spec.validatePolicyAtCut(rows, prepared, p, etcd.SnapshotCut{Index: applied})
+// Activated images and owner checkpoints require a published certificate.
+func (spec *GroupBootstrapSpec) validatePolicyAtCut(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, cut etcd.SnapshotCut) error {
+	return spec.validateActivationPolicyGeneration(rows, prepared, p, cut, true)
 }
 
-func (spec *GroupBootstrapSpec) validatePolicyAtCut(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, cut etcd.SnapshotCut) error {
+func (spec *GroupBootstrapSpec) validateActivationPolicyGeneration(rows kv.BootstrapMetadataReader, prepared kv.PreparedBootstrapActivation, p raftbootstrap.PolicyRecord, cut etcd.SnapshotCut, published bool) error {
 	applied := cut.Index
 	baseline := prepared.Probe.BaselineContext
 	if p.Generation == 1 {
-		return errors.WithStack(kv.ValidateInitialActivationPolicy(baseline, p))
+		return errors.WithStack(kv.ValidateRecoveredGenerationOnePolicy(context.Background(), rows, baseline, p, applied, published))
 	}
 	if p.Identity.Group != 0 && p.Reservation == nil {
 		if bootstrapBaselineHasMember(baseline.Configuration, spec.Config.Local.Member) {

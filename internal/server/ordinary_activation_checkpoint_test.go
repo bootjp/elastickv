@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,6 +68,19 @@ func TestOrdinaryColdActivationCheckpoint(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 13, desc.Metadata.GetIndex())
 			good := desc.Data
+			t.Run("stale-body-restore", func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "fsm.db")
+				require.NoError(t, os.CopyFS(path, os.DirFS(predecessor)))
+				st, err := store.NewPebbleStore(path)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, st.Close()) }()
+				fsm := kv.NewBootstrapCheckpointFSM(st, nil, nil, nil)
+				restore := requireRestartType[interface{ RestoreAt(uint64, io.Reader) error }](t, fsm)
+				err = restore.RestoreAt(desc.Metadata.GetIndex(), bytes.NewReader(stale))
+				require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+				require.ErrorContains(t, err, "body applied index 12 differs from selected cut 13")
+				checkColdCheckpointStore(t, st, true, manifest)
+			})
 			for _, bad := range []bool{true, false} {
 				t.Run(fmt.Sprintf("stale-%t", bad), func(t *testing.T) {
 					t.Cleanup(func() {
@@ -85,8 +99,7 @@ func TestOrdinaryColdActivationCheckpoint(t *testing.T) {
 						closeRaftGroupRuntimes(nodes)
 						tracker.Close()
 						if bad {
-							require.ErrorContains(t, err, "body applied index 12 differs from selected cut 13")
-							require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+							require.ErrorContains(t, err, "descriptor body differs from WAL checkpoint")
 						} else {
 							require.NoError(t, err)
 						}

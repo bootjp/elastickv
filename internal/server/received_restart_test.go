@@ -93,6 +93,15 @@ func restartEncrypted(t *testing.T, f *bootstrapRotationE2EFixture, launch bool)
 	return runtimes, err
 }
 
+func (f *bootstrapRotationE2EFixture) restartDecryption(t *testing.T, sc *encryption.Sidecar) store.PebbleStoreOption {
+	t.Helper()
+	keys := encryption.NewKeystore()
+	require.NoError(t, encryption.HydrateKeystoreFromSidecar(keys, f.wrapper, sc))
+	cipher, err := encryption.NewCipher(keys)
+	require.NoError(t, err)
+	return store.WithRecoveryDecryption(cipher)
+}
+
 func encryptedRestartImage(t *testing.T, f *bootstrapRotationE2EFixture, mode string, index uint64) []byte {
 	t.Helper()
 	opens, err := prepareReceivedGroups("n1", f.base, []noderuntime.GroupSpec{f.group}, false, false, noderuntime.BootstrapConfig{PeerConfigDir: f.configDir})
@@ -110,13 +119,9 @@ func encryptedRestartImage(t *testing.T, f *bootstrapRotationE2EFixture, mode st
 	require.NoError(t, opens.close())
 	sc, err := encryption.ReadSidecar(f.sidecarPath)
 	require.NoError(t, err)
-	keys := encryption.NewKeystore()
-	require.NoError(t, encryption.HydrateKeystoreFromSidecar(keys, f.wrapper, sc))
-	cipher, err := encryption.NewCipher(keys)
-	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "candidate")
 	require.NoError(t, os.CopyFS(path, os.DirFS(filepath.Join(f.dir, "fsm.db"))))
-	st, err := store.NewPebbleStore(path, store.WithRecoveryDecryption(cipher))
+	st, err := store.NewPebbleStore(path, f.restartDecryption(t, sc))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, st.Close()) }()
 	require.NoError(t, requireRestartType[raftengine.AppliedIndexWriter](t, st).SetDurableAppliedIndex(index))
@@ -426,16 +431,17 @@ func checkActivatedEncryptedRestart(t *testing.T, kill bool) {
 	node.close()
 	index := cut + 10
 	image := encryptedRestartImage(t, f, "activated", index)
-	plain, err := store.NewPebbleStore(filepath.Join(f.dir, "fsm.db"))
+	f.requireEncryptedBusinessKey(t, key)
+	sc, err := encryption.ReadSidecar(f.sidecarPath)
 	require.NoError(t, err)
-	_, err = plain.GetAt(t.Context(), key, ^uint64(0))
-	require.ErrorContains(t, err, "no cipher configured")
-	meta := requireRestartType[store.RaftControlMetadataStore](t, plain)
+	st, err := store.NewPebbleStore(filepath.Join(f.dir, "fsm.db"), f.restartDecryption(t, sc))
+	require.NoError(t, err)
+	meta := requireRestartType[store.RaftControlMetadataStore](t, st)
 	prepared, err := kv.ReadPreparedBootstrapActivation(t.Context(), meta, f.manifest.Identity)
 	require.NoError(t, err)
 	removeRestartPreparation(t, meta, prepared)
-	require.NoError(t, requireRestartType[raftengine.AppliedIndexWriter](t, plain).SetDurableAppliedIndex(index))
-	require.NoError(t, plain.Close())
+	require.NoError(t, requireRestartType[raftengine.AppliedIndexWriter](t, st).SetDurableAppliedIndex(index))
+	require.NoError(t, st.Close())
 	writeInterruptedCut(t, f.dir, 1, index, f.manifest.Configuration.Index, image, false)
 	if kill {
 		launchThroughReceivedCompletion(t, f.dir, index, encryptedRestartArgs(f))

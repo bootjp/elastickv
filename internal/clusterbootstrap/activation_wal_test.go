@@ -191,8 +191,9 @@ func TestPortablePolicyGenerationRequiresCommittedReservation(t *testing.T) {
 	defer w.Close()
 	e := &raftpb.Entry{Index: proto.Uint64(13), Term: proto.Uint64(7), Type: raftpb.EntryNormal.Enum(), Data: append(binary.BigEndian.AppendUint64([]byte{1}, 1), payload...)}
 	require.NoError(t, w.Save(&raftpb.HardState{Commit: proto.Uint64(12), Term: proto.Uint64(7)}, []*raftpb.Entry{e}))
-	require.Error(t, spec.validateActivationPolicyGeneration(rows, prepared, p, 13))
+	cut := etcd.SnapshotCut{Index: 13}
+	require.Error(t, spec.validateActivationPolicyGeneration(rows, prepared, p, cut, false))
 	require.NoError(t, w.Save(&raftpb.HardState{Commit: proto.Uint64(13), Term: proto.Uint64(7)}, nil))
 	require.NoError(t, w.Sync())
-	require.NoError(t, spec.validateActivationPolicyGeneration(rows, prepared, p, 13))
+	require.NoError(t, spec.validateActivationPolicyGeneration(rows, prepared, p, cut, false))
 }

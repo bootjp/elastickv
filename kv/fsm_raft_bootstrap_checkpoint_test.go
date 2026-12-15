@@ -104,7 +104,7 @@ func checkCheckpointBody(t *testing.T, sst bool) {
 	_, err = source.WriteTo(&copied)
 	require.NoError(t, err)
 	require.NoError(t, source.Close())
-	omitted, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"))
+	omitted, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"), store.WithSSTIngestSnapshots(sst))
 	require.NoError(t, err)
 	defer omitted.Close()
 	stale := activationFSM(t, omitted, id, native)
@@ -177,6 +177,96 @@ func checkCheckpointBody(t *testing.T, sst bool) {
 		require.Equal(t, "committed", string(v))
 		require.NoError(t, dest.Close())
 	}
+	// Freeze a body with the right policy, receipt and cut but the
+	// wrong marker, then validate against the healthy owner rows.
+	checkMarkerBody := func(t *testing.T, cut uint64, corrupt, healthy []byte) {
+		t.Helper()
+		meta := activationMetadata(t, st)
+		writeMarker := func(value []byte) {
+			require.NoError(t, meta.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+				if value == nil {
+					return meta.DeleteRaftControlMetadata(ctx, migrationVersionIdentityKey)
+				}
+				return meta.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, value)
+			}))
+		}
+		writeMarker(corrupt)
+		body, err := f.CaptureOwnerSnapshot()
+		require.NoError(t, err)
+		defer body.Close()
+		writeMarker(healthy)
+		snap, err := capture(cut, func() (raftengine.Snapshot, error) { return body, nil })
+		require.NoError(t, err)
+		_, err = snap.WriteTo(io.Discard)
+		require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+	}
+	t.Run("unexpected migration identity in exported body", func(t *testing.T) {
+		checkMarkerBody(t, 13, []byte{2}, nil)
+	})
+	f.SetApplyIndex(14)
+	require.Nil(t, f.Apply([]byte(raftengine.RetirementMigrationVersionIdentityFrame)))
+	t.Run("missing migration identity in exported body", func(t *testing.T) {
+		checkMarkerBody(t, 14, nil, []byte{2})
+	})
+	t.Run("extra epoch in retirement body", func(t *testing.T) {
+		const cut = 14
+		policy, err := LoadAppliedBootstrapPolicy(t.Context(), st, id, cut)
+		require.NoError(t, err)
+		require.Equal(t, raftbootstrap.PolicyRetirementVersion, policy.Version)
+		require.NoError(t, stale.Restore(bytes.NewReader(image.Bytes())))
+		stageCheckpointFloor(t, omitted, policy, cut, true)
+		snap, err := capture(cut, stale.CaptureOwnerSnapshot)
+		require.NoError(t, err)
+		defer snap.Close()
+		_, err = snap.WriteTo(io.Discard)
+		require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+	})
+	t.Run("adoption epoch in exported body", func(t *testing.T) {
+		const cut = 15
+		f.SetApplyIndex(cut)
+		require.Nil(t, f.Apply(EncodeMigrationVersionIdentityActivation()))
+		policy, err := LoadAppliedBootstrapPolicy(t.Context(), st, id, cut)
+		require.NoError(t, err)
+		require.Equal(t, raftbootstrap.PolicyAdoptionVersion, policy.Version)
+
+		// Rebuild the same cut on a second store, omitting only the epoch
+		// that a real v3 entry commits alongside its policy and marker.
+		require.NoError(t, stale.Restore(bytes.NewReader(image.Bytes())))
+		stageCheckpointFloor(t, omitted, policy, cut, false)
+		requireCASProgress(t, stale, cut)
+		for _, tc := range []struct {
+			source *kvFSM
+			valid  bool
+		}{{f, true}, {stale, false}} {
+			snap, err := capture(cut, tc.source.CaptureOwnerSnapshot)
+			require.NoError(t, err)
+			_, err = snap.WriteTo(io.Discard)
+			require.NoError(t, snap.Close())
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+			}
+		}
+	})
+}
+
+// Stage the owner's policy and marker while choosing epoch presence independently
+// to exercise a body that differs from the owner in just that row.
+func stageCheckpointFloor(t *testing.T, st store.MVCCStore, policy raftbootstrap.PolicyRecord, cut uint64, withEpoch bool) {
+	t.Helper()
+	writer, ok := st.(store.RaftEntryApplier)
+	require.True(t, ok)
+	meta := activationMetadata(t, st)
+	require.NoError(t, writer.ApplyRaftEntry(t.Context(), cut, func(ctx context.Context) error {
+		stageGuardedNewPolicy(t, ctx, st, policy)
+		if err := meta.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, []byte{byte(policy.Version)}); err != nil || !withEpoch {
+			return err
+		}
+		retirement, ok := st.(store.VersionRetirementStore)
+		require.True(t, ok)
+		return retirement.StageVersionAdoptionActivation(ctx)
+	}))
 }
 
 func TestActivationInspectionCrashAfterSSTIngest(t *testing.T) {
@@ -303,6 +393,7 @@ func TestCheckpointCompletedLearnerPolicy(t *testing.T) {
 		}))
 	}
 	write(added, raw)
+	clear(rows.rows)
 	require.NoError(t, check(p, verify))
 	require.Equal(t, raw, rows.rows[string(key)])
 	owner := &bootstrapCheckpointFSM{kvFSM: f}
