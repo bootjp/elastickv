@@ -34,10 +34,10 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	require.NoError(t, err)
 	conf := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "node1:9000"}}}
 	frame, err := MarshalRouteScopedMigrationActivation(RouteScopedMigrationActivation{
-		Group: logical.Group, Lineage: logical.Lineage, Configuration: conf, LogicalActivationIndex: logical.Index,
+		Group: logical.Group, Lineage: logical.Lineage, Configuration: conf, LogicalActivation: logical,
 		Attempt: attempt, DrainFence: inventory.FenceDigest, Manifest: RouteScopedMigrationManifest(), Authorization: []byte{1}})
 	require.NoError(t, err)
-	WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error {
+	WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, store.MVCCActivation) error {
 		return nil
 	})(f)
 	cmd, err := DecodeRouteScopedMigrationActivation(frame)

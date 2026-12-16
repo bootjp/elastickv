@@ -113,9 +113,9 @@ func (t mvccActivationTrust) authorize(_ context.Context, cmd kv.MVCCActivationC
 	})
 }
 
-// The expected attempt and logical index must come from the local durable cut.
-func (t mvccActivationTrust) verifyRouteScopedApprovals(cmd kv.RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, attempt [32]byte, logicalIndex uint64) error {
-	if cmd.Attempt != attempt || cmd.LogicalActivationIndex != logicalIndex {
+// The expected attempt and logical activation must come from the local durable cut.
+func (t mvccActivationTrust) verifyRouteScopedApprovals(cmd kv.RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, attempt [32]byte, logical store.MVCCActivation) error {
+	if cmd.Attempt != attempt || cmd.LogicalActivation != logical {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
 	if cmd.Group != t.Group || cmd.Lineage != t.Lineage || !kv.MVCCActivationConfigurationMatches(cmd.Configuration, actual) {

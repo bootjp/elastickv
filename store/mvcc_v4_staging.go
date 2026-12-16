@@ -59,6 +59,14 @@ func (t *MigrationV4Transfer) StageHeader() ([sha256.Size]byte, error) {
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
+	emptyDigest := sha256.Sum256(nil)
+	emptyTerminal := v4.Page{
+		HeaderDigest: s.headerDigest[:], Sequence: 1, Terminal: true,
+		EventDigest: emptyDigest[:], OrderedEvents: &v4.Events{},
+	}
+	if limits.Bytes < s.codec.PageSize(&emptyTerminal) {
+		return [sha256.Size]byte{}, ErrInvalidExportBudget
+	}
 	if err := s.reserveHeader(t.ctx, t.st, limits); err != nil {
 		return [sha256.Size]byte{}, err
 	}

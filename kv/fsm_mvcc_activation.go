@@ -176,17 +176,17 @@ func (f *kvFSM) MVCCLearnerActivation(ctx context.Context) (raftengine.AppliedEn
 // RouteScopedMigrationActivation binds the complete v4 rule to a single
 // activation attempt and to the earlier logical MVCC activation on this group.
 type RouteScopedMigrationActivation struct {
-	Group                  uint64
-	Lineage                [16]byte
-	Configuration          raftengine.NativeConfiguration
-	Attempt                [32]byte
-	DrainFence             [32]byte
-	LogicalActivationIndex uint64
-	Manifest               [32]byte
-	Authorization          []byte
+	Group             uint64
+	Lineage           [16]byte
+	Configuration     raftengine.NativeConfiguration
+	Attempt           [32]byte
+	DrainFence        [32]byte
+	LogicalActivation store.MVCCActivation
+	Manifest          [32]byte
+	Authorization     []byte
 }
 
-type RouteActivationAuthorizer func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error
+type RouteActivationAuthorizer func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, store.MVCCActivation) error
 
 func WithRouteTrustDigest(digest [32]byte) FSMOption {
 	return func(f *kvFSM) { f.routeTrustDigest = digest }
@@ -272,7 +272,7 @@ func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if cmd.LogicalActivationIndex != logical.Index {
+	if cmd.LogicalActivation != logical {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	if inventory != nil {
@@ -290,7 +290,7 @@ func (f *kvFSM) stageApprovedRoute(ctx context.Context, st routeActivationStore,
 	if cmd.Attempt != attempt {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
-	if err := f.routeActivationAuthorizer(cmd, *actual, attempt, logical.Index); err != nil {
+	if err := f.routeActivationAuthorizer(cmd, *actual, attempt, logical); err != nil {
 		return err
 	}
 	entry := f.pendingApplyIdentity
@@ -374,7 +374,7 @@ func stableMigrationConfiguration(conf raftengine.NativeConfiguration) bool {
 }
 
 func MarshalRouteScopedMigrationActivation(cmd RouteScopedMigrationActivation) ([]byte, error) {
-	if cmd.Lineage == [16]byte{} || cmd.Attempt == [32]byte{} || cmd.DrainFence == [32]byte{} || cmd.LogicalActivationIndex == 0 ||
+	if !cmd.validLogicalActivation() || cmd.Lineage == [16]byte{} || cmd.Attempt == [32]byte{} || cmd.DrainFence == [32]byte{} ||
 		(cmd.Manifest != RouteScopedMigrationManifest() && cmd.Manifest != store.LegacyRouteScopedMigrationManifest()) || !stableMigrationConfiguration(cmd.Configuration) {
 		return nil, errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
@@ -386,6 +386,12 @@ func MarshalRouteScopedMigrationActivation(cmd RouteScopedMigrationActivation) (
 		return nil, errors.New("route-scoped migration activation command is too large")
 	}
 	return append([]byte(raftengine.RouteScopedMigrationFrame), body...), nil
+}
+
+func (cmd RouteScopedMigrationActivation) validLogicalActivation() bool {
+	logical := cmd.LogicalActivation
+	return logical.Group == cmd.Group && logical.Lineage == cmd.Lineage && logical.Term != 0 && logical.EntryDigest != [32]byte{} &&
+		logical.ConfigurationIndex != 0 && logical.Index > logical.ConfigurationIndex && logical.ConfigurationIndex <= cmd.Configuration.Index
 }
 
 // DecodeRouteScopedMigrationActivation accepts only complete canonical frames.

@@ -82,7 +82,7 @@ func (s *pebbleStore) StageMigrationDrainInventory(ctx context.Context, inventor
 	if !validMigrationDrainScope(scope, inventory.Index) {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	if scope.touched || scope.batch.Count() != 0 {
+	if scope.dataAttempted || scope.touched || scope.batch.Count() != 0 {
 		return scope.fail(errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires a dedicated Raft entry"))
 	}
 	encoded, err := encodeMigrationDrainInventory(inventory)
@@ -194,7 +194,7 @@ func (s *pebbleStore) VerifiedMigrationDrainAttempt(ctx context.Context, index u
 	if !validMigrationDrainScope(scope, index) {
 		return [32]byte{}, errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	if scope.touched || scope.batch.Count() != 0 {
+	if scope.dataAttempted || scope.touched || scope.batch.Count() != 0 {
 		return [32]byte{}, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "drain check requires the pre-entry Raft cut")
 	}
 	return s.verifyDrainInventory(ctx, scope, fence)

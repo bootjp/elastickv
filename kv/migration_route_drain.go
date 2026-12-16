@@ -103,7 +103,7 @@ func (f *kvFSM) stageDrainRequest(ctx context.Context, st routeActivationStore, 
 	if err := f.requireRoutePredecessor(ctx, st, d.Index); err != nil {
 		return err
 	}
-	if err := f.routeActivationAuthorizer(cmd, *f.pendingNativeConfiguration, cmd.Attempt, logical.Index); err != nil {
+	if err := f.routeActivationAuthorizer(cmd, *f.pendingNativeConfiguration, cmd.Attempt, logical); err != nil {
 		return err
 	}
 	return errors.Wrap(st.StageMigrationDrainInventory(ctx, d), "publish signed route drain inventory")

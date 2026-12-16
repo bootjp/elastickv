@@ -34,11 +34,12 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	attempt, err := inventory.ActivationAttempt()
 	require.NoError(t, err)
 	conf := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "node1:9000"}}}
-	frame, err := MarshalRouteScopedMigrationActivation(RouteScopedMigrationActivation{
-		Group: logical.Group, Lineage: logical.Lineage, Configuration: conf, LogicalActivationIndex: logical.Index,
-		Attempt: attempt, DrainFence: inventory.FenceDigest, Manifest: RouteScopedMigrationManifest(), Authorization: []byte{1}})
-	require.NoError(t, err)
-	verify := func() error {
+	cmd := RouteScopedMigrationActivation{
+		Group: logical.Group, Lineage: logical.Lineage, Configuration: conf, LogicalActivation: logical,
+		Attempt: attempt, DrainFence: inventory.FenceDigest, Manifest: RouteScopedMigrationManifest(), Authorization: []byte{1}}
+	verify := func(t *testing.T, cmd RouteScopedMigrationActivation) error {
+		frame, err := MarshalRouteScopedMigrationActivation(cmd)
+		require.NoError(t, err)
 		index := inventory.Index + 1
 		f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(index, 1, 0, frame))
 		f.SetApplyNativeConfiguration(conf)
@@ -47,22 +48,35 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 		requireGuardedNewIndex(t, st, inventory.Index)
 		return halt.HaltApply()
 	}
-	require.ErrorContains(t, verify(), ErrMVCCActivationUnauthorized.Error())
-	WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error {
+	require.ErrorContains(t, verify(t, cmd), ErrMVCCActivationUnauthorized.Error())
+	WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, store.MVCCActivation) error {
 		return ErrMVCCActivationUnauthorized
 	})(f)
-	require.ErrorContains(t, verify(), ErrMVCCActivationUnauthorized.Error())
+	require.ErrorContains(t, verify(t, cmd), ErrMVCCActivationUnauthorized.Error())
 	calls := 0
-	WithRouteActivationAuthorizer(func(_ RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, got [32]byte, idx uint64) error {
+	WithRouteActivationAuthorizer(func(_ RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, got [32]byte, predecessor store.MVCCActivation) error {
 		calls++
 		require.Equal(t, conf, actual)
 		require.Equal(t, attempt, got)
-		require.Equal(t, logical.Index, idx)
+		require.Equal(t, logical, predecessor)
 		return nil
 	})(f)
-	require.ErrorContains(t, verify(), errRouteActivationDisabled.Error())
+	for name, change := range map[string]func(*store.MVCCActivation){
+		"term":          func(a *store.MVCCActivation) { a.Term++ },
+		"digest":        func(a *store.MVCCActivation) { a.EntryDigest[0]++ },
+		"configuration": func(a *store.MVCCActivation) { a.ConfigurationIndex-- },
+		"index":         func(a *store.MVCCActivation) { a.Index-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := cmd
+			change(&changed.LogicalActivation)
+			require.ErrorContains(t, verify(t, changed), ErrMVCCActivationUnauthorized.Error())
+			require.Zero(t, calls)
+		})
+	}
+	require.ErrorContains(t, verify(t, cmd), errRouteActivationDisabled.Error())
 	inventory.Index++
 	require.NoError(t, applier.ApplyRaftEntry(t.Context(), inventory.Index, publish))
-	require.ErrorContains(t, verify(), ErrMVCCActivationUnauthorized.Error())
+	require.ErrorContains(t, verify(t, cmd), ErrMVCCActivationUnauthorized.Error())
 	require.Equal(t, 1, calls)
 }

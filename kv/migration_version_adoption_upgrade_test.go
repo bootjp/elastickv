@@ -83,7 +83,7 @@ func TestRouteScopedActivationFencedAfterHistoricalReplay(t *testing.T) {
 	f.SetApplyIndex(4)
 	candidate, err := MarshalRouteScopedMigrationActivation(RouteScopedMigrationActivation{
 		DrainFence: [32]byte{2},
-		Group:      f.shardGroupID, Lineage: [16]byte{1}, Attempt: [32]byte{1}, LogicalActivationIndex: 1,
+		Group:      f.shardGroupID, Lineage: [16]byte{1}, Attempt: [32]byte{1}, LogicalActivation: store.MVCCActivation{Group: f.shardGroupID, Lineage: [16]byte{1}, ConfigurationIndex: 1, Index: 2, Term: 1, EntryDigest: [32]byte{1}},
 		Configuration: raftengine.NativeConfiguration{Index: 1, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "a"}}},
 		Manifest:      RouteScopedMigrationManifest(), Authorization: []byte("[]"),
 	})
@@ -156,7 +156,7 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 			}))
 			applied := logical.Index
 			attempt := [32]byte{1}
-			WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, uint64) error {
+			WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, store.MVCCActivation) error {
 				return nil
 			})(f)
 			if tc.name == "ready inventory" || tc.name == "wrong fence" {
@@ -177,9 +177,9 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 			if tc.name == "stale address" {
 				conf.Members[0].Address = "old:9000"
 			}
-			logicalIndex := logical.Index
+			signedLogical := logical
 			if tc.name == "wrong logical activation" {
-				logicalIndex--
+				signedLogical.EntryDigest[0]++
 			}
 			fence := [32]byte{1}
 			if tc.name == "wrong fence" {
@@ -187,7 +187,7 @@ func TestRouteScopedActivationDurableReadiness(t *testing.T) {
 			}
 			frame, err := MarshalRouteScopedMigrationActivation(RouteScopedMigrationActivation{
 				DrainFence: fence,
-				Group:      logical.Group, Lineage: logical.Lineage, LogicalActivationIndex: logicalIndex, Configuration: conf,
+				Group:      logical.Group, Lineage: logical.Lineage, LogicalActivation: signedLogical, Configuration: conf,
 				Manifest: RouteScopedMigrationManifest(), Attempt: attempt, Authorization: []byte{1},
 			})
 			require.NoError(t, err)

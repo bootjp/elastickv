@@ -113,8 +113,8 @@ func TestRouteScopedMigrationActivationRejectedBeforeAppend(t *testing.T) {
 			activation, err := kv.MarshalRouteScopedMigrationActivation(kv.RouteScopedMigrationActivation{
 				DrainFence: [32]byte{2},
 				Group:      1, Lineage: [16]byte{1}, Attempt: [32]byte{1},
-				Configuration:          raftengine.NativeConfiguration{Index: before.ConfigurationIndex, Voters: []uint64{1}},
-				LogicalActivationIndex: 1, Manifest: kv.RouteScopedMigrationManifest(), Authorization: []byte("test"),
+				Configuration:     raftengine.NativeConfiguration{Index: before.ConfigurationIndex, Voters: []uint64{1}},
+				LogicalActivation: store.MVCCActivation{Group: 1, Lineage: [16]byte{1}, Index: 2, ConfigurationIndex: 1, Term: 1, EntryDigest: [32]byte{1}}, Manifest: kv.RouteScopedMigrationManifest(), Authorization: []byte("test"),
 			})
 			require.NoError(t, err)
 			payload := activation

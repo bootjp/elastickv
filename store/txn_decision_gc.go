@@ -238,6 +238,9 @@ func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidat
 		return scope.fail(err)
 	}
 	defer s.dbMu.RUnlock()
+	if err := scope.beginDataOperation(); err != nil {
+		return err
+	}
 	if err := s.requireOpenDBLocked(); err != nil {
 		return err
 	}

@@ -91,6 +91,7 @@ type raftEntryScope struct {
 	// progress. A rejection-only entry commits its index when its caller
 	// stages progress explicitly.
 	touched             bool
+	dataAttempted       bool // includes no-ops and per-request verdicts
 	dataTouched         bool
 	participantReceipt  bool
 	forceSync           bool
@@ -104,6 +105,14 @@ type raftEntryScope struct {
 	// and the commit return it, so a partially staged request can never
 	// land.
 	failed error
+}
+
+func (s *pebbleStore) beginFenceGC(ctx context.Context) (*raftEntryScope, error) {
+	scope := s.raftEntryScopeFrom(ctx)
+	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
+		return nil, s.restoreErrorOr(errors.WithStack(ErrRaftControlScopeRequired))
+	}
+	return scope, scope.beginDataOperation()
 }
 
 func (s *pebbleStore) raftEntryScopeFrom(ctx context.Context) *raftEntryScope {
@@ -163,13 +172,24 @@ func (sc *raftEntryScope) checkIndex(appliedIndex uint64) error {
 }
 
 func (sc *raftEntryScope) checkDataIndex(index uint64) error {
+	if err := sc.beginDataOperation(); err != nil {
+		return err
+	}
+	return sc.checkIndex(index)
+}
+
+func (sc *raftEntryScope) beginDataOperation() error {
 	if sc.failed != nil {
 		return sc.failed
 	}
 	if sc.controlOnly {
 		return sc.fail(errors.Wrap(ErrNotSupported, "data mutation in journal-only scope"))
 	}
-	return sc.checkIndex(index)
+	if sc.drainPublication {
+		return sc.fail(errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires a dedicated Raft entry"))
+	}
+	sc.dataAttempted = true
+	return nil
 }
 
 // ApplyRaftEntry implements RaftEntryApplier. It holds applyMu from before
@@ -439,11 +459,8 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	if scope.capture != nil {
 		return scope.fail(errors.WithStack(ErrNotSupported))
 	}
-	if scope.failed != nil {
-		return scope.failed
-	}
-	if scope.controlOnly {
-		return scope.fail(errors.Wrap(ErrNotSupported, "data mutation in journal-only scope"))
+	if err := scope.beginDataOperation(); err != nil {
+		return err
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
@@ -499,14 +516,11 @@ func (sc *raftEntryScope) failUnlessVerdict(err error) error {
 // after a per-request commit; the iterator does not observe the tombstones
 // this call stages, which matches the DB iterator of the per-request path.
 func (s *pebbleStore) stagePrefixDeletesInRaftEntry(ctx context.Context, scope *raftEntryScope, deletes []PrefixDelete, commitTS, appliedIndex uint64) error {
-	if scope.controlOnly {
-		return scope.fail(errors.Wrap(ErrNotSupported, "prefix delete in journal-only scope"))
+	if err := scope.beginDataOperation(); err != nil {
+		return err
 	}
 	if len(deletes) == 0 {
 		return nil
-	}
-	if scope.failed != nil {
-		return scope.failed
 	}
 	if err := scope.checkIndex(appliedIndex); err != nil {
 		return err

@@ -112,7 +112,19 @@ func exerciseTarget(t *testing.T, db *targetStore, restart func()) {
 		return err
 	}
 	abort := errors.New("abort before commit")
-	require.ErrorIs(t, apply(1, f, func(tr *store.MigrationV4Transfer) error {
+	emptyDigest := sha256.Sum256(nil)
+	minBytes := len(canonical(t, &pb.MigrationV4Page{
+		HeaderDigest: f.digest[:], Sequence: 1, Terminal: true,
+		EventDigest: emptyDigest[:], OrderedEvents: &pb.MigrationV4Events{},
+	}))
+	boundary := f
+	byteLimit := minBytes - 1
+	boundary.authority.PageProfile = func(context.Context, [32]byte) (store.MigrationV4PageLimits, error) {
+		return store.MigrationV4PageLimits{ScanRows: 4, Rows: 4, KeyBytes: 256, Bytes: byteLimit}, nil
+	}
+	require.ErrorIs(t, apply(1, boundary, header), store.ErrInvalidExportBudget)
+	byteLimit = minBytes
+	require.ErrorIs(t, apply(1, boundary, func(tr *store.MigrationV4Transfer) error {
 		require.NoError(t, header(tr))
 		return abort
 	}), abort)

@@ -242,7 +242,7 @@ func (t *MigrationV4Transfer) verifyProjectedEvidence(page *v4.Page, digest [sha
 	if evidence.Digest != digest {
 		return errV4Stream
 	}
-	return s.verifyScanPositions(page, evidence.Skipped, limits)
+	return s.verifyScanPositions(page, evidence, limits)
 }
 
 func (l MigrationV4PageLimits) checkEventBudget(page *v4.Page) error {

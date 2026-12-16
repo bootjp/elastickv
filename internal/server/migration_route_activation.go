@@ -136,7 +136,7 @@ func submitRouteRequest(ctx context.Context, rt *clusterbootstrap.GroupRuntime, 
 	if done || err != nil {
 		return done, errors.WithStack(err)
 	}
-	if err := trust.verifyRouteScopedApprovals(req.Activation, conf, req.Activation.Attempt, req.Activation.LogicalActivationIndex); err != nil {
+	if err := trust.verifyRouteScopedApprovals(req.Activation, conf, req.Activation.Attempt, req.Activation.LogicalActivation); err != nil {
 		return false, err
 	}
 	return false, submitRouteFrames(ctx, rt, p, req, payload, trust.routeDigest())

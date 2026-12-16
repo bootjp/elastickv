@@ -132,6 +132,15 @@ func TestRouteScopedMigrationDrainLocalImport(t *testing.T) {
 	inventory.Jobs[0].Target = MigrationDrainPending
 	require.NoError(t, publishDrainInventory(t, s, inventory))
 	require.ErrorIs(t, checkDrainInventory(t, s, 25), ErrMVCCHistoryNotDrained)
+
+	inventory.Index, inventory.Jobs[0].Target = 26, MigrationDrainCompleted
+	require.NoError(t, publishDrainInventory(t, s, inventory))
+	require.ErrorIs(t, checkDrainInventory(t, s, 27), ErrMVCCHistoryNotDrained)
+
+	require.NoError(t, s.ClearMigrationState(t.Context(), job.JobID, 27))
+	inventory.Index = 28
+	require.NoError(t, publishDrainInventory(t, s, inventory))
+	require.NoError(t, checkDrainInventory(t, s, 29))
 }
 
 func TestRouteScopedMigrationDrainSurvivesSnapshot(t *testing.T) {
@@ -245,6 +254,68 @@ func TestRouteScopedMigrationDrainScope(t *testing.T) {
 		return s.DeleteRaftControlMetadata(ctx, []byte(migrationDrainInventoryKey))
 	}), ErrMigrationDrainEvidenceUnavailable)
 	require.NoError(t, checkDrainInventory(t, s, 21))
+}
+
+func TestMigrationDrainPublicationRejectsNoOpData(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		apply func(context.Context, *pebbleStore, uint64) error
+	}{
+		{"empty mutation", func(ctx context.Context, s *pebbleStore, index uint64) error {
+			return s.ApplyMutationsRaftAt(ctx, nil, nil, 1, 2, index)
+		}},
+		{"empty prepared mutation", func(ctx context.Context, s *pebbleStore, index uint64) error {
+			return s.ApplyPreparedMutationsRaftAt(ctx, nil, nil, 1, 2, nil, index)
+		}},
+		{"empty projection", func(ctx context.Context, s *pebbleStore, _ uint64) error {
+			return s.StageRaftEntryMutationsPreservingLastCommitTS(ctx, nil, nil, 1, 2)
+		}},
+		{"empty prefix delete", func(ctx context.Context, s *pebbleStore, index uint64) error {
+			return s.DeletePrefixesAtRaftAt(ctx, nil, 2, index)
+		}},
+		{"empty decision GC", func(ctx context.Context, s *pebbleStore, _ uint64) error {
+			return s.StageTxnDecisionGCTombstones(ctx, nil)
+		}},
+		{"stale Redis GC", func(ctx context.Context, s *pebbleStore, _ uint64) error {
+			_, err := s.StageRedisFenceGC(ctx, RedisFenceGCBatch{ExpectedSequence: 1})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+			for _, order := range []string{"data first", "inventory first"} {
+				t.Run(order, func(t *testing.T) {
+					err := s.ApplyRaftEntry(t.Context(), inventory.Index, func(ctx context.Context) error {
+						if order == "data first" {
+							require.NoError(t, tc.apply(ctx, s, inventory.Index))
+							require.ErrorIs(t, s.StageMigrationDrainInventory(ctx, inventory), ErrMigrationDrainEvidenceUnavailable)
+						} else {
+							require.NoError(t, s.StageMigrationDrainInventory(ctx, inventory))
+							require.ErrorIs(t, tc.apply(ctx, s, inventory.Index), ErrMigrationDrainEvidenceUnavailable)
+						}
+						return nil // Ignoring the staging error must still roll back the entry.
+					})
+					require.ErrorIs(t, err, ErrMigrationDrainEvidenceUnavailable)
+					_, err = s.readDrainInventory(t.Context())
+					require.ErrorIs(t, err, ErrKeyNotFound)
+				})
+			}
+		})
+	}
+}
+
+func TestMigrationDrainPublicationAllowsReads(t *testing.T) {
+	s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+	require.NoError(t, s.ApplyRaftEntry(t.Context(), inventory.Index, func(ctx context.Context) error {
+		_, err := s.GetAt(ctx, []byte("missing"), 100)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+		require.NoError(t, s.StageMigrationDrainInventory(ctx, inventory))
+		staged, err := s.readDrainInventory(ctx)
+		require.NoError(t, err)
+		require.Equal(t, inventory, staged)
+		return nil
+	}))
+	require.NoError(t, checkDrainInventory(t, s, inventory.Index+1))
 }
 
 func TestRouteScopedMigrationDrainRetainsOpenPlans(t *testing.T) {

@@ -22,6 +22,48 @@ func sealBudgetJob(bracket uint64) *v4Staging {
 	}
 }
 
+func TestV4MeasuredAdmissionAcrossReplicas(t *testing.T) {
+	for backend, factory := range absenceTestStores(t) {
+		t.Run(backend, func(t *testing.T) {
+			var expected []byte
+			for _, size := range []int{0, 32, 4096} {
+				db := factory(t)
+				st := raftMetadata(t, db)
+				apply := raftEntryApplier(t, db).ApplyRaftEntry
+				job := sealBudgetJob(1)
+				profile := MigrationV4PageLimits{ScanRows: 4, Rows: 4, KeyBytes: 256, Bytes: 1024}
+				require.NoError(t, apply(t.Context(), 1, func(ctx context.Context) error {
+					if size != 0 {
+						key := bytes.Repeat([]byte{1}, v4PreparedKeyBytes)
+						copy(key, baselinePreparedRawPrefix[len(RaftControlMetadataPrefix):])
+						if err := stageV4Metadata(ctx, st, key, make([]byte, size)); err != nil {
+							return err
+						}
+					}
+					return job.reserveHeader(ctx, st, profile)
+				}))
+				ledger, err := readV4Metadata(t.Context(), st, []byte(v4ControlBudgetKey))
+				require.NoError(t, err)
+				if size == 0 {
+					expected = bytes.Clone(ledger)
+				}
+				require.Equal(t, expected, ledger)
+				require.NoError(t, apply(t.Context(), 2, func(ctx context.Context) error {
+					return stageV4Metadata(ctx, st, []byte("other"), make([]byte, 2048))
+				}))
+				original := maxSnapshotValueSize
+				maxSnapshotValueSize = int(binary.BigEndian.Uint64(ledger[8:])) + 1024
+				err = apply(t.Context(), 3, func(ctx context.Context) error {
+					page := &v4.Page{Sequence: 1, OrderedEvents: &v4.Events{}}
+					return job.appendPage(ctx, st, page, []byte("page"), sha256.Sum256([]byte("page")), 0, false, profile)
+				})
+				maxSnapshotValueSize = original
+				require.ErrorIs(t, err, ErrInvalidExportBudget)
+			}
+		})
+	}
+}
+
 func TestV4InterleavedSealReservations(t *testing.T) {
 	for backend, factory := range absenceTestStores(t) {
 		for _, limit := range []string{"measured-bytes", "certified-slots"} {
@@ -29,6 +71,10 @@ func TestV4InterleavedSealReservations(t *testing.T) {
 				db := factory(t)
 				st := raftMetadata(t, db)
 				a, b := sealBudgetJob(1), sealBudgetJob(2)
+				if limit == "certified-slots" {
+					a = certifiedSealJob(t, 1)
+					b = certifiedSealJob(t, 2)
+				}
 				seal, err := proto.Marshal(&pb.MigrationV4Seal{
 					HeaderDigest: make([]byte, sha256.Size), StreamDigest: make([]byte, sha256.Size),
 					TerminalSequence: math.MaxUint64, EventCount: math.MaxUint64, RangeEnd: a.end,
@@ -53,7 +99,7 @@ func TestV4InterleavedSealReservations(t *testing.T) {
 					perBracket := 5*(v4ControlFieldPairBytes+len(a.key('h', 0))) + len(a.header) +
 						v4ProfileBytes + v4ProgressBytes + len(seal) + sha256.Size + len(rawPage)
 					original := maxSnapshotValueSize
-					maxSnapshotValueSize = 2*v4ControlFieldPairBytes + len(v4ControlBudgetKey) + v4ControlBudgetBytes + 2*perBracket
+					maxSnapshotValueSize = v4PreparedReservation + 2*v4ControlFieldPairBytes + len(v4ControlBudgetKey) + v4ControlBudgetBytes + 2*perBracket
 					t.Cleanup(func() { maxSnapshotValueSize = original })
 				}
 				profile := MigrationV4PageLimits{ScanRows: 4, Rows: 4, KeyBytes: 256, Bytes: 1024}
@@ -98,6 +144,14 @@ func TestV4InterleavedSealReservations(t *testing.T) {
 	}
 }
 
+func certifiedSealJob(t *testing.T, id uint64) *v4Staging {
+	t.Helper()
+	h := projectionHeader("d", "m", 5, 30)
+	h.JobID, h.OwnershipGeneration = id, "held"
+	job, _ := v4StageFixture(t, h)
+	return job
+}
+
 func TestV4LegacySealPaysAtFirstWrite(t *testing.T) {
 	db := newMVCCStore()
 	job := sealBudgetJob(1)
@@ -109,8 +163,8 @@ func TestV4LegacySealPaysAtFirstWrite(t *testing.T) {
 		}))
 		ledger, err := readV4Metadata(t.Context(), db, []byte(v4ControlBudgetKey))
 		require.NoError(t, err)
-		require.Equal(t, uint64(2), binary.BigEndian.Uint64(ledger))
-		wantBytes := 2*v4ControlFieldPairBytes + len(v4ControlBudgetKey) + v4ControlBudgetBytes + len(job.key('s', 0)) + len(raw)
+		require.Equal(t, uint64(3), binary.BigEndian.Uint64(ledger))
+		wantBytes := v4PreparedReservation + 2*v4ControlFieldPairBytes + len(v4ControlBudgetKey) + v4ControlBudgetBytes + len(job.key('s', 0)) + len(raw)
 		require.Equal(t, uint64(wantBytes), binary.BigEndian.Uint64(ledger[8:]))
 	}
 }

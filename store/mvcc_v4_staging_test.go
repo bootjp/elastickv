@@ -724,7 +724,7 @@ func TestV4SealBudgetIncludesEntryOverlay(t *testing.T) {
 			previous := maxSnapshotValueSize
 			defer func() { maxSnapshotValueSize = previous }()
 			maxSnapshotValueSize = 16 + 5*(16+len(s.key('h', 0))) + len(s.header) + v4ProfileBytes +
-				16 + sha256.Size + len(raw) + v4SealReservationBytes(len(s.end)) + 16 + len(v4ControlBudgetKey) + v4ControlBudgetBytes
+				v4PreparedReservation + 16 + sha256.Size + len(raw) + v4SealReservationBytes(len(s.end)) + 16 + len(v4ControlBudgetKey) + v4ControlBudgetBytes
 			_, err := s.stagePage(tx, st, raw, sha256.Sum256(raw))
 			require.NoError(t, err)
 			extra := []byte("unrelated")
@@ -900,7 +900,7 @@ func (s *v4Staging) stagePage(ctx context.Context, st RaftControlMetadataStore, 
 	return s.stageBoundedPage(ctx, st, raw, sourceDigest, profile, evidence)
 }
 
-func TestV4PageAdmissionUsesPointReads(t *testing.T) {
+func TestV4MeasuredAppendRecountsButReplayUsesPointReads(t *testing.T) {
 	ctx := t.Context()
 	src := newMVCCStore()
 	dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
@@ -923,10 +923,16 @@ func TestV4PageAdmissionUsesPointReads(t *testing.T) {
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 		batch := dst.raftEntryScopeFrom(tx).batch
 		physical := dst.keys.meta([]byte(RaftControlMetadataPrefix + "unrelated"))
-		// Decoding this value makes a global scan fail. Page operations
-		// should only access the shared ledger and the job's own records.
+		// Uncertified appends require a recount. Acknowledged page
+		// replays must still use only the job's own records.
 		require.NoError(t, batch.Set(physical, []byte{0xff}, nil))
-		for _, raw := range [][]byte{pages[1], pages[0], pages[1]} {
+		_, err := job.stagePage(tx, dst, pages[1], sha256.Sum256(pages[1]))
+		require.Error(t, err)
+		require.NoError(t, batch.Delete(physical, nil))
+		_, err = job.stagePage(tx, dst, pages[1], sha256.Sum256(pages[1]))
+		require.NoError(t, err)
+		require.NoError(t, batch.Set(physical, []byte{0xff}, nil))
+		for _, raw := range [][]byte{pages[0], pages[1]} {
 			_, err := job.stagePage(tx, dst, raw, sha256.Sum256(raw))
 			require.NoError(t, err)
 		}
