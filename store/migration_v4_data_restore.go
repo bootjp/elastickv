@@ -249,39 +249,33 @@ func (im v4DataImage) verifyLegacyBacking(job string) error {
 	if err != nil {
 		return err
 	}
-	if err := im.verifyLegacyPages(job, last); err != nil {
-		return err
-	}
-	return im.verifyLegacyDirectory(stored.digest, last, count)
+	return im.verifyLegacyPages(job, stored.digest, last, count)
 }
 
-func (im v4DataImage) verifyLegacyPages(job string, last uint64) error {
+func (im v4DataImage) verifyLegacyPages(job string, digest [sha256.Size]byte, last, count uint64) error {
+	prefix := append([]byte("migration-v4-index/"), digest[:]...)
+	var slots uint64
 	for i := range last {
 		key := v4MetadataKey([]byte(job), 'p', i+1)
 		raw, err := im.get(key)
 		if err != nil || !validV4DataRecord(string(v4DataKey(key)), raw) {
 			return errors.Join(errV4Stream, err)
 		}
-	}
-	return nil
-}
-
-func (im v4DataImage) verifyLegacyDirectory(digest [sha256.Size]byte, last, count uint64) error {
-	if count == 0 {
-		return nil
-	}
-	prefix := append([]byte("migration-v4-index/"), digest[:]...)
-	var previous uint64
-	for i := range count {
-		raw, err := im.get(binary.BigEndian.AppendUint64(prefix, i+1))
-		if err != nil || len(raw) != v4SequenceBytes {
-			return errors.Join(errV4Stream, err)
-		}
-		seq := binary.BigEndian.Uint64(raw)
-		if seq <= previous || seq > last {
+		indexed, valid := v4.StoredPageEvents(raw[sha256.Size:], digest, i+1)
+		if !valid {
 			return errV4Stream
 		}
-		previous = seq
+		if !indexed {
+			continue
+		}
+		slots++
+		slot, err := im.get(binary.BigEndian.AppendUint64(prefix, slots))
+		if err != nil || len(slot) != v4SequenceBytes || binary.BigEndian.Uint64(slot) != i+1 {
+			return errors.Join(errV4Stream, err)
+		}
+	}
+	if slots != count {
+		return errV4Stream
 	}
 	return nil
 }

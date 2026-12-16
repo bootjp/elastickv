@@ -261,8 +261,9 @@ func TestJSONStreamAndInvalidRequests(t *testing.T) {
 func TestVersionOperationsOnOlderServer(t *testing.T) {
 	client, _ := fixture(t, apiTransactional)
 	ctx := t.Context()
-	require.Equal(t, outcomeInfo, client.invoke(ctx, request{Op: "version-read", Key: "key"}).Type,
-		"a successful Get from a server without version metadata is inconclusive")
+	read := client.invoke(ctx, request{Op: "version-read", Key: "key"})
+	require.Equal(t, outcomeOK, read.Type, "a successful Get must reach the checker")
+	require.Equal(t, "server returned no version metadata", read.Error)
 	value := int64(0)
 	require.Equal(t, outcomeInfo, client.invoke(ctx, request{Op: "cas", Key: "key", Value: &value, Expected: 7}).Type,
 		"an RPC error cannot certify a mismatch")

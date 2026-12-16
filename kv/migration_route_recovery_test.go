@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -12,6 +13,11 @@ import (
 )
 
 func TestRouteScopedActivationRecovery(t *testing.T) {
+	t.Run("current", func(t *testing.T) { testRouteScopedActivationRecovery(t, RouteScopedMigrationManifest()) })
+	t.Run("legacy replay", func(t *testing.T) { testRouteScopedActivationRecovery(t, store.LegacyRouteScopedMigrationManifest()) })
+}
+
+func testRouteScopedActivationRecovery(t *testing.T, manifest [32]byte) {
 	dir := t.TempDir()
 	st, err := store.NewPebbleStore(dir)
 	require.NoError(t, err)
@@ -33,39 +39,66 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	attempt, err := inventory.ActivationAttempt()
 	require.NoError(t, err)
 	conf := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{1}, Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "node1:9000"}}}
-	frame, err := MarshalRouteScopedMigrationActivation(RouteScopedMigrationActivation{
+	cmd := RouteScopedMigrationActivation{
 		Group: logical.Group, Lineage: logical.Lineage, Configuration: conf, LogicalActivation: logical,
-		Attempt: attempt, DrainFence: inventory.FenceDigest, Manifest: RouteScopedMigrationManifest(), Authorization: []byte{1}})
+		Attempt: attempt, DrainFence: inventory.FenceDigest, Manifest: manifest}
+	public, private, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
-	WithRouteActivationAuthorizer(func(RouteScopedMigrationActivation, raftengine.NativeConfiguration, [32]byte, store.MVCCActivation) error {
+	unsigned, err := MarshalRouteScopedMigrationActivation(cmd)
+	require.NoError(t, err)
+	cmd.Authorization = ed25519.Sign(private, unsigned)
+	frame, err := MarshalRouteScopedMigrationActivation(cmd)
+	require.NoError(t, err)
+	WithRouteActivationAuthorizer(func(got RouteScopedMigrationActivation, _ raftengine.NativeConfiguration, _ [32]byte, _ store.MVCCActivation) error {
+		signature := got.Authorization
+		got.Authorization = nil
+		body, err := MarshalRouteScopedMigrationActivation(got)
+		if err != nil || !ed25519.Verify(public, body, signature) {
+			return ErrMVCCActivationUnauthorized
+		}
 		return nil
 	})(f)
-	cmd, err := DecodeRouteScopedMigrationActivation(frame)
-	require.NoError(t, err)
 	request := RouteDrainRequest{Activation: cmd, Inventory: inventory}
 	drain, err := request.MarshalFrame()
 	require.NoError(t, err)
-	next, done, err := NextRouteActivationFrame(t.Context(), st, request)
-	require.NoError(t, err)
-	require.False(t, done)
-	require.Equal(t, drain, next)
+	current := manifest == RouteScopedMigrationManifest()
+	checkNext := func(want []byte) {
+		t.Helper()
+		next, done, err := NextRouteActivationFrame(t.Context(), st, request)
+		if current {
+			require.NoError(t, err)
+			require.Equal(t, want == nil, done)
+			require.Equal(t, want, next)
+		} else {
+			require.ErrorIs(t, err, ErrMVCCActivationUnauthorized)
+			require.False(t, done)
+			require.Nil(t, next)
+		}
+	}
+	checkPreflight := func(applied uint64, data []byte) {
+		t.Helper()
+		err := f.PreflightRouteActivation(t.Context(), conf, applied, 2, data)
+		if current {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrMVCCActivationUnauthorized)
+		}
+	}
+	checkNext(drain)
 	request.Inventory.CatalogIndex++
 	_, err = request.MarshalFrame()
 	require.ErrorIs(t, err, ErrMVCCActivationUnauthorized)
-	require.NoError(t, f.PreflightRouteActivation(t.Context(), conf, 12, 2, drain))
+	checkPreflight(12, drain)
 	requireGuardedNewIndex(t, st, 12)
 	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(13, 2, 0, drain))
 	f.SetApplyNativeConfiguration(conf)
 	require.Nil(t, f.Apply(drain))
 	request.Inventory = inventory
-	next, done, err = NextRouteActivationFrame(t.Context(), st, request)
-	require.NoError(t, err)
-	require.False(t, done)
-	require.Equal(t, frame, next)
+	checkNext(frame)
 	require.Error(t, f.PreflightRouteActivation(t.Context(), conf, 13, 2, drain))
 	identity := raftengine.NewAppliedEntryIdentity(14, 2, 0, frame)
 	require.Error(t, f.PreflightRouteActivation(t.Context(), conf, 12, 2, frame))
-	require.NoError(t, f.PreflightRouteActivation(t.Context(), conf, 13, 2, frame))
+	checkPreflight(13, frame)
 	requireGuardedNewIndex(t, st, 13)
 	before, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 13)
 	require.NoError(t, err)
@@ -73,10 +106,7 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	f.SetApplyEntryIdentity(identity)
 	f.SetApplyNativeConfiguration(conf)
 	require.Nil(t, f.Apply(frame))
-	next, done, err = NextRouteActivationFrame(t.Context(), st, request)
-	require.NoError(t, err)
-	require.True(t, done)
-	require.Nil(t, next)
+	checkNext(nil)
 	inventory.Index = 15
 	require.ErrorIs(t, applier.ApplyRaftEntry(t.Context(), 15, publish), store.ErrMigrationDrainEvidenceUnavailable)
 	control, ok := st.(store.RaftControlMetadataStore)
@@ -89,9 +119,13 @@ func TestRouteScopedActivationRecovery(t *testing.T) {
 	}), store.ErrMigrationDrainEvidenceUnavailable)
 	check := func(s store.MVCCStore) {
 		requireGuardedNewIndex(t, s, 14)
-		version, err := migrationVersionIdentityVersion(t.Context(), s)
+		metadata, ok := s.(store.RaftControlMetadataStore)
+		require.True(t, ok)
+		raw, err := metadata.ReadRaftControlMetadata(t.Context(), migrationVersionIdentityKey)
 		require.NoError(t, err)
-		require.Equal(t, store.RouteScopedVersion, version)
+		record, err := store.DecodeRouteActivationRecord(raw)
+		require.NoError(t, err)
+		require.Equal(t, current, record.DedicatedData)
 		p, err := LoadAppliedBootstrapPolicy(t.Context(), s, policy.Identity, 14)
 		require.NoError(t, err)
 		require.Equal(t, raftbootstrap.PolicyRouteVersion, p.Version)

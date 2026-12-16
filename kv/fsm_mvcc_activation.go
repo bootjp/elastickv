@@ -230,7 +230,7 @@ func (f *kvFSM) PreflightRouteActivation(ctx context.Context, conf raftengine.Na
 	probe.SetApplyNativeConfiguration(conf)
 	rollback := errors.New("discard route activation preflight")
 	err = st.ApplyRaftEntry(store.WithReplicatedApply(ctx), applied+1, func(tx context.Context) error {
-		if err := probe.stageRouteActivation(tx, data); err != nil {
+		if err := probe.stageRouteActivation(tx, data, true); err != nil {
 			return err
 		}
 		return rollback
@@ -247,7 +247,7 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
 	}
 	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
-		return f.stageRouteActivation(ctx, data)
+		return f.stageRouteActivation(ctx, data, false)
 	})
 	if err == nil {
 		return nil
@@ -255,10 +255,14 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 	return haltErr(errors.Mark(err, ErrRaftEntryApply))
 }
 
-func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte) error {
+func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte, preflight bool) error {
 	cmd, inventory, err := decodeRouteCommand(data)
 	if err != nil {
 		return err
+	}
+	// Committed entries retain the rule set their members signed.
+	if preflight && cmd.Manifest != RouteScopedMigrationManifest() {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	actual := f.pendingNativeConfiguration
 	if f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntry(cmd, data) {

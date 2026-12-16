@@ -50,14 +50,24 @@ func signRouteRequest(dir string, group, member uint64, keyPath string, out io.W
 	return errors.WithStack(json.NewEncoder(out).Encode(r))
 }
 
-func (t mvccActivationTrust) signRoute(r *kv.RouteDrainRequest, member uint64, key ed25519.PrivateKey) error {
-	cmd := r.Activation
+func (t mvccActivationTrust) checkRouteSigner(cmd kv.RouteScopedMigrationActivation, member uint64, key ed25519.PrivateKey) error {
+	if cmd.Manifest != kv.RouteScopedMigrationManifest() || len(key) != ed25519.PrivateKeySize {
+		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
+	}
 	public, ok := key.Public().(ed25519.PublicKey)
 	if !ok || cmd.Group != t.Group || cmd.Lineage != t.Lineage || !public.Equal(ed25519.PublicKey(t.Members[member])) {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
 	if !slices.Contains(cmd.Configuration.Voters, member) && !slices.Contains(cmd.Configuration.Learners, member) {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
+	}
+	return nil
+}
+
+func (t mvccActivationTrust) signRoute(r *kv.RouteDrainRequest, member uint64, key ed25519.PrivateKey) error {
+	cmd := r.Activation
+	if err := t.checkRouteSigner(cmd, member, key); err != nil {
+		return err
 	}
 	cmd.Authorization = nil
 	frame, err := kv.MarshalRouteScopedMigrationActivation(cmd)

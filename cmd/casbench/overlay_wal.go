@@ -8,7 +8,7 @@ import (
 // Count immediately before the actual Save, not before a possibly failing
 // SaveSnap. This is an attempt counter, not a physical sync-success counter.
 func patchRaftWALEntrySaveCounter(file *ast.File) error {
-	fn, err := namedFunction(file, "persistReadyToWAL")
+	fn, err := namedFunction(file, "persistReadySuffix")
 	if err != nil {
 		return err
 	}

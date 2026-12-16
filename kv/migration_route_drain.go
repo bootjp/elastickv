@@ -46,6 +46,9 @@ func ValidateRouteFrame(data []byte) error {
 // NextRouteActivationFrame is only a scheduling hint. Native admission
 // independently repeats all checks under the leader's current configuration.
 func NextRouteActivationFrame(ctx context.Context, db store.MVCCStore, r RouteDrainRequest) ([]byte, bool, error) {
+	if r.Activation.Manifest != RouteScopedMigrationManifest() {
+		return nil, false, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
 	st, ok := db.(routeActivationStore)
 	if !ok {
 		return nil, false, errors.WithStack(store.ErrNotSupported)

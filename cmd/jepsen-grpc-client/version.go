@@ -19,7 +19,7 @@ func (c rpcClient) versionOperation(ctx context.Context, req request) response {
 			return response{Type: outcomeInfo, Error: err.Error()}
 		}
 		if reply.GetVersion() == nil {
-			return response{Type: outcomeInfo, Error: "server returned no version metadata"}
+			return response{Type: outcomeOK, Value: registerValue(reply.GetValue()), Error: "server returned no version metadata"}
 		}
 		if reply.GetMissing() {
 			return response{Type: outcomeOK, Missing: true}

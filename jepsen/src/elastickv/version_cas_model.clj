@@ -23,8 +23,11 @@
           {:value value :floor expected :excluded #{}}))))
 
 (defn- observation [row result]
-  (if (:missing result)
+  (cond
+    (:error result) nil
+    (:missing result)
     (when (nil? row) ::absent)
+    :else
     (when (and (= (:value row) (:value result))
                (matches-version? row (:version result)))
       {:value (:value row) :version (:version result)})))

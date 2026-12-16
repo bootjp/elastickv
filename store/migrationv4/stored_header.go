@@ -2,10 +2,58 @@ package migrationv4
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+// StoredPageEvents checks the page identity and the exact serialized event
+// list. The cursor fields are optional and must precede the digest.
+func StoredPageEvents(raw []byte, header [sha256.Size]byte, sequence uint64) (indexed, valid bool) {
+	const (
+		headerField      = 171
+		sequenceField    = 172
+		eventDigestField = 176
+		eventsField      = 177
+		eventField       = 161
+	)
+	r := storedReferenceReader(raw)
+	if !bytes.Equal(r.digest(headerField), header[:]) || !r.matchesID(sequenceField, sequence) || !r.consumeCursors() {
+		return false, false
+	}
+	want := r.digest(eventDigestField)
+	if !r.tag(eventsField, protowire.BytesType) {
+		return false, false
+	}
+	list, n := protowire.ConsumeBytes(r)
+	sum := sha256.Sum256(list)
+	if n != len(r) || n != protowire.SizeBytes(len(list)) || !bytes.Equal(want, sum[:]) {
+		return false, false
+	}
+	items := storedReferenceReader(list)
+	for len(items) != 0 {
+		if items.nonempty(eventField) == nil {
+			return false, false
+		}
+	}
+	return len(list) != 0, true
+}
+
+func (r *storedReferenceReader) consumeCursors() bool {
+	const (
+		prior    = 173
+		next     = 174
+		terminal = 175
+	)
+	if field, _, _ := protowire.ConsumeTag(*r); field == prior && r.nonempty(prior) == nil {
+		return false
+	}
+	if field, _, _ := protowire.ConsumeTag(*r); field == next {
+		return r.nonempty(next) != nil
+	}
+	return r.matchesID(terminal, 1)
+}
 
 // Persisted MigrationV4AuthenticatedHeader and MigrationV4JobHeader tags.
 const (

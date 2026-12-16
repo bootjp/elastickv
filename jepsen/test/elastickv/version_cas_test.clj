@@ -44,6 +44,14 @@
                    [edit applied read-key latest reuse rejected]]]
     (is (= :unknown (:valid? (check history))))))
 
+(deftest version-read-without-requested-metadata
+  (let [result (finish read-key :ok {:value 3 :error "server returned no version metadata"})
+        checked (check (into healthy [read-key result]))]
+    (is (false? (:valid? checked)))
+    (is (= :invalid-versioned-result (-> checked :errors first :kind)))
+    (is (false? (get-in checked [:linearizable :valid?]))))
+  (is (true? (:valid? (check (into healthy [read-key (finish read-key :info {:error "RPC canceled"})]))))))
+
 (deftest previously-missed-histories
   (is (= :version-regressed (-> [edit applied read-key old] check :errors first :kind)))
   (is (contains? (set (map :kind (:errors (check

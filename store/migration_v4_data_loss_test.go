@@ -74,6 +74,18 @@ func TestV4RestoreProgressWithoutLayout(t *testing.T) {
 		})
 		m.raftControl[string(slot)] = slotRow
 		t.Run("legacy", func(t *testing.T) { check(t, version, true) })
+		t.Run("redirected-to-empty-terminal", func(t *testing.T) {
+			_, pages := projectionPages(t, source, s.identity, v4ProjectionLimits{1, 1, 512, 1024})
+			require.Len(t, pages, 2)
+			sum := sha256.Sum256(pages[1])
+			m.raftControl[string(s.key('p', 2))] = append(sum[:], pages[1]...)
+			m.raftControl[string(s.key('n', 0))] = v4Progress(2, 1)
+			check(t, version, true)
+			m.raftControl[string(slot)] = binary.BigEndian.AppendUint64(nil, 2)
+			check(t, version, false)
+			delete(m.raftControl, string(s.key('p', 2)))
+			m.raftControl[string(s.key('n', 0))] = v4Progress(1, 1)
+		})
 		delete(m.raftControl, string(page))
 		delete(m.raftControl, string(slot))
 	}
