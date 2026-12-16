@@ -11,6 +11,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestDomainPagePreservesEmptyRouteKey(t *testing.T) {
+	page := &pb.MigrationV4Page{
+		NextCursor: &pb.MigrationV4Cursor{RawKey: []byte{}, OriginalTs: 1},
+		OrderedEvents: &pb.MigrationV4Events{Events: []*pb.MigrationV4Event{{RawKey: []byte{}, OriginalTs: 1}}},
+	}
+	var decoded pb.MigrationV4Page
+	require.NoError(t, proto.Unmarshal(canonical(t, page), &decoded))
+	got := domainPage(&decoded)
+	require.Equal(t, []byte{}, got.OrderedEvents.Events[0].RawKey)
+	require.Equal(t, []byte{}, got.NextCursor.RawKey)
+	require.Nil(t, got.PriorCursor)
+}
+
 func canonical(t *testing.T, msg proto.Message) []byte {
 	t.Helper()
 	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(msg)

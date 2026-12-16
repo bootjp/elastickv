@@ -304,6 +304,7 @@ func (s *pebbleStore) stageOnlineMigrationCleanup(batch *pebble.Batch, job, inde
 		if err != nil {
 			return false, err
 		}
+		prefix = s.keys.meta(prefix)
 		if err := batch.DeleteRange(prefix, PrefixScanEnd(prefix), nil); err != nil {
 			return false, errors.WithStack(err)
 		}

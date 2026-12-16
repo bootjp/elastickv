@@ -340,7 +340,8 @@ func (t *MigrationV4Transfer) persistProjectedSeal(raw []byte) error {
 	if !errors.Is(err, ErrKeyNotFound) {
 		return err
 	}
-	budget, err := v4AdmissionBudget(t.ctx, t.st, true)
+	credit := max(0, v4SealReservationBytes(len(s.end))-len(raw))
+	budget, err := v4AdmissionBudgetWithCredit(t.ctx, t.st, true, int64(credit))
 	if err != nil {
 		return err
 	}

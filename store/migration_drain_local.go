@@ -36,7 +36,15 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 	if err := s.checkOnlineMigrationDrain(ctx, scope.batch, "source", closedMigrationDrainSource); err != nil {
 		return err
 	}
-	return s.checkOnlineMigrationDrain(ctx, scope.batch, "target", closedMigrationDrainTarget)
+	if err := s.checkOnlineMigrationDrain(ctx, scope.batch, "target", closedMigrationDrainTarget); err != nil {
+		return err
+	}
+	for _, kind := range []string{"frame", "receipt"} {
+		if err := s.checkOnlineMigrationDrain(ctx, scope.batch, kind, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // The caller supplies the untouched Raft entry context so the hold is read
@@ -78,6 +86,11 @@ func (s *pebbleStore) checkOnlineMigrationDrain(ctx context.Context, reader pebb
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	for ok := iter.First(); ok; ok = iter.Next() {
+		// Transfer records have no terminal state. Their presence alone
+		// contradicts cleanup, even if their manifest is missing.
+		if closed == nil {
+			return errors.Wrapf(ErrMVCCHistoryNotDrained, "online migration %s is still present", kind)
+		}
 		if err := s.checkOnlineDrainRow(iter, len(prefix), closed); err != nil {
 			return err
 		}

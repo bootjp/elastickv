@@ -1,14 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"strings"
 
-	pb "github.com/bootjp/elastickv/proto"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
-	"google.golang.org/protobuf/proto"
 )
 
 const v4LayoutBytes = 2 * sha256.Size
@@ -23,13 +23,9 @@ func readV4StoredProfile(get func([]byte) ([]byte, error), job []byte) (v4Stored
 	if err != nil {
 		return v4StoredProfile{}, errors.Join(errV4Stream, err)
 	}
-	var auth pb.MigrationV4AuthenticatedHeader
-	if err := pb.UnmarshalMigrationV4(header, &auth); err != nil {
-		return v4StoredProfile{}, errors.Join(errV4Stream, err)
-	}
-	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(auth.Header)
-	if err != nil {
-		return v4StoredProfile{}, errors.Join(errV4Stream, err)
+	raw, jobID, bracket := v4.StoredJobHeader(header)
+	if raw == nil || !bytes.Equal(job, v4JobKey(&v4.JobHeader{JobID: jobID, BracketID: bracket})) {
+		return v4StoredProfile{}, errV4Stream
 	}
 	digest := sha256.Sum256(raw)
 	profile, err := get(v4MetadataKey(job, 'l', 0))

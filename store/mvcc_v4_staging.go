@@ -59,13 +59,8 @@ func (t *MigrationV4Transfer) StageHeader() ([sha256.Size]byte, error) {
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	emptyDigest := sha256.Sum256(nil)
-	emptyTerminal := v4.Page{
-		HeaderDigest: s.headerDigest[:], Sequence: 1, Terminal: true,
-		EventDigest: emptyDigest[:], OrderedEvents: &v4.Events{},
-	}
-	if limits.Bytes < s.codec.PageSize(&emptyTerminal) {
-		return [sha256.Size]byte{}, ErrInvalidExportBudget
+	if err := s.checkTerminalBudget(limits, 0, nil); err != nil {
+		return [sha256.Size]byte{}, err
 	}
 	if err := s.reserveHeader(t.ctx, t.st, limits); err != nil {
 		return [sha256.Size]byte{}, err
@@ -206,6 +201,9 @@ func (s *v4Staging) replayPage(ctx context.Context, st RaftControlMetadataStore,
 	if len(prev) < sha256.Size || !bytes.Equal(prev[:sha256.Size], sourceDigest[:]) || !bytes.Equal(prev[sha256.Size:], raw) {
 		return errV4Stream
 	}
+	if err := s.checkSuccessorBudget(ctx, st, page); err != nil {
+		return err
+	}
 	// Replacing progress records the retry's index without charging a new slot.
 	return stageV4Metadata(ctx, st, s.key('n', 0), v4Progress(last, count))
 }
@@ -225,6 +223,15 @@ func (s *v4Staging) checkPrevious(ctx context.Context, st RaftControlMetadataSto
 }
 
 func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, sourceDigest [sha256.Size]byte, count uint64, first bool, limits MigrationV4PageLimits) error {
+	if page.NextCursor != nil {
+		if err := s.checkTerminalBudget(limits, page.Sequence, page.NextCursor); err != nil {
+			return err
+		}
+	}
+	return s.persistPage(ctx, st, page, raw, sourceDigest, count, first, limits)
+}
+
+func (s *v4Staging) persistPage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, sourceDigest [sha256.Size]byte, count uint64, first bool, limits MigrationV4PageLimits) error {
 	// Charge the complete update before staging its first record.
 	progressKey := s.key('n', 0)
 	pageKey := s.key('p', page.Sequence)

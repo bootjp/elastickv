@@ -152,6 +152,48 @@ func certifiedSealJob(t *testing.T, id uint64) *v4Staging {
 	return job
 }
 
+func TestV4MeasuredSealReplacementAfterGrowth(t *testing.T) {
+	for backend, factory := range absenceTestStores(t) {
+		t.Run(backend, func(t *testing.T) {
+			db := factory(t)
+			st := raftMetadata(t, db)
+			apply := raftEntryApplier(t, db).ApplyRaftEntry
+			job := sealBudgetJob(1)
+			require.NoError(t, apply(t.Context(), 1, func(ctx context.Context) error {
+				return job.reserveHeader(ctx, st, MigrationV4PageLimits{ScanRows: 4, Rows: 4, KeyBytes: 256, Bytes: 1024})
+			}))
+			ledger, err := readV4Metadata(t.Context(), st, []byte(v4ControlBudgetKey))
+			require.NoError(t, err)
+			original := maxSnapshotValueSize
+			t.Cleanup(func() { maxSnapshotValueSize = original })
+			maxSnapshotValueSize = v4ControlFieldPairBytes + int(binary.BigEndian.Uint64(ledger[v4SequenceBytes:]))
+
+			raw := []byte("seal")
+			other := []byte("other")
+			savings := v4SealReservationBytes(len(job.end)) - len(raw)
+			require.NoError(t, apply(t.Context(), 2, func(ctx context.Context) error {
+				return stageV4Metadata(ctx, st, other, make([]byte, savings-v4ControlFieldPairBytes-len(other)))
+			}))
+			writeSeal := func(ctx context.Context) error {
+				tr := &MigrationV4Transfer{ctx: ctx, st: st, job: job}
+				return tr.persistProjectedSeal(raw)
+			}
+			maxSnapshotValueSize--
+			require.ErrorIs(t, apply(t.Context(), 3, writeSeal), ErrInvalidExportBudget)
+			maxSnapshotValueSize++
+			require.NoError(t, apply(t.Context(), 3, writeSeal))
+			got, err := readV4Metadata(t.Context(), st, job.key('s', 0))
+			require.NoError(t, err)
+			require.Equal(t, raw, got)
+			_, err = readV4Metadata(t.Context(), st, job.key('r', 0))
+			require.ErrorIs(t, err, ErrKeyNotFound)
+			final, err := readV4Metadata(t.Context(), st, []byte(v4ControlBudgetKey))
+			require.NoError(t, err)
+			require.Equal(t, binary.BigEndian.Uint64(ledger[v4SequenceBytes:]), binary.BigEndian.Uint64(final[v4SequenceBytes:]))
+		})
+	}
+}
+
 func TestV4LegacySealPaysAtFirstWrite(t *testing.T) {
 	db := newMVCCStore()
 	job := sealBudgetJob(1)
