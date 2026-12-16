@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -27,7 +28,8 @@ import (
 const plainWALRouteCrashDir = "ELASTICKV_PLAIN_WAL_ROUTE_CRASH_DIR"
 
 func TestMVCCPlainWALPromotedSnapshotRouteSurvivesSIGKILL(t *testing.T) {
-	for _, scenario := range []string{"promotion", "tampered", "no-proof", "participation-mismatch", "enrollment-mismatch", "still-learner", "pending-exact", "pending-mismatch"} {
+	for _, scenario := range []string{"promotion", "tampered", "no-proof", "participation-mismatch", "enrollment-mismatch", "still-learner", "pending-exact", "pending-mismatch",
+		"cut-marker", "cut-staged", "cut-renamed", "cut-exchanged"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			listen := net.ListenConfig{}
@@ -49,7 +51,7 @@ func TestMVCCPlainWALPromotedSnapshotRouteSurvivesSIGKILL(t *testing.T) {
 
 			fixture := newMVCCPromotionTestFixture(t)
 			index, voter, address := plainWALSnapshotRouteExpected(scenario, oldAddress, newAddress)
-			checkPlainWALSnapshotRouteRecord(t, dir, fixture, index, address, scenario == "promotion" || scenario == "pending-exact")
+			checkPlainWALSnapshotRouteRecord(t, dir, fixture, index, address, address == newAddress)
 			e := openPlainWALSnapshotRouteReceiver(t, dir, fixture)
 			require.Equal(t, index, e.AppliedIndex())
 			require.Equal(t, voter, mvccPeerCanVote(e.mvccPeerConf.Load(), 3))
@@ -85,11 +87,11 @@ func checkPlainWALSnapshotRouteRecord(t *testing.T, dir string, f mvccPromotionT
 
 func plainWALSnapshotRouteExpected(scenario, old, moved string) (uint64, bool, string) {
 	switch scenario {
-	case "tampered", "no-proof":
+	case "tampered", "no-proof", "cut-marker", "cut-staged":
 		return snapshotCrashIndex, false, old
 	case "still-learner":
 		return snapshotCrashIndex + 2, false, old
-	case "promotion":
+	case "promotion", "cut-renamed", "cut-exchanged":
 		return snapshotCrashIndex + 2, true, moved
 	case "pending-exact":
 		return snapshotCrashIndex + 2, true, moved
@@ -126,8 +128,20 @@ func TestMVCCPlainWALPromotedSnapshotRouteCrashChild(t *testing.T) {
 		seedPlainWALPendingRoute(t, e, f, peers[2], moved)
 	}
 	wire := plainWALPromotedSnapshotFrame(t, e, activation, f, peers, moved, scenario)
+	cut, interrupt := strings.CutPrefix(scenario, "cut-")
+	if interrupt {
+		native := testutil.RequireType[*nativeRaftStorage](t, e.persist)
+		native.mu.Lock()
+		native.snapshotPublicationHook = func(point string) {
+			if point == cut {
+				stopSnapshotCrashProcess()
+			}
+		}
+		native.mu.Unlock()
+	}
 	err = e.handleTransportMessage(t.Context(), wire)
 	checkPlainWALSnapshotDelivery(t, e, scenario, old, moved, err)
+	require.False(t, interrupt, "snapshot missed requested crash boundary")
 	stopSnapshotCrashProcess()
 }
 

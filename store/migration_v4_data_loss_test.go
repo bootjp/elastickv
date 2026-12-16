@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -80,4 +81,85 @@ func TestV4RestoreProgressWithoutLayout(t *testing.T) {
 	// An intact second stream keeps the data section present in V10.
 	stage(p.JobID+1, 11)
 	t.Run("V10", func(t *testing.T) { checkLayouts(t, mvccSnapshotVersionV10) })
+}
+
+func TestV4RestoreScanOnlyProfile(t *testing.T) {
+	ctx := t.Context()
+	f := openParticipantFixture(t, "memory", "", "target")
+	p, _ := f.seed(t, "target")
+	_, err := applyV4ParticipantPrepare(ctx, f, 9, p)
+	require.NoError(t, err)
+	h := projectionHeader("d", "m", 5, 30)
+	h.JobID, h.OwnershipGeneration = p.JobID, "held"
+	s, _ := v4StageFixture(t, h)
+	events, pages := projectionPages(t, newMVCCStore(), h, v4ProjectionLimits{1, 1, 512, 1024})
+	require.Empty(t, events)
+	require.Len(t, pages, 1)
+	pageDigest := sha256.Sum256(pages[0])
+	require.NoError(t, f.ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
+		_, err := s.stagePage(tx, f.RaftControlMetadataStore, pages[0], pageDigest)
+		return err
+	}))
+	m, ok := f.MVCCStore.(*mvccStore)
+	require.True(t, ok)
+	rows := m.raftControl
+	headerKey, profileKey := string(s.key('h', 0)), string(s.key('l', 0))
+	layoutKey := string(s.key('d', 0))
+	header, profile := rows[headerKey], rows[profileKey]
+	require.Equal(t, v4Progress(1, 0), rows[string(s.key('n', 0))])
+
+	check := func(t *testing.T, version uint32, rawHeader, rawProfile []byte, valid bool) {
+		t.Helper()
+		rows[headerKey], rows[profileKey] = rawHeader, rawProfile
+		if version == mvccSnapshotVersionV10 {
+			// Keep the layout digest and chain consistent with the supplied
+			// bytes so only header/profile validation can reject the image.
+			envelope := sha256.Sum256(rawHeader)
+			seed := sha256.Sum256(append(envelope[:], rawProfile...))
+			root := v4PageChain(seed, pageDigest, false)
+			rows[layoutKey] = append(bytes.Clone(rawProfile[:sha256.Size]), root[:]...)
+		}
+		image := participantImage(t, f)
+		require.Equal(t, version, binary.LittleEndian.Uint32(image[len(mvccSnapshotMagic):]))
+		for _, backend := range []string{"memory", "pebble"} {
+			t.Run(backend, func(t *testing.T) {
+				dst := openParticipantFixture(t, backend, t.TempDir(), "target")
+				err := dst.Restore(bytes.NewReader(image))
+				if valid {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorIs(t, err, errV4Stream)
+				_, err = dst.ReadRaftControlMetadata(t.Context(), s.key('n', 0))
+				require.ErrorIs(t, err, ErrKeyNotFound)
+			})
+		}
+	}
+	checkProfiles := func(t *testing.T, version uint32) {
+		t.Run("valid", func(t *testing.T) { check(t, version, header, profile, true) })
+		t.Run("wrong-header-digest", func(t *testing.T) {
+			raw := bytes.Clone(profile)
+			raw[0] ^= 1
+			check(t, version, header, raw, false)
+		})
+		t.Run("noncanonical-header", func(t *testing.T) {
+			check(t, version, append(bytes.Clone(header), header...), profile, false)
+		})
+		t.Run("zero-limit", func(t *testing.T) {
+			raw := bytes.Clone(profile)
+			binary.BigEndian.PutUint64(raw[sha256.Size:], 0)
+			check(t, version, header, raw, false)
+		})
+		t.Run("overflow-limit", func(t *testing.T) {
+			raw := bytes.Clone(profile)
+			binary.BigEndian.PutUint64(raw[len(raw)-v4SequenceBytes:], math.MaxUint64)
+			check(t, version, header, raw, false)
+		})
+	}
+	t.Run("dedicated-V10", func(t *testing.T) { checkProfiles(t, mvccSnapshotVersionV10) })
+	pageKey := s.key('p', 1)
+	rows[string(pageKey)] = rows[string(v4DataKey(pageKey))]
+	delete(rows, string(v4DataKey(pageKey)))
+	delete(rows, layoutKey)
+	t.Run("legacy-V9", func(t *testing.T) { checkProfiles(t, mvccSnapshotVersionV9) })
 }

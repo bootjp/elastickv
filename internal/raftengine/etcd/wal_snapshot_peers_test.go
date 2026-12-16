@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ const (
 
 func TestWALSnapshotPeerInventoryCrashRecovery(t *testing.T) {
 	for _, scenario := range []string{"before-commit", "after-sync", "token-after-sync", "missing-peer-file", "newer-peer-file",
-		"same-index-conflict", "local-address-override", "digest-mismatch"} {
+		"same-index-conflict", "local-address-override", "digest-mismatch", "async-marker", "async-exchanged"} {
 		t.Run(scenario, func(t *testing.T) {
 			checkWALSnapshotPeerRecovery(t, scenario)
 		})
@@ -45,6 +46,37 @@ func walSnapshotPeerFixtures() (*raftpb.Snapshot, []Peer) {
 		{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001", Suffrage: SuffrageVoter},
 		{NodeID: 3, ID: "n3", Address: "127.0.0.1:7003", Suffrage: SuffrageLearner},
 	}
+}
+
+func TestPlainSnapshotPublicationRejectsReplacedDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	snapshot, peers := walSnapshotPeerFixtures()
+	local := peers[0]
+	cfg := OpenConfig{DataDir: dir, NodeID: local.NodeID, LocalID: local.ID, LocalAddress: local.Address,
+		StateMachine: &testStateMachine{}, Peers: []Peer{local}, Bootstrap: true}
+	prepared, err := prepareOpenState(cfg)
+	require.NoError(t, err)
+	before := snapshotIndex(&prepared.disk.LocalSnap)
+	native := testutil.RequireType[*nativeRaftStorage](t, prepared.disk.Persist)
+	native.snapshotPublicationHook = func(point string) {
+		if point != "staged" {
+			return
+		}
+		path := filepath.Join(native.snapDir, raftSnapshotFileName(snapshot))
+		body, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(path, path+".original"))
+		require.NoError(t, os.WriteFile(path, body, 0600))
+	}
+	err = persistReadyWithSnapshotPeers(native, etcdraft.Ready{Snapshot: snapshot,
+		HardState: &raftpb.HardState{Term: snapshot.Metadata.Term, Commit: snapshot.Metadata.Index}}, peers)
+	require.ErrorContains(t, err, "destination changed")
+	require.NoError(t, native.Close())
+	cfg.Bootstrap = false
+	reopened, err := prepareOpenState(cfg)
+	require.NoError(t, err)
+	require.Equal(t, before, snapshotIndex(&reopened.disk.LocalSnap))
+	require.NoError(t, closePersist(reopened.disk.Persist))
 }
 
 func checkWALSnapshotPeerRecovery(t *testing.T, scenario string) {
@@ -76,18 +108,14 @@ func checkWALSnapshotPeerRecovery(t *testing.T, scenario string) {
 	cfg.Peers = nil
 
 	want, wantIndex := received, uint64(snapshotPeersCommit)
+	selectedIndex := uint64(snapshotPeersCommit)
 	switch scenario {
+	case "async-marker":
+		want, wantIndex, selectedIndex = old, live.Index, oldIndex
 	case "before-commit":
 		// saveSnapshotWithPeers alone does not create a pending owner.
 		// Ordinary startup must not select or rewrite this ambiguous cut.
-		for range 2 {
-			_, err := prepareOpenState(cfg)
-			require.ErrorContains(t, err, "unowned WAL snapshot 2 above commit 1")
-			unchanged, found, err := loadPersistedPeersState(dir)
-			require.NoError(t, err)
-			require.True(t, found)
-			require.Equal(t, live, unchanged)
-		}
+		checkUnownedWALSnapshotRecovery(t, cfg, live)
 		return
 	case "missing-peer-file":
 		require.NoError(t, os.Remove(peersFilePath(dir)))
@@ -117,7 +145,12 @@ func checkWALSnapshotPeerRecovery(t *testing.T, scenario string) {
 	for range 2 {
 		prepared, err := prepareOpenState(cfg)
 		require.NoError(t, err)
-		require.Equal(t, uint64(snapshotPeersCommit), snapshotIndex(&prepared.disk.LocalSnap))
+		require.Equal(t, selectedIndex, snapshotIndex(&prepared.disk.LocalSnap))
+		if scenario == "async-exchanged" {
+			state, _, err := prepared.disk.Storage.InitialState()
+			require.NoError(t, err)
+			require.Equal(t, uint64(snapshotPeersCommit+1), state.GetCommit())
+		}
 		require.Equal(t, want, prepared.peers)
 		require.Equal(t, wantIndex, prepared.peersIndex)
 		require.NoError(t, closePersist(prepared.disk.Persist))
@@ -127,6 +160,18 @@ func checkWALSnapshotPeerRecovery(t *testing.T, scenario string) {
 		require.Equal(t, wantIndex, live.Index)
 		require.Equal(t, want, live.Peers)
 		require.Equal(t, old, live.BootstrapSeed)
+	}
+}
+
+func checkUnownedWALSnapshotRecovery(t *testing.T, cfg OpenConfig, live persistedPeers) {
+	t.Helper()
+	for range 2 {
+		_, err := prepareOpenState(cfg)
+		require.ErrorContains(t, err, "unowned WAL snapshot 2 above commit 1")
+		unchanged, found, err := loadPersistedPeersState(cfg.DataDir)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, live, unchanged)
 	}
 }
 
@@ -268,6 +313,19 @@ func TestWALSnapshotPeerInventoryCrashChild(t *testing.T) {
 	require.NoError(t, err)
 	snapshot, received := walSnapshotPeerFixtures()
 	cut := os.Getenv(snapshotPeersCrashCut)
+	if point, ok := strings.CutPrefix(cut, "async-"); ok {
+		native.snapshotPublicationHook = func(phase string) {
+			if phase == point {
+				stopSnapshotCrashProcess()
+			}
+		}
+		entry := &raftpb.Entry{Term: snapshot.Metadata.Term, Index: proto.Uint64(snapshotPeersCommit + 1)}
+		require.NoError(t, persistAsyncStorageAppendWithSnapshotPeers(native, &raftpb.Message{
+			Type: raftpb.MsgStorageAppend.Enum(), To: proto.Uint64(etcdraft.LocalAppendThread),
+			Snapshot: snapshot, Term: entry.Term, Commit: entry.Index, Entries: []*raftpb.Entry{entry},
+		}, received))
+		t.Fatal("async append missed requested crash boundary")
+	}
 	if cut == "token-after-sync" {
 		handle, err := (&testStateMachine{}).Snapshot()
 		require.NoError(t, err)

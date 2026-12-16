@@ -156,7 +156,8 @@ func (p *v4AliasProjection) acceptsEvent(e *v4.Event) bool {
 }
 
 func (p *v4AliasProjection) containsPosition(key []byte) bool {
-	return bytes.Compare(key, p.start) >= 0 && !pastScanEnd(key, p.end) && !bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix))
+	return bytes.Compare(key, p.start) >= 0 && !pastScanEnd(key, p.end) &&
+		!bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) && !bytes.HasPrefix(key, []byte(RedisKeyIndexPrefix))
 }
 
 // The canonical decoder has already checked ordering, event payloads, and
@@ -338,23 +339,28 @@ func (s *mvccStore) walkV4Projection(ctx context.Context, p *v4AliasProjection, 
 	})
 }
 
-// Local chunk blobs cannot supply scan evidence. Seek over the whole
-// namespace so their presence and size never affect replicated pagination.
+// Seek past replica-local namespaces in key order before charging the scan.
 func walkV4ReplicatedRanges(start, end, cursor []byte, walk func([]byte, []byte, []byte) (bool, error)) (bool, error) {
-	prefix := []byte(s3keys.ChunkBlobPrefix)
-	after := PrefixScanEnd(prefix)
-	if pastScanEnd(prefix, end) || bytes.Compare(start, after) >= 0 {
-		return walk(start, end, cursor)
-	}
-	if bytes.Compare(start, prefix) < 0 {
-		if done, err := walk(start, prefix, cursor); err != nil || !done {
-			return done, err
+	for _, local := range []string{s3keys.ChunkBlobPrefix, RedisKeyIndexPrefix} {
+		prefix := []byte(local)
+		if pastScanEnd(prefix, end) {
+			break
 		}
+		after := PrefixScanEnd(prefix)
+		if bytes.Compare(start, after) >= 0 {
+			continue
+		}
+		if bytes.Compare(start, prefix) < 0 {
+			if done, err := walk(start, prefix, cursor); err != nil || !done {
+				return done, err
+			}
+		}
+		if pastScanEnd(after, end) {
+			return true, nil
+		}
+		start, cursor = after, nil
 	}
-	if pastScanEnd(after, end) {
-		return true, nil
-	}
-	return walk(after, end, nil)
+	return walk(start, end, cursor)
 }
 
 func (s *mvccStore) walkV4Keys(ctx context.Context, start, end []byte, pos exportCursorPosition, visit v4ProjectionVisit) (bool, error) {

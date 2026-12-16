@@ -1,6 +1,7 @@
 (ns elastickv.version-cas
   "Client-observable invariants for a non-expiring register initialized once per run."
-  (:require [jepsen.client :as client]
+  (:require [clojure.java.io :as io]
+            [jepsen.client :as client]
             [jepsen.checker :as checker]
             [jepsen.generator :as gen]
             [elastickv.version-cas-model :as model]))
@@ -39,7 +40,7 @@
         (and cas? (version? expected) (= expected (:after-ack call))) (update :chained-successes inc)
         (and (= f :version-read) (:after-ack call)) (update :reads-after-ack inc)))))
 
-(defn check-history [history]
+(defn- check-register [history]
   (let [step (fn [s {:keys [type f key process expected] :as op}]
                (if-not (#{:seed :version-read :cas} f)
                  s
@@ -71,35 +72,64 @@
                             (every? pos? ((juxt :chained-successes :reads-after-ack :rejected-reuses) s)) true
                             :else :unknown)]))))
 
+(defn check-history
+  ([history] (check-register history))
+  ([history require-restart?]
+   (let [result (check-register history)]
+     (if-not require-restart?
+       result
+       (let [traffic (frequencies
+                       (for [{:keys [f type expected restart-phase]} history
+                             :when (and (= :cas f) (version? expected)
+                                        (#{:ok :fail :info} type) restart-phase)]
+                         restart-phase))
+             covered? (every? #(pos? (get traffic % 0)) [:before :down :ready])]
+         (assoc result :restart-traffic traffic
+                :valid? (checker/merge-valid [(:valid? result) covered?])))))))
+
 (defn- record-version! [tokens k token]
   (when (version? token)
     (swap! tokens update-in [k :current] (fnil max 0) token)))
 
-(defrecord VersionClient [transport exchange! tokens]
+(defn- restart-phase [dir]
+  (cond
+    (not (.exists (io/file dir "stopping"))) :before
+    (not (.exists (io/file dir "down"))) :stopping
+    (not (.exists (io/file dir "starting"))) :down
+    (not (.exists (io/file dir "ready"))) :starting
+    :else :ready))
+
+(defrecord VersionClient [transport exchange! tokens fault-dir]
   client/Client
   (open! [this test node] (assoc this :transport (client/open! transport test node)))
   (setup! [this _] this)
   (invoke! [_ _ {:keys [f key expected value] :as op}]
     (if (and (= :cas f) (not (version? expected)))
       (assoc op :type :fail :error :no-token)
-      (try
-        (let [args (case f
-                     :seed {:op "write" :value value}
-                     :version-read {:op "version-read"}
-                     :cas {:op "cas" :expected expected :value value})
-              r (exchange! (:writer transport) (:reader transport) (assoc args :key key))
-              completion (merge op (select-keys r [:version :value :missing :error])
-                                {:type (keyword (:type r))})]
-          (when (= :ok (:type completion))
-            (record-version! tokens key (:version r))
-            (when (= :cas f) (swap! tokens assoc-in [key :consumed] expected)))
-          completion)
-        (catch Exception e (assoc op :type :info :error (.getMessage e))))))
+      (let [args (case f
+                   :seed {:op "write" :value value}
+                   :version-read {:op "version-read"}
+                   :cas {:op "cas" :expected expected :value value})
+            monitored? (and fault-dir (= :cas f))
+            phase (when monitored? (restart-phase fault-dir))
+            completion (try
+                         (let [r (exchange! (:writer transport) (:reader transport) (assoc args :key key))]
+                           (cond-> (merge op (select-keys r [:version :value :missing :error])
+                                          {:type (keyword (:type r))})
+                             phase (assoc :restart-phase phase)))
+                         (catch Exception e (assoc op :type :info :error (.getMessage e))))]
+        (when (= :ok (:type completion))
+          (record-version! tokens key (:version completion))
+          (when (= :cas f) (swap! tokens assoc-in [key :consumed] expected)))
+        (when (= :before (:restart-phase completion))
+          (.createNewFile (io/file fault-dir "active")))
+        completion)))
   (teardown! [_ _])
   (close! [this test] (assoc this :transport (client/close! transport test))))
 
 (defn workload [transport exchange! opts]
   (let [k (str "jepsen-version-cas/" (java.util.UUID/randomUUID))
+        fault-dir (System/getenv "ELASTICKV_CAS_JEPSEN_FAULT_DIR")
         tokens (atom {})
         payload (atom 0)
         read-op {:f :version-read :key k}
@@ -107,11 +137,11 @@
                     (fn [] {:f :cas :key k :expected (get-in @tokens [k source])
                             :value (swap! payload inc)}))
         attempts (gen/mix [(gen/repeat read-op) (update-op :current) (update-op :consumed)])]
-    {:client (->VersionClient transport exchange! tokens)
+    {:client (->VersionClient transport exchange! tokens fault-dir)
      :generator (gen/phases
                   (gen/once {:f :seed :key k :value 0})
                   (gen/once read-op)
                   (->> attempts (gen/stagger (/ (double (or (:rate opts) 5))))
                        (gen/time-limit (or (:time-limit opts) 30)))
                   (gen/each-thread (gen/once read-op)))
-     :checker (reify checker/Checker (check [_ _ history _] (check-history history)))}))
+     :checker (reify checker/Checker (check [_ _ history _] (check-history history (some? fault-dir))))}))

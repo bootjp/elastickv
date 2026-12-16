@@ -376,8 +376,8 @@ type routeReplayTestFSM struct {
 	transition *raftengine.MVCCLearnerPromotionTransition
 }
 
-func (f *routeReplayTestFSM) RecordAppliedMVCCConfiguration(_ uint64, _, _ []uint64, transition *raftengine.MVCCLearnerPromotionTransition) error {
-	f.transition = transition
+func (f *routeReplayTestFSM) RecordAppliedMVCCConfiguration(_ uint64, _ []uint64, change raftengine.MVCCLearnerConfiguration) error {
+	f.transition = change.Promotion
 	return nil
 }
 
@@ -403,9 +403,10 @@ func TestMVCCPromotionWALReplayAdvertisesLocalListener(t *testing.T) {
 	old.Suffrage = SuffrageVoter
 	peerContext, err := encodeConfChangeContext(1, old)
 	require.NoError(t, err)
-	seedMVCCSnapshotRouteReplay(t, cfg, peers, initial, raftpb.ConfChange{
+	change := raftpb.ConfChange{
 		Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(3), Context: peerContext,
-	})
+	}
+	seedMVCCSnapshotRouteReplay(t, cfg, peers, initial, change)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	e, err := Open(ctx, cfg)
@@ -413,13 +414,16 @@ func TestMVCCPromotionWALReplayAdvertisesLocalListener(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	require.Equal(t, uint64(2), e.AppliedIndex())
 	require.Equal(t, codes.OK, snapshotRouteCapabilityStatus(t, listener, f.auth[3]))
-	require.NotNil(t, fsm.transition)
+	require.Equal(t, &f.receipt.MVCCLearnerPromotionTransition, fsm.transition)
 	e.mu.RLock()
 	replayed := e.peers[3]
 	e.mu.RUnlock()
 	require.Equal(t, old.Address, replayed.Address)
+	body, err := proto.Marshal(&change)
+	require.NoError(t, err)
+	f.receipt.Promotion = raftengine.NewAppliedEntryIdentity(2, 2, int32(raftpb.EntryConfChange), body)
 	req := dispatchRequest{msg: raftpb.Message{Type: raftpb.MsgVote.Enum(), From: proto.Uint64(3)},
-		promotionProof: []byte("captured promotion proof")}
+		promotionProof: f.signedProof(t, f.auth[1].promotionStatement(f.receipt, 1), 1)}
 	require.NoError(t, e.captureMVCCSenderRoute(&req))
 	require.Equal(t, cfg.LocalAddress, req.senderRoute.Address)
 }

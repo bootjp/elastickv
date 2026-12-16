@@ -186,8 +186,16 @@ func TestV4ProjectionReclaimedRedisFence(t *testing.T) {
 }
 
 func TestV4ProjectionResumesAcrossLocalBlobs(t *testing.T) {
-	prefix := []byte(s3keys.ChunkBlobPrefix)
-	left, right := []byte("!s3|a"), PrefixScanEnd(prefix)
+	checkV4LocalPrefix(t, []byte("!s3|a"), []byte(s3keys.ChunkBlobPrefix), s3keys.ChunkBlobKey([32]byte{1}))
+}
+
+func TestV4ProjectionResumesAcrossLocalRedisIndex(t *testing.T) {
+	checkV4LocalPrefix(t, []byte("!txn|meta|a"), []byte(RedisKeyIndexPrefix), []byte(RedisKeyIndexPrefix+"name"))
+}
+
+func checkV4LocalPrefix(t *testing.T, left, prefix, local []byte) {
+	t.Helper()
+	right := PrefixScanEnd(prefix)
 	h := ordinaryManifestHeader()
 	h.PhysicalStart, h.PhysicalEnd = left, PrefixScanEnd(right)
 	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func(key []byte) (bool, error) {
@@ -195,7 +203,6 @@ func TestV4ProjectionResumesAcrossLocalBlobs(t *testing.T) {
 		return true, nil
 	}})
 	require.NoError(t, err)
-	local := s3keys.ChunkBlobKey([32]byte{1})
 	limits := MigrationV4PageLimits{ScanRows: 1, Rows: 1, KeyBytes: 128, Bytes: 512}
 	for _, src := range []projectionTestStore{newMVCCStore(), openTestMemComparableStore(t, pebbleLegacyKeys), openTestMemComparableStore(t, pebbleMemComparableKeys)} {
 		for _, key := range [][]byte{left, local, right} {

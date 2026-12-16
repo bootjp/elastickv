@@ -22,6 +22,22 @@
 (def chained (finish chain :ok {:version 30}))
 (def healthy [edit applied read-key latest reuse rejected chain chained])
 
+(deftest follower-restart-requires-cas-traffic-in-each-phase
+  (let [history [seed seeded edit (assoc applied :restart-phase :before)
+                 read-key latest reuse (assoc rejected :restart-phase :down)
+                 chain (assoc chained :restart-phase :ready)]
+        check-fault #(cas/check-history % true)]
+    (is (true? (:valid? (check-fault history))))
+    (is (false? (:valid? (check-fault (into [seed seeded] healthy)))))
+    (doseq [phase [:before :down :ready]]
+      (is (false? (:valid? (check-fault
+                             (mapv #(if (= phase (:restart-phase %)) (dissoc % :restart-phase) %) history))))))
+    (let [no-token (call 3 :cas {:expected nil :value 4})]
+      (is (false? (:valid? (check-fault
+                             (into (assoc history 7 rejected)
+                                   [no-token (finish no-token :fail {:restart-phase :down :error :no-token})]))))))
+    (is (false? (:valid? (check-fault (assoc history 5 old)))))))
+
 (deftest clean-history-needs-positive-and-negative-observations
   (is (true? (:valid? (check healthy))))
   (doseq [history [[] [edit (finish edit :info {}) read-key old] [edit applied read-key latest]

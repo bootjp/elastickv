@@ -53,45 +53,82 @@ func TestVersionCASJepsenStress(t *testing.T) {
 		"--grpc-tls-ca-file", identities[0].raw.CA, "--grpc-client-bin", client,
 		"--concurrency", "6", "--rate", "10", "--time-limit", secondsText)
 	command := exec.CommandContext(ctx, lein, args...)
+	faultDir := t.TempDir()
+	command.Env = append(os.Environ(), "ELASTICKV_CAS_JEPSEN_FAULT_DIR="+faultDir)
 	command.Dir = filepath.Join("..", "..", "jepsen")
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	t.Logf("Jepsen parameters: duration=%ds rate=10 concurrency=6 voters=3 TLS=true; histories: jepsen/store", seconds)
 	require.NoError(t, command.Start())
-	waited := false
-	defer func() {
-		if !waited {
-			_ = command.Process.Kill()
-			_ = command.Wait()
-		}
+	done := make(chan struct{})
+	var commandErr error
+	go func() {
+		commandErr = command.Wait()
+		close(done)
 	}()
-	// Leave startup and seed time before stopping a follower. Admission must
-	// reject uncertain capability evidence while it is down and recover later.
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitForVersionCASRestart(t, ctx, faultDir, seconds, done, &commandErr)
+	restartVersionCASFollower(t, ctx, base, faultDir, identities, processes)
+	<-done
+	require.NoError(t, commandErr, "Jepsen must return valid=true, not false or unknown")
+	for _, process := range processes {
+		require.Eventually(t, process.runtime.PublicReady, bootstrapE2EWaitTimeout, 10*time.Millisecond)
+	}
+}
+
+func waitForVersionCASRestart(t *testing.T, ctx context.Context, faultDir string, seconds int, done <-chan struct{}, commandErr *error) {
+	t.Helper()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		_, err := os.Stat(filepath.Join(faultDir, "active"))
+		if err == nil {
+			break
+		}
+		require.True(t, os.IsNotExist(err), "checking timed CAS traffic: %v", err)
+		select {
+		case <-done:
+			t.Fatalf("Jepsen exited before timed CAS traffic: %v", *commandErr)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-poll.C:
+		}
+	}
 	timer := time.NewTimer(time.Duration(seconds/2) * time.Second)
 	defer timer.Stop()
 	select {
+	case <-done:
+		t.Fatalf("Jepsen exited before follower restart: %v", *commandErr)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	case <-timer.C:
 	}
+}
+
+func restartVersionCASFollower(t *testing.T, ctx context.Context, base, faultDir string, identities []*multiEnablementIdentity, processes []*multiEnablementProcess) {
+	t.Helper()
 	leader := multiEnablementLeader(t, processes)
 	for i, process := range processes {
 		if process == leader {
 			continue
 		}
 		t.Logf("restarting follower %s with the same WAL and Pebble data", identities[i].id)
+		mark := func(phase string) {
+			require.NoError(t, os.WriteFile(filepath.Join(faultDir, phase), nil, 0o600))
+		}
+		mark("stopping")
 		multiEnablementStop(t, []*multiEnablementProcess{process})
+		mark("down")
 		time.Sleep(2 * time.Second)
 		servers, err := leader.runtime.Engine.Configuration(ctx)
 		require.NoError(t, err)
+		mark("starting")
 		processes[i] = multiEnablementStartMember(t, base, identities[i], servers.Servers, true)
 		require.Eventually(t, processes[i].runtime.PublicReady, bootstrapE2EWaitTimeout, 10*time.Millisecond)
+		mark("ready")
 		break
-	}
-	err = command.Wait()
-	waited = true
-	require.NoError(t, err, "Jepsen must return valid=true, not false or unknown")
-	for _, process := range processes {
-		require.Eventually(t, process.runtime.PublicReady, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 	}
 }
 

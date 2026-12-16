@@ -1,28 +1,54 @@
 package store
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"strings"
 
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
+	"google.golang.org/protobuf/proto"
 )
 
 const v4LayoutBytes = 2 * sha256.Size
 
-func v4DataSeed(get func([]byte) ([]byte, error), job []byte, digest [sha256.Size]byte) ([sha256.Size]byte, error) {
+type v4StoredProfile struct {
+	header, profile []byte
+	digest          [sha256.Size]byte
+}
+
+func readV4StoredProfile(get func([]byte) ([]byte, error), job []byte) (v4StoredProfile, error) {
 	header, err := get(v4MetadataKey(job, 'h', 0))
-	if err != nil || len(header) == 0 {
-		return [sha256.Size]byte{}, errors.Join(errV4Stream, err)
+	if err != nil {
+		return v4StoredProfile{}, errors.Join(errV4Stream, err)
 	}
+	var auth pb.MigrationV4AuthenticatedHeader
+	if err := pb.UnmarshalMigrationV4(header, &auth); err != nil {
+		return v4StoredProfile{}, errors.Join(errV4Stream, err)
+	}
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(auth.Header)
+	if err != nil {
+		return v4StoredProfile{}, errors.Join(errV4Stream, err)
+	}
+	digest := sha256.Sum256(raw)
 	profile, err := get(v4MetadataKey(job, 'l', 0))
-	if err != nil || len(profile) != v4ProfileBytes || !bytes.Equal(profile[:sha256.Size], digest[:]) {
+	if err != nil {
+		return v4StoredProfile{}, errors.Join(errV4Stream, err)
+	}
+	if _, err := decodeV4Profile(profile, digest); err != nil {
+		return v4StoredProfile{}, err
+	}
+	return v4StoredProfile{header: header, profile: profile, digest: digest}, nil
+}
+
+func v4DataSeed(get func([]byte) ([]byte, error), job []byte, digest [sha256.Size]byte) ([sha256.Size]byte, error) {
+	stored, err := readV4StoredProfile(get, job)
+	if err != nil || stored.digest != digest {
 		return [sha256.Size]byte{}, errors.Join(errV4Stream, err)
 	}
-	h := sha256.Sum256(header)
-	return sha256.Sum256(append(h[:], profile...)), nil
+	h := sha256.Sum256(stored.header)
+	return sha256.Sum256(append(h[:], stored.profile...)), nil
 }
 
 // Each indexed page application commits both the authenticated page digest
@@ -223,10 +249,14 @@ func (im v4DataImage) verifyLegacyBacking(job string) error {
 	if count > last {
 		return errV4Stream
 	}
+	stored, err := readV4StoredProfile(im.get, []byte(job))
+	if err != nil {
+		return err
+	}
 	if err := im.verifyLegacyPages(job, last); err != nil {
 		return err
 	}
-	return im.verifyLegacyDirectory(job, last, count)
+	return im.verifyLegacyDirectory(stored.digest, last, count)
 }
 
 func (im v4DataImage) verifyLegacyPages(job string, last uint64) error {
@@ -240,15 +270,11 @@ func (im v4DataImage) verifyLegacyPages(job string, last uint64) error {
 	return nil
 }
 
-func (im v4DataImage) verifyLegacyDirectory(job string, last, count uint64) error {
-	profile, err := im.get(v4MetadataKey([]byte(job), 'l', 0))
-	if err != nil || len(profile) != v4ProfileBytes {
-		return errors.Join(errV4Stream, err)
-	}
+func (im v4DataImage) verifyLegacyDirectory(digest [sha256.Size]byte, last, count uint64) error {
 	if count == 0 {
 		return nil
 	}
-	prefix := append([]byte("migration-v4-index/"), profile[:sha256.Size]...)
+	prefix := append([]byte("migration-v4-index/"), digest[:]...)
 	var previous uint64
 	for i := range count {
 		raw, err := im.get(binary.BigEndian.AppendUint64(prefix, i+1))

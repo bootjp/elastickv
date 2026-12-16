@@ -66,7 +66,11 @@ func (s *v4Staging) readProfile(ctx context.Context, st RaftControlMetadataStore
 	if err != nil {
 		return MigrationV4PageLimits{}, err
 	}
-	if len(raw) != v4ProfileBytes || !bytes.Equal(raw[:sha256.Size], s.headerDigest[:]) {
+	return decodeV4Profile(raw, s.headerDigest)
+}
+
+func decodeV4Profile(raw []byte, digest [sha256.Size]byte) (MigrationV4PageLimits, error) {
+	if len(raw) != v4ProfileBytes || !bytes.Equal(raw[:sha256.Size], digest[:]) {
 		return MigrationV4PageLimits{}, errV4Stream
 	}
 	var limits MigrationV4PageLimits

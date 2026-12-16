@@ -37,14 +37,17 @@ const (
 // sync the directory between saving the file and writing the WAL marker.
 type nativeRaftStorage struct {
 	etcdstorage.Storage
-	mu                 sync.Mutex
-	w                  *wal.WAL
-	logger             *zap.Logger
-	snapDir            string
-	descriptors        checkpointDirectory
-	saveMarker         func(*walpb.Snapshot) error
-	mvccJournal        *mvccWALJournal
-	verifiedRouteState *walVerifiedRouteState
+	mu                      sync.Mutex
+	w                       *wal.WAL
+	logger                  *zap.Logger
+	snapDir                 string
+	descriptors             checkpointDirectory
+	saveMarker              func(*walpb.Snapshot) error
+	mvccJournal             *mvccWALJournal
+	verifiedRouteState      *walVerifiedRouteState
+	groupDirectory          os.FileInfo
+	walDirectory            os.FileInfo
+	snapshotPublicationHook func(string)
 }
 
 func newNativeRaftStorage(logger *zap.Logger, w *wal.WAL, snapDir string) (*nativeRaftStorage, error) {
@@ -52,7 +55,16 @@ func newNativeRaftStorage(logger *zap.Logger, w *wal.WAL, snapDir string) (*nati
 	if err != nil {
 		return nil, errors.Join(err, closeCheckpointWAL(w))
 	}
-	s := &nativeRaftStorage{logger: logger, snapDir: snapDir, descriptors: checkpointDirectory{root}}
+	group, err := pinnedWALDirectory(filepath.Dir(snapDir))
+	if err != nil {
+		return nil, errors.Join(err, root.Close(), closeCheckpointWAL(w))
+	}
+	dir, err := pinnedWALDirectory(filepath.Join(filepath.Dir(snapDir), walDirName))
+	if err != nil {
+		return nil, errors.Join(err, root.Close(), closeCheckpointWAL(w))
+	}
+	s := &nativeRaftStorage{logger: logger, snapDir: snapDir, descriptors: checkpointDirectory{root},
+		groupDirectory: group, walDirectory: dir}
 	s.bindWAL(w)
 	return s, nil
 }
@@ -70,6 +82,9 @@ func (s *nativeRaftStorage) SaveSnap(snapshot *raftpb.Snapshot) error {
 func (s *nativeRaftStorage) saveSnapshotWithPeers(snapshot *raftpb.Snapshot, peers []Peer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Storage == nil {
+		return os.ErrClosed
+	}
 	if etcdraft.IsEmptySnap(snapshot) {
 		return nil
 	}
@@ -134,6 +149,9 @@ func (s *nativeRaftStorage) Save(state *raftpb.HardState, entries []*raftpb.Entr
 func (s *nativeRaftStorage) saveWithVerifiedRoutes(state *raftpb.HardState, entries []*raftpb.Entry, routes []walVerifiedRoute) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Storage == nil {
+		return os.ErrClosed
+	}
 	cache := s.verifiedRouteState
 	if cache == nil || etcdraft.IsEmptyHardState(state) && routes == nil {
 		return s.saveLocked(state, entries)
@@ -170,6 +188,9 @@ func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftp
 func (s *nativeRaftStorage) Sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Storage == nil {
+		return os.ErrClosed
+	}
 	return errors.WithStack(s.Storage.Sync())
 }
 
@@ -178,6 +199,9 @@ func (s *nativeRaftStorage) Sync() error {
 func (s *nativeRaftStorage) MinimalEtcdVersion() *semver.Version {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Storage == nil {
+		panic(os.ErrClosed)
+	}
 	cut, err := s.w.LatestSnapshotEntry()
 	if err != nil {
 		panic(err)
@@ -197,6 +221,9 @@ func (s *nativeRaftStorage) MinimalEtcdVersion() *semver.Version {
 func (s *nativeRaftStorage) Release(snapshot *raftpb.Snapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Storage == nil {
+		return os.ErrClosed
+	}
 	return s.descriptors.release(snapshotIndex(snapshot), s.logger, s.w)
 }
 
@@ -1418,15 +1445,33 @@ func persistReadyWithSnapshotPeers(persist etcdstorage.Storage, rd etcdraft.Read
 	return persistReadyWithRoutes(persist, rd, peers, nil)
 }
 
+func pinnedWALDirectory(path string) (os.FileInfo, error) {
+	info, err := baselineLstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, errors.New("expected WAL directory")
+	}
+	return info, nil
+}
+
 func persistReadyWithRoutes(persist etcdstorage.Storage, rd etcdraft.Ready, peers []Peer, routes []walVerifiedRoute) error {
 	if !etcdraft.IsEmptySnap(rd.Snapshot) {
 		if err := validateReceivedMetadata(rd.Snapshot); err != nil {
 			return err
 		}
+		if native, ok := persist.(*nativeRaftStorage); ok && len(peers) != 0 && native.mvccJournal == nil {
+			return native.publishPlainWALSnapshot(rd, peers, routes)
+		}
 		if err := saveReadySnapshot(persist, rd.Snapshot, peers); err != nil {
 			return errors.WithStack(err)
 		}
 	}
+	return persistReadySuffix(persist, rd, routes)
+}
+
+func persistReadySuffix(persist etcdstorage.Storage, rd etcdraft.Ready, routes []walVerifiedRoute) error {
 	if routes != nil {
 		native, ok := persist.(*nativeRaftStorage)
 		if !ok {
