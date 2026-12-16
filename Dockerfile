@@ -28,8 +28,10 @@ COPY . .
 RUN rm -rf internal/admin/dist
 COPY --from=spa-build /spa/dist internal/admin/dist
 RUN CGO_ENABLED=0 go build -o /app .
+RUN CGO_ENABLED=0 go build -o /elastickv-mvcc-migrate ./cmd/elastickv-mvcc-migrate
 
 FROM gcr.io/distroless/static:latest
 COPY --from=build /app /app
+COPY --from=build /elastickv-mvcc-migrate /elastickv-mvcc-migrate
 
 CMD ["/app"]

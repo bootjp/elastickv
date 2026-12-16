@@ -19,6 +19,9 @@ func TestOfflineMigrationPublishesRestartableV2Store(t *testing.T) {
 	result, err := MigratePebbleStoreOffline(t.Context(), dir, cut)
 	require.NoError(t, err)
 	require.Equal(t, dir, result.Path)
+	repeated, err := MigratePebbleStoreOffline(t.Context(), dir, cut)
+	require.NoError(t, err)
+	require.Equal(t, result, repeated)
 
 	opened, err := NewPebbleStore(dir)
 	require.NoError(t, err)

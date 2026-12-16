@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -24,12 +25,56 @@ func MigratePebbleStoreOffline(ctx context.Context, dir string, cut MemComparabl
 	if err := recoverPebbleRestoreBackupLocked(dir); err != nil {
 		return result, err
 	}
+	format, err := detectPebbleKeyFormat(dir)
+	if err != nil {
+		return result, err
+	}
+	if format == pebbleMemComparableKeys {
+		return verifyExistingOfflineMigration(ctx, dir, cut)
+	}
 	s, err := openOfflineMigrationSource(dir)
 	if err != nil {
 		return result, err
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
 	return s.migratePebbleStoreOffline(ctx, cut)
+}
+
+func verifyExistingOfflineMigration(ctx context.Context, dir string, cut MemComparableMigrationCut) (result MemComparableMigrationResult, err error) {
+	result, err = readMigrationFormat(dir)
+	if err != nil {
+		return result, err
+	}
+	if !matchesOfflineMigrationRecord(result, cut) {
+		return result, errors.New("existing v2 FSM does not match the requested offline migration")
+	}
+	if err := checkPublishedMigrationFormat(dir, result); err != nil {
+		return result, err
+	}
+	db, err := openMigrationDB(dir, mvccV2Comparer, true)
+	if err != nil {
+		return result, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	digest := sha256.New()
+	var rows, size uint64
+	if err := scanMigrationDB(ctx, db, func(key, value []byte) error {
+		migrationDigestRow(digest, key, value)
+		rows++
+		size += uint64(len(key)) + uint64(len(value))
+		return nil
+	}); err != nil {
+		return result, err
+	}
+	if rows != result.Rows || size != result.CandidateBytes || hex.EncodeToString(digest.Sum(nil)) != result.CandidateDigest {
+		return result, errors.New("existing v2 FSM differs from the verified offline migration")
+	}
+	result.Path = filepath.Clean(dir)
+	return result, nil
+}
+
+func matchesOfflineMigrationRecord(result MemComparableMigrationResult, cut MemComparableMigrationCut) bool {
+	return result.Format == mvccV2ComparerName && result.Cut == cut && result.CandidateDigest != ""
 }
 
 func validateOfflineMVCCCut(cut MemComparableMigrationCut) error {
