@@ -479,6 +479,27 @@ func (s *pebbleStore) encryptForKey(pebbleKey, plaintext []byte, expireAt uint64
 }
 
 func (s *pebbleStore) encryptVersionForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration, tombstone bool, adoptionEpoch uint64) ([]byte, byte, error) {
+	value, state, err := s.sealVersionForKey(pebbleKey, plaintext, expireAt, gateRegistration, tombstone, adoptionEpoch)
+	if err == nil && state == encStateEncrypted {
+		value = value[versionValueHeaderSize(adoptionEpoch):]
+	}
+	return value, state, err
+}
+
+func (s *pebbleStore) encodeBatchPut(key []byte, mut *KVPairMutation, gateRegistration bool) ([]byte, error) {
+	value, state, err := s.sealVersionForKey(key, mut.Value, mut.ExpireAt, gateRegistration, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	if state == encStateCleartext {
+		return encodeValue(value, false, mut.ExpireAt, state), nil
+	}
+	return value, nil
+}
+
+// Encrypted values include the authenticated version header. With encryption
+// disabled, retain the original plaintext slice until the caller encodes it.
+func (s *pebbleStore) sealVersionForKey(pebbleKey, plaintext []byte, expireAt uint64, gateRegistration, tombstone bool, adoptionEpoch uint64) ([]byte, byte, error) {
 	if err := s.applyMu.pinStorage(s.snapshotWriteCache); err != nil {
 		return nil, 0, err
 	}
@@ -505,7 +526,6 @@ func (s *pebbleStore) sealValueForKey(pebbleKey, plaintext []byte, expireAt uint
 	if err != nil {
 		return nil, 0, errors.Wrap(err, "store: nonce factory")
 	}
-	nonce := nonceArr[:]
 	payload, envelopeFlag := plaintext, byte(0)
 	if s.storageEnvelopeV2Active == nil || s.storageEnvelopeV2Active() {
 		payload, envelopeFlag = compressForEncryption(plaintext)
@@ -517,26 +537,21 @@ func (s *pebbleStore) sealValueForKey(pebbleKey, plaintext []byte, expireAt uint
 	var hdr [maxValueHeaderSize]byte
 	headerSize := writeVersionHeaderBytes(hdr[:], tombstone, expireAt, encStateEncrypted, adoptionEpoch)
 	aad := buildStorageAAD(envelopeVersion, envelopeFlag, keyID, hdr[:headerSize], pebbleKey)
-	ciphertextAndTag, err := s.cipher.Encrypt(payload, aad, keyID, nonce)
-	if err != nil {
-		return nil, 0, errors.Wrap(err, "store: encrypt value")
-	}
 	env := encryption.Envelope{
 		Version: envelopeVersion,
 		Flag:    envelopeFlag,
 		KeyID:   keyID,
 		Nonce:   nonceArr,
-		Body:    ciphertextAndTag,
 	}
-	encoded, err := env.Encode()
+	encoded, err := s.cipher.SealEnvelope(env, hdr[:headerSize], payload, aad)
 	if err != nil {
-		return nil, 0, errors.Wrap(err, "store: encode envelope")
+		return nil, 0, errors.Wrap(err, "store: encrypt value")
 	}
 	if s.encryptionObserver != nil {
 		// Reported against the caller's plaintext, not the
 		// post-compression payload, so the histogram shows the
 		// overhead the caller actually paid for this value.
-		s.encryptionObserver.ObserveEncryptionWrite(keyID, len(plaintext), len(encoded))
+		s.encryptionObserver.ObserveEncryptionWrite(keyID, len(plaintext), len(encoded)-headerSize)
 	}
 	return encoded, encStateEncrypted, nil
 }

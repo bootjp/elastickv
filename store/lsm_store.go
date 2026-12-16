@@ -2453,11 +2453,10 @@ func (s *pebbleStore) encodeMutationsForBatch(mutations []*KVPairMutation, commi
 			if err := validateValueSize(mut.Value); err != nil {
 				return nil, err
 			}
-			body, encState, encErr := s.encryptForKey(k, mut.Value, mut.ExpireAt, gateRegistration)
-			if encErr != nil {
-				return nil, encErr
+			v, err = s.encodeBatchPut(k, mut, gateRegistration)
+			if err != nil {
+				return nil, err
 			}
-			v = encodeValue(body, false, mut.ExpireAt, encState)
 		case OpTypeDelete:
 			v = encodeValue(nil, true, 0, encStateCleartext)
 		default:

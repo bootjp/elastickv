@@ -67,6 +67,27 @@ func (c *Cipher) Encrypt(plaintext, aad []byte, keyID uint32, nonce []byte) ([]b
 	return aead.Seal(nil, nonce, plaintext, aad), nil
 }
 
+// SealEnvelope returns prefix || envelope in a single owned allocation.
+// The caller supplies the header fields (not Body), the complete AAD and
+// a fresh nonce under the same uniqueness contract as Encrypt.
+func (c *Cipher) SealEnvelope(header Envelope, prefix, plaintext, aad []byte) ([]byte, error) {
+	if header.Body != nil {
+		return nil, errors.New("seal envelope: unexpected body")
+	}
+	if err := validateEnvelopeVersionFlag(header.Version, header.Flag); err != nil {
+		return nil, err
+	}
+	aead, err := c.aeadFor(header.KeyID, header.Nonce[:])
+	if err != nil {
+		return nil, err
+	}
+	n := len(prefix) + HeaderSize
+	out := make([]byte, n, n+len(plaintext)+aead.Overhead())
+	copy(out, prefix)
+	header.writeHeader(out[len(prefix):])
+	return aead.Seal(out, header.Nonce[:], plaintext, aad), nil
+}
+
 // Decrypt verifies and decrypts (ciphertext ‖ tag) using the DEK
 // identified by keyID, the supplied nonce, and the same aad bytes that
 // were passed to Encrypt.

@@ -95,12 +95,16 @@ func (e *Envelope) Encode() ([]byte, error) {
 			"encode: body %d bytes, want >= %d", len(e.Body), TagSize)
 	}
 	out := make([]byte, HeaderSize+len(e.Body))
+	e.writeHeader(out)
+	copy(out[HeaderSize:], e.Body)
+	return out, nil
+}
+
+func (e *Envelope) writeHeader(out []byte) {
 	out[versionOffset] = e.Version
 	out[flagOffset] = e.Flag
 	binary.BigEndian.PutUint32(out[keyIDOffset:keyIDOffset+keyIDBytes], e.KeyID)
 	copy(out[nonceOffset:nonceOffset+NonceSize], e.Nonce[:])
-	copy(out[HeaderSize:], e.Body)
-	return out, nil
 }
 
 // DecodeEnvelope parses an envelope. It does NOT verify the GCM tag —
