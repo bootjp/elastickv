@@ -83,6 +83,9 @@ func memorySnapshotParticipant(control map[string][]byte) (p v4SnapshotParticipa
 }
 
 func (s *mvccStore) verifyParticipantSnapshot(candidate *mvccStore) error {
+	if err := verifyMemoryRouteRestore(s.raftControl, candidate.raftControl); err != nil {
+		return err
+	}
 	next, err := memorySnapshotParticipant(candidate.raftControl)
 	if err != nil {
 		return err
@@ -207,6 +210,11 @@ func (s *pebbleStore) verifyParticipantSnapshotDirectory(dir string, keys pebble
 	candidate := &pebbleStore{db: db, keys: keys, cipher: s.cipher}
 	if commit != nil && commit.tail != nil {
 		candidate.cipher = commit.tail.cipher
+	}
+	if commit == nil || (commit.index == 0 && !commit.external) {
+		if err := s.verifyUnindexedRouteRestore(candidate); err != nil {
+			return errors.Join(err, db.Close())
+		}
 	}
 	return errors.Join(s.verifyParticipantSnapshot(candidate), db.Close())
 }

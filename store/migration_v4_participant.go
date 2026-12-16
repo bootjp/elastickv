@@ -240,8 +240,16 @@ func (e v4ParticipantEvidence) matchesConfirmedHold(hold MVCCHistoryHold, marks 
 }
 
 func (e v4ParticipantEvidence) checkConfiguration(ctx context.Context, st v4ParticipantStore, applied uint64) error {
+	raw, err := st.ReadRaftControlMetadata(ctx, []byte(migrationMarker))
+	if err != nil {
+		return errors.Join(errV4ParticipantEvidence, err)
+	}
+	record, err := DecodeRouteActivationRecord(raw)
+	if err != nil || record.Entry != e.Activation {
+		return errors.Join(errV4ParticipantEvidence, err)
+	}
 	c := e.Configuration
-	if len(c.State.Voters) == 0 || len(c.State.VotersOutgoing) != 0 || len(c.State.LearnersNext) != 0 || c.State.AutoLeave {
+	if !stableV4Configuration(c.State) {
 		return errV4ParticipantEvidence
 	}
 	roster, err := raftbootstrap.ConfigurationDigest(c)
@@ -273,26 +281,41 @@ func checkV4ConfigurationIndex(ctx context.Context, st MVCCPointReader, expected
 // Cross-check the native roster against the independently applied FSM policy.
 // A pending membership change cannot establish a stable prepare boundary.
 func checkV4ParticipantRoster(ctx context.Context, st RaftControlMetadataReader, id raftbootstrap.Identity, applied uint64, roster raftbootstrap.Digest) error {
-	key, err := raftbootstrap.PolicyMetadataKey(id)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	raw, err := st.ReadRaftControlMetadata(ctx, key)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	policy, err := ParseMigrationReaderPolicy(raw)
+	cfg, err := readV4Configuration(ctx, st, id, applied)
 	if err != nil {
 		return err
 	}
-	if policy.Identity != id || !policy.WithinApplied(applied) || policy.Reservation != nil {
-		return errV4ParticipantEvidence
-	}
-	digest, err := raftbootstrap.ConfigurationDigest(policy.Configuration)
+	digest, err := raftbootstrap.ConfigurationDigest(cfg)
 	if err != nil || digest != roster {
 		return errors.Join(errV4ParticipantEvidence, err)
 	}
 	return nil
+}
+
+func readV4Configuration(ctx context.Context, st RaftControlMetadataReader, id raftbootstrap.Identity, applied uint64) (raftbootstrap.Configuration, error) {
+	key, err := raftbootstrap.PolicyMetadataKey(id)
+	if err != nil {
+		return raftbootstrap.Configuration{}, errors.WithStack(err)
+	}
+	raw, err := st.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return raftbootstrap.Configuration{}, errors.WithStack(err)
+	}
+	policy, err := ParseMigrationReaderPolicy(raw)
+	if err != nil {
+		return raftbootstrap.Configuration{}, err
+	}
+	if policy.Version != raftbootstrap.PolicyRouteVersion || policy.Identity != id || !policy.WithinApplied(applied) || policy.Reservation != nil {
+		return raftbootstrap.Configuration{}, errV4ParticipantEvidence
+	}
+	if !stableV4Configuration(policy.Configuration.State) {
+		return raftbootstrap.Configuration{}, errV4ParticipantEvidence
+	}
+	return policy.Configuration, nil
+}
+
+func stableV4Configuration(state raftbootstrap.ConfState) bool {
+	return len(state.Voters) != 0 && len(state.VotersOutgoing) == 0 && len(state.LearnersNext) == 0 && !state.AutoLeave
 }
 
 // Own the whole entry. No caller can stage the evidence in the same batch,

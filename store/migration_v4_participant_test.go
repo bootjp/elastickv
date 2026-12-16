@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -28,8 +29,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Only the fixture supplies the missing V4 activation and drained catalog
-// fence. Read it through the entry view to exercise ordering and recovery.
+// The fixture supplies the drained catalog fence. Read it through the
+// entry view to exercise ordering and recovery.
 type participantFixture struct {
 	MVCCStore
 	RaftControlMetadataStore
@@ -138,11 +139,56 @@ func (f participantFixture) setMemoryHold(t *testing.T, index uint64, hold MVCCH
 
 func (f participantFixture) putPolicy(t *testing.T, index uint64, e v4ParticipantEvidence) {
 	t.Helper()
-	f.putPolicyRecord(t, index, raftbootstrap.PolicyRecord{
-		Version: raftbootstrap.PolicyAdoptionVersion, Identity: e.Local, BaselineDigest: raftbootstrap.Digest{1},
+	f.putPolicyRecord(t, index, participantPolicy(e))
+}
+
+func participantPolicy(e v4ParticipantEvidence) raftbootstrap.PolicyRecord {
+	return raftbootstrap.PolicyRecord{
+		Version: raftbootstrap.PolicyRouteVersion, Identity: e.Local, BaselineDigest: raftbootstrap.Digest{1},
 		Minimum: raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1}, ActivationIndex: 3, Generation: 1,
 		LastConfigurationIndex: e.Configuration.Index, Configuration: e.Configuration,
-	})
+	}
+}
+
+func (f participantFixture) activateRoute(t *testing.T, e v4ParticipantEvidence) {
+	t.Helper()
+	logical := e.Activation
+	logical.Index, logical.EntryDigest = 3, [32]byte{9}
+	inventory := MigrationDrainInventory{Group: logical.Group, Lineage: logical.Lineage, Index: 4, CatalogIndex: 7, FenceDigest: [32]byte{2}, Jobs: []MigrationDrainJob{}}
+	attempt, err := inventory.ActivationAttempt()
+	require.NoError(t, err)
+	record := RouteActivationRecord{Entry: e.Activation, Logical: logical, Attempt: attempt}
+	if memory, ok := f.MVCCStore.(*mvccStore); ok {
+		// The memory snapshot producer has no native route activation FSM.
+		f.putPolicy(t, 5, e)
+		marker, err := record.MarshalBinary()
+		require.NoError(t, err)
+		drain, err := encodeMigrationDrainInventory(inventory)
+		require.NoError(t, err)
+		memory.raftControl[string(mvccActivationKey)] = logical.encode()
+		memory.raftControl[migrationDrainInventoryKey] = drain
+		memory.raftControl[migrationMarker] = marker
+		return
+	}
+	disk, ok := f.MVCCStore.(*pebbleStore)
+	require.True(t, ok)
+	require.NoError(t, f.ApplyRaftEntry(t.Context(), 2, func(tx context.Context) error {
+		return f.StageRaftControlMetadata(tx, []byte(migrationMarker), []byte{byte(raftbootstrap.PolicyAdoptionVersion)})
+	}))
+	require.NoError(t, f.ApplyRaftEntry(t.Context(), 3, func(tx context.Context) error {
+		return disk.StageMVCCActivation(tx, logical)
+	}))
+	require.NoError(t, publishDrainInventory(t, disk, inventory))
+	key, err := raftbootstrap.PolicyMetadataKey(e.Local)
+	require.NoError(t, err)
+	raw, err := raftbootstrap.MarshalPolicyRecord(participantPolicy(e))
+	require.NoError(t, err)
+	require.NoError(t, f.ApplyRaftEntry(t.Context(), 5, func(tx context.Context) error {
+		if err := f.StageRaftControlMetadata(tx, key, raw); err != nil {
+			return err
+		}
+		return disk.StageRouteActivation(tx, record)
+	}))
 }
 
 func (f participantFixture) putPolicyRecord(t *testing.T, index uint64, policy raftbootstrap.PolicyRecord) {
@@ -192,13 +238,8 @@ func (f participantFixture) seedCapture(t *testing.T, role string, captureIndex 
 	activateVersionAdoptionForTest(t, f.MVCCStore)
 	require.NoError(t, f.PutAt(ctx, MigrationConfigurationIndexKey(), binary.BigEndian.AppendUint64(nil, 2), 1, 0))
 	require.NoError(t, f.PutAt(ctx, []byte("n"), []byte("visible"), 10, 0))
-	f.putPolicy(t, 3, e)
+	f.activateRoute(t, e)
 	if disk, ok := f.MVCCStore.(*pebbleStore); ok {
-		// Enable the existing logical history rules so the actual hold
-		// implementation can prepare, confirm and release.
-		logical := e.Activation
-		logical.Index, logical.EntryDigest = 4, [32]byte{9}
-		require.NoError(t, f.ApplyRaftEntry(ctx, 4, func(tx context.Context) error { return disk.StageMVCCActivation(tx, logical) }))
 		prepared := hold
 		prepared.Floor = 0
 		_, err := disk.ApplyMVCCHistoryHold(ctx, 6, prepared, MVCCHistoryPrepare)
@@ -662,6 +703,29 @@ func TestV4ParticipantPrepareAfterAnchorReclamation(t *testing.T) {
 	require.ErrorIs(t, empty.Restore(snapshotReclamation(t, disk)), errV4ParticipantEvidence)
 }
 
+// Exercise inherited holds on a pre-activation store, independently of the
+// stronger logical history rules that take effect on a V4 restore.
+func legacyHoldImage(t *testing.T, f participantFixture) []byte {
+	t.Helper()
+	memory, ok := f.MVCCStore.(*mvccStore)
+	require.True(t, ok)
+	key, err := raftbootstrap.PolicyMetadataKey(f.local)
+	require.NoError(t, err)
+	policy, err := ParseMigrationReaderPolicy(memory.raftControl[string(key)])
+	require.NoError(t, err)
+	policy.Version = raftbootstrap.PolicyAdoptionVersion
+	raw, err := raftbootstrap.MarshalPolicyRecord(policy)
+	require.NoError(t, err)
+	original := memory.raftControl
+	memory.raftControl = maps.Clone(original)
+	defer func() { memory.raftControl = original }()
+	memory.raftControl[string(key)] = raw
+	delete(memory.raftControl, migrationMarker)
+	delete(memory.raftControl, migrationDrainInventoryKey)
+	delete(memory.raftControl, string(mvccActivationKey))
+	return participantImage(t, f)
+}
+
 func TestV4ParticipantHeldPhysicalMaintenance(t *testing.T) {
 	ctx := t.Context()
 	source := openParticipantFixture(t, "memory", "", "source")
@@ -677,21 +741,18 @@ func TestV4ParticipantHeldPhysicalMaintenance(t *testing.T) {
 			receipt, err = applyV4ParticipantPrepare(ctx, source, 9, p)
 			require.NoError(t, err)
 		}
-		snap, err := source.Snapshot()
-		require.NoError(t, err)
-		var body bytes.Buffer
-		_, err = snap.WriteTo(&body)
-		require.NoError(t, err)
-		require.NoError(t, snap.Close())
+		body := legacyHoldImage(t, source)
 		for _, backend := range []string{"memory", "pebble"} {
 			f := openParticipantFixture(t, backend, t.TempDir(), "source")
-			require.NoError(t, f.Restore(bytes.NewReader(body.Bytes())))
+			require.NoError(t, f.Restore(bytes.NewReader(body)))
 			checkHeldPhysicalMaintenance(t, f, p, sha)
 			got, err := applyV4ParticipantPrepare(ctx, f, 9, p)
-			require.NoError(t, err)
-			if prepared {
-				require.Equal(t, receipt, got)
+			if !prepared {
+				require.ErrorIs(t, err, errV4ParticipantEvidence)
+				continue
 			}
+			require.NoError(t, err)
+			require.Equal(t, receipt, got)
 			f.check(t, 9, got)
 		}
 	}
@@ -879,7 +940,7 @@ func TestV4ParticipantInheritedHoldRelease(t *testing.T) {
 			require.NoError(t, err)
 		}
 		f := openParticipantFixture(t, "pebble", t.TempDir(), "source")
-		require.NoError(t, f.Restore(bytes.NewReader(participantImage(t, source))))
+		require.NoError(t, f.Restore(bytes.NewReader(legacyHoldImage(t, source))))
 		disk, ok := f.MVCCStore.(*pebbleStore)
 		require.True(t, ok)
 		require.False(t, disk.usesLogicalMVCCRules())

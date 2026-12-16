@@ -5,12 +5,70 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
 )
+
+func TestV4ControlSnapshotActivationCut(t *testing.T) {
+	f := openParticipantFixture(t, "memory", "", "target")
+	_, e := f.seed(t, "target")
+	memory, ok := f.MVCCStore.(*mvccStore)
+	require.True(t, ok)
+	key, err := raftbootstrap.PolicyMetadataKey(e.Local)
+	require.NoError(t, err)
+	rows := memory.raftControl
+	read := func(records map[string][]byte, applied uint64) error {
+		var image bytes.Buffer
+		require.NoError(t, writeRaftControlSnapshot(&image, records, applied))
+		_, _, err := readRaftControlSnapshot(&image, mvccSnapshotVersionV9)
+		return err
+	}
+	require.NoError(t, read(rows, 8))
+	require.Error(t, read(rows, 4))
+	for _, k := range []string{string(key), migrationMarker, migrationDrainInventoryKey, string(mvccActivationKey), versionAdoptionMetadataKey} {
+		incomplete := maps.Clone(rows)
+		delete(incomplete, k)
+		require.Error(t, read(incomplete, 8), "missing %q", k)
+	}
+	r, err := snapshotRouteRecord(rows)
+	require.NoError(t, err)
+	r.Attempt[0]++
+	changed := maps.Clone(rows)
+	changed[migrationMarker], err = r.MarshalBinary()
+	require.NoError(t, err)
+	require.Error(t, read(changed, 8))
+	require.Error(t, f.Restore(bytes.NewReader(legacyHoldImage(t, f))))
+	require.NoError(t, read(memory.raftControl, 8))
+}
+
+func TestV4ConflictingRestore(t *testing.T) {
+	source := openParticipantFixture(t, "memory", "", "target")
+	_, e := source.seed(t, "target")
+	image := participantImage(t, source)
+	m, ok := source.MVCCStore.(*mvccStore)
+	require.True(t, ok)
+	r, err := snapshotRouteRecord(m.raftControl)
+	require.NoError(t, err)
+	r.Entry.EntryDigest[0]++
+	m.raftControl[migrationMarker], err = r.MarshalBinary()
+	require.NoError(t, err)
+	changed := participantImage(t, source)
+	for _, backend := range []string{"memory", "pebble"} {
+		f := openParticipantFixture(t, backend, t.TempDir(), "target")
+		require.NoError(t, f.Restore(bytes.NewReader(image)))
+		require.ErrorIs(t, f.Restore(bytes.NewReader(changed)), ErrMigrationDrainEvidenceUnavailable)
+		require.NoError(t, f.Restore(bytes.NewReader(image)))
+	}
+	prior := r.Logical
+	prior.EntryDigest[0]++
+	current := map[string][]byte{string(mvccActivationKey): prior.encode()}
+	require.ErrorIs(t, verifyMemoryRouteRestore(current, m.raftControl), ErrMigrationDrainEvidenceUnavailable)
+	require.ErrorIs(t, e.checkConfiguration(t.Context(), source, 8), errV4ParticipantEvidence)
+}
 
 func TestRaftControlMetadataSnapshotRetention(t *testing.T) {
 	t.Parallel()

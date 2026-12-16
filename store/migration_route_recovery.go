@@ -167,6 +167,31 @@ func (s *pebbleStore) verifyRouteSnapshot(candidate pebble.Reader, index uint64)
 	}
 	return nil
 }
+
+// Without an independent Raft index the stream cannot prove that it is a
+// legitimate rewind to before activation. Never discard a live route cut.
+func (s *pebbleStore) verifyUnindexedRouteRestore(candidate *pebbleStore) error {
+	old, err := s.routeRecord(s.db)
+	if err != nil {
+		return err
+	}
+	next, err := candidate.routeRecord(candidate.db)
+	if err != nil {
+		return err
+	}
+	if old.Entry.Index != 0 && old != next {
+		return errors.WithStack(ErrMigrationDrainEvidenceUnavailable)
+	}
+	if next.Entry.Index == 0 {
+		return nil
+	}
+	logical, present, err := s.readMVCCActivation(s.db)
+	if err != nil || (present && logical != next.Logical) {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	return nil
+}
+
 func routeSnapshotCompatible(old, next RouteActivationRecord, index uint64) bool {
 	if next.Entry.Index > index {
 		return false
@@ -181,6 +206,14 @@ func routeSnapshotCompatible(old, next RouteActivationRecord, index uint64) bool
 }
 
 func (s *pebbleStore) verifyRoutePolicy(key, body []byte, r RouteActivationRecord, applied uint64) (bool, error) {
+	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix))
+	if !bytes.HasPrefix(key, prefix) {
+		return false, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	return verifyRoutePolicyRow(key[len(prefix):], body, r, applied)
+}
+
+func verifyRoutePolicyRow(key, body []byte, r RouteActivationRecord, applied uint64) (bool, error) {
 	p, err := ParseMigrationReaderPolicy(body)
 	if err != nil {
 		return false, err
@@ -192,7 +225,7 @@ func (s *pebbleStore) verifyRoutePolicy(key, body []byte, r RouteActivationRecor
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
-	if !bytes.Equal(key, s.keys.meta(append([]byte(RaftControlMetadataPrefix), expected...))) ||
+	if !bytes.Equal(key, expected) ||
 		p.Identity.Group != r.Entry.Group || p.Identity.Cluster != r.Entry.Lineage || p.Configuration.Index < r.Entry.ConfigurationIndex || !p.WithinApplied(applied) {
 		return false, errors.Wrap(raftbootstrap.ErrInconsistent, "V4 policy and activation disagree")
 	}

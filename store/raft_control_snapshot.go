@@ -70,23 +70,81 @@ func readRaftControlSnapshot(r io.Reader, version uint32) (map[string][]byte, ui
 			return nil, 0, err
 		}
 		previous = string(key)
-		if err := verifySnapshotControlFloor(previous, value); err != nil {
-			return nil, 0, err
-		}
 		records[previous] = value
+	}
+	if err := verifySnapshotControlFloor(records, index); err != nil {
+		return nil, 0, err
 	}
 	return records, index, nil
 }
 
-func verifySnapshotControlFloor(key string, value []byte) error {
-	if key == "migration-version-identity" && (len(value) != 1 || value[0] == 0 || uint32(value[0]) > raftbootstrap.PolicyAdoptionVersion) {
-		return errors.New("unsupported migration version identity reader/apply floor")
+func snapshotRouteRecord(records map[string][]byte) (RouteActivationRecord, error) {
+	value, present := records[migrationMarker]
+	if !present || (len(value) == 1 && value[0] > 0 && value[0] < RouteScopedVersion) {
+		return RouteActivationRecord{}, nil
 	}
-	if strings.HasPrefix(key, "P/") && len(key) == len("P/")+len(raftbootstrap.UUID{})+8 {
-		_, err := ParseMigrationReaderPolicy(value)
+	r, err := DecodeRouteActivationRecord(value)
+	return r, errors.Wrap(err, "unsupported migration version identity reader/apply floor")
+}
+
+func verifyMemoryRouteRestore(current, candidate map[string][]byte) error {
+	old, err := snapshotRouteRecord(current)
+	if err != nil {
 		return err
 	}
+	next, err := snapshotRouteRecord(candidate)
+	if err != nil || (old.Entry.Index != 0 && old != next) {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	if raw, present := current[string(mvccActivationKey)]; present && next.Entry.Index != 0 {
+		logical, err := decodeMVCCActivation(raw)
+		if err != nil || logical != next.Logical {
+			return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+		}
+	}
 	return nil
+}
+
+// Policies sort before the marker. Validate the complete cut, never a prefix.
+func verifySnapshotControlFloor(records map[string][]byte, index uint64) error {
+	r, err := snapshotRouteRecord(records)
+	if err != nil {
+		return err
+	}
+	found := false
+	for key, value := range records {
+		if !strings.HasPrefix(key, "P/") || len(key) != len("P/")+len(raftbootstrap.UUID{})+8 {
+			continue
+		}
+		matched, err := verifyRoutePolicyRow([]byte(key), value, r, index)
+		if err != nil {
+			return err
+		}
+		found = found || matched
+	}
+	if r.Entry.Index == 0 {
+		return nil
+	}
+	if !found {
+		return errors.WithStack(ErrMigrationDrainEvidenceUnavailable)
+	}
+	return verifyStreamRouteRecord(records, r, index)
+}
+
+func verifyStreamRouteRecord(records map[string][]byte, r RouteActivationRecord, index uint64) error {
+	epoch, err := decodeVersionAdoptionEpoch(records[versionAdoptionMetadataKey])
+	if err != nil || epoch == 0 {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	logical, err := decodeMVCCActivation(records[string(mvccActivationKey)])
+	if err != nil {
+		return err
+	}
+	inventory, err := decodeMigrationDrainInventory(records[migrationDrainInventoryKey])
+	if err != nil {
+		return err
+	}
+	return r.VerifyCut(logical, inventory, index)
 }
 
 func readRaftControlSnapshotField(r io.Reader, limit int) ([]byte, error) {
