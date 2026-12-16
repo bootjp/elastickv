@@ -140,7 +140,7 @@ func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	watermark, err := readPebbleSnapshotLastCommitTS(snapshot)
 	require.NoError(t, err)
 	var stream bytes.Buffer
-	_, err = newPebbleSnapshot(snapshot, watermark).WriteTo(&stream)
+	_, err = pebbleLegacyKeys.newSnapshot(snapshot, watermark).WriteTo(&stream)
 	require.NoError(t, err)
 	proof, err := ProbeBootstrapBaselineStreamWithDecoder(t.Context(), bytes.NewReader(stream.Bytes()), d)
 	require.NoError(t, err)

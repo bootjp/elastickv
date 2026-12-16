@@ -131,3 +131,20 @@ func TestLatestVersionFilter_RejectsUnsortedInput(t *testing.T) {
 		}
 	}
 }
+
+func TestLatestVersionFilterMemComparablePrefixKeys(t *testing.T) {
+	t.Parallel()
+	var filter latestVersionFilter
+	header := SnapshotHeader{memComparable: true}
+	for i, entry := range []SnapshotEntry{
+		{UserKey: []byte("a"), CommitTS: 3},
+		{UserKey: []byte("a"), CommitTS: 1},
+		{UserKey: []byte("ab"), CommitTS: 2},
+		{UserKey: []byte("ab"), CommitTS: 1},
+	} {
+		newest, err := filter.keepWithHeader(header, entry)
+		if err != nil || newest != (i%2 == 0) {
+			t.Fatalf("entry %d: newest=%t err=%v", i, newest, err)
+		}
+	}
+}

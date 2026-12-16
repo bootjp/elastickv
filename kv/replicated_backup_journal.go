@@ -45,7 +45,7 @@ func openReplicatedPinJournal(ctx context.Context, st store.MVCCStore) (*replica
 }
 
 func (j *replicatedPinJournal) reload(ctx context.Context) error {
-	value, err := j.store.GetAt(ctx, replicatedPinStateKey, math.MaxUint64)
+	value, err := j.store.GetAt(store.WithInternalControlRead(ctx, replicatedPinStateKey), replicatedPinStateKey, math.MaxUint64)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		j.state = replicatedPinStateRecord{}
 		return nil

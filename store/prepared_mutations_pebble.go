@@ -87,13 +87,19 @@ func (s *pebbleStore) comparePreparedVersions(ctx context.Context, reader pebble
 }
 
 func (s *pebbleStore) comparePreparedVersion(iter *pebble.Iterator, expected MVCCVersion) error {
-	if !iter.SeekGE(encodeKey(expected.Key, math.MaxUint64)) {
+	var found bool
+	if s.usesLogicalMVCCRules() {
+		found = s.seekLogicalVersion(iter, expected.Key, math.MaxUint64)
+	} else {
+		found = iter.SeekGE(encodeKey(expected.Key, math.MaxUint64))
+	}
+	if !found {
 		if err := iter.Error(); err != nil {
 			return errors.WithStack(err)
 		}
 		return NewWriteConflictError(expected.Key)
 	}
-	key, ts := decodeKeyView(iter.Key())
+	key, ts := s.keys.decode(iter.Key())
 	if !bytes.Equal(key, expected.Key) {
 		return NewWriteConflictError(expected.Key)
 	}

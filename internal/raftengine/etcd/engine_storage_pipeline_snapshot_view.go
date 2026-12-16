@@ -87,6 +87,9 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if err := e.seedPipelineSnapshotConfiguration(selected); err != nil {
 		return err
 	}
+	if err := e.restorePipelineSnapshotConfiguration(selected, cfg.receivedConfiguration); err != nil {
+		return err
+	}
 	cfg.asyncSnapshotView = view
 	applied := e.rawNode.BasicStatus().Applied
 	raw, err := newStorageRawNode(cfg, e.storage, applied)
@@ -104,8 +107,22 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 	if err != nil {
 		return err
 	}
+	// An authenticated replay must retain its exact selected snapshot on
+	// disk. The async owner can use a tokenized in-memory view of an inline
+	// base while the original authenticated WAL and snapshot stay selected.
+	normalization.keepRecoverySource = hasMVCCWALJournal(e.persist)
 	p.recoveryNormalization = normalization
 	return nil
+}
+
+func (e *Engine) restorePipelineSnapshotConfiguration(selected *raftpb.Snapshot, config *receivedSnapshotConfiguration) error {
+	if config == nil {
+		return nil
+	}
+	if err := e.resetPipelineSnapshotConfiguration(selected); err != nil {
+		return err
+	}
+	return e.recordPipelineReceivedConfiguration(config)
 }
 
 func (e *Engine) seedPipelineSnapshotConfiguration(selected *raftpb.Snapshot) error {

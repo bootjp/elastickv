@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bootjp/elastickv/kv"
@@ -10,6 +11,41 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/redcon"
 )
+
+func TestExecDedupRequiresPeerAttemptCapabilityBeforeDispatch(t *testing.T) {
+	st := store.NewMVCCStore()
+	coord := newDedupTestCoordinator(st, 0, false)
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true,
+		txnAttemptCapabilityGate: func(context.Context, []byte) error { return errors.New("old voter") }}
+	results, err := srv.runTransaction([]redcon.Command{{Args: [][]byte{[]byte(cmdSet), []byte("k"), []byte("v")}}})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Empty(t, results)
+	require.Zero(t, coord.dispatches)
+}
+
+func TestExecDedupReadOnlyDoesNotRequireAttemptCapability(t *testing.T) {
+	st := store.NewMVCCStore()
+	coord := newDedupTestCoordinator(st, 0, false)
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true,
+		txnAttemptCapabilityGate: func(context.Context, []byte) error { return errors.New("old voter") }}
+	results, err := srv.runTransaction([]redcon.Command{{Args: [][]byte{[]byte(cmdGet), []byte("missing")}}})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Zero(t, coord.dispatches)
+}
+
+func TestExecDedupFindsReceiptBeforeAmbiguousNoOpRetry(t *testing.T) {
+	st := store.NewMVCCStore()
+	primary := []byte("result")
+	id := []byte("attempt-identity")
+	receipt, err := kv.TxnAttemptReceiptMutation(id, primary)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(t.Context(), receipt.Key, receipt.Value, 20, 0))
+	srv := &RedisServer{store: st}
+	landed, err := srv.confirmRedisReuse(t.Context(), []*kv.Elem[kv.OP]{{Op: kv.Put, Key: primary, Value: []byte("v")}}, id, 60, 0)
+	require.NoError(t, err)
+	require.True(t, landed, "an intermediate no-op leaves no receipt at its own timestamp")
+}
 
 // TestExecDedup_LandedPriorAttempt_ReturnsCachedResults is the option-2
 // headline for MULTI/EXEC (M3 R1): attempt 1 commits the transaction body
@@ -229,6 +265,56 @@ func TestExecDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testExecDedupReuseCollision(t, tc.pushedValue)
+		})
+	}
+}
+
+func TestExecDedup_ForeignIdenticalWriteCannotConfirmStaleRead(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	coord := &redisReuseCollisionCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, false)}
+	srv := &RedisServer{store: st, coordinator: coord, onePhaseTxnDedup: true}
+	x, y := []byte("read-x"), []byte("write-y")
+	require.NoError(t, st.PutAt(ctx, redisStrKey(x), encodeRedisStr([]byte("old"), nil), coord.Clock().Next(), 0))
+	coord.collide = func(req *kv.OperationGroup[kv.OP]) {
+		// The original EXEC never landed. Another transaction writes the same
+		// value at the retry timestamp after changing the read set.
+		require.NoError(t, st.PutAt(ctx, redisStrKey(x), encodeRedisStr([]byte("new"), nil), req.CommitTS, 0))
+		require.NoError(t, st.PutAt(ctx, redisStrKey(y), encodeRedisStr([]byte("v"), nil), req.CommitTS, 0))
+	}
+	results, err := srv.runTransaction([]redcon.Command{
+		{Args: [][]byte{[]byte(cmdGet), x}},
+		{Args: [][]byte{[]byte(cmdSet), y, []byte("v")}},
+	})
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Empty(t, results, "the stale GET result cannot be acknowledged")
+}
+
+func TestRedisReuseMatchingValuesNeedAttemptReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tombstone bool
+	}{
+		{"expired put", false},
+		{"exact delete", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMVCCStore()
+			ctx := t.Context()
+			require.NoError(t, st.PutAt(ctx, []byte("a"), []byte("same"), 20, 0))
+			if tc.tombstone {
+				require.NoError(t, st.DeleteAt(ctx, []byte("b"), 20))
+			} else {
+				require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("other"), 20, 20))
+			}
+			srv := &RedisServer{store: st}
+			elems := []*kv.Elem[kv.OP]{
+				{Op: kv.Put, Key: []byte("a"), Value: []byte("same")},
+				{Op: kv.Del, Key: []byte("b")},
+			}
+			confirmed, err := srv.confirmRedisReuse(ctx, elems, []byte("foreign-attempt!"), 20, 0)
+			require.False(t, confirmed)
+			require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 		})
 	}
 }

@@ -16,7 +16,7 @@ type RaftControlSnapshotValidator interface {
 }
 
 func (s *mvccStore) RestoreRaftControlSnapshot(ctx context.Context, r io.Reader, validate func(func([]byte) ([]byte, error)) error) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(_ *treemap.Map, meta mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(_ *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
 		return validate(func(key []byte) ([]byte, error) {
 			value, ok := meta.raftControl[string(key)]
 			if !ok {

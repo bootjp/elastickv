@@ -140,7 +140,7 @@ func classifySnapshotMagic(magic []byte) (string, error) {
 	switch m := string(magic); {
 	case m == FSMSnapshotHeaderV1 || m == FSMSnapshotHeaderV2:
 		return m, nil
-	case m == PebbleSnapshotMagic || m == SSTIngestSnapshotMagic:
+	case m == PebbleSnapshotMagic || m == PebbleSnapshotV2Magic || m == SSTIngestSnapshotMagic:
 		return "", nil
 	case bytes.HasPrefix(magic, []byte(fsmHeaderMagicPrefix)):
 		return "", cockroachdberr.Wrapf(ErrSnapshotFSMHeaderUnknown, "got %q", magic)
@@ -161,6 +161,9 @@ func readStorePayload(br *bufio.Reader, fn func(SnapshotHeader, SnapshotEntry) e
 	case PebbleSnapshotMagic:
 		header, err := readPebbleStream(br, fn)
 		return header, PebbleSnapshotMagic, err
+	case PebbleSnapshotV2Magic:
+		header, err := readPebbleV2Stream(br, fn)
+		return header, PebbleSnapshotV2Magic, err
 	case SSTIngestSnapshotMagic:
 		header, err := readSSTIngestBundle(br, fn)
 		if err != nil {

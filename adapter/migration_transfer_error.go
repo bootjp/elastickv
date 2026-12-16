@@ -15,8 +15,35 @@ import (
 
 const migrationTransferErrorDomain = "elastickv.migration.transfer"
 const migrationOversizedVersionReason = "OVERSIZED_MVCC_VERSION"
+const migrationExportOrderChangedReason = "EXPORT_SCAN_ORDER_CHANGED"
 
 var errMigrationOversizedSourceVersion = errors.New("authenticated source version exceeds migration transfer budget")
+
+func migrationExportOrderChangedError() error {
+	s := status.New(codes.FailedPrecondition, store.ErrExportOrderChanged.Error())
+	withDetail, err := s.WithDetails(&errdetails.ErrorInfo{
+		Domain: migrationTransferErrorDomain, Reason: migrationExportOrderChangedReason,
+	})
+	if err != nil {
+		return errors.WithStack(s.Err())
+	}
+	return errors.WithStack(withDetail.Err())
+}
+
+func migrationSourceExportOrderChanged(err error) bool {
+	if errors.Is(err, store.ErrExportOrderChanged) {
+		return true
+	}
+	if status.Code(err) != codes.FailedPrecondition {
+		return false
+	}
+	for _, detail := range status.Convert(err).Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == migrationTransferErrorDomain && info.GetReason() == migrationExportOrderChangedReason {
+			return true
+		}
+	}
+	return false
+}
 
 func migrationOversizedVersionError(v *pb.MVCCVersion) error {
 	digest := sha256.Sum256(v.GetKey())

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 	"log/slog"
 	"os"
@@ -128,6 +129,7 @@ type GRPCTransport struct {
 	peerSession             *peerSessionTransport
 	peerSessionConfigFrozen bool
 	peerGeneration          uint64
+	verifiedRoutes          map[uint64]verifiedPeerRoute
 	peerDialGates           map[string]chan struct{}
 	conns                   map[string]*grpc.ClientConn
 	streams                 map[string]*peerStream
@@ -139,6 +141,12 @@ type GRPCTransport struct {
 	sendStreamCtx           context.Context
 	sendStreamCancel        context.CancelFunc
 	handler                 MessageHandler
+	snapshotPreflight       func(context.Context, raftpb.Message) error
+	snapshotAppliedIndex    func() uint64
+	handleObsoleteSnapshot  func(context.Context, raftpb.Message, [32]byte) error
+	requireSnapshotRoutes   bool
+	snapshotRouteCapability snapshotRouteCapability
+	startupIngressBlocked   bool
 	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
 	snapshotChunkSize       int
 	spoolDir                string
@@ -264,6 +272,17 @@ func (t *GRPCTransport) SetHandler(handler MessageHandler) {
 	t.handler = handler
 }
 
+// SetSnapshotPreflight verifies signed snapshot metadata before the receive
+// slot or spool is allocated. The ordinary handler rechecks the full payload.
+func (t *GRPCTransport) SetSnapshotPreflight(preflight func(context.Context, raftpb.Message) error) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.snapshotPreflight = preflight
+	t.mu.Unlock()
+}
+
 func (t *GRPCTransport) SetSpoolDir(dir string) {
 	if t == nil {
 		return
@@ -348,16 +367,26 @@ func (t *GRPCTransport) SetSendStreamEnabled(enabled bool) {
 }
 
 func (t *GRPCTransport) UpsertPeer(peer Peer) {
-	if t == nil || peer.NodeID == 0 {
-		return
-	}
+	t.upsertCommittedPeer(peer, 0)
+}
+
+// replaceStartupPeers runs with ingress blocked and before dispatch starts.
+func (t *GRPCTransport) replaceStartupPeers(peers []Peer) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	if existing, ok := t.peers[peer.NodeID]; ok && existing.Address != "" && existing.Address != peer.Address {
-		t.closePeerConnLocked(existing.Address)
+	recovered := make(map[uint64]Peer, len(peers))
+	for _, peer := range peers {
+		if peer.Address != "" {
+			recovered[peer.NodeID] = peer
+		}
 	}
-	t.peers[peer.NodeID] = peer
+	for id := range t.peers {
+		if previous := t.routeLocked(id); recovered[id].Address != previous.Address {
+			t.closePeerConnLocked(previous.Address)
+		}
+	}
+	t.peers = recovered
+	clear(t.verifiedRoutes)
 	t.peerGeneration++
 }
 
@@ -368,13 +397,10 @@ func (t *GRPCTransport) RemovePeer(nodeID uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	peer, ok := t.peers[nodeID]
-	if !ok {
-		return
-	}
+	before := t.routeLocked(nodeID)
 	delete(t.peers, nodeID)
-	t.peerGeneration++
-	t.closePeerConnLocked(peer.Address)
+	delete(t.verifiedRoutes, nodeID)
+	t.finishRouteChangeLocked(before, Peer{})
 }
 
 func (t *GRPCTransport) Close() error {
@@ -384,6 +410,7 @@ func (t *GRPCTransport) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
+	t.snapshotRouteCapability = snapshotRouteCapability{}
 	if t.lifecycleCancel != nil {
 		t.lifecycleCancel()
 	}
@@ -531,7 +558,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	if err != nil {
 		return err
 	}
-	stream, err := client.SendSnapshot(ctx)
+	stream, err := t.openSnapshotStream(ctx, client)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -658,6 +685,28 @@ func (t *GRPCTransport) dispatchRegular(ctx context.Context, msg raftpb.Message)
 func (t *GRPCTransport) dispatchRegularUnary(ctx context.Context, client pb.EtcdRaftClient, req *pb.EtcdRaftMessage) error {
 	_, err := client.Send(ctx, req)
 	return errors.WithStack(err)
+}
+
+// The election reply's verified address is scoped to this RPC. Do not
+// install it in the transport roster or retain a connection to it.
+func (t *GRPCTransport) dispatchElectionReply(ctx context.Context, msg raftpb.Message, address string) error {
+	ctx, cancel := transportContext(ctx, defaultDispatchTimeout)
+	defer cancel()
+	peer, err := t.peerFor(msg.GetTo())
+	if err != nil {
+		return err
+	}
+	peer.Address = address
+	raw, err := proto.Marshal(&msg)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	conn, client, err := t.dialPeerClient(peer)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return t.dispatchRegularUnary(ctx, client, &pb.EtcdRaftMessage{Message: raw})
 }
 
 func (t *GRPCTransport) closePeerConnOnRetryableDialError(address string, err error) {
@@ -970,6 +1019,21 @@ func (t *GRPCTransport) DispatchSnapshotSpool(ctx context.Context, msg raftpb.Me
 }
 
 func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) error {
+	return t.receiveSnapshotRPC(stream, false)
+}
+
+func (t *GRPCTransport) SendSnapshotWithRoutes(stream pb.EtcdRaft_SendSnapshotWithRoutesServer) error {
+	return t.receiveSnapshotRPC(stream, true)
+}
+
+func (t *GRPCTransport) receiveSnapshotRPC(stream pb.EtcdRaft_SendSnapshotServer, withRoutes bool) error {
+	if err := t.checkSnapshotIngress(withRoutes); err != nil {
+		return err
+	}
+	metadata, firstPayloadChunk, err := t.preflightSnapshotStream(stream)
+	if err != nil {
+		return err
+	}
 	if t.snapshotReceiveSem != nil {
 		select {
 		case t.snapshotReceiveSem <- struct{}{}:
@@ -978,7 +1042,19 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 			return errors.WithStack(status.Error(codes.ResourceExhausted, "etcd raft snapshot receive busy"))
 		}
 	}
-	msg, err := t.receiveSnapshotStream(stream)
+	return t.receiveSnapshotBody(stream, metadata, firstPayloadChunk, withRoutes)
+}
+
+func (t *GRPCTransport) receiveSnapshotBody(stream pb.EtcdRaft_SendSnapshotServer, metadata raftpb.Message,
+	firstPayloadChunk *pb.EtcdRaftSnapshotChunk, withRoutes bool,
+) error {
+	if withRoutes && t.isAppliedSnapshot(metadata) {
+		return t.receiveAppliedSnapshot(stream, metadata, firstPayloadChunk)
+	}
+	msg, err := t.receiveSnapshotStreamFromMetadata(stream, metadata, firstPayloadChunk, false)
+	if withRoutes && errors.Is(err, errReceivedFSMSnapshotUnprotected) && t.isAppliedSnapshot(metadata) {
+		return t.receiveAppliedSnapshot(stream, metadata, firstPayloadChunk)
+	}
 	if err != nil {
 		return err
 	}
@@ -996,7 +1072,89 @@ func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) erro
 	return errors.WithStack(stream.SendAndClose(&pb.EtcdRaftAck{}))
 }
 
+func (t *GRPCTransport) setObsoleteSnapshotHandler(appliedIndex func() uint64, handler func(context.Context, raftpb.Message, [32]byte) error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.snapshotAppliedIndex, t.handleObsoleteSnapshot = appliedIndex, handler
+}
+
+func (t *GRPCTransport) isAppliedSnapshot(msg raftpb.Message) bool {
+	t.mu.RLock()
+	applied := t.snapshotAppliedIndex
+	t.mu.RUnlock()
+	index := snapshotIndex(msg.GetSnapshot())
+	return applied != nil && index != 0 && index <= applied()
+}
+
+// A retry still needs a native append acknowledgment. Authenticate every
+// byte without opening, replacing, or pinning the already installed FSM file.
+func (t *GRPCTransport) receiveAppliedSnapshot(stream pb.EtcdRaft_SendSnapshotServer, msg raftpb.Message, first *pb.EtcdRaftSnapshotChunk) error {
+	hash := sha256.New()
+	for {
+		chunk, err := nextSnapshotChunk(stream, &first)
+		if err != nil {
+			return err
+		}
+		if len(chunk.Metadata) != 0 {
+			return errors.WithStack(errSnapshotMetadataDuplicate)
+		}
+		if err := writeSnapshotChunkPayload(hash, chunk); err != nil {
+			return err
+		}
+		if chunk.Final {
+			break
+		}
+	}
+	t.mu.RLock()
+	handle := t.handleObsoleteSnapshot
+	t.mu.RUnlock()
+	if handle == nil {
+		return errors.WithStack(errTransportHandlerNil)
+	}
+	if err := handle(stream.Context(), msg, [32]byte(hash.Sum(nil))); err != nil {
+		return err
+	}
+	return errors.WithStack(stream.SendAndClose(&pb.EtcdRaftAck{}))
+}
+
+func (t *GRPCTransport) checkSnapshotIngress(withRoutes bool) error {
+	if err := t.checkStartupIngress(); err != nil {
+		return err
+	}
+	if requireRoutes := t.snapshotRoutesRequired(); requireRoutes != withRoutes {
+		if requireRoutes {
+			return errors.WithStack(status.Error(codes.FailedPrecondition, "upgrade the sending peer to SendSnapshotWithRoutes for authenticated MVCC snapshots"))
+		}
+		return errors.WithStack(status.Error(codes.FailedPrecondition, "authenticated MVCC snapshot routes are disabled"))
+	}
+	return nil
+}
+
+func (t *GRPCTransport) preflightSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
+	*pb.EtcdRaftSnapshotChunk, error,
+) {
+	metadata, firstPayloadChunk, _, err := receiveSnapshotMetadata(stream, "", nil)
+	if err != nil {
+		return raftpb.Message{}, nil, err
+	}
+	if metadata.GetType() != raftpb.MsgSnap || metadata.GetSnapshot() == nil || metadata.GetSnapshot().GetMetadata() == nil {
+		return raftpb.Message{}, nil, errors.WithStack(errSnapshotMetadataNil)
+	}
+	t.mu.RLock()
+	preflight := t.snapshotPreflight
+	t.mu.RUnlock()
+	if preflight != nil {
+		if err := preflight(stream.Context(), metadata); err != nil {
+			return raftpb.Message{}, nil, err
+		}
+	}
+	return metadata, firstPayloadChunk, nil
+}
+
 func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
+	if err := t.checkStartupIngress(); err != nil {
+		return err
+	}
 	for {
 		req, err := stream.Recv()
 		switch {
@@ -1052,6 +1210,9 @@ func (t *GRPCTransport) removeOrphanedFSMSnapshot(msg raftpb.Message) {
 }
 
 func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.EtcdRaftAck, error) {
+	if err := t.checkStartupIngress(); err != nil {
+		return nil, err
+	}
 	if req == nil {
 		return &pb.EtcdRaftAck{}, nil
 	}
@@ -1061,10 +1222,44 @@ func (t *GRPCTransport) Send(ctx context.Context, req *pb.EtcdRaftMessage) (*pb.
 	return &pb.EtcdRaftAck{}, nil
 }
 
+func (t *GRPCTransport) setStartupIngressBlocked(blocked bool) {
+	t.mu.Lock()
+	t.startupIngressBlocked = blocked
+	if blocked {
+		t.snapshotRouteCapability = snapshotRouteCapability{}
+	}
+	t.mu.Unlock()
+}
+
+func (t *GRPCTransport) setSnapshotRoutesRequired(required bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.requireSnapshotRoutes = required
+}
+
+func (t *GRPCTransport) snapshotRoutesRequired() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.requireSnapshotRoutes
+}
+
+func (t *GRPCTransport) checkStartupIngress() error {
+	t.mu.RLock()
+	blocked := t.startupIngressBlocked
+	t.mu.RUnlock()
+	if blocked {
+		return errors.WithStack(status.Error(codes.Unavailable, "etcd raft local startup is incomplete"))
+	}
+	return nil
+}
+
 func (t *GRPCTransport) handleRaftRequest(ctx context.Context, req *pb.EtcdRaftMessage) error {
 	var msg raftpb.Message
 	if err := proto.Unmarshal(req.Message, &msg); err != nil {
 		return errors.WithStack(err)
+	}
+	if isSnapshotMsg(msg) && t.snapshotRoutesRequired() {
+		return errors.WithStack(status.Error(codes.FailedPrecondition, "authenticated MVCC snapshots require SendSnapshotWithRoutes"))
 	}
 	if err := t.handle(ctx, msg); err != nil {
 		return err
@@ -1083,7 +1278,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return err
 	}
 
-	stream, err := client.SendSnapshot(ctx)
+	stream, err := t.openSnapshotStream(ctx, client)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1113,7 +1308,7 @@ func (t *GRPCTransport) sendSnapshotSpool(ctx context.Context, msg raftpb.Messag
 		return err
 	}
 
-	stream, err := client.SendSnapshot(ctx)
+	stream, err := t.openSnapshotStream(ctx, client)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1126,6 +1321,17 @@ func (t *GRPCTransport) sendSnapshotSpool(ctx context.Context, msg raftpb.Messag
 	}
 	t.recordSnapshotStreamSend(snapshotPayloadByteCount(spool.size))
 	return nil
+}
+
+func (t *GRPCTransport) openSnapshotStream(ctx context.Context, client pb.EtcdRaftClient) (pb.EtcdRaft_SendSnapshotClient, error) {
+	// The old RPC can acknowledge a signed snapshot while ignoring its
+	// roster. Only the new RPC proves the receiver understands the routes.
+	open := client.SendSnapshot
+	if t.snapshotRoutesRequired() {
+		open = client.SendSnapshotWithRoutes
+	}
+	stream, err := open(ctx)
+	return stream, errors.WithStack(err)
 }
 
 func (t *GRPCTransport) clientFor(to uint64) (pb.EtcdRaftClient, error) {
@@ -1170,9 +1376,11 @@ func (t *GRPCTransport) clientForPeerContext(ctx context.Context, peer Peer) (pb
 
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.closed && t.peerSession != nil {
+		// Legacy engines reuse the registered transport across restarts.
+		// Close drains their connections. Protected dials enforce shutdown separately.
+		if err := ctx.Err(); err != nil {
 			_ = conn.Close()
-			return nil, errors.New("etcd raft transport closed during dial")
+			return nil, errors.WithStack(err)
 		}
 		if existing, ok := t.clients[peer.Address]; ok {
 			_ = conn.Close()
@@ -1221,15 +1429,20 @@ func splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
 	return header, msg.Snapshot.Data, nil
 }
 
+// Snapshot payloads are authenticated separately. Clone just the descriptor
+// so marshaling cannot update protobuf size caches shared with the Raft owner.
+func snapshotMetadataOnly(snapshot *raftpb.Snapshot) *raftpb.Snapshot {
+	metadata := &raftpb.Snapshot{Metadata: proto.CloneOf(snapshot.GetMetadata())}
+	metadata.ProtoReflect().SetUnknown(snapshot.ProtoReflect().GetUnknown())
+	return metadata
+}
+
 func snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
 	if msg.Snapshot == nil {
 		return nil, errors.WithStack(errSnapshotMessageNil)
 	}
-	metadata := msg
-	snapshotCopy := *msg.Snapshot
-	metadata.Snapshot = &snapshotCopy
-	metadata.Snapshot.Data = nil
-	header, err := proto.Marshal(&metadata)
+	msg.Snapshot = snapshotMetadataOnly(msg.Snapshot)
+	header, err := proto.Marshal(&msg)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -1343,16 +1556,6 @@ func transportContext(ctx context.Context, timeout time.Duration) (context.Conte
 	return context.WithTimeout(ctx, timeout)
 }
 
-func (t *GRPCTransport) peerFor(nodeID uint64) (Peer, error) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	peer, ok := t.peers[nodeID]
-	if !ok {
-		return Peer{}, errors.Wrapf(errTransportPeerUnknown, "node_id=%d", nodeID)
-	}
-	return peer, nil
-}
-
 func (t *GRPCTransport) peerByIdentity(id string, address string) (Peer, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -1421,6 +1624,25 @@ func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotSer
 	if err != nil {
 		return raftpb.Message{}, err
 	}
+	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
+		metadata, firstPayloadChunk, preparedFSMWrite)
+}
+
+func (t *GRPCTransport) receiveSnapshotStreamFromMetadata(stream pb.EtcdRaft_SendSnapshotServer,
+	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
+) (raftpb.Message, error) {
+	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
+	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
+		metadata, firstPayloadChunk, preparedFSMWrite)
+}
+
+func (t *GRPCTransport) receiveSnapshotStreamWithPlacement(stream pb.EtcdRaft_SendSnapshotServer,
+	spoolPlacement, fsmSnapDir string, prepareFn func(uint64) error, protectFn func(uint64) bool, unprotectFn func(uint64),
+	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
+) (raftpb.Message, error) {
+	if !preparedFSMWrite {
+		preparedFSMWrite = maybePrepareReceivedFSMSnapshotWrite(metadata, fsmSnapDir, prepareFn, true)
+	}
 	protection, err := protectReceivedSnapshotMetadata(metadata, fsmSnapDir, protectFn, unprotectFn)
 	if err != nil {
 		return raftpb.Message{}, err
@@ -1473,6 +1695,10 @@ func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotSer
 	return msg, nil
 }
 
+// Returned before consuming payload chunks. A later protection failure may
+// mean the body has already been consumed and cannot be read again.
+var errReceivedFSMSnapshotUnprotected = errors.Wrap(errReceivedFSMSnapshotStale, "snapshot file could not be reserved")
+
 type receivedSnapshotProtection struct {
 	index       uint64
 	protected   bool
@@ -1494,7 +1720,7 @@ func protectReceivedSnapshotMetadata(
 		return receivedSnapshotProtection{}, nil
 	}
 	if !protectFn(index) {
-		return receivedSnapshotProtection{}, errors.WithStack(errReceivedFSMSnapshotStale)
+		return receivedSnapshotProtection{}, errors.WithStack(errReceivedFSMSnapshotUnprotected)
 	}
 	return receivedSnapshotProtection{
 		index:       index,

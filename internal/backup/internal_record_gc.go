@@ -61,8 +61,8 @@ func AuditInternalRecordGC(r io.Reader) (InternalRecordGCReport, error) {
 	}
 
 	var versions latestVersionFilter
-	header, _, err := ReadSnapshotFile(r, func(_ SnapshotHeader, entry SnapshotEntry) error {
-		newest, err := versions.keep(entry)
+	header, _, err := ReadSnapshotFile(r, func(header SnapshotHeader, entry SnapshotEntry) error {
+		newest, err := versions.keepWithHeader(header, entry)
 		if err != nil {
 			return err
 		}

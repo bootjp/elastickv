@@ -14,6 +14,10 @@ var errInvalidAsyncStorageAppend = errors.New("invalid asynchronous storage appe
 // responses and snapshot tokens, until the owner retires its disk completion.
 // Callers must transfer ownership without mutating the message after submission.
 func asyncStorageAppendWork(persist etcdstorage.Storage, message *raftpb.Message) (storageWork, error) {
+	return asyncStorageAppendWorkWithRoutes(persist, message, nil)
+}
+
+func asyncStorageAppendWorkWithRoutes(persist etcdstorage.Storage, message *raftpb.Message, routes []walVerifiedRoute) (storageWork, error) {
 	if !validAsyncStorageAppend(persist, message) {
 		return storageWork{}, errors.WithStack(errInvalidAsyncStorageAppend)
 	}
@@ -23,9 +27,9 @@ func asyncStorageAppendWork(persist etcdstorage.Storage, message *raftpb.Message
 	}
 	return storageWork{
 		token:         message,
-		retainedBytes: uint64(size),
+		retainedBytes: uint64(size) + retainedWALVerifiedRouteBytes(routes),
 		run: func() (any, error) {
-			return nil, persistAsyncStorageAppend(persist, message)
+			return nil, persistAsyncStorageAppendWithRoutes(persist, message, nil, routes)
 		},
 	}, nil
 }
@@ -39,6 +43,14 @@ func validAsyncStorageAppend(persist etcdstorage.Storage, message *raftpb.Messag
 // complete. A nil error authorizes its opaque responses only after this prefix
 // is durable; it is not itself an FSM or snapshot-installation receipt.
 func persistAsyncStorageAppend(persist etcdstorage.Storage, message *raftpb.Message) error {
+	return persistAsyncStorageAppendWithSnapshotPeers(persist, message, nil)
+}
+
+func persistAsyncStorageAppendWithSnapshotPeers(persist etcdstorage.Storage, message *raftpb.Message, peers []Peer) error {
+	return persistAsyncStorageAppendWithRoutes(persist, message, peers, nil)
+}
+
+func persistAsyncStorageAppendWithRoutes(persist etcdstorage.Storage, message *raftpb.Message, peers []Peer, routes []walVerifiedRoute) error {
 	if !validAsyncStorageAppend(persist, message) {
 		return errors.WithStack(errInvalidAsyncStorageAppend)
 	}
@@ -47,12 +59,12 @@ func persistAsyncStorageAppend(persist etcdstorage.Storage, message *raftpb.Mess
 		Entries:   message.Entries,
 		Snapshot:  message.Snapshot,
 	}
-	if err := persistReadyToWAL(persist, ready); err != nil {
+	if err := persistReadyWithRoutes(persist, ready, peers, routes); err != nil {
 		return errors.Wrap(err, "persist asynchronous storage append")
 	}
 	// Save may leave commit-only writes unsynced. A response-only append must
 	// also flush preceding unsynced work, not silently bypass this barrier.
-	if len(message.Responses) > 0 {
+	if len(message.Responses) > 0 || len(peers) > 0 {
 		if err := persist.Sync(); err != nil {
 			return errors.Wrap(err, "sync asynchronous storage prefix")
 		}

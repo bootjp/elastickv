@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
 
 	"github.com/bootjp/elastickv/adapter"
 	internalutil "github.com/bootjp/elastickv/internal"
@@ -106,7 +107,9 @@ func Run(flags *Flags) error {
 	// The KEK source is decorated for §9.2
 	// elastickv_encryption_kek_unwrap_seconds inside this call, before
 	// the startup guards run their own unwraps.
-	kekUnwrapper, err := encryptionwiring.LoadKEKAfterPreNonceStartupGuards(cfg, flags.raft.id, flags.raft.dataDir, flags.encryption, metricsRegistry.KEKUnwrapObserver())
+	kekUnwrapper, err := encryptionwiring.LoadKEKAfterPreNonceStartupGuards(
+		cfg, flags.raft.id, flags.raft.dataDir, os.Getenv(mvccRecoveryProvisionDirEnv), flags.encryption, metricsRegistry.KEKUnwrapObserver(),
+	)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -245,6 +248,7 @@ func Run(flags *Flags) error {
 	eg, runCtx := errgroup.WithContext(ctx)
 	tsowiring.StartModeReloader(runCtx, eg, flags.tso, tsoWiring)
 	startRaftEngineLifecycleWatchers(runCtx, eg, runtimes)
+	startMVCCActivationWatchers(runCtx, eg, runtimes, shardGroups)
 	// setupDistributionCatalog + the Stage 7a process-start registration
 	// gate are bundled so run() has a single startup-fault path: a
 	// registry-read / behind-epoch failure fails the process

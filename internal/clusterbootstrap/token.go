@@ -7,8 +7,15 @@ import (
 )
 
 func ValidateBootstrapStartupToken(token string, serviceTokenFiles []string) error {
-	if token == "" {
+	return validateBootstrapTokens(token, "", serviceTokenFiles)
+}
+
+func validateBootstrapTokens(startup, controller string, serviceTokenFiles []string) error {
+	if startup == "" {
 		return errors.New("protected runtime requires a dedicated startup token")
+	}
+	if controller == startup {
+		return errors.New("learner controller token must differ from the startup token")
 	}
 	for _, path := range serviceTokenFiles {
 		if path == "" {
@@ -16,10 +23,13 @@ func ValidateBootstrapStartupToken(token string, serviceTokenFiles []string) err
 		}
 		other, err := internalutil.LoadBearerTokenFile(path, nodeauth.AdminTokenMaxBytes, "existing service token")
 		if err != nil {
-			return errors.Wrap(err, "verify startup token separation")
+			return errors.Wrap(err, "verify protected token separation")
 		}
-		if other == token {
+		switch other {
+		case startup:
 			return errors.New("startup token must differ from Admin, migration and S3 peer tokens")
+		case controller:
+			return errors.New("learner controller token must differ from Admin, migration and S3 peer tokens")
 		}
 	}
 	return nil

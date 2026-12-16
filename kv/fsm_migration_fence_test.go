@@ -86,6 +86,19 @@ func TestFSMRejectsCurrentWriteFencedRawPointWrite(t *testing.T) {
 	require.ErrorIs(t, err, ErrRouteWriteFenced)
 }
 
+func TestFSMReplaysLegacyUserKeyInAttemptLikePrefix(t *testing.T) {
+	t.Parallel()
+	fsm := &kvFSM{store: store.NewMVCCStore()}
+	key := []byte("!txn|attempt|customer")
+	require.False(t, IsTxnInternalKey(key))
+	require.NoError(t, fsm.handleRawRequest(context.Background(), &pb.Request{
+		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: key, Value: []byte("old")}},
+	}, 10))
+	value, err := fsm.store.GetAt(context.Background(), key, 10)
+	require.NoError(t, err)
+	require.Equal(t, []byte("old"), value)
+}
+
 func TestFSMRejectsCurrentWriteFencedEmptyRawPointWrite(t *testing.T) {
 	t.Parallel()
 

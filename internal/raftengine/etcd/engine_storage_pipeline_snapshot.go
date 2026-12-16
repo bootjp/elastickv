@@ -35,17 +35,20 @@ const (
 // Metadata and inventory are owner-captured immutable tuples. Payload is filled
 // exclusively by the disk actor, then handed back through its real completion.
 type pipelineSnapshotPlan struct {
-	snapshot   *raftpb.Snapshot
-	message    *raftpb.Message
-	peers      []Peer
-	env        pipelineConfigurationEnvironment
-	files      *pipelineSnapshotFiles
-	lease      *pipelineSnapshotLease
-	permits    []*storageWorkPermit
-	frontReply chan error
-	appendTask *pipelineTask
-	accepted   bool // owner only, except after a reply/completion
-	deferred   bool // apply actor, handed back by completion
+	snapshot       *raftpb.Snapshot
+	message        *raftpb.Message
+	peers          []Peer
+	routes         *snapshotRouteCandidate
+	addressUpdates snapshotAddressUpdates
+	walPeers       []Peer
+	env            pipelineConfigurationEnvironment
+	files          *pipelineSnapshotFiles
+	lease          *pipelineSnapshotLease
+	permits        []*storageWorkPermit
+	frontReply     chan error
+	appendTask     *pipelineTask
+	accepted       bool // owner only, except after a reply/completion
+	deferred       bool // apply actor, handed back by completion
 }
 
 type pipelineSnapshotRequest struct {
@@ -55,7 +58,7 @@ type pipelineSnapshotRequest struct {
 	reply chan error
 }
 
-func validatePipelineSnapshotIngress(message *raftpb.Message) error {
+func validatePipelineSnapshotIngress(message *raftpb.Message, obsolete bool) error {
 	if message.GetType() != raftpb.MsgSnap {
 		if message.Snapshot != nil {
 			return errors.WithStack(errInvalidStorageWork)
@@ -63,7 +66,7 @@ func validatePipelineSnapshotIngress(message *raftpb.Message) error {
 		return nil
 	}
 	snapshot := message.Snapshot
-	if etcdraft.IsEmptySnap(snapshot) || len(snapshot.GetData()) == 0 || len(snapshot.GetMetadata().GetConfState().GetVoters()) == 0 {
+	if etcdraft.IsEmptySnap(snapshot) || (!obsolete && len(snapshot.GetData()) == 0) || len(snapshot.GetMetadata().GetConfState().GetVoters()) == 0 {
 		return errors.WithStack(errSnapshotRequired)
 	}
 	if isSnapshotToken(snapshot.GetData()) {
@@ -146,11 +149,14 @@ func (e *Engine) maybeQueuePipelineCheckpoint() error {
 	if !p.canQueueCheckpoint(e.applied) {
 		return nil
 	}
+	if err := e.reloadLearnerSnapshotDemand(); err != nil {
+		return err
+	}
 	index, err := e.storedSnapshotIndex()
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if e.applied <= index || e.applied-index < e.snapshotThreshold() {
+	if e.applied <= index || (e.applied-index < e.snapshotThreshold() && !e.hasSnapshotDemand(index)) {
 		return nil
 	}
 	p.checkpointAttempt = e.applied
@@ -160,6 +166,17 @@ func (e *Engine) maybeQueuePipelineCheckpoint() error {
 	}
 	p.checkpoint = plan
 	return e.queuePipelineSnapshotApply(plan, pipelineCheckpointCapture)
+}
+
+func (e *Engine) sendPipelineLearnerSnapshots() error {
+	p := e.storagePipeline
+	if p.quiescing || !p.started || p.waitingForAuthenticatedSnapshot() || e.snapshotTransition.Load() || !hasMVCCWALJournal(p.persist) {
+		return nil
+	}
+	if err := e.reloadLearnerSnapshotDemand(); err != nil {
+		return err
+	}
+	return e.sendPendingLearnerSnapshots(p.snapshotView.index)
 }
 
 func (p *engineStoragePipeline) canQueueCheckpoint(applied uint64) bool {
@@ -233,6 +250,12 @@ func (e *Engine) handlePipelineSnapshotRequest(request *pipelineSnapshotRequest)
 	}
 	switch request.phase {
 	case pipelineCheckpointFront:
+		// The apply worker is paused at request.index until it has pinned the
+		// view. Authorize only after the owner has published that same prefix.
+		if request.index != e.applied {
+			request.reply <- raftengine.ErrSnapshotDeferred
+			return nil
+		}
 		err := e.capturePipelineSnapshotTuple(request.plan, request.index)
 		request.reply <- err
 		if errors.Is(err, raftengine.ErrSnapshotDeferred) {
@@ -280,6 +303,7 @@ func (e *Engine) capturePipelineSnapshotTuple(plan *pipelineSnapshotPlan, index 
 		return err
 	}
 	snapshot := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(index), Term: proto.Uint64(term), ConfState: state}}
+	snapshot.Metadata.ProtoReflect().SetUnknown(e.snapshotAddressUpdates.encode(index, state))
 	permit, err := e.storagePipeline.snapshotBudget.tryAcquire(pipelineConfigurationBytes(snapshot) + pipelinePeerInventoryBytes(peers))
 	if err != nil {
 		return errors.Wrap(errStoragePipelineResource, "snapshot tuple reservation")
@@ -366,7 +390,7 @@ func (p *engineStoragePipeline) executePipelineSnapshotDisk(plan *pipelineSnapsh
 	case pipelineCheckpointCapture, pipelineReceivedRestore:
 		return errors.WithStack(errInvalidStorageWork)
 	}
-	if err := plan.files.purge(plan.env); err != nil {
+	if err := plan.files.purge(plan.env, p.persist); err != nil {
 		slog.Warn("async snapshot cleanup failed", "error", err)
 	}
 	return nil
@@ -383,7 +407,7 @@ func (p *engineStoragePipeline) finishPipelineReceivedSnapshot(plan *pipelineSna
 	if err := p.releasePipelineReceivedSnapshot(plan); err != nil {
 		return err
 	}
-	if err := plan.files.purge(plan.env); err != nil {
+	if err := plan.files.purge(plan.env, p.persist); err != nil {
 		slog.Warn("async snapshot cleanup failed", "error", err)
 	}
 	return nil
@@ -466,14 +490,16 @@ func (e *Engine) publishPipelineCheckpoint(plan *pipelineSnapshotPlan) error {
 		return errors.WithStack(err)
 	}
 	if current < snapshot.GetMetadata().GetIndex() {
-		if _, err := e.storage.CreateSnapshot(snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetConfState(), snapshot.GetData()); err != nil {
+		published, err := publishLocalSnapshotDescriptor(e.storage, snapshot)
+		if err != nil {
 			return errors.WithStack(err)
 		}
 		if err := e.storage.Compact(snapshot.GetMetadata().GetIndex()); err != nil {
 			return errors.WithStack(err)
 		}
+		e.rememberSnapshotRoster(snapshot, e.snapshotWALPeers(plan.peers))
 		if e.storagePipeline.snapshotView != nil {
-			e.storagePipeline.snapshotView.publish(snapshot, false)
+			e.storagePipeline.snapshotView.publish(published, true)
 		}
 	}
 	return e.queuePipelineSnapshotDisk(plan, pipelineCheckpointRelease)

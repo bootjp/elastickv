@@ -28,14 +28,15 @@ var (
 )
 
 type ExternalSnapshotRestoreOptions struct {
-	Context               context.Context
-	InputFSMPath          string
-	DataDir               string
-	Index                 uint64
-	Term                  uint64
-	Peers                 []Peer
-	SnapshotCeilingMs     uint64
-	ExpectedPayloadSHA256 string
+	Context                      context.Context
+	InputFSMPath                 string
+	DataDir                      string
+	Index                        uint64
+	Term                         uint64
+	Peers                        []Peer
+	SnapshotCeilingMs            uint64
+	ExpectedPayloadSHA256        string
+	ApprovedCatalogPayloadSHA256 string
 }
 
 type ExternalSnapshotRestoreResult struct {
@@ -52,13 +53,14 @@ type ExternalSnapshotRestoreResult struct {
 // emitted by the Raft state machine. Unlike ExternalSnapshotRestoreOptions, the
 // input already contains the KV snapshot header and must not be wrapped again.
 type PhysicalSnapshotRestoreOptions struct {
-	Context               context.Context
-	InputFSMPath          string
-	DataDir               string
-	Index                 uint64
-	Term                  uint64
-	Peers                 []Peer
-	ExpectedPayloadSHA256 string
+	Context                      context.Context
+	InputFSMPath                 string
+	DataDir                      string
+	Index                        uint64
+	Term                         uint64
+	Peers                        []Peer
+	ExpectedPayloadSHA256        string
+	ApprovedCatalogPayloadSHA256 string
 }
 
 // PrepareExternalSnapshotRestore seeds a fresh etcd-raft data directory from
@@ -80,13 +82,14 @@ func PrepareExternalSnapshotRestore(opts ExternalSnapshotRestoreOptions) (*Exter
 // payloads all use the same path without this package parsing their internals.
 func PreparePhysicalSnapshotRestore(opts PhysicalSnapshotRestoreOptions) (*ExternalSnapshotRestoreResult, error) {
 	externalOpts := ExternalSnapshotRestoreOptions{
-		Context:               opts.Context,
-		InputFSMPath:          opts.InputFSMPath,
-		DataDir:               opts.DataDir,
-		Index:                 opts.Index,
-		Term:                  opts.Term,
-		Peers:                 opts.Peers,
-		ExpectedPayloadSHA256: opts.ExpectedPayloadSHA256,
+		Context:                      opts.Context,
+		InputFSMPath:                 opts.InputFSMPath,
+		DataDir:                      opts.DataDir,
+		Index:                        opts.Index,
+		Term:                         opts.Term,
+		Peers:                        opts.Peers,
+		ExpectedPayloadSHA256:        opts.ExpectedPayloadSHA256,
+		ApprovedCatalogPayloadSHA256: opts.ApprovedCatalogPayloadSHA256,
 	}
 	normalized, err := normalizeExternalSnapshotRestoreOptions(externalOpts)
 	if err != nil {
@@ -127,9 +130,8 @@ func prepareExternalSnapshotRestore(
 	if err != nil {
 		return nil, err
 	}
-	if opts.ExpectedPayloadSHA256 != "" && !strings.EqualFold(payloadSHA, opts.ExpectedPayloadSHA256) {
-		return nil, errors.Wrapf(ErrExternalSnapshotRestoreSHA256,
-			"copied payload has %s, expected %s", payloadSHA, opts.ExpectedPayloadSHA256)
+	if err := validateExternalSnapshotPayloadDigests(opts, payloadSHA); err != nil {
+		return nil, err
 	}
 	token := encodeSnapshotToken(opts.Index, crc)
 	if err := ctx.Err(); err != nil {
@@ -152,6 +154,18 @@ func prepareExternalSnapshotRestore(
 		PayloadSHA256: payloadSHA,
 		Peers:         len(opts.Peers),
 	}, nil
+}
+
+func validateExternalSnapshotPayloadDigests(opts ExternalSnapshotRestoreOptions, payloadSHA string) error {
+	if opts.ExpectedPayloadSHA256 != "" && !strings.EqualFold(payloadSHA, opts.ExpectedPayloadSHA256) {
+		return errors.Wrapf(ErrExternalSnapshotRestoreSHA256,
+			"copied payload has %s, expected %s", payloadSHA, opts.ExpectedPayloadSHA256)
+	}
+	if opts.ApprovedCatalogPayloadSHA256 != "" && !strings.EqualFold(payloadSHA, opts.ApprovedCatalogPayloadSHA256) {
+		return errors.Wrapf(ErrExternalSnapshotRestoreSHA256,
+			"catalog plaintext approval has %s, payload has %s", opts.ApprovedCatalogPayloadSHA256, payloadSHA)
+	}
+	return nil
 }
 
 func seedExternalSnapshotRestoreWithOrigin(ctx context.Context, tempDir string, opts ExternalSnapshotRestoreOptions, token []byte, crc uint32) error {

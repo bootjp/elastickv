@@ -99,7 +99,9 @@ func (r *RedisServer) listPushCore(ctx context.Context, key []byte, values [][]b
 
 	var newLen int64
 	err := r.retryRedisWrite(ctx, func() error {
-		readTimestamp, err := r.beginTxnReadTimestamp(ctx, "redis list push: begin read timestamp")
+		readTimestamp, err := r.beginCollectionWriteTimestamp(ctx, key,
+			redisTxnReadFenceRanges(key),
+			"redis list push: begin read timestamp")
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -174,17 +176,17 @@ func (r *RedisServer) listPushSnapshot(ctx context.Context, key []byte, readTS u
 // exact-ts dedup probe close that. See option 2 in
 // docs/design/2026_05_21_proposed_txn_secondary_idempotency.md.
 type reusableListPush struct {
-	ops     []*kv.Elem[kv.OP]
-	startTS uint64
+	ops       []*kv.Elem[kv.OP]
+	attemptID []byte
+	startTS   uint64
 	// commitTS is the most recent dispatched commit_ts for this write set;
 	// the next retry passes it as prev_commit_ts so the FSM probes exactly
 	// the attempt that might have landed.
 	commitTS uint64
-	// length is the client-visible post-push length. It is invariant across
-	// reuse — the write set was built once from attempt 1's meta — so it is
-	// also the correct value to return when the FSM dedup no-ops the apply
-	// (R1 result reconstruction: no store re-read needed).
-	length int64
+	// Every dispatched timestamp remains a candidate for the one apply that
+	// wrote this attempt's receipt; intermediate retries may have no-op'd.
+	attemptCommitTSs []uint64
+	length           int64
 	// readKeys is the boundary read set captured at attempt 1's meta read:
 	// listItemKey(Head) and (when Len > 1) listItemKey(Tail-1). It is the
 	// load-bearing fence against the codex P1 scenario where an intervening
@@ -194,19 +196,27 @@ type reusableListPush struct {
 	// boundary-touching commit fires WriteConflict and the adapter drops
 	// pending → recomputes. Empty when attempt 1 read an empty list (no
 	// boundary to fence; the OCC on the write key suffices for that case).
-	readKeys      [][]byte
-	readTimestamp kv.ReadTimestamp
+	readKeys             [][]byte
+	readTimestamp        kv.ReadTimestamp
+	observedRouteVersion uint64
 }
 
 // dispatchListPushReuse runs one iteration of the option-2 reuse path:
 // dispatches the captured write set under a fresh commit_ts (carrying
 // pending.commitTS as PrevCommitTS so the FSM probes whether the prior
-// attempt landed) and returns the post-push length on success. The drop
+// attempt landed) and returns the length computed from its fenced snapshot
+// on success. The drop
 // return signals the caller to clear pending — set on a genuine
 // WriteConflict from another txn so the next iteration recomputes from
 // fresh meta. Extracted from listPushCoreWithDedup to keep that closure
 // under the cyclop / gocognit / nestif limits.
-func (r *RedisServer) dispatchListPushReuse(ctx context.Context, key []byte, pending *reusableListPush) (newLen int64, drop bool, err error) {
+func (r *RedisServer) dispatchListPushReuse(ctx context.Context, pending *reusableListPush) (newLen int64, drop bool, err error) {
+	if err := r.requireTxnAttemptCapability(ctx, kv.PrimaryKeyForElems(pending.ops)); err != nil {
+		return 0, false, err
+	}
+	if err := r.ensureRedisReuseRouteStable(pending.observedRouteVersion); err != nil {
+		return 0, false, err
+	}
 	// HLC-4 parity: persistence-grade commit_ts allocation must honor
 	// the physical-ceiling fence so a stale-leader window cannot mint a
 	// timestamp that collides with the successor's. The error path
@@ -220,15 +230,17 @@ func (r *RedisServer) dispatchListPushReuse(ctx context.Context, key []byte, pen
 	}
 	dispatchCtx := pending.readTimestamp.WithDispatchVoucher(ctx)
 	_, dispErr := kv.DispatchWithReadTimestamp(dispatchCtx, r.coordinator, &kv.OperationGroup[kv.OP]{
-		IsTxn:        true,
-		StartTS:      pending.startTS,
-		CommitTS:     commitTS,
-		PrevCommitTS: pending.commitTS,
-		ReadKeys:     pending.readKeys,
-		Elems:        pending.ops,
+		IsTxn:                true,
+		TxnAttemptID:         pending.attemptID,
+		StartTS:              pending.startTS,
+		CommitTS:             commitTS,
+		PrevCommitTS:         pending.commitTS,
+		ReadKeys:             pending.readKeys,
+		Elems:                pending.ops,
+		ObservedRouteVersion: pending.observedRouteVersion,
 	})
 	if dispErr == nil {
-		return r.resolveReuseLength(ctx, key, pending), false, nil
+		return pending.length, false, nil
 	}
 	// Exact write-set reuse is allowed for a typed, proven conflict. An
 	// unclassified Forward status remains unknown even with PrevCommitTS.
@@ -237,13 +249,13 @@ func (r *RedisServer) dispatchListPushReuse(ctx context.Context, key []byte, pen
 		return 0, false, dispErr
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		landed, probeErr := r.confirmRedisReuse(ctx, pending.ops, commitTS, dispErr)
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.ops, pending.attemptID, commitTS, pending.observedRouteVersion)
 		if probeErr != nil {
 			return 0, false, probeErr
 		}
 		if landed {
-			pending.commitTS = commitTS
-			return r.resolveLengthAfterFreshApply(ctx, key, pending), false, nil
+			length, err := r.resolveReuseLength(ctx, pending, commitTS)
+			return length, false, err
 		}
 		// Our attempt did not land at commitTS and the target seq is taken
 		// by another txn — a genuine conflict. Drop pending; the next
@@ -258,66 +270,34 @@ func (r *RedisServer) dispatchListPushReuse(ctx context.Context, key []byte, pen
 	// stale value would be misleading if some future caller reads it).
 	if shouldPreserveRedisTxnAttempt(dispErr) {
 		pending.commitTS = commitTS
+		pending.attemptCommitTSs = append(pending.attemptCommitTSs, commitTS)
 	}
 	return 0, false, errors.WithStack(dispErr)
 }
 
-// resolveReuseLength returns the client-visible post-push length after a
-// successful reuse dispatch. If our prior attempt's exact commit_ts
-// version exists, the FSM no-op'd (probe hit) and pending.length is the
-// correct length we computed at that attempt. Otherwise the FSM applied
-// the reused write set at a fresh commit_ts and we must re-read meta to
-// capture any non-conflicting list-modifying writes that committed
-// between attempts (codex P2) — without this, the return value would
-// silently understate the count when the boundary OCC fence and
-// write-key OCC both pass but the list length changed.
-//
-// Failure modes are converted to a degraded return (pending.length) rather
-// than surfaced as an error, because the dispatch already committed. Per
-// codex P2 round-10 ("avoid failing after a reuse apply"), reporting a
-// write error after the apply landed drives the client into a retry that
-// has no pending state and would re-append the element — the very anomaly
-// this feature prevents. Specifically:
-//   - probe error of any kind: prefer pending.length over failure.
-//   - resolveListMeta failure (e.g. delta scan over MaxDeltaScanLimit
-//     under churn): fall back to pending.length.
-//
-// Returns int64 directly (no error) so callers do not have to invent
-// caller-side fallback logic; the degraded-return contract is fixed here
-// (golangci unparam / nilerr fix on the prior error-returning shape).
-func (r *RedisServer) resolveReuseLength(ctx context.Context, key []byte, pending *reusableListPush) int64 {
-	if probeKey := firstWriteKey(pending.ops); len(probeKey) > 0 {
-		hit, perr := r.store.CommittedVersionAt(ctx, probeKey, pending.commitTS)
-		if perr == nil && hit {
-			return pending.length
-		}
-		if perr != nil {
-			// Probe failed; the dispatch already committed so degrade
-			// gracefully rather than propagate the read error.
-			return pending.length
-		}
-		// perr == nil && !hit: prior attempt didn't land at this ts; the
-		// FSM applied fresh writes, fall through to re-read meta.
-	}
-	return r.resolveLengthAfterFreshApply(ctx, key, pending)
-}
-
-// resolveLengthAfterFreshApply re-reads list meta to capture the post-apply
-// length when we know the fresh commitTS applied (no probe shortcut), with
-// the same fall-back-to-pending.length contract as resolveReuseLength. Used
-// by the self-conflict path (codex P2 round-11): there pending.length is
-// stale w.r.t. intervening non-conflicting writes, so the probe-hit
-// shortcut would silently understate the count.
-func (r *RedisServer) resolveLengthAfterFreshApply(ctx context.Context, key []byte, pending *reusableListPush) int64 {
-	readTS, err := r.snapshotReadTS(ctx)
+// resolveReuseLength proves which dispatch applied using the exact receipt.
+// Every list mutation updates the shared wide fence, so a successful reuse
+// could not have skipped a prior list mutation after pending.startTS. A later
+// pop must not change the length returned for this push.
+func (r *RedisServer) resolveReuseLength(ctx context.Context, pending *reusableListPush, commitTS uint64) (int64, error) {
+	primary := kv.PrimaryKeyForElems(pending.ops)
+	fresh, err := r.probeRedisAttemptAt(ctx, pending.attemptID, commitTS, primary)
 	if err != nil {
-		return pending.length
+		return 0, errors.Join(kv.ErrTransactionOutcomeUnknown, err)
 	}
-	currentMeta, _, mErr := r.resolveListMeta(ctx, key, readTS)
-	if mErr != nil {
-		return pending.length
+	if fresh {
+		return pending.length, nil
 	}
-	return currentMeta.Len
+	for _, priorTS := range pending.attemptCommitTSs {
+		found, err := r.probeRedisAttemptAt(ctx, pending.attemptID, priorTS, primary)
+		if err != nil {
+			return 0, errors.Join(kv.ErrTransactionOutcomeUnknown, err)
+		}
+		if found {
+			return pending.length, nil
+		}
+	}
+	return 0, errors.WithStack(kv.ErrTransactionOutcomeUnknown)
 }
 
 // firstWriteKey returns the first non-empty Put key as a candidate to probe.
@@ -371,7 +351,7 @@ func (r *RedisServer) listPushCoreWithDedup(ctx context.Context, key []byte, val
 	var newLen int64
 	var pending *reusableListPush
 	err := r.retryRedisWrite(ctx, func() error {
-		length, handled, err := r.tryPendingListPush(ctx, key, &pending)
+		length, handled, err := r.tryPendingListPush(ctx, &pending)
 		if handled {
 			if err != nil {
 				return err
@@ -379,7 +359,10 @@ func (r *RedisServer) listPushCoreWithDedup(ctx context.Context, key []byte, val
 			newLen = length
 			return nil
 		}
-		readTimestamp, err := r.beginTxnReadTimestamp(ctx, "redis list push: begin read timestamp")
+		observedRoute := r.redisReadFenceRouteVersion()
+		readTimestamp, err := r.beginCollectionWriteTimestamp(ctx, key,
+			redisTxnReadFenceRanges(key),
+			"redis list push: begin read timestamp")
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -407,14 +390,9 @@ func (r *RedisServer) listPushCoreWithDedup(ctx context.Context, key []byte, val
 		}
 
 		boundaryReads := listPushReadKeys(key, meta, typ, metaExists)
+		routeVersion := observedRoute.attemptRouteVersion()
 		dispatchCtx := readTimestamp.WithDispatchVoucher(ctx)
-		_, dispErr := kv.DispatchWithReadTimestamp(dispatchCtx, r.coordinator, &kv.OperationGroup[kv.OP]{
-			IsTxn:    true,
-			StartTS:  startTS,
-			CommitTS: commitTS,
-			ReadKeys: boundaryReads,
-			Elems:    ops,
-		})
+		attemptID, dispErr := r.dispatchFirstListPush(dispatchCtx, ops, boundaryReads, startTS, commitTS, observedRoute)
 		if dispErr == nil {
 			newLen = updatedMeta.Len
 			return nil
@@ -432,14 +410,17 @@ func (r *RedisServer) listPushCoreWithDedup(ctx context.Context, key []byte, val
 		// retryRedisWrite's retry predicate; ambiguous errors that escape
 		// to the client are a separate problem space (cross-request
 		// idempotency cache) and out of scope for this design.
-		if shouldPreserveRedisTxnAttempt(dispErr) {
+		if preserveInitialAttempt(attemptID, dispErr) {
 			pending = &reusableListPush{
-				ops:           ops,
-				startTS:       startTS,
-				commitTS:      commitTS,
-				length:        updatedMeta.Len,
-				readKeys:      boundaryReads,
-				readTimestamp: readTimestamp,
+				ops:                  ops,
+				attemptID:            attemptID,
+				startTS:              startTS,
+				commitTS:             commitTS,
+				attemptCommitTSs:     []uint64{commitTS},
+				length:               updatedMeta.Len,
+				readKeys:             boundaryReads,
+				readTimestamp:        readTimestamp,
+				observedRouteVersion: routeVersion,
 			}
 		}
 		return errors.WithStack(dispErr)
@@ -447,15 +428,24 @@ func (r *RedisServer) listPushCoreWithDedup(ctx context.Context, key []byte, val
 	return newLen, err
 }
 
+func (r *RedisServer) dispatchFirstListPush(ctx context.Context, ops []*kv.Elem[kv.OP], readKeys [][]byte, startTS, commitTS uint64, observedRoute redisReadFenceRouteVersion) ([]byte, error) {
+	if err := r.ensureRedisReadFenceRouteStable(observedRoute); err != nil {
+		return nil, err
+	}
+	return r.dispatchInitialAttempt(ctx, &kv.OperationGroup[kv.OP]{
+		IsTxn: true, StartTS: startTS, CommitTS: commitTS,
+		ReadKeys: readKeys, Elems: ops, ObservedRouteVersion: observedRoute.attemptRouteVersion(),
+	})
+}
+
 func (r *RedisServer) tryPendingListPush(
 	ctx context.Context,
-	key []byte,
 	pending **reusableListPush,
 ) (int64, bool, error) {
 	if *pending == nil {
 		return 0, false, nil
 	}
-	length, drop, err := r.dispatchListPushReuse(ctx, key, *pending)
+	length, drop, err := r.dispatchListPushReuse(ctx, *pending)
 	if drop {
 		*pending = nil
 	}

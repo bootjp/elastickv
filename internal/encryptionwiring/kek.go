@@ -67,7 +67,7 @@ func (f Flags) BootstrapRequest() noderuntime.BootstrapEncryptionRequest {
 }
 
 func LoadKEKAfterPreNonceStartupGuards(
-	cfg noderuntime.RuntimeConfig, raftID, raftDir string, f Flags, unwrapObserver monitoring.KEKUnwrapObserver,
+	cfg noderuntime.RuntimeConfig, raftID, raftDir, provisionDir string, f Flags, unwrapObserver monitoring.KEKUnwrapObserver,
 ) (kek.Wrapper, error) {
 	if err := checkEnvelopeCutoverDivergenceBeforeNonceBump(
 		raftID,
@@ -80,7 +80,12 @@ func LoadKEKAfterPreNonceStartupGuards(
 	); err != nil {
 		return nil, err
 	}
-	return loadKEKAndRunStartupGuards(f, unwrapObserver)
+	return loadKEKAndRunStartupGuards(f, unwrapObserver, func(wrapper kek.Wrapper) error {
+		if !f.Enabled || f.SidecarPath == "" || wrapper == nil {
+			return nil
+		}
+		return recoverSelectedSnapshotEncryption(raftDir, raftID, provisionDir, cfg.Groups, cfg.Multi, f.SidecarPath, wrapper)
+	})
 }
 
 // loadKEKAndRunStartupGuards loads the configured KEK wrapper and
@@ -105,7 +110,7 @@ func LoadKEKAfterPreNonceStartupGuards(
 // buildShardGroupsWithEncryptionWiring, still before Raft engine
 // startup; the sidecar-behind-raft-log gap guard remains later
 // because it needs an opened engine's applied index and scanner.
-func loadKEKAndRunStartupGuards(f Flags, unwrapObserver monitoring.KEKUnwrapObserver) (kek.Wrapper, error) {
+func loadKEKAndRunStartupGuards(f Flags, unwrapObserver monitoring.KEKUnwrapObserver, recoverSnapshot func(kek.Wrapper) error) (kek.Wrapper, error) {
 	kekWrapper, err := loadKEKWrapperFromFlags(f)
 	if err != nil {
 		return nil, err
@@ -126,6 +131,11 @@ func loadKEKAndRunStartupGuards(f Flags, unwrapObserver monitoring.KEKUnwrapObse
 	// not be recorded as a zero-duration KMS call, which would flatten
 	// elastickv_encryption_kek_unwrap_seconds.
 	kekWrapper = encryption.NewStartupUnwrapCache(kekWrapper)
+	if recoverSnapshot != nil {
+		if err := recoverSnapshot(kekWrapper); err != nil {
+			return nil, errors.Wrap(err, "recover selected snapshot encryption")
+		}
+	}
 	if err := encryption.CheckStartupGuards(encryption.StartupConfig{
 		EncryptionEnabled: f.Enabled,
 		KEKConfigured:     kekWrapper != nil,

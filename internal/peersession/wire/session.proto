@@ -11,4 +11,5 @@ message Frame {
 service PeerSession {
   rpc Begin(Frame) returns (Frame);
   rpc Finish(Frame) returns (Frame);
+  rpc AuthorizeLearnerCatchup(stream Frame) returns (stream Frame);
 }

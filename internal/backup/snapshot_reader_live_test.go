@@ -80,6 +80,80 @@ func TestReadSnapshot_SkipsLiveStoreMetadataKeys(t *testing.T) {
 	}
 }
 
+func TestReadSnapshotPreservesLegacyVersionAtFormerMarkerKey(t *testing.T) {
+	t.Parallel()
+	const ts = uint64(0x9e93a08d8a939a8c)
+	stream := liveStoreSnapshot(t, "_meta_mvcc_rebased_logic", "preserved", ts, 3)
+	var got []SnapshotEntry
+	err := ReadSnapshot(bytes.NewReader(stream), func(_ SnapshotHeader, e SnapshotEntry) error {
+		got = append(got, e)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	if len(got) != 1 || string(got[0].UserKey) != "_meta_mvcc_rebased_logic" ||
+		string(got[0].UserValue) != "preserved" || got[0].CommitTS != ts {
+		t.Fatalf("entries = %+v, want the preserved legacy version", got)
+	}
+}
+
+func TestReadSnapshotSkipsValidatedRebaseMarker(t *testing.T) {
+	for _, sst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
+			assertReadSnapshotSkipsValidatedRebaseMarker(t, sst)
+		})
+	}
+}
+
+func assertReadSnapshotSkipsValidatedRebaseMarker(t *testing.T, sst bool) {
+	t.Helper()
+	payload := rebasedSnapshotForReader(t, sst)
+	var got []SnapshotEntry
+	_, _, err := ReadSnapshotFile(bytes.NewReader(payload), func(_ SnapshotHeader, entry SnapshotEntry) error {
+		entry.UserKey = bytes.Clone(entry.UserKey)
+		entry.UserValue = bytes.Clone(entry.UserValue)
+		got = append(got, entry)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || string(got[0].UserKey) != "key" || string(got[0].UserValue) != "value" {
+		t.Fatalf("decoded entries = %+v", got)
+	}
+}
+
+func rebasedSnapshotForReader(t *testing.T, sst bool) []byte {
+	t.Helper()
+	source := liveStoreSnapshot(t, "key", "value", 5, 3)
+	destination, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	restorer, ok := destination.(store.ExternalSnapshotRestorer)
+	if !ok {
+		t.Fatal("store lacks external restore")
+	}
+	if err := restorer.RestoreExternal(t.Context(), bytes.NewReader(source)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := destination.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	var payload bytes.Buffer
+	if _, err := snapshot.WriteTo(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if sst && !bytes.HasPrefix(payload.Bytes(), []byte("EKVSSTI1")) {
+		t.Fatalf("SST fixture fell back to native snapshot")
+	}
+	return bytes.Clone(payload.Bytes())
+}
+
 // WriteRaw appends one entry exactly as given, without the MVCC key suffix
 // or value header: the shape of a store metadata key in a live snapshot.
 func (b *snapBuilder) WriteRaw(encKey, encVal []byte) {
@@ -139,6 +213,8 @@ func TestIsPebbleOperationalKey_MatchesStore(t *testing.T) {
 		{name: "min retained ts", key: []byte("_meta_min_retained_ts"), want: true},
 		{name: "pending min retained ts", key: []byte("_meta_pending_min_retained_ts"), want: true},
 		{name: "applied index", key: []byte("_meta_applied_index"), want: true},
+		{name: "rebased logical rules", key: []byte(store.RaftControlMetadataPrefix + "mvcc-format/rebased-logical-rules"), want: true},
+		{name: "former marker user version", key: []byte("_meta_mvcc_rebased_logical_rules"), want: false},
 		{name: "migration ack", key: []byte("_migack"), want: true},
 		{name: "migration hlc floor", key: []byte("_mighlc"), want: true},
 		{name: "migration promote", key: []byte("_migpromote"), want: true},

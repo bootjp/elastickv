@@ -166,6 +166,17 @@ The learner status is queried outside the Raft loop. Before proposing, the
 leader rechecks the term, configuration index, and replication progress.
 Retry `FailedPrecondition` as the learner catches up.
 
+For an unprotected MVCC group with Raft peer authentication, promotion also
+waits for a signed applied-index response from **every predecessor voter** at
+or beyond the learner-add configuration. Upgrade all voters before promoting;
+an older binary does not send this response. If a voter is permanently lost,
+remove it through Raft membership while a quorum remains, then retry the
+promotion against the new voter roster. Keep the predecessor voters available
+until the promoted member has received its signed promotion grant and the
+remaining voters have applied the promotion. A learner added before upgrade
+can use its recorded participation even when the original add entry has been
+compacted, but only after the upgraded voters have established this cut.
+
 Pass a nonzero `min_applied_index` in regular operation. The existing
 `skip_min_applied_check=true` flag permits omitting the caller's minimum.
 When the caller omits the minimum, the leader uses its observed commit index.
@@ -292,14 +303,125 @@ inbound snapshot stream, with outbound reads paced at 128 MiB/s. A failed
 transfer retries the published snapshot after a delay. A leadership
 change cancels the former leader's outbound stream.
 
-The FSM payload, Raft snapshot metadata, WAL, and peer inventory formats
-are unchanged. Old and updated peers can exchange these
-snapshots. An older voter still takes a synchronous snapshot when applying a
+### Upgrading authenticated MVCC snapshot transport
+
+Use a coordinated maintenance window for authenticated MVCC groups without
+protected membership when crossing the `SendSnapshotWithRoutes` boundary.
+Each upgraded process validates its roster after replaying committed WAL
+entries and before opening Raft ingress. A replica with a stale roster can then receive the log entries or
+snapshot that bring it up to date. Full snapshots use
+`SendSnapshotWithRoutes` and require a signed peer inventory. A snapshot
+from an older binary cannot cross this transport boundary.
+
+Before proposing a membership change, the upgraded leader checks every
+enrolled voter and learner that will remain in the group, plus any voter
+being added directly. Each remote listener must sign a fresh challenge for
+its group and member identity.
+Continuing members are probed at the same verified endpoint Raft uses, when
+one is known. When `AddVoter` or `AddLearner` supplies a listener for a
+continuing member, the leader probes the proposed address. Once the change
+commits, it supersedes verified routes from that term or earlier. An
+address-less retry retains the verified route.
+The leader checks the signature against the group's configured Raft peer key
+and lineage and rechecks its term, configuration, and probe targets before
+proposing.
+A removal can proceed while the target is offline if every remaining
+member passes. A newly added learner can start after admission, but must
+pass the check before subsequent changes that retain it.
+
+1. Pause client traffic and membership changes. Record a committed index and
+   the direct Raft listener of every voter and learner in each affected group.
+   Allow healthy replicas to apply through that index before stopping them.
+2. Stop the old processes. Upgrade all affected replicas and restart them
+   with their existing data directories while traffic remains paused.
+3. Challenge each recorded listener with `CheckSnapshotRoutes` using its
+   numeric group and Raft member IDs. Treat any failed or missing probe as
+   a deployment failure. Old binaries return `Unimplemented`, endpoints
+   in another mode or with a different identity return `FailedPrecondition`,
+   and endpoints still recovering return `Unavailable`. After every probe
+   passes, verify a leader is elected and every replica has applied through
+   the recorded index before resuming traffic and membership changes.
+
+Run the following gate from the repository root with a trusted endpoint list
+covering all affected voters and learners. Each line contains a group ID,
+a numeric Raft member ID, and a direct Raft address, separated by whitespace.
+This example checks the returned identity and challenge on trusted plaintext
+listeners. For TLS listeners, replace `-plaintext` with their transport
+credentials.
+
+```bash
+set -euo pipefail
+: "${RAFT_ENDPOINTS_FILE:?Set to the complete per-group Raft endpoint list}"
+test -s "$RAFT_ENDPOINTS_FILE"
+while read -r group member endpoint extra || [ -n "$group" ]; do
+  test -n "$group" && test -n "$member" && test -n "$endpoint" && test -z "$extra" || exit 1
+  nonce=$(openssl rand -base64 32)
+  request=$(jq -nc --arg group "$group" --arg member "$member" --arg nonce "$nonce" \
+    '{groupId: $group, memberId: $member, nonce: $nonce}')
+  grpcurl -max-time 5 -plaintext -import-path proto -proto etcd_raft.proto \
+    -d "$request" "$endpoint" EtcdRaft/CheckSnapshotRoutes |
+    jq -e --arg group "$group" --arg member "$member" --arg nonce "$nonce" \
+      '((.groupId // "0") | tostring) == $group and (.memberId | tostring) == $member and
+       .nonce == $nonce and (.signature | length == 88)' > /dev/null
+done < "$RAFT_ENDPOINTS_FILE"
+```
+
+New peer IDs are limited to 256 bytes and addresses to 512 bytes. Existing
+IDs can use the persisted per-ID limit of 1 MiB. Inventories must fit 1,024
+peers and the receiver's 4 MiB WAL snapshot inventory limit, including marker
+overhead. Startup rejects a roster that remains oversized after local recovery, and the
+leader checks the entire prospective inventory before adding or updating any member.
+That admission check budgets 512 address bytes for every member so the roster
+can be applied or restored with any permitted local aliases.
+Use the previous release to reduce an oversized committed roster or shorten
+member routes through normal membership operations before retrying the upgrade.
+
+A voter can verify a leader's newer endpoint before it applies an earlier
+address change for that leader. The receiver writes the verified endpoint
+and term to its local WAL HardState. This keeps the route in the same
+durability stream as the Raft term and the committed address fence, across
+both WAL replay and checkpoints. The receiver signs the record for its
+own replica and lineage. The authenticated WAL journal also covers the
+record in its HardState digest. Replicated snapshots carry the committed
+address fence and roster.
+
+A provisional sender endpoint can become durable on either initial join
+or later snapshot catch-up. After applying the committed tail, the receiver
+checks the signed endpoint against the candidate's voter roster, participation,
+enrollment and address fences. It seals the verified endpoint in the
+candidate WAL before the FSM generation exchange.
+
+An accepted append can carry the sender's signed endpoint before the
+promotion commits. The receiver stores it in the local WAL as a pending
+route tied to the promotion entry's index, term, type and digest. On restart,
+the receiver checks the pending route against its recovered enrollment and
+log. A commit-only heartbeat can then activate the route if that exact
+promotion commits. Replacing the entry discards the pending route.
+
+Before starting elections, a recovering voter checks the route against
+the recovered member ID, pinned sender key, enrollment and committed
+address fence. The verified endpoint can override the committed fallback
+only when its term is newer than the fence. Snapshots also carry the
+enrollment fence, which retires old routes after a remove and re-add
+even when the member reuses its ID and key. An enrollment fence leaves
+the local listener and its advertised address under the existing local
+address rules.
+Each receiver retains at most one route record per peer. Route
+records authenticated by a previous local signing key require the
+original recovery trust configuration to reopen.
+
+An older voter still takes a synchronous snapshot when applying a
 configuration change, so finish rolling the voters before doing a
 large learner join. Before rolling a voter back to a version with the
 synchronous configuration path, verify its local durable snapshot covers
 its latest configuration index. This ensures that the older binary has a
 complete membership and address inventory at its recovery boundary.
+Pause learner additions, removals, and promotions from the first voter
+rollback until every voter has been upgraded again. The older binary cannot
+record the exact learner-add identity required by the new sender protocol;
+an add made during this interval can leave the learner unable to promote after
+re-upgrade, even if the older voter has applied the add. If a membership
+change is required, finish re-upgrading all voters first.
 
 ## Observability
 

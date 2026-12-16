@@ -234,6 +234,7 @@ func multiEnablementGate(process *multiEnablementProcess) *clusterbootstrap.Star
 func multiEnablementServices(process *multiEnablementProcess, clock *kv.HLC) {
 	coordinate := clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate)
 	service := adapter.NewGRPCServer(process.shards, coordinate)
+	pb.RegisterDistributionServer(process.server, adapter.NewDistributionServer(nil, nil))
 	pb.RegisterRawKVServer(process.server, service)
 	pb.RegisterTransactionalKVServer(process.server, service)
 	proposer := process.shard.Proposer()

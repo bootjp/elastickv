@@ -858,7 +858,7 @@ func (c *Coordinate) dispatchAdmitted(ctx context.Context, reqs *OperationGroup[
 	var resp *CoordinateResponse
 	var err error
 	if reqs.IsTxn {
-		resp, err = c.dispatchTxn(ctx, reqs.Elems, reqs.ReadKeys, reqs.StartTS, reqs.CommitTS, reqs.PrevCommitTS, reqs.ObservedRouteVersion, reqs.KeyVizLabel, reqs.PrimaryKey)
+		resp, err = c.dispatchTxn(ctx, reqs.Elems, reqs.ReadKeys, reqs.StartTS, reqs.CommitTS, reqs.PrevCommitTS, reqs.ObservedRouteVersion, reqs.KeyVizLabel, reqs.PrimaryKey, reqs.TxnAttemptID)
 	} else {
 		resp, err = c.dispatchRaw(ctx, reqs.Elems, reqs.KeyVizLabel, reqs.OperationID)
 	}
@@ -1182,6 +1182,12 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 		// Misconfigured tick settings: lease is disabled.
 		return c.LinearizableRead(ctx)
 	}
+	fence, ready := leaseReadFenceStart(c.engine)
+	if !ready {
+		c.lease.invalidate()
+		c.observeLeaseRead(false)
+		return c.LinearizableRead(ctx)
+	}
 	// Single monoclock.Now() sample so the primary, secondary, and
 	// extension steps all reason about the same monotonic-raw instant.
 	// Using CLOCK_MONOTONIC_RAW (via internal/monoclock) keeps the
@@ -1190,19 +1196,10 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 	// the lease past electionTimeout - leaseSafetyMargin.
 	now := monoclock.Now()
 	state := c.engine.State()
-	if engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) {
-		c.observeLeaseRead(true)
-		return lp.AppliedIndex(), nil
-	}
-	// Secondary: caller-side lease warmed by a previous successful
-	// slow-path read. Preserved so tests can prime the lease directly
-	// and so we still benefit on paths where LastQuorumAck is not yet
-	// populated (e.g. very first read after startup before the first
-	// quorum heartbeat round has landed).
 	expectedGen := c.lease.generation()
-	if c.lease.valid(now) && state == raftengine.StateLeader {
+	if index, ok := c.leaseFastIndex(lp, state, now, leaseDur, fence); ok {
 		c.observeLeaseRead(true)
-		return lp.AppliedIndex(), nil
+		return index, nil
 	}
 	c.observeLeaseRead(false)
 	idx, err := c.LinearizableRead(ctx)
@@ -1214,6 +1211,23 @@ func (c *Coordinate) LeaseRead(ctx context.Context) (uint64, error) {
 	}
 	c.lease.extend(now.Add(leaseDur), expectedGen)
 	return idx, nil
+}
+
+func (c *Coordinate) leaseFastIndex(lp raftengine.LeaseProvider, state raftengine.State,
+	now monoclock.Instant, leaseDur time.Duration, fence leaseReadFence,
+) (uint64, bool) {
+	// The caller lease covers the first read after startup, before a quorum
+	// heartbeat has populated LastQuorumAck.
+	if !engineLeaseAckValid(state, lp.LastQuorumAck(), now, leaseDur) &&
+		(!c.lease.valid(now) || state != raftengine.StateLeader) {
+		return 0, false
+	}
+	index := lp.AppliedIndex()
+	if leaseReadFenceValid(c.engine, fence) {
+		return index, true
+	}
+	c.lease.invalidate()
+	return 0, false
 }
 
 // observeLeaseRead forwards a hit / miss signal to the configured
@@ -1379,7 +1393,7 @@ func (c *Coordinate) dispatchTxn(ctx context.Context, reqs []*Elem[OP], readKeys
 	// carries the option-2 one-phase dedup probe key for a retry that reuses
 	// a failed attempt's write set.
 	r, err := c.transactionManager.Commit(ctx, []*pb.Request{
-		onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS, primary, reqs, readKeys, observedRouteVersion, nil),
+		onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS, primary, reqs, readKeys, observedRouteVersion, nil, operationIDFromTxnOptions(selectedPrimary)),
 	})
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -1389,6 +1403,13 @@ func (c *Coordinate) dispatchTxn(ctx context.Context, reqs []*Elem[OP], readKeys
 		CommitIndex: r.CommitIndex,
 		CommitTS:    commitTS,
 	}, nil
+}
+
+func operationIDFromTxnOptions(options [][]byte) []byte {
+	if len(options) > 1 {
+		return options[1]
+	}
+	return nil
 }
 
 func (c *Coordinate) dispatchRaw(ctx context.Context, req []*Elem[OP], label keyviz.Label, operationID []byte) (*CoordinateResponse, error) {
@@ -1662,7 +1683,7 @@ func (c *Coordinate) buildRedirectRequests(reqs *OperationGroup[OP]) ([]*pb.Requ
 		commitTS = 0
 	}
 	return []*pb.Request{
-		onePhaseTxnRequestWithPrevCommit(reqs.StartTS, commitTS, reqs.PrevCommitTS, primary, reqs.Elems, reqs.ReadKeys, reqs.ObservedRouteVersion, nil),
+		onePhaseTxnRequestWithPrevCommit(reqs.StartTS, commitTS, reqs.PrevCommitTS, primary, reqs.Elems, reqs.ReadKeys, reqs.ObservedRouteVersion, nil, reqs.TxnAttemptID),
 	}, nil
 }
 
@@ -1725,8 +1746,8 @@ func elemToMutation(req *Elem[OP]) *pb.Mutation {
 // route catalog snapshot at txn-begin (M1 plumbing, see
 // docs/design/2026_05_29_implemented_composed1_cross_group_commit_guard.md).
 // Zero is the legacy "unpinned" sentinel.
-func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, reqs []*Elem[OP], readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte) *pb.Request {
-	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(reqs), readKeys, observedRouteVersion, writeFenceBypassKeys)
+func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, reqs []*Elem[OP], readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) *pb.Request {
+	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(reqs), readKeys, observedRouteVersion, writeFenceBypassKeys, operationID...)
 	for _, elem := range reqs {
 		request.Mutations = append(request.Mutations, elemToMutation(elem))
 	}
@@ -1739,12 +1760,16 @@ func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, pr
 
 // newOnePhaseTxnRequest reserves room for the ordered mutations after the
 // transaction metadata. The sharded coordinator already encoded them during routing.
-func newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, mutationCount int, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte) *pb.Request {
+func newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, mutationCount int, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) *pb.Request {
 	muts := make([]*pb.Mutation, 1, mutationCount+1)
+	var id []byte
+	if len(operationID) != 0 {
+		id = operationID[0]
+	}
 	muts[0] = &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: prevCommitTS}),
+		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: prevCommitTS, AttemptID: id}),
 	}
 	return &pb.Request{
 		IsTxn:                true,

@@ -24,6 +24,7 @@ type BootstrapDomain struct {
 	mu                       sync.Mutex
 	Owners                   map[uint64]*peersession.Owner
 	StartupToken             string
+	learnerControllerToken   string
 	activations              map[uint64][]byte
 	cluster                  raftbootstrap.UUID
 	Encryption               *bootstrapEncryptionDomain

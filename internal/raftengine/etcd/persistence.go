@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	internalutil "github.com/bootjp/elastickv/internal"
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -323,7 +324,7 @@ func replaceFile(path string, write func(io.Writer) error) (err error) {
 	}
 	if err := file.Chmod(defaultFilePerm); err != nil {
 		_ = file.Close()
-		_ = os.Remove(file.Name())
+		_ = atomicdir.Remove(file.Name())
 		return errors.WithStack(err)
 	}
 	tmpPath := file.Name()
@@ -339,7 +340,7 @@ func replaceFile(path string, write func(io.Writer) error) (err error) {
 	defer func() {
 		err = errors.CombineErrors(err, closeFile())
 		if err != nil && !renamed {
-			_ = os.Remove(tmpPath)
+			_ = atomicdir.Remove(tmpPath)
 		}
 	}()
 
@@ -352,7 +353,7 @@ func replaceFile(path string, write func(io.Writer) error) (err error) {
 	if err := closeFile(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := atomicdir.RenameSibling(tmpPath, path); err != nil {
 		return errors.WithStack(err)
 	}
 	renamed = true
@@ -369,7 +370,7 @@ func writeAndSyncFile(path string, data []byte) error {
 }
 
 func syncDir(path string) error {
-	dir, err := os.Open(path)
+	dir, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return errors.WithStack(err)
 	}

@@ -428,6 +428,7 @@ const (
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED    MigrationStateProbeKind = 8
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED    MigrationStateProbeKind = 9
 	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION  MigrationStateProbeKind = 10
+	MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD    MigrationStateProbeKind = 11
 )
 
 // Enum value maps for MigrationStateProbeKind.
@@ -444,6 +445,7 @@ var (
 		8:  "MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED",
 		9:  "MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED",
 		10: "MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION",
+		11: "MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD",
 	}
 	MigrationStateProbeKind_value = map[string]int32{
 		"MIGRATION_STATE_PROBE_KIND_UNSPECIFIED":               0,
@@ -457,6 +459,7 @@ var (
 		"MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED":         8,
 		"MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED":         9,
 		"MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION":       10,
+		"MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD":         11,
 	}
 )
 
@@ -2574,8 +2577,10 @@ type CleanupMigrationRequest struct {
 	// Versioned namespace activation/prejoin control. Never propose until every
 	// apply member (including learners) acknowledged support at this ConfChange.
 	NamespaceAdmission []byte `protobuf:"bytes,21,opt,name=namespace_admission,json=namespaceAdmission,proto3" json:"namespace_admission,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Typed MVCC history retention request. Only the leader collects ACKs.
+	MvccHistoryHold []byte `protobuf:"bytes,22,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CleanupMigrationRequest) Reset() {
@@ -2755,15 +2760,23 @@ func (x *CleanupMigrationRequest) GetNamespaceAdmission() []byte {
 	return nil
 }
 
+func (x *CleanupMigrationRequest) GetMvccHistoryHold() []byte {
+	if x != nil {
+		return x.MvccHistoryHold
+	}
+	return nil
+}
+
 type CleanupMigrationResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NextCursor    []byte                 `protobuf:"bytes,1,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
-	Done          bool                   `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`
-	DeletedRows   uint64                 `protobuf:"varint,3,opt,name=deleted_rows,json=deletedRows,proto3" json:"deleted_rows,omitempty"`
-	DeletedBytes  uint64                 `protobuf:"varint,4,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
-	ScannedBytes  uint64                 `protobuf:"varint,5,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	NextCursor      []byte                 `protobuf:"bytes,1,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
+	Done            bool                   `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`
+	DeletedRows     uint64                 `protobuf:"varint,3,opt,name=deleted_rows,json=deletedRows,proto3" json:"deleted_rows,omitempty"`
+	DeletedBytes    uint64                 `protobuf:"varint,4,opt,name=deleted_bytes,json=deletedBytes,proto3" json:"deleted_bytes,omitempty"`
+	ScannedBytes    uint64                 `protobuf:"varint,5,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
+	MvccHistoryHold []byte                 `protobuf:"bytes,6,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CleanupMigrationResponse) Reset() {
@@ -2831,6 +2844,13 @@ func (x *CleanupMigrationResponse) GetScannedBytes() uint64 {
 	return 0
 }
 
+func (x *CleanupMigrationResponse) GetMvccHistoryHold() []byte {
+	if x != nil {
+		return x.MvccHistoryHold
+	}
+	return nil
+}
+
 type ProbeMigrationStateRequest struct {
 	state                  protoimpl.MessageState  `protogen:"open.v1"`
 	JobId                  uint64                  `protobuf:"varint,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
@@ -2861,6 +2881,7 @@ type ProbeMigrationStateRequest struct {
 	// Canonical, immutable source seal required by the current apply members.
 	OnlineSealedManifest []byte `protobuf:"bytes,23,opt,name=online_sealed_manifest,json=onlineSealedManifest,proto3" json:"online_sealed_manifest,omitempty"`
 	RedisFenceReadFloor  uint64 `protobuf:"varint,24,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
+	MvccHistoryHold      []byte `protobuf:"bytes,25,opt,name=mvcc_history_hold,json=mvccHistoryHold,proto3" json:"mvcc_history_hold,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -3063,6 +3084,13 @@ func (x *ProbeMigrationStateRequest) GetRedisFenceReadFloor() uint64 {
 	return 0
 }
 
+func (x *ProbeMigrationStateRequest) GetMvccHistoryHold() []byte {
+	if x != nil {
+		return x.MvccHistoryHold
+	}
+	return nil
+}
+
 type ProbeMigrationStateResponse struct {
 	state                     protoimpl.MessageState   `protogen:"open.v1"`
 	Ready                     bool                     `protobuf:"varint,1,opt,name=ready,proto3" json:"ready,omitempty"`
@@ -3083,10 +3111,16 @@ type ProbeMigrationStateResponse struct {
 	PartitionReceiptId        []byte `protobuf:"bytes,12,opt,name=partition_receipt_id,json=partitionReceiptId,proto3" json:"partition_receipt_id,omitempty"`
 	OnlineCaptureVersion      uint32 `protobuf:"varint,13,opt,name=online_capture_version,json=onlineCaptureVersion,proto3" json:"online_capture_version,omitempty"`
 	// Resume nonce for this job's capture session before ownership activation.
-	OnlineSourceGeneration string `protobuf:"bytes,14,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
-	RedisFenceReadFloor    uint64 `protobuf:"varint,15,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	OnlineSourceGeneration     string `protobuf:"bytes,14,opt,name=online_source_generation,json=onlineSourceGeneration,proto3" json:"online_source_generation,omitempty"`
+	RedisFenceReadFloor        uint64 `protobuf:"varint,15,opt,name=redis_fence_read_floor,json=redisFenceReadFloor,proto3" json:"redis_fence_read_floor,omitempty"`
+	MvccHistoryReplica         uint64 `protobuf:"varint,16,opt,name=mvcc_history_replica,json=mvccHistoryReplica,proto3" json:"mvcc_history_replica,omitempty"`
+	MvccHistoryPrepareIndex    uint64 `protobuf:"varint,17,opt,name=mvcc_history_prepare_index,json=mvccHistoryPrepareIndex,proto3" json:"mvcc_history_prepare_index,omitempty"`
+	MvccHistoryPendingTs       uint64 `protobuf:"varint,18,opt,name=mvcc_history_pending_ts,json=mvccHistoryPendingTs,proto3" json:"mvcc_history_pending_ts,omitempty"`
+	MvccHistoryRetainedTs      uint64 `protobuf:"varint,19,opt,name=mvcc_history_retained_ts,json=mvccHistoryRetainedTs,proto3" json:"mvcc_history_retained_ts,omitempty"`
+	MvccReclamationGeneration  []byte `protobuf:"bytes,20,opt,name=mvcc_reclamation_generation,json=mvccReclamationGeneration,proto3" json:"mvcc_reclamation_generation,omitempty"`
+	MvccReclamationDeleteIndex uint64 `protobuf:"varint,21,opt,name=mvcc_reclamation_delete_index,json=mvccReclamationDeleteIndex,proto3" json:"mvcc_reclamation_delete_index,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *ProbeMigrationStateResponse) Reset() {
@@ -3220,6 +3254,48 @@ func (x *ProbeMigrationStateResponse) GetOnlineSourceGeneration() string {
 func (x *ProbeMigrationStateResponse) GetRedisFenceReadFloor() uint64 {
 	if x != nil {
 		return x.RedisFenceReadFloor
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateResponse) GetMvccHistoryReplica() uint64 {
+	if x != nil {
+		return x.MvccHistoryReplica
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateResponse) GetMvccHistoryPrepareIndex() uint64 {
+	if x != nil {
+		return x.MvccHistoryPrepareIndex
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateResponse) GetMvccHistoryPendingTs() uint64 {
+	if x != nil {
+		return x.MvccHistoryPendingTs
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateResponse) GetMvccHistoryRetainedTs() uint64 {
+	if x != nil {
+		return x.MvccHistoryRetainedTs
+	}
+	return 0
+}
+
+func (x *ProbeMigrationStateResponse) GetMvccReclamationGeneration() []byte {
+	if x != nil {
+		return x.MvccReclamationGeneration
+	}
+	return nil
+}
+
+func (x *ProbeMigrationStateResponse) GetMvccReclamationDeleteIndex() uint64 {
+	if x != nil {
+		return x.MvccReclamationDeleteIndex
 	}
 	return 0
 }
@@ -4903,7 +4979,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fdescriptor_hash\x18\f \x01(\fR\x0edescriptorHash\x12*\n" +
 	"\x11write_floor_known\x18\r \x01(\bR\x0fwriteFloorKnown\x124\n" +
 	"\x16source_tracker_version\x18\x0e \x01(\x04R\x14sourceTrackerVersion\x120\n" +
-	"\x14source_applied_index\x18\x0f \x01(\x04R\x12sourceAppliedIndex\"\x86\a\n" +
+	"\x14source_applied_index\x18\x0f \x01(\x04R\x12sourceAppliedIndex\"\xb2\a\n" +
 	"\x17CleanupMigrationRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12)\n" +
 	"\x04mode\x18\x02 \x01(\x0e2\x15.MigrationCleanupModeR\x04mode\x12\x1f\n" +
@@ -4929,14 +5005,16 @@ const file_internal_proto_rawDesc = "" +
 	"\x1brequire_configuration_index\x18\x12 \x01(\bR\x19requireConfigurationIndex\x126\n" +
 	"\townership\x18\x13 \x01(\v2\x18.MigrationOwnershipProofR\townership\x121\n" +
 	"\x14partition_transition\x18\x14 \x01(\fR\x13partitionTransition\x12/\n" +
-	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\"\xbc\x01\n" +
+	"\x13namespace_admission\x18\x15 \x01(\fR\x12namespaceAdmission\x12*\n" +
+	"\x11mvcc_history_hold\x18\x16 \x01(\fR\x0fmvccHistoryHold\"\xe8\x01\n" +
 	"\x18CleanupMigrationResponse\x12\x1f\n" +
 	"\vnext_cursor\x18\x01 \x01(\fR\n" +
 	"nextCursor\x12\x12\n" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12!\n" +
 	"\fdeleted_rows\x18\x03 \x01(\x04R\vdeletedRows\x12#\n" +
 	"\rdeleted_bytes\x18\x04 \x01(\x04R\fdeletedBytes\x12#\n" +
-	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\"\x87\t\n" +
+	"\rscanned_bytes\x18\x05 \x01(\x04R\fscannedBytes\x12*\n" +
+	"\x11mvcc_history_hold\x18\x06 \x01(\fR\x0fmvccHistoryHold\"\xb3\t\n" +
 	"\x1aProbeMigrationStateRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\x04R\x05jobId\x12,\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x18.MigrationStateProbeKindR\x04kind\x12\x1f\n" +
@@ -4963,7 +5041,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x0fonline_sequence\x18\x15 \x01(\x04R\x0eonlineSequence\x12!\n" +
 	"\fonline_ready\x18\x16 \x01(\bR\vonlineReady\x124\n" +
 	"\x16online_sealed_manifest\x18\x17 \x01(\fR\x14onlineSealedManifest\x123\n" +
-	"\x16redis_fence_read_floor\x18\x18 \x01(\x04R\x13redisFenceReadFloor\"\xa3\x06\n" +
+	"\x16redis_fence_read_floor\x18\x18 \x01(\x04R\x13redisFenceReadFloor\x12*\n" +
+	"\x11mvcc_history_hold\x18\x19 \x01(\fR\x0fmvccHistoryHold\"\x85\t\n" +
 	"\x1bProbeMigrationStateResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12'\n" +
 	"\x0fcatalog_version\x18\x02 \x01(\x04R\x0ecatalogVersion\x12&\n" +
@@ -4980,7 +5059,13 @@ const file_internal_proto_rawDesc = "" +
 	"\x14partition_receipt_id\x18\f \x01(\fR\x12partitionReceiptId\x124\n" +
 	"\x16online_capture_version\x18\r \x01(\rR\x14onlineCaptureVersion\x128\n" +
 	"\x18online_source_generation\x18\x0e \x01(\tR\x16onlineSourceGeneration\x123\n" +
-	"\x16redis_fence_read_floor\x18\x0f \x01(\x04R\x13redisFenceReadFloor\"U\n" +
+	"\x16redis_fence_read_floor\x18\x0f \x01(\x04R\x13redisFenceReadFloor\x120\n" +
+	"\x14mvcc_history_replica\x18\x10 \x01(\x04R\x12mvccHistoryReplica\x12;\n" +
+	"\x1amvcc_history_prepare_index\x18\x11 \x01(\x04R\x17mvccHistoryPrepareIndex\x125\n" +
+	"\x17mvcc_history_pending_ts\x18\x12 \x01(\x04R\x14mvccHistoryPendingTs\x127\n" +
+	"\x18mvcc_history_retained_ts\x18\x13 \x01(\x04R\x15mvccHistoryRetainedTs\x12>\n" +
+	"\x1bmvcc_reclamation_generation\x18\x14 \x01(\fR\x19mvccReclamationGeneration\x12A\n" +
+	"\x1dmvcc_reclamation_delete_index\x18\x15 \x01(\x04R\x1amvccReclamationDeleteIndex\"U\n" +
 	"\x1eIssueMigrationTimestampRequest\x123\n" +
 	"\x16redis_fence_floor_only\x18\x01 \x01(\bR\x13redisFenceFloorOnly\"\xba\x01\n" +
 	"\x1fIssueMigrationTimestampResponse\x12\x1c\n" +
@@ -5142,7 +5227,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x16MigrationOwnershipRole\x12(\n" +
 	"$MIGRATION_OWNERSHIP_ROLE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eMIGRATION_OWNERSHIP_ROLE_OWNER\x10\x01\x12%\n" +
-	"!MIGRATION_OWNERSHIP_ROLE_NONOWNER\x10\x02*\xcb\x04\n" +
+	"!MIGRATION_OWNERSHIP_ROLE_NONOWNER\x10\x02*\xfd\x04\n" +
 	"\x17MigrationStateProbeKind\x12*\n" +
 	"&MIGRATION_STATE_PROBE_KIND_UNSPECIFIED\x10\x00\x12.\n" +
 	"*MIGRATION_STATE_PROBE_KIND_CONTROL_APPLIED\x10\x01\x128\n" +
@@ -5155,7 +5240,8 @@ const file_internal_proto_rawDesc = "" +
 	",MIGRATION_STATE_PROBE_KIND_OWNERSHIP_APPLIED\x10\b\x120\n" +
 	",MIGRATION_STATE_PROBE_KIND_PARTITION_APPLIED\x10\t\x122\n" +
 	".MIGRATION_STATE_PROBE_KIND_NAMESPACE_ADMISSION\x10\n" +
-	"2\xbf\r\n" +
+	"\x120\n" +
+	",MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD\x10\v2\xbf\r\n" +
 	"\bInternal\x12.\n" +
 	"\aForward\x12\x0f.ForwardRequest\x1a\x10.ForwardResponse\"\x00\x12U\n" +
 	"\x14ForwardAdminProposal\x12\x1c.ForwardAdminProposalRequest\x1a\x1d.ForwardAdminProposalResponse\"\x00\x12I\n" +

@@ -90,7 +90,7 @@ func readRuntimeNamespaceWAL(dir string) (*baselineWALImage, error) {
 	}
 	image := newBaselineWALImage()
 	image.keepPayloads = true
-	image.genesisAllowed = inventory.segments[0] == "0000000000000000-0000000000000000.wal"
+	image.genesisAllowed = inventory.segments[0] == genesisWALSegment
 	var crc uint32
 	for _, name := range inventory.segments {
 		path := filepath.Join(dir, name)

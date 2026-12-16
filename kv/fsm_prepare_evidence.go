@@ -59,7 +59,7 @@ func PrepareRequestCommitTimestamp(request *pb.Request) (uint64, error) {
 
 // PrepareEvidenceEnabled is monotonic for an upgraded data group's store.
 func PrepareEvidenceEnabled(ctx context.Context, st store.MVCCStore) (bool, error) {
-	value, err := st.GetAt(ctx, prepareEvidenceEnabledKey, ^uint64(0))
+	value, err := st.GetAt(store.WithInternalControlRead(ctx, prepareEvidenceEnabledKey), prepareEvidenceEnabledKey, ^uint64(0))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return false, nil
 	}

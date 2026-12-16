@@ -35,6 +35,7 @@ type GroupRuntime struct {
 	TransportServerOptions []grpc.ServerOption
 	PublicReady            func() bool
 	CloseFactory           func() error // releases factory-created resources (transport, stores)
+	CloseDirectoryOwner    func() error // releases startup ownership after storage closes
 }
 
 // SnapshotEngine returns the current engine reference under engineMu.
@@ -99,6 +100,12 @@ func (r *GroupRuntime) Close() {
 			slog.Warn("failed to close store", "error", err)
 		}
 		r.Store = nil
+	}
+	if r.CloseDirectoryOwner != nil {
+		if err := r.CloseDirectoryOwner(); err != nil {
+			slog.Warn("failed to release Raft directory ownership", "error", err)
+		}
+		r.CloseDirectoryOwner = nil
 	}
 }
 

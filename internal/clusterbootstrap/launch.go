@@ -23,6 +23,9 @@ type GroupBootstrapSpec struct {
 	Intent raftbootstrap.Intent
 	Dir    string
 	Domain *BootstrapDomain
+	// LearnerRecovery binds a staged waiting WAL to independently verified
+	// protection metadata. Established members use their local preparation.
+	LearnerRecovery *etcdraftengine.WALIdentity
 }
 
 func ValidateProtectedBootstrapDomain(raftID, baseDir string, groups []noderuntime.GroupSpec, multi bool, peerConfigDir string) error {
@@ -75,10 +78,14 @@ func attachBootstrapDomain(specs map[uint64]*GroupBootstrapSpec, domain *Bootstr
 		if spec.Config.StartupToken == "" || (domain.StartupToken != "" && domain.StartupToken != spec.Config.StartupToken) {
 			return errors.New("all protected groups require the same dedicated startup token")
 		}
+		if domain.StartupToken != "" && domain.learnerControllerToken != spec.Config.LearnerControllerToken {
+			return errors.New("protected groups on the same listener require matching learner controller configuration")
+		}
 		domain.StartupToken = spec.Config.StartupToken
+		domain.learnerControllerToken = spec.Config.LearnerControllerToken
 		spec.Domain = domain
 	}
-	return ValidateBootstrapStartupToken(domain.StartupToken, serviceTokenFiles)
+	return validateBootstrapTokens(domain.StartupToken, domain.learnerControllerToken, serviceTokenFiles)
 }
 
 // LoadGroupBootstrapSpec loads group's prepared peer configuration from
@@ -123,7 +130,8 @@ func BootstrapFactoryForGroup(base raftengine.Factory, spec *GroupBootstrapSpec,
 	if !ok {
 		return nil, errors.New("protected recovery requires the native etcd factory")
 	}
-	setup := newBootstrapStartupForGroup(spec.Config, spec.Files, spec.Intent, st, BootstrapPublicGRPCMethods(), spec.Domain)
+	setup := newBootstrapStartupForGroupWithLearner(spec.Config, spec.Files, spec.Intent, st, BootstrapPublicGRPCMethods(),
+		spec.LearnerRecovery, spec.Domain)
 	return &protectedGroupFactory{Factory: native.WithBootstrapStartup(setup), spec: spec}, nil
 }
 

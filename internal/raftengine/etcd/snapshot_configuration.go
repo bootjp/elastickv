@@ -82,8 +82,9 @@ func (e *Engine) recordSnapshotConfiguration(plan configApplyPlan) error {
 	if err := e.snapshotConfigurations.record(plan.index, &plan.confState); err != nil {
 		return err
 	}
-	if e.storagePipeline == nil && len(previous) > 0 && plan.index > previous[len(previous)-1].index {
+	if len(previous) > 0 && plan.index > previous[len(previous)-1].index {
 		e.recordSnapshotMemberChanges(plan.index, previous[len(previous)-1].state, &plan.confState)
+		e.learnerRequestTerm = 0
 	}
 	if e.storagePipeline == nil {
 		// Synchronous capture always runs at the current applied prefix and
@@ -110,7 +111,7 @@ func (e *Engine) snapshotConfigurationAt(index uint64) (*raftpb.ConfState, error
 	return e.snapshotConfigurations.at(index)
 }
 
-// Capture both halves on the owner at the same applied prefix. The disk worker
+// Capture the FSM view and its configuration and roster on the owner at the same applied prefix. The disk worker
 // must not consult RawNode, peer metadata, or this owner-only history later.
 func (e *Engine) captureLocalSnapshotRequest(index uint64) (snapshotRequest, error) {
 	if replay := e.snapshotConfigurationReplayIndex; replay != 0 && replay <= index {
@@ -123,9 +124,17 @@ func (e *Engine) captureLocalSnapshotRequest(index uint64) (snapshotRequest, err
 	if err != nil {
 		return snapshotRequest{}, err
 	}
+	var peers []Peer
+	if e.requiresMVCCSnapshotRoutes() && validSnapshotPeerConfState(state) {
+		peers, err = peerListForConfState(e.peers, confStateValue(state))
+		if err != nil {
+			return snapshotRequest{}, err
+		}
+	}
 	snapshot, err := e.fsm.Snapshot()
 	if err != nil {
 		return snapshotRequest{}, errors.WithStack(err)
 	}
-	return snapshotRequest{index: index, snapshot: snapshot, confState: state}, nil
+	return snapshotRequest{index: index, snapshot: snapshot, confState: state, peers: peers,
+		addressUpdates: e.snapshotAddressUpdates.encode(index, state)}, nil
 }

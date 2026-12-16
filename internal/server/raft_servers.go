@@ -171,6 +171,8 @@ func startRaftServers(
 				adapter.WithInternalRouteEngine(routeEngine),
 				adapter.WithInternalActiveTimestampTracker(readTracker),
 				adapter.WithInternalMigrationExportRouting(rt.Spec.ID, sqsPartitionResolver),
+				adapter.WithMVCCHistoryPeers(adminGRPCOpts.MigrationToken, clusterbootstrap.BootstrapRuntimeDialOptions(runtimes)),
+				adapter.WithInternalMVCCLearnerCompletion(rt.StateMachine),
 			)...,
 		))
 		pb.RegisterDistributionServer(gs, distServer)

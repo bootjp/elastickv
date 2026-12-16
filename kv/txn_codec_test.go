@@ -110,6 +110,17 @@ func TestTxnMetaPrevCommitTSRoundTrip(t *testing.T) {
 	require.Equal(t, prevOnly, decodedPrev)
 }
 
+func TestTxnMetaAttemptIDRoundTrip(t *testing.T) {
+	meta := TxnMeta{PrimaryKey: []byte("pk"), CommitTS: 42, PrevCommitTS: 41, AttemptID: []byte("foreign-attempt!")}
+	encoded := EncodeTxnMeta(meta)
+	require.Equal(t, txnMetaVersionV4, encoded[0])
+	got, err := DecodeTxnMeta(encoded)
+	require.NoError(t, err)
+	require.Equal(t, meta, got)
+	_, err = DecodeTxnMeta(encoded[:len(encoded)-1])
+	require.Error(t, err)
+}
+
 func TestDecodeTxnMetaV2RejectsUnknownFlags(t *testing.T) {
 	t.Parallel()
 

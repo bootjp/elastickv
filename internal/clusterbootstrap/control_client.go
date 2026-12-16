@@ -170,7 +170,7 @@ func (c *bootstrapControlClient) ProbeTTLInlineCapability(ctx context.Context, g
 }
 
 func bootstrapOutgoingControlTraffic(traffic peersession.Traffic) bool {
-	return traffic == peersession.Control || traffic == peersession.Registration
+	return traffic == peersession.Control || traffic == peersession.Registration || traffic == peersession.LearnerCompletion
 }
 
 func bootstrapControlProtoMessages(request, reply any) (proto.Message, proto.Message, error) {

@@ -313,6 +313,9 @@ func addLearner(ctx context.Context, client pb.RaftAdminClient, args []string) e
 		return errors.Wrap(err, "add learner")
 	}
 	fmt.Printf("index: %d\n", resp.Index)
+	if enrollment := resp.GetMvccEnrollment(); len(enrollment) != 0 {
+		fmt.Printf("%s\n", enrollment)
+	}
 	return nil
 }
 

@@ -355,11 +355,13 @@ func (r *RedisServer) prepareXAddBase(
 // another type.
 type reusableXAdd struct {
 	elems         []*kv.Elem[kv.OP]
+	attemptID     []byte
 	readKeys      [][]byte
 	readTimestamp kv.ReadTimestamp
 	startTS       uint64
 	commitTS      uint64
 	probeKey      []byte
+	observedRoute redisReadFenceRouteVersion
 	id            string
 }
 
@@ -401,6 +403,7 @@ func (r *RedisServer) firstXAddAttempt(
 	key []byte,
 	req xaddRequest,
 ) (string, *reusableXAdd, error) {
+	routeVersion := r.redisReadFenceRouteVersion()
 	prepared, err := r.prepareXAdd(ctx, key, req)
 	if err != nil {
 		return "", nil, err
@@ -411,13 +414,18 @@ func (r *RedisServer) firstXAddAttempt(
 	if err != nil {
 		return "", nil, cockerrors.WithStack(err)
 	}
+	if err := r.ensureRedisReadFenceRouteStable(routeVersion); err != nil {
+		return "", nil, err
+	}
 	attemptCtx := prepared.readTimestamp.WithDispatchVoucher(ctx)
-	_, dispErr := kv.DispatchWithReadTimestamp(attemptCtx, r.coordinator, &kv.OperationGroup[kv.OP]{
-		IsTxn:    true,
-		StartTS:  startTS,
-		CommitTS: commitTS,
-		ReadKeys: prepared.readKeys,
-		Elems:    prepared.elems,
+	attemptID, dispErr := r.dispatchInitialAttempt(attemptCtx, &kv.OperationGroup[kv.OP]{
+		IsTxn: true,
+
+		StartTS:              startTS,
+		CommitTS:             commitTS,
+		ReadKeys:             prepared.readKeys,
+		Elems:                prepared.elems,
+		ObservedRouteVersion: routeVersion.attemptRouteVersion(),
 	})
 	if dispErr == nil {
 		r.streamWaiters.Signal(key)
@@ -427,16 +435,18 @@ func (r *RedisServer) firstXAddAttempt(
 	// The exact ID and write set permit retry only after the KV boundary has
 	// returned a typed, proven conflict.
 	dispErr = normalizeRetryableRedisTxnErr(dispErr)
-	if !shouldPreserveRedisTxnAttempt(dispErr) {
+	if len(attemptID) == 0 || !shouldPreserveRedisTxnAttempt(dispErr) {
 		return "", nil, cockerrors.WithStack(dispErr)
 	}
 	return "", &reusableXAdd{
 		elems:         prepared.elems,
+		attemptID:     attemptID,
 		readKeys:      prepared.readKeys,
 		readTimestamp: prepared.readTimestamp,
 		startTS:       startTS,
 		commitTS:      commitTS,
 		probeKey:      kv.PrimaryKeyForElems(prepared.elems),
+		observedRoute: routeVersion,
 		id:            prepared.id,
 	}, cockerrors.WithStack(dispErr)
 }
@@ -450,18 +460,23 @@ func (r *RedisServer) dispatchXAddReuse(
 	key []byte,
 	pending *reusableXAdd,
 ) (id string, drop bool, err error) {
+	if err := r.ensureXAddReuseReady(ctx, pending); err != nil {
+		return "", false, err
+	}
 	commitTS, allocErr := r.nextCommitTSAfter(ctx, pending.startTS, "redis xadd reuse: allocate commitTS")
 	if allocErr != nil {
 		return "", false, cockerrors.WithStack(allocErr)
 	}
 	attemptCtx := pending.readTimestamp.WithDispatchVoucher(ctx)
 	_, dispErr := kv.DispatchWithReadTimestamp(attemptCtx, r.coordinator, &kv.OperationGroup[kv.OP]{
-		IsTxn:        true,
-		StartTS:      pending.startTS,
-		CommitTS:     commitTS,
-		PrevCommitTS: pending.commitTS,
-		ReadKeys:     pending.readKeys,
-		Elems:        pending.elems,
+		IsTxn:                true,
+		TxnAttemptID:         pending.attemptID,
+		StartTS:              pending.startTS,
+		CommitTS:             commitTS,
+		PrevCommitTS:         pending.commitTS,
+		ReadKeys:             pending.readKeys,
+		Elems:                pending.elems,
+		ObservedRouteVersion: pending.observedRoute.attemptRouteVersion(),
 	})
 	if dispErr == nil {
 		r.streamWaiters.Signal(key)
@@ -473,10 +488,10 @@ func (r *RedisServer) dispatchXAddReuse(
 		return "", false, dispErr
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		if len(pending.probeKey) == 0 {
-			return "", false, cockerrors.Wrap(dispErr, "redis xadd reuse: missing dedup probe key")
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, pending.attemptID, commitTS, pending.observedRoute.attemptRouteVersion())
+		if routeErr := r.ensureRedisReadFenceRouteStable(pending.observedRoute); routeErr != nil {
+			return "", false, errors.Join(kv.ErrTransactionOutcomeUnknown, routeErr)
 		}
-		landed, probeErr := r.store.CommittedVersionAt(ctx, pending.probeKey, commitTS)
 		if probeErr != nil {
 			// Whether this reuse applied is unknowable. Fail closed rather than
 			// recompute and risk a duplicate append.
@@ -495,6 +510,13 @@ func (r *RedisServer) dispatchXAddReuse(
 		pending.commitTS = commitTS
 	}
 	return "", false, cockerrors.WithStack(dispErr)
+}
+
+func (r *RedisServer) ensureXAddReuseReady(ctx context.Context, pending *reusableXAdd) error {
+	if err := r.ensureRedisReadFenceRouteStable(pending.observedRoute); err != nil {
+		return errors.Join(kv.ErrTransactionOutcomeUnknown, err)
+	}
+	return r.requireTxnAttemptCapability(ctx, pending.probeKey)
 }
 
 func redisTTLMillisExpired(ttlMs uint64) bool {
@@ -522,7 +544,9 @@ func (r *RedisServer) streamCleanupForExpiredRecreate(
 }
 
 func (r *RedisServer) xaddReadTimestamp(ctx context.Context, key []byte) (kv.ReadTimestamp, error) {
-	readTimestamp, err := r.beginTxnReadTimestamp(ctx, "redis xadd: begin read timestamp")
+	readTimestamp, err := r.beginCollectionWriteTimestamp(ctx, key,
+		redisTxnReadFenceRanges(key),
+		"redis xadd: begin read timestamp")
 	if err != nil {
 		return kv.ReadTimestamp{}, cockerrors.WithStack(err)
 	}

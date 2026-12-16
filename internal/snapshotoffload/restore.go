@@ -20,6 +20,9 @@ type RestoreOptions struct {
 	Manifest    *Manifest
 	DataDir     string
 	Peers       []etcdraftengine.Peer
+	// ApprovedCatalogPayloadSHA256 must come from a source independent of the
+	// downloaded manifest. It opts into ambiguous legacy catalog plaintext.
+	ApprovedCatalogPayloadSHA256 string
 
 	// ExpectGroupID is the Raft group the operator believes this data
 	// directory belongs to. Required.
@@ -97,13 +100,14 @@ func RestorePhysicalSnapshot(ctx context.Context, opts RestoreOptions) (*etcdraf
 	}
 	defer cleanup()
 	result, err := etcdraftengine.PreparePhysicalSnapshotRestore(etcdraftengine.PhysicalSnapshotRestoreOptions{
-		Context:               ctx,
-		InputFSMPath:          payloadPath,
-		DataDir:               opts.DataDir,
-		Index:                 manifest.SnapshotIndex,
-		Term:                  manifest.SnapshotTerm,
-		Peers:                 opts.Peers,
-		ExpectedPayloadSHA256: manifest.Payload.SHA256,
+		Context:                      ctx,
+		InputFSMPath:                 payloadPath,
+		DataDir:                      opts.DataDir,
+		Index:                        manifest.SnapshotIndex,
+		Term:                         manifest.SnapshotTerm,
+		Peers:                        opts.Peers,
+		ExpectedPayloadSHA256:        manifest.Payload.SHA256,
+		ApprovedCatalogPayloadSHA256: opts.ApprovedCatalogPayloadSHA256,
 	})
 	if err != nil {
 		return nil, errors.Wrap(err, "prepare physical snapshot restore")

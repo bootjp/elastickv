@@ -48,7 +48,7 @@ func testPipelineCapturedPrefixConfiguration(t *testing.T, v2 bool) {
 	restoredOld := &testStateMachine{}
 	token, err := decodeSnapshotToken(snapshot.GetData())
 	require.NoError(t, err)
-	require.NoError(t, openAndRestoreFSMSnapshot(restoredOld, fsmSnapPath(c.nodes[0].engine.fsmSnapDir, token.Index), token.CRC32C))
+	require.NoError(t, openAndRestoreFSMSnapshot(restoredOld, fsmSnapPath(c.nodes[0].engine.fsmSnapDir, token.Index), token.CRC32C, token.Index))
 	require.Equal(t, [][]byte{[]byte("old-owned-prefix")}, restoredOld.Applied())
 	for _, fsm := range c.fsms {
 		fsm.deferCapture.Store(false)

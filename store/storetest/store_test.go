@@ -22,5 +22,6 @@ func TestNewPebbleOptionsAndCleanup(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte("value"), got)
 	})
-	require.Panics(t, func() { _, _ = st.GetAt(context.Background(), []byte("key"), 1) }, "Pebble rejects reads after cleanup")
+	_, err := st.GetAt(context.Background(), []byte("key"), 1)
+	require.Error(t, err, "Pebble rejects reads after cleanup")
 }

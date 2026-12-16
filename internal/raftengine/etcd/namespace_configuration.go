@@ -17,6 +17,24 @@ func namespaceApplyMembers(state raftpb.ConfState) []uint64 {
 }
 
 func recordNamespaceConfiguration(fsm StateMachine, index uint64, state raftpb.ConfState) error {
+	return recordNamespaceConfigurationWithPromotion(fsm, index, state, nil)
+}
+
+func recordNamespaceConfigurationWithPromotion(fsm StateMachine, index uint64, state raftpb.ConfState,
+	promotion *raftengine.MVCCLearnerPromotionTransition,
+) error {
+	if promotion != nil {
+		aware, ok := fsm.(raftengine.MVCCLearnerPromotionStateMachine)
+		if !ok {
+			return errors.WithStack(errMVCCPromotionCertificate)
+		}
+		learners := append(slices.Clone(state.GetLearners()), state.GetLearnersNext()...)
+		return errors.WithStack(aware.RecordAppliedMVCCConfiguration(index, namespaceApplyMembers(state), learners, promotion))
+	}
+	if aware, ok := fsm.(raftengine.LearnerSnapshotConfigurationAware); ok {
+		learners := append(slices.Clone(state.GetLearners()), state.GetLearnersNext()...)
+		return errors.WithStack(aware.RecordAppliedConfigurationWithLearners(index, namespaceApplyMembers(state), learners))
+	}
 	if aware, ok := fsm.(raftengine.NamespaceConfigurationAware); ok {
 		return errors.WithStack(aware.RecordAppliedNamespaceConfiguration(index, namespaceApplyMembers(state)))
 	}

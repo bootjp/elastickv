@@ -13,7 +13,9 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent, st store.MVCCStore, cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport) (etcd.WALIdentity, error) {
+func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.Store, intent raftbootstrap.Intent,
+	st store.MVCCStore, cfg raftengine.FactoryConfig, transport *etcd.GRPCTransport, learner *etcd.WALIdentity,
+) (etcd.WALIdentity, error) {
 	identity, err := validateBootstrapStartup(config, intent, cfg)
 	if err != nil {
 		return identity, err
@@ -21,23 +23,41 @@ func bootstrapRuntimeIdentity(config *BootstrapPeerConfig, files *raftbootstrap.
 	if err := validateBootstrapStartupDependencies(files, st, transport); err != nil {
 		return identity, err
 	}
+	if learner != nil {
+		expected := *learner
+		if !matchesProtectedLearnerStartup(cfg, intent.Floor, identity, expected) {
+			return identity, errors.WithStack(raftbootstrap.ErrInconsistent)
+		}
+		return expected, validateBootstrapActivationRequest(config.Activation, expected)
+	}
+	return preparedBootstrapRuntimeIdentity(st, identity, intent.Floor, config.Activation)
+}
+
+func matchesProtectedLearnerStartup(cfg raftengine.FactoryConfig, floor raftbootstrap.Floor, known, expected etcd.WALIdentity) bool {
+	// Native startup checks the join flags against the authenticated MVCC WAL.
+	return !cfg.Bootstrap && floor.ActivationIndex != 0 &&
+		expected.Identity == known.Identity && expected.NodeID == known.NodeID && expected.BaselineDigest == known.BaselineDigest &&
+		expected.PreparationDigest != (raftbootstrap.Digest{})
+}
+
+func preparedBootstrapRuntimeIdentity(st store.MVCCStore, identity etcd.WALIdentity, floor raftbootstrap.Floor, activation []byte) (etcd.WALIdentity, error) {
 	metadata, ok := st.(store.RaftControlMetadataStore)
 	if !ok {
 		return identity, errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	prepared, err := kv.ReadPreparedBootstrapActivation(context.Background(), metadata, identity.Identity)
-	if errors.Is(err, store.ErrKeyNotFound) && intent.Floor.ActivationIndex != 0 {
+	if errors.Is(err, store.ErrKeyNotFound) && floor.ActivationIndex != 0 {
 		// Existing activated v1 WAL; native recovery still independently verifies P.
-		return identity, validateBootstrapActivationRequest(config.Activation, identity)
+		return identity, validateBootstrapActivationRequest(activation, identity)
 	}
 	if err != nil {
 		return identity, errors.WithStack(err)
 	}
 	identity.PreparationDigest = prepared.ManifestDigest
-	if err := ValidateRuntimePreparedBootstrapIdentity(prepared, identity, config.Activation); err != nil {
+	if err := ValidateRuntimePreparedBootstrapIdentity(prepared, identity, activation); err != nil {
 		return identity, err
 	}
-	return identity, validateBootstrapActivationRequest(config.Activation, identity)
+	return identity, validateBootstrapActivationRequest(activation, identity)
 }
 
 func ValidatePreparedBootstrapIdentity(prepared kv.PreparedBootstrapActivation, identity etcd.WALIdentity) error {

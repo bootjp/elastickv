@@ -343,6 +343,9 @@ func (f *kvFSM) sweepTxnDecisionGC(ctx context.Context, st txnDecisionGCFSMStore
 		return err
 	}
 	if err := st.StageTxnDecisionGCTombstones(ctx, cmd.Candidates); err != nil {
+		if errors.Is(err, store.ErrMVCCHistoryHeld) {
+			return errors.WithStack(errors.Mark(err, errTxnDecisionGCPending))
+		}
 		return errors.WithStack(err)
 	}
 	state.Cursor, state.Done = cmd.NextCursor, len(cmd.NextCursor) == 0

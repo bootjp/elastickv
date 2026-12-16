@@ -16,7 +16,7 @@ import (
 )
 
 const externalRestoreOriginFile = "external-restore-origin.json"
-const externalRestoreOriginVersion = 1
+const externalRestoreOriginVersion = 2
 const externalRestoreOriginMaxBytes = 4096
 const externalRestoreOriginPerm = 0o600
 
@@ -29,8 +29,9 @@ type externalRestoreOrigin struct {
 	Term    uint64 `json:"term"`
 	CRC32C  uint32 `json:"crc32c"`
 	// The entire FSM payload, including its header, excluding only the footer.
-	PayloadSHA256 string `json:"fsm_payload_sha256"`
-	Completed     bool   `json:"completed,omitempty"`
+	PayloadSHA256       string `json:"fsm_payload_sha256"`
+	PinnedPayloadDigest bool   `json:"pinned_payload_digest,omitempty"`
+	Completed           bool   `json:"completed,omitempty"`
 }
 
 func writeExternalRestoreOrigin(dir string, opts ExternalSnapshotRestoreOptions, crc uint32) error {
@@ -44,7 +45,8 @@ func writeExternalRestoreOrigin(dir string, opts ExternalSnapshotRestoreOptions,
 		return err
 	}
 	data, err := json.Marshal(externalRestoreOrigin{Version: externalRestoreOriginVersion,
-		Index: opts.Index, Term: opts.Term, CRC32C: crc, PayloadSHA256: digest})
+		Index: opts.Index, Term: opts.Term, CRC32C: crc, PayloadSHA256: digest,
+		PinnedPayloadDigest: opts.ApprovedCatalogPayloadSHA256 != ""})
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -86,10 +88,15 @@ func decodeExternalRestoreOrigin(data []byte) (*externalRestoreOrigin, error) {
 		return nil, errors.Wrap(ErrExternalSnapshotRestoreOrigin, err.Error())
 	}
 	digest, err := hex.DecodeString(marker.PayloadSHA256)
-	if err != nil || len(digest) != sha256.Size || marker.Version != externalRestoreOriginVersion || marker.Index == 0 || marker.Term == 0 {
+	if err != nil || !validExternalRestoreOrigin(marker, digest) {
 		return nil, errors.WithStack(ErrExternalSnapshotRestoreOrigin)
 	}
 	return &marker, nil
+}
+
+func validExternalRestoreOrigin(marker externalRestoreOrigin, digest []byte) bool {
+	return len(digest) == sha256.Size && (marker.Version == 1 || marker.Version == externalRestoreOriginVersion) &&
+		(marker.Version != 1 || !marker.PinnedPayloadDigest) && marker.Index != 0 && marker.Term != 0
 }
 
 func verifiedExternalRestorePayload(f *os.File, tokenCRC uint32) (string, int64, error) {
@@ -144,7 +151,8 @@ func restoreWithExternalOrigin(fsm StateMachine, snapshot raftpb.Snapshot, dir s
 		return 0, errors.WithStack(err)
 	}
 	if err := restorer.RestoreWithContext(context.Background(), io.LimitReader(f, size), raftengine.SnapshotRestoreOptions{
-		Origin: raftengine.SnapshotRestoreExternalRebase,
+		Origin:              raftengine.SnapshotRestoreExternalRebase,
+		PinnedPayloadDigest: marker.Version == 1 || marker.PinnedPayloadDigest,
 	}); err != nil {
 		return 0, errors.Wrap(err, "validate and restore external FSM snapshot")
 	}

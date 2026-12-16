@@ -45,7 +45,7 @@ func (d snapshotDiskPhase) purge() {
 		slog.Warn("failed to purge old snap files", "error", purgeErr)
 	}
 	walDir := filepath.Join(d.dataDir, walDirName)
-	if purgeErr := purgeOldWALFiles(walDir, d.maxWALFiles); purgeErr != nil {
+	if purgeErr := purgeWALAfterCheckpoint(d.persist, walDir, d.maxWALFiles); purgeErr != nil {
 		slog.Warn("failed to purge old wal files", "error", purgeErr)
 	}
 }

@@ -280,6 +280,7 @@ const (
 	splitJobListCursorJobIDOff     = splitJobListCursorTerminalOff + 8
 	splitJobListCursorEncodedBytes = splitJobListCursorJobIDOff + 8
 	SplitMigrationCapabilityV2     = "cap_migration_v2"
+	TxnAttemptCapabilityV1         = "cap_txn_attempt_receipt_v1"
 	splitMigrationCapabilityV2     = SplitMigrationCapabilityV2
 
 	splitPromotionDefaultMaxVersions = 1024
@@ -1037,11 +1038,11 @@ func (s *DistributionServer) StartSplitMigration(ctx context.Context, req *pb.St
 
 func (s *DistributionServer) GetSplitMigrationCapability(ctx context.Context, _ *pb.GetSplitMigrationCapabilityRequest) (*pb.GetSplitMigrationCapabilityResponse, error) {
 	if !s.splitMigrationCapabilityReady(ctx) {
-		return &pb.GetSplitMigrationCapabilityResponse{}, nil
+		return &pb.GetSplitMigrationCapabilityResponse{Capabilities: []string{TxnAttemptCapabilityV1}}, nil
 	}
 	return &pb.GetSplitMigrationCapabilityResponse{
 		MigrationCapable: true,
-		Capabilities:     []string{splitMigrationCapabilityV2},
+		Capabilities:     []string{splitMigrationCapabilityV2, TxnAttemptCapabilityV1},
 	}, nil
 }
 

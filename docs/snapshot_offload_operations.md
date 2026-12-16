@@ -212,6 +212,13 @@ elastickv-snapshot-offload restore \
 # 3. Repeat for every group the node hosts, then start it normally.
 ```
 
+Legacy catalog values can resemble encrypted values. If restore validation
+rejects such a value, obtain the payload SHA-256 from an independent trusted
+record and pass `--approve-catalog-payload-sha256=<verified digest>` on a fresh
+restore. The digest inside the downloaded manifest alone does not authorize
+the catalog exception. A previously prepared version-1 restore marker retains
+its original validation rule on restart.
+
 ### Every flag that names the target must name the SAME target
 
 `--manifest-key`, `--data-dir`, `--expect-group`, `--expect-source-cluster`

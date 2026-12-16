@@ -733,6 +733,24 @@ func (s *mvccStore) CommittedVersionAt(ctx context.Context, key []byte, commitTS
 	return i < len(vs) && vs[i].TS == commitTS, nil
 }
 
+func (s *mvccStore) CommittedValueAt(ctx context.Context, key []byte, commitTS uint64) ([]byte, bool, error) {
+	if staged := s.memoryEntryStore(ctx); staged != nil {
+		return staged.CommittedValueAt(ctx, key, commitTS)
+	}
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	v, ok := s.entryTreeGet(key)
+	if !ok {
+		return nil, false, nil
+	}
+	vs, _ := v.([]VersionedValue)
+	i := sort.Search(len(vs), func(i int) bool { return vs[i].TS >= commitTS })
+	if i == len(vs) || vs[i].TS != commitTS || vs[i].Tombstone {
+		return nil, false, nil
+	}
+	return bytes.Clone(vs[i].Value), true, nil
+}
+
 // ApplyMutationsRaft is provided to satisfy the MVCCStore interface. The
 // in-memory store has no WAL and therefore no sync-mode distinction; this
 // method delegates to ApplyMutations.
@@ -991,7 +1009,13 @@ func (s *mvccStore) Restore(r io.Reader) error {
 	return s.restoreSnapshot(r, nil)
 }
 
-func (s *mvccStore) restoreSnapshot(r io.Reader, validate func(*treemap.Map, mvccSnapshotMigrationMetadata) error) error {
+func (s *mvccStore) RestoreWithRaftSnapshotCommit(r io.Reader, commit func() error) error {
+	return s.restoreSnapshot(r, func(*treemap.Map, *mvccSnapshotMigrationMetadata) error {
+		return commit()
+	})
+}
+
+func (s *mvccStore) restoreSnapshot(r io.Reader, validate func(*treemap.Map, *mvccSnapshotMigrationMetadata) error) error {
 	br := bufio.NewReader(r)
 	streaming, err := isStreamingMVCCSnapshot(br)
 	if err != nil {
@@ -1312,7 +1336,7 @@ func mvccSnapshotTombstoneByte(tombstone bool) byte {
 	return 0
 }
 
-func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap.Map, mvccSnapshotMigrationMetadata) error) error {
+func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap.Map, *mvccSnapshotMigrationMetadata) error) error {
 	version, expected, err := readMVCCSnapshotHeader(r)
 	if err != nil {
 		return err
@@ -1330,7 +1354,7 @@ func (s *mvccStore) restoreStreamingSnapshot(r io.Reader, validate func(*treemap
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
 	if validate != nil {
-		if err := validate(tree, meta); err != nil {
+		if err := validate(tree, &meta); err != nil {
 			return err
 		}
 	}

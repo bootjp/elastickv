@@ -11,7 +11,7 @@ func stageSnapshotServingMetadata(batch *pebble.Batch, meta streamingMVCCRestore
 	if err := stageSnapshotOwnership(batch, meta.migrationOwnership); err != nil {
 		return err
 	}
-	if err := stageSnapshotPartitions(batch, meta.migrationPartitions); err != nil {
+	if err := pebbleLegacyKeys.stageSnapshotPartitions(batch, meta.migrationPartitions); err != nil {
 		return err
 	}
 	// Readiness has one raw row per job; publish it in the same batch.
@@ -34,32 +34,31 @@ func readSnapshotPartitions(r io.Reader, version uint32) (MigrationOwnershipPart
 	return decodeMigrationOwnershipPartitions(data)
 }
 
-func (s *pebbleStore) loadMigrationServingMetadata() ([]TargetStagedReadinessState, error) {
+func (s *pebbleStore) readMigrationServingMetadata() ([]TargetStagedReadinessState, migrationServingAdmissionIndex, error) {
 	readiness, err := s.loadPebbleTargetReadinessStatesFromDB()
 	if err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
 	if _, err := s.readMigrationRetiredJobs(); err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
 	ownership, err := s.readMigrationOwnership()
 	if err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
 	partitions, err := s.readMigrationOwnershipPartitions()
 	if err != nil {
-		return nil, err
+		return nil, migrationServingAdmissionIndex{}, err
 	}
-	s.migrationAdmission = buildMigrationServingAdmission(ownership, partitions)
-	return readiness, nil
+	return readiness, buildMigrationServingAdmission(ownership, partitions), nil
 }
 
-func stageSnapshotPartitions(batch *pebble.Batch, state MigrationOwnershipPartitionState) error {
+func (f pebbleKeyFormat) stageSnapshotPartitions(batch *pebble.Batch, state MigrationOwnershipPartitionState) error {
 	encoded, err := encodeMigrationOwnershipPartitions(state)
 	if err != nil {
 		return err
 	}
-	return errors.WithStack(batch.Set(migrationOwnershipPartitionMetaKey, encoded, nil))
+	return errors.WithStack(batch.Set(f.meta(migrationOwnershipPartitionMetaKey), encoded, nil))
 }
 
 func stageSnapshotOwnership(batch *pebble.Batch, states []MigrationOwnershipState) error {

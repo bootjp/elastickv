@@ -143,7 +143,7 @@ func TestTimedKEKUnwrapperCoversStartupPreflightUnwraps(t *testing.T) {
 	f := Flags{Enabled: true, SidecarPath: filepath.Join(t.TempDir(), encryption.SidecarFilename)}
 
 	obs := &countingKEKObserver{}
-	wrapper, err := loadKEKAndRunStartupGuards(f, obs)
+	wrapper, err := loadKEKAndRunStartupGuards(f, obs, nil)
 	require.NoError(t, err)
 	require.NotNil(t, wrapper)
 	require.Positive(t, obs.total(),

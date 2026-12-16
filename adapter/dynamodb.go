@@ -74,8 +74,6 @@ const (
 	dynamoGSIPrefix             = kv.DynamoGSIPrefix
 	dynamoScanPageLimit         = 1024
 	dynamoKeyEscapeByte         = byte(0x00)
-	dynamoKeyTerminatorByte     = byte(0x01)
-	dynamoKeyEscapedZeroByte    = byte(0xFF)
 	dynamoKeySegmentOverhead    = 2
 	dynamoOrderedKeyEncodingV2  = 2
 )
@@ -140,6 +138,9 @@ type DynamoDBServer struct {
 	// Set ELASTICKV_DYNAMODB_ONEPHASE_DEDUP=0 or pass
 	// WithDynamoOnePhaseTxnDedup(false) for an operator rollback.
 	onePhaseTxnDedup bool
+	// txnAttemptCapabilityGate checks the applied group marker before a V4
+	// transaction meta is emitted during a rolling upgrade.
+	txnAttemptCapabilityGate func(context.Context, []byte) error
 
 	// tableCleanups runs the cleanup of a deleted table's old generation
 	// (see launchDeletedTableCleanup) so Stop can join it, bounded, before
@@ -182,6 +183,15 @@ func WithDynamoDBLeaderMap(m map[string]string) DynamoDBServerOption {
 func WithDynamoOnePhaseTxnDedup(enabled bool) DynamoDBServerOption {
 	return func(server *DynamoDBServer) {
 		server.onePhaseTxnDedup = enabled
+	}
+}
+
+// WithDynamoTxnAttemptCapabilityGate checks whether the target group may
+// receive transaction-attempt receipts. Tests and embedded users that do not
+// configure a gate retain the existing V4-capable behavior.
+func WithDynamoTxnAttemptCapabilityGate(gate func(context.Context, []byte) error) DynamoDBServerOption {
+	return func(server *DynamoDBServer) {
+		server.txnAttemptCapabilityGate = gate
 	}
 }
 

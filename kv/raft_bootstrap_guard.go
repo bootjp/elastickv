@@ -31,6 +31,9 @@ func ParseGuardedBootstrapCommand(payload []byte) (raftbootstrap.GuardedCommand,
 func ValidateGuardedBootstrapInner(kind raftbootstrap.ControlKind, inner []byte) error {
 	switch kind {
 	case raftbootstrap.ControlReserve:
+		if _, matched, err := raftbootstrap.ParseProtectedLearnerIntent(inner); matched {
+			return errors.WithStack(err)
+		}
 		policy, err := raftbootstrap.ParsePolicyRecord(inner)
 		if err != nil || policy.Reservation == nil {
 			return errors.Join(ErrInvalidGuardedBootstrapInner, err)

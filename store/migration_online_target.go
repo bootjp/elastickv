@@ -160,6 +160,7 @@ func (s *pebbleStore) readOnlineMetadataLocked(key []byte, value any) error {
 	if err != nil {
 		return err
 	}
+	physical = s.keys.meta(physical)
 	encoded, closer, err := s.db.Get(physical)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return errors.WithStack(ErrKeyNotFound)
@@ -184,6 +185,7 @@ func (s *pebbleStore) stageOnlineMetadataBatch(batch *pebble.Batch, key []byte, 
 	if err != nil {
 		return err
 	}
+	physical = s.keys.meta(physical)
 	body, flags, err := s.encryptForKey(physical, encoded, 0, false)
 	if err != nil {
 		return err

@@ -154,7 +154,7 @@ func (s *pebbleStore) stageRedisIndexCandidate(reader pebble.Reader, batch *pebb
 		s.redisIndexTooLarge.Store(true)
 		return nil
 	}
-	key := encodeKey(RedisKeyIndexKey(name), redisIndexCandidateTS)
+	key := s.keys.point(RedisKeyIndexKey(name), redisIndexCandidateTS)
 	_, closer, err := reader.Get(key)
 	if err == nil {
 		return errors.WithStack(closer.Close())

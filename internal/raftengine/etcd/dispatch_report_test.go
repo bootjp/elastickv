@@ -41,7 +41,7 @@ func TestReportSuccessfulDispatchReportsSnapshotFinish(t *testing.T) {
 		closeCh:          make(chan struct{}),
 	}
 
-	e.reportSuccessfulDispatch(raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2)})
+	e.reportSnapshotDispatchSuccess(dispatchRequest{msg: raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2)}})
 
 	select {
 	case got := <-e.dispatchReportCh:
@@ -62,7 +62,7 @@ func TestReportSuccessfulDispatchWaitsForSnapshotFinishSlot(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		e.reportSuccessfulDispatch(raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2)})
+		e.reportSnapshotDispatchSuccess(dispatchRequest{msg: raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2)}})
 		close(done)
 	}()
 
@@ -89,7 +89,7 @@ func TestReportSuccessfulDispatchAbortsOnCloseWhenReportFull(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		e.reportSuccessfulDispatch(raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2)})
+		e.reportSnapshotDispatchSuccess(dispatchRequest{msg: raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2)}})
 		close(done)
 	}()
 
@@ -103,7 +103,7 @@ func TestReportSuccessfulDispatchIgnoresRegularMessage(t *testing.T) {
 		closeCh:          make(chan struct{}),
 	}
 
-	e.reportSuccessfulDispatch(raftpb.Message{Type: messageTypePtr(raftpb.MsgApp), To: uint64Ptr(2)})
+	e.reportSnapshotDispatchSuccess(dispatchRequest{msg: raftpb.Message{Type: messageTypePtr(raftpb.MsgApp), To: uint64Ptr(2)}})
 
 	select {
 	case got := <-e.dispatchReportCh:
