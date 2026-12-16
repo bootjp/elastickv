@@ -89,7 +89,7 @@ func (s *v4Staging) reserveHeader(ctx context.Context, st RaftControlMetadataSto
 
 func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStore, limits MigrationV4PageLimits) error {
 	reservationKey := s.key('r', 0)
-	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0), reservationKey} {
+	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0), reservationKey, s.key('t', 0)} {
 		if _, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {
 			return errors.Join(errV4Stream, err)
 		}
@@ -137,21 +137,27 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 	// Charge the complete update before staging its first record.
 	progressKey := s.key('n', 0)
 	pageKey := s.key('p', page.Sequence)
-	budget, err := v4AdmissionBudget(ctx, st, false)
+	// A reservation has the same key length and slot cost as a page. Only
+	// this bracket can exchange it for its next page, including after restart.
+	terminalKey := s.key('t', 0)
+	budget, hasReservation, err := pageAdmissionBudget(ctx, st, terminalKey, len(raw)+sha256.Size)
 	if err != nil {
 		return err
 	}
-	budget.add(len(pageKey), len(raw)+sha256.Size)
+	nextBytes := s.successorRecordBytes(page)
+	if nextBytes > 0 {
+		budget.add(len(terminalKey), nextBytes)
+	}
 	var directoryKey []byte
 	if len(page.OrderedEvents.Events) > 0 {
 		count++
 		directoryKey = s.directoryKey(count)
 		budget.add(len(directoryKey), v4SequenceBytes)
 	}
-	if err := budget.err(); err != nil {
+	if err := budget.stage(ctx, st); err != nil {
 		return err
 	}
-	if err := budget.stage(ctx, st); err != nil {
+	if err := stageTerminalReservation(ctx, st, terminalKey, nextBytes, hasReservation); err != nil {
 		return err
 	}
 	// Retain the independently supplied page digest with the canonical bytes.
@@ -161,6 +167,46 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 		return err
 	}
 	return stageV4PageProgress(ctx, st, progressKey, directoryKey, page.Sequence, count)
+}
+
+func pageAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, key []byte, recordBytes int) (v4ControlBudget, bool, error) {
+	reserved, err := readV4Metadata(ctx, st, key)
+	found := err == nil
+	if !found && !errors.Is(err, ErrKeyNotFound) {
+		return v4ControlBudget{}, false, err
+	}
+	budget, err := v4AdmissionBudgetWithCredit(ctx, st, false, int64(max(0, len(reserved)-recordBytes)))
+	if err != nil {
+		return budget, false, err
+	}
+	if found {
+		budget.remainingBytes += int64(len(reserved)) - int64(recordBytes)
+	} else {
+		budget.add(len(key), recordBytes)
+	}
+	return budget, found, nil
+}
+
+func stageTerminalReservation(ctx context.Context, st RaftControlMetadataStore, key []byte, size int, reserved bool) error {
+	if size > 0 {
+		return stageV4Metadata(ctx, st, key, make([]byte, size))
+	}
+	if !reserved {
+		return nil
+	}
+	return errors.Wrap(st.DeleteRaftControlMetadata(context.WithValue(ctx, v4MetadataScope{}, true), key), "consume migration v4 terminal page reservation")
+}
+
+func (s *v4Staging) successorRecordBytes(page *v4.Page) int {
+	if page.NextCursor == nil {
+		return 0
+	}
+	emptyDigest := sha256.Sum256(nil)
+	terminal := v4.Page{
+		HeaderDigest: s.headerDigest[:], Sequence: page.Sequence + 1, PriorCursor: page.NextCursor,
+		Terminal: true, EventDigest: emptyDigest[:], OrderedEvents: &v4.Events{},
+	}
+	return sha256.Size + s.codec.PageSize(&terminal)
 }
 
 func stageV4PageProgress(ctx context.Context, st RaftControlMetadataStore, progressKey, directoryKey []byte, sequence, count uint64) error {
