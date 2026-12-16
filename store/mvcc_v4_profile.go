@@ -17,7 +17,19 @@ import (
 type MigrationV4PageEvidence struct {
 	Digest  [sha256.Size]byte
 	Skipped []*v4.Cursor
+	// SkippedKinds, when supplied, authenticates the value kind at each
+	// corresponding Skipped position. A split base/delta route requires it.
+	SkippedKinds []MigrationV4SkippedKind
 }
+
+type MigrationV4SkippedKind uint8
+
+const (
+	MigrationV4SkipUnspecified MigrationV4SkippedKind = iota
+	MigrationV4SkipBaseValue
+	MigrationV4SkipDeltaValue
+	MigrationV4SkipTombstone
+)
 
 type v4SourcePageEvidence func(context.Context, [sha256.Size]byte, uint64, MigrationV4PageLimits) (MigrationV4PageEvidence, error)
 
@@ -80,12 +92,33 @@ func (s *v4Staging) readProfile(ctx context.Context, st RaftControlMetadataStore
 	return limits, nil
 }
 
-func (s *v4Staging) verifyScanPositions(page *v4.Page, skipped []*v4.Cursor, limits MigrationV4PageLimits) error {
+func (s *v4Staging) validateSkipped(evidence MigrationV4PageEvidence) error {
+	skipped, kinds := evidence.Skipped, evidence.SkippedKinds
+	if kinds != nil && len(kinds) != len(skipped) {
+		return errV4Stream
+	}
+	for i, cursor := range skipped {
+		kind := MigrationV4SkipUnspecified
+		if kinds != nil {
+			kind = kinds[i]
+		}
+		if !s.validSkippedPosition(cursor, kind) {
+			return errV4Stream
+		}
+	}
+	return nil
+}
+
+func (s *v4Staging) verifyScanPositions(page *v4.Page, evidence MigrationV4PageEvidence, limits MigrationV4PageLimits) error {
+	skipped := evidence.Skipped
 	events := page.OrderedEvents.Events
 	// decodeIncomingPage checks the actual wire bytes, including the cursor
 	// only when present. Charge all examined positions against scan limits.
 	if len(skipped) > limits.ScanRows-len(events) {
 		return ErrInvalidExportBudget
+	}
+	if err := s.validateSkipped(evidence); err != nil {
+		return err
 	}
 	remaining := limits.KeyBytes
 	cursor := page.PriorCursor
@@ -96,9 +129,6 @@ func (s *v4Staging) verifyScanPositions(page *v4.Page, skipped []*v4.Cursor, lim
 			events = events[1:]
 		} else {
 			next = skipped[0]
-			if !s.validSkippedPosition(next) {
-				return errV4Stream
-			}
 			skipped = skipped[1:]
 		}
 		if !s.advancesScan(cursor, next) {
@@ -120,12 +150,24 @@ func v4EventPrecedesSkipped(events []*v4.Event, skipped []*v4.Cursor) bool {
 	return len(skipped) == 0 || len(events) > 0 && v4PositionBefore(events[0].RawKey, events[0].OriginalTS, skipped[0].Key(), skipped[0].Timestamp())
 }
 
-func (s *v4Staging) validSkippedPosition(cursor *v4.Cursor) bool {
+func (s *v4Staging) validSkippedPosition(cursor *v4.Cursor, kind MigrationV4SkippedKind) bool {
 	if cursor == nil || !s.containsCursor(cursor) {
 		return false
 	}
 	base, delta, err := s.selectedRoutes(cursor.RawKey, cursor.OriginalTS)
-	return err == nil && !base && !delta
+	if err != nil {
+		return false
+	}
+	switch kind {
+	case MigrationV4SkipUnspecified, MigrationV4SkipTombstone:
+		return !base && !delta
+	case MigrationV4SkipBaseValue:
+		return !base
+	case MigrationV4SkipDeltaValue:
+		return !delta
+	default:
+		return false
+	}
 }
 
 func (s *v4Staging) advancesScan(cursor, next *v4.Cursor) bool {

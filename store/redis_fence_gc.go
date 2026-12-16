@@ -125,9 +125,9 @@ func WithRedisFenceGCOriginalCandidate(ctx context.Context, key []byte) context.
 // that these namespaces contain Redis fences, that old raw readers are
 // excluded, and that the group cannot migrate the data without its floor.
 func (s *pebbleStore) StageRedisFenceGC(ctx context.Context, cmd RedisFenceGCBatch) (RedisFenceGCProgress, error) {
-	scope := s.raftEntryScopeFrom(ctx)
-	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return RedisFenceGCProgress{}, errors.WithStack(ErrRaftControlScopeRequired)
+	scope, err := s.beginFenceGC(ctx)
+	if err != nil {
+		return RedisFenceGCProgress{}, err
 	}
 
 	progress, err := s.RedisFenceGCProgress(ctx)
@@ -629,6 +629,9 @@ func (s *pebbleStore) StageInheritedRedisFenceFloor(ctx context.Context, floor u
 	scope := s.raftEntryScopeFrom(ctx)
 	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
 		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
+	if err := scope.beginDataOperation(); err != nil {
+		return err
 	}
 	if floor == 0 || floor == math.MaxUint64 {
 		return errors.WithStack(ErrInvalidRedisFenceGCBatch)

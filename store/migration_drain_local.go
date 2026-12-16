@@ -28,6 +28,11 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 			return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory omits or contradicts a local import")
 		}
 	}
+	// Matching a bracket accounts for its import, but cleanup must also
+	// retire the local receipt before the target is drained.
+	if len(acks) != 0 {
+		return errors.Wrap(ErrMVCCHistoryNotDrained, "legacy target import receipt is still present")
+	}
 	if err := s.checkOnlineMigrationDrain(ctx, scope.batch, "source", closedMigrationDrainSource); err != nil {
 		return err
 	}

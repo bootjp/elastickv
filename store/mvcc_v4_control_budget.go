@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -51,23 +52,25 @@ const v4ControlBudgetBytes = 2 * v4SequenceBytes
 // a replicated reservation from a legacy measured ledger of the same size.
 const v4CertifiedBudget = uint64(1) << 63
 
-// Legacy streams refresh at creation and seal to account for unrelated
-// writes. All streams debit their ledger in the same entry as their records.
-func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, refresh bool) (v4ControlBudget, error) {
+// A measured ledger cannot account for unrelated writes between pages.
+func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, allowMissing bool) (v4ControlBudget, error) {
 	budget := newV4ControlBudget()
 	key := []byte(v4ControlBudgetKey)
 	raw, err := readV4Metadata(ctx, st, key)
 	if err == nil {
 		// A local refresh could reclaim space reserved on another member.
 		// All stream writers debit a certified ledger until the next attestation.
-		reuse, err := budget.loadLedger(raw, refresh)
+		reuse, err := budget.loadLedger(raw, true)
 		if err != nil || reuse {
 			return budget, err
 		}
-	} else if !refresh || !errors.Is(err, ErrKeyNotFound) {
+	} else if !allowMissing || !errors.Is(err, ErrKeyNotFound) {
 		return budget, err
 	}
 	budget.add(len(key), v4ControlBudgetBytes)
+	// Each replica may have its own signed probe, or none. Reserve the
+	// largest permitted record even before offline preparation.
+	budget.add(v4PreparedKeyBytes, raftbootstrap.MaxFileSize)
 	switch owner := st.(type) {
 	case *mvccStore:
 		err = budget.checkMemory(ctx, owner.memoryEntryScope(ctx).staged, key)
@@ -123,6 +126,21 @@ func (b v4ControlBudget) stage(ctx context.Context, st RaftControlMetadataStore)
 	return stageV4Metadata(ctx, st, []byte(v4ControlBudgetKey), raw)
 }
 
+const v4PreparedKeyBytes = len(baselinePreparedRawPrefix) - len(RaftControlMetadataPrefix) + len(raftbootstrap.UUID{}) + timestampSize
+const v4PreparedReservation = v4ControlFieldPairBytes + v4PreparedKeyBytes + raftbootstrap.MaxFileSize
+
+func (b *v4ControlBudget) countMeasured(key []byte, size int, prepared *bool) error {
+	if len(key) == v4PreparedKeyBytes && bytes.HasPrefix(key, []byte(baselinePreparedRawPrefix[len(RaftControlMetadataPrefix):])) {
+		if *prepared || size > raftbootstrap.MaxFileSize {
+			return ErrInvalidExportBudget
+		}
+		*prepared = true
+		return nil
+	}
+	b.add(len(key), size)
+	return b.err()
+}
+
 func (b *v4ControlBudget) checkPebble(ctx context.Context, s *pebbleStore, replacement []byte) (err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
@@ -136,6 +154,7 @@ func (b *v4ControlBudget) checkPebble(ctx context.Context, s *pebbleStore, repla
 		return errors.Wrap(err, "open control record iterator")
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
+	var prepared bool
 	for ok := iter.First(); ok; ok = iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return errors.Wrap(err, "count control records")
@@ -152,8 +171,7 @@ func (b *v4ControlBudget) checkPebble(ctx context.Context, s *pebbleStore, repla
 		if err != nil {
 			return err
 		}
-		b.add(len(key), len(plain))
-		if err := b.err(); err != nil {
+		if err := b.countMeasured(key, len(plain), &prepared); err != nil {
 			return err
 		}
 	}
@@ -161,12 +179,12 @@ func (b *v4ControlBudget) checkPebble(ctx context.Context, s *pebbleStore, repla
 }
 
 func (b *v4ControlBudget) checkMemory(ctx context.Context, s *mvccStore, replacement []byte) error {
+	var prepared bool
 	for key, value := range s.raftControl {
 		if _, overlaid := s.controlOverlay[key]; overlaid || key == string(replacement) {
 			continue
 		}
-		b.add(len(key), len(value))
-		if err := b.err(); err != nil {
+		if err := b.countMeasured([]byte(key), len(value), &prepared); err != nil {
 			return err
 		}
 	}
@@ -174,8 +192,7 @@ func (b *v4ControlBudget) checkMemory(ctx context.Context, s *mvccStore, replace
 		if change.removed || key == string(replacement) {
 			continue
 		}
-		b.add(len(key), len(change.value))
-		if err := b.err(); err != nil {
+		if err := b.countMeasured([]byte(key), len(change.value), &prepared); err != nil {
 			return err
 		}
 	}

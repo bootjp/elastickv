@@ -328,9 +328,9 @@ func (s *pebbleStore) legacyRedisPrefixProtected(ctx context.Context, reader peb
 // StageLegacyRedisFenceGC shares the normal GC tombstone and read floor. The
 // plan cursor is independent of the background scanner and commits with them.
 func (s *pebbleStore) StageLegacyRedisFenceGC(ctx context.Context, b LegacyRedisFenceBatch) (LegacyRedisFenceReceipt, error) {
-	scope := s.raftEntryScopeFrom(ctx)
-	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
-		return LegacyRedisFenceReceipt{}, errors.WithStack(ErrRaftControlScopeRequired)
+	scope, err := s.beginFenceGC(ctx)
+	if err != nil {
+		return LegacyRedisFenceReceipt{}, err
 	}
 	if err := s.validateLegacyRedisFenceBatch(b, scope.appliedIndex); err != nil {
 		return LegacyRedisFenceReceipt{}, err

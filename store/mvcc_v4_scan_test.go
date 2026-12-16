@@ -28,7 +28,7 @@ func TestV4ScanEvidence(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return s.verifyScanPositions(decoded, skipped, limits)
+		return s.verifyScanPositions(decoded, MigrationV4PageEvidence{Skipped: skipped}, limits)
 	}
 	c := &v4.Cursor{RawKey: []byte("skip"), OriginalTS: 10}
 	p := &v4.Page{NextCursor: c, OrderedEvents: &v4.Events{}}
@@ -43,4 +43,37 @@ func TestV4ScanEvidence(t *testing.T) {
 	require.ErrorIs(t, check(p, nil, 1, 1, 1), ErrInvalidExportBudget)
 	require.ErrorIs(t, check(p, []*v4.Cursor{c}, 2, 3, 0), ErrInvalidExportBudget)
 	require.NoError(t, check(p, []*v4.Cursor{c}, 2, 4, 0))
+}
+
+func TestV4SharedLegacyListSkipEvidence(t *testing.T) {
+	key := LegacyListMetaDeltaKey([]byte("z"), 9, 0)
+	cursor := &v4.Cursor{RawKey: key, OriginalTS: 9}
+	page := &v4.Page{NextCursor: cursor, OrderedEvents: &v4.Events{}}
+	limits := MigrationV4PageLimits{ScanRows: 1, KeyBytes: len(key)}
+	for _, tc := range []struct {
+		name, start, end string
+		owned, outside   MigrationV4SkippedKind
+	}{
+		{"base owned", "d", "e", MigrationV4SkipBaseValue, MigrationV4SkipDeltaValue},
+		{"delta owned", "z", "{", MigrationV4SkipDeltaValue, MigrationV4SkipBaseValue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &v4Staging{v4AliasProjection: &v4AliasProjection{
+				start: []byte(LegacyListMetaDeltaPrefix), end: PrefixScanEnd([]byte(LegacyListMetaDeltaPrefix)),
+				routeStart: []byte(tc.start), routeEnd: []byte(tc.end), floor: 5, cut: 30,
+			}}
+			check := func(kinds []MigrationV4SkippedKind) error {
+				return s.verifyScanPositions(page, MigrationV4PageEvidence{
+					Skipped: []*v4.Cursor{cursor}, SkippedKinds: kinds,
+				}, limits)
+			}
+			require.NoError(t, check([]MigrationV4SkippedKind{tc.outside}))
+			for _, kinds := range [][]MigrationV4SkippedKind{
+				nil, {}, {MigrationV4SkipUnspecified}, {tc.owned}, {MigrationV4SkipTombstone},
+				{tc.outside, tc.outside},
+			} {
+				require.ErrorIs(t, check(kinds), errV4Stream, "kinds %v", kinds)
+			}
+		})
+	}
 }
