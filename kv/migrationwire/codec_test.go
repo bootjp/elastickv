@@ -13,7 +13,7 @@ import (
 
 func TestDomainPagePreservesEmptyRouteKey(t *testing.T) {
 	page := &pb.MigrationV4Page{
-		NextCursor: &pb.MigrationV4Cursor{RawKey: []byte{}, OriginalTs: 1},
+		NextCursor:    &pb.MigrationV4Cursor{RawKey: []byte{}, OriginalTs: 1},
 		OrderedEvents: &pb.MigrationV4Events{Events: []*pb.MigrationV4Event{{RawKey: []byte{}, OriginalTs: 1}}},
 	}
 	var decoded pb.MigrationV4Page
