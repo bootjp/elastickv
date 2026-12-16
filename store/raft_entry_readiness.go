@@ -54,7 +54,7 @@ func (s *pebbleStore) stageEntryReadiness(ctx context.Context, sc *raftEntryScop
 	if err := s.checkMigrationNotRetiredLocked(state.JobID); err != nil {
 		return sc.fail(err)
 	}
-	if err := stageTargetReadinessGuard(sc.batch, state, 0, false); err != nil {
+	if err := s.keys.stageTargetReadinessGuard(sc.batch, state, 0, false); err != nil {
 		return sc.fail(err)
 	}
 	if err := stageEntryReadinessFloor(sc, state); err != nil {
@@ -88,12 +88,12 @@ func validateEntryReadiness(ctx context.Context, sc *raftEntryScope, state Targe
 
 func stageEntryReadinessFloor(sc *raftEntryScope, state TargetStagedReadinessState) error {
 	if state.Armed {
-		floors, err := readEntryMigrationFloors(sc.batch)
+		floors, err := sc.store.keys.readEntryMigrationFloors(sc.batch)
 		if err != nil {
 			return err
 		}
 		floors[state.JobID] = max(floors[state.JobID], state.MinWriteTSExclusive)
-		if err := sc.batch.Set(migrationHLCFloorMetaKeyBytes, encodeMigrationHLCFloors(floors), nil); err != nil {
+		if err := sc.batch.Set(sc.store.keys.meta(migrationHLCFloorMetaKeyBytes), encodeMigrationHLCFloors(floors), nil); err != nil {
 			return errors.WithStack(err)
 		}
 		sc.advance = true

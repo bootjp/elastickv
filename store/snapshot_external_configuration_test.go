@@ -35,6 +35,12 @@ func TestExternalSnapshotRebasesOnlyRaftLineageMetadata(t *testing.T) {
 					} else {
 						require.NoError(t, destination.Restore(bytes.NewReader(raw)))
 					}
+					_, activated, readErr := destination.ReadMVCCActivation(t.Context())
+					require.NoError(t, readErr)
+					require.False(t, activated)
+					logical, readErr := destination.ReadMVCCHistoryLogicalRules(t.Context())
+					require.NoError(t, readErr)
+					require.Equal(t, external, logical, "external rebase uses exact-version history before activation")
 					applied, present, readErr := destination.LastAppliedIndex()
 					require.NoError(t, readErr)
 					value, readErr := destination.GetAt(t.Context(), key, 30)

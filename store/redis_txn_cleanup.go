@@ -15,14 +15,14 @@ func (s *pebbleStore) ExactTxnCleanupRecord(ctx context.Context, key []byte) (_ 
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(key, math.MaxUint64), UpperBound: keyUpperBound(key),
+		LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key),
 	})
 	if err != nil {
 		return nil, 0, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, key)
+	version, found, err := s.keys.seekInternalRecordVersion(ctx, iter, key)
 	if err != nil || !found {
 		return nil, 0, err
 	}

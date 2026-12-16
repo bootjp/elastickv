@@ -33,7 +33,7 @@ type TxnDecisionGCState struct {
 	DrainStage   uint8
 	DrainedIndex uint64
 	RetiredIndex uint64
-	Cursor       []byte
+	Cursor       []byte // Replicated sweep position, including legacy physical cursors.
 	Done         bool
 }
 
@@ -134,25 +134,33 @@ type TxnDecisionGCPage struct {
 func (s *pebbleStore) PlanTxnDecisionGC(ctx context.Context, cursor []byte, floor uint64, physical bool) (page TxnDecisionGCPage, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return page, err
+	}
+	// Until activation, a v1 leader may run the legacy planner. Local
+	// reclamation always uses a separate, physical cursor.
+	if !physical && s.usesLogicalMVCCRules() {
+		return s.planLogicalTxnDecisionSweep(ctx, cursor, floor)
+	}
 	prefix := []byte(txnDecisionCommitPrefix)
-	if bytes.HasPrefix(cursor, []byte(txnDecisionRollbackPrefix)) {
+	if bytes.HasPrefix(cursor, s.keys.prefixStart([]byte(txnDecisionRollbackPrefix))) {
 		prefix = []byte(txnDecisionRollbackPrefix)
 	}
-	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
+	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: s.keys.prefixStart(prefix), UpperBound: keyUpperBound(s.keys.prefixStart(prefix))})
 	if err != nil {
 		return page, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	page, err = s.scanTxnDecisionGC(ctx, iter, cursor, floor, physical)
 	if len(page.Cursor) == 0 && bytes.Equal(prefix, []byte(txnDecisionCommitPrefix)) {
-		page.Cursor = []byte(txnDecisionRollbackPrefix)
+		page.Cursor = s.keys.prefixStart([]byte(txnDecisionRollbackPrefix))
 	}
 	return page, err
 }
 
 func (s *pebbleStore) scanTxnDecisionGC(ctx context.Context, iter *pebble.Iterator, cursor []byte, floor uint64, physical bool) (page TxnDecisionGCPage, err error) {
 	budget := txnDecisionGCCandidateBytes
-	for scanned, ok := 0, iter.SeekGE(cursor); ok; scanned, ok = scanned+1, iter.Next() {
+	for scanned, ok := 0, firstMaintenanceCursor(iter, cursor); ok; scanned, ok = scanned+1, iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return page, errors.WithStack(err)
 		}
@@ -178,7 +186,7 @@ func (s *pebbleStore) scanTxnDecisionGC(ctx context.Context, iter *pebble.Iterat
 }
 
 func (s *pebbleStore) txnDecisionCandidate(iter *pebble.Iterator, floor uint64, physical bool) (InternalRecordTombstone, error) {
-	key, version := decodeKeyView(iter.Key())
+	key, version := s.keys.decode(iter.Key())
 	candidate := InternalRecordTombstone{Key: key, CommitTS: version}
 	if !IsTxnDecisionGCCandidate(candidate, floor) {
 		return InternalRecordTombstone{}, nil
@@ -204,7 +212,7 @@ func (s *pebbleStore) matchesTxnDecisionRecord(iter *pebble.Iterator, version ui
 	if err != nil {
 		return false, err
 	}
-	key, _ := decodeKeyView(iter.Key())
+	key, _ := s.keys.decode(iter.Key())
 	return validTxnDecisionValue(key, plain, version, physical), nil
 }
 
@@ -226,6 +234,12 @@ func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidat
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
+		return err
+	}
 	for _, candidate := range candidates {
 		if err := s.stageTxnDecisionGCTombstone(ctx, scope.batch, candidate); err != nil {
 			return scope.fail(err)
@@ -236,14 +250,14 @@ func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidat
 
 func (s *pebbleStore) stageTxnDecisionGCTombstone(ctx context.Context, batch *pebble.Batch, candidate InternalRecordTombstone) (err error) {
 	iter, err := batch.NewIter(&pebble.IterOptions{
-		LowerBound: encodeKey(candidate.Key, math.MaxUint64), UpperBound: keyUpperBound(candidate.Key),
+		LowerBound: s.keys.versionStart(candidate.Key), UpperBound: s.keys.versionEnd(candidate.Key),
 	})
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	iter.First()
-	version, found, err := seekInternalRecordVersion(ctx, iter, candidate.Key)
+	version, found, err := s.keys.seekInternalRecordVersion(ctx, iter, candidate.Key)
 	if err != nil || !found || version != candidate.CommitTS {
 		return err
 	}
@@ -276,6 +290,12 @@ func (s *pebbleStore) ReclaimTxnDecisionGC(ctx context.Context, candidates []Int
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return TxnDecisionGCReclaimResult{}, err
+	}
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
+		return result, err
+	}
 
 	batch := s.db.NewBatch()
 	defer func() { err = errors.Join(err, errors.WithStack(batch.Close())) }()
@@ -305,7 +325,7 @@ func (s *pebbleStore) stageTxnDecisionGCReclaim(ctx context.Context, batch *pebb
 			result.Oversized++
 		}
 		if status == internalRecordHistoryDeferred {
-			result.ResumeCursor = encodeKey(candidate.Key, candidate.CommitTS)
+			result.ResumeCursor = s.keys.point(candidate.Key, candidate.CommitTS)
 			break
 		}
 	}

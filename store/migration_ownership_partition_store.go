@@ -8,7 +8,7 @@ import (
 )
 
 func (s *pebbleStore) readMigrationOwnershipPartitions() (MigrationOwnershipPartitionState, error) {
-	data, closer, err := s.db.Get(migrationOwnershipPartitionMetaKey)
+	data, closer, err := s.db.Get(s.keys.meta(migrationOwnershipPartitionMetaKey))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return MigrationOwnershipPartitionState{}, nil
 	}
@@ -142,6 +142,30 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	return s.ApplyMigrationOwnershipPartitionAfterOpen(ctx, t, index)
+
+}
+
+// Late receipt replay must never rewind the durable Raft watermark.
+func (s *pebbleStore) stagePartitionAppliedIndex(batch *pebble.Batch, index uint64) error {
+	persisted, err := readPebbleUint64(s.db, s.keys.meta(metaAppliedIndexBytes))
+	if err != nil {
+		return err
+	}
+	if index < persisted {
+		index = persisted
+	}
+	return setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), index)
+}
+
+var _ MigrationOwnershipPartitionStore = (*mvccStore)(nil)
+var _ MigrationOwnershipPartitionStore = (*pebbleStore)(nil)
+
+func (s *pebbleStore) ApplyMigrationOwnershipPartitionAfterOpen(ctx context.Context, t MigrationOwnershipPartitionTransition, index uint64) error {
+
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
@@ -163,7 +187,7 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := stageSnapshotPartitions(batch, updated); err != nil {
+	if err := s.keys.stageSnapshotPartitions(batch, updated); err != nil {
 		return err
 	}
 	if err := s.stagePartitionAppliedIndex(batch, index); err != nil {
@@ -177,18 +201,3 @@ func (s *pebbleStore) ApplyMigrationOwnershipPartition(ctx context.Context, t Mi
 	s.mtx.Unlock()
 	return nil
 }
-
-// Late receipt replay must never rewind the durable Raft watermark.
-func (s *pebbleStore) stagePartitionAppliedIndex(batch *pebble.Batch, index uint64) error {
-	persisted, err := readPebbleUint64(s.db, metaAppliedIndexBytes)
-	if err != nil {
-		return err
-	}
-	if index < persisted {
-		index = persisted
-	}
-	return setPebbleUint64InBatch(batch, metaAppliedIndexBytes, index)
-}
-
-var _ MigrationOwnershipPartitionStore = (*mvccStore)(nil)
-var _ MigrationOwnershipPartitionStore = (*pebbleStore)(nil)

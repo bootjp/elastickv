@@ -10,6 +10,7 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/stretchr/testify/require"
 )
 
 // encryptedStoreFixture wires a pebbleStore with a one-DEK keystore,
@@ -29,6 +30,25 @@ type encryptedStoreFixture struct {
 	keyID    uint32
 	keystore *encryption.Keystore
 	closed   bool
+}
+
+func TestEncryptedCommittedValueAtAuthenticatesHeader(t *testing.T) {
+	f := newEncryptedStoreFixture(t, 1)
+	reader, ok := f.mvcc.(ExactValueReader)
+	require.True(t, ok)
+	require.NoError(t, f.mvcc.PutAt(t.Context(), []byte("put"), []byte("value"), 10, 0))
+	value, found, err := reader.CommittedValueAt(t.Context(), []byte("put"), 10)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, []byte("value"), value)
+	f.tamperPebbleValue(t, []byte("put"), 10, func(raw []byte) []byte {
+		raw[0] ^= tombstoneMask
+		return raw
+	})
+	reader, ok = f.mvcc.(ExactValueReader)
+	require.True(t, ok)
+	_, _, err = reader.CommittedValueAt(t.Context(), []byte("put"), 10)
+	require.Error(t, err, "an unauthenticated header cannot prove a committed receipt")
 }
 
 func (f *encryptedStoreFixture) closeIfOpen(tb testing.TB) {

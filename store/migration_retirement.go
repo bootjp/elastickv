@@ -57,7 +57,7 @@ func decodeMigrationRetiredJobs(data []byte) (map[uint64]struct{}, bool) {
 }
 
 func (s *pebbleStore) readMigrationRetiredJobs() (map[uint64]struct{}, error) {
-	value, closer, err := s.db.Get(migrationRetiredMetaKeyBytes)
+	value, closer, err := s.db.Get(s.keys.meta(migrationRetiredMetaKeyBytes))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return make(map[uint64]struct{}), nil
 	}
@@ -93,6 +93,10 @@ func (s *mvccStore) MigrationRetired(_ context.Context, jobID uint64) (bool, err
 func (s *pebbleStore) MigrationRetired(_ context.Context, jobID uint64) (bool, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		var dbRecoveryZero0 bool
+		return dbRecoveryZero0, err
+	}
 	jobs, err := s.readMigrationRetiredJobs()
 	_, retired := jobs[jobID]
 	return retired, err

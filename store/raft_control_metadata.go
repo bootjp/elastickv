@@ -152,14 +152,14 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 		}
 		reader = scope.batch
 	}
-	value, closer, err := reader.Get(physical)
+	value, closer, err := reader.Get(s.keys.meta(physical))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, ErrKeyNotFound
 	}
 	if err != nil {
 		return nil, s.failControlRead(ctx, errors.WithStack(err))
 	}
-	decoded, err := s.decodeRaftControlValue(physical, value)
+	decoded, err := s.decodeRaftControlValue(s.keys.meta(physical), value)
 	err = errors.Join(err, errors.WithStack(closer.Close()))
 	if err != nil {
 		return nil, s.failControlRead(ctx, err)
@@ -218,6 +218,7 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
+	physical = s.keys.meta(physical)
 	if remove {
 		err = scope.batch.Delete(physical, nil)
 	} else {

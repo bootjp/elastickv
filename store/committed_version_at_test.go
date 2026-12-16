@@ -79,3 +79,19 @@ func TestCommittedVersionAt(t *testing.T) {
 	t.Parallel()
 	forEachMVCCStore(t, runCommittedVersionAtSuite)
 }
+
+func TestCommittedValueAtIgnoresReplicaRetentionFloor(t *testing.T) {
+	forEachMVCCStore(t, func(t *testing.T, newStore func(*testing.T) MVCCStore) {
+		st := newStore(t)
+		reader, ok := st.(ExactValueReader)
+		require.True(t, ok)
+		require.NoError(t, st.PutAt(t.Context(), []byte("!txn|attempt|receipt"), []byte("proof"), 20, 0))
+		require.NoError(t, st.Compact(t.Context(), 30))
+		_, err := st.GetAt(t.Context(), []byte("!txn|attempt|receipt"), 20)
+		require.ErrorIs(t, err, ErrReadTSCompacted)
+		value, found, err := reader.CommittedValueAt(t.Context(), []byte("!txn|attempt|receipt"), 20)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, []byte("proof"), value)
+	})
+}

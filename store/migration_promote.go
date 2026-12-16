@@ -183,6 +183,9 @@ func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsO
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if s.usesLogicalMVCCRules() {
+		return PromoteVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return PromoteVersionsResult{}, err
 	}
@@ -328,7 +331,7 @@ func (s *pebbleStore) readPebblePromotionState(jobID uint64) (PromotionState, bo
 }
 
 func (s *pebbleStore) readPebblePromotionStates() (map[uint64]PromotionState, error) {
-	val, closer, err := s.db.Get(migrationPromoteMetaKeyBytes)
+	val, closer, err := s.db.Get(s.keys.meta(migrationPromoteMetaKeyBytes))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
 			return make(map[uint64]PromotionState), nil
@@ -349,7 +352,7 @@ func (s *pebbleStore) stagePebblePromotionState(batch *pebble.Batch, jobID uint6
 		return err
 	}
 	states[jobID] = clonePromotionState(state)
-	return errors.WithStack(batch.Set(migrationPromoteMetaKeyBytes, encodeMigrationPromotionStates(states), nil))
+	return errors.WithStack(batch.Set(s.keys.meta(migrationPromoteMetaKeyBytes), encodeMigrationPromotionStates(states), nil))
 }
 
 func (s *pebbleStore) commitPebblePromoteVersions(
@@ -376,7 +379,7 @@ func (s *pebbleStore) commitPebblePromoteVersions(
 		return err
 	}
 	for _, version := range versions {
-		if err := batch.Delete(encodeKey(version.staged.Key, version.staged.CommitTS), nil); err != nil {
+		if err := batch.Delete(s.keys.point(version.staged.Key, version.staged.CommitTS), nil); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -386,7 +389,7 @@ func (s *pebbleStore) commitPebblePromoteVersions(
 		}
 	}
 	if appliedIndex > 0 {
-		if err := setPebbleUint64InBatch(batch, metaAppliedIndexBytes, appliedIndex); err != nil {
+		if err := setPebbleUint64InBatch(batch, s.keys.meta(metaAppliedIndexBytes), appliedIndex); err != nil {
 			return err
 		}
 	}
@@ -405,7 +408,7 @@ func (s *pebbleStore) commitPebblePromotionBatch(
 		if maxPromotedTS > newLastTS {
 			newLastTS = maxPromotedTS
 		}
-		if err := setPebbleUint64InBatch(batch, metaLastCommitTSBytes, newLastTS); err != nil {
+		if err := setPebbleUint64InBatch(batch, s.keys.meta(metaLastCommitTSBytes), newLastTS); err != nil {
 			return err
 		}
 		if err := batch.Commit(writeOpts); err != nil {

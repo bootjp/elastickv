@@ -51,6 +51,7 @@ func IsApplyVerdict(err error) bool {
 	return errors.Is(err, ErrWriteConflict) ||
 		errors.Is(err, ErrUnknownOp) ||
 		errors.Is(err, ErrValueTooLarge) ||
+		errors.Is(err, ErrMVCCReclaimedVersion) ||
 		errors.Is(err, errMVCCMetadataKeyCollision)
 }
 
@@ -87,12 +88,13 @@ type raftEntryScope struct {
 	// touched records that at least one request staged or observed
 	// something, so an entry whose every request failed validation commits
 	// nothing, as the per-request path does.
-	touched     bool
-	dataTouched bool
-	forceSync   bool
-	controlOnly bool
-	readiness   map[uint64]TargetStagedReadinessState
-	capture     *migrationCaptureCollector
+	touched             bool
+	dataTouched         bool
+	forceSync           bool
+	mvccActivationIndex uint64
+	controlOnly         bool
+	readiness           map[uint64]TargetStagedReadinessState
+	capture             *migrationCaptureCollector
 	// failed is the first staging error; once set, every later staging call
 	// and the commit return it, so a partially staged request can never
 	// land.
@@ -200,7 +202,10 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	scope := s.newRaftEntryScope(appliedIndex)
+	scope, err := s.newRaftEntryScope(appliedIndex)
+	if err != nil {
+		return err
+	}
 	scope.controlOnly = controlOnly
 	defer func() { _ = scope.batch.Close() }()
 
@@ -216,15 +221,18 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	return s.commitRaftEntryScope(scope)
 }
 
-func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) *raftEntryScope {
+func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, err
+	}
 	return &raftEntryScope{
 		store:        s,
 		db:           s.db,
 		batch:        s.db.NewIndexedBatch(),
 		appliedIndex: appliedIndex,
-	}
+	}, nil
 }
 
 // commitRaftEntryScope writes the entry's lastCommitTS and applied index
@@ -237,6 +245,9 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return errors.WithStack(ErrRaftEntryStoreSwapped)
 	}
@@ -276,6 +287,9 @@ func (sc *raftEntryScope) canCommitWithoutMetadataLock(watermark uint64) bool {
 }
 
 func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS uint64) {
+	if scope.mvccActivationIndex != 0 {
+		s.mvccActivationIndex.Store(scope.mvccActivationIndex)
+	}
 	if scope.advance {
 		s.updateLastCommitTS(newLastTS)
 	}
@@ -300,14 +314,11 @@ func (s *pebbleStore) validateRaftControlIndex(scope *raftEntryScope) error {
 
 func stageRaftEntryCommitMetadata(scope *raftEntryScope, lastTS uint64) error {
 	if scope.advance {
-		if err := setPebbleUint64InBatch(scope.batch, metaLastCommitTSBytes, lastTS); err != nil {
+		if err := setPebbleUint64InBatch(scope.batch, scope.store.keys.meta(metaLastCommitTSBytes), lastTS); err != nil {
 			return err
 		}
 	}
-	if scope.appliedIndex != 0 {
-		return setPebbleUint64InBatch(scope.batch, metaAppliedIndexBytes, scope.appliedIndex)
-	}
-	return nil
+	return scope.store.keys.stageAppliedIndex(scope.batch, scope.appliedIndex)
 }
 
 // stageMutationsInRaftEntry is ApplyMutationsRaftAt inside a Raft entry
@@ -324,6 +335,9 @@ func (s *pebbleStore) stageMutationsInRaftEntryWithFence(ctx context.Context, sc
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
@@ -385,6 +399,9 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
@@ -445,11 +462,14 @@ func (s *pebbleStore) stagePrefixDeletesInRaftEntry(scope *raftEntryScope, delet
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
 
-	iter, err := newDeletePrefixesIteratorWith(scope.batch, deletes)
+	iter, err := s.newDeletePrefixesIteratorWith(scope.batch, deletes)
 	if err != nil {
 		return scope.fail(errors.WithStack(err))
 	}
