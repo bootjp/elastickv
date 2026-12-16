@@ -33,6 +33,8 @@ type DistributionServer struct {
 	coordinator                 kv.Coordinator
 	timestampAllocator          kv.TSOAllocator
 	readTracker                 *kv.ActiveTimestampTracker
+	v4Participant               V4ParticipantResolver
+	lastSplitJob                uint64
 	watchInterval               time.Duration
 	watchLeader                 func() bool
 	tsoActivationGate           func(cutover, phaseD bool) error
@@ -399,13 +401,22 @@ func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, e
 	if err != nil {
 		return false, splitJobCatalogStatusError(err)
 	}
-	if job, ok := nextRunnableSplitJob(jobs); ok {
+	if job, ok := s.nextSplitRunnerJob(jobs); ok {
 		return s.runSplitJobRunnerJob(ctx, job)
 	}
 	return false, s.gcSplitJobHistory(ctx, jobs, time.Now())
 }
 
 func (s *DistributionServer) runSplitJobRunnerJob(ctx context.Context, job distribution.SplitJob) (bool, error) {
+	s.mu.Lock()
+	s.lastSplitJob = job.JobID
+	s.mu.Unlock()
+	if job.V4Attempt != [32]byte{} {
+		return false, s.reconcileV4Prepare(ctx, job)
+	}
+	if err := s.checkLegacySplit(ctx, job); err != nil {
+		return false, err
+	}
 	if err := s.verifySplitJobCleanupDispatch(ctx, job); err != nil {
 		return false, err
 	}
@@ -1850,6 +1861,10 @@ func (s *DistributionServer) updateSplitJobViaCoordinator(
 	if err != nil {
 		return splitJobCatalogStatusError(err)
 	}
+	keys, err := s.catalog.SplitJobUpdateReadKeys(ctx, expected, next, readTS)
+	if err != nil {
+		return splitJobCatalogStatusError(err)
+	}
 	if distribution.SplitJobsEquivalent(expected, next) {
 		return nil
 	}
@@ -1866,7 +1881,7 @@ func (s *DistributionServer) updateSplitJobViaCoordinator(
 		}},
 		IsTxn:    true,
 		StartTS:  readTS,
-		ReadKeys: [][]byte{key},
+		ReadKeys: keys,
 	}); err != nil {
 		return splitJobCoordinatorStatusError(err)
 	}

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -15,6 +16,7 @@ func TestMigrationV4PrepareCatalog(t *testing.T) {
 	ctx := t.Context()
 	p := v4OpenFixture(t)
 	j, r := p.Job, p.Route
+	j.V4Attempt = [32]byte{1}
 	db := store.NewMVCCStore()
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	catalog := distribution.NewCatalogStore(db)
@@ -44,6 +46,11 @@ func TestMigrationV4PrepareCatalog(t *testing.T) {
 		OwnershipGeneration: "0123456789abcdef", Profile: store.MigrationV4PageLimits{ScanRows: 10, Rows: 8, KeyBytes: 128, Bytes: 1024},
 	}
 	copy(d.ChildHash[:], p.Binding.RouteHash)
+	other := d
+	other.Attempt[0]++
+	_, err = preparePairOperation(cut, other)
+	require.ErrorIs(t, err, distribution.ErrCatalogSplitJobConflict)
+	checkRunnerPartialPrepare(t, db, catalog, j)
 	op, err := preparePairOperation(cut, d)
 	require.NoError(t, err)
 	require.True(t, op.IsTxn)
@@ -97,4 +104,45 @@ func checkPrepareCatalogPin(t *testing.T, db store.MVCCStore, catalog *distribut
 	require.Error(t, err)
 	require.Equal(t, idle, s.readTracker.Oldest())
 	require.Equal(t, 2, coord.reads)
+}
+
+type incompleteV4Participant struct{ reads []uint64 }
+
+func (p *incompleteV4Participant) ReadV4PreparedCut(_ context.Context, id raftbootstrap.Identity, _ uint64) (store.V4PreparedCut, error) {
+	p.reads = append(p.reads, id.Group)
+	if len(p.reads) == 2 {
+		return store.V4PreparedCut{}, context.DeadlineExceeded
+	}
+	return store.V4PreparedCut{}, nil
+}
+
+func checkRunnerPartialPrepare(t *testing.T, db store.MVCCStore, catalog *distribution.CatalogStore, job distribution.SplitJob) {
+	t.Helper()
+	coord := &ownershipCatalogCoordinator{distributionCoordinatorStub: newDistributionCoordinatorStub(db, true)}
+	s := &DistributionServer{catalog: catalog, coordinator: coord, readTracker: kv.NewActiveTimestampTracker()}
+	probe := new(incompleteV4Participant)
+	WithV4Participants(func(group uint64) (raftbootstrap.Identity, store.V4PreparedReader, error) {
+		return raftbootstrap.Identity{Cluster: raftbootstrap.UUID{1}, Group: group}, probe, nil
+	})(s)
+	stale := job
+	stale.V4Attempt[0]++
+	_, err := s.runSplitJobRunnerJob(t.Context(), stale)
+	require.ErrorIs(t, err, distribution.ErrCatalogSplitJobConflict)
+	require.Empty(t, probe.reads)
+	before := db.LastCommitTS()
+	_, err = s.runSplitJobRunnerJob(t.Context(), job)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, []uint64{job.SourceGroupID, job.TargetGroupID}, probe.reads)
+	require.Equal(t, before, db.LastCommitTS())
+	require.Empty(t, s.splitJobFailures)
+	later := job
+	later.JobID++
+	jobs := []distribution.SplitJob{job, later}
+	next, ok := s.nextSplitRunnerJob(jobs)
+	require.True(t, ok)
+	require.Equal(t, later.JobID, next.JobID)
+	s.lastSplitJob = later.JobID
+	next, ok = s.nextSplitRunnerJob(jobs)
+	require.True(t, ok)
+	require.Equal(t, job.JobID, next.JobID)
 }

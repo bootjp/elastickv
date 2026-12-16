@@ -1,0 +1,100 @@
+package adapter
+
+import (
+	"context"
+	"time"
+
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
+)
+
+const v4PrepareReadTimeout = 5 * time.Second
+
+// V4ParticipantResolver resolves the native identity independently of the job.
+// Its reader must cross a group applied-read barrier before opening each cut.
+type V4ParticipantResolver func(uint64) (raftbootstrap.Identity, store.V4PreparedReader, error)
+
+func WithV4Participants(resolve V4ParticipantResolver) DistributionServerOption {
+	return func(s *DistributionServer) { s.v4Participant = resolve }
+}
+
+func (s *DistributionServer) readV4Participant(ctx context.Context, group, job uint64) (store.V4PreparedCut, error) {
+	id, reader, err := s.v4Participant(group)
+	if err != nil || reader == nil || id.Group != group || id.Cluster == (raftbootstrap.UUID{}) {
+		return store.V4PreparedCut{}, errors.Join(errV4Authority, err)
+	}
+	cut, err := reader.ReadV4PreparedCut(ctx, id, job)
+	return cut, errors.Wrapf(err, "read V4 participant %d", group)
+}
+
+// Resume after the last dispatched job, then wrap to the start. The cursor is a
+// scheduling hint only and does not participate in migration authority.
+func (s *DistributionServer) nextSplitRunnerJob(jobs []distribution.SplitJob) (distribution.SplitJob, bool) {
+	s.mu.Lock()
+	after := s.lastSplitJob
+	s.mu.Unlock()
+	for i, j := range jobs {
+		if j.JobID == after {
+			if next, ok := nextRunnableSplitJob(jobs[i+1:]); ok {
+				return next, true
+			}
+			break
+		}
+	}
+	return nextRunnableSplitJob(jobs)
+}
+
+func (s *DistributionServer) checkLegacySplit(ctx context.Context, job distribution.SplitJob) error {
+	if _, keyed := s.coordinator.(catalogAppliedReader); !keyed {
+		// A single-group coordinator has no keyed barrier.
+		if _, err := s.coordinator.LinearizableRead(ctx); err != nil {
+			return errors.WithStack(err)
+		}
+		ts := s.catalog.LatestCommitTS()
+		defer releaseReadPin(s.pinReadTS(ts))
+		return errors.WithStack(s.catalog.CheckLegacySplitAt(ctx, job, ts))
+	}
+	snapshot, release, err := s.loadCommittedMigrationPartitionCatalog(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return errors.WithStack(s.catalog.CheckLegacySplitAt(ctx, job, snapshot.ReadTS))
+}
+
+// A failed participant read must not consume the legacy failure budget or
+// trigger abandonment. Retry from the committed catalog on the next tick.
+func (s *DistributionServer) reconcileV4Prepare(ctx context.Context, job distribution.SplitJob) error {
+	ctx, cancel := context.WithTimeout(ctx, v4PrepareReadTimeout)
+	defer cancel()
+	if s.v4Participant == nil || job.Phase != distribution.SplitJobPhaseDeltaCopy || !job.PostFenceDrainCompleted {
+		return errors.WithStack(errV4Authority)
+	}
+	c, release, err := s.committedV4PrepareCut(ctx, job.JobID)
+	if err != nil {
+		return err
+	}
+	release()
+	if !distribution.SplitJobsEquivalent(c.Job, job) {
+		return errors.WithStack(distribution.ErrCatalogSplitJobConflict)
+	}
+	source, err := s.readV4Participant(ctx, job.SourceGroupID, job.JobID)
+	if err != nil {
+		return err
+	}
+	target, err := s.readV4Participant(ctx, job.TargetGroupID, job.JobID)
+	if err != nil {
+		return err
+	}
+	// Re-pin the root after both independent reads. An existing decision must
+	// match byte-for-byte, including the exact pair and the attempt.
+	if err := s.RecordV4PreparePair(ctx, job.JobID, job.V4Attempt, source, target); err != nil {
+		return err
+	}
+	if c.Decision != nil {
+		return errors.New("migration v4: prepare pair verified; indexed transfer authority required")
+	}
+	return nil
+}

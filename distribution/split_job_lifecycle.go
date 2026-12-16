@@ -51,6 +51,9 @@ func FailSplitJobState(job SplitJob, diagnostic string, nowMs int64) (SplitJob, 
 // BeginSplitJobAbandon records the durable ABANDONING witness before any
 // pre-CUTOVER cleanup side effect is removed.
 func BeginSplitJobAbandon(job SplitJob, nowMs int64) (SplitJob, error) {
+	if job.V4Attempt != [32]byte{} {
+		return SplitJob{}, errors.WithStack(ErrCatalogSplitJobCannotAbandon)
+	}
 	out := CloneSplitJob(job)
 	from, ok := splitJobAbandonFromPhase(out)
 	if !ok {

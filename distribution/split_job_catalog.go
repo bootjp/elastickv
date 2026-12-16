@@ -18,7 +18,8 @@ const (
 	catalogSplitJobPrefix        = "!dist|job|"
 	catalogSplitJobHistoryPrefix = "!dist|jobhist|"
 
-	catalogJobCodecVersion byte = 1
+	catalogJobCodecVersion   byte = 1
+	catalogV4JobCodecVersion byte = 4
 )
 
 var (
@@ -135,6 +136,9 @@ type SplitJobBracketProgress struct {
 
 // SplitJob is the durable default-group state for a range split migration.
 type SplitJob struct {
+	// A distinct envelope prevents old readers from dropping the attempt and
+	// resuming the legacy promotion protocol after a restart.
+	V4Attempt                        [32]byte
 	OnlineCaptureVersion             uint32
 	OnlineSequence                   uint64
 	OnlineSealSequence               uint64
@@ -273,12 +277,20 @@ func EncodeSplitJob(job SplitJob) ([]byte, error) {
 	if err != nil {
 		return nil, errors.Wrapf(ErrCatalogInvalidSplitJobRecord, "marshal split job: %v", err)
 	}
-	if len(body) > math.MaxInt-1 {
+	header := 1
+	if job.V4Attempt != [32]byte{} {
+		header += len(job.V4Attempt)
+	}
+	if len(body) > math.MaxInt-header {
 		return nil, errors.Wrap(ErrCatalogInvalidSplitJobRecord, "encoded split job exceeds maximum slice length")
 	}
-	out := make([]byte, len(body)+1)
+	out := make([]byte, len(body)+header)
 	out[0] = catalogJobCodecVersion
-	copy(out[1:], body)
+	if header > 1 {
+		out[0] = catalogV4JobCodecVersion
+		copy(out[1:header], job.V4Attempt[:])
+	}
+	copy(out[header:], body)
 	return out, nil
 }
 
@@ -287,17 +299,29 @@ func DecodeSplitJob(raw []byte) (SplitJob, error) {
 	if len(raw) < 1 {
 		return SplitJob{}, errors.WithStack(ErrCatalogInvalidSplitJobRecord)
 	}
-	if raw[0] != catalogJobCodecVersion {
+	var attempt [32]byte
+	body := raw[1:]
+	if raw[0] == catalogV4JobCodecVersion {
+		if len(body) <= len(attempt) {
+			return SplitJob{}, errors.WithStack(ErrCatalogInvalidSplitJobRecord)
+		}
+		copy(attempt[:], body)
+		if attempt == [32]byte{} {
+			return SplitJob{}, errors.WithStack(ErrCatalogInvalidSplitJobRecord)
+		}
+		body = body[len(attempt):]
+	} else if raw[0] != catalogJobCodecVersion {
 		return SplitJob{}, errors.Wrapf(ErrCatalogInvalidSplitJobRecord, "unsupported version %d", raw[0])
 	}
 	var msg pb.SplitJob
-	if err := gproto.Unmarshal(raw[1:], &msg); err != nil {
+	if err := gproto.Unmarshal(body, &msg); err != nil {
 		return SplitJob{}, errors.Wrapf(ErrCatalogInvalidSplitJobRecord, "unmarshal split job: %v", err)
 	}
 	job, err := splitJobFromProto(&msg)
 	if err != nil {
 		return SplitJob{}, err
 	}
+	job.V4Attempt = attempt
 	if err := validateSplitJob(job); err != nil {
 		return SplitJob{}, err
 	}
@@ -439,7 +463,11 @@ func (s *CatalogStore) SaveSplitJob(ctx context.Context, expected SplitJob, job 
 	if err != nil {
 		return err
 	}
-	return s.applySplitJobMutations(ctx, readTS, [][]byte{CatalogSplitJobKey(job.JobID)}, mutations)
+	keys, err := s.SplitJobUpdateReadKeys(ctx, expected, job, readTS)
+	if err != nil {
+		return err
+	}
+	return s.applySplitJobMutations(ctx, readTS, keys, mutations)
 }
 
 // MoveSplitJobToHistory moves a terminal split job from live state to history.
@@ -581,7 +609,14 @@ func NextSplitJobIDFloor(jobs []SplitJob) (uint64, error) {
 	return maxJobID + 1, nil
 }
 
+func (job SplitJob) validTransferProtocol() bool {
+	return job.V4Attempt == [32]byte{} || (job.OnlineCaptureVersion == 0 && job.SourceGroupID != 0 && job.SourceGroupID != job.TargetGroupID)
+}
+
 func validateSplitJob(job SplitJob) error {
+	if !job.validTransferProtocol() {
+		return errors.WithStack(ErrCatalogInvalidSplitJobRecord)
+	}
 	if job.JobID == 0 {
 		return errors.WithStack(ErrCatalogSplitJobIDRequired)
 	}
@@ -939,6 +974,7 @@ func splitJobLess(left, right SplitJob) bool {
 
 func CloneSplitJob(job SplitJob) SplitJob {
 	return SplitJob{
+		V4Attempt:            job.V4Attempt,
 		OnlineCaptureVersion: job.OnlineCaptureVersion, OnlineSequence: job.OnlineSequence, OnlineSealSequence: job.OnlineSealSequence, OnlineManifest: CloneBytes(job.OnlineManifest),
 		TransferPreflightVersion:         job.TransferPreflightVersion,
 		TransferPreflightTS:              job.TransferPreflightTS,

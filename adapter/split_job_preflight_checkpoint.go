@@ -37,7 +37,12 @@ func (s *DistributionServer) writeSplitPreflightJob(ctx context.Context, expecte
 		return splitJobCatalogStatusError(err)
 	}
 	key := distribution.CatalogSplitJobKey(expected.JobID)
-	_, err = s.coordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: encoded}}, IsTxn: true, StartTS: readTS, ReadKeys: [][]byte{key, distribution.CatalogVersionKey(), distribution.CatalogRouteKey(pass.route.RouteID)}})
+	keys, err := s.catalog.SplitJobUpdateReadKeys(ctx, current, next, readTS)
+	if err != nil {
+		return splitJobCatalogStatusError(err)
+	}
+	keys = append(keys, distribution.CatalogVersionKey(), distribution.CatalogRouteKey(pass.route.RouteID))
+	_, err = s.coordinator.Dispatch(ctx, &kv.OperationGroup[kv.OP]{Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: encoded}}, IsTxn: true, StartTS: readTS, ReadKeys: keys})
 	if err != nil {
 		return splitJobCoordinatorStatusError(err)
 	}

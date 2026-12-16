@@ -51,12 +51,44 @@ func (s *CatalogStore) ReadV4PrepareCutAt(ctx context.Context, jobID, ts uint64)
 	return s.readFencedV4Job(ctx, job, ts)
 }
 
+// SplitJobUpdateReadKeys fences abandonment against concurrent PREPARE.
+func (s *CatalogStore) SplitJobUpdateReadKeys(ctx context.Context, expected, next SplitJob, ts uint64) ([][]byte, error) {
+	if expected.JobID != next.JobID || expected.V4Attempt != next.V4Attempt {
+		return nil, errors.WithStack(ErrCatalogSplitJobConflict)
+	}
+	keys := [][]byte{CatalogSplitJobKey(expected.JobID)}
+	if next.Phase == SplitJobPhaseAbandoning {
+		if err := s.CheckLegacySplitAt(ctx, expected, ts); err != nil {
+			return nil, err
+		}
+		keys = append(keys, CatalogV4PrepareKey(expected.JobID))
+	}
+	return keys, nil
+}
+
+// CheckLegacySplitAt rejects a pre-envelope job with a separate V4 decision.
+// Even an unreadable decision is not proof that legacy dispatch is safe.
+func (s *CatalogStore) CheckLegacySplitAt(ctx context.Context, expected SplitJob, ts uint64) error {
+	if ts == 0 || expected.V4Attempt != [32]byte{} {
+		return errors.WithStack(ErrCatalogSplitJobConflict)
+	}
+	job, found, err := s.liveSplitJobAt(ctx, expected.JobID, ts)
+	if err != nil || !found || !SplitJobsEquivalent(job, expected) {
+		return errors.Join(ErrCatalogSplitJobConflict, err)
+	}
+	_, err = s.store.GetAt(ctx, CatalogV4PrepareKey(job.JobID), ts)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return nil
+	}
+	return errors.Join(ErrCatalogSplitJobConflict, err)
+}
+
 func (s *CatalogStore) readFencedV4Job(ctx context.Context, job SplitJob, ts uint64) (V4PrepareCut, error) {
 	version, err := s.versionAt(ctx, ts)
 	if err != nil {
 		return V4PrepareCut{}, err
 	}
-	if version == 0 || job.FenceCatalogVersion != version || job.Phase != SplitJobPhaseDeltaCopy ||
+	if job.V4Attempt == [32]byte{} || version == 0 || job.FenceCatalogVersion != version || job.Phase != SplitJobPhaseDeltaCopy ||
 		!job.PostFenceDrainCompleted || job.FenceTS == 0 || job.WorkingSourceRouteID == 0 {
 		return V4PrepareCut{}, errors.WithStack(ErrCatalogSplitJobConflict)
 	}
@@ -108,10 +140,14 @@ func (c V4PrepareCut) fenced() bool {
 func validV4End(end []byte) bool { return end == nil || len(end) != 0 }
 
 func (c V4PrepareCut) matches(d store.V4PrepareDecision) bool {
-	j, r := c.Job, c.Route
-	return d.JobID == j.JobID && d.CatalogVersion == j.FenceCatalogVersion && d.Cut == j.FenceTS &&
-		d.Source.Group == j.SourceGroupID && d.Target.Group == j.TargetGroupID &&
-		d.ParentRouteID == r.ParentRouteID && d.ChildRouteID == r.RouteID &&
+	j := c.Job
+	return d.Attempt == j.V4Attempt && d.JobID == j.JobID && d.CatalogVersion == j.FenceCatalogVersion && d.Cut == j.FenceTS &&
+		d.Source.Group == j.SourceGroupID && d.Target.Group == j.TargetGroupID && c.matchesChild(d)
+}
+
+func (c V4PrepareCut) matchesChild(d store.V4PrepareDecision) bool {
+	r := c.Route
+	return d.ParentRouteID == r.ParentRouteID && d.ChildRouteID == r.RouteID &&
 		bytes.Equal(d.ChildStart, r.Start) && bytes.Equal(d.ChildEnd, r.End) && (d.ChildEnd == nil) == (r.End == nil)
 }
 
