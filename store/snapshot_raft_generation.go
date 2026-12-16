@@ -482,7 +482,7 @@ func (s *pebbleStore) exchangeClosedStore(candidate string) error {
 }
 
 // SetSnapshotCandidateGenerationStamp replaces the initial stamp after
-// Raft authenticates the encryption state produced by the committed tail.
+// Raft authenticates the WAL boundary or encryption state of the candidate.
 func SetSnapshotCandidateGenerationStamp(st MVCCStore, stamp []byte) error {
 	s, ok := st.(*pebbleStore)
 	if !ok || s.snapshotTailStamp == nil || len(stamp) == 0 {

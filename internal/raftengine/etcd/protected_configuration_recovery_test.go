@@ -260,7 +260,7 @@ func TestReceivedCandidateRejectsConfigurationBelowCurrentBeforeExchange(t *test
 	e.configIndex.Store(10)
 	snapshot := raftTestSnapshot(20, 2, []uint64{1}, []byte("candidate"))
 	var base uint64
-	err := e.applyReceivedCandidateTail(candidate, etcdraft.Ready{Snapshot: &snapshot}, nil, &base)
+	err := e.applyReceivedCandidateTail(candidate, etcdraft.Ready{Snapshot: &snapshot}, nil, &base, e.peers)
 	require.ErrorContains(t, err, "protected base configuration proof")
 }
 

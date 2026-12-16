@@ -175,11 +175,11 @@ func (pass splitPreflightPass) advance(ctx context.Context, job *distribution.Sp
 		MaxPages: 1, KeyFamily: bracket.Family, ExcludeKnownInternal: bracket.ExcludeKnownInternal, ExcludePrefixes: bracket.ExcludePrefixes,
 	})
 	if err != nil {
-		return 0, errors.WithStack(migrationSourceExportError(err))
+		return restartSplitPreflightOnOrderChange(job, index, progress, err)
 	}
 	resp, err := stream.Recv()
 	if err != nil {
-		return 0, errors.WithStack(migrationSourceExportError(err))
+		return restartSplitPreflightOnOrderChange(job, index, progress, err)
 	}
 	if !resp.GetDone() && (len(resp.GetNextCursor()) == 0 || bytes.Equal(progress.Cursor, resp.GetNextCursor())) {
 		return 0, errors.New("migration preflight cursor did not progress")
@@ -198,6 +198,15 @@ func (pass splitPreflightPass) advance(ctx context.Context, job *distribution.Sp
 	progress.AcceptedRows += uint64(len(resp.GetVersions()))
 	job.TransferPreflightProgress[index] = progress
 	return migrationExportPagePayloadBytes(resp), nil
+}
+
+func restartSplitPreflightOnOrderChange(job *distribution.SplitJob, index int, progress distribution.SplitJobBracketProgress, err error) (int, error) {
+	if migrationSourceExportOrderChanged(err) && len(progress.Cursor) != 0 {
+		job.TransferPreflightProgress[index].Cursor = nil
+		job.TransferPreflightProgress[index].Done = false
+		return 0, nil
+	}
+	return 0, errors.WithStack(migrationSourceExportError(err))
 }
 
 func (s *DistributionServer) persistSplitTransferPreflight(ctx context.Context, expected distribution.SplitJob, next *distribution.SplitJob, pass splitPreflightPass) error {

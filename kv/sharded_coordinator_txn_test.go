@@ -1783,6 +1783,30 @@ func TestShardedCoordinatorDispatchTxn_CrossShardPropagatesObservedRouteVersion(
 	}
 }
 
+func TestShardedCoordinatorCrossShardKeepsLegacyVersionZeroEncoding(t *testing.T) {
+	t.Parallel()
+	engine := distribution.NewEngine()
+	engine.UpdateRoute([]byte("a"), []byte("m"), 1)
+	engine.UpdateRoute([]byte("m"), nil, 2)
+	g1 := &recordingTransactional{responses: []*TransactionResponse{{CommitIndex: 3}, {CommitIndex: 11}}}
+	g2 := &recordingTransactional{responses: []*TransactionResponse{{CommitIndex: 5}, {CommitIndex: 27}}}
+	coord := NewShardedCoordinator(engine, map[uint64]*ShardGroup{
+		1: {Txn: g1}, 2: {Txn: g2},
+	}, 1, NewHLC(), nil)
+	_, err := coord.Dispatch(context.Background(), &OperationGroup[OP]{
+		IsTxn: true, StartTS: 10, ObservedRouteVersion: ObservedRouteVersionZero,
+		TxnAttemptID: make([]byte, txnAttemptIDSize),
+		Elems: []*Elem[OP]{
+			{Op: Put, Key: []byte("b"), Value: []byte("v1")},
+			{Op: Put, Key: []byte("x"), Value: []byte("v2")},
+		},
+	})
+	require.NoError(t, err)
+	for _, req := range append(g1.requests, g2.requests...) {
+		require.Zero(t, req.ObservedRouteVersion, "2PC must not send the V4 sentinel to an unprobed participant")
+	}
+}
+
 // In partition-resolved keyspaces such as HT-FIFO SQS, routeKey collapses a
 // concrete partition key onto the global SQS route, so that route's write floor
 // is not the key's floor. rejectWriteFencedPointKey already exempts these keys;
@@ -1849,7 +1873,8 @@ func TestShardedCoordinatorOnePhaseRoutedPayload(t *testing.T) {
 			value := make([]byte, 1+commitTSPatchLen)
 			req := &OperationGroup[OP]{
 				IsTxn: true, StartTS: 10, CommitTS: tc.commitTS, PrevCommitTS: 21,
-				PrimaryKey: []byte("receipt"), ObservedRouteVersion: 3,
+				TxnAttemptID: []byte("foreign-attempt!"),
+				PrimaryKey:   []byte("receipt"), ObservedRouteVersion: 3,
 				ReadKeys: [][]byte{[]byte("b"), []byte("b")},
 				Elems: []*Elem[OP]{
 					{Op: Put, Key: []byte("b"), Value: []byte("first")},
@@ -1858,7 +1883,7 @@ func TestShardedCoordinatorOnePhaseRoutedPayload(t *testing.T) {
 					{Op: Put, Key: []byte("b"), Value: []byte("last"), RequireGroupMatch: true, ExpectedGroupID: 1},
 				},
 			}
-			want := onePhaseTxnRequestWithPrevCommit(req.StartTS, req.CommitTS, req.PrevCommitTS, req.PrimaryKey, req.Elems, req.ReadKeys, req.ObservedRouteVersion, [][]byte{[]byte("receipt")})
+			want := onePhaseTxnRequestWithPrevCommit(req.StartTS, req.CommitTS, req.PrevCommitTS, req.PrimaryKey, req.Elems, req.ReadKeys, req.ObservedRouteVersion, [][]byte{[]byte("receipt")}, req.TxnAttemptID)
 			resp, err := DispatchWithLeaderIssuedCommitTS(t.Context(), coord, req)
 			require.NoError(t, err)
 			require.Equal(t, uint64(30), resp.CommitTS)

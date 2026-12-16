@@ -19,10 +19,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	EtcdRaft_Send_FullMethodName                = "/EtcdRaft/Send"
-	EtcdRaft_SendStream_FullMethodName          = "/EtcdRaft/SendStream"
-	EtcdRaft_SendSnapshot_FullMethodName        = "/EtcdRaft/SendSnapshot"
-	EtcdRaft_ObserveRedisFenceGC_FullMethodName = "/EtcdRaft/ObserveRedisFenceGC"
+	EtcdRaft_Send_FullMethodName                   = "/EtcdRaft/Send"
+	EtcdRaft_SendStream_FullMethodName             = "/EtcdRaft/SendStream"
+	EtcdRaft_SendSnapshot_FullMethodName           = "/EtcdRaft/SendSnapshot"
+	EtcdRaft_SendSnapshotWithRoutes_FullMethodName = "/EtcdRaft/SendSnapshotWithRoutes"
+	EtcdRaft_CheckSnapshotRoutes_FullMethodName    = "/EtcdRaft/CheckSnapshotRoutes"
+	EtcdRaft_ObserveRedisFenceGC_FullMethodName    = "/EtcdRaft/ObserveRedisFenceGC"
 )
 
 // EtcdRaftClient is the client API for EtcdRaft service.
@@ -32,6 +34,10 @@ type EtcdRaftClient interface {
 	Send(ctx context.Context, in *EtcdRaftMessage, opts ...grpc.CallOption) (*EtcdRaftAck, error)
 	SendStream(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[EtcdRaftMessage, EtcdRaftAck], error)
 	SendSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck], error)
+	// Authenticated MVCC snapshots that require a signed peer inventory.
+	SendSnapshotWithRoutes(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck], error)
+	// Confirms signed snapshot route support for the named Raft member.
+	CheckSnapshotRoutes(ctx context.Context, in *EtcdRaftSnapshotRouteProbe, opts ...grpc.CallOption) (*EtcdRaftSnapshotRouteProbe, error)
 	ObserveRedisFenceGC(ctx context.Context, in *EtcdRaftRedisFenceGCProbe, opts ...grpc.CallOption) (*EtcdRaftRedisFenceGCProbe, error)
 }
 
@@ -79,6 +85,29 @@ func (c *etcdRaftClient) SendSnapshot(ctx context.Context, opts ...grpc.CallOpti
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type EtcdRaft_SendSnapshotClient = grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck]
 
+func (c *etcdRaftClient) SendSnapshotWithRoutes(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &EtcdRaft_ServiceDesc.Streams[2], EtcdRaft_SendSnapshotWithRoutes_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[EtcdRaftSnapshotChunk, EtcdRaftAck]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type EtcdRaft_SendSnapshotWithRoutesClient = grpc.ClientStreamingClient[EtcdRaftSnapshotChunk, EtcdRaftAck]
+
+func (c *etcdRaftClient) CheckSnapshotRoutes(ctx context.Context, in *EtcdRaftSnapshotRouteProbe, opts ...grpc.CallOption) (*EtcdRaftSnapshotRouteProbe, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EtcdRaftSnapshotRouteProbe)
+	err := c.cc.Invoke(ctx, EtcdRaft_CheckSnapshotRoutes_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *etcdRaftClient) ObserveRedisFenceGC(ctx context.Context, in *EtcdRaftRedisFenceGCProbe, opts ...grpc.CallOption) (*EtcdRaftRedisFenceGCProbe, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EtcdRaftRedisFenceGCProbe)
@@ -96,6 +125,10 @@ type EtcdRaftServer interface {
 	Send(context.Context, *EtcdRaftMessage) (*EtcdRaftAck, error)
 	SendStream(grpc.ClientStreamingServer[EtcdRaftMessage, EtcdRaftAck]) error
 	SendSnapshot(grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]) error
+	// Authenticated MVCC snapshots that require a signed peer inventory.
+	SendSnapshotWithRoutes(grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]) error
+	// Confirms signed snapshot route support for the named Raft member.
+	CheckSnapshotRoutes(context.Context, *EtcdRaftSnapshotRouteProbe) (*EtcdRaftSnapshotRouteProbe, error)
 	ObserveRedisFenceGC(context.Context, *EtcdRaftRedisFenceGCProbe) (*EtcdRaftRedisFenceGCProbe, error)
 	mustEmbedUnimplementedEtcdRaftServer()
 }
@@ -115,6 +148,12 @@ func (UnimplementedEtcdRaftServer) SendStream(grpc.ClientStreamingServer[EtcdRaf
 }
 func (UnimplementedEtcdRaftServer) SendSnapshot(grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]) error {
 	return status.Error(codes.Unimplemented, "method SendSnapshot not implemented")
+}
+func (UnimplementedEtcdRaftServer) SendSnapshotWithRoutes(grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]) error {
+	return status.Error(codes.Unimplemented, "method SendSnapshotWithRoutes not implemented")
+}
+func (UnimplementedEtcdRaftServer) CheckSnapshotRoutes(context.Context, *EtcdRaftSnapshotRouteProbe) (*EtcdRaftSnapshotRouteProbe, error) {
+	return nil, status.Error(codes.Unimplemented, "method CheckSnapshotRoutes not implemented")
 }
 func (UnimplementedEtcdRaftServer) ObserveRedisFenceGC(context.Context, *EtcdRaftRedisFenceGCProbe) (*EtcdRaftRedisFenceGCProbe, error) {
 	return nil, status.Error(codes.Unimplemented, "method ObserveRedisFenceGC not implemented")
@@ -172,6 +211,31 @@ func _EtcdRaft_SendSnapshot_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type EtcdRaft_SendSnapshotServer = grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]
 
+func _EtcdRaft_SendSnapshotWithRoutes_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(EtcdRaftServer).SendSnapshotWithRoutes(&grpc.GenericServerStream[EtcdRaftSnapshotChunk, EtcdRaftAck]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type EtcdRaft_SendSnapshotWithRoutesServer = grpc.ClientStreamingServer[EtcdRaftSnapshotChunk, EtcdRaftAck]
+
+func _EtcdRaft_CheckSnapshotRoutes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EtcdRaftSnapshotRouteProbe)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EtcdRaftServer).CheckSnapshotRoutes(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EtcdRaft_CheckSnapshotRoutes_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EtcdRaftServer).CheckSnapshotRoutes(ctx, req.(*EtcdRaftSnapshotRouteProbe))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _EtcdRaft_ObserveRedisFenceGC_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(EtcdRaftRedisFenceGCProbe)
 	if err := dec(in); err != nil {
@@ -202,6 +266,10 @@ var EtcdRaft_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _EtcdRaft_Send_Handler,
 		},
 		{
+			MethodName: "CheckSnapshotRoutes",
+			Handler:    _EtcdRaft_CheckSnapshotRoutes_Handler,
+		},
+		{
 			MethodName: "ObserveRedisFenceGC",
 			Handler:    _EtcdRaft_ObserveRedisFenceGC_Handler,
 		},
@@ -215,6 +283,11 @@ var EtcdRaft_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "SendSnapshot",
 			Handler:       _EtcdRaft_SendSnapshot_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "SendSnapshotWithRoutes",
+			Handler:       _EtcdRaft_SendSnapshotWithRoutes_Handler,
 			ClientStreams: true,
 		},
 	},

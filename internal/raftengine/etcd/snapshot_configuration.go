@@ -111,7 +111,7 @@ func (e *Engine) snapshotConfigurationAt(index uint64) (*raftpb.ConfState, error
 	return e.snapshotConfigurations.at(index)
 }
 
-// Capture both halves on the owner at the same applied prefix. The disk worker
+// Capture the FSM view and its configuration and roster on the owner at the same applied prefix. The disk worker
 // must not consult RawNode, peer metadata, or this owner-only history later.
 func (e *Engine) captureLocalSnapshotRequest(index uint64) (snapshotRequest, error) {
 	if replay := e.snapshotConfigurationReplayIndex; replay != 0 && replay <= index {
@@ -124,9 +124,17 @@ func (e *Engine) captureLocalSnapshotRequest(index uint64) (snapshotRequest, err
 	if err != nil {
 		return snapshotRequest{}, err
 	}
+	var peers []Peer
+	if e.requiresMVCCSnapshotRoutes() && validSnapshotPeerConfState(state) {
+		peers, err = peerListForConfState(e.peers, confStateValue(state))
+		if err != nil {
+			return snapshotRequest{}, err
+		}
+	}
 	snapshot, err := e.captureLocalSnapshot(index)
 	if err != nil {
 		return snapshotRequest{}, errors.WithStack(err)
 	}
-	return snapshotRequest{index: index, snapshot: snapshot, confState: state}, nil
+	return snapshotRequest{index: index, snapshot: snapshot, confState: state, peers: peers,
+		addressUpdates: e.snapshotAddressUpdates.encode(index, state)}, nil
 }

@@ -17,6 +17,10 @@ type immutableApplyRouteHistory struct {
 	observed RouteSnapshot
 }
 
+type versionZeroRouteSnapshot struct{ RouteSnapshot }
+
+func (versionZeroRouteSnapshot) Version() uint64 { return 0 }
+
 func (h immutableApplyRouteHistory) Current() (RouteSnapshot, bool) {
 	return h.current, h.current != nil
 }
@@ -225,6 +229,26 @@ func TestApplyRouteContextMissingAndContradictingEvidence(t *testing.T) {
 	} {
 		require.ErrorIs(t, f.verifyComposed1(withApplyRouteHistory(context.Background(), history), r), ErrComposed1Violation)
 	}
+}
+
+func TestWriteFenceDecodesPinnedCatalogVersionZero(t *testing.T) {
+	t.Parallel()
+	active := distribution.RouteDescriptor{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive}
+	fenced := active
+	fenced.State = distribution.RouteStateWriteFenced
+	current, ok := applyRouteContextHistory(t, 1, active).Current()
+	require.True(t, ok)
+	observed, ok := applyRouteContextHistory(t, 1, fenced).Current()
+	require.True(t, ok)
+	fsm := &kvFSM{
+		store: store.NewMVCCStore(), shardGroupID: 1,
+		routes: immutableApplyRouteHistory{current: current, observed: versionZeroRouteSnapshot{observed}},
+	}
+	req := &pb.Request{
+		ObservedRouteVersion: ObservedRouteVersionZero,
+		Mutations:            []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("key"), Value: []byte("value")}},
+	}
+	require.ErrorIs(t, fsm.verifyWriteFence(context.Background(), req), ErrRouteWriteFenced)
 }
 
 func TestApplyRouteContextTransactionPaths(t *testing.T) {

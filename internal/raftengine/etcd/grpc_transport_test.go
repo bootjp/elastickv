@@ -1695,6 +1695,10 @@ type testEtcdRaftClient struct {
 	sendStreamCalls             atomic.Int32
 }
 
+func (c *testEtcdRaftClient) CheckSnapshotRoutes(_ context.Context, _ *pb.EtcdRaftSnapshotRouteProbe, _ ...grpc.CallOption) (*pb.EtcdRaftSnapshotRouteProbe, error) {
+	return nil, status.Error(codes.Unimplemented, "no snapshot route capability probe")
+}
+
 func (c *testEtcdRaftClient) ObserveRedisFenceGC(_ context.Context, _ *pb.EtcdRaftRedisFenceGCProbe, _ ...grpc.CallOption) (*pb.EtcdRaftRedisFenceGCProbe, error) {
 	return nil, status.Error(codes.Unimplemented, "test peer does not implement Redis fence GC")
 }
@@ -1735,6 +1739,10 @@ func (c *testEtcdRaftClient) SendStream(ctx context.Context, _ ...grpc.CallOptio
 }
 
 func (c *testEtcdRaftClient) SendSnapshot(_ context.Context, _ ...grpc.CallOption) (pb.EtcdRaft_SendSnapshotClient, error) {
+	return c.stream, nil
+}
+
+func (c *testEtcdRaftClient) SendSnapshotWithRoutes(_ context.Context, _ ...grpc.CallOption) (pb.EtcdRaft_SendSnapshotWithRoutesClient, error) {
 	return c.stream, nil
 }
 

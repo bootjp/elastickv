@@ -1438,15 +1438,22 @@
   (let [actions (vec (concat (for [m mutations :when (not= :fail (:type m))]
                               (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
                             (for [{:keys [invoke complete]} reads]
-                              {:start (:index invoke) :end (:index complete) :read complete})))]
-    (windows/with-shared-budget
-      (fn []
-        (let [paths (zset-guide-paths actions)]
-          ;; A cyclic/incompatible guide does not prove inconsistency. Fall
-          ;; back to full search, using only the remaining original budget.
-          (if (and paths (verify-zset-guides actions paths))
-            true
-            (windows/serial-witness actions advance-zset)))))))
+                              {:start (:index invoke) :end (:index complete) :read complete})))
+        ;; Open-ended :info mutations remain eligible at every later read.
+        ;; Budget for those candidates grows with the history, while a cap
+        ;; bounds the cost of genuinely inconclusive searches.
+        budget (if (thread-bound? #'windows/*candidate-budget*)
+                 windows/*candidate-budget*
+                 (max windows/*candidate-budget* (min 500000 (* 96 (count actions)))))]
+    (binding [windows/*candidate-budget* budget]
+      (windows/with-shared-budget
+        (fn []
+          (let [paths (zset-guide-paths actions)]
+            ;; A cyclic/incompatible guide does not prove inconsistency. Fall
+            ;; back to full search, using only the remaining original budget.
+            (if (and paths (verify-zset-guides actions paths))
+              true
+              (windows/serial-witness actions advance-zset :read))))))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a

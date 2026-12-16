@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -103,6 +104,82 @@ func TestMVCCPromotedLearnerRestartsWithoutJoinFlags(t *testing.T) {
 	t.Run("asynchronous", func(t *testing.T) { checkMVCCFreshLearner(t, t.TempDir(), "restart-promoted", true) })
 }
 
+func TestMVCCFirstLearnerSnapshotRouteSurvivesPromotionAndRestart(t *testing.T) {
+	t.Run("sync", func(t *testing.T) { checkFirstLearnerSnapshotRouteRestart(t, false, true) })
+	t.Run("async", func(t *testing.T) { checkFirstLearnerSnapshotRouteRestart(t, true, true) })
+	t.Run("no-signed-endpoint", func(t *testing.T) { checkFirstLearnerSnapshotRouteRestart(t, false, false) })
+}
+
+func checkFirstLearnerSnapshotRouteRestart(t *testing.T, async, advertise bool) {
+	t.Helper()
+	nodes, peers := newTransportTestNodes(t, 3)
+	for _, node := range nodes {
+		t.Cleanup(func() { _ = node.lis.Close() })
+	}
+	peers[0].Suffrage, peers[1].Suffrage, peers[2].Suffrage = SuffrageVoter, SuffrageLearner, SuffrageVoter
+	sender := listenLateAddressUpdate(t, "127.0.0.1:0")
+	dir, provision := nodes[1].dir, t.TempDir()
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	request := raftengine.LearnerSnapshotRequest{Peer: 2, Group: 7, Lineage: [16]byte{1},
+		AddedIndex: 21, Minimum: 21, Participation: [32]byte{2}}
+	activation := raftengine.AppliedEntryIdentity{Index: 12, Term: 2, Digest: [32]byte{3}}
+	require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, raftengine.MVCCLearnerEnrollment{
+		Request: request, Activation: activation, Voters: []uint64{1, 3},
+	}))
+	f := newMVCCPromotionTestFixture(t)
+	for _, auth := range f.auth[1:] {
+		auth.group, auth.lineage = request.Group, request.Lineage
+	}
+	leader, follower := f.auth[1], f.auth[2]
+	open := func(join bool) (*Engine, store.MVCCStore) {
+		t.Helper()
+		transport := NewGRPCTransport(peers)
+		t.Cleanup(func() { require.NoError(t, transport.Close()) })
+		cfg := OpenConfig{DataDir: dir, NodeID: 2, LocalID: peers[1].ID, LocalAddress: peers[1].Address,
+			Transport: transport, TickInterval: time.Minute, directoryOwnership: owner, peerMVCCAuth: follower, asyncMVCCStorage: async}
+		if join {
+			cfg.Peers = peers
+		}
+		engine, st, err := openFreshLearnerTest(t, cfg, provision, join, false)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, engine.Close())
+			require.NoError(t, st.Close())
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, engine.WaitStarted(ctx))
+		return engine, st
+	}
+
+	learner, st := open(true)
+	heartbeat := raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4)}
+	var endpoint string
+	if advertise {
+		endpoint = sender.Addr().String()
+	}
+	verifyFreshLearnerSnapshotWithRoutes(t, learner, leader, request, activation, dir, heartbeat, peers, endpoint)
+	message := appendAfterLearnerInstall(t, learner, st, leader, request, heartbeat)
+	learner, _ = restartFreshLearnerAsVoter(t, learner, st, open, leader, request, message)
+	require.Equal(t, uint64(4), learner.Status().Term)
+	require.NoError(t, nodes[0].lis.Close())
+	require.NoError(t, nodes[2].lis.Close())
+	if !advertise {
+		route, err := learner.transport.peerFor(1)
+		require.NoError(t, err)
+		require.Equal(t, peers[0].Address, route.Address)
+		native := testutil.RequireType[*nativeRaftStorage](t, learner.persist)
+		native.mu.Lock()
+		defer native.mu.Unlock()
+		require.Empty(t, native.verifiedRouteState.routes)
+		return
+	}
+	serveSnapshotUpgradeListener(t, nodes[1].lis, learner.transport.Register)
+	checkFirstLearnerSnapshotRouteElection(t, learner, leader, request, peers, sender)
+}
+
 func TestMVCCFreshLearnerWaitingPowerCut(t *testing.T) {
 	mode := os.Getenv("ELASTICKV_TEST_SNAPSHOT_POWER_CUT")
 	if mode == "" {
@@ -133,30 +210,18 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 		require.NoError(t, ProvisionMVCCLearner(t.Context(), dir, provision, owner, raftengine.MVCCLearnerEnrollment{Request: request, Activation: a, Voters: []uint64{1}}))
 	}
 	leader, follower := waitingLearnerPeerKeys(t, request)
-
+	peers := []Peer{
+		{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001", Suffrage: SuffrageVoter},
+		{NodeID: 2, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner},
+	}
 	openWithConfig := func(join bool) (*Engine, store.MVCCStore, error) {
 		t.Helper()
-		recovery, err := OpenMVCCRecovery(dir, provision, request.Group, request.Peer, owner)
-		require.NoError(t, err)
-		st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(dir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
-		require.NoError(t, err)
-		verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, index uint64) ([32]byte, error) {
-			return recovery.VerifyStartup(marker.Group, marker.Index, marker.Term, index, marker.Lineage, marker.EntryDigest)
-		})
-		var backend = st
-		if mode == "cut-install" {
-			backend = waitingLearnerPowerCutStore{testutil.RequireType[waitingLearnerSnapshotStore](t, st)}
+		cfg := OpenConfig{GroupID: request.Group, NodeID: 2, LocalID: peers[1].ID, LocalAddress: peers[1].Address,
+			DataDir: dir, directoryOwnership: owner, peerMVCCAuth: follower, asyncMVCCStorage: asynchronous}
+		if join {
+			cfg.Peers = peers
 		}
-		fsm := kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, request.Group), verify,
-			kv.WithMVCCActivationAuthorizer(func(context.Context, kv.MVCCActivationCommand) error { return nil }))
-		cfg := OpenConfig{GroupID: request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
-			Peers:   []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}, {NodeID: 2, ID: "n2", Address: "127.0.0.1:7002", Suffrage: SuffrageLearner}},
-			DataDir: dir, StateMachine: fsm, JoinAsLearner: join, directoryOwnership: owner, mvccWALJournal: recovery.journal, peerMVCCAuth: follower, asyncMVCCStorage: asynchronous}
-		if !join {
-			cfg.Peers = nil
-		}
-		engine, err := Open(t.Context(), cfg)
-		return engine, st, err
+		return openFreshLearnerTest(t, cfg, provision, join, mode == "cut-install")
 	}
 	open := func(join bool) (*Engine, store.MVCCStore) {
 		t.Helper()
@@ -189,7 +254,7 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	}()
 	require.Equal(t, uint64(4), engine.Status().Term)
 
-	verifyInitialLearnerInstall(t, engine, leader, request, a, dir, heartbeat, mode)
+	verifyInitialLearnerInstall(t, engine, leader, request, a, dir, heartbeat, mode, peers, peers[0].Address)
 	proof, ready, err := engine.PendingMVCCLearnerInstall(t.Context())
 	require.NoError(t, err)
 	require.True(t, ready)
@@ -202,6 +267,61 @@ func checkMVCCFreshLearner(t *testing.T, root, mode string, asynchronous bool) {
 	}
 	engine, st = restartFreshLearnerAsVoter(t, engine, st, open, leader, request, appendMessage)
 	checkLearnerRestartedAsVoter(t, engine, request)
+}
+
+func openFreshLearnerTest(t *testing.T, cfg OpenConfig, provision string, join, cutInstall bool) (*Engine, store.MVCCStore, error) {
+	t.Helper()
+	return openFreshLearnerTestWithStore(t, cfg, provision, join, cutInstall, nil)
+}
+
+func openFreshLearnerTestWithStore(t *testing.T, cfg OpenConfig, provision string, join, cutInstall bool,
+	wrap func(store.MVCCStore) store.MVCCStore,
+) (*Engine, store.MVCCStore, error) {
+	t.Helper()
+	auth := cfg.peerMVCCAuth
+	cfg.GroupID, cfg.JoinAsLearner = auth.group, join
+	recovery, err := OpenMVCCRecovery(cfg.DataDir, provision, auth.group, auth.member, cfg.directoryOwnership)
+	require.NoError(t, err)
+	st, err := store.OpenWaitingRaftPebbleStore(filepath.Join(cfg.DataDir, "fsm.db"), recovery.LearnerFSMEnrollmentBinding())
+	require.NoError(t, err)
+	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, marker store.MVCCActivation, index uint64) ([32]byte, error) {
+		return recovery.VerifyStartup(marker.Group, marker.Index, marker.Term, index, marker.Lineage, marker.EntryDigest)
+	})
+	var backend = st
+	if cutInstall {
+		backend = waitingLearnerPowerCutStore{testutil.RequireType[waitingLearnerSnapshotStore](t, st)}
+	}
+	if wrap != nil {
+		backend = wrap(backend)
+	}
+	cfg.StateMachine = kv.NewKvFSMWithHLC(backend, kv.NewHLC(), kv.WithRouteHistory(nil, auth.group), verify,
+		kv.WithMVCCActivationAuthorizer(func(context.Context, kv.MVCCActivationCommand) error { return nil }))
+	cfg.mvccWALJournal = recovery.journal
+	engine, err := Open(t.Context(), cfg)
+	return engine, st, err
+}
+
+func checkFirstLearnerSnapshotRouteElection(t *testing.T, learner *Engine, auth *MVCCPeerAuthentication,
+	request raftengine.LearnerSnapshotRequest, peers []Peer, listener net.Listener,
+) {
+	t.Helper()
+	// Seed the campaigning voter with the same committed prefix. Its vote
+	// requests carry no sender route because it is a bootstrap voter.
+	node := &transportTestNode{peer: peers[0], dir: t.TempDir()}
+	peers = slices.Clone(peers)
+	peers[1].Suffrage = SuffrageVoter
+	term := learner.Status().Term
+	require.Equal(t, uint64(4), term)
+	index := learner.AppliedIndex()
+	base := raftTestSnapshot(index, term, []uint64{1, 2, 3}, []byte{0, 0, 0, 0})
+	f := mvccPromotionTestFixture{}
+	f.auth[1] = auth
+	cfg := lateAddressUpdateSourceConfig(t, node, peers, f, &base)
+	cfg.LocalAddress = listener.Addr().String()
+	cfg.StateMachine = &promotionReceiptTestFSM{StateMachine: &testStateMachine{}, request: request}
+	candidate := openSnapshotRouteStartupNode(t, cfg, listener)
+	require.Eventually(t, func() bool { return candidate.State() == raftengine.StateLeader }, 5*time.Second, 10*time.Millisecond,
+		"the restarted learner's vote reply must reach the first snapshot's signed sender endpoint")
 }
 
 func replaceWaitingLearnerFSM(t *testing.T, dir string, request raftengine.LearnerSnapshotRequest, activation raftengine.AppliedEntryIdentity) {
@@ -225,12 +345,12 @@ func replaceWaitingLearnerFSM(t *testing.T, dir string, request raftengine.Learn
 }
 
 func verifyInitialLearnerInstall(t *testing.T, engine *Engine, leader *MVCCPeerAuthentication,
-	request raftengine.LearnerSnapshotRequest, a raftengine.AppliedEntryIdentity, dir string, heartbeat raftpb.Message, mode string,
+	request raftengine.LearnerSnapshotRequest, a raftengine.AppliedEntryIdentity, dir string, heartbeat raftpb.Message, mode string, peers []Peer, senderAddress string,
 ) {
 	t.Helper()
 	if mode != "verify-install" {
 		require.Zero(t, engine.AppliedIndex())
-		verifyFreshLearnerSnapshot(t, engine, leader, request, a, dir, heartbeat)
+		verifyFreshLearnerSnapshotWithRoutes(t, engine, leader, request, a, dir, heartbeat, peers, senderAddress)
 	}
 	if mode == "cut-install" {
 		t.Fatal("initial learner did not reach the power interruption boundary")
@@ -348,6 +468,16 @@ func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAu
 	request raftengine.LearnerSnapshotRequest, a raftengine.AppliedEntryIdentity, dir string, heartbeat raftpb.Message,
 ) {
 	t.Helper()
+	engine.mu.RLock()
+	peers := []Peer{engine.peers[leader.member], engine.peers[request.Peer]}
+	engine.mu.RUnlock()
+	verifyFreshLearnerSnapshotWithRoutes(t, engine, leader, request, a, dir, heartbeat, peers, peers[0].Address)
+}
+
+func verifyFreshLearnerSnapshotWithRoutes(t *testing.T, engine *Engine, leader *MVCCPeerAuthentication,
+	request raftengine.LearnerSnapshotRequest, a raftengine.AppliedEntryIdentity, dir string, heartbeat raftpb.Message, peers []Peer, senderAddress string,
+) {
+	t.Helper()
 	appendMessage := heartbeat
 	appendMessage.Type = raftpb.MsgApp.Enum()
 	appendMessage.Entries = []*raftpb.Entry{{Index: proto.Uint64(1), Term: proto.Uint64(4)}}
@@ -365,16 +495,35 @@ func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAu
 		EntryDigest: a.Digest, ConfigurationIndex: 10, Lineage: request.Lineage}
 	snap := makeMVCCInstallSnapshot(t, dir, activation, 4, request)
 	snap.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{leader.member}, Learners: []uint64{request.Peer}}
+	if len(peers) == 3 {
+		snap.Metadata.ConfState.Voters = append(snap.Metadata.ConfState.Voters, peers[2].NodeID)
+	}
 	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(leader.member), To: proto.Uint64(request.Peer), Term: proto.Uint64(4), Snapshot: snap}
 	digest, err := engine.mvccPeerSnapshotDigest(t.Context(), message)
 	require.NoError(t, err)
-	signed, err = leader.sign(message, mvccPeerParticipation{To: request.Participation}, digest)
+	frame := mvccPeerWireContext{Participation: mvccPeerParticipation{To: request.Participation}, Payload: digest}
+	if senderAddress != "" {
+		frame.SenderID, frame.SenderAddress, frame.SnapshotPeers = peers[0].ID, senderAddress, peers
+	}
+	signed, err = leader.signFrame(message, frame)
 	require.NoError(t, err)
+	if senderAddress != "" && senderAddress != peers[0].Address {
+		forged := proto.CloneOf(&signed)
+		forged.ProtoReflect().SetUnknown(nil)
+		require.NoError(t, appendMVCCSenderRouteWire(forged, "n1", peers[0].Address, peers))
+		require.ErrorIs(t, engine.handleTransportMessage(t.Context(), *forged), errMVCCPeerParticipation)
+		require.Zero(t, engine.AppliedIndex())
+	}
 	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
 	require.Eventually(t, func() bool {
 		return engine.AppliedIndex() == snapshotCrashIndex && engine.awaitingMVCCLearner.Load() == nil
 	},
 		mvccLearnerTestWait, 10*time.Millisecond)
+	if engine.transport != nil && senderAddress != "" {
+		route, err := engine.transport.peerFor(leader.member)
+		require.NoError(t, err)
+		require.Equal(t, senderAddress, route.Address)
+	}
 }
 
 func waitingLearnerPeerKeys(t *testing.T, request raftengine.LearnerSnapshotRequest) (leader, follower *MVCCPeerAuthentication) {

@@ -25,6 +25,9 @@ func newRaftFactory(engineType noderuntime.RaftEngineType, coldStartObs raftengi
 	switch engineType {
 	case noderuntime.RaftEngineEtcd:
 		return etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
+			// startRaftServers registers Internal and Raft together.
+			SharedGRPCListener: true,
+
 			AsyncMVCCStorage:  os.Getenv("ELASTICKV_MVCC_ASYNC_STORAGE") == "1",
 			TickInterval:      etcdTickInterval,
 			HeartbeatTick:     durationToTicks(heartbeatTimeout, etcdTickInterval, etcdHeartbeatMinTicks),

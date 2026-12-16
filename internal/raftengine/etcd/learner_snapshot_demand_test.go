@@ -7,7 +7,34 @@ import (
 	"github.com/stretchr/testify/require"
 	etcdraft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestRetainedSnapshotDefersUntilSenderIsVoterForFirstLearnerInstall(t *testing.T) {
+	f := newMVCCPromotionTestFixture(t)
+	engine := &Engine{nodeID: 3, peerMVCCAuth: f.auth[3], snapshotReqCh: make(chan snapshotRequest, 1),
+		peers:         map[uint64]Peer{1: {NodeID: 1}, 3: {NodeID: 3}, 4: {NodeID: 4}},
+		isLearnerNode: map[uint64]bool{4: true}, snapshotMemberSince: map[uint64]uint64{4: 2},
+		snapshotDemandByPeer: map[uint64]uint64{4: 2},
+	}
+	engine.setConfigIndex(4)
+	retained := raftTestSnapshot(3, 1, []uint64{1}, nil)
+	retained.Metadata.ConfState.Learners = []uint64{3, 4}
+	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(3), To: proto.Uint64(4), Snapshot: &retained}
+	waiting := mvccWaitingLearner{request: f.request, voters: []uint64{3}}
+	waiting.request.Peer, waiting.request.Minimum = 4, 2
+	require.False(t, waiting.admits(message))
+	require.NoError(t, engine.enqueueDispatchMessage(message))
+	require.Equal(t, uint64(4), engine.snapshotDemandByPeer[4])
+	require.Len(t, engine.deferredReadyDispatchReports, 1)
+	require.True(t, engine.hasSnapshotDemand(retained.Metadata.GetIndex()))
+	fresh := raftTestSnapshot(4, 2, []uint64{1, 3}, nil)
+	fresh.Metadata.ConfState.Learners = []uint64{4}
+	message.Snapshot = &fresh
+	require.True(t, waiting.admits(message))
+	require.False(t, engine.deferSnapshotForNewMember(message))
+	require.False(t, engine.hasSnapshotDemand(fresh.Metadata.GetIndex()))
+}
 
 func TestCatchUpSnapshotDemandAfterLearnerRemoval(t *testing.T) {
 	t.Parallel()

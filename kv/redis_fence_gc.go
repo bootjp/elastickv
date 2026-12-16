@@ -295,6 +295,8 @@ func (f *kvFSM) redisFenceGCProgress(ctx context.Context) (store.RedisFenceGCPro
 	return progress, errors.Wrap(errors.Mark(err, errRedisFenceGCState), "read persisted Redis fence GC progress")
 }
 
+// Legacy V2 retries use the same locally recorded GC rule as the binary
+// that created them. V4 receipt retries do not consult this local floor.
 func (f *kvFSM) verifyRedisFenceGCRetry(ctx context.Context, prevTS uint64, mutations []*pb.Mutation) error {
 	if prevTS == 0 {
 		return nil

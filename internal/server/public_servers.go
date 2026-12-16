@@ -56,7 +56,7 @@ func (f *listenerFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.pprofToken, "pprofToken", "", "Bearer token for pprof; required for non-loopback pprofAddress")
 }
 
-func prepareRedisServer(ctx context.Context, lc *net.ListenConfig, redisAddr string, shardStore *kv.ShardStore, coordinate kv.Coordinator, leaderRedis map[string]string, relay *adapter.RedisPubSubRelay, metricsRegistry *monitoring.Registry, readTracker *kv.ActiveTimestampTracker, redisApplyObserver *adapter.RedisApplyObserver, luaPoolMaxIdle int) (*adapter.RedisServer, *adapter.DeltaCompactor, net.Listener, error) {
+func prepareRedisServer(ctx context.Context, lc *net.ListenConfig, redisAddr string, shardStore *kv.ShardStore, coordinate kv.Coordinator, leaderRedis map[string]string, relay *adapter.RedisPubSubRelay, metricsRegistry *monitoring.Registry, readTracker *kv.ActiveTimestampTracker, redisApplyObserver *adapter.RedisApplyObserver, luaPoolMaxIdle int, attemptGate func(context.Context, []byte) error) (*adapter.RedisServer, *adapter.DeltaCompactor, net.Listener, error) {
 	redisL, err := lc.Listen(ctx, "tcp", redisAddr)
 	if err != nil {
 		return nil, nil, nil, errors.Wrapf(err, "failed to listen on %s", redisAddr)
@@ -70,6 +70,7 @@ func prepareRedisServer(ctx context.Context, lc *net.ListenConfig, redisAddr str
 		adapter.WithLuaFastPathObserver(metricsRegistry.LuaFastPathObserver()),
 		adapter.WithLuaPoolMaxIdle(luaPoolMaxIdle),
 		adapter.WithRedisApplyObserver(redisApplyObserver),
+		adapter.WithRedisTxnAttemptCapabilityGate(attemptGate),
 	}
 	if deltaCompactor != nil {
 		redisOpts = append(redisOpts, adapter.WithRedisCompactor(deltaCompactor))
@@ -133,7 +134,7 @@ func runRedisServer(ctx context.Context, eg *errgroup.Group, redisServer *adapte
 	})
 }
 
-func newDynamoDBServer(shardStore *kv.ShardStore, coordinate kv.Coordinator, leaderDynamo map[string]string, metricsRegistry *monitoring.Registry, readTracker *kv.ActiveTimestampTracker) *adapter.DynamoDBServer {
+func newDynamoDBServer(shardStore *kv.ShardStore, coordinate kv.Coordinator, leaderDynamo map[string]string, metricsRegistry *monitoring.Registry, readTracker *kv.ActiveTimestampTracker, attemptGate func(context.Context, []byte) error) *adapter.DynamoDBServer {
 	return adapter.NewDynamoDBServer(
 		nil,
 		shardStore,
@@ -142,6 +143,7 @@ func newDynamoDBServer(shardStore *kv.ShardStore, coordinate kv.Coordinator, lea
 		adapter.WithDynamoDBRequestObserver(metricsRegistry.DynamoDBObserver()),
 		adapter.WithDynamoDBLeaderMap(leaderDynamo),
 		adapter.WithDynamoDBRequestAdmission(clusterbootstrap.BootstrapRequestAdmissionForCoordinator(coordinate)),
+		adapter.WithDynamoTxnAttemptCapabilityGate(attemptGate),
 	)
 }
 

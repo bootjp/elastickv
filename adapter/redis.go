@@ -257,6 +257,9 @@ type RedisServer struct {
 	// Set ELASTICKV_REDIS_ONEPHASE_DEDUP=0 (or WithOnePhaseTxnDedup(false))
 	// to opt out — kept as a one-env-var operator rollback.
 	onePhaseTxnDedup bool
+	// txnAttemptCapabilityGate checks the applied group marker before a V4
+	// transaction meta is emitted during a rolling upgrade.
+	txnAttemptCapabilityGate func(context.Context, []byte) error
 
 	route map[string]func(conn redcon.Conn, cmd redcon.Command)
 
@@ -277,6 +280,10 @@ func WithOnePhaseTxnDedup(enabled bool) RedisServerOption {
 	return func(r *RedisServer) {
 		r.onePhaseTxnDedup = enabled
 	}
+}
+
+func WithRedisTxnAttemptCapabilityGate(gate func(context.Context, []byte) error) RedisServerOption {
+	return func(r *RedisServer) { r.txnAttemptCapabilityGate = gate }
 }
 
 func WithRedisActiveTimestampTracker(tracker *kv.ActiveTimestampTracker) RedisServerOption {
@@ -551,7 +558,10 @@ func NewRedisServer(listen net.Listener, redisAddr string, store store.MVCCStore
 		traceCommands:       os.Getenv("ELASTICKV_REDIS_TRACE") == "1",
 		heavyCommandLimiter: newDefaultRedisHeavyCommandLimiter(),
 		peerLimiter:         newDefaultRedisPeerLimiter(),
-		blockWaitFallback:   defaultRedisBlockWaitFallback,
+		txnAttemptCapabilityGate: func(context.Context, []byte) error {
+			return kv.ErrTxnAttemptInactive
+		},
+		blockWaitFallback: defaultRedisBlockWaitFallback,
 		// onePhaseTxnDedup defaults on — the parent design's R5 rolling-upgrade
 		// constraint is discharged (FSM probe shipped on every node months ago,
 		// 12 consecutive green dedup-mode Jepsen runs 2026-05-31 → 2026-06-10).

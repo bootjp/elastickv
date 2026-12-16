@@ -1,6 +1,8 @@
 package etcd
 
 import (
+	"maps"
+
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -162,7 +164,7 @@ func (p *engineStoragePipeline) executePipelineConfiguration(task *pipelineTask,
 		return err
 	}
 	fsm := task.configEnv.fsm
-	clear := (&Engine{fsm: fsm}).deliverApplyIdentity(*entry, entry.GetData())
+	clear := (&Engine{fsm: fsm}).deliverApplyIdentity(entry, entry.GetData())
 	err = recordNamespaceConfigurationChange(fsm, plan.index, plan.confState, plan.learners)
 	clear()
 	if err != nil {
@@ -320,7 +322,7 @@ func (e *Engine) reservePipelineConfiguration(request pipelineConfigurationReque
 		return nil, errors.Wrap(errStoragePipelineResource, "configuration preflight reservation")
 	}
 	request.task.configPermits = append(request.task.configPermits, permit)
-	return &pipelineConfigurationPlan{reservedBytes: size}, nil
+	return &pipelineConfigurationPlan{reservedBytes: size, term: request.entry.GetTerm()}, nil
 }
 
 func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan) (*pipelineConfigurationPlan, error) {
@@ -336,11 +338,6 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 	if size > plan.reservedBytes {
 		return nil, errors.Wrap(errStoragePipelineResource, "configuration preflight projection exceeded")
 	}
-	var err error
-	plan.term, err = e.storage.Term(plan.index)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
 	snapshotIndex, err := e.storedSnapshotIndex()
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -353,6 +350,11 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 			return nil, err
 		}
 		captured.snapshot = &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(plan.index), Term: proto.Uint64(plan.term), ConfState: proto.CloneOf(&plan.confState)}}
+		if e.requiresMVCCSnapshotRoutes() {
+			updates := maps.Clone(e.snapshotAddressUpdates)
+			updates.apply(plan.change(), plan.previousConf, &plan.confState, plan.index, plan.term)
+			captured.snapshot.Metadata.ProtoReflect().SetUnknown(updates.encode(plan.index, &plan.confState))
+		}
 		captured.peers = append([]Peer(nil), plan.peers...)
 		e.storagePipeline.snapshotPins[captured] = plan.index
 		captured.files.pin(plan.index)
@@ -402,10 +404,7 @@ func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationReq
 func runPipelineConfigurationDisk(p *engineStoragePipeline, env pipelineConfigurationEnvironment, request pipelineConfigurationRequest) error {
 	switch request.phase {
 	case pipelineConfigurationPeers:
-		if err := writeCurrentPersistedPeers(env.dataDir, request.plan.index, request.plan.peers); err != nil {
-			return err
-		}
-		return nil
+		return writeCurrentPersistedPeers(env.dataDir, request.plan.index, request.plan.peers)
 	case pipelineConfigurationSave:
 		if err := writePipelineCheckpoint(request.plan.snapshotPlan); err != nil {
 			return err
@@ -435,24 +434,35 @@ func (e *Engine) completePipelineConfigurationDisk(request *pipelineConfiguratio
 			return err
 		}
 		snapshot := request.snapshot
-		_, err = e.storage.CreateSnapshot(snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetConfState(), snapshot.GetData())
+		var published *raftpb.Snapshot
+		published, err = publishLocalSnapshotDescriptor(e.storage, snapshot)
 		if err == nil && e.storagePipeline.snapshotView != nil {
-			e.storagePipeline.snapshotView.publish(snapshot, false)
+			e.storagePipeline.snapshotView.publish(published, true)
 		}
 	}
 	request.reply <- pipelineConfigurationReply{err: err}
 	return errors.WithStack(err)
 }
 
+func (plan *pipelineConfigurationPlan) change() raftpb.ConfChangeI {
+	if plan.v1 != nil {
+		return plan.v1
+	}
+	return plan.v2
+}
+
 func (e *Engine) publishPipelineConfiguration(plan *pipelineConfigurationPlan) error {
 	if err := e.recordPipelineConfiguration(plan.configApplyPlan); err != nil {
 		return err
 	}
+	if e.requiresMVCCSnapshotRoutes() {
+		e.snapshotAddressUpdates.apply(plan.change(), plan.previousConf, &plan.confState, plan.index, plan.term)
+	}
 	if plan.v1 != nil {
 		cc := plan.v1
-		e.publishConfigChange(cc.GetType(), cc.GetNodeId(), cc.GetContext(), plan.index, plan.confState)
+		e.publishConfigChange(cc.GetType(), cc.GetNodeId(), cc.GetContext(), plan.index, plan.term, plan.confState)
 	} else {
-		e.publishConfigChangeV2(*plan.v2, plan.index, plan.confState)
+		e.publishConfigChangeV2(*plan.v2, plan.index, plan.term, plan.confState)
 	}
 	e.clearPendingConfChange(plan.index)
 	e.setApplied(plan.index)

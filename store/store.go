@@ -528,6 +528,13 @@ type MVCCStore interface {
 	Close() error
 }
 
+// ExactValueReader reads only the version at commitTS without consulting a
+// replica-local retention floor. Callers must not infer transaction identity
+// from an ordinary user value; this is used for replicated attempt receipts.
+type ExactValueReader interface {
+	CommittedValueAt(ctx context.Context, key []byte, commitTS uint64) ([]byte, bool, error)
+}
+
 // KVPairMutation is a small helper struct for MVCC mutation application.
 type KVPairMutation struct {
 	Op    OpType

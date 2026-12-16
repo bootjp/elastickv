@@ -40,7 +40,7 @@ func v4PageChain(previous, digest [sha256.Size]byte, indexed bool) [sha256.Size]
 
 type v4DataImage struct {
 	get     func([]byte) ([]byte, error)
-	streams map[string]struct{}
+	streams map[string]bool // true when the job has a dedicated layout
 	rows    uint64
 }
 
@@ -51,13 +51,20 @@ func (im *v4DataImage) observe(k string) {
 		im.rows++
 		return
 	}
-	if len(k) == jobSize+1+v4SequenceBytes && strings.HasPrefix(k, prefix) && k[jobSize] == 'd' {
-		im.streams[k[:jobSize]] = struct{}{}
+	if len(k) == jobSize+1+v4SequenceBytes && strings.HasPrefix(k, prefix) {
+		switch k[jobSize] {
+		case 'd':
+			im.streams[k[:jobSize]] = true
+		case 'n':
+			if binary.BigEndian.Uint64([]byte(k[jobSize+1:])) == 0 && !im.streams[k[:jobSize]] {
+				im.streams[k[:jobSize]] = false
+			}
+		}
 	}
 }
 
 func memoryDataImage(rows map[string][]byte) v4DataImage {
-	im := v4DataImage{streams: make(map[string]struct{}), get: func(k []byte) ([]byte, error) {
+	im := v4DataImage{streams: make(map[string]bool), get: func(k []byte) ([]byte, error) {
 		v, ok := rows[string(k)]
 		if !ok {
 			return nil, ErrKeyNotFound
@@ -71,7 +78,7 @@ func memoryDataImage(rows map[string][]byte) v4DataImage {
 }
 
 func (s *pebbleStore) dataImage() (im v4DataImage, err error) {
-	im = v4DataImage{streams: make(map[string]struct{}), get: s.readControlMetadataLocked}
+	im = v4DataImage{streams: make(map[string]bool), get: s.readControlMetadataLocked}
 	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + "migration-v4"))
 	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
 	if err != nil {
@@ -91,7 +98,7 @@ type v4DataCut struct {
 
 func (im v4DataImage) cut(job string) (v4DataCut, error) {
 	var c v4DataCut
-	if _, ok := im.streams[job]; !ok {
+	if !im.streams[job] {
 		return c, nil
 	}
 	d, err := im.get(v4MetadataKey([]byte(job), 'd', 0))
@@ -169,13 +176,23 @@ func (im v4DataImage) verifyStream(job string, old, next v4DataCut) error {
 }
 
 func (im v4DataImage) verifyReplacement(old v4DataImage) error {
-	for job := range old.streams {
-		if _, ok := im.streams[job]; !ok {
+	for job, dedicated := range old.streams {
+		if dedicated && !im.streams[job] {
 			return errV4Stream
 		}
 	}
+	return im.verifyBacking(old)
+}
+
+func (im v4DataImage) verifyBacking(old v4DataImage) error {
 	left := im.rows
-	for job := range im.streams {
+	for job, dedicated := range im.streams {
+		if !dedicated {
+			if err := im.verifyLegacyBacking(job); err != nil {
+				return err
+			}
+			continue
+		}
 		prior, err := old.cut(job)
 		if err != nil {
 			return err
@@ -191,6 +208,58 @@ func (im v4DataImage) verifyReplacement(old v4DataImage) error {
 	}
 	if left != 0 {
 		return errV4Stream
+	}
+	return nil
+}
+
+// A missing layout can also mean the stream predates dedicated storage.
+// Its progress must still be backed by the original page and directory keys.
+func (im v4DataImage) verifyLegacyBacking(job string) error {
+	p, err := im.get(v4MetadataKey([]byte(job), 'n', 0))
+	if err != nil || len(p) != v4ProgressBytes {
+		return errors.Join(errV4Stream, err)
+	}
+	last, count := binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[v4SequenceBytes:])
+	if count > last {
+		return errV4Stream
+	}
+	if err := im.verifyLegacyPages(job, last); err != nil {
+		return err
+	}
+	return im.verifyLegacyDirectory(job, last, count)
+}
+
+func (im v4DataImage) verifyLegacyPages(job string, last uint64) error {
+	for i := range last {
+		key := v4MetadataKey([]byte(job), 'p', i+1)
+		raw, err := im.get(key)
+		if err != nil || !validV4DataRecord(string(v4DataKey(key)), raw) {
+			return errors.Join(errV4Stream, err)
+		}
+	}
+	return nil
+}
+
+func (im v4DataImage) verifyLegacyDirectory(job string, last, count uint64) error {
+	if count == 0 {
+		return nil
+	}
+	profile, err := im.get(v4MetadataKey([]byte(job), 'l', 0))
+	if err != nil || len(profile) != v4ProfileBytes {
+		return errors.Join(errV4Stream, err)
+	}
+	prefix := append([]byte("migration-v4-index/"), profile[:sha256.Size]...)
+	var previous uint64
+	for i := range count {
+		raw, err := im.get(binary.BigEndian.AppendUint64(prefix, i+1))
+		if err != nil || len(raw) != v4SequenceBytes {
+			return errors.Join(errV4Stream, err)
+		}
+		seq := binary.BigEndian.Uint64(raw)
+		if seq <= previous || seq > last {
+			return errV4Stream
+		}
+		previous = seq
 	}
 	return nil
 }

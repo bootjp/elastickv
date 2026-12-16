@@ -666,6 +666,7 @@ func setupNodes(t *testing.T, ctx context.Context, n int, ports []portsAdress) (
 		rd := NewRedisServer(redisSock, port.redisAddress, routedStore, coordinator, leaderRedisMap, relay,
 			WithRedisCompactor(dc),
 			WithRedisBlockWaitFallback(testRedisBlockWaitFallback),
+			WithRedisTxnAttemptCapabilityGate(func(context.Context, []byte) error { return nil }),
 		)
 		go func(server *RedisServer) {
 			assert.NoError(t, server.Run())

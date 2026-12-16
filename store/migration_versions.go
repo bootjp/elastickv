@@ -71,7 +71,9 @@ type migrationImportAck struct {
 // different versions after a format change or local GC.
 var ErrLogicalHistoryCommandRequired = errors.New("MemComparable history changes require a replicated exact-version plan")
 
-var errExportOrderChanged = errors.Wrap(ErrInvalidExportCursor, "export cursor uses a different scan order; restart the export")
+// ErrExportOrderChanged means a cursor was produced in a different physical
+// scan order. Callers must rescan from the start of the bracket.
+var ErrExportOrderChanged = errors.Wrap(ErrInvalidExportCursor, "export cursor uses a different scan order; restart the export")
 
 func (f pebbleKeyFormat) encodeExportCursor(key []byte, commitTS uint64, tag byte) []byte {
 	if f == pebbleMemComparableKeys {
@@ -176,7 +178,7 @@ func decodeExportCursorForOptions(opts ExportVersionsOptions) (exportCursorPosit
 		return exportCursorPosition{}, err
 	}
 	if pos.logical {
-		return exportCursorPosition{}, errExportOrderChanged
+		return exportCursorPosition{}, ErrExportOrderChanged
 	}
 	if err := validateExportCursorRange(opts, pos); err != nil {
 		return exportCursorPosition{}, err

@@ -37,6 +37,9 @@ func selectedReceivedDescriptor(dir string, image *baselineWALImage) (*raftpb.Sn
 	if err != nil {
 		return nil, err
 	}
+	if err := validateWALSnapshotAddressUpdates(record, s.GetMetadata()); err != nil {
+		return nil, err
+	}
 	if err := verifyCheckpointBody(snapDir, s, record); err != nil {
 		return nil, err
 	}
@@ -93,8 +96,6 @@ type receivedStepInspection struct {
 }
 
 // A received descriptor must remain readable as the next predecessor.
-// Local snapshots construct fresh metadata, so accepting an extension here
-// would give it different lifetimes on disk and in MemoryStorage.
 func validateReceivedMetadata(s *raftpb.Snapshot) error {
 	meta := s.GetMetadata()
 	if proto.Size(meta) > pipelineControlBytes {
@@ -159,11 +160,18 @@ func validateReceivedVoters(state *raftpb.ConfState) error {
 // extensions this binary cannot interpret.
 func validateSnapshotFields(s *raftpb.Snapshot) error {
 	meta := s.GetMetadata()
-	if len(s.ProtoReflect().GetUnknown()) != 0 || len(meta.ProtoReflect().GetUnknown()) != 0 ||
-		len(meta.GetConfState().ProtoReflect().GetUnknown()) != 0 {
+	if len(s.ProtoReflect().GetUnknown()) != 0 || len(meta.GetConfState().ProtoReflect().GetUnknown()) != 0 {
 		return errors.New("unsupported received snapshot metadata fields")
 	}
-	return nil
+	for fields := meta.ProtoReflect().GetUnknown(); len(fields) > 0; {
+		tag, _, n := protowire.ConsumeField(fields)
+		if n < 0 || (tag != snapshotAddressUpdatesTag && tag != snapshotEnrollmentFenceTag) {
+			return errors.New("unsupported received snapshot metadata fields")
+		}
+		fields = fields[n:]
+	}
+	_, err := readSnapshotAddressUpdates(meta)
+	return err
 }
 
 func validateIncomingSnapshot(s *raftpb.Snapshot) error {
@@ -237,11 +245,10 @@ func (e *Engine) finishReceivedInspection() {
 }
 
 func (e *Engine) inspectReceivedCandidate(s *raftpb.Snapshot) (*receivedStepInspection, error) {
-	// The native HardState has only three uint64 fields. The variable-sized
-	// ConfState must fit with the eventual running CRC before native Step.
-	cut := walSnapshotFor(*s)
-	digestSize := protowire.SizeTag(checkpointBodyField) + protowire.SizeBytes(1+sha256.Size)
-	if err := checkReceivedRewriteSize(proto.Size(&cut) + digestSize); err != nil {
+	// The body digest has fixed width. Include ConfState and route fences
+	// in the pre-Step size check without hashing the candidate body.
+	cut := routedSnapshotMarker(&raftpb.Snapshot{Metadata: s.GetMetadata()})
+	if err := checkReceivedRewriteSize(proto.Size(cut)); err != nil {
 		return nil, errors.Wrap(err, "candidate snapshot WAL record")
 	}
 	image, err := e.inspectReceivedPredecessor(s)
@@ -281,6 +288,9 @@ func (e *Engine) receivedPredecessorCut(image *receivedWALInspection) (receivedC
 	defer storage.publication.Unlock()
 	if storage.identity == nil {
 		return receivedCut{}, errReceivedNativeMismatch
+	}
+	if err := validateWALSnapshotAddressUpdates(image.cut, storage.identity.metadata); err != nil {
+		return receivedCut{}, err
 	}
 	return receivedDescriptorCut(e.dataDir, image.cut, storage.identity)
 }
@@ -520,8 +530,11 @@ func (r *receivedRecord) verifySelected(dir string, s *raftpb.Snapshot, identity
 		return nil, errors.Wrap(ErrWALIdentity, "selected WAL metadata changed")
 	}
 	cut := walSnapshotFor(*s)
+	if err := validateWALSnapshotAddressUpdates(image.cut, s.GetMetadata()); err != nil {
+		return nil, err
+	}
 	hs := image.header.hardState
-	if !image.matchesEmptyCut(&cut) || hs.GetCommit() != r.After.Index || hs.GetTerm() != r.Term || hs.GetVote() != r.Vote {
+	if !image.matchesEmptyCut(&cut) || !r.matchesSelectedState(hs) {
 		return nil, errors.New("received WAL selected a different snapshot, HardState or nonempty suffix")
 	}
 	// Native ReadAll is required to switch this handle into writer mode.
@@ -537,6 +550,11 @@ func (r *receivedRecord) verifySelected(dir string, s *raftpb.Snapshot, identity
 	}
 	return w, nil
 }
+
+func (r *receivedRecord) matchesSelectedState(hs *raftpb.HardState) bool {
+	return hs.GetCommit() == r.After.Index && hs.GetTerm() == r.Term && hs.GetVote() == r.Vote
+}
+
 func (image *receivedWALInspection) matchesEmptyCut(cut *walpb.Snapshot) bool {
 	return image.suffixLength == 0 && image.cut.GetTerm() == cut.GetTerm() && image.cut.GetIndex() == cut.GetIndex() && proto.Equal(image.cut.ConfState, cut.ConfState)
 }
@@ -556,7 +574,7 @@ func (r *receivedRecord) seedSibling(dir string, image *receivedWALInspection) (
 		return nil, errors.WithStack(err)
 	}
 	if r.Before.Index != 0 {
-		if err = w.SaveSnapshot(image.siblingSnapshot()); err != nil {
+		if err = w.SaveSnapshot(image.cut); err != nil {
 			return nil, errors.Join(err, w.Close())
 		}
 	}

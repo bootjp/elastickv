@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,6 +30,11 @@ func TestRouteScopedPeerCapability(t *testing.T) {
 	trust := mvccActivationTrust{Group: 2, Lineage: [16]byte{1}, Members: map[uint64][]byte{1: {1}, 2: {2}}}
 	e := routeDigestEngine{digest: trust.routeDigest()}
 	status := &pb.RaftAdminStatusResponse{}
+	require.False(t, routePeerReady(e, status))
+	raw, err := json.Marshal(trust)
+	require.NoError(t, err)
+	legacy := sha256.Sum256(append([]byte("elastickv/route-v4/drain-1\x00"), raw...))
+	status.RouteV4TrustDigest = legacy[:]
 	require.False(t, routePeerReady(e, status))
 	status.RouteV4TrustDigest = e.digest[:]
 	require.True(t, routePeerReady(e, status))

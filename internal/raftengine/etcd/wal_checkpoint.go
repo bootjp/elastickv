@@ -70,6 +70,9 @@ func pinCheckpointSuccessor(storage etcdstorage.Storage, path string) (*os.Root,
 func (s *checkpointStorage) SaveSnap(snapshot *raftpb.Snapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := validateSnapshotFields(snapshot); err != nil {
+		return err
+	}
 	if err := s.descriptors.save(snapshot); err != nil {
 		return err
 	}

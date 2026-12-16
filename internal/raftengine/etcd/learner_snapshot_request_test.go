@@ -71,3 +71,17 @@ func TestMVCCLearnerExplicitSnapshotUsesNativeProgress(t *testing.T) {
 	require.False(t, raw.RequestLearnerSnapshot(2, request.Minimum), "a second native attempt must not replace the active attempt")
 	advance(ready)
 }
+
+func TestCompletedLearnerRequestStopsFurtherSnapshotDemand(t *testing.T) {
+	request := raftengine.LearnerSnapshotRequest{Peer: 2, AddedIndex: 9, Minimum: 9, Participation: [32]byte{1}}
+	e := &Engine{
+		learnerRequests:      []raftengine.LearnerSnapshotRequest{request},
+		snapshotDemandByPeer: map[uint64]uint64{2: 9, 3: 15},
+		learnerSnapshotSends: map[uint64]learnerSnapshotSend{2: {participation: request.Participation}},
+	}
+	e.replaceLearnerSnapshotRequests(nil)
+	require.Empty(t, e.learnerRequests)
+	require.NotContains(t, e.snapshotDemandByPeer, uint64(2))
+	require.NotContains(t, e.learnerSnapshotSends, uint64(2))
+	require.Equal(t, uint64(15), e.snapshotDemandByPeer[3])
+}

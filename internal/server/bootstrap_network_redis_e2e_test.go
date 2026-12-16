@@ -67,7 +67,8 @@ func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess,
 	tracker := kv.NewActiveTimestampTracker()
 	t.Cleanup(tracker.Close)
 	server, compactor, listener, err := prepareRedisServer(process.ctx, &net.ListenConfig{}, "127.0.0.1:0", process.shards,
-		clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate), leaders, nil, registry, tracker, nil, 0)
+		clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate), leaders, nil, registry, tracker, nil, 0,
+		func(ctx context.Context, _ []byte) error { return process.shard.CheckTxnAttempt(ctx) })
 	require.NoError(t, err)
 	t.Cleanup(server.Stop)
 	client := redis.NewClient(&redis.Options{Addr: listener.Addr().String(), Protocol: 2, DisableIdentity: true, MaxRetries: -1, ContextTimeoutEnabled: true})
@@ -99,6 +100,9 @@ func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
 		require.Eventually(t, process.runtime.PublicReady, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 		require.True(t, process.runtime.BootstrapNetwork.DataReady())
 	}
+	runner := runtimeServerRunner{ctx: leader.ctx, eg: leader.eg, shardGroups: map[uint64]*kv.ShardGroup{1: leader.shard}, runtimes: []*clusterbootstrap.GroupRuntime{leader.runtime}, coordinate: leader.coordinate}
+	runner.startTxnAttemptActivationWorkers()
+	require.Eventually(t, func() bool { return follower.shard.CheckTxnAttempt(ctx) == nil }, bootstrapE2EWaitTimeout, 25*time.Millisecond)
 	// Real Redis ingress/forwarding retains Data ownership at each receiver.
 	// Redis TCP forwarding is distinct from the pinned gRPC network tests.
 	require.NotEqual(t, raftengine.StateLeader, follower.runtime.Engine.State())

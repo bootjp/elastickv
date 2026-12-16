@@ -282,6 +282,7 @@ const (
 	splitJobListCursorJobIDOff     = splitJobListCursorTerminalOff + 8
 	splitJobListCursorEncodedBytes = splitJobListCursorJobIDOff + 8
 	SplitMigrationCapabilityV2     = "cap_migration_v2"
+	TxnAttemptCapabilityV1         = "cap_txn_attempt_receipt_v1"
 	splitMigrationCapabilityV2     = SplitMigrationCapabilityV2
 
 	splitPromotionDefaultMaxVersions = 1024
@@ -403,11 +404,10 @@ func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, e
 	}
 	gcErr := s.gcSplitJobHistory(ctx, jobs, time.Now())
 	if job, ok := s.nextSplitRunnerJob(jobs); ok {
-		soon, runErr := s.runSplitJobRunnerJob(ctx, job)
 		if gcErr != nil {
-			return soon, errors.Join(runErr, gcErr)
+			slog.Warn("split job history GC failed", "err", gcErr)
 		}
-		return soon, runErr
+		return s.runSplitJobRunnerJob(ctx, job)
 	}
 	return false, gcErr
 }
@@ -1062,11 +1062,11 @@ func (s *DistributionServer) StartSplitMigration(ctx context.Context, req *pb.St
 
 func (s *DistributionServer) GetSplitMigrationCapability(ctx context.Context, _ *pb.GetSplitMigrationCapabilityRequest) (*pb.GetSplitMigrationCapabilityResponse, error) {
 	if !s.splitMigrationCapabilityReady(ctx) {
-		return &pb.GetSplitMigrationCapabilityResponse{}, nil
+		return &pb.GetSplitMigrationCapabilityResponse{Capabilities: []string{TxnAttemptCapabilityV1}}, nil
 	}
 	return &pb.GetSplitMigrationCapabilityResponse{
 		MigrationCapable: true,
-		Capabilities:     []string{splitMigrationCapabilityV2},
+		Capabilities:     []string{splitMigrationCapabilityV2, TxnAttemptCapabilityV1},
 	}, nil
 }
 

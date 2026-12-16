@@ -123,6 +123,25 @@ func ProbeSplitMigrationCapabilityPeerWithDial(ctx context.Context, address stri
 	return nil
 }
 
+func ProbeTxnAttemptCapabilityPeerWithDial(ctx context.Context, address string, providers ...kv.GRPCDialOptionsForAddress) error {
+	if strings.TrimSpace(address) == "" {
+		return errors.New("empty transaction attempt capability peer address")
+	}
+	conn, err := kv.NewGRPCClient(address, providers...)
+	if err != nil {
+		return errors.Wrapf(err, "dial transaction attempt capability peer %s", address)
+	}
+	defer func() { _ = conn.Close() }()
+	resp, err := pb.NewDistributionClient(conn).GetSplitMigrationCapability(ctx, &pb.GetSplitMigrationCapabilityRequest{})
+	if err != nil {
+		return errors.Wrapf(err, "probe transaction attempt capability peer %s", address)
+	}
+	if resp == nil || !slices.Contains(resp.GetCapabilities(), TxnAttemptCapabilityV1) {
+		return errors.Errorf("peer does not advertise %s", TxnAttemptCapabilityV1)
+	}
+	return nil
+}
+
 type SplitPromotionLeaderResolver func(distribution.SplitJob) (string, error)
 
 type SplitMigrationLeaderResolver func(uint64) (string, error)

@@ -6,6 +6,10 @@ service EtcdRaft {
   rpc Send(EtcdRaftMessage) returns (EtcdRaftAck) {}
   rpc SendStream(stream EtcdRaftMessage) returns (EtcdRaftAck) {}
   rpc SendSnapshot(stream EtcdRaftSnapshotChunk) returns (EtcdRaftAck) {}
+  // Authenticated MVCC snapshots that require a signed peer inventory.
+  rpc SendSnapshotWithRoutes(stream EtcdRaftSnapshotChunk) returns (EtcdRaftAck) {}
+  // Confirms signed snapshot route support for the named Raft member.
+  rpc CheckSnapshotRoutes(EtcdRaftSnapshotRouteProbe) returns (EtcdRaftSnapshotRouteProbe) {}
   rpc ObserveRedisFenceGC(EtcdRaftRedisFenceGCProbe) returns (EtcdRaftRedisFenceGCProbe) {}
 }
 
@@ -20,6 +24,14 @@ message EtcdRaftSnapshotChunk {
 }
 
 message EtcdRaftAck {}
+
+message EtcdRaftSnapshotRouteProbe {
+  uint64 group_id = 1;
+  uint64 member_id = 2;
+  bytes nonce = 3;
+  // The response signs the identity and challenge with the Raft peer key.
+  bytes signature = 4;
+}
 
 // A read-only capability challenge bound to a live Raft configuration.
 message EtcdRaftRedisFenceGCProbe {

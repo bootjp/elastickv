@@ -790,7 +790,7 @@ func (s *pebbleStore) exportMemComparableFrom(ctx context.Context, reader pebble
 		return ExportVersionsResult{}, err
 	}
 	if pos.hasKey && !pos.logical {
-		return ExportVersionsResult{}, errExportOrderChanged
+		return ExportVersionsResult{}, ErrExportOrderChanged
 	}
 	if err := validateExportCursorRange(opts, pos); err != nil {
 		return ExportVersionsResult{}, err

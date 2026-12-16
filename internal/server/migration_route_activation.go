@@ -15,6 +15,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
@@ -25,7 +26,9 @@ func (t mvccActivationTrust) routeDigest() [32]byte {
 	if err != nil {
 		return [32]byte{}
 	}
-	return sha256.Sum256(append([]byte("elastickv/route-v4/drain-1\x00"), raw...))
+	manifest := store.RouteScopedMigrationManifest()
+	prefix := append([]byte("elastickv/route-v4/drain-2\x00"), manifest[:]...)
+	return sha256.Sum256(append(prefix, raw...))
 }
 
 func signRouteRequest(dir string, group, member uint64, keyPath string, out io.Writer) error {

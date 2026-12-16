@@ -25,6 +25,12 @@ func (f *kvFSM) MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, boo
 	}, present, errors.WithStack(err)
 }
 
+// SetSnapshotCandidateGenerationStamp binds the selected FSM to the WAL
+// prepared after validating the isolated candidate.
+func (f *kvFSM) SetSnapshotCandidateGenerationStamp(stamp []byte) error {
+	return errors.WithStack(store.SetSnapshotCandidateGenerationStamp(f.store, stamp))
+}
+
 func (f *kvFSM) RestoreRaftSnapshotGenerationTail(r io.Reader, index, commit uint64, stamp []byte,
 	apply func(raftengine.StateMachine) error, complete func() error,
 ) error {

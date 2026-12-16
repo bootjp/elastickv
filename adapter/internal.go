@@ -1009,9 +1009,9 @@ func exportRangeVersionsRequestRouteUnbounded(req *pb.ExportRangeVersionsRequest
 func (i *Internal) streamExportRangeVersions(req *pb.ExportRangeVersionsRequest, stream pb.Internal_ExportRangeVersionsServer) error {
 	opts := i.exportRangeVersionsOptions(req)
 	for pages := uint32(1); ; pages++ {
-		result, err := i.store.ExportVersions(stream.Context(), opts)
+		result, err := i.exportRangePage(stream.Context(), opts)
 		if err != nil {
-			return errors.WithStack(err)
+			return err
 		}
 		if !result.Done && bytes.Equal(opts.Cursor, result.NextCursor) {
 			return errors.WithStack(status.Error(codes.Internal, "migration export cursor did not progress"))
@@ -1034,6 +1034,14 @@ func (i *Internal) streamExportRangeVersions(req *pb.ExportRangeVersionsRequest,
 		}
 		opts.Cursor = result.NextCursor
 	}
+}
+
+func (i *Internal) exportRangePage(ctx context.Context, opts store.ExportVersionsOptions) (store.ExportVersionsResult, error) {
+	result, err := i.store.ExportVersions(ctx, opts)
+	if errors.Is(err, store.ErrExportOrderChanged) {
+		return store.ExportVersionsResult{}, migrationExportOrderChangedError()
+	}
+	return result, errors.WithStack(err)
 }
 
 // checkMigrationExportPageSize refuses to send a page the transport cannot

@@ -1604,10 +1604,10 @@ func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64, version 
 }
 
 func (s *pebbleStore) getAtFrom(ctx context.Context, reader pebble.Reader, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
-	seekKey := s.keys.point(key, ts)
+	seekKey, endKey := s.keys.pointBounds(key, ts)
 	iter, err := reader.NewIter(&pebble.IterOptions{
 		LowerBound: seekKey,
-		UpperBound: s.keys.versionEnd(key),
+		UpperBound: endKey,
 	})
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -1617,7 +1617,7 @@ func (s *pebbleStore) getAtFrom(ctx context.Context, reader pebble.Reader, key [
 	if !s.seekVisibleVersion(iter, key, seekKey) {
 		return missingIteratorValue(iter)
 	}
-	return s.readVisibleVersion(ctx, iter, key, ts, version)
+	return s.readVisibleVersionAtSeek(ctx, iter, key, seekKey, ts, version)
 }
 
 // readVisibleVersion examines the iterator's current entry and
@@ -1633,12 +1633,15 @@ func (s *pebbleStore) getAtFrom(ctx context.Context, reader pebble.Reader, key [
 // values, in which case the visibility checks below are operating
 // on authenticated bytes.
 func (s *pebbleStore) readVisibleVersion(ctx context.Context, iter *pebble.Iterator, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
+	return s.readVisibleVersionAtSeek(ctx, iter, key, nil, ts, version)
+}
+
+func (s *pebbleStore) readVisibleVersionAtSeek(ctx context.Context, iter *pebble.Iterator, key, seekKey []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	if !s.skipMetadataForward(iter) {
 		return missingIteratorValue(iter)
 	}
 	k := iter.Key()
-	userKey, commitTS := s.keys.decode(k)
-	if !bytes.Equal(userKey, key) {
+	if !s.keys.matchesPointKey(k, key, seekKey) {
 		return nil, ErrKeyNotFound
 	}
 	sv, err := decodeValue(iter.Value())
@@ -1659,7 +1662,7 @@ func (s *pebbleStore) readVisibleVersion(ctx context.Context, iter *pebble.Itera
 		return nil, ErrKeyNotFound
 	}
 	if version != nil {
-		version.TS = commitTS
+		_, version.TS = s.keys.decode(k)
 		version.ExpireAt = sv.ExpireAt
 	}
 	return finishAuthenticatedValue(plain, flag)
@@ -1722,10 +1725,10 @@ func (s *pebbleStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, t
 }
 
 func (s *pebbleStore) versionExistsAtOrBeforeLocked(ctx context.Context, key []byte, ts uint64) (bool, error) {
-	seekKey := s.keys.point(key, ts)
+	seekKey, endKey := s.keys.pointBounds(key, ts)
 	iter, err := s.raftEntryReader(ctx).NewIter(&pebble.IterOptions{
 		LowerBound: seekKey,
-		UpperBound: s.keys.versionEnd(key),
+		UpperBound: endKey,
 	})
 	if err != nil {
 		return false, errors.WithStack(err)
@@ -1738,8 +1741,7 @@ func (s *pebbleStore) versionExistsAtOrBeforeLocked(ctx context.Context, key []b
 		}
 		return false, nil
 	}
-	userKey, _ := s.keys.decode(iter.Key())
-	if !bytes.Equal(userKey, key) {
+	if !s.keys.matchesPointKey(iter.Key(), key, seekKey) {
 		return false, nil
 	}
 	retired, err := s.retiredIteratorEntry(ctx, iter)
@@ -1789,7 +1791,7 @@ func (s *pebbleStore) getAtBatchWithIter(ctx context.Context, iter *pebble.Itera
 			}
 			continue
 		}
-		value, err := s.readVisibleVersion(ctx, iter, key, ts, nil)
+		value, err := s.readVisibleVersionAtSeek(ctx, iter, key, seekKey, ts, nil)
 		if err != nil {
 			if errors.Is(err, ErrKeyNotFound) {
 				continue
@@ -1886,6 +1888,40 @@ func (s *pebbleStore) committedVersionAtWith(r pebble.Reader, key []byte, commit
 		return false, errors.WithStack(err)
 	}
 	return true, nil
+}
+
+func (s *pebbleStore) CommittedValueAt(ctx context.Context, key []byte, commitTS uint64) ([]byte, bool, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, false, err
+	}
+	encoded := s.keys.point(key, commitTS)
+	if s.keys.isMeta(encoded) {
+		return nil, false, nil
+	}
+	value, closer, err := s.raftEntryReader(ctx).Get(encoded)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	sv, decodeErr := decodeValueView(value)
+	var plain []byte
+	if decodeErr == nil {
+		plain, decodeErr = s.decryptForKey(encoded, sv, sv.Value)
+	}
+	// The plaintext path aliases Pebble's Get buffer. Copy it while the
+	// closer still owns the buffer, before releasing that lifetime.
+	plain = bytes.Clone(plain)
+	if err := errors.Join(decodeErr, closer.Close()); err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	if sv.Tombstone {
+		return nil, false, nil
+	}
+	return plain, true, nil
 }
 
 func (s *pebbleStore) processFoundValue(ctx context.Context, iter *pebble.Iterator, userKey []byte, ts uint64) (*KVPair, error) {

@@ -227,8 +227,11 @@ func (j *mvccWALJournal) rebuildWALUpdate(ctx context.Context, stage string, p m
 		if err := proto.Unmarshal(p.Snapshot, snapshot); err != nil {
 			return before, nil, errors.WithStack(err)
 		}
+		if err := validateSnapshotFields(snapshot); err != nil {
+			return before, nil, err
+		}
 		expected, err := projectMVCCCheckpoint(ctx, j.dir, stage, before, entries, snapshot)
-		return expected, func(w *wal.WAL) error { return w.SaveSnapshot(raftSnapshotMarker(snapshot)) }, err
+		return expected, func(w *wal.WAL) error { return w.SaveSnapshot(routedSnapshotMarker(snapshot)) }, err
 	}
 	state, update, err := p.decodeUpdate()
 	if err != nil {

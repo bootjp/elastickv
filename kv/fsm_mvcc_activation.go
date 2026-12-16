@@ -153,7 +153,10 @@ func matchesMVCCActivationEntry(entry raftengine.AppliedEntryIdentity, previous,
 func MVCCActivationConfigurationMatches(want, got raftengine.NativeConfiguration) bool {
 	return want.Index != 0 && want.Index == got.Index && len(want.Voters) != 0 && want.AutoLeave == got.AutoLeave &&
 		sameCapabilityIDs(want.Voters, got.Voters) && sameCapabilityIDs(want.VotersOutgoing, got.VotersOutgoing) &&
-		sameCapabilityIDs(want.Learners, got.Learners) && sameCapabilityIDs(want.LearnersNext, got.LearnersNext) && slices.Equal(want.Members, got.Members)
+		sameCapabilityIDs(want.Learners, got.Learners) && sameCapabilityIDs(want.LearnersNext, got.LearnersNext) &&
+		// A replica's listening address is local transport state. Only member
+		// IDs and Raft roles are part of the deterministic apply decision.
+		slices.EqualFunc(want.Members, got.Members, func(a, b raftengine.NativeConfigurationMember) bool { return a.ID == b.ID })
 }
 
 // MVCCLearnerActivation returns the durable activation identity needed for

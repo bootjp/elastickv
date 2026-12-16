@@ -161,6 +161,75 @@ func (*EtcdRaftAck) Descriptor() ([]byte, []int) {
 	return file_etcd_raft_proto_rawDescGZIP(), []int{2}
 }
 
+type EtcdRaftSnapshotRouteProbe struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	GroupId  uint64                 `protobuf:"varint,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	MemberId uint64                 `protobuf:"varint,2,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
+	Nonce    []byte                 `protobuf:"bytes,3,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	// The response signs the identity and challenge with the Raft peer key.
+	Signature     []byte `protobuf:"bytes,4,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EtcdRaftSnapshotRouteProbe) Reset() {
+	*x = EtcdRaftSnapshotRouteProbe{}
+	mi := &file_etcd_raft_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EtcdRaftSnapshotRouteProbe) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EtcdRaftSnapshotRouteProbe) ProtoMessage() {}
+
+func (x *EtcdRaftSnapshotRouteProbe) ProtoReflect() protoreflect.Message {
+	mi := &file_etcd_raft_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EtcdRaftSnapshotRouteProbe.ProtoReflect.Descriptor instead.
+func (*EtcdRaftSnapshotRouteProbe) Descriptor() ([]byte, []int) {
+	return file_etcd_raft_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *EtcdRaftSnapshotRouteProbe) GetGroupId() uint64 {
+	if x != nil {
+		return x.GroupId
+	}
+	return 0
+}
+
+func (x *EtcdRaftSnapshotRouteProbe) GetMemberId() uint64 {
+	if x != nil {
+		return x.MemberId
+	}
+	return 0
+}
+
+func (x *EtcdRaftSnapshotRouteProbe) GetNonce() []byte {
+	if x != nil {
+		return x.Nonce
+	}
+	return nil
+}
+
+func (x *EtcdRaftSnapshotRouteProbe) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
 // A read-only capability challenge bound to a live Raft configuration.
 type EtcdRaftRedisFenceGCProbe struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
@@ -176,7 +245,7 @@ type EtcdRaftRedisFenceGCProbe struct {
 
 func (x *EtcdRaftRedisFenceGCProbe) Reset() {
 	*x = EtcdRaftRedisFenceGCProbe{}
-	mi := &file_etcd_raft_proto_msgTypes[3]
+	mi := &file_etcd_raft_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -188,7 +257,7 @@ func (x *EtcdRaftRedisFenceGCProbe) String() string {
 func (*EtcdRaftRedisFenceGCProbe) ProtoMessage() {}
 
 func (x *EtcdRaftRedisFenceGCProbe) ProtoReflect() protoreflect.Message {
-	mi := &file_etcd_raft_proto_msgTypes[3]
+	mi := &file_etcd_raft_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -201,7 +270,7 @@ func (x *EtcdRaftRedisFenceGCProbe) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EtcdRaftRedisFenceGCProbe.ProtoReflect.Descriptor instead.
 func (*EtcdRaftRedisFenceGCProbe) Descriptor() ([]byte, []int) {
-	return file_etcd_raft_proto_rawDescGZIP(), []int{3}
+	return file_etcd_raft_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *EtcdRaftRedisFenceGCProbe) GetGroupId() uint64 {
@@ -257,19 +326,26 @@ const file_etcd_raft_proto_rawDesc = "" +
 	"\bmetadata\x18\x01 \x01(\fR\bmetadata\x12\x14\n" +
 	"\x05chunk\x18\x02 \x01(\fR\x05chunk\x12\x14\n" +
 	"\x05final\x18\x03 \x01(\bR\x05final\"\r\n" +
-	"\vEtcdRaftAck\"\xca\x01\n" +
+	"\vEtcdRaftAck\"\x88\x01\n" +
+	"\x1aEtcdRaftSnapshotRouteProbe\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x1b\n" +
+	"\tmember_id\x18\x02 \x01(\x04R\bmemberId\x12\x14\n" +
+	"\x05nonce\x18\x03 \x01(\fR\x05nonce\x12\x1c\n" +
+	"\tsignature\x18\x04 \x01(\fR\tsignature\"\xca\x01\n" +
 	"\x19EtcdRaftRedisFenceGCProbe\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\x04R\agroupId\x12\x1b\n" +
 	"\tmember_id\x18\x02 \x01(\x04R\bmemberId\x12\x12\n" +
 	"\x04term\x18\x03 \x01(\x04R\x04term\x12/\n" +
 	"\x13configuration_index\x18\x04 \x01(\x04R\x12configurationIndex\x12\x14\n" +
 	"\x05nonce\x18\x05 \x01(\fR\x05nonce\x12\x1a\n" +
-	"\bprotocol\x18\x06 \x01(\rR\bprotocol2\xf1\x01\n" +
+	"\bprotocol\x18\x06 \x01(\rR\bprotocol2\x88\x03\n" +
 	"\bEtcdRaft\x12(\n" +
 	"\x04Send\x12\x10.EtcdRaftMessage\x1a\f.EtcdRaftAck\"\x00\x120\n" +
 	"\n" +
 	"SendStream\x12\x10.EtcdRaftMessage\x1a\f.EtcdRaftAck\"\x00(\x01\x128\n" +
-	"\fSendSnapshot\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01\x12O\n" +
+	"\fSendSnapshot\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01\x12B\n" +
+	"\x16SendSnapshotWithRoutes\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01\x12Q\n" +
+	"\x13CheckSnapshotRoutes\x12\x1b.EtcdRaftSnapshotRouteProbe\x1a\x1b.EtcdRaftSnapshotRouteProbe\"\x00\x12O\n" +
 	"\x13ObserveRedisFenceGC\x12\x1a.EtcdRaftRedisFenceGCProbe\x1a\x1a.EtcdRaftRedisFenceGCProbe\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
 
 var (
@@ -284,24 +360,29 @@ func file_etcd_raft_proto_rawDescGZIP() []byte {
 	return file_etcd_raft_proto_rawDescData
 }
 
-var file_etcd_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_etcd_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_etcd_raft_proto_goTypes = []any{
-	(*EtcdRaftMessage)(nil),           // 0: EtcdRaftMessage
-	(*EtcdRaftSnapshotChunk)(nil),     // 1: EtcdRaftSnapshotChunk
-	(*EtcdRaftAck)(nil),               // 2: EtcdRaftAck
-	(*EtcdRaftRedisFenceGCProbe)(nil), // 3: EtcdRaftRedisFenceGCProbe
+	(*EtcdRaftMessage)(nil),            // 0: EtcdRaftMessage
+	(*EtcdRaftSnapshotChunk)(nil),      // 1: EtcdRaftSnapshotChunk
+	(*EtcdRaftAck)(nil),                // 2: EtcdRaftAck
+	(*EtcdRaftSnapshotRouteProbe)(nil), // 3: EtcdRaftSnapshotRouteProbe
+	(*EtcdRaftRedisFenceGCProbe)(nil),  // 4: EtcdRaftRedisFenceGCProbe
 }
 var file_etcd_raft_proto_depIdxs = []int32{
 	0, // 0: EtcdRaft.Send:input_type -> EtcdRaftMessage
 	0, // 1: EtcdRaft.SendStream:input_type -> EtcdRaftMessage
 	1, // 2: EtcdRaft.SendSnapshot:input_type -> EtcdRaftSnapshotChunk
-	3, // 3: EtcdRaft.ObserveRedisFenceGC:input_type -> EtcdRaftRedisFenceGCProbe
-	2, // 4: EtcdRaft.Send:output_type -> EtcdRaftAck
-	2, // 5: EtcdRaft.SendStream:output_type -> EtcdRaftAck
-	2, // 6: EtcdRaft.SendSnapshot:output_type -> EtcdRaftAck
-	3, // 7: EtcdRaft.ObserveRedisFenceGC:output_type -> EtcdRaftRedisFenceGCProbe
-	4, // [4:8] is the sub-list for method output_type
-	0, // [0:4] is the sub-list for method input_type
+	1, // 3: EtcdRaft.SendSnapshotWithRoutes:input_type -> EtcdRaftSnapshotChunk
+	3, // 4: EtcdRaft.CheckSnapshotRoutes:input_type -> EtcdRaftSnapshotRouteProbe
+	4, // 5: EtcdRaft.ObserveRedisFenceGC:input_type -> EtcdRaftRedisFenceGCProbe
+	2, // 6: EtcdRaft.Send:output_type -> EtcdRaftAck
+	2, // 7: EtcdRaft.SendStream:output_type -> EtcdRaftAck
+	2, // 8: EtcdRaft.SendSnapshot:output_type -> EtcdRaftAck
+	2, // 9: EtcdRaft.SendSnapshotWithRoutes:output_type -> EtcdRaftAck
+	3, // 10: EtcdRaft.CheckSnapshotRoutes:output_type -> EtcdRaftSnapshotRouteProbe
+	4, // 11: EtcdRaft.ObserveRedisFenceGC:output_type -> EtcdRaftRedisFenceGCProbe
+	6, // [6:12] is the sub-list for method output_type
+	0, // [0:6] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -318,7 +399,7 @@ func file_etcd_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_etcd_raft_proto_rawDesc), len(file_etcd_raft_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

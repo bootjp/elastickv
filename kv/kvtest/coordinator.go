@@ -292,6 +292,13 @@ func (c *LocalCoordinator) applyOCC(ctx context.Context, req *kv.OperationGroup[
 			return errors.WithStack(kv.ErrVersionCASUnavailable)
 		}
 	}
+	if req.IsTxn && len(req.TxnAttemptID) != 0 {
+		receipt, err := kv.TxnAttemptReceiptMutation(req.TxnAttemptID, kv.PrimaryKeyForElems(req.Elems))
+		if err != nil {
+			return err
+		}
+		mutations = append(mutations, receipt)
+	}
 	var reads [][]byte
 	if c.options.ValidateReadKeys {
 		reads = req.ReadKeys

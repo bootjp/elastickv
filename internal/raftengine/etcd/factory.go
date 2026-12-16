@@ -13,6 +13,8 @@ import (
 
 // FactoryConfig holds etcd-specific engine parameters.
 type FactoryConfig struct {
+	// SharedGRPCListener means Raft peers also serve KV forwarding on their Raft endpoint.
+	SharedGRPCListener bool
 	namespaceOwnership io.Closer
 	namespaceRecovery  NamespaceRecoveryVerifier
 	directoryOwnership *RaftDirectoryOwnership
@@ -144,13 +146,8 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	}
 
 	engine, err := Open(context.Background(), OpenConfig{
-		factoryTransport: func(selected []Peer) *GRPCTransport {
-			if transport == nil && len(selected) > 1 {
-				transport = NewGRPCTransport(selected)
-				transport.setStartupIngressBlocked(true)
-			}
-			return transport
-		},
+		factoryTransport:          true,
+		SharedGRPCListener:        f.cfg.SharedGRPCListener,
 		ReceivedSnapshotOpen:      prepared,
 		ValidateRecovered:         startup.ValidateRecovered,
 		ValidateReceivedSnapshot:  startup.ValidateReceivedSnapshot,
@@ -188,6 +185,7 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 	if err != nil {
 		return nil, closeFailedEngineOpen(startup, transport, err)
 	}
+	transport = engine.transport
 
 	if startup.EngineOpened != nil {
 		startup.EngineOpened(engine)

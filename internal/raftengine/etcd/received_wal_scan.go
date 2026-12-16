@@ -336,10 +336,6 @@ func (w *receivedWALInspection) visitRows(visit func(int64, receivedWALRow) erro
 	return nil
 }
 
-func (w *receivedWALInspection) siblingSnapshot() *walpb.Snapshot {
-	return &walpb.Snapshot{Index: proto.Uint64(w.cut.GetIndex()), Term: proto.Uint64(w.cut.GetTerm()), ConfState: w.cut.ConfState}
-}
-
 func (w *receivedWALInspection) snapshotRecord(row receivedWALRow) (*walpb.Snapshot, error) {
 	raw, err := w.spool.bytes(row)
 	if err != nil {
@@ -353,7 +349,7 @@ func (w *receivedWALInspection) snapshotRecord(row receivedWALRow) (*walpb.Snaps
 }
 
 func (w *receivedWALInspection) checkSiblingHeader() error {
-	for _, size := range []int{len(w.header.metadata), proto.Size(w.siblingSnapshot()), proto.Size(w.header.hardState)} {
+	for _, size := range []int{len(w.header.metadata), proto.Size(w.cut), proto.Size(w.header.hardState)} {
 		if err := checkReceivedRewriteSize(size); err != nil {
 			return err
 		}

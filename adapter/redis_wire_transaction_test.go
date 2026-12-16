@@ -130,6 +130,7 @@ func startRedisWireServer(t *testing.T, st store.MVCCStore, coord kv.Coordinator
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	options = append([]RedisServerOption{WithRedisRequestAdmission(g.admit), WithOnePhaseTxnDedup(false),
+		WithRedisTxnAttemptCapabilityGate(func(context.Context, []byte) error { return nil }),
 		WithRedisRequestObserver(monitoring.NewRegistry("wire-transaction", "local").RedisObserver())}, options...)
 	s := NewRedisServer(l, l.Addr().String(), st, coord, nil, nil, options...)
 	done := make(chan error, 1)

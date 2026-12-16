@@ -190,4 +190,16 @@ func TestLegacyTransportCanCreateFreshClientAfterClose(t *testing.T) {
 	cached, err := transport.clientForPeerContext(t.Context(), peer)
 	require.NoError(t, err)
 	require.Same(t, client, cached)
+
+	freshConn := transport.conns[peer.Address]
+	require.NoError(t, transport.Close())
+	require.Equal(t, connectivity.Shutdown, freshConn.GetState())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client, err = transport.clientForPeerContext(ctx, peer)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, client)
+	require.Empty(t, transport.conns)
+	require.Empty(t, transport.clients)
 }

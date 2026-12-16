@@ -23,7 +23,9 @@ func TestMigrationMembershipWiringKeepsEnvelopeProposerAndTSOIsolation(t *testin
 	proposer := &capabilityConfigEngine{}
 	runtime := &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Store: store.NewMVCCStore(), Engine: capabilityConfigEngine{}}}
 	runtime.Spec.ID = 7
-	gate, ok := migrationMembershipInterceptor(runtime, nil, proposer, t.Name(), nil).(*adapter.MigrationNamespaceMembershipGate)
+	attemptGate, ok := migrationMembershipInterceptor(runtime, nil, proposer, t.Name(), nil).(*adapter.TxnAttemptMembershipGate)
+	require.True(t, ok)
+	gate, ok := attemptGate.Next.(*adapter.MigrationNamespaceMembershipGate)
 	require.True(t, ok)
 	require.Same(t, proposer, gate.Proposer, "namespace prejoin must use the envelope-aware proposer passed by main")
 	_, ok = gate.Next.(*adapter.MigrationMembershipGate)

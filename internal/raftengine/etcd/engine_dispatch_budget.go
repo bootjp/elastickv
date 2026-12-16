@@ -30,6 +30,9 @@ func (e *Engine) tryOwnDispatchRequest(request dispatchRequest) (dispatchRequest
 		budget = p.outboundControl
 	}
 	bytes := pipelineAddBytes(outboundDispatchBytes(&message), outboundPromotionBytes(request))
+	route := request.senderRoute
+	bytes = pipelineAddBytes(bytes, uint64(len(route.ID)+len(route.Address))*outboundCapacityFactor)
+	bytes = pipelineAddBytes(bytes, outboundSnapshotPeerBytes(route.Peers))
 	permit, err := budget.tryAcquire(bytes)
 	if err != nil {
 		return dispatchRequest{}, false
@@ -38,6 +41,15 @@ func (e *Engine) tryOwnDispatchRequest(request dispatchRequest) (dispatchRequest
 	e.pinDispatchSnapshot(&request, message)
 	request.msg = cloneDispatchMessage(message)
 	return request, true
+}
+
+func outboundSnapshotPeerBytes(peers []Peer) uint64 {
+	const peerBytes = 8 + 6*pipelinePointerBytes // NodeID and three string headers.
+	bytes := pipelineArrayBytes(cap(peers), peerBytes)
+	for _, peer := range peers {
+		bytes = pipelineAddBytes(bytes, uint64(len(peer.ID)+len(peer.Address)+len(peer.Suffrage))*outboundCapacityFactor)
+	}
+	return bytes
 }
 
 func outboundPromotionBytes(request dispatchRequest) uint64 {

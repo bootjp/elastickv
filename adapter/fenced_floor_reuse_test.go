@@ -76,10 +76,12 @@ func TestFencedFloorRedisPendingOutcome(t *testing.T) {
 			name     string
 			response error
 			allocErr error
+			inactive bool
 		}{
-			{"reuse-allocation", store.ErrWriteConflict, raftengine.ErrLeadershipTransferInProgress},
-			{"retryable-allocation", store.ErrWriteConflict, kv.ErrTxnLocked},
-			{"lost-response", io.EOF, raftengine.ErrLeadershipTransferInProgress},
+			{"reuse-allocation", store.ErrWriteConflict, raftengine.ErrLeadershipTransferInProgress, false},
+			{"retryable-allocation", store.ErrWriteConflict, kv.ErrTxnLocked, false},
+			{"lost-response", io.EOF, raftengine.ErrLeadershipTransferInProgress, false},
+			{"legacy-conflict", store.ErrWriteConflict, raftengine.ErrLeadershipTransferInProgress, true},
 		} {
 			t.Run(op.name+"/"+fault.name, func(t *testing.T) {
 				st := newRedisWireStore(t)
@@ -88,7 +90,11 @@ func TestFencedFloorRedisPendingOutcome(t *testing.T) {
 					response:             fault.response,
 					allocErr:             fault.allocErr,
 				}
-				s := NewRedisServer(nil, "", st, coord, nil, nil, WithOnePhaseTxnDedup(true))
+				opts := []RedisServerOption{WithOnePhaseTxnDedup(true)}
+				if !fault.inactive {
+					opts = append(opts, WithRedisTxnAttemptCapabilityGate(func(context.Context, []byte) error { return nil }))
+				}
+				s := NewRedisServer(nil, "", st, coord, nil, nil, opts...)
 				t.Cleanup(s.Stop)
 				err := op.run(t, s)
 				require.Equal(t, 1, coord.dispatches)
@@ -102,7 +108,8 @@ func TestFencedFloorRedisPendingOutcome(t *testing.T) {
 					require.NoError(t, probeErr)
 					require.True(t, landed, "missing original write at its commit timestamp")
 				}
-				if errors.Is(fault.response, store.ErrWriteConflict) {
+				require.Equal(t, !fault.inactive, len(first.TxnAttemptID) != 0)
+				if !fault.inactive && errors.Is(fault.response, store.ErrWriteConflict) {
 					require.Equal(t, []uint64{first.StartTS}, coord.failedAfter)
 				} else {
 					require.Empty(t, coord.failedAfter)
@@ -153,7 +160,7 @@ func TestFencedFloorRedisReusePreservesAttempt(t *testing.T) {
 			return &reusableListPush{startTS: 3, commitTS: 7, ops: elems(), readKeys: reads(), length: 4}
 		}
 		pending := attempt()
-		length, drop, err := server.dispatchListPushReuse(t.Context(), []byte("list"), pending)
+		length, drop, err := server.dispatchListPushReuse(t.Context(), pending)
 		require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 		require.False(t, drop)
 		require.Zero(t, length)

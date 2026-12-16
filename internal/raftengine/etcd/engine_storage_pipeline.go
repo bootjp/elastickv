@@ -117,6 +117,7 @@ type engineStoragePipeline struct {
 	diskDeferred, applyDeferred       []*pipelineTask
 	diskOutstanding, applyOutstanding int
 	diskIssued, diskRetired           uint64
+	configurationDiskFence            uint64
 	shutdownCommit                    uint64
 	walApplyCursor                    uint64
 	startupMigrated                   bool
@@ -236,7 +237,9 @@ func (e *Engine) enqueuePipelineStep(ctx context.Context, message raftpb.Message
 	if err := contextErr(ctx); err != nil {
 		return err
 	}
-	if err := validatePipelineIngress(&message); err != nil {
+	obsolete := e.requiresMVCCSnapshotRoutes() && message.GetType() == raftpb.MsgSnap &&
+		snapshotIndex(message.GetSnapshot()) <= e.AppliedIndex()
+	if err := validatePipelineIngressWithObsolete(&message, obsolete); err != nil {
 		return err
 	}
 	p := e.storagePipeline
@@ -249,11 +252,15 @@ func (e *Engine) enqueuePipelineStep(ctx context.Context, message raftpb.Message
 }
 
 func validatePipelineIngress(message *raftpb.Message) error {
+	return validatePipelineIngressWithObsolete(message, false)
+}
+
+func validatePipelineIngressWithObsolete(message *raftpb.Message, obsolete bool) error {
 	if etcdraft.IsLocalMsg(message.GetType()) || etcdraft.IsLocalMsgTarget(message.GetFrom()) ||
 		etcdraft.IsLocalMsgTarget(message.GetTo()) || len(message.Responses) > 0 {
 		return errors.WithStack(etcdraft.ErrStepLocalMsg)
 	}
-	return validatePipelineSnapshotIngress(message)
+	return validatePipelineSnapshotIngress(message, obsolete)
 }
 
 // Called with ingressMu held, including the stop-admission check.
@@ -492,8 +499,16 @@ func (p *engineStoragePipeline) reserveReadyOwnership(rd etcdraft.Ready, size ui
 
 func (e *Engine) routePipelineReady(rd etcdraft.Ready) error {
 	e.fencePipelineCommitReplies(&rd)
+	e.capturePromotionWALRoutes()
 	for _, message := range rd.Messages {
 		if err := e.routePipelineReadyMessage(message); err != nil {
+			return err
+		}
+	}
+	if e.pendingWALVerifiedRoutes != nil {
+		// A heartbeat response can bypass the Raft append thread. Serialize
+		// the route-only write behind earlier HardState on the disk worker.
+		if err := e.queuePipelineVerifiedRoutes(); err != nil {
 			return err
 		}
 	}
@@ -552,6 +567,9 @@ func (e *Engine) holdPipelineCommitReply(msg *raftpb.Message, previous, index, d
 	}
 	p := e.storagePipeline
 	bytes := pipelineAddBytes(outboundDispatchBytes(&req.msg), outboundPromotionBytes(req))
+	routeBytes := uint64(len(req.senderRoute.ID)+len(req.senderRoute.Address)) * outboundCapacityFactor
+	bytes = pipelineAddBytes(bytes, routeBytes)
+	bytes = pipelineAddBytes(bytes, outboundSnapshotPeerBytes(req.senderRoute.Peers))
 	if p.stepReply != nil && bytes <= p.stepReply.bytes {
 		req.msg = cloneDispatchMessage(req.msg)
 		req.permit = p.stepReply
@@ -674,17 +692,38 @@ func (e *Engine) queuePipelineAppend(message *raftpb.Message) error {
 	if len(message.Entries) == 0 {
 		budget = p.diskControl
 	}
-	permit, err := budget.tryAcquire(pipelineTaskMessageBytes(message))
+	routes := e.takeWALVerifiedRoutes()
+	size := pipelineTaskMessageBytes(message) + retainedWALVerifiedRouteBytes(routes)
+	permit, err := budget.tryAcquire(size)
 	if err != nil {
 		return errors.Wrap(errStoragePipelineResource, err.Error())
 	}
 	detachPipelineMessage(message)
-	work, err := asyncStorageAppendWork(p.persist, message)
+	work, err := asyncStorageAppendWorkWithRoutes(p.persist, message, routes)
 	if err != nil {
 		permit.Release()
 		return err
 	}
-	task := &pipelineTask{permit: permit, message: message}
+	p.queuePipelineAppendWork(&pipelineTask{permit: permit, message: message}, work, size)
+	return nil
+}
+
+func (e *Engine) queuePipelineVerifiedRoutes() error {
+	p := e.storagePipeline
+	routes := e.takeWALVerifiedRoutes()
+	size := pipelineTaskOverhead + retainedWALVerifiedRouteBytes(routes)
+	permit, err := p.diskControl.tryAcquire(size)
+	if err != nil {
+		return errors.Wrap(errStoragePipelineResource, "verified route persistence")
+	}
+	work := storageWork{run: func() (any, error) {
+		return nil, persistReadyWithRoutes(p.persist, etcdraft.Ready{}, nil, routes)
+	}}
+	p.queuePipelineAppendWork(&pipelineTask{permit: permit}, work, size)
+	return nil
+}
+
+func (p *engineStoragePipeline) queuePipelineAppendWork(task *pipelineTask, work storageWork, size uint64) {
 	run := work.run
 	work.run = func() (any, error) {
 		if err := p.firstFailure(nil); err != nil {
@@ -696,13 +735,19 @@ func (e *Engine) queuePipelineAppend(message *raftpb.Message) error {
 		}
 		return value, err
 	}
-	work.token, work.retainedBytes = task, pipelineTaskMessageBytes(message)
+	work.token, work.retainedBytes = task, size
 	task.work = work
 	p.diskIssued++
 	task.diskSequence = p.diskIssued
+	// A follower can inherit a membership change and win leadership before
+	// its disk actor publishes the append. Fence that interval as well.
+	for _, entry := range task.message.GetEntries() {
+		if entry.GetType() == raftpb.EntryConfChange || entry.GetType() == raftpb.EntryConfChangeV2 {
+			p.configurationDiskFence = task.diskSequence
+		}
+	}
 	p.diskDeferred = append(p.diskDeferred, task)
 	p.diskOutstanding++
-	return nil
 }
 
 func (e *Engine) queuePipelineApply(message *raftpb.Message) error {
@@ -880,11 +925,14 @@ func (e *Engine) publishPipelineAppend(task *pipelineTask, err error) error {
 		return failure
 	}
 	message := task.message
+	if message == nil {
+		return nil // A route-only save has no RawNode response or memory publication.
+	}
 	// MemoryStorage publication is owner-only and follows real Save/Sync.
 	if err := e.pipelineMemoryStorageMutable(); err != nil {
 		return err
 	}
-	if err := e.storage.Append(message.Entries); err != nil {
+	if err := e.applyReadyEntries(message.Entries); err != nil {
 		return errors.WithStack(err)
 	}
 	hs := &raftpb.HardState{Term: message.Term, Vote: message.Vote, Commit: message.Commit}
@@ -949,8 +997,21 @@ func (e *Engine) publishPipelineReceipts(receipts []normalApplyReceipt) error {
 	return nil
 }
 
+func (e *Engine) stepPipelinePeer(message *raftpb.Message, routes mvccInboundRoutes) error {
+	if message.GetType() == raftpb.MsgSnap || !etcdraft.IsEmptySnap(message.Snapshot) {
+		e.nativeConfigurationCache = nil
+	}
+	if err := e.stepWithMVCCReplyRoute(message, routes); err != nil {
+		return err
+	}
+	if isLeaderContactMessage(message.GetType()) {
+		e.followerCommit = e.rawNode.BasicStatus().GetCommit()
+	}
+	return nil
+}
+
 func (e *Engine) stepPipelineOwner(message *raftpb.Message) error {
-	verified, err := e.unwrapMVCCPeerMessage(context.Background(), *message)
+	verified, routes, err := e.unwrapMVCCPeerMessage(context.Background(), *message)
 	if errors.Is(err, errMVCCPeerParticipation) {
 		return nil
 	}
@@ -959,14 +1020,14 @@ func (e *Engine) stepPipelineOwner(message *raftpb.Message) error {
 	}
 	message = &verified
 	if message.GetType() == raftpb.MsgSnap || !etcdraft.IsEmptySnap(message.Snapshot) {
-		return e.queuePipelineReceivedFront(message)
+		return e.queuePipelineReceivedFrontWithLease(message, nil, routes.snapshot)
 	}
 	e.recordLeaderContact(*message)
-	if err := e.stepPeerAndCaptureCommit(message); err != nil {
+	if err := e.stepPipelinePeer(message, routes); err != nil {
 		if errors.Is(err, etcdraft.ErrStepPeerNotFound) {
 			return nil
 		}
-		return errors.WithStack(err)
+		return err
 	}
 	e.recordQuorumAck(*message)
 	return nil
@@ -983,10 +1044,7 @@ func (e *Engine) startupPipeline() error {
 		return e.queuePipelineStartup(true)
 	}
 	if !p.campaignChecked {
-		p.campaignChecked = true
-		if e.rawNode.BasicStatus().RaftState != etcdraft.StateLeader && e.shouldCampaignSingleNode() {
-			return errors.WithStack(e.rawNode.Campaign())
-		}
+		return e.preparePipelineCampaign()
 	}
 	if !p.startupQueued {
 		return e.queuePipelineStartup(false)
@@ -1000,6 +1058,17 @@ func (e *Engine) startupPipeline() error {
 		p.started = true
 		e.publishStatus(before, status)
 		e.markStarted()
+	}
+	return nil
+}
+
+func (e *Engine) preparePipelineCampaign() error {
+	if err := e.validateMVCCSnapshotRouteStartup(); err != nil {
+		return err
+	}
+	e.storagePipeline.campaignChecked = true
+	if e.rawNode.BasicStatus().RaftState != etcdraft.StateLeader && e.shouldCampaignSingleNode() {
+		return errors.WithStack(e.rawNode.Campaign())
 	}
 	return nil
 }
@@ -1473,7 +1542,19 @@ func (e *Engine) stepPipelineIngress(input *pipelineIngress) error {
 	if input.message.GetType() != raftpb.MsgSnap {
 		return e.stepPipelineOwner(&input.message)
 	}
-	if err := e.queuePipelineReceivedFrontWithLease(&input.message, input.lease); err != nil {
+	verified, routes, err := e.unwrapMVCCPeerMessage(context.Background(), input.message)
+	if err != nil {
+		var closeErr error
+		if input.lease != nil {
+			p.snapshotResources.forget(input.lease)
+			closeErr = input.lease.close()
+		}
+		if errors.Is(err, errMVCCPeerParticipation) {
+			return closeErr
+		}
+		return errors.Join(err, closeErr)
+	}
+	if err := e.queuePipelineReceivedFrontWithLease(&verified, input.lease, routes.snapshot); err != nil {
 		return err
 	}
 	if p.normalizingReceived != nil {

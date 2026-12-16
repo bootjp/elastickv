@@ -794,6 +794,24 @@ func (s *mvccStore) CommittedVersionAt(ctx context.Context, key []byte, commitTS
 	return !retired, err
 }
 
+func (s *mvccStore) CommittedValueAt(ctx context.Context, key []byte, commitTS uint64) ([]byte, bool, error) {
+	if staged := s.memoryEntryStore(ctx); staged != nil {
+		return staged.CommittedValueAt(ctx, key, commitTS)
+	}
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	v, ok := s.entryTreeGet(key)
+	if !ok {
+		return nil, false, nil
+	}
+	vs, _ := v.([]VersionedValue)
+	i := sort.Search(len(vs), func(i int) bool { return vs[i].TS >= commitTS })
+	if i == len(vs) || vs[i].TS != commitTS || vs[i].Tombstone {
+		return nil, false, nil
+	}
+	return bytes.Clone(vs[i].Value), true, nil
+}
+
 // ApplyMutationsRaft is provided to satisfy the MVCCStore interface. The
 // in-memory store has no WAL and therefore no sync-mode distinction; this
 // method delegates to ApplyMutations.

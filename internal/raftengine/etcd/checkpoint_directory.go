@@ -114,7 +114,7 @@ func matchCheckpointBody(dir string, s *raftpb.Snapshot, expectedKind checkpoint
 }
 
 func (d checkpointDirectory) writeMarker(snapshot *raftpb.Snapshot, saveMarker func(*walpb.Snapshot) error) error {
-	record := raftSnapshotMarker(snapshot)
+	record := routedSnapshotMarker(snapshot)
 	if err := d.verify(); err != nil {
 		return err
 	}

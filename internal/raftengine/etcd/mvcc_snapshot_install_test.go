@@ -596,6 +596,20 @@ func makeMVCCInstallSnapshot(t *testing.T, dir string, activation store.MVCCActi
 	requests ...raftengine.LearnerSnapshotRequest,
 ) *raftpb.Snapshot {
 	t.Helper()
+	return makeMVCCInstallSnapshotAt(t, dir, activation, snapshotCrashIndex, term, requests...)
+}
+
+func makeMVCCInstallSnapshotAt(t *testing.T, dir string, activation store.MVCCActivation, index, term uint64,
+	requests ...raftengine.LearnerSnapshotRequest,
+) *raftpb.Snapshot {
+	t.Helper()
+	return makeMVCCInstallSnapshotWithControl(t, dir, activation, index, term, nil, requests...)
+}
+
+func makeMVCCInstallSnapshotWithControl(t *testing.T, dir string, activation store.MVCCActivation, index, term uint64,
+	stageControl func(store.MVCCStore), requests ...raftengine.LearnerSnapshotRequest,
+) *raftpb.Snapshot {
+	t.Helper()
 	source, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, source.Close()) }()
@@ -618,16 +632,21 @@ func makeMVCCInstallSnapshot(t *testing.T, dir string, activation store.MVCCActi
 		require.NoError(t, replay.ApplyRaftEntry(t.Context(), request.AddedIndex, func(ctx context.Context) error {
 			return metadata.StageRaftControlMetadata(ctx, key, body)
 		}))
-		writePendingLearnerRequest(t, source, snapshotCrashIndex, request)
+	}
+	if stageControl != nil {
+		stageControl(source)
+	}
+	if len(requests) != 0 {
+		writeLearnerInstallState(t, source, index, requests, nil)
 	}
 	clock := kv.NewHLC()
 	clock.SetPhysicalCeiling(snapshotCrashCeiling)
 	handle, err := kv.NewKvFSMWithHLC(source, clock).Snapshot()
 	require.NoError(t, err)
-	crc, err := writeFSMSnapshotFile(handle, filepath.Join(dir, fsmSnapDirName), snapshotCrashIndex)
+	crc, err := writeFSMSnapshotFile(handle, filepath.Join(dir, fsmSnapDirName), index)
 	require.NoError(t, err)
 	require.NoError(t, handle.Close())
-	return &raftpb.Snapshot{Data: encodeSnapshotToken(snapshotCrashIndex, crc), Metadata: &raftpb.SnapshotMetadata{
-		Index: proto.Uint64(snapshotCrashIndex), Term: proto.Uint64(term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+	return &raftpb.Snapshot{Data: encodeSnapshotToken(index, crc), Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(index), Term: proto.Uint64(term), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
 	}}
 }

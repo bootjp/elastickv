@@ -22,6 +22,7 @@ import (
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -36,13 +37,14 @@ const (
 // sync the directory between saving the file and writing the WAL marker.
 type nativeRaftStorage struct {
 	etcdstorage.Storage
-	mu          sync.Mutex
-	w           *wal.WAL
-	logger      *zap.Logger
-	snapDir     string
-	descriptors checkpointDirectory
-	saveMarker  func(*walpb.Snapshot) error
-	mvccJournal *mvccWALJournal
+	mu                 sync.Mutex
+	w                  *wal.WAL
+	logger             *zap.Logger
+	snapDir            string
+	descriptors        checkpointDirectory
+	saveMarker         func(*walpb.Snapshot) error
+	mvccJournal        *mvccWALJournal
+	verifiedRouteState *walVerifiedRouteState
 }
 
 func newNativeRaftStorage(logger *zap.Logger, w *wal.WAL, snapDir string) (*nativeRaftStorage, error) {
@@ -62,18 +64,31 @@ func (s *nativeRaftStorage) bindWAL(w *wal.WAL) {
 }
 
 func (s *nativeRaftStorage) SaveSnap(snapshot *raftpb.Snapshot) error {
+	return s.saveSnapshotWithPeers(snapshot, nil)
+}
+
+func (s *nativeRaftStorage) saveSnapshotWithPeers(snapshot *raftpb.Snapshot, peers []Peer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if etcdraft.IsEmptySnap(snapshot) {
 		return nil
 	}
 	if s.mvccJournal != nil {
+		if len(peers) != 0 {
+			return errors.WithStack(errMVCCSnapshotGenerationRequired)
+		}
 		return s.saveMVCCJournalSnapshot(snapshot)
+	}
+	marker := routedSnapshotMarker(snapshot)
+	if len(peers) != 0 {
+		if err := addWALSnapshotPeers(marker, snapshot, peers); err != nil {
+			return err
+		}
 	}
 	if err := s.persistRaftSnapshotFile(snapshot); err != nil {
 		return err
 	}
-	return s.writeRaftSnapshotMarker(snapshot)
+	return s.saveOwnedMarker(marker)
 }
 
 func (s *nativeRaftStorage) persistRaftSnapshotFile(snapshot *raftpb.Snapshot) error {
@@ -81,7 +96,17 @@ func (s *nativeRaftStorage) persistRaftSnapshotFile(snapshot *raftpb.Snapshot) e
 }
 
 func (s *nativeRaftStorage) writeRaftSnapshotMarker(snapshot *raftpb.Snapshot) error {
-	return s.descriptors.writeMarker(snapshot, s.saveMarker)
+	return s.saveOwnedMarker(routedSnapshotMarker(snapshot))
+}
+
+func (s *nativeRaftStorage) saveOwnedMarker(marker *walpb.Snapshot) error {
+	if err := s.descriptors.verify(); err != nil {
+		return err
+	}
+	if err := s.saveMarker(marker); err != nil {
+		return errors.WithStack(err)
+	}
+	return s.descriptors.verify()
 }
 
 func raftSnapshotFileName(snapshot *raftpb.Snapshot) string {
@@ -89,9 +114,45 @@ func raftSnapshotFileName(snapshot *raftpb.Snapshot) string {
 	return fmt.Sprintf("%016x-%016x.snap", meta.GetTerm(), meta.GetIndex())
 }
 
+func routedSnapshotMarker(snapshot *raftpb.Snapshot) *walpb.Snapshot {
+	meta := snapshot.GetMetadata()
+	marker := raftSnapshotMarker(snapshot)
+	unknown := marker.ProtoReflect().GetUnknown()
+	for _, field := range snapshotRouteFenceFields {
+		if payload, _ := snapshotAddressUpdatePayload(meta.ProtoReflect().GetUnknown(), field.snapshot); len(payload) != 0 {
+			unknown = protowire.AppendBytes(protowire.AppendTag(unknown, field.wal, protowire.BytesType), payload)
+		}
+	}
+	marker.ProtoReflect().SetUnknown(unknown)
+	return marker
+}
+
 func (s *nativeRaftStorage) Save(state *raftpb.HardState, entries []*raftpb.Entry) error {
+	return s.saveWithVerifiedRoutes(state, entries, nil)
+}
+
+func (s *nativeRaftStorage) saveWithVerifiedRoutes(state *raftpb.HardState, entries []*raftpb.Entry, routes []walVerifiedRoute) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cache := s.verifiedRouteState
+	if cache == nil || etcdraft.IsEmptyHardState(state) && routes == nil {
+		return s.saveLocked(state, entries)
+	}
+	state, err := cache.encode(state, routes)
+	if err != nil {
+		return err
+	}
+	if err := s.saveLocked(state, entries); err != nil {
+		return err
+	}
+	cache.state = state
+	if routes != nil {
+		cache.routes = routes
+	}
+	return nil
+}
+
+func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftpb.Entry) error {
 	if s.mvccJournal != nil {
 		return s.mvccJournal.save(state, entries, s.Storage.Save, s.Storage.Sync)
 	}
@@ -154,6 +215,7 @@ type diskState struct {
 	Storage          raftMemoryStorage
 	Persist          etcdstorage.Storage
 	LocalSnap        raftpb.Snapshot
+	snapshotPeers    []Peer
 	// EffectiveApplied is the FSM's durable applied index when the
 	// cold-start skip gate fires (i.e., max(snap.Metadata.Index,
 	// have)). Engine.Open uses this to seed e.applied and the atomic
@@ -392,6 +454,7 @@ type walRestoreState struct {
 	payload          *receivedPayload
 	verifiedIdentity *WALIdentity
 	snapshot         raftpb.Snapshot
+	snapshotPeers    []Peer
 	w                *wal.WAL
 	hardState        raftpb.HardState
 	entries          []raftpb.Entry
@@ -426,7 +489,14 @@ func selectWALRestoreState(walDir, snapDir string, identity *WALIdentity) (*walR
 		return nil, err
 	}
 
-	return &walRestoreState{snapshot: *snapshot, verifiedIdentity: identity, tornTail: torn, replay: replay, checkpoint: record}, nil
+	if err := validateWALSnapshotAddressUpdates(record, snapshot.GetMetadata()); err != nil {
+		return nil, err
+	}
+	peers, err := readWALSnapshotPeers(record, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return &walRestoreState{snapshot: *snapshot, snapshotPeers: peers, verifiedIdentity: identity, tornTail: torn, replay: replay, checkpoint: record}, nil
 }
 
 func (s *walRestoreState) pinPayload(snapDir, fsmSnapDir string) (*receivedPayload, error) {
@@ -533,6 +603,7 @@ func diskFromReceivedSelection(logger *zap.Logger, selected *walRestoreState, sn
 		Storage:                  storage,
 		Persist:                  persist,
 		LocalSnap:                selected.snapshot,
+		snapshotPeers:            selected.snapshotPeers,
 		EffectiveApplied:         effectiveApplied,
 		ExternalRestoreValidated: externalValidated,
 		VerifiedIdentity:         copyWALIdentity([]*WALIdentity{selected.verifiedIdentity}),
@@ -783,13 +854,32 @@ func validateWALReplayBoundary(base, commit uint64, entries []*raftpb.Entry) err
 	return nil
 }
 
+// Peer discovery runs before startup owns the WAL. Read the selected cut
+// without repairing a torn tail. The startup owner performs any repair
+// after verifying the descriptor and pinning its payload.
+func loadPersistedSnapshotWithRepair(_ *zap.Logger, walDir string, _ *snap.Snapshotter) (raftpb.Snapshot, *walpb.Snapshot, error) {
+	snapDir := filepath.Join(filepath.Dir(walDir), snapDirName)
+	selected, err := selectWALRestoreState(walDir, snapDir, nil)
+	if err != nil {
+		return raftpb.Snapshot{}, nil, err
+	}
+	if err := verifyCheckpointBody(snapDir, &selected.snapshot, selected.checkpoint); err != nil {
+		return raftpb.Snapshot{}, nil, err
+	}
+	return selected.snapshot, selected.checkpoint, nil
+}
+
 func loadPersistedSnapshot(logger *zap.Logger, walDir, snapDir string) (raftpb.Snapshot, error) {
 	records, err := wal.ValidSnapshotEntries(logger, walDir)
 	if err != nil {
 		return raftpb.Snapshot{}, errors.WithStack(err)
 	}
-	s, err := descriptorForRecord(snapDir, latestCommittedSnapshot(records, ^uint64(0)))
+	record := latestCommittedSnapshot(records, ^uint64(0))
+	s, err := descriptorForRecord(snapDir, record)
 	if err != nil {
+		return raftpb.Snapshot{}, err
+	}
+	if err := validateWALSnapshotAddressUpdates(record, s.GetMetadata()); err != nil {
 		return raftpb.Snapshot{}, err
 	}
 	return *s, nil
@@ -1321,13 +1411,28 @@ func loadLegacyOrSplitState(dataDir string) (persistedState, error) {
 }
 
 func persistReadyToWAL(persist etcdstorage.Storage, rd etcdraft.Ready) error {
+	return persistReadyWithRoutes(persist, rd, nil, nil)
+}
+
+func persistReadyWithSnapshotPeers(persist etcdstorage.Storage, rd etcdraft.Ready, peers []Peer) error {
+	return persistReadyWithRoutes(persist, rd, peers, nil)
+}
+
+func persistReadyWithRoutes(persist etcdstorage.Storage, rd etcdraft.Ready, peers []Peer, routes []walVerifiedRoute) error {
 	if !etcdraft.IsEmptySnap(rd.Snapshot) {
 		if err := validateReceivedMetadata(rd.Snapshot); err != nil {
 			return err
 		}
-		if err := persist.SaveSnap(rd.Snapshot); err != nil {
+		if err := saveReadySnapshot(persist, rd.Snapshot, peers); err != nil {
 			return errors.WithStack(err)
 		}
+	}
+	if routes != nil {
+		native, ok := persist.(*nativeRaftStorage)
+		if !ok {
+			return errors.New("WAL verified routes require native storage")
+		}
+		return errors.WithStack(native.saveWithVerifiedRoutes(rd.HardState, rd.Entries, routes))
 	}
 	if !etcdraft.IsEmptyHardState(rd.HardState) || len(rd.Entries) > 0 {
 		if err := persist.Save(rd.HardState, rd.Entries); err != nil {
@@ -1338,6 +1443,17 @@ func persistReadyToWAL(persist etcdstorage.Storage, rd etcdraft.Ready) error {
 		}
 	}
 	return nil
+}
+
+func saveReadySnapshot(persist etcdstorage.Storage, snapshot *raftpb.Snapshot, peers []Peer) error {
+	if len(peers) == 0 {
+		return errors.WithStack(persist.SaveSnap(snapshot))
+	}
+	native, ok := persist.(*nativeRaftStorage)
+	if !ok {
+		return errors.New("WAL snapshot peer inventory requires native storage")
+	}
+	return native.saveSnapshotWithPeers(snapshot, peers)
 }
 
 // WAL.Save can buffer a commit-only HardState. Entry-bearing saves already
@@ -1358,23 +1474,26 @@ func persistLocalSnapshotPayloadWithConfiguration(storage raftMemoryStorage, per
 	if confState != nil {
 		snapshot.Metadata.ConfState = proto.CloneOf(confState)
 	}
-	return persistCapturedLocalSnapshot(storage, persist, snapshot)
+	return persistCapturedLocalSnapshot(persist, snapshot, func(snapshot *raftpb.Snapshot) error {
+		return publishLocalSnapshot(storage, snapshot)
+	})
 }
 
 type localSnapshotPublisher interface {
 	CreateSnapshot(uint64, *raftpb.ConfState, []byte) (*raftpb.Snapshot, error)
+	CreateSnapshotWithMetadataFields(uint64, *raftpb.ConfState, []byte, []protowire.Number, []byte) (*raftpb.Snapshot, error)
 	Compact(uint64) error
 }
 
 // persistCapturedLocalSnapshot is synchronous MemoryStorage+disk orchestration,
 // not a disk-only operation. Save and Release use the same captured prefix even
 // if MemoryStorage changes while SaveSnap is executing.
-func persistCapturedLocalSnapshot(storage localSnapshotPublisher, persist etcdstorage.Storage, snapshot raftpb.Snapshot) (raftpb.Snapshot, error) {
+func persistCapturedLocalSnapshot(persist etcdstorage.Storage, snapshot raftpb.Snapshot, publish func(*raftpb.Snapshot) error) (raftpb.Snapshot, error) {
 	disk := snapshotDiskPhase{persist: persist}
 	if err := disk.save(&snapshot); err != nil {
 		return raftpb.Snapshot{}, err
 	}
-	if err := publishLocalSnapshot(storage, &snapshot); err != nil {
+	if err := publish(&snapshot); err != nil {
 		return raftpb.Snapshot{}, err
 	}
 	if err := disk.release(&snapshot); err != nil {
@@ -1383,9 +1502,26 @@ func persistCapturedLocalSnapshot(storage localSnapshotPublisher, persist etcdst
 	return snapshot, nil
 }
 
+func (s *trackedMemoryStorage) CreateSnapshotWithMetadataFields(index uint64, cs *raftpb.ConfState, data []byte, fields []protowire.Number, replacement []byte) (*raftpb.Snapshot, error) {
+	s.publication.Lock()
+	defer s.publication.Unlock()
+	snapshot, err := s.raftMemoryStorage.CreateSnapshotWithMetadataFields(index, cs, bytes.Clone(data), fields, replacement)
+	if err == nil {
+		s.recordSnapshot(snapshot)
+	}
+	return snapshot, errors.WithStack(err)
+}
+
+func publishLocalSnapshotDescriptor(storage localSnapshotPublisher, snapshot *raftpb.Snapshot) (*raftpb.Snapshot, error) {
+	metadata := snapshot.GetMetadata()
+	result, err := storage.CreateSnapshotWithMetadataFields(metadata.GetIndex(), metadata.GetConfState(),
+		snapshot.GetData(), []protowire.Number{snapshotAddressUpdatesTag, snapshotEnrollmentFenceTag}, metadata.ProtoReflect().GetUnknown())
+	return result, errors.WithStack(err)
+}
+
 func publishLocalSnapshot(storage localSnapshotPublisher, snapshot *raftpb.Snapshot) error {
 	index := snapshot.GetMetadata().GetIndex()
-	if _, err := storage.CreateSnapshot(index, snapshot.GetMetadata().GetConfState(), snapshot.GetData()); err != nil {
+	if _, err := publishLocalSnapshotDescriptor(storage, snapshot); err != nil {
 		return errors.WithStack(err)
 	}
 	if err := storage.Compact(index); err != nil && !errors.Is(err, etcdraft.ErrCompacted) {

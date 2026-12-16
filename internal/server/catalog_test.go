@@ -259,6 +259,18 @@ func TestProbeSplitMigrationCapabilityPeerAcceptsDocumentedToken(t *testing.T) {
 	require.NoError(t, adapter.ProbeSplitMigrationCapabilityPeer(context.Background(), addr))
 }
 
+func TestProbeTxnAttemptCapabilityPeerRequiresNewBinary(t *testing.T) {
+	old := startSplitMigrationCapabilityTestServer(t, &pb.GetSplitMigrationCapabilityResponse{
+		Capabilities: []string{adapter.SplitMigrationCapabilityV2},
+	})
+	err := adapter.ProbeTxnAttemptCapabilityPeerWithDial(t.Context(), old)
+	require.ErrorContains(t, err, adapter.TxnAttemptCapabilityV1)
+	current := startSplitMigrationCapabilityTestServer(t, &pb.GetSplitMigrationCapabilityResponse{
+		Capabilities: []string{adapter.TxnAttemptCapabilityV1},
+	})
+	require.NoError(t, adapter.ProbeTxnAttemptCapabilityPeerWithDial(t.Context(), current))
+}
+
 func staticSplitMigrationCapabilityPeerSource(peers []adapter.SplitMigrationCapabilityPeer) adapter.SplitMigrationCapabilityPeerSource {
 	return func(context.Context) ([]adapter.SplitMigrationCapabilityPeer, error) {
 		out := make([]adapter.SplitMigrationCapabilityPeer, len(peers))
