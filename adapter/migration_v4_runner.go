@@ -49,10 +49,11 @@ func (s *DistributionServer) nextSplitRunnerJob(jobs []distribution.SplitJob) (d
 func (s *DistributionServer) checkLegacySplit(ctx context.Context, job distribution.SplitJob) error {
 	if _, keyed := s.coordinator.(catalogAppliedReader); !keyed {
 		// A single-group coordinator has no keyed barrier.
-		if _, err := s.coordinator.LinearizableRead(ctx); err != nil {
-			return errors.WithStack(err)
+		stamp, err := s.beginCatalogReadSnapshot(ctx, "legacy split job")
+		if err != nil {
+			return err
 		}
-		ts := s.catalog.LatestCommitTS()
+		ts := stamp.Timestamp()
 		defer releaseReadPin(s.pinReadTS(ts))
 		return errors.WithStack(s.catalog.CheckLegacySplitAt(ctx, job, ts))
 	}
