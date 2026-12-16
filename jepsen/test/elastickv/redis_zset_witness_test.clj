@@ -38,3 +38,14 @@
               (#'workload/zset-witness
                 (concat unrelated [needed])
                 [(assoc-in read [:complete :value] [["impossible" 2.0]])])))))
+
+(deftest indeterminate-writes-do-not-starve-a-score-range-read
+  (let [unrelated (for [i (range 14)]
+                    {:f :zadd :member (str "unrelated-" i) :score 1.0
+                     :type :info :invoke-idx i :complete-idx nil})
+        needed {:f :zadd :member "wanted" :score 2.0
+                :type :info :invoke-idx 20 :complete-idx nil}
+        read {:invoke {:index 21}
+              :complete {:index 22 :f :zrangebyscore
+                         :value {:bounds [1.0 2.0] :members [["wanted" 2.0]]}}}]
+    (is (true? (#'workload/zset-witness (concat unrelated [needed]) [read])))))
