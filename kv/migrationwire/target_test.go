@@ -59,6 +59,70 @@ type targetStore interface {
 	store.RaftEntryApplier
 }
 
+func TestV4TargetSuccessorBudget(t *testing.T) {
+	f := targetStream(t, "successor")
+	cursor := &pb.MigrationV4Cursor{RawKey: []byte("a"), OriginalTs: 9}
+	events := &pb.MigrationV4Events{}
+	eventDigest := sha256.Sum256(canonical(t, events))
+	first := canonical(t, &pb.MigrationV4Page{
+		HeaderDigest: f.digest[:], Sequence: 1, NextCursor: cursor,
+		EventDigest: eventDigest[:], OrderedEvents: events,
+	})
+	terminal := canonical(t, &pb.MigrationV4Page{
+		HeaderDigest: f.digest[:], Sequence: 2, PriorCursor: cursor, Terminal: true,
+		EventDigest: eventDigest[:], OrderedEvents: events,
+	})
+	require.Less(t, len(first), len(terminal))
+	f.authority.SourcePageEvidence = func(_ context.Context, _ [32]byte, sequence uint64, _ store.MigrationV4PageLimits) (store.MigrationV4PageEvidence, error) {
+		if sequence == 1 {
+			return store.MigrationV4PageEvidence{
+				Digest: sha256.Sum256(first), Skipped: []*v4.Cursor{{RawKey: cursor.RawKey, OriginalTS: cursor.OriginalTs}},
+			}, nil
+		}
+		return store.MigrationV4PageEvidence{Digest: sha256.Sum256(terminal)}, nil
+	}
+	for _, tc := range []struct {
+		name  string
+		bytes int
+	}{
+		{"one byte short", len(terminal) - 1},
+		{"exact fit", len(terminal)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := store.NewMVCCStore()
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			st, ok := db.(targetStore)
+			require.True(t, ok)
+			authority := f.authority
+			authority.PageProfile = func(context.Context, [32]byte) (store.MigrationV4PageLimits, error) {
+				return store.MigrationV4PageLimits{Rows: 1, ScanRows: 1, KeyBytes: 1, Bytes: tc.bytes}, nil
+			}
+			stage := func(index uint64, raw []byte) error {
+				return st.ApplyRaftEntry(t.Context(), index, func(ctx context.Context) error {
+					tr, err := store.OpenMigrationV4Transfer(ctx, st, 3, f.header, store.MigrationV4PageLimits{}, authority)
+					if err != nil {
+						return err
+					}
+					if raw == nil {
+						_, err = tr.StageHeader()
+					} else {
+						_, err = tr.StagePage(raw, sha256.Sum256(raw))
+					}
+					return err
+				})
+			}
+			require.NoError(t, stage(1, nil))
+			err := stage(2, first)
+			if tc.bytes < len(terminal) {
+				require.ErrorIs(t, err, store.ErrInvalidExportBudget)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, stage(3, terminal))
+		})
+	}
+}
+
 func TestV4TargetHeader(t *testing.T) {
 	for _, backend := range []string{"memory", "pebble"} {
 		t.Run(backend, func(t *testing.T) {

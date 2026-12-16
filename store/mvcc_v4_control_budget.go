@@ -54,6 +54,10 @@ const v4CertifiedBudget = uint64(1) << 63
 
 // A measured ledger cannot account for unrelated writes between pages.
 func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, allowMissing bool) (v4ControlBudget, error) {
+	return v4AdmissionBudgetWithCredit(ctx, st, allowMissing, 0)
+}
+
+func v4AdmissionBudgetWithCredit(ctx context.Context, st RaftControlMetadataStore, allowMissing bool, measuredCredit int64) (v4ControlBudget, error) {
 	budget := newV4ControlBudget()
 	key := []byte(v4ControlBudgetKey)
 	raw, err := readV4Metadata(ctx, st, key)
@@ -67,22 +71,33 @@ func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, allowMi
 	} else if !allowMissing || !errors.Is(err, ErrKeyNotFound) {
 		return budget, err
 	}
+	// Measure the old records with room for the pending replacement. Return
+	// the unadjusted balance so the writer credits only a verified reservation.
+	measuredCredit = min(measuredCredit, math.MaxInt64-max(0, budget.remainingBytes))
+	budget.remainingBytes += measuredCredit
 	budget.add(len(key), v4ControlBudgetBytes)
 	// Each replica may have its own signed probe, or none. Reserve the
 	// largest permitted record even before offline preparation.
 	budget.add(v4PreparedKeyBytes, raftbootstrap.MaxFileSize)
-	switch owner := st.(type) {
-	case *mvccStore:
-		err = budget.checkMemory(ctx, owner.memoryEntryScope(ctx).staged, key)
-	case *pebbleStore:
-		err = budget.checkPebble(ctx, owner, key)
-	default:
-		err = ErrRaftControlScopeRequired
-	}
-	if err != nil {
+	if err := budget.recount(ctx, st, key); err != nil {
 		return budget, err
 	}
-	return budget, budget.err()
+	if err := budget.err(); err != nil {
+		return budget, err
+	}
+	budget.remainingBytes -= measuredCredit
+	return budget, nil
+}
+
+func (b *v4ControlBudget) recount(ctx context.Context, st RaftControlMetadataStore, key []byte) error {
+	switch owner := st.(type) {
+	case *mvccStore:
+		return b.checkMemory(ctx, owner.memoryEntryScope(ctx).staged, key)
+	case *pebbleStore:
+		return b.checkPebble(ctx, owner, key)
+	default:
+		return ErrRaftControlScopeRequired
+	}
 }
 
 func (b *v4ControlBudget) loadLedger(raw []byte, refresh bool) (bool, error) {

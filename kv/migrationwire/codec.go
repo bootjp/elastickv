@@ -97,12 +97,21 @@ func wireCursor(v *v4.Cursor) *pb.MigrationV4Cursor {
 	}
 }
 
+// Proto3 omits zero-length bytes. A present event or cursor still denotes
+// an actual key; nil is reserved for unmappable keys by the route selector.
+func decodedRawKey(key []byte) []byte {
+	if key == nil {
+		return []byte{}
+	}
+	return key
+}
+
 func domainCursor(v *pb.MigrationV4Cursor) *v4.Cursor {
 	if v == nil {
 		return nil
 	}
 	return &v4.Cursor{
-		RawKey:     v.RawKey,
+		RawKey:     decodedRawKey(v.RawKey),
 		OriginalTS: v.OriginalTs,
 	}
 }
@@ -137,7 +146,7 @@ func DomainEvents(v *pb.MigrationV4Events) *v4.Events {
 			continue
 		}
 		values[i] = v4.Event{
-			RawKey: e.RawKey, OriginalTS: e.OriginalTs, Kind: v4.EventKind(e.Kind),
+			RawKey: decodedRawKey(e.RawKey), OriginalTS: e.OriginalTs, Kind: v4.EventKind(e.Kind),
 			Payload: e.Payload, ExpireAt: e.ExpireAt,
 		}
 		events[i] = &values[i]

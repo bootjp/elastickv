@@ -51,6 +51,33 @@ func (s *v4Staging) authenticateProfile(ctx context.Context, profile v4PageProfi
 
 const v4ProfileBytes = sha256.Size + 4*v4SequenceBytes
 
+func (s *v4Staging) checkSuccessorBudget(ctx context.Context, st RaftControlMetadataStore, page *v4.Page) error {
+	// Every decoded nonterminal page carries a next cursor.
+	if page.NextCursor == nil {
+		return nil
+	}
+	limits, err := s.readProfile(ctx, st)
+	if err != nil {
+		return err
+	}
+	return s.checkTerminalBudget(limits, page.Sequence, page.NextCursor)
+}
+
+func (s *v4Staging) checkTerminalBudget(limits MigrationV4PageLimits, previous uint64, prior *v4.Cursor) error {
+	if previous == math.MaxUint64 {
+		return ErrInvalidExportBudget
+	}
+	emptyDigest := sha256.Sum256(nil)
+	terminal := v4.Page{
+		HeaderDigest: s.headerDigest[:], Sequence: previous + 1, PriorCursor: prior,
+		Terminal: true, EventDigest: emptyDigest[:], OrderedEvents: &v4.Events{},
+	}
+	if s.codec.PageSize(&terminal) > limits.Bytes {
+		return ErrInvalidExportBudget
+	}
+	return nil
+}
+
 func (s *v4Staging) encodeProfile(limits MigrationV4PageLimits) ([]byte, error) {
 	raw := bytes.Clone(s.headerDigest[:])
 	for _, limit := range []int{limits.ScanRows, limits.Rows, limits.KeyBytes, limits.Bytes} {
