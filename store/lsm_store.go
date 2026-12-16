@@ -473,9 +473,6 @@ func newPebbleStoreInFormatLocked(dir string, format pebbleKeyFormat, opts ...Pe
 		return nil, err
 	}
 
-	if s.cipher != nil && format == pebbleMemComparableKeys && s.mvccResealEpoch == nil {
-		return nil, errors.New("MemComparable encrypted stores require resealing authorization")
-	}
 	db, cache, err := openPebbleStoreDB(dir, format, s.cipher != nil)
 	if err != nil {
 		return nil, err

@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -64,6 +65,18 @@ func TestRequiredMemComparableStoreRejectsLegacyAndMissingFSMWithWAL(t *testing.
 
 	empty := t.TempDir()
 	opened, err := OpenRequiredMemComparableStore(filepath.Join(empty, "fsm.db"))
+	require.NoError(t, err)
+	require.Equal(t, pebbleMemComparableKeys, testutil.RequireType[*pebbleStore](t, opened).keys)
+	require.NoError(t, opened.Close())
+}
+
+func TestRequiredMemComparableStoreOpensFreshEncryptedV2(t *testing.T) {
+	fixture := newEncryptedStoreFixture(t, 1)
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	opts := WithEncryption(fixture.cipher,
+		encryption.NewDeterministicNonceFactory(0xABCD, 2),
+		func() (uint32, bool) { return fixture.keyID, true })
+	opened, err := OpenRequiredMemComparableStore(dir, opts)
 	require.NoError(t, err)
 	require.Equal(t, pebbleMemComparableKeys, testutil.RequireType[*pebbleStore](t, opened).keys)
 	require.NoError(t, opened.Close())
