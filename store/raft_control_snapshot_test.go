@@ -45,6 +45,27 @@ func TestV4ControlSnapshotActivationCut(t *testing.T) {
 	require.NoError(t, read(memory.raftControl, 8))
 }
 
+func TestV4SnapshotRejectsStalePrepareOnEmptyReplica(t *testing.T) {
+	source := openParticipantFixture(t, "memory", "", "target")
+	p, _ := source.seed(t, "target")
+	_, err := applyV4ParticipantPrepare(t.Context(), source, 9, p)
+	require.NoError(t, err)
+	valid := participantImage(t, source)
+	m, ok := source.MVCCStore.(*mvccStore)
+	require.True(t, ok)
+	r, err := snapshotRouteRecord(m.raftControl)
+	require.NoError(t, err)
+	r.Entry.EntryDigest[0]++
+	m.raftControl[migrationMarker], err = r.MarshalBinary()
+	require.NoError(t, err)
+	changed := participantImage(t, source)
+	for _, backend := range []string{"memory", "pebble"} {
+		f := openParticipantFixture(t, backend, t.TempDir(), "target")
+		require.ErrorIs(t, f.Restore(bytes.NewReader(changed)), errV4ParticipantEvidence)
+		require.NoError(t, f.Restore(bytes.NewReader(valid)))
+	}
+}
+
 func TestV4ConflictingRestore(t *testing.T) {
 	source := openParticipantFixture(t, "memory", "", "target")
 	_, e := source.seed(t, "target")

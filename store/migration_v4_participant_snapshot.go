@@ -50,6 +50,9 @@ func (p *v4SnapshotParticipant) read(key, raw []byte) error {
 }
 
 func (p v4SnapshotParticipant) verify(ctx context.Context, st RaftControlMetadataReader, applied uint64, marks MVCCHistoryWatermarks) error {
+	if err := checkV4Activation(ctx, st, p.receipt.Prepare.Activation); err != nil {
+		return err
+	}
 	h := p.receipt.Prepare.Hold
 	if p.receipt.Index > applied || marks.Pending != 0 || marks.Committed != h.Floor {
 		return errV4ParticipantEvidence

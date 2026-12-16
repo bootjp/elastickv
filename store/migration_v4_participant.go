@@ -239,14 +239,21 @@ func (e v4ParticipantEvidence) matchesConfirmedHold(hold MVCCHistoryHold, marks 
 		marks.Pending == 0 && marks.Committed == hold.Floor
 }
 
-func (e v4ParticipantEvidence) checkConfiguration(ctx context.Context, st v4ParticipantStore, applied uint64) error {
+func checkV4Activation(ctx context.Context, st RaftControlMetadataReader, expected MVCCActivation) error {
 	raw, err := st.ReadRaftControlMetadata(ctx, []byte(migrationMarker))
 	if err != nil {
 		return errors.Join(errV4ParticipantEvidence, err)
 	}
 	record, err := DecodeRouteActivationRecord(raw)
-	if err != nil || record.Entry != e.Activation {
+	if err != nil || record.Entry != expected {
 		return errors.Join(errV4ParticipantEvidence, err)
+	}
+	return nil
+}
+
+func (e v4ParticipantEvidence) checkConfiguration(ctx context.Context, st v4ParticipantStore, applied uint64) error {
+	if err := checkV4Activation(ctx, st, e.Activation); err != nil {
+		return err
 	}
 	c := e.Configuration
 	if !stableV4Configuration(c.State) {

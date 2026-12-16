@@ -744,7 +744,12 @@ func TestV4ParticipantHeldPhysicalMaintenance(t *testing.T) {
 		body := legacyHoldImage(t, source)
 		for _, backend := range []string{"memory", "pebble"} {
 			f := openParticipantFixture(t, backend, t.TempDir(), "source")
-			require.NoError(t, f.Restore(bytes.NewReader(body)))
+			if prepared {
+				require.ErrorIs(t, f.Restore(bytes.NewReader(body)), errV4ParticipantEvidence)
+				require.NoError(t, f.Restore(bytes.NewReader(participantImage(t, source))))
+			} else {
+				require.NoError(t, f.Restore(bytes.NewReader(body)))
+			}
 			checkHeldPhysicalMaintenance(t, f, p, sha)
 			got, err := applyV4ParticipantPrepare(ctx, f, 9, p)
 			if !prepared {
@@ -765,23 +770,27 @@ func checkHeldPhysicalMaintenance(t *testing.T, f participantFixture, p v4Partic
 		MaxCommitTS: p.Hold.Floor, MaxVersions: 8, AppliedIndex: 10}
 	cleaner, ok := f.MVCCStore.(MigrationCleaner)
 	require.True(t, ok)
+	want := ErrMVCCHistoryHeld
+	if disk, ok := f.MVCCStore.(*pebbleStore); ok && disk.usesLogicalMVCCRules() {
+		want = ErrLogicalHistoryCommandRequired
+	}
 	_, err := ReplayCommittedMigrationCleanup(ctx, cleaner, opts)
-	require.ErrorIs(t, err, ErrMVCCHistoryHeld)
+	require.ErrorIs(t, err, want)
 	opts = authorizedCleanupForTest(t, f.MVCCStore, opts)
 	_, err = cleaner.CleanupVersions(ctx, opts)
-	require.ErrorIs(t, err, ErrMVCCHistoryHeld)
+	require.ErrorIs(t, err, want)
 	err = f.ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
 		_, err := StageRaftEntryMigrationCleanup(tx, opts)
 		return err
 	})
-	require.ErrorIs(t, err, ErrMVCCHistoryHeld)
+	require.ErrorIs(t, err, want)
 	promoter, ok := f.MVCCStore.(MigrationPromoter)
 	require.True(t, ok)
 	_, err = promoter.PromoteVersions(ctx, PromoteVersionsOptions{
 		StartKey: opts.StartKey, EndKey: opts.EndKey, MaxVersions: 8,
 		TargetKey: func([]byte) ([]byte, bool) { return []byte("destination"), true },
 	})
-	require.ErrorIs(t, err, ErrMVCCHistoryHeld)
+	require.ErrorIs(t, err, want)
 	blobs, err := NewChunkBlobLocalStore(f.MVCCStore)
 	require.NoError(t, err)
 	removed, err := blobs.DeleteChunkBlobIfUnchanged(ctx, sha, 4)
@@ -940,10 +949,14 @@ func TestV4ParticipantInheritedHoldRelease(t *testing.T) {
 			require.NoError(t, err)
 		}
 		f := openParticipantFixture(t, "pebble", t.TempDir(), "source")
-		require.NoError(t, f.Restore(bytes.NewReader(legacyHoldImage(t, source))))
+		if prepared {
+			require.NoError(t, f.Restore(bytes.NewReader(participantImage(t, source))))
+		} else {
+			require.NoError(t, f.Restore(bytes.NewReader(legacyHoldImage(t, source))))
+		}
 		disk, ok := f.MVCCStore.(*pebbleStore)
 		require.True(t, ok)
-		require.False(t, disk.usesLogicalMVCCRules())
+		require.Equal(t, prepared, disk.usesLogicalMVCCRules())
 		mismatch := p.Hold
 		mismatch.Floor++
 		_, err := disk.ApplyMVCCHistoryHold(t.Context(), 10, mismatch, MVCCHistoryRelease)

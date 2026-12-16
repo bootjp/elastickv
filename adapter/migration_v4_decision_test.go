@@ -135,6 +135,14 @@ func checkRunnerPartialPrepare(t *testing.T, db store.MVCCStore, catalog *distri
 	require.Equal(t, []uint64{job.SourceGroupID, job.TargetGroupID}, probe.reads)
 	require.Equal(t, before, db.LastCommitTS())
 	require.Empty(t, s.splitJobFailures)
+	s.splitPromotionClientFactory = func(context.Context, distribution.SplitJob) (SplitPromotionClient, error) {
+		panic("unexpected legacy promotion")
+	}
+	s.splitMigrationClientFactory = func(context.Context, distribution.SplitJob, uint64) (SplitMigrationClient, SplitMigrationClient, error) {
+		panic("unexpected legacy migration")
+	}
+	require.Error(t, s.RunSplitJobRunnerOnce(t.Context()))
+	require.False(t, s.splitJobHistoryGCLast.IsZero())
 	later := job
 	later.JobID++
 	jobs := []distribution.SplitJob{job, later}

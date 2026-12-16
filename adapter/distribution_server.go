@@ -401,10 +401,15 @@ func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, e
 	if err != nil {
 		return false, splitJobCatalogStatusError(err)
 	}
+	gcErr := s.gcSplitJobHistory(ctx, jobs, time.Now())
 	if job, ok := s.nextSplitRunnerJob(jobs); ok {
-		return s.runSplitJobRunnerJob(ctx, job)
+		soon, runErr := s.runSplitJobRunnerJob(ctx, job)
+		if gcErr != nil {
+			return soon, errors.Join(runErr, gcErr)
+		}
+		return soon, runErr
 	}
-	return false, s.gcSplitJobHistory(ctx, jobs, time.Now())
+	return false, gcErr
 }
 
 func (s *DistributionServer) runSplitJobRunnerJob(ctx context.Context, job distribution.SplitJob) (bool, error) {
