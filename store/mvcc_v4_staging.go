@@ -85,7 +85,8 @@ func (s *v4Staging) reserveHeader(ctx context.Context, st RaftControlMetadataSto
 }
 
 func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStore, limits MigrationV4PageLimits) error {
-	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0)} {
+	reservationKey := s.key('r', 0)
+	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0), reservationKey} {
 		if _, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {
 			return errors.Join(errV4Stream, err)
 		}
@@ -97,7 +98,12 @@ func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStor
 	budget.add(len(s.key('h', 0)), len(s.header))
 	budget.add(len(s.key('l', 0)), v4ProfileBytes)
 	budget.add(len(s.key('n', 0)), v4ProgressBytes)
+	sealBytes := v4SealReservationBytes(len(s.end))
+	budget.add(len(reservationKey), sealBytes)
 	if err := budget.stage(ctx, st); err != nil {
+		return err
+	}
+	if err := stageV4Metadata(ctx, st, reservationKey, make([]byte, sealBytes)); err != nil {
 		return err
 	}
 	if err := s.stageProfile(ctx, st, limits); err != nil {
@@ -181,10 +187,6 @@ func (s *v4Staging) progress(ctx context.Context, st RaftControlMetadataStore) (
 		return 0, 0, errV4Stream
 	}
 	return binary.BigEndian.Uint64(b), binary.BigEndian.Uint64(b[v4SequenceBytes:]), nil
-}
-
-func (s *v4Staging) validCursor(c *v4.Cursor) bool {
-	return c == nil || bytes.Compare(c.RawKey, s.start) >= 0 && bytes.Compare(c.RawKey, s.end) < 0
 }
 
 // computeV4Seal hashes the concatenation of repeated event fields. This is

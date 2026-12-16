@@ -176,13 +176,13 @@ func (p *MigrationV4Page) validateCursors() error {
 }
 
 func validV4Cursor(c *MigrationV4Cursor) bool {
-	return c == nil || (len(c.RawKey) > 0 && c.OriginalTs != 0)
+	return c == nil || c.OriginalTs != 0
 }
 
 func (p *MigrationV4Page) validateEvents() error {
 	lastKey, lastTS := p.PriorCursor.GetRawKey(), p.PriorCursor.GetOriginalTs()
 	for _, e := range p.OrderedEvents.Events {
-		if len(e.GetRawKey()) == 0 || e.OriginalTs == 0 || !v4Before(lastKey, lastTS, e.RawKey, e.OriginalTs) {
+		if e.GetOriginalTs() == 0 || (lastTS != 0 && !v4Before(lastKey, lastTS, e.RawKey, e.OriginalTs)) {
 			return errors.New("invalid or unordered migration v4 event identity")
 		}
 		if err := e.validatePayload(); err != nil {
@@ -190,7 +190,7 @@ func (p *MigrationV4Page) validateEvents() error {
 		}
 		lastKey, lastTS = e.RawKey, e.OriginalTs
 	}
-	if next := p.NextCursor; next != nil && v4Before(next.RawKey, next.OriginalTs, lastKey, lastTS) {
+	if next := p.NextCursor; next != nil && lastTS != 0 && v4Before(next.RawKey, next.OriginalTs, lastKey, lastTS) {
 		return errors.New("migration v4 event beyond page cursor")
 	}
 	return nil

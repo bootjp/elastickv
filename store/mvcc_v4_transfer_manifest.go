@@ -130,10 +130,10 @@ func (t *MigrationV4Transfer) verifyProjectedEvidence(page *v4.Page, digest [sha
 	if err != nil {
 		return errors.Wrap(err, "authenticate manifest page")
 	}
-	if evidence.Digest != digest || len(evidence.Skipped) != 0 {
+	if evidence.Digest != digest {
 		return errV4Stream
 	}
-	return s.verifyScanPositions(page, nil, limits)
+	return s.verifyScanPositions(page, evidence.Skipped, limits)
 }
 
 func (l MigrationV4PageLimits) checkEventBudget(page *v4.Page) error {
@@ -151,9 +151,6 @@ func (l MigrationV4PageLimits) checkEventBudget(page *v4.Page) error {
 			return ErrInvalidExportBudget
 		}
 		remaining -= len(event.RawKey)
-	}
-	if page.Terminal && emitted == limit {
-		return errV4Stream
 	}
 	return nil
 }
@@ -238,8 +235,7 @@ func (t *MigrationV4Transfer) persistProjectedSeal(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	budget.add(len(key), len(raw))
-	if err := budget.stage(t.ctx, t.st); err != nil {
+	if err := t.consumeSealReservation(&budget, len(raw)); err != nil {
 		return err
 	}
 	return stageV4Metadata(t.ctx, t.st, key, raw)

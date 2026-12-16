@@ -1,0 +1,46 @@
+package store
+
+import (
+	"crypto/sha256"
+	"testing"
+
+	"github.com/bootjp/elastickv/kv/migrationwire"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
+	"github.com/stretchr/testify/require"
+)
+
+func TestV4ScanEvidence(t *testing.T) {
+	s := &v4Staging{v4AliasProjection: &v4AliasProjection{
+		codec: migrationwire.Codec{}, cut: 30, floor: 5,
+		selectKey: func(key []byte) (bool, error) { return string(key) != "skip", nil },
+	}}
+	check := func(p *v4.Page, skipped []*v4.Cursor, rows, keys, trim int) error {
+		p.Sequence = 1
+		p.HeaderDigest = s.headerDigest[:]
+		body, err := s.codec.EncodeEvents(p.OrderedEvents)
+		require.NoError(t, err)
+		digest := sha256.Sum256(body)
+		p.EventDigest = digest[:]
+		raw, err := s.codec.EncodePage(p)
+		require.NoError(t, err)
+		limits := MigrationV4PageLimits{Rows: 1, ScanRows: rows, KeyBytes: keys, Bytes: len(raw) - trim}
+		decoded, err := s.decodeIncomingPage(raw, sha256.Sum256(raw), limits)
+		if err != nil {
+			return err
+		}
+		return s.verifyScanPositions(decoded, skipped, limits)
+	}
+	c := &v4.Cursor{RawKey: []byte("skip"), OriginalTS: 10}
+	p := &v4.Page{NextCursor: c, OrderedEvents: &v4.Events{}}
+	require.NoError(t, check(p, []*v4.Cursor{c}, 1, 4, 0))
+	require.ErrorIs(t, check(p, nil, 1, 4, 0), errV4Stream)
+	require.ErrorIs(t, check(p, []*v4.Cursor{{RawKey: []byte("a"), OriginalTS: 10}, c}, 2, 5, 0), errV4Stream)
+	require.ErrorIs(t, check(p, []*v4.Cursor{c, c}, 1, 8, 0), ErrInvalidExportBudget)
+	require.ErrorIs(t, check(p, []*v4.Cursor{c, c}, 2, 8, 0), errV4Stream)
+	p.Terminal, p.NextCursor = true, nil
+	p.OrderedEvents.Events = []*v4.Event{{OriginalTS: 10, Kind: v4.Value, Payload: []byte("value")}}
+	require.NoError(t, check(p, nil, 1, 1, 0))
+	require.ErrorIs(t, check(p, nil, 1, 1, 1), ErrInvalidExportBudget)
+	require.ErrorIs(t, check(p, []*v4.Cursor{c}, 2, 3, 0), ErrInvalidExportBudget)
+	require.NoError(t, check(p, []*v4.Cursor{c}, 2, 4, 0))
+}

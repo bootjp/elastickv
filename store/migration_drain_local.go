@@ -13,6 +13,9 @@ import (
 // Local rows can contradict the attestation. They cannot establish completeness
 // or distinguish successful cleanup from abandonment.
 func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scope *raftEntryScope, jobs []MigrationDrainJob) error {
+	if err := checkMigrationDrainHistoryHold(ctx, s); err != nil {
+		return err
+	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
@@ -29,6 +32,19 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 		return err
 	}
 	return s.checkOnlineMigrationDrain(ctx, scope.batch, "target", closedMigrationDrainTarget)
+}
+
+// The caller supplies the untouched Raft entry context so the hold is read
+// from the same view as the other drain evidence. Release deletes this key.
+func checkMigrationDrainHistoryHold(ctx context.Context, s RaftControlMetadataStore) error {
+	_, err := s.ReadRaftControlMetadata(ctx, mvccHistoryHoldKey)
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	return errors.Wrap(ErrMVCCHistoryNotDrained, "legacy MVCC history hold is still present")
 }
 
 func migrationDrainCoversImport(jobs []MigrationDrainJob, id migrationAckID) bool {
