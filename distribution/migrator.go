@@ -367,6 +367,10 @@ func PlanMigrationV4Manifest(routeStart, routeEnd []byte) (MigrationV4Manifest, 
 	data = binary.AppendUvarint(data, uint64(len(plan)))
 	for _, b := range plan {
 		b.includeRawListDelta = b.Family == MigrationFamilyListMetaDelta
+		if b.Family == MigrationFamilyTxnMeta {
+			// Bind the exclusion of this replica-local index into the manifest digest.
+			b.ExcludePrefixes = append(b.ExcludePrefixes, []byte(store.RedisKeyIndexPrefix))
+		}
 		b.ownerOnlyS3 = b.RequiresDecodedS3
 		disposition := migrationV4Disposition(b.Family)
 		m.entries = append(m.entries, MigrationV4ManifestEntry{b, disposition})

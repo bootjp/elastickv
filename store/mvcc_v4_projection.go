@@ -176,20 +176,16 @@ func (p *v4AliasProjection) containsCursor(c *v4.Cursor) bool {
 	if c == nil {
 		return true
 	}
-	base, delta, err := p.selectedRoutes(c.RawKey, c.OriginalTS)
-	return err == nil && (base || delta)
+	return c.OriginalTS != 0 && c.OriginalTS <= p.cut && p.containsPosition(c.RawKey)
 }
 
 func (p *v4AliasProjection) validateProjectedEvents(page *v4.Page) error {
-	key, ts := page.PriorCursor.Key(), page.PriorCursor.Timestamp()
+	prior := page.PriorCursor
 	for _, e := range page.OrderedEvents.Events {
-		if !p.acceptsEvent(e) || bytes.Equal(e.RawKey, key) && ts <= p.floor {
+		if !p.acceptsEvent(e) || prior != nil && bytes.Equal(e.RawKey, prior.RawKey) && prior.OriginalTS <= p.floor {
 			return errV4Stream
 		}
-		key, ts = e.RawKey, e.OriginalTS
-	}
-	if c := page.NextCursor; c != nil && (len(page.OrderedEvents.Events) == 0 || !bytes.Equal(c.RawKey, key) || c.OriginalTS != ts) {
-		return errV4Stream
+		prior = &v4.Cursor{RawKey: e.RawKey, OriginalTS: e.OriginalTS}
 	}
 	return nil
 }
@@ -208,15 +204,14 @@ func setV4Value(e *v4.Event, row v4SourceVersion, baseOwned, deltaOwned bool) {
 }
 
 // MigrationV4PageLimits bounds one transfer page. ScanRows and KeyBytes bound
-// the local scan, including discarded positions. Only emitted events can divide
-// the authenticated stream into pages. Bytes limits the complete encoded page.
+// the local scan, including discarded positions. Bytes limits the complete encoded page.
 type MigrationV4PageLimits struct{ ScanRows, Rows, KeyBytes, Bytes int }
-
-type v4ProjectionLimits = MigrationV4PageLimits
 
 func (l MigrationV4PageLimits) valid() bool {
 	return l.ScanRows > 0 && l.Rows > 0 && l.KeyBytes > 0 && l.Bytes > 0
 }
+
+type v4ProjectionLimits = MigrationV4PageLimits
 
 type v4ProjectionVisit func(v4SourceVersion, versionRetirementState) (nextKey, stop bool, err error)
 type v4ProjectionSource interface {
@@ -441,7 +436,7 @@ func (p *v4AliasProjection) pageStart(prior *v4.Cursor) ([]byte, []byte, error) 
 	start := p.start
 	var cursor []byte
 	if prior != nil {
-		if len(prior.RawKey) == 0 || prior.OriginalTS == 0 || !p.containsCursor(prior) {
+		if prior.OriginalTS == 0 || !p.containsCursor(prior) {
 			return nil, nil, ErrInvalidExportCursor
 		}
 		cursor = pebbleMemComparableKeys.encodeExportCursor(prior.RawKey, prior.OriginalTS, exportCursorTagEmitted)
@@ -463,6 +458,7 @@ type v4PageBuilder struct {
 	page                                     *v4.Page
 	limits                                   v4ProjectionLimits
 	scannedKeyBytes                          int
+	terminalOnly                             bool
 	envelope, scanned, keyBytes, eventsBytes int
 }
 
@@ -486,6 +482,9 @@ func (b *v4PageBuilder) advances(row v4SourceVersion) bool {
 	prev := b.page.NextCursor
 	if prev == nil {
 		prev = b.page.PriorCursor
+	}
+	if prev == nil {
+		return row.CommitTS != 0
 	}
 	return row.CommitTS != 0 && v4PositionBefore(prev.Key(), prev.Timestamp(), row.Key, row.CommitTS) &&
 		(!bytes.Equal(prev.Key(), row.Key) || prev.Timestamp() > b.projection.floor)
@@ -531,13 +530,21 @@ func (b *v4PageBuilder) chargeScannedKey(key []byte) error {
 }
 
 func (b *v4PageBuilder) emit(event *v4.Event) (bool, bool, error) {
+	if b.terminalOnly {
+		return false, false, ErrInvalidExportBudget
+	}
 	next := &v4.Cursor{RawKey: event.RawKey, OriginalTS: event.OriginalTS}
 	added := b.projection.codec.EventSize(event)
 	if !b.fits(added, next) {
-		if b.page.NextCursor == nil {
+		if b.page.NextCursor != nil {
+			return false, true, nil
+		}
+		// A lone event can still fit without the continuation cursor.
+		// Require actual exhaustion; page() checks the final encoded size.
+		if added < 0 || added > b.limits.Bytes {
 			return false, false, ErrInvalidExportBudget
 		}
-		return false, true, nil
+		b.terminalOnly = true
 	}
 	event.RawKey = bytes.Clone(event.RawKey)
 	next.RawKey = event.RawKey
@@ -546,7 +553,8 @@ func (b *v4PageBuilder) emit(event *v4.Event) (bool, bool, error) {
 	b.keyBytes += len(event.RawKey)
 	b.eventsBytes += added
 	b.page.NextCursor = next
-	return event.OriginalTS <= b.projection.floor, len(b.page.OrderedEvents.Events) == min(b.limits.Rows, b.limits.ScanRows), nil
+	full := len(b.page.OrderedEvents.Events) == min(b.limits.Rows, b.limits.ScanRows)
+	return event.OriginalTS <= b.projection.floor, full && !b.terminalOnly, nil
 }
 
 func (s *mvccStore) visitV4Versions(ctx context.Context, key []byte, versions []VersionedValue, pos exportCursorPosition, visit v4ProjectionVisit) (bool, error) {

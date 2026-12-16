@@ -216,7 +216,8 @@ func signedSnapshotRoutes(t *testing.T, sender *MVCCPeerAuthentication, msg raft
 	proof []byte, peers []Peer, digest [32]byte,
 ) raftpb.Message {
 	t.Helper()
-	wire, err := sender.signFrame(msg, mvccPeerWireContext{Participation: mvccPeerParticipation{From: participation},
+	// Each delivery owns its protobuf fields while the engine processes it asynchronously.
+	wire, err := sender.signFrame(*proto.CloneOf(&msg), mvccPeerWireContext{Participation: mvccPeerParticipation{From: participation},
 		Promotion: proof, Payload: digest, SenderID: "n3", SenderAddress: "127.0.0.1:7003", SnapshotPeers: peers})
 	require.NoError(t, err)
 	return wire
@@ -594,7 +595,7 @@ func checkMVCCResolvedRosterBudget(t *testing.T, e *Engine, snapshot *raftpb.Sna
 		return e.Status().LastSnapshotIndex == snapshotCrashIndex || e.currentError() != nil
 	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, e.currentError())
-	require.Equal(t, exact.GetTerm(), e.Status().Term, "Raft must never step the over-budget snapshot")
+	require.Equal(t, message.GetTerm(), e.Status().Term, "Raft must never step the over-budget snapshot")
 	require.Equal(t, uint64(snapshotCrashIndex), e.AppliedIndex())
 	require.NoError(t, e.Close())
 

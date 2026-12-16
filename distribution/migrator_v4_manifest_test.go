@@ -5,8 +5,20 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/s3keys"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMigrationV4ExcludesReplicaLocalRedisIndex(t *testing.T) {
+	m, err := PlanMigrationV4Manifest([]byte("r"), []byte("s"))
+	require.NoError(t, err)
+	for _, b := range m.Entries() {
+		require.False(t, b.ContainsRawKey([]byte(store.RedisKeyIndexPrefix+"name")))
+		if b.Family == MigrationFamilyTxnMeta {
+			require.True(t, b.ContainsRawKey([]byte(migrationTxnMetaPrefix+"redis-key-index-other")))
+		}
+	}
+}
 
 func TestMigrationV4AuxiliaryOwner(t *testing.T) {
 	const bucket = "bucket-b"
@@ -56,6 +68,9 @@ func TestMigrationV4FullManifest(t *testing.T) {
 	seen := map[uint64]bool{}
 	var excluded []uint32
 	for i, entry := range entries {
+		if entry.Family == MigrationFamilyTxnMeta {
+			plan[i].ExcludePrefixes = [][]byte{[]byte(store.RedisKeyIndexPrefix)}
+		}
 		plan[i].includeRawListDelta = plan[i].Family == MigrationFamilyListMetaDelta
 		plan[i].ownerOnlyS3 = plan[i].RequiresDecodedS3
 		require.Equal(t, plan[i], entry.MigrationBracket)

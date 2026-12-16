@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"time"
@@ -126,10 +127,8 @@ func (c *campaign) window(ctx context.Context, spec trialSpec) (trialSummary, er
 	for key, head := range c.state.heads {
 		before[key] = head
 	}
-	for address := range c.connections {
-		if _, err := c.windowRPC(ctx, address, "begin:"+spec.Name); err != nil {
-			return trialSummary{}, err
-		}
+	if err := beginMeters(ctx, spec.Name, slices.Sorted(maps.Keys(c.connections)), c.windowRPC); err != nil {
+		return trialSummary{}, err
 	}
 	fmt.Printf("%s rate=%d duration=%s\n", spec.Name, spec.Rate, spec.Duration)
 	records, elapsed := executeTrial(ctx, spec, c.state.trialCaller(spec.Arm))
@@ -144,6 +143,24 @@ func (c *campaign) window(ctx context.Context, spec trialSpec) (trialSummary, er
 		}
 	}
 	return summary, drainErr
+}
+
+func beginMeters(ctx context.Context, name string, addresses []string, rpc func(context.Context, string, string) (meter.Result, error)) error {
+	for i, address := range addresses {
+		if _, err := rpc(ctx, address, "begin:"+name); err != nil {
+			// The failed call may have canceled the parent context. Roll back
+			// acknowledged starts only, without touching pre-existing meters.
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTimeout)
+			defer cancel()
+			result := errors.Wrapf(err, "begin meter at %s", address)
+			for _, started := range addresses[:i] {
+				_, endErr := rpc(cleanup, started, "end:"+name)
+				result = errors.Join(result, errors.Wrapf(endErr, "end meter at %s", started))
+			}
+			return result
+		}
+	}
+	return nil
 }
 
 func (c *campaign) finishWindow(ctx context.Context, spec trialSpec, records []eventRecord, summary trialSummary) error {

@@ -88,7 +88,8 @@ func (s *v4Staging) reserveHeader(ctx context.Context, st RaftControlMetadataSto
 }
 
 func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStore, limits MigrationV4PageLimits) error {
-	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0)} {
+	reservationKey := s.key('r', 0)
+	for _, key := range [][]byte{s.key('l', 0), s.key('n', 0), s.key('p', 1), s.key('s', 0), reservationKey} {
 		if _, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {
 			return errors.Join(errV4Stream, err)
 		}
@@ -100,13 +101,22 @@ func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStor
 	budget.add(len(s.key('h', 0)), len(s.header))
 	budget.add(len(s.key('l', 0)), v4ProfileBytes)
 	budget.add(len(s.key('n', 0)), v4ProgressBytes)
+	sealBytes := v4SealReservationBytes(len(s.end))
+	budget.add(len(reservationKey), sealBytes)
 	if err := budget.stage(ctx, st); err != nil {
 		return err
 	}
-	if err := s.stageProfile(ctx, st, limits); err != nil {
+	if err := s.stageReservedProfile(ctx, st, limits); err != nil {
 		return err
 	}
 	return stageV4Metadata(ctx, st, s.key('n', 0), v4Progress(0, 0))
+}
+
+func (s *v4Staging) stageReservedProfile(ctx context.Context, st RaftControlMetadataStore, limits MigrationV4PageLimits) error {
+	if err := stageV4Metadata(ctx, st, s.key('r', 0), make([]byte, v4SealReservationBytes(len(s.end)))); err != nil {
+		return err
+	}
+	return s.stageProfile(ctx, st, limits)
 }
 
 func (s *v4Staging) stageBoundedPage(ctx context.Context, st RaftControlMetadataStore, raw []byte, sourceDigest [32]byte, profile v4PageProfile, authenticated v4SourcePageEvidence) (*v4.PageAck, error) {
@@ -218,6 +228,7 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 		budget.add(len(s.key('h', 0)), len(s.header))
 		budget.add(len(s.key('l', 0)), v4ProfileBytes)
 		budget.add(len(progressKey), v4ProgressBytes)
+		budget.add(len(s.key('r', 0)), v4SealReservationBytes(len(s.end)))
 	}
 	dedicated, err := s.appendLayout(ctx, st, &budget, page.Sequence)
 	if err != nil {
@@ -233,7 +244,7 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 		return err
 	}
 	if first {
-		if err := s.stageProfile(ctx, st, limits); err != nil {
+		if err := s.stageReservedProfile(ctx, st, limits); err != nil {
 			return err
 		}
 	}
@@ -304,15 +315,19 @@ func (s *v4Staging) validCursor(c *v4.Cursor) bool {
 func (s *v4Staging) checkPageEvents(p *v4.Page) error {
 	key, ts := p.PriorCursor.Key(), p.PriorCursor.Timestamp()
 	for _, e := range p.OrderedEvents.Events {
-		if !s.validEvent(e) || e.OriginalTS > s.cut || bytes.Equal(key, e.RawKey) && ts <= s.floor {
+		if !s.validEvent(e) || e.OriginalTS > s.cut || s.belowAnchor(key, ts, e.RawKey) {
 			return errV4Stream
 		}
 		key, ts = e.RawKey, e.OriginalTS
 	}
-	if c := p.NextCursor; c != nil && bytes.Equal(c.RawKey, key) && c.OriginalTS < ts && ts <= s.floor {
+	if c := p.NextCursor; c != nil && c.OriginalTS < ts && s.belowAnchor(key, ts, c.RawKey) {
 		return errV4Stream
 	}
 	return nil
+}
+
+func (s *v4Staging) belowAnchor(key []byte, ts uint64, next []byte) bool {
+	return ts != 0 && ts <= s.floor && bytes.Equal(key, next)
 }
 
 func (s *v4Staging) readPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*v4.Page, error) {
@@ -384,26 +399,8 @@ func (s *v4Staging) stageSeal(ctx context.Context, st RaftControlMetadataStore, 
 	if _, err := s.verifySeal(ctx, st, &expected); err != nil {
 		return err
 	}
-	key := s.key('s', 0)
-	old, err := readV4Metadata(ctx, st, key)
-	if err == nil {
-		if !bytes.Equal(old, raw) {
-			return errV4Stream
-		}
-		return stageV4Metadata(ctx, st, key, raw)
-	}
-	if !errors.Is(err, ErrKeyNotFound) {
-		return err
-	}
-	budget, err := v4AdmissionBudget(ctx, st, true)
-	if err != nil {
-		return err
-	}
-	budget.add(len(key), len(raw))
-	if err := budget.stage(ctx, st); err != nil {
-		return err
-	}
-	return stageV4Metadata(ctx, st, key, raw)
+	transfer := MigrationV4Transfer{ctx: ctx, st: st, job: s}
+	return transfer.persistProjectedSeal(raw)
 }
 
 func (s *v4Staging) verifySeal(ctx context.Context, st RaftControlMetadataStore, expected *v4.Seal) (uint64, error) {

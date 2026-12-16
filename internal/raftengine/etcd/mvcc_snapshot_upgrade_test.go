@@ -11,11 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -153,12 +155,12 @@ func (*blockingSnapshotRouteFSM) MVCCPeerParticipations(context.Context) ([]raft
 
 func TestMVCCSnapshotRouteCapabilityAcrossTransportReuse(t *testing.T) {
 	f := newMVCCPromotionTestFixture(t)
-	pinOfflineSnapshotLearner(t, &f)
+	pinOfflineSnapshotLearner(t, &f, "new-learner")
 	nodes, peers := newTransportTestNodes(t, 2)
 	var engines []*Engine
 	for _, node := range nodes {
 		node.transport = NewGRPCTransport(peers)
-		cfg := snapshotRouteStartupConfig(node, peers, f.auth[node.peer.NodeID])
+		cfg := snapshotRouteAdmissionConfig(node, peers, f.auth[node.peer.NodeID])
 		cfg.Transport = node.transport
 		engines = append(engines, openSnapshotRouteStartupNode(t, cfg, node.lis))
 	}
@@ -210,8 +212,9 @@ func TestMVCCSnapshotRouteCapabilityAcrossTransportReuse(t *testing.T) {
 	release()
 	require.NoError(t, testutil.Recv(t, closed, 3*time.Second, "follower shutdown"))
 
-	open(&mvccSnapshotRouteTestFSM{testStateMachine: &testStateMachine{}})
+	open(newSnapshotRouteAdmissionFSM())
 	assert.Equal(t, codes.OK, snapshotRouteCapabilityStatus(t, address, auth))
+	activateSnapshotRouteAdmission(t, leader, f.request)
 	index, err := leader.AddLearner(ctx, "new-learner", "127.0.0.1:7009", 0)
 	require.NoError(t, err, "AddLearner must be able to probe the reopened follower")
 	require.Positive(t, index)
@@ -255,7 +258,7 @@ func TestMVCCSnapshotRouteProbeRejectsWrongListener(t *testing.T) {
 
 func TestMVCCSnapshotRouteAdmissionRejectsOldVoter(t *testing.T) {
 	f := newMVCCPromotionTestFixture(t)
-	pinOfflineSnapshotLearner(t, &f)
+	pinOfflineSnapshotLearner(t, &f, "new-learner")
 	nodes, peers := newTransportTestNodes(t, 3)
 	for _, node := range nodes {
 		t.Cleanup(func() { _ = node.lis.Close() })
@@ -268,13 +271,14 @@ func TestMVCCSnapshotRouteAdmissionRejectsOldVoter(t *testing.T) {
 	require.Equal(t, codes.Unimplemented, snapshotRouteCapabilityStatus(t, peers[2].Address, f.auth[3]))
 	var engines []*Engine
 	for _, node := range nodes[:2] {
-		cfg := snapshotRouteStartupConfig(node, peers, f.auth[node.peer.NodeID])
+		cfg := snapshotRouteAdmissionConfig(node, peers, f.auth[node.peer.NodeID])
 		engine := openSnapshotRouteStartupNode(t, cfg, node.lis)
 		engines = append(engines, engine)
 		require.Equal(t, codes.OK, snapshotRouteCapabilityStatus(t, cfg.LocalAddress, f.auth[node.peer.NodeID]))
 		require.Equal(t, codes.Unknown, snapshotRouteIngressStatus(t, cfg.LocalAddress))
 	}
 	leader := snapshotRouteTestLeader(t, engines)
+	activateSnapshotRouteAdmission(t, leader, f.request)
 	_, err := leader.AddLearner(t.Context(), "new-learner", "127.0.0.1:7009", 0)
 	require.ErrorIs(t, err, errSnapshotRouteCapability)
 	require.False(t, leader.hasPendingConfChange())
@@ -284,7 +288,7 @@ func TestMVCCSnapshotRouteAdmissionRejectsOldVoter(t *testing.T) {
 
 func TestMVCCSnapshotRouteAdmissionRequiresContinuingLearners(t *testing.T) {
 	f := newMVCCPromotionTestFixture(t)
-	pinOfflineSnapshotLearner(t, &f)
+	pinOfflineSnapshotLearner(t, &f, "new-learner")
 	nodes, peers := newTransportTestNodes(t, 4)
 	peers[3].Suffrage = SuffrageLearner
 	var engines []*Engine
@@ -298,17 +302,18 @@ func TestMVCCSnapshotRouteAdmissionRequiresContinuingLearners(t *testing.T) {
 		require.NoError(t, savePersistedPeers(node.dir, 1, peers))
 	}
 	for _, node := range nodes[:3] {
-		cfg := snapshotRouteStartupConfig(node, peers, f.auth[node.peer.NodeID])
+		cfg := snapshotRouteAdmissionConfig(node, peers, f.auth[node.peer.NodeID])
 		engines = append(engines, openSnapshotRouteStartupNode(t, cfg, node.lis))
 	}
 	leader := snapshotRouteTestLeader(t, engines)
+	activateSnapshotRouteAdmission(t, leader, f.request)
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	_, err := leader.AddLearner(ctx, "new-learner", "127.0.0.1:7009", 0)
 	cancel()
 	require.ErrorIs(t, err, errSnapshotRouteCapability)
 	require.False(t, leader.hasPendingConfChange())
 
-	engines = append(engines, openSnapshotRouteStartupNode(t, snapshotRouteStartupConfig(nodes[3], peers, f.auth[4]), nodes[3].lis))
+	engines = append(engines, openSnapshotRouteStartupNode(t, snapshotRouteAdmissionConfig(nodes[3], peers, f.auth[4]), nodes[3].lis))
 	ctx, cancel = context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	for _, engine := range engines {
@@ -322,9 +327,9 @@ func TestMVCCSnapshotRouteAdmissionRequiresContinuingLearners(t *testing.T) {
 	require.True(t, mvccPeerIsLearner(leader.mvccPeerConf.Load(), DeriveNodeID("new-learner")))
 }
 
-func pinOfflineSnapshotLearner(t *testing.T, f *mvccPromotionTestFixture) {
+func pinOfflineSnapshotLearner(t *testing.T, f *mvccPromotionTestFixture, learnerID string) {
 	t.Helper()
-	id := DeriveNodeID("new-learner")
+	id := DeriveNodeID(learnerID)
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize))
 	public := ed25519.PublicKey(key[ed25519.SeedSize:])
 	for _, auth := range f.auth[1:] {
@@ -339,11 +344,12 @@ func TestMVCCSnapshotRouteAdmissionRejectsUnpinnedOfflineLearner(t *testing.T) {
 	var engines []*Engine
 	for _, node := range nodes {
 		node.transport = NewGRPCTransport(peers)
-		cfg := snapshotRouteStartupConfig(node, peers, f.auth[node.peer.NodeID])
+		cfg := snapshotRouteAdmissionConfig(node, peers, f.auth[node.peer.NodeID])
 		cfg.Transport = node.transport
 		engines = append(engines, openSnapshotRouteStartupNode(t, cfg, node.lis))
 	}
 	leader := snapshotRouteTestLeader(t, engines)
+	activateSnapshotRouteAdmission(t, leader, f.request)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for _, peer := range peers {
@@ -351,7 +357,79 @@ func TestMVCCSnapshotRouteAdmissionRejectsUnpinnedOfflineLearner(t *testing.T) {
 	}
 	_, err := leader.AddLearner(ctx, "new-learner", "127.0.0.1:7009", 0)
 	require.ErrorIs(t, err, errMVCCPeerParticipation)
+	require.ErrorContains(t, err, "missing authenticated snapshot signer pin")
 	require.False(t, leader.hasPendingConfChange())
+}
+
+// The route fixtures use the recording FSM's snapshot format. Publish the
+// activation projection only when Raft applies the activation command.
+type snapshotRouteAdmissionFSM struct {
+	*mvccSnapshotRouteTestFSM
+	applying   raftengine.AppliedEntryIdentity
+	activation atomic.Pointer[raftengine.MVCCActivationIdentity]
+}
+
+func newSnapshotRouteAdmissionFSM() *snapshotRouteAdmissionFSM {
+	return &snapshotRouteAdmissionFSM{mvccSnapshotRouteTestFSM: &mvccSnapshotRouteTestFSM{testStateMachine: &testStateMachine{}}}
+}
+
+func (*snapshotRouteAdmissionFSM) MVCCActivationConfigured() bool { return true }
+
+func (f *snapshotRouteAdmissionFSM) SetApplyEntryIdentity(entry raftengine.AppliedEntryIdentity) {
+	f.applying = entry
+}
+
+func (f *snapshotRouteAdmissionFSM) ClearApplyEntryIdentity() {
+	f.applying = raftengine.AppliedEntryIdentity{}
+}
+
+func (f *snapshotRouteAdmissionFSM) Apply(data []byte) any {
+	response := f.mvccSnapshotRouteTestFSM.Apply(data)
+	command, matched, err := kv.DecodeMVCCActivationCommand(data)
+	if !matched {
+		return response
+	}
+	if err != nil {
+		return err
+	}
+	if string(command.Authorization) != "test-all-members-and-drained-jobs" {
+		return kv.ErrMVCCActivationUnauthorized
+	}
+	activation := raftengine.MVCCActivationIdentity{Group: command.Group, Lineage: command.Lineage,
+		Index: f.applying.Index, Term: f.applying.Term, Digest: f.applying.Digest}
+	f.activation.Store(&activation)
+	return activation
+}
+
+func (f *snapshotRouteAdmissionFSM) MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, bool, error) {
+	if activation := f.activation.Load(); activation != nil {
+		return *activation, true, nil
+	}
+	return raftengine.MVCCActivationIdentity{}, false, nil
+}
+
+func snapshotRouteAdmissionConfig(node *transportTestNode, peers []Peer, auth *MVCCPeerAuthentication) OpenConfig {
+	cfg := snapshotRouteStartupConfig(node, peers, auth)
+	cfg.StateMachine = newSnapshotRouteAdmissionFSM()
+	return cfg
+}
+
+func activateSnapshotRouteAdmission(t *testing.T, leader *Engine, request raftengine.LearnerSnapshotRequest) {
+	t.Helper()
+	conf, _, ok := leader.NativeConfigurationSnapshot()
+	require.True(t, ok)
+	raw, err := kv.MarshalMVCCActivationCommand(kv.MVCCActivationCommand{Group: request.Group, Lineage: request.Lineage,
+		Configuration: conf, Authorization: []byte("test-all-members-and-drained-jobs")})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, err := leader.Propose(ctx, raw)
+	require.NoError(t, err)
+	activation := testutil.RequireType[raftengine.MVCCActivationIdentity](t, result.Response)
+	require.Greater(t, activation.Index, conf.Index)
+	require.Positive(t, activation.Term)
+	entry := raftengine.NewAppliedEntryIdentity(activation.Index, activation.Term, int32(raftpb.EntryNormal), raw)
+	require.Equal(t, entry.Digest, activation.Digest)
 }
 
 func snapshotRouteTestLeader(t *testing.T, engines []*Engine) *Engine {

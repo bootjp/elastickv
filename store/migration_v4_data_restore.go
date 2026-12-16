@@ -241,12 +241,12 @@ func (im v4DataImage) verifyLegacyPages(job string, last uint64) error {
 }
 
 func (im v4DataImage) verifyLegacyDirectory(job string, last, count uint64) error {
-	if count == 0 {
-		return nil
-	}
 	profile, err := im.get(v4MetadataKey([]byte(job), 'l', 0))
 	if err != nil || len(profile) != v4ProfileBytes {
 		return errors.Join(errV4Stream, err)
+	}
+	if count == 0 {
+		return nil
 	}
 	prefix := append([]byte("migration-v4-index/"), profile[:sha256.Size]...)
 	var previous uint64

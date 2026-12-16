@@ -6,6 +6,7 @@ structure Signals where
   unknown : Bool
   dispatchLost : Bool
   conflict : Bool
+  certifiedConflict : Bool
   locked : Bool
   fenced : Bool
   violation : Bool

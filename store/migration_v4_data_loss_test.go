@@ -62,6 +62,15 @@ func TestV4RestoreProgressWithoutLayout(t *testing.T) {
 		t.Run("missing-all", func(t *testing.T) { check(t, version, false) })
 		m.raftControl[string(page)] = pageRow
 		t.Run("missing-directory", func(t *testing.T) { check(t, version, false) })
+		t.Run("scan-only-missing-profile", func(t *testing.T) {
+			key := string(s.key('l', 0))
+			profile := m.raftControl[key]
+			delete(m.raftControl, key)
+			m.raftControl[string(s.key('n', 0))] = v4Progress(1, 0)
+			check(t, version, false)
+			m.raftControl[key] = profile
+			m.raftControl[string(s.key('n', 0))] = v4Progress(1, 1)
+		})
 		m.raftControl[string(slot)] = slotRow
 		t.Run("legacy", func(t *testing.T) { check(t, version, true) })
 		delete(m.raftControl, string(page))

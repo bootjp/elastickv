@@ -320,6 +320,9 @@ func TestFinalizationAsyncStartupSignals(t *testing.T) {
 	require.NoError(t, e.completePipelineDisk(awaitOwnedPipelineCompletion(t, p.disk)))
 	require.NoError(t, p.flush())
 	require.NoError(t, e.completePipelineApply(awaitOwnedPipelineCompletion(t, p.apply)))
+	// The fixture campaigned explicitly. Run the startup route check before
+	// asking the owner to queue the startup apply task.
+	require.NoError(t, e.preparePipelineCampaign())
 	require.NoError(t, e.startupPipeline())
 	require.NoError(t, p.flush())
 	require.NoError(t, e.completePipelineApply(awaitOwnedPipelineCompletion(t, p.apply)))

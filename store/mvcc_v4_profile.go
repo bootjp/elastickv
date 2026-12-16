@@ -107,18 +107,17 @@ func (s *v4Staging) verifyPageEvidence(ctx context.Context, page *v4.Page, diges
 // page's resume cursor.
 func (s *v4Staging) verifyScanPositions(page *v4.Page, skipped []*v4.Cursor, limits MigrationV4PageLimits) error {
 	events := page.OrderedEvents.Events
-	envelope := &v4.Page{
-		Sequence: page.Sequence, PriorCursor: page.PriorCursor, HeaderDigest: page.HeaderDigest,
-		EventDigest: page.EventDigest, OrderedEvents: &v4.Events{},
+	// decodeIncomingPage checks the actual wire bytes, including the cursor
+	// only when present. Charge all examined positions against scan limits.
+	if len(skipped) > limits.ScanRows-len(events) {
+		return ErrInvalidExportBudget
 	}
-	budget := v4PageBuilder{projection: s.v4AliasProjection, limits: limits, envelope: s.codec.PageSize(envelope)}
+	remaining := limits.KeyBytes
 	cursor := page.PriorCursor
 	for len(events) > 0 || len(skipped) > 0 {
 		var next *v4.Cursor
-		added := 0
 		if v4EventPrecedesSkipped(events, skipped) {
 			next = &v4.Cursor{RawKey: events[0].RawKey, OriginalTS: events[0].OriginalTS}
-			added = s.codec.EventSize(events[0])
 			events = events[1:]
 		} else {
 			next = skipped[0]
@@ -127,12 +126,16 @@ func (s *v4Staging) verifyScanPositions(page *v4.Page, skipped []*v4.Cursor, lim
 			}
 			skipped = skipped[1:]
 		}
-		if err := s.chargeScanPosition(&budget, cursor, next, added); err != nil {
-			return err
+		if !s.advancesScan(cursor, next) {
+			return errV4Stream
 		}
+		if len(next.RawKey) > remaining {
+			return ErrInvalidExportBudget
+		}
+		remaining -= len(next.RawKey)
 		cursor = next
 	}
-	if next := page.NextCursor; next != nil && (!bytes.Equal(cursor.Key(), next.RawKey) || cursor.Timestamp() != next.OriginalTS) {
+	if !page.Terminal && !cursor.Equal(page.NextCursor) {
 		return errV4Stream
 	}
 	return nil
@@ -143,24 +146,19 @@ func v4EventPrecedesSkipped(events []*v4.Event, skipped []*v4.Cursor) bool {
 }
 
 func (s *v4Staging) validSkippedPosition(cursor *v4.Cursor) bool {
-	if cursor == nil || !s.validCursor(cursor) || cursor.OriginalTS == 0 {
+	if cursor == nil || !s.containsCursor(cursor) {
 		return false
 	}
-	base, delta := s.aliases(cursor.RawKey, cursor.OriginalTS)
-	return !base && !delta
+	base, delta, err := s.selectedRoutes(cursor.RawKey, cursor.OriginalTS)
+	return err == nil && !base && !delta
 }
 
-func (s *v4Staging) chargeScanPosition(budget *v4PageBuilder, cursor, next *v4.Cursor, added int) error {
-	key, ts := cursor.Key(), cursor.Timestamp()
-	if !v4PositionBefore(key, ts, next.RawKey, next.OriginalTS) || bytes.Equal(key, next.RawKey) && ts <= s.floor {
-		return errV4Stream
+func (s *v4Staging) advancesScan(cursor, next *v4.Cursor) bool {
+	if cursor == nil {
+		return true
 	}
-	if !budget.fits(added, next) {
-		return ErrInvalidExportBudget
-	}
-	budget.keyBytes += len(next.RawKey)
-	budget.eventsBytes += added
-	return nil
+	key, ts := cursor.RawKey, cursor.OriginalTS
+	return v4PositionBefore(key, ts, next.RawKey, next.OriginalTS) && (!bytes.Equal(key, next.RawKey) || ts > s.floor)
 }
 
 func v4PositionBefore(key []byte, ts uint64, nextKey []byte, nextTS uint64) bool {

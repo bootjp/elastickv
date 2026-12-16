@@ -159,7 +159,7 @@ func TestV4IndexedMemoryPageDoesNotCopyBaseTree(t *testing.T) {
 	}))
 }
 
-func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
+func TestV4TransferRequiresExactScanOnlyEvidence(t *testing.T) {
 	ctx := t.Context()
 	src, dst := newMVCCStore(), newMVCCStore()
 	h := projectionHeader("w", "z", 12, 40)
@@ -179,7 +179,7 @@ func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
 	changed.NextCursor = &v4.Cursor{RawKey: other, OriginalTS: 20}
 	forged := v4Wire(t, &changed)
 	forgedDigest := sha256.Sum256(forged)
-	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: forgedDigest, Skipped: []*v4.Cursor{changed.NextCursor}}}
+	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: forgedDigest}}
 	authority := v4TestPageAuthority(job, limits, receipts)
 	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, authority)
@@ -190,14 +190,15 @@ func TestV4TransferRejectsScanOnlyCursor(t *testing.T) {
 		ack, err := target.StagePage(forged, forgedDigest)
 		require.ErrorIs(t, err, errV4Stream)
 		require.Nil(t, ack)
-		receipts[1] = MigrationV4PageEvidence{Digest: digest, Skipped: []*v4.Cursor{changed.NextCursor}}
+		owned := &v4.Cursor{RawKey: LegacyListMetaDeltaKey([]byte("x"), 20, 0), OriginalTS: 20}
+		receipts[1] = MigrationV4PageEvidence{Digest: digest, Skipped: []*v4.Cursor{owned}}
 		_, err = target.StagePage(raw, digest)
 		require.ErrorIs(t, err, errV4Stream)
 		require.Equal(t, before, dst.memoryEntryScope(tx).staged.controlOverlay)
-		receipts[1] = MigrationV4PageEvidence{Digest: digest}
-		ack, err = target.StagePage(raw, digest)
+		receipts[1] = MigrationV4PageEvidence{Digest: forgedDigest, Skipped: []*v4.Cursor{changed.NextCursor}}
+		ack, err = target.StagePage(forged, forgedDigest)
 		require.NoError(t, err)
-		require.Equal(t, digest[:], ack.PageDigest)
+		require.Equal(t, forgedDigest[:], ack.PageDigest)
 		return nil
 	}))
 }

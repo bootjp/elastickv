@@ -1765,6 +1765,7 @@ func TestMVCCPromotionGrantWriterJoinsShutdown(t *testing.T) {
 
 func TestMVCCAuthenticatedLearnerAddRequiresActivation(t *testing.T) {
 	f := newMVCCPromotionTestFixture(t)
+	pinOfflineSnapshotLearner(t, &f, "3")
 	dir := t.TempDir()
 	st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
 	require.NoError(t, err)
@@ -1792,5 +1793,6 @@ func TestMVCCAuthenticatedLearnerAddRequiresActivation(t *testing.T) {
 	requests, err := testutil.RequireType[raftengine.LearnerSnapshotConfigurationAware](t, fsm).PendingLearnerSnapshots(t.Context())
 	require.NoError(t, err)
 	require.Len(t, requests, 1)
+	require.Equal(t, DeriveNodeID("3"), requests[0].Peer)
 	require.Equal(t, index, requests[0].AddedIndex)
 }

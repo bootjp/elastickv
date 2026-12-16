@@ -724,7 +724,7 @@ func TestV4SealBudgetIncludesEntryOverlay(t *testing.T) {
 			previous := maxSnapshotValueSize
 			defer func() { maxSnapshotValueSize = previous }()
 			maxSnapshotValueSize = 16 + 5*(16+len(s.key('h', 0))) + len(s.header) + v4ProfileBytes +
-				16 + sha256.Size + len(raw) + len(wire) + 16 + len(v4ControlBudgetKey) + v4ControlBudgetBytes
+				16 + sha256.Size + len(raw) + v4SealReservationBytes(len(s.end)) + 16 + len(v4ControlBudgetKey) + v4ControlBudgetBytes
 			_, err := s.stagePage(tx, st, raw, sha256.Sum256(raw))
 			require.NoError(t, err)
 			extra := []byte("unrelated")
