@@ -53,10 +53,14 @@ type dedupTestCoordinator struct {
 	composedErrAtDispatch int
 	dispatches            int
 	probeNoOps            int
+	attemptIDs            [][]byte
 	// beforeDispatch, if set, runs at the start of each Dispatch with the
 	// 1-based dispatch number — lets a test inject a concurrent commit
 	// between the adapter's attempts.
 	beforeDispatch func(n int)
+	// afterApply runs after a successful apply and before its reply reaches
+	// the adapter, allowing a later list operation to race with the reply.
+	afterApply func(n int)
 }
 
 type phaseDDedupTestCoordinator struct {
@@ -326,6 +330,7 @@ func (c *dedupTestCoordinator) Dispatch(ctx context.Context, req *kv.OperationGr
 		return c.occAdapterCoordinator.Dispatch(ctx, req)
 	}
 	c.dispatches++
+	c.attemptIDs = append(c.attemptIDs, bytes.Clone(req.TxnAttemptID))
 	n := c.dispatches
 	if c.beforeDispatch != nil {
 		c.beforeDispatch(n)
@@ -339,6 +344,9 @@ func (c *dedupTestCoordinator) Dispatch(ctx context.Context, req *kv.OperationGr
 	resp, err := c.occAdapterCoordinator.Dispatch(ctx, req)
 	if err != nil {
 		return nil, c.maybeWireWriteConflict(err)
+	}
+	if c.afterApply != nil {
+		c.afterApply(n)
 	}
 	if n == c.ambiguousDispatch && c.ambiguousLands {
 		// The apply LANDED, but the adapter sees an ambiguous retryable error.
@@ -399,7 +407,7 @@ func (c *dedupTestCoordinator) maybeProbe(ctx context.Context, req *kv.Operation
 		return false, nil, nil
 	}
 	primary := minElemKey(req.Elems)
-	landed, err := c.store.CommittedVersionAt(ctx, primary, req.PrevCommitTS)
+	landed, err := kv.TxnAttemptCommittedLatest(ctx, c.store, req.TxnAttemptID, primary)
 	if err != nil {
 		return true, nil, err
 	}
@@ -643,17 +651,8 @@ func TestListPushDedup_InterveningRPopRefusesStaleReuse(t *testing.T) {
 	require.Equal(t, []byte("v"), val, "the pushed element must be reachable at meta.Head")
 }
 
-// TestListPushDedup_InterveningNonConflictingLPush_RecomputesLength is the
-// codex P2 regression. Attempt 1's RPUSH plans seq Tail and fails without
-// landing; an intervening LPUSH commits non-conflictingly (writes at
-// Head-1, doesn't touch our boundary read keys at Head / Tail-1). The
-// reuse's probe misses (attempt 1 didn't land), the boundary OCC passes
-// (LPUSH didn't touch our boundary), the write-key OCC passes (different
-// keys), and the apply succeeds at the fresh commit_ts. Pre-fix, the
-// adapter returned pending.length (= attempt-1-snapshot, missing LPUSH's
-// element). Post-fix, the adapter detects the apply-not-no-op case via
-// CommittedVersionAt(probeKey, pending.commitTS) miss, re-reads the
-// current meta, and returns the correct post-push length.
+// A competing LPUSH updates the shared list fence. Reuse must conflict and
+// rebuild from a fresh snapshot, preserving the length at its apply point.
 func TestListPushDedup_InterveningNonConflictingLPush_RecomputesLength(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -667,17 +666,17 @@ func TestListPushDedup_InterveningNonConflictingLPush_RecomputesLength(t *testin
 
 	coord := newDedupTestCoordinator(st, 1, false) // attempt 1 errors without landing
 	coord.clock.Observe(1)
-	// Between attempts, simulate an LPUSH committing: writes listItemKey(-1)
-	// (Head-1) and a delta with HeadDelta=-1, LenDelta=+1. Crucially this
-	// does NOT touch the boundary read keys (Head=0, Tail-1=0) or our
-	// RPUSH's write keys (listItemKey(1), ListMetaDeltaKey(key, T1, 0)),
-	// so neither the read-set OCC nor the write-set OCC catches it.
+	// Between attempts, simulate an LPUSH committing: it writes the new
+	// head, a length delta, and the list-wide fence. The new item is outside
+	// the original boundary read keys, so the wide fence must force OCC to
+	// rebuild the RPUSH from a fresh snapshot.
 	coord.beforeDispatch = func(n int) {
 		if n != 2 {
 			return
 		}
 		ts := coord.Clock().Next()
 		require.NoError(t, st.PutAt(ctx, listItemKey(key, -1), []byte("x"), ts, 0))
+		require.NoError(t, st.PutAt(ctx, redisTxnWideListFenceKey(key), []byte{1}, ts, 0))
 		lpushDelta := store.MarshalListMetaDelta(store.ListMetaDelta{HeadDelta: -1, LenDelta: 1})
 		require.NoError(t, st.PutAt(ctx, store.ListMetaDeltaKey(key, ts, 0), lpushDelta, ts, 0))
 	}
@@ -689,9 +688,8 @@ func TestListPushDedup_InterveningNonConflictingLPush_RecomputesLength(t *testin
 	// seed "A" at seq 0, our "v" at seq 1. A stale snapshot return would
 	// be 2 (attempt 1's view: 1 seed + 1 push, no LPUSH).
 	require.Equal(t, int64(3), n, "return must reflect intervening non-conflicting writes, not the attempt-1 snapshot")
-	// Only two dispatches: attempt 1 (pre-rejects), attempt 2 (reuse applies).
-	// No recompute needed because the boundary and write-key OCC both pass.
-	require.Equal(t, 2, coord.dispatches)
+	// The shared fence forces a retry from the latest list snapshot.
+	require.GreaterOrEqual(t, coord.dispatches, 3)
 	require.Equal(t, 0, coord.probeNoOps, "prior did not land; the probe must miss")
 
 	readTS := snapshotTS(coord.Clock(), st)
@@ -699,6 +697,53 @@ func TestListPushDedup_InterveningNonConflictingLPush_RecomputesLength(t *testin
 	require.NoError(t, err)
 	require.Equal(t, int64(3), meta.Len)
 	require.Equal(t, int64(-1), meta.Head)
+}
+
+func TestListPushDedup_LaterPopDoesNotChangePushReply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := store.NewMVCCStore()
+	coord := newDedupTestCoordinator(st, 1, false)
+	key := []byte("list-pop-after-push")
+	coord.afterApply = func(n int) {
+		if n != 2 {
+			return
+		}
+		ts := coord.Clock().Next()
+		require.NoError(t, st.DeleteAt(ctx, listItemKey(key, 0), ts))
+		require.NoError(t, st.PutAt(ctx, store.ListMetaDeltaKey(key, ts, 0),
+			store.MarshalListMetaDelta(store.ListMetaDelta{HeadDelta: 1, LenDelta: -1}), ts, 0))
+		require.NoError(t, st.PutAt(ctx, redisTxnWideListFenceKey(key), []byte{1}, ts, 0))
+	}
+	srv := &RedisServer{store: st, coordinator: coord, scriptCache: map[string]string{}, onePhaseTxnDedup: true}
+	n, err := srv.listRPush(ctx, key, [][]byte{[]byte("v")})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	meta, _, err := srv.resolveListMeta(ctx, key, snapshotTS(coord.Clock(), st))
+	require.NoError(t, err)
+	require.Zero(t, meta.Len)
+}
+
+func TestListPushDedup_ExactReceiptSurvivesLaterPushReceipt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := store.NewMVCCStore()
+	key := []byte("receipt-replaced-list")
+	primary := listItemKey(key, 0)
+	id := bytes.Repeat([]byte{1}, redisAttemptIDSize)
+	otherID := bytes.Repeat([]byte{2}, redisAttemptIDSize)
+	first, err := kv.TxnAttemptReceiptMutation(id, primary)
+	require.NoError(t, err)
+	second, err := kv.TxnAttemptReceiptMutation(otherID, primary)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(ctx, first.Key, first.Value, 10, 0))
+	require.NoError(t, st.PutAt(ctx, second.Key, second.Value, 20, 0))
+	srv := &RedisServer{store: st}
+	pending := &reusableListPush{ops: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: primary}},
+		attemptID: id, attemptCommitTSs: []uint64{10}, length: 1}
+	n, err := srv.resolveReuseLength(ctx, pending, 11)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
 }
 
 // TestListPushDedup_SelfInflictedReuseConflict_ReturnsSuccess is the codex

@@ -320,6 +320,10 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	if plan.req == nil {
 		return plan, nil, nil
 	}
+	legacy, err := d.itemWriteLegacyAttempt(ctx, plan.req)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Allocate through the coordinator so TSO-enabled deployments use the
 	// same timestamp source as Dispatch. The fallback still honors the HLC
 	// physical-ceiling fence.
@@ -329,19 +333,53 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	}
 	plan.req.StartTS = readTS
 	plan.req.CommitTS = commitTS
+	if err := setItemWriteAttemptID(plan.req, legacy); err != nil {
+		return nil, nil, err
+	}
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
-		// dispErr is already wrapped by commitItemWrite; return it raw.
-		if shouldPreserveTransactWriteAttempt(dispErr) {
-			return nil, &reusableItemWrite{
-				plan:          plan,
-				readTimestamp: readTimestamp,
-				commitTS:      commitTS,
-				probeKey:      kv.PrimaryKeyForElems(plan.req.Elems),
-			}, dispErr
-		}
-		return nil, nil, dispErr
+		return itemWriteDispatchFailure(plan, readTimestamp, commitTS, legacy, dispErr)
 	}
 	return d.finishItemWriteAttempt(ctx, tableName, plan)
+}
+
+func itemWriteDispatchFailure(plan *itemWritePlan, readTimestamp kv.ReadTimestamp, commitTS uint64, legacy bool, dispErr error) (*itemWritePlan, *reusableItemWrite, error) {
+	// dispErr is already wrapped by commitItemWrite.
+	if !shouldPreserveTransactWriteAttempt(dispErr) {
+		return nil, nil, dispErr
+	}
+	if legacy {
+		return nil, nil, errors.WithStack(errors.Join(kv.ErrTransactionOutcomeUnknown, dispErr))
+	}
+	return nil, &reusableItemWrite{
+		plan: plan, readTimestamp: readTimestamp, commitTS: commitTS,
+		probeKey: kv.PrimaryKeyForElems(plan.req.Elems),
+	}, dispErr
+}
+
+func (d *DynamoDBServer) itemWriteLegacyAttempt(ctx context.Context, req *kv.OperationGroup[kv.OP]) (bool, error) {
+	if d.txnAttemptCapabilityGate == nil {
+		return false, nil
+	}
+	err := d.txnAttemptCapabilityGate(ctx, kv.PrimaryKeyForElems(req.Elems))
+	if errors.Is(err, kv.ErrTxnAttemptInactive) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(errors.Join(kv.ErrTransactionOutcomeUnknown, err))
+	}
+	return false, nil
+}
+
+func setItemWriteAttemptID(req *kv.OperationGroup[kv.OP], legacy bool) error {
+	if legacy {
+		return nil
+	}
+	id, err := newTxnAttemptID()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	req.TxnAttemptID = id
+	return nil
 }
 
 // itemWriteReuseAttempt runs one reuse iteration: re-dispatch the captured write

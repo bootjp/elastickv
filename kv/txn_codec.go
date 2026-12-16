@@ -14,6 +14,7 @@ const (
 	txnMetaVersionV1   byte = txnMetaVersion
 	txnMetaVersionV2   byte = 2
 	txnMetaVersionV3   byte = 3
+	txnMetaVersionV4   byte = 4
 	txnLockVersion     byte = 1
 	txnIntentVersion   byte = 1
 	txnCommitVersion   byte = 1
@@ -44,36 +45,35 @@ const uint64FieldSize = 8
 // TxnMeta is embedded into transactional raft log requests via a synthetic
 // mutation (key prefix "!txn|meta|"). It is not persisted in the MVCC store.
 //
-// PrevCommitTS is the commit timestamp of a failed previous attempt of the
-// same single-shard transaction. It is set only on a retry, and only carries
-// the one-phase idempotency dedup probe (option 2): at apply, the FSM checks
-// whether the previous attempt's write set already landed at exactly this
-// timestamp and, if so, no-ops the apply instead of re-applying. Because it
-// only needs the V2 wire format, EncodeTxnMeta keeps emitting V1 whenever
-// PrevCommitTS is zero (every non-retry path), so the default wire format is
-// unchanged. See docs/design/2026_05_21_proposed_txn_secondary_idempotency.md.
+// PrevCommitTS names the previous dispatch in a one-phase retry chain.
+// AttemptID identifies that chain and its committed receipt; a matching user
+// version at PrevCommitTS alone is never sufficient to no-op. V4 carries the
+// attempt ID. Callers without it retain the V1/V2/V3 encodings.
 type TxnMeta struct {
 	PrimaryKey   []byte
 	LockTTLms    uint64
 	CommitTS     uint64
 	PrevCommitTS uint64
+	// AttemptID identifies one Redis retry chain. A receipt for this ID is
+	// committed in the same batch as the first successful one-phase write.
+	AttemptID []byte
 	// PrepareCommitTS binds a PREPARE to its chosen commit timestamp. V3 is
 	// emitted only after all replicas support durable prepare evidence.
 	PrepareCommitTS uint64
 }
 
 func EncodeTxnMeta(m TxnMeta) []byte {
+	if len(m.AttemptID) != 0 {
+		encoded := encodeTxnMetaV2(m)
+		encoded[0] = txnMetaVersionV4
+		return append(encoded, m.AttemptID...)
+	}
 	if m.PrepareCommitTS != 0 {
 		encoded := encodeTxnMetaV2(m)
 		encoded[0] = txnMetaVersionV3
 		return binary.BigEndian.AppendUint64(encoded, m.PrepareCommitTS)
 	}
-	// Keep v1 as the default wire format until the cluster can guarantee that
-	// every node understands v2 during rolling upgrades. The only field that
-	// requires v2 is PrevCommitTS (the one-phase dedup probe), which is set
-	// exclusively on a retry by an upgraded leader; emitting v2 only in that
-	// case bounds the new wire format to the post-rollout, feature-enabled
-	// path and leaves every existing caller on v1.
+	// Legacy callers without an attempt ID retain their existing encoding.
 	if m.PrevCommitTS != 0 {
 		return encodeTxnMetaV2(m)
 	}
@@ -136,21 +136,39 @@ func DecodeTxnMeta(b []byte) (TxnMeta, error) {
 	case txnMetaVersionV2:
 		return decodeTxnMetaV2(b)
 	case txnMetaVersionV3:
-		if len(b) < txnMetaHeaderSize+2*uint64FieldSize {
-			return TxnMeta{}, errors.New("txn meta: prepared commit timestamp truncated")
-		}
-		meta, err := decodeTxnMetaV2(b[:len(b)-uint64FieldSize])
-		if err != nil {
-			return TxnMeta{}, err
-		}
-		meta.PrepareCommitTS = binary.BigEndian.Uint64(b[len(b)-uint64FieldSize:])
-		if meta.PrepareCommitTS == 0 {
-			return TxnMeta{}, errors.Wrap(ErrTxnInvalidMeta, "txn meta: prepared commit timestamp is zero")
-		}
-		return meta, nil
+		return decodeTxnMetaV3(b)
+	case txnMetaVersionV4:
+		return decodeTxnMetaV4(b)
 	default:
 		return TxnMeta{}, errors.WithStack(errors.Newf("txn meta: unsupported version %d", b[0]))
 	}
+}
+
+func decodeTxnMetaV3(b []byte) (TxnMeta, error) {
+	if len(b) < txnMetaHeaderSize+2*uint64FieldSize {
+		return TxnMeta{}, errors.New("txn meta: prepared commit timestamp truncated")
+	}
+	meta, err := decodeTxnMetaV2(b[:len(b)-uint64FieldSize])
+	if err != nil {
+		return TxnMeta{}, err
+	}
+	meta.PrepareCommitTS = binary.BigEndian.Uint64(b[len(b)-uint64FieldSize:])
+	if meta.PrepareCommitTS == 0 {
+		return TxnMeta{}, errors.Wrap(ErrTxnInvalidMeta, "txn meta: prepared commit timestamp is zero")
+	}
+	return meta, nil
+}
+
+func decodeTxnMetaV4(b []byte) (TxnMeta, error) {
+	if len(b) < txnMetaHeaderSize+uint64FieldSize+txnAttemptIDSize {
+		return TxnMeta{}, errors.Wrap(ErrTxnInvalidMeta, "txn meta: attempt ID truncated")
+	}
+	meta, err := decodeTxnMetaV2(b[:len(b)-txnAttemptIDSize])
+	if err != nil {
+		return TxnMeta{}, err
+	}
+	meta.AttemptID = bytes.Clone(b[len(b)-txnAttemptIDSize:])
+	return meta, nil
 }
 
 func txnMetaFlags(m TxnMeta) byte {

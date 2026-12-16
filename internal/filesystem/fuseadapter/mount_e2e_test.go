@@ -381,7 +381,17 @@ func TestKernelMountReaddirPagesLargeDirectory(t *testing.T) {
 	want := make([]string, 0, count)
 	for i := range count {
 		name := "entry-" + strconv.Itoa(i)
-		require.NoError(t, os.WriteFile(filepath.Join(mountPoint, name), nil, 0o600))
+		path := filepath.Join(mountPoint, name)
+		err := os.WriteFile(path, nil, 0o600)
+		if errors.Is(err, syscall.EINTR) {
+			// Close can report EINTR after the empty file was created. Confirm
+			// the file exists before counting it toward the directory page test.
+			info, statErr := os.Stat(path)
+			require.NoError(t, statErr)
+			require.Zero(t, info.Size())
+		} else {
+			require.NoError(t, err)
+		}
 		want = append(want, name)
 	}
 	sort.Strings(want)
@@ -573,21 +583,29 @@ func TestKernelMountJournaledCreateAndMkdir(t *testing.T) {
 	mountMemoryServiceAtWithOptions(t, svc, "e2e-journaled-create", mountPoint,
 		fuseadapter.WithJournaledCreate(session), fuseadapter.WithJournaledMkdir(session),
 		fuseadapter.WithJournaledOpen(session), fuseadapter.WithJournaledRelease(session))
+	// Linux may report EINTR after a FUSE release has completed. The journal
+	// receipts below verify the operation rather than retrying an ambiguous close.
+	closeJournaled := func(file *os.File) {
+		t.Helper()
+		if err := file.Close(); err != nil {
+			require.ErrorIs(t, err, syscall.EINTR)
+		}
+	}
 	filePath := filepath.Join(mountPoint, "file")
 	file, err := os.Create(filePath)
 	require.NoError(t, err)
 	require.NoError(t, file.Sync())
-	require.NoError(t, file.Close())
+	closeJournaled(file)
 	file, err = os.Open(filePath)
 	require.NoError(t, err)
 	require.NoError(t, file.Sync())
-	require.NoError(t, file.Close())
+	closeJournaled(file)
 	directoryPath := filepath.Join(mountPoint, "dir")
 	require.NoError(t, os.Mkdir(directoryPath, 0o700))
 	directory, err := os.Open(mountPoint)
 	require.NoError(t, err)
 	require.NoError(t, directory.Sync())
-	require.NoError(t, directory.Close())
+	closeJournaled(directory)
 	for sequence := uint64(1); sequence <= 5; sequence++ {
 		requireOperationRetired(t, journal, filesystem.OperationID{
 			Filesystem: session.Filesystem, Session: session.Session, Sequence: sequence,

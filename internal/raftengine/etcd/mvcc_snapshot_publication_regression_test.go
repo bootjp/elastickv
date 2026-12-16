@@ -101,8 +101,10 @@ func TestReceivedMVCCConfigurationFailureDoesNotPublishAppliedIndex(t *testing.T
 	config := &receivedSnapshotConfiguration{Index: 7, State: &raftpb.ConfState{Voters: []uint64{1}}, Peers: []Peer{peer}}
 	e.snapshotConfigurations.reset(7, config.State)
 	snapshot := appliedIndexTestSnapshot(7, []byte("snapshot"))
-	err := e.finishReceivedMVCCReady(etcdraft.Ready{Snapshot: &snapshot,
-		HardState: &raftpb.HardState{Commit: uint64Ptr(7)}}, config)
+	err := e.finishReceivedMVCCReady(&receivedSnapshotInstall{
+		ready:   etcdraft.Ready{Snapshot: &snapshot, HardState: &raftpb.HardState{Commit: uint64Ptr(7)}},
+		changes: receivedSnapshotChanges{config.Index: config},
+	})
 	require.ErrorIs(t, err, syscall.ENOTDIR, "the failure must come from peers-file persistence")
 	require.Zero(t, e.AppliedIndex(), "the public applied position must wait for the committed membership")
 }

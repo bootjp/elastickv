@@ -17,7 +17,8 @@ import (
 func newRedisStorageMigrationTestServer(t *testing.T) (*RedisServer, store.MVCCStore) {
 	t.Helper()
 	st := store.NewMVCCStore()
-	server := NewRedisServer(nil, "", st, newLocalAdapterCoordinator(st), nil, nil)
+	server := NewRedisServer(nil, "", st, newLocalAdapterCoordinator(st), nil, nil,
+		WithRedisTxnAttemptCapabilityGate(func(context.Context, []byte) error { return nil }))
 	return server, st
 }
 
@@ -888,6 +889,19 @@ func TestRedisExecDispatchCarriesReadFenceRouteVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.Equal(t, uint64(7), coord.lastObservedRouteVersion)
+}
+
+func TestRedisAttemptPinsRouteVersionZero(t *testing.T) {
+	st := &redisReadFenceRouteVersionStore{MVCCStore: store.NewMVCCStore()}
+	srv := &RedisServer{store: st}
+	observed := srv.redisReadFenceRouteVersion()
+	require.True(t, observed.tracked)
+	require.Equal(t, kv.ObservedRouteVersionZero, observed.attemptRouteVersion())
+	require.NoError(t, srv.ensureRedisReuseRouteStable(observed.attemptRouteVersion()))
+	st.mu.Lock()
+	st.routeVersion = 1
+	st.mu.Unlock()
+	require.Error(t, srv.ensureRedisReuseRouteStable(observed.attemptRouteVersion()))
 }
 
 func TestRedisExecDispatchLeavesReadFenceRouteVersionZeroUnpinnedUntilCapabilityGate(t *testing.T) {

@@ -135,10 +135,12 @@ func redisTxnReadFenceRanges(userKey []byte) []redisReadFenceRange {
 }
 
 func redisListReadFenceRanges(userKey []byte) []redisReadFenceRange {
-	return redisReadFenceRangesForPrefixes([][]byte{
-		store.ListMetaDeltaScanPrefix(userKey),
+	prefixes := store.ListMetaDeltaScanPrefixes(userKey)
+	prefixes = append(prefixes,
 		store.ListClaimScanPrefix(userKey),
-	})
+		append([]byte(store.ListItemPrefix), userKey...),
+	)
+	return redisReadFenceRangesForPrefixes(prefixes)
 }
 
 func redisTypeDetectionReadFenceRanges(userKey []byte) []redisReadFenceRange {
@@ -241,6 +243,15 @@ func (v redisReadFenceRouteVersion) observedRouteVersion() uint64 {
 		return 0
 	}
 	return kv.EncodeObservedRouteVersion(v.version)
+}
+
+// V4 dispatches run only after every member advertised support. They can
+// therefore pin catalog version zero using the otherwise reserved sentinel.
+func (v redisReadFenceRouteVersion) attemptRouteVersion() uint64 {
+	if v.tracked && v.version == 0 {
+		return kv.ObservedRouteVersionZero
+	}
+	return v.observedRouteVersion()
 }
 
 func redisCommandReadFenceRanges(cmdName string, userKey []byte) []redisReadFenceRange {
@@ -3156,6 +3167,7 @@ func (r *RedisServer) runTransactionDirect(queue []redcon.Command, requestContex
 // outcome of attempt 1's intent.
 type reusableExecTxn struct {
 	elems                []*kv.Elem[kv.OP]
+	attemptID            []byte
 	startTS              uint64
 	commitTS             uint64
 	observedRouteVersion uint64
@@ -3179,6 +3191,9 @@ type reusableExecTxn struct {
 // is the current length" question; the client-visible result IS the
 // cached results array.
 func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableExecTxn) (results []redisResult, drop bool, err error) {
+	if err := r.requireTxnAttemptCapability(ctx, kv.PrimaryKeyForElems(pending.elems)); err != nil {
+		return nil, false, err
+	}
 	if err := r.ensureReusableExecRouteStable(pending); err != nil {
 		return nil, false, errors.WithStack(errRedisExecRouteChangedAfterAmbiguousAttempt)
 	}
@@ -3195,6 +3210,7 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 	}
 	_, dispErr := kv.DispatchWithReadTimestamp(ctx, r.coordinator, &kv.OperationGroup[kv.OP]{
 		IsTxn:                true,
+		TxnAttemptID:         pending.attemptID,
 		StartTS:              pending.startTS,
 		CommitTS:             commitTS,
 		PrevCommitTS:         pending.commitTS,
@@ -3215,21 +3231,13 @@ func (r *RedisServer) dispatchExecReuse(ctx context.Context, pending *reusableEx
 		return nil, false, errors.WithStack(errRedisExecRouteChangedAfterAmbiguousAttempt)
 	}
 	if errors.Is(dispErr, store.ErrWriteConflict) {
-		// Self-inflicted-conflict guard (mirrors dispatchListPushReuse):
-		// the apply might have landed at this fresh commitTS but bubbled
-		// up as WriteConflict due to leadership churn. Probe whether our
-		// reused write set actually landed; if yes, return the cached
-		// results unchanged (they describe the EXEC body's outcome
-		// against attempt 1's snapshot, which is the outcome whether
-		// the bytes hit MVCC at attempt-1's commitTS or at this fresh
-		// commitTS — the OCC fence on readKeys guarantees no
-		// intervening cross-txn write slipped past).
-		if probeKey := firstWriteKey(pending.elems); len(probeKey) > 0 {
-			landed, perr := r.store.CommittedVersionAt(ctx, probeKey, commitTS)
-			if perr == nil && landed {
-				pending.commitTS = commitTS
-				return pending.results, false, nil
-			}
+		landed, probeErr := r.confirmRedisReuse(ctx, pending.elems, pending.attemptID, commitTS, pending.observedRouteVersion)
+		if probeErr != nil {
+			return nil, false, probeErr
+		}
+		if landed {
+			pending.commitTS = commitTS
+			return pending.results, false, nil
 		}
 		// Our attempt did not land at commitTS and a key collides with
 		// another txn — genuine conflict. Drop pending so the next
@@ -3374,16 +3382,16 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 		// Read-only EXEC: nothing to dispatch, no dedup window.
 		return nextResults, nil, nil
 	}
-
 	group := &kv.OperationGroup[kv.OP]{
 		IsTxn:                true,
 		Elems:                prepared.elems,
 		StartTS:              txn.startTS,
 		CommitTS:             prepared.commitTS,
 		ReadKeys:             prepared.readKeys,
-		ObservedRouteVersion: routeVersion.observedRouteVersion(),
+		ObservedRouteVersion: routeVersion.attemptRouteVersion(),
 	}
-	if _, dispErr := kv.DispatchWithReadTimestamp(prepared.ctx, r.coordinator, group); dispErr != nil {
+	attemptID, dispErr := r.dispatchInitialAttempt(prepared.ctx, group)
+	if dispErr != nil {
 		// Preserve the exact attempt only for a typed, proven conflict.
 		// runTransactionWithDedup can then reuse this
 		// write set instead of replaying the EXEC body from a new snapshot.
@@ -3394,9 +3402,10 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 		if isAmbiguousRedisExecDispatchErr(dispErr) {
 			return nil, &reusableExecTxn{
 				elems:                prepared.elems,
+				attemptID:            attemptID,
 				startTS:              txn.startTS,
 				commitTS:             prepared.commitTS,
-				observedRouteVersion: routeVersion.observedRouteVersion(),
+				observedRouteVersion: routeVersion.attemptRouteVersion(),
 				readKeys:             prepared.readKeys,
 				results:              nextResults,
 				readTimestamp:        readTimestamp,
@@ -3409,11 +3418,20 @@ func (r *RedisServer) firstExecAttempt(dispatchCtx context.Context, queue []redc
 
 func isAmbiguousRedisExecDispatchErr(err error) bool {
 	return !isRedisIndeterminate(err) &&
-		errors.Is(err, store.ErrWriteConflict)
+		errors.Is(err, store.ErrWriteConflict) && !kv.IsCertifiedOnePhaseConflict(err)
 }
 
 func (r *RedisServer) beginTxnReadTimestamp(ctx context.Context, label string) (kv.ReadTimestamp, error) {
 	readTimestamp, err := beginFencedReadSnapshot(ctx, r.coordinator, r.store, label)
+	return readTimestamp, errors.WithStack(err)
+}
+
+// beginCollectionWriteTimestamp fences only the groups containing the
+// collection and its physical read ranges. An unrelated unavailable shard
+// must not prevent a one-key write from obtaining its read timestamp.
+func (r *RedisServer) beginCollectionWriteTimestamp(ctx context.Context, key []byte, ranges []redisReadFenceRange, label string) (kv.ReadTimestamp, error) {
+	targets := r.redisReadFenceGroupTargets(r.redisTxnReadFenceTargetsForRanges(key, ranges))
+	readTimestamp, err := r.beginTargetReadSnapshot(ctx, targets, label)
 	return readTimestamp, errors.WithStack(err)
 }
 
@@ -3460,13 +3478,7 @@ func (r *RedisServer) beginTargetReadSnapshot(ctx context.Context, targets []kv.
 	if reader, ok := r.store.(rawGroupCommitFloorReader); ok && len(targets) > 0 {
 		var ts uint64
 		for _, target := range targets {
-			var floor uint64
-			var err error
-			if target.GroupID != 0 {
-				floor, err = reader.GroupCommittedTimestampFloor(ctx, target.GroupID)
-			} else {
-				floor, err = fencedCommittedReadTS(ctx, r.coordinator, r.store, target.Key)
-			}
+			floor, err := r.targetCommittedTimestampFloor(ctx, reader, target)
 			if err != nil {
 				return kv.ReadTimestamp{}, errors.WithStack(err)
 			}
@@ -3480,4 +3492,18 @@ func (r *RedisServer) beginTargetReadSnapshot(ctx context.Context, targets []kv.
 		keys = append(keys, target.Key)
 	}
 	return beginFencedReadSnapshot(ctx, r.coordinator, r.store, label, keys...)
+}
+
+func (r *RedisServer) targetCommittedTimestampFloor(ctx context.Context, reader rawGroupCommitFloorReader, target kv.ReadFenceTarget) (uint64, error) {
+	if target.GroupID == 0 {
+		return fencedCommittedReadTS(ctx, r.coordinator, r.store, target.Key)
+	}
+	if authoritative, ok := r.store.(interface {
+		AuthoritativeGroupCommittedTimestampFloor(context.Context, uint64) (uint64, error)
+	}); ok {
+		floor, err := authoritative.AuthoritativeGroupCommittedTimestampFloor(ctx, target.GroupID)
+		return floor, errors.WithStack(err)
+	}
+	floor, err := reader.GroupCommittedTimestampFloor(ctx, target.GroupID)
+	return floor, errors.WithStack(err)
 }

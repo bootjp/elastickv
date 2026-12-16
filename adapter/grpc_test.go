@@ -66,31 +66,23 @@ func isIndeterminateGRPCMutation(err error) bool {
 	return false
 }
 
-func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) error {
+func resolveSequenceMutation(ctx context.Context, mutate func() error, read func() ([]byte, error), want []byte) error {
 	deadline := time.Now().Add(leaderChurnRetryTimeout)
 	for {
-		putErr := retryNotLeader(ctx, func() error {
-			_, err := c.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: want})
-			return err
-		})
-		if putErr == nil || !isIndeterminateGRPCMutation(putErr) {
-			return putErr
+		mutationErr := retryNotLeader(ctx, mutate)
+		if mutationErr == nil || !isIndeterminateGRPCMutation(mutationErr) {
+			return mutationErr
 		}
 
-		var resp *pb.RawGetResponse
-		getErr := retryNotLeader(ctx, func() error {
-			var err error
-			resp, err = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
-			return err
-		})
-		if getErr != nil {
-			return getErr
+		observed, readErr := read()
+		if readErr != nil {
+			return readErr
 		}
-		if bytes.Equal(resp.Value, want) {
+		if bytes.Equal(observed, want) {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return putErr
+			return mutationErr
 		}
 		select {
 		case <-ctx.Done():
@@ -98,6 +90,24 @@ func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) e
 		case <-time.After(leaderChurnRetryInterval):
 		}
 	}
+}
+
+func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) error {
+	return resolveSequenceMutation(ctx, func() error {
+		_, err := c.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: want})
+		return err
+	}, func() ([]byte, error) {
+		var resp *pb.RawGetResponse
+		err := retryNotLeader(ctx, func() error {
+			var getErr error
+			resp, getErr = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
+			return getErr
+		})
+		if err != nil {
+			return nil, err
+		}
+		return resp.Value, nil
+	}, want)
 }
 
 type sequenceRawKVClient struct {
@@ -151,6 +161,60 @@ func TestPutSequenceValueResolvesIndeterminateOutcome(t *testing.T) {
 			require.Equal(t, tc.wantReads, reads)
 		})
 	}
+}
+
+func TestResolveSequenceMutationAfterUnknownReply(t *testing.T) {
+	t.Parallel()
+	unknown, err := status.New(codes.Unknown, "Operation outcome unknown").WithDetails(&errdetails.ErrorInfo{
+		Domain: publicGRPCFailureDomain,
+		Reason: publicGRPCUnknownReason,
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		want     []byte
+		observed []byte
+		calls    int
+	}{
+		{name: "put already visible", want: []byte("new"), observed: []byte("new"), calls: 1},
+		{name: "put not yet visible", want: []byte("new"), observed: []byte("old"), calls: 2},
+		{name: "delete already visible", want: nil, observed: nil, calls: 1},
+		{name: "delete not yet visible", want: nil, observed: []byte("old"), calls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, reads := 0, 0
+			err := resolveSequenceMutation(t.Context(), func() error {
+				calls++
+				if calls == 1 {
+					return unknown.Err()
+				}
+				return nil
+			}, func() ([]byte, error) {
+				reads++
+				return tc.observed, nil
+			}, tc.want)
+			require.NoError(t, err)
+			require.Equal(t, tc.calls, calls)
+			require.Equal(t, 1, reads)
+		})
+	}
+}
+
+func TestResolveSequenceMutationDoesNotRetryUnclassifiedError(t *testing.T) {
+	t.Parallel()
+	wantErr := status.Error(codes.Unknown, "Operation outcome unknown")
+	mutations, reads := 0, 0
+	err := resolveSequenceMutation(t.Context(), func() error {
+		mutations++
+		return wantErr
+	}, func() ([]byte, error) {
+		reads++
+		return nil, nil
+	}, []byte("new"))
+	require.ErrorIs(t, err, wantErr)
+	require.Equal(t, 1, mutations)
+	require.Zero(t, reads)
 }
 
 func Test_value_can_be_deleted(t *testing.T) {
@@ -1408,16 +1472,29 @@ func Test_grpc_transaction(t *testing.T) {
 	ctx := t.Context()
 	key := []byte("test-key-sequence")
 
-	// Same retryNotLeader wrap as Test_consistency_satisfy_write_after_read
-	// _sequence: tolerate transient leader churn (purely availability,
-	// not consistency) while keeping the Put → Get → Delete → Get
-	// invariants strict.
+	// Keep Put → Get → Delete → Get invariants strict while resolving an
+	// indeterminate mutation reply through a read of this test's only key.
 	for i := range grpcSequenceIterations(t) {
 		want := []byte("sequence" + strconv.Itoa(i))
-		err := retryNotLeader(ctx, func() error {
+		read := func() ([]byte, error) {
+			var resp *pb.GetResponse
+			err := retryNotLeader(ctx, func() error {
+				var getErr error
+				resp, getErr = c.Get(ctx, &pb.GetRequest{Key: key})
+				return getErr
+			})
+			if err != nil {
+				return nil, err
+			}
+			return resp.Value, nil
+		}
+		// A lost reply after a leader change leaves the outcome unknown. This
+		// test uses one key and a unique value per iteration, so a read can
+		// establish whether the intended state is already visible.
+		err := resolveSequenceMutation(ctx, func() error {
 			_, perr := c.Put(ctx, &pb.PutRequest{Key: key, Value: want})
 			return perr
-		})
+		}, read, want)
 		// See Test_consistency_satisfy_write_after_read_sequence:
 		// break on first RPC failure so a single broken invariant
 		// does not amplify into thousands of assertion lines.
@@ -1435,10 +1512,10 @@ func Test_grpc_transaction(t *testing.T) {
 		}
 		assert.Equal(t, want, resp.Value, "consistency check failed")
 
-		err = retryNotLeader(ctx, func() error {
+		err = resolveSequenceMutation(ctx, func() error {
 			_, derr := c.Delete(ctx, &pb.DeleteRequest{Key: key})
 			return derr
-		})
+		}, read, nil)
 		if !assert.NoError(t, err, "Delete RPC failed") {
 			break
 		}

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 
@@ -28,6 +29,17 @@ import (
 
 const mvccReceivedWALDir = ".mvcc-received-wal"
 
+type receivedSnapshotInstall struct {
+	ready                  etcdraft.Ready
+	inventory              receivedSnapshotInventory
+	changes                receivedSnapshotChanges
+	baseConfigurationIndex uint64
+	senderRoute            verifiedPeerRoute
+	pendingPromotions      map[uint64]pendingWALPromotion
+	pendingRoutes          map[uint64]walVerifiedRoute
+	installedRoutes        map[uint64]verifiedPeerRoute
+}
+
 func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	e.readFenceGeneration.Add(1)
 	e.snapshotMu.Lock()
@@ -37,22 +49,9 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	if !ok || !canRestore {
 		return errors.WithStack(errMVCCSnapshotGenerationRequired)
 	}
-	if !isSnapshotToken(rd.Snapshot.GetData()) {
-		snapshot, err := e.stageInlineMVCCSnapshot(rd.Snapshot)
-		if err != nil {
-			return err
-		}
-		rd.Snapshot = snapshot
-	}
-	ctx := context.Background()
-	// Project the committed configuration from the same accepted entry slice
-	// used to construct the candidate WAL and FSM.
-	changes, err := projectReceivedSnapshotConfiguration(rd, e.peers)
+	install, err := e.prepareReceivedSnapshotInstall(rd)
 	if err != nil {
 		return err
-	}
-	if final := changes.final(); final != nil && final.Index < e.currentConfigIndex() {
-		return errors.New("received snapshot configuration regressed")
 	}
 	// The accepted snapshot can replace the applied policy even when the Raft
 	// term has not changed. Retire the pre-snapshot projection before exchanging
@@ -60,30 +59,64 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	if e.recoveredAdmission != nil {
 		e.invalidateAdmission()
 	}
-	var baseConfigurationIndex uint64
-	err = e.restoreReceivedMVCCReadyOrInvalidate(ctx, native, restorer, rd, changes, &baseConfigurationIndex)
-	if err != nil {
+	if err := e.restoreReceivedMVCCReadyOrInvalidate(context.Background(), native, restorer, &install); err != nil {
 		return err
 	}
-	return e.finishReceivedMVCCReadyOrInvalidate(rd, changes.final())
+	return e.finishReceivedMVCCReadyOrInvalidate(&install)
+}
+
+func (e *Engine) prepareReceivedSnapshotInstall(rd etcdraft.Ready) (receivedSnapshotInstall, error) {
+	candidate := e.takeSnapshotRoutes()
+	inventory, err := e.resolveSnapshotInventory(rd.Snapshot, candidate)
+	if err != nil {
+		return receivedSnapshotInstall{}, err
+	}
+	if !isSnapshotToken(rd.Snapshot.GetData()) {
+		rd.Snapshot, err = e.stageInlineMVCCSnapshot(rd.Snapshot)
+		if err != nil {
+			return receivedSnapshotInstall{}, err
+		}
+	}
+	// Project from the same accepted entries and routes used to build the
+	// replacement WAL and validate the candidate FSM.
+	changes, err := projectReceivedSnapshotConfiguration(rd, inventory.roster)
+	if err != nil {
+		return receivedSnapshotInstall{}, err
+	}
+	if final := changes.final(); final != nil && final.Index < e.currentConfigIndex() {
+		return receivedSnapshotInstall{}, errors.New("received snapshot configuration regressed")
+	}
+	return receivedSnapshotInstall{ready: rd, inventory: inventory, changes: changes,
+		senderRoute: e.receivedSnapshotRoute(candidate, rd.Snapshot.GetMetadata())}, nil
+}
+
+func (e *Engine) receivedSnapshotRoute(candidate *snapshotRouteCandidate, metadata *raftpb.SnapshotMetadata) verifiedPeerRoute {
+	if e.transport == nil || candidate == nil || !sameReceivedSnapshot(candidate.metadata, metadata) {
+		return verifiedPeerRoute{}
+	}
+	active := e.transport.verifiedRoute(candidate.sender.NodeID)
+	if !active.recordable && active.term == candidate.reply.term && active.peer.ID == candidate.sender.ID &&
+		active.participation == candidate.reply.participation && active.peer.Address != "" {
+		return active
+	}
+	return verifiedPeerRoute{}
 }
 
 func (e *Engine) restoreReceivedMVCCReadyOrInvalidate(ctx context.Context, native *nativeRaftStorage,
-	restorer raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
-	baseConfigurationIndex *uint64,
+	restorer raftengine.SnapshotGenerationRestorer, install *receivedSnapshotInstall,
 ) error {
 	selected := false
-	err := e.installReadySnapshotLockedWithProof(rd.Snapshot, func() error {
-		return e.restoreMVCCSnapshotGeneration(ctx, native, restorer, rd, changes, baseConfigurationIndex, &selected)
-	}, baseConfigurationIndex, false)
+	err := e.installReadySnapshotLockedWithProof(install.ready.Snapshot, func() error {
+		return e.restoreMVCCSnapshotGeneration(ctx, native, restorer, install, &selected)
+	}, &install.baseConfigurationIndex, false, install.inventory)
 	if err != nil && selected {
 		return e.invalidateReceivedMVCCSnapshotRuntime(err)
 	}
 	return err
 }
 
-func (e *Engine) finishReceivedMVCCReadyOrInvalidate(rd etcdraft.Ready, configuration *receivedSnapshotConfiguration) error {
-	err := e.finishReceivedMVCCReady(rd, configuration)
+func (e *Engine) finishReceivedMVCCReadyOrInvalidate(install *receivedSnapshotInstall) error {
+	err := e.finishReceivedMVCCReady(install)
 	if err == nil {
 		return nil
 	}
@@ -97,7 +130,8 @@ func (e *Engine) invalidateReceivedMVCCSnapshotRuntime(err error) error {
 	return err
 }
 
-func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *receivedSnapshotConfiguration) error {
+func (e *Engine) finishReceivedMVCCReady(install *receivedSnapshotInstall) error {
+	rd, configuration := install.ready, install.changes.final()
 	if err := e.applyReadyEntries(rd.Entries); err != nil {
 		return err
 	}
@@ -108,13 +142,14 @@ func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *recei
 		return err
 	}
 	e.applied = rd.GetCommit()
-	if err := e.publishReceivedConfiguration(configuration); err != nil {
+	if err := e.publishReceivedConfigurationAndAddressUpdates(configuration, rd); err != nil {
 		return err
 	}
 	raw, err := e.rebuildSnapshotRawNode(rd.Snapshot, configuration)
 	if err != nil {
 		return err
 	}
+	e.publishReceivedSnapshotRoutes(install)
 	if err := syncStartupRecovery(e.persist, e.fsm, e.dataDir); err != nil {
 		return err
 	}
@@ -125,6 +160,39 @@ func (e *Engine) finishReceivedMVCCReady(rd etcdraft.Ready, configuration *recei
 		return err
 	}
 	return e.publishReceivedMVCCNode(raw)
+}
+
+func (e *Engine) publishReceivedSnapshotRoutes(install *receivedSnapshotInstall) {
+	sender := install.senderRoute
+	for id, pending := range install.pendingPromotions {
+		if pending.route != sender && install.installedRoutes[id].term != pending.route.term {
+			e.transport.discardProvisionalRoute(pending.route)
+		}
+	}
+	if id := sender.peer.NodeID; id != 0 && install.installedRoutes[id].term != sender.term &&
+		mvccPeerCanVote(e.mvccPeerConf.Load(), id) {
+		// A provisional sender's route can still serve replies while it is a
+		// learner. An installed voter uses its sealed route or the roster.
+		e.transport.discardProvisionalRoute(sender)
+	}
+	for _, route := range install.installedRoutes {
+		e.transport.publishDurableVerifiedRoute(route)
+	}
+}
+
+func (e *Engine) publishReceivedConfigurationAndAddressUpdates(configuration *receivedSnapshotConfiguration, rd etcdraft.Ready) error {
+	if err := e.publishReceivedConfiguration(configuration); err != nil {
+		return err
+	}
+	if !e.requiresMVCCSnapshotRoutes() || configuration == nil {
+		return nil
+	}
+	updates := maps.Clone(e.snapshotAddressUpdates)
+	if err := updates.replay(rd.Snapshot.GetMetadata().GetConfState(), receivedCommittedTail(rd)); err != nil {
+		return err
+	}
+	e.publishSnapshotAddressUpdates(updates)
+	return nil
 }
 
 func (e *Engine) publishReceivedMVCCNode(raw *etcdraft.RawNode) error {
@@ -193,18 +261,10 @@ func (e *Engine) rebuildSnapshotRawNode(snapshot *raftpb.Snapshot, config *recei
 }
 
 func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nativeRaftStorage,
-	restorer raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready, changes receivedSnapshotChanges,
-	baseConfigurationIndex *uint64, generationSelected *bool,
+	restorer raftengine.SnapshotGenerationRestorer, install *receivedSnapshotInstall, generationSelected *bool,
 ) (err error) {
+	rd, changes := install.ready, install.changes
 	request, err := e.expectedLearnerInstall(ctx, rd.Snapshot, changes)
-	if err != nil {
-		return err
-	}
-	peers, err := snapshotPeerInventory(e.peers, rd.Snapshot.GetMetadata().GetConfState())
-	if err != nil {
-		return err
-	}
-	stamp, err := native.prepareReceivedSnapshot(ctx, rd, peers, changes.final(), request)
 	if err != nil {
 		return err
 	}
@@ -216,13 +276,12 @@ func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nati
 	complete := func() error {
 		return native.reopenReceivedWAL(ctx, e.recoveredIdentity)
 	}
-	if err := e.restoreReceivedSnapshotCandidate(reader, restorer, rd, changes, request, stamp, native.bindReceivedSnapshotEncryption,
-		baseConfigurationIndex, complete); err != nil {
+	if err := e.restoreReceivedSnapshotCandidate(ctx, reader, native, restorer, install, request, complete); err != nil {
 		return errors.WithStack(err)
 	}
 	*generationSelected = true
-	if *baseConfigurationIndex == 0 && e.recoveredAdmission != nil {
-		*baseConfigurationIndex, err = e.provenSnapshotConfigurationIndex(snapshotIndex(rd.Snapshot))
+	if install.baseConfigurationIndex == 0 && e.recoveredAdmission != nil {
+		install.baseConfigurationIndex, err = e.provenSnapshotConfigurationIndex(snapshotIndex(rd.Snapshot))
 		if err != nil {
 			return err
 		}
@@ -233,44 +292,198 @@ func (e *Engine) restoreMVCCSnapshotGeneration(ctx context.Context, native *nati
 	} else {
 		// Without a verified configuration in the tail, retain the normal
 		// monotonic check against the receiver's current configuration.
-		*baseConfigurationIndex = 0
+		install.baseConfigurationIndex = 0
 	}
 	return errors.Wrap(recoverNamespaceConfiguration(e.fsm, selected), "recover received snapshot configuration")
 }
 
-func (e *Engine) restoreReceivedSnapshotCandidate(r io.Reader, base raftengine.SnapshotGenerationRestorer, rd etcdraft.Ready,
-	changes receivedSnapshotChanges, request *raftengine.LearnerSnapshotRequest, stamp []byte,
-	bindEncryption func([]byte, *encryption.PreparedSnapshotEncryption) ([]byte, error), baseConfigurationIndex *uint64,
+func (e *Engine) restoreReceivedSnapshotCandidate(ctx context.Context, r io.Reader, native *nativeRaftStorage,
+	base raftengine.SnapshotGenerationRestorer, install *receivedSnapshotInstall, request *raftengine.LearnerSnapshotRequest,
 	complete func() error,
 ) error {
+	rd := install.ready
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	waiting := e.awaitingMVCCLearner.Load()
-	if index == commit && waiting == nil && request == nil && !e.hasAuthenticatedMVCCActivation() {
+	stamp, seal, err := e.prepareReceivedSnapshotGeneration(ctx, native, install, request)
+	if err != nil {
+		return err
+	}
+	if seal == nil && index == commit && waiting == nil && request == nil && !e.hasAuthenticatedMVCCActivation() {
 		return errors.WithStack(base.RestoreRaftSnapshotGeneration(r, index, stamp, complete))
 	}
 	withTail, ok := base.(raftengine.SnapshotGenerationTailRestorer)
 	if !ok {
 		return errors.New("FSM cannot apply a committed tail in a snapshot candidate")
 	}
-	err := withTail.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, func(candidate StateMachine) error {
-		if encrypted, ok := candidate.(interface {
-			BindSnapshotCandidateEncryption(func(*encryption.PreparedSnapshotEncryption) ([]byte, error))
-		}); ok {
-			encrypted.BindSnapshotCandidateEncryption(func(prepared *encryption.PreparedSnapshotEncryption) ([]byte, error) {
-				return bindEncryption(stamp, prepared)
-			})
+	apply := func(candidate StateMachine) error {
+		if err := e.verifyAndApplyReceivedCandidate(candidate, install, waiting, request); err != nil {
+			return err
 		}
-		return e.verifyAndApplyReceivedCandidate(candidate, rd, changes, waiting, request, baseConfigurationIndex)
-	}, complete)
-	return errors.WithStack(err)
+		return bindReceivedSnapshotCandidate(candidate, native, stamp, seal)
+	}
+	return errors.WithStack(withTail.RestoreRaftSnapshotGenerationTail(r, index, commit, stamp, apply, complete))
 }
 
-func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcdraft.Ready,
-	changes receivedSnapshotChanges, waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest, baseConfigurationIndex *uint64,
+func bindReceivedSnapshotCandidate(candidate StateMachine, native *nativeRaftStorage, stamp []byte,
+	seal func(StateMachine) ([]byte, error),
 ) error {
+	if seal != nil {
+		var err error
+		stamp, err = seal(candidate)
+		if err != nil {
+			return err
+		}
+	}
+	bindReceivedCandidateEncryption(candidate, native, stamp)
+	return nil
+}
+
+func (e *Engine) prepareReceivedSnapshotGeneration(ctx context.Context, native *nativeRaftStorage,
+	install *receivedSnapshotInstall, request *raftengine.LearnerSnapshotRequest,
+) ([]byte, func(StateMachine) ([]byte, error), error) {
+	install.pendingRoutes = native.snapshotPendingWALRoutes()
+	install.pendingPromotions = e.pendingWALPromotions
+	routes := e.takeWALSnapshotVerifiedRoutes(install.inventory.members)
+	prepare := func(routes []walVerifiedRoute) ([]byte, error) {
+		return native.prepareReceivedSnapshot(ctx, install.ready, install.inventory.members, install.changes.final(), request, routes)
+	}
+	if native.verifiedRouteState != nil && (install.senderRoute.term != 0 || len(install.pendingRoutes) != 0) {
+		// The isolated candidate supplies the final enrollment. The restorer
+		// replaces this placeholder before it can exchange the generation.
+		return []byte("unsealed received snapshot generation"), func(candidate StateMachine) ([]byte, error) {
+			return e.sealReceivedSnapshotRoutes(candidate, install, routes, prepare)
+		}, nil
+	}
+	stamp, err := prepare(routes)
+	return stamp, nil, err
+}
+
+func bindReceivedCandidateEncryption(candidate StateMachine, native *nativeRaftStorage, stamp []byte) {
+	if encrypted, ok := candidate.(interface {
+		BindSnapshotCandidateEncryption(func(*encryption.PreparedSnapshotEncryption) ([]byte, error))
+	}); ok {
+		encrypted.BindSnapshotCandidateEncryption(func(prepared *encryption.PreparedSnapshotEncryption) ([]byte, error) {
+			return native.bindReceivedSnapshotEncryption(stamp, prepared)
+		})
+	}
+}
+
+func (e *Engine) sealReceivedSnapshotRoutes(candidate StateMachine, install *receivedSnapshotInstall, routes []walVerifiedRoute,
+	prepare func([]walVerifiedRoute) ([]byte, error),
+) ([]byte, error) {
+	conf, peers := install.ready.Snapshot.GetMetadata().GetConfState(), install.inventory.roster
+	if final := install.changes.final(); final != nil {
+		conf, peers = final.State, makeSnapshotPeerMap(final.Peers)
+	}
+	updates := maps.Clone(install.inventory.addressUpdates)
+	if err := updates.replay(install.ready.Snapshot.GetMetadata().GetConfState(), receivedCommittedTail(install.ready)); err != nil {
+		return nil, err
+	}
+	view, err := e.loadMVCCParticipationView(context.Background(), 0, conf, candidate)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.selectSnapshotVerifiedRoutes(install, candidate, peers, view, updates); err != nil {
+		return nil, err
+	}
+	for _, route := range install.installedRoutes {
+		routes = withWALVerifiedRoute(routes, e.walVerifiedRoute(route))
+	}
+	setter, ok := candidate.(interface{ SetSnapshotCandidateGenerationStamp([]byte) error })
+	if !ok {
+		return nil, errors.New("FSM cannot bind the verified routes to its snapshot generation")
+	}
+	stamp, err := prepare(routes)
+	if err != nil {
+		return nil, err
+	}
+	return stamp, errors.WithStack(setter.SetSnapshotCandidateGenerationStamp(stamp))
+}
+
+func (e *Engine) selectSnapshotVerifiedRoutes(install *receivedSnapshotInstall, candidate StateMachine, peers map[uint64]Peer,
+	view *mvccPeerParticipationView, updates snapshotAddressUpdates,
+) error {
+	install.installedRoutes = make(map[uint64]verifiedPeerRoute)
+	commit := install.ready.GetCommit()
+	for id, pending := range install.pendingRoutes {
+		peer, member := peers[id], view.members[id]
+		if !mvccPeerCanVote(view.conf, id) || !e.matchesWALVerifiedRoute(pending, peer, member, updates[id]) {
+			continue
+		}
+		peer.Address = pending.Address
+		route := verifiedPeerRoute{peer: peer, term: pending.Term, participation: pending.Participation,
+			enrollment: pending.Enrollment, promotion: pending.Promotion, learnerAdd: pending.LearnerAdd}
+		matches, err := matchesPendingSnapshotPromotion(candidate, route, member, commit)
+		if err != nil {
+			return err
+		}
+		if matches {
+			install.installedRoutes[id] = route
+		}
+	}
+	sender := install.senderRoute
+	id := sender.peer.NodeID
+	route := validateVerifiedRoute(sender, peers[id], view, updates[id])
+	if route.term <= install.installedRoutes[id].term {
+		return nil
+	}
+	var matches bool
+	var err error
+	if _, pending := install.pendingRoutes[id]; pending && route.promotion.Index != 0 {
+		matches, err = matchesPendingSnapshotPromotion(candidate, route, view.members[id], commit)
+	} else {
+		matches, err = matchesSnapshotRoutePromotion(candidate, route, commit)
+	}
+	if matches {
+		install.installedRoutes[id] = route
+	}
+	return err
+}
+
+// The replacement snapshot can compact the pending entry out of the WAL.
+// Require its exact committed receipt for the enrolled voter before carrying
+// forward an endpoint whose original signed append was still uncommitted.
+func matchesPendingSnapshotPromotion(candidate StateMachine, route verifiedPeerRoute,
+	member raftengine.LearnerSnapshotRequest, commit uint64,
+) (bool, error) {
+	if route.promotion.Index > commit || !validMVCCPromotionEntry(route.learnerAdd) {
+		return false, nil
+	}
+	fsm, ok := candidate.(raftengine.MVCCLearnerPromotionStateMachine)
+	if !ok {
+		return false, nil
+	}
+	ctx := context.Background()
+	receipt, found, err := fsm.MVCCLearnerPromotionReceipt(ctx, route.peer.NodeID)
+	if err != nil || !found || !matchesMVCCPromotionRequest(receipt, member) ||
+		receipt.Promotion != route.promotion || receipt.Add != route.learnerAdd {
+		return false, errors.WithStack(err)
+	}
+	add, found, err := fsm.MVCCLearnerAddIdentity(ctx, route.peer.NodeID)
+	return found && add == route.learnerAdd, errors.WithStack(err)
+}
+
+func matchesSnapshotRoutePromotion(candidate StateMachine, route verifiedPeerRoute, commit uint64) (bool, error) {
+	if route.term == 0 || route.promotion.Index > commit {
+		return false, nil
+	}
+	fsm, ok := candidate.(raftengine.MVCCLearnerPromotionStateMachine)
+	if !ok || route.promotion.Index == 0 {
+		return true, nil
+	}
+	receipt, found, err := fsm.MVCCLearnerPromotionReceipt(context.Background(), route.peer.NodeID)
+	// Snapshots from before promotion receipts were stored still supply the
+	// applied voter role and enrollment checked by validateVerifiedRoute.
+	return err == nil && (!found || receipt.Promotion == route.promotion), errors.WithStack(err)
+}
+
+func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, install *receivedSnapshotInstall,
+	waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest,
+) error {
+	rd := install.ready
 	index, commit := snapshotIndex(rd.Snapshot), rd.GetCommit()
 	if waiting != nil {
-		native := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), e.peers)
+		native := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), install.inventory.roster)
 		if err := waiting.verifyCandidate(candidate, index, native); err != nil {
 			return err
 		}
@@ -278,7 +491,7 @@ func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcd
 	if err := verifyReceivedLearnerParticipation(candidate, request); err != nil {
 		return err
 	}
-	if err := e.applyReceivedCandidateTail(candidate, rd, changes, baseConfigurationIndex); err != nil {
+	if err := e.applyReceivedCandidateTail(candidate, rd, install.changes, &install.baseConfigurationIndex, install.inventory.roster); err != nil {
 		return err
 	}
 	if err := e.verifyReceivedCandidateMVCCActivation(candidate); err != nil {
@@ -287,7 +500,7 @@ func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, rd etcd
 	if commit == index {
 		return nil
 	}
-	return e.verifyReceivedCandidateAtCommit(candidate, rd, changes, waiting, request)
+	return e.verifyReceivedCandidateAtCommit(candidate, install, waiting, request)
 }
 
 func (e *Engine) hasAuthenticatedMVCCActivation() bool {
@@ -326,8 +539,8 @@ func matchesReceivedMVCCActivation(activation raftengine.MVCCActivationIdentity,
 		activation.Digest == receipt.Activation.Digest
 }
 
-func (e *Engine) verifyReceivedCandidateAtCommit(candidate StateMachine, rd etcdraft.Ready,
-	changes receivedSnapshotChanges, waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest,
+func (e *Engine) verifyReceivedCandidateAtCommit(candidate StateMachine, install *receivedSnapshotInstall,
+	waiting *mvccWaitingLearner, request *raftengine.LearnerSnapshotRequest,
 ) error {
 	if err := verifyReceivedLearnerParticipation(candidate, request); err != nil {
 		return err
@@ -335,8 +548,9 @@ func (e *Engine) verifyReceivedCandidateAtCommit(candidate StateMachine, rd etcd
 	if waiting == nil || waiting.protected.PolicyActivationIndex == 0 {
 		return nil
 	}
-	conf, peers := rd.Snapshot.GetMetadata().GetConfState(), e.peers
-	if latest := changes.final(); latest != nil {
+	rd := install.ready
+	conf, peers := rd.Snapshot.GetMetadata().GetConfState(), install.inventory.roster
+	if latest := install.changes.final(); latest != nil {
 		conf, peers = latest.State, makeSnapshotPeerMap(latest.Peers)
 	}
 	return waiting.verifyCandidate(candidate, rd.GetCommit(), candidateNativeConfiguration(candidate, conf, peers))
@@ -347,12 +561,12 @@ func receivedCommittedTail(rd etcdraft.Ready) []*raftpb.Entry {
 }
 
 func (e *Engine) applyReceivedCandidateTail(candidate StateMachine, rd etcdraft.Ready, changes receivedSnapshotChanges,
-	baseConfigurationIndex *uint64,
+	baseConfigurationIndex *uint64, peers map[uint64]Peer,
 ) error {
 	if err := recoverNamespaceConfiguration(candidate, *rd.Snapshot); err != nil {
 		return err
 	}
-	conf := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), e.peers)
+	conf := candidateNativeConfiguration(candidate, rd.Snapshot.GetMetadata().GetConfState(), peers)
 	if err := e.validateReceivedBaseConfiguration(conf, snapshotIndex(rd.Snapshot)); err != nil {
 		return err
 	}
@@ -420,7 +634,7 @@ func (e *Engine) applyReceivedCandidateConfiguration(candidate StateMachine, ent
 }
 
 func (e *Engine) recordReceivedMVCCConfiguration(candidate StateMachine, entry raftpb.Entry, before, after raftengine.NativeConfiguration) error {
-	clear := (&Engine{fsm: candidate}).deliverApplyIdentity(entry, entry.GetData())
+	clear := (&Engine{fsm: candidate}).deliverApplyIdentity(&entry, entry.GetData())
 	defer clear()
 	var promotion *raftengine.MVCCLearnerPromotionTransition
 	if e.peerMVCCAuth != nil && !e.UsesProtectedMembership() {
@@ -532,7 +746,7 @@ func (g mvccSnapshotGeneration) validExchangeBoundary() bool {
 }
 
 func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcdraft.Ready,
-	peers []Peer, config *receivedSnapshotConfiguration, request *raftengine.LearnerSnapshotRequest,
+	peers []Peer, config *receivedSnapshotConfiguration, request *raftengine.LearnerSnapshotRequest, routes []walVerifiedRoute,
 ) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -548,6 +762,13 @@ func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcd
 	}
 	if err := s.persistRaftSnapshotFile(rd.Snapshot); err != nil {
 		return nil, err
+	}
+	if s.verifiedRouteState != nil {
+		signed, err := s.verifiedRouteState.encode(rd.HardState, routes)
+		if err != nil {
+			return nil, err
+		}
+		rd.HardState = signed
 	}
 	observed, err := j.stageReceivedWAL(ctx, rd)
 	if err != nil {
@@ -754,12 +975,15 @@ func (s *nativeRaftStorage) reopenReceivedWAL(ctx context.Context, identity *WAL
 	}
 	b := j.current.Boundary
 	start := walpb.Snapshot{Index: proto.Uint64(b.SnapshotIndex), Term: proto.Uint64(b.SnapshotTerm)}
-	w, _, _, err := openAndReadWAL(s.logger, filepath.Join(j.dir, walDirName), start, identity)
+	w, state, _, err := openAndReadWAL(s.logger, filepath.Join(j.dir, walDirName), start, identity)
 	if err != nil {
 		return err
 	}
 	s.w = w
 	s.Storage = etcdstorage.NewStorage(s.logger, w, snap.New(s.logger, s.snapDir))
+	if s.verifiedRouteState != nil {
+		return s.verifiedRouteState.recover(&state)
+	}
 	return nil
 }
 

@@ -159,9 +159,9 @@ func TestTTLInlineRecoveryProofInvalidatedByNativeConfiguration(t *testing.T) {
 		e := &Engine{nodeID: 1, fsm: fsm}
 		conf := raftpb.ConfState{Voters: []uint64{1}}
 		if v2 {
-			e.publishConfigChangeV2(raftpb.ConfChangeV2{}, 5, conf)
+			e.publishConfigChangeV2(raftpb.ConfChangeV2{}, 5, 1, conf)
 		} else {
-			e.publishConfigChange(raftpb.ConfChangeRemoveNode, 2, nil, 5, conf)
+			e.publishConfigChange(raftpb.ConfChangeRemoveNode, 2, nil, 5, 1, conf)
 		}
 		require.Equal(t, 1, fsm.invalidations)
 	}

@@ -82,6 +82,13 @@ type NamespaceCheckedSnapshotCommitRestorer interface {
 	RestoreWithRaftSnapshotCommitAtAndNamespace(r io.Reader, index uint64, members []uint64, commit func() error) error
 }
 
+// SnapshotCandidateCommitRestorer exposes the prepared FSM to the Raft owner
+// before commit publishes the WAL recovery source.
+type SnapshotCandidateCommitRestorer interface {
+	RestoreWithRaftSnapshotCandidateCommit(r io.Reader, index uint64, members []uint64,
+		validate func(StateMachine) error, commit func() error) error
+}
+
 // NamespaceFloorCheckedSnapshotCommitRestorer also binds a protected
 // receiver's current configuration index to the isolated candidate.
 type NamespaceFloorCheckedSnapshotCommitRestorer interface {

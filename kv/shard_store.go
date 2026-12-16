@@ -1017,6 +1017,36 @@ func (s *ShardStore) CommittedVersionAt(ctx context.Context, key []byte, commitT
 	return s.CommittedVersionAtWithReadFence(ctx, key, commitTS, 0)
 }
 
+func (s *ShardStore) TxnAttemptCommitted(ctx context.Context, id []byte, commitTS uint64, primary []byte) (bool, error) {
+	if err := s.awaitReadRouteVersion(ctx, 0); err != nil {
+		return false, err
+	}
+	_, group, ok := s.routeAndGroupForKey(primary)
+	if !ok || group == nil || group.Store == nil {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	engine := engineForGroup(group)
+	if engine != nil && !isLinearizableRaftLeader(ctx, engine) && !tryEngineLinearizableFence(ctx, engine) {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	return txnAttemptReceiptAt(ctx, group.Store, id, commitTS, primary)
+}
+
+func (s *ShardStore) TxnAttemptCommittedLatest(ctx context.Context, id []byte, primary []byte) (bool, error) {
+	if err := s.awaitReadRouteVersion(ctx, 0); err != nil {
+		return false, err
+	}
+	_, group, ok := s.routeAndGroupForKey(primary)
+	if !ok || group == nil || group.Store == nil {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	engine := engineForGroup(group)
+	if engine != nil && !isLinearizableRaftLeader(ctx, engine) && !tryEngineLinearizableFence(ctx, engine) {
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
+	return txnAttemptReceiptLatest(ctx, group.Store, id, primary)
+}
+
 // CommittedVersionAtAuthoritative asks the current leader for the exact
 // version when a local linearizable probe is unavailable. Older leaders that
 // lack the proof field leave the outcome unknown rather than answering false.
@@ -1113,12 +1143,9 @@ func (s *ShardStore) CommittedVersionAtWithReadFence(ctx context.Context, key []
 		return committedVersionAtForRoute(ctx, g.Store, route, key, commitTS)
 	}
 	if !isLinearizableRaftLeader(ctx, engine) && !tryEngineLinearizableFence(ctx, engine) {
-		// Not the linearizable leader for this group AND the ReadIndex
-		// fence failed (no leader reachable, ctx canceled). Fall back to
-		// (false, nil); the adapter's resolveListMeta path takes over via
-		// the leader-fenced ScanAt/GetAt and returns a valid current-Len
-		// serialization.
-		return false, nil
+		// A failed second fence cannot prove the version is absent. In
+		// particular, authoritative retry checks must never rebuild on it.
+		return false, errors.WithStack(ErrTransactionOutcomeUnknown)
 	}
 	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
 	if err != nil {
@@ -6556,6 +6583,16 @@ func (s *ShardStore) GroupCommittedTimestampFloor(ctx context.Context, groupID u
 	ts := group.Store.LastCommitTS()
 	traceRawReadFloor(ctx, groupID, readIndex, ts)
 	return ts, nil
+}
+
+// AuthoritativeGroupCommittedTimestampFloor follows the group's current
+// leader while retaining the explicit physical group identity of a range
+// read. GroupCommittedTimestampFloor itself remains leader-local for RPCs.
+func (s *ShardStore) AuthoritativeGroupCommittedTimestampFloor(ctx context.Context, groupID uint64) (uint64, error) {
+	if s == nil || groupID == 0 {
+		return 0, errors.WithStack(ErrTSOCommitFloorUnavailable)
+	}
+	return s.authoritativeGroupLastCommitTS(ctx, groupID, s.groups[groupID])
 }
 
 func (s *ShardStore) parallelCommittedTimestampFloor(ctx context.Context, ids []uint64) (uint64, error) {

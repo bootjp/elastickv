@@ -176,7 +176,7 @@ func applyRequests(ctx context.Context, proposer raftengine.Proposer, reqs []*pb
 		return 0, nil, errors.WithStack(ErrLeaderNotFound)
 	}
 
-	result, err := submitUserProposal(ctx, proposer, reqs, b)
+	result, err := submitAttemptCompatible(ctx, proposer, reqs, b)
 	if err != nil {
 		recordProposalFailure(proposalObserver)
 		if errors.Is(err, raftengine.ErrNotLeader) || errors.Is(err, raftengine.ErrLeadershipTransferInProgress) ||
@@ -593,4 +593,29 @@ func extractTxnMeta(muts []*pb.Mutation) (TxnMeta, []*pb.Mutation, error) {
 		return TxnMeta{}, nil, errors.WithStack(errors.Wrap(err, "decode txn meta"))
 	}
 	return meta, muts[1:], nil
+}
+
+// Both local and forwarded writes reach this boundary. Only a definitive
+// refusal before append permits changing the wire encoding of a first write.
+func submitAttemptCompatible(ctx context.Context, proposer raftengine.Proposer, reqs []*pb.Request, data []byte) (*raftengine.ProposalResult, error) {
+	result, err := submitUserProposal(ctx, proposer, reqs, data)
+	if !errors.Is(err, ErrTxnAttemptInactive) || result != nil || len(reqs) != 1 || reqs[0].Phase != pb.Phase_NONE {
+		return result, err
+	}
+	meta, _, decodeErr := extractTxnMeta(reqs[0].Mutations)
+	if decodeErr != nil || len(meta.AttemptID) == 0 || meta.PrevCommitTS != 0 {
+		return nil, err
+	}
+	legacy := proto.CloneOf(reqs[0])
+	meta.AttemptID = nil
+	legacy.Mutations[0].Value = EncodeTxnMeta(meta)
+	if legacy.ObservedRouteVersion == ObservedRouteVersionZero {
+		legacy.ObservedRouteVersion = 0
+	}
+	batch := []*pb.Request{legacy}
+	encoded, encodeErr := marshalRaftCommand(batch)
+	if encodeErr != nil {
+		return nil, encodeErr
+	}
+	return submitUserProposal(ctx, proposer, batch, encoded)
 }

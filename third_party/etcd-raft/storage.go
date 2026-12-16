@@ -16,8 +16,10 @@ package raft
 
 import (
 	"errors"
+	"slices"
 	"sync"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -241,6 +243,17 @@ func (ms *MemoryStorage) ApplySnapshot(snap *pb.Snapshot) error {
 // If any configuration changes have been made since the last compaction,
 // the result of the last ApplyConfChange must be passed in.
 func (ms *MemoryStorage) CreateSnapshot(i uint64, cs *pb.ConfState, data []byte) (*pb.Snapshot, error) {
+	return ms.createSnapshot(i, cs, data, nil, nil)
+}
+
+// CreateSnapshotWithMetadataFields replaces application-owned metadata
+// at the captured snapshot boundary. The replacement contains complete wire
+// fields. Fields present in the list and absent from the replacement are removed.
+func (ms *MemoryStorage) CreateSnapshotWithMetadataFields(i uint64, cs *pb.ConfState, data []byte, fields []protowire.Number, replacement []byte) (*pb.Snapshot, error) {
+	return ms.createSnapshot(i, cs, data, fields, replacement)
+}
+
+func (ms *MemoryStorage) createSnapshot(i uint64, cs *pb.ConfState, data []byte, fields []protowire.Number, replacement []byte) (*pb.Snapshot, error) {
 	ms.Lock()
 	defer ms.Unlock()
 	if i <= ms.snapshot.GetMetadata().GetIndex() {
@@ -258,8 +271,29 @@ func (ms *MemoryStorage) CreateSnapshot(i uint64, cs *pb.ConfState, data []byte)
 	if cs != nil {
 		ms.snapshot.Metadata.ConfState = proto.Clone(cs).(*pb.ConfState)
 	}
+	if len(fields) != 0 {
+		meta := ms.snapshot.Metadata.ProtoReflect()
+		meta.SetUnknown(replaceUnknownFields(meta.GetUnknown(), fields, replacement))
+	}
 	ms.snapshot.Data = data
 	return proto.Clone(ms.snapshot).(*pb.Snapshot), nil
+}
+
+func replaceUnknownFields(unknown []byte, fields []protowire.Number, replacement []byte) []byte {
+	var updated []byte
+	for len(unknown) != 0 {
+		number, _, n := protowire.ConsumeField(unknown)
+		if n < 0 {
+			// Keep unrecognized bytes intact.
+			updated = append(updated, unknown...)
+			break
+		}
+		if !slices.Contains(fields, number) {
+			updated = append(updated, unknown[:n]...)
+		}
+		unknown = unknown[n:]
+	}
+	return append(updated, replacement...)
 }
 
 // Compact discards all log entries prior to compactIndex.

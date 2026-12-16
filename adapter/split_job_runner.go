@@ -1458,9 +1458,40 @@ func (s *DistributionServer) copySplitJobPhase(
 		ExcludePrefixes:      bracket.ExcludePrefixes,
 	})
 	if err != nil {
-		return errors.WithStack(migrationSourceExportError(err))
+		return s.handleSplitExportError(ctx, job, progressIndex, progress, err)
 	}
-	return s.copySplitJobStream(ctx, job, progressIndex, bracket, progress, stream, target)
+	err = s.copySplitJobStream(ctx, job, progressIndex, bracket, progress, stream, target)
+	return s.handleSplitExportError(ctx, job, progressIndex, progress, err)
+}
+
+func (s *DistributionServer) handleSplitExportError(ctx context.Context, job distribution.SplitJob, index int, progress distribution.SplitJobBracketProgress, err error) error {
+	if err == nil {
+		return nil
+	}
+	if migrationSourceExportOrderChanged(err) && len(progress.Cursor) != 0 {
+		return s.restartSplitJobBracket(ctx, job, index, progress)
+	}
+	return errors.WithStack(migrationSourceExportError(err))
+}
+
+// A physical-format change invalidates only the bracket's scan position. The
+// target's acknowledged batch sequence stays monotonic; replaying versions at
+// new sequence numbers is idempotent by logical key and commit timestamp.
+func (s *DistributionServer) restartSplitJobBracket(ctx context.Context, job distribution.SplitJob, index int, progress distribution.SplitJobBracketProgress) error {
+	return s.updateSplitJobViaCoordinator(ctx, job.JobID, func(current distribution.SplitJob) (distribution.SplitJob, error) {
+		if current.Phase != job.Phase || index >= len(current.BracketProgress) {
+			return current, nil
+		}
+		active := &current.BracketProgress[index]
+		if active.BracketID != progress.BracketID || active.ExportPhase != progress.ExportPhase || !bytes.Equal(active.Cursor, progress.Cursor) || active.LastAckedBatchSeq != progress.LastAckedBatchSeq {
+			return current, nil
+		}
+		active.Cursor = nil
+		active.Done = false
+		current.Cursor = nil
+		current.UpdatedAtMs = time.Now().UnixMilli()
+		return current, nil
+	})
 }
 
 func (s *DistributionServer) splitCopySourceAdmission(ctx context.Context, job distribution.SplitJob) (distribution.RouteDescriptor, *splitTransferAdmissionWitness, error) {

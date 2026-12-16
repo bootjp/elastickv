@@ -217,6 +217,14 @@ func readPeersFileHeader(r io.Reader) (uint32, error) {
 }
 
 func readPersistedPeer(reader io.Reader, version uint32) (Peer, error) {
+	peer, err := readPeerEntry(reader, version, maxPersistedPeerStr, maxPersistedPeerStr)
+	if err != nil {
+		return Peer{}, err
+	}
+	return normalizePersistedPeer(peer)
+}
+
+func readPeerEntry(reader io.Reader, version, maxID, maxAddress uint32) (Peer, error) {
 	nodeID, err := readU64(reader)
 	if err != nil {
 		return Peer{}, err
@@ -236,24 +244,15 @@ func readPersistedPeer(reader io.Reader, version uint32) (Peer, error) {
 			return Peer{}, errors.WithStack(errors.Newf("unknown peer suffrage byte %d", raw))
 		}
 	}
-	id, err := readString(reader, maxPersistedPeerStr, "peer id")
+	id, err := readString(reader, maxID, "peer id")
 	if err != nil {
 		return Peer{}, err
 	}
-	address, err := readString(reader, maxPersistedPeerStr, "peer address")
+	address, err := readString(reader, maxAddress, "peer address")
 	if err != nil {
 		return Peer{}, err
 	}
-	peer, err := normalizePersistedPeer(Peer{
-		NodeID:  nodeID,
-		ID:      id,
-		Address: address,
-	})
-	if err != nil {
-		return Peer{}, err
-	}
-	peer.Suffrage = suffrage
-	return peer, nil
+	return Peer{NodeID: nodeID, ID: id, Address: address, Suffrage: suffrage}, nil
 }
 
 func writePersistedPeersFile(path string, state persistedPeers) error {

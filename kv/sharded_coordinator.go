@@ -1278,6 +1278,7 @@ func (c *ShardedCoordinator) dispatchTxnWithComposed1Retry(ctx context.Context, 
 			callerSuppliedStartTS,
 			reqs.RequireAllParticipants,
 			reqs.PrimaryKey,
+			reqs.TxnAttemptID,
 		)
 		if err == nil {
 			return resp, nil
@@ -1848,6 +1849,7 @@ func (c *ShardedCoordinator) dispatchTxn(
 	callerSuppliedStartTS bool,
 	requireAllParticipants bool,
 	selectedPrimary []byte,
+	operationID []byte,
 ) (*CoordinateResponse, error) {
 	if len(readKeys) > maxReadKeys {
 		return nil, errors.WithStack(ErrInvalidRequest)
@@ -1873,7 +1875,13 @@ func (c *ShardedCoordinator) dispatchTxn(
 		// groupMutations appends in input order, so this bucket is the entire
 		// original mutation sequence, including repeated keys.
 		gid := gids[0]
-		return c.dispatchSingleShardTxn(ctx, startTS, commitTS, prevCommitTS, primaryKey, gid, grouped[gid], readKeys, observedRouteVersion, bypassKeysByGroup[gid])
+		return c.dispatchSingleShardTxn(ctx, startTS, commitTS, prevCommitTS, primaryKey, gid, grouped[gid], readKeys, observedRouteVersion, bypassKeysByGroup[gid], operationID)
+	}
+	// Only the one-phase path encodes V4 attempt metadata. A 2PC participant
+	// may still run an older decoder, so do not leak the version-zero V4
+	// sentinel into its PREPARE and COMMIT logs.
+	if observedRouteVersion == ObservedRouteVersionZero {
+		observedRouteVersion = 0
 	}
 	return c.dispatchMultiShardTxn(ctx, startTS, commitTS, prevCommitTS, primaryKey, grouped, gids, readKeys, observedRouteVersion, bypassKeysByGroup, requireAllParticipants)
 }
@@ -2130,7 +2138,7 @@ func (c *ShardedCoordinator) allReadKeysInShard(readKeys [][]byte, gid uint64) b
 	return true
 }
 
-func (c *ShardedCoordinator) dispatchSingleShardTxn(ctx context.Context, startTS, commitTS, prevCommitTS uint64, primaryKey []byte, gid uint64, muts []*pb.Mutation, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte) (*CoordinateResponse, error) {
+func (c *ShardedCoordinator) dispatchSingleShardTxn(ctx context.Context, startTS, commitTS, prevCommitTS uint64, primaryKey []byte, gid uint64, muts []*pb.Mutation, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) (*CoordinateResponse, error) {
 	g, err := c.txnGroupForID(gid)
 	if err != nil {
 		return nil, err
@@ -2144,7 +2152,7 @@ func (c *ShardedCoordinator) dispatchSingleShardTxn(ctx context.Context, startTS
 	// read-write conflicts atomically under applyMu. prevCommitTS, when set,
 	// carries the one-phase dedup probe key for a retry that reuses a failed
 	// attempt's write set.
-	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(muts), readKeys, observedRouteVersion, writeFenceBypassKeys)
+	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(muts), readKeys, observedRouteVersion, writeFenceBypassKeys, operationID...)
 	request.Mutations = append(request.Mutations, muts...)
 	resp, err := g.Txn.Commit(ctx, []*pb.Request{request})
 	if err != nil {
@@ -3497,11 +3505,18 @@ func validateOperationGroup(reqs *OperationGroup[OP]) error {
 	if reqs == nil || len(reqs.Elems) == 0 {
 		return ErrInvalidRequest
 	}
+	if len(reqs.TxnAttemptID) != 0 && (!reqs.IsTxn || len(reqs.TxnAttemptID) != txnAttemptIDSize) {
+		return ErrInvalidRequest
+	}
 	for _, e := range reqs.Elems {
 		if e == nil {
 			return ErrInvalidRequest
 		}
 	}
+	return validateOperationGroupPrimary(reqs)
+}
+
+func validateOperationGroupPrimary(reqs *OperationGroup[OP]) error {
 	if len(reqs.PrimaryKey) != 0 {
 		if !reqs.IsTxn {
 			return ErrInvalidRequest

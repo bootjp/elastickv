@@ -1,0 +1,600 @@
+{:index 0, :time 1055356552, :type :info, :process :nemesis, :f :noop, :value nil}
+{:index 1, :time 1059294718, :type :info, :process :nemesis, :f :noop, :value nil}
+{:index 2, :time 1237628491, :type :invoke, :process 1, :f :zrem, :value "m15"}
+{:index 3, :time 1245253624, :type :ok, :process 1, :f :zrem, :value ["m15" false]}
+{:index 4, :time 1265273426, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 5, :time 1271609836, :type :ok, :process 2, :f :zrange-all, :value []}
+{:index 6, :time 1330678821, :type :invoke, :process 3, :f :zrangebyscore, :value [-88.0 54.0]}
+{:index 7, :time 1338397486, :type :ok, :process 3, :f :zrangebyscore, :value {:bounds [-88.0 54.0], :members []}}
+{:index 8, :time 1520961778, :type :invoke, :process 4, :f :zadd, :value ["m8" -76.0]}
+{:index 9, :time 1530288129, :type :ok, :process 4, :f :zadd, :value ["m8" -76.0]}
+{:index 10, :time 1693631049, :type :invoke, :process 5, :f :zincrby, :value ["m28" 3.0]}
+{:index 11, :time 1698208915, :type :ok, :process 5, :f :zincrby, :value ["m28" 3.0]}
+{:index 12, :time 1787421511, :type :invoke, :process 6, :f :zadd, :value ["m8" -4.0]}
+{:index 13, :time 1812019630, :type :ok, :process 6, :f :zadd, :value ["m8" -4.0]}
+{:index 14, :time 1874613996, :type :invoke, :process 7, :f :zadd, :value ["m14" -68.0]}
+{:index 15, :time 1879101405, :type :ok, :process 7, :f :zadd, :value ["m14" -68.0]}
+{:index 16, :time 1906165991, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 17, :time 1910241685, :type :ok, :process 0, :f :zrange-all, :value [["m14" -68.0] ["m8" -4.0] ["m28" 3.0]]}
+{:index 18, :time 1950259316, :type :invoke, :process 0, :f :zincrby, :value ["m3" 1.0]}
+{:index 19, :time 2000638815, :type :invoke, :process 1, :f :zadd, :value ["m10" 65.0]}
+{:index 20, :time 2048897582, :type :ok, :process 0, :f :zincrby, :value ["m3" 1.0]}
+{:index 21, :time 2051291449, :type :ok, :process 1, :f :zadd, :value ["m10" 65.0]}
+{:index 22, :time 2110060971, :type :invoke, :process 2, :f :zincrby, :value ["m24" 2.0]}
+{:index 23, :time 2114461799, :type :ok, :process 2, :f :zincrby, :value ["m24" 2.0]}
+{:index 24, :time 2216217979, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 25, :time 2221156201, :type :ok, :process 3, :f :zrange-all, :value [["m14" -68.0] ["m8" -4.0] ["m3" 1.0] ["m24" 2.0] ["m28" 3.0] ["m10" 65.0]]}
+{:index 26, :time 2254901548, :type :invoke, :process 4, :f :zrem, :value "m4"}
+{:index 27, :time 2258491588, :type :ok, :process 4, :f :zrem, :value ["m4" false]}
+{:index 28, :time 2414736434, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 29, :time 2418779269, :type :ok, :process 5, :f :zrange-all, :value [["m14" -68.0] ["m8" -4.0] ["m3" 1.0] ["m24" 2.0] ["m28" 3.0] ["m10" 65.0]]}
+{:index 30, :time 2440708404, :type :invoke, :process 6, :f :zrem, :value "m12"}
+{:index 31, :time 2444601973, :type :ok, :process 6, :f :zrem, :value ["m12" false]}
+{:index 32, :time 2517752272, :type :invoke, :process 7, :f :zadd, :value ["m5" 13.0]}
+{:index 33, :time 2522472654, :type :ok, :process 7, :f :zadd, :value ["m5" 13.0]}
+{:index 34, :time 2709730118, :type :invoke, :process 0, :f :zadd, :value ["m18" 92.0]}
+{:index 35, :time 2714459994, :type :ok, :process 0, :f :zadd, :value ["m18" 92.0]}
+{:index 36, :time 2724403840, :type :invoke, :process 0, :f :zrangebyscore, :value [45.0 81.0]}
+{:index 37, :time 2730229646, :type :ok, :process 0, :f :zrangebyscore, :value {:bounds [45.0 81.0], :members [["m10" 65.0]]}}
+{:index 38, :time 2744152821, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 39, :time 2748298673, :type :ok, :process 1, :f :zrange-all, :value [["m14" -68.0] ["m8" -4.0] ["m3" 1.0] ["m24" 2.0] ["m28" 3.0] ["m5" 13.0] ["m10" 65.0] ["m18" 92.0]]}
+{:index 40, :time 2785768774, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 41, :time 2789721552, :type :ok, :process 2, :f :zrange-all, :value [["m14" -68.0] ["m8" -4.0] ["m3" 1.0] ["m24" 2.0] ["m28" 3.0] ["m5" 13.0] ["m10" 65.0] ["m18" 92.0]]}
+{:index 42, :time 2861083913, :type :invoke, :process 3, :f :zincrby, :value ["m3" -8.0]}
+{:index 43, :time 2866033102, :type :ok, :process 3, :f :zincrby, :value ["m3" -7.0]}
+{:index 44, :time 2956859252, :type :invoke, :process 4, :f :zrangebyscore, :value [71.0 73.0]}
+{:index 45, :time 2961760829, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [71.0 73.0], :members []}}
+{:index 46, :time 3045012603, :type :invoke, :process 5, :f :zadd, :value ["m23" -57.0]}
+{:index 47, :time 3049441143, :type :ok, :process 5, :f :zadd, :value ["m23" -57.0]}
+{:index 48, :time 3572655483, :type :invoke, :process 6, :f :zrange-all, :value nil}
+{:index 49, :time 3576467138, :type :ok, :process 6, :f :zrange-all, :value [["m14" -68.0] ["m23" -57.0] ["m3" -7.0] ["m8" -4.0] ["m24" 2.0] ["m28" 3.0] ["m5" 13.0] ["m10" 65.0] ["m18" 92.0]]}
+{:index 50, :time 3587065906, :type :invoke, :process 7, :f :zincrby, :value ["m12" -3.0]}
+{:index 51, :time 3592520380, :type :ok, :process 7, :f :zincrby, :value ["m12" -3.0]}
+{:index 52, :time 3744961424, :type :invoke, :process 0, :f :zadd, :value ["m22" 2.0]}
+{:index 53, :time 3749375381, :type :ok, :process 0, :f :zadd, :value ["m22" 2.0]}
+{:index 54, :time 3786727513, :type :invoke, :process 0, :f :zadd, :value ["m6" -44.0]}
+{:index 55, :time 3791060899, :type :ok, :process 0, :f :zadd, :value ["m6" -44.0]}
+{:index 56, :time 3815141784, :type :invoke, :process 1, :f :zadd, :value ["m23" 61.0]}
+{:index 57, :time 3821126451, :type :ok, :process 1, :f :zadd, :value ["m23" 61.0]}
+{:index 58, :time 3844983727, :type :invoke, :process 2, :f :zadd, :value ["m18" -3.0]}
+{:index 59, :time 3849084821, :type :ok, :process 2, :f :zadd, :value ["m18" -3.0]}
+{:index 60, :time 3901054580, :type :invoke, :process 3, :f :zincrby, :value ["m25" 7.0]}
+{:index 61, :time 3906146615, :type :ok, :process 3, :f :zincrby, :value ["m25" 7.0]}
+{:index 62, :time 3906730659, :type :invoke, :process 4, :f :zincrby, :value ["m3" 9.0]}
+{:index 63, :time 3919544474, :type :ok, :process 4, :f :zincrby, :value ["m3" 2.0]}
+{:index 64, :time 4305474385, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 65, :time 4309178928, :type :ok, :process 5, :f :zrange-all, :value [["m14" -68.0] ["m6" -44.0] ["m8" -4.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m3" 2.0] ["m28" 3.0] ["m25" 7.0] ["m5" 13.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 66, :time 4541864919, :type :invoke, :process 6, :f :zadd, :value ["m9" 14.0]}
+{:index 67, :time 4546950805, :type :ok, :process 6, :f :zadd, :value ["m9" 14.0]}
+{:index 68, :time 4575935239, :type :invoke, :process 7, :f :zincrby, :value ["m21" -10.0]}
+{:index 69, :time 4580179550, :type :ok, :process 7, :f :zincrby, :value ["m21" -10.0]}
+{:index 70, :time 4614248147, :type :invoke, :process 0, :f :zrangebyscore, :value [-72.0 47.0]}
+{:index 71, :time 4618640690, :type :ok, :process 0, :f :zrangebyscore, :value {:bounds [-72.0 47.0], :members [["m14" -68.0] ["m6" -44.0] ["m21" -10.0] ["m8" -4.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m3" 2.0] ["m28" 3.0] ["m25" 7.0] ["m5" 13.0] ["m9" 14.0]]}}
+{:index 72, :time 4879127737, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 73, :time 4882874194, :type :ok, :process 0, :f :zrange-all, :value [["m14" -68.0] ["m6" -44.0] ["m21" -10.0] ["m8" -4.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m3" 2.0] ["m28" 3.0] ["m25" 7.0] ["m5" 13.0] ["m9" 14.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 74, :time 5240855777, :type :invoke, :process 1, :f :zadd, :value ["m20" -87.0]}
+{:index 75, :time 5246862510, :type :ok, :process 1, :f :zadd, :value ["m20" -87.0]}
+{:index 76, :time 5389314597, :type :invoke, :process 2, :f :zrangebyscore, :value [-54.0 -39.0]}
+{:index 77, :time 5393266573, :type :ok, :process 2, :f :zrangebyscore, :value {:bounds [-54.0 -39.0], :members [["m6" -44.0]]}}
+{:index 78, :time 5536425445, :type :invoke, :process 3, :f :zincrby, :value ["m1" 6.0]}
+{:index 79, :time 5540951017, :type :ok, :process 3, :f :zincrby, :value ["m1" 6.0]}
+{:index 80, :time 5675149433, :type :invoke, :process 4, :f :zadd, :value ["m13" -64.0]}
+{:index 81, :time 5679743938, :type :ok, :process 4, :f :zadd, :value ["m13" -64.0]}
+{:index 82, :time 5735224534, :type :invoke, :process 5, :f :zadd, :value ["m9" -99.0]}
+{:index 83, :time 5739322941, :type :ok, :process 5, :f :zadd, :value ["m9" -99.0]}
+{:index 84, :time 5754375890, :type :invoke, :process 6, :f :zadd, :value ["m6" 46.0]}
+{:index 85, :time 5758672837, :type :ok, :process 6, :f :zadd, :value ["m6" 46.0]}
+{:index 86, :time 5833049955, :type :invoke, :process 7, :f :zrange-all, :value nil}
+{:index 87, :time 5837367823, :type :ok, :process 7, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m14" -68.0] ["m13" -64.0] ["m21" -10.0] ["m8" -4.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m3" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m6" 46.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 88, :time 5880437812, :type :invoke, :process 0, :f :zrangebyscore, :value [-90.0 -14.0]}
+{:index 89, :time 5885188143, :type :ok, :process 0, :f :zrangebyscore, :value {:bounds [-90.0 -14.0], :members [["m20" -87.0] ["m14" -68.0] ["m13" -64.0]]}}
+{:index 90, :time 5979016890, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 91, :time 5982956027, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m14" -68.0] ["m13" -64.0] ["m21" -10.0] ["m8" -4.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m3" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m6" 46.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 92, :time 6083557693, :type :invoke, :process 1, :f :zincrby, :value ["m3" -2.0]}
+{:index 93, :time 6089921700, :type :ok, :process 1, :f :zincrby, :value ["m3" 0.0]}
+{:index 94, :time 6120143263, :type :invoke, :process 2, :f :zrem, :value "m3"}
+{:index 95, :time 6134929290, :type :ok, :process 2, :f :zrem, :value ["m3" true]}
+{:index 96, :time 6350174377, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 97, :time 6354059207, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m14" -68.0] ["m13" -64.0] ["m21" -10.0] ["m8" -4.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m6" 46.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 98, :time 6429097131, :type :invoke, :process 4, :f :zadd, :value ["m8" -41.0]}
+{:index 99, :time 6533056829, :type :ok, :process 4, :f :zadd, :value ["m8" -41.0]}
+{:index 100, :time 6552590111, :type :invoke, :process 5, :f :zadd, :value ["m21" -40.0]}
+{:index 101, :time 6556944134, :type :ok, :process 5, :f :zadd, :value ["m21" -40.0]}
+{:index 102, :time 6648107113, :type :invoke, :process 6, :f :zadd, :value ["m14" 14.0]}
+{:index 103, :time 6652911655, :type :ok, :process 6, :f :zadd, :value ["m14" 14.0]}
+{:index 104, :time 6769692428, :type :invoke, :process 7, :f :zadd, :value ["m16" 44.0]}
+{:index 105, :time 6774127753, :type :ok, :process 7, :f :zadd, :value ["m16" 44.0]}
+{:index 106, :time 7479665931, :type :invoke, :process 0, :f :zadd, :value ["m6" -26.0]}
+{:index 107, :time 7484276988, :type :ok, :process 0, :f :zadd, :value ["m6" -26.0]}
+{:index 108, :time 7758884750, :type :invoke, :process 0, :f :zadd, :value ["m16" 61.0]}
+{:index 109, :time 7763380703, :type :ok, :process 0, :f :zadd, :value ["m16" 61.0]}
+{:index 110, :time 7791263622, :type :invoke, :process 1, :f :zincrby, :value ["m8" 3.0]}
+{:index 111, :time 7797720962, :type :ok, :process 1, :f :zincrby, :value ["m8" -38.0]}
+{:index 112, :time 7934560680, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 113, :time 7938711060, :type :ok, :process 2, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m13" -64.0] ["m21" -40.0] ["m8" -38.0] ["m6" -26.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m14" 14.0] ["m16" 61.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 114, :time 7962094536, :type :invoke, :process 3, :f :zincrby, :value ["m26" -7.0]}
+{:index 115, :time 7966808133, :type :ok, :process 3, :f :zincrby, :value ["m26" -7.0]}
+{:index 116, :time 8065400420, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 117, :time 8069199969, :type :ok, :process 4, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m13" -64.0] ["m21" -40.0] ["m8" -38.0] ["m6" -26.0] ["m26" -7.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m14" 14.0] ["m16" 61.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 118, :time 8073213372, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 119, :time 8076833589, :type :ok, :process 5, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m13" -64.0] ["m21" -40.0] ["m8" -38.0] ["m6" -26.0] ["m26" -7.0] ["m12" -3.0] ["m18" -3.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m14" 14.0] ["m16" 61.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 120, :time 8104184283, :type :invoke, :process 6, :f :zincrby, :value ["m11" 1.0]}
+{:index 121, :time 8109271069, :type :ok, :process 6, :f :zincrby, :value ["m11" 1.0]}
+{:index 122, :time 8268208403, :type :invoke, :process 7, :f :zrange-all, :value nil}
+{:index 123, :time 8272298491, :type :ok, :process 7, :f :zrange-all, :value [["m9" -99.0] ["m20" -87.0] ["m13" -64.0] ["m21" -40.0] ["m8" -38.0] ["m6" -26.0] ["m26" -7.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m14" 14.0] ["m16" 61.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 124, :time 8455944841, :type :invoke, :process 0, :f :zrem, :value "m20"}
+{:index 125, :time 8460299060, :type :ok, :process 0, :f :zrem, :value ["m20" true]}
+{:index 126, :time 8489118325, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 127, :time 8492999768, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m13" -64.0] ["m21" -40.0] ["m8" -38.0] ["m6" -26.0] ["m26" -7.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m25" 7.0] ["m5" 13.0] ["m14" 14.0] ["m16" 61.0] ["m23" 61.0] ["m10" 65.0]]}
+{:index 128, :time 8525640686, :type :invoke, :process 1, :f :zincrby, :value ["m4" 5.0]}
+{:index 129, :time 8530131411, :type :ok, :process 1, :f :zincrby, :value ["m4" 5.0]}
+{:index 130, :time 8549731427, :type :invoke, :process 2, :f :zadd, :value ["m30" -80.0]}
+{:index 131, :time 8554095460, :type :ok, :process 2, :f :zadd, :value ["m30" -80.0]}
+{:index 132, :time 8630789684, :type :invoke, :process 3, :f :zincrby, :value ["m26" -3.0]}
+{:index 133, :time 8635323504, :type :ok, :process 3, :f :zincrby, :value ["m26" -10.0]}
+{:index 134, :time 8682692767, :type :invoke, :process 4, :f :zadd, :value ["m14" 86.0]}
+{:index 135, :time 8687210183, :type :ok, :process 4, :f :zadd, :value ["m14" 86.0]}
+{:index 136, :time 8793380686, :type :invoke, :process 5, :f :zadd, :value ["m29" 10.0]}
+{:index 137, :time 8797677568, :type :ok, :process 5, :f :zadd, :value ["m29" 10.0]}
+{:index 138, :time 8832007952, :type :invoke, :process 6, :f :zadd, :value ["m10" -39.0]}
+{:index 139, :time 8836355380, :type :ok, :process 6, :f :zadd, :value ["m10" -39.0]}
+{:index 140, :time 9030822563, :type :invoke, :process 7, :f :zrangebyscore, :value [-42.0 95.0]}
+{:index 141, :time 9035015978, :type :ok, :process 7, :f :zrangebyscore, :value {:bounds [-42.0 95.0], :members [["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -26.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m22" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m25" 7.0] ["m29" 10.0] ["m5" 13.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}}
+{:index 142, :time 9044153613, :type :invoke, :process 0, :f :zadd, :value ["m22" 36.0]}
+{:index 143, :time 9048779152, :type :ok, :process 0, :f :zadd, :value ["m22" 36.0]}
+{:index 144, :time 9049388584, :type :invoke, :process 0, :f :zadd, :value ["m25" -57.0]}
+{:index 145, :time 9053170997, :type :ok, :process 0, :f :zadd, :value ["m25" -57.0]}
+{:index 146, :time 9376132291, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 147, :time 9380049688, :type :ok, :process 1, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -26.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 148, :time 9749759806, :type :invoke, :process 2, :f :zadd, :value ["m6" -17.0]}
+{:index 149, :time 9754336741, :type :ok, :process 2, :f :zadd, :value ["m6" -17.0]}
+{:index 150, :time 9852533149, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 151, :time 9856299829, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -17.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 152, :time 9966787034, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 153, :time 9970349745, :type :ok, :process 4, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -17.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 154, :time 10180220614, :type :invoke, :process 5, :f :zrem, :value "m20"}
+{:index 155, :time 10183628931, :type :ok, :process 5, :f :zrem, :value ["m20" false]}
+{:index 156, :time 10190996829, :type :invoke, :process 6, :f :zrem, :value "m27"}
+{:index 157, :time 10194273758, :type :ok, :process 6, :f :zrem, :value ["m27" false]}
+{:index 158, :time 10467362280, :type :invoke, :process 7, :f :zrange-all, :value nil}
+{:index 159, :time 10471113476, :type :ok, :process 7, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -17.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 160, :time 10675371443, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 161, :time 10678852250, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -17.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 162, :time 10723712066, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 163, :time 10727028974, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -17.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 5.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 164, :time 10755279379, :type :invoke, :process 1, :f :zincrby, :value ["m4" 2.0]}
+{:index 165, :time 10808794371, :type :invoke, :process 2, :f :zincrby, :value ["m28" 0.0]}
+{:index 166, :time 10831936547, :type :ok, :process 1, :f :zincrby, :value ["m4" 7.0]}
+{:index 167, :time 10834455138, :type :ok, :process 2, :f :zincrby, :value ["m28" 3.0]}
+{:index 168, :time 10882100940, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 169, :time 10885767337, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -17.0] ["m26" -10.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m1" 6.0] ["m4" 7.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m14" 86.0]]}
+{:index 170, :time 10977005597, :type :invoke, :process 4, :f :zrangebyscore, :value [-13.0 -12.0]}
+{:index 171, :time 10983301723, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [-13.0 -12.0], :members []}}
+{:index 172, :time 11394638866, :type :invoke, :process 5, :f :zincrby, :value ["m4" -4.0]}
+{:index 173, :time 11398862547, :type :ok, :process 5, :f :zincrby, :value ["m4" 3.0]}
+{:index 174, :time 11464068959, :type :invoke, :process 6, :f :zincrby, :value ["m6" -4.0]}
+{:index 175, :time 11468280341, :type :ok, :process 6, :f :zincrby, :value ["m6" -21.0]}
+{:index 176, :time 11492277029, :type :invoke, :process 7, :f :zadd, :value ["m31" 65.0]}
+{:index 177, :time 11496144381, :type :ok, :process 7, :f :zadd, :value ["m31" 65.0]}
+{:index 178, :time 11535794294, :type :invoke, :process 0, :f :zrem, :value "m26"}
+{:index 179, :time 11539955430, :type :ok, :process 0, :f :zrem, :value ["m26" true]}
+{:index 180, :time 11542594504, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 181, :time 11545418587, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -21.0] ["m12" -3.0] ["m18" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m1" 6.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 182, :time 11638362247, :type :invoke, :process 1, :f :zincrby, :value ["m18" -2.0]}
+{:index 183, :time 11686165627, :type :ok, :process 1, :f :zincrby, :value ["m18" -5.0]}
+{:index 184, :time 11703932099, :type :invoke, :process 2, :f :zadd, :value ["m1" -15.0]}
+{:index 185, :time 11707498345, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 186, :time 11708316723, :type :ok, :process 2, :f :zadd, :value ["m1" -15.0]}
+{:index 187, :time 11711208639, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -21.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 188, :time 11745117405, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 189, :time 11748431049, :type :ok, :process 4, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -21.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 190, :time 11805735585, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 191, :time 11808786912, :type :ok, :process 5, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m6" -21.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m16" 61.0] ["m23" 61.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 192, :time 11878601115, :type :invoke, :process 6, :f :zadd, :value ["m6" 38.0]}
+{:index 193, :time 11883266745, :type :ok, :process 6, :f :zadd, :value ["m6" 38.0]}
+{:index 194, :time 11966245608, :type :invoke, :process 7, :f :zrange-all, :value nil}
+{:index 195, :time 11969365368, :type :ok, :process 7, :f :zrange-all, :value [["m9" -99.0] ["m30" -80.0] ["m13" -64.0] ["m25" -57.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 61.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 196, :time 11988022658, :type :invoke, :process 0, :f :zincrby, :value ["m20" 3.0]}
+{:index 197, :time 11994120865, :type :ok, :process 0, :f :zincrby, :value ["m20" 3.0]}
+{:index 198, :time 12187999508, :type :invoke, :process 0, :f :zadd, :value ["m30" -41.0]}
+{:index 199, :time 12195819570, :type :ok, :process 0, :f :zadd, :value ["m30" -41.0]}
+{:index 200, :time 12248727303, :type :invoke, :process 1, :f :zadd, :value ["m23" 67.0]}
+{:index 201, :time 12252886005, :type :ok, :process 1, :f :zadd, :value ["m23" 67.0]}
+{:index 202, :time 12349818862, :type :invoke, :process 2, :f :zincrby, :value ["m23" -2.0]}
+{:index 203, :time 12354118047, :type :ok, :process 2, :f :zincrby, :value ["m23" 65.0]}
+{:index 204, :time 12364845528, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 205, :time 12365234076, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 206, :time 12369601544, :type :ok, :process 4, :f :zrange-all, :value [["m9" -99.0] ["m13" -64.0] ["m25" -57.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 65.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 207, :time 12370000708, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m13" -64.0] ["m25" -57.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 65.0] ["m31" 65.0] ["m14" 86.0]]}
+{:index 208, :time 12602720921, :type :invoke, :process 5, :f :zadd, :value ["m31" -32.0]}
+{:index 209, :time 12607103882, :type :ok, :process 5, :f :zadd, :value ["m31" -32.0]}
+{:index 210, :time 12674030758, :type :invoke, :process 6, :f :zrange-all, :value nil}
+{:index 211, :time 12696208795, :type :ok, :process 6, :f :zrange-all, :value [["m9" -99.0] ["m13" -64.0] ["m25" -57.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 65.0] ["m14" 86.0]]}
+{:index 212, :time 12750161449, :type :invoke, :process 7, :f :zrangebyscore, :value [-67.0 49.0]}
+{:index 213, :time 12754447774, :type :ok, :process 7, :f :zrangebyscore, :value {:bounds [-67.0 49.0], :members [["m13" -64.0] ["m25" -57.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m1" -15.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0]]}}
+{:index 214, :time 12754926048, :type :invoke, :process 0, :f :zadd, :value ["m15" 96.0]}
+{:index 215, :time 12758964108, :type :ok, :process 0, :f :zadd, :value ["m15" 96.0]}
+{:index 216, :time 12768120562, :type :invoke, :process 0, :f :zadd, :value ["m2" -97.0]}
+{:index 217, :time 12772405936, :type :ok, :process 0, :f :zadd, :value ["m2" -97.0]}
+{:index 218, :time 12890641705, :type :invoke, :process 1, :f :zadd, :value ["m1" -42.0]}
+{:index 219, :time 12894916734, :type :ok, :process 1, :f :zadd, :value ["m1" -42.0]}
+{:index 220, :time 12997287178, :type :invoke, :process 2, :f :zrangebyscore, :value [20.0 40.0]}
+{:index 221, :time 13002624709, :type :ok, :process 2, :f :zrangebyscore, :value {:bounds [20.0 40.0], :members [["m22" 36.0] ["m6" 38.0]]}}
+{:index 222, :time 13121517883, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 223, :time 13125068340, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 224, :time 13141454051, :type :invoke, :process 4, :f :zrangebyscore, :value [-92.0 42.0]}
+{:index 225, :time 13145358057, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [-92.0 42.0], :members [["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0]]}}
+{:index 226, :time 13182584826, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 227, :time 13185754454, :type :ok, :process 5, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 228, :time 13254452606, :type :invoke, :process 6, :f :zrangebyscore, :value [-16.0 62.0]}
+{:index 229, :time 13258158294, :type :ok, :process 6, :f :zrangebyscore, :value {:bounds [-16.0 62.0], :members [["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0]]}}
+{:index 230, :time 13288502867, :type :invoke, :process 7, :f :zrange-all, :value nil}
+{:index 231, :time 13292095394, :type :ok, :process 7, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 232, :time 13294453840, :type :invoke, :process 0, :f :zadd, :value ["m3" 63.0]}
+{:index 233, :time 13299293807, :type :ok, :process 0, :f :zadd, :value ["m3" 63.0]}
+{:index 234, :time 13622850018, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 235, :time 13626250666, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m3" 63.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 236, :time 13725531730, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 237, :time 13729087651, :type :ok, :process 1, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m16" 61.0] ["m3" 63.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 238, :time 13763315139, :type :invoke, :process 2, :f :zadd, :value ["m26" 60.0]}
+{:index 239, :time 13773397130, :type :ok, :process 2, :f :zadd, :value ["m26" 60.0]}
+{:index 240, :time 14069243471, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 241, :time 14072381643, :type :ok, :process 3, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m26" 60.0] ["m16" 61.0] ["m3" 63.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 242, :time 14182172703, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 243, :time 14187064109, :type :ok, :process 4, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m18" -5.0] ["m12" -3.0] ["m11" 1.0] ["m24" 2.0] ["m20" 3.0] ["m28" 3.0] ["m4" 3.0] ["m29" 10.0] ["m5" 13.0] ["m22" 36.0] ["m6" 38.0] ["m26" 60.0] ["m16" 61.0] ["m3" 63.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 244, :time 14487317574, :type :invoke, :process 5, :f :zincrby, :value ["m5" -9.0]}
+{:index 245, :time 14491279578, :type :ok, :process 5, :f :zincrby, :value ["m5" 4.0]}
+{:index 246, :time 14684172829, :type :invoke, :process 6, :f :zincrby, :value ["m0" 7.0]}
+{:index 247, :time 14692202706, :type :ok, :process 6, :f :zincrby, :value ["m0" 7.0]}
+{:index 248, :time 14740050950, :type :invoke, :process 7, :f :zincrby, :value ["m20" -5.0]}
+{:index 249, :time 14744462983, :type :ok, :process 7, :f :zincrby, :value ["m20" -2.0]}
+{:index 250, :time 14758593819, :type :invoke, :process 0, :f :zrem, :value "m18"}
+{:index 251, :time 14763756293, :type :ok, :process 0, :f :zrem, :value ["m18" true]}
+{:index 252, :time 14768367125, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 253, :time 14772715922, :type :ok, :process 0, :f :zrange-all, :value [["m9" -99.0] ["m2" -97.0] ["m13" -64.0] ["m25" -57.0] ["m1" -42.0] ["m30" -41.0] ["m21" -40.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m12" -3.0] ["m20" -2.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0] ["m22" 36.0] ["m6" 38.0] ["m26" 60.0] ["m16" 61.0] ["m3" 63.0] ["m23" 65.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 254, :time 14936890791, :type :invoke, :process 1, :f :zadd, :value ["m2" -6.0]}
+{:index 255, :time 14939712616, :type :invoke, :process 2, :f :zincrby, :value ["m1" 3.0]}
+{:index 256, :time 14941529415, :type :ok, :process 1, :f :zadd, :value ["m2" -6.0]}
+{:index 257, :time 14944746616, :type :ok, :process 2, :f :zincrby, :value ["m1" -39.0]}
+{:index 258, :time 14972896730, :type :invoke, :process 3, :f :zincrby, :value ["m21" -4.0]}
+{:index 259, :time 14977074129, :type :ok, :process 3, :f :zincrby, :value ["m21" -44.0]}
+{:index 260, :time 15012894959, :type :invoke, :process 4, :f :zrangebyscore, :value [0.0 47.0]}
+{:index 261, :time 15016845185, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [0.0 47.0], :members [["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0] ["m22" 36.0] ["m6" 38.0]]}}
+{:index 262, :time 15065769001, :type :invoke, :process 5, :f :zadd, :value ["m27" -7.0]}
+{:index 263, :time 15069731616, :type :ok, :process 5, :f :zadd, :value ["m27" -7.0]}
+{:index 264, :time 15124377279, :type :invoke, :process 6, :f :zrangebyscore, :value [6.0 24.0]}
+{:index 265, :time 15124693436, :type :invoke, :process 7, :f :zadd, :value ["m13" -88.0]}
+{:index 266, :time 15131133506, :type :ok, :process 7, :f :zadd, :value ["m13" -88.0]}
+{:index 267, :time 15133275876, :type :ok, :process 6, :f :zrangebyscore, :value {:bounds [6.0 24.0], :members [["m0" 7.0] ["m29" 10.0]]}}
+{:index 268, :time 15144469123, :type :invoke, :process 0, :f :zrangebyscore, :value [-49.0 -19.0]}
+{:index 269, :time 15148012797, :type :ok, :process 0, :f :zrangebyscore, :value {:bounds [-49.0 -19.0], :members [["m21" -44.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0]]}}
+{:index 270, :time 15149037852, :type :invoke, :process 0, :f :zincrby, :value ["m3" -4.0]}
+{:index 271, :time 15152503067, :type :ok, :process 0, :f :zincrby, :value ["m3" 59.0]}
+{:index 272, :time 15219782960, :type :invoke, :process 1, :f :zrangebyscore, :value [-57.0 29.0]}
+{:index 273, :time 15223666225, :type :ok, :process 1, :f :zrangebyscore, :value {:bounds [-57.0 29.0], :members [["m25" -57.0] ["m21" -44.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m27" -7.0] ["m2" -6.0] ["m12" -3.0] ["m20" -2.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0]]}}
+{:index 274, :time 15320250343, :type :invoke, :process 2, :f :zadd, :value ["m9" -47.0]}
+{:index 275, :time 15324238526, :type :ok, :process 2, :f :zadd, :value ["m9" -47.0]}
+{:index 276, :time 15422155693, :type :invoke, :process 3, :f :zincrby, :value ["m23" 1.0]}
+{:index 277, :time 15426457515, :type :ok, :process 3, :f :zincrby, :value ["m23" 66.0]}
+{:index 278, :time 15445009119, :type :invoke, :process 4, :f :zrem, :value "m7"}
+{:index 279, :time 15448369140, :type :ok, :process 4, :f :zrem, :value ["m7" false]}
+{:index 280, :time 15461614188, :type :invoke, :process 5, :f :zincrby, :value ["m2" 8.0]}
+{:index 281, :time 15465627876, :type :ok, :process 5, :f :zincrby, :value ["m2" 2.0]}
+{:index 282, :time 15473385703, :type :invoke, :process 6, :f :zadd, :value ["m9" 88.0]}
+{:index 283, :time 15565607700, :type :invoke, :process 7, :f :zadd, :value ["m23" 5.0]}
+{:index 284, :time 15586071833, :type :info, :process 7, :f :zadd, :value ["m23" 5.0], :error "ERR operation outcome unknown"}
+{:index 285, :time 15586221339, :type :info, :process 6, :f :zadd, :value ["m9" 88.0], :error "ERR operation outcome unknown"}
+{:index 286, :time 15863493467, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 287, :time 15867237867, :type :ok, :process 0, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -47.0] ["m21" -44.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m27" -7.0] ["m12" -3.0] ["m20" -2.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0] ["m22" 36.0] ["m6" 38.0] ["m3" 59.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 288, :time 16110397080, :type :invoke, :process 0, :f :zadd, :value ["m9" -56.0]}
+{:index 289, :time 16114439590, :type :ok, :process 0, :f :zadd, :value ["m9" -56.0]}
+{:index 290, :time 16492800942, :type :invoke, :process 1, :f :zadd, :value ["m21" 0.0]}
+{:index 291, :time 16504506558, :type :ok, :process 1, :f :zadd, :value ["m21" 0.0]}
+{:index 292, :time 16777701027, :type :invoke, :process 2, :f :zincrby, :value ["m27" 5.0]}
+{:index 293, :time 16781622616, :type :ok, :process 2, :f :zincrby, :value ["m27" -2.0]}
+{:index 294, :time 16862896530, :type :invoke, :process 3, :f :zadd, :value ["m12" -17.0]}
+{:index 295, :time 17063838350, :type :ok, :process 3, :f :zadd, :value ["m12" -17.0]}
+{:index 296, :time 17163965346, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 297, :time 17167379969, :type :ok, :process 4, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m12" -17.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0] ["m22" 36.0] ["m6" 38.0] ["m3" 59.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 298, :time 17364675677, :type :invoke, :process 5, :f :zrangebyscore, :value [-66.0 -22.0]}
+{:index 299, :time 17368339406, :type :ok, :process 5, :f :zrangebyscore, :value {:bounds [-66.0 -22.0], :members [["m25" -57.0] ["m9" -56.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0]]}}
+{:index 300, :time 17491212028, :type :invoke, :process 14, :f :zadd, :value ["m7" -4.0]}
+{:index 301, :time 17508176750, :type :ok, :process 14, :f :zadd, :value ["m7" -4.0]}
+{:index 302, :time 18339063408, :type :invoke, :process 15, :f :zadd, :value ["m6" -25.0]}
+{:index 303, :time 18343581666, :type :ok, :process 15, :f :zadd, :value ["m6" -25.0]}
+{:index 304, :time 18386416290, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 305, :time 18389867088, :type :ok, :process 0, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m31" -32.0] ["m6" -25.0] ["m12" -17.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0] ["m22" 36.0] ["m3" 59.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 306, :time 18440137783, :type :invoke, :process 0, :f :zincrby, :value ["m31" -9.0]}
+{:index 307, :time 18444502050, :type :ok, :process 0, :f :zincrby, :value ["m31" -41.0]}
+{:index 308, :time 18530181202, :type :invoke, :process 1, :f :zrem, :value "m3"}
+{:index 309, :time 18538969375, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 310, :time 18585472965, :type :ok, :process 1, :f :zrem, :value ["m3" true]}
+{:index 311, :time 18588820818, :type :ok, :process 2, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m30" -41.0] ["m31" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m6" -25.0] ["m12" -17.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0] ["m22" 36.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 312, :time 18768158043, :type :invoke, :process 3, :f :zadd, :value ["m22" 81.0]}
+{:index 313, :time 18772722572, :type :ok, :process 3, :f :zadd, :value ["m22" 81.0]}
+{:index 314, :time 18834775328, :type :invoke, :process 4, :f :zadd, :value ["m17" 70.0]}
+{:index 315, :time 18838881004, :type :ok, :process 4, :f :zadd, :value ["m17" 70.0]}
+{:index 316, :time 18864584655, :type :invoke, :process 5, :f :zrangebyscore, :value [1.0 32.0]}
+{:index 317, :time 18868251248, :type :ok, :process 5, :f :zrangebyscore, :value {:bounds [1.0 32.0], :members [["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 4.0] ["m0" 7.0] ["m29" 10.0]]}}
+{:index 318, :time 19088548449, :type :invoke, :process 14, :f :zincrby, :value ["m0" 4.0]}
+{:index 319, :time 19092841808, :type :ok, :process 14, :f :zincrby, :value ["m0" 11.0]}
+{:index 320, :time 19122412309, :type :invoke, :process 15, :f :zincrby, :value ["m5" 2.0]}
+{:index 321, :time 19124502919, :type :invoke, :process 0, :f :zadd, :value ["m31" -43.0]}
+{:index 322, :time 19127477278, :type :ok, :process 15, :f :zincrby, :value ["m5" 6.0]}
+{:index 323, :time 19134728321, :type :ok, :process 0, :f :zadd, :value ["m31" -43.0]}
+{:index 324, :time 19162427603, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 325, :time 19165826162, :type :ok, :process 0, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m31" -43.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m6" -25.0] ["m12" -17.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 6.0] ["m29" 10.0] ["m0" 11.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m17" 70.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 326, :time 19419964673, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 327, :time 19423776606, :type :ok, :process 1, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m31" -43.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m8" -38.0] ["m6" -25.0] ["m12" -17.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 6.0] ["m29" 10.0] ["m0" 11.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m17" 70.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 328, :time 19484109517, :type :invoke, :process 2, :f :zadd, :value ["m19" -38.0]}
+{:index 329, :time 19541311213, :type :invoke, :process 3, :f :zadd, :value ["m17" 29.0]}
+{:index 330, :time 19571931523, :type :ok, :process 2, :f :zadd, :value ["m19" -38.0]}
+{:index 331, :time 19575041486, :type :ok, :process 3, :f :zadd, :value ["m17" 29.0]}
+{:index 332, :time 19825279241, :type :invoke, :process 4, :f :zincrby, :value ["m31" 1.0]}
+{:index 333, :time 19829388813, :type :ok, :process 4, :f :zincrby, :value ["m31" -42.0]}
+{:index 334, :time 19891932601, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 335, :time 19895192641, :type :ok, :process 5, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m31" -42.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m19" -38.0] ["m8" -38.0] ["m6" -25.0] ["m12" -17.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m2" 2.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m5" 6.0] ["m29" 10.0] ["m0" 11.0] ["m17" 29.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 336, :time 19977623931, :type :invoke, :process 14, :f :zadd, :value ["m2" 4.0]}
+{:index 337, :time 19981848727, :type :ok, :process 14, :f :zadd, :value ["m2" 4.0]}
+{:index 338, :time 20091702552, :type :invoke, :process 15, :f :zadd, :value ["m12" -54.0]}
+{:index 339, :time 20096985104, :type :ok, :process 15, :f :zadd, :value ["m12" -54.0]}
+{:index 340, :time 20147593380, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 341, :time 20150794931, :type :ok, :process 0, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m12" -54.0] ["m31" -42.0] ["m30" -41.0] ["m1" -39.0] ["m10" -39.0] ["m19" -38.0] ["m8" -38.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m0" 11.0] ["m17" 29.0] ["m26" 60.0] ["m16" 61.0] ["m23" 66.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 342, :time 20159681062, :type :invoke, :process 0, :f :zincrby, :value ["m10" -7.0]}
+{:index 343, :time 20164346012, :type :ok, :process 0, :f :zincrby, :value ["m10" -46.0]}
+{:index 344, :time 20246957645, :type :invoke, :process 1, :f :zadd, :value ["m0" 43.0]}
+{:index 345, :time 20253403938, :type :ok, :process 1, :f :zadd, :value ["m0" 43.0]}
+{:index 346, :time 20451464901, :type :invoke, :process 2, :f :zincrby, :value ["m26" 8.0]}
+{:index 347, :time 20455815421, :type :ok, :process 2, :f :zincrby, :value ["m26" 68.0]}
+{:index 348, :time 20541904021, :type :invoke, :process 3, :f :zincrby, :value ["m10" -3.0]}
+{:index 349, :time 20545818909, :type :ok, :process 3, :f :zincrby, :value ["m10" -49.0]}
+{:index 350, :time 20839448579, :type :invoke, :process 4, :f :zrangebyscore, :value [-3.0 23.0]}
+{:index 351, :time 20843719083, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [-3.0 23.0], :members [["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0]]}}
+{:index 352, :time 21358441594, :type :invoke, :process 5, :f :zadd, :value ["m1" 55.0]}
+{:index 353, :time 21358707745, :type :invoke, :process 14, :f :zrange-all, :value nil}
+{:index 354, :time 21364430111, :type :ok, :process 14, :f :zrange-all, :value [["m13" -88.0] ["m25" -57.0] ["m9" -56.0] ["m12" -54.0] ["m10" -49.0] ["m31" -42.0] ["m30" -41.0] ["m1" -39.0] ["m19" -38.0] ["m8" -38.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m16" 61.0] ["m23" 66.0] ["m26" 68.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 355, :time 21364823225, :type :ok, :process 5, :f :zadd, :value ["m1" 55.0]}
+{:index 356, :time 21468612417, :type :invoke, :process 15, :f :zincrby, :value ["m25" -10.0]}
+{:index 357, :time 21473045297, :type :ok, :process 15, :f :zincrby, :value ["m25" -67.0]}
+{:index 358, :time 21517843584, :type :invoke, :process 0, :f :zincrby, :value ["m19" -10.0]}
+{:index 359, :time 21521936381, :type :ok, :process 0, :f :zincrby, :value ["m19" -48.0]}
+{:index 360, :time 21608929106, :type :invoke, :process 0, :f :zadd, :value ["m16" -63.0]}
+{:index 361, :time 21613173150, :type :ok, :process 0, :f :zadd, :value ["m16" -63.0]}
+{:index 362, :time 21801752383, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 363, :time 21810658164, :type :ok, :process 1, :f :zrange-all, :value [["m13" -88.0] ["m25" -67.0] ["m16" -63.0] ["m9" -56.0] ["m12" -54.0] ["m10" -49.0] ["m19" -48.0] ["m31" -42.0] ["m30" -41.0] ["m8" -38.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m26" 68.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 364, :time 21813258158, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 365, :time 21816604958, :type :ok, :process 2, :f :zrange-all, :value [["m13" -88.0] ["m25" -67.0] ["m16" -63.0] ["m9" -56.0] ["m12" -54.0] ["m10" -49.0] ["m19" -48.0] ["m31" -42.0] ["m30" -41.0] ["m8" -38.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m26" 68.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 366, :time 21848391158, :type :invoke, :process 3, :f :zadd, :value ["m30" -100.0]}
+{:index 367, :time 21853084441, :type :ok, :process 3, :f :zadd, :value ["m30" -100.0]}
+{:index 368, :time 21982887633, :type :invoke, :process 4, :f :zrangebyscore, :value [-21.0 95.0]}
+{:index 369, :time 21987045557, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [-21.0 95.0], :members [["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m26" 68.0] ["m22" 81.0] ["m14" 86.0]]}}
+{:index 370, :time 22059135331, :type :invoke, :process 5, :f :zrangebyscore, :value [8.0 27.0]}
+{:index 371, :time 22063024941, :type :ok, :process 5, :f :zrangebyscore, :value {:bounds [8.0 27.0], :members [["m29" 10.0]]}}
+{:index 372, :time 22076693579, :type :invoke, :process 14, :f :zadd, :value ["m13" 67.0]}
+{:index 373, :time 22081437559, :type :ok, :process 14, :f :zadd, :value ["m13" 67.0]}
+{:index 374, :time 22090544002, :type :invoke, :process 15, :f :zadd, :value ["m30" -9.0]}
+{:index 375, :time 22094555275, :type :ok, :process 15, :f :zadd, :value ["m30" -9.0]}
+{:index 376, :time 22225165925, :type :invoke, :process 0, :f :zincrby, :value ["m12" -9.0]}
+{:index 377, :time 22229675061, :type :ok, :process 0, :f :zincrby, :value ["m12" -63.0]}
+{:index 378, :time 22349455387, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 379, :time 22354949247, :type :ok, :process 0, :f :zrange-all, :value [["m25" -67.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -48.0] ["m31" -42.0] ["m8" -38.0] ["m6" -25.0] ["m30" -9.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 380, :time 22632694525, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 381, :time 22636121356, :type :ok, :process 1, :f :zrange-all, :value [["m25" -67.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -48.0] ["m31" -42.0] ["m8" -38.0] ["m6" -25.0] ["m30" -9.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m11" 1.0] ["m24" 2.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m22" 81.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 382, :time 22831699622, :type :invoke, :process 2, :f :zincrby, :value ["m11" 2.0]}
+{:index 383, :time 22836842343, :type :ok, :process 2, :f :zincrby, :value ["m11" 3.0]}
+{:index 384, :time 22969946076, :type :invoke, :process 3, :f :zincrby, :value ["m22" 3.0]}
+{:index 385, :time 23044032533, :type :ok, :process 3, :f :zincrby, :value ["m22" 84.0]}
+{:index 386, :time 23151002506, :type :invoke, :process 4, :f :zincrby, :value ["m19" -1.0]}
+{:index 387, :time 23161720040, :type :ok, :process 4, :f :zincrby, :value ["m19" -49.0]}
+{:index 388, :time 23550437283, :type :invoke, :process 5, :f :zrange-all, :value nil}
+{:index 389, :time 23554118100, :type :ok, :process 5, :f :zrange-all, :value [["m25" -67.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m6" -25.0] ["m30" -9.0] ["m7" -4.0] ["m20" -2.0] ["m27" -2.0] ["m21" 0.0] ["m24" 2.0] ["m11" 3.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 390, :time 23592712144, :type :invoke, :process 14, :f :zincrby, :value ["m27" 1.0]}
+{:index 391, :time 23597281142, :type :ok, :process 14, :f :zincrby, :value ["m27" -1.0]}
+{:index 392, :time 23627026758, :type :invoke, :process 15, :f :zrange-all, :value nil}
+{:index 393, :time 23630360902, :type :ok, :process 15, :f :zrange-all, :value [["m25" -67.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m6" -25.0] ["m30" -9.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m21" 0.0] ["m24" 2.0] ["m11" 3.0] ["m28" 3.0] ["m4" 3.0] ["m2" 4.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 394, :time 23670402351, :type :invoke, :process 0, :f :zadd, :value ["m2" -87.0]}
+{:index 395, :time 23674488040, :type :ok, :process 0, :f :zadd, :value ["m2" -87.0]}
+{:index 396, :time 23789719442, :type :invoke, :process 0, :f :zadd, :value ["m30" 70.0]}
+{:index 397, :time 23792709301, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 398, :time 23796483063, :type :ok, :process 0, :f :zadd, :value ["m30" 70.0]}
+{:index 399, :time 23798949617, :type :ok, :process 1, :f :zrange-all, :value [["m2" -87.0] ["m25" -67.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m21" 0.0] ["m24" 2.0] ["m11" 3.0] ["m28" 3.0] ["m4" 3.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 400, :time 23922266867, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 401, :time 23925185733, :type :ok, :process 2, :f :zrange-all, :value [["m2" -87.0] ["m25" -67.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m21" 0.0] ["m24" 2.0] ["m11" 3.0] ["m28" 3.0] ["m4" 3.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 402, :time 23927750776, :type :invoke, :process 3, :f :zrem, :value "m4"}
+{:index 403, :time 23931909914, :type :ok, :process 3, :f :zrem, :value ["m4" true]}
+{:index 404, :time 23969872446, :type :invoke, :process 4, :f :zrem, :value "m25"}
+{:index 405, :time 23974191291, :type :ok, :process 4, :f :zrem, :value ["m25" true]}
+{:index 406, :time 24091292526, :type :invoke, :process 5, :f :zadd, :value ["m28" -37.0]}
+{:index 407, :time 24147399440, :type :ok, :process 5, :f :zadd, :value ["m28" -37.0]}
+{:index 408, :time 24187348941, :type :invoke, :process 14, :f :zincrby, :value ["m4" -1.0]}
+{:index 409, :time 24268435735, :type :ok, :process 14, :f :zincrby, :value ["m4" -1.0]}
+{:index 410, :time 24327781589, :type :invoke, :process 15, :f :zincrby, :value ["m28" 6.0]}
+{:index 411, :time 24332000593, :type :ok, :process 15, :f :zincrby, :value ["m28" -31.0]}
+{:index 412, :time 24380662046, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 413, :time 24384090923, :type :ok, :process 0, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m21" 0.0] ["m24" 2.0] ["m11" 3.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 414, :time 24406900027, :type :invoke, :process 0, :f :zrem, :value "m11"}
+{:index 415, :time 24411366640, :type :ok, :process 0, :f :zrem, :value ["m11" true]}
+{:index 416, :time 24934715419, :type :invoke, :process 1, :f :zrange-all, :value nil}
+{:index 417, :time 24937963883, :type :ok, :process 1, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m21" 0.0] ["m24" 2.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 418, :time 25024978507, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 419, :time 25028309777, :type :ok, :process 2, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m21" 0.0] ["m24" 2.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 420, :time 25180722291, :type :invoke, :process 3, :f :zrangebyscore, :value [-56.0 78.0]}
+{:index 421, :time 25184559493, :type :ok, :process 3, :f :zrangebyscore, :value {:bounds [-56.0 78.0], :members [["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m21" 0.0] ["m24" 2.0] ["m5" 6.0] ["m29" 10.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m23" 66.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0]]}}
+{:index 422, :time 25200403633, :type :invoke, :process 4, :f :zadd, :value ["m23" -20.0]}
+{:index 423, :time 25204496792, :type :ok, :process 4, :f :zadd, :value ["m23" -20.0]}
+{:index 424, :time 25331413837, :type :invoke, :process 5, :f :zincrby, :value ["m29" 2.0]}
+{:index 425, :time 25355094536, :type :invoke, :process 14, :f :zadd, :value ["m22" 66.0]}
+{:index 426, :time 25358841663, :type :invoke, :process 15, :f :zrange-all, :value nil}
+{:index 427, :time 25373061050, :type :ok, :process 5, :f :zincrby, :value ["m29" 12.0]}
+{:index 428, :time 25376608005, :type :ok, :process 15, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m23" -20.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m21" 0.0] ["m24" 2.0] ["m5" 6.0] ["m29" 12.0] ["m17" 29.0] ["m0" 43.0] ["m1" 55.0] ["m13" 67.0] ["m26" 68.0] ["m30" 70.0] ["m22" 84.0] ["m14" 86.0] ["m15" 96.0]]}
+{:index 429, :time 25378599311, :type :ok, :process 14, :f :zadd, :value ["m22" 66.0]}
+{:index 430, :time 25724106656, :type :invoke, :process 0, :f :zincrby, :value ["m26" -6.0]}
+{:index 431, :time 25796455640, :type :ok, :process 0, :f :zincrby, :value ["m26" 62.0]}
+{:index 432, :time 25802041172, :type :invoke, :process 0, :f :zadd, :value ["m14" 54.0]}
+{:index 433, :time 25806469203, :type :ok, :process 0, :f :zadd, :value ["m14" 54.0]}
+{:index 434, :time 25951666804, :type :invoke, :process 1, :f :zrem, :value "m21"}
+{:index 435, :time 26044739174, :type :ok, :process 1, :f :zrem, :value ["m21" true]}
+{:index 436, :time 26197763852, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 437, :time 26200860532, :type :ok, :process 2, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m16" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m23" -20.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m24" 2.0] ["m5" 6.0] ["m29" 12.0] ["m17" 29.0] ["m0" 43.0] ["m14" 54.0] ["m1" 55.0] ["m26" 62.0] ["m22" 66.0] ["m13" 67.0] ["m30" 70.0] ["m15" 96.0]]}
+{:index 438, :time 26322460258, :type :invoke, :process 3, :f :zincrby, :value ["m29" 3.0]}
+{:index 439, :time 26326539146, :type :ok, :process 3, :f :zincrby, :value ["m29" 15.0]}
+{:index 440, :time 26562133518, :type :invoke, :process 4, :f :zrem, :value "m24"}
+{:index 441, :time 26621177977, :type :ok, :process 4, :f :zrem, :value ["m24" true]}
+{:index 442, :time 26797802883, :type :invoke, :process 5, :f :zadd, :value ["m24" 33.0]}
+{:index 443, :time 26847604207, :type :invoke, :process 14, :f :zrem, :value "m16"}
+{:index 444, :time 26850654652, :type :ok, :process 5, :f :zadd, :value ["m24" 33.0]}
+{:index 445, :time 26859117418, :type :ok, :process 14, :f :zrem, :value ["m16" true]}
+{:index 446, :time 26931721137, :type :invoke, :process 15, :f :zrange-all, :value nil}
+{:index 447, :time 26934863881, :type :ok, :process 15, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m23" -20.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m5" 6.0] ["m29" 15.0] ["m17" 29.0] ["m24" 33.0] ["m0" 43.0] ["m14" 54.0] ["m1" 55.0] ["m26" 62.0] ["m22" 66.0] ["m13" 67.0] ["m30" 70.0] ["m15" 96.0]]}
+{:index 448, :time 26997143213, :type :invoke, :process 0, :f :zrange-all, :value nil}
+{:index 449, :time 27002403885, :type :ok, :process 0, :f :zrange-all, :value [["m2" -87.0] ["m12" -63.0] ["m9" -56.0] ["m10" -49.0] ["m19" -49.0] ["m31" -42.0] ["m8" -38.0] ["m28" -31.0] ["m6" -25.0] ["m23" -20.0] ["m7" -4.0] ["m20" -2.0] ["m27" -1.0] ["m4" -1.0] ["m5" 6.0] ["m29" 15.0] ["m17" 29.0] ["m24" 33.0] ["m0" 43.0] ["m14" 54.0] ["m1" 55.0] ["m26" 62.0] ["m22" 66.0] ["m13" 67.0] ["m30" 70.0] ["m15" 96.0]]}
+{:index 450, :time 27083263718, :type :invoke, :process 0, :f :zincrby, :value ["m28" 4.0]}
+{:index 451, :time 27087210857, :type :ok, :process 0, :f :zincrby, :value ["m28" -27.0]}
+{:index 452, :time 27329318512, :type :invoke, :process 1, :f :zincrby, :value ["m4" 8.0]}
+{:index 453, :time 27332987420, :type :invoke, :process 2, :f :zincrby, :value ["m27" 9.0]}
+{:index 454, :time 27335596679, :type :ok, :process 1, :f :zincrby, :value ["m4" 7.0]}
+{:index 455, :time 27359328066, :type :ok, :process 2, :f :zincrby, :value ["m27" 8.0]}
+{:index 456, :time 27370579432, :type :invoke, :process 3, :f :zrem, :value "m23"}
+{:index 457, :time 27374881897, :type :ok, :process 3, :f :zrem, :value ["m23" true]}
+{:index 458, :time 27469632500, :type :invoke, :process 4, :f :zadd, :value ["m23" -39.0]}
+{:index 459, :time 27473962307, :type :ok, :process 4, :f :zadd, :value ["m23" -39.0]}
+{:index 460, :time 27484591774, :type :invoke, :process 5, :f :zadd, :value ["m15" 42.0]}
+{:index 461, :time 27489474195, :type :ok, :process 5, :f :zadd, :value ["m15" 42.0]}
+{:index 462, :time 27636040733, :type :invoke, :process 14, :f :zrem, :value "m9"}
+{:index 463, :time 27667125321, :type :ok, :process 14, :f :zrem, :value ["m9" true]}
+{:index 464, :time 27686139096, :type :invoke, :process 15, :f :zincrby, :value ["m30" -8.0]}
+{:index 465, :time 27690350664, :type :ok, :process 15, :f :zincrby, :value ["m30" 62.0]}
+{:index 466, :time 27904737800, :type :invoke, :process 0, :f :zadd, :value ["m20" -48.0]}
+{:index 467, :time 27908774454, :type :ok, :process 0, :f :zadd, :value ["m20" -48.0]}
+{:index 468, :time 27968316694, :type :invoke, :process 0, :f :zrem, :value "m11"}
+{:index 469, :time 27971851034, :type :ok, :process 0, :f :zrem, :value ["m11" false]}
+{:index 470, :time 28079750618, :type :invoke, :process 1, :f :zadd, :value ["m24" -4.0]}
+{:index 471, :time 28083840703, :type :ok, :process 1, :f :zadd, :value ["m24" -4.0]}
+{:index 472, :time 28131807903, :type :invoke, :process 2, :f :zadd, :value ["m0" -35.0]}
+{:index 473, :time 28137188231, :type :ok, :process 2, :f :zadd, :value ["m0" -35.0]}
+{:index 474, :time 28188999409, :type :invoke, :process 3, :f :zadd, :value ["m27" -90.0]}
+{:index 475, :time 28193538632, :type :ok, :process 3, :f :zadd, :value ["m27" -90.0]}
+{:index 476, :time 28307814872, :type :invoke, :process 4, :f :zrangebyscore, :value [-94.0 74.0]}
+{:index 477, :time 28311986059, :type :ok, :process 4, :f :zrangebyscore, :value {:bounds [-94.0 74.0], :members [["m27" -90.0] ["m2" -87.0] ["m12" -63.0] ["m10" -49.0] ["m19" -49.0] ["m20" -48.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m0" -35.0] ["m28" -27.0] ["m6" -25.0] ["m24" -4.0] ["m7" -4.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m14" 54.0] ["m1" 55.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0] ["m13" 67.0]]}}
+{:index 478, :time 28357107679, :type :invoke, :process 5, :f :zincrby, :value ["m7" -6.0]}
+{:index 479, :time 28361218344, :type :ok, :process 5, :f :zincrby, :value ["m7" -10.0]}
+{:index 480, :time 28423298696, :type :invoke, :process 14, :f :zrange-all, :value nil}
+{:index 481, :time 28426316742, :type :ok, :process 14, :f :zrange-all, :value [["m27" -90.0] ["m2" -87.0] ["m12" -63.0] ["m10" -49.0] ["m19" -49.0] ["m20" -48.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m0" -35.0] ["m28" -27.0] ["m6" -25.0] ["m7" -10.0] ["m24" -4.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m14" 54.0] ["m1" 55.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0] ["m13" 67.0]]}
+{:index 482, :time 28430284352, :type :invoke, :process 15, :f :zadd, :value ["m19" -13.0]}
+{:index 483, :time 28434364602, :type :ok, :process 15, :f :zadd, :value ["m19" -13.0]}
+{:index 484, :time 28447432390, :type :invoke, :process 0, :f :zadd, :value ["m14" -34.0]}
+{:index 485, :time 28451415914, :type :ok, :process 0, :f :zadd, :value ["m14" -34.0]}
+{:index 486, :time 28653934372, :type :invoke, :process 0, :f :zadd, :value ["m12" -75.0]}
+{:index 487, :time 28657808200, :type :ok, :process 0, :f :zadd, :value ["m12" -75.0]}
+{:index 488, :time 28692410739, :type :invoke, :process 1, :f :zincrby, :value ["m7" -9.0]}
+{:index 489, :time 28696155221, :type :ok, :process 1, :f :zincrby, :value ["m7" -19.0]}
+{:index 490, :time 28717791385, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 491, :time 28720909583, :type :ok, :process 2, :f :zrange-all, :value [["m27" -90.0] ["m2" -87.0] ["m12" -75.0] ["m10" -49.0] ["m20" -48.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m0" -35.0] ["m14" -34.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m24" -4.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 55.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0] ["m13" 67.0]]}
+{:index 492, :time 28728043052, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 493, :time 28731252672, :type :ok, :process 3, :f :zrange-all, :value [["m27" -90.0] ["m2" -87.0] ["m12" -75.0] ["m10" -49.0] ["m20" -48.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m0" -35.0] ["m14" -34.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m24" -4.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 55.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0] ["m13" 67.0]]}
+{:index 494, :time 28950479935, :type :invoke, :process 4, :f :zincrby, :value ["m13" -5.0]}
+{:index 495, :time 28954714097, :type :ok, :process 4, :f :zincrby, :value ["m13" 62.0]}
+{:index 496, :time 28977297682, :type :invoke, :process 5, :f :zincrby, :value ["m1" -2.0]}
+{:index 497, :time 28982332172, :type :ok, :process 5, :f :zincrby, :value ["m1" 53.0]}
+{:index 498, :time 28993657319, :type :invoke, :process 14, :f :zrem, :value "m6"}
+{:index 499, :time 29021584790, :type :invoke, :process 15, :f :zrem, :value "m9"}
+{:index 500, :time 29093484506, :type :info, :process 15, :f :zrem, :value "m9", :error "ERR operation outcome unknown"}
+{:index 501, :time 29093612900, :type :info, :process 14, :f :zrem, :value "m6", :error "ERR operation outcome unknown"}
+{:index 502, :time 29166226182, :type :invoke, :process 0, :f :zadd, :value ["m30" -30.0]}
+{:index 503, :time 29168310765, :type :info, :process 0, :f :zadd, :value ["m30" -30.0], :error "NOTLEADER leader unavailable"}
+{:index 504, :time 29304983217, :type :invoke, :process 8, :f :zadd, :value ["m7" 58.0]}
+{:index 505, :time 29306785898, :type :info, :process 8, :f :zadd, :value ["m7" 58.0], :error "NOTLEADER leader unavailable"}
+{:index 506, :time 29334342610, :type :invoke, :process 1, :f :zincrby, :value ["m5" -2.0]}
+{:index 507, :time 29336111430, :type :info, :process 1, :f :zincrby, :value ["m5" -2.0], :error "NOTLEADER leader unavailable"}
+{:index 508, :time 29340060622, :type :invoke, :process 2, :f :zrange-all, :value nil}
+{:index 509, :time 29341300955, :type :info, :process 2, :f :zrange-all, :value nil, :error "NOTLEADER leader not found"}
+{:index 510, :time 29402229157, :type :invoke, :process 3, :f :zrange-all, :value nil}
+{:index 511, :time 29404093426, :type :info, :process 3, :f :zrange-all, :value nil, :error "NOTLEADER leader unavailable"}
+{:index 512, :time 29419612915, :type :invoke, :process 4, :f :zrange-all, :value nil}
+{:index 513, :time 29422109915, :type :info, :process 4, :f :zrange-all, :value nil, :error "NOTLEADER leader unavailable"}
+{:index 514, :time 29427689148, :type :invoke, :process 5, :f :zadd, :value ["m26" -75.0]}
+{:index 515, :time 29429335774, :type :info, :process 5, :f :zadd, :value ["m26" -75.0], :error "NOTLEADER leader not found"}
+{:index 516, :time 29481767309, :type :invoke, :process 22, :f :zrem, :value "m20"}
+{:index 517, :time 29487976362, :type :ok, :process 22, :f :zrem, :value ["m20" true]}
+{:index 518, :time 29624873753, :type :invoke, :process 23, :f :zincrby, :value ["m24" -3.0]}
+{:index 519, :time 29647673429, :type :ok, :process 23, :f :zincrby, :value ["m24" -7.0]}
+{:index 520, :time 29714998258, :type :invoke, :process 16, :f :zincrby, :value ["m0" -10.0]}
+{:index 521, :time 29719048517, :type :ok, :process 16, :f :zincrby, :value ["m0" -45.0]}
+{:index 522, :time 29755777076, :type :invoke, :process 16, :f :zrange-all, :value nil}
+{:index 523, :time 29759222427, :type :ok, :process 16, :f :zrange-all, :value [["m27" -90.0] ["m2" -87.0] ["m12" -75.0] ["m10" -49.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m14" -34.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m24" -7.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 53.0] ["m13" 62.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0]]}
+{:index 524, :time 29839419168, :type :invoke, :process 9, :f :zrem, :value "m20"}
+{:index 525, :time 29842938667, :type :ok, :process 9, :f :zrem, :value ["m20" false]}
+{:index 526, :time 29940053800, :type :invoke, :process 10, :f :zrangebyscore, :value [-24.0 95.0]}
+{:index 527, :time 29944303365, :type :ok, :process 10, :f :zrangebyscore, :value {:bounds [-24.0 95.0], :members [["m7" -19.0] ["m19" -13.0] ["m24" -7.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 53.0] ["m13" 62.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0]]}}
+{:index 528, :time 30104847254, :type :invoke, :process 11, :f :zrange-all, :value nil}
+{:index 529, :time 30108269671, :type :ok, :process 11, :f :zrange-all, :value [["m27" -90.0] ["m2" -87.0] ["m12" -75.0] ["m10" -49.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m14" -34.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m24" -7.0] ["m5" 6.0] ["m4" 7.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 53.0] ["m13" 62.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0]]}
+{:index 530, :time 30229921467, :type :invoke, :process 12, :f :zrem, :value "m2"}
+{:index 531, :time 30236255208, :type :ok, :process 12, :f :zrem, :value ["m2" true]}
+{:index 532, :time 30244545594, :type :invoke, :process 13, :f :zadd, :value ["m4" -13.0]}
+{:index 533, :time 30259933054, :type :ok, :process 13, :f :zadd, :value ["m4" -13.0]}
+{:index 534, :time 30285541345, :type :invoke, :process 22, :f :zadd, :value ["m18" -54.0]}
+{:index 535, :time 30457519567, :type :invoke, :process 23, :f :zrangebyscore, :value [-89.0 24.0]}
+{:index 536, :time 30473672277, :type :info, :process 23, :f :zrangebyscore, :value [-89.0 24.0], :error "ERR operation outcome unknown"}
+{:index 537, :time 30474806539, :type :info, :process 22, :f :zadd, :value ["m18" -54.0], :error "ERR operation outcome unknown"}
+{:index 538, :time 30510338992, :type :invoke, :process 16, :f :zincrby, :value ["m15" 8.0]}
+{:index 539, :time 30511998197, :type :info, :process 16, :f :zincrby, :value ["m15" 8.0], :error "NOTLEADER leader unavailable"}
+{:index 540, :time 30619162199, :type :invoke, :process 24, :f :zincrby, :value ["m12" -8.0]}
+{:index 541, :time 30620919813, :type :info, :process 24, :f :zincrby, :value ["m12" -8.0], :error "NOTLEADER leader unavailable"}
+{:index 542, :time 30638647797, :type :invoke, :process 9, :f :zrange-all, :value nil}
+{:index 543, :time 30640239450, :type :info, :process 9, :f :zrange-all, :value nil, :error "NOTLEADER leader unavailable"}
+{:index 544, :time 30705742529, :type :invoke, :process 10, :f :zrange-all, :value nil}
+{:index 545, :time 30707071615, :type :info, :process 10, :f :zrange-all, :value nil, :error "NOTLEADER leader not found"}
+{:index 546, :time 30707671841, :type :invoke, :process 11, :f :zadd, :value ["m28" -80.0]}
+{:index 547, :time 30708886806, :type :info, :process 11, :f :zadd, :value ["m28" -80.0], :error "NOTLEADER leader unavailable"}
+{:index 548, :time 30714553200, :type :invoke, :process 12, :f :zincrby, :value ["m5" -3.0]}
+{:index 549, :time 30715833282, :type :info, :process 12, :f :zincrby, :value ["m5" -3.0], :error "NOTLEADER leader not found"}
+{:index 550, :time 31075290868, :type :invoke, :process 13, :f :zrangebyscore, :value [-49.0 60.0]}
+{:index 551, :time 31076425901, :type :invoke, :process 30, :f :zincrby, :value ["m4" -10.0]}
+{:index 552, :time 31080973071, :type :ok, :process 30, :f :zincrby, :value ["m4" -23.0]}
+{:index 553, :time 31081244015, :type :ok, :process 13, :f :zrangebyscore, :value {:bounds [-49.0 60.0], :members [["m10" -49.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m14" -34.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m4" -13.0] ["m24" -7.0] ["m5" 6.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 53.0]]}}
+{:index 554, :time 31160505815, :type :invoke, :process 31, :f :zrange-all, :value nil}
+{:index 555, :time 31164852627, :type :ok, :process 31, :f :zrange-all, :value [["m27" -90.0] ["m12" -75.0] ["m18" -54.0] ["m10" -49.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m14" -34.0] ["m28" -27.0] ["m6" -25.0] ["m4" -23.0] ["m7" -19.0] ["m19" -13.0] ["m24" -7.0] ["m5" 6.0] ["m29" 15.0] ["m17" 29.0] ["m15" 42.0] ["m1" 53.0] ["m13" 62.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0]]}
+{:index 556, :time 31218323882, :type :invoke, :process 32, :f :zadd, :value ["m14" 23.0]}
+{:index 557, :time 31235799675, :type :ok, :process 32, :f :zadd, :value ["m14" 23.0]}
+{:index 558, :time 31451352761, :type :invoke, :process 32, :f :zincrby, :value ["m24" 7.0]}
+{:index 559, :time 31455366089, :type :ok, :process 32, :f :zincrby, :value ["m24" 0.0]}
+{:index 560, :time 31494717671, :type :invoke, :process 17, :f :zincrby, :value ["m15" -7.0]}
+{:index 561, :time 31498495518, :type :ok, :process 17, :f :zincrby, :value ["m15" 35.0]}
+{:index 562, :time 31844152919, :type :invoke, :process 18, :f :zadd, :value ["m11" -97.0]}
+{:index 563, :time 31848814187, :type :ok, :process 18, :f :zadd, :value ["m11" -97.0]}
+{:index 564, :time 31850926988, :type :invoke, :process 19, :f :zrangebyscore, :value [6.0 39.0]}
+{:index 565, :time 31855443678, :type :ok, :process 19, :f :zrangebyscore, :value {:bounds [6.0 39.0], :members [["m5" 6.0] ["m29" 15.0] ["m14" 23.0] ["m17" 29.0] ["m15" 35.0]]}}
+{:index 566, :time 31954294269, :type :invoke, :process 20, :f :zrange-all, :value nil}
+{:index 567, :time 31957648780, :type :ok, :process 20, :f :zrange-all, :value [["m11" -97.0] ["m27" -90.0] ["m12" -75.0] ["m18" -54.0] ["m10" -49.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m28" -27.0] ["m6" -25.0] ["m4" -23.0] ["m7" -19.0] ["m19" -13.0] ["m24" 0.0] ["m5" 6.0] ["m29" 15.0] ["m14" 23.0] ["m17" 29.0] ["m15" 35.0] ["m1" 53.0] ["m13" 62.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0]]}
+{:index 568, :time 32160277993, :type :invoke, :process 13, :f :zincrby, :value ["m18" 7.0]}
+{:index 569, :time 32188597498, :type :invoke, :process 30, :f :zadd, :value ["m4" -31.0]}
+{:index 570, :time 32275516182, :type :ok, :process 13, :f :zincrby, :value ["m18" -47.0]}
+{:index 571, :time 32278230688, :type :ok, :process 30, :f :zadd, :value ["m4" -31.0]}
+{:index 572, :time 32530179623, :type :invoke, :process 31, :f :zadd, :value ["m29" -59.0]}
+{:index 573, :time 32536727381, :type :ok, :process 31, :f :zadd, :value ["m29" -59.0]}
+{:index 574, :time 32630240928, :type :invoke, :process 32, :f :zrangebyscore, :value [-48.0 -14.0]}
+{:index 575, :time 32634215041, :type :ok, :process 32, :f :zrangebyscore, :value {:bounds [-48.0 -14.0], :members [["m18" -47.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m4" -31.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0]]}}
+{:index 576, :time 32681616635, :type :invoke, :process 32, :f :zrange-all, :value nil}
+{:index 577, :time 32684784915, :type :ok, :process 32, :f :zrange-all, :value [["m11" -97.0] ["m27" -90.0] ["m12" -75.0] ["m29" -59.0] ["m10" -49.0] ["m18" -47.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m4" -31.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m24" 0.0] ["m5" 6.0] ["m14" 23.0] ["m17" 29.0] ["m15" 35.0] ["m1" 53.0] ["m13" 62.0] ["m26" 62.0] ["m30" 62.0] ["m22" 66.0]]}
+{:index 578, :time 32780458163, :type :invoke, :process 17, :f :zincrby, :value ["m14" 6.0]}
+{:index 579, :time 32784722343, :type :ok, :process 17, :f :zincrby, :value ["m14" 29.0]}
+{:index 580, :time 32816014143, :type :invoke, :process 18, :f :zadd, :value ["m21" 55.0]}
+{:index 581, :time 32820100756, :type :ok, :process 18, :f :zadd, :value ["m21" 55.0]}
+{:index 582, :time 32824757647, :type :invoke, :process 19, :f :zrangebyscore, :value [-98.0 38.0]}
+{:index 583, :time 32828306269, :type :ok, :process 19, :f :zrangebyscore, :value {:bounds [-98.0 38.0], :members [["m11" -97.0] ["m27" -90.0] ["m12" -75.0] ["m29" -59.0] ["m10" -49.0] ["m18" -47.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m4" -31.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m24" 0.0] ["m5" 6.0] ["m14" 29.0] ["m17" 29.0] ["m15" 35.0]]}}
+{:index 584, :time 32963818496, :type :invoke, :process 20, :f :zrangebyscore, :value [-80.0 -56.0]}
+{:index 585, :time 32967276272, :type :ok, :process 20, :f :zrangebyscore, :value {:bounds [-80.0 -56.0], :members [["m12" -75.0] ["m29" -59.0]]}}
+{:index 586, :time 33582233575, :type :invoke, :process 13, :f :zincrby, :value ["m30" 7.0]}
+{:index 587, :time 33586270312, :type :ok, :process 13, :f :zincrby, :value ["m30" 69.0]}
+{:index 588, :time 33594861757, :type :invoke, :process 30, :f :zadd, :value ["m18" -1.0]}
+{:index 589, :time 33600539875, :type :ok, :process 30, :f :zadd, :value ["m18" -1.0]}
+{:index 590, :time 33616385692, :type :invoke, :process 31, :f :zincrby, :value ["m18" -1.0]}
+{:index 591, :time 33622252434, :type :ok, :process 31, :f :zincrby, :value ["m18" -2.0]}
+{:index 592, :time 33662352666, :type :invoke, :process 32, :f :zrem, :value "m22"}
+{:index 593, :time 33666408572, :type :ok, :process 32, :f :zrem, :value ["m22" true]}
+{:index 594, :time 33670021301, :type :invoke, :process 32, :f :zrange-all, :value nil}
+{:index 595, :time 33673040136, :type :ok, :process 32, :f :zrange-all, :value [["m11" -97.0] ["m27" -90.0] ["m12" -75.0] ["m29" -59.0] ["m10" -49.0] ["m0" -45.0] ["m31" -42.0] ["m23" -39.0] ["m8" -38.0] ["m4" -31.0] ["m28" -27.0] ["m6" -25.0] ["m7" -19.0] ["m19" -13.0] ["m18" -2.0] ["m24" 0.0] ["m5" 6.0] ["m14" 29.0] ["m17" 29.0] ["m15" 35.0] ["m1" 53.0] ["m21" 55.0] ["m13" 62.0] ["m26" 62.0] ["m30" 69.0]]}
+{:index 596, :time 33714184260, :type :invoke, :process 17, :f :zincrby, :value ["m30" -5.0]}
+{:index 597, :time 33718108217, :type :ok, :process 17, :f :zincrby, :value ["m30" 64.0]}
+{:index 598, :time 33722182451, :type :invoke, :process 18, :f :zadd, :value ["m13" -17.0]}
+{:index 599, :time 33726313240, :type :ok, :process 18, :f :zadd, :value ["m13" -17.0]}

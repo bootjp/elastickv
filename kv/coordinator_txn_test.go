@@ -104,11 +104,12 @@ func TestCoordinateDispatchTxn_UsesSelectedPrimary(t *testing.T) {
 	_, err := c.dispatchTxn(context.Background(), []*Elem[OP]{
 		{Op: Put, Key: []byte("a")},
 		{Op: Put, Key: []byte("z")},
-	}, nil, 10, 0, 0, 0, keyviz.LabelLegacy, []byte("z"))
+	}, nil, 10, 0, 0, 0, keyviz.LabelLegacy, []byte("z"), []byte("foreign-attempt!"))
 	require.NoError(t, err)
 	meta, err := DecodeTxnMeta(tx.reqs[0][0].Mutations[0].Value)
 	require.NoError(t, err)
 	require.Equal(t, []byte("z"), meta.PrimaryKey)
+	require.Equal(t, []byte("foreign-attempt!"), meta.AttemptID)
 }
 
 func TestCoordinateForwardTxnPreservesSelectedPrimary(t *testing.T) {

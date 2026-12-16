@@ -20,6 +20,9 @@ const (
 	txnRollbackPrefix = TxnKeyPrefix + "rb|"
 	txnSuccessPrefix  = TxnKeyPrefix + "ok|"
 	txnMetaPrefix     = TxnKeyPrefix + "meta|"
+	// Old binaries already reserve txnMetaPrefix; a new top-level prefix
+	// would reinterpret valid user keys while replaying an old WAL.
+	txnAttemptPrefix = txnMetaPrefix + "attempt|"
 	// txnBackupPrefix namespaces the backup control records that ride in the
 	// transaction keyspace. Only the exact keys built from it are reserved --
 	// see isTxnInternalKey. Reserving the prefix itself would swallow an

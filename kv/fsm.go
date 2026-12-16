@@ -681,6 +681,8 @@ func (f *kvFSM) applyReservedOpcode(ctx context.Context, data []byte) (any, bool
 		return f.applySimpleControlOpcode(ctx, data), true
 	case isTwoGroupOpcode(data[0]):
 		return f.applyTwoGroupOpcode(ctx, data), true
+	case data[0] == raftEncodeTxnAttemptActivation:
+		return f.applyAttemptActivation(ctx, data), true
 	case data[0] == raftEncodeTTLInlineCapability:
 		return f.applyTTLInlineCapability(ctx, data[1:]), true
 	case data[0] >= fsmwire.OpEncryptionMin && data[0] <= fsmwire.OpEncryptionMax:
@@ -935,7 +937,7 @@ func applyErrorResponse(err error) any {
 // to record every error as a per-request result, so a coalesced write carrying
 // an unproven readiness verdict advanced the applied index instead of halting.
 func haltResponseFor(err error) *haltApplyResponse {
-	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, store.ErrRedisKeyIndexApply, encryption.ErrEncryptionApply) {
+	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, errTxnAttemptReceiptRead, store.ErrRedisKeyIndexApply, encryption.ErrEncryptionApply) {
 		return haltErr(err)
 	}
 	if errors.Is(err, errAppliedRouteCatalog) {
@@ -1834,14 +1836,28 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAt(r io.Reader, index uint64, commi
 }
 
 func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespace(r io.Reader, index uint64, members []uint64, commit func() error) error {
-	validate := func(candidate store.MVCCStore) error {
+	return f.restoreWithRaftSnapshotNamespace(r, index, members, nil, commit)
+}
+
+func (f *kvFSM) RestoreWithRaftSnapshotCandidateCommit(r io.Reader, index uint64, members []uint64,
+	validate func(raftengine.StateMachine) error, commit func() error,
+) error {
+	return f.restoreWithRaftSnapshotNamespace(r, index, members, validate, commit)
+}
+
+func (f *kvFSM) restoreWithRaftSnapshotNamespace(r io.Reader, index uint64, members []uint64,
+	inspect func(raftengine.StateMachine) error, commit func() error,
+) error {
+	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, func(candidate store.MVCCStore) error {
 		if err := f.validateSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		probe := &kvFSM{store: candidate}
-		return probe.RecoverNamespaceConfiguration(index, members)
-	}
-	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+		if err := probe.RecoverNamespaceConfiguration(index, members); err != nil || inspect == nil {
+			return err
+		}
+		return inspect(probe)
+	})
 }
 
 func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, index uint64, members []uint64,
@@ -2161,7 +2177,7 @@ func (f *kvFSM) verifyWriteFence(ctx context.Context, r *pb.Request) error {
 	if requestBypassesWriteFence(r) {
 		return nil
 	}
-	observedVer := r.GetObservedRouteVersion()
+	observedVer, pinned := DecodeObservedRouteVersion(r.GetObservedRouteVersion())
 	if !f.writeFenceHistoryReady(ctx) {
 		return nil
 	}
@@ -2171,7 +2187,7 @@ func (f *kvFSM) verifyWriteFence(ctx context.Context, r *pb.Request) error {
 		return nil
 	}
 
-	if observedVer != 0 {
+	if pinned {
 		observedSnap, ok := routes.SnapshotAt(observedVer)
 		if !ok {
 			return errors.WithStack(ErrComposed1VersionGCd)
@@ -2500,26 +2516,13 @@ func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, com
 		return errors.WithStack(ErrTxnCommitTSRequired)
 	}
 
-	// Option-2 idempotency dedup: when this is a retry (meta.PrevCommitTS set),
-	// the adapter reused the failed attempt's write set under a fresh commitTS.
-	// If the previous attempt already landed — its entry survived the leader
-	// churn that returned an ambiguous error — there is a committed version of
-	// the primary key at exactly PrevCommitTS. Re-applying would create a
-	// duplicate (the very :duplicate-elements anomaly), so no-op the whole
-	// apply and let the adapter reconstruct the prior result.
-	//
-	// Determinism note: the underlying CommittedVersionAt
-	// intentionally does NOT enforce the retention watermark — branching FSM
-	// apply on the per-replica minRetainedTS would let replicas with stale
-	// retention surface ErrReadTSCompacted and skip dedup while replicas that
-	// still retain the previous version no-op, producing split-brain. The
-	// store's probe returns the raw pebble.Get answer; for the option-2 use
-	// case (per-element keys, single MVCC version each) physical compaction
-	// does not remove the version, so the probe is identical on every replica
-	// applying this log entry. The retention-window > max-retry-latency
-	// invariant prevents the rare case where a real never-landed retry
-	// arrives with PrevCommitTS below pebble's compacted floor.
-	dedup, err := f.dedupProbeOnePhase(ctx, meta, r.ReadKeys, muts)
+	// A retry can no-op only when its unique attempt receipt was committed
+	// with the original write set. Matching user values or tombstones at
+	// PrevCommitTS cannot prove which transaction passed OCC. The exact
+	// receipt read ignores the replica-local retention floor; corruption or
+	// an unavailable exact reader halts apply instead of yielding a local
+	// rejection that could diverge from peer replicas.
+	dedup, err := f.dedupProbeOnePhase(ctx, meta, startTS, r.ReadKeys, muts)
 	if err != nil {
 		return err
 	}
@@ -2531,10 +2534,20 @@ func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, com
 	if err != nil {
 		return err
 	}
-	return f.recordAndApplyOnePhase(ctx, uniq, storeMuts, r.ReadKeys, startTS, commitTS)
+	return f.recordAndApplyOnePhase(ctx, meta, uniq, storeMuts, r.ReadKeys, startTS, commitTS)
 }
 
-func (f *kvFSM) recordAndApplyOnePhase(ctx context.Context, uniq []*pb.Mutation, storeMuts []*store.KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {
+func (f *kvFSM) recordAndApplyOnePhase(ctx context.Context, meta TxnMeta, uniq []*pb.Mutation, storeMuts []*store.KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {
+	if len(meta.AttemptID) != 0 {
+		if meta.PrepareCommitTS != 0 {
+			return errors.WithStack(ErrTxnInvalidMeta)
+		}
+		receipt, err := TxnAttemptReceiptMutation(meta.AttemptID, meta.PrimaryKey)
+		if err != nil {
+			return err
+		}
+		storeMuts = append(storeMuts, receipt)
+	}
 	if err := f.verifyMigrationTransferSize(ctx, storeMuts); err != nil {
 		return err
 	}
@@ -2736,22 +2749,33 @@ func (f *kvFSM) uniqueTxnMutationsAboveFloorWithSnapshot(
 	return uniq, nil
 }
 
-// dedupProbeOnePhase first fail-closes the target readiness footprint, then
-// decides whether handleOnePhaseTxnRequest should no-op because the entry is a
-// retry whose prior attempt already landed. Extracted to keep
-// handleOnePhaseTxnRequest under the cyclop budget; the determinism rationale
-// lives at the call site.
+// dedupProbeOnePhase first checks target readiness, then verifies the exact
+// receipt of the prior attempt. The receipt was committed with the data.
 //
 // Returns (true, nil) → the entry must no-op (prior attempt landed).
 // Returns (false, nil) → fall through to normal apply.
 // Returns (false, err) → propagate err; apply must not proceed.
-func (f *kvFSM) dedupProbeOnePhase(ctx context.Context, meta TxnMeta, readKeys [][]byte, muts []*pb.Mutation) (bool, error) {
+func (f *kvFSM) dedupProbeOnePhase(ctx context.Context, meta TxnMeta, startTS uint64, readKeys [][]byte, muts []*pb.Mutation) (bool, error) {
 	if err := f.verifyTargetReadinessForTxnFootprint(ctx, muts, readKeys, meta.PrimaryKey); err != nil {
 		return false, err
 	}
 	if meta.PrevCommitTS == 0 {
 		return false, nil
 	}
+	if len(meta.AttemptID) == 0 {
+		// V1-V3 entries must retain their recorded apply rule. A rolling
+		// upgrade or WAL replay can deliver an old retry after this binary
+		// starts, while old replicas still apply the same Raft entry.
+		return f.dedupProbeOnePhaseLegacy(ctx, meta, readKeys, muts)
+	}
+	// The attempt receipt is a separate, non-GC namespace. Redis fence GC
+	// floors advance independently on replicas, so consulting a local floor
+	// here could make the same Raft entry no-op on one replica and reject on
+	// another. The exact receipt alone establishes the prior apply.
+	return txnAttemptReceiptLatestForRetry(ctx, f.store, meta.AttemptID, startTS, meta.PrimaryKey)
+}
+
+func (f *kvFSM) dedupProbeOnePhaseLegacy(ctx context.Context, meta TxnMeta, readKeys [][]byte, muts []*pb.Mutation) (bool, error) {
 	if err := f.verifyRedisFenceGCRetry(ctx, meta.PrevCommitTS, muts); err != nil {
 		return false, err
 	}
@@ -2774,9 +2798,6 @@ func (f *kvFSM) dedupProbeOnePhase(ctx context.Context, meta TxnMeta, readKeys [
 	return false, nil
 }
 
-// A timestamp may be issued by two leaders during a handoff. An exact
-// version at PrevCommitTS alone cannot identify the retry, even for scalar
-// writes. Compare every final PUT value in the retained write set.
 func (f *kvFSM) priorMutationValuesMatch(ctx context.Context, muts []*pb.Mutation, readKeys [][]byte, prevTS uint64) (bool, error) {
 	uniq, err := uniqueMutations(muts)
 	if err != nil {

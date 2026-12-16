@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -177,11 +179,24 @@ func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id stri
 }
 
 func prepareOfflineMVCCMigration(ctx context.Context, dir string) (result store.MemComparableMigrationResult, err error) {
+	started := time.Now()
+	phase := "acquire_ownership"
+	defer func() {
+		attrs := []any{"group_dir", dir, "source_format", "v1", "destination_format", "v2", "phase", phase,
+			"elapsed", time.Since(started), "rows", result.Rows, "source_bytes", result.SourceBytes,
+			"candidate_bytes", result.CandidateBytes, "applied_index", result.Cut.AppliedIndex}
+		if err != nil {
+			slog.Error("MVCC migration preparation failed", append(attrs, "error", err)...)
+		} else {
+			slog.Info("MVCC migration candidate prepared", attrs...)
+		}
+	}()
 	ownership, err := etcd.AcquireOfflineBaselineOwnership(dir)
 	if err != nil {
 		return result, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, ownership.Close()) }()
+	phase = "verify_group"
 	marker, exists, err := noderuntime.ReadRaftEngineMarkerFence(filepath.Join(dir, noderuntime.RaftEngineMarkerFile))
 	if err != nil {
 		return result, errors.WithStack(err)
@@ -193,6 +208,10 @@ func prepareOfflineMVCCMigration(ctx context.Context, dir string) (result store.
 	if err != nil {
 		return result, errors.WithStack(err)
 	}
-	prepared, err := store.PrepareMemComparableMigration(ctx, dir, store.MemComparableMigrationCut{AppliedIndex: index, RaftDigest: digest})
-	return prepared, errors.WithStack(err)
+	phase = "prepare_candidate"
+	result, err = store.PrepareMemComparableMigration(ctx, dir, store.MemComparableMigrationCut{AppliedIndex: index, RaftDigest: digest})
+	if err == nil {
+		phase = "complete"
+	}
+	return result, errors.WithStack(err)
 }

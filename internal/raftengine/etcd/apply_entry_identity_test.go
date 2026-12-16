@@ -85,7 +85,7 @@ func TestDeliverApplyIdentityCoversConfigurationEntryContext(t *testing.T) {
 			fsm := &entryIdentityFSM{}
 			engine := newTestEngine(fsm, nil, nil)
 
-			clear := engine.deliverApplyIdentity(entry, entry.GetData())
+			clear := engine.deliverApplyIdentity(&entry, entry.GetData())
 			require.Equal(t, raftengine.NewAppliedEntryIdentity(21, 8, int32(entryType), payload), fsm.identity)
 			require.Zero(t, fsm.clears)
 			clear()
