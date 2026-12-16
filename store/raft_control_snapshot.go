@@ -107,6 +107,9 @@ func verifyMemoryRouteRestore(current, candidate map[string][]byte) error {
 
 // Policies sort before the marker. Validate the complete cut, never a prefix.
 func verifySnapshotControlFloor(records map[string][]byte, index uint64) error {
+	if hasV4Data(records) {
+		return errV4Stream
+	}
 	r, err := snapshotRouteRecord(records)
 	if err != nil {
 		return err
@@ -172,6 +175,9 @@ func (s *mvccStore) writeSnapshotControlTail(w io.Writer, version uint32) error 
 		if err := writeMVCCSnapshotBytes(w, data); err != nil {
 			return err
 		}
+	}
+	if version >= mvccSnapshotVersionV10 {
+		return writeV4DataSnapshot(w, s.raftControl, s.controlAppliedIndex)
 	}
 	if version >= mvccSnapshotVersionV8 {
 		return writeRaftControlSnapshot(w, s.raftControl, s.controlAppliedIndex)

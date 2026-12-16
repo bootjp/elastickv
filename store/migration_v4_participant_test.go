@@ -157,7 +157,7 @@ func (f participantFixture) activateRoute(t *testing.T, e v4ParticipantEvidence)
 	inventory := MigrationDrainInventory{Group: logical.Group, Lineage: logical.Lineage, Index: 4, CatalogIndex: 7, FenceDigest: [32]byte{2}, Jobs: []MigrationDrainJob{}}
 	attempt, err := inventory.ActivationAttempt()
 	require.NoError(t, err)
-	record := RouteActivationRecord{Entry: e.Activation, Logical: logical, Attempt: attempt}
+	record := RouteActivationRecord{Entry: e.Activation, Logical: logical, Attempt: attempt, DedicatedData: true}
 	if memory, ok := f.MVCCStore.(*mvccStore); ok {
 		// The memory snapshot producer has no native route activation FSM.
 		f.putPolicy(t, 5, e)

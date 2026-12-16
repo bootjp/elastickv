@@ -1,0 +1,208 @@
+package store
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"strings"
+
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+const v4LayoutBytes = 2 * sha256.Size
+
+func v4DataSeed(get func([]byte) ([]byte, error), job []byte, digest [sha256.Size]byte) ([sha256.Size]byte, error) {
+	header, err := get(v4MetadataKey(job, 'h', 0))
+	if err != nil || len(header) == 0 {
+		return [sha256.Size]byte{}, errors.Join(errV4Stream, err)
+	}
+	profile, err := get(v4MetadataKey(job, 'l', 0))
+	if err != nil || len(profile) != v4ProfileBytes || !bytes.Equal(profile[:sha256.Size], digest[:]) {
+		return [sha256.Size]byte{}, errors.Join(errV4Stream, err)
+	}
+	h := sha256.Sum256(header)
+	return sha256.Sum256(append(h[:], profile...)), nil
+}
+
+// Each indexed page application commits both the authenticated page digest
+// and whether the page emitted events. Directory placement is thus covered
+// even when scan-only pages occur between two nonempty pages.
+func v4PageChain(previous, digest [sha256.Size]byte, indexed bool) [sha256.Size]byte {
+	var buf [v4LayoutBytes + 1]byte
+	copy(buf[:], previous[:])
+	copy(buf[sha256.Size:], digest[:])
+	if indexed {
+		buf[v4LayoutBytes] = 1
+	}
+	return sha256.Sum256(buf[:])
+}
+
+type v4DataImage struct {
+	get     func([]byte) ([]byte, error)
+	streams map[string]struct{}
+	rows    uint64
+}
+
+func (im *v4DataImage) observe(k string) {
+	const prefix = "migration-v4/"
+	const jobSize = len(prefix) + 2*v4SequenceBytes
+	if strings.HasPrefix(k, v4DataPrefix) {
+		im.rows++
+		return
+	}
+	if len(k) == jobSize+1+v4SequenceBytes && strings.HasPrefix(k, prefix) && k[jobSize] == 'd' {
+		im.streams[k[:jobSize]] = struct{}{}
+	}
+}
+
+func memoryDataImage(rows map[string][]byte) v4DataImage {
+	im := v4DataImage{streams: make(map[string]struct{}), get: func(k []byte) ([]byte, error) {
+		v, ok := rows[string(k)]
+		if !ok {
+			return nil, ErrKeyNotFound
+		}
+		return v, nil
+	}}
+	for k := range rows {
+		im.observe(k)
+	}
+	return im
+}
+
+func (s *pebbleStore) dataImage() (im v4DataImage, err error) {
+	im = v4DataImage{streams: make(map[string]struct{}), get: s.readControlMetadataLocked}
+	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + "migration-v4"))
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
+	if err != nil {
+		return im, errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	for ok := it.First(); ok; ok = it.Next() {
+		im.observe(string(s.keys.rawMetadata(it.Key())[len(RaftControlMetadataPrefix):]))
+	}
+	return im, errors.WithStack(it.Error())
+}
+
+type v4DataCut struct {
+	header, root [sha256.Size]byte
+	last, count  uint64
+}
+
+func (im v4DataImage) cut(job string) (v4DataCut, error) {
+	var c v4DataCut
+	if _, ok := im.streams[job]; !ok {
+		return c, nil
+	}
+	d, err := im.get(v4MetadataKey([]byte(job), 'd', 0))
+	if err != nil || len(d) != v4LayoutBytes {
+		return c, errors.Join(errV4Stream, err)
+	}
+	c.header = [sha256.Size]byte(d[:sha256.Size])
+	c.root = [sha256.Size]byte(d[sha256.Size:])
+	p, err := im.get(v4MetadataKey([]byte(job), 'n', 0))
+	if err != nil || len(p) != v4ProgressBytes {
+		return c, errors.Join(errV4Stream, err)
+	}
+	c.last = binary.BigEndian.Uint64(p)
+	c.count = binary.BigEndian.Uint64(p[v4SequenceBytes:])
+	if c.last == 0 || c.count > c.last {
+		return c, errV4Stream
+	}
+	return c, nil
+}
+
+func (im v4DataImage) slot(header [sha256.Size]byte, index uint64) (uint64, error) {
+	k := binary.BigEndian.AppendUint64(append([]byte("migration-v4-index/"), header[:]...), index)
+	raw, err := im.get(v4DataKey(k))
+	if err != nil || len(raw) != v4SequenceBytes {
+		return 0, errors.Join(errV4Stream, err)
+	}
+	return binary.BigEndian.Uint64(raw), nil
+}
+
+func (im v4DataImage) advanceDataCut(job string, current *v4DataCut, next v4DataCut, position uint64) (uint64, error) {
+	seq := current.last + 1
+	if position < seq && current.count < next.count {
+		var err error
+		position, err = im.slot(next.header, current.count+1)
+		if err != nil || position < seq || position > next.last {
+			return 0, errors.Join(errV4Stream, err)
+		}
+	}
+	if position == seq {
+		current.count++
+	}
+	key := v4DataKey(v4MetadataKey([]byte(job), 'p', seq))
+	raw, err := im.get(key)
+	if err != nil || !validV4DataRecord(string(key), raw) {
+		return 0, errors.Join(errV4Stream, err)
+	}
+	current.root = v4PageChain(current.root, [sha256.Size]byte(raw[:sha256.Size]), position == seq)
+	current.last = seq
+	return position, nil
+}
+
+func (im v4DataImage) verifyStream(job string, old, next v4DataCut) error {
+	if old.last > next.last || (old.last != 0 && old.header != next.header) {
+		return errV4Stream
+	}
+	seed, err := v4DataSeed(im.get, []byte(job), next.header)
+	if err != nil {
+		return err
+	}
+	current := v4DataCut{header: next.header, root: seed}
+	var position uint64
+	for range next.last {
+		position, err = im.advanceDataCut(job, &current, next, position)
+		if err != nil {
+			return err
+		}
+		if current.last == old.last && current != old {
+			return errV4Stream
+		}
+	}
+	if current != next {
+		return errV4Stream
+	}
+	return nil
+}
+
+func (im v4DataImage) verifyReplacement(old v4DataImage) error {
+	for job := range old.streams {
+		if _, ok := im.streams[job]; !ok {
+			return errV4Stream
+		}
+	}
+	left := im.rows
+	for job := range im.streams {
+		prior, err := old.cut(job)
+		if err != nil {
+			return err
+		}
+		c, err := im.cut(job)
+		if err != nil || c.last > left || c.count > left-c.last {
+			return errors.Join(errV4Stream, err)
+		}
+		left -= c.last + c.count
+		if err := im.verifyStream(job, prior, c); err != nil {
+			return err
+		}
+	}
+	if left != 0 {
+		return errV4Stream
+	}
+	return nil
+}
+
+func (s *pebbleStore) verifyDataReplacement(candidate *pebbleStore) error {
+	old, err := s.dataImage()
+	if err != nil {
+		return err
+	}
+	next, err := candidate.dataImage()
+	if err != nil {
+		return err
+	}
+	return next.verifyReplacement(old)
+}

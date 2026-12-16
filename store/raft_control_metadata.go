@@ -111,6 +111,9 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func validateV4ControlStage(ctx context.Context, key []byte) error {
+	if bytes.HasPrefix(key, []byte(v4DataPrefix)) && ctx.Value(v4MetadataScope{}) != true {
+		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
 	if (bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/"))) && ctx.Value(v4MetadataScope{}) != true {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}

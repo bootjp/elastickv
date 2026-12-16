@@ -3872,7 +3872,7 @@ func readStreamingMVCCRestoreHeader(r io.Reader) (io.Reader, hash.Hash32, uint32
 	return body, hash, expectedChecksum, meta, nil
 }
 
-func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash32, expectedChecksum uint32, meta streamingMVCCRestoreMetadata, disableCompression bool) (string, error) {
+func (s *pebbleStore) writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash32, expectedChecksum uint32, meta streamingMVCCRestoreMetadata, disableCompression bool) (string, error) {
 	tmpDir, err := newRestoreStage(dir, "mvcc-")
 	if err != nil {
 		return "", errors.WithStack(err)
@@ -3892,6 +3892,10 @@ func writeStreamingMVCCRestoreTempDB(dir string, body io.Reader, hash hash.Hash3
 		_ = removeRestoreStage(tmpDir)
 	}
 
+	if err := s.restoreV4DataDB(body, tmpDB, meta); err != nil {
+		cleanupTmp()
+		return "", err
+	}
 	if err := writeMVCCEntriesToDB(body, tmpDB, meta.snapshotVersion, meta.adoptionEpoch); err != nil {
 		cleanupTmp()
 		return "", err
@@ -3917,7 +3921,7 @@ func (s *pebbleStore) restoreFromStreamingMVCC(r io.Reader, validate func(string
 		return err
 	}
 
-	tmpDir, err := writeStreamingMVCCRestoreTempDB(s.dir, body, hash, expectedChecksum, meta, s.cipher != nil)
+	tmpDir, err := s.writeStreamingMVCCRestoreTempDB(s.dir, body, hash, expectedChecksum, meta, s.cipher != nil)
 	if err != nil {
 		return err
 	}

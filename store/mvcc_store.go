@@ -28,16 +28,17 @@ type VersionedValue struct {
 }
 
 const (
-	mvccSnapshotVersionV1 = uint32(1)
-	mvccSnapshotVersionV2 = uint32(2)
-	mvccSnapshotVersionV3 = uint32(3)
-	mvccSnapshotVersionV4 = uint32(4)
-	mvccSnapshotVersionV5 = uint32(5)
-	mvccSnapshotVersionV6 = uint32(6)
-	mvccSnapshotVersionV7 = uint32(7)
-	mvccSnapshotVersionV8 = uint32(8)
-	mvccSnapshotVersionV9 = uint32(9)
-	maxSnapshotKeySize    = 1 << 20 // 1 MiB per logical key
+	mvccSnapshotVersionV1  = uint32(1)
+	mvccSnapshotVersionV2  = uint32(2)
+	mvccSnapshotVersionV3  = uint32(3)
+	mvccSnapshotVersionV4  = uint32(4)
+	mvccSnapshotVersionV5  = uint32(5)
+	mvccSnapshotVersionV6  = uint32(6)
+	mvccSnapshotVersionV7  = uint32(7)
+	mvccSnapshotVersionV8  = uint32(8)
+	mvccSnapshotVersionV9  = uint32(9)
+	mvccSnapshotVersionV10 = uint32(10)
+	maxSnapshotKeySize     = 1 << 20 // 1 MiB per logical key
 	// maxSnapshotInternalKeyEnvelope reserves snapshot headroom for internal
 	// stored-key envelopes such as migration staging. Logical source keys keep
 	// the full maxSnapshotKeySize budget so existing snapshot-valid rows remain
@@ -1113,6 +1114,9 @@ func (s *mvccStore) writeSnapshotFile(f *os.File) error {
 	if s.versionRetirement.adoptionEpoch != 0 {
 		version = mvccSnapshotVersionV9
 	}
+	if hasV4Data(s.raftControl) {
+		version = mvccSnapshotVersionV10
+	}
 	checksumOffset, err := writeMVCCSnapshotHeader(f, version)
 	if err != nil {
 		return err
@@ -1481,7 +1485,7 @@ func readMVCCSnapshotHeader(r io.Reader) (uint32, uint32, error) {
 	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
 		return 0, 0, errors.WithStack(err)
 	}
-	if version < mvccSnapshotVersionV1 || version > mvccSnapshotVersionV9 {
+	if version < mvccSnapshotVersionV1 || version > mvccSnapshotVersionV10 {
 		return 0, 0, errors.WithStack(errors.Newf("unsupported mvcc snapshot version %d", version))
 	}
 
@@ -1506,6 +1510,12 @@ func restoreStreamingMVCCSnapshotBody(
 
 	epoch, err := snapshotVersionAdoptionEpoch(version, meta.raftControl)
 	if err != nil {
+		return nil, 0, 0, mvccSnapshotMigrationMetadata{}, 0, err
+	}
+	if err := readV4DataSnapshot(body, version, meta.raftControl, func(key, value []byte) error {
+		meta.raftControl[string(key)] = value
+		return nil
+	}); err != nil {
 		return nil, 0, 0, mvccSnapshotMigrationMetadata{}, 0, err
 	}
 	tree, err := readMVCCSnapshotTree(body, version, epoch)

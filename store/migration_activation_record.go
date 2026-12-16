@@ -13,12 +13,19 @@ const RouteScopedVersion byte = 4
 // complete predecessor identity: a restored logical cut with the same index
 // but another term or entry digest must not inherit this activation.
 type RouteActivationRecord struct {
-	Entry   MVCCActivation
-	Logical MVCCActivation
-	Attempt [32]byte
+	Entry         MVCCActivation
+	Logical       MVCCActivation
+	Attempt       [32]byte
+	DedicatedData bool
 }
 
 func RouteScopedMigrationManifest() [32]byte {
+	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot,dedicated-data-v1,stream-v10"))
+}
+
+// LegacyRouteScopedMigrationManifest remains valid for replay. Its groups
+// cannot emit the new on-disk layout, even with certified capacity.
+func LegacyRouteScopedMigrationManifest() [32]byte {
 	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot"))
 }
 
@@ -36,7 +43,10 @@ func (r RouteActivationRecord) MarshalBinary() ([]byte, error) {
 	body := append([]byte{RouteScopedVersion}, r.Entry.encode()...)
 	body = append(body, r.Logical.encode()...)
 	body = append(body, r.Attempt[:]...)
-	manifest := RouteScopedMigrationManifest()
+	manifest := LegacyRouteScopedMigrationManifest()
+	if r.DedicatedData {
+		manifest = RouteScopedMigrationManifest()
+	}
 	body = append(body, manifest[:]...)
 	digest := sha256.Sum256(body)
 	return append(body, digest[:]...), nil
@@ -56,6 +66,7 @@ func DecodeRouteActivationRecord(data []byte) (RouteActivationRecord, error) {
 		return RouteActivationRecord{}, err
 	}
 	r := RouteActivationRecord{Entry: entry, Logical: logical, Attempt: [32]byte(data[end : end+sha256.Size])}
+	r.DedicatedData = [32]byte(data[end+sha256.Size:end+2*sha256.Size]) == RouteScopedMigrationManifest()
 	canonical, err := r.MarshalBinary()
 	if err != nil || !bytes.Equal(canonical, data) {
 		return RouteActivationRecord{}, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "invalid route activation manifest or checksum")

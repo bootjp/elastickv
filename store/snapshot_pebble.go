@@ -43,7 +43,7 @@ func ValidateControlSnapshotFormat(r *bufio.Reader) error {
 			return errors.WithStack(err)
 		}
 		version := binary.LittleEndian.Uint32(header[magicSize:])
-		if version >= mvccSnapshotVersionV8 && version <= mvccSnapshotVersionV9 {
+		if version >= mvccSnapshotVersionV8 && version <= mvccSnapshotVersionV10 {
 			return nil
 		}
 	}

@@ -86,6 +86,9 @@ func memorySnapshotParticipant(control map[string][]byte) (p v4SnapshotParticipa
 }
 
 func (s *mvccStore) verifyParticipantSnapshot(candidate *mvccStore) error {
+	if err := memoryDataImage(candidate.raftControl).verifyReplacement(memoryDataImage(s.raftControl)); err != nil {
+		return err
+	}
 	if err := verifyMemoryRouteRestore(s.raftControl, candidate.raftControl); err != nil {
 		return err
 	}
@@ -223,6 +226,9 @@ func (s *pebbleStore) verifyParticipantSnapshotDirectory(dir string, keys pebble
 }
 
 func (s *pebbleStore) verifyParticipantSnapshot(candidate *pebbleStore) error {
+	if err := s.verifyDataReplacement(candidate); err != nil {
+		return err
+	}
 	next, err := candidate.snapshotParticipant()
 	if err != nil {
 		return err

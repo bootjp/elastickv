@@ -127,7 +127,7 @@ func (s *v4Staging) decodeV4ProjectedPage(raw []byte) (*v4.Page, error) {
 }
 
 func (s *v4Staging) readProjectedPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*v4.Page, error) {
-	record, err := readV4Metadata(ctx, st, s.key('p', seq))
+	record, err := s.readBulk(ctx, st, s.key('p', seq))
 	if err != nil {
 		return nil, err
 	}

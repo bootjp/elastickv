@@ -181,7 +181,7 @@ func (s *v4Staging) admissionProfile(ctx context.Context, st RaftControlMetadata
 }
 
 func (s *v4Staging) replayPage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, sourceDigest [sha256.Size]byte, last, count uint64) error {
-	prev, err := readV4Metadata(ctx, st, s.key('p', page.Sequence))
+	prev, err := s.readBulk(ctx, st, s.key('p', page.Sequence))
 	if err != nil {
 		return err
 	}
@@ -219,12 +219,15 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 		budget.add(len(s.key('l', 0)), v4ProfileBytes)
 		budget.add(len(progressKey), v4ProgressBytes)
 	}
-	budget.add(len(pageKey), len(raw)+sha256.Size)
+	dedicated, err := s.appendLayout(ctx, st, &budget, page.Sequence)
+	if err != nil {
+		return err
+	}
+	pageKey = budget.bulkKey(pageKey, len(raw)+sha256.Size, dedicated)
 	var directoryKey []byte
 	if len(page.OrderedEvents.Events) > 0 {
 		count++
-		directoryKey = s.directoryKey(count)
-		budget.add(len(directoryKey), v4SequenceBytes)
+		directoryKey = budget.bulkKey(s.directoryKey(count), v4SequenceBytes, dedicated)
 	}
 	if err := budget.err(); err != nil {
 		return err
@@ -234,7 +237,7 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 			return err
 		}
 	}
-	if err := budget.stage(ctx, st); err != nil {
+	if err := s.stagePageLedger(ctx, st, budget, dedicated, page.Sequence, sourceDigest, directoryKey != nil); err != nil {
 		return err
 	}
 	// Retain the independently supplied page digest with the canonical bytes.
@@ -313,7 +316,7 @@ func (s *v4Staging) checkPageEvents(p *v4.Page) error {
 }
 
 func (s *v4Staging) readPage(ctx context.Context, st RaftControlMetadataStore, seq uint64) (*v4.Page, error) {
-	b, err := readV4Metadata(ctx, st, s.key('p', seq))
+	b, err := s.readBulk(ctx, st, s.key('p', seq))
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +438,7 @@ func (s *v4Staging) verifySeal(ctx context.Context, st RaftControlMetadataStore,
 }
 
 func (s *v4Staging) directoryPage(ctx context.Context, st RaftControlMetadataStore, slot uint64) (uint64, error) {
-	b, err := readV4Metadata(ctx, st, s.directoryKey(slot))
+	b, err := s.readBulk(ctx, st, s.directoryKey(slot))
 	if err != nil {
 		return 0, err
 	}
