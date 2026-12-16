@@ -19,6 +19,13 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 
+	if err := s.checkDrainedImports(jobs); err != nil {
+		return err
+	}
+	return s.checkDrainedControls(ctx, scope)
+}
+
+func (s *pebbleStore) checkDrainedImports(jobs []MigrationDrainJob) error {
 	acks, err := s.readMigrationImportAcks()
 	if err != nil {
 		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
@@ -33,6 +40,13 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 	if len(acks) != 0 {
 		return errors.Wrap(ErrMVCCHistoryNotDrained, "legacy target import receipt is still present")
 	}
+	return nil
+}
+
+func (s *pebbleStore) checkDrainedControls(ctx context.Context, scope *raftEntryScope) error {
+	if err := s.checkMigrationDrainReadiness(ctx, scope.batch); err != nil {
+		return err
+	}
 	if err := s.checkOnlineMigrationDrain(ctx, scope.batch, "source", closedMigrationDrainSource); err != nil {
 		return err
 	}
@@ -43,6 +57,43 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 		if err := s.checkOnlineMigrationDrain(ctx, scope.batch, kind, nil); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (s *pebbleStore) checkMigrationDrainReadiness(ctx context.Context, reader pebble.Reader) (err error) {
+	prefix := s.keys.meta([]byte(migrationReadyPrefix))
+	iter, err := reader.NewIterWithContext(ctx, &pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
+	if err != nil {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	defer func() { err = errors.Join(err, iter.Close()) }()
+	for ok := iter.First(); ok; ok = iter.Next() {
+		key := s.keys.rawMetadata(iter.Key())
+		if !isTargetReadinessRecordKey(key) {
+			continue
+		}
+		raw, err := iter.ValueAndErr()
+		if err != nil {
+			return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+		}
+		if err := checkDrainedReadiness(key, raw); err != nil {
+			return err
+		}
+	}
+	if err := iter.Error(); err != nil {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	return nil
+}
+
+func checkDrainedReadiness(key, raw []byte) error {
+	state, valid := decodeTargetStagedReadinessState(raw)
+	if !valid || state.JobID != binary.BigEndian.Uint64(key[len(migrationReadyPrefix):]) {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "invalid migration readiness record")
+	}
+	if state.Armed && (state.TrackWrites || state.SourceWriteFence || state.SourceReadFence) {
+		return errors.Wrapf(ErrMVCCHistoryNotDrained, "migration job %d still has an armed source guard", state.JobID)
 	}
 	return nil
 }

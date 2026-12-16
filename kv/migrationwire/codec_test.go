@@ -174,4 +174,7 @@ func TestStoredRetirementMatchesCanonicalWire(t *testing.T) {
 	require.False(t, v4.MatchesStoredRetirement(raw, slot, ref.JobID+1, ref.SourceGroupID))
 	require.False(t, v4.MatchesStoredRetirement(raw, slot, ref.JobID, ref.SourceGroupID+1))
 	require.False(t, v4.MatchesStoredRetirement(raw, "", ref.JobID, ref.SourceGroupID))
+	clear(raw)
+	require.Equal(t, canonical(t, req), ref.Canonical)
+	require.Equal(t, slot, ref.SlotID())
 }
