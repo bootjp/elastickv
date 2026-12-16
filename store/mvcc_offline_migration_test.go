@@ -54,7 +54,8 @@ func TestRequiredMemComparableStoreRejectsLegacyAndMissingFSMWithWAL(t *testing.
 	group := t.TempDir()
 	writeMigrationFixture(t, group)
 	_, err := OpenRequiredMemComparableStore(filepath.Join(group, "fsm.db"))
-	require.ErrorContains(t, err, "must be migrated")
+	require.ErrorContains(t, err, "/elastickv-mvcc-migrate -group-dir")
+	require.ErrorContains(t, err, group)
 
 	fresh := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(fresh, "wal"), 0o700))

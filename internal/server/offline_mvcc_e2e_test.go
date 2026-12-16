@@ -1,17 +1,31 @@
 package server
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/noderuntime"
-	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
-func TestOfflineMVCCMigrationRestartsThreeReplicaGroup(t *testing.T) {
+func TestServerRejectsLegacyFSMBeforeRaftStartup(t *testing.T) {
+	baseDir := t.TempDir()
+	ep := bootstrapE2EEndpoint{id: "n1", raftAddr: "127.0.0.1:30001", redisAddr: "127.0.0.1:30002"}
+	groupDir := noderuntime.GroupDataDir(baseDir, ep.id, 1, false)
+	require.NoError(t, os.MkdirAll(groupDir, 0o700))
+	legacy, err := store.NewPebbleStore(filepath.Join(groupDir, "fsm.db"))
+	require.NoError(t, err)
+	require.NoError(t, legacy.Close())
+
+	_, err = startBootstrapE2ENode(baseDir, ep, bootstrapE2EListeners{}, false, "", noderuntime.RaftEngineEtcd)
+	require.ErrorContains(t, err, "/elastickv-mvcc-migrate -group-dir")
+	require.ErrorContains(t, err, groupDir)
+}
+
+func TestMemComparableThreeReplicaRestart(t *testing.T) {
 	baseDir, endpoints, nodes := startBootstrapE2ECluster(t, t.TempDir(), 3, 5, noderuntime.RaftEngineEtcd)
 	t.Cleanup(func() { closeBootstrapE2ENodes(t, nodes) })
 	clients, conns := rawKVClients(t, endpoints)
@@ -23,19 +37,6 @@ func TestOfflineMVCCMigrationRestartsThreeReplicaGroup(t *testing.T) {
 	closeGRPCConns(conns)
 	closeBootstrapE2ENodes(t, nodes)
 
-	for _, ep := range endpoints {
-		groupDir := noderuntime.GroupDataDir(baseDir, ep.id, 1, false)
-		owner, err := etcd.AcquireOfflineBaselineOwnership(groupDir)
-		require.NoError(t, err)
-		commit, digest, err := etcd.ReadOfflineMVCCMigrationCut(t.Context(), groupDir, owner)
-		require.NoError(t, err)
-		_, err = store.MigratePebbleStoreOffline(t.Context(), filepath.Join(groupDir, "fsm.db"),
-			store.MemComparableMigrationCut{AppliedIndex: commit, RaftDigest: digest})
-		require.NoError(t, err)
-		require.NoError(t, owner.Close())
-	}
-
-	t.Setenv("ELASTICKV_REQUIRE_OFFLINE_MVCC_V2", "1")
 	for i, ep := range endpoints {
 		listeners := bindBootstrapE2EEndpointListeners(t, ep)
 		node, err := startBootstrapE2ENode(baseDir, ep, listeners, false, "", noderuntime.RaftEngineEtcd)

@@ -230,7 +230,7 @@ func (b shardGroupBuilder) buildDataGroup(
 	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group.ID)
 	}
-	st, err := openDataGroupStore(filepath.Join(dir, "fsm.db"), b.dataGroupPebbleOptions()...)
+	st, err := store.OpenRequiredMemComparableStore(filepath.Join(dir, "fsm.db"), b.dataGroupPebbleOptions()...)
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to open pebble fsm store for group %d", group.ID)
 	}
@@ -274,15 +274,6 @@ func (b shardGroupBuilder) buildDataGroup(
 		kv.WithTTLInlineCapabilityAdmission(capability),
 	)
 	return runtime, sg, nil
-}
-
-func openDataGroupStore(dir string, opts ...store.PebbleStoreOption) (store.MVCCStore, error) {
-	if os.Getenv("ELASTICKV_REQUIRE_OFFLINE_MVCC_V2") == "1" {
-		st, err := store.OpenRequiredMemComparableStore(dir, opts...)
-		return st, errors.WithStack(err)
-	}
-	st, err := store.NewPebbleStore(dir, opts...)
-	return st, errors.WithStack(err)
 }
 
 func (b shardGroupBuilder) newDataGroupFSM(st store.MVCCStore, applier *encryption.Applier, groupID uint64, bootstrapSpec *clusterbootstrap.GroupBootstrapSpec) raftengine.StateMachine {

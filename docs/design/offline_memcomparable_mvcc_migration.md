@@ -23,10 +23,10 @@ a replicated activation entry or permit a mixed-format running group.
    it with the local FSM using a recoverable backup and syncs the parent
    directory. On an
    interrupted exchange, rerun the command before starting the server.
-5. Start the new version on all replicas with
-   `ELASTICKV_REQUIRE_OFFLINE_MVCC_V2=1`. A local v1 FSM fails startup before
-   constructing its Raft runtime. Verify every replica's readiness and data
-   before resuming writes.
+5. Start the new version on all replicas. It requires a v2 FSM by default;
+   a local v1 FSM fails startup before constructing its Raft runtime and
+   prints the migration command for that group. Verify every replica's
+   readiness and data before resuming writes.
 
 The current CLI rejects encrypted MVCC rows and protected WAL groups. An
 encrypted or protected group must remain on the old version until offline

@@ -28,7 +28,10 @@ func OpenRequiredMemComparableStore(dir string, opts ...PebbleStoreOption) (MVCC
 		return nil, err
 	}
 	if format != pebbleMemComparableKeys {
-		return nil, errors.New("Raft FSM must be migrated to MemComparable format before startup")
+		return nil, errors.WithStack(errors.Newf(
+			"Raft FSM uses the old MVCC format; stop every replica and run /elastickv-mvcc-migrate -group-dir %q before starting this version",
+			filepath.Dir(dir),
+		))
 	}
 	return newPebbleStoreInFormatLocked(dir, format, opts...)
 }
