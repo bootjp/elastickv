@@ -166,7 +166,7 @@ func newRedisMetrics(registerer prometheus.Registerer) *RedisMetrics {
 	m := &RedisMetrics{
 		admissionFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "elastickv_redis_admission_failures_total",
-			Help: "Protected Redis commands denied or expired at this receiver, by command and phase.",
+			Help: "Admission failures during protected single-command dispatch at this receiver, excluding wire transactions and detached subscription I/O.",
 		}, []string{labelCommand, "phase"}),
 		requestsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
