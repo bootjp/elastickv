@@ -6,11 +6,55 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc/codes"
 )
 
 const v4PrepareReadTimeout = 5 * time.Second
+
+// Do not wait for a remote applied-read barrier under the catalog mutex.
+// The caller must revalidate the parent and all normal admission checks.
+func (s *DistributionServer) preflightSplitStart(ctx context.Context, req *pb.StartSplitMigrationRequest) (uint64, error) {
+	if err := s.verifyStartSplitMigrationPreflight(ctx, req); err != nil {
+		return 0, err
+	}
+	if s.v4Participant == nil {
+		return 0, nil // Legacy-only deployments still hit CheckMigrationPromotion.
+	}
+	snapshot, err := s.loadCatalogSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseReadPin(s.pinReadTS(snapshot.ReadTS))
+	parent, err := s.startSplitMigrationParent(ctx, snapshot, req)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, v4PrepareReadTimeout)
+	defer cancel()
+	for _, group := range []uint64{parent.GroupID, req.GetTargetGroupId()} {
+		if err := s.checkSplitReceiptGroup(ctx, group); err != nil {
+			if errors.Is(err, store.ErrUnmappedAttemptReceipt) {
+				return 0, grpcStatusErrorf(codes.FailedPrecondition, "group %d: %v", group, store.ErrUnmappedAttemptReceipt)
+			}
+			return 0, grpcStatusErrorf(codes.Unavailable, "cannot verify migration receipts for group %d: %v", group, err)
+		}
+	}
+	return parent.GroupID, nil
+}
+
+func (s *DistributionServer) checkSplitReceiptGroup(ctx context.Context, group uint64) error {
+	id, reader, err := s.v4Participant(group)
+	checker, ok := reader.(interface {
+		CheckV4AttemptReceipts(context.Context, raftbootstrap.Identity) error
+	})
+	if err != nil || !ok || id.Group != group || id.Cluster == (raftbootstrap.UUID{}) {
+		return errors.Join(errV4Authority, err)
+	}
+	return errors.WithStack(checker.CheckV4AttemptReceipts(ctx, id))
+}
 
 // V4ParticipantResolver resolves the native identity independently of the job.
 // Its reader must cross a group applied-read barrier before opening each cut.

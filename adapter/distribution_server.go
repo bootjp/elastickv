@@ -1021,7 +1021,8 @@ func (s *DistributionServer) GetIntersectingRoutes(ctx context.Context, req *pb.
 }
 
 func (s *DistributionServer) StartSplitMigration(ctx context.Context, req *pb.StartSplitMigrationRequest) (*pb.StartSplitMigrationResponse, error) {
-	if err := s.verifyStartSplitMigrationPreflight(ctx, req); err != nil {
+	checkedGroup, err := s.preflightSplitStart(ctx, req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1040,6 +1041,9 @@ func (s *DistributionServer) StartSplitMigration(ctx context.Context, req *pb.St
 	parent, err := s.startSplitMigrationParent(ctx, snapshot, req)
 	if err != nil {
 		return nil, err
+	}
+	if checkedGroup != 0 && parent.GroupID != checkedGroup {
+		return nil, grpcStatusError(codes.Aborted, "split source changed during receipt preflight")
 	}
 	job, err := s.newSplitMigrationJob(ctx, snapshot, parent, req)
 	if err != nil {

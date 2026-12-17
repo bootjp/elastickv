@@ -36,25 +36,45 @@ func migrationV4Participants(runtimes []*clusterbootstrap.GroupRuntime, groups m
 	}
 }
 
-func (p appliedV4Participant) matches(id raftbootstrap.Identity, job uint64) bool {
-	return p.id == id && job != 0 && p.group != nil
+func (p appliedV4Participant) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Identity, job uint64) (store.V4PreparedCut, error) {
+	if job == 0 {
+		return store.V4PreparedCut{}, errors.WithStack(store.ErrMigrationOwnership)
+	}
+	var cut store.V4PreparedCut
+	err := p.withAppliedRead(ctx, id, func() error {
+		var err error
+		cut, err = p.reader.ReadV4PreparedCut(ctx, id, job)
+		return errors.WithStack(err)
+	})
+	if err != nil {
+		return store.V4PreparedCut{}, err
+	}
+	return cut, nil
 }
 
-func (p appliedV4Participant) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Identity, job uint64) (store.V4PreparedCut, error) {
+func (p appliedV4Participant) CheckV4AttemptReceipts(ctx context.Context, id raftbootstrap.Identity) error {
+	reader, ok := p.reader.(interface{ CheckV4AttemptReceipts(context.Context) error })
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	return p.withAppliedRead(ctx, id, func() error { return reader.CheckV4AttemptReceipts(ctx) })
+}
+
+func (p appliedV4Participant) withAppliedRead(ctx context.Context, id raftbootstrap.Identity, read func() error) error {
 	engine := p.runtime.SnapshotEngine()
-	if engine == nil || !p.matches(id, job) || p.group.Engine != engine {
-		return store.V4PreparedCut{}, errors.WithStack(store.ErrMigrationOwnership)
+	if engine == nil || p.id != id || p.group == nil || p.group.Engine != engine {
+		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	index, err := p.group.MigrationAppliedBarrier(ctx)
 	if err != nil {
-		return store.V4PreparedCut{}, errors.Wrap(err, "V4 participant applied read")
+		return errors.Wrap(err, "V4 participant applied read")
 	}
 	if index == 0 || p.runtime.SnapshotEngine() != engine {
-		return store.V4PreparedCut{}, errors.WithStack(store.ErrMigrationOwnership)
+		return errors.WithStack(store.ErrMigrationOwnership)
 	}
-	cut, err := p.reader.ReadV4PreparedCut(ctx, id, job)
+	err = read()
 	if err != nil || p.runtime.SnapshotEngine() != engine {
-		return store.V4PreparedCut{}, errors.Join(store.ErrMigrationOwnership, err)
+		return errors.Join(store.ErrMigrationOwnership, err)
 	}
-	return cut, nil
+	return nil
 }

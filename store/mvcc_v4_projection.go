@@ -131,8 +131,8 @@ func (p *v4AliasProjection) selectedRoutes(key []byte, ts uint64) (base, delta b
 	}
 	// A receipt key stores SHA256(primary), not a route key. Neither
 	// selecting it by digest nor silently skipping it proves ownership.
-	if bytes.HasPrefix(key, []byte("!txn|meta|attempt|")) {
-		return false, false, errors.Wrap(ErrMigrationOwnership, "transaction attempt receipt requires verified primary mapping")
+	if bytes.HasPrefix(key, []byte(v4AttemptReceiptPrefix)) {
+		return false, false, errors.WithStack(ErrUnmappedAttemptReceipt)
 	}
 	if p.selectKey == nil {
 		base, delta = p.aliases(key, ts)

@@ -23,6 +23,11 @@ func (b *v4ReadBarrier) LinearizableRead(context.Context) (uint64, error) { retu
 
 type v4CutProbe func()
 
+func (p v4CutProbe) CheckV4AttemptReceipts(context.Context) error {
+	p()
+	return nil
+}
+
 func (p v4CutProbe) ReadV4PreparedCut(context.Context, raftbootstrap.Identity, uint64) (store.V4PreparedCut, error) {
 	p()
 	return store.V4PreparedCut{}, nil
@@ -35,6 +40,7 @@ func TestAppliedV4Participant(t *testing.T) {
 	p := appliedV4Participant{rt, id, v4CutProbe(func() { calls++ }), &kv.ShardGroup{Engine: b}}
 	read := func() error { _, err := p.ReadV4PreparedCut(t.Context(), id, 1); return err }
 	require.Error(t, read())
+	require.ErrorIs(t, p.CheckV4AttemptReceipts(t.Context(), id), store.ErrMigrationOwnership)
 	b.index = 10
 	b.err = context.Canceled
 	require.ErrorIs(t, read(), context.Canceled)
@@ -44,6 +50,10 @@ func TestAppliedV4Participant(t *testing.T) {
 	require.Zero(t, calls)
 	require.NoError(t, read())
 	require.Equal(t, 1, calls)
+	require.NoError(t, p.CheckV4AttemptReceipts(t.Context(), id))
+	require.Equal(t, 2, calls)
 	p.reader = v4CutProbe(func() { rt.Engine = nil })
+	require.ErrorIs(t, p.CheckV4AttemptReceipts(t.Context(), id), store.ErrMigrationOwnership)
+	rt.Engine = b
 	require.ErrorIs(t, read(), store.ErrMigrationOwnership)
 }

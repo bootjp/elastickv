@@ -8,6 +8,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestV4AttemptReceiptPreflight(t *testing.T) {
+	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+		st := openTestMemComparableStore(t, format)
+		ctx := t.Context()
+		for _, sibling := range []string{"!txn|meta|attempt", "!txn|meta|attempt}"} {
+			require.NoError(t, st.PutAt(ctx, []byte(sibling), []byte("neighbor"), 1, 0))
+		}
+		require.NoError(t, st.CheckV4AttemptReceipts(ctx))
+		digest := sha256.Sum256([]byte("outside-child"))
+		key := append([]byte("!txn|meta|attempt|"), digest[:]...)
+		require.NoError(t, st.PutAt(ctx, key, []byte("receipt"), 2, 0))
+		require.ErrorIs(t, st.CheckV4AttemptReceipts(ctx), ErrUnmappedAttemptReceipt)
+		require.NoError(t, st.DeleteAt(ctx, key, 3))
+		require.ErrorIs(t, st.CheckV4AttemptReceipts(ctx), ErrUnmappedAttemptReceipt)
+	}
+}
+
 func TestV4RejectUnmappedAttemptReceipt(t *testing.T) {
 	const timestamp = 10
 	key := sha256.Sum256([]byte("z-list"))

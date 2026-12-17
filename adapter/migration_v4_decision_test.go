@@ -10,7 +10,52 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+type receiptPreflightReader struct {
+	store.V4PreparedReader
+	check func(raftbootstrap.Identity) error
+}
+
+func (r receiptPreflightReader) CheckV4AttemptReceipts(_ context.Context, id raftbootstrap.Identity) error {
+	return r.check(id)
+}
+
+func TestV4SplitReceiptPreflight(t *testing.T) {
+	ctx := t.Context()
+	s := newResplitAcceptanceRuntime(t).server
+	before, err := s.catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	for _, blocked := range []uint64{1, 2} {
+		var checked []uint64
+		WithV4Participants(func(group uint64) (raftbootstrap.Identity, store.V4PreparedReader, error) {
+			id := raftbootstrap.Identity{Group: group, Cluster: raftbootstrap.UUID{1}}
+			return id, receiptPreflightReader{check: func(actual raftbootstrap.Identity) error {
+				require.Equal(t, id, actual)
+				checked = append(checked, group)
+				if group == blocked {
+					return store.ErrUnmappedAttemptReceipt
+				}
+				return nil
+			}}, nil
+		})(s)
+		resp, err := s.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
+			ExpectedCatalogVersion: before.Version, RouteId: 1, SplitKey: []byte("m"), TargetGroupId: 2,
+		})
+		require.Nil(t, resp)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.ErrorContains(t, err, store.ErrUnmappedAttemptReceipt.Error())
+		require.Equal(t, []uint64{1, 2}[:blocked], checked)
+		after, err := s.catalog.Snapshot(ctx)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		jobs, err := s.catalog.ListSplitJobsAt(ctx, after.ReadTS)
+		require.NoError(t, err)
+		require.Empty(t, jobs)
+	}
+}
 
 func TestMigrationV4PrepareCatalog(t *testing.T) {
 	ctx := t.Context()
