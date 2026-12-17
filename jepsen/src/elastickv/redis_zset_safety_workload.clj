@@ -1432,6 +1432,20 @@
   (let [rank (read-checkpoint-priority db remaining)]
     (fn [op] [(rank op) (if (= :info (:type op)) (- (:start op)) 0)])))
 
+(defn- prefer-confirmed-no-op-removals [priority]
+  (fn [db remaining]
+    (let [rank (priority db remaining)]
+      (fn [op]
+        ;; ZREM returned 0 while this member could still be absent. Try it
+        ;; before an optional add can make that reply impossible.
+        [(if (and (= :zrem (:f op))
+                  (= :ok (:type op))
+                  (false? (:removed? op))
+                  (not (contains? db (:member op))))
+           0
+           1)
+         (rank op)]))))
+
 (defn- advance-focused-zset [db remaining [_ op :as candidate]]
   (let [next-op (-> remaining first val)]
     (when (or (not= Long/MAX_VALUE (:end op))
@@ -1455,9 +1469,11 @@
       ;; a later operation even when it does not help the next one.
       (if (and (some #(= Long/MAX_VALUE (:end %)) actions)
                (binding [windows/*candidate-budget* (min budget 50000)]
-                 (true? (windows/serial-witness actions advance-focused-zset :read focused-zset-priority))))
+                 (true? (windows/serial-witness actions advance-focused-zset :read
+                                                (prefer-confirmed-no-op-removals focused-zset-priority)))))
         true
-        (windows/serial-witness actions advance-zset :read zset-search-priority)))))
+        (windows/serial-witness actions advance-zset :read
+                                (prefer-confirmed-no-op-removals zset-search-priority))))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a
