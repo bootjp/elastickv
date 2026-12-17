@@ -310,6 +310,45 @@ func TestProtectedAppendBatchRevalidatesEveryAdmission(t *testing.T) {
 	}
 }
 
+func TestProtectedAppendBatchACKCapacity(t *testing.T) {
+	for _, lanes := range []bool{false, true} {
+		for _, free := range []int{1, 2} {
+			t.Run(fmt.Sprintf("lanes=%t/free=%d", lanes, free), func(t *testing.T) {
+				e, _, client := appendBatchFixture(t)
+				e.dispatcherLanesEnabled = lanes
+				queue := make(chan dispatchRequest, 4)
+				if lanes {
+					e.peerDispatchers[2].replication = queue
+				} else {
+					e.peerDispatchers[2].normal = queue
+				}
+				occupied := cap(queue) - free
+				for range occupied {
+					queue <- dispatchRequest{}
+				}
+				for index := uint64(2); index <= 4; index++ {
+					enqueueBatchAppend(t, client, index, nil)
+				}
+				ok, err := e.handleBlockingEvent(nil)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.NoError(t, e.drainReady())
+				require.Len(t, e.protectedStepCh, 3-free)
+				require.Len(t, queue, cap(queue))
+				for range occupied {
+					<-queue
+				}
+				for i := range free {
+					ack := <-queue
+					require.Equal(t, raftpb.MsgAppResp, ack.msg.GetType())
+					require.EqualValues(t, 2+i, ack.msg.GetIndex())
+					require.NoError(t, ack.Close())
+				}
+			})
+		}
+	}
+}
+
 func TestProtectedAppendBatchMessageBound(t *testing.T) {
 	e, _, client := appendBatchFixture(t)
 	e.protectedStepCh = make(chan protectedStep, 64)

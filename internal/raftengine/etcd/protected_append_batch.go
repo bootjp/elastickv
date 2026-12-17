@@ -22,10 +22,11 @@ type protectedAppendCursor struct {
 	term, leader, commit, configuration, generation uint64
 	index, logTerm, cutover                         uint64
 	messages, entries, bytes                        int
+	messageLimit                                    int
 }
 
 func (cursor protectedAppendCursor) full() bool {
-	return cursor.messages >= protectedAppendBatchMessages || cursor.entries >= protectedAppendBatchEntries || cursor.bytes >= protectedAppendBatchBytes
+	return cursor.messages >= cursor.messageLimit || cursor.entries >= protectedAppendBatchEntries || cursor.bytes >= protectedAppendBatchBytes
 }
 
 // Only already-waiting extensions share a Ready. Admission remains per message;
@@ -64,13 +65,14 @@ func (e *Engine) canContinueProtectedAppendBatch(cursor protectedAppendCursor, r
 
 func (e *Engine) beginProtectedAppendBatch(request protectedStep, tick <-chan time.Time) (protectedAppendCursor, raftengine.AppendBatchClassifier, bool) {
 	classifier, ok := e.fsm.(raftengine.AppendBatchClassifier)
-	if !ok || !e.protectedAppendRuntimeReady(request) || e.rawNode.HasReady() || e.protectedAppendPriorityPending(tick) {
+	if !ok || !e.protectedAppendRuntimeReady(request) || e.protectedAppendPriorityPending(tick) {
 		return protectedAppendCursor{}, nil, false
 	}
 	basic := e.rawNode.BasicStatus()
 	cursor := protectedAppendCursor{term: basic.GetTerm(), leader: basic.Lead, commit: basic.GetCommit(),
 		configuration: e.currentConfigIndex(), generation: request.receipt.LocalGeneration(), cutover: e.raftCutoverIndex()}
-	if !e.protectedAppendStateMatches(cursor) {
+	cursor.messageLimit = e.protectedAppendMessageLimit(cursor.leader)
+	if cursor.messageLimit < 2 || !e.protectedAppendStateMatches(cursor) {
 		return protectedAppendCursor{}, nil, false
 	}
 	var err error
@@ -89,9 +91,21 @@ func (e *Engine) beginProtectedAppendBatch(request protectedStep, tick <-chan ti
 	return next, classifier, true
 }
 
+// Each accepted append produces one MsgAppResp after WAL sync. Only the
+// event loop enqueues, so workers can only increase the available space
+// between this sample and dispatch of the shared Ready.
+func (e *Engine) protectedAppendMessageLimit(leader uint64) int {
+	peer := e.peerDispatchers[leader]
+	if peer == nil {
+		return 0
+	}
+	lane := e.selectDispatchLane(peer, raftpb.MsgAppResp)
+	return min(protectedAppendBatchMessages, cap(lane)-len(lane))
+}
+
 func (e *Engine) protectedAppendRuntimeReady(request protectedStep) bool {
 	return len(e.protectedStepCh) != 0 && e.storagePipeline == nil && e.rawNode != nil && e.storage != nil &&
-		e.raftCutoverIndex != nil && request.receipt != nil && e.nativeAdmission != nil
+		e.raftCutoverIndex != nil && request.receipt != nil && e.nativeAdmission != nil && !e.rawNode.HasReady()
 }
 
 func (e *Engine) protectedAppendStateMatches(cursor protectedAppendCursor) bool {
