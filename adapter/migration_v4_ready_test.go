@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func readyCatalogFixture(t *testing.T) (*DistributionServer, *ownershipCatalogCoordinator, store.V4PrepareDecision) {
+func readyCatalogFixture(t *testing.T) (*DistributionServer, *ownershipCatalogCoordinator, store.V4PrepareDecision, distribution.SplitJob) {
 	t.Helper()
 	p := v4OpenFixture(t)
 	p.Job.V4Attempt = [32]byte{1}
@@ -41,22 +41,26 @@ func readyCatalogFixture(t *testing.T) (*DistributionServer, *ownershipCatalogCo
 	require.NoError(t, db.PutAt(ctx, distribution.CatalogVersionKey(), distribution.EncodeCatalogVersion(d.CatalogVersion), 3, 0))
 	require.NoError(t, db.PutAt(ctx, distribution.CatalogV4PrepareKey(d.JobID), pair, 4, 0))
 	coord := &ownershipCatalogCoordinator{distributionCoordinatorStub: newDistributionCoordinatorStub(db, true)}
-	return &DistributionServer{catalog: distribution.NewCatalogStore(db), coordinator: coord, readTracker: kv.NewActiveTimestampTracker()}, coord, d
+	return &DistributionServer{catalog: distribution.NewCatalogStore(db), coordinator: coord, readTracker: kv.NewActiveTimestampTracker()}, coord, d, p.Job
 }
 
 func TestRecordV4ReadyRetries(t *testing.T) {
-	s, coord, d := readyCatalogFixture(t)
+	s, coord, d, job := readyCatalogFixture(t)
 	ctx := t.Context()
 	digest := [32]byte{3}
 	conflict := distribution.ErrCatalogSplitJobConflict
-	require.ErrorIs(t, s.recordV4Ready(ctx, d, [32]byte{}), conflict)
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, d, [32]byte{}), conflict)
+	changed := job
+	changed.BracketProgress = nil
+	require.NotEmpty(t, job.BracketProgress)
+	require.ErrorIs(t, s.recordV4Ready(ctx, changed, d, digest), conflict)
 	stale := d
 	stale.PairDigest[1]++
-	require.ErrorIs(t, s.recordV4Ready(ctx, stale, digest), conflict)
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, stale, digest), conflict)
 	require.Zero(t, coord.dispatchCalls)
 	const start uint64 = 20
 	coord.timestampNext = start
-	require.NoError(t, s.recordV4Ready(ctx, d, digest))
+	require.NoError(t, s.recordV4Ready(ctx, job, d, digest))
 	key := distribution.CatalogV4ReadyKey(d.JobID)
 	pairKey := distribution.CatalogV4PrepareKey(d.JobID)
 	require.Equal(t, start, coord.lastStartTS)
@@ -70,16 +74,16 @@ func TestRecordV4ReadyRetries(t *testing.T) {
 	value, err := coord.store.GetAt(ctx, key, ts)
 	require.NoError(t, err)
 	require.Equal(t, append(expected, digest[:]...), value)
-	require.NoError(t, s.recordV4Ready(ctx, d, digest))
-	require.ErrorIs(t, s.recordV4Ready(ctx, d, [32]byte{4}), conflict)
-	require.ErrorIs(t, s.recordV4Ready(ctx, stale, digest), conflict)
+	require.NoError(t, s.recordV4Ready(ctx, job, d, digest))
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, d, [32]byte{4}), conflict)
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, stale, digest), conflict)
 	require.NoError(t, coord.store.PutAt(ctx, distribution.CatalogVersionKey(), distribution.EncodeCatalogVersion(d.CatalogVersion+1), ts+1, 0))
-	require.ErrorIs(t, s.recordV4Ready(ctx, d, digest), conflict)
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, d, digest), conflict)
 	require.Equal(t, 1, coord.dispatchCalls)
 }
 
 func TestRecordV4ReadyConcurrentWitness(t *testing.T) {
-	s, coord, d := readyCatalogFixture(t)
+	s, coord, d, job := readyCatalogFixture(t)
 	key := distribution.CatalogV4ReadyKey(d.JobID)
 	other := []byte("conflicting witness")
 	coord.timestampNext = 20
@@ -88,8 +92,8 @@ func TestRecordV4ReadyConcurrentWitness(t *testing.T) {
 		return db.PutAt(ctx, key, other, coord.lastCommitTS-1, 0)
 	}
 	ctx := t.Context()
-	require.ErrorIs(t, s.recordV4Ready(ctx, d, [32]byte{3}), store.ErrWriteConflict)
-	require.ErrorIs(t, s.recordV4Ready(ctx, d, [32]byte{3}), distribution.ErrCatalogSplitJobConflict)
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, d, [32]byte{3}), store.ErrWriteConflict)
+	require.ErrorIs(t, s.recordV4Ready(ctx, job, d, [32]byte{3}), distribution.ErrCatalogSplitJobConflict)
 	value, err := coord.store.GetAt(ctx, key, coord.store.LastCommitTS())
 	require.NoError(t, err)
 	require.Equal(t, other, value)

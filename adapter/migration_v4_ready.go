@@ -10,12 +10,15 @@ import (
 )
 
 // recordV4Ready records the caller's verified terminal chain digest at the root.
-func (s *DistributionServer) recordV4Ready(ctx context.Context, d store.V4PrepareDecision, digest [32]byte) error {
+func (s *DistributionServer) recordV4Ready(ctx context.Context, verified distribution.SplitJob, d store.V4PrepareDecision, digest [32]byte) error {
 	cut, release, err := s.committedV4PrepareCut(ctx, d.JobID)
 	if err != nil {
 		return err
 	}
 	defer release()
+	if !distribution.SplitJobsEquivalent(verified, cut.Job) {
+		return errors.WithStack(distribution.ErrCatalogSplitJobConflict)
+	}
 	value, err := s.catalog.V4ReadyValue(ctx, cut, d, digest)
 	if err != nil || value == nil {
 		return errors.WithStack(err)

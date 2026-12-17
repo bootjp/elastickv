@@ -23,6 +23,8 @@ func (b *v4ReadBarrier) LinearizableRead(context.Context) (uint64, error) { retu
 
 type v4CutProbe func()
 
+func (p v4CutProbe) CheckV4SplitActivation(context.Context, raftbootstrap.Identity) error { return nil }
+
 func (p v4CutProbe) CheckV4AttemptReceipts(context.Context) error {
 	p()
 	return nil
@@ -32,6 +34,15 @@ func (p v4CutProbe) ReadV4PreparedCut(context.Context, raftbootstrap.Identity, u
 	p()
 	return store.V4PreparedCut{}, nil
 }
+func TestV4RejectsUnprotectedRuntime(t *testing.T) {
+	rt := &noderuntime.GroupRuntime{Spec: noderuntime.GroupSpec{ID: 1}}
+	resolve := migrationV4Participants([]*clusterbootstrap.GroupRuntime{{GroupRuntime: rt}}, nil)
+	id, reader, err := resolve(1)
+	require.ErrorIs(t, err, store.ErrNotSupported)
+	require.Zero(t, id)
+	require.Nil(t, reader)
+}
+
 func TestAppliedV4Participant(t *testing.T) {
 	b := &v4ReadBarrier{}
 	rt := &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Engine: b}}

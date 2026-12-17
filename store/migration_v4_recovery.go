@@ -23,6 +23,10 @@ type V4PreparedReader interface {
 	ReadV4PreparedCut(context.Context, raftbootstrap.Identity, uint64) (V4PreparedCut, error)
 }
 
+type V4TerminalReader interface {
+	ReadV4TerminalCut(context.Context, raftbootstrap.Identity, uint64, []uint64) (V4PreparedCut, error)
+}
+
 type v4PinnedMetadata struct {
 	store *pebbleStore
 	view  pebble.Reader
@@ -48,19 +52,68 @@ func (m v4PinnedMetadata) ReadRaftControlMetadata(ctx context.Context, key []byt
 
 // Read every local predicate from the same generation and sequence number.
 // Do not retain a database lock or snapshot across the other group's read.
-func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Identity, job uint64) (cut V4PreparedCut, err error) {
+func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Identity, job uint64) (V4PreparedCut, error) {
+	return s.readV4Cut(ctx, id, job, nil)
+}
+
+func (s *pebbleStore) ReadV4TerminalCut(ctx context.Context, id raftbootstrap.Identity, job uint64, brackets []uint64) (V4PreparedCut, error) {
+	if len(brackets) == 0 {
+		return V4PreparedCut{}, errV4ParticipantEvidence
+	}
+	return s.readV4Cut(ctx, id, job, brackets)
+}
+
+// The live DB passed full image validation on open or replacement. Verify
+// activation and policy on this exact snapshot without copying unrelated jobs.
+func (s *pebbleStore) liveV4Record(view *pebble.Snapshot, id raftbootstrap.Identity) (RouteActivationRecord, error) {
+	r, err := s.routeRecord(view)
+	if err != nil || r.Entry.Index == 0 || r.Entry.Group != id.Group || r.Entry.Lineage != id.Cluster {
+		return RouteActivationRecord{}, errors.Join(errV4ParticipantEvidence, err)
+	}
+	applied, err := s.routeAppliedIndex(view)
+	if err != nil {
+		return RouteActivationRecord{}, err
+	}
+	if err := s.verifyRouteRecord(view, r, applied); err != nil {
+		return RouteActivationRecord{}, err
+	}
+	if err := s.verifyReaderPolicies(view, r, applied); err != nil {
+		return RouteActivationRecord{}, err
+	}
+	return r, nil
+}
+
+// CheckV4SplitActivation is a local veto, not an authorization to transfer.
+func (s *pebbleStore) CheckV4SplitActivation(ctx context.Context, id raftbootstrap.Identity) (err error) {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := s.lockOpenDB(); err != nil {
+		return err
+	}
+	defer s.dbMu.RUnlock()
+	view := s.db.NewSnapshot()
+	defer func() { err = errors.Join(err, view.Close()) }()
+	record, err := s.liveV4Record(view, id)
+	if err != nil || !record.DedicatedControl {
+		return errors.Join(ErrNotSupported, err)
+	}
+	return errors.WithStack(ctx.Err())
+}
+
+func (s *pebbleStore) readV4Cut(ctx context.Context, id raftbootstrap.Identity, job uint64, brackets []uint64) (cut V4PreparedCut, err error) {
+	if err := ctx.Err(); err != nil {
+		return cut, errors.WithStack(err)
+	}
 	if err := s.lockOpenDB(); err != nil {
 		return cut, err
 	}
 	defer s.dbMu.RUnlock()
 	view := s.db.NewSnapshot()
 	defer func() { err = errors.Join(err, view.Close()) }()
-	if err := s.verifyMigrationReaderFloor(view); err != nil {
+	record, err := s.liveV4Record(view, id)
+	if err != nil {
 		return cut, err
-	}
-	record, err := s.routeRecord(view)
-	if err != nil || record.Entry.Index == 0 {
-		return cut, errors.Join(errV4ParticipantEvidence, err)
 	}
 	meta, err := readPebbleMetadata(formattedSnapshotMetadata{view, s.keys})
 	if err != nil {
@@ -74,8 +127,11 @@ func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Id
 	if err != nil {
 		return V4PreparedCut{}, err
 	}
-	if record.DedicatedControl {
-		cut.transfer, err = s.readV4TransferRows(ctx, view, job)
+	if len(brackets) > 0 {
+		if !record.DedicatedControl {
+			return V4PreparedCut{}, errV4ParticipantEvidence
+		}
+		cut.transfer, err = s.readV4TransferRows(ctx, view, job, cut.participant.receipt.Prepare.Role, brackets)
 		if err != nil {
 			return V4PreparedCut{}, err
 		}

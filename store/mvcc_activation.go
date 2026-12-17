@@ -316,6 +316,13 @@ func (s *pebbleStore) verifyMigrationReaderFloor(db pebble.Reader) (err error) {
 			return err
 		}
 	}
+	// Recount a durable image at open and replacement. Indexed writers
+	// account for subsequent changes in the same batch as the mutation.
+	if _, applying := db.(*pebble.Batch); r.DedicatedControl && !applying {
+		if err := s.verifyNativeV4Controls(db); err != nil {
+			return err
+		}
+	}
 	return s.verifyReaderPolicies(db, r, applied)
 }
 

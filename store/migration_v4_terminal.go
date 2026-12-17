@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
@@ -13,16 +12,31 @@ import (
 
 // Never mix transfer observations with a different PREPARE or owner cut.
 // Only control rows are retained, not the bulk page or directory namespaces.
-func (s *pebbleStore) readV4TransferRows(ctx context.Context, view pebble.Reader, job uint64) (map[string][]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
+func (s *pebbleStore) readV4TransferRows(ctx context.Context, view pebble.Reader, job uint64, role string, brackets []uint64) (map[string][]byte, error) {
+	kinds := "x"
+	if role == v4TargetRole {
+		kinds = "hldns"
 	}
-	prefix := binary.BigEndian.AppendUint64([]byte("migration-v4/"), job)
-	start, end := s.v4Bounds(string(prefix))
 	rows := make(map[string][]byte)
-	budget := newV4ControlBudget()
-	if err := s.readNativeV4ControlRange(view, start, end, &budget, rows); err != nil {
-		return nil, err
+	for _, bracket := range brackets {
+		if bracket == 0 {
+			return nil, errV4ParticipantEvidence
+		}
+		prefix := v4JobKey(&v4.JobHeader{JobID: job, BracketID: bracket})
+		for i := range len(kinds) {
+			if err := ctx.Err(); err != nil {
+				return nil, errors.WithStack(err)
+			}
+			key := string(v4MetadataKey(prefix, kinds[i], 0))
+			value, err := s.readMigrationControl(view, key)
+			if errors.Is(err, pebble.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			rows[key] = value
+		}
 	}
 	return rows, errors.WithStack(ctx.Err())
 }

@@ -52,12 +52,37 @@ func (p appliedV4Participant) ReadV4PreparedCut(ctx context.Context, id raftboot
 	return cut, nil
 }
 
+func (p appliedV4Participant) ReadV4TerminalCut(ctx context.Context, id raftbootstrap.Identity, job uint64, brackets []uint64) (store.V4PreparedCut, error) {
+	reader, ok := p.reader.(store.V4TerminalReader)
+	if !ok || job == 0 || len(brackets) == 0 {
+		return store.V4PreparedCut{}, errors.WithStack(store.ErrNotSupported)
+	}
+	var cut store.V4PreparedCut
+	err := p.withAppliedRead(ctx, id, func() error {
+		var err error
+		cut, err = reader.ReadV4TerminalCut(ctx, id, job, brackets)
+		return errors.WithStack(err)
+	})
+	if err != nil {
+		return store.V4PreparedCut{}, err
+	}
+	return cut, nil
+}
+
 func (p appliedV4Participant) CheckV4AttemptReceipts(ctx context.Context, id raftbootstrap.Identity) error {
-	reader, ok := p.reader.(interface{ CheckV4AttemptReceipts(context.Context) error })
+	reader, ok := p.reader.(interface {
+		CheckV4AttemptReceipts(context.Context) error
+		CheckV4SplitActivation(context.Context, raftbootstrap.Identity) error
+	})
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return p.withAppliedRead(ctx, id, func() error { return reader.CheckV4AttemptReceipts(ctx) })
+	return p.withAppliedRead(ctx, id, func() error {
+		if err := reader.CheckV4SplitActivation(ctx, id); err != nil {
+			return errors.WithStack(err)
+		}
+		return reader.CheckV4AttemptReceipts(ctx)
+	})
 }
 
 func (p appliedV4Participant) withAppliedRead(ctx context.Context, id raftbootstrap.Identity, read func() error) error {

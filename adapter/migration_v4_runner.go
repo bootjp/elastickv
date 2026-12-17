@@ -42,7 +42,7 @@ func (s *DistributionServer) preflightSplitStart(ctx context.Context, req *pb.St
 				return 0, grpcStatusErrorf(codes.FailedPrecondition, "group %d: %v", group, store.ErrUnmappedAttemptReceipt)
 			}
 			if errors.Is(err, store.ErrNotSupported) {
-				return 0, grpcStatusErrorf(codes.FailedPrecondition, "group %d lacks V4 receipt verification: %v", group, store.ErrLegacyAliasMigration)
+				return 0, grpcStatusErrorf(codes.FailedPrecondition, "group %d lacks V4 receipt verification (protected Raft and active V11 required): %v", group, store.ErrLegacyAliasMigration)
 			}
 			return 0, grpcStatusErrorf(codes.Unavailable, "cannot verify migration receipts for group %d: %v", group, err)
 		}
@@ -149,6 +149,16 @@ func (s *DistributionServer) reconcileV4Prepare(ctx context.Context, job distrib
 	return nil
 }
 
+func (s *DistributionServer) terminalCut(ctx context.Context, id raftbootstrap.Identity, job uint64, brackets []uint64) (store.V4PreparedCut, error) {
+	current, reader, err := s.v4Participant(id.Group)
+	terminal, ok := reader.(store.V4TerminalReader)
+	if err != nil || !ok || current != id {
+		return store.V4PreparedCut{}, errors.Join(errV4Authority, err)
+	}
+	cut, err := terminal.ReadV4TerminalCut(ctx, id, job, brackets)
+	return cut, errors.Wrapf(err, "read V4 terminal state for group %d", id.Group)
+}
+
 // The two cuts come from independent applied barriers. Record only a complete,
 // ordered manifest; missing terminal state is retryable, never an empty bracket.
 func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distribution.V4PrepareCut, source, target store.V4PreparedCut) error {
@@ -157,11 +167,29 @@ func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distributio
 	if err != nil {
 		return err
 	}
+	brackets := make([]uint64, len(plan))
+	for i, descriptor := range plan {
+		brackets[i] = migrationwire.DomainJobHeader(descriptor.header).BracketID
+	}
+	source, err = s.terminalCut(ctx, d.Source, d.JobID, brackets)
+	if err != nil {
+		return err
+	}
+	target, err = s.terminalCut(ctx, d.Target, d.JobID, brackets)
+	if err != nil {
+		return err
+	}
+	if _, err := preparedTransferPlan(c, d, source, target); err != nil {
+		return err
+	}
 	hash := sha256.New()
 	hash.Write([]byte("elastickv/migration/v4/ready/v1\x00"))
 	hash.Write(d.PairDigest[:])
 	hash.Write(d.Manifest[:])
 	for _, descriptor := range plan {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
 		header := migrationwire.DomainJobHeader(descriptor.header)
 		digest, err := d.V4TerminalDigest(source, target, migrationwire.Codec{}, header)
 		if err != nil {
@@ -169,5 +197,5 @@ func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distributio
 		}
 		hash.Write(digest[:])
 	}
-	return s.recordV4Ready(ctx, d, [32]byte(hash.Sum(nil)))
+	return s.recordV4Ready(ctx, c.Job, d, [32]byte(hash.Sum(nil)))
 }

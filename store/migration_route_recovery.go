@@ -131,15 +131,7 @@ func (s *pebbleStore) verifyRouteRecord(db pebble.Reader, r RouteActivationRecor
 	if err := r.VerifyCut(logical, inventory, index); err != nil {
 		return err
 	}
-	if err := s.verifyRouteEpoch(db); err != nil {
-		return err
-	}
-	// Indexed entry reads see the apply batch. Its writers account for
-	// changes incrementally. Only recount an image on a durable reader.
-	if _, applying := db.(*pebble.Batch); r.DedicatedControl && !applying {
-		return s.verifyNativeV4Controls(db)
-	}
-	return nil
+	return s.verifyRouteEpoch(db)
 }
 
 func (s *pebbleStore) routeAppliedIndex(db pebble.Reader) (uint64, error) {

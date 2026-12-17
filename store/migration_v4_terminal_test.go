@@ -29,10 +29,24 @@ func terminalV4Participant(t *testing.T, role string) (*pebbleStore, v4Participa
 	return db, p
 }
 
+func TestV4SplitActivationRejectsLegacyLayout(t *testing.T) {
+	f := openParticipantFixture(t, "pebble", t.TempDir(), v4SourceRole)
+	db, ok := f.MVCCStore.(*pebbleStore)
+	require.True(t, ok)
+	ctx := t.Context()
+	require.ErrorIs(t, db.CheckV4SplitActivation(ctx, fixtureParticipantIdentity(v4SourceRole)), ErrNotSupported)
+	p, _ := f.seedLayout(t, v4SourceRole, 5, false)
+	require.ErrorIs(t, db.CheckV4SplitActivation(ctx, p.Source), ErrNotSupported)
+}
+
 func TestV4TerminalDigest(t *testing.T) {
 	ctx := t.Context()
 	src, p := terminalV4Participant(t, v4SourceRole)
 	dst, q := terminalV4Participant(t, v4TargetRole)
+	require.NoError(t, src.CheckV4SplitActivation(ctx, p.Source))
+	require.ErrorIs(t, src.CheckV4SplitActivation(ctx, q.Target), ErrNotSupported)
+	require.NoError(t, dst.CheckV4SplitActivation(ctx, q.Target))
+	require.ErrorIs(t, dst.CheckV4SplitActivation(ctx, p.Source), ErrNotSupported)
 	left, err := src.ReadV4PreparedCut(ctx, p.Source, p.JobID)
 	require.NoError(t, err)
 	right, err := dst.ReadV4PreparedCut(ctx, q.Target, q.JobID)
@@ -72,6 +86,10 @@ func TestV4TerminalDigest(t *testing.T) {
 	}))
 	left, err = src.ReadV4PreparedCut(ctx, p.Source, p.JobID)
 	require.NoError(t, err)
+	require.Nil(t, left.transfer)
+	brackets := []uint64{h.BracketID}
+	left, err = src.ReadV4TerminalCut(ctx, p.Source, p.JobID, brackets)
+	require.NoError(t, err)
 	_, err = d.V4TerminalDigest(left, right, testV4Codec, h)
 	require.Error(t, err)
 	apply := func(index uint64, fn func(*MigrationV4Transfer) error) {
@@ -92,12 +110,12 @@ func TestV4TerminalDigest(t *testing.T) {
 		_, err := tr.StagePage(page, evidence[1].Digest)
 		return err
 	})
-	right, err = dst.ReadV4PreparedCut(ctx, q.Target, q.JobID)
+	right, err = dst.ReadV4TerminalCut(ctx, q.Target, q.JobID, brackets)
 	require.NoError(t, err)
 	_, err = d.V4TerminalDigest(left, right, testV4Codec, h)
 	require.Error(t, err)
 	apply(16, func(tr *MigrationV4Transfer) error { return tr.StageSeal(seal) })
-	right, err = dst.ReadV4PreparedCut(ctx, q.Target, q.JobID)
+	right, err = dst.ReadV4TerminalCut(ctx, q.Target, q.JobID, brackets)
 	require.NoError(t, err)
 	digest, err := d.V4TerminalDigest(left, right, testV4Codec, h)
 	require.NoError(t, err)
