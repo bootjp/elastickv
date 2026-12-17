@@ -36,6 +36,9 @@ type v4ParticipantFence struct {
 	OwnershipGeneration                                string
 	Cut                                                uint64
 	Profile                                            MigrationV4PageLimits
+	// Set only by replicated fence evidence. Legacy receipts remain readable
+	// but cannot authorize transfer without an explicit lock bracket.
+	DrainedBracketID uint64 `json:",omitempty"`
 }
 
 type v4ParticipantPrepare struct {

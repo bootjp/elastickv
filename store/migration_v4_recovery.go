@@ -13,7 +13,10 @@ import (
 
 // V4PreparedCut is a local observation, not a decision or promotion grant.
 // The catalog must compare the pair digest against its replicated decision.
-type V4PreparedCut struct{ participant v4SnapshotParticipant }
+type V4PreparedCut struct {
+	participant v4SnapshotParticipant
+	sourceOwner v4SourceOwnerObservation
+}
 
 type V4PreparedReader interface {
 	ReadV4PreparedCut(context.Context, raftbootstrap.Identity, uint64) (V4PreparedCut, error)
@@ -66,7 +69,8 @@ func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Id
 	if err != nil {
 		return V4PreparedCut{}, err
 	}
-	if err := s.verifyV4SourceOwner(view, cut.participant.receipt); err != nil {
+	cut.sourceOwner, err = s.readV4SourceOwner(view, cut.participant.receipt)
+	if err != nil {
 		return V4PreparedCut{}, err
 	}
 	return cut, nil
@@ -222,4 +226,16 @@ func (c V4PreparedCut) recoveredHold() MVCCHistoryHold {
 	h := c.participant.receipt.Prepare.Hold
 	h.Start, h.End = bytes.Clone(h.Start), bytes.Clone(h.End)
 	return h
+}
+
+// VerifyV4SourcePartition checks the decision's source fence and the write
+// floor of the owner observed in this cut. The caller must verify PairDigest
+// against both receipts separately.
+func (c V4PreparedCut) VerifyV4SourcePartition(d V4PrepareDecision, minWriteTSExclusive uint64) error {
+	p := c.participant.receipt.Prepare
+	if !c.sourceOwner.present || c.sourceOwner.minWriteTSExclusive != minWriteTSExclusive ||
+		p.Role != v4SourceRole || !d.Valid() || p.JobID != d.JobID || p.Attempt != d.Attempt || !d.matches(p.v4ParticipantFence) {
+		return errV4ParticipantEvidence
+	}
+	return nil
 }

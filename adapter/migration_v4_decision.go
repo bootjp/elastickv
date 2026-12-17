@@ -50,8 +50,14 @@ func (s *DistributionServer) RecordV4PreparePair(ctx context.Context, job uint64
 	}
 	defer release()
 	op, err := preparePairOperation(c, d)
-	if err != nil || op == nil {
+	if err != nil {
 		return err
+	}
+	if _, err := preparedTransferPlan(c, d, source, target); err != nil {
+		return err
+	}
+	if op == nil {
+		return nil
 	}
 	_, err = s.coordinator.Dispatch(ctx, op)
 	return errors.Wrap(err, "record migration prepare pair")

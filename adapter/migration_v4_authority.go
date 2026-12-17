@@ -83,12 +83,18 @@ func deriveMigrationV4Descriptor(p *migrationV4OpenProof, bracketID uint64) (*mi
 	if err != nil {
 		return nil, err
 	}
-	j, r, o, receipt := p.Job, p.Route, p.Owner, p.Binding
+	return p.buildDescriptor(bracket, hash)
+}
+
+// buildDescriptor is shared by ledger ownership and the newer partition
+// witness. Both callers verify ownership and the complete schedule first.
+func (p *migrationV4OpenProof) buildDescriptor(bracket distribution.MigrationBracket, hash []byte) (*migrationV4Descriptor, error) {
+	j, r, receipt := p.Job, p.Route, p.Binding
 	h := &pb.MigrationV4JobHeader{
-		JobId: j.JobID, BracketId: bracketID, SourceGroupId: j.SourceGroupID, TargetGroupId: j.TargetGroupID,
+		JobId: j.JobID, BracketId: bracket.BracketID, SourceGroupId: j.SourceGroupID, TargetGroupId: j.TargetGroupID,
 		SourceLineage: bytes.Clone(p.SourceHold.Source.Lineage[:]), TargetLineage: bytes.Clone(p.TargetHold.Source.Lineage[:]),
 		SourceConfigurationIndex: p.SourceHold.ConfigurationIndex, TargetConfigurationIndex: p.TargetHold.ConfigurationIndex,
-		OwnershipGeneration: o.Generation, RouteStart: bytes.Clone(r.Start), RouteEnd: bytes.Clone(r.End),
+		OwnershipGeneration: receipt.Generation, RouteStart: bytes.Clone(r.Start), RouteEnd: bytes.Clone(r.End),
 		PhysicalStart: bracket.Start, PhysicalEnd: bracket.End, SourceHoldId: bytes.Clone(receipt.SourceHoldID),
 		TargetHoldId: bytes.Clone(receipt.TargetHoldID), HistoryFloor: p.SourceHold.Floor, FencedCut: p.Binding.Cut,
 	}
@@ -186,36 +192,58 @@ func (p *migrationV4OpenProof) plannedBracket(bracketID uint64) (distribution.Mi
 	if manifest.Digest() != p.Binding.ManifestDigest {
 		return distribution.MigrationBracket{}, errV4Authority
 	}
-	return p.scheduledBracket(manifest, bracketID)
+	brackets, err := p.scheduledExports(manifest.Entries())
+	if err != nil {
+		return distribution.MigrationBracket{}, err
+	}
+	for _, b := range brackets {
+		if b.BracketID == bracketID {
+			return b, nil
+		}
+	}
+	return distribution.MigrationBracket{}, errV4Authority
 }
 
-func (p *migrationV4OpenProof) scheduledBracket(manifest distribution.MigrationV4Manifest, bracketID uint64) (distribution.MigrationBracket, error) {
+func (p *migrationV4OpenProof) scheduledExports(entries []distribution.MigrationV4ManifestEntry) ([]distribution.MigrationBracket, error) {
 	checkpoints := p.Job.BracketProgress
 	index := 0
-	var bracket distribution.MigrationBracket
-	for _, entry := range manifest.Entries() {
+	var brackets []distribution.MigrationBracket
+	var drained bool
+	for _, entry := range entries {
 		b := entry.MigrationBracket
-		if entry.Disposition == distribution.MigrationV4DrainedLocks {
-			if p.Binding.DrainedBracketID != b.BracketID {
-				return distribution.MigrationBracket{}, errV4Authority
+		switch entry.Disposition {
+		case distribution.MigrationV4DrainedLocks:
+			if !p.validLockBracket(b, drained) {
+				return nil, errV4Authority
 			}
+			drained = true
 			continue
+		case distribution.MigrationV4Export:
+			brackets = append(brackets, b)
+		case distribution.MigrationV4ResolverExcluded:
+		default:
+			return nil, errV4Authority
 		}
-		if index >= len(checkpoints) || !migrationV4CheckpointMatches(checkpoints[index], b) {
-			return distribution.MigrationBracket{}, errV4Authority
-		}
-		if b.BracketID == bracketID && entry.Disposition == distribution.MigrationV4Export {
-			bracket = b
+		if !matchesV4CheckpointAt(checkpoints, index, b) {
+			return nil, errV4Authority
 		}
 		index++
 	}
-	if index != len(checkpoints) || bracket.BracketID == 0 {
-		return distribution.MigrationBracket{}, errV4Authority
+	if index != len(checkpoints) || !drained {
+		return nil, errV4Authority
 	}
-	return bracket, nil
+	return brackets, nil
 }
 
-func migrationV4CheckpointMatches(p distribution.SplitJobBracketProgress, b distribution.MigrationBracket) bool {
+func (p *migrationV4OpenProof) validLockBracket(b distribution.MigrationBracket, seen bool) bool {
+	return !seen && b.BracketID != 0 && p.Binding.DrainedBracketID == b.BracketID && b.Family == distribution.MigrationFamilyTxnLock
+}
+
+func matchesV4CheckpointAt(checkpoints []distribution.SplitJobBracketProgress, index int, b distribution.MigrationBracket) bool {
+	if index >= len(checkpoints) {
+		return false
+	}
+	p := checkpoints[index]
 	return p.BracketID == b.BracketID && p.Family == b.Family && p.ExportPhase == distribution.SplitJobExportPhaseDeltaCopy
 }
 
