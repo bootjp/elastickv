@@ -47,7 +47,17 @@ func (s *DistributionServer) preflightSplitStart(ctx context.Context, req *pb.St
 			return 0, grpcStatusErrorf(codes.Unavailable, "cannot verify migration receipts for group %d: %v", group, err)
 		}
 	}
+	if err := s.checkV4InitialFleet(ctx, snapshot, parent.GroupID, req.GetTargetGroupId()); err != nil {
+		return 0, v4FleetError(err)
+	}
 	return parent.GroupID, nil
+}
+
+func v4FleetError(err error) error {
+	if errors.Is(err, errV4Authority) || errors.Is(err, store.ErrMigrationDrainEvidenceUnavailable) || errors.Is(err, store.ErrNotSupported) {
+		return grpcStatusErrorf(codes.FailedPrecondition, "V11 fleet activation required: %v", err)
+	}
+	return grpcStatusErrorf(codes.Unavailable, "cannot verify V11 fleet activation: %v", err)
 }
 
 func (s *DistributionServer) checkSplitReceiptGroup(ctx context.Context, group uint64) error {

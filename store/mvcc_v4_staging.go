@@ -234,7 +234,10 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 			return err
 		}
 	}
-	return s.persistPage(ctx, st, page, raw, sourceDigest, count, first, limits)
+	if err := s.persistPage(ctx, st, page, raw, sourceDigest, count, first, limits); err != nil {
+		return err
+	}
+	return s.stageTargetSealProgress(ctx, st, page, sourceDigest, limits)
 }
 
 func (s *v4Staging) persistPage(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, raw []byte, sourceDigest [sha256.Size]byte, count uint64, first bool, limits MigrationV4PageLimits) error {

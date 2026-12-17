@@ -5,6 +5,7 @@ import (
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
@@ -16,6 +17,32 @@ type appliedV4Participant struct {
 	id      raftbootstrap.Identity
 	reader  store.V4PreparedReader
 	group   *kv.ShardGroup
+}
+
+func v4RootBarrier(rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup) func(context.Context) (uint64, error) {
+	return func(ctx context.Context) (uint64, error) {
+		owned, finish, err := enterV4Read(ctx, rt, group)
+		if err != nil {
+			return 0, errors.WithStack(err)
+		}
+		index, err := group.MigrationAppliedBarrier(owned)
+		if err := finish(err); err != nil {
+			return 0, errors.WithStack(err)
+		}
+		if group.Engine != rt.SnapshotEngine() {
+			return 0, errors.WithStack(store.ErrMigrationOwnership)
+		}
+		return index, nil
+	}
+}
+
+func enterV4Read(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup) (context.Context, func(error) error, error) {
+	domain := rt.BootstrapDomain
+	if domain == nil || domain.Admission == nil || group == nil || group.Engine == nil || group.Engine != rt.SnapshotEngine() {
+		return nil, nil, errors.WithStack(store.ErrNotSupported)
+	}
+	owned, finish, err := domain.Admission.Enter(ctx, raftadmission.Data, rt.Spec.ID)
+	return owned, finish, errors.Wrap(err, "enter V4 applied read")
 }
 
 func migrationV4Participants(runtimes []*clusterbootstrap.GroupRuntime, groups map[uint64]*kv.ShardGroup) adapter.V4ParticipantResolver {
@@ -41,7 +68,7 @@ func (p appliedV4Participant) ReadV4PreparedCut(ctx context.Context, id raftboot
 		return store.V4PreparedCut{}, errors.WithStack(store.ErrMigrationOwnership)
 	}
 	var cut store.V4PreparedCut
-	err := p.withAppliedRead(ctx, id, func() error {
+	err := p.withAppliedRead(ctx, id, func(ctx context.Context) error {
 		var err error
 		cut, err = p.reader.ReadV4PreparedCut(ctx, id, job)
 		return errors.WithStack(err)
@@ -58,7 +85,7 @@ func (p appliedV4Participant) ReadV4TerminalCut(ctx context.Context, id raftboot
 		return store.V4PreparedCut{}, errors.WithStack(store.ErrNotSupported)
 	}
 	var cut store.V4PreparedCut
-	err := p.withAppliedRead(ctx, id, func() error {
+	err := p.withAppliedRead(ctx, id, func(ctx context.Context) error {
 		var err error
 		cut, err = reader.ReadV4TerminalCut(ctx, id, job, brackets)
 		return errors.WithStack(err)
@@ -77,7 +104,7 @@ func (p appliedV4Participant) CheckV4AttemptReceipts(ctx context.Context, id raf
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	return p.withAppliedRead(ctx, id, func() error {
+	return p.withAppliedRead(ctx, id, func(ctx context.Context) error {
 		if err := reader.CheckV4SplitActivation(ctx, id); err != nil {
 			return errors.WithStack(err)
 		}
@@ -85,11 +112,28 @@ func (p appliedV4Participant) CheckV4AttemptReceipts(ctx context.Context, id raf
 	})
 }
 
-func (p appliedV4Participant) withAppliedRead(ctx context.Context, id raftbootstrap.Identity, read func() error) error {
-	engine := p.runtime.SnapshotEngine()
-	if engine == nil || p.id != id || p.group == nil || p.group.Engine != engine {
+func (p appliedV4Participant) CheckV4ActivationFence(ctx context.Context, id raftbootstrap.Identity, fence [32]byte) error {
+	reader, ok := p.reader.(interface {
+		CheckV4ActivationFence(context.Context, raftbootstrap.Identity, [32]byte) error
+	})
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	return p.withAppliedRead(ctx, id, func(ctx context.Context) error {
+		return reader.CheckV4ActivationFence(ctx, id, fence)
+	})
+}
+
+func (p appliedV4Participant) withAppliedRead(ctx context.Context, id raftbootstrap.Identity, read func(context.Context) error) (err error) {
+	if p.id != id || p.runtime.Spec.ID != id.Group {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
+	ctx, finish, err := enterV4Read(ctx, p.runtime, p.group)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() { err = finish(err) }()
+	engine := p.group.Engine
 	index, err := p.group.MigrationAppliedBarrier(ctx)
 	if err != nil {
 		return errors.Wrap(err, "V4 participant applied read")
@@ -97,7 +141,7 @@ func (p appliedV4Participant) withAppliedRead(ctx context.Context, id raftbootst
 	if index == 0 || p.runtime.SnapshotEngine() != engine {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
-	err = read()
+	err = read(ctx)
 	if err != nil || p.runtime.SnapshotEngine() != engine {
 		return errors.Join(store.ErrMigrationOwnership, err)
 	}

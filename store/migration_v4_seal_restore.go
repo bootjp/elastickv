@@ -6,9 +6,39 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-// Legacy streams did not have this state. Once present, it cannot disappear
-// or change without advancing a matching source or target chain.
+// Check the candidate independently: a fresh learner has no prior progress.
+func (im v4DataImage) requireSealProgress() error {
+	const size = len(v4ExportJobPrefix) + 2*v4SequenceBytes
+	for key := range im.exports {
+		if _, ok := im.sealProgress[string(v4MetadataKey([]byte(key[:size]), 'g', 0))]; !ok {
+			return errV4Stream
+		}
+	}
+	for job, dedicated := range im.streams {
+		if !dedicated {
+			continue
+		}
+		if _, ok := im.sealProgress[string(v4MetadataKey([]byte(job), 'g', 0))]; ok {
+			continue
+		}
+		// V10 had dedicated pages but no indexed transfer protocol.
+		raw, err := im.get([]byte(migrationMarker))
+		if err != nil {
+			return errors.Join(errV4Stream, err)
+		}
+		route, err := DecodeRouteActivationRecord(raw)
+		if err != nil || route.DedicatedControl || !route.DedicatedData {
+			return errors.Join(errV4Stream, err)
+		}
+		return nil
+	}
+	return nil
+}
+
 func (im v4DataImage) verifySealReplacement(old v4DataImage) error {
+	if err := im.requireSealProgress(); err != nil {
+		return err
+	}
 	for k := range old.sealProgress {
 		if _, ok := im.sealProgress[k]; !ok {
 			return errV4Stream

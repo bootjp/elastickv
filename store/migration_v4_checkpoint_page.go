@@ -82,9 +82,41 @@ func (t *MigrationV4Transfer) verifyCheckpointPage(raw []byte, c v4ExportCheckpo
 	if err := t.job.codec.DecodePage(raw, &page); err != nil || c.Next != v4CursorDigest(page.NextCursor) {
 		return errors.Join(errV4Stream, err)
 	}
-	layout, err := readV4Metadata(t.ctx, t.st, t.job.key('d', 0))
-	if err != nil || len(layout) != v4LayoutBytes || !bytes.Equal(layout[:sha256.Size], t.job.headerDigest[:]) || !bytes.Equal(layout[sha256.Size:], c.Chain[:]) {
+	chain, err := t.job.targetPageChain(t.ctx, t.st)
+	if err != nil || chain != c.Chain {
 		return errors.Join(errV4Stream, err)
 	}
-	return t.advanceSealProgress(c, &page)
+	p, err := t.readSealProgress()
+	if err != nil || !p.matchesExport(c) {
+		return errors.Join(errV4Stream, err)
+	}
+	return nil
+}
+
+func (s *v4Staging) targetPageChain(ctx context.Context, st RaftControlMetadataStore) ([32]byte, error) {
+	layout, err := readV4Metadata(ctx, st, s.key('d', 0))
+	if err != nil || len(layout) != v4LayoutBytes || !bytes.Equal(layout[:sha256.Size], s.headerDigest[:]) {
+		return [32]byte{}, errors.Join(errV4Stream, err)
+	}
+	return [32]byte(layout[sha256.Size:]), nil
+}
+
+func (s *v4Staging) stageTargetSealProgress(ctx context.Context, st RaftControlMetadataStore, page *v4.Page, digest [32]byte, limits MigrationV4PageLimits) error {
+	enabled, err := dedicatedV4ControlEnabled(ctx, st)
+	if err != nil || !enabled {
+		return err
+	}
+	chain, err := s.targetPageChain(ctx, st)
+	if err != nil {
+		return err
+	}
+	profile, err := s.encodeProfile(limits)
+	if err != nil {
+		return err
+	}
+	t := MigrationV4Transfer{ctx: ctx, st: st, job: s}
+	return t.advanceSealProgress(v4ExportCheckpoint{
+		Sequence: page.Sequence, Page: digest, Seed: v4StreamSeed(s.header, profile),
+		Chain: chain,
+	}, page)
 }

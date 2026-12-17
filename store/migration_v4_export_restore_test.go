@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"maps"
 	"testing"
@@ -25,7 +26,13 @@ func TestV4SourceCheckpointReplacement(t *testing.T) {
 	image := func(c v4ExportCheckpoint) v4DataImage {
 		raw, err := binary.Append(nil, binary.BigEndian, c)
 		require.NoError(t, err)
-		return memoryDataImage(map[string][]byte{key: raw, string(v4ParticipantKey(jobID)): receipt})
+		progress := v4SealProgress{Seed: c.Seed, Chain: c.Chain}
+		require.NoError(t, progress.extend(testV4Codec, &v4.Page{Sequence: c.Sequence, Terminal: c.Next == [32]byte{}, OrderedEvents: &v4.Events{}}))
+		state, err := binary.Append(nil, binary.BigEndian, progress)
+		require.NoError(t, err)
+		sum := sha256.Sum256(state)
+		return memoryDataImage(map[string][]byte{key: raw, string(v4ParticipantKey(jobID)): receipt,
+			string(v4MetadataKey(job, 'g', 0)): append(state, sum[:]...)})
 	}
 	prior := v4ExportCheckpoint{Sequence: 2, Seed: [32]byte{1}, Chain: [32]byte{2}, Page: [32]byte{3}, Next: [32]byte{4}}
 	old := image(prior)
@@ -88,6 +95,7 @@ func TestV4SourceCheckpointCandidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rows := map[string][]byte{tc.key: tc.value}
 			maps.Copy(rows, tc.control)
+			require.Error(t, memoryDataImage(rows).verifyExportReplacement(memoryDataImage(nil)))
 			require.Error(t, memoryDataImage(rows).verifyReplacement(memoryDataImage(nil)))
 		})
 	}

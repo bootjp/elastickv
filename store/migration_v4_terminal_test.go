@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"testing"
 
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -152,6 +153,15 @@ func TestV4TerminalDigest(t *testing.T) {
 		return tr.StageCheckpointPage(page, tampered)
 	}), errV4Stream)
 	apply(15, func(tr *MigrationV4Transfer) error { return tr.StageCheckpointPage(page, witness) })
+	for _, db := range []*pebbleStore{src, dst} {
+		image, err := db.dataImage()
+		require.NoError(t, err)
+		require.NoError(t, image.verifyReplacement(memoryDataImage(nil)))
+		missing := image
+		missing.sealProgress = maps.Clone(image.sealProgress)
+		delete(missing.sealProgress, string(job.key('g', 0)))
+		require.ErrorIs(t, missing.verifyReplacement(memoryDataImage(nil)), errV4Stream)
+	}
 	right, err = dst.ReadV4TerminalCut(ctx, q.Target, q.JobID, brackets)
 	require.NoError(t, err)
 	_, err = d.V4TerminalDigest(left, right, testV4Codec, h)

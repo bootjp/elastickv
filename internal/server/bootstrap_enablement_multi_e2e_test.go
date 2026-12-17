@@ -56,23 +56,25 @@ type multiEnablementIdentity struct {
 	config                      *clusterbootstrap.BootstrapPeerConfig
 	listener                    net.Listener
 	protectedStreamInterceptor  grpc.StreamServerInterceptor
+	enableV4Distribution        bool
 }
 
 type multiEnablementProcess struct {
-	runtime     *clusterbootstrap.GroupRuntime
-	shard       *kv.ShardGroup
-	domain      *clusterbootstrap.BootstrapDomain
-	coordinate  *kv.ShardedCoordinator
-	shards      *kv.ShardStore
-	transaction *kv.TransactionManager
-	cleanup     internalutil.CleanupStack
-	gate        *clusterbootstrap.StartupPublicKVGate
-	server      *grpc.Server
-	cancel      context.CancelFunc
-	ctx         context.Context
-	eg          *errgroup.Group
-	served      chan error
-	stopped     bool
+	runtime            *clusterbootstrap.GroupRuntime
+	shard              *kv.ShardGroup
+	domain             *clusterbootstrap.BootstrapDomain
+	coordinate         *kv.ShardedCoordinator
+	shards             *kv.ShardStore
+	transaction        *kv.TransactionManager
+	distributionServer *adapter.DistributionServer
+	cleanup            internalutil.CleanupStack
+	gate               *clusterbootstrap.StartupPublicKVGate
+	server             *grpc.Server
+	cancel             context.CancelFunc
+	ctx                context.Context
+	eg                 *errgroup.Group
+	served             chan error
+	stopped            bool
 }
 
 func multiEnablementPEM(t *testing.T, path, kind string, data []byte) {
@@ -206,6 +208,9 @@ func multiEnablementStartMember(t *testing.T, base string, identity *multiEnable
 	options := append([]grpc.ServerOption{}, runtime.TransportServerOptions...)
 	if protected {
 		options = append(options, multiEnablementNetwork(t, process, routes, clock, base, identity.id)...)
+		if identity.enableV4Distribution {
+			process.distributionServer = liveV4DistributionServer(process, routes, builder.readTracker)
+		}
 		if identity.protectedStreamInterceptor != nil {
 			options = append(options, grpc.ChainStreamInterceptor(identity.protectedStreamInterceptor))
 		}
@@ -251,7 +256,11 @@ func multiEnablementGate(process *multiEnablementProcess) *clusterbootstrap.Star
 func multiEnablementServices(process *multiEnablementProcess, clock *kv.HLC) {
 	coordinate := clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate)
 	service := adapter.NewGRPCServer(process.shards, coordinate)
-	pb.RegisterDistributionServer(process.server, adapter.NewDistributionServer(nil, nil))
+	dist := process.distributionServer
+	if dist == nil {
+		dist = adapter.NewDistributionServer(nil, nil)
+	}
+	pb.RegisterDistributionServer(process.server, dist)
 	pb.RegisterRawKVServer(process.server, service)
 	pb.RegisterTransactionalKVServer(process.server, service)
 	proposer := process.shard.Proposer()

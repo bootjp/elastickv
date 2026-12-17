@@ -16,7 +16,7 @@ func (p appliedV4Participant) V4Leader() bool {
 
 func (p appliedV4Participant) PreviewV4(ctx context.Context, c kv.V4TransferCommand, point store.V4ResumePoint) (store.V4ResumePoint, kv.V4TransferCommand, error) {
 	var next kv.V4TransferCommand
-	err := p.withAppliedRead(ctx, p.id, func() error {
+	err := p.withAppliedRead(ctx, p.id, func(ctx context.Context) error {
 		var err error
 		point, next, err = c.PreviewV4Transfer(ctx, p.runtime.Store, p.id, point)
 		return errors.WithStack(err)

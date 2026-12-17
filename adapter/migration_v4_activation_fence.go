@@ -59,6 +59,43 @@ func (s *DistributionServer) AcquireV4ActivationFence(ctx context.Context) ([32]
 	return sha256.Sum256(value), nil
 }
 
+// The first reservation requires a common activation cut even for groups with
+// no active route. This observation never substitutes for OCC at reservation.
+func (s *DistributionServer) checkV4InitialFleet(ctx context.Context, snap distribution.CatalogSnapshot, source, target uint64) error {
+	groups, err := s.v4ActivationFenceGroups()
+	if err != nil {
+		return err
+	}
+	value, held, err := s.catalog.V4ActivationFenceValue(ctx, snap, groups)
+	if err != nil || !held {
+		return errors.Join(errV4Authority, err)
+	}
+	fence := sha256.Sum256(value)
+	if _, ok := s.knownRaftGroups[source]; !ok || source == target {
+		return errV4Authority
+	}
+	if _, ok := s.knownRaftGroups[target]; !ok {
+		return errV4Authority
+	}
+	for _, expected := range groups {
+		if err := s.checkV4FleetMember(ctx, expected, fence); err != nil {
+			return errors.Wrapf(err, "V11 activation on group %d", expected.Group)
+		}
+	}
+	return nil
+}
+
+func (s *DistributionServer) checkV4FleetMember(ctx context.Context, expected raftbootstrap.Identity, fence [32]byte) error {
+	id, reader, err := s.v4Participant(expected.Group)
+	checker, ok := reader.(interface {
+		CheckV4ActivationFence(context.Context, raftbootstrap.Identity, [32]byte) error
+	})
+	if err != nil || id != expected || !ok {
+		return errors.Join(errV4Authority, err)
+	}
+	return errors.WithStack(checker.CheckV4ActivationFence(ctx, id, fence))
+}
+
 func (s *DistributionServer) checkV4ActivationFenceReady(ctx context.Context) error {
 	if s == nil || s.readTracker == nil || s.v4Participant == nil || len(s.knownRaftGroups) == 0 {
 		return errors.WithStack(store.ErrNotSupported)
