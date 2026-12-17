@@ -63,6 +63,11 @@ func (f *kvFSM) applyMVCCHistory(ctx context.Context, payload []byte) any {
 	if err != nil {
 		return err
 	}
+	if command.Hold != nil || command.Cleanup != nil {
+		if response, blocked := f.rejectMigrationAfterCAS(ctx); blocked {
+			return response
+		}
+	}
 	if command.Hold != nil {
 		return f.applyMVCCHistoryHold(ctx, *command.Hold)
 	}

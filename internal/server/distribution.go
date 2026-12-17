@@ -109,6 +109,7 @@ func startDistributionStartup(in distributionStartupInput) (distributionStartup,
 		in.cfg.Engine,
 		distCatalog,
 		adapter.WithDistributionCoordinator(in.coordinate),
+		adapter.WithFixedCatalogStore(catalogRuntime.Store),
 		adapter.WithDistributionTimestampAllocator(in.tsoWiring.ServerAllocator),
 		adapter.WithDistributionTSOActivationGate(in.tsoWiring.AuthorizeActivation),
 		adapter.WithDistributionActiveTimestampTracker(in.readTracker),
@@ -243,6 +244,9 @@ func catalogMigrationRetireResolver(runtimes []*clusterbootstrap.GroupRuntime) d
 			engine := clusterbootstrap.RuntimeCore(rt).SnapshotEngine()
 			if engine == nil {
 				break
+			}
+			if err := kv.CheckMutableOwnership(ctx, rt.Store); err != nil {
+				return errors.WithStack(err)
 			}
 			cmd, err := kv.MarshalMigrationRetireCommand(jobID)
 			if err != nil {

@@ -1259,6 +1259,10 @@ func (s *pebbleStore) alignCommitTS(commitTS uint64) uint64 {
 // getAt is the internal implementation of GetAt.  It must be called while the
 // caller holds at least s.dbMu.RLock().
 func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	return s.getAtWithVersion(ctx, key, ts, nil)
+}
+
+func (s *pebbleStore) getAtWithVersion(ctx context.Context, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	if err := s.requireOpenDBLocked(); err != nil {
 		return nil, err
 	}
@@ -1285,7 +1289,7 @@ func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64) ([]byte,
 		}
 		return nil, ErrKeyNotFound
 	}
-	return s.readVisibleVersionAtSeek(iter, key, seekKey, ts)
+	return s.readVisibleRecord(iter, key, seekKey, ts, version)
 }
 
 // readVisibleVersion examines the iterator's current entry and
@@ -1305,6 +1309,10 @@ func (s *pebbleStore) readVisibleVersion(iter *pebble.Iterator, key []byte, ts u
 }
 
 func (s *pebbleStore) readVisibleVersionAtSeek(iter *pebble.Iterator, key, seekKey []byte, ts uint64) ([]byte, error) {
+	return s.readVisibleRecord(iter, key, seekKey, ts, nil)
+}
+
+func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	if !s.skipMetadataForward(iter) {
 		return nil, ErrKeyNotFound
 	}
@@ -1326,12 +1334,30 @@ func (s *pebbleStore) readVisibleVersionAtSeek(iter *pebble.Iterator, key, seekK
 	if sv.ExpireAt != 0 && sv.ExpireAt <= ts {
 		return nil, ErrKeyNotFound
 	}
+	if version != nil {
+		_, version.TS = s.keys.decode(k)
+		version.ExpireAt = sv.ExpireAt
+	}
 	return finishAuthenticatedValue(plain, flag)
 }
 
 func (s *pebbleStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	return s.getPointRecord(ctx, key, ts, nil)
+}
+
+func (s *pebbleStore) GetVersionAt(ctx context.Context, key []byte, ts uint64) (VersionedValue, error) {
+	var v VersionedValue
+	value, err := s.getPointRecord(ctx, key, ts, &v)
+	if err != nil {
+		return VersionedValue{}, err
+	}
+	v.Value = value
+	return v, nil
+}
+
+func (s *pebbleStore) getPointRecord(ctx context.Context, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
 	s.dbMu.RLock()
-	value, err := s.getAt(ctx, key, ts)
+	value, err := s.getAtWithVersion(ctx, key, ts, version)
 	s.dbMu.RUnlock()
 	if errors.Is(err, errPebbleRestoreRecoveryRequired) {
 		return nil, err

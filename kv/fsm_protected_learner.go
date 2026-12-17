@@ -350,6 +350,13 @@ func (f *kvFSM) stageProtectedLearnerConfiguration(ctx context.Context, state na
 // CheckProtectedLearnerCandidate runs on the Raft owner before reserving.
 // It prevents an unsupported native/MVCC cut from stranding a reservation.
 func (f *kvFSM) CheckProtectedLearnerCandidate(ctx context.Context, policy raftbootstrap.PolicyRecord, member uint64) error {
+	if err := CheckMutableOwnership(ctx, f.store); err != nil {
+		return err
+	}
+	return f.checkLearnerStorage(ctx, policy, member)
+}
+
+func (f *kvFSM) checkLearnerStorage(ctx context.Context, policy raftbootstrap.PolicyRecord, member uint64) error {
 	activation, ok := f.store.(store.MVCCActivationStore)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
