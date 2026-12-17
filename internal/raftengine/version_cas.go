@@ -15,6 +15,12 @@ const versionCASFramePrefix = "\x06CAS"
 
 const MigrationVersionIdentityFrame = "\x06FIXCAS\x01"
 
+// Only known data frames may bypass the reserved encryption opcode range.
+func IsFixedCASDataFrame(payload []byte) bool {
+	return bytes.Equal(payload, []byte(MigrationVersionIdentityFrame)) ||
+		(len(payload) > len(VersionCASFrame) && bytes.HasPrefix(payload, []byte(VersionCASFrame)))
+}
+
 func IsVersionCASRaftPayload(payload []byte) bool {
 	return bytes.HasPrefix(payload, []byte(versionCASFramePrefix))
 }

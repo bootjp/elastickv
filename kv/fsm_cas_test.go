@@ -32,9 +32,9 @@ func applyDecodedCASBatch(t *testing.T, f *kvFSM, reqs []*pb.Request) any {
 }
 
 func casApplyRequest(startTS, commitTS, expectedTS uint64, key, value string) *pb.Request {
-	req := onePhaseReq(startTS, commitTS, 0, []byte(key), []byte(value))
-	req.Mutations[1].Op = pb.Op_COMPARE_AND_SWAP
-	req.Mutations[1].ExpectedCommitTs = expectedTS
+	req := onePhaseTxnRequestWithPrevCommit(startTS, commitTS, 0, []byte(key), []*Elem[OP]{
+		{Op: CompareAndSwap, Key: []byte(key), Value: []byte(value), ExpectedCommitTS: expectedTS},
+	}, nil, 0, nil)
 	req.VersionCasGroupId = 1
 	req.ObservedRouteVersion = 1
 	return req
@@ -85,6 +85,18 @@ func enableCASMarkersForTest(t *testing.T, f *kvFSM) {
 	activateCommitTSFence(t, f)
 	f.SetApplyIndex(1)
 	require.Nil(t, f.Apply(EncodeMigrationVersionIdentityActivation()))
+}
+
+func TestCASReplayPriorAttemptID(t *testing.T) {
+	req := onePhaseReq(11, 20, 0, []byte("k"), []byte("v"))
+	req.Mutations[1].Op = pb.Op_COMPARE_AND_SWAP
+	req.Mutations[1].ExpectedCommitTs = 10
+	req.VersionCasGroupId, req.ObservedRouteVersion = 1, 1
+	require.ErrorIs(t, ValidateCASProposalShape([]*pb.Request{req}), ErrInvalidRequest)
+	payload, err := marshalSingleRaftRequest(req, true)
+	require.NoError(t, err)
+	_, err = DecodeVersionCASRaftPayload(payload)
+	require.NoError(t, err)
 }
 
 func TestFSMCASABAExpiryAndOrder(t *testing.T) {

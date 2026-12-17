@@ -28,7 +28,7 @@ func checkMigrationRequest(ctx context.Context, localStore store.MVCCStore, grou
 	if cas {
 		// The transaction manager validates the standalone CAS shape before
 		// entering migration admission.
-		if err := validateCASProposalShape([]*pb.Request{req}); err != nil {
+		if err := validateStampedCAS([]*pb.Request{req}, true); err != nil {
 			return err
 		}
 		if err := checkVersionCASMigrationRange(ctx, localStore, req.Mutations[1].Key); err != nil {

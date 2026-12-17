@@ -32,7 +32,7 @@ func DecodeVersionCASRaftPayload(payload []byte) (*pb.Request, error) {
 	if !HasCASMutation([]*pb.Request{&request}) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
-	if err := ValidateCASProposalShape([]*pb.Request{&request}); err != nil {
+	if err := validateStampedCAS([]*pb.Request{&request}, true); err != nil {
 		return nil, err
 	}
 	if version, _ := DecodeObservedRouteVersion(request.GetObservedRouteVersion()); version == 0 || len(request.GetWriteFenceBypassKeys()) != 0 {

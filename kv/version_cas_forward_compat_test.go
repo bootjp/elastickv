@@ -15,10 +15,8 @@ import (
 
 func TestVersionCASForwardRejectsNilRequests(t *testing.T) {
 	proxy := NewLeaderProxyWithEngine(newStubFollowerEngine(""), WithVersionCASAdmission(func(ctx context.Context) (context.Context, error) { return ctx, nil }))
-	req := onePhaseReq(0, 0, 0, []byte("switch"), []byte("off"))
-	req.Mutations[1].Op = pb.Op_COMPARE_AND_SWAP
-	req.Mutations[1].ExpectedCommitTs = 10
-	req.VersionCasGroupId = 1
+	req := casApplyRequest(0, 0, 10, "switch", "off")
+	req.ObservedRouteVersion = 0
 	for _, requests := range [][]*pb.Request{{nil, req}, {req, nil}, {nil}} {
 		_, err := proxy.Commit(t.Context(), requests)
 		require.ErrorIs(t, err, ErrInvalidRequest)
@@ -47,10 +45,8 @@ func TestVersionCASForwardToLegacyLeader(t *testing.T) {
 	}))
 	proxy := NewLeaderProxyWithEngine(newStubFollowerEngine(addr), WithVersionCASAdmission(func(ctx context.Context) (context.Context, error) { return ctx, nil }))
 	t.Cleanup(func() { _ = proxy.connCache.Close() })
-	req := onePhaseReq(0, 0, 0, []byte("switch"), []byte("off"))
-	req.Mutations[1].Op = pb.Op_COMPARE_AND_SWAP
-	req.Mutations[1].ExpectedCommitTs = 10
-	req.VersionCasGroupId = 1
+	req := casApplyRequest(0, 0, 10, "switch", "off")
+	req.ObservedRouteVersion = 0
 
 	_, err := proxy.Commit(t.Context(), []*pb.Request{req})
 	require.ErrorIs(t, err, ErrVersionCASUnavailable)

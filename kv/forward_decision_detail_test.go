@@ -39,7 +39,7 @@ func TestForwardDecisionStatusAllowedPairs(t *testing.T) {
 		unknown  = pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN
 	)
 	allowed := map[pb.ForwardFailurePhase]map[pb.ForwardDecisionClass][]pb.ForwardFailureReason{
-		one:     {reject: {leader, fence}, settled: {conflict, fence, mismatch, locked}, unknown: {conflict, fence, leader, broken}},
+		one:     {reject: {leader, fence, mismatch}, settled: {conflict, fence, mismatch, locked}, unknown: {conflict, fence, leader, broken}},
 		prepare: {settled: {aborted}, unknown: {conflict, fence, leader, broken}},
 		commit:  {settled: {aborted}, unknown: {conflict, fence, leader, broken}},
 		abort:   {settled: {aborted}, unknown: {conflict, fence, leader, broken}},

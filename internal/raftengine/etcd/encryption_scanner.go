@@ -1,7 +1,6 @@
 package etcd
 
 import (
-	"bytes"
 	"math"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -160,8 +159,7 @@ func (s *encryptionScanner) isEncryptionRelevantEntry(ent *raftpb.Entry) (bool, 
 func encryptionRelevantPayload(payload []byte) bool {
 	// These data commands share a fail-closed opcode with the reserved
 	// sidecar range. Unknown versions must still trigger the startup guard.
-	if bytes.Equal(payload, []byte(raftengine.MigrationVersionIdentityFrame)) ||
-		(len(payload) > len(raftengine.VersionCASFrame) && bytes.HasPrefix(payload, []byte(raftengine.VersionCASFrame))) {
+	if raftengine.IsFixedCASDataFrame(payload) {
 		return false
 	}
 	return len(payload) > 0 && encryption.IsEncryptionRelevantOpcode(payload[0])

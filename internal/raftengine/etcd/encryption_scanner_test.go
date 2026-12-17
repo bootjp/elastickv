@@ -46,9 +46,6 @@ func scannerWithEntries(t *testing.T, entries ...raftpb.Entry) *encryptionScanne
 	return &encryptionScanner{storage: storage}
 }
 
-// TestEncryptionScanner_EmptyRange verifies the no-op fast path:
-// startExclusive >= endInclusive must short-circuit to
-// (false, nil) without touching the storage backend.
 func TestEncryptionScannerFixedCAS(t *testing.T) {
 	payloads := []string{raftengine.MigrationVersionIdentityFrame, raftengine.VersionCASFrame + "body",
 		"\x06MVI\x02", "\x06CAS\x04", raftengine.MigrationVersionIdentityFrame + "extra", "\x05"}
@@ -63,9 +60,13 @@ func TestEncryptionScannerFixedCAS(t *testing.T) {
 		relevant, err := scanner.HasEncryptionRelevantEntryInRange(uint64(i), uint64(i+1))
 		require.NoError(t, err)
 		require.Equal(t, i >= 2, relevant, "payload %x", payloads[i])
+		require.Equal(t, i >= 2, isMVCCStartupEncryptionControl([]byte(payloads[i])))
 	}
 }
 
+// TestEncryptionScanner_EmptyRange verifies the no-op fast path:
+// startExclusive >= endInclusive must short-circuit to
+// (false, nil) without touching the storage backend.
 func TestEncryptionScanner_EmptyRange(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

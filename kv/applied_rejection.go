@@ -32,7 +32,7 @@ func singleRequestApplyVerdict(req *pb.Request, requestCount int, commitIndex ui
 	}
 	if errors.Is(err, ErrCASMismatch) || errors.Is(err, ErrVersionCASUnavailable) {
 		reqs := []*pb.Request{req}
-		return HasCASMutation(reqs) && ValidateCASProposalShape(reqs) == nil
+		return HasCASMutation(reqs) && validateStampedCAS(reqs, true) == nil
 	}
 	return recognizedApplyVerdict(err)
 }

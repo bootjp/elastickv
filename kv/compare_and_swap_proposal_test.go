@@ -30,6 +30,10 @@ func TestCASProposalShape(t *testing.T) {
 		{"raw", func(req *pb.Request) { req.IsTxn = false }},
 		{"prepare", func(req *pb.Request) { req.Phase = pb.Phase_PREPARE }},
 		{"missing group binding", func(req *pb.Request) { req.VersionCasGroupId = 0 }},
+		{"timestamp binding term", func(req *pb.Request) { req.TimestampBindingAdmissionTerm = 1 }},
+		{"retry receipt", func(req *pb.Request) {
+			req.Mutations[0].Value = EncodeTxnMeta(TxnMeta{PrimaryKey: key, CommitTS: 7, AttemptID: make([]byte, txnAttemptIDSize)})
+		}},
 		{"missing predicate", func(req *pb.Request) { req.Mutations[1].ExpectedCommitTs = 0 }},
 		{"predicate on ordinary put", func(req *pb.Request) { req.Mutations[1].Op = pb.Op_PUT }},
 		{"extra mutation", func(req *pb.Request) { req.Mutations = append(req.Mutations, req.Mutations[1]) }},

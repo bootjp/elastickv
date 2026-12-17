@@ -31,6 +31,7 @@ var observed = map[string]string{
 	"errors.Is(err, kv.ErrTransactionOutcomeUnknown)": "s.unknown",
 	"isIndeterminateMutationDispatchFailure(err)":     "s.dispatchLost",
 	"errors.Is(err, store.ErrWriteConflict)":          "s.conflict",
+	"kv.IsCertifiedOnePhaseConflict(err)":             "s.certifiedConflict",
 	"errors.Is(err, kv.ErrTxnLocked)":                 "s.locked",
 	"errors.Is(err, kv.ErrRouteWriteFenced)":          "s.fenced",
 	"errors.Is(err, kv.ErrComposed1Violation)":        "s.violation",
