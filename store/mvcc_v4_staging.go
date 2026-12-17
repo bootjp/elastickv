@@ -103,7 +103,13 @@ func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStor
 	budget.add(len(s.key('n', 0)), v4ProgressBytes)
 	sealBytes := v4SealReservationBytes(len(s.end))
 	budget.add(len(reservationKey), sealBytes)
+	terminalKey := s.key('t', 0)
+	firstBytes := s.terminalRecordBytes(1, nil)
+	budget.add(len(terminalKey), firstBytes)
 	if err := budget.stage(ctx, st); err != nil {
+		return err
+	}
+	if err := stageTerminalReservation(ctx, st, terminalKey, firstBytes, false); err != nil {
 		return err
 	}
 	if err := stageV4Metadata(ctx, st, reservationKey, make([]byte, sealBytes)); err != nil {
@@ -201,9 +207,13 @@ func (s *v4Staging) successorRecordBytes(page *v4.Page) int {
 	if page.NextCursor == nil {
 		return 0
 	}
+	return s.terminalRecordBytes(page.Sequence+1, page.NextCursor)
+}
+
+func (s *v4Staging) terminalRecordBytes(sequence uint64, prior *v4.Cursor) int {
 	emptyDigest := sha256.Sum256(nil)
 	terminal := v4.Page{
-		HeaderDigest: s.headerDigest[:], Sequence: page.Sequence + 1, PriorCursor: page.NextCursor,
+		HeaderDigest: s.headerDigest[:], Sequence: sequence, PriorCursor: prior,
 		Terminal: true, EventDigest: emptyDigest[:], OrderedEvents: &v4.Events{},
 	}
 	return sha256.Size + s.codec.PageSize(&terminal)

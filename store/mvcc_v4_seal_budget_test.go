@@ -8,6 +8,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
@@ -17,7 +18,7 @@ import (
 func sealBudgetJob(bracket uint64) *v4Staging {
 	h := &v4.JobHeader{JobID: 1, BracketID: bracket}
 	return &v4Staging{
-		v4AliasProjection: &v4AliasProjection{end: bytes.Repeat([]byte("z"), 128)},
+		v4AliasProjection: &v4AliasProjection{codec: migrationwire.Codec{}, end: bytes.Repeat([]byte("z"), 128)},
 		job:               v4JobKey(h), identity: h, header: []byte("header"),
 	}
 }
@@ -76,7 +77,7 @@ func TestV4InterleavedSealReservations(t *testing.T) {
 				})
 				require.NoError(t, err)
 				page := &v4.Page{Sequence: 1, OrderedEvents: &v4.Events{}}
-				rawPage := []byte("page")
+				rawPage := make([]byte, a.terminalRecordBytes(1, nil)-sha256.Size)
 				apply := raftEntryApplier(t, db).ApplyRaftEntry
 				if limit == "certified-slots" {
 					ledger := binary.BigEndian.AppendUint64(nil, v4CertifiedBudget|(maxSnapshotVersionCount-10))
@@ -195,9 +196,9 @@ func TestV4HeaderRequiresSealCapacity(t *testing.T) {
 			budget := newV4ControlBudget()
 			budget.certified = true
 			if limit == "one-slot-short" {
-				budget.records = 3
+				budget.records = 4
 			} else {
-				openBytes := 4*(v4ControlFieldPairBytes+len(job.key('h', 0))) + len(job.header) +
+				openBytes := 5*(v4ControlFieldPairBytes+len(job.key('h', 0))) + len(job.header) + job.terminalRecordBytes(1, nil) +
 					v4ProfileBytes + v4ProgressBytes + v4SealReservationBytes(len(job.end))
 				budget.remainingBytes = int64(openBytes - 1)
 			}

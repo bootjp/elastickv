@@ -92,8 +92,8 @@ func checkDrainedReadiness(key, raw []byte) error {
 	if !valid || state.JobID != binary.BigEndian.Uint64(key[len(migrationReadyPrefix):]) {
 		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "invalid migration readiness record")
 	}
-	if state.Armed && (state.TrackWrites || state.SourceWriteFence || state.SourceReadFence) {
-		return errors.Wrapf(ErrMVCCHistoryNotDrained, "migration job %d still has an armed source guard", state.JobID)
+	if state.Armed {
+		return errors.Wrapf(ErrMVCCHistoryNotDrained, "migration job %d still has an armed guard", state.JobID)
 	}
 	return nil
 }

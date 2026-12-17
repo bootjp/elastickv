@@ -47,14 +47,15 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 	}
 	// Never infer an opening from the first page. The prior Raft entry
 	// fixes the authenticated header and its resource limits.
-	header, err := readV4Metadata(t.ctx, t.st, s.key('h', 0))
+	openingCtx := context.WithValue(t.ctx, preEntryControlRead{}, true)
+	header, err := readV4Metadata(openingCtx, t.st, s.key('h', 0))
 	if err != nil {
 		return nil, err
 	}
 	if !s.matchesHeader(header) {
 		return nil, errV4Stream
 	}
-	limits, err := s.readProfile(t.ctx, t.st)
+	limits, err := s.readProfile(openingCtx, t.st)
 	if err != nil {
 		return nil, err
 	}
