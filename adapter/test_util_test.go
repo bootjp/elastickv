@@ -776,11 +776,15 @@ func eventuallyExpired(t *testing.T, ttl time.Duration, condition func() bool, m
 // write callers should NOT wrap in retryNotLeader; direct calls suffice
 // and are clearer.
 func retryNotLeader(ctx context.Context, do func() error) error {
+	return retryLeaderChurn(ctx, do, isTransientNotLeaderErr)
+}
+
+func retryLeaderChurn(ctx context.Context, do func() error, retryable func(error) bool) error {
 	deadline := time.Now().Add(leaderChurnRetryTimeout)
 	var lastErr error
 	for {
 		lastErr = do()
-		if lastErr == nil || !isTransientNotLeaderErr(lastErr) {
+		if lastErr == nil || !retryable(lastErr) {
 			return lastErr
 		}
 		if !time.Now().Before(deadline) {

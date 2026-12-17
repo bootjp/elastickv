@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/Jille/grpc-multi-resolver"
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	kvstore "github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -1461,6 +1462,30 @@ func Test_consistency_satisfy_write_after_read_sequence(t *testing.T) {
 	}
 }
 
+// A failed read fence has not returned a value. This additional retry is
+// specific to Get and must never apply to an ambiguous mutation response.
+func retrySequenceGet(ctx context.Context, do func() error) error {
+	return retryLeaderChurn(ctx, do, func(err error) bool {
+		st := status.Convert(err)
+		return isTransientNotLeaderErr(err) || (st.Code() == codes.Unknown &&
+			st.Message() == "grpc get: read fence: "+raftengine.ErrLeadershipLost.Error())
+	})
+}
+
+func TestRetrySequenceGetOnlyRetriesReadFenceLoss(t *testing.T) {
+	calls := 0
+	other := status.Error(codes.Unknown, "grpc get: read fence: storage failure")
+	err := retrySequenceGet(t.Context(), func() error {
+		calls++
+		if calls == 1 {
+			return status.Error(codes.Unknown, "grpc get: read fence: raft engine: leadership lost")
+		}
+		return other
+	})
+	require.ErrorIs(t, err, other)
+	require.Equal(t, 2, calls)
+}
+
 func Test_grpc_transaction(t *testing.T) {
 	t.Parallel()
 	nodes, adders, _ := createNode(t, 3)
@@ -1478,7 +1503,7 @@ func Test_grpc_transaction(t *testing.T) {
 		want := []byte("sequence" + strconv.Itoa(i))
 		read := func() ([]byte, error) {
 			var resp *pb.GetResponse
-			err := retryNotLeader(ctx, func() error {
+			err := retrySequenceGet(ctx, func() error {
 				var getErr error
 				resp, getErr = c.Get(ctx, &pb.GetRequest{Key: key})
 				return getErr
@@ -1502,7 +1527,7 @@ func Test_grpc_transaction(t *testing.T) {
 			break
 		}
 		var resp *pb.GetResponse
-		err = retryNotLeader(ctx, func() error {
+		err = retrySequenceGet(ctx, func() error {
 			var gerr error
 			resp, gerr = c.Get(ctx, &pb.GetRequest{Key: key})
 			return gerr
@@ -1520,7 +1545,7 @@ func Test_grpc_transaction(t *testing.T) {
 			break
 		}
 
-		err = retryNotLeader(ctx, func() error {
+		err = retrySequenceGet(ctx, func() error {
 			var gerr error
 			resp, gerr = c.Get(ctx, &pb.GetRequest{Key: key})
 			return gerr
