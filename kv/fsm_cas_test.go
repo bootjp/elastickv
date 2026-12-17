@@ -32,11 +32,11 @@ func applyDecodedCASBatch(t *testing.T, f *kvFSM, reqs []*pb.Request) any {
 }
 
 func casApplyRequest(startTS, commitTS, expectedTS uint64, key, value string) *pb.Request {
-	req := onePhaseReq(startTS, commitTS, 0, []byte(key), []byte(value))
-	req.Mutations[1].Op = pb.Op_COMPARE_AND_SWAP
-	req.Mutations[1].ExpectedCommitTs = expectedTS
+	req := newOnePhaseTxnRequest(startTS, commitTS, 0, []byte(key), 1, nil, 1, nil)
+	req.Mutations = append(req.Mutations, &pb.Mutation{
+		Op: pb.Op_COMPARE_AND_SWAP, Key: []byte(key), Value: []byte(value), ExpectedCommitTs: expectedTS,
+	})
 	req.VersionCasGroupId = 1
-	req.ObservedRouteVersion = 1
 	return req
 }
 

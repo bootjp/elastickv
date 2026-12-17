@@ -56,6 +56,11 @@ func TestIsAppendBatchPayloadRejectsInvalidCAS(t *testing.T) {
 		edit func(*pb.Request)
 	}{
 		{"missing expected version", func(r *pb.Request) { r.Mutations[1].ExpectedCommitTs = 0 }},
+		{"retry receipt", func(r *pb.Request) {
+			r.Mutations[0].Value = EncodeTxnMeta(TxnMeta{
+				PrimaryKey: r.Mutations[1].Key, CommitTS: 20, AttemptID: bytes.Repeat([]byte{1}, txnAttemptIDSize),
+			})
+		}},
 		{"missing route version", func(r *pb.Request) { r.ObservedRouteVersion = 0 }},
 		{"write fence bypass", func(r *pb.Request) { r.WriteFenceBypassKeys = [][]byte{r.Mutations[1].Key} }},
 		{"extra mutation", func(r *pb.Request) { r.Mutations = append(r.Mutations, r.Mutations[1]) }},
