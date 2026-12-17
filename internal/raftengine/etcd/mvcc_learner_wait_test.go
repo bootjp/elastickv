@@ -469,8 +469,11 @@ func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAu
 ) {
 	t.Helper()
 	engine.mu.RLock()
-	peers := []Peer{engine.peers[leader.member], engine.peers[request.Peer]}
+	peers, err := peerListForConfState(engine.peers, raftpb.ConfState{
+		Voters: []uint64{leader.member}, Learners: []uint64{request.Peer},
+	})
 	engine.mu.RUnlock()
+	require.NoError(t, err)
 	verifyFreshLearnerSnapshotWithRoutes(t, engine, leader, request, a, dir, heartbeat, peers, peers[0].Address)
 }
 
