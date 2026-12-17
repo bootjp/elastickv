@@ -10,7 +10,7 @@ import (
 func TestTrialArrivalLimit(t *testing.T) {
 	spec := trialSpec{Arm: armCAS, Cell: cellHot, Rate: maximumRate, Duration: maximumArrivals / maximumRate * time.Second}
 	require.NoError(t, validateTrial(spec))
-	spec.Duration += time.Second / maximumRate + 1
+	spec.Duration += time.Second/maximumRate + 1
 	require.Error(t, validateTrial(spec))
 	spec.Duration = time.Hour
 	require.Error(t, validateTrial(spec))

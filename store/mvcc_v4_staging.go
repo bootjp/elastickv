@@ -106,7 +106,13 @@ func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStor
 	budget.add(len(s.key('n', 0)), v4ProgressBytes)
 	sealBytes := v4SealReservationBytes(len(s.end))
 	budget.add(len(reservationKey), sealBytes)
+	terminalKey := s.key('t', 0)
+	firstBytes := s.terminalRecordBytes(1, nil)
+	budget.add(len(terminalKey), firstBytes)
 	if err := budget.stage(ctx, st); err != nil {
+		return err
+	}
+	if err := stageTerminalReservation(ctx, st, terminalKey, firstBytes, false); err != nil {
 		return err
 	}
 	if err := s.stageReservedProfile(ctx, st, limits); err != nil {
@@ -295,22 +301,27 @@ func pageAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, key [
 		return v4ControlBudget{}, nil, err
 	}
 	budget, err := v4AdmissionBudgetWithCredit(ctx, st, first, int64(max(0, len(reserved)-recordBytes)))
+	// Exchange the first reservation for either the dedicated layout
+	// commitment or a control-backed page, before charging either one.
+	if err == nil && reserved != nil {
+		if first || len(reserved) == 0 {
+			return budget, nil, errV4Stream
+		}
+		budget.records++
+		budget.remainingBytes += int64(v4ControlFieldPairBytes + len(key) + len(reserved))
+	}
 	return budget, reserved, err
 }
 
 func (s *v4Staging) chargePage(budget *v4ControlBudget, page *v4.Page, dedicated bool, reserved []byte, recordBytes int) (int, error) {
-	if reserved != nil && (dedicated || page.Sequence == 1) {
+	if reserved != nil && dedicated && page.Sequence != 1 {
 		return 0, errV4Stream
 	}
 	if dedicated {
 		return 0, nil
 	}
 	key := s.key('t', 0)
-	if reserved != nil {
-		budget.remainingBytes += int64(len(reserved)) - int64(recordBytes)
-	} else {
-		budget.add(len(key), recordBytes)
-	}
+	budget.add(len(key), recordBytes)
 	next := s.successorRecordBytes(page)
 	if next > 0 {
 		budget.add(len(key), next)
@@ -332,9 +343,13 @@ func (s *v4Staging) successorRecordBytes(page *v4.Page) int {
 	if page.NextCursor == nil {
 		return 0
 	}
+	return s.terminalRecordBytes(page.Sequence+1, page.NextCursor)
+}
+
+func (s *v4Staging) terminalRecordBytes(sequence uint64, prior *v4.Cursor) int {
 	emptyDigest := sha256.Sum256(nil)
 	terminal := v4.Page{
-		HeaderDigest: s.headerDigest[:], Sequence: page.Sequence + 1, PriorCursor: page.NextCursor,
+		HeaderDigest: s.headerDigest[:], Sequence: sequence, PriorCursor: prior,
 		Terminal: true, EventDigest: emptyDigest[:], OrderedEvents: &v4.Events{},
 	}
 	return sha256.Size + s.codec.PageSize(&terminal)

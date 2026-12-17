@@ -9,6 +9,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func commitV4Opening(t *testing.T, dst interface {
+	RaftControlMetadataStore
+	ApplyRaftEntry(context.Context, uint64, func(context.Context) error) error
+}, job *v4Staging, auth MigrationV4TransferAuthority) {
+	t.Helper()
+	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
+		target, err := OpenMigrationV4Transfer(tx, dst, job.identity.TargetGroupID, job.header, MigrationV4PageLimits{}, auth)
+		require.NoError(t, err)
+		_, err = target.StageHeader()
+		return err
+	}))
+}
+
 func TestV4TransferReplay(t *testing.T) {
 	src, dst := newMVCCStore(), openTestMemComparableStore(t, pebbleMemComparableKeys)
 	h := projectionHeader("d", "m", 12, 40)
@@ -22,6 +35,7 @@ func TestV4TransferReplay(t *testing.T) {
 	limits := MigrationV4PageLimits{1, 1, 1024, 2048}
 	receipts := make(map[uint64]MigrationV4PageEvidence)
 	targetAuthority := v4TestPageAuthority(job, limits, receipts)
+	commitV4Opening(t, dst, job, targetAuthority)
 	sourceAuthority := targetAuthority
 	sourceAuthority.ResolveSource = ordinaryV4Fixture
 	var pageCount int
@@ -39,7 +53,7 @@ func TestV4TransferReplay(t *testing.T) {
 			pageCount++
 			receipts[seq] = evidence
 			for retry := range uint64(2) {
-				require.NoError(t, dst.ApplyRaftEntry(ctx, seq*2-1+retry, func(next context.Context) error {
+				require.NoError(t, dst.ApplyRaftEntry(ctx, seq*2+retry, func(next context.Context) error {
 					localLimits, authority := limits, targetAuthority
 					if retry != 0 {
 						localLimits = MigrationV4PageLimits{1, 1, 1, 1}
@@ -70,7 +84,7 @@ func TestV4TransferReplay(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 4, pageCount)
-	require.NoError(t, dst.ApplyRaftEntry(ctx, 9, func(tx context.Context) error {
+	require.NoError(t, dst.ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, raw, limits, targetAuthority)
 		require.NoError(t, err)
 		require.NoError(t, target.StageSeal(seal))
@@ -128,12 +142,15 @@ func TestV4TransferTargetBudgets(t *testing.T) {
 	raw := pages[0]
 	digest := sha256.Sum256(raw)
 	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: digest}}
-	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
+	exact := MigrationV4PageLimits{2, 2, 2 * len(key), len(raw)}
+	commitV4Opening(t, dst, job, v4TestPageAuthority(job, exact, receipts))
+	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 2, func(tx context.Context) error {
 		for _, limits := range []MigrationV4PageLimits{
 			{1, 2, 1024, 2048}, {2, 1, 1024, 2048}, {2, 2, 2*len(key) - 1, 2048}, {2, 2, 1024, len(raw) - 1},
 		} {
 			trial := newMVCCStore()
-			require.ErrorIs(t, trial.ApplyRaftEntry(t.Context(), 1, func(ctx context.Context) error {
+			commitV4Opening(t, trial, job, v4TestPageAuthority(job, limits, receipts))
+			require.ErrorIs(t, trial.ApplyRaftEntry(t.Context(), 2, func(ctx context.Context) error {
 				target, err := OpenMigrationV4Transfer(ctx, trial, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, limits, receipts))
 				require.NoError(t, err)
 				_, err = target.StageHeader()
@@ -142,10 +159,12 @@ func TestV4TransferTargetBudgets(t *testing.T) {
 				require.Nil(t, ack)
 				return err
 			}), ErrInvalidExportBudget)
-			_, err := trial.ReadRaftControlMetadata(t.Context(), job.key('h', 0))
+			stored, err := trial.ReadRaftControlMetadata(t.Context(), job.key('h', 0))
+			require.NoError(t, err)
+			require.Equal(t, header, stored)
+			_, err = trial.ReadRaftControlMetadata(t.Context(), job.key('p', 1))
 			require.ErrorIs(t, err, ErrKeyNotFound)
 		}
-		exact := MigrationV4PageLimits{2, 2, 2 * len(key), len(raw)}
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, MigrationV4PageLimits{}, v4TestPageAuthority(job, exact, receipts))
 		require.NoError(t, err)
 		_, err = target.StageHeader()

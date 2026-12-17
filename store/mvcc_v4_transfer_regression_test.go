@@ -19,7 +19,8 @@ func TestV4TransferRejectsUnauthenticatedPage(t *testing.T) {
 	limits := MigrationV4PageLimits{1, 1, 1024, 2048}
 	_, pages := projectionPages(t, src, h, limits)
 	raw := pages[0]
-	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
+	commitV4Opening(t, dst, job, v4TestPageAuthority(job, limits, nil))
+	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 2, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, v4TestPageAuthority(job, limits, nil))
 		require.NoError(t, err)
 		_, err = target.StageHeader()
@@ -181,7 +182,8 @@ func TestV4TransferRequiresExactScanOnlyEvidence(t *testing.T) {
 	forgedDigest := sha256.Sum256(forged)
 	receipts := map[uint64]MigrationV4PageEvidence{1: {Digest: forgedDigest}}
 	authority := v4TestPageAuthority(job, limits, receipts)
-	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+	commitV4Opening(t, dst, job, authority)
+	require.NoError(t, dst.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, authority)
 		require.NoError(t, err)
 		_, err = target.StageHeader()

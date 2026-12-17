@@ -164,6 +164,10 @@ func validateControlVersionKey(key []byte, timestamp uint64) error {
 	return nil
 }
 
+// preEntryControlRead selects published metadata while retaining the entry's
+// scope checks. Ordinary control reads see mutations staged by the callback.
+type preEntryControlRead struct{}
+
 func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
 	physical, err := raftControlKey(key)
 	if err != nil {
@@ -185,16 +189,22 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 		if s.db != scope.db {
 			return nil, scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 		}
-		reader = scope.batch
+		if ctx.Value(preEntryControlRead{}) != true {
+			reader = scope.batch
+		}
 	}
-	value, closer, err := reader.Get(s.keys.meta(physical))
+	return s.readControlFrom(ctx, reader, s.keys.meta(physical))
+}
+
+func (s *pebbleStore) readControlFrom(ctx context.Context, reader pebble.Reader, key []byte) ([]byte, error) {
+	value, closer, err := reader.Get(key)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, ErrKeyNotFound
 	}
 	if err != nil {
 		return nil, s.failControlRead(ctx, errors.WithStack(err))
 	}
-	decoded, err := s.decodeRaftControlValue(s.keys.meta(physical), value)
+	decoded, err := s.decodeRaftControlValue(key, value)
 	err = errors.Join(err, errors.WithStack(closer.Close()))
 	if err != nil {
 		return nil, s.failControlRead(ctx, err)
@@ -292,12 +302,20 @@ func (s *mvccStore) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]
 		if scope.failed != nil {
 			return nil, scope.failed
 		}
-		value, err := scope.staged.ReadRaftControlMetadata(ctx, key)
+		reader := scope.staged
+		if ctx.Value(preEntryControlRead{}) == true {
+			reader = s
+		}
+		value, err := reader.readControlMetadata(ctx, key)
 		if err != nil && !errors.Is(err, ErrKeyNotFound) {
 			return nil, scope.fail(err)
 		}
 		return value, err
 	}
+	return s.readControlMetadata(ctx, key)
+}
+
+func (s *mvccStore) readControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
 	if _, err := raftControlKey(key); err != nil {
 		return nil, err
 	}

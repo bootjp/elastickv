@@ -25,7 +25,7 @@ func TestMigrationDrainBeforeOnlineManifest(t *testing.T) {
 				{"armed tracker", true, true, false, ErrMVCCHistoryNotDrained},
 				{"armed source fence", true, false, true, ErrMVCCHistoryNotDrained},
 				{"disarmed tracker", false, true, false, nil},
-				{"target readiness", true, false, false, nil},
+				{"target readiness", true, false, false, ErrMVCCHistoryNotDrained},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					s, inventory := newDrainInventoryFixture(t, layout.format)

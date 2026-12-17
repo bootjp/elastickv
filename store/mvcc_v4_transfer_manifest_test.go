@@ -44,7 +44,8 @@ func TestV4ManifestOversizedRawPage(t *testing.T) {
 	digest := sha256.Sum256(raw)
 	auth := v4TestPageAuthority(job, limits, map[uint64]MigrationV4PageEvidence{1: {Digest: digest}})
 	auth.Projection = local
-	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+	commitV4Opening(t, dst, job, auth)
+	require.NoError(t, dst.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 		target, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, auth)
 		require.NoError(t, err)
 		_, err = target.StageHeader()
@@ -99,7 +100,8 @@ func requireManifestBudgetRejection(t *testing.T, limits MigrationV4PageLimits, 
 	raw := v4Wire(t, &v4.Page{Sequence: 1, Terminal: true, HeaderDigest: job.headerDigest[:], EventDigest: eventDigest[:], OrderedEvents: events})
 	require.Less(t, len(raw), limits.Bytes)
 	require.NoError(t, testV4Codec.DecodePage(raw, new(v4.Page)))
-	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 1, func(tx context.Context) error {
+	commitV4Opening(t, dst, job, auth)
+	require.NoError(t, dst.ApplyRaftEntry(t.Context(), 2, func(tx context.Context) error {
 		session, err := OpenMigrationV4Transfer(tx, dst, h.TargetGroupID, header, limits, auth)
 		require.NoError(t, err)
 		_, err = session.StageHeader()
@@ -155,7 +157,8 @@ func TestV4ManifestOrdinaryTransfer(t *testing.T) {
 	}))
 	require.Len(t, pages, 4)
 	require.EqualValues(t, 3, seal.EventCount)
-	require.NoError(t, dst.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+	commitV4Opening(t, dst, job, auth)
+	require.NoError(t, dst.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 		wrong := auth
 		wrong.Projection = &MigrationV4BracketProjection{Header: h.Clone(), SelectKey: local.SelectKey}
 		wrong.Projection.Header.DescriptorDigest[0]++
@@ -207,7 +210,7 @@ func TestV4ManifestOrdinaryTransfer(t *testing.T) {
 	nextAuth.ResolveSource = func(context.Context, *v4.JobHeader) (MigrationV4SourceSelection, error) {
 		return MigrationV4SourceSelection{ImportedHeader: h, ImportedProjection: local}, nil
 	}
-	require.NoError(t, dst.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+	require.NoError(t, dst.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
 		source, err := OpenMigrationV4Transfer(tx, dst, next.SourceGroupID, nextHeader, profile, nextAuth)
 		require.NoError(t, err)
 		got, err := source.SourceSeal()

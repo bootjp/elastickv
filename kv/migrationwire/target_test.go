@@ -192,6 +192,11 @@ func exerciseTarget(t *testing.T, db *targetStore, restart func()) {
 		require.NoError(t, header(tr))
 		return abort
 	}), abort)
+	headerThenPage := func(tr *store.MigrationV4Transfer) error {
+		require.NoError(t, header(tr))
+		return page(tr)
+	}
+	require.ErrorIs(t, apply(1, f, headerThenPage), store.ErrKeyNotFound)
 	require.ErrorIs(t, apply(1, f, page), store.ErrKeyNotFound)
 	var escaped *store.MigrationV4Transfer
 	require.NoError(t, apply(1, f, func(tr *store.MigrationV4Transfer) error {
@@ -212,7 +217,7 @@ func exerciseTarget(t *testing.T, db *targetStore, restart func()) {
 		})
 		require.ErrorIs(t, err, store.ErrRaftControlScopeRequired)
 	}
-	require.NoError(t, apply(2, f, header))
+	require.NoError(t, apply(2, f, headerThenPage))
 	require.NoError(t, apply(3, f, page))
 	require.NoError(t, apply(4, f, header))
 	restart()
