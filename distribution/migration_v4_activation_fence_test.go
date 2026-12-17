@@ -3,14 +3,13 @@ package distribution
 import (
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
 func TestV4ActivationFenceCanonicalCatalogBinding(t *testing.T) {
 	snap := CatalogSnapshot{Version: 1, ReadTS: 5, Routes: []RouteDescriptor{{RouteID: 1, GroupID: 2}}}
-	ids := []raftbootstrap.Identity{{Group: 2, Cluster: raftbootstrap.UUID{2}}, {Group: 1, Cluster: raftbootstrap.UUID{1}}}
+	ids := []V4ActivationGroup{{Group: 2, Cluster: [16]byte{2}}, {Group: 1, Cluster: [16]byte{1}}}
 	raw, err := canonicalV4ActivationFence(snap, ids)
 	require.NoError(t, err)
 	ids[0], ids[1] = ids[1], ids[0]
@@ -58,7 +57,7 @@ func TestV4ActivationFenceRejectsUsedCatalog(t *testing.T) {
 			require.NoError(t, db.PutAt(ctx, tc.key, tc.value, db.LastCommitTS()+1, 0))
 			snap, err := catalog.Snapshot(ctx)
 			require.NoError(t, err)
-			_, _, err = catalog.V4ActivationFenceValue(ctx, snap, []raftbootstrap.Identity{{Cluster: raftbootstrap.UUID{1}, Group: 2}})
+			_, _, err = catalog.V4ActivationFenceValue(ctx, snap, []V4ActivationGroup{{Cluster: [16]byte{1}, Group: 2}})
 			require.ErrorIs(t, err, ErrCatalogSplitJobConflict)
 		})
 	}

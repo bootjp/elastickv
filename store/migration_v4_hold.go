@@ -1,0 +1,67 @@
+package store
+
+import (
+	"context"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/cockroachdb/errors"
+)
+
+// Only a V4 CONFIRM can create this binding. In particular, reading an older
+// confirmed floor under today's policy cannot manufacture a prior roster.
+type v4HoldConfirmation struct {
+	Index      uint64
+	Roster     raftbootstrap.Digest
+	Activation MVCCActivation
+}
+
+func (s mvccHistoryState) matchesParticipant(receipt v4ParticipantReceipt) bool {
+	p := receipt.Prepare
+	if receipt.Index == 0 || !s.validConfirmation(receipt.Index-1) || !sameConfirmedSnapshotHold(s.Hold, p.Hold) {
+		return false
+	}
+	return s.Confirmation == nil || (s.Confirmation.Roster == p.Roster && s.Confirmation.Activation == p.Activation)
+}
+
+func (s mvccHistoryState) sameConfirmation(next mvccHistoryState) bool {
+	a, b := s.Confirmation, next.Confirmation
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+func (s mvccHistoryState) validConfirmation(applied uint64) bool {
+	p := s.Confirmation
+	if p == nil {
+		return true // historical holds remain readable, but cannot prove V4 admission
+	}
+	h := s.Hold
+	return h.Floor != 0 && p.Index > h.PrepareIndex && p.Index <= applied &&
+		p.Roster != (raftbootstrap.Digest{}) && p.Activation.Index < h.PrepareIndex &&
+		p.Activation.Group == h.Source.SourceGroupID && p.Activation.ConfigurationIndex <= h.ConfigurationIndex &&
+		p.Activation.valid()
+}
+
+func (s *pebbleStore) ConfirmV4HistoryHold(ctx context.Context, index uint64, hold MVCCHistoryHold, activation MVCCActivation, roster raftbootstrap.Digest) (MVCCHistoryWatermarks, error) {
+	return s.applyHistoryTransition(ctx, index, hold, MVCCHistoryConfirm, &v4HoldConfirmation{Index: index, Activation: activation, Roster: roster})
+}
+
+func (s *pebbleStore) bindV4Confirmation(ctx context.Context, state *mvccHistoryState, h MVCCHistoryHold, proof *v4HoldConfirmation) (err error) {
+	if state.Confirmation != nil || !(mvccHistoryState{Hold: h, Confirmation: proof}).validConfirmation(proof.Index) {
+		return ErrStaleMVCCHistoryHold
+	}
+	view := s.db.NewSnapshot()
+	defer func() { err = errors.Join(err, view.Close()) }()
+	id := raftbootstrap.Identity{Group: h.Source.SourceGroupID, Cluster: proof.Activation.Lineage}
+	record, err := s.liveV4Record(view, id)
+	if err != nil || !record.DedicatedControl || record.Entry != proof.Activation {
+		return errors.Join(ErrStaleMVCCHistoryHold, err)
+	}
+	rows := v4PinnedMetadata{s, view}
+	if err := checkV4ConfigurationIndex(ctx, rows, h.ConfigurationIndex); err != nil {
+		return err
+	}
+	if err := checkV4ParticipantRoster(ctx, rows, id, proof.Index-1, proof.Roster); err != nil {
+		return err
+	}
+	state.Confirmation = proof
+	return nil
+}

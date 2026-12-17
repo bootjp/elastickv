@@ -65,7 +65,7 @@ func (p v4SnapshotParticipant) verify(ctx context.Context, st RaftControlMetadat
 	if err := decodeOnlineTransfer(raw, &state); err != nil {
 		return err
 	}
-	if !state.Hold.samePreparation(h) || state.Hold.Floor != h.Floor {
+	if !state.matchesParticipant(p.receipt) {
 		return errV4ParticipantEvidence
 	}
 	return checkV4RetainedHold(ctx, st, h, applied)
@@ -125,6 +125,9 @@ func (s *mvccStore) verifyCarriedMemoryHold(candidate *mvccStore, cut uint64) er
 	}
 	if !sameConfirmedSnapshotHold(prior.Hold, next.Hold) {
 		return nil
+	}
+	if !prior.sameConfirmation(next) {
+		return errV4ParticipantEvidence
 	}
 	if err := s.verifyMemorySnapshotHistory(candidate, next.Hold, cut); err != nil || cut == 0 {
 		return err
@@ -267,6 +270,13 @@ func (s *pebbleStore) verifyCarriedPebbleHold(candidate *pebbleStore, cut uint64
 	if err != nil || !exists || !sameConfirmedSnapshotHold(prior.Hold, next.Hold) {
 		return err
 	}
+	if !prior.sameConfirmation(next) {
+		return errV4ParticipantEvidence
+	}
+	return s.verifyCarriedPebbleHistory(candidate, prior, cut)
+}
+
+func (s *pebbleStore) verifyCarriedPebbleHistory(candidate *pebbleStore, prior mvccHistoryState, cut uint64) error {
 	deleted, err := candidate.snapshotHoldDeletions(prior.Hold, s.mvccReclamations)
 	if err != nil {
 		return err

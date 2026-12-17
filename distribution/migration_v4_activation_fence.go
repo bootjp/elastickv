@@ -8,10 +8,14 @@ import (
 	"math"
 	"slices"
 
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
+
+type V4ActivationGroup struct {
+	Group   uint64
+	Cluster [16]byte
+}
 
 // CatalogV4ActivationFenceKey uses the authenticated V4 catalog namespace.
 // Its suffix is disjoint from per-job prepare and ready keys.
@@ -39,7 +43,7 @@ func (s *CatalogStore) CheckSplitReservationAt(ctx context.Context, ts uint64) e
 
 // V4ActivationFenceValue checks the catalog at the supplied applied snapshot.
 // A retry must match the persisted bytes and allocator sentinel exactly.
-func (s *CatalogStore) V4ActivationFenceValue(ctx context.Context, snap CatalogSnapshot, groups []raftbootstrap.Identity) (value []byte, held bool, err error) {
+func (s *CatalogStore) V4ActivationFenceValue(ctx context.Context, snap CatalogSnapshot, groups []V4ActivationGroup) (value []byte, held bool, err error) {
 	if err := ensureCatalogStore(s); err != nil {
 		return nil, false, err
 	}
@@ -75,16 +79,16 @@ func (s *CatalogStore) matchV4ActivationFenceAt(ctx context.Context, ts uint64, 
 	}
 }
 
-func canonicalV4ActivationFence(snap CatalogSnapshot, groups []raftbootstrap.Identity) ([]byte, error) {
+func canonicalV4ActivationFence(snap CatalogSnapshot, groups []V4ActivationGroup) ([]byte, error) {
 	if snap.ReadTS == 0 || snap.Version == 0 || len(snap.Routes) == 0 || len(groups) == 0 {
 		return nil, errors.WithStack(ErrCatalogSplitJobConflict)
 	}
 	ids := slices.Clone(groups)
-	slices.SortFunc(ids, func(a, b raftbootstrap.Identity) int { return cmp.Compare(a.Group, b.Group) })
+	slices.SortFunc(ids, func(a, b V4ActivationGroup) int { return cmp.Compare(a.Group, b.Group) })
 	raw := appendU64([]byte("elastickv/v11/empty-split-catalog/v1\x00"), snap.Version)
 	raw = appendU64(raw, uint64(len(ids)))
 	for i, id := range ids {
-		if id.Cluster == (raftbootstrap.UUID{}) || (i > 0 && id.Group == ids[i-1].Group) {
+		if id.Cluster == ([16]byte{}) || (i > 0 && id.Group == ids[i-1].Group) {
 			return nil, errors.WithStack(ErrCatalogSplitJobConflict)
 		}
 		raw = appendU64(raw, id.Group)
@@ -93,11 +97,11 @@ func canonicalV4ActivationFence(snap CatalogSnapshot, groups []raftbootstrap.Ide
 	return appendV4ActivationFenceRoutes(raw, snap.Routes, ids)
 }
 
-func appendV4ActivationFenceRoutes(raw []byte, routes []RouteDescriptor, ids []raftbootstrap.Identity) ([]byte, error) {
+func appendV4ActivationFenceRoutes(raw []byte, routes []RouteDescriptor, ids []V4ActivationGroup) ([]byte, error) {
 	// SnapshotAt returns routes in canonical catalog order.
 	raw = appendU64(raw, uint64(len(routes)))
 	for _, route := range routes {
-		_, covered := slices.BinarySearchFunc(ids, route.GroupID, func(id raftbootstrap.Identity, group uint64) int { return cmp.Compare(id.Group, group) })
+		_, covered := slices.BinarySearchFunc(ids, route.GroupID, func(id V4ActivationGroup, group uint64) int { return cmp.Compare(id.Group, group) })
 		if !covered || route.State != RouteStateActive || route.MigrationJobID != 0 || route.MinWriteTSExclusive != 0 {
 			return nil, errors.WithStack(ErrCatalogSplitJobConflict)
 		}

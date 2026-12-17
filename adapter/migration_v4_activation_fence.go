@@ -85,12 +85,12 @@ func (s *DistributionServer) checkV4InitialFleet(ctx context.Context, snap distr
 	return nil
 }
 
-func (s *DistributionServer) checkV4FleetMember(ctx context.Context, expected raftbootstrap.Identity, fence [32]byte) error {
+func (s *DistributionServer) checkV4FleetMember(ctx context.Context, expected distribution.V4ActivationGroup, fence [32]byte) error {
 	id, reader, err := s.v4Participant(expected.Group)
 	checker, ok := reader.(interface {
 		CheckV4ActivationFence(context.Context, raftbootstrap.Identity, [32]byte) error
 	})
-	if err != nil || id != expected || !ok {
+	if err != nil || id.Group != expected.Group || id.Cluster != expected.Cluster || !ok {
 		return errors.Join(errV4Authority, err)
 	}
 	return errors.WithStack(checker.CheckV4ActivationFence(ctx, id, fence))
@@ -106,14 +106,14 @@ func (s *DistributionServer) checkV4ActivationFenceReady(ctx context.Context) er
 	return s.verifyStartSplitMigrationCatalogReady(ctx)
 }
 
-func (s *DistributionServer) v4ActivationFenceGroups() ([]raftbootstrap.Identity, error) {
-	groups := make([]raftbootstrap.Identity, 0, len(s.knownRaftGroups))
+func (s *DistributionServer) v4ActivationFenceGroups() ([]distribution.V4ActivationGroup, error) {
+	groups := make([]distribution.V4ActivationGroup, 0, len(s.knownRaftGroups))
 	for group := range s.knownRaftGroups {
 		id, reader, err := s.v4Participant(group)
 		if err != nil || reader == nil || id.Group != group {
 			return nil, errors.Join(errV4Authority, err)
 		}
-		groups = append(groups, id)
+		groups = append(groups, distribution.V4ActivationGroup{Group: id.Group, Cluster: id.Cluster})
 	}
 	return groups, nil
 }

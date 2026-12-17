@@ -38,10 +38,11 @@ type MVCCHistoryHold struct {
 }
 
 type mvccHistoryState struct {
-	Hold   MVCCHistoryHold
-	Cursor []byte
-	Done   bool
-	Scope  []byte `json:",omitempty"`
+	Confirmation *v4HoldConfirmation `json:",omitempty"`
+	Hold         MVCCHistoryHold
+	Cursor       []byte
+	Done         bool
+	Scope        []byte `json:",omitempty"`
 }
 
 type MVCCHistoryWatermarks struct {
@@ -136,6 +137,9 @@ func (s *pebbleStore) verifySnapshotMVCCHistoryHold(db pebble.Reader, index uint
 	if err := decodeOnlineTransfer(body, &state); err != nil {
 		return errors.Join(ErrStaleMVCCHistoryHold, err)
 	}
+	if !state.validConfirmation(index) {
+		return ErrStaleMVCCHistoryHold
+	}
 	return s.verifySnapshotMVCCWatermark(db, index, state.Hold)
 }
 
@@ -157,6 +161,10 @@ func (s *pebbleStore) verifySnapshotMVCCWatermark(db pebble.Reader, index uint64
 }
 
 func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, hold MVCCHistoryHold, phase MVCCHistoryHoldPhase) (MVCCHistoryWatermarks, error) {
+	return s.applyHistoryTransition(ctx, index, hold, phase, nil)
+}
+
+func (s *pebbleStore) applyHistoryTransition(ctx context.Context, index uint64, hold MVCCHistoryHold, phase MVCCHistoryHoldPhase, proof *v4HoldConfirmation) (MVCCHistoryWatermarks, error) {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 	s.applyMu.Lock()
@@ -180,10 +188,8 @@ func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, ho
 	if err := s.validateMVCCHistoryHold(index, hold, phase, state, exists); err != nil {
 		return report, err
 	}
-	if phase == MVCCHistoryRelease {
-		if err := s.checkV4ParticipantUnprepared(hold.Source.JobID); err != nil {
-			return report, err
-		}
+	if err := s.checkHistoryParticipant(ctx, &state, hold, phase, proof); err != nil {
+		return report, err
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
@@ -197,6 +203,16 @@ func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, ho
 		s.minRetainedTS, s.pendingMinRetainedTS = hold.Floor, 0
 	}
 	return report, nil
+}
+
+func (s *pebbleStore) checkHistoryParticipant(ctx context.Context, state *mvccHistoryState, h MVCCHistoryHold, phase MVCCHistoryHoldPhase, proof *v4HoldConfirmation) error {
+	if phase == MVCCHistoryRelease {
+		return s.checkV4ParticipantUnprepared(h.Source.JobID)
+	}
+	if proof != nil {
+		return s.bindV4Confirmation(ctx, state, h, proof)
+	}
+	return nil
 }
 
 // Called with dbMu held. Receipt publication takes dbMu exclusively.
