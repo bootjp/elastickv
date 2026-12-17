@@ -1,6 +1,9 @@
 package raftadmission
 
 import (
+	"log/slog"
+	"time"
+
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
@@ -45,7 +48,25 @@ func (a *Arbiter) PublishRecoveryWith(ticket RecoveryTicket, policy raftbootstra
 	return err
 }
 
+func (g *group) noteDataRevocation() {
+	if g.peerStage == peersession.DataReady && g.dataRevokedAt.IsZero() {
+		g.dataRevokedAt = time.Now()
+	}
+}
+
+func (g *group) takeReopenLog(id uint64) []any {
+	if g.peerStage != peersession.DataReady || g.dataRevokedAt.IsZero() {
+		return nil
+	}
+	elapsed := time.Since(g.dataRevokedAt)
+	g.dataRevokedAt = time.Time{}
+	return []any{"group_id", id, "term", g.native.Term, "leader_id", g.native.LeaderID,
+		"config_index", g.native.ConfigurationIndex, "generation", g.generation,
+		"session_generation", g.sessionGeneration, "closed_for", elapsed}
+}
+
 func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
+	var reopened []any
 	retire, err := func() (func(), error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -71,10 +92,14 @@ func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
 			return retire, errors.WithStack(err)
 		}
 		g.sessionGeneration, g.peerStage = next, stage
+		reopened = g.takeReopenLog(id)
 		return retire, nil
 	}()
 	if retire != nil {
 		retire()
+	}
+	if reopened != nil {
+		slog.Info("protected data admission republished", reopened...)
 	}
 	return err
 }

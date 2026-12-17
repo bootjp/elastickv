@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -62,6 +63,7 @@ type PayloadInspection struct {
 }
 
 type group struct {
+	dataRevokedAt                                   time.Time
 	native                                          raftengine.NativeState
 	generation                                      uint64
 	observed, reconciled, joined, loaded            bool
@@ -228,6 +230,7 @@ func (a *Arbiter) invalidateLocked(id uint64) {
 	if g == nil {
 		return
 	}
+	g.noteDataRevocation()
 	g.generation++
 	if g.generation == 0 || (id == a.config.DefaultGroup && a.permissionGeneration == math.MaxUint64) {
 		a.latchFatalLocked(ErrClosed)
