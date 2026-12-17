@@ -237,6 +237,7 @@ func (a *Arbiter) invalidateLocked(id uint64) {
 	}
 	g.reconciled, g.waitingLearner = false, false
 	if id == a.config.DefaultGroup {
+		a.notePermissionRevocationLocked()
 		g.loaded = false
 		a.permissionGeneration++
 		a.encryption.observed = false

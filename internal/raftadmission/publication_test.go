@@ -1,11 +1,57 @@
 package raftadmission
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAdmissionRevocationTiming(t *testing.T) {
+	t.Parallel()
+	publish := func(peersession.Stage, uint64) (func(), error) { return nil, nil }
+	for _, tc := range []struct {
+		name  string
+		group uint64
+	}{
+		{"local", 2},
+		{"default", 1},
+		{"encryption", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAdmission(t, tc.group == 0)
+			projection := sha256.Sum256([]byte("image"))
+			recipe := sha256.Sum256([]byte("recipe"))
+			if tc.group == 0 {
+				publishRotationProjection(t, a, projection)
+				completeRotationFixture(t, a, recipe, projection)
+			}
+			loadAdmissionCatalog(t, a)
+			require.NoError(t, a.PublishStage(1, publish))
+			require.NoError(t, a.PublishStage(2, publish))
+			if tc.group != 0 {
+				a.Suspend(tc.group)
+				require.Equal(t, tc.group == 2, a.groups[1].dataRevokedAt.IsZero())
+				require.False(t, a.groups[2].dataRevokedAt.IsZero())
+				return
+			}
+			end := a.BeginEncryptionMutation()
+			first := a.groups[2].dataRevokedAt
+			require.False(t, first.IsZero())
+			require.False(t, a.groups[1].dataRevokedAt.IsZero())
+			require.NoError(t, a.PublishStage(2, publish))
+			require.Equal(t, first, a.groups[2].dataRevokedAt)
+			end()
+			publishRotationProjection(t, a, projection)
+			completeRotationFixture(t, a, recipe, projection)
+			for _, id := range []uint64{1, 2} {
+				require.NoError(t, a.PublishStage(id, publish))
+				require.True(t, a.groups[id].dataRevokedAt.IsZero())
+			}
+		})
+	}
+}
 
 func TestRecoveryPublicationCleanupRunsOutsideAdmission(t *testing.T) {
 	t.Parallel()

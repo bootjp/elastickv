@@ -48,6 +48,12 @@ func (a *Arbiter) PublishRecoveryWith(ticket RecoveryTicket, policy raftbootstra
 	return err
 }
 
+func (a *Arbiter) notePermissionRevocationLocked() {
+	for _, g := range a.groups {
+		g.noteDataRevocation()
+	}
+}
+
 func (g *group) noteDataRevocation() {
 	if g.peerStage == peersession.DataReady && g.dataRevokedAt.IsZero() {
 		g.dataRevokedAt = time.Now()
@@ -79,6 +85,8 @@ func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
 			return nil, nil
 		}
 		if stage == g.peerStage {
+			// Permission can recover between refreshes without a peer downgrade.
+			reopened = g.takeReopenLog(id)
 			return nil, nil
 		}
 		next := g.sessionGeneration + 1
@@ -91,6 +99,8 @@ func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
 			a.invalidateLocked(id)
 			return retire, errors.WithStack(err)
 		}
+		// The stage changed, so a previously published DataReady is ending.
+		g.noteDataRevocation()
 		g.sessionGeneration, g.peerStage = next, stage
 		reopened = g.takeReopenLog(id)
 		return retire, nil
