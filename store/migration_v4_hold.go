@@ -43,7 +43,33 @@ func (s mvccHistoryState) matchesParticipant(receipt v4ParticipantReceipt) bool 
 	if receipt.Index == 0 || !s.validConfirmation(receipt.Index-1) || !sameConfirmedSnapshotHold(s.Hold, p.Hold) {
 		return false
 	}
-	return s.Confirmation == nil || (s.Confirmation.Roster == p.Roster && s.Confirmation.Activation == p.Activation)
+	if s.Confirmation == nil {
+		return p.ConfirmationIndex == 0
+	}
+	return s.Confirmation.Index == p.ConfirmationIndex && s.Confirmation.Roster == p.Roster && s.Confirmation.Activation == p.Activation
+}
+
+// Derive the local index from the preceding committed hold. Never compare
+// indices from different groups or trust a proposed confirmation index.
+func (p *v4ParticipantPrepare) bindConfirmation(ctx context.Context, st RaftControlMetadataReader, applied uint64) error {
+	if p.DrainedBracketID == 0 {
+		return nil
+	}
+	raw, err := st.ReadRaftControlMetadata(ctx, mvccHistoryHoldKey)
+	if err != nil {
+		return errors.Join(errV4ParticipantEvidence, err)
+	}
+	var state mvccHistoryState
+	if err := decodeOnlineTransfer(raw, &state); err != nil || state.Confirmation == nil {
+		return errors.Join(errV4ParticipantEvidence, err)
+	}
+	proof := state.Confirmation
+	if !state.validConfirmation(applied) || !sameConfirmedSnapshotHold(state.Hold, p.Hold) ||
+		proof.Roster != p.Roster || proof.Activation != p.Activation {
+		return errV4ParticipantEvidence
+	}
+	p.ConfirmationIndex = proof.Index
+	return nil
 }
 
 func (s mvccHistoryState) sameConfirmation(next mvccHistoryState) bool {

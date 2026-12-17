@@ -44,7 +44,7 @@ func (b V4TransferBinding) participants(h *v4.JobHeader, lock uint64) (V4Prepare
 }
 
 func (d V4PrepareDecision) matchesTransfer(p, q v4ParticipantPrepare, h *v4.JobHeader, lock uint64) bool {
-	return d.matches(p.v4ParticipantFence) && p.DrainedBracketID == lock && p.matchesExport(h, d.Profile) &&
+	return d.matches(p.v4ParticipantFence) && confirmedV4TransferPair(p, q, lock) && p.matchesExport(h, d.Profile) &&
 		q.ConfigurationIndex == h.TargetConfigurationIndex && bytes.Equal(q.Hold.Source.Lineage[:], h.TargetLineage) && bytes.Equal(q.Hold.MigrationV4HoldID(), h.TargetHoldID)
 }
 

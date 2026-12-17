@@ -48,6 +48,7 @@ type v4ParticipantPrepare struct {
 	Roster             raftbootstrap.Digest
 	Activation         MVCCActivation // the V4 activation entry, including term and digest
 	Hold               MVCCHistoryHold
+	ConfirmationIndex  uint64 `json:",omitempty"`
 }
 
 type v4ParticipantReceipt struct {
@@ -159,7 +160,11 @@ func (p v4ParticipantPrepare) validAt(applied uint64) bool {
 	return group != (raftbootstrap.Identity{}) && p.valid() && p.matchesHoldRange() &&
 		p.Activation.valid() && p.Activation.Group == group.Group && p.Activation.Lineage == group.Cluster &&
 		p.Activation.ConfigurationIndex <= p.ConfigurationIndex && p.Activation.Index < p.Hold.PrepareIndex &&
-		p.validRetainedCut(applied, group.Group)
+		p.validRetainedCut(applied, group.Group) && p.validConfirmationIndex(applied)
+}
+
+func (p v4ParticipantPrepare) validConfirmationIndex(applied uint64) bool {
+	return p.ConfirmationIndex == 0 || (p.ConfirmationIndex > p.Hold.PrepareIndex && p.ConfirmationIndex <= applied)
 }
 
 func (p v4ParticipantPrepare) matchesHoldRange() bool {
@@ -201,6 +206,9 @@ func confirmedV4Prepare(ctx context.Context, st v4ParticipantStore, e v4Particip
 	p := v4ParticipantPrepare{v4ParticipantFence: e.Fence, ConfigurationIndex: e.Configuration.Index, Roster: e.ConfirmedRoster, Activation: e.Activation, Hold: hold, Role: e.role()}
 	if p.JobID != job || !p.validAt(applied) {
 		return v4ParticipantPrepare{}, errV4ParticipantEvidence
+	}
+	if err := p.bindConfirmation(ctx, st, applied); err != nil {
+		return v4ParticipantPrepare{}, err
 	}
 	return p, checkV4RetainedHold(ctx, st, hold, applied)
 }

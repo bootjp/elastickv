@@ -11,8 +11,13 @@ func (d V4PrepareDecision) V4TransferHolds(source, target V4PreparedCut, floor, 
 		return empty, empty, err
 	}
 	digest, err := V4PreparedPairDigest(source, target, d.JobID, d.Attempt)
-	if err != nil || digest != d.PairDigest || lockBracket == 0 || source.participant.receipt.Prepare.DrainedBracketID != lockBracket {
+	if err != nil || digest != d.PairDigest || !confirmedV4TransferPair(source.participant.receipt.Prepare, target.participant.receipt.Prepare, lockBracket) {
 		return empty, empty, errors.Join(errV4ParticipantEvidence, err)
 	}
 	return source.recoveredHold(), target.recoveredHold(), nil
+}
+
+func confirmedV4TransferPair(source, target v4ParticipantPrepare, lock uint64) bool {
+	return lock != 0 && source.DrainedBracketID == lock && target.DrainedBracketID == lock &&
+		source.ConfirmationIndex != 0 && target.ConfirmationIndex != 0
 }

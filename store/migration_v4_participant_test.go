@@ -214,6 +214,11 @@ func (f participantFixture) seedCapture(t *testing.T, role string, captureIndex 
 
 func (f participantFixture) seedLayout(t *testing.T, role string, captureIndex uint64, dedicatedControl bool) (v4ParticipantPrepare, v4ParticipantEvidence) {
 	t.Helper()
+	return f.seedHistory(t, role, captureIndex, dedicatedControl, false)
+}
+
+func (f participantFixture) seedHistory(t *testing.T, role string, captureIndex uint64, dedicatedControl, confirmed bool) (v4ParticipantPrepare, v4ParticipantEvidence) {
+	t.Helper()
 	ctx := t.Context()
 	source := fixtureParticipantIdentity("source")
 	target := fixtureParticipantIdentity("target")
@@ -244,12 +249,20 @@ func (f participantFixture) seedLayout(t *testing.T, role string, captureIndex u
 	require.NoError(t, f.PutAt(ctx, MigrationConfigurationIndexKey(), binary.BigEndian.AppendUint64(nil, 2), 1, 0))
 	require.NoError(t, f.PutAt(ctx, []byte("n"), []byte("visible"), 10, 0))
 	f.activateRoute(t, e, dedicatedControl)
+	roster, err := raftbootstrap.ConfigurationDigest(e.Configuration)
+	require.NoError(t, err)
+	var confirmedAt uint64
 	if disk, ok := f.MVCCStore.(*pebbleStore); ok {
 		prepared := hold
 		prepared.Floor = 0
 		_, err := disk.ApplyMVCCHistoryHold(ctx, 6, prepared, MVCCHistoryPrepare)
 		require.NoError(t, err)
-		_, err = disk.ApplyMVCCHistoryHold(ctx, 7, hold, MVCCHistoryConfirm)
+		if confirmed {
+			confirmedAt = 7
+			_, err = disk.ConfirmV4HistoryHold(ctx, confirmedAt, hold, e.Activation, roster)
+		} else {
+			_, err = disk.ApplyMVCCHistoryHold(ctx, 7, hold, MVCCHistoryConfirm)
+		}
 		require.NoError(t, err)
 	} else {
 		memory, ok := f.MVCCStore.(*mvccStore)
@@ -257,15 +270,13 @@ func (f participantFixture) seedLayout(t *testing.T, role string, captureIndex u
 		memory.SetMinRetainedTS(hold.Floor)
 		f.setMemoryHold(t, 7, hold, false)
 	}
-	roster, err := raftbootstrap.ConfigurationDigest(e.Configuration)
-	require.NoError(t, err)
 	e.ConfirmedRoster = roster
 	// Each fixture reserves capacity for its evidence and local control rows.
 	e.Capacity = v4ParticipantCapacity{Applied: 8, Roster: roster, Members: map[uint64]v4ControlUsage{
 		1: {Records: 16, Bytes: 16 << 10}, 2: {Records: 16, Bytes: 32 << 10},
 	}}
 	f.putEvidence(t, 8, e)
-	return v4ParticipantPrepare{e.Fence, role, 2, roster, e.Activation, hold}, e
+	return v4ParticipantPrepare{e.Fence, role, 2, roster, e.Activation, hold, confirmedAt}, e
 }
 
 func (f participantFixture) check(t *testing.T, index uint64, receipt []byte) {
@@ -1590,7 +1601,7 @@ func TestV4ParticipantPrepareWALSyncError(t *testing.T) {
 	f := openParticipantFixture(t, "pebble", dir, "source")
 	e, err := f.readV4ParticipantEvidence(t.Context(), 11)
 	require.NoError(t, err)
-	p := v4ParticipantPrepare{e.Fence, "source", e.Configuration.Index, e.ConfirmedRoster, e.Activation, e.ConfirmedHold}
+	p := v4ParticipantPrepare{e.Fence, "source", e.Configuration.Index, e.ConfirmedRoster, e.Activation, e.ConfirmedHold, 0}
 	want, err := json.Marshal(v4ParticipantReceipt{9, p})
 	require.NoError(t, err)
 	index, _, _ := RetirementProgressForTest(t, f.MVCCStore)

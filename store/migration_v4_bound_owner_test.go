@@ -11,7 +11,7 @@ func TestV4BoundSourcePartition(t *testing.T) {
 	ctx := t.Context()
 	prepare := func(role string) (*pebbleStore, v4ParticipantPrepare) {
 		f := openParticipantFixture(t, "pebble", t.TempDir(), role)
-		p, e := f.seed(t, role)
+		p, e := f.seedHistory(t, role, 5, true, true)
 		p.DrainedBracketID = 42
 		e.Fence, e.Capacity.Applied = p.v4ParticipantFence, 9
 		f.putEvidence(t, 9, e)

@@ -15,7 +15,7 @@ import (
 func terminalV4Participant(t *testing.T, role string) (*pebbleStore, v4ParticipantPrepare) {
 	t.Helper()
 	f := openParticipantFixture(t, "pebble", t.TempDir(), role)
-	p, e := f.seedLayout(t, role, 5, true)
+	p, e := f.seedHistory(t, role, 5, true, true)
 	p.DrainedBracketID = 42
 	e.Fence = p.v4ParticipantFence
 	f.putEvidence(t, 9, e)
