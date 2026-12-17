@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/monitoring"
 	"github.com/cockroachdb/errors"
 	"github.com/tidwall/redcon"
 	"google.golang.org/grpc/codes"
@@ -70,20 +71,22 @@ func redisOwnedCommandSupported(name string) bool {
 }
 
 type redisAdmissionObserver interface {
-	ObserveRedisAdmissionFailure(command, phase string)
+	ObserveRedisAdmissionFailure(command string, phase monitoring.RedisAdmissionPhase)
 }
 
-func (r *RedisServer) observeAdmissionFailure(name, phase string) {
+var _ redisAdmissionObserver = (*monitoring.RedisMetrics)(nil)
+
+func (r *RedisServer) observeAdmissionFailure(name string, phase monitoring.RedisAdmissionPhase) {
 	if o, ok := r.requestObserver.(redisAdmissionObserver); ok {
 		o.ObserveRedisAdmissionFailure(name, phase)
 	}
 }
 
-func admissionStartPhase(err error) string {
+func admissionStartPhase(err error) monitoring.RedisAdmissionPhase {
 	if status.Code(err) == codes.Unavailable {
-		return "gate"
+		return monitoring.RedisAdmissionGate
 	}
-	return "begin"
+	return monitoring.RedisAdmissionBegin
 }
 
 func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handler func(redcon.Conn, redcon.Command), cmd redcon.Command, start time.Time) {
@@ -98,7 +101,7 @@ func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handle
 		return
 	}
 	if owner.Context() == nil {
-		r.observeAdmissionFailure(name, "begin")
+		r.observeAdmissionFailure(name, monitoring.RedisAdmissionBegin)
 		defer owner.CancelAndJoin()
 		_ = owner.Finish(errRedisAdmission)
 		conn.WriteError(errRedisAdmission.Error())
@@ -129,7 +132,7 @@ func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handle
 		r.dispatchCommandUnowned(carrier, name, func(c redcon.Conn, command redcon.Command) {
 			// Validate the captured owner at execution, never mint a replacement.
 			if err := errors.Join(carrier.cancellationError(), owner.Validate()); err != nil {
-				carrier.observeAdmissionFailure("validate")
+				carrier.observeAdmissionFailure(monitoring.RedisAdmissionValidate)
 				carrier.resultErr = errors.Join(carrier.resultErr, err)
 				return
 			}
@@ -317,7 +320,7 @@ func (c *redisOwnedConn) publish() {
 	c.publishResult(true)
 }
 
-func (c *redisOwnedConn) observeAdmissionFailure(phase string) {
+func (c *redisOwnedConn) observeAdmissionFailure(phase monitoring.RedisAdmissionPhase) {
 	if c.admissionObserver != nil {
 		c.admissionObserver.ObserveRedisAdmissionFailure(c.commandName, phase)
 		c.admissionObserver = nil
@@ -338,9 +341,9 @@ func (c *redisOwnedConn) publishResult(terminal bool) bool {
 	}
 	if validationErr != nil || (finishedErr != nil && !errors.Is(finishedErr, c.resultErr)) {
 		if validationErr != nil {
-			c.observeAdmissionFailure("result")
+			c.observeAdmissionFailure(monitoring.RedisAdmissionResult)
 		} else {
-			c.observeAdmissionFailure("finish")
+			c.observeAdmissionFailure(monitoring.RedisAdmissionFinish)
 		}
 		c.writeTerminalFailure()
 		return false

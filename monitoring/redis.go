@@ -211,14 +211,25 @@ func newRedisMetrics(registerer prometheus.Registerer) *RedisMetrics {
 	return m
 }
 
+// RedisAdmissionPhase identifies where protected command admission failed.
+type RedisAdmissionPhase string
+
+const (
+	RedisAdmissionGate     RedisAdmissionPhase = "gate"
+	RedisAdmissionBegin    RedisAdmissionPhase = "begin"
+	RedisAdmissionValidate RedisAdmissionPhase = "validate"
+	RedisAdmissionResult   RedisAdmissionPhase = "result"
+	RedisAdmissionFinish   RedisAdmissionPhase = "finish"
+)
+
 // ObserveRedisAdmissionFailure never labels a series with error text or user data.
-func (m *RedisMetrics) ObserveRedisAdmissionFailure(command, phase string) {
+func (m *RedisMetrics) ObserveRedisAdmissionFailure(command string, phase RedisAdmissionPhase) {
 	if m == nil {
 		return
 	}
 	switch phase {
-	case "gate", "begin", "validate", "result", "finish":
-		m.admissionFailures.WithLabelValues(normalizeRedisCommand(command), phase).Inc()
+	case RedisAdmissionGate, RedisAdmissionBegin, RedisAdmissionValidate, RedisAdmissionResult, RedisAdmissionFinish:
+		m.admissionFailures.WithLabelValues(normalizeRedisCommand(command), string(phase)).Inc()
 	}
 }
 
