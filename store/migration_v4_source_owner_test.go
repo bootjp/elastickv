@@ -11,7 +11,11 @@ func TestV4PreparedSourceOwnership(t *testing.T) {
 	f := openParticipantFixture(t, "pebble", t.TempDir(), "source")
 	p, _ := f.seed(t, "source")
 	receipt := v4ParticipantReceipt{Index: 9, Prepare: p}
-	owner := MigrationOwnershipState{
+	checkV4PreparedOwner(t, f, receipt, fixtureV4SourceOwner(p))
+}
+
+func fixtureV4SourceOwner(p v4ParticipantPrepare) MigrationOwnershipState {
+	return MigrationOwnershipState{
 		JobID: p.JobID, LocalGroupID: p.Source.Group, OwnerGroupID: p.Source.Group,
 		Role: MigrationOwner, Generation: p.OwnershipGeneration, WriteFloorKnown: true,
 		ConfigurationIndex: p.ConfigurationIndex, CatalogVersion: p.CatalogVersion, AppliedIndex: 5,
@@ -21,6 +25,10 @@ func TestV4PreparedSourceOwnership(t *testing.T) {
 			CatalogVersion: p.CatalogVersion, ConfigurationIndex: p.ConfigurationIndex,
 			AppliedIndex: 5, DescriptorHash: p.ChildHash[:]}},
 	}
+}
+
+func checkV4PreparedOwner(t *testing.T, f participantFixture, receipt v4ParticipantReceipt, owner MigrationOwnershipState) {
+	t.Helper()
 	s, ok := f.MVCCStore.(*pebbleStore)
 	require.True(t, ok)
 	write := func(ledger ...MigrationOwnershipState) {

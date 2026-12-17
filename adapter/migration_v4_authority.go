@@ -256,14 +256,7 @@ func (p *migrationV4OpenProof) matchesHold(h store.MVCCHistoryHold, group uint64
 }
 
 func migrationV4HoldID(h store.MVCCHistoryHold) []byte {
-	data := []byte("migration/v4/hold\x00")
-	for _, n := range []uint64{h.Source.SourceGroupID, h.Source.JobID, h.Source.Generation, h.Source.Index, h.ConfigurationIndex, h.PrepareIndex, h.Floor} {
-		data = binary.BigEndian.AppendUint64(data, n)
-	}
-	data = append(data, h.Source.Lineage[:]...)
-	data = appendV4Field(data, h.Start)
-	sum := sha256.Sum256(appendV4Field(data, h.End))
-	return sum[:]
+	return h.MigrationV4HoldID()
 }
 
 func appendV4Field(dst, field []byte) []byte {

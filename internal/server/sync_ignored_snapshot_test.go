@@ -126,8 +126,10 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 	for i := range ids {
 		ids[i].protectedStreamInterceptor = wires[i].intercept
 	}
-	members := multiEnablementStart(t, base, ids, true)
-	defer multiEnablementStop(t, members)
+	// Elect the leader from the two log-retaining voters before starting
+	// the checkpoint voter with its own snapshot count.
+	const ci = 2
+	members := multiEnablementStart(t, base, ids[:ci], true)
 	a := multiEnablementLeader(t, members)
 	var ai int
 	for i, member := range members {
@@ -135,13 +137,12 @@ func TestSyncIgnoredSnapshotPublicAdmission(t *testing.T) {
 			ai = i
 		}
 	}
-	bi := (ai + 1) % len(members)
-	ci := (ai + 2) % len(members)
+	bi := 1 - ai
 	cfg, err := a.runtime.Engine.Configuration(t.Context())
 	require.NoError(t, err)
-	multiEnablementStop(t, []*multiEnablementProcess{members[ci]})
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
-	members[ci] = multiEnablementStartMember(t, base, ids[ci], cfg.Servers, true)
+	members = append(members, multiEnablementStartMember(t, base, ids[ci], cfg.Servers, true))
+	defer multiEnablementStop(t, members)
 	require.Eventually(t, members[ci].runtime.PublicReady, bootstrapE2EWaitTimeout, time.Millisecond)
 	wire := &wires[bi]
 	wire.appendRelease, wire.bodyEntered, wire.bodyRelease = make(chan struct{}), make(chan struct{}), make(chan struct{})

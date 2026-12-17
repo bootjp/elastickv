@@ -2,10 +2,12 @@ package adapter
 
 import (
 	"context"
+	"crypto/sha256"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -142,7 +144,30 @@ func (s *DistributionServer) reconcileV4Prepare(ctx context.Context, job distrib
 		return err
 	}
 	if c.Decision != nil {
-		return errors.New("migration v4: prepare pair verified; indexed transfer authority required")
+		return s.reconcileV4Ready(ctx, c, source, target)
 	}
 	return nil
+}
+
+// The two cuts come from independent applied barriers. Record only a complete,
+// ordered manifest; missing terminal state is retryable, never an empty bracket.
+func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distribution.V4PrepareCut, source, target store.V4PreparedCut) error {
+	d := *c.Decision
+	plan, err := preparedTransferPlan(c, d, source, target)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	hash.Write([]byte("elastickv/migration/v4/ready/v1\x00"))
+	hash.Write(d.PairDigest[:])
+	hash.Write(d.Manifest[:])
+	for _, descriptor := range plan {
+		header := migrationwire.DomainJobHeader(descriptor.header)
+		digest, err := d.V4TerminalDigest(source, target, migrationwire.Codec{}, header)
+		if err != nil {
+			return errors.Wrapf(err, "verify transfer bracket %d", header.BracketID)
+		}
+		hash.Write(digest[:])
+	}
+	return s.recordV4Ready(ctx, d, [32]byte(hash.Sum(nil)))
 }

@@ -43,8 +43,12 @@ func v4DataSeed(get func([]byte) ([]byte, error), job []byte, digest [sha256.Siz
 	if err != nil || stored.digest != digest {
 		return [sha256.Size]byte{}, errors.Join(errV4Stream, err)
 	}
-	h := sha256.Sum256(stored.header)
-	return sha256.Sum256(append(h[:], stored.profile...)), nil
+	return v4StreamSeed(stored.header, stored.profile), nil
+}
+
+func v4StreamSeed(header, profile []byte) [sha256.Size]byte {
+	h := sha256.Sum256(header)
+	return sha256.Sum256(append(h[:], profile...))
 }
 
 // Each indexed page application commits both the authenticated page digest
@@ -62,18 +66,25 @@ func v4PageChain(previous, digest [sha256.Size]byte, indexed bool) [sha256.Size]
 
 type v4DataImage struct {
 	get     func([]byte) ([]byte, error)
-	streams map[string]bool // true when the job has a dedicated layout
+	streams map[string]bool     // true when the job has a dedicated layout
+	exports map[string]struct{} // source checkpoint keys, including malformed suffixes
 	rows    uint64
 }
 
 func (im *v4DataImage) observe(k string) {
-	const prefix = "migration-v4/"
-	const jobSize = len(prefix) + 2*v4SequenceBytes
+	const jobSize = len(v4ExportJobPrefix) + 2*v4SequenceBytes
 	if strings.HasPrefix(k, v4DataPrefix) {
 		im.rows++
 		return
 	}
-	if len(k) == jobSize+1+v4SequenceBytes && strings.HasPrefix(k, prefix) {
+	if len(k) <= jobSize || !strings.HasPrefix(k, v4ExportJobPrefix) {
+		return
+	}
+	if k[jobSize] == 'x' {
+		im.observeExport(k)
+		return
+	}
+	if len(k) == jobSize+1+v4SequenceBytes {
 		switch k[jobSize] {
 		case 'd':
 			im.streams[k[:jobSize]] = true
@@ -198,6 +209,9 @@ func (im v4DataImage) verifyStream(job string, old, next v4DataCut) error {
 }
 
 func (im v4DataImage) verifyReplacement(old v4DataImage) error {
+	if err := im.verifyExportReplacement(old); err != nil {
+		return err
+	}
 	for job, dedicated := range old.streams {
 		if dedicated && !im.streams[job] {
 			return errV4Stream

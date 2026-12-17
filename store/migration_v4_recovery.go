@@ -16,6 +16,7 @@ import (
 type V4PreparedCut struct {
 	participant v4SnapshotParticipant
 	sourceOwner v4SourceOwnerObservation
+	transfer    map[string][]byte
 }
 
 type V4PreparedReader interface {
@@ -72,6 +73,12 @@ func (s *pebbleStore) ReadV4PreparedCut(ctx context.Context, id raftbootstrap.Id
 	cut.sourceOwner, err = s.readV4SourceOwner(view, cut.participant.receipt)
 	if err != nil {
 		return V4PreparedCut{}, err
+	}
+	if record.DedicatedControl {
+		cut.transfer, err = s.readV4TransferRows(ctx, view, job)
+		if err != nil {
+			return V4PreparedCut{}, err
+		}
 	}
 	return cut, nil
 }

@@ -301,14 +301,45 @@ therefore requires a distinct activation and wire generation:
   delete, or route-scoped absence events at their original timestamps. Include
   the anchor and every transition within the proved interval, even when a
   physical row belongs to another route. Bind bounded pages, logical cursors,
-  terminal digest, job, hold, cut, and ownership generation. Every source apply
-  member must confirm the same projected stream before target promotion.
+  terminal digest, job, hold, cut, and ownership generation. Use the Raft
+  transfer protocol below before target promotion.
 - Store absence barriers with a target-local adoption epoch. Point reads,
   scans, version reads, compaction, snapshots, and subsequent exports must
   select the same route-scoped view. Retirement of the alias family is logical
   only; direct cleanup and delayed reclamation have no authority to delete its
   physical anchor. A returning owner adopts the value or barrier at the
   original timestamp with a fresh local epoch.
+
+### Raft transfer protocol
+
+Assume crash faults and authenticated internal participants, not Byzantine
+replicas. Keep offline activation approvals and protected transport. Do not
+provision per-member transfer keys. A committed Raft entry is not proof
+that every voter or learner has applied it, nor that a different group has
+committed anything.
+
+1. Fence the child and pin both history holds. Commit the ordered PREPARE
+   pair in the catalog, binding the attempt, roster, manifest, retention
+   floor and ownership generation. Use its digest as the stable header
+   proof. The digest alone is not a credential.
+2. Propose one bounded page at a time on the source. Each FSM reconstructs
+   the page from retained history and compares the proposed digest before
+   advancing the indexed checkpoint. A divergent reconstruction must halt
+   that apply, never acknowledge, skip, or silently use leader bytes.
+   Wait for durable apply before forwarding. A lost reply retries the
+   same sequence and prior cursor. Do not pipeline past the target ACK.
+3. The trusted coordinator reads the source checkpoint through an applied
+   barrier. Check the exact header, profile, sequence and page digest.
+   Submit bytes and the checked evidence to target Raft. Replay must use
+   the log and local replicated state, never a live cross-group RPC.
+   The target recomputes the digest and stores the private page, directory
+   and chain in the same indexed batch before acknowledging.
+4. Require matching terminal chains for every scheduled bracket (including
+   empty ones), plus the target's verified seal. Read both groups through
+   fresh applied barriers. Commit Ready and then the ownership change with
+   catalog OCC checks against the frozen decision, job, route and version.
+   Never compare log indices across groups. Retain fences through unknown
+   results and recover from the committed decision before cleanup.
 
 Until this generation is implemented and activated, reject ambiguous legacy
 cleanup, export, and promotion before mutation. This is an availability limit,
