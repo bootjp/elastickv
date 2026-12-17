@@ -15,6 +15,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type rejectedCASActivation struct {
+	raftengine.Proposer
+	index uint64
+}
+
+func (p rejectedCASActivation) Propose(context.Context, []byte) (*raftengine.ProposalResult, error) {
+	return &raftengine.ProposalResult{CommitIndex: p.index, Response: kv.ErrVersionCASUnavailable}, nil
+}
+
+func TestVersionCASActivationStopsOnlyOnCommittedRejection(t *testing.T) {
+	g := versionCASGate{identity: func(context.Context) (bool, error) { return false, nil }}
+	g.proposer = rejectedCASActivation{}
+	require.ErrorIs(t, g.proposeActivationIfNeeded(t.Context()), kv.ErrVersionCASUnavailable)
+	g.proposer = rejectedCASActivation{index: 2}
+	require.ErrorIs(t, g.proposeActivationIfNeeded(t.Context()), errVersionCASActivationRejected)
+}
+
 func TestVersionCASStartupRequiresCommitTSFence(t *testing.T) {
 	flags := defaultServerFlags()
 	require.False(t, flags.consistency.versionCAS)
@@ -34,12 +51,12 @@ func TestVersionCASRejectsExternalRestoreOrigin(t *testing.T) {
 
 	conns := kv.NewGRPCConnCache(nil)
 	defer func() { require.NoError(t, conns.Close()) }()
-	err := configureVersionCASGroup(rt, nil, dir, "member", conns)
+	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", conns, nil)
 	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
 	require.ErrorContains(t, err, "external snapshot restore")
 	require.False(t, rt.VersionCASCapable)
 
-	require.NoError(t, configureVersionCASGroup(rt, nil, dir, "member", nil))
+	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", nil, nil))
 	require.False(t, rt.VersionCASCapable)
 	require.Nil(t, rt.VersionCASAdmission)
 }
@@ -101,6 +118,12 @@ func TestVersionCASGateRequiresFenceAndEveryReplica(t *testing.T) {
 	proof, ok := raftengine.VersionCASProposalProof(ctx)
 	require.True(t, ok)
 	require.Equal(t, raftengine.VersionCASProof{Term: 12, ConfigurationIndex: 7}, proof)
+	g.checkPeer = func(context.Context, raftengine.Server, uint64) error { return nil }
+	g.identity = func(context.Context) (bool, error) { return false, nil }
+	require.ErrorIs(t, g.admitRead(t.Context()), kv.ErrVersionCASUnavailable)
+	_, err = g.admit(t.Context())
+	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
+	g.identity = func(context.Context) (bool, error) { return true, nil }
 	engine.status.PendingConfChange = true
 	_, err = g.admit(t.Context())
 	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
@@ -147,16 +170,16 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 	defer func() { require.NoError(t, conns.Close()) }()
 	conn, err := conns.ConnFor(leader.runtime.Spec.Address)
 	require.NoError(t, err)
-	value, err := pb.NewTransactionalKVClient(conn).Get(ctx, &pb.GetRequest{Key: []byte(key), NeedCommitTs: true})
-	require.NoError(t, err, "the first token read activates migration identity protection")
-	require.Equal(t, oldVersion, value.GetCommitTs())
-	require.Equal(t, []byte("replicated-protected"), value.GetValue())
 	for _, process := range processes {
 		require.Eventually(t, func() bool {
 			active, readErr := kv.MigrationVersionIdentityEnabled(ctx, process.runtime.Store)
 			return readErr == nil && active && process.runtime.PublicReady()
 		}, bootstrapE2EWaitTimeout, clusterbootstrap.BootstrapReadinessRetryInterval)
 	}
+	value, err := pb.NewTransactionalKVClient(conn).Get(ctx, &pb.GetRequest{Key: []byte(key), NeedCommitTs: true})
+	require.NoError(t, err)
+	require.Equal(t, oldVersion, value.GetCommitTs())
+	require.Equal(t, []byte("replicated-protected"), value.GetValue())
 
 	leaderConns := clusterbootstrap.NewBootstrapRuntimeConnCache([]*clusterbootstrap.GroupRuntime{leader.runtime})
 	defer func() { require.NoError(t, leaderConns.Close()) }()

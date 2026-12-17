@@ -4,11 +4,11 @@
 
 1. Deploy CAS-capable binaries to every voter and learner and enable protected Raft bootstrap and its pinned peer TLS. Use the protected [Raft bootstrap procedure](../raft_bootstrap_enablement.md) for its fixed membership. Protected native admission rejects voter and learner additions and promotions.
 2. Drain transactions prepared before fence activation and start the nodes with `--commitTSFence`. Wait for the public services to become ready. The fence activation is a replicated entry. Public startup with this flag waits for every local data group to apply it.
-3. Start the participating nodes with both `--commitTSFence` and `--versionCAS`. Exercise Get with the version requested and a CAS against its returned token. Check both direct leader and follower ingress.
+3. Start the participating nodes with both `--commitTSFence` and `--versionCAS`. Wait for activation before exercising Get with the version requested and a CAS against its returned token. Check both direct leader and follower ingress. A committed rejection stops the activation worker on that node until restart. Check eligibility before restarting.
 
 Use a fresh protected cluster with one full-range data group. The leader checks the applied fence and queries every other voter and learner over pinned TLS for `RaftAdmin.Status.supports_fixed_group_cas` at the same configuration index. Joint configurations, unavailable members or an incompatible binary prevent activation. The Raft owner rechecks the term and configuration before append.
 
-The first versioned read or CAS commits a permanent fixed-ownership marker. It requires an initial catalog without splits or migration history. Do not enable this on a cluster that needs range splits or migration. A follower can forward the operation to the protected leader.
+Starting a leader with `--versionCAS` commits a permanent fixed-ownership marker once the commit timestamp fence and protected membership are ready, even without client traffic. It requires an initial catalog without splits or migration history. Do not enable this on a cluster that needs range splits, membership additions or migration. Versioned reads and CAS cannot initiate activation and are unavailable until the marker applies.
 
 To stop new versioned reads and CAS, stop ingress, drain requests, and restart without `--versionCAS`. Keep the timestamp fence and compatible binaries on all replicas. The marker persists in snapshots and still rejects ownership changes, migration imports, promotion and cleanup. Do not downgrade binaries or manually remove the marker. Migration commands ordered before activation retain their original replay semantics.
 
