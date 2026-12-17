@@ -1,9 +1,11 @@
 package etcd
 
 import (
+	"bytes"
 	"math"
 
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -152,7 +154,17 @@ func (s *encryptionScanner) isEncryptionRelevantEntry(ent *raftpb.Entry) (bool, 
 			return false, errors.Wrap(err, "encryption scanner: unwrap retained entry")
 		}
 	}
-	return len(payload) > 0 && encryption.IsEncryptionRelevantOpcode(payload[0]), nil
+	return encryptionRelevantPayload(payload), nil
+}
+
+func encryptionRelevantPayload(payload []byte) bool {
+	// These data commands share a fail-closed opcode with the reserved
+	// sidecar range. Unknown versions must still trigger the startup guard.
+	if bytes.Equal(payload, []byte(raftengine.MigrationVersionIdentityFrame)) ||
+		(len(payload) > len(raftengine.VersionCASFrame) && bytes.HasPrefix(payload, []byte(raftengine.VersionCASFrame))) {
+		return false
+	}
+	return len(payload) > 0 && encryption.IsEncryptionRelevantOpcode(payload[0])
 }
 
 // EncryptionScanner returns the engine's

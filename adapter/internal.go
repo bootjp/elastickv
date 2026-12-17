@@ -209,6 +209,8 @@ type Internal struct {
 	migrationPartitionProtocolReady func() bool
 	migrationNamespaceReady         func() bool
 	transferSizeReady               func() bool
+	casForwardRoute                 func(context.Context, uint64, []byte) error
+	casForwardGroup                 uint64
 	routeEngine                     *distribution.Engine
 	readTracker                     *kv.ActiveTimestampTracker
 	migrationExportGroupID          uint64
@@ -258,19 +260,36 @@ const (
 )
 
 func (i *Internal) Forward(ctx context.Context, req *pb.ForwardRequest) (*pb.ForwardResponse, error) {
+	if kv.HasCASMutation(req.GetRequests()) {
+		return nil, errors.WithStack(kv.VersionCASForwardUnavailable(kv.ErrVersionCASUnavailable))
+	}
+	return i.forwardRequests(ctx, req)
+}
+
+func (i *Internal) preflightForwardRequests(ctx context.Context, req *pb.ForwardRequest) error {
 	// Before the leader check, so a non-leader gets the accurate reason and a
 	// leader can never reach stampTimestamps and propose.
 	if i.kvForwardRejected {
-		return nil, forwardStatusForReceiver(req, ErrKVForwardNotSupported, false)
+		return forwardStatusForReceiver(req, ErrKVForwardNotSupported, false)
+	}
+	if err := i.preflightForwardCAS(ctx, req); err != nil {
+		return err
 	}
 	if i.leader == nil || i.leader.State() != raftengine.StateLeader {
-		return nil, forwardStatusForReceiver(req, kv.ErrLeaderNotFound, false)
+		return forwardStatusForReceiver(req, kv.ErrLeaderNotFound, false)
 	}
 	if err := i.leader.VerifyLeader(ctx); err != nil {
-		return nil, forwardStatusForReceiver(req, err, false)
+		return forwardStatusForReceiver(req, err, false)
 	}
 	if err := rejectUnactivatedBoundForward(req.GetRequests()); err != nil {
-		return nil, forwardStatusForReceiver(req, err, false)
+		return forwardStatusForReceiver(req, err, false)
+	}
+	return nil
+}
+
+func (i *Internal) forwardRequests(ctx context.Context, req *pb.ForwardRequest) (*pb.ForwardResponse, error) {
+	if err := i.preflightForwardRequests(ctx, req); err != nil {
+		return nil, err
 	}
 
 	commitTS, err := i.stampTimestamps(ctx, req)
@@ -285,6 +304,9 @@ func (i *Internal) Forward(ctx context.Context, req *pb.ForwardRequest) (*pb.For
 	}
 
 	r, err := i.transactionManager.Commit(ctx, req.Requests)
+	if errors.Is(err, kv.ErrVersionCASUnavailable) && !errors.Is(err, kv.ErrTransactionOutcomeUnknown) {
+		return nil, errors.WithStack(kv.VersionCASForwardUnavailable(err))
+	}
 	if err != nil {
 		return &pb.ForwardResponse{
 			Success:     false,
@@ -312,6 +334,15 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 	if commitAttempt {
 		return forwardCommitStatus(req.GetRequests(), err)
 	}
+	if _, shapeErr := kv.ForwardCASMutation(req.GetRequests()); shapeErr == nil &&
+		(errors.Is(err, kv.ErrLeaderNotFound) || errors.Is(err, raftengine.ErrNotLeader)) {
+		return &forwardWireFailure{
+			wire: kv.ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY,
+				pb.ForwardFailureReason_FORWARD_FAILURE_REASON_NO_LEADER,
+				pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION),
+			cause: err,
+		}
+	}
 	return forwardUnknownStatus(req.GetRequests(), err)
 }
 
@@ -325,6 +356,36 @@ func forwardCommitStatus(reqs []*pb.Request, err error) error {
 	return forwardUnknownStatus(reqs, err)
 }
 
+func forwardApplyRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {
+	conflict := errors.Is(err, store.ErrWriteConflict)
+	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
+	switch {
+	case conflict && fence:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
+	case conflict:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT
+	case fence:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE
+	}
+	return forwardCASRejectionReason(reqs, err)
+}
+
+func forwardCASRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {
+	var reason pb.ForwardFailureReason
+	switch {
+	case errors.Is(err, kv.ErrTxnLocked):
+		reason = pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_LOCKED
+	case errors.Is(err, kv.ErrCASMismatch):
+		reason = pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CAS_MISMATCH
+	default:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
+	}
+	if !kv.HasCASMutation(reqs) || kv.ValidateCASProposalShape(reqs) != nil {
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
+	}
+	return reason
+}
+
 // Only a terminal, indexed result for this eligible invocation can establish
 // noncommit. Joined errors and missing receipts remain indeterminate.
 func indexedForwardRejection(reqs []*pb.Request, phase pb.ForwardFailurePhase, err error) (pb.ForwardFailureReason, bool) {
@@ -335,15 +396,8 @@ func indexedForwardRejection(reqs []*pb.Request, phase pb.ForwardFailurePhase, e
 	if !errors.As(err, &rejected) || rejected.CommitIndex() == 0 {
 		return 0, false
 	}
-	conflict := errors.Is(err, store.ErrWriteConflict)
-	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
-	if conflict == fence {
-		return 0, false
-	}
-	if conflict {
-		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, true
-	}
-	return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, true
+	reason := forwardApplyRejectionReason(reqs, err)
+	return reason, reason != pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED
 }
 
 func forwardUnknownStatus(reqs []*pb.Request, err error) error {
@@ -896,6 +950,11 @@ func (i *Internal) RelayPublish(_ context.Context, req *pb.RelayPublishRequest) 
 }
 
 func (i *Internal) ExportRangeVersions(req *pb.ExportRangeVersionsRequest, stream pb.Internal_ExportRangeVersionsServer) error {
+	if stream != nil {
+		if err := allowOwnershipChange(stream.Context(), i.store); err != nil {
+			return err
+		}
+	}
 	if req != nil && req.GetOnlineJobId() != 0 {
 		return i.exportOnlineMigration(req, stream)
 	}
@@ -1018,6 +1077,9 @@ func widestMigrationExportVersion(versions []*pb.MVCCVersion) *pb.MVCCVersion {
 }
 
 func (i *Internal) ImportRangeVersions(ctx context.Context, req *pb.ImportRangeVersionsRequest) (*pb.ImportRangeVersionsResponse, error) {
+	if err := allowOwnershipChange(ctx, i.store); err != nil {
+		return nil, err
+	}
 	if req == nil {
 		return nil, errors.WithStack(status.Error(codes.InvalidArgument, "import range versions request is nil"))
 	}
@@ -1061,6 +1123,13 @@ func (i *Internal) verifyMigrationImportEnabled(ctx context.Context) error {
 }
 
 func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteStagedVersionsRequest) (*pb.PromoteStagedVersionsResponse, error) {
+	if err := allowOwnershipChange(ctx, i.store); err != nil {
+		return nil, err
+	}
+	return i.promoteStagedVersions(ctx, req)
+}
+
+func (i *Internal) promoteStagedVersions(ctx context.Context, req *pb.PromoteStagedVersionsRequest) (*pb.PromoteStagedVersionsResponse, error) {
 	if req == nil {
 		return nil, errors.WithStack(status.Error(codes.InvalidArgument, "promote staged versions request is nil"))
 	}
@@ -1096,6 +1165,13 @@ func (i *Internal) PromoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 }
 
 func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.TargetStagedReadinessRequest) (*pb.TargetStagedReadinessResponse, error) {
+	if err := allowOwnershipChange(ctx, i.store); err != nil {
+		return nil, err
+	}
+	return i.applyTargetStagedReadiness(ctx, req)
+}
+
+func (i *Internal) applyTargetStagedReadiness(ctx context.Context, req *pb.TargetStagedReadinessRequest) (*pb.TargetStagedReadinessResponse, error) {
 	if err := validateTargetStagedReadinessRequest(req); err != nil {
 		return nil, err
 	}
@@ -1125,6 +1201,9 @@ func (i *Internal) ApplyTargetStagedReadiness(ctx context.Context, req *pb.Targe
 }
 
 func (i *Internal) CleanupMigration(ctx context.Context, req *pb.CleanupMigrationRequest) (*pb.CleanupMigrationResponse, error) {
+	if err := allowOwnershipChange(ctx, i.store); err != nil {
+		return nil, err
+	}
 	if len(req.GetMvccHistoryHold()) != 0 {
 		return i.confirmMVCCHistoryHold(ctx, req)
 	}

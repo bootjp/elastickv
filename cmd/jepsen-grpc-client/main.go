@@ -32,15 +32,18 @@ const (
 )
 
 type request struct {
-	Op    string `json:"op"`
-	Key   string `json:"key"`
-	Value *int64 `json:"value"`
+	Op       string `json:"op"`
+	Key      string `json:"key"`
+	Value    *int64 `json:"value"`
+	Expected uint64 `json:"expected,omitempty"`
 }
 
 type response struct {
 	Type        string  `json:"type"`
 	Value       any     `json:"value"`
 	Error       string  `json:"error,omitempty"`
+	Version     uint64  `json:"version,omitempty"`
+	Missing     bool    `json:"missing,omitempty"`
 	GRPCCode    string  `json:"grpc_code,omitempty"`
 	CommitIndex *uint64 `json:"commit_index,omitempty"`
 }
@@ -133,6 +136,8 @@ func (c rpcClient) invoke(ctx context.Context, req request) response {
 		return response{Type: outcomeFail, Error: "key is required"}
 	}
 	switch req.Op {
+	case "version-read", "cas":
+		return c.versionOperation(ctx, req)
 	case "write":
 		if req.Value == nil {
 			return response{Type: outcomeFail, Error: "write value is required"}
