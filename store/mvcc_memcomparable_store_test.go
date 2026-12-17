@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func openTestMemComparableStore(t *testing.T, keys pebbleKeyFormat, opts ...PebbleStoreOption) *pebbleStore {
+func openTestMemComparableStore(t testing.TB, keys pebbleKeyFormat, opts ...PebbleStoreOption) *pebbleStore {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "fsm.db")
 	if keys == pebbleMemComparableKeys {

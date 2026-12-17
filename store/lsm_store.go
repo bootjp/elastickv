@@ -246,6 +246,7 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //  4. mtx           – guards the in-memory metadata fields
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
+	v4Measured              v4MeasuredUsage // protected by applyMu; never persisted
 	mvccActivationIndex     atomic.Uint64
 	mvccRebasedLogicalRules atomic.Bool
 	db                      *pebble.DB

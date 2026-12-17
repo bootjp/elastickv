@@ -231,6 +231,9 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
 	physical = s.keys.meta(physical)
+	if err := scope.v4Measured.replace(scope, physical, key, value, remove); err != nil {
+		return scope.fail(err)
+	}
 	if remove {
 		err = scope.batch.Delete(physical, nil)
 	} else {
