@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -152,6 +153,69 @@ func TestProtectedV11ActivationThreeVoters(t *testing.T) {
 	require.NoError(t, participant.CheckV4ActivationFence(ctx, id, fence))
 	fence[0] ^= 1
 	require.ErrorIs(t, participant.CheckV4ActivationFence(ctx, id, fence), store.ErrMigrationDrainEvidenceUnavailable)
+	checkLiveV4History(t, fleet, leader, conf)
+}
+
+func checkLiveV4History(t *testing.T, fleet []*multiEnablementProcess, leader *multiEnablementProcess, conf raftengine.NativeConfiguration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
+	defer cancel()
+	reader := requireRestartType[interface {
+		V4HistoryActivation(context.Context) (store.MVCCActivation, bool, error)
+	}](t, leader.runtime.Store)
+	a, active, err := reader.V4HistoryActivation(ctx)
+	require.NoError(t, err)
+	require.True(t, active)
+	h := store.MVCCHistoryHold{ConfigurationIndex: conf.Index, Start: []byte("m"), End: []byte("z"),
+		Source: store.MigrationCaptureIdentity{JobID: 1, SourceGroupID: a.Group, Generation: 1, Index: a.Index, Lineage: a.EntryDigest}}
+	h.PrepareIndex = proposeLiveV4History(t, ctx, leader, kv.MVCCHistoryHoldCommand{Hold: h, Phase: store.MVCCHistoryPrepare})
+	var acks []kv.MVCCHistoryAcknowledgment
+	var floor uint64 = 1
+	for _, member := range fleet {
+		marks := waitLiveV4History(t, ctx, member, h)
+		floor = max(floor, marks.Committed, marks.Pending)
+		acks = append(acks, kv.MVCCHistoryAcknowledgment{PrepareIndex: h.PrepareIndex, Replica: member.runtime.BootstrapPeerConfig.Local.Member, Watermarks: marks})
+	}
+	slices.SortFunc(acks, func(a, b kv.MVCCHistoryAcknowledgment) int { return cmp.Compare(a.Replica, b.Replica) })
+	h.Floor = floor
+	proposeLiveV4History(t, ctx, leader, kv.MVCCHistoryHoldCommand{Hold: h, Phase: store.MVCCHistoryConfirm, OldestRequiredTS: floor, Acknowledgments: acks, V4Activation: &a})
+	for _, member := range fleet {
+		require.Equal(t, store.MVCCHistoryWatermarks{Committed: floor}, waitLiveV4History(t, ctx, member, h))
+	}
+}
+
+func waitLiveV4History(t *testing.T, ctx context.Context, member *multiEnablementProcess, want store.MVCCHistoryHold) store.MVCCHistoryWatermarks {
+	t.Helper()
+	reader := requireRestartType[store.MVCCHistoryRetainer](t, member.runtime.Store)
+	var marks store.MVCCHistoryWatermarks
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		got, m, held, err := reader.ReadMVCCHistoryHold(ctx)
+		require.NoError(check, err)
+		require.True(check, held)
+		require.Equal(check, want, got)
+		marks = m
+	}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
+	return marks
+}
+
+func proposeLiveV4History(t *testing.T, ctx context.Context, leader *multiEnablementProcess, cmd kv.MVCCHistoryHoldCommand) uint64 {
+	t.Helper()
+	raw, err := kv.MarshalMVCCHistoryHold(cmd)
+	require.NoError(t, err)
+	require.Equal(t, cmd.V4Activation != nil, raftengine.RequiresVersionCASProof(raw))
+	owned, op, err := leader.domain.Admission.Begin(ctx, raftadmission.Data)
+	require.NoError(t, err)
+	defer op.CancelAndJoin()
+	if cmd.V4Activation != nil {
+		owned, err = leader.runtime.VersionCASAdmission(raftengine.WithRoutePreflight(owned))
+		require.NoError(t, err)
+	}
+	result, err := leader.shard.Proposer().Propose(owned, raw)
+	require.NoError(t, err)
+	require.NoError(t, op.Finish())
+	require.NotNil(t, result)
+	require.IsType(t, store.MVCCHistoryWatermarks{}, result.Response, "%+v", result.Response)
+	return result.CommitIndex
 }
 
 type liveV4ActivationReader interface {

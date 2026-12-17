@@ -170,6 +170,7 @@ func startRaftServers(
 				adapter.WithInternalStore(rt.Store),
 				adapter.WithInternalPrimaryCommitEvidence(shardStore),
 				adapter.WithInternalMigrationProposer(proposerForGroup(rt, shardGroups)),
+				adapter.WithV4HistoryAdmission(rt.VersionCASAdmission),
 				adapter.WithInternalRouteEngine(routeEngine),
 				adapter.WithInternalActiveTimestampTracker(readTracker),
 				adapter.WithInternalMigrationExportRouting(rt.Spec.ID, sqsPartitionResolver),

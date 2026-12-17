@@ -7,6 +7,29 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+// V4HistoryActivation selects the confirmation protocol from durable local
+// state, never from a migration RPC. Pre-V11 markers retain legacy behavior.
+func (s *pebbleStore) V4HistoryActivation(ctx context.Context) (a MVCCActivation, active bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return a, false, errors.WithStack(err)
+	}
+	if err := s.lockOpenDB(); err != nil {
+		return a, false, err
+	}
+	defer s.dbMu.RUnlock()
+	view := s.db.NewSnapshot()
+	defer func() { err = errors.Join(err, view.Close()) }()
+	r, err := s.routeRecord(view)
+	if err != nil || !r.DedicatedControl {
+		return a, false, err
+	}
+	id := raftbootstrap.Identity{Group: r.Entry.Group, Cluster: r.Entry.Lineage}
+	if _, err := s.liveV4Record(view, id); err != nil {
+		return a, false, err
+	}
+	return r.Entry, true, nil
+}
+
 // Only a V4 CONFIRM can create this binding. In particular, reading an older
 // confirmed floor under today's policy cannot manufacture a prior roster.
 type v4HoldConfirmation struct {

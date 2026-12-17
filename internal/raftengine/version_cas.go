@@ -3,6 +3,7 @@ package raftengine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 )
 
@@ -25,6 +26,12 @@ func IsVersionCASRaftPayload(payload []byte) bool {
 
 // RequiresVersionCASProof covers both the activation and subsequent CAS.
 func RequiresVersionCASProof(payload []byte) bool {
+	if len(payload) > 0 && payload[0] == MVCCHistoryFrameOpcode {
+		var command struct {
+			Hold *struct{ V4Activation json.RawMessage }
+		}
+		return json.Unmarshal(payload[1:], &command) != nil || (command.Hold != nil && command.Hold.V4Activation != nil)
+	}
 	return IsVersionCASRaftPayload(payload) || bytes.HasPrefix(payload, []byte("\x06MVI"))
 }
 

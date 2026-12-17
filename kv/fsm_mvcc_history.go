@@ -27,7 +27,8 @@ type MVCCHistoryHoldCommand struct {
 	Phase                     store.MVCCHistoryHoldPhase
 	OldestRequiredTS          uint64
 	Acknowledgments           []MVCCHistoryAcknowledgment
-	ReleaseConfigurationIndex uint64 `json:",omitempty"`
+	ReleaseConfigurationIndex uint64                `json:",omitempty"`
+	V4Activation              *store.MVCCActivation `json:",omitempty"`
 }
 
 type mvccHistoryCommand struct {
@@ -46,6 +47,9 @@ func MarshalMVCCCleanupPlan(plan store.MVCCCleanupPlan) ([]byte, error) {
 }
 
 func marshalMVCCHistory(command mvccHistoryCommand) ([]byte, error) {
+	if h := command.Hold; h != nil && h.V4Activation != nil && h.Phase != store.MVCCHistoryConfirm {
+		return nil, errors.WithStack(ErrInvalidRequest)
+	}
 	body, err := json.Marshal(command)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -100,11 +104,7 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 	if result := f.prepareMVCCHistoryHold(ctx, &command); result != nil {
 		return result
 	}
-	retainer, ok := f.store.(store.MVCCHistoryRetainer)
-	if !ok {
-		return haltErr(errors.WithStack(store.ErrNotSupported))
-	}
-	watermarks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, command.Hold, command.Phase)
+	watermarks, err := f.persistMVCCHistoryHold(ctx, command)
 	if isMVCCHistoryHoldVerdict(err) {
 		return errors.WithStack(err)
 	}
@@ -112,6 +112,18 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 		return haltErr(errors.Wrap(err, "apply MVCC history hold"))
 	}
 	return watermarks
+}
+
+func (f *kvFSM) persistMVCCHistoryHold(ctx context.Context, command MVCCHistoryHoldCommand) (store.MVCCHistoryWatermarks, error) {
+	if command.V4Activation != nil {
+		return f.confirmV4HistoryHold(ctx, command.Hold, *command.V4Activation)
+	}
+	retainer, ok := f.store.(store.MVCCHistoryRetainer)
+	if !ok {
+		return store.MVCCHistoryWatermarks{}, errors.WithStack(store.ErrNotSupported)
+	}
+	marks, err := retainer.ApplyMVCCHistoryHold(ctx, f.pendingApplyIdx, command.Hold, command.Phase)
+	return marks, errors.WithStack(err)
 }
 
 func isMVCCHistoryHoldVerdict(err error) bool {
@@ -140,6 +152,9 @@ func (f *kvFSM) prepareMVCCHistoryHold(ctx context.Context, command *MVCCHistory
 }
 
 func (f *kvFSM) validateMVCCHistoryHoldPhase(command MVCCHistoryHoldCommand) error {
+	if !command.validActivationPhase() {
+		return errors.WithStack(ErrInvalidRequest)
+	}
 	switch command.Phase {
 	case store.MVCCHistoryPrepare:
 		if command.Hold.PrepareIndex != 0 || len(command.Acknowledgments) != 0 {
@@ -157,6 +172,10 @@ func (f *kvFSM) validateMVCCHistoryHoldPhase(command MVCCHistoryHoldCommand) err
 		return errors.WithStack(ErrInvalidRequest)
 	}
 	return nil
+}
+
+func (c MVCCHistoryHoldCommand) validActivationPhase() bool {
+	return c.V4Activation == nil || c.Phase == store.MVCCHistoryConfirm
 }
 
 func (f *kvFSM) matchesMVCCHistoryConfiguration(hold store.MVCCHistoryHold) bool {

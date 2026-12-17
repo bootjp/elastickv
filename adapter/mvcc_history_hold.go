@@ -247,6 +247,10 @@ func (i *Internal) confirmPreparedMVCCHistoryFloor(ctx context.Context, conf raf
 }
 
 func (i *Internal) proposeMVCCHistoryHold(ctx context.Context, command kv.MVCCHistoryHoldCommand) error {
+	ctx, err := i.admitV4History(ctx, &command)
+	if err != nil {
+		return err
+	}
 	payload, err := kv.MarshalMVCCHistoryHold(command)
 	if err != nil {
 		return errors.WithStack(err)
