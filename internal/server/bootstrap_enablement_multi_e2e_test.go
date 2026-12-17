@@ -223,7 +223,7 @@ func multiEnablementNetwork(t *testing.T, process *multiEnablementProcess, route
 	flags.raft.id, flags.raft.dataDir = raftID, base
 	flags.consistency.versionCAS = true
 	flags.consistency.commitTSFence = true
-	require.NoError(t, configureVersionCAS(flags, noderuntime.RuntimeConfig{Groups: []noderuntime.GroupSpec{process.runtime.Spec}},
+	require.NoError(t, configureVersionCAS(process.ctx, flags, noderuntime.RuntimeConfig{Groups: []noderuntime.GroupSpec{process.runtime.Spec}},
 		[]*clusterbootstrap.GroupRuntime{process.runtime}, groups, &process.cleanup))
 	process.coordinate = kv.NewShardedCoordinator(routes, groups, id, clock, process.shards).WithOperationAdmission(process.domain.OperationAdmission)
 	catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, id)

@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -19,19 +21,22 @@ import (
 )
 
 const versionCASProbeTimeout = 2 * time.Second
+const versionCASActivationTimeout = 6 * time.Second
+
+var errVersionCASActivationRejected = errors.New("fixed ownership activation rejected by the state machine")
 
 func configureProtectedShardNetwork(ctx context.Context, flags *Flags, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime, shards *kv.ShardStore, groups map[uint64]*kv.ShardGroup, cleanup *internalutil.CleanupStack) (*clusterbootstrap.BootstrapNetwork, error) {
 	network, err := clusterbootstrap.ConfigureBootstrapNetwork(ctx, runtimes, shards, groups, cleanup)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if err := configureVersionCAS(flags, cfg, runtimes, groups, cleanup); err != nil {
+	if err := configureVersionCAS(ctx, flags, cfg, runtimes, groups, cleanup); err != nil {
 		return nil, err
 	}
 	return network, nil
 }
 
-func configureVersionCAS(flags *Flags, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime, groups map[uint64]*kv.ShardGroup, cleanup *internalutil.CleanupStack) error {
+func configureVersionCAS(ctx context.Context, flags *Flags, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime, groups map[uint64]*kv.ShardGroup, cleanup *internalutil.CleanupStack) error {
 	enabled := flags.consistency.versionCAS
 	multi := noderuntime.EffectiveMultiDataDirs(cfg.Groups, cfg.Multi)
 	var conns *kv.GRPCConnCache
@@ -53,7 +58,7 @@ func configureVersionCAS(flags *Flags, cfg noderuntime.RuntimeConfig, runtimes [
 			continue
 		}
 		dir := noderuntime.GroupDataDir(flags.raft.dataDir, flags.raft.id, rt.Spec.ID, multi)
-		if err := configureVersionCASGroup(rt, groups[rt.Spec.ID], dir, flags.raft.id, conns); err != nil {
+		if err := configureVersionCASGroup(ctx, rt, groups[rt.Spec.ID], dir, flags.raft.id, conns, cleanup); err != nil {
 			return errors.Wrapf(err, "configure version CAS for group %d", rt.Spec.ID)
 		}
 	}
@@ -67,7 +72,7 @@ func unsupportedVersionCASGroup(enabled bool, reason string) error {
 	return nil
 }
 
-func configureVersionCASGroup(rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, conns *kv.GRPCConnCache) error {
+func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, conns *kv.GRPCConnCache, cleanup *internalutil.CleanupStack) error {
 	// A connection cache is installed only with --versionCAS.
 	enabled := conns != nil
 	if rt.BootstrapNetwork == nil || rt.BootstrapPeerConfig == nil {
@@ -95,11 +100,11 @@ func configureVersionCASGroup(rt *clusterbootstrap.GroupRuntime, group *kv.Shard
 	if !enabled {
 		return nil
 	}
-	return installVersionCASAdmission(rt, group, localID, conns)
+	return installVersionCASAdmission(ctx, rt, group, localID, conns, cleanup)
 }
 
-func installVersionCASAdmission(rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, conns *kv.GRPCConnCache) error {
-	if group == nil {
+func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, conns *kv.GRPCConnCache, cleanup *internalutil.CleanupStack) error {
+	if group == nil || rt.BootstrapDomain == nil || rt.BootstrapDomain.Admission == nil || rt.PublicReady == nil {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "data group is not configured")
 	}
 	proxy, ok := group.Txn.(*kv.LeaderProxy)
@@ -107,13 +112,12 @@ func installVersionCASAdmission(rt *clusterbootstrap.GroupRuntime, group *kv.Sha
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "data group has no leader proxy")
 	}
 	gate := versionCASGate{
-		engine:     group.Engine,
-		proposer:   group.Proposer(),
-		fence:      func(ctx context.Context) (bool, error) { return kv.CommitTSFenceEnabled(ctx, rt.Store) },
-		identity:   func(ctx context.Context) (bool, error) { return kv.MigrationVersionIdentityEnabled(ctx, rt.Store) },
-		activation: make(chan struct{}, 1),
-		localID:    localID,
-		checkPeer:  versionCASPeerCheck(rt, conns),
+		engine:    group.Engine,
+		proposer:  group.Proposer(),
+		fence:     func(ctx context.Context) (bool, error) { return kv.CommitTSFenceEnabled(ctx, rt.Store) },
+		identity:  func(ctx context.Context) (bool, error) { return kv.MigrationVersionIdentityEnabled(ctx, rt.Store) },
+		localID:   localID,
+		checkPeer: versionCASPeerCheck(rt, conns),
 		stableConfiguration: func(index uint64) bool {
 			return rt.BootstrapNetwork.HasStableConfiguration(rt.Spec.ID, index)
 		},
@@ -121,6 +125,7 @@ func installVersionCASAdmission(rt *clusterbootstrap.GroupRuntime, group *kv.Sha
 	rt.VersionCASAdmission = gate.admit
 	proxy.ConfigureVersionCASAdmission(gate.admit)
 	group.ConfigureVersionReadAdmission(gate.admitRead)
+	gate.startActivation(ctx, rt, cleanup)
 	return nil
 }
 
@@ -129,7 +134,6 @@ type versionCASGate struct {
 	proposer            raftengine.Proposer
 	fence               func(context.Context) (bool, error)
 	identity            func(context.Context) (bool, error)
-	activation          chan struct{}
 	localID             string
 	checkPeer           func(context.Context, raftengine.Server, uint64) error
 	stableConfiguration func(uint64) bool
@@ -140,8 +144,9 @@ func (g versionCASGate) admit(ctx context.Context) (context.Context, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := g.activate(proof); err != nil {
-		return nil, err
+	active, err := g.identity(proof)
+	if err != nil || !active {
+		return nil, errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "fixed ownership is not active")
 	}
 	return proof, nil
 }
@@ -159,23 +164,49 @@ func (g versionCASGate) admitRead(ctx context.Context) error {
 	return nil
 }
 
-// The only maintenance proposal is the first operation's sticky marker.
-// Recheck under the per-group slot to avoid a burst of duplicate proposals.
-func (g versionCASGate) activate(ctx context.Context) error {
-	active, err := g.identity(ctx)
+// Only the operator's startup flag can initiate the irreversible marker.
+// Wait for the protected listeners, the fence and a stable leader.
+func (g versionCASGate) startActivation(parent context.Context, rt *clusterbootstrap.GroupRuntime, cleanup *internalutil.CleanupStack) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	cleanup.Add(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if rt.PublicReady() && g.tryActivation(ctx, rt.BootstrapDomain.Admission) {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (g versionCASGate) tryActivation(parent context.Context, admission *raftadmission.Arbiter) bool {
+	ctx, cancel := context.WithTimeout(parent, versionCASActivationTimeout)
+	defer cancel()
+	if active, err := g.identity(ctx); err != nil || active {
+		return err == nil && active
+	}
+	owned, op, err := admission.Begin(ctx, raftadmission.Data)
 	if err != nil {
-		return errors.Join(kv.ErrVersionCASUnavailable, err)
+		return false
 	}
-	if active {
-		return nil
+	proof, err := g.prove(owned)
+	if err == nil {
+		err = g.proposeActivationIfNeeded(proof)
 	}
-	select {
-	case g.activation <- struct{}{}:
-		defer func() { <-g.activation }()
-	case <-ctx.Done():
-		return errors.Join(kv.ErrVersionCASUnavailable, ctx.Err())
+	err = clusterbootstrap.FinishBootstrapIngress(op, err)
+	if errors.Is(err, errVersionCASActivationRejected) {
+		slog.Warn("Version CAS remains disabled; check group eligibility before restarting", "error", err)
+		return true
 	}
-	return g.proposeActivationIfNeeded(ctx)
+	return err == nil
 }
 
 func (g versionCASGate) proposeActivationIfNeeded(ctx context.Context) error {
@@ -190,8 +221,11 @@ func (g versionCASGate) proposeActivationIfNeeded(ctx context.Context) error {
 	if err != nil {
 		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "activate migration version identity")
 	}
-	if result == nil || result.CommitIndex == 0 || result.Response != nil {
+	if result == nil || result.CommitIndex == 0 {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "migration version identity activation did not apply")
+	}
+	if result.Response != nil {
+		return errVersionCASActivationRejected
 	}
 	active, err = g.identity(ctx)
 	if err != nil || !active {
