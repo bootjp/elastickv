@@ -67,10 +67,10 @@ func campaignCommand(fs *flag.FlagSet, args []string) error {
 }
 
 func (c campaignConfig) validate() error {
-	if c.Output == "" || c.Endpoint == "" || c.Warmup < time.Second || c.Pairs < 1 || c.Pairs > decisionPairs || c.Rate < 0 || c.Rate > maximumRate {
+	if c.Output == "" || c.Endpoint == "" || min(c.Warmup, c.Duration) < time.Second || c.Pairs < 1 || c.Pairs > decisionPairs || c.Rate < 0 || c.Rate > maximumRate {
 		return fmt.Errorf("invalid bounded campaign parameters")
 	}
-	return validateTrial(trialSpec{Arm: armFresh, Cell: c.Cell, Rate: max(1, c.Rate), Duration: c.Duration})
+	return validateTrial(trialSpec{Arm: armFresh, Cell: c.Cell, Rate: max(1, c.Rate), Duration: max(c.Duration, c.Warmup)})
 }
 
 func runCampaign(config campaignConfig) error {

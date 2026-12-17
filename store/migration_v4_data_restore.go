@@ -202,6 +202,21 @@ func (im v4DataImage) verifyReplacement(old v4DataImage) error {
 		if dedicated && !im.streams[job] {
 			return errV4Stream
 		}
+		key := v4MetadataKey([]byte(job), 's', 0)
+		prior, err := old.get(key)
+		if errors.Is(err, ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return errors.Join(errV4Stream, err)
+		}
+		if _, exists := im.streams[job]; !exists {
+			return errV4Stream
+		}
+		replacement, err := im.get(key)
+		if err != nil || !bytes.Equal(prior, replacement) {
+			return errors.Join(errV4Stream, err)
+		}
 	}
 	return im.verifyBacking(old)
 }

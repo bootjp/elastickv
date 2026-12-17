@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,6 +112,57 @@ func TestBucketStore_DefaultOff_ShortCircuit(t *testing.T) {
 		out := store.charge(nil, "orders", bucketActionSend, 1, 1)
 		require.True(t, out.allowed)
 		require.False(t, out.bucketPresent, "nil cfg must not allocate a bucket")
+	}
+}
+
+func TestSQSStandardSendRetryThrottle(t *testing.T) {
+	t.Parallel()
+	const capacity = 10
+	config := &sqsQueueThrottle{SendCapacity: capacity, SendRefillPerSecond: 1}
+	for _, tc := range []struct {
+		name        string
+		initial     *sqsQueueThrottle
+		retry       *sqsQueueThrottle
+		incarnation uint64
+		wantReject  bool
+	}{
+		{"purge preserves charge", config, config, 1, false},
+		{"recreated queue", config, config, 2, true},
+		{"throttling enabled", nil, config, 1, true},
+		{"refill rate changed", config, &sqsQueueThrottle{SendCapacity: capacity, SendRefillPerSecond: 2}, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMVCCStore()
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			putMeta := func(ts, generation, incarnation uint64, cfg *sqsQueueThrottle) {
+				meta := &sqsQueueMeta{Name: "q", Generation: generation, Incarnation: incarnation, MaximumMessageSize: 262144, Throttle: cfg}
+				body, err := encodeSQSQueueMeta(meta)
+				require.NoError(t, err)
+				require.NoError(t, st.PutAt(t.Context(), sqsQueueMetaKey("q"), body, ts, 0))
+			}
+			putMeta(1, 1, 1, tc.initial)
+			coord := &sqsStandardSendCoordinator{firstError: certifiedSQSSendConflict(t)}
+			server := NewSQSServer(nil, st, coord)
+			now := time.Now()
+			server.throttle = newBucketStore(func() time.Time { return now }, throttleIdleEvictAfter)
+			// Leave exactly one token for the initial send.
+			require.True(t, server.throttle.charge(tc.initial, "q", bucketActionSend, 1, capacity-1).allowed)
+			coord.beforeFail = func() {
+				putMeta(100, 2, tc.incarnation, tc.retry)
+				if tc.wantReject {
+					require.True(t, server.throttle.charge(tc.retry, "q", bucketActionSend, tc.incarnation, capacity).allowed)
+				}
+			}
+			_, err := server.sendMessageCore(t.Context(), "q", sqsSendMessageInput{MessageBody: "one"})
+			if tc.wantReject {
+				var throttled *sqsThrottlingError
+				require.ErrorAs(t, err, &throttled)
+				require.Len(t, coord.requests, 1)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, coord.requests, 2)
+		})
 	}
 }
 

@@ -95,6 +95,70 @@ func TestV4RestoreProgressWithoutLayout(t *testing.T) {
 	t.Run("V10", func(t *testing.T) { checkLayouts(t, mvccSnapshotVersionV10) })
 }
 
+func TestV4RestorePreservesAcknowledgedSeal(t *testing.T) {
+	ctx := t.Context()
+	f := openParticipantFixture(t, "memory", "", "target")
+	p, _ := f.seed(t, "target")
+	_, err := applyV4ParticipantPrepare(ctx, f, 9, p)
+	require.NoError(t, err)
+	h := projectionHeader("d", "m", 5, 30)
+	h.JobID, h.OwnershipGeneration = p.JobID, "held"
+	s, _ := v4StageFixture(t, h)
+	source := newMVCCStore()
+	limits := v4ProjectionLimits{1, 1, 512, 1024}
+	_, pages := projectionPages(t, source, h, limits)
+	require.Len(t, pages, 1)
+	require.NoError(t, f.ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
+		_, err := s.stagePage(tx, f.RaftControlMetadataStore, pages[0], sha256.Sum256(pages[0]))
+		return err
+	}))
+	seal, err := v4SourceSeal(t, s, source, limits)
+	require.NoError(t, err)
+	wire := v4Wire(t, seal)
+	require.NoError(t, f.ApplyRaftEntry(ctx, 11, func(tx context.Context) error {
+		return s.stageSeal(tx, f.RaftControlMetadataStore, wire)
+	}))
+	changed := seal.Clone()
+	changed.EventCount++
+	m, ok := f.MVCCStore.(*mvccStore)
+	require.True(t, ok)
+	rows := m.raftControl
+	key := s.key('s', 0)
+	for _, layout := range []string{"dedicated", "legacy"} {
+		t.Run(layout, func(t *testing.T) {
+			if layout == "legacy" {
+				page := s.key('p', 1)
+				rows[string(page)] = rows[string(v4DataKey(page))]
+				delete(rows, string(v4DataKey(page)))
+				delete(rows, string(s.key('d', 0)))
+			}
+			sealed := participantImage(t, f)
+			delete(rows, string(key))
+			missing := participantImage(t, f)
+			rows[string(key)] = v4Wire(t, changed)
+			conflicting := participantImage(t, f)
+			rows[string(key)] = wire
+
+			for _, backend := range []string{"memory", "pebble"} {
+				t.Run(backend, func(t *testing.T) {
+					dst := openParticipantFixture(t, backend, t.TempDir(), "target")
+					require.NoError(t, dst.Restore(bytes.NewReader(missing)))
+					require.NoError(t, dst.Restore(bytes.NewReader(sealed)))
+					require.NoError(t, dst.Restore(bytes.NewReader(sealed)))
+					for name, image := range map[string][]byte{"missing": missing, "changed": conflicting} {
+						t.Run(name, func(t *testing.T) {
+							require.ErrorIs(t, dst.Restore(bytes.NewReader(image)), errV4Stream)
+							got, err := dst.ReadRaftControlMetadata(ctx, key)
+							require.NoError(t, err)
+							require.Equal(t, wire, got)
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestV4RestoreScanOnlyProfile(t *testing.T) {
 	ctx := t.Context()
 	f := openParticipantFixture(t, "memory", "", "target")

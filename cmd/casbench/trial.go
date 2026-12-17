@@ -81,8 +81,15 @@ type trialSummary struct {
 
 type trialCall func(context.Context, arrival, int, time.Time) eventRecord
 
+// Keep trace and attempt history bounded without silently reducing load.
+const maximumArrivals = 1 << 20
+
+func (s trialSpec) arrivals() int64 {
+	return int64(s.Rate) * int64(s.Duration) / int64(time.Second)
+}
+
 func makeTrace(spec trialSpec) []arrival {
-	count := int(int64(spec.Rate) * int64(spec.Duration) / int64(time.Second))
+	count := int(spec.arrivals())
 	trace := make([]arrival, count)
 	rng := deterministicStream{seed: spec.Seed}
 	run := strings.ReplaceAll(spec.Name, "-"+spec.Arm, "")
@@ -262,8 +269,11 @@ func validateTrial(spec trialSpec) error {
 	if spec.Cell != cellPrimary && spec.Cell != cellHot {
 		return fmt.Errorf("unknown cell %q", spec.Cell)
 	}
-	if spec.Rate < 1 || spec.Rate > 65536 || spec.Duration < time.Second || spec.Duration > time.Hour {
+	if spec.Rate < 1 || spec.Rate > maximumRate || spec.Duration < time.Second || spec.Duration > time.Hour {
 		return fmt.Errorf("invalid bounded rate/duration")
+	}
+	if spec.arrivals() > maximumArrivals {
+		return fmt.Errorf("scheduled operations exceed window limit %d", maximumArrivals)
 	}
 	return nil
 }

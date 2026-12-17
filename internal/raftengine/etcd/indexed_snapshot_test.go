@@ -74,7 +74,10 @@ func TestKVIndexedBootstrapDispatch(t *testing.T) {
 				if mode == "protected-memory" {
 					fsm = kv.NewBootstrapCheckpointFSM(backing, kv.NewHLC(), nil, nil)
 				}
-				st, err := bootstrapWalState(zap.NewNop(), filepath.Join(t.TempDir(), walDirName), t.TempDir(), t.TempDir(), fsm, []Peer{{NodeID: 1}})
+				root := t.TempDir()
+				snapDir, imageDir := filepath.Join(root, snapDirName), filepath.Join(root, fsmSnapDirName)
+				require.NoError(t, prepareDataDirs(root, snapDir, imageDir))
+				st, err := bootstrapWalState(zap.NewNop(), filepath.Join(root, walDirName), snapDir, imageDir, fsm, []Peer{{NodeID: 1}})
 				if probe != nil {
 					require.EqualValues(t, 1, probe.validated)
 					require.EqualValues(t, 1, probe.cut)

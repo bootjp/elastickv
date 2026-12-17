@@ -34,8 +34,10 @@ func TestBootstrapOriginalAppliedMarker(t *testing.T) {
 			st, err := store.NewPebbleStore(dir)
 			require.NoError(t, err)
 			fsm := kv.NewKvFSMWithHLC(kv.NewLeaderRoutedStore(st, nil), kv.NewHLC())
-			snapDir, imageDir := t.TempDir(), t.TempDir()
-			state, err := bootstrapWalState(zap.NewNop(), filepath.Join(t.TempDir(), walDirName), snapDir, imageDir, fsm, []Peer{{NodeID: 1}})
+			root := t.TempDir()
+			snapDir, imageDir := filepath.Join(root, snapDirName), filepath.Join(root, fsmSnapDirName)
+			require.NoError(t, prepareDataDirs(root, snapDir, imageDir))
+			state, err := bootstrapWalState(zap.NewNop(), filepath.Join(root, walDirName), snapDir, imageDir, fsm, []Peer{{NodeID: 1}})
 			if state != nil {
 				require.NoError(t, state.Persist.Close())
 			}

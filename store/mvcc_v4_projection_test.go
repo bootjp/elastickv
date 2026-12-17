@@ -21,21 +21,23 @@ func TestV4ProjectionReclaimedDecision(t *testing.T) {
 	ctx := t.Context()
 	prefix := []byte(txnDecisionCommitPrefix)
 	key := binary.BigEndian.AppendUint64(append(bytes.Clone(prefix), 'k'), 10)
+	live := binary.BigEndian.AppendUint64(append(bytes.Clone(prefix), 'k'), 11)
 	decision := InternalRecordTombstone{Key: key, CommitTS: 20}
 	h := ordinaryManifestHeader()
 	h.BracketID, h.HistoryFloor = 3, 30 // txn commit, cut 40
 	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
 	h.PhysicalStart, h.PhysicalEnd = prefix, PrefixScanEnd(prefix)
 	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func(k []byte) (bool, error) {
-		return bytes.Equal(k, key), nil
+		return bytes.Equal(k, key) || bytes.Equal(k, live), nil
 	}})
 	require.NoError(t, err)
-	limits := MigrationV4PageLimits{ScanRows: 1, Rows: 1, KeyBytes: 512, Bytes: 1024}
-	var reference []byte
+	limits := MigrationV4PageLimits{ScanRows: 1, Rows: 1, KeyBytes: len(live), Bytes: 1024}
+	var firstPage, lastPage, firstSeal []byte
 	for i := range 2 {
 		st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 		require.NoError(t, st.PutAt(ctx, key, []byte("predecessor"), 12, 0))
 		require.NoError(t, st.PutAt(ctx, key, binary.BigEndian.AppendUint64([]byte{1}, 20), 20, 0))
+		require.NoError(t, st.PutAt(ctx, live, binary.BigEndian.AppendUint64([]byte{1}, 35), 35, 0))
 		require.NoError(t, st.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
 			if err := st.StageTxnDecisionGCTombstones(tx, []InternalRecordTombstone{decision}); err != nil {
 				return err
@@ -57,15 +59,20 @@ func TestV4ProjectionReclaimedDecision(t *testing.T) {
 		require.NoError(t, st.ApplyRaftEntry(ctx, 14, func(tx context.Context) error {
 			page, err := p.page(tx, st, 1, nil, limits)
 			require.NoError(t, err)
-			require.True(t, page.Terminal)
-			require.Empty(t, page.OrderedEvents.Events)
+			require.Len(t, page.OrderedEvents.Events, 1)
+			require.Equal(t, live, page.OrderedEvents.Events[0].RawKey)
+			last, err := p.page(tx, st, 2, page.NextCursor, limits)
+			require.NoError(t, err)
+			require.True(t, last.Terminal)
 			seal, err := (&v4Staging{v4AliasProjection: p}).sourceSeal(tx, st, limits)
 			require.NoError(t, err)
-			require.Zero(t, seal.EventCount)
+			require.EqualValues(t, 1, seal.EventCount)
 			if i == 0 {
-				reference = v4Wire(t, seal)
+				firstPage, lastPage, firstSeal = v4Wire(t, page), v4Wire(t, last), v4Wire(t, seal)
 			} else {
-				require.Equal(t, reference, v4Wire(t, seal))
+				require.Equal(t, firstPage, v4Wire(t, page))
+				require.Equal(t, lastPage, v4Wire(t, last))
+				require.Equal(t, firstSeal, v4Wire(t, seal))
 			}
 			return nil
 		}))
@@ -79,32 +86,24 @@ func TestV4ProjectionReclaimedDecision(t *testing.T) {
 	require.Equal(t, v4Delete, page.OrderedEvents.Events[0].Kind)
 }
 
-func TestV4ProjectionDecisionMarkerScanBudget(t *testing.T) {
+func TestV4ProjectionOrdinaryDecisionTombstoneScanBudget(t *testing.T) {
 	ctx := t.Context()
 	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	prefix := []byte(txnDecisionCommitPrefix)
-	var candidates []InternalRecordTombstone
+	var keyBytes int
 	for _, start := range []uint64{10, 11} {
 		key := binary.BigEndian.AppendUint64(append(bytes.Clone(prefix), 'k'), start)
-		require.NoError(t, st.PutAt(ctx, key, binary.BigEndian.AppendUint64([]byte{1}, 20), 20, 0))
-		candidates = append(candidates, InternalRecordTombstone{Key: key, CommitTS: 20})
+		require.NoError(t, st.DeleteAt(ctx, key, 20))
+		keyBytes += len(key)
 	}
-	require.NoError(t, st.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
-		if err := st.StageTxnDecisionGCTombstones(tx, candidates); err != nil {
-			return err
-		}
-		return st.StageTxnDecisionGCState(tx, TxnDecisionGCState{Groups: []uint64{2}, Floor: 20, DrainedIndex: 2, RetiredIndex: 3})
-	}))
 	h := ordinaryManifestHeader()
 	h.BracketID, h.HistoryFloor = 3, 30
 	h.RouteStart, h.RouteEnd = []byte("k"), []byte("l")
 	h.PhysicalStart, h.PhysicalEnd = prefix, PrefixScanEnd(prefix)
 	p, err := newV4Projection(testV4Codec, h, &MigrationV4BracketProjection{Header: h, SelectKey: func([]byte) (bool, error) {
-		t.Fatal("certified marker reached the selector")
 		return false, nil
 	}})
 	require.NoError(t, err)
-	keyBytes := len(candidates[0].Key) + len(candidates[1].Key)
 	require.NoError(t, st.ApplyRaftEntry(ctx, 4, func(tx context.Context) error {
 		for _, limits := range []MigrationV4PageLimits{{1, 1, keyBytes, 1024}, {2, 2, keyBytes - 1, 1024}} {
 			page, err := p.page(tx, st, 1, nil, limits)

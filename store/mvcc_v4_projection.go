@@ -86,9 +86,6 @@ func (p *v4AliasProjection) owns(key []byte) bool {
 type v4SourceVersion struct {
 	MVCCVersion
 	scopedAbsent bool
-	// Pebble tombstone payloads are private to the physical history reader.
-	// Consult it only after admitting this position to the local scan budget.
-	checkMarker func(MVCCVersion) (bool, error)
 }
 
 func (p *v4AliasProjection) aliases(key []byte, ts uint64) (baseOwned, deltaOwned bool) {
@@ -205,7 +202,8 @@ func setV4Value(e *v4.Event, row v4SourceVersion, baseOwned, deltaOwned bool) {
 }
 
 // MigrationV4PageLimits bounds one transfer page. ScanRows and KeyBytes bound
-// the local scan, including discarded positions. Bytes limits the complete encoded page.
+// the replicated history scan, including positions discarded by the selector.
+// Bytes limits the complete encoded page.
 type MigrationV4PageLimits struct{ ScanRows, Rows, KeyBytes, Bytes int }
 
 func (l MigrationV4PageLimits) valid() bool {
@@ -280,12 +278,15 @@ func (s *pebbleStore) walkV4Projection(ctx context.Context, p *v4AliasProjection
 	}
 	state := s.versionRetirementFor(ctx)
 	reader := s.raftEntryReader(ctx)
-	checkMarker := func(row MVCCVersion) (bool, error) {
-		return s.v4RetiredMarker(reader, row, p.floor)
-	}
 	return walkV4ReplicatedRanges(start, p.end, cursor, func(lo, hi, resume []byte) (bool, error) {
 		return s.walkHistoryVersionsWith(ctx, reader, lo, hi, resume, nil, func(row MVCCVersion) (bool, bool, error) {
-			return visit(v4SourceVersion{MVCCVersion: row, checkMarker: checkMarker}, state)
+			// A reclaimed replica has neither the marker nor its predecessors.
+			// Skip both before the page builder accounts for this position.
+			retired, err := s.v4RetiredMarker(reader, row, p.floor)
+			if err != nil || retired {
+				return retired, false, err
+			}
+			return visit(v4SourceVersion{MVCCVersion: row}, state)
 		})
 	})
 }
@@ -509,12 +510,6 @@ func (b *v4PageBuilder) visit(row v4SourceVersion, state versionRetirementState)
 	}
 	if !b.advances(row) {
 		return false, false, errV4Stream
-	}
-	if row.checkMarker != nil {
-		retired, err := row.checkMarker(row.MVCCVersion)
-		if retired || err != nil {
-			return retired, false, err
-		}
 	}
 	event, err := b.projection.event(row, state)
 	if err != nil {

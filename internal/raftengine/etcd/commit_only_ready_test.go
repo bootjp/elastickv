@@ -9,6 +9,7 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/stretchr/testify/require"
 	etcdstorage "go.etcd.io/etcd/server/v3/storage"
+	etcdraft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -46,6 +47,19 @@ func TestReceivedReadyRejectsStaleIndexOrTermBeforeRestore(t *testing.T) {
 			require.ErrorContains(t, e.persistReadyWithSnapshotLocked(rd), "isolate")
 			require.False(t, e.snapshotRestoring.Load())
 		})
+	}
+}
+
+func TestCommitOnlyReadySingleSync(t *testing.T) {
+	rd := etcdraft.Ready{HardState: &raftpb.HardState{Term: uint64Ptr(1), Commit: uint64Ptr(2)}}
+	for _, native := range []bool{false, true} {
+		rec := &asyncAppendRecordingStorage{}
+		var target etcdstorage.Storage = rec
+		if native {
+			target = &nativeRaftStorage{Storage: rec}
+		}
+		require.NoError(t, persistReadyToWAL(target, rd))
+		require.Equal(t, []string{"save", "sync"}, rec.operations)
 	}
 }
 

@@ -1483,7 +1483,7 @@ func persistReadySuffix(persist etcdstorage.Storage, rd etcdraft.Ready, routes [
 		if err := persist.Save(rd.HardState, rd.Entries); err != nil {
 			return errors.WithStack(err)
 		}
-		if readyNeedsCommitSync(rd) {
+		if needsExplicitCommitSync(persist, rd) {
 			return errors.Wrap(persist.Sync(), "sync WAL commit before application")
 		}
 	}
@@ -1503,6 +1503,13 @@ func saveReadySnapshot(persist etcdstorage.Storage, snapshot *raftpb.Snapshot, p
 
 // WAL.Save can buffer a commit-only HardState. Entry-bearing saves already
 // sync the entries and their accompanying HardState together.
+func needsExplicitCommitSync(persist etcdstorage.Storage, rd etcdraft.Ready) bool {
+	// Plain native saveLocked already synchronizes a commit-only HardState.
+	// Other stores (including wrappers) need their explicit durability fence.
+	native, ok := persist.(*nativeRaftStorage)
+	return readyNeedsCommitSync(rd) && (!ok || native.mvccJournal != nil)
+}
+
 func readyNeedsCommitSync(rd etcdraft.Ready) bool {
 	return rd.GetCommit() > 0 && len(rd.Entries) == 0
 }

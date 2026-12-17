@@ -554,7 +554,7 @@ func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sq
 func (s *SQSServer) sendStandardMessageWithRetry(ctx context.Context, queueName string, in sqsSendMessageInput, meta *sqsQueueMeta, stamp kv.ReadTimestamp, delay int64) (map[string]string, error) {
 	backoff := transactRetryInitialBackoff
 	deadline := time.Now().Add(transactRetryMaxDuration)
-	for range transactRetryMaxAttempts {
+	for attempt := range transactRetryMaxAttempts {
 		result, err := s.trySendStandardMessage(ctx, queueName, in, meta, stamp, delay)
 		if err == nil {
 			return result, nil
@@ -564,15 +564,15 @@ func (s *SQSServer) sendStandardMessageWithRetry(ctx context.Context, queueName 
 		if !errors.Is(err, store.ErrWriteConflict) || !kv.IsCertifiedOnePhaseConflict(err) {
 			return nil, err
 		}
+		if attempt+1 == transactRetryMaxAttempts {
+			break
+		}
 		if err := waitRetryWithDeadline(ctx, deadline, backoff); err != nil {
 			return nil, err
 		}
 		backoff = nextTransactRetryBackoff(backoff)
-		meta, stamp, err = s.loadQueueMetaForSend(ctx, queueName, []byte(in.MessageBody))
+		meta, stamp, err = s.reloadStandardSend(ctx, queueName, in, meta)
 		if err != nil {
-			return nil, err
-		}
-		if err := validateSendFIFOParams(meta, in); err != nil {
 			return nil, err
 		}
 		delay, err = resolveSendDelay(meta, in.DelaySeconds)
@@ -581,6 +581,21 @@ func (s *SQSServer) sendStandardMessageWithRetry(ctx context.Context, queueName 
 		}
 	}
 	return nil, newSQSAPIError(http.StatusInternalServerError, sqsErrInternalFailure, "send message retry attempts exhausted")
+}
+
+func (s *SQSServer) reloadStandardSend(ctx context.Context, name string, in sqsSendMessageInput, charged *sqsQueueMeta) (*sqsQueueMeta, kv.ReadTimestamp, error) {
+	epoch := s.throttle.queueEpoch(name)
+	meta, stamp, err := s.loadQueueMetaForSend(ctx, name, []byte(in.MessageBody))
+	if err != nil {
+		return nil, stamp, err
+	}
+	// Purge changes the generation but preserves the queue's throttle bucket.
+	if meta.Incarnation != charged.Incarnation || !throttleConfigEqual(meta.Throttle, charged.Throttle) {
+		if err := s.chargeQueueWithThrottleErr(name, bucketActionSend, 1, meta.Throttle, meta.Incarnation, epoch); err != nil {
+			return nil, stamp, err
+		}
+	}
+	return meta, stamp, validateSendFIFOParams(meta, in)
 }
 
 func (s *SQSServer) trySendStandardMessage(ctx context.Context, queueName string, in sqsSendMessageInput, meta *sqsQueueMeta, readTimestamp kv.ReadTimestamp, delay int64) (map[string]string, error) {
