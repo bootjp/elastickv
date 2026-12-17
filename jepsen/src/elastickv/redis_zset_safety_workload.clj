@@ -1374,6 +1374,86 @@
                       (if (:present? after) (assoc db member (:score after)) (dissoc db member)))))]
     (when next-db [next-db (dissoc remaining id)])))
 
+(defn- zset-search-priority [db remaining]
+  ;; A full read is a state checkpoint. Try mutations that move a mismatched
+  ;; member toward that checkpoint before unrelated open-ended :info writes.
+  ;; This only changes DFS order; failed candidates and all alternatives
+  ;; remain in the search.
+  (let [read (-> remaining first val :read)]
+    (if (= :zrange-all (:f read))
+      (let [expected (into {} (:value read))
+            mismatched (into #{}
+                             (filter #(not= (get db %) (get expected %)))
+                             (concat (keys db) (keys expected)))]
+        (fn [op]
+          (let [member (:member op)
+                wanted (get expected member)
+                current (get db member)
+                reaches-target?
+                (case (:f op)
+                  :zadd (= wanted (:score op))
+                  :zincrby (and (some? wanted)
+                                (score-eq? wanted (+ (or current 0.0) (:delta op))))
+                  :zrem (nil? wanted)
+                  false)]
+            (cond
+              (:read op) 0
+              (and (contains? mismatched member) reaches-target?) 1
+              (contains? mismatched member) 2
+              :else 3))))
+      (fn [op] (if (:read op) 0 1)))))
+
+(defn- read-checkpoint-priority [db remaining]
+  (let [{:keys [f value]} (-> remaining first val :read)]
+    (if (#{:zrange-all :zrangebyscore} f)
+      (let [[lo hi :as bounds] (:bounds value)
+            expected (into {} (if bounds (:members value) value))
+            project (fn [score]
+                      (when (and (some? score) (or (nil? bounds) (<= lo score hi)))
+                        score))]
+        (fn [op]
+          (if (:read op)
+            0
+            (let [member (:member op)
+                  wanted (get expected member)
+                  current (get db member)
+                  after (case (:f op)
+                          :zadd (:score op)
+                          :zincrby (+ (or current 0.0) (:delta op))
+                          :zrem nil
+                          current)]
+              (cond
+                (= (project current) wanted) 3
+                (= (project after) wanted) 1
+                :else 2)))))
+      (fn [op] (if (:read op) 0 1)))))
+
+(defn- focused-zset-priority [db remaining]
+  (let [rank (read-checkpoint-priority db remaining)]
+    (fn [op] [(rank op) (if (= :info (:type op)) (- (:start op)) 0)])))
+
+(defn- prefer-confirmed-no-op-removals [priority]
+  (fn [db remaining]
+    (let [rank (priority db remaining)]
+      (fn [op]
+        ;; ZREM returned 0 while this member could still be absent. Try it
+        ;; before an optional add can make that reply impossible.
+        [(if (and (= :zrem (:f op))
+                  (= :ok (:type op))
+                  (false? (:removed? op))
+                  (not (contains? db (:member op))))
+           0
+           1)
+         (rank op)]))))
+
+(defn- advance-focused-zset [db remaining [_ op :as candidate]]
+  (let [next-op (-> remaining first val)]
+    (when (or (not= Long/MAX_VALUE (:end op))
+              (if (:read next-op)
+                (< ((read-checkpoint-priority db remaining) op) 3)
+                (= (:member next-op) (:member op))))
+      (advance-zset db remaining candidate))))
+
 (defn- zset-witness [mutations reads]
   (let [actions (concat (for [m mutations :when (not= :fail (:type m))]
                           (assoc m :start (:invoke-idx m) :end (or (:complete-idx m) Long/MAX_VALUE)))
@@ -1384,7 +1464,16 @@
         ;; bounds the cost of genuinely inconclusive searches.
         budget (max windows/*candidate-budget* (min 500000 (* 96 (count actions))))]
     (binding [windows/*candidate-budget* budget]
-      (windows/serial-witness actions advance-zset :read))))
+      ;; A restricted search can prove validity by finding a witness. A miss
+      ;; must use the full search, since an optional update may be needed by
+      ;; a later operation even when it does not help the next one.
+      (if (and (some #(= Long/MAX_VALUE (:end %)) actions)
+               (binding [windows/*candidate-budget* (min budget 50000)]
+                 (true? (windows/serial-witness actions advance-focused-zset :read
+                                                (prefer-confirmed-no-op-removals focused-zset-priority)))))
+        true
+        (windows/serial-witness actions advance-zset :read
+                                (prefer-confirmed-no-op-removals zset-search-priority))))))
 
 (defn- check-zset-history
   "Custom Jepsen checker: validates ZSet safety properties using a
