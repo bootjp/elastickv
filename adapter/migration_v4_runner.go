@@ -39,6 +39,9 @@ func (s *DistributionServer) preflightSplitStart(ctx context.Context, req *pb.St
 			if errors.Is(err, store.ErrUnmappedAttemptReceipt) {
 				return 0, grpcStatusErrorf(codes.FailedPrecondition, "group %d: %v", group, store.ErrUnmappedAttemptReceipt)
 			}
+			if errors.Is(err, store.ErrNotSupported) {
+				return 0, grpcStatusErrorf(codes.FailedPrecondition, "group %d lacks V4 receipt verification: %v", group, store.ErrLegacyAliasMigration)
+			}
 			return 0, grpcStatusErrorf(codes.Unavailable, "cannot verify migration receipts for group %d: %v", group, err)
 		}
 	}

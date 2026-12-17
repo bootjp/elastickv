@@ -23,6 +23,28 @@ func (r receiptPreflightReader) CheckV4AttemptReceipts(_ context.Context, id raf
 	return r.check(id)
 }
 
+func TestV4SplitReceiptResolverFailure(t *testing.T) {
+	s := newResplitAcceptanceRuntime(t).server
+	before, err := s.catalog.Snapshot(t.Context())
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		err  error
+		code codes.Code
+	}{
+		{store.ErrNotSupported, codes.FailedPrecondition},
+		{context.DeadlineExceeded, codes.Unavailable},
+	} {
+		WithV4Participants(func(uint64) (raftbootstrap.Identity, store.V4PreparedReader, error) {
+			return raftbootstrap.Identity{}, nil, tc.err
+		})(s)
+		resp, err := s.StartSplitMigration(t.Context(), &pb.StartSplitMigrationRequest{
+			ExpectedCatalogVersion: before.Version, RouteId: 1, SplitKey: []byte("m"), TargetGroupId: 2,
+		})
+		require.Nil(t, resp)
+		require.Equal(t, tc.code, status.Code(err), "%v", err)
+	}
+}
+
 func TestV4SplitReceiptPreflight(t *testing.T) {
 	ctx := t.Context()
 	s := newResplitAcceptanceRuntime(t).server

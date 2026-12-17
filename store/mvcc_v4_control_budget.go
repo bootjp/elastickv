@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"weak"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
@@ -186,28 +187,62 @@ func (b *v4ControlBudget) checkPebble(ctx context.Context, s *pebbleStore, repla
 		return errors.Wrap(err, "open control record iterator")
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
+	return b.countPebbleControls(ctx, sc, iter, prefix, replacement)
+}
+
+func (b *v4ControlBudget) countPebbleControls(ctx context.Context, sc *raftEntryScope, iter *pebble.Iterator, prefix, replacement []byte) error {
 	var prepared bool
-	for ok := iter.First(); ok; ok = iter.Next() {
+	usage := v4MeasuredUsage{db: weak.Make(sc.db)}
+	reuse := sc.v4Measured.db == usage.db
+	if reuse {
+		b.records -= sc.v4Measured.records
+		b.remainingBytes -= sc.v4Measured.size
+	}
+	for ok := iter.First(); ok; {
 		if err := ctx.Err(); err != nil {
 			return errors.Wrap(err, "count control records")
 		}
 		key := iter.Key()[len(prefix):]
 		if bytes.Equal(key, replacement) {
+			ok = iter.Next()
 			continue
 		}
-		raw, err := iter.ValueAndErr()
-		if err != nil {
-			return errors.Wrap(err, "read control record")
+		stream := measuredV4Range(key)
+		if reuse && stream != "" {
+			ok = iter.SeekGE(PrefixScanEnd(append(bytes.Clone(prefix), stream...)))
+			continue
 		}
-		plain, err := s.decodeRaftControlValue(iter.Key(), raw)
-		if err != nil {
+		if err := b.measureControl(sc.store, iter, key, &usage, &prepared); err != nil {
 			return err
 		}
-		if err := b.countMeasured(key, len(plain), &prepared); err != nil {
-			return err
-		}
+		ok = iter.Next()
 	}
-	return errors.Wrap(iter.Error(), "iterate control records")
+	return b.finishMeasurement(sc, iter, usage, reuse)
+}
+
+func (b *v4ControlBudget) measureControl(s *pebbleStore, iter *pebble.Iterator, key []byte, usage *v4MeasuredUsage, prepared *bool) error {
+	raw, err := iter.ValueAndErr()
+	if err != nil {
+		return errors.Wrap(err, "read control record")
+	}
+	plain, err := s.decodeRaftControlValue(iter.Key(), raw)
+	if err != nil {
+		return err
+	}
+	if measuredV4Range(key) != "" {
+		usage.add(len(key), len(plain))
+	}
+	return b.countMeasured(key, len(plain), prepared)
+}
+
+func (b *v4ControlBudget) finishMeasurement(sc *raftEntryScope, iter *pebble.Iterator, usage v4MeasuredUsage, reuse bool) error {
+	if err := errors.Wrap(iter.Error(), "iterate control records"); err != nil {
+		return err
+	}
+	if !reuse {
+		sc.v4Measured = usage
+	}
+	return b.err()
 }
 
 func (b *v4ControlBudget) checkMemory(ctx context.Context, s *mvccStore, replacement []byte) error {

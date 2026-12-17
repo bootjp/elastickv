@@ -277,7 +277,11 @@ func (scope *raftEntryScope) writeControlMetadata(physical, value []byte, remove
 	if s.db != scope.db {
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
+	key := physical[len(RaftControlMetadataPrefix):]
 	physical = s.keys.meta(physical)
+	if err := scope.v4Measured.replace(scope, physical, key, value, remove); err != nil {
+		return scope.fail(err)
+	}
 	var err error
 	if remove {
 		err = scope.batch.Delete(physical, nil)

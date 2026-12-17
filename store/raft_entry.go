@@ -73,6 +73,7 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
+	v4Measured   v4MeasuredUsage
 	store        *pebbleStore
 	db           *pebble.DB
 	batch        *pebble.Batch
@@ -247,7 +248,16 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	return s.commitRaftEntryScope(scope)
+	return s.commitMeasuredEntry(scope)
+}
+
+func (s *pebbleStore) commitMeasuredEntry(scope *raftEntryScope) error {
+	if err := s.commitRaftEntryScope(scope); err != nil {
+		s.v4Measured = v4MeasuredUsage{}
+		return err
+	}
+	s.v4Measured = scope.v4Measured
+	return nil
 }
 
 func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, error) {
@@ -256,6 +266,7 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 	}
 	defer s.dbMu.RUnlock()
 	return &raftEntryScope{
+		v4Measured:   s.v4Measured,
 		store:        s,
 		db:           s.db,
 		batch:        s.db.NewIndexedBatch(),

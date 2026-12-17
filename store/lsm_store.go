@@ -251,6 +251,7 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
 	versionRetirement       versionRetirementState
+	v4Measured              v4MeasuredUsage // protected by applyMu; never persisted
 	mvccActivationIndex     atomic.Uint64
 	mvccRebasedLogicalRules atomic.Bool
 	db                      *pebble.DB
