@@ -60,7 +60,11 @@ func onlyContextCanceled(err error) bool {
 	return errors.Is(err, context.Canceled)
 }
 
-func Run(flags *Flags) (retErr error) {
+func Run(flags *Flags) error {
+	return runWithRecoveryBarrier(flags, func() {})
+}
+
+func runWithRecoveryBarrier(flags *Flags, afterRecovery func()) (retErr error) {
 	cfg, engineType, bootstrapCfg, bootstrap, err := resolveNetworkRuntimeInputs(flags)
 	if err != nil {
 		return err
@@ -186,6 +190,7 @@ func Run(flags *Flags) (retErr error) {
 		closeFailedStartupGroups(runtimes)
 		return errors.WithStack(err)
 	}
+	afterRecovery()
 	// Startup has hydrated every keystore, so the KEK unwrap cache has
 	// served its purpose. Seal it: the same wrapper is retained by
 	// every applier for the process lifetime, and an unsealed cache

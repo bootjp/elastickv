@@ -406,7 +406,12 @@ func TestReceivedRestartActivatedEncryptedKV(t *testing.T) {
 	smallRestartWAL(t)
 	if os.Getenv("ELASTICKV_RECEIVED_RESTART_CHILD") == "1" {
 		require.NoError(t, flag.CommandLine.Parse(flag.Args()))
-		require.NoError(t, Run(cliFlags))
+		// The recovery-only TSO fixture shares a signed address across groups.
+		// Hold the launcher before listener startup until the parent kills it.
+		require.NoError(t, runWithRecoveryBarrier(cliFlags, func() {
+			<-time.After(enablementE2EWait)
+			t.Fatal("parent did not kill the recovered launcher")
+		}))
 		return
 	}
 	t.Run("fresh-owners", func(t *testing.T) { checkActivatedEncryptedRestart(t, false) })
