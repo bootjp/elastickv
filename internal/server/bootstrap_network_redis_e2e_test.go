@@ -102,7 +102,16 @@ func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
 	}
 	runner := runtimeServerRunner{ctx: leader.ctx, eg: leader.eg, shardGroups: map[uint64]*kv.ShardGroup{1: leader.shard}, runtimes: []*clusterbootstrap.GroupRuntime{leader.runtime}, coordinate: leader.coordinate}
 	runner.startTxnAttemptActivationWorkers()
-	require.Eventually(t, func() bool { return follower.shard.CheckTxnAttempt(ctx) == nil }, bootstrapE2EWaitTimeout, 25*time.Millisecond)
+	// Applying the attempt marker can trigger a snapshot on every member.
+	// Its presence on the follower alone does not prove that either receiver
+	// still admits requests. Probe both over Redis before the single SET.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		for _, receiver := range []*multiEnablementProcess{leader, follower} {
+			assert.True(c, receiver.runtime.PublicReady())
+			assert.NoError(c, receiver.shard.CheckTxnAttempt(ctx))
+			assert.ErrorIs(c, clients[receiver].Get(ctx, "network-before-ready").Err(), redis.Nil)
+		}
+	}, bootstrapE2EWaitTimeout, 25*time.Millisecond)
 	// Real Redis ingress/forwarding retains Data ownership at each receiver.
 	// Redis TCP forwarding is distinct from the pinned gRPC network tests.
 	require.NotEqual(t, raftengine.StateLeader, follower.runtime.Engine.State())
