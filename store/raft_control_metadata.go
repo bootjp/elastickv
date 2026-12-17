@@ -120,7 +120,7 @@ func validateV4ControlStage(ctx context.Context, key []byte) error {
 	if bytes.Equal(key, []byte(v4ControlBudgetKey)) {
 		return errors.WithStack(ErrInvalidExportBudget)
 	}
-	if isV4ParticipantKey(key) {
+	if bytes.HasPrefix(key, []byte(v4ParticipantPrefix)) {
 		return errors.WithStack(errV4ParticipantEvidence)
 	}
 	return nil
@@ -371,7 +371,26 @@ func (s *mvccStore) stageMemoryControlMetadata(ctx context.Context, key, value [
 	if err := validateRaftControlStage(ctx, key, value); err != nil {
 		return scope.fail(err)
 	}
+	if err := scope.checkMemoryMarker(ctx, key, value); err != nil {
+		return scope.fail(err)
+	}
 	scope.writeControlMetadata(key, value, remove)
+	return nil
+}
+
+func (scope *memoryRaftEntry) checkMemoryMarker(ctx context.Context, key, value []byte) error {
+	if string(key) == migrationMarker {
+		if len(value) > 1 && value[0] == RouteScopedVersion {
+			return errors.WithStack(ErrRaftControlScopeRequired)
+		}
+		old, err := scope.staged.readControlMetadata(ctx, key)
+		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+			return err
+		}
+		if len(old) > 1 && old[0] == RouteScopedVersion {
+			return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "V4 marker is immutable")
+		}
+	}
 	return nil
 }
 

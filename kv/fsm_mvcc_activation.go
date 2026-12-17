@@ -298,9 +298,16 @@ func (f *kvFSM) stageApprovedRoute(ctx context.Context, st routeActivationStore,
 		return err
 	}
 	entry := f.pendingApplyIdentity
-	record := store.RouteActivationRecord{DedicatedData: cmd.Manifest == RouteScopedMigrationManifest(), Logical: logical, Attempt: attempt, Entry: store.MVCCActivation{
-		Group: cmd.Group, Lineage: cmd.Lineage, Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest, ConfigurationIndex: actual.Index,
-	}}
+	control := cmd.Manifest == RouteScopedMigrationManifest()
+	record := store.RouteActivationRecord{
+		DedicatedControl: control,
+		DedicatedData:    control || cmd.Manifest == store.DataOnlyRouteScopedMigrationManifest(),
+		Logical:          logical,
+		Attempt:          attempt,
+		Entry: store.MVCCActivation{
+			Group: cmd.Group, Lineage: cmd.Lineage, Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest, ConfigurationIndex: actual.Index,
+		},
+	}
 	return f.persistRouteActivation(ctx, st, record)
 }
 
@@ -379,7 +386,12 @@ func stableMigrationConfiguration(conf raftengine.NativeConfiguration) bool {
 
 func MarshalRouteScopedMigrationActivation(cmd RouteScopedMigrationActivation) ([]byte, error) {
 	if !cmd.validLogicalActivation() || cmd.Lineage == [16]byte{} || cmd.Attempt == [32]byte{} || cmd.DrainFence == [32]byte{} ||
-		(cmd.Manifest != RouteScopedMigrationManifest() && cmd.Manifest != store.LegacyRouteScopedMigrationManifest()) || !stableMigrationConfiguration(cmd.Configuration) {
+		!stableMigrationConfiguration(cmd.Configuration) {
+		return nil, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	switch cmd.Manifest {
+	case RouteScopedMigrationManifest(), store.DataOnlyRouteScopedMigrationManifest(), store.LegacyRouteScopedMigrationManifest():
+	default:
 		return nil, errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	body, err := json.Marshal(cmd)

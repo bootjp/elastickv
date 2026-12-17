@@ -296,6 +296,18 @@ func (im v4DataImage) verifyLegacyPages(job string, digest [sha256.Size]byte, la
 }
 
 func (s *pebbleStore) verifyDataReplacement(candidate *pebbleStore) error {
+	// The staged Raft tail may have changed the candidate since the
+	// directory's initial reader-floor check. Check the final control cut
+	// before publishing the snapshot, even on a replica without a receipt.
+	route, err := candidate.routeRecord(candidate.db)
+	if err != nil {
+		return err
+	}
+	if route.DedicatedControl {
+		if err := candidate.verifyNativeV4Controls(candidate.db); err != nil {
+			return err
+		}
+	}
 	old, err := s.dataImage()
 	if err != nil {
 		return err

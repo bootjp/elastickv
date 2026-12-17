@@ -190,6 +190,23 @@ The single-voter smoke run confirmed the predicted public RPC and data-proposal 
 
 Ordinary reads and writes also need a performance comparison with the flag off. Three short, interleaved local samples showed unchanged allocation counts for ordinary 1PC and reads. Median times for adapter reads backed by Pebble and for 1PC increased, with overlapping ranges in all cells. Repeat on dedicated hosts before enabling the feature. [Ordinary-path measurements](../evidence/2026_11_20_single_key_mvcc_cas_review.md#ordinary-path-measurements)
 
+### V4 transfer admission and snapshot compatibility
+
+V4 identifies the migration protocol, not a new Pebble key encoding.
+For fresh activation all voters and learners must approve the same V11
+manifest. The indexed preflight and apply check that the new namespaces
+are empty before publishing the marker. A committed older activation
+retains its signed layout on replay. Neither V9 nor V10 counts as approval
+to emit V11; there is no implicit in-place upgrade.
+
+V10 separates page payloads but still charges proofs to shared control
+capacity. V11 writes common controls, dedicated migration controls at the
+same applied index, then bulk pages (possibly none). PREPARE initializes
+the isolated ledger once. Unrelated control writes cannot spend it.
+Restore rejects overlapping sections, a mismatched marker or index, and
+undercharged records. Native snapshots retain the physical keys and check
+the ledger on the pinned view before serialization and again on restore.
+
 ## Delivery and verification
 
 1. Implement opt-in transactional Get across memory, Pebble and forwarding. Verify missing and empty values, historical visibility in the underlying reader, expiry, encrypted values and old-server responses. Benchmark ordinary Get for regressions.

@@ -46,6 +46,11 @@ func (s *pebbleStore) StageRouteActivation(ctx context.Context, r RouteActivatio
 	if err := s.checkRoutePublication(ctx, r); err != nil {
 		return scope.fail(err)
 	}
+	if r.DedicatedControl {
+		if err := s.checkV4ActivationEmpty(ctx, scope.batch); err != nil {
+			return scope.fail(err)
+		}
+	}
 	return scope.writeControlMetadata([]byte(RaftControlMetadataPrefix+migrationMarker), body, false)
 }
 
@@ -126,7 +131,15 @@ func (s *pebbleStore) verifyRouteRecord(db pebble.Reader, r RouteActivationRecor
 	if err := r.VerifyCut(logical, inventory, index); err != nil {
 		return err
 	}
-	return s.verifyRouteEpoch(db)
+	if err := s.verifyRouteEpoch(db); err != nil {
+		return err
+	}
+	// Indexed entry reads see the apply batch. Its writers account for
+	// changes incrementally. Only recount an image on a durable reader.
+	if _, applying := db.(*pebble.Batch); r.DedicatedControl && !applying {
+		return s.verifyNativeV4Controls(db)
+	}
+	return nil
 }
 
 func (s *pebbleStore) routeAppliedIndex(db pebble.Reader) (uint64, error) {

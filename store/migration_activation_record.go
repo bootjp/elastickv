@@ -13,13 +13,18 @@ const RouteScopedVersion byte = 4
 // complete predecessor identity: a restored logical cut with the same index
 // but another term or entry digest must not inherit this activation.
 type RouteActivationRecord struct {
-	Entry         MVCCActivation
-	Logical       MVCCActivation
-	Attempt       [32]byte
-	DedicatedData bool
+	Entry            MVCCActivation
+	Logical          MVCCActivation
+	Attempt          [32]byte
+	DedicatedData    bool
+	DedicatedControl bool
 }
 
 func RouteScopedMigrationManifest() [32]byte {
+	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot,dedicated-data-v1,dedicated-control-v1,stream-v11"))
+}
+
+func DataOnlyRouteScopedMigrationManifest() [32]byte {
 	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot,dedicated-data-v1,stream-v10"))
 }
 
@@ -30,6 +35,10 @@ func LegacyRouteScopedMigrationManifest() [32]byte {
 }
 
 func (r RouteActivationRecord) valid() bool {
+	return (!r.DedicatedControl || r.DedicatedData) && r.validProvenance()
+}
+
+func (r RouteActivationRecord) validProvenance() bool {
 	return r.Entry.valid() && r.Logical.valid() && r.Entry.Group != 0 &&
 		r.Entry.Group == r.Logical.Group && r.Entry.Lineage == r.Logical.Lineage &&
 		r.Entry.Index > r.Logical.Index && r.Entry.Term >= r.Logical.Term &&
@@ -44,8 +53,11 @@ func (r RouteActivationRecord) MarshalBinary() ([]byte, error) {
 	body = append(body, r.Logical.encode()...)
 	body = append(body, r.Attempt[:]...)
 	manifest := LegacyRouteScopedMigrationManifest()
-	if r.DedicatedData {
+	switch {
+	case r.DedicatedControl:
 		manifest = RouteScopedMigrationManifest()
+	case r.DedicatedData:
+		manifest = DataOnlyRouteScopedMigrationManifest()
 	}
 	body = append(body, manifest[:]...)
 	digest := sha256.Sum256(body)
@@ -66,7 +78,9 @@ func DecodeRouteActivationRecord(data []byte) (RouteActivationRecord, error) {
 		return RouteActivationRecord{}, err
 	}
 	r := RouteActivationRecord{Entry: entry, Logical: logical, Attempt: [32]byte(data[end : end+sha256.Size])}
-	r.DedicatedData = [32]byte(data[end+sha256.Size:end+2*sha256.Size]) == RouteScopedMigrationManifest()
+	manifest := [32]byte(data[end+sha256.Size : end+2*sha256.Size])
+	r.DedicatedControl = manifest == RouteScopedMigrationManifest()
+	r.DedicatedData = r.DedicatedControl || manifest == DataOnlyRouteScopedMigrationManifest()
 	canonical, err := r.MarshalBinary()
 	if err != nil || !bytes.Equal(canonical, data) {
 		return RouteActivationRecord{}, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "invalid route activation manifest or checksum")

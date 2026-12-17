@@ -13,9 +13,15 @@ import (
 )
 
 func TestV4DataSnapshot(t *testing.T) {
+	t.Run("V10", func(t *testing.T) { checkV4DataSnapshot(t, mvccSnapshotVersionV10) })
+	t.Run("V11", func(t *testing.T) { checkV4DataSnapshot(t, mvccSnapshotVersionV11) })
+}
+
+func checkV4DataSnapshot(t *testing.T, version uint32) {
+	t.Helper()
 	ctx := t.Context()
 	f := openParticipantFixture(t, "memory", "", "target")
-	p, _ := f.seed(t, "target")
+	p, _ := f.seedLayout(t, "target", 5, version == mvccSnapshotVersionV11)
 	_, err := applyV4ParticipantPrepare(ctx, f, 9, p)
 	require.NoError(t, err)
 	src := newMVCCStore()
@@ -53,7 +59,7 @@ func TestV4DataSnapshot(t *testing.T) {
 	delete(m.raftControl, string(v4DataKey(s.key('p', 2))))
 	missing := participantImage(t, f)
 	checkEncryptedV4Data(t, image, s, pages[0])
-	require.Equal(t, mvccSnapshotVersionV10, binary.LittleEndian.Uint32(image[len(mvccSnapshotMagic):]))
+	require.Equal(t, version, binary.LittleEndian.Uint32(image[len(mvccSnapshotMagic):]))
 	for _, backend := range []string{"memory", "pebble"} {
 		dst := openParticipantFixture(t, backend, t.TempDir(), "target")
 		require.ErrorIs(t, dst.Restore(bytes.NewReader(noProfile)), errV4Stream)

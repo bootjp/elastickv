@@ -72,6 +72,10 @@ func v4AdmissionBudgetWithCredit(ctx context.Context, st RaftControlMetadataStor
 	} else if !allowMissing || !errors.Is(err, ErrKeyNotFound) {
 		return budget, err
 	}
+	// An isolated section cannot be initialized by a page or header.
+	if dedicated, err := dedicatedV4ControlEnabled(ctx, st); err != nil || dedicated {
+		return budget, errors.Join(ErrInvalidExportBudget, err)
+	}
 	// Measure the old records with room for the pending replacement. Return
 	// the unadjusted balance so the writer credits only a verified reservation.
 	measuredCredit = min(measuredCredit, math.MaxInt64-max(0, budget.remainingBytes))

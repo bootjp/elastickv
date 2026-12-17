@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"maps"
+	"os"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -351,20 +352,23 @@ func TestSnapshotRestoreRejectsMigrationV4Floor(t *testing.T) {
 				require.ErrorIs(t, err, ErrKeyNotFound)
 			}
 			t.Run("memory", func(t *testing.T) {
-				source := NewMVCCStore()
+				source := externalTestMemory(t)
 				defer source.Close()
 				require.NoError(t, stage(source, 1))
-				snap, err := source.Snapshot()
+				// Model a V8 producer that treats these control rows as opaque.
+				image, err := os.CreateTemp(t.TempDir(), "v8-snapshot")
 				require.NoError(t, err)
-				defer snap.Close()
-				var image bytes.Buffer
-				_, err = snap.WriteTo(&image)
+				defer image.Close()
+				offset, err := writeMVCCSnapshotHeader(image, mvccSnapshotVersionV8)
 				require.NoError(t, err)
+				sum, err := source.writeSnapshotBodyLocked(image, mvccSnapshotVersionV8)
+				require.NoError(t, err)
+				require.NoError(t, finalizeMVCCSnapshotFile(image, offset, sum))
 				target, ok := NewMVCCStore().(*mvccStore)
 				require.True(t, ok)
 				defer target.Close()
 				require.NoError(t, target.PutAt(t.Context(), []byte("old"), []byte("live"), 1, 0))
-				err = target.RestoreWithRaftSnapshotCommit(&image, unexpectedPublish)
+				err = target.RestoreWithRaftSnapshotCommit(image, unexpectedPublish)
 				require.ErrorContains(t, err, tc.wantErr)
 				checkPredecessor(target)
 			})

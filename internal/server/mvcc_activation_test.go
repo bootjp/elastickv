@@ -173,6 +173,12 @@ func TestRouteScopedRequestSigning(t *testing.T) {
 	pub2, learner, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	trust.Members[1], trust.Members[2] = pub, pub2
+	for _, manifest := range [][32]byte{store.LegacyRouteScopedMigrationManifest(), store.DataOnlyRouteScopedMigrationManifest()} {
+		old := r
+		old.Activation.Manifest = manifest
+		require.ErrorIs(t, trust.signRoute(&old, 1, voter), kv.ErrMVCCActivationUnauthorized)
+		require.ErrorIs(t, trust.signRoute(&old, 2, learner), kv.ErrMVCCActivationUnauthorized)
+	}
 	require.NoError(t, trust.signRoute(&r, 1, voter))
 	require.ErrorIs(t, trust.verifyRouteScopedApprovals(r.Activation, conf, attempt, r.Activation.LogicalActivation), kv.ErrMVCCActivationUnauthorized)
 	require.NoError(t, trust.signRoute(&r, 2, learner))

@@ -62,7 +62,7 @@ func readRaftControlSnapshot(r io.Reader, version uint32) (map[string][]byte, ui
 			return nil, 0, err
 		}
 		// previous starts empty, so this also rejects an empty first key.
-		if string(key) <= previous {
+		if !canonicalCommonControlKey(version, string(key), previous) {
 			return nil, 0, errors.New("store: noncanonical raft control snapshot keys")
 		}
 		value, err := readRaftControlSnapshotField(r, maxSnapshotValueSize)
@@ -72,10 +72,22 @@ func readRaftControlSnapshot(r io.Reader, version uint32) (map[string][]byte, ui
 		previous = string(key)
 		records[previous] = value
 	}
+	return finishControlSnapshot(r, version, records, index)
+}
+
+func finishControlSnapshot(r io.Reader, version uint32, records map[string][]byte, index uint64) (map[string][]byte, uint64, error) {
 	if err := verifySnapshotControlFloor(records, index); err != nil {
 		return nil, 0, err
 	}
+	if err := readV4ControlSection(r, version, records, index); err != nil {
+		return nil, 0, err
+	}
 	return records, index, nil
+}
+
+func canonicalCommonControlKey(version uint32, key, previous string) bool {
+	return key > previous && (version < mvccSnapshotVersionV11 ||
+		(!dedicatedV4ControlKey(key) && !strings.HasPrefix(key, v4DataPrefix)))
 }
 
 func snapshotRouteRecord(records map[string][]byte) (RouteActivationRecord, error) {
@@ -176,7 +188,10 @@ func (s *mvccStore) writeSnapshotControlTail(w io.Writer, version uint32) error 
 			return err
 		}
 	}
-	if version >= mvccSnapshotVersionV10 {
+	if version == mvccSnapshotVersionV11 {
+		return writeV4ControlSections(w, s.raftControl, s.controlAppliedIndex)
+	}
+	if version == mvccSnapshotVersionV10 {
 		return writeV4DataSnapshot(w, s.raftControl, s.controlAppliedIndex)
 	}
 	if version >= mvccSnapshotVersionV8 {

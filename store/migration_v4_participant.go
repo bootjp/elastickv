@@ -379,16 +379,37 @@ func prepareNewV4Participant(tx context.Context, st v4ParticipantStore, index, a
 	if err != nil {
 		return nil, err
 	}
-	// A durable store marker can lag entries that made no local write.
-	// Only consume capacity certified for the immediate predecessor.
-	if applied != index-1 {
-		return nil, ErrInvalidExportBudget
-	}
-	budget, err := e.receiptBudget(applied, key, receipt)
+	budget, err := e.participantBudget(tx, st, index, applied, key, receipt)
 	if err != nil {
 		return nil, err
 	}
 	return receipt, stageV4ParticipantReceipt(tx, key, receipt, budget)
+}
+
+func (e v4ParticipantEvidence) participantBudget(ctx context.Context, st RaftControlMetadataReader, index, applied uint64, key, receipt []byte) (v4ControlBudget, error) {
+	enabled, err := dedicatedV4ControlEnabled(ctx, st)
+	if err != nil {
+		return v4ControlBudget{}, err
+	}
+	if enabled {
+		// V11 reserves a whole section, independent of replica-local control
+		// usage. Never reset a ledger still owned by another participant.
+		_, err := st.ReadRaftControlMetadata(ctx, []byte(v4ControlBudgetKey))
+		if !errors.Is(err, ErrKeyNotFound) {
+			return v4ControlBudget{}, errors.Join(ErrInvalidExportBudget, err)
+		}
+		b := newV4ControlBudget()
+		b.add(len(key), len(receipt))
+		b.add(len(v4ControlBudgetKey), v4ControlBudgetBytes)
+		b.certified = true
+		return b, b.err()
+	}
+	// A durable store marker can lag entries that made no local write.
+	// Only consume capacity certified for the immediate predecessor.
+	if applied != index-1 {
+		return v4ControlBudget{}, ErrInvalidExportBudget
+	}
+	return e.receiptBudget(applied, key, receipt)
 }
 
 func (p v4ParticipantPrepare) receiptFor(index uint64, request v4ParticipantPrepare) ([]byte, error) {

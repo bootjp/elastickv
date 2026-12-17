@@ -117,6 +117,17 @@ func (s *ownedPebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 	if s.pin == nil {
 		return 0, errors.New("owned snapshot is closed")
 	}
+	// Recount V11 controls on the pinned cut during serialization, before
+	// either writer can publish bytes or attempt an SST fallback.
+	route, err := s.owner.routeRecord(s.pin)
+	if err != nil {
+		return 0, err
+	}
+	if route.DedicatedControl {
+		if err := s.owner.verifyNativeV4Controls(s.pin); err != nil {
+			return 0, err
+		}
+	}
 	if s.useSST {
 		metadata, err := readPebbleSnapshotMetadata(s.pin)
 		if err != nil {

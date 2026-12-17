@@ -54,7 +54,11 @@ func NextRouteActivationFrame(ctx context.Context, db store.MVCCStore, r RouteDr
 		return nil, false, errors.WithStack(store.ErrNotSupported)
 	}
 	version, err := readMigrationVersionIdentity(ctx, st)
-	if err != nil || version == store.RouteScopedVersion {
+	if err != nil {
+		return nil, false, err
+	}
+	if version == store.RouteScopedVersion {
+		err := verifyActiveRouteLayout(ctx, st)
 		return nil, err == nil, err
 	}
 	if version != migrationIdentityAdoptionVersion {
@@ -65,6 +69,18 @@ func NextRouteActivationFrame(ctx context.Context, db store.MVCCStore, r RouteDr
 		return nil, false, errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
 	return r.frameAt(applied)
+}
+
+func verifyActiveRouteLayout(ctx context.Context, st store.RaftControlMetadataReader) error {
+	raw, err := st.ReadRaftControlMetadata(ctx, migrationVersionIdentityKey)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	record, err := store.DecodeRouteActivationRecord(raw)
+	if err != nil || !record.DedicatedControl {
+		return errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	return nil
 }
 
 func (r RouteDrainRequest) frameAt(applied uint64) ([]byte, bool, error) {

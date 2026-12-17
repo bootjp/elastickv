@@ -150,14 +150,14 @@ func participantPolicy(e v4ParticipantEvidence) raftbootstrap.PolicyRecord {
 	}
 }
 
-func (f participantFixture) activateRoute(t *testing.T, e v4ParticipantEvidence) {
+func (f participantFixture) activateRoute(t *testing.T, e v4ParticipantEvidence, dedicatedControl bool) {
 	t.Helper()
 	logical := e.Activation
 	logical.Index, logical.EntryDigest = 3, [32]byte{9}
 	inventory := MigrationDrainInventory{Group: logical.Group, Lineage: logical.Lineage, Index: 4, CatalogIndex: 7, FenceDigest: [32]byte{2}, Jobs: []MigrationDrainJob{}}
 	attempt, err := inventory.ActivationAttempt()
 	require.NoError(t, err)
-	record := RouteActivationRecord{Entry: e.Activation, Logical: logical, Attempt: attempt, DedicatedData: true}
+	record := RouteActivationRecord{Entry: e.Activation, Logical: logical, Attempt: attempt, DedicatedData: true, DedicatedControl: dedicatedControl}
 	if memory, ok := f.MVCCStore.(*mvccStore); ok {
 		// The memory snapshot producer has no native route activation FSM.
 		f.putPolicy(t, 5, e)
@@ -209,6 +209,11 @@ func (f participantFixture) seed(t *testing.T, role string) (v4ParticipantPrepar
 
 func (f participantFixture) seedCapture(t *testing.T, role string, captureIndex uint64) (v4ParticipantPrepare, v4ParticipantEvidence) {
 	t.Helper()
+	return f.seedLayout(t, role, captureIndex, false)
+}
+
+func (f participantFixture) seedLayout(t *testing.T, role string, captureIndex uint64, dedicatedControl bool) (v4ParticipantPrepare, v4ParticipantEvidence) {
+	t.Helper()
 	ctx := t.Context()
 	source := fixtureParticipantIdentity("source")
 	target := fixtureParticipantIdentity("target")
@@ -238,7 +243,7 @@ func (f participantFixture) seedCapture(t *testing.T, role string, captureIndex 
 	activateVersionAdoptionForTest(t, f.MVCCStore)
 	require.NoError(t, f.PutAt(ctx, MigrationConfigurationIndexKey(), binary.BigEndian.AppendUint64(nil, 2), 1, 0))
 	require.NoError(t, f.PutAt(ctx, []byte("n"), []byte("visible"), 10, 0))
-	f.activateRoute(t, e)
+	f.activateRoute(t, e, dedicatedControl)
 	if disk, ok := f.MVCCStore.(*pebbleStore); ok {
 		prepared := hold
 		prepared.Floor = 0

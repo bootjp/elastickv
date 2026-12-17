@@ -38,6 +38,7 @@ const (
 	mvccSnapshotVersionV8  = uint32(8)
 	mvccSnapshotVersionV9  = uint32(9)
 	mvccSnapshotVersionV10 = uint32(10)
+	mvccSnapshotVersionV11 = uint32(11)
 	maxSnapshotKeySize     = 1 << 20 // 1 MiB per logical key
 	// maxSnapshotInternalKeyEnvelope reserves snapshot headroom for internal
 	// stored-key envelopes such as migration staging. Logical source keys keep
@@ -1118,6 +1119,22 @@ func (s *mvccStore) writeSnapshotFile(f *os.File) error {
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 
+	version, err := s.snapshotVersionLocked()
+	if err != nil {
+		return err
+	}
+	checksumOffset, err := writeMVCCSnapshotHeader(f, version)
+	if err != nil {
+		return err
+	}
+	sum, err := s.writeSnapshotBodyLocked(f, version)
+	if err != nil {
+		return err
+	}
+	return finalizeMVCCSnapshotFile(f, checksumOffset, sum)
+}
+
+func (s *mvccStore) snapshotVersionLocked() (uint32, error) {
 	version := mvccSnapshotVersionForState(
 		s.migrationAcks, s.migrationHLCFloors, s.migrationPromotions, s.migrationReadinessCache, s.migrationRetired)
 	if len(s.migrationOwnership) > 0 {
@@ -1135,17 +1152,12 @@ func (s *mvccStore) writeSnapshotFile(f *os.File) error {
 	if hasV4Data(s.raftControl) {
 		version = mvccSnapshotVersionV10
 	}
-	checksumOffset, err := writeMVCCSnapshotHeader(f, version)
-	if err != nil {
-		return err
+	if route, err := snapshotRouteRecord(s.raftControl); err != nil {
+		return 0, err
+	} else if route.DedicatedControl {
+		version = mvccSnapshotVersionV11
 	}
-
-	sum, err := s.writeSnapshotBodyLocked(f, version)
-	if err != nil {
-		return err
-	}
-
-	return finalizeMVCCSnapshotFile(f, checksumOffset, sum)
+	return version, nil
 }
 
 // mvccSnapshotVersionForState returns the oldest snapshot layout that can carry
@@ -1503,7 +1515,7 @@ func readMVCCSnapshotHeader(r io.Reader) (uint32, uint32, error) {
 	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
 		return 0, 0, errors.WithStack(err)
 	}
-	if version < mvccSnapshotVersionV1 || version > mvccSnapshotVersionV10 {
+	if version < mvccSnapshotVersionV1 || version > mvccSnapshotVersionV11 {
 		return 0, 0, errors.WithStack(errors.Newf("unsupported mvcc snapshot version %d", version))
 	}
 

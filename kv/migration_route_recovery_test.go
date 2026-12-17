@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -13,8 +14,19 @@ import (
 )
 
 func TestRouteScopedActivationRecovery(t *testing.T) {
-	t.Run("current", func(t *testing.T) { testRouteScopedActivationRecovery(t, RouteScopedMigrationManifest()) })
-	t.Run("legacy replay", func(t *testing.T) { testRouteScopedActivationRecovery(t, store.LegacyRouteScopedMigrationManifest()) })
+	for _, tc := range []struct {
+		name, digest string
+		manifest     [32]byte
+	}{
+		{"V9", "e4254002bbd00dab9037d9d16b4eaa5c9a978e96d17b6bc304902fe86dc11f3c", store.LegacyRouteScopedMigrationManifest()},
+		{"V10", "62a464eff45a55138c0812c0a460562f7b855cfba340c18e957a567cc67c30c3", store.DataOnlyRouteScopedMigrationManifest()},
+		{"V11", "9e4746e22dea430247b97ccb773637e38c41107daaeb3326f7afa9cefc27d970", RouteScopedMigrationManifest()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.digest, hex.EncodeToString(tc.manifest[:]))
+			testRouteScopedActivationRecovery(t, tc.manifest)
+		})
+	}
 }
 
 func testRouteScopedActivationRecovery(t *testing.T, manifest [32]byte) {
@@ -107,6 +119,10 @@ func testRouteScopedActivationRecovery(t *testing.T, manifest [32]byte) {
 	f.SetApplyNativeConfiguration(conf)
 	require.Nil(t, f.Apply(frame))
 	checkNext(nil)
+	if !current {
+		request.Activation.Manifest = RouteScopedMigrationManifest()
+		checkNext(nil)
+	}
 	inventory.Index = 15
 	require.ErrorIs(t, applier.ApplyRaftEntry(t.Context(), 15, publish), store.ErrMigrationDrainEvidenceUnavailable)
 	control, ok := st.(store.RaftControlMetadataStore)
@@ -125,7 +141,16 @@ func testRouteScopedActivationRecovery(t *testing.T, manifest [32]byte) {
 		require.NoError(t, err)
 		record, err := store.DecodeRouteActivationRecord(raw)
 		require.NoError(t, err)
-		require.Equal(t, current, record.DedicatedData)
+		require.Equal(t, manifest != store.LegacyRouteScopedMigrationManifest(), record.DedicatedData)
+		require.Equal(t, current, record.DedicatedControl)
+		encoded, err := record.MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, raw, encoded)
+		if current {
+			record.DedicatedData = false
+			_, err = record.MarshalBinary()
+			require.ErrorIs(t, err, store.ErrMigrationDrainEvidenceUnavailable)
+		}
 		p, err := LoadAppliedBootstrapPolicy(t.Context(), s, policy.Identity, 14)
 		require.NoError(t, err)
 		require.Equal(t, raftbootstrap.PolicyRouteVersion, p.Version)

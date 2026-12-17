@@ -36,6 +36,11 @@ func TestRouteScopedPeerCapability(t *testing.T) {
 	legacy := sha256.Sum256(append([]byte("elastickv/route-v4/drain-1\x00"), raw...))
 	status.RouteV4TrustDigest = legacy[:]
 	require.False(t, routePeerReady(e, status))
+	dataOnly := store.DataOnlyRouteScopedMigrationManifest()
+	v10Prefix := append([]byte("elastickv/route-v4/drain-2\x00"), dataOnly[:]...)
+	v10 := sha256.Sum256(append(v10Prefix, raw...))
+	status.RouteV4TrustDigest = v10[:]
+	require.False(t, routePeerReady(e, status))
 	status.RouteV4TrustDigest = e.digest[:]
 	require.True(t, routePeerReady(e, status))
 	trust.Members[2][0]++

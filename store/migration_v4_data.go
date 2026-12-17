@@ -167,6 +167,10 @@ func writeV4DataSnapshot(w io.Writer, records map[string][]byte, index uint64) e
 	if err := writeRaftControlSnapshot(w, control, index); err != nil {
 		return err
 	}
+	return writeV4BulkRows(w, records, keys)
+}
+
+func writeV4BulkRows(w io.Writer, records map[string][]byte, keys []string) error {
 	sort.Strings(keys)
 	if err := binary.Write(w, binary.LittleEndian, uint64(len(keys))); err != nil {
 		return errors.WithStack(err)
@@ -188,15 +192,18 @@ func readV4DataSnapshot(r io.Reader, version uint32, records map[string][]byte, 
 	if version < mvccSnapshotVersionV10 {
 		return nil
 	}
-	if err := v4DataSnapshotReady(records); err != nil {
-		return err
-	}
 	var count uint64
 	if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
 		return errors.WithStack(err)
 	}
+	if count == 0 && version == mvccSnapshotVersionV11 {
+		return nil // An activated group may not have received its first page.
+	}
 	if count == 0 {
 		return errV4Stream
+	}
+	if err := v4DataSnapshotReady(records); err != nil {
+		return err
 	}
 	return readV4DataRows(r, count, put)
 }
