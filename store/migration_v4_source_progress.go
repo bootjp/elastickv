@@ -201,6 +201,9 @@ func (t *MigrationV4Transfer) advanceExport(c v4ExportCheckpoint, raw []byte, di
 	}
 	c.Sequence, c.Page, c.Next = page.Sequence, digest, v4CursorDigest(page.NextCursor)
 	c.Chain = v4PageChain(c.Chain, digest, len(page.OrderedEvents.Events) != 0)
+	if err := t.advanceSealProgress(c, &page); err != nil {
+		return err
+	}
 	raw, err := binary.Append(nil, binary.BigEndian, c)
 	if err != nil {
 		return errors.WithStack(err)

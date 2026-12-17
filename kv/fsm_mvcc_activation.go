@@ -256,6 +256,13 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 }
 
 func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte, preflight bool) error {
+	if bytes.HasPrefix(data, []byte(v4TransferFrame)) {
+		return f.stageV4Transfer(ctx, data)
+	}
+	return f.stageRoutePolicy(ctx, data, preflight)
+}
+
+func (f *kvFSM) stageRoutePolicy(ctx context.Context, data []byte, preflight bool) error {
 	cmd, inventory, err := decodeRouteCommand(data)
 	if err != nil {
 		return err

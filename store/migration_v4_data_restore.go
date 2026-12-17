@@ -65,10 +65,11 @@ func v4PageChain(previous, digest [sha256.Size]byte, indexed bool) [sha256.Size]
 }
 
 type v4DataImage struct {
-	get     func([]byte) ([]byte, error)
-	streams map[string]bool     // true when the job has a dedicated layout
-	exports map[string]struct{} // source checkpoint keys, including malformed suffixes
-	rows    uint64
+	sealProgress map[string]struct{}
+	get          func([]byte) ([]byte, error)
+	streams      map[string]bool     // true when the job has a dedicated layout
+	exports      map[string]struct{} // source checkpoint keys, including malformed suffixes
+	rows         uint64
 }
 
 func (im *v4DataImage) observe(k string) {
@@ -84,6 +85,24 @@ func (im *v4DataImage) observe(k string) {
 		im.observeExport(k)
 		return
 	}
+	if im.observeSeal(k, jobSize) {
+		return
+	}
+	im.observeLayout(k, jobSize)
+}
+
+func (im *v4DataImage) observeSeal(k string, jobSize int) bool {
+	if k[jobSize] != 'g' {
+		return false
+	}
+	if im.sealProgress == nil {
+		im.sealProgress = make(map[string]struct{})
+	}
+	im.sealProgress[k] = struct{}{}
+	return true
+}
+
+func (im *v4DataImage) observeLayout(k string, jobSize int) {
 	if len(k) == jobSize+1+v4SequenceBytes {
 		switch k[jobSize] {
 		case 'd':
@@ -209,9 +228,16 @@ func (im v4DataImage) verifyStream(job string, old, next v4DataCut) error {
 }
 
 func (im v4DataImage) verifyReplacement(old v4DataImage) error {
+	if err := im.verifySealReplacement(old); err != nil {
+		return err
+	}
 	if err := im.verifyExportReplacement(old); err != nil {
 		return err
 	}
+	return im.verifyStreamReplacement(old)
+}
+
+func (im v4DataImage) verifyStreamReplacement(old v4DataImage) error {
 	for job, dedicated := range old.streams {
 		if dedicated && !im.streams[job] {
 			return errV4Stream

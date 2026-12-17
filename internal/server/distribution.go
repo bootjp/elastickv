@@ -113,6 +113,7 @@ func startDistributionStartup(in distributionStartupInput) (distributionStartup,
 		adapter.WithDistributionTSOActivationGate(in.tsoWiring.AuthorizeActivation),
 		adapter.WithDistributionActiveTimestampTracker(in.readTracker),
 		adapter.WithV4Participants(migrationV4Participants(in.runtimes, in.shardGroups)),
+		adapter.WithV4RootBarrier(in.shardGroups[catalogRuntime.Spec.ID].MigrationAppliedBarrier),
 		adapter.WithCatalogWatchLeaderCheck(func() bool {
 			engine := clusterbootstrap.RuntimeCore(catalogRuntime).SnapshotEngine()
 			return engine != nil && engine.State() == raftengine.StateLeader

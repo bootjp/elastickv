@@ -34,6 +34,7 @@ type DistributionServer struct {
 	timestampAllocator          kv.TSOAllocator
 	readTracker                 *kv.ActiveTimestampTracker
 	v4Participant               V4ParticipantResolver
+	v4RootBarrier               func(context.Context) (uint64, error)
 	lastSplitJob                uint64
 	watchInterval               time.Duration
 	watchLeader                 func() bool
@@ -395,6 +396,9 @@ func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, e
 		return false, nil
 	}
 	leader, err := s.verifySplitJobRunnerLeader(ctx)
+	if err == nil && !leader {
+		return false, s.runV4ParticipantTick(ctx)
+	}
 	if err != nil || !leader {
 		return false, err
 	}
@@ -2136,6 +2140,9 @@ func (s *DistributionServer) verifyKnownTargetGroup(groupID uint64) error {
 }
 
 func (s *DistributionServer) createSplitJobViaCoordinator(ctx context.Context, readTS uint64, job distribution.SplitJob) error {
+	if err := s.catalog.CheckSplitReservationAt(ctx, readTS); err != nil {
+		return splitJobCatalogStatusError(err)
+	}
 	if job.JobID == math.MaxUint64 {
 		return splitJobCatalogStatusError(distribution.ErrCatalogSplitJobIDOverflow)
 	}
@@ -2158,14 +2165,9 @@ func (s *DistributionServer) createSplitJobViaCoordinator(ctx context.Context, r
 				Value: distribution.EncodeCatalogNextSplitJobID(job.JobID + 1),
 			},
 		},
-		IsTxn:   true,
-		StartTS: readTS,
-		ReadKeys: [][]byte{
-			jobKey,
-			nextIDKey,
-			distribution.CatalogVersionKey(),
-			distribution.CatalogRouteKey(job.SourceRouteID),
-		},
+		IsTxn:    true,
+		StartTS:  readTS,
+		ReadKeys: append(distribution.V4ActivationFenceReadKeys(), jobKey, distribution.CatalogRouteKey(job.SourceRouteID)),
 	}); err != nil {
 		return splitJobCoordinatorStatusError(err)
 	}

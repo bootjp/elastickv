@@ -27,7 +27,7 @@ func (t mvccActivationTrust) routeDigest() [32]byte {
 		return [32]byte{}
 	}
 	manifest := store.RouteScopedMigrationManifest()
-	prefix := append([]byte("elastickv/route-v4/drain-3\x00"), manifest[:]...)
+	prefix := append([]byte("elastickv/route-v4/drain-4-indexed-transfer\x00"), manifest[:]...)
 	return sha256.Sum256(append(prefix, raw...))
 }
 

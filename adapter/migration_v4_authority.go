@@ -3,7 +3,6 @@ package adapter
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -259,65 +258,16 @@ func migrationV4HoldID(h store.MVCCHistoryHold) []byte {
 	return h.MigrationV4HoldID()
 }
 
-func appendV4Field(dst, field []byte) []byte {
-	return append(binary.AppendUvarint(dst, uint64(len(field))), field...)
-}
-
-// The domain fixes the operation and the planner's family-shape, known-internal
-// and value-aware route rules. Bind every explicit selector flag and exclusion.
-// The header preimage has descriptor_digest absent to avoid a circular hash.
 func (d migrationV4Descriptor) digest(header, routeHash []byte) []byte {
-	b := d.bracket
-	data := []byte("migration/v4/open-bracket/owned-event-cursor-v1\x00")
-	for _, field := range [][]byte{header, routeHash, d.manifestDigest[:], d.privatePrefix, b.Start, b.End} {
-		data = appendV4Field(data, field)
-	}
-	data = binary.BigEndian.AppendUint64(data, d.catalogVersion)
-	data = binary.BigEndian.AppendUint64(data, b.BracketID)
-	data = binary.BigEndian.AppendUint32(data, b.Family)
-	for _, flag := range []bool{b.RequiresRouteKeyCheck, b.RequiresDecodedS3, b.ExcludeKnownInternal, b.DrainOnly, d.noReclaim} {
-		if flag {
-			data = append(data, 1)
-		} else {
-			data = append(data, 0)
-		}
-	}
-	for _, prefix := range b.ExcludePrefixes {
-		data = appendV4Field(data, prefix)
-	}
-	sum := sha256.Sum256(data)
-	return sum[:]
+	return kv.V4BracketDigest(header, routeHash, d.manifestDigest, d.privatePrefix, d.catalogVersion, d.bracket, d.noReclaim)
 }
 
-// Read-only route predicate for an already derived bracket. The planner treats
-// nil alias values as a union for scans; an ambiguous version proves neither route.
 func (d migrationV4Descriptor) matchesVersion(key, value []byte) (bool, error) {
-	b := d.bracket
-	if d.header == nil || b.Family == 0 {
+	match, err := kv.V4BracketMatchesVersion(d.header, d.bracket, key, value)
+	if err != nil {
 		return false, errV4Authority
 	}
-	if !b.ContainsRawKey(key) {
-		return false, nil
-	}
-	if b.RequiresDecodedS3 {
-		// Use the same catalog key as the transaction wrapper, including the
-		// physical-key fallback for a publicly writable, undecodable suffix.
-		return keyInRouteRange(kv.RouteOwnershipKey(key), d.header.RouteStart, d.header.RouteEnd), nil
-	}
-	if b.Family == distribution.MigrationFamilyLegacyListMetaDelta && value == nil {
-		return false, errV4Authority
-	}
-	if kv.IsTxnInternalKey(key) {
-		embedded := kv.ExtractTxnUserKey(key)
-		if len(embedded) == 0 {
-			return false, errV4Authority
-		}
-		if kv.IsPartitionedSQSKey(embedded) {
-			return false, nil // Same resolver exclusion as the unwrapped row.
-		}
-		return b.ContainsRoutedKey(key, d.header.RouteStart, d.header.RouteEnd, kv.RouteOwnershipKey), nil
-	}
-	return b.ContainsRoutedVersion(key, value, d.header.RouteStart, d.header.RouteEnd, kv.RouteKey), nil
+	return match, nil
 }
 
 // storeProjection captures the validated participant descriptor, independent

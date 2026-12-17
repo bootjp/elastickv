@@ -144,7 +144,7 @@ func (s *DistributionServer) reconcileV4Prepare(ctx context.Context, job distrib
 		return err
 	}
 	if c.Decision != nil {
-		return s.reconcileV4Ready(ctx, c, source, target)
+		return s.reconcileV4Ready(ctx, c, source, target, true)
 	}
 	return nil
 }
@@ -161,7 +161,7 @@ func (s *DistributionServer) terminalCut(ctx context.Context, id raftbootstrap.I
 
 // The two cuts come from independent applied barriers. Record only a complete,
 // ordered manifest; missing terminal state is retryable, never an empty bracket.
-func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distribution.V4PrepareCut, source, target store.V4PreparedCut) error {
+func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distribution.V4PrepareCut, source, target store.V4PreparedCut, publish bool) error {
 	d := *c.Decision
 	plan, err := preparedTransferPlan(c, d, source, target)
 	if err != nil {
@@ -179,7 +179,13 @@ func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distributio
 	if err != nil {
 		return err
 	}
-	if _, err := preparedTransferPlan(c, d, source, target); err != nil {
+	return s.advanceV4Plan(ctx, c, source, target, publish)
+}
+
+func (s *DistributionServer) advanceV4Plan(ctx context.Context, c distribution.V4PrepareCut, source, target store.V4PreparedCut, publish bool) error {
+	d := *c.Decision
+	plan, err := preparedTransferPlan(c, d, source, target)
+	if err != nil {
 		return err
 	}
 	hash := sha256.New()
@@ -191,11 +197,18 @@ func (s *DistributionServer) reconcileV4Ready(ctx context.Context, c distributio
 			return errors.WithStack(err)
 		}
 		header := migrationwire.DomainJobHeader(descriptor.header)
+		opened, sealed := target.TargetState(header.BracketID)
+		if !sealed {
+			return s.driveV4Bracket(ctx, c, source, target, descriptor.header, opened)
+		}
 		digest, err := d.V4TerminalDigest(source, target, migrationwire.Codec{}, header)
 		if err != nil {
 			return errors.Wrapf(err, "verify transfer bracket %d", header.BracketID)
 		}
 		hash.Write(digest[:])
+	}
+	if !publish {
+		return nil
 	}
 	return s.recordV4Ready(ctx, c.Job, d, [32]byte(hash.Sum(nil)))
 }

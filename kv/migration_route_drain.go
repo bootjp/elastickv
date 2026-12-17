@@ -39,6 +39,10 @@ func (r RouteDrainRequest) MarshalFrame() ([]byte, error) {
 }
 
 func ValidateRouteFrame(data []byte) error {
+	if bytes.HasPrefix(data, []byte(v4TransferFrame)) {
+		_, err := decodeV4Transfer(data)
+		return err
+	}
 	_, _, err := decodeRouteCommand(data)
 	return err
 }
