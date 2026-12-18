@@ -239,7 +239,10 @@ Ordinary protected commands also share four execution slots acquired before back
 reads or proxy forwarding, so concurrent GETs cannot each materialize a large
 value before RESP admission. A slot remains held through synchronous command
 work, owned-child joins and output. An idle MULTI retains no execution slot;
-EXEC acquires one before running queued work. Exhaustion returns BUSY and closes
+EXEC acquires one before running queued work. When all four slots are occupied,
+up to four ordinary commands can wait in FIFO order for up to 250 ms before
+dispatch. This does not copy command payloads or renew transaction ownership.
+The idle-wait lane does not queue. Queue overflow or timeout returns BUSY and closes
 the connection, draining parsed commands and cancelling any retained transaction.
 This is a deliberate concurrency bound, not an unchanged-throughput claim or a
 bound on every individual command's internal allocations. Legacy mode is not

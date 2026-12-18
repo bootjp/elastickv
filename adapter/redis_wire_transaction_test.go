@@ -208,6 +208,54 @@ func TestRedisWireTransactionHealthyPipelineAndDiscard(t *testing.T) {
 	requireRedisWireJoined(t, g.next(t))
 }
 
+func TestRedisWireTransactionWaitingEXEC(t *testing.T) {
+	t.Parallel()
+	for _, revoke := range []bool{false, true} {
+		t.Run(map[bool]string{false: "handoff", true: "revoked"}[revoke], func(t *testing.T) {
+			st := newRedisWireStore(t)
+			g := newRedisWireTestGate(t)
+			s := startRedisWireServer(t, st, newLocalAdapterCoordinator(st), g, func(s *RedisServer) {
+				s.executionBudget.limit = 1
+			})
+			c := dialRedisWire(t, s)
+			c.send(t, []string{cmdMulti}, []string{cmdSet, "waiting", "v"})
+			c.want(t, "+OK\r\n+QUEUED\r\n")
+			owner := g.next(t)
+			b := &s.executionBudget
+			require.Eventually(t, b.acquire, time.Second, time.Millisecond)
+			c.send(t, []string{cmdExec})
+			require.Eventually(t, func() bool {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return len(b.waiters) == 1
+			}, time.Second, time.Millisecond)
+			if revoke {
+				g.native.Term++
+				g.observe(t)
+				requireRedisWireJoined(t, owner)
+				g.publish(t, 2)
+			}
+			b.release()
+			if revoke {
+				_, err := c.r.ReadByte()
+				require.Error(t, err)
+			} else {
+				c.want(t, "*1\r\n+OK\r\n")
+				requireRedisWireJoined(t, owner)
+			}
+			require.Eventually(t, func() bool {
+				used, _ := redisReadExecutionUsage(s)
+				return used == 0
+			}, time.Second, time.Millisecond)
+			require.Empty(t, g.owners, "EXEC must not acquire another owner")
+			if revoke {
+				_, err := st.GetAt(t.Context(), redisStrKey([]byte("waiting")), ^uint64(0))
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
+			}
+		})
+	}
+}
+
 func TestRedisWireTransactionNativeRevocationBeforeExec(t *testing.T) {
 	t.Parallel()
 	for _, change := range []string{"term", "configuration"} {
