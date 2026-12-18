@@ -14,6 +14,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestListApplyTraceDistinguishesHaltFromRejection(t *testing.T) {
+	var output bytes.Buffer
+	f := &kvFSM{log: slog.New(slog.NewJSONHandler(&output, nil))}
+	muts := []*pb.Mutation{{Key: store.ListItemKey([]byte("list"), 15)}}
+	f.traceListApply(muts, 10, 11, 0, 0, false, errors.Wrap(errTxnAttemptReceiptRead, "probe"))
+	require.Contains(t, output.String(), `"outcome":"halted"`)
+	output.Reset()
+	f.traceListApply(muts, 10, 11, 0, 0, false, store.ErrWriteConflict)
+	require.Contains(t, output.String(), `"outcome":"rejected"`)
+}
+
 func TestListApplyTraceOmitsPayload(t *testing.T) {
 	t.Setenv("ELASTICKV_LIST_TRACE", "1")
 	f := newComposed1FSM(t, nil, 1)
