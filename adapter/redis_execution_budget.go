@@ -1,8 +1,11 @@
 package adapter
 
 import (
+	"context"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/tidwall/redcon"
@@ -10,6 +13,8 @@ import (
 
 const (
 	redisDefaultProtectedExecutions = 4
+	redisExecutionWaitLimit         = 4
+	redisExecutionWaitTimeout       = 250 * time.Millisecond
 	redisAdmissionCommandNameLimit  = 64
 )
 
@@ -20,11 +25,16 @@ var errRedisExecutionLimit = errors.New("BUSY protected command execution capaci
 type redisProtectedExecutionBudget struct {
 	mu                sync.Mutex
 	limit, used, peak int
+	waiters           []chan struct{}
 }
 
 func (b *redisProtectedExecutionBudget) acquire() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.acquireLocked()
+}
+
+func (b *redisProtectedExecutionBudget) acquireLocked() bool {
 	limit := b.limit
 	if limit <= 0 {
 		limit = redisDefaultProtectedExecutions
@@ -39,11 +49,57 @@ func (b *redisProtectedExecutionBudget) acquire() bool {
 	return true
 }
 
+// Wait before dispatch, without copying commands, starting backend work or
+// replacing a retained MULTI owner. A release hands its slot directly to the
+// oldest waiter so new arrivals cannot bypass a queued EXEC.
+func (b *redisProtectedExecutionBudget) acquireOrdinary(ctx context.Context) bool {
+	b.mu.Lock()
+	if ctx.Err() != nil || len(b.waiters) >= redisExecutionWaitLimit {
+		b.mu.Unlock()
+		return false
+	}
+	if b.acquireLocked() {
+		b.mu.Unlock()
+		return true
+	}
+	ready := make(chan struct{})
+	b.waiters = append(b.waiters, ready)
+	b.mu.Unlock()
+
+	wait, cancel := context.WithTimeout(ctx, redisExecutionWaitTimeout)
+	defer cancel()
+	select {
+	case <-ready:
+		if wait.Err() == nil {
+			return true
+		}
+	case <-wait.Done():
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if i := slices.Index(b.waiters, ready); i >= 0 {
+		b.waiters = slices.Delete(b.waiters, i, i+1)
+	} else {
+		// The release raced cancellation and already transferred its slot.
+		b.releaseLocked()
+	}
+	return false
+}
+
 func (b *redisProtectedExecutionBudget) release() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.releaseLocked()
+}
+
+func (b *redisProtectedExecutionBudget) releaseLocked() {
 	if b.used <= 0 {
 		panic("redis execution budget accounting underflow")
+	}
+	if len(b.waiters) != 0 {
+		close(b.waiters[0])
+		b.waiters = slices.Delete(b.waiters, 0, 1)
+		return
 	}
 	b.used--
 }
@@ -61,9 +117,10 @@ func (r *RedisServer) acquireProtectedExecution(conn redcon.Conn, cmd redcon.Com
 	budget := &r.executionBudget
 	if redisBlockingExecution(cmd) {
 		// Sleeping consumers must not monopolize their producers' lane.
-		budget = &r.blockingExecutionBudget
-	}
-	if budget.acquire() {
+		if r.blockingExecutionBudget.acquire() {
+			return &r.blockingExecutionBudget, true
+		}
+	} else if budget.acquireOrdinary(r.baseRequestContext()) {
 		return budget, true
 	}
 	// Reject before ownership or backend work. Closing also discards a retained
