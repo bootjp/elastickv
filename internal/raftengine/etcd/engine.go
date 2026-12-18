@@ -6766,7 +6766,7 @@ func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload 
 	_, err = persistCapturedLocalSnapshot(e.persist, snapshot, func(snapshot *raftpb.Snapshot) error {
 		e.snapshotRosterMu.Lock()
 		defer e.snapshotRosterMu.Unlock()
-		if err := publishLocalSnapshot(e.storage, snapshot); err != nil {
+		if err := e.publishSyncSnapshot(snapshot); err != nil {
 			return err
 		}
 		e.snapshotRoster = newRetainedSnapshotRoster(snapshot, req.peers)
@@ -6777,6 +6777,32 @@ func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload 
 	}
 	e.releaseProtectedReceivedFSMSnapshotsUpToLocked(index)
 	return nil
+}
+
+// A quorum can publish a snapshot before the last voter receives its
+// final append. Keep that one entry available for replication: installing
+// a snapshot instead would revoke the receiver's protected Data admission.
+// Only MemoryStorage compaction lags; the WAL releases the full snapshot.
+func (e *Engine) publishSyncSnapshot(snapshot *raftpb.Snapshot) error {
+	if e.nativeAdmission == nil || e.storagePipeline != nil {
+		return publishLocalSnapshot(e.storage, snapshot)
+	}
+	if _, err := publishLocalSnapshotDescriptor(e.storage, snapshot); err != nil {
+		return err
+	}
+	index := snapshot.GetMetadata().GetIndex()
+	if index > 1 && index < math.MaxUint64 && e.retainSnapshotTail(index) {
+		index--
+	}
+	return compactSnapshotLog(e.storage, index)
+}
+
+func (e *Engine) retainSnapshotTail(index uint64) bool {
+	const maxTailBytes = 128 << 10
+	// Entries returns at least one available entry even if it exceeds maxSize.
+	entries, err := e.storage.Entries(index, index+1, maxTailBytes)
+	return err == nil && len(entries) == 1 && entries[0].GetType() == raftpb.EntryNormal &&
+		len(entries[0].GetData()) != 0 && proto.Size(entries[0]) <= maxTailBytes
 }
 
 func (e *Engine) handleLocalSnapshotPersistResult(err error) error {

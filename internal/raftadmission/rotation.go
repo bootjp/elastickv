@@ -179,6 +179,7 @@ func (a *Arbiter) invalidateEncryptionLocked() {
 		a.latchFatalLocked(ErrClosed)
 		return
 	}
+	a.notePermissionRevocationLocked()
 	a.permissionGeneration++
 	a.encryption.generation++
 	a.encryption.observed = false

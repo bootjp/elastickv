@@ -152,6 +152,7 @@ type RedisRequestReport struct {
 
 // RedisMetrics holds all Prometheus metric vectors for the Redis adapter.
 type RedisMetrics struct {
+	admissionFailures   *prometheus.CounterVec
 	requestsTotal       *prometheus.CounterVec
 	requestDuration     *prometheus.HistogramVec
 	errorsTotal         *prometheus.CounterVec
@@ -163,6 +164,10 @@ type RedisMetrics struct {
 
 func newRedisMetrics(registerer prometheus.Registerer) *RedisMetrics {
 	m := &RedisMetrics{
+		admissionFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "elastickv_redis_admission_failures_total",
+			Help: "Admission failures during protected single-command dispatch at this receiver, excluding wire transactions and detached subscription I/O.",
+		}, []string{labelCommand, "phase"}),
 		requestsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "elastickv_redis_requests_total",
@@ -196,6 +201,7 @@ func newRedisMetrics(registerer prometheus.Registerer) *RedisMetrics {
 	}
 
 	registerer.MustRegister(
+		m.admissionFailures,
 		m.requestsTotal,
 		m.requestDuration,
 		m.errorsTotal,
@@ -203,6 +209,28 @@ func newRedisMetrics(registerer prometheus.Registerer) *RedisMetrics {
 	)
 
 	return m
+}
+
+// RedisAdmissionPhase identifies where protected command admission failed.
+type RedisAdmissionPhase string
+
+const (
+	RedisAdmissionGate     RedisAdmissionPhase = "gate"
+	RedisAdmissionBegin    RedisAdmissionPhase = "begin"
+	RedisAdmissionValidate RedisAdmissionPhase = "validate"
+	RedisAdmissionResult   RedisAdmissionPhase = "result"
+	RedisAdmissionFinish   RedisAdmissionPhase = "finish"
+)
+
+// ObserveRedisAdmissionFailure never labels a series with error text or user data.
+func (m *RedisMetrics) ObserveRedisAdmissionFailure(command string, phase RedisAdmissionPhase) {
+	if m == nil {
+		return
+	}
+	switch phase {
+	case RedisAdmissionGate, RedisAdmissionBegin, RedisAdmissionValidate, RedisAdmissionResult, RedisAdmissionFinish:
+		m.admissionFailures.WithLabelValues(normalizeRedisCommand(command), string(phase)).Inc()
+	}
 }
 
 // ObserveRedisRequest records the final outcome of a Redis command.
