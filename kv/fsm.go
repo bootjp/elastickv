@@ -2530,7 +2530,7 @@ func (f *kvFSM) recordAndApplyPrepare(ctx context.Context, muts []*pb.Mutation, 
 // set (populated by the coordinator from OperationGroup.ReadKeys), so the
 // FSM validates read-write conflicts atomically with the commit, eliminating
 // the TOCTOU window that existed when validation was only done pre-Raft.
-func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, commitTS uint64) error {
+func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, commitTS uint64) (result error) {
 	meta, muts, err := extractTxnMeta(r.Mutations)
 	if err != nil {
 		return err
@@ -2553,6 +2553,10 @@ func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, com
 	// an unavailable exact reader halts apply instead of yielding a local
 	// rejection that could diverge from peer replicas.
 	dedup, err := f.dedupProbeOnePhase(ctx, meta, startTS, r.ReadKeys, muts)
+	if os.Getenv("ELASTICKV_LIST_TRACE") == "1" {
+		before := f.store.LastCommitTS()
+		defer func() { f.traceListApply(muts, startTS, commitTS, before, meta.PrevCommitTS, dedup, result) }()
+	}
 	if err != nil {
 		return err
 	}

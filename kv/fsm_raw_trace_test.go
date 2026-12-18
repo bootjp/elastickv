@@ -14,6 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestListApplyTraceOmitsPayload(t *testing.T) {
+	t.Setenv("ELASTICKV_LIST_TRACE", "1")
+	f := newComposed1FSM(t, nil, 1)
+	t.Cleanup(func() { require.NoError(t, f.store.Close()) })
+	var output bytes.Buffer
+	f.log = slog.New(slog.NewJSONHandler(&output, nil))
+	f.SetApplyIndex(27)
+	req := applyRouteContextTxn(pb.Phase_NONE, 10, 11, store.ListItemKey([]byte("private-key"), 15))
+	req.Mutations[1].Value = []byte("private-value")
+	require.NoError(t, applyObserverTestRequest(t, f, req))
+	require.NotContains(t, output.String(), "private")
+	require.Contains(t, output.String(), `"sequence":15`)
+	require.Contains(t, output.String(), `"entry_index":27`)
+	require.Contains(t, output.String(), `"outcome":"committed"`)
+	output.Reset()
+	t.Setenv("ELASTICKV_LIST_TRACE", "0")
+	require.ErrorIs(t, applyObserverTestRequest(t, f, req), store.ErrWriteConflict)
+	require.Empty(t, output.String())
+}
+
 func TestRawApplyTraceReportsPerRequestVerdictsWithoutPayload(t *testing.T) {
 	t.Setenv("ELASTICKV_RAW_TRACE", "1")
 	var output bytes.Buffer

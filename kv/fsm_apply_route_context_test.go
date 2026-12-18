@@ -340,6 +340,85 @@ func TestApplyRouteContextBatchVerdictsAndLegacyFallback(t *testing.T) {
 	}
 }
 
+func TestColdReplayAcknowledgedListAppends(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.NewPebbleStore(dir)
+	require.NoError(t, err)
+	engine := distribution.NewEngine()
+	engine.UpdateRoute(nil, nil, 1)
+	snap, err := distribution.EnsureCatalogSnapshot(ctx, distribution.NewCatalogStore(st), engine)
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+
+	// The follower replays committed entries before the catalog watcher
+	// starts. Static routes are installed, but Current has no history yet.
+	st, err = store.NewPebbleStore(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	cold := distribution.NewEngine()
+	cold.UpdateRoute(nil, nil, 1)
+	f, ok := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(WrapDistributionEngine(cold), 1)).(*kvFSM)
+	require.True(t, ok)
+	key := []byte("list")
+	start := st.LastCommitTS()
+	for i, value := range []string{"18", "19"} {
+		seq := int64(i)
+		commit := start + 1
+		req := applyRouteContextTxn(pb.Phase_NONE, start, commit, store.ListItemKey(key, seq))
+		req.ObservedRouteVersion = snap.Version
+		req.Mutations[1].Value = []byte(value)
+		req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_PUT,
+			Key:   store.ListMetaDeltaKey(key, commit, 0),
+			Value: store.MarshalListMetaDelta(store.ListMetaDelta{LenDelta: 1})})
+		f.SetApplyIndex(uint64(i) + 2)
+		require.NoError(t, applyObserverTestRequest(t, f, req))
+		if i == 0 {
+			require.Zero(t, cold.Version(), "replay must not publish routes")
+			require.NoError(t, cold.ApplySnapshot(snap))
+		}
+		start = commit
+	}
+	for i, value := range []string{"18", "19"} {
+		got, err := st.GetAt(ctx, store.ListItemKey(key, int64(i)), start)
+		require.NoError(t, err)
+		require.Equal(t, value, string(got))
+	}
+}
+
+func TestColdReplayRequiresExactLocalCatalog(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		local, owner, pin uint64
+		state             distribution.RouteState
+		want              error
+	}{
+		{"not catalog group", 2, 2, 1, distribution.RouteStateActive, ErrComposed1VersionGCd},
+		{"wrong version", 1, 1, 2, distribution.RouteStateActive, ErrComposed1VersionGCd},
+		{"wrong owner", 1, 2, 1, distribution.RouteStateActive, ErrComposed1Violation},
+		{"write fenced", 1, 1, 1, distribution.RouteStateWriteFenced, ErrRouteWriteFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := distribution.NewEngine()
+			engine.UpdateRoute(nil, nil, 1)
+			f := newComposed1FSM(t, engine, tc.local)
+			t.Cleanup(func() { require.NoError(t, f.store.Close()) })
+			_, err := distribution.NewCatalogStore(f.store).Save(t.Context(), 0, []distribution.RouteDescriptor{
+				{RouteID: 1, GroupID: 1, End: []byte("m"), State: distribution.RouteStateActive},
+				{RouteID: 2, GroupID: tc.owner, Start: []byte("m"), State: tc.state},
+			})
+			require.NoError(t, err)
+			start := f.store.LastCommitTS()
+			req := applyRouteContextTxn(pb.Phase_NONE, start, start+1, []byte("z"))
+			req.ObservedRouteVersion = tc.pin
+			require.ErrorIs(t, applyObserverTestRequest(t, f, req), tc.want)
+			require.Equal(t, start, f.store.LastCommitTS())
+		})
+	}
+}
+
 func TestReplayPinnedWriteAfterSameGroupSplit(t *testing.T) {
 	t.Parallel()
 	key := []byte("!redis|str|m-hot-1")
