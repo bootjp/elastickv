@@ -218,6 +218,17 @@ func validateBootstrapKVSingle(body []byte) error {
 	return validateBootstrapKVRequest(&request)
 }
 
+func validateBootstrapGenerationOnePhasePayload(payload []byte) error {
+	request, err := kv.DecodeGenerationOnePhaseRaftPayload(payload)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := decodeBootstrapAdmissionProto(payload[len(raftengine.GenerationOnePhaseFrame):], request); err != nil {
+		return err
+	}
+	return validateBootstrapKVRequest(request)
+}
+
 func validateBootstrapVersionCASPayload(payload []byte) error {
 	request, err := kv.DecodeVersionCASRaftPayload(payload)
 	if err != nil {
@@ -282,6 +293,9 @@ func validateBootstrapReplicatedBackupPayload(payload []byte) error {
 }
 
 func validateBootstrapMigrationPayload(payload []byte) error {
+	if raftengine.IsGenerationOnePhaseFrame(payload) {
+		return validateBootstrapGenerationOnePhasePayload(payload)
+	}
 	if _, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
 		return errors.WithStack(err)
 	}

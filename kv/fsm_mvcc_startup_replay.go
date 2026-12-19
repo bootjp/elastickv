@@ -49,7 +49,7 @@ func (f *kvFSM) BeginMVCCStartupReplay(activation raftengine.AppliedEntryIdentit
 func (f *kvFSM) applyMVCCStartupReplay(data []byte) any {
 	r := f.mvccStartupReplay
 	if len(data) != 0 && data[0] >= fsmwire.OpEncryptionMin && data[0] <= fsmwire.OpEncryptionMax &&
-		!raftengine.IsFixedCASDataFrame(data) {
+		!raftengine.IsFixedCASDataFrame(data) && !raftengine.IsGenerationOnePhaseFrame(data) {
 		return haltErr(errors.New("MVCC startup replay requires a recovered encryption checkpoint before replaying writes"))
 	}
 	entry := f.pendingApplyIdentity
@@ -110,6 +110,7 @@ func (f *kvFSM) mvccStartupReferenceFSM() *kvFSM {
 	reference := newKVFSMWithHLC(f.store, clock, WithActiveTimestampTracker(tracker), WithRouteHistory(f.routes, f.shardGroupID),
 		WithMVCCActivationAuthorizer(f.mvccActivationAuthorizer), WithMVCCLearnerCompletionAuthorizer(f.mvccLearnerAuthorizer),
 		WithRouteActivationAuthorizer(f.routeActivationAuthorizer),
+		WithGenerationLookup(f.generationLookup),
 		WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
 	reference.migrationConfigurationIndex.Store(f.migrationConfigurationIndex.Load())
 	reference.migrationNamespaceVersion.Store(f.migrationNamespaceVersion.Load())

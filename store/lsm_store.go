@@ -246,6 +246,7 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //  4. mtx           – guards the in-memory metadata fields
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
+	generationVerification  generationVerificationCache
 	v4Measured              v4MeasuredUsage // protected by applyMu; never persisted
 	mvccActivationIndex     atomic.Uint64
 	mvccRebasedLogicalRules atomic.Bool
@@ -1264,6 +1265,13 @@ func (s *pebbleStore) getAt(ctx context.Context, key []byte, ts uint64) ([]byte,
 }
 
 func (s *pebbleStore) getAtWithVersion(ctx context.Context, key []byte, ts uint64, version *VersionedValue) ([]byte, error) {
+	if r, ok := s.boundGeneration(ctx); ok {
+		record, err := r.GetAt(key, ts)
+		if err == nil && version != nil {
+			*version = record
+		}
+		return record.Value, err
+	}
 	if err := s.requireOpenDBLocked(); err != nil {
 		return nil, err
 	}
@@ -1370,6 +1378,10 @@ func (s *pebbleStore) getPointRecord(ctx context.Context, key []byte, ts uint64,
 }
 
 func (s *pebbleStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, ts uint64) (bool, error) {
+	if r, ok := s.boundGeneration(ctx); ok {
+		_, exists, err := r.commitAt(key, ts)
+		return exists, err
+	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if err := s.requireOpenDBLocked(); err != nil {
@@ -1405,6 +1417,9 @@ func (s *pebbleStore) VersionExistsAtOrBefore(ctx context.Context, key []byte, t
 }
 
 func (s *pebbleStore) GetAtBatch(ctx context.Context, keys [][]byte, ts uint64) (map[string][]byte, error) {
+	if r, ok := s.boundGeneration(ctx); ok {
+		return r.batch(keys, ts)
+	}
 	if len(keys) == 0 {
 		return map[string][]byte{}, nil
 	}
@@ -1838,6 +1853,9 @@ func (s *pebbleStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64,
 // latestCommitTS is the internal implementation of LatestCommitTS.  It must be
 // called while the caller holds at least s.dbMu.RLock().
 func (s *pebbleStore) latestCommitTS(ctx context.Context, key []byte) (uint64, bool, error) {
+	if r, ok := s.boundGeneration(ctx); ok {
+		return r.latest(key)
+	}
 	logical := s.usesLogicalMVCCRules()
 	var opts pebble.IterOptions
 	if !logical {
@@ -1949,6 +1967,9 @@ func conflictCheckLinearAdvanceLimitFor(keyCount int) int {
 }
 
 func (s *pebbleStore) latestCommitTSWithIter(ctx context.Context, iter *pebble.Iterator, key []byte, seekKey, upperBound *[]byte, preferNext bool, linearAdvanceLimit int) (uint64, bool, error) {
+	if r, ok := s.conflictGeneration(ctx, key); ok {
+		return r.latest(key)
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, false, errors.WithStack(err)
 	}
@@ -1961,6 +1982,10 @@ func (s *pebbleStore) latestCommitTSWithIter(ctx context.Context, iter *pebble.I
 			return ts, exists, err
 		}
 	}
+	return s.seekConflictTS(iter, key, seekKey, upperBound)
+}
+
+func (s *pebbleStore) seekConflictTS(iter *pebble.Iterator, key []byte, seekKey, upperBound *[]byte) (uint64, bool, error) {
 	*seekKey = s.keys.appendPoint(*seekKey, key, math.MaxUint64)
 	*upperBound = s.keys.appendVersionEnd(*upperBound, key)
 	if iter.SeekGEWithLimit(*seekKey, *upperBound) == pebble.IterValid && s.skipMetadataForward(iter) {
@@ -2364,7 +2389,9 @@ func (s *pebbleStore) checkApplyConflictsWith(ctx context.Context, r pebble.Read
 	if err := s.checkAbsenceGuardsWith(ctx, r, mutations); err != nil {
 		return err
 	}
-	if !force && !hasCommitsAfter(startTS) && !hasNonAdvertisedMVCCDependencies(mutations, readKeys) {
+	_, bound := s.boundGeneration(ctx)
+	_, boundConflicts := ctx.Value(generationConflictKey{}).(generationConflictReaders)
+	if !bound && !boundConflicts && !force && !hasCommitsAfter(startTS) && !hasNonAdvertisedMVCCDependencies(mutations, readKeys) {
 		return nil
 	}
 	if err := s.checkConflictsWith(ctx, r, mutations, startTS); err != nil {

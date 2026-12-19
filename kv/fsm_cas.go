@@ -90,7 +90,7 @@ func (f *kvFSM) applyFramedCAS(ctx context.Context, req *pb.Request) error {
 		return errors.WithStack(ErrRouteWriteFenced)
 	}
 	// Both initial routes and fully promoted owners exclude staged aliases.
-	return f.compareAndStageCAS(ctx, mut, nil, req.GetTs(), commitTS)
+	return f.compareAndStageCAS(ctx, mut, nil, req.GetTs(), commitTS, floor)
 }
 
 func casEntryHalt(err error) any {
@@ -108,7 +108,7 @@ func isCASApplyVerdict(err error) bool {
 		errors.Is(err, ErrTxnCommitTSRequired) || errors.Is(err, ErrVersionCASUnavailable)
 }
 
-func (f *kvFSM) compareAndStageCAS(ctx context.Context, mut *pb.Mutation, readKeys [][]byte, startTS, commitTS uint64) error {
+func (f *kvFSM) compareAndStageCAS(ctx context.Context, mut *pb.Mutation, readKeys [][]byte, startTS, commitTS, floor uint64) error {
 	_, _, _, locked, err := f.txnLockForMutationKey(ctx, mut.Key, readKeys)
 	if err != nil {
 		return err
@@ -122,6 +122,13 @@ func (f *kvFSM) compareAndStageCAS(ctx context.Context, mut *pb.Mutation, readKe
 	}
 	if commitTS <= watermark {
 		return errors.WithStack(store.NewWriteConflictError(mut.Key))
+	}
+	// Locks and the watermark are participant-local, not transferred rows.
+	if floor != 0 {
+		ctx, err = f.bindGenerationCAS(ctx, mut.Key, floor)
+		if err != nil {
+			return err
+		}
 	}
 	head, err := latestCASRecord(ctx, mut.Key, readKeys)
 	if err != nil {

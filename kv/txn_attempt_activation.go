@@ -145,6 +145,16 @@ func (f *kvFSM) applyAttemptActivation(ctx context.Context, data []byte) any {
 // ValidateAttemptProposal runs on the destination Raft owner before append.
 // It must also cover forwarded requests and bypasses of the Redis adapter.
 func (f *kvFSM) ValidateAttemptProposal(ctx context.Context, group uint64, data []byte, native func() *raftengine.NativeConfiguration) error {
+	if err := f.validateTxnAttemptProposal(ctx, group, data, native); err != nil {
+		return err
+	}
+	if raftengine.IsGenerationOnePhaseFrame(data) {
+		return f.validateGenerationOnePhaseProposal(ctx, group, data, native())
+	}
+	return nil
+}
+
+func (f *kvFSM) validateTxnAttemptProposal(ctx context.Context, group uint64, data []byte, native func() *raftengine.NativeConfiguration) error {
 	if len(data) == 0 {
 		return nil
 	}

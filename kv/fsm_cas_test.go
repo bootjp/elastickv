@@ -27,7 +27,7 @@ func applyDecodedCASBatch(t *testing.T, f *kvFSM, reqs []*pb.Request) any {
 		if err != nil {
 			return err
 		}
-		return f.compareAndStageCAS(ctx, muts[0], readKeys, r.Ts, commitTS)
+		return f.compareAndStageCAS(ctx, muts[0], readKeys, r.Ts, commitTS, 0)
 	})
 }
 

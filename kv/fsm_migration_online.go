@@ -108,6 +108,11 @@ func (f *kvFSM) applyOnlineMigrationRequests(ctx context.Context, data []byte, r
 	if len(affected) == 0 {
 		return nil, false
 	}
+	// The legacy exporter cannot reconstruct the private generation and its
+	// post-cut overlay from the pre-migration physical history.
+	if ctx.Value(generationDataFrameKey{}) == true {
+		return ErrRouteCutoverPending, true
+	}
 	ctx = context.WithValue(ctx, onlineMigrationWriteContextKey{}, true)
 	if len(affected) != 1 || !onlineAffectedPointRequests(requests, affected[0]) {
 		if err := f.invalidateUnsupportedOnlineSessions(ctx, affected); err != nil {

@@ -39,6 +39,7 @@ func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
 }
 
 type kvFSM struct {
+	generationLookup          GenerationLookup
 	mvccStartupVerifier       MVCCStartupVerifier
 	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
@@ -475,6 +476,9 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
 		return f.applyRouteScopedMigrationActivation(ctx, data)
 	}
+	if raftengine.IsGenerationOnePhaseFrame(data) {
+		return f.applyGenerationOnePhaseFrame(ctx, data)
+	}
 	if raftengine.IsVersionCASRaftPayload(data) {
 		return f.applyVersionCASFrame(ctx, data)
 	}
@@ -624,7 +628,7 @@ func firstOperationalRequestFailure(results []error) error {
 // isRawApplyVerdict reports whether err is a deterministic verdict of the
 // raw apply path, on the FSM side or the store side.
 func isRawApplyVerdict(err error) bool {
-	if errors.Is(err, errTargetReadinessUnproven) || errors.Is(err, errAppliedRouteCatalog) {
+	if errors.IsAny(err, errTargetReadinessUnproven, errAppliedRouteCatalog, errAppliedGenerationUnavailable) {
 		return false
 	}
 	return isRawProtocolVerdict(err) ||
@@ -851,6 +855,14 @@ func decodeRaftRequests(data []byte) ([]*pb.Request, error) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
 
+	if raftengine.IsGenerationOnePhaseFrame(data) {
+		req, err := DecodeGenerationOnePhaseRaftPayload(data)
+		if err != nil {
+			return nil, err
+		}
+		return []*pb.Request{req}, nil
+	}
+
 	switch data[0] {
 	case raftEncodeSingle:
 		req := &pb.Request{}
@@ -969,7 +981,7 @@ func haltResponseFor(err error) *haltApplyResponse {
 	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, errTxnAttemptReceiptRead, store.ErrRedisKeyIndexApply, encryption.ErrEncryptionApply) {
 		return haltErr(err)
 	}
-	if errors.Is(err, errAppliedRouteCatalog) {
+	if errors.IsAny(err, errAppliedRouteCatalog, errAppliedGenerationUnavailable) {
 		return haltErr(err)
 	}
 	if errors.Is(err, errTargetReadinessUnproven) {
@@ -994,6 +1006,9 @@ func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, er
 	ctx, commitTS, err := f.prepareRequestForApply(ctx, r)
 	if err != nil {
 		return 0, err
+	}
+	if ctx.Value(generationDataFrameKey{}) == true && ctx.Value(generationOnePhaseKey{}) == nil {
+		return 0, ErrRouteCutoverPending
 	}
 	if err := f.handleRequest(ctx, r, commitTS); err != nil {
 		return 0, errors.WithStack(err)
@@ -2599,7 +2614,7 @@ func (f *kvFSM) recordAndApplyOnePhase(ctx context.Context, meta TxnMeta, uniq [
 	if err := f.recordMigrationWrite(ctx, uniq, commitTS); err != nil {
 		return err
 	}
-	if err := f.store.ApplyMutationsRaftAtFenced(ctx, storeMuts, readKeys, startTS, commitTS, f.pendingApplyIdx); err != nil {
+	if err := f.applyOnePhaseMutations(ctx, storeMuts, readKeys, startTS, commitTS); err != nil {
 		return errors.WithStack(err)
 	}
 	f.notifyApplyObservers(commitTS, uniq)

@@ -72,13 +72,19 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
-	v4Measured       v4MeasuredUsage
-	drainPublication bool
-	closed           bool
-	store            *pebbleStore
-	db               *pebble.DB
-	batch            *pebble.Batch
-	appliedIndex     uint64
+	generationRevision uint64
+	generationChanged  bool
+	generationSnapshot *pebble.Snapshot
+	generationOwners   MigrationServingState
+	v4Measured         v4MeasuredUsage
+	drainPublication   bool
+	v4DecisionJob      uint64
+	v4SourceOwnership  *v4SourceOwnershipClear
+	closed             bool
+	store              *pebbleStore
+	db                 *pebble.DB
+	batch              *pebble.Batch
+	appliedIndex       uint64
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
 	minStagedTS           uint64 // lowest timestamp that could become visible before sync
@@ -257,11 +263,12 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 		return nil, err
 	}
 	return &raftEntryScope{
-		v4Measured:   s.v4Measured,
-		store:        s,
-		db:           s.db,
-		batch:        s.db.NewIndexedBatch(),
-		appliedIndex: appliedIndex,
+		generationRevision: s.generationVerification.revision.Load(),
+		v4Measured:         s.v4Measured,
+		store:              s,
+		db:                 s.db,
+		batch:              s.db.NewIndexedBatch(),
+		appliedIndex:       appliedIndex,
 	}, nil
 }
 
@@ -328,6 +335,10 @@ func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS u
 	}
 	if scope.advance {
 		s.updateLastCommitTS(newLastTS)
+	}
+	if clear := scope.v4SourceOwnership; clear != nil {
+		s.migrationAdmission = buildMigrationServingAdmission(clear.ownership, clear.partitions)
+		s.migrationReadinessCache = upsertReadinessCacheWithoutJob(s.migrationReadinessCache, clear.job)
 	}
 	for _, state := range scope.readiness {
 		s.migrationReadinessCache = upsertTargetStagedReadinessStateCache(s.migrationReadinessCache, state)
@@ -417,10 +428,32 @@ func (s *pebbleStore) stageRaftMutationData(scope *raftEntryScope, mutations []*
 }
 
 func (s *pebbleStore) checkRaftEntryMutationConflicts(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64, fenced bool) error {
+	if r, ok := s.boundGeneration(ctx); ok {
+		if err := r.checkWrite(mutations, commitTS); err != nil {
+			return err
+		}
+	}
+	if err := s.checkGenerationConflictWrites(ctx, mutations, commitTS); err != nil {
+		return err
+	}
 	if err := checkCommitTSFence(mutations, commitTS, s.LastCommitTS(), fenced); err != nil {
 		return err
 	}
 	return s.checkApplyConflictsWith(ctx, scope.batch, scope.hasCommitsAfter, mutations, readKeys, startTS, false)
+}
+
+func (s *pebbleStore) checkGenerationConflictWrites(ctx context.Context, mutations []*KVPairMutation, ts uint64) error {
+	if ctx.Value(generationConflictKey{}) == nil {
+		return nil
+	}
+	for i, mutation := range mutations {
+		if reader, ok := s.conflictGeneration(ctx, mutation.Key); ok {
+			if err := reader.checkWrite(mutations[i:i+1], ts); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {
