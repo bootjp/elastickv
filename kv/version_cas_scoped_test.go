@@ -33,9 +33,13 @@ func seedScopedOwnershipReturn(t *testing.T, st store.MVCCStore) scopedCASOwner 
 		require.NoError(t, writer.ClearMigrationStateWithOwnership(ctx, state, index))
 	}
 	move(1, 7, 18)
+	shards := &ShardStore{groups: map[uint64]*ShardGroup{7: {Store: st}}}
+	require.NoError(t, shards.CheckVersionCASForwardRoute(ctx, 7, key, true))
+	require.Error(t, shards.CheckVersionCASForwardRoute(ctx, 7, key, false))
 	old, err := readScopedCASOwner(ctx, st, 7, key)
 	require.NoError(t, err)
 	move(2, 8, 19)
+	require.ErrorIs(t, shards.CheckVersionCASForwardRoute(ctx, 7, key, true), ErrVersionCASUnavailable)
 	_, err = readScopedCASOwner(ctx, st, 7, key)
 	require.ErrorIs(t, err, ErrVersionCASUnavailable)
 	move(3, 7, 20)

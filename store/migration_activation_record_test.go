@@ -70,6 +70,13 @@ func TestRouteActivationSnapshotFloor(t *testing.T) {
 		require.Error(t, err, name)
 		require.NoError(t, b.Close())
 	}
+	for _, name := range []string{routeActivationKey, string(mvccActivationKey)} {
+		require.NoError(t, target.db.Delete(target.keys.meta([]byte(RaftControlMetadataPrefix+name)), pebble.Sync))
+	}
+	_, err = target.loadMVCCActivationIndex()
+	require.ErrorIs(t, err, raftbootstrap.ErrInconsistent)
+	fresh := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.ErrorIs(t, fresh.verifySnapshotRoute(target, 21), raftbootstrap.ErrInconsistent)
 }
 
 func TestRouteScopedRecordBindsRestoredCut(t *testing.T) {

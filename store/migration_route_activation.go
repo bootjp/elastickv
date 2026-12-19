@@ -196,7 +196,7 @@ func (s *pebbleStore) verifyRecoveredRoute(db pebble.Reader, applied uint64) ([]
 	read := s.routeControlReader(db)
 	raw, err := read(routeActivationKey)
 	if errors.Is(err, ErrKeyNotFound) {
-		return nil, s.checkAbsentRoute(db, read)
+		return nil, s.checkAbsentRoute(db)
 	}
 	if err != nil {
 		return nil, err
@@ -220,25 +220,43 @@ func (s *pebbleStore) verifyRecoveredRoute(db pebble.Reader, applied uint64) ([]
 	return raw, verifyRouteProof(read, policy, applied)
 }
 
-func (s *pebbleStore) checkAbsentRoute(db pebble.Reader, read func(string) ([]byte, error)) error {
-	logical, ok, err := s.readMVCCActivation(db)
-	if err != nil || !ok {
+func (s *pebbleStore) checkAbsentRoute(db pebble.Reader) (err error) {
+	logical, present, err := s.readMVCCActivation(db)
+	if err != nil {
 		return err
 	}
 	id := raftbootstrap.Identity{Group: logical.Group, Cluster: logical.Lineage}
-	key, err := raftbootstrap.PolicyMetadataKey(id)
+	// The policy can survive the loss of both activation records. In
+	// that case there is no trusted identity for a point lookup.
+	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + "P/"))
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	encoded, err := read(string(key))
-	if errors.Is(err, ErrKeyNotFound) {
-		return nil
+	defer func() { err = errors.Join(err, iter.Close()) }()
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if err := s.checkPreRoutePolicy(iter, id, present); err != nil {
+			return err
+		}
 	}
+	return errors.WithStack(iter.Error())
+}
+
+func (s *pebbleStore) checkPreRoutePolicy(iter *pebble.Iterator, id raftbootstrap.Identity, present bool) error {
+	raw, err := iter.ValueAndErr()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	encoded, err := s.decodeRaftControlValue(iter.Key(), raw)
 	if err != nil {
 		return err
 	}
 	policy, err := raftbootstrap.ParsePolicyRecord(encoded)
-	if err != nil || policy.Identity != id || policy.Version != raftbootstrap.PolicyVersion {
+	if err != nil || policy.Version != raftbootstrap.PolicyVersion || (present && policy.Identity != id) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	key, err := raftbootstrap.PolicyMetadataKey(policy.Identity)
+	if err != nil || !bytes.Equal(iter.Key(), s.keys.meta(append([]byte(RaftControlMetadataPrefix), key...))) {
 		return errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
 	return nil

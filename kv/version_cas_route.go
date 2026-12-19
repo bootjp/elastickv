@@ -89,7 +89,7 @@ func (s *ShardStore) ResolveVersionCASGroupForKey(key []byte) (uint64, error) {
 
 // CheckVersionCASForwardRoute verifies the fixed receiver independently of
 // its watcher. Partition-routed keys are outside standalone CAS.
-func (s *ShardStore) CheckVersionCASForwardRoute(ctx context.Context, groupID uint64, key []byte) error {
+func (s *ShardStore) CheckVersionCASForwardRoute(ctx context.Context, groupID uint64, key []byte, scoped bool) error {
 	if _, partitioned, err := s.partitionOwner(key); partitioned || err != nil || !versionCASDirectKey(key) {
 		return errors.Wrap(ErrVersionCASUnavailable, "key requires alternate routing")
 	}
@@ -97,20 +97,12 @@ func (s *ShardStore) CheckVersionCASForwardRoute(ctx context.Context, groupID ui
 	if !ok || group == nil || group.Store == nil {
 		return errors.Wrap(ErrVersionCASUnavailable, "CAS receiver group is unavailable")
 	}
-	if s.scopedCASForwardRoute(key, groupID) {
+	if scoped {
 		_, err := readScopedCASOwner(ctx, group.Store, groupID, key)
 		return err
 	}
 	_, err := admitVersionCASRoute(ctx, group.Store, groupID, key)
 	return err
-}
-
-func (s *ShardStore) scopedCASForwardRoute(key []byte, gid uint64) bool {
-	if s.engine == nil {
-		return false
-	}
-	route, ok := s.engine.GetRoute(key)
-	return ok && route.GroupID == gid && casCandidateRoute(route, true)
 }
 
 // Check the local Raft-owned guard as well as the catalog route. In particular,
