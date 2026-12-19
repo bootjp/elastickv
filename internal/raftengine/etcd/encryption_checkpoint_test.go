@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -14,22 +15,31 @@ import (
 
 func TestEncryptionScannerEncryptedRetainedTail(t *testing.T) {
 	t.Parallel()
-	for _, corrupt := range []bool{false, true} {
-		t.Run(map[bool]string{false: "rotation", true: "invalid-tag"}[corrupt], func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     []byte
+		corrupt  bool
+		relevant bool
+	}{
+		{name: "rotation", body: []byte{fsmwire.OpRotation}, relevant: true},
+		{name: "invalid-tag", body: []byte{fsmwire.OpRotation}, corrupt: true},
+		{name: "route activation", body: []byte(raftengine.RouteScopedMigrationFrame + "body")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			cipher, id := raftCipherFixture(t)
-			entry := envelopeEntry(t, cipher, id, 2, []byte{fsmwire.OpRotation})
-			if corrupt {
+			entry := envelopeEntry(t, cipher, id, 2, tc.body)
+			if tc.corrupt {
 				entry.Data[len(entry.Data)-1] ^= 1
 			}
 			engine := newTestEngine(nil, cipher, func() uint64 { return 1 })
 			engine.storage = scannerWithEntries(t, newEntry(1, fsmwire.OpBootstrap), entry).storage
 			hit, err := engine.EncryptionScanner().HasEncryptionRelevantEntryInRange(1, 2)
-			if corrupt {
+			if tc.corrupt {
 				require.Error(t, err, "ciphertext that cannot be inspected must refuse startup")
-			} else {
-				require.NoError(t, err)
-				require.True(t, hit, "encrypted rotation must not be treated as an ordinary write")
+				return
 			}
+			require.NoError(t, err)
+			require.Equal(t, tc.relevant, hit)
 		})
 	}
 }
