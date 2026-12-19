@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/fskeys"
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -385,6 +386,26 @@ func checkPromotedHashPrefixScan(t *testing.T, shards *ShardStore, st store.MVCC
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{ordinaryKey, importedKey}, keys)
 	checkUnboundedPromotedScan(t, shards, [][]byte{ordinaryKey, importedKey, []byte("kex"), []byte("key")})
+	checkExplicitPromotedGroupResolverScan(t, shards, st)
+}
+
+func checkExplicitPromotedGroupResolverScan(t *testing.T, shards *ShardStore, st store.MVCCStore) {
+	t.Helper()
+	ctx := t.Context()
+	chunk := fskeys.ChunkKey(3, 7, 0)
+	require.NoError(t, st.PutAt(ctx, chunk, []byte("chunk"), 13, 0))
+	version := shards.engine.Version()
+	engine := distribution.NewEngine()
+	require.NoError(t, engine.ApplySnapshot(distribution.CatalogSnapshot{Version: version, Routes: []distribution.RouteDescriptor{
+		{RouteID: 1, GroupID: 8, End: []byte("a"), State: distribution.RouteStateActive},
+		{RouteID: 3, GroupID: 7, Start: []byte("a"), End: []byte("z"), State: distribution.RouteStateActive, MinWriteTSExclusive: 15},
+		{RouteID: 4, GroupID: 8, Start: []byte("z"), State: distribution.RouteStateActive},
+	}}))
+	resolverScan := NewShardStore(engine, shards.groups)
+	start := fskeys.ChunkAllPrefix()
+	rows, err := resolverScan.ScanGroupAt(ctx, 7, start, store.PrefixScanEnd(start), 3, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{chunk}, keysFromKVs(rows))
 }
 
 func checkUnboundedPromotedScan(t *testing.T, shards *ShardStore, want [][]byte) {
@@ -399,6 +420,9 @@ func checkUnboundedPromotedScan(t *testing.T, shards *ShardStore, want [][]byte)
 	groupRows, err := shards.ScanAtWithReadFence(ctx, nil, nil, 5, 13, false, 7, 0, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, want, keysFromKVs(groupRows))
+	groupKeys, err := shards.ScanKeysAtWithReadFence(ctx, nil, nil, 5, 13, 7, 0)
+	require.NoError(t, err)
+	require.Equal(t, want, groupKeys)
 	keys, err := shards.ScanKeysAt(ctx, nil, nil, 5, 13)
 	require.NoError(t, err)
 	require.Equal(t, want, keys)

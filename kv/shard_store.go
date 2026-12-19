@@ -1681,6 +1681,9 @@ func (s *ShardStore) ScanGroupKeysAt(ctx context.Context, groupID uint64, start 
 	if limit <= 0 {
 		return [][]byte{}, nil
 	}
+	if rows, handled, err := s.scanExplicitPromotedBroad(ctx, groupID, start, end, limit, ts, false, 0); handled {
+		return keysFromKVs(rows), err
+	}
 	return s.scanKeyRouteAt(ctx, distribution.Route{GroupID: groupID}, start, end, limit, ts)
 }
 
@@ -2527,6 +2530,11 @@ func (s *ShardStore) scanKeyRoutesAtWithReadFence(ctx context.Context, routes []
 func (s *ShardStore) scanExplicitGroupKeysAtWithReadFence(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([][]byte, error) {
 	if limit <= 0 {
 		return [][]byte{}, nil
+	}
+	if !routeScanBoundsPresent(routeStart, routeEnd) {
+		if rows, handled, err := s.scanExplicitPromotedBroad(ctx, groupID, start, end, limit, ts, false, readRouteVersion); handled {
+			return keysFromKVs(rows), err
+		}
 	}
 	routes, clampToRoutes, err := s.routesForExplicitGroupScanWithRouteBounds(groupID, start, end, routeStart, routeEnd)
 	if err != nil {

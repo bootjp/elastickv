@@ -56,8 +56,7 @@ func unboundedGenerationScan(start, end []byte) bool {
 }
 
 func generationScanNeedsAllRoutes(start, end []byte) bool {
-	return unboundedGenerationScan(start, end) ||
-		(!containedS3AuxiliaryScan(start, end) && distribution.MigrationScanTouchesInternalKeys(start, end))
+	return !containedS3AuxiliaryScan(start, end) && distribution.MigrationScanTouchesInternalKeys(start, end)
 }
 
 // A continued raw scan in this prefix may contain both base metadata and
@@ -107,7 +106,7 @@ func unclampedScanWithoutRouteBounds(clamp bool, start, end []byte) bool {
 }
 
 func (s *ShardStore) scanExplicitPromotedBroad(ctx context.Context, group uint64, start, end []byte, limit int, ts uint64, reverse bool, readVersion uint64) ([]*store.KVPair, bool, error) {
-	if s.engine == nil {
+	if s.engine == nil || explicitGroupResolverOwnedKey(start) {
 		return nil, false, nil
 	}
 	all, version := s.promotedBroadScanRoutes(start, end)
