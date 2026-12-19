@@ -55,7 +55,7 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 				return err
 			})
 			stage(3, func(tr *store.MigrationV4Transfer) error {
-				_, err := tr.OpenGeneration(sha256.Sum256(seal))
+				_, err := tr.OpenGeneration(f.digest, sha256.Sum256(seal))
 				require.Error(t, err)
 				require.NotErrorIs(t, err, store.ErrKeyNotFound)
 				return tr.StageSeal(seal)
@@ -64,10 +64,13 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 			st = open()
 			var escaped *store.MigrationGeneration
 			stage(4, func(tr *store.MigrationV4Transfer) error {
-				_, err := tr.OpenGeneration([32]byte{1})
+				_, err := tr.OpenGeneration(f.digest, [32]byte{1})
 				require.ErrorIs(t, err, store.ErrMigrationOwnership)
-				view, err := tr.OpenGeneration(sha256.Sum256(seal))
+				_, err = tr.OpenGeneration([32]byte{1}, sha256.Sum256(seal))
+				require.ErrorIs(t, err, store.ErrMigrationOwnership)
+				view, err := tr.OpenGeneration(f.digest, sha256.Sum256(seal))
 				require.NoError(t, err)
+				*tr = store.MigrationV4Transfer{}
 				escaped = view
 				_, err = view.EventAt(key, 7)
 				require.ErrorIs(t, err, store.ErrReadTSCompacted)
@@ -142,7 +145,7 @@ func TestMigrationV4GenerationPageBoundary(t *testing.T) {
 			case 4:
 				return tr.StageSeal(seal)
 			}
-			view, err := tr.OpenGeneration(sha256.Sum256(seal))
+			view, err := tr.OpenGeneration(f.digest, sha256.Sum256(seal))
 			require.NoError(t, err)
 			for _, ts := range []uint64{8, 9} {
 				got, err := view.VisibleAt(key, ts)

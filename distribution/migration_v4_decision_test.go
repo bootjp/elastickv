@@ -28,6 +28,18 @@ func TestMigrationV4DecisionReopen(t *testing.T) {
 	snap, err = catalog.Snapshot(ctx)
 	require.NoError(t, err)
 	require.True(t, cut.Source.Equal(snap.Routes[1]))
+	updateOther := func(snap CatalogSnapshot) CatalogSnapshot {
+		t.Helper()
+		r := snap.Routes[0]
+		r.MinWriteTSExclusive++
+		ops, err := catalog.migrationRouteBatch(ctx, snap.ReadTS, snap.Version, snap.Routes[0], r)
+		require.NoError(t, err)
+		require.NoError(t, db.ApplyMutations(ctx, ops, nil, snap.ReadTS, snap.ReadTS+1))
+		updated, err := catalog.Snapshot(ctx)
+		require.NoError(t, err)
+		return updated
+	}
+	snap = updateOther(snap)
 	reserved, pending, err := catalog.RecoverMigrationAt(ctx, cut.JobID, snap.ReadTS)
 	require.NoError(t, err)
 	require.Nil(t, pending)
@@ -66,6 +78,8 @@ func TestMigrationV4DecisionReopen(t *testing.T) {
 	after, err := catalog.Snapshot(ctx)
 	require.NoError(t, err)
 	require.Equal(t, snap.Version+1, after.Version)
+	d.CommitVersion = after.Version
+	after = updateOther(after)
 	require.True(t, d.Target().Equal(after.Routes[1]))
 	require.Equal(t, uint64(60), after.Routes[1].MinWriteTSExclusive)
 	recovered, found, err := catalog.MigrationDecisionAt(ctx, cut.JobID, after.ReadTS)
@@ -75,7 +89,9 @@ func TestMigrationV4DecisionReopen(t *testing.T) {
 	_, committed, err := catalog.RecoverMigrationAt(ctx, cut.JobID, after.ReadTS)
 	require.NoError(t, err)
 	require.Equal(t, &d, committed)
-	_, err = catalog.BuildMigrationCommitAt(ctx, after.ReadTS, d, d)
+	retry := d
+	retry.CommitVersion = 0
+	_, err = catalog.BuildMigrationCommitAt(ctx, after.ReadTS, retry, retry)
 	require.ErrorIs(t, err, ErrMigrationDecision)
 	_, next, err := catalog.BuildMigrationFenceAt(ctx, after.ReadTS, after.Version, source.GroupID, d.Target())
 	require.NoError(t, err)

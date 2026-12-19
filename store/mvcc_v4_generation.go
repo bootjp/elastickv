@@ -13,15 +13,18 @@ import (
 // ownership decision, not a seal or a catalog watcher, selects which one
 // may serve. The view cannot escape its indexed entry.
 type MigrationGeneration struct {
-	transfer *MigrationV4Transfer
+	transfer MigrationV4Transfer
 	pages    uint64
 }
 
 // OpenGeneration verifies the complete stored chain before it can be used
 // for promotion. A different job with identical values is not interchangeable.
-func (t *MigrationV4Transfer) OpenGeneration(expected [sha256.Size]byte) (*MigrationGeneration, error) {
+func (t MigrationV4Transfer) OpenGeneration(header, expected [sha256.Size]byte) (*MigrationGeneration, error) {
 	if v4IndexedScope(t.ctx, t.st) == nil {
 		return nil, ErrRaftControlScopeRequired
+	}
+	if t.job.headerDigest != header {
+		return nil, ErrMigrationOwnership
 	}
 	raw, err := readV4Metadata(t.ctx, t.st, t.job.key('s', 0))
 	if err != nil {

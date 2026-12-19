@@ -29,11 +29,13 @@ type MigrationSeal struct {
 }
 
 // MigrationDecision remains available after delta and job-history GC.
-// Version is the catalog version before the atomic change of owner.
+// Cut.Version is the reservation version. CommitVersion is assigned by
+// the catalog only, after comparing the two participant records.
 type MigrationDecision struct {
-	Cut      MigrationCut
-	Manifest [sha256.Size]byte
-	Exports  []MigrationSeal
+	CommitVersion uint64
+	Cut           MigrationCut
+	Manifest      [sha256.Size]byte
+	Exports       []MigrationSeal
 }
 
 func decisionKey(id uint64) []byte {
@@ -174,7 +176,7 @@ func decodeDecision(id uint64, raw []byte) (MigrationDecision, bool, error) {
 		return MigrationDecision{}, false, ErrMigrationDecision
 	}
 	canonical, err := d.encode()
-	if err != nil || d.Cut.JobID != id || !bytes.Equal(raw, canonical) {
+	if err != nil || d.CommitVersion <= d.Cut.Version || d.Cut.JobID != id || !bytes.Equal(raw, canonical) {
 		return MigrationDecision{}, false, ErrMigrationDecision
 	}
 	return d, true, nil
@@ -192,6 +194,11 @@ func (d MigrationDecision) Target() RouteDescriptor {
 // participant barriers. Submit the entire batch at ts with the catalog
 // coordinator. Both participants must remain fenced until local apply.
 func (s *CatalogStore) BuildMigrationCommitAt(ctx context.Context, ts uint64, source, target MigrationDecision) ([]*store.KVPairMutation, error) {
+	version, err := s.commitBase(ctx, ts, source, target)
+	if err != nil {
+		return nil, err
+	}
+	source.CommitVersion, target.CommitVersion = version+1, version+1
 	raw, err := source.encode()
 	if err != nil {
 		return nil, err
@@ -201,17 +208,46 @@ func (s *CatalogStore) BuildMigrationCommitAt(ctx context.Context, ts uint64, so
 		return nil, ErrMigrationDecision
 	}
 	c := source.Cut
-	if _, found, err := s.MigrationDecisionAt(ctx, c.JobID, ts); err != nil || found {
-		return nil, errors.Join(ErrMigrationDecision, err)
-	}
-	if err := s.checkReservation(ctx, c, ts); err != nil {
-		return nil, err
-	}
-	ops, err := s.migrationRouteBatch(ctx, ts, c.Version, c.Source, source.Target())
+	ops, err := s.migrationRouteBatch(ctx, ts, version, c.Source, source.Target())
 	if err != nil {
 		return nil, err
 	}
 	return append(ops, &store.KVPairMutation{Op: store.OpTypePut, Key: decisionKey(c.JobID), Value: raw}), nil
+}
+
+func (s *CatalogStore) commitBase(ctx context.Context, ts uint64, source, target MigrationDecision) (uint64, error) {
+	if source.CommitVersion != 0 || target.CommitVersion != 0 {
+		return 0, ErrMigrationDecision
+	}
+	c := source.Cut
+	if _, found, err := s.MigrationDecisionAt(ctx, c.JobID, ts); err != nil || found {
+		return 0, errors.Join(ErrMigrationDecision, err)
+	}
+	if err := s.checkReservation(ctx, c, ts); err != nil {
+		return 0, err
+	}
+	if err := s.sameRouteWrite(ctx, ts, c.Source, reservationKey(c.JobID)); err != nil {
+		return 0, err
+	}
+	v, err := s.versionAt(ctx, ts)
+	if err != nil || v < c.Version || v == math.MaxUint64 {
+		return 0, errors.Join(ErrMigrationDecision, err)
+	}
+	return v, nil
+}
+
+// Every fence and decision is written atomically with the route. Comparing
+// MVCC versions rules out an identical-looking replacement after an ABA.
+func (s *CatalogStore) sameRouteWrite(ctx context.Context, ts uint64, r RouteDescriptor, key []byte) error {
+	a, err := store.GetVersionAt(ctx, s.store, key, ts)
+	if err != nil {
+		return errors.Join(ErrMigrationDecision, err)
+	}
+	b, err := store.GetVersionAt(ctx, s.store, CatalogRouteKey(r.RouteID), ts)
+	if err != nil || a.TS == 0 || a.TS != b.TS {
+		return errors.Join(ErrMigrationDecision, err)
+	}
+	return nil
 }
 
 func (s *CatalogStore) checkReservation(ctx context.Context, c MigrationCut, ts uint64) error {
@@ -237,7 +273,10 @@ func (s *CatalogStore) RecoverMigrationAt(ctx context.Context, id, ts uint64) (M
 		if err := s.checkReservation(ctx, d.Cut, ts); err != nil {
 			return MigrationCut{}, nil, err
 		}
-		if err := s.checkCurrentRoute(ctx, ts, d.Target(), d.Cut.Version+1); err != nil {
+		if err := s.checkCurrentRoute(ctx, ts, d.Target(), d.CommitVersion); err != nil {
+			return MigrationCut{}, nil, err
+		}
+		if err := s.sameRouteWrite(ctx, ts, d.Target(), decisionKey(id)); err != nil {
 			return MigrationCut{}, nil, err
 		}
 		return d.Cut, &d, nil
@@ -253,7 +292,7 @@ func (s *CatalogStore) RecoverMigrationAt(ctx context.Context, id, ts uint64) (M
 	if err := s.checkCurrentRoute(ctx, ts, c.Source, c.Version); err != nil {
 		return MigrationCut{}, nil, err
 	}
-	return c, nil, nil
+	return c, nil, s.sameRouteWrite(ctx, ts, c.Source, reservationKey(id))
 }
 
 func decodeReservation(id uint64, raw []byte) (MigrationCut, error) {
@@ -270,7 +309,7 @@ func decodeReservation(id uint64, raw []byte) (MigrationCut, error) {
 
 func (s *CatalogStore) checkCurrentRoute(ctx context.Context, ts uint64, expected RouteDescriptor, version uint64) error {
 	v, err := s.versionAt(ctx, ts)
-	if err != nil || v != version {
+	if err != nil || v < version {
 		return errors.Join(ErrMigrationDecision, err)
 	}
 	current, err := s.store.GetAt(ctx, CatalogRouteKey(expected.RouteID), ts)
