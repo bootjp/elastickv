@@ -340,7 +340,7 @@ func (s *ShardStore) versionReadRoute(key []byte, groupID uint64) (distribution.
 		return distribution.Route{}, 0, false
 	}
 	route, version, ok := s.engine.GetRouteWithVersion(key)
-	return route, version, ok && versionCASInitialRoute(route) && (groupID == 0 || groupID == route.GroupID)
+	return route, version, ok && (versionCASInitialRoute(route) || casCandidateRoute(route, true)) && (groupID == 0 || groupID == route.GroupID)
 }
 
 func (s *ShardStore) GetAtWithReadFence(ctx context.Context, key []byte, ts uint64, groupID uint64, readRouteVersion uint64) ([]byte, error) {
@@ -647,6 +647,9 @@ func (s *ShardStore) localReadPoint(ctx context.Context, g *ShardGroup, route di
 		return store.VersionedValue{Value: value}, err
 	}
 	if needCommitTS {
+		if casCandidateRoute(route, true) {
+			return readScopedVersion(ctx, g, route, key, ts)
+		}
 		return readVersionOnInitialRoute(ctx, g, route, key, ts)
 	}
 	value, err := g.Store.GetAt(ctx, key, ts)

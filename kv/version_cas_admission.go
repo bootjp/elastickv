@@ -22,7 +22,8 @@ func IsVersionCASRaftPayload(payload []byte) bool {
 }
 
 func DecodeVersionCASRaftPayload(payload []byte) (*pb.Request, error) {
-	if !bytes.HasPrefix(payload, []byte(versionCASFrame)) {
+	scoped := bytes.HasPrefix(payload, []byte(raftengine.ScopedCASFrame))
+	if !scoped && !bytes.HasPrefix(payload, []byte(versionCASFrame)) {
 		return nil, errors.Wrap(ErrInvalidRequest, "unsupported version CAS Raft frame")
 	}
 	var request pb.Request
@@ -34,6 +35,9 @@ func DecodeVersionCASRaftPayload(payload []byte) (*pb.Request, error) {
 	}
 	if err := validateStampedCAS([]*pb.Request{&request}, true); err != nil {
 		return nil, err
+	}
+	if scoped != (len(request.Mutations[1].ExpectedScopedVersion) != 0) {
+		return nil, errors.Wrap(ErrInvalidRequest, "CAS predicate does not match frame version")
 	}
 	if version, _ := DecodeObservedRouteVersion(request.GetObservedRouteVersion()); version == 0 || len(request.GetWriteFenceBypassKeys()) != 0 {
 		return nil, errors.Wrap(ErrInvalidRequest, "version CAS frame requires a catalog version and forbids routing bypasses")
@@ -81,6 +85,15 @@ func (t *TransactionManager) admitVersionCASRequest(ctx context.Context, req *pb
 	admission := t.migrationAdmission.Load()
 	if admission == nil || admission.store == nil || admission.groupID != req.GetVersionCasGroupId() {
 		return nil, errors.Wrap(ErrVersionCASUnavailable, "CAS proposal is not bound to its receiving data group")
+	}
+	if mut := req.GetMutations()[1]; len(mut.ExpectedScopedVersion) != 0 {
+		owner, err := validateScopedCAS(ctx, admission.store, admission.groupID, mut)
+		if err != nil {
+			return nil, errors.Wrap(ErrVersionCASUnavailable, err.Error())
+		}
+		owned := proto.CloneOf(req)
+		owned.ObservedRouteVersion = owner.version
+		return owned, nil
 	}
 	key := req.GetMutations()[1].GetKey()
 	if err := checkVersionCASMigrationRange(ctx, admission.store, key); err != nil {

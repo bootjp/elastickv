@@ -45,7 +45,12 @@ func TestRouteActivationSnapshotFloor(t *testing.T) {
 	record := RouteActivationRecord{Logical: logical, Entry: logical, Attempt: attempt}
 	record.Entry.Index = 21
 	record.Entry.EntryDigest[0]++
-	stage := func(ctx context.Context) error { return s.StageRouteActivation(ctx, record) }
+	stage := func(ctx context.Context) error {
+		return s.StageRouteActivation(ctx, record, inv.FenceDigest, func(got [32]byte) error {
+			require.Equal(t, attempt, got)
+			return nil
+		})
+	}
 	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 21, func(ctx context.Context) error {
 		require.NoError(t, stage(ctx))
 		return context.Canceled

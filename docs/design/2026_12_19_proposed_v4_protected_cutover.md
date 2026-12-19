@@ -21,6 +21,23 @@ Keep member additions, joint configurations and external snapshot rewinds
 out of this transition. An additional data group must be provisioned as an
 independent protected group; a TSO group is not a data destination.
 
+## CAS wire compatibility
+
+An untouched range keeps the timestamp predicate. A promoted V4 range
+returns only a scoped version: an eight-byte big-endian commit timestamp
+and a 32-byte ownership identifier bound to the key, activation, group
+and acquiring job. The identifier is an equality predicate, not an
+authorization credential. Job identities cannot be recycled. Refreshing
+an unchanged certificate does not create another incarnation.
+
+Send exactly one predicate. A scoped request leaves expected_commit_ts
+zero even on internal forwards, so an older receiver cannot silently
+execute a timestamp-only compare. Recheck the local owner before and
+after reading and again inside indexed apply. A stale owner or unknown
+cut is unavailable, never a certified value mismatch. Return a successful
+replacement in the same scope. Clients must understand scoped versions
+before using CAS on moved ranges.
+
 ## Activation and replay
 
 1. Freeze new legacy reservations on the catalog and participant groups.

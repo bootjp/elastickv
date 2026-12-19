@@ -194,7 +194,7 @@ func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOptio
 type routeActivationStore interface {
 	store.RaftControlMetadataStore
 	store.MVCCActivationStore
-	store.MigrationDrainInventoryStore
+	store.RouteActivationStore
 	durableBootstrapIndex
 }
 
@@ -210,19 +210,7 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 		if err != nil {
 			return err
 		}
-		if err := f.verifyRouteActivation(ctx, data, cmd); err != nil {
-			return err
-		}
-		st, ok := f.store.(store.RouteActivationStore)
-		if !ok || !f.commitTSFenceEnabled.Load() {
-			return errRouteActivationDisabled
-		}
-		entry := f.pendingApplyIdentity
-		return st.StageRouteActivation(ctx, store.RouteActivationRecord{
-			Entry: store.MVCCActivation{Group: cmd.Group, Lineage: cmd.Lineage, ConfigurationIndex: cmd.Configuration.Index,
-				Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest},
-			Logical: cmd.LogicalActivation, Attempt: cmd.Attempt,
-		})
+		return f.stageRouteActivation(ctx, data, cmd)
 	})
 	if err == nil {
 		return nil
@@ -230,9 +218,7 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 	return haltErr(errors.Mark(err, ErrRaftEntryApply))
 }
 
-// verifyRouteActivation checks a committed frame inside its indexed apply
-// callback. This is not a grant to promote data or to publish a reader floor.
-func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte, cmd RouteScopedMigrationActivation) error {
+func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte, cmd RouteScopedMigrationActivation) error {
 	actual := f.pendingNativeConfiguration
 	if f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntry(cmd, data) {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
@@ -245,14 +231,27 @@ func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte, cmd Rout
 	if err != nil {
 		return err
 	}
-	attempt, err := st.VerifiedMigrationDrainAttempt(ctx, f.pendingApplyIdx, cmd.DrainFence)
-	if err != nil {
-		return errors.Wrap(err, "verify migration drain attempt")
-	}
-	if cmd.Attempt != attempt || cmd.LogicalActivation != logical {
+	if cmd.LogicalActivation != logical {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
-	return f.routeActivationAuthorizer(cmd, *actual, attempt, logical)
+	entry := f.pendingApplyIdentity
+	record := store.RouteActivationRecord{
+		Entry: store.MVCCActivation{Group: cmd.Group, Lineage: cmd.Lineage, ConfigurationIndex: actual.Index,
+			Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest},
+		Logical: logical, Attempt: cmd.Attempt,
+	}
+	return errors.WithStack(st.StageRouteActivation(ctx, record, cmd.DrainFence, func(attempt [32]byte) error {
+		if attempt != cmd.Attempt {
+			return errors.WithStack(ErrMVCCActivationUnauthorized)
+		}
+		if err := f.routeActivationAuthorizer(cmd, *actual, attempt, logical); err != nil {
+			return err
+		}
+		if !f.commitTSFenceEnabled.Load() {
+			return errRouteActivationDisabled
+		}
+		return nil
+	}))
 }
 
 func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {

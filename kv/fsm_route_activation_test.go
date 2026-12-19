@@ -106,10 +106,12 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	require.NotZero(t, activated.RouteActivation)
 	inventory.Index = 17
 	require.Error(t, applier.ApplyRaftEntry(t.Context(), 17, publish))
+	old := seedScopedOwnershipReturn(t, st)
 	require.NoError(t, st.Close())
 	st, err = store.NewPebbleStore(dir)
 	require.NoError(t, err)
-	recovered, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 16)
+	recovered, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 20)
 	require.NoError(t, err)
 	require.Equal(t, activated, recovered)
+	t.Run("restored owner", func(t *testing.T) { testRestoredScopedCAS(t, st, old) })
 }

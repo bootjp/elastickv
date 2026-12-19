@@ -18,21 +18,26 @@ type routeActivationStageKey struct{}
 // RouteActivationStore requires an indexed Pebble entry. The FSM authenticates
 // the exact command and native configuration before staging the reader floor.
 type RouteActivationStore interface {
-	StageRouteActivation(context.Context, RouteActivationRecord) error
+	StageRouteActivation(context.Context, RouteActivationRecord, [32]byte, func([32]byte) error) error
 }
 
-func (s *pebbleStore) StageRouteActivation(ctx context.Context, r RouteActivationRecord) error {
+func (s *pebbleStore) StageRouteActivation(ctx context.Context, r RouteActivationRecord, fence [32]byte, authorize func([32]byte) error) error {
 	sc := s.raftEntryScopeFrom(ctx)
 	if !validMigrationDrainScope(sc, r.Entry.Index) {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
-	inv, err := s.readDrainInventory(ctx)
+	if authorize == nil {
+		return sc.fail(errors.WithStack(ErrMigrationDrainEvidenceUnavailable))
+	}
+	attempt, err := s.VerifiedMigrationDrainAttempt(ctx, r.Entry.Index, fence)
 	if err != nil {
 		return sc.fail(err)
 	}
-	attempt, err := s.VerifiedMigrationDrainAttempt(ctx, r.Entry.Index, inv.FenceDigest)
-	if err != nil || attempt != r.Attempt {
-		return sc.fail(errors.Join(ErrMigrationDrainEvidenceUnavailable, err))
+	if err := authorize(attempt); err != nil {
+		return sc.fail(err)
+	}
+	if attempt != r.Attempt || sc.dataAttempted || sc.touched || sc.batch.Count() != 0 {
+		return sc.fail(errors.WithStack(ErrMigrationDrainEvidenceUnavailable))
 	}
 	if err := s.stageRouteActivation(ctx, r); err != nil {
 		return sc.fail(err)
@@ -105,6 +110,35 @@ func (s *pebbleStore) guardRoutePolicy(ctx context.Context, key, value []byte) e
 		return nil
 	}
 	return errors.Join(ErrRaftControlScopeRequired, err)
+}
+
+// ReadRoutePolicy checks the immutable binding on the serving path. The
+// full predecessor inventory is checked at activation, reopen and restore.
+func ReadRoutePolicy(ctx context.Context, st RaftControlMetadataStore) (raftbootstrap.PolicyRecord, uint64, error) {
+	var zero raftbootstrap.PolicyRecord
+	raw, err := st.ReadRaftControlMetadata(ctx, []byte(routeActivationKey))
+	if err != nil {
+		return zero, 0, errors.WithStack(err)
+	}
+	record, err := DecodeRouteActivationRecord(raw)
+	if err != nil {
+		return zero, 0, err
+	}
+	id := raftbootstrap.Identity{Group: record.Entry.Group, Cluster: record.Entry.Lineage}
+	key, err := raftbootstrap.PolicyMetadataKey(id)
+	if err != nil {
+		return zero, 0, errors.WithStack(err)
+	}
+	encoded, err := st.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return zero, 0, errors.WithStack(err)
+	}
+	policy, err := raftbootstrap.ParsePolicyRecord(encoded)
+	if err != nil || policy.Identity != id || policy.Version != raftbootstrap.PolicyRouteVersion ||
+		policy.RouteActivation != sha256.Sum256(raw) || policy.Configuration.Index != record.Entry.ConfigurationIndex {
+		return zero, 0, errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return policy, record.Entry.Index, nil
 }
 
 // VerifyRoutePolicy must run against one stable cut (indexed apply or startup).
