@@ -51,12 +51,12 @@ func TestVersionCASRejectsExternalRestoreOrigin(t *testing.T) {
 
 	conns := kv.NewGRPCConnCache(nil)
 	defer func() { require.NoError(t, conns.Close()) }()
-	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", conns, nil)
+	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", conns, nil, true)
 	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
 	require.ErrorContains(t, err, "external snapshot restore")
 	require.False(t, rt.VersionCASCapable)
 
-	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", nil, nil))
+	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", nil, nil, true))
 	require.False(t, rt.VersionCASCapable)
 	require.Nil(t, rt.VersionCASAdmission)
 }

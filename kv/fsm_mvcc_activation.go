@@ -311,7 +311,7 @@ func (f *kvFSM) routeActivationCut(ctx context.Context, st routeActivationStore,
 	if err != nil || policy.Reservation != nil {
 		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
-	if err := verifyProtectedLearnerNative(actual, policy.Configuration); err != nil {
+	if err := VerifyAppliedBootstrapConfiguration(actual, policy.Configuration); err != nil {
 		return store.MVCCActivation{}, err
 	}
 	return readRouteLogicalActivation(ctx, st, applied, actual.Index, policy.Identity.Group, policy.Identity.Cluster)

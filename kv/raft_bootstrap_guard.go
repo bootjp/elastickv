@@ -42,6 +42,10 @@ func ValidateGuardedBootstrapInner(kind raftbootstrap.ControlKind, inner []byte)
 	case raftbootstrap.ControlGuardedWatermark:
 		return validateGuardedWatermarkInner(inner)
 	case raftbootstrap.ControlGuardedCatalog:
+		if IsMigrationV4CatalogCommand(inner) {
+			_, err := decodeMigrationV4CatalogCommand(inner)
+			return err
+		}
 		return validateGuardedCatalogInner(inner)
 	case raftbootstrap.ControlActivate, raftbootstrap.ControlAbort:
 		return errors.WithStack(ErrInvalidGuardedBootstrapInner)

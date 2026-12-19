@@ -32,6 +32,7 @@ const (
 	GuardedReceiptRejectedStaleWitness
 	GuardedReceiptRejectedReservation
 	GuardedReceiptRejectedFixedCatalog
+	GuardedReceiptRejectedCatalogState
 )
 
 // GuardedReceipt is the immutable terminal result for one guarded watermark
@@ -166,9 +167,11 @@ func validGuardedReceipt(receipt GuardedReceipt) bool {
 
 func validGuardedVerdict(receipt GuardedReceipt) bool {
 	switch receipt.Verdict {
+	case GuardedReceiptRejectedCatalogState:
+		return receipt.Kind == ControlGuardedCatalog && validRejectedGuardedResult(receipt.Kind, receipt.RequestedWatermark, receipt.ReturnedWatermark)
 	case GuardedReceiptRejectedFixedCatalog:
 		return (receipt.Kind == ControlGuardedCatalog || receipt.Kind == ControlReserve) &&
-			receipt.RequestedWatermark == 0 && receipt.ReturnedWatermark == 0
+			validRejectedGuardedResult(receipt.Kind, receipt.RequestedWatermark, receipt.ReturnedWatermark)
 	case GuardedReceiptApplied:
 		return validAppliedGuardedResult(receipt.Kind, receipt.RequestedWatermark, receipt.ReturnedWatermark)
 	case GuardedReceiptRejectedStaleWitness, GuardedReceiptRejectedReservation:

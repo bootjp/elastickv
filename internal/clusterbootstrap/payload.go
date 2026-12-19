@@ -167,6 +167,9 @@ func validateBootstrapCatalogPayload(payload []byte) error {
 	case raftbootstrap.ControlGuardedWatermark:
 		return nil // The existing guarded parser fully validates the inner scalar.
 	case raftbootstrap.ControlGuardedCatalog:
+		if kv.IsMigrationV4CatalogCommand(command.Inner) {
+			return nil // ParseGuardedBootstrapCommand verified the typed canonical intent.
+		}
 		// The guarded parser validates the catalog shape and witness. Also
 		// reject unknown nested protobuf fields/enums in the decoded request.
 		var request pb.Request

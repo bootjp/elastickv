@@ -140,3 +140,18 @@ func TestMigrationV4AbortSurvivesReopenAndExcludesCommit(t *testing.T) {
 	_, err = catalog.BuildMigrationCommitAt(ctx, after.ReadTS, MigrationDecision{Cut: cut}, MigrationDecision{Cut: cut})
 	require.ErrorIs(t, err, ErrMigrationDecision)
 }
+
+func TestProtectedMigrationApplyBudget(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	catalog := NewCatalogStore(st)
+	snapshot, err := catalog.Save(ctx, 0, []RouteDescriptor{{RouteID: 1, GroupID: 1, State: RouteStateActive}})
+	require.NoError(t, err)
+	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, snapshot.ReadTS, snapshot.Version, true), ErrMigrationApplyBudget)
+	require.NoError(t, catalog.CheckProtectedMigrationApplyBudget(ctx, snapshot.ReadTS, snapshot.Version, false))
+
+	ts := st.LastCommitTS() + 1
+	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(1), ts, 0))
+	require.NoError(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, snapshot.Version, true))
+	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, DefaultCatalogDeltaRetention+2, false), ErrMigrationApplyBudget)
+}

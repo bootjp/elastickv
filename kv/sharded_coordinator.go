@@ -30,6 +30,7 @@ type ShardGroup struct {
 	Store                store.MVCCStore
 	Txn                  Transactional
 	versionReadAdmission func(context.Context) error
+	versionCASScopedOnly bool
 	// Installed only with the opt-in two-group coordinator. Never public Forward.
 	twoGroupTerminalResolver func(context.Context, *pb.TwoGroupPrepareManifest, pb.Phase) error
 	// TSOState is set only for reserved group 0. Keeping the applied floor and

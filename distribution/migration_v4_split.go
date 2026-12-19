@@ -9,6 +9,40 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+var ErrMigrationApplyBudget = errors.New("protected migration catalog allocation or delta retirement is unavailable")
+
+// CheckProtectedMigrationApplyBudget keeps legacy allocator reconstruction and
+// large delta-retention catchups out of an indexed protected migration entry.
+func (s *CatalogStore) CheckProtectedMigrationApplyBudget(ctx context.Context, ts, version uint64, reserve bool) error {
+	floor, err := s.deltaFloorAt(ctx, ts)
+	if err != nil {
+		return err
+	}
+	next := nextCatalogDeltaFloor(floor, version, version+1)
+	if floor != 0 && next > floor && next-floor > 1 {
+		return ErrMigrationApplyBudget
+	}
+	if !reserve {
+		return nil
+	}
+	return s.checkV4AllocationMetadata(ctx, ts)
+}
+
+func (s *CatalogStore) checkV4AllocationMetadata(ctx context.Context, ts uint64) error {
+	route, err := s.nextRouteIDAt(ctx, ts)
+	if err != nil {
+		return err
+	}
+	job, err := s.nextSplitJobIDAt(ctx, ts)
+	if err != nil {
+		return err
+	}
+	if route == 0 || job == 0 {
+		return ErrMigrationApplyBudget
+	}
+	return nil
+}
+
 // BuildMigrationSplitFenceAt replaces a baseline route with two children and
 // records the right child's fence and reservation in the same catalog batch.
 // The caller must apply the batch as one fenced catalog transaction. ABORT

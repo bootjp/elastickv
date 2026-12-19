@@ -21,6 +21,35 @@ func BootstrapPayloadValidator(cluster raftbootstrap.UUID) func(raftadmission.Ki
 	}
 }
 
+// ConfigureProtectedMigrationCatalog installs proposal authority during
+// startup, before any native engine or listener uses this domain. The
+// replicated witness and durable catalog govern replay independently.
+func (d *BootstrapDomain) ConfigureProtectedMigrationCatalog(group uint64) {
+	d.migrationCatalogGroup = group
+}
+
+func (d *BootstrapDomain) validateMigrationCatalogProposal(group uint64, migrationCatalog bool) error {
+	if migrationCatalog && (d.migrationCatalogGroup == 0 || d.migrationCatalogGroup != group) {
+		return errors.WithStack(raftadmission.ErrClosed)
+	}
+	return nil
+}
+
+func isBootstrapMigrationCatalogProposal(kind raftadmission.Kind, payload []byte) bool {
+	if kind != raftadmission.Catalog {
+		return false
+	}
+	command, matched, err := kv.ParseGuardedBootstrapCommand(payload)
+	return matched && err == nil && kv.IsMigrationV4CatalogCommand(command.Inner)
+}
+
+func (d *BootstrapDomain) validatePlainProposalPayload(kind raftadmission.Kind, group uint64, payload []byte) error {
+	if err := BootstrapPayloadValidator(d.cluster)(kind, group, payload); err != nil {
+		return err
+	}
+	return d.validateMigrationCatalogProposal(group, isBootstrapMigrationCatalogProposal(kind, payload))
+}
+
 func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, payload []byte) error {
 	if matched, err := validateActivationOrLearnerCompletionScope(cluster, group, payload); matched {
 		return err

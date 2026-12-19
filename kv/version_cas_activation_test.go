@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -69,4 +70,34 @@ func TestMigrationVersionIdentitySurvivesSnapshot(t *testing.T) {
 	record, err := store.GetVersionAt(ctx, reloaded, []byte("key"), 20)
 	require.NoError(t, err)
 	require.Equal(t, store.VersionedValue{TS: 20, Value: []byte("after")}, record)
+}
+
+func TestScopedOnlyGroupRejectsIndependentInitialCASCatalog(t *testing.T) {
+	ctx := t.Context()
+	const groupID = 2
+	key := []byte("key")
+	st := store.NewMVCCStore()
+	catalog := distribution.NewCatalogStore(st)
+	_, err := catalog.Save(ctx, 0, []distribution.RouteDescriptor{{RouteID: 1, GroupID: groupID, State: distribution.RouteStateActive}})
+	require.NoError(t, err)
+	proxy := &LeaderProxy{tm: &TransactionManager{}}
+	WithMigrationRequestAdmission(st, groupID)(proxy.tm)
+	group := &ShardGroup{Store: st, Txn: proxy}
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, nil, groupID)
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{groupID: group})
+	req := casApplyRequest(30, 40, 10, string(key), "wrong")
+	req.VersionCasGroupId = groupID
+	req.ObservedRouteVersion = 0
+	require.NoError(t, shards.CheckVersionCASForwardRoute(ctx, groupID, key, false))
+	_, err = proxy.tm.admitVersionCASRequest(ctx, req)
+	require.NoError(t, err)
+
+	group.RequireScopedVersionCAS(proxy)
+	require.ErrorIs(t, shards.CheckVersionCASForwardRoute(ctx, groupID, key, false), ErrVersionCASUnavailable)
+	_, err = proxy.tm.admitVersionCASRequest(ctx, req)
+	require.ErrorIs(t, err, ErrVersionCASUnavailable)
+	route := distribution.Route{RouteID: 1, GroupID: groupID, State: distribution.RouteStateActive}
+	_, err = readVersionOnInitialRoute(ctx, group, route, key, st.LastCommitTS())
+	require.ErrorIs(t, err, ErrVersionCASUnavailable)
 }

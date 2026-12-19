@@ -86,26 +86,31 @@ func (t *TransactionManager) admitVersionCASRequest(ctx context.Context, req *pb
 	if admission == nil || admission.store == nil || admission.groupID != req.GetVersionCasGroupId() {
 		return nil, errors.Wrap(ErrVersionCASUnavailable, "CAS proposal is not bound to its receiving data group")
 	}
-	if mut := req.GetMutations()[1]; len(mut.ExpectedScopedVersion) != 0 {
-		owner, err := validateScopedCAS(ctx, admission.store, admission.groupID, mut)
-		if err != nil {
-			return nil, errors.Wrap(ErrVersionCASUnavailable, err.Error())
-		}
-		owned := proto.CloneOf(req)
-		owned.ObservedRouteVersion = owner.version
-		return owned, nil
-	}
-	key := req.GetMutations()[1].GetKey()
-	if err := checkVersionCASMigrationRange(ctx, admission.store, key); err != nil {
-		return nil, errors.Wrap(ErrVersionCASUnavailable, err.Error())
-	}
-	version, err := admitVersionCASRoute(ctx, admission.store, admission.groupID, key)
+	version, err := t.versionCASRouteForPredicate(ctx, admission, req.GetMutations()[1])
 	if err != nil {
 		return nil, err
 	}
 	owned := proto.CloneOf(req)
 	owned.ObservedRouteVersion = version
 	return owned, nil
+}
+
+func (t *TransactionManager) versionCASRouteForPredicate(ctx context.Context, admission *transactionMigrationAdmission, mut *pb.Mutation) (uint64, error) {
+	if len(mut.ExpectedScopedVersion) != 0 {
+		owner, err := validateScopedCAS(ctx, admission.store, admission.groupID, mut)
+		if err != nil {
+			return 0, errors.Wrap(ErrVersionCASUnavailable, err.Error())
+		}
+		return owner.version, nil
+	}
+	if t.versionCASScopedOnly {
+		return 0, errors.Wrap(ErrVersionCASUnavailable, "data group requires scoped CAS ownership")
+	}
+	key := mut.GetKey()
+	if err := checkVersionCASMigrationRange(ctx, admission.store, key); err != nil {
+		return 0, errors.Wrap(ErrVersionCASUnavailable, err.Error())
+	}
+	return admitVersionCASRoute(ctx, admission.store, admission.groupID, key)
 }
 
 const versionCASForwardDomain = "elastickv.internal.version_cas"

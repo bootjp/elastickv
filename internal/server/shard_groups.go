@@ -122,6 +122,11 @@ func buildShardGroups(
 	if err != nil {
 		return nil, nil, errors.WithStack(err)
 	}
+	if bootstrapDomain != nil {
+		if group, err := distribution.CatalogGroupID(routeEngine); err == nil {
+			bootstrapDomain.ConfigureProtectedMigrationCatalog(group)
+		}
+	}
 	builder := shardGroupBuilder{
 		raftID:                   raftID,
 		raftDir:                  raftDir,

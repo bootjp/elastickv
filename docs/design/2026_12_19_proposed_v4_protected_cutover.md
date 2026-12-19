@@ -11,16 +11,25 @@ one-phase transaction checks imported versions and absence predicates inside
 its indexed Raft batch. A prefix delete that intersects a promoted generation
 is rejected.
 
-The catalog can construct one batch that splits a baseline route, fences the
-right child, and records its reservation. An ABORT restores source ownership
-of the child and keeps the split boundaries. The source store can install a
+The protected catalog FSM can apply one guarded reservation that splits a
+baseline route and marks the right child write-fenced in the catalog. A guarded
+ABORT restores the source route while keeping the split boundaries. Protected
+apply requires allocated route and job counters so legacy catalog
+reconstruction stays off the apply path. The reservation does not attest to
+a fence or history hold on a participant.
+The source store can install a
 non-owner certificate in the same batch as an authenticated COMMIT while
 retaining the original rows.
 
-The split RPC still uses the legacy migration workflow. Protected participant
-PREPARE, source export checkpoints, the V4 transfer service, target ownership
-publication, and the recovery runner must be connected before the protected
-cross-group split is available.
+Multi-group CAS startup verifies the active V4 policy of each configured data
+group. Groups outside the configured catalog authority require scoped
+ownership evidence for CAS and versioned reads. Initial fixed-CAS activation
+continues to use the single-group path.
+
+The split RPC still uses the legacy migration workflow. The protected catalog
+proposer, independent participant PREPARE, source export checkpoints, the V4
+transfer service, target ownership publication, and the recovery runner must
+be connected before the protected cross-group split is available.
 
 ## Invariants
 

@@ -46,6 +46,8 @@ func reservationKey(id uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(catalogMetaPrefix+"v4/reservation/"), id)
 }
 
+var ErrMigrationReservationTooLarge = errors.New("V4 migration reservation exceeds its encoded size limit")
+
 // The reservation precedes both participant PREPAREs. It cannot yet bind
 // their receipts, the cut timestamp or the target watermark.
 func (c MigrationCut) reservation() ([]byte, error) {
@@ -55,8 +57,11 @@ func (c MigrationCut) reservation() ([]byte, error) {
 	c.FenceTS, c.TargetWatermark = 0, 0
 	c.SourcePrepare, c.TargetPrepare = [32]byte{}, [32]byte{}
 	raw, err := json.Marshal(c)
-	if err != nil || len(raw) >= maxOwnershipPartitionManifestBytes {
+	if err != nil {
 		return nil, errors.Join(ErrMigrationDecision, err)
+	}
+	if len(raw) >= maxOwnershipPartitionManifestBytes {
+		return nil, errors.Join(ErrMigrationDecision, ErrMigrationReservationTooLarge)
 	}
 	return append([]byte{1}, raw...), nil
 }

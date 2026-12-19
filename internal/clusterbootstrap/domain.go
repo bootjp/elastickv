@@ -21,6 +21,7 @@ import (
 // before entering A; no path acquires this registry mutex while holding A.
 type BootstrapDomain struct {
 	Admission                *raftadmission.Arbiter
+	migrationCatalogGroup    uint64
 	mu                       sync.Mutex
 	Owners                   map[uint64]*peersession.Owner
 	StartupToken             string
@@ -92,7 +93,7 @@ func NewBootstrapDomain(cluster raftbootstrap.UUID, groups []noderuntime.GroupSp
 	cfg := raftadmission.Config{
 		Cluster: cluster, Groups: ids, DefaultGroup: noderuntime.DefaultGroupID(groups),
 		RotationRequested:    request.RotateOnStartup,
-		ValidatePayload:      BootstrapPayloadValidator(cluster),
+		ValidatePayload:      d.validatePlainProposalPayload,
 		EncryptionConfigured: enc != nil,
 	}
 	if enc != nil {

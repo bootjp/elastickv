@@ -67,6 +67,7 @@ func (p BootstrapPayloadProjection) validate(group uint64) error {
 
 type bootstrapPayloadValidation struct {
 	RequiresVersionCASProof bool
+	MigrationCatalog        bool
 	FinalDigest             [sha256.Size]byte
 	PlaintextDigest         [sha256.Size]byte
 	ProjectionGeneration    uint64
@@ -99,7 +100,7 @@ func ValidateBootstrapFinalPayload(cluster raftbootstrap.UUID, kind raftadmissio
 	if kind == raftadmission.Rotation && !projection.authorizesRotation(plain) {
 		return zero, errors.Join(ErrBootstrapAdmissionPayload, ErrBootstrapRotationRecipe)
 	}
-	return bootstrapPayloadValidation{FinalDigest: sha256.Sum256(final), PlaintextDigest: sha256.Sum256(plain), ProjectionGeneration: projection.Generation, RequiresVersionCASProof: raftengine.RequiresVersionCASProof(plain)}, nil
+	return bootstrapPayloadValidation{FinalDigest: sha256.Sum256(final), PlaintextDigest: sha256.Sum256(plain), ProjectionGeneration: projection.Generation, RequiresVersionCASProof: raftengine.RequiresVersionCASProof(plain), MigrationCatalog: isBootstrapMigrationCatalogProposal(kind, plain)}, nil
 }
 
 func (p BootstrapPayloadProjection) Plaintext(final []byte) ([]byte, error) {

@@ -16,11 +16,12 @@ import (
 type TransactionManager struct {
 	proposer raftengine.Proposer
 
-	versionCASAdmission VersionCASAdmission
-	proposalObserver    ProposalObserver
-	timestampAdmission  atomic.Pointer[transactionTimestampAdmission]
-	migrationAdmission  atomic.Pointer[transactionMigrationAdmission]
-	ttlInlineCapability TTLInlineCapabilityReader
+	versionCASAdmission  VersionCASAdmission
+	versionCASScopedOnly bool
+	proposalObserver     ProposalObserver
+	timestampAdmission   atomic.Pointer[transactionTimestampAdmission]
+	migrationAdmission   atomic.Pointer[transactionMigrationAdmission]
+	ttlInlineCapability  TTLInlineCapabilityReader
 
 	mu          sync.Mutex
 	rawPending  []*rawCommitItem
