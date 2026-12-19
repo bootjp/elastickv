@@ -22,7 +22,7 @@ jobs:
         uses: at-wat/go-sum-fix-action@v0
         with:
           git_user: bootjp
-          git_email: public@bootjp.me
+          git_email: contact@bootjp.me
           github_token: ${{ secrets.GITHUB_TOKEN }}
           commit_style: squash
           push: force

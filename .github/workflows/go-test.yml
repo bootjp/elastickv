@@ -49,6 +49,12 @@ jobs:
               -o Acquire::Retries=5 update
             sudo apt-get install -y "${packages[@]}"
           fi
+      - name: Check module tidiness before Renovate inherits the commit
+        if: matrix.shard == 'rest'
+        run: |
+          go mod tidy -diff
+          go -C third_party/etcd-raft mod tidy -diff
+          go -C third_party/go-fuse mod tidy -diff
       - name: Reject production imports of test support
         if: matrix.shard == 'rest'
         run: bash scripts/check-production-imports.sh
