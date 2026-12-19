@@ -499,7 +499,7 @@ func (s *ShardStore) VersionExistsAtOrBeforeGroupWithReadFence(ctx context.Conte
 	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
 		return false, false, err
 	}
-	route := distribution.Route{GroupID: groupID}
+	route := s.explicitPresenceRoute(groupID, key)
 	if groupID == 0 {
 		resolved, ok := s.engine.GetRoute(routeKey(key))
 		if !ok {
@@ -508,6 +508,18 @@ func (s *ShardStore) VersionExistsAtOrBeforeGroupWithReadFence(ctx context.Conte
 		route = resolved
 	}
 	return s.routeHasVersionAtOrBefore(ctx, route, key, ts)
+}
+
+func (s *ShardStore) explicitPresenceRoute(groupID uint64, key []byte) distribution.Route {
+	if groupID != 0 && s.engine != nil {
+		routes, _ := s.pointReadRoutesWithVersion(key)
+		for _, route := range routes {
+			if route.GroupID == groupID {
+				return route
+			}
+		}
+	}
+	return distribution.Route{GroupID: groupID}
 }
 
 func (s *ShardStore) routeHasVersionAtOrBefore(ctx context.Context, route distribution.Route, key []byte, ts uint64) (bool, bool, error) {
@@ -5123,7 +5135,40 @@ func (s *ShardStore) VersionsExistAtOrBeforeGroupWithReadFence(ctx context.Conte
 	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
 		return nil, false, err
 	}
-	return s.routeHasVersionsAtOrBefore(ctx, distribution.Route{GroupID: groupID}, keys, ts)
+	out := make([]bool, len(keys))
+	for _, batch := range s.explicitPresenceBatches(groupID, keys) {
+		visible, answered, err := s.routeHasVersionsAtOrBefore(ctx, batch.route, batch.keys, ts)
+		if err != nil || !answered {
+			return nil, answered, err
+		}
+		for i, pos := range batch.positions {
+			out[pos] = visible[i]
+		}
+	}
+	return out, true, nil
+}
+
+type explicitPresenceBatch struct {
+	route     distribution.Route
+	keys      [][]byte
+	positions []int
+}
+
+func (s *ShardStore) explicitPresenceBatches(groupID uint64, keys [][]byte) []*explicitPresenceBatch {
+	var batches []*explicitPresenceBatch
+	byRoute := make(map[uint64]*explicitPresenceBatch)
+	for i, key := range keys {
+		route := s.explicitPresenceRoute(groupID, key)
+		batch := byRoute[route.RouteID]
+		if batch == nil {
+			batch = &explicitPresenceBatch{route: route}
+			batches = append(batches, batch)
+			byRoute[route.RouteID] = batch
+		}
+		batch.keys = append(batch.keys, key)
+		batch.positions = append(batch.positions, i)
+	}
+	return batches
 }
 
 func (s *ShardStore) versionsExistAtOrBeforeWithReadFence(ctx context.Context, keys [][]byte, ts uint64, readRouteVersion uint64) ([]bool, bool, error) {

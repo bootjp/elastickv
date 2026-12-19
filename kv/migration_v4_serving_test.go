@@ -128,6 +128,19 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.NoError(t, applier.ApplyRaftEntry(ctx, 27, publish))
 	d.Cut.TargetWatermark++
 	require.ErrorIs(t, applier.ApplyRaftEntry(ctx, 28, publish), store.ErrMigrationOwnership)
+	viewAtCommit, err := readMigrationServingState(ctx, st)
+	require.NoError(t, err)
+	proofs, err := migrationAdmissionRangeProofs(viewAtCommit, migrationApplyRange{key, nextScanCursor(key)})
+	require.NoError(t, err)
+	require.Len(t, proofs, 1)
+	attested := proofs[0].MigrationOwnershipState
+	attested.CatalogVersion++
+	attested.AppliedIndex++
+	d.Cut.TargetWatermark--
+	require.NoError(t, verifyGenerationTarget(attested, d))
+	attested.Receipts = nil
+	require.ErrorIs(t, verifyGenerationTarget(attested, d), store.ErrMigrationOwnership)
+
 	stale := route
 	stale.MinWriteTSExclusive--
 	_, err = shards.localGetAt(ctx, g, stale, key, 30)
@@ -163,6 +176,15 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.NoError(t, err)
 	require.True(t, answered)
 	require.False(t, has)
+	has, answered, err = shards.VersionExistsAtOrBeforeGroupWithReadFence(ctx, key, route.GroupID, 13, owner.version)
+	require.NoError(t, err)
+	require.True(t, answered)
+	require.True(t, has)
+	present, answered, err := shards.VersionsExistAtOrBeforeGroupWithReadFence(ctx, [][]byte{key, []byte("missing"), []byte("kex")}, route.GroupID, 13, owner.version)
+	require.NoError(t, err)
+	require.True(t, answered)
+	require.Equal(t, []bool{true, false, true}, present)
+
 	rows, err := shards.scanRouteLocal(ctx, g, route, key, []byte("l"), 1, 30, false)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)

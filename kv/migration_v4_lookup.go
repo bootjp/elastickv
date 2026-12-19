@@ -79,10 +79,30 @@ func generationOwnerForRange(view store.MigrationServingState, group, routeID ui
 func verifyGenerationTarget(p store.MigrationOwnershipState, d distribution.MigrationDecision) error {
 	target := d.Target()
 	hash, err := distribution.OwnershipPartitionDescriptorHash(target)
-	if err != nil || !bytes.Equal(hash, p.DescriptorHash) || target.GroupID != p.LocalGroupID || d.CommitVersion != p.CatalogVersion || target.RouteID != p.RouteID || target.MinWriteTSExclusive != p.MinWriteTSExclusive {
+	if err != nil || !bytes.Equal(hash, p.DescriptorHash) || target.GroupID != p.LocalGroupID || target.RouteID != p.RouteID || target.MinWriteTSExclusive != p.MinWriteTSExclusive {
 		return errors.Join(store.ErrMigrationOwnership, err)
 	}
+	if d.Cut.JobID != p.JobID || !matchesGenerationCommitReceipt(p, d.CommitVersion, hash) {
+		return store.ErrMigrationOwnership
+	}
 	return nil
+}
+
+// Refreshes attest the same descriptor at a newer catalog version. The
+// decision stays tied to the ownership operation that installed the route.
+func matchesGenerationCommitReceipt(p store.MigrationOwnershipState, version uint64, hash []byte) bool {
+	for _, receipt := range p.Receipts {
+		if matchesGenerationPromotionReceipt(receipt, p.ConfigurationIndex, version, hash) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesGenerationPromotionReceipt(receipt store.MigrationOwnershipReceipt, configuration, version uint64, hash []byte) bool {
+	return (receipt.Operation == store.MigrationOwnershipClear || receipt.Operation == store.MigrationOwnershipAcquire) &&
+		!receipt.Staged && receipt.CatalogVersion == version && receipt.ConfigurationIndex == configuration &&
+		receipt.AppliedIndex != 0 && bytes.Equal(receipt.DescriptorHash, hash)
 }
 
 func generationFromCommit(ctx context.Context, st store.RaftControlMetadataStore, codec v4.Codec, p store.MigrationOwnershipState, d distribution.MigrationDecision, start, end []byte) (store.GenerationBinding, error) {
