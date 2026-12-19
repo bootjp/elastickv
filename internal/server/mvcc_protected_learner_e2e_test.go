@@ -142,7 +142,7 @@ func openProtectedLearnerTestRuntime(t *testing.T, base string, identity *multiE
 	process.ctx, process.cancel = context.WithCancel(t.Context())
 	process.eg, process.ctx = errgroup.WithContext(process.ctx)
 	options := append([]grpc.ServerOption{}, runtime.TransportServerOptions...)
-	options = append(options, multiEnablementNetwork(t, process, routes, clock)...)
+	options = append(options, multiEnablementNetwork(t, process, routes, clock, base, identity.id)...)
 	process.server = grpc.NewServer(options...)
 	clusterbootstrap.RuntimeCore(runtime).RegisterGRPC(process.server)
 	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServer(runtime.Engine))

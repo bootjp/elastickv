@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
@@ -20,13 +21,16 @@ import (
 
 func bootstrapNetworkRedisProfile(t *testing.T) ([]*multiEnablementProcess, raftbootstrap.BaselineManifest) {
 	t.Helper()
-	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	t.Setenv(redisDeltaCompactorEnabledEnvVar, "false")
 	base := t.TempDir()
 	identities := multiEnablementIdentities(t, base)
+	// The legacy cut requires a persisted snapshot on every member.
+	cadence := os.Getenv("ELASTICKV_RAFT_SNAPSHOT_COUNT")
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	legacy := multiEnablementStart(t, base, identities, false, false)
 	multiEnablementPopulate(t, legacy)
 	multiEnablementStop(t, legacy)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", cadence)
 	manifest := multiEnablementBaseline(t, identities)
 	acks := make([][]byte, 0, len(identities))
 	for _, identity := range identities {
@@ -77,6 +81,18 @@ func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess,
 }
 
 func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
+	t.Run("every-entry", func(t *testing.T) {
+		t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+		testBootstrapNetworkRedisAdmission(t)
+	})
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "")
+		testBootstrapNetworkRedisAdmission(t)
+	})
+}
+
+func testBootstrapNetworkRedisAdmission(t *testing.T) {
+	t.Helper()
 	processes, manifest := bootstrapNetworkRedisProfile(t)
 	leader := multiEnablementLeader(t, processes)
 	var follower *multiEnablementProcess
@@ -101,12 +117,20 @@ func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
 		require.True(t, process.runtime.BootstrapNetwork.DataReady())
 	}
 	runner := runtimeServerRunner{ctx: leader.ctx, eg: leader.eg, shardGroups: map[uint64]*kv.ShardGroup{1: leader.shard}, runtimes: []*clusterbootstrap.GroupRuntime{leader.runtime}, coordinate: leader.coordinate}
+	// An owner from before activation cannot survive a revoke/reopen cycle,
+	// even if the gate has reopened by the time SET reaches this receiver.
+	_, witness, err := follower.runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Data)
+	require.NoError(t, err)
+	defer witness.CancelAndJoin()
 	runner.startTxnAttemptActivationWorkers()
+	// No Redis warm-up: a follower one entry behind should catch up via
+	// Append without losing its already published Data admission.
 	require.Eventually(t, func() bool { return follower.shard.CheckTxnAttempt(ctx) == nil }, bootstrapE2EWaitTimeout, 25*time.Millisecond)
 	// Real Redis ingress/forwarding retains Data ownership at each receiver.
 	// Redis TCP forwarding is distinct from the pinned gRPC network tests.
 	require.NotEqual(t, raftengine.StateLeader, follower.runtime.Engine.State())
 	require.NoError(t, client.Set(ctx, "network-redis-key", "forwarded-through-TLS", 0).Err())
+	require.NoError(t, witness.Finish())
 	value, err := client.Get(ctx, "network-redis-key").Result()
 	require.NoError(t, err)
 	require.Equal(t, "forwarded-through-TLS", value)
@@ -116,6 +140,10 @@ func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
 	require.Equal(t, "forwarded-through-TLS", value)
 	_, err = leaderClient.Get(ctx, "network-before-ready").Result()
 	require.ErrorIs(t, err, redis.Nil)
+	require.NoError(t, leaderClient.Set(ctx, "network-direct", "direct", 0).Err())
+	value, err = client.Get(ctx, "network-direct").Result()
+	require.NoError(t, err)
+	require.Equal(t, "direct", value)
 	for _, process := range processes {
 		multiEnablementReplicatedRead(t, process, "legacy-key", "replicated-original")
 		// Raft and the store publish their applied indexes separately. Sample

@@ -63,9 +63,24 @@ func (f *kvFSM) catalogWatcherBehind(version uint64) bool {
 		return false
 	}
 	current, ok := f.routes.Current()
-	if !ok || current.Version() >= version {
+	if !ok {
+		return version != 0 && f.hasColdStartCatalog()
+	}
+	if current.Version() >= version {
 		return false
 	}
 	owner, ok := current.OwnerOf(distribution.CatalogVersionKey())
 	return ok && owner != 0 && owner == f.shardGroupID
+}
+
+// At cold start UpdateRoute has installed the configured ranges but the
+// watcher has not published history. Use the static map only to locate
+// the catalog, never to authorize a mutation.
+func (f *kvFSM) hasColdStartCatalog() bool {
+	adapter, ok := f.routes.(*distributionEngineAdapter)
+	if !ok || f.shardGroupID == 0 {
+		return false
+	}
+	route, version, found := adapter.e.GetRouteWithVersion(distribution.CatalogVersionKey())
+	return found && version == 0 && route.GroupID == f.shardGroupID
 }

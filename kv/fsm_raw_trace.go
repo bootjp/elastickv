@@ -11,6 +11,20 @@ import (
 
 const rawApplyRejected = "rejected"
 
+func (f *kvFSM) traceListApply(muts []*pb.Mutation, start, commit, before, previous uint64, dedup bool, result error) {
+	outcome := rawApplyTraceOutcome(applyErrorResponse(result), 0)
+	for _, mut := range muts {
+		key := mut.GetKey()
+		seq, ok := store.ExtractListItemSeq(key, store.ExtractListUserKey(key))
+		if !ok {
+			continue
+		}
+		f.log.Warn("list apply trace", "entry_index", f.pendingApplyIdx, "start_ts", start, "commit_ts", commit,
+			"watermark", before, "previous_ts", previous, "sequence", seq, "dedup", dedup,
+			"outcome", outcome, "failure_kind", rawApplyTraceFailureKind(result))
+	}
+}
+
 // traceRawApply runs after the FSM has returned its per-request verdict. For a
 // batched entry, this is after the store's atomic batch commit. It never logs
 // original keys or values; this trace is enabled only for hosted grpc-raw Jepsen.

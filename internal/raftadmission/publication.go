@@ -1,6 +1,9 @@
 package raftadmission
 
 import (
+	"log/slog"
+	"time"
+
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
@@ -45,7 +48,31 @@ func (a *Arbiter) PublishRecoveryWith(ticket RecoveryTicket, policy raftbootstra
 	return err
 }
 
+func (a *Arbiter) notePermissionRevocationLocked() {
+	for _, g := range a.groups {
+		g.noteDataRevocation()
+	}
+}
+
+func (g *group) noteDataRevocation() {
+	if g.peerStage == peersession.DataReady && g.dataRevokedAt.IsZero() {
+		g.dataRevokedAt = time.Now()
+	}
+}
+
+func (g *group) takeReopenLog(id uint64) []any {
+	if g.peerStage != peersession.DataReady || g.dataRevokedAt.IsZero() {
+		return nil
+	}
+	elapsed := time.Since(g.dataRevokedAt)
+	g.dataRevokedAt = time.Time{}
+	return []any{"group_id", id, "term", g.native.Term, "leader_id", g.native.LeaderID,
+		"config_index", g.native.ConfigurationIndex, "generation", g.generation,
+		"session_generation", g.sessionGeneration, "closed_for", elapsed}
+}
+
 func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
+	var reopened []any
 	retire, err := func() (func(), error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -58,6 +85,8 @@ func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
 			return nil, nil
 		}
 		if stage == g.peerStage {
+			// Permission can recover between refreshes without a peer downgrade.
+			reopened = g.takeReopenLog(id)
 			return nil, nil
 		}
 		next := g.sessionGeneration + 1
@@ -70,11 +99,17 @@ func (a *Arbiter) PublishStage(id uint64, publish Publisher) error {
 			a.invalidateLocked(id)
 			return retire, errors.WithStack(err)
 		}
+		// The stage changed, so a previously published DataReady is ending.
+		g.noteDataRevocation()
 		g.sessionGeneration, g.peerStage = next, stage
+		reopened = g.takeReopenLog(id)
 		return retire, nil
 	}()
 	if retire != nil {
 		retire()
+	}
+	if reopened != nil {
+		slog.Info("protected data admission republished", reopened...)
 	}
 	return err
 }

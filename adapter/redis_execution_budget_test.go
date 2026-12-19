@@ -3,10 +3,64 @@ package adapter
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/redcon"
 )
+
+func TestRedisExecutionBudgetBoundedHandoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := &redisProtectedExecutionBudget{limit: 1}
+		require.True(t, b.acquire())
+		results := make(chan int, redisExecutionWaitLimit)
+		for i := range redisExecutionWaitLimit {
+			go func() {
+				if b.acquireOrdinary(t.Context()) {
+					results <- i
+				}
+			}()
+			synctest.Wait()
+		}
+		start := time.Now()
+		require.False(t, b.acquireOrdinary(t.Context()))
+		require.Zero(t, time.Since(start), "full queue rejects immediately")
+		for i := range redisExecutionWaitLimit {
+			b.release()
+			require.False(t, b.acquire(), "new arrivals cannot steal the reserved slot")
+			require.Equal(t, i, <-results)
+		}
+		b.release()
+		require.Zero(t, b.used)
+		require.Equal(t, 1, b.peak)
+	})
+}
+
+func TestRedisExecutionBudgetWithdrawsWaiters(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := &redisProtectedExecutionBudget{limit: 1}
+		require.True(t, b.acquire())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		got := make(chan bool, 1)
+		go func() { got <- b.acquireOrdinary(ctx) }()
+		synctest.Wait()
+		cancel()
+		b.release()
+		require.False(t, <-got)
+		require.Empty(t, b.waiters)
+		require.True(t, b.acquire())
+		start := time.Now()
+		require.False(t, b.acquireOrdinary(t.Context()))
+		require.Equal(t, redisExecutionWaitTimeout, time.Since(start))
+		require.Empty(t, b.waiters)
+		b.release()
+		require.Zero(t, b.used)
+	})
+}
 
 func TestRedisExecutionBudgetRetainsThroughJoinAndPanic(t *testing.T) {
 	t.Parallel()

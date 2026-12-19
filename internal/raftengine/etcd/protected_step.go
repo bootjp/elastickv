@@ -12,9 +12,15 @@ import (
 type protectedStep struct {
 	message raftpb.Message
 	receipt *peersession.Receipt
+	// Scheduling hint only. Step still verifies the original signed bytes.
+	emptySignedContext bool
 }
 
-func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, receipt *peersession.Receipt) error {
+func (frame mvccPeerWireContext) hasEmptySignedContext() bool {
+	return len(frame.Signature) != 0 && len(frame.RaftContext) == 0 && !frame.carriesPromotion()
+}
+
+func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, receipt *peersession.Receipt, frame mvccPeerWireContext) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
@@ -25,7 +31,8 @@ func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, r
 	if isInboundPriorityMsg(msg.GetType()) {
 		queue = e.protectedPriorityStepCh
 	}
-	request := protectedStep{message: msg, receipt: receipt}
+	request := protectedStep{message: msg, receipt: receipt,
+		emptySignedContext: frame.hasEmptySignedContext()}
 	select {
 	case queue <- request:
 		return nil
@@ -45,7 +52,7 @@ func (e *Engine) enqueueProtectedStep(ctx context.Context, msg raftpb.Message, r
 	}
 }
 
-func (e *Engine) handleProtectedStep(request protectedStep) {
+func (e *Engine) handleProtectedStep(request protectedStep) bool {
 	// The apply loop owns Step and invalidation ordering. The RPC may already
 	// have completed; retain session generation, not the RPC's short lifetime.
 	operation := raftengine.NativePeerStep
@@ -53,7 +60,7 @@ func (e *Engine) handleProtectedStep(request protectedStep) {
 		operation = raftengine.NativeLearnerCatchupStep
 	}
 	nativeRequest := &raftengine.NativeRequest{Operation: operation, SessionGeneration: request.receipt.LocalGeneration()}
-	e.handleStepWithAdmission(request.message, nativeRequest, func(action func() error) error {
+	return e.handleStepWithAdmission(request.message, nativeRequest, func(action func() error) error {
 		return request.receipt.WithAdmission(context.Background(), action)
 	})
 }

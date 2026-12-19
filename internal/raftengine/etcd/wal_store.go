@@ -1321,6 +1321,10 @@ func publishLocalSnapshot(storage localSnapshotPublisher, snapshot *raftpb.Snaps
 	if _, err := publishLocalSnapshotDescriptor(storage, snapshot); err != nil {
 		return errors.WithStack(err)
 	}
+	return compactSnapshotLog(storage, index)
+}
+
+func compactSnapshotLog(storage localSnapshotPublisher, index uint64) error {
 	if err := storage.Compact(index); err != nil && !errors.Is(err, etcdraft.ErrCompacted) {
 		return errors.WithStack(err)
 	}

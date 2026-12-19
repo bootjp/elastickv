@@ -341,6 +341,23 @@ type ReverseKeyRowScanner interface {
 	ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error)
 }
 
+// VersionedValueReader reads a live record and its commit timestamp together.
+type VersionedValueReader interface {
+	GetVersionAt(ctx context.Context, key []byte, ts uint64) (VersionedValue, error)
+}
+
+// GetVersionAt returns the live record visible at ts. A local engine also
+// returns its absolute expiry. Missing, expired and deleted records return
+// ErrKeyNotFound.
+func GetVersionAt(ctx context.Context, st MVCCStore, key []byte, ts uint64) (VersionedValue, error) {
+	reader, ok := st.(VersionedValueReader)
+	if !ok {
+		return VersionedValue{}, ErrNotSupported
+	}
+	record, err := reader.GetVersionAt(ctx, key, ts)
+	return record, errors.WithStack(err)
+}
+
 // MVCCStore extends Store with multi-version concurrency control helpers.
 // The interface is timestamp-explicit; callers must supply the snapshot or
 // commit timestamp for every operation.

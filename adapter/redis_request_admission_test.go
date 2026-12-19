@@ -12,6 +12,8 @@ import (
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/redcon"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type redisOwnershipTestKey struct{}
@@ -136,6 +138,38 @@ func TestRedisRequestAdmissionHashReads(t *testing.T) {
 			require.Positive(t, reads)
 			require.Equal(t, want, c.raw.String())
 			require.Empty(t, c.writes)
+		})
+	}
+}
+
+type admissionPhaseRecorder struct {
+	monitoring.RedisRequestObserver
+	phases []string
+}
+
+func (r *admissionPhaseRecorder) ObserveRedisAdmissionFailure(command string, phase monitoring.RedisAdmissionPhase) {
+	r.phases = append(r.phases, command+":"+string(phase))
+}
+
+func TestRedisAdmissionFailurePhase(t *testing.T) {
+	require.Equal(t, monitoring.RedisAdmissionGate, admissionStartPhase(status.Error(codes.Unavailable, "gate closed")))
+	require.Equal(t, monitoring.RedisAdmissionBegin, admissionStartPhase(errors.New("closed")))
+	for _, phase := range []monitoring.RedisAdmissionPhase{
+		monitoring.RedisAdmissionValidate,
+		monitoring.RedisAdmissionResult,
+		monitoring.RedisAdmissionFinish,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			owner := &redisTestOwnership{ctx: t.Context()}
+			owner.revoked.Store(phase == monitoring.RedisAdmissionValidate)
+			owner.onFinish = func() { owner.revoked.Store(true) }
+			s := redisOwnedTestServer(owner)
+			rec := &admissionPhaseRecorder{RedisRequestObserver: monitoring.NewRegistry("node", "addr").RedisObserver()}
+			s.requestObserver = rec
+			s.dispatchCommand(&redisOwnedTestConn{}, cmdGet, func(redcon.Conn, redcon.Command) {
+				owner.revoked.Store(phase == monitoring.RedisAdmissionResult)
+			}, redcon.Command{Args: [][]byte{[]byte(cmdGet), []byte("key")}}, time.Now())
+			require.Equal(t, []string{cmdGet + ":" + string(phase)}, rec.phases)
 		})
 	}
 }
