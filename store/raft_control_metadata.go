@@ -104,6 +104,12 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+	if bytes.Equal(key, []byte(migrationDrainInventoryKey)) && ctx.Value(migrationDrainStageKey{}) != true {
+		return nil, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires typed Raft publication")
+	}
+	if (bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey) && ctx.Value(v4MetadataScope{}) != true {
+		return nil, errors.WithStack(ErrRaftControlScopeRequired)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -132,6 +138,10 @@ func validateControlVersionKey(key []byte, timestamp uint64) error {
 	return nil
 }
 
+// preEntryControlRead selects published metadata while retaining the entry's
+// scope checks. Ordinary control reads see mutations staged by the callback.
+type preEntryControlRead struct{}
+
 func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
 	physical, err := raftControlKey(key)
 	if err != nil {
@@ -150,7 +160,9 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 		if s.db != scope.db {
 			return nil, scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 		}
-		reader = scope.batch
+		if ctx.Value(preEntryControlRead{}) != true {
+			reader = scope.batch
+		}
 	}
 	value, closer, err := reader.Get(s.keys.meta(physical))
 	if errors.Is(err, pebble.ErrNotFound) {
@@ -219,6 +231,9 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 		return scope.fail(errors.WithStack(ErrRaftEntryStoreSwapped))
 	}
 	physical = s.keys.meta(physical)
+	if err := scope.v4Measured.replace(scope, physical, key, value, remove); err != nil {
+		return scope.fail(err)
+	}
 	if remove {
 		err = scope.batch.Delete(physical, nil)
 	} else {
@@ -242,12 +257,20 @@ func (s *mvccStore) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]
 		if scope.failed != nil {
 			return nil, scope.failed
 		}
-		value, err := scope.staged.ReadRaftControlMetadata(ctx, key)
+		reader := scope.staged
+		if ctx.Value(preEntryControlRead{}) == true {
+			reader = s
+		}
+		value, err := reader.readControlMetadata(ctx, key)
 		if err != nil && !errors.Is(err, ErrKeyNotFound) {
 			return nil, scope.fail(err)
 		}
 		return value, err
 	}
+	return s.readControlMetadata(ctx, key)
+}
+
+func (s *mvccStore) readControlMetadata(ctx context.Context, key []byte) ([]byte, error) {
 	if _, err := raftControlKey(key); err != nil {
 		return nil, err
 	}

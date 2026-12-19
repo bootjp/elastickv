@@ -232,6 +232,9 @@ func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidat
 	if scope == nil || scope.controlOnly || scope.appliedIndex == 0 {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
+	if err := scope.beginDataOperation(); err != nil {
+		return err
+	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if err := s.requireOpenDBLocked(); err != nil {

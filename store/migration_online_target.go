@@ -34,10 +34,15 @@ func ReadOnlineMigrationTarget(ctx context.Context, st MVCCStore, job uint64) (O
 	if err := readOnlineJSON(ctx, metadata, onlineMigrationKey("target", job, 0), &target); err != nil {
 		return target, err
 	}
-	if !validOnlineSessionIdentity(target.Source, job) || target.ConfigurationIndex == 0 || target.Sequence > onlineMigrationMaxFrames || target.LastSourceIndex < target.Source.StartIndex {
+	if !validOnlineMigrationTarget(target, job) {
 		return target, errors.WithStack(ErrMigrationCaptureCorrupt)
 	}
 	return target, nil
+}
+
+func validOnlineMigrationTarget(target OnlineMigrationTarget, job uint64) bool {
+	return validOnlineSessionIdentity(target.Source, job) && target.ConfigurationIndex != 0 &&
+		target.Sequence <= onlineMigrationMaxFrames && target.LastSourceIndex >= target.Source.StartIndex
 }
 
 // PrepareOnlineMigrationTarget requires the caller's indexed transaction and
@@ -295,6 +300,7 @@ func (s *pebbleStore) stageOnlineMigrationCleanup(batch *pebble.Batch, job, inde
 		if err != nil {
 			return false, err
 		}
+		prefix = s.keys.meta(prefix)
 		if err := batch.DeleteRange(prefix, PrefixScanEnd(prefix), nil); err != nil {
 			return false, errors.WithStack(err)
 		}

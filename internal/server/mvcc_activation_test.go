@@ -156,3 +156,72 @@ func readyMVCCActivationEncryption(t *testing.T) (*clusterbootstrap.BootstrapDom
 	require.NoError(t, domain.Admission.PublishEncryption(ticket, raftbootstrap.Digest{1}))
 	return domain, fixture
 }
+
+func TestRouteScopedActivationApprovals(t *testing.T) {
+	conf := raftengine.NativeConfiguration{Index: 7, Voters: []uint64{1, 2}, Learners: []uint64{3},
+		Members: []raftengine.NativeConfigurationMember{{ID: 1, Address: "a"}, {ID: 2, Address: "b"}, {ID: 3, Address: "c"}}}
+	trust := mvccActivationTrust{Group: 2, Lineage: [16]byte{1}, Members: map[uint64][]byte{}}
+	logical := store.MVCCActivation{Group: trust.Group, Lineage: trust.Lineage, Index: 6, Term: 2, ConfigurationIndex: 4, EntryDigest: [32]byte{3}}
+	cmd := kv.RouteScopedMigrationActivation{Group: 2, Lineage: trust.Lineage, Configuration: conf, Attempt: [32]byte{9},
+		DrainFence: [32]byte{2}, LogicalActivation: logical, Manifest: kv.RouteScopedMigrationManifest()}
+	unsigned, err := kv.MarshalRouteScopedMigrationActivation(cmd)
+	require.NoError(t, err)
+	var approvals []mvccActivationApproval
+	for _, member := range conf.Members {
+		pub, key, err := ed25519.GenerateKey(nil)
+		require.NoError(t, err)
+		trust.Members[member.ID] = pub
+		approvals = append(approvals, mvccActivationApproval{Member: member.ID, Signature: ed25519.Sign(key, routeScopedActivationStatement(unsigned, member.ID))})
+	}
+	cmd.Authorization, err = json.Marshal(approvals)
+	require.NoError(t, err)
+	frame, err := kv.MarshalRouteScopedMigrationActivation(cmd)
+	require.NoError(t, err)
+	decoded, err := kv.DecodeRouteScopedMigrationActivation(frame)
+	require.NoError(t, err)
+	require.NoError(t, trust.verifyRouteScopedApprovals(decoded, conf, cmd.Attempt, logical))
+	_, err = kv.DecodeRouteScopedMigrationActivation(append(frame, ' '))
+	require.ErrorIs(t, err, kv.ErrMVCCActivationUnauthorized)
+	for i := range approvals {
+		partial := cmd
+		remaining := append([]mvccActivationApproval{}, approvals[:i]...)
+		partial.Authorization, err = json.Marshal(append(remaining, approvals[i+1:]...))
+		require.NoError(t, err)
+		require.ErrorIs(t, trust.verifyRouteScopedApprovals(partial, conf, cmd.Attempt, logical), kv.ErrMVCCActivationUnauthorized)
+	}
+	for name, mutate := range map[string]func(*kv.RouteScopedMigrationActivation){
+		"group":               func(c *kv.RouteScopedMigrationActivation) { c.Group++ },
+		"lineage":             func(c *kv.RouteScopedMigrationActivation) { c.Lineage[1]++ },
+		"attempt":             func(c *kv.RouteScopedMigrationActivation) { c.Attempt[1]++ },
+		"drain fence":         func(c *kv.RouteScopedMigrationActivation) { c.DrainFence[1]++ },
+		"missing drain fence": func(c *kv.RouteScopedMigrationActivation) { c.DrainFence = [32]byte{} },
+		"manifest":            func(c *kv.RouteScopedMigrationActivation) { c.Manifest[1]++ },
+		"configuration":       func(c *kv.RouteScopedMigrationActivation) { c.Configuration.Index++ },
+		"joint":               func(c *kv.RouteScopedMigrationActivation) { c.Configuration.VotersOutgoing = []uint64{1} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := cmd
+			mutate(&changed)
+			require.ErrorIs(t, trust.verifyRouteScopedApprovals(changed, changed.Configuration, changed.Attempt, changed.LogicalActivation), kv.ErrMVCCActivationUnauthorized)
+		})
+	}
+	for name, change := range map[string]func(*store.MVCCActivation){
+		"group":         func(a *store.MVCCActivation) { a.Group++ },
+		"lineage":       func(a *store.MVCCActivation) { a.Lineage[0]++ },
+		"index":         func(a *store.MVCCActivation) { a.Index++ },
+		"term":          func(a *store.MVCCActivation) { a.Term++ },
+		"configuration": func(a *store.MVCCActivation) { a.ConfigurationIndex++ },
+		"digest":        func(a *store.MVCCActivation) { a.EntryDigest[0]++ },
+	} {
+		t.Run("predecessor/"+name, func(t *testing.T) {
+			changed := cmd
+			change(&changed.LogicalActivation)
+			require.ErrorIs(t, trust.verifyRouteScopedApprovals(cmd, conf, cmd.Attempt, changed.LogicalActivation), kv.ErrMVCCActivationUnauthorized)
+			require.ErrorIs(t, trust.verifyRouteScopedApprovals(changed, conf, cmd.Attempt, changed.LogicalActivation), kv.ErrMVCCActivationUnauthorized)
+		})
+	}
+	require.ErrorIs(t, trust.verifyRouteScopedApprovals(cmd, conf, [32]byte{2}, logical), kv.ErrMVCCActivationUnauthorized)
+	stale := conf
+	stale.Index++
+	require.ErrorIs(t, trust.verifyRouteScopedApprovals(cmd, stale, cmd.Attempt, logical), kv.ErrMVCCActivationUnauthorized)
+}

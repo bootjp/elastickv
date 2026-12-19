@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 
 	"github.com/bootjp/elastickv/internal/fskeys"
@@ -61,6 +62,7 @@ const (
 	MigrationFamilyFilesystemUsage
 	MigrationFamilyDynamoSnapshotSeal
 	MigrationFamilyS3BucketCleanup
+	MigrationFamilyS3MigrationIntent
 )
 
 const (
@@ -261,6 +263,10 @@ var migrationInternalFamilyPrefixes = [][]byte{
 	fskeys.UsageRouteAllPrefix(),
 }
 
+const migrationV4CommitFenceKey = migrationTxnMetaPrefix + "commit_ts_fence/enabled"
+
+var migrationV4ExactKeys = append([][]byte{[]byte(migrationV4CommitFenceKey)}, migrationInternalExactKeys...)
+
 var migrationInternalExactKeys = [][]byte{
 	[]byte(migrationTxnBackupTimestampFloorKey),
 	[]byte(migrationTxnPrepareEvidenceEnabledKey),
@@ -280,6 +286,129 @@ type MigrationBracket struct {
 	DrainOnly             bool
 	RequiresRouteKeyCheck bool
 	RequiresDecodedS3     bool
+	// V4 also exports publicly writable suffixes of the modern delta prefix.
+	includeRawListDelta bool
+	excludeCommitFence  bool
+	ownerOnlyS3         bool
+}
+
+func (b MigrationBracket) Clone() MigrationBracket {
+	b.Start, b.End = bytes.Clone(b.Start), bytes.Clone(b.End)
+	if b.ExcludePrefixes != nil {
+		b.ExcludePrefixes = cloneByteSlices(b.ExcludePrefixes)
+	}
+	return b
+}
+
+// MigrationV4Disposition is part of the catalog split protocol. Only export
+// entries have page streams. Drain and resolver exclusions remain in the
+// manifest even when no data exists in the physical interval.
+type MigrationV4Disposition byte
+
+const (
+	MigrationV4Export MigrationV4Disposition = iota + 1
+	MigrationV4DrainedLocks
+	MigrationV4ResolverExcluded
+)
+
+type MigrationV4ManifestEntry struct {
+	MigrationBracket
+	Disposition MigrationV4Disposition
+}
+
+// MigrationV4Manifest keeps planner order, including the lock bracket.
+// Accessors return detached entries so neither participant can mutate it.
+type MigrationV4Manifest struct {
+	entries []MigrationV4ManifestEntry
+	digest  [sha256.Size]byte
+}
+
+func (m MigrationV4Manifest) Digest() [sha256.Size]byte { return m.digest }
+
+func (m MigrationV4Manifest) Entries() []MigrationV4ManifestEntry {
+	out := make([]MigrationV4ManifestEntry, len(m.entries))
+	for i, entry := range m.entries {
+		entry.MigrationBracket = entry.Clone()
+		out[i] = entry
+	}
+	return out
+}
+
+func PlanMigrationV4Manifest(routeStart, routeEnd []byte) (MigrationV4Manifest, error) {
+	if err := ValidateSplitMigrationRouteRange(routeStart, routeEnd); err != nil {
+		return MigrationV4Manifest{}, err
+	}
+	plan, err := PlanMigrationBrackets(routeStart, routeEnd)
+	if err != nil {
+		return MigrationV4Manifest{}, err
+	}
+	m := MigrationV4Manifest{}
+	// V4 checkpoints include object recovery state. Keep the persisted
+	// export and cleanup indexes of earlier migration protocols intact.
+	intent := []byte(s3keys.MigrationIntentPrefix)
+	plan[0].ExcludePrefixes = append(plan[0].ExcludePrefixes, intent)
+	plan = append(plan, MigrationBracket{
+		BracketID: uint64(MigrationFamilyS3MigrationIntent), Family: MigrationFamilyS3MigrationIntent,
+		Start: intent, End: prefixScanEnd(intent), RequiresRouteKeyCheck: true,
+	}, dynamoSealBracket())
+	// Version the implicit selector semantics (including decoded bucket
+	// ownership, value-aware alias selection and wrapped SQS exclusion).
+	data := []byte("migration/v4/catalog-split-manifest/3\x00")
+	field := func(v []byte) {
+		data = binary.AppendUvarint(data, uint64(len(v)))
+		data = append(data, v...)
+	}
+	field(routeStart)
+	field(routeEnd)
+	for _, list := range [][][]byte{migrationInternalFamilyPrefixes, migrationV4ExactKeys} {
+		data = binary.AppendUvarint(data, uint64(len(list)))
+		for _, key := range list {
+			field(key)
+		}
+	}
+	data = binary.AppendUvarint(data, uint64(len(plan)))
+	for _, b := range plan {
+		b.includeRawListDelta = b.Family == MigrationFamilyListMetaDelta
+		b.excludeCommitFence = b.Family == MigrationFamilyTxnMeta
+		if b.excludeCommitFence {
+			// Bind the exclusion of this replica-local index into the manifest digest.
+			b.ExcludePrefixes = append(b.ExcludePrefixes, []byte(store.RedisKeyIndexPrefix))
+		}
+		b.ownerOnlyS3 = b.RequiresDecodedS3
+		disposition := migrationV4Disposition(b.Family)
+		m.entries = append(m.entries, MigrationV4ManifestEntry{b, disposition})
+		data = binary.BigEndian.AppendUint64(data, b.BracketID)
+		data = binary.BigEndian.AppendUint32(data, b.Family)
+		data = append(data, byte(disposition))
+		field(b.Start)
+		field(b.End)
+		for _, flag := range []bool{b.ExcludeKnownInternal, b.DrainOnly, b.RequiresRouteKeyCheck, b.RequiresDecodedS3, b.includeRawListDelta} {
+			if flag {
+				data = append(data, 1)
+			} else {
+				data = append(data, 0)
+			}
+		}
+		data = binary.AppendUvarint(data, uint64(len(b.ExcludePrefixes)))
+		for _, prefix := range b.ExcludePrefixes {
+			field(prefix)
+		}
+	}
+	m.digest = sha256.Sum256(data)
+	return m, nil
+}
+
+func migrationV4Disposition(family uint32) MigrationV4Disposition {
+	switch family {
+	case MigrationFamilyTxnLock:
+		return MigrationV4DrainedLocks
+	case MigrationFamilySQSPartitionedMessageData, MigrationFamilySQSPartitionedMessageVisibility,
+		MigrationFamilySQSPartitionedMessageDedup, MigrationFamilySQSPartitionedMessageGroup,
+		MigrationFamilySQSPartitionedMessageByAge:
+		return MigrationV4ResolverExcluded
+	default:
+		return MigrationV4Export
+	}
 }
 
 // PlanMigrationBrackets returns the full M2 migration plan, including the
@@ -330,11 +459,15 @@ func PlanCleanupBrackets(routeStart, routeEnd []byte) ([]MigrationBracket, error
 	if err != nil {
 		return nil, err
 	}
+	return append(brackets, dynamoSealBracket()), nil
+}
+
+func dynamoSealBracket() MigrationBracket {
 	start := []byte(migrationDynamoSealPrefix)
-	return append(brackets, MigrationBracket{
+	return MigrationBracket{
 		BracketID: uint64(MigrationFamilyDynamoSnapshotSeal), Family: MigrationFamilyDynamoSnapshotSeal,
 		Start: start, End: prefixScanEnd(start), RequiresRouteKeyCheck: true,
-	}), nil
+	}
 }
 
 // SplitJobBracketProgressForPlan creates durable per-bracket resume state for
@@ -358,7 +491,11 @@ func SplitJobBracketProgressForPlan(brackets []MigrationBracket, phase SplitJobE
 // interval after applying bracket-local exclusions. Route ownership still
 // requires the caller's RouteKeyFilter for every bracket.
 func (b MigrationBracket) ContainsRawKey(rawKey []byte) bool {
-	if store.IsReplicatedControlKey(rawKey) || hasAnyExactKey(rawKey, migrationInternalExactKeys) {
+	exactKeys := migrationInternalExactKeys
+	if b.excludeCommitFence {
+		exactKeys = migrationV4ExactKeys
+	}
+	if store.IsReplicatedControlKey(rawKey) || hasAnyExactKey(rawKey, exactKeys) {
 		return false
 	}
 	if bytes.Compare(rawKey, b.Start) < 0 {
@@ -420,7 +557,7 @@ func (b MigrationBracket) containsLegacyListMetaDeltaRoute(rawKey, value, routeS
 func (b MigrationBracket) containsFamilyShape(rawKey []byte) bool {
 	switch b.Family {
 	case MigrationFamilyListMetaDelta:
-		return store.ExtractListUserKeyFromDelta(rawKey) != nil
+		return b.includeRawListDelta || store.ExtractListUserKeyFromDelta(rawKey) != nil
 	case MigrationFamilyLegacyListMetaDelta:
 		return store.ExtractLegacyListUserKeyFromDelta(rawKey) != nil
 	case MigrationFamilyListMeta:
@@ -469,6 +606,9 @@ func MigrationStagedDataKeyParts(key []byte) (uint64, []byte, bool) {
 }
 
 func (b MigrationBracket) containsDecodedS3Route(rawKey, routeStart, routeEnd []byte) bool {
+	if b.ownerOnlyS3 {
+		return b.ContainsS3BucketOwner(rawKey, routeStart, routeEnd)
+	}
 	bucket, ok := b.decodedS3Bucket(rawKey)
 	if !ok {
 		return false
@@ -477,6 +617,13 @@ func (b MigrationBracket) containsDecodedS3Route(rawKey, routeStart, routeEnd []
 		return true
 	}
 	return S3BucketAuxiliaryRouteSelected(bucket, routeStart, routeEnd)
+}
+
+// ContainsS3BucketOwner checks only the decoded bucket owner for a V4
+// auxiliary bracket. Earlier protocols also accept the physical interval.
+func (b MigrationBracket) ContainsS3BucketOwner(rawKey, routeStart, routeEnd []byte) bool {
+	bucket, ok := b.decodedS3Bucket(rawKey)
+	return ok && S3BucketAuxiliaryRouteSelected(bucket, routeStart, routeEnd)
 }
 
 // S3BucketAuxiliaryRouteSelected reports whether the slice [routeStart,routeEnd)

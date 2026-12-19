@@ -39,12 +39,13 @@ func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
 }
 
 type kvFSM struct {
-	mvccStartupVerifier      MVCCStartupVerifier
-	mvccStartupReplay        *mvccStartupReplay
-	mvccActivationAuthorizer MVCCActivationAuthorizer
-	mvccLearnerAuthorizer    MVCCLearnerCompletionAuthorizer
-	store                    store.MVCCStore
-	log                      *slog.Logger
+	mvccStartupVerifier       MVCCStartupVerifier
+	mvccStartupReplay         *mvccStartupReplay
+	mvccActivationAuthorizer  MVCCActivationAuthorizer
+	routeActivationAuthorizer RouteActivationAuthorizer
+	mvccLearnerAuthorizer     MVCCLearnerCompletionAuthorizer
+	store                     store.MVCCStore
+	log                       *slog.Logger
 	// Set only by the replicated protocol activation, never by a process flag.
 	ttlInlineCapability         atomic.Bool
 	ttlInlineCapabilityRecorded atomic.Bool
@@ -467,7 +468,13 @@ func (f *kvFSM) apply(data []byte) any {
 	if f.backupFloorLoadErr != nil {
 		return haltErr(errors.Wrap(errors.Mark(f.backupFloorLoadErr, ErrBackupApply), "kv/fsm: load backup timestamp floor"))
 	}
-	ctx := store.WithReplicatedApply(context.TODO())
+	return f.applyReplicatedFrame(store.WithReplicatedApply(context.TODO()), data)
+}
+
+func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
+	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return f.applyRouteScopedMigrationActivation(ctx, data)
+	}
 	if raftengine.IsVersionCASRaftPayload(data) {
 		return f.applyVersionCASFrame(ctx, data)
 	}

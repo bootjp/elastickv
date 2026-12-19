@@ -72,10 +72,13 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
-	store        *pebbleStore
-	db           *pebble.DB
-	batch        *pebble.Batch
-	appliedIndex uint64
+	v4Measured       v4MeasuredUsage
+	drainPublication bool
+	closed           bool
+	store            *pebbleStore
+	db               *pebble.DB
+	batch            *pebble.Batch
+	appliedIndex     uint64
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
 	minStagedTS           uint64 // lowest timestamp that could become visible before sync
@@ -89,6 +92,7 @@ type raftEntryScope struct {
 	// something, so an entry whose every request failed validation commits
 	// nothing, as the per-request path does.
 	touched             bool
+	dataAttempted       bool // includes no-ops and per-request verdicts
 	dataTouched         bool
 	forceSync           bool
 	mvccActivationIndex uint64
@@ -99,6 +103,14 @@ type raftEntryScope struct {
 	// and the commit return it, so a partially staged request can never
 	// land.
 	failed error
+}
+
+func (s *pebbleStore) beginFenceGC(ctx context.Context) (*raftEntryScope, error) {
+	scope := s.raftEntryScopeFrom(ctx)
+	if scope == nil || scope.appliedIndex == 0 || scope.controlOnly {
+		return nil, errors.WithStack(ErrRaftControlScopeRequired)
+	}
+	return scope, scope.beginDataOperation()
 }
 
 func (s *pebbleStore) raftEntryScopeFrom(ctx context.Context) *raftEntryScope {
@@ -158,13 +170,24 @@ func (sc *raftEntryScope) checkIndex(appliedIndex uint64) error {
 }
 
 func (sc *raftEntryScope) checkDataIndex(index uint64) error {
+	if err := sc.beginDataOperation(); err != nil {
+		return err
+	}
+	return sc.checkIndex(index)
+}
+
+func (sc *raftEntryScope) beginDataOperation() error {
 	if sc.failed != nil {
 		return sc.failed
 	}
 	if sc.controlOnly {
 		return sc.fail(errors.Wrap(ErrNotSupported, "data mutation in journal-only scope"))
 	}
-	return sc.checkIndex(index)
+	if sc.drainPublication {
+		return sc.fail(errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires a dedicated Raft entry"))
+	}
+	sc.dataAttempted = true
+	return nil
 }
 
 // ApplyRaftEntry implements RaftEntryApplier. It holds applyMu from before
@@ -208,6 +231,7 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	}
 	scope.controlOnly = controlOnly
 	defer func() { _ = scope.batch.Close() }()
+	defer func() { scope.closed = true }()
 
 	if err := fn(context.WithValue(ctx, raftEntryScopeKey{}, scope)); err != nil {
 		return err
@@ -218,7 +242,12 @@ func (s *pebbleStore) applyRaftEntry(ctx context.Context, appliedIndex uint64, c
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	return s.commitRaftEntryScope(scope)
+	if err := s.commitRaftEntryScope(scope); err != nil {
+		s.v4Measured = v4MeasuredUsage{}
+		return err
+	}
+	s.v4Measured = scope.v4Measured
+	return nil
 }
 
 func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, error) {
@@ -228,6 +257,7 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 		return nil, err
 	}
 	return &raftEntryScope{
+		v4Measured:   s.v4Measured,
 		store:        s,
 		db:           s.db,
 		batch:        s.db.NewIndexedBatch(),
@@ -240,6 +270,9 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 // The in-memory lastCommitTS advances only after the commit, as it does on
 // the per-request path, so no reader sees a watermark above durable state.
 func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
+	if scope.drainPublication && scope.batch.Count() != 1 {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires a dedicated Raft entry")
+	}
 	if !scope.touched {
 		return nil
 	}
@@ -258,7 +291,10 @@ func (s *pebbleStore) commitRaftEntryScope(scope *raftEntryScope) error {
 	if scope.canCommitWithoutMetadataLock(watermark) {
 		return s.commitIndexedRaftDataBatch(scope.batch, s.raftApplyWriteOpts(), max(watermark, scope.maxAdvertisedCommitTS), scope.appliedIndex)
 	}
+	return s.commitRaftEntryWithMetadata(scope)
+}
 
+func (s *pebbleStore) commitRaftEntryWithMetadata(scope *raftEntryScope) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	newLastTS := s.lastCommitTS
@@ -391,11 +427,8 @@ func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, s
 	if scope.capture != nil {
 		return scope.fail(errors.WithStack(ErrNotSupported))
 	}
-	if scope.failed != nil {
-		return scope.failed
-	}
-	if scope.controlOnly {
-		return scope.fail(errors.Wrap(ErrNotSupported, "data mutation in journal-only scope"))
+	if err := scope.beginDataOperation(); err != nil {
+		return err
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
@@ -448,14 +481,11 @@ func (sc *raftEntryScope) failUnlessVerdict(err error) error {
 // after a per-request commit; the iterator does not observe the tombstones
 // this call stages, which matches the DB iterator of the per-request path.
 func (s *pebbleStore) stagePrefixDeletesInRaftEntry(scope *raftEntryScope, deletes []PrefixDelete, commitTS, appliedIndex uint64) error {
-	if scope.controlOnly {
-		return scope.fail(errors.Wrap(ErrNotSupported, "prefix delete in journal-only scope"))
+	if err := scope.beginDataOperation(); err != nil {
+		return err
 	}
 	if len(deletes) == 0 {
 		return nil
-	}
-	if scope.failed != nil {
-		return scope.failed
 	}
 	if err := scope.checkIndex(appliedIndex); err != nil {
 		return err

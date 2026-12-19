@@ -651,3 +651,121 @@ message GetTTLInlineCapabilityResponse {
   bool supported = 11;
   bytes challenge = 12;
 }
+
+// Reserved for the fenced migration protocol. Registration and admission require
+// both groups' activation and independent verification of the job authority.
+service MigrationV4 {
+  rpc OpenJob(MigrationV4AuthenticatedHeader) returns (MigrationV4HeaderAck) {}
+  rpc StagePage(MigrationV4Page) returns (MigrationV4PageAck) {}
+  rpc SealBracket(MigrationV4Seal) returns (MigrationV4SealAck) {}
+  rpc RetireSourceBracket(MigrationV4RetireSourceBracketRequest) returns (MigrationV4RetireSourceBracketResult) {}
+}
+
+// SHA-256 digests below cover deterministic protobuf encodings. V4 accepts
+// only the canonical encoding with known fields, selected by the method path.
+message MigrationV4AuthenticatedHeader {
+  MigrationV4JobHeader header = 101;
+  // Opaque proof over the canonical header. The application verifies its
+  // signer, scope and freshness against the replicated authority.
+  bytes authority_proof = 102;
+}
+
+message MigrationV4JobHeader {
+  uint64 job_id = 111;
+  uint64 source_group_id = 112;
+  bytes source_lineage = 113;
+  uint64 target_group_id = 114;
+  bytes target_lineage = 115;
+  string ownership_generation = 116;
+  bytes descriptor_digest = 117;
+  uint64 source_configuration_index = 118;
+  uint64 target_configuration_index = 119;
+  uint64 bracket_id = 120;
+  // Half-open intervals. Empty end means unbounded.
+  bytes route_start = 121;
+  bytes route_end = 122;
+  bytes physical_start = 123;
+  bytes physical_end = 124;
+  bytes source_hold_id = 125;
+  bytes target_hold_id = 126;
+  uint64 history_floor = 127;
+  uint64 fenced_cut = 128;
+}
+
+message MigrationV4HeaderAck {
+  bytes header_digest = 131;
+}
+
+// Last examined logical position, including skipped versions.
+message MigrationV4Cursor {
+  bytes raw_key = 141;
+  uint64 original_ts = 142;
+}
+
+enum MigrationV4EventKind {
+  MIGRATION_V4_EVENT_KIND_UNSPECIFIED = 0;
+  MIGRATION_V4_EVENT_KIND_VALUE = 1;
+  MIGRATION_V4_EVENT_KIND_DELETE = 2;
+  MIGRATION_V4_EVENT_KIND_ABSENT = 3;
+}
+
+message MigrationV4Event {
+  bytes raw_key = 151;
+  uint64 original_ts = 152;
+  MigrationV4EventKind kind = 153;
+  // VALUE always carries payload presence, including an empty value.
+  optional bytes payload = 154;
+  uint64 expire_at = 155;
+}
+
+// Ascending raw keys, descending timestamps within a key.
+message MigrationV4Events {
+  repeated MigrationV4Event events = 161;
+}
+
+message MigrationV4Page {
+  bytes header_digest = 171;
+  uint64 sequence = 172; // One-based.
+  MigrationV4Cursor prior_cursor = 173; // Absent on the first page.
+  MigrationV4Cursor next_cursor = 174; // Absent exactly at range exhaustion.
+  bool terminal = 175;
+  bytes event_digest = 176; // SHA-256 of ordered_events.
+  MigrationV4Events ordered_events = 177; // Present even on empty pages.
+}
+
+message MigrationV4PageAck {
+  bytes header_digest = 181;
+  uint64 sequence = 182;
+  bytes page_digest = 183; // Binds the accepted cursors, terminal flag and events.
+}
+
+message MigrationV4Seal {
+  bytes header_digest = 191;
+  uint64 terminal_sequence = 192;
+  bytes range_end = 193; // Exclusive physical end from the header.
+  uint64 event_count = 194;
+  bytes stream_digest = 195; // SHA-256 of MigrationV4Events across all pages.
+}
+
+message MigrationV4SealAck {
+  bytes header_digest = 201;
+  bytes seal_digest = 202; // Digest of the seal recomputed by the target.
+}
+
+// References only. The ordered source receipt supplies the complete scope.
+message MigrationV4RetireSourceBracketRequest {
+  uint64 source_group_id = 211;
+  bytes source_lineage = 212;
+  uint64 job_id = 213;
+  uint64 bracket_id = 214;
+  bytes activation_digest = 215;
+  bytes manifest_digest = 216;
+  bytes header_digest = 217;
+  bytes receipt_digest = 218;
+}
+
+message MigrationV4RetireSourceBracketResult {
+  // Lowercase hexadecimal SHA-256 of the stable source bracket slot.
+  string retirement_id = 221;
+  uint64 epoch = 222;
+}
