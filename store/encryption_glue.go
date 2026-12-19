@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -52,6 +54,15 @@ func ProbeWriterRegistryRow(dir string, key []byte) (_ []byte, _ bool, err error
 	defer func() { err = errors.Join(err, lock.Close()) }()
 	if err := recoverPebbleRestoreBackupLocked(dir); err != nil {
 		return nil, false, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	if len(entries) == 0 {
+		// A fresh directory has no registry. The startup guard still
+		// requires a row once the storage envelope is active.
+		return nil, false, nil
 	}
 	format, err := detectPebbleKeyFormat(dir)
 	if err != nil {

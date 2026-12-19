@@ -374,6 +374,25 @@ func TestCheckEncryptionMembershipStartupGuardsBeforeEngine_DerivesPersistedPeer
 	}
 }
 
+func TestOfflineWriterRegistryEmptyStore(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fullNodeID := etcdraftengine.DeriveNodeID("n1")
+	reg := offlineWriterRegistry(dir)
+	if err := checkLocalEpochRollbackBeforeBump(reg, fullNodeID, testRegDEKID, 1, false); err != nil {
+		t.Fatalf("empty directory before cutover must allow startup: %v", err)
+	}
+	if err := checkLocalEpochRollbackBeforeBump(reg, fullNodeID, testRegDEKID, 1, true); !errors.Is(err, encryption.ErrLocalEpochRollback) {
+		t.Fatalf("empty directory after cutover must reject startup: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "000001.log"), []byte("incomplete database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkLocalEpochRollbackBeforeBump(reg, fullNodeID, testRegDEKID, 1, false); err == nil {
+		t.Fatal("incomplete database must reject startup")
+	}
+}
+
 func TestCheckLocalEpochRollbackBeforeBump_ForeignRowFailsPreCutover(t *testing.T) {
 	t.Parallel()
 	st, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "fsm.db"))
