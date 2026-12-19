@@ -501,11 +501,15 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 	return f.applyRaftDataRequests(ctx, data)
 }
 
-func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) (response any) {
+func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	return f.applyDecodedRaftData(ctx, data, reqs)
+}
+
+func (f *kvFSM) applyDecodedRaftData(ctx context.Context, data []byte, reqs []*pb.Request) (response any) {
 	if HasCASMutation(reqs) {
 		return haltErr(errors.Mark(errors.New("version CAS mutation outside its Raft frame"), ErrRaftEntryApply))
 	}

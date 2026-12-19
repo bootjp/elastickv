@@ -59,7 +59,7 @@ func DecodeGenerationOnePhaseRaftPayload(payload []byte) (*pb.Request, error) {
 }
 
 func (f *kvFSM) applyGenerationOnePhaseFrame(ctx context.Context, payload []byte) any {
-	_, err := DecodeGenerationOnePhaseRaftPayload(payload)
+	req, err := DecodeGenerationOnePhaseRaftPayload(payload)
 	if err != nil {
 		return haltErr(err)
 	}
@@ -71,7 +71,7 @@ func (f *kvFSM) applyGenerationOnePhaseFrame(ctx context.Context, payload []byte
 	if err != nil || policy.Identity != f.NativeGroupIdentity() {
 		return haltErr(errors.Join(errAppliedGenerationUnavailable, err))
 	}
-	return f.applyRaftDataRequests(context.WithValue(ctx, generationDataFrameKey{}, true), payload)
+	return f.applyDecodedRaftData(context.WithValue(ctx, generationDataFrameKey{}, true), payload, []*pb.Request{req})
 }
 
 func (f *kvFSM) validateGenerationOnePhaseProposal(ctx context.Context, group uint64, payload []byte, native *raftengine.NativeConfiguration) error {
