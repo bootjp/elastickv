@@ -5155,10 +5155,18 @@ type explicitPresenceBatch struct {
 }
 
 func (s *ShardStore) explicitPresenceBatches(groupID uint64, keys [][]byte) []*explicitPresenceBatch {
+	resolve := s.explicitPresenceRoute
+	if s.engine != nil {
+		if snap, ok := s.engine.Current(); ok {
+			resolve = func(group uint64, key []byte) distribution.Route {
+				return explicitPresenceRouteAt(snap, group, key)
+			}
+		}
+	}
 	var batches []*explicitPresenceBatch
 	byRoute := make(map[uint64]*explicitPresenceBatch)
 	for i, key := range keys {
-		route := s.explicitPresenceRoute(groupID, key)
+		route := resolve(groupID, key)
 		batch := byRoute[route.RouteID]
 		if batch == nil {
 			batch = &explicitPresenceBatch{route: route}
@@ -5169,6 +5177,37 @@ func (s *ShardStore) explicitPresenceBatches(groupID uint64, keys [][]byte) []*e
 		batch.positions = append(batch.positions, i)
 	}
 	return batches
+}
+
+func explicitPresenceRouteAt(snap distribution.RouteHistorySnapshot, group uint64, key []byte) distribution.Route {
+	if start, end, auxiliary := s3BucketAuxiliaryRouteRange(key); auxiliary {
+		return explicitS3PresenceRouteAt(snap, group, key, start, end)
+	}
+	if primary, ok := snap.RouteOf(routeKey(key)); ok {
+		if primary.GroupID == group {
+			return primary
+		}
+		if legacy := legacyPointRouteKey(key); legacy != nil {
+			if route, found := snap.RouteOf(legacy); found && route.GroupID == group {
+				return route
+			}
+		}
+	}
+	return distribution.Route{GroupID: group}
+}
+
+func explicitS3PresenceRouteAt(snap distribution.RouteHistorySnapshot, group uint64, key, start, end []byte) distribution.Route {
+	owner, found := snap.RouteOf(start)
+	if !found {
+		owner, found = s3BucketAuxiliaryOwnerRouteFromRange(start, end, snap.IntersectingRoutes(start, end))
+	}
+	if found && owner.GroupID == group {
+		return owner
+	}
+	if route, ok := snap.RouteOf(routeKey(key)); ok && route.GroupID == group {
+		return route
+	}
+	return distribution.Route{GroupID: group}
 }
 
 func (s *ShardStore) versionsExistAtOrBeforeWithReadFence(ctx context.Context, keys [][]byte, ts uint64, readRouteVersion uint64) ([]bool, bool, error) {

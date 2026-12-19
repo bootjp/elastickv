@@ -349,3 +349,18 @@ func TestGenerationMutationIntersectsLegacyAliases(t *testing.T) {
 		require.True(t, generationMutationIntersects(&pb.Request{Mutations: []*pb.Mutation{mut}}, start, end))
 	}
 }
+
+func TestExplicitPresenceBatchesKeepPositionsAcrossPromotedRoutes(t *testing.T) {
+	engine := distribution.NewEngine()
+	require.NoError(t, engine.ApplySnapshot(distribution.CatalogSnapshot{Version: 2, Routes: []distribution.RouteDescriptor{
+		{RouteID: 1, GroupID: 7, End: []byte("m"), State: distribution.RouteStateActive, MinWriteTSExclusive: 12},
+		{RouteID: 2, GroupID: 7, Start: []byte("m"), State: distribution.RouteStateActive, MinWriteTSExclusive: 15},
+	}}))
+	shards := &ShardStore{engine: engine}
+	batches := shards.explicitPresenceBatches(7, [][]byte{[]byte("n"), []byte("b"), []byte("s"), []byte("c")})
+	require.Len(t, batches, 2)
+	require.Equal(t, uint64(2), batches[0].route.RouteID)
+	require.Equal(t, []int{0, 2}, batches[0].positions)
+	require.Equal(t, uint64(1), batches[1].route.RouteID)
+	require.Equal(t, []int{1, 3}, batches[1].positions)
+}
