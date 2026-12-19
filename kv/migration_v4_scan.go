@@ -97,3 +97,17 @@ func (s *ShardStore) explicitScanReadinessBounds(ctx context.Context, group uint
 	}
 	return readinessRouteRangeForScan(start, end)
 }
+
+func generationProxyScanBounds(ctx context.Context, group uint64, start, end []byte) (uint64, []byte, []byte) {
+	bounds, ok := ctx.Value(generationScanBoundsKey{}).(generationScanBounds)
+	if ok && !routeScanBoundsPresent(start, end) {
+		// The RPC distinguishes an explicitly unbounded interval from an
+		// omitted interval. Keep the group selected for this route.
+		first := bounds.start
+		if first == nil {
+			first = []byte{}
+		}
+		return bounds.group, first, bounds.end
+	}
+	return group, start, end
+}

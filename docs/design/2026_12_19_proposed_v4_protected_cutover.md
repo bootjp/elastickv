@@ -4,6 +4,24 @@ Status: proposal. This is not an instruction to enable migration on a fixed-CAS 
 See [fixed ownership](../operations/mvcc_version_cas.md) and
 [split jobs](2026_06_11_implemented_hotspot_split_milestone2_migration.md).
 
+## Implementation status
+
+Protected activation and generation-backed serving are connected. A bounded
+one-phase transaction checks imported versions and absence predicates inside
+its indexed Raft batch. A prefix delete that intersects a promoted generation
+is rejected.
+
+The catalog can construct one batch that splits a baseline route, fences the
+right child, and records its reservation. An ABORT restores source ownership
+of the child and keeps the split boundaries. The source store can install a
+non-owner certificate in the same batch as an authenticated COMMIT while
+retaining the original rows.
+
+The split RPC still uses the legacy migration workflow. Protected participant
+PREPARE, source export checkpoints, the V4 transfer service, target ownership
+publication, and the recovery runner must be connected before the protected
+cross-group split is available.
+
 ## Invariants
 
 A read token identifies one key, one ownership incarnation and one live MVCC

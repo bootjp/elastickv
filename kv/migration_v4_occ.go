@@ -90,7 +90,7 @@ func (f *kvFSM) generationConflictBinding(ctx context.Context, view store.Migrat
 	if err != nil || len(proofs) > 1 {
 		return store.GenerationConflictBinding{}, false, errors.Join(errAppliedGenerationUnavailable, err)
 	}
-	if len(proofs) == 0 || proofs[0].AppliedIndex <= activation {
+	if len(proofs) == 0 || !promotedGenerationMutationOwner(proofs[0], f.shardGroupID, activation) {
 		return store.GenerationConflictBinding{}, false, nil
 	}
 	owner := proofs[0]

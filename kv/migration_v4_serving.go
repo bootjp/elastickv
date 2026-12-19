@@ -129,10 +129,14 @@ func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Requ
 }
 
 func generationMutationAffected(req *pb.Request, ranges []migrationApplyRange, proof migrationAdmissionProof, group, activation uint64) bool {
-	return proof.Role == store.MigrationOwner && proof.LocalGroupID == group && proof.AppliedIndex > activation &&
-		proof.MinWriteTSExclusive != 0 && !proof.Staged &&
+	return promotedGenerationMutationOwner(proof, group, activation) &&
 		(generationMutationIntersects(req, proof.RouteStart, proof.RouteEnd) ||
 			generationTxnIntersects(req, ranges, proof.RouteStart, proof.RouteEnd))
+}
+
+func promotedGenerationMutationOwner(proof migrationAdmissionProof, group, activation uint64) bool {
+	return proof.Role == store.MigrationOwner && proof.LocalGroupID == group && proof.AppliedIndex > activation &&
+		proof.MinWriteTSExclusive != 0 && !proof.Staged
 }
 
 func admitGenerationOnePhase(ctx context.Context, req *pb.Request, proof migrationAdmissionProof, activation uint64) (context.Context, error) {

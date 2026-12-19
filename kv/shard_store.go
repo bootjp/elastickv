@@ -7162,6 +7162,7 @@ func (s *ShardStore) proxyRawScanAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
+	groupID, routeStart, routeEnd = generationProxyScanBounds(ctx, groupID, routeStart, routeEnd)
 	keysOnly := reverse && reverseKeyRowsOnly(ctx)
 	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
 		StartKey:           start,

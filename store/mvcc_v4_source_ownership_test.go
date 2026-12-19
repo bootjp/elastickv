@@ -44,7 +44,7 @@ func TestV4SourceOwnershipCommitsWithParticipantDecision(t *testing.T) {
 	const applyIndex = 12
 	failure := errors.New("failure before the indexed batch commits")
 	apply := func(tx context.Context) error {
-		if err := StageParticipantDecision(tx, st, state.JobID, decision); err != nil {
+		if err := StageV4SourceMigrationDecision(tx, st, decision, state); err != nil {
 			return err
 		}
 		return st.ClearMigrationStateWithOwnership(tx, state, applyIndex)
@@ -53,11 +53,24 @@ func TestV4SourceOwnershipCommitsWithParticipantDecision(t *testing.T) {
 		return st.ClearMigrationStateWithOwnership(tx, state, applyIndex)
 	}), ErrMigrationOwnership)
 	require.ErrorIs(t, st.ApplyRaftEntry(ctx, applyIndex, func(tx context.Context) error {
+		require.NoError(t, StageParticipantDecision(tx, st, state.JobID, decision))
+		return st.ClearMigrationStateWithOwnership(tx, state, applyIndex)
+	}), ErrMigrationOwnership)
+	require.ErrorIs(t, st.ApplyRaftEntry(ctx, applyIndex, func(tx context.Context) error {
+		require.NoError(t, StageV4SourceMigrationDecision(tx, st, decision, state))
+		wrong := state
+		wrong.OwnerGroupID++
+		return st.ClearMigrationStateWithOwnership(tx, wrong, applyIndex)
+	}), ErrMigrationOwnership)
+	require.ErrorIs(t, st.ApplyRaftEntry(ctx, applyIndex, func(tx context.Context) error {
 		require.NoError(t, apply(tx))
 		view, err := st.MigrationServingState(tx)
 		require.NoError(t, err)
 		require.Len(t, view.Ownership, 1)
 		require.Equal(t, []TargetStagedReadinessState{sibling}, view.Readiness)
+		admission, err := st.MigrationServingAdmissionState(tx)
+		require.NoError(t, err)
+		require.Equal(t, view, admission)
 		return failure
 	}), failure)
 	_, err = ParticipantDecision(ctx, st, state.JobID)

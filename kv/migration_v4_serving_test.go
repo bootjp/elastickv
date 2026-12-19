@@ -285,6 +285,55 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	checkPromotedHashPrefixScan(t, shards, st)
 	checkGenerationOnePhase(t, f, g, route, owner.version)
 	checkLegacyGenerationKeysProxy(t, shards, g, route)
+	checkV4PublishedSourceNonOwner(t, st, shards, g, route, d)
+}
+
+func checkV4PublishedSourceNonOwner(t *testing.T, st store.MVCCStore, shards *ShardStore, group *ShardGroup, route distribution.Route, inbound distribution.MigrationDecision) {
+	t.Helper()
+	ctx := t.Context()
+	outbound := inbound
+	outbound.Cut.JobID++
+	outbound.Cut.TargetGroup = 8
+	outbound.Cut.Source = inbound.Target()
+	outbound.Cut.Source.State = distribution.RouteStateWriteFenced
+	outbound.Cut.Version = inbound.CommitVersion + 1
+	outbound.CommitVersion = outbound.Cut.Version + 1
+	outbound.Cut.FenceTS, outbound.Cut.TargetWatermark = 55, 56
+	target := outbound.Target()
+	digest, err := distribution.OwnershipPartitionDescriptorHash(target)
+	require.NoError(t, err)
+	state := store.MigrationOwnershipState{
+		Generation: "0123456789abcdef", JobID: outbound.Cut.JobID, LocalGroupID: route.GroupID, OwnerGroupID: target.GroupID,
+		Role: store.MigrationNonOwner, CatalogVersion: outbound.CommitVersion, ConfigurationIndex: 5,
+		RouteStart: route.Start, RouteEnd: route.End, RouteID: route.RouteID, ParentRouteID: target.ParentRouteID,
+		DescriptorHash: digest, MinWriteTSExclusive: target.MinWriteTSExclusive, WriteFloorKnown: true,
+	}
+	guards, ok := st.(store.MigrationTargetReadinessRaftWriter)
+	require.True(t, ok)
+	require.NoError(t, guards.ApplyTargetStagedReadinessAt(ctx, store.TargetStagedReadinessState{
+		JobID: state.JobID, MigrationJobID: state.JobID, Armed: true, SourceWriteFence: true, SourceReadFence: true,
+		RouteStart: state.RouteStart, RouteEnd: state.RouteEnd, ExpectedCutoverVersion: state.CatalogVersion,
+		MinWriteTSExclusive: state.MinWriteTSExclusive, RetentionPinTS: 8,
+	}, 36))
+	applier, ok := st.(store.RaftEntryApplier)
+	require.True(t, ok)
+	meta, ok := st.(interface {
+		store.RaftControlMetadataStore
+		store.MigrationOwnershipStore
+	})
+	require.True(t, ok)
+	require.ErrorIs(t, applier.ApplyRaftEntry(ctx, 37, func(tx context.Context) error {
+		wrong := state
+		wrong.OwnerGroupID++
+		return outbound.StageSourceNonOwnership(tx, meta, wrong, 37)
+	}), distribution.ErrMigrationDecision)
+	_, err = distribution.ParticipantCommit(ctx, meta, state.JobID)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	require.NoError(t, applier.ApplyRaftEntry(ctx, 37, func(tx context.Context) error {
+		return outbound.StageSourceNonOwnership(tx, meta, state, 37)
+	}))
+	_, err = shards.localGetAt(ctx, group, route, []byte("key"), 13)
+	require.ErrorIs(t, err, ErrRouteCutoverPending)
 }
 
 func checkPromotedNamespaceScan(t *testing.T, shards *ShardStore, promoted distribution.Route, version uint64) {
@@ -470,6 +519,43 @@ func TestLegacyDeltaScanKeepsSeparatePromotedRoutesInOneGroup(t *testing.T) {
 			}
 			require.Equal(t, wantFirst, both[0].Key)
 		}
+	}
+}
+
+func TestGenerationOCCSkipsNonPromotedOwnershipProof(t *testing.T) {
+	base := store.MigrationOwnershipState{
+		Generation: "0123456789abcdef", JobID: 1, LocalGroupID: 7, OwnerGroupID: 7,
+		CatalogVersion: 2, ConfigurationIndex: 5, AppliedIndex: 21,
+		RouteID: 3, RouteStart: []byte("a"), RouteEnd: []byte("z"), Role: store.MigrationOwner,
+		DescriptorHash: make([]byte, 32), WriteFloorKnown: true,
+	}
+	for _, tc := range []struct {
+		name   string
+		floor  uint64
+		staged bool
+	}{
+		{name: "zero baseline floor"},
+		{name: "staged owner", floor: 13, staged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := base
+			owner.MinWriteTSExclusive, owner.Staged = tc.floor, tc.staged
+			operation := store.MigrationOwnershipClear
+			if owner.Staged {
+				operation = store.MigrationOwnershipAcquire
+			}
+			owner.Receipts = []store.MigrationOwnershipReceipt{{
+				Operation: operation, CatalogVersion: owner.CatalogVersion,
+				ConfigurationIndex: owner.ConfigurationIndex, AppliedIndex: owner.AppliedIndex,
+				DescriptorHash: owner.DescriptorHash, Staged: owner.Staged,
+			}}
+			require.True(t, store.MigrationOwnershipEvidenceValid(owner))
+			f := kvFSM{shardGroupID: owner.LocalGroupID}
+			view := store.MigrationServingState{Ownership: []store.MigrationOwnershipState{owner}}
+			_, selected, err := f.generationConflictBinding(t.Context(), view, 16, []byte("key"))
+			require.NoError(t, err)
+			require.False(t, selected)
+		})
 	}
 }
 

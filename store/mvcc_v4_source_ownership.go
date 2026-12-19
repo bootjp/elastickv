@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/cockroachdb/errors"
@@ -12,12 +13,37 @@ type v4SourceOwnershipClear struct {
 	partitions MigrationOwnershipPartitionState
 }
 
+// StageV4SourceMigrationDecision binds a verified participant decision to the
+// exact non-owner certificate its authenticated apply handler will install.
+func StageV4SourceMigrationDecision(ctx context.Context, st RaftControlMetadataStore, raw []byte, state MigrationOwnershipState) error {
+	scope, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
+	if !ok {
+		return ErrRaftControlScopeRequired
+	}
+	state.AppliedIndex = scope.appliedIndex
+	if scope.v4SourceDecision != nil || state.Role != MigrationNonOwner || !validMigrationOwnership(state) {
+		return scope.fail(ErrMigrationOwnership)
+	}
+	if err := StageParticipantDecision(ctx, st, state.JobID, raw); err != nil {
+		return scope.fail(err)
+	}
+	expected := cloneMigrationOwnership([]MigrationOwnershipState{state})[0]
+	scope.v4SourceDecision = &expected
+	return nil
+}
+
+func v4SourceDecisionMatches(expected *MigrationOwnershipState, state MigrationOwnershipState) bool {
+	return expected != nil && sameMigrationOwnershipDescriptor(*expected, state) &&
+		state.CatalogVersion == expected.CatalogVersion && state.ConfigurationIndex == expected.ConfigurationIndex &&
+		state.Staged == expected.Staged && bytes.Equal(state.DescriptorHash, expected.DescriptorHash)
+}
+
 // The caller stages a locally authenticated catalog COMMIT in the same
 // entry before retiring source readiness. The old data remains in Pebble;
 // the source's durable non-owner certificate controls its visibility.
 func (s *pebbleStore) stageV4SourceOwnershipClear(ctx context.Context, scope *raftEntryScope, state MigrationOwnershipState, index uint64) error {
-	if !scope.activeV4Scope() || scope.v4DecisionJob != state.JobID || scope.v4SourceOwnership != nil ||
-		state.Role != MigrationNonOwner || len(scope.readiness) != 0 {
+	if !scope.activeV4Scope() || !v4SourceDecisionMatches(scope.v4SourceDecision, state) ||
+		scope.v4SourceOwnership != nil || len(scope.readiness) != 0 {
 		return scope.fail(ErrMigrationOwnership)
 	}
 	if err := scope.checkDataIndex(index); err != nil {

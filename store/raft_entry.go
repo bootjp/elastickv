@@ -78,7 +78,7 @@ type raftEntryScope struct {
 	generationOwners   MigrationServingState
 	v4Measured         v4MeasuredUsage
 	drainPublication   bool
-	v4DecisionJob      uint64
+	v4SourceDecision   *MigrationOwnershipState
 	v4SourceOwnership  *v4SourceOwnershipClear
 	closed             bool
 	store              *pebbleStore
