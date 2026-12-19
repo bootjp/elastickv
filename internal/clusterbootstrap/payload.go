@@ -83,8 +83,17 @@ func validateBootstrapControlPayload(payload []byte) error {
 	return nil
 }
 
+func bootstrapMVCCActivationIdentity(payload []byte) (raftbootstrap.Identity, bool, error) {
+	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
+		cmd, err := kv.DecodeRouteScopedMigrationActivation(payload)
+		return raftbootstrap.Identity{Cluster: cmd.Lineage, Group: cmd.Group}, true, errors.WithStack(err)
+	}
+	cmd, matched, err := kv.DecodeMVCCActivationCommand(payload)
+	return raftbootstrap.Identity{Cluster: cmd.Lineage, Group: cmd.Group}, matched, errors.WithStack(err)
+}
+
 func validateBootstrapMVCCActivationPayload(payload []byte) error {
-	_, matched, err := kv.DecodeMVCCActivationCommand(payload)
+	_, matched, err := bootstrapMVCCActivationIdentity(payload)
 	if err != nil || !matched {
 		return errors.Join(ErrBootstrapAdmissionPayload, err)
 	}
