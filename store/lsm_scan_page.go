@@ -33,6 +33,9 @@ type pebbleScanPage struct {
 }
 
 func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
+	if r, ok := s.boundGeneration(ctx); ok {
+		return r.scan(start, end, limit, ts, reverse, keysOnly)
+	}
 	if limit <= 0 {
 		return []*KVPair{}, nil
 	}
@@ -79,6 +82,9 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 }
 
 func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	if _, ok := s.boundGeneration(ctx); ok {
+		return nil, false, ErrNotSupported
+	}
 	if scan.limit <= 0 || scan.workLimit <= 0 {
 		return []*KVPair{}, false, nil
 	}

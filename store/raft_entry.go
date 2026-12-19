@@ -417,6 +417,11 @@ func (s *pebbleStore) stageRaftMutationData(scope *raftEntryScope, mutations []*
 }
 
 func (s *pebbleStore) checkRaftEntryMutationConflicts(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64, fenced bool) error {
+	if r, ok := s.boundGeneration(ctx); ok {
+		if err := r.checkWrite(mutations, commitTS); err != nil {
+			return err
+		}
+	}
 	if err := checkCommitTSFence(mutations, commitTS, s.LastCommitTS(), fenced); err != nil {
 		return err
 	}

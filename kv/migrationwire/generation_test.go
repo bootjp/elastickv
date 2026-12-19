@@ -15,7 +15,7 @@ import (
 func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 	for _, kind := range []pb.MigrationV4EventKind{pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_DELETE, pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_ABSENT} {
 		t.Run(kind.String(), func(t *testing.T) {
-			f := targetStream(t, "next-generation")
+			f := targetStream(t, "next-generation-1")
 			key := []byte("b")
 			if kind == pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE {
 				key = append(key, make([]byte, 600<<10)...)
@@ -97,9 +97,29 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 				require.NoError(t, err)
 				*tr = store.MigrationV4Transfer{}
 				require.NoError(t, view.VerifyRows())
+				_, err = view.Reader()
+				require.ErrorIs(t, err, store.ErrMigrationOwnership)
 				escaped = view
 				_, err = view.EventAt(key, 7)
 				require.ErrorIs(t, err, store.ErrReadTSCompacted)
+				return nil
+			})
+			writer, ok := st.(store.MigrationOwnershipStore)
+			require.True(t, ok)
+			require.NoError(t, writer.ClearMigrationStateWithOwnership(ctx, readerOwner("next-generation-1", 9), 8))
+			stage(9, func(tr *store.MigrationV4Transfer) error {
+				view, err := tr.OpenGeneration(f.digest, sha256.Sum256(seal))
+				require.NoError(t, err)
+				reader, err := view.Reader()
+				require.NoError(t, err)
+				head, err := reader.HeadAt(key, 9)
+				if kind == pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_ABSENT {
+					require.ErrorIs(t, err, store.ErrKeyNotFound)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, event.Payload, bytes.Clone(head.Value))
+					require.Equal(t, kind == pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_DELETE, head.Tombstone)
+				}
 				_, err = view.VisibleAt(key, 8)
 				require.ErrorIs(t, err, store.ErrKeyNotFound)
 				_, err = view.VisibleAt([]byte("a"), 9)

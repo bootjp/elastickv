@@ -110,18 +110,25 @@ func (t *MigrationV4Transfer) chargeGeneration(c GenerationCapacity) error {
 	return stageV4Metadata(t.ctx, t.st, key, total.encode())
 }
 
-func (t *MigrationV4Transfer) rowRecord(e *v4.Event) ([]byte, []byte, error) {
-	if e.Kind < v4.Value || e.Kind > v4.Absent || len(e.RawKey) > maxSnapshotKeySize {
-		return nil, nil, errV4Stream
-	}
-	key := encodeMVCCV2Key(t.generationKey('d'), e.RawKey, e.OriginalTS)
-	value := binary.BigEndian.AppendUint64([]byte{byte(e.Kind)}, e.ExpireAt)
+func (t *MigrationV4Transfer) rowKey(raw []byte, ts uint64) ([]byte, bool) {
+	key := encodeMVCCV2Key(t.generationKey('d'), raw, ts)
 	// Escaping NULs can double the physical key. Overflow rows retain
 	// the complete key for exact comparison; the digest is only a locator.
 	// Range order comes from the authenticated event directory.
 	if len(key) > maxSnapshotKeySize-len(RaftControlMetadataPrefix) {
-		hash := sha256.Sum256(e.RawKey)
-		key = binary.BigEndian.AppendUint64(append(t.generationKey('o'), hash[:]...), ^e.OriginalTS)
+		hash := sha256.Sum256(raw)
+		return binary.BigEndian.AppendUint64(append(t.generationKey('o'), hash[:]...), ^ts), true
+	}
+	return key, false
+}
+
+func (t *MigrationV4Transfer) rowRecord(e *v4.Event) ([]byte, []byte, error) {
+	if e.Kind < v4.Value || e.Kind > v4.Absent || len(e.RawKey) > maxSnapshotKeySize {
+		return nil, nil, errV4Stream
+	}
+	key, overflow := t.rowKey(e.RawKey, e.OriginalTS)
+	value := binary.BigEndian.AppendUint64([]byte{byte(e.Kind)}, e.ExpireAt)
+	if overflow {
 		value = append(binary.AppendUvarint(value, uint64(len(e.RawKey))), e.RawKey...)
 	}
 	if len(e.Payload) > maxSnapshotValueSize-len(value) {
