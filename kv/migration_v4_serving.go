@@ -6,6 +6,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 )
 
@@ -17,7 +18,10 @@ func WithGenerationLookup(lookup GenerationLookup) FSMOption {
 	return func(f *kvFSM) { f.generationLookup = lookup }
 }
 
-func (g *ShardGroup) ConfigureGenerationLookup(lookup GenerationLookup) { g.generationLookup = lookup }
+func (g *ShardGroup) ConfigureGenerationLookup(codec v4.Codec) {
+	g.generationCodec = codec
+	g.generationLookup = AppliedGenerationLookup(codec)
+}
 
 func (g *ShardGroup) generationRoute(ctx context.Context, route distribution.Route) bool {
 	return !route.StagedVisibilityActive && route.MinWriteTSExclusive != 0 && g.generationPolicyPresent(ctx)
@@ -84,12 +88,7 @@ func (s *ShardStore) scanVisibleRoute(ctx context.Context, g *ShardGroup, route 
 		return s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
 	}
 	if g.generationRoute(ctx, route) {
-		b, st, err := g.generationFor(ctx, route, start, end)
-		if err != nil {
-			return nil, err
-		}
-		rows, err := b.ScanAt(ctx, st, start, end, limit, ts, reverse)
-		return rows, errors.WithStack(err)
+		return g.scanGenerationRoute(ctx, route, start, end, limit, ts, reverse)
 	}
 	if reverse {
 		return localReverseScanRows(ctx, g.Store, start, end, limit, ts)

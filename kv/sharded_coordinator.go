@@ -18,12 +18,14 @@ import (
 	"github.com/bootjp/elastickv/keyviz"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/errors/secondary"
 )
 
 type ShardGroup struct {
 	generationLookup     GenerationLookup
+	generationCodec      v4.Codec
 	Engine               raftengine.Engine
 	Store                store.MVCCStore
 	Txn                  Transactional

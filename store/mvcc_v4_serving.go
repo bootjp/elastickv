@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"slices"
 
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
@@ -169,6 +171,16 @@ func (s *pebbleStore) pinGenerationLocked(ctx context.Context) (*raftEntryScope,
 }
 
 func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore, fn func(GenerationReader) error) error {
+	return withGenerationSnapshot(ctx, st, func(pinned context.Context) error {
+		r, err := b.reader(pinned, st)
+		if err != nil {
+			return err
+		}
+		return fn(r)
+	})
+}
+
+func withGenerationSnapshot(ctx context.Context, st RaftControlMetadataStore, fn func(context.Context) error) error {
 	s, ok := st.(*pebbleStore)
 	if !ok || s.raftEntryScopeFrom(ctx) != nil {
 		return ErrRaftControlScopeRequired
@@ -179,11 +191,7 @@ func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore
 	}
 	defer s.dbMu.RUnlock()
 	defer func() { sc.closed = true; _ = sc.generationSnapshot.Close() }()
-	r, err := b.reader(context.WithValue(ctx, raftEntryScopeKey{}, sc), s)
-	if err != nil {
-		return err
-	}
-	if err := fn(r); err != nil {
+	if err := fn(context.WithValue(ctx, raftEntryScopeKey{}, sc)); err != nil {
 		return err
 	}
 	return errors.Join(sc.failed, ctx.Err())
@@ -227,4 +235,73 @@ func (b GenerationBinding) ScanAt(ctx context.Context, st RaftControlMetadataSto
 		return nil, err
 	}
 	return rows, nil
+}
+
+// GenerationScanRange pairs a verified bracket with its physical scan window.
+type GenerationScanRange struct {
+	Binding    GenerationBinding
+	Start, End []byte
+}
+
+// ScanGenerationRanges reads overlapping brackets against the same ownership
+// and data snapshot. Each bracket contributes at most limit visible rows.
+func ScanGenerationRanges(ctx context.Context, st RaftControlMetadataStore, ranges []GenerationScanRange, limit int, ts uint64, reverse bool) ([]*KVPair, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	ranges = slices.Clone(ranges)
+	slices.SortStableFunc(ranges, func(a, b GenerationScanRange) int {
+		return compareGenerationScanRanges(a, b, reverse)
+	})
+	var out []*KVPair
+	err := withGenerationSnapshot(ctx, st, func(pinned context.Context) error {
+		for _, interval := range ranges {
+			if len(out) == limit && generationScanRangePastResult(interval, out[len(out)-1].Key, reverse) {
+				break
+			}
+			reader, err := interval.Binding.reader(pinned, st)
+			if err != nil {
+				return err
+			}
+			rows, err := reader.ScanAt(interval.Start, interval.End, limit, ts, reverse)
+			if err != nil {
+				return err
+			}
+			out = append(out, rows...)
+			sortGenerationScanRows(out, reverse)
+			out = slices.CompactFunc(out, func(a, b *KVPair) bool { return bytes.Equal(a.Key, b.Key) })
+			out = out[:min(len(out), limit)]
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func compareGenerationScanRanges(a, b GenerationScanRange, reverse bool) int {
+	if !reverse {
+		return bytes.Compare(a.Start, b.Start)
+	}
+	if len(a.End) == 0 || len(b.End) == 0 {
+		return len(a.End) - len(b.End)
+	}
+	return bytes.Compare(b.End, a.End)
+}
+
+func generationScanRangePastResult(interval GenerationScanRange, last []byte, reverse bool) bool {
+	if reverse {
+		return len(interval.End) > 0 && bytes.Compare(interval.End, last) <= 0
+	}
+	return bytes.Compare(interval.Start, last) > 0
+}
+
+func sortGenerationScanRows(rows []*KVPair, reverse bool) {
+	slices.SortStableFunc(rows, func(a, b *KVPair) int {
+		if reverse {
+			return bytes.Compare(b.Key, a.Key)
+		}
+		return bytes.Compare(a.Key, b.Key)
+	})
 }

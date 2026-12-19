@@ -352,17 +352,72 @@ func (r GenerationReader) appendBaseCandidate(sc *raftEntryScope, rows []*KVPair
 	return appendGenerationScanRow(rows, candidate.key, ts, v, err)
 }
 
+// The event directory is ordered by raw key. Seek using the last event
+// of each page forward, or the first event of each page in reverse.
+func (g *MigrationGeneration) firstScanPage(scan pebbleScanOptions) (uint64, []*v4.Event, error) {
+	bound := scan.start
+	if scan.reverse {
+		bound = scan.end
+	}
+	if len(bound) == 0 {
+		return 0, nil, nil
+	}
+	var first []*v4.Event
+	low, high := uint64(0), g.pages
+	for low < high {
+		mid := low + (high-low)>>1
+		events, err := g.scanEvents(mid, scan.reverse)
+		if err != nil {
+			return 0, nil, err
+		}
+		last := events[len(events)-1].RawKey
+		if generationPageBeforeWindow(last, bound, scan.reverse) {
+			low = mid + 1
+		} else {
+			high = mid
+			first = events
+		}
+	}
+	return low, first, nil
+}
+
+func generationPageBeforeWindow(key, bound []byte, reverse bool) bool {
+	if reverse {
+		return pastScanEnd(key, bound)
+	}
+	return beforeScanStart(key, bound)
+}
+
+func generationScanPastWindow(events []*v4.Event, scan pebbleScanOptions) bool {
+	first := events[0].RawKey
+	if scan.reverse {
+		return beforeScanStart(first, scan.start)
+	}
+	return pastScanEnd(first, scan.end)
+}
+
 func (r GenerationReader) baseRows(sc *raftEntryScope, scan pebbleScanOptions) ([]*KVPair, error) {
 	g := r.generation
 	var rows []*KVPair
 	var candidate generationScanCandidate
-	for n := uint64(0); n < g.pages; n++ {
-		events, err := g.scanEvents(n, scan.reverse)
-		if err != nil {
-			sc.store.generationVerification.invalidate()
-			return nil, err
+	first, events, err := g.firstScanPage(scan)
+	if err != nil {
+		sc.store.generationVerification.invalidate()
+		return nil, err
+	}
+	for n := first; n < g.pages; n++ {
+		if events == nil {
+			events, err = g.scanEvents(n, scan.reverse)
+			if err != nil {
+				sc.store.generationVerification.invalidate()
+				return nil, err
+			}
+		}
+		if generationScanPastWindow(events, scan) {
+			break
 		}
 		rows, err = r.scanBasePage(sc, scan, events, &candidate, rows)
+		events = nil
 		if err != nil || len(rows) == scan.limit {
 			return rows, err
 		}
@@ -400,7 +455,7 @@ func (r GenerationReader) liveRows(sc *raftEntryScope, scan pebbleScanOptions) (
 			return nil, err
 		}
 		for _, row := range page {
-			selected, err := t.job.includesLiveKey(row.Key)
+			selected, err := t.job.includesLiveScanKey(row.Key)
 			if err != nil {
 				return nil, err
 			}
@@ -423,6 +478,15 @@ func (r GenerationReader) liveRows(sc *raftEntryScope, scan pebbleScanOptions) (
 			scan.start = append(bytes.Clone(last), 0)
 		}
 	}
+}
+
+func (s *v4Staging) includesLiveScanKey(key []byte) (bool, error) {
+	// Receipt keys have no directly routable primary. Transaction resolution
+	// reads them separately. Export still requires primary mapping.
+	if bytes.HasPrefix(key, []byte(v4AttemptReceiptPrefix)) {
+		return false, nil
+	}
+	return s.includesLiveKey(key)
 }
 
 func (s *v4Staging) includesLiveKey(key []byte) (bool, error) {

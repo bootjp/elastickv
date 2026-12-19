@@ -1307,7 +1307,8 @@ func (s *ShardStore) ScanAtWithReadFence(ctx context.Context, start []byte, end 
 func (s *ShardStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts ReverseKeyScanOptions) ([]*store.KVPair, error) {
 	// Legacy list delta and base metadata can share an encoding prefix.
 	// Route selection needs the value even when the caller wants keys only.
-	if !isLegacyListDeltaScan(start) {
+	legacyPrefix := []byte(store.LegacyListMetaDeltaPrefix)
+	if !scanBoundsOverlap(start, end, legacyPrefix, store.PrefixScanEnd(legacyPrefix)) {
 		ctx = withReverseKeyRows(ctx)
 	}
 	rows, err := s.ScanAtWithReadFence(ctx, start, end, limit, ts, true, opts.GroupID, opts.ReadRouteVersion, opts.RouteStart, opts.RouteEnd)
@@ -1601,6 +1602,11 @@ func (s *ShardStore) scanExplicitGroupAtWithReadFence(ctx context.Context, group
 	if limit <= 0 {
 		return []*store.KVPair{}, nil
 	}
+	if !routeScanBoundsPresent(routeStart, routeEnd) {
+		if rows, handled, err := s.scanExplicitPromotedBroad(ctx, groupID, start, end, limit, ts, reverse, readRouteVersion); handled {
+			return rows, err
+		}
+	}
 	routes, clampToRoutes, err := s.routesForExplicitGroupScanWithRouteBounds(groupID, start, end, routeStart, routeEnd)
 	if err != nil {
 		return nil, err
@@ -1844,7 +1850,21 @@ func (s *ShardStore) routesForScan(start []byte, end []byte) ([]distribution.Rou
 	return routes, clampToRoutes
 }
 
+func (s *ShardStore) promotedBroadScanRoutes(start, end []byte) ([]distribution.Route, uint64) {
+	if !generationScanNeedsAllRoutes(start, end) {
+		return nil, 0
+	}
+	routes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
+	if !s.hasPromotedScanRoute(context.Background(), routes) {
+		return nil, 0
+	}
+	return routes, version
+}
+
 func (s *ShardStore) routesForScanWithVersion(start []byte, end []byte) ([]distribution.Route, bool, uint64) {
+	if routes, version := s.promotedBroadScanRoutes(start, end); routes != nil {
+		return routes, false, version
+	}
 	if routeStart, routeEnd, ok := s3keys.ManifestScanRouteBounds(start, end); ok {
 		routes, version := s.engine.GetIntersectingRoutesWithVersion(routeStart, routeEnd)
 		return routes, false, version

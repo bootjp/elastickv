@@ -745,6 +745,22 @@ func IsMigrationKnownInternalKey(key []byte) bool {
 		hasAnyExactKey(key, migrationInternalExactKeys)
 }
 
+// MigrationScanTouchesInternalKeys reports whether physical scan bounds
+// can include keys owned by a disjoint logical route.
+func MigrationScanTouchesInternalKeys(start, end []byte) bool {
+	for _, prefix := range migrationInternalFamilyPrefixes {
+		if scanTouchesPrefix(start, end, prefix) {
+			return true
+		}
+	}
+	return scanTouchesPrefix(start, end, []byte(s3keys.MigrationIntentPrefix))
+}
+
+func scanTouchesPrefix(start, end, prefix []byte) bool {
+	return (len(end) == 0 || bytes.Compare(end, prefix) > 0) &&
+		(bytes.Compare(start, prefix) < 0 || bytes.HasPrefix(start, prefix))
+}
+
 // ValidateMigrationRouteRange rejects route intervals that intersect reserved
 // distribution/migration control namespaces.
 func ValidateMigrationRouteRange(routeStart, routeEnd []byte) error {

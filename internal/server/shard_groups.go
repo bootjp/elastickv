@@ -277,7 +277,7 @@ func (b shardGroupBuilder) buildDataGroup(
 	// transactional proposals observe raft-envelope cutovers uniformly.
 	sg := &kv.ShardGroup{Engine: runtime.Engine, Store: st}
 	if bootstrapSpec != nil {
-		sg.ConfigureGenerationLookup(kv.AppliedGenerationLookup(migrationwire.Codec{}))
+		sg.ConfigureGenerationLookup(migrationwire.Codec{})
 		runtime.BootstrapDomain = bootstrapSpec.Domain
 		runtime.BootstrapPeerConfig = bootstrapSpec.Config
 	}

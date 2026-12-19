@@ -150,7 +150,7 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	lookup := AppliedGenerationLookup(codec)
 	WithGenerationLookup(lookup)(f)
 	g := &ShardGroup{Store: st}
-	g.ConfigureGenerationLookup(lookup)
+	g.ConfigureGenerationLookup(codec)
 	g.ConfigureVersionReadAdmission(func(context.Context) error { return nil })
 	engine := distribution.NewEngine()
 	require.NoError(t, engine.ApplySnapshot(distribution.CatalogSnapshot{Version: owner.version, Routes: []distribution.RouteDescriptor{
@@ -361,10 +361,18 @@ func checkPromotedHashPrefixScan(t *testing.T, shards *ShardStore, st store.MVCC
 	ordinaryKey := store.HashFieldKey([]byte("0"), []byte("field"))
 	importedKey := store.HashFieldKey([]byte("key"), []byte("field"))
 	staleKey := store.HashFieldKey([]byte("key"), []byte("stale"))
-	require.NoError(t, st.ApplyMutations(ctx, []*store.KVPairMutation{
+	mutations := []*store.KVPairMutation{
 		{Op: store.OpTypePut, Key: ordinaryKey, Value: []byte("ordinary")},
 		{Op: store.OpTypePut, Key: staleKey, Value: []byte("must not surface")},
-	}, nil, 12, 13))
+		{Op: store.OpTypePut, Key: []byte("!txn|meta|attempt|hidden"), Value: []byte("internal")},
+	}
+	for i := range routeFilteredScanBatchMin + 1 {
+		// Retained rows share the ordinary route's physical store. Cross a
+		// physical page boundary before any of these can satisfy the limit.
+		key := []byte(fmt.Sprintf("stale-%04d", i))
+		mutations = append(mutations, &store.KVPairMutation{Op: store.OpTypePut, Key: key, Value: []byte("must not surface")})
+	}
+	require.NoError(t, st.ApplyMutations(ctx, mutations, nil, 12, 13))
 	prefix := []byte(store.HashFieldPrefix)
 	end := store.PrefixScanEnd(prefix)
 	rows, err := shards.ScanAt(ctx, prefix, end, 4, 13)
@@ -376,6 +384,42 @@ func checkPromotedHashPrefixScan(t *testing.T, shards *ShardStore, st store.MVCC
 	keys, err := shards.ScanKeysAt(ctx, prefix, end, 4, 13)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{ordinaryKey, importedKey}, keys)
+	checkUnboundedPromotedScan(t, shards, [][]byte{ordinaryKey, importedKey, []byte("kex"), []byte("key")})
+}
+
+func checkUnboundedPromotedScan(t *testing.T, shards *ShardStore, want [][]byte) {
+	t.Helper()
+	ctx := t.Context()
+	first, err := shards.ScanAt(ctx, nil, nil, 1, 13)
+	require.NoError(t, err)
+	require.Equal(t, want[:1], keysFromKVs(first))
+	rest, err := shards.ScanAt(ctx, nextScanCursor(first[0].Key), nil, 5, 13)
+	require.NoError(t, err)
+	require.Equal(t, want[1:], keysFromKVs(rest))
+	groupRows, err := shards.ScanAtWithReadFence(ctx, nil, nil, 5, 13, false, 7, 0, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, keysFromKVs(groupRows))
+	keys, err := shards.ScanKeysAt(ctx, nil, nil, 5, 13)
+	require.NoError(t, err)
+	require.Equal(t, want, keys)
+	backward, err := shards.ReverseScanAt(ctx, nil, nil, 1, 13)
+	require.NoError(t, err)
+	require.Equal(t, want[len(want)-1:], keysFromKVs(backward))
+	rest, err = shards.ReverseScanAt(ctx, nil, backward[0].Key, 5, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{want[2], want[1], want[0]}, keysFromKVs(rest))
+	finite, err := shards.ReverseScanAt(ctx, []byte("!h"), []byte("!i"), 5, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{want[1], want[0]}, keysFromKVs(finite))
+	keysOnly, err := shards.ReverseScanKeyRowsAtWithReadFence(ctx, []byte("!"), nil, 5, 13, ReverseKeyScanOptions{})
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{want[3], want[2], want[1], want[0]}, keysFromKVs(keysOnly))
+	for _, row := range keysOnly {
+		require.Nil(t, row.Value)
+	}
+	capped, err := shards.ScanAt(ctx, nil, []byte("t"), 5, 13)
+	require.NoError(t, err)
+	require.Equal(t, want, keysFromKVs(capped))
 }
 
 func checkGenerationOnePhase(t *testing.T, f *kvFSM, g *ShardGroup, route distribution.Route, routeVersion uint64) {
@@ -495,6 +539,25 @@ func TestCommittedBracketLegacyListDeltaScan(t *testing.T) {
 			require.Equal(t, entry.BracketID, seal.BracketID)
 		})
 	}
+}
+
+func TestCommittedScanWindowOverlapsInternalBracket(t *testing.T) {
+	d := distribution.MigrationDecision{Cut: distribution.MigrationCut{
+		Source: distribution.RouteDescriptor{Start: []byte("!h"), End: []byte("!i")},
+	}}
+	manifest, err := distribution.PlanMigrationV4Manifest(d.Cut.Source.Start, d.Cut.Source.End)
+	require.NoError(t, err)
+	for _, entry := range manifest.Entries() {
+		if entry.Disposition == distribution.MigrationV4Export {
+			d.Exports = append(d.Exports, distribution.MigrationSeal{BracketID: entry.BracketID})
+		}
+	}
+	start := nextScanCursor([]byte("!h0"))
+	_, _, err = committedBracket(d, start, []byte("!i"))
+	require.ErrorIs(t, err, errGenerationScanSpansBrackets)
+	entry, _, err := committedBracket(d, start, nextScanCursor(start))
+	require.NoError(t, err)
+	require.Equal(t, distribution.MigrationFamilyUser, entry.Family)
 }
 
 func TestLegacyDeltaScanKeepsSeparatePromotedRoutesInOneGroup(t *testing.T) {

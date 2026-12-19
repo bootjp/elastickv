@@ -116,11 +116,19 @@ func generationFromCommit(ctx context.Context, st store.RaftControlMetadataStore
 	if err := verifyGenerationTarget(p, d); err != nil {
 		return store.GenerationBinding{}, err
 	}
-	target := d.Target()
 	entry, seal, err := committedBracket(d, start, end)
 	if err != nil {
 		return store.GenerationBinding{}, err
 	}
+	lineage, err := generationTargetLineage(ctx, st, p)
+	if err != nil {
+		return store.GenerationBinding{}, err
+	}
+	return generationBracketBinding(ctx, st, codec, p, d, entry, seal, lineage)
+}
+
+func generationBracketBinding(ctx context.Context, st store.RaftControlMetadataStore, codec v4.Codec, p store.MigrationOwnershipState, d distribution.MigrationDecision, entry distribution.MigrationV4ManifestEntry, seal distribution.MigrationSeal, lineage []byte) (store.GenerationBinding, error) {
+	target := d.Target()
 	raw, capacity, err := store.StoredGeneration(ctx, st, p.JobID, entry.BracketID, seal.Header)
 	if err != nil {
 		return store.GenerationBinding{}, errors.WithStack(err)
@@ -129,13 +137,6 @@ func generationFromCommit(ctx context.Context, st store.RaftControlMetadataStore
 	if err := codec.DecodeAuthenticatedHeader(raw, &auth); err != nil {
 		return store.GenerationBinding{}, errors.WithStack(err)
 	}
-	policy, activation, err := store.ReadRoutePolicy(ctx, st)
-	if err != nil {
-		return store.GenerationBinding{}, errors.WithStack(err)
-	}
-	if policy.Identity.Group != p.LocalGroupID || policy.Configuration.Index != p.ConfigurationIndex || p.AppliedIndex <= activation {
-		return store.GenerationBinding{}, store.ErrMigrationOwnership
-	}
 	projection := &store.MigrationV4BracketProjection{Header: auth.Header}
 	if entry.Family != distribution.MigrationFamilyLegacyListMetaDelta {
 		projection.SelectKey = func(k []byte) (bool, error) {
@@ -143,9 +144,20 @@ func generationFromCommit(ctx context.Context, st store.RaftControlMetadataStore
 		}
 	}
 	verify := func(a *v4.AuthenticatedHeader) error {
-		return verifyCommittedHeader(a.Header, d, entry, policy.Identity.Cluster[:])
+		return verifyCommittedHeader(a.Header, d, entry, lineage)
 	}
 	return store.GenerationBinding{RouteID: p.RouteID, Floor: p.MinWriteTSExclusive, Group: p.LocalGroupID, Header: raw, HeaderDigest: seal.Header, SealDigest: seal.Seal, Capacity: capacity, Authority: store.MigrationV4TransferAuthority{Codec: codec, Projection: projection, VerifyHeader: verify}}, nil
+}
+
+func generationTargetLineage(ctx context.Context, st store.RaftControlMetadataStore, p store.MigrationOwnershipState) ([]byte, error) {
+	policy, activation, err := store.ReadRoutePolicy(ctx, st)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if policy.Identity.Group != p.LocalGroupID || policy.Configuration.Index != p.ConfigurationIndex || p.AppliedIndex <= activation {
+		return nil, store.ErrMigrationOwnership
+	}
+	return policy.Identity.Cluster[:], nil
 }
 
 func verifyCommittedHeader(h *v4.JobHeader, d distribution.MigrationDecision, e distribution.MigrationV4ManifestEntry, lineage []byte) error {
@@ -159,18 +171,24 @@ func verifyCommittedHeader(h *v4.JobHeader, d distribution.MigrationDecision, e 
 	return nil
 }
 
+var errGenerationScanSpansBrackets = errors.Wrap(store.ErrMigrationOwnership, "scan has no single export bracket")
+
 func committedBracket(d distribution.MigrationDecision, start, end []byte) (distribution.MigrationV4ManifestEntry, distribution.MigrationSeal, error) {
 	m, err := distribution.PlanMigrationV4Manifest(d.Cut.Source.Start, d.Cut.Source.End)
 	if err != nil {
 		return distribution.MigrationV4ManifestEntry{}, distribution.MigrationSeal{}, errors.WithStack(err)
 	}
 	_, legacyDeltaScan := legacyDeltaGenerationScan(start, end)
-	for _, e := range m.Entries() {
+	entries := m.Entries()
+	for _, e := range entries {
 		if e.Disposition != distribution.MigrationV4Export || !generationBracketStartsAt(e, start, legacyDeltaScan) {
 			continue
 		}
-		if len(e.End) != 0 && (len(end) == 0 || bytes.Compare(end, e.End) > 0) {
+		if !generationBracketContainsEnd(e, end) {
 			continue
+		}
+		if generationBracketNeedsMerge(e, entries, start, end) {
+			break
 		}
 		for _, seal := range d.Exports {
 			if seal.BracketID == e.BracketID {
@@ -178,7 +196,37 @@ func committedBracket(d distribution.MigrationDecision, start, end []byte) (dist
 			}
 		}
 	}
-	return distribution.MigrationV4ManifestEntry{}, distribution.MigrationSeal{}, store.ErrMigrationOwnership
+	return distribution.MigrationV4ManifestEntry{}, distribution.MigrationSeal{}, errGenerationScanSpansBrackets
+}
+
+func generationBracketContainsEnd(entry distribution.MigrationV4ManifestEntry, end []byte) bool {
+	return len(entry.End) == 0 || (len(end) > 0 && bytes.Compare(end, entry.End) <= 0)
+}
+
+// User rows exclude internal families. List metadata also excludes raw keys
+// whose ownership must be resolved with the legacy alias bracket.
+func generationBracketNeedsMerge(entry distribution.MigrationV4ManifestEntry, entries []distribution.MigrationV4ManifestEntry, start, end []byte) bool {
+	if bytes.Equal(end, nextScanCursor(start)) {
+		return false
+	}
+	if entry.Family != distribution.MigrationFamilyUser {
+		return false
+	}
+	for _, other := range entries {
+		if other.Family == entry.Family || other.Family == distribution.MigrationFamilyTxnMeta ||
+			other.Disposition != distribution.MigrationV4Export {
+			continue
+		}
+		if scanBoundsOverlap(start, end, other.Start, normalizedRouteScanEnd(other.End)) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanBoundsOverlap(start, end, otherStart, otherEnd []byte) bool {
+	return (len(end) == 0 || bytes.Compare(otherStart, end) < 0) &&
+		(len(otherEnd) == 0 || bytes.Compare(start, otherEnd) < 0)
 }
 
 // Legacy list deltas share a byte prefix with list metadata. Only a
