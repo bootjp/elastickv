@@ -67,6 +67,10 @@ func (r GenerationReader) HeadAt(key []byte, ts uint64) (VersionedValue, error) 
 	if err != nil {
 		return VersionedValue{}, err
 	}
+	return r.headAt(sc, key, ts, nil)
+}
+
+func (r GenerationReader) headAt(sc *raftEntryScope, key []byte, ts uint64, expected *v4.Event) (VersionedValue, error) {
 	g := r.generation
 	if err := sc.store.checkMVCCReclamationKey(g.transfer.ctx, key); err != nil {
 		return VersionedValue{}, err
@@ -84,16 +88,16 @@ func (r GenerationReader) HeadAt(key []byte, ts uint64) (VersionedValue, error) 
 			return head, err
 		}
 	}
-	return r.readBaseHead(sc, key, ts)
+	return r.readBaseHead(sc, key, ts, expected)
 }
 
 var errProjectedGenerationAbsence = errors.New("store: projected absence marker")
 
-func (r GenerationReader) readBaseHead(sc *raftEntryScope, key []byte, ts uint64) (VersionedValue, error) {
+func (r GenerationReader) readBaseHead(sc *raftEntryScope, key []byte, ts uint64, expected *v4.Event) (VersionedValue, error) {
 	g := r.generation
 	record, err := g.baseHead(sc, key, ts)
 	if r.checkRow {
-		err = g.checkBaseHead(key, ts, record, err)
+		err = g.checkBaseHead(key, ts, record, err, expected)
 		if err != nil && !errors.IsAny(err, ErrKeyNotFound, errProjectedGenerationAbsence) {
 			sc.store.generationVerification.invalidate()
 		}
@@ -106,15 +110,18 @@ func (r GenerationReader) readBaseHead(sc *raftEntryScope, key []byte, ts uint64
 
 // Reconcile a cache hit with the indexed export as well as the copied row.
 // A projected absence still requires its copied marker.
-func (g *MigrationGeneration) checkBaseHead(key []byte, ts uint64, row VersionedValue, rowErr error) error {
+func (g *MigrationGeneration) checkBaseHead(key []byte, ts uint64, row VersionedValue, rowErr error, expected *v4.Event) error {
 	if rowErr != nil && !errors.IsAny(rowErr, ErrKeyNotFound, errProjectedGenerationAbsence) {
 		return rowErr
 	}
-	e, err := g.seek(key, min(ts, g.transfer.job.cut))
-	if err != nil {
-		return err
+	if expected == nil {
+		var err error
+		expected, err = g.seek(key, min(ts, g.transfer.job.cut))
+		if err != nil {
+			return err
+		}
 	}
-	if !matchesGenerationEvent(row, rowErr, e) {
+	if !matchesGenerationEvent(row, rowErr, expected) {
 		return errV4Stream
 	}
 	return rowErr
@@ -278,7 +285,7 @@ func (r GenerationReader) ScanAt(start, end []byte, limit int, ts uint64, revers
 		return nil, err
 	}
 	scan := pebbleScanOptions{start: start, end: end, readTS: ts, reverse: reverse, limit: limit, keysOnly: true}
-	base, err := r.baseRows(scan)
+	base, err := r.baseRows(sc, scan)
 	if err != nil {
 		return nil, err
 	}
@@ -299,13 +306,15 @@ func (r GenerationReader) ScanAt(start, end []byte, limit int, ts uint64, revers
 	return rows[:min(limit, len(rows))], nil
 }
 
-func (r GenerationReader) appendVisible(rows []*KVPair, key []byte, ts uint64) ([]*KVPair, error) {
-	v, err := r.GetAt(key, ts)
+func appendGenerationScanRow(rows []*KVPair, key []byte, ts uint64, v VersionedValue, err error) ([]*KVPair, error) {
 	if errors.Is(err, ErrKeyNotFound) {
 		return rows, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if v.TS == 0 || v.Tombstone || (v.ExpireAt != 0 && v.ExpireAt <= ts) {
+		return rows, nil
 	}
 	return append(rows, &KVPair{Key: bytes.Clone(key), Value: v.Value}), nil
 }
@@ -322,29 +331,59 @@ func (g *MigrationGeneration) scanEvents(n uint64, reverse bool) ([]*v4.Event, e
 	return events, err
 }
 
-func (r GenerationReader) baseRows(scan pebbleScanOptions) ([]*KVPair, error) {
+// The same key can span pages. Accumulate its newest visible-time event
+// before reconciling the copied row, in either scan direction.
+type generationScanCandidate struct {
+	key   []byte
+	event *v4.Event
+}
+
+func (c *generationScanCandidate) observe(e *v4.Event, ts uint64) {
+	if e.OriginalTS <= ts && (c.event == nil || e.OriginalTS > c.event.OriginalTS) {
+		c.event = e
+	}
+}
+
+func (r GenerationReader) appendBaseCandidate(sc *raftEntryScope, rows []*KVPair, candidate generationScanCandidate, ts uint64) ([]*KVPair, error) {
+	if candidate.event == nil {
+		return rows, nil
+	}
+	v, err := r.headAt(sc, candidate.key, ts, candidate.event)
+	return appendGenerationScanRow(rows, candidate.key, ts, v, err)
+}
+
+func (r GenerationReader) baseRows(sc *raftEntryScope, scan pebbleScanOptions) ([]*KVPair, error) {
 	g := r.generation
 	var rows []*KVPair
-	var last []byte
+	var candidate generationScanCandidate
 	for n := uint64(0); n < g.pages; n++ {
 		events, err := g.scanEvents(n, scan.reverse)
 		if err != nil {
+			sc.store.generationVerification.invalidate()
 			return nil, err
 		}
-		for _, e := range events {
-			k := e.RawKey
-			if last != nil && bytes.Equal(k, last) {
-				continue
-			}
-			last = k
-			if beforeScanStart(k, scan.start) || pastScanEnd(k, scan.end) {
-				continue
-			}
-			rows, err = r.appendVisible(rows, k, scan.readTS)
+		rows, err = r.scanBasePage(sc, scan, events, &candidate, rows)
+		if err != nil || len(rows) == scan.limit {
+			return rows, err
+		}
+	}
+	return r.appendBaseCandidate(sc, rows, candidate, scan.readTS)
+}
+
+func (r GenerationReader) scanBasePage(sc *raftEntryScope, scan pebbleScanOptions, events []*v4.Event, candidate *generationScanCandidate, rows []*KVPair) ([]*KVPair, error) {
+	for _, e := range events {
+		if beforeScanStart(e.RawKey, scan.start) || pastScanEnd(e.RawKey, scan.end) {
+			continue
+		}
+		if !bytes.Equal(candidate.key, e.RawKey) {
+			var err error
+			rows, err = r.appendBaseCandidate(sc, rows, *candidate, scan.readTS)
 			if err != nil || len(rows) == scan.limit {
 				return rows, err
 			}
+			*candidate = generationScanCandidate{key: e.RawKey}
 		}
+		candidate.observe(e, scan.readTS)
 	}
 	return rows, nil
 }
@@ -368,7 +407,8 @@ func (r GenerationReader) liveRows(sc *raftEntryScope, scan pebbleScanOptions) (
 			if !selected {
 				continue
 			}
-			rows, err = r.appendVisible(rows, row.Key, scan.readTS)
+			head, err := r.postCut(sc, row.Key, scan.readTS)
+			rows, err = appendGenerationScanRow(rows, row.Key, scan.readTS, head, err)
 			if err != nil || len(rows) == limit {
 				return rows, err
 			}

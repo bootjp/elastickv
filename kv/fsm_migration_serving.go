@@ -70,6 +70,9 @@ func (f *kvFSM) withMigrationOwnershipEvidence(ctx context.Context, req *pb.Requ
 			return ctx, err
 		}
 	}
+	if err := f.checkGenerationMutationSupport(ctx, req, view, ranges); err != nil {
+		return ctx, err
+	}
 	if !migrationApplyIntersects(view, ranges) {
 		return f.withAppliedCatalogForReplay(ctx, req)
 	}
@@ -96,9 +99,6 @@ func (f *kvFSM) withMigrationCreationEvidence(ctx context.Context, req *pb.Reque
 	}
 	if len(proofs) == 0 {
 		return ctx, errors.WithStack(ErrRouteCutoverPending)
-	}
-	if err := f.checkGenerationMutationSupport(ctx, req, proofs); err != nil {
-		return ctx, err
 	}
 	history, err := migrationAdmissionHistory(proofs, version)
 	if err != nil {

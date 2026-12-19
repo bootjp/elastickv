@@ -171,7 +171,7 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	rows, err = shards.scanRouteLocal(ctx, g, route, []byte("kex"), []byte("l"), 2, 13, false)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
-	require.Equal(t, 3, codec.decodedPages, "scan verifies and traverses the page without per-key seeks")
+	require.Equal(t, 1, codec.decodedPages, "warm scan traverses the page without per-key seeks")
 	view, err := readMigrationServingState(ctx, st)
 	require.NoError(t, err)
 	legacyOwner, err := legacyDeltaScanOwner(view, route.GroupID, route.RouteID, nil)
@@ -189,13 +189,29 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 		{Op: Put, Key: key, Value: []byte("replacement")},
 	}, nil, 0, nil)
 	create.Mutations[1].RequireAbsent = true
-	for _, req := range []*pb.Request{prefixDelete, create} {
+	legacyPrefixDelete := &pb.Request{Mutations: []*pb.Mutation{
+		{Op: pb.Op_DEL_PREFIX, Key: []byte(store.LegacyListMetaDeltaPrefix)},
+	}}
+	legacyCreate := onePhaseTxnRequestWithPrevCommit(30, 40, 0, key, []*Elem[OP]{
+		{Op: Put, Key: store.LegacyListMetaDeltaKey(key, 13, 1), Value: []byte("replacement")},
+	}, nil, 0, nil)
+	legacyCreate.Mutations[1].RequireAbsent = true
+	for _, req := range []*pb.Request{prefixDelete, create, legacyPrefixDelete, legacyCreate} {
 		req.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
 		require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, req), ErrRouteCutoverPending)
 	}
 
 	create.Mutations[1].RequireAbsent = false
-	require.NoError(t, CheckMigrationRequest(ctx, st, route.GroupID, create))
+	require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, create), ErrRouteCutoverPending)
+	readDependency := onePhaseTxnRequestWithPrevCommit(12, 40, 0, []byte("other"), []*Elem[OP]{
+		{Op: Put, Key: []byte("other"), Value: []byte("replacement")},
+	}, [][]byte{key}, 0, nil)
+	readDependency.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
+	require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, readDependency), ErrRouteCutoverPending)
+	rawPut := &pb.Request{ObservedRouteVersion: EncodeObservedRouteVersion(owner.version), Mutations: []*pb.Mutation{
+		{Op: pb.Op_PUT, Key: key, Value: []byte("raw replacement")},
+	}}
+	require.NoError(t, CheckMigrationRequest(ctx, st, route.GroupID, rawPut))
 
 	record, err := shards.localReadPoint(ctx, g, route, key, 30, true)
 	require.NoError(t, err)
@@ -245,5 +261,41 @@ func TestCommittedBracketLegacyListDeltaScan(t *testing.T) {
 			require.Equal(t, tc.family, entry.Family)
 			require.Equal(t, entry.BracketID, seal.BracketID)
 		})
+	}
+}
+
+func TestLegacyDeltaScanKeepsSeparatePromotedRoutesInOneGroup(t *testing.T) {
+	routes := []distribution.Route{
+		{RouteID: 1, GroupID: 7, Start: []byte("m"), End: []byte("s"), MinWriteTSExclusive: 13},
+		{RouteID: 2, GroupID: 7, Start: []byte("s"), End: []byte("z"), MinWriteTSExclusive: 16},
+	}
+	left := store.LegacyListMetaDeltaKey([]byte("n"), 11, 0)
+	right := store.LegacyListMetaDeltaKey([]byte("x"), 12, 0)
+	prefix := []byte(store.LegacyListMetaDeltaPrefix)
+	end := store.PrefixScanEnd(prefix)
+	for _, start := range [][]byte{prefix, nextScanCursor(left)} {
+		plan := prepareScanRouteOwnerFilters(routes, start, end, false, nil, nil)
+		require.Equal(t, routes, plan.routes)
+		for _, reverse := range []bool{false, true} {
+			first := plan.merge(nil, []*store.KVPair{{Key: left, RouteGroupID: 7}}, 2, reverse)
+			both := plan.merge(first, []*store.KVPair{{Key: right, RouteGroupID: 7}}, 2, reverse)
+			require.Len(t, both, 2)
+			wantFirst := left
+			if reverse {
+				wantFirst = right
+			}
+			require.Equal(t, wantFirst, both[0].Key)
+		}
+	}
+}
+
+func TestGenerationMutationIntersectsLegacyAliases(t *testing.T) {
+	start, end := []byte("m"), []byte("z")
+	raw := store.LegacyListMetaDeltaKey([]byte("x"), 1, 0)
+	for _, mut := range []*pb.Mutation{
+		{Op: pb.Op_DEL_PREFIX, Key: store.LegacyListMetaDeltaScanPrefix([]byte("x"))},
+		{Op: pb.Op_PUT, Key: raw, RequireAbsent: true},
+	} {
+		require.True(t, generationMutationIntersects(&pb.Request{Mutations: []*pb.Mutation{mut}}, start, end))
 	}
 }

@@ -1579,13 +1579,16 @@ func (s *ShardStore) scanExplicitGroupAtWithReadFence(ctx context.Context, group
 		return nil, err
 	}
 	readinessStart, readinessEnd := readinessRouteRangeForScan(start, end)
+	if isLegacyListDeltaScan(start) && routeScanBoundsPresent(routeStart, routeEnd) {
+		readinessStart, readinessEnd = routeStart, normalizedRouteScanEnd(routeEnd)
+	}
 	if err := s.verifyExplicitGroupRoutesForRange(ctx, groupID, routes, readinessStart, readinessEnd); err != nil {
 		return nil, err
 	}
 	routeFilterPresent := routeScanBoundsPresent(routeStart, routeEnd)
 	dedupeByKey := s3BucketAuxiliaryScanBounds(start, end)
 	if !clampToRoutes && !routeFilterPresent {
-		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey)
+		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey, isLegacyListDeltaScan(start))
 	}
 	ownerFilterRoutes := s.s3BucketAuxiliaryOwnerFilterRoutes(start, end, routes, dedupeByKey)
 	return s.scanExplicitGroupRoutesAtWithReadFence(ctx, routes, ownerFilterRoutes, start, end, limit, ts, reverse, readRouteVersion, routeStart, routeEnd, clampToRoutes, dedupeByKey)
@@ -1973,6 +1976,7 @@ func s3BucketAuxiliaryScanRouteRange(start []byte, end []byte) ([]byte, []byte) 
 }
 
 type repeatedRawScanRouteKey struct {
+	routeID        uint64
 	groupID        uint64
 	staged         bool
 	migrationJobID uint64
@@ -1980,14 +1984,14 @@ type repeatedRawScanRouteKey struct {
 	routeEnd       string
 }
 
-func dedupeRepeatedRawScanRoutes(routes []distribution.Route) []distribution.Route {
+func dedupeRepeatedRawScanRoutes(routes []distribution.Route, keepPromotedRoutes bool) []distribution.Route {
 	if len(routes) <= 1 {
 		return routes
 	}
 	out := make([]distribution.Route, 0, len(routes))
 	seen := make(map[repeatedRawScanRouteKey]struct{}, len(routes))
 	for _, route := range routes {
-		key := repeatedRawScanRouteDedupeKey(route)
+		key := repeatedRawScanRouteDedupeKey(route, keepPromotedRoutes)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -1997,7 +2001,7 @@ func dedupeRepeatedRawScanRoutes(routes []distribution.Route) []distribution.Rou
 	return out
 }
 
-func repeatedRawScanRouteDedupeKey(route distribution.Route) repeatedRawScanRouteKey {
+func repeatedRawScanRouteDedupeKey(route distribution.Route, keepPromotedRoutes bool) repeatedRawScanRouteKey {
 	key := repeatedRawScanRouteKey{groupID: route.GroupID}
 	if routeHasStagedVisibility(route) {
 		key.staged = true
@@ -2005,16 +2009,19 @@ func repeatedRawScanRouteDedupeKey(route distribution.Route) repeatedRawScanRout
 		key.routeStart = string(route.Start)
 		key.routeEnd = string(route.End)
 	}
+	if keepPromotedRoutes && route.MinWriteTSExclusive != 0 {
+		key.routeID = route.RouteID
+	}
 	return key
 }
 
-func prepareUnclampedRawScanRoutes(routes []distribution.Route, dedupeByKey bool) ([]distribution.Route, bool) {
+func prepareUnclampedRawScanRoutes(routes []distribution.Route, dedupeByKey, keepPromotedRoutes bool) ([]distribution.Route, bool) {
 	if routesContainStagedVisibility(routes) {
-		routes = dedupeRepeatedRawScanRoutes(routes)
+		routes = dedupeRepeatedRawScanRoutes(routes, keepPromotedRoutes)
 		return orderRawScanRoutesForStagedVisibility(routes), true
 	}
 	if !dedupeByKey {
-		routes = dedupeRepeatedRawScanRoutes(routes)
+		routes = dedupeRepeatedRawScanRoutes(routes, keepPromotedRoutes)
 	}
 	return routes, dedupeByKey
 }
@@ -2097,7 +2104,7 @@ func (s *ShardStore) routesForExplicitGroupScan(groupID uint64, start []byte, en
 	}
 	if len(matched) > 0 {
 		if routeMapped {
-			matched = dedupeRepeatedRawScanRoutes(matched)
+			matched = dedupeRepeatedRawScanRoutes(matched, isLegacyListDeltaScan(start))
 		}
 		return matched, !routeMapped, nil
 	}
@@ -2153,7 +2160,7 @@ func routesForLegacyListDeltaScan(catalogRoutes []distribution.Route, start []by
 			}
 		}
 	}
-	return appendDistinctRoutesByGroup(nil, routes)
+	return dedupeRepeatedRawScanRoutes(routes, true)
 }
 
 func isBroadLegacyListDeltaScan(start []byte) bool {
@@ -2232,6 +2239,7 @@ type scanRouteOwnerFilterPlan struct {
 	routeFilterPresent bool
 	filterUsageOwners  bool
 	dedupeByKey        bool
+	legacyListDelta    bool
 }
 
 func prepareScanRouteOwnerFilters(routes []distribution.Route, start []byte, end []byte, clampToRoutes bool, routeStart []byte, routeEnd []byte) scanRouteOwnerFilterPlan {
@@ -2239,14 +2247,19 @@ func prepareScanRouteOwnerFilters(routes []distribution.Route, start []byte, end
 	filterUsageOwners := !clampToRoutes && !routeFilterPresent && filesystemUsageScanOverlap(start, end)
 	dedupeByKey := s3BucketAuxiliaryScanBounds(start, end)
 	if !clampToRoutes && !routeFilterPresent {
-		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey)
+		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey, isLegacyListDeltaScan(start))
 	}
 	return scanRouteOwnerFilterPlan{
 		routes:             routes,
 		routeFilterPresent: routeFilterPresent,
 		filterUsageOwners:  filterUsageOwners,
 		dedupeByKey:        dedupeByKey,
+		legacyListDelta:    isLegacyListDeltaScan(start) && !routeFilterPresent,
 	}
+}
+
+func (p scanRouteOwnerFilterPlan) merge(out, rows []*store.KVPair, limit int, reverse bool) []*store.KVPair {
+	return mergeAndTrimScanResults(out, rows, limit, reverse, p.dedupeByKey, p.legacyListDelta)
 }
 
 func (s *ShardStore) scanRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, start []byte, end []byte, limit int, ts uint64, clampToRoutes bool, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
@@ -2279,7 +2292,7 @@ func (s *ShardStore) scanRoutesAtWithReadFence(ctx context.Context, routes []dis
 			}
 			continue
 		}
-		out = mergeAndTrimScanResultsWithOptions(out, kvs, limit, false, plan.dedupeByKey)
+		out = plan.merge(out, kvs, limit, false)
 	}
 	return out, nil
 }
@@ -2429,7 +2442,7 @@ func (s *ShardStore) scanKeyRoutesAtWithReadFence(ctx context.Context, routes []
 			scanStart = clampScanStart(start, route.Start)
 			scanEnd = clampScanEnd(end, route.End)
 		} else {
-			dedupeKey := repeatedRawScanRouteDedupeKey(route)
+			dedupeKey := repeatedRawScanRouteDedupeKey(route, isLegacyListDeltaScan(start))
 			if _, seen := seenRoutes[dedupeKey]; seen {
 				continue
 			}
@@ -2469,7 +2482,7 @@ func (s *ShardStore) scanExplicitGroupKeysAtWithReadFence(ctx context.Context, g
 		return nil, err
 	}
 	if !clampToRoutes && !routeScanBoundsPresent(routeStart, routeEnd) {
-		routes, _ = prepareUnclampedRawScanRoutes(routes, false)
+		routes, _ = prepareUnclampedRawScanRoutes(routes, false, isLegacyListDeltaScan(start))
 	}
 	return s.scanKeyRoutesAtWithReadFence(ctx, routes, start, end, limit, ts, clampToRoutes, readRouteVersion)
 }
@@ -2646,7 +2659,7 @@ func (s *ShardStore) reverseScanRoutesAtWithReadFence(
 		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
 			kvs = markScanRouteGroup(kvs, route.GroupID, true)
 		}
-		out = mergeAndTrimScanResultsWithOptions(out, kvs, limit, true, plan.dedupeByKey)
+		out = plan.merge(out, kvs, limit, true)
 	}
 	return out, nil
 }
@@ -3606,6 +3619,10 @@ func (s *ShardStore) scanRouteAtDirectionWithReadFenceOnce(
 	}
 	if err := s.ensureReadWatermark(ctx, g, ts); err != nil {
 		return nil, err
+	}
+
+	if isLegacyListDeltaScan(start) && !routeScanBoundsPresent(routeStart, routeEnd) && g.generationRoute(ctx, route) {
+		routeStart, routeEnd = route.Start, route.End
 	}
 
 	if !reverse {
@@ -4714,11 +4731,15 @@ func scanUserKey(kvp *store.KVPair) ([]byte, bool) {
 }
 
 func mergeAndTrimScanResultsWithOptions(out []*store.KVPair, kvs []*store.KVPair, limit int, reverse bool, dedupeByKey bool) []*store.KVPair {
+	return mergeAndTrimScanResults(out, kvs, limit, reverse, dedupeByKey, false)
+}
+
+func mergeAndTrimScanResults(out, kvs []*store.KVPair, limit int, reverse, dedupeByKey, matchGroup bool) []*store.KVPair {
 	if len(kvs) == 0 {
 		return out
 	}
-	if dedupeByKey {
-		out = appendReplacingKVsByKey(out, kvs)
+	if dedupeByKey || matchGroup {
+		out = appendReplacingScanKVs(out, kvs, matchGroup)
 	} else {
 		out = append(out, kvs...)
 	}
@@ -4784,19 +4805,30 @@ func mergeAndTrimReverseScanResults(out []*store.KVPair, kvs []*store.KVPair, li
 	return mergeAndTrimScanResultsWithOptions(out, kvs, limit, true, false)
 }
 
-func appendReplacingKVsByKey(out []*store.KVPair, kvs []*store.KVPair) []*store.KVPair {
-	indexByKey := make(map[string]int, len(out)+len(kvs))
+func appendReplacingScanKVs(out, kvs []*store.KVPair, matchGroup bool) []*store.KVPair {
+	type identity struct {
+		raw   string
+		group uint64
+	}
+	keyFor := func(row *store.KVPair) identity {
+		key := identity{raw: string(row.Key)}
+		if matchGroup {
+			key.group = row.RouteGroupID
+		}
+		return key
+	}
+	indexByKey := make(map[identity]int, len(out)+len(kvs))
 	for i, kvp := range out {
 		if kvp == nil {
 			continue
 		}
-		indexByKey[string(kvp.Key)] = i
+		indexByKey[keyFor(kvp)] = i
 	}
 	for _, kvp := range kvs {
 		if kvp == nil {
 			continue
 		}
-		key := string(kvp.Key)
+		key := keyFor(kvp)
 		if idx, ok := indexByKey[key]; ok {
 			out[idx] = kvp
 			continue

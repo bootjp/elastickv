@@ -100,8 +100,8 @@ func (s *ShardStore) scanVisibleRoute(ctx context.Context, g *ShardGroup, route 
 // These operations must inspect the whole key history or enumerate keys.
 // Reject them on a promoted V4 range while their ordinary MVCC path
 // cannot observe the imported generation.
-func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Request, proofs []migrationAdmissionProof) error {
-	if !requiresGenerationMutationRead(req) {
+func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Request, view store.MigrationServingState, ranges []migrationApplyRange) error {
+	if len(view.Ownership)+len(view.Partitions.Partitions) == 0 || !requiresGenerationMutationRead(req) {
 		return nil
 	}
 	st, ok := f.store.(store.RaftControlMetadataStore)
@@ -118,15 +118,78 @@ func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Requ
 	if policy.Identity.Group != f.shardGroupID {
 		return errAppliedGenerationUnavailable
 	}
+	return checkGenerationMutationFootprint(req, ranges, migrationAdmissionProofs(view), policy.Identity.Group, activation)
+}
+
+func checkGenerationMutationFootprint(req *pb.Request, ranges []migrationApplyRange, proofs []migrationAdmissionProof, group, activation uint64) error {
 	for _, proof := range proofs {
-		if proof.AppliedIndex > activation && proof.MinWriteTSExclusive != 0 && !proof.Staged {
+		if proof.Role != store.MigrationOwner || proof.LocalGroupID != group || proof.AppliedIndex <= activation ||
+			proof.MinWriteTSExclusive == 0 || proof.Staged {
+			continue
+		}
+		if generationMutationIntersects(req, proof.RouteStart, proof.RouteEnd) ||
+			generationTxnIntersects(req, ranges, proof.RouteStart, proof.RouteEnd) {
 			return ErrRouteCutoverPending
 		}
 	}
 	return nil
 }
 
+func generationMutationIntersects(req *pb.Request, start, end []byte) bool {
+	for _, mut := range req.GetMutations() {
+		key := mut.GetKey()
+		if mut.GetOp() == pb.Op_DEL_PREFIX {
+			lo, hi := routePrefixRange(key)
+			if legacyListDeltaPrefixOverlap(key) || routeRangeIntersects(start, end, lo, hi) {
+				return true
+			}
+		}
+		if mut.GetRequireAbsent() && generationKeyIntersects(key, start, end) {
+			return true
+		}
+	}
+	return false
+}
+
+func generationKeyIntersects(key, start, end []byte) bool {
+	lo, hi := readinessRouteRangeForScan(key, nextScanCursor(key))
+	if routeRangeIntersects(start, end, lo, hi) {
+		return true
+	}
+	return generationLegacyAliasIntersects(key, start, end)
+}
+
+func generationTxnIntersects(req *pb.Request, ranges []migrationApplyRange, start, end []byte) bool {
+	if !req.GetIsTxn() || requestUsesCAS(req) {
+		return false
+	}
+	for _, r := range ranges {
+		if routeRangeIntersects(start, end, r.start, r.end) {
+			return true
+		}
+	}
+	for _, mut := range req.GetMutations() {
+		if generationLegacyAliasIntersects(mut.GetKey(), start, end) {
+			return true
+		}
+	}
+	for _, key := range req.GetReadKeys() {
+		if generationLegacyAliasIntersects(key, start, end) {
+			return true
+		}
+	}
+	return false
+}
+
+func generationLegacyAliasIntersects(key, start, end []byte) bool {
+	logical := store.ExtractLegacyListUserKeyFromDelta(key)
+	return logical != nil && routeRangeIntersects(start, end, logical, nextScanCursor(logical))
+}
+
 func requiresGenerationMutationRead(req *pb.Request) bool {
+	if req.GetIsTxn() && !requestUsesCAS(req) {
+		return true
+	}
 	for _, mut := range req.GetMutations() {
 		if mut.GetOp() == pb.Op_DEL_PREFIX || mut.GetRequireAbsent() {
 			return true
