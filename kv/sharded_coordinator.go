@@ -23,6 +23,7 @@ import (
 )
 
 type ShardGroup struct {
+	generationLookup     GenerationLookup
 	Engine               raftengine.Engine
 	Store                store.MVCCStore
 	Txn                  Transactional

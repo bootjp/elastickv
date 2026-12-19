@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -86,4 +88,79 @@ func TestPreparedBracketResume(t *testing.T) {
 	require.NoError(t, err)
 	_, err = st.GetAt(t.Context(), []byte("b"), 9)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	b := store.GenerationBinding{Group: 3, Header: prepared.Header, HeaderDigest: fixture.digest, SealDigest: prepared.SealDigest, Capacity: prepared.Capacity, Authority: prepared.Authority}
+	ctx := t.Context()
+	key := []byte("b")
+	_, err = b.GetAt(ctx, st, key, 9)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	state := readerOwner("protected-transfer", 11)
+	b.RouteID, b.Floor = state.RouteID, state.MinWriteTSExclusive
+	writer, ok := st.(store.MigrationOwnershipStore)
+	require.True(t, ok)
+	require.NoError(t, writer.ClearMigrationStateWithOwnership(ctx, state, 7))
+	require.NoError(t, st.Close())
+	st = open()
+	stale := b
+	stale.Floor--
+	_, err = stale.GetAt(ctx, st, key, 9)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	record, err := b.GetAt(ctx, st, key, 9)
+	require.NoError(t, err)
+	require.Equal(t, "value", string(record.Value))
+	rows, err := b.ScanAt(ctx, st, key, []byte("c"), 1, 9, true)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, record.Value, rows[0].Value)
+	progress, ok := st.(interface{ LastAppliedIndex() (uint64, bool, error) })
+	require.True(t, ok)
+	idx, known, err := progress.LastAppliedIndex()
+	require.NoError(t, err)
+	require.True(t, known)
+	require.Equal(t, uint64(7), idx)
+	checkSnapshotIsolation(t, st, b)
+	state.JobID++
+	state.CatalogVersion++
+	state.Role = store.MigrationNonOwner
+	state.OwnerGroupID = 2
+	writer, ok = st.(store.MigrationOwnershipStore)
+	require.True(t, ok)
+	require.NoError(t, writer.ClearMigrationStateWithOwnership(ctx, state, 8))
+	_, err = b.GetAt(ctx, st, key, 9)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+}
+
+func checkSnapshotIsolation(t *testing.T, st targetStore, b store.GenerationBinding) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	key := []byte("b")
+	pinned := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+			done <- ctx.Err()
+		case <-pinned:
+			done <- st.PutAt(ctx, key, []byte("after"), 12, 0)
+		}
+	}()
+	during := b
+	during.Authority.VerifyHeader = func(h *v4.AuthenticatedHeader) error {
+		close(pinned)
+		select {
+		case err := <-done:
+			if err != nil {
+				return err
+			}
+			return b.Authority.VerifyHeader(h)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	before, err := during.GetAt(ctx, st, key, 12)
+	require.NoError(t, err)
+	require.Equal(t, "value", string(before.Value))
+	after, err := b.GetAt(ctx, st, key, 12)
+	require.NoError(t, err)
+	require.Equal(t, "after", string(after.Value))
 }

@@ -19,13 +19,14 @@ func seedScopedOwnershipReturn(t *testing.T, st store.MVCCStore) scopedCASOwner 
 	require.NoError(t, f.persistMigrationVersionIdentity(ctx))
 	key := []byte("key")
 	require.NoError(t, st.PutAt(ctx, key, []byte("original"), 12, 0))
+	hash := restoredRouteDigest(t)
 	writer, ok := st.(store.MigrationOwnershipStore)
 	require.True(t, ok)
 	move := func(job, group, index uint64) {
 		state := store.MigrationOwnershipState{
 			Generation: "0123456789abcdef", JobID: job, LocalGroupID: 7, OwnerGroupID: group, CatalogVersion: job + 20,
 			ConfigurationIndex: 5, MinWriteTSExclusive: 15, RouteStart: []byte("a"), RouteEnd: []byte("z"),
-			Role: store.MigrationOwner, RouteID: 3, DescriptorHash: make([]byte, 32), WriteFloorKnown: true,
+			Role: store.MigrationOwner, RouteID: 3, DescriptorHash: hash, WriteFloorKnown: true,
 		}
 		if group != 7 {
 			state.Role = store.MigrationNonOwner
@@ -62,10 +63,13 @@ func testRestoredScopedCAS(t *testing.T, st store.MVCCStore, old scopedCASOwner)
 		return applyCASFrame(t, f, index, req)
 	}
 	requireCASRejection(t, apply(21, old.token(12)), ErrVersionCASUnavailable)
-	require.Nil(t, apply(22, current.token(12)))
+	// The restored ownership certificate has no generation data. Even a
+	// current token must not compare against the previous owner's raw row.
+	requireCASRejection(t, apply(22, current.token(12)), ErrVersionCASUnavailable)
 	value, err := st.GetAt(ctx, key, 40)
 	require.NoError(t, err)
-	require.Equal(t, "updated", string(value))
+	require.Equal(t, "original", string(value))
+	checkRestoredGeneration(t, st, f, current, apply)
 }
 
 func TestScopedCASFrameIsolation(t *testing.T) {

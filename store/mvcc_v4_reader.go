@@ -18,13 +18,15 @@ import (
 type GenerationReader struct {
 	generation *MigrationGeneration
 	floor      uint64
+	routeID    uint64
 }
 
 func (g *MigrationGeneration) Reader() (GenerationReader, error) {
-	floor, err := g.ownerFloor()
+	owner, err := g.readerOwner()
 	if err != nil {
 		return GenerationReader{}, err
 	}
+	floor := owner.MinWriteTSExclusive
 	if floor < g.transfer.job.cut || floor == math.MaxUint64 {
 		return GenerationReader{}, ErrMigrationOwnership
 	}
@@ -32,7 +34,7 @@ func (g *MigrationGeneration) Reader() (GenerationReader, error) {
 		return GenerationReader{}, err
 	}
 	pinned := *g
-	return GenerationReader{generation: &pinned, floor: floor}, nil
+	return GenerationReader{generation: &pinned, floor: floor, routeID: owner.RouteID}, nil
 }
 
 func (r GenerationReader) scope(ts uint64) (*raftEntryScope, error) {
@@ -86,7 +88,7 @@ func (g *MigrationGeneration) baseHead(sc *raftEntryScope, key []byte, ts uint64
 	raw, overflow := g.transfer.rowKey(key, min(ts, g.transfer.job.cut))
 	lower := sc.store.keys.meta(append([]byte(RaftControlMetadataPrefix), raw...))
 	prefix := lower[:len(lower)-timestampSize]
-	it, err := sc.batch.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: PrefixScanEnd(bytes.Clone(prefix))})
+	it, err := sc.generationData().NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: PrefixScanEnd(bytes.Clone(prefix))})
 	if err != nil {
 		return VersionedValue{}, errors.WithStack(err)
 	}
@@ -147,7 +149,7 @@ func validOverflowKey(body, key []byte, n int, size uint64) bool {
 func (r GenerationReader) postCut(sc *raftEntryScope, key []byte, ts uint64) (VersionedValue, error) {
 	s := sc.store
 	seek, end := s.keys.pointBounds(key, ts)
-	it, err := sc.batch.NewIter(&pebble.IterOptions{LowerBound: seek, UpperBound: end})
+	it, err := sc.generationData().NewIter(&pebble.IterOptions{LowerBound: seek, UpperBound: end})
 	if err != nil {
 		return VersionedValue{}, errors.WithStack(err)
 	}
@@ -305,7 +307,7 @@ func (r GenerationReader) liveRows(sc *raftEntryScope, scan pebbleScanOptions) (
 	const pageSize = 128
 	scan.limit = pageSize
 	for {
-		page, _, err := sc.store.scanPageInReader(t.ctx, sc.batch, scan)
+		page, _, err := sc.store.scanPageInReader(t.ctx, sc.generationData(), scan)
 		if err != nil {
 			return nil, err
 		}
@@ -351,21 +353,23 @@ func (g *MigrationGeneration) BindOwner() (context.Context, error) {
 	return context.WithValue(g.transfer.ctx, generationContextKey{}, reader), nil
 }
 
-func (g *MigrationGeneration) ownerFloor() (uint64, error) {
+func (g *MigrationGeneration) readerOwner() (MigrationOwnershipState, error) {
 	t := g.transfer
 	if err := t.generationScope(); err != nil {
-		return 0, err
+		return MigrationOwnershipState{}, err
 	}
 	st, ok := t.st.(*pebbleStore)
 	if !ok {
-		return 0, ErrRaftControlScopeRequired
+		return MigrationOwnershipState{}, ErrRaftControlScopeRequired
+	}
+	if sc := st.raftEntryScopeFrom(t.ctx); sc != nil && sc.generationSnapshot != nil {
+		return g.appliedOwner(sc.generationOwners)
 	}
 	view, err := st.MigrationServingState(t.ctx)
 	if err != nil {
-		return 0, err
+		return MigrationOwnershipState{}, err
 	}
-	owner, err := g.appliedOwner(view)
-	return owner.MinWriteTSExclusive, err
+	return g.appliedOwner(view)
 }
 
 func (g *MigrationGeneration) appliedOwner(view MigrationServingState) (MigrationOwnershipState, error) {

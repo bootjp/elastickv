@@ -39,6 +39,7 @@ func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
 }
 
 type kvFSM struct {
+	generationLookup          GenerationLookup
 	mvccStartupVerifier       MVCCStartupVerifier
 	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer

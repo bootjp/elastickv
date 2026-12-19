@@ -652,6 +652,9 @@ func (s *ShardStore) localReadPoint(ctx context.Context, g *ShardGroup, route di
 		}
 		return readVersionOnInitialRoute(ctx, g, route, key, ts)
 	}
+	if g.generationRoute(ctx, route) {
+		return g.generationPoint(ctx, route, key, ts)
+	}
 	value, err := g.Store.GetAt(ctx, key, ts)
 	return store.VersionedValue{Value: value}, errors.WithStack(err)
 }
@@ -4048,14 +4051,7 @@ func (s *ShardStore) scanRouteLocal(
 	if err != nil {
 		return nil, err
 	}
-	if routeHasStagedVisibility(route) {
-		return s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
-	}
-	if reverse {
-		return localReverseScanRows(ctx, g.Store, start, end, limit, ts)
-	}
-	kvs, err := g.Store.ScanAt(ctx, start, end, limit, ts)
-	return kvs, errors.WithStack(err)
+	return s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, reverse)
 }
 
 func (s *ShardStore) scanRouteAtLeaderPhysicalLimit(
@@ -4073,6 +4069,9 @@ func (s *ShardStore) scanRouteAtLeaderPhysicalLimit(
 	route, err = s.targetReadyRouteForRange(ctx, g, route, start, end)
 	if err != nil {
 		return nil, false, err
+	}
+	if g.generationRoute(ctx, route) {
+		return nil, false, store.ErrNotSupported
 	}
 	kvs, limitReached, err := scanLocalPhysicalLimit(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
 	if err != nil {
@@ -4102,15 +4101,7 @@ func (s *ShardStore) scanRouteAtLeader(
 	if err != nil {
 		return nil, err
 	}
-	var kvs []*store.KVPair
-	switch {
-	case routeHasStagedVisibility(route):
-		kvs, err = s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
-	case reverse:
-		kvs, err = localReverseScanRows(ctx, g.Store, start, end, limit, ts)
-	default:
-		kvs, err = g.Store.ScanAt(ctx, start, end, limit, ts)
-	}
+	kvs, err := s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, reverse)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -4577,18 +4568,7 @@ func (s *ShardStore) scanRouteAtLeaderRouteFilter(
 	routeStart []byte,
 	routeEnd []byte,
 ) ([]*store.KVPair, []*store.KVPair, error) {
-	var (
-		kvs []*store.KVPair
-		err error
-	)
-	switch {
-	case routeHasStagedVisibility(route):
-		kvs, err = s.scanRouteWithStagedVisibility(ctx, g, route, start, end, limit, ts, reverse)
-	case reverse:
-		kvs, err = localReverseScanRows(ctx, g.Store, start, end, limit, ts)
-	default:
-		kvs, err = g.Store.ScanAt(ctx, start, end, limit, ts)
-	}
+	kvs, err := s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, reverse)
 	if err != nil {
 		return nil, nil, errors.WithStack(err)
 	}

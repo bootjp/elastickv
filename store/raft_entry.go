@@ -72,13 +72,15 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
-	v4Measured       v4MeasuredUsage
-	drainPublication bool
-	closed           bool
-	store            *pebbleStore
-	db               *pebble.DB
-	batch            *pebble.Batch
-	appliedIndex     uint64
+	generationSnapshot *pebble.Snapshot
+	generationOwners   MigrationServingState
+	v4Measured         v4MeasuredUsage
+	drainPublication   bool
+	closed             bool
+	store              *pebbleStore
+	db                 *pebble.DB
+	batch              *pebble.Batch
+	appliedIndex       uint64
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
 	minStagedTS           uint64 // lowest timestamp that could become visible before sync

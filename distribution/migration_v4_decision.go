@@ -170,6 +170,28 @@ func (s *CatalogStore) MigrationDecisionAt(ctx context.Context, id, ts uint64) (
 	return decodeDecision(id, raw)
 }
 
+// StageParticipantCommit is called only after protected apply verifies the
+// catalog receipt against the participant's terminal record.
+func (d MigrationDecision) StageParticipantCommit(ctx context.Context, st store.RaftControlMetadataStore) error {
+	if d.CommitVersion <= d.Cut.Version {
+		return ErrMigrationDecision
+	}
+	raw, err := d.encode()
+	if err != nil {
+		return err
+	}
+	return errors.WithStack(store.StageParticipantDecision(ctx, st, d.Cut.JobID, raw))
+}
+
+func ParticipantCommit(ctx context.Context, st store.RaftControlMetadataStore, id uint64) (MigrationDecision, error) {
+	raw, err := store.ParticipantDecision(ctx, st, id)
+	if err != nil {
+		return MigrationDecision{}, errors.WithStack(err)
+	}
+	d, _, err := decodeDecision(id, raw)
+	return d, err
+}
+
 func decodeDecision(id uint64, raw []byte) (MigrationDecision, bool, error) {
 	var d MigrationDecision
 	if len(raw) < 2 || len(raw) > maxOwnershipPartitionManifestBytes || raw[0] != 1 || json.Unmarshal(raw[1:], &d) != nil {

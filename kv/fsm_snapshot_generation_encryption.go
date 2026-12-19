@@ -86,6 +86,7 @@ func (f *kvFSM) prepareSnapshotTailCandidate(st store.MVCCStore, index, ceiling,
 	candidate := newKVFSMWithHLC(st, NewHLC(), WithActiveTimestampTracker(NewActiveTimestampTracker()), WithRouteHistory(f.routes, f.shardGroupID),
 		WithMVCCActivationAuthorizer(f.mvccActivationAuthorizer), WithMVCCLearnerCompletionAuthorizer(f.mvccLearnerAuthorizer),
 		WithRouteActivationAuthorizer(f.routeActivationAuthorizer),
+		WithGenerationLookup(f.generationLookup),
 		WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
 	var target raftengine.StateMachine = candidate
 	if fork.applier != nil {

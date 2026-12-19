@@ -145,7 +145,7 @@ func readScopedVersion(ctx context.Context, g *ShardGroup, route distribution.Ro
 	if err := g.versionReadAdmission(ctx); err != nil {
 		return store.VersionedValue{}, err
 	}
-	record, readErr := store.GetVersionAt(ctx, g.Store, key, ts)
+	record, readErr := g.generationPoint(ctx, route, key, ts)
 	if readErr != nil && !errors.Is(readErr, store.ErrKeyNotFound) {
 		return store.VersionedValue{}, errors.WithStack(readErr)
 	}
