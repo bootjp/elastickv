@@ -1203,7 +1203,7 @@ func (s *ShardStore) CommittedVersionAtWithReadFence(ctx context.Context, key []
 	// without raft; preserve the existing local-only fallback there.
 	engine := engineForGroup(g)
 	if engine == nil {
-		return committedVersionAtForRoute(ctx, g.Store, route, key, commitTS)
+		return g.committedVersionAtForRoute(ctx, route, key, commitTS)
 	}
 	if !isLinearizableRaftLeader(ctx, engine) && !tryEngineLinearizableFence(ctx, engine) {
 		// A failed second fence cannot prove the version is absent. In
@@ -1214,10 +1214,15 @@ func (s *ShardStore) CommittedVersionAtWithReadFence(ctx context.Context, key []
 	if err != nil {
 		return false, err
 	}
-	return committedVersionAtForRoute(ctx, g.Store, route, key, commitTS)
+	return g.committedVersionAtForRoute(ctx, route, key, commitTS)
 }
 
-func committedVersionAtForRoute(ctx context.Context, st store.MVCCStore, route distribution.Route, key []byte, commitTS uint64) (bool, error) {
+func (g *ShardGroup) committedVersionAtForRoute(ctx context.Context, route distribution.Route, key []byte, commitTS uint64) (bool, error) {
+	if g.generationRoute(ctx, route) {
+		stamp, exists, err := g.generationCommit(ctx, route, key, commitTS)
+		return exists && stamp == commitTS, err
+	}
+	st := g.Store
 	if routeHasStagedVisibility(route) {
 		// Promotion atomically moves staged versions to live keys. Probe the
 		// shrinking staged side first so a move between reads cannot hide a
@@ -3964,15 +3969,8 @@ func (s *ShardStore) scanRouteAtDirectionPhysicalLimit(
 	}
 
 	if engineForGroup(g) == nil {
-		if routeHasStagedVisibility(route) {
-			kvs, err := s.scanRouteLocal(ctx, g, route, start, end, visibleLimit, ts, reverse)
-			return markScanRouteGroup(kvs, route.GroupID, markRouteGroup), false, err
-		}
-		kvs, limitReached, err := scanLocalPhysicalLimit(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
-		if err != nil {
-			return nil, limitReached, errors.WithStack(err)
-		}
-		return markScanRouteGroup(filterScanInternalKVs(kvs), route.GroupID, markRouteGroup), limitReached, nil
+		kvs, reached, err := s.scanEngineLessPhysicalLimit(ctx, g, route, start, end, visibleLimit, physicalLimit, ts, reverse)
+		return markScanRouteGroup(kvs, route.GroupID, markRouteGroup), reached, err
 	}
 
 	if isLinearizableRaftLeader(ctx, engineForGroup(g)) {
@@ -3983,6 +3981,29 @@ func (s *ShardStore) scanRouteAtDirectionPhysicalLimit(
 	// RawScanAt cannot enforce physicalLimit, so report truncation and let
 	// callers fail closed instead of proxying an unbounded physical scan.
 	return nil, true, nil
+}
+
+func (s *ShardStore) scanEngineLessPhysicalLimit(
+	ctx context.Context,
+	g *ShardGroup,
+	route distribution.Route,
+	start, end []byte,
+	visibleLimit, physicalLimit int,
+	ts uint64,
+	reverse bool,
+) ([]*store.KVPair, bool, error) {
+	if g.generationRoute(ctx, route) {
+		return nil, false, store.ErrNotSupported
+	}
+	if routeHasStagedVisibility(route) {
+		kvs, err := s.scanRouteLocal(ctx, g, route, start, end, visibleLimit, ts, reverse)
+		return kvs, false, err
+	}
+	kvs, reached, err := scanLocalPhysicalLimit(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
+	if err != nil {
+		return nil, reached, errors.WithStack(err)
+	}
+	return filterScanInternalKVs(kvs), reached, nil
 }
 
 func (s *ShardStore) scanReadyLeaderPhysicalLimit(

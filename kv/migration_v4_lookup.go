@@ -13,12 +13,12 @@ import (
 // AppliedGenerationLookup receives the actual store on each invocation.
 // Startup replay and snapshot verification may use a different database.
 func AppliedGenerationLookup(codec v4.Codec) GenerationLookup {
-	return func(ctx context.Context, st store.MVCCStore, group uint64, start, end []byte) (store.GenerationBinding, error) {
+	return func(ctx context.Context, st store.MVCCStore, group, routeID uint64, start, end []byte) (store.GenerationBinding, error) {
 		meta, ok := st.(store.RaftControlMetadataStore)
 		if !ok || codec == nil {
 			return store.GenerationBinding{}, ErrVersionCASUnavailable
 		}
-		owner, err := generationOwner(ctx, st, group, start, end)
+		owner, err := generationOwner(ctx, st, group, routeID, start, end)
 		if err != nil {
 			return store.GenerationBinding{}, err
 		}
@@ -30,18 +30,31 @@ func AppliedGenerationLookup(codec v4.Codec) GenerationLookup {
 	}
 }
 
-func generationOwner(ctx context.Context, st store.MVCCStore, group uint64, start, end []byte) (store.MigrationOwnershipState, error) {
+func generationOwner(ctx context.Context, st store.MVCCStore, group, routeID uint64, start, end []byte) (store.MigrationOwnershipState, error) {
 	view, err := readMigrationServingState(ctx, st)
 	if err != nil {
 		return store.MigrationOwnershipState{}, err
 	}
 	lo, hi := readinessRouteRangeForScan(start, end)
+	p, err := generationOwnerForRange(view, group, routeID, lo, hi)
+	if err != nil && routeID != 0 && isLegacyDeltaGenerationScan(start, end) {
+		// A scoped legacy scan can also route by the embedded list key.
+		// Match the caller's selected route in either namespace.
+		if key := store.ExtractLegacyListUserKeyFromDeltaScanPrefix(start); key != nil {
+			return generationOwnerForRange(view, group, routeID, key, nextScanCursor(key))
+		}
+	}
+	return p, err
+}
+
+func generationOwnerForRange(view store.MigrationServingState, group, routeID uint64, lo, hi []byte) (store.MigrationOwnershipState, error) {
 	proofs, err := migrationAdmissionRangeProofs(view, migrationApplyRange{lo, hi})
 	if err != nil || len(proofs) != 1 || proofs[0].partition != nil {
 		return store.MigrationOwnershipState{}, errors.Join(ErrRouteCutoverPending, err)
 	}
 	p := proofs[0].MigrationOwnershipState
-	if p.Role != store.MigrationOwner || p.LocalGroupID != group || p.Staged || p.OwnerGroupID != group {
+	if p.Role != store.MigrationOwner || p.LocalGroupID != group || p.Staged || p.OwnerGroupID != group ||
+		(routeID != 0 && p.RouteID != routeID) {
 		return store.MigrationOwnershipState{}, ErrRouteCutoverPending
 	}
 	return p, nil
@@ -108,8 +121,9 @@ func committedBracket(d distribution.MigrationDecision, start, end []byte) (dist
 	if err != nil {
 		return distribution.MigrationV4ManifestEntry{}, distribution.MigrationSeal{}, errors.WithStack(err)
 	}
+	legacyDeltaScan := isLegacyDeltaGenerationScan(start, end)
 	for _, e := range m.Entries() {
-		if e.Disposition != distribution.MigrationV4Export || !e.ContainsRawKey(start) {
+		if e.Disposition != distribution.MigrationV4Export || !generationBracketStartsAt(e, start, legacyDeltaScan) {
 			continue
 		}
 		if len(e.End) != 0 && (len(end) == 0 || bytes.Compare(end, e.End) > 0) {
@@ -122,4 +136,23 @@ func committedBracket(d distribution.MigrationDecision, start, end []byte) (dist
 		}
 	}
 	return distribution.MigrationV4ManifestEntry{}, distribution.MigrationSeal{}, store.ErrMigrationOwnership
+}
+
+// Legacy list deltas share a byte prefix with list metadata. Only a
+// recognized scan interval bypasses the complete-key family check.
+func isLegacyDeltaGenerationScan(start, end []byte) bool {
+	if !isLegacyListDeltaScan(start) || len(end) == 0 || bytes.Equal(end, nextScanCursor(start)) {
+		return false
+	}
+	if isBroadLegacyListDeltaScan(start) && !bytes.Equal(start, []byte(store.LegacyListMetaDeltaPrefix)) {
+		return false
+	}
+	return bytes.Compare(start, end) < 0 && bytes.Compare(end, store.PrefixScanEnd(bytes.Clone(start))) <= 0
+}
+
+func generationBracketStartsAt(e distribution.MigrationV4ManifestEntry, start []byte, legacyDeltaScan bool) bool {
+	if legacyDeltaScan {
+		return e.Family == distribution.MigrationFamilyLegacyListMetaDelta && bytes.Compare(start, e.Start) >= 0
+	}
+	return e.ContainsRawKey(start)
 }

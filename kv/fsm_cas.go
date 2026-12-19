@@ -101,7 +101,7 @@ func casEntryHalt(err error) any {
 }
 
 func isCASApplyVerdict(err error) bool {
-	if haltResponseFor(err) != nil {
+	if haltResponseFor(err) != nil || errors.Is(err, errAppliedGenerationUnavailable) {
 		return false
 	}
 	return isRawApplyVerdict(err) || errors.Is(err, ErrCASMismatch) ||

@@ -19,6 +19,7 @@ type GenerationReader struct {
 	generation *MigrationGeneration
 	floor      uint64
 	routeID    uint64
+	checkRow   bool
 }
 
 func (g *MigrationGeneration) Reader() (GenerationReader, error) {
@@ -26,12 +27,16 @@ func (g *MigrationGeneration) Reader() (GenerationReader, error) {
 	if err != nil {
 		return GenerationReader{}, err
 	}
+	if err := g.VerifyRows(); err != nil {
+		return GenerationReader{}, err
+	}
+	return g.readerForOwner(owner)
+}
+
+func (g *MigrationGeneration) readerForOwner(owner MigrationOwnershipState) (GenerationReader, error) {
 	floor := owner.MinWriteTSExclusive
 	if floor < g.transfer.job.cut || floor == math.MaxUint64 {
 		return GenerationReader{}, ErrMigrationOwnership
-	}
-	if err := g.VerifyRows(); err != nil {
-		return GenerationReader{}, err
 	}
 	pinned := *g
 	return GenerationReader{generation: &pinned, floor: floor, routeID: owner.RouteID}, nil
@@ -79,7 +84,46 @@ func (r GenerationReader) HeadAt(key []byte, ts uint64) (VersionedValue, error) 
 			return head, err
 		}
 	}
-	return g.baseHead(sc, key, ts)
+	return r.readBaseHead(sc, key, ts)
+}
+
+func (r GenerationReader) readBaseHead(sc *raftEntryScope, key []byte, ts uint64) (VersionedValue, error) {
+	g := r.generation
+	record, err := g.baseHead(sc, key, ts)
+	if r.checkRow {
+		err = g.checkBaseHead(key, ts, record, err)
+		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+			sc.store.generationVerification.invalidate()
+		}
+	}
+	return record, err
+}
+
+// Reconcile a cache hit with the indexed export as well as the copied row.
+// This distinguishes an untouched key from a missing or altered copy.
+func (g *MigrationGeneration) checkBaseHead(key []byte, ts uint64, row VersionedValue, rowErr error) error {
+	if rowErr != nil && !errors.Is(rowErr, ErrKeyNotFound) {
+		return rowErr
+	}
+	e, err := g.seek(key, min(ts, g.transfer.job.cut))
+	if err != nil {
+		return err
+	}
+	if e == nil || e.Kind == v4.Absent {
+		if errors.Is(rowErr, ErrKeyNotFound) {
+			return rowErr
+		}
+		return errV4Stream
+	}
+	if rowErr != nil || !matchesGenerationEvent(row, e) {
+		return errV4Stream
+	}
+	return nil
+}
+
+func matchesGenerationEvent(row VersionedValue, e *v4.Event) bool {
+	return row.TS == e.OriginalTS && row.ExpireAt == e.ExpireAt &&
+		row.Tombstone == (e.Kind == v4.Delete) && bytes.Equal(row.Value, e.Payload)
 }
 
 // Reader verified the complete immutable row set in this entry. The

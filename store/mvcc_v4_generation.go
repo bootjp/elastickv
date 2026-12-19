@@ -20,31 +20,44 @@ type MigrationGeneration struct {
 // OpenGeneration verifies the complete stored chain before it can be used
 // for promotion. A different job with identical values is not interchangeable.
 func (t MigrationV4Transfer) OpenGeneration(header, expected [sha256.Size]byte) (*MigrationGeneration, error) {
+	g, seal, err := t.loadGeneration(header, expected)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.verifyProjectedSeal(seal); err != nil {
+		return nil, generationReadError(err)
+	}
+	return g, nil
+}
+
+// loadGeneration checks the current seal and progress even when the
+// caller has already verified the chain and its materialized rows.
+func (t MigrationV4Transfer) loadGeneration(header, expected [sha256.Size]byte) (*MigrationGeneration, *v4.Seal, error) {
 	if v4IndexedScope(t.ctx, t.st) == nil {
-		return nil, ErrRaftControlScopeRequired
+		return nil, nil, ErrRaftControlScopeRequired
 	}
 	if t.job.headerDigest != header {
-		return nil, ErrMigrationOwnership
+		return nil, nil, ErrMigrationOwnership
 	}
 	raw, err := readV4Metadata(t.ctx, t.st, t.job.key('s', 0))
 	if err != nil {
-		return nil, generationReadError(err)
+		return nil, nil, generationReadError(err)
 	}
 	if sha256.Sum256(raw) != expected {
-		return nil, ErrMigrationOwnership
+		return nil, nil, ErrMigrationOwnership
 	}
 	var seal v4.Seal
 	if err := t.job.codec.DecodeSeal(raw, &seal); err != nil {
-		return nil, errors.Wrap(err, "decode generation seal")
+		return nil, nil, errors.Wrap(err, "decode generation seal")
 	}
-	if err := t.verifyProjectedSeal(&seal); err != nil {
-		return nil, generationReadError(err)
-	}
-	_, count, err := t.job.progress(t.ctx, t.st)
+	last, count, err := t.job.progress(t.ctx, t.st)
 	if err != nil {
-		return nil, generationReadError(err)
+		return nil, nil, generationReadError(err)
 	}
-	return &MigrationGeneration{transfer: t, pages: count}, nil
+	if last != seal.TerminalSequence {
+		return nil, nil, errV4Stream
+	}
+	return &MigrationGeneration{transfer: t, pages: count}, &seal, nil
 }
 
 // Missing generation metadata is not a negative user-key lookup.

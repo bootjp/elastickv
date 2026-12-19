@@ -81,12 +81,23 @@ func stageRestoredGeneration(t *testing.T, st store.MVCCStore) distribution.Migr
 	return d
 }
 
+type pageCountingMigrationCodec struct {
+	migrationwire.Codec
+	decodedPages int
+}
+
+func (c *pageCountingMigrationCodec) DecodePage(raw []byte, page *v4.Page) error {
+	c.decodedPages++
+	return c.Codec.DecodePage(raw, page)
+}
+
 func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner scopedCASOwner, apply func(uint64, []byte) any) {
 	t.Helper()
 	ctx := t.Context()
 	key := []byte("key")
 	d := stageRestoredGeneration(t, st)
-	lookup := AppliedGenerationLookup(migrationwire.Codec{})
+	codec := &pageCountingMigrationCodec{}
+	lookup := AppliedGenerationLookup(codec)
 	WithGenerationLookup(lookup)(f)
 	g := &ShardGroup{Store: st}
 	g.ConfigureGenerationLookup(lookup)
@@ -119,6 +130,20 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	value, err := shards.localGetAt(ctx, g, route, key, 30)
 	require.NoError(t, err)
 	require.Equal(t, "imported", string(value))
+	require.GreaterOrEqual(t, codec.decodedPages, 2, "cold read verifies the page chain and retained rows")
+	codec.decodedPages = 0
+	fenced := route
+	fenced.State = distribution.RouteStateWriteFenced
+	value, err = shards.localGetAt(ctx, g, fenced, key, 30)
+	require.NoError(t, err)
+	require.Equal(t, "imported", string(value))
+	require.Equal(t, 1, codec.decodedPages, "warm read checks only the page reached by the seek")
+	for _, version := range []uint64{12, 13, 14} {
+		exact, err := shards.CommittedVersionAtWithReadFence(ctx, key, version, owner.version)
+		require.NoError(t, err)
+		require.Equal(t, version == 13, exact)
+	}
+
 	stamp, exists, err := shards.localLatestCommitTS(ctx, g, route, key)
 	require.NoError(t, err)
 	require.True(t, exists)
@@ -137,6 +162,13 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, value, rows[0].Value)
+	for _, reverse := range []bool{false, true} {
+		rows, limited, err := shards.scanRouteAtDirectionPhysicalLimit(ctx, route, key, []byte("l"), 1, 16, 30, reverse)
+		require.ErrorIs(t, err, store.ErrNotSupported)
+		require.Empty(t, rows)
+		require.False(t, limited)
+	}
+
 	record, err := shards.localReadPoint(ctx, g, route, key, 30, true)
 	require.NoError(t, err)
 	require.Equal(t, owner.token(13), record.ScopedVersion)
@@ -149,4 +181,36 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	value, err = shards.localGetAt(ctx, g, route, key, 40)
 	require.NoError(t, err)
 	require.Equal(t, "updated", string(value))
+}
+
+func TestCommittedBracketLegacyListDeltaScan(t *testing.T) {
+	key := []byte("key")
+	legacyPrefix := store.LegacyListMetaDeltaScanPrefix(key)
+	delta := store.LegacyListMetaDeltaKey(key, 13, 1)
+	d := distribution.MigrationDecision{Cut: distribution.MigrationCut{
+		Source: distribution.RouteDescriptor{Start: []byte("a"), End: []byte("z")},
+	}}
+	manifest, err := distribution.PlanMigrationV4Manifest(d.Cut.Source.Start, d.Cut.Source.End)
+	require.NoError(t, err)
+	for _, entry := range manifest.Entries() {
+		if entry.Disposition == distribution.MigrationV4Export {
+			d.Exports = append(d.Exports, distribution.MigrationSeal{BracketID: entry.BracketID})
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		start, end []byte
+		family     uint32
+	}{
+		{"legacy prefix scan", legacyPrefix, store.PrefixScanEnd(bytes.Clone(legacyPrefix)), distribution.MigrationFamilyLegacyListMetaDelta},
+		{"legacy point", delta, nextScanCursor(delta), distribution.MigrationFamilyLegacyListMetaDelta},
+		{"overlapping base point", legacyPrefix, nextScanCursor(legacyPrefix), distribution.MigrationFamilyListMeta},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, seal, err := committedBracket(d, tc.start, tc.end)
+			require.NoError(t, err)
+			require.Equal(t, tc.family, entry.Family)
+			require.Equal(t, entry.BracketID, seal.BracketID)
+		})
+	}
 }

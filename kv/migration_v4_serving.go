@@ -10,7 +10,7 @@ import (
 
 // GenerationLookup resolves a physical interval against a committed local
 // participant record. Never consult another node or a routing cache in apply.
-type GenerationLookup func(context.Context, store.MVCCStore, uint64, []byte, []byte) (store.GenerationBinding, error)
+type GenerationLookup func(ctx context.Context, st store.MVCCStore, group, routeID uint64, start, end []byte) (store.GenerationBinding, error)
 
 func WithGenerationLookup(lookup GenerationLookup) FSMOption {
 	return func(f *kvFSM) { f.generationLookup = lookup }
@@ -19,7 +19,7 @@ func WithGenerationLookup(lookup GenerationLookup) FSMOption {
 func (g *ShardGroup) ConfigureGenerationLookup(lookup GenerationLookup) { g.generationLookup = lookup }
 
 func (g *ShardGroup) generationRoute(ctx context.Context, route distribution.Route) bool {
-	if !casCandidateRoute(route, true) {
+	if route.StagedVisibilityActive || route.MinWriteTSExclusive == 0 {
 		return false
 	}
 	st, ok := g.Store.(store.RaftControlMetadataStore)
@@ -37,7 +37,7 @@ func (g *ShardGroup) generationFor(ctx context.Context, route distribution.Route
 	if !ok || g.generationLookup == nil {
 		return store.GenerationBinding{}, nil, ErrRouteCutoverPending
 	}
-	b, err := g.generationLookup(ctx, g.Store, route.GroupID, start, end)
+	b, err := g.generationLookup(ctx, g.Store, route.GroupID, route.RouteID, start, end)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return store.GenerationBinding{}, nil, ErrRouteCutoverPending
 	}
@@ -96,21 +96,25 @@ func (s *ShardStore) scanVisibleRoute(ctx context.Context, g *ShardGroup, route 
 	return rows, errors.WithStack(err)
 }
 
+// A current scoped token implies an applied owner. Missing its replicated
+// decision or generation is a local apply failure, not a client verdict.
+var errAppliedGenerationUnavailable = errors.New("applied V4 generation unavailable")
+
 func (f *kvFSM) bindGenerationCAS(ctx context.Context, key []byte, floor uint64) (context.Context, error) {
 	st, ok := f.store.(store.RaftControlMetadataStore)
 	if !ok || f.generationLookup == nil {
-		return nil, ErrVersionCASUnavailable
+		return nil, errAppliedGenerationUnavailable
 	}
-	b, err := f.generationLookup(ctx, f.store, f.shardGroupID, key, nextScanCursor(key))
-	if errors.Is(err, store.ErrKeyNotFound) {
-		return nil, ErrVersionCASUnavailable
-	}
+	b, err := f.generationLookup(ctx, f.store, f.shardGroupID, 0, key, nextScanCursor(key))
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, errors.WithStack(errors.Join(errAppliedGenerationUnavailable, err))
 	}
 	if b.Group != f.shardGroupID || b.Floor != floor {
-		return nil, ErrVersionCASUnavailable
+		return nil, errAppliedGenerationUnavailable
 	}
 	bound, err := b.BindApply(ctx, st)
-	return bound, errors.WithStack(err)
+	if err != nil {
+		return nil, errors.WithStack(errors.Join(errAppliedGenerationUnavailable, err))
+	}
+	return bound, nil
 }

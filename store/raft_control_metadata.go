@@ -273,9 +273,17 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 	if err != nil {
 		return scope.fail(errors.WithStack(err))
 	}
+	scope.invalidateGenerationForControlKey(key)
 	scope.touched = true
 	scope.forceSync = true
 	return nil
+}
+
+func (scope *raftEntryScope) invalidateGenerationForControlKey(key []byte) {
+	if reservedTransferKey(key) && !scope.generationChanged {
+		scope.generationChanged = true
+		scope.store.generationVerification.invalidate()
+	}
 }
 
 func (s *mvccStore) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {

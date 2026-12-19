@@ -5,6 +5,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -50,6 +51,7 @@ func seedScopedOwnershipReturn(t *testing.T, st store.MVCCStore) scopedCASOwner 
 func testRestoredScopedCAS(t *testing.T, st store.MVCCStore, old scopedCASOwner) {
 	ctx := t.Context()
 	f := newGuardedApplyFSM(t, st)
+	WithGenerationLookup(AppliedGenerationLookup(migrationwire.Codec{}))(f)
 	f.shardGroupID = 7
 	require.NoError(t, f.reloadCommitTSFence(ctx))
 	key := []byte("key")
@@ -65,7 +67,13 @@ func testRestoredScopedCAS(t *testing.T, st store.MVCCStore, old scopedCASOwner)
 	requireCASRejection(t, apply(21, old.token(12)), ErrVersionCASUnavailable)
 	// The restored ownership certificate has no generation data. Even a
 	// current token must not compare against the previous owner's raw row.
-	requireCASRejection(t, apply(22, current.token(12)), ErrVersionCASUnavailable)
+	halt, ok := apply(22, current.token(12)).(*haltApplyResponse)
+	require.True(t, ok)
+	require.ErrorIs(t, halt.err, errAppliedGenerationUnavailable)
+	index, present, err := f.LastAppliedIndex()
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, uint64(21), index)
 	value, err := st.GetAt(ctx, key, 40)
 	require.NoError(t, err)
 	require.Equal(t, "original", string(value))

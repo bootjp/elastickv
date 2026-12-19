@@ -72,6 +72,8 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
+	generationRevision uint64
+	generationChanged  bool
 	generationSnapshot *pebble.Snapshot
 	generationOwners   MigrationServingState
 	v4Measured         v4MeasuredUsage
@@ -259,11 +261,12 @@ func (s *pebbleStore) newRaftEntryScope(appliedIndex uint64) (*raftEntryScope, e
 		return nil, err
 	}
 	return &raftEntryScope{
-		v4Measured:   s.v4Measured,
-		store:        s,
-		db:           s.db,
-		batch:        s.db.NewIndexedBatch(),
-		appliedIndex: appliedIndex,
+		generationRevision: s.generationVerification.revision.Load(),
+		v4Measured:         s.v4Measured,
+		store:              s,
+		db:                 s.db,
+		batch:              s.db.NewIndexedBatch(),
+		appliedIndex:       appliedIndex,
 	}, nil
 }
 

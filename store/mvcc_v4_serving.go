@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -19,39 +20,65 @@ type GenerationBinding struct {
 	Authority                MigrationV4TransferAuthority
 }
 
-func (b GenerationBinding) open(ctx context.Context, st RaftControlMetadataStore) (*MigrationGeneration, error) {
-	tr, err := OpenMigrationV4Transfer(ctx, st, b.Group, b.Header, MigrationV4PageLimits{}, b.Authority)
+func (b GenerationBinding) reader(ctx context.Context, st RaftControlMetadataStore) (GenerationReader, error) {
+	g, seal, err := b.open(ctx, st)
 	if err != nil {
-		return nil, err
+		return GenerationReader{}, err
 	}
-	if err := tr.CheckGenerationCapacity(b.Capacity); err != nil {
-		return nil, generationReadError(err)
-	}
-	return tr.OpenGeneration(b.HeaderDigest, b.SealDigest)
-}
-
-// BindApply uses the existing indexed batch, including earlier writes in it.
-func (b GenerationBinding) BindApply(ctx context.Context, st RaftControlMetadataStore) (context.Context, error) {
-	g, err := b.open(ctx, st)
+	owner, err := g.readerOwner()
 	if err != nil {
-		return nil, err
+		return GenerationReader{}, err
 	}
-	r, err := b.reader(g)
-	if err != nil {
-		return nil, err
-	}
-	return context.WithValue(ctx, generationContextKey{}, r), nil
-}
-
-func (b GenerationBinding) reader(g *MigrationGeneration) (GenerationReader, error) {
-	r, err := g.Reader()
+	r, err := g.readerForOwner(owner)
 	if err != nil {
 		return GenerationReader{}, err
 	}
 	if b.RouteID == 0 || b.RouteID != r.routeID || b.Floor != r.floor {
 		return GenerationReader{}, ErrMigrationOwnership
 	}
+
+	return b.verifyReader(ctx, st, r, owner, seal)
+}
+
+func (b GenerationBinding) open(ctx context.Context, st RaftControlMetadataStore) (*MigrationGeneration, *v4.Seal, error) {
+	tr, err := OpenMigrationV4Transfer(ctx, st, b.Group, b.Header, MigrationV4PageLimits{}, b.Authority)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tr.CheckGenerationCapacity(b.Capacity); err != nil {
+		return nil, nil, generationReadError(err)
+	}
+	return tr.loadGeneration(b.HeaderDigest, b.SealDigest)
+}
+
+func (b GenerationBinding) verifyReader(ctx context.Context, st RaftControlMetadataStore, r GenerationReader, owner MigrationOwnershipState, seal *v4.Seal) (GenerationReader, error) {
+	g := r.generation
+	sc, _ := v4IndexedScope(ctx, st).(*raftEntryScope)
+	key := generationVerificationKey{header: b.HeaderDigest, seal: b.SealDigest,
+		ownerIndex: owner.AppliedIndex, catalogVersion: owner.CatalogVersion, pages: g.pages}
+	if sc != nil && !sc.generationChanged && sc.store.generationVerification.contains(sc, key) {
+		r.checkRow = true
+		return r, nil
+	}
+	if err := g.transfer.verifyProjectedSeal(seal); err != nil {
+		return GenerationReader{}, generationReadError(err)
+	}
+	if err := g.VerifyRows(); err != nil {
+		return GenerationReader{}, err
+	}
+	if sc != nil && !sc.generationChanged {
+		sc.store.generationVerification.remember(sc, key)
+	}
 	return r, nil
+}
+
+// BindApply uses the existing indexed batch, including earlier writes in it.
+func (b GenerationBinding) BindApply(ctx context.Context, st RaftControlMetadataStore) (context.Context, error) {
+	r, err := b.reader(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, generationContextKey{}, r), nil
 }
 
 func (sc *raftEntryScope) generationData() pebble.Reader {
@@ -76,7 +103,7 @@ func (s *pebbleStore) pinGeneration(ctx context.Context) (*raftEntryScope, error
 	if !ok || idx == 0 {
 		return nil, ErrMigrationOwnership
 	}
-	sc := &raftEntryScope{store: s, appliedIndex: idx}
+	sc := &raftEntryScope{store: s, appliedIndex: idx, generationRevision: s.generationVerification.revision.Load()}
 	sc.generationOwners, err = s.MigrationServingState(context.WithValue(ctx, raftEntryScopeKey{}, sc))
 	if err != nil {
 		return nil, err
@@ -102,11 +129,7 @@ func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore
 	}
 	defer s.dbMu.RUnlock()
 	defer func() { sc.closed = true; _ = sc.generationSnapshot.Close() }()
-	g, err := b.open(context.WithValue(ctx, raftEntryScopeKey{}, sc), s)
-	if err != nil {
-		return err
-	}
-	r, err := b.reader(g)
+	r, err := b.reader(context.WithValue(ctx, raftEntryScopeKey{}, sc), s)
 	if err != nil {
 		return err
 	}
