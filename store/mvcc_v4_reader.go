@@ -556,7 +556,7 @@ func (r GenerationReader) scan(start, end []byte, limit int, ts uint64, reverse,
 }
 
 func (r GenerationReader) checkWrite(mutations []*KVPairMutation, ts uint64) error {
-	if _, err := r.scope(ts); err != nil {
+	if _, err := r.scope(math.MaxUint64); err != nil {
 		return err
 	}
 	if ts <= r.floor {

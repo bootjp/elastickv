@@ -1967,7 +1967,7 @@ func conflictCheckLinearAdvanceLimitFor(keyCount int) int {
 }
 
 func (s *pebbleStore) latestCommitTSWithIter(ctx context.Context, iter *pebble.Iterator, key []byte, seekKey, upperBound *[]byte, preferNext bool, linearAdvanceLimit int) (uint64, bool, error) {
-	if r, ok := s.boundGeneration(ctx); ok {
+	if r, ok := s.conflictGeneration(ctx, key); ok {
 		return r.latest(key)
 	}
 	if err := ctx.Err(); err != nil {
@@ -2390,7 +2390,8 @@ func (s *pebbleStore) checkApplyConflictsWith(ctx context.Context, r pebble.Read
 		return err
 	}
 	_, bound := s.boundGeneration(ctx)
-	if !bound && !force && !hasCommitsAfter(startTS) && !hasNonAdvertisedMVCCDependencies(mutations, readKeys) {
+	_, boundConflicts := ctx.Value(generationConflictKey{}).(generationConflictReaders)
+	if !bound && !boundConflicts && !force && !hasCommitsAfter(startTS) && !hasNonAdvertisedMVCCDependencies(mutations, readKeys) {
 		return nil
 	}
 	if err := s.checkConflictsWith(ctx, r, mutations, startTS); err != nil {

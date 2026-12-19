@@ -38,6 +38,9 @@ func generationOwner(ctx context.Context, st store.MVCCStore, group, routeID uin
 	lo, hi := readinessRouteRangeForScan(start, end)
 	p, err := generationOwnerForRange(view, group, routeID, lo, hi)
 	if err != nil && routeID != 0 {
+		if bounds, ok := ctx.Value(generationScanBoundsKey{}).(generationScanBounds); ok && bounds.group == group && bounds.routeID == routeID {
+			return generationOwnerForRange(view, group, routeID, bounds.start, bounds.end)
+		}
 		// A scoped legacy scan can also route by the embedded list key.
 		// Match the caller's selected route in either namespace.
 		if key, scan := legacyDeltaGenerationScan(start, end); scan {
@@ -51,6 +54,10 @@ func legacyDeltaScanOwner(view store.MigrationServingState, group, routeID uint6
 	if key != nil {
 		return generationOwnerForRange(view, group, routeID, key, nextScanCursor(key))
 	}
+	return generationOwnerByRoute(view, group, routeID)
+}
+
+func generationOwnerByRoute(view store.MigrationServingState, group, routeID uint64) (store.MigrationOwnershipState, error) {
 	var selected store.MigrationOwnershipState
 	for _, owner := range view.Ownership {
 		if owner.RouteID == routeID && owner.CatalogVersion > selected.CatalogVersion {

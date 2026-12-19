@@ -427,10 +427,27 @@ func (s *pebbleStore) checkRaftEntryMutationConflicts(ctx context.Context, scope
 			return err
 		}
 	}
+	if err := s.checkGenerationConflictWrites(ctx, mutations, commitTS); err != nil {
+		return err
+	}
 	if err := checkCommitTSFence(mutations, commitTS, s.LastCommitTS(), fenced); err != nil {
 		return err
 	}
 	return s.checkApplyConflictsWith(ctx, scope.batch, scope.hasCommitsAfter, mutations, readKeys, startTS, false)
+}
+
+func (s *pebbleStore) checkGenerationConflictWrites(ctx context.Context, mutations []*KVPairMutation, ts uint64) error {
+	if ctx.Value(generationConflictKey{}) == nil {
+		return nil
+	}
+	for i, mutation := range mutations {
+		if reader, ok := s.conflictGeneration(ctx, mutation.Key); ok {
+			if err := reader.checkWrite(mutations[i:i+1], ts); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *pebbleStore) stagePreservingMutationsInRaftEntry(ctx context.Context, scope *raftEntryScope, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {

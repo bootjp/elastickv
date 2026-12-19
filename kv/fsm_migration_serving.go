@@ -19,23 +19,27 @@ func CheckMigrationRequest(ctx context.Context, localStore store.MVCCStore, grou
 }
 
 func checkMigrationRequest(ctx context.Context, localStore store.MVCCStore, groupID uint64, req *pb.Request, cas bool) error {
+	_, err := migrationRequestAdmissionContext(ctx, localStore, groupID, req, cas)
+	return err
+}
+
+func migrationRequestAdmissionContext(ctx context.Context, localStore store.MVCCStore, groupID uint64, req *pb.Request, cas bool) (context.Context, error) {
 	if localStore == nil || req == nil {
-		return errors.WithStack(ErrInvalidRequest)
+		return ctx, errors.WithStack(ErrInvalidRequest)
 	}
 	if err := verifyRequestMigrationControlKeys(req); err != nil {
-		return err
+		return ctx, err
 	}
 	if cas {
-		return checkCASMigrationRequest(ctx, localStore, groupID, req)
+		return ctx, checkCASMigrationRequest(ctx, localStore, groupID, req)
 	}
 	f := &kvFSM{store: localStore, shardGroupID: groupID}
 	index, err := MigrationConfigurationIndex(ctx, localStore)
 	if err != nil {
-		return err
+		return ctx, err
 	}
 	f.migrationConfigurationIndex.Store(index)
-	_, err = f.withMigrationOwnershipEvidence(ctx, req)
-	return err
+	return f.withMigrationOwnershipEvidence(context.WithValue(ctx, generationDataFrameKey{}, true), req)
 }
 
 func checkCASMigrationRequest(ctx context.Context, st store.MVCCStore, group uint64, req *pb.Request) error {
@@ -70,7 +74,8 @@ func (f *kvFSM) withMigrationOwnershipEvidence(ctx context.Context, req *pb.Requ
 			return ctx, err
 		}
 	}
-	if err := f.checkGenerationMutationSupport(ctx, req, view, ranges); err != nil {
+	ctx, err = f.checkGenerationMutationSupport(ctx, req, view, ranges)
+	if err != nil {
 		return ctx, err
 	}
 	if !migrationApplyIntersects(view, ranges) {

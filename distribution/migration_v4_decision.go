@@ -79,7 +79,7 @@ func (s *CatalogStore) BuildMigrationFenceAt(ctx context.Context, ts, version, t
 	if err != nil || id == math.MaxUint64 {
 		return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
 	}
-	for _, key := range [][]byte{reservationKey(id), decisionKey(id), CatalogSplitJobKey(id)} {
+	for _, key := range [][]byte{reservationKey(id), decisionKey(id), migrationAbortKey(id), CatalogSplitJobKey(id)} {
 		if _, err := s.store.GetAt(ctx, key, ts); !errors.Is(err, store.ErrKeyNotFound) {
 			return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
 		}
@@ -242,8 +242,8 @@ func (s *CatalogStore) commitBase(ctx context.Context, ts uint64, source, target
 		return 0, ErrMigrationDecision
 	}
 	c := source.Cut
-	if _, found, err := s.MigrationDecisionAt(ctx, c.JobID, ts); err != nil || found {
-		return 0, errors.Join(ErrMigrationDecision, err)
+	if err := s.checkMigrationUndecided(ctx, ts, c.JobID); err != nil {
+		return 0, err
 	}
 	if err := s.checkReservation(ctx, c, ts); err != nil {
 		return 0, err
@@ -291,17 +291,18 @@ func (s *CatalogStore) RecoverMigrationAt(ctx context.Context, id, ts uint64) (M
 	if err != nil {
 		return MigrationCut{}, nil, err
 	}
+	abort, aborted, err := s.MigrationAbortAt(ctx, id, ts)
+	if err != nil {
+		return MigrationCut{}, nil, err
+	}
+	if aborted {
+		if found {
+			return MigrationCut{}, nil, ErrMigrationDecision
+		}
+		return abort.Cut, nil, ErrMigrationAborted
+	}
 	if found {
-		if err := s.checkReservation(ctx, d.Cut, ts); err != nil {
-			return MigrationCut{}, nil, err
-		}
-		if err := s.checkCurrentRoute(ctx, ts, d.Target(), d.CommitVersion); err != nil {
-			return MigrationCut{}, nil, err
-		}
-		if err := s.sameRouteWrite(ctx, ts, d.Target(), decisionKey(id)); err != nil {
-			return MigrationCut{}, nil, err
-		}
-		return d.Cut, &d, nil
+		return s.recoverCommittedMigration(ctx, ts, d)
 	}
 	raw, err := s.store.GetAt(ctx, reservationKey(id), ts)
 	if err != nil {
@@ -315,6 +316,19 @@ func (s *CatalogStore) RecoverMigrationAt(ctx context.Context, id, ts uint64) (M
 		return MigrationCut{}, nil, err
 	}
 	return c, nil, s.sameRouteWrite(ctx, ts, c.Source, reservationKey(id))
+}
+
+func (s *CatalogStore) recoverCommittedMigration(ctx context.Context, ts uint64, d MigrationDecision) (MigrationCut, *MigrationDecision, error) {
+	if err := s.checkReservation(ctx, d.Cut, ts); err != nil {
+		return MigrationCut{}, nil, err
+	}
+	if err := s.checkCurrentRoute(ctx, ts, d.Target(), d.CommitVersion); err != nil {
+		return MigrationCut{}, nil, err
+	}
+	if err := s.sameRouteWrite(ctx, ts, d.Target(), decisionKey(d.Cut.JobID)); err != nil {
+		return MigrationCut{}, nil, err
+	}
+	return d.Cut, &d, nil
 }
 
 func decodeReservation(id uint64, raw []byte) (MigrationCut, error) {

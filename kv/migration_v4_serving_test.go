@@ -207,10 +207,6 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	}
 
 	prefixDelete := &pb.Request{Mutations: []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: key}}}
-	create := onePhaseTxnRequestWithPrevCommit(30, 40, 0, key, []*Elem[OP]{
-		{Op: Put, Key: key, Value: []byte("replacement")},
-	}, nil, 0, nil)
-	create.Mutations[1].RequireAbsent = true
 	legacyPrefixDelete := &pb.Request{Mutations: []*pb.Mutation{
 		{Op: pb.Op_DEL_PREFIX, Key: []byte(store.LegacyListMetaDeltaPrefix)},
 	}}
@@ -218,18 +214,11 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 		{Op: Put, Key: store.LegacyListMetaDeltaKey(key, 13, 1), Value: []byte("replacement")},
 	}, nil, 0, nil)
 	legacyCreate.Mutations[1].RequireAbsent = true
-	for _, req := range []*pb.Request{prefixDelete, create, legacyPrefixDelete, legacyCreate} {
+	for _, req := range []*pb.Request{prefixDelete, legacyPrefixDelete, legacyCreate} {
 		req.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
 		require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, req), ErrRouteCutoverPending)
 	}
 
-	create.Mutations[1].RequireAbsent = false
-	require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, create), ErrRouteCutoverPending)
-	readDependency := onePhaseTxnRequestWithPrevCommit(12, 40, 0, []byte("other"), []*Elem[OP]{
-		{Op: Put, Key: []byte("other"), Value: []byte("replacement")},
-	}, [][]byte{key}, 0, nil)
-	readDependency.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
-	require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, readDependency), ErrRouteCutoverPending)
 	rawPut := &pb.Request{ObservedRouteVersion: EncodeObservedRouteVersion(owner.version), Mutations: []*pb.Mutation{
 		{Op: pb.Op_PUT, Key: key, Value: []byte("raw replacement")},
 	}}
@@ -247,7 +236,74 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	value, err = shards.localGetAt(ctx, g, route, key, 40)
 	require.NoError(t, err)
 	require.Equal(t, "updated", string(value))
+	checkPromotedNamespaceScan(t, shards, route, owner.version)
+	checkGenerationOnePhase(t, f, g, route, owner.version)
 	checkLegacyGenerationKeysProxy(t, shards, g, route)
+}
+
+func checkPromotedNamespaceScan(t *testing.T, shards *ShardStore, promoted distribution.Route, version uint64) {
+	t.Helper()
+	ctx := t.Context()
+	routes := []distribution.Route{
+		{RouteID: 1, GroupID: promoted.GroupID, End: []byte("a"), State: distribution.RouteStateActive},
+		promoted,
+	}
+	start, end := []byte("kex"), []byte("l")
+	forward, err := shards.scanRoutesAtWithReadFence(ctx, routes, start, end, 2, 13, false, version, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("kex"), []byte("key")}, keysFromKVs(forward))
+	reverse, err := shards.reverseScanRoutesAtWithReadFence(ctx, routes, start, end, 2, 13, false, version, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("key"), []byte("kex")}, keysFromKVs(reverse))
+	keys, err := shards.scanKeyRoutesAtWithReadFence(ctx, routes, nextScanCursor([]byte("kex")), end, 2, 13, false, version)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("key")}, keys)
+}
+
+func checkGenerationOnePhase(t *testing.T, f *kvFSM, g *ShardGroup, route distribution.Route, routeVersion uint64) {
+	t.Helper()
+	f.ttlInlineCapabilityRecorded.Store(true)
+	cases := []struct {
+		index, start uint64
+		key          string
+		reads        [][]byte
+		absent       bool
+		conflict     bool
+	}{
+		{index: 31, start: 12, key: "kex", conflict: true},
+		{index: 32, start: 12, key: "other", reads: [][]byte{[]byte("kex")}, conflict: true},
+		{index: 33, start: 40, key: "kex", absent: true, conflict: true},
+		{index: 34, start: 40, key: "other", reads: [][]byte{[]byte("kex")}, absent: true},
+	}
+	legacy := onePhaseTxnRequestWithPrevCommit(40, 50, 0, []byte("other"), []*Elem[OP]{
+		{Op: Put, Key: []byte("other"), Value: []byte("must not land")},
+	}, nil, 0, nil)
+	legacy.ObservedRouteVersion = EncodeObservedRouteVersion(routeVersion)
+	raw, err := marshalRaftCommand([]*pb.Request{legacy})
+	require.NoError(t, err)
+	f.SetApplyIndex(31)
+	requireCASRejection(t, f.Apply(raw), ErrRouteCutoverPending)
+	for _, tc := range cases {
+		key := []byte(tc.key)
+		req := onePhaseTxnRequestWithPrevCommit(tc.start, 50, 0, key, []*Elem[OP]{
+			{Op: Put, Key: key, Value: []byte("new")},
+		}, tc.reads, 0, nil)
+		req.Mutations[1].RequireAbsent = tc.absent
+		req.ObservedRouteVersion = EncodeObservedRouteVersion(routeVersion)
+		require.NoError(t, CheckMigrationRequest(t.Context(), f.store, route.GroupID, req))
+		payload, err := marshalGenerationOnePhase(req)
+		require.NoError(t, err)
+		f.SetApplyIndex(tc.index)
+		resp := f.Apply(payload)
+		if tc.conflict {
+			requireCASRejection(t, resp, store.ErrWriteConflict)
+		} else {
+			require.Nil(t, resp)
+		}
+	}
+	got, err := g.generationPoint(t.Context(), route, []byte("other"), 50)
+	require.NoError(t, err)
+	require.Equal(t, []byte("new"), got.Value)
 }
 
 func checkLegacyGenerationKeysProxy(t *testing.T, shards *ShardStore, g *ShardGroup, route distribution.Route) {

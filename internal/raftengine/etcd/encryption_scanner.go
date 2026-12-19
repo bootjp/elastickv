@@ -159,7 +159,7 @@ func (s *encryptionScanner) isEncryptionRelevantEntry(ent *raftpb.Entry) (bool, 
 func encryptionRelevantPayload(payload []byte) bool {
 	// These data commands share a fail-closed opcode with the reserved
 	// sidecar range. Unknown versions must still trigger the startup guard.
-	if raftengine.IsFixedCASDataFrame(payload) {
+	if raftengine.IsFixedCASDataFrame(payload) || raftengine.IsGenerationOnePhaseFrame(payload) {
 		return false
 	}
 	return len(payload) > 0 && encryption.IsEncryptionRelevantOpcode(payload[0])

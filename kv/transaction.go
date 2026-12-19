@@ -236,7 +236,7 @@ func applyClassifiedRequests(ctx context.Context, proposer raftengine.Proposer, 
 	if migration != nil {
 		return migration.apply(ctx, proposer, reqs, observer, cas)
 	}
-	b, err := marshalClassifiedRaftCommand(reqs, cas)
+	b, err := marshalAdmittedRaftCommand(ctx, reqs, cas)
 	if err != nil {
 		return 0, nil, errors.WithStack(err)
 	}
@@ -724,7 +724,7 @@ func submitAttemptCompatible(ctx context.Context, proposer raftengine.Proposer, 
 		legacy.ObservedRouteVersion = 0
 	}
 	batch := []*pb.Request{legacy}
-	encoded, encodeErr := marshalRaftCommand(batch)
+	encoded, encodeErr := marshalAdmittedRaftCommand(ctx, batch, false)
 	if encodeErr != nil {
 		return nil, encodeErr
 	}

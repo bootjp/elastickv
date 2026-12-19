@@ -20,9 +20,10 @@ func WithGenerationLookup(lookup GenerationLookup) FSMOption {
 func (g *ShardGroup) ConfigureGenerationLookup(lookup GenerationLookup) { g.generationLookup = lookup }
 
 func (g *ShardGroup) generationRoute(ctx context.Context, route distribution.Route) bool {
-	if route.StagedVisibilityActive || route.MinWriteTSExclusive == 0 {
-		return false
-	}
+	return !route.StagedVisibilityActive && route.MinWriteTSExclusive != 0 && g.generationPolicyPresent(ctx)
+}
+
+func (g *ShardGroup) generationPolicyPresent(ctx context.Context) bool {
 	st, ok := g.Store.(store.RaftControlMetadataStore)
 	if !ok {
 		return false
@@ -97,42 +98,70 @@ func (s *ShardStore) scanVisibleRoute(ctx context.Context, g *ShardGroup, route 
 	return rows, errors.WithStack(err)
 }
 
-// These operations must inspect the whole key history or enumerate keys.
-// Reject them on a promoted V4 range while their ordinary MVCC path
-// cannot observe the imported generation.
-func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Request, view store.MigrationServingState, ranges []migrationApplyRange) error {
+type generationOnePhaseKey struct{}
+
+// Carry the protected policy cut to the final indexed OCC check. Two-phase
+// transactions, retry receipts and prefix enumeration require separate paths.
+func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Request, view store.MigrationServingState, ranges []migrationApplyRange) (context.Context, error) {
 	if len(view.Ownership)+len(view.Partitions.Partitions) == 0 || !requiresGenerationMutationRead(req) {
-		return nil
+		return ctx, nil
 	}
 	st, ok := f.store.(store.RaftControlMetadataStore)
 	if !ok {
-		return nil
+		return ctx, nil
 	}
 	policy, activation, err := store.ReadRoutePolicy(ctx, st)
 	if errors.Is(err, store.ErrKeyNotFound) {
-		return nil
+		return ctx, nil
 	}
-	if err != nil {
-		return errors.WithStack(errors.Join(errAppliedGenerationUnavailable, err))
+	if err != nil || policy.Identity.Group != f.shardGroupID {
+		return ctx, errors.WithStack(errors.Join(errAppliedGenerationUnavailable, err))
 	}
-	if policy.Identity.Group != f.shardGroupID {
-		return errAppliedGenerationUnavailable
+	for _, proof := range migrationAdmissionProofs(view) {
+		if generationMutationAffected(req, ranges, proof, policy.Identity.Group, activation) {
+			ctx, err = admitGenerationOnePhase(ctx, req, proof, activation)
+			if err != nil {
+				return ctx, err
+			}
+		}
 	}
-	return checkGenerationMutationFootprint(req, ranges, migrationAdmissionProofs(view), policy.Identity.Group, activation)
+	return ctx, nil
 }
 
-func checkGenerationMutationFootprint(req *pb.Request, ranges []migrationApplyRange, proofs []migrationAdmissionProof, group, activation uint64) error {
-	for _, proof := range proofs {
-		if proof.Role != store.MigrationOwner || proof.LocalGroupID != group || proof.AppliedIndex <= activation ||
-			proof.MinWriteTSExclusive == 0 || proof.Staged {
-			continue
-		}
-		if generationMutationIntersects(req, proof.RouteStart, proof.RouteEnd) ||
-			generationTxnIntersects(req, ranges, proof.RouteStart, proof.RouteEnd) {
-			return ErrRouteCutoverPending
+func generationMutationAffected(req *pb.Request, ranges []migrationApplyRange, proof migrationAdmissionProof, group, activation uint64) bool {
+	return proof.Role == store.MigrationOwner && proof.LocalGroupID == group && proof.AppliedIndex > activation &&
+		proof.MinWriteTSExclusive != 0 && !proof.Staged &&
+		(generationMutationIntersects(req, proof.RouteStart, proof.RouteEnd) ||
+			generationTxnIntersects(req, ranges, proof.RouteStart, proof.RouteEnd))
+}
+
+func admitGenerationOnePhase(ctx context.Context, req *pb.Request, proof migrationAdmissionProof, activation uint64) (context.Context, error) {
+	if ctx.Value(generationDataFrameKey{}) != true || !req.GetIsTxn() || req.GetPhase() != pb.Phase_NONE ||
+		proof.partition != nil || requestUsesCAS(req) {
+		return ctx, ErrRouteCutoverPending
+	}
+	meta, muts, err := extractTxnMeta(req.GetMutations())
+	if err != nil {
+		return ctx, err
+	}
+	if meta.PrevCommitTS != 0 || generationTxnHasLegacyAliases(muts, req.GetReadKeys()) {
+		return ctx, ErrRouteCutoverPending
+	}
+	return context.WithValue(ctx, generationOnePhaseKey{}, activation), nil
+}
+
+func generationTxnHasLegacyAliases(muts []*pb.Mutation, keys [][]byte) bool {
+	for _, m := range muts {
+		if store.ExtractLegacyListUserKeyFromDelta(m.GetKey()) != nil || m.GetOp() == pb.Op_DEL_PREFIX {
+			return true
 		}
 	}
-	return nil
+	for _, key := range keys {
+		if store.ExtractLegacyListUserKeyFromDelta(key) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func generationMutationIntersects(req *pb.Request, start, end []byte) bool {

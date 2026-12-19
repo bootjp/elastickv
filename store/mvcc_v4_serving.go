@@ -81,6 +81,48 @@ func (b GenerationBinding) BindApply(ctx context.Context, st RaftControlMetadata
 	return context.WithValue(ctx, generationContextKey{}, r), nil
 }
 
+// GenerationConflictBinding selects the verified history for one OCC key.
+type GenerationConflictBinding struct {
+	Key []byte
+	GenerationBinding
+}
+
+type generationConflictKey struct{}
+
+type generationConflictReaders struct {
+	scope *raftEntryScope
+	keys  map[string]GenerationReader
+}
+
+// BindGenerationConflicts resolves every reader before the store enters its
+// locked mutation path. Untouched keys retain their ordinary MVCC reader.
+func BindGenerationConflicts(ctx context.Context, st RaftControlMetadataStore, bindings []GenerationConflictBinding) (context.Context, error) {
+	sc, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
+	if !ok || sc.generationSnapshot != nil {
+		return nil, ErrRaftControlScopeRequired
+	}
+	set := generationConflictReaders{scope: sc, keys: make(map[string]GenerationReader, len(bindings))}
+	for _, b := range bindings {
+		r, err := b.reader(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		set.keys[string(b.Key)] = r
+	}
+	return context.WithValue(ctx, generationConflictKey{}, set), nil
+}
+
+func (s *pebbleStore) conflictGeneration(ctx context.Context, key []byte) (GenerationReader, bool) {
+	if set, ok := ctx.Value(generationConflictKey{}).(generationConflictReaders); ok {
+		r, found := set.keys[string(key)]
+		if found && set.scope != s.raftEntryScopeFrom(ctx) {
+			return GenerationReader{}, true
+		}
+		return r, found
+	}
+	return s.boundGeneration(ctx)
+}
+
 func (sc *raftEntryScope) generationData() pebble.Reader {
 	if sc.generationSnapshot != nil {
 		return sc.generationSnapshot
