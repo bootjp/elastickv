@@ -209,7 +209,7 @@ type Internal struct {
 	migrationPartitionProtocolReady func() bool
 	migrationNamespaceReady         func() bool
 	transferSizeReady               func() bool
-	casForwardRoute                 func(context.Context, uint64, []byte) error
+	casForwardRoute                 func(context.Context, uint64, []byte, bool) error
 	casForwardGroup                 uint64
 	routeEngine                     *distribution.Engine
 	readTracker                     *kv.ActiveTimestampTracker
