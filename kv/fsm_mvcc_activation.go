@@ -270,8 +270,7 @@ func (f *kvFSM) replayRouteActivation(ctx context.Context, st routeActivationSto
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return false, nil
 	}
-	if err != nil || f.pendingApplyIdentity.Digest != record.Entry.EntryDigest ||
-		f.pendingApplyIdx < record.Entry.Index {
+	if err != nil || !routeActivationReplayMatches(f.pendingApplyIdentity, record.Entry) {
 		return true, errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
 	applied, known, err := st.LastAppliedIndex()
@@ -284,6 +283,16 @@ func (f *kvFSM) replayRouteActivation(ctx context.Context, st routeActivationSto
 	}
 	_, err = store.StageRaftEntryProgress(ctx, f.pendingApplyIdx)
 	return true, errors.WithStack(err)
+}
+
+func routeActivationReplayMatches(entry raftengine.AppliedEntryIdentity, original store.MVCCActivation) bool {
+	if entry.Digest != original.EntryDigest || entry.Index < original.Index {
+		return false
+	}
+	if entry.Index == original.Index {
+		return entry.Term == original.Term
+	}
+	return entry.Term >= original.Term
 }
 
 func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {

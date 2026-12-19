@@ -98,7 +98,7 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	changes, err := f.ApplyChangesAdmission(frame)
 	require.NoError(t, err)
 	require.True(t, changes)
-	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(16, 1, 0, frame))
+	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(16, 2, 0, frame))
 	f.SetApplyNativeConfiguration(conf)
 	require.Nil(t, f.Apply(frame))
 	requireGuardedNewIndex(t, st, 16)
@@ -122,14 +122,22 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 
 func checkRouteActivationReplay(t *testing.T, f *kvFSM, st store.MVCCStore, conf raftengine.NativeConfiguration, frame []byte) {
 	t.Helper()
-	for _, index := range []uint64{16, 17} {
+	for _, cut := range []struct{ index, term uint64 }{{16, 3}, {17, 1}} {
+		f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(cut.index, cut.term, 0, frame))
+		f.SetApplyNativeConfiguration(conf)
+		response, ok := f.Apply(frame).(*haltApplyResponse)
+		require.True(t, ok)
+		require.ErrorIs(t, response.HaltApply(), ErrMVCCActivationUnauthorized)
+		requireGuardedNewIndex(t, st, 16)
+	}
+	for _, cut := range []struct{ index, term uint64 }{{16, 2}, {17, 3}} {
 		changes, err := f.ApplyChangesAdmission(frame)
 		require.NoError(t, err)
 		require.False(t, changes)
-		f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(index, 1, 0, frame))
+		f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(cut.index, cut.term, 0, frame))
 		f.SetApplyNativeConfiguration(conf)
 		require.Nil(t, f.Apply(frame))
-		requireGuardedNewIndex(t, st, index)
+		requireGuardedNewIndex(t, st, cut.index)
 	}
 	conflicting := append(append([]byte(nil), frame...), 0)
 	_, err := f.ApplyChangesAdmission(conflicting)
