@@ -81,7 +81,7 @@ func scopedOwnerForKey(policy raftbootstrap.PolicyRecord, activation uint64, vie
 }
 
 func promotedCASOwner(policy raftbootstrap.PolicyRecord, activation uint64, p migrationAdmissionProof) bool {
-	return p.Role == store.MigrationOwner && !p.Staged && p.MinWriteTSExclusive != 0 &&
+	return p.partition == nil && p.Role == store.MigrationOwner && !p.Staged && p.MinWriteTSExclusive != 0 &&
 		p.LocalGroupID == policy.Identity.Group && p.OwnerGroupID == policy.Identity.Group &&
 		p.ConfigurationIndex == policy.Configuration.Index && p.AppliedIndex > activation && p.JobID != 0 && p.RouteID != 0
 }

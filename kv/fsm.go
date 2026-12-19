@@ -625,7 +625,7 @@ func firstOperationalRequestFailure(results []error) error {
 // isRawApplyVerdict reports whether err is a deterministic verdict of the
 // raw apply path, on the FSM side or the store side.
 func isRawApplyVerdict(err error) bool {
-	if errors.Is(err, errTargetReadinessUnproven) || errors.Is(err, errAppliedRouteCatalog) {
+	if errors.IsAny(err, errTargetReadinessUnproven, errAppliedRouteCatalog, errAppliedGenerationUnavailable) {
 		return false
 	}
 	return isRawProtocolVerdict(err) ||
@@ -970,7 +970,7 @@ func haltResponseFor(err error) *haltApplyResponse {
 	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, errTxnAttemptReceiptRead, store.ErrRedisKeyIndexApply, encryption.ErrEncryptionApply) {
 		return haltErr(err)
 	}
-	if errors.Is(err, errAppliedRouteCatalog) {
+	if errors.IsAny(err, errAppliedRouteCatalog, errAppliedGenerationUnavailable) {
 		return haltErr(err)
 	}
 	if errors.Is(err, errTargetReadinessUnproven) {

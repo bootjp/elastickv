@@ -97,6 +97,9 @@ func (f *kvFSM) withMigrationCreationEvidence(ctx context.Context, req *pb.Reque
 	if len(proofs) == 0 {
 		return ctx, errors.WithStack(ErrRouteCutoverPending)
 	}
+	if err := f.checkGenerationMutationSupport(ctx, req, proofs); err != nil {
+		return ctx, err
+	}
 	history, err := migrationAdmissionHistory(proofs, version)
 	if err != nil {
 		return ctx, errors.Wrap(ErrRouteCutoverPending, "incomplete migration apply history")

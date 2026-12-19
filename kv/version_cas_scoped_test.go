@@ -119,6 +119,10 @@ func TestScopedCASOwnershipReturn(t *testing.T) {
 	}
 	key := []byte("key")
 	view := store.MigrationServingState{Ownership: []store.MigrationOwnershipState{state}}
+	require.True(t, promotedCASOwner(policy, 16, migrationAdmissionProof{MigrationOwnershipState: state}))
+	require.False(t, promotedCASOwner(policy, 16, migrationAdmissionProof{
+		MigrationOwnershipState: state, partition: &store.MigrationOwnershipPartition{},
+	}))
 	read := func(key []byte) scopedCASOwner {
 		owner, err := scopedOwnerForKey(policy, 16, view, key)
 		require.NoError(t, err)

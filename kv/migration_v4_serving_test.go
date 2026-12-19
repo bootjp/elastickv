@@ -37,13 +37,18 @@ func stageRestoredGeneration(t *testing.T, st store.MVCCStore) distribution.Migr
 		SourceHoldId: []byte("source hold"), TargetHoldId: []byte("target hold"), HistoryFloor: 8, FencedCut: 14}
 	digest := sha256.Sum256(encode(h))
 	header := &pb.MigrationV4AuthenticatedHeader{Header: h, AuthorityProof: []byte("proof")}
-	events := &pb.MigrationV4Events{Events: []*pb.MigrationV4Event{{RawKey: []byte("key"), OriginalTs: 13, Kind: pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, Payload: []byte("imported")}}}
+	events := &pb.MigrationV4Events{Events: []*pb.MigrationV4Event{
+		{RawKey: []byte("kex"), OriginalTs: 13, Kind: pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, Payload: []byte("also imported")},
+		{RawKey: []byte("key"), OriginalTs: 13, Kind: pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, Payload: []byte("imported")},
+	}}
 	sum := sha256.Sum256(encode(events))
 	page := &pb.MigrationV4Page{HeaderDigest: digest[:], Sequence: 1, Terminal: true, EventDigest: sum[:], OrderedEvents: events}
-	seal := &pb.MigrationV4Seal{HeaderDigest: digest[:], TerminalSequence: 1, EventCount: 1, RangeEnd: h.PhysicalEnd, StreamDigest: sum[:]}
-	p := PreparedBracket{Group: 7, Header: encode(header), SealDigest: sha256.Sum256(encode(seal)), Capacity: store.GenerationCapacity{Rows: 1, Bytes: 1024},
+	seal := &pb.MigrationV4Seal{HeaderDigest: digest[:], TerminalSequence: 1, EventCount: 2, RangeEnd: h.PhysicalEnd, StreamDigest: sum[:]}
+	p := PreparedBracket{Group: 7, Header: encode(header), SealDigest: sha256.Sum256(encode(seal)), Capacity: store.GenerationCapacity{Rows: 2, Bytes: 1024},
 		Authority: store.MigrationV4TransferAuthority{
-			Codec: migrationwire.Codec{}, Projection: &store.MigrationV4BracketProjection{Header: migrationwire.DomainJobHeader(h), SelectKey: func(k []byte) (bool, error) { return bytes.Equal(k, []byte("key")), nil }},
+			Codec: migrationwire.Codec{}, Projection: &store.MigrationV4BracketProjection{Header: migrationwire.DomainJobHeader(h), SelectKey: func(k []byte) (bool, error) {
+				return bytes.Equal(k, []byte("key")) || bytes.Equal(k, []byte("kex")), nil
+			}},
 			VerifyHeader: func(a *v4.AuthenticatedHeader) error {
 				if !(migrationwire.Codec{}).EqualJobHeaders(a.Header, migrationwire.DomainJobHeader(h)) {
 					return store.ErrMigrationOwnership
@@ -162,12 +167,35 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, value, rows[0].Value)
+	codec.decodedPages = 0
+	rows, err = shards.scanRouteLocal(ctx, g, route, []byte("kex"), []byte("l"), 2, 13, false)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.Equal(t, 3, codec.decodedPages, "scan verifies and traverses the page without per-key seeks")
+	view, err := readMigrationServingState(ctx, st)
+	require.NoError(t, err)
+	legacyOwner, err := legacyDeltaScanOwner(view, route.GroupID, route.RouteID, nil)
+	require.NoError(t, err)
+	require.Equal(t, d.Cut.JobID, legacyOwner.JobID)
 	for _, reverse := range []bool{false, true} {
 		rows, limited, err := shards.scanRouteAtDirectionPhysicalLimit(ctx, route, key, []byte("l"), 1, 16, 30, reverse)
 		require.ErrorIs(t, err, store.ErrNotSupported)
 		require.Empty(t, rows)
 		require.False(t, limited)
 	}
+
+	prefixDelete := &pb.Request{Mutations: []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: key}}}
+	create := onePhaseTxnRequestWithPrevCommit(30, 40, 0, key, []*Elem[OP]{
+		{Op: Put, Key: key, Value: []byte("replacement")},
+	}, nil, 0, nil)
+	create.Mutations[1].RequireAbsent = true
+	for _, req := range []*pb.Request{prefixDelete, create} {
+		req.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
+		require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, req), ErrRouteCutoverPending)
+	}
+
+	create.Mutations[1].RequireAbsent = false
+	require.NoError(t, CheckMigrationRequest(ctx, st, route.GroupID, create))
 
 	record, err := shards.localReadPoint(ctx, g, route, key, 30, true)
 	require.NoError(t, err)
@@ -203,6 +231,11 @@ func TestCommittedBracketLegacyListDeltaScan(t *testing.T) {
 		family     uint32
 	}{
 		{"legacy prefix scan", legacyPrefix, store.PrefixScanEnd(bytes.Clone(legacyPrefix)), distribution.MigrationFamilyLegacyListMetaDelta},
+		{"legacy scan resumed after row", nextScanCursor(delta), store.PrefixScanEnd(bytes.Clone(legacyPrefix)), distribution.MigrationFamilyLegacyListMetaDelta},
+		{"broad legacy scan", []byte(store.LegacyListMetaDeltaPrefix), store.PrefixScanEnd([]byte(store.LegacyListMetaDeltaPrefix)), distribution.MigrationFamilyLegacyListMetaDelta},
+		{"broad legacy reverse scan resumed", []byte(store.LegacyListMetaDeltaPrefix), delta, distribution.MigrationFamilyLegacyListMetaDelta},
+		{"broad legacy scan resumed", nextScanCursor(delta), store.PrefixScanEnd([]byte(store.LegacyListMetaDeltaPrefix)), distribution.MigrationFamilyLegacyListMetaDelta},
+		{"legacy scan with reduced upper bound", legacyPrefix, delta, distribution.MigrationFamilyLegacyListMetaDelta},
 		{"legacy point", delta, nextScanCursor(delta), distribution.MigrationFamilyLegacyListMetaDelta},
 		{"overlapping base point", legacyPrefix, nextScanCursor(legacyPrefix), distribution.MigrationFamilyListMeta},
 	} {

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/bootjp/elastickv/distribution"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
@@ -94,6 +95,44 @@ func (s *ShardStore) scanVisibleRoute(ctx context.Context, g *ShardGroup, route 
 	}
 	rows, err := g.Store.ScanAt(ctx, start, end, limit, ts)
 	return rows, errors.WithStack(err)
+}
+
+// These operations must inspect the whole key history or enumerate keys.
+// Reject them on a promoted V4 range while their ordinary MVCC path
+// cannot observe the imported generation.
+func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Request, proofs []migrationAdmissionProof) error {
+	if !requiresGenerationMutationRead(req) {
+		return nil
+	}
+	st, ok := f.store.(store.RaftControlMetadataStore)
+	if !ok {
+		return nil
+	}
+	policy, activation, err := store.ReadRoutePolicy(ctx, st)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(errors.Join(errAppliedGenerationUnavailable, err))
+	}
+	if policy.Identity.Group != f.shardGroupID {
+		return errAppliedGenerationUnavailable
+	}
+	for _, proof := range proofs {
+		if proof.AppliedIndex > activation && proof.MinWriteTSExclusive != 0 && !proof.Staged {
+			return ErrRouteCutoverPending
+		}
+	}
+	return nil
+}
+
+func requiresGenerationMutationRead(req *pb.Request) bool {
+	for _, mut := range req.GetMutations() {
+		if mut.GetOp() == pb.Op_DEL_PREFIX || mut.GetRequireAbsent() {
+			return true
+		}
+	}
+	return false
 }
 
 // A current scoped token implies an applied owner. Missing its replicated

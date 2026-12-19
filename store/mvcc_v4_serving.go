@@ -20,7 +20,7 @@ type GenerationBinding struct {
 	Authority                MigrationV4TransferAuthority
 }
 
-func (b GenerationBinding) reader(ctx context.Context, st RaftControlMetadataStore) (GenerationReader, error) {
+func (b GenerationBinding) reader(ctx context.Context, st RaftControlMetadataStore, reuse bool) (GenerationReader, error) {
 	g, seal, err := b.open(ctx, st)
 	if err != nil {
 		return GenerationReader{}, err
@@ -37,7 +37,7 @@ func (b GenerationBinding) reader(ctx context.Context, st RaftControlMetadataSto
 		return GenerationReader{}, ErrMigrationOwnership
 	}
 
-	return b.verifyReader(ctx, st, r, owner, seal)
+	return b.verifyReader(ctx, st, r, owner, seal, reuse)
 }
 
 func (b GenerationBinding) open(ctx context.Context, st RaftControlMetadataStore) (*MigrationGeneration, *v4.Seal, error) {
@@ -51,12 +51,12 @@ func (b GenerationBinding) open(ctx context.Context, st RaftControlMetadataStore
 	return tr.loadGeneration(b.HeaderDigest, b.SealDigest)
 }
 
-func (b GenerationBinding) verifyReader(ctx context.Context, st RaftControlMetadataStore, r GenerationReader, owner MigrationOwnershipState, seal *v4.Seal) (GenerationReader, error) {
+func (b GenerationBinding) verifyReader(ctx context.Context, st RaftControlMetadataStore, r GenerationReader, owner MigrationOwnershipState, seal *v4.Seal, reuse bool) (GenerationReader, error) {
 	g := r.generation
 	sc, _ := v4IndexedScope(ctx, st).(*raftEntryScope)
 	key := generationVerificationKey{header: b.HeaderDigest, seal: b.SealDigest,
 		ownerIndex: owner.AppliedIndex, catalogVersion: owner.CatalogVersion, pages: g.pages}
-	if sc != nil && !sc.generationChanged && sc.store.generationVerification.contains(sc, key) {
+	if reuse && sc != nil && !sc.generationChanged && sc.store.generationVerification.contains(sc, key) {
 		r.checkRow = true
 		return r, nil
 	}
@@ -74,7 +74,7 @@ func (b GenerationBinding) verifyReader(ctx context.Context, st RaftControlMetad
 
 // BindApply uses the existing indexed batch, including earlier writes in it.
 func (b GenerationBinding) BindApply(ctx context.Context, st RaftControlMetadataStore) (context.Context, error) {
-	r, err := b.reader(ctx, st)
+	r, err := b.reader(ctx, st, true)
 	if err != nil {
 		return nil, err
 	}
@@ -96,29 +96,37 @@ func (s *pebbleStore) pinGeneration(ctx context.Context) (*raftEntryScope, error
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	idx, ok, err := s.LastAppliedIndex()
+	s.dbMu.RLock()
+	sc, err := s.pinGenerationLocked(ctx)
+	if err != nil {
+		s.dbMu.RUnlock()
+	}
+	return sc, err
+}
+
+func (s *pebbleStore) pinGenerationLocked(ctx context.Context) (*raftEntryScope, error) {
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, err
+	}
+	idx, ok, err := s.readAppliedIndexLocked()
 	if err != nil {
 		return nil, err
 	}
 	if !ok || idx == 0 {
 		return nil, ErrMigrationOwnership
 	}
-	sc := &raftEntryScope{store: s, appliedIndex: idx, generationRevision: s.generationVerification.revision.Load()}
-	sc.generationOwners, err = s.MigrationServingState(context.WithValue(ctx, raftEntryScopeKey{}, sc))
+	owners, err := s.migrationServingStateLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.dbMu.RLock()
-	if err := s.requireOpenDBLocked(); err != nil {
-		s.dbMu.RUnlock()
-		return nil, err
-	}
-	sc.db = s.db
-	sc.generationSnapshot = s.db.NewSnapshot()
-	return sc, nil
+	return &raftEntryScope{
+		store: s, db: s.db, appliedIndex: idx,
+		generationRevision: s.generationVerification.revision.Load(),
+		generationOwners:   owners, generationSnapshot: s.db.NewSnapshot(),
+	}, nil
 }
 
-func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore, fn func(GenerationReader) error) error {
+func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore, reuse bool, fn func(GenerationReader) error) error {
 	s, ok := st.(*pebbleStore)
 	if !ok || s.raftEntryScopeFrom(ctx) != nil {
 		return ErrRaftControlScopeRequired
@@ -129,7 +137,7 @@ func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore
 	}
 	defer s.dbMu.RUnlock()
 	defer func() { sc.closed = true; _ = sc.generationSnapshot.Close() }()
-	r, err := b.reader(context.WithValue(ctx, raftEntryScopeKey{}, sc), s)
+	r, err := b.reader(context.WithValue(ctx, raftEntryScopeKey{}, sc), s, reuse)
 	if err != nil {
 		return err
 	}
@@ -142,7 +150,7 @@ func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore
 func (b GenerationBinding) CommitAt(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (uint64, bool, error) {
 	var stamp uint64
 	var exists bool
-	err := b.read(ctx, st, func(r GenerationReader) error {
+	err := b.read(ctx, st, true, func(r GenerationReader) error {
 		var err error
 		stamp, exists, err = r.commitAt(key, ts)
 		return err
@@ -155,7 +163,7 @@ func (b GenerationBinding) CommitAt(ctx context.Context, st RaftControlMetadataS
 
 func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (VersionedValue, error) {
 	var record VersionedValue
-	err := b.read(ctx, st, func(r GenerationReader) error {
+	err := b.read(ctx, st, true, func(r GenerationReader) error {
 		var err error
 		record, err = r.GetAt(key, ts)
 		return err
@@ -168,7 +176,9 @@ func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStor
 
 func (b GenerationBinding) ScanAt(ctx context.Context, st RaftControlMetadataStore, start, end []byte, limit int, ts uint64, reverse bool) ([]*KVPair, error) {
 	var rows []*KVPair
-	err := b.read(ctx, st, func(r GenerationReader) error {
+	// Verify the stream once for the scan, avoiding one export seek per
+	// returned key when reconciling a cached point-lookup verification.
+	err := b.read(ctx, st, false, func(r GenerationReader) error {
 		var err error
 		rows, err = r.ScanAt(start, end, limit, ts, reverse)
 		return err

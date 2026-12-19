@@ -684,6 +684,9 @@ func routeSatisfiesTargetReadiness(route distribution.Route, ready store.TargetS
 }
 
 func (s *ShardStore) targetReadyRouteForRange(ctx context.Context, g *ShardGroup, route distribution.Route, start []byte, end []byte) (distribution.Route, error) {
+	if _, legacyScan := legacyDeltaGenerationScan(start, end); legacyScan && g != nil && g.generationRoute(ctx, route) {
+		return s.targetReadyRouteForRouteRange(ctx, g, route, route.Start, route.End)
+	}
 	routeStart, routeEnd := readinessRouteRangeForScan(start, end)
 	return s.targetReadyRouteForRouteRange(ctx, g, route, routeStart, routeEnd)
 }
@@ -1859,13 +1862,8 @@ func (s *ShardStore) routesForInternalScanWithVersion(start []byte, end []byte) 
 		}
 		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
 	}
-	if isBroadLegacyListDeltaScan(start) {
-		routes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-		return internalScanRouteSelection{routes: routes, version: version}, true
-	}
-	if store.ExtractLegacyListUserKeyFromDeltaScanPrefix(start) != nil {
-		catalogRoutes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-		return internalScanRouteSelection{routes: routesForLegacyListDeltaScan(catalogRoutes, start, end), version: version}, true
+	if isLegacyListDeltaScan(start) {
+		return s.legacyListDeltaRoutesWithVersion(start, end), true
 	}
 	if routeStart, routeEnd, exact, ok := redisWideColumnScanRouteRange(start, end); ok {
 		if !exact {
@@ -1887,6 +1885,15 @@ func (s *ShardStore) routesForInternalScanWithVersion(start []byte, end []byte) 
 		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
 	}
 	return internalScanRouteSelection{}, false
+}
+
+func (s *ShardStore) legacyListDeltaRoutesWithVersion(start, end []byte) internalScanRouteSelection {
+	routes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
+	user, scan := legacyDeltaGenerationScan(start, end)
+	if (scan && user != nil) || !isBroadLegacyListDeltaScan(start) {
+		routes = routesForLegacyListDeltaScan(routes, start, end)
+	}
+	return internalScanRouteSelection{routes: routes, version: version}
 }
 
 func (s *ShardStore) routesForRedisWideColumnScanWithVersion(start []byte, end []byte) ([]distribution.Route, uint64, bool) {
@@ -2124,7 +2131,7 @@ func explicitGroupScanRouteBounds(start []byte, end []byte) ([]byte, []byte, boo
 const legacyListDeltaRouteCandidateCapacity = 2
 
 func routesForLegacyListDeltaScan(catalogRoutes []distribution.Route, start []byte, end []byte) []distribution.Route {
-	logicalUserKey := store.ExtractLegacyListUserKeyFromDeltaScanPrefix(start)
+	logicalUserKey := legacyDeltaGenerationScanKey(start)
 	routes := make([]distribution.Route, 0, legacyListDeltaRouteCandidateCapacity)
 	if logicalUserKey != nil {
 		for _, route := range catalogRoutes {

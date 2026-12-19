@@ -215,6 +215,10 @@ func (s *pebbleStore) MigrationServingState(ctx context.Context) (MigrationServi
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	return s.migrationServingStateLocked(ctx)
+}
+
+func (s *pebbleStore) migrationServingStateLocked(ctx context.Context) (MigrationServingState, error) {
 	if err := s.requireOpenDBLocked(); err != nil {
 		var dbRecoveryZero0 MigrationServingState
 		return dbRecoveryZero0, err

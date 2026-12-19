@@ -87,42 +87,47 @@ func (r GenerationReader) HeadAt(key []byte, ts uint64) (VersionedValue, error) 
 	return r.readBaseHead(sc, key, ts)
 }
 
+var errProjectedGenerationAbsence = errors.New("store: projected absence marker")
+
 func (r GenerationReader) readBaseHead(sc *raftEntryScope, key []byte, ts uint64) (VersionedValue, error) {
 	g := r.generation
 	record, err := g.baseHead(sc, key, ts)
 	if r.checkRow {
 		err = g.checkBaseHead(key, ts, record, err)
-		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+		if err != nil && !errors.IsAny(err, ErrKeyNotFound, errProjectedGenerationAbsence) {
 			sc.store.generationVerification.invalidate()
 		}
+	}
+	if errors.Is(err, errProjectedGenerationAbsence) {
+		return VersionedValue{}, ErrKeyNotFound
 	}
 	return record, err
 }
 
 // Reconcile a cache hit with the indexed export as well as the copied row.
-// This distinguishes an untouched key from a missing or altered copy.
+// A projected absence still requires its copied marker.
 func (g *MigrationGeneration) checkBaseHead(key []byte, ts uint64, row VersionedValue, rowErr error) error {
-	if rowErr != nil && !errors.Is(rowErr, ErrKeyNotFound) {
+	if rowErr != nil && !errors.IsAny(rowErr, ErrKeyNotFound, errProjectedGenerationAbsence) {
 		return rowErr
 	}
 	e, err := g.seek(key, min(ts, g.transfer.job.cut))
 	if err != nil {
 		return err
 	}
-	if e == nil || e.Kind == v4.Absent {
-		if errors.Is(rowErr, ErrKeyNotFound) {
-			return rowErr
-		}
+	if !matchesGenerationEvent(row, rowErr, e) {
 		return errV4Stream
 	}
-	if rowErr != nil || !matchesGenerationEvent(row, e) {
-		return errV4Stream
-	}
-	return nil
+	return rowErr
 }
 
-func matchesGenerationEvent(row VersionedValue, e *v4.Event) bool {
-	return row.TS == e.OriginalTS && row.ExpireAt == e.ExpireAt &&
+func matchesGenerationEvent(row VersionedValue, rowErr error, e *v4.Event) bool {
+	if e == nil {
+		return errors.Is(rowErr, ErrKeyNotFound)
+	}
+	if e.Kind == v4.Absent {
+		return errors.Is(rowErr, errProjectedGenerationAbsence) && row.TS == e.OriginalTS && row.ExpireAt == e.ExpireAt
+	}
+	return rowErr == nil && row.TS == e.OriginalTS && row.ExpireAt == e.ExpireAt &&
 		row.Tombstone == (e.Kind == v4.Delete) && bytes.Equal(row.Value, e.Payload)
 }
 
@@ -179,7 +184,7 @@ func decodeGenerationRow(plain, key []byte, overflow bool, stamp uint64) (Versio
 	case v4.Delete:
 		record.Tombstone = true
 	case v4.Absent:
-		return VersionedValue{}, ErrKeyNotFound
+		return record, errProjectedGenerationAbsence
 	default:
 		return VersionedValue{}, errV4Stream
 	}
