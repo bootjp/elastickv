@@ -116,6 +116,20 @@ func (b GenerationBinding) read(ctx context.Context, st RaftControlMetadataStore
 	return errors.Join(sc.failed, ctx.Err())
 }
 
+func (b GenerationBinding) CommitAt(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (uint64, bool, error) {
+	var stamp uint64
+	var exists bool
+	err := b.read(ctx, st, func(r GenerationReader) error {
+		var err error
+		stamp, exists, err = r.commitAt(key, ts)
+		return err
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return stamp, exists, nil
+}
+
 func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (VersionedValue, error) {
 	var record VersionedValue
 	err := b.read(ctx, st, func(r GenerationReader) error {

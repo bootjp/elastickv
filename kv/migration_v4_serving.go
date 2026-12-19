@@ -47,6 +47,27 @@ func (g *ShardGroup) generationFor(ctx context.Context, route distribution.Route
 	return b, st, nil
 }
 
+func (g *ShardGroup) generationCommit(ctx context.Context, route distribution.Route, key []byte, ts uint64) (uint64, bool, error) {
+	b, st, err := g.generationFor(ctx, route, key, nextScanCursor(key))
+	if err != nil {
+		return 0, false, err
+	}
+	stamp, exists, err := b.CommitAt(ctx, st, key, ts)
+	return stamp, exists, errors.WithStack(err)
+}
+
+func (g *ShardGroup) generationPresence(ctx context.Context, route distribution.Route, keys [][]byte, ts uint64) ([]bool, bool, error) {
+	out := make([]bool, len(keys))
+	for i, key := range keys {
+		_, exists, err := g.generationCommit(ctx, route, key, ts)
+		if err != nil {
+			return nil, true, err
+		}
+		out[i] = exists
+	}
+	return out, true, nil
+}
+
 func (g *ShardGroup) generationPoint(ctx context.Context, route distribution.Route, key []byte, ts uint64) (store.VersionedValue, error) {
 	b, st, err := g.generationFor(ctx, route, key, nextScanCursor(key))
 	if err != nil {

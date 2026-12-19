@@ -524,6 +524,10 @@ func (s *ShardStore) routeHasVersionAtOrBefore(ctx context.Context, route distri
 	if engine := engineForGroup(g); engine != nil && !isLinearizableRaftLeader(ctx, engine) {
 		return false, false, nil
 	}
+	if g.generationRoute(ctx, route) {
+		_, exists, err := g.generationCommit(ctx, route, key, ts)
+		return exists, true, err
+	}
 	checker, ok := g.Store.(store.VersionPresenceReader)
 	if !ok {
 		return false, false, nil
@@ -2646,6 +2650,10 @@ func (s *ShardStore) scanKeyRouteAt(
 	return s.scanKeyRouteAtWithReadFence(ctx, route, start, end, limit, ts, false, 0)
 }
 
+func (g *ShardGroup) needsVisibleKeyScan(ctx context.Context, route distribution.Route) bool {
+	return routeHasStagedVisibility(route) || g.generationRoute(ctx, route)
+}
+
 func (s *ShardStore) scanKeyRouteAtWithReadFence(
 	ctx context.Context,
 	route distribution.Route,
@@ -2674,9 +2682,9 @@ func (s *ShardStore) scanKeyRouteAtWithReadFence(
 	}
 
 	if engineForGroup(g) == nil {
-		if routeHasStagedVisibility(route) {
+		if g.needsVisibleKeyScan(ctx, route) {
 			return scanKeysWithRefill(start, end, limit, func(cursor []byte, pageLimit int) ([][]byte, error) {
-				kvs, err := s.scanRouteWithStagedVisibility(ctx, g, route, cursor, end, pageLimit, ts, false)
+				kvs, err := s.scanVisibleRoute(ctx, g, route, cursor, end, pageLimit, ts, false)
 				return keysFromKVs(kvs), err
 			}, func(keys [][]byte) ([][]byte, error) {
 				return s.canonicalizeRedisWideColumnScanKeys(ctx, keys, start, ts, readRouteVersion)
@@ -2735,7 +2743,7 @@ func (s *ShardStore) scanKeysRouteAtLeader(
 	if limit <= 0 {
 		return [][]byte{}, nil
 	}
-	if routeHasStagedVisibility(route) {
+	if g.needsVisibleKeyScan(ctx, route) {
 		return s.scanStagedKeysRouteAtLeader(ctx, g, route, start, end, limit, ts, readRouteVersion)
 	}
 	return s.scanUnstagedKeysRouteAtLeader(ctx, g, route, start, end, limit, ts, readRouteVersion)
@@ -3297,6 +3305,9 @@ func (s *ShardStore) routeHasVersionsAtOrBefore(
 	}
 	if engine := engineForGroup(g); engine != nil && !isLinearizableRaftLeader(ctx, engine) {
 		return out, false, nil
+	}
+	if g.generationRoute(ctx, route) {
+		return g.generationPresence(ctx, route, keys, ts)
 	}
 	exists, err := versionsExistAtOrBefore(ctx, g.Store, keys, ts)
 	return exists, true, errors.WithStack(err)
@@ -5072,6 +5083,9 @@ func (s *ShardStore) localLatestCommitTS(ctx context.Context, g *ShardGroup, rou
 	route, err := s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
 	if err != nil {
 		return 0, false, err
+	}
+	if g.generationRoute(ctx, route) {
+		return g.generationCommit(ctx, route, key, math.MaxUint64)
 	}
 	if !routeHasStagedVisibility(route) {
 		liveTS, liveExists, err := g.Store.LatestCommitTS(ctx, key)
