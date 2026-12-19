@@ -235,6 +235,11 @@ func (s *pebbleStore) checkAbsentRoute(db pebble.Reader) (err error) {
 	}
 	defer func() { err = errors.Join(err, iter.Close()) }()
 	for ok := iter.First(); ok; ok = iter.Next() {
+		// P/ also contains opaque TSO records. Only a cluster UUID and
+		// big-endian group number form a PolicyMetadataKey.
+		if len(iter.Key()) != len(prefix)+len(raftbootstrap.UUID{})+timestampSize {
+			continue
+		}
 		if err := s.checkPreRoutePolicy(iter, id, present); err != nil {
 			return err
 		}
