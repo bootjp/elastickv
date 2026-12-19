@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/stretchr/testify/require"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
@@ -42,6 +44,24 @@ func scannerWithEntries(t *testing.T, entries ...raftpb.Entry) *encryptionScanne
 		}
 	}
 	return &encryptionScanner{storage: storage}
+}
+
+func TestEncryptionScannerFixedCAS(t *testing.T) {
+	payloads := []string{raftengine.MigrationVersionIdentityFrame, raftengine.VersionCASFrame + "body",
+		"\x06MVI\x02", "\x06CAS\x04", raftengine.MigrationVersionIdentityFrame + "extra", "\x05"}
+	entries := make([]raftpb.Entry, len(payloads))
+	for i, payload := range payloads {
+		index := uint64(i + 1)
+		entries[i] = newEntry(index, 0)
+		entries[i].Data = encodeProposalEnvelope(index, []byte(payload))
+	}
+	scanner := scannerWithEntries(t, entries...)
+	for i := range entries {
+		relevant, err := scanner.HasEncryptionRelevantEntryInRange(uint64(i), uint64(i+1))
+		require.NoError(t, err)
+		require.Equal(t, i >= 2, relevant, "payload %x", payloads[i])
+		require.Equal(t, i >= 2, isMVCCStartupEncryptionControl([]byte(payloads[i])))
+	}
 }
 
 // TestEncryptionScanner_EmptyRange verifies the no-op fast path:

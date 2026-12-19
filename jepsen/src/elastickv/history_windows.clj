@@ -29,9 +29,11 @@
    outstanding completion bounds the next choice. Optional actions have an
    open deadline and may be omitted once every mandatory action is satisfied.
    advance returns the next [state remaining-actions], or nil on a mismatch.
-   prefer? changes search order only; every candidate remains eligible."
-  ([actions advance] (serial-witness actions advance nil))
-  ([actions advance prefer?]
+   prefer? changes search order only. priority returns a rank function for
+   the current state and remaining actions. Every candidate remains eligible."
+  ([actions advance] (serial-witness actions advance nil nil))
+  ([actions advance prefer?] (serial-witness actions advance prefer? nil))
+  ([actions advance prefer? priority]
    (let [initial (into (sorted-map) (map (fn [op] [[(:end op) (:start op)] op]) actions))
          budget (volatile! *candidate-budget*)]
      (try
@@ -43,9 +45,11 @@
                (if (or (nil? deadline) (= Long/MAX_VALUE deadline))
                  true
                  (let [enabled (filter (fn [[_ op]] (<= (:start op) deadline)) remaining)
-                       candidates (if prefer?
-                                    (sort-by (fn [[_ op]] (if (prefer? op) 0 1)) enabled)
-                                    enabled)
+                       rank (when priority (priority state remaining))
+                       candidates (cond
+                                    rank (sort-by (fn [[_ op]] (rank op)) enabled)
+                                    prefer? (sort-by (fn [[_ op]] (if (prefer? op) 0 1)) enabled)
+                                    :else enabled)
                        branches (keep (fn [[_ op :as candidate]]
                                         (when (neg? (vswap! budget dec))
                                           (throw (ex-info "Candidate budget exhausted" {:reason ::budget})))

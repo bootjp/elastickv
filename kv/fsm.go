@@ -468,6 +468,12 @@ func (f *kvFSM) apply(data []byte) any {
 		return haltErr(errors.Wrap(errors.Mark(f.backupFloorLoadErr, ErrBackupApply), "kv/fsm: load backup timestamp floor"))
 	}
 	ctx := store.WithReplicatedApply(context.TODO())
+	if raftengine.IsVersionCASRaftPayload(data) {
+		return f.applyVersionCASFrame(ctx, data)
+	}
+	if IsMigrationVersionIdentityActivation(data) {
+		return f.applyMigrationVersionIdentityActivation(ctx, data)
+	}
 	if err := f.invalidateOnlineMigrationControl(ctx, data); err != nil {
 		if errors.Is(err, store.ErrOnlineMigrationSealed) {
 			return err
@@ -488,6 +494,17 @@ func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) (respons
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
+	}
+	if HasCASMutation(reqs) {
+		return haltErr(errors.Mark(errors.New("version CAS mutation outside its Raft frame"), ErrRaftEntryApply))
+	}
+	for _, req := range reqs {
+		if touchesFixedCatalog(req) {
+			if response, blocked := f.rejectMigrationAfterCAS(ctx); blocked {
+				return response
+			}
+			break
+		}
 	}
 	if response, handled := f.applyOnlineMigrationRequests(ctx, data, reqs); handled {
 		return response
@@ -701,6 +718,9 @@ func (f *kvFSM) applyMigrationOrBackupOpcode(ctx context.Context, data []byte) (
 func (f *kvFSM) applyMVCCOpcode(ctx context.Context, data []byte) (any, bool) {
 	switch data[0] {
 	case raftEncodeMVCCPromotion:
+		if response, blocked := f.rejectMigrationAfterCAS(ctx); blocked {
+			return response, true
+		}
 		return f.applyMVCCPromotionPlan(ctx, data[1:]), true
 	case raftEncodeMVCCActivation:
 		return f.applyMVCCActivation(ctx, data), true
@@ -743,6 +763,12 @@ func (f *kvFSM) applyTwoGroupOpcode(ctx context.Context, data []byte) any {
 // space. Split out of applyReservedOpcode purely to keep that switch inside the
 // cyclop budget; the two together are still one flat dispatch.
 func (f *kvFSM) applyMigrationOpcode(ctx context.Context, data []byte) (any, bool) {
+	switch data[0] {
+	case raftEncodeMigrationImport, raftEncodeMigrationRetire, raftEncodeMigrationPromote, raftEncodeTargetReadiness, raftEncodeMigrationCleanup:
+		if response, blocked := f.rejectMigrationAfterCAS(ctx); blocked {
+			return response, true
+		}
+	}
 	switch data[0] {
 	case raftEncodeMigrationImport:
 		return f.applyMigrationImport(ctx, data[1:]), true
@@ -958,29 +984,37 @@ func (f *kvFSM) applyRequestErr(ctx context.Context, r *pb.Request) error {
 }
 
 func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, error) {
-	if err := f.verifyApplyRequestIngress(ctx, r); err != nil {
-		return 0, err
-	}
-	ctx = context.WithValue(ctx, applyReadinessContextKey{}, struct{}{})
-	var err error
-	ctx, err = f.withMigrationOwnershipEvidence(ctx, r)
+	ctx, commitTS, err := f.prepareRequestForApply(ctx, r)
 	if err != nil {
-		return 0, markMigrationApplyRejection(r, err)
-	}
-	if err := f.verifyPrepareCreationGate(r); err != nil {
-		return 0, err
-	}
-	commitTS, err := requestCommitTS(r)
-	if err != nil {
-		return 0, err
-	}
-	if err := f.verifyBackupTimestampFloor(r, commitTS); err != nil {
 		return 0, err
 	}
 	if err := f.handleRequest(ctx, r, commitTS); err != nil {
 		return 0, errors.WithStack(err)
 	}
 	return commitTS, nil
+}
+
+func (f *kvFSM) prepareRequestForApply(ctx context.Context, r *pb.Request) (context.Context, uint64, error) {
+	if err := f.verifyApplyRequestIngress(ctx, r); err != nil {
+		return ctx, 0, err
+	}
+	ctx = context.WithValue(ctx, applyReadinessContextKey{}, struct{}{})
+	var err error
+	ctx, err = f.withMigrationOwnershipEvidence(ctx, r)
+	if err != nil {
+		return ctx, 0, markMigrationApplyRejection(r, err)
+	}
+	if err := f.verifyPrepareCreationGate(r); err != nil {
+		return ctx, 0, err
+	}
+	commitTS, err := requestCommitTS(r)
+	if err != nil {
+		return ctx, 0, err
+	}
+	if err := f.verifyBackupTimestampFloor(r, commitTS); err != nil {
+		return ctx, 0, err
+	}
+	return ctx, commitTS, nil
 }
 
 func (f *kvFSM) verifyApplyRequestIngress(ctx context.Context, r *pb.Request) error {
@@ -2496,7 +2530,7 @@ func (f *kvFSM) recordAndApplyPrepare(ctx context.Context, muts []*pb.Mutation, 
 // set (populated by the coordinator from OperationGroup.ReadKeys), so the
 // FSM validates read-write conflicts atomically with the commit, eliminating
 // the TOCTOU window that existed when validation was only done pre-Raft.
-func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, commitTS uint64) error {
+func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, commitTS uint64) (result error) {
 	meta, muts, err := extractTxnMeta(r.Mutations)
 	if err != nil {
 		return err
@@ -2519,6 +2553,10 @@ func (f *kvFSM) handleOnePhaseTxnRequest(ctx context.Context, r *pb.Request, com
 	// an unavailable exact reader halts apply instead of yielding a local
 	// rejection that could diverge from peer replicas.
 	dedup, err := f.dedupProbeOnePhase(ctx, meta, startTS, r.ReadKeys, muts)
+	if os.Getenv("ELASTICKV_LIST_TRACE") == "1" {
+		before := f.store.LastCommitTS()
+		defer func() { f.traceListApply(muts, startTS, commitTS, before, meta.PrevCommitTS, dedup, result) }()
+	}
 	if err != nil {
 		return err
 	}
@@ -3253,7 +3291,7 @@ func txnIntentFromPBMutation(mut *pb.Mutation, startTS uint64) (txnIntent, error
 		return txnIntent{StartTS: startTS, Op: txnIntentOpPut, Value: mut.Value}, nil
 	case pb.Op_DEL:
 		return txnIntent{StartTS: startTS, Op: txnIntentOpDel, Value: nil}, nil
-	case pb.Op_DEL_PREFIX:
+	case pb.Op_DEL_PREFIX, pb.Op_COMPARE_AND_SWAP:
 		return txnIntent{}, errors.WithStack(ErrUnknownRequestType)
 	default:
 		return txnIntent{}, errors.WithStack(ErrUnknownRequestType)
@@ -3568,7 +3606,7 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 				Key:           mut.Key,
 				RequireAbsent: mut.RequireAbsent,
 			})
-		case pb.Op_DEL_PREFIX:
+		case pb.Op_DEL_PREFIX, pb.Op_COMPARE_AND_SWAP:
 			return nil, ErrUnknownRequestType
 		default:
 			return nil, ErrUnknownRequestType

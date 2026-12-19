@@ -7,8 +7,11 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/monitoring"
 	"github.com/cockroachdb/errors"
 	"github.com/tidwall/redcon"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // WithRedisRequestAdmission is startup-only. Supported commands retain their
@@ -67,9 +70,29 @@ func redisOwnedCommandSupported(name string) bool {
 	}
 }
 
+type redisAdmissionObserver interface {
+	ObserveRedisAdmissionFailure(command string, phase monitoring.RedisAdmissionPhase)
+}
+
+var _ redisAdmissionObserver = (*monitoring.RedisMetrics)(nil)
+
+func (r *RedisServer) observeAdmissionFailure(name string, phase monitoring.RedisAdmissionPhase) {
+	if o, ok := r.requestObserver.(redisAdmissionObserver); ok {
+		o.ObserveRedisAdmissionFailure(name, phase)
+	}
+}
+
+func admissionStartPhase(err error) monitoring.RedisAdmissionPhase {
+	if status.Code(err) == codes.Unavailable {
+		return monitoring.RedisAdmissionGate
+	}
+	return monitoring.RedisAdmissionBegin
+}
+
 func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handler func(redcon.Conn, redcon.Command), cmd redcon.Command, start time.Time) {
 	owner, err := r.requestAdmission(r.baseRequestContext())
 	if err != nil || owner == nil {
+		r.observeAdmissionFailure(name, admissionStartPhase(err))
 		if owner != nil {
 			defer owner.CancelAndJoin()
 			_ = owner.Finish(err)
@@ -78,6 +101,7 @@ func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handle
 		return
 	}
 	if owner.Context() == nil {
+		r.observeAdmissionFailure(name, monitoring.RedisAdmissionBegin)
 		defer owner.CancelAndJoin()
 		_ = owner.Finish(errRedisAdmission)
 		conn.WriteError(errRedisAdmission.Error())
@@ -89,6 +113,8 @@ func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handle
 	ctx = readRequest.Context()
 	stopServer := context.AfterFunc(r.baseRequestContext(), cancel)
 	carrier := &redisOwnedConn{readRequest: readRequest, Conn: conn, owner: owner, ctx: ctx, serverCtx: r.baseRequestContext(), writer: r.newReplyBuffer(), initialDone: make(chan struct{}), cancel: cancel, stopServer: stopServer, mayWrite: redisCommandMayWrite(name)}
+	carrier.admissionObserver, _ = r.requestObserver.(redisAdmissionObserver)
+	carrier.commandName = name
 	completed := false
 	defer func() {
 		if carrier.detached && !completed {
@@ -106,6 +132,7 @@ func (r *RedisServer) dispatchOwnedCommand(conn redcon.Conn, name string, handle
 		r.dispatchCommandUnowned(carrier, name, func(c redcon.Conn, command redcon.Command) {
 			// Validate the captured owner at execution, never mint a replacement.
 			if err := errors.Join(carrier.cancellationError(), owner.Validate()); err != nil {
+				carrier.observeAdmissionFailure(monitoring.RedisAdmissionValidate)
 				carrier.resultErr = errors.Join(carrier.resultErr, err)
 				return
 			}
@@ -127,7 +154,9 @@ func (c *redisOwnedConn) publishIfAttached() {
 // RESP stays buffered until its terminal result is checked; no partial success
 // is published if a context-insensitive local read returns after revocation.
 type redisOwnedConn struct {
-	readRequest *kv.ReadRequest
+	admissionObserver redisAdmissionObserver
+	commandName       string
+	readRequest       *kv.ReadRequest
 	redcon.Conn
 	owner          RequestOwnership
 	ctx            context.Context
@@ -291,6 +320,13 @@ func (c *redisOwnedConn) publish() {
 	c.publishResult(true)
 }
 
+func (c *redisOwnedConn) observeAdmissionFailure(phase monitoring.RedisAdmissionPhase) {
+	if c.admissionObserver != nil {
+		c.admissionObserver.ObserveRedisAdmissionFailure(c.commandName, phase)
+		c.admissionObserver = nil
+	}
+}
+
 func (c *redisOwnedConn) publishResult(terminal bool) bool {
 	if terminal {
 		defer c.closeIfRequested()
@@ -304,6 +340,11 @@ func (c *redisOwnedConn) publishResult(terminal bool) bool {
 		finishedErr = c.owner.Finish(terminalErr)
 	}
 	if validationErr != nil || (finishedErr != nil && !errors.Is(finishedErr, c.resultErr)) {
+		if validationErr != nil {
+			c.observeAdmissionFailure(monitoring.RedisAdmissionResult)
+		} else {
+			c.observeAdmissionFailure(monitoring.RedisAdmissionFinish)
+		}
 		c.writeTerminalFailure()
 		return false
 	}

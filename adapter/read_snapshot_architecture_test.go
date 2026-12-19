@@ -24,7 +24,7 @@ func TestReadSnapshotConstructionIsCentralized(t *testing.T) {
 			// Migration/write protocol evidence, not latest client read selection.
 			"internal.go:IssueMigrationTimestamp":     true,
 			"internal.go:forwardReadWatermarkAdvance": true,
-			"internal.go:ApplyTargetStagedReadiness":  true,
+			"internal.go:applyTargetStagedReadiness":  true,
 		},
 		"LatestCommitTS": {
 			"read_snapshot.go:beginCatalogReadSnapshot":                                true,

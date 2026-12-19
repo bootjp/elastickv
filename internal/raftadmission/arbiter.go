@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -56,11 +57,13 @@ type Config struct {
 }
 
 type PayloadInspection struct {
-	PlaintextDigest      raftbootstrap.Digest
-	ProjectionGeneration uint64
+	RequiresVersionCASProof bool
+	PlaintextDigest         raftbootstrap.Digest
+	ProjectionGeneration    uint64
 }
 
 type group struct {
+	dataRevokedAt                                   time.Time
 	native                                          raftengine.NativeState
 	generation                                      uint64
 	observed, reconciled, joined, loaded            bool
@@ -227,12 +230,14 @@ func (a *Arbiter) invalidateLocked(id uint64) {
 	if g == nil {
 		return
 	}
+	g.noteDataRevocation()
 	g.generation++
 	if g.generation == 0 || (id == a.config.DefaultGroup && a.permissionGeneration == math.MaxUint64) {
 		a.latchFatalLocked(ErrClosed)
 	}
 	g.reconciled, g.waitingLearner = false, false
 	if id == a.config.DefaultGroup {
+		a.notePermissionRevocationLocked()
 		g.loaded = false
 		a.permissionGeneration++
 		a.encryption.observed = false

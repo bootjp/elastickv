@@ -17,6 +17,54 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestProtectedSnapshotAppendTail(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		kind   raftpb.EntryType
+		data   []byte
+		legacy bool
+		retain bool
+	}{
+		{name: "one behind", data: []byte("marker"), retain: true},
+		{name: "unprotected", data: []byte("legacy"), legacy: true},
+		{name: "empty"},
+		{name: "configuration", kind: raftpb.EntryConfChangeV2, data: []byte("config")},
+		{name: "oversize", data: make([]byte, 128<<10)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := etcdraft.NewMemoryStorage()
+			e := &Engine{storage: storage}
+			if !tc.legacy {
+				e.nativeAdmission = &recordingAdmission{}
+			}
+			for index := uint64(1); index <= 4; index++ {
+				entry := &raftpb.Entry{Term: proto.Uint64(1), Index: proto.Uint64(index), Type: tc.kind.Enum(), Data: tc.data}
+				require.NoError(t, storage.Append([]*raftpb.Entry{entry}))
+				snapshot, err := buildLocalSnapshot(storage, index, []byte("checkpoint"))
+				require.NoError(t, err)
+				require.NoError(t, e.publishSyncSnapshot(&snapshot))
+				published, err := storage.Snapshot()
+				require.NoError(t, err)
+				require.Equal(t, index, published.GetMetadata().GetIndex())
+				first, err := storage.FirstIndex()
+				require.NoError(t, err)
+				if tc.retain && index > 1 {
+					require.Equal(t, index, first)
+					term, err := storage.Term(index - 1)
+					require.NoError(t, err)
+					require.EqualValues(t, 1, term)
+					entries, err := storage.Entries(index, index+1, 0)
+					require.NoError(t, err)
+					require.Len(t, entries, 1)
+					require.True(t, proto.Equal(entry, entries[0]))
+				} else {
+					require.Equal(t, index+1, first)
+				}
+			}
+		})
+	}
+}
+
 func TestEngineSnapshotDiskPhasesLocal(t *testing.T) {
 	for _, format := range []string{"inline", "file"} {
 		t.Run(format, func(t *testing.T) {

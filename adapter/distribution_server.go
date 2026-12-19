@@ -26,6 +26,7 @@ import (
 
 // DistributionServer serves distribution related gRPC APIs.
 type DistributionServer struct {
+	fixedCatalogStore           store.MVCCStore
 	physicalBandGate            func(context.Context) error
 	mu                          sync.Mutex
 	engine                      *distribution.Engine
@@ -172,6 +173,23 @@ func WithDistributionReadGate(blocked func() bool) DistributionServerOption {
 	return func(s *DistributionServer) {
 		s.readBlocked = blocked
 	}
+}
+
+// WithFixedCatalogStore supplies the replicated CAS marker for early split
+// rejection. The FSM repeats the check to serialize races with activation.
+func WithFixedCatalogStore(st store.MVCCStore) DistributionServerOption {
+	return func(s *DistributionServer) { s.fixedCatalogStore = st }
+}
+
+func allowOwnershipChange(ctx context.Context, st store.MVCCStore) error {
+	active, err := kv.MigrationVersionIdentityEnabled(ctx, st)
+	if err != nil {
+		return grpcStatusError(codes.Unavailable, "cannot verify group ownership mode")
+	}
+	if active {
+		return grpcStatusError(codes.FailedPrecondition, "version CAS requires fixed ownership")
+	}
+	return nil
 }
 
 func WithSplitMigrationCapabilityGate(gate SplitMigrationCapabilityGate) DistributionServerOption {
@@ -391,6 +409,12 @@ func (s *DistributionServer) RunSplitJobRunnerOnce(ctx context.Context) error {
 func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, error) {
 	if !s.splitJobRunnerConfigured() {
 		return false, nil
+	}
+	if err := allowOwnershipChange(ctx, s.fixedCatalogStore); err != nil {
+		if status.Code(err) == codes.FailedPrecondition {
+			return false, nil
+		}
+		return false, err
 	}
 	leader, err := s.verifySplitJobRunnerLeader(ctx)
 	if err != nil || !leader {
@@ -1071,6 +1095,9 @@ func (s *DistributionServer) splitJobRunnerRunning() bool {
 }
 
 func (s *DistributionServer) verifyStartSplitMigrationPreflight(ctx context.Context, req *pb.StartSplitMigrationRequest) error {
+	if err := allowOwnershipChange(ctx, s.fixedCatalogStore); err != nil {
+		return err
+	}
 	if req.GetTargetGroupId() == 0 {
 		return grpcStatusError(codes.InvalidArgument, distribution.ErrCatalogSplitJobTargetGroupRequired.Error())
 	}
@@ -1402,6 +1429,9 @@ func toProtoCatalogDelta(delta distribution.CatalogDelta) *pb.CatalogDeltaRecord
 
 // SplitRange splits a route into two child routes in the same raft group.
 func (s *DistributionServer) SplitRange(ctx context.Context, req *pb.SplitRangeRequest) (*pb.SplitRangeResponse, error) {
+	if err := allowOwnershipChange(ctx, s.fixedCatalogStore); err != nil {
+		return nil, err
+	}
 	// SplitRange performs a read-modify-write cycle across catalog and engine.
 	// Serialize it per server instance to keep these updates consistent.
 	s.mu.Lock()

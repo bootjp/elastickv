@@ -31,6 +31,7 @@ const (
 	GuardedReceiptApplied GuardedReceiptVerdict = iota + 1
 	GuardedReceiptRejectedStaleWitness
 	GuardedReceiptRejectedReservation
+	GuardedReceiptRejectedFixedCatalog
 )
 
 // GuardedReceipt is the immutable terminal result for one guarded watermark
@@ -160,7 +161,14 @@ func validGuardedReceipt(receipt GuardedReceipt) bool {
 		!validActiveWitness(receipt.Witness) || receipt.Entry.Cluster != receipt.Witness.Cluster || receipt.Entry.Group != receipt.Witness.Group {
 		return false
 	}
+	return validGuardedVerdict(receipt)
+}
+
+func validGuardedVerdict(receipt GuardedReceipt) bool {
 	switch receipt.Verdict {
+	case GuardedReceiptRejectedFixedCatalog:
+		return (receipt.Kind == ControlGuardedCatalog || receipt.Kind == ControlReserve) &&
+			receipt.RequestedWatermark == 0 && receipt.ReturnedWatermark == 0
 	case GuardedReceiptApplied:
 		return validAppliedGuardedResult(receipt.Kind, receipt.RequestedWatermark, receipt.ReturnedWatermark)
 	case GuardedReceiptRejectedStaleWitness, GuardedReceiptRejectedReservation:

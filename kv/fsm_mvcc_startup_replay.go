@@ -48,7 +48,8 @@ func (f *kvFSM) BeginMVCCStartupReplay(activation raftengine.AppliedEntryIdentit
 
 func (f *kvFSM) applyMVCCStartupReplay(data []byte) any {
 	r := f.mvccStartupReplay
-	if len(data) != 0 && data[0] >= fsmwire.OpEncryptionMin && data[0] <= fsmwire.OpEncryptionMax {
+	if len(data) != 0 && data[0] >= fsmwire.OpEncryptionMin && data[0] <= fsmwire.OpEncryptionMax &&
+		!raftengine.IsFixedCASDataFrame(data) {
 		return haltErr(errors.New("MVCC startup replay requires a recovered encryption checkpoint before replaying writes"))
 	}
 	entry := f.pendingApplyIdentity
