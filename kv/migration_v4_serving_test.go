@@ -386,6 +386,10 @@ func checkPromotedHashPrefixScan(t *testing.T, shards *ShardStore, st store.MVCC
 	keys, err := shards.ScanKeysAt(ctx, prefix, end, 4, 13)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{ordinaryKey, importedKey}, keys)
+	hash := store.HashFieldScanPrefix([]byte("key"))
+	groupKeys, err := shards.ScanGroupKeysAt(ctx, 7, hash, store.PrefixScanEnd(hash), 4, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{importedKey}, groupKeys)
 	checkUnboundedPromotedScan(t, shards, [][]byte{ordinaryKey, importedKey, []byte("kex"), []byte("key")})
 	checkExplicitPromotedGroupResolverScan(t, shards, st)
 }

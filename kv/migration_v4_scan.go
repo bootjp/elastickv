@@ -129,11 +129,13 @@ func unclampedScanWithoutRouteBounds(clamp bool, start, end []byte) bool {
 	return !clamp && !routeScanBoundsPresent(start, end)
 }
 
-func (s *ShardStore) scanExplicitPromotedBroad(ctx context.Context, group uint64, start, end []byte, limit int, ts uint64, reverse bool, readVersion uint64) ([]*store.KVPair, bool, error) {
-	if s.engine == nil || explicitGroupResolverOwnedKey(start) {
+func (s *ShardStore) scanExplicitPromotedRoutes(ctx context.Context, group uint64, start, end []byte, limit int, ts uint64, reverse bool, readVersion uint64) ([]*store.KVPair, bool, error) {
+	if s.engine == nil || explicitGroupResolverOwnedKey(start) || containedS3AuxiliaryScan(start, end) {
 		return nil, false, nil
 	}
-	all, version := s.promotedBroadScanRoutes(start, end)
+	// Use the same physical-to-logical mapping as unscoped scans. Selecting
+	// from the start key alone cannot represent mapped multi-route scans.
+	all, _, version := s.routesForScanWithVersion(start, end)
 	var routes []distribution.Route
 	for _, route := range all {
 		if route.GroupID == group {
