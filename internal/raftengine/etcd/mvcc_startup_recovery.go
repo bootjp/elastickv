@@ -166,7 +166,8 @@ func startupReplayWAL(cfg OpenConfig) ([]*raftpb.Entry, error) {
 
 func isMVCCStartupEncryptionControl(payload []byte) bool {
 	return len(payload) != 0 && payload[0] >= fsmwire.OpEncryptionMin && payload[0] <= fsmwire.OpEncryptionMax &&
-		!raftengine.IsFixedCASDataFrame(payload) && !raftengine.IsGenerationOnePhaseFrame(payload)
+		!raftengine.IsFixedCASDataFrame(payload) && !raftengine.IsGenerationOnePhaseFrame(payload) &&
+		!raftengine.IsRouteScopedMigrationActivationFrame(payload)
 }
 
 func authenticatedMVCCStartupReceipt(cfg OpenConfig) *mvccWALRecoveryReceipt {

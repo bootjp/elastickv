@@ -27,6 +27,9 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	logical := store.MVCCActivation{Group: policy.Identity.Group, Lineage: policy.Identity.Cluster,
 		Index: 11, Term: 1, ConfigurationIndex: 5, EntryDigest: [32]byte{1}}
 	require.NoError(t, applier.ApplyRaftEntry(t.Context(), 11, func(ctx context.Context) error {
+		meta, ok := st.(store.RaftControlMetadataStore)
+		require.True(t, ok)
+		require.NoError(t, meta.StageRaftControlMetadata(ctx, migrationVersionIdentityKey, migrationVersionIdentityValue))
 		return activation.StageMVCCActivation(ctx, logical)
 	}))
 	inventory := store.MigrationDrainInventory{Group: logical.Group, Lineage: logical.Lineage, Index: 12,
@@ -106,6 +109,7 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	require.NotZero(t, activated.RouteActivation)
 	inventory.Index = 17
 	require.Error(t, applier.ApplyRaftEntry(t.Context(), 17, publish))
+	checkRouteActivationReplay(t, f, st, conf, frame)
 	old := seedScopedOwnershipReturn(t, st)
 	require.NoError(t, st.Close())
 	st, err = store.NewPebbleStore(dir)
@@ -114,4 +118,20 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, activated, recovered)
 	t.Run("restored owner", func(t *testing.T) { testRestoredScopedCAS(t, st, old) })
+}
+
+func checkRouteActivationReplay(t *testing.T, f *kvFSM, st store.MVCCStore, conf raftengine.NativeConfiguration, frame []byte) {
+	t.Helper()
+	for _, index := range []uint64{16, 17} {
+		changes, err := f.ApplyChangesAdmission(frame)
+		require.NoError(t, err)
+		require.False(t, changes)
+		f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(index, 1, 0, frame))
+		f.SetApplyNativeConfiguration(conf)
+		require.Nil(t, f.Apply(frame))
+		requireGuardedNewIndex(t, st, index)
+	}
+	conflicting := append(append([]byte(nil), frame...), 0)
+	_, err := f.ApplyChangesAdmission(conflicting)
+	require.ErrorIs(t, err, ErrMVCCActivationUnauthorized)
 }

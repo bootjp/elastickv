@@ -24,7 +24,10 @@ func TestRouteActivationSnapshotFloor(t *testing.T) {
 			Members: []raftbootstrap.Member{{ID: 1, Address: "node1:9000", PublicKeyDigest: raftbootstrap.Digest{1}}}},
 	})
 	require.NoError(t, err)
-	put := func(ctx context.Context) error { return s.StageRaftControlMetadata(ctx, key, policy) }
+	put := func(ctx context.Context) error {
+		require.NoError(t, s.StageRaftControlMetadata(ctx, []byte(MigrationVersionIdentityMarkerKey), []byte{1}))
+		return s.StageRaftControlMetadata(ctx, key, policy)
+	}
 	require.NoError(t, s.ApplyRaftEntry(ctx, 3, put))
 	require.NoError(t, publishDrainInventory(t, s, inv))
 	image := func() []byte {
@@ -57,13 +60,16 @@ func TestRouteActivationSnapshotFloor(t *testing.T) {
 	}), context.Canceled)
 	require.NoError(t, s.ApplyRaftEntry(ctx, 21, stage))
 	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 22, put), ErrRaftControlScopeRequired)
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 22, func(tx context.Context) error {
+		return s.DeleteRaftControlMetadata(tx, []byte(MigrationVersionIdentityMarkerKey))
+	}), ErrRaftControlScopeRequired)
 	target := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	require.NoError(t, target.Restore(bytes.NewReader(image())))
 	require.Error(t, target.Restore(bytes.NewReader(before)))
 	raw, err := target.verifyRecoveredRoute(target.db, 21)
 	require.NoError(t, err)
 	require.NotEmpty(t, raw)
-	for _, name := range []string{routeActivationKey, string(key), migrationDrainInventoryKey} {
+	for _, name := range []string{routeActivationKey, string(key), migrationDrainInventoryKey, MigrationVersionIdentityMarkerKey} {
 		b := target.db.NewIndexedBatch()
 		require.NoError(t, b.Delete(target.keys.meta([]byte(RaftControlMetadataPrefix+name)), pebble.NoSync))
 		_, err = target.verifyRecoveredRoute(b, 21)

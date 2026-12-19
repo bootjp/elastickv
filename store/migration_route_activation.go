@@ -13,6 +13,20 @@ import (
 
 const routeActivationKey = "migration-v4-activation"
 
+const MigrationVersionIdentityMarkerKey = "migration-version-identity"
+
+func ValidMigrationVersionIdentityMarker(raw []byte) bool {
+	return len(raw) == 1 && raw[0] == 1
+}
+
+func ReadRouteActivationRecord(ctx context.Context, st RaftControlMetadataStore) (RouteActivationRecord, error) {
+	raw, err := st.ReadRaftControlMetadata(ctx, []byte(routeActivationKey))
+	if err != nil {
+		return RouteActivationRecord{}, errors.WithStack(err)
+	}
+	return DecodeRouteActivationRecord(raw)
+}
+
 type routeActivationStageKey struct{}
 
 // RouteActivationStore requires an indexed Pebble entry. The FSM authenticates
@@ -99,7 +113,8 @@ func (s *pebbleStore) validatePebbleControlStage(ctx context.Context, key, value
 // A V4 group has fixed membership. Normal policy writes cannot install,
 // overwrite or remove its reader floor, including later in the same batch.
 func (s *pebbleStore) guardRoutePolicy(ctx context.Context, key, value []byte) error {
-	if !bytes.HasPrefix(key, []byte("P/")) || ctx.Value(routeActivationStageKey{}) == true {
+	fixedMarkerChange := bytes.Equal(key, []byte(MigrationVersionIdentityMarkerKey)) && !ValidMigrationVersionIdentityMarker(value)
+	if (!bytes.HasPrefix(key, []byte("P/")) && !fixedMarkerChange) || ctx.Value(routeActivationStageKey{}) == true {
 		return nil
 	}
 	if p, err := raftbootstrap.ParsePolicyRecord(value); err == nil && p.Version == raftbootstrap.PolicyRouteVersion {
@@ -171,6 +186,10 @@ func verifyRouteProof(read func(string) ([]byte, error), policy raftbootstrap.Po
 }
 
 func verifyRoutePredecessor(read func(string) ([]byte, error), r RouteActivationRecord, applied uint64) error {
+	fixed, err := read(MigrationVersionIdentityMarkerKey)
+	if err != nil || !ValidMigrationVersionIdentityMarker(fixed) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
 	logicalBytes, err := read(string(mvccActivationKey))
 	if err != nil || !bytes.Equal(logicalBytes, r.Logical.encode()) {
 		return errors.Join(raftbootstrap.ErrInconsistent, err)

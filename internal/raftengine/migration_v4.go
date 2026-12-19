@@ -12,3 +12,7 @@ const GenerationOnePhaseFrame = "\x06OCC\x04"
 func IsGenerationOnePhaseFrame(payload []byte) bool {
 	return bytes.HasPrefix(payload, []byte(GenerationOnePhaseFrame))
 }
+
+func IsRouteScopedMigrationActivationFrame(payload []byte) bool {
+	return len(payload) > len(RouteScopedMigrationFrame) && bytes.HasPrefix(payload, []byte(RouteScopedMigrationFrame))
+}
