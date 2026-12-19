@@ -2722,7 +2722,7 @@ func (s *ShardStore) scanKeyRouteAtWithReadFence(
 		return s.scanKeysRouteAtLeader(ctx, g, route, start, end, limit, ts, readRouteVersion)
 	}
 
-	routeBoundsPresent := routeHasStagedVisibility(route)
+	routeBoundsPresent := g.needsVisibleKeyScan(ctx, route)
 	var routeStart, routeEnd []byte
 	if routeBoundsPresent {
 		routeStart = route.Start
@@ -3721,7 +3721,7 @@ func appendRouteFilteredKVs(out []*store.KVPair, kvs []*store.KVPair, limit int,
 		if len(out) >= limit {
 			break
 		}
-		if kvp == nil || !routeKeyInScanBounds(kvp.Key, routeStart, routeEnd) {
+		if kvp == nil || !routePairInScanBounds(kvp, routeStart, routeEnd) {
 			continue
 		}
 		out = append(out, kvp)
@@ -3763,6 +3763,13 @@ func minScanEnd(a []byte, b []byte) []byte {
 		return a
 	}
 	return b
+}
+
+func routePairInScanBounds(pair *store.KVPair, routeStart, routeEnd []byte) bool {
+	if logical := store.ExtractLegacyListUserKeyFromDelta(pair.Key); logical != nil && store.IsListMetaDeltaValue(pair.Value) {
+		return routeContainsKey(distribution.Route{Start: routeStart, End: normalizedRouteScanEnd(routeEnd)}, logical)
+	}
+	return routeKeyInScanBounds(pair.Key, routeStart, routeEnd)
 }
 
 func routeKeyInScanBounds(key []byte, routeStart []byte, routeEnd []byte) bool {
@@ -4652,7 +4659,7 @@ func filterRouteScanKVs(kvs []*store.KVPair, routeStart []byte, routeEnd []byte)
 	}
 	out := make([]*store.KVPair, 0, len(kvs))
 	for _, kvp := range kvs {
-		if kvp == nil || !routeKeyInScanBounds(kvp.Key, routeStart, routeEnd) {
+		if kvp == nil || !routePairInScanBounds(kvp, routeStart, routeEnd) {
 			continue
 		}
 		out = append(out, kvp)

@@ -225,6 +225,34 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	value, err = shards.localGetAt(ctx, g, route, key, 40)
 	require.NoError(t, err)
 	require.Equal(t, "updated", string(value))
+	checkLegacyGenerationKeysProxy(t, shards, g, route)
+}
+
+func checkLegacyGenerationKeysProxy(t *testing.T, shards *ShardStore, g *ShardGroup, route distribution.Route) {
+	t.Helper()
+	key := store.LegacyListMetaDeltaKey([]byte("key"), 13, 1)
+	fake := &fakeRawKVServer{scanResp: &pb.RawScanAtResponse{Kv: []*pb.RawKVPair{{Key: key}}}}
+	g.Engine = newStubFollowerEngine(startRawKVServer(t, fake))
+	defer func() { g.Engine = nil }()
+	prefix := store.LegacyListMetaDeltaScanPrefix([]byte("key"))
+	keys, err := shards.scanKeyRouteAtWithReadFence(t.Context(), route, prefix, store.PrefixScanEnd(prefix), 1, 13, true, 0)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{key}, keys)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.True(t, fake.lastScanReq.GetKeysOnly())
+	require.True(t, fake.lastScanReq.GetRouteBoundsPresent())
+	require.Equal(t, route.Start, fake.lastScanReq.GetRouteStart())
+	require.Equal(t, route.End, fake.lastScanReq.GetRouteEnd())
+}
+
+func TestLegacyDeltaRouteFilterDistinguishesDeltaAndMetadata(t *testing.T) {
+	key := store.LegacyListMetaDeltaKey([]byte("x"), 13, 1)
+	delta := &store.KVPair{Key: key, Value: store.MarshalListMetaDelta(store.ListMetaDelta{})}
+	metadata := &store.KVPair{Key: key, Value: []byte("base metadata")}
+	start, end := []byte("s"), []byte("z")
+	require.Equal(t, []*store.KVPair{delta}, filterRouteScanKVs([]*store.KVPair{delta, metadata}, start, end))
+	require.Equal(t, []*store.KVPair{delta}, appendRouteFilteredKVs(nil, []*store.KVPair{delta, metadata}, 2, start, end))
 }
 
 func TestCommittedBracketLegacyListDeltaScan(t *testing.T) {
