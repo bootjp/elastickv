@@ -19,7 +19,7 @@ type RouteActivationRecord struct {
 }
 
 func RouteScopedMigrationManifest() [32]byte {
-	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot"))
+	return sha256.Sum256([]byte("elastickv/migration/v4/apply,physical-v1,physical-v2,route-selectors,history-holds,scoped-absence-events,local-adoption,snapshot,policy-v4,commit-ts-fence,cas-incarnation"))
 }
 
 func (r RouteActivationRecord) valid() bool {

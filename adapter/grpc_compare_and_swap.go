@@ -18,13 +18,17 @@ func (r *GRPCServer) CompareAndSwap(ctx context.Context, req *pb.CompareAndSwapR
 		IsTxn: true,
 		Elems: []*kv.Elem[kv.OP]{{
 			Op: kv.CompareAndSwap, Key: req.GetKey(), Value: req.GetValue(), ExpectedCommitTS: req.GetExpectedCommitTs(),
+			ExpectedScopedVersion: req.GetExpectedScopedVersion(),
 		}},
 	})
 	if err != nil {
 		return compareAndSwapFailure(err)
 	}
-	if resp == nil || resp.CommitIndex == 0 || resp.CommitTS <= req.GetExpectedCommitTs() {
+	if resp == nil || resp.CommitIndex == 0 || resp.CommitTS <= kv.CASPredicateTS(req.GetExpectedCommitTs(), req.GetExpectedScopedVersion()) {
 		return nil, projectPublicGRPCMutationError(kv.ErrTransactionOutcomeUnknown)
+	}
+	if token := req.GetExpectedScopedVersion(); len(token) != 0 {
+		return &pb.CompareAndSwapResponse{Result: &pb.CompareAndSwapResponse_NewScopedVersion{NewScopedVersion: kv.ReplacementCASVersion(token, resp.CommitTS)}}, nil
 	}
 	return &pb.CompareAndSwapResponse{Result: &pb.CompareAndSwapResponse_NewCommitTs{NewCommitTs: resp.CommitTS}}, nil
 }
@@ -45,7 +49,7 @@ func compareAndSwapFailure(err error) (*pb.CompareAndSwapResponse, error) {
 }
 
 func validateCompareAndSwapRequest(req *pb.CompareAndSwapRequest) error {
-	if len(req.GetKey()) == 0 || req.GetExpectedCommitTs() == 0 {
+	if len(req.GetKey()) == 0 || kv.CASPredicateTS(req.GetExpectedCommitTs(), req.GetExpectedScopedVersion()) == 0 {
 		return errors.WithStack(status.Error(codes.InvalidArgument, "key and positive expected commit timestamp are required"))
 	}
 	if !kv.IsCASUserKey(req.GetKey()) {

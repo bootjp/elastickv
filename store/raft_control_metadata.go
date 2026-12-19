@@ -103,11 +103,18 @@ func raftControlKey(key []byte) ([]byte, error) {
 	return append([]byte(RaftControlMetadataPrefix), key...), nil
 }
 
+func reservedTransferKey(key []byte) bool {
+	return bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey
+}
+
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+	if string(key) == routeActivationKey && ctx.Value(routeActivationStageKey{}) != true {
+		return nil, errors.WithStack(ErrRaftControlScopeRequired)
+	}
 	if bytes.Equal(key, []byte(migrationDrainInventoryKey)) && ctx.Value(migrationDrainStageKey{}) != true {
 		return nil, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inventory requires typed Raft publication")
 	}
-	if (bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey) && ctx.Value(v4MetadataScope{}) != true {
+	if reservedTransferKey(key) && ctx.Value(v4MetadataScope{}) != true {
 		return nil, errors.WithStack(ErrRaftControlScopeRequired)
 	}
 	if err := ctx.Err(); err != nil {
@@ -221,7 +228,7 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 	if scope.failed != nil {
 		return scope.failed
 	}
-	physical, err := validateRaftControlStage(ctx, key, value)
+	physical, err := s.validatePebbleControlStage(ctx, key, value)
 	if err != nil {
 		return scope.fail(err)
 	}

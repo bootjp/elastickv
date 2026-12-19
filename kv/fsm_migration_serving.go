@@ -26,15 +26,7 @@ func checkMigrationRequest(ctx context.Context, localStore store.MVCCStore, grou
 		return err
 	}
 	if cas {
-		// The transaction manager validates the standalone CAS shape before
-		// entering migration admission.
-		if err := validateStampedCAS([]*pb.Request{req}, true); err != nil {
-			return err
-		}
-		if err := checkVersionCASMigrationRange(ctx, localStore, req.Mutations[1].Key); err != nil {
-			return errors.Join(ErrVersionCASUnavailable, err)
-		}
-		return nil
+		return checkCASMigrationRequest(ctx, localStore, groupID, req)
 	}
 	f := &kvFSM{store: localStore, shardGroupID: groupID}
 	index, err := MigrationConfigurationIndex(ctx, localStore)
@@ -44,6 +36,24 @@ func checkMigrationRequest(ctx context.Context, localStore store.MVCCStore, grou
 	f.migrationConfigurationIndex.Store(index)
 	_, err = f.withMigrationOwnershipEvidence(ctx, req)
 	return err
+}
+
+func checkCASMigrationRequest(ctx context.Context, st store.MVCCStore, group uint64, req *pb.Request) error {
+	if err := validateStampedCAS([]*pb.Request{req}, true); err != nil {
+		return err
+	}
+	mut := req.Mutations[1]
+	if len(mut.ExpectedScopedVersion) != 0 {
+		owner, err := validateScopedCAS(ctx, st, group, mut)
+		if err != nil || owner.version != req.ObservedRouteVersion {
+			return errors.Join(ErrVersionCASUnavailable, err)
+		}
+		return nil
+	}
+	if err := checkVersionCASMigrationRange(ctx, st, mut.Key); err != nil {
+		return errors.Join(ErrVersionCASUnavailable, err)
+	}
+	return nil
 }
 
 func (f *kvFSM) withMigrationOwnershipEvidence(ctx context.Context, req *pb.Request) (context.Context, error) {

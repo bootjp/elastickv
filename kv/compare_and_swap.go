@@ -21,8 +21,12 @@ func withoutCASAdmissionMetadata(group *OperationGroup[OP]) bool {
 	return group.ObservedRouteVersion == 0 && len(group.OperationID) == 0 && len(group.TxnAttemptID) == 0
 }
 
+func hasCASPredicate(e *Elem[OP]) bool {
+	return e.ExpectedCommitTS != 0 || len(e.ExpectedScopedVersion) != 0
+}
+
 func validCASElem(elem *Elem[OP]) bool {
-	return IsCASUserKey(elem.Key) && elem.ExpectedCommitTS != 0 &&
+	return IsCASUserKey(elem.Key) && CASPredicateTS(elem.ExpectedCommitTS, elem.ExpectedScopedVersion) != 0 &&
 		!elem.RequireAbsent && elem.CommitTSValueOffset == 0 &&
 		elem.GroupID == 0 && !elem.RequireGroupMatch && elem.ExpectedGroupID == 0
 }
@@ -102,7 +106,7 @@ func casRequestMutation(reqs []*pb.Request) (*pb.Mutation, TxnMeta, bool) {
 
 func validCASHeader(header *pb.Mutation) bool {
 	return header != nil && header.Op == pb.Op_PUT && string(header.Key) == txnMetaPrefix &&
-		header.ExpectedCommitTs == 0 && !header.RequireAbsent && header.CommitTsValueOffset == 0
+		!usesCAS(header) && !header.RequireAbsent && header.CommitTsValueOffset == 0
 }
 
 func decodeCASRequestMeta(header, mut *pb.Mutation) (*pb.Mutation, TxnMeta, bool) {
@@ -113,7 +117,7 @@ func decodeCASRequestMeta(header, mut *pb.Mutation) (*pb.Mutation, TxnMeta, bool
 
 func validCASMutation(mut *pb.Mutation) bool {
 	return mut != nil && mut.Op == pb.Op_COMPARE_AND_SWAP && IsCASUserKey(mut.Key) &&
-		mut.ExpectedCommitTs != 0 && !mut.RequireAbsent && mut.CommitTsValueOffset == 0
+		CASPredicateTS(mut.ExpectedCommitTs, mut.ExpectedScopedVersion) != 0 && !mut.RequireAbsent && mut.CommitTsValueOffset == 0
 }
 
 func validCASBypass(bypass [][]byte, key []byte) bool {
@@ -136,7 +140,7 @@ func (c *ShardedCoordinator) dispatchCAS(ctx context.Context, group *OperationGr
 		return nil, errors.Wrap(ErrVersionCASUnavailable, "route catalog is unavailable")
 	}
 	route, ok := c.engine.GetRoute(elem.Key)
-	if !ok || !versionCASInitialRoute(route) {
+	if !ok || !casCandidateRoute(route, len(elem.ExpectedScopedVersion) != 0) {
 		return nil, errors.Wrap(ErrVersionCASUnavailable, "route has migration history or is unavailable")
 	}
 	mut := elemToMutation(elem)

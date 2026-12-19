@@ -22,7 +22,7 @@ func requestUsesCAS(req *pb.Request) bool {
 }
 
 func usesCAS(mut *pb.Mutation) bool {
-	return mut.GetOp() == pb.Op_COMPARE_AND_SWAP || mut.GetExpectedCommitTs() != 0
+	return mut.GetOp() == pb.Op_COMPARE_AND_SWAP || mut.GetExpectedCommitTs() != 0 || len(mut.GetExpectedScopedVersion()) != 0
 }
 
 func (f *kvFSM) applyCASEntry(ctx context.Context, reqs []*pb.Request, apply func(context.Context, *pb.Request) error) any {
@@ -70,21 +70,26 @@ func (f *kvFSM) applyFramedCAS(ctx context.Context, req *pb.Request) error {
 	mut := req.Mutations[1]
 	// A committed owner change or write fence takes precedence over the
 	// more general exclusion of ranges with migration history.
-	if err := f.checkAppliedVersionCASRoute(ctx, req.GetVersionCasGroupId(), req.GetObservedRouteVersion(), mut.Key); err != nil {
+	floor, err := f.checkAppliedCASPredicate(ctx, req, mut)
+	if err != nil {
 		return err
 	}
 	if err := f.verifySourceWriteFenceForRange(ctx, mut.Key, nextScanCursor(mut.Key)); err != nil {
 		return err
 	}
-	if err := checkVersionCASMigrationRange(ctx, f.store, mut.Key); err != nil {
-		return err
+	if len(mut.ExpectedScopedVersion) == 0 {
+		if err := checkVersionCASMigrationRange(ctx, f.store, mut.Key); err != nil {
+			return err
+		}
 	}
 	ctx, commitTS, err := f.prepareRequestForApply(ctx, req)
 	if err != nil {
 		return err
 	}
-	// The catalog and migration guards proved this is an initial range
-	// without staged visibility aliases.
+	if floor != 0 && commitTS <= floor {
+		return errors.WithStack(ErrRouteWriteFenced)
+	}
+	// Both initial routes and fully promoted owners exclude staged aliases.
 	return f.compareAndStageCAS(ctx, mut, nil, req.GetTs(), commitTS)
 }
 
@@ -122,7 +127,7 @@ func (f *kvFSM) compareAndStageCAS(ctx context.Context, mut *pb.Mutation, readKe
 	if err != nil {
 		return err
 	}
-	if !casRecordMatches(head, mut.ExpectedCommitTs, commitTS) {
+	if !casRecordMatches(head, CASPredicateTS(mut.ExpectedCommitTs, mut.ExpectedScopedVersion), commitTS) {
 		return ErrCASMismatch
 	}
 	// The token matches. A start timestamp behind that version still fails OCC.

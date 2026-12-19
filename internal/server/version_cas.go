@@ -302,8 +302,22 @@ func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime, conns *kv.GRPCConnCa
 		if !status.GetSupportsFixedGroupCas() || status.GetPendingConfChange() || status.GetConfigurationIndex() != index {
 			return errors.Newf("replica %s lacks version CAS capability at configuration %d", peer.ID, index)
 		}
+		if !status.GetSupportsScopedCas() {
+			if !legacyCASPeerAllowed(ctx, rt.Store) {
+				return errors.Newf("replica %s lacks scoped CAS capability", peer.ID)
+			}
+		}
 		return nil
 	}
+}
+
+func legacyCASPeerAllowed(ctx context.Context, st store.MVCCStore) bool {
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	if !ok {
+		return false
+	}
+	_, _, err := store.ReadRoutePolicy(ctx, metadata)
+	return errors.Is(err, store.ErrKeyNotFound)
 }
 
 func versionCASPeerProvisioned(rt *clusterbootstrap.GroupRuntime, peer raftengine.Server) bool {

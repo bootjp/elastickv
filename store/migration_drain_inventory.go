@@ -106,6 +106,9 @@ func validMigrationDrainScope(scope *raftEntryScope, index uint64) bool {
 }
 
 func (s *pebbleStore) validateDrainPublication(ctx context.Context, inventory MigrationDrainInventory) error {
+	if _, err := s.ReadRaftControlMetadata(ctx, []byte(routeActivationKey)); !errors.Is(err, ErrKeyNotFound) {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
 	applied, known, err := s.LastAppliedIndex()
 	if err != nil {
 		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)

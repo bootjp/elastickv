@@ -3676,7 +3676,7 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 func (s *pebbleStore) validatePreparedSnapshotCandidate(tmpDir string, keys pebbleKeyFormat,
 	expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit,
 ) error {
-	if err := verifySnapshotCandidateLogicalRulesMarker(tmpDir, keys); err != nil {
+	if err := s.verifySnapshotCandidateRules(tmpDir, keys, commit); err != nil {
 		return err
 	}
 	if err := verifyExpectedSnapshotCandidateCheckpoint(tmpDir, keys, commit); err != nil {
@@ -3727,14 +3727,24 @@ func canRollbackSnapshotToBackup(commit *snapshotRestoreCommit) bool {
 	return commit == nil || (commit.publish == nil && commit.index == 0 && len(commit.stamp) == 0)
 }
 
-func verifySnapshotCandidateLogicalRulesMarker(dir string, keys pebbleKeyFormat) (err error) {
+func (s *pebbleStore) verifySnapshotCandidateRules(dir string, keys pebbleKeyFormat, commit *snapshotRestoreCommit) (err error) {
 	db, err := openMigrationDB(dir, keys.comparer(), true)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	view := pebbleStore{db: db, keys: keys}
-	return view.loadMVCCRebasedLogicalRules()
+	view := pebbleStore{db: db, keys: keys, cipher: s.cipher}
+	if err := view.loadMVCCRebasedLogicalRules(); err != nil {
+		return err
+	}
+	index, _, err := view.readAppliedIndexLocked()
+	if err != nil {
+		return err
+	}
+	if commit != nil && commit.index != 0 {
+		index = commit.index
+	}
+	return s.verifySnapshotRoute(&view, index)
 }
 
 func (s *pebbleStore) validateSnapshotProtectedProof(dir string, commit *snapshotRestoreCommit) error {

@@ -2,7 +2,6 @@ package kv
 
 import (
 	"context"
-	"encoding/binary"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/store"
@@ -12,11 +11,8 @@ import (
 // BootstrapPolicyMetadataKey is the protected, identity-scoped FSM policy key.
 // It is not a filesystem policy-cache key or an ordinary MVCC key.
 func BootstrapPolicyMetadataKey(identity raftbootstrap.Identity) ([]byte, error) {
-	if identity.Cluster == (raftbootstrap.UUID{}) {
-		return nil, errors.WithStack(raftbootstrap.ErrInvalid)
-	}
-	key := append([]byte("P/"), identity.Cluster[:]...)
-	return binary.BigEndian.AppendUint64(key, identity.Group), nil
+	key, err := raftbootstrap.PolicyMetadataKey(identity)
+	return key, errors.WithStack(err)
 }
 
 type durableBootstrapIndex interface {
@@ -40,6 +36,12 @@ func LoadAppliedBootstrapPolicy(ctx context.Context, st store.MVCCStore, identit
 	policy, err := readAppliedBootstrapPolicy(ctx, metadata, identity, applied)
 	if err != nil {
 		return zero, err
+	}
+	if policy.Version == raftbootstrap.PolicyRouteVersion {
+		fenced, err := CommitTSFenceEnabled(ctx, st)
+		if err != nil || !fenced {
+			return zero, errors.Join(raftbootstrap.ErrInconsistent, err)
+		}
 	}
 	if err := verifyBootstrapAppliedIndex(index, applied); err != nil {
 		return zero, err
@@ -65,6 +67,11 @@ func readAppliedBootstrapPolicy(ctx context.Context, metadata store.RaftControlM
 	}
 	if policy.Identity != identity || !bootstrapPolicyWithinApplied(policy, applied) {
 		return zero, errors.WithStack(raftbootstrap.ErrInconsistent)
+	}
+	if policy.Version == raftbootstrap.PolicyRouteVersion {
+		if err := store.VerifyRoutePolicy(ctx, metadata, policy, applied); err != nil {
+			return zero, errors.WithStack(err)
+		}
 	}
 	return policy, nil
 }

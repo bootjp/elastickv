@@ -1719,6 +1719,7 @@ func elemToMutation(req *Elem[OP]) *pb.Mutation {
 	case CompareAndSwap:
 		return &pb.Mutation{
 			Op: pb.Op_COMPARE_AND_SWAP, Key: req.Key, Value: req.Value, ExpectedCommitTs: req.ExpectedCommitTS,
+			ExpectedScopedVersion: req.ExpectedScopedVersion,
 		}
 	case Put:
 		value := req.Value

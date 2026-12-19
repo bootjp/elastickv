@@ -566,10 +566,11 @@ type Mutation struct {
 	// require_absent is the TTL-inline relocation precondition: no committed
 	// version of key, including tombstones, may exist when the 1PC applies.
 	// It requires the replicated TTL-inline capability on every voter/learner.
-	RequireAbsent    bool   `protobuf:"varint,5,opt,name=require_absent,json=requireAbsent,proto3" json:"require_absent,omitempty"`
-	ExpectedCommitTs uint64 `protobuf:"varint,6,opt,name=expected_commit_ts,json=expectedCommitTs,proto3" json:"expected_commit_ts,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	RequireAbsent         bool   `protobuf:"varint,5,opt,name=require_absent,json=requireAbsent,proto3" json:"require_absent,omitempty"`
+	ExpectedCommitTs      uint64 `protobuf:"varint,6,opt,name=expected_commit_ts,json=expectedCommitTs,proto3" json:"expected_commit_ts,omitempty"`
+	ExpectedScopedVersion []byte `protobuf:"bytes,7,opt,name=expected_scoped_version,json=expectedScopedVersion,proto3" json:"expected_scoped_version,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Mutation) Reset() {
@@ -642,6 +643,13 @@ func (x *Mutation) GetExpectedCommitTs() uint64 {
 		return x.ExpectedCommitTs
 	}
 	return 0
+}
+
+func (x *Mutation) GetExpectedScopedVersion() []byte {
+	if x != nil {
+		return x.ExpectedScopedVersion
+	}
+	return nil
 }
 
 type Request struct {
@@ -5770,14 +5778,15 @@ var File_internal_proto protoreflect.FileDescriptor
 
 const file_internal_proto_rawDesc = "" +
 	"\n" +
-	"\x0einternal.proto\"\xd1\x01\n" +
+	"\x0einternal.proto\"\x89\x02\n" +
 	"\bMutation\x12\x13\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x03.OpR\x02op\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x123\n" +
 	"\x16commit_ts_value_offset\x18\x04 \x01(\x04R\x13commitTsValueOffset\x12%\n" +
 	"\x0erequire_absent\x18\x05 \x01(\bR\rrequireAbsent\x12,\n" +
-	"\x12expected_commit_ts\x18\x06 \x01(\x04R\x10expectedCommitTs\"\xfc\x03\n" +
+	"\x12expected_commit_ts\x18\x06 \x01(\x04R\x10expectedCommitTs\x126\n" +
+	"\x17expected_scoped_version\x18\a \x01(\fR\x15expectedScopedVersion\"\xfc\x03\n" +
 	"\aRequest\x12\x15\n" +
 	"\x06is_txn\x18\x01 \x01(\bR\x05isTxn\x12\x1c\n" +
 	"\x05phase\x18\x02 \x01(\x0e2\x06.PhaseR\x05phase\x12\x0e\n" +

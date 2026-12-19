@@ -71,6 +71,7 @@ func (s *Server) Status(context.Context, *pb.RaftAdminStatusRequest) (*pb.RaftAd
 		ConfigurationIndex:    current.ConfigurationIndex,
 		PendingConfChange:     current.PendingConfChange,
 		SupportsFixedGroupCas: s.versionCASCapable && current.State != raftengine.StateShutdown,
+		SupportsScopedCas:     s.versionCASCapable && current.State != raftengine.StateShutdown,
 	}, nil
 }
 
