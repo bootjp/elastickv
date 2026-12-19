@@ -11,6 +11,10 @@ import (
 )
 
 func (f *kvFSM) ApplyChangesAdmission(payload []byte) (bool, error) {
+	if raftengine.IsMigrationDrainPublicationFrame(payload) {
+		_, err := DecodeMigrationDrainPublication(payload)
+		return false, err
+	}
 	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
 		return routeActivationChangesAdmission(context.Background(), f.store, payload)
 	}
@@ -76,14 +80,30 @@ func routeActivationChangesAdmission(ctx context.Context, st store.MVCCStore, pa
 	}
 	record, err := store.ReadRouteActivationRecord(ctx, metadata)
 	if errors.Is(err, store.ErrKeyNotFound) {
-		return true, nil
+		return routeActivationMayChangeAdmission(ctx, st, payload)
 	}
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
 	digest := raftengine.NewAppliedEntryIdentity(record.Entry.Index, record.Entry.Term, 0, payload).Digest
 	if digest != record.Entry.EntryDigest {
-		return false, errors.WithStack(ErrMVCCActivationUnauthorized)
+		// Apply authenticates a different signed attempt and records its
+		// rejection without reopening admission or changing the policy.
+		_, err := DecodeRouteScopedMigrationActivation(payload)
+		return false, err
 	}
 	return false, nil
+}
+
+func routeActivationMayChangeAdmission(ctx context.Context, st store.MVCCStore, payload []byte) (bool, error) {
+	drains, ok := st.(migrationDrainPublicationStore)
+	if !ok {
+		return true, nil
+	}
+	cmd, err := DecodeRouteScopedMigrationActivation(payload)
+	if err != nil {
+		return false, err
+	}
+	stale, err := routeActivationDrainStale(ctx, drains, cmd)
+	return !stale, err
 }

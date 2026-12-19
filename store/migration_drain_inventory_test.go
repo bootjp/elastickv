@@ -296,7 +296,7 @@ func TestMigrationDrainPublicationRejectsNoOpData(t *testing.T) {
 						return nil // Ignoring the staging error must still roll back the entry.
 					})
 					require.ErrorIs(t, err, ErrMigrationDrainEvidenceUnavailable)
-					_, err = s.readDrainInventory(t.Context())
+					_, err = s.ReadMigrationDrainInventory(t.Context())
 					require.ErrorIs(t, err, ErrKeyNotFound)
 				})
 			}
@@ -310,7 +310,7 @@ func TestMigrationDrainPublicationAllowsReads(t *testing.T) {
 		_, err := s.GetAt(ctx, []byte("missing"), 100)
 		require.ErrorIs(t, err, ErrKeyNotFound)
 		require.NoError(t, s.StageMigrationDrainInventory(ctx, inventory))
-		staged, err := s.readDrainInventory(ctx)
+		staged, err := s.ReadMigrationDrainInventory(ctx)
 		require.NoError(t, err)
 		require.Equal(t, inventory, staged)
 		return nil

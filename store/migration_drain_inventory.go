@@ -65,6 +65,7 @@ type MigrationDrainInventory struct {
 
 type MigrationDrainInventoryStore interface {
 	StageMigrationDrainInventory(context.Context, MigrationDrainInventory) error
+	ReadMigrationDrainInventory(context.Context) (MigrationDrainInventory, error)
 	VerifiedMigrationDrainAttempt(context.Context, uint64, [32]byte) ([32]byte, error)
 }
 
@@ -122,7 +123,7 @@ func (s *pebbleStore) validateDrainPublication(ctx context.Context, inventory Mi
 	return s.checkPreviousDrainInventory(ctx, inventory, applied)
 }
 
-func (s *pebbleStore) readDrainInventory(ctx context.Context) (MigrationDrainInventory, error) {
+func (s *pebbleStore) ReadMigrationDrainInventory(ctx context.Context) (MigrationDrainInventory, error) {
 	encoded, err := s.ReadRaftControlMetadata(ctx, []byte(migrationDrainInventoryKey))
 	if errors.Is(err, ErrKeyNotFound) {
 		return MigrationDrainInventory{}, err
@@ -147,7 +148,7 @@ func (s *pebbleStore) checkMigrationDrainIdentity(ctx context.Context, inventory
 // Reattestation can prune terminal jobs. Unresolved jobs keep their identity
 // and planned brackets until the new attestation explicitly closes them.
 func (s *pebbleStore) checkPreviousDrainInventory(ctx context.Context, next MigrationDrainInventory, applied uint64) error {
-	previous, err := s.readDrainInventory(ctx)
+	previous, err := s.ReadMigrationDrainInventory(ctx)
 	if errors.Is(err, ErrKeyNotFound) {
 		return nil
 	}
@@ -197,7 +198,7 @@ func (s *pebbleStore) VerifiedMigrationDrainAttempt(ctx context.Context, index u
 }
 
 func (s *pebbleStore) verifyDrainInventory(ctx context.Context, scope *raftEntryScope, fence [32]byte) ([32]byte, error) {
-	inventory, err := s.readDrainInventory(ctx)
+	inventory, err := s.ReadMigrationDrainInventory(ctx)
 	if errors.Is(err, ErrKeyNotFound) {
 		return [32]byte{}, s.checkMigrationDrainPromotions(scope, nil)
 	}
@@ -212,7 +213,7 @@ func (s *pebbleStore) verifyDrainInventory(ctx context.Context, scope *raftEntry
 	if fence == [32]byte{} || inventory.FenceDigest != fence {
 		return [32]byte{}, errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "activation drain fence mismatch")
 	}
-	if err := inventory.checkTerminal(); err != nil {
+	if err := inventory.VerifyTerminal(); err != nil {
 		return [32]byte{}, err
 	}
 	if err := s.checkMigrationDrainPromotions(scope, &inventory); err != nil {
@@ -235,7 +236,8 @@ func (s *pebbleStore) checkMigrationDrainCut(ctx context.Context, inventory Migr
 	return s.checkMigrationDrainIdentity(ctx, inventory, applied)
 }
 
-func (inventory MigrationDrainInventory) checkTerminal() error {
+// VerifyTerminal requires outcomes for every participating legacy job.
+func (inventory MigrationDrainInventory) VerifyTerminal() error {
 	for _, job := range inventory.Jobs {
 		if !job.terminal() {
 			return errors.Wrapf(ErrMVCCHistoryNotDrained, "migration job %d is still open", job.JobID)

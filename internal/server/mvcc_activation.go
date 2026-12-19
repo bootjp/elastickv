@@ -217,6 +217,7 @@ func dispatchSignMVCCActivation(args []string, output, diagnostics io.Writer) er
 	raftID := flags.String("raft-id", "", "Raft member ID to attest")
 	keyPath := flags.String("signing-key", "", "Private PKCS#8 PEM Ed25519 signing key")
 	drained := flags.Bool("legacy-history-drained", false, "Attest compatibility and completion of legacy history jobs")
+	scoped := flags.Bool("route-scoped", false, "Sign the route-scoped request and its drain inventory")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -226,7 +227,11 @@ func dispatchSignMVCCActivation(args []string, output, diagnostics io.Writer) er
 	if *dir == "" || *raftID == "" || *keyPath == "" || !*drained || flags.NArg() != 0 {
 		return errors.New("sign-mvcc-activation requires activation directory, Raft ID, signing key and history-drain attestation")
 	}
-	return signMVCCActivation(*dir, *group, raftengine.DeriveNodeID(*raftID), *keyPath, output)
+	member := raftengine.DeriveNodeID(*raftID)
+	if *scoped {
+		return signScopedMigrationActivation(*dir, *group, member, *keyPath, output)
+	}
+	return signMVCCActivation(*dir, *group, member, *keyPath, output)
 }
 
 func signMVCCActivation(dir string, group, member uint64, keyPath string, output io.Writer) error {
@@ -294,21 +299,26 @@ func (t mvccActivationTrust) addApproval(cmd *kv.MVCCActivationCommand, member u
 		(!slices.Contains(conf.Voters, member) && !slices.Contains(conf.Learners, member)) {
 		return errors.WithStack(kv.ErrMVCCActivationUnauthorized)
 	}
-	var approvals []mvccActivationApproval
-	if len(cmd.Authorization) != 0 {
-		if err := json.Unmarshal(cmd.Authorization, &approvals); err != nil {
-			return errors.WithStack(err)
-		}
-	}
 	statement, err := mvccActivationStatement(*cmd, member)
 	if err != nil {
 		return err
 	}
+	cmd.Authorization, err = addMVCCMemberApproval(cmd.Authorization, statement, member, key)
+	return err
+}
+
+func addMVCCMemberApproval(authorization, statement []byte, member uint64, key ed25519.PrivateKey) ([]byte, error) {
+	var approvals []mvccActivationApproval
+	if len(authorization) != 0 {
+		if err := json.Unmarshal(authorization, &approvals); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
 	approvals = slices.DeleteFunc(approvals, func(a mvccActivationApproval) bool { return a.Member == member })
 	approvals = append(approvals, mvccActivationApproval{Member: member, Signature: ed25519.Sign(key, statement)})
 	slices.SortFunc(approvals, func(a, b mvccActivationApproval) int { return cmp.Compare(a.Member, b.Member) })
-	cmd.Authorization, err = json.Marshal(approvals)
-	return errors.WithStack(err)
+	raw, err := json.Marshal(approvals)
+	return raw, errors.WithStack(err)
 }
 
 func submitMVCCActivation(ctx context.Context, runtime *clusterbootstrap.GroupRuntime, proposer raftengine.Proposer, dir string, trust *mvccActivationTrust) (bool, error) {
@@ -404,6 +414,9 @@ func startMVCCActivationWatchers(ctx context.Context, eg *errgroup.Group, runtim
 			proposer := proposerForGroup(rt, groups)
 			if proposer != nil {
 				eg.Go(func() error { return watchMVCCActivation(ctx, rt, proposer, dir) })
+				if rt.BootstrapDomain != nil {
+					eg.Go(func() error { return watchScopedMigrationActivation(ctx, rt, proposer, dir) })
+				}
 			}
 		}
 	}

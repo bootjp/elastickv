@@ -473,6 +473,9 @@ func (f *kvFSM) apply(data []byte) any {
 }
 
 func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
+	if raftengine.IsMigrationDrainPublicationFrame(data) {
+		return f.applyMigrationDrainPublication(ctx, data)
+	}
 	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
 		return f.applyRouteScopedMigrationActivation(ctx, data)
 	}

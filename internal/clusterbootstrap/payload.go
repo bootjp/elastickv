@@ -84,6 +84,11 @@ func validateBootstrapControlPayload(payload []byte) error {
 }
 
 func bootstrapMVCCActivationIdentity(payload []byte) (raftbootstrap.Identity, bool, error) {
+	if raftengine.IsMigrationDrainPublicationFrame(payload) {
+		publication, err := kv.DecodeMigrationDrainPublication(payload)
+		id := raftbootstrap.Identity{Cluster: publication.Inventory.Lineage, Group: publication.Inventory.Group}
+		return id, true, errors.WithStack(err)
+	}
 	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
 		cmd, err := kv.DecodeRouteScopedMigrationActivation(payload)
 		return raftbootstrap.Identity{Cluster: cmd.Lineage, Group: cmd.Group}, true, errors.WithStack(err)

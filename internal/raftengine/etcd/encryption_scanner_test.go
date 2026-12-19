@@ -49,6 +49,7 @@ func scannerWithEntries(t *testing.T, entries ...raftpb.Entry) *encryptionScanne
 func TestEncryptionScannerFixedCAS(t *testing.T) {
 	payloads := []string{raftengine.MigrationVersionIdentityFrame, raftengine.VersionCASFrame + "body",
 		raftengine.GenerationOnePhaseFrame + "body", raftengine.RouteScopedMigrationFrame + "body",
+		raftengine.MigrationDrainPublicationFrame + "body",
 		"\x06OCC\x05body", "\x06MVI\x02", "\x06CAS\x04", raftengine.MigrationVersionIdentityFrame + "extra", "\x05"}
 	entries := make([]raftpb.Entry, len(payloads))
 	for i, payload := range payloads {
@@ -60,8 +61,8 @@ func TestEncryptionScannerFixedCAS(t *testing.T) {
 	for i := range entries {
 		relevant, err := scanner.HasEncryptionRelevantEntryInRange(uint64(i), uint64(i+1))
 		require.NoError(t, err)
-		require.Equal(t, i >= 4, relevant, "payload %x", payloads[i])
-		require.Equal(t, i >= 4, isMVCCStartupEncryptionControl([]byte(payloads[i])))
+		require.Equal(t, i >= 5, relevant, "payload %x", payloads[i])
+		require.Equal(t, i >= 5, isMVCCStartupEncryptionControl([]byte(payloads[i])))
 	}
 }
 

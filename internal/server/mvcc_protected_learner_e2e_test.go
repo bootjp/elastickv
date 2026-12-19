@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"os"
@@ -15,10 +16,12 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -211,4 +214,166 @@ func startProtectedLearnerFromEnrollment(t *testing.T, base string, leader *mult
 	value, err := member.runtime.Store.GetAt(t.Context(), []byte("legacy-key"), ^uint64(0))
 	require.NoError(t, err)
 	require.Equal(t, "original-value", string(value))
+}
+
+func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	base, artifacts := t.TempDir(), t.TempDir()
+	identities := multiEnablementIdentities(t, base)
+	source := identities[0]
+	group := noderuntime.GroupSpec{ID: 1, Address: source.address}
+	enablementLegacyCut(t, base, group)
+	manifest := enablementSignedBaseline(t, source.dir, source.config, group)
+	baselineSigner := *source.config
+	baselineSigner.Provisions = source.config.Provisions[:1]
+	baseline := enablementMigrateAndCertify(t, source.dir, &baselineSigner, manifest)
+	setLearnerTestActivationArtifact(t, artifacts, baseline, source)
+	enablementStartProtected(t, base, source.configDir, group).close()
+	trust := installLearnerTestTrust(t, artifacts, source, identities[1], manifest)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
+	node := enablementStartProtected(t, base, source.configDir, group)
+	publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
+	enableScopedActivationTestFences(t, node)
+	testCommitScopedDrainActivation(t, node, trust, artifacts)
+	node.close()
+	restarted := enablementStartProtected(t, base, source.configDir, group)
+	applied := restarted.runtime.Engine.Status().AppliedIndex
+	policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), restarted.runtime.Store, manifest.Identity, applied)
+	require.NoError(t, err)
+	require.Equal(t, raftbootstrap.PolicyRouteVersion, policy.Version)
+}
+
+func enableScopedActivationTestFences(t *testing.T, node *enablementProtectedNode) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	owned, op, err := node.domain.Admission.Begin(ctx, raftadmission.Data)
+	require.NoError(t, err)
+	defer op.CancelAndJoin()
+	engine := node.runtime.Engine
+	result, err := engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
+	require.NoError(t, err)
+	require.Nil(t, result.Response)
+	status := engine.Status()
+	proof := raftengine.VersionCASProof{Term: status.Term, ConfigurationIndex: status.ConfigurationIndex}
+	result, err = engine.Propose(raftengine.WithVersionCASProof(owned, proof), kv.EncodeMigrationVersionIdentityActivation())
+	require.NoError(t, err)
+	require.Nil(t, result.Response)
+	require.NoError(t, clusterbootstrap.FinishBootstrapIngress(op, nil))
+}
+
+func testCommitScopedDrainActivation(t *testing.T, node *enablementProtectedNode, trust mvccActivationTrust, artifacts string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	rt := node.runtime
+	st, ok := rt.Store.(scopedMigrationActivationStore)
+	require.True(t, ok)
+	confReader, ok := rt.Engine.(scopedMigrationNativeConfiguration)
+	require.True(t, ok)
+	configuration, _, ready := confReader.NativeConfigurationSnapshot()
+	require.True(t, ready)
+	key, ok := rt.BootstrapPeerConfig.ServerTLS.Certificates[0].PrivateKey.(ed25519.PrivateKey)
+	require.True(t, ok)
+	member := rt.BootstrapPeerConfig.Local.Member
+	applied, err := scopedMigrationProposalCut(st, rt.Engine)
+	require.NoError(t, err)
+	stale := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied)
+	frame, err := kv.MarshalMigrationDrainPublication(stale)
+	require.NoError(t, err)
+	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
+	_, err = st.ReadMigrationDrainInventory(ctx)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	applied, err = scopedMigrationProposalCut(st, rt.Engine)
+	require.NoError(t, err)
+	published := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
+	frame, err = kv.MarshalMigrationDrainPublication(published)
+	require.NoError(t, err)
+	require.NoError(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame))
+	_, err = node.coordinate.Dispatch(ctx, &kv.OperationGroup[kv.OP]{Elems: []*kv.Elem[kv.OP]{
+		{Op: kv.Put, Key: []byte("after-drain"), Value: []byte("intervening-write")},
+	}})
+	require.NoError(t, err)
+	frame, err = kv.MarshalRouteScopedMigrationActivation(published.Activation)
+	require.NoError(t, err)
+	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
+	_, err = store.ReadRouteActivationRecord(ctx, st)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	applied, err = scopedMigrationProposalCut(st, rt.Engine)
+	require.NoError(t, err)
+	testRejectRegressingMigrationDrain(t, ctx, rt, st, configuration, trust, key, member, applied+1)
+	applied, err = scopedMigrationProposalCut(st, rt.Engine)
+	require.NoError(t, err)
+	replacement := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
+	frame, err = kv.MarshalMigrationDrainPublication(replacement)
+	require.NoError(t, err)
+	require.NoError(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame))
+	frame, err = kv.MarshalRouteScopedMigrationActivation(published.Activation)
+	require.NoError(t, err)
+	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
+	applied, err = scopedMigrationProposalCut(st, rt.Engine)
+	require.NoError(t, err)
+	p := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.route-request.json", p)
+	require.NoError(t, watchScopedMigrationActivation(ctx, rt, rt.Engine, artifacts))
+	record, err := store.ReadRouteActivationRecord(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, p.Activation.Attempt, record.Attempt)
+	require.Equal(t, p.Inventory.Index+1, record.Entry.Index)
+	require.Eventually(t, rt.PublicReady, enablementE2EWait, 20*time.Millisecond)
+	frame, err = kv.MarshalRouteScopedMigrationActivation(published.Activation)
+	require.NoError(t, err)
+	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
+	unchanged, err := store.ReadRouteActivationRecord(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, record, unchanged)
+	applied, err = scopedMigrationProposalCut(st, rt.Engine)
+	require.NoError(t, err)
+	policy, err := kv.LoadAppliedBootstrapPolicy(ctx, st, raftbootstrap.Identity{Cluster: p.Inventory.Lineage, Group: p.Inventory.Group}, applied)
+	require.NoError(t, err)
+	require.Equal(t, raftbootstrap.PolicyRouteVersion, policy.Version)
+}
+
+func testRejectRegressingMigrationDrain(t *testing.T, ctx context.Context, rt *clusterbootstrap.GroupRuntime, st scopedMigrationActivationStore,
+	configuration raftengine.NativeConfiguration, trust mvccActivationTrust, key ed25519.PrivateKey, member, index uint64,
+) {
+	t.Helper()
+	p := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, index)
+	p.Inventory.CatalogIndex = 1
+	attempt, err := p.Inventory.ActivationAttempt()
+	require.NoError(t, err)
+	p.Activation.Attempt, p.Activation.Authorization = attempt, nil
+	require.NoError(t, trust.addScopedMigrationApproval(&p, member, key))
+	require.ErrorIs(t, checkMigrationDrainReplacement(ctx, st, p.Inventory.CatalogIndex), kv.ErrMigrationActivationCutChanged)
+	frame, err := kv.MarshalMigrationDrainPublication(p)
+	require.NoError(t, err)
+	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
+}
+
+func signedScopedActivationTestArtifact(t *testing.T, ctx context.Context, st scopedMigrationActivationStore, configuration raftengine.NativeConfiguration,
+	trust mvccActivationTrust, key ed25519.PrivateKey, member, index uint64,
+) kv.MigrationDrainPublication {
+	t.Helper()
+	logical, found, err := st.ReadMVCCActivation(ctx)
+	require.NoError(t, err)
+	require.True(t, found)
+	catalog, err := distribution.NewCatalogStore(st).Snapshot(ctx)
+	require.NoError(t, err)
+	digest, err := json.Marshal(catalog)
+	require.NoError(t, err)
+	catalogIndex, known, err := st.LastAppliedIndex()
+	require.NoError(t, err)
+	require.True(t, known)
+	drain := store.MigrationDrainInventory{
+		Group: logical.Group, Lineage: logical.Lineage, Index: index, CatalogIndex: catalogIndex,
+		FenceDigest: sha256.Sum256(digest), Jobs: []store.MigrationDrainJob{},
+	}
+	attempt, err := drain.ActivationAttempt()
+	require.NoError(t, err)
+	p := kv.MigrationDrainPublication{Inventory: drain, Activation: kv.RouteScopedMigrationActivation{
+		Group: trust.Group, Lineage: trust.Lineage, Configuration: configuration,
+		LogicalActivation: logical, Attempt: attempt, DrainFence: drain.FenceDigest, Manifest: kv.RouteScopedMigrationManifest(),
+	}}
+	require.NoError(t, trust.addScopedMigrationApproval(&p, member, key))
+	return p
 }

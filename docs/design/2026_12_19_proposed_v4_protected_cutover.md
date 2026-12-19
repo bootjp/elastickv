@@ -82,6 +82,14 @@ before using CAS on moved ranges.
    before exposing the candidate or campaigning. Fail closed on orphaned
    records. A snapshot must not remove or replace an established floor.
 
+With the legacy fences in force, place the signed inventory and activation in
+`group-<id>.route-request.json` in `ELASTICKV_MVCC_ACTIVATION_DIR`. The
+`sign-mvcc-activation --route-scoped --legacy-history-drained` mode signs the
+existing exact attempt with the provisioned member key. The runtime submits
+the inventory and scoped activation as separate protected Raft proposals.
+If the Raft cut moves, keep the legacy fences in force and rebuild the
+inventory and approvals at the new cut.
+
 ## Cross-group protocol
 
 The catalog is the single decision log. A job records its immutable attempt,
