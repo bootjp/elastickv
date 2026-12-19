@@ -87,3 +87,13 @@ func (s *ShardStore) s3AuxiliaryGenerationScanContext(ctx context.Context, route
 	}
 	return ctx
 }
+
+func (s *ShardStore) explicitScanReadinessBounds(ctx context.Context, group uint64, start, end, routeStart, routeEnd []byte) ([]byte, []byte) {
+	if routeScanBoundsPresent(routeStart, routeEnd) {
+		g, _ := s.groupForID(group)
+		if isLegacyListDeltaScan(start) || (g != nil && g.generationPolicyPresent(ctx)) {
+			return routeStart, normalizedRouteScanEnd(routeEnd)
+		}
+	}
+	return readinessRouteRangeForScan(start, end)
+}

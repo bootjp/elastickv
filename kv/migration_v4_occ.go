@@ -19,17 +19,25 @@ func (f *kvFSM) applyOnePhaseMutations(ctx context.Context, muts []*store.KVPair
 	if !ok || f.pendingApplyIdx == 0 {
 		return errAppliedGenerationUnavailable
 	}
+	var verdict error
 	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(tx context.Context) error {
 		bound, err := f.bindGenerationConflicts(tx, activation, muts, readKeys)
 		if err != nil {
 			return errors.Join(errAppliedGenerationUnavailable, err)
 		}
-		return apply(bound)
+		err = apply(bound)
+		if isRawApplyVerdict(err) {
+			// An enclosing operation can persist the conflict as its receipt.
+			// Returning the verdict from a nested entry would fail the batch.
+			verdict = err
+			return nil
+		}
+		return err
 	})
-	if err != nil && !isRawApplyVerdict(err) {
+	if err != nil {
 		return errors.WithStack(errors.Join(errAppliedGenerationUnavailable, err))
 	}
-	return errors.WithStack(err)
+	return verdict
 }
 
 func (f *kvFSM) bindGenerationConflicts(ctx context.Context, activation uint64, muts []*store.KVPairMutation, readKeys [][]byte) (context.Context, error) {

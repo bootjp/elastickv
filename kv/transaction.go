@@ -272,7 +272,7 @@ func applyClassifiedRequests(ctx context.Context, proposer raftengine.Proposer, 
 
 func rejectedBeforeProposal(err error) bool {
 	return errors.Is(err, raftengine.ErrNotLeader) || errors.Is(err, raftengine.ErrLeadershipTransferInProgress) ||
-		errors.Is(err, raftengine.ErrStaleAdmissionTerm) || errors.Is(err, ErrVersionCASUnavailable)
+		errors.Is(err, raftengine.ErrStaleAdmissionTerm) || errors.Is(err, ErrVersionCASUnavailable) || errors.Is(err, ErrRouteCutoverPending)
 }
 
 func submitUserProposal(ctx context.Context, proposer raftengine.Proposer, reqs []*pb.Request, data []byte) (*raftengine.ProposalResult, error) {

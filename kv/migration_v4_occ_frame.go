@@ -73,3 +73,31 @@ func (f *kvFSM) applyGenerationOnePhaseFrame(ctx context.Context, payload []byte
 	}
 	return f.applyRaftDataRequests(context.WithValue(ctx, generationDataFrameKey{}, true), payload)
 }
+
+func (f *kvFSM) validateGenerationOnePhaseProposal(ctx context.Context, group uint64, payload []byte, native *raftengine.NativeConfiguration) error {
+	if err := f.verifyGenerationProposalPolicy(ctx, group, native); err != nil {
+		return err
+	}
+	req, err := DecodeGenerationOnePhaseRaftPayload(payload)
+	if err != nil {
+		return err
+	}
+	admitted, err := migrationRequestAdmissionContext(ctx, f.store, group, req, false)
+	if err != nil || admitted.Value(generationOnePhaseKey{}) == nil {
+		return errors.Join(ErrRouteCutoverPending, err)
+	}
+	return nil
+}
+
+func (f *kvFSM) verifyGenerationProposalPolicy(ctx context.Context, group uint64, native *raftengine.NativeConfiguration) error {
+	st, ok := f.store.(store.RaftControlMetadataStore)
+	if !ok || native == nil || group == 0 {
+		return ErrRouteCutoverPending
+	}
+	policy, _, err := store.ReadRoutePolicy(ctx, st)
+	if err != nil || policy.Identity != f.NativeGroupIdentity() || policy.Identity.Group != group ||
+		policy.Configuration.Index != native.Index || policy.Reservation != nil {
+		return errors.Join(ErrRouteCutoverPending, err)
+	}
+	return nil
+}

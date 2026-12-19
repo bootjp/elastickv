@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -24,30 +25,69 @@ func restoredRouteDigest(t *testing.T) []byte {
 
 func stageRestoredGeneration(t *testing.T, st store.MVCCStore) distribution.MigrationDecision {
 	t.Helper()
-	encode := func(m proto.Message) []byte {
-		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
-		require.NoError(t, err)
-		return raw
-	}
 	id := guardedNewPolicy().Identity
 	h := &pb.MigrationV4JobHeader{JobId: 3, SourceGroupId: 8, TargetGroupId: 7, BracketId: uint64(distribution.MigrationFamilyUser),
 		SourceLineage: []byte("source"), TargetLineage: id.Cluster[:], OwnershipGeneration: "0123456789abcdef",
 		DescriptorDigest: restoredRouteDigest(t), SourceConfigurationIndex: 6, TargetConfigurationIndex: 5,
 		RouteStart: []byte("a"), RouteEnd: []byte("z"), PhysicalStart: []byte("a"), PhysicalEnd: []byte("z"),
 		SourceHoldId: []byte("source hold"), TargetHoldId: []byte("target hold"), HistoryFloor: 8, FencedCut: 14}
-	digest := sha256.Sum256(encode(h))
-	header := &pb.MigrationV4AuthenticatedHeader{Header: h, AuthorityProof: []byte("proof")}
-	events := &pb.MigrationV4Events{Events: []*pb.MigrationV4Event{
+	userRows := []*pb.MigrationV4Event{
 		{RawKey: []byte("kex"), OriginalTs: 13, Kind: pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, Payload: []byte("also imported")},
 		{RawKey: []byte("key"), OriginalTs: 13, Kind: pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, Payload: []byte("imported")},
+	}
+	manifest, err := distribution.PlanMigrationV4Manifest(h.RouteStart, h.RouteEnd)
+	require.NoError(t, err)
+	d := distribution.MigrationDecision{CommitVersion: 23, Manifest: manifest.Digest(), Cut: distribution.MigrationCut{
+		JobID: 3, Version: 22, TargetGroup: 7, FenceTS: 14, TargetWatermark: 15, SourcePrepare: [32]byte{1}, TargetPrepare: [32]byte{2},
+		Source: distribution.RouteDescriptor{RouteID: 3, GroupID: 8, Start: h.RouteStart, End: h.RouteEnd, State: distribution.RouteStateWriteFenced},
 	}}
-	sum := sha256.Sum256(encode(events))
-	page := &pb.MigrationV4Page{HeaderDigest: digest[:], Sequence: 1, Terminal: true, EventDigest: sum[:], OrderedEvents: events}
-	seal := &pb.MigrationV4Seal{HeaderDigest: digest[:], TerminalSequence: 1, EventCount: 2, RangeEnd: h.PhysicalEnd, StreamDigest: sum[:]}
-	p := PreparedBracket{Group: 7, Header: encode(header), SealDigest: sha256.Sum256(encode(seal)), Capacity: store.GenerationCapacity{Rows: 2, Bytes: 1024},
+	var brackets []restoredBracketFixture
+	for _, e := range manifest.Entries() {
+		if e.Disposition != distribution.MigrationV4Export {
+			continue
+		}
+		header := proto.CloneOf(h)
+		header.BracketId = e.BracketID
+		header.PhysicalStart, header.PhysicalEnd = e.Start, e.End
+		var rows []*pb.MigrationV4Event
+		switch e.Family {
+		case distribution.MigrationFamilyUser:
+			rows = userRows
+		case distribution.MigrationFamilyHash:
+			rows = []*pb.MigrationV4Event{{RawKey: store.HashFieldKey([]byte("key"), []byte("field")), OriginalTs: 13,
+				Kind: pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE, Payload: []byte("imported hash")}}
+		}
+		bracket := makeRestoredBracket(t, header, rows)
+		brackets = append(brackets, bracket)
+		d.Exports = append(d.Exports, bracket.seal)
+	}
+	stageRestoredBrackets(t, st, brackets)
+	return d
+}
+
+type restoredBracketFixture struct {
+	prepared PreparedBracket
+	ops      []proto.Message
+	seal     distribution.MigrationSeal
+}
+
+func makeRestoredBracket(t *testing.T, h *pb.MigrationV4JobHeader, rows []*pb.MigrationV4Event) restoredBracketFixture {
+	t.Helper()
+	encode := func(m proto.Message) []byte {
+		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(m)
+		require.NoError(t, err)
+		return raw
+	}
+	digest := sha256.Sum256(encode(h))
+	header := &pb.MigrationV4AuthenticatedHeader{Header: h, AuthorityProof: []byte("proof")}
+	sum := sha256.Sum256(encode(&pb.MigrationV4Events{Events: rows}))
+	page := &pb.MigrationV4Page{HeaderDigest: digest[:], Sequence: 1, Terminal: true, EventDigest: sum[:], OrderedEvents: &pb.MigrationV4Events{Events: rows}}
+	seal := &pb.MigrationV4Seal{HeaderDigest: digest[:], TerminalSequence: 1, EventCount: uint64(len(rows)), RangeEnd: h.PhysicalEnd, StreamDigest: sum[:]}
+	p := PreparedBracket{Group: 7, Header: encode(header), SealDigest: sha256.Sum256(encode(seal)), Capacity: store.GenerationCapacity{Rows: max(1, uint64(len(rows))), Bytes: 1024},
 		Authority: store.MigrationV4TransferAuthority{
 			Codec: migrationwire.Codec{}, Projection: &store.MigrationV4BracketProjection{Header: migrationwire.DomainJobHeader(h), SelectKey: func(k []byte) (bool, error) {
-				return bytes.Equal(k, []byte("key")) || bytes.Equal(k, []byte("kex")), nil
+				logical := routeFilterKey(k)
+				return bytes.Compare(logical, h.RouteStart) >= 0 && bytes.Compare(logical, h.RouteEnd) < 0, nil
 			}},
 			VerifyHeader: func(a *v4.AuthenticatedHeader) error {
 				if !(migrationwire.Codec{}).EqualJobHeaders(a.Header, migrationwire.DomainJobHeader(h)) {
@@ -62,28 +102,33 @@ func stageRestoredGeneration(t *testing.T, st store.MVCCStore) distribution.Migr
 				return store.MigrationV4PageEvidence{Digest: sha256.Sum256(encode(page))}, nil
 			},
 		}}
+
+	if h.BracketId == uint64(distribution.MigrationFamilyLegacyListMetaDelta) {
+		p.Authority.Projection.SelectKey = nil
+	}
+	return restoredBracketFixture{
+		prepared: p,
+		ops:      []proto.Message{header, page, seal},
+		seal:     distribution.MigrationSeal{BracketID: h.BracketId, Header: digest, Seal: p.SealDigest},
+	}
+}
+
+func stageRestoredBrackets(t *testing.T, st store.MVCCStore, brackets []restoredBracketFixture) {
+	t.Helper()
 	applier, ok := st.(store.RaftEntryApplier)
 	require.True(t, ok)
 	meta, ok := st.(store.RaftControlMetadataStore)
 	require.True(t, ok)
-	for i, op := range []proto.Message{header, page, seal} {
+	for i := range 3 {
 		require.NoError(t, applier.ApplyRaftEntry(t.Context(), uint64(23+i), func(ctx context.Context) error {
-			_, err := p.Stage(ctx, meta, op)
-			return err
+			for _, bracket := range brackets {
+				if _, err := bracket.prepared.Stage(ctx, meta, bracket.ops[i]); err != nil {
+					return fmt.Errorf("stage fixture bracket %d, operation %d: %w", bracket.seal.BracketID, i, err)
+				}
+			}
+			return nil
 		}))
 	}
-	manifest, err := distribution.PlanMigrationV4Manifest(h.RouteStart, h.RouteEnd)
-	require.NoError(t, err)
-	d := distribution.MigrationDecision{CommitVersion: 23, Manifest: manifest.Digest(), Cut: distribution.MigrationCut{
-		JobID: 3, Version: 22, TargetGroup: 7, FenceTS: 14, TargetWatermark: 15, SourcePrepare: [32]byte{1}, TargetPrepare: [32]byte{2},
-		Source: distribution.RouteDescriptor{RouteID: 3, GroupID: 8, Start: h.RouteStart, End: h.RouteEnd, State: distribution.RouteStateWriteFenced},
-	}}
-	for _, e := range manifest.Entries() {
-		if e.Disposition == distribution.MigrationV4Export {
-			d.Exports = append(d.Exports, distribution.MigrationSeal{BracketID: e.BracketID, Header: digest, Seal: p.SealDigest})
-		}
-	}
-	return d
 }
 
 type pageCountingMigrationCodec struct {
@@ -109,11 +154,11 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	g.ConfigureVersionReadAdmission(func(context.Context) error { return nil })
 	engine := distribution.NewEngine()
 	require.NoError(t, engine.ApplySnapshot(distribution.CatalogSnapshot{Version: owner.version, Routes: []distribution.RouteDescriptor{
-		{RouteID: 1, GroupID: 8, End: []byte("a"), State: distribution.RouteStateActive},
+		{RouteID: 1, GroupID: 7, End: []byte("a"), State: distribution.RouteStateActive},
 		{RouteID: 3, GroupID: 7, Start: []byte("a"), End: []byte("z"), State: distribution.RouteStateActive, MinWriteTSExclusive: 15},
 		{RouteID: 4, GroupID: 8, Start: []byte("z"), State: distribution.RouteStateActive},
 	}}))
-	shards := NewShardStore(engine, map[uint64]*ShardGroup{7: g})
+	shards := NewShardStore(engine, map[uint64]*ShardGroup{7: g, 8: {Store: store.NewMVCCStore()}})
 	route, ok := engine.GetRoute(key)
 	require.True(t, ok)
 	_, err := shards.localGetAt(ctx, g, route, key, 30)
@@ -237,6 +282,7 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.NoError(t, err)
 	require.Equal(t, "updated", string(value))
 	checkPromotedNamespaceScan(t, shards, route, owner.version)
+	checkPromotedHashPrefixScan(t, shards, st)
 	checkGenerationOnePhase(t, f, g, route, owner.version)
 	checkLegacyGenerationKeysProxy(t, shards, g, route)
 }
@@ -258,6 +304,29 @@ func checkPromotedNamespaceScan(t *testing.T, shards *ShardStore, promoted distr
 	keys, err := shards.scanKeyRoutesAtWithReadFence(ctx, routes, nextScanCursor([]byte("kex")), end, 2, 13, false, version)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("key")}, keys)
+}
+
+func checkPromotedHashPrefixScan(t *testing.T, shards *ShardStore, st store.MVCCStore) {
+	t.Helper()
+	ctx := t.Context()
+	ordinaryKey := store.HashFieldKey([]byte("0"), []byte("field"))
+	importedKey := store.HashFieldKey([]byte("key"), []byte("field"))
+	staleKey := store.HashFieldKey([]byte("key"), []byte("stale"))
+	require.NoError(t, st.ApplyMutations(ctx, []*store.KVPairMutation{
+		{Op: store.OpTypePut, Key: ordinaryKey, Value: []byte("ordinary")},
+		{Op: store.OpTypePut, Key: staleKey, Value: []byte("must not surface")},
+	}, nil, 12, 13))
+	prefix := []byte(store.HashFieldPrefix)
+	end := store.PrefixScanEnd(prefix)
+	rows, err := shards.ScanAt(ctx, prefix, end, 4, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{ordinaryKey, importedKey}, keysFromKVs(rows))
+	backward, err := shards.ReverseScanAt(ctx, prefix, end, 4, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{importedKey, ordinaryKey}, keysFromKVs(backward))
+	keys, err := shards.ScanKeysAt(ctx, prefix, end, 4, 13)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{ordinaryKey, importedKey}, keys)
 }
 
 func checkGenerationOnePhase(t *testing.T, f *kvFSM, g *ShardGroup, route distribution.Route, routeVersion uint64) {
@@ -301,6 +370,15 @@ func checkGenerationOnePhase(t *testing.T, f *kvFSM, g *ShardGroup, route distri
 			require.Nil(t, resp)
 		}
 	}
+	applier, ok := f.store.(store.RaftEntryApplier)
+	require.True(t, ok)
+	f.SetApplyIndex(35)
+	var verdict error
+	require.NoError(t, applier.ApplyRaftEntry(t.Context(), 35, func(ctx context.Context) error {
+		verdict = f.applyRequestErr(context.WithValue(ctx, generationDataFrameKey{}, true), legacy)
+		return nil
+	}))
+	require.ErrorIs(t, verdict, store.ErrWriteConflict)
 	got, err := g.generationPoint(t.Context(), route, []byte("other"), 50)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), got.Value)

@@ -46,6 +46,8 @@ func TestTxnAttemptQuorumAndChange(t *testing.T) {
 	for _, node := range nodes {
 		require.Eventually(t, func() bool { return node.group.CheckTxnAttempt(ctx) == nil }, 5*time.Second, 10*time.Millisecond)
 	}
+	_, err = g.Engine.Propose(ctx, generationFrame)
+	require.ErrorIs(t, err, ErrRouteCutoverPending)
 	target := nodes[0]
 	if target == leader {
 		target = nodes[1]

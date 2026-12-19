@@ -1305,7 +1305,18 @@ func (s *ShardStore) ScanAtWithReadFence(ctx context.Context, start []byte, end 
 }
 
 func (s *ShardStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts ReverseKeyScanOptions) ([]*store.KVPair, error) {
-	return s.ScanAtWithReadFence(withReverseKeyRows(ctx), start, end, limit, ts, true, opts.GroupID, opts.ReadRouteVersion, opts.RouteStart, opts.RouteEnd)
+	// Legacy list delta and base metadata can share an encoding prefix.
+	// Route selection needs the value even when the caller wants keys only.
+	if !isLegacyListDeltaScan(start) {
+		ctx = withReverseKeyRows(ctx)
+	}
+	rows, err := s.ScanAtWithReadFence(ctx, start, end, limit, ts, true, opts.GroupID, opts.ReadRouteVersion, opts.RouteStart, opts.RouteEnd)
+	for _, row := range rows {
+		if row != nil {
+			row.Value = nil
+		}
+	}
+	return rows, err
 }
 
 func (s *ShardStore) scanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
@@ -1594,19 +1605,16 @@ func (s *ShardStore) scanExplicitGroupAtWithReadFence(ctx context.Context, group
 	if err != nil {
 		return nil, err
 	}
-	readinessStart, readinessEnd := readinessRouteRangeForScan(start, end)
-	if isLegacyListDeltaScan(start) && routeScanBoundsPresent(routeStart, routeEnd) {
-		readinessStart, readinessEnd = routeStart, normalizedRouteScanEnd(routeEnd)
+	if s.usePromotedRouteScan(ctx, routes, start, end, unclampedScanWithoutRouteBounds(clampToRoutes, routeStart, routeEnd)) {
+		return s.scanPromotedNamespace(ctx, routes, start, end, limit, ts, reverse, readRouteVersion)
 	}
+	readinessStart, readinessEnd := s.explicitScanReadinessBounds(ctx, groupID, start, end, routeStart, routeEnd)
 	if err := s.verifyExplicitGroupRoutesForRange(ctx, groupID, routes, readinessStart, readinessEnd); err != nil {
 		return nil, err
 	}
 	routeFilterPresent := routeScanBoundsPresent(routeStart, routeEnd)
 	dedupeByKey := s3BucketAuxiliaryScanBounds(start, end)
 	if !clampToRoutes && !routeFilterPresent {
-		if s.usePromotedRouteScan(ctx, routes, start, end, true) {
-			return s.scanPromotedNamespace(ctx, routes, start, end, limit, ts, reverse, readRouteVersion)
-		}
 		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey, isLegacyListDeltaScan(start))
 	}
 	ownerFilterRoutes := s.s3BucketAuxiliaryOwnerFilterRoutes(start, end, routes, dedupeByKey)

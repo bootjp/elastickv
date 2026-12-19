@@ -75,6 +75,18 @@ func (s *CatalogStore) BuildMigrationFenceAt(ctx context.Context, ts, version, t
 	if _, err := PlanMigrationV4Manifest(active.Start, active.End); err != nil {
 		return MigrationCut{}, nil, err
 	}
+	c, reservation, err := s.buildV4Reservation(ctx, ts, version, target, active)
+	if err != nil {
+		return MigrationCut{}, nil, err
+	}
+	ops, err := s.migrationRouteBatch(ctx, ts, version, active, c.Source)
+	if err != nil {
+		return MigrationCut{}, nil, err
+	}
+	return c, append(ops, reservation...), nil
+}
+
+func (s *CatalogStore) buildV4Reservation(ctx context.Context, ts, version, target uint64, active RouteDescriptor) (MigrationCut, []*store.KVPairMutation, error) {
 	id, err := s.NextSplitJobIDAt(ctx, ts)
 	if err != nil || id == math.MaxUint64 {
 		return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
@@ -90,13 +102,10 @@ func (s *CatalogStore) BuildMigrationFenceAt(ctx context.Context, ts, version, t
 	if err != nil {
 		return MigrationCut{}, nil, err
 	}
-	ops, err := s.migrationRouteBatch(ctx, ts, version, active, c.Source)
-	if err != nil {
-		return MigrationCut{}, nil, err
-	}
-	return c, append(ops,
-		&store.KVPairMutation{Op: store.OpTypePut, Key: CatalogNextSplitJobIDKey(), Value: EncodeCatalogNextSplitJobID(id + 1)},
-		&store.KVPairMutation{Op: store.OpTypePut, Key: reservationKey(id), Value: raw}), nil
+	return c, []*store.KVPairMutation{
+		{Op: store.OpTypePut, Key: CatalogNextSplitJobIDKey(), Value: EncodeCatalogNextSplitJobID(id + 1)},
+		{Op: store.OpTypePut, Key: reservationKey(id), Value: raw},
+	}, nil
 }
 
 func (c MigrationCut) validReservation() bool {
