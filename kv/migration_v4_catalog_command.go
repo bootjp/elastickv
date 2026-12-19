@@ -239,7 +239,16 @@ func validMigrationV4CatalogSplit(parent distribution.RouteDescriptor, c Migrati
 }
 
 func (c MigrationV4CatalogCommand) buildAbort(ctx context.Context, catalog *distribution.CatalogStore, at uint64) ([]*store.KVPairMutation, error) {
-	cut, decision, err := catalog.RecoverMigrationAt(ctx, c.AbortJobID, at)
+	// Once committed, the job cannot be aborted even if another operation
+	// changed or fenced its target route afterward.
+	_, committed, err := catalog.MigrationDecisionAt(ctx, c.AbortJobID, at)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if committed {
+		return nil, errMigrationV4CatalogState
+	}
+	cut, _, err := catalog.RecoverMigrationAt(ctx, c.AbortJobID, at)
 	switch {
 	case errors.Is(err, distribution.ErrMigrationAborted):
 		return nil, nil
@@ -247,8 +256,6 @@ func (c MigrationV4CatalogCommand) buildAbort(ctx context.Context, catalog *dist
 		return nil, errMigrationV4CatalogState
 	case err != nil:
 		return nil, errors.WithStack(err)
-	case decision != nil:
-		return nil, errMigrationV4CatalogState
 	}
 	mutations, err := catalog.BuildMigrationAbortAt(ctx, at, cut)
 	return mutations, errors.WithStack(err)

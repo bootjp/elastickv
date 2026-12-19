@@ -3,6 +3,7 @@ package distribution
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/bootjp/elastickv/store"
@@ -154,4 +155,9 @@ func TestProtectedMigrationApplyBudget(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(1), ts, 0))
 	require.NoError(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, snapshot.Version, true))
 	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, DefaultCatalogDeltaRetention+2, false), ErrMigrationApplyBudget)
+	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(math.MaxUint64), ts+1, 0))
+	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts+1, snapshot.Version, true), ErrMigrationApplyBudget)
+	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(1), ts+2, 0))
+	require.NoError(t, st.PutAt(ctx, CatalogNextRouteIDKey(), EncodeCatalogNextRouteID(math.MaxUint64-1), ts+2, 0))
+	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts+2, snapshot.Version, true), ErrMigrationApplyBudget)
 }

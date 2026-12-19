@@ -104,6 +104,64 @@ func TestGuardedV4CatalogRejectsPreparedCatalogLock(t *testing.T) {
 	require.Equal(t, snapshot.Routes, after.Routes)
 }
 
+func TestGuardedV4CatalogRejectsAbortOfSupersededCommit(t *testing.T) {
+	ctx := t.Context()
+	f, st := newV4CatalogFSM(t)
+	catalog := distribution.NewCatalogStore(st, distribution.WithCatalogRouteDescriptorV2Writes(true))
+	snapshot, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	policy, _, err := store.ReadRoutePolicy(ctx, metadata)
+	require.NoError(t, err)
+
+	catalogRoute := snapshot.Routes[0].RouteID
+	cut, reserve, err := catalog.BuildMigrationSplitFenceAt(ctx, snapshot.ReadTS, snapshot.ReadTS+1,
+		snapshot.Version, 8, snapshot.Routes[0], []byte("m"))
+	require.NoError(t, err)
+	at := snapshot.ReadTS + 1
+	require.NoError(t, st.ApplyMutations(ctx, reserve, nil, at-1, at))
+	decision := v4CatalogTestDecision(t, cut, at)
+	commit, err := catalog.BuildMigrationCommitAt(ctx, at, decision, decision)
+	require.NoError(t, err)
+	require.NoError(t, st.ApplyMutations(ctx, commit, nil, at, at+1))
+	decision.CommitVersion = cut.Version + 1
+	_, refence, err := catalog.BuildMigrationFenceAt(ctx, at+1, decision.CommitVersion, policy.Identity.Group, decision.Target())
+	require.NoError(t, err)
+	require.NoError(t, st.ApplyMutations(ctx, refence, nil, at+1, at+2))
+	_, _, err = catalog.RecoverMigrationAt(ctx, cut.JobID, at+2)
+	require.ErrorIs(t, err, distribution.ErrMigrationDecision)
+
+	current, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, catalogRoute, current.Routes[0].RouteID)
+	abort := MigrationV4CatalogCommand{CatalogRouteID: current.Routes[0].RouteID, ExpectedVersion: current.Version,
+		CommitTS: at + 3, AbortJobID: cut.JobID}
+	receipt := applyGuardedV4Catalog(t, f, policy, abort, 15)
+	require.Equal(t, raftbootstrap.GuardedReceiptRejectedCatalogState, receipt.Verdict)
+	require.Equal(t, receipt, applyGuardedV4Catalog(t, f, policy, abort, 15))
+	after, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.Equal(t, current, after)
+	abort.AbortJobID++
+	require.Equal(t, raftbootstrap.GuardedReceiptApplied, applyGuardedV4Catalog(t, f, policy, abort, 16).Verdict)
+}
+
+func v4CatalogTestDecision(t *testing.T, cut distribution.MigrationCut, at uint64) distribution.MigrationDecision {
+	t.Helper()
+	cut.FenceTS, cut.TargetWatermark = at, at
+	cut.SourcePrepare, cut.TargetPrepare = [32]byte{1}, [32]byte{2}
+	manifest, err := distribution.PlanMigrationV4Manifest(cut.Source.Start, cut.Source.End)
+	require.NoError(t, err)
+	d := distribution.MigrationDecision{Cut: cut, Manifest: manifest.Digest()}
+	for _, b := range manifest.Entries() {
+		if b.Disposition == distribution.MigrationV4Export {
+			d.Exports = append(d.Exports, distribution.MigrationSeal{BracketID: b.BracketID, Header: [32]byte{1}, Seal: [32]byte{2}})
+		}
+	}
+	return d
+}
+
 func newV4CatalogFSM(t *testing.T) (*kvFSM, store.MVCCStore) {
 	t.Helper()
 	ctx := t.Context()

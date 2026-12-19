@@ -19,7 +19,7 @@ func (s *CatalogStore) CheckProtectedMigrationApplyBudget(ctx context.Context, t
 		return err
 	}
 	next := nextCatalogDeltaFloor(floor, version, version+1)
-	if floor != 0 && next > floor && next-floor > 1 {
+	if floor > version || (floor != 0 && next > floor && next-floor > 1) {
 		return ErrMigrationApplyBudget
 	}
 	if !reserve {
@@ -37,7 +37,7 @@ func (s *CatalogStore) checkV4AllocationMetadata(ctx context.Context, ts uint64)
 	if err != nil {
 		return err
 	}
-	if route == 0 || job == 0 {
+	if route == 0 || route >= math.MaxUint64-1 || job == 0 || job == math.MaxUint64 {
 		return ErrMigrationApplyBudget
 	}
 	return nil
