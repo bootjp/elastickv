@@ -1930,7 +1930,7 @@ func (s *ShardStore) routesForInternalScanWithVersion(start []byte, end []byte) 
 		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
 	}
 	// Remaining internal collection scans route by their logical user key.
-	if userKey := scanRouteUserKey(start); userKey != nil {
+	if userKey := internalCollectionScanUserKey(start, end); userKey != nil {
 		route, version, ok := s.engine.GetRouteWithVersion(userKey)
 		if !ok {
 			return internalScanRouteSelection{routes: []distribution.Route{}, version: version}, true
@@ -1938,6 +1938,13 @@ func (s *ShardStore) routesForInternalScanWithVersion(start []byte, end []byte) 
 		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
 	}
 	return internalScanRouteSelection{}, false
+}
+
+func internalCollectionScanUserKey(start, end []byte) []byte {
+	if key, exact, ok := listAuxiliaryScanRouteRange(start, end); ok && exact {
+		return key
+	}
+	return scanRouteUserKey(start)
 }
 
 func (s *ShardStore) legacyListDeltaRoutesWithVersion(start, end []byte) internalScanRouteSelection {

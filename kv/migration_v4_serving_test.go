@@ -579,6 +579,12 @@ func TestPromotedScansKeepMappedRouteBounds(t *testing.T) {
 	require.False(t, generationScanNeedsAllRoutes([]byte("z"), nil))
 	hash := store.HashFieldScanPrefix([]byte("key"))
 	require.False(t, generationScanNeedsAllRoutes(hash, store.PrefixScanEnd(hash)))
+	for _, prefix := range [][]byte{store.ListClaimScanPrefix([]byte("key")), store.ListMetaDeltaScanPrefix([]byte("key"))} {
+		end := store.PrefixScanEnd(prefix)
+		require.False(t, generationScanNeedsAllRoutes(prefix, end))
+		require.Equal(t, []byte("key"), internalCollectionScanUserKey(prefix, end))
+		require.True(t, generationScanNeedsAllRoutes(prefix, nil))
+	}
 }
 
 func TestCommittedScanWindowOverlapsInternalBracket(t *testing.T) {

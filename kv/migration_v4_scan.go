@@ -79,6 +79,9 @@ func hasMappedGenerationScanBounds(start, end []byte) bool {
 	if dynamoScanRouteKey(start, end) != nil {
 		return true
 	}
+	if _, exact, ok := listAuxiliaryScanRouteRange(start, end); ok && exact {
+		return true
+	}
 	_, _, exact, ok := redisWideColumnScanRouteRange(start, end)
 	return ok && exact
 }
