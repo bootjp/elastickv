@@ -17,6 +17,7 @@ type PreparedBracket struct {
 	Group      uint64
 	Header     []byte
 	SealDigest [sha256.Size]byte
+	Capacity   store.GenerationCapacity
 	Authority  store.MigrationV4TransferAuthority
 }
 
@@ -31,6 +32,11 @@ func (p PreparedBracket) Stage(ctx context.Context, st store.RaftControlMetadata
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	if _, opening := op.(*pb.MigrationV4AuthenticatedHeader); !opening {
+		if err := tr.CheckGenerationCapacity(p.Capacity); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
 	return p.stageOperation(tr, op, raw)
 }
 
@@ -44,6 +50,9 @@ func (p PreparedBracket) stageOperation(tr *store.MigrationV4Transfer, op proto.
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
+		if err := tr.ReserveGeneration(p.Capacity); err != nil {
+			return nil, errors.WithStack(err)
+		}
 		return &pb.MigrationV4HeaderAck{HeaderDigest: digest[:]}, nil
 	case *pb.MigrationV4Page:
 		ack, err := tr.StagePage(raw, sha256.Sum256(raw))
@@ -53,14 +62,25 @@ func (p PreparedBracket) stageOperation(tr *store.MigrationV4Transfer, op proto.
 		return &pb.MigrationV4PageAck{HeaderDigest: ack.HeaderDigest, Sequence: ack.Sequence, PageDigest: ack.PageDigest}, nil
 	case *pb.MigrationV4Seal:
 		digest := sha256.Sum256(raw)
-		if digest != p.SealDigest {
-			return nil, errors.WithStack(store.ErrMigrationOwnership)
-		}
-		if err := tr.StageSeal(raw); err != nil {
+		if err := p.sealRows(tr, msg, raw); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		return &pb.MigrationV4SealAck{HeaderDigest: bytes.Clone(msg.HeaderDigest), SealDigest: digest[:]}, nil
 	default:
 		return nil, errors.WithStack(store.ErrMigrationOwnership)
 	}
+}
+
+func (p PreparedBracket) sealRows(tr *store.MigrationV4Transfer, msg *pb.MigrationV4Seal, raw []byte) error {
+	if len(msg.HeaderDigest) != sha256.Size || sha256.Sum256(raw) != p.SealDigest {
+		return errors.WithStack(store.ErrMigrationOwnership)
+	}
+	if err := tr.StageSeal(raw); err != nil {
+		return errors.WithStack(err)
+	}
+	g, err := tr.OpenGeneration([sha256.Size]byte(msg.HeaderDigest), p.SealDigest)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(g.VerifyRows())
 }

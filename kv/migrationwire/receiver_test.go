@@ -25,7 +25,7 @@ func TestPreparedBracketResume(t *testing.T) {
 	}
 	st := open()
 	defer func() { require.NoError(t, st.Close()) }()
-	prepared := kv.PreparedBracket{Group: 3, Header: fixture.header, SealDigest: sha256.Sum256(fixture.seal), Authority: fixture.authority}
+	prepared := kv.PreparedBracket{Group: 3, Header: fixture.header, SealDigest: sha256.Sum256(fixture.seal), Authority: fixture.authority, Capacity: store.GenerationCapacity{Rows: 1, Bytes: 1024}}
 	var header pb.MigrationV4AuthenticatedHeader
 	var page pb.MigrationV4Page
 	var seal pb.MigrationV4Seal
@@ -45,6 +45,12 @@ func TestPreparedBracketResume(t *testing.T) {
 	require.ErrorIs(t, err, store.ErrRaftControlScopeRequired)
 	_, err = apply(1, &page)
 	require.Error(t, err)
+	prepared.Capacity.Bytes = 1 << 40
+	_, err = apply(1, &header)
+	require.ErrorIs(t, err, store.ErrInvalidExportBudget)
+	prepared.Capacity.Bytes = 1024
+	_, err = apply(1, &page)
+	require.Error(t, err)
 	_, err = apply(1, &header)
 	require.NoError(t, err)
 	_, err = apply(2, &seal)
@@ -55,6 +61,14 @@ func TestPreparedBracketResume(t *testing.T) {
 	st = open()
 	_, err = apply(3, &header)
 	require.NoError(t, err)
+	prepared.Capacity.Rows++
+	_, err = apply(4, &header)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	_, err = apply(4, &page)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	_, err = apply(4, &seal)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	prepared.Capacity.Rows--
 	replay, err := apply(4, &page)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(first, replay))

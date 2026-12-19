@@ -104,6 +104,9 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func reservedTransferKey(key []byte) bool {
+	if bytes.HasPrefix(key, []byte(generationPrefix)) {
+		return true
+	}
 	return bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey
 }
 

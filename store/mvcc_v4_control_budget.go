@@ -186,6 +186,10 @@ func (b *v4ControlBudget) countPebbleControls(ctx context.Context, sc *raftEntry
 			return errors.Wrap(err, "count control records")
 		}
 		key := iter.Key()[len(prefix):]
+		if bytes.HasPrefix(key, []byte(generationPrefix)) {
+			ok = iter.SeekGE(PrefixScanEnd(append(bytes.Clone(prefix), generationPrefix...)))
+			continue
+		}
 		if bytes.Equal(key, replacement) {
 			ok = iter.Next()
 			continue

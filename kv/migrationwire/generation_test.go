@@ -1,6 +1,7 @@
 package migrationwire
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"testing"
@@ -16,6 +17,13 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 		t.Run(kind.String(), func(t *testing.T) {
 			f := targetStream(t, "next-generation")
 			key := []byte("b")
+			if kind == pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE {
+				key = append(key, make([]byte, 600<<10)...)
+				f.authority.Projection.SelectKey = func(raw []byte) (bool, error) { return bytes.Equal(key, raw), nil }
+				f.authority.PageProfile = func(context.Context, [32]byte) (store.MigrationV4PageLimits, error) {
+					return store.MigrationV4PageLimits{Rows: 1, ScanRows: 1, KeyBytes: len(key), Bytes: 4 << 20}, nil
+				}
+			}
 			event := &pb.MigrationV4Event{RawKey: key, OriginalTs: 9, Kind: kind}
 			if kind == pb.MigrationV4EventKind_MIGRATION_V4_EVENT_KIND_VALUE {
 				event.Payload = []byte("new")
@@ -50,11 +58,18 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 				}))
 			}
 			stage(1, func(tr *store.MigrationV4Transfer) error { _, err := tr.StageHeader(); return err })
-			stage(2, func(tr *store.MigrationV4Transfer) error {
+			reserve := func(tr *store.MigrationV4Transfer) error {
+				return tr.ReserveGeneration(store.GenerationCapacity{Rows: 1, Bytes: 4 << 20})
+			}
+			stage(2, reserve)
+			copyPage := func(tr *store.MigrationV4Transfer) error {
 				_, err := tr.StagePage(page, sha256.Sum256(page))
 				return err
-			})
-			stage(3, func(tr *store.MigrationV4Transfer) error {
+			}
+			stage(3, copyPage)
+			stage(4, reserve)
+			stage(5, copyPage)
+			stage(6, func(tr *store.MigrationV4Transfer) error {
 				_, err := tr.OpenGeneration(f.digest, sha256.Sum256(seal))
 				require.Error(t, err)
 				require.NotErrorIs(t, err, store.ErrKeyNotFound)
@@ -62,8 +77,18 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 			})
 			require.NoError(t, st.Close())
 			st = open()
+			snapshot, err := st.Snapshot()
+			require.NoError(t, err)
+			var buf bytes.Buffer
+			_, err = snapshot.WriteTo(&buf)
+			require.NoError(t, err)
+			require.NoError(t, snapshot.Close())
+			require.NoError(t, st.Close())
+			dir = t.TempDir()
+			st = open()
+			require.NoError(t, st.Restore(&buf))
 			var escaped *store.MigrationGeneration
-			stage(4, func(tr *store.MigrationV4Transfer) error {
+			stage(7, func(tr *store.MigrationV4Transfer) error {
 				_, err := tr.OpenGeneration(f.digest, [32]byte{1})
 				require.ErrorIs(t, err, store.ErrMigrationOwnership)
 				_, err = tr.OpenGeneration([32]byte{1}, sha256.Sum256(seal))
@@ -71,6 +96,7 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 				view, err := tr.OpenGeneration(f.digest, sha256.Sum256(seal))
 				require.NoError(t, err)
 				*tr = store.MigrationV4Transfer{}
+				require.NoError(t, view.VerifyRows())
 				escaped = view
 				_, err = view.EventAt(key, 7)
 				require.ErrorIs(t, err, store.ErrReadTSCompacted)
@@ -94,7 +120,7 @@ func TestMigrationV4GenerationRetainsHistory(t *testing.T) {
 				require.ErrorIs(t, err, store.ErrKeyNotFound)
 				return nil
 			})
-			_, err := escaped.VisibleAt(key, 9)
+			_, err = escaped.VisibleAt(key, 9)
 			require.ErrorIs(t, err, store.ErrRaftControlScopeRequired)
 			old, err := st.GetAt(ctx, key, 9)
 			require.NoError(t, err)
