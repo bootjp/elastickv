@@ -551,10 +551,17 @@ func TestGenerationOCCSkipsNonPromotedOwnershipProof(t *testing.T) {
 			}}
 			require.True(t, store.MigrationOwnershipEvidenceValid(owner))
 			f := kvFSM{shardGroupID: owner.LocalGroupID}
-			view := store.MigrationServingState{Ownership: []store.MigrationOwnershipState{owner}}
-			_, selected, err := f.generationConflictBinding(t.Context(), view, 16, []byte("key"))
+			prior := base
+			prior.JobID, prior.CatalogVersion, prior.AppliedIndex, prior.MinWriteTSExclusive = 2, 1, 20, 17
+			prior.Receipts = []store.MigrationOwnershipReceipt{{
+				Operation: store.MigrationOwnershipClear, CatalogVersion: prior.CatalogVersion,
+				ConfigurationIndex: prior.ConfigurationIndex, AppliedIndex: prior.AppliedIndex,
+				DescriptorHash: prior.DescriptorHash,
+			}}
+			view := store.MigrationServingState{Ownership: []store.MigrationOwnershipState{prior, owner}}
+			bindings, err := f.generationConflictBindings(t.Context(), view, 16, [][]byte{[]byte("key")})
 			require.NoError(t, err)
-			require.False(t, selected)
+			require.Empty(t, bindings)
 		})
 	}
 }

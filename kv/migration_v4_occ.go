@@ -57,6 +57,11 @@ func (f *kvFSM) bindGenerationConflicts(ctx context.Context, activation uint64, 
 	if err != nil {
 		return nil, err
 	}
+	if len(bindings) == 0 {
+		// A superseded generation can still require the dedicated frame for
+		// legacy replay compatibility. Every current owner may use live MVCC.
+		return ctx, nil
+	}
 	bound, err := store.BindGenerationConflicts(ctx, st, bindings)
 	return bound, errors.WithStack(err)
 }
@@ -76,9 +81,6 @@ func (f *kvFSM) generationConflictBindings(ctx context.Context, view store.Migra
 		if selected {
 			bindings = append(bindings, binding)
 		}
-	}
-	if len(bindings) == 0 {
-		return nil, errAppliedGenerationUnavailable
 	}
 	return bindings, nil
 }
