@@ -4,13 +4,15 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
-	st, err := store.NewPebbleStore(t.TempDir())
+	dir := t.TempDir()
+	st, err := store.NewPebbleStore(dir)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	f := newGuardedApplyFSM(t, st)
@@ -79,4 +81,35 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	require.NoError(t, applier.ApplyRaftEntry(t.Context(), inventory.Index, publish))
 	require.ErrorContains(t, verify(t, cmd), ErrMVCCActivationUnauthorized.Error())
 	require.Equal(t, 1, calls)
+
+	fence := EncodeCommitTSFenceActivation()
+	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(14, 1, 0, fence))
+	require.Nil(t, f.Apply(fence))
+	inventory.Index = 15
+	require.NoError(t, applier.ApplyRaftEntry(t.Context(), inventory.Index, publish))
+	attempt, err = inventory.ActivationAttempt()
+	require.NoError(t, err)
+	cmd.Attempt = attempt
+	frame, err := MarshalRouteScopedMigrationActivation(cmd)
+	require.NoError(t, err)
+	changes, err := f.ApplyChangesAdmission(frame)
+	require.NoError(t, err)
+	require.True(t, changes)
+	f.SetApplyEntryIdentity(raftengine.NewAppliedEntryIdentity(16, 1, 0, frame))
+	f.SetApplyNativeConfiguration(conf)
+	require.Nil(t, f.Apply(frame))
+	requireGuardedNewIndex(t, st, 16)
+	activated, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 16)
+	require.NoError(t, err)
+	require.Equal(t, raftbootstrap.PolicyRouteVersion, activated.Version)
+	require.Equal(t, policy.Generation+1, activated.Generation)
+	require.NotZero(t, activated.RouteActivation)
+	inventory.Index = 17
+	require.Error(t, applier.ApplyRaftEntry(t.Context(), 17, publish))
+	require.NoError(t, st.Close())
+	st, err = store.NewPebbleStore(dir)
+	require.NoError(t, err)
+	recovered, err := LoadAppliedBootstrapPolicy(t.Context(), st, policy.Identity, 16)
+	require.NoError(t, err)
+	require.Equal(t, activated, recovered)
 }

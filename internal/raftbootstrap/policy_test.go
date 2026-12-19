@@ -49,6 +49,35 @@ func policyFixture(t testing.TB) PolicyRecord {
 	return policy
 }
 
+func TestPolicyRecordRouteFloor(t *testing.T) {
+	p := policyFixture(t)
+	p.Reservation = nil
+	p.Identity.Group = 7
+	legacy, err := PolicyDigest(p)
+	require.NoError(t, err)
+	p.Version = PolicyRouteVersion
+	_, err = MarshalPolicyRecord(p)
+	require.Error(t, err)
+	p.RouteActivation = Digest{1}
+	raw, err := MarshalPolicyRecord(p)
+	require.NoError(t, err)
+	recovered, err := ParsePolicyRecord(raw)
+	require.NoError(t, err)
+	require.Equal(t, p.RouteActivation, recovered.RouteActivation)
+	digest, err := PolicyDigest(recovered)
+	require.NoError(t, err)
+	require.NotEqual(t, legacy, digest)
+	p.Version = PolicyVersion
+	_, err = MarshalPolicyRecord(p)
+	require.Error(t, err)
+	for _, v := range []uint32{1, 2, 3, 5} {
+		binary.BigEndian.PutUint32(raw[len(policyMagic):], v)
+		rechecksumPolicy(raw)
+		_, err = ParsePolicyRecord(raw)
+		require.Error(t, err)
+	}
+}
+
 func TestPolicyRecordCanonicalRoundTrip(t *testing.T) {
 	t.Parallel()
 	policy := policyFixture(t)

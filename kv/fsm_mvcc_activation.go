@@ -206,25 +206,33 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
 	}
 	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
-		if err := f.verifyRouteActivation(ctx, data); err != nil {
+		cmd, err := DecodeRouteScopedMigrationActivation(data)
+		if err != nil {
 			return err
 		}
-		// Never persist progress without a durable reader and replay floor.
-		return errRouteActivationDisabled
+		if err := f.verifyRouteActivation(ctx, data, cmd); err != nil {
+			return err
+		}
+		st, ok := f.store.(store.RouteActivationStore)
+		if !ok || !f.commitTSFenceEnabled.Load() {
+			return errRouteActivationDisabled
+		}
+		entry := f.pendingApplyIdentity
+		return st.StageRouteActivation(ctx, store.RouteActivationRecord{
+			Entry: store.MVCCActivation{Group: cmd.Group, Lineage: cmd.Lineage, ConfigurationIndex: cmd.Configuration.Index,
+				Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest},
+			Logical: cmd.LogicalActivation, Attempt: cmd.Attempt,
+		})
 	})
 	if err == nil {
-		err = errRouteActivationDisabled
+		return nil
 	}
 	return haltErr(errors.Mark(err, ErrRaftEntryApply))
 }
 
 // verifyRouteActivation checks a committed frame inside its indexed apply
 // callback. This is not a grant to promote data or to publish a reader floor.
-func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte) error {
-	cmd, err := DecodeRouteScopedMigrationActivation(data)
-	if err != nil {
-		return err
-	}
+func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte, cmd RouteScopedMigrationActivation) error {
 	actual := f.pendingNativeConfiguration
 	if f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntry(cmd, data) {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)

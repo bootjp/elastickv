@@ -1,14 +1,19 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
 func (f *kvFSM) ApplyChangesAdmission(payload []byte) (bool, error) {
+	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return true, nil
+	}
 	return BootstrapApplyChangesAdmission(context.Background(), f.store, f.NativeGroupIdentity(), payload)
 }
 

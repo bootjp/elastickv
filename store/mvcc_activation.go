@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 
@@ -184,12 +185,18 @@ func (s *pebbleStore) checkLegacyMVCCHistoryDrained() error {
 
 func (s *pebbleStore) loadMVCCActivationIndex() (uint64, error) {
 	a, have, err := s.readMVCCActivation(s.db)
-	if err != nil || !have {
+	if err != nil {
 		return 0, err
 	}
 	index, present, err := s.readAppliedIndexLocked()
 	if err != nil {
 		return 0, err
+	}
+	if _, err := s.verifyRecoveredRoute(s.db, index); err != nil {
+		return 0, err
+	}
+	if !have {
+		return 0, nil
 	}
 	if !present || a.Index > index {
 		return 0, errors.New("MVCC activation is ahead of the durable FSM index")
@@ -231,6 +238,21 @@ func validMVCCRebasedLogicalRulesValue(raw []byte) bool {
 	row, err := decodeValue(raw)
 	return err == nil && !row.Tombstone && row.ExpireAt == 0 && row.EncState == encStateCleartext &&
 		len(row.Value) == 1 && row.Value[0] == 1
+}
+
+func (s *pebbleStore) verifySnapshotRoute(candidate *pebbleStore, index uint64) error {
+	proof, err := candidate.verifyRecoveredRoute(candidate.db, index)
+	if err != nil {
+		return err
+	}
+	current, err := s.routeControlReader(s.db)(routeActivationKey)
+	if err == nil && !bytes.Equal(current, proof) {
+		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "snapshot removes or changes route activation")
+	}
+	if err != nil && !errors.Is(err, ErrKeyNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (s *pebbleStore) verifySnapshotMVCCActivation(candidate pebble.Reader, index uint64) error {

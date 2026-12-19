@@ -1,0 +1,211 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"math"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+const routeActivationKey = "migration-v4-activation"
+
+type routeActivationStageKey struct{}
+
+// RouteActivationStore requires an indexed Pebble entry. The FSM authenticates
+// the exact command and native configuration before staging the reader floor.
+type RouteActivationStore interface {
+	StageRouteActivation(context.Context, RouteActivationRecord) error
+}
+
+func (s *pebbleStore) StageRouteActivation(ctx context.Context, r RouteActivationRecord) error {
+	sc := s.raftEntryScopeFrom(ctx)
+	if !validMigrationDrainScope(sc, r.Entry.Index) {
+		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
+	inv, err := s.readDrainInventory(ctx)
+	if err != nil {
+		return sc.fail(err)
+	}
+	attempt, err := s.VerifiedMigrationDrainAttempt(ctx, r.Entry.Index, inv.FenceDigest)
+	if err != nil || attempt != r.Attempt {
+		return sc.fail(errors.Join(ErrMigrationDrainEvidenceUnavailable, err))
+	}
+	if err := s.stageRouteActivation(ctx, r); err != nil {
+		return sc.fail(err)
+	}
+	return nil
+}
+
+func (s *pebbleStore) stageRouteActivation(ctx context.Context, r RouteActivationRecord) error {
+	body, err := r.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	if _, err := s.ReadRaftControlMetadata(ctx, []byte(routeActivationKey)); !errors.Is(err, ErrKeyNotFound) {
+		return errors.Join(ErrMigrationDrainEvidenceUnavailable, err)
+	}
+	id := raftbootstrap.Identity{Group: r.Entry.Group, Cluster: r.Entry.Lineage}
+	key, err := raftbootstrap.PolicyMetadataKey(id)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	prior, err := s.ReadRaftControlMetadata(ctx, key)
+	if err != nil {
+		return err
+	}
+	policy, err := raftbootstrap.ParsePolicyRecord(prior)
+	if err != nil || !canActivateRoute(policy, id) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	policy.Version = raftbootstrap.PolicyRouteVersion
+	policy.Generation++
+	policy.RouteActivation = sha256.Sum256(body)
+	encoded, err := raftbootstrap.MarshalPolicyRecord(policy)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	ctx = context.WithValue(ctx, routeActivationStageKey{}, true)
+	if err := s.StageRaftControlMetadata(ctx, []byte(routeActivationKey), body); err != nil {
+		return err
+	}
+	if err := s.StageRaftControlMetadata(ctx, key, encoded); err != nil {
+		return err
+	}
+	return VerifyRoutePolicy(ctx, s, policy, r.Entry.Index)
+}
+
+func canActivateRoute(policy raftbootstrap.PolicyRecord, id raftbootstrap.Identity) bool {
+	return policy.Version == raftbootstrap.PolicyVersion && policy.Identity == id &&
+		policy.Generation != math.MaxUint64 && policy.Reservation == nil
+}
+
+func (s *pebbleStore) validatePebbleControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
+	physical, err := validateRaftControlStage(ctx, key, value)
+	if err != nil {
+		return nil, err
+	}
+	return physical, s.guardRoutePolicy(ctx, key, value)
+}
+
+// A V4 group has fixed membership. Normal policy writes cannot install,
+// overwrite or remove its reader floor, including later in the same batch.
+func (s *pebbleStore) guardRoutePolicy(ctx context.Context, key, value []byte) error {
+	if !bytes.HasPrefix(key, []byte("P/")) || ctx.Value(routeActivationStageKey{}) == true {
+		return nil
+	}
+	if p, err := raftbootstrap.ParsePolicyRecord(value); err == nil && p.Version == raftbootstrap.PolicyRouteVersion {
+		return errors.WithStack(ErrRaftControlScopeRequired)
+	}
+	_, err := s.ReadRaftControlMetadata(ctx, []byte(routeActivationKey))
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil
+	}
+	return errors.Join(ErrRaftControlScopeRequired, err)
+}
+
+// VerifyRoutePolicy must run against one stable cut (indexed apply or startup).
+func VerifyRoutePolicy(ctx context.Context, st RaftControlMetadataStore, policy raftbootstrap.PolicyRecord, applied uint64) error {
+	return verifyRouteProof(func(key string) ([]byte, error) {
+		return st.ReadRaftControlMetadata(ctx, []byte(key))
+	}, policy, applied)
+}
+
+func verifyRouteProof(read func(string) ([]byte, error), policy raftbootstrap.PolicyRecord, applied uint64) error {
+	raw, err := read(routeActivationKey)
+	if err != nil || policy.Version != raftbootstrap.PolicyRouteVersion || policy.RouteActivation != sha256.Sum256(raw) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	r, err := DecodeRouteActivationRecord(raw)
+	if err != nil || policy.Identity.Group != r.Entry.Group || policy.Identity.Cluster != r.Entry.Lineage ||
+		policy.Configuration.Index != r.Entry.ConfigurationIndex || policy.ActivationIndex >= r.Entry.Index {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return verifyRoutePredecessor(read, r, applied)
+}
+
+func verifyRoutePredecessor(read func(string) ([]byte, error), r RouteActivationRecord, applied uint64) error {
+	logicalBytes, err := read(string(mvccActivationKey))
+	if err != nil || !bytes.Equal(logicalBytes, r.Logical.encode()) {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	inventoryBytes, err := read(migrationDrainInventoryKey)
+	if err != nil {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	inventory, err := decodeMigrationDrainInventory(inventoryBytes)
+	if err != nil {
+		return err
+	}
+	return r.VerifyCut(r.Logical, inventory, applied)
+}
+
+func (s *pebbleStore) routeControlReader(db pebble.Reader) func(string) ([]byte, error) {
+	return func(name string) ([]byte, error) {
+		key := s.keys.meta([]byte(RaftControlMetadataPrefix + name))
+		raw, closer, err := db.Get(key)
+		if errors.Is(err, pebble.ErrNotFound) {
+			return nil, ErrKeyNotFound
+		}
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		value, err := s.decodeRaftControlValue(key, raw)
+		return value, errors.Join(err, closer.Close())
+	}
+}
+
+func (s *pebbleStore) verifyRecoveredRoute(db pebble.Reader, applied uint64) ([]byte, error) {
+	read := s.routeControlReader(db)
+	raw, err := read(routeActivationKey)
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil, s.checkAbsentRoute(db, read)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r, err := DecodeRouteActivationRecord(raw)
+	if err != nil {
+		return nil, err
+	}
+	key, err := raftbootstrap.PolicyMetadataKey(raftbootstrap.Identity{Group: r.Entry.Group, Cluster: r.Entry.Lineage})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	encoded, err := read(string(key))
+	if err != nil {
+		return nil, err
+	}
+	policy, err := raftbootstrap.ParsePolicyRecord(encoded)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return raw, verifyRouteProof(read, policy, applied)
+}
+
+func (s *pebbleStore) checkAbsentRoute(db pebble.Reader, read func(string) ([]byte, error)) error {
+	logical, ok, err := s.readMVCCActivation(db)
+	if err != nil || !ok {
+		return err
+	}
+	id := raftbootstrap.Identity{Group: logical.Group, Cluster: logical.Lineage}
+	key, err := raftbootstrap.PolicyMetadataKey(id)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	encoded, err := read(string(key))
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	policy, err := raftbootstrap.ParsePolicyRecord(encoded)
+	if err != nil || policy.Identity != id || policy.Version != raftbootstrap.PolicyVersion {
+		return errors.Join(raftbootstrap.ErrInconsistent, err)
+	}
+	return nil
+}
