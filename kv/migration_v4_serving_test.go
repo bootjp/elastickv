@@ -9,6 +9,7 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/fskeys"
+	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -563,6 +564,17 @@ func TestCommittedBracketLegacyListDeltaScan(t *testing.T) {
 			require.Equal(t, entry.BracketID, seal.BracketID)
 		})
 	}
+}
+
+func TestPromotedScansKeepMappedRouteBounds(t *testing.T) {
+	first := s3keys.ObjectManifestKey("one", 1, "a")
+	end := s3keys.ObjectManifestKey("one", 1, "z")
+	require.False(t, generationScanNeedsAllRoutes(first, end))
+	require.True(t, generationScanNeedsAllRoutes(first, nil))
+	require.True(t, generationScanNeedsAllRoutes([]byte("!hs|"), []byte("!hs|fld|row")))
+	require.False(t, generationScanNeedsAllRoutes([]byte("z"), nil))
+	hash := store.HashFieldScanPrefix([]byte("key"))
+	require.False(t, generationScanNeedsAllRoutes(hash, store.PrefixScanEnd(hash)))
 }
 
 func TestCommittedScanWindowOverlapsInternalBracket(t *testing.T) {

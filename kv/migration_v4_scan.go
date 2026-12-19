@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/fskeys"
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/store"
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -56,7 +57,30 @@ func unboundedGenerationScan(start, end []byte) bool {
 }
 
 func generationScanNeedsAllRoutes(start, end []byte) bool {
-	return !containedS3AuxiliaryScan(start, end) && distribution.MigrationScanTouchesInternalKeys(start, end)
+	return distribution.MigrationScanTouchesInternalKeys(start, end) && !hasMappedGenerationScanBounds(start, end)
+}
+
+func hasMappedGenerationScanBounds(start, end []byte) bool {
+	if len(end) == 0 {
+		return false
+	}
+	if containedS3AuxiliaryScan(start, end) {
+		return true
+	}
+	if _, _, ok := s3keys.ManifestScanRouteBounds(start, end); ok {
+		return true
+	}
+	if _, _, ok := s3keys.MigrationIntentScanRouteBounds(start, end); ok {
+		return true
+	}
+	if _, _, ok := fskeys.ChunkScanRouteBounds(start, end); ok {
+		return true
+	}
+	if dynamoScanRouteKey(start, end) != nil {
+		return true
+	}
+	_, _, exact, ok := redisWideColumnScanRouteRange(start, end)
+	return ok && exact
 }
 
 // A continued raw scan in this prefix may contain both base metadata and
