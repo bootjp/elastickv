@@ -19,8 +19,12 @@ func v4JobListCursor(after uint64) []byte {
 func (s *DistributionServer) listProtectedV4Jobs(ctx context.Context, req *pb.ListSplitJobsRequest,
 	phase string, after uint64,
 ) (*pb.ListSplitJobsResponse, error) {
-	at := s.fixedCatalogStore.LastCommitTS()
-	rows, err := s.catalog.ScanMigrationV4JobsAt(ctx, at, after)
+	stamp, err := s.beginCatalogReadSnapshot(ctx, "list protected migration jobs")
+	if err != nil {
+		return nil, splitJobCatalogStatusError(err)
+	}
+	defer releaseReadPin(s.pinReadTS(stamp.Timestamp()))
+	rows, err := s.catalog.ScanMigrationV4JobsAt(ctx, stamp.Timestamp(), after)
 	if err != nil {
 		return nil, splitJobCatalogStatusError(err)
 	}

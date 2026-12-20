@@ -1260,7 +1260,12 @@ func (s *DistributionServer) GetSplitJob(ctx context.Context, req *pb.GetSplitJo
 		return nil, grpcStatusError(codes.FailedPrecondition, errDistributionCatalogNotConfigured.Error())
 	}
 	if s.ProtectedSplitStartEnabled(ctx) {
-		record, found, err := s.catalog.MigrationV4JobAt(ctx, s.fixedCatalogStore.LastCommitTS(), req.GetJobId())
+		stamp, err := s.beginCatalogReadSnapshot(ctx, "read protected migration job")
+		if err != nil {
+			return nil, splitJobCatalogStatusError(err)
+		}
+		defer releaseReadPin(s.pinReadTS(stamp.Timestamp()))
+		record, found, err := s.catalog.MigrationV4JobAt(ctx, stamp.Timestamp(), req.GetJobId())
 		if err != nil {
 			return nil, splitJobCatalogStatusError(err)
 		}
