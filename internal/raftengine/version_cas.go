@@ -37,6 +37,19 @@ type versionCASProofKey struct{}
 type VersionCASProof struct {
 	Term               uint64
 	ConfigurationIndex uint64
+	PeerSessions       []<-chan struct{}
+}
+
+// PeerSessionsCurrent observes the exact sessions used by this admission.
+func (p VersionCASProof) PeerSessionsCurrent() bool {
+	for _, done := range p.PeerSessions {
+		select {
+		case <-done:
+			return false
+		default:
+		}
+	}
+	return true
 }
 
 func WithVersionCASProof(ctx context.Context, proof VersionCASProof) context.Context {

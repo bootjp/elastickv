@@ -142,7 +142,7 @@ func (e *Engine) checkVersionCASProposal(req proposalRequest) error {
 		}
 		return nil
 	}
-	if proof.Term == 0 || proof.ConfigurationIndex == 0 ||
+	if proof.Term == 0 || proof.ConfigurationIndex == 0 || !proof.PeerSessionsCurrent() ||
 		proof.Term != e.rawNode.BasicStatus().GetTerm() ||
 		proof.ConfigurationIndex != e.currentConfigIndex() ||
 		proof.ConfigurationIndex != e.nativeConfigurationIndex || e.hasPendingConfChange() {

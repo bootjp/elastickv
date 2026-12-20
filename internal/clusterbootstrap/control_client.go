@@ -237,6 +237,11 @@ func (c *bootstrapControlClient) invokePeer(ctx context.Context, group uint64, a
 }
 
 func (c *bootstrapControlClient) invokePeerSession(ctx context.Context, group uint64, address, method string, request, reply any, local bootstrapControlClientGroup, remote peersession.Node, startupControl bool) error {
+	_, err := c.invokePeerSessionWithLifetime(ctx, group, address, method, request, reply, local, remote, startupControl)
+	return err
+}
+
+func (c *bootstrapControlClient) invokePeerSessionWithLifetime(ctx context.Context, group uint64, address, method string, request, reply any, local bootstrapControlClientGroup, remote peersession.Node, startupControl bool) (<-chan struct{}, error) {
 	c.mu.Lock()
 	key := bootstrapControlPeerKey{Group: group, address: address}
 	peer := c.peers[key]
@@ -249,16 +254,16 @@ func (c *bootstrapControlClient) invokePeerSession(ctx context.Context, group ui
 	case peer.serial <- struct{}{}:
 		defer func() { <-peer.serial }()
 	case <-ctx.Done():
-		return errors.WithStack(ctx.Err())
+		return nil, errors.WithStack(ctx.Err())
 	}
 	if err := peer.connect(ctx, group, address, local, remote); err != nil {
 		peer.close()
-		return err
+		return nil, err
 	}
 	if startupControl {
 		if err := c.Domain.Admission.ValidateResult(ctx); err != nil {
 			peer.close()
-			return errors.WithStack(err)
+			return nil, errors.WithStack(err)
 		}
 	}
 	var options []grpc.CallOption
@@ -268,8 +273,9 @@ func (c *bootstrapControlClient) invokePeerSession(ctx context.Context, group ui
 	err := peer.handle.Invoke(ctx, peer.conn, method, request, reply, options...)
 	if err != nil {
 		peer.close()
+		return nil, errors.WithStack(err)
 	}
-	return errors.WithStack(err)
+	return peer.handle.Done(), nil
 }
 
 func (p *bootstrapControlPeer) connect(ctx context.Context, group uint64, address string, local bootstrapControlClientGroup, remote peersession.Node) error {
