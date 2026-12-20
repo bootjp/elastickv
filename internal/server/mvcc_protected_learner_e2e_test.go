@@ -285,8 +285,8 @@ func nativeV4HistoryTestInternal(rt *clusterbootstrap.GroupRuntime) *adapter.Int
 
 func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *testing.T) {
 	artifacts := t.TempDir()
-	first, _ := stageTestV4HistoryParticipant(t, artifacts, 1)
-	second, reopenTarget := stageTestV4HistoryParticipant(t, artifacts, 2)
+	first, reopenSource := stageTestV4HistoryParticipant(t, artifacts, 1, 2)
+	second, reopenTarget := stageTestV4HistoryParticipant(t, artifacts, 2, 1)
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 	source := first()
 	target := second()
@@ -307,7 +307,7 @@ func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *te
 	require.NoError(t, err)
 	require.Greater(t, prepared.CutEntry.Index, frozen.Frozen.Index)
 	require.GreaterOrEqual(t, prepared.FenceTS, targetWatermark)
-	testV4TargetPreparation(t, source, target, cut, prepared, targetHold, reopenTarget)
+	testV4TargetPreparation(t, source, target, cut, prepared, targetHold, reopenSource, reopenTarget)
 }
 
 func writeV4SourceHistory(t *testing.T, source *enablementProtectedNode) {
@@ -325,7 +325,7 @@ func writeV4SourceHistory(t *testing.T, source *enablementProtectedNode) {
 }
 
 func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtectedNode, cut distribution.MigrationCut,
-	source kv.V4SourcePreparation, hold store.MVCCHistoryHold, reopenTarget func() *enablementProtectedNode,
+	source kv.V4SourcePreparation, hold store.MVCCHistoryHold, reopenSource, reopenTarget func() *enablementProtectedNode,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
@@ -337,15 +337,34 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	producer := nativeV4HistoryTestInternal(sourceNode.runtime)
 	testV4SourceRejectsUnservableDescriptor(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, source, sourcePlan)
 	testV4SourceRejectsInsufficientExportCapacity(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, source, sourcePlan)
-	prepared, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
-		sourcePlan, sourceNode.domain.OperationAdmission)
+	ceiling := command.Brackets[0]
+	ceiling.Header = nil
+	insufficient := ceiling
+	insufficient.Generation.Bytes = 0
+	_, _, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
+		hold, insufficient, sourceNode.domain.OperationAdmission)
+	require.ErrorIs(t, err, store.ErrInvalidExportBudget)
+	wrongHold := hold
+	wrongHold.Source.Lineage[0] ^= 1
+	_, _, err = producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
+		wrongHold, ceiling, sourceNode.domain.OperationAdmission)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	prepared, plan, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
+		hold, ceiling, sourceNode.domain.OperationAdmission)
 	require.NoError(t, err)
 	require.Greater(t, prepared.PrepareEntry.Index, source.CutEntry.Index)
-	sourceRetry, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
-		sourcePlan, sourceNode.domain.OperationAdmission)
+	require.Len(t, plan.TargetBrackets, len(command.Brackets))
+	require.Len(t, plan.SourceCredits, len(command.Brackets))
+	sourceNode.close()
+	sourceNode = reopenSource()
+	sourceNode.domain.ConfigureProtectedMigrationCatalog(sourceNode.runtime.Spec.ID)
+	producer = nativeV4HistoryTestInternal(sourceNode.runtime)
+	sourceRetry, planRetry, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
+		hold, kv.V4TargetBracket{}, sourceNode.domain.OperationAdmission)
 	require.NoError(t, err)
 	require.Equal(t, prepared, sourceRetry)
-	command.Source = prepared
+	require.Equal(t, plan, planRetry)
+	command.Source, command.Brackets, command.Terminal = prepared, plan.TargetBrackets, plan.Terminal
 	internal := nativeV4HistoryTestInternal(rt)
 	tooSmall := command
 	tooSmall.Terminal.Records = 1
@@ -758,7 +777,7 @@ func testReserveV4NativeCatalog(t *testing.T, source *enablementProtectedNode, t
 	return cut
 }
 
-func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64) (start, reopen func() *enablementProtectedNode) {
+func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64, reopenRoutes int) (start, reopen func() *enablementProtectedNode) {
 	t.Helper()
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
@@ -790,10 +809,10 @@ func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint6
 	enablementStartProtected(t, base, source.configDir, group).close()
 	trust := installLearnerTestTrust(t, artifacts, source, identities[1], manifest)
 	reopen = func() *enablementProtectedNode {
-		return enablementStartProtected(t, base, source.configDir, group)
+		return enablementStartProtectedWithRoutes(t, base, source.configDir, group, reopenRoutes)
 	}
 	start = func() *enablementProtectedNode {
-		node := reopen()
+		node := enablementStartProtected(t, base, source.configDir, group)
 		publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
 		enableScopedActivationTestFences(t, node)
 		publishTestV4HistoryActivation(t, node, trust)

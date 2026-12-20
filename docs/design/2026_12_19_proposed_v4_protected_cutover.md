@@ -31,18 +31,19 @@ using the same operation and job identity. Each participant can confirm a
 local history hold through its Raft group. The source can fence reads and
 writes and record a durable cut after a bounded lock scan.
 
-Each participant can apply a PREPARE entry with a supplied export plan.
-The source reserves checkpoint capacity and records the plan at its fenced
-cut. The target compares that plan, reserves all private brackets and their
-generation allowances in one indexed batch, and records its own receipt.
-A versioned V4-only ledger separates each bracket from the terminal allowance
-and keeps unrelated controls outside migration accounting.
+The source plans every export bracket from retained history at its fenced cut
+within the page and generation limits. Its PREPARE reserves checkpoint and
+terminal capacity in one indexed batch and records the plan. The target
+checks the same plan, reserves all private brackets and their generation
+allowances, and records a separate PREPARE in its own Raft group. The V4
+ledger stores the original allowances so a retry can recover the exact plan.
 
-The native integration test runs both PREPAREs, transfers all sealed
-brackets through TLS RPC into the target Raft log, and commits the catalog
-route change. It restarts the target between catalog COMMIT and local
-publication, then verifies the source non-owner and reads the transferred
-version through the target generation. The fixture supplies the protected
+The native integration test restarts the source after its PREPARE, recovers
+the plan, and prepares the target. It transfers all sealed brackets through
+TLS RPC into the target Raft log and commits the catalog route change. It
+restarts the target between catalog COMMIT and local publication, then
+verifies the source non-owner and reads the transferred version through the
+target generation. The fixture supplies the protected
 participant resolution and catalog controller. The production split RPC
 still uses the legacy workflow. Enabling protected splits requires wiring
 the runner and runtime peer authorization, and completing terminal cleanup

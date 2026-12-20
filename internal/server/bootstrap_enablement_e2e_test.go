@@ -171,6 +171,11 @@ type enablementProtectedNode struct {
 
 func enablementStartProtected(t *testing.T, base, peerConfigDir string, group noderuntime.GroupSpec) *enablementProtectedNode {
 	t.Helper()
+	return enablementStartProtectedWithRoutes(t, base, peerConfigDir, group, 1)
+}
+
+func enablementStartProtectedWithRoutes(t *testing.T, base, peerConfigDir string, group noderuntime.GroupSpec, routeCount int) *enablementProtectedNode {
+	t.Helper()
 	bootstrapCfg := noderuntime.BootstrapConfig{PeerConfigDir: peerConfigDir}
 	specs, domain, err := clusterbootstrap.LoadProtectedBootstrapDomain("n1", base, []noderuntime.GroupSpec{group}, false, bootstrapCfg)
 	require.NoError(t, err)
@@ -219,7 +224,7 @@ func enablementStartProtected(t *testing.T, base, peerConfigDir string, group no
 	snapshot, err := catalog.Snapshot(t.Context())
 	require.NoError(t, err)
 	require.NotZero(t, snapshot.Version)
-	require.Len(t, snapshot.Routes, 1)
+	require.Len(t, snapshot.Routes, routeCount)
 	return node
 }
 

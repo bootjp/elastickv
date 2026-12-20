@@ -68,6 +68,12 @@ func TestV4WholeJobCapacitySurvivesReplayAndSnapshot(t *testing.T) {
 	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 7, func(tx context.Context) error {
 		return StageV4JobCapacity(tx, s, 1, [32]byte{8}, brackets, terminal)
 	}), ErrMigrationOwnership)
+	originalBrackets, originalTerminal, err := ReadV4JobAllowances(ctx, s, 1, plan)
+	require.NoError(t, err)
+	require.Equal(t, brackets, originalBrackets)
+	require.Equal(t, terminal, originalTerminal)
+	_, _, err = ReadV4JobAllowances(ctx, s, 1, [32]byte{8})
+	require.ErrorIs(t, err, ErrMigrationOwnership)
 	assertV4CapacityRestored(t, s, isolated, brackets)
 }
 

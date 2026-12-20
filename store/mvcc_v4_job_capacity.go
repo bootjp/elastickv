@@ -411,6 +411,26 @@ func rejectV4OrphanCapacity(ctx context.Context, st RaftControlMetadataStore, na
 	return errors.WithStack(it.Error())
 }
 
+// ReadV4JobAllowances reads the original reservation, including capacity
+// already consumed by a receipt or checkpoint.
+func ReadV4JobAllowances(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte) ([]V4BracketCapacity, V4ControlCapacity, error) {
+	raw, err := readV4Metadata(ctx, st, v4JobAllowanceKey(job))
+	if err != nil {
+		return nil, V4ControlCapacity{}, errors.WithStack(err)
+	}
+	terminal, brackets, err := decodeV4JobAllowances(raw)
+	if err != nil {
+		return nil, V4ControlCapacity{}, errors.WithStack(err)
+	}
+	if !bytes.Equal(raw[:sha256.Size], plan[:]) {
+		return nil, V4ControlCapacity{}, ErrMigrationOwnership
+	}
+	if err := CheckV4JobCapacity(ctx, st, job, plan, brackets, terminal); err != nil {
+		return nil, V4ControlCapacity{}, err
+	}
+	return brackets, terminal, nil
+}
+
 // CheckV4JobCapacity verifies that every credit record still belongs to the
 // reserved plan without spending or reconstructing missing credit.
 func CheckV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) error {

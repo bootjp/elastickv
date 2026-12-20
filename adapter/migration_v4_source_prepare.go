@@ -27,8 +27,36 @@ func (i *Internal) PrepareV4MigrationSource(ctx context.Context, cut distributio
 	targetWatermark uint64, plan kv.V4SourceExportPlan, admission kv.OperationAdmission,
 ) (kv.V4SourcePreparation, error) {
 	plan.CheckpointRecords = true
-	return i.submitV4SourcePreparation(ctx, cut, targetWatermark, &plan, nil, admission)
+	return i.submitV4SourcePreparation(ctx, cut, targetWatermark, func(ctx context.Context, command kv.V4SourcePrepareCommand, source kv.V4SourcePreparation) (kv.V4SourceExportPlan, error) {
+		if source.PrepareEntry.Index != 0 {
+			return plan, nil
+		}
+		command.Plan = &plan
+		return plan, errors.WithStack(kv.CheckV4SourceExportData(ctx, i.store, migrationwire.Codec{}, command, source))
+	}, nil, admission)
 }
+
+// PrepareV4MigrationSourceWithCapacity uses the fenced source's retained
+// data to reserve capacity and commit the source receipt. The returned plan is
+// the plan the target must admit in its own Raft group.
+func (i *Internal) PrepareV4MigrationSourceWithCapacity(ctx context.Context, cut distribution.MigrationCut,
+	targetWatermark uint64, target store.MVCCHistoryHold, ceiling kv.V4TargetBracket, admission kv.OperationAdmission,
+) (kv.V4SourcePreparation, kv.V4SourceExportPlan, error) {
+	var plan kv.V4SourceExportPlan
+	receipt, err := i.submitV4SourcePreparation(ctx, cut, targetWatermark, func(ctx context.Context, command kv.V4SourcePrepareCommand,
+		source kv.V4SourcePreparation,
+	) (kv.V4SourceExportPlan, error) {
+		var err error
+		plan, err = kv.PlanV4SourceExport(ctx, i.store, migrationwire.Codec{}, command, source, target, ceiling)
+		return plan, errors.WithStack(err)
+	}, nil, admission)
+	if err != nil {
+		return receipt, kv.V4SourceExportPlan{}, err
+	}
+	return receipt, plan, nil
+}
+
+type v4SourcePlanner func(context.Context, kv.V4SourcePrepareCommand, kv.V4SourcePreparation) (kv.V4SourceExportPlan, error)
 
 // CommitV4SourceExportCheckpoint returns only data durably applied by the
 // source. The immutable page can be resolved again after a lost response.
@@ -48,7 +76,7 @@ func (i *Internal) CommitV4SourceExportCheckpoint(ctx context.Context, cut distr
 }
 
 func (i *Internal) submitV4SourcePreparation(ctx context.Context, cut distribution.MigrationCut,
-	targetWatermark uint64, plan *kv.V4SourceExportPlan, position *kv.V4SourceExportCheckpoint, admission kv.OperationAdmission,
+	targetWatermark uint64, plan v4SourcePlanner, position *kv.V4SourceExportCheckpoint, admission kv.OperationAdmission,
 ) (progress kv.V4SourcePreparation, err error) {
 	st, ok := i.store.(v4HistoryStore)
 	proposer, termFenced := i.migrationProposer.(raftengine.TermFencedProposer)
@@ -69,10 +97,10 @@ func (i *Internal) submitV4SourcePreparation(ctx context.Context, cut distributi
 }
 
 func (i *Internal) advanceV4SourcePreparation(ctx context.Context, st v4HistoryStore, proposer raftengine.TermFencedProposer,
-	cut distribution.MigrationCut, targetWatermark uint64, plan *kv.V4SourceExportPlan, position *kv.V4SourceExportCheckpoint,
+	cut distribution.MigrationCut, targetWatermark uint64, plan v4SourcePlanner, position *kv.V4SourceExportCheckpoint,
 ) (kv.V4SourcePreparation, error) {
 	var empty kv.V4SourcePreparation
-	cmd, err := i.v4SourcePreparationCommand(ctx, st, cut, targetWatermark, plan)
+	cmd, err := i.v4SourcePreparationCommand(ctx, st, cut, targetWatermark)
 	if err != nil {
 		return empty, err
 	}
@@ -82,6 +110,13 @@ func (i *Internal) advanceV4SourcePreparation(ctx context.Context, st v4HistoryS
 	}
 	if position != nil {
 		return i.commitV4SourceCheckpoint(ctx, st, proposer, cmd, progress, position)
+	}
+	if plan != nil {
+		export, err := plan(ctx, cmd, progress)
+		if err != nil {
+			return empty, err
+		}
+		cmd.Plan = &export
 	}
 	if err := i.fillV4SourcePreparation(ctx, &cmd, progress, err == nil); err != nil {
 		return empty, err
@@ -99,14 +134,11 @@ func (i *Internal) fillV4SourcePreparation(ctx context.Context, cmd *kv.V4Source
 		}
 		cmd.Checkpoint = checkpoint
 	}
-	if cmd.Plan != nil && progress.PrepareEntry.Index == 0 {
-		return errors.WithStack(kv.CheckV4SourceExportData(ctx, i.store, migrationwire.Codec{}, *cmd, progress))
-	}
 	return nil
 }
 
 func (i *Internal) v4SourcePreparationCommand(ctx context.Context, st v4HistoryStore, cut distribution.MigrationCut,
-	targetWatermark uint64, plan *kv.V4SourceExportPlan,
+	targetWatermark uint64,
 ) (kv.V4SourcePrepareCommand, error) {
 	var empty kv.V4SourcePrepareCommand
 	term, err := i.v4ParticipantReadTerm(ctx)
@@ -117,7 +149,7 @@ func (i *Internal) v4SourcePreparationCommand(ctx context.Context, st v4HistoryS
 	if err != nil {
 		return empty, err
 	}
-	return kv.V4SourcePrepareCommand{Cut: cut, Witness: witness, Term: term, TargetWatermark: targetWatermark, Plan: plan}, nil
+	return kv.V4SourcePrepareCommand{Cut: cut, Witness: witness, Term: term, TargetWatermark: targetWatermark}, nil
 }
 
 func (i *Internal) commitV4SourceCheckpoint(ctx context.Context, st v4HistoryStore, proposer raftengine.TermFencedProposer,
