@@ -150,7 +150,7 @@ func (q *protectedV4Pending) refresh(ctx context.Context, catalog *distribution.
 	}
 	q.before = before
 	for _, candidate := range page {
-		if q.remember(candidate) && len(q.active) == protectedV4ActiveJobs {
+		if q.remember(candidate, recent) && len(q.active) == protectedV4ActiveJobs {
 			// Keep probing older reservations even when all slots are in
 			// use. A queued job can be waiting on an older job's hold.
 			q.before = candidate.JobID
@@ -169,18 +169,21 @@ func (q *protectedV4Pending) rememberRecent(ctx context.Context, catalog *distri
 		return nil
 	}
 	if pending {
-		q.remember(cut)
+		q.remember(cut, 0)
 	}
 	return errors.WithStack(err)
 }
 
-func (q *protectedV4Pending) remember(cut distribution.MigrationCut) bool {
+func (q *protectedV4Pending) remember(cut distribution.MigrationCut, recent uint64) bool {
 	if slices.ContainsFunc(q.active, func(prior distribution.MigrationCut) bool { return prior.JobID == cut.JobID }) {
 		return false
 	}
 	if len(q.active) < protectedV4ActiveJobs {
 		q.active = append(q.active, cut)
 		return true
+	}
+	if q.active[q.replace].JobID == recent {
+		q.replace = (q.replace + 1) % protectedV4ActiveJobs
 	}
 	q.active[q.replace] = cut
 	q.replace = (q.replace + 1) % protectedV4ActiveJobs

@@ -235,4 +235,15 @@ func TestProtectedV4FullQueueKeepsDiscoveringOlderReservations(t *testing.T) {
 	require.Len(t, queue.active, protectedV4ActiveJobs)
 	require.Equal(t, uint64(1), queue.active[0].JobID)
 	require.Equal(t, uint64(1), queue.before)
+
+	queue = new(protectedV4Pending)
+	require.NoError(t, queue.refresh(ctx, catalog, db.LastCommitTS(), 0))
+	recent := queue.active[protectedV4ActiveJobs-1].JobID
+	queue.active = queue.active[:protectedV4ActiveJobs-1]
+	queue.replace = protectedV4ActiveJobs - 1
+	require.NoError(t, queue.refresh(ctx, catalog, db.LastCommitTS(), recent))
+	require.Len(t, queue.active, protectedV4ActiveJobs)
+	require.Equal(t, recent, queue.active[protectedV4ActiveJobs-1].JobID,
+		"an immediately discovered older job must not evict the recent reservation")
+	require.Equal(t, uint64(1), queue.active[0].JobID)
 }
