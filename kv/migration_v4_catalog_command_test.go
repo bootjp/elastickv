@@ -126,9 +126,12 @@ func TestGuardedV4CatalogRejectsAbortOfSupersededCommit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.ApplyMutations(ctx, commit, nil, at, at+1))
 	decision.CommitVersion = cut.Version + 1
-	_, refence, err := catalog.BuildMigrationFenceAt(ctx, at+1, decision.CommitVersion, policy.Identity.Group, decision.Target())
+	// An older catalog may already contain a superseded COMMIT.
+	superseded := decision.Target()
+	superseded.State = distribution.RouteStateWriteFenced
+	raw, err := distribution.EncodeRouteDescriptorForCatalogWrite(superseded, true)
 	require.NoError(t, err)
-	require.NoError(t, st.ApplyMutations(ctx, refence, nil, at+1, at+2))
+	require.NoError(t, st.PutAt(ctx, distribution.CatalogRouteKey(superseded.RouteID), raw, at+2, 0))
 	_, _, err = catalog.RecoverMigrationAt(ctx, cut.JobID, at+2)
 	require.ErrorIs(t, err, distribution.ErrMigrationDecision)
 
@@ -143,8 +146,6 @@ func TestGuardedV4CatalogRejectsAbortOfSupersededCommit(t *testing.T) {
 	after, err := catalog.Snapshot(ctx)
 	require.NoError(t, err)
 	require.Equal(t, current, after)
-	abort.AbortJobID++
-	require.Equal(t, raftbootstrap.GuardedReceiptApplied, applyGuardedV4Catalog(t, f, policy, abort, 16).Verdict)
 }
 
 func v4CatalogTestDecision(t *testing.T, cut distribution.MigrationCut, at uint64) distribution.MigrationDecision {

@@ -300,8 +300,8 @@ func validMigrationV4CatalogSplit(parent distribution.RouteDescriptor, c Migrati
 	if parent.RouteID == c.CatalogRouteID && bytes.Compare(c.SplitKey, distribution.CatalogVersionKey()) <= 0 {
 		return false
 	}
-	return parent.State == distribution.RouteStateActive && !parent.StagedVisibilityActive &&
-		parent.MigrationJobID == 0 && parent.MinWriteTSExclusive == 0 && parent.GroupID != c.TargetGroupID &&
+	return parent.State == distribution.RouteStateActive && distribution.ValidateMigrationV4SourceExport(parent) == nil &&
+		parent.GroupID != c.TargetGroupID &&
 		bytes.Compare(c.SplitKey, parent.Start) > 0 && (len(parent.End) == 0 || bytes.Compare(c.SplitKey, parent.End) < 0)
 }
 

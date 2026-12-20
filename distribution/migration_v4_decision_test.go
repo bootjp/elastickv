@@ -97,8 +97,17 @@ func TestMigrationV4DecisionReopen(t *testing.T) {
 	_, err = catalog.BuildMigrationAbortAt(ctx, after.ReadTS, cut)
 	require.ErrorIs(t, err, ErrMigrationDecision)
 	_, next, err := catalog.BuildMigrationFenceAt(ctx, after.ReadTS, after.Version, source.GroupID, d.Target())
+	require.ErrorIs(t, err, ErrMigrationPromotedSource)
+	require.Empty(t, next)
+	_, next, err = catalog.BuildMigrationSplitFenceAt(ctx, after.ReadTS, after.ReadTS+1, after.Version, source.GroupID, d.Target(), []byte("s"))
+	require.ErrorIs(t, err, ErrMigrationPromotedSource)
+	require.Empty(t, next)
+	// Model a superseded persisted route from before the promoted-source guard.
+	superseded := d.Target()
+	superseded.State = RouteStateWriteFenced
+	raw, err := EncodeRouteDescriptorForCatalogWrite(superseded, true)
 	require.NoError(t, err)
-	require.NoError(t, db.ApplyMutations(ctx, next, nil, after.ReadTS, after.ReadTS+1))
+	require.NoError(t, db.PutAt(ctx, CatalogRouteKey(superseded.RouteID), raw, after.ReadTS+1, 0))
 	_, _, err = catalog.RecoverMigrationAt(ctx, cut.JobID, after.ReadTS+1)
 	require.ErrorIs(t, err, ErrMigrationDecision)
 }

@@ -304,6 +304,7 @@ func testProtectedV4Participants(t *testing.T, abort bool) {
 	target := second()
 	writeV4SourceHistory(t, source)
 	cut := testReserveV4NativeCatalog(t, source, target.runtime.Spec.ID)
+	testV4RejectsPromotedSource(t, source, target, cut)
 	sourceHold := testConfirmProtectedHistory(t, source, cut)
 	targetHold := testConfirmProtectedHistory(t, target, cut)
 	require.Equal(t, cut.Source.GroupID, sourceHold.Source.SourceGroupID)
@@ -320,6 +321,22 @@ func testProtectedV4Participants(t *testing.T, abort bool) {
 	require.Greater(t, prepared.CutEntry.Index, frozen.Frozen.Index)
 	require.GreaterOrEqual(t, prepared.FenceTS, targetWatermark)
 	testV4TargetPreparation(t, source, target, cut, prepared, targetHold, reopenSource, reopenTarget, abort)
+}
+
+func testV4RejectsPromotedSource(t *testing.T, source, target *enablementProtectedNode, cut distribution.MigrationCut) {
+	t.Helper()
+	cut.Source.MinWriteTSExclusive = 1
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	for _, node := range []*enablementProtectedNode{source, target} {
+		participant := nativeV4HistoryTestInternal(node.runtime)
+		_, err := participant.PrepareV4MigrationHistory(ctx, cut, max(1, node.runtime.Store.LastCommitTS()), node.domain.OperationAdmission)
+		require.ErrorIs(t, err, distribution.ErrMigrationPromotedSource)
+		retainer := testutil.RequireType[store.MVCCHistoryRetainer](t, node.runtime.Store)
+		_, _, held, err := retainer.ReadMVCCHistoryHold(ctx)
+		require.NoError(t, err)
+		require.False(t, held)
+	}
 }
 
 func TestProtectedV4CatalogAbortRecoversThroughNativeRaft(t *testing.T) {

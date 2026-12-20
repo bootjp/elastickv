@@ -49,6 +49,9 @@ func (s *CatalogStore) checkV4AllocationMetadata(ctx context.Context, ts uint64)
 // leaves both children with the original group. A promoted parent must retain
 // its exact generation descriptor until a split can attest both child scopes.
 func (s *CatalogStore) BuildMigrationSplitFenceAt(ctx context.Context, ts, commitTS, version, target uint64, parent RouteDescriptor, split []byte) (MigrationCut, []*store.KVPairMutation, error) {
+	if err := ValidateMigrationV4SourceExport(parent); err != nil {
+		return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
+	}
 	if !s.validMigrationSplit(ts, commitTS, version, target, parent, split) {
 		return MigrationCut{}, nil, ErrMigrationDecision
 	}
@@ -75,7 +78,6 @@ func (s *CatalogStore) BuildMigrationSplitFenceAt(ctx context.Context, ts, commi
 
 func (s *CatalogStore) validMigrationSplit(ts, commitTS, version, target uint64, parent RouteDescriptor, split []byte) bool {
 	return s.AllowsRouteDescriptorV2Writes() && validFence(ts, version, target, parent) &&
-		parent.MinWriteTSExclusive == 0 && parent.MigrationJobID == 0 &&
 		commitTS > ts && commitTS != math.MaxUint64 &&
 		bytes.Compare(split, parent.Start) > 0 && (len(parent.End) == 0 || bytes.Compare(split, parent.End) < 0)
 }

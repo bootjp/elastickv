@@ -343,6 +343,9 @@ func stageV4SourcePreparation(ctx context.Context, st store.RaftControlMetadataS
 
 func (f *kvFSM) v4SourcePrepareBinding(ctx context.Context, st v4SourcePrepareStore, c V4SourcePrepareCommand) (V4SourcePreparation, error) {
 	var next V4SourcePreparation
+	if err := distribution.ValidateMigrationV4SourceExport(c.Cut.Source); err != nil {
+		return next, errors.Join(store.ErrMigrationOwnership, err)
+	}
 	if err := store.CheckV4ParticipantUndecided(ctx, st, c.Cut.JobID); err != nil {
 		return next, errors.WithStack(err)
 	}

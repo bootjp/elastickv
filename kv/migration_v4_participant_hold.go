@@ -130,6 +130,9 @@ func (f *kvFSM) applyV4ParticipantHold(ctx context.Context, payload []byte) any 
 }
 
 func (f *kvFSM) applyV4ParticipantHoldPhase(ctx context.Context, st v4ParticipantHoldStore, c V4ParticipantHoldCommand) any {
+	if err := distribution.ValidateMigrationV4SourceExport(c.Cut.Source); err != nil {
+		return errors.Join(store.ErrMigrationOwnership, err)
+	}
 	if err := store.CheckV4ParticipantUndecided(ctx, st, c.Cut.JobID); err != nil {
 		return v4ParticipantHoldApplyError(err)
 	}

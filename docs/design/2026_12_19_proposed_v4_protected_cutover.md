@@ -53,7 +53,9 @@ replica at a protected Recovery ReadIndex when the catalog leader is elsewhere.
 Each participant gets a separate recovery deadline. A participant records
 ABORT with the rollback, releases its history hold, and retires only that
 job's private staging and capacity. COMMIT publishes ownership and releases
-the hold in one Raft entry. The serving generation retains its own history. The
+the hold in one Raft entry. The serving generation retains its own history.
+An already promoted route is rejected before a new reservation or PREPARE
+until the source exporter can read that private generation. The
 two participants each earmark space for the terminal receipt when they
 acquire their history holds. Full PREPARE exchanges the earmark for the
 complete job allowance. The runner reconciles protected ABORT even when

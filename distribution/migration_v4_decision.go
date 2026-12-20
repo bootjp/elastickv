@@ -13,6 +13,7 @@ import (
 )
 
 var ErrMigrationDecision = errors.New("inconsistent V4 catalog decision")
+var ErrMigrationPromotedSource = errors.New("V4 export does not support an already promoted source")
 
 // MigrationCut binds a fenced child to both protected PREPARE records.
 // The digests identify the exact applied records (including lineage,
@@ -68,6 +69,15 @@ func (c MigrationCut) reservation() ([]byte, error) {
 	return append([]byte{1}, raw...), nil
 }
 
+// ValidateMigrationV4SourceExport rejects routes whose retained history includes
+// a private generation. The ordinary source scan cannot export that history.
+func ValidateMigrationV4SourceExport(route RouteDescriptor) error {
+	if route.MinWriteTSExclusive != 0 || route.MigrationJobID != 0 || route.StagedVisibilityActive {
+		return ErrMigrationPromotedSource
+	}
+	return nil
+}
+
 func validFence(ts, version, target uint64, active RouteDescriptor) bool {
 	return ts != 0 && version != 0 && version < math.MaxUint64-1 && target != 0 && target != active.GroupID &&
 		active.State == RouteStateActive && !active.StagedVisibilityActive
@@ -76,6 +86,9 @@ func validFence(ts, version, target uint64, active RouteDescriptor) bool {
 // BuildMigrationFenceAt reserves the next shared job number and fences
 // an existing child. Never publish this batch separately from its delta.
 func (s *CatalogStore) BuildMigrationFenceAt(ctx context.Context, ts, version, target uint64, active RouteDescriptor) (MigrationCut, []*store.KVPairMutation, error) {
+	if err := ValidateMigrationV4SourceExport(active); err != nil {
+		return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
+	}
 	if !validFence(ts, version, target, active) || !s.AllowsRouteDescriptorV2Writes() {
 		return MigrationCut{}, nil, ErrMigrationDecision
 	}
