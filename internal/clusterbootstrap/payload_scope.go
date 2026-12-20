@@ -51,7 +51,7 @@ func (d *BootstrapDomain) validatePlainProposalPayload(kind raftadmission.Kind, 
 }
 
 func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, payload []byte) error {
-	if matched, err := validateActivationOrLearnerCompletionScope(cluster, group, payload); matched {
+	if matched, err := validateProtectedMaintenanceScope(cluster, group, payload); matched {
 		return err
 	}
 	if expectedGroup, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
@@ -77,7 +77,10 @@ func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, pay
 	return bootstrapWitnessScope(cluster, group, command.Witness)
 }
 
-func validateActivationOrLearnerCompletionScope(cluster raftbootstrap.UUID, group uint64, payload []byte) (bool, error) {
+func validateProtectedMaintenanceScope(cluster raftbootstrap.UUID, group uint64, payload []byte) (bool, error) {
+	if witness, matched, err := kv.V4ParticipantPayloadScope(payload); matched {
+		return true, errors.Join(err, bootstrapWitnessScope(cluster, group, witness))
+	}
 	if id, matched, err := bootstrapMVCCActivationIdentity(payload); matched {
 		if err != nil || id.Group != group || id.Cluster != cluster {
 			return true, errors.Join(raftadmission.ErrClosed, err)

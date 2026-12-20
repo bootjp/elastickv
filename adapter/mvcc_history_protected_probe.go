@@ -51,6 +51,9 @@ func (i *Internal) requestMVCCHistoryReport(ctx context.Context, peer raftengine
 		return nil, err
 	}
 	if !scoped {
+		if i.mvccHistoryProbe == nil {
+			return nil, errors.WithStack(store.ErrNotSupported)
+		}
 		return i.mvccHistoryProbe(ctx, peer.Address, req)
 	}
 	if local, ok := i.leader.(interface{ MVCCHistoryReplica() uint64 }); ok && peer.ID == local.MVCCHistoryReplica() {

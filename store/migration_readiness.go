@@ -443,3 +443,140 @@ var _ MigrationTargetReadinessWriter = (*mvccStore)(nil)
 var _ MigrationTargetReadinessWriter = (*pebbleStore)(nil)
 var _ MigrationTargetReadinessRaftWriter = (*mvccStore)(nil)
 var _ MigrationTargetReadinessRaftWriter = (*pebbleStore)(nil)
+
+// MigrationReadinessForJob returns the guard from the current indexed view.
+func (s *pebbleStore) MigrationReadinessForJob(ctx context.Context, job uint64) (TargetStagedReadinessState, error) {
+	if err := ctx.Err(); err != nil {
+		return TargetStagedReadinessState{}, errors.WithStack(err)
+	}
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return TargetStagedReadinessState{}, err
+	}
+	var reader pebble.Reader = s.db
+	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
+		if scope.db != s.db {
+			return TargetStagedReadinessState{}, ErrRaftEntryStoreSwapped
+		}
+		reader = scope.batch
+	}
+	raw, closer, err := reader.Get(s.keys.meta(migrationReadyKey(job)))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return TargetStagedReadinessState{}, ErrKeyNotFound
+	}
+	if err != nil {
+		return TargetStagedReadinessState{}, errors.WithStack(err)
+	}
+	state, valid := decodeTargetStagedReadinessState(raw)
+	state = cloneTargetStagedReadinessState(state)
+	if err := closer.Close(); err != nil {
+		return TargetStagedReadinessState{}, errors.WithStack(err)
+	}
+	if !valid || state.JobID != job {
+		return TargetStagedReadinessState{}, errors.WithStack(ErrMigrationOwnership)
+	}
+	return state, nil
+}
+
+var ErrV4TxnLockScanBudget = errors.New("V4 source lock scan exceeded its legacy physical work limit")
+
+// ScanV4TxnLocks visits a bounded number of candidates, including invisible
+// rows. The local leader submits the resulting logical cursor to Raft.
+func (s *pebbleStore) ScanV4TxnLocks(ctx context.Context, start []byte, limit int) ([]*KVPair, []byte, error) {
+	if start == nil {
+		start = txnLockKeyPrefix
+	}
+	const maxTxnLockCandidates = 1024
+	if !bytes.HasPrefix(start, txnLockKeyPrefix) || limit <= 0 || limit > maxTxnLockCandidates {
+		return nil, nil, errors.WithStack(ErrMigrationOwnership)
+	}
+	var last []byte
+	// The legacy version-skip probe has a separate fixed bound per
+	// invocation. This budget also counts fallback iterator steps,
+	// interleaved exact lookups, and prefix recovery.
+	legacyWork := limit * scanVersionProbeLimit
+	rows, more, err := s.scanPageWithPhysicalLimit(ctx, pebbleScanOptions{
+		start: start, end: PrefixScanEnd(txnLockKeyPrefix), readTS: ^uint64(0),
+		limit: limit + 1, workLimit: limit, lastCandidate: &last, legacyWork: &legacyWork,
+	})
+	if err != nil || !more {
+		return rows, nil, err
+	}
+	if last == nil {
+		return nil, nil, errors.WithStack(ErrMigrationOwnership)
+	}
+	return rows, append(last, 0), nil
+}
+
+const (
+	maxV4ReadinessRecords    = 64
+	maxV4ReadinessFloorBytes = 4096
+	maxV4ReadinessRouteBytes = 1 << 20
+)
+
+// CheckV4MigrationReadinessBudget bounds callers that use legacy readiness
+// enumeration before publishing a protected participant record. Its callers
+// run under serialized Raft application.
+func (s *pebbleStore) CheckV4MigrationReadinessBudget(ctx context.Context, next *TargetStagedReadinessState) error {
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if !s.v4ReadinessCacheFits(next) {
+		return errors.WithStack(ErrMigrationOwnership)
+	}
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if err := s.requireOpenDBLocked(); err != nil {
+		return err
+	}
+	raw, closer, err := s.raftEntryReader(ctx).Get(s.keys.meta(migrationHLCFloorMetaKeyBytes))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer closer.Close()
+	return checkV4ReadinessFloorBudget(raw, next)
+}
+
+func checkV4ReadinessFloorBudget(raw []byte, next *TargetStagedReadinessState) error {
+	if len(raw) > maxV4ReadinessFloorBytes {
+		return errors.WithStack(ErrMigrationOwnership)
+	}
+	if next == nil {
+		return nil
+	}
+	floors, valid := decodeMigrationHLCFloors(raw)
+	if !valid {
+		return errors.New("corrupt migration HLC floor metadata")
+	}
+	floors[next.JobID] = max(floors[next.JobID], next.MinWriteTSExclusive)
+	if len(encodeMigrationHLCFloors(floors)) > maxV4ReadinessFloorBytes {
+		return errors.WithStack(ErrMigrationOwnership)
+	}
+	return nil
+}
+
+func (s *pebbleStore) v4ReadinessCacheFits(next *TargetStagedReadinessState) bool {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	count := len(s.migrationReadinessCache)
+	if count > maxV4ReadinessRecords {
+		return false
+	}
+	size := 0
+	for _, state := range s.migrationReadinessCache {
+		if next != nil && state.JobID == next.JobID {
+			count--
+			continue
+		}
+		size += len(state.RouteStart) + len(state.RouteEnd)
+	}
+	if next != nil {
+		count++
+		size += len(next.RouteStart) + len(next.RouteEnd)
+	}
+	return count <= maxV4ReadinessRecords && size <= maxV4ReadinessRouteBytes
+}

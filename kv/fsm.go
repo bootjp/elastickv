@@ -473,11 +473,8 @@ func (f *kvFSM) apply(data []byte) any {
 }
 
 func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
-	if raftengine.IsMigrationDrainPublicationFrame(data) {
-		return f.applyMigrationDrainPublication(ctx, data)
-	}
-	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
-		return f.applyRouteScopedMigrationActivation(ctx, data)
+	if response, matched := f.applyV4ControlFrame(ctx, data); matched {
+		return response
 	}
 	if raftengine.IsGenerationOnePhaseFrame(data) {
 		return f.applyGenerationOnePhaseFrame(ctx, data)
@@ -3642,4 +3639,20 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 		}
 	}
 	return out, nil
+}
+
+func (f *kvFSM) applyV4ControlFrame(ctx context.Context, data []byte) (any, bool) {
+	if bytes.HasPrefix(data, []byte(v4ParticipantHoldFrame)) {
+		return f.applyV4ParticipantHold(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(v4SourcePrepareFrame)) {
+		return f.applyV4SourcePrepare(ctx, data), true
+	}
+	if raftengine.IsMigrationDrainPublicationFrame(data) {
+		return f.applyMigrationDrainPublication(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return f.applyRouteScopedMigrationActivation(ctx, data), true
+	}
+	return nil, false
 }

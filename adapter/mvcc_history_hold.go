@@ -75,7 +75,7 @@ func (i *Internal) confirmOrReleaseMVCCHistoryHold(ctx context.Context, request 
 		return nil, err
 	}
 	request.Hold.ConfigurationIndex = conf.Index
-	hold, err := i.startOrReadMVCCHistoryHold(ctx, reader, request)
+	hold, err := startOrReadMVCCHistoryHold(ctx, reader, request, i.proposeMVCCHistoryHold)
 	if err != nil {
 		return nil, err
 	}
@@ -107,15 +107,17 @@ func (i *Internal) mvccHistoryConfiguration() (raftengine.NativeConfiguration, e
 	return conf, nil
 }
 
-func (i *Internal) startOrReadMVCCHistoryHold(ctx context.Context, reader store.MVCCHistoryRetainer,
-	request MVCCHistoryHoldRequest,
+type proposeHistoryHold func(context.Context, kv.MVCCHistoryHoldCommand) error
+
+func startOrReadMVCCHistoryHold(ctx context.Context, reader store.MVCCHistoryRetainer,
+	request MVCCHistoryHoldRequest, propose proposeHistoryHold,
 ) (store.MVCCHistoryHold, error) {
 	hold, _, present, err := reader.ReadMVCCHistoryHold(ctx)
 	if err != nil {
 		return hold, errors.WithStack(err)
 	}
 	if !present && !request.Release {
-		if err := i.proposeMVCCHistoryHold(ctx, kv.MVCCHistoryHoldCommand{Hold: request.Hold, Phase: store.MVCCHistoryPrepare}); err != nil {
+		if err := propose(ctx, kv.MVCCHistoryHoldCommand{Hold: request.Hold, Phase: store.MVCCHistoryPrepare}); err != nil {
 			return hold, err
 		}
 		hold, _, present, err = reader.ReadMVCCHistoryHold(ctx)
@@ -137,20 +139,17 @@ func (i *Internal) startOrReadMVCCHistoryHold(ctx context.Context, reader store.
 func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.NativeConfiguration,
 	hold store.MVCCHistoryHold, oldest uint64,
 ) (store.MVCCHistoryHold, error) {
+	return i.agreeMVCCHistoryFloor(ctx, conf, hold, oldest, i.proposeMVCCHistoryHold, true)
+}
+
+func (i *Internal) agreeMVCCHistoryFloor(ctx context.Context, conf raftengine.NativeConfiguration,
+	hold store.MVCCHistoryHold, oldest uint64, propose proposeHistoryHold, releaseOnFailure bool,
+) (store.MVCCHistoryHold, error) {
 	if hold.Floor == 0 {
-		acks, err := i.collectMVCCHistoryReports(ctx, conf, hold, 0)
+		var err error
+		hold, err = i.prepareMVCCHistoryFloor(ctx, conf, hold, oldest, propose, releaseOnFailure)
 		if err != nil {
 			return hold, err
-		}
-		hold.Floor = 1
-		for _, ack := range acks {
-			hold.Floor = max(hold.Floor, ack.Watermarks.Pending, ack.Watermarks.Committed)
-		}
-		if err := i.confirmPreparedMVCCHistoryFloor(ctx, conf, hold, oldest, acks); err != nil {
-			prepared := hold
-			prepared.Floor = 0
-			return hold, errors.Join(err, i.proposeMVCCHistoryHold(ctx,
-				kv.MVCCHistoryHoldCommand{Hold: prepared, Phase: store.MVCCHistoryRelease}))
 		}
 	}
 	if hold.Floor > oldest {
@@ -168,8 +167,30 @@ func (i *Internal) confirmMVCCHistoryFloor(ctx context.Context, conf raftengine.
 	return hold, nil
 }
 
+func (i *Internal) prepareMVCCHistoryFloor(ctx context.Context, conf raftengine.NativeConfiguration,
+	hold store.MVCCHistoryHold, oldest uint64, propose proposeHistoryHold, releaseOnFailure bool,
+) (store.MVCCHistoryHold, error) {
+	acks, err := i.collectMVCCHistoryReports(ctx, conf, hold, 0)
+	if err != nil {
+		return hold, err
+	}
+	hold.Floor = 1
+	for _, ack := range acks {
+		hold.Floor = max(hold.Floor, ack.Watermarks.Pending, ack.Watermarks.Committed)
+	}
+	if err := i.confirmPreparedMVCCHistoryFloor(ctx, conf, hold, oldest, acks, propose); err != nil {
+		if releaseOnFailure {
+			prepared := hold
+			prepared.Floor = 0
+			err = errors.Join(err, propose(ctx, kv.MVCCHistoryHoldCommand{Hold: prepared, Phase: store.MVCCHistoryRelease}))
+		}
+		return hold, err
+	}
+	return hold, nil
+}
+
 func (i *Internal) confirmPreparedMVCCHistoryFloor(ctx context.Context, conf raftengine.NativeConfiguration,
-	hold store.MVCCHistoryHold, oldest uint64, acks []kv.MVCCHistoryAcknowledgment,
+	hold store.MVCCHistoryHold, oldest uint64, acks []kv.MVCCHistoryAcknowledgment, propose proposeHistoryHold,
 ) error {
 	if hold.Floor > oldest {
 		return errors.WithStack(store.ErrStaleMVCCHistoryHold)
@@ -181,7 +202,7 @@ func (i *Internal) confirmPreparedMVCCHistoryFloor(ctx context.Context, conf raf
 			return err
 		}
 	}
-	return i.proposeMVCCHistoryHold(ctx, kv.MVCCHistoryHoldCommand{
+	return propose(ctx, kv.MVCCHistoryHoldCommand{
 		Hold: hold, Phase: store.MVCCHistoryConfirm, OldestRequiredTS: oldest, Acknowledgments: acks,
 	})
 }
@@ -191,10 +212,18 @@ func (i *Internal) proposeMVCCHistoryHold(ctx context.Context, command kv.MVCCHi
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	return i.applyHistoryHoldPayload(ctx, payload)
+}
+
+func (i *Internal) applyHistoryHoldPayload(ctx context.Context, payload []byte) error {
 	response, err := i.proposeMigrationCommand(ctx, payload, "MVCC history hold")
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	return historyHoldApplyResult(response)
+}
+
+func historyHoldApplyResult(response any) error {
 	if err, ok := response.(error); ok {
 		return errors.WithStack(err)
 	}

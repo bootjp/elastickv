@@ -26,10 +26,15 @@ group. Groups outside the configured catalog authority require scoped
 ownership evidence for CAS and versioned reads. Initial fixed-CAS activation
 continues to use the single-group path.
 
-The split RPC still uses the legacy migration workflow. The protected catalog
-proposer, independent participant PREPARE, source export checkpoints, the V4
-transfer service, target ownership publication, and the recovery runner must
-be connected before the protected cross-group split is available.
+The protected proposer can reserve a range and recover the reservation
+using the same operation and job identity. Each participant can confirm a
+local history hold through its Raft group. The source can fence reads and
+writes and record a durable cut after a bounded lock scan.
+
+The split RPC still uses the legacy migration workflow. Protected
+cross-group split requires whole-job capacity reservation, independent
+participant PREPARE receipts, source export checkpoints, the V4 transfer
+service, target ownership publication and a recovery runner.
 
 ## Invariants
 

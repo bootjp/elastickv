@@ -164,12 +164,19 @@ func v4CatalogTestDecision(t *testing.T, cut distribution.MigrationCut, at uint6
 
 func newV4CatalogFSM(t *testing.T) (*kvFSM, store.MVCCStore) {
 	t.Helper()
+	return newV4ParticipantFSM(t, guardedNewPolicy())
+}
+
+func newV4ParticipantFSM(t *testing.T, policy raftbootstrap.PolicyRecord) (*kvFSM, store.MVCCStore) {
+	t.Helper()
 	ctx := t.Context()
 	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	f := newGuardedApplyFSM(t, st)
-	policy := guardedNewPolicy()
+	machine := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, policy.Identity.Group),
+		WithRaftBootstrapIdentity(policy.Identity.Cluster, policy.Identity.Group))
+	f, ok := machine.(*kvFSM)
+	require.True(t, ok)
 	catalog := distribution.NewCatalogStore(st, distribution.WithCatalogRouteDescriptorV2Writes(true))
 	_, err = catalog.Save(ctx, 0, []distribution.RouteDescriptor{{RouteID: 1, GroupID: policy.Identity.Group, State: distribution.RouteStateActive}})
 	require.NoError(t, err)

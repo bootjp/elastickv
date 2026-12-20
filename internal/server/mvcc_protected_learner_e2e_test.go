@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -79,12 +82,12 @@ func setLearnerTestActivationArtifact(t *testing.T, dir string, payload []byte, 
 func installLearnerTestTrust(t *testing.T, artifacts string, source, candidate *multiEnablementIdentity, manifest raftbootstrap.BaselineManifest) mvccActivationTrust {
 	t.Helper()
 	sourceKey, candidateKey := learnerTestSigningKey(t, source), learnerTestSigningKey(t, candidate)
-	trust := mvccActivationTrust{Group: 1, Lineage: source.config.Local.Cluster,
+	trust := mvccActivationTrust{Group: manifest.Identity.Group, Lineage: source.config.Local.Cluster,
 		Members: map[uint64][]byte{source.raw.Local: sourceKey[ed25519.SeedSize:], candidate.raw.Local: candidateKey[ed25519.SeedSize:]}}
-	writeMVCCActivationTestJSON(t, artifacts, "group-1.trust.json", trust)
+	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.trust.json", trust.Group), trust)
 	baseline, err := raftbootstrap.MarshalBaselineManifest(manifest)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(artifacts, "group-1.baseline"), baseline, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(artifacts, fmt.Sprintf("group-%d.baseline", trust.Group)), baseline, 0o600))
 	t.Setenv(mvccActivationDirEnv, artifacts)
 	t.Setenv(mvccProtectedBaselineDirEnv, artifacts)
 	return trust
@@ -102,7 +105,7 @@ func publishLearnerTestMVCCActivation(t *testing.T, source *enablementProtectedN
 	key, ok := source.runtime.BootstrapPeerConfig.ServerTLS.Certificates[0].PrivateKey.(ed25519.PrivateKey)
 	require.True(t, ok)
 	require.NoError(t, trust.addApproval(&cmd, source.runtime.BootstrapPeerConfig.Local.Member, key))
-	writeMVCCActivationTestJSON(t, artifacts, "group-1.request.json", cmd)
+	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.request.json", trust.Group), cmd)
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
 	defer cancel()
 	require.NoError(t, watchMVCCActivation(ctx, source.runtime, source.runtime.Engine, artifacts))
@@ -235,12 +238,181 @@ func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
 	publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
 	enableScopedActivationTestFences(t, node)
 	testCommitScopedDrainActivation(t, node, trust, artifacts)
+	hold := testConfirmProtectedHistory(t, node, nativeHistoryTestCut())
 	node.close()
 	restarted := enablementStartProtected(t, base, source.configDir, group)
 	applied := restarted.runtime.Engine.Status().AppliedIndex
 	policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), restarted.runtime.Store, manifest.Identity, applied)
 	require.NoError(t, err)
 	require.Equal(t, raftbootstrap.PolicyRouteVersion, policy.Version)
+	retainer, ok := restarted.runtime.Store.(store.MVCCHistoryRetainer)
+	require.True(t, ok)
+	recovered, _, present, err := retainer.ReadMVCCHistoryHold(t.Context())
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, hold, recovered)
+}
+
+func nativeHistoryTestCut() distribution.MigrationCut {
+	return distribution.MigrationCut{JobID: 1, Version: 2, TargetGroup: 2,
+		Source: distribution.RouteDescriptor{RouteID: 3, GroupID: 1, State: distribution.RouteStateWriteFenced, Start: []byte("m")}}
+}
+
+func testConfirmProtectedHistory(t *testing.T, node *enablementProtectedNode, cut distribution.MigrationCut) store.MVCCHistoryHold {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	internal := nativeV4HistoryTestInternal(node.runtime)
+	hold, err := internal.PrepareV4MigrationHistory(ctx, cut, ^uint64(0), node.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Positive(t, hold.PrepareIndex)
+	require.Positive(t, hold.Floor)
+	retry, err := internal.PrepareV4MigrationHistory(ctx, cut, ^uint64(0), node.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Equal(t, hold, retry)
+	return hold
+}
+
+func nativeV4HistoryTestInternal(rt *clusterbootstrap.GroupRuntime) *adapter.Internal {
+	return adapter.NewInternalWithEngine(nil, rt.Engine, nil, nil,
+		adapter.WithInternalStore(rt.Store), adapter.WithInternalMigrationProposer(rt.Engine),
+		adapter.WithInternalMigrationExportRouting(rt.Spec.ID, nil))
+}
+
+func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *testing.T) {
+	artifacts := t.TempDir()
+	first := stageTestV4HistoryParticipant(t, artifacts, 1)
+	second := stageTestV4HistoryParticipant(t, artifacts, 2)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
+	source := first()
+	target := second()
+	cut := testReserveV4NativeCatalog(t, source, target.runtime.Spec.ID)
+	sourceHold := testConfirmProtectedHistory(t, source, cut)
+	targetHold := testConfirmProtectedHistory(t, target, cut)
+	require.Equal(t, cut.Source.GroupID, sourceHold.Source.SourceGroupID)
+	require.Equal(t, cut.TargetGroup, targetHold.Source.SourceGroupID)
+	require.NotEqual(t, sourceHold.Source.Lineage, targetHold.Source.Lineage)
+	targetWatermark := testV4TargetWatermark(t, target)
+	internal := nativeV4HistoryTestInternal(source.runtime)
+	frozen, err := internal.AdvanceV4SourcePreparation(t.Context(), cut, targetWatermark, source.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Positive(t, frozen.Frozen.Index)
+	require.Zero(t, frozen.CutEntry.Index)
+	prepared, err := internal.AdvanceV4SourcePreparation(t.Context(), cut, targetWatermark, source.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Greater(t, prepared.CutEntry.Index, frozen.Frozen.Index)
+	require.GreaterOrEqual(t, prepared.FenceTS, targetWatermark)
+}
+
+func testV4TargetWatermark(t *testing.T, target *enablementProtectedNode) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	rt := target.runtime
+	admitted, finish, err := target.domain.OperationAdmission(ctx, rt.Spec.ID, kv.AdmissionMaintenance)
+	require.NoError(t, err)
+	_, err = rt.Engine.LinearizableRead(admitted)
+	err = finish(err)
+	require.NoError(t, err)
+	return rt.Store.LastCommitTS()
+}
+
+func testReserveV4NativeCatalog(t *testing.T, source *enablementProtectedNode, targetGroup uint64) distribution.MigrationCut {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	rt := source.runtime
+	source.domain.ConfigureProtectedMigrationCatalog(rt.Spec.ID)
+	catalog := distribution.NewCatalogStore(rt.Store)
+	snapshot, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.Len(t, snapshot.Routes, 1)
+	parent := snapshot.Routes[0]
+	digest, err := distribution.OwnershipPartitionDescriptorHash(parent)
+	require.NoError(t, err)
+	engine, ok := rt.Engine.(raftengine.TermFencedProposer)
+	require.True(t, ok)
+	intent := kv.MigrationV4CatalogCommand{ExpectedVersion: snapshot.Version, CatalogRouteID: parent.RouteID,
+		CommitTS: snapshot.ReadTS + 1, ParentRouteID: parent.RouteID, ParentDigest: [32]byte(digest),
+		TargetGroupID: targetGroup, SplitKey: []byte("m")}
+	operation := raftbootstrap.OperationID{1}
+	cut, err := proposeV4CatalogReservation(ctx, rt, engine, intent, operation, 1)
+	require.NoError(t, err)
+	recovered, err := proposeV4CatalogReservation(ctx, rt, engine, intent, operation, 1)
+	require.NoError(t, err)
+	require.Equal(t, cut, recovered)
+	return cut
+}
+
+func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64) func() *enablementProtectedNode {
+	t.Helper()
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	base := t.TempDir()
+	identities := multiEnablementIdentities(t, base)
+	source := identities[0]
+	source.raw.Members = slices.Clone(source.raw.Members)
+	for index := range source.raw.Members {
+		source.raw.Members[index].Groups = []uint64{groupID}
+	}
+	group := noderuntime.GroupSpec{ID: groupID, Address: source.address}
+	source.dir = enablementLegacyCut(t, base, group, func(st store.MVCCStore) {
+		// Provision the allocator before the signed baseline. The protected
+		// reservation, holds, fence and cut then use native Raft proposals.
+		require.NoError(t, st.PutAt(t.Context(), distribution.CatalogNextSplitJobIDKey(),
+			distribution.EncodeCatalogNextSplitJobID(1), st.LastCommitTS()+1, 0))
+	})
+	configPath := filepath.Join(source.configDir, fmt.Sprintf("group-%d.json", groupID))
+	writeMVCCActivationTestJSON(t, source.configDir, filepath.Base(configPath), source.raw)
+	cfg, err := clusterbootstrap.LoadBootstrapPeerConfig(configPath)
+	require.NoError(t, err)
+	source.config = cfg
+	manifest := enablementSignedBaseline(t, source.dir, cfg, group)
+	signer := *cfg
+	signer.Provisions = cfg.Provisions[:1]
+	baseline := enablementMigrateAndCertify(t, source.dir, &signer, manifest)
+	source.raw.ActivationFile = filepath.Join(source.configDir, "activation.bin")
+	require.NoError(t, os.WriteFile(source.raw.ActivationFile, baseline, 0o600))
+	writeMVCCActivationTestJSON(t, source.configDir, filepath.Base(configPath), source.raw)
+	enablementStartProtected(t, base, source.configDir, group).close()
+	trust := installLearnerTestTrust(t, artifacts, source, identities[1], manifest)
+	return func() *enablementProtectedNode {
+		node := enablementStartProtected(t, base, source.configDir, group)
+		publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
+		enableScopedActivationTestFences(t, node)
+		publishTestV4HistoryActivation(t, node, trust)
+		return node
+	}
+}
+
+func publishTestV4HistoryActivation(t *testing.T, node *enablementProtectedNode, trust mvccActivationTrust) {
+	t.Helper()
+	rt := node.runtime
+	st, ok := rt.Store.(scopedMigrationActivationStore)
+	require.True(t, ok)
+	reader, ok := rt.Engine.(scopedMigrationNativeConfiguration)
+	require.True(t, ok)
+	key, ok := rt.BootstrapPeerConfig.ServerTLS.Certificates[0].PrivateKey.(ed25519.PrivateKey)
+	require.True(t, ok)
+	member := rt.BootstrapPeerConfig.Local.Member
+	var attempt kv.MigrationDrainPublication
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, err := store.ReadRouteActivationRecord(ctx, st)
+		if err == nil {
+			return
+		}
+		require.ErrorIs(collect, err, store.ErrKeyNotFound)
+		conf, _, ready := reader.NativeConfigurationSnapshot()
+		require.True(collect, ready)
+		cut, err := scopedMigrationProposalCut(st, rt.Engine)
+		require.NoError(collect, err)
+		if attempt.Inventory.Index == 0 || (cut != attempt.Inventory.Index && cut != attempt.Inventory.Index-1) {
+			attempt = signedScopedActivationTestArtifact(t, ctx, st, conf, trust, key, member, cut+1)
+		}
+		require.NoError(collect, proposeScopedMigrationActivation(ctx, rt, rt.Engine, st, rt.Engine, &trust, attempt))
+	}, enablementE2EWait, 50*time.Millisecond)
+	require.Eventually(t, rt.PublicReady, enablementE2EWait, 20*time.Millisecond)
 }
 
 func enableScopedActivationTestFences(t *testing.T, node *enablementProtectedNode) {
@@ -314,7 +486,7 @@ func testCommitScopedDrainActivation(t *testing.T, node *enablementProtectedNode
 	applied, err = scopedMigrationProposalCut(st, rt.Engine)
 	require.NoError(t, err)
 	p := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
-	writeMVCCActivationTestJSON(t, artifacts, "group-1.route-request.json", p)
+	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.route-request.json", trust.Group), p)
 	require.NoError(t, watchScopedMigrationActivation(ctx, rt, rt.Engine, artifacts))
 	record, err := store.ReadRouteActivationRecord(ctx, st)
 	require.NoError(t, err)

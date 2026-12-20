@@ -391,3 +391,12 @@ func (s *CatalogStore) migrationRouteBatch(ctx context.Context, ts, version uint
 		&store.KVPairMutation{Op: store.OpTypePut, Key: key, Value: encoded},
 		&store.KVPairMutation{Op: store.OpTypePut, Key: CatalogVersionKey(), Value: EncodeCatalogVersion(delta.Version)}), nil
 }
+
+// ReservationDigest identifies the original fenced route and its attempt.
+func (c MigrationCut) ReservationDigest() ([sha256.Size]byte, error) {
+	raw, err := c.reservation()
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(raw), nil
+}

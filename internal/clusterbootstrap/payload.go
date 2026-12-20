@@ -386,6 +386,9 @@ func bootstrapAdmissionKnownValue(field protoreflect.FieldDescriptor, value prot
 }
 
 func validateMaintenancePayload(payload []byte) error {
+	if _, matched, err := kv.V4ParticipantPayloadScope(payload); matched {
+		return errors.WithStack(err)
+	}
 	if kv.IsTxnAttemptActivation(payload) {
 		return nil
 	}

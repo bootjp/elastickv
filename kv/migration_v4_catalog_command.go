@@ -92,12 +92,35 @@ func v4NativeCatalogConfigurationMatches(native raftengine.NativeConfiguration, 
 	return stableMigrationConfiguration(native) && VerifyAppliedBootstrapConfiguration(native, expected) == nil
 }
 
+func v4CatalogOperationKey(id raftbootstrap.OperationID) []byte {
+	return append([]byte(store.RaftControlReceiptKeyPrefix+"v4-catalog-operation/"), id[:]...)
+}
+
+// VerifyV4CatalogOperation reads the immutable effect receipt after the
+// caller has obtained an applied catalog barrier.
+func VerifyV4CatalogOperation(ctx context.Context, st store.RaftControlMetadataStore,
+	id raftbootstrap.OperationID, inner []byte,
+) (bool, error) {
+	raw, err := st.ReadRaftControlMetadata(ctx, v4CatalogOperationKey(id))
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	digest := sha256.Sum256(inner)
+	if !bytes.Equal(raw, digest[:]) {
+		return false, errors.WithStack(ErrGuardedBootstrapReceiptConflict)
+	}
+	return true, nil
+}
+
 func (f *kvFSM) applyMigrationV4CatalogIntent(ctx context.Context, policy raftbootstrap.PolicyRecord, inner []byte, receipt *raftbootstrap.GuardedReceipt) error {
 	metadata, ok := f.store.(store.RaftControlMetadataStore)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
-	key := append([]byte(store.RaftControlReceiptKeyPrefix+"v4-catalog-operation/"), receipt.OperationID[:]...)
+	key := v4CatalogOperationKey(receipt.OperationID)
 	digest := sha256.Sum256(inner)
 	prior, err := metadata.ReadRaftControlMetadata(ctx, key)
 	switch {
