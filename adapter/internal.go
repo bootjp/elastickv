@@ -203,6 +203,7 @@ type Internal struct {
 	migrationPromoteGate            func(context.Context) error
 	migrationCleanupGate            func(context.Context) error
 	mvccHistoryProbe                mvccHistoryPeerProbe
+	protectedMVCCHistoryProbe       mvccHistoryPeerProbe
 	mvccLearnerCompletionVerifier   func(context.Context, raftengine.LearnerSnapshotCompletion) error
 	mvccLearnerCompletionMu         sync.Mutex
 	migrationOwnershipReady         func() bool

@@ -234,7 +234,7 @@ func (i *Internal) fetchMVCCHistoryReport(ctx context.Context, member raftengine
 ) (kv.MVCCHistoryAcknowledgment, error) {
 	attempt, cancel := context.WithTimeout(ctx, namespaceProbeTimeout)
 	defer cancel()
-	resp, err := i.mvccHistoryProbe(attempt, member.Address, &pb.ProbeMigrationStateRequest{
+	resp, err := i.requestMVCCHistoryReport(attempt, member, &pb.ProbeMigrationStateRequest{
 		JobId: hold.Source.JobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD, MvccHistoryHold: body,
 		ReadDrainMinTs: floor,
 	})
@@ -262,6 +262,15 @@ func (i *Internal) probeMVCCHistoryHold(ctx context.Context, req *pb.ProbeMigrat
 	if err := json.Unmarshal(req.GetMvccHistoryHold(), &want); err != nil {
 		return nil, errors.Join(kv.ErrInvalidRequest, err)
 	}
+	if err := i.authorizeMVCCHistoryProbe(ctx, req); err != nil {
+		return nil, err
+	}
+	return i.probeMVCCHistoryHoldState(ctx, req, want)
+}
+
+func (i *Internal) probeMVCCHistoryHoldState(ctx context.Context, req *pb.ProbeMigrationStateRequest,
+	want store.MVCCHistoryHold,
+) (*pb.ProbeMigrationStateResponse, error) {
 	reader, canRead := i.store.(store.MVCCHistoryRetainer)
 	replica, identified := i.leader.(interface{ MVCCHistoryReplica() uint64 })
 	if !canRead || !identified {

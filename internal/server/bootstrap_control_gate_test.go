@@ -72,8 +72,16 @@ type bootstrapGateService struct {
 	pb.UnimplementedDistributionServer
 	pb.UnimplementedInternalServer
 	pb.UnimplementedEncryptionAdminServer
-	calls  atomic.Int64
-	action func(context.Context) error
+	calls        atomic.Int64
+	action       func(context.Context) error
+	historyProbe func(context.Context, *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error)
+}
+
+func (s *bootstrapGateService) ProbeMigrationState(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+	if s.historyProbe == nil {
+		return s.UnimplementedInternalServer.ProbeMigrationState(ctx, req)
+	}
+	return s.historyProbe(ctx, req)
 }
 
 func (s *bootstrapGateService) RegisterEncryptionWriter(ctx context.Context, _ *pb.RegisterEncryptionWriterRequest) (*pb.RegisterEncryptionWriterResponse, error) {

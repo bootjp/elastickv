@@ -83,6 +83,16 @@ func raftRuntimeServerOptions(transport []grpc.ServerOption, auth nodeauth.Admin
 // Group 0 runs TSOStateMachine, whose Apply halts on the KV tags
 // TransactionManager.Commit emits, so a forwarded PUT reaching its Internal
 // server would stop group-0 apply and all centralized timestamp issuance.
+func protectedHistoryInternalOptions(rt *clusterbootstrap.GroupRuntime, token string) []adapter.InternalOption {
+	network := rt.BootstrapNetwork
+	if network == nil || network.Control == nil || token == "" {
+		return nil
+	}
+	return []adapter.InternalOption{adapter.WithProtectedMVCCHistoryProbe(func(ctx context.Context, address string, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+		return network.Control.ProbeMigrationHistory(ctx, rt.Spec.ID, address, token, req)
+	})}
+}
+
 func startRaftServers(
 	ctx context.Context,
 	lc *net.ListenConfig,
@@ -145,6 +155,7 @@ func startRaftServers(
 		internalOpts = append(internalOpts, adapter.WithInternalCASForwardRouting(rt.Spec.ID, shardStore.CheckVersionCASForwardRoute))
 		internalOpts = append(internalOpts, clusterbootstrap.BootstrapInternalPolicyOptions(rt, proposerForGroup(rt, shardGroups))...)
 		internalOpts = append(internalOpts, ttlInlineInternalOptions(rt)...)
+		internalOpts = append(internalOpts, protectedHistoryInternalOptions(rt, adminGRPCOpts.MigrationToken)...)
 		internalOpts = append(internalOpts, dedicatedTimestampCutoverOptions(shardGroups)...)
 		internalOpts = append(internalOpts, adapter.WithInternalMigrationOwnershipReady(func() bool {
 			return adapter.MigrationOwnershipRuntimeReady(trx, shardStore, distServer, rt.Spec.ID, clusterbootstrap.RuntimeCore(rt).SnapshotEngine(), adminGRPCOpts.MigrationReady)
