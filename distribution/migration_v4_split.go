@@ -3,6 +3,7 @@ package distribution
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 
 	"github.com/bootjp/elastickv/store"
@@ -33,7 +34,7 @@ func (s *CatalogStore) checkV4AllocationMetadata(ctx context.Context, ts uint64)
 	if err != nil {
 		return err
 	}
-	job, err := s.nextSplitJobIDAt(ctx, ts)
+	job, err := s.NextProtectedMigrationV4JobID(ctx, ts)
 	if err != nil {
 		return err
 	}
@@ -41,6 +42,40 @@ func (s *CatalogStore) checkV4AllocationMetadata(ctx context.Context, ts uint64)
 		return ErrMigrationApplyBudget
 	}
 	return nil
+}
+
+// NextProtectedMigrationV4JobID resolves the durable allocator. A catalog
+// with no allocator and no job records can atomically allocate its first job.
+// Never reconstruct an old allocator by walking live jobs or job history.
+func (s *CatalogStore) NextProtectedMigrationV4JobID(ctx context.Context, ts uint64) (uint64, error) {
+	id, err := s.nextSplitJobIDAt(ctx, ts)
+	if err != nil {
+		return 0, err
+	}
+	if id != 0 {
+		if id > store.MaxV4JobID {
+			return 0, ErrMigrationApplyBudget
+		}
+		return id, nil
+	}
+	scanner, ok := s.store.(interface {
+		ScanAtPhysicalLimit(context.Context, []byte, []byte, int, int, uint64) ([]*store.KVPair, bool, error)
+	})
+	if !ok {
+		return 0, ErrMigrationApplyBudget
+	}
+	const freshAllocatorPhysicalLimit = 64
+	for _, prefix := range []string{catalogSplitJobPrefix, catalogSplitJobHistoryPrefix, catalogV4ReservationPrefix} {
+		start := []byte(prefix)
+		rows, limited, err := scanner.ScanAtPhysicalLimit(ctx, start, prefixScanEnd(start), 1, freshAllocatorPhysicalLimit, ts)
+		if err != nil {
+			return 0, errors.WithStack(err)
+		}
+		if limited || len(rows) != 0 {
+			return 0, ErrMigrationApplyBudget
+		}
+	}
+	return 1, nil
 }
 
 // BuildMigrationSplitFenceAt replaces a baseline route with two children and
@@ -120,4 +155,46 @@ func (s *CatalogStore) migrationSplitBatch(ctx context.Context, ts, version, par
 	return append(ops,
 		&store.KVPairMutation{Op: store.OpTypePut, Key: CatalogVersionKey(), Value: EncodeCatalogVersion(delta.Version)},
 		&store.KVPairMutation{Op: store.OpTypePut, Key: CatalogNextRouteIDKey(), Value: EncodeCatalogNextRouteID(right.RouteID + 1)}), nil
+}
+
+// ScanPendingMigrationV4At reads one bounded reservation page at a catalog
+// barrier. The cursor advances over terminal jobs too, so an empty pending
+// page only ends the scan when next is zero.
+func (s *CatalogStore) ScanPendingMigrationV4At(ctx context.Context, ts, after uint64) (pending []MigrationCut, next uint64, err error) {
+	rows, err := s.scanV4JobRows(ctx, catalogV4ReservationPrefix, ts, after)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, row := range rows {
+		next = binary.BigEndian.Uint64(row.Key[len(catalogV4ReservationPrefix):])
+		cut, undecided, err := s.pendingMigrationV4At(ctx, next, ts, row.Value)
+		if err != nil {
+			return nil, 0, err
+		}
+		if undecided {
+			pending = append(pending, cut)
+		}
+	}
+	return pending, next, nil
+}
+
+func (s *CatalogStore) pendingMigrationV4At(ctx context.Context, job, ts uint64, raw []byte) (MigrationCut, bool, error) {
+	var empty MigrationCut
+	if _, committed, err := s.MigrationDecisionAt(ctx, job, ts); err != nil || committed {
+		return empty, false, err
+	}
+	if _, aborted, err := s.MigrationAbortAt(ctx, job, ts); err != nil || aborted {
+		return empty, false, err
+	}
+	cut, err := decodeReservation(job, raw)
+	if err != nil {
+		return empty, false, err
+	}
+	if err := s.checkCurrentRoute(ctx, ts, cut.Source, cut.Version); err != nil {
+		return empty, false, err
+	}
+	if err := s.sameRouteWrite(ctx, ts, cut.Source, reservationKey(job)); err != nil {
+		return empty, false, err
+	}
+	return cut, true, nil
 }

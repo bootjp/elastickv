@@ -14,10 +14,11 @@ is rejected.
 The protected catalog FSM can apply one guarded reservation that splits a
 baseline route and marks the right child write-fenced in the catalog. A guarded
 ABORT restores the source route while keeping the split boundaries. Protected
-apply requires allocated route and job counters so legacy catalog
-reconstruction stays off the apply path. The reservation does not attest to
-a fence or history hold on a participant.
-The source store can install a
+apply requires an allocated route counter. A fresh catalog can allocate its
+first job when bounded physical probes find no retained job records. A
+missing allocator on a catalog with job records requires repair before a
+new reservation. The reservation precedes each participant's fence and
+history hold. The source store can install a
 non-owner certificate in the same batch as an authenticated COMMIT while
 retaining the original rows.
 
@@ -43,20 +44,28 @@ the plan, and prepares the target. It transfers all sealed brackets through
 TLS RPC into the target Raft log and commits the catalog route change. It
 restarts the target between catalog COMMIT and local publication, then
 verifies the source non-owner and reads the transferred version through the
-target generation. The fixture supplies the protected
-participant resolution and catalog controller. The production split RPC still
-uses the legacy workflow. The authenticated AbandonSplitJob RPC can commit
-a V4 ABORT for an existing protected reservation. On each tick the existing
-runner scans bounded pages of ABORT and COMMIT decisions and replays them to
+target generation. In fixed ownership mode, the authenticated
+`StartSplitMigration` RPC reserves the split through the guarded catalog
+lane. The existing runner reads one bounded reservation page, acquires the
+participants' history holds in group ID order, and advances their Raft
+PREPAREs. It reaches remote participant leaders through activated sessions
+between catalog Raft peers. The `MigrationV4` receiver resolves each
+checkpoint from independently applied source state before proposing it to
+target Raft. The catalog publishes COMMIT after both participants report
+matching terminal seals.
+
+The authenticated `AbandonSplitJob` RPC can commit a V4 ABORT. A definitive
+capacity rejection or an applied target watermark beyond the frozen source
+fence also selects a guarded ABORT. Ambiguous outcomes leave the reservation
+available for recovery. On each tick the existing runner scans bounded pages
+of ABORT and COMMIT decisions and replays them to
 participants for which it hosts the Raft leader. The node can read its catalog
 replica at a protected Recovery ReadIndex when the catalog leader is elsewhere.
 Each participant gets a separate recovery deadline. A participant records
 ABORT with the rollback, releases its history hold, and retires only that
 job's private staging and capacity. COMMIT publishes ownership and releases
 the hold in one Raft entry. The serving generation retains its own history.
-An already promoted route is rejected before a new reservation or PREPARE
-until the source exporter can read that private generation. The
-two participants each earmark space for the terminal receipt when they
+The two participants each earmark space for the terminal receipt when they
 acquire their history holds. Full PREPARE exchanges the earmark for the
 complete job allowance. The runner reconciles protected ABORT even when
 legacy migration opcodes are disabled. Resolve outstanding pre-release V4
@@ -64,8 +73,18 @@ jobs before upgrading their participant stores. This includes jobs with only
 an acquired history hold, since the old hold format did not earmark an ABORT
 receipt, and jobs with legacy PREPARE balances, which lack the original
 allowances required to refund quota.
-Remote participant dispatch still requires protected RPC authorization and
-runtime wiring before enabling V4 splits.
+Start and pending work require the peer authentication rollout gate.
+Every participant leader must run on a node with an activated catalog
+replica. The initial controller profile allows up to sixteen pages and
+one MiB of generation data per export bracket. ABORT refunds the reserved
+credits after removing private staging. COMMIT retains serving generations
+and their applied evidence. The existing exporter rejects an already
+promoted route before reserving a second migration.
+
+The cross-node regression starts through the protected distribution RPC,
+stages a bracket on the remote target, commits ABORT, and checks capacity
+release on both Raft groups. A new split then completes through protected
+transfer, catalog COMMIT, and participant publication.
 
 ## Invariants
 

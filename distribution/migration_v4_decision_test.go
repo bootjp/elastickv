@@ -155,13 +155,18 @@ func TestProtectedMigrationApplyBudget(t *testing.T) {
 	ctx := t.Context()
 	st := store.NewMVCCStore()
 	catalog := NewCatalogStore(st)
-	snapshot, err := catalog.Save(ctx, 0, []RouteDescriptor{{RouteID: 1, GroupID: 1, State: RouteStateActive}})
+	_, err := catalog.Save(ctx, 0, []RouteDescriptor{{RouteID: 1, GroupID: 1, State: RouteStateActive}})
 	require.NoError(t, err)
-	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, snapshot.ReadTS, snapshot.Version, true), ErrMigrationApplyBudget)
+	snapshot, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.NoError(t, catalog.CheckProtectedMigrationApplyBudget(ctx, snapshot.ReadTS, snapshot.Version, true))
 	require.NoError(t, catalog.CheckProtectedMigrationApplyBudget(ctx, snapshot.ReadTS, snapshot.Version, false))
 
 	ts := st.LastCommitTS() + 1
-	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(1), ts, 0))
+	require.NoError(t, st.PutAt(ctx, CatalogSplitJobHistoryKey(1, 7), []byte("retained history"), ts, 0))
+	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, snapshot.Version, true), ErrMigrationApplyBudget)
+	ts++
+	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(8), ts, 0))
 	require.NoError(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, snapshot.Version, true))
 	require.ErrorIs(t, catalog.CheckProtectedMigrationApplyBudget(ctx, ts, DefaultCatalogDeltaRetention+2, false), ErrMigrationApplyBudget)
 	require.NoError(t, st.PutAt(ctx, CatalogNextSplitJobIDKey(), EncodeCatalogNextSplitJobID(math.MaxUint64), ts+1, 0))

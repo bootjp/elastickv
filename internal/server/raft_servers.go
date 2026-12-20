@@ -78,6 +78,18 @@ func raftRuntimeServerOptions(transport []grpc.ServerOption, auth nodeauth.Admin
 	return append(slices.Clone(transport), raftGRPCServerOptionsWithBase(auth, internalutil.GRPCApplicationServerOptions())...)
 }
 
+func newRaftRuntimeServer(ctx context.Context, rt *clusterbootstrap.GroupRuntime, runtimes []*clusterbootstrap.GroupRuntime, catalogGroup uint64,
+	auth nodeauth.AdminGRPCInterceptors,
+) *grpc.Server {
+	options := raftRuntimeServerOptions(rt.TransportServerOptions, auth)
+	if rt.Spec.ID == 0 || rt.Spec.ID != catalogGroup || rt.BootstrapDomain == nil || auth.MigrationToken == "" || auth.MigrationPeerAuthReady.Check(ctx) != nil {
+		return grpc.NewServer(options...)
+	}
+	server := grpc.NewServer(append(options, adapter.MigrationV4CodecOption(true))...)
+	registerProtectedV4Services(server, rt, runtimes, auth.MigrationToken)
+	return server
+}
+
 // internalOptionsForGroup builds the Internal server options for one runtime.
 //
 // Group 0 runs TSOStateMachine, whose Apply halts on the KV tags
@@ -144,9 +156,9 @@ func startRaftServers(
 		adapter.WithEncryptionAdminPostCutoverProposer(defaultAdmin.PostCutoverProposer),
 		adapter.WithEncryptionAdminCutoverBarrier(encWiring.RaftEnvelope.Barrier()),
 	)
+	catalogGroup, _ := distribution.CatalogGroupID(routeEngine)
 	for _, rt := range runtimes {
-		serverOptions := raftRuntimeServerOptions(rt.TransportServerOptions, adminGRPCOpts)
-		gs := grpc.NewServer(serverOptions...)
+		gs := newRaftRuntimeServer(ctx, rt, runtimes, catalogGroup, adminGRPCOpts)
 		trx := forwardTransactionForGroup(rt, shardGroups, observerForGroup(proposalObserverForGroup, rt.Spec.ID))
 		grpcSvc := adapter.NewGRPCServer(shardStore, coordinate, adapter.WithGRPCActiveTimestampTracker(readTracker))
 		pb.RegisterRawKVServer(gs, grpcSvc)

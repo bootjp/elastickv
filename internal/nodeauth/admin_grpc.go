@@ -24,6 +24,9 @@ type AdminGRPCInterceptors struct {
 	// MigrationReady is the split-migration readiness gate the raft gRPC
 	// servers apply to migration RPCs and to ownership readiness.
 	MigrationReady adapter.MigrationReadinessGate
+	// MigrationPeerAuthReady applies the peer-auth rollout gate without the
+	// separate legacy migration opcode switches.
+	MigrationPeerAuthReady adapter.MigrationReadinessGate
 }
 
 func (a AdminGRPCInterceptors) Empty() bool {

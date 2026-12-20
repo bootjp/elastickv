@@ -17,6 +17,8 @@ import (
 
 const v4TargetPrepareFrame = "\xf4V4T"
 
+var ErrV4TargetWatermarkExceeded = errors.New("V4 target applied watermark exceeds the source fence")
+
 // V4TargetPrepareCommand carries the exact independently applied source cut
 // and export plan. Only a protected controller may submit a plan it resolved
 // under the catalog and source applied-read barriers.
@@ -212,8 +214,11 @@ func (f *kvFSM) prepareV4Target(ctx context.Context, st v4SourcePrepareStore, c 
 		return V4TargetPreparation{}, err
 	}
 	receipt := V4TargetPreparation{Request: request, Reservation: c.Source.Reservation, Activation: policy.RouteActivation,
-		Hold: hold, SourceCut: c.Source.CutEntry, SourcePrepared: c.Source.PrepareEntry, Applied: entry, Watermark: f.store.LastCommitTS()}
-	if receipt.Watermark < c.Source.TargetWatermark || receipt.Watermark > c.Source.FenceTS {
+		Hold: hold, SourceCut: c.Source.CutEntry, SourcePrepared: c.Source.PrepareEntry, Applied: entry, Watermark: max(1, f.store.LastCommitTS())}
+	if receipt.Watermark > c.Source.FenceTS {
+		return receipt, errors.Join(store.ErrMigrationOwnership, ErrV4TargetWatermarkExceeded)
+	}
+	if receipt.Watermark < c.Source.TargetWatermark {
 		return receipt, errors.WithStack(store.ErrMigrationOwnership)
 	}
 	return f.stageV4TargetGuardAndCapacity(ctx, st, c, receipt)

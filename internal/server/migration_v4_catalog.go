@@ -113,11 +113,7 @@ func v4CatalogReservationWitness(ctx context.Context, st store.MVCCStore, meta s
 	if at >= commitTS {
 		return raftbootstrap.Witness{}, errors.WithStack(distribution.ErrMigrationDecision)
 	}
-	raw, err := st.GetAt(ctx, distribution.CatalogNextSplitJobIDKey(), at)
-	if err != nil {
-		return raftbootstrap.Witness{}, errors.WithStack(err)
-	}
-	id, err := distribution.DecodeCatalogNextSplitJobID(raw)
+	id, err := distribution.NewCatalogStore(st).NextProtectedMigrationV4JobID(ctx, at)
 	if err != nil || id != job {
 		return raftbootstrap.Witness{}, errors.Join(distribution.ErrMigrationDecision, err)
 	}

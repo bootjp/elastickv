@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"reflect"
 	"sync"
 	"time"
@@ -181,7 +180,7 @@ func recoverLocalV4Abort(ctx context.Context, root, rt *clusterbootstrap.GroupRu
 	return errors.WithStack(participant.PublishV4Abort(ctx, abort.Cut.JobID, protectedV4AbortResolver(root), rt.BootstrapDomain.OperationAdmission))
 }
 
-func localV4Leader(rt *clusterbootstrap.GroupRuntime) (*adapter.Internal, store.RaftControlMetadataStore, error) {
+func localV4Leader(rt *clusterbootstrap.GroupRuntime, options ...adapter.InternalOption) (*adapter.Internal, store.RaftControlMetadataStore, error) {
 	if rt == nil {
 		return nil, nil, nil
 	}
@@ -193,9 +192,9 @@ func localV4Leader(rt *clusterbootstrap.GroupRuntime) (*adapter.Internal, store.
 	if !ok {
 		return nil, nil, errors.WithStack(store.ErrNotSupported)
 	}
-	participant := adapter.NewInternalWithEngine(nil, engine, nil, nil,
-		adapter.WithInternalStore(rt.Store), adapter.WithInternalMigrationProposer(engine),
+	options = append(options, adapter.WithInternalStore(rt.Store), adapter.WithInternalMigrationProposer(engine),
 		adapter.WithInternalMigrationExportRouting(rt.Spec.ID, nil))
+	participant := adapter.NewInternalWithEngine(nil, engine, nil, nil, options...)
 	return participant, meta, nil
 }
 
@@ -358,21 +357,15 @@ func reconcileV4CatalogAbort(ctx context.Context, root *clusterbootstrap.GroupRu
 func buildV4CatalogAbortIntent(ctx context.Context, routes *distribution.Engine, rootGroup uint64, coord kv.Coordinator, at, job uint64,
 ) (kv.MigrationV4CatalogCommand, raftbootstrap.OperationID, error) {
 	var intent kv.MigrationV4CatalogCommand
-	var op raftbootstrap.OperationID
 	route, version, found := routes.GetRouteWithVersion(distribution.CatalogVersionKey())
 	if !found || route.GroupID != rootGroup || route.State != distribution.RouteStateActive || route.RouteID == 0 || version == 0 {
-		return intent, op, errors.WithStack(distribution.ErrCatalogSplitJobConflict)
+		return intent, raftbootstrap.OperationID{}, errors.WithStack(distribution.ErrCatalogSplitJobConflict)
 	}
 	ts, err := kv.NextTimestampAfterThrough(ctx, coord, at, "protected migration ABORT")
 	if err != nil {
-		return intent, op, errors.WithStack(err)
+		return intent, raftbootstrap.OperationID{}, errors.WithStack(err)
 	}
 	intent = kv.MigrationV4CatalogCommand{CatalogRouteID: route.RouteID, ExpectedVersion: version, CommitTS: ts, AbortJobID: job}
-	raw, err := kv.MarshalMigrationV4CatalogCommand(intent)
-	if err != nil {
-		return intent, op, errors.WithStack(err)
-	}
-	digest := sha256.Sum256(raw)
-	copy(op[:], digest[:])
-	return intent, op, nil
+	op, err := protectedV4CatalogOperationID(intent)
+	return intent, op, err
 }

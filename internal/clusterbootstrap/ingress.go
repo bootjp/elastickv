@@ -76,7 +76,13 @@ func (g *StartupPublicKVGate) protectedUnary(ctx context.Context, req any, info 
 }
 
 func protectedUnaryKind(ctx context.Context, info *grpc.UnaryServerInfo) raftadmission.Kind {
-	if info.FullMethod == pb.Distribution_AbandonSplitJob_FullMethodName {
+	switch info.FullMethod {
+	case pb.Distribution_StartSplitMigration_FullMethodName:
+		server, ok := info.Server.(interface{ ProtectedSplitStartEnabled(context.Context) bool })
+		if ok && server.ProtectedSplitStartEnabled(ctx) {
+			return raftadmission.Catalog
+		}
+	case pb.Distribution_AbandonSplitJob_FullMethodName:
 		server, ok := info.Server.(interface{ ProtectedSplitAbandonEnabled(context.Context) bool })
 		if ok && server.ProtectedSplitAbandonEnabled(ctx) {
 			return raftadmission.Catalog

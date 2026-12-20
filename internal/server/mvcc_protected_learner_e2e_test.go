@@ -1034,7 +1034,7 @@ func testReserveV4NativeCatalog(t *testing.T, source *enablementProtectedNode, t
 	return cut
 }
 
-func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64, reopenRoutes int) (start, reopen func() *enablementProtectedNode) {
+func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64, reopenRoutes int, prepared ...func(string, string, noderuntime.GroupSpec)) (start, reopen func() *enablementProtectedNode) {
 	t.Helper()
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
@@ -1045,12 +1045,7 @@ func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint6
 		source.raw.Members[index].Groups = []uint64{groupID}
 	}
 	group := noderuntime.GroupSpec{ID: groupID, Address: source.address}
-	source.dir = enablementLegacyCut(t, base, group, func(st store.MVCCStore) {
-		// Provision the allocator before the signed baseline. The protected
-		// reservation, holds, fence and cut then use native Raft proposals.
-		require.NoError(t, st.PutAt(t.Context(), distribution.CatalogNextSplitJobIDKey(),
-			distribution.EncodeCatalogNextSplitJobID(1), st.LastCommitTS()+1, 0))
-	})
+	source.dir = enablementLegacyCut(t, base, group)
 	configPath := filepath.Join(source.configDir, fmt.Sprintf("group-%d.json", groupID))
 	writeMVCCActivationTestJSON(t, source.configDir, filepath.Base(configPath), source.raw)
 	cfg, err := clusterbootstrap.LoadBootstrapPeerConfig(configPath)
@@ -1065,6 +1060,9 @@ func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint6
 	writeMVCCActivationTestJSON(t, source.configDir, filepath.Base(configPath), source.raw)
 	enablementStartProtected(t, base, source.configDir, group).close()
 	trust := installLearnerTestTrust(t, artifacts, source, identities[1], manifest)
+	for _, expose := range prepared {
+		expose(base, source.configDir, group)
+	}
 	reopen = func() *enablementProtectedNode {
 		return enablementStartProtectedWithRoutes(t, base, source.configDir, group, reopenRoutes)
 	}

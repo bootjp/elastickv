@@ -62,7 +62,7 @@ func (s *CatalogStore) MigrationAbortAt(ctx context.Context, id, ts uint64) (Mig
 // ScanMigrationAbortsAt reads one bounded page of explicit decisions in job
 // order. Its cursor is the last observed job ID and can be reset on restart.
 func (s *CatalogStore) ScanMigrationAbortsAt(ctx context.Context, ts, after uint64) ([]MigrationAbort, error) {
-	rows, err := s.scanV4TerminalRows(ctx, catalogV4AbortPrefix, ts, after)
+	rows, err := s.scanV4JobRows(ctx, catalogV4AbortPrefix, ts, after)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (s *CatalogStore) ScanMigrationAbortsAt(ctx context.Context, ts, after uint
 	return out, nil
 }
 
-func (s *CatalogStore) scanV4TerminalRows(ctx context.Context, prefix string, ts, after uint64) ([]*store.KVPair, error) {
+func (s *CatalogStore) scanV4JobRows(ctx context.Context, prefix string, ts, after uint64) ([]*store.KVPair, error) {
 	if ts == 0 {
 		return nil, ErrMigrationDecision
 	}

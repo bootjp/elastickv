@@ -23,8 +23,9 @@ type bootstrapControlClientGroup struct {
 }
 
 type bootstrapControlPeerKey struct {
-	Group   uint64
-	address string
+	Group       uint64
+	address     string
+	migrationV4 bool
 }
 
 type bootstrapControlPeer struct {
@@ -241,9 +242,9 @@ func (c *bootstrapControlClient) invokePeerSession(ctx context.Context, group ui
 	return err
 }
 
-func (c *bootstrapControlClient) invokePeerSessionWithLifetime(ctx context.Context, group uint64, address, method string, request, reply any, local bootstrapControlClientGroup, remote peersession.Node, startupControl bool) (<-chan struct{}, error) {
+func (c *bootstrapControlClient) invokePeerSessionWithLifetime(ctx context.Context, group uint64, address, method string, request, reply any, local bootstrapControlClientGroup, remote peersession.Node, startupControl bool, options ...grpc.CallOption) (<-chan struct{}, error) {
 	c.mu.Lock()
-	key := bootstrapControlPeerKey{Group: group, address: address}
+	key := bootstrapControlPeerKey{Group: group, address: address, migrationV4: migrationV4SessionMethod(method)}
 	peer := c.peers[key]
 	if peer == nil {
 		peer = &bootstrapControlPeer{serial: make(chan struct{}, 1)}
@@ -266,7 +267,6 @@ func (c *bootstrapControlClient) invokePeerSessionWithLifetime(ctx context.Conte
 			return nil, errors.WithStack(err)
 		}
 	}
-	var options []grpc.CallOption
 	if startupControl {
 		options = append(options, grpc.PerRPCCredentials(bootstrapControlCredential{method: method, value: c.Domain.StartupToken}))
 	}

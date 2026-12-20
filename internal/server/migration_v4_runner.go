@@ -1,0 +1,261 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func (p *protectedV4Participants) request(ctx context.Context, cut distribution.MigrationCut,
+	group uint64, step pb.MigrationV4ParticipantStep, params, result any,
+) error {
+	digest, err := cut.ReservationDigest()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	req := &pb.MigrationV4ParticipantStepRequest{
+		ParticipantGroupId: group, Step: step, JobId: cut.JobID, ReservationDigest: digest[:],
+	}
+	if params != nil {
+		req.Parameters, err = json.Marshal(params)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+	}
+	reply, _, err := p.call(ctx, req)
+	if err != nil || result == nil {
+		return err
+	}
+	return decodeV4Step(reply.GetApplied(), result)
+}
+
+func (p *protectedV4Participants) locate(ctx context.Context, group uint64) (string, error) {
+	req := &pb.MigrationV4ParticipantStepRequest{ParticipantGroupId: group, Step: v4CheckLeader}
+	_, address, err := p.call(ctx, req)
+	return address, err
+}
+
+// runPendingMigration processes bounded reservation pages in the existing split
+// runner. Each job resumes from its durable participant state on a later tick.
+func (p *protectedV4Participants) runPendingMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator, cursor *uint64) error {
+	if !p.currentCatalogLeader(0) {
+		*cursor = 0
+		return nil
+	}
+	read, finish, ts, err := beginProtectedV4RecoveryRead(ctx, p.root)
+	if err != nil {
+		return err
+	}
+	page, next, err := p.catalog.ScanPendingMigrationV4At(read, ts, *cursor)
+	if err := finish(err); err != nil {
+		return errors.WithStack(err)
+	}
+	*cursor = next
+	var result error
+	for _, cut := range page {
+		attempt, cancel := context.WithTimeout(ctx, time.Minute)
+		err := p.advanceMigration(attempt, routes, coord, cut)
+		if code := status.Code(err); code == codes.ResourceExhausted || code == codes.OutOfRange || errors.Is(err, store.ErrInvalidExportBudget) {
+			// Only an explicit participant rejection can select this path.
+			// The guarded catalog command arbitrates against any COMMIT.
+			abort := newProtectedV4Abandon(p.root, p.catalog, routes, coord)
+			err = errors.Join(err, abort(attempt, cut.JobID))
+		}
+		cancel()
+		if err != nil {
+			result = errors.Join(result, errors.Wrapf(err, "protected migration job %d", cut.JobID))
+		}
+	}
+	return result
+}
+
+func (p *protectedV4Participants) advanceMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator,
+	cut distribution.MigrationCut,
+) error {
+	target, err := p.holdMigrationHistory(ctx, cut)
+	if err != nil {
+		return err
+	}
+	var prepared protectedV4SourcePlan
+	if err := p.request(ctx, cut, cut.Source.GroupID, v4PrepareSource, target, &prepared); err != nil {
+		return err
+	}
+	if prepared.Source.PrepareEntry.Index == 0 {
+		return nil
+	}
+	if err := p.request(ctx, cut, cut.TargetGroup, v4PrepareTarget, prepared, nil); err != nil {
+		return err
+	}
+	var targetSeals protectedV4TargetSeals
+	if err := p.request(ctx, cut, cut.TargetGroup, v4ReadSeals, nil, &targetSeals); err != nil {
+		return err
+	}
+	if len(targetSeals.Seals) != len(prepared.Brackets) {
+		return distribution.ErrMigrationDecision
+	}
+	if missing := slices.Index(targetSeals.Seals, [32]byte{}); missing != -1 {
+		return p.transferBracket(ctx, cut, prepared, prepared.Brackets[missing])
+	}
+	var sourceSeals protectedV4SourceSeals
+	if err := p.request(ctx, cut, cut.Source.GroupID, v4ReadSourceSeals, nil, &sourceSeals); err != nil {
+		return err
+	}
+	return p.commitMigration(ctx, routes, coord, cut, sourceSeals, targetSeals)
+}
+
+func (p *protectedV4Participants) holdMigrationHistory(ctx context.Context, cut distribution.MigrationCut) (protectedV4History, error) {
+	// Each group holds one history job. A stable locking order prevents
+	// reciprocal migrations from acquiring one hold each and blocking forever.
+	var target protectedV4History
+	for _, group := range [2]uint64{min(cut.Source.GroupID, cut.TargetGroup), max(cut.Source.GroupID, cut.TargetGroup)} {
+		var observed protectedV4History
+		if err := p.request(ctx, cut, group, v4HoldHistory, nil, &observed); err != nil {
+			return target, err
+		}
+		if group == cut.TargetGroup {
+			target = observed
+		}
+	}
+	return target, nil
+}
+
+func (p *protectedV4Participants) transferBracket(ctx context.Context, cut distribution.MigrationCut,
+	prepared protectedV4SourcePlan, opening kv.V4TargetBracket,
+) error {
+	header, id, err := v4OpeningDigest(opening.Header)
+	if err != nil {
+		return err
+	}
+	position := protectedV4ExportPosition{Watermark: prepared.Source.TargetWatermark, Bracket: id}
+	for seq := uint64(1); seq <= opening.MaxPages; seq++ {
+		position.Sequence = seq
+		var seal []byte
+		if err := p.request(ctx, cut, cut.Source.GroupID, v4ExportPage, position, &seal); err != nil {
+			return err
+		}
+		if len(seal) != 0 {
+			return p.sendV4Bracket(ctx, cut, position, opening.Header, seal, header)
+		}
+	}
+	return errors.WithStack(store.ErrInvalidExportBudget)
+}
+
+func (p *protectedV4Participants) sendV4Bracket(ctx context.Context, cut distribution.MigrationCut,
+	position protectedV4ExportPosition, opening, seal []byte, digest [32]byte,
+) error {
+	address, err := p.locate(ctx, cut.TargetGroup)
+	if err != nil {
+		return err
+	}
+	var client pb.MigrationV4Client = localV4TransferClient{participants: p, job: cut.JobID, bracket: position.Bracket}
+	if address != "" {
+		client = pb.NewMigrationV4Client(v4TransferConnection{participants: p, address: address, job: cut.JobID, bracket: position.Bracket})
+	}
+	source := adapter.CommittedBracket{Header: opening, Seal: seal}
+	source.Page = func(ctx context.Context, header [32]byte, sequence uint64) ([]byte, error) {
+		if header != digest || sequence == 0 || sequence > position.Sequence {
+			return nil, store.ErrMigrationOwnership
+		}
+		var export protectedV4Export
+		req := protectedV4ExportPosition{Bracket: position.Bracket, Sequence: sequence}
+		err := p.request(ctx, cut, cut.Source.GroupID, v4ReadExport, req, &export)
+		return export.Checkpoint.Canonical, err
+	}
+	_, err = adapter.TransferCommittedBracket(ctx, client, source)
+	return errors.WithStack(err)
+}
+
+type protectedV4SourceSeals struct {
+	Preparation, Manifest [32]byte
+	Fence                 uint64
+	Seals                 []distribution.MigrationSeal
+}
+
+func (p *protectedV4Participants) commitMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator,
+	cut distribution.MigrationCut, source protectedV4SourceSeals, target protectedV4TargetSeals,
+) error {
+	if len(source.Seals) == 0 || len(source.Seals) != len(target.Seals) {
+		return distribution.ErrMigrationDecision
+	}
+	cut.SourcePrepare, cut.TargetPrepare = source.Preparation, target.Preparation
+	cut.FenceTS, cut.TargetWatermark = source.Fence, target.Watermark
+	pair := kv.V4CatalogCommit{
+		Source: distribution.MigrationDecision{Cut: cut, Manifest: source.Manifest, Exports: source.Seals},
+		Target: distribution.MigrationDecision{Cut: cut, Manifest: source.Manifest, Exports: slices.Clone(source.Seals)},
+	}
+	for idx, seal := range target.Seals {
+		pair.Target.Exports[idx].Seal = seal
+	}
+	route, version, found := routes.GetRouteWithVersion(distribution.CatalogVersionKey())
+	if !found || route.GroupID != p.root.Spec.ID || route.State != distribution.RouteStateActive {
+		return distribution.ErrMigrationDecision
+	}
+	ts, err := kv.NextTimestampAfterThrough(ctx, coord, max(p.root.Store.LastCommitTS(), cut.FenceTS), "protected migration COMMIT")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	intent := kv.MigrationV4CatalogCommand{CatalogRouteID: route.RouteID, ExpectedVersion: version, CommitTS: ts, Commit: &pair}
+	operation, err := protectedV4CatalogOperationID(intent)
+	if err != nil {
+		return err
+	}
+	_, err = proposeV4CatalogCommit(ctx, p.root, intent, operation)
+	return err
+}
+
+func protectedV4CatalogOperationID(intent kv.MigrationV4CatalogCommand) (raftbootstrap.OperationID, error) {
+	var op raftbootstrap.OperationID
+	raw, err := kv.MarshalMigrationV4CatalogCommand(intent)
+	if err != nil {
+		return op, errors.WithStack(err)
+	}
+	digest := sha256.Sum256(raw)
+	copy(op[:], digest[:])
+	return op, nil
+}
+
+func protectedV4SplitOption(root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
+	runtimes []*clusterbootstrap.GroupRuntime, token string, ready adapter.MigrationReadinessGate, routes *distribution.Engine, coord kv.Coordinator,
+) adapter.DistributionServerOption {
+	return func(server *adapter.DistributionServer) {
+		recover := newProtectedV4Recovery(root, catalog, runtimes)
+		abandon := newProtectedV4Abandon(root, catalog, routes, coord)
+		if root.BootstrapDomain == nil || token == "" {
+			adapter.WithProtectedSplitRecovery(recover, abandon)(server)
+			return
+		}
+		participants := &protectedV4Participants{root: root, catalog: catalog, runtimes: runtimes, token: token}
+		var serial sync.Mutex
+		var cursor uint64
+		adapter.WithProtectedSplitRecovery(func(ctx context.Context) error {
+			serial.Lock()
+			defer serial.Unlock()
+			terminalErr := recover(ctx)
+			if ready.Check(ctx) != nil {
+				return terminalErr
+			}
+			pendingErr := participants.runPendingMigration(ctx, routes, coord, &cursor)
+			return errors.Join(terminalErr, pendingErr)
+		}, abandon)(server)
+		adapter.WithProtectedSplitStart(func(ctx context.Context, req *pb.StartSplitMigrationRequest) (*pb.StartSplitMigrationResponse, error) {
+			if err := ready.Check(ctx); err != nil {
+				return nil, v4ParticipantRPCError(codes.FailedPrecondition, err)
+			}
+			return participants.startSplit(ctx, routes, coord, req)
+		})(server)
+	}
+}

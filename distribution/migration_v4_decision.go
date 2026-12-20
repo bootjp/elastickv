@@ -39,14 +39,17 @@ type MigrationDecision struct {
 	Exports       []MigrationSeal
 }
 
-const catalogV4DecisionPrefix = catalogMetaPrefix + "v4/decision/"
+const (
+	catalogV4DecisionPrefix    = catalogMetaPrefix + "v4/decision/"
+	catalogV4ReservationPrefix = catalogMetaPrefix + "v4/reservation/"
+)
 
 func decisionKey(id uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(catalogV4DecisionPrefix), id)
 }
 
 func reservationKey(id uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte(catalogMetaPrefix+"v4/reservation/"), id)
+	return binary.BigEndian.AppendUint64([]byte(catalogV4ReservationPrefix), id)
 }
 
 var ErrMigrationReservationTooLarge = errors.New("V4 migration reservation exceeds its encoded size limit")
@@ -107,7 +110,7 @@ func (s *CatalogStore) BuildMigrationFenceAt(ctx context.Context, ts, version, t
 }
 
 func (s *CatalogStore) buildV4Reservation(ctx context.Context, ts, version, target uint64, active RouteDescriptor) (MigrationCut, []*store.KVPairMutation, error) {
-	id, err := s.NextSplitJobIDAt(ctx, ts)
+	id, err := s.NextProtectedMigrationV4JobID(ctx, ts)
 	if err != nil || id > store.MaxV4JobID {
 		return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
 	}
@@ -210,7 +213,7 @@ func (s *CatalogStore) MigrationDecisionAt(ctx context.Context, id, ts uint64) (
 
 // ScanMigrationCommitsAt returns one page of applied COMMITs in job order.
 func (s *CatalogStore) ScanMigrationCommitsAt(ctx context.Context, ts, after uint64) ([]MigrationDecision, error) {
-	rows, err := s.scanV4TerminalRows(ctx, catalogV4DecisionPrefix, ts, after)
+	rows, err := s.scanV4JobRows(ctx, catalogV4DecisionPrefix, ts, after)
 	if err != nil {
 		return nil, err
 	}

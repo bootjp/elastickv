@@ -58,3 +58,45 @@ func TestMigrationV4SplitReservesFencedChildAtomically(t *testing.T) {
 	_, _, err = catalog.RecoverMigrationAt(ctx, cut.JobID, after.ReadTS)
 	require.ErrorIs(t, err, ErrMigrationAborted)
 }
+
+func TestScanPendingMigrationV4SkipsTerminalPages(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	catalog := NewCatalogStore(db, WithCatalogRouteDescriptorV2Writes(true))
+	parent := RouteDescriptor{RouteID: 1, GroupID: 1, State: RouteStateActive}
+	_, err = catalog.Save(ctx, 0, []RouteDescriptor{parent})
+	require.NoError(t, err)
+
+	var pending MigrationCut
+	for key := byte('a'); key <= 'i'; key++ {
+		snapshot, err := catalog.Snapshot(ctx)
+		require.NoError(t, err)
+		parent = snapshot.Routes[len(snapshot.Routes)-1]
+		at := snapshot.ReadTS
+		cut, mutations, err := catalog.BuildMigrationSplitFenceAt(ctx, at, at+1, snapshot.Version, 2, parent, []byte{key})
+		require.NoError(t, err)
+		require.NoError(t, db.ApplyMutations(ctx, mutations, nil, at, at+1))
+		if key == 'i' {
+			pending = cut
+			break
+		}
+		abort, err := catalog.BuildMigrationAbortAt(ctx, at+1, cut)
+		require.NoError(t, err)
+		require.NoError(t, db.ApplyMutations(ctx, abort, nil, at+1, at+2))
+	}
+
+	rows, next, err := catalog.ScanPendingMigrationV4At(ctx, db.LastCommitTS(), 0)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.Equal(t, pending.JobID-1, next, "terminal rows still advance the bounded cursor")
+	rows, next, err = catalog.ScanPendingMigrationV4At(ctx, db.LastCommitTS(), next)
+	require.NoError(t, err)
+	require.Equal(t, []MigrationCut{pending}, rows)
+	require.Equal(t, pending.JobID, next)
+	rows, next, err = catalog.ScanPendingMigrationV4At(ctx, db.LastCommitTS(), next)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.Zero(t, next)
+}

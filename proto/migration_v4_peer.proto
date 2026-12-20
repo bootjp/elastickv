@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+option go_package = "github.com/bootjp/elastickv/proto";
+
+// Private to the activated catalog Raft peer session.
+service MigrationV4Peer {
+  rpc RunParticipantStep(MigrationV4ParticipantStepRequest) returns (MigrationV4ParticipantStepResponse) {}
+}
+
+enum MigrationV4ParticipantStep {
+  MIGRATION_V4_PARTICIPANT_STEP_UNSPECIFIED = 0;
+  MIGRATION_V4_PARTICIPANT_STEP_CHECK_LEADER = 1;
+  MIGRATION_V4_PARTICIPANT_STEP_HOLD_HISTORY = 2;
+  MIGRATION_V4_PARTICIPANT_STEP_PREPARE_SOURCE = 3;
+  MIGRATION_V4_PARTICIPANT_STEP_PREPARE_TARGET = 4;
+  MIGRATION_V4_PARTICIPANT_STEP_EXPORT_PAGE = 5;
+  MIGRATION_V4_PARTICIPANT_STEP_READ_EXPORTED_PAGE = 6;
+  MIGRATION_V4_PARTICIPANT_STEP_READ_TARGET_SEALS = 7;
+  MIGRATION_V4_PARTICIPANT_STEP_READ_SOURCE_SEALS = 8;
+}
+
+message MigrationV4ParticipantStepRequest {
+  uint64 participant_group_id = 1;
+  MigrationV4ParticipantStep step = 2;
+  uint64 job_id = 3;
+  bytes reservation_digest = 4;
+  // Canonical step-specific parameters, validated before native admission.
+  bytes parameters = 5;
+}
+
+message MigrationV4ParticipantStepResponse {
+  bytes request_digest = 1;
+  // Step-specific applied state retrieved by the participant leader.
+  bytes applied = 2;
+}

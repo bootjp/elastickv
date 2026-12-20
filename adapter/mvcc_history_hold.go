@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type mvccHistoryPeerProbe func(context.Context, string, *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error)
@@ -294,7 +297,11 @@ func (i *Internal) probeMVCCHistoryHold(ctx context.Context, req *pb.ProbeMigrat
 	if err := i.authorizeMVCCHistoryProbe(ctx, req); err != nil {
 		return nil, err
 	}
-	return i.probeMVCCHistoryHoldState(ctx, req, want)
+	response, err := i.probeMVCCHistoryHoldState(ctx, req, want)
+	if err == nil && !response.GetReady() && peersession.CapturedReceipt(ctx) != nil {
+		return nil, errors.WithStack(status.Error(codes.Unavailable, "protected history hold is not applied on this replica"))
+	}
+	return response, err
 }
 
 func (i *Internal) probeMVCCHistoryHoldState(ctx context.Context, req *pb.ProbeMigrationStateRequest,
