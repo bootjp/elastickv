@@ -17,9 +17,9 @@ func v4AbortReserveKey(job uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(v4AbortReservePrefix), job)
 }
 
-// ReserveV4SourceAbort earmarks exactly one bounded terminal receipt before a
-// source can fence. Its full PREPARE replaces this earmark with the job quota.
-func ReserveV4SourceAbort(ctx context.Context, st RaftControlMetadataStore, job uint64, maxReceipt int) error {
+// ReserveV4ParticipantAbort earmarks one bounded terminal receipt before a
+// participant takes a hold. Full PREPARE exchanges it for the job quota.
+func ReserveV4ParticipantAbort(ctx context.Context, st RaftControlMetadataStore, job uint64, maxReceipt int) error {
 	if maxReceipt <= 0 || maxReceipt > maxSnapshotValueSize || !validV4AbortJob(ctx, st, job) {
 		return ErrInvalidExportBudget
 	}
@@ -75,9 +75,9 @@ func v4AbortReserveSize(raw []byte) (int64, error) {
 	return size, nil
 }
 
-// ReleaseV4SourceAbortReserve exchanges an earmark for full PREPARE credit or
+// ReleaseV4AbortReserve exchanges an earmark for full PREPARE credit or
 // a durable ABORT receipt without an intermediate capacity charge.
-func ReleaseV4SourceAbortReserve(ctx context.Context, st RaftControlMetadataStore, job uint64, receiptSize int) error {
+func ReleaseV4AbortReserve(ctx context.Context, st RaftControlMetadataStore, job uint64, receiptSize int) error {
 	key := v4AbortReserveKey(job)
 	raw, err := readV4Metadata(ctx, st, key)
 	if errors.Is(err, ErrKeyNotFound) {
@@ -188,13 +188,17 @@ func StageV4ParticipantAbort(ctx context.Context, st RaftControlMetadataStore, j
 }
 
 func stageV4UnreservedAbort(ctx context.Context, st RaftControlMetadataStore, job uint64, key, raw []byte) error {
-	if _, err := readV4JobCapacity(ctx, st, job, 0); !errors.Is(err, ErrKeyNotFound) {
-		return errors.Join(ErrMigrationOwnership, err)
+	if _, err := readV4JobCapacity(ctx, st, job, 0); err == nil {
+		// The legacy balance has no original allowance to refund. Its
+		// pre-release job must be resolved before adopting ABORT recovery.
+		return errors.Wrap(ErrMigrationOwnership, "legacy V4 preparation must be resolved before ABORT recovery")
+	} else if !errors.Is(err, ErrKeyNotFound) {
+		return errors.WithStack(err)
 	}
 	if err := rejectV4OrphanPreparation(ctx, st, job); err != nil {
 		return err
 	}
-	if err := ReleaseV4SourceAbortReserve(ctx, st, job, len(raw)); err != nil {
+	if err := ReleaseV4AbortReserve(ctx, st, job, len(raw)); err != nil {
 		return err
 	}
 	global, err := readOrInitializeV4AbortLedger(ctx, st)

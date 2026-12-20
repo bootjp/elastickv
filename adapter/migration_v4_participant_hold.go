@@ -58,7 +58,8 @@ func (i *Internal) prepareV4MigrationHistory(ctx context.Context, st v4HistorySt
 		return want, err
 	}
 	propose := func(ctx context.Context, history kv.MVCCHistoryHoldCommand) error {
-		raw, err := kv.MarshalV4ParticipantHold(kv.V4ParticipantHoldCommand{Cut: cut, Witness: witness, Term: term, History: history})
+		raw, err := kv.MarshalV4ParticipantHold(kv.V4ParticipantHoldCommand{Cut: cut, Witness: witness, Term: term, History: history,
+			ReserveAbort: history.Phase == store.MVCCHistoryPrepare})
 		if err != nil {
 			return errors.WithStack(err)
 		}

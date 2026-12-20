@@ -52,6 +52,9 @@ func stageV4AbortRollback(ctx context.Context, st v4OwnershipStore, job uint64, 
 	if err := store.StageV4ParticipantAbort(ctx, st, job, raw, codec); err != nil {
 		return errors.WithStack(err)
 	}
+	if err := st.DeleteRaftControlMetadata(ctx, v4SourcePrepareKey(job)); err != nil {
+		return errors.WithStack(err)
+	}
 	if err := store.StageV4AbortReadinessRetirement(ctx, st, job); err != nil {
 		return errors.WithStack(err)
 	}

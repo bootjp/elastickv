@@ -260,7 +260,7 @@ func (f *kvFSM) freezeV4Source(ctx context.Context, st v4SourcePrepareStore, c V
 		if err != nil {
 			return next, errors.WithStack(err)
 		}
-		if err := store.ReserveV4SourceAbort(ctx, st, cut.JobID, maxReceipt); err != nil {
+		if err := store.ReserveV4ParticipantAbort(ctx, st, cut.JobID, maxReceipt); err != nil {
 			return next, errors.WithStack(err)
 		}
 	}

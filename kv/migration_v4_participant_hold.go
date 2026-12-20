@@ -17,10 +17,11 @@ const v4ParticipantHoldFrame = "\xf4V4H"
 // V4ParticipantHoldCommand opens or confirms the local hold for one applied
 // catalog reservation. Releases require a separate terminal-decision path.
 type V4ParticipantHoldCommand struct {
-	Cut     distribution.MigrationCut
-	Witness raftbootstrap.Witness
-	Term    uint64
-	History MVCCHistoryHoldCommand
+	Cut          distribution.MigrationCut
+	Witness      raftbootstrap.Witness
+	Term         uint64
+	History      MVCCHistoryHoldCommand
+	ReserveAbort bool `json:",omitempty"`
 }
 
 func MarshalV4ParticipantHold(c V4ParticipantHoldCommand) ([]byte, error) {
@@ -50,7 +51,7 @@ func (c V4ParticipantHoldCommand) validateHold() error {
 	hold := c.History.Hold
 	group, err := migrationHistoryHoldPayloadScope(c.History)
 	if err != nil || group != id.Group || c.History.Phase == store.MVCCHistoryRelease ||
-		!c.matchesReservationHold(hold, id, reservation) {
+		!c.matchesReservationHold(hold, id, reservation) || (c.ReserveAbort && c.History.Phase != store.MVCCHistoryPrepare) {
 		return errors.Join(ErrInvalidRequest, err)
 	}
 	return nil
@@ -109,6 +110,7 @@ func V4ParticipantPayloadScope(payload []byte) (raftbootstrap.Witness, bool, err
 type v4ParticipantHoldStore interface {
 	store.RaftControlMetadataStore
 	CheckV4MigrationReadinessBudget(context.Context, *store.TargetStagedReadinessState) error
+	ApplyV4HistoryPrepare(context.Context, uint64, store.MVCCHistoryHold, int) (store.MVCCHistoryWatermarks, error)
 }
 
 func (f *kvFSM) applyV4ParticipantHold(ctx context.Context, payload []byte) any {
@@ -143,7 +145,34 @@ func (f *kvFSM) applyV4ParticipantHoldPhase(ctx context.Context, st v4Participan
 			return v4ParticipantHoldApplyError(err)
 		}
 	}
+	if c.ReserveAbort {
+		return f.applyV4HistoryPrepare(ctx, st, c)
+	}
 	return f.applyMVCCHistoryHold(ctx, c.History)
+}
+
+func (f *kvFSM) applyV4HistoryPrepare(ctx context.Context, st v4ParticipantHoldStore, c V4ParticipantHoldCommand) any {
+	if !f.matchesMVCCHistoryConfiguration(c.History.Hold) {
+		return errors.WithStack(ErrMigrationConfigurationChanged)
+	}
+	if err := f.validateMVCCHistoryHoldPhase(c.History); err != nil {
+		return err
+	}
+	if result := f.prepareMVCCHistoryHold(ctx, &c.History); result != nil {
+		return result
+	}
+	_, abortBytes, err := distribution.V4TerminalDecisionBytes(c.Cut)
+	if err != nil {
+		return errors.Join(store.ErrMigrationOwnership, err)
+	}
+	report, err := st.ApplyV4HistoryPrepare(ctx, f.pendingApplyIdx, c.History.Hold, abortBytes)
+	if errors.IsAny(err, store.ErrInvalidExportBudget, store.ErrStaleMVCCHistoryHold) {
+		return errors.WithStack(err)
+	}
+	if err != nil {
+		return haltErr(err)
+	}
+	return report
 }
 
 func v4ParticipantHoldApplyError(err error) any {

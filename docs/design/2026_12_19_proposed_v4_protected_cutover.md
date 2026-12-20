@@ -48,9 +48,14 @@ participant resolution and catalog controller. The production split RPC still us
 can replay a committed V4 ABORT to participants for which it hosts the Raft
 leader. A participant records the ABORT with the rollback, releases its
 history hold, and retires only that job's private staging and capacity. The
-source earmarks space for the terminal receipt before fencing. Remote
-participant dispatch still requires protected RPC authorization and runtime
-wiring before enabling V4 splits.
+two participants each earmark space for the terminal receipt when they
+acquire their history holds. Full PREPARE exchanges the earmark for the
+complete job allowance. The runner reconciles protected ABORT even when
+legacy migration opcodes are disabled. Resolve any pre-release V4 jobs
+created with the legacy PREPARE format before upgrading their participant
+stores. That format lacks the original allowances required to refund quota.
+Remote participant dispatch still requires protected RPC authorization and
+runtime wiring before enabling V4 splits.
 
 ## Invariants
 

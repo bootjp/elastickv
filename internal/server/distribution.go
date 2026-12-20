@@ -198,7 +198,7 @@ func startDistributionSplitJobRunner(ctx context.Context, eg *errgroup.Group, se
 	if eg == nil || server == nil {
 		return
 	}
-	if ready.Check(ctx) != nil {
+	if !server.HasProtectedSplitRecovery() && ready.Check(ctx) != nil {
 		return
 	}
 	eg.Go(func() error {

@@ -19,11 +19,13 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftadmin"
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
@@ -355,6 +357,11 @@ func TestProtectedV4CatalogAbortRecoversThroughNativeRaft(t *testing.T) {
 	producer = nativeV4HistoryTestInternal(source.runtime)
 	require.NoError(t, producer.PublishV4Abort(ctx, cut.JobID, protectedV4AbortResolver(source.runtime), source.domain.OperationAdmission))
 	assertV4ParticipantAborted(t, ctx, source, recovered)
+	source.close()
+	source = reopen()
+	meta := testutil.RequireType[store.RaftControlMetadataStore](t, source.runtime.Store)
+	_, err = kv.ReadV4SourcePreparation(ctx, meta, cut.JobID)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	catalog = distribution.NewCatalogStore(source.runtime.Store)
 	after, err := catalog.Snapshot(ctx)
 	require.NoError(t, err)
@@ -473,14 +480,25 @@ func testV4ParticipantAbort(t *testing.T, source, target *enablementProtectedNod
 		adapter.WithFixedCatalogStore(source.runtime.Store),
 		adapter.WithProtectedSplitRecovery(newProtectedV4AbortRecovery(source.runtime, catalog,
 			[]*clusterbootstrap.GroupRuntime{source.runtime, target.runtime})),
-		adapter.WithSplitPromotionClientFactory(func(context.Context, distribution.SplitJob) (adapter.SplitPromotionClient, error) {
-			return nil, store.ErrNotSupported
-		}),
-		adapter.WithSplitMigrationClientFactory(func(context.Context, distribution.SplitJob, uint64) (adapter.SplitMigrationClient, adapter.SplitMigrationClient, error) {
-			return nil, nil, store.ErrNotSupported
-		}),
 	)
-	require.NoError(t, runner.RunSplitJobRunnerOnce(ctx))
+	for _, env := range []string{adapter.MigrationImportOpcodeEnv, adapter.MigrationPromoteOpcodeEnv, adapter.MigrationCleanupOpcodeEnv} {
+		t.Setenv(env, "false")
+	}
+	auth := nodeauth.Flags{SplitMigrationPeerAuthEnforced: true}
+	require.ErrorContains(t, auth.SplitMigrationLocalReadinessGate(ctx), adapter.MigrationImportOpcodeEnv)
+	runCtx, stopRunner := context.WithCancel(ctx)
+	defer stopRunner()
+	group := new(errgroup.Group)
+	startDistributionSplitJobRunner(runCtx, group, runner, auth.SplitMigrationLocalReadinessGate)
+	sourceMeta := testutil.RequireType[store.RaftControlMetadataStore](t, source.runtime.Store)
+	targetMeta := testutil.RequireType[store.RaftControlMetadataStore](t, target.runtime.Store)
+	require.Eventually(t, func() bool {
+		_, sourceErr := store.ReadV4ParticipantAbort(ctx, sourceMeta, cut.JobID)
+		_, targetErr := store.ReadV4ParticipantAbort(ctx, targetMeta, cut.JobID)
+		return sourceErr == nil && targetErr == nil
+	}, enablementE2EWait, 25*time.Millisecond)
+	stopRunner()
+	require.NoError(t, group.Wait())
 	for _, node := range []*enablementProtectedNode{source, target} {
 		participant := nativeV4HistoryTestInternal(node.runtime)
 		assertV4ParticipantAborted(t, ctx, node, decision)

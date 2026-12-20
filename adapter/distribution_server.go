@@ -378,7 +378,7 @@ func (s *DistributionServer) RunSplitJobRunner(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !s.splitJobRunnerConfigured() || ctx.Err() != nil {
+	if !s.splitJobRunnerAvailable() || ctx.Err() != nil {
 		return nil
 	}
 	run := &splitJobRunnerRun{ctx: ctx}
@@ -413,18 +413,40 @@ func (s *DistributionServer) RunSplitJobRunnerOnce(ctx context.Context) error {
 	return err
 }
 
+// HasProtectedSplitRecovery reports whether the runtime can start terminal recovery independently of legacy migration.
+func (s *DistributionServer) HasProtectedSplitRecovery() bool {
+	return s != nil && s.protectedSplitRecovery != nil
+}
+
+func (s *DistributionServer) splitJobRunnerAvailable() bool {
+	return s.HasProtectedSplitRecovery() || s.splitJobRunnerConfigured()
+}
+
 func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, error) {
-	if !s.splitJobRunnerConfigured() {
+	if !s.splitJobRunnerAvailable() {
 		return false, nil
 	}
-	if err := allowOwnershipChange(ctx, s.fixedCatalogStore); err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			if s.protectedSplitRecovery != nil {
-				return false, s.protectedSplitRecovery(ctx)
-			}
-			return false, nil
-		}
+	err := allowOwnershipChange(ctx, s.fixedCatalogStore)
+	switch {
+	case err == nil:
+		return s.runLegacySplitJobRunnerOnce(ctx)
+	case status.Code(err) == codes.FailedPrecondition:
+		return false, s.runProtectedSplitRecovery(ctx)
+	default:
 		return false, err
+	}
+}
+
+func (s *DistributionServer) runProtectedSplitRecovery(ctx context.Context) error {
+	if s.protectedSplitRecovery == nil {
+		return nil
+	}
+	return s.protectedSplitRecovery(ctx)
+}
+
+func (s *DistributionServer) runLegacySplitJobRunnerOnce(ctx context.Context) (bool, error) {
+	if !s.splitJobRunnerConfigured() || !s.splitJobReadinessGateOpen(ctx) {
+		return false, nil
 	}
 	leader, err := s.verifySplitJobRunnerLeader(ctx)
 	if err != nil || !leader {
@@ -1087,6 +1109,10 @@ func (s *DistributionServer) splitMigrationCapabilityReady(ctx context.Context) 
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
+	return s.splitJobReadinessGateOpen(ctx)
+}
+
+func (s *DistributionServer) splitJobReadinessGateOpen(ctx context.Context) bool {
 	if s.splitJobRunnerReadinessGate == nil {
 		return true
 	}

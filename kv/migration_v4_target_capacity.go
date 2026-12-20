@@ -46,6 +46,9 @@ func stageV4TargetCapacity(ctx context.Context, st store.RaftControlMetadataStor
 	reserve := store.ReplayV4LegacyJobCapacity
 	if current {
 		reserve = store.StageV4JobCapacity
+		if err := store.ReleaseV4AbortReserve(ctx, st, cut.JobID, 0); err != nil {
+			return [32]byte{}, errors.WithStack(err)
+		}
 	}
 	if err := reserve(ctx, st, cut.JobID, digest, allowances, terminal); err != nil {
 		return [32]byte{}, errors.WithStack(err)

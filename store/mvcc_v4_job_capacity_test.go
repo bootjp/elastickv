@@ -278,3 +278,73 @@ func TestV4GenerationQuotaRejectsInflatedRestoredReservation(t *testing.T) {
 	}))
 	require.ErrorIs(t, s.verifyV4GenerationQuota(ctx), ErrInvalidExportBudget)
 }
+
+func TestV4HistoryPrepareReservesAbortOnFullLedger(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	require.NoError(t, s.ApplyRaftEntry(ctx, 11, func(tx context.Context) error {
+		return s.StageMVCCActivation(tx, MVCCActivation{Group: 2, Index: 11, ConfigurationIndex: 1, Term: 3,
+			Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
+	}))
+	hold := MVCCHistoryHold{
+		Source:             MigrationCaptureIdentity{JobID: 7, SourceGroupID: 2, Generation: 1, Index: 11, Lineage: [32]byte{7}},
+		ConfigurationIndex: 1, PrepareIndex: 13,
+	}
+	const filler = 8
+	fillLedger := func(tx context.Context) error {
+		ledger, err := readOrInitializeV4AbortLedger(tx, s)
+		if err != nil {
+			return err
+		}
+		cost := 2*v4ControlFieldPairBytes + len(v4AbortReserveKey(filler)) + v4SequenceBytes + len(v4ParticipantAbortKey(filler))
+		return ReserveV4ParticipantAbort(tx, s, filler, int(ledger.remainingBytes)-cost)
+	}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 12, fillLedger))
+	_, err := s.ApplyV4HistoryPrepare(ctx, 13, hold, 128)
+	require.ErrorIs(t, err, ErrInvalidExportBudget)
+	_, _, exists, err := s.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	require.NoError(t, s.ApplyRaftEntry(ctx, 14, func(tx context.Context) error {
+		return ReleaseV4AbortReserve(tx, s, filler, 0)
+	}))
+	hold.PrepareIndex = 15
+	_, err = s.ApplyV4HistoryPrepare(ctx, 15, hold, 128)
+	require.NoError(t, err)
+	require.NoError(t, s.ApplyRaftEntry(ctx, 16, fillLedger))
+	snap, err := s.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snap.Close()) })
+	var raw bytes.Buffer
+	_, err = snap.WriteTo(&raw)
+	require.NoError(t, err)
+	restored := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, restored.Restore(&raw))
+	require.NoError(t, restored.ApplyRaftEntry(ctx, 17, func(tx context.Context) error {
+		if err := StageV4ParticipantAbort(tx, restored, hold.Source.JobID, []byte("applied ABORT"), nil); err != nil {
+			return err
+		}
+		return StageV4AbortHistoryRelease(tx, restored, hold)
+	}))
+	_, _, exists, err = restored.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
+func TestV4LegacyPreparationRequiresResolutionBeforeAbortRecovery(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	const job = 7
+	brackets := []V4BracketCapacity{{Bracket: 1, MaxPages: 2, Control: V4ControlCapacity{Records: 4, Bytes: 512}}}
+	terminal := V4ControlCapacity{Records: 3, Bytes: 512}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return ReplayV4LegacyJobCapacity(tx, s, job, [32]byte{7}, brackets, terminal)
+	}))
+	err := s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return StageV4ParticipantAbort(tx, s, job, []byte("applied ABORT"), nil)
+	})
+	require.ErrorIs(t, err, ErrMigrationOwnership)
+	require.ErrorContains(t, err, "legacy V4 preparation must be resolved")
+	require.NoError(t, CheckV4ParticipantUndecided(ctx, s, job))
+}

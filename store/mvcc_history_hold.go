@@ -178,6 +178,47 @@ func (s *pebbleStore) ApplyMVCCHistoryHold(ctx context.Context, index uint64, ho
 	return report, nil
 }
 
+// ApplyV4HistoryPrepare reserves the terminal receipt in the same durable
+// batch as the initial hold. Confirmation cannot strand a hold on a full ledger.
+func (s *pebbleStore) ApplyV4HistoryPrepare(ctx context.Context, index uint64, hold MVCCHistoryHold, abortBytes int) (MVCCHistoryWatermarks, error) {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	var report MVCCHistoryWatermarks
+	err := s.ApplyRaftEntry(ctx, index, func(tx context.Context) error {
+		var err error
+		report, err = s.stageV4HistoryPrepare(tx, index, hold)
+		if err != nil {
+			return err
+		}
+		return errors.WithStack(ReserveV4ParticipantAbort(tx, s, hold.Source.JobID, abortBytes))
+	})
+	return report, errors.WithStack(err)
+}
+
+func (s *pebbleStore) stageV4HistoryPrepare(ctx context.Context, index uint64, hold MVCCHistoryHold) (MVCCHistoryWatermarks, error) {
+	scope := s.raftEntryScopeFrom(ctx)
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	report := MVCCHistoryWatermarks{Pending: s.pendingMinRetainedTS, Committed: s.minRetainedTS}
+	if scope.db != s.db {
+		return report, ErrRaftEntryStoreSwapped
+	}
+	state, exists, err := s.readMVCCHistoryHold()
+	if err != nil {
+		return report, err
+	}
+	if err := s.validateMVCCHistoryHold(index, hold, MVCCHistoryPrepare, state, exists); err != nil {
+		return report, err
+	}
+	if err := s.stageMVCCHistoryHold(scope.batch, index, hold, MVCCHistoryPrepare, state); err != nil {
+		return report, err
+	}
+	scope.touched, scope.forceSync = true, true
+	return report, nil
+}
+
 func (s *pebbleStore) validateMVCCHistoryHold(index uint64, proposed MVCCHistoryHold, phase MVCCHistoryHoldPhase, state mvccHistoryState, exists bool) error {
 	if !s.usesLogicalMVCCRules() || !proposed.valid() || index < proposed.PrepareIndex {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
