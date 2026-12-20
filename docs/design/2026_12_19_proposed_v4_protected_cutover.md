@@ -31,10 +31,17 @@ using the same operation and job identity. Each participant can confirm a
 local history hold through its Raft group. The source can fence reads and
 writes and record a durable cut after a bounded lock scan.
 
+Each participant can apply a PREPARE entry with a supplied export plan.
+The source reserves checkpoint capacity and records the plan at its fenced
+cut. The target compares that plan, reserves all private brackets and their
+generation allowances in one indexed batch, and records its own receipt.
+A versioned V4-only ledger separates each bracket from the terminal allowance
+and keeps unrelated controls outside migration accounting.
+
 The split RPC still uses the legacy migration workflow. Protected
-cross-group split requires whole-job capacity reservation, independent
-participant PREPARE receipts, source export checkpoints, the V4 transfer
-service, target ownership publication and a recovery runner.
+cross-group split requires an authenticated source export plan, source
+checkpoints, the V4 transfer service, target ownership publication and
+terminal recovery through the split job runner.
 
 ## Invariants
 

@@ -107,7 +107,7 @@ func reservedTransferKey(key []byte) bool {
 	if bytes.HasPrefix(key, []byte(generationPrefix)) {
 		return true
 	}
-	return bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey
+	return bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey || string(key) == v4IsolatedBudgetKey || bytes.HasPrefix(key, []byte(v4JobBudgetPrefix))
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {

@@ -113,6 +113,7 @@ func (f *kvFSM) mvccStartupReferenceFSM() *kvFSM {
 		WithRouteActivationAuthorizer(f.routeActivationAuthorizer),
 		WithGenerationLookup(f.generationLookup),
 		WithRaftBootstrapIdentity(f.raftBootstrapIdentity.Cluster, f.raftBootstrapIdentity.Group))
+	reference.migrationCodec = f.migrationCodec
 	reference.migrationConfigurationIndex.Store(f.migrationConfigurationIndex.Load())
 	reference.migrationNamespaceVersion.Store(f.migrationNamespaceVersion.Load())
 	reference.migrationNamespaceMembers = f.migrationNamespaceMembers

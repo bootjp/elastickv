@@ -400,3 +400,35 @@ func (c MigrationCut) ReservationDigest() ([sha256.Size]byte, error) {
 	}
 	return sha256.Sum256(raw), nil
 }
+
+// V4TerminalDecisionBytes bounds the encoded catalog decisions for this
+// reserved range. Fill each seal and participant digest with the longest
+// canonical JSON encoding so the result is independent of export contents.
+func V4TerminalDecisionBytes(c MigrationCut) (commit, abort int, err error) {
+	reservation, err := c.reservation()
+	if err != nil {
+		return 0, 0, err
+	}
+	manifest, err := PlanMigrationV4Manifest(c.Source.Start, c.Source.End)
+	if err != nil {
+		return 0, 0, err
+	}
+	var digest [32]byte
+	for i := range digest {
+		digest[i] = 255
+	}
+	c.SourcePrepare, c.TargetPrepare = digest, digest
+	c.SourcePrepare[0]--
+	c.FenceTS, c.TargetWatermark = math.MaxUint64-1, math.MaxUint64-1
+	d := MigrationDecision{CommitVersion: math.MaxUint64, Cut: c, Manifest: manifest.Digest()}
+	for _, entry := range manifest.Entries() {
+		if entry.Disposition == MigrationV4Export {
+			d.Exports = append(d.Exports, MigrationSeal{BracketID: entry.BracketID, Header: digest, Seal: digest})
+		}
+	}
+	raw, err := d.encode()
+	if err != nil {
+		return 0, 0, err
+	}
+	return len(raw), len(reservation) + binary.Size(uint64(0)), nil
+}

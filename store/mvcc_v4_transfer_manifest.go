@@ -240,7 +240,7 @@ func (t *MigrationV4Transfer) persistProjectedSeal(raw []byte) error {
 		return err
 	}
 	credit := max(0, v4SealReservationBytes(len(s.end))-len(raw))
-	budget, err := v4AdmissionBudgetWithCredit(t.ctx, t.st, true, int64(credit))
+	budget, err := v4JobAdmissionBudget(t.ctx, t.st, t.job.identity.JobID, t.job.identity.BracketID, true, int64(credit))
 	if err != nil {
 		return err
 	}

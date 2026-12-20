@@ -94,7 +94,7 @@ func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStor
 			return errors.Join(errV4Stream, err)
 		}
 	}
-	budget, err := v4AdmissionBudget(ctx, st, true)
+	budget, err := v4JobAdmissionBudget(ctx, st, s.identity.JobID, s.identity.BracketID, true, 0)
 	if err != nil {
 		return err
 	}
@@ -146,9 +146,12 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 	// A reservation has the same key length and slot cost as a page. Only
 	// this bracket can exchange it for its next page, including after restart.
 	terminalKey := s.key('t', 0)
-	budget, hasReservation, err := pageAdmissionBudget(ctx, st, terminalKey, len(raw)+sha256.Size)
+	budget, hasReservation, err := pageAdmissionBudget(ctx, st, s.identity.JobID, s.identity.BracketID, terminalKey, len(raw)+sha256.Size)
 	if err != nil {
 		return err
+	}
+	if !budget.allowsV4Page(page) {
+		return ErrInvalidExportBudget
 	}
 	nextBytes := s.successorRecordBytes(page)
 	if nextBytes > 0 {
@@ -175,13 +178,17 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 	return stageV4PageProgress(ctx, st, progressKey, directoryKey, page.Sequence, count)
 }
 
-func pageAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, key []byte, recordBytes int) (v4ControlBudget, bool, error) {
+func (b v4ControlBudget) allowsV4Page(page *v4.Page) bool {
+	return b.maxPages == 0 || page.Sequence < b.maxPages || (page.Sequence == b.maxPages && page.Terminal)
+}
+
+func pageAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64, key []byte, recordBytes int) (v4ControlBudget, bool, error) {
 	reserved, err := readV4Metadata(ctx, st, key)
 	found := err == nil
 	if !found && !errors.Is(err, ErrKeyNotFound) {
 		return v4ControlBudget{}, false, err
 	}
-	budget, err := v4AdmissionBudgetWithCredit(ctx, st, false, int64(max(0, len(reserved)-recordBytes)))
+	budget, err := v4JobAdmissionBudget(ctx, st, job, bracket, false, int64(max(0, len(reserved)-recordBytes)))
 	if err != nil {
 		return budget, false, err
 	}

@@ -32,7 +32,7 @@ func StageParticipantDecision(ctx context.Context, st RaftControlMetadataStore, 
 	if !errors.Is(err, ErrKeyNotFound) {
 		return err
 	}
-	budget, err := v4AdmissionBudget(ctx, st, false)
+	budget, err := v4JobAdmissionBudget(ctx, st, job, 0, false, 0)
 	if err != nil {
 		return err
 	}
@@ -61,4 +61,67 @@ func StoredGeneration(ctx context.Context, st RaftControlMetadataStore, job, bra
 	}
 	capacity, err := decodeCapacity(raw)
 	return header, capacity, err
+}
+
+func v4SourcePreparationReceiptKey(job uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("migration-v4/source-prepare/"), job)
+}
+
+func ReadV4SourcePreparationReceipt(ctx context.Context, st RaftControlMetadataStore, job uint64) ([]byte, error) {
+	raw, err := readV4Metadata(ctx, st, v4SourcePreparationReceiptKey(job))
+	if !errors.Is(err, ErrKeyNotFound) {
+		return raw, err
+	}
+	if _, quotaErr := readV4JobCapacity(ctx, st, job, 0); !errors.Is(quotaErr, ErrKeyNotFound) {
+		return nil, errors.Join(ErrInvalidExportBudget, quotaErr)
+	}
+	return nil, err
+}
+
+func StageV4SourcePreparationReceipt(ctx context.Context, st RaftControlMetadataStore, job uint64, raw []byte) error {
+	return stageV4PreparationReceipt(ctx, st, job, v4SourcePreparationReceiptKey(job), raw)
+}
+
+func v4TargetPreparationKey(job uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("migration-v4/target-prepare/"), job)
+}
+
+func ReadV4TargetPreparation(ctx context.Context, st RaftControlMetadataStore, job uint64) ([]byte, error) {
+	return readV4Metadata(ctx, st, v4TargetPreparationKey(job))
+}
+
+// StageV4TargetPreparation stores the immutable target receipt, consuming
+// the separate terminal allowance before returning success.
+func StageV4TargetPreparation(ctx context.Context, st RaftControlMetadataStore, job uint64, raw []byte) error {
+	return stageV4PreparationReceipt(ctx, st, job, v4TargetPreparationKey(job), raw)
+}
+
+func stageV4PreparationReceipt(ctx context.Context, st RaftControlMetadataStore, job uint64, key, raw []byte) error {
+	if v4IndexedScope(ctx, st) == nil || len(raw) == 0 {
+		return ErrRaftControlScopeRequired
+	}
+	if prior, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {
+		if err != nil || !bytes.Equal(prior, raw) {
+			return errors.Join(ErrMigrationOwnership, err)
+		}
+		return nil
+	}
+	budget, err := v4JobAdmissionBudget(ctx, st, job, 0, false, 0)
+	if err != nil || budget.job != job || job == 0 {
+		return errors.Join(ErrMigrationOwnership, err)
+	}
+	budget.add(len(key), len(raw))
+	if err := budget.stage(ctx, st); err != nil {
+		return err
+	}
+	return stageV4Metadata(ctx, st, key, raw)
+}
+
+// V4TargetTerminalCapacity reserves the preparation receipt and both
+// possible terminal decision records.
+func V4TargetTerminalCapacity(job uint64, prepare, commit, abort int) V4ControlCapacity {
+	abortKey := binary.BigEndian.AppendUint64([]byte("migration-v4/participant-abort/"), job)
+	const terminalRecords = 3
+	return V4ControlCapacity{Records: terminalRecords, Bytes: int64(terminalRecords*v4ControlFieldPairBytes + len(v4TargetPreparationKey(job)) +
+		len(participantDecisionKey(job)) + len(abortKey) + prepare + commit + abort)}
 }

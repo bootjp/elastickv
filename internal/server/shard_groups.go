@@ -437,7 +437,7 @@ func (b shardGroupBuilder) newDataGroupFSM(st store.MVCCStore, applier *encrypti
 	opts := fsmOptionsForGroup(applier, b.routeEngine, groupID, b.encWiring, b.applyObservers...)
 	if bootstrapSpec != nil {
 		opts = append(opts, kv.WithRaftBootstrapIdentity(bootstrapSpec.Config.Local.Cluster, groupID))
-		opts = append(opts, kv.WithGenerationLookup(kv.AppliedGenerationLookup(migrationwire.Codec{})))
+		opts = append(opts, kv.WithProtectedV4Codec(migrationwire.Codec{}))
 	}
 	if trust != nil {
 		opts = append(opts, kv.WithMVCCActivationAuthorizer(trust.authorize), kv.WithMVCCLearnerCompletionAuthorizer(trust.authorizeLearnerCompletion))

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const protectedLearnerTestControllerToken = "protected-learner-controller-e2e"
@@ -302,6 +304,100 @@ func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *te
 	require.NoError(t, err)
 	require.Greater(t, prepared.CutEntry.Index, frozen.Frozen.Index)
 	require.GreaterOrEqual(t, prepared.FenceTS, targetWatermark)
+	testV4TargetPreparation(t, source, target, cut, prepared, targetHold)
+}
+
+func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtectedNode, cut distribution.MigrationCut,
+	source kv.V4SourcePreparation, hold store.MVCCHistoryHold,
+) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	rt := node.runtime
+	command := kv.V4TargetPrepareCommand{Cut: cut, Source: source, Terminal: store.V4ControlCapacity{Records: 4, Bytes: 64 << 10}}
+	command.Brackets = v4NativeTargetBrackets(t, rt.BootstrapPeerConfig.Local.Cluster, cut, source, hold)
+	sourcePlan := nativeTestSourcePlan(t, command.Brackets, command.Terminal)
+	prepared, err := nativeV4HistoryTestInternal(sourceNode.runtime).PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
+		sourcePlan, sourceNode.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Greater(t, prepared.PrepareEntry.Index, source.CutEntry.Index)
+	sourceRetry, err := nativeV4HistoryTestInternal(sourceNode.runtime).PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
+		sourcePlan, sourceNode.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Equal(t, prepared, sourceRetry)
+	command.Source = prepared
+	internal := nativeV4HistoryTestInternal(rt)
+	tooSmall := command
+	tooSmall.Terminal.Records = 1
+	_, err = internal.PrepareV4MigrationTarget(ctx, tooSmall, node.domain.OperationAdmission)
+	require.ErrorIs(t, err, store.ErrInvalidExportBudget)
+	result, err := internal.PrepareV4MigrationTarget(ctx, command, node.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Equal(t, source.CutEntry, result.SourceCut)
+	require.Equal(t, prepared.PrepareEntry, result.SourcePrepared)
+	require.Equal(t, hold, result.Hold)
+	require.Greater(t, result.Applied.Index, hold.PrepareIndex)
+	require.NotZero(t, result.CapacityPlan)
+	retry, err := internal.PrepareV4MigrationTarget(ctx, command, node.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Equal(t, result, retry)
+
+	meta, ok := rt.Store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	raw, err := store.ReadV4TargetPreparation(ctx, meta, cut.JobID)
+	require.NoError(t, err)
+	var durable kv.V4TargetPreparation
+	require.NoError(t, json.Unmarshal(raw, &durable))
+	require.Equal(t, result, durable)
+}
+
+func nativeTestSourcePlan(t *testing.T, brackets []kv.V4TargetBracket, terminal store.V4ControlCapacity) kv.V4SourceExportPlan {
+	t.Helper()
+	plan := kv.V4SourceExportPlan{TargetBrackets: brackets, Terminal: terminal}
+	for _, bracket := range brackets {
+		var opening pb.MigrationV4AuthenticatedHeader
+		require.NoError(t, pb.UnmarshalMigrationV4(bracket.Header, &opening))
+		plan.SourceCredits = append(plan.SourceCredits, store.V4BracketCapacity{
+			Bracket: opening.GetHeader().GetBracketId(), MaxPages: bracket.MaxPages,
+			Control: store.V4ControlCapacity{Records: 16, Bytes: 64 << 10},
+		})
+	}
+	slices.SortFunc(plan.SourceCredits, func(a, b store.V4BracketCapacity) int { return cmp.Compare(a.Bracket, b.Bracket) })
+	return plan
+}
+
+func v4NativeTargetBrackets(t *testing.T, cluster raftbootstrap.UUID, cut distribution.MigrationCut,
+	source kv.V4SourcePreparation, target store.MVCCHistoryHold,
+) []kv.V4TargetBracket {
+	t.Helper()
+	sourceHold, err := kv.V4HistoryHoldDigest(source.Hold)
+	require.NoError(t, err)
+	targetHold, err := kv.V4HistoryHoldDigest(target)
+	require.NoError(t, err)
+	manifest, err := distribution.PlanMigrationV4Manifest(cut.Source.Start, cut.Source.End)
+	require.NoError(t, err)
+	var brackets []kv.V4TargetBracket
+	for _, entry := range manifest.Entries() {
+		if entry.Disposition != distribution.MigrationV4Export {
+			continue
+		}
+		header := &pb.MigrationV4JobHeader{
+			JobId: cut.JobID, SourceGroupId: cut.Source.GroupID, TargetGroupId: cut.TargetGroup, BracketId: entry.BracketID,
+			SourceLineage: cluster[:], TargetLineage: cluster[:], OwnershipGeneration: kv.V4OwnershipGeneration(source.Reservation),
+			SourceConfigurationIndex: source.Hold.ConfigurationIndex, TargetConfigurationIndex: target.ConfigurationIndex,
+			DescriptorDigest: source.Reservation[:], SourceHoldId: sourceHold[:], TargetHoldId: targetHold[:],
+			HistoryFloor: source.Hold.Floor, FencedCut: source.FenceTS, RouteStart: cut.Source.Start, RouteEnd: cut.Source.End,
+			PhysicalStart: entry.Start, PhysicalEnd: entry.End,
+		}
+		opening := &pb.MigrationV4AuthenticatedHeader{Header: header, AuthorityProof: source.CutEntry.Digest[:]}
+		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(opening)
+		require.NoError(t, err)
+		brackets = append(brackets, kv.V4TargetBracket{
+			Header: raw, Profile: store.MigrationV4PageLimits{ScanRows: 64, Rows: 16, KeyBytes: 4096, Bytes: 4096},
+			Generation: store.GenerationCapacity{Rows: 32, Bytes: 4096}, MaxPages: 2,
+		})
+	}
+	return brackets
 }
 
 func testV4TargetWatermark(t *testing.T, target *enablementProtectedNode) uint64 {

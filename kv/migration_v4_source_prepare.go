@@ -23,6 +23,15 @@ type V4SourcePrepareCommand struct {
 	Term            uint64
 	TargetWatermark uint64
 	Checkpoint      *V4SourceDrainCheckpoint `json:",omitempty"`
+	Plan            *V4SourceExportPlan      `json:",omitempty"`
+}
+
+// V4SourceExportPlan binds the target export profile and the source's
+// durable checkpoint budget to the completed source cut.
+type V4SourceExportPlan struct {
+	TargetBrackets []V4TargetBracket
+	SourceCredits  []store.V4BracketCapacity
+	Terminal       store.V4ControlCapacity
 }
 
 type V4SourceDrainCheckpoint struct {
@@ -44,6 +53,8 @@ type V4SourcePreparation struct {
 	Frozen          raftengine.AppliedEntryIdentity
 	Cursor          []byte
 	CutEntry        raftengine.AppliedEntryIdentity
+	PrepareEntry    raftengine.AppliedEntryIdentity `json:",omitzero"`
+	ExportPlan      [32]byte                        `json:",omitzero"`
 }
 
 var errV4SourcePreparePending = errors.New("V4 source has prepared transaction locks")
@@ -68,7 +79,8 @@ func MarshalV4SourcePrepare(c V4SourcePrepareCommand) ([]byte, error) {
 
 func (c V4SourcePrepareCommand) valid() bool {
 	return c.Witness.Group == c.Cut.Source.GroupID && v4UndecidedReservation(c.Cut) &&
-		c.Term != 0 && c.TargetWatermark != 0 && c.TargetWatermark < math.MaxUint64 && validV4DrainCheckpoint(c.Checkpoint)
+		c.Term != 0 && c.TargetWatermark != 0 && c.TargetWatermark < math.MaxUint64 && validV4DrainCheckpoint(c.Checkpoint) &&
+		(c.Plan == nil || c.Checkpoint == nil)
 }
 
 func v4UndecidedReservation(c distribution.MigrationCut) bool {
@@ -167,12 +179,15 @@ func (f *kvFSM) applyIndexedV4SourcePrepare(ctx context.Context, st v4SourcePrep
 			return err
 		}
 		result, err = f.advanceV4SourcePrepare(tx, st, c, entry)
-		if errors.Is(err, store.ErrMigrationOwnership) {
+		if c.Plan == nil && errors.Is(err, store.ErrMigrationOwnership) {
 			rejection = err
 			return nil
 		}
 		return err
 	})
+	if errors.IsAny(err, store.ErrInvalidExportBudget, store.ErrMigrationOwnership) {
+		return errors.WithStack(err)
+	}
 	if err != nil {
 		return haltErr(err)
 	}
@@ -192,7 +207,7 @@ func replayV4SourcePrepare(ctx context.Context, st store.RaftControlMetadataStor
 	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
 		return V4SourcePreparation{}, nil, err
 	}
-	if result.CutEntry == entry {
+	if result.CutEntry == entry || result.PrepareEntry == entry {
 		return result, nil, nil
 	}
 	return V4SourcePreparation{}, errV4SourcePrepareReplay, nil
@@ -204,7 +219,7 @@ func (f *kvFSM) advanceV4SourcePrepare(ctx context.Context, st v4SourcePrepareSt
 		return next, err
 	}
 	prior, err := ReadV4SourcePreparation(ctx, st, c.Cut.JobID)
-	if errors.Is(err, store.ErrKeyNotFound) && c.Checkpoint == nil {
+	if errors.Is(err, store.ErrKeyNotFound) && c.Checkpoint == nil && c.Plan == nil {
 		return f.freezeV4Source(ctx, st, c.Cut, entry, next)
 	}
 	if err != nil {
@@ -243,11 +258,20 @@ func (f *kvFSM) advanceFrozenV4Source(ctx context.Context, st v4SourcePrepareSto
 	if !v4SourcePrepareFenceMatches(guard, c.Cut, prior) {
 		return binding, errors.WithStack(store.ErrMigrationOwnership)
 	}
+	if c.Plan != nil {
+		return finalizeV4SourcePrepare(ctx, st, c, entry, prior)
+	}
+	return f.applyV4SourceDrainCheckpoint(ctx, st, c, entry, prior)
+}
+
+func (f *kvFSM) applyV4SourceDrainCheckpoint(ctx context.Context, st v4SourcePrepareStore, c V4SourcePrepareCommand,
+	entry raftengine.AppliedEntryIdentity, prior V4SourcePreparation,
+) (V4SourcePreparation, error) {
 	if c.Checkpoint == nil || prior.CutEntry.Index != 0 {
 		return prior, nil
 	}
 	if c.Checkpoint.Frozen != prior.Frozen || !bytes.Equal(c.Checkpoint.Prior, prior.Cursor) {
-		return binding, errors.WithStack(store.ErrMigrationOwnership)
+		return prior, errors.WithStack(store.ErrMigrationOwnership)
 	}
 	prior.Cursor = c.Checkpoint.Next
 	if prior.Cursor != nil {
@@ -344,7 +368,11 @@ func v4SourcePrepareHoldMatches(hold store.MVCCHistoryHold, cut distribution.Mig
 	return hold.Source.SourceGroupID == id.Group && hold.Source.JobID == cut.JobID &&
 		hold.Source.Generation == cut.Version && hold.Source.Lineage == V4ParticipantHoldLineage(id, reservation) &&
 		hold.Source.Index == activation && hold.PrepareIndex > activation && hold.Floor != 0 && hold.ConfigurationIndex == config &&
-		bytes.Equal(hold.Start, cut.Source.Start) && bytes.Equal(hold.End, cut.Source.End)
+		v4HoldRangeMatches(hold, cut.Source.Start, cut.Source.End)
+}
+
+func v4HoldRangeMatches(hold store.MVCCHistoryHold, start, end []byte) bool {
+	return bytes.Equal(hold.Start, start) && (hold.End == nil) == (end == nil) && bytes.Equal(hold.End, end)
 }
 
 func v4SourcePrepareFenceMatches(guard store.TargetStagedReadinessState, cut distribution.MigrationCut, prior V4SourcePreparation) bool {
@@ -354,8 +382,7 @@ func v4SourcePrepareFenceMatches(guard store.TargetStagedReadinessState, cut dis
 }
 
 func v4SourceGuardRangeMatches(guard store.TargetStagedReadinessState, hold store.MVCCHistoryHold) bool {
-	return (guard.RouteEnd == nil) == (hold.End == nil) &&
-		bytes.Equal(guard.RouteStart, hold.Start) && bytes.Equal(guard.RouteEnd, hold.End)
+	return v4HoldRangeMatches(hold, guard.RouteStart, guard.RouteEnd)
 }
 
 func sameV4SourcePreparation(prior, next V4SourcePreparation) bool {
@@ -395,7 +422,10 @@ func ScanV4SourceDrainCheckpoint(ctx context.Context, st store.MVCCStore,
 
 func ReadV4SourcePreparation(ctx context.Context, st store.RaftControlMetadataStore, job uint64) (V4SourcePreparation, error) {
 	var p V4SourcePreparation
-	raw, err := st.ReadRaftControlMetadata(ctx, v4SourcePrepareKey(job))
+	raw, err := store.ReadV4SourcePreparationReceipt(ctx, st, job)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		raw, err = st.ReadRaftControlMetadata(ctx, v4SourcePrepareKey(job))
+	}
 	if err != nil {
 		return p, errors.WithStack(err)
 	}
@@ -410,11 +440,19 @@ func ReadV4SourcePreparation(ctx context.Context, st store.RaftControlMetadataSt
 }
 
 func validV4SourcePreparation(p V4SourcePreparation, job uint64) bool {
-	if !validV4FrozenSource(p, job) || !validV4SourceDrainCursor(p.Cursor) {
+	if !validV4FrozenSource(p, job) || !validV4SourceDrainCursor(p.Cursor) || !validV4SourcePrepareEntry(p) {
 		return false
 	}
 	return p.CutEntry == (raftengine.AppliedEntryIdentity{}) || (p.Cursor == nil &&
 		validV4SourceApplyIdentity(p.CutEntry) && p.CutEntry.Index > p.Frozen.Index && p.CutEntry.Term >= p.Frozen.Term)
+}
+
+func validV4SourcePrepareEntry(p V4SourcePreparation) bool {
+	if p.PrepareEntry == (raftengine.AppliedEntryIdentity{}) {
+		return p.ExportPlan == ([32]byte{})
+	}
+	return validV4SourceApplyIdentity(p.PrepareEntry) && p.CutEntry.Index != 0 &&
+		p.PrepareEntry.Index > p.CutEntry.Index && p.PrepareEntry.Term >= p.CutEntry.Term && p.ExportPlan != ([32]byte{})
 }
 
 func validV4FrozenSource(p V4SourcePreparation, job uint64) bool {

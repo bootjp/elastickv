@@ -19,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/internal/s3keys"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 )
@@ -40,6 +41,7 @@ func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
 
 type kvFSM struct {
 	generationLookup          GenerationLookup
+	migrationCodec            v4.Codec
 	mvccStartupVerifier       MVCCStartupVerifier
 	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
@@ -3642,6 +3644,9 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 }
 
 func (f *kvFSM) applyV4ControlFrame(ctx context.Context, data []byte) (any, bool) {
+	if bytes.HasPrefix(data, []byte(v4TargetPrepareFrame)) {
+		return f.applyV4TargetPrepare(ctx, data), true
+	}
 	if bytes.HasPrefix(data, []byte(v4ParticipantHoldFrame)) {
 		return f.applyV4ParticipantHold(ctx, data), true
 	}

@@ -18,6 +18,15 @@ func WithGenerationLookup(lookup GenerationLookup) FSMOption {
 	return func(f *kvFSM) { f.generationLookup = lookup }
 }
 
+// WithProtectedV4Codec uses the native translation for serving and
+// participant apply in a protected data group.
+func WithProtectedV4Codec(codec v4.Codec) FSMOption {
+	return func(f *kvFSM) {
+		f.migrationCodec = codec
+		f.generationLookup = AppliedGenerationLookup(codec)
+	}
+}
+
 func (g *ShardGroup) ConfigureGenerationLookup(codec v4.Codec) {
 	g.generationCodec = codec
 	g.generationLookup = AppliedGenerationLookup(codec)

@@ -1,0 +1,148 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"testing"
+
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
+)
+
+func TestV4WholeJobCapacitySurvivesReplayAndSnapshot(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	brackets := []V4BracketCapacity{
+		{Bracket: 1, MaxPages: 3, Control: V4ControlCapacity{Records: 4, Bytes: 160}},
+		{Bracket: 9, MaxPages: 2, Control: V4ControlCapacity{Records: 8, Bytes: 512}},
+	}
+	terminal := V4ControlCapacity{Records: 2, Bytes: 256}
+	plan := [32]byte{7}
+
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		if err := stageV4Metadata(tx, s, []byte("migration-v4/prior"), []byte("retained")); err != nil {
+			return err
+		}
+		return s.StageRaftControlMetadata(tx, []byte("unrelated"), make([]byte, 1<<16))
+	}))
+	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, 1, plan, brackets, terminal)
+	}))
+	isolated, found, err := readV4IsolatedBudget(ctx, s)
+	require.NoError(t, err)
+	require.True(t, found)
+	baseline := newV4ControlBudget()
+	require.EqualValues(t, 19, baseline.records-isolated.records)
+	require.Less(t, baseline.remainingBytes-isolated.remainingBytes, int64(2048))
+
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+		b, err := v4JobAdmissionBudget(tx, s, 1, 1, false, 0)
+		if err != nil {
+			return err
+		}
+		b.add(30, 200)
+		return b.stage(tx, s)
+	}), ErrInvalidExportBudget)
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 4, func(tx context.Context) error {
+		_, err := v4JobAdmissionBudget(tx, s, 1, 2, false, 0)
+		return err
+	}), ErrMigrationOwnership)
+	require.NoError(t, s.ApplyRaftEntry(ctx, 5, func(tx context.Context) error {
+		const pageKey = "migration-v4/fixture-page"
+		b, err := v4JobAdmissionBudget(tx, s, 1, 1, false, 0)
+		if err != nil {
+			return err
+		}
+		b.add(len(pageKey), 64)
+		if err := b.stage(tx, s); err != nil {
+			return err
+		}
+		return stageV4Metadata(tx, s, []byte(pageKey), make([]byte, 64))
+	}))
+	require.NoError(t, s.ApplyRaftEntry(ctx, 6, func(tx context.Context) error {
+		if err := StageV4JobCapacity(tx, s, 1, plan, brackets, terminal); err != nil {
+			return err
+		}
+		return StageParticipantDecision(tx, s, 1, []byte("terminal decision"))
+	}))
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 7, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, 1, [32]byte{8}, brackets, terminal)
+	}), ErrMigrationOwnership)
+	assertV4CapacityRestored(t, s, isolated, brackets)
+}
+
+func assertV4CapacityRestored(t *testing.T, s *pebbleStore, isolated v4ControlBudget, brackets []V4BracketCapacity) {
+	t.Helper()
+	snap, err := s.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snap.Close()) })
+	var raw bytes.Buffer
+	_, err = snap.WriteTo(&raw)
+	require.NoError(t, err)
+	dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, dst.Restore(&raw))
+	ctx := t.Context()
+	budget, found, err := readV4IsolatedBudget(ctx, dst)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, isolated, budget)
+	used, err := readV4JobCapacity(ctx, dst, 1, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, used.balance.Records)
+	require.EqualValues(t, 3, used.maxPages)
+	unused, err := readV4JobCapacity(ctx, dst, 1, 9)
+	require.NoError(t, err)
+	require.Equal(t, brackets[1].Control, unused.balance)
+	terminal, err := readV4JobCapacity(ctx, dst, 1, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, terminal.balance.Records)
+}
+
+func TestV4WholeJobCapacityFailureLeavesNoReservation(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleLegacyKeys)
+	ctx := t.Context()
+	plan := [32]byte{1}
+	brackets := []V4BracketCapacity{
+		{Bracket: 1, MaxPages: 1, Control: V4ControlCapacity{Records: 10, Bytes: 512}},
+		{Bracket: 2, MaxPages: 1, Control: V4ControlCapacity{Records: 10, Bytes: newV4ControlBudget().remainingBytes}},
+	}
+	err := s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, 1, plan, brackets, V4ControlCapacity{Records: 2, Bytes: 256})
+	})
+	require.ErrorIs(t, err, ErrInvalidExportBudget)
+	_, found, err := readV4IsolatedBudget(ctx, s)
+	require.NoError(t, err)
+	require.False(t, found)
+	for _, bracket := range []uint64{0, 1, 2} {
+		_, err := readV4JobCapacity(ctx, s, 1, bracket)
+		require.True(t, errors.Is(err, ErrKeyNotFound))
+	}
+}
+
+func TestV4IsolatedQuotaRejectsOrphanedBalances(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	brackets := []V4BracketCapacity{
+		{Bracket: 1, MaxPages: 1, Control: V4ControlCapacity{Records: 4, Bytes: 512}},
+	}
+	terminal := V4ControlCapacity{Records: 3, Bytes: 1024}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, 1, [32]byte{1}, brackets, terminal)
+	}))
+	remove := func(tx context.Context, key []byte) error {
+		return s.DeleteRaftControlMetadata(context.WithValue(tx, v4MetadataScope{}, true), key)
+	}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return remove(tx, v4JobBudgetKey(1, 0))
+	}))
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+		_, err := v4JobAdmissionBudget(tx, s, 1, 1, true, 0)
+		return err
+	}), ErrInvalidExportBudget)
+	require.NoError(t, s.ApplyRaftEntry(ctx, 4, func(tx context.Context) error {
+		return remove(tx, []byte(v4IsolatedBudgetKey))
+	}))
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 5, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, 2, [32]byte{2}, brackets, terminal)
+	}), ErrInvalidExportBudget)
+}
