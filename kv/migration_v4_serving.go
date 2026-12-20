@@ -92,7 +92,7 @@ func (g *ShardGroup) generationPoint(ctx context.Context, route distribution.Rou
 	return v, errors.WithStack(err)
 }
 
-func (s *ShardStore) readGenerationPoint(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts uint64) (store.VersionedValue, error) {
+func (s *ShardStore) readGenerationPoint(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts, expectedVersion uint64) (store.VersionedValue, error) {
 	legacyKey := legacyPointRouteKey(key)
 	if s.engine == nil || legacyKey == nil {
 		return g.generationPoint(ctx, route, key, ts)
@@ -101,11 +101,20 @@ func (s *ShardStore) readGenerationPoint(ctx context.Context, g *ShardGroup, rou
 		distribution.RouteQuery{Start: routeKey(key), Exact: true},
 		distribution.RouteQuery{Start: legacyKey, Exact: true},
 	)
-	legacy, ok := sameGroupLegacyGenerationRoute(route, resolved)
-	if !ok {
-		return g.generationPoint(ctx, route, key, ts)
+	if expectedVersion != 0 && version != expectedVersion {
+		return store.VersionedValue{}, errors.WithStack(ErrRouteCutoverPending)
 	}
-	return s.generationPointWithLegacyFallback(ctx, g, route, legacy, key, legacyKey, ts, version)
+	var record store.VersionedValue
+	var err error
+	if legacy, ok := sameGroupLegacyGenerationRoute(route, resolved); ok {
+		record, err = s.generationPointWithLegacyFallback(ctx, g, route, legacy, key, legacyKey, ts)
+	} else {
+		record, err = g.generationPoint(ctx, route, key, ts)
+	}
+	if s.engine.Version() != version {
+		return store.VersionedValue{}, errors.WithStack(ErrRouteCutoverPending)
+	}
+	return record, err
 }
 
 func sameGroupLegacyGenerationRoute(route distribution.Route, resolved [][]distribution.Route) (distribution.Route, bool) {
@@ -115,12 +124,17 @@ func sameGroupLegacyGenerationRoute(route distribution.Route, resolved [][]distr
 	primary, legacy := resolved[0][0], resolved[1][0]
 	ok := primary.RouteID == route.RouteID && primary.GroupID == route.GroupID &&
 		primary.MinWriteTSExclusive == route.MinWriteTSExclusive &&
-		legacy.RouteID != route.RouteID && legacy.GroupID == route.GroupID && versionCASInitialRoute(legacy)
+		legacy.RouteID != route.RouteID && legacy.GroupID == route.GroupID && readableLegacyGenerationFallbackRoute(legacy)
 	return legacy, ok
 }
 
+func readableLegacyGenerationFallbackRoute(route distribution.Route) bool {
+	return (route.State == distribution.RouteStateActive || route.State == distribution.RouteStateWriteFenced) &&
+		route.MinWriteTSExclusive == 0 && route.MigrationJobID == 0 && !route.StagedVisibilityActive
+}
+
 func (s *ShardStore) generationPointWithLegacyFallback(ctx context.Context, g *ShardGroup, route, legacy distribution.Route,
-	key, legacyKey []byte, ts, version uint64,
+	key, legacyKey []byte, ts uint64,
 ) (store.VersionedValue, error) {
 	checked, legacyErr := s.targetReadyRouteForRouteRange(ctx, g, legacy, legacyKey, nextScanCursor(legacyKey))
 	if legacyErr != nil || checked.RouteID != legacy.RouteID || checked.GroupID != legacy.GroupID || checked.MinWriteTSExclusive != 0 {
@@ -131,9 +145,6 @@ func (s *ShardStore) generationPointWithLegacyFallback(ctx context.Context, g *S
 		return store.VersionedValue{}, err
 	}
 	record, err := binding.GetAtWithLegacyFallback(ctx, meta, key, ts, legacyErr)
-	if s.engine.Version() != version {
-		return store.VersionedValue{}, errors.WithStack(ErrRouteCutoverPending)
-	}
 	return record, errors.WithStack(err)
 }
 

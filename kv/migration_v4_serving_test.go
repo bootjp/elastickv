@@ -193,6 +193,17 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	gotLegacy, err := shards.GetAt(ctx, legacyHash, 16)
 	require.NoError(t, err)
 	require.Equal(t, []byte("same-group legacy"), gotLegacy)
+	fencedCatalog := engine.AppliedCatalogSnapshot()
+	fencedCatalog.Version++
+	fencedCatalog.Routes[0].State = distribution.RouteStateWriteFenced
+	fencedEngine := distribution.NewEngine()
+	require.NoError(t, fencedEngine.ApplySnapshot(fencedCatalog))
+	fencedShards := NewShardStore(fencedEngine, map[uint64]*ShardGroup{7: g})
+	gotLegacy, err = fencedShards.GetAt(ctx, legacyHash, 16)
+	require.NoError(t, err)
+	require.Equal(t, []byte("same-group legacy"), gotLegacy, "a catalog write fence is not a read fence")
+	_, err = fencedShards.readGenerationPoint(ctx, g, route, legacyHash, 16, owner.version)
+	require.ErrorIs(t, err, ErrRouteCutoverPending, "routing against an older catalog needs a retry")
 	require.NoError(t, st.DeleteAt(ctx, legacyHash, 17))
 	_, err = shards.GetAt(ctx, legacyHash, 18)
 	require.ErrorIs(t, err, store.ErrKeyNotFound, "the new owner tombstone suppresses legacy fallback")
@@ -287,7 +298,7 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	}}
 	require.NoError(t, CheckMigrationRequest(ctx, st, route.GroupID, rawPut))
 
-	record, err := shards.localReadPoint(ctx, g, route, key, 30, true)
+	record, err := shards.localReadPoint(ctx, g, route, key, 30, 0, true)
 	require.NoError(t, err)
 	require.Equal(t, owner.token(13), record.ScopedVersion)
 	resp := apply(29, owner.token(12))
@@ -715,4 +726,38 @@ func TestExplicitPresenceBatchesKeepPositionsAcrossPromotedRoutes(t *testing.T) 
 	require.Equal(t, []int{0, 2}, batches[0].positions)
 	require.Equal(t, uint64(1), batches[1].route.RouteID)
 	require.Equal(t, []int{1, 3}, batches[1].positions)
+}
+
+func BenchmarkGenerationPointCatalogRouting(b *testing.B) {
+	engine := distribution.NewEngine()
+	require.NoError(b, engine.ApplySnapshot(distribution.CatalogSnapshot{Version: 23, Routes: []distribution.RouteDescriptor{
+		{RouteID: 1, GroupID: 7, End: []byte("a"), State: distribution.RouteStateActive},
+		{RouteID: 3, GroupID: 7, Start: []byte("a"), End: []byte("z"), State: distribution.RouteStateActive, MinWriteTSExclusive: 15},
+		{RouteID: 4, GroupID: 8, Start: []byte("z"), State: distribution.RouteStateActive},
+	}}))
+	key := store.HashFieldKey([]byte("key"), []byte("field"))
+	primaryKey, legacyKey := routeKey(key), legacyPointRouteKey(key)
+	route, _, found := engine.GetRouteWithVersion(primaryKey)
+	require.True(b, found)
+	b.Run("SingleRoute", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _, ok := engine.GetRouteWithVersion(primaryKey)
+			if !ok {
+				b.Fatal("route missing")
+			}
+		}
+	})
+	b.Run("SameGroupLegacy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			resolved, _ := engine.ResolveRoutesWithVersion(
+				distribution.RouteQuery{Start: primaryKey, Exact: true},
+				distribution.RouteQuery{Start: legacyKey, Exact: true},
+			)
+			if _, ok := sameGroupLegacyGenerationRoute(route, resolved); !ok {
+				b.Fatal("legacy route missing")
+			}
+		}
+	})
 }

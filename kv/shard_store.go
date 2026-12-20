@@ -427,10 +427,10 @@ func (s *ShardStore) readPointInGroup(ctx context.Context, g *ShardGroup, route 
 		return store.VersionedValue{}, err
 	}
 	if engineForGroup(g) == nil {
-		return s.localReadPoint(ctx, g, route, key, ts, needCommitTS)
+		return s.localReadPoint(ctx, g, route, key, ts, readRouteVersion, needCommitTS)
 	}
 	if isLinearizableRaftLeader(ctx, engineForGroup(g)) {
-		return s.leaderReadPoint(ctx, g, route, key, ts, needCommitTS)
+		return s.leaderReadPoint(ctx, g, route, key, ts, readRouteVersion, needCommitTS)
 	}
 	if err := s.verifyTargetReadinessForRange(ctx, g, route, key, nextScanCursor(key)); err != nil {
 		return store.VersionedValue{}, err
@@ -629,7 +629,7 @@ func isLinearizableRaftLeader(ctx context.Context, engine raftengine.LeaderView)
 	return err == nil
 }
 
-func (s *ShardStore) leaderReadPoint(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts uint64, needCommitTS bool) (store.VersionedValue, error) {
+func (s *ShardStore) leaderReadPoint(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts, readRouteVersion uint64, needCommitTS bool) (store.VersionedValue, error) {
 	var err error
 	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
 	if err != nil {
@@ -640,15 +640,15 @@ func (s *ShardStore) leaderReadPoint(ctx context.Context, g *ShardGroup, route d
 			return store.VersionedValue{}, err
 		}
 	}
-	return s.localReadPoint(ctx, g, route, key, ts, needCommitTS)
+	return s.localReadPoint(ctx, g, route, key, ts, readRouteVersion, needCommitTS)
 }
 
 func (s *ShardStore) localGetAt(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts uint64) ([]byte, error) {
-	result, err := s.localReadPoint(ctx, g, route, key, ts, false)
+	result, err := s.localReadPoint(ctx, g, route, key, ts, 0, false)
 	return result.Value, err
 }
 
-func (s *ShardStore) localReadPoint(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts uint64, needCommitTS bool) (store.VersionedValue, error) {
+func (s *ShardStore) localReadPoint(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts, readRouteVersion uint64, needCommitTS bool) (store.VersionedValue, error) {
 	var err error
 	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
 	if err != nil {
@@ -669,7 +669,7 @@ func (s *ShardStore) localReadPoint(ctx context.Context, g *ShardGroup, route di
 		return readVersionOnInitialRoute(ctx, g, route, key, ts)
 	}
 	if g.generationRoute(ctx, route) {
-		return s.readGenerationPoint(ctx, g, route, key, ts)
+		return s.readGenerationPoint(ctx, g, route, key, ts, readRouteVersion)
 	}
 	value, err := g.Store.GetAt(ctx, key, ts)
 	return store.VersionedValue{Value: value}, errors.WithStack(err)
