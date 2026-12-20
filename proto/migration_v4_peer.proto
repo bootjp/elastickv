@@ -28,8 +28,17 @@ message MigrationV4ParticipantStepRequest {
   bytes parameters = 5;
 }
 
+enum MigrationV4ParticipantRejection {
+  MIGRATION_V4_PARTICIPANT_REJECTION_NONE = 0;
+  MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY = 1;
+  MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED = 2;
+}
+
 message MigrationV4ParticipantStepResponse {
   bytes request_digest = 1;
   // Step-specific applied state retrieved by the participant leader.
   bytes applied = 2;
+  // A definitive rejection from the participant. RPC failure cannot stand in
+  // for this authenticated response.
+  MigrationV4ParticipantRejection rejection = 3;
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"slices"
 	"sort"
 
 	"github.com/bootjp/elastickv/internal/peersession"
@@ -36,11 +37,23 @@ func MigrationV4PeerMethod(group uint64) peersession.Method {
 		Reply: func(request peersession.Message, body any) (peersession.Message, error) {
 			reply, ok := body.(*pb.MigrationV4ParticipantStepResponse)
 			if !ok || !bootstrapExactProto(reply) || len(reply.GetApplied()) > raftbootstrap.MaxFileSize ||
-				!bytes.Equal(reply.GetRequestDigest(), request.Declaration[:]) {
+				!bytes.Equal(reply.GetRequestDigest(), request.Declaration[:]) || !validV4StepReply(reply) {
 				return peersession.Message{}, peersession.ErrFormat
 			}
 			return bootstrapControlReply(request), nil
 		},
+	}
+}
+
+func validV4StepReply(reply *pb.MigrationV4ParticipantStepResponse) bool {
+	switch reply.GetRejection() {
+	case pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_NONE:
+		return len(reply.GetApplied()) != 0
+	case pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY,
+		pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED:
+		return len(reply.GetApplied()) == 0
+	default:
+		return false
 	}
 }
 
@@ -74,10 +87,20 @@ func (n *BootstrapNetwork) MigrationV4CatalogPeerAddresses(group uint64) []strin
 	if n == nil || n.Control == nil {
 		return nil
 	}
-	local := n.Control.groups[group]
-	out := make([]string, 0, len(local.peers))
+	local, found := n.Control.groups[group]
+	if !found {
+		return nil
+	}
+	projection, found := local.owner.GroupProjection(group)
+	if !found {
+		return nil
+	}
+	out := make([]string, 0, len(projection.Configuration.State.Voters))
 	for address, peer := range local.peers {
-		if peer != local.Local {
+		if peer == local.Local || !slices.Contains(projection.Configuration.State.Voters, peer.Member) {
+			continue
+		}
+		if _, _, err := n.Control.target(group, address); err == nil {
 			out = append(out, address)
 		}
 	}

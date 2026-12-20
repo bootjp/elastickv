@@ -11,13 +11,13 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func (p *protectedV4Participants) request(ctx context.Context, cut distribution.MigrationCut,
@@ -37,10 +37,45 @@ func (p *protectedV4Participants) request(ctx context.Context, cut distribution.
 		}
 	}
 	reply, _, err := p.call(ctx, req)
-	if err != nil || result == nil {
+	if err != nil {
+		return err
+	}
+	if err := v4RejectionFromReply(step, reply.GetRejection()); err != nil || result == nil {
 		return err
 	}
 	return decodeV4Step(reply.GetApplied(), result)
+}
+
+type v4DefinitiveParticipantRejection struct {
+	cause error
+}
+
+func (e *v4DefinitiveParticipantRejection) Error() string { return e.cause.Error() }
+func (e *v4DefinitiveParticipantRejection) Unwrap() error { return e.cause }
+
+func v4RejectionFromReply(step pb.MigrationV4ParticipantStep, rejection pb.MigrationV4ParticipantRejection) error {
+	switch rejection {
+	case pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_NONE:
+		return nil
+	case pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY:
+		return v4CapacityRejection(step)
+	case pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED:
+		if step == v4PrepareTarget {
+			return &v4DefinitiveParticipantRejection{cause: kv.ErrV4TargetWatermarkExceeded}
+		}
+	}
+	return errors.WithStack(peersession.ErrFormat)
+}
+
+func v4CapacityRejection(step pb.MigrationV4ParticipantStep) error {
+	switch step {
+	case v4HoldHistory, v4PrepareSource, v4PrepareTarget, v4ExportPage:
+		return &v4DefinitiveParticipantRejection{cause: store.ErrInvalidExportBudget}
+	case v4CheckLeader, v4ReadExport, v4ReadSourceSeals, v4ReadSeals, pb.MigrationV4ParticipantStep_MIGRATION_V4_PARTICIPANT_STEP_UNSPECIFIED:
+		return errors.WithStack(peersession.ErrFormat)
+	default:
+		return errors.WithStack(peersession.ErrFormat)
+	}
 }
 
 func (p *protectedV4Participants) locate(ctx context.Context, group uint64) (string, error) {
@@ -69,7 +104,8 @@ func (p *protectedV4Participants) runPendingMigration(ctx context.Context, route
 	for _, cut := range page {
 		attempt, cancel := context.WithTimeout(ctx, time.Minute)
 		err := p.advanceMigration(attempt, routes, coord, cut)
-		if code := status.Code(err); code == codes.ResourceExhausted || code == codes.OutOfRange || errors.Is(err, store.ErrInvalidExportBudget) {
+		var rejected *v4DefinitiveParticipantRejection
+		if errors.As(err, &rejected) {
 			// Only an explicit participant rejection can select this path.
 			// The guarded catalog command arbitrates against any COMMIT.
 			abort := newProtectedV4Abandon(p.root, p.catalog, routes, coord)

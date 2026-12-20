@@ -10,11 +10,13 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
+	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -154,7 +156,7 @@ func testV4CapacityAbort(t *testing.T, ctx context.Context, runner *adapter.Dist
 		require.NoError(t, err)
 		require.NoError(t, routes.ApplySnapshot(snapshot))
 		err = runner.RunSplitJobRunnerOnce(ctx)
-		if status.Code(err) == codes.ResourceExhausted {
+		if errors.Is(err, store.ErrInvalidExportBudget) {
 			require.NoError(t, runner.RunSplitJobRunnerOnce(ctx))
 			decision, err := protectedV4AbortResolver(source.runtime)(ctx, job)
 			require.NoError(t, err)
@@ -165,4 +167,22 @@ func testV4CapacityAbort(t *testing.T, ctx context.Context, runner *adapter.Dist
 		require.NoError(t, err)
 	}
 	t.Fatal("definitive capacity rejection did not produce catalog ABORT")
+}
+
+func TestProtectedV4TransportFailureIsNotParticipantRejection(t *testing.T) {
+	for _, code := range []codes.Code{codes.ResourceExhausted, codes.OutOfRange, codes.Unavailable} {
+		transport := status.Error(code, "response was lost")
+		reply, err := v4ParticipantStepReply([32]byte{1}, nil, transport)
+		require.Nil(t, reply)
+		require.Error(t, err)
+		var rejected *v4DefinitiveParticipantRejection
+		require.False(t, errors.As(err, &rejected))
+	}
+	reply, err := v4ParticipantStepReply([32]byte{1}, nil, store.ErrInvalidExportBudget)
+	require.NoError(t, err)
+	rejection := v4RejectionFromReply(v4PrepareSource, reply.GetRejection())
+	var rejected *v4DefinitiveParticipantRejection
+	require.ErrorAs(t, rejection, &rejected)
+	require.ErrorIs(t, rejection, store.ErrInvalidExportBudget)
+	require.ErrorIs(t, v4RejectionFromReply(v4CheckLeader, reply.GetRejection()), peersession.ErrFormat)
 }

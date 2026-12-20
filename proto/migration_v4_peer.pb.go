@@ -88,6 +88,55 @@ func (MigrationV4ParticipantStep) EnumDescriptor() ([]byte, []int) {
 	return file_migration_v4_peer_proto_rawDescGZIP(), []int{0}
 }
 
+type MigrationV4ParticipantRejection int32
+
+const (
+	MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_NONE               MigrationV4ParticipantRejection = 0
+	MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY           MigrationV4ParticipantRejection = 1
+	MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED MigrationV4ParticipantRejection = 2
+)
+
+// Enum value maps for MigrationV4ParticipantRejection.
+var (
+	MigrationV4ParticipantRejection_name = map[int32]string{
+		0: "MIGRATION_V4_PARTICIPANT_REJECTION_NONE",
+		1: "MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY",
+		2: "MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED",
+	}
+	MigrationV4ParticipantRejection_value = map[string]int32{
+		"MIGRATION_V4_PARTICIPANT_REJECTION_NONE":               0,
+		"MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY":           1,
+		"MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED": 2,
+	}
+)
+
+func (x MigrationV4ParticipantRejection) Enum() *MigrationV4ParticipantRejection {
+	p := new(MigrationV4ParticipantRejection)
+	*p = x
+	return p
+}
+
+func (x MigrationV4ParticipantRejection) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MigrationV4ParticipantRejection) Descriptor() protoreflect.EnumDescriptor {
+	return file_migration_v4_peer_proto_enumTypes[1].Descriptor()
+}
+
+func (MigrationV4ParticipantRejection) Type() protoreflect.EnumType {
+	return &file_migration_v4_peer_proto_enumTypes[1]
+}
+
+func (x MigrationV4ParticipantRejection) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MigrationV4ParticipantRejection.Descriptor instead.
+func (MigrationV4ParticipantRejection) EnumDescriptor() ([]byte, []int) {
+	return file_migration_v4_peer_proto_rawDescGZIP(), []int{1}
+}
+
 type MigrationV4ParticipantStepRequest struct {
 	state              protoimpl.MessageState     `protogen:"open.v1"`
 	ParticipantGroupId uint64                     `protobuf:"varint,1,opt,name=participant_group_id,json=participantGroupId,proto3" json:"participant_group_id,omitempty"`
@@ -169,7 +218,10 @@ type MigrationV4ParticipantStepResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestDigest []byte                 `protobuf:"bytes,1,opt,name=request_digest,json=requestDigest,proto3" json:"request_digest,omitempty"`
 	// Step-specific applied state retrieved by the participant leader.
-	Applied       []byte `protobuf:"bytes,2,opt,name=applied,proto3" json:"applied,omitempty"`
+	Applied []byte `protobuf:"bytes,2,opt,name=applied,proto3" json:"applied,omitempty"`
+	// A definitive rejection from the participant. RPC failure cannot stand in
+	// for this authenticated response.
+	Rejection     MigrationV4ParticipantRejection `protobuf:"varint,3,opt,name=rejection,proto3,enum=MigrationV4ParticipantRejection" json:"rejection,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -218,6 +270,13 @@ func (x *MigrationV4ParticipantStepResponse) GetApplied() []byte {
 	return nil
 }
 
+func (x *MigrationV4ParticipantStepResponse) GetRejection() MigrationV4ParticipantRejection {
+	if x != nil {
+		return x.Rejection
+	}
+	return MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_NONE
+}
+
 var File_migration_v4_peer_proto protoreflect.FileDescriptor
 
 const file_migration_v4_peer_proto_rawDesc = "" +
@@ -230,10 +289,11 @@ const file_migration_v4_peer_proto_rawDesc = "" +
 	"\x12reservation_digest\x18\x04 \x01(\fR\x11reservationDigest\x12\x1e\n" +
 	"\n" +
 	"parameters\x18\x05 \x01(\fR\n" +
-	"parameters\"e\n" +
+	"parameters\"\xa5\x01\n" +
 	"\"MigrationV4ParticipantStepResponse\x12%\n" +
 	"\x0erequest_digest\x18\x01 \x01(\fR\rrequestDigest\x12\x18\n" +
-	"\aapplied\x18\x02 \x01(\fR\aapplied*\xde\x03\n" +
+	"\aapplied\x18\x02 \x01(\fR\aapplied\x12>\n" +
+	"\trejection\x18\x03 \x01(\x0e2 .MigrationV4ParticipantRejectionR\trejection*\xde\x03\n" +
 	"\x1aMigrationV4ParticipantStep\x12-\n" +
 	")MIGRATION_V4_PARTICIPANT_STEP_UNSPECIFIED\x10\x00\x12.\n" +
 	"*MIGRATION_V4_PARTICIPANT_STEP_CHECK_LEADER\x10\x01\x12.\n" +
@@ -243,7 +303,11 @@ const file_migration_v4_peer_proto_rawDesc = "" +
 	")MIGRATION_V4_PARTICIPANT_STEP_EXPORT_PAGE\x10\x05\x124\n" +
 	"0MIGRATION_V4_PARTICIPANT_STEP_READ_EXPORTED_PAGE\x10\x06\x123\n" +
 	"/MIGRATION_V4_PARTICIPANT_STEP_READ_TARGET_SEALS\x10\a\x123\n" +
-	"/MIGRATION_V4_PARTICIPANT_STEP_READ_SOURCE_SEALS\x10\b2r\n" +
+	"/MIGRATION_V4_PARTICIPANT_STEP_READ_SOURCE_SEALS\x10\b*\xba\x01\n" +
+	"\x1fMigrationV4ParticipantRejection\x12+\n" +
+	"'MIGRATION_V4_PARTICIPANT_REJECTION_NONE\x10\x00\x12/\n" +
+	"+MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY\x10\x01\x129\n" +
+	"5MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED\x10\x022r\n" +
 	"\x0fMigrationV4Peer\x12_\n" +
 	"\x12RunParticipantStep\x12\".MigrationV4ParticipantStepRequest\x1a#.MigrationV4ParticipantStepResponse\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
 
@@ -259,22 +323,24 @@ func file_migration_v4_peer_proto_rawDescGZIP() []byte {
 	return file_migration_v4_peer_proto_rawDescData
 }
 
-var file_migration_v4_peer_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_migration_v4_peer_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
 var file_migration_v4_peer_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_migration_v4_peer_proto_goTypes = []any{
 	(MigrationV4ParticipantStep)(0),            // 0: MigrationV4ParticipantStep
-	(*MigrationV4ParticipantStepRequest)(nil),  // 1: MigrationV4ParticipantStepRequest
-	(*MigrationV4ParticipantStepResponse)(nil), // 2: MigrationV4ParticipantStepResponse
+	(MigrationV4ParticipantRejection)(0),       // 1: MigrationV4ParticipantRejection
+	(*MigrationV4ParticipantStepRequest)(nil),  // 2: MigrationV4ParticipantStepRequest
+	(*MigrationV4ParticipantStepResponse)(nil), // 3: MigrationV4ParticipantStepResponse
 }
 var file_migration_v4_peer_proto_depIdxs = []int32{
 	0, // 0: MigrationV4ParticipantStepRequest.step:type_name -> MigrationV4ParticipantStep
-	1, // 1: MigrationV4Peer.RunParticipantStep:input_type -> MigrationV4ParticipantStepRequest
-	2, // 2: MigrationV4Peer.RunParticipantStep:output_type -> MigrationV4ParticipantStepResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	1, // 1: MigrationV4ParticipantStepResponse.rejection:type_name -> MigrationV4ParticipantRejection
+	2, // 2: MigrationV4Peer.RunParticipantStep:input_type -> MigrationV4ParticipantStepRequest
+	3, // 3: MigrationV4Peer.RunParticipantStep:output_type -> MigrationV4ParticipantStepResponse
+	3, // [3:4] is the sub-list for method output_type
+	2, // [2:3] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_migration_v4_peer_proto_init() }
@@ -287,7 +353,7 @@ func file_migration_v4_peer_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_migration_v4_peer_proto_rawDesc), len(file_migration_v4_peer_proto_rawDesc)),
-			NumEnums:      1,
+			NumEnums:      2,
 			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   1,

@@ -84,23 +84,28 @@ func (p *protectedV4Participants) runLocalStep(ctx context.Context, req *pb.Migr
 		return nil, v4ParticipantRPCError(codes.FailedPrecondition, err)
 	}
 	applied, err := runV4ParticipantStep(ctx, rt, participant, meta, cut, req)
-	if err != nil {
-		code := codes.FailedPrecondition
-		switch {
-		case errors.Is(err, store.ErrInvalidExportBudget):
-			code = codes.ResourceExhausted
-		case errors.Is(err, kv.ErrV4TargetWatermarkExceeded):
-			code = codes.OutOfRange
-		case status.Code(err) == codes.Unavailable, errors.IsAny(err, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm, kv.ErrTransactionOutcomeUnknown):
-			code = codes.Unavailable
+	return v4ParticipantStepReply(digest, applied, err)
+}
+
+func v4ParticipantStepReply(digest [32]byte, applied any, err error) (*pb.MigrationV4ParticipantStepResponse, error) {
+	reply := &pb.MigrationV4ParticipantStepResponse{RequestDigest: digest[:]}
+	switch {
+	case errors.Is(err, store.ErrInvalidExportBudget):
+		reply.Rejection = pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY
+	case errors.Is(err, kv.ErrV4TargetWatermarkExceeded):
+		reply.Rejection = pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED
+	case err == nil:
+		raw, err := json.Marshal(applied)
+		if err != nil {
+			return nil, v4ParticipantRPCError(codes.Internal, err)
 		}
-		return nil, v4ParticipantRPCError(code, err)
+		reply.Applied = raw
+	case status.Code(err) == codes.Unavailable, errors.IsAny(err, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm, kv.ErrTransactionOutcomeUnknown):
+		return nil, v4ParticipantRPCError(codes.Unavailable, err)
+	default:
+		return nil, v4ParticipantRPCError(codes.FailedPrecondition, err)
 	}
-	raw, err := json.Marshal(applied)
-	if err != nil {
-		return nil, v4ParticipantRPCError(codes.Internal, err)
-	}
-	return &pb.MigrationV4ParticipantStepResponse{RequestDigest: digest[:], Applied: raw}, nil
+	return reply, nil
 }
 
 func localV4Participant(rt *clusterbootstrap.GroupRuntime, token string) (*adapter.Internal, store.RaftControlMetadataStore, error) {
@@ -349,7 +354,7 @@ func (p *protectedV4Participants) call(ctx context.Context, req *pb.MigrationV4P
 		if remoteErr == nil {
 			return reply, address, nil
 		}
-		if code := status.Code(remoteErr); code != codes.DeadlineExceeded && code != codes.Unavailable && code != codes.Unimplemented {
+		if !retryV4ParticipantPeer(remoteErr) {
 			return nil, "", errors.WithStack(remoteErr)
 		}
 		err = errors.Join(err, remoteErr)
@@ -358,6 +363,12 @@ func (p *protectedV4Participants) call(ctx context.Context, req *pb.MigrationV4P
 		}
 	}
 	return nil, "", err
+}
+
+func retryV4ParticipantPeer(err error) bool {
+	code := status.Code(err)
+	return code == codes.DeadlineExceeded || code == codes.Unavailable || code == codes.Unimplemented ||
+		errors.IsAny(err, peersession.ErrDenied, peersession.ErrClosed)
 }
 
 func readV4Export(ctx context.Context, rt *clusterbootstrap.GroupRuntime, meta store.RaftControlMetadataStore,
