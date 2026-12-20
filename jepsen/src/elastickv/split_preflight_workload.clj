@@ -443,6 +443,16 @@
            (str/includes? rejection "namespace admission protocol is not proven for this configuration"))
       :namespace-admission)))
 
+(defn- promote-caught-up-learner! [leader added threshold]
+  ;; The target can already have applied the required entry while the leader
+  ;; is still waiting to observe that the learner is active after healing.
+  (poll! 10 "Learner promotion remained unavailable after catch-up"
+         #(try (promote-test-learner! leader added threshold)
+               (catch clojure.lang.ExceptionInfo e
+                 (if (= :catch-up (learner-rejection-gate (:stderr (ex-data e))))
+                   nil
+                   (throw e))))))
+
 (defn- rejected-while-partitioned! [added]
   (let [leader (leader! 2)
         target (:node leader)
@@ -539,7 +549,7 @@
           caught-up (poll! 35 "Learner did not reach the target leader commit index"
                       #(let [status (group-status 2 "n4")]
                          (when (>= (:applied_index status) threshold) (:applied_index status))))
-          promoted (promote-test-learner! target-leader added threshold)
+          promoted (promote-caught-up-learner! target-leader added threshold)
           voter (wait-candidate! 2 promoted #{"voter"})
           killed (when (= :kill fault) (kill-and-restart-target! promoted))]
       (require-unpublished! leader job old-version)
