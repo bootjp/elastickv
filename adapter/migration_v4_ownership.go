@@ -15,7 +15,7 @@ import (
 func (i *Internal) PublishV4Ownership(ctx context.Context, decision distribution.MigrationDecision,
 	admission kv.OperationAdmission,
 ) (err error) {
-	return i.publishV4Decision(ctx, decision.Cut, kv.V4OwnershipCommand{Decision: decision}, admission)
+	return i.publishV4Decision(ctx, decision.Cut, kv.V4OwnershipCommand{Decision: decision, ReleaseHistory: true}, admission)
 }
 
 // PublishV4Abort resolves the terminal decision at the catalog barrier

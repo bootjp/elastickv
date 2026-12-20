@@ -83,7 +83,7 @@ func (r GenerationReader) headAt(sc *raftEntryScope, key []byte, ts uint64, expe
 		return VersionedValue{}, ErrMigrationOwnership
 	}
 	if ts > r.floor {
-		head, err := r.postCut(sc, key, ts)
+		head, err := r.liveHeadAbove(sc, key, ts, r.floor)
 		if err != nil || head.TS != 0 {
 			return head, err
 		}
@@ -202,7 +202,7 @@ func validOverflowKey(body, key []byte, n int, size uint64) bool {
 	return n > 0 && size == uint64(len(key)) && bytes.HasPrefix(body[n:], key)
 }
 
-func (r GenerationReader) postCut(sc *raftEntryScope, key []byte, ts uint64) (VersionedValue, error) {
+func (r GenerationReader) liveHeadAbove(sc *raftEntryScope, key []byte, ts, floor uint64) (VersionedValue, error) {
 	s := sc.store
 	seek, end := s.keys.pointBounds(key, ts)
 	it, err := sc.generationData().NewIter(&pebble.IterOptions{LowerBound: seek, UpperBound: end})
@@ -215,7 +215,7 @@ func (r GenerationReader) postCut(sc *raftEntryScope, key []byte, ts uint64) (Ve
 		return VersionedValue{}, errors.WithStack(it.Error())
 	}
 	stamp, exact := s.keys.exactVersion(it.Key(), key)
-	if !exact || stamp <= r.floor {
+	if !exact || stamp <= floor {
 		return VersionedValue{}, nil
 	}
 	return r.decodeLive(s, it, stamp, key)
@@ -252,10 +252,30 @@ func (r GenerationReader) decodeLive(s *pebbleStore, it *pebble.Iterator, stamp 
 
 func (r GenerationReader) GetAt(key []byte, ts uint64) (VersionedValue, error) {
 	head, err := r.HeadAt(key, ts)
+	return visibleGenerationValue(head, ts, err)
+}
+
+func (r GenerationReader) getAtWithLegacyFallback(key []byte, ts uint64, legacyErr error) (VersionedValue, error) {
+	head, err := r.HeadAt(key, ts)
+	if errors.Is(err, ErrKeyNotFound) {
+		if legacyErr != nil {
+			return VersionedValue{}, legacyErr
+		}
+		sc, err := r.scope(ts)
+		if err != nil {
+			return VersionedValue{}, err
+		}
+		head, err = r.liveHeadAbove(sc, key, ts, 0)
+		return visibleGenerationValue(head, ts, err)
+	}
+	return visibleGenerationValue(head, ts, err)
+}
+
+func visibleGenerationValue(head VersionedValue, ts uint64, err error) (VersionedValue, error) {
 	if err != nil {
 		return VersionedValue{}, err
 	}
-	if head.Tombstone || (head.ExpireAt != 0 && head.ExpireAt <= ts) {
+	if head.TS == 0 || head.Tombstone || (head.ExpireAt != 0 && head.ExpireAt <= ts) {
 		return VersionedValue{}, ErrKeyNotFound
 	}
 	return head, nil
@@ -462,7 +482,7 @@ func (r GenerationReader) liveRows(sc *raftEntryScope, scan pebbleScanOptions) (
 			if !selected {
 				continue
 			}
-			head, err := r.postCut(sc, row.Key, scan.readTS)
+			head, err := r.liveHeadAbove(sc, row.Key, scan.readTS, r.floor)
 			rows, err = appendGenerationScanRow(rows, row.Key, scan.readTS, head, err)
 			if err != nil || len(rows) == limit {
 				return rows, err

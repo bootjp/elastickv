@@ -224,6 +224,23 @@ func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStor
 	return record, nil
 }
 
+// GetAtWithLegacyFallback is available only when the caller has verified a
+// distinct, ordinary legacy route on this same store. The generation and
+// possible legacy head are read from the same pinned snapshot. A legacy
+// admission error only affects the read if it needs the legacy head.
+func (b GenerationBinding) GetAtWithLegacyFallback(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64, legacyErr error) (VersionedValue, error) {
+	var record VersionedValue
+	err := b.read(ctx, st, func(r GenerationReader) error {
+		var err error
+		record, err = r.getAtWithLegacyFallback(key, ts, legacyErr)
+		return err
+	})
+	if err != nil {
+		return VersionedValue{}, err
+	}
+	return record, nil
+}
+
 func (b GenerationBinding) ScanAt(ctx context.Context, st RaftControlMetadataStore, start, end []byte, limit int, ts uint64, reverse bool) ([]*KVPair, error) {
 	var rows []*KVPair
 	err := b.read(ctx, st, func(r GenerationReader) error {

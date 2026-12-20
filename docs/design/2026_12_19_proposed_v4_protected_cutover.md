@@ -50,8 +50,10 @@ a V4 ABORT for an existing protected reservation. On each tick the existing
 runner scans bounded pages of ABORT and COMMIT decisions and replays them to
 participants for which it hosts the Raft leader. The node can read its catalog
 replica at a protected Recovery ReadIndex when the catalog leader is elsewhere.
-A participant records the ABORT with the rollback, releases its
-history hold, and retires only that job's private staging and capacity. The
+Each participant gets a separate recovery deadline. A participant records
+ABORT with the rollback, releases its history hold, and retires only that
+job's private staging and capacity. COMMIT publishes ownership and releases
+the hold in one Raft entry. The serving generation retains its own history. The
 two participants each earmark space for the terminal receipt when they
 acquire their history holds. Full PREPARE exchanges the earmark for the
 complete job allowance. The runner reconciles protected ABORT even when

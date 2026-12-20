@@ -19,10 +19,11 @@ const v4OwnershipFrame = "\xf4V4O"
 // V4OwnershipCommand carries the exact decision read at the protected
 // catalog barrier. The participant rechecks its own preparation locally.
 type V4OwnershipCommand struct {
-	Decision distribution.MigrationDecision
-	Abort    *distribution.MigrationAbort `json:",omitempty"`
-	Witness  raftbootstrap.Witness
-	Term     uint64
+	Decision       distribution.MigrationDecision
+	Abort          *distribution.MigrationAbort `json:",omitempty"`
+	Witness        raftbootstrap.Witness
+	Term           uint64
+	ReleaseHistory bool `json:",omitempty"`
 }
 
 func MarshalV4Ownership(c V4OwnershipCommand) ([]byte, error) {
@@ -42,7 +43,7 @@ func (c V4OwnershipCommand) valid() bool {
 	}
 	d := c.Decision
 	if c.Abort != nil {
-		return d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
+		return !c.ReleaseHistory && d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
 			c.Abort.Version > c.Abort.Cut.Version && c.matchesParticipant(c.Abort.Cut)
 	}
 	return d.CommitVersion > d.Cut.Version && c.matchesParticipant(d.Cut)
@@ -109,16 +110,61 @@ func (f *kvFSM) stageV4Ownership(ctx context.Context, st v4OwnershipStore, c V4O
 		return errors.Join(store.ErrMigrationOwnership, err)
 	}
 	done, err := v4DecisionAlreadyApplied(ctx, st, c)
-	if err != nil || done {
+	if err != nil {
 		return err
 	}
 	if replay {
+		if done {
+			return nil
+		}
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
-	if _, _, err := f.readV4ParticipantPolicy(ctx, st, c.Witness); err != nil {
+	if done && !c.ReleaseHistory {
+		return nil
+	}
+	return f.publishV4CommitAndReleaseHistory(ctx, st, c, entry.Index, done)
+}
+
+func (f *kvFSM) publishV4CommitAndReleaseHistory(ctx context.Context, st v4OwnershipStore, c V4OwnershipCommand, index uint64, done bool) error {
+	_, _, err := f.readV4ParticipantPolicy(ctx, st, c.Witness)
+	if err != nil {
 		return err
 	}
-	return c.publishV4Participant(ctx, st, entry.Index)
+	if !done {
+		if err := c.publishV4Participant(ctx, st, index); err != nil {
+			return err
+		}
+	}
+	if !c.ReleaseHistory {
+		return nil
+	}
+	return releaseV4CommitHistory(ctx, st, c)
+}
+
+func releaseV4CommitHistory(ctx context.Context, st v4OwnershipStore, c V4OwnershipCommand) error {
+	hold, _, held, err := st.ReadMVCCHistoryHold(ctx)
+	if err != nil || !held || hold.Source.JobID != c.Decision.Cut.JobID {
+		return errors.WithStack(err)
+	}
+	var prepared store.MVCCHistoryHold
+	if c.Witness.Group == c.Decision.Cut.Source.GroupID {
+		receipt, err := v4SourceCommitPreparation(ctx, st, c.Decision)
+		if err != nil {
+			return err
+		}
+		prepared = receipt.Hold
+	} else {
+		receipt, err := v4TargetCommitPreparation(ctx, st, c.Decision)
+		if err != nil {
+			return err
+		}
+		prepared = receipt.Hold
+	}
+	err = store.StageV4CommitHistoryRelease(ctx, st, prepared)
+	if errors.Is(err, store.ErrStaleMVCCHistoryHold) {
+		return errors.Join(store.ErrMigrationOwnership, err)
+	}
+	return errors.WithStack(err)
 }
 
 func v4DecisionAlreadyApplied(ctx context.Context, st v4OwnershipStore, c V4OwnershipCommand) (bool, error) {
@@ -223,16 +269,11 @@ func (c V4OwnershipCommand) ownershipState() (store.MigrationOwnershipState, err
 }
 
 func verifyV4SourceCommitReceipt(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision, configuration uint64) error {
-	source, err := ReadV4SourcePreparation(ctx, st, d.Cut.JobID)
+	source, err := v4SourceCommitPreparation(ctx, st, d)
 	if err != nil {
-		return classifyV4CommitPrerequisite(err)
+		return err
 	}
-	raw, err := json.Marshal(source)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	reservation, err := d.Cut.ReservationDigest()
-	if err != nil || source.Reservation != reservation || !v4SourceReceiptMatches(source, d, configuration, sha256.Sum256(raw)) {
+	if source.Hold.ConfigurationIndex != configuration {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	for _, bracket := range d.Exports {
@@ -247,9 +288,21 @@ func verifyV4SourceCommitReceipt(ctx context.Context, st store.RaftControlMetada
 	return nil
 }
 
-func v4SourceReceiptMatches(source V4SourcePreparation, d distribution.MigrationDecision, configuration uint64, digest [32]byte) bool {
-	return source.PrepareEntry.Index != 0 && source.Hold.ConfigurationIndex == configuration &&
-		source.FenceTS == d.Cut.FenceTS && source.Manifest == d.Manifest && digest == d.Cut.SourcePrepare
+func v4SourceCommitPreparation(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision) (V4SourcePreparation, error) {
+	source, err := ReadV4SourcePreparation(ctx, st, d.Cut.JobID)
+	if err != nil {
+		return source, classifyV4CommitPrerequisite(err)
+	}
+	raw, err := json.Marshal(source)
+	if err != nil {
+		return source, errors.WithStack(err)
+	}
+	reservation, err := d.Cut.ReservationDigest()
+	if err != nil || source.Reservation != reservation || source.PrepareEntry.Index == 0 ||
+		source.FenceTS != d.Cut.FenceTS || source.Manifest != d.Manifest || sha256.Sum256(raw) != d.Cut.SourcePrepare {
+		return source, errors.Join(store.ErrMigrationOwnership, err)
+	}
+	return source, nil
 }
 
 func verifyV4TargetCommitSeals(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision, configuration uint64) error {
@@ -273,25 +326,33 @@ func verifyV4TargetCommitSeals(ctx context.Context, st store.RaftControlMetadata
 }
 
 func verifyV4TargetCommitReceipt(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision, configuration uint64) error {
-	raw, err := store.ReadV4TargetPreparation(ctx, st, d.Cut.JobID)
+	receipt, err := v4TargetCommitPreparation(ctx, st, d)
 	if err != nil {
-		return classifyV4CommitPrerequisite(err)
+		return err
 	}
-	if sha256.Sum256(raw) != d.Cut.TargetPrepare {
-		return errors.WithStack(store.ErrMigrationOwnership)
-	}
-	var receipt V4TargetPreparation
-	if err := json.Unmarshal(raw, &receipt); err != nil {
-		return errors.WithStack(err)
-	}
-	reservation, err := d.Cut.ReservationDigest()
-	if err != nil || receipt.Reservation != reservation {
-		return errors.Join(store.ErrMigrationOwnership, err)
-	}
-	if receipt.Hold.ConfigurationIndex != configuration || receipt.Watermark != d.Cut.TargetWatermark {
+	if receipt.Hold.ConfigurationIndex != configuration {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	return nil
+}
+
+func v4TargetCommitPreparation(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision) (V4TargetPreparation, error) {
+	var receipt V4TargetPreparation
+	raw, err := store.ReadV4TargetPreparation(ctx, st, d.Cut.JobID)
+	if err != nil {
+		return receipt, classifyV4CommitPrerequisite(err)
+	}
+	if sha256.Sum256(raw) != d.Cut.TargetPrepare {
+		return receipt, errors.WithStack(store.ErrMigrationOwnership)
+	}
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return receipt, errors.WithStack(err)
+	}
+	reservation, err := d.Cut.ReservationDigest()
+	if err != nil || receipt.Reservation != reservation || receipt.Watermark != d.Cut.TargetWatermark {
+		return receipt, errors.Join(store.ErrMigrationOwnership, err)
+	}
+	return receipt, nil
 }
 
 func classifyV4CommitPrerequisite(err error) error {

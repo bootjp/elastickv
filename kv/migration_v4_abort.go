@@ -36,7 +36,7 @@ func (f *kvFSM) stageV4Abort(ctx context.Context, st v4OwnershipStore, c V4Owner
 	if err != nil {
 		return err
 	}
-	hold, err := validateV4AbortHold(ctx, st, abort.Cut, policy.Identity)
+	hold, err := validateV4TerminalHold(ctx, st, abort.Cut, policy.Identity)
 	if err != nil {
 		return err
 	}
@@ -64,7 +64,7 @@ func stageV4AbortRollback(ctx context.Context, st v4OwnershipStore, job uint64, 
 	return nil
 }
 
-func validateV4AbortHold(ctx context.Context, st v4OwnershipStore, cut distribution.MigrationCut,
+func validateV4TerminalHold(ctx context.Context, st v4OwnershipStore, cut distribution.MigrationCut,
 	id raftbootstrap.Identity,
 ) (store.MVCCHistoryHold, error) {
 	hold, _, found, err := st.ReadMVCCHistoryHold(ctx)

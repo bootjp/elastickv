@@ -21,7 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const protectedV4RecoveryTickTimeout = 6 * time.Second
+const protectedV4ParticipantRecoveryTimeout = 4 * time.Second
 const protectedV4RecoveryReadTimeout = 2 * time.Second
 
 func newProtectedV4Recovery(root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
@@ -44,8 +44,6 @@ func newProtectedV4Recovery(root *clusterbootstrap.GroupRuntime, catalog *distri
 		if !hasLocalV4Participant(groups) {
 			return nil
 		}
-		ctx, cancel := context.WithTimeout(ctx, protectedV4RecoveryTickTimeout)
-		defer cancel()
 		aborts, err := readProtectedV4AbortPage(ctx, root, catalog, abortCursor)
 		if err == nil {
 			abortCursor, err = recoverV4AbortPage(ctx, root, groups, aborts)
@@ -73,8 +71,10 @@ func recoverV4AbortPage(ctx context.Context, root *clusterbootstrap.GroupRuntime
 	var cursor uint64
 	var result error
 	for _, abort := range decisions {
-		result = errors.Join(result, recoverLocalV4Abort(ctx, root, groups[abort.Cut.Source.GroupID], abort))
-		result = errors.Join(result, recoverLocalV4Abort(ctx, root, groups[abort.Cut.TargetGroup], abort))
+		err := recoverV4Participants(ctx, abort.Cut, func(attempt context.Context, group uint64) error {
+			return recoverLocalV4Abort(attempt, root, groups[group], abort)
+		})
+		result = errors.Join(result, err)
 		cursor = abort.Cut.JobID
 	}
 	return cursor, result
@@ -86,11 +86,24 @@ func recoverV4CommitPage(ctx context.Context, root *clusterbootstrap.GroupRuntim
 	var cursor uint64
 	var result error
 	for _, commit := range decisions {
-		result = errors.Join(result, recoverLocalV4Commit(ctx, root, groups[commit.Cut.Source.GroupID], catalog, commit))
-		result = errors.Join(result, recoverLocalV4Commit(ctx, root, groups[commit.Cut.TargetGroup], catalog, commit))
+		err := recoverV4Participants(ctx, commit.Cut, func(attempt context.Context, group uint64) error {
+			return recoverLocalV4Commit(attempt, root, groups[group], catalog, commit)
+		})
+		result = errors.Join(result, err)
 		cursor = commit.Cut.JobID
 	}
 	return cursor, result
+}
+
+func recoverV4Participants(ctx context.Context, cut distribution.MigrationCut, recover func(context.Context, uint64) error) error {
+	var result error
+	for _, group := range [2]uint64{cut.Source.GroupID, cut.TargetGroup} {
+		attempt, cancel := context.WithTimeout(ctx, protectedV4ParticipantRecoveryTimeout)
+		err := recover(attempt, group)
+		cancel()
+		result = errors.Join(result, err)
+	}
+	return result
 }
 
 func readProtectedV4AbortPage(ctx context.Context, root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
@@ -198,11 +211,24 @@ func recoverLocalV4Commit(ctx context.Context, root, rt *clusterbootstrap.GroupR
 		if err != nil || !reflect.DeepEqual(prior, commit) {
 			return errors.Join(store.ErrMigrationOwnership, err)
 		}
-		// The receipt and ownership publication are one indexed write.
-		return nil
+		return releaseRecoveredV4CommitHold(ctx, rt, participant, commit)
 	}
 	if err := verifyV4CommitForRecovery(ctx, root, catalog, commit); err != nil {
 		return err
+	}
+	return errors.WithStack(participant.PublishV4Ownership(ctx, commit, rt.BootstrapDomain.OperationAdmission))
+}
+
+func releaseRecoveredV4CommitHold(ctx context.Context, rt *clusterbootstrap.GroupRuntime, participant *adapter.Internal,
+	commit distribution.MigrationDecision,
+) error {
+	retainer, ok := rt.Store.(store.MVCCHistoryRetainer)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	hold, _, held, err := retainer.ReadMVCCHistoryHold(ctx)
+	if err != nil || !held || hold.Source.JobID != commit.Cut.JobID {
+		return errors.WithStack(err)
 	}
 	return errors.WithStack(participant.PublishV4Ownership(ctx, commit, rt.BootstrapDomain.OperationAdmission))
 }

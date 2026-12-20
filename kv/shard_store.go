@@ -669,7 +669,7 @@ func (s *ShardStore) localReadPoint(ctx context.Context, g *ShardGroup, route di
 		return readVersionOnInitialRoute(ctx, g, route, key, ts)
 	}
 	if g.generationRoute(ctx, route) {
-		return g.generationPoint(ctx, route, key, ts)
+		return s.readGenerationPoint(ctx, g, route, key, ts)
 	}
 	value, err := g.Store.GetAt(ctx, key, ts)
 	return store.VersionedValue{Value: value}, errors.WithStack(err)

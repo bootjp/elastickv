@@ -109,11 +109,24 @@ func ReadV4ParticipantAbort(ctx context.Context, st RaftControlMetadataStore, jo
 // StageV4AbortHistoryRelease clears a verified hold after its terminal
 // record has been staged in the same indexed entry.
 func StageV4AbortHistoryRelease(ctx context.Context, st RaftControlMetadataStore, hold MVCCHistoryHold) error {
-	if v4IndexedScope(ctx, st) == nil {
-		return ErrRaftControlScopeRequired
-	}
 	if _, err := ReadV4ParticipantAbort(ctx, st, hold.Source.JobID); err != nil {
 		return err
+	}
+	return stageV4TerminalHistoryRelease(ctx, st, hold)
+}
+
+// StageV4CommitHistoryRelease releases only the exact hold protected by a
+// durable participant COMMIT. The serving generation owns its history.
+func StageV4CommitHistoryRelease(ctx context.Context, st RaftControlMetadataStore, hold MVCCHistoryHold) error {
+	if _, err := ParticipantDecision(ctx, st, hold.Source.JobID); err != nil {
+		return err
+	}
+	return stageV4TerminalHistoryRelease(ctx, st, hold)
+}
+
+func stageV4TerminalHistoryRelease(ctx context.Context, st RaftControlMetadataStore, hold MVCCHistoryHold) error {
+	if v4IndexedScope(ctx, st) == nil {
+		return ErrRaftControlScopeRequired
 	}
 	retainer, ok := st.(MVCCHistoryRetainer)
 	if !ok {

@@ -799,6 +799,10 @@ func testV4OwnershipPublication(t *testing.T, source, target *enablementProtecte
 		got, err := distribution.ParticipantCommit(ctx, meta, decision.Cut.JobID)
 		require.NoError(t, err, "the production runner must publish the participant COMMIT")
 		require.Equal(t, decision, got)
+		retainer := testutil.RequireType[store.MVCCHistoryRetainer](t, node.runtime.Store)
+		_, _, held, err := retainer.ReadMVCCHistoryHold(ctx)
+		require.NoError(t, err)
+		require.False(t, held, "successful publication releases the group-wide hold")
 	}
 	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
 	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))

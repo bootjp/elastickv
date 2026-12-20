@@ -188,6 +188,22 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	attested.Receipts = nil
 	require.ErrorIs(t, verifyGenerationTarget(attested, d), store.ErrMigrationOwnership)
 
+	legacyHash := store.HashFieldKey([]byte("key"), []byte("legacy field"))
+	require.NoError(t, st.PutAt(ctx, legacyHash, []byte("same-group legacy"), 12, 0))
+	gotLegacy, err := shards.GetAt(ctx, legacyHash, 16)
+	require.NoError(t, err)
+	require.Equal(t, []byte("same-group legacy"), gotLegacy)
+	require.NoError(t, st.DeleteAt(ctx, legacyHash, 17))
+	_, err = shards.GetAt(ctx, legacyHash, 18)
+	require.ErrorIs(t, err, store.ErrKeyNotFound, "the new owner tombstone suppresses legacy fallback")
+	hashGeneration, _, err := g.generationFor(ctx, route, legacyHash, nextScanCursor(legacyHash))
+	require.NoError(t, err)
+	_, err = hashGeneration.GetAtWithLegacyFallback(ctx, meta, legacyHash, 16, ErrRouteCutoverPending)
+	require.ErrorIs(t, err, ErrRouteCutoverPending, "absence needs the legacy route")
+	_, err = hashGeneration.GetAtWithLegacyFallback(ctx, meta, legacyHash, 18, ErrRouteCutoverPending)
+	require.ErrorIs(t, err, store.ErrKeyNotFound, "a generation tombstone is authoritative even while legacy is fenced")
+	codec.decodedPages = 0
+
 	stale := route
 	stale.MinWriteTSExclusive--
 	_, err = shards.localGetAt(ctx, g, stale, key, 30)

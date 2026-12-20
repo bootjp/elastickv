@@ -377,3 +377,33 @@ func TestV4LegacyHistoryHoldAfterSnapshot(t *testing.T) {
 	_, err = readV4Metadata(ctx, restored, v4AbortReserveKey(hold.Source.JobID))
 	require.ErrorIs(t, err, ErrKeyNotFound, "legacy holds have no guaranteed terminal capacity")
 }
+
+func TestV4CommitHistoryReleaseRequiresExactPreparedHold(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	require.NoError(t, s.ApplyRaftEntry(ctx, 11, func(tx context.Context) error {
+		return s.StageMVCCActivation(tx, MVCCActivation{Group: 2, Index: 11, ConfigurationIndex: 1, Term: 3,
+			Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
+	}))
+	hold := MVCCHistoryHold{
+		Source:             MigrationCaptureIdentity{JobID: 7, SourceGroupID: 2, Generation: 1, Index: 11, Lineage: [32]byte{7}},
+		ConfigurationIndex: 1, PrepareIndex: 12,
+	}
+	_, err := s.ApplyMVCCHistoryHold(ctx, 12, hold, MVCCHistoryPrepare)
+	require.NoError(t, err)
+	require.NoError(t, s.ApplyRaftEntry(ctx, 13, func(tx context.Context) error {
+		return stageV4Metadata(tx, s, participantDecisionKey(hold.Source.JobID), []byte("verified participant COMMIT"))
+	}))
+	old := hold
+	old.PrepareIndex--
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 14, func(tx context.Context) error {
+		return StageV4CommitHistoryRelease(tx, s, old)
+	}), ErrStaleMVCCHistoryHold)
+	got, _, held, err := s.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.True(t, held)
+	require.Equal(t, hold, got)
+	require.NoError(t, s.ApplyRaftEntry(ctx, 15, func(tx context.Context) error {
+		return StageV4CommitHistoryRelease(tx, s, hold)
+	}))
+}
