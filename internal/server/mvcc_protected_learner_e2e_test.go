@@ -317,11 +317,13 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	command := kv.V4TargetPrepareCommand{Cut: cut, Source: source, Terminal: store.V4ControlCapacity{Records: 4, Bytes: 64 << 10}}
 	command.Brackets = v4NativeTargetBrackets(t, rt.BootstrapPeerConfig.Local.Cluster, cut, source, hold)
 	sourcePlan := nativeTestSourcePlan(t, command.Brackets, command.Terminal)
-	prepared, err := nativeV4HistoryTestInternal(sourceNode.runtime).PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
+	producer := nativeV4HistoryTestInternal(sourceNode.runtime)
+	testV4SourceRejectsUnservableDescriptor(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, source, sourcePlan)
+	prepared, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
 		sourcePlan, sourceNode.domain.OperationAdmission)
 	require.NoError(t, err)
 	require.Greater(t, prepared.PrepareEntry.Index, source.CutEntry.Index)
-	sourceRetry, err := nativeV4HistoryTestInternal(sourceNode.runtime).PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
+	sourceRetry, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
 		sourcePlan, sourceNode.domain.OperationAdmission)
 	require.NoError(t, err)
 	require.Equal(t, prepared, sourceRetry)
@@ -351,6 +353,21 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	require.Equal(t, result, durable)
 }
 
+func testV4SourceRejectsUnservableDescriptor(t *testing.T, ctx context.Context, producer *adapter.Internal,
+	admission kv.OperationAdmission, cut distribution.MigrationCut, source kv.V4SourcePreparation, invalid kv.V4SourceExportPlan,
+) {
+	t.Helper()
+	invalid.TargetBrackets = slices.Clone(invalid.TargetBrackets)
+	var opening pb.MigrationV4AuthenticatedHeader
+	require.NoError(t, pb.UnmarshalMigrationV4(invalid.TargetBrackets[0].Header, &opening))
+	opening.Header.DescriptorDigest = source.Reservation[:]
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&opening)
+	require.NoError(t, err)
+	invalid.TargetBrackets[0].Header = raw
+	_, err = producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark, invalid, admission)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+}
+
 func nativeTestSourcePlan(t *testing.T, brackets []kv.V4TargetBracket, terminal store.V4ControlCapacity) kv.V4SourceExportPlan {
 	t.Helper()
 	plan := kv.V4SourceExportPlan{TargetBrackets: brackets, Terminal: terminal}
@@ -376,6 +393,10 @@ func v4NativeTargetBrackets(t *testing.T, cluster raftbootstrap.UUID, cut distri
 	require.NoError(t, err)
 	manifest, err := distribution.PlanMigrationV4Manifest(cut.Source.Start, cut.Source.End)
 	require.NoError(t, err)
+	cut.FenceTS, cut.TargetWatermark = source.FenceTS, source.TargetWatermark
+	descriptor, err := distribution.OwnershipPartitionDescriptorHash((distribution.MigrationDecision{Cut: cut}).Target())
+	require.NoError(t, err)
+	require.NotEqual(t, source.Reservation[:], descriptor)
 	var brackets []kv.V4TargetBracket
 	for _, entry := range manifest.Entries() {
 		if entry.Disposition != distribution.MigrationV4Export {
@@ -385,7 +406,7 @@ func v4NativeTargetBrackets(t *testing.T, cluster raftbootstrap.UUID, cut distri
 			JobId: cut.JobID, SourceGroupId: cut.Source.GroupID, TargetGroupId: cut.TargetGroup, BracketId: entry.BracketID,
 			SourceLineage: cluster[:], TargetLineage: cluster[:], OwnershipGeneration: kv.V4OwnershipGeneration(source.Reservation),
 			SourceConfigurationIndex: source.Hold.ConfigurationIndex, TargetConfigurationIndex: target.ConfigurationIndex,
-			DescriptorDigest: source.Reservation[:], SourceHoldId: sourceHold[:], TargetHoldId: targetHold[:],
+			DescriptorDigest: descriptor, SourceHoldId: sourceHold[:], TargetHoldId: targetHold[:],
 			HistoryFloor: source.Hold.Floor, FencedCut: source.FenceTS, RouteStart: cut.Source.Start, RouteEnd: cut.Source.End,
 			PhysicalStart: entry.Start, PhysicalEnd: entry.End,
 		}

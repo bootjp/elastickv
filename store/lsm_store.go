@@ -472,6 +472,11 @@ func newPebbleStoreInFormatLocked(dir string, format pebbleKeyFormat, opts ...Pe
 	}
 	s.db, s.cache = db, cache
 
+	if err := s.verifyV4IsolatedCapacity(); err != nil {
+		_ = db.Close()
+		cache.Unref()
+		return nil, err
+	}
 	if err := s.initializeOpenedPebbleStore(); err != nil {
 		_ = db.Close()
 		cache.Unref()
@@ -3761,6 +3766,9 @@ func (s *pebbleStore) verifySnapshotCandidateRules(dir string, keys pebbleKeyFor
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	view := pebbleStore{db: db, keys: keys, cipher: s.cipher}
+	if err := view.verifyV4IsolatedCapacity(); err != nil {
+		return err
+	}
 	if err := view.loadMVCCRebasedLogicalRules(); err != nil {
 		return err
 	}

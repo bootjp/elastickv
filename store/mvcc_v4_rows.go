@@ -53,8 +53,14 @@ func (t *MigrationV4Transfer) CheckGenerationCapacity(c GenerationCapacity) erro
 		return err
 	}
 	raw, err := readV4Metadata(t.ctx, t.st, t.generationKey('r'))
-	if err != nil || !bytes.Equal(raw, c.encode()) {
-		return errors.Join(ErrMigrationOwnership, err)
+	if err != nil {
+		return generationReadError(err)
+	}
+	if _, err := decodeCapacity(raw); err != nil {
+		return errV4StoredCapacity
+	}
+	if !bytes.Equal(raw, c.encode()) {
+		return ErrMigrationOwnership
 	}
 	return nil
 }

@@ -17,6 +17,8 @@ const (
 	v4JobBudgetSize     = 32 + 3*v4SequenceBytes
 )
 
+var errV4StoredCapacity = errors.New("invalid persisted V4 capacity")
+
 // V4ControlCapacity measures logical control records and their encoded key,
 // value, and framing bytes. Generation rows use their existing quota.
 type V4ControlCapacity struct{ Records, Bytes int64 }
@@ -46,17 +48,17 @@ func readV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job, br
 		return c, err
 	}
 	if len(raw) != v4JobBudgetSize {
-		return c, ErrInvalidExportBudget
+		return c, errV4StoredCapacity
 	}
 	copy(c.plan[:], raw)
 	records, size := binary.BigEndian.Uint64(raw[32:]), binary.BigEndian.Uint64(raw[40:])
 	if records > math.MaxInt64 || size > math.MaxInt64 {
-		return c, ErrInvalidExportBudget
+		return c, errV4StoredCapacity
 	}
 	c.balance = V4ControlCapacity{int64(records), int64(size)}
 	c.maxPages = binary.BigEndian.Uint64(raw[48:])
 	if c.plan == [32]byte{} || !c.balance.valid() || (bracket == 0) != (c.maxPages == 0) {
-		return v4JobCapacity{}, ErrInvalidExportBudget
+		return v4JobCapacity{}, errV4StoredCapacity
 	}
 	return c, nil
 }
@@ -174,10 +176,10 @@ func readV4IsolatedBudget(ctx context.Context, st RaftControlMetadataStore) (v4C
 		return b, false, err
 	}
 	_, err = b.loadLedger(raw, false)
-	if b.certified {
-		return b, false, ErrInvalidExportBudget
+	if err != nil || b.certified {
+		return b, false, errV4StoredCapacity
 	}
-	return b, true, err
+	return b, true, nil
 }
 
 func initializeV4IsolatedBudget(ctx context.Context, sc *raftEntryScope, b *v4ControlBudget) error {
@@ -246,14 +248,20 @@ func v4JobAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, job,
 	if err != nil {
 		return v4ControlBudget{}, err
 	}
-	if _, found, err := readV4IsolatedBudget(ctx, st); err != nil || !found {
-		return v4ControlBudget{}, errors.Join(ErrInvalidExportBudget, err)
+	if err := requireV4IsolatedBudget(ctx, st); err != nil {
+		return v4ControlBudget{}, err
 	}
 	c := main
 	if bracket != 0 {
 		c, err = readV4JobCapacity(ctx, st, job, bracket)
-		if err != nil || c.plan != main.plan {
-			return v4ControlBudget{}, errors.Join(ErrMigrationOwnership, err)
+		if errors.Is(err, ErrKeyNotFound) {
+			return v4ControlBudget{}, ErrMigrationOwnership
+		}
+		if err != nil {
+			return v4ControlBudget{}, err
+		}
+		if c.plan != main.plan {
+			return v4ControlBudget{}, ErrMigrationOwnership
 		}
 	}
 	// The global balance already includes this credit. Convert it into
@@ -266,8 +274,12 @@ func v4JobAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, job,
 
 func rejectV4OrphanPreparation(ctx context.Context, st RaftControlMetadataStore, job uint64) error {
 	for _, key := range [][]byte{v4SourcePreparationReceiptKey(job), v4TargetPreparationKey(job)} {
-		if _, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {
-			return errors.Join(ErrInvalidExportBudget, err)
+		_, err := readV4Metadata(ctx, st, key)
+		if err == nil {
+			return ErrInvalidExportBudget
+		}
+		if !errors.Is(err, ErrKeyNotFound) {
+			return err
 		}
 	}
 	return nil
@@ -345,18 +357,41 @@ func rejectV4OrphanCapacity(ctx context.Context, st RaftControlMetadataStore, na
 // CheckV4JobCapacity verifies that every credit record still belongs to the
 // reserved plan without spending or reconstructing missing credit.
 func CheckV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) error {
-	if _, found, err := readV4IsolatedBudget(ctx, st); err != nil || !found {
-		return errors.Join(ErrInvalidExportBudget, err)
+	if err := requireV4IsolatedBudget(ctx, st); err != nil {
+		return err
 	}
 	digest := v4JobAllowanceDigest(plan, brackets, terminal)
-	if c, err := readV4JobCapacity(ctx, st, job, 0); err != nil || c.plan != digest {
-		return errors.Join(ErrMigrationOwnership, err)
+	if err := checkV4JobBalance(ctx, st, job, 0, 0, terminal, digest); err != nil {
+		return err
 	}
 	for _, bracket := range brackets {
-		c, err := readV4JobCapacity(ctx, st, job, bracket.Bracket)
-		if err != nil || c.plan != digest || c.maxPages != bracket.MaxPages {
-			return errors.Join(ErrMigrationOwnership, err)
+		if err := checkV4JobBalance(ctx, st, job, bracket.Bracket, bracket.MaxPages, bracket.Control, digest); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func requireV4IsolatedBudget(ctx context.Context, st RaftControlMetadataStore) error {
+	_, found, err := readV4IsolatedBudget(ctx, st)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrInvalidExportBudget
+	}
+	return nil
+}
+
+func checkV4JobBalance(ctx context.Context, st RaftControlMetadataStore, job, bracket, maxPages uint64,
+	limit V4ControlCapacity, digest [32]byte,
+) error {
+	c, err := readV4JobCapacity(ctx, st, job, bracket)
+	if err != nil {
+		return err
+	}
+	if c.plan != digest || c.maxPages != maxPages || c.balance.Records > limit.Records || c.balance.Bytes > limit.Bytes {
+		return ErrMigrationOwnership
 	}
 	return nil
 }
@@ -370,8 +405,32 @@ func (t *MigrationV4Transfer) CheckReservedProfile(c GenerationCapacity) error {
 		return err
 	}
 	expected, err := t.job.authenticateProfile(t.ctx, t.authority.PageProfile)
-	if err != nil || expected != actual {
-		return errors.Join(ErrMigrationOwnership, err)
+	if err != nil {
+		return err
+	}
+	if expected != actual {
+		return ErrMigrationOwnership
 	}
 	return nil
+}
+
+// V4SourceCheckpointFloor is the minimum budget for the source header,
+// seal, and one record per planned page, with its ordered skipped positions.
+// The exporter must also charge the actual encoded records before transfer.
+func V4SourceCheckpointFloor(headerBytes int, profile MigrationV4PageLimits, maxPages uint64) (V4ControlCapacity, error) {
+	const maxCursorPositionOverhead = 32 // timestamp, kind, and encoded lengths
+	const checkpointKeyBytes = 64
+	const openingAndSealRecords = 2
+	if !profile.valid() || maxPages == 0 || maxPages > maxSnapshotVersionCount-openingAndSealRecords ||
+		profile.Bytes > maxSnapshotValueSize || profile.KeyBytes > maxSnapshotValueSize || profile.ScanRows > maxSnapshotVersionCount {
+		return V4ControlCapacity{}, ErrInvalidExportBudget
+	}
+	page := int64(profile.Bytes) + int64(profile.KeyBytes) + int64(profile.ScanRows)*maxCursorPositionOverhead +
+		checkpointKeyBytes + v4ControlFieldPairBytes
+	fixed := int64(headerBytes) + int64(profile.KeyBytes) + openingAndSealRecords*(checkpointKeyBytes+v4ControlFieldPairBytes)
+	limit := newV4ControlBudget()
+	if fixed <= 0 || fixed >= limit.remainingBytes || int64(maxPages) > (limit.remainingBytes-fixed)/page {
+		return V4ControlCapacity{}, ErrInvalidExportBudget
+	}
+	return V4ControlCapacity{Records: int64(maxPages) + openingAndSealRecords, Bytes: fixed + int64(maxPages)*page}, nil
 }

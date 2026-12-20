@@ -146,3 +146,30 @@ func TestV4IsolatedQuotaRejectsOrphanedBalances(t *testing.T) {
 		return StageV4JobCapacity(tx, s, 2, [32]byte{2}, brackets, terminal)
 	}), ErrInvalidExportBudget)
 }
+
+func TestV4IsolatedQuotaRejectsInconsistentSnapshot(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	plan := [32]byte{1}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, 1, plan,
+			[]V4BracketCapacity{{Bracket: 1, MaxPages: 1, Control: V4ControlCapacity{Records: 4, Bytes: 512}}},
+			V4ControlCapacity{Records: 3, Bytes: 1024})
+	}))
+	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		bad, err := readV4JobCapacity(tx, s, 1, 1)
+		if err != nil {
+			return err
+		}
+		bad.balance.Bytes++
+		return bad.stage(tx, s, 1, 1)
+	}))
+	snap, err := s.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snap.Close()) })
+	var raw bytes.Buffer
+	_, err = snap.WriteTo(&raw)
+	require.NoError(t, err)
+	dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.ErrorIs(t, dst.Restore(bytes.NewReader(raw.Bytes())), ErrInvalidExportBudget)
+}

@@ -121,8 +121,11 @@ func openV4BracketPlan(ctx context.Context, st store.RaftControlMetadataStore,
 	}
 	authority.PageProfile = func(ctx context.Context, digest [32]byte) (store.MigrationV4PageLimits, error) {
 		profile, err := plan.Authority.PageProfile(ctx, digest)
-		if err != nil || profile != plan.Profile {
-			return profile, errors.Join(store.ErrMigrationOwnership, err)
+		if err != nil {
+			return profile, errors.WithStack(err)
+		}
+		if profile != plan.Profile {
+			return profile, errors.WithStack(store.ErrMigrationOwnership)
 		}
 		return profile, nil
 	}

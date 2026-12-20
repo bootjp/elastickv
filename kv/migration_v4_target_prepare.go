@@ -130,6 +130,11 @@ func (f *kvFSM) stageV4TargetPrepare(ctx context.Context, st v4SourcePrepareStor
 		return receipt, errors.WithStack(err)
 	}
 	request := sha256.Sum256(body)
+	if !replay {
+		if err := store.CheckV4ParticipantUndecided(ctx, st, c.Cut.JobID); err != nil {
+			return receipt, errors.WithStack(err)
+		}
+	}
 	stored, err := store.ReadV4TargetPreparation(ctx, st, c.Cut.JobID)
 	if err == nil {
 		receipt, err := decodeV4TargetReceipt(stored, request, entry, replay)
@@ -174,8 +179,11 @@ func (f *kvFSM) checkV4TargetRetry(ctx context.Context, st v4SourcePrepareStore,
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	guard, err := st.MigrationReadinessForJob(ctx, c.Cut.JobID)
-	if err != nil || !c.matchesTargetGuard(guard, hold) {
-		return errors.Join(store.ErrMigrationOwnership, err)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !c.matchesTargetGuard(guard, hold) {
+		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	cut, plans, err := c.targetCapacityPlan(f.migrationCodec, hold)
 	if err != nil {
@@ -227,8 +235,10 @@ func (f *kvFSM) v4TargetHistory(ctx context.Context, st v4SourcePrepareStore, c 
 func (f *kvFSM) stageV4TargetGuardAndCapacity(ctx context.Context, st v4SourcePrepareStore,
 	c V4TargetPrepareCommand, receipt V4TargetPreparation,
 ) (V4TargetPreparation, error) {
-	if _, err := st.MigrationReadinessForJob(ctx, c.Cut.JobID); !errors.Is(err, store.ErrKeyNotFound) {
-		return receipt, errors.Join(store.ErrMigrationOwnership, err)
+	if _, err := st.MigrationReadinessForJob(ctx, c.Cut.JobID); err == nil {
+		return receipt, errors.WithStack(store.ErrMigrationOwnership)
+	} else if !errors.Is(err, store.ErrKeyNotFound) {
+		return receipt, errors.WithStack(err)
 	}
 	if err := c.checkV4TerminalCapacity(receipt); err != nil {
 		return receipt, err
@@ -341,19 +351,17 @@ func V4OwnershipGeneration(reservation [32]byte) string {
 }
 
 func (c V4TargetPrepareCommand) checkV4TargetHeader(h *v4.JobHeader, proof []byte, hold store.MVCCHistoryHold) error {
-	if !c.matchesV4TargetHeaderIdentity(h, hold) || h.OwnershipGeneration != V4OwnershipGeneration(c.Source.Reservation) {
+	if h == nil || h.TargetConfigurationIndex != hold.ConfigurationIndex || !bytes.Equal(h.TargetLineage, c.Witness.Cluster[:]) {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
-	source, err := V4HistoryHoldDigest(c.Source.Hold)
-	if err != nil {
+	if err := c.Source.checkV4SourceHeader(c.Cut, h, proof, c.Witness.Cluster); err != nil {
 		return err
 	}
 	target, err := V4HistoryHoldDigest(hold)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(h.SourceHoldID, source[:]) || !bytes.Equal(h.TargetHoldID, target[:]) ||
-		!bytes.Equal(h.DescriptorDigest, c.Source.Reservation[:]) || !bytes.Equal(proof, c.Source.CutEntry.Digest[:]) {
+	if !bytes.Equal(h.TargetHoldID, target[:]) {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	return nil
@@ -376,10 +384,4 @@ func (c V4TargetPrepareCommand) checkV4TerminalCapacity(receipt V4TargetPreparat
 		return errors.WithStack(store.ErrInvalidExportBudget)
 	}
 	return nil
-}
-
-func (c V4TargetPrepareCommand) matchesV4TargetHeaderIdentity(h *v4.JobHeader, hold store.MVCCHistoryHold) bool {
-	return h != nil && h.TargetConfigurationIndex == hold.ConfigurationIndex &&
-		h.SourceConfigurationIndex == c.Source.Hold.ConfigurationIndex && h.HistoryFloor == c.Source.Hold.Floor &&
-		bytes.Equal(h.TargetLineage, c.Witness.Cluster[:]) && bytes.Equal(h.SourceLineage, c.Witness.Cluster[:])
 }
