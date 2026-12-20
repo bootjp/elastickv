@@ -76,7 +76,37 @@ func TestV4SourcePrepareDrainsBoundedPagesAndPersistsReceipt(t *testing.T) {
 	require.GreaterOrEqual(t, prepared.FenceTS, resolution)
 	require.Equal(t, prepared, apply(20, command))
 	require.Equal(t, prepared, apply(21, command))
+	testV4SourcePlanTargetActivationOrder(t, command, prepared)
 	assertRestoredSourcePrepare(t, st, prepared)
+}
+
+func testV4SourcePlanTargetActivationOrder(t *testing.T, command V4SourcePrepareCommand, source V4SourcePreparation) {
+	t.Helper()
+	hold := source.Hold
+	identity := raftbootstrap.Identity{Cluster: command.Witness.Cluster, Group: command.Cut.TargetGroup}
+	hold.Source.SourceGroupID = identity.Group
+	hold.Source.Lineage = V4ParticipantHoldLineage(identity, source.Reservation)
+	for _, tc := range []struct {
+		name       string
+		activation uint64
+		valid      bool
+	}{
+		{name: "missing"},
+		{name: "at configuration", activation: hold.ConfigurationIndex},
+		{name: "at prepare", activation: hold.PrepareIndex},
+		{name: "between configuration and prepare", activation: hold.PrepareIndex - 1, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := hold
+			target.Source.Index = tc.activation
+			err := checkV4SourceExportBindingForPlan(command, source, target)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, store.ErrMigrationOwnership)
+			}
+		})
+	}
 }
 
 func applyTestV4ParticipantHold(t *testing.T, f *kvFSM, st store.MVCCStore, cut distribution.MigrationCut,
