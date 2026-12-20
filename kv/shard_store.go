@@ -394,11 +394,13 @@ func (s *ShardStore) getGroupAtWithReadFence(ctx context.Context, groupID uint64
 	if !ok || g == nil || g.Store == nil {
 		return nil, store.ErrKeyNotFound
 	}
-	route, err := s.routeForExplicitGroupKey(groupID, key)
+	route, version, err := s.routeForExplicitGroupKey(groupID, key)
 	if err != nil {
 		return nil, err
 	}
-
+	if readRouteVersion == 0 {
+		readRouteVersion = version
+	}
 	return s.getGroupAt(ctx, g, route, key, ts, groupID, readRouteVersion)
 }
 
@@ -880,22 +882,25 @@ func routeRangeIntersects(aStart, aEnd, bStart, bEnd []byte) bool {
 	return true
 }
 
-func (s *ShardStore) routeForExplicitGroupKey(groupID uint64, key []byte) (distribution.Route, error) {
+func (s *ShardStore) routeForExplicitGroupKey(groupID uint64, key []byte) (distribution.Route, uint64, error) {
 	fallback := distribution.Route{GroupID: groupID}
 	if s == nil || s.engine == nil {
-		return fallback, nil
+		return fallback, 0, nil
 	}
 	partitionTxn, err := s.validatePartitionTxnGroup(key, groupID)
 	if err != nil {
-		return distribution.Route{}, err
+		return distribution.Route{}, 0, err
 	}
 	if route, ok := s.s3BucketAuxiliaryOwnerRouteForKey(key); ok {
-		return explicitGroupOwnerRoute(route, groupID, key, false)
+		resolved, err := explicitGroupOwnerRoute(route, groupID, key, false)
+		return resolved, 0, err
 	}
-	if route, ok := s.engine.GetRoute(routeKey(key)); ok {
-		return explicitGroupOwnerRoute(route, groupID, key, partitionTxn || explicitGroupResolverOwnedKey(key))
+	route, version, ok := s.engine.GetRouteWithVersion(routeKey(key))
+	if !ok {
+		return fallback, version, nil
 	}
-	return fallback, nil
+	resolved, err := explicitGroupOwnerRoute(route, groupID, key, partitionTxn || explicitGroupResolverOwnedKey(key))
+	return resolved, version, err
 }
 
 func explicitGroupOwnerRoute(route distribution.Route, groupID uint64, key []byte, resolverOwned bool) (distribution.Route, error) {
@@ -5160,7 +5165,7 @@ func (s *ShardStore) LatestCommitTSGroupWithReadFence(ctx context.Context, key [
 	if !ok || g.Store == nil {
 		return 0, false, nil
 	}
-	route, err := s.routeForExplicitGroupKey(groupID, key)
+	route, _, err := s.routeForExplicitGroupKey(groupID, key)
 	if err != nil {
 		return 0, false, err
 	}
