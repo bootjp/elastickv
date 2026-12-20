@@ -1142,16 +1142,14 @@ func testCommitScopedDrainActivation(t *testing.T, node *enablementProtectedNode
 	key, ok := rt.BootstrapPeerConfig.ServerTLS.Certificates[0].PrivateKey.(ed25519.PrivateKey)
 	require.True(t, ok)
 	member := rt.BootstrapPeerConfig.Local.Member
-	applied, err := scopedMigrationProposalCut(st, rt.Engine)
-	require.NoError(t, err)
+	applied := waitForScopedMigrationProposalCut(t, st, rt.Engine)
 	stale := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied)
 	frame, err := kv.MarshalMigrationDrainPublication(stale)
 	require.NoError(t, err)
 	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
 	_, err = st.ReadMigrationDrainInventory(ctx)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
-	applied, err = scopedMigrationProposalCut(st, rt.Engine)
-	require.NoError(t, err)
+	applied = waitForScopedMigrationProposalCut(t, st, rt.Engine)
 	published := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
 	frame, err = kv.MarshalMigrationDrainPublication(published)
 	require.NoError(t, err)
@@ -1165,11 +1163,9 @@ func testCommitScopedDrainActivation(t *testing.T, node *enablementProtectedNode
 	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
 	_, err = store.ReadRouteActivationRecord(ctx, st)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
-	applied, err = scopedMigrationProposalCut(st, rt.Engine)
-	require.NoError(t, err)
+	applied = waitForScopedMigrationProposalCut(t, st, rt.Engine)
 	testRejectRegressingMigrationDrain(t, ctx, rt, st, configuration, trust, key, member, applied+1)
-	applied, err = scopedMigrationProposalCut(st, rt.Engine)
-	require.NoError(t, err)
+	applied = waitForScopedMigrationProposalCut(t, st, rt.Engine)
 	replacement := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
 	frame, err = kv.MarshalMigrationDrainPublication(replacement)
 	require.NoError(t, err)
@@ -1177,8 +1173,7 @@ func testCommitScopedDrainActivation(t *testing.T, node *enablementProtectedNode
 	frame, err = kv.MarshalRouteScopedMigrationActivation(published.Activation)
 	require.NoError(t, err)
 	require.ErrorIs(t, applyScopedMigrationProposal(ctx, rt, rt.Engine, frame), kv.ErrMigrationActivationCutChanged)
-	applied, err = scopedMigrationProposalCut(st, rt.Engine)
-	require.NoError(t, err)
+	applied = waitForScopedMigrationProposalCut(t, st, rt.Engine)
 	p := signedScopedActivationTestArtifact(t, ctx, st, configuration, trust, key, member, applied+1)
 	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.route-request.json", trust.Group), p)
 	require.NoError(t, watchScopedMigrationActivation(ctx, rt, rt.Engine, artifacts))
@@ -1193,11 +1188,23 @@ func testCommitScopedDrainActivation(t *testing.T, node *enablementProtectedNode
 	unchanged, err := store.ReadRouteActivationRecord(ctx, st)
 	require.NoError(t, err)
 	require.Equal(t, record, unchanged)
-	applied, err = scopedMigrationProposalCut(st, rt.Engine)
-	require.NoError(t, err)
+	applied = waitForScopedMigrationProposalCut(t, st, rt.Engine)
 	policy, err := kv.LoadAppliedBootstrapPolicy(ctx, st, raftbootstrap.Identity{Cluster: p.Inventory.Lineage, Group: p.Inventory.Group}, applied)
 	require.NoError(t, err)
 	require.Equal(t, raftbootstrap.PolicyRouteVersion, policy.Version)
+}
+
+func waitForScopedMigrationProposalCut(t *testing.T, st scopedMigrationActivationStore, engine raftengine.Engine) uint64 {
+	t.Helper()
+	var applied uint64
+	// A proposal can report its result before the engine mirrors the durable
+	// applied index. Sign a new artifact only after both views agree.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var err error
+		applied, err = scopedMigrationProposalCut(st, engine)
+		assert.NoError(c, err)
+	}, enablementE2EWait, 10*time.Millisecond)
+	return applied
 }
 
 func testRejectRegressingMigrationDrain(t *testing.T, ctx context.Context, rt *clusterbootstrap.GroupRuntime, st scopedMigrationActivationStore,
