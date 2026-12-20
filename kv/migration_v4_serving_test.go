@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -155,11 +156,12 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	g.ConfigureGenerationLookup(codec)
 	g.ConfigureVersionReadAdmission(func(context.Context) error { return nil })
 	engine := distribution.NewEngine()
-	require.NoError(t, engine.ApplySnapshot(distribution.CatalogSnapshot{Version: owner.version, Routes: []distribution.RouteDescriptor{
+	catalog := distribution.CatalogSnapshot{Version: owner.version, Routes: []distribution.RouteDescriptor{
 		{RouteID: 1, GroupID: 7, End: []byte("a"), State: distribution.RouteStateActive},
 		{RouteID: 3, GroupID: 7, Start: []byte("a"), End: []byte("z"), State: distribution.RouteStateActive, MinWriteTSExclusive: 15},
 		{RouteID: 4, GroupID: 8, Start: []byte("z"), State: distribution.RouteStateActive},
-	}}))
+	}}
+	require.NoError(t, engine.ApplySnapshot(catalog))
 	shards := NewShardStore(engine, map[uint64]*ShardGroup{7: g, 8: {Store: store.NewMVCCStore()}})
 	route, ok := engine.GetRoute(key)
 	require.True(t, ok)
@@ -193,7 +195,8 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	gotLegacy, err := shards.GetAt(ctx, legacyHash, 16)
 	require.NoError(t, err)
 	require.Equal(t, []byte("same-group legacy"), gotLegacy)
-	fencedCatalog := engine.AppliedCatalogSnapshot()
+	fencedCatalog := catalog
+	fencedCatalog.Routes = slices.Clone(catalog.Routes)
 	fencedCatalog.Version++
 	fencedCatalog.Routes[0].State = distribution.RouteStateWriteFenced
 	fencedEngine := distribution.NewEngine()
@@ -207,6 +210,29 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.Equal(t, []byte("same-group legacy"), gotLegacy)
 	_, err = fencedShards.GetAtWithReadFence(ctx, legacyHash, 16, 7, owner.version)
 	require.ErrorIs(t, err, ErrRouteCutoverPending, "a forwarded explicit-group read with an older catalog needs a retry")
+
+	raceEngine := distribution.NewEngine()
+	require.NoError(t, raceEngine.ApplySnapshot(catalog))
+	afterMove := catalog
+	afterMove.Routes = slices.Clone(catalog.Routes)
+	afterMove.Version++
+	afterMove.Routes[0].GroupID = 8
+	generationGroup := &ShardGroup{Store: st}
+	generationGroup.ConfigureGenerationLookup(codec)
+	actualReader, ok := st.(store.MigrationServingAdmissionReader)
+	require.True(t, ok)
+	generationGroup.Store = &explicitCatalogMoveStore{
+		MVCCStore: st,
+		reader:    actualReader,
+		move: func() {
+			generationGroup.Store = st
+			require.NoError(t, raceEngine.ApplySnapshot(afterMove))
+		},
+	}
+	movingShards := NewShardStore(raceEngine, map[uint64]*ShardGroup{7: generationGroup})
+	_, err = movingShards.GetGroupAt(ctx, 7, legacyHash, 16)
+	require.ErrorIs(t, err, ErrRouteCutoverPending, "explicit group selection must not report absence after the legacy route moves")
+
 	require.NoError(t, st.DeleteAt(ctx, legacyHash, 17))
 	_, err = shards.GetAt(ctx, legacyHash, 18)
 	require.ErrorIs(t, err, store.ErrKeyNotFound, "the new owner tombstone suppresses legacy fallback")
@@ -763,4 +789,15 @@ func BenchmarkGenerationPointCatalogRouting(b *testing.B) {
 			}
 		}
 	})
+}
+
+type explicitCatalogMoveStore struct {
+	store.MVCCStore
+	reader store.MigrationServingAdmissionReader
+	move   func()
+}
+
+func (s *explicitCatalogMoveStore) MigrationServingAdmissionState(ctx context.Context) (store.MigrationServingState, error) {
+	s.move()
+	return s.reader.MigrationServingAdmissionState(ctx)
 }
