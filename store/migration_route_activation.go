@@ -144,7 +144,7 @@ func ReadRoutePolicy(ctx context.Context, st RaftControlMetadataStore) (raftboot
 	if err != nil {
 		return zero, 0, errors.WithStack(err)
 	}
-	encoded, err := st.ReadRaftControlMetadata(ctx, key)
+	encoded, err := readActivatedPolicy(ctx, st, key)
 	if err != nil {
 		return zero, 0, errors.WithStack(err)
 	}
@@ -154,6 +154,15 @@ func ReadRoutePolicy(ctx context.Context, st RaftControlMetadataStore) (raftboot
 		return zero, 0, errors.Join(raftbootstrap.ErrInconsistent, err)
 	}
 	return policy, record.Entry.Index, nil
+}
+
+// Once activation exists, a missing policy is not a legacy configuration.
+func readActivatedPolicy(ctx context.Context, st RaftControlMetadataStore, key []byte) ([]byte, error) {
+	encoded, err := st.ReadRaftControlMetadata(ctx, key)
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil, raftbootstrap.ErrInconsistent
+	}
+	return encoded, errors.WithStack(err)
 }
 
 // VerifyRoutePolicy must run against one stable cut (indexed apply or startup).

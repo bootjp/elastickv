@@ -23,6 +23,7 @@ func BootstrapPublicGRPCMethods() []string {
 		pb.Internal_ProbeTwoGroupPrepareEvidence_FullMethodName: true,
 	}
 	mixed[pb.Internal_GetTTLInlineCapability_FullMethodName] = true
+	mixed[pb.Internal_ProbeMigrationState_FullMethodName] = true
 	mixed[pb.RaftAdmin_Status_FullMethodName] = true
 	var methods []string
 	for _, service := range []*grpc.ServiceDesc{

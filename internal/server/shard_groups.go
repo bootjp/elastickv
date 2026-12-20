@@ -15,6 +15,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
@@ -120,6 +121,11 @@ func buildShardGroups(
 	bootstrapSpecs, bootstrapDomain, err := clusterbootstrap.LoadProtectedBootstrapDomain(raftID, raftDir, groups, multi, bootstrapCfg, encWiring)
 	if err != nil {
 		return nil, nil, errors.WithStack(err)
+	}
+	if bootstrapDomain != nil {
+		if group, err := distribution.CatalogGroupID(routeEngine); err == nil {
+			bootstrapDomain.ConfigureProtectedMigrationCatalog(group)
+		}
 	}
 	builder := shardGroupBuilder{
 		raftID:                   raftID,
@@ -276,6 +282,7 @@ func (b shardGroupBuilder) buildDataGroup(
 	// transactional proposals observe raft-envelope cutovers uniformly.
 	sg := &kv.ShardGroup{Engine: runtime.Engine, Store: st}
 	if bootstrapSpec != nil {
+		sg.ConfigureGenerationLookup(migrationwire.Codec{})
 		runtime.BootstrapDomain = bootstrapSpec.Domain
 		runtime.BootstrapPeerConfig = bootstrapSpec.Config
 	}
@@ -430,6 +437,7 @@ func (b shardGroupBuilder) newDataGroupFSM(st store.MVCCStore, applier *encrypti
 	opts := fsmOptionsForGroup(applier, b.routeEngine, groupID, b.encWiring, b.applyObservers...)
 	if bootstrapSpec != nil {
 		opts = append(opts, kv.WithRaftBootstrapIdentity(bootstrapSpec.Config.Local.Cluster, groupID))
+		opts = append(opts, kv.WithProtectedV4Codec(migrationwire.Codec{}))
 	}
 	if trust != nil {
 		opts = append(opts, kv.WithMVCCActivationAuthorizer(trust.authorize), kv.WithMVCCLearnerCompletionAuthorizer(trust.authorizeLearnerCompletion))

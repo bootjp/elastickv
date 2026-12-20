@@ -227,7 +227,7 @@ func configureAdminService(
 	}
 	// token is what setupAdminService hands to SetLeaderReadToken and the
 	// per-group backup proposer, so it has to survive the interceptor build.
-	icept := nodeauth.AdminGRPCInterceptors{Token: auth.AdminToken, MigrationToken: auth.MigrationToken, MigrationReady: nodeAuth.SplitMigrationLocalReadinessGate}
+	icept := nodeauth.AdminGRPCInterceptors{Token: auth.AdminToken, MigrationToken: auth.MigrationToken, MigrationReady: nodeAuth.SplitMigrationLocalReadinessGate, MigrationPeerAuthReady: nodeAuth.SplitMigrationPeerAuthReadinessGate}
 	adminUnary, adminStream := adapter.AdminTokenAuth(auth.AdminToken)
 	nodeauth.AppendGRPCBearerInterceptors(&icept, adminUnary, adminStream)
 	migrationUnary, migrationStream := adapter.SplitMigrationTokenAuth(auth.MigrationToken, insecureNoAuth, nodeAuth.SplitMigrationPeerAuthEnforced)

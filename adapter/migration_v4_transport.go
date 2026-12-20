@@ -34,7 +34,8 @@ func (c migrationV4Codec) Unmarshal(data mem.BufferSlice, dst any) error {
 			return errors.New("oversized migration v4 retirement")
 		}
 		return c.unmarshalV4(data, dst)
-	case *pb.MigrationV4AuthenticatedHeader, *pb.MigrationV4Page, *pb.MigrationV4Seal:
+	case *pb.MigrationV4AuthenticatedHeader, *pb.MigrationV4Page, *pb.MigrationV4Seal,
+		*pb.MigrationV4HeaderAck, *pb.MigrationV4PageAck, *pb.MigrationV4SealAck:
 		return c.unmarshalV4(data, dst)
 	default:
 		return errors.WithStack(c.CodecV2.Unmarshal(data, dst))

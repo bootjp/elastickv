@@ -65,7 +65,15 @@ func (a *transactionMigrationAdmission) apply(ctx context.Context, proposer raft
 	accepted := make([]*pb.Request, 0, len(reqs))
 	positions := make([]int, 0, len(reqs))
 	for i, req := range reqs {
-		results[i] = checkMigrationRequest(ctx, a.store, a.groupID, req, cas)
+		admitted, err := migrationRequestAdmissionContext(ctx, a.store, a.groupID, req, cas)
+		results[i] = err
+		if err == nil && admitted.Value(generationOnePhaseKey{}) != nil {
+			if len(reqs) != 1 {
+				results[i] = markDataRequestNotSubmitted([]*pb.Request{req}, ErrRouteCutoverPending)
+				continue
+			}
+			ctx = context.WithValue(ctx, generationDataFrameKey{}, true)
+		}
 		if errors.Is(results[i], ErrVersionCASUnavailable) {
 			return 0, nil, results[i]
 		}

@@ -16,11 +16,12 @@ import (
 type TransactionManager struct {
 	proposer raftengine.Proposer
 
-	versionCASAdmission VersionCASAdmission
-	proposalObserver    ProposalObserver
-	timestampAdmission  atomic.Pointer[transactionTimestampAdmission]
-	migrationAdmission  atomic.Pointer[transactionMigrationAdmission]
-	ttlInlineCapability TTLInlineCapabilityReader
+	versionCASAdmission  VersionCASAdmission
+	versionCASScopedOnly bool
+	proposalObserver     ProposalObserver
+	timestampAdmission   atomic.Pointer[transactionTimestampAdmission]
+	migrationAdmission   atomic.Pointer[transactionMigrationAdmission]
+	ttlInlineCapability  TTLInlineCapabilityReader
 
 	mu          sync.Mutex
 	rawPending  []*rawCommitItem
@@ -236,7 +237,7 @@ func applyClassifiedRequests(ctx context.Context, proposer raftengine.Proposer, 
 	if migration != nil {
 		return migration.apply(ctx, proposer, reqs, observer, cas)
 	}
-	b, err := marshalClassifiedRaftCommand(reqs, cas)
+	b, err := marshalAdmittedRaftCommand(ctx, reqs, cas)
 	if err != nil {
 		return 0, nil, errors.WithStack(err)
 	}
@@ -272,7 +273,7 @@ func applyClassifiedRequests(ctx context.Context, proposer raftengine.Proposer, 
 
 func rejectedBeforeProposal(err error) bool {
 	return errors.Is(err, raftengine.ErrNotLeader) || errors.Is(err, raftengine.ErrLeadershipTransferInProgress) ||
-		errors.Is(err, raftengine.ErrStaleAdmissionTerm) || errors.Is(err, ErrVersionCASUnavailable)
+		errors.Is(err, raftengine.ErrStaleAdmissionTerm) || errors.Is(err, ErrVersionCASUnavailable) || errors.Is(err, ErrRouteCutoverPending)
 }
 
 func submitUserProposal(ctx context.Context, proposer raftengine.Proposer, reqs []*pb.Request, data []byte) (*raftengine.ProposalResult, error) {
@@ -724,7 +725,7 @@ func submitAttemptCompatible(ctx context.Context, proposer raftengine.Proposer, 
 		legacy.ObservedRouteVersion = 0
 	}
 	batch := []*pb.Request{legacy}
-	encoded, encodeErr := marshalRaftCommand(batch)
+	encoded, encodeErr := marshalAdmittedRaftCommand(ctx, batch, false)
 	if encodeErr != nil {
 		return nil, encodeErr
 	}

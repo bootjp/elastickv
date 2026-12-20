@@ -49,12 +49,12 @@ func TestVersionCASRejectsExternalRestoreOrigin(t *testing.T) {
 		BootstrapPeerConfig: &clusterbootstrap.BootstrapPeerConfig{},
 	}
 
-	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", true, nil)
+	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", true, nil, true)
 	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
 	require.ErrorContains(t, err, "external snapshot restore")
 	require.False(t, rt.VersionCASCapable)
 
-	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", false, nil))
+	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", false, nil, true))
 	require.False(t, rt.VersionCASCapable)
 	require.Nil(t, rt.VersionCASAdmission)
 }

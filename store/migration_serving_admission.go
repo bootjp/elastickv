@@ -129,10 +129,8 @@ func (s *pebbleStore) MigrationServingAdmissionState(ctx context.Context) (Migra
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
-	if sc := s.raftEntryScopeFrom(ctx); sc != nil && len(sc.readiness) != 0 {
-		return s.migrationAdmission.view(mergedEntryReadiness(s.migrationReadinessCache, sc.readiness)), nil
-	}
-	return s.migrationAdmission.view(s.migrationReadinessCache), nil
+	index, readiness := s.entryMigrationServingAdmission(ctx)
+	return index.view(readiness), nil
 }
 
 func (s *mvccStore) MigrationServingSummary(ctx context.Context) (MigrationServingSummary, error) {
@@ -155,11 +153,24 @@ func (s *pebbleStore) MigrationServingSummary(ctx context.Context) (MigrationSer
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
-	view := s.migrationAdmission.withReadiness(s.migrationReadinessCache)
-	if sc := s.raftEntryScopeFrom(ctx); sc != nil {
-		view.Present = view.Present || len(sc.readiness) != 0
+	index, readiness := s.entryMigrationServingAdmission(ctx)
+	return index.withReadiness(readiness), nil
+}
+
+func (s *pebbleStore) entryMigrationServingAdmission(ctx context.Context) (migrationServingAdmissionIndex, []TargetStagedReadinessState) {
+	state, readiness := s.migrationAdmission, s.migrationReadinessCache
+	sc := s.raftEntryScopeFrom(ctx)
+	if sc == nil {
+		return state, readiness
 	}
-	return view, nil
+	if clear := sc.v4ParticipantOwnership; clear != nil {
+		return buildMigrationServingAdmission(clear.ownership, clear.partitions),
+			upsertReadinessCacheWithoutJob(cloneReadinessStates(readiness), clear.job)
+	}
+	if len(sc.readiness) != 0 {
+		return state, mergedEntryReadiness(readiness, sc.readiness)
+	}
+	return state, readiness
 }
 
 var _ MigrationServingAdmissionReader = (*mvccStore)(nil)

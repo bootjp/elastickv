@@ -20,6 +20,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -45,7 +46,7 @@ func enablementPeerConfig(t *testing.T) (clusterbootstrap.BootstrapPeerJSON, *cl
 	return raw, cfg
 }
 
-func enablementLegacyCut(t *testing.T, base string, group noderuntime.GroupSpec) string {
+func enablementLegacyCut(t *testing.T, base string, group noderuntime.GroupSpec, setup ...func(store.MVCCStore)) string {
 	t.Helper()
 	clock := kv.NewHLC()
 	routes := distribution.NewEngine()
@@ -63,6 +64,10 @@ func enablementLegacyCut(t *testing.T, base string, group noderuntime.GroupSpec)
 	require.NoError(t, err)
 	require.NotZero(t, snapshot.Version)
 	require.Len(t, snapshot.Routes, 1)
+	for _, run := range setup {
+		run(runtime.Store)
+		clock.Observe(runtime.Store.LastCommitTS())
+	}
 	// A real proposal after legacy catalog initialization snapshots the complete
 	// populated store. No fabricated applied index or native recovery image.
 	enablementLegacyPut(t, runtime.Engine, clock.Next(), "cut-key", "quiesced")
@@ -166,6 +171,11 @@ type enablementProtectedNode struct {
 
 func enablementStartProtected(t *testing.T, base, peerConfigDir string, group noderuntime.GroupSpec) *enablementProtectedNode {
 	t.Helper()
+	return enablementStartProtectedWithRoutes(t, base, peerConfigDir, group, 1)
+}
+
+func enablementStartProtectedWithRoutes(t *testing.T, base, peerConfigDir string, group noderuntime.GroupSpec, routeCount int) *enablementProtectedNode {
+	t.Helper()
 	bootstrapCfg := noderuntime.BootstrapConfig{PeerConfigDir: peerConfigDir}
 	specs, domain, err := clusterbootstrap.LoadProtectedBootstrapDomain("n1", base, []noderuntime.GroupSpec{group}, false, bootstrapCfg)
 	require.NoError(t, err)
@@ -214,7 +224,7 @@ func enablementStartProtected(t *testing.T, base, peerConfigDir string, group no
 	snapshot, err := catalog.Snapshot(t.Context())
 	require.NoError(t, err)
 	require.NotZero(t, snapshot.Version)
-	require.Len(t, snapshot.Routes, 1)
+	require.Len(t, snapshot.Routes, routeCount)
 	return node
 }
 

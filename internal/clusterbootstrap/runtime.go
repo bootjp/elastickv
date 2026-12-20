@@ -42,6 +42,11 @@ func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *
 			MethodFactory: func(owner *peersession.Owner) ([]peersession.Method, error) {
 				methods := append(etcd.PeerSessionMethodsForOwner(cfg.GroupID, owner), BootstrapSharedGRPCMethods(cfg.GroupID)...)
 				methods = append(methods, BootstrapPeerProbeMethods(cfg.GroupID)...)
+				methods = append(methods, MigrationHistoryPeerMethod(cfg.GroupID))
+				if cfg.GroupID == domain.migrationCatalogGroup {
+					methods = append(methods, MigrationV4PeerMethod(cfg.GroupID))
+					methods = append(methods, MigrationV4TransferPeerMethods(cfg.GroupID)...)
+				}
 				return append(methods, TimestampAdmissionPeerMethods(cfg.GroupID)...), nil
 			},
 		}

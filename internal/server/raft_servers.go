@@ -78,11 +78,33 @@ func raftRuntimeServerOptions(transport []grpc.ServerOption, auth nodeauth.Admin
 	return append(slices.Clone(transport), raftGRPCServerOptionsWithBase(auth, internalutil.GRPCApplicationServerOptions())...)
 }
 
+func newRaftRuntimeServer(ctx context.Context, rt *clusterbootstrap.GroupRuntime, runtimes []*clusterbootstrap.GroupRuntime, catalogGroup uint64,
+	auth nodeauth.AdminGRPCInterceptors,
+) *grpc.Server {
+	options := raftRuntimeServerOptions(rt.TransportServerOptions, auth)
+	if rt.Spec.ID == 0 || rt.Spec.ID != catalogGroup || rt.BootstrapDomain == nil || auth.MigrationToken == "" || auth.MigrationPeerAuthReady.Check(ctx) != nil {
+		return grpc.NewServer(options...)
+	}
+	server := grpc.NewServer(append(options, adapter.MigrationV4CodecOption(true))...)
+	registerProtectedV4Services(server, rt, runtimes, auth.MigrationToken)
+	return server
+}
+
 // internalOptionsForGroup builds the Internal server options for one runtime.
 //
 // Group 0 runs TSOStateMachine, whose Apply halts on the KV tags
 // TransactionManager.Commit emits, so a forwarded PUT reaching its Internal
 // server would stop group-0 apply and all centralized timestamp issuance.
+func protectedHistoryInternalOptions(rt *clusterbootstrap.GroupRuntime, token string) []adapter.InternalOption {
+	network := rt.BootstrapNetwork
+	if network == nil || network.Control == nil || token == "" {
+		return nil
+	}
+	return []adapter.InternalOption{adapter.WithProtectedMVCCHistoryProbe(func(ctx context.Context, address string, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+		return network.Control.ProbeMigrationHistory(ctx, rt.Spec.ID, address, token, req)
+	})}
+}
+
 func startRaftServers(
 	ctx context.Context,
 	lc *net.ListenConfig,
@@ -134,9 +156,9 @@ func startRaftServers(
 		adapter.WithEncryptionAdminPostCutoverProposer(defaultAdmin.PostCutoverProposer),
 		adapter.WithEncryptionAdminCutoverBarrier(encWiring.RaftEnvelope.Barrier()),
 	)
+	catalogGroup, _ := distribution.CatalogGroupID(routeEngine)
 	for _, rt := range runtimes {
-		serverOptions := raftRuntimeServerOptions(rt.TransportServerOptions, adminGRPCOpts)
-		gs := grpc.NewServer(serverOptions...)
+		gs := newRaftRuntimeServer(ctx, rt, runtimes, catalogGroup, adminGRPCOpts)
 		trx := forwardTransactionForGroup(rt, shardGroups, observerForGroup(proposalObserverForGroup, rt.Spec.ID))
 		grpcSvc := adapter.NewGRPCServer(shardStore, coordinate, adapter.WithGRPCActiveTimestampTracker(readTracker))
 		pb.RegisterRawKVServer(gs, grpcSvc)
@@ -145,6 +167,7 @@ func startRaftServers(
 		internalOpts = append(internalOpts, adapter.WithInternalCASForwardRouting(rt.Spec.ID, shardStore.CheckVersionCASForwardRoute))
 		internalOpts = append(internalOpts, clusterbootstrap.BootstrapInternalPolicyOptions(rt, proposerForGroup(rt, shardGroups))...)
 		internalOpts = append(internalOpts, ttlInlineInternalOptions(rt)...)
+		internalOpts = append(internalOpts, protectedHistoryInternalOptions(rt, adminGRPCOpts.MigrationToken)...)
 		internalOpts = append(internalOpts, dedicatedTimestampCutoverOptions(shardGroups)...)
 		internalOpts = append(internalOpts, adapter.WithInternalMigrationOwnershipReady(func() bool {
 			return adapter.MigrationOwnershipRuntimeReady(trx, shardStore, distServer, rt.Spec.ID, clusterbootstrap.RuntimeCore(rt).SnapshotEngine(), adminGRPCOpts.MigrationReady)

@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"time"
 
+	"github.com/bootjp/elastickv/distribution"
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/noderuntime"
@@ -37,15 +39,12 @@ func configureProtectedShardNetwork(ctx context.Context, flags *Flags, cfg noder
 func configureVersionCAS(ctx context.Context, flags *Flags, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime, groups map[uint64]*kv.ShardGroup, cleanup *internalutil.CleanupStack) error {
 	enabled := flags.consistency.versionCAS
 	multi := noderuntime.EffectiveMultiDataDirs(cfg.Groups, cfg.Multi)
+	var scope versionCASStartupScope
 	if enabled {
-		dataGroups := 0
-		for _, rt := range runtimes {
-			if rt.Spec.ID != noderuntime.DedicatedTSORaftGroupID {
-				dataGroups++
-			}
-		}
-		if dataGroups != 1 {
-			return errors.Wrap(kv.ErrVersionCASUnavailable, "version CAS requires one fixed data group")
+		var err error
+		scope, err = verifyVersionCASStartupScope(ctx, cfg, runtimes)
+		if err != nil {
+			return err
 		}
 	}
 	for _, rt := range runtimes {
@@ -53,10 +52,144 @@ func configureVersionCAS(ctx context.Context, flags *Flags, cfg noderuntime.Runt
 			continue
 		}
 		dir := noderuntime.GroupDataDir(flags.raft.dataDir, flags.raft.id, rt.Spec.ID, multi)
-		if err := configureVersionCASGroup(ctx, rt, groups[rt.Spec.ID], dir, flags.raft.id, enabled, cleanup); err != nil {
+		group := groups[rt.Spec.ID]
+		if scope.requiresScopedCAS(rt.Spec.ID) {
+			if err := restrictVersionCASOnSecondaryGroup(group); err != nil {
+				return err
+			}
+		}
+		if err := configureVersionCASGroup(ctx, rt, group, dir, flags.raft.id, enabled, cleanup, !scope.multi); err != nil {
 			return errors.Wrapf(err, "configure version CAS for group %d", rt.Spec.ID)
 		}
 	}
+	return nil
+}
+
+type versionCASStartupScope struct {
+	multi        bool
+	catalogGroup uint64
+}
+
+func (s versionCASStartupScope) requiresScopedCAS(group uint64) bool {
+	return s.multi && group != s.catalogGroup
+}
+
+func verifyVersionCASStartupScope(ctx context.Context, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime) (versionCASStartupScope, error) {
+	groups := noderuntime.DataGroupIDs(cfg.Groups)
+	switch len(groups) {
+	case 0:
+		return versionCASStartupScope{}, errors.Wrap(kv.ErrVersionCASUnavailable, "version CAS requires a protected data group")
+	case 1:
+		return versionCASStartupScope{}, nil
+	}
+	group, err := distribution.CatalogGroupID(cfg.Engine)
+	if err != nil || !slices.Contains(groups, group) {
+		return versionCASStartupScope{}, errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "scoped version CAS requires a configured catalog data group")
+	}
+	if err := verifyScopedCASStartup(ctx, runtimes, groups); err != nil {
+		return versionCASStartupScope{}, err
+	}
+	return versionCASStartupScope{multi: true, catalogGroup: group}, nil
+}
+
+// Multiple groups may serve version CAS only after each has independently
+// committed the scoped policy. This path never creates a fixed-CAS marker.
+func verifyScopedCASStartup(ctx context.Context, runtimes []*clusterbootstrap.GroupRuntime, dataGroups []uint64) error {
+	var verified []uint64
+	for _, rt := range runtimes {
+		if rt.Spec.ID == noderuntime.DedicatedTSORaftGroupID {
+			continue
+		}
+		if err := verifyScopedCASRuntime(ctx, rt); err != nil {
+			return errors.Wrapf(err, "scoped version CAS startup for group %d", rt.Spec.ID)
+		}
+		verified = append(verified, rt.Spec.ID)
+	}
+	slices.Sort(verified)
+	if !slices.Equal(dataGroups, verified) {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "scoped version CAS requires all configured data groups")
+	}
+	return nil
+}
+
+type scopedCASStartupStore interface {
+	store.RaftControlMetadataStore
+	LastAppliedIndex() (uint64, bool, error)
+}
+
+func verifyScopedCASRuntime(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {
+	metadata, ok := rt.Store.(scopedCASStartupStore)
+	if !ok || !hasProtectedCASRuntime(rt) {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "protected runtime or durable policy unavailable")
+	}
+	reader, ok := rt.Engine.(interface {
+		NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool)
+	})
+	if !ok {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "native configuration reader unavailable")
+	}
+	native, term, published := reader.NativeConfigurationSnapshot()
+	status := rt.Engine.Status()
+	if !published || status.Term != term {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "native configuration changed during startup")
+	}
+	if err := verifyScopedCASAppliedPolicy(ctx, metadata, raftbootstrap.Identity{
+		Cluster: rt.BootstrapPeerConfig.Local.Cluster, Group: rt.Spec.ID,
+	}, status, native); err != nil {
+		return err
+	}
+	fenced, err := kv.CommitTSFenceEnabled(ctx, rt.Store)
+	if err != nil || !fenced {
+		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "commit-ts fence is inactive")
+	}
+	after := rt.Engine.Status()
+	if !sameScopedCASCut(status, after) {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "native applied cut changed during startup")
+	}
+	return nil
+}
+
+func hasProtectedCASRuntime(rt *clusterbootstrap.GroupRuntime) bool {
+	return rt.BootstrapNetwork != nil && rt.BootstrapPeerConfig != nil && rt.Engine != nil
+}
+
+func sameScopedCASCut(before, after raftengine.Status) bool {
+	return before.Term == after.Term && before.AppliedIndex == after.AppliedIndex &&
+		before.ConfigurationIndex == after.ConfigurationIndex && !after.PendingConfChange
+}
+
+func verifyScopedCASAppliedPolicy(ctx context.Context, metadata scopedCASStartupStore, identity raftbootstrap.Identity, status raftengine.Status, native raftengine.NativeConfiguration) error {
+	policy, activation, err := store.ReadRoutePolicy(ctx, metadata)
+	if err != nil || policy.Identity != identity || policy.Reservation != nil {
+		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "no applied scoped policy for this group")
+	}
+	applied, known, err := metadata.LastAppliedIndex()
+	if err != nil || !known || !validScopedCASCut(status, applied, activation, policy.Configuration.Index) {
+		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "native Raft has not applied the stable scoped policy")
+	}
+	if err := kv.VerifyAppliedBootstrapConfiguration(native, policy.Configuration); err != nil {
+		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "native roster differs from the applied policy")
+	}
+	if err := store.VerifyRoutePolicy(ctx, metadata, policy, applied); err != nil {
+		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "verify scoped policy and its predecessors")
+	}
+	return nil
+}
+
+func validScopedCASCut(status raftengine.Status, applied, activation, configuration uint64) bool {
+	return applied >= activation && status.AppliedIndex == applied &&
+		!status.PendingConfChange && status.ConfigurationIndex == configuration
+}
+
+func restrictVersionCASOnSecondaryGroup(group *kv.ShardGroup) error {
+	if group == nil {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "secondary data group is unavailable")
+	}
+	proxy, ok := group.Txn.(*kv.LeaderProxy)
+	if !ok {
+		return errors.Wrap(kv.ErrVersionCASUnavailable, "secondary data group has no leader proxy")
+	}
+	group.RequireScopedVersionCAS(proxy)
 	return nil
 }
 
@@ -67,7 +200,7 @@ func unsupportedVersionCASGroup(enabled bool, reason string) error {
 	return nil
 }
 
-func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, enabled bool, cleanup *internalutil.CleanupStack) error {
+func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, enabled bool, cleanup *internalutil.CleanupStack, initiateFixed bool) error {
 	if rt.BootstrapNetwork == nil || rt.BootstrapPeerConfig == nil {
 		return unsupportedVersionCASGroup(enabled, "no protected runtime network")
 	}
@@ -93,10 +226,10 @@ func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRun
 	if !enabled {
 		return nil
 	}
-	return installVersionCASAdmission(ctx, rt, group, localID, cleanup)
+	return installVersionCASAdmission(ctx, rt, group, localID, cleanup, initiateFixed)
 }
 
-func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, cleanup *internalutil.CleanupStack) error {
+func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, cleanup *internalutil.CleanupStack, initiateFixed bool) error {
 	if group == nil || rt.BootstrapDomain == nil || rt.BootstrapDomain.Admission == nil || rt.PublicReady == nil {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "data group is not configured")
 	}
@@ -118,7 +251,9 @@ func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupR
 	rt.VersionCASAdmission = gate.admit
 	proxy.ConfigureVersionCASAdmission(gate.admit)
 	group.ConfigureVersionReadAdmission(gate.admitRead)
-	gate.startActivation(ctx, rt, cleanup)
+	if initiateFixed {
+		gate.startActivation(ctx, rt, cleanup)
+	}
 	return nil
 }
 

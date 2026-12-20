@@ -104,7 +104,10 @@ func raftControlKey(key []byte) ([]byte, error) {
 }
 
 func reservedTransferKey(key []byte) bool {
-	return bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey
+	if bytes.HasPrefix(key, []byte(generationPrefix)) {
+		return true
+	}
+	return bytes.HasPrefix(key, []byte("migration-v4/")) || bytes.HasPrefix(key, []byte("migration-v4-index/")) || string(key) == v4ControlBudgetKey || string(key) == v4IsolatedBudgetKey || bytes.HasPrefix(key, []byte(v4JobBudgetPrefix)) || bytes.HasPrefix(key, []byte(v4JobAllowancePrefix))
 }
 
 func validateRaftControlStage(ctx context.Context, key, value []byte) ([]byte, error) {
@@ -157,6 +160,14 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 	if err := ctx.Err(); err != nil {
 		return nil, s.failControlRead(ctx, errors.WithStack(err))
 	}
+	// The snapshot owner already pins dbMu. Acquiring another RLock here
+	// can deadlock with a concurrent restore waiting for the write lock.
+	if sc := s.raftEntryScopeFrom(ctx); sc != nil && sc.generationSnapshot != nil {
+		if sc.closed {
+			return nil, ErrRaftControlScopeRequired
+		}
+		return s.readControlFrom(ctx, sc.generationSnapshot, physical)
+	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	var reader pebble.Reader = s.db
@@ -171,6 +182,10 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 			reader = scope.batch
 		}
 	}
+	return s.readControlFrom(ctx, reader, physical)
+}
+
+func (s *pebbleStore) readControlFrom(ctx context.Context, reader pebble.Reader, physical []byte) ([]byte, error) {
 	value, closer, err := reader.Get(s.keys.meta(physical))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, ErrKeyNotFound
@@ -217,9 +232,13 @@ func (s *pebbleStore) DeleteRaftControlMetadata(ctx context.Context, key []byte)
 	return s.stageRaftControlMetadata(ctx, key, nil, true)
 }
 
+func (sc *raftEntryScope) writableControlScope() bool {
+	return sc != nil && !sc.closed && sc.generationSnapshot == nil
+}
+
 func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value []byte, remove bool) error {
 	scope := s.raftEntryScopeFrom(ctx)
-	if scope == nil {
+	if !scope.writableControlScope() {
 		return errors.WithStack(ErrRaftControlScopeRequired)
 	}
 	if err := validateRaftControlScope(scope.appliedIndex, scope.controlOnly, key); err != nil {
@@ -254,9 +273,17 @@ func (s *pebbleStore) stageRaftControlMetadata(ctx context.Context, key, value [
 	if err != nil {
 		return scope.fail(errors.WithStack(err))
 	}
+	scope.invalidateGenerationForControlKey(key)
 	scope.touched = true
 	scope.forceSync = true
 	return nil
+}
+
+func (scope *raftEntryScope) invalidateGenerationForControlKey(key []byte) {
+	if reservedTransferKey(key) && !scope.generationChanged {
+		scope.generationChanged = true
+		scope.store.generationVerification.invalidate()
+	}
 }
 
 func (s *mvccStore) ReadRaftControlMetadata(ctx context.Context, key []byte) ([]byte, error) {

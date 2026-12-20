@@ -19,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/internal/s3keys"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 )
@@ -39,6 +40,8 @@ func observeStoreLastCommitTS(hlc *HLC, st store.MVCCStore) {
 }
 
 type kvFSM struct {
+	generationLookup          GenerationLookup
+	migrationCodec            v4.Codec
 	mvccStartupVerifier       MVCCStartupVerifier
 	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
@@ -472,8 +475,11 @@ func (f *kvFSM) apply(data []byte) any {
 }
 
 func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
-	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
-		return f.applyRouteScopedMigrationActivation(ctx, data)
+	if response, matched := f.applyV4ControlFrame(ctx, data); matched {
+		return response
+	}
+	if raftengine.IsGenerationOnePhaseFrame(data) {
+		return f.applyGenerationOnePhaseFrame(ctx, data)
 	}
 	if raftengine.IsVersionCASRaftPayload(data) {
 		return f.applyVersionCASFrame(ctx, data)
@@ -497,11 +503,15 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 	return f.applyRaftDataRequests(ctx, data)
 }
 
-func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) (response any) {
+func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
 	reqs, err := decodeRaftRequests(data)
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	return f.applyDecodedRaftData(ctx, data, reqs)
+}
+
+func (f *kvFSM) applyDecodedRaftData(ctx context.Context, data []byte, reqs []*pb.Request) (response any) {
 	if HasCASMutation(reqs) {
 		return haltErr(errors.Mark(errors.New("version CAS mutation outside its Raft frame"), ErrRaftEntryApply))
 	}
@@ -624,7 +634,7 @@ func firstOperationalRequestFailure(results []error) error {
 // isRawApplyVerdict reports whether err is a deterministic verdict of the
 // raw apply path, on the FSM side or the store side.
 func isRawApplyVerdict(err error) bool {
-	if errors.Is(err, errTargetReadinessUnproven) || errors.Is(err, errAppliedRouteCatalog) {
+	if errors.IsAny(err, errTargetReadinessUnproven, errAppliedRouteCatalog, errAppliedGenerationUnavailable) {
 		return false
 	}
 	return isRawProtocolVerdict(err) ||
@@ -851,6 +861,14 @@ func decodeRaftRequests(data []byte) ([]*pb.Request, error) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
 
+	if raftengine.IsGenerationOnePhaseFrame(data) {
+		req, err := DecodeGenerationOnePhaseRaftPayload(data)
+		if err != nil {
+			return nil, err
+		}
+		return []*pb.Request{req}, nil
+	}
+
 	switch data[0] {
 	case raftEncodeSingle:
 		req := &pb.Request{}
@@ -969,7 +987,7 @@ func haltResponseFor(err error) *haltApplyResponse {
 	if errors.IsAny(err, errRedisFenceGCState, errTxnDecisionGCRead, errTxnAttemptReceiptRead, store.ErrRedisKeyIndexApply, encryption.ErrEncryptionApply) {
 		return haltErr(err)
 	}
-	if errors.Is(err, errAppliedRouteCatalog) {
+	if errors.IsAny(err, errAppliedRouteCatalog, errAppliedGenerationUnavailable) {
 		return haltErr(err)
 	}
 	if errors.Is(err, errTargetReadinessUnproven) {
@@ -994,6 +1012,9 @@ func (f *kvFSM) applyRequestData(ctx context.Context, r *pb.Request) (uint64, er
 	ctx, commitTS, err := f.prepareRequestForApply(ctx, r)
 	if err != nil {
 		return 0, err
+	}
+	if ctx.Value(generationDataFrameKey{}) == true && ctx.Value(generationOnePhaseKey{}) == nil {
+		return 0, ErrRouteCutoverPending
 	}
 	if err := f.handleRequest(ctx, r, commitTS); err != nil {
 		return 0, errors.WithStack(err)
@@ -2599,7 +2620,7 @@ func (f *kvFSM) recordAndApplyOnePhase(ctx context.Context, meta TxnMeta, uniq [
 	if err := f.recordMigrationWrite(ctx, uniq, commitTS); err != nil {
 		return err
 	}
-	if err := f.store.ApplyMutationsRaftAtFenced(ctx, storeMuts, readKeys, startTS, commitTS, f.pendingApplyIdx); err != nil {
+	if err := f.applyOnePhaseMutations(ctx, storeMuts, readKeys, startTS, commitTS); err != nil {
 		return errors.WithStack(err)
 	}
 	f.notifyApplyObservers(commitTS, uniq)
@@ -3620,4 +3641,29 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 		}
 	}
 	return out, nil
+}
+
+func (f *kvFSM) applyV4ControlFrame(ctx context.Context, data []byte) (any, bool) {
+	if bytes.HasPrefix(data, []byte(v4OwnershipFrame)) {
+		return f.applyV4Ownership(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(v4TargetTransferFrame)) {
+		return f.applyV4TargetTransfer(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(v4TargetPrepareFrame)) {
+		return f.applyV4TargetPrepare(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(v4ParticipantHoldFrame)) {
+		return f.applyV4ParticipantHold(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(v4SourcePrepareFrame)) {
+		return f.applyV4SourcePrepare(ctx, data), true
+	}
+	if raftengine.IsMigrationDrainPublicationFrame(data) {
+		return f.applyMigrationDrainPublication(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return f.applyRouteScopedMigrationActivation(ctx, data), true
+	}
+	return nil, false
 }

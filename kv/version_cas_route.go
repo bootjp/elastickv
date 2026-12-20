@@ -101,6 +101,9 @@ func (s *ShardStore) CheckVersionCASForwardRoute(ctx context.Context, groupID ui
 		_, err := readScopedCASOwner(ctx, group.Store, groupID, key)
 		return err
 	}
+	if group.versionCASScopedOnly {
+		return errors.Wrap(ErrVersionCASUnavailable, "data group requires scoped CAS ownership")
+	}
 	_, err := admitVersionCASRoute(ctx, group.Store, groupID, key)
 	return err
 }
@@ -130,9 +133,20 @@ func (g *ShardGroup) ConfigureVersionReadAdmission(check func(context.Context) e
 	g.versionReadAdmission = check
 }
 
+// RequireScopedVersionCAS is installed before listeners start on separately
+// provisioned groups whose initial local catalogs have no routing authority.
+// Historical Raft entries retain their original apply rules.
+func (g *ShardGroup) RequireScopedVersionCAS(proxy *LeaderProxy) {
+	g.versionCASScopedOnly = true
+	proxy.tm.versionCASScopedOnly = true
+}
+
 func readVersionOnInitialRoute(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts uint64) (store.VersionedValue, error) {
 	if !versionCASInitialRoute(route) {
 		return store.VersionedValue{}, store.ErrNotSupported
+	}
+	if g.versionCASScopedOnly {
+		return store.VersionedValue{}, errors.Wrap(ErrVersionCASUnavailable, "data group requires scoped CAS ownership")
 	}
 	version, err := admitVersionCASRoute(ctx, g.Store, route.GroupID, key)
 	if err != nil {

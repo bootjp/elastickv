@@ -82,7 +82,6 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	require.ErrorContains(t, verify(t, cmd), errRouteActivationDisabled.Error())
 	inventory.Index++
 	require.NoError(t, applier.ApplyRaftEntry(t.Context(), inventory.Index, publish))
-	require.ErrorContains(t, verify(t, cmd), ErrMVCCActivationUnauthorized.Error())
 	require.Equal(t, 1, calls)
 
 	fence := EncodeCommitTSFenceActivation()

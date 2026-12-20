@@ -110,6 +110,7 @@ func startDistributionStartup(in distributionStartupInput) (distributionStartup,
 		distCatalog,
 		adapter.WithDistributionCoordinator(in.coordinate),
 		adapter.WithFixedCatalogStore(catalogRuntime.Store),
+		protectedV4SplitOption(catalogRuntime, distCatalog, in.runtimes, auth.MigrationToken, in.nodeAuth.SplitMigrationPeerAuthReadinessGate, in.cfg.Engine, in.coordinate),
 		adapter.WithDistributionTimestampAllocator(in.tsoWiring.ServerAllocator),
 		adapter.WithDistributionTSOActivationGate(in.tsoWiring.AuthorizeActivation),
 		adapter.WithDistributionActiveTimestampTracker(in.readTracker),
@@ -197,7 +198,7 @@ func startDistributionSplitJobRunner(ctx context.Context, eg *errgroup.Group, se
 	if eg == nil || server == nil {
 		return
 	}
-	if ready.Check(ctx) != nil {
+	if !server.HasProtectedSplitRecovery() && ready.Check(ctx) != nil {
 		return
 	}
 	eg.Go(func() error {

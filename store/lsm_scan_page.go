@@ -16,6 +16,8 @@ type pebbleScanOptions struct {
 	limit, workLimit  int
 	readTS            uint64
 	reverse, keysOnly bool
+	lastCandidate     *[]byte
+	legacyWork        *int
 }
 
 type pebbleScanPage struct {
@@ -30,9 +32,13 @@ type pebbleScanPage struct {
 	reverse        bool
 	keysOnly       bool
 	candidatesOnly bool
+	legacyWork     *int
 }
 
 func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
+	if r, ok := s.boundGeneration(ctx); ok {
+		return r.scan(start, end, limit, ts, reverse, keysOnly)
+	}
 	if limit <= 0 {
 		return []*KVPair{}, nil
 	}
@@ -79,6 +85,9 @@ func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebb
 }
 
 func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	if _, ok := s.boundGeneration(ctx); ok {
+		return nil, false, ErrNotSupported
+	}
 	if scan.limit <= 0 || scan.workLimit <= 0 {
 		return []*KVPair{}, false, nil
 	}
@@ -144,7 +153,7 @@ func (s *pebbleStore) scanLegacyPage(ctx context.Context, reader pebble.Reader, 
 	defer lookup.Close()
 
 	page := pebbleScanPage{
-		lookup: lookup, limit: scan.limit, ts: scan.readTS, reverse: scan.reverse, keysOnly: scan.keysOnly,
+		lookup: lookup, limit: scan.limit, ts: scan.readTS, reverse: scan.reverse, keysOnly: scan.keysOnly, legacyWork: scan.legacyWork,
 	}
 	if scan.workLimit > 0 {
 		scan.start = start
@@ -183,6 +192,7 @@ func (s *pebbleStore) scanLegacyPhysicalPage(ctx context.Context, iter *pebble.I
 			return nil, false, err
 		}
 		count := len(page.rows)
+		scan.noteLegacyPhysicalCandidate(page.rows, budget)
 		if len(rows) == scan.limit || count < page.limit {
 			return rows, false, nil
 		}
@@ -198,6 +208,18 @@ func (s *pebbleStore) scanLegacyPhysicalPage(ctx context.Context, iter *pebble.I
 			scan.start = append(bytes.Clone(last), 0) // Exclude last but include its extensions.
 		}
 		iter.SetBounds(scan.start, scan.end)
+	}
+}
+
+func (scan pebbleScanOptions) noteLegacyPhysicalCandidate(rows []*KVPair, budget int) {
+	if len(rows) != 0 {
+		scan.notePhysicalCandidate(rows[min(budget, len(rows))-1].Key)
+	}
+}
+
+func (scan pebbleScanOptions) notePhysicalCandidate(key []byte) {
+	if scan.lastCandidate != nil {
+		*scan.lastCandidate = bytes.Clone(key)
 	}
 }
 
@@ -233,7 +255,7 @@ func (s *pebbleStore) appendPhysicalScanRows(ctx context.Context, page *pebbleSc
 func (s *pebbleStore) fillScanPage(ctx context.Context, iter *pebble.Iterator, page *pebbleScanPage, start, end []byte) error {
 	first, step := scanIteration(iter, page.reverse)
 	for valid := first(); valid; {
-		if err := ctx.Err(); err != nil {
+		if err := page.legacyStep(ctx); err != nil {
 			return errors.WithStack(err)
 		}
 		raw := iter.Key()
@@ -400,7 +422,7 @@ func (s *pebbleStore) scanPagePrefixVersions(ctx context.Context, page *pebbleSc
 	var raw []byte
 	var common int
 	for n := range lengths {
-		if err := ctx.Err(); err != nil {
+		if err := page.legacyStep(ctx); err != nil {
 			return errors.WithStack(err)
 		}
 		if bytes.Compare([]byte(scanMaxTimestampSuffix), physicalBound[n:]) < 0 {
@@ -515,7 +537,7 @@ func (p *pebbleScanPage) visibleVersion(ctx context.Context, key []byte) (*pebbl
 	p.seek = appendEncodedKey(p.seek, key, p.ts)
 	p.upper = appendEncodedKey(p.upper, key, 0)
 	for valid := p.lookup.SeekGE(p.seek); valid; valid = p.lookup.Next() {
-		if err := ctx.Err(); err != nil {
+		if err := p.legacyStep(ctx); err != nil {
 			return nil, errors.WithStack(err)
 		}
 		raw := p.lookup.Key()
@@ -531,4 +553,15 @@ func (p *pebbleScanPage) visibleVersion(ctx context.Context, key []byte) (*pebbl
 
 func scanPhysicalVersionMatches(raw, key []byte) bool {
 	return len(raw) == encodedKeyLen(key) && bytes.HasPrefix(raw, key) && !isPebbleMetaKey(raw)
+}
+
+func (p *pebbleScanPage) legacyStep(ctx context.Context) error {
+	if p.legacyWork == nil {
+		return errors.WithStack(ctx.Err())
+	}
+	if *p.legacyWork <= 0 {
+		return errors.WithStack(ErrV4TxnLockScanBudget)
+	}
+	*p.legacyWork--
+	return errors.WithStack(ctx.Err())
 }

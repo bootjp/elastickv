@@ -16,7 +16,10 @@ import (
 // and physical key format. Include the index/count and both field lengths.
 type v4ControlBudget struct {
 	records, remainingBytes int64
-	certified               bool
+	certified, isolated     bool
+	job, bracket, maxPages  uint64
+	jobPlan                 [32]byte
+	jobV2                   bool
 }
 
 const v4ControlFieldPairBytes = 16 // two uint64 fields
@@ -59,7 +62,11 @@ func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, allowMi
 }
 
 func v4AdmissionBudgetWithCredit(ctx context.Context, st RaftControlMetadataStore, allowMissing bool, measuredCredit int64) (v4ControlBudget, error) {
-	budget := newV4ControlBudget()
+	budget, isolated, err := readV4IsolatedBudget(ctx, st)
+	if err != nil || isolated {
+		return budget, err
+	}
+	budget = newV4ControlBudget()
 	key := []byte(v4ControlBudgetKey)
 	raw, err := readV4Metadata(ctx, st, key)
 	if err == nil {
@@ -127,6 +134,9 @@ func (b v4ControlBudget) stage(ctx context.Context, st RaftControlMetadataStore)
 	if err := b.err(); err != nil {
 		return err
 	}
+	if b.job != 0 {
+		return b.stageJob(ctx, st)
+	}
 	base := newV4ControlBudget()
 	records := base.records - b.records
 	usedBytes := base.remainingBytes - b.remainingBytes
@@ -139,7 +149,11 @@ func (b v4ControlBudget) stage(ctx context.Context, st RaftControlMetadataStore)
 	}
 	raw := binary.BigEndian.AppendUint64(nil, count)
 	raw = binary.BigEndian.AppendUint64(raw, uint64(usedBytes))
-	return stageV4Metadata(ctx, st, []byte(v4ControlBudgetKey), raw)
+	key := v4ControlBudgetKey
+	if b.isolated {
+		key = v4IsolatedBudgetKey
+	}
+	return stageV4Metadata(ctx, st, []byte(key), raw)
 }
 
 const v4PreparedKeyBytes = len(baselinePreparedRawPrefix) - len(RaftControlMetadataPrefix) + len(raftbootstrap.UUID{}) + timestampSize
@@ -186,6 +200,10 @@ func (b *v4ControlBudget) countPebbleControls(ctx context.Context, sc *raftEntry
 			return errors.Wrap(err, "count control records")
 		}
 		key := iter.Key()[len(prefix):]
+		if bytes.HasPrefix(key, []byte(generationPrefix)) {
+			ok = iter.SeekGE(PrefixScanEnd(append(bytes.Clone(prefix), generationPrefix...)))
+			continue
+		}
 		if bytes.Equal(key, replacement) {
 			ok = iter.Next()
 			continue

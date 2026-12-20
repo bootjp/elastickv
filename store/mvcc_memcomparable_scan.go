@@ -35,6 +35,7 @@ func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.It
 		if key == nil {
 			return nil, false, errors.New("invalid MemComparable key in MVCC range")
 		}
+		scan.notePhysicalCandidate(key)
 		row, err := s.memComparableVisibleRow(iter, key, ts, scan)
 		if err != nil {
 			return nil, false, err

@@ -68,3 +68,33 @@ func TestBootstrapMigrationHistoryPayloads(t *testing.T) {
 		})
 	}
 }
+
+func TestBootstrapProtectedV4CatalogPayloadScope(t *testing.T) {
+	const group = 2
+	inner, err := kv.MarshalMigrationV4CatalogCommand(kv.MigrationV4CatalogCommand{
+		CatalogRouteID: 1, ParentRouteID: 1, ParentDigest: [32]byte{7},
+		ExpectedVersion: 9, CommitTS: 100, TargetGroupID: 3, SplitKey: []byte("m"),
+	})
+	require.NoError(t, err)
+	cluster := raftbootstrap.UUID{1}
+	payload, err := kv.EncodeGuardedBootstrapCommand(raftbootstrap.GuardedCommand{
+		Kind: raftbootstrap.ControlGuardedCatalog, OperationID: raftbootstrap.OperationID{4}, Inner: inner,
+		Witness: raftbootstrap.Witness{Cluster: cluster, Group: group, ActivationIndex: 9, Generation: 1,
+			ConfigurationIndex: 1, ConfigurationDigest: raftbootstrap.Digest{2}},
+	})
+	require.NoError(t, err)
+	validate := BootstrapPayloadValidator(cluster)
+	require.NoError(t, validate(raftadmission.Catalog, group, payload))
+	domain := &BootstrapDomain{cluster: cluster}
+	require.ErrorIs(t, domain.validatePlainProposalPayload(raftadmission.Catalog, group, payload), raftadmission.ErrClosed)
+	domain.ConfigureProtectedMigrationCatalog(group + 1)
+	require.ErrorIs(t, domain.validatePlainProposalPayload(raftadmission.Catalog, group, payload), raftadmission.ErrClosed)
+	domain.ConfigureProtectedMigrationCatalog(group)
+	require.NoError(t, domain.validatePlainProposalPayload(raftadmission.Catalog, group, payload))
+	require.ErrorIs(t, validate(raftadmission.Catalog, group+1, payload), raftadmission.ErrClosed)
+	require.ErrorIs(t, BootstrapPayloadValidator(raftbootstrap.UUID{2})(raftadmission.Catalog, group, payload), raftadmission.ErrClosed)
+	require.ErrorIs(t, validate(raftadmission.Catalog, group, payload[:len(payload)-1]), ErrBootstrapAdmissionPayload)
+	for _, lane := range []raftadmission.Kind{raftadmission.Data, raftadmission.Control, raftadmission.Maintenance} {
+		require.ErrorIs(t, validate(lane, group, payload), ErrBootstrapAdmissionPayload)
+	}
+}

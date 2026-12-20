@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"net"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -56,6 +58,7 @@ func bootstrapNetworkTestPolicy(t *testing.T, server, client peersession.Node) r
 func bootstrapNetworkTestDomain(t *testing.T, local peersession.Node, provisions []peersession.Provision, policy raftbootstrap.PolicyRecord) *clusterbootstrap.BootstrapDomain {
 	t.Helper()
 	methods := append(clusterbootstrap.BootstrapSharedGRPCMethods(bootstrapNetworkTestGroup), clusterbootstrap.BootstrapPeerProbeMethods(bootstrapNetworkTestGroup)...)
+	methods = append(methods, clusterbootstrap.MigrationHistoryPeerMethod(bootstrapNetworkTestGroup))
 	owner, err := peersession.NewOwner(peersession.Config{Local: local, Provisioned: provisions, Versions: policy.Minimum, Methods: methods})
 	require.NoError(t, err)
 	t.Cleanup(owner.Close)
@@ -383,6 +386,53 @@ func TestBootstrapNetworkPrepareControlInheritsAllocatorBeforeDataReady(t *testi
 	}))
 	require.NoError(t, finishChild(nil))
 	require.NoError(t, finishParent(nil))
+}
+
+func TestBootstrapRuntimeMigrationHistoryProbeUsesPeerSession(t *testing.T) {
+	f := newBootstrapNetworkFixture(t, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ticket, err := f.receiver.Admission.Ticket(bootstrapNetworkTestGroup)
+	require.NoError(t, err)
+	require.NoError(t, f.receiver.Admission.MarkCatalogLoaded(ticket))
+	const token = "test-migration-token"
+	var wrongIndex atomic.Bool
+	f.service.historyProbe = func(ctx context.Context, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+		receipt := peersession.CapturedReceipt(ctx)
+		if receipt == nil || receipt.Message().From != 2 || receipt.Message().To != 1 {
+			return nil, status.Error(codes.PermissionDenied, "typed history session required")
+		}
+		if auth := metadata.ValueFromIncomingContext(ctx, "authorization"); len(auth) != 1 || auth[0] != "Bearer "+token {
+			return nil, status.Error(codes.PermissionDenied, "migration authorization missing")
+		}
+		hold, digest, err := kv.MigrationV4HistoryProbe(req, bootstrapNetworkTestGroup)
+		if err != nil || receipt.Message().Declaration != digest {
+			return nil, status.Error(codes.InvalidArgument, "history declaration mismatch")
+		}
+		index := hold.PrepareIndex
+		if wrongIndex.Load() {
+			index++
+		}
+		return &pb.ProbeMigrationStateResponse{Ready: true, MvccHistoryReplica: 1,
+			AppliedConfigurationIndex: hold.ConfigurationIndex, MvccHistoryPrepareIndex: index}, nil
+	}
+	hold := store.MVCCHistoryHold{Source: store.MigrationCaptureIdentity{SourceGroupID: bootstrapNetworkTestGroup, JobID: 7, Generation: 1},
+		ConfigurationIndex: 1, PrepareIndex: 4, Start: []byte("m")}
+	raw, err := json.Marshal(hold)
+	require.NoError(t, err)
+	req := &pb.ProbeMigrationStateRequest{JobId: hold.Source.JobID, Kind: pb.MigrationStateProbeKind_MIGRATION_STATE_PROBE_KIND_MVCC_HISTORY_HOLD, MvccHistoryHold: raw}
+
+	ordinary, err := f.cache.ConnFor(f.address)
+	require.NoError(t, err)
+	_, err = pb.NewInternalClient(ordinary).ProbeMigrationState(metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token), req)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	got, err := f.network.Control.ProbeMigrationHistory(ctx, bootstrapNetworkTestGroup, f.address, token, req)
+	require.NoError(t, err)
+	require.Equal(t, hold.PrepareIndex, got.GetMvccHistoryPrepareIndex())
+	wrongIndex.Store(true)
+	_, err = f.network.Control.ProbeMigrationHistory(ctx, bootstrapNetworkTestGroup, f.address, token, req)
+	require.ErrorIs(t, err, peersession.ErrDenied)
 }
 
 type versionCASProbeTestServer struct {

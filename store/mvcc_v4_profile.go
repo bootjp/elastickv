@@ -209,3 +209,18 @@ func v4PositionBefore(key []byte, ts uint64, nextKey []byte, nextTS uint64) bool
 	cmp := bytes.Compare(key, nextKey)
 	return cmp < 0 || cmp == 0 && ts > nextTS
 }
+
+// ReadV4PreparedTransfer resolves the persisted profile and current page
+// frontier of an already-open target bracket inside indexed apply.
+func ReadV4PreparedTransfer(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64,
+	digest [sha256.Size]byte,
+) (MigrationV4PageLimits, uint64, error) {
+	p := v4Staging{v4AliasProjection: &v4AliasProjection{headerDigest: digest},
+		job: v4JobKey(&v4.JobHeader{JobID: job, BracketID: bracket})}
+	profile, err := p.readProfile(ctx, st)
+	if err != nil {
+		return profile, 0, err
+	}
+	last, _, err := p.progress(ctx, st)
+	return profile, last, err
+}

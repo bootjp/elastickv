@@ -1,0 +1,327 @@
+package server
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/nodeauth"
+	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/kv/migrationwire"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+)
+
+const remoteV4TestToken = "protected-v4-migration-test-only"
+
+func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
+	artifacts := t.TempDir()
+	var targetBase, targetConfig string
+	var targetSpec noderuntime.GroupSpec
+	openTarget, _ := stageTestV4HistoryParticipant(t, artifacts, 2, 1, func(base, config string, group noderuntime.GroupSpec) {
+		targetBase, targetConfig, targetSpec = base, config, group
+	})
+	target := openTarget()
+	target.close()
+
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	base := t.TempDir()
+	identities, trust := prepareV4CatalogQuorum(t, base, artifacts)
+	nodes := make([]*multiEnablementProcess, len(identities))
+	runners := make([]*adapter.DistributionServer, len(identities))
+	routes := make([]*distribution.Engine, len(identities))
+	var active []*multiEnablementProcess
+	var remoteTarget *clusterbootstrap.GroupRuntime
+	t.Cleanup(func() { multiEnablementStop(t, active) })
+	for _, i := range []int{1, 2, 0} {
+		identity := identities[i]
+		var targetStore *clusterbootstrap.GroupBootstrapSpec
+		if i == 0 {
+			var err error
+			targetStore, err = clusterbootstrap.LoadGroupBootstrapSpec(identity.id, targetSpec,
+				noderuntime.GroupDataDir(targetBase, identity.id, targetSpec.ID, false), targetConfig)
+			require.NoError(t, err)
+		}
+		node, runner, route, opened := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore)
+		active = append(active, node)
+		nodes[i], runners[i], routes[i] = node, runner, route
+		if opened != nil {
+			remoteTarget = opened
+		}
+		if i == 2 {
+			// Establish a catalog leader before the only target host joins.
+			multiEnablementLeader(t, active)
+		}
+	}
+
+	leader := multiEnablementLeader(t, nodes)
+	require.NotNil(t, remoteTarget)
+	for _, node := range nodes {
+		groups := map[uint64]*kv.ShardGroup{1: node.shard}
+		clusterbootstrap.StartBootstrapActivationWorkers(node.ctx, node.eg, []*clusterbootstrap.GroupRuntime{node.runtime}, groups)
+	}
+	multiEnablementAssertActivePolicy(t, nodes, v4TestBaseline(t, artifacts, 1))
+	leaderIndex := 1
+	if leader == nodes[2] {
+		leaderIndex = 2
+	}
+	require.NotSame(t, nodes[0], leader, "the catalog leader must reach the target through its peer listener")
+	enableV4CatalogQuorum(t, leader, identities, trust, artifacts)
+	require.Eventually(t, remoteTarget.PublicReady, enablementE2EWait, 20*time.Millisecond)
+	for _, node := range nodes {
+		meta := testutil.RequireType[store.RaftControlMetadataStore](t, node.runtime.Store)
+		require.Eventually(t, func() bool {
+			_, err := store.ReadRouteActivationRecord(t.Context(), meta)
+			return err == nil && node.runtime.PublicReady()
+		}, enablementE2EWait, 20*time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cfg := identities[leaderIndex].config
+	tls := cfg.ClientTLS.Clone()
+	tls.VerifyConnection = nativeV4TransferPin(cfg.Local.Key)
+	conn, err := grpc.NewClient(cfg.Local.Address, grpc.WithTransportCredentials(credentials.NewTLS(tls)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := pb.NewDistributionClient(conn)
+	catalog := distribution.NewCatalogStore(leader.runtime.Store)
+	snapshot, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	start := &pb.StartSplitMigrationRequest{RouteId: snapshot.Routes[0].RouteID, ExpectedCatalogVersion: snapshot.Version,
+		TargetGroupId: remoteTarget.Spec.ID, SplitKey: []byte("m")}
+	operator := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+remoteV4TestToken)
+	job := startV4RemoteJob(t, operator, client, start)
+	targetMeta := testutil.RequireType[store.RaftControlMetadataStore](t, remoteTarget.Store)
+	sourceMeta := testutil.RequireType[store.RaftControlMetadataStore](t, leader.runtime.Store)
+	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
+		_, err := store.ReadV4TargetSeal(ctx, targetMeta, job.GetJobId(), 1)
+		return err == nil
+	})
+	sourcePrepare, err := kv.ReadV4SourcePreparation(ctx, sourceMeta, job.GetJobId())
+	require.NoError(t, err)
+	targetRaw, err := store.ReadV4TargetPreparation(ctx, targetMeta, job.GetJobId())
+	require.NoError(t, err)
+	var targetPrepare kv.V4TargetPreparation
+	require.NoError(t, decodeV4Step(targetRaw, &targetPrepare))
+	_, err = client.AbandonSplitJob(operator, &pb.AbandonSplitJobRequest{JobId: job.GetJobId()})
+	require.NoError(t, err)
+	require.NoError(t, runners[leaderIndex].RunSplitJobRunnerOnce(ctx))
+	require.NoError(t, runners[0].RunSplitJobRunnerOnce(ctx))
+	aborted, err := protectedV4AbortResolver(leader.runtime)(ctx, job.GetJobId())
+	require.NoError(t, err)
+	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: leader.runtime}, aborted)
+	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: remoteTarget}, aborted)
+	_, err = store.ReadV4TargetSeal(ctx, targetMeta, job.GetJobId(), 1)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, _, err = store.ReadV4JobAllowances(ctx, sourceMeta, job.GetJobId(), sourcePrepare.ExportPlan)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, _, err = store.ReadV4JobAllowances(ctx, targetMeta, job.GetJobId(), targetPrepare.CapacityPlan)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+
+	// ABORT leaves both children with the original owner. Split its right
+	// child at a new boundary and use the released capacity for a fresh job.
+	snapshot, err = catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.NoError(t, routes[leaderIndex].ApplySnapshot(snapshot))
+	start = &pb.StartSplitMigrationRequest{RouteId: aborted.Cut.Source.RouteID,
+		ExpectedCatalogVersion: snapshot.Version, TargetGroupId: remoteTarget.Spec.ID, SplitKey: []byte("n")}
+	job = startV4RemoteJob(t, operator, client, start)
+	require.Greater(t, job.GetJobId(), aborted.Cut.JobID)
+	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
+		_, err := distribution.ParticipantCommit(ctx, sourceMeta, job.GetJobId())
+		if err == nil {
+			require.NoError(t, runners[0].RunSplitJobRunnerOnce(ctx))
+			_, err = distribution.ParticipantCommit(ctx, targetMeta, job.GetJobId())
+		}
+		return err == nil
+	})
+	decision, err := distribution.ParticipantCommit(ctx, targetMeta, job.GetJobId())
+	require.NoError(t, err)
+	key := []byte("v4-moved")
+	binding, err := kv.AppliedGenerationLookup(migrationwire.Codec{})(ctx, remoteTarget.Store, decision.Cut.TargetGroup,
+		decision.Target().RouteID, key, append([]byte("v4-moved"), 0))
+	require.NoError(t, err)
+	got, err := binding.GetAt(ctx, targetMeta, key, decision.Cut.FenceTS)
+	require.NoError(t, err)
+	require.Equal(t, []byte("held history"), got.Value)
+}
+
+func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionClient,
+	req *pb.StartSplitMigrationRequest,
+) *pb.StartSplitMigrationResponse {
+	t.Helper()
+	var job *pb.StartSplitMigrationResponse
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		var err error
+		job, err = client.StartSplitMigration(ctx, req)
+		require.NoError(collect, err)
+	}, enablementE2EWait, 100*time.Millisecond)
+	return job
+}
+
+func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust) {
+	t.Helper()
+	identities := multiEnablementIdentities(t, base)
+	legacy := multiEnablementStart(t, base, identities, false)
+	multiEnablementPopulate(t, legacy)
+	leader := multiEnablementLeader(t, legacy)
+	clock := kv.NewHLC()
+	clock.Observe(leader.runtime.Store.LastCommitTS())
+	enablementLegacyPut(t, leader.runtime.Engine, clock.Next(), "v4-moved", "held history")
+	cut := leader.runtime.Engine.Status().AppliedIndex
+	for _, node := range legacy {
+		require.Eventually(t, func() bool { return node.runtime.Engine.Status().LastSnapshotIndex >= cut }, enablementE2EWait, 20*time.Millisecond)
+	}
+	multiEnablementStop(t, legacy)
+	manifest := multiEnablementBaseline(t, identities)
+	trust := installLearnerTestTrust(t, artifacts, identities[0], identities[1], manifest)
+	key := learnerTestSigningKey(t, identities[2])
+	trust.Members[identities[2].raw.Local] = key[ed25519.SeedSize:]
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.trust.json", trust)
+	acks := make([][]byte, 0, len(identities))
+	for _, identity := range identities {
+		acks = append(acks, multiEnablementPrepareAck(t, identity, manifest))
+	}
+	payload, err := clusterbootstrap.AssembleBootstrapActivation(manifest, manifest.BaselineContext, acks)
+	require.NoError(t, err)
+	setLearnerTestActivationArtifact(t, artifacts, payload, identities...)
+	t.Setenv(mvccProtectedBaselineDirEnv, "")
+	t.Setenv(mvccActivationDirEnv, "")
+	nodes := multiEnablementStart(t, base, identities, true)
+	active := multiEnablementLeader(t, nodes)
+	clusterbootstrap.StartBootstrapActivationWorkers(active.ctx, active.eg, []*clusterbootstrap.GroupRuntime{active.runtime}, map[uint64]*kv.ShardGroup{1: active.shard})
+	multiEnablementAssertActivePolicy(t, nodes, manifest)
+	multiEnablementStop(t, nodes)
+	t.Setenv(mvccProtectedBaselineDirEnv, artifacts)
+	t.Setenv(mvccActivationDirEnv, artifacts)
+	return identities, trust
+}
+
+func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIdentity,
+	targetBase string, targetGroup noderuntime.GroupSpec, target *clusterbootstrap.GroupBootstrapSpec,
+) (*multiEnablementProcess, *adapter.DistributionServer, *distribution.Engine, *clusterbootstrap.GroupRuntime) {
+	t.Helper()
+	rootSpec := noderuntime.GroupSpec{ID: 1, Address: identity.address}
+	root, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, rootSpec,
+		noderuntime.GroupDataDir(base, identity.id, rootSpec.ID, false), identity.configDir)
+	require.NoError(t, err)
+	specs := []noderuntime.GroupSpec{rootSpec}
+	if target != nil {
+		specs = append(specs, targetGroup)
+	}
+	domain, err := clusterbootstrap.NewBootstrapDomain(root.Config.Local.Cluster, specs, noderuntime.BootstrapEncryptionRequest{})
+	require.NoError(t, err)
+	t.Cleanup(domain.Admission.Close)
+	domain.StartupToken = root.Config.StartupToken
+	domain.ConfigureProtectedMigrationCatalog(rootSpec.ID)
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, nil, rootSpec.ID)
+	clock := kv.NewHLC()
+	open := func(dir string, spec noderuntime.GroupSpec, bootstrap *clusterbootstrap.GroupBootstrapSpec) (*clusterbootstrap.GroupRuntime, *kv.ShardGroup) {
+		bootstrap.Domain = domain
+		builder := shardGroupBuilder{raftID: identity.id, raftDir: dir, factory: enablementFactory(),
+			clock: clock, readTracker: kv.NewActiveTimestampTracker(), routeEngine: routes,
+			bootstrapSpecs: map[uint64]*clusterbootstrap.GroupBootstrapSpec{spec.ID: bootstrap}}
+		rt, shard, err := builder.build(spec)
+		require.NoError(t, err)
+		t.Cleanup(rt.Close)
+		return rt, shard
+	}
+	rootRuntime, rootShard := open(base, rootSpec, root)
+	runtimes := []*clusterbootstrap.GroupRuntime{rootRuntime}
+	shards := map[uint64]*kv.ShardGroup{rootSpec.ID: rootShard}
+	var targetRuntime *clusterbootstrap.GroupRuntime
+	if target != nil {
+		var targetShard *kv.ShardGroup
+		targetRuntime, targetShard = open(targetBase, targetGroup, target)
+		runtimes = append(runtimes, targetRuntime)
+		shards[targetGroup.ID] = targetShard
+	}
+	p := &multiEnablementProcess{runtime: rootRuntime, shard: rootShard, domain: domain, served: make(chan error, 1)}
+	p.ctx, p.cancel = context.WithCancel(t.Context())
+	t.Cleanup(p.cancel)
+	p.eg, p.ctx = errgroup.WithContext(p.ctx)
+	p.shards = kv.NewShardStore(routes, shards)
+	p.shards.SetOperationAdmission(domain.OperationAdmission)
+	_, err = clusterbootstrap.ConfigureBootstrapNetwork(p.ctx, runtimes, p.shards, shards, &p.cleanup)
+	require.NoError(t, err)
+	p.coordinate = kv.NewShardedCoordinator(routes, shards, rootSpec.ID, clock, p.shards).WithOperationAdmission(domain.OperationAdmission)
+	catalog := distributionCatalogStoreForGroup(runtimes, rootSpec.ID)
+	clusterbootstrap.StartBootstrapReadinessReconciler(p.ctx, p.eg, runtimes, catalog, routes)
+	p.gate = multiEnablementGate(p)
+	unary, stream := adapter.SplitMigrationTokenAuth(remoteV4TestToken, false, true)
+	auth := nodeauth.AdminGRPCInterceptors{
+		Unary: []grpc.UnaryServerInterceptor{unary, p.gate.UnaryInterceptor}, Stream: []grpc.StreamServerInterceptor{stream, p.gate.StreamInterceptor},
+	}
+	options := raftRuntimeServerOptions(rootRuntime.TransportServerOptions, auth)
+	p.server = grpc.NewServer(append(options, adapter.MigrationV4CodecOption(true))...)
+	clusterbootstrap.RuntimeCore(rootRuntime).RegisterGRPC(p.server)
+	pb.RegisterInternalServer(p.server, adapter.NewInternalWithEngine(nil, rootRuntime.Engine, clock, nil,
+		adapter.WithInternalStore(rootRuntime.Store), adapter.WithInternalMigrationExportRouting(rootSpec.ID, nil)))
+	server := adapter.NewDistributionServer(routes, catalog, adapter.WithFixedCatalogStore(rootRuntime.Store),
+		adapter.WithDistributionCoordinator(p.coordinate), protectedV4SplitOption(rootRuntime, catalog, runtimes, remoteV4TestToken, nodeauth.Flags{SplitMigrationPeerAuthEnforced: true}.SplitMigrationPeerAuthReadinessGate, routes, p.coordinate))
+	pb.RegisterDistributionServer(p.server, server)
+	registerProtectedV4Services(p.server, rootRuntime, runtimes, remoteV4TestToken)
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", rootSpec.Address)
+	require.NoError(t, err)
+	go func() { p.served <- p.server.Serve(listener) }()
+	return p, server, routes, targetRuntime
+}
+
+func enableV4CatalogQuorum(t *testing.T, leader *multiEnablementProcess, identities []*multiEnablementIdentity, trust mvccActivationTrust, artifacts string) {
+	t.Helper()
+	rt := leader.runtime
+	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
+	require.True(t, ready)
+	logical := kv.MVCCActivationCommand{Group: trust.Group, Lineage: trust.Lineage, Configuration: conf}
+	for _, identity := range identities {
+		require.NoError(t, trust.addApproval(&logical, identity.raw.Local, learnerTestSigningKey(t, identity)))
+	}
+	writeMVCCActivationTestJSON(t, artifacts, "group-1.request.json", logical)
+	require.NoError(t, watchMVCCActivation(t.Context(), rt, rt.Engine, artifacts))
+	enableScopedActivationTestFences(t, &enablementProtectedNode{runtime: rt, domain: leader.domain})
+	st := testutil.RequireType[scopedMigrationActivationStore](t, rt.Store)
+	var publication kv.MigrationDrainPublication
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		if _, err := store.ReadRouteActivationRecord(t.Context(), st); err == nil {
+			return
+		}
+		cut, err := scopedMigrationProposalCut(st, rt.Engine)
+		require.NoError(collect, err)
+		if publication.Inventory.Index == 0 || (cut != publication.Inventory.Index && cut != publication.Inventory.Index-1) {
+			identity := identities[0]
+			publication = signedScopedActivationTestArtifact(t, t.Context(), st, conf, trust, learnerTestSigningKey(t, identity),
+				identity.raw.Local, cut+1)
+			for _, other := range identities[1:] {
+				require.NoError(collect, trust.addScopedMigrationApproval(&publication, other.raw.Local, learnerTestSigningKey(t, other)))
+			}
+		}
+		require.NoError(collect, proposeScopedMigrationActivation(t.Context(), rt, rt.Engine, st, rt.Engine, &trust, publication))
+	}, enablementE2EWait, 35*time.Millisecond)
+}
+
+func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.BaselineManifest {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("group-%d.baseline", group)))
+	require.NoError(t, err)
+	manifest, err := raftbootstrap.ParseBaselineManifest(raw)
+	require.NoError(t, err)
+	return manifest
+}

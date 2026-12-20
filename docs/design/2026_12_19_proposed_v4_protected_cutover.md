@@ -4,6 +4,89 @@ Status: proposal. This is not an instruction to enable migration on a fixed-CAS 
 See [fixed ownership](../operations/mvcc_version_cas.md) and
 [split jobs](2026_06_11_implemented_hotspot_split_milestone2_migration.md).
 
+## Implementation status
+
+Protected activation and generation-backed serving are connected. A bounded
+one-phase transaction checks imported versions and absence predicates inside
+its indexed Raft batch. A prefix delete that intersects a promoted generation
+is rejected.
+
+The protected catalog FSM can apply one guarded reservation that splits a
+baseline route and marks the right child write-fenced in the catalog. A guarded
+ABORT restores the source route while keeping the split boundaries. Protected
+apply requires an allocated route counter. A fresh catalog can allocate its
+first job when bounded physical probes find no retained job records. A
+missing allocator on a catalog with job records requires repair before a
+new reservation. The reservation precedes each participant's fence and
+history hold. The source store can install a
+non-owner certificate in the same batch as an authenticated COMMIT while
+retaining the original rows.
+
+Multi-group CAS startup verifies the active V4 policy of each configured data
+group. Groups outside the configured catalog authority require scoped
+ownership evidence for CAS and versioned reads. Initial fixed-CAS activation
+continues to use the single-group path.
+
+The protected proposer can reserve a range and recover the reservation
+using the same operation and job identity. Each participant can confirm a
+local history hold through its Raft group. The source can fence reads and
+writes and record a durable cut after a bounded lock scan.
+
+The source plans every export bracket from retained history at its fenced cut
+within the page and generation limits. Its PREPARE reserves checkpoint and
+terminal capacity in one indexed batch and records the plan. The target
+checks the same plan, reserves all private brackets and their generation
+allowances, and records a separate PREPARE in its own Raft group. The V4
+ledger stores the original allowances so a retry can recover the exact plan.
+
+The native integration test restarts the source after its PREPARE, recovers
+the plan, and prepares the target. It transfers all sealed brackets through
+TLS RPC into the target Raft log and commits the catalog route change. It
+restarts the target between catalog COMMIT and local publication, then
+verifies the source non-owner and reads the transferred version through the
+target generation. In fixed ownership mode, the authenticated
+`StartSplitMigration` RPC reserves the split through the guarded catalog
+lane. The existing runner reads bounded reservation pages, newest first, and
+rechecks a bounded set of active jobs at each applied catalog cut. It acquires
+history holds in group ID order and advances both Raft PREPAREs. Remote work
+uses activated sessions between current catalog Raft voters. The runner
+reuses a successful destination while it is still in the catalog configuration. The `MigrationV4` receiver resolves each
+checkpoint from independently applied source state before proposing it to
+target Raft. The catalog publishes COMMIT after both participants report
+matching terminal seals.
+
+The authenticated `AbandonSplitJob` RPC can commit a V4 ABORT. A definitive
+capacity rejection or an applied target watermark beyond the frozen source
+fence also selects a guarded ABORT. Ambiguous outcomes leave the reservation
+available for recovery. On each tick the existing runner scans bounded pages
+of ABORT and COMMIT decisions and replays them to
+participants for which it hosts the Raft leader. The node can read its catalog
+replica at a protected Recovery ReadIndex when the catalog leader is elsewhere.
+Each participant gets a separate recovery deadline. A participant records
+ABORT with the rollback, releases its history hold, and retires only that
+job's private staging and capacity. COMMIT publishes ownership and releases
+the hold in one Raft entry. The serving generation retains its own history.
+The two participants each earmark space for the terminal receipt when they
+acquire their history holds. Full PREPARE exchanges the earmark for the
+complete job allowance. The runner reconciles protected ABORT even when
+legacy migration opcodes are disabled. Resolve outstanding pre-release V4
+jobs before upgrading their participant stores. This includes jobs with only
+an acquired history hold, since the old hold format did not earmark an ABORT
+receipt, and jobs with legacy PREPARE balances, which lack the original
+allowances required to refund quota.
+Start and pending work require the peer authentication rollout gate.
+Every participant leader must run on a node with an activated catalog
+replica. The initial controller profile allows up to sixteen pages and
+one MiB of generation data per export bracket. ABORT refunds the reserved
+credits after removing private staging. COMMIT retains serving generations
+and their applied evidence. The existing exporter rejects an already
+promoted route before reserving a second migration.
+
+The cross-node regression starts through the protected distribution RPC,
+stages a bracket on the remote target, commits ABORT, and checks capacity
+release on both Raft groups. A new split then completes through protected
+transfer, catalog COMMIT, and participant publication.
+
 ## Invariants
 
 A read token identifies one key, one ownership incarnation and one live MVCC
@@ -54,6 +137,14 @@ before using CAS on moved ranges.
    activations, the terminal inventory, group lineage and applied prefix
    before exposing the candidate or campaigning. Fail closed on orphaned
    records. A snapshot must not remove or replace an established floor.
+
+With the legacy fences in force, place the signed inventory and activation in
+`group-<id>.route-request.json` in `ELASTICKV_MVCC_ACTIVATION_DIR`. The
+`sign-mvcc-activation --route-scoped --legacy-history-drained` mode signs the
+existing exact attempt with the provisioned member key. The runtime submits
+the inventory and scoped activation as separate protected Raft proposals.
+If the Raft cut moves, keep the legacy fences in force and rebuild the
+inventory and approvals at the new cut.
 
 ## Cross-group protocol
 

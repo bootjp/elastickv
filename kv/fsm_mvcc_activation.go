@@ -206,17 +206,87 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 	if !ok || f.pendingApplyIdx == 0 {
 		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
 	}
-	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
+	var rejected bool
+	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(tx context.Context) error {
 		cmd, err := DecodeRouteScopedMigrationActivation(data)
 		if err != nil {
 			return err
 		}
-		return f.stageRouteActivation(ctx, data, cmd)
+		rejected, err = f.rejectStaleScopedActivation(tx, data, cmd)
+		if err != nil || rejected {
+			return err
+		}
+		return f.stageRouteActivation(tx, data, cmd)
 	})
-	if err == nil {
-		return nil
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrRaftEntryApply))
 	}
-	return haltErr(errors.Mark(err, ErrRaftEntryApply))
+	if rejected {
+		return errors.WithStack(ErrMigrationActivationCutChanged)
+	}
+	return nil
+}
+
+func (f *kvFSM) rejectStaleScopedActivation(ctx context.Context, data []byte, cmd RouteScopedMigrationActivation) (bool, error) {
+	st, ok := f.store.(migrationDrainPublicationStore)
+	if !ok || f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntryIdentity(cmd, data) {
+		return false, nil
+	}
+	actual := f.pendingNativeConfiguration
+	record, err := store.ReadRouteActivationRecord(ctx, st)
+	if err == nil {
+		return f.rejectConflictingScopedActivation(ctx, record, cmd)
+	}
+	if !errors.Is(err, store.ErrKeyNotFound) {
+		return false, errors.WithStack(err)
+	}
+	stale, err := routeActivationDrainStale(ctx, st, cmd)
+	if err != nil {
+		return false, err
+	}
+	if !stale && MVCCActivationConfigurationMatches(cmd.Configuration, *actual) {
+		return false, nil
+	}
+	return f.rejectSignedScopedActivation(ctx, cmd)
+}
+
+func (f *kvFSM) rejectConflictingScopedActivation(ctx context.Context, record store.RouteActivationRecord, cmd RouteScopedMigrationActivation) (bool, error) {
+	if record.Entry.EntryDigest == f.pendingApplyIdentity.Digest {
+		return false, nil // Exact replay is checked against the recorded entry.
+	}
+	if f.pendingApplyIdx <= record.Entry.Index {
+		return false, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	return f.rejectSignedScopedActivation(ctx, cmd)
+}
+
+func (f *kvFSM) rejectSignedScopedActivation(ctx context.Context, cmd RouteScopedMigrationActivation) (bool, error) {
+	if err := f.routeActivationAuthorizer(cmd, cmd.Configuration, cmd.Attempt, cmd.LogicalActivation); err != nil {
+		return false, err
+	}
+	_, err := store.StageRaftEntryProgress(ctx, f.pendingApplyIdx)
+	return true, errors.WithStack(err)
+}
+
+func routeActivationDrainStale(ctx context.Context, st migrationDrainPublicationStore, cmd RouteScopedMigrationActivation) (bool, error) {
+	inventory, err := st.ReadMigrationDrainInventory(ctx)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	applied, known, err := st.LastAppliedIndex()
+	if err != nil || !known {
+		return false, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	attempt, err := inventory.ActivationAttempt()
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	// A later inventory or intervening entry invalidates the older cut.
+	// Apply verifies the signed request before returning a stale verdict.
+	return attempt != cmd.Attempt || inventory.Index < applied, nil
 }
 
 func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte, cmd RouteScopedMigrationActivation) error {
@@ -296,9 +366,13 @@ func routeActivationReplayMatches(entry raftengine.AppliedEntryIdentity, origina
 }
 
 func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {
+	return f.matchesRouteActivationEntryIdentity(cmd, data) &&
+		MVCCActivationConfigurationMatches(cmd.Configuration, *f.pendingNativeConfiguration)
+}
+
+func (f *kvFSM) matchesRouteActivationEntryIdentity(cmd RouteScopedMigrationActivation, data []byte) bool {
 	actual := f.pendingNativeConfiguration
 	return actual != nil && cmd.Group == f.raftBootstrapIdentity.Group && cmd.Lineage == f.raftBootstrapIdentity.Cluster &&
-		MVCCActivationConfigurationMatches(cmd.Configuration, *actual) &&
 		matchesMVCCActivationEntry(f.pendingApplyIdentity, actual.Index, f.pendingApplyIdx, data)
 }
 
@@ -311,7 +385,7 @@ func (f *kvFSM) routeActivationCut(ctx context.Context, st routeActivationStore,
 	if err != nil || policy.Reservation != nil {
 		return store.MVCCActivation{}, errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
-	if err := verifyProtectedLearnerNative(actual, policy.Configuration); err != nil {
+	if err := VerifyAppliedBootstrapConfiguration(actual, policy.Configuration); err != nil {
 		return store.MVCCActivation{}, err
 	}
 	return readRouteLogicalActivation(ctx, st, applied, actual.Index, policy.Identity.Group, policy.Identity.Cluster)

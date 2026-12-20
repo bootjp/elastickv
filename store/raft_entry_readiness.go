@@ -69,6 +69,9 @@ func (s *pebbleStore) stageEntryReadiness(ctx context.Context, sc *raftEntryScop
 }
 
 func validateEntryReadiness(ctx context.Context, sc *raftEntryScope, state TargetStagedReadinessState, index uint64) error {
+	if sc.v4ParticipantOwnership != nil {
+		return sc.fail(ErrMigrationOwnership)
+	}
 	if err := sc.checkDataIndex(sc.appliedIndex); err != nil {
 		return err
 	}

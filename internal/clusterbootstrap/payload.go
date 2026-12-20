@@ -84,6 +84,11 @@ func validateBootstrapControlPayload(payload []byte) error {
 }
 
 func bootstrapMVCCActivationIdentity(payload []byte) (raftbootstrap.Identity, bool, error) {
+	if raftengine.IsMigrationDrainPublicationFrame(payload) {
+		publication, err := kv.DecodeMigrationDrainPublication(payload)
+		id := raftbootstrap.Identity{Cluster: publication.Inventory.Lineage, Group: publication.Inventory.Group}
+		return id, true, errors.WithStack(err)
+	}
 	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
 		cmd, err := kv.DecodeRouteScopedMigrationActivation(payload)
 		return raftbootstrap.Identity{Cluster: cmd.Lineage, Group: cmd.Group}, true, errors.WithStack(err)
@@ -167,6 +172,9 @@ func validateBootstrapCatalogPayload(payload []byte) error {
 	case raftbootstrap.ControlGuardedWatermark:
 		return nil // The existing guarded parser fully validates the inner scalar.
 	case raftbootstrap.ControlGuardedCatalog:
+		if kv.IsMigrationV4CatalogCommand(command.Inner) {
+			return nil // ParseGuardedBootstrapCommand verified the typed canonical intent.
+		}
 		// The guarded parser validates the catalog shape and witness. Also
 		// reject unknown nested protobuf fields/enums in the decoded request.
 		var request pb.Request
@@ -216,6 +224,17 @@ func validateBootstrapKVSingle(body []byte) error {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
 	return validateBootstrapKVRequest(&request)
+}
+
+func validateBootstrapGenerationOnePhasePayload(payload []byte) error {
+	request, err := kv.DecodeGenerationOnePhaseRaftPayload(payload)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := decodeBootstrapAdmissionProto(payload[len(raftengine.GenerationOnePhaseFrame):], request); err != nil {
+		return err
+	}
+	return validateBootstrapKVRequest(request)
 }
 
 func validateBootstrapVersionCASPayload(payload []byte) error {
@@ -282,6 +301,9 @@ func validateBootstrapReplicatedBackupPayload(payload []byte) error {
 }
 
 func validateBootstrapMigrationPayload(payload []byte) error {
+	if raftengine.IsGenerationOnePhaseFrame(payload) {
+		return validateBootstrapGenerationOnePhasePayload(payload)
+	}
 	if _, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
 		return errors.WithStack(err)
 	}
@@ -364,6 +386,9 @@ func bootstrapAdmissionKnownValue(field protoreflect.FieldDescriptor, value prot
 }
 
 func validateMaintenancePayload(payload []byte) error {
+	if _, matched, err := kv.V4ParticipantPayloadScope(payload); matched {
+		return errors.WithStack(err)
+	}
 	if kv.IsTxnAttemptActivation(payload) {
 		return nil
 	}

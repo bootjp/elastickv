@@ -215,6 +215,10 @@ func (s *pebbleStore) MigrationServingState(ctx context.Context) (MigrationServi
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	return s.migrationServingStateLocked(ctx)
+}
+
+func (s *pebbleStore) migrationServingStateLocked(ctx context.Context) (MigrationServingState, error) {
 	if err := s.requireOpenDBLocked(); err != nil {
 		var dbRecoveryZero0 MigrationServingState
 		return dbRecoveryZero0, err
@@ -230,8 +234,14 @@ func (s *pebbleStore) MigrationServingState(ctx context.Context) (MigrationServi
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 	readiness := s.migrationReadinessCache
-	if sc := s.raftEntryScopeFrom(ctx); sc != nil && len(sc.readiness) != 0 {
-		readiness = mergedEntryReadiness(readiness, sc.readiness)
+	if sc := s.raftEntryScopeFrom(ctx); sc != nil {
+		if scoped := sc.v4ParticipantOwnership; scoped != nil {
+			states, partitions = scoped.ownership, scoped.partitions
+			readiness = upsertReadinessCacheWithoutJob(cloneReadinessStates(readiness), scoped.job)
+		}
+		if len(sc.readiness) != 0 {
+			readiness = mergedEntryReadiness(readiness, sc.readiness)
+		}
 	}
 	return MigrationServingState{Ownership: states, Readiness: cloneReadinessStates(readiness), Partitions: partitions}, nil
 }
@@ -605,8 +615,8 @@ func validateRetiredOwnership(states []MigrationOwnershipState, jobID uint64, re
 }
 
 func (s *pebbleStore) ClearMigrationStateWithOwnership(ctx context.Context, state MigrationOwnershipState, appliedIndex uint64) error {
-	if s.raftEntryScopeFrom(ctx) != nil {
-		return errors.WithStack(ErrMigrationOwnership)
+	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
+		return s.stageV4ParticipantOwnershipClear(ctx, scope, state, appliedIndex)
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -662,27 +672,10 @@ func (s *pebbleStore) validateOwnershipClearLocked(state MigrationOwnershipState
 }
 
 func (s *pebbleStore) clearMigrationStateWithOwnershipLocked(jobID, appliedIndex uint64, states []MigrationOwnershipState, partitions MigrationOwnershipPartitionState) error {
-	metadata, err := s.migrationMetadataWithoutJob(jobID)
-	if err != nil {
-		return err
-	}
-	data, err := encodeMigrationOwnership(states)
-	if err != nil {
-		return err
-	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	onlineCleanup, err := s.stageOnlineMigrationCleanup(batch, jobID, appliedIndex)
+	onlineCleanup, err := s.stageOwnershipClearMetadata(batch, jobID, appliedIndex, states, partitions)
 	if err != nil {
-		return err
-	}
-	if err := s.keys.stageMigrationMetadataCleanup(batch, jobID, appliedIndex, metadata); err != nil {
-		return err
-	}
-	if err := batch.Set(s.keys.meta(migrationOwnershipMetaKeyBytes), data, nil); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := s.keys.stageSnapshotPartitions(batch, partitions); err != nil {
 		return err
 	}
 	if err := s.stagePartitionAppliedIndex(batch, appliedIndex); err != nil {
@@ -701,6 +694,31 @@ func (s *pebbleStore) clearMigrationStateWithOwnershipLocked(jobID, appliedIndex
 	s.mtx.Unlock()
 	return nil
 }
+func (s *pebbleStore) stageOwnershipClearMetadata(batch *pebble.Batch, jobID, appliedIndex uint64, states []MigrationOwnershipState, partitions MigrationOwnershipPartitionState) (bool, error) {
+	metadata, err := s.migrationMetadataWithoutJob(jobID)
+	if err != nil {
+		return false, err
+	}
+	data, err := encodeMigrationOwnership(states)
+	if err != nil {
+		return false, err
+	}
+	onlineCleanup, err := s.stageOnlineMigrationCleanup(batch, jobID, appliedIndex)
+	if err != nil {
+		return false, err
+	}
+	if err := s.keys.stageMigrationMetadataCleanup(batch, jobID, appliedIndex, metadata); err != nil {
+		return false, err
+	}
+	if err := batch.Set(s.keys.meta(migrationOwnershipMetaKeyBytes), data, nil); err != nil {
+		return false, errors.WithStack(err)
+	}
+	if err := s.keys.stageSnapshotPartitions(batch, partitions); err != nil {
+		return false, err
+	}
+	return onlineCleanup, nil
+}
+
 func (s *pebbleStore) AcquireMigrationOwnershipAfterOpen(ctx context.Context, state MigrationOwnershipState, appliedIndex uint64) error {
 
 	state.AppliedIndex = appliedIndex

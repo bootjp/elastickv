@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"math"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -116,6 +117,11 @@ func RaftEntryCommitWatermark(ctx context.Context) (uint64, error) {
 // liveness at the replicated write timestamp.
 func RaftEntryLatestRecord(ctx context.Context, key []byte) (VersionedValue, error) {
 	if sc, _ := ctx.Value(raftEntryScopeKey{}).(*raftEntryScope); sc != nil {
+		if r, ok := sc.store.boundGeneration(ctx); ok {
+			head, err := r.HeadAt(key, math.MaxUint64)
+			head.Value = nil
+			return head, err
+		}
 		return sc.latestRecord(key)
 	}
 	if sc, _ := ctx.Value(memoryEntryKey{}).(*memoryRaftEntry); sc != nil {

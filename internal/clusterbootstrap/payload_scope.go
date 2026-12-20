@@ -21,8 +21,37 @@ func BootstrapPayloadValidator(cluster raftbootstrap.UUID) func(raftadmission.Ki
 	}
 }
 
+// ConfigureProtectedMigrationCatalog installs proposal authority during
+// startup, before any native engine or listener uses this domain. The
+// replicated witness and durable catalog govern replay independently.
+func (d *BootstrapDomain) ConfigureProtectedMigrationCatalog(group uint64) {
+	d.migrationCatalogGroup = group
+}
+
+func (d *BootstrapDomain) validateMigrationCatalogProposal(group uint64, migrationCatalog bool) error {
+	if migrationCatalog && (d.migrationCatalogGroup == 0 || d.migrationCatalogGroup != group) {
+		return errors.WithStack(raftadmission.ErrClosed)
+	}
+	return nil
+}
+
+func isBootstrapMigrationCatalogProposal(kind raftadmission.Kind, payload []byte) bool {
+	if kind != raftadmission.Catalog {
+		return false
+	}
+	command, matched, err := kv.ParseGuardedBootstrapCommand(payload)
+	return matched && err == nil && kv.IsMigrationV4CatalogCommand(command.Inner)
+}
+
+func (d *BootstrapDomain) validatePlainProposalPayload(kind raftadmission.Kind, group uint64, payload []byte) error {
+	if err := BootstrapPayloadValidator(d.cluster)(kind, group, payload); err != nil {
+		return err
+	}
+	return d.validateMigrationCatalogProposal(group, isBootstrapMigrationCatalogProposal(kind, payload))
+}
+
 func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, payload []byte) error {
-	if matched, err := validateActivationOrLearnerCompletionScope(cluster, group, payload); matched {
+	if matched, err := validateProtectedMaintenanceScope(cluster, group, payload); matched {
 		return err
 	}
 	if expectedGroup, matched, err := kv.MigrationHistoryPayloadScope(payload); matched {
@@ -48,7 +77,10 @@ func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, pay
 	return bootstrapWitnessScope(cluster, group, command.Witness)
 }
 
-func validateActivationOrLearnerCompletionScope(cluster raftbootstrap.UUID, group uint64, payload []byte) (bool, error) {
+func validateProtectedMaintenanceScope(cluster raftbootstrap.UUID, group uint64, payload []byte) (bool, error) {
+	if witness, matched, err := kv.V4ParticipantPayloadScope(payload); matched {
+		return true, errors.Join(err, bootstrapWitnessScope(cluster, group, witness))
+	}
 	if id, matched, err := bootstrapMVCCActivationIdentity(payload); matched {
 		if err != nil || id.Group != group || id.Cluster != cluster {
 			return true, errors.Join(raftadmission.ErrClosed, err)

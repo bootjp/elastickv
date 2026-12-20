@@ -241,13 +241,14 @@ func (f *kvFSM) planProtectedLearnerAdd(ctx context.Context, entry raftbootstrap
 }
 
 func validateProtectedLearnerNative(r raftengine.ProtectedLearnerAdd, before, after raftengine.NativeConfiguration) error {
-	if err := verifyProtectedLearnerNative(before, r.Before); err != nil {
+	if err := VerifyAppliedBootstrapConfiguration(before, r.Before); err != nil {
 		return err
 	}
-	return verifyProtectedLearnerNative(after, r.After)
+	return VerifyAppliedBootstrapConfiguration(after, r.After)
 }
 
-func verifyProtectedLearnerNative(native raftengine.NativeConfiguration, expected raftbootstrap.Configuration) error {
+// VerifyAppliedBootstrapConfiguration compares the exact native roster and configuration cut.
+func VerifyAppliedBootstrapConfiguration(native raftengine.NativeConfiguration, expected raftbootstrap.Configuration) error {
 	if native.Index != expected.Index {
 		return errors.WithStack(raftbootstrap.ErrInconsistent)
 	}

@@ -27,7 +27,7 @@ type consistencyFlags struct {
 }
 
 func (f *consistencyFlags) register(fs *flag.FlagSet) {
-	fs.BoolVar(&f.versionCAS, "versionCAS", false, "Permanently pin ownership on a fresh protected single data group at startup for MVCC tokens and CAS; prevents splits, migration and learner additions")
+	fs.BoolVar(&f.versionCAS, "versionCAS", false, "Enable versioned reads and CAS. A fresh activation fixes ownership on one protected data group; multiple data groups require already-applied scoped policies")
 	fs.BoolVar(&f.commitTSFence, "commitTSFence", false, "Reserved for replicated catalog bootstrap; activation is rejected until the startup catalog no longer writes outside Raft")
 	fs.BoolVar(&f.readWatermarkAdvance, "readWatermarkAdvance", false, "Raise a lagging group's commit watermark before a cross-group snapshot read so late one-phase writes cannot land below the snapshot; enable only after every node runs a binary that understands the advance entry")
 }

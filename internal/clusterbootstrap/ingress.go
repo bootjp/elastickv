@@ -63,7 +63,7 @@ func (g *StartupPublicKVGate) protectedUnary(ctx context.Context, req any, info 
 	if g.Blocked() {
 		return nil, bootstrapAdmissionUnavailable()
 	}
-	owned, op, err := g.Domain.Admission.Begin(ctx, raftadmission.Data)
+	owned, op, err := g.Domain.Admission.Begin(ctx, protectedUnaryKind(ctx, info))
 	if err != nil {
 		return nil, bootstrapAdmissionUnavailable()
 	}
@@ -73,6 +73,22 @@ func (g *StartupPublicKVGate) protectedUnary(ctx context.Context, req any, info 
 		return nil, err
 	}
 	return response, nil
+}
+
+func protectedUnaryKind(ctx context.Context, info *grpc.UnaryServerInfo) raftadmission.Kind {
+	switch info.FullMethod {
+	case pb.Distribution_StartSplitMigration_FullMethodName:
+		server, ok := info.Server.(interface{ ProtectedSplitStartEnabled(context.Context) bool })
+		if ok && server.ProtectedSplitStartEnabled(ctx) {
+			return raftadmission.Catalog
+		}
+	case pb.Distribution_AbandonSplitJob_FullMethodName:
+		server, ok := info.Server.(interface{ ProtectedSplitAbandonEnabled(context.Context) bool })
+		if ok && server.ProtectedSplitAbandonEnabled(ctx) {
+			return raftadmission.Catalog
+		}
+	}
+	return raftadmission.Data
 }
 
 type BootstrapAdmissionStream struct {

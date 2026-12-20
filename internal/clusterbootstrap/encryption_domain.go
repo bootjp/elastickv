@@ -155,7 +155,7 @@ func (enc *bootstrapEncryptionDomain) validateRecipeIdentity(recipe *BootstrapRo
 func (d *BootstrapDomain) InspectPayload(kind raftadmission.Kind, group uint64, final []byte, recipe raftbootstrap.Digest) (raftadmission.PayloadInspection, error) {
 	var zero raftadmission.PayloadInspection
 	if d.Encryption == nil {
-		if err := BootstrapPayloadValidator(d.cluster)(kind, group, final); err != nil {
+		if err := d.validatePlainProposalPayload(kind, group, final); err != nil {
 			return zero, err
 		}
 		return raftadmission.PayloadInspection{PlaintextDigest: sha256.Sum256(final), RequiresVersionCASProof: raftengine.RequiresVersionCASProof(final)}, nil
@@ -171,6 +171,9 @@ func (d *BootstrapDomain) InspectPayload(kind raftadmission.Kind, group uint64, 
 	}
 	proof, err := validate(kind, group, final)
 	if err != nil {
+		return zero, err
+	}
+	if err := d.validateMigrationCatalogProposal(group, proof.MigrationCatalog); err != nil {
 		return zero, err
 	}
 	return raftadmission.PayloadInspection{PlaintextDigest: proof.PlaintextDigest, ProjectionGeneration: proof.ProjectionGeneration, RequiresVersionCASProof: proof.RequiresVersionCASProof}, nil

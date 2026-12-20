@@ -177,6 +177,9 @@ func guardedBootstrapVerdict(identity raftbootstrap.EntryIdentity, command raftb
 }
 
 func (f *kvFSM) stageGuardedBootstrapInner(ctx context.Context, identity raftbootstrap.EntryIdentity, policy raftbootstrap.PolicyRecord, command raftbootstrap.GuardedCommand, receipt *raftbootstrap.GuardedReceipt) error {
+	if command.Kind == raftbootstrap.ControlGuardedCatalog && IsMigrationV4CatalogCommand(command.Inner) {
+		return f.stageMigrationV4Catalog(ctx, policy, command.Inner, receipt)
+	}
 	if command.Kind == raftbootstrap.ControlReserve || command.Kind == raftbootstrap.ControlGuardedCatalog {
 		active, err := MigrationVersionIdentityEnabled(ctx, f.store)
 		if err != nil {

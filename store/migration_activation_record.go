@@ -72,7 +72,7 @@ func (r RouteActivationRecord) VerifyCut(logical MVCCActivation, inventory Migra
 	if !r.valid() || r.Logical != logical || r.Entry.Index > applied || !r.covers(inventory) {
 		return errors.Wrap(ErrMigrationDrainEvidenceUnavailable, "inconsistent route activation cut")
 	}
-	if err := inventory.checkTerminal(); err != nil {
+	if err := inventory.VerifyTerminal(); err != nil {
 		return err
 	}
 	attempt, err := inventory.ActivationAttempt()

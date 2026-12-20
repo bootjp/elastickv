@@ -140,7 +140,7 @@ func TestShardStoreLeaderGetAtChecksReadinessBeforeResolvingPendingLock(t *testi
 
 	resolvedRoute, _, ok := shardStore.routeAndGroupForKey(key)
 	require.True(t, ok)
-	_, err := shardStore.leaderReadPoint(ctx, group, resolvedRoute, key, ^uint64(0), false)
+	_, err := shardStore.leaderReadPoint(ctx, group, resolvedRoute, key, ^uint64(0), 0, false)
 	require.ErrorIs(t, err, ErrRouteCutoverPending)
 
 	_, lockErr := group.Store.GetAt(ctx, txnLockKey(key), ^uint64(0))

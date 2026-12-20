@@ -20,8 +20,21 @@ type v4Staging struct {
 	identity *v4.JobHeader
 }
 
+// MaxV4JobID keeps binary bracket keys disjoint from the textual V4
+// control families that share their top-level namespace.
+const MaxV4JobID = uint64(1)<<56 - 1
+
+func validV4JobID(job uint64) bool {
+	return job != 0 && job <= MaxV4JobID
+}
+
+const (
+	v4BracketPrefix   = "migration-v4/"
+	v4PageIndexPrefix = "migration-v4-index/"
+)
+
 func v4JobKey(h *v4.JobHeader) []byte {
-	job := binary.BigEndian.AppendUint64([]byte("migration-v4/"), h.JobID)
+	job := binary.BigEndian.AppendUint64([]byte(v4BracketPrefix), h.JobID)
 	return binary.BigEndian.AppendUint64(job, h.BracketID)
 }
 
@@ -94,7 +107,7 @@ func (s *v4Staging) createHeader(ctx context.Context, st RaftControlMetadataStor
 			return errors.Join(errV4Stream, err)
 		}
 	}
-	budget, err := v4AdmissionBudget(ctx, st, true)
+	budget, err := v4JobAdmissionBudget(ctx, st, s.identity.JobID, s.identity.BracketID, true, 0)
 	if err != nil {
 		return err
 	}
@@ -146,9 +159,12 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 	// A reservation has the same key length and slot cost as a page. Only
 	// this bracket can exchange it for its next page, including after restart.
 	terminalKey := s.key('t', 0)
-	budget, hasReservation, err := pageAdmissionBudget(ctx, st, terminalKey, len(raw)+sha256.Size)
+	budget, hasReservation, err := pageAdmissionBudget(ctx, st, s.identity.JobID, s.identity.BracketID, terminalKey, len(raw)+sha256.Size)
 	if err != nil {
 		return err
+	}
+	if !budget.allowsV4Page(page) {
+		return ErrInvalidExportBudget
 	}
 	nextBytes := s.successorRecordBytes(page)
 	if nextBytes > 0 {
@@ -175,13 +191,17 @@ func (s *v4Staging) appendPage(ctx context.Context, st RaftControlMetadataStore,
 	return stageV4PageProgress(ctx, st, progressKey, directoryKey, page.Sequence, count)
 }
 
-func pageAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, key []byte, recordBytes int) (v4ControlBudget, bool, error) {
+func (b v4ControlBudget) allowsV4Page(page *v4.Page) bool {
+	return b.maxPages == 0 || page.Sequence < b.maxPages || (page.Sequence == b.maxPages && page.Terminal)
+}
+
+func pageAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64, key []byte, recordBytes int) (v4ControlBudget, bool, error) {
 	reserved, err := readV4Metadata(ctx, st, key)
 	found := err == nil
 	if !found && !errors.Is(err, ErrKeyNotFound) {
 		return v4ControlBudget{}, false, err
 	}
-	budget, err := v4AdmissionBudgetWithCredit(ctx, st, false, int64(max(0, len(reserved)-recordBytes)))
+	budget, err := v4JobAdmissionBudget(ctx, st, job, bracket, false, int64(max(0, len(reserved)-recordBytes)))
 	if err != nil {
 		return budget, false, err
 	}
@@ -240,7 +260,7 @@ func v4Progress(sequence, nonempty uint64) []byte {
 // Header digest binds the route interval and ownership generation. Empty scan
 // pages remain in the proof chain but have no slot in the lookup directory.
 func (s *v4Staging) directoryKey(slot uint64) []byte {
-	return binary.BigEndian.AppendUint64(append([]byte("migration-v4-index/"), s.headerDigest[:]...), slot)
+	return binary.BigEndian.AppendUint64(append([]byte(v4PageIndexPrefix), s.headerDigest[:]...), slot)
 }
 
 func (s *v4Staging) progress(ctx context.Context, st RaftControlMetadataStore) (uint64, uint64, error) {

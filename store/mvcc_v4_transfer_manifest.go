@@ -74,10 +74,17 @@ func (t *MigrationV4Transfer) stageProjectedPage(raw []byte, digest [sha256.Size
 	if err := t.verifyProjectedEvidence(page, digest, limits); err != nil {
 		return nil, err
 	}
-	if err := s.appendPage(t.ctx, t.st, page, raw, digest, count); err != nil {
+	if err := t.persistVerifiedPage(page, raw, digest, count); err != nil {
 		return nil, err
 	}
 	return ack, nil
+}
+
+func (t *MigrationV4Transfer) persistVerifiedPage(page *v4.Page, raw []byte, digest [sha256.Size]byte, count uint64) error {
+	if err := t.appendGenerationPage(page); err != nil {
+		return err
+	}
+	return t.job.appendPage(t.ctx, t.st, page, raw, digest, count)
 }
 
 func (s *v4Staging) decodeIncomingPage(raw []byte, digest [sha256.Size]byte, limits MigrationV4PageLimits) (*v4.Page, error) {
@@ -233,7 +240,7 @@ func (t *MigrationV4Transfer) persistProjectedSeal(raw []byte) error {
 		return err
 	}
 	credit := max(0, v4SealReservationBytes(len(s.end))-len(raw))
-	budget, err := v4AdmissionBudgetWithCredit(t.ctx, t.st, true, int64(credit))
+	budget, err := v4JobAdmissionBudget(t.ctx, t.st, t.job.identity.JobID, t.job.identity.BracketID, true, int64(credit))
 	if err != nil {
 		return err
 	}

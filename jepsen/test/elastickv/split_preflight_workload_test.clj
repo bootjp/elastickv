@@ -49,6 +49,22 @@
     (is (= [(assoc reset-result :watermark-timeouts [timeout] :transport-timeouts [reset]) 1]
            (run new-member [{:type :info :error timeout} reset-result reset-result {:type :ok}])))))
 
+(deftest learner-promotion-retries-only-catch-up-rejection
+  (let [attempts (atom [])
+        leader {:node "n3"}
+        retry! #'pf/promote-caught-up-learner!
+        catch-up (ex-info "not active" {:stderr "code = FailedPrecondition desc = target has not caught up to min_applied_index"})
+        ambiguous (ex-info "lost response" {:stderr "code = DeadlineExceeded"})]
+    (with-redefs-fn {#'pf/promote-test-learner! (fn [& args]
+                                                  (if (= 1 (count (swap! attempts conj args)))
+                                                    (throw catch-up)
+                                                    91))}
+      #(is (= 91 (retry! leader 80 83))))
+    (is (= [[leader 80 83] [leader 80 83]] @attempts))
+    (with-redefs-fn {#'pf/promote-test-learner! (fn [& _] (throw ambiguous))}
+      #(is (identical? ambiguous (try (retry! leader 80 83)
+                                     (catch clojure.lang.ExceptionInfo e e)))))))
+
 (defn- history []
   (let [a {:job "7" :scan-ts "11" :phase "SPLIT_JOB_PHASE_FENCE"
            :fence "0" :plan #{1 2 3} :completed #{1} :done false :source "1" :target "2"}

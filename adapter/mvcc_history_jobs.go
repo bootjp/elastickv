@@ -204,7 +204,7 @@ func (i *Internal) acquireMigrationHistoryHold(ctx context.Context, want store.M
 		return store.MVCCHistoryHold{}, err
 	}
 	want.ConfigurationIndex = conf.Index
-	hold, err := i.startOrReadMVCCHistoryHold(ctx, reader, MVCCHistoryHoldRequest{Hold: want})
+	hold, err := startOrReadMVCCHistoryHold(ctx, reader, MVCCHistoryHoldRequest{Hold: want}, i.proposeMVCCHistoryHold)
 	if err != nil {
 		return store.MVCCHistoryHold{}, err
 	}
