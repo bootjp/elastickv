@@ -10,7 +10,6 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
-	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
@@ -184,9 +183,9 @@ func TestProtectedV4TransportFailureIsNotParticipantRejection(t *testing.T) {
 	var rejected *v4DefinitiveParticipantRejection
 	require.ErrorAs(t, rejection, &rejected)
 	require.ErrorIs(t, rejection, store.ErrInvalidExportBudget)
-	require.ErrorIs(t, v4RejectionFromReply(v4CheckLeader, reply.GetRejection()), peersession.ErrFormat)
+	require.ErrorIs(t, v4RejectionFromReply(v4CheckLeader, reply.GetRejection()), errInvalidV4ParticipantReply)
 	watermark := pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED
-	require.ErrorIs(t, v4RejectionFromReply(v4PrepareSource, watermark), peersession.ErrFormat)
+	require.ErrorIs(t, v4RejectionFromReply(v4PrepareSource, watermark), errInvalidV4ParticipantReply)
 	require.ErrorIs(t, v4RejectionFromReply(v4PrepareTarget, watermark), kv.ErrV4TargetWatermarkExceeded)
 }
 
@@ -212,4 +211,28 @@ func TestProtectedV4ReusesRemoteLeaderForEveryPage(t *testing.T) {
 	require.NotNil(t, reply)
 	require.Equal(t, "replacement", peer)
 	require.Equal(t, "replacement", calls[len(calls)-1])
+}
+
+func TestProtectedV4FullQueueKeepsDiscoveringOlderReservations(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewMVCCStore()
+	catalog := distribution.NewCatalogStore(db, distribution.WithCatalogRouteDescriptorV2Writes(true))
+	_, err := catalog.Save(ctx, 0, []distribution.RouteDescriptor{{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive}})
+	require.NoError(t, err)
+	for i := range protectedV4ActiveJobs + 1 {
+		snapshot, err := catalog.Snapshot(ctx)
+		require.NoError(t, err)
+		at := snapshot.ReadTS
+		_, ops, err := catalog.BuildMigrationSplitFenceAt(ctx, at, at+1, snapshot.Version, 2, snapshot.Routes[0], []byte{byte('z' - i)})
+		require.NoError(t, err)
+		require.NoError(t, db.ApplyMutations(ctx, ops, nil, at, at+1))
+	}
+	queue := new(protectedV4Pending)
+	require.NoError(t, queue.refresh(ctx, catalog, db.LastCommitTS(), 0))
+	require.Len(t, queue.active, protectedV4ActiveJobs)
+	require.Equal(t, uint64(2), queue.before)
+	require.NoError(t, queue.refresh(ctx, catalog, db.LastCommitTS(), 0))
+	require.Len(t, queue.active, protectedV4ActiveJobs)
+	require.Equal(t, uint64(1), queue.active[0].JobID)
+	require.Equal(t, uint64(1), queue.before)
 }

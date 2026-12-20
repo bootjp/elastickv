@@ -11,7 +11,6 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
-	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
@@ -46,6 +45,8 @@ func (p *protectedV4Participants) request(ctx context.Context, cut distribution.
 	return decodeV4Step(reply.GetApplied(), result)
 }
 
+var errInvalidV4ParticipantReply = errors.New("invalid V4 participant reply")
+
 type v4DefinitiveParticipantRejection struct {
 	cause error
 }
@@ -64,7 +65,7 @@ func v4RejectionFromReply(step pb.MigrationV4ParticipantStep, rejection pb.Migra
 			return &v4DefinitiveParticipantRejection{cause: kv.ErrV4TargetWatermarkExceeded}
 		}
 	}
-	return errors.WithStack(peersession.ErrFormat)
+	return errors.WithStack(errInvalidV4ParticipantReply)
 }
 
 func v4CapacityRejection(step pb.MigrationV4ParticipantStep) error {
@@ -72,16 +73,19 @@ func v4CapacityRejection(step pb.MigrationV4ParticipantStep) error {
 	case v4HoldHistory, v4PrepareSource, v4PrepareTarget, v4ExportPage:
 		return &v4DefinitiveParticipantRejection{cause: store.ErrInvalidExportBudget}
 	case v4CheckLeader, v4ReadExport, v4ReadSourceSeals, v4ReadSeals, pb.MigrationV4ParticipantStep_MIGRATION_V4_PARTICIPANT_STEP_UNSPECIFIED:
-		return errors.WithStack(peersession.ErrFormat)
+		return errors.WithStack(errInvalidV4ParticipantReply)
 	default:
-		return errors.WithStack(peersession.ErrFormat)
+		return errors.WithStack(errInvalidV4ParticipantReply)
 	}
 }
 
 func (p *protectedV4Participants) locate(ctx context.Context, group uint64) (string, error) {
 	req := &pb.MigrationV4ParticipantStepRequest{ParticipantGroupId: group, Step: v4CheckLeader}
-	_, address, err := p.call(ctx, req)
-	return address, err
+	reply, address, err := p.call(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	return address, v4RejectionFromReply(v4CheckLeader, reply.GetRejection())
 }
 
 const protectedV4ActiveJobs = 8
@@ -89,8 +93,9 @@ const protectedV4ActiveJobs = 8
 // Keep recently observed pending jobs in the runner so progress on a live job
 // does not wait for another full walk of immutable historical reservations.
 type protectedV4Pending struct {
-	before uint64
-	active []distribution.MigrationCut
+	before  uint64
+	active  []distribution.MigrationCut
+	replace int
 }
 
 func (p *protectedV4Participants) runPendingMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator,
@@ -100,14 +105,15 @@ func (p *protectedV4Participants) runPendingMigration(ctx context.Context, route
 		*queue = protectedV4Pending{}
 		return nil
 	}
+	// Capture the hint before the catalog barrier. A reservation committed
+	// after that read leaves its hint for the next tick.
+	recent := p.newReservation.Swap(0)
 	read, finish, ts, err := beginProtectedV4RecoveryRead(ctx, p.root)
+	if err == nil {
+		err = finish(queue.refresh(read, p.catalog, ts, recent))
+	}
 	if err != nil {
-		return err
-	}
-	if p.newReservation.Swap(false) {
-		queue.before = 0
-	}
-	if err := finish(queue.refresh(read, p.catalog, ts)); err != nil {
+		p.newReservation.CompareAndSwap(0, recent)
 		return errors.WithStack(err)
 	}
 	var result error
@@ -129,14 +135,14 @@ func (p *protectedV4Participants) runPendingMigration(ctx context.Context, route
 	return result
 }
 
-func (q *protectedV4Pending) refresh(ctx context.Context, catalog *distribution.CatalogStore, ts uint64) error {
+func (q *protectedV4Pending) refresh(ctx context.Context, catalog *distribution.CatalogStore, ts, recent uint64) error {
 	active, err := liveV4QueuedMigrations(ctx, catalog, ts, q.active)
 	if err != nil {
 		return err
 	}
 	q.active = active
-	if len(active) == protectedV4ActiveJobs {
-		return nil
+	if err := q.rememberRecent(ctx, catalog, ts, recent); err != nil {
+		return err
 	}
 	page, before, err := catalog.ScanPendingMigrationV4At(ctx, ts, q.before)
 	if err != nil {
@@ -144,14 +150,41 @@ func (q *protectedV4Pending) refresh(ctx context.Context, catalog *distribution.
 	}
 	q.before = before
 	for _, candidate := range page {
-		if len(q.active) == protectedV4ActiveJobs {
+		if q.remember(candidate) && len(q.active) == protectedV4ActiveJobs {
+			// Keep probing older reservations even when all slots are in
+			// use. A queued job can be waiting on an older job's hold.
+			q.before = candidate.JobID
 			break
-		}
-		if !slices.ContainsFunc(q.active, func(cut distribution.MigrationCut) bool { return cut.JobID == candidate.JobID }) {
-			q.active = append(q.active, candidate)
 		}
 	}
 	return nil
+}
+
+func (q *protectedV4Pending) rememberRecent(ctx context.Context, catalog *distribution.CatalogStore, ts, recent uint64) error {
+	if recent == 0 {
+		return nil
+	}
+	cut, pending, err := catalog.PendingMigrationV4At(ctx, recent, ts)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return nil
+	}
+	if pending {
+		q.remember(cut)
+	}
+	return errors.WithStack(err)
+}
+
+func (q *protectedV4Pending) remember(cut distribution.MigrationCut) bool {
+	if slices.ContainsFunc(q.active, func(prior distribution.MigrationCut) bool { return prior.JobID == cut.JobID }) {
+		return false
+	}
+	if len(q.active) < protectedV4ActiveJobs {
+		q.active = append(q.active, cut)
+		return true
+	}
+	q.active[q.replace] = cut
+	q.replace = (q.replace + 1) % protectedV4ActiveJobs
+	return true
 }
 
 func liveV4QueuedMigrations(ctx context.Context, catalog *distribution.CatalogStore, ts uint64,

@@ -9,7 +9,6 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
-	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
@@ -49,15 +48,14 @@ func receiveV4Transfer[Request, Reply any](ctx context.Context, p *protectedV4Pa
 	receive func(*adapter.MigrationV4Receiver, context.Context, Request) (Reply, error), req Request,
 ) (Reply, error) {
 	var empty Reply
-	receipt := peersession.CapturedReceipt(ctx)
-	if receipt == nil || receipt.Message().Traffic != peersession.Control || receipt.Message().Group != p.root.Spec.ID ||
-		receipt.Check(ctx) != nil {
-		return empty, v4ParticipantRPCError(codes.PermissionDenied, peersession.ErrDenied)
+	caller, recheck, err := clusterbootstrap.AuthorizeMigrationV4CatalogPeer(ctx, p.root.Spec.ID)
+	if err != nil {
+		return empty, v4ParticipantRPCError(codes.PermissionDenied, err)
 	}
 	headers, _ := metadata.FromIncomingContext(ctx)
 	job := v4TransferPosition(headers.Get(v4TransferJobHeader))
 	bracket := v4TransferPosition(headers.Get(v4TransferBracketHeader))
-	receiver, err := p.transferReceiver(ctx, job, bracket, receipt.Message().From)
+	receiver, err := p.transferReceiver(ctx, job, bracket, caller)
 	if err != nil {
 		return empty, err
 	}
@@ -65,7 +63,7 @@ func receiveV4Transfer[Request, Reply any](ctx context.Context, p *protectedV4Pa
 	if err != nil {
 		return empty, err
 	}
-	if err := receipt.Check(ctx); err != nil {
+	if err := recheck(); err != nil {
 		return empty, v4ParticipantRPCError(codes.Unavailable, err)
 	}
 	return result, nil

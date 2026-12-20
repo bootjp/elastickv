@@ -13,6 +13,8 @@ import (
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -205,4 +207,25 @@ func migrationV4SessionMethod(method string) bool {
 	default:
 		return false
 	}
+}
+
+// AuthorizeMigrationV4CatalogPeer returns the authenticated catalog member
+// and a recheck for use immediately before the handler releases its result.
+func AuthorizeMigrationV4CatalogPeer(ctx context.Context, group uint64) (uint64, func() error, error) {
+	receipt := peersession.CapturedReceipt(ctx)
+	if receipt == nil || receipt.Message().Traffic != peersession.Control || receipt.Message().Group != group {
+		return 0, nil, errors.WithStack(peersession.ErrDenied)
+	}
+	if err := receipt.Check(ctx); err != nil {
+		return 0, nil, errors.WithStack(err)
+	}
+	return receipt.Message().From, func() error { return errors.WithStack(receipt.Check(ctx)) }, nil
+}
+
+// RetryMigrationV4Peer allows discovery to continue after a candidate becomes
+// unavailable or leaves the current peer session configuration.
+func RetryMigrationV4Peer(err error) bool {
+	code := status.Code(err)
+	return code == codes.DeadlineExceeded || code == codes.Unavailable || code == codes.Unimplemented ||
+		errors.IsAny(err, peersession.ErrDenied, peersession.ErrClosed)
 }

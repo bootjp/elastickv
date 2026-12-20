@@ -11,7 +11,6 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
-	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
@@ -40,7 +39,7 @@ type protectedV4Participants struct {
 	runtimes       []*clusterbootstrap.GroupRuntime
 	token          string
 	preferredPeers sync.Map // participant group ID to last successful catalog peer address
-	newReservation atomic.Bool
+	newReservation atomic.Uint64
 }
 
 type protectedV4History struct {
@@ -57,16 +56,15 @@ type protectedV4SourcePlan struct {
 func (p *protectedV4Participants) RunParticipantStep(ctx context.Context, req *pb.MigrationV4ParticipantStepRequest) (
 	*pb.MigrationV4ParticipantStepResponse, error,
 ) {
-	receipt := peersession.CapturedReceipt(ctx)
-	if receipt == nil || receipt.Message().Traffic != peersession.Control || receipt.Message().Group != p.root.Spec.ID ||
-		receipt.Check(ctx) != nil {
-		return nil, v4ParticipantRPCError(codes.PermissionDenied, peersession.ErrDenied)
+	caller, recheck, err := clusterbootstrap.AuthorizeMigrationV4CatalogPeer(ctx, p.root.Spec.ID)
+	if err != nil {
+		return nil, v4ParticipantRPCError(codes.PermissionDenied, err)
 	}
-	reply, err := p.runLocalStep(ctx, req, receipt.Message().From)
+	reply, err := p.runLocalStep(ctx, req, caller)
 	if err != nil {
 		return nil, err
 	}
-	if err := receipt.Check(ctx); err != nil {
+	if err := recheck(); err != nil {
 		return nil, v4ParticipantRPCError(codes.Unavailable, err)
 	}
 	return reply, nil
@@ -382,7 +380,7 @@ func (p *protectedV4Participants) callV4ParticipantPeers(ctx context.Context, gr
 			p.preferredPeers.Store(group, address)
 			return reply, address, nil
 		}
-		if !retryV4ParticipantPeer(err) {
+		if !clusterbootstrap.RetryMigrationV4Peer(err) {
 			return nil, "", err
 		}
 		lastErr = errors.Join(lastErr, err)
@@ -397,12 +395,6 @@ func preferV4ParticipantPeer(addresses []string, preferred string) {
 	if index := slices.Index(addresses, preferred); index > 0 {
 		addresses[0], addresses[index] = addresses[index], addresses[0]
 	}
-}
-
-func retryV4ParticipantPeer(err error) bool {
-	code := status.Code(err)
-	return code == codes.DeadlineExceeded || code == codes.Unavailable || code == codes.Unimplemented ||
-		errors.IsAny(err, peersession.ErrDenied, peersession.ErrClosed)
 }
 
 func readV4Export(ctx context.Context, rt *clusterbootstrap.GroupRuntime, meta store.RaftControlMetadataStore,
