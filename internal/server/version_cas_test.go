@@ -181,6 +181,7 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 			return readErr == nil && active && process.runtime.PublicReady()
 		}, bootstrapE2EWaitTimeout, clusterbootstrap.BootstrapReadinessRetryInterval)
 	}
+	assertNativeVersionCASPeerTerm(t, ctx, leader, follower)
 	value, err := pb.NewTransactionalKVClient(conn).Get(ctx, &pb.GetRequest{Key: []byte(key), NeedCommitTs: true})
 	require.NoError(t, err)
 	require.Equal(t, oldVersion, value.GetCommitTs())
@@ -201,4 +202,26 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 	}
 	_, err = attempt(leader)
 	require.True(t, kv.IsCertifiedCASMismatch(err), "old token returns a certified mismatch: %v", err)
+}
+
+func assertNativeVersionCASPeerTerm(t *testing.T, ctx context.Context, leader, follower *multiEnablementProcess) {
+	t.Helper()
+	engine := leader.runtime.Engine
+	current := engine.Status()
+	configuration, err := engine.Configuration(ctx)
+	require.NoError(t, err)
+	var replica raftengine.Server
+	for _, server := range configuration.Servers {
+		if server.Address == follower.runtime.Spec.Address {
+			replica = server
+			break
+		}
+	}
+	require.NotEmpty(t, replica.ID)
+	probe := versionCASPeerCheck(leader.runtime)
+	session, err := probe(ctx, replica, current.Term, current.ConfigurationIndex)
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	_, err = probe(ctx, replica, current.Term+1, current.ConfigurationIndex)
+	require.ErrorContains(t, err, "lacks version CAS capability")
 }
