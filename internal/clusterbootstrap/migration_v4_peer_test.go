@@ -5,6 +5,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,4 +46,30 @@ func TestMigrationV4CatalogPeerAddressesFollowCurrentVoters(t *testing.T) {
 	projection.Configuration.Members = []raftbootstrap.Member{members[0], members[2], members[3]}
 	require.NoError(t, owner.UpdateGroup(projection))
 	require.Equal(t, []string{nodes[3].Address}, network.MigrationV4CatalogPeerAddresses(group))
+}
+
+func TestMigrationV4PeerRejectsMismatchedRejectionEnvelope(t *testing.T) {
+	const group = 1
+	method := MigrationV4PeerMethod(group)
+	binding := peersession.RequestBinding{Group: group, From: peersession.Node{Member: 2}, To: peersession.Node{Member: 3}}
+	req := &pb.MigrationV4ParticipantStepRequest{
+		Step:               pb.MigrationV4ParticipantStep_MIGRATION_V4_PARTICIPANT_STEP_PREPARE_TARGET,
+		ParticipantGroupId: 2, JobId: 7, ReservationDigest: make([]byte, 32),
+	}
+	request, err := method.BoundRequest(binding, req)
+	require.NoError(t, err)
+	rejection := &pb.MigrationV4ParticipantStepResponse{
+		RequestDigest: request.Declaration[:], Rejection: pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_CAPACITY,
+	}
+	_, err = method.Reply(request, rejection)
+	require.NoError(t, err)
+	rejection.Applied = []byte("null")
+	_, err = method.Reply(request, rejection)
+	require.ErrorIs(t, err, peersession.ErrFormat)
+	rejection.Applied = nil
+	req.JobId++
+	other, err := method.BoundRequest(binding, req)
+	require.NoError(t, err)
+	_, err = method.Reply(other, rejection)
+	require.ErrorIs(t, err, peersession.ErrFormat)
 }

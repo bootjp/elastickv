@@ -84,24 +84,34 @@ func (p *protectedV4Participants) locate(ctx context.Context, group uint64) (str
 	return address, err
 }
 
-// runPendingMigration processes bounded reservation pages in the existing split
-// runner. Each job resumes from its durable participant state on a later tick.
-func (p *protectedV4Participants) runPendingMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator, cursor *uint64) error {
+const protectedV4ActiveJobs = 8
+
+// Keep recently observed pending jobs in the runner so progress on a live job
+// does not wait for another full walk of immutable historical reservations.
+type protectedV4Pending struct {
+	before uint64
+	active []distribution.MigrationCut
+}
+
+func (p *protectedV4Participants) runPendingMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator,
+	queue *protectedV4Pending,
+) error {
 	if !p.currentCatalogLeader(0) {
-		*cursor = 0
+		*queue = protectedV4Pending{}
 		return nil
 	}
 	read, finish, ts, err := beginProtectedV4RecoveryRead(ctx, p.root)
 	if err != nil {
 		return err
 	}
-	page, next, err := p.catalog.ScanPendingMigrationV4At(read, ts, *cursor)
-	if err := finish(err); err != nil {
+	if p.newReservation.Swap(false) {
+		queue.before = 0
+	}
+	if err := finish(queue.refresh(read, p.catalog, ts)); err != nil {
 		return errors.WithStack(err)
 	}
-	*cursor = next
 	var result error
-	for _, cut := range page {
+	for _, cut := range queue.active {
 		attempt, cancel := context.WithTimeout(ctx, time.Minute)
 		err := p.advanceMigration(attempt, routes, coord, cut)
 		var rejected *v4DefinitiveParticipantRejection
@@ -117,6 +127,47 @@ func (p *protectedV4Participants) runPendingMigration(ctx context.Context, route
 		}
 	}
 	return result
+}
+
+func (q *protectedV4Pending) refresh(ctx context.Context, catalog *distribution.CatalogStore, ts uint64) error {
+	active, err := liveV4QueuedMigrations(ctx, catalog, ts, q.active)
+	if err != nil {
+		return err
+	}
+	q.active = active
+	if len(active) == protectedV4ActiveJobs {
+		return nil
+	}
+	page, before, err := catalog.ScanPendingMigrationV4At(ctx, ts, q.before)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	q.before = before
+	for _, candidate := range page {
+		if len(q.active) == protectedV4ActiveJobs {
+			break
+		}
+		if !slices.ContainsFunc(q.active, func(cut distribution.MigrationCut) bool { return cut.JobID == candidate.JobID }) {
+			q.active = append(q.active, candidate)
+		}
+	}
+	return nil
+}
+
+func liveV4QueuedMigrations(ctx context.Context, catalog *distribution.CatalogStore, ts uint64,
+	checked []distribution.MigrationCut,
+) ([]distribution.MigrationCut, error) {
+	active := make([]distribution.MigrationCut, 0, len(checked))
+	for _, prior := range checked {
+		cut, pending, err := catalog.PendingMigrationV4At(ctx, prior.JobID, ts)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if pending {
+			active = append(active, cut)
+		}
+	}
+	return active, nil
 }
 
 func (p *protectedV4Participants) advanceMigration(ctx context.Context, routes *distribution.Engine, coord kv.Coordinator,
@@ -276,7 +327,7 @@ func protectedV4SplitOption(root *clusterbootstrap.GroupRuntime, catalog *distri
 		}
 		participants := &protectedV4Participants{root: root, catalog: catalog, runtimes: runtimes, token: token}
 		var serial sync.Mutex
-		var cursor uint64
+		var pending protectedV4Pending
 		adapter.WithProtectedSplitRecovery(func(ctx context.Context) error {
 			serial.Lock()
 			defer serial.Unlock()
@@ -284,7 +335,7 @@ func protectedV4SplitOption(root *clusterbootstrap.GroupRuntime, catalog *distri
 			if ready.Check(ctx) != nil {
 				return terminalErr
 			}
-			pendingErr := participants.runPendingMigration(ctx, routes, coord, &cursor)
+			pendingErr := participants.runPendingMigration(ctx, routes, coord, &pending)
 			return errors.Join(terminalErr, pendingErr)
 		}, abandon)(server)
 		adapter.WithProtectedSplitStart(func(ctx context.Context, req *pb.StartSplitMigrationRequest) (*pb.StartSplitMigrationResponse, error) {

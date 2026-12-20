@@ -46,10 +46,11 @@ restarts the target between catalog COMMIT and local publication, then
 verifies the source non-owner and reads the transferred version through the
 target generation. In fixed ownership mode, the authenticated
 `StartSplitMigration` RPC reserves the split through the guarded catalog
-lane. The existing runner reads one bounded reservation page, acquires the
-participants' history holds in group ID order, and advances their Raft
-PREPAREs. It reaches remote participant leaders through activated sessions
-between catalog Raft peers. The `MigrationV4` receiver resolves each
+lane. The existing runner reads bounded reservation pages, newest first, and
+rechecks a bounded set of active jobs at each applied catalog cut. It acquires
+history holds in group ID order and advances both Raft PREPAREs. Remote work
+uses activated sessions between current catalog Raft voters. The runner
+reuses a successful destination while it is still in the catalog configuration. The `MigrationV4` receiver resolves each
 checkpoint from independently applied source state before proposing it to
 target Raft. The catalog publishes COMMIT after both participants report
 matching terminal seals.

@@ -157,16 +157,24 @@ func (s *CatalogStore) migrationSplitBatch(ctx context.Context, ts, version, par
 		&store.KVPairMutation{Op: store.OpTypePut, Key: CatalogNextRouteIDKey(), Value: EncodeCatalogNextRouteID(right.RouteID + 1)}), nil
 }
 
-// ScanPendingMigrationV4At reads one bounded reservation page at a catalog
-// barrier. The cursor advances over terminal jobs too, so an empty pending
-// page only ends the scan when next is zero.
-func (s *CatalogStore) ScanPendingMigrationV4At(ctx context.Context, ts, after uint64) (pending []MigrationCut, next uint64, err error) {
-	rows, err := s.scanV4JobRows(ctx, catalogV4ReservationPrefix, ts, after)
+// ScanPendingMigrationV4At reads one reservation page, newest first. before
+// excludes previously visited rows. The cursor advances over terminal jobs.
+func (s *CatalogStore) ScanPendingMigrationV4At(ctx context.Context, ts, before uint64) (pending []MigrationCut, next uint64, err error) {
+	const pageSize = 8
+	prefix := []byte(catalogV4ReservationPrefix)
+	end := prefixScanEnd(prefix)
+	if before != 0 {
+		end = reservationKey(before)
+	}
+	rows, err := s.store.ReverseScanAt(ctx, prefix, end, pageSize, ts)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.WithStack(err)
 	}
 	for _, row := range rows {
-		next = binary.BigEndian.Uint64(row.Key[len(catalogV4ReservationPrefix):])
+		if len(row.Key) != len(prefix)+binary.Size(uint64(0)) || !bytes.HasPrefix(row.Key, prefix) {
+			return nil, 0, ErrMigrationDecision
+		}
+		next = binary.BigEndian.Uint64(row.Key[len(prefix):])
 		cut, undecided, err := s.pendingMigrationV4At(ctx, next, ts, row.Value)
 		if err != nil {
 			return nil, 0, err
@@ -176,6 +184,15 @@ func (s *CatalogStore) ScanPendingMigrationV4At(ctx context.Context, ts, after u
 		}
 	}
 	return pending, next, nil
+}
+
+// PendingMigrationV4At revalidates a queued reservation at an applied catalog cut.
+func (s *CatalogStore) PendingMigrationV4At(ctx context.Context, job, ts uint64) (MigrationCut, bool, error) {
+	raw, err := s.store.GetAt(ctx, reservationKey(job), ts)
+	if err != nil {
+		return MigrationCut{}, false, errors.WithStack(err)
+	}
+	return s.pendingMigrationV4At(ctx, job, ts, raw)
 }
 
 func (s *CatalogStore) pendingMigrationV4At(ctx context.Context, job, ts uint64, raw []byte) (MigrationCut, bool, error) {

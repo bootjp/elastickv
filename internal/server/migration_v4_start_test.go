@@ -185,4 +185,31 @@ func TestProtectedV4TransportFailureIsNotParticipantRejection(t *testing.T) {
 	require.ErrorAs(t, rejection, &rejected)
 	require.ErrorIs(t, rejection, store.ErrInvalidExportBudget)
 	require.ErrorIs(t, v4RejectionFromReply(v4CheckLeader, reply.GetRejection()), peersession.ErrFormat)
+	watermark := pb.MigrationV4ParticipantRejection_MIGRATION_V4_PARTICIPANT_REJECTION_WATERMARK_EXCEEDED
+	require.ErrorIs(t, v4RejectionFromReply(v4PrepareSource, watermark), peersession.ErrFormat)
+	require.ErrorIs(t, v4RejectionFromReply(v4PrepareTarget, watermark), kv.ErrV4TargetWatermarkExceeded)
+}
+
+func TestProtectedV4ReusesRemoteLeaderForEveryPage(t *testing.T) {
+	p := new(protectedV4Participants)
+	var calls []string
+	invoke := func(_ context.Context, address string) (*pb.MigrationV4ParticipantStepResponse, error) {
+		calls = append(calls, address)
+		if address == "unreachable" {
+			return nil, status.Error(codes.DeadlineExceeded, "peer timed out")
+		}
+		return &pb.MigrationV4ParticipantStepResponse{Applied: []byte("null")}, nil
+	}
+	for range 16 {
+		reply, peer, err := p.callV4ParticipantPeers(t.Context(), 2, []string{"unreachable", "leader"}, invoke)
+		require.NoError(t, err)
+		require.NotNil(t, reply)
+		require.Equal(t, "leader", peer)
+	}
+	require.Len(t, calls, 17, "the timed-out peer must only be tried once for a multi-page bracket")
+	reply, peer, err := p.callV4ParticipantPeers(t.Context(), 2, []string{"replacement"}, invoke)
+	require.NoError(t, err)
+	require.NotNil(t, reply)
+	require.Equal(t, "replacement", peer)
+	require.Equal(t, "replacement", calls[len(calls)-1])
 }

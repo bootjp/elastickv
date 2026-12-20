@@ -57,6 +57,8 @@ func (p *protectedV4Participants) reserveSplit(ctx context.Context, coord kv.Coo
 		return nil, v4ParticipantRPCError(codes.InvalidArgument, err)
 	}
 	cut, err := proposeV4CatalogReservation(ctx, p.root, proposer, intent, op, job)
+	// A lost proposal result can still leave a reservation to discover.
+	p.newReservation.Store(true)
 	if err != nil {
 		if errors.Is(err, kv.ErrTransactionOutcomeUnknown) {
 			return nil, v4ParticipantRPCError(codes.Unknown, err)

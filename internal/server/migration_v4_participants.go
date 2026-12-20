@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
@@ -32,10 +35,12 @@ const (
 
 type protectedV4Participants struct {
 	pb.UnimplementedMigrationV4PeerServer
-	root     *clusterbootstrap.GroupRuntime
-	catalog  *distribution.CatalogStore
-	runtimes []*clusterbootstrap.GroupRuntime
-	token    string
+	root           *clusterbootstrap.GroupRuntime
+	catalog        *distribution.CatalogStore
+	runtimes       []*clusterbootstrap.GroupRuntime
+	token          string
+	preferredPeers sync.Map // participant group ID to last successful catalog peer address
+	newReservation atomic.Bool
 }
 
 type protectedV4History struct {
@@ -347,22 +352,51 @@ func (p *protectedV4Participants) call(ctx context.Context, req *pb.MigrationV4P
 	if network == nil {
 		return nil, "", err
 	}
-	for _, address := range network.MigrationV4CatalogPeerAddresses(p.root.Spec.ID) {
+	addresses := network.MigrationV4CatalogPeerAddresses(p.root.Spec.ID)
+	found, address, peerErr := p.callV4ParticipantPeers(ctx, req.GetParticipantGroupId(), addresses,
+		func(attempt context.Context, address string) (*pb.MigrationV4ParticipantStepResponse, error) {
+			reply, err := network.Control.RunMigrationV4ParticipantStep(attempt, p.root.Spec.ID, address, req)
+			return reply, errors.WithStack(err)
+		})
+	if peerErr != nil {
+		return nil, "", peerErr
+	}
+	if found == nil {
+		return nil, "", err
+	}
+	return found, address, nil
+}
+
+func (p *protectedV4Participants) callV4ParticipantPeers(ctx context.Context, group uint64, addresses []string,
+	invoke func(context.Context, string) (*pb.MigrationV4ParticipantStepResponse, error),
+) (*pb.MigrationV4ParticipantStepResponse, string, error) {
+	preferred, _ := p.preferredPeers.Load(group)
+	address, _ := preferred.(string)
+	preferV4ParticipantPeer(addresses, address)
+	var lastErr error
+	for _, address := range addresses {
 		attempt, cancel := context.WithTimeout(ctx, protectedV4ParticipantRecoveryTimeout)
-		reply, remoteErr := network.Control.RunMigrationV4ParticipantStep(attempt, p.root.Spec.ID, address, req)
+		reply, err := invoke(attempt, address)
 		cancel()
-		if remoteErr == nil {
+		if err == nil {
+			p.preferredPeers.Store(group, address)
 			return reply, address, nil
 		}
-		if !retryV4ParticipantPeer(remoteErr) {
-			return nil, "", errors.WithStack(remoteErr)
+		if !retryV4ParticipantPeer(err) {
+			return nil, "", err
 		}
-		err = errors.Join(err, remoteErr)
+		lastErr = errors.Join(lastErr, err)
 		if ctx.Err() != nil {
-			return nil, "", errors.Join(err, ctx.Err())
+			return nil, "", errors.Join(lastErr, ctx.Err())
 		}
 	}
-	return nil, "", err
+	return nil, "", lastErr
+}
+
+func preferV4ParticipantPeer(addresses []string, preferred string) {
+	if index := slices.Index(addresses, preferred); index > 0 {
+		addresses[0], addresses[index] = addresses[index], addresses[0]
+	}
 }
 
 func retryV4ParticipantPeer(err error) bool {
