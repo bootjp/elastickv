@@ -57,7 +57,8 @@ func bootstrapNetworkTestPolicy(t *testing.T, server, client peersession.Node) r
 
 func bootstrapNetworkTestDomain(t *testing.T, local peersession.Node, provisions []peersession.Provision, policy raftbootstrap.PolicyRecord) *clusterbootstrap.BootstrapDomain {
 	t.Helper()
-	methods := append(clusterbootstrap.BootstrapSharedGRPCMethods(bootstrapNetworkTestGroup), clusterbootstrap.TTLInlinePeerMethod(bootstrapNetworkTestGroup), clusterbootstrap.MigrationHistoryPeerMethod(bootstrapNetworkTestGroup))
+	methods := append(clusterbootstrap.BootstrapSharedGRPCMethods(bootstrapNetworkTestGroup), clusterbootstrap.BootstrapPeerProbeMethods(bootstrapNetworkTestGroup)...)
+	methods = append(methods, clusterbootstrap.MigrationHistoryPeerMethod(bootstrapNetworkTestGroup))
 	owner, err := peersession.NewOwner(peersession.Config{Local: local, Provisioned: provisions, Versions: policy.Minimum, Methods: methods})
 	require.NoError(t, err)
 	t.Cleanup(owner.Close)
@@ -140,6 +141,7 @@ func newBootstrapNetworkFixtureWithLearner(t *testing.T, wrongSPKI, learner bool
 	pb.RegisterDistributionServer(serverGRPC, f.service)
 	pb.RegisterInternalServer(serverGRPC, f.service)
 	pb.RegisterEncryptionAdminServer(serverGRPC, f.service)
+	pb.RegisterRaftAdminServer(serverGRPC, versionCASProbeTestServer{service: f.service})
 	done := make(chan struct{})
 	go func() { defer close(done); _ = serverGRPC.Serve(listener) }()
 	t.Cleanup(func() { serverGRPC.Stop(); _ = listener.Close(); <-done })
@@ -431,4 +433,41 @@ func TestBootstrapRuntimeMigrationHistoryProbeUsesPeerSession(t *testing.T) {
 	wrongIndex.Store(true)
 	_, err = f.network.Control.ProbeMigrationHistory(ctx, bootstrapNetworkTestGroup, f.address, token, req)
 	require.ErrorIs(t, err, peersession.ErrDenied)
+}
+
+type versionCASProbeTestServer struct {
+	pb.UnimplementedRaftAdminServer
+	service *bootstrapGateService
+}
+
+func (s versionCASProbeTestServer) Status(ctx context.Context, _ *pb.RaftAdminStatusRequest) (*pb.RaftAdminStatusResponse, error) {
+	if err := s.service.run(ctx); err != nil {
+		return nil, err
+	}
+	return &pb.RaftAdminStatusResponse{Term: 1, ConfigurationIndex: 1, SupportsFixedGroupCas: true, SupportsScopedCas: true}, nil
+}
+
+func TestVersionCASStatusProofExpiresWithProtectedSession(t *testing.T) {
+	f := newBootstrapNetworkFixture(t, false)
+	f.ready(t)
+	conn, err := f.cache.ConnFor(f.address)
+	require.NoError(t, err)
+	public, err := pb.NewRaftAdminClient(conn).Status(metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer ordinary-test-auth"), &pb.RaftAdminStatusRequest{})
+	require.NoError(t, err)
+	require.True(t, public.GetSupportsScopedCas())
+	f.service.action = func(ctx context.Context) error {
+		require.NotNil(t, peersession.CapturedReceipt(ctx))
+		return nil
+	}
+	reply, done, err := f.network.Control.ProbeVersionCASStatus(t.Context(), bootstrapNetworkTestGroup, f.address, 1)
+	require.NoError(t, err)
+	require.True(t, reply.GetSupportsScopedCas())
+	require.NotNil(t, done)
+	proof := raftengine.VersionCASProof{Term: reply.GetTerm(), ConfigurationIndex: reply.GetConfigurationIndex(), PeerSessions: []<-chan struct{}{done}}
+	require.True(t, proof.PeerSessionsCurrent())
+
+	_, _, err = f.network.Control.ProbeVersionCASStatus(t.Context(), bootstrapNetworkTestGroup, f.address, 2)
+	require.ErrorIs(t, err, peersession.ErrDenied)
+	f.sender.Owners[bootstrapNetworkTestGroup].SuspendGroup(bootstrapNetworkTestGroup)
+	require.False(t, proof.PeerSessionsCurrent())
 }
