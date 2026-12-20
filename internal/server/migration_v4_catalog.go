@@ -125,6 +125,8 @@ func v4CatalogReservationWitness(ctx context.Context, st store.MVCCStore, meta s
 	return witness, errors.WithStack(err)
 }
 
+var errV4CatalogRejected = errors.New("protected catalog rejected migration intent")
+
 func applyV4CatalogIntent(ctx context.Context, proposer raftengine.TermFencedProposer, term uint64,
 	command raftbootstrap.GuardedCommand,
 ) error {
@@ -133,12 +135,22 @@ func applyV4CatalogIntent(ctx context.Context, proposer raftengine.TermFencedPro
 		return errors.WithStack(err)
 	}
 	result, err := proposer.ProposeIfTerm(ctx, term, payload)
-	if err != nil || result == nil {
+	return checkV4CatalogProposalResult(command, result, err)
+}
+
+func checkV4CatalogProposalResult(command raftbootstrap.GuardedCommand, result *raftengine.ProposalResult, err error) error {
+	if errors.IsAny(err, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm, raftengine.ErrNativeAdmissionDenied) {
 		return errors.Join(distribution.ErrMigrationDecision, err)
 	}
+	if err != nil || result == nil {
+		return errors.Join(distribution.ErrMigrationDecision, kv.ErrTransactionOutcomeUnknown, err)
+	}
 	receipt, ok := result.Response.(raftbootstrap.GuardedReceipt)
-	if !ok || receipt.OperationID != command.OperationID || receipt.Witness != command.Witness || receipt.Verdict != raftbootstrap.GuardedReceiptApplied {
-		return errors.WithStack(distribution.ErrMigrationDecision)
+	if !ok || receipt.OperationID != command.OperationID || receipt.Witness != command.Witness {
+		return errors.Join(distribution.ErrMigrationDecision, kv.ErrTransactionOutcomeUnknown)
+	}
+	if receipt.Verdict != raftbootstrap.GuardedReceiptApplied {
+		return errors.Join(distribution.ErrMigrationDecision, errV4CatalogRejected)
 	}
 	return nil
 }

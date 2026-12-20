@@ -540,10 +540,33 @@ func multiEnablementRun(t *testing.T, lagging bool) {
 		multiEnablementReplicatedRead(t, process, "protected-key", "replicated-protected")
 	}
 	multiEnablementFollowerForward(t, protected, leader)
+	if !lagging {
+		testV4CatalogRecoveryFromFollower(t, ctx, protected, leader)
+	}
 	multiEnablementVersionCAS(t, protected, leader)
 	if lagging {
 		multiEnablementActiveSnapshotRestart(t, base, identities, protected, manifest, activation)
 	}
+}
+
+func testV4CatalogRecoveryFromFollower(t *testing.T, ctx context.Context, processes []*multiEnablementProcess, leader *multiEnablementProcess) {
+	t.Helper()
+	for _, process := range processes {
+		if process == leader {
+			continue
+		}
+		runtime := process.runtime
+		require.Equal(t, raftengine.StateFollower, runtime.Engine.State())
+		catalog := distribution.NewCatalogStore(runtime.Store)
+		decisions, err := readProtectedV4AbortPage(ctx, runtime, catalog, 0)
+		require.NoError(t, err, "protected Recovery ReadIndex must work over the catalog Raft transport")
+		require.Empty(t, decisions)
+		_, err = protectedV4AbortResolver(runtime)(ctx, 1)
+		require.ErrorIs(t, err, distribution.ErrMigrationDecision, "a missing decision never authorizes rollback")
+		require.Equal(t, raftengine.StateFollower, runtime.Engine.State())
+		return
+	}
+	t.Fatal("protected fixture has no catalog follower")
 }
 
 func multiEnablementAssertActivePolicy(t *testing.T, protected []*multiEnablementProcess, manifest raftbootstrap.BaselineManifest) uint64 {

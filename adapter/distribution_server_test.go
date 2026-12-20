@@ -3799,6 +3799,6 @@ func (s *splitJobScanCounter) ScanAt(ctx context.Context, start, end []byte, lim
 
 func TestProtectedAbandonPreservesUnknownOutcome(t *testing.T) {
 	t.Parallel()
-	err := errors.Join(kv.ErrTransactionOutcomeUnknown, status.Error(codes.Unknown, "admission expired"))
+	err := errors.Join(kv.ErrTransactionOutcomeUnknown, raftengine.ErrLeadershipLost)
 	require.Equal(t, codes.Unknown, status.Code(protectedSplitAbandonStatus(err)))
 }

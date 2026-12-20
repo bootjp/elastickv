@@ -1318,8 +1318,11 @@ func protectedSplitAbandonStatus(err error) error {
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
+	if errors.IsAny(err, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm, raftengine.ErrNativeAdmissionDenied) {
+		return grpcStatusError(codes.Unavailable, "protected catalog proposal admission is unavailable")
+	}
 	if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) {
-		return errors.WithStack(status.FromContextError(errors.Cause(err)).Err())
+		return errors.WithStack(status.FromContextError(err).Err())
 	}
 	return splitJobCatalogStatusError(err)
 }
