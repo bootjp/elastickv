@@ -26,6 +26,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -346,6 +347,34 @@ func (n *bootstrapRotationE2ENode) read(t *testing.T, key, expected string) {
 	require.Equal(t, expected, string(value))
 }
 
+// Inspect the exact business row, not an error from an unrelated encrypted
+// policy encountered while opening the store without a cipher.
+func requireEncryptedRotationRow(t *testing.T, dir, key string) {
+	t.Helper()
+	db, err := pebble.Open(filepath.Join(dir, "fsm.db"), &pebble.Options{ReadOnly: true, ErrorIfNotExists: true})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	it, err := db.NewIter(nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, it.Close()) }()
+	const timestampBytes = 8
+	const headerBytes = 9
+	for ok := it.SeekGE([]byte(key)); ok && bytes.HasPrefix(it.Key(), []byte(key)); ok = it.Next() {
+		if len(it.Key()) != len(key)+timestampBytes {
+			continue
+		}
+		raw, err := it.ValueAndErr()
+		require.NoError(t, err)
+		require.Greater(t, len(raw), headerBytes)
+		require.Equal(t, byte(2), raw[0]&7, "expected encrypted, non-tombstone v1 row")
+		_, err = encryption.DecodeEnvelope(raw[headerBytes:])
+		require.NoError(t, err)
+		return
+	}
+	require.NoError(t, it.Error())
+	t.Fatalf("missing rotated business key %q", key)
+}
+
 func TestBootstrapRotationE2EActiveEnvelopesBusinessRestart(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	f := newBootstrapRotationE2EFixture(t, true)
@@ -365,11 +394,7 @@ func TestBootstrapRotationE2EActiveEnvelopesBusinessRestart(t *testing.T) {
 	node.read(t, "rotated-business", "encrypted-durable")
 	node.read(t, "legacy-key", "original-value")
 	node.close()
-	plain, err := store.NewPebbleStore(filepath.Join(f.dir, "fsm.db"))
-	require.NoError(t, err)
-	_, err = plain.GetAt(t.Context(), []byte("rotated-business"), ^uint64(0))
-	require.ErrorContains(t, err, "no cipher configured", "business data must actually be encrypted at rest")
-	require.NoError(t, plain.Close())
+	requireEncryptedRotationRow(t, f.dir, "rotated-business")
 	restarted := f.protected(t)
 	restarted.read(t, "rotated-business", "encrypted-durable")
 	restarted.read(t, "legacy-key", "original-value")

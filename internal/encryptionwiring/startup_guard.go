@@ -474,21 +474,7 @@ func checkLocalEpochRollbackFromDisk(
 		}
 		return pkgerrors.Wrapf(err, "encryption startup guard: stat writer registry store %q", storePath)
 	}
-	st, err := store.NewPebbleStore(storePath)
-	if err != nil {
-		return pkgerrors.Wrapf(err, "encryption startup guard: open writer registry store %q", storePath)
-	}
-	defer func() {
-		if closeErr := st.Close(); closeErr != nil {
-			slog.Warn("encryption startup guard: failed to close writer registry store",
-				slog.String("store_path", storePath),
-				slog.Any("err", closeErr))
-		}
-	}()
-	reg, err := store.WriterRegistryFor(st)
-	if err != nil {
-		return pkgerrors.Wrap(err, "encryption startup guard: writer registry")
-	}
+	reg := offlineWriterRegistry(storePath)
 	if err := checkLocalEpochRollbackBeforeBump(
 		reg,
 		fullNodeID,
@@ -501,8 +487,17 @@ func checkLocalEpochRollbackFromDisk(
 	return nil
 }
 
+type offlineWriterRegistry string
+
+func (dir offlineWriterRegistry) GetRegistryRow(key []byte) ([]byte, bool, error) {
+	raw, ok, err := store.ProbeWriterRegistryRow(string(dir), key)
+	return raw, ok, pkgerrors.Wrapf(err, "probe writer registry store %q", dir)
+}
+
 func checkLocalEpochRollbackBeforeBump(
-	registry encryption.WriterRegistryStore,
+	registry interface {
+		GetRegistryRow([]byte) ([]byte, bool, error)
+	},
 	fullNodeID uint64,
 	activeStorageDEKID uint32,
 	sidecarLocalEpoch uint16,

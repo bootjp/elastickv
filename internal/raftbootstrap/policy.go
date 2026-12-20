@@ -13,6 +13,7 @@ import (
 const (
 	policyMagic                     = "EKVBP001"
 	PolicyVersion            uint32 = 1
+	PolicyRouteVersion       uint32 = 4
 	policyFrameOverhead             = len(policyMagic) + 4 + 4 + checksumSize
 	policyHeaderSize                = len(policyMagic) + 4 + 4
 	policyGenerationMinimum         = 2
@@ -61,7 +62,10 @@ type TerminalMembershipOperation struct {
 // PolicyRecord is the authoritative replicated bootstrap and membership
 // policy. Session and process-local state must not be stored here.
 type PolicyRecord struct {
-	Version                uint32
+	Version uint32
+	// RouteActivation pins the exact canonical V4 activation record. Older
+	// readers reject the outer frame before interpreting the policy body.
+	RouteActivation        Digest
 	Identity               Identity
 	BaselineDigest         Digest
 	Minimum                Versions
@@ -72,6 +76,15 @@ type PolicyRecord struct {
 	RetiredMemberIDs       []uint64
 	Reservation            *MembershipReservation
 	TerminalOperations     []TerminalMembershipOperation
+}
+
+// PolicyMetadataKey is shared by admission and offline recovery.
+func PolicyMetadataKey(identity Identity) ([]byte, error) {
+	if identity.Cluster == (UUID{}) {
+		return nil, errors.WithStack(ErrInvalid)
+	}
+	key := append([]byte("P/"), identity.Cluster[:]...)
+	return binary.BigEndian.AppendUint64(key, identity.Group), nil
 }
 
 func validMembershipTransition(v MembershipTransition) bool {
@@ -119,15 +132,38 @@ func canonicalPolicy(in PolicyRecord) (PolicyRecord, error) {
 	return in, nil
 }
 
-func validatePolicyHeader(in PolicyRecord) error {
-	if in.Version != PolicyVersion {
+func validatePolicyFormat(in PolicyRecord) error {
+	switch in.Version {
+	case PolicyVersion:
+		if in.RouteActivation != (Digest{}) {
+			return errors.WithStack(ErrInvalid)
+		}
+	case PolicyRouteVersion:
+		if !validRoutePolicy(in) {
+			return errors.WithStack(ErrInvalid)
+		}
+	default:
 		return errors.WithStack(ErrUnsupported)
+	}
+	return nil
+}
+
+func validatePolicyHeader(in PolicyRecord) error {
+	if err := validatePolicyFormat(in); err != nil {
+		return err
 	}
 	if in.Identity.Cluster == (UUID{}) || in.BaselineDigest == (Digest{}) ||
 		in.ActivationIndex == 0 || in.Generation == 0 || in.LastConfigurationIndex == 0 {
 		return errors.WithStack(ErrInvalid)
 	}
 	return validateVersions(in.Minimum)
+}
+
+func validRoutePolicy(p PolicyRecord) bool {
+	state := p.Configuration.State
+	return p.RouteActivation != (Digest{}) && p.Identity.Group != 0 &&
+		p.Generation > 1 && p.Reservation == nil &&
+		len(state.VotersOutgoing) == 0 && len(state.LearnersNext) == 0
 }
 
 func canonicalRetiredMembers(in *PolicyRecord) error {
@@ -279,7 +315,8 @@ func validateTerminalRetiredMembers(old, updated PolicyRecord, outcome Membershi
 }
 
 func samePolicyLineage(old, updated PolicyRecord) bool {
-	return old.Identity == updated.Identity && old.BaselineDigest == updated.BaselineDigest &&
+	return old.Version == updated.Version && old.RouteActivation == updated.RouteActivation &&
+		old.Identity == updated.Identity && old.BaselineDigest == updated.BaselineDigest &&
 		old.Minimum == updated.Minimum && old.ActivationIndex == updated.ActivationIndex &&
 		updated.Generation == old.Generation+1
 }
@@ -561,6 +598,9 @@ func encodeReservationID(w *encoder, id ReservationID) {
 }
 
 func encodePolicyBody(w *encoder, policy PolicyRecord) {
+	if policy.Version == PolicyRouteVersion {
+		w.fixed(policy.RouteActivation)
+	}
 	w.fixed(policy.Identity.Cluster)
 	w.fixed(policy.Identity.Group)
 	w.fixed(policy.BaselineDigest)
@@ -618,7 +658,7 @@ func MarshalPolicyRecord(policy PolicyRecord) ([]byte, error) {
 	}
 	w := &encoder{limit: MaxFileSize}
 	w.appendString(policyMagic)
-	w.fixed(PolicyVersion)
+	w.fixed(policy.Version)
 	w.length(len(body))
 	w.appendBytes(body)
 	sum := sha256.Sum256(w.Bytes())
@@ -638,6 +678,9 @@ func decodeReservationID(r *decoder) ReservationID {
 
 func decodePolicyBody(r *decoder, version uint32) PolicyRecord {
 	policy := PolicyRecord{Version: version}
+	if version == PolicyRouteVersion {
+		r.fixed(&policy.RouteActivation)
+	}
 	r.fixed(&policy.Identity.Cluster)
 	r.fixed(&policy.Identity.Group)
 	r.fixed(&policy.BaselineDigest)
@@ -683,7 +726,7 @@ func decodePolicyBody(r *decoder, version uint32) PolicyRecord {
 	return policy
 }
 
-// ParsePolicyRecord accepts canonical v1 records only.
+// ParsePolicyRecord accepts only canonical policies for supported readers.
 func ParsePolicyRecord(data []byte) (PolicyRecord, error) {
 	if len(data) > MaxFileSize || len(data) < policyFrameOverhead {
 		return PolicyRecord{}, errors.WithStack(ErrInvalid)
@@ -712,7 +755,7 @@ func parsePolicyFrame(data []byte) (uint32, []byte, error) {
 		return 0, nil, errors.WithStack(ErrUnsupported)
 	}
 	version := binary.BigEndian.Uint32(data[len(policyMagic):])
-	if version != PolicyVersion {
+	if version != PolicyVersion && version != PolicyRouteVersion {
 		return 0, nil, errors.WithStack(ErrUnsupported)
 	}
 	bodyLen := binary.BigEndian.Uint32(data[len(policyMagic)+4:])
@@ -733,6 +776,9 @@ func PolicyDigest(policy PolicyRecord) (Digest, error) {
 	body, err := canonicalPolicyBody(policy)
 	if err != nil {
 		return Digest{}, err
+	}
+	if policy.Version == PolicyRouteVersion {
+		body = append([]byte("elastickv/raft/policy/v4\x00"), body...)
 	}
 	return sha256.Sum256(body), nil
 }

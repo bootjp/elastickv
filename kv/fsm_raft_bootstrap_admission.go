@@ -1,14 +1,19 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
 
 func (f *kvFSM) ApplyChangesAdmission(payload []byte) (bool, error) {
+	if bytes.HasPrefix(payload, []byte(raftengine.RouteScopedMigrationFrame)) {
+		return routeActivationChangesAdmission(context.Background(), f.store, payload)
+	}
 	return BootstrapApplyChangesAdmission(context.Background(), f.store, f.NativeGroupIdentity(), payload)
 }
 
@@ -62,4 +67,23 @@ func bootstrapActivationChangesAdmission(ctx context.Context, st store.MVCCStore
 		return false, true, errors.WithStack(raftbootstrap.ErrInconsistent)
 	}
 	return false, true, nil
+}
+
+func routeActivationChangesAdmission(ctx context.Context, st store.MVCCStore, payload []byte) (bool, error) {
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	if !ok {
+		return false, errors.WithStack(ErrGuardedBootstrapApply)
+	}
+	record, err := store.ReadRouteActivationRecord(ctx, metadata)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	digest := raftengine.NewAppliedEntryIdentity(record.Entry.Index, record.Entry.Term, 0, payload).Digest
+	if digest != record.Entry.EntryDigest {
+		return false, errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	return false, nil
 }

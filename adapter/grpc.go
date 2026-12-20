@@ -292,7 +292,17 @@ func (r *GRPCServer) rawGetVersion(ctx context.Context, readRequest *kv.ReadRequ
 	if err := versionedGetError(record, err); err != nil {
 		return nil, err
 	}
+	if len(record.ScopedVersion) != 0 {
+		return &pb.RawGetResponse{Value: record.Value, Exists: true, Version: &pb.RawGetResponse_ScopedVersion{ScopedVersion: record.ScopedVersion}}, nil
+	}
 	return &pb.RawGetResponse{Value: record.Value, Exists: true, Version: &pb.RawGetResponse_CommitTs{CommitTs: record.TS}}, nil
+}
+
+func versionedGetResponse(record store.VersionedValue) *pb.GetResponse {
+	if len(record.ScopedVersion) != 0 {
+		return &pb.GetResponse{Value: record.Value, Version: &pb.GetResponse_ScopedVersion{ScopedVersion: record.ScopedVersion}}
+	}
+	return &pb.GetResponse{Value: record.Value, Version: &pb.GetResponse_CommitTs{CommitTs: record.TS}}
 }
 
 func versionedGetError(record store.VersionedValue, err error) error {
@@ -893,7 +903,7 @@ func (r *GRPCServer) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetRespon
 		if err := versionedGetError(record, err); err != nil {
 			return nil, err
 		}
-		return &pb.GetResponse{Value: record.Value, Version: &pb.GetResponse_CommitTs{CommitTs: record.TS}}, nil
+		return versionedGetResponse(record), nil
 	}
 
 	v, err := readRequest.Get(ctx, snapshot, req.Key)

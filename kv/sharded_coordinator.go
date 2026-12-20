@@ -3559,7 +3559,7 @@ func validateOperationGroup(reqs *OperationGroup[OP]) error {
 			if !validCASOperation(reqs, e) {
 				return ErrInvalidRequest
 			}
-		} else if e.ExpectedCommitTS != 0 {
+		} else if hasCASPredicate(e) {
 			return ErrInvalidRequest
 		}
 	}

@@ -17,12 +17,15 @@ func TestVersionCASConfigurationCheckedAtAppend(t *testing.T) {
 	st := engine.Status()
 	require.NotZero(t, st.ConfigurationIndex)
 	payloads := [][]byte{[]byte(raftengine.MigrationVersionIdentityFrame), []byte(raftengine.VersionCASFrame + "test")}
+	revoked := make(chan struct{})
+	close(revoked)
 	for i, payload := range payloads {
 		_, err := engine.Propose(t.Context(), payload)
 		require.ErrorIs(t, err, raftengine.ErrVersionCASUnavailable)
 		for _, proof := range []raftengine.VersionCASProof{
 			{Term: st.Term + 1, ConfigurationIndex: st.ConfigurationIndex},
 			{Term: st.Term, ConfigurationIndex: st.ConfigurationIndex + 1},
+			{Term: st.Term, ConfigurationIndex: st.ConfigurationIndex, PeerSessions: []<-chan struct{}{revoked}},
 		} {
 			_, err := engine.Propose(raftengine.WithVersionCASProof(t.Context(), proof), payload)
 			require.ErrorIs(t, err, raftengine.ErrVersionCASUnavailable)

@@ -49,8 +49,8 @@ func validateBootstrapControlScope(cluster raftbootstrap.UUID, group uint64, pay
 }
 
 func validateActivationOrLearnerCompletionScope(cluster raftbootstrap.UUID, group uint64, payload []byte) (bool, error) {
-	if cmd, matched, err := kv.DecodeMVCCActivationCommand(payload); matched {
-		if err != nil || cmd.Group != group || cmd.Lineage != cluster {
+	if id, matched, err := bootstrapMVCCActivationIdentity(payload); matched {
+		if err != nil || id.Group != group || id.Cluster != cluster {
 			return true, errors.Join(raftadmission.ErrClosed, err)
 		}
 		return true, nil

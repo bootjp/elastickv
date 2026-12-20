@@ -13,11 +13,9 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
-	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc"
 )
 
 const versionCASProbeTimeout = 2 * time.Second
@@ -39,7 +37,6 @@ func configureProtectedShardNetwork(ctx context.Context, flags *Flags, cfg noder
 func configureVersionCAS(ctx context.Context, flags *Flags, cfg noderuntime.RuntimeConfig, runtimes []*clusterbootstrap.GroupRuntime, groups map[uint64]*kv.ShardGroup, cleanup *internalutil.CleanupStack) error {
 	enabled := flags.consistency.versionCAS
 	multi := noderuntime.EffectiveMultiDataDirs(cfg.Groups, cfg.Multi)
-	var conns *kv.GRPCConnCache
 	if enabled {
 		dataGroups := 0
 		for _, rt := range runtimes {
@@ -50,15 +47,13 @@ func configureVersionCAS(ctx context.Context, flags *Flags, cfg noderuntime.Runt
 		if dataGroups != 1 {
 			return errors.Wrap(kv.ErrVersionCASUnavailable, "version CAS requires one fixed data group")
 		}
-		conns = clusterbootstrap.NewBootstrapRuntimeConnCache(runtimes)
-		cleanup.Add(func() { _ = conns.Close() })
 	}
 	for _, rt := range runtimes {
 		if rt.Spec.ID == noderuntime.DedicatedTSORaftGroupID {
 			continue
 		}
 		dir := noderuntime.GroupDataDir(flags.raft.dataDir, flags.raft.id, rt.Spec.ID, multi)
-		if err := configureVersionCASGroup(ctx, rt, groups[rt.Spec.ID], dir, flags.raft.id, conns, cleanup); err != nil {
+		if err := configureVersionCASGroup(ctx, rt, groups[rt.Spec.ID], dir, flags.raft.id, enabled, cleanup); err != nil {
 			return errors.Wrapf(err, "configure version CAS for group %d", rt.Spec.ID)
 		}
 	}
@@ -72,9 +67,7 @@ func unsupportedVersionCASGroup(enabled bool, reason string) error {
 	return nil
 }
 
-func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, conns *kv.GRPCConnCache, cleanup *internalutil.CleanupStack) error {
-	// A connection cache is installed only with --versionCAS.
-	enabled := conns != nil
+func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, dir, localID string, enabled bool, cleanup *internalutil.CleanupStack) error {
 	if rt.BootstrapNetwork == nil || rt.BootstrapPeerConfig == nil {
 		return unsupportedVersionCASGroup(enabled, "no protected runtime network")
 	}
@@ -100,10 +93,10 @@ func configureVersionCASGroup(ctx context.Context, rt *clusterbootstrap.GroupRun
 	if !enabled {
 		return nil
 	}
-	return installVersionCASAdmission(ctx, rt, group, localID, conns, cleanup)
+	return installVersionCASAdmission(ctx, rt, group, localID, cleanup)
 }
 
-func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, conns *kv.GRPCConnCache, cleanup *internalutil.CleanupStack) error {
+func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupRuntime, group *kv.ShardGroup, localID string, cleanup *internalutil.CleanupStack) error {
 	if group == nil || rt.BootstrapDomain == nil || rt.BootstrapDomain.Admission == nil || rt.PublicReady == nil {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "data group is not configured")
 	}
@@ -117,7 +110,7 @@ func installVersionCASAdmission(ctx context.Context, rt *clusterbootstrap.GroupR
 		fence:     func(ctx context.Context) (bool, error) { return kv.CommitTSFenceEnabled(ctx, rt.Store) },
 		identity:  func(ctx context.Context) (bool, error) { return kv.MigrationVersionIdentityEnabled(ctx, rt.Store) },
 		localID:   localID,
-		checkPeer: versionCASPeerCheck(rt, conns),
+		checkPeer: versionCASPeerCheck(rt),
 		stableConfiguration: func(index uint64) bool {
 			return rt.BootstrapNetwork.HasStableConfiguration(rt.Spec.ID, index)
 		},
@@ -135,7 +128,7 @@ type versionCASGate struct {
 	fence               func(context.Context) (bool, error)
 	identity            func(context.Context) (bool, error)
 	localID             string
-	checkPeer           func(context.Context, raftengine.Server, uint64) error
+	checkPeer           func(context.Context, raftengine.Server, uint64, uint64) (<-chan struct{}, error)
 	stableConfiguration func(uint64) bool
 }
 
@@ -158,7 +151,7 @@ func (g versionCASGate) admitRead(ctx context.Context) error {
 	}
 	proof, _ := raftengine.VersionCASProposalProof(admitted)
 	st := g.engine.Status()
-	if !g.configurationReady(st) || st.Term != proof.Term || st.ConfigurationIndex != proof.ConfigurationIndex {
+	if !g.configurationReady(st) || st.Term != proof.Term || st.ConfigurationIndex != proof.ConfigurationIndex || !proof.PeerSessionsCurrent() {
 		return errors.Wrap(kv.ErrVersionCASUnavailable, "membership or leadership changed during token admission")
 	}
 	return nil
@@ -256,12 +249,15 @@ func (g versionCASGate) prove(ctx context.Context) (context.Context, error) {
 	}
 	probes, cancel := context.WithTimeout(ctx, versionCASProbeTimeout)
 	defer cancel()
-	if err := g.checkConfiguration(probes, cfg, st.ConfigurationIndex); err != nil {
+	sessions, err := g.checkConfiguration(probes, cfg, st.Term, st.ConfigurationIndex)
+	if err != nil {
 		return nil, err
 	}
-	return raftengine.WithVersionCASProof(ctx, raftengine.VersionCASProof{
-		Term: st.Term, ConfigurationIndex: st.ConfigurationIndex,
-	}), nil
+	proof := raftengine.VersionCASProof{Term: st.Term, ConfigurationIndex: st.ConfigurationIndex, PeerSessions: sessions}
+	if !proof.PeerSessionsCurrent() {
+		return nil, errors.Wrap(kv.ErrVersionCASUnavailable, "replica capability session expired")
+	}
+	return raftengine.WithVersionCASProof(ctx, proof), nil
 }
 
 func (g versionCASGate) configurationReady(st raftengine.Status) bool {
@@ -269,53 +265,50 @@ func (g versionCASGate) configurationReady(st raftengine.Status) bool {
 		st.ConfigurationIndex != 0 && !st.PendingConfChange && g.stableConfiguration(st.ConfigurationIndex)
 }
 
-func (g versionCASGate) checkConfiguration(ctx context.Context, cfg raftengine.Configuration, index uint64) error {
+func (g versionCASGate) checkConfiguration(ctx context.Context, cfg raftengine.Configuration, term, index uint64) ([]<-chan struct{}, error) {
 	probes, ctx := errgroup.WithContext(ctx)
+	sessions := make([]<-chan struct{}, len(cfg.Servers))
 	localVoter := false
-	for _, peer := range cfg.Servers {
+	for i, peer := range cfg.Servers {
 		if peer.ID == g.localID && peer.Suffrage == etcdraftengine.SuffrageVoter && peer.Address != "" {
 			localVoter = true
 			continue
 		}
-		probes.Go(func() error { return g.checkPeer(ctx, peer, index) })
+		probes.Go(func() error {
+			session, err := g.checkPeer(ctx, peer, term, index)
+			sessions[i] = session
+			return err
+		})
 	}
 	err := probes.Wait()
 	if !localVoter || err != nil {
-		return errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "replica capability check failed")
+		return nil, errors.Wrap(errors.Join(kv.ErrVersionCASUnavailable, err), "replica capability check failed")
 	}
-	return nil
+	return sessions, nil
 }
 
-func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime, conns *kv.GRPCConnCache) func(context.Context, raftengine.Server, uint64) error {
-	return func(ctx context.Context, peer raftengine.Server, index uint64) error {
-		if !versionCASPeerProvisioned(rt, peer) {
-			return errors.Newf("replica %q at %q lacks a protected identity", peer.ID, peer.Address)
-		}
-		conn, err := conns.ConnFor(peer.Address)
+func versionCASPeerCheck(rt *clusterbootstrap.GroupRuntime) func(context.Context, raftengine.Server, uint64, uint64) (<-chan struct{}, error) {
+	return func(ctx context.Context, peer raftengine.Server, term, index uint64) (<-chan struct{}, error) {
+		status, session, err := rt.BootstrapNetwork.Control.ProbeVersionCASStatus(ctx, rt.Spec.ID, peer.Address, etcdraftengine.DeriveNodeID(peer.ID))
 		if err != nil {
-			return errors.Wrapf(err, "connect to replica %s", peer.ID)
+			return nil, errors.Wrapf(err, "check replica %s", peer.ID)
 		}
-		status, err := pb.NewRaftAdminClient(conn).Status(ctx, &pb.RaftAdminStatusRequest{}, grpc.WaitForReady(false))
-		if err != nil {
-			return errors.Wrapf(err, "check replica %s", peer.ID)
+		if !status.GetSupportsFixedGroupCas() || status.GetPendingConfChange() ||
+			status.GetConfigurationIndex() != index || status.GetTerm() != term {
+			return nil, errors.Newf("replica %s lacks version CAS capability at term %d and configuration %d", peer.ID, term, index)
 		}
-		if !status.GetSupportsFixedGroupCas() || status.GetPendingConfChange() || status.GetConfigurationIndex() != index {
-			return errors.Newf("replica %s lacks version CAS capability at configuration %d", peer.ID, index)
+		if !status.GetSupportsScopedCas() && !legacyCASPeerAllowed(ctx, rt.Store) {
+			return nil, errors.Newf("replica %s lacks scoped CAS capability", peer.ID)
 		}
-		return nil
+		return session, nil
 	}
 }
 
-func versionCASPeerProvisioned(rt *clusterbootstrap.GroupRuntime, peer raftengine.Server) bool {
-	for _, provision := range rt.BootstrapPeerConfig.Provisions {
-		if provision.Node.Member != etcdraftengine.DeriveNodeID(peer.ID) || provision.Node.Address != peer.Address {
-			continue
-		}
-		for _, group := range provision.Groups {
-			if group == rt.Spec.ID {
-				return true
-			}
-		}
+func legacyCASPeerAllowed(ctx context.Context, st store.MVCCStore) bool {
+	metadata, ok := st.(store.RaftControlMetadataStore)
+	if !ok {
+		return false
 	}
-	return false
+	_, _, err := store.ReadRoutePolicy(ctx, metadata)
+	return errors.Is(err, store.ErrKeyNotFound)
 }

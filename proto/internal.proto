@@ -61,6 +61,7 @@ message Mutation {
   // It requires the replicated TTL-inline capability on every voter/learner.
   bool require_absent = 5;
   uint64 expected_commit_ts = 6;
+  bytes expected_scoped_version = 7;
 }
 
 enum Phase {

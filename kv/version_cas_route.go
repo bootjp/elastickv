@@ -89,13 +89,17 @@ func (s *ShardStore) ResolveVersionCASGroupForKey(key []byte) (uint64, error) {
 
 // CheckVersionCASForwardRoute verifies the fixed receiver independently of
 // its watcher. Partition-routed keys are outside standalone CAS.
-func (s *ShardStore) CheckVersionCASForwardRoute(ctx context.Context, groupID uint64, key []byte) error {
+func (s *ShardStore) CheckVersionCASForwardRoute(ctx context.Context, groupID uint64, key []byte, scoped bool) error {
 	if _, partitioned, err := s.partitionOwner(key); partitioned || err != nil || !versionCASDirectKey(key) {
 		return errors.Wrap(ErrVersionCASUnavailable, "key requires alternate routing")
 	}
 	group, ok := s.groupForID(groupID)
 	if !ok || group == nil || group.Store == nil {
 		return errors.Wrap(ErrVersionCASUnavailable, "CAS receiver group is unavailable")
+	}
+	if scoped {
+		_, err := readScopedCASOwner(ctx, group.Store, groupID, key)
+		return err
 	}
 	_, err := admitVersionCASRoute(ctx, group.Store, groupID, key)
 	return err

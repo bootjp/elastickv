@@ -64,6 +64,7 @@ message RawGetResponse {
   oneof version {
     uint64 commit_ts = 4;
     bool missing = 5;
+    bytes scoped_version = 6;
   }
 }
 
@@ -175,6 +176,7 @@ message GetResponse {
   oneof version {
     uint64 commit_ts = 3;
     bool missing = 4;
+    bytes scoped_version = 5;
   }
 }
 
@@ -183,12 +185,15 @@ message CompareAndSwapRequest {
   // A positive commit timestamp previously observed for this live key.
   uint64 expected_commit_ts = 2;
   bytes value = 3;
+  // Opaque version from a moved key. Leave expected_commit_ts zero.
+  bytes expected_scoped_version = 4;
 }
 
 message CompareAndSwapResponse {
   oneof result {
     uint64 new_commit_ts = 1;
     bool mismatch = 2;
+    bytes new_scoped_version = 3;
   }
 }
 
@@ -273,6 +278,8 @@ message RaftAdminStatusResponse {
   bool pending_conf_change = 13;
   // Fixed ownership is incompatible with experimental movable CAS groups.
   bool supports_fixed_group_cas = 19;
+  // Understands the scoped frame, independent of local proposal enablement.
+  bool supports_scoped_cas = 20;
 }
 
 message RaftAdminConfigurationRequest {}

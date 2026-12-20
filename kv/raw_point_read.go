@@ -25,15 +25,11 @@ func readRawPoint(ctx context.Context, conn grpc.ClientConnInterface, req *pb.Ra
 }
 
 func decodeRawPointVersion(resp *pb.RawGetResponse) (store.VersionedValue, error) {
-	switch version := resp.GetVersion().(type) {
-	case *pb.RawGetResponse_CommitTs:
-		if version.CommitTs > 0 && resp.GetExists() {
-			return store.VersionedValue{TS: version.CommitTs, Value: resp.GetValue()}, nil
-		}
-	case *pb.RawGetResponse_Missing:
-		if version.Missing && !resp.GetExists() && len(resp.GetValue()) == 0 {
-			return store.VersionedValue{}, store.ErrKeyNotFound
-		}
+	if resp.GetMissing() && !resp.GetExists() && len(resp.GetValue()) == 0 {
+		return store.VersionedValue{}, store.ErrKeyNotFound
+	}
+	if ts := CASPredicateTS(resp.GetCommitTs(), resp.GetScopedVersion()); ts != 0 && resp.GetExists() {
+		return store.VersionedValue{TS: ts, Value: resp.GetValue(), ScopedVersion: resp.GetScopedVersion()}, nil
 	}
 	return store.VersionedValue{}, store.ErrNotSupported
 }

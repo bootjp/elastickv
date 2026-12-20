@@ -197,6 +197,9 @@ func marshalSingleRaftRequest(req *pb.Request, cas bool) ([]byte, error) {
 	if len(b) > maxMarshaledCommandSize-len(versionCASFrame) {
 		return nil, errors.New("marshaled version CAS request too large")
 	}
+	if len(req.GetMutations()) == 2 && len(req.Mutations[1].GetExpectedScopedVersion()) != 0 {
+		return append([]byte(raftengine.ScopedCASFrame), b...), nil
+	}
 	return append([]byte(versionCASFrame), b...), nil
 }
 

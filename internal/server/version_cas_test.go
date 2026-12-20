@@ -49,14 +49,12 @@ func TestVersionCASRejectsExternalRestoreOrigin(t *testing.T) {
 		BootstrapPeerConfig: &clusterbootstrap.BootstrapPeerConfig{},
 	}
 
-	conns := kv.NewGRPCConnCache(nil)
-	defer func() { require.NoError(t, conns.Close()) }()
-	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", conns, nil)
+	err := configureVersionCASGroup(t.Context(), rt, nil, dir, "member", true, nil)
 	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
 	require.ErrorContains(t, err, "external snapshot restore")
 	require.False(t, rt.VersionCASCapable)
 
-	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", nil, nil))
+	require.NoError(t, configureVersionCASGroup(t.Context(), rt, nil, dir, "member", false, nil))
 	require.False(t, rt.VersionCASCapable)
 	require.Nil(t, rt.VersionCASAdmission)
 }
@@ -91,11 +89,11 @@ func TestVersionCASGateRequiresFenceAndEveryReplica(t *testing.T) {
 		fence:               func(context.Context) (bool, error) { return active, nil },
 		identity:            func(context.Context) (bool, error) { return true, nil },
 		stableConfiguration: func(uint64) bool { return true },
-		checkPeer: func(_ context.Context, peer raftengine.Server, index uint64) error {
+		checkPeer: func(_ context.Context, peer raftengine.Server, term, index uint64) (<-chan struct{}, error) {
 			if peer.ID == "learner" {
-				return errors.New("learner uses an older binary")
+				return nil, errors.New("learner uses an older binary")
 			}
-			return nil
+			return nil, nil
 		},
 	}
 	_, err := g.admit(t.Context())
@@ -105,20 +103,27 @@ func TestVersionCASGateRequiresFenceAndEveryReplica(t *testing.T) {
 	require.ErrorIs(t, err, kv.ErrVersionCASUnavailable)
 	require.ErrorContains(t, err, "older binary")
 	checked := make(chan string, 2)
-	g.checkPeer = func(_ context.Context, peer raftengine.Server, index uint64) error {
-		if index != 7 {
-			return errors.New("wrong configuration index")
+	voter, learner := make(chan struct{}), make(chan struct{})
+	sessions := map[string]<-chan struct{}{"voter": voter, "learner": learner}
+	g.checkPeer = func(_ context.Context, peer raftengine.Server, term, index uint64) (<-chan struct{}, error) {
+		if index != 7 || term != 12 {
+			return nil, errors.New("wrong configuration index")
 		}
 		checked <- peer.ID
-		return nil
+		return sessions[peer.ID], nil
 	}
 	ctx, err := g.admit(t.Context())
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"voter", "learner"}, []string{<-checked, <-checked})
 	proof, ok := raftengine.VersionCASProposalProof(ctx)
 	require.True(t, ok)
-	require.Equal(t, raftengine.VersionCASProof{Term: 12, ConfigurationIndex: 7}, proof)
-	g.checkPeer = func(context.Context, raftengine.Server, uint64) error { return nil }
+	require.EqualValues(t, 12, proof.Term)
+	require.EqualValues(t, 7, proof.ConfigurationIndex)
+	require.True(t, proof.PeerSessionsCurrent())
+	close(learner)
+	require.False(t, proof.PeerSessionsCurrent())
+	require.ErrorIs(t, g.admitRead(t.Context()), kv.ErrVersionCASUnavailable)
+	g.checkPeer = func(context.Context, raftengine.Server, uint64, uint64) (<-chan struct{}, error) { return nil, nil }
 	g.identity = func(context.Context) (bool, error) { return false, nil }
 	require.ErrorIs(t, g.admitRead(t.Context()), kv.ErrVersionCASUnavailable)
 	_, err = g.admit(t.Context())
@@ -176,6 +181,7 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 			return readErr == nil && active && process.runtime.PublicReady()
 		}, bootstrapE2EWaitTimeout, clusterbootstrap.BootstrapReadinessRetryInterval)
 	}
+	assertNativeVersionCASPeerTerm(t, ctx, leader, follower)
 	value, err := pb.NewTransactionalKVClient(conn).Get(ctx, &pb.GetRequest{Key: []byte(key), NeedCommitTs: true})
 	require.NoError(t, err)
 	require.Equal(t, oldVersion, value.GetCommitTs())
@@ -196,4 +202,26 @@ func multiEnablementVersionCAS(t *testing.T, processes []*multiEnablementProcess
 	}
 	_, err = attempt(leader)
 	require.True(t, kv.IsCertifiedCASMismatch(err), "old token returns a certified mismatch: %v", err)
+}
+
+func assertNativeVersionCASPeerTerm(t *testing.T, ctx context.Context, leader, follower *multiEnablementProcess) {
+	t.Helper()
+	engine := leader.runtime.Engine
+	current := engine.Status()
+	configuration, err := engine.Configuration(ctx)
+	require.NoError(t, err)
+	var replica raftengine.Server
+	for _, server := range configuration.Servers {
+		if server.Address == follower.runtime.Spec.Address {
+			replica = server
+			break
+		}
+	}
+	require.NotEmpty(t, replica.ID)
+	probe := versionCASPeerCheck(leader.runtime)
+	session, err := probe(ctx, replica, current.Term, current.ConfigurationIndex)
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	_, err = probe(ctx, replica, current.Term+1, current.ConfigurationIndex)
+	require.ErrorContains(t, err, "lacks version CAS capability")
 }

@@ -274,6 +274,7 @@ type RawGetResponse struct {
 	//
 	//	*RawGetResponse_CommitTs
 	//	*RawGetResponse_Missing
+	//	*RawGetResponse_ScopedVersion
 	Version       isRawGetResponse_Version `protobuf_oneof:"version"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -355,6 +356,15 @@ func (x *RawGetResponse) GetMissing() bool {
 	return false
 }
 
+func (x *RawGetResponse) GetScopedVersion() []byte {
+	if x != nil {
+		if x, ok := x.Version.(*RawGetResponse_ScopedVersion); ok {
+			return x.ScopedVersion
+		}
+	}
+	return nil
+}
+
 type isRawGetResponse_Version interface {
 	isRawGetResponse_Version()
 }
@@ -367,9 +377,15 @@ type RawGetResponse_Missing struct {
 	Missing bool `protobuf:"varint,5,opt,name=missing,proto3,oneof"`
 }
 
+type RawGetResponse_ScopedVersion struct {
+	ScopedVersion []byte `protobuf:"bytes,6,opt,name=scoped_version,json=scopedVersion,proto3,oneof"`
+}
+
 func (*RawGetResponse_CommitTs) isRawGetResponse_Version() {}
 
 func (*RawGetResponse_Missing) isRawGetResponse_Version() {}
+
+func (*RawGetResponse_ScopedVersion) isRawGetResponse_Version() {}
 
 type RawDeleteRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1179,6 +1195,7 @@ type GetResponse struct {
 	//
 	//	*GetResponse_CommitTs
 	//	*GetResponse_Missing
+	//	*GetResponse_ScopedVersion
 	Version       isGetResponse_Version `protobuf_oneof:"version"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1253,6 +1270,15 @@ func (x *GetResponse) GetMissing() bool {
 	return false
 }
 
+func (x *GetResponse) GetScopedVersion() []byte {
+	if x != nil {
+		if x, ok := x.Version.(*GetResponse_ScopedVersion); ok {
+			return x.ScopedVersion
+		}
+	}
+	return nil
+}
+
 type isGetResponse_Version interface {
 	isGetResponse_Version()
 }
@@ -1265,9 +1291,15 @@ type GetResponse_Missing struct {
 	Missing bool `protobuf:"varint,4,opt,name=missing,proto3,oneof"`
 }
 
+type GetResponse_ScopedVersion struct {
+	ScopedVersion []byte `protobuf:"bytes,5,opt,name=scoped_version,json=scopedVersion,proto3,oneof"`
+}
+
 func (*GetResponse_CommitTs) isGetResponse_Version() {}
 
 func (*GetResponse_Missing) isGetResponse_Version() {}
+
+func (*GetResponse_ScopedVersion) isGetResponse_Version() {}
 
 type CompareAndSwapRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1275,8 +1307,10 @@ type CompareAndSwapRequest struct {
 	// A positive commit timestamp previously observed for this live key.
 	ExpectedCommitTs uint64 `protobuf:"varint,2,opt,name=expected_commit_ts,json=expectedCommitTs,proto3" json:"expected_commit_ts,omitempty"`
 	Value            []byte `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Opaque version from a moved key. Leave expected_commit_ts zero.
+	ExpectedScopedVersion []byte `protobuf:"bytes,4,opt,name=expected_scoped_version,json=expectedScopedVersion,proto3" json:"expected_scoped_version,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CompareAndSwapRequest) Reset() {
@@ -1330,12 +1364,20 @@ func (x *CompareAndSwapRequest) GetValue() []byte {
 	return nil
 }
 
+func (x *CompareAndSwapRequest) GetExpectedScopedVersion() []byte {
+	if x != nil {
+		return x.ExpectedScopedVersion
+	}
+	return nil
+}
+
 type CompareAndSwapResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Result:
 	//
 	//	*CompareAndSwapResponse_NewCommitTs
 	//	*CompareAndSwapResponse_Mismatch
+	//	*CompareAndSwapResponse_NewScopedVersion
 	Result        isCompareAndSwapResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1396,6 +1438,15 @@ func (x *CompareAndSwapResponse) GetMismatch() bool {
 	return false
 }
 
+func (x *CompareAndSwapResponse) GetNewScopedVersion() []byte {
+	if x != nil {
+		if x, ok := x.Result.(*CompareAndSwapResponse_NewScopedVersion); ok {
+			return x.NewScopedVersion
+		}
+	}
+	return nil
+}
+
 type isCompareAndSwapResponse_Result interface {
 	isCompareAndSwapResponse_Result()
 }
@@ -1408,9 +1459,15 @@ type CompareAndSwapResponse_Mismatch struct {
 	Mismatch bool `protobuf:"varint,2,opt,name=mismatch,proto3,oneof"`
 }
 
+type CompareAndSwapResponse_NewScopedVersion struct {
+	NewScopedVersion []byte `protobuf:"bytes,3,opt,name=new_scoped_version,json=newScopedVersion,proto3,oneof"`
+}
+
 func (*CompareAndSwapResponse_NewCommitTs) isCompareAndSwapResponse_Result() {}
 
 func (*CompareAndSwapResponse_Mismatch) isCompareAndSwapResponse_Result() {}
+
+func (*CompareAndSwapResponse_NewScopedVersion) isCompareAndSwapResponse_Result() {}
 
 type KeyError struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1989,8 +2046,10 @@ type RaftAdminStatusResponse struct {
 	PendingConfChange  bool                   `protobuf:"varint,13,opt,name=pending_conf_change,json=pendingConfChange,proto3" json:"pending_conf_change,omitempty"`
 	// Fixed ownership is incompatible with experimental movable CAS groups.
 	SupportsFixedGroupCas bool `protobuf:"varint,19,opt,name=supports_fixed_group_cas,json=supportsFixedGroupCas,proto3" json:"supports_fixed_group_cas,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Understands the scoped frame, independent of local proposal enablement.
+	SupportsScopedCas bool `protobuf:"varint,20,opt,name=supports_scoped_cas,json=supportsScopedCas,proto3" json:"supports_scoped_cas,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *RaftAdminStatusResponse) Reset() {
@@ -2117,6 +2176,13 @@ func (x *RaftAdminStatusResponse) GetPendingConfChange() bool {
 func (x *RaftAdminStatusResponse) GetSupportsFixedGroupCas() bool {
 	if x != nil {
 		return x.SupportsFixedGroupCas
+	}
+	return false
+}
+
+func (x *RaftAdminStatusResponse) GetSupportsScopedCas() bool {
+	if x != nil {
+		return x.SupportsScopedCas
 	}
 	return false
 }
@@ -2955,13 +3021,14 @@ const file_service_proto_rawDesc = "" +
 	"\x02ts\x18\x03 \x01(\x04R\x02ts\x12\x19\n" +
 	"\bgroup_id\x18\x04 \x01(\x04R\agroupId\x12,\n" +
 	"\x12read_route_version\x18\x05 \x01(\x04R\x10readRouteVersion\x12$\n" +
-	"\x0eneed_commit_ts\x18\x06 \x01(\bR\fneedCommitTs\"\xa8\x01\n" +
+	"\x0eneed_commit_ts\x18\x06 \x01(\bR\fneedCommitTs\"\xd1\x01\n" +
 	"\x0eRawGetResponse\x12\"\n" +
 	"\rread_at_index\x18\x01 \x01(\x04R\vreadAtIndex\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x16\n" +
 	"\x06exists\x18\x03 \x01(\bR\x06exists\x12\x1d\n" +
 	"\tcommit_ts\x18\x04 \x01(\x04H\x00R\bcommitTs\x12\x1a\n" +
-	"\amissing\x18\x05 \x01(\bH\x00R\amissingB\t\n" +
+	"\amissing\x18\x05 \x01(\bH\x00R\amissing\x12'\n" +
+	"\x0escoped_version\x18\x06 \x01(\fH\x00R\rscopedVersionB\t\n" +
 	"\aversion\"G\n" +
 	"\x10RawDeleteRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12!\n" +
@@ -3023,20 +3090,23 @@ const file_service_proto_rawDesc = "" +
 	"\n" +
 	"GetRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12$\n" +
-	"\x0eneed_commit_ts\x18\x02 \x01(\bR\fneedCommitTs\"\x8d\x01\n" +
+	"\x0eneed_commit_ts\x18\x02 \x01(\bR\fneedCommitTs\"\xb6\x01\n" +
 	"\vGetResponse\x12\"\n" +
 	"\rread_at_index\x18\x01 \x01(\x04R\vreadAtIndex\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1d\n" +
 	"\tcommit_ts\x18\x03 \x01(\x04H\x00R\bcommitTs\x12\x1a\n" +
-	"\amissing\x18\x04 \x01(\bH\x00R\amissingB\t\n" +
-	"\aversion\"m\n" +
+	"\amissing\x18\x04 \x01(\bH\x00R\amissing\x12'\n" +
+	"\x0escoped_version\x18\x05 \x01(\fH\x00R\rscopedVersionB\t\n" +
+	"\aversion\"\xa5\x01\n" +
 	"\x15CompareAndSwapRequest\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12,\n" +
 	"\x12expected_commit_ts\x18\x02 \x01(\x04R\x10expectedCommitTs\x12\x14\n" +
-	"\x05value\x18\x03 \x01(\fR\x05value\"f\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value\x126\n" +
+	"\x17expected_scoped_version\x18\x04 \x01(\fR\x15expectedScopedVersion\"\x96\x01\n" +
 	"\x16CompareAndSwapResponse\x12$\n" +
 	"\rnew_commit_ts\x18\x01 \x01(\x04H\x00R\vnewCommitTs\x12\x1c\n" +
-	"\bmismatch\x18\x02 \x01(\bH\x00R\bmismatchB\b\n" +
+	"\bmismatch\x18\x02 \x01(\bH\x00R\bmismatch\x12.\n" +
+	"\x12new_scoped_version\x18\x03 \x01(\fH\x00R\x10newScopedVersionB\b\n" +
 	"\x06result\"B\n" +
 	"\bKeyError\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x1c\n" +
@@ -3068,7 +3138,7 @@ const file_service_proto_rawDesc = "" +
 	"\bstart_ts\x18\x01 \x01(\x04R\astartTs\",\n" +
 	"\x10RollbackResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"\x18\n" +
-	"\x16RaftAdminStatusRequest\"\xbc\x04\n" +
+	"\x16RaftAdminStatusRequest\"\xec\x04\n" +
 	"\x17RaftAdminStatusResponse\x12%\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x0f.RaftAdminStateR\x05state\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12%\n" +
@@ -3085,7 +3155,8 @@ const file_service_proto_rawDesc = "" +
 	"\x12last_contact_nanos\x18\v \x01(\x03R\x10lastContactNanos\x12/\n" +
 	"\x13configuration_index\x18\f \x01(\x04R\x12configurationIndex\x12.\n" +
 	"\x13pending_conf_change\x18\r \x01(\bR\x11pendingConfChange\x127\n" +
-	"\x18supports_fixed_group_cas\x18\x13 \x01(\bR\x15supportsFixedGroupCas\"\x1f\n" +
+	"\x18supports_fixed_group_cas\x18\x13 \x01(\bR\x15supportsFixedGroupCas\x12.\n" +
+	"\x13supports_scoped_cas\x18\x14 \x01(\bR\x11supportsScopedCas\"\x1f\n" +
 	"\x1dRaftAdminConfigurationRequest\"W\n" +
 	"\x0fRaftAdminMember\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
@@ -3300,15 +3371,18 @@ func file_service_proto_init() {
 	file_service_proto_msgTypes[3].OneofWrappers = []any{
 		(*RawGetResponse_CommitTs)(nil),
 		(*RawGetResponse_Missing)(nil),
+		(*RawGetResponse_ScopedVersion)(nil),
 	}
 	file_service_proto_msgTypes[10].OneofWrappers = []any{}
 	file_service_proto_msgTypes[16].OneofWrappers = []any{
 		(*GetResponse_CommitTs)(nil),
 		(*GetResponse_Missing)(nil),
+		(*GetResponse_ScopedVersion)(nil),
 	}
 	file_service_proto_msgTypes[18].OneofWrappers = []any{
 		(*CompareAndSwapResponse_NewCommitTs)(nil),
 		(*CompareAndSwapResponse_Mismatch)(nil),
+		(*CompareAndSwapResponse_NewScopedVersion)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

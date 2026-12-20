@@ -1,6 +1,8 @@
 package store
 
 import (
+	"os"
+
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -37,6 +39,42 @@ var ErrUnsupportedStoreForWriterRegistry = errors.New("store: WriterRegistryFor 
 // monotonic-epoch invariant.
 type pebbleWriterRegistry struct {
 	s *pebbleStore
+}
+
+// ProbeWriterRegistryRow reads just the unencrypted registry before the
+// startup epoch check allows cipher construction. Never publish this DB.
+func ProbeWriterRegistryRow(dir string, key []byte) (_ []byte, _ bool, err error) {
+	if !isPebbleWriterRegistryKey(key) {
+		return nil, false, errors.New("invalid writer registry key")
+	}
+	lock, err := lockPebbleRestoreDir(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := recoverPebbleRestoreBackupLocked(dir); err != nil {
+		return nil, false, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, false, errors.WithStack(err)
+	}
+	if len(entries) == 0 {
+		// A fresh directory has no registry. The startup guard still
+		// requires a row once the storage envelope is active.
+		return nil, false, nil
+	}
+	format, err := detectPebbleKeyFormat(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	db, err := openMigrationDB(dir, format.comparer(), true)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	reg := pebbleWriterRegistry{s: &pebbleStore{db: db, keys: format}}
+	return reg.GetRegistryRow(key)
 }
 
 // GetRegistryRow looks up the value at key under the

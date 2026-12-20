@@ -12,7 +12,7 @@ import (
 
 // WithInternalCASForwardRouting binds CAS forwarding to the group served by
 // this endpoint and checks that group's applied catalog.
-func WithInternalCASForwardRouting(groupID uint64, check func(context.Context, uint64, []byte) error) InternalOption {
+func WithInternalCASForwardRouting(groupID uint64, check func(context.Context, uint64, []byte, bool) error) InternalOption {
 	return func(i *Internal) {
 		i.casForwardGroup = groupID
 		i.casForwardRoute = check
@@ -34,7 +34,7 @@ func (i *Internal) preflightForwardCAS(ctx context.Context, req *pb.ForwardReque
 	if len(reqs[0].GetWriteFenceBypassKeys()) != 0 {
 		return errors.WithStack(status.Error(codes.PermissionDenied, "compare-and-swap write fence bypass is unauthorized"))
 	}
-	if err := i.casForwardRoute(ctx, i.casForwardGroup, mut.Key); err != nil {
+	if err := i.casForwardRoute(ctx, i.casForwardGroup, mut.Key, len(mut.ExpectedScopedVersion) != 0); err != nil {
 		return errors.WithStack(kv.VersionCASForwardUnavailable(err))
 	}
 	return nil

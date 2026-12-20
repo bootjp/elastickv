@@ -1,0 +1,98 @@
+# Protected V4 range migration and recovery
+
+Status: proposal. This is not an instruction to enable migration on a fixed-CAS cluster.
+See [fixed ownership](../operations/mvcc_version_cas.md) and
+[split jobs](2026_06_11_implemented_hotspot_split_milestone2_migration.md).
+
+## Invariants
+
+A read token identifies one key, one ownership incarnation and one live MVCC
+version. A transferred record keeps its original commit timestamp, TTL and
+tombstone. Reusing a timestamp must not make an old token usable, including
+after a round trip A -> B -> A. A catalog watcher, an RPC acknowledgement and
+a membership index are not ownership proofs.
+
+Keep the fixed-CAS marker. Never delete it, infer that migration is safe from
+a disabled flag, or reinterpret an old log entry under a new route. Existing
+migration opcodes cannot authorize changes to fixed ownership. Only an
+explicitly upgraded protected policy can admit the new operations. Require
+the commit timestamp fence in every participant that can serve versioned data.
+Keep member additions, joint configurations and external snapshot rewinds
+out of this transition. An additional data group must be provisioned as an
+independent protected group; a TSO group is not a data destination.
+
+## CAS wire compatibility
+
+An untouched range keeps the timestamp predicate. A promoted V4 range
+returns only a scoped version: an eight-byte big-endian commit timestamp
+and a 32-byte ownership identifier bound to the key, activation, group
+and acquiring job. The identifier is an equality predicate, not an
+authorization credential. Job identities cannot be recycled. Refreshing
+an unchanged certificate does not create another incarnation.
+
+Send exactly one predicate. A scoped request leaves expected_commit_ts
+zero even on internal forwards, so an older receiver cannot silently
+execute a timestamp-only compare. Recheck the local owner before and
+after reading and again inside indexed apply. A stale owner or unknown
+cut is unavailable, never a certified value mismatch. Return a successful
+replacement in the same scope. Clients must understand scoped versions
+before using CAS on moved ranges.
+
+## Activation and replay
+
+1. Freeze new legacy reservations on the catalog and participant groups.
+   Establish a committed catalog inventory with the exact source and target
+   lineages, stable configuration and terminal evidence for each legacy job.
+   Fail before opening a job on an unmappable hashed attempt receipt.
+2. Publish the drain inventory in a dedicated indexed entry. Recheck local
+   history, imports, readiness and the catalog fence at the activation cut.
+   Require approvals from the exact applied voters and learners, bound to
+   the drain attempt and logical MVCC activation. No online signing keys.
+3. Upgrade the minimum reader policy, activation proof and applied progress
+   in a single durable operation. A reader that cannot enforce the new rules
+   must reject the policy. On reopen and snapshot install, verify both
+   activations, the terminal inventory, group lineage and applied prefix
+   before exposing the candidate or campaigning. Fail closed on orphaned
+   records. A snapshot must not remove or replace an established floor.
+
+## Cross-group protocol
+
+The catalog is the single decision log. A job records its immutable attempt,
+parent descriptor, range, group identities, membership cuts and manifest.
+A new leader always reads committed state, never a process-local progress hint.
+
+1. Commit independent history holds, stop new writes to the moving range,
+   drain prepared transactions, and take a fenced source cut. Record both
+   PREPARE receipts before transfer. Reserve data and control capacity for
+   the entire job, including completion and abort, before committing PREPARE.
+2. Source Raft records ordered export checkpoints. Send bounded canonical
+   pages, including evidence for positions skipped by route projection.
+   Target Raft verifies the job, source checkpoint, prior cursor and digests
+   against the prepared cut before staging. An ACK follows durable apply.
+   A repeated byte-identical page is idempotent; conflicting retries stop.
+   Empty brackets require an explicit terminal page. Never promote a seal.
+3. Collect terminal evidence for every expected bracket from both groups
+   under applied-read barriers. Revalidate the attempt and parent before
+   recording READY. Keep the target private and fence both sides across
+   the decision. Atomically publish the new catalog routes and COMMIT
+   decision using the existing catalog compare-and-set. Do not infer
+   commit or abort from an RPC timeout.
+4. After COMMIT, install source non-ownership and target ownership under the
+   exact decision, with a write floor at least as high as the source fence
+   and local watermark. Open serving only after target promotion and the
+   local ownership proof commit. Never let a stale source serve via cached
+   routing. Keep logical retirement evidence when reclaiming physical rows.
+5. Before decision, only a committed ABORT permits discarding staging and
+   releasing source holds. After COMMIT, recovery rolls forward only.
+   Read each participant at an applied barrier, compare its immutable
+   receipt with the decision and repeat only missing idempotent operations.
+   Neither an absent receipt nor an unreachable peer means abort.
+
+## Acceptance
+
+Require crash/reopen and snapshot tests at each durable edge, replay of
+duplicate and conflicting commands, stale configuration and lineage tests,
+and delayed old-owner requests across ownership return. Exercise manual and
+automatic split paths on protected voters with kill, pause and partition,
+including Redis fence reclamation and live CAS clients. A green legacy split
+suite alone does not demonstrate this protocol.

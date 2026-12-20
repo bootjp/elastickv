@@ -246,6 +246,26 @@ func (f *casRPCFixture) put(t *testing.T, key, value []byte) uint64 {
 	return ts
 }
 
+func TestCompareAndSwapRejectsAmbiguousPredicate(t *testing.T) {
+	f := newCASRPCFixture(t)
+	key := []byte("ambiguous")
+	ts := f.put(t, key, []byte("initial"))
+	token := make([]byte, 40)
+	token[7] = 1
+	for _, client := range []pb.TransactionalKVClient{f.leader, f.follower} {
+		_, err := client.CompareAndSwap(f.ctx, &pb.CompareAndSwapRequest{Key: key, ExpectedCommitTs: ts, ExpectedScopedVersion: token})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		_, err = client.CompareAndSwap(f.ctx, &pb.CompareAndSwapRequest{Key: key, ExpectedScopedVersion: token})
+		require.Error(t, err)
+		_, err = client.CompareAndSwap(f.ctx, &pb.CompareAndSwapRequest{Key: key, ExpectedScopedVersion: token[:39]})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+	got, err := f.leader.Get(f.ctx, &pb.GetRequest{Key: key, NeedCommitTs: true})
+	require.NoError(t, err)
+	require.Equal(t, ts, got.GetCommitTs())
+	require.Empty(t, got.GetScopedVersion())
+}
+
 func TestCompareAndSwapPublicRPC(t *testing.T) {
 	f := newCASRPCFixture(t)
 	for _, tc := range []struct {

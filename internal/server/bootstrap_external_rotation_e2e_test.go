@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net"
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
-	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -120,11 +118,7 @@ func TestBootstrapExternalRotationE2EEncryptedBusinessRestart(t *testing.T) {
 	require.NoError(t, err)
 	node.read(t, "external-rotated-business", "encrypted-external-durable")
 	node.close()
-	plain, err := store.NewPebbleStore(filepath.Join(f.dir, "fsm.db"))
-	require.NoError(t, err)
-	_, err = plain.GetAt(t.Context(), []byte("external-rotated-business"), ^uint64(0))
-	require.ErrorContains(t, err, "no cipher configured")
-	require.NoError(t, plain.Close())
+	requireEncryptedRotationRow(t, f.dir, "external-rotated-business")
 	restarted := f.protected(t)
 	restarted.read(t, "external-rotated-business", "encrypted-external-durable")
 	restarted.read(t, "legacy-key", "original-value")

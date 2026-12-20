@@ -20,10 +20,12 @@ import (
 
 // VersionedValue represents a single committed version in MVCC storage.
 type VersionedValue struct {
-	TS        uint64
-	Value     []byte
-	Tombstone bool
-	ExpireAt  uint64 // HLC timestamp; 0 means no TTL
+	// ScopedVersion is attached by the routing layer only, never persisted.
+	ScopedVersion []byte `json:"-"`
+	TS            uint64
+	Value         []byte
+	Tombstone     bool
+	ExpireAt      uint64 // HLC timestamp; 0 means no TTL
 }
 
 const (

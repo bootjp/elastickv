@@ -13,7 +13,7 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-var migrationVersionIdentityKey = []byte("migration-version-identity")
+var migrationVersionIdentityKey = []byte(store.MigrationVersionIdentityMarkerKey)
 var migrationVersionIdentityValue = []byte{1}
 
 // EncodeMigrationVersionIdentityActivation fixes ownership before issuing tokens.
@@ -40,7 +40,7 @@ func MigrationVersionIdentityEnabled(ctx context.Context, st store.MVCCStore) (b
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
-	if !bytes.Equal(value, migrationVersionIdentityValue) {
+	if !store.ValidMigrationVersionIdentityMarker(value) {
 		return false, errors.New("invalid migration version identity marker")
 	}
 	return true, nil

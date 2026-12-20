@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -194,7 +195,7 @@ func WithRouteActivationAuthorizer(authorize RouteActivationAuthorizer) FSMOptio
 type routeActivationStore interface {
 	store.RaftControlMetadataStore
 	store.MVCCActivationStore
-	store.MigrationDrainInventoryStore
+	store.RouteActivationStore
 	durableBootstrapIndex
 }
 
@@ -206,45 +207,92 @@ func (f *kvFSM) applyRouteScopedMigrationActivation(ctx context.Context, data []
 		return haltErr(errors.Mark(errors.WithStack(ErrMVCCActivationUnauthorized), ErrRaftEntryApply))
 	}
 	err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
-		if err := f.verifyRouteActivation(ctx, data); err != nil {
+		cmd, err := DecodeRouteScopedMigrationActivation(data)
+		if err != nil {
 			return err
 		}
-		// Never persist progress without a durable reader and replay floor.
-		return errRouteActivationDisabled
+		return f.stageRouteActivation(ctx, data, cmd)
 	})
 	if err == nil {
-		err = errRouteActivationDisabled
+		return nil
 	}
 	return haltErr(errors.Mark(err, ErrRaftEntryApply))
 }
 
-// verifyRouteActivation checks a committed frame inside its indexed apply
-// callback. This is not a grant to promote data or to publish a reader floor.
-func (f *kvFSM) verifyRouteActivation(ctx context.Context, data []byte) error {
-	cmd, err := DecodeRouteScopedMigrationActivation(data)
-	if err != nil {
-		return err
-	}
+func (f *kvFSM) stageRouteActivation(ctx context.Context, data []byte, cmd RouteScopedMigrationActivation) error {
 	actual := f.pendingNativeConfiguration
-	if f.routeActivationAuthorizer == nil || !f.matchesRouteActivationEntry(cmd, data) {
+	if !f.matchesRouteActivationEntry(cmd, data) {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	st, ok := f.store.(routeActivationStore)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
+	if handled, err := f.replayRouteActivation(ctx, st); err != nil || handled {
+		return err
+	}
+	if f.routeActivationAuthorizer == nil {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
 	logical, err := f.routeActivationCut(ctx, st, *actual)
 	if err != nil {
 		return err
 	}
-	attempt, err := st.VerifiedMigrationDrainAttempt(ctx, f.pendingApplyIdx, cmd.DrainFence)
-	if err != nil {
-		return errors.Wrap(err, "verify migration drain attempt")
-	}
-	if cmd.Attempt != attempt || cmd.LogicalActivation != logical {
+	if cmd.LogicalActivation != logical {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
-	return f.routeActivationAuthorizer(cmd, *actual, attempt, logical)
+	entry := f.pendingApplyIdentity
+	record := store.RouteActivationRecord{
+		Entry: store.MVCCActivation{Group: cmd.Group, Lineage: cmd.Lineage, ConfigurationIndex: actual.Index,
+			Index: entry.Index, Term: entry.Term, EntryDigest: entry.Digest},
+		Logical: logical, Attempt: cmd.Attempt,
+	}
+	return errors.WithStack(st.StageRouteActivation(ctx, record, cmd.DrainFence, func(attempt [32]byte) error {
+		return f.verifyRouteActivationApproval(cmd, *actual, attempt, logical)
+	}))
+}
+
+func (f *kvFSM) verifyRouteActivationApproval(cmd RouteScopedMigrationActivation, actual raftengine.NativeConfiguration, attempt [32]byte, logical store.MVCCActivation) error {
+	if attempt != cmd.Attempt {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
+	}
+	if err := f.routeActivationAuthorizer(cmd, actual, attempt, logical); err != nil {
+		return err
+	}
+	if !f.commitTSFenceEnabled.Load() {
+		return errRouteActivationDisabled
+	}
+	return nil
+}
+
+func (f *kvFSM) replayRouteActivation(ctx context.Context, st routeActivationStore) (bool, error) {
+	record, err := store.ReadRouteActivationRecord(ctx, st)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil || !routeActivationReplayMatches(f.pendingApplyIdentity, record.Entry) {
+		return true, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	applied, known, err := st.LastAppliedIndex()
+	if err != nil || !known || applied < record.Entry.Index {
+		return true, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	policy, err := readAppliedBootstrapPolicy(ctx, st, f.NativeGroupIdentity(), applied)
+	if err != nil || policy.Version != raftbootstrap.PolicyRouteVersion {
+		return true, errors.Join(ErrMVCCActivationUnauthorized, err)
+	}
+	_, err = store.StageRaftEntryProgress(ctx, f.pendingApplyIdx)
+	return true, errors.WithStack(err)
+}
+
+func routeActivationReplayMatches(entry raftengine.AppliedEntryIdentity, original store.MVCCActivation) bool {
+	if entry.Digest != original.EntryDigest || entry.Index < original.Index {
+		return false
+	}
+	if entry.Index == original.Index {
+		return entry.Term == original.Term
+	}
+	return entry.Term >= original.Term
 }
 
 func (f *kvFSM) matchesRouteActivationEntry(cmd RouteScopedMigrationActivation, data []byte) bool {

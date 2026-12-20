@@ -158,7 +158,7 @@ func validGuardedCatalogCommitHeader(request *pb.Request) bool {
 
 func guardedCatalogMutationOptionsValid(mutation *pb.Mutation) bool {
 	return len(mutation.ProtoReflect().GetUnknown()) == 0 && mutation.CommitTsValueOffset == 0 &&
-		!mutation.RequireAbsent && mutation.ExpectedCommitTs == 0
+		!mutation.RequireAbsent && !usesCAS(mutation)
 }
 
 func validateGuardedCatalogMutation(mutation *pb.Mutation) error {
