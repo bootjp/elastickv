@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -344,11 +345,7 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	_, _, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
 		hold, insufficient, sourceNode.domain.OperationAdmission)
 	require.ErrorIs(t, err, store.ErrInvalidExportBudget)
-	wrongHold := hold
-	wrongHold.Source.Lineage[0] ^= 1
-	_, _, err = producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
-		wrongHold, ceiling, sourceNode.domain.OperationAdmission)
-	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	checkV4SourceRejectsTargetHolds(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, source, hold, ceiling)
 	prepared, plan, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark,
 		hold, ceiling, sourceNode.domain.OperationAdmission)
 	require.NoError(t, err)
@@ -483,7 +480,7 @@ func testV4TransferRPC(t *testing.T, source, target *enablementProtectedNode, cu
 		return cut, bracket.opening, checkpoint, err
 	}
 	targetInternal := nativeV4HistoryTestInternal(target.runtime)
-	client := nativeV4TransferClient(t, ctx, target.runtime.BootstrapPeerConfig,
+	client := nativeV4TransferClient(t, ctx, source.runtime.BootstrapPeerConfig, target.runtime.BootstrapPeerConfig,
 		adapter.NewMigrationV4Receiver(targetInternal, target.domain.OperationAdmission, resolve))
 	for _, bracket := range brackets {
 		transferNativeV4Bracket(t, ctx, source, sourceInternal, client, cut, prepared, bracket)
@@ -504,20 +501,38 @@ func transferNativeV4Bracket(t *testing.T, ctx context.Context, source *enableme
 	require.Equal(t, sha256.Sum256(bracket.seal), ack)
 }
 
-func nativeV4TransferClient(t *testing.T, ctx context.Context, peerConfig *clusterbootstrap.BootstrapPeerConfig,
+func nativeV4TransferClient(t *testing.T, ctx context.Context, source, target *clusterbootstrap.BootstrapPeerConfig,
 	receiver pb.MigrationV4Server,
 ) pb.MigrationV4Client {
 	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(peerConfig.ServerTLS)), adapter.MigrationV4CodecOption(false))
+	require.NotEqual(t, source.Local.Key, target.Local.Key)
+	serverTLS := target.ServerTLS.Clone()
+	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	serverTLS.ClientCAs = source.ClientTLS.RootCAs
+	serverTLS.VerifyConnection = nativeV4TransferPin(source.Local.Key)
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)), adapter.MigrationV4CodecOption(false))
 	t.Cleanup(server.Stop)
 	pb.RegisterMigrationV4Server(server, receiver)
 	go func() { _ = server.Serve(listener) }()
-	client, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(peerConfig.ClientTLS)))
+	clientTLS := source.ClientTLS.Clone()
+	clientTLS.RootCAs = target.ClientTLS.RootCAs
+	clientTLS.VerifyConnection = nativeV4TransferPin(target.Local.Key)
+	client, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	return pb.NewMigrationV4Client(client)
+}
+
+func nativeV4TransferPin(want [32]byte) func(tls.ConnectionState) error {
+	return func(state tls.ConnectionState) error {
+		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
+			sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != want {
+			return status.Error(codes.Unauthenticated, "unexpected V4 transfer peer")
+		}
+		return nil
+	}
 }
 
 func testV4CatalogCommit(t *testing.T, source, target *enablementProtectedNode, cut distribution.MigrationCut,
@@ -682,6 +697,22 @@ func testV4SourceRejectsInsufficientExportCapacity(t *testing.T, ctx context.Con
 	invalid.TargetBrackets[0].Generation = store.GenerationCapacity{}
 	_, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark, invalid, admission)
 	require.ErrorIs(t, err, store.ErrInvalidExportBudget)
+}
+
+func checkV4SourceRejectsTargetHolds(t *testing.T, ctx context.Context, producer *adapter.Internal, admission kv.OperationAdmission,
+	cut distribution.MigrationCut, source kv.V4SourcePreparation, hold store.MVCCHistoryHold, ceiling kv.V4TargetBracket,
+) {
+	t.Helper()
+	wrongLineage := hold
+	wrongLineage.Source.Lineage[0] ^= 1
+	_, _, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark, wrongLineage, ceiling, admission)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	for _, activation := range []uint64{0, hold.ConfigurationIndex, hold.PrepareIndex} {
+		invalid := hold
+		invalid.Source.Index = activation
+		_, _, err := producer.PrepareV4MigrationSourceWithCapacity(ctx, cut, source.TargetWatermark, invalid, ceiling, admission)
+		require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	}
 }
 
 func nativeTestSourcePlan(t *testing.T, brackets []kv.V4TargetBracket, terminal store.V4ControlCapacity) kv.V4SourceExportPlan {

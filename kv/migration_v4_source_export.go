@@ -162,7 +162,7 @@ func checkV4SourceExportBindingForPlan(command V4SourcePrepareCommand, source V4
 	targetIdentity := raftbootstrap.Identity{Cluster: command.Witness.Cluster, Group: cut.TargetGroup}
 	if err != nil || !validV4SourcePreparation(source, cut.JobID) || source.CutEntry.Index == 0 ||
 		command.TargetWatermark != source.TargetWatermark || reservation != source.Reservation ||
-		!validMigrationHistoryPayloadHold(target, true) ||
+		!validMigrationHistoryPayloadHold(target, true) || target.Source.Index <= target.ConfigurationIndex ||
 		!v4SourcePrepareHoldMatches(target, cut, targetIdentity, target.Source.Index, target.ConfigurationIndex, reservation) {
 		return errors.Join(store.ErrMigrationOwnership, err)
 	}
