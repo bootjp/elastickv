@@ -46,10 +46,11 @@ verifies the source non-owner and reads the transferred version through the
 target generation. The fixture supplies the protected
 participant resolution and catalog controller. The production split RPC still
 uses the legacy workflow. The authenticated AbandonSplitJob RPC can commit
-a V4 ABORT for an existing protected reservation. The existing runner replays
-that decision to participants for which it hosts the Raft leader. The node can
-read its catalog replica at a protected Recovery ReadIndex when the catalog
-leader is elsewhere. A participant records the ABORT with the rollback, releases its
+a V4 ABORT for an existing protected reservation. On each tick the existing
+runner scans bounded pages of ABORT and COMMIT decisions and replays them to
+participants for which it hosts the Raft leader. The node can read its catalog
+replica at a protected Recovery ReadIndex when the catalog leader is elsewhere.
+A participant records the ABORT with the rollback, releases its
 history hold, and retires only that job's private staging and capacity. The
 two participants each earmark space for the terminal receipt when they
 acquire their history holds. Full PREPARE exchanges the earmark for the

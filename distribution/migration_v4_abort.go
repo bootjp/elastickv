@@ -62,6 +62,22 @@ func (s *CatalogStore) MigrationAbortAt(ctx context.Context, id, ts uint64) (Mig
 // ScanMigrationAbortsAt reads one bounded page of explicit decisions in job
 // order. Its cursor is the last observed job ID and can be reset on restart.
 func (s *CatalogStore) ScanMigrationAbortsAt(ctx context.Context, ts, after uint64) ([]MigrationAbort, error) {
+	rows, err := s.scanV4TerminalRows(ctx, catalogV4AbortPrefix, ts, after)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MigrationAbort, 0, len(rows))
+	for _, row := range rows {
+		abort, found, err := s.MigrationAbortAt(ctx, binary.BigEndian.Uint64(row.Key[len(catalogV4AbortPrefix):]), ts)
+		if err != nil || !found {
+			return nil, errors.Join(ErrMigrationDecision, err)
+		}
+		out = append(out, abort)
+	}
+	return out, nil
+}
+
+func (s *CatalogStore) scanV4TerminalRows(ctx context.Context, prefix string, ts, after uint64) ([]*store.KVPair, error) {
 	if ts == 0 {
 		return nil, ErrMigrationDecision
 	}
@@ -69,23 +85,18 @@ func (s *CatalogStore) ScanMigrationAbortsAt(ctx context.Context, ts, after uint
 		return nil, nil
 	}
 	const pageSize = 8
-	prefix := []byte(catalogV4AbortPrefix)
-	rows, err := s.store.ScanAt(ctx, migrationAbortKey(after+1), prefixScanEnd(prefix), pageSize, ts)
+	keyPrefix := []byte(prefix)
+	start := binary.BigEndian.AppendUint64(bytes.Clone(keyPrefix), after+1)
+	rows, err := s.store.ScanAt(ctx, start, prefixScanEnd(keyPrefix), pageSize, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	out := make([]MigrationAbort, 0, len(rows))
 	for _, row := range rows {
-		if len(row.Key) != len(prefix)+binary.Size(uint64(0)) || !bytes.HasPrefix(row.Key, prefix) {
+		if len(row.Key) != len(keyPrefix)+binary.Size(uint64(0)) || !bytes.HasPrefix(row.Key, keyPrefix) {
 			return nil, ErrMigrationDecision
 		}
-		abort, found, err := s.MigrationAbortAt(ctx, binary.BigEndian.Uint64(row.Key[len(prefix):]), ts)
-		if err != nil || !found {
-			return nil, errors.Join(ErrMigrationDecision, err)
-		}
-		out = append(out, abort)
 	}
-	return out, nil
+	return rows, nil
 }
 
 // BuildMigrationAbortAt restores the original owner and records ABORT in

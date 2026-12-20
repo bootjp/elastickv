@@ -38,8 +38,10 @@ type MigrationDecision struct {
 	Exports       []MigrationSeal
 }
 
+const catalogV4DecisionPrefix = catalogMetaPrefix + "v4/decision/"
+
 func decisionKey(id uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte(catalogMetaPrefix+"v4/decision/"), id)
+	return binary.BigEndian.AppendUint64([]byte(catalogV4DecisionPrefix), id)
 }
 
 func reservationKey(id uint64) []byte {
@@ -191,6 +193,24 @@ func (s *CatalogStore) MigrationDecisionAt(ctx context.Context, id, ts uint64) (
 		return MigrationDecision{}, false, errors.Wrap(err, "read V4 decision")
 	}
 	return decodeDecision(id, raw)
+}
+
+// ScanMigrationCommitsAt returns one page of applied COMMITs in job order.
+func (s *CatalogStore) ScanMigrationCommitsAt(ctx context.Context, ts, after uint64) ([]MigrationDecision, error) {
+	rows, err := s.scanV4TerminalRows(ctx, catalogV4DecisionPrefix, ts, after)
+	if err != nil {
+		return nil, err
+	}
+	decisions := make([]MigrationDecision, 0, len(rows))
+	for _, row := range rows {
+		id := binary.BigEndian.Uint64(row.Key[len(catalogV4DecisionPrefix):])
+		decision, found, err := decodeDecision(id, row.Value)
+		if err != nil || !found {
+			return nil, errors.Join(ErrMigrationDecision, err)
+		}
+		decisions = append(decisions, decision)
+	}
+	return decisions, nil
 }
 
 // StageParticipantCommit is called only after protected apply verifies the

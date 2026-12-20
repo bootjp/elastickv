@@ -476,7 +476,7 @@ func testV4ParticipantAbort(t *testing.T, source, target *enablementProtectedNod
 		adapter.WithDistributionCoordinator(source.coordinate),
 		adapter.WithFixedCatalogStore(source.runtime.Store),
 		adapter.WithProtectedSplitRecovery(
-			newProtectedV4AbortRecovery(source.runtime, catalog, []*clusterbootstrap.GroupRuntime{source.runtime, target.runtime}),
+			newProtectedV4Recovery(source.runtime, catalog, []*clusterbootstrap.GroupRuntime{source.runtime, target.runtime}),
 			newProtectedV4Abandon(source.runtime, catalog, routes, source.coordinate),
 		),
 	)
@@ -787,8 +787,19 @@ func testV4OwnershipPublication(t *testing.T, source, target *enablementProtecte
 	_, err := lookup(ctx, target.runtime.Store, route.GroupID, route.RouteID, key, end)
 	require.ErrorIs(t, err, kv.ErrRouteCutoverPending)
 	testV4RejectsWrongDecisions(t, ctx, src, dst, source.domain.OperationAdmission, target.domain.OperationAdmission, decision)
-	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
-	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
+	catalog := distribution.NewCatalogStore(source.runtime.Store)
+	runner := adapter.NewDistributionServer(distribution.NewEngine(), catalog,
+		adapter.WithFixedCatalogStore(source.runtime.Store),
+		adapter.WithProtectedSplitRecovery(newProtectedV4Recovery(source.runtime, catalog,
+			[]*clusterbootstrap.GroupRuntime{source.runtime, target.runtime}), nil),
+	)
+	require.NoError(t, runner.RunSplitJobRunnerOnce(ctx))
+	for _, node := range []*enablementProtectedNode{source, target} {
+		meta := testutil.RequireType[store.RaftControlMetadataStore](t, node.runtime.Store)
+		got, err := distribution.ParticipantCommit(ctx, meta, decision.Cut.JobID)
+		require.NoError(t, err, "the production runner must publish the participant COMMIT")
+		require.Equal(t, decision, got)
+	}
 	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
 	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
 	resolve := protectedV4AbortResolver(source.runtime)

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"reflect"
 	"sync"
+	"time"
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
@@ -19,7 +21,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func newProtectedV4AbortRecovery(root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
+const protectedV4RecoveryTickTimeout = 6 * time.Second
+const protectedV4RecoveryReadTimeout = 2 * time.Second
+
+func newProtectedV4Recovery(root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
 	runtimes []*clusterbootstrap.GroupRuntime,
 ) func(context.Context) error {
 	if root.BootstrapDomain == nil {
@@ -31,33 +36,29 @@ func newProtectedV4AbortRecovery(root *clusterbootstrap.GroupRuntime, catalog *d
 			groups[rt.Spec.ID] = rt
 		}
 	}
-	var cursor uint64
+	var abortCursor, commitCursor uint64
 	var serial sync.Mutex
 	return func(ctx context.Context) error {
 		serial.Lock()
 		defer serial.Unlock()
-		if !hasLocalV4AbortParticipant(groups) {
+		if !hasLocalV4Participant(groups) {
 			return nil
 		}
-		decisions, err := readProtectedV4AbortPage(ctx, root, catalog, cursor)
-		if err != nil {
-			return err
+		ctx, cancel := context.WithTimeout(ctx, protectedV4RecoveryTickTimeout)
+		defer cancel()
+		aborts, err := readProtectedV4AbortPage(ctx, root, catalog, abortCursor)
+		if err == nil {
+			abortCursor, err = recoverV4AbortPage(ctx, root, groups, aborts)
 		}
-		if len(decisions) == 0 {
-			cursor = 0
-			return nil
+		commits, readErr := readProtectedV4CommitPage(ctx, root, catalog, commitCursor)
+		if readErr == nil {
+			commitCursor, readErr = recoverV4CommitPage(ctx, root, catalog, groups, commits)
 		}
-		var result error
-		for _, abort := range decisions {
-			result = errors.Join(result, recoverLocalV4Abort(ctx, root, groups[abort.Cut.Source.GroupID], abort))
-			result = errors.Join(result, recoverLocalV4Abort(ctx, root, groups[abort.Cut.TargetGroup], abort))
-			cursor = abort.Cut.JobID
-		}
-		return result
+		return errors.Join(err, readErr)
 	}
 }
 
-func hasLocalV4AbortParticipant(groups map[uint64]*clusterbootstrap.GroupRuntime) bool {
+func hasLocalV4Participant(groups map[uint64]*clusterbootstrap.GroupRuntime) bool {
 	for _, rt := range groups {
 		if engine := rt.SnapshotEngine(); engine != nil && engine.State() == raftengine.StateLeader {
 			return true
@@ -66,10 +67,36 @@ func hasLocalV4AbortParticipant(groups map[uint64]*clusterbootstrap.GroupRuntime
 	return false
 }
 
+func recoverV4AbortPage(ctx context.Context, root *clusterbootstrap.GroupRuntime,
+	groups map[uint64]*clusterbootstrap.GroupRuntime, decisions []distribution.MigrationAbort,
+) (uint64, error) {
+	var cursor uint64
+	var result error
+	for _, abort := range decisions {
+		result = errors.Join(result, recoverLocalV4Abort(ctx, root, groups[abort.Cut.Source.GroupID], abort))
+		result = errors.Join(result, recoverLocalV4Abort(ctx, root, groups[abort.Cut.TargetGroup], abort))
+		cursor = abort.Cut.JobID
+	}
+	return cursor, result
+}
+
+func recoverV4CommitPage(ctx context.Context, root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
+	groups map[uint64]*clusterbootstrap.GroupRuntime, decisions []distribution.MigrationDecision,
+) (uint64, error) {
+	var cursor uint64
+	var result error
+	for _, commit := range decisions {
+		result = errors.Join(result, recoverLocalV4Commit(ctx, root, groups[commit.Cut.Source.GroupID], catalog, commit))
+		result = errors.Join(result, recoverLocalV4Commit(ctx, root, groups[commit.Cut.TargetGroup], catalog, commit))
+		cursor = commit.Cut.JobID
+	}
+	return cursor, result
+}
+
 func readProtectedV4AbortPage(ctx context.Context, root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
 	cursor uint64,
 ) ([]distribution.MigrationAbort, error) {
-	owned, finish, at, err := beginProtectedV4AbortRead(ctx, root)
+	owned, finish, at, err := beginProtectedV4RecoveryRead(ctx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -80,10 +107,24 @@ func readProtectedV4AbortPage(ctx context.Context, root *clusterbootstrap.GroupR
 	return page, nil
 }
 
+func readProtectedV4CommitPage(ctx context.Context, root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
+	cursor uint64,
+) ([]distribution.MigrationDecision, error) {
+	owned, finish, at, err := beginProtectedV4RecoveryRead(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	page, err := catalog.ScanMigrationCommitsAt(owned, at, cursor)
+	if err := finish(err); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return page, nil
+}
+
 // Each production node hosts a catalog replica. Its native Recovery barrier
 // makes the immutable decision available even when another node leads catalog
 // Raft. Public business reads still require catalog leadership.
-func beginProtectedV4AbortRead(ctx context.Context, root *clusterbootstrap.GroupRuntime) (context.Context, func(error) error, uint64, error) {
+func beginProtectedV4RecoveryRead(ctx context.Context, root *clusterbootstrap.GroupRuntime) (context.Context, func(error) error, uint64, error) {
 	engine := root.SnapshotEngine()
 	reader, ok := engine.(bootstrapRecoveryReader)
 	if !ok {
@@ -93,7 +134,10 @@ func beginProtectedV4AbortRead(ctx context.Context, root *clusterbootstrap.Group
 	if err != nil {
 		return nil, nil, 0, errors.WithStack(err)
 	}
-	if _, err := reader.RecoveryLinearizableRead(owned); err != nil {
+	read, cancel := context.WithTimeout(owned, protectedV4RecoveryReadTimeout)
+	_, err = reader.RecoveryLinearizableRead(read)
+	cancel()
+	if err != nil {
 		return nil, nil, 0, errors.Join(err, finish(err))
 	}
 	if root.SnapshotEngine() != engine {
@@ -104,16 +148,9 @@ func beginProtectedV4AbortRead(ctx context.Context, root *clusterbootstrap.Group
 }
 
 func recoverLocalV4Abort(ctx context.Context, root, rt *clusterbootstrap.GroupRuntime, abort distribution.MigrationAbort) error {
-	if rt == nil {
-		return nil
-	}
-	engine := rt.SnapshotEngine()
-	if engine == nil || engine.State() != raftengine.StateLeader {
-		return nil
-	}
-	meta, ok := rt.Store.(store.RaftControlMetadataStore)
-	if !ok {
-		return errors.WithStack(store.ErrNotSupported)
+	participant, meta, err := localV4Leader(rt)
+	if err != nil || participant == nil {
+		return err
 	}
 	// A published local receipt and its cleanup are one indexed write.
 	// The catalog decision is immutable, so an existing receipt can skip Raft.
@@ -128,16 +165,66 @@ func recoverLocalV4Abort(ctx context.Context, root, rt *clusterbootstrap.GroupRu
 		}
 		return nil
 	}
+	return errors.WithStack(participant.PublishV4Abort(ctx, abort.Cut.JobID, protectedV4AbortResolver(root), rt.BootstrapDomain.OperationAdmission))
+}
+
+func localV4Leader(rt *clusterbootstrap.GroupRuntime) (*adapter.Internal, store.RaftControlMetadataStore, error) {
+	if rt == nil {
+		return nil, nil, nil
+	}
+	engine := rt.SnapshotEngine()
+	if engine == nil || engine.State() != raftengine.StateLeader {
+		return nil, nil, nil
+	}
+	meta, ok := rt.Store.(store.RaftControlMetadataStore)
+	if !ok {
+		return nil, nil, errors.WithStack(store.ErrNotSupported)
+	}
 	participant := adapter.NewInternalWithEngine(nil, engine, nil, nil,
 		adapter.WithInternalStore(rt.Store), adapter.WithInternalMigrationProposer(engine),
 		adapter.WithInternalMigrationExportRouting(rt.Spec.ID, nil))
-	return errors.WithStack(participant.PublishV4Abort(ctx, abort.Cut.JobID, protectedV4AbortResolver(root), rt.BootstrapDomain.OperationAdmission))
+	return participant, meta, nil
+}
+
+func recoverLocalV4Commit(ctx context.Context, root, rt *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
+	commit distribution.MigrationDecision,
+) error {
+	participant, meta, err := localV4Leader(rt)
+	if err != nil || participant == nil {
+		return err
+	}
+	prior, err := distribution.ParticipantCommit(ctx, meta, commit.Cut.JobID)
+	if !errors.Is(err, store.ErrKeyNotFound) {
+		if err != nil || !reflect.DeepEqual(prior, commit) {
+			return errors.Join(store.ErrMigrationOwnership, err)
+		}
+		// The receipt and ownership publication are one indexed write.
+		return nil
+	}
+	if err := verifyV4CommitForRecovery(ctx, root, catalog, commit); err != nil {
+		return err
+	}
+	return errors.WithStack(participant.PublishV4Ownership(ctx, commit, rt.BootstrapDomain.OperationAdmission))
+}
+
+func verifyV4CommitForRecovery(ctx context.Context, root *clusterbootstrap.GroupRuntime, catalog *distribution.CatalogStore,
+	commit distribution.MigrationDecision,
+) error {
+	owned, finish, at, err := beginProtectedV4RecoveryRead(ctx, root)
+	if err != nil {
+		return err
+	}
+	_, current, err := catalog.RecoverMigrationAt(owned, commit.Cut.JobID, at)
+	if err == nil && (current == nil || !reflect.DeepEqual(*current, commit)) {
+		err = distribution.ErrMigrationDecision
+	}
+	return errors.WithStack(finish(err))
 }
 
 func protectedV4AbortResolver(root *clusterbootstrap.GroupRuntime) func(context.Context, uint64) (distribution.MigrationAbort, error) {
 	return func(ctx context.Context, job uint64) (distribution.MigrationAbort, error) {
 		var empty distribution.MigrationAbort
-		owned, finish, at, err := beginProtectedV4AbortRead(ctx, root)
+		owned, finish, at, err := beginProtectedV4RecoveryRead(ctx, root)
 		if err != nil {
 			return empty, err
 		}

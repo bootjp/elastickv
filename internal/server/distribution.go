@@ -111,7 +111,7 @@ func startDistributionStartup(in distributionStartupInput) (distributionStartup,
 		adapter.WithDistributionCoordinator(in.coordinate),
 		adapter.WithFixedCatalogStore(catalogRuntime.Store),
 		adapter.WithProtectedSplitRecovery(
-			newProtectedV4AbortRecovery(catalogRuntime, distCatalog, in.runtimes),
+			newProtectedV4Recovery(catalogRuntime, distCatalog, in.runtimes),
 			newProtectedV4Abandon(catalogRuntime, distCatalog, in.cfg.Engine, in.coordinate),
 		),
 		adapter.WithDistributionTimestampAllocator(in.tsoWiring.ServerAllocator),
