@@ -93,7 +93,7 @@ func (s *CatalogStore) BuildMigrationFenceAt(ctx context.Context, ts, version, t
 
 func (s *CatalogStore) buildV4Reservation(ctx context.Context, ts, version, target uint64, active RouteDescriptor) (MigrationCut, []*store.KVPairMutation, error) {
 	id, err := s.NextSplitJobIDAt(ctx, ts)
-	if err != nil || id == math.MaxUint64 {
+	if err != nil || id > store.MaxV4JobID {
 		return MigrationCut{}, nil, errors.Join(ErrMigrationDecision, err)
 	}
 	for _, key := range [][]byte{reservationKey(id), decisionKey(id), migrationAbortKey(id), CatalogSplitJobKey(id)} {
@@ -114,7 +114,7 @@ func (s *CatalogStore) buildV4Reservation(ctx context.Context, ts, version, targ
 }
 
 func (c MigrationCut) validReservation() bool {
-	return c.JobID != 0 && c.Version != 0 && c.Version < math.MaxUint64 &&
+	return c.JobID != 0 && c.JobID <= store.MaxV4JobID && c.Version != 0 && c.Version < math.MaxUint64 &&
 		c.Source.State == RouteStateWriteFenced && !c.Source.StagedVisibilityActive &&
 		validateRouteDescriptor(c.Source) == nil && c.TargetGroup != 0 && c.TargetGroup != c.Source.GroupID
 }

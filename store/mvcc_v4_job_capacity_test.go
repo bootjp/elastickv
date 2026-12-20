@@ -220,3 +220,61 @@ func damageV4TestCapacity(ctx context.Context, s *pebbleStore, increase, decreas
 	}
 	return second.stage(ctx, s, 1, 2)
 }
+
+func TestV4ParticipantAbortReclaimsCapacityOnce(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	const job = 7
+	brackets := []V4BracketCapacity{{Bracket: 1, MaxPages: 2, Control: V4ControlCapacity{Records: 4, Bytes: 512}}}
+	terminal := V4ControlCapacity{Records: 3, Bytes: 512}
+	plan := [32]byte{7}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return StageV4JobCapacity(tx, s, job, plan, brackets, terminal)
+	}))
+	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return StageV4SourcePreparationReceipt(tx, s, job, []byte("prepared"))
+	}))
+	abort := []byte("applied catalog abort")
+	for _, index := range []uint64{3, 4} {
+		require.NoError(t, s.ApplyRaftEntry(ctx, index, func(tx context.Context) error {
+			return StageV4ParticipantAbort(tx, s, job, abort, nil)
+		}))
+	}
+	after, _, err := readV4IsolatedBudget(ctx, s)
+	require.NoError(t, err)
+	expected := newV4ControlBudget()
+	expected.add(len(v4IsolatedBudgetKey), v4ControlBudgetBytes)
+	expected.add(len(v4ParticipantAbortKey(job)), len(abort))
+	require.Equal(t, expected.records, after.records)
+	require.Equal(t, expected.remainingBytes, after.remainingBytes)
+	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 5, func(tx context.Context) error {
+		return StageV4ParticipantAbort(tx, s, job, []byte("different catalog abort"), nil)
+	}), ErrMigrationOwnership)
+	require.ErrorIs(t, CheckV4ParticipantUndecided(ctx, s, job), ErrMigrationOwnership)
+	_, err = ReadV4SourcePreparationReceipt(ctx, s, job)
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	require.NoError(t, s.verifyV4IsolatedCapacity())
+}
+
+func TestV4GenerationQuotaRejectsInflatedRestoredReservation(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	first, second := [32]byte{1}, [32]byte{2}
+	capacity := GenerationCapacity{Rows: 100, Bytes: 4096}
+	charge := generationQuotaCharge(capacity)
+	total := GenerationCapacity{Rows: 2 * charge.Rows, Bytes: 2 * charge.Bytes}
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		for _, digest := range [][32]byte{first, second} {
+			if err := stageV4Metadata(tx, s, v4GenerationKey('r', digest), capacity.encode()); err != nil {
+				return err
+			}
+		}
+		return stageV4Metadata(tx, s, []byte(generationPrefix+"usage"), total.encode())
+	}))
+	require.NoError(t, s.verifyV4GenerationQuota(ctx))
+	capacity.Rows++
+	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return stageV4Metadata(tx, s, v4GenerationKey('r', first), capacity.encode())
+	}))
+	require.ErrorIs(t, s.verifyV4GenerationQuota(ctx), ErrInvalidExportBudget)
+}

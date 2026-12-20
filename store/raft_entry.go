@@ -80,6 +80,7 @@ type raftEntryScope struct {
 	drainPublication       bool
 	v4ParticipantDecision  *MigrationOwnershipState
 	v4ParticipantOwnership *v4ParticipantOwnershipClear
+	v4AbortedReadinessJob  uint64
 	closed                 bool
 	store                  *pebbleStore
 	db                     *pebble.DB
@@ -339,6 +340,9 @@ func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS u
 	if clear := scope.v4ParticipantOwnership; clear != nil {
 		s.migrationAdmission = buildMigrationServingAdmission(clear.ownership, clear.partitions)
 		s.migrationReadinessCache = upsertReadinessCacheWithoutJob(s.migrationReadinessCache, clear.job)
+	}
+	if job := scope.v4AbortedReadinessJob; job != 0 {
+		s.migrationReadinessCache = upsertReadinessCacheWithoutJob(s.migrationReadinessCache, job)
 	}
 	for _, state := range scope.readiness {
 		s.migrationReadinessCache = upsertTargetStagedReadinessStateCache(s.migrationReadinessCache, state)

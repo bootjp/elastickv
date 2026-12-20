@@ -149,7 +149,7 @@ func (i *Internal) v4SourcePreparationCommand(ctx context.Context, st v4HistoryS
 	if err != nil {
 		return empty, err
 	}
-	return kv.V4SourcePrepareCommand{Cut: cut, Witness: witness, Term: term, TargetWatermark: targetWatermark}, nil
+	return kv.V4SourcePrepareCommand{Cut: cut, Witness: witness, Term: term, TargetWatermark: targetWatermark, ReserveAbort: true}, nil
 }
 
 func (i *Internal) commitV4SourceCheckpoint(ctx context.Context, st v4HistoryStore, proposer raftengine.TermFencedProposer,

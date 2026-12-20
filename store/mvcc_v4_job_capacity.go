@@ -283,6 +283,11 @@ func countV4UpgradeRange(ctx context.Context, sc *raftEntryScope, b *v4ControlBu
 }
 
 func v4JobAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64, allowMissing bool, measuredCredit int64) (v4ControlBudget, error) {
+	if job != 0 {
+		if _, err := readV4Metadata(ctx, st, v4ParticipantAbortKey(job)); !errors.Is(err, ErrKeyNotFound) {
+			return v4ControlBudget{}, errors.Join(ErrMigrationOwnership, err)
+		}
+	}
 	main, err := readV4JobCapacity(ctx, st, job, 0)
 	if errors.Is(err, ErrKeyNotFound) {
 		prefix := binary.BigEndian.AppendUint64([]byte(v4JobBudgetPrefix), job)

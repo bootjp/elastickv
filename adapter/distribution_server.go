@@ -41,6 +41,7 @@ type DistributionServer struct {
 	readBlocked                 func() bool
 	migrationCapabilityGate     SplitMigrationCapabilityGate
 	splitJobRunnerReady         bool
+	protectedSplitRecovery      func(context.Context) error
 	splitJobRunnerContexts      map[*splitJobRunnerRun]struct{}
 	splitJobRunnerReadinessGate SplitMigrationCapabilityGate
 	splitPromotionClientFactory SplitPromotionClientFactory
@@ -173,6 +174,12 @@ func WithDistributionReadGate(blocked func() bool) DistributionServerOption {
 	return func(s *DistributionServer) {
 		s.readBlocked = blocked
 	}
+}
+
+// WithProtectedSplitRecovery allows the existing runner to reconcile already
+// committed protected decisions while ordinary ownership writes are blocked.
+func WithProtectedSplitRecovery(recover func(context.Context) error) DistributionServerOption {
+	return func(s *DistributionServer) { s.protectedSplitRecovery = recover }
 }
 
 // WithFixedCatalogStore supplies the replicated CAS marker for early split
@@ -412,6 +419,9 @@ func (s *DistributionServer) runSplitJobRunnerOnce(ctx context.Context) (bool, e
 	}
 	if err := allowOwnershipChange(ctx, s.fixedCatalogStore); err != nil {
 		if status.Code(err) == codes.FailedPrecondition {
+			if s.protectedSplitRecovery != nil {
+				return false, s.protectedSplitRecovery(ctx)
+			}
 			return false, nil
 		}
 		return false, err

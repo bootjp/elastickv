@@ -44,10 +44,13 @@ TLS RPC into the target Raft log and commits the catalog route change. It
 restarts the target between catalog COMMIT and local publication, then
 verifies the source non-owner and reads the transferred version through the
 target generation. The fixture supplies the protected
-participant resolution and catalog controller. The production split RPC
-still uses the legacy workflow. Enabling protected splits requires wiring
-the runner and runtime peer authorization, and completing terminal cleanup
-and ABORT recovery.
+participant resolution and catalog controller. The production split RPC still uses the legacy workflow. The existing runner
+can replay a committed V4 ABORT to participants for which it hosts the Raft
+leader. A participant records the ABORT with the rollback, releases its
+history hold, and retires only that job's private staging and capacity. The
+source earmarks space for the terminal receipt before fencing. Remote
+participant dispatch still requires protected RPC authorization and runtime
+wiring before enabling V4 splits.
 
 ## Invariants
 

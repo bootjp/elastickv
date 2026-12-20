@@ -20,14 +20,13 @@ const v4OwnershipFrame = "\xf4V4O"
 // catalog barrier. The participant rechecks its own preparation locally.
 type V4OwnershipCommand struct {
 	Decision distribution.MigrationDecision
+	Abort    *distribution.MigrationAbort `json:",omitempty"`
 	Witness  raftbootstrap.Witness
 	Term     uint64
 }
 
 func MarshalV4Ownership(c V4OwnershipCommand) ([]byte, error) {
-	d := c.Decision
-	if c.Term == 0 || d.CommitVersion <= d.Cut.Version ||
-		(c.Witness.Group != d.Cut.Source.GroupID && c.Witness.Group != d.Cut.TargetGroup) {
+	if !c.valid() {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
 	raw, err := json.Marshal(c)
@@ -35,6 +34,22 @@ func MarshalV4Ownership(c V4OwnershipCommand) ([]byte, error) {
 		return nil, errors.Join(ErrInvalidRequest, err)
 	}
 	return append([]byte(v4OwnershipFrame), raw...), nil
+}
+
+func (c V4OwnershipCommand) valid() bool {
+	if c.Term == 0 {
+		return false
+	}
+	d := c.Decision
+	if c.Abort != nil {
+		return d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
+			c.Abort.Version > c.Abort.Cut.Version && c.matchesParticipant(c.Abort.Cut)
+	}
+	return d.CommitVersion > d.Cut.Version && c.matchesParticipant(d.Cut)
+}
+
+func (c V4OwnershipCommand) matchesParticipant(cut distribution.MigrationCut) bool {
+	return c.Witness.Group == cut.Source.GroupID || c.Witness.Group == cut.TargetGroup
 }
 
 func decodeV4Ownership(raw []byte) (V4OwnershipCommand, error) {
@@ -86,6 +101,9 @@ func (f *kvFSM) stageV4Ownership(ctx context.Context, st v4OwnershipStore, c V4O
 	replay, err := store.StageRaftEntryProgress(ctx, entry.Index)
 	if err != nil {
 		return errors.WithStack(err)
+	}
+	if c.Abort != nil {
+		return f.stageV4Abort(ctx, st, c, replay)
 	}
 	if err := c.Decision.ValidatePublished(); err != nil {
 		return errors.Join(store.ErrMigrationOwnership, err)

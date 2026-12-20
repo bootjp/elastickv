@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 
@@ -32,7 +33,11 @@ func decodeCapacity(b []byte) (GenerationCapacity, error) {
 }
 
 func (t *MigrationV4Transfer) generationKey(kind byte) []byte {
-	return append(append([]byte(generationPrefix), kind), t.job.headerDigest[:]...)
+	return v4GenerationKey(kind, t.job.headerDigest)
+}
+
+func v4GenerationKey(kind byte, header [sha256.Size]byte) []byte {
+	return append(append([]byte(generationPrefix), kind), header[:]...)
 }
 
 func (t *MigrationV4Transfer) generationScope() error {
@@ -107,13 +112,52 @@ func (t *MigrationV4Transfer) chargeGeneration(c GenerationCapacity) error {
 	if _, err := decodeCapacity(c.encode()); err != nil {
 		return err
 	}
-	const overheadRows = 2
-	overhead := uint64(overheadRows*(len(t.generationKey('p'))+v4ControlFieldPairBytes) + len(c.encode()) + generationProgressSize)
-	total := GenerationCapacity{Rows: used.Rows + c.Rows + overheadRows, Bytes: used.Bytes + c.Bytes + overhead}
+	charge := generationQuotaCharge(c)
+	total := GenerationCapacity{Rows: used.Rows + charge.Rows, Bytes: used.Bytes + charge.Bytes}
 	if _, err := decodeCapacity(total.encode()); err != nil {
 		return err
 	}
 	return stageV4Metadata(t.ctx, t.st, key, total.encode())
+}
+
+// Restore checks the generation ledger separately from the control ledger.
+// An inconsistent reservation must never be used to refund another bracket's
+// capacity. Only the reservation records are visited, without reading rows.
+func (s *pebbleStore) verifyV4GenerationQuota(ctx context.Context) error {
+	raw, err := readV4Metadata(ctx, s, []byte(generationPrefix+"usage"))
+	var want GenerationCapacity
+	if err == nil {
+		want, err = decodeCapacity(raw)
+	}
+	if err != nil && !errors.Is(err, ErrKeyNotFound) {
+		return err
+	}
+	var measured GenerationCapacity
+	budget := newV4ControlBudget()
+	err = s.measureV4CapacityRange(generationPrefix+"r", &budget, func(key, value []byte) error {
+		room, err := decodeCapacity(value)
+		if err != nil || len(key) != sha256.Size {
+			return errors.Join(ErrInvalidExportBudget, err)
+		}
+		charge := generationQuotaCharge(room)
+		measured.Rows += charge.Rows
+		measured.Bytes += charge.Bytes
+		if measured.Rows > want.Rows || measured.Bytes > want.Bytes {
+			return ErrInvalidExportBudget
+		}
+		return nil
+	})
+	if err != nil || measured != want {
+		return errors.Join(ErrInvalidExportBudget, err)
+	}
+	return nil
+}
+
+func generationQuotaCharge(c GenerationCapacity) GenerationCapacity {
+	const overheadRows = 2
+	const keyBytes = len(generationPrefix) + 1 + sha256.Size
+	overhead := uint64(overheadRows*(keyBytes+v4ControlFieldPairBytes) + 2*v4SequenceBytes + generationProgressSize)
+	return GenerationCapacity{Rows: c.Rows + overheadRows, Bytes: c.Bytes + overhead}
 }
 
 func (t *MigrationV4Transfer) rowKey(raw []byte, ts uint64) ([]byte, bool) {

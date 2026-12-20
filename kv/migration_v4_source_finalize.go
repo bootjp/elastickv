@@ -47,6 +47,9 @@ func stageV4SourcePreparationReceipt(ctx context.Context, st v4SourcePrepareStor
 	if err := checkV4SourceTerminalCapacity(cut, len(raw), plan.Terminal); err != nil {
 		return err
 	}
+	if err := store.ReleaseV4SourceAbortReserve(ctx, st, cut.JobID, 0); err != nil {
+		return errors.WithStack(err)
+	}
 	reserve := store.ReplayV4LegacyJobCapacity
 	if plan.CheckpointRecords {
 		reserve = store.StageV4JobCapacity

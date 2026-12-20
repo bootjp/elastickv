@@ -20,6 +20,14 @@ type v4Staging struct {
 	identity *v4.JobHeader
 }
 
+// MaxV4JobID keeps binary bracket keys disjoint from the textual V4
+// control families that share their top-level namespace.
+const MaxV4JobID = uint64(1)<<56 - 1
+
+func validV4JobID(job uint64) bool {
+	return job != 0 && job <= MaxV4JobID
+}
+
 const (
 	v4BracketPrefix   = "migration-v4/"
 	v4PageIndexPrefix = "migration-v4-index/"

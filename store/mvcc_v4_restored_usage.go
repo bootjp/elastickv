@@ -10,12 +10,42 @@ import (
 type v4AllowanceAddress struct{ job, bracket uint64 }
 
 type v4RestoredUsage struct {
-	used   map[v4AllowanceAddress]V4ControlCapacity
-	dirs   map[[sha256.Size]byte]v4AllowanceAddress
-	source map[v4AllowanceAddress]bool
+	used          map[v4AllowanceAddress]V4ControlCapacity
+	dirs          map[[sha256.Size]byte]v4AllowanceAddress
+	source        map[v4AllowanceAddress]bool
+	abortReserved V4ControlCapacity
 }
 
-func (u v4RestoredUsage) measureRecord(key, value []byte) error {
+func (u *v4RestoredUsage) measureRecord(key, value []byte) error {
+	prefix := []byte(strings.TrimPrefix(v4AbortReservePrefix, v4BracketPrefix))
+	if bytes.HasPrefix(key, prefix) {
+		return u.measureAbortReserve(key[len(prefix):], value)
+	}
+	return u.measureStreamRecord(key, value)
+}
+
+func (u *v4RestoredUsage) measureAbortReserve(key, value []byte) error {
+	if len(key) != v4SequenceBytes {
+		return errV4StoredCapacity
+	}
+	size, err := v4AbortReserveSize(value)
+	if err != nil {
+		return err
+	}
+	job := binary.BigEndian.Uint64(key)
+	if !validV4JobID(job) {
+		return errV4StoredCapacity
+	}
+	u.abortReserved.Records++
+	extra := size + int64(v4ControlFieldPairBytes+len(v4ParticipantAbortKey(job)))
+	if u.abortReserved.Bytes > newV4ControlBudget().remainingBytes-extra {
+		return ErrInvalidExportBudget
+	}
+	u.abortReserved.Bytes += extra
+	return nil
+}
+
+func (u *v4RestoredUsage) measureStreamRecord(key, value []byte) error {
 	if address, found := v4SourceRecordAllowance(key); found {
 		if address.bracket != 0 {
 			sequence := binary.BigEndian.Uint64(key[len(key)-v4SequenceBytes:])
@@ -37,6 +67,9 @@ func (u v4RestoredUsage) measureRecord(key, value []byte) error {
 		}
 	default:
 		return nil
+	}
+	if !validV4JobID(address.job) {
+		return errV4StoredCapacity
 	}
 	u.add(address, len(v4BracketPrefix)+len(key), len(value))
 	return nil

@@ -25,6 +25,7 @@ type V4SourcePrepareCommand struct {
 	Checkpoint      *V4SourceDrainCheckpoint  `json:",omitempty"`
 	Plan            *V4SourceExportPlan       `json:",omitempty"`
 	Export          *V4SourceExportCheckpoint `json:",omitempty"`
+	ReserveAbort    bool                      `json:",omitempty"`
 }
 
 // V4SourceExportPlan binds the target export profile and the source's
@@ -232,7 +233,7 @@ func (f *kvFSM) advanceV4SourcePrepare(ctx context.Context, st v4SourcePrepareSt
 	}
 	prior, err := ReadV4SourcePreparation(ctx, st, c.Cut.JobID)
 	if errors.Is(err, store.ErrKeyNotFound) && c.Checkpoint == nil && c.Plan == nil && c.Export == nil {
-		return f.freezeV4Source(ctx, st, c.Cut, entry, next)
+		return f.freezeV4Source(ctx, st, c, entry, next)
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
@@ -243,15 +244,25 @@ func (f *kvFSM) advanceV4SourcePrepare(ctx context.Context, st v4SourcePrepareSt
 	return f.advanceFrozenV4Source(ctx, st, c, entry, prior, next)
 }
 
-func (f *kvFSM) freezeV4Source(ctx context.Context, st v4SourcePrepareStore, cut distribution.MigrationCut,
+func (f *kvFSM) freezeV4Source(ctx context.Context, st v4SourcePrepareStore, c V4SourcePrepareCommand,
 	entry raftengine.AppliedEntryIdentity, next V4SourcePreparation,
 ) (V4SourcePreparation, error) {
+	cut := c.Cut
 	_, err := st.MigrationReadinessForJob(ctx, cut.JobID)
 	if err == nil {
 		return next, errors.WithStack(store.ErrMigrationOwnership)
 	}
 	if !errors.Is(err, store.ErrKeyNotFound) {
 		return next, errors.WithStack(err)
+	}
+	if c.ReserveAbort {
+		_, maxReceipt, err := distribution.V4TerminalDecisionBytes(cut)
+		if err != nil {
+			return next, errors.WithStack(err)
+		}
+		if err := store.ReserveV4SourceAbort(ctx, st, cut.JobID, maxReceipt); err != nil {
+			return next, errors.WithStack(err)
+		}
 	}
 	next.Frozen = entry
 	return f.stageV4SourceFence(ctx, st, cut, entry.Index, next)

@@ -15,6 +15,13 @@ import (
 // The live indexed admission path only reads fixed-size budget records.
 func (s *pebbleStore) verifyV4IsolatedCapacity() error {
 	ctx := context.Background()
+	if err := s.verifyV4GenerationQuota(ctx); err != nil {
+		return err
+	}
+	return s.verifyV4ControlCapacity(ctx)
+}
+
+func (s *pebbleStore) verifyV4ControlCapacity(ctx context.Context) error {
 	expected, found, err := readV4IsolatedBudget(ctx, s)
 	if err != nil {
 		return err
@@ -56,11 +63,13 @@ func (s *pebbleStore) measureV4RestoredUsage(actual *v4ControlBudget) (v4Restore
 	if err := s.measureV4CapacityRange(v4PageIndexPrefix, actual, usage.measureDirectory); err != nil {
 		return usage, err
 	}
-	return usage, nil
+	actual.records -= usage.abortReserved.Records
+	actual.remainingBytes -= usage.abortReserved.Bytes
+	return usage, actual.err()
 }
 
 func (s *pebbleStore) rejectV4ControlsWithoutLedger(ctx context.Context) error {
-	for _, prefix := range []string{v4SourcePreparationPrefix, v4TargetPreparationPrefix, v4JobAllowancePrefix, v4SourceExportPrefix} {
+	for _, prefix := range []string{v4SourcePreparationPrefix, v4TargetPreparationPrefix, v4JobAllowancePrefix, v4SourceExportPrefix, v4AbortReservePrefix} {
 		if err := rejectV4OrphanCapacity(ctx, s, []byte(prefix)); err != nil {
 			return err
 		}

@@ -160,7 +160,7 @@ func proposeV4CatalogCommit(ctx context.Context, runtime *clusterbootstrap.Group
 		return decision, errors.WithStack(err)
 	}
 	defer op.CancelAndJoin()
-	if err := applyV4CatalogCommit(owned, engine, proposer, meta, intent, operation); err != nil {
+	if err := applyV4CatalogTerminal(owned, engine, proposer, meta, intent, operation); err != nil {
 		return decision, err
 	}
 	decision, err = readV4CatalogCommit(owned, runtime.Store, intent.Commit.Source.Cut.JobID)
@@ -169,6 +169,45 @@ func proposeV4CatalogCommit(ctx context.Context, runtime *clusterbootstrap.Group
 	}
 	if err := op.Finish(); err != nil {
 		return decision, errors.WithStack(err)
+	}
+	return decision, nil
+}
+
+// proposeV4CatalogAbort submits ABORT through the same guarded lane as
+// COMMIT. Only a committed catalog ABORT can authorize participant rollback.
+func proposeV4CatalogAbort(ctx context.Context, runtime *clusterbootstrap.GroupRuntime, intent kv.MigrationV4CatalogCommand,
+	operation raftbootstrap.OperationID,
+) (distribution.MigrationAbort, error) {
+	var empty distribution.MigrationAbort
+	engine := runtime.SnapshotEngine()
+	proposer, ok := engine.(raftengine.TermFencedProposer)
+	meta, hasMeta := runtime.Store.(store.RaftControlMetadataStore)
+	if !ok || !hasMeta || runtime.BootstrapDomain == nil || intent.AbortJobID == 0 || operation == (raftbootstrap.OperationID{}) {
+		return empty, errors.WithStack(distribution.ErrMigrationDecision)
+	}
+	owned, op, err := runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Catalog)
+	if err != nil {
+		return empty, errors.WithStack(err)
+	}
+	defer op.CancelAndJoin()
+	if err := applyV4CatalogTerminal(owned, engine, proposer, meta, intent, operation); err != nil {
+		return empty, err
+	}
+	decision, err := readV4CatalogAbort(owned, runtime.Store, intent.AbortJobID)
+	if err != nil {
+		return empty, err
+	}
+	if err := op.Finish(); err != nil {
+		return empty, errors.WithStack(err)
+	}
+	return decision, nil
+}
+
+func readV4CatalogAbort(ctx context.Context, st store.MVCCStore, job uint64) (distribution.MigrationAbort, error) {
+	catalog := distribution.NewCatalogStore(st, distribution.WithCatalogRouteDescriptorV2Writes(true))
+	decision, found, err := catalog.MigrationAbortAt(ctx, job, st.LastCommitTS())
+	if err != nil || !found {
+		return distribution.MigrationAbort{}, errors.Join(distribution.ErrMigrationDecision, err)
 	}
 	return decision, nil
 }
@@ -182,7 +221,7 @@ func readV4CatalogCommit(ctx context.Context, st store.MVCCStore, job uint64) (d
 	return *committed, nil
 }
 
-func applyV4CatalogCommit(ctx context.Context, engine raftengine.Engine, proposer raftengine.TermFencedProposer,
+func applyV4CatalogTerminal(ctx context.Context, engine raftengine.Engine, proposer raftengine.TermFencedProposer,
 	meta store.RaftControlMetadataStore, intent kv.MigrationV4CatalogCommand, operation raftbootstrap.OperationID,
 ) error {
 	term, err := v4CatalogReadTerm(ctx, engine)

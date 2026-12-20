@@ -285,6 +285,15 @@ func nativeV4HistoryTestInternal(rt *clusterbootstrap.GroupRuntime) *adapter.Int
 }
 
 func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *testing.T) {
+	testProtectedV4Participants(t, false)
+}
+
+func TestProtectedV4ParticipantAbortReleasesReservationsThroughNativeRaft(t *testing.T) {
+	testProtectedV4Participants(t, true)
+}
+
+func testProtectedV4Participants(t *testing.T, abort bool) {
+	t.Helper()
 	artifacts := t.TempDir()
 	first, reopenSource := stageTestV4HistoryParticipant(t, artifacts, 1, 2)
 	second, reopenTarget := stageTestV4HistoryParticipant(t, artifacts, 2, 1)
@@ -308,7 +317,51 @@ func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *te
 	require.NoError(t, err)
 	require.Greater(t, prepared.CutEntry.Index, frozen.Frozen.Index)
 	require.GreaterOrEqual(t, prepared.FenceTS, targetWatermark)
-	testV4TargetPreparation(t, source, target, cut, prepared, targetHold, reopenSource, reopenTarget)
+	testV4TargetPreparation(t, source, target, cut, prepared, targetHold, reopenSource, reopenTarget, abort)
+}
+
+func TestProtectedV4CatalogAbortRecoversThroughNativeRaft(t *testing.T) {
+	artifacts := t.TempDir()
+	start, reopen := stageTestV4HistoryParticipant(t, artifacts, 1, 2)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
+	source := start()
+	cut := testReserveV4NativeCatalog(t, source, 2)
+	testConfirmProtectedHistory(t, source, cut)
+	producer := nativeV4HistoryTestInternal(source.runtime)
+	frozen, err := producer.AdvanceV4SourcePreparation(t.Context(), cut, source.runtime.Store.LastCommitTS(), source.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Positive(t, frozen.Frozen.Index)
+	require.Zero(t, frozen.PrepareEntry.Index)
+	catalog := distribution.NewCatalogStore(source.runtime.Store)
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	before, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	root := before.Routes[0]
+	intent := kv.MigrationV4CatalogCommand{
+		ExpectedVersion: before.Version, CatalogRouteID: root.RouteID, CommitTS: before.ReadTS + 1, AbortJobID: cut.JobID,
+	}
+	operation := raftbootstrap.OperationID{2}
+	abort, err := proposeV4CatalogAbort(ctx, source.runtime, intent, operation)
+	require.NoError(t, err)
+	require.Equal(t, cut, abort.Cut)
+	require.Equal(t, cut.Version+1, abort.Version)
+
+	source.close()
+	source = reopen()
+	recovered, err := proposeV4CatalogAbort(ctx, source.runtime, intent, operation)
+	require.NoError(t, err)
+	require.Equal(t, abort, recovered)
+	producer = nativeV4HistoryTestInternal(source.runtime)
+	require.NoError(t, producer.PublishV4Abort(ctx, cut.JobID, protectedV4AbortResolver(source.runtime), source.domain.OperationAdmission))
+	assertV4ParticipantAborted(t, ctx, source, recovered)
+	catalog = distribution.NewCatalogStore(source.runtime.Store)
+	after, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.Len(t, after.Routes, 2)
+	require.Equal(t, abort.Version, after.Version)
+	require.Equal(t, distribution.RouteStateActive, after.Routes[1].State)
+	require.Equal(t, cut.Source.GroupID, after.Routes[1].GroupID)
 }
 
 func writeV4SourceHistory(t *testing.T, source *enablementProtectedNode) {
@@ -326,7 +379,7 @@ func writeV4SourceHistory(t *testing.T, source *enablementProtectedNode) {
 }
 
 func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtectedNode, cut distribution.MigrationCut,
-	source kv.V4SourcePreparation, hold store.MVCCHistoryHold, reopenSource, reopenTarget func() *enablementProtectedNode,
+	source kv.V4SourcePreparation, hold store.MVCCHistoryHold, reopenSource, reopenTarget func() *enablementProtectedNode, abort bool,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
@@ -377,6 +430,11 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	retry, err := internal.PrepareV4MigrationTarget(ctx, command, node.domain.OperationAdmission)
 	require.NoError(t, err)
 	require.Equal(t, result, retry)
+	if abort {
+		staged := testV4TransferRPC(t, sourceNode, node, cut, prepared, command.Brackets, 0)
+		testV4ParticipantAbort(t, sourceNode, node, cut, staged, reopenTarget)
+		return
+	}
 	checkpoint := testV4SourceCheckpoint(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, prepared, command.Brackets[0])
 	testV4TargetCheckpoint(t, ctx, internal, node.domain.OperationAdmission, cut, checkpoint)
 	brackets := testV4TransferRPC(t, sourceNode, node, cut, prepared, command.Brackets, checkpoint.Bracket)
@@ -394,6 +452,76 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	read := recoverNativeV4Decision(t, sourceNode, cut.JobID)
 	require.Equal(t, decision, read)
 	testV4OwnershipPublication(t, sourceNode, recovered, read)
+}
+
+func testV4ParticipantAbort(t *testing.T, source, target *enablementProtectedNode, cut distribution.MigrationCut,
+	staged map[[32]byte]nativeV4TransferBracket, reopenTarget func() *enablementProtectedNode,
+) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	catalog := distribution.NewCatalogStore(source.runtime.Store)
+	before, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	intent := kv.MigrationV4CatalogCommand{
+		ExpectedVersion: before.Version, CatalogRouteID: before.Routes[0].RouteID, CommitTS: before.ReadTS + 1, AbortJobID: cut.JobID,
+	}
+	decision, err := proposeV4CatalogAbort(ctx, source.runtime, intent, raftbootstrap.OperationID{2})
+	require.NoError(t, err)
+	runner := adapter.NewDistributionServer(distribution.NewEngine(), catalog,
+		adapter.WithDistributionCoordinator(source.coordinate),
+		adapter.WithFixedCatalogStore(source.runtime.Store),
+		adapter.WithProtectedSplitRecovery(newProtectedV4AbortRecovery(source.runtime, catalog,
+			[]*clusterbootstrap.GroupRuntime{source.runtime, target.runtime})),
+		adapter.WithSplitPromotionClientFactory(func(context.Context, distribution.SplitJob) (adapter.SplitPromotionClient, error) {
+			return nil, store.ErrNotSupported
+		}),
+		adapter.WithSplitMigrationClientFactory(func(context.Context, distribution.SplitJob, uint64) (adapter.SplitMigrationClient, adapter.SplitMigrationClient, error) {
+			return nil, nil, store.ErrNotSupported
+		}),
+	)
+	require.NoError(t, runner.RunSplitJobRunnerOnce(ctx))
+	for _, node := range []*enablementProtectedNode{source, target} {
+		participant := nativeV4HistoryTestInternal(node.runtime)
+		assertV4ParticipantAborted(t, ctx, node, decision)
+		require.NoError(t, participant.PublishV4Abort(ctx, decision.Cut.JobID, protectedV4AbortResolver(source.runtime), node.domain.OperationAdmission))
+	}
+	target.close()
+	target = reopenTarget()
+	assertV4ParticipantAborted(t, ctx, target, decision)
+	meta, ok := target.runtime.Store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	for digest, bracket := range staged {
+		_, _, err := store.StoredGeneration(ctx, meta, cut.JobID, bracket.id, digest)
+		require.Error(t, err, "ABORT released bracket %d", bracket.id)
+	}
+	reopened := nativeV4HistoryTestInternal(target.runtime)
+	require.NoError(t, reopened.PublishV4Abort(ctx, decision.Cut.JobID, protectedV4AbortResolver(source.runtime), target.domain.OperationAdmission))
+}
+
+func assertV4ParticipantAborted(t *testing.T, ctx context.Context, node *enablementProtectedNode, decision distribution.MigrationAbort) {
+	t.Helper()
+	meta, ok := node.runtime.Store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	expected, err := decision.MarshalBinary()
+	require.NoError(t, err)
+	receipt, err := store.ReadV4ParticipantAbort(ctx, meta, decision.Cut.JobID)
+	require.NoError(t, err)
+	require.Equal(t, expected, receipt)
+	retainer, ok := node.runtime.Store.(store.MVCCHistoryRetainer)
+	require.True(t, ok)
+	_, _, present, err := retainer.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.False(t, present)
+	reader, ok := node.runtime.Store.(store.MigrationTargetReadinessReader)
+	require.True(t, ok)
+	states, err := reader.MigrationTargetReadinessStates(ctx)
+	require.NoError(t, err)
+	for _, state := range states {
+		if state.JobID == decision.Cut.JobID {
+			require.False(t, state.Armed)
+		}
+	}
 }
 
 func testV4SourceCheckpoint(t *testing.T, ctx context.Context, producer *adapter.Internal,
@@ -600,6 +728,9 @@ func testV4OwnershipPublication(t *testing.T, source, target *enablementProtecte
 	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
 	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
 	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
+	resolve := protectedV4AbortResolver(source.runtime)
+	require.ErrorIs(t, src.PublishV4Abort(ctx, decision.Cut.JobID, resolve, source.domain.OperationAdmission), store.ErrMigrationOwnership)
+	require.ErrorIs(t, dst.PublishV4Abort(ctx, decision.Cut.JobID, resolve, target.domain.OperationAdmission), store.ErrMigrationOwnership)
 	owners, ok := source.runtime.Store.(store.MigrationOwnershipStore)
 	require.True(t, ok)
 	view, err := owners.MigrationServingState(ctx)

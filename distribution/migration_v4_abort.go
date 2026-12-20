@@ -1,6 +1,7 @@
 package distribution
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"math"
@@ -16,8 +17,22 @@ type MigrationAbort struct {
 	Version uint64
 }
 
+// MarshalBinary matches the bounded catalog ABORT receipt format.
+func (a MigrationAbort) MarshalBinary() ([]byte, error) {
+	if a.Version <= a.Cut.Version {
+		return nil, ErrMigrationDecision
+	}
+	reservation, err := a.Cut.reservation()
+	if err != nil {
+		return nil, err
+	}
+	return append(binary.BigEndian.AppendUint64(nil, a.Version), reservation...), nil
+}
+
+const catalogV4AbortPrefix = catalogMetaPrefix + "v4/abort/"
+
 func migrationAbortKey(id uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte(catalogMetaPrefix+"v4/abort/"), id)
+	return binary.BigEndian.AppendUint64([]byte(catalogV4AbortPrefix), id)
 }
 
 // MigrationAbortAt is a terminal decision. Callers must read it at a
@@ -42,6 +57,35 @@ func (s *CatalogStore) MigrationAbortAt(ctx context.Context, id, ts uint64) (Mig
 		return MigrationAbort{}, false, err
 	}
 	return MigrationAbort{Cut: cut, Version: v}, true, nil
+}
+
+// ScanMigrationAbortsAt reads one bounded page of explicit decisions in job
+// order. Its cursor is the last observed job ID and can be reset on restart.
+func (s *CatalogStore) ScanMigrationAbortsAt(ctx context.Context, ts, after uint64) ([]MigrationAbort, error) {
+	if ts == 0 {
+		return nil, ErrMigrationDecision
+	}
+	if after == math.MaxUint64 {
+		return nil, nil
+	}
+	const pageSize = 8
+	prefix := []byte(catalogV4AbortPrefix)
+	rows, err := s.store.ScanAt(ctx, migrationAbortKey(after+1), prefixScanEnd(prefix), pageSize, ts)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	out := make([]MigrationAbort, 0, len(rows))
+	for _, row := range rows {
+		if len(row.Key) != len(prefix)+binary.Size(uint64(0)) || !bytes.HasPrefix(row.Key, prefix) {
+			return nil, ErrMigrationDecision
+		}
+		abort, found, err := s.MigrationAbortAt(ctx, binary.BigEndian.Uint64(row.Key[len(prefix):]), ts)
+		if err != nil || !found {
+			return nil, errors.Join(ErrMigrationDecision, err)
+		}
+		out = append(out, abort)
+	}
+	return out, nil
 }
 
 // BuildMigrationAbortAt restores the original owner and records ABORT in
