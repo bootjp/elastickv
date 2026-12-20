@@ -8,9 +8,15 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-// VersionCASStatusPeerMethod keeps ordinary Raft status available while binding CAS admission to the
+// BootstrapPeerProbeMethods lists the private capability probes exposed by
+// every protected group listener.
+func BootstrapPeerProbeMethods(group uint64) []peersession.Method {
+	return []peersession.Method{TTLInlinePeerMethod(group), versionCASStatusPeerMethod(group)}
+}
+
+// versionCASStatusPeerMethod keeps ordinary Raft status available while binding CAS admission to the
 // protected group membership and the exact session carrying the response.
-func VersionCASStatusPeerMethod(group uint64) peersession.Method {
+func versionCASStatusPeerMethod(group uint64) peersession.Method {
 	return peersession.Method{
 		Name: pb.RaftAdmin_Status_FullMethodName, AllowPublic: true,
 		BoundRequest: func(binding peersession.RequestBinding, body any) (peersession.Message, error) {

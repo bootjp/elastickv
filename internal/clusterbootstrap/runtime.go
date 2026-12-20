@@ -41,7 +41,7 @@ func newBootstrapStartupForGroupWithLearner(config *BootstrapPeerConfig, files *
 			PublicMethods: publicMethods,
 			MethodFactory: func(owner *peersession.Owner) ([]peersession.Method, error) {
 				methods := append(etcd.PeerSessionMethodsForOwner(cfg.GroupID, owner), BootstrapSharedGRPCMethods(cfg.GroupID)...)
-				methods = append(methods, TTLInlinePeerMethod(cfg.GroupID))
+				methods = append(methods, BootstrapPeerProbeMethods(cfg.GroupID)...)
 				return append(methods, TimestampAdmissionPeerMethods(cfg.GroupID)...), nil
 			},
 		}

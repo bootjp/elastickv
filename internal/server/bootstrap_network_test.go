@@ -55,7 +55,7 @@ func bootstrapNetworkTestPolicy(t *testing.T, server, client peersession.Node) r
 
 func bootstrapNetworkTestDomain(t *testing.T, local peersession.Node, provisions []peersession.Provision, policy raftbootstrap.PolicyRecord) *clusterbootstrap.BootstrapDomain {
 	t.Helper()
-	methods := append(clusterbootstrap.BootstrapSharedGRPCMethods(bootstrapNetworkTestGroup), clusterbootstrap.TTLInlinePeerMethod(bootstrapNetworkTestGroup), clusterbootstrap.VersionCASStatusPeerMethod(bootstrapNetworkTestGroup))
+	methods := append(clusterbootstrap.BootstrapSharedGRPCMethods(bootstrapNetworkTestGroup), clusterbootstrap.BootstrapPeerProbeMethods(bootstrapNetworkTestGroup)...)
 	owner, err := peersession.NewOwner(peersession.Config{Local: local, Provisioned: provisions, Versions: policy.Minimum, Methods: methods})
 	require.NoError(t, err)
 	t.Cleanup(owner.Close)
