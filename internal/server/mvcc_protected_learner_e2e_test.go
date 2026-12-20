@@ -375,7 +375,9 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	decision := testV4CatalogCommit(t, sourceNode, node, cut, prepared, durable, brackets)
 	node.close()
 	recovered := reopenTarget()
-	testV4OwnershipPublication(t, sourceNode, recovered, decision)
+	read := recoverNativeV4Decision(t, sourceNode, cut.JobID)
+	require.Equal(t, decision, read)
+	testV4OwnershipPublication(t, sourceNode, recovered, read)
 }
 
 func testV4SourceCheckpoint(t *testing.T, ctx context.Context, producer *adapter.Internal,
@@ -532,6 +534,21 @@ func testV4CatalogCommit(t *testing.T, source, target *enablementProtectedNode, 
 	return retried
 }
 
+func recoverNativeV4Decision(t *testing.T, source *enablementProtectedNode, job uint64) distribution.MigrationDecision {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	owned, operation, err := source.domain.Admission.Begin(ctx, raftadmission.Catalog)
+	require.NoError(t, err)
+	defer operation.CancelAndJoin()
+	_, err = source.runtime.Engine.LinearizableRead(owned)
+	require.NoError(t, err)
+	decision, err := readV4CatalogCommit(owned, source.runtime.Store, job)
+	require.NoError(t, err)
+	require.NoError(t, operation.Finish())
+	return decision
+}
+
 func testV4OwnershipPublication(t *testing.T, source, target *enablementProtectedNode, decision distribution.MigrationDecision) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
@@ -544,10 +561,7 @@ func testV4OwnershipPublication(t *testing.T, source, target *enablementProtecte
 	lookup := kv.AppliedGenerationLookup(migrationwire.Codec{})
 	_, err := lookup(ctx, target.runtime.Store, route.GroupID, route.RouteID, key, end)
 	require.ErrorIs(t, err, kv.ErrRouteCutoverPending)
-	substituted := decision
-	substituted.Exports = slices.Clone(decision.Exports)
-	substituted.Exports[0].Seal[0] ^= 1
-	require.ErrorIs(t, src.PublishV4Ownership(ctx, substituted, source.domain.OperationAdmission), store.ErrMigrationOwnership)
+	testV4RejectsWrongDecisions(t, ctx, src, dst, source.domain.OperationAdmission, target.domain.OperationAdmission, decision)
 	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
 	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
 	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
@@ -566,6 +580,24 @@ func testV4OwnershipPublication(t *testing.T, source, target *enablementProtecte
 	got, err := binding.GetAt(ctx, meta, key, route.MinWriteTSExclusive)
 	require.NoError(t, err)
 	require.Equal(t, []byte("held history"), got.Value)
+}
+
+func testV4RejectsWrongDecisions(t *testing.T, ctx context.Context, src, dst *adapter.Internal,
+	sourceAdmission, targetAdmission kv.OperationAdmission, decision distribution.MigrationDecision,
+) {
+	t.Helper()
+	incomplete := decision
+	incomplete.Exports = incomplete.Exports[:len(incomplete.Exports)-1]
+	require.ErrorIs(t, src.PublishV4Ownership(ctx, incomplete, sourceAdmission), store.ErrMigrationOwnership)
+	require.ErrorIs(t, dst.PublishV4Ownership(ctx, incomplete, targetAdmission), store.ErrMigrationOwnership)
+	differentReservation := decision
+	differentReservation.Cut.Version--
+	require.ErrorIs(t, src.PublishV4Ownership(ctx, differentReservation, sourceAdmission), store.ErrMigrationOwnership)
+	require.ErrorIs(t, dst.PublishV4Ownership(ctx, differentReservation, targetAdmission), store.ErrMigrationOwnership)
+	substituted := decision
+	substituted.Exports = slices.Clone(decision.Exports)
+	substituted.Exports[0].Seal[0] ^= 1
+	require.ErrorIs(t, src.PublishV4Ownership(ctx, substituted, sourceAdmission), store.ErrMigrationOwnership)
 }
 
 func nativeV4CatalogCommitPair(t *testing.T, ctx context.Context, target *enablementProtectedNode, cut distribution.MigrationCut,

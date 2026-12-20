@@ -87,6 +87,9 @@ func (f *kvFSM) stageV4Ownership(ctx context.Context, st v4OwnershipStore, c V4O
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	if err := c.Decision.ValidatePublished(); err != nil {
+		return errors.Join(store.ErrMigrationOwnership, err)
+	}
 	done, err := v4DecisionAlreadyApplied(ctx, st, c)
 	if err != nil || done {
 		return err
@@ -210,7 +213,8 @@ func verifyV4SourceCommitReceipt(ctx context.Context, st store.RaftControlMetada
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if !v4SourceReceiptMatches(source, d, configuration, sha256.Sum256(raw)) {
+	reservation, err := d.Cut.ReservationDigest()
+	if err != nil || source.Reservation != reservation || !v4SourceReceiptMatches(source, d, configuration, sha256.Sum256(raw)) {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
 	for _, bracket := range d.Exports {
@@ -261,6 +265,10 @@ func verifyV4TargetCommitReceipt(ctx context.Context, st store.RaftControlMetada
 	var receipt V4TargetPreparation
 	if err := json.Unmarshal(raw, &receipt); err != nil {
 		return errors.WithStack(err)
+	}
+	reservation, err := d.Cut.ReservationDigest()
+	if err != nil || receipt.Reservation != reservation {
+		return errors.Join(store.ErrMigrationOwnership, err)
 	}
 	if receipt.Hold.ConfigurationIndex != configuration || receipt.Watermark != d.Cut.TargetWatermark {
 		return errors.WithStack(store.ErrMigrationOwnership)

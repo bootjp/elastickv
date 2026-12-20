@@ -130,6 +130,15 @@ func (s MigrationSeal) matches(id uint64) bool {
 	return s.BracketID == id && s.Header != ([32]byte{}) && s.Seal != ([32]byte{})
 }
 
+// ValidatePublished checks the complete immutable COMMIT before a
+// participant can act on it.
+func (d MigrationDecision) ValidatePublished() error {
+	if d.CommitVersion <= d.Cut.Version {
+		return ErrMigrationDecision
+	}
+	return d.validate()
+}
+
 func (d MigrationDecision) validate() error {
 	if !d.Cut.valid() {
 		return ErrMigrationDecision
