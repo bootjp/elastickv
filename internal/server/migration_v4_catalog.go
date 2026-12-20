@@ -20,8 +20,7 @@ func proposeV4CatalogReservation(ctx context.Context, runtime *clusterbootstrap.
 	intent kv.MigrationV4CatalogCommand, operation raftbootstrap.OperationID, job uint64,
 ) (cut distribution.MigrationCut, err error) {
 	engine := runtime.SnapshotEngine()
-	if engine == nil || runtime.BootstrapDomain == nil || intent.AbortJobID != 0 ||
-		operation == (raftbootstrap.OperationID{}) || job == 0 {
+	if engine == nil || runtime.BootstrapDomain == nil || !validV4ReservationProposal(intent, operation, job) {
 		return cut, errors.WithStack(distribution.ErrMigrationDecision)
 	}
 	st, ok := runtime.Store.(store.RaftControlMetadataStore)
@@ -41,6 +40,10 @@ func proposeV4CatalogReservation(ctx context.Context, runtime *clusterbootstrap.
 		return distribution.MigrationCut{}, errors.WithStack(err)
 	}
 	return cut, nil
+}
+
+func validV4ReservationProposal(intent kv.MigrationV4CatalogCommand, operation raftbootstrap.OperationID, job uint64) bool {
+	return intent.AbortJobID == 0 && intent.Commit == nil && operation != (raftbootstrap.OperationID{}) && job != 0
 }
 
 func applyV4CatalogReservation(ctx context.Context, engine raftengine.Engine, proposer raftengine.TermFencedProposer,
@@ -138,4 +141,70 @@ func applyV4CatalogIntent(ctx context.Context, proposer raftengine.TermFencedPro
 		return errors.WithStack(distribution.ErrMigrationDecision)
 	}
 	return nil
+}
+
+// proposeV4CatalogCommit must receive independent applied views from both
+// groups. The guarded command publishes the COMMIT and route in one entry.
+func proposeV4CatalogCommit(ctx context.Context, runtime *clusterbootstrap.GroupRuntime, intent kv.MigrationV4CatalogCommand,
+	operation raftbootstrap.OperationID,
+) (distribution.MigrationDecision, error) {
+	var decision distribution.MigrationDecision
+	engine := runtime.SnapshotEngine()
+	proposer, ok := engine.(raftengine.TermFencedProposer)
+	meta, hasMeta := runtime.Store.(store.RaftControlMetadataStore)
+	if !ok || !hasMeta || runtime.BootstrapDomain == nil || intent.Commit == nil || operation == (raftbootstrap.OperationID{}) {
+		return decision, errors.WithStack(distribution.ErrMigrationDecision)
+	}
+	owned, op, err := runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Catalog)
+	if err != nil {
+		return decision, errors.WithStack(err)
+	}
+	defer op.CancelAndJoin()
+	if err := applyV4CatalogCommit(owned, engine, proposer, meta, intent, operation); err != nil {
+		return decision, err
+	}
+	decision, err = readV4CatalogCommit(owned, runtime.Store, intent.Commit.Source.Cut.JobID)
+	if err != nil {
+		return decision, err
+	}
+	if err := op.Finish(); err != nil {
+		return decision, errors.WithStack(err)
+	}
+	return decision, nil
+}
+
+func readV4CatalogCommit(ctx context.Context, st store.MVCCStore, job uint64) (distribution.MigrationDecision, error) {
+	catalog := distribution.NewCatalogStore(st, distribution.WithCatalogRouteDescriptorV2Writes(true))
+	_, committed, err := catalog.RecoverMigrationAt(ctx, job, st.LastCommitTS())
+	if err != nil || committed == nil {
+		return distribution.MigrationDecision{}, errors.Join(distribution.ErrMigrationDecision, err)
+	}
+	return *committed, nil
+}
+
+func applyV4CatalogCommit(ctx context.Context, engine raftengine.Engine, proposer raftengine.TermFencedProposer,
+	meta store.RaftControlMetadataStore, intent kv.MigrationV4CatalogCommand, operation raftbootstrap.OperationID,
+) error {
+	term, err := v4CatalogReadTerm(ctx, engine)
+	if err != nil {
+		return err
+	}
+	inner, err := kv.MarshalMigrationV4CatalogCommand(intent)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	applied, err := kv.VerifyV4CatalogOperation(ctx, meta, operation, inner)
+	if err != nil || applied {
+		return errors.WithStack(err)
+	}
+	policy, _, err := store.ReadRoutePolicy(ctx, meta)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	witness, err := policy.Witness()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	cmd := raftbootstrap.GuardedCommand{Kind: raftbootstrap.ControlGuardedCatalog, Witness: witness, OperationID: operation, Inner: inner}
+	return applyV4CatalogIntent(ctx, proposer, term, cmd)
 }

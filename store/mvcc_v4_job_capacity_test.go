@@ -32,7 +32,7 @@ func TestV4WholeJobCapacitySurvivesReplayAndSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	baseline := newV4ControlBudget()
-	require.EqualValues(t, 19, baseline.records-isolated.records)
+	require.EqualValues(t, 20, baseline.records-isolated.records)
 	require.Less(t, baseline.remainingBytes-isolated.remainingBytes, int64(2048))
 
 	require.ErrorIs(t, s.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
@@ -48,7 +48,7 @@ func TestV4WholeJobCapacitySurvivesReplayAndSnapshot(t *testing.T) {
 		return err
 	}), ErrMigrationOwnership)
 	require.NoError(t, s.ApplyRaftEntry(ctx, 5, func(tx context.Context) error {
-		const pageKey = "migration-v4/fixture-page"
+		pageKey := v4SourceExportKey(1, 1, 0)
 		b, err := v4JobAdmissionBudget(tx, s, 1, 1, false, 0)
 		if err != nil {
 			return err
@@ -57,7 +57,7 @@ func TestV4WholeJobCapacitySurvivesReplayAndSnapshot(t *testing.T) {
 		if err := b.stage(tx, s); err != nil {
 			return err
 		}
-		return stageV4Metadata(tx, s, []byte(pageKey), make([]byte, 64))
+		return stageV4Metadata(tx, s, pageKey, make([]byte, 64))
 	}))
 	require.NoError(t, s.ApplyRaftEntry(ctx, 6, func(tx context.Context) error {
 		if err := StageV4JobCapacity(tx, s, 1, plan, brackets, terminal); err != nil {
@@ -148,28 +148,69 @@ func TestV4IsolatedQuotaRejectsOrphanedBalances(t *testing.T) {
 }
 
 func TestV4IsolatedQuotaRejectsInconsistentSnapshot(t *testing.T) {
-	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
-	ctx := t.Context()
-	plan := [32]byte{1}
-	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-		return StageV4JobCapacity(tx, s, 1, plan,
-			[]V4BracketCapacity{{Bracket: 1, MaxPages: 1, Control: V4ControlCapacity{Records: 4, Bytes: 512}}},
-			V4ControlCapacity{Records: 3, Bytes: 1024})
-	}))
-	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
-		bad, err := readV4JobCapacity(tx, s, 1, 1)
-		if err != nil {
-			return err
+	for _, tc := range []struct {
+		name      string
+		increase  int64
+		decrease  int64
+		bumpPages bool
+		spendBoth bool
+		want      error
+	}{
+		{name: "uncharged record", want: ErrInvalidExportBudget},
+		{name: "unchanged total with inflated pages", bumpPages: true, want: errV4StoredCapacity},
+		{name: "unchanged total with redistributed bytes", increase: 1, decrease: 1, want: errV4StoredCapacity},
+		{name: "recreated spent credit", increase: 1, decrease: 1, spendBoth: true, want: errV4StoredCapacity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			ctx := t.Context()
+			require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+				return StageV4JobCapacity(tx, s, 1, [32]byte{1}, []V4BracketCapacity{
+					{Bracket: 1, MaxPages: 2, Control: V4ControlCapacity{Records: 4, Bytes: 512}},
+					{Bracket: 2, MaxPages: 2, Control: V4ControlCapacity{Records: 4, Bytes: 512}},
+				}, V4ControlCapacity{Records: 3, Bytes: 1024})
+			}))
+			require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+				if errors.Is(tc.want, ErrInvalidExportBudget) {
+					return stageV4Metadata(tx, s, []byte("migration-v4/corrupt-extra"), []byte{1})
+				}
+				return damageV4TestCapacity(tx, s, tc.increase, tc.decrease, tc.bumpPages, tc.spendBoth)
+			}))
+			snap, err := s.Snapshot()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, snap.Close()) })
+			var raw bytes.Buffer
+			_, err = snap.WriteTo(&raw)
+			require.NoError(t, err)
+			dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			require.ErrorIs(t, dst.Restore(bytes.NewReader(raw.Bytes())), tc.want)
+		})
+	}
+}
+
+func damageV4TestCapacity(ctx context.Context, s *pebbleStore, increase, decrease int64, bumpPages, spendBoth bool) error {
+	if spendBoth {
+		for _, bracket := range []uint64{1, 2} {
+			if err := StageV4SourceExportRecord(ctx, s, 1, bracket, 0, []byte("opening")); err != nil {
+				return err
+			}
 		}
-		bad.balance.Bytes++
-		return bad.stage(tx, s, 1, 1)
-	}))
-	snap, err := s.Snapshot()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, snap.Close()) })
-	var raw bytes.Buffer
-	_, err = snap.WriteTo(&raw)
-	require.NoError(t, err)
-	dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
-	require.ErrorIs(t, dst.Restore(bytes.NewReader(raw.Bytes())), ErrInvalidExportBudget)
+	}
+	first, err := readV4JobCapacity(ctx, s, 1, 1)
+	if err != nil {
+		return err
+	}
+	second, err := readV4JobCapacity(ctx, s, 1, 2)
+	if err != nil {
+		return err
+	}
+	first.balance.Bytes += increase
+	second.balance.Bytes -= decrease
+	if bumpPages {
+		first.maxPages++
+	}
+	if err := first.stage(ctx, s, 1, 1); err != nil {
+		return err
+	}
+	return second.stage(ctx, s, 1, 2)
 }

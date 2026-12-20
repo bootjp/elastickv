@@ -29,6 +29,13 @@ type MigrationV4CatalogCommand struct {
 	TargetGroupID   uint64
 	SplitKey        []byte
 	AbortJobID      uint64
+	Commit          *V4CatalogCommit `json:",omitempty"`
+}
+
+// V4CatalogCommit carries the independent source and target terminal views.
+// The catalog derives the route mutation and version from applied state.
+type V4CatalogCommit struct {
+	Source, Target distribution.MigrationDecision
 }
 
 func MarshalMigrationV4CatalogCommand(command MigrationV4CatalogCommand) ([]byte, error) {
@@ -46,13 +53,30 @@ func MarshalMigrationV4CatalogCommand(command MigrationV4CatalogCommand) ([]byte
 }
 
 func (c MigrationV4CatalogCommand) valid() bool {
-	if c.CatalogRouteID == 0 || c.ExpectedVersion == 0 || c.ExpectedVersion >= math.MaxUint64-1 || c.CommitTS == 0 || c.CommitTS == math.MaxUint64 {
+	if !c.validCatalogCut() {
 		return false
 	}
+	if c.Commit != nil {
+		job := c.Commit.Source.Cut.JobID
+		return c.AbortJobID == 0 && c.hasNoReservationFields() && job != 0 && job == c.Commit.Target.Cut.JobID
+	}
 	if c.AbortJobID != 0 {
-		return c.ParentRouteID == 0 && c.ParentDigest == ([sha256.Size]byte{}) && c.TargetGroupID == 0 && c.SplitKey == nil
+		return c.hasNoReservationFields()
 	}
 	return c.validReservation()
+}
+
+func (c MigrationV4CatalogCommand) validCatalogCut() bool {
+	return c.CatalogRouteID != 0 && c.ExpectedVersion != 0 && c.ExpectedVersion < math.MaxUint64-1 &&
+		c.CommitTS != 0 && c.CommitTS != math.MaxUint64
+}
+
+func (c MigrationV4CatalogCommand) reservesJob() bool {
+	return c.AbortJobID == 0 && c.Commit == nil
+}
+
+func (c MigrationV4CatalogCommand) hasNoReservationFields() bool {
+	return c.ParentRouteID == 0 && c.ParentDigest == ([sha256.Size]byte{}) && c.TargetGroupID == 0 && c.SplitKey == nil
 }
 
 func (c MigrationV4CatalogCommand) validReservation() bool {
@@ -156,11 +180,8 @@ func (f *kvFSM) stageMigrationV4CatalogWrites(ctx context.Context, policy raftbo
 	if err := f.verifyMigrationV4CatalogAuthority(ctx, command, at, policy.Identity.Group); err != nil {
 		return err
 	}
-	if err := catalog.CheckProtectedMigrationApplyBudget(ctx, at, command.ExpectedVersion, command.AbortJobID == 0); err != nil {
-		if errors.Is(err, distribution.ErrMigrationApplyBudget) {
-			return errMigrationV4CatalogState
-		}
-		return errors.WithStack(err)
+	if err := checkV4CatalogMutationBudget(ctx, catalog, command, at); err != nil {
+		return err
 	}
 	mutations, err := f.buildV4CatalogMutations(ctx, catalog, command, at)
 	if err != nil || len(mutations) == 0 {
@@ -169,11 +190,34 @@ func (f *kvFSM) stageMigrationV4CatalogWrites(ctx context.Context, policy raftbo
 	return f.stageV4CatalogMutations(ctx, command, index, at, mutations)
 }
 
+func checkV4CatalogMutationBudget(ctx context.Context, catalog *distribution.CatalogStore, command MigrationV4CatalogCommand, at uint64) error {
+	err := catalog.CheckProtectedMigrationApplyBudget(ctx, at, command.ExpectedVersion, command.reservesJob())
+	if errors.Is(err, distribution.ErrMigrationApplyBudget) {
+		return errMigrationV4CatalogState
+	}
+	return errors.WithStack(err)
+}
+
 func (f *kvFSM) buildV4CatalogMutations(ctx context.Context, catalog *distribution.CatalogStore, command MigrationV4CatalogCommand, at uint64) ([]*store.KVPairMutation, error) {
+	if command.Commit != nil {
+		mutations, err := catalog.BuildMigrationCommitAt(ctx, at, command.Commit.Source, command.Commit.Target)
+		if v4CatalogCommitRejected(err) {
+			return nil, errMigrationV4CatalogState
+		}
+		return mutations, errors.WithStack(err)
+	}
 	if command.AbortJobID != 0 {
 		return command.buildAbort(ctx, catalog, at)
 	}
 	return f.buildV4CatalogSplit(ctx, catalog, command, at)
+}
+
+func v4CatalogCommitRejected(err error) bool {
+	// BuildMigrationCommitAt joins some storage failures with the decision
+	// sentinel. Only a single cause can represent a semantic rejection.
+	cause := errors.Cause(err)
+	_, joined := cause.(interface{ Unwrap() []error })
+	return !joined && errors.IsAny(cause, distribution.ErrMigrationDecision, distribution.ErrMigrationAborted, store.ErrKeyNotFound)
 }
 
 func (f *kvFSM) stageV4CatalogMutations(ctx context.Context, command MigrationV4CatalogCommand, index, at uint64, mutations []*store.KVPairMutation) error {

@@ -3644,6 +3644,12 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 }
 
 func (f *kvFSM) applyV4ControlFrame(ctx context.Context, data []byte) (any, bool) {
+	if bytes.HasPrefix(data, []byte(v4OwnershipFrame)) {
+		return f.applyV4Ownership(ctx, data), true
+	}
+	if bytes.HasPrefix(data, []byte(v4TargetTransferFrame)) {
+		return f.applyV4TargetTransfer(ctx, data), true
+	}
 	if bytes.HasPrefix(data, []byte(v4TargetPrepareFrame)) {
 		return f.applyV4TargetPrepare(ctx, data), true
 	}

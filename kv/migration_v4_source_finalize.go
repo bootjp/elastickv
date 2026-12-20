@@ -26,12 +26,12 @@ func finalizeV4SourcePrepare(ctx context.Context, st v4SourcePrepareStore, c V4S
 	if err != nil || (prior.PrepareEntry.Index != 0 && prior.ExportPlan != digest) {
 		return prior, errors.Join(store.ErrMigrationOwnership, err)
 	}
-	if err := validateV4SourceExportPlan(c.Cut, c.Witness.Cluster, prior, plan); err != nil {
-		return prior, err
-	}
 	if prior.PrepareEntry.Index != 0 {
 		err := store.CheckV4JobCapacity(ctx, st, c.Cut.JobID, digest, plan.SourceCredits, plan.Terminal)
 		return prior, errors.WithStack(err)
+	}
+	if err := validateV4SourceExportPlan(c.Cut, c.Witness.Cluster, prior, plan); err != nil {
+		return prior, err
 	}
 	prior.PrepareEntry, prior.ExportPlan = entry, digest
 	return prior, stageV4SourcePreparationReceipt(ctx, st, c.Cut, prior, plan)
@@ -47,8 +47,15 @@ func stageV4SourcePreparationReceipt(ctx context.Context, st v4SourcePrepareStor
 	if err := checkV4SourceTerminalCapacity(cut, len(raw), plan.Terminal); err != nil {
 		return err
 	}
-	if err := store.StageV4JobCapacity(ctx, st, cut.JobID, receipt.ExportPlan, plan.SourceCredits, plan.Terminal); err != nil {
+	reserve := store.ReplayV4LegacyJobCapacity
+	if plan.CheckpointRecords {
+		reserve = store.StageV4JobCapacity
+	}
+	if err := reserve(ctx, st, cut.JobID, receipt.ExportPlan, plan.SourceCredits, plan.Terminal); err != nil {
 		return errors.WithStack(err)
+	}
+	if err := stageV4SourceExportOpenings(ctx, st, cut, plan); err != nil {
+		return err
 	}
 	return errors.WithStack(store.StageV4SourcePreparationReceipt(ctx, st, cut.JobID, raw))
 }
@@ -104,7 +111,7 @@ func validateV4SourceBrackets(cut distribution.MigrationCut, manifest distributi
 		if err := validateV4SourceBracketHeader(cut, entry, cluster, source, &header); err != nil {
 			return err
 		}
-		if err := verifyV4SourceBracketCredit(plan.SourceCredits, entry.BracketID, bracket); err != nil {
+		if err := verifyV4SourceBracketCredit(plan, entry.BracketID, bracket); err != nil {
 			return err
 		}
 		i++
@@ -150,12 +157,12 @@ func (s V4SourcePreparation) checkV4SourceHeader(cut distribution.MigrationCut, 
 	return nil
 }
 
-func verifyV4SourceBracketCredit(credits []store.V4BracketCapacity, id uint64, bracket V4TargetBracket) error {
-	minimum, err := store.V4SourceCheckpointFloor(len(bracket.Header), bracket.Profile, bracket.MaxPages)
+func verifyV4SourceBracketCredit(plan *V4SourceExportPlan, id uint64, bracket V4TargetBracket) error {
+	minimum, err := store.V4SourceCheckpointFloor(len(bracket.Header), bracket.Profile, bracket.MaxPages, plan.CheckpointRecords)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	for _, credit := range credits {
+	for _, credit := range plan.SourceCredits {
 		if credit.Bracket == id {
 			if credit.MaxPages != bracket.MaxPages {
 				return errors.WithStack(store.ErrMigrationOwnership)

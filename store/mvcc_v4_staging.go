@@ -20,8 +20,13 @@ type v4Staging struct {
 	identity *v4.JobHeader
 }
 
+const (
+	v4BracketPrefix   = "migration-v4/"
+	v4PageIndexPrefix = "migration-v4-index/"
+)
+
 func v4JobKey(h *v4.JobHeader) []byte {
-	job := binary.BigEndian.AppendUint64([]byte("migration-v4/"), h.JobID)
+	job := binary.BigEndian.AppendUint64([]byte(v4BracketPrefix), h.JobID)
 	return binary.BigEndian.AppendUint64(job, h.BracketID)
 }
 
@@ -247,7 +252,7 @@ func v4Progress(sequence, nonempty uint64) []byte {
 // Header digest binds the route interval and ownership generation. Empty scan
 // pages remain in the proof chain but have no slot in the lookup directory.
 func (s *v4Staging) directoryKey(slot uint64) []byte {
-	return binary.BigEndian.AppendUint64(append([]byte("migration-v4-index/"), s.headerDigest[:]...), slot)
+	return binary.BigEndian.AppendUint64(append([]byte(v4PageIndexPrefix), s.headerDigest[:]...), slot)
 }
 
 func (s *v4Staging) progress(ctx context.Context, st RaftControlMetadataStore) (uint64, uint64, error) {

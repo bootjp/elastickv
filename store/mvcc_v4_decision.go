@@ -10,8 +10,13 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+const (
+	v4DecisionPrefix = "migration-v4/decision/"
+	v4AbortPrefix    = "migration-v4/participant-abort/"
+)
+
 func participantDecisionKey(job uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("migration-v4/decision/"), job)
+	return binary.BigEndian.AppendUint64([]byte(v4DecisionPrefix), job)
 }
 
 // StageParticipantDecision retains the canonical catalog decision in the
@@ -133,7 +138,7 @@ func stageV4PreparationReceipt(ctx context.Context, st RaftControlMetadataStore,
 }
 
 func v4ParticipantAbortKey(job uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("migration-v4/participant-abort/"), job)
+	return binary.BigEndian.AppendUint64([]byte(v4AbortPrefix), job)
 }
 
 // CheckV4ParticipantUndecided rejects re-preparation after a local terminal

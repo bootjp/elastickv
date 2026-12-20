@@ -19,6 +19,7 @@ type v4ControlBudget struct {
 	certified, isolated     bool
 	job, bracket, maxPages  uint64
 	jobPlan                 [32]byte
+	jobV2                   bool
 }
 
 const v4ControlFieldPairBytes = 16 // two uint64 fields

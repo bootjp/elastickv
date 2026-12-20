@@ -21,12 +21,13 @@ const v4TargetPrepareFrame = "\xf4V4T"
 // and export plan. Only a protected controller may submit a plan it resolved
 // under the catalog and source applied-read barriers.
 type V4TargetPrepareCommand struct {
-	Cut      distribution.MigrationCut
-	Source   V4SourcePreparation
-	Witness  raftbootstrap.Witness
-	Term     uint64
-	Brackets []V4TargetBracket
-	Terminal store.V4ControlCapacity
+	Cut             distribution.MigrationCut
+	Source          V4SourcePreparation
+	Witness         raftbootstrap.Witness
+	Term            uint64
+	Brackets        []V4TargetBracket
+	Terminal        store.V4ControlCapacity
+	CapacityRecords bool `json:",omitempty"`
 }
 
 type V4TargetBracket struct {
@@ -125,6 +126,7 @@ func (f *kvFSM) stageV4TargetPrepare(ctx context.Context, st v4SourcePrepareStor
 	}
 	requestBody := c
 	requestBody.Term = 0
+	requestBody.CapacityRecords = false
 	body, err := json.Marshal(requestBody)
 	if err != nil {
 		return receipt, errors.WithStack(err)
@@ -253,7 +255,7 @@ func (f *kvFSM) stageV4TargetGuardAndCapacity(ctx context.Context, st v4SourcePr
 	if err != nil {
 		return receipt, err
 	}
-	receipt.CapacityPlan, err = StageV4TargetCapacity(ctx, st, cut, plans, c.Terminal)
+	receipt.CapacityPlan, err = stageV4TargetCapacity(ctx, st, cut, plans, c.Terminal, c.CapacityRecords)
 	if err != nil {
 		return receipt, err
 	}
@@ -314,14 +316,9 @@ func (c V4TargetPrepareCommand) targetBracketPlan(codec v4.Codec, bracket V4Targ
 	if err := c.checkV4TargetHeader(h, auth.AuthorityProof, hold); err != nil {
 		return V4BracketPlan{}, err
 	}
-	projection := &store.MigrationV4BracketProjection{Header: h}
-	if entry.Family != distribution.MigrationFamilyLegacyListMetaDelta {
-		projection.SelectKey = func(key []byte) (bool, error) {
-			return entry.ContainsRoutedKey(key, c.Cut.Source.Start, c.Cut.Source.End, routeFilterKey), nil
-		}
-	}
+	projection := v4BracketProjection(h, entry)
 	authority := store.MigrationV4TransferAuthority{
-		Codec: codec, Projection: projection,
+		Codec: codec, Projection: &projection,
 		VerifyHeader: func(a *v4.AuthenticatedHeader) error {
 			if !codec.EqualJobHeaders(a.Header, h) || !bytes.Equal(a.AuthorityProof, auth.AuthorityProof) {
 				return errors.WithStack(store.ErrMigrationOwnership)

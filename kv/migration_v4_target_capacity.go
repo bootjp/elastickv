@@ -28,6 +28,12 @@ type V4BracketPlan struct {
 func StageV4TargetCapacity(ctx context.Context, st store.RaftControlMetadataStore,
 	cut distribution.MigrationCut, plans []V4BracketPlan, terminal store.V4ControlCapacity,
 ) ([32]byte, error) {
+	return stageV4TargetCapacity(ctx, st, cut, plans, terminal, true)
+}
+
+func stageV4TargetCapacity(ctx context.Context, st store.RaftControlMetadataStore,
+	cut distribution.MigrationCut, plans []V4BracketPlan, terminal store.V4ControlCapacity, current bool,
+) ([32]byte, error) {
 	manifest, err := distribution.PlanMigrationV4Manifest(cut.Source.Start, cut.Source.End)
 	if err != nil {
 		return [32]byte{}, errors.WithStack(err)
@@ -37,7 +43,11 @@ func StageV4TargetCapacity(ctx context.Context, st store.RaftControlMetadataStor
 		return [32]byte{}, err
 	}
 	digest := v4CapacityPlanDigest(cut, manifest, plans, terminal)
-	if err := store.StageV4JobCapacity(ctx, st, cut.JobID, digest, allowances, terminal); err != nil {
+	reserve := store.ReplayV4LegacyJobCapacity
+	if current {
+		reserve = store.StageV4JobCapacity
+	}
+	if err := reserve(ctx, st, cut.JobID, digest, allowances, terminal); err != nil {
 		return [32]byte{}, errors.WithStack(err)
 	}
 	for i, transfer := range transfers {

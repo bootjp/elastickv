@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"math"
 
@@ -19,38 +20,74 @@ func (s *pebbleStore) verifyV4IsolatedCapacity() error {
 		return err
 	}
 	if !found {
-		for _, prefix := range []string{v4SourcePreparationPrefix, v4TargetPreparationPrefix} {
-			if err := rejectV4OrphanCapacity(ctx, s, []byte(prefix)); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.rejectV4ControlsWithoutLedger(ctx)
 	}
 	actual := newV4ControlBudget()
 	actual.add(len(v4IsolatedBudgetKey), v4ControlBudgetBytes)
-	for _, prefix := range measuredV4Ranges {
-		if err := s.measureV4CapacityRange(prefix, &actual, false); err != nil {
-			return err
-		}
-	}
-	if err := s.measureV4CapacityRange(v4JobBudgetPrefix, &actual, true); err != nil {
+	usage, err := s.measureV4RestoredUsage(&actual)
+	if err != nil {
 		return err
 	}
-	if actual.records != expected.records || actual.remainingBytes != expected.remainingBytes {
+	if err := s.measureV4AllowanceRecords(ctx, &actual); err != nil {
+		return err
+	}
+	credits := v4RestoredCredits{store: s, ctx: ctx, budget: &actual, used: usage.used, source: usage.source}
+	if err := s.measureV4CapacityRange(v4JobBudgetPrefix, &actual, credits.measure); err != nil {
+		return err
+	}
+	if len(credits.source) != 0 {
+		return errV4StoredCapacity
+	}
+	if len(credits.brackets) != 0 || actual.records != expected.records || actual.remainingBytes != expected.remainingBytes {
 		return errors.Wrap(ErrInvalidExportBudget, "isolated V4 usage disagrees with persisted capacity")
 	}
 	return nil
 }
 
-func (s *pebbleStore) measureV4CapacityRange(namespace string, budget *v4ControlBudget, reservations bool) (err error) {
+func (s *pebbleStore) measureV4RestoredUsage(actual *v4ControlBudget) (v4RestoredUsage, error) {
+	usage := v4RestoredUsage{
+		used:   make(map[v4AllowanceAddress]V4ControlCapacity),
+		dirs:   make(map[[sha256.Size]byte]v4AllowanceAddress),
+		source: make(map[v4AllowanceAddress]bool),
+	}
+	if err := s.measureV4CapacityRange(v4BracketPrefix, actual, usage.measureRecord); err != nil {
+		return usage, err
+	}
+	if err := s.measureV4CapacityRange(v4PageIndexPrefix, actual, usage.measureDirectory); err != nil {
+		return usage, err
+	}
+	return usage, nil
+}
+
+func (s *pebbleStore) rejectV4ControlsWithoutLedger(ctx context.Context) error {
+	for _, prefix := range []string{v4SourcePreparationPrefix, v4TargetPreparationPrefix, v4JobAllowancePrefix, v4SourceExportPrefix} {
+		if err := rejectV4OrphanCapacity(ctx, s, []byte(prefix)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *pebbleStore) measureV4AllowanceRecords(ctx context.Context, budget *v4ControlBudget) error {
+	return s.measureV4CapacityRange(v4JobAllowancePrefix, budget, func(key, _ []byte) error {
+		if len(key) != v4SequenceBytes {
+			return errV4StoredCapacity
+		}
+		_, err := readV4JobCapacity(ctx, s, binary.BigEndian.Uint64(key), 0)
+		if errors.Is(err, ErrKeyNotFound) {
+			return errV4StoredCapacity
+		}
+		return err
+	})
+}
+
+func (s *pebbleStore) measureV4CapacityRange(namespace string, budget *v4ControlBudget, visit func([]byte, []byte) error) (err error) {
 	prefix := s.keys.meta([]byte(RaftControlMetadataPrefix + namespace))
 	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: PrefixScanEnd(prefix)})
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, it.Close()) }()
-	var job uint64
-	var plan [32]byte
 	for ok := it.First(); ok; ok = it.Next() {
 		value, err := s.readCapacityMeasureValue(it)
 		if err != nil {
@@ -58,8 +95,8 @@ func (s *pebbleStore) measureV4CapacityRange(namespace string, budget *v4Control
 		}
 		tail := it.Key()[len(prefix):]
 		budget.add(len(namespace)+len(tail), len(value))
-		if reservations {
-			if err := measureV4OutstandingCredit(tail, value, &job, &plan, budget); err != nil {
+		if visit != nil {
+			if err := visit(tail, value); err != nil {
 				return err
 			}
 		}
@@ -78,34 +115,132 @@ func (s *pebbleStore) readCapacityMeasureValue(it *pebble.Iterator) ([]byte, err
 	return s.decodeRaftControlValue(it.Key(), value)
 }
 
-func measureV4OutstandingCredit(key, value []byte, job *uint64, plan *[32]byte, budget *v4ControlBudget) error {
-	if len(key) != 2*v4SequenceBytes || len(value) != v4JobBudgetSize {
-		return ErrInvalidExportBudget
-	}
-	id := binary.BigEndian.Uint64(key)
-	bracket := binary.BigEndian.Uint64(key[v4SequenceBytes:])
-	if id == 0 || (bracket == 0) != (id != *job) {
-		return ErrInvalidExportBudget
-	}
-	digest := value[:len(*plan)]
-	if bracket == 0 {
-		*job = id
-		copy(plan[:], digest)
-	}
-	if *plan == ([32]byte{}) || !bytes.Equal(plan[:], digest) {
-		return ErrInvalidExportBudget
-	}
-	return applyV4OutstandingBalance(bracket, value[len(*plan):], budget)
+type v4RestoredCredits struct {
+	store    *pebbleStore
+	ctx      context.Context
+	budget   *v4ControlBudget
+	job      uint64
+	digest   [sha256.Size]byte
+	brackets []V4BracketCapacity
+	used     map[v4AllowanceAddress]V4ControlCapacity
+	source   map[v4AllowanceAddress]bool
+	legacy   bool
 }
 
-func applyV4OutstandingBalance(bracket uint64, value []byte, budget *v4ControlBudget) error {
-	records := binary.BigEndian.Uint64(value)
-	size := binary.BigEndian.Uint64(value[v4SequenceBytes:])
-	pages := binary.BigEndian.Uint64(value[2*v4SequenceBytes:])
-	if (bracket == 0) != (pages == 0) || records > math.MaxInt64 || size > math.MaxInt64 {
-		return ErrInvalidExportBudget
+func (r *v4RestoredCredits) measure(key, value []byte) error {
+	if len(key) != 2*v4SequenceBytes || len(value) != v4JobBudgetSize {
+		return errV4StoredCapacity
 	}
-	budget.records -= int64(records)
-	budget.remainingBytes -= int64(size)
-	return budget.err()
+	job := binary.BigEndian.Uint64(key)
+	bracket := binary.BigEndian.Uint64(key[v4SequenceBytes:])
+	balance := decodeV4Allowance(value[sha256.Size:])
+	pages := binary.BigEndian.Uint64(value[sha256.Size+2*v4SequenceBytes:])
+	v2 := pages&v4JobCapacityV2 != 0
+	pages &^= v4JobCapacityV2
+	want, err := r.allowance(job, bracket, value[:sha256.Size], v2)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(r.digest[:], value[:sha256.Size]) || !balance.valid() || (bracket == 0) != (pages == 0) {
+		return errV4StoredCapacity
+	}
+	if err := r.checkV4SourceUsage(v4AllowanceAddress{job, bracket}); err != nil {
+		return err
+	}
+	if !r.legacy {
+		used := r.used[v4AllowanceAddress{job, bracket}]
+		if !matchesV4RestoredAllowance(want, pages, balance, used) {
+			return errV4StoredCapacity
+		}
+	}
+	r.budget.records -= balance.Records
+	r.budget.remainingBytes -= balance.Bytes
+	return r.budget.err()
+}
+
+func (r *v4RestoredCredits) checkV4SourceUsage(address v4AllowanceAddress) error {
+	if opening, exists := r.source[address]; exists {
+		if r.legacy || !opening {
+			return errV4StoredCapacity
+		}
+		delete(r.source, address)
+	}
+	return nil
+}
+
+func matchesV4RestoredAllowance(want V4BracketCapacity, pages uint64, balance, used V4ControlCapacity) bool {
+	return pages == want.MaxPages && balance.Records+used.Records == want.Control.Records &&
+		balance.Bytes+used.Bytes == want.Control.Bytes
+}
+
+func (r *v4RestoredCredits) allowance(job, bracket uint64, digest []byte, v2 bool) (V4BracketCapacity, error) {
+	if bracket == 0 {
+		return r.start(job, digest, v2)
+	}
+	if r.legacy && !v2 && job == r.job {
+		return V4BracketCapacity{}, nil
+	}
+	if !v2 || job != r.job || len(r.brackets) == 0 || r.brackets[0].Bracket != bracket {
+		return V4BracketCapacity{}, errV4StoredCapacity
+	}
+	want := r.brackets[0]
+	r.brackets = r.brackets[1:]
+	return want, nil
+}
+
+func (r *v4RestoredCredits) start(job uint64, digest []byte, v2 bool) (V4BracketCapacity, error) {
+	if job <= r.job || len(r.brackets) != 0 {
+		return V4BracketCapacity{}, errV4StoredCapacity
+	}
+	raw, err := readV4Metadata(r.ctx, r.store, v4JobAllowanceKey(job))
+	if errors.Is(err, ErrKeyNotFound) {
+		// The first isolated ledger format had no independent allowance
+		// record. Preserve aggregate verification for those jobs.
+		if v2 || bytes.Equal(digest, make([]byte, sha256.Size)) {
+			return V4BracketCapacity{}, errV4StoredCapacity
+		}
+		r.job, r.legacy = job, true
+		copy(r.digest[:], digest)
+		return V4BracketCapacity{}, nil
+	}
+	if err != nil {
+		return V4BracketCapacity{}, err
+	}
+	if !v2 {
+		return V4BracketCapacity{}, errV4StoredCapacity
+	}
+	terminal, brackets, err := decodeV4JobAllowances(raw)
+	if err != nil {
+		return V4BracketCapacity{}, err
+	}
+	r.job, r.digest, r.brackets, r.legacy = job, sha256.Sum256(raw), brackets, false
+	return V4BracketCapacity{Control: terminal}, nil
+}
+
+func decodeV4JobAllowances(raw []byte) (V4ControlCapacity, []V4BracketCapacity, error) {
+	const head = sha256.Size + 2*v4SequenceBytes
+	const bracketSize = 4 * v4SequenceBytes
+	if len(raw) < head+bracketSize || len(raw) > head+v4MaxReservedBrackets*bracketSize || (len(raw)-head)%bracketSize != 0 {
+		return V4ControlCapacity{}, nil, errV4StoredCapacity
+	}
+	terminal := decodeV4Allowance(raw[sha256.Size:head])
+	var brackets []V4BracketCapacity
+	for raw := raw[head:]; len(raw) != 0; raw = raw[bracketSize:] {
+		brackets = append(brackets, V4BracketCapacity{
+			Bracket: binary.BigEndian.Uint64(raw), MaxPages: binary.BigEndian.Uint64(raw[v4SequenceBytes:]),
+			Control: decodeV4Allowance(raw[2*v4SequenceBytes:]),
+		})
+	}
+	if !validV4JobAllowances(brackets, terminal) {
+		return V4ControlCapacity{}, nil, errV4StoredCapacity
+	}
+	return terminal, brackets, nil
+}
+
+func decodeV4Allowance(raw []byte) V4ControlCapacity {
+	records, size := binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[v4SequenceBytes:])
+	if records > math.MaxInt64 || size > math.MaxInt64 {
+		return V4ControlCapacity{-1, -1}
+	}
+	return V4ControlCapacity{Records: int64(records), Bytes: int64(size)}
 }

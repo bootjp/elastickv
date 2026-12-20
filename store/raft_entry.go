@@ -72,19 +72,19 @@ type raftEntryScopeKey struct{}
 // context of ApplyRaftEntry's callback. It is owned by the goroutine that
 // runs the callback and is never shared.
 type raftEntryScope struct {
-	generationRevision uint64
-	generationChanged  bool
-	generationSnapshot *pebble.Snapshot
-	generationOwners   MigrationServingState
-	v4Measured         v4MeasuredUsage
-	drainPublication   bool
-	v4SourceDecision   *MigrationOwnershipState
-	v4SourceOwnership  *v4SourceOwnershipClear
-	closed             bool
-	store              *pebbleStore
-	db                 *pebble.DB
-	batch              *pebble.Batch
-	appliedIndex       uint64
+	generationRevision     uint64
+	generationChanged      bool
+	generationSnapshot     *pebble.Snapshot
+	generationOwners       MigrationServingState
+	v4Measured             v4MeasuredUsage
+	drainPublication       bool
+	v4ParticipantDecision  *MigrationOwnershipState
+	v4ParticipantOwnership *v4ParticipantOwnershipClear
+	closed                 bool
+	store                  *pebbleStore
+	db                     *pebble.DB
+	batch                  *pebble.Batch
+	appliedIndex           uint64
 	// OCC counts every staged version, including non-advertised projections.
 	// Only advertised commits may advance the data watermark at publication.
 	minStagedTS           uint64 // lowest timestamp that could become visible before sync
@@ -336,7 +336,7 @@ func (s *pebbleStore) publishRaftEntryMirrors(scope *raftEntryScope, newLastTS u
 	if scope.advance {
 		s.updateLastCommitTS(newLastTS)
 	}
-	if clear := scope.v4SourceOwnership; clear != nil {
+	if clear := scope.v4ParticipantOwnership; clear != nil {
 		s.migrationAdmission = buildMigrationServingAdmission(clear.ownership, clear.partitions)
 		s.migrationReadinessCache = upsertReadinessCacheWithoutJob(s.migrationReadinessCache, clear.job)
 	}

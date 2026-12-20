@@ -6,6 +6,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
@@ -16,7 +17,7 @@ import (
 func (i *Internal) AdvanceV4SourcePreparation(ctx context.Context, cut distribution.MigrationCut,
 	targetWatermark uint64, admission kv.OperationAdmission,
 ) (progress kv.V4SourcePreparation, err error) {
-	return i.submitV4SourcePreparation(ctx, cut, targetWatermark, nil, admission)
+	return i.submitV4SourcePreparation(ctx, cut, targetWatermark, nil, nil, admission)
 }
 
 // PrepareV4MigrationSource records the immutable export plan at the
@@ -25,11 +26,29 @@ func (i *Internal) AdvanceV4SourcePreparation(ctx context.Context, cut distribut
 func (i *Internal) PrepareV4MigrationSource(ctx context.Context, cut distribution.MigrationCut,
 	targetWatermark uint64, plan kv.V4SourceExportPlan, admission kv.OperationAdmission,
 ) (kv.V4SourcePreparation, error) {
-	return i.submitV4SourcePreparation(ctx, cut, targetWatermark, &plan, admission)
+	plan.CheckpointRecords = true
+	return i.submitV4SourcePreparation(ctx, cut, targetWatermark, &plan, nil, admission)
+}
+
+// CommitV4SourceExportCheckpoint returns only data durably applied by the
+// source. The immutable page can be resolved again after a lost response.
+func (i *Internal) CommitV4SourceExportCheckpoint(ctx context.Context, cut distribution.MigrationCut, targetWatermark,
+	bracket, sequence uint64, admission kv.OperationAdmission,
+) (kv.V4SourceExportCheckpoint, error) {
+	st, ok := i.store.(v4HistoryStore)
+	if !ok {
+		return kv.V4SourceExportCheckpoint{}, errors.WithStack(store.ErrNotSupported)
+	}
+	position := kv.V4SourceExportCheckpoint{Bracket: bracket, Sequence: sequence}
+	if _, err := i.submitV4SourcePreparation(ctx, cut, targetWatermark, nil, &position, admission); err != nil {
+		return kv.V4SourceExportCheckpoint{}, err
+	}
+	checkpoint, err := kv.ReadV4SourceExportCheckpoint(ctx, st, cut.JobID, bracket, sequence)
+	return checkpoint, errors.WithStack(err)
 }
 
 func (i *Internal) submitV4SourcePreparation(ctx context.Context, cut distribution.MigrationCut,
-	targetWatermark uint64, plan *kv.V4SourceExportPlan, admission kv.OperationAdmission,
+	targetWatermark uint64, plan *kv.V4SourceExportPlan, position *kv.V4SourceExportCheckpoint, admission kv.OperationAdmission,
 ) (progress kv.V4SourcePreparation, err error) {
 	st, ok := i.store.(v4HistoryStore)
 	proposer, termFenced := i.migrationProposer.(raftengine.TermFencedProposer)
@@ -46,13 +65,50 @@ func (i *Internal) submitV4SourcePreparation(ctx context.Context, cut distributi
 			progress = kv.V4SourcePreparation{}
 		}
 	}()
-	return i.advanceV4SourcePreparation(ctx, st, proposer, cut, targetWatermark, plan)
+	return i.advanceV4SourcePreparation(ctx, st, proposer, cut, targetWatermark, plan, position)
 }
 
 func (i *Internal) advanceV4SourcePreparation(ctx context.Context, st v4HistoryStore, proposer raftengine.TermFencedProposer,
-	cut distribution.MigrationCut, targetWatermark uint64, plan *kv.V4SourceExportPlan,
+	cut distribution.MigrationCut, targetWatermark uint64, plan *kv.V4SourceExportPlan, position *kv.V4SourceExportCheckpoint,
 ) (kv.V4SourcePreparation, error) {
 	var empty kv.V4SourcePreparation
+	cmd, err := i.v4SourcePreparationCommand(ctx, st, cut, targetWatermark, plan)
+	if err != nil {
+		return empty, err
+	}
+	progress, err := kv.ReadV4SourcePreparation(ctx, st, cut.JobID)
+	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
+		return empty, errors.WithStack(err)
+	}
+	if position != nil {
+		return i.commitV4SourceCheckpoint(ctx, st, proposer, cmd, progress, position)
+	}
+	if err := i.fillV4SourcePreparation(ctx, &cmd, progress, err == nil); err != nil {
+		return empty, err
+	}
+	return proposeV4SourcePreparation(ctx, proposer, cmd)
+}
+
+func (i *Internal) fillV4SourcePreparation(ctx context.Context, cmd *kv.V4SourcePrepareCommand,
+	progress kv.V4SourcePreparation, present bool,
+) error {
+	if cmd.Plan == nil && present && progress.CutEntry.Index == 0 {
+		checkpoint, err := kv.ScanV4SourceDrainCheckpoint(ctx, i.store, progress)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		cmd.Checkpoint = checkpoint
+	}
+	if cmd.Plan != nil && progress.PrepareEntry.Index == 0 {
+		return errors.WithStack(kv.CheckV4SourceExportData(ctx, i.store, migrationwire.Codec{}, *cmd, progress))
+	}
+	return nil
+}
+
+func (i *Internal) v4SourcePreparationCommand(ctx context.Context, st v4HistoryStore, cut distribution.MigrationCut,
+	targetWatermark uint64, plan *kv.V4SourceExportPlan,
+) (kv.V4SourcePrepareCommand, error) {
+	var empty kv.V4SourcePrepareCommand
 	term, err := i.v4ParticipantReadTerm(ctx)
 	if err != nil {
 		return empty, err
@@ -61,17 +117,27 @@ func (i *Internal) advanceV4SourcePreparation(ctx context.Context, st v4HistoryS
 	if err != nil {
 		return empty, err
 	}
-	cmd := kv.V4SourcePrepareCommand{Cut: cut, Witness: witness, Term: term, TargetWatermark: targetWatermark, Plan: plan}
-	progress, err := kv.ReadV4SourcePreparation(ctx, st, cut.JobID)
-	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
-		return empty, errors.WithStack(err)
+	return kv.V4SourcePrepareCommand{Cut: cut, Witness: witness, Term: term, TargetWatermark: targetWatermark, Plan: plan}, nil
+}
+
+func (i *Internal) commitV4SourceCheckpoint(ctx context.Context, st v4HistoryStore, proposer raftengine.TermFencedProposer,
+	cmd kv.V4SourcePrepareCommand, progress kv.V4SourcePreparation, position *kv.V4SourceExportCheckpoint,
+) (kv.V4SourcePreparation, error) {
+	if err := kv.CheckV4SourceExportBinding(cmd.Cut, cmd.TargetWatermark, progress); err != nil {
+		return kv.V4SourcePreparation{}, errors.WithStack(err)
 	}
-	if plan == nil && err == nil && progress.CutEntry.Index == 0 {
-		cmd.Checkpoint, err = kv.ScanV4SourceDrainCheckpoint(ctx, i.store, progress)
-		if err != nil {
-			return empty, errors.WithStack(err)
-		}
+	_, err := kv.ReadV4SourceExportCheckpoint(ctx, st, cmd.Cut.JobID, position.Bracket, position.Sequence)
+	if err == nil {
+		return progress, nil
 	}
+	if !errors.Is(err, store.ErrKeyNotFound) {
+		return kv.V4SourcePreparation{}, errors.WithStack(err)
+	}
+	checkpoint, err := kv.PlanV4SourceExportCheckpoint(ctx, i.store, migrationwire.Codec{}, cmd.Cut, progress, position.Bracket, position.Sequence)
+	if err != nil {
+		return kv.V4SourcePreparation{}, errors.WithStack(err)
+	}
+	cmd.Export = &checkpoint
 	return proposeV4SourcePreparation(ctx, proposer, cmd)
 }
 

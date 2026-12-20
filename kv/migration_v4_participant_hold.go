@@ -91,6 +91,14 @@ func V4ParticipantPayloadScope(payload []byte) (raftbootstrap.Witness, bool, err
 		c, err := decodeV4ParticipantHold(payload)
 		return c.Witness, true, err
 	}
+	if bytes.HasPrefix(payload, []byte(v4OwnershipFrame)) {
+		c, err := decodeV4Ownership(payload)
+		return c.Witness, true, err
+	}
+	if bytes.HasPrefix(payload, []byte(v4TargetTransferFrame)) {
+		c, err := decodeV4TargetTransfer(payload)
+		return c.Witness, true, err
+	}
 	if bytes.HasPrefix(payload, []byte(v4TargetPrepareFrame)) {
 		c, err := decodeV4TargetPrepare(payload)
 		return c.Witness, true, err

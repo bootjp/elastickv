@@ -235,7 +235,7 @@ func (s *pebbleStore) migrationServingStateLocked(ctx context.Context) (Migratio
 	defer s.mtx.RUnlock()
 	readiness := s.migrationReadinessCache
 	if sc := s.raftEntryScopeFrom(ctx); sc != nil {
-		if scoped := sc.v4SourceOwnership; scoped != nil {
+		if scoped := sc.v4ParticipantOwnership; scoped != nil {
 			states, partitions = scoped.ownership, scoped.partitions
 			readiness = upsertReadinessCacheWithoutJob(cloneReadinessStates(readiness), scoped.job)
 		}
@@ -616,7 +616,7 @@ func validateRetiredOwnership(states []MigrationOwnershipState, jobID uint64, re
 
 func (s *pebbleStore) ClearMigrationStateWithOwnership(ctx context.Context, state MigrationOwnershipState, appliedIndex uint64) error {
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
-		return s.stageV4SourceOwnershipClear(ctx, scope, state, appliedIndex)
+		return s.stageV4ParticipantOwnershipClear(ctx, scope, state, appliedIndex)
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()

@@ -39,6 +39,37 @@ func (d MigrationDecision) StageSourceNonOwnership(ctx context.Context, st migra
 	return errors.WithStack(st.ClearMigrationStateWithOwnership(ctx, state, index))
 }
 
+// StageTargetOwnership publishes a verified, sealed generation. The caller
+// has already verified each decision bracket at the target's applied state.
+func (d MigrationDecision) StageTargetOwnership(ctx context.Context, st migrationSourceCommitStore, state store.MigrationOwnershipState, index uint64) error {
+	if d.CommitVersion <= d.Cut.Version {
+		return ErrMigrationDecision
+	}
+	if err := verifySourceDecisionPolicy(ctx, st, state, index); err != nil {
+		return err
+	}
+	target := d.Target()
+	digest, err := OwnershipPartitionDescriptorHash(target)
+	if err != nil || !d.matchesTargetOwnership(state, target, digest) {
+		return errors.Join(ErrMigrationDecision, err)
+	}
+	raw, err := d.encode()
+	if err != nil {
+		return err
+	}
+	if err := store.StageV4TargetMigrationDecision(ctx, st, raw, state); err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(st.ClearMigrationStateWithOwnership(ctx, state, index))
+}
+
+func (d MigrationDecision) matchesTargetOwnership(state store.MigrationOwnershipState, target RouteDescriptor, digest []byte) bool {
+	return state.JobID == d.Cut.JobID && state.CatalogVersion == d.CommitVersion &&
+		state.Role == store.MigrationOwner && !state.Staged &&
+		state.LocalGroupID == target.GroupID && state.OwnerGroupID == target.GroupID &&
+		sourceNonOwnershipMatchesRoute(state, target, digest)
+}
+
 func (d MigrationDecision) matchesSourceNonOwnership(state store.MigrationOwnershipState, target RouteDescriptor, digest []byte) bool {
 	return state.JobID == d.Cut.JobID && state.CatalogVersion == d.CommitVersion &&
 		state.Role == store.MigrationNonOwner && !state.Staged &&

@@ -82,6 +82,32 @@ func (t *MigrationV4Transfer) StageSeal(raw []byte) error {
 	return t.stageProjectedSeal(raw)
 }
 
+// ReadV4TargetSeal resolves a persisted sealed bracket. The caller must
+// establish the target participant's applied barrier before using it.
+func ReadV4TargetSeal(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64) ([]byte, error) {
+	key := v4JobKey(&v4.JobHeader{JobID: job, BracketID: bracket})
+	return readV4Metadata(ctx, st, v4MetadataKey(key, 's', 0))
+}
+
+// VerifyV4StoredTargetPage compares a replay with the originally staged
+// canonical bytes and source digest without modifying a newer applied state.
+func VerifyV4StoredTargetPage(ctx context.Context, st RaftControlMetadataStore, job, bracket, sequence uint64,
+	raw []byte, digest [sha256.Size]byte,
+) error {
+	key := v4JobKey(&v4.JobHeader{JobID: job, BracketID: bracket})
+	stored, err := readV4Metadata(ctx, st, v4MetadataKey(key, 'p', sequence))
+	if errors.Is(err, ErrKeyNotFound) {
+		return ErrMigrationOwnership
+	}
+	if err != nil {
+		return err
+	}
+	if len(stored) < sha256.Size || !bytes.Equal(stored[:sha256.Size], digest[:]) || !bytes.Equal(stored[sha256.Size:], raw) {
+		return ErrMigrationOwnership
+	}
+	return nil
+}
+
 func v4IndexedScope(ctx context.Context, st RaftControlMetadataStore) any {
 	switch owner := st.(type) {
 	case *mvccStore:

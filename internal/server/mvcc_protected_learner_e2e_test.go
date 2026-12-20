@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/assert"
@@ -283,11 +285,12 @@ func nativeV4HistoryTestInternal(rt *clusterbootstrap.GroupRuntime) *adapter.Int
 
 func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *testing.T) {
 	artifacts := t.TempDir()
-	first := stageTestV4HistoryParticipant(t, artifacts, 1)
-	second := stageTestV4HistoryParticipant(t, artifacts, 2)
+	first, _ := stageTestV4HistoryParticipant(t, artifacts, 1)
+	second, reopenTarget := stageTestV4HistoryParticipant(t, artifacts, 2)
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 	source := first()
 	target := second()
+	writeV4SourceHistory(t, source)
 	cut := testReserveV4NativeCatalog(t, source, target.runtime.Spec.ID)
 	sourceHold := testConfirmProtectedHistory(t, source, cut)
 	targetHold := testConfirmProtectedHistory(t, target, cut)
@@ -304,11 +307,25 @@ func TestProtectedV4ParticipantsConfirmHistoryThroughIndependentNativeRaft(t *te
 	require.NoError(t, err)
 	require.Greater(t, prepared.CutEntry.Index, frozen.Frozen.Index)
 	require.GreaterOrEqual(t, prepared.FenceTS, targetWatermark)
-	testV4TargetPreparation(t, source, target, cut, prepared, targetHold)
+	testV4TargetPreparation(t, source, target, cut, prepared, targetHold, reopenTarget)
+}
+
+func writeV4SourceHistory(t *testing.T, source *enablementProtectedNode) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	key, value := []byte("v4-moved"), []byte("held history")
+	_, err := source.coordinate.Dispatch(ctx, &kv.OperationGroup[kv.OP]{Elems: []*kv.Elem[kv.OP]{
+		{Op: kv.Put, Key: key, Value: value},
+	}})
+	require.NoError(t, err)
+	actual, err := source.runtime.Store.GetAt(ctx, key, source.runtime.Store.LastCommitTS())
+	require.NoError(t, err)
+	require.Equal(t, value, actual)
 }
 
 func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtectedNode, cut distribution.MigrationCut,
-	source kv.V4SourcePreparation, hold store.MVCCHistoryHold,
+	source kv.V4SourcePreparation, hold store.MVCCHistoryHold, reopenTarget func() *enablementProtectedNode,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
@@ -319,6 +336,7 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	sourcePlan := nativeTestSourcePlan(t, command.Brackets, command.Terminal)
 	producer := nativeV4HistoryTestInternal(sourceNode.runtime)
 	testV4SourceRejectsUnservableDescriptor(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, source, sourcePlan)
+	testV4SourceRejectsInsufficientExportCapacity(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, source, sourcePlan)
 	prepared, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark,
 		sourcePlan, sourceNode.domain.OperationAdmission)
 	require.NoError(t, err)
@@ -343,14 +361,251 @@ func testV4TargetPreparation(t *testing.T, sourceNode, node *enablementProtected
 	retry, err := internal.PrepareV4MigrationTarget(ctx, command, node.domain.OperationAdmission)
 	require.NoError(t, err)
 	require.Equal(t, result, retry)
+	checkpoint := testV4SourceCheckpoint(t, ctx, producer, sourceNode.domain.OperationAdmission, cut, prepared, command.Brackets[0])
+	testV4TargetCheckpoint(t, ctx, internal, node.domain.OperationAdmission, cut, checkpoint)
+	brackets := testV4TransferRPC(t, sourceNode, node, cut, prepared, command.Brackets, checkpoint.Bracket)
 
 	meta, ok := rt.Store.(store.RaftControlMetadataStore)
 	require.True(t, ok)
-	raw, err := store.ReadV4TargetPreparation(ctx, meta, cut.JobID)
+	raw, err := store.ReadV4TargetPreparation(t.Context(), meta, cut.JobID)
 	require.NoError(t, err)
 	var durable kv.V4TargetPreparation
 	require.NoError(t, json.Unmarshal(raw, &durable))
 	require.Equal(t, result, durable)
+	decision := testV4CatalogCommit(t, sourceNode, node, cut, prepared, durable, brackets)
+	node.close()
+	recovered := reopenTarget()
+	testV4OwnershipPublication(t, sourceNode, recovered, decision)
+}
+
+func testV4SourceCheckpoint(t *testing.T, ctx context.Context, producer *adapter.Internal,
+	admission kv.OperationAdmission, cut distribution.MigrationCut, source kv.V4SourcePreparation, bracket kv.V4TargetBracket,
+) kv.V4SourceExportCheckpoint {
+	t.Helper()
+	var opening pb.MigrationV4AuthenticatedHeader
+	require.NoError(t, pb.UnmarshalMigrationV4(bracket.Header, &opening))
+	id := opening.GetHeader().GetBracketId()
+	first, err := producer.CommitV4SourceExportCheckpoint(ctx, cut, source.TargetWatermark, id, 1, admission)
+	require.NoError(t, err)
+	retry, err := producer.CommitV4SourceExportCheckpoint(ctx, cut, source.TargetWatermark, id, 1, admission)
+	require.NoError(t, err)
+	require.Equal(t, first, retry)
+	require.Greater(t, first.Applied.Index, source.PrepareEntry.Index)
+	var page pb.MigrationV4Page
+	require.NoError(t, pb.UnmarshalMigrationV4(first.Canonical, &page))
+	require.True(t, page.GetTerminal())
+	var seal pb.MigrationV4Seal
+	require.NoError(t, pb.UnmarshalMigrationV4(first.Seal, &seal))
+	require.EqualValues(t, 1, seal.GetEventCount())
+	require.Equal(t, page.GetHeaderDigest(), seal.GetHeaderDigest())
+	require.Len(t, page.GetOrderedEvents().GetEvents(), 1)
+	require.Equal(t, []byte("v4-moved"), page.GetOrderedEvents().GetEvents()[0].GetRawKey())
+	require.Equal(t, []byte("held history"), page.GetOrderedEvents().GetEvents()[0].GetPayload())
+	return first
+}
+
+func testV4TargetCheckpoint(t *testing.T, ctx context.Context, target *adapter.Internal,
+	admission kv.OperationAdmission, cut distribution.MigrationCut, checkpoint kv.V4SourceExportCheckpoint,
+) {
+	t.Helper()
+	_, err := target.ApplyV4TargetCheckpoint(ctx, cut, checkpoint, true, admission)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership, "seal cannot precede the terminal page")
+}
+
+type nativeV4TransferBracket struct {
+	id, terminal uint64
+	opening      []byte
+	seal         []byte
+}
+
+func commitNativeV4TransferBrackets(t *testing.T, ctx context.Context, source *enablementProtectedNode, actor *adapter.Internal,
+	cut distribution.MigrationCut, prepared kv.V4SourcePreparation, openings []kv.V4TargetBracket,
+) map[[32]byte]nativeV4TransferBracket {
+	t.Helper()
+	byDigest := make(map[[32]byte]nativeV4TransferBracket, len(openings))
+	for _, opening := range openings {
+		var header pb.MigrationV4AuthenticatedHeader
+		require.NoError(t, pb.UnmarshalMigrationV4(opening.Header, &header))
+		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(header.Header)
+		require.NoError(t, err)
+		id := header.GetHeader().GetBracketId()
+		digest := sha256.Sum256(raw)
+		var terminal kv.V4SourceExportCheckpoint
+		for sequence := uint64(1); sequence <= opening.MaxPages; sequence++ {
+			terminal, err = actor.CommitV4SourceExportCheckpoint(ctx, cut, prepared.TargetWatermark, id, sequence, source.domain.OperationAdmission)
+			require.NoError(t, err)
+			if len(terminal.Seal) != 0 {
+				break
+			}
+		}
+		require.NotEmpty(t, terminal.Seal, "source bracket %d must reach a sealed terminal page", id)
+		byDigest[digest] = nativeV4TransferBracket{id: id, terminal: terminal.Sequence, opening: opening.Header, seal: terminal.Seal}
+	}
+	return byDigest
+}
+
+func testV4TransferRPC(t *testing.T, source, target *enablementProtectedNode, cut distribution.MigrationCut,
+	prepared kv.V4SourcePreparation, openings []kv.V4TargetBracket, retryBracket uint64,
+) map[[32]byte]nativeV4TransferBracket {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	sourceInternal := nativeV4HistoryTestInternal(source.runtime)
+	brackets := commitNativeV4TransferBrackets(t, ctx, source, sourceInternal, cut, prepared, openings)
+	resolve := func(ctx context.Context, want [32]byte, seq uint64) (distribution.MigrationCut, []byte, kv.V4SourceExportCheckpoint, error) {
+		bracket, found := brackets[want]
+		if !found || seq == 0 || seq > bracket.terminal {
+			return distribution.MigrationCut{}, nil, kv.V4SourceExportCheckpoint{}, store.ErrMigrationOwnership
+		}
+		checkpoint, err := sourceInternal.CommitV4SourceExportCheckpoint(ctx, cut, prepared.TargetWatermark,
+			bracket.id, seq, source.domain.OperationAdmission)
+		return cut, bracket.opening, checkpoint, err
+	}
+	targetInternal := nativeV4HistoryTestInternal(target.runtime)
+	client := nativeV4TransferClient(t, ctx, target.runtime.BootstrapPeerConfig,
+		adapter.NewMigrationV4Receiver(targetInternal, target.domain.OperationAdmission, resolve))
+	for _, bracket := range brackets {
+		transferNativeV4Bracket(t, ctx, source, sourceInternal, client, cut, prepared, bracket)
+		if bracket.id == retryBracket {
+			transferNativeV4Bracket(t, ctx, source, sourceInternal, client, cut, prepared, bracket)
+		}
+	}
+	return brackets
+}
+
+func transferNativeV4Bracket(t *testing.T, ctx context.Context, source *enablementProtectedNode, actor *adapter.Internal,
+	client pb.MigrationV4Client, cut distribution.MigrationCut, prepared kv.V4SourcePreparation, bracket nativeV4TransferBracket,
+) {
+	t.Helper()
+	ack, err := actor.TransferV4SourceBracket(ctx, client, cut, prepared.TargetWatermark,
+		bracket.id, bracket.terminal, source.domain.OperationAdmission)
+	require.NoError(t, err)
+	require.Equal(t, sha256.Sum256(bracket.seal), ack)
+}
+
+func nativeV4TransferClient(t *testing.T, ctx context.Context, peerConfig *clusterbootstrap.BootstrapPeerConfig,
+	receiver pb.MigrationV4Server,
+) pb.MigrationV4Client {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(peerConfig.ServerTLS)), adapter.MigrationV4CodecOption(false))
+	t.Cleanup(server.Stop)
+	pb.RegisterMigrationV4Server(server, receiver)
+	go func() { _ = server.Serve(listener) }()
+	client, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(peerConfig.ClientTLS)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return pb.NewMigrationV4Client(client)
+}
+
+func testV4CatalogCommit(t *testing.T, source, target *enablementProtectedNode, cut distribution.MigrationCut,
+	sourcePrepare kv.V4SourcePreparation, targetPrepare kv.V4TargetPreparation, brackets map[[32]byte]nativeV4TransferBracket,
+) distribution.MigrationDecision {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	sourceRaw, err := json.Marshal(sourcePrepare)
+	require.NoError(t, err)
+	targetRaw, err := json.Marshal(targetPrepare)
+	require.NoError(t, err)
+	cut.SourcePrepare, cut.TargetPrepare = sha256.Sum256(sourceRaw), sha256.Sum256(targetRaw)
+	cut.FenceTS, cut.TargetWatermark = sourcePrepare.FenceTS, targetPrepare.Watermark
+	pair := nativeV4CatalogCommitPair(t, ctx, target, cut, sourcePrepare.Manifest, brackets)
+	rt := source.runtime
+	snapshot, err := distribution.NewCatalogStore(rt.Store).Snapshot(ctx)
+	require.NoError(t, err)
+	require.Len(t, snapshot.Routes, 2)
+	intent := kv.MigrationV4CatalogCommand{ExpectedVersion: snapshot.Version, CatalogRouteID: snapshot.Routes[0].RouteID,
+		CommitTS: max(snapshot.ReadTS, cut.FenceTS) + 1, Commit: &pair}
+	operation := raftbootstrap.OperationID{2}
+	decision, err := proposeV4CatalogCommit(ctx, rt, intent, operation)
+	require.NoError(t, err)
+	require.Equal(t, snapshot.Version+1, decision.CommitVersion)
+	require.Equal(t, cut.TargetGroup, decision.Target().GroupID)
+	require.Equal(t, distribution.RouteStateActive, decision.Target().State)
+	require.Equal(t, cut.FenceTS, decision.Target().MinWriteTSExclusive)
+	require.Equal(t, pair.Source.Exports, decision.Exports)
+	retried, err := proposeV4CatalogCommit(ctx, rt, intent, operation)
+	require.NoError(t, err)
+	require.Equal(t, decision, retried)
+	return retried
+}
+
+func testV4OwnershipPublication(t *testing.T, source, target *enablementProtectedNode, decision distribution.MigrationDecision) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
+	defer cancel()
+	src, dst := nativeV4HistoryTestInternal(source.runtime), nativeV4HistoryTestInternal(target.runtime)
+	key := []byte("v4-moved")
+	route := decision.Target()
+	end := append([]byte{}, key...)
+	end = append(end, 0)
+	lookup := kv.AppliedGenerationLookup(migrationwire.Codec{})
+	_, err := lookup(ctx, target.runtime.Store, route.GroupID, route.RouteID, key, end)
+	require.ErrorIs(t, err, kv.ErrRouteCutoverPending)
+	substituted := decision
+	substituted.Exports = slices.Clone(decision.Exports)
+	substituted.Exports[0].Seal[0] ^= 1
+	require.ErrorIs(t, src.PublishV4Ownership(ctx, substituted, source.domain.OperationAdmission), store.ErrMigrationOwnership)
+	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
+	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
+	require.NoError(t, src.PublishV4Ownership(ctx, decision, source.domain.OperationAdmission))
+	require.NoError(t, dst.PublishV4Ownership(ctx, decision, target.domain.OperationAdmission))
+	owners, ok := source.runtime.Store.(store.MigrationOwnershipStore)
+	require.True(t, ok)
+	view, err := owners.MigrationServingState(ctx)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(view.Ownership, func(owner store.MigrationOwnershipState) bool {
+		return owner.JobID == decision.Cut.JobID && owner.Role == store.MigrationNonOwner
+	}))
+	binding, err := lookup(ctx, target.runtime.Store, route.GroupID, route.RouteID, key, end)
+	require.NoError(t, err)
+	meta, ok := target.runtime.Store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	got, err := binding.GetAt(ctx, meta, key, route.MinWriteTSExclusive)
+	require.NoError(t, err)
+	require.Equal(t, []byte("held history"), got.Value)
+}
+
+func nativeV4CatalogCommitPair(t *testing.T, ctx context.Context, target *enablementProtectedNode, cut distribution.MigrationCut,
+	manifestDigest [32]byte, brackets map[[32]byte]nativeV4TransferBracket,
+) kv.V4CatalogCommit {
+	t.Helper()
+	owned, finish, err := target.domain.OperationAdmission(ctx, cut.TargetGroup, kv.AdmissionMaintenance)
+	require.NoError(t, err)
+	_, err = target.runtime.Engine.LinearizableRead(owned)
+	require.NoError(t, err)
+	meta, ok := target.runtime.Store.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	manifest, err := distribution.PlanMigrationV4Manifest(cut.Source.Start, cut.Source.End)
+	require.NoError(t, err)
+	require.Equal(t, manifestDigest, manifest.Digest())
+	byID := make(map[uint64][32]byte, len(brackets))
+	for digest, bracket := range brackets {
+		byID[bracket.id] = digest
+	}
+	pair := kv.V4CatalogCommit{
+		Source: distribution.MigrationDecision{Cut: cut, Manifest: manifestDigest},
+		Target: distribution.MigrationDecision{Cut: cut, Manifest: manifestDigest},
+	}
+	for _, entry := range manifest.Entries() {
+		if entry.Disposition != distribution.MigrationV4Export {
+			continue
+		}
+		headerDigest, found := byID[entry.BracketID]
+		require.True(t, found)
+		targetSeal, err := store.ReadV4TargetSeal(owned, meta, cut.JobID, entry.BracketID)
+		require.NoError(t, err)
+		pair.Source.Exports = append(pair.Source.Exports, distribution.MigrationSeal{
+			BracketID: entry.BracketID, Header: headerDigest, Seal: sha256.Sum256(brackets[headerDigest].seal),
+		})
+		pair.Target.Exports = append(pair.Target.Exports, distribution.MigrationSeal{
+			BracketID: entry.BracketID, Header: headerDigest, Seal: sha256.Sum256(targetSeal),
+		})
+	}
+	require.NoError(t, finish(nil))
+	return pair
 }
 
 func testV4SourceRejectsUnservableDescriptor(t *testing.T, ctx context.Context, producer *adapter.Internal,
@@ -366,6 +621,16 @@ func testV4SourceRejectsUnservableDescriptor(t *testing.T, ctx context.Context, 
 	invalid.TargetBrackets[0].Header = raw
 	_, err = producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark, invalid, admission)
 	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+}
+
+func testV4SourceRejectsInsufficientExportCapacity(t *testing.T, ctx context.Context, producer *adapter.Internal,
+	admission kv.OperationAdmission, cut distribution.MigrationCut, source kv.V4SourcePreparation, invalid kv.V4SourceExportPlan,
+) {
+	t.Helper()
+	invalid.TargetBrackets = slices.Clone(invalid.TargetBrackets)
+	invalid.TargetBrackets[0].Generation = store.GenerationCapacity{}
+	_, err := producer.PrepareV4MigrationSource(ctx, cut, source.TargetWatermark, invalid, admission)
+	require.ErrorIs(t, err, store.ErrInvalidExportBudget)
 }
 
 func nativeTestSourcePlan(t *testing.T, brackets []kv.V4TargetBracket, terminal store.V4ControlCapacity) kv.V4SourceExportPlan {
@@ -461,7 +726,7 @@ func testReserveV4NativeCatalog(t *testing.T, source *enablementProtectedNode, t
 	return cut
 }
 
-func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64) func() *enablementProtectedNode {
+func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint64) (start, reopen func() *enablementProtectedNode) {
 	t.Helper()
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
@@ -492,13 +757,17 @@ func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint6
 	writeMVCCActivationTestJSON(t, source.configDir, filepath.Base(configPath), source.raw)
 	enablementStartProtected(t, base, source.configDir, group).close()
 	trust := installLearnerTestTrust(t, artifacts, source, identities[1], manifest)
-	return func() *enablementProtectedNode {
-		node := enablementStartProtected(t, base, source.configDir, group)
+	reopen = func() *enablementProtectedNode {
+		return enablementStartProtected(t, base, source.configDir, group)
+	}
+	start = func() *enablementProtectedNode {
+		node := reopen()
 		publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
 		enableScopedActivationTestFences(t, node)
 		publishTestV4HistoryActivation(t, node, trust)
 		return node
 	}
+	return start, reopen
 }
 
 func publishTestV4HistoryActivation(t *testing.T, node *enablementProtectedNode, trust mvccActivationTrust) {

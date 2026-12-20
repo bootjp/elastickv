@@ -22,16 +22,18 @@ type V4SourcePrepareCommand struct {
 	Witness         raftbootstrap.Witness
 	Term            uint64
 	TargetWatermark uint64
-	Checkpoint      *V4SourceDrainCheckpoint `json:",omitempty"`
-	Plan            *V4SourceExportPlan      `json:",omitempty"`
+	Checkpoint      *V4SourceDrainCheckpoint  `json:",omitempty"`
+	Plan            *V4SourceExportPlan       `json:",omitempty"`
+	Export          *V4SourceExportCheckpoint `json:",omitempty"`
 }
 
 // V4SourceExportPlan binds the target export profile and the source's
 // durable checkpoint budget to the completed source cut.
 type V4SourceExportPlan struct {
-	TargetBrackets []V4TargetBracket
-	SourceCredits  []store.V4BracketCapacity
-	Terminal       store.V4ControlCapacity
+	TargetBrackets    []V4TargetBracket
+	SourceCredits     []store.V4BracketCapacity
+	Terminal          store.V4ControlCapacity
+	CheckpointRecords bool `json:",omitempty"`
 }
 
 type V4SourceDrainCheckpoint struct {
@@ -79,8 +81,14 @@ func MarshalV4SourcePrepare(c V4SourcePrepareCommand) ([]byte, error) {
 
 func (c V4SourcePrepareCommand) valid() bool {
 	return c.Witness.Group == c.Cut.Source.GroupID && v4UndecidedReservation(c.Cut) &&
-		c.Term != 0 && c.TargetWatermark != 0 && c.TargetWatermark < math.MaxUint64 && validV4DrainCheckpoint(c.Checkpoint) &&
-		(c.Plan == nil || c.Checkpoint == nil)
+		c.Term != 0 && c.TargetWatermark != 0 && c.TargetWatermark < math.MaxUint64 && c.validPhase()
+}
+
+func (c V4SourcePrepareCommand) validPhase() bool {
+	if !validV4DrainCheckpoint(c.Checkpoint) || (c.Plan != nil && c.Checkpoint != nil) {
+		return false
+	}
+	return c.Export == nil || (c.Checkpoint == nil && c.Plan == nil && c.Export.isRequestedPage())
 }
 
 func v4UndecidedReservation(c distribution.MigrationCut) bool {
@@ -175,11 +183,11 @@ func (f *kvFSM) applyIndexedV4SourcePrepare(ctx context.Context, st v4SourcePrep
 			return errors.WithStack(err)
 		}
 		if replayed {
-			result, rejection, err = replayV4SourcePrepare(tx, st, c.Cut.JobID, entry)
+			result, rejection, err = replayV4SourcePrepare(tx, st, c, entry)
 			return err
 		}
 		result, err = f.advanceV4SourcePrepare(tx, st, c, entry)
-		if c.Plan == nil && errors.Is(err, store.ErrMigrationOwnership) {
+		if c.Plan == nil && c.Export == nil && errors.Is(err, store.ErrMigrationOwnership) {
 			rejection = err
 			return nil
 		}
@@ -200,12 +208,16 @@ func (f *kvFSM) applyIndexedV4SourcePrepare(ctx context.Context, st v4SourcePrep
 	return result
 }
 
-func replayV4SourcePrepare(ctx context.Context, st store.RaftControlMetadataStore, job uint64,
+func replayV4SourcePrepare(ctx context.Context, st store.RaftControlMetadataStore, c V4SourcePrepareCommand,
 	entry raftengine.AppliedEntryIdentity,
 ) (V4SourcePreparation, error, error) {
-	result, err := ReadV4SourcePreparation(ctx, st, job)
+	result, err := ReadV4SourcePreparation(ctx, st, c.Cut.JobID)
 	if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
 		return V4SourcePreparation{}, nil, err
+	}
+	if c.Export != nil {
+		rejection, err := replayV4ExportCheckpoint(ctx, st, c, result, entry)
+		return result, rejection, err
 	}
 	if result.CutEntry == entry || result.PrepareEntry == entry {
 		return result, nil, nil
@@ -219,7 +231,7 @@ func (f *kvFSM) advanceV4SourcePrepare(ctx context.Context, st v4SourcePrepareSt
 		return next, err
 	}
 	prior, err := ReadV4SourcePreparation(ctx, st, c.Cut.JobID)
-	if errors.Is(err, store.ErrKeyNotFound) && c.Checkpoint == nil && c.Plan == nil {
+	if errors.Is(err, store.ErrKeyNotFound) && c.Checkpoint == nil && c.Plan == nil && c.Export == nil {
 		return f.freezeV4Source(ctx, st, c.Cut, entry, next)
 	}
 	if err != nil {
@@ -260,6 +272,9 @@ func (f *kvFSM) advanceFrozenV4Source(ctx context.Context, st v4SourcePrepareSto
 	}
 	if c.Plan != nil {
 		return finalizeV4SourcePrepare(ctx, st, c, entry, prior)
+	}
+	if c.Export != nil {
+		return prior, f.stageV4SourceExportCheckpoint(ctx, st, c, prior, entry)
 	}
 	return f.applyV4SourceDrainCheckpoint(ctx, st, c, entry, prior)
 }

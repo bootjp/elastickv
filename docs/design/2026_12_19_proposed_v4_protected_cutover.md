@@ -38,10 +38,15 @@ generation allowances in one indexed batch, and records its own receipt.
 A versioned V4-only ledger separates each bracket from the terminal allowance
 and keeps unrelated controls outside migration accounting.
 
-The split RPC still uses the legacy migration workflow. Protected
-cross-group split requires an authenticated source export plan, source
-checkpoints, the V4 transfer service, target ownership publication and
-terminal recovery through the split job runner.
+The native integration test runs both PREPAREs, transfers all sealed
+brackets through TLS RPC into the target Raft log, and commits the catalog
+route change. It restarts the target between catalog COMMIT and local
+publication, then verifies the source non-owner and reads the transferred
+version through the target generation. The fixture supplies the protected
+participant resolution and catalog controller. The production split RPC
+still uses the legacy workflow. Enabling protected splits requires wiring
+the runner and runtime peer authorization, and completing terminal cleanup
+and ABORT recovery.
 
 ## Invariants
 

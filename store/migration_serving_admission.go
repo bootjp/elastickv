@@ -163,7 +163,7 @@ func (s *pebbleStore) entryMigrationServingAdmission(ctx context.Context) (migra
 	if sc == nil {
 		return state, readiness
 	}
-	if clear := sc.v4SourceOwnership; clear != nil {
+	if clear := sc.v4ParticipantOwnership; clear != nil {
 		return buildMigrationServingAdmission(clear.ownership, clear.partitions),
 			upsertReadinessCacheWithoutJob(cloneReadinessStates(readiness), clear.job)
 	}

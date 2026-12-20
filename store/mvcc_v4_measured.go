@@ -10,7 +10,7 @@ import (
 
 // Only these ranges are exclusively written by indexed V4 control staging.
 // Other control writers (including offline preparation) need a fresh scan.
-var measuredV4Ranges = [...]string{"migration-v4/", "migration-v4-index/"}
+var measuredV4Ranges = [...]string{v4BracketPrefix, v4PageIndexPrefix}
 
 type v4MeasuredUsage struct {
 	db            weak.Pointer[pebble.DB]

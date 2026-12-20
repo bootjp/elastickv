@@ -12,10 +12,14 @@ import (
 )
 
 const (
-	v4IsolatedBudgetKey = v4ControlBudgetKey + "/isolated-v1"
-	v4JobBudgetPrefix   = v4ControlBudgetKey + "/job-v1/"
-	v4JobBudgetSize     = 32 + 3*v4SequenceBytes
+	v4IsolatedBudgetKey   = v4ControlBudgetKey + "/isolated-v1"
+	v4JobBudgetPrefix     = v4ControlBudgetKey + "/job-v1/"
+	v4JobBudgetSize       = 32 + 3*v4SequenceBytes
+	v4JobAllowancePrefix  = v4ControlBudgetKey + "/allowance-v1/"
+	v4MaxReservedBrackets = 64
 )
+
+const v4JobCapacityV2 uint64 = 1 << 63
 
 var errV4StoredCapacity = errors.New("invalid persisted V4 capacity")
 
@@ -34,6 +38,7 @@ type v4JobCapacity struct {
 	plan     [32]byte
 	balance  V4ControlCapacity
 	maxPages uint64
+	v2       bool
 }
 
 func v4JobBudgetKey(job, bracket uint64) []byte {
@@ -57,6 +62,8 @@ func readV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job, br
 	}
 	c.balance = V4ControlCapacity{int64(records), int64(size)}
 	c.maxPages = binary.BigEndian.Uint64(raw[48:])
+	c.v2 = c.maxPages&v4JobCapacityV2 != 0
+	c.maxPages &^= v4JobCapacityV2
 	if c.plan == [32]byte{} || !c.balance.valid() || (bracket == 0) != (c.maxPages == 0) {
 		return v4JobCapacity{}, errV4StoredCapacity
 	}
@@ -71,7 +78,11 @@ func (c V4ControlCapacity) valid() bool {
 func (c v4JobCapacity) stage(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64) error {
 	raw := binary.BigEndian.AppendUint64(bytes.Clone(c.plan[:]), uint64(max(0, c.balance.Records)))
 	raw = binary.BigEndian.AppendUint64(raw, uint64(max(0, c.balance.Bytes)))
-	raw = binary.BigEndian.AppendUint64(raw, c.maxPages)
+	pages := c.maxPages
+	if c.v2 {
+		pages |= v4JobCapacityV2
+	}
+	raw = binary.BigEndian.AppendUint64(raw, pages)
 	return stageV4Metadata(ctx, st, v4JobBudgetKey(job, bracket), raw)
 }
 
@@ -79,11 +90,22 @@ func (c v4JobCapacity) stage(ctx context.Context, st RaftControlMetadataStore, j
 // for its terminal operations. The applied plan digest must include all
 // allowances and the full bracket plan. Retries never refill a balance.
 func StageV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) error {
+	return stageV4JobCapacity(ctx, st, job, plan, brackets, terminal, true)
+}
+
+// ReplayV4LegacyJobCapacity preserves the reservation layout used by older
+// PREPARE entries, including their acceptance at the original capacity limit.
+func ReplayV4LegacyJobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) error {
+	return stageV4JobCapacity(ctx, st, job, plan, brackets, terminal, false)
+}
+
+func stageV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity, current bool) error {
 	sc, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
 	if !ok || job == 0 || plan == [32]byte{} || !validV4JobAllowances(brackets, terminal) {
 		return ErrInvalidExportBudget
 	}
-	plan = v4JobAllowanceDigest(plan, brackets, terminal)
+	allowances := encodeV4JobAllowances(plan, brackets, terminal)
+	plan = sha256.Sum256(allowances)
 	prior, err := readV4JobCapacity(ctx, st, job, 0)
 	if err == nil {
 		if prior.plan != plan {
@@ -94,10 +116,17 @@ func StageV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job ui
 	if !errors.Is(err, ErrKeyNotFound) {
 		return err
 	}
-	return stageNewV4JobCapacity(ctx, st, sc, job, plan, brackets, terminal)
+	if !current {
+		allowances = nil
+	}
+	return stageNewV4JobCapacity(ctx, st, sc, job, plan, allowances, brackets, terminal)
 }
 
 func v4JobAllowanceDigest(plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) [32]byte {
+	return sha256.Sum256(encodeV4JobAllowances(plan, brackets, terminal))
+}
+
+func encodeV4JobAllowances(plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) []byte {
 	raw := binary.BigEndian.AppendUint64(bytes.Clone(plan[:]), uint64(max(0, terminal.Records)))
 	raw = binary.BigEndian.AppendUint64(raw, uint64(max(0, terminal.Bytes)))
 	for _, bracket := range brackets {
@@ -106,17 +135,20 @@ func v4JobAllowanceDigest(plan [32]byte, brackets []V4BracketCapacity, terminal 
 		raw = binary.BigEndian.AppendUint64(raw, uint64(max(0, bracket.Control.Records)))
 		raw = binary.BigEndian.AppendUint64(raw, uint64(max(0, bracket.Control.Bytes)))
 	}
-	return sha256.Sum256(raw)
+	return raw
+}
+
+func v4JobAllowanceKey(job uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(v4JobAllowancePrefix), job)
 }
 
 func validV4JobAllowances(brackets []V4BracketCapacity, terminal V4ControlCapacity) bool {
-	const maxBrackets = 64
-	if len(brackets) == 0 || len(brackets) > maxBrackets || !validV4Allowance(terminal) {
+	if len(brackets) == 0 || len(brackets) > v4MaxReservedBrackets || !validV4Allowance(terminal) {
 		return false
 	}
 	var prior uint64
 	for _, bracket := range brackets {
-		if bracket.Bracket <= prior || bracket.MaxPages == 0 || !validV4Allowance(bracket.Control) {
+		if bracket.Bracket <= prior || bracket.MaxPages == 0 || bracket.MaxPages >= v4JobCapacityV2 || !validV4Allowance(bracket.Control) {
 			return false
 		}
 		prior = bracket.Bracket
@@ -128,7 +160,7 @@ func validV4Allowance(c V4ControlCapacity) bool {
 	return c.Records != 0 && c.Bytes != 0 && c.valid()
 }
 
-func stageNewV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, sc *raftEntryScope, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) error {
+func stageNewV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, sc *raftEntryScope, job uint64, plan [32]byte, allowances []byte, brackets []V4BracketCapacity, terminal V4ControlCapacity) error {
 	budget, found, err := readV4IsolatedBudget(ctx, st)
 	if err != nil {
 		return err
@@ -141,6 +173,10 @@ func stageNewV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, sc 
 			return err
 		}
 	}
+	key := v4JobAllowanceKey(job)
+	if allowances != nil {
+		budget.add(len(key), len(allowances))
+	}
 	budget.reserveV4Allowance(job, 0, terminal)
 	for _, bracket := range brackets {
 		budget.reserveV4Allowance(job, bracket.Bracket, bracket.Control)
@@ -148,12 +184,25 @@ func stageNewV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, sc 
 	if err := budget.stage(ctx, st); err != nil {
 		return err
 	}
+	if err := stageV4JobBalances(ctx, st, job, plan, brackets, terminal, allowances != nil); err != nil {
+		return err
+	}
+	if allowances == nil {
+		return nil
+	}
+	return stageV4Metadata(ctx, st, key, allowances)
+}
+
+func stageV4JobBalances(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte,
+	brackets []V4BracketCapacity, terminal V4ControlCapacity, v2 bool,
+) error {
 	for _, bracket := range brackets {
-		if err := (v4JobCapacity{plan, bracket.Control, bracket.MaxPages}).stage(ctx, st, job, bracket.Bracket); err != nil {
+		credit := v4JobCapacity{plan: plan, balance: bracket.Control, maxPages: bracket.MaxPages, v2: v2}
+		if err := credit.stage(ctx, st, job, bracket.Bracket); err != nil {
 			return err
 		}
 	}
-	return (v4JobCapacity{plan: plan, balance: terminal}).stage(ctx, st, job, 0)
+	return (v4JobCapacity{plan: plan, balance: terminal, v2: v2}).stage(ctx, st, job, 0)
 }
 
 func (b *v4ControlBudget) reserveV4Allowance(job, bracket uint64, c V4ControlCapacity) {
@@ -251,25 +300,33 @@ func v4JobAdmissionBudget(ctx context.Context, st RaftControlMetadataStore, job,
 	if err := requireV4IsolatedBudget(ctx, st); err != nil {
 		return v4ControlBudget{}, err
 	}
-	c := main
-	if bracket != 0 {
-		c, err = readV4JobCapacity(ctx, st, job, bracket)
-		if errors.Is(err, ErrKeyNotFound) {
-			return v4ControlBudget{}, ErrMigrationOwnership
-		}
-		if err != nil {
-			return v4ControlBudget{}, err
-		}
-		if c.plan != main.plan {
-			return v4ControlBudget{}, ErrMigrationOwnership
-		}
+	c, err := readV4BracketAllowance(ctx, st, job, bracket, main)
+	if err != nil {
+		return v4ControlBudget{}, err
 	}
 	// The global balance already includes this credit. Convert it into
 	// actual V4 records without charging the global balance again.
 	return v4ControlBudget{
 		records: c.balance.Records, remainingBytes: c.balance.Bytes,
-		job: job, bracket: bracket, jobPlan: c.plan, maxPages: c.maxPages,
+		job: job, bracket: bracket, jobPlan: c.plan, maxPages: c.maxPages, jobV2: c.v2,
 	}, nil
+}
+
+func readV4BracketAllowance(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64, main v4JobCapacity) (v4JobCapacity, error) {
+	if bracket == 0 {
+		return main, nil
+	}
+	c, err := readV4JobCapacity(ctx, st, job, bracket)
+	if errors.Is(err, ErrKeyNotFound) {
+		return v4JobCapacity{}, ErrMigrationOwnership
+	}
+	if err != nil {
+		return v4JobCapacity{}, err
+	}
+	if c.plan != main.plan || c.v2 != main.v2 {
+		return v4JobCapacity{}, ErrMigrationOwnership
+	}
+	return c, nil
 }
 
 func rejectV4OrphanPreparation(ctx context.Context, st RaftControlMetadataStore, job uint64) error {
@@ -290,7 +347,7 @@ func (b v4ControlBudget) stageJob(ctx context.Context, st RaftControlMetadataSto
 	if !balance.valid() {
 		return ErrInvalidExportBudget
 	}
-	return (v4JobCapacity{b.jobPlan, balance, b.maxPages}).stage(ctx, st, b.job, b.bracket)
+	return (v4JobCapacity{plan: b.jobPlan, balance: balance, maxPages: b.maxPages, v2: b.jobV2}).stage(ctx, st, b.job, b.bracket)
 }
 
 // BracketCapacity sizes an admitted profile for its maximum number of pages,
@@ -417,17 +474,23 @@ func (t *MigrationV4Transfer) CheckReservedProfile(c GenerationCapacity) error {
 // V4SourceCheckpointFloor is the minimum budget for the source header,
 // seal, and one record per planned page, with its ordered skipped positions.
 // The exporter must also charge the actual encoded records before transfer.
-func V4SourceCheckpointFloor(headerBytes int, profile MigrationV4PageLimits, maxPages uint64) (V4ControlCapacity, error) {
-	const maxCursorPositionOverhead = 32 // timestamp, kind, and encoded lengths
+func V4SourceCheckpointFloor(headerBytes int, profile MigrationV4PageLimits, maxPages uint64, checkpointRecords bool) (V4ControlCapacity, error) {
+	const legacyCursorPositionOverhead = 32
+	const maxCursorPositionOverhead = 64 // JSON fields and encoded timestamp and lengths
+	const checkpointEnvelopeBytes = 2048
 	const checkpointKeyBytes = 64
 	const openingAndSealRecords = 2
-	if !profile.valid() || maxPages == 0 || maxPages > maxSnapshotVersionCount-openingAndSealRecords ||
-		profile.Bytes > maxSnapshotValueSize || profile.KeyBytes > maxSnapshotValueSize || profile.ScanRows > maxSnapshotVersionCount {
+	if !validV4ExportProfile(profile) || maxPages == 0 || maxPages > maxSnapshotVersionCount-openingAndSealRecords {
 		return V4ControlCapacity{}, ErrInvalidExportBudget
 	}
-	page := int64(profile.Bytes) + int64(profile.KeyBytes) + int64(profile.ScanRows)*maxCursorPositionOverhead +
+	page := int64(profile.Bytes) + int64(profile.KeyBytes) + int64(profile.ScanRows)*legacyCursorPositionOverhead +
 		checkpointKeyBytes + v4ControlFieldPairBytes
 	fixed := int64(headerBytes) + int64(profile.KeyBytes) + openingAndSealRecords*(checkpointKeyBytes+v4ControlFieldPairBytes)
+	if checkpointRecords {
+		page = 2*int64(profile.Bytes) + 2*int64(profile.KeyBytes) + int64(profile.ScanRows)*maxCursorPositionOverhead +
+			checkpointKeyBytes + v4ControlFieldPairBytes + checkpointEnvelopeBytes
+		fixed = 4*int64(headerBytes) + int64(profile.KeyBytes) + openingAndSealRecords*(checkpointKeyBytes+v4ControlFieldPairBytes+checkpointEnvelopeBytes)
+	}
 	limit := newV4ControlBudget()
 	if fixed <= 0 || fixed >= limit.remainingBytes || int64(maxPages) > (limit.remainingBytes-fixed)/page {
 		return V4ControlCapacity{}, ErrInvalidExportBudget
