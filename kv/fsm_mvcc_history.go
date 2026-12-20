@@ -90,15 +90,7 @@ func decodeMVCCHistoryCommand(payload []byte) (mvccHistoryCommand, error) {
 }
 
 func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHoldCommand) any {
-	hold := command.Hold
-	configuration := hold
-	if command.Phase == store.MVCCHistoryRelease && command.ReleaseConfigurationIndex != 0 {
-		configuration.ConfigurationIndex = command.ReleaseConfigurationIndex
-	}
-	if !f.matchesMVCCHistoryConfiguration(configuration) {
-		return errors.WithStack(ErrMigrationConfigurationChanged)
-	}
-	if err := f.validateMVCCHistoryHoldPhase(command); err != nil {
+	if err := f.validateMVCCHistoryHoldCommand(command); err != nil {
 		return err
 	}
 	if result := f.prepareMVCCHistoryHold(ctx, &command); result != nil {
@@ -116,6 +108,18 @@ func (f *kvFSM) applyMVCCHistoryHold(ctx context.Context, command MVCCHistoryHol
 		return haltErr(errors.Wrap(err, "apply MVCC history hold"))
 	}
 	return watermarks
+}
+
+func (f *kvFSM) validateMVCCHistoryHoldCommand(command MVCCHistoryHoldCommand) error {
+	hold := command.Hold
+	configuration := hold
+	if command.Phase == store.MVCCHistoryRelease && command.ReleaseConfigurationIndex != 0 {
+		configuration.ConfigurationIndex = command.ReleaseConfigurationIndex
+	}
+	if !f.matchesMVCCHistoryConfiguration(configuration) {
+		return errors.WithStack(ErrMigrationConfigurationChanged)
+	}
+	return f.validateMVCCHistoryHoldPhase(command)
 }
 
 func (f *kvFSM) prepareMVCCHistoryHold(ctx context.Context, command *MVCCHistoryHoldCommand) any {

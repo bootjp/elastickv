@@ -70,12 +70,23 @@ func MigrationCoverageUnaryGate(ctx context.Context, req any, info *grpc.UnarySe
 			return handler(ctx, req)
 		}
 	}
+	if isProtectedSplitAbandonRPC(ctx, info) {
+		return handler(ctx, req)
+	}
 	if migrationCoverageMutationMethod(info.FullMethod) {
 		if err := ready.Check(ctx); err != nil {
 			return nil, errors.WithStack(status.Error(codes.FailedPrecondition, err.Error()))
 		}
 	}
 	return handler(ctx, req)
+}
+
+func isProtectedSplitAbandonRPC(ctx context.Context, info *grpc.UnaryServerInfo) bool {
+	if info.FullMethod != pb.Distribution_AbandonSplitJob_FullMethodName {
+		return false
+	}
+	server, ok := info.Server.(*DistributionServer)
+	return ok && server.ProtectedSplitAbandonEnabled(ctx)
 }
 
 func migrationCoverageMutationMethod(method string) bool {

@@ -42,6 +42,7 @@ type DistributionServer struct {
 	migrationCapabilityGate     SplitMigrationCapabilityGate
 	splitJobRunnerReady         bool
 	protectedSplitRecovery      func(context.Context) error
+	protectedSplitAbandon       func(context.Context, uint64) error
 	splitJobRunnerContexts      map[*splitJobRunnerRun]struct{}
 	splitJobRunnerReadinessGate SplitMigrationCapabilityGate
 	splitPromotionClientFactory SplitPromotionClientFactory
@@ -178,8 +179,11 @@ func WithDistributionReadGate(blocked func() bool) DistributionServerOption {
 
 // WithProtectedSplitRecovery allows the existing runner to reconcile already
 // committed protected decisions while ordinary ownership writes are blocked.
-func WithProtectedSplitRecovery(recover func(context.Context) error) DistributionServerOption {
-	return func(s *DistributionServer) { s.protectedSplitRecovery = recover }
+func WithProtectedSplitRecovery(recover func(context.Context) error, abandon func(context.Context, uint64) error) DistributionServerOption {
+	return func(s *DistributionServer) {
+		s.protectedSplitRecovery = recover
+		s.protectedSplitAbandon = abandon
+	}
 }
 
 // WithFixedCatalogStore supplies the replicated CAS marker for early split
@@ -396,16 +400,22 @@ func (s *DistributionServer) RunSplitJobRunner(ctx context.Context) error {
 	ticker := time.NewTicker(defaultSplitJobRunnerInterval)
 	defer ticker.Stop()
 	for {
-		continueSoon, err := s.runSplitJobRunnerOnce(ctx)
-		if err != nil {
-			if !splitJobRunnerContextDone(err) {
-				slog.Warn("split job runner tick failed", "err", err)
-			}
-		}
-		if !waitSplitJobRunner(ctx, ticker.C, continueSoon && err == nil, s.splitJobContinuationDelay(ctx)) {
+		continueSoon, delay := s.runSplitJobRunnerTick(ctx)
+		if !waitSplitJobRunner(ctx, ticker.C, continueSoon, delay) {
 			return nil
 		}
 	}
+}
+
+func (s *DistributionServer) runSplitJobRunnerTick(ctx context.Context) (bool, time.Duration) {
+	continueSoon, err := s.runSplitJobRunnerOnce(ctx)
+	if err != nil && !splitJobRunnerContextDone(err) {
+		slog.Warn("split job runner tick failed", "err", err)
+	}
+	if continueSoon && err == nil {
+		return true, s.splitJobContinuationDelay(ctx)
+	}
+	return false, 0
 }
 
 func (s *DistributionServer) RunSplitJobRunnerOnce(ctx context.Context) error {
@@ -416,6 +426,15 @@ func (s *DistributionServer) RunSplitJobRunnerOnce(ctx context.Context) error {
 // HasProtectedSplitRecovery reports whether the runtime can start terminal recovery independently of legacy migration.
 func (s *DistributionServer) HasProtectedSplitRecovery() bool {
 	return s != nil && s.protectedSplitRecovery != nil
+}
+
+// ProtectedSplitAbandonEnabled reports whether AbandonSplitJob uses the guarded catalog lane.
+func (s *DistributionServer) ProtectedSplitAbandonEnabled(ctx context.Context) bool {
+	if s == nil || s.protectedSplitAbandon == nil {
+		return false
+	}
+	fixed, err := kv.MigrationVersionIdentityEnabled(ctx, s.fixedCatalogStore)
+	return err == nil && fixed
 }
 
 func (s *DistributionServer) splitJobRunnerAvailable() bool {
@@ -1268,7 +1287,45 @@ func (s *DistributionServer) AbandonSplitJob(ctx context.Context, req *pb.Abando
 	if s.catalog == nil {
 		return nil, grpcStatusError(codes.FailedPrecondition, errDistributionCatalogNotConfigured.Error())
 	}
-	if err := s.updateSplitJobViaCoordinator(ctx, req.GetJobId(), func(job distribution.SplitJob) (distribution.SplitJob, error) {
+	if s.protectedSplitAbandon != nil {
+		return s.abandonSplitJobWithProtectedRecovery(ctx, req.GetJobId())
+	}
+	return s.abandonLegacySplitJob(ctx, req.GetJobId())
+}
+
+func (s *DistributionServer) abandonSplitJobWithProtectedRecovery(ctx context.Context, job uint64) (*pb.AbandonSplitJobResponse, error) {
+	fixed, err := kv.MigrationVersionIdentityEnabled(ctx, s.fixedCatalogStore)
+	switch {
+	case err != nil:
+		return nil, grpcStatusError(codes.Unavailable, "cannot verify group ownership mode")
+	case fixed:
+		if err := s.protectedSplitAbandon(ctx, job); err != nil {
+			return nil, protectedSplitAbandonStatus(err)
+		}
+		return &pb.AbandonSplitJobResponse{}, nil
+	default:
+		if !s.splitJobReadinessGateOpen(ctx) {
+			return nil, grpcStatusError(codes.FailedPrecondition, "split migration is not ready")
+		}
+		return s.abandonLegacySplitJob(ctx, job)
+	}
+}
+
+func protectedSplitAbandonStatus(err error) error {
+	if errors.Is(err, kv.ErrTransactionOutcomeUnknown) {
+		return grpcStatusError(codes.Unknown, "ABORT outcome unknown")
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) {
+		return errors.WithStack(status.FromContextError(errors.Cause(err)).Err())
+	}
+	return splitJobCatalogStatusError(err)
+}
+
+func (s *DistributionServer) abandonLegacySplitJob(ctx context.Context, id uint64) (*pb.AbandonSplitJobResponse, error) {
+	if err := s.updateSplitJobViaCoordinator(ctx, id, func(job distribution.SplitJob) (distribution.SplitJob, error) {
 		return distribution.BeginSplitJobAbandon(job, time.Now().UnixMilli())
 	}); err != nil {
 		return nil, err

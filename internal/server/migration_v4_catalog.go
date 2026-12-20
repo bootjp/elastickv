@@ -197,7 +197,7 @@ func proposeV4CatalogAbort(ctx context.Context, runtime *clusterbootstrap.GroupR
 	if err != nil {
 		return empty, err
 	}
-	if err := op.Finish(); err != nil {
+	if err := clusterbootstrap.FinishBootstrapIngress(op, nil); err != nil {
 		return empty, errors.WithStack(err)
 	}
 	return decision, nil

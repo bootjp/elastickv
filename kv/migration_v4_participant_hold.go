@@ -152,10 +152,7 @@ func (f *kvFSM) applyV4ParticipantHoldPhase(ctx context.Context, st v4Participan
 }
 
 func (f *kvFSM) applyV4HistoryPrepare(ctx context.Context, st v4ParticipantHoldStore, c V4ParticipantHoldCommand) any {
-	if !f.matchesMVCCHistoryConfiguration(c.History.Hold) {
-		return errors.WithStack(ErrMigrationConfigurationChanged)
-	}
-	if err := f.validateMVCCHistoryHoldPhase(c.History); err != nil {
+	if err := f.validateMVCCHistoryHoldCommand(c.History); err != nil {
 		return err
 	}
 	if result := f.prepareMVCCHistoryHold(ctx, &c.History); result != nil {

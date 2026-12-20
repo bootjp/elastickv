@@ -348,3 +348,32 @@ func TestV4LegacyPreparationRequiresResolutionBeforeAbortRecovery(t *testing.T) 
 	require.ErrorContains(t, err, "legacy V4 preparation must be resolved")
 	require.NoError(t, CheckV4ParticipantUndecided(ctx, s, job))
 }
+
+func TestV4LegacyHistoryHoldAfterSnapshot(t *testing.T) {
+	ctx := t.Context()
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.ApplyRaftEntry(ctx, 11, func(tx context.Context) error {
+		return s.StageMVCCActivation(tx, MVCCActivation{Group: 2, Index: 11, ConfigurationIndex: 1, Term: 3,
+			Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
+	}))
+	hold := MVCCHistoryHold{
+		Source:             MigrationCaptureIdentity{JobID: 7, SourceGroupID: 2, Generation: 1, Index: 11, Lineage: [32]byte{7}},
+		ConfigurationIndex: 1, PrepareIndex: 12,
+	}
+	_, err := s.ApplyMVCCHistoryHold(ctx, 12, hold, MVCCHistoryPrepare)
+	require.NoError(t, err)
+	snap, err := s.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snap.Close()) })
+	var raw bytes.Buffer
+	_, err = snap.WriteTo(&raw)
+	require.NoError(t, err)
+	restored := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, restored.Restore(&raw))
+	got, _, exists, err := restored.ReadMVCCHistoryHold(ctx)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, hold, got)
+	_, err = readV4Metadata(ctx, restored, v4AbortReserveKey(hold.Source.JobID))
+	require.ErrorIs(t, err, ErrKeyNotFound, "legacy holds have no guaranteed terminal capacity")
+}

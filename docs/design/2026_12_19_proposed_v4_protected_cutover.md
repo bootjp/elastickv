@@ -44,16 +44,19 @@ TLS RPC into the target Raft log and commits the catalog route change. It
 restarts the target between catalog COMMIT and local publication, then
 verifies the source non-owner and reads the transferred version through the
 target generation. The fixture supplies the protected
-participant resolution and catalog controller. The production split RPC still uses the legacy workflow. The existing runner
-can replay a committed V4 ABORT to participants for which it hosts the Raft
-leader. A participant records the ABORT with the rollback, releases its
+participant resolution and catalog controller. The production split RPC still
+uses the legacy workflow. The authenticated AbandonSplitJob RPC can commit
+a V4 ABORT for an existing protected reservation. The existing runner replays
+that decision to participants for which it hosts the Raft leader. A participant records the ABORT with the rollback, releases its
 history hold, and retires only that job's private staging and capacity. The
 two participants each earmark space for the terminal receipt when they
 acquire their history holds. Full PREPARE exchanges the earmark for the
 complete job allowance. The runner reconciles protected ABORT even when
-legacy migration opcodes are disabled. Resolve any pre-release V4 jobs
-created with the legacy PREPARE format before upgrading their participant
-stores. That format lacks the original allowances required to refund quota.
+legacy migration opcodes are disabled. Resolve outstanding pre-release V4
+jobs before upgrading their participant stores. This includes jobs with only
+an acquired history hold, since the old hold format did not earmark an ABORT
+receipt, and jobs with legacy PREPARE balances, which lack the original
+allowances required to refund quota.
 Remote participant dispatch still requires protected RPC authorization and
 runtime wiring before enabling V4 splits.
 

@@ -470,22 +470,38 @@ func testV4ParticipantAbort(t *testing.T, source, target *enablementProtectedNod
 	catalog := distribution.NewCatalogStore(source.runtime.Store)
 	before, err := catalog.Snapshot(ctx)
 	require.NoError(t, err)
-	intent := kv.MigrationV4CatalogCommand{
-		ExpectedVersion: before.Version, CatalogRouteID: before.Routes[0].RouteID, CommitTS: before.ReadTS + 1, AbortJobID: cut.JobID,
-	}
-	decision, err := proposeV4CatalogAbort(ctx, source.runtime, intent, raftbootstrap.OperationID{2})
-	require.NoError(t, err)
-	runner := adapter.NewDistributionServer(distribution.NewEngine(), catalog,
+	routes := distribution.NewEngine()
+	require.NoError(t, routes.ApplySnapshot(before))
+	runner := adapter.NewDistributionServer(routes, catalog,
 		adapter.WithDistributionCoordinator(source.coordinate),
 		adapter.WithFixedCatalogStore(source.runtime.Store),
-		adapter.WithProtectedSplitRecovery(newProtectedV4AbortRecovery(source.runtime, catalog,
-			[]*clusterbootstrap.GroupRuntime{source.runtime, target.runtime})),
+		adapter.WithProtectedSplitRecovery(
+			newProtectedV4AbortRecovery(source.runtime, catalog, []*clusterbootstrap.GroupRuntime{source.runtime, target.runtime}),
+			newProtectedV4Abandon(source.runtime, catalog, routes, source.coordinate),
+		),
 	)
 	for _, env := range []string{adapter.MigrationImportOpcodeEnv, adapter.MigrationPromoteOpcodeEnv, adapter.MigrationCleanupOpcodeEnv} {
 		t.Setenv(env, "false")
 	}
 	auth := nodeauth.Flags{SplitMigrationPeerAuthEnforced: true}
 	require.ErrorContains(t, auth.SplitMigrationLocalReadinessGate(ctx), adapter.MigrationImportOpcodeEnv)
+	client, token := nativeV4AbandonClient(t, ctx, source.runtime, runner, auth.SplitMigrationLocalReadinessGate)
+	request := &pb.AbandonSplitJobRequest{JobId: cut.JobID}
+	_, err = client.AbandonSplitJob(ctx, request)
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	operator := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+	abandon := func() error {
+		_, err := client.AbandonSplitJob(operator, request)
+		return err
+	}
+	concurrent := new(errgroup.Group)
+	concurrent.Go(abandon)
+	concurrent.Go(abandon)
+	require.NoError(t, concurrent.Wait())
+	decision, err := protectedV4AbortResolver(source.runtime)(ctx, cut.JobID)
+	require.NoError(t, err)
+	_, err = client.AbandonSplitJob(operator, request)
+	require.NoError(t, err)
 	runCtx, stopRunner := context.WithCancel(ctx)
 	defer stopRunner()
 	group := new(errgroup.Group)
@@ -515,6 +531,35 @@ func testV4ParticipantAbort(t *testing.T, source, target *enablementProtectedNod
 	}
 	reopened := nativeV4HistoryTestInternal(target.runtime)
 	require.NoError(t, reopened.PublishV4Abort(ctx, decision.Cut.JobID, protectedV4AbortResolver(source.runtime), target.domain.OperationAdmission))
+}
+
+func nativeV4AbandonClient(t *testing.T, ctx context.Context, runtime *clusterbootstrap.GroupRuntime, dist *adapter.DistributionServer,
+	ready adapter.MigrationReadinessGate,
+) (pb.DistributionClient, string) {
+	t.Helper()
+	const token = "test-v4-operator-token"
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	unary, stream := adapter.SplitMigrationTokenAuth(token, false, true)
+	transport := runtime.TransportServerOptions
+	require.NotEmpty(t, transport)
+	gate := &clusterbootstrap.StartupPublicKVGate{Domain: runtime.BootstrapDomain, BlockRuntime: func() bool { return !runtime.PublicReady() }}
+	gate.MarkReady()
+	options := raftRuntimeServerOptions(transport, nodeauth.AdminGRPCInterceptors{
+		Unary:          []grpc.UnaryServerInterceptor{unary, gate.UnaryInterceptor},
+		Stream:         []grpc.StreamServerInterceptor{stream, gate.StreamInterceptor},
+		MigrationReady: ready, MigrationToken: token,
+	})
+	server := grpc.NewServer(options...)
+	pb.RegisterDistributionServer(server, dist)
+	t.Cleanup(server.Stop)
+	go func() { _ = server.Serve(listener) }()
+	clientTLS := runtime.BootstrapPeerConfig.ClientTLS.Clone()
+	clientTLS.VerifyConnection = nativeV4TransferPin(runtime.BootstrapPeerConfig.Local.Key)
+	client, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return pb.NewDistributionClient(client), token
 }
 
 func assertV4ParticipantAborted(t *testing.T, ctx context.Context, node *enablementProtectedNode, decision distribution.MigrationAbort) {

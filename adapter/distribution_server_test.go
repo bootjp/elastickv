@@ -3762,3 +3762,43 @@ func (s *distributionCoordinatorStub) NextAfter(_ context.Context, min uint64) (
 	s.timestampNext = next + 1
 	return next, nil
 }
+
+func TestDistributionServerProtectedRecoveryDoesNotEnumerateLegacyJobs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	st := store.NewMVCCStore()
+	applier := testutil.RequireType[store.RaftEntryApplier](t, st)
+	meta := testutil.RequireType[store.RaftControlMetadataStore](t, st)
+	require.NoError(t, applier.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return meta.StageRaftControlMetadata(tx, []byte(store.MigrationVersionIdentityMarkerKey), []byte{1})
+	}))
+	called := false
+	counted := &splitJobScanCounter{MVCCStore: st}
+	server := NewDistributionServer(distribution.NewEngine(), distribution.NewCatalogStore(counted), WithFixedCatalogStore(st),
+		WithProtectedSplitRecovery(func(context.Context) error {
+			called = true
+			cancel()
+			return nil
+		}, nil),
+	)
+	require.NoError(t, server.RunSplitJobRunner(ctx))
+	require.True(t, called)
+	require.Zero(t, counted.scans)
+}
+
+type splitJobScanCounter struct {
+	store.MVCCStore
+	scans int
+}
+
+func (s *splitJobScanCounter) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	s.scans++
+	return s.MVCCStore.ScanAt(ctx, start, end, limit, ts)
+}
+
+func TestProtectedAbandonPreservesUnknownOutcome(t *testing.T) {
+	t.Parallel()
+	err := errors.Join(kv.ErrTransactionOutcomeUnknown, status.Error(codes.Unknown, "admission expired"))
+	require.Equal(t, codes.Unknown, status.Code(protectedSplitAbandonStatus(err)))
+}
