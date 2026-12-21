@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"github.com/bootjp/elastickv/internal/snapshotoffload"
 	"github.com/bootjp/elastickv/internal/snapshotoffloadwiring"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -49,11 +51,11 @@ func TestSnapshotOffloadThreeNodeRecoveryAcceptance(t *testing.T) {
 
 	workers := make([]func(), len(nodes))
 	for i, node := range nodes {
-		workers[i] = startOffloadAcceptanceWorker(t, cfg, baseDir, node)
+		workers[i] = startOffloadAcceptanceWorker(t, cfg, baseDir, node, false)
 	}
 	expected := make(map[string]string)
 	writeOffloadAcceptanceBatch(t, clients[leader], expected, 0)
-	first := checkpointOffloadAcceptance(t, objects, nodes[leader], clients[leader], groupID)
+	first := checkpointOffloadAcceptance(t, objects, nodes[leader], clients[leader], groupID, "offload-checkpoint", 0)
 	require.Len(t, first.ConfState.Voters, offloadAcceptanceNodeCount)
 
 	// Lose one replica without changing membership. The surviving quorum must
@@ -68,10 +70,10 @@ func TestSnapshotOffloadThreeNodeRecoveryAcceptance(t *testing.T) {
 		}
 		workers[i]()
 		cfg.Retention.Enabled = i == leader
-		workers[i] = startOffloadAcceptanceWorker(t, cfg, baseDir, node)
+		workers[i] = startOffloadAcceptanceWorker(t, cfg, baseDir, node, false)
 	}
 	writeOffloadAcceptanceBatch(t, clients[leader], expected, offloadAcceptanceBatchSize)
-	second := checkpointOffloadAcceptance(t, objects, nodes[leader], clients[leader], groupID)
+	second := checkpointOffloadAcceptance(t, objects, nodes[leader], clients[leader], groupID, "offload-checkpoint", 0)
 	require.Greater(t, second.SnapshotIndex, first.SnapshotIndex)
 	require.NotEqual(t, first.Payload.Key, second.Payload.Key)
 	require.Eventually(t, func() bool {
@@ -80,7 +82,7 @@ func TestSnapshotOffloadThreeNodeRecoveryAcceptance(t *testing.T) {
 		return manifestErr == nil && payloadErr == nil && !manifestExists && !payloadExists
 	}, offloadAcceptanceTimeout, offloadAcceptancePoll, "runtime GC must actually reclaim the old manifest and payload")
 	writeOffloadAcceptanceBatch(t, clients[leader], expected, 2*offloadAcceptanceBatchSize)
-	latest := checkpointOffloadAcceptance(t, objects, nodes[leader], clients[leader], groupID)
+	latest := checkpointOffloadAcceptance(t, objects, nodes[leader], clients[leader], groupID, "offload-checkpoint", 0)
 	require.Greater(t, latest.SnapshotIndex, second.SnapshotIndex)
 	for i, node := range nodes {
 		if node != nil {
@@ -93,7 +95,7 @@ func TestSnapshotOffloadThreeNodeRecoveryAcceptance(t *testing.T) {
 	}
 	// Record approval from the source's persisted FSM while it is still
 	// available. The restore must not derive approval from object metadata.
-	approvedDigest := sourceOffloadAcceptanceDigest(t, baseDir, nodes, latest)
+	latest, approvedDigest := waitForApprovedOffloadAcceptanceManifest(t, objects, baseDir, nodes, latest, false)
 	closeBootstrapE2ENodes(t, nodes)
 	clear(nodes)
 	// Re-open the object root after all publishers/GC stop. Recovery must use
@@ -101,37 +103,60 @@ func TestSnapshotOffloadThreeNodeRecoveryAcceptance(t *testing.T) {
 	require.NoError(t, objects.Close())
 	objects, err = snapshotoffload.NewLocalStore(cfg.LocalDir)
 	require.NoError(t, err)
-	latest = waitForOffloadAcceptanceManifest(t, objects, groupID, latest.SnapshotIndex)
+	latest, err = snapshotoffload.LoadManifest(t.Context(), objects, latest.ManifestKey)
+	require.NoError(t, err)
 	require.Equal(t, approvedDigest, latest.Payload.SHA256)
 	t.Logf("source: three voters, one stopped; %d verified user keys plus checkpoint writes; periodic indexes %d -> %d -> %d; old manifest/payload reclaimed",
 		len(expected), first.SnapshotIndex, second.SnapshotIndex, latest.SnapshotIndex)
 	restoreOffloadAcceptanceCluster(t, objects, latest, approvedDigest, expected)
 }
 
-func sourceOffloadAcceptanceDigest(t *testing.T, baseDir string, nodes []*bootstrapE2ENode, manifest snapshotoffload.Manifest) string {
+func waitForApprovedOffloadAcceptanceManifest(t *testing.T, objects *snapshotoffload.LocalStore, baseDir string,
+	nodes []*bootstrapE2ENode, minimum snapshotoffload.Manifest, multi bool,
+) (snapshotoffload.Manifest, string) {
 	t.Helper()
+	var approved snapshotoffload.Manifest
+	var digest string
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		candidate, err := latestOffloadAcceptanceManifest(t.Context(), objects, minimum.GroupID)
+		require.NoError(c, err)
+		require.GreaterOrEqual(c, candidate.SnapshotIndex, minimum.SnapshotIndex)
+		sourceDigest, found, err := sourceOffloadAcceptanceDigest(baseDir, nodes, candidate, multi)
+		require.NoError(c, err)
+		require.True(c, found, "no source snapshot matches published group %d index %d", candidate.GroupID, candidate.SnapshotIndex)
+		require.Equal(c, sourceDigest, candidate.Payload.SHA256)
+		approved, digest = candidate, sourceDigest
+	}, offloadAcceptanceTimeout, offloadAcceptancePoll)
+	return approved, digest
+}
+
+func sourceOffloadAcceptanceDigest(baseDir string, nodes []*bootstrapE2ENode, manifest snapshotoffload.Manifest, multi bool) (string, bool, error) {
 	for _, node := range nodes {
 		if node == nil {
 			continue
 		}
-		dir := noderuntime.GroupDataDir(baseDir, node.id, manifest.GroupID, false)
+		dir := noderuntime.GroupDataDir(baseDir, node.id, manifest.GroupID, multi)
 		export, ok, err := etcdraftengine.OpenPersistedSnapshotExport(dir)
-		require.NoError(t, err)
+		if err != nil {
+			return "", false, err
+		}
 		if !ok {
 			continue
 		}
 		if export.Metadata().Index != manifest.SnapshotIndex {
-			require.NoError(t, export.Close())
+			if err := export.Close(); err != nil {
+				return "", false, err
+			}
 			continue
 		}
 		hash := sha256.New()
 		_, err = export.WriteTo(hash)
-		require.NoError(t, err)
-		require.NoError(t, export.Close())
-		return hex.EncodeToString(hash.Sum(nil))
+		if err = errors.Join(err, export.Close()); err != nil {
+			return "", false, err
+		}
+		return hex.EncodeToString(hash.Sum(nil)), true, nil
 	}
-	t.Fatal("no source snapshot matches the published generation")
-	return ""
+	return "", false, nil
 }
 
 func offloadAcceptanceFlags(t *testing.T) snapshotoffloadwiring.Flags {
@@ -149,11 +174,11 @@ func offloadAcceptanceFlags(t *testing.T) snapshotoffloadwiring.Flags {
 	return f
 }
 
-func startOffloadAcceptanceWorker(t *testing.T, cfg snapshotoffloadwiring.Flags, baseDir string, node *bootstrapE2ENode) func() {
+func startOffloadAcceptanceWorker(t *testing.T, cfg snapshotoffloadwiring.Flags, baseDir string, node *bootstrapE2ENode, multi bool) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	workers, workerCtx := errgroup.WithContext(ctx)
-	require.NoError(t, startSnapshotOffload(workerCtx, workers, cfg, node.runtimes, baseDir, node.id, false, nil, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	require.NoError(t, startSnapshotOffload(workerCtx, workers, cfg, node.runtimes, baseDir, node.id, multi, nil, slog.New(slog.NewTextHandler(io.Discard, nil))))
 	stop := func() {
 		cancel()
 		require.NoError(t, workers.Wait())
@@ -166,9 +191,20 @@ func writeOffloadAcceptanceBatch(t *testing.T, client pb.RawKVClient, expected m
 	t.Helper()
 	for i := first; i < first+offloadAcceptanceBatchSize; i++ {
 		key, value := fmt.Sprintf("offload-acceptance-%03d", i), fmt.Sprintf("committed-value-%03d", i)
-		require.NoError(t, rawPutWithTimeout(client, []byte(key), []byte(value)))
+		putOffloadAcceptanceValue(t, client, key, value)
 		expected[key] = value
 	}
+}
+
+func putOffloadAcceptanceValue(t *testing.T, client pb.RawKVClient, key, value string) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), offloadAcceptanceTimeout)
+	defer cancel()
+	result, err := client.RawPut(ctx, &pb.RawPutRequest{Key: []byte(key), Value: []byte(value)})
+	require.NoError(t, err)
+	require.True(t, result.GetSuccess())
+	require.NotZero(t, result.GetCommitIndex())
+	return result.GetCommitIndex()
 }
 
 func requireOffloadAcceptanceValues(t *testing.T, client pb.RawKVClient, expected map[string]string) {
@@ -201,13 +237,14 @@ func requireOffloadAcceptanceLocalValues(t *testing.T, node *bootstrapE2ENode, e
 	}, offloadAcceptanceTimeout, offloadAcceptancePoll, "%s local FSM did not contain every expected value", node.id)
 }
 
-func checkpointOffloadAcceptance(t *testing.T, objects *snapshotoffload.LocalStore, node *bootstrapE2ENode, client pb.RawKVClient, groupID uint64) snapshotoffload.Manifest {
+func checkpointOffloadAcceptance(t *testing.T, objects *snapshotoffload.LocalStore, node *bootstrapE2ENode, client pb.RawKVClient, groupID uint64, checkpointKey string, minimum uint64) snapshotoffload.Manifest {
 	t.Helper()
-	minimum := node.engine().Status().AppliedIndex
+	engine := node.engineForGroup(groupID)
+	minimum = max(minimum, engine.Status().AppliedIndex)
 	// The fixture has no idle HLC-renewal loop. Advance the real log through
 	// the next snapshot threshold so the last asserted user write is covered.
-	for range node.engine().SnapshotEvery() {
-		require.NoError(t, rawPutWithTimeout(client, []byte("offload-checkpoint"), []byte("barrier")))
+	for range engine.SnapshotEvery() {
+		putOffloadAcceptanceValue(t, client, checkpointKey, "barrier")
 	}
 	return waitForOffloadAcceptanceManifest(t, objects, groupID, minimum)
 }
@@ -216,19 +253,25 @@ func waitForOffloadAcceptanceManifest(t *testing.T, objects *snapshotoffload.Loc
 	t.Helper()
 	var latest snapshotoffload.Manifest
 	require.Eventually(t, func() bool {
-		refs, err := objects.ListObjects(context.Background(), fmt.Sprintf("cluster-a/v1/groups/%d/snapshots/", groupID))
-		if err != nil || len(refs) == 0 {
-			return false
-		}
-		slices.SortFunc(refs, func(a, b snapshotoffload.ObjectRef) int {
-			return strings.Compare(b.Key, a.Key)
-		})
-		latest, err = snapshotoffload.LoadManifest(context.Background(), objects, refs[0].Key)
+		var err error
+		latest, err = latestOffloadAcceptanceManifest(t.Context(), objects, groupID)
 		return err == nil && latest.SnapshotIndex >= minimum
 	}, offloadAcceptanceTimeout, offloadAcceptancePoll, "periodic publication did not reach applied index %d", minimum)
 	require.Equal(t, groupID, latest.GroupID)
 	require.Equal(t, "cluster-a", latest.SourceCluster)
 	return latest
+}
+
+func latestOffloadAcceptanceManifest(ctx context.Context, objects *snapshotoffload.LocalStore, groupID uint64) (snapshotoffload.Manifest, error) {
+	refs, err := objects.ListObjects(ctx, fmt.Sprintf("cluster-a/v1/groups/%d/snapshots/", groupID))
+	if err != nil {
+		return snapshotoffload.Manifest{}, err
+	}
+	if len(refs) == 0 {
+		return snapshotoffload.Manifest{}, snapshotoffload.ErrObjectNotFound
+	}
+	slices.SortFunc(refs, func(a, b snapshotoffload.ObjectRef) int { return strings.Compare(b.Key, a.Key) })
+	return snapshotoffload.LoadManifest(ctx, objects, refs[0].Key)
 }
 
 func restoreOffloadAcceptanceCluster(t *testing.T, objects *snapshotoffload.LocalStore, manifest snapshotoffload.Manifest,
@@ -248,22 +291,7 @@ func restoreOffloadAcceptanceCluster(t *testing.T, objects *snapshotoffload.Loca
 	}
 	for _, endpoint := range endpoints {
 		dest := noderuntime.GroupDataDir(root, endpoint.id, manifest.GroupID, false)
-		_, err := os.Stat(dest)
-		require.True(t, os.IsNotExist(err))
-		result, err := snapshotoffload.RestorePhysicalSnapshot(context.Background(), snapshotoffload.RestoreOptions{
-			Store: objects, ManifestKey: manifest.ManifestKey, DataDir: dest, Peers: peers,
-			ExpectGroupID: &manifest.GroupID, ExpectSourceCluster: "cluster-a",
-			ApprovedCatalogPayloadSHA256: approvedDigest,
-		})
-		require.NoError(t, err)
-		require.Equal(t, manifest.Payload.SHA256, result.PayloadSHA256)
-		storedPeers, exists, err := etcdraftengine.LoadPersistedPeers(dest)
-		require.NoError(t, err)
-		require.True(t, exists)
-		require.Len(t, storedPeers, offloadAcceptanceNodeCount)
-		for _, peer := range storedPeers {
-			require.Contains(t, peers, peer)
-		}
+		restoreOffloadAcceptanceReplica(t, objects, manifest, approvedDigest, dest, peers)
 	}
 	nodes := make([]*bootstrapE2ENode, len(endpoints))
 	t.Cleanup(func() { closeBootstrapE2ENodes(t, nodes) })
@@ -288,8 +316,7 @@ func restoreOffloadAcceptanceCluster(t *testing.T, objects *snapshotoffload.Loca
 		requireOffloadAcceptanceValues(t, clients[i], expected)
 		t.Logf("replacement %s: restored index=%d applied=%d durable_applied=%d keys=%d", node.id, manifest.SnapshotIndex, node.engine().Status().AppliedIndex, index, len(expected))
 	}
-	require.NoError(t, rawPutWithTimeout(clients[leader], []byte("after-offload-restore"), []byte("replicated")))
-	committed := nodes[leader].engine().Status().AppliedIndex
+	committed := putOffloadAcceptanceValue(t, clients[leader], "after-offload-restore", "replicated")
 	expected["after-offload-restore"] = "replicated"
 	for i, node := range nodes {
 		requireOffloadAcceptanceLocalValues(t, node, expected)
@@ -299,4 +326,26 @@ func restoreOffloadAcceptanceCluster(t *testing.T, objects *snapshotoffload.Loca
 		}, offloadAcceptanceTimeout, offloadAcceptancePoll)
 	}
 	t.Logf("recovery: %d nodes read all %d keys and accepted a new replicated write", len(nodes), len(expected))
+}
+
+func restoreOffloadAcceptanceReplica(t *testing.T, objects *snapshotoffload.LocalStore, manifest snapshotoffload.Manifest,
+	approvedDigest, dest string, peers []etcdraftengine.Peer,
+) {
+	t.Helper()
+	_, err := os.Stat(dest)
+	require.True(t, os.IsNotExist(err))
+	result, err := snapshotoffload.RestorePhysicalSnapshot(context.Background(), snapshotoffload.RestoreOptions{
+		Store: objects, ManifestKey: manifest.ManifestKey, DataDir: dest, Peers: peers,
+		ExpectGroupID: &manifest.GroupID, ExpectSourceCluster: "cluster-a",
+		ApprovedCatalogPayloadSHA256: approvedDigest,
+	})
+	require.NoError(t, err)
+	require.Equal(t, manifest.Payload.SHA256, result.PayloadSHA256)
+	storedPeers, exists, err := etcdraftengine.LoadPersistedPeers(dest)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Len(t, storedPeers, offloadAcceptanceNodeCount)
+	for _, peer := range storedPeers {
+		require.Contains(t, peers, peer)
+	}
 }
