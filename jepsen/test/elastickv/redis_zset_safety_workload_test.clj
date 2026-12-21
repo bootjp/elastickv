@@ -336,9 +336,9 @@
   ;; window defaults :removed? to true on :info ZREMs (for uncertainty
   ;; accounting), the checker must NOT treat ZREM as proof the member
   ;; ever existed. A read observing the member present must be flagged
-  ;; as :unexpected-presence. Since setup! clears the key at test
-  ;; start, every observed member must trace back to a successful (or
-  ;; in-flight) ZADD/ZINCRBY -- never to a ZREM.
+  ;; as :unexpected-presence. Each test starts with a fresh key, so
+  ;; every observed member must trace back to a successful or in-flight
+  ;; ZADD or ZINCRBY.
   (let [history [;; ZREM of a member that was never added. Invoked
                  ;; concurrently with the read, response eventually
                  ;; lost (:info). No ZADD/ZINCRBY anywhere in history.
@@ -1417,30 +1417,22 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest setup-bang-hard-fails-when-conn-spec-missing
-  ;; If open! failed to populate :conn-spec (unresolvable
-  ;; host, etc.), setup! MUST throw rather than silently proceed.
-  ;; Continuing with a no-op setup would leave stale data from a prior
-  ;; run under zset-key and risk false-positive checker verdicts from
-  ;; that dirty state. We want Jepsen to surface the failure.
-  (let [client (workload/->ElastickvRedisZSetSafetyClient {} nil)]
+  (let [client (workload/->ElastickvRedisZSetSafetyClient {} "test-zset" nil)]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #":conn-spec is missing"
                           (client/setup! client {}))
         "setup! must throw ex-info when :conn-spec is nil")))
 
-(deftest setup-bang-hard-fails-when-cleanup-del-errors
-  ;; Even when :conn-spec is populated, if the actual
-  ;; cleanup (DEL zset-key) fails or errors, setup! must NOT silently
-  ;; proceed. Stale data surviving from a prior run under zset-key
-  ;; would cause false-positive safety verdicts. Propagate the
-  ;; exception so Jepsen aborts the run.
-  (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "127.0.0.1"
-                                     :port 1   ; guaranteed unreachable
-                                     :timeout-ms 100}})]
-    (is (thrown? Throwable
-                 (client/setup! client {}))
-        "setup! must propagate cleanup failures, not swallow them")))
+(deftest workload-isolates-keys-and-setup-does-not-contact-redis
+  (let [first-run (:client (workload/elastickv-zset-safety-workload {}))
+        second-run (:client (workload/elastickv-zset-safety-workload {}))
+        first-node (client/open! first-run {:redis-host "127.0.0.1"} "n1")
+        second-node (client/open! first-run {:redis-host "127.0.0.1"} "n2")
+        offline (assoc-in first-node [:conn-spec :spec :port] 1)]
+    (is (string? (:zset-key first-run)))
+    (is (not= (:zset-key first-run) (:zset-key second-run)))
+    (is (= (:zset-key first-run) (:zset-key first-node) (:zset-key second-node)))
+    (is (= offline (client/setup! offline {})))))
 
 (deftest zincrby-invoke-handles-nil-response
   ;; If car/wcar for ZINCRBY returns nil (error reply
@@ -1448,7 +1440,7 @@
   ;; with a structured :error, not throw NumberFormatException from
   ;; parse-double-safe swallowing (str nil) -> "nil".
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zincrby :value ["m1" 1.0] :process 0 :index 0}]
     (with-redefs [workload/zincrby! (fn [& _] nil)]
@@ -1462,7 +1454,7 @@
   ;; Same guard, but for a non-string / non-number reply.
   ;; Must complete :info rather than propagate a parse failure.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zincrby :value ["m1" 1.0] :process 0 :index 0}]
     (with-redefs [workload/zincrby! (fn [& _] {:unexpected :map})]
@@ -1474,7 +1466,7 @@
   ;; Sanity: some Carmine versions coerce integer scores to longs.
   ;; Must parse cleanly to a Double and complete :ok.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zincrby :value ["m1" 1.0] :process 0 :index 0}]
     (with-redefs [workload/zincrby! (fn [& _] 7)]
@@ -1488,7 +1480,7 @@
   ;; on protocol/config. The client must parse them as UTF-8, not via
   ;; `(str bytes)`, which yields "[B@...".
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zincrby :value ["m1" 1.0] :process 0 :index 0}]
     (with-redefs [workload/zincrby! (fn [& _] (.getBytes "7.5" "UTF-8"))]
@@ -1576,7 +1568,7 @@
   ;; closed connection, etc.), the command may have reached Redis. Treat the
   ;; outcome as indeterminate instead of committing a false no-op ZREM.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zrem :value "ghost" :process 0 :index 0}]
     (with-redefs [workload/zrem! (fn [& _] nil)]
@@ -1589,7 +1581,7 @@
 (deftest zrem-invoke-handles-numeric-response
   ;; Sanity: ZREM's normal reply is an integer count.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zrem :value "m1" :process 0 :index 0}]
     (with-redefs [workload/zrem! (fn [& _] 1)]
@@ -1603,7 +1595,7 @@
   ;; ClassCastException; the coerce-zrem-count helper must parse the
   ;; string and the op must still resolve as :ok with removed? true.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zrem :value "m1" :process 0 :index 0}]
     (with-redefs [workload/zrem! (fn [& _] "1")]
@@ -1617,7 +1609,7 @@
   ;; String "0" must be parsed as removed? false (not truthy because it
   ;; is a non-empty string).
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zrem :value "ghost" :process 0 :index 0}]
     (with-redefs [workload/zrem! (fn [& _] "0")]
@@ -1629,7 +1621,7 @@
   ;; Raw-bytes numeric reply (RESP binary-safe path) must be decoded as
   ;; UTF-8 and parsed. "1" => removed? true.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zrem :value "m1" :process 0 :index 0}]
     (with-redefs [workload/zrem! (fn [& _] (.getBytes "1" "UTF-8"))]
@@ -1641,7 +1633,7 @@
   ;; Totally unexpected reply shape: treat as 0 (nothing removed) rather
   ;; than throw. Keeps the op :ok and records removed? false.
   (let [client (workload/->ElastickvRedisZSetSafetyClient
-                 {} {:pool {} :spec {:host "localhost" :port 6379
+                 {} "test-zset" {:pool {} :spec {:host "localhost" :port 6379
                                      :timeout-ms 100}})
         op     {:type :invoke :f :zrem :value "ghost" :process 0 :index 0}]
     (with-redefs [workload/zrem! (fn [& _] :weird)]
