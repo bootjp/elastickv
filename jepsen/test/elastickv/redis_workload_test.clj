@@ -102,7 +102,7 @@
 
 (deftest one-ambiguous-slot-cannot-hide-a-definitive-wrongtype
   (let [call {:type :invoke :f :txn :process 0 :value [[:append 1 7] [:append 2 8]]}
-        errors (mapv #(ex-info % {}) ["NOTLEADER" "WRONGTYPE"])
+        errors [(ex-info "NOTLEADER" {}) (ex-info "WRONGTYPE" {:prefix :redis})]
         reply (#'workload/complete-exec-results nil call errors)
         read-op {:type :ok :f :txn :process 1 :value [[:r 2 [8]]]}]
     (is (= [:notleader :wrongtype] (mapv :error (:exec-errors reply))))
@@ -116,3 +116,19 @@
                   (:valid? (elle/check-exec-replies {:valid? true} [call reply]))))]
     (is (false? (check [1 1])))
     (is (true? (check [1 2])))))
+
+(deftest all-error-exec-can-be-checked-as-an-indeterminate-transaction
+  (let [uncertain {:type :invoke :process 0 :f :txn :value [[:append 7 1] [:append 7 2]]}
+        err (ex-info "ERR operation outcome unknown" {:prefix :redis})
+        reply (#'workload/complete-exec-results nil uncertain [err err])
+        committed {:type :invoke :process 1 :f :txn :value [[:append 7 3]]}
+        ok (assoc committed :type :ok :exec-lengths {0 3})
+        read-op {:type :invoke :process 2 :f :txn :value [[:r 7 nil]]}
+        check (fn [values]
+                (elle/check-exec-replies
+                  {:valid? true}
+                  [uncertain reply committed ok read-op
+                   (assoc read-op :type :ok :value [[:r 7 values]])]))]
+    (is (= :info (:type reply)))
+    (is (= true (:valid? (check [1 2 3]))))
+    (is (= false (:valid? (check [1 3]))))))

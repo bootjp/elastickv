@@ -71,16 +71,30 @@
             token values :when (contains? rejected [k token])]
         {:index (:index op) :key k :token token}))))
 
+(defn- unobserved-exec-outcome? [op]
+  ;; Every slot returned an unclassified error. The atomic append model can
+  ;; treat the entire transaction as indeterminate when it has no slot results
+  ;; or definite rejections to account for.
+  (let [errors (:exec-errors op)]
+    (and (= :info (:type op))
+         (empty? (:exec-observations op))
+         (seq errors)
+         (= (count (:value op)) (count errors))
+         (every? #(= :redis (:error %)) errors)
+         (not (:exec-arity op))
+         (not (:invalid-exec-slots op)))))
+
 (defn check-exec-replies [result history]
   (let [reads (rejected-append-reads history)
         errors (filter #(or (:exec-arity %) (:invalid-exec-slots %)) history)
         partial (filter #(contains? % :exec-observations) history)
-        lengths? (and (empty? partial) (some :exec-lengths history))
-        lengths (when lengths? (conditions/append-witness history))]
+        lengths? (and (every? unobserved-exec-outcome? partial) (some :exec-lengths history))
+        lengths (when lengths? (conditions/append-witness history))
+        unresolved-partial (when-not (boolean? lengths) partial)]
     (cond-> result
       lengths? (assoc :exec-lengths {:valid? lengths}
                       :valid? (checker/merge-valid [(:valid? result) lengths]))
-      (seq partial) (assoc :partial-exec-replies (mapv #(select-keys % [:index :process :exec-observations :exec-errors]) partial)
+      (seq unresolved-partial) (assoc :partial-exec-replies (mapv #(select-keys % [:index :process :exec-observations :exec-errors]) unresolved-partial)
                            :valid? (checker/merge-valid [(:valid? result) :unknown]))
       (seq reads) (assoc :valid? false :rejected-append-reads (vec reads))
       (seq errors) (assoc :valid? false :invalid-exec-replies
