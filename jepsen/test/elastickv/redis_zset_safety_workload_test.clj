@@ -1717,3 +1717,26 @@
         check (fn [h] (:valid? (run-checker (map-indexed #(assoc %2 :index %1) h))))]
     (is (false? (check h)))
     (is (true? (check (assoc-in h [5 :value] [["m" 1.0]]))))))
+
+(deftest complete-witness-can-resolve-read-state-budget-exhaustion
+  (let [writes (concat
+                 (mapcat (fn [p]
+                           [{:type :invoke :process p :f :zadd :value ["m1" (double p)]}
+                            {:type :info :process p :f :zadd :value ["m1" (double p)]}])
+                         (range 10))
+                 [{:type :invoke :process 10 :f :zadd :value ["m1" 42.0]}
+                  {:type :ok :process 10 :f :zadd :value ["m1" 42.0]}])]
+    (doseq [[entries expected] [[[["m1" 42.0]] true]
+                                [[["m1" 999.0]] :unknown]
+                                [[["m1" 42.0] ["m1" 42.0]] false]]]
+      (let [events (concat writes
+                           [{:type :invoke :process 11 :f :zrange-all}
+                            {:type :ok :process 11 :f :zrange-all :value entries}])
+            result (run-checker (mapv #(assoc %1 :index %2) events (range)))]
+        (is (= expected (:valid? result)) (pr-str result))))))
+
+(deftest witness-rejects-range-entry-outside-bounds
+  (is (false? (#'workload/range-matches?
+                {"in-range" 2.0 "out-of-range" 12.0}
+                {:f :zrangebyscore
+                 :value {:bounds [0.0 10.0] :members [["out-of-range" 12.0]]}}))))

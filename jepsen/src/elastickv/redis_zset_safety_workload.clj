@@ -1354,12 +1354,14 @@
 
 (defn- range-matches? [db {:keys [f value]}]
   (let [[lo hi] (:bounds value)
-        entries (if (= :zrange-all f) value (:members value))
-        visible (if (= :zrange-all f) db (filter (fn [[_ score]] (<= lo score hi)) db))]
-    (and (= (count visible) (count entries))
+        in-range? (if (= :zrange-all f) (constantly true) #(<= lo % hi))
+        entries (if (= :zrange-all f) value (:members value))]
+    (and (= (if (= :zrange-all f) (count db) (count (filter in-range? (vals db)))) (count entries))
          (every? (fn [[member score]]
                    (let [current (get db member)]
-                     (and (some? current) (== (double current) (double score)))))
+                     (and (some? current)
+                          (in-range? current)
+                          (== (double current) (double score)))))
                  entries))))
 
 (defn- advance-zset [db remaining [id op]]
@@ -1500,8 +1502,21 @@
         all-errors (if (seq all-errors) all-errors
                        (check-read-stability mutations-by-m read-pairs))
         all-errors (vec (distinct all-errors))
-        witness (when (and (empty? all-errors) (seq read-pairs)) (zset-witness mutations read-pairs))
-        all-errors (cond-> all-errors (false? witness) (conj {:kind :no-consistent-zset-history}))
+        ;; The per-member search enumerates every reachable state. If that
+        ;; enumeration alone exhausts its state budget, one complete ordering
+        ;; can still prove the history valid within the separate witness budget.
+        state-budget-exhausted? (and (seq all-errors)
+                                     (every? #(and (= :read-search-budget-exhausted (:cause %))
+                                                   (= :states (:budget %)))
+                                             all-errors))
+        witness (when (and (seq read-pairs)
+                           (or (empty? all-errors) state-budget-exhausted?))
+                  (zset-witness mutations read-pairs))
+        all-errors (cond
+                     (and state-budget-exhausted? (true? witness)) []
+                     (and (empty? all-errors) (false? witness))
+                     [{:kind :no-consistent-zset-history}]
+                     :else all-errors)
         by-kind (group-by :kind all-errors)
         ;; Vacuous-pass guard: if the run produced zero
         ;; successful reads, we have no evidence that the system
