@@ -1405,8 +1405,14 @@
               :else 3))))
       (fn [op] (if (:read op) 0 1)))))
 
-(defn- read-checkpoint-priority [db remaining]
-  (let [{:keys [f value]} (-> remaining first val :read)]
+(defn- enabled-read-checkpoint [remaining]
+  (let [deadline (ffirst (first remaining))]
+    (some (fn [[_ {:keys [start read]}]]
+            (when (and read (<= start deadline)) read))
+          remaining)))
+
+(defn- read-checkpoint-priority [db read]
+  (let [{:keys [f value]} read]
     (if (#{:zrange-all :zrangebyscore} f)
       (let [[lo hi :as bounds] (:bounds value)
             expected (into {} (if bounds (:members value) value))
@@ -1431,7 +1437,7 @@
       (fn [op] (if (:read op) 0 1)))))
 
 (defn- focused-zset-priority [db remaining]
-  (let [rank (read-checkpoint-priority db remaining)]
+  (let [rank (read-checkpoint-priority db (enabled-read-checkpoint remaining))]
     (fn [op] [(rank op) (if (= :info (:type op)) (- (:start op)) 0)])))
 
 (defn- prefer-confirmed-no-op-removals [priority]
@@ -1451,9 +1457,11 @@
 (defn- advance-focused-zset [db remaining [_ op :as candidate]]
   (let [next-op (-> remaining first val)]
     (when (or (not= Long/MAX_VALUE (:end op))
-              (if (:read next-op)
-                (< ((read-checkpoint-priority db remaining) op) 3)
-                (= (:member next-op) (:member op))))
+              (= (:member next-op) (:member op))
+              ;; A read may linearize before the earliest pending write
+              ;; completes and may need an optional write to another member.
+              (when-let [read (enabled-read-checkpoint remaining)]
+                (< ((read-checkpoint-priority db read) op) 3)))
       (advance-zset db remaining candidate))))
 
 (defn- zset-witness [mutations reads]

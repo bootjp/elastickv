@@ -6,6 +6,7 @@
             [clojure.java.io :as io]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
+            [elastickv.history-windows :as windows]
             [elastickv.redis-zset-safety-workload :as workload]))
 
 ;; ---------------------------------------------------------------------------
@@ -1740,3 +1741,11 @@
                 {"in-range" 2.0 "out-of-range" 12.0}
                 {:f :zrangebyscore
                  :value {:bounds [0.0 10.0] :members [["out-of-range" 12.0]]}}))))
+
+(deftest focused-witness-can-prepare-an-overlapping-read
+  (let [actions [{:f :zadd :member "y" :score 20.0 :type :info :start 1 :end Long/MAX_VALUE}
+                 {:f :zadd :member "x" :score 10.0 :type :ok :start 2 :end 4}
+                 {:start 3 :end 5 :read {:f :zrange-all :value [["y" 20.0]]}}]]
+    (is (true? (windows/serial-witness
+                 actions #'workload/advance-focused-zset :read
+                 (#'workload/prefer-confirmed-no-op-removals #'workload/focused-zset-priority))))))
