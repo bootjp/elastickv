@@ -366,8 +366,8 @@ write. Local checks are necessary because an adapter can forward to the leader.
 Reproduce with bounded concurrency and a hard test-process deadline:
 
 ```sh
-GOMAXPROCS=4 go test -race . \
-  -run '^TestSnapshotOffloadThreeNodeRecoveryAcceptance$' \
+GOMAXPROCS=4 go test -race ./internal/server \
+  -run '^TestSnapshotOffloadThreeNode(Recovery|TwoGroupRecovery)Acceptance$' \
   -count=3 -timeout=3m -v
 ```
 
@@ -379,7 +379,15 @@ Raft applied index 50 and durable FSM applied index 49, and read all 37 asserted
 keys after the post-restore replicated write. Per-run elapsed times were
 9.37, 8.53 and 8.99 seconds.
 
-All data, object roots and sockets are ephemeral/local; the test does not
-deploy, contact production, delete production data or provision paid cloud
-resources. It is **not** a 30-day burn-in, remote-S3 acceptance, a multi-group/TSO
-topology drill or operational closure. The design remains `partial`.
+`TestSnapshotOffloadThreeNodeTwoGroupRecoveryAcceptance` starts three nodes with
+data groups `1,2` and one known client value in each group. It uses the periodic
+scheduler's per-group manifests and restores both groups into fresh directories
+on three replacement nodes. The nodes load routing and membership from the
+restored state. For each group it checks RawKV reads, local FSM values, Raft and
+durable FSM applied indexes, and a new write replicated to every node.
+
+Both drills use temporary local data, object roots and sockets. The
+two-data-group drill uses a fixed topology and a quiescent dataset. Remote S3,
+a dedicated TSO group, long-duration runs, and a common recovery point for
+in-flight cross-group transactions remain outside this acceptance. The design
+remains `partial`.

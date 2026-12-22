@@ -51,10 +51,11 @@ type bootstrapE2EListeners struct {
 }
 
 type bootstrapE2EMultiGroupEndpoint struct {
-	id         string
-	raftAddrs  map[uint64]string
-	redisAddr  string
-	dynamoAddr string
+	id          string
+	raftAddrs   map[uint64]string
+	redisAddr   string
+	dynamoAddr  string
+	shardRanges string
 }
 
 type bootstrapE2EMultiGroupListeners struct {
@@ -649,7 +650,7 @@ func startBootstrapE2EMultiGroupNode(
 	migration ...bootstrapE2EMigrationConfig,
 ) (*bootstrapE2ENode, error) {
 	cfg, err := noderuntime.ParseRuntimeConfig(ep.raftAddrs[groupIDs[0]], ep.redisAddr, "", ep.dynamoAddr, "",
-		raftGroupsArg(ep, groupIDs), "", "", "", "", "", "")
+		raftGroupsArg(ep, groupIDs), ep.shardRanges, "", "", "", "", "")
 	if err != nil {
 		return nil, err
 	}
