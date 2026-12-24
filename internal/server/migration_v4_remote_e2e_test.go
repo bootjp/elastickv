@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"fmt"
@@ -102,6 +103,9 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	redisClients := bootstrapNetworkRedisClients(t, nodes)
 	const redisList = "v4-moved-list"
 	require.NoError(t, redisClients[leader].RPush(ctx, redisList, "first", "second").Err(), "seed Redis list through the protected source")
+	expirySet, err := redisClients[leader].PExpire(ctx, redisList, 5*time.Minute).Result()
+	require.NoError(t, err)
+	require.True(t, expirySet)
 	cfg := identities[leaderIndex].config
 	tls := cfg.ClientTLS.Clone()
 	tls.VerifyConnection = nativeV4TransferPin(cfg.Local.Key)
@@ -172,7 +176,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
 		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, targetSpec.ID)
 	})
-	assertProtectedV4RedisPromotedList(t, ctx, nodes[0], routes[0], redisClients[nodes[0]], targetSpec.ID, redisList)
+	assertProtectedV4RedisPromotedList(t, ctx, nodes[0], routes[0], redisClients[nodes[0]], remoteTarget, redisList)
 }
 
 func protectedV4RedisListPromoted(routes *distribution.Engine, key string, group uint64) bool {
@@ -186,14 +190,18 @@ func assertProtectedV4RedisPromotedList(
 	ingress *multiEnablementProcess,
 	routes *distribution.Engine,
 	client *redis.Client,
-	targetGroup uint64,
+	target *clusterbootstrap.GroupRuntime,
 	redisList string,
 ) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return protectedV4RedisListPromoted(routes, redisList, targetGroup)
+		return protectedV4RedisListPromoted(routes, redisList, target.Spec.ID)
 	}, enablementE2EWait, 20*time.Millisecond, "Redis ingress sees destination route")
-	for _, groupID := range []uint64{ingress.runtime.Spec.ID, targetGroup} {
+	for _, runtime := range []*clusterbootstrap.GroupRuntime{ingress.runtime, target} {
+		groupID := runtime.Spec.ID
+		active, err := kv.CommitTSFenceEnabled(ctx, runtime.Store)
+		require.NoError(t, err)
+		require.True(t, active, "commit timestamp fence applied in group %d", groupID)
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {
 			_, err := ingress.shards.AuthoritativeGroupCommittedTimestampFloor(ctx, groupID)
 			require.NoError(collect, err, "establish authoritative Redis read floor for group %d", groupID)
@@ -210,6 +218,26 @@ func assertProtectedV4RedisPromotedList(
 	gotList, err = client.LRange(ctx, redisList, 0, -1).Result()
 	require.NoError(t, err)
 	require.Equal(t, []string{"first", "second", "after"}, gotList)
+
+	ttl, err := client.PTTL(ctx, redisList).Result()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, 5*time.Minute)
+	assertProtectedV4RedisGenerationItem(t, ctx, routes, target, redisList)
+}
+
+func assertProtectedV4RedisGenerationItem(t *testing.T, ctx context.Context, routes *distribution.Engine, target *clusterbootstrap.GroupRuntime, redisList string) {
+	t.Helper()
+	route, ok := routes.GetRoute([]byte(redisList))
+	require.True(t, ok)
+	item := store.ListItemKey([]byte(redisList), 2)
+	binding, err := kv.AppliedGenerationLookup(migrationwire.Codec{})(ctx, target.Store, target.Spec.ID,
+		route.RouteID, item, append(bytes.Clone(item), 0))
+	require.NoError(t, err)
+	targetMeta := testutil.RequireType[store.RaftControlMetadataStore](t, target.Store)
+	record, err := binding.GetAt(ctx, targetMeta, item, target.Store.LastCommitTS())
+	require.NoError(t, err, "read appended item directly from promoted generation")
+	require.Equal(t, []byte("after"), record.Value)
 }
 
 func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionClient,

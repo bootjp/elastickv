@@ -407,9 +407,11 @@ func TestAuthoritativeGroupFloorAdmitsLocalLeaderRead(t *testing.T) {
 	type floorAdmissionContextKey struct{}
 	st := store.NewMVCCStore()
 	require.NoError(t, st.PutAt(ctx, []byte("local"), []byte("v"), 88, 0))
+	readIndexCalls := 0
 	engine := &recordingTSOEngine{
 		state: raftengine.StateLeader,
 		readIndex: func(ctx context.Context) (uint64, error) {
+			readIndexCalls++
 			require.Equal(t, uint64(groupID), ctx.Value(floorAdmissionContextKey{}))
 			return 0, nil
 		},
@@ -421,6 +423,7 @@ func TestAuthoritativeGroupFloorAdmitsLocalLeaderRead(t *testing.T) {
 		require.Equal(t, uint64(groupID), id)
 		require.Equal(t, AdmissionData, purpose)
 		return context.WithValue(ctx, floorAdmissionContextKey{}, id), func(err error) error {
+			require.Equal(t, 1, readIndexCalls)
 			finished = true
 			return err
 		}, nil
