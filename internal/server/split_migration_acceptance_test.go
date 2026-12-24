@@ -228,8 +228,12 @@ func assertConcurrentBootstrapSplitRedisAppends(t *testing.T, entry, owner *redi
 	close(start)
 	require.NoError(t, work.Wait())
 	require.ElementsMatch(t, []int64{2, 3}, lengths[:])
-	require.ElementsMatch(t, []string{"created-after-split", "concurrent-0", "concurrent-1"},
-		bootstrapSplitRedisRange(t, entry, key))
+	items := bootstrapSplitRedisRange(t, entry, key)
+	require.Len(t, items, 3)
+	require.Equal(t, "created-after-split", items[0])
+	for i, length := range lengths {
+		require.Equal(t, fmt.Sprintf("concurrent-%d", i), items[length-1])
+	}
 }
 
 func bootstrapSplitRedisRange(t *testing.T, client *redis.Client, key string) []string {

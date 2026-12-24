@@ -467,6 +467,28 @@ func TestStableSnapshotFencesGroupsBelowRemoteFloor(t *testing.T) {
 	require.Equal(t, "old", string(got))
 }
 
+func TestLatestStableTargetsFencesBeforeIssuingSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newTwoGroupReadFixture(t)
+	require.NoError(t, f.onePhase(t, 1, 5, 10, "a-k", "old"))
+	require.NoError(t, f.onePhase(t, 2, 5, 30, "b-k", "other"))
+	request := NewReadRequest(t.Context(), nil, f.shards, nil)
+	defer request.Close()
+	targets := []ReadFenceTarget{{GroupID: 1}, {GroupID: 2}}
+
+	f.shards.readWatermarkAdvance = false
+	_, err := request.LatestStableTargets(request.Context(), "test stable snapshot", targets)
+	require.ErrorIs(t, err, ErrReadWatermarkAdvanceRequired)
+	require.Equal(t, uint64(10), f.stores[1].LastCommitTS())
+
+	f.shards.WithReadWatermarkAdvance()
+	snapshot, err := request.LatestStableTargets(request.Context(), "test stable snapshot", targets)
+	require.NoError(t, err)
+	require.Equal(t, uint64(30), snapshot.Timestamp())
+	require.Equal(t, snapshot.Timestamp(), f.stores[1].LastCommitTS())
+	require.ErrorIs(t, f.onePhase(t, 1, 10, 20, "a-k", "late"), store.ErrWriteConflict)
+}
+
 func BenchmarkStableSnapshotAtAppliedWatermarks(b *testing.B) {
 	ctx := b.Context()
 	first, second := store.NewMVCCStore(), store.NewMVCCStore()
