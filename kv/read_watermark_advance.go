@@ -147,6 +147,8 @@ func (s *ShardStore) ReadWatermarkAdvanceEnabled() bool {
 
 var ErrReadWatermarkAdvanceRequired = errors.New("cross-group snapshot requires readWatermarkAdvance on every peer")
 
+var ErrSnapshotCommitTSFenceRequired = errors.New("cross-group snapshot requires an applied commit timestamp fence")
+
 func (s *ShardStore) fenceReadSnapshotGroups(ctx context.Context, groups map[uint64]struct{}, ts uint64) error {
 	if len(groups) <= 1 {
 		return nil
@@ -154,14 +156,36 @@ func (s *ShardStore) fenceReadSnapshotGroups(ctx context.Context, groups map[uin
 	if !s.ReadWatermarkAdvanceEnabled() {
 		return ErrReadWatermarkAdvanceRequired
 	}
+	// Check every group before any advance, including groups whose watermark
+	// already covers ts. The watermark only fences RAW and settled PREPARE
+	// once the local replica has applied the marker.
 	for groupID := range groups {
-		group := s.groups[groupID]
-		if group != nil && group.Store != nil && group.Store.LastCommitTS() >= ts {
+		if err := s.requireSnapshotCommitTSFence(ctx, groupID); err != nil {
+			return err
+		}
+	}
+	for groupID := range groups {
+		if s.groups[groupID].Store.LastCommitTS() >= ts {
 			continue
 		}
 		if _, err := s.AdvanceReadWatermarkForGroup(ctx, groupID, ts); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (s *ShardStore) requireSnapshotCommitTSFence(ctx context.Context, groupID uint64) error {
+	group := s.groups[groupID]
+	if group == nil || group.Store == nil || engineForGroup(group) == nil {
+		return errors.Wrapf(ErrSnapshotCommitTSFenceRequired, "no local data replica for group %d", groupID)
+	}
+	active, err := CommitTSFenceEnabled(ctx, group.Store)
+	if err != nil {
+		return errors.Wrapf(err, "read commit timestamp fence for group %d", groupID)
+	}
+	if !active {
+		return errors.Wrapf(ErrSnapshotCommitTSFenceRequired, "group %d", groupID)
 	}
 	return nil
 }

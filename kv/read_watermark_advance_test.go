@@ -457,6 +457,8 @@ func TestStableSnapshotFencesGroupsBelowRemoteFloor(t *testing.T) {
 	require.Equal(t, uint64(15), f.shards.LastCommitTS())
 
 	f.shards.WithReadWatermarkAdvance()
+	activateSnapshotTestCommitFence(t, f, 1)
+	activateSnapshotTestCommitFence(t, f, 2)
 	require.NoError(t, f.shards.fenceReadSnapshotGroups(ctx, groups, remoteFloor))
 	for id := range groups {
 		require.Equal(t, remoteFloor, f.stores[id].LastCommitTS())
@@ -470,7 +472,8 @@ func TestStableSnapshotFencesGroupsBelowRemoteFloor(t *testing.T) {
 func TestLatestStableTargetsFencesBeforeIssuingSnapshot(t *testing.T) {
 	t.Parallel()
 	f := newTwoGroupReadFixture(t)
-	require.NoError(t, f.onePhase(t, 1, 5, 10, "a-k", "old"))
+	item := store.ListItemKey([]byte("a-list"), 0)
+	require.NoError(t, f.onePhase(t, 1, 5, 10, string(item), "before"))
 	require.NoError(t, f.onePhase(t, 2, 5, 30, "b-k", "other"))
 	request := NewReadRequest(t.Context(), nil, f.shards, nil)
 	defer request.Close()
@@ -482,11 +485,67 @@ func TestLatestStableTargetsFencesBeforeIssuingSnapshot(t *testing.T) {
 	require.Equal(t, uint64(10), f.stores[1].LastCommitTS())
 
 	f.shards.WithReadWatermarkAdvance()
+	activateSnapshotTestCommitFence(t, f, 1)
+	activateSnapshotTestCommitFence(t, f, 2)
 	snapshot, err := request.LatestStableTargets(request.Context(), "test stable snapshot", targets)
 	require.NoError(t, err)
 	require.Equal(t, uint64(30), snapshot.Timestamp())
 	require.Equal(t, snapshot.Timestamp(), f.stores[1].LastCommitTS())
-	require.ErrorIs(t, f.onePhase(t, 1, 10, 20, "a-k", "late"), store.ErrWriteConflict)
+	before, err := f.stores[1].GetAt(t.Context(), item, snapshot.Timestamp())
+	require.NoError(t, err)
+	require.Equal(t, "before", string(before))
+
+	coord := NewShardedCoordinator(f.shards.engine, f.groups, 2, NewHLC(), f.shards)
+	_, err = coord.dispatchMultiShardTxn(t.Context(), 10, 20, 0, []byte("b-primary"), map[uint64][]*pb.Mutation{
+		1: {{Op: pb.Op_PUT, Key: item, Value: []byte("late")}},
+		2: {{Op: pb.Op_PUT, Key: []byte("b-primary"), Value: []byte("primary")}},
+	}, []uint64{2, 1}, nil, 0, nil)
+	require.ErrorIs(t, err, store.ErrWriteConflict)
+
+	after, err := f.stores[1].GetAt(t.Context(), item, snapshot.Timestamp())
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	_, err = f.stores[1].GetAt(t.Context(), txnLockKey(item), ^uint64(0))
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+}
+
+func TestLatestStableTargetsRejectsMissingCommitTSFence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		activeGroup     uint64
+		secondWatermark uint64
+	}{
+		{name: "missing on current group", activeGroup: 2, secondWatermark: 15},
+		{name: "missing on lagging group", activeGroup: 1, secondWatermark: 15},
+		{name: "missing with equal watermarks", activeGroup: 2, secondWatermark: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newTwoGroupReadFixture(t)
+			require.NoError(t, f.onePhase(t, 1, 5, 30, "a-k", "first"))
+			require.NoError(t, f.onePhase(t, 2, 5, tc.secondWatermark, "b-k", "second"))
+			activateSnapshotTestCommitFence(t, f, tc.activeGroup)
+
+			request := NewReadRequest(t.Context(), nil, f.shards, nil)
+			defer request.Close()
+			targets := []ReadFenceTarget{{GroupID: 1}, {GroupID: 2}}
+			_, err := request.LatestStableTargets(request.Context(), "test stable snapshot", targets)
+			require.ErrorIs(t, err, ErrSnapshotCommitTSFenceRequired)
+			require.Equal(t, tc.secondWatermark, f.stores[2].LastCommitTS(),
+				"all markers must be checked before any advance")
+		})
+	}
+}
+
+func activateSnapshotTestCommitFence(t *testing.T, f *twoGroupReadFixture, groupID uint64) {
+	t.Helper()
+	_, err := f.groups[groupID].Proposer().Propose(t.Context(), EncodeCommitTSFenceActivation())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		active, err := CommitTSFenceEnabled(t.Context(), f.stores[groupID])
+		return err == nil && active
+	}, time.Second, 10*time.Millisecond)
 }
 
 func BenchmarkStableSnapshotAtAppliedWatermarks(b *testing.B) {
@@ -494,13 +553,18 @@ func BenchmarkStableSnapshotAtAppliedWatermarks(b *testing.B) {
 	first, second := store.NewMVCCStore(), store.NewMVCCStore()
 	b.Cleanup(func() { _ = first.Close(); _ = second.Close() })
 	const ts = 30
-	require.NoError(b, first.PutAt(ctx, []byte("a"), []byte("x"), ts, 0))
-	require.NoError(b, second.PutAt(ctx, []byte("b"), []byte("x"), ts, 0))
-	shards := NewShardStore(nil, map[uint64]*ShardGroup{1: {Store: first}, 2: {Store: second}}).WithReadWatermarkAdvance()
-	groups := map[uint64]struct{}{1: {}, 2: {}}
+	for _, st := range []store.MVCCStore{first, second} {
+		require.NoError(b, st.PutAt(ctx, commitTSFenceEnabledKey, commitTSFenceEnabledValue, ts, 0))
+	}
+	groups := map[uint64]*ShardGroup{
+		1: {Engine: watermarkFollowerEngine{}, Store: first},
+		2: {Engine: watermarkFollowerEngine{}, Store: second},
+	}
+	shards := NewShardStore(nil, groups).WithReadWatermarkAdvance()
+	targets := map[uint64]struct{}{1: {}, 2: {}}
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
+		if err := shards.fenceReadSnapshotGroups(ctx, targets, ts); err != nil {
 			b.Fatal(err)
 		}
 	}
