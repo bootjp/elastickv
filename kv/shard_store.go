@@ -5688,13 +5688,10 @@ func scanTxnLockPagesAt(ctx context.Context, st store.MVCCStore, start []byte, e
 			return nil, err
 		}
 		out = append(out, lockKVs...)
-		if len(out) >= limit && !done {
+		if len(out) > limit {
 			return nil, errors.Wrapf(ErrTxnLocked, "scan lock budget exceeded for range [%q,%q)", string(start), string(end))
 		}
 		if done {
-			if len(out) > limit {
-				out = out[:limit]
-			}
 			return out, nil
 		}
 		cursor = nextCursor

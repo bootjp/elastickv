@@ -39,7 +39,7 @@ The durable marker determines verdicts on replay. Preserve the existing semantic
 
 ## Implementation order
 
-Start with a two-group Raft regression for marker absence and the delayed PREPARE. Reuse the current marker read and watermark receipt for snapshot admission. Verify V4 EXEC dispatch, scan/COMMIT ordering, and replay compatibility before enabling the protected production path. Keep the existing legacy acceptance and its retained-range Jepsen evidence separate from the protected acceptance.
+Start with a two-group Raft regression for marker absence and the delayed PREPARE. Reuse the current marker read and watermark receipt for snapshot admission. Verify V4 EXEC dispatch, scan/COMMIT ordering, and replay compatibility before enabling the protected production path. Collect each page of data and transaction locks from one store read view, release the view, then resolve the observed locks. Preserve the page cursor and report a retryable lock error if the lock budget is exceeded. Keep the existing legacy acceptance and its retained-range Jepsen evidence separate from the protected acceptance.
 
 ## Evidence so far
 
