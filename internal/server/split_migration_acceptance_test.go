@@ -78,8 +78,13 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	key, value := []byte("z-migrated-key"), []byte("migrated-value")
 	require.Eventually(t, func() bool { return rawPutWithTimeout(clients[leader], key, value) == nil }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	const redisKey = "z-migrated-list"
+	const redisCounter = "z-migrated-counter"
 	redisClients := bootstrapSplitRedisClients(t, endpoints)
 	appendBootstrapSplitRedisTxn(t, redisClients[leader], redisKey, "before", 1)
+	counterCtx, closeCounter := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	counterErr := redisClients[leader].Set(counterCtx, redisCounter, "41", 0).Err()
+	closeCounter()
+	require.NoError(t, counterErr)
 	snapshot, err := nodes[leader].distCatalog.Snapshot(t.Context())
 	require.NoError(t, err)
 	require.Len(t, snapshot.Routes, 1)
@@ -120,7 +125,7 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	targetFenceTS := retireBootstrapMigrationFence(t, nodes, 2, targetFence)
 	require.Greater(t, targetFenceTS, fenceTS)
 	assertBootstrapMigratedFence(t, nodes, targetFence, targetFenceTS)
-	assertBootstrapSplitRedisAfterMove(t, nodes, endpoints, redisClients, redisKey)
+	assertBootstrapSplitRedisAfterMove(t, nodes, endpoints, redisClients, redisKey, redisCounter)
 }
 
 func bootstrapSplitRedisClients(t *testing.T, endpoints []bootstrapE2EMultiGroupEndpoint) []*redis.Client {
@@ -149,7 +154,7 @@ func appendBootstrapSplitRedisTxn(t *testing.T, client *redis.Client, key, value
 }
 
 func assertBootstrapSplitRedisAfterMove(t *testing.T, nodes []*bootstrapE2ENode, endpoints []bootstrapE2EMultiGroupEndpoint,
-	clients []*redis.Client, key string,
+	clients []*redis.Client, key, counter string,
 ) {
 	t.Helper()
 	const groupID = 2
@@ -158,11 +163,7 @@ func assertBootstrapSplitRedisAfterMove(t *testing.T, nodes []*bootstrapE2ENode,
 	require.True(t, ok)
 	require.EqualValues(t, groupID, route.GroupID)
 
-	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
-	got, err := clients[leader].LRange(ctx, key, 0, -1).Result()
-	cancel()
-	require.NoError(t, err, "Redis LRANGE on the destination leader")
-	require.Equal(t, []string{"before"}, got)
+	require.Equal(t, []string{"before"}, bootstrapSplitRedisRange(t, clients[leader], key))
 	appendBootstrapSplitRedisTxn(t, clients[leader], key, "after", 2)
 
 	catalogLeader := waitForGroupLeader(t, nodes, 1, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
@@ -182,24 +183,34 @@ func assertBootstrapSplitRedisAfterMove(t *testing.T, nodes []*bootstrapE2ENode,
 
 	// Enter via the old leader. EXEC must follow the new logical owner.
 	appendBootstrapSplitRedisTxn(t, clients[leader], key, "after-transfer", 3)
-	readCtx, finish := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
-	defer finish()
-	length, err := clients[target].RPush(readCtx, key, "direct-write").Result()
+	writeCtx, finish := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	length, err := clients[target].RPush(writeCtx, key, "direct-write").Result()
+	finish()
 	require.NoError(t, err)
 	require.EqualValues(t, 4, length)
-	got, err = clients[leader].LRange(readCtx, key, 0, -1).Result()
-	require.NoError(t, err)
-	require.Equal(t, []string{"before", "after", "after-transfer", "direct-write"}, got)
-	freshCtx, cancelFresh := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
-	defer cancelFresh()
+	require.Equal(t, []string{"before", "after", "after-transfer", "direct-write"}, bootstrapSplitRedisRange(t, clients[leader], key))
+
 	fresh := key + "-new"
-	got, err = clients[catalogLeader].LRange(freshCtx, fresh, 0, -1).Result()
-	require.NoError(t, err, "reading a previously unused key on the destination")
-	require.Empty(t, got)
+	require.Empty(t, bootstrapSplitRedisRange(t, clients[catalogLeader], fresh))
 	appendBootstrapSplitRedisTxn(t, clients[catalogLeader], fresh, "created-after-split", 1)
-	got, err = clients[catalogLeader].LRange(freshCtx, fresh, 0, -1).Result()
-	require.NoError(t, err)
-	require.Equal(t, []string{"created-after-split"}, got)
+	require.Equal(t, []string{"created-after-split"}, bootstrapSplitRedisRange(t, clients[catalogLeader], fresh))
+
+	incrCtx, cancelIncr := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	defer cancelIncr()
+	tx := clients[catalogLeader].TxPipeline()
+	incr := tx.Incr(incrCtx, counter)
+	_, err = tx.Exec(incrCtx)
+	require.NoError(t, err, "Redis EXEC with INCR after migration")
+	require.EqualValues(t, 42, incr.Val())
+}
+
+func bootstrapSplitRedisRange(t *testing.T, client *redis.Client, key string) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	defer cancel()
+	got, err := client.LRange(ctx, key, 0, -1).Result()
+	require.NoError(t, err, "Redis LRANGE for %s", key)
+	return got
 }
 
 func startBootstrapMultiGroupFenceGC(t *testing.T, nodes []*bootstrapE2ENode) {

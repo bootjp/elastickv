@@ -552,6 +552,12 @@ func TestRedisExecProxyRouteSeparatesListOwnerFromCompatibilityFences(t *testing
 	require.True(t, proxy)
 	require.Equal(t, destinationRoute, key)
 
+	increment := redcon.Command{Args: [][]byte{[]byte(cmdIncr), destination}}
+	key, proxy, err = server.transactionReadFenceProxyKey([]redcon.Command{increment}, targets)
+	require.NoError(t, err)
+	require.True(t, proxy)
+	require.Equal(t, destinationRoute, key)
+
 	_, _, err = server.transactionReadFenceProxyKey([]redcon.Command{destinationWrite, sourceRead}, targets)
 	require.ErrorIs(t, err, errRedisExecSplitShardLeaders)
 }
