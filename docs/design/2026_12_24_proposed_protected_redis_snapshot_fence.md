@@ -45,7 +45,9 @@ Start with a two-group Raft regression for marker absence and the delayed PREPAR
 
 The two-group Raft marker regression was red before admission checked the markers. Missing the fence on a current group, a lagging group, or a group with an equal watermark all previously allowed the snapshot. The regression now checks that all three requests fail before any advance. With both markers active, the delayed PREPARE and late RAW PUT and DELETE are rejected. A previously decided secondary COMMIT still recovers at its original timestamp.
 
-Two isolated Raft probes reproduced outstanding issues. In the first, the scan returned the old data page when a decided COMMIT applied between data collection and lock inspection. Reading at the same timestamp then returned the new value. In the second, a `DEL_PREFIX` at timestamp 20 removed a value from snapshot 30 despite the existing marker. These probes establish failures of the current paths. Protected snapshot release still requires closing these gaps and exercising Redis on the actual protected split runtime.
+A two-group Raft regression forced a decided COMMIT to apply between the data page and lock scan. The old forward leader scan returned stale data. Its ordinary MVCC path now collects the forward page and locks from one read view, closes the view, and resolves the captured locks. The overwrite, insert, and delete cases pass. Route-filtered, reverse, staged, generation-backed, and physical-budget scan paths need separate verification.
+
+A separate probe showed that a `DEL_PREFIX` at timestamp 20 can remove a value from snapshot 30 despite the existing marker. Protected snapshot release still requires addressing prefix deletion and unsettled PREPARE, proving replay compatibility, and exercising Redis on the actual protected split runtime.
 
 ## Follow-up
 
