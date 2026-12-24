@@ -502,6 +502,15 @@ func TestLatestStableTargetsFencesBeforeIssuingSnapshot(t *testing.T) {
 	}, []uint64{2, 1}, nil, 0, nil)
 	require.ErrorIs(t, err, store.ErrWriteConflict)
 
+	lateRawRequests := []*pb.Request{
+		rawPut(20, string(item), "late raw write"),
+		{Ts: 20, Mutations: []*pb.Mutation{{Op: pb.Op_DEL, Key: item}}},
+	}
+	for _, late := range lateRawRequests {
+		_, err := f.groups[1].Txn.Commit(t.Context(), []*pb.Request{late})
+		require.ErrorIs(t, err, store.ErrWriteConflict)
+	}
+
 	after, err := f.stores[1].GetAt(t.Context(), item, snapshot.Timestamp())
 	require.NoError(t, err)
 	require.Equal(t, before, after)
