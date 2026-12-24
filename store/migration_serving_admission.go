@@ -177,3 +177,22 @@ var _ MigrationServingAdmissionReader = (*mvccStore)(nil)
 var _ MigrationServingAdmissionReader = (*pebbleStore)(nil)
 var _ MigrationServingSummaryReader = (*mvccStore)(nil)
 var _ MigrationServingSummaryReader = (*pebbleStore)(nil)
+
+// MigrationServingProbe serializes a bounded local read with store apply so
+// ownership evidence, transaction records and committed rows cannot straddle
+// an apply. The callback must only read local state and must not wait for Raft.
+type MigrationServingProbe interface {
+	ProbeMigrationServing(func() bool) bool
+}
+
+func (s *mvccStore) ProbeMigrationServing(probe func() bool) bool {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	return probe()
+}
+
+func (s *pebbleStore) ProbeMigrationServing(probe func() bool) bool {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	return probe()
+}

@@ -315,13 +315,17 @@ func (r *RedisServer) redisReadFenceGroupTargets(targets []kv.ReadFenceTarget) [
 }
 
 // queuedCommandReadFenceGroupTargets collapses the queue's fence set to one
-// target per group, keeping each range-derived group id intact. Targets are
-// deduplicated by key before the per-group collapse.
+// target per group. The same representative key can identify multiple
+// groups when a range has both logical and physical routes.
 func (r *RedisServer) queuedCommandReadFenceGroupTargets(queue []redcon.Command) []kv.ReadFenceTarget {
-	seen := make(map[string]struct{}, len(queue))
+	type targetIdentity struct {
+		key     string
+		groupID uint64
+	}
+	seen := make(map[targetIdentity]struct{}, len(queue))
 	targets := make([]kv.ReadFenceTarget, 0, len(queue))
 	appendTarget := func(target kv.ReadFenceTarget) {
-		keyID := string(target.Key)
+		keyID := targetIdentity{key: string(target.Key), groupID: target.GroupID}
 		if _, ok := seen[keyID]; ok {
 			return
 		}
@@ -433,6 +437,34 @@ func recordReadFenceTargetLeader(target *string, leader string) error {
 	return nil
 }
 
+// listTransactionOwnerKey identifies transactions whose list commands all
+// belong to one logical group. Legacy read-fence groups are still checked by
+// the execution path using the sharded coordinator's group-specific lease.
+func (r *RedisServer) listTransactionOwnerKey(queue []redcon.Command) []byte {
+	router := r.listReadRouter()
+	if router == nil {
+		return nil
+	}
+	var owner []byte
+	var group uint64
+	for _, cmd := range queue {
+		if len(cmd.Args) < redisCommandKeyArgCount {
+			return nil
+		}
+		name := strings.ToUpper(string(cmd.Args[0]))
+		if name != cmdRPush && name != cmdLRange {
+			return nil
+		}
+		key := redisUserRouteKey(cmd.Args[1])
+		gid := router.EngineGroupIDForKey(key)
+		if gid == 0 || (group != 0 && group != gid) {
+			return nil
+		}
+		owner, group = key, gid
+	}
+	return owner
+}
+
 func (r *RedisServer) transactionProxyRoute(queue []redcon.Command) (redisTxnProxyRoute, error) {
 	if r == nil || r.coordinator == nil {
 		return redisTxnProxyRoute{}, nil
@@ -450,7 +482,7 @@ func (r *RedisServer) transactionProxyRoute(queue []redcon.Command) (redisTxnPro
 		return redisTxnProxyRoute{}, nil
 	}
 
-	proxyKey, ok, err := r.readFenceProxyKeyForTargets(fenceTargets)
+	proxyKey, ok, err := r.transactionReadFenceProxyKey(queue, fenceTargets)
 	if err != nil {
 		return redisTxnProxyRoute{}, err
 	}
@@ -461,6 +493,37 @@ func (r *RedisServer) transactionProxyRoute(queue []redcon.Command) (redisTxnPro
 		return redisTxnProxyRoute{key: proxyKey}, nil
 	}
 	return redisTxnProxyRoute{}, nil
+}
+
+func (r *RedisServer) listReadRouter() kv.GroupRoutableCoordinator {
+	if _, ok := r.store.(*kv.ShardStore); !ok {
+		return nil
+	}
+	router, _ := r.coordinator.(kv.GroupRoutableCoordinator)
+	return router
+}
+
+func (r *RedisServer) listReadOwnerKey(key []byte) []byte {
+	router := r.listReadRouter()
+	owner := redisUserRouteKey(key)
+	if router == nil || router.EngineGroupIDForKey(owner) == 0 {
+		return nil
+	}
+	return owner
+}
+
+func (r *RedisServer) transactionReadFenceProxyKey(queue []redcon.Command, targets []kv.ReadFenceTarget) ([]byte, bool, error) {
+	if len(targets) > 1 {
+		return r.listReadFenceProxyKey(r.listTransactionOwnerKey(queue), targets)
+	}
+	return r.readFenceProxyKeyForTargets(targets)
+}
+
+func (r *RedisServer) listReadFenceProxyKey(owner []byte, targets []kv.ReadFenceTarget) ([]byte, bool, error) {
+	if len(targets) > 1 && len(owner) != 0 {
+		return owner, !r.coordinator.IsLeaderForKey(owner), nil
+	}
+	return r.readFenceProxyKeyForTargets(targets)
 }
 
 func (r *RedisServer) retryTransactionProxyRoute(ctx context.Context, queue []redcon.Command) (redisTxnProxyRoute, error) {

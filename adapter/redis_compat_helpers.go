@@ -531,7 +531,17 @@ func (r *RedisServer) applyTTLFilter(ctx context.Context, key []byte, readTS uin
 	if rawTyp == redisTypeNone {
 		return rawTyp, nil
 	}
-	expired, err := r.hasExpired(ctx, key, readTS, rawTyp != redisTypeString)
+	var expired bool
+	var err error
+	if rawTyp == redisTypeList {
+		// A classified list's TTL is stored in its own metadata or the
+		// legacy TTL index. Other collection anchors can route elsewhere.
+		var ttl *time.Time
+		ttl, err = r.listTTLAt(ctx, key, readTS)
+		expired = ttl != nil && !ttl.After(redisExpiryInstant(ctx))
+	} else {
+		expired, err = r.hasExpired(ctx, key, readTS, rawTyp != redisTypeString)
+	}
 	if err != nil {
 		return redisTypeNone, err
 	}

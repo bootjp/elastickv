@@ -779,8 +779,8 @@ func (r *RedisServer) rangeListAt(ctx context.Context, key []byte, startRaw, end
 }
 
 func (r *RedisServer) fenceRangeListReadGroups(ctx context.Context, key []byte, startRaw, endRaw []byte) (uint64, *kv.ActiveTimestampToken, []string, bool, error) {
-	targets := r.redisReadFenceGroupTargets(r.redisTxnReadFenceTargetsForRanges(key, redisListReadFenceRanges(key)))
-	proxyKey, ok, err := r.readFenceProxyKeyForTargets(targets)
+	targets := r.redisReadFenceGroupTargets(r.redisTxnReadFenceTargetsForRanges(key, redisCommandReadFenceRanges(cmdLRange, key)))
+	proxyKey, ok, err := r.listReadFenceProxyKey(r.listReadOwnerKey(key), targets)
 	if err != nil {
 		return 0, nil, nil, false, err
 	}

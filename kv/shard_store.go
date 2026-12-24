@@ -356,15 +356,19 @@ func (s *ShardStore) GetAtWithReadFence(ctx context.Context, key []byte, ts uint
 	}
 	routes, routeVersion := s.pointReadRoutesWithVersion(key)
 	readRouteVersion = max(readRouteVersion, routeVersion)
-	if len(routes) == 0 {
-		return nil, store.ErrKeyNotFound
-	}
+	return s.getPointReadRoutes(ctx, routes, key, ts, readRouteVersion)
+}
+
+func (s *ShardStore) getPointReadRoutes(ctx context.Context, routes []distribution.Route, key []byte, ts, readRouteVersion uint64) ([]byte, error) {
 	for i, route := range routes {
 		value, err := s.getRouteAt(ctx, route, key, ts, readRouteVersion)
 		if err == nil {
 			return value, nil
 		}
 		if !errors.Is(err, store.ErrKeyNotFound) {
+			if s.retiredLegacyPointAbsent(ctx, err, i, route, key, ts, readRouteVersion) {
+				continue
+			}
 			return nil, err
 		}
 		stop, err := s.routeMissStopsPointFallback(ctx, routes, i, route, key, ts, readRouteVersion)
@@ -2296,6 +2300,7 @@ func normalizedRouteScanEnd(routeEnd []byte) []byte {
 type scanRouteOwnerFilterPlan struct {
 	routes             []distribution.Route
 	routeFilterPresent bool
+	allowLegacyAbsence bool
 	filterUsageOwners  bool
 	dedupeByKey        bool
 	legacyListDelta    bool
@@ -2311,6 +2316,7 @@ func prepareScanRouteOwnerFilters(routes []distribution.Route, start []byte, end
 	return scanRouteOwnerFilterPlan{
 		routes:             routes,
 		routeFilterPresent: routeFilterPresent,
+		allowLegacyAbsence: !clampToRoutes && !routeFilterPresent,
 		filterUsageOwners:  filterUsageOwners,
 		dedupeByKey:        dedupeByKey,
 		legacyListDelta:    isLegacyListDeltaScan(start) && !routeFilterPresent,
@@ -2341,6 +2347,9 @@ func (s *ShardStore) scanRoutesAtWithReadFence(ctx context.Context, routes []dis
 			readRouteVersion, routeStart, routeEnd, plan.filterUsageOwners, plan.dedupeByKey,
 		)
 		if err != nil {
+			if s.retiredLegacyScanAbsent(ctx, err, plan, route, scanStart, scanEnd, ts, readRouteVersion) {
+				continue
+			}
 			return nil, err
 		}
 		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
@@ -2725,6 +2734,9 @@ func (s *ShardStore) reverseScanRoutesAtWithReadFence(
 			readRouteVersion, routeStart, routeEnd, plan.filterUsageOwners, plan.dedupeByKey,
 		)
 		if err != nil {
+			if s.retiredLegacyScanAbsent(ctx, err, plan, route, start, end, ts, readRouteVersion) {
+				continue
+			}
 			return nil, err
 		}
 		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
