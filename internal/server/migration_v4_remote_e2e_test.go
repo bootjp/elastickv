@@ -21,6 +21,7 @@ import (
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -94,6 +95,13 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
+	redisIngressCatalog := distribution.NewCatalogStore(nodes[0].runtime.Store)
+	nodes[0].eg.Go(func() error {
+		return runDistributionCatalogWatcher(nodes[0].ctx, redisIngressCatalog, routes[0])
+	})
+	redisClients := bootstrapNetworkRedisClients(t, nodes)
+	const redisList = "v4-moved-list"
+	require.NoError(t, redisClients[leader].RPush(ctx, redisList, "first", "second").Err(), "seed Redis list through the protected source")
 	cfg := identities[leaderIndex].config
 	tls := cfg.ClientTLS.Clone()
 	tls.VerifyConnection = nativeV4TransferPin(cfg.Local.Key)
@@ -161,6 +169,47 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	got, err := binding.GetAt(ctx, targetMeta, key, decision.Cut.FenceTS)
 	require.NoError(t, err)
 	require.Equal(t, []byte("held history"), got.Value)
+	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
+		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, targetSpec.ID)
+	})
+	assertProtectedV4RedisPromotedList(t, ctx, nodes[0], routes[0], redisClients[nodes[0]], targetSpec.ID, redisList)
+}
+
+func protectedV4RedisListPromoted(routes *distribution.Engine, key string, group uint64) bool {
+	route, ok := routes.GetRoute([]byte(key))
+	return ok && route.GroupID == group && !route.StagedVisibilityActive && route.MinWriteTSExclusive != 0
+}
+
+func assertProtectedV4RedisPromotedList(
+	t *testing.T,
+	ctx context.Context,
+	ingress *multiEnablementProcess,
+	routes *distribution.Engine,
+	client *redis.Client,
+	targetGroup uint64,
+	redisList string,
+) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return protectedV4RedisListPromoted(routes, redisList, targetGroup)
+	}, enablementE2EWait, 20*time.Millisecond, "Redis ingress sees destination route")
+	for _, groupID := range []uint64{ingress.runtime.Spec.ID, targetGroup} {
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			_, err := ingress.shards.AuthoritativeGroupCommittedTimestampFloor(ctx, groupID)
+			require.NoError(collect, err, "establish authoritative Redis read floor for group %d", groupID)
+		}, enablementE2EWait, 50*time.Millisecond)
+	}
+	gotList, err := client.LRange(ctx, redisList, 0, -1).Result()
+	require.NoError(t, err, "read Redis list from promoted generation")
+	require.Equal(t, []string{"first", "second"}, gotList)
+	transaction := client.TxPipeline()
+	length := transaction.RPush(ctx, redisList, "after")
+	_, err = transaction.Exec(ctx)
+	require.NoError(t, err, "EXEC on the promoted generation")
+	require.Equal(t, int64(3), length.Val())
+	gotList, err = client.LRange(ctx, redisList, 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{"first", "second", "after"}, gotList)
 }
 
 func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionClient,
@@ -258,7 +307,7 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	p.ctx, p.cancel = context.WithCancel(t.Context())
 	t.Cleanup(p.cancel)
 	p.eg, p.ctx = errgroup.WithContext(p.ctx)
-	p.shards = kv.NewShardStore(routes, shards)
+	p.shards = kv.NewShardStore(routes, shards).WithReadWatermarkAdvance()
 	p.shards.SetOperationAdmission(domain.OperationAdmission)
 	_, err = clusterbootstrap.ConfigureBootstrapNetwork(p.ctx, runtimes, p.shards, shards, &p.cleanup)
 	require.NoError(t, err)
@@ -273,8 +322,11 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	options := raftRuntimeServerOptions(rootRuntime.TransportServerOptions, auth)
 	p.server = grpc.NewServer(append(options, adapter.MigrationV4CodecOption(true))...)
 	clusterbootstrap.RuntimeCore(rootRuntime).RegisterGRPC(p.server)
-	pb.RegisterInternalServer(p.server, adapter.NewInternalWithEngine(nil, rootRuntime.Engine, clock, nil,
-		adapter.WithInternalStore(rootRuntime.Store), adapter.WithInternalMigrationExportRouting(rootSpec.ID, nil)))
+	coordinate := clusterbootstrap.NewStartupGatedCoordinator(p.coordinate, p.gate)
+	pb.RegisterRawKVServer(p.server, adapter.NewGRPCServer(p.shards, coordinate))
+	internalOpts := append(internalReadWatermarkOptions(true, rootRuntime, shards),
+		adapter.WithInternalStore(rootRuntime.Store), adapter.WithInternalMigrationExportRouting(rootSpec.ID, nil))
+	pb.RegisterInternalServer(p.server, adapter.NewInternalWithEngine(nil, rootRuntime.Engine, clock, nil, internalOpts...))
 	server := adapter.NewDistributionServer(routes, catalog, adapter.WithFixedCatalogStore(rootRuntime.Store),
 		adapter.WithDistributionCoordinator(p.coordinate), protectedV4SplitOption(rootRuntime, catalog, runtimes, remoteV4TestToken, nodeauth.Flags{SplitMigrationPeerAuthEnforced: true}.SplitMigrationPeerAuthReadinessGate, routes, p.coordinate))
 	pb.RegisterDistributionServer(p.server, server)
