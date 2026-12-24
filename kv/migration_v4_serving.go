@@ -129,6 +129,20 @@ func (s *ShardStore) generationProvesSourcePointAbsent(ctx context.Context, owne
 		return false, errors.WithStack(ErrRouteCutoverPending)
 	}
 	g, _ := s.groupForID(owner.GroupID)
+	binding, meta, err := generationSourcePointBinding(ctx, g, owner, source.GroupID, key)
+	if err != nil || meta == nil {
+		return false, err
+	}
+	absent, err := s.readGenerationPointAbsence(ctx, g, owner, binding, meta, key, ts)
+	if absent && s.ReadRouteVersion() != version {
+		return false, errors.WithStack(ErrRouteCutoverPending)
+	}
+	return absent, err
+}
+
+func (s *ShardStore) readGenerationPointAbsence(ctx context.Context, g *ShardGroup, owner distribution.Route,
+	binding store.GenerationBinding, meta store.RaftControlMetadataStore, key []byte, ts uint64,
+) (bool, error) {
 	engine := engineForGroup(g)
 	fence, ready := leaseReadFenceStart(engine)
 	if !ready || !fence.present || !generationPointReadReady(ctx, g, engine) {
@@ -137,11 +151,8 @@ func (s *ShardStore) generationProvesSourcePointAbsent(ctx context.Context, owne
 	if err := s.verifyTargetReadinessForRange(ctx, g, owner, key, nextScanCursor(key)); err != nil {
 		return false, err
 	}
-	absent, err := g.generationSourcePointAbsent(ctx, owner, source.GroupID, key, ts)
-	if absent && s.ReadRouteVersion() != version {
-		return false, errors.WithStack(ErrRouteCutoverPending)
-	}
-	return absent && leaseReadFenceValid(engine, fence), err
+	absent, err := binding.PointAbsent(ctx, meta, key, ts)
+	return absent && leaseReadFenceValid(engine, fence), errors.WithStack(err)
 }
 
 func generationPointReadReady(ctx context.Context, g *ShardGroup, engine raftengine.Engine) bool {
@@ -160,19 +171,20 @@ func generationSourceFallbackEligible(owner, source distribution.Route, key []by
 		routeContainsKey(source, legacyKey)
 }
 
-func (g *ShardGroup) generationSourcePointAbsent(ctx context.Context, owner distribution.Route, source uint64, key []byte, ts uint64) (bool, error) {
-	if !g.generationRoute(ctx, owner) {
-		return false, nil
+// Select a binding before requesting a read barrier. The binding's reader
+// revalidates the seal and current ownership after the barrier has applied.
+func generationSourcePointBinding(ctx context.Context, g *ShardGroup, owner distribution.Route, source uint64, key []byte) (store.GenerationBinding, store.RaftControlMetadataStore, error) {
+	if g == nil || g.Store == nil || !g.generationRoute(ctx, owner) {
+		return store.GenerationBinding{}, nil, nil
 	}
 	binding, meta, err := g.generationFor(ctx, owner, key, nextScanCursor(key))
 	if err != nil {
-		return false, err
+		return store.GenerationBinding{}, nil, err
 	}
 	if !generationExportCoversSourcePoint(binding, owner, source, key) {
-		return false, nil
+		return store.GenerationBinding{}, nil, nil
 	}
-	absent, err := binding.PointAbsent(ctx, meta, key, ts)
-	return absent, errors.WithStack(err)
+	return binding, meta, nil
 }
 
 func generationExportCoversSourcePoint(binding store.GenerationBinding, owner distribution.Route, sourceGroup uint64, key []byte) bool {

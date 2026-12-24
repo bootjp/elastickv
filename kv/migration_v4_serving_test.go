@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/fskeys"
@@ -812,7 +813,7 @@ func checkGenerationPointFallbackGroups(t *testing.T, target store.MVCCStore, co
 	legacy := store.NewMVCCStore()
 	t.Cleanup(func() { require.NoError(t, legacy.Close()) })
 	require.NoError(t, legacy.PutAt(ctx, key, []byte("legacy hash"), 12, 0))
-	native := &fakeLeaseEngine{}
+	native := &fakeLeaseEngine{applied: 1}
 	g := &ShardGroup{Store: target, Engine: native}
 	g.ConfigureGenerationLookup(codec)
 	catalog.Routes = slices.Clone(catalog.Routes)
@@ -851,6 +852,30 @@ func checkFollowerGenerationSourceMiss(t *testing.T, shards *ShardStore, g *Shar
 	absent, err := shards.generationProvesSourcePointAbsent(ctx, routes[0], routes[1], key, 16, version)
 	require.NoError(t, err)
 	require.False(t, absent, "a follower without the leader's applied boundary cannot prove absence")
+
+	leaderRead := false
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		leaderRead = true
+		return leaseReadResult{appliedIndex: 1}, nil
+	}
+	thirdGroup := routes[1]
+	thirdGroup.GroupID++
+	absent, err = shards.generationProvesSourcePointAbsent(ctx, routes[0], thirdGroup, key, 16, version)
+	require.NoError(t, err)
+	require.False(t, absent)
+	require.False(t, leaderRead, "an unrelated fallback group does not require destination catch-up")
+
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		leaderRead = true
+		return leaseReadResult{appliedIndex: 1000}, nil
+	}
+	lagging, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	absent, err = shards.generationProvesSourcePointAbsent(lagging, routes[0], routes[1], key, 16, version)
+	require.NoError(t, err)
+	require.False(t, absent)
+	require.True(t, leaderRead)
+	require.ErrorIs(t, lagging.Err(), context.DeadlineExceeded)
 
 	g.leaderRead = func(context.Context) (leaseReadResult, error) {
 		return leaseReadResult{appliedIndex: 1}, nil
