@@ -29,7 +29,7 @@
   (when-not (and local (#{:single :multi} topology) (seq raftadmin-bin) (= 3 (count raft-addresses)))
     (throw (ex-info "Redis GC acceptance requires a local single or multi topology and three Raft addresses" {})))
   (let [base (redis/elastickv-redis-test opts)
-        prefixes ["a" "z"]
+        prefixes (if (= :single topology) ["a" "z"] ["a" "b"])
         stream (fn [prefix]
                  (gen/map (fn [op] (routed-operation prefix op))
                           (:generator (redis/elastickv-append-workload opts))))]

@@ -41,6 +41,12 @@ The durable marker determines verdicts on replay. Preserve the existing semantic
 
 Start with a two-group Raft regression for marker absence and the delayed PREPARE. Reuse the current marker read and watermark receipt for snapshot admission. Verify V4 EXEC dispatch, scan/COMMIT ordering, and replay compatibility before enabling the protected production path. Keep the existing legacy acceptance and its retained-range Jepsen evidence separate from the protected acceptance.
 
+## Evidence so far
+
+The two-group Raft marker regression was red before admission checked the markers. Missing the fence on a current group, a lagging group, or a group with an equal watermark all previously allowed the snapshot. The regression now checks that all three requests fail before any advance. With both markers active, the delayed PREPARE is rejected and a previously decided secondary COMMIT still recovers at its original timestamp.
+
+Two isolated Raft probes reproduced outstanding issues. In the first, the scan returned the old data page when a decided COMMIT applied between data collection and lock inspection. Reading at the same timestamp then returned the new value. In the second, a `DEL_PREFIX` at timestamp 20 removed a value from snapshot 30 despite the existing marker. These probes establish failures of the current paths. Protected snapshot release still requires closing these gaps and exercising Redis on the actual protected split runtime.
+
 ## Follow-up
 
 Prefer a separately verified migration from existing legacy deployments to protected bootstrap. A legacy-wide snapshot fence would require deterministic activation despite catalog startup writes, plus a rollout for existing in-flight transactions. Consider that work separately if continued legacy support requires it. Dynamic decision retirement and migration of already promoted V4 ranges are separate designs.

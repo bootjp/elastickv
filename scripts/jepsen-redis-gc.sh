@@ -48,7 +48,7 @@ for n in 1 2 3; do
   if [[ "$topology" == multi ]]; then
     topology_args=(--raftGroups "1=127.0.0.1:2710$n,2=127.0.0.1:2720$n"
                    --raftGroupPeers "$peers" --shardRanges ':=1'
-                   --splitMigrationTokenFile "$work/token" --splitMigrationPeerAuthEnforced --readWatermarkAdvance)
+                   --splitMigrationTokenFile "$work/token" --splitMigrationPeerAuthEnforced)
   else
     topology_args=(--raftBootstrapMembers "$bootstrap")
   fi
@@ -76,8 +76,6 @@ done
 test -n "$leader"
 raft_addresses='127.0.0.1:27101,127.0.0.1:27102,127.0.0.1:27103'
 if [[ "$topology" == multi ]]; then
-  # Transfer leadership of the group that receives z- after cutover.
-  raft_addresses='127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203'
   for ((i=0; i<30; i++)); do
     if grep -q 'Jepsen Redis fence GC activated group_id=2' "$logs"/n?.log; then break; fi
     sleep 1
@@ -138,7 +136,7 @@ require_reclamation() {
 }
 require_reclamation 1 'a-'
 if [[ "$topology" == multi ]]; then
-  require_reclamation 2 'z-[0-9]+$'
+  require_reclamation 1 'b-'
   require_reclamation 2 'z-gc-canary$'
 else
   require_reclamation 1 'z-'
