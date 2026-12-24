@@ -1,0 +1,46 @@
+# Protected snapshots for Redis range migration
+
+Status: Proposed
+Author: bootjp
+Date: 2026-12-24
+
+## Problem
+
+Redis EXEC and LRANGE can read the logical owner and a compatibility group after a range split. They need one snapshot across those groups. A replicated watermark advance closes the boundary for one-phase writes. RAW and a delayed two-phase PREPARE can still add data below that boundary when the group's commit timestamp fence is inactive.
+
+An isolated two-group Raft reproduction first read a list item at TS 30 and saw `before`. A delayed two-phase transaction then committed at TS 20. The same read at TS 30 returned `after`. Issue details and the review history are in [PR #1691](https://github.com/bootjp/elastickv/pull/1691). The [serializable isolation audit](2026_09_26_partial_serializable_isolation_audit.md) describes the existing one-phase, RAW, and PREPARE fences.
+
+## Initial rollout
+
+Use protected Raft catalog bootstrap and the existing `--commitTSFence` and `--readWatermarkAdvance` rollout gates. Every member must understand the existing Raft entries before activation. Protected migration RPC authentication and protected catalog bootstrap are separate requirements. A legacy cluster using TLS and a migration token still uses legacy catalog bootstrap.
+
+For each multi-group Redis snapshot, collect the logical and physical read groups through the existing routing path. Check the applied commit timestamp fence on every data group before any advance, including groups whose watermark already covers the requested timestamp. Then advance lagging groups to the maximum authoritative committed timestamp and wait for the advance to apply before issuing the snapshot. Missing groups, unapplied markers, or failed advances defer the request with an error. The dedicated TSO group does not participate in KV fencing.
+
+Use the existing replicated activation marker and watermark entry. Legacy catalog startup can write outside Raft and may leave replica watermarks different. It remains ineligible for fence activation. A cross-group operation in a legacy cluster can use its existing execution path only where that path already provides its required guarantees. The new post-split snapshot path requires the protected rollout. Single-group Redis operation remains available through its existing entry point.
+
+## Apply and recovery
+
+The fence rejects RAW writes and settled PREPARE entries at or below the group's applied watermark. Keep the existing always-fenced one-phase apply. Establish or reject the PREPARE before a primary decides COMMIT. A secondary with an already decided commit must still complete at its original timestamp, even after the watermark advances. ABORT and lock resolution also remain available.
+
+A read must see a previously applied lock or observe the committed data after lock resolution. In particular, cover the interleaving in which a scan takes its data page, a concurrent COMMIT publishes the version and removes the lock, and the scan then inspects locks. Verify the actual path before selecting a change. Keep the proof scoped to the affected group and snapshot.
+
+Audit remaining paths that can write below the watermark, including `DEL_PREFIX` used by Redis flush and PREPARE without a settled commit timestamp. Protect or reject those operations when they overlap the supported snapshot before enabling production use. A check only at COMMIT could strand committed transactions.
+
+The durable marker determines verdicts on replay. Preserve the existing semantics of both Raft entries. Any new write rejection must be distinguishable from historic entries during replay, using an existing compatibility mechanism where available. Preserve PREPARE and COMMIT accepted before activation. Replay subsequent entries using the marker restored from the snapshot or applied from the WAL. An upgrade or restart must preserve pending outcomes and the fence boundary.
+
+## Acceptance
+
+1. Use two real Raft data groups to show a delayed PREPARE at TS 20 cannot change an item read at snapshot TS 30 once both groups have applied the existing fence. Exercise RAW PUT and DELETE at the same boundary.
+2. Keep a negative control with watermark advance alone. An unapplied marker on one target group must prevent the protected Redis snapshot from being issued.
+3. Commit a transaction on its primary, advance the secondary watermark, then recover the secondary. Verify the original timestamp, the final value, and idempotent replay.
+4. Exercise snapshot installation and WAL replay across activation, including an earlier PREPARE and a later COMMIT. Verify the scan and lock-resolution race with an explicit synchronization point.
+5. Complete a split through the protected runtime with real RPC and Raft. Check preexisting and new lists, TTL and ordering, concurrent EXEC, destination leadership change, and recovery. Run Redis fence GC Jepsen for both ranges and verify physical reclamation on the destination.
+6. Preserve coverage of the legacy split runtime. The protected fixture must independently establish protected bootstrap and both applied fences. Legacy migration success with TLS alone provides evidence only for the legacy runtime. Test physical compatibility reads separately from OCC read dependencies. Confirm that a V4 Redis EXEC dispatches a supported generation-backed one-phase operation without dropping read keys. A transaction requiring cross-group PREPARE on a promoted generation remains outside the initial release.
+
+## Implementation order
+
+Start with a two-group Raft regression for marker absence and the delayed PREPARE. Reuse the current marker read and watermark receipt for snapshot admission. Verify V4 EXEC dispatch, scan/COMMIT ordering, and replay compatibility before enabling the protected production path. Keep the existing legacy acceptance and its retained-range Jepsen evidence separate from the protected acceptance.
+
+## Follow-up
+
+Prefer a separately verified migration from existing legacy deployments to protected bootstrap. A legacy-wide snapshot fence would require deterministic activation despite catalog startup writes, plus a rollout for existing in-flight transactions. Consider that work separately if continued legacy support requires it. Dynamic decision retirement and migration of already promoted V4 ranges are separate designs.
