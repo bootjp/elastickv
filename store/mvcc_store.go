@@ -606,6 +606,10 @@ func (s *mvccStore) reverseScanAt(ctx context.Context, start, end []byte, limit 
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.reverseScanAtReadLocked(ctx, start, end, limit, ts, keysOnly)
+}
+
+func (s *mvccStore) reverseScanAtReadLocked(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*KVPair, error) {
 	if readTSCompacted(ts, s.minRetainedTS) {
 		return nil, ErrReadTSCompacted
 	}

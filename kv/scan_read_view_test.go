@@ -14,18 +14,35 @@ type scanThenCommitStore struct {
 	afterScan func()
 }
 
-func (s scanThenCommitStore) WithScanView(ctx context.Context, read func(store.ScanReader) error) error {
+func (s scanThenCommitStore) WithScanView(ctx context.Context, read func(store.ScanView) error) error {
 	provider, ok := s.MVCCStore.(store.ScanViewProvider)
 	if !ok {
 		return store.ErrNotSupported
 	}
-	return provider.WithScanView(ctx, func(view store.ScanReader) error {
-		return read(scanThenCommitReader{view, s.afterScan})
+	return provider.WithScanView(ctx, func(view store.ScanView) error {
+		return read(scanThenCommitView{view, scanThenCommitReader{view, s.afterScan}})
 	})
 }
 
 func (s scanThenCommitStore) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
 	return (scanThenCommitReader{s.MVCCStore, s.afterScan}).ScanAt(ctx, start, end, limit, ts)
+}
+
+type scanThenCommitView struct {
+	store.ScanView
+	reader scanThenCommitReader
+}
+
+func (s scanThenCommitView) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	return s.reader.ScanAt(ctx, start, end, limit, ts)
+}
+
+func (s scanThenCommitView) ScanReverseAt(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*store.KVPair, error) {
+	rows, err := s.ScanView.ScanReverseAt(ctx, start, end, limit, ts, keysOnly)
+	if err == nil && string(start) == "b-item" {
+		s.reader.afterScan()
+	}
+	return rows, err
 }
 
 type scanThenCommitReader struct {
@@ -54,12 +71,26 @@ func TestLeaderScanSeesCommitBetweenDataAndLockProbe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			testLeaderScanConcurrentCommit(t, tc.before, tc.op)
+			testLeaderScanConcurrentCommit(t, tc.before, tc.op, false, false)
 		})
 	}
 }
 
-func testLeaderScanConcurrentCommit(t *testing.T, before bool, op pb.Op) {
+func TestRouteFilteredLeaderScanSeesConcurrentCommit(t *testing.T) {
+	t.Parallel()
+	for _, reverse := range []bool{false, true} {
+		name := "forward"
+		if reverse {
+			name = "reverse"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testLeaderScanConcurrentCommit(t, false, pb.Op_PUT, true, reverse)
+		})
+	}
+}
+
+func testLeaderScanConcurrentCommit(t *testing.T, before bool, op pb.Op, routeFiltered, reverse bool) {
 	t.Helper()
 	f := newTwoGroupReadFixture(t)
 	ctx := t.Context()
@@ -98,7 +129,13 @@ func testLeaderScanConcurrentCommit(t *testing.T, before bool, op pb.Op) {
 		called = true
 		commit(2, secondary)
 	}}
-	rows, err := f.shards.ScanAt(ctx, secondary, []byte("b-z"), 10, 30)
+	var rows []*store.KVPair
+	var err error
+	if routeFiltered {
+		rows, err = f.shards.ScanAtWithReadFence(ctx, secondary, []byte("b-z"), 10, 30, reverse, 2, 0, []byte("b"), []byte("c"))
+	} else {
+		rows, err = f.shards.ScanAt(ctx, secondary, []byte("b-z"), 10, 30)
+	}
 	require.NoError(t, err)
 	require.True(t, called)
 	if op == pb.Op_DEL {
