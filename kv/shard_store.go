@@ -4036,12 +4036,12 @@ func (s *ShardStore) scanForwardLeaderPageRows(
 ) (rows, locks []*store.KVPair, err error) {
 	scanLocks := func(reader store.ScanReader) error {
 		lockStart, lockEnd := scanLockBoundsForKVs(rows, start, end, limit)
-		lockStart, lockEnd = txnLockScanBounds(lockStart, lockEnd)
-		locks, err = scanTxnLockPagesAt(ctx, reader, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit))
+		locks, err = scanTxnLockRangeFrom(ctx, reader, lockStart, lockEnd, ts, limit)
 		return err
 	}
 
-	if view, ok := g.Store.(store.ScanViewProvider); ok && !routeHasStagedVisibility(route) && !g.generationRoute(ctx, route) {
+	ordinaryRoute := !routeHasStagedVisibility(route) && !g.generationRoute(ctx, route)
+	if view, ok := g.Store.(store.ScanViewProvider); ok && ordinaryRoute {
 		err = view.WithScanView(ctx, func(reader store.ScanReader) error {
 			rows, err = reader.ScanAt(ctx, start, end, limit, ts)
 			if err != nil {
@@ -4050,6 +4050,15 @@ func (s *ShardStore) scanForwardLeaderPageRows(
 			return scanLocks(reader)
 		})
 		return rows, locks, errors.WithStack(err)
+	}
+	if ordinaryRoute {
+		protected, err := CommitTSFenceEnabled(ctx, g.Store)
+		if err != nil {
+			return nil, nil, err
+		}
+		if protected {
+			return nil, nil, errors.Wrap(store.ErrNotSupported, "protected scan requires a store read view")
+		}
 	}
 
 	rows, err = s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, false)
@@ -5696,8 +5705,12 @@ func scanTxnLockRangeAt(ctx context.Context, g *ShardGroup, start []byte, end []
 		return []*store.KVPair{}, nil
 	}
 
+	return scanTxnLockRangeFrom(ctx, g.Store, start, end, ts, limit)
+}
+
+func scanTxnLockRangeFrom(ctx context.Context, reader store.ScanReader, start, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {
 	lockStart, lockEnd := txnLockScanBounds(start, end)
-	return scanTxnLockPagesAt(ctx, g.Store, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit))
+	return scanTxnLockPagesAt(ctx, reader, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit))
 }
 
 func scanTxnLockRangeAtWithRouteFilter(ctx context.Context, g *ShardGroup, start []byte, end []byte, ts uint64, limit int, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {

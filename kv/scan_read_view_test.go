@@ -88,9 +88,8 @@ func testLeaderScanConcurrentCommit(t *testing.T, before bool, op pb.Op) {
 	}
 	commit(1, primary)
 	for id := range f.groups {
-		_, err := f.groups[id].Proposer().Propose(ctx, EncodeCommitTSFenceActivation())
-		require.NoError(t, err)
-		_, err = f.shards.AdvanceReadWatermarkForGroup(ctx, id, 30)
+		activateSnapshotTestCommitFence(t, f, id)
+		_, err := f.shards.AdvanceReadWatermarkForGroup(ctx, id, 30)
 		require.NoError(t, err)
 	}
 	called := false
@@ -113,4 +112,21 @@ func testLeaderScanConcurrentCommit(t *testing.T, before bool, op pb.Op) {
 	value, err := f.stores[2].GetAt(ctx, secondary, 30)
 	require.NoError(t, err)
 	require.Equal(t, "after", string(value))
+}
+
+func TestProtectedForwardScanRequiresReadView(t *testing.T) {
+	t.Parallel()
+	f := newTwoGroupReadFixture(t)
+	ctx := t.Context()
+	key := []byte("b-item")
+	require.NoError(t, f.onePhase(t, 2, 5, 10, string(key), "value"))
+	f.groups[2].Store = struct{ store.MVCCStore }{f.stores[2]}
+	rows, err := f.shards.ScanAt(ctx, key, []byte("b-z"), 10, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	activateSnapshotTestCommitFence(t, f, 2)
+	rows, err = f.shards.ScanAt(ctx, key, []byte("b-z"), 10, 10)
+	require.ErrorIs(t, err, store.ErrNotSupported)
+	require.Empty(t, rows)
 }
