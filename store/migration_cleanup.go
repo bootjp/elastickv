@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -98,13 +99,12 @@ func (s *mvccStore) clearMigrationStateLocked(jobID uint64) {
 }
 
 func upsertReadinessCacheWithoutJob(states []TargetStagedReadinessState, jobID uint64) []TargetStagedReadinessState {
-	out := states[:0]
-	for _, state := range states {
-		if state.JobID != jobID {
-			out = append(out, state)
+	for i, state := range states {
+		if state.JobID == jobID {
+			return slices.Delete(slices.Clone(states), i, i+1)
 		}
 	}
-	return out
+	return states
 }
 
 func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {

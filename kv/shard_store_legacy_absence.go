@@ -36,9 +36,10 @@ func (s *ShardStore) retiredLegacyReadAbsent(ctx context.Context, source distrib
 	if !ready || !fence.present || !legacyAbsenceLeaseApplied(ctx, g) {
 		return false
 	}
-	return probe.ProbeMigrationServing(func() bool {
-		return s.retiredLegacySource(ctx, g, source, logicalKey, ts, version) &&
-			legacyPhysicalRowsAbsent(ctx, g.Store, start, end, ts)
+	return probe.ProbeMigrationServing(func(view store.MigrationServingState) bool {
+		return s.retiredLegacySource(ctx, view, source, logicalKey, ts, version)
+	}, func() bool {
+		return !g.generationPolicyPresent(ctx) && legacyPhysicalRowsAbsent(ctx, g.Store, start, end, ts)
 	}) && leaseReadFenceValid(engine, fence) && s.ReadRouteVersion() == version
 }
 
@@ -51,15 +52,15 @@ func legacyAbsenceLeaseApplied(ctx context.Context, g *ShardGroup) bool {
 	return err == nil && idx != 0 && waitForLocalAppliedIndex(ctx, g, idx) == nil
 }
 
-func (s *ShardStore) retiredLegacySource(ctx context.Context, g *ShardGroup, source distribution.Route, key []byte, ts, version uint64) bool {
-	if g.generationPolicyPresent(ctx) || routeHasStagedVisibility(source) {
+func (s *ShardStore) retiredLegacySource(ctx context.Context, view store.MigrationServingState, source distribution.Route, key []byte, ts, version uint64) bool {
+	if routeHasStagedVisibility(source) {
 		return false
 	}
 	owner, current, ok := s.engine.GetRouteWithVersion(key)
 	if !ok || current != version || !legacyAbsenceOwnerAt(owner, ts) {
 		return false
 	}
-	proof, ok := s.retiredLegacyAdmissionProof(ctx, g.Store, key)
+	proof, ok := s.retiredLegacyAdmissionProof(ctx, view, key)
 	return ok && completedLegacySourceProof(proof, source.GroupID, owner)
 }
 
@@ -68,9 +69,8 @@ func legacyAbsenceOwnerAt(owner distribution.Route, ts uint64) bool {
 		owner.MinWriteTSExclusive != 0 && ts >= owner.MinWriteTSExclusive
 }
 
-func (s *ShardStore) retiredLegacyAdmissionProof(ctx context.Context, st store.MVCCStore, key []byte) (migrationAdmissionProof, bool) {
-	view, err := readMigrationServingState(ctx, st)
-	if err != nil || s.verifyMigrationServingReadFloor(ctx, view) != nil {
+func (s *ShardStore) retiredLegacyAdmissionProof(ctx context.Context, view store.MigrationServingState, key []byte) (migrationAdmissionProof, bool) {
+	if s.verifyMigrationServingReadFloor(ctx, view) != nil {
 		return migrationAdmissionProof{}, false
 	}
 	end := nextScanCursor(key)
