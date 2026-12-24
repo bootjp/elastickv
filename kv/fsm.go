@@ -151,7 +151,7 @@ type kvFSM struct {
 	replicatedPins                *replicatedPinJournal
 	replicatedPinLoadErr          error
 	prepareEvidenceEnabled        atomic.Bool
-	commitTSFenceEnabled          atomic.Bool
+	commitTSFenceVersion          atomic.Uint32
 	prepareCreationSealed         atomic.Bool
 	prepareEvidenceReleaseFloor   atomic.Uint64
 	prepareEvidenceTimestampFloor atomic.Uint64
@@ -589,8 +589,12 @@ var ErrRaftEntryApply = errors.New("kv/fsm: raft entry apply failed")
 // a per-request response the engine would treat as applied. Apply
 // observers are notified only after the entry commits.
 func (f *kvFSM) applyBatchedRequests(ctx context.Context, reqs []*pb.Request, results []error) (halt any, hasError bool) {
+	allRaw := allRawRequests(reqs)
+	if allRaw && f.commitTSFenceVersion.Load() >= prefixCommitTSFenceVersion {
+		ctx = context.WithValue(ctx, prefixDeleteBatchWatermarkKey{}, f.store.LastCommitTS())
+	}
 	applier, ok := f.store.(store.RaftEntryApplier)
-	if !ok || !allRawRequests(reqs) {
+	if !ok || !allRaw {
 		return nil, f.applyRequestsOneByOne(ctx, reqs, results)
 	}
 	f.beginDeferredApplyNotices()
@@ -1233,6 +1237,9 @@ func (f *kvFSM) handleDelPrefixWithFloorSnapshot(ctx context.Context, prefix []b
 		if err := f.verifyRouteWriteFloorForPrefix(ctx, prefix, commitTS); err != nil {
 			return err
 		}
+	}
+	if f.commitTSFenceVersion.Load() >= prefixCommitTSFenceVersion && commitTS <= f.prefixDeleteWriteWatermark(ctx) {
+		return errors.WithStack(store.NewWriteConflictError(prefix))
 	}
 	if err := f.recordMigrationWrite(ctx, []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: prefix}}, commitTS); err != nil {
 		return err

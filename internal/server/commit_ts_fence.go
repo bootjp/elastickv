@@ -9,12 +9,18 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-func configureCommitTSFenceActivation(coordinate *kv.ShardedCoordinator, enabled bool, runtimes []*clusterbootstrap.GroupRuntime) {
-	if enabled {
-		coordinate.WithCommitTSFenceActivation().WithCommitTSFenceActivationReady(func() bool {
-			return commitTSFenceRuntimesReady(runtimes)
-		})
+func configureCommitTSFenceActivation(coordinate *kv.ShardedCoordinator, flags consistencyFlags, runtimes []*clusterbootstrap.GroupRuntime) {
+	if !flags.commitTSFence {
+		return
 	}
+	if flags.prefixCommitTSFence {
+		coordinate.WithPrefixCommitTSFenceActivation()
+	} else {
+		coordinate.WithCommitTSFenceActivation()
+	}
+	coordinate.WithCommitTSFenceActivationReady(func() bool {
+		return commitTSFenceRuntimesReady(runtimes)
+	})
 }
 
 // consistencyFlags are rollout gates for cross-group read and commit
@@ -22,6 +28,7 @@ func configureCommitTSFenceActivation(coordinate *kv.ShardedCoordinator, enabled
 // enabled.
 type consistencyFlags struct {
 	commitTSFence        bool
+	prefixCommitTSFence  bool
 	versionCAS           bool
 	readWatermarkAdvance bool
 }
@@ -29,6 +36,7 @@ type consistencyFlags struct {
 func (f *consistencyFlags) register(fs *flag.FlagSet) {
 	fs.BoolVar(&f.versionCAS, "versionCAS", false, "Enable versioned reads and CAS. A fresh activation fixes ownership on one protected data group; multiple data groups require already-applied scoped policies")
 	fs.BoolVar(&f.commitTSFence, "commitTSFence", false, "Reserved for replicated catalog bootstrap; activation is rejected until the startup catalog no longer writes outside Raft")
+	fs.BoolVar(&f.prefixCommitTSFence, "prefixCommitTSFence", false, "Upgrade the replicated commit timestamp fence to include prefix deletion after upgrading all group replicas and learners. Requires --commitTSFence")
 	fs.BoolVar(&f.readWatermarkAdvance, "readWatermarkAdvance", false, "Raise a lagging group's commit watermark before a cross-group snapshot read so late one-phase writes cannot land below the snapshot; enable only after every node runs a binary that understands the advance entry")
 }
 

@@ -101,7 +101,7 @@ func decodeMigrationV4CatalogCommand(inner []byte) (MigrationV4CatalogCommand, e
 }
 
 func (f *kvFSM) stageMigrationV4Catalog(ctx context.Context, policy raftbootstrap.PolicyRecord, inner []byte, receipt *raftbootstrap.GuardedReceipt) error {
-	if policy.Version != raftbootstrap.PolicyRouteVersion || !f.commitTSFenceEnabled.Load() {
+	if policy.Version != raftbootstrap.PolicyRouteVersion || !f.hasCommitTSFence() {
 		receipt.Verdict = raftbootstrap.GuardedReceiptRejectedFixedCatalog
 		return nil
 	}

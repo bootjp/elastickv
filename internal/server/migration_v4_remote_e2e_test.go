@@ -97,6 +97,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
+	activateProtectedV4RedisPrefixFences(t, nodes, remoteTarget)
 	startV4RedisCatalogWatcher(nodes[0], routes[0])
 	redisClients := bootstrapNetworkRedisClients(t, nodes)
 	const redisList = "v4-moved-list"
@@ -190,6 +191,28 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedRoutes, redisList, restartIndex)
 }
 
+func activateProtectedV4RedisPrefixFences(t *testing.T, nodes []*multiEnablementProcess, target *clusterbootstrap.GroupRuntime) {
+	t.Helper()
+	for _, node := range nodes {
+		runtimes := []*clusterbootstrap.GroupRuntime{node.runtime}
+		if node == nodes[0] {
+			runtimes = append(runtimes, target)
+		}
+		configureCommitTSFenceActivation(node.coordinate, consistencyFlags{commitTSFence: true, prefixCommitTSFence: true}, runtimes)
+		node.eg.Go(func() error {
+			node.coordinate.RunHLCLeaseRenewal(node.ctx)
+			return nil
+		})
+	}
+	for _, rt := range []*clusterbootstrap.GroupRuntime{nodes[0].runtime, target} {
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			active, err := kv.PrefixCommitTSFenceEnabled(t.Context(), rt.Store)
+			require.NoError(collect, err)
+			require.True(collect, active, "prefix fence applied in group %d", rt.Spec.ID)
+		}, enablementE2EWait, 20*time.Millisecond)
+	}
+}
+
 func startV4RedisCatalogWatcher(node *multiEnablementProcess, routes *distribution.Engine) {
 	catalog := distribution.NewCatalogStore(node.runtime.Store)
 	node.eg.Go(func() error {
@@ -212,7 +235,7 @@ func assertProtectedV4RedisRecoveredList(
 		enablementE2EWait, 20*time.Millisecond, "both local replicas reopen with protected policy")
 	require.GreaterOrEqual(t, target.Engine.Status().AppliedIndex, restartIndex)
 	for _, runtime := range []*clusterbootstrap.GroupRuntime{node.runtime, target} {
-		active, err := kv.CommitTSFenceEnabled(ctx, runtime.Store)
+		active, err := kv.PrefixCommitTSFenceEnabled(ctx, runtime.Store)
 		require.NoError(t, err)
 		require.True(t, active, "commit timestamp fence recovered in group %d", runtime.Spec.ID)
 	}
@@ -246,7 +269,7 @@ func assertProtectedV4RedisPromotedList(
 	}, enablementE2EWait, 20*time.Millisecond, "Redis ingress sees destination route")
 	for _, runtime := range []*clusterbootstrap.GroupRuntime{ingress.runtime, target} {
 		groupID := runtime.Spec.ID
-		active, err := kv.CommitTSFenceEnabled(ctx, runtime.Store)
+		active, err := kv.PrefixCommitTSFenceEnabled(ctx, runtime.Store)
 		require.NoError(t, err)
 		require.True(t, active, "commit timestamp fence applied in group %d", groupID)
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {

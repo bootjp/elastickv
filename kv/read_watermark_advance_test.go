@@ -505,6 +505,7 @@ func TestLatestStableTargetsFencesBeforeIssuingSnapshot(t *testing.T) {
 	lateRawRequests := []*pb.Request{
 		rawPut(20, string(item), "late raw write"),
 		{Ts: 20, Mutations: []*pb.Mutation{{Op: pb.Op_DEL, Key: item}}},
+		{Ts: 30, Mutations: []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: item}}},
 	}
 	for _, late := range lateRawRequests {
 		_, err := f.groups[1].Txn.Commit(t.Context(), []*pb.Request{late})
@@ -524,10 +525,12 @@ func TestLatestStableTargetsRejectsMissingCommitTSFence(t *testing.T) {
 		name            string
 		activeGroup     uint64
 		secondWatermark uint64
+		legacyFence     bool
 	}{
 		{name: "missing on current group", activeGroup: 2, secondWatermark: 15},
 		{name: "missing on lagging group", activeGroup: 1, secondWatermark: 15},
 		{name: "missing with equal watermarks", activeGroup: 2, secondWatermark: 30},
+		{name: "original fence with equal watermarks", activeGroup: 1, secondWatermark: 30, legacyFence: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -535,6 +538,11 @@ func TestLatestStableTargetsRejectsMissingCommitTSFence(t *testing.T) {
 			require.NoError(t, f.onePhase(t, 1, 5, 30, "a-k", "first"))
 			require.NoError(t, f.onePhase(t, 2, 5, tc.secondWatermark, "b-k", "second"))
 			activateSnapshotTestCommitFence(t, f, tc.activeGroup)
+			if tc.legacyFence {
+				result, err := f.groups[2].Proposer().Propose(t.Context(), EncodeCommitTSFenceActivation())
+				require.NoError(t, err)
+				require.Nil(t, result.Response)
+			}
 
 			request := NewReadRequest(t.Context(), nil, f.shards, nil)
 			defer request.Close()
@@ -549,10 +557,11 @@ func TestLatestStableTargetsRejectsMissingCommitTSFence(t *testing.T) {
 
 func activateSnapshotTestCommitFence(t *testing.T, f *twoGroupReadFixture, groupID uint64) {
 	t.Helper()
-	_, err := f.groups[groupID].Proposer().Propose(t.Context(), EncodeCommitTSFenceActivation())
+	result, err := f.groups[groupID].Proposer().Propose(t.Context(), EncodePrefixCommitTSFenceActivation())
 	require.NoError(t, err)
+	require.Nil(t, result.Response)
 	require.Eventually(t, func() bool {
-		active, err := CommitTSFenceEnabled(t.Context(), f.stores[groupID])
+		active, err := PrefixCommitTSFenceEnabled(t.Context(), f.stores[groupID])
 		return err == nil && active
 	}, time.Second, 10*time.Millisecond)
 }
@@ -563,7 +572,7 @@ func BenchmarkStableSnapshotAtAppliedWatermarks(b *testing.B) {
 	b.Cleanup(func() { _ = first.Close(); _ = second.Close() })
 	const ts = 30
 	for _, st := range []store.MVCCStore{first, second} {
-		require.NoError(b, st.PutAt(ctx, commitTSFenceEnabledKey, commitTSFenceEnabledValue, ts, 0))
+		require.NoError(b, st.PutAt(ctx, commitTSFenceEnabledKey, []byte{byte(prefixCommitTSFenceVersion)}, ts, 0))
 	}
 	groups := map[uint64]*ShardGroup{
 		1: {Engine: watermarkFollowerEngine{}, Store: first},

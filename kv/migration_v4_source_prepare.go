@@ -387,7 +387,7 @@ func (f *kvFSM) readV4ParticipantPolicy(ctx context.Context, st store.RaftContro
 		return policy, activation, errors.WithStack(err)
 	}
 	conf := f.pendingNativeConfiguration
-	if !f.commitTSFenceEnabled.Load() || conf == nil || policy.Identity != f.NativeGroupIdentity() ||
+	if !f.hasCommitTSFence() || conf == nil || policy.Identity != f.NativeGroupIdentity() ||
 		policy.Reservation != nil || witness != expected || !v4NativeCatalogConfigurationMatches(*conf, policy.Configuration) {
 		return policy, activation, errors.WithStack(store.ErrMigrationOwnership)
 	}

@@ -216,7 +216,7 @@ func Run(flags *Flags) error {
 		WithKeyVizLabelsEnabled(*flags.keyViz.LabelsEnabled).
 		WithAllShardGroups(noderuntime.DataGroupIDs(cfg.Groups)...).
 		WithPartitionResolver(sqsPartitionResolver)
-	configureCommitTSFenceActivation(coordinate, flags.consistency.commitTSFence, runtimes)
+	configureCommitTSFenceActivation(coordinate, flags.consistency, runtimes)
 	clusterbootstrap.InstallBootstrapCoordinator(bootstrapDomain, coordinate, &cleanup)
 	tsoWiring, err := configureCoordinatorTSOWithObserver(
 		flags.tso,

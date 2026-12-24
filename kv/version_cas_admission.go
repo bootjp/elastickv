@@ -50,7 +50,7 @@ func (f *kvFSM) applyVersionCASFrame(ctx context.Context, payload []byte) any {
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrRaftEntryApply))
 	}
-	if !f.commitTSFenceEnabled.Load() {
+	if !f.hasCommitTSFence() {
 		return haltErr(errors.Mark(errors.New("version CAS entry precedes commit-ts fence activation"), ErrRaftEntryApply))
 	}
 	active, err := MigrationVersionIdentityEnabled(ctx, f.store)

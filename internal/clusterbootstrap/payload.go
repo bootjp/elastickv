@@ -189,7 +189,7 @@ func validateBootstrapCatalogPayload(payload []byte) error {
 }
 
 func validateBootstrapDataPayload(payload []byte) error {
-	if bytes.Equal(payload, kv.EncodeCommitTSFenceActivation()) {
+	if bytes.Equal(payload, kv.EncodeCommitTSFenceActivation()) || bytes.Equal(payload, kv.EncodePrefixCommitTSFenceActivation()) {
 		return nil
 	}
 	if _, matched, err := kv.DecodeWatermarkAdvance(payload); matched {
