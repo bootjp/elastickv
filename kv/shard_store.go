@@ -4280,17 +4280,52 @@ func (s *ShardStore) scanRouteAtLeaderPhysicalLimit(
 	if g.generationRoute(ctx, route) {
 		return nil, false, store.ErrNotSupported
 	}
-	kvs, limitReached, err := scanLocalPhysicalLimit(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
-	if err != nil {
-		return nil, limitReached, errors.WithStack(err)
-	}
-	lockStart, lockEnd := scanLockBoundsForKVsDirection(kvs, start, end, visibleLimit, reverse)
-	lockKVs, err := scanTxnLockRangeAt(ctx, g, lockStart, lockEnd, ts, visibleLimit)
+	kvs, lockKVs, limitReached, err := readLeaderPhysicalPage(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
 	if err != nil {
 		return nil, limitReached, err
 	}
 	resolved, err := s.resolveScanLocks(ctx, g, route, kvs, lockKVs, ts)
-	return resolved, limitReached, err
+	if err != nil {
+		return nil, limitReached, err
+	}
+	return sortAndLimitScanResults(resolved, visibleLimit, reverse), limitReached, nil
+}
+
+func readLeaderPhysicalPage(
+	ctx context.Context,
+	st store.MVCCStore,
+	start, end []byte,
+	visibleLimit, physicalLimit int,
+	ts uint64,
+	reverse bool,
+) (rows, locks []*store.KVPair, limitReached bool, err error) {
+	view, err := leaderScanView(ctx, st)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	collectLocks := func(reader store.ScanReader) error {
+		lockStart, lockEnd := scanLockBoundsForKVsDirection(rows, start, end, visibleLimit, reverse)
+		locks, err = scanTxnLockRangeFrom(ctx, reader, lockStart, lockEnd, ts, visibleLimit)
+		return err
+	}
+	if view != nil {
+		err = view.WithScanView(ctx, func(reader store.ScanView) error {
+			var readErr error
+			rows, limitReached, readErr = reader.ScanPhysicalAt(ctx, start, end, visibleLimit, physicalLimit, ts, reverse)
+			if readErr != nil {
+				return errors.WithStack(readErr)
+			}
+			return collectLocks(reader)
+		})
+		return rows, locks, limitReached, errors.WithStack(err)
+	}
+
+	rows, limitReached, err = scanLocalPhysicalLimit(ctx, st, start, end, visibleLimit, physicalLimit, ts, reverse)
+	if err != nil {
+		return nil, nil, limitReached, err
+	}
+	err = collectLocks(st)
+	return rows, locks, limitReached, err
 }
 
 func (s *ShardStore) scanRouteAtLeader(
@@ -4890,6 +4925,10 @@ func mergeAndTrimScanResults(out, kvs []*store.KVPair, limit int, reverse, dedup
 	} else {
 		out = append(out, kvs...)
 	}
+	return sortAndLimitScanResults(out, limit, reverse)
+}
+
+func sortAndLimitScanResults(out []*store.KVPair, limit int, reverse bool) []*store.KVPair {
 	sort.Slice(out, func(i, j int) bool {
 		cmp := bytes.Compare(out[i].Key, out[j].Key)
 		if reverse {
@@ -5711,14 +5750,6 @@ func txnUserKeyFromLockKey(lockKey []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return bytes.Clone(lockKey[len(txnLockPrefix):]), true
-}
-
-func scanTxnLockRangeAt(ctx context.Context, g *ShardGroup, start []byte, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {
-	if g == nil || g.Store == nil {
-		return []*store.KVPair{}, nil
-	}
-
-	return scanTxnLockRangeFrom(ctx, g.Store, start, end, ts, limit)
 }
 
 func scanTxnLockRangeFrom(ctx context.Context, reader store.ScanReader, start, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {

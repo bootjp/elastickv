@@ -85,17 +85,24 @@ func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebble
 	if err := s.requireOpenDBLocked(); err != nil {
 		return nil, false, err
 	}
+	return s.scanPhysicalPageFromReader(ctx, s.raftEntryReader(ctx), scan, s.effectiveMinRetainedTS())
+}
+
+func (s *pebbleStore) scanPhysicalPageFromReader(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions, minRetainedTS uint64) ([]*KVPair, bool, error) {
+	if scan.limit <= 0 || scan.workLimit <= 0 {
+		return []*KVPair{}, false, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}
 	if err := s.checkMVCCReclamationScan(ctx, scan.start, scan.end); err != nil {
 		return nil, false, err
 	}
-	if readTSCompacted(scan.readTS, s.effectiveMinRetainedTS()) {
+	if readTSCompacted(scan.readTS, minRetainedTS) {
 		return nil, false, ErrReadTSCompacted
 	}
 
-	return s.scanPageInReader(ctx, s.raftEntryReader(ctx), scan)
+	return s.scanPageInReader(ctx, reader, scan)
 }
 
 func (s *pebbleStore) scanPageInReader(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions) ([]*KVPair, bool, error) {

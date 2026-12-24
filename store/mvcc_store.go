@@ -533,6 +533,10 @@ func (s *mvccStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end [
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.scanAtPhysicalLimitReadLocked(ctx, start, end, visibleLimit, physicalLimit, ts)
+}
+
+func (s *mvccStore) scanAtPhysicalLimitReadLocked(ctx context.Context, start, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}
@@ -643,6 +647,10 @@ func (s *mvccStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.reverseScanAtPhysicalLimitReadLocked(ctx, start, end, visibleLimit, physicalLimit, ts)
+}
+
+func (s *mvccStore) reverseScanAtPhysicalLimitReadLocked(ctx context.Context, start, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}
