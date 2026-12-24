@@ -157,7 +157,10 @@ func (s *ShardStore) verifyMigrationServingOwnerRoutes(proof store.MigrationOwne
 }
 
 func migrationServingFootprint(req *pb.Request) ([]migrationApplyRange, error) {
-	ranges := migrationApplyFootprint(req)
+	return migrationFootprintWithPrimary(req, migrationApplyFootprint(req))
+}
+
+func migrationFootprintWithPrimary(req *pb.Request, ranges []migrationApplyRange) ([]migrationApplyRange, error) {
 	if !req.GetIsTxn() {
 		return ranges, nil
 	}
