@@ -27,6 +27,14 @@ type ScanViewProvider interface {
 	WithScanView(ctx context.Context, read func(ScanView) error) error
 }
 
+// SnapshotReadGeneration identifies the installed Pebble snapshot in this
+// store instance. It changes on every restore attempt. A false result means
+// the instance is between generations.
+func (s *pebbleStore) SnapshotReadGeneration() (uint64, bool) {
+	generation := s.snapshotReadGeneration.Load()
+	return generation, generation%2 == 0
+}
+
 type scanReadView struct {
 	scan         func(context.Context, []byte, []byte, int, uint64, bool, bool) ([]*KVPair, error)
 	scanPhysical func(context.Context, []byte, []byte, int, int, uint64, bool) ([]*KVPair, bool, error)

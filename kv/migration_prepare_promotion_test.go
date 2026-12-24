@@ -148,7 +148,12 @@ func TestStagedPrepareHistoryRejectsInvalidExport(t *testing.T) {
 				require.Equal(t, txnLockBatchScanPageSize, opts.MaxVersions)
 				return store.ExportVersionsResult{NextCursor: tc.cursor}, tc.err
 			}}
-			_, err := inspectStagedPrepareHistory(t.Context(), st, distribution.MigrationStagedDataScanPrefix())
+			scan := prepareDrainScan{history: true}
+			_, err := scan.step(t.Context(), st)
+			if err == nil {
+				require.Equal(t, tc.cursor, scan.cursor)
+				_, err = scan.step(t.Context(), st)
+			}
 			require.ErrorIs(t, err, tc.want)
 		})
 	}

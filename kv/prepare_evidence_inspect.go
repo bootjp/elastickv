@@ -15,6 +15,18 @@ const stagedPrepareHistoryPageBytes = 1 << 20
 // InspectPrepareEvidence must follow an applied leader fence. The durable
 // timestamp floor prevents creation of old locks during the paged scan.
 func InspectPrepareEvidence(ctx context.Context, st store.MVCCStore, floor uint64) (enabled, unproven bool, fencedFloor uint64, err error) {
+	if generations, ok := st.(interface{ SnapshotReadGeneration() (uint64, bool) }); ok {
+		generation, stable := generations.SnapshotReadGeneration()
+		if !stable {
+			return false, false, 0, errors.WithStack(ErrTSOPhaseDActivationPending)
+		}
+		defer func() {
+			if current, stable := generations.SnapshotReadGeneration(); err == nil && (!stable || generation != current) {
+				enabled, unproven, fencedFloor = false, false, 0
+				err = errors.Wrap(ErrTSOPhaseDActivationPending, "prepare evidence store restored during inspection")
+			}
+		}()
+	}
 	enabled, err = PrepareEvidenceEnabled(ctx, st)
 	if err != nil {
 		return false, false, 0, err
@@ -26,39 +38,91 @@ func InspectPrepareEvidence(ctx context.Context, st store.MVCCStore, floor uint6
 	if !enabled || fencedFloor < floor {
 		return enabled, false, fencedFloor, nil
 	}
-	scanFloor := floor
+	scan := prepareDrainScan{maxStartTS: floor}
 	if floor == 0 {
-		scanFloor = ^uint64(0)
+		scan.maxStartTS = ^uint64(0)
+		scan.history, err = PrefixCommitTSFenceEnabled(ctx, st)
+		if err != nil {
+			return enabled, false, fencedFloor, err
+		}
 	}
-	// Promotion moves a staged lock to the ordinary namespace. Scan staging
-	// first so a lock promoted during inspection is still seen in one pass.
-	unproven, err = inspectStagedPrepareEvidence(ctx, st, floor, scanFloor)
-	if err != nil || unproven {
-		return enabled, unproven, fencedFloor, err
+	for !scan.done {
+		unproven, err = scan.step(ctx, st)
+		if err != nil || unproven {
+			return enabled, unproven, fencedFloor, err
+		}
 	}
-	unproven, err = unprovenPrepareEvidenceInPrefix(ctx, st, txnLockPrefixBytes, scanFloor)
-	return enabled, unproven, fencedFloor, err
+	return enabled, false, fencedFloor, nil
 }
 
-func inspectStagedPrepareEvidence(ctx context.Context, st store.MVCCStore, floor, scanFloor uint64) (bool, error) {
-	prefix := distribution.MigrationStagedDataScanPrefix()
-	if floor != 0 {
-		return unprovenPrepareEvidenceInPrefix(ctx, st, prefix, scanFloor)
+// prepareDrainScan is a cursor over one applied replica generation. Callers
+// retaining it across operations must abandon it if the authority or store
+// generation changes. Each step consumes at most one store page.
+type prepareDrainScan struct {
+	maxStartTS uint64
+	history    bool
+	ordinary   bool
+	done       bool
+	cursor     []byte
+}
+
+func (s *prepareDrainScan) step(ctx context.Context, st store.MVCCStore) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, errors.WithStack(err)
 	}
-	active, err := PrefixCommitTSFenceEnabled(ctx, st)
+	if s.done {
+		return false, nil
+	}
+	if !s.history {
+		return s.stepVisible(ctx, st)
+	}
+	if !s.ordinary {
+		return s.stepHistory(ctx, st)
+	}
+	scanner, ok := st.(preparePhysicalLockScanner)
+	if !ok {
+		return s.stepVisible(ctx, st)
+	}
+	return s.stepOrdinaryHistory(ctx, scanner)
+}
+
+type preparePhysicalLockScanner interface {
+	ScanV4TxnLocks(context.Context, []byte, int) ([]*store.KVPair, []byte, error)
+}
+
+func (s *prepareDrainScan) stepOrdinaryHistory(ctx context.Context, scanner preparePhysicalLockScanner) (bool, error) {
+	rows, next, err := scanner.ScanV4TxnLocks(ctx, s.cursor, txnLockBatchScanPageSize)
 	if err != nil {
-		return false, err
+		return false, errors.WithStack(err)
 	}
-	if !active {
-		return unprovenPrepareEvidenceInPrefix(ctx, st, prefix, scanFloor)
+	unproven, err := s.inspectRows(ctx, rows)
+	if err != nil || unproven {
+		return unproven, err
 	}
-	return inspectStagedPrepareHistory(ctx, st, prefix)
+	if len(next) == 0 {
+		s.advancePass()
+	} else {
+		s.cursor = bytes.Clone(next)
+	}
+	return false, nil
 }
 
-func inspectStagedPrepareHistory(ctx context.Context, st store.MVCCStore, prefix []byte) (bool, error) {
-	opts := store.ExportVersionsOptions{
+// Promotion moves a staged lock into the ordinary namespace. The ordinary
+// pass starts only after the entire staged pass has finished.
+func (s *prepareDrainScan) advancePass() {
+	s.cursor = nil
+	if s.ordinary {
+		s.done = true
+	}
+	s.ordinary = true
+}
+
+func (s *prepareDrainScan) stepHistory(ctx context.Context, st store.MVCCStore) (bool, error) {
+	prefix := distribution.MigrationStagedDataScanPrefix()
+	page, err := st.ExportVersions(ctx, store.ExportVersionsOptions{
 		StartKey:        prefix,
 		EndKey:          store.PrefixScanEnd(prefix),
+		Cursor:          bytes.Clone(s.cursor),
 		MaxVersions:     txnLockBatchScanPageSize,
 		MaxBytes:        stagedPrepareHistoryPageBytes,
 		MaxScannedBytes: stagedPrepareHistoryPageBytes,
@@ -66,24 +130,61 @@ func inspectStagedPrepareHistory(ctx context.Context, st store.MVCCStore, prefix
 			_, raw, staged := distribution.MigrationStagedDataKeyParts(key)
 			return staged && bytes.HasPrefix(raw, txnLockPrefixBytes)
 		},
+	})
+	if err != nil {
+		return false, errors.WithStack(err)
 	}
-	for {
+	unproven, err := unprovenStagedPrepareHistory(ctx, page.Versions)
+	if err != nil || unproven {
+		return unproven, err
+	}
+	if page.Done {
+		s.advancePass()
+		return false, nil
+	}
+	if len(page.NextCursor) == 0 || bytes.Equal(page.NextCursor, s.cursor) {
+		return false, errors.Wrap(store.ErrInvalidExportCursor, "staged prepare inspection cursor did not advance")
+	}
+	s.cursor = bytes.Clone(page.NextCursor)
+	return false, nil
+}
+
+func (s *prepareDrainScan) stepVisible(ctx context.Context, st store.MVCCStore) (bool, error) {
+	prefix := txnLockPrefixBytes
+	if !s.ordinary {
+		prefix = distribution.MigrationStagedDataScanPrefix()
+	}
+	start := s.cursor
+	if len(start) == 0 {
+		start = prefix
+	}
+	rows, err := st.ScanAt(ctx, start, store.PrefixScanEnd(prefix), txnLockBatchScanPageSize, ^uint64(0))
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	if len(rows) == 0 {
+		s.advancePass()
+		return false, nil
+	}
+	blocked, err := s.inspectRows(ctx, rows)
+	if err != nil || blocked {
+		return blocked, err
+	}
+	s.cursor = nextScanCursor(rows[len(rows)-1].Key)
+	return false, nil
+}
+
+func (s *prepareDrainScan) inspectRows(ctx context.Context, rows []*store.KVPair) (bool, error) {
+	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
 		}
-		page, err := st.ExportVersions(ctx, opts)
-		if err != nil {
-			return false, errors.WithStack(err)
+		blocked, err := unprovenPrepareEvidenceRow(row.Key, row.Value, s.maxStartTS)
+		if err != nil || blocked {
+			return blocked, err
 		}
-		unproven, err := unprovenStagedPrepareHistory(ctx, page.Versions)
-		if err != nil || unproven || page.Done {
-			return unproven, err
-		}
-		if len(page.NextCursor) == 0 || bytes.Equal(page.NextCursor, opts.Cursor) {
-			return false, errors.Wrap(store.ErrInvalidExportCursor, "staged prepare inspection cursor did not advance")
-		}
-		opts.Cursor = page.NextCursor
 	}
+	return false, nil
 }
 
 func unprovenStagedPrepareHistory(ctx context.Context, versions []store.MVCCVersion) (bool, error) {
@@ -114,29 +215,6 @@ func readPrepareEvidenceFenceFloor(ctx context.Context, st store.MVCCStore) (uin
 		return 0, errors.Wrap(ErrTxnInvalidMeta, "invalid prepare admission fence")
 	}
 	return binary.BigEndian.Uint64(value), nil
-}
-
-func unprovenPrepareEvidenceInPrefix(ctx context.Context, st store.MVCCStore, prefix []byte, floor uint64) (bool, error) {
-	end := store.PrefixScanEnd(prefix)
-	for cursor := bytes.Clone(prefix); ; {
-		if err := ctx.Err(); err != nil {
-			return false, errors.WithStack(err)
-		}
-		rows, err := st.ScanAt(ctx, cursor, end, txnLockBatchScanPageSize, ^uint64(0))
-		if err != nil {
-			return false, errors.WithStack(err)
-		}
-		if len(rows) == 0 {
-			return false, nil
-		}
-		for _, row := range rows {
-			blocked, err := unprovenPrepareEvidenceRow(row.Key, row.Value, floor)
-			if err != nil || blocked {
-				return blocked, err
-			}
-		}
-		cursor = nextScanCursor(rows[len(rows)-1].Key)
-	}
 }
 
 func unprovenPrepareEvidenceRow(key, value []byte, floor uint64) (bool, error) {

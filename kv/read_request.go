@@ -20,10 +20,11 @@ type readRequestKey struct{}
 // ReadSnapshot is a request-local capability, not an integer timestamp. Its
 // zero value is invalid. Copying a snapshot does not extend its owner's lifetime.
 type ReadSnapshot struct {
-	owner     *ReadRequest
-	timestamp ReadTimestamp
-	keys      [][]byte
-	groups    map[uint64]struct{}
+	owner         *ReadRequest
+	timestamp     ReadTimestamp
+	keys          [][]byte
+	groups        map[uint64]struct{}
+	stableTargets bool
 }
 
 // Timestamp exposes the value for transaction metadata and diagnostics only.
@@ -35,19 +36,20 @@ func (s ReadSnapshot) TransactionTimestamp() ReadTimestamp { return s.timestamp 
 // Create one at ingress and defer Close; use Context for every derived context.
 // A later request always has a different identity, even with the same parent.
 type ReadRequest struct {
-	mu         sync.RWMutex
-	childrenMu sync.Mutex
-	parent     *ReadRequest
-	children   map[*ReadRequest]struct{}
-	closeDone  chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	coord      Coordinator
-	st         store.MVCCStore
-	tracker    *ActiveTimestampTracker
-	closed     bool
-	issued     map[uint64]ReadSnapshot
-	pins       []*ActiveTimestampToken
+	mu           sync.RWMutex
+	childrenMu   sync.Mutex
+	parent       *ReadRequest
+	children     map[*ReadRequest]struct{}
+	closeDone    chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	coord        Coordinator
+	st           store.MVCCStore
+	tracker      *ActiveTimestampTracker
+	closed       bool
+	issued       map[uint64]ReadSnapshot
+	prepareProof map[uint64]snapshotPrepareBoundary
+	pins         []*ActiveTimestampToken
 }
 
 func NewReadRequest(ctx context.Context, coord Coordinator, st store.MVCCStore, tracker *ActiveTimestampTracker) *ReadRequest {
@@ -134,6 +136,9 @@ func (r *ReadRequest) validate(ctx context.Context) error {
 	}
 	if err := r.ctx.Err(); err != nil {
 		return errors.WithStack(err)
+	}
+	if shards, ok := r.st.(*ShardStore); ok && r.prepareProof != nil {
+		return shards.validateSnapshotPrepareProof(r.prepareProof)
 	}
 	return nil
 }
@@ -240,6 +245,16 @@ func (r *ReadRequest) remember(snapshot ReadSnapshot) {
 		if r.tracker != nil {
 			r.pins = append(r.pins, r.tracker.Pin(snapshot.Timestamp()))
 		}
+		return
+	}
+	// The protected constructor already fences the union before replacing
+	// a remembered scope. Ordinary and historical constructors may not
+	// expand a protected snapshot at the same timestamp.
+	if snapshot.stableTargets {
+		r.issued[snapshot.Timestamp()] = snapshot
+		return
+	}
+	if old.stableTargets {
 		return
 	}
 	if (len(old.keys) == 0 && len(old.groups) == 0) || (len(snapshot.keys) == 0 && len(snapshot.groups) == 0) {
@@ -410,6 +425,9 @@ func (r *ReadRequest) LatestStableTargets(ctx context.Context, label string, tar
 
 func (r *ReadRequest) latestTargets(ctx context.Context, label string, targets []ReadFenceTarget, stable bool) (ReadSnapshot, error) {
 	if len(targets) == 0 {
+		if shards, ok := r.st.(*ShardStore); stable && ok && shards.snapshotPrepareDrain != nil {
+			return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
+		}
 		return r.Latest(ctx, label)
 	}
 	reader, ok := r.st.(interface {
@@ -469,8 +487,19 @@ func (r *ReadRequest) latestTargetsLocked(ctx context.Context, label string, tar
 func (r *ReadRequest) bindTargetSnapshot(ctx context.Context, label string, ts uint64,
 	scopeKeys [][]byte, groups map[uint64]struct{}, global, stable bool,
 ) (ReadSnapshot, error) {
+	stableTargets := false
 	if stable {
 		if shards, ok := r.st.(*ShardStore); ok {
+			stableTargets = true
+			if stableTargets {
+				if global || len(groups) == 0 {
+					return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
+				}
+				scopeKeys, groups = r.stableSnapshotScope(ts, scopeKeys, groups)
+			}
+			if err := r.trackSnapshotPrepareProof(ctx, shards, groups); err != nil {
+				return ReadSnapshot{}, err
+			}
 			if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
 				return ReadSnapshot{}, err
 			}
@@ -481,11 +510,47 @@ func (r *ReadRequest) bindTargetSnapshot(ctx context.Context, label string, ts u
 		return ReadSnapshot{}, err
 	}
 	snapshot := r.scopedSnapshot(stamp, scopeKeys)
+	snapshot.stableTargets = stableTargets
 	if !global {
 		snapshot.groups = groups
 	}
 	r.remember(snapshot)
 	return snapshot, nil
+}
+
+func (r *ReadRequest) stableSnapshotScope(ts uint64, keys [][]byte, groups map[uint64]struct{}) ([][]byte, map[uint64]struct{}) {
+	prior := r.issued[ts]
+	if !prior.stableTargets || len(prior.groups) == 0 {
+		return keys, groups
+	}
+	union := make(map[uint64]struct{}, len(prior.groups)+len(groups))
+	for id := range prior.groups {
+		union[id] = struct{}{}
+	}
+	for id := range groups {
+		union[id] = struct{}{}
+	}
+	return append(append([][]byte(nil), prior.keys...), keys...), union
+}
+
+// Track the precise generation before advancing watermarks. A request that
+// has read one generation cannot replace it with another under the same pin.
+func (r *ReadRequest) trackSnapshotPrepareProof(ctx context.Context, shards *ShardStore, groups map[uint64]struct{}) error {
+	proof, err := shards.snapshotPrepareProof(ctx, groups)
+	if err != nil {
+		return err
+	}
+	if r.prepareProof == nil {
+		r.prepareProof = proof
+		return nil
+	}
+	for id, boundary := range proof {
+		if prior, exists := r.prepareProof[id]; exists && prior != boundary {
+			return ErrSnapshotPrepareDrainPending
+		}
+		r.prepareProof[id] = boundary
+	}
+	return nil
 }
 
 // CheckGet authorizes a legacy forwarding boundary before any remote read.
@@ -547,7 +612,7 @@ func (r *ReadRequest) bindAppliedBoundary(ctx context.Context, label string, ts 
 	if r.coord != nil && r.coord.Clock() != nil {
 		r.coord.Clock().Observe(ts)
 	}
-	stamp, err := BeginReadTimestampThrough(ctx, r.coord, ts, label)
+	stamp, err := r.bindAdmittedReadTimestamp(ctx, ts, label)
 	if err != nil {
 		return ReadTimestamp{}, errors.WithStack(err)
 	}
@@ -555,4 +620,11 @@ func (r *ReadRequest) bindAppliedBoundary(ctx context.Context, label string, ts 
 		return ReadTimestamp{}, err
 	}
 	return stamp, nil
+}
+
+func (r *ReadRequest) bindAdmittedReadTimestamp(ctx context.Context, ts uint64, label string) (ReadTimestamp, error) {
+	if shards, ok := r.st.(*ShardStore); ok && engineForGroup(shards.groups[0]) != nil {
+		return beginReadTimestampThrough(ctx, r.coord, ts, label, shards.operationAdmission)
+	}
+	return BeginReadTimestampThrough(ctx, r.coord, ts, label)
 }

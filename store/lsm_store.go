@@ -246,6 +246,10 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //  4. mtx           – guards the in-memory metadata fields
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
+	// Even generations identify an installed database. Odd values mark a
+	// restore in progress, including before selection of its replacement.
+	snapshotReadGeneration atomic.Uint64
+
 	generationVerification  generationVerificationCache
 	v4Measured              v4MeasuredUsage // protected by applyMu; never persisted
 	mvccActivationIndex     atomic.Uint64
@@ -3324,6 +3328,8 @@ type snapshotRestoreCommit struct {
 func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) (retErr error) {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
+	s.snapshotReadGeneration.Add(1)
+	defer s.snapshotReadGeneration.Add(1)
 	restoreLock, err := lockPebbleRestoreDir(s.dir)
 	if err != nil {
 		return err

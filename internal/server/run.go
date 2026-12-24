@@ -246,6 +246,14 @@ func Run(flags *Flags) error {
 		sqsAdvertisesHTFIFO(), slog.Default())
 	cleanup.Add(leadershipRefusalDeregister)
 	eg, runCtx := errgroup.WithContext(ctx)
+	if bootstrapDomain != nil && flags.consistency.readWatermarkAdvance {
+		shardStore.WithProtectedSnapshotPrepareDrain(bootstrapDomain.Admission.DataReadGeneration)
+		drainCtx := runCtx
+		eg.Go(func() error {
+			shardStore.RunProtectedSnapshotPrepareDrain(drainCtx)
+			return nil
+		})
+	}
 	tsowiring.StartModeReloader(runCtx, eg, flags.tso, tsoWiring)
 	startRaftEngineLifecycleWatchers(runCtx, eg, runtimes)
 	startMVCCActivationWatchers(runCtx, eg, runtimes, shardGroups)

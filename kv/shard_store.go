@@ -40,7 +40,9 @@ type ShardStore struct {
 	partitionResolver  PartitionResolver
 	// readWatermarkAdvance enables ensureReadWatermark. It is opt-in until
 	// every replica understands the advance entry (rolling upgrades).
-	readWatermarkAdvance bool
+	readWatermarkAdvance     bool
+	snapshotPrepareDrain     *sync.Map
+	snapshotPrepareAdmission func(uint64) ([4]uint64, bool)
 
 	connCache GRPCConnCache
 }

@@ -163,6 +163,10 @@ func (s *ShardStore) fenceReadSnapshotGroups(ctx context.Context, groups map[uin
 			return err
 		}
 	}
+	proof, err := s.snapshotPrepareProof(ctx, groups)
+	if err != nil {
+		return err
+	}
 	for groupID := range groups {
 		if s.groups[groupID].Store.LastCommitTS() >= ts {
 			continue
@@ -171,7 +175,7 @@ func (s *ShardStore) fenceReadSnapshotGroups(ctx context.Context, groups map[uin
 			return err
 		}
 	}
-	return nil
+	return s.validateSnapshotPrepareProof(proof)
 }
 
 func (s *ShardStore) requireSnapshotCommitTSFence(ctx context.Context, groupID uint64) error {
