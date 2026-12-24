@@ -487,22 +487,18 @@ func (r *ReadRequest) latestTargetsLocked(ctx context.Context, label string, tar
 func (r *ReadRequest) bindTargetSnapshot(ctx context.Context, label string, ts uint64,
 	scopeKeys [][]byte, groups map[uint64]struct{}, global, stable bool,
 ) (ReadSnapshot, error) {
-	stableTargets := false
-	if stable {
-		if shards, ok := r.st.(*ShardStore); ok {
-			stableTargets = true
-			if stableTargets {
-				if global || len(groups) == 0 {
-					return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
-				}
-				scopeKeys, groups = r.stableSnapshotScope(ts, scopeKeys, groups)
-			}
-			if err := r.trackSnapshotPrepareProof(ctx, shards, groups); err != nil {
-				return ReadSnapshot{}, err
-			}
-			if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
-				return ReadSnapshot{}, err
-			}
+	shards, sharded := r.st.(*ShardStore)
+	stableTargets := stable && sharded
+	if stableTargets {
+		if global || len(groups) == 0 {
+			return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
+		}
+		scopeKeys, groups = r.stableSnapshotScope(ts, scopeKeys, groups)
+		if err := r.trackSnapshotPrepareProof(ctx, shards, groups); err != nil {
+			return ReadSnapshot{}, err
+		}
+		if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
+			return ReadSnapshot{}, err
 		}
 	}
 	stamp, err := r.bindAppliedBoundary(ctx, label, ts)

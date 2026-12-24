@@ -263,6 +263,52 @@ func TestBootstrapNetworkTLSStartupToOrdinary(t *testing.T) {
 	require.EqualValues(t, 1, f.ordinary.Load())
 }
 
+func TestBootstrapNetworkKeepsPrepareControlTypedAfterDataReady(t *testing.T) {
+	t.Parallel()
+	f := newBootstrapNetworkFixture(t, false)
+	ctx, cancel := bootstrapNetworkCallContext(t)
+	defer cancel()
+	inspect := func() {
+		t.Helper()
+		var reply pb.PrepareEvidenceStateResponse
+		request := &pb.PrepareEvidenceStateRequest{CapabilityOnly: true}
+		handled, err := f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address,
+			pb.Internal_GetPrepareEvidenceState_FullMethodName, request, &reply)
+		require.True(t, handled)
+		if errors.Is(err, peersession.ErrDenied) {
+			// DataReady revokes the cached startup session. The retry must
+			// open a new typed session for the new admission generation.
+			handled, err = f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address,
+				pb.Internal_GetPrepareEvidenceState_FullMethodName, request, &reply)
+			require.True(t, handled)
+		}
+		require.NoError(t, err)
+		require.True(t, reply.GetSupported())
+	}
+	inspect()
+	f.ready(t)
+	inspect()
+	for _, payload := range [][]byte{kv.EncodePrepareEvidenceFence(42), kv.EncodePrepareEvidenceSeal(), kv.EncodePrepareEvidenceRelease(42)} {
+		var reply pb.ForwardAdminProposalResponse
+		handled, err := f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address,
+			pb.Internal_ForwardAdminProposal_FullMethodName, &pb.ForwardAdminProposalRequest{Payload: payload}, &reply)
+		require.True(t, handled)
+		require.NoError(t, err)
+		require.Positive(t, reply.GetCommitIndex())
+	}
+	var reply pb.ForwardAdminProposalResponse
+	handled, err := f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address, pb.Internal_ForwardAdminProposal_FullMethodName,
+		&pb.ForwardAdminProposalRequest{Payload: kv.EncodePrepareEvidenceSeal(), ForceEntry: true}, &reply)
+	require.True(t, handled)
+	require.Error(t, err, "rejected typed controls cannot fall back to the public lane")
+	handled, err = f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address, pb.Internal_ForwardAdminProposal_FullMethodName,
+		&pb.ForwardAdminProposalRequest{Payload: kv.EncodeWatermarkAdvance(42), ForceEntry: true}, &reply)
+	require.False(t, handled, "ordinary watermark operations use the public lane")
+	require.NoError(t, err)
+	require.EqualValues(t, 5, f.private.Load())
+	require.Zero(t, f.ordinary.Load())
+}
+
 func TestBootstrapNetworkTLSRejectsUnknownAndWrongSPKI(t *testing.T) {
 	t.Parallel()
 	f := newBootstrapNetworkFixture(t, true)

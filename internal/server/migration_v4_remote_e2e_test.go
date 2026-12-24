@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
@@ -47,6 +49,11 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
 	identities, trust := prepareV4CatalogQuorum(t, base, artifacts)
+	tsoBase := t.TempDir()
+	tsoIdentities, _ := prepareV4DedicatedTSOQuorum(t, tsoBase)
+	tsoMode := filepath.Join(tsoBase, "mode")
+	require.NoError(t, os.WriteFile(tsoMode, []byte("legacy\n"), 0o600))
+	tso := newV4DedicatedTSOPeers(tsoBase, tsoMode, tsoIdentities)
 	nodes := make([]*multiEnablementProcess, len(identities))
 	runners := make([]*adapter.DistributionServer, len(identities))
 	routes := make([]*distribution.Engine, len(identities))
@@ -62,7 +69,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 				noderuntime.GroupDataDir(targetBase, identity.id, targetSpec.ID, false), targetConfig)
 			require.NoError(t, err)
 		}
-		node, runner, route, opened := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore)
+		node, runner, route, opened := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore, &tso[i])
 		active = append(active, node)
 		nodes[i], runners[i], routes[i] = node, runner, route
 		if opened != nil {
@@ -81,10 +88,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 		clusterbootstrap.StartBootstrapActivationWorkers(node.ctx, node.eg, []*clusterbootstrap.GroupRuntime{node.runtime}, groups)
 	}
 	multiEnablementAssertActivePolicy(t, nodes, v4TestBaseline(t, artifacts, 1))
-	leaderIndex := 1
-	if leader == nodes[2] {
-		leaderIndex = 2
-	}
+	leaderIndex := slices.Index(nodes, leader)
 	require.NotSame(t, nodes[0], leader, "the catalog leader must reach the target through its peer listener")
 	enableV4CatalogQuorum(t, leader, identities, trust, artifacts)
 	require.Eventually(t, remoteTarget.PublicReady, enablementE2EWait, 20*time.Millisecond)
@@ -95,9 +99,15 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 			return err == nil && node.runtime.PublicReady()
 		}, enablementE2EWait, 20*time.Millisecond)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	activateProtectedV4RedisPrefixFences(t, nodes, remoteTarget)
+	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
+	assertV4PrepareDrainPending(t, ctx, nodes[0])
+	for _, node := range nodes {
+		runV4PrepareDrain(node)
+	}
+	waitForV4PrepareDrain(t, ctx, nodes[0], phaseDFloor)
 	startV4RedisCatalogWatcher(nodes[0], routes[0])
 	redisClients := bootstrapNetworkRedisClients(t, nodes)
 	const redisList = "v4-moved-list"
@@ -176,6 +186,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, targetSpec.ID)
 	})
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[0], routes[0], redisClients[nodes[0]], remoteTarget, redisList)
+	runProtectedV4Jepsen(t, ctx, redisClients[nodes[0]])
 	restartIndex := remoteTarget.Engine.Status().AppliedIndex
 	require.Eventually(t, func() bool { return remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex },
 		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
@@ -186,8 +197,9 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	targetStore, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, targetSpec,
 		noderuntime.GroupDataDir(targetBase, identity.id, targetSpec.ID, false), targetConfig)
 	require.NoError(t, err)
-	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore)
+	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore, &tso[0])
 	active = append(active, reopened)
+	revalidateReopenedV4PrepareDrain(t, ctx, reopened, reopenedTarget, &tso[0], phaseDFloor)
 	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedRoutes, redisList, restartIndex)
 }
 
@@ -412,14 +424,17 @@ func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnabl
 }
 
 func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIdentity,
-	targetBase string, targetGroup noderuntime.GroupSpec, target *clusterbootstrap.GroupBootstrapSpec,
+	targetBase string, targetGroup noderuntime.GroupSpec, target *clusterbootstrap.GroupBootstrapSpec, tso *v4DedicatedTSOPeer,
 ) (*multiEnablementProcess, *adapter.DistributionServer, *distribution.Engine, *clusterbootstrap.GroupRuntime) {
 	t.Helper()
 	rootSpec := noderuntime.GroupSpec{ID: 1, Address: identity.address}
 	root, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, rootSpec,
 		noderuntime.GroupDataDir(base, identity.id, rootSpec.ID, false), identity.configDir)
 	require.NoError(t, err)
-	specs := []noderuntime.GroupSpec{rootSpec}
+	tsoSpec := noderuntime.GroupSpec{ID: noderuntime.DedicatedTSORaftGroupID, Address: tso.identity.address}
+	tsoStore, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, tsoSpec, tso.identity.dir, tso.identity.configDir)
+	require.NoError(t, err)
+	specs := []noderuntime.GroupSpec{rootSpec, tsoSpec}
 	if target != nil {
 		specs = append(specs, targetGroup)
 	}
@@ -433,7 +448,7 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	clock := kv.NewHLC()
 	open := func(dir string, spec noderuntime.GroupSpec, bootstrap *clusterbootstrap.GroupBootstrapSpec) (*clusterbootstrap.GroupRuntime, *kv.ShardGroup) {
 		bootstrap.Domain = domain
-		builder := shardGroupBuilder{raftID: identity.id, raftDir: dir, factory: enablementFactory(),
+		builder := shardGroupBuilder{raftID: identity.id, raftDir: dir, factory: etcd.NewFactory(etcd.FactoryConfig{TickInterval: 50 * time.Millisecond, HeartbeatTick: 1, ElectionTick: 20}),
 			clock: clock, readTracker: kv.NewActiveTimestampTracker(), routeEngine: routes,
 			bootstrapSpecs: map[uint64]*clusterbootstrap.GroupBootstrapSpec{spec.ID: bootstrap}}
 		rt, shard, err := builder.build(spec)
@@ -442,8 +457,10 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 		return rt, shard
 	}
 	rootRuntime, rootShard := open(base, rootSpec, root)
-	runtimes := []*clusterbootstrap.GroupRuntime{rootRuntime}
-	shards := map[uint64]*kv.ShardGroup{rootSpec.ID: rootShard}
+	tsoRuntime, tsoShard := open(tso.base, tsoSpec, tsoStore)
+	tso.runtime, tso.state = tsoRuntime, tsoShard.TSOState
+	runtimes := []*clusterbootstrap.GroupRuntime{rootRuntime, tsoRuntime}
+	shards := map[uint64]*kv.ShardGroup{rootSpec.ID: rootShard, tsoSpec.ID: tsoShard}
 	var targetRuntime *clusterbootstrap.GroupRuntime
 	if target != nil {
 		var targetShard *kv.ShardGroup
@@ -455,11 +472,18 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	p.ctx, p.cancel = context.WithCancel(t.Context())
 	t.Cleanup(p.cancel)
 	p.eg, p.ctx = errgroup.WithContext(p.ctx)
-	p.shards = kv.NewShardStore(routes, shards).WithReadWatermarkAdvance()
+	p.cleanup.Add(tsoRuntime.Close)
+	p.shards = kv.NewShardStore(routes, shards).WithReadWatermarkAdvance().WithProtectedSnapshotPrepareDrain(domain.Admission.DataReadGeneration)
 	p.shards.SetOperationAdmission(domain.OperationAdmission)
-	_, err = clusterbootstrap.ConfigureBootstrapNetwork(p.ctx, runtimes, p.shards, shards, &p.cleanup)
+	tso.network, err = clusterbootstrap.ConfigureBootstrapNetwork(p.ctx, runtimes, p.shards, shards, &p.cleanup)
 	require.NoError(t, err)
 	p.coordinate = kv.NewShardedCoordinator(routes, shards, rootSpec.ID, clock, p.shards).WithOperationAdmission(domain.OperationAdmission)
+	tsoFlags := defaultServerFlags().tso
+	tsoFlags.ModeFile = tso.modeFile
+	tso.wiring, err = configureCoordinatorTSOWithObserver(tsoFlags, p.coordinate, shards, p.shards, nil, tso.network)
+	require.NoError(t, err)
+	p.cleanup.Add(tso.wiring.CloseWithLog)
+	startV4DedicatedTSOPeer(t, p, tso, tsoShard, shards)
 	catalog := distributionCatalogStoreForGroup(runtimes, rootSpec.ID)
 	clusterbootstrap.StartBootstrapReadinessReconciler(p.ctx, p.eg, runtimes, catalog, routes)
 	p.gate = multiEnablementGate(p)
@@ -472,8 +496,13 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	clusterbootstrap.RuntimeCore(rootRuntime).RegisterGRPC(p.server)
 	coordinate := clusterbootstrap.NewStartupGatedCoordinator(p.coordinate, p.gate)
 	pb.RegisterRawKVServer(p.server, adapter.NewGRPCServer(p.shards, coordinate))
-	internalOpts := append(internalReadWatermarkOptions(true, rootRuntime, shards),
-		adapter.WithInternalStore(rootRuntime.Store), adapter.WithInternalMigrationExportRouting(rootSpec.ID, nil))
+	internalOpts := internalTimestampOptions(coordinate)
+	internalOpts = append(internalOpts, internalReadWatermarkOptions(true, rootRuntime, shards)...)
+	internalOpts = append(internalOpts, dedicatedTimestampCutoverOptions(shards)...)
+	internalOpts = append(internalOpts, clusterbootstrap.BootstrapInternalPolicyOptions(rootRuntime, rootShard.Proposer())...)
+	internalOpts = append(internalOpts, adapter.WithInternalAdminProposer(rootShard.Proposer()),
+		adapter.WithInternalStore(rootRuntime.Store), adapter.WithInternalPrimaryCommitEvidence(p.shards),
+		adapter.WithInternalMigrationExportRouting(rootSpec.ID, nil))
 	pb.RegisterInternalServer(p.server, adapter.NewInternalWithEngine(nil, rootRuntime.Engine, clock, nil, internalOpts...))
 	server := adapter.NewDistributionServer(routes, catalog, adapter.WithFixedCatalogStore(rootRuntime.Store),
 		adapter.WithDistributionCoordinator(p.coordinate), protectedV4SplitOption(rootRuntime, catalog, runtimes, remoteV4TestToken, nodeauth.Flags{SplitMigrationPeerAuthEnforced: true}.SplitMigrationPeerAuthReadinessGate, routes, p.coordinate))

@@ -26,27 +26,33 @@
          :successful-exec-write-ranges ranges}))))
 
 (defn redis-gc-test [{:keys [local topology raftadmin-bin raft-addresses] :as opts}]
-  (when-not (and local (#{:single :multi} topology) (seq raftadmin-bin) (= 3 (count raft-addresses)))
-    (throw (ex-info "Redis GC acceptance requires a local single or multi topology and three Raft addresses" {})))
-  (let [base (redis/elastickv-redis-test opts)
-        prefixes (if (= :single topology) ["a" "z"] ["a" "b"])
+  (let [protected? (= :protected-v4 topology)
+        transfer? (not protected?)
+        _ (when-not (and local (#{:single :multi :protected-v4} topology)
+                         (or protected? (and (seq raftadmin-bin) (= 3 (count raft-addresses)))))
+            (throw (ex-info "Redis acceptance requires a supported local topology and Raft addresses for leader transfer" {})))
+        base (redis/elastickv-redis-test opts)
+        prefixes (if (= :multi topology) ["a" "b"] ["a" "z"])
         stream (fn [prefix]
                  (gen/map (fn [op] (routed-operation prefix op))
-                          (:generator (redis/elastickv-append-workload opts))))]
+                          (:generator (redis/elastickv-append-workload opts))))
+        clients (gen/mix (mapv stream prefixes))
+        generator (if transfer?
+                    (gen/nemesis (gen/phases (gen/sleep 10) (gen/once {:type :info :f :leader-transfer})) clients)
+                    (gen/clients clients))]
     (assoc base
-      :name (str "elastickv-redis-fence-gc-" (name topology))
-      :nemesis (leader/leader-transfer-nemesis raftadmin-bin raft-addresses)
-      :checker (checker/compose {:append (:checker base)
-                                 :coverage (coverage-checker (set prefixes))
-                                 :leader-changes (leader/leader-change-checker)})
-      :generator (->> (gen/mix (mapv stream prefixes))
-                      (gen/nemesis (gen/phases (gen/sleep 10)
-                                               (gen/once {:type :info :f :leader-transfer})))
+      :name (if protected? "elastickv-redis-protected-v4"
+                           (str "elastickv-redis-fence-gc-" (name topology)))
+      :nemesis (if transfer? (leader/leader-transfer-nemesis raftadmin-bin raft-addresses) (:nemesis base))
+      :checker (checker/compose (cond-> {:append (:checker base)
+                                         :coverage (coverage-checker (set prefixes))}
+                                  transfer? (assoc :leader-changes (leader/leader-change-checker))))
+      :generator (->> generator
                       (gen/stagger (/ (double (:rate opts 10))))
                       (gen/time-limit (:time-limit opts 30))))))
 
 (def gc-cli-opts
-  [[nil "--topology TOPOLOGY" "Cluster topology (single or multi)." :parse-fn keyword]
+  [[nil "--topology TOPOLOGY" "Cluster topology (single, multi, or protected-v4)." :parse-fn keyword]
    [nil "--ports PORTS" "Comma-separated local Redis ports."
     :parse-fn #(mapv parse-long (str/split % #","))]
    [nil "--raft-addresses ADDRESSES" "Comma-separated Raft endpoints for leader transfer."
