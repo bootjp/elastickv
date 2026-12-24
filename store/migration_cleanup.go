@@ -99,9 +99,11 @@ func (s *mvccStore) clearMigrationStateLocked(jobID uint64) {
 }
 
 func upsertReadinessCacheWithoutJob(states []TargetStagedReadinessState, jobID uint64) []TargetStagedReadinessState {
-	for i, state := range states {
+	for _, state := range states {
 		if state.JobID == jobID {
-			return slices.Delete(slices.Clone(states), i, i+1)
+			return slices.DeleteFunc(slices.Clone(states), func(state TargetStagedReadinessState) bool {
+				return state.JobID == jobID
+			})
 		}
 	}
 	return states

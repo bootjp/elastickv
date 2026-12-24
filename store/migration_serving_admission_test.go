@@ -274,3 +274,13 @@ func TestMigrationServingProbeRejectsReadinessChangedDuringAdmission(t *testing.
 		func(view MigrationServingState) bool { return len(view.Readiness) == 1 && view.Readiness[0].Armed },
 		func() bool { return true }))
 }
+
+func TestMigrationReadinessClearPreservesPublishedView(t *testing.T) {
+	first := TargetStagedReadinessState{JobID: 1}
+	duplicate := TargetStagedReadinessState{JobID: 1, Armed: true}
+	survivor := TargetStagedReadinessState{JobID: 2}
+	published := []TargetStagedReadinessState{first, duplicate, survivor}
+
+	require.Equal(t, []TargetStagedReadinessState{survivor}, upsertReadinessCacheWithoutJob(published, 1))
+	require.Equal(t, []TargetStagedReadinessState{first, duplicate, survivor}, published)
+}
