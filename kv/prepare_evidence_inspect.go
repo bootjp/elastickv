@@ -28,7 +28,9 @@ func InspectPrepareEvidence(ctx context.Context, st store.MVCCStore, floor uint6
 	if floor == 0 {
 		scanFloor = ^uint64(0)
 	}
-	for _, prefix := range [][]byte{txnLockPrefixBytes, distribution.MigrationStagedDataScanPrefix()} {
+	// Promotion moves a staged lock to the ordinary namespace. Scan staging
+	// first so a lock promoted during inspection is still seen in one pass.
+	for _, prefix := range [][]byte{distribution.MigrationStagedDataScanPrefix(), txnLockPrefixBytes} {
 		unproven, err = unprovenPrepareEvidenceInPrefix(ctx, st, prefix, scanFloor)
 		if err != nil || unproven {
 			return enabled, unproven, fencedFloor, err
