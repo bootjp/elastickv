@@ -139,6 +139,33 @@ func (s *ShardStore) ensureReadWatermark(ctx context.Context, g *ShardGroup, ts 
 	return nil
 }
 
+// ReadWatermarkAdvanceEnabled reports whether this node opted into the
+// replicated watermark entry. Every peer must support it before enablement.
+func (s *ShardStore) ReadWatermarkAdvanceEnabled() bool {
+	return s.readWatermarkAdvance
+}
+
+var ErrReadWatermarkAdvanceRequired = errors.New("cross-group snapshot requires readWatermarkAdvance on every peer")
+
+func (s *ShardStore) fenceReadSnapshotGroups(ctx context.Context, groups map[uint64]struct{}, ts uint64) error {
+	if len(groups) <= 1 {
+		return nil
+	}
+	if !s.ReadWatermarkAdvanceEnabled() {
+		return ErrReadWatermarkAdvanceRequired
+	}
+	for groupID := range groups {
+		group := s.groups[groupID]
+		if group != nil && group.Store != nil && group.Store.LastCommitTS() >= ts {
+			continue
+		}
+		if _, err := s.AdvanceReadWatermarkForGroup(ctx, groupID, ts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AdvanceReadWatermarkForGroup always proposes an explicit watermark advance
 // to groupID and waits until the proposal's commit index is applied locally.
 // It is intended for startup/control protocols that must establish an exact

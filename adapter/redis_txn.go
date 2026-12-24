@@ -522,6 +522,9 @@ func (r *RedisServer) transactionReadFenceProxyKey(queue []redcon.Command, targe
 
 func (r *RedisServer) ownerReadFenceProxyKey(owner []byte, targets []kv.ReadFenceTarget) ([]byte, bool, error) {
 	if len(targets) > 1 && len(owner) != 0 {
+		if shards, ok := r.store.(*kv.ShardStore); ok && !shards.ReadWatermarkAdvanceEnabled() {
+			return nil, false, kv.ErrReadWatermarkAdvanceRequired
+		}
 		return owner, !r.coordinator.IsLeaderForKey(owner), nil
 	}
 	return r.readFenceProxyKeyForTargets(targets)
@@ -3534,8 +3537,11 @@ func (r *RedisServer) beginTargetReadSnapshot(ctx context.Context, targets []kv.
 		if !request.MatchesStore(r.store) {
 			return kv.ReadTimestamp{}, kv.ErrReadSnapshotScope
 		}
-		snapshot, err := request.LatestTargets(ctx, label, targets)
+		snapshot, err := request.LatestStableTargets(ctx, label, targets)
 		return snapshot.TransactionTimestamp(), err
+	}
+	if _, sharded := r.store.(*kv.ShardStore); sharded && len(targets) > 1 {
+		return kv.ReadTimestamp{}, kv.ErrReadSnapshotScope
 	}
 	// Physical read-fence targets (including legacy wide columns) cannot be
 	// replaced by their logical key's group. Fence exactly the carried groups.

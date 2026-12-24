@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	flags.SplitMigrationTokenFile = path
 	_, auth, err := configureAdminService(flags, false, adapter.NodeIdentity{}, nil, nil)
 	require.NoError(t, err)
-	migration := bootstrapE2EMigrationConfig{flags: flags, auth: auth, token: token}
+	migration := bootstrapE2EMigrationConfig{flags: flags, auth: auth, token: token, readWatermarkAdvance: true}
 	groupIDs := []uint64{1, 2}
 	endpoints, listeners := allocateBootstrapE2EMultiGroupEndpoints(t, 3, groupIDs)
 	groupPeers := bootstrapGroupPeersArg(endpoints, groupIDs)
@@ -202,6 +203,33 @@ func assertBootstrapSplitRedisAfterMove(t *testing.T, nodes []*bootstrapE2ENode,
 	_, err = tx.Exec(incrCtx)
 	require.NoError(t, err, "Redis EXEC with INCR after migration")
 	require.EqualValues(t, 42, incr.Val())
+	assertConcurrentBootstrapSplitRedisAppends(t, clients[catalogLeader], clients[target], fresh)
+}
+
+func assertConcurrentBootstrapSplitRedisAppends(t *testing.T, entry, owner *redis.Client, key string) {
+	t.Helper()
+	var lengths [2]int64
+	var work errgroup.Group
+	start := make(chan struct{})
+	for i, client := range []*redis.Client{entry, owner} {
+		work.Go(func() error {
+			<-start
+			ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+			defer cancel()
+			tx := client.TxPipeline()
+			appendOp := tx.RPush(ctx, key, fmt.Sprintf("concurrent-%d", i))
+			if _, err := tx.Exec(ctx); err != nil {
+				return err
+			}
+			lengths[i] = appendOp.Val()
+			return nil
+		})
+	}
+	close(start)
+	require.NoError(t, work.Wait())
+	require.ElementsMatch(t, []int64{2, 3}, lengths[:])
+	require.ElementsMatch(t, []string{"created-after-split", "concurrent-0", "concurrent-1"},
+		bootstrapSplitRedisRange(t, entry, key))
 }
 
 func bootstrapSplitRedisRange(t *testing.T, client *redis.Client, key string) []string {

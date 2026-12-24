@@ -399,6 +399,16 @@ func (r *ReadRequest) validateRangeScope(s ReadSnapshot, start, end []byte, grou
 
 // LatestTargets preserves physical group identity for legacy wide columns.
 func (r *ReadRequest) LatestTargets(ctx context.Context, label string, targets []ReadFenceTarget) (ReadSnapshot, error) {
+	return r.latestTargets(ctx, label, targets, false)
+}
+
+// LatestStableTargets makes a common timestamp safe for reads on all covered
+// groups before issuing the snapshot. Only server-derived floors are used.
+func (r *ReadRequest) LatestStableTargets(ctx context.Context, label string, targets []ReadFenceTarget) (ReadSnapshot, error) {
+	return r.latestTargets(ctx, label, targets, true)
+}
+
+func (r *ReadRequest) latestTargets(ctx context.Context, label string, targets []ReadFenceTarget, stable bool) (ReadSnapshot, error) {
 	if len(targets) == 0 {
 		return r.Latest(ctx, label)
 	}
@@ -417,12 +427,12 @@ func (r *ReadRequest) LatestTargets(ctx context.Context, label string, targets [
 	if err := r.validate(ctx); err != nil {
 		return ReadSnapshot{}, err
 	}
-	return r.latestTargetsLocked(ctx, label, targets, reader)
+	return r.latestTargetsLocked(ctx, label, targets, reader, stable)
 }
 
 func (r *ReadRequest) latestTargetsLocked(ctx context.Context, label string, targets []ReadFenceTarget, reader interface {
 	GroupCommittedTimestampFloor(context.Context, uint64) (uint64, error)
-}) (ReadSnapshot, error) {
+}, stable bool) (ReadSnapshot, error) {
 	var keys [][]byte
 	var physical []ReadFenceTarget
 	for _, target := range targets {
@@ -453,7 +463,20 @@ func (r *ReadRequest) latestTargetsLocked(ctx context.Context, label string, tar
 		}
 		global = len(scopeKeys) == 0
 	}
-	stamp, err := r.bindAppliedBoundary(ctx, label, max(ts, 1))
+	return r.bindTargetSnapshot(ctx, label, max(ts, 1), scopeKeys, groups, global, stable)
+}
+
+func (r *ReadRequest) bindTargetSnapshot(ctx context.Context, label string, ts uint64,
+	scopeKeys [][]byte, groups map[uint64]struct{}, global, stable bool,
+) (ReadSnapshot, error) {
+	if stable {
+		if shards, ok := r.st.(*ShardStore); ok {
+			if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
+				return ReadSnapshot{}, err
+			}
+		}
+	}
+	stamp, err := r.bindAppliedBoundary(ctx, label, ts)
 	if err != nil {
 		return ReadSnapshot{}, err
 	}

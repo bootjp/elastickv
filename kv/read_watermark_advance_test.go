@@ -441,3 +441,45 @@ func TestApplyWatermarkAdvanceRaisesCeilingBeforeObserving(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, next, ts)
 }
+
+func TestStableSnapshotFencesGroupsBelowRemoteFloor(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newTwoGroupReadFixture(t)
+	require.NoError(t, f.onePhase(t, 1, 5, 10, "a-k", "old"))
+	require.NoError(t, f.onePhase(t, 2, 5, 15, "b-k", "other"))
+
+	groups := map[uint64]struct{}{1: {}, 2: {}}
+	const remoteFloor = uint64(30)
+	require.Less(t, f.shards.LastCommitTS(), remoteFloor)
+	f.shards.readWatermarkAdvance = false
+	require.ErrorIs(t, f.shards.fenceReadSnapshotGroups(ctx, groups, remoteFloor), ErrReadWatermarkAdvanceRequired)
+	require.Equal(t, uint64(15), f.shards.LastCommitTS())
+
+	f.shards.WithReadWatermarkAdvance()
+	require.NoError(t, f.shards.fenceReadSnapshotGroups(ctx, groups, remoteFloor))
+	for id := range groups {
+		require.Equal(t, remoteFloor, f.stores[id].LastCommitTS())
+	}
+	require.ErrorIs(t, f.onePhase(t, 1, 10, 20, "a-k", "late"), store.ErrWriteConflict)
+	got, err := f.shards.GetAt(ctx, []byte("a-k"), remoteFloor)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
+}
+
+func BenchmarkStableSnapshotAtAppliedWatermarks(b *testing.B) {
+	ctx := b.Context()
+	first, second := store.NewMVCCStore(), store.NewMVCCStore()
+	b.Cleanup(func() { _ = first.Close(); _ = second.Close() })
+	const ts = 30
+	require.NoError(b, first.PutAt(ctx, []byte("a"), []byte("x"), ts, 0))
+	require.NoError(b, second.PutAt(ctx, []byte("b"), []byte("x"), ts, 0))
+	shards := NewShardStore(nil, map[uint64]*ShardGroup{1: {Store: first}, 2: {Store: second}}).WithReadWatermarkAdvance()
+	groups := map[uint64]struct{}{1: {}, 2: {}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -542,10 +542,15 @@ func TestRedisExecProxyRouteSeparatesListOwnerFromCompatibilityFences(t *testing
 			return 1
 		},
 	}
-	server := &RedisServer{store: &kv.ShardStore{}, coordinator: coord}
+	shards := &kv.ShardStore{}
+	server := &RedisServer{store: shards, coordinator: coord}
 	targets := []kv.ReadFenceTarget{{Key: sourceRoute}, {Key: destinationRoute}}
 	destinationWrite := redcon.Command{Args: [][]byte{[]byte(cmdRPush), destination, []byte("value")}}
 	sourceRead := redcon.Command{Args: [][]byte{[]byte(cmdLRange), source, []byte("0"), []byte("-1")}}
+
+	_, _, err := server.transactionReadFenceProxyKey([]redcon.Command{destinationWrite}, targets)
+	require.ErrorIs(t, err, kv.ErrReadWatermarkAdvanceRequired)
+	shards.WithReadWatermarkAdvance()
 
 	key, proxy, err := server.transactionReadFenceProxyKey([]redcon.Command{destinationWrite}, targets)
 	require.NoError(t, err)

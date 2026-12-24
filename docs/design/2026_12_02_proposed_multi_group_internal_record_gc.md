@@ -81,4 +81,11 @@ absence when ownership evidence matches the current route and bounded probes
 find no committed rows, locks, or intents at the transaction's read timestamp.
 An inconclusive probe preserves the cutover rejection.
 
+Enable `--readWatermarkAdvance` on every peer before serving Redis requests
+that read across the logical owner and compatibility groups. The Redis
+snapshot raises each lagging group's applied watermark to the shared read
+timestamp before reading. This prevents a late one-phase write below that
+timestamp from escaping OCC. Peers without the watermark entry must be
+upgraded before enabling it.
+
 The runner builds a test-only overlay with an eight-second MVCC retention window and records physical deletions after the Pebble batch commits. The CI matrix archives the Jepsen history and server logs for each topology.

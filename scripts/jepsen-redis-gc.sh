@@ -48,7 +48,7 @@ for n in 1 2 3; do
   if [[ "$topology" == multi ]]; then
     topology_args=(--raftGroups "1=127.0.0.1:2710$n,2=127.0.0.1:2720$n"
                    --raftGroupPeers "$peers" --shardRanges ':=1'
-                   --splitMigrationTokenFile "$work/token" --splitMigrationPeerAuthEnforced)
+                   --splitMigrationTokenFile "$work/token" --splitMigrationPeerAuthEnforced --readWatermarkAdvance)
   else
     topology_args=(--raftBootstrapMembers "$bootstrap")
   fi
