@@ -15,6 +15,7 @@ type ScanReader interface {
 // ScanView exposes forward and reverse scans over the same store state.
 type ScanView interface {
 	ScanReader
+	ScanKeysAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error)
 	ScanReverseAt(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*KVPair, error)
 }
 
@@ -25,14 +26,21 @@ type ScanViewProvider interface {
 	WithScanView(ctx context.Context, read func(ScanView) error) error
 }
 
-type scanViewFunc func(context.Context, []byte, []byte, int, uint64, bool, bool) ([]*KVPair, error)
-
-func (scan scanViewFunc) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error) {
-	return scan(ctx, start, end, limit, ts, false, false)
+type scanReadView struct {
+	scan     func(context.Context, []byte, []byte, int, uint64, bool, bool) ([]*KVPair, error)
+	scanKeys func(context.Context, []byte, []byte, int, uint64) ([][]byte, error)
 }
 
-func (scan scanViewFunc) ScanReverseAt(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*KVPair, error) {
-	return scan(ctx, start, end, limit, ts, true, keysOnly)
+func (view scanReadView) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error) {
+	return view.scan(ctx, start, end, limit, ts, false, false)
+}
+
+func (view scanReadView) ScanKeysAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error) {
+	return view.scanKeys(ctx, start, end, limit, ts)
+}
+
+func (view scanReadView) ScanReverseAt(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*KVPair, error) {
+	return view.scan(ctx, start, end, limit, ts, true, keysOnly)
 }
 
 func (s *pebbleStore) WithScanView(ctx context.Context, read func(ScanView) error) error {
@@ -53,9 +61,19 @@ func (s *pebbleStore) WithScanView(ctx context.Context, read func(ScanView) erro
 	snapshot := s.db.NewSnapshot()
 	defer snapshot.Close()
 	minRetainedTS := s.effectiveMinRetainedTS()
-	return read(scanViewFunc(func(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
+	scan := func(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
 		return s.scanOrderedPageFromReader(ctx, snapshot, start, end, limit, ts, minRetainedTS, reverse, keysOnly)
-	}))
+	}
+	return read(scanReadView{
+		scan: scan,
+		scanKeys: func(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error) {
+			rows, err := scan(ctx, start, end, limit, ts, false, true)
+			if err != nil {
+				return nil, err
+			}
+			return scanRowKeys(rows), nil
+		},
+	})
 }
 
 func (s *pebbleStore) scanOrderedPageFromReader(ctx context.Context, reader pebble.Reader, start, end []byte, limit int, ts, minRetainedTS uint64, reverse, keysOnly bool) ([]*KVPair, error) {
@@ -86,10 +104,13 @@ func (s *mvccStore) WithScanView(ctx context.Context, read func(ScanView) error)
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
-	return read(scanViewFunc(func(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
-		if reverse {
-			return s.reverseScanAtReadLocked(ctx, start, end, limit, ts, keysOnly)
-		}
-		return s.scanAtReadLocked(ctx, start, end, limit, ts)
-	}))
+	return read(scanReadView{
+		scan: func(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
+			if reverse {
+				return s.reverseScanAtReadLocked(ctx, start, end, limit, ts, keysOnly)
+			}
+			return s.scanAtReadLocked(ctx, start, end, limit, ts)
+		},
+		scanKeys: s.scanKeysAtReadLocked,
+	})
 }

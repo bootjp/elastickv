@@ -1740,11 +1740,15 @@ func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, 
 	if err != nil {
 		return nil, err
 	}
+	return scanRowKeys(rows), nil
+}
+
+func scanRowKeys(rows []*KVPair) [][]byte {
 	keys := make([][]byte, len(rows))
 	for i, row := range rows {
 		keys[i] = row.Key
 	}
-	return keys, nil
+	return keys
 }
 
 func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {

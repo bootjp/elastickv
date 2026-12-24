@@ -560,6 +560,10 @@ func (s *mvccStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, li
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.scanKeysAtReadLocked(ctx, start, end, limit, ts)
+}
+
+func (s *mvccStore) scanKeysAtReadLocked(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
