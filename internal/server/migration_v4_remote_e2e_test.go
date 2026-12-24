@@ -22,6 +22,7 @@ import (
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,10 +97,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	redisIngressCatalog := distribution.NewCatalogStore(nodes[0].runtime.Store)
-	nodes[0].eg.Go(func() error {
-		return runDistributionCatalogWatcher(nodes[0].ctx, redisIngressCatalog, routes[0])
-	})
+	startV4RedisCatalogWatcher(nodes[0], routes[0])
 	redisClients := bootstrapNetworkRedisClients(t, nodes)
 	const redisList = "v4-moved-list"
 	require.NoError(t, redisClients[leader].RPush(ctx, redisList, "first", "second").Err(), "seed Redis list through the protected source")
@@ -177,6 +175,55 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, targetSpec.ID)
 	})
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[0], routes[0], redisClients[nodes[0]], remoteTarget, redisList)
+	restartIndex := remoteTarget.Engine.Status().AppliedIndex
+	require.Eventually(t, func() bool { return remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex },
+		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
+	multiEnablementStop(t, nodes[:1])
+	remoteTarget.Close()
+
+	identity := identities[0]
+	targetStore, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, targetSpec,
+		noderuntime.GroupDataDir(targetBase, identity.id, targetSpec.ID, false), targetConfig)
+	require.NoError(t, err)
+	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore)
+	active = append(active, reopened)
+	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedRoutes, redisList, restartIndex)
+}
+
+func startV4RedisCatalogWatcher(node *multiEnablementProcess, routes *distribution.Engine) {
+	catalog := distribution.NewCatalogStore(node.runtime.Store)
+	node.eg.Go(func() error {
+		return runDistributionCatalogWatcher(node.ctx, catalog, routes)
+	})
+}
+
+func assertProtectedV4RedisRecoveredList(
+	t *testing.T,
+	ctx context.Context,
+	node *multiEnablementProcess,
+	target *clusterbootstrap.GroupRuntime,
+	routes *distribution.Engine,
+	key string,
+	restartIndex uint64,
+) {
+	t.Helper()
+	require.NotNil(t, target)
+	require.Eventually(t, func() bool { return node.runtime.PublicReady() && target.PublicReady() },
+		enablementE2EWait, 20*time.Millisecond, "both local replicas reopen with protected policy")
+	require.GreaterOrEqual(t, target.Engine.Status().AppliedIndex, restartIndex)
+	for _, runtime := range []*clusterbootstrap.GroupRuntime{node.runtime, target} {
+		active, err := kv.CommitTSFenceEnabled(ctx, runtime.Store)
+		require.NoError(t, err)
+		require.True(t, active, "commit timestamp fence recovered in group %d", runtime.Spec.ID)
+	}
+	startV4RedisCatalogWatcher(node, routes)
+	clients := bootstrapNetworkRedisClients(t, []*multiEnablementProcess{node})
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		require.True(collect, protectedV4RedisListPromoted(routes, key, target.Spec.ID))
+		values, err := clients[node].LRange(ctx, key, 0, -1).Result()
+		require.NoError(collect, err)
+		require.Equal(collect, []string{"first", "second", "after"}, values)
+	}, enablementE2EWait, 50*time.Millisecond)
 }
 
 func protectedV4RedisListPromoted(routes *distribution.Engine, key string, group uint64) bool {
@@ -223,21 +270,71 @@ func assertProtectedV4RedisPromotedList(
 	require.NoError(t, err)
 	require.Positive(t, ttl)
 	require.LessOrEqual(t, ttl, 5*time.Minute)
-	assertProtectedV4RedisGenerationItem(t, ctx, routes, target, redisList)
+	assertProtectedV4RedisGenerationItem(t, ctx, routes, target, redisList, 2, "after")
+	const newList = "v4-new-list"
+	assertProtectedV4RedisNewList(t, ctx, client, newList)
+	assertProtectedV4RedisGenerationItem(t, ctx, routes, target, newList, 0, "created")
+	assertProtectedV4RedisConcurrentList(t, ctx, client)
 }
 
-func assertProtectedV4RedisGenerationItem(t *testing.T, ctx context.Context, routes *distribution.Engine, target *clusterbootstrap.GroupRuntime, redisList string) {
+func assertProtectedV4RedisNewList(t *testing.T, ctx context.Context, client *redis.Client, newList string) {
+	t.Helper()
+	tx := client.TxPipeline()
+	length := tx.RPush(ctx, newList, "created")
+	_, err := tx.Exec(ctx)
+	require.NoError(t, err, "create a new list on the promoted generation")
+	require.Equal(t, int64(1), length.Val())
+
+	got, err := client.LRange(ctx, newList, 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{"created"}, got)
+}
+
+func assertProtectedV4RedisConcurrentList(t *testing.T, ctx context.Context, client *redis.Client) {
+	t.Helper()
+	const list = "v4-concurrent-list"
+	values := []string{"one", "two", "three", "four"}
+	lengths := make([]int64, len(values))
+	ready := make(chan struct{}, len(values))
+	start := make(chan struct{})
+	group, runCtx := errgroup.WithContext(ctx)
+	for i, value := range values {
+		group.Go(func() error {
+			ready <- struct{}{}
+			<-start
+			tx := client.TxPipeline()
+			length := tx.RPush(runCtx, list, value)
+			_, err := tx.Exec(runCtx)
+			lengths[i] = length.Val()
+			return errors.Wrapf(err, "append %q in a concurrent EXEC", value)
+		})
+	}
+	for range values {
+		<-ready
+	}
+	close(start)
+	require.NoError(t, group.Wait())
+	require.ElementsMatch(t, []int64{1, 2, 3, 4}, lengths)
+	got, err := client.LRange(ctx, list, 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, got, len(values))
+	for i, value := range values {
+		require.Equal(t, value, got[lengths[i]-1])
+	}
+}
+
+func assertProtectedV4RedisGenerationItem(t *testing.T, ctx context.Context, routes *distribution.Engine, target *clusterbootstrap.GroupRuntime, redisList string, sequence int64, want string) {
 	t.Helper()
 	route, ok := routes.GetRoute([]byte(redisList))
 	require.True(t, ok)
-	item := store.ListItemKey([]byte(redisList), 2)
+	item := store.ListItemKey([]byte(redisList), sequence)
 	binding, err := kv.AppliedGenerationLookup(migrationwire.Codec{})(ctx, target.Store, target.Spec.ID,
 		route.RouteID, item, append(bytes.Clone(item), 0))
 	require.NoError(t, err)
 	targetMeta := testutil.RequireType[store.RaftControlMetadataStore](t, target.Store)
 	record, err := binding.GetAt(ctx, targetMeta, item, target.Store.LastCommitTS())
 	require.NoError(t, err, "read appended item directly from promoted generation")
-	require.Equal(t, []byte("after"), record.Value)
+	require.Equal(t, []byte(want), record.Value)
 }
 
 func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionClient,
