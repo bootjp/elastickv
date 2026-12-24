@@ -33,7 +33,7 @@ func (s *ShardStore) retiredLegacyReadAbsent(ctx context.Context, source distrib
 		return false
 	}
 	fence, ready := leaseReadFenceStart(engine)
-	if !ready || !fence.present || !legacyAbsenceLeaseApplied(ctx, g) {
+	if !ready || !fence.present || !waitForAppliedLeaseRead(ctx, g) {
 		return false
 	}
 	return probe.ProbeMigrationServing(func(view store.MigrationServingState) bool {
@@ -47,7 +47,7 @@ func validLegacyAbsenceSnapshot(ts, version uint64) bool {
 	return ts > 0 && ts < math.MaxUint64 && version > 0
 }
 
-func legacyAbsenceLeaseApplied(ctx context.Context, g *ShardGroup) bool {
+func waitForAppliedLeaseRead(ctx context.Context, g *ShardGroup) bool {
 	idx, err := groupLeaseRead(ctx, g, nil)
 	return err == nil && idx != 0 && waitForLocalAppliedIndex(ctx, g, idx) == nil
 }

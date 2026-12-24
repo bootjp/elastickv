@@ -224,6 +224,21 @@ func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStor
 	return record, nil
 }
 
+// PointAbsent reports an exact miss from a verified generation reader.
+// Failure to open the generation is a read error, even if metadata is missing.
+func (b GenerationBinding) PointAbsent(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (bool, error) {
+	var absent bool
+	err := b.read(ctx, st, func(reader GenerationReader) error {
+		_, err := reader.GetAt(key, ts)
+		if errors.Is(err, ErrKeyNotFound) {
+			absent = true
+			return nil
+		}
+		return err
+	})
+	return absent && err == nil, err
+}
+
 // GetAtWithLegacyFallback is available only when the caller has verified a
 // distinct, ordinary legacy route on this same store. The generation and
 // possible legacy head are read from the same pinned snapshot. A legacy

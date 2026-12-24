@@ -558,6 +558,10 @@ func (s *ShardStore) routeMissStopsPointFallback(ctx context.Context, routes []d
 	if routeIndex != 0 || len(routes) < 2 {
 		return false, nil
 	}
+	absent, err := s.generationProvesSourcePointAbsent(ctx, route, routes[1], key, ts, readRouteVersion)
+	if err != nil || absent {
+		return absent, err
+	}
 	return s.routeHasLatestVersionVisibleAt(ctx, route, key, ts, readRouteVersion)
 }
 
