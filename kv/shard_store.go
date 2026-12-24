@@ -6950,7 +6950,13 @@ func (s *ShardStore) AuthoritativeGroupCommittedTimestampFloor(ctx context.Conte
 	if s == nil || groupID == 0 {
 		return 0, errors.WithStack(ErrTSOCommitFloorUnavailable)
 	}
-	return s.authoritativeGroupLastCommitTS(ctx, groupID, s.groups[groupID])
+	group := s.groups[groupID]
+	if engineForGroup(group) == nil {
+		return s.authoritativeGroupLastCommitTS(ctx, groupID, group)
+	}
+	return admittedOperation(ctx, s.operationAdmission, groupID, AdmissionData, func(owned context.Context) (uint64, error) {
+		return s.authoritativeGroupLastCommitTS(owned, groupID, group)
+	})
 }
 
 func (s *ShardStore) parallelCommittedTimestampFloor(ctx context.Context, ids []uint64) (uint64, error) {

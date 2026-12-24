@@ -399,3 +399,35 @@ func TestDynamoTableScanFenceUsesPointRoute(t *testing.T) {
 		request.Close()
 	}
 }
+
+func TestAuthoritativeGroupFloorAdmitsLocalLeaderRead(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const groupID = 2
+	type floorAdmissionContextKey struct{}
+	st := store.NewMVCCStore()
+	require.NoError(t, st.PutAt(ctx, []byte("local"), []byte("v"), 88, 0))
+	engine := &recordingTSOEngine{
+		state: raftengine.StateLeader,
+		readIndex: func(ctx context.Context) (uint64, error) {
+			require.Equal(t, uint64(groupID), ctx.Value(floorAdmissionContextKey{}))
+			return 0, nil
+		},
+	}
+	shards := NewShardStore(nil, map[uint64]*ShardGroup{groupID: {Engine: engine, Store: st}})
+	t.Cleanup(func() { require.NoError(t, shards.Close()) })
+	finished := false
+	shards.SetOperationAdmission(func(ctx context.Context, id uint64, purpose AdmissionPurpose) (context.Context, func(error) error, error) {
+		require.Equal(t, uint64(groupID), id)
+		require.Equal(t, AdmissionData, purpose)
+		return context.WithValue(ctx, floorAdmissionContextKey{}, id), func(err error) error {
+			finished = true
+			return err
+		}, nil
+	})
+
+	floor, err := shards.AuthoritativeGroupCommittedTimestampFloor(ctx, groupID)
+	require.NoError(t, err)
+	require.Equal(t, uint64(88), floor)
+	require.True(t, finished)
+}
