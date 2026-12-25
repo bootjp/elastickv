@@ -345,6 +345,14 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.Equal(t, "updated", string(value))
 	checkPromotedNamespaceScan(t, shards, route, owner.version)
 	checkPromotedHashPrefixScan(t, shards, st)
+	// A generation scan cannot race a late two-phase resolution. The
+	// promoted owner admits only generation-backed single-phase writes.
+	for _, phase := range []pb.Phase{pb.Phase_PREPARE, pb.Phase_COMMIT} {
+		late := prepareRequest(30, 40, "key", "key")
+		late.Phase = phase
+		late.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
+		require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, late), ErrRouteCutoverPending)
+	}
 	checkGenerationOnePhase(t, f, g, route, owner.version)
 	checkLegacyGenerationKeysProxy(t, shards, g, route)
 	checkV4PublishedSourceNonOwner(t, st, shards, g, route, d)

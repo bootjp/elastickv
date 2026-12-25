@@ -495,11 +495,11 @@ func TestLatestStableTargetsFencesBeforeIssuingSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "before", string(before))
 
-	coord := NewShardedCoordinator(f.shards.engine, f.groups, 2, NewHLC(), f.shards)
-	_, err = coord.dispatchMultiShardTxn(t.Context(), 10, 20, 0, []byte("b-primary"), map[uint64][]*pb.Mutation{
-		1: {{Op: pb.Op_PUT, Key: item, Value: []byte("late")}},
-		2: {{Op: pb.Op_PUT, Key: []byte("b-primary"), Value: []byte("primary")}},
-	}, []uint64{2, 1}, nil, 0, nil)
+	// Send the late PREPARE directly to the group advanced from 10 to 30.
+	// The other group already had a watermark of 30 and could reject it first.
+	_, err = f.groups[1].Txn.Commit(t.Context(), []*pb.Request{
+		prepareRequest(10, 20, "b-primary", string(item)),
+	})
 	require.ErrorIs(t, err, store.ErrWriteConflict)
 
 	lateRawRequests := []*pb.Request{

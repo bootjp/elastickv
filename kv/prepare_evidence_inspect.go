@@ -27,6 +27,10 @@ func InspectPrepareEvidence(ctx context.Context, st store.MVCCStore, floor uint6
 			}
 		}()
 	}
+	return inspectPrepareEvidenceAtFloor(ctx, st, floor)
+}
+
+func inspectPrepareEvidenceAtFloor(ctx context.Context, st store.MVCCStore, floor uint64) (enabled, unproven bool, fencedFloor uint64, err error) {
 	enabled, err = PrepareEvidenceEnabled(ctx, st)
 	if err != nil {
 		return false, false, 0, err

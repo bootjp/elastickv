@@ -79,6 +79,11 @@ func (i *Internal) proposeV4Ownership(ctx context.Context, meta store.RaftContro
 			return err
 		}
 	}
+	return submitV4Ownership(ctx, proposer, command)
+}
+
+func submitV4Ownership(ctx context.Context, proposer raftengine.TermFencedProposer, command kv.V4OwnershipCommand) error {
+	term := command.Term
 	raw, err := kv.MarshalV4Ownership(command)
 	if err != nil {
 		return errors.WithStack(err)

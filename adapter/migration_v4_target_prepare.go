@@ -32,6 +32,12 @@ func (i *Internal) PrepareV4MigrationTarget(ctx context.Context, c kv.V4TargetPr
 			receipt = kv.V4TargetPreparation{}
 		}
 	}()
+	return i.prepareAdmittedV4Target(ctx, st, proposer, c)
+}
+
+func (i *Internal) prepareAdmittedV4Target(ctx context.Context, st v4HistoryStore, proposer raftengine.TermFencedProposer, c kv.V4TargetPrepareCommand) (kv.V4TargetPreparation, error) {
+	var receipt kv.V4TargetPreparation
+	var err error
 	c.Term, err = i.v4ParticipantReadTerm(ctx)
 	if err != nil {
 		return receipt, err

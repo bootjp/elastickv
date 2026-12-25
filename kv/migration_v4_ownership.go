@@ -44,11 +44,16 @@ func (c V4OwnershipCommand) valid() bool {
 	}
 	d := c.Decision
 	if c.Abort != nil {
-		return !c.ReleaseHistory && !c.InheritRedisFenceFloor && d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
-			c.Abort.Version > c.Abort.Cut.Version && c.matchesParticipant(c.Abort.Cut)
+		return c.validAbort()
 	}
 	return d.CommitVersion > d.Cut.Version && c.matchesParticipant(d.Cut) &&
 		(!c.InheritRedisFenceFloor || c.Witness.Group == d.Cut.TargetGroup)
+}
+
+func (c V4OwnershipCommand) validAbort() bool {
+	d := c.Decision
+	return !c.ReleaseHistory && !c.InheritRedisFenceFloor && d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
+		c.Abort.Version > c.Abort.Cut.Version && c.matchesParticipant(c.Abort.Cut)
 }
 
 func (c V4OwnershipCommand) matchesParticipant(cut distribution.MigrationCut) bool {

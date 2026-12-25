@@ -153,7 +153,13 @@ func TestMultiGroupPrepareRejectsCommitBelowSecondaryReadWatermark(t *testing.T)
 		1: {{Op: pb.Op_PUT, Key: []byte("a-k"), Value: []byte("primary")}},
 		2: {{Op: pb.Op_PUT, Key: []byte("b-k"), Value: []byte("secondary")}},
 	}
-	_, err = coord.dispatchMultiShardTxn(ctx, 10, 20, 0, []byte("a-k"), grouped, []uint64{1, 2}, nil, 0, nil)
+	_, err = coord.dispatchMultiShardTxn(ctx, &multiShardTxn{
+		startTS:    10,
+		commitTS:   20,
+		primaryKey: []byte("a-k"),
+		grouped:    grouped,
+		gids:       []uint64{1, 2},
+	})
 	require.ErrorIs(t, err, store.ErrWriteConflict)
 	for gid, key := range map[uint64]string{1: "a-k", 2: "b-k"} {
 		_, err = f.stores[gid].GetAt(ctx, []byte(key), ^uint64(0))

@@ -14,6 +14,7 @@ type ScanReader interface {
 
 // ScanView exposes forward and reverse scans over the same store state.
 type ScanView interface {
+	ExportVersions(context.Context, ExportVersionsOptions) (ExportVersionsResult, error)
 	ScanReader
 	ScanKeysAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error)
 	ScanPhysicalAt(ctx context.Context, start, end []byte, visibleLimit, physicalLimit int, ts uint64, reverse bool) ([]*KVPair, bool, error)
@@ -35,7 +36,12 @@ func (s *pebbleStore) SnapshotReadGeneration() (uint64, bool) {
 	return generation, generation%2 == 0
 }
 
+func (view scanReadView) ExportVersions(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+	return view.export(ctx, opts)
+}
+
 type scanReadView struct {
+	export       func(context.Context, ExportVersionsOptions) (ExportVersionsResult, error)
 	scan         func(context.Context, []byte, []byte, int, uint64, bool, bool) ([]*KVPair, error)
 	scanPhysical func(context.Context, []byte, []byte, int, int, uint64, bool) ([]*KVPair, bool, error)
 	scanKeys     func(context.Context, []byte, []byte, int, uint64) ([][]byte, error)
@@ -80,6 +86,12 @@ func (s *pebbleStore) WithScanView(ctx context.Context, read func(ScanView) erro
 	}
 	return read(scanReadView{
 		scan: scan,
+		export: func(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+			if err := s.checkMVCCReclamationScan(ctx, opts.StartKey, opts.EndKey); err != nil {
+				return ExportVersionsResult{}, err
+			}
+			return s.exportVersionsFromReader(ctx, snapshot, opts, minRetainedTS)
+		},
 		scanPhysical: func(ctx context.Context, start, end []byte, visibleLimit, physicalLimit int, ts uint64, reverse bool) ([]*KVPair, bool, error) {
 			return s.scanPhysicalPageFromReader(ctx, snapshot, pebbleScanOptions{
 				start: start, end: end, limit: visibleLimit, workLimit: physicalLimit, readTS: ts, reverse: reverse,
@@ -137,5 +149,6 @@ func (s *mvccStore) WithScanView(ctx context.Context, read func(ScanView) error)
 			return s.scanAtPhysicalLimitReadLocked(ctx, start, end, visibleLimit, physicalLimit, ts)
 		},
 		scanKeys: s.scanKeysAtReadLocked,
+		export:   s.exportVersionsReadLocked,
 	})
 }

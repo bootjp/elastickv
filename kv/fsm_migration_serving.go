@@ -89,6 +89,10 @@ func (f *kvFSM) withMigrationOwnershipEvidence(ctx context.Context, req *pb.Requ
 	if err != nil {
 		return ctx, err
 	}
+	return f.withMigrationFootprintEvidence(ctx, req, view, ranges)
+}
+
+func (f *kvFSM) withMigrationFootprintEvidence(ctx context.Context, req *pb.Request, view store.MigrationServingState, ranges []migrationApplyRange) (context.Context, error) {
 	if !migrationApplyIntersects(view, ranges) {
 		return f.withAppliedCatalogForReplay(ctx, req)
 	}

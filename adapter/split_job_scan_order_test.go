@@ -66,21 +66,25 @@ func TestMigrationScanOrderErrorIsSpecific(t *testing.T) {
 
 func TestSplitPreflightRescansAfterSourceScanOrderChanges(t *testing.T) {
 	_, _, _, job, source := transferPreflightFixture(t)
-	bracket := distribution.MigrationBracket{BracketID: job.BracketProgress[0].BracketID, Family: job.BracketProgress[0].Family, Start: []byte("m"), End: []byte("z")}
-	job.TransferPreflightTS = 10
-	job.TransferPreflightProgress = []distribution.SplitJobBracketProgress{{BracketID: bracket.BracketID, Family: bracket.Family, ExportPhase: distribution.SplitJobExportPhaseBackfill, Cursor: []byte("legacy-cursor")}}
-	pass := splitPreflightPass{source: source, route: distribution.RouteDescriptor{End: []byte("z")}, brackets: []distribution.MigrationBracket{bracket}}
+	plan, err := distribution.PlanSplitPreflight(job.SplitKey, []byte("z"))
+	require.NoError(t, err)
+	job, err = plan.Initialize(job, 10, 0)
+	require.NoError(t, err)
+	job.TransferPreflightProgress[0].Cursor = []byte("legacy-cursor")
+	scan, err := plan.Resume(job)
+	require.NoError(t, err)
+	pass := splitPreflightPass{source: source, route: distribution.RouteDescriptor{End: []byte("z")}}
 	source.exportFn = func(_ context.Context, req *pb.ExportRangeVersionsRequest) (grpc.ServerStreamingClient[pb.ExportRangeVersionsResponse], error) {
 		if len(req.GetCursor()) != 0 {
 			return nil, migrationExportOrderChangedError()
 		}
 		return &splitMigrationStreamStub{responses: []*pb.ExportRangeVersionsResponse{{Done: true}}}, nil
 	}
-	_, err := pass.advance(t.Context(), &job, preflightPageBytes)
+	_, err = pass.advance(t.Context(), scan, preflightPageBytes)
 	require.NoError(t, err)
-	require.Empty(t, job.TransferPreflightProgress[0].Cursor)
-	require.False(t, job.TransferPreflightProgress[0].Done)
-	_, err = pass.advance(t.Context(), &job, preflightPageBytes)
+	require.Empty(t, scan.Checkpoint().TransferPreflightProgress[0].Cursor)
+	require.False(t, scan.Checkpoint().TransferPreflightProgress[0].Done)
+	_, err = pass.advance(t.Context(), scan, preflightPageBytes)
 	require.NoError(t, err)
-	require.True(t, job.TransferPreflightProgress[0].Done)
+	require.True(t, scan.Checkpoint().TransferPreflightProgress[0].Done)
 }

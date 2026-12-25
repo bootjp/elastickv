@@ -3,7 +3,7 @@ package adapter
 import (
 	"context"
 
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -20,34 +20,24 @@ type MigrationMembershipGate struct {
 	store   store.MVCCStore
 	enabled bool
 	probe   func(context.Context, string) error
-	next    raftadmin.MembershipChangeInterceptor
+	next    raftmembership.AddHook
 }
 
-func NewMigrationMembershipGate(st store.MVCCStore, enabled bool, probe func(context.Context, string) error, next raftadmin.MembershipChangeInterceptor) *MigrationMembershipGate {
+func NewMigrationMembershipGate(st store.MVCCStore, enabled bool, probe func(context.Context, string) error, next raftmembership.AddHook) *MigrationMembershipGate {
 	return &MigrationMembershipGate{store: st, enabled: enabled, probe: probe, next: next}
 }
 
 func (g *MigrationMembershipGate) PreAddMember(ctx context.Context, id, address string) error {
-	if err := g.check(ctx, address); err != nil {
-		return err
-	}
-	if g.next != nil {
-		return errors.WithStack(g.next.PreAddMember(ctx, id, address))
-	}
-	return nil
+	gate := raftmembership.Gate{Check: g.check, Next: g.next}
+	return errors.WithStack(gate.PreAddMember(ctx, id, address))
 }
 
 func (g *MigrationMembershipGate) PrePromoteMember(ctx context.Context, id, address string) error {
-	if err := g.check(ctx, address); err != nil {
-		return err
-	}
-	if next, ok := g.next.(raftadmin.MembershipPromotionInterceptor); ok {
-		return errors.WithStack(next.PrePromoteMember(ctx, id, address))
-	}
-	return nil
+	gate := raftmembership.Gate{Check: g.check, Next: g.next}
+	return errors.WithStack(gate.PrePromoteMember(ctx, id, address))
 }
 
-func (g *MigrationMembershipGate) check(ctx context.Context, address string) error {
+func (g *MigrationMembershipGate) check(ctx context.Context, _ string, address string) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}

@@ -238,6 +238,10 @@ func (r *ReadRequest) register(stamp ReadTimestamp) ReadSnapshot {
 	return ReadSnapshot{owner: r, timestamp: stamp}
 }
 
+func (s ReadSnapshot) unscoped() bool {
+	return len(s.keys) == 0 && len(s.groups) == 0
+}
+
 func (r *ReadRequest) remember(snapshot ReadSnapshot) {
 	old, exists := r.issued[snapshot.Timestamp()]
 	if !exists {
@@ -257,7 +261,7 @@ func (r *ReadRequest) remember(snapshot ReadSnapshot) {
 	if old.stableTargets {
 		return
 	}
-	if (len(old.keys) == 0 && len(old.groups) == 0) || (len(snapshot.keys) == 0 && len(snapshot.groups) == 0) {
+	if old.unscoped() || snapshot.unscoped() {
 		snapshot.keys = nil
 		snapshot.groups = nil
 		r.issued[snapshot.Timestamp()] = snapshot

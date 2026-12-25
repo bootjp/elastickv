@@ -111,10 +111,7 @@ func (c *ShardedCoordinator) activateCommitTSFenceForGroup(ctx context.Context, 
 		c.commitTSFenceActiveGroups.Store(gid, version)
 		return
 	}
-	payload := EncodeCommitTSFenceActivation()
-	if c.commitTSFenceActivation == prefixCommitTSFenceVersion {
-		payload = EncodePrefixCommitTSFenceActivation()
-	}
+	payload := c.commitTSFencePayload()
 	pctx, cancel := context.WithTimeout(ctx, hlcRenewalProposalTimeout)
 	// The wrap-aware proposer chain, as for HLC lease entries, so the
 	// entry follows the group's Raft envelope cutover.
@@ -169,4 +166,11 @@ func (c *ShardedCoordinator) dispatchRawWithFenceRetry(ctx context.Context, reqs
 
 func (c *ShardedCoordinator) retryableRawVersionGCFailure(reqs *OperationGroup[OP], shape rawDispatchShape, err error, attempt int) bool {
 	return attempt < composed1RetryAttempts && c.engine != nil && isolatedMutationFailure(err) && errors.Is(err, ErrComposed1VersionGCd) && shape.singleRequest() && c.canRetryRawVersionGC(reqs)
+}
+
+func (c *ShardedCoordinator) commitTSFencePayload() []byte {
+	if c.commitTSFenceActivation == prefixCommitTSFenceVersion {
+		return EncodePrefixCommitTSFenceActivation()
+	}
+	return EncodeCommitTSFenceActivation()
 }

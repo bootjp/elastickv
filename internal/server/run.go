@@ -246,14 +246,7 @@ func Run(flags *Flags) error {
 		sqsAdvertisesHTFIFO(), slog.Default())
 	cleanup.Add(leadershipRefusalDeregister)
 	eg, runCtx := errgroup.WithContext(ctx)
-	if bootstrapDomain != nil && flags.consistency.readWatermarkAdvance {
-		shardStore.WithProtectedSnapshotPrepareDrain(bootstrapDomain.Admission.DataReadGeneration)
-		drainCtx := runCtx
-		eg.Go(func() error {
-			shardStore.RunProtectedSnapshotPrepareDrain(drainCtx)
-			return nil
-		})
-	}
+	startProtectedSnapshotDrain(runCtx, eg, bootstrapDomain, shardStore, flags.consistency.readWatermarkAdvance)
 	tsowiring.StartModeReloader(runCtx, eg, flags.tso, tsoWiring)
 	startRaftEngineLifecycleWatchers(runCtx, eg, runtimes)
 	startMVCCActivationWatchers(runCtx, eg, runtimes, shardGroups)
@@ -306,7 +299,7 @@ func Run(flags *Flags) error {
 	autoSplitRuntime := distStartup.autoSplitRuntime
 
 	// Stage 7c §3.1: build the encryption-aware
-	// MembershipChangeInterceptor here where the concrete
+	// membership hook here where the concrete
 	// *kv.ShardedCoordinator and *kv.ShardGroup are available. Returns
 	// nil when encryption is not wired (no StateCache or no default
 	// group), in which case raftadmin.Server skips the pre-step.
@@ -388,4 +381,14 @@ func waitErrgroupAfterStartupFailure(cancel context.CancelFunc, eg *errgroup.Gro
 		return errors.Wrap(joined, "startup failed")
 	}
 	return startupErr
+}
+
+func startProtectedSnapshotDrain(ctx context.Context, eg *errgroup.Group, bootstrapDomain *clusterbootstrap.BootstrapDomain, shardStore *kv.ShardStore, enabled bool) {
+	if bootstrapDomain != nil && enabled {
+		shardStore.WithProtectedSnapshotPrepareDrain(bootstrapDomain.Admission.DataReadGeneration)
+		eg.Go(func() error {
+			shardStore.RunProtectedSnapshotPrepareDrain(ctx)
+			return nil
+		})
+	}
 }

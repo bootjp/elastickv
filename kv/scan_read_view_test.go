@@ -5,6 +5,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -119,9 +120,23 @@ func TestLeaderScanSeesCommitBetweenDataAndLockProbe(t *testing.T) {
 	}
 }
 
+func TestStagedLeaderScanSeesConcurrentCommit(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []concurrentScanKind{scanStagedForward, scanStagedReverse} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			testLeaderScanConcurrentCommit(t, false, pb.Op_PUT, kind)
+			testLeaderScanConcurrentCommit(t, true, pb.Op_PUT, kind)
+			testLeaderScanConcurrentCommit(t, true, pb.Op_DEL, kind)
+		})
+	}
+}
+
 type concurrentScanKind string
 
 const (
+	scanStagedForward   concurrentScanKind = "staged-forward"
+	scanStagedReverse   concurrentScanKind = "staged-reverse"
 	scanForward         concurrentScanKind = "forward"
 	scanFilteredForward concurrentScanKind = "filtered-forward"
 	scanFilteredReverse concurrentScanKind = "filtered-reverse"
@@ -249,6 +264,14 @@ func prepareConcurrentScan(t *testing.T, f *twoGroupReadFixture, primary, second
 func scanDuringCommit(ctx context.Context, shards *ShardStore, key []byte, kind concurrentScanKind) ([]*store.KVPair, error) {
 	end := []byte("b-z")
 	switch kind {
+	case scanStagedForward, scanStagedReverse:
+		route := distribution.Route{Start: []byte("b"), End: []byte("c"), GroupID: 2, StagedVisibilityActive: true, MigrationJobID: 9}
+		g := shards.groups[2]
+		rows, locks, err := shards.readLeaderUnfilteredPage(ctx, g, route, key, end, 10, 30, kind == scanStagedReverse)
+		if err != nil {
+			return nil, err
+		}
+		return shards.resolveScanLocks(ctx, g, route, rows, locks, 30)
 	case scanForward:
 		return shards.ScanAt(ctx, key, end, 10, 30)
 	case scanFilteredForward, scanFilteredReverse:

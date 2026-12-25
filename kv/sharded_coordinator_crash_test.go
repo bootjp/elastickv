@@ -106,11 +106,17 @@ func TestMultiGroupPrimaryDecisionSurvivesProcessKill(t *testing.T) {
 		_, shards, groups, _ := openCrashTestGroups(t, dir, true)
 		groups[1].Txn = killAfterPrimaryCommit{Transactional: groups[1].Txn, marker: filepath.Join(dir, "primary-committed")}
 		coord := NewShardedCoordinator(shards.engine, groups, 1, NewHLC(), shards)
-		_, err := coord.dispatchMultiShardTxn(context.Background(), 10, 20, 0, []byte("b"),
-			map[uint64][]*pb.Mutation{
+		_, err := coord.dispatchMultiShardTxn(context.Background(), &multiShardTxn{
+			startTS:    10,
+			commitTS:   20,
+			primaryKey: []byte("b"),
+			grouped: map[uint64][]*pb.Mutation{
 				1: {{Op: pb.Op_PUT, Key: []byte("b"), Value: []byte("primary")}},
 				2: {{Op: pb.Op_PUT, Key: []byte("x"), Value: []byte("secondary")}},
-			}, []uint64{1, 2}, nil, 0, nil, true)
+			},
+			gids:                   []uint64{1, 2},
+			requireAllParticipants: true,
+		})
 		require.NoError(t, err, "the primary-commit crash hook was not reached")
 		return
 	}

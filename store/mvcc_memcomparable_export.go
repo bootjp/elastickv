@@ -9,7 +9,7 @@ import (
 
 // V2 exports follow logical key order. V1 cursors record the position in a
 // different order and cannot safely be translated into a V2 resume position.
-func (s *pebbleStore) exportMemComparableVersions(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+func (s *pebbleStore) exportMemComparableVersions(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions) (ExportVersionsResult, error) {
 	pos, err := decodeExportCursor(opts.Cursor)
 	if err != nil {
 		return ExportVersionsResult{}, err
@@ -30,7 +30,7 @@ func (s *pebbleStore) exportMemComparableVersions(ctx context.Context, opts Expo
 	if opts.EndKey != nil {
 		upper = s.keys.versionStart(opts.EndKey)
 	}
-	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	iter, err := reader.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
 		return ExportVersionsResult{}, errors.WithStack(err)
 	}

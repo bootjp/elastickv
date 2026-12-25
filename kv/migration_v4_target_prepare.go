@@ -63,9 +63,17 @@ func MarshalV4TargetPrepare(c V4TargetPrepareCommand) ([]byte, error) {
 func (c V4TargetPrepareCommand) valid() bool {
 	if c.Term == 0 || c.Witness.Group != c.Cut.TargetGroup || !v4UndecidedReservation(c.Cut) ||
 		!validV4SourcePreparation(c.Source, c.Cut.JobID) || c.Source.PrepareEntry.Index == 0 ||
-		(c.InheritRedisFenceFloor && (c.Source.RedisFenceFloor == 0 || c.Source.RedisFenceFloor > c.Source.FenceTS)) {
+		!c.validRedisFenceFloor() {
 		return false
 	}
+	return c.matchesSourcePlan()
+}
+
+func (c V4TargetPrepareCommand) validRedisFenceFloor() bool {
+	return !c.InheritRedisFenceFloor || (c.Source.RedisFenceFloor != 0 && c.Source.RedisFenceFloor <= c.Source.FenceTS)
+}
+
+func (c V4TargetPrepareCommand) matchesSourcePlan() bool {
 	digest, err := c.Cut.ReservationDigest()
 	if err != nil || digest != c.Source.Reservation {
 		return false
@@ -186,6 +194,10 @@ func (f *kvFSM) checkV4TargetRetry(ctx context.Context, st v4SourcePrepareStore,
 		hold.Floor != receipt.Hold.Floor || hold.PrepareIndex != receipt.Hold.PrepareIndex {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
+	return f.checkV4TargetRetryCapacity(ctx, st, c, receipt, hold)
+}
+
+func (f *kvFSM) checkV4TargetRetryCapacity(ctx context.Context, st v4SourcePrepareStore, c V4TargetPrepareCommand, receipt V4TargetPreparation, hold store.MVCCHistoryHold) error {
 	guard, err := st.MigrationReadinessForJob(ctx, c.Cut.JobID)
 	if err != nil {
 		return errors.WithStack(err)

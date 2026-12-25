@@ -16,9 +16,9 @@ import (
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
-	internalraftadmin "github.com/bootjp/elastickv/internal/raftadmin"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/internal/serverwiring"
 	"github.com/bootjp/elastickv/internal/tsowiring"
 	"github.com/bootjp/elastickv/keyviz"
@@ -74,7 +74,7 @@ type serversInput struct {
 	// *kv.ShardGroup are still in scope; nil when encryption is not
 	// wired or the cluster is not bootstrapped, in which case
 	// raftadmin.Server skips the pre-step.
-	encryptionConfChangeInterceptor internalraftadmin.MembershipChangeInterceptor
+	encryptionConfChangeInterceptor raftmembership.AddHook
 	// raftID is this node's Raft ID; the FUSE mount falls back to it as
 	// its lease client ID.
 	raftID        string
@@ -286,7 +286,7 @@ type runtimeServerRunner struct {
 	pprofAddress                    string
 	pprofToken                      string
 	metricsRegistry                 *monitoring.Registry
-	encryptionConfChangeInterceptor internalraftadmin.MembershipChangeInterceptor
+	encryptionConfChangeInterceptor raftmembership.AddHook
 
 	// dynamoServer is populated by start() and made available to
 	// prepareAdminFromFlags in this package so the admin listener can

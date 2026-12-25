@@ -6,9 +6,10 @@ import (
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/cockroachdb/errors"
 )
@@ -90,25 +91,23 @@ func migrationOwnershipRefreshOption(groups map[uint64]*kv.ShardGroup, root *clu
 }
 
 func migrationMembershipInterceptor(runtime *clusterbootstrap.GroupRuntime, shards *kv.ShardStore, proposer raftengine.Proposer,
-	token string, next raftadmin.MembershipChangeInterceptor,
-) raftadmin.MembershipChangeInterceptor {
+	token string, next raftmembership.AddHook,
+) raftmembership.AddHook {
 	if runtime == nil {
 		return next
 	}
-	// Dedicated TSO has neither KV migration controls nor an MVCC namespace.
-	if runtime.Spec.ID == 0 {
-		return newPrepareEvidenceMembershipGate(shards, runtime.Spec.ID, next)
-	}
-	// Once every current member advertises V4, only a new binary may become
-	// a member. This closes the race between Redis's peer capability probe
-	// and a concurrent membership change on the Raft leader.
-	probeAttempt := func(ctx context.Context, address string) error {
-		return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address,
-			clusterbootstrap.BootstrapRuntimeDialOptions([]*clusterbootstrap.GroupRuntime{runtime}))
-	}
 	prepare := newPrepareEvidenceMembershipGate(shards, runtime.Spec.ID, next)
+	// Dedicated TSO has neither KV migration controls nor an MVCC namespace.
+	if runtime.Spec.ID == noderuntime.DedicatedTSORaftGroupID {
+		return prepare
+	}
+	dialOptions := clusterbootstrap.BootstrapRuntimeDialOptions([]*clusterbootstrap.GroupRuntime{runtime})
+	// Probe transaction support before namespace admission can register the member.
+	probeAttempt := func(ctx context.Context, address string) error {
+		return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address, dialOptions)
+	}
 	protocols := adapter.NewMigrationMembershipGate(runtime.Store, adapter.MigrationMemberProtocolsConfigured(),
-		adapter.NewMigrationMemberProtocolProbe(token, clusterbootstrap.BootstrapRuntimeDialOptions([]*clusterbootstrap.GroupRuntime{runtime})), prepare)
-	namespace := adapter.NewMigrationNamespaceMembershipGate(runtime.Store, clusterbootstrap.RuntimeCore(runtime).SnapshotEngine(), proposer, token, protocols, etcdraftengine.DeriveNodeID, clusterbootstrap.BootstrapRuntimeDialOptions([]*clusterbootstrap.GroupRuntime{runtime}))
+		adapter.NewMigrationMemberProtocolProbe(token, dialOptions), prepare)
+	namespace := adapter.NewMigrationNamespaceMembershipGate(runtime.Store, clusterbootstrap.RuntimeCore(runtime).SnapshotEngine(), proposer, token, protocols, etcdraftengine.DeriveNodeID, dialOptions)
 	return adapter.NewTxnAttemptMembershipGate(probeAttempt, namespace)
 }

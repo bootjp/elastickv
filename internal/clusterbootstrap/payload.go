@@ -201,6 +201,10 @@ func validateBootstrapDataPayload(payload []byte) error {
 	if raftengine.IsVersionCASRaftPayload(payload) {
 		return validateBootstrapVersionCASPayload(payload)
 	}
+	return validateBootstrapTaggedPayload(payload)
+}
+
+func validateBootstrapTaggedPayload(payload []byte) error {
 	switch payload[0] {
 	case BootstrapPayloadSingle:
 		return validateBootstrapKVSingle(payload[1:])

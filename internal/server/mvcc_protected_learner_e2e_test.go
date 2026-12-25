@@ -158,7 +158,7 @@ func openProtectedLearnerTestRuntime(t *testing.T, base string, identity *multiE
 	options = append(options, multiEnablementNetwork(t, process, routes, clock, base, identity.id)...)
 	process.server = grpc.NewServer(options...)
 	clusterbootstrap.RuntimeCore(runtime).RegisterGRPC(process.server)
-	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServer(runtime.Engine))
+	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServer(runtime.Engine, raftadmin.ServerOptions{}))
 	pb.RegisterInternalServer(process.server, adapter.NewInternalWithEngine(nil, runtime.Engine, clock, nil,
 		adapter.WithInternalAdminProposer(shard.Proposer()), adapter.WithInternalMVCCLearnerCompletion(runtime.StateMachine)))
 	go func() { process.served <- process.server.Serve(identity.listener) }()

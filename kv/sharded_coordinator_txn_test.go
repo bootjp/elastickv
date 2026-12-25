@@ -1206,7 +1206,7 @@ func TestCommitSecondaryWithRetry_RetriesAndSucceeds(t *testing.T) {
 		Mutations: []*pb.Mutation{
 			{Op: pb.Op_PUT, Key: []byte("x")},
 		},
-	})
+	}, false)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, uint64(99), resp.CommitIndex)
@@ -1232,7 +1232,7 @@ func TestCommitSecondaryWithRetry_ExhaustsRetries(t *testing.T) {
 		Mutations: []*pb.Mutation{
 			{Op: pb.Op_PUT, Key: []byte("x")},
 		},
-	})
+	}, false)
 	require.Error(t, err)
 	require.Len(t, txn.requests, txnSecondaryCommitRetryAttempts)
 }
@@ -1699,7 +1699,13 @@ func TestShardedCoordinatorCommitPrimaryUsesPinnedMutationGroup(t *testing.T) {
 		1: {{Op: pb.Op_DEL, Key: primaryKey}},
 		2: {{Op: pb.Op_PUT, Key: []byte("z"), Value: []byte("v")}},
 	}
-	primaryGid, commitIndex, err := coord.commitPrimaryTxn(context.Background(), 10, primaryKey, grouped, []uint64{1, 2}, 20, 0, nil)
+	primaryGid, commitIndex, err := coord.commitPrimaryTxn(context.Background(), &multiShardTxn{
+		startTS:    10,
+		primaryKey: primaryKey,
+		grouped:    grouped,
+		gids:       []uint64{1, 2},
+		commitTS:   20,
+	})
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), primaryGid)
 	require.Equal(t, uint64(7), commitIndex)

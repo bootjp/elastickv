@@ -261,7 +261,7 @@ func multiEnablementServices(process *multiEnablementProcess, clock *kv.HLC) {
 	options = append(options, adapter.WithInternalCASForwardRouting(process.runtime.Spec.ID, process.shards.CheckVersionCASForwardRoute))
 	options = append(options, adapter.WithInternalStore(process.runtime.Store), adapter.WithInternalPrimaryCommitEvidence(process.shards))
 	pb.RegisterInternalServer(process.server, adapter.NewInternalWithEngine(process.transaction, process.runtime.Engine, clock, nil, options...))
-	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServerWithInterceptor(process.runtime.Engine, nil, process.runtime.VersionCASCapable))
+	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServer(process.runtime.Engine, raftadmin.ServerOptions{VersionCASCapable: process.runtime.VersionCASCapable}))
 }
 
 func multiEnablementStop(t *testing.T, processes []*multiEnablementProcess) {

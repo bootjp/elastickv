@@ -1021,7 +1021,7 @@ func exactKeyScanEnd(key []byte) []byte {
 	return append(out, successorByte)
 }
 
-func latestMVCCVersionAt(ctx context.Context, st store.MVCCStore, key []byte, ts uint64) (store.MVCCVersion, bool, error) {
+func latestMVCCVersionAt(ctx context.Context, st versionExporter, key []byte, ts uint64) (store.MVCCVersion, bool, error) {
 	opts := store.ExportVersionsOptions{
 		StartKey:             key,
 		EndKey:               exactKeyScanEnd(key),
@@ -4042,7 +4042,7 @@ func (s *ShardStore) readLeaderScanPage(
 	collectLocks func([]*store.KVPair, store.ScanReader) error,
 ) ([]*store.KVPair, error) {
 	var view store.ScanViewProvider
-	if !routeHasStagedVisibility(route) && !g.generationRoute(ctx, route) {
+	if routeHasStagedVisibility(route) || !g.generationRoute(ctx, route) {
 		var err error
 		view, err = leaderScanView(ctx, g.Store)
 		if err != nil {
@@ -4053,7 +4053,11 @@ func (s *ShardStore) readLeaderScanPage(
 		var rows []*store.KVPair
 		err := view.WithScanView(ctx, func(reader store.ScanView) error {
 			var err error
-			rows, err = scanPageInView(ctx, reader, start, end, limit, ts, reverse)
+			if routeHasStagedVisibility(route) {
+				rows, err = s.scanStagedRows(ctx, reader, route, start, end, limit, ts, reverse)
+			} else {
+				rows, err = scanPageInView(ctx, reader, start, end, limit, ts, reverse)
+			}
 			if err != nil {
 				return err
 			}
@@ -4374,12 +4378,25 @@ func (s *ShardStore) scanRouteWithStagedVisibility(
 	if err := ensureReadTSRetained(g.Store, ts); err != nil {
 		return nil, err
 	}
+	return s.scanStagedRows(ctx, g.Store, route, start, end, limit, ts, reverse)
+}
+
+type versionExporter interface {
+	ExportVersions(context.Context, store.ExportVersionsOptions) (store.ExportVersionsResult, error)
+}
+
+type stagedScanReader interface {
+	store.ScanReader
+	versionExporter
+}
+
+func (s *ShardStore) scanStagedRows(ctx context.Context, reader stagedScanReader, route distribution.Route, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
 	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	scanStart := bytes.Clone(start)
 	scanEnd := bytes.Clone(end)
 	for len(out) < limit {
 		remaining := limit - len(out)
-		kvs, boundary, hasMore, err := s.scanRouteWithStagedVisibilityPage(ctx, g, route, scanStart, scanEnd, remaining, ts, reverse)
+		kvs, boundary, hasMore, err := s.scanRouteWithStagedVisibilityPage(ctx, reader, route, scanStart, scanEnd, remaining, ts, reverse)
 		if err != nil {
 			return nil, err
 		}
@@ -4402,7 +4419,7 @@ func (s *ShardStore) scanRouteWithStagedVisibility(
 
 func (s *ShardStore) scanRouteWithStagedVisibilityPage(
 	ctx context.Context,
-	g *ShardGroup,
+	reader stagedScanReader,
 	route distribution.Route,
 	start []byte,
 	end []byte,
@@ -4417,15 +4434,15 @@ func (s *ShardStore) scanRouteWithStagedVisibilityPage(
 		// promotion only moves rows staged -> live, so reading the shrinking
 		// side first keeps a key that is mid-promotion visible to one of the
 		// two scans.
-		stagedKVs, err := scanVisibleCandidates(ctx, g.Store, stagedStart, stagedEnd, window, ts, reverse)
+		stagedKVs, err := scanVisibleCandidates(ctx, reader, stagedStart, stagedEnd, window, ts, reverse)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		liveKVs, err := scanVisibleCandidates(ctx, g.Store, start, end, window, ts, reverse)
+		liveKVs, err := scanVisibleCandidates(ctx, reader, start, end, window, ts, reverse)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		versions, err := s.latestStagedVisibilityCandidates(ctx, g.Store, route, liveKVs, stagedKVs, ts)
+		versions, err := s.latestStagedVisibilityCandidates(ctx, reader, route, liveKVs, stagedKVs, ts)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -4605,12 +4622,19 @@ func nextStagedVisibilityCandidateWindow(window int) int {
 // candidate count, which the caller already bounds.
 const stagedVisibilityCandidateScanBudget = 1 << 20
 
-func scanVisibleCandidates(ctx context.Context, st store.MVCCStore, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
+func scanVisibleCandidates(ctx context.Context, st stagedScanReader, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
 	if limit <= 0 {
 		return []*store.KVPair{}, nil
 	}
 	if reverse {
-		return localReverseScanRows(ctx, st, start, end, limit, ts)
+		if view, ok := st.(store.ScanView); ok {
+			return scanPageInView(ctx, view, start, end, limit, ts, true)
+		}
+		backend, ok := st.(store.MVCCStore)
+		if !ok {
+			return nil, store.ErrNotSupported
+		}
+		return localReverseScanRows(ctx, backend, start, end, limit, ts)
 	}
 	kvs, err := st.ScanAt(ctx, start, end, limit, ts)
 	return kvs, errors.WithStack(err)
@@ -4618,7 +4642,7 @@ func scanVisibleCandidates(ctx context.Context, st store.MVCCStore, start, end [
 
 func (s *ShardStore) latestStagedVisibilityCandidates(
 	ctx context.Context,
-	st store.MVCCStore,
+	st versionExporter,
 	route distribution.Route,
 	liveKVs []*store.KVPair,
 	stagedKVs []*store.KVPair,
@@ -4653,7 +4677,7 @@ func (s *ShardStore) latestStagedVisibilityCandidates(
 	return out, nil
 }
 
-func latestCandidateVersionsAt(ctx context.Context, st store.MVCCStore, keys [][]byte, ts uint64) (map[string]store.MVCCVersion, error) {
+func latestCandidateVersionsAt(ctx context.Context, st versionExporter, keys [][]byte, ts uint64) (map[string]store.MVCCVersion, error) {
 	if len(keys) == 0 {
 		return map[string]store.MVCCVersion{}, nil
 	}
@@ -4710,7 +4734,7 @@ func latestCandidateVersionsAt(ctx context.Context, st store.MVCCStore, keys [][
 // export did not reach, one exact-key probe each.
 func probeRemainingCandidateVersionsAt(
 	ctx context.Context,
-	st store.MVCCStore,
+	st versionExporter,
 	sortedKeys [][]byte,
 	out map[string]store.MVCCVersion,
 	ts uint64,
@@ -5420,6 +5444,10 @@ func (s *ShardStore) localLatestCommitTS(ctx context.Context, g *ShardGroup, rou
 		liveTS, liveExists, err := g.Store.LatestCommitTS(ctx, key)
 		return liveTS, liveExists, errors.WithStack(err)
 	}
+	return latestStagedCommitTS(ctx, g, route, key)
+}
+
+func latestStagedCommitTS(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte) (uint64, bool, error) {
 	// Staged before live: same promotion ordering as every other pair of
 	// probes across the two namespaces.
 	stagedTS, stagedExists, err := g.Store.LatestCommitTS(ctx, distribution.MigrationStagedDataKey(route.MigrationJobID, key))

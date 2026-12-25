@@ -246,6 +246,8 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	assertV4InheritedRedisFence(t, ctx, nodes[targetIndex], decision, retiredFloor)
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[targetIndex], routes[targetIndex], redisClients[nodes[targetIndex]], remoteTarget, redisList)
 	runProtectedV4Jepsen(t, ctx, redisClients[nodes[targetIndex]])
+	fenceTS := protectedListFenceTS(t, ctx, routes[targetIndex], remoteTarget, redisList, remoteTarget.Store.LastCommitTS())
+	require.Greater(t, fenceTS, decision.Cut.FenceTS)
 	restartIndex := remoteTarget.Engine.Status().AppliedIndex
 	require.Eventually(t, func() bool { return remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex },
 		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
@@ -282,6 +284,8 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	}, enablementE2EWait, 20*time.Millisecond, "reopened destination applies the failover write")
 	assertProtectedV4RedisGenerationItem(t, ctx, reopenedRoutes, reopenedTarget, redisList, 3, "after-failover")
 	require.Equal(t, retiredFloor, v4ReplicaRedisFenceFloor(t, ctx, reopenedTarget))
+	require.Equal(t, fenceTS, protectedListFenceTS(t, ctx, reopenedRoutes, reopenedTarget, redisList, fenceTS))
+	require.Greater(t, protectedListFenceTS(t, ctx, reopenedRoutes, reopenedTarget, redisList, reopenedTarget.Store.LastCommitTS()), fenceTS)
 	transferV4Leadership(t, ctx, replacement, reopenedTarget, targetIdentities[targetIndex])
 	waitForV4PrepareDrain(t, ctx, reopened, phaseDFloor)
 	reopenedClient := startV4RecoveredRedis(t, reopened, reopenedTarget, nodes, targets, redisClients)
@@ -1010,4 +1014,21 @@ func waitForV4DataQuorums(t *testing.T, nodes []*multiEnablementProcess, targets
 			}, enablementE2EWait, 20*time.Millisecond)
 		}
 	}
+}
+
+// Verify the actual marker in the destination generation, independently
+// of the virtual conflict floor inherited from the pre-split owner.
+func protectedListFenceTS(t *testing.T, ctx context.Context, routes *distribution.Engine, target *clusterbootstrap.GroupRuntime, list string, ts uint64) uint64 {
+	t.Helper()
+	route, ok := routes.GetRoute([]byte(list))
+	require.True(t, ok)
+	key := []byte("!redis|txn-wide-list|" + list)
+	binding, err := kv.AppliedGenerationLookup(migrationwire.Codec{})(ctx, target.Store, target.Spec.ID, route.RouteID, key, append(bytes.Clone(key), 0))
+	require.NoError(t, err)
+	meta := testutil.RequireType[store.RaftControlMetadataStore](t, target.Store)
+	record, err := binding.GetAt(ctx, meta, key, ts)
+	require.NoError(t, err)
+	require.False(t, record.Tombstone)
+	require.Equal(t, []byte(store.RedisFenceValue), record.Value)
+	return record.TS
 }

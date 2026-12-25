@@ -1,9 +1,7 @@
 package adapter
 
 import (
-	"bytes"
 	"context"
-	"slices"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -12,26 +10,25 @@ import (
 )
 
 const (
-	splitTransferPreflightVersion = uint32(1)
-	preflightPagesPerTick         = 8
-	preflightPageBytes            = 512 << 10
-	preflightBytesPerTick         = 4 * defaultSplitMigrationChunkBytes
-	preflightTimePerTick          = 200 * time.Millisecond
+	preflightPagesPerTick = 8
+	preflightPageBytes    = 512 << 10
+	preflightBytesPerTick = 4 * defaultSplitMigrationChunkBytes
+	preflightTimePerTick  = 200 * time.Millisecond
 )
 
 // A phase caller can check the witness or take one step without entering the
 // full runner. Only an already durable completion witness authorizes a fence.
 func (s *DistributionServer) preflightSplitJobTransfer(ctx context.Context, job distribution.SplitJob) (bool, error) {
-	return s.preflightSplitTransferPages(ctx, job, 1)
+	return s.preflightSplitTransferPages(ctx, job, 1, false)
 }
 
-func (s *DistributionServer) preflightSplitTransferPages(ctx context.Context, job distribution.SplitJob, maxPages int, admitted ...bool) (bool, error) {
+func (s *DistributionServer) preflightSplitTransferPages(ctx context.Context, job distribution.SplitJob, maxPages int, namespaceAdmission bool) (bool, error) {
 	deadline := time.Now().Add(preflightTimePerTick)
 	snapshot, route, err := s.splitJobSourceRoute(ctx, job)
 	if err != nil {
 		return false, err
 	}
-	brackets, err := distribution.PlanExportBrackets(job.SplitKey, route.End)
+	plan, err := distribution.PlanSplitPreflight(job.SplitKey, route.End)
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -43,38 +40,37 @@ func (s *DistributionServer) preflightSplitTransferPages(ctx context.Context, jo
 	if err != nil {
 		return false, err
 	}
-	pass := splitPreflightPass{source: source, route: route, brackets: brackets, witness: witness, catalogVersion: snapshot.Version, namespaceAdmission: len(admitted) > 0 && admitted[0]}
+	pass := splitPreflightPass{source: source, route: route, witness: witness, catalogVersion: snapshot.Version, namespaceAdmission: namespaceAdmission}
 	if job.TransferPreflightVersion == 0 {
-		return false, s.initializeSplitTransferPreflight(ctx, job, pass)
+		return false, s.initializeSplitTransferPreflight(ctx, job, pass, plan)
 	}
-	if err := validateSplitTransferPreflight(job, brackets); err != nil {
-		return false, err
+	scan, err := plan.Resume(job)
+	if err != nil {
+		return false, errors.WithStack(err)
 	}
-	if job.TransferPreflightDone {
+	if scan.Done() {
 		return true, nil
 	}
-	return false, s.runSplitPreflightPages(ctx, job, pass, deadline, maxPages)
+	return false, s.runSplitPreflightPages(ctx, job, pass, scan, deadline, maxPages)
 }
 
 type splitPreflightPass struct {
 	source             SplitMigrationClient
 	route              distribution.RouteDescriptor
-	brackets           []distribution.MigrationBracket
 	witness            *splitTransferAdmissionWitness
 	catalogVersion     uint64
 	namespaceAdmission bool
 }
 
-func (s *DistributionServer) runSplitPreflightPages(ctx context.Context, job distribution.SplitJob, pass splitPreflightPass, deadline time.Time, maxPages int) error {
+func (s *DistributionServer) runSplitPreflightPages(ctx context.Context, job distribution.SplitJob, pass splitPreflightPass, scan *distribution.SplitPreflightScan, deadline time.Time, maxPages int) error {
 	bytesLeft := preflightBytesPerTick
-	next := distribution.CloneSplitJob(job)
 	for page := 1; ; page++ {
-		size, err := pass.advance(ctx, &next, bytesLeft)
+		size, err := pass.advance(ctx, scan, bytesLeft)
 		if err != nil {
 			return bindPreflightExportFailure(err, job, pass)
 		}
 		bytesLeft -= size
-		if next.TransferPreflightDone || page >= maxPages || bytesLeft <= 0 || !time.Now().Before(deadline) {
+		if scan.Done() || page >= maxPages || bytesLeft <= 0 || !time.Now().Before(deadline) {
 			break
 		}
 		// These pages are read-only. Validate against the original durable
@@ -87,6 +83,7 @@ func (s *DistributionServer) runSplitPreflightPages(ctx context.Context, job dis
 			break
 		}
 	}
+	next := scan.Checkpoint()
 	return s.persistSplitTransferPreflight(ctx, job, &next, pass)
 }
 
@@ -127,83 +124,54 @@ func (s *DistributionServer) splitPreflightCheckpointCurrent(ctx context.Context
 	return found && distribution.SplitJobsEquivalent(current, expected), nil
 }
 
-func (s *DistributionServer) initializeSplitTransferPreflight(ctx context.Context, job distribution.SplitJob, pass splitPreflightPass) error {
+func (s *DistributionServer) initializeSplitTransferPreflight(ctx context.Context, job distribution.SplitJob, pass splitPreflightPass, plan distribution.SplitPreflightPlan) error {
 	issued, err := issueSplitMigrationTimestamp(ctx, pass.source)
 	if err != nil {
 		return err
 	}
-	if issued.GetTimestamp() == 0 || issued.GetTimestamp() <= issued.GetLastCommitTs() {
-		return errors.New("invalid migration preflight timestamp")
+	next, err := plan.Initialize(job, issued.GetTimestamp(), issued.GetLastCommitTs())
+	if err != nil {
+		return errors.WithStack(err)
 	}
-	next := distribution.CloneSplitJob(job)
-	next.TransferPreflightVersion = splitTransferPreflightVersion
-	next.TransferPreflightTS = issued.GetTimestamp()
-	next.TransferPreflightProgress = distribution.SplitJobBracketProgressForPlan(pass.brackets, distribution.SplitJobExportPhaseBackfill)
-	next.TransferPreflightDone = false
 	return s.persistSplitTransferPreflight(ctx, job, &next, pass)
 }
 
-func validateSplitTransferPreflight(job distribution.SplitJob, brackets []distribution.MigrationBracket) error {
-	if job.TransferPreflightVersion != splitTransferPreflightVersion || job.TransferPreflightTS == 0 || len(job.TransferPreflightProgress) != len(brackets) {
-		return errors.New("migration preflight lacks a complete versioned plan")
-	}
-	for index, progress := range job.TransferPreflightProgress {
-		bracket := brackets[index]
-		if progress.BracketID != bracket.BracketID || progress.Family != bracket.Family ||
-			progress.ExportPhase != distribution.SplitJobExportPhaseBackfill || (job.TransferPreflightDone && !progress.Done) {
-			return errors.New("migration preflight plan or completion witness does not match")
-		}
-	}
-	return nil
-}
-
-func (pass splitPreflightPass) advance(ctx context.Context, job *distribution.SplitJob, bytesLeft int) (int, error) {
-	index := slices.IndexFunc(job.TransferPreflightProgress, func(p distribution.SplitJobBracketProgress) bool { return !p.Done })
-	if index < 0 {
-		job.TransferPreflightDone = true
+func (pass splitPreflightPass) advance(ctx context.Context, scan *distribution.SplitPreflightScan, bytesLeft int) (int, error) {
+	page, ok := scan.Next()
+	if !ok {
 		return 0, nil
 	}
-	bracket := pass.brackets[index]
-	progress := job.TransferPreflightProgress[index]
+	bracket := page.Bracket
 	attemptCtx, cancel := context.WithTimeout(ctx, defaultSplitMigrationAttemptTimeout)
 	defer cancel()
 	chunkBytes := min(preflightPageBytes, max(1, bytesLeft))
 	stream, err := pass.source.ExportRangeVersions(attemptCtx, &pb.ExportRangeVersionsRequest{
-		RangeStart: bracket.Start, RangeEnd: bracket.End, MaxCommitTs: job.TransferPreflightTS,
-		MinCommitTs: 0, Cursor: progress.Cursor, ChunkBytes: uint32(chunkBytes),
-		RouteStart: job.SplitKey, RouteEnd: pass.route.End, MaxScannedBytes: preflightPageBytes,
+		RangeStart: bracket.Start, RangeEnd: bracket.End, MaxCommitTs: page.MaxCommitTS,
+		MinCommitTs: 0, Cursor: page.Cursor, ChunkBytes: uint32(chunkBytes),
+		RouteStart: page.RouteStart, RouteEnd: page.RouteEnd, MaxScannedBytes: preflightPageBytes,
 		MaxPages: 1, KeyFamily: bracket.Family, ExcludeKnownInternal: bracket.ExcludeKnownInternal, ExcludePrefixes: bracket.ExcludePrefixes,
 	})
 	if err != nil {
-		return restartSplitPreflightOnOrderChange(job, index, progress, err)
+		return restartSplitPreflightOnOrderChange(scan, err)
 	}
 	resp, err := stream.Recv()
 	if err != nil {
-		return restartSplitPreflightOnOrderChange(job, index, progress, err)
+		return restartSplitPreflightOnOrderChange(scan, err)
 	}
-	if !resp.GetDone() && (len(resp.GetNextCursor()) == 0 || bytes.Equal(progress.Cursor, resp.GetNextCursor())) {
-		return 0, errors.New("migration preflight cursor did not progress")
+	// Validate cursor progress first. A size failure discards the tentative
+	// scan along with every other unpersisted page in this batch.
+	if err := scan.Accept(resp.GetNextCursor(), resp.GetDone(), uint64(len(resp.GetVersions()))); err != nil {
+		return 0, errors.WithStack(err)
 	}
 	if err := checkMigrationExportPageSize(resp); err != nil {
 		// A local validation error is not an explicit failure from the source.
 		return 0, err
 	}
-	progress.Cursor = distribution.CloneBytes(resp.GetNextCursor())
-	progress.Done = resp.GetDone()
-	if resp.GetDone() {
-		// Completed families need only their completion witness, not a retained
-		// full-key cursor for every family in the catalog job record.
-		progress.Cursor = nil
-	}
-	progress.AcceptedRows += uint64(len(resp.GetVersions()))
-	job.TransferPreflightProgress[index] = progress
 	return migrationExportPagePayloadBytes(resp), nil
 }
 
-func restartSplitPreflightOnOrderChange(job *distribution.SplitJob, index int, progress distribution.SplitJobBracketProgress, err error) (int, error) {
-	if migrationSourceExportOrderChanged(err) && len(progress.Cursor) != 0 {
-		job.TransferPreflightProgress[index].Cursor = nil
-		job.TransferPreflightProgress[index].Done = false
+func restartSplitPreflightOnOrderChange(scan *distribution.SplitPreflightScan, err error) (int, error) {
+	if migrationSourceExportOrderChanged(err) && scan.Restart() {
 		return 0, nil
 	}
 	return 0, errors.WithStack(migrationSourceExportError(err))
@@ -232,7 +200,7 @@ func (s *DistributionServer) abandonOversizedSplitTransfer(ctx context.Context, 
 		return s.abandonSplitPreflightFailure(ctx, failure, cause)
 	}
 	return s.updateSplitJobViaCoordinator(ctx, job.JobID, func(current distribution.SplitJob) (distribution.SplitJob, error) {
-		if splitPreflightIncomplete(job) && !distribution.SplitJobsEquivalent(current, job) {
+		if job.PreflightIncomplete() && !distribution.SplitJobsEquivalent(current, job) {
 			return current, nil
 		}
 		if !splitTransferCanAutoAbandon(current.Phase) || current.Phase != job.Phase || current.SnapshotTS != job.SnapshotTS || current.FenceTS != job.FenceTS {
