@@ -1042,6 +1042,43 @@ func (d *DynamoDBServer) buildTransactWriteItemPlan(
 	}
 }
 
+// transactItemRead keeps the destination read key even when the item is
+// missing or its current value belongs to a migration source generation.
+type transactItemRead struct {
+	key    []byte
+	source *dynamoItemLocation
+}
+
+func (d *DynamoDBServer) readTransactItem(ctx context.Context, schema *dynamoTableSchema, key map[string]attributeValue, readTS uint64) (transactItemRead, error) {
+	itemKey, err := schema.itemKeyFromAttributes(key)
+	if err != nil {
+		return transactItemRead{}, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, err.Error())
+	}
+	return d.readTransactDestination(ctx, schema, key, itemKey, readTS)
+}
+
+func (d *DynamoDBServer) readTransactDestination(ctx context.Context, schema *dynamoTableSchema, key map[string]attributeValue, itemKey []byte, readTS uint64) (transactItemRead, error) {
+	source, _, err := d.readLogicalItemByKeyAt(ctx, schema, key, itemKey, readTS)
+	if err != nil {
+		return transactItemRead{}, err
+	}
+	return transactItemRead{key: itemKey, source: source}, nil
+}
+
+func (read transactItemRead) current() map[string]attributeValue {
+	if read.source == nil {
+		return map[string]attributeValue{}
+	}
+	return read.source.item
+}
+
+func (read transactItemRead) checkCondition(expr string, names map[string]string, values map[string]attributeValue) error {
+	if err := validateConditionOnItem(expr, names, values, read.current()); err != nil {
+		return newDynamoAPIError(http.StatusBadRequest, dynamoErrConditionalFailed, err.Error())
+	}
+	return nil
+}
+
 func (d *DynamoDBServer) buildTransactPutPlan(
 	ctx context.Context,
 	schema *dynamoTableSchema,
@@ -1056,23 +1093,14 @@ func (d *DynamoDBServer) buildTransactPutPlan(
 	if err != nil {
 		return nil, err
 	}
-	currentLocation, found, err := d.readLogicalItemAt(ctx, schema, keyAttrs, readTS)
+	read, err := d.readTransactDestination(ctx, schema, keyAttrs, itemKey, readTS)
 	if err != nil {
 		return nil, err
 	}
-	var current map[string]attributeValue
-	if found {
-		current = currentLocation.item
+	if err := read.checkCondition(in.ConditionExpression, in.ExpressionAttributeNames, in.ExpressionAttributeValues); err != nil {
+		return nil, err
 	}
-	if err := validateConditionOnItem(
-		in.ConditionExpression,
-		in.ExpressionAttributeNames,
-		in.ExpressionAttributeValues,
-		valueOrEmptyMap(current, found),
-	); err != nil {
-		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrConditionalFailed, err.Error())
-	}
-	req, cleanup, err := buildItemWriteRequestWithSource(schema, itemKey, in.Item, currentLocation)
+	req, cleanup, err := buildItemWriteRequestWithSource(schema, read.key, in.Item, read.source)
 	if err != nil {
 		return nil, err
 	}
@@ -1080,7 +1108,7 @@ func (d *DynamoDBServer) buildTransactPutPlan(
 		elems:            req.Elems,
 		cleanup:          cleanup,
 		verifyGeneration: true,
-		readKeys:         [][]byte{itemKey},
+		readKeys:         [][]byte{read.key},
 	}, nil
 }
 
@@ -1090,19 +1118,9 @@ func (d *DynamoDBServer) buildTransactUpdatePlan(
 	in transactUpdateInput,
 	readTS uint64,
 ) (*transactWriteItemPlan, error) {
-	itemKey, err := schema.itemKeyFromAttributes(in.Key)
-	if err != nil {
-		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, err.Error())
-	}
-	currentLocation, found, err := d.readLogicalItemAt(ctx, schema, in.Key, readTS)
+	read, err := d.readTransactItem(ctx, schema, in.Key, readTS)
 	if err != nil {
 		return nil, err
-	}
-	var current map[string]attributeValue
-	if !found {
-		current = map[string]attributeValue{}
-	} else {
-		current = currentLocation.item
 	}
 	updateIn := updateItemInput{
 		TableName:                 in.TableName,
@@ -1112,11 +1130,11 @@ func (d *DynamoDBServer) buildTransactUpdatePlan(
 		ExpressionAttributeNames:  in.ExpressionAttributeNames,
 		ExpressionAttributeValues: in.ExpressionAttributeValues,
 	}
-	nextItem, err := buildUpdatedItem(schema, updateIn, current)
+	nextItem, err := buildUpdatedItem(schema, updateIn, read.current())
 	if err != nil {
 		return nil, err
 	}
-	req, cleanup, err := buildItemWriteRequestWithSource(schema, itemKey, nextItem, currentLocation)
+	req, cleanup, err := buildItemWriteRequestWithSource(schema, read.key, nextItem, read.source)
 	if err != nil {
 		return nil, err
 	}
@@ -1124,7 +1142,7 @@ func (d *DynamoDBServer) buildTransactUpdatePlan(
 		elems:            req.Elems,
 		cleanup:          cleanup,
 		verifyGeneration: true,
-		readKeys:         [][]byte{itemKey},
+		readKeys:         [][]byte{read.key},
 	}, nil
 }
 
@@ -1134,41 +1152,28 @@ func (d *DynamoDBServer) buildTransactDeletePlan(
 	in transactDeleteInput,
 	readTS uint64,
 ) (*transactWriteItemPlan, error) {
-	itemKey, err := schema.itemKeyFromAttributes(in.Key)
-	if err != nil {
-		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, err.Error())
-	}
-	currentLocation, found, err := d.readLogicalItemAt(ctx, schema, in.Key, readTS)
+	read, err := d.readTransactItem(ctx, schema, in.Key, readTS)
 	if err != nil {
 		return nil, err
 	}
-	current := map[string]attributeValue(nil)
-	if found {
-		current = currentLocation.item
+	if err := read.checkCondition(in.ConditionExpression, in.ExpressionAttributeNames, in.ExpressionAttributeValues); err != nil {
+		return nil, err
 	}
-	if err := validateConditionOnItem(
-		in.ConditionExpression,
-		in.ExpressionAttributeNames,
-		in.ExpressionAttributeValues,
-		valueOrEmptyMap(current, found),
-	); err != nil {
-		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrConditionalFailed, err.Error())
-	}
-	if !found {
+	if read.source == nil {
 		// Item does not exist at readTS. Track the key so a concurrent create
 		// after our snapshot can be detected if the overall transaction
 		// includes write elems and therefore reaches FSM validation. In a
 		// pure no-op transaction, these read keys may not be validated.
-		return &transactWriteItemPlan{readKeys: [][]byte{itemKey}}, nil
+		return &transactWriteItemPlan{readKeys: [][]byte{read.key}}, nil
 	}
-	req, err := buildItemDeleteRequestWithSource(currentLocation)
+	req, err := buildItemDeleteRequestWithSource(read.source)
 	if err != nil {
 		return nil, err
 	}
 	return &transactWriteItemPlan{
 		elems:            req.Elems,
 		verifyGeneration: true,
-		readKeys:         [][]byte{itemKey},
+		readKeys:         [][]byte{read.key},
 	}, nil
 }
 
@@ -1181,32 +1186,19 @@ func (d *DynamoDBServer) buildTransactConditionCheckPlan(
 	if strings.TrimSpace(in.ConditionExpression) == "" {
 		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, "missing condition expression")
 	}
-	itemKey, err := schema.itemKeyFromAttributes(in.Key)
-	if err != nil {
-		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, err.Error())
-	}
-	currentLocation, found, err := d.readLogicalItemAt(ctx, schema, in.Key, readTS)
+	read, err := d.readTransactItem(ctx, schema, in.Key, readTS)
 	if err != nil {
 		return nil, err
 	}
-	current := map[string]attributeValue(nil)
-	if found {
-		current = currentLocation.item
-	}
-	if err := validateConditionOnItem(
-		in.ConditionExpression,
-		in.ExpressionAttributeNames,
-		in.ExpressionAttributeValues,
-		valueOrEmptyMap(current, found),
-	); err != nil {
-		return nil, newDynamoAPIError(http.StatusBadRequest, dynamoErrConditionalFailed, err.Error())
+	if err := read.checkCondition(in.ConditionExpression, in.ExpressionAttributeNames, in.ExpressionAttributeValues); err != nil {
+		return nil, err
 	}
 	// A missing item contributes the read key only. An existing item also
 	// supplies the same-value guard Put when the transaction needs writeback.
 	return &transactWriteItemPlan{
-		checkedItem:      currentLocation,
+		checkedItem:      read.source,
 		verifyGeneration: true,
-		readKeys:         [][]byte{itemKey},
+		readKeys:         [][]byte{read.key},
 	}, nil
 }
 

@@ -4993,77 +4993,53 @@ func clampScanEnd(end []byte, routeEnd []byte) []byte {
 	return end
 }
 
-func (s *ShardStore) PutAt(ctx context.Context, key []byte, value []byte, commitTS uint64, expireAt uint64) error {
+// resolveWriteRoute validates a local write against the ready route and both timestamp floors.
+func (s *ShardStore) resolveWriteRoute(ctx context.Context, key []byte, commitTS uint64) (distribution.Route, *ShardGroup, error) {
 	route, g, ok := s.routeAndGroupForKey(key)
 	if !ok || g == nil || g.Store == nil {
-		return store.ErrNotSupported
+		return distribution.Route{}, nil, store.ErrNotSupported
 	}
 	var err error
 	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
 	if err != nil {
-		return err
+		return distribution.Route{}, nil, err
 	}
 	if err := ensureRouteWriteTimestampFloor(route, key, commitTS); err != nil {
-		return err
+		return distribution.Route{}, nil, err
 	}
 	if err := s.ensureS3BucketAuxiliaryWriteTimestampFloor(key, commitTS); err != nil {
+		return distribution.Route{}, nil, err
+	}
+	return route, g, nil
+}
+
+func (s *ShardStore) PutAt(ctx context.Context, key []byte, value []byte, commitTS uint64, expireAt uint64) error {
+	_, g, err := s.resolveWriteRoute(ctx, key, commitTS)
+	if err != nil {
 		return err
 	}
 	return errors.WithStack(g.Store.PutAt(ctx, key, value, commitTS, expireAt))
 }
 
 func (s *ShardStore) DeleteAt(ctx context.Context, key []byte, commitTS uint64) error {
-	route, g, ok := s.routeAndGroupForKey(key)
-	if !ok || g == nil || g.Store == nil {
-		return store.ErrNotSupported
-	}
-	var err error
-	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
+	_, g, err := s.resolveWriteRoute(ctx, key, commitTS)
 	if err != nil {
-		return err
-	}
-	if err := ensureRouteWriteTimestampFloor(route, key, commitTS); err != nil {
-		return err
-	}
-	if err := s.ensureS3BucketAuxiliaryWriteTimestampFloor(key, commitTS); err != nil {
 		return err
 	}
 	return errors.WithStack(g.Store.DeleteAt(ctx, key, commitTS))
 }
 
 func (s *ShardStore) PutWithTTLAt(ctx context.Context, key []byte, value []byte, commitTS uint64, expireAt uint64) error {
-	route, g, ok := s.routeAndGroupForKey(key)
-	if !ok || g == nil || g.Store == nil {
-		return store.ErrNotSupported
-	}
-	var err error
-	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
+	_, g, err := s.resolveWriteRoute(ctx, key, commitTS)
 	if err != nil {
-		return err
-	}
-	if err := ensureRouteWriteTimestampFloor(route, key, commitTS); err != nil {
-		return err
-	}
-	if err := s.ensureS3BucketAuxiliaryWriteTimestampFloor(key, commitTS); err != nil {
 		return err
 	}
 	return errors.WithStack(g.Store.PutWithTTLAt(ctx, key, value, commitTS, expireAt))
 }
 
 func (s *ShardStore) ExpireAt(ctx context.Context, key []byte, expireAt uint64, commitTS uint64) error {
-	route, g, ok := s.routeAndGroupForKey(key)
-	if !ok || g == nil || g.Store == nil {
-		return store.ErrNotSupported
-	}
-	var err error
-	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
+	route, g, err := s.resolveWriteRoute(ctx, key, commitTS)
 	if err != nil {
-		return err
-	}
-	if err := ensureRouteWriteTimestampFloor(route, key, commitTS); err != nil {
-		return err
-	}
-	if err := s.ensureS3BucketAuxiliaryWriteTimestampFloor(key, commitTS); err != nil {
 		return err
 	}
 	if routeHasStagedVisibility(route) {
@@ -6075,7 +6051,7 @@ func (s *ShardStore) ApplyMutations(ctx context.Context, mutations []*store.KVPa
 
 func (s *ShardStore) verifyMutationRoutes(ctx context.Context, mutations []*store.KVPairMutation, readKeys [][]byte, commitTS uint64) error {
 	for _, mut := range mutations {
-		if err := s.verifyMutationWriteRoute(ctx, mut.Key, commitTS); err != nil {
+		if _, _, err := s.resolveWriteRoute(ctx, mut.Key, commitTS); err != nil {
 			return err
 		}
 	}
@@ -6089,22 +6065,6 @@ func (s *ShardStore) verifyMutationRoutes(ctx context.Context, mutations []*stor
 		}
 	}
 	return nil
-}
-
-func (s *ShardStore) verifyMutationWriteRoute(ctx context.Context, key []byte, commitTS uint64) error {
-	route, g, ok := s.routeAndGroupForKey(key)
-	if !ok || g == nil || g.Store == nil {
-		return store.ErrNotSupported
-	}
-	var err error
-	route, err = s.targetReadyRouteForRange(ctx, g, route, key, nextScanCursor(key))
-	if err != nil {
-		return err
-	}
-	if err := ensureRouteWriteTimestampFloor(route, key, commitTS); err != nil {
-		return err
-	}
-	return s.ensureS3BucketAuxiliaryWriteTimestampFloor(key, commitTS)
 }
 
 // ApplyMutationsRaft is the raft-apply variant; see store.MVCCStore for the

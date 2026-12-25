@@ -167,30 +167,12 @@ func (e *SQSRecordEncoder) sqsDir() string {
 // message records. A missing sqs/ directory is not an error.
 func (e *SQSRecordEncoder) Encode(b *snapshotBuilder) error {
 	dir := e.sqsDir()
-	if err := lstatDumpDir(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	return walkDumpDir(dir, func(root *os.Root, ent os.DirEntry) error {
+		if !ent.IsDir() {
 			return nil
 		}
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer func() { _ = root.Close() }()
-	entries, err := readRootDirEntries(root)
-	if err != nil {
-		return err
-	}
-	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
-		if err := e.encodeQueue(b, root, ent.Name()); err != nil {
-			return err
-		}
-	}
-	return nil
+		return e.encodeQueue(b, root, ent.Name())
+	})
 }
 
 // encodeQueue reads one <queue>/_queue.json + messages.jsonl and stages the

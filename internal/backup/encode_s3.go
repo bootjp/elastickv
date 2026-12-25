@@ -68,22 +68,7 @@ func (e *S3RecordEncoder) s3Dir() string {
 // counter records on b. A missing s3/ directory is not an error.
 func (e *S3RecordEncoder) Encode(b *snapshotBuilder) error {
 	dir := e.s3Dir()
-	if err := lstatDumpDir(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer func() { _ = root.Close() }()
-	entries, err := readRootDirEntries(root)
-	if err != nil {
-		return err
-	}
-	for _, ent := range entries {
+	return walkDumpDir(dir, func(root *os.Root, ent os.DirEntry) error {
 		name := ent.Name()
 		if !ent.IsDir() {
 			// Top-level entries under s3/ must be bucket directories.
@@ -105,17 +90,14 @@ func (e *S3RecordEncoder) Encode(b *snapshotBuilder) error {
 			// would have been rejected upstream — but skip them
 			// here too for forward compat.
 			if strings.HasPrefix(name, "_") {
-				continue
+				return nil
 			}
 			return errors.Wrapf(ErrS3EncodeNotRegular,
 				"s3/%s is not a directory (mode=%s); top-level entries under s3/ must be bucket directories",
 				name, ent.Type())
 		}
-		if err := e.encodeBucket(b, root, name); err != nil {
-			return err
-		}
-	}
-	return nil
+		return e.encodeBucket(b, root, name)
+	})
 }
 
 // encodeBucket reads one <bucket>/_bucket.json and emits its
