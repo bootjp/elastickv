@@ -7,7 +7,7 @@
   freedom, and atomicity of compound ZSet mutations by using a custom,
   model-based Checker.
 
-  Operations (all target a single well-known key):
+  Operations (all target one key per test):
 
     {:f :zadd          :value [member score]}   ZADD key score member
     {:f :zincrby       :value [member delta]}   ZINCRBY key delta member
@@ -59,7 +59,7 @@
 ;; Constants
 ;; ---------------------------------------------------------------------------
 
-(def ^:private zset-key "jepsen-zset-safety")
+(def ^:private zset-key-prefix "jepsen-zset-safety:")
 
 (def default-nodes ["n1" "n2" "n3" "n4" "n5"])
 
@@ -195,7 +195,7 @@
   [conn-spec key member]
   (car/wcar conn-spec (car/zrem key member)))
 
-(defrecord ElastickvRedisZSetSafetyClient [node->port conn-spec]
+(defrecord ElastickvRedisZSetSafetyClient [node->port zset-key conn-spec]
   client/Client
 
   (open! [this test node]
@@ -208,36 +208,10 @@
   (close! [this _test] this)
 
   (setup! [this _test]
-    ;; Hard-fail when :conn-spec is missing after open!. Silently (or
-    ;; even loudly) proceeding would leave stale data from a previous
-    ;; run under zset-key and risk false-positive checker results from
-    ;; that dirty state. Better to abort the run and surface the
-    ;; configuration problem.
-    (let [cs (or (:conn-spec this)
-                 (throw (ex-info
-                          (str "ZSet safety setup! cannot clear prior state:"
-                               " :conn-spec is missing on client (open! did"
-                               " not populate it). Aborting to avoid running"
-                               " against stale data under " zset-key ".")
-                          {:type ::missing-conn-spec
-                           :zset-key zset-key})))]
-      ;; The cleanup DEL MUST succeed. If it fails (connection refused,
-      ;; Redis error reply, timeout, whatever), stale data from a prior
-      ;; run survives under zset-key and can produce false-positive
-      ;; safety verdicts in the checker. Log loudly AND re-throw so
-      ;; Jepsen aborts the run instead of silently running against
-      ;; dirty state.
-      (try
-        (car/wcar cs (car/del zset-key))
-        (catch Throwable t
-          (warn t "ZSet safety setup! DEL failed -- aborting to avoid stale data")
-          (throw (ex-info
-                   (str "ZSet safety setup! failed to clear prior state at "
-                        zset-key ": " (or (.getMessage t) (str t))
-                        ". Refusing to run against potentially stale data.")
-                   {:type ::cleanup-failed
-                    :zset-key zset-key}
-                   t)))))
+    (when-not conn-spec
+      (throw (ex-info "ZSet safety setup! cannot start: :conn-spec is missing"
+                      {:type ::missing-conn-spec
+                       :zset-key zset-key})))
     this)
 
   (teardown! [this _test] this)
@@ -1563,7 +1537,10 @@
   [opts]
   (let [node->port (or (:node->port opts)
                        (zipmap default-nodes (repeat 6379)))
-        client (->ElastickvRedisZSetSafetyClient node->port nil)]
+        ;; All workers share a fresh key. Setup needs no DEL whose outcome
+        ;; could remain indeterminate across a leader change.
+        zset-key (str zset-key-prefix (random-uuid))
+        client (->ElastickvRedisZSetSafetyClient node->port zset-key nil)]
     {:client    client
      :checker   (checker/compose
                   {:zset-safety (zset-safety-checker)
