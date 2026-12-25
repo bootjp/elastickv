@@ -235,7 +235,9 @@ func assertV4RedisExecAfterDestinationFailover(t *testing.T, ctx context.Context
 	values, err := client.LRange(ctx, key, 0, -1).Result()
 	require.NoError(t, err)
 	require.Equal(t, []string{"first", "second", "after"}, values)
-	txn := client.TxPipeline()
+	// Let the server finish its 30-second EXEC budget while the TSO leader
+	// changes. This is a single write with client retries disabled.
+	txn := client.WithTimeout(35 * time.Second).TxPipeline()
 	length := txn.RPush(ctx, key, "after-failover")
 	_, err = txn.Exec(ctx)
 	require.NoError(t, err)
