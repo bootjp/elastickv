@@ -10,4 +10,11 @@ Use the existing Query protocol cores for JSON DeleteMessageBatch and ChangeMess
 
 ## Verification and rollback
 
-Run focused Go race tests for batch error isolation, throttling and retention and repository lint. No wire or storage changes are expected. Revert the implementation commit to roll back.
+Run focused Go race tests for batch error isolation, throttling and retention and repository lint. No wire or storage changes are expected.
+
+Roll back the reaper implementation and its legacy read scopes together.
+For a squash merge, revert the entire squashed change. If individual commits
+are retained, revert the scope update and the implementation in one change,
+in that order. The four original callers need their original scopes back.
+Before publishing the rollback, run
+`go test ./adapter -run 'TestAdaptersRequireCapabilityReadPorts|TestCapabilityReadPortGuard|TestSQS'`.
