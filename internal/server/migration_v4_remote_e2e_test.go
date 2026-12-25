@@ -261,10 +261,10 @@ func seedV4PreUpgradePreparation(t *testing.T, ctx context.Context, participants
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		require.NoError(c, participants.request(ctx, cut, cut.Source.GroupID, v4PrepareSource, hold, &plan))
 		require.NotZero(c, plan.Source.PrepareEntry.Index)
+		require.NotEmpty(c, plan.Brackets)
 	}, enablementE2EWait, bootstrapE2EWaitInterval)
 	require.Equal(t, floor, plan.Source.RedisFenceFloor)
 	require.NotZero(t, floor)
-	require.NotEmpty(t, plan.Brackets)
 
 	policy, _, err := store.ReadRoutePolicy(ctx, meta)
 	require.NoError(t, err)
