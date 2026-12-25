@@ -242,7 +242,7 @@ func TestReceiveSnapshotStreamRejectsProtectedIndexBeforePayload(t *testing.T) {
 
 // TestReceiveSnapshotStream_StreamingTokenWhenFSMSnapDirSet pins the
 // memory-safety win: when the receive transport has fsmSnapDir wired,
-// the spool file is renamed to fsmSnapPath(...) and Snapshot.Data is
+// the spool file is linked at fsmSnapPath(...) and Snapshot.Data is
 // the 17-byte EKVT token instead of the materialized payload. The
 // spool dir is left empty, the fsm-snap dir holds the .fsm file, and
 // the token round-trips through restoreSnapshotState onto a fresh FSM.
@@ -305,12 +305,13 @@ func TestReceiveSnapshotStream_StreamingTokenWhenFSMSnapDirSet(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, index, tok.Index)
 
-	// Spool dir must be empty: the spool file was renamed into fsmSnapDir,
-	// not deleted (which would orphan the data) and not left behind (which
-	// would leak disk).
+	// Only the canonical snapshot should remain after publication.
+	entries, err := os.ReadDir(fsmSnapDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
 	spoolEntries, err := os.ReadDir(spoolDir)
 	require.NoError(t, err)
-	require.Empty(t, spoolEntries, "spool dir should not retain the file after FinalizeAsFSMFile")
+	require.Empty(t, spoolEntries)
 
 	// .fsm file exists at the canonical path with the on-disk format
 	// openAndRestoreFSMSnapshot expects: payload + 4-byte CRC32C footer.
@@ -503,14 +504,8 @@ func TestSendSnapshotRejectsMissingMetadataBeforePreparing(t *testing.T) {
 	}
 }
 
-// TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir pins the EXDEV-avoidance
-// fix from PR #747 round-3 (Codex P1): when fsmSnapDir is wired, the spool
-// file MUST be created inside fsmSnapDir (not spoolDir), so that the
-// FinalizeAsFSMFile rename stays within a single filesystem and cannot fail
-// with syscall.EXDEV. Without this, an operator who mounts spoolDir and
-// fsmSnapDir on separate volumes hits a hard receive failure with the
-// leader retrying indefinitely. Standard engine wiring puts both under
-// cfg.DataDir but the receive code must not assume that.
+// Publishing a hard link across filesystems fails with EXDEV. Check the
+// spool location while receiving, before publication removes its name.
 func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 	const index = uint64(55)
 	metadata := raftpb.Message{
@@ -524,14 +519,10 @@ func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 	raw, err := proto.Marshal(&metadata)
 	require.NoError(t, err)
 
-	// Distinct directories — different absolute paths so we can prove the
-	// spool went to fsmSnapDir, not spoolDir.
 	spoolDir := t.TempDir()
 	fsmSnapDir := t.TempDir()
 
-	// Inject a syncDir failure to keep the partial-state observable: the
-	// rename has fired (so the .fsm file is at fsmSnapPath), Finalize
-	// returned the syncDir error, and we can inspect both directories.
+	// Fail the directory sync after the canonical link has been created.
 	original := snapshotSyncDir
 	syncErr := errors.New("simulated syncDir failure")
 	snapshotSyncDir = func(string) error { return syncErr }
@@ -547,7 +538,15 @@ func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 		return true
 	}, func(got uint64) { released = append(released, got) })
 
+	var staged []string
 	stream := &testSendSnapshotServer{
+		beforeRecv: func(i int) {
+			if i == 1 {
+				matches, globErr := filepath.Glob(filepath.Join(fsmSnapDir, snapshotSpoolPattern))
+				require.NoError(t, globErr)
+				staged = matches
+			}
+		},
 		chunks: []*pb.EtcdRaftSnapshotChunk{
 			{Metadata: raw},
 			{Chunk: []byte("payload-for-spool-placement-test"), Final: true},
@@ -556,32 +555,17 @@ func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 	err = transport.SendSnapshot(stream)
 	require.ErrorIs(t, err, syncErr, "should surface the simulated syncDir error")
 	require.Equal(t, []uint64{index}, protected)
-	require.Equal(t, []uint64{index}, released, "release the reservation exactly once on failure after rename")
-
-	// spoolDir must be empty: the spool was created in fsmSnapDir, not
-	// spoolDir. If a future refactor reverts the placement decision, this
-	// directory would carry an elastickv-etcd-snapshot-* leftover at
-	// minimum, or a renamed .fsm at maximum.
+	require.Equal(t, []uint64{index}, released, "release the reservation exactly once on failure after publication")
+	require.Len(t, staged, 1, "stage the in-flight payload in the FSM directory")
+	require.NoFileExists(t, staged[0])
+	require.FileExists(t, fsmSnapPath(fsmSnapDir, index))
 	spoolEntries, err := os.ReadDir(spoolDir)
 	require.NoError(t, err)
-	require.Empty(t, spoolEntries, "spool dir must NOT receive the spool file when fsmSnapDir is wired (rename would risk EXDEV)")
-
-	// fsmSnapDir holds the renamed .fsm file at the canonical path.
-	finalPath := fsmSnapPath(fsmSnapDir, index)
-	_, statErr := os.Stat(finalPath)
-	require.NoError(t, statErr, "renamed .fsm file should exist at canonical path")
+	require.Empty(t, spoolEntries)
 }
 
-// TestSendSnapshot_ApplyFailureRemovesFinalizedFSMFile pins the
-// orphan-cleanup behaviour from PR #747 round-4 (Codex P2): when the
-// receive path successfully finalizes the snapshot as
-// fsmSnapDir/<index>.fsm but the engine handler (t.handle) then fails
-// — transient context cancel, closed engine, etc. — the finalized .fsm
-// file MUST be removed. Otherwise retries at later snapshot indexes
-// accumulate orphan .fsm payloads in fsmSnapDir until startup runs
-// cleanupStaleFSMSnaps. Same-index retries are already safe via
-// os.Rename's atomic-replace, so this test exercises the cross-index
-// case where the orphan would actually persist.
+// An orphan after a failed apply would block publication at the same
+// index and accumulate on disk when retries move to later indexes.
 func TestSendSnapshot_ApplyFailureRemovesFinalizedFSMFile(t *testing.T) {
 	t.Parallel()
 	const index = uint64(77)
@@ -1287,13 +1271,17 @@ func TestDispatchRegularStreamCancelsCachedStreamWhenContextDone(t *testing.T) {
 }
 
 type testSendSnapshotServer struct {
-	chunks []*pb.EtcdRaftSnapshotChunk
-	index  int
+	chunks     []*pb.EtcdRaftSnapshotChunk
+	index      int
+	beforeRecv func(int)
 }
 
 func (s *testSendSnapshotServer) Recv() (*pb.EtcdRaftSnapshotChunk, error) {
 	if s.index >= len(s.chunks) {
 		return nil, io.EOF
+	}
+	if s.beforeRecv != nil {
+		s.beforeRecv(s.index)
 	}
 	chunk := s.chunks[s.index]
 	s.index++

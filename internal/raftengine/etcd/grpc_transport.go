@@ -1058,8 +1058,7 @@ func (t *GRPCTransport) receiveSnapshotBody(stream pb.EtcdRaft_SendSnapshotServe
 		// likely a transient context cancel or closed engine. Remove the
 		// on-disk file so retries at later indexes don't leak orphan .fsm
 		// payloads into fsmSnapDir until the next startup runs cleanup.
-		// Same-index retries are already safe because os.Rename atomically
-		// replaces the prior file.
+		// An orphan would also block the next attempt to link this index.
 		t.removeOrphanedFSMSnapshot(msg)
 		return err
 	}
@@ -1568,11 +1567,10 @@ func (t *GRPCTransport) handle(ctx context.Context, msg raftpb.Message) error {
 
 // snapshotSpoolPlacement returns the snapshot receive paths/callback under the
 // transport lock. When fsmSnapDir is wired, the spool itself is placed inside it so
-// FinalizeAsFSMFile's rename stays intra-filesystem and cannot fail with
+// FinalizeAsFSMFile's hard link stays intra-filesystem and cannot fail with
 // EXDEV. Standard engine wiring puts both under cfg.DataDir, but the
 // receive code should not assume that. The legacy fallback path
-// (fsmSnapDir == "") keeps the spool in spoolDir because it never renames
-// — Bytes() materializes the payload in place.
+// (fsmSnapDir == "") keeps the spool in spoolDir and calls Bytes() there.
 func (t *GRPCTransport) snapshotSpoolPlacement() (
 	placement string,
 	fsmSnapDir string,
@@ -1621,7 +1619,7 @@ func (t *GRPCTransport) receiveSnapshotStreamFromMetadata(stream pb.EtcdRaft_Sen
 		}
 	}()
 
-	// The reservation covers the entire write, including the final rename
+	// The reservation covers the entire write, including the hard link
 	// and directory sync. Only a complete snapshot passes it to the engine.
 	crcWriter := newCRC32CWriter(spool)
 	if err := copySnapshotPayload(stream, firstPayloadChunk, crcWriter); err != nil {
@@ -1737,8 +1735,8 @@ func recvSnapshotChunk(stream pb.EtcdRaft_SendSnapshotServer) (*pb.EtcdRaftSnaps
 
 // finalizeReceivedSnapshot picks between the streaming-token path (when an
 // fsmSnapDir is wired and the snapshot's metadata index is non-zero) and the
-// legacy in-memory path. The streaming path renames the spool file in place
-// to fsmSnapPath(fsmSnapDir, index), returns a 17-byte EKVT token for
+// legacy in-memory path. The streaming path links the spool file at
+// fsmSnapPath(fsmSnapDir, index), returns a 17-byte EKVT token for
 // Snapshot.Data, and lets restoreSnapshotState read the payload off disk via
 // io.Reader — heap usage stays flat regardless of FSM size, eliminating the
 // 1.35-GiB-FSM × 2.5-GiB-container OOM hazard observed in the 2026-05-08

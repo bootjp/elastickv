@@ -312,7 +312,7 @@ func TestFinalizeAsFSMFile_SyncDirFailureCloseIsNoop(t *testing.T) {
 	// THE point: deferred Close() must be a clean no-op despite the
 	// upstream error. Pre-fix, Close() would have tried os.Remove on
 	// the original spool path, returned os.ErrNotExist, and the slog
-	// warning in receiveSnapshotStream would bury the real syncDir
+	// warning from the receiver would bury the real syncDir
 	// signal under a misleading not-exist log line.
 	require.NoError(t, spool.Close(), "Close after syncDir failure must not surface os.ErrNotExist")
 

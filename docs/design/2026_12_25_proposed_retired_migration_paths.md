@@ -34,8 +34,10 @@ index before creating the spool and releases that reservation on failure.
 Only direct test calls to the old chunk reader can reserve an index again
 during finalization. Remove that alternate path. Test the RPC with the
 metadata and first payload together and apart, including a failed directory
-sync after rename. Keep the inline fallback and the digest-only path for
-retries of snapshots that the receiver has already applied.
+sync after publishing the hard link. Check the temporary file location
+while receiving, before publication removes the spool name. Keep the
+inline fallback and the digest-only path for retries of snapshots that
+the receiver has already applied.
 
 ## Sequence tests
 

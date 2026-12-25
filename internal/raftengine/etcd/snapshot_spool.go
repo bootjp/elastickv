@@ -198,7 +198,7 @@ func (s *snapshotSpool) Reader() (io.Reader, error) {
 // (sender-side in fsm_snapshot_file.go), and the on-disk format is identical
 // so openAndRestoreFSMSnapshot can read either source uniformly.
 //
-// Memory safety: this is the path that lets receiveSnapshotStream avoid
+// Memory safety: this is the path that lets the receiver avoid
 // materializing a multi-GiB Snapshot.Data []byte. The spool file already
 // holds the payload; we only append 4 bytes and link it. Heap stays flat
 // regardless of FSM size.
@@ -206,10 +206,8 @@ func (s *snapshotSpool) Reader() (io.Reader, error) {
 // Filesystem requirement: the spool file MUST be on the same filesystem as
 // fsmSnapDir, otherwise os.Link returns syscall.EXDEV and the receive
 // fails (the leader will retry indefinitely with no chance of success).
-// receiveSnapshotStream guarantees this by creating the spool inside
-// fsmSnapDir when the streaming-token path is wired; standard engine
-// wiring (engine.go) keeps both spoolDir and fsmSnapDir under cfg.DataDir,
-// so the constraint is satisfied even on the legacy fallback path.
+// snapshotSpoolPlacement selects fsmSnapDir whenever the streaming-token
+// path is wired. The legacy fallback reads the spool in place.
 func (s *snapshotSpool) FinalizeAsFSMFile(fsmSnapDir string, index uint64, crc32c uint32) error {
 	if s == nil || s.file == nil {
 		return errors.New("snapshot spool: finalize on closed/nil spool")
