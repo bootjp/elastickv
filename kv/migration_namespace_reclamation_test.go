@@ -74,3 +74,22 @@ func TestNamespaceConfigurationReloadAcrossReclaimedRange(t *testing.T) {
 	_, err = restored.GetAt(ctx, migrationConfigurationIndexKey, ^uint64(0))
 	require.ErrorIs(t, err, store.ErrMVCCHistoryRangeFence)
 }
+
+func TestNamespaceFloorRequiresCandidateValidationBeforeRestore(t *testing.T) {
+	t.Parallel()
+	fsm := &kvFSM{store: store.NewMVCCStore()}
+	fsm.ttlInlineFenceReady.Store(true)
+	input := bytes.NewReader([]byte("unread snapshot"))
+	commit := func() error { t.Fatal("unsupported restore must not publish"); return nil }
+	for _, tc := range []struct {
+		minimum uint64
+		want    error
+	}{
+		{0, ErrMigrationNamespaceProtocol}, {11, ErrMigrationNamespaceProtocol}, {1, store.ErrNotSupported},
+	} {
+		err := fsm.RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(input, 10, nil, tc.minimum, commit)
+		require.ErrorIs(t, err, tc.want)
+		require.Equal(t, input.Size(), int64(input.Len()))
+		require.True(t, fsm.ttlInlineFenceReady.Load())
+	}
+}

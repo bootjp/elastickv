@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
-	"github.com/bootjp/elastickv/internal/raftmembership"
 	pb "github.com/bootjp/elastickv/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -16,9 +15,8 @@ type OperationalServices struct {
 	// LeaderServices share the overall health status, including the unnamed service.
 	LeaderServices []string
 	// StaticServices stay available on followers until shutdown.
-	StaticServices    []string
-	Membership        raftmembership.AddHook
-	VersionCASCapable bool
+	StaticServices []string
+	Admin          ServerOptions
 }
 
 func RegisterOperationalServices(ctx context.Context, gs *grpc.Server, engine raftengine.Engine, opts OperationalServices) {
@@ -29,7 +27,7 @@ func RegisterOperationalServices(ctx context.Context, gs *grpc.Server, engine ra
 		panic("raftadmin: RegisterOperationalServices requires non-nil context")
 	}
 
-	pb.RegisterRaftAdminServer(gs, NewServerWithInterceptor(engine, opts.Membership, opts.VersionCASCapable))
+	pb.RegisterRaftAdminServer(gs, NewServer(engine, opts.Admin))
 
 	healthSrv := health.NewServer()
 	healthpb.RegisterHealthServer(gs, healthSrv)

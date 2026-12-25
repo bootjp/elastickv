@@ -1764,7 +1764,11 @@ func elemToMutation(req *Elem[OP]) *pb.Mutation {
 // docs/design/2026_05_29_implemented_composed1_cross_group_commit_guard.md).
 // Zero is the legacy "unpinned" sentinel.
 func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, reqs []*Elem[OP], readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) *pb.Request {
-	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(reqs), readKeys, observedRouteVersion, writeFenceBypassKeys, operationID...)
+	meta := TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: prevCommitTS}
+	if len(operationID) != 0 {
+		meta.AttemptID = operationID[0]
+	}
+	request := newOnePhaseTxnRequest(startTS, meta, len(reqs), readKeys, observedRouteVersion, writeFenceBypassKeys)
 	for _, elem := range reqs {
 		request.Mutations = append(request.Mutations, elemToMutation(elem))
 	}
@@ -1777,16 +1781,12 @@ func onePhaseTxnRequestWithPrevCommit(startTS, commitTS, prevCommitTS uint64, pr
 
 // newOnePhaseTxnRequest reserves room for the ordered mutations after the
 // transaction metadata. The sharded coordinator already encoded them during routing.
-func newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS uint64, primaryKey []byte, mutationCount int, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) *pb.Request {
+func newOnePhaseTxnRequest(startTS uint64, meta TxnMeta, mutationCount int, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte) *pb.Request {
 	muts := make([]*pb.Mutation, 1, mutationCount+1)
-	var id []byte
-	if len(operationID) != 0 {
-		id = operationID[0]
-	}
 	muts[0] = &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: prevCommitTS, AttemptID: id}),
+		Value: EncodeTxnMeta(meta),
 	}
 	return &pb.Request{
 		IsTxn:                true,

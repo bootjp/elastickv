@@ -1924,10 +1924,8 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 	if minimum == 0 || minimum > index {
 		return errors.WithStack(ErrMigrationNamespaceProtocol)
 	}
-	if _, ok := f.store.(interface {
-		RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
-			encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
-	}); !ok {
+	restorer, ok := f.store.(candidateSnapshotRestorer)
+	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
 	validate := func(candidate store.MVCCStore) error {
@@ -1943,23 +1941,34 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 		}
 		return (&kvFSM{store: candidate}).RecoverNamespaceConfiguration(index, members)
 	}
-	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+	return f.restoreSnapshotCandidate(r, index, commit, restorer, validate)
+}
+
+type candidateSnapshotRestorer interface {
+	RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
+		encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+}
+
+type checkedSnapshotRestorer interface {
+	RestoreWithRaftSnapshotCommitAtChecked(io.Reader, uint64, func() error, encryption.SnapshotCheckpoint) error
+}
+
+func (f *kvFSM) restoreSnapshotCandidate(r io.Reader, index uint64, commit func() error,
+	restorer candidateSnapshotRestorer, validate func(store.MVCCStore) error,
+) error {
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		return restorer.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(payload, index, commit, checkpoint, validate)
+	})
 }
 
 func (f *kvFSM) restoreWithRaftSnapshotCommitAtValidated(r io.Reader, index uint64, commit func() error,
 	validate func(store.MVCCStore) error,
 ) error {
+	if restorer, ok := f.store.(candidateSnapshotRestorer); ok {
+		return f.restoreSnapshotCandidate(r, index, commit, restorer, validate)
+	}
 	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
-		if checked, ok := f.store.(interface {
-			RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
-				encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
-		}); ok {
-			return checked.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(payload, index, commit, checkpoint,
-				validate)
-		}
-		if checked, ok := f.store.(interface {
-			RestoreWithRaftSnapshotCommitAtChecked(io.Reader, uint64, func() error, encryption.SnapshotCheckpoint) error
-		}); ok {
+		if checked, ok := f.store.(checkedSnapshotRestorer); ok {
 			return checked.RestoreWithRaftSnapshotCommitAtChecked(payload, index, commit, checkpoint)
 		}
 		if restorer, ok := f.store.(raftengine.IndexedSnapshotCommitRestorer); ok {

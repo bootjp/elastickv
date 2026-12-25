@@ -222,7 +222,7 @@ func TestServerMapsEngineAdminMethods(t *testing.T) {
 			},
 		},
 	}
-	server := NewServer(engine)
+	server := NewServer(engine, ServerOptions{})
 
 	statusResp, err := server.Status(context.Background(), &pb.RaftAdminStatusRequest{})
 	require.NoError(t, err)
@@ -310,7 +310,7 @@ func TestServerMapsEngineAdminMethods(t *testing.T) {
 func TestTransferLeadershipPartialLegacyTargetRejected(t *testing.T) {
 	t.Parallel()
 	engine := &fakeEngine{status: raftengine.Status{State: raftengine.StateLeader}}
-	server := NewServer(engine)
+	server := NewServer(engine, ServerOptions{})
 
 	_, err := server.TransferLeadership(context.Background(), &pb.RaftAdminTransferLeadershipRequest{
 		TargetAddress: "127.0.0.1:50052",
@@ -350,19 +350,28 @@ func operationalConn(t *testing.T, engine raftengine.Engine, opts OperationalSer
 
 func TestRegisterOperationalServicesReportsVersionCAS(t *testing.T) {
 	t.Parallel()
-	for _, enabled := range []bool{false, true} {
-		conn := operationalConn(t, &fakeEngine{}, OperationalServices{VersionCASCapable: enabled})
+	for _, tc := range []struct {
+		state         raftengine.State
+		enabled, want bool
+	}{
+		{raftengine.StateLeader, false, false},
+		{raftengine.StateLeader, true, true},
+		{raftengine.StateFollower, true, true},
+		{raftengine.StateShutdown, true, false},
+	} {
+		engine := &fakeEngine{status: raftengine.Status{State: tc.state}}
+		conn := operationalConn(t, engine, OperationalServices{Admin: ServerOptions{VersionCASCapable: tc.enabled}})
 		resp, err := pb.NewRaftAdminClient(conn).Status(t.Context(), &pb.RaftAdminStatusRequest{})
 		require.NoError(t, err)
-		require.Equal(t, enabled, resp.GetSupportsFixedGroupCas())
-		require.Equal(t, enabled, resp.GetSupportsScopedCas())
+		require.Equal(t, tc.want, resp.GetSupportsFixedGroupCas())
+		require.Equal(t, tc.want, resp.GetSupportsScopedCas())
 	}
 }
 
 func TestRegisterOperationalServicesInstallsMembershipHook(t *testing.T) {
 	t.Parallel()
 	hook := &recordingInterceptor{retErr: status.Error(codes.FailedPrecondition, "unsupported member")}
-	conn := operationalConn(t, &fakeEngine{}, OperationalServices{Membership: hook})
+	conn := operationalConn(t, &fakeEngine{}, OperationalServices{Admin: ServerOptions{Membership: hook}})
 	_, err := pb.NewRaftAdminClient(conn).AddLearner(t.Context(), &pb.RaftAdminAddLearnerRequest{
 		Id: "candidate", Address: "candidate:7001",
 	})
@@ -494,7 +503,7 @@ func TestServer_AddVoter_InvokesInterceptorBeforeConfChange(t *testing.T) {
 	var order []string
 	engine := &fakeEngine{addVoterHook: func() { order = append(order, "addVoter") }}
 	interceptor := &recordingInterceptor{preHook: func(string) { order = append(order, "preAdd") }}
-	server := NewServerWithInterceptor(engine, interceptor)
+	server := NewServer(engine, ServerOptions{Membership: interceptor})
 	resp, err := server.AddVoter(context.Background(), &pb.RaftAdminAddVoterRequest{Id: "n42", Address: "127.0.0.1:9999"})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -511,7 +520,7 @@ func TestServer_AddVoter_InterceptorErrorAbortsConfChange(t *testing.T) {
 	engine := &fakeEngine{}
 	sentinel := context.DeadlineExceeded
 	interceptor := &recordingInterceptor{retErr: sentinel}
-	server := NewServerWithInterceptor(engine, interceptor)
+	server := NewServer(engine, ServerOptions{Membership: interceptor})
 	resp, err := server.AddVoter(context.Background(), &pb.RaftAdminAddVoterRequest{Id: "n42", Address: "127.0.0.1:9999"})
 	require.Error(t, err)
 	require.Nil(t, resp)
@@ -526,7 +535,7 @@ func TestServer_AddVoter_InterceptorErrorAbortsConfChange(t *testing.T) {
 func TestServer_AddVoter_NilInterceptorSkipsPreStep(t *testing.T) {
 	t.Parallel()
 	engine := &fakeEngine{}
-	server := NewServer(engine) // nil interceptor by construction
+	server := NewServer(engine, ServerOptions{}) // nil interceptor by construction
 	resp, err := server.AddVoter(context.Background(), &pb.RaftAdminAddVoterRequest{Id: "n42", Address: "127.0.0.1:9999"})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -559,7 +568,7 @@ func TestServer_AddMemberRejectsPendingConfigBeforeInterceptor(t *testing.T) {
 			t.Parallel()
 			engine := &fakeEngine{status: raftengine.Status{PendingConfChange: true}}
 			interceptor := &recordingInterceptor{}
-			server := NewServerWithInterceptor(engine, interceptor)
+			server := NewServer(engine, ServerOptions{Membership: interceptor})
 
 			err := test.call(server)
 			require.Equal(t, codes.FailedPrecondition, status.Code(err))
@@ -582,7 +591,7 @@ func TestServerSerializesMembershipInterceptorAndProposal(t *testing.T) {
 		<-releaseFirstProposal
 	}}
 	interceptor := &recordingInterceptor{preHook: func(id string) { interceptorCalls <- id }}
-	server := NewServerWithInterceptor(engine, interceptor)
+	server := NewServer(engine, ServerOptions{Membership: interceptor})
 
 	firstDone := make(chan error, 1)
 	go func() {
@@ -618,7 +627,7 @@ func TestServer_AddLearner_InterceptorContract(t *testing.T) {
 		t.Parallel()
 		engine := &fakeEngine{}
 		interceptor := &recordingInterceptor{}
-		server := NewServerWithInterceptor(engine, interceptor)
+		server := NewServer(engine, ServerOptions{Membership: interceptor})
 		_, err := server.AddLearner(context.Background(), &pb.RaftAdminAddLearnerRequest{Id: "l1", Address: "127.0.0.1:9000"})
 		require.NoError(t, err)
 		require.Equal(t, []string{"l1@127.0.0.1:9000"}, interceptor.calls)
@@ -628,7 +637,7 @@ func TestServer_AddLearner_InterceptorContract(t *testing.T) {
 		t.Parallel()
 		engine := &fakeEngine{}
 		interceptor := &recordingInterceptor{retErr: context.DeadlineExceeded}
-		server := NewServerWithInterceptor(engine, interceptor)
+		server := NewServer(engine, ServerOptions{Membership: interceptor})
 		_, err := server.AddLearner(context.Background(), &pb.RaftAdminAddLearnerRequest{Id: "l1", Address: "127.0.0.1:9000"})
 		require.Error(t, err)
 		require.Equal(t, 0, len(engine.addLearnerCalls))
@@ -636,7 +645,7 @@ func TestServer_AddLearner_InterceptorContract(t *testing.T) {
 	t.Run("nil interceptor skips pre-step", func(t *testing.T) {
 		t.Parallel()
 		engine := &fakeEngine{}
-		server := NewServer(engine)
+		server := NewServer(engine, ServerOptions{})
 		_, err := server.AddLearner(context.Background(), &pb.RaftAdminAddLearnerRequest{Id: "l1", Address: "127.0.0.1:9000"})
 		require.NoError(t, err)
 		require.Equal(t, 1, len(engine.addLearnerCalls))

@@ -96,19 +96,16 @@ func migrationMembershipInterceptor(runtime *clusterbootstrap.GroupRuntime, shar
 	if runtime == nil {
 		return next
 	}
+	prepare := newPrepareEvidenceMembershipGate(shards, runtime.Spec.ID, next)
 	// Dedicated TSO has neither KV migration controls nor an MVCC namespace.
 	if runtime.Spec.ID == noderuntime.DedicatedTSORaftGroupID {
-		return newPrepareEvidenceMembershipGate(shards, runtime.Spec.ID, next)
+		return prepare
 	}
-	// Once every current member advertises V4, only a new binary may become
-	// a member. This closes the race between Redis's peer capability probe
-	// and a concurrent membership change on the Raft leader.
-	probeAttempt := func(ctx context.Context, address string) error {
-		return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address,
-			clusterbootstrap.BootstrapRuntimeDialOptions([]*clusterbootstrap.GroupRuntime{runtime}))
-	}
-	prepare := newPrepareEvidenceMembershipGate(shards, runtime.Spec.ID, next)
 	dialOptions := clusterbootstrap.BootstrapRuntimeDialOptions([]*clusterbootstrap.GroupRuntime{runtime})
+	// Probe transaction support before namespace admission can register the member.
+	probeAttempt := func(ctx context.Context, address string) error {
+		return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address, dialOptions)
+	}
 	protocols := adapter.NewMigrationMembershipGate(runtime.Store, adapter.MigrationMemberProtocolsConfigured(),
 		adapter.NewMigrationMemberProtocolProbe(token, dialOptions), prepare)
 	namespace := adapter.NewMigrationNamespaceMembershipGate(runtime.Store, clusterbootstrap.RuntimeCore(runtime).SnapshotEngine(), proposer, token, protocols, etcdraftengine.DeriveNodeID, dialOptions)

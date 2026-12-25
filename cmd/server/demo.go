@@ -366,7 +366,7 @@ func setupGRPC(ctx context.Context, engine raftengine.Engine, registerTransport 
 		func(ctx context.Context, address string) error {
 			return adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, address)
 		}, nil)
-	internalraftadmin.RegisterOperationalServices(ctx, s, engine, internalraftadmin.OperationalServices{LeaderServices: []string{"RawKV"}, Membership: attemptMembers})
+	internalraftadmin.RegisterOperationalServices(ctx, s, engine, internalraftadmin.OperationalServices{LeaderServices: []string{"RawKV"}, Admin: internalraftadmin.ServerOptions{Membership: attemptMembers}})
 	return s, gs
 }
 

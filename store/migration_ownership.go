@@ -346,7 +346,7 @@ func migrationOwnershipOverlaps(a, b MigrationOwnershipState) bool {
 		(len(b.RouteEnd) == 0 || bytes.Compare(a.RouteStart, b.RouteEnd) < 0)
 }
 
-func validateOwnershipGuard(state MigrationOwnershipState, guards []TargetStagedReadinessState, retired bool, promoted ...bool) error {
+func validateOwnershipGuard(state MigrationOwnershipState, guards []TargetStagedReadinessState, retired, promoted bool) error {
 	if retired {
 		return nil // The immutable existing certificate is checked by replacement.
 	}
@@ -356,7 +356,7 @@ func validateOwnershipGuard(state MigrationOwnershipState, guards []TargetStaged
 		}
 		// Rollback to the source retains its tracked live data. Target ownership
 		// acquisition needs a separate data-ready control and is not accepted here.
-		if ownershipClearMatches(state, guard, len(promoted) > 0 && promoted[0]) {
+		if ownershipClearMatches(state, guard, promoted) {
 			return nil
 		}
 	}

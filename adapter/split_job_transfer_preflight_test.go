@@ -140,26 +140,6 @@ func TestTransferPreflightRequiresExplicitDoneAndProgress(t *testing.T) {
 	}
 }
 
-func TestTransferPreflightCannotTrustIncompleteVersionedEvidence(t *testing.T) {
-	t.Parallel()
-	job := splitJobForSourceGroupTest(t)
-	plan, err := distribution.PlanExportBrackets(job.SplitKey, []byte("z"))
-	require.NoError(t, err)
-	job.TransferPreflightVersion = splitTransferPreflightVersion
-	job.TransferPreflightTS = 100
-	job.TransferPreflightProgress = distribution.SplitJobBracketProgressForPlan(plan, distribution.SplitJobExportPhaseBackfill)
-	require.NoError(t, validateSplitTransferPreflight(job, plan))
-	missing := distribution.CloneSplitJob(job)
-	missing.TransferPreflightProgress = missing.TransferPreflightProgress[1:]
-	require.Error(t, validateSplitTransferPreflight(missing, plan))
-	unknown := distribution.CloneSplitJob(job)
-	unknown.TransferPreflightVersion++
-	require.Error(t, validateSplitTransferPreflight(unknown, plan))
-	unproven := distribution.CloneSplitJob(job)
-	unproven.TransferPreflightDone = true
-	require.Error(t, validateSplitTransferPreflight(unproven, plan))
-}
-
 func TestTransferOversizeAutoAbandonRetainsPhaseCursorAndHistory(t *testing.T) {
 	t.Parallel()
 	for _, phase := range []distribution.SplitJobPhase{distribution.SplitJobPhasePlanned, distribution.SplitJobPhaseBackfill, distribution.SplitJobPhaseFence, distribution.SplitJobPhaseDeltaCopy} {

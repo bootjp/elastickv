@@ -39,7 +39,7 @@ func TestPromotionInterceptorRunsBeforeProposal(t *testing.T) {
 				}
 				return nil
 			}}
-			server := NewServerWithInterceptor(engine, hook)
+			server := NewServer(engine, ServerOptions{Membership: hook})
 			resp, err := server.PromoteLearner(t.Context(), &pb.RaftAdminPromoteLearnerRequest{
 				Id: "candidate", PreviousIndex: 7, MinAppliedIndex: 99,
 			})
@@ -75,7 +75,7 @@ func TestPromotionInterceptorRejectsMissingAddressOrPendingConfiguration(t *test
 				t.Fatal("invalid configuration must not reach the capability probe")
 				return nil
 			}}
-			server := NewServerWithInterceptor(engine, hook)
+			server := NewServer(engine, ServerOptions{Membership: hook})
 			resp, err := server.PromoteLearner(t.Context(), &pb.RaftAdminPromoteLearnerRequest{Id: "candidate", MinAppliedIndex: 99})
 			require.Equal(t, codes.FailedPrecondition, status.Code(err))
 			require.Nil(t, resp)
@@ -88,7 +88,7 @@ func TestPromotionPreservesAddOnlyInterceptor(t *testing.T) {
 	t.Parallel()
 	engine := &fakeEngine{}
 	hook := &recordingInterceptor{retErr: context.DeadlineExceeded}
-	server := NewServerWithInterceptor(engine, hook)
+	server := NewServer(engine, ServerOptions{Membership: hook})
 	resp, err := server.PromoteLearner(t.Context(), &pb.RaftAdminPromoteLearnerRequest{Id: "candidate", MinAppliedIndex: 99})
 	require.NoError(t, err)
 	require.Equal(t, uint64(44), resp.GetIndex())
