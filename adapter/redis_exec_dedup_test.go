@@ -517,3 +517,13 @@ func TestExecDedup_DisabledKeepsLegacyPath(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("v1"), val)
 }
+
+// firstWriteKey identifies the item whose key must collide with the retry.
+func firstWriteKey(ops []*kv.Elem[kv.OP]) []byte {
+	for _, e := range ops {
+		if e != nil && e.Op == kv.Put && len(e.Key) > 0 {
+			return e.Key
+		}
+	}
+	return nil
+}

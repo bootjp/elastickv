@@ -10,10 +10,10 @@ import (
 // Delta and migration work share both the timeout and its rotation. Separate
 // rotations still starve migration when any delta handler exhausts every tick.
 func (c *DeltaCompactor) compactBackgroundRotation(ctx context.Context, readTS uint64, snapshotAt time.Time) error {
-	if !c.ttlInlineMu.TryLock() {
+	if !c.backgroundMu.TryLock() {
 		return nil
 	}
-	defer c.ttlInlineMu.Unlock()
+	defer c.backgroundMu.Unlock()
 	plans := c.ttlInlineMigrationTickPlans()
 	c.pruneTTLInlineMigrationPlanStates(plans)
 	var handlers []collectionDeltaHandler
@@ -21,15 +21,17 @@ func (c *DeltaCompactor) compactBackgroundRotation(ctx context.Context, readTS u
 		handlers = c.allHandlers()
 	}
 	total := len(handlers) + len(plans)
-	start := c.rotationStart(&c.backgroundCursor, total)
+	if total > 0 && c.backgroundCursor >= total {
+		c.backgroundCursor = 0
+	}
 	var combined error
-	for offset := range total {
+	for range total {
 		if ctx.Err() != nil {
 			break
 		}
-		index := (start + offset) % total
+		index := c.backgroundCursor
 		err := c.runBackgroundSlot(ctx, handlers, plans, index, readTS, snapshotAt)
-		c.advanceRotation(&c.backgroundCursor, index, total)
+		c.backgroundCursor = (index + 1) % total
 		if err != nil && !errors.Is(err, context.Canceled) {
 			combined = errors.CombineErrors(combined, err)
 		}

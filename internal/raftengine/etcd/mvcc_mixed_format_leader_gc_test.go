@@ -137,7 +137,18 @@ func (c *mixedMVCCCluster) activate(leader *transportTestNode) (store.MVCCActiva
 	return activation, configuration
 }
 
+func (c *mixedMVCCCluster) waitForAllApplied(index uint64) {
+	c.t.Helper()
+	for _, node := range c.nodes {
+		require.Eventually(c.t, func() bool { return node.engine.AppliedIndex() >= index },
+			5*time.Second, 20*time.Millisecond, "replica %d did not apply index %d", node.peer.NodeID, index)
+	}
+}
+
 func (c *mixedMVCCCluster) migrateFollowers(activation store.MVCCActivation, configuration raftengine.NativeConfiguration, digest [32]byte) {
+	// Propose returns after local apply. Stopping a lagging follower here
+	// would leave its startup cut before the activation entry.
+	c.waitForAllApplied(activation.Index)
 	c.close()
 	for i := range c.stores {
 		reader := requireCapability[raftengine.AppliedIndexReader](c.t, c.stores[i])
@@ -265,9 +276,7 @@ func (c *mixedMVCCCluster) applyCleanup(leader *transportTestNode, payload []byt
 	result, err := target.engine.Propose(c.ctx, payload)
 	require.NoError(c.t, err)
 	require.Equal(c.t, store.CleanupVersionsResult{Done: true, DeletedRows: 1, DeletedBytes: plan.Versions[0].Bytes}, result.Response)
-	for i := range c.stores {
-		require.Eventually(c.t, func() bool { return c.nodes[i].engine.AppliedIndex() >= result.CommitIndex }, 5*time.Second, 20*time.Millisecond)
-	}
+	c.waitForAllApplied(result.CommitIndex)
 	c.requireVersionPresence(1, []bool{false, false, false}, "after cleanup")
 	c.requireVersionPresence(2, []bool{true, true, true}, "after cleanup")
 }

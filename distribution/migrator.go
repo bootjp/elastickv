@@ -111,7 +111,6 @@ var (
 	ErrMigrationReservedRange      = errors.New("migration range intersects reserved control prefix")
 	ErrMigrationResolverOwnedRange = errors.New("catalog migration range intersects resolver-owned SQS route")
 	ErrMigrationInvalidRoute       = errors.New("migration route is invalid")
-	ErrMigrationDataMoveRequired   = errors.New("migration data move is not implemented")
 	ErrMigrationSourceRouteChanged = errors.New("migration source route does not match split job")
 )
 
@@ -804,35 +803,6 @@ func InitializeSplitJobPlan(job SplitJob, source RouteDescriptor, nowMs int64) (
 	return out, nil
 }
 
-// AdvanceSameGroupNoop completes the PR4 same-group path without attempting
-// data movement. Cross-group data copy is added by later M2 PRs.
-func AdvanceSameGroupNoop(job SplitJob, source RouteDescriptor, nowMs int64) (SplitJob, error) {
-	planned, err := InitializeSplitJobPlan(job, source, nowMs)
-	if err != nil {
-		return SplitJob{}, err
-	}
-	if planned.TargetGroupID != source.GroupID {
-		return SplitJob{}, errors.WithStack(ErrMigrationDataMoveRequired)
-	}
-
-	planned.Phase = SplitJobPhaseDone
-	planned.TargetPromotionDone = true
-	planned.PromotionCompletedTS = migrationWallMillisToUint64(nowMs)
-	planned.UpdatedAtMs = nowMs
-	planned.TerminalAtMs = nowMs
-	for i := range planned.BracketProgress {
-		planned.BracketProgress[i].Done = true
-	}
-	return planned, nil
-}
-
-// MigrationKnownInternalPrefixes returns the concrete internal data/control
-// prefixes that the user bracket must exclude. It intentionally does not
-// include broad umbrellas such as !txn|, !ddb|, !sqs|, !s3|, or !stream|.
-func MigrationKnownInternalPrefixes() [][]byte {
-	return cloneByteSlices(migrationInternalFamilyPrefixes)
-}
-
 // IsMigrationKnownInternalKey reports whether a raw key belongs to a concrete
 // internal family owned by an explicit export bracket, by the txn-lock drain,
 // or by a peer-local store that the migrator must not export at all.
@@ -996,13 +966,6 @@ func stringsToByteSlices(in []string) [][]byte {
 		out[i] = []byte(in[i])
 	}
 	return out
-}
-
-func migrationWallMillisToUint64(ms int64) uint64 {
-	if ms <= 0 {
-		return 0
-	}
-	return uint64(ms)
 }
 
 func validateSplitJobSource(job SplitJob, source RouteDescriptor) error {

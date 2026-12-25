@@ -896,7 +896,7 @@ func (r *RedisServer) readRedisStringAt(key []byte, readTS uint64, requestContex
 func (r *RedisServer) readRedisStringAtSnapshot(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, *time.Time, error) {
 	ctx := r.redisContext(requestContexts...)
 	return r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
-		return r.snapshotGetAt(key, ts, ctx)
+		return r.doGetAtContext(ctx, key, ts, false)
 	})
 }
 
@@ -969,28 +969,7 @@ func (r *RedisServer) readLegacyTTLWith(key []byte, readTS uint64, get rawGetFn)
 	return &ttl, nil
 }
 
-// rawGetFn is the signature shared by leaderAwareGetAt and snapshotGetAt so
-// that the string-read helpers can be parameterised without duplication.
 type rawGetFn func(key []byte, readTS uint64) ([]byte, error)
-
-// leaderAwareGetAt is a GetAt that honors the per-key leader routing readValueAt
-// uses, but without calling back into hasExpiredTTLAt. Callers are responsible
-// for handling expiration themselves using the TTL they just read.
-func (r *RedisServer) leaderAwareGetAt(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, error) {
-	return r.doGetAt(key, readTS, true, r.redisContext(requestContexts...))
-}
-
-// snapshotGetAt reads at readTS without re-verifying leadership on every call.
-// The caller must have already called coordinator.VerifyLeader() once (e.g. at
-// Lua script startTS acquisition time) before using this method.
-func (r *RedisServer) snapshotGetAt(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, error) {
-	return r.doGetAt(key, readTS, false, r.redisContext(requestContexts...))
-}
-
-func (r *RedisServer) doGetAt(key []byte, readTS uint64, verify bool, requestContexts ...context.Context) ([]byte, error) {
-	return r.doGetAtContext(r.redisContext(requestContexts...),
-		key, readTS, verify)
-}
 
 func (r *RedisServer) doGetAtContext(ctx context.Context, key []byte, readTS uint64, verify bool) ([]byte, error) {
 	if err := checkIssuedGet(ctx, r.store, key, readTS); err != nil {

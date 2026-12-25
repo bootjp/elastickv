@@ -215,14 +215,6 @@ func (r *RedisServer) getLuaPool() *luaStatePool {
 	return r.luaPool
 }
 
-// newLuaStatePool returns a bounded pool sized at DefaultLuaPoolMaxIdle.
-// Used by test fixtures and any caller that does not thread a
-// configured cap through. Production wires the explicit cap via
-// newLuaStatePoolWithMaxIdle from NewRedisServer.
-func newLuaStatePool() *luaStatePool {
-	return newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
-}
-
 // newLuaStatePoolWithMaxIdle returns a pool whose idle backing
 // channel is sized at maxIdle. Non-positive values clamp to
 // DefaultLuaPoolMaxIdle to keep get/put semantics well-defined

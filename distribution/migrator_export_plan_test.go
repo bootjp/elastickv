@@ -478,11 +478,6 @@ func TestMigrationKnownInternalPrefixesAreConcreteOnly(t *testing.T) {
 	} {
 		require.False(t, IsMigrationKnownInternalKey(raw), "umbrella-looking user key %q", raw)
 	}
-
-	prefixes := MigrationKnownInternalPrefixes()
-	require.NotEmpty(t, prefixes)
-	prefixes[0][0] ^= 0xff
-	require.False(t, bytes.Equal(prefixes[0], MigrationKnownInternalPrefixes()[0]), "prefix list must be cloned")
 }
 
 func TestMigrationStagedDataKeyRoundTrip(t *testing.T) {
@@ -532,7 +527,7 @@ func TestValidateMigrationRouteRangeRejectsReservedControlPrefixes(t *testing.T)
 	require.True(t, errors.Is(err, ErrMigrationInvalidRoute), "got %v", err)
 }
 
-func TestSplitJobPlannerAndSameGroupNoop(t *testing.T) {
+func TestInitializeSameGroupSplitJobPlan(t *testing.T) {
 	t.Parallel()
 
 	source := RouteDescriptor{
@@ -560,21 +555,6 @@ func TestSplitJobPlannerAndSameGroupNoop(t *testing.T) {
 		require.Equal(t, SplitJobExportPhaseBackfill, progress.ExportPhase)
 		require.NotEqual(t, MigrationFamilyTxnLock, progress.Family)
 	}
-
-	done, err := AdvanceSameGroupNoop(job, source, 2000)
-	require.NoError(t, err)
-	require.Equal(t, SplitJobPhaseDone, done.Phase)
-	require.True(t, done.TargetPromotionDone)
-	require.Equal(t, uint64(2000), done.PromotionCompletedTS)
-	require.Equal(t, int64(2000), done.TerminalAtMs)
-	for _, progress := range done.BracketProgress {
-		require.True(t, progress.Done)
-	}
-
-	crossGroup := job
-	crossGroup.TargetGroupID = source.GroupID + 1
-	_, err = AdvanceSameGroupNoop(crossGroup, source, 3000)
-	require.True(t, errors.Is(err, ErrMigrationDataMoveRequired), "got %v", err)
 }
 
 func bracketsByFamily(brackets []MigrationBracket) map[uint32]MigrationBracket {

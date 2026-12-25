@@ -81,19 +81,13 @@ type DeltaCompactor struct {
 	// quickly without waiting for the next scheduled pass.
 	urgentCh chan urgentCompactionRequest
 
-	stateMu      sync.Mutex
-	backoffUntil time.Time
-	// backgroundCursor rotates delta handlers and migration plans together.
-	// ttlInlinePlanCursor supports standalone migration passes.
-	backgroundCursor    int
-	ttlInlinePlanCursor int
-
+	stateMu                    sync.Mutex
+	backoffUntil               time.Time
 	ttlInlineGroupsUnknownOnce sync.Once
 
-	// ttlInlineMu lets one tick at a time run the TTL-inline migration, so a
-	// plan's pages are scanned, tallied and reported in order. A tick that
-	// finds it held skips the migration.
-	ttlInlineMu sync.Mutex
+	// One tick at a time advances the shared delta and TTL migration rotation.
+	backgroundMu     sync.Mutex
+	backgroundCursor int
 }
 
 // DeltaCompactorOption configures a DeltaCompactor.
@@ -370,30 +364,6 @@ func (c *DeltaCompactor) syncOnceOwned(ctx context.Context) error {
 			"error", combined)
 	}
 	return errors.WithStack(combined)
-}
-
-// rotationStart returns where a rotation over total items starts this tick.
-// cursor is one of the compactor's rotation cursors, guarded by stateMu.
-func (c *DeltaCompactor) rotationStart(cursor *int, total int) int {
-	if total <= 0 {
-		return 0
-	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if *cursor < 0 || *cursor >= total {
-		*cursor = 0
-	}
-	return *cursor
-}
-
-// advanceRotation moves cursor past current, the item a tick just ran.
-func (c *DeltaCompactor) advanceRotation(cursor *int, current, total int) {
-	if total <= 0 {
-		return
-	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	*cursor = (current + 1) % total
 }
 
 func (c *DeltaCompactor) compactHandlerSafely(ctx context.Context, h collectionDeltaHandler, readTS uint64) (err error) {

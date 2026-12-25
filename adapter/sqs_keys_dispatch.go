@@ -130,9 +130,8 @@ func effectivePartitionCount(meta *sqsQueueMeta) uint32 {
 
 // sqsMsgVisScanBoundsDispatch returns the start/end byte ranges that
 // ReceiveMessage's per-partition visibility-index scan iterates.
-// Mirrors sqsMsgVisScanBounds (legacy keyspace) but parametrises the
-// prefix on partition when the queue is partitioned. The bounds are
-// always [prefix||u64(0), prefix||u64(maxVisibleAtMillis+1)) so
+// Only partitioned queues include the partition in the prefix. For
+// nonnegative timestamps the bounds are [prefix||u64(0), prefix||u64(maxVisibleAtMillis+1)) so
 // messages with visible_at == maxVisibleAtMillis are included.
 func sqsMsgVisScanBoundsDispatch(meta *sqsQueueMeta, queueName string, partition uint32, gen uint64, maxVisibleAtMillis int64) (start, end []byte) {
 	prefix := sqsMsgVisPrefixForQueueDispatch(meta, queueName, partition, gen)

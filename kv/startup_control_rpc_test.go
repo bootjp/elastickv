@@ -76,8 +76,7 @@ func startupControlPublicCache(t *testing.T, service pb.DistributionServer) *GRP
 			return connection, errors.WithStack(err)
 		}))
 	require.NoError(t, err)
-	cache := &GRPCConnCache{}
-	cache.storeConn("public.test:1", conn)
+	cache := &GRPCConnCache{conns: map[string]*grpc.ClientConn{"public.test:1": conn}}
 	t.Cleanup(func() {
 		require.NoError(t, cache.Close())
 		server.Stop()

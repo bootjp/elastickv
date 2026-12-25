@@ -2578,12 +2578,9 @@ func (s *pebbleStore) DeletePrefixAtRaft(ctx context.Context, prefix []byte, exc
 }
 
 // DeletePrefixAtRaftAt is DeletePrefixAtRaft with the raft entry
-// index threaded through. handleDelPrefix builds an independent
-// pebble.Batch separate from applyMutationsWithOpts, so the meta
-// key bundle must happen here too — otherwise DEL_PREFIX entries
-// would land without bumping metaAppliedIndex and silently leave
-// LastAppliedIndex behind the true applied count for any workload
-// that uses DEL_PREFIX. PR #910 design §2.
+// index threaded through. Prefix deletes can bypass applyMutationsWithOpts,
+// so this path must also include metaAppliedIndex in the delete batch.
+// Otherwise LastAppliedIndex would lag committed DEL_PREFIX entries. PR #910 design §2.
 func (s *pebbleStore) DeletePrefixAtRaftAt(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS, appliedIndex uint64) error {
 	return s.DeletePrefixesAtRaftAt(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, appliedIndex)
 }

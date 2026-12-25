@@ -135,12 +135,6 @@ func (b *leaderProxyCircuitBreaker) releaseRequest(requestID uint64) {
 	b.owner = 0
 }
 
-func (b *leaderProxyCircuitBreaker) owns(identity leaderProxyIdentity, requestID uint64) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.initialized && b.identity == identity && b.owner == requestID
-}
-
 func (b *leaderProxyCircuitBreaker) mayRetryAfterOpen(current leaderProxyIdentity, requestID uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -8,7 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStoredRedisHashCodec_RoundTripProto(t *testing.T) {
+// marshalHashValue builds fixtures for the legacy single-key hash format.
+func marshalHashValue(v redisHashValue) ([]byte, error) {
+	return marshalStoredRedisMessage(storedRedisHashProtoPrefix, &pb.RedisHashValue{Entries: v})
+}
+
+func TestStoredRedisHashCodec_DecodesLegacyProto(t *testing.T) {
 	t.Parallel()
 
 	value := redisHashValue{

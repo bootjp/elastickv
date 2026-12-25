@@ -716,3 +716,17 @@ func initS3AdmissionMultipartUpload(t *testing.T, server *S3Server, bucket strin
 	require.NotEmpty(t, initResult.UploadId)
 	return initResult.UploadId
 }
+
+func newS3PutAdmission(maxBytes int64, timeout time.Duration) *s3PutAdmission {
+	return newS3PutAdmissionWithChunked(maxBytes, timeout, true)
+}
+
+func withS3PutAdmissionForTest(maxBytes int64, timeout time.Duration) S3ServerOption {
+	return func(server *S3Server) {
+		if server == nil {
+			return
+		}
+		server.putAdmission = newS3PutAdmission(maxBytes, timeout)
+		server.observeS3PutAdmissionInflight()
+	}
+}

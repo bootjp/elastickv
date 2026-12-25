@@ -38,7 +38,7 @@ func TestSplitMigrationRejectsResolverOwnedSQSRoute(t *testing.T) {
 				require.NoError(t, err)
 			}
 			job.TargetGroupID = source.GroupID
-			_, err = AdvanceSameGroupNoop(job, source, 1000)
+			_, err = InitializeSplitJobPlan(job, source, 1000)
 			require.NoError(t, err, "same-group splits do not change partition ownership")
 		})
 	}

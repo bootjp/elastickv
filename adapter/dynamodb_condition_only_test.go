@@ -288,6 +288,10 @@ func TestDynamoDBConditionOnlyPreparedBeforeSeal(t *testing.T) {
 	key, err := schema.itemKeyFromAttributes(check.ConditionCheck.Key)
 	require.NoError(t, err)
 	other := tableCondition(schema.TableName, "other", "attribute_exists(pk)")
+	// Advance the HLC beyond the seed so the following operations can
+	// share a physical millisecond even when Raft writes take time.
+	const oneSecondHLC = 1000 << kv.HLCLogicalBits
+	server.coordinator.Clock().Observe(st.LastCommitTS() + oneSecondHLC)
 	_, err = server.putItemWithRetry(ctx, putItemInput{TableName: schema.TableName, Item: other.ConditionCheck.Key})
 	require.NoError(t, err)
 	otherKey, err := schema.itemKeyFromAttributes(other.ConditionCheck.Key)
@@ -304,13 +308,19 @@ func TestDynamoDBConditionOnlyPreparedBeforeSeal(t *testing.T) {
 		require.NoError(t, err)
 	}
 	phase(pb.Phase_PREPARE)
+	// Reserve the delete's commit timestamp before the seal, but withhold
+	// COMMIT until the condition guard encounters the prepared intent.
+	commitTS, err := kv.NextTimestampAfterThrough(ctx, server.coordinator, start, "prepared condition delete")
+	require.NoError(t, err)
+	require.Greater(t, commitTS, start)
 	trace := &conditionOnlyTrace{CoordinatorForwarder: kv.CoordinatorForwarder{Inner: server.coordinator}}
 	trace.afterFinal = func(err error) {
 		// The local MVCC backend still exposes the pre-PREPARE value. Its
 		// synthetic guard must conflict before we let the delete resolve.
 		require.ErrorIs(t, err, kv.ErrTxnLocked)
-		meta.CommitTS = start + 1
-		require.Greater(t, trace.seals[0], meta.CommitTS)
+		require.NotEmpty(t, trace.seals)
+		require.Greater(t, trace.seals[0], commitTS)
+		meta.CommitTS = commitTS
 		phase(pb.Phase_COMMIT)
 	}
 	shards := conditionTestShardStore(st)

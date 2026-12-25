@@ -125,7 +125,7 @@ func TestRaftEnvelope_RejectsStorageEnvelope(t *testing.T) {
 	t.Parallel()
 	c, kid := raftFixture(t)
 	nonce := newRandomNonce(t)
-	// Build a storage envelope by hand: AAD = HeaderAADBytes ‖ value-header ‖ pebble-key.
+	// Build a storage envelope by hand: AAD = envelope-header ‖ value-header ‖ pebble-key.
 	storageAAD := encryption.AppendHeaderAADBytes(nil, encryption.EnvelopeVersionV1, 0, kid)
 	storageAAD = append(storageAAD, []byte("synthetic 9B header")...)
 	storageAAD = append(storageAAD, []byte("synthetic pebble key")...)

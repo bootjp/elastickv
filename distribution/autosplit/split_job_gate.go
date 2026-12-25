@@ -11,17 +11,9 @@ type splitJobSnapshotSource interface {
 	ListSplitJobsAt(ctx context.Context, ts uint64) ([]distribution.SplitJob, error)
 }
 
-// activeSplitJobRouteIDs reads the exact catalog snapshot used by a tick.
-// FAILED jobs remain active until they are retried or abandoned.
-func activeSplitJobRouteIDs(
-	ctx context.Context, source CatalogSnapshotSource, snapshot distribution.CatalogSnapshot,
-) (map[uint64]struct{}, error) {
-	busyRoutes, _, err := activeSplitJobRoutesAndReservedDelta(ctx, source, snapshot)
-	return busyRoutes, err
-}
-
 // activeSplitJobRoutesAndReservedDelta counts only jobs whose source is in the
 // catalog snapshot but whose working-source route has not appeared there yet.
+// FAILED jobs remain active until they are retried or abandoned.
 func activeSplitJobRoutesAndReservedDelta(
 	ctx context.Context, source CatalogSnapshotSource, snapshot distribution.CatalogSnapshot,
 ) (map[uint64]struct{}, int, error) {

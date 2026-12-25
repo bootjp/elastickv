@@ -61,8 +61,7 @@ func TestGRPCSnapshotTransportRoundTripsSSTIngestPayload(t *testing.T) {
 	transport := NewGRPCTransport(nil)
 	transport.SetSpoolDir(t.TempDir())
 	transport.SetFSMSnapDir(fsmSnapDir)
-	received, err := transport.receiveSnapshotStream(&testSendSnapshotServer{chunks: chunks})
-	require.NoError(t, err)
+	received := receiveTestSnapshot(t, transport, &testSendSnapshotServer{chunks: chunks})
 	require.True(t, isSnapshotToken(received.Snapshot.Data))
 
 	dstStore, err := store.NewPebbleStore(filepath.Join(t.TempDir(), "dst"))

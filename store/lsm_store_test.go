@@ -7,10 +7,12 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -574,22 +576,20 @@ func TestPebbleStore_RestoreWaitsForMaintenanceLock(t *testing.T) {
 	// so a t.Fatal while it is held would hang until the package timeout.
 	unlock := sync.OnceFunc(ps.maintenanceMu.Unlock)
 	defer unlock()
+	// Stop at the first snapshot read. Replacing an empty database can
+	// take longer than the blocking check even without the lock.
+	readErr := errors.New("restore reached the snapshot reader")
 	done := make(chan error, 1)
 	started := make(chan struct{}, 1)
 	go func() {
 		started <- struct{}{}
-		done <- ps.Restore(bytes.NewReader(nil))
+		done <- ps.Restore(iotest.ErrReader(readErr))
 	}()
 
 	requireChannelBlocked(t, done, started)
 	unlock()
 
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for restore")
-	}
+	require.ErrorIs(t, testutil.Recv(t, done, time.Second, "restore did not reach the reader after unlock"), readErr)
 }
 
 func TestSnapshotBatchShouldFlushOnByteLimit(t *testing.T) {

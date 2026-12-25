@@ -21,7 +21,7 @@ func TestProtectedPeerDialDoesNotFallBackWithoutIdentity(t *testing.T) {
 	transport := NewGRPCTransport([]Peer{peer})
 	t.Cleanup(func() { require.NoError(t, transport.Close()) })
 	transport.peerSession = &peerSessionTransport{nodes: map[uint64]peersession.Node{}}
-	client, err := transport.clientForPeer(peer)
+	client, err := transport.clientForPeerContext(t.Context(), peer)
 	require.ErrorIs(t, err, peersession.ErrDenied)
 	require.Nil(t, client)
 	require.Empty(t, transport.conns)
@@ -165,7 +165,7 @@ func TestClosedTransportCannotDialOrPublishPeerClient(t *testing.T) {
 	transport.peerSession = &peerSessionTransport{}
 	require.NoError(t, transport.Close())
 	require.ErrorIs(t, transport.lifecycleCtx.Err(), context.Canceled)
-	client, err := transport.clientForPeer(Peer{NodeID: 2, Address: "127.0.0.1:1"})
+	client, err := transport.clientForPeerContext(t.Context(), Peer{NodeID: 2, Address: "127.0.0.1:1"})
 	require.Error(t, err)
 	require.Nil(t, client)
 	require.Empty(t, transport.conns)
@@ -176,7 +176,7 @@ func TestLegacyTransportCanCreateFreshClientAfterClose(t *testing.T) {
 	peer := Peer{NodeID: 2, Address: "127.0.0.1:1"}
 	transport := NewGRPCTransport([]Peer{peer})
 	t.Cleanup(func() { require.NoError(t, transport.Close()) })
-	old, err := transport.clientForPeer(peer)
+	old, err := transport.clientForPeerContext(t.Context(), peer)
 	require.NoError(t, err)
 	oldConn := transport.conns[peer.Address]
 	require.NoError(t, transport.Close())

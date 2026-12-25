@@ -160,7 +160,7 @@ func TestApplyRouteContextReadinessOCCAndPrefixDelete(t *testing.T) {
 			readKeys, err := f.onePhaseConflictReadKeys(ctx, muts, [][]byte{key})
 			require.NoError(t, err)
 			require.Equal(t, [][]byte{key, stagedKey}, readKeys)
-			require.NoError(t, f.handleDelPrefix(ctx, key, 150))
+			require.NoError(t, f.handleDelPrefixWithFloorSnapshot(ctx, key, 150, nil))
 			_, err = f.store.GetAt(ctx, key, 150)
 			require.ErrorIs(t, err, store.ErrKeyNotFound)
 			_, err = f.store.GetAt(ctx, stagedKey, 150)
