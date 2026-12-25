@@ -166,8 +166,13 @@ func tsoEnablementStart(t *testing.T, base, peerConfigDir string, profile []node
 	}
 	t.Cleanup(node.close)
 	require.Eventually(t, func() bool {
-		return node.runtimes[0].PublicReady() && node.runtimes[1].PublicReady()
-	}, enablementE2EWait, 10*time.Millisecond, "both protected groups must reach DataReady without synthetic recovery publication")
+		for _, runtime := range node.runtimes {
+			if !runtime.PublicReady() {
+				return false
+			}
+		}
+		return true
+	}, enablementE2EWait, 10*time.Millisecond, "all protected groups must reach DataReady without synthetic recovery publication")
 	for _, group := range profile {
 		require.Equal(t, peersession.DataReady, domain.Admission.Stage(group.ID))
 	}

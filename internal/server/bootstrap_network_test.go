@@ -275,13 +275,6 @@ func TestBootstrapNetworkKeepsPrepareControlTypedAfterDataReady(t *testing.T) {
 		handled, err := f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address,
 			pb.Internal_GetPrepareEvidenceState_FullMethodName, request, &reply)
 		require.True(t, handled)
-		if errors.Is(err, peersession.ErrDenied) {
-			// DataReady revokes the cached startup session. The retry must
-			// open a new typed session for the new admission generation.
-			handled, err = f.network.Startup(ctx, bootstrapNetworkTestGroup, f.address,
-				pb.Internal_GetPrepareEvidenceState_FullMethodName, request, &reply)
-			require.True(t, handled)
-		}
 		require.NoError(t, err)
 		require.True(t, reply.GetSupported())
 	}
