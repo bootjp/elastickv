@@ -185,11 +185,21 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func assertV4PrepareDrainPending(t *testing.T, ctx context.Context, p *multiEnablementProcess) {
 	t.Helper()
-	request := kv.NewReadRequest(ctx, p.coordinate, p.shards, nil)
-	defer request.Close()
-	_, err := request.LatestStableTargets(request.Context(), "before prepare drain worker",
-		[]kv.ReadFenceTarget{{GroupID: 1}, {GroupID: 2}})
+	_, err := v4StableSnapshot(ctx, p, "before prepare drain worker")
 	require.ErrorIs(t, err, kv.ErrSnapshotPrepareDrainPending)
+}
+
+// The Redis ingress owns data admission throughout snapshot issuance, including
+// local VerifyLeader and watermark proposals. Exercise the same ownership here.
+func v4StableSnapshot(ctx context.Context, p *multiEnablementProcess, label string) (kv.ReadSnapshot, error) {
+	owned, finish, err := p.domain.OperationAdmission(ctx, p.runtime.Spec.ID, kv.AdmissionData)
+	if err != nil {
+		return kv.ReadSnapshot{}, errors.WithStack(err)
+	}
+	request := kv.NewReadRequest(owned, p.coordinate, p.shards, nil)
+	defer request.Close()
+	snapshot, err := request.LatestStableTargets(request.Context(), label, []kv.ReadFenceTarget{{GroupID: 1}, {GroupID: 2}})
+	return snapshot, finish(err)
 }
 
 func runV4PrepareDrain(p *multiEnablementProcess) {
@@ -203,10 +213,7 @@ func waitForV4PrepareDrain(t *testing.T, ctx context.Context, p *multiEnablement
 	t.Helper()
 	require.Positive(t, floor)
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		request := kv.NewReadRequest(ctx, p.coordinate, p.shards, nil)
-		defer request.Close()
-		snapshot, err := request.LatestStableTargets(request.Context(), "after prepare drain worker",
-			[]kv.ReadFenceTarget{{GroupID: 1}, {GroupID: 2}})
+		snapshot, err := v4StableSnapshot(ctx, p, "after prepare drain worker")
 		require.NoError(collect, err)
 		require.GreaterOrEqual(collect, snapshot.Timestamp(), floor)
 	}, enablementE2EWait, 50*time.Millisecond)
