@@ -190,6 +190,9 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	restartIndex := remoteTarget.Engine.Status().AppliedIndex
 	require.Eventually(t, func() bool { return remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex },
 		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
+	// Stop the destination leader without also stopping the dedicated TSO leader.
+	tsoLeader := v4TargetLeader(t, []*clusterbootstrap.GroupRuntime{tso[0].runtime, tso[1].runtime, tso[2].runtime})
+	transferV4Leadership(t, ctx, tsoLeader, tso[leaderIndex].runtime, tso[leaderIndex].identity)
 	previousTerm := remoteTarget.Engine.Status().Term
 	require.Equal(t, raftengine.StateLeader, remoteTarget.Engine.State())
 	multiEnablementStop(t, []*multiEnablementProcess{nodes[targetIndex]})
@@ -253,8 +256,7 @@ func assertV4RedisExecAfterDestinationFailover(t *testing.T, ctx context.Context
 	values, err := client.LRange(ctx, key, 0, -1).Result()
 	require.NoError(t, err)
 	require.Equal(t, []string{"first", "second", "after"}, values)
-	// Let the server finish its 30-second EXEC budget while the TSO leader
-	// changes. This is a single write with client retries disabled.
+	// Let the server finish its EXEC budget. Client retries are disabled.
 	txn := client.WithTimeout(35 * time.Second).TxPipeline()
 	length := txn.RPush(ctx, key, "after-failover")
 	_, err = txn.Exec(ctx)
