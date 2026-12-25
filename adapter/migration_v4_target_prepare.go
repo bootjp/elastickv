@@ -41,7 +41,31 @@ func (i *Internal) PrepareV4MigrationTarget(ctx context.Context, c kv.V4TargetPr
 		return receipt, err
 	}
 	c.CapacityRecords = true
+	c.InheritRedisFenceFloor = c.Source.RedisFenceFloor != 0
+	if c.InheritRedisFenceFloor {
+		ctx, err = i.v4RedisFenceFloorProposal(ctx, c.Term, c.Witness.ConfigurationIndex)
+		if err != nil {
+			return receipt, err
+		}
+	}
 	return proposeV4TargetPreparation(ctx, proposer, c)
+}
+
+func (i *Internal) v4RedisFenceFloorProposal(ctx context.Context, term, configuration uint64) (context.Context, error) {
+	verifier, ok := i.leader.(interface {
+		VerifyV4RedisFenceFloor(context.Context, uint64) (uint64, error)
+	})
+	if !ok {
+		return nil, errors.WithStack(store.ErrNotSupported)
+	}
+	index, err := verifier.VerifyV4RedisFenceFloor(ctx, term)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if index != configuration {
+		return nil, errors.WithStack(kv.ErrMigrationConfigurationChanged)
+	}
+	return raftengine.WithProposalConfigurationFence(ctx, index), nil
 }
 
 func proposeV4TargetPreparation(ctx context.Context, proposer raftengine.TermFencedProposer,

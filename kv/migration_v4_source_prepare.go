@@ -326,6 +326,9 @@ func (f *kvFSM) stageV4SourceFence(ctx context.Context, st v4SourcePrepareStore,
 	if err != nil {
 		return next, err
 	}
+	if progress.ReadFloor > next.FenceTS {
+		return next, errors.WithStack(store.ErrMigrationOwnership)
+	}
 	next.RedisFenceFloor = progress.ReadFloor
 	if err := st.ApplyTargetStagedReadinessAt(ctx, guard, index); err != nil {
 		return next, errors.WithStack(err)

@@ -91,6 +91,7 @@ func PeerSessionMethodsForOwner(group uint64, owner *peersession.Owner) []peerse
 			})
 			return peerDynamicStream(owner, group, s), err
 		}},
+		redisFenceGCPeerMethod(group),
 	}
 }
 

@@ -36,12 +36,13 @@ import (
 )
 
 const remoteV4TestToken = "protected-v4-migration-test-only"
+const v4BaselineRedisFence = "!redis|txn-wide-list|v4-retired-list"
 
 func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	artifacts := t.TempDir()
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
-	identities, trust := prepareV4CatalogQuorum(t, base, artifacts)
+	identities, trust, retiredFloor := prepareV4CatalogQuorum(t, base, artifacts)
 	targetBase := t.TempDir()
 	targetIdentities, targetTrust := prepareV4TargetQuorum(t, targetBase, artifacts)
 	tsoBase := t.TempDir()
@@ -122,6 +123,9 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.NoError(t, err)
 	var targetPrepare kv.V4TargetPreparation
 	require.NoError(t, decodeV4Step(targetRaw, &targetPrepare))
+	require.Equal(t, retiredFloor, sourcePrepare.RedisFenceFloor)
+	require.Equal(t, retiredFloor, targetPrepare.RedisFenceFloor)
+	require.Zero(t, v4ReplicaRedisFenceFloor(t, ctx, remoteTarget))
 	_, err = client.AbandonSplitJob(operator, &pb.AbandonSplitJobRequest{JobId: job.GetJobId()})
 	require.NoError(t, err)
 	require.NoError(t, runners[leaderIndex].RunSplitJobRunnerOnce(ctx))
@@ -130,6 +134,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.NoError(t, err)
 	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: leader.runtime}, aborted)
 	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: remoteTarget}, aborted)
+	require.Zero(t, v4ReplicaRedisFenceFloor(t, ctx, remoteTarget))
 	_, err = store.ReadV4TargetSeal(ctx, targetMeta, job.GetJobId(), 1)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	_, _, err = store.ReadV4JobAllowances(ctx, sourceMeta, job.GetJobId(), sourcePrepare.ExportPlan)
@@ -156,6 +161,14 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	})
 	decision, err := distribution.ParticipantCommit(ctx, targetMeta, job.GetJobId())
 	require.NoError(t, err)
+	for _, target := range targets {
+		reader := testutil.RequireType[store.RedisFenceGCStateReader](t, target.Store)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			progress, err := reader.RedisFenceGCProgress(ctx)
+			require.NoError(c, err)
+			require.Equal(c, retiredFloor, progress.ReadFloor)
+		}, enablementE2EWait, 20*time.Millisecond, "target COMMIT replicates the inherited floor")
+	}
 	key := []byte("v4-moved")
 	binding, err := kv.AppliedGenerationLookup(migrationwire.Codec{})(ctx, remoteTarget.Store, decision.Cut.TargetGroup,
 		decision.Target().RouteID, key, append([]byte("v4-moved"), 0))
@@ -168,6 +181,10 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	})
 	require.Equal(t, sourceAuthority.Term, leader.runtime.Engine.Status().Term, "catalog leader remained distinct during transfer")
 	require.Equal(t, targetAuthority.Term, remoteTarget.Engine.Status().Term, "destination leader remained distinct during transfer")
+	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
+		return protectedV4RedisListPromoted(routes[targetIndex], redisList, remoteTarget.Spec.ID)
+	})
+	assertV4InheritedRedisFence(t, ctx, nodes[targetIndex], decision, retiredFloor)
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[targetIndex], routes[targetIndex], redisClients[nodes[targetIndex]], remoteTarget, redisList)
 	runProtectedV4Jepsen(t, ctx, redisClients[nodes[targetIndex]])
 	restartIndex := remoteTarget.Engine.Status().AppliedIndex
@@ -193,6 +210,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 			protectedV4RedisListPromoted(reopenedRoutes, redisList, reopenedTarget.Spec.ID)
 	}, enablementE2EWait, 20*time.Millisecond, "reopened destination applies the failover write")
 	assertProtectedV4RedisGenerationItem(t, ctx, reopenedRoutes, reopenedTarget, redisList, 3, "after-failover")
+	require.Equal(t, retiredFloor, v4ReplicaRedisFenceFloor(t, ctx, reopenedTarget))
 	transferV4Leadership(t, ctx, replacement, reopenedTarget, targetIdentities[targetIndex])
 	waitForV4PrepareDrain(t, ctx, reopened, phaseDFloor)
 	reopenedClient := startV4RecoveredRedis(t, reopened, reopenedTarget, nodes, targets, redisClients)
@@ -407,12 +425,13 @@ func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionC
 	return job
 }
 
-func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust) {
+func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust, uint64) {
 	t.Helper()
 	identities := multiEnablementIdentities(t, base)
 	legacy := multiEnablementStart(t, base, identities, false)
 	multiEnablementPopulate(t, legacy)
 	leader := multiEnablementLeader(t, legacy)
+	retiredFloor := retireV4BaselineRedisFence(t, legacy, leader)
 	clock := kv.NewHLC()
 	clock.Observe(leader.runtime.Store.LastCommitTS())
 	enablementLegacyPut(t, leader.runtime.Engine, clock.Next(), "v4-moved", "held history")
@@ -421,7 +440,85 @@ func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnabl
 		require.Eventually(t, func() bool { return node.runtime.Engine.Status().LastSnapshotIndex >= cut }, enablementE2EWait, 20*time.Millisecond)
 	}
 	multiEnablementStop(t, legacy)
-	return identities, certifyV4DataBaseline(t, base, artifacts, identities, 1)
+	return identities, certifyV4DataBaseline(t, base, artifacts, identities, 1), retiredFloor
+}
+
+func assertV4InheritedRedisFence(t *testing.T, ctx context.Context, target *multiEnablementProcess,
+	decision distribution.MigrationDecision, floor uint64,
+) {
+	t.Helper()
+	key := []byte(v4BaselineRedisFence)
+	owned, finish, err := target.domain.OperationAdmission(ctx, decision.Cut.TargetGroup, kv.AdmissionData)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, finish(nil)) }()
+	present, err := target.shards.CommittedVersionAtAuthoritative(owned, key, floor)
+	require.NoError(t, err)
+	require.False(t, present, "a retired fence is absent from the export")
+	latest, present, err := target.shards.LatestCommitTS(owned, key)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, floor, latest, "the inherited floor survives as virtual OCC evidence")
+}
+
+func v4ReplicaRedisFenceFloor(t *testing.T, ctx context.Context, rt *clusterbootstrap.GroupRuntime) uint64 {
+	t.Helper()
+	reader := testutil.RequireType[store.RedisFenceGCStateReader](t, rt.Store)
+	progress, err := reader.RedisFenceGCProgress(ctx)
+	require.NoError(t, err)
+	return progress.ReadFloor
+}
+
+// Carry a floor from a preexisting deployment through the protected baseline.
+// The legacy production worker first removes the real fence on every replica.
+func retireV4BaselineRedisFence(t *testing.T, legacy []*multiEnablementProcess, leader *multiEnablementProcess) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	var workers errgroup.Group
+	defer func() {
+		cancel()
+		require.NoError(t, workers.Wait())
+	}()
+	for _, node := range legacy {
+		workers.Go(func() error {
+			kv.RunRedisFenceGC(ctx, node.runtime.Spec.ID, node.shard, 0)
+			return nil
+		})
+	}
+	reader := testutil.RequireType[store.RedisFenceGCStateReader](t, leader.runtime.Store)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		progress, err := reader.RedisFenceGCProgress(ctx)
+		require.NoError(c, err)
+		require.Positive(c, progress.Sequence)
+	}, enablementE2EWait, 100*time.Millisecond)
+
+	key := []byte(v4BaselineRedisFence)
+	start := leader.runtime.Store.LastCommitTS()
+	ts := start + 1
+	txn := kv.NewTransactionWithProposer(leader.runtime.Engine)
+	defer txn.Close()
+	_, err := txn.Commit(ctx, []*pb.Request{
+		bootstrapMigrationFenceTxn(pb.Phase_NONE, key, nil, []byte(store.RedisFenceValue), start, ts, 0),
+	})
+	require.NoError(t, err)
+	exists, err := leader.runtime.Store.CommittedVersionAt(ctx, key, ts)
+	require.NoError(t, err)
+	require.True(t, exists, "the marked fence exists before retention is advanced")
+	readers := make([]store.RedisFenceGCStateReader, 0, len(legacy))
+	for _, node := range legacy {
+		testutil.RequireType[store.RetentionController](t, node.runtime.Store).SetMinRetainedTS(ts)
+		readers = append(readers, testutil.RequireType[store.RedisFenceGCStateReader](t, node.runtime.Store))
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		for i, node := range legacy {
+			progress, err := readers[i].RedisFenceGCProgress(ctx)
+			require.NoError(c, err)
+			require.Equal(c, ts, progress.ReadFloor)
+			exists, err := node.runtime.Store.CommittedVersionAt(ctx, key, ts)
+			require.NoError(c, err)
+			require.False(c, exists)
+		}
+	}, enablementE2EWait, 100*time.Millisecond)
+	return ts
 }
 
 func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIdentity,

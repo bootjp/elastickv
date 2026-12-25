@@ -23,13 +23,14 @@ var ErrV4TargetWatermarkExceeded = errors.New("V4 target applied watermark excee
 // and export plan. Only a protected controller may submit a plan it resolved
 // under the catalog and source applied-read barriers.
 type V4TargetPrepareCommand struct {
-	Cut             distribution.MigrationCut
-	Source          V4SourcePreparation
-	Witness         raftbootstrap.Witness
-	Term            uint64
-	Brackets        []V4TargetBracket
-	Terminal        store.V4ControlCapacity
-	CapacityRecords bool `json:",omitempty"`
+	Cut                    distribution.MigrationCut
+	Source                 V4SourcePreparation
+	Witness                raftbootstrap.Witness
+	Term                   uint64
+	Brackets               []V4TargetBracket
+	Terminal               store.V4ControlCapacity
+	CapacityRecords        bool `json:",omitempty"`
+	InheritRedisFenceFloor bool `json:",omitempty"`
 }
 
 type V4TargetBracket struct {
@@ -44,6 +45,7 @@ type V4TargetPreparation struct {
 	Hold                                           store.MVCCHistoryHold
 	SourceCut, SourcePrepared, Applied             raftengine.AppliedEntryIdentity
 	Watermark                                      uint64
+	RedisFenceFloor                                uint64 `json:",omitempty"`
 }
 
 func MarshalV4TargetPrepare(c V4TargetPrepareCommand) ([]byte, error) {
@@ -60,7 +62,8 @@ func MarshalV4TargetPrepare(c V4TargetPrepareCommand) ([]byte, error) {
 
 func (c V4TargetPrepareCommand) valid() bool {
 	if c.Term == 0 || c.Witness.Group != c.Cut.TargetGroup || !v4UndecidedReservation(c.Cut) ||
-		!validV4SourcePreparation(c.Source, c.Cut.JobID) || c.Source.PrepareEntry.Index == 0 {
+		!validV4SourcePreparation(c.Source, c.Cut.JobID) || c.Source.PrepareEntry.Index == 0 ||
+		(c.InheritRedisFenceFloor && (c.Source.RedisFenceFloor == 0 || c.Source.RedisFenceFloor > c.Source.FenceTS)) {
 		return false
 	}
 	digest, err := c.Cut.ReservationDigest()
@@ -178,7 +181,8 @@ func (f *kvFSM) checkV4TargetRetry(ctx context.Context, st v4SourcePrepareStore,
 	if err != nil {
 		return err
 	}
-	if receipt.Activation != policy.RouteActivation || !hold.SameHistoryJob(receipt.Hold) ||
+	if receipt.RedisFenceFloor != c.inheritedRedisFenceFloor() ||
+		receipt.Activation != policy.RouteActivation || !hold.SameHistoryJob(receipt.Hold) ||
 		hold.Floor != receipt.Hold.Floor || hold.PrepareIndex != receipt.Hold.PrepareIndex {
 		return errors.WithStack(store.ErrMigrationOwnership)
 	}
@@ -202,6 +206,13 @@ func (c V4TargetPrepareCommand) matchesTargetGuard(guard store.TargetStagedReadi
 		guard.ExpectedCutoverVersion == c.Cut.Version+1 && v4SourceGuardRangeMatches(guard, hold)
 }
 
+func (c V4TargetPrepareCommand) inheritedRedisFenceFloor() uint64 {
+	if c.InheritRedisFenceFloor {
+		return c.Source.RedisFenceFloor
+	}
+	return 0
+}
+
 func (f *kvFSM) prepareV4Target(ctx context.Context, st v4SourcePrepareStore, c V4TargetPrepareCommand,
 	request [32]byte, entry raftengine.AppliedEntryIdentity,
 ) (V4TargetPreparation, error) {
@@ -214,7 +225,8 @@ func (f *kvFSM) prepareV4Target(ctx context.Context, st v4SourcePrepareStore, c 
 		return V4TargetPreparation{}, err
 	}
 	receipt := V4TargetPreparation{Request: request, Reservation: c.Source.Reservation, Activation: policy.RouteActivation,
-		Hold: hold, SourceCut: c.Source.CutEntry, SourcePrepared: c.Source.PrepareEntry, Applied: entry, Watermark: max(1, f.store.LastCommitTS())}
+		Hold: hold, SourceCut: c.Source.CutEntry, SourcePrepared: c.Source.PrepareEntry, Applied: entry,
+		Watermark: max(1, f.store.LastCommitTS()), RedisFenceFloor: c.inheritedRedisFenceFloor()}
 	if receipt.Watermark > c.Source.FenceTS {
 		return receipt, errors.Join(store.ErrMigrationOwnership, ErrV4TargetWatermarkExceeded)
 	}

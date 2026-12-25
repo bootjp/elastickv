@@ -5409,7 +5409,12 @@ func (s *ShardStore) localLatestCommitTS(ctx context.Context, g *ShardGroup, rou
 		return 0, false, err
 	}
 	if g.generationRoute(ctx, route) {
-		return g.generationCommit(ctx, route, key, math.MaxUint64)
+		binding, metadata, err := g.generationFor(ctx, route, key, nextScanCursor(key))
+		if err != nil {
+			return 0, false, err
+		}
+		ts, exists, err := binding.LatestConflictCommitTS(ctx, metadata, key)
+		return ts, exists, errors.WithStack(err)
 	}
 	if !routeHasStagedVisibility(route) {
 		liveTS, liveExists, err := g.Store.LatestCommitTS(ctx, key)
