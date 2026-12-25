@@ -1299,24 +1299,17 @@ func tryEngineLinearizableFence(ctx context.Context, engine raftengine.LeaderVie
 // multiple shards are best-effort because each shard may have a different Raft
 // apply position.
 func (s *ShardStore) ScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	return s.scanAtWithReadFence(ctx, start, end, limit, ts, 0, 0, nil, nil)
+	return s.scanAtWithReadFence(ctx, 0, newScanOptions(start, end, limit, ts))
 }
 
 func (s *ShardStore) ScanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, reverse bool, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	ctx = migrationServingReadContext(ctx, readRouteVersion)
 	if limit <= 0 {
 		return []*store.KVPair{}, nil
 	}
-	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
-		return nil, err
-	}
-	if reverse {
-		if groupID != 0 {
-			return s.scanExplicitGroupAtWithReadFence(ctx, groupID, start, end, limit, ts, true, readRouteVersion, routeStart, routeEnd)
-		}
-		return s.reverseScanAtWithReadFence(ctx, start, end, limit, ts, readRouteVersion, routeStart, routeEnd)
-	}
-	return s.scanAtWithReadFence(ctx, start, end, limit, ts, groupID, readRouteVersion, routeStart, routeEnd)
+	opts := newScanOptions(start, end, limit, ts)
+	opts.reverse = reverse
+	opts.routeVersion, opts.routeStart, opts.routeEnd = readRouteVersion, routeStart, routeEnd
+	return s.scanAtWithReadFence(ctx, groupID, opts)
 }
 
 func (s *ShardStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, opts ReverseKeyScanOptions) ([]*store.KVPair, error) {
@@ -1335,31 +1328,32 @@ func (s *ShardStore) ReverseScanKeyRowsAtWithReadFence(ctx context.Context, star
 	return rows, err
 }
 
-func (s *ShardStore) scanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	ctx = migrationServingReadContext(ctx, readRouteVersion)
-	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
+func (s *ShardStore) scanAtWithReadFence(ctx context.Context, groupID uint64, opts scanOptions) ([]*store.KVPair, error) {
+	ctx = migrationServingReadContext(ctx, opts.routeVersion)
+	if err := s.awaitReadRouteVersion(ctx, opts.routeVersion); err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
+	if opts.limit <= 0 {
 		return []*store.KVPair{}, nil
 	}
 
 	if groupID != 0 {
-		return s.scanExplicitGroupAtWithReadFence(ctx, groupID, start, end, limit, ts, false, readRouteVersion, routeStart, routeEnd)
+		return s.scanExplicitGroupAtWithReadFence(ctx, groupID, opts)
 	}
 
-	routes, clampToRoutes, routeVersion := s.routesForFencedScanWithVersion(start, end, routeStart, routeEnd)
-	readRouteVersion = max(readRouteVersion, routeVersion)
-	out, err := s.scanRoutesAtWithReadFence(ctx, routes, start, end, limit, ts, clampToRoutes, readRouteVersion, routeStart, routeEnd)
+	routes, clampToRoutes, routeVersion := s.routesForFencedScanWithVersion(opts.start, opts.end, opts.routeStart, opts.routeEnd)
+	out, err := s.scanRoutesAtWithReadFence(ctx, routes, opts.withRouting(clampToRoutes, routeVersion))
 	if err != nil {
 		return nil, err
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return bytes.Compare(out[i].Key, out[j].Key) < 0
-	})
-	out = dedupeSortedScanResults(out)
-	if len(out) > limit {
-		out = out[:limit]
+	if !opts.reverse {
+		sort.SliceStable(out, func(i, j int) bool {
+			return bytes.Compare(out[i].Key, out[j].Key) < 0
+		})
+		out = dedupeSortedScanResults(out)
+	}
+	if len(out) > opts.limit {
+		out = out[:opts.limit]
 	}
 	return out, nil
 }
@@ -1383,13 +1377,14 @@ func (s *ShardStore) ScanKeysAtWithReadFence(ctx context.Context, start []byte, 
 		}
 		return keysFromKVs(kvs), nil
 	}
+	opts := newScanOptions(start, end, limit, ts)
+	opts.routeVersion = readRouteVersion
 	if groupID != 0 {
-		return s.scanExplicitGroupKeysAtWithReadFence(ctx, groupID, start, end, limit, ts, readRouteVersion, nil, nil)
+		return s.scanExplicitGroupKeysAtWithReadFence(ctx, groupID, opts)
 	}
 
 	routes, clampToRoutes, routeVersion := s.routesForScanWithVersion(start, end)
-	readRouteVersion = max(readRouteVersion, routeVersion)
-	out, err := s.scanKeyRoutesAtWithReadFence(ctx, routes, start, end, limit, ts, clampToRoutes, readRouteVersion)
+	out, err := s.scanKeyRoutesAtWithReadFence(ctx, routes, opts.withRouting(clampToRoutes, routeVersion))
 	if err != nil {
 		return nil, err
 	}
@@ -1416,15 +1411,16 @@ func (s *ShardStore) ScanKeysPageAt(ctx context.Context, start, cursor, end []by
 		return nil, err
 	}
 	routes, clamp, version := s.routesForScanWithVersion(start, end)
+	opts := newScanOptions(cursor, end, limit, ts).withRouting(clamp, version)
 	if redisWideColumnCanonicalizableScan(start) {
 		// Preserve the legacy wide-column reconciliation used by ScanKeysAt.
-		rows, err := s.scanRoutesAtWithReadFence(ctx, routes, cursor, end, limit, ts, clamp, version, nil, nil)
+		rows, err := s.scanRoutesAtWithReadFence(ctx, routes, opts)
 		if err != nil {
 			return nil, err
 		}
 		return mergeAndTrimScanKeys(nil, keysFromKVs(rows), limit), nil
 	}
-	return s.scanKeyRoutesAtWithReadFence(ctx, routes, cursor, end, limit, ts, clamp, version)
+	return s.scanKeyRoutesAtWithReadFence(ctx, routes, opts)
 }
 
 func (s *ShardStore) canonicalizeRedisWideColumnScanResults(ctx context.Context, kvs []*store.KVPair, start []byte, ts uint64, readRouteVersion uint64) ([]*store.KVPair, error) {
@@ -1498,7 +1494,7 @@ func (s *ShardStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end 
 // Normal callers should use ScanAt so range scans keep following the
 // distribution engine's route table.
 func (s *ShardStore) ScanGroupAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	return s.scanExplicitGroupAtWithReadFence(ctx, groupID, start, end, limit, ts, false, 0, nil, nil)
+	return s.scanExplicitGroupAtWithReadFence(ctx, groupID, newScanOptions(start, end, limit, ts))
 }
 
 // ScanGroupOwnedAt reads one physical page of up to limit rows of [start, end)
@@ -1609,37 +1605,38 @@ func (s *ShardStore) ownerHoldsNoVersionAt(ctx context.Context, owner distributi
 	return answered && !exists, nil
 }
 
-func (s *ShardStore) scanExplicitGroupAtWithReadFence(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64, reverse bool, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	ctx = migrationServingReadContext(ctx, readRouteVersion)
-	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
+func (s *ShardStore) scanExplicitGroupAtWithReadFence(ctx context.Context, groupID uint64, opts scanOptions) ([]*store.KVPair, error) {
+	ctx = migrationServingReadContext(ctx, opts.routeVersion)
+	if err := s.awaitReadRouteVersion(ctx, opts.routeVersion); err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
+	if opts.limit <= 0 {
 		return []*store.KVPair{}, nil
 	}
-	if !routeScanBoundsPresent(routeStart, routeEnd) {
-		if rows, handled, err := s.scanExplicitPromotedRoutes(ctx, groupID, start, end, limit, ts, reverse, readRouteVersion); handled {
+	if !routeScanBoundsPresent(opts.routeStart, opts.routeEnd) {
+		if rows, handled, err := s.scanExplicitPromotedRoutes(ctx, groupID, opts); handled {
 			return rows, err
 		}
 	}
-	routes, clampToRoutes, err := s.routesForExplicitGroupScanWithRouteBounds(groupID, start, end, routeStart, routeEnd)
+	routes, clampToRoutes, err := s.routesForExplicitGroupScanWithRouteBounds(groupID, opts.start, opts.end, opts.routeStart, opts.routeEnd)
 	if err != nil {
 		return nil, err
 	}
-	if s.usePromotedRouteScan(ctx, routes, start, end, unclampedScanWithoutRouteBounds(clampToRoutes, routeStart, routeEnd)) {
-		return s.scanPromotedNamespace(ctx, routes, start, end, limit, ts, reverse, readRouteVersion)
+	if s.usePromotedRouteScan(ctx, routes, opts.start, opts.end, unclampedScanWithoutRouteBounds(clampToRoutes, opts.routeStart, opts.routeEnd)) {
+		return s.scanPromotedNamespace(ctx, routes, opts)
 	}
-	readinessStart, readinessEnd := s.explicitScanReadinessBounds(ctx, groupID, start, end, routeStart, routeEnd)
+	readinessStart, readinessEnd := s.explicitScanReadinessBounds(ctx, groupID, opts.start, opts.end, opts.routeStart, opts.routeEnd)
 	if err := s.verifyExplicitGroupRoutesForRange(ctx, groupID, routes, readinessStart, readinessEnd); err != nil {
 		return nil, err
 	}
-	routeFilterPresent := routeScanBoundsPresent(routeStart, routeEnd)
-	dedupeByKey := s3BucketAuxiliaryScanBounds(start, end)
+	routeFilterPresent := routeScanBoundsPresent(opts.routeStart, opts.routeEnd)
+	dedupeByKey := s3BucketAuxiliaryScanBounds(opts.start, opts.end)
 	if !clampToRoutes && !routeFilterPresent {
-		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey, isLegacyListDeltaScan(start))
+		routes, dedupeByKey = prepareUnclampedRawScanRoutes(routes, dedupeByKey, isLegacyListDeltaScan(opts.start))
 	}
-	ownerFilterRoutes := s.s3BucketAuxiliaryOwnerFilterRoutes(start, end, routes, dedupeByKey)
-	return s.scanExplicitGroupRoutesAtWithReadFence(ctx, routes, ownerFilterRoutes, start, end, limit, ts, reverse, readRouteVersion, routeStart, routeEnd, clampToRoutes, dedupeByKey)
+	ownerFilterRoutes := s.s3BucketAuxiliaryOwnerFilterRoutes(opts.start, opts.end, routes, dedupeByKey)
+	opts.clampToRoutes, opts.dedupeByKey = clampToRoutes, dedupeByKey
+	return s.scanExplicitGroupRoutesAtWithReadFence(ctx, routes, ownerFilterRoutes, opts)
 }
 
 func (s *ShardStore) s3BucketAuxiliaryOwnerFilterRoutes(start []byte, end []byte, routes []distribution.Route, dedupeByKey bool) []distribution.Route {
@@ -1652,39 +1649,34 @@ func (s *ShardStore) s3BucketAuxiliaryOwnerFilterRoutes(start []byte, end []byte
 	return routes
 }
 
-func (s *ShardStore) scanExplicitGroupRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, ownerFilterRoutes []distribution.Route, start []byte, end []byte, limit int, ts uint64, reverse bool, readRouteVersion uint64, routeStart []byte, routeEnd []byte, clampToRoutes bool, dedupeByKey bool) ([]*store.KVPair, error) {
+func (s *ShardStore) scanExplicitGroupRoutesAtWithReadFence(ctx context.Context, routes, ownerFilterRoutes []distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
 	out := make([]*store.KVPair, 0)
 	for i := 0; i < len(routes); i++ {
 		route := routes[i]
-		if reverse && clampToRoutes {
+		if opts.reverse && opts.clampToRoutes {
 			route = routes[len(routes)-1-i]
 		}
-		scanStart := start
-		scanEnd := end
-		if clampToRoutes {
-			scanStart = clampScanStart(start, route.Start)
-			scanEnd = clampScanEnd(end, route.End)
-		}
-		kvs, err := s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx, ownerFilterRoutes, route, scanStart, scanEnd, limit, ts, reverse, true, readRouteVersion, routeStart, routeEnd, dedupeByKey)
+		local := opts.forRoute(route)
+		kvs, err := s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx, ownerFilterRoutes, route, true, local)
 		if err != nil {
 			return nil, err
 		}
-		if clampToRoutes {
+		if opts.clampToRoutes {
 			out = append(out, kvs...)
-			if len(out) >= limit {
-				clear(out[limit:])
-				return out[:limit], nil
+			if len(out) >= opts.limit {
+				clear(out[opts.limit:])
+				return out[:opts.limit], nil
 			}
 			continue
 		}
-		out = mergeAndTrimScanResultsWithOptions(out, kvs, limit, reverse, dedupeByKey)
+		out = mergeAndTrimScanResultsWithOptions(out, kvs, opts.limit, opts.reverse, opts.dedupeByKey)
 	}
 	return out, nil
 }
 
 // ReverseScanGroupAt reverse-scans a range on the explicitly selected Raft group.
 func (s *ShardStore) ReverseScanGroupAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	return s.scanExplicitGroupAtWithReadFence(ctx, groupID, start, end, limit, ts, true, 0, nil, nil)
+	return s.scanExplicitGroupAtWithReadFence(ctx, groupID, newScanOptions(start, end, limit, ts).reversed())
 }
 
 // ScanGroupKeysAt scans keys on the explicitly selected Raft group without
@@ -1696,35 +1688,14 @@ func (s *ShardStore) ScanGroupKeysAt(ctx context.Context, groupID uint64, start 
 	if limit <= 0 {
 		return [][]byte{}, nil
 	}
-	if rows, handled, err := s.scanExplicitPromotedRoutes(ctx, groupID, start, end, limit, ts, false, 0); handled {
+	if rows, handled, err := s.scanExplicitPromotedRoutes(ctx, groupID, newScanOptions(start, end, limit, ts)); handled {
 		return keysFromKVs(rows), err
 	}
 	return s.scanKeyRouteAt(ctx, distribution.Route{GroupID: groupID}, start, end, limit, ts)
 }
 
 func (s *ShardStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	return s.reverseScanAtWithReadFence(ctx, start, end, limit, ts, 0, nil, nil)
-}
-
-func (s *ShardStore) reverseScanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	ctx = migrationServingReadContext(ctx, readRouteVersion)
-	if err := s.awaitReadRouteVersion(ctx, readRouteVersion); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		return []*store.KVPair{}, nil
-	}
-
-	routes, clampToRoutes, routeVersion := s.routesForFencedScanWithVersion(start, end, routeStart, routeEnd)
-	readRouteVersion = max(readRouteVersion, routeVersion)
-	out, err := s.reverseScanRoutesAtWithReadFence(ctx, routes, start, end, limit, ts, clampToRoutes, readRouteVersion, routeStart, routeEnd)
-	if err != nil {
-		return nil, err
-	}
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	return s.scanAtWithReadFence(ctx, 0, newScanOptions(start, end, limit, ts).reversed())
 }
 
 func (s *ShardStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error) {
@@ -2305,7 +2276,6 @@ func normalizedRouteScanEnd(routeEnd []byte) []byte {
 
 type scanRouteOwnerFilterPlan struct {
 	routes             []distribution.Route
-	routeFilterPresent bool
 	allowLegacyAbsence bool
 	filterUsageOwners  bool
 	dedupeByKey        bool
@@ -2321,7 +2291,6 @@ func prepareScanRouteOwnerFilters(routes []distribution.Route, start []byte, end
 	}
 	return scanRouteOwnerFilterPlan{
 		routes:             routes,
-		routeFilterPresent: routeFilterPresent,
 		allowLegacyAbsence: !clampToRoutes && !routeFilterPresent,
 		filterUsageOwners:  filterUsageOwners,
 		dedupeByKey:        dedupeByKey,
@@ -2333,99 +2302,63 @@ func (p scanRouteOwnerFilterPlan) merge(out, rows []*store.KVPair, limit int, re
 	return mergeAndTrimScanResults(out, rows, limit, reverse, p.dedupeByKey, p.legacyListDelta)
 }
 
-func (s *ShardStore) scanRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, start []byte, end []byte, limit int, ts uint64, clampToRoutes bool, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	if s.usePromotedRouteScan(ctx, routes, start, end, unclampedScanWithoutRouteBounds(clampToRoutes, routeStart, routeEnd)) {
-		return s.scanPromotedNamespace(ctx, routes, start, end, limit, ts, false, readRouteVersion)
+func (s *ShardStore) scanRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
+	if s.usePromotedRouteScan(ctx, routes, opts.start, opts.end, unclampedScanWithoutRouteBounds(opts.clampToRoutes, opts.routeStart, opts.routeEnd)) {
+		return s.scanPromotedNamespace(ctx, routes, opts)
 	}
 	out := make([]*store.KVPair, 0)
-	plan := prepareScanRouteOwnerFilters(routes, start, end, clampToRoutes, routeStart, routeEnd)
-	routes = plan.routes
-	for _, route := range routes {
-		scanStart := start
-		scanEnd := end
-		if clampToRoutes {
-			scanStart = clampScanStart(start, route.Start)
-			scanEnd = clampScanEnd(end, route.End)
-		}
-
-		kvs, err := s.scanRouteAtWithMigrationOwnerFilters(
-			ctx, routes, route, scanStart, scanEnd, limit, ts, false, !clampToRoutes,
-			readRouteVersion, routeStart, routeEnd, plan.filterUsageOwners, plan.dedupeByKey,
-		)
+	plan := prepareScanRouteOwnerFilters(routes, opts.start, opts.end, opts.clampToRoutes, opts.routeStart, opts.routeEnd)
+	if opts.reverse && opts.clampToRoutes {
+		return s.scanClampedReverseRoutes(ctx, plan.routes, opts)
+	}
+	// Unclamped routes may interleave in either direction. Merge a full
+	// visible page from each before applying the global limit.
+	for _, route := range plan.routes {
+		local := opts.forRoute(route)
+		kvs, err := s.scanRouteAtWithMigrationOwnerFilters(ctx, plan, route, local)
 		if err != nil {
-			if s.retiredLegacyScanAbsent(ctx, err, plan, route, scanStart, scanEnd, ts, readRouteVersion) {
+			if s.retiredLegacyScanAbsent(ctx, err, plan, route, local.start, local.end, opts.ts, opts.routeVersion) {
 				continue
 			}
 			return nil, err
 		}
-		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
+		if plan.legacyListDelta {
 			kvs = markScanRouteGroup(kvs, route.GroupID, true)
 		}
-		if clampToRoutes {
+		if opts.clampToRoutes {
 			out = append(out, kvs...)
-			if len(out) >= limit {
-				out = out[:limit]
+			if len(out) >= opts.limit {
+				out = out[:opts.limit]
 				break
 			}
 			continue
 		}
-		out = plan.merge(out, kvs, limit, false)
+		out = plan.merge(out, kvs, opts.limit, opts.reverse)
 	}
 	return out, nil
 }
 
-func (s *ShardStore) scanRouteAtWithOptionalFilesystemUsageOwnerFilter(
-	ctx context.Context,
-	route distribution.Route,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-	reverse bool,
-	explicitGroup bool,
-	readRouteVersion uint64,
-	routeStart []byte,
-	routeEnd []byte,
-	filterUsageOwners bool,
-) ([]*store.KVPair, error) {
-	if filterUsageOwners {
-		return s.scanRouteAtWithFilesystemUsageOwnerFilter(
-			ctx, route, start, end, limit, ts, reverse, explicitGroup,
-			readRouteVersion, routeStart, routeEnd,
-		)
+func (s *ShardStore) scanClampedReverseRoutes(ctx context.Context, routes []distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
+	out := make([]*store.KVPair, 0)
+	for i := len(routes) - 1; i >= 0 && len(out) < opts.limit; i-- {
+		route := routes[i]
+		local := opts.forRoute(route)
+		rows, err := s.scanRouteAtDirectionWithReadFence(ctx, route, local.start, local.end, opts.limit-len(out), opts.ts, true, false, opts.routeVersion, opts.routeStart, opts.routeEnd)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
 	}
-	return s.scanRouteAtDirectionWithReadFence(
-		ctx, route, start, end, limit, ts, reverse, explicitGroup,
-		readRouteVersion, routeStart, routeEnd,
-	)
+	return out, nil
 }
 
-func (s *ShardStore) scanRouteAtWithMigrationOwnerFilters(
-	ctx context.Context,
-	routes []distribution.Route,
-	route distribution.Route,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-	reverse bool,
-	explicitGroup bool,
-	readRouteVersion uint64,
-	routeStart []byte,
-	routeEnd []byte,
-	filterUsageOwners bool,
-	dedupeByKey bool,
-) ([]*store.KVPair, error) {
-	if filterUsageOwners {
-		return s.scanRouteAtWithOptionalFilesystemUsageOwnerFilter(
-			ctx, route, start, end, limit, ts, reverse, explicitGroup,
-			readRouteVersion, routeStart, routeEnd, true,
-		)
+func (s *ShardStore) scanRouteAtWithMigrationOwnerFilters(ctx context.Context, plan scanRouteOwnerFilterPlan, route distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
+	if plan.filterUsageOwners {
+		return s.scanRouteAtWithFilesystemUsageOwnerFilter(ctx, route, opts.start, opts.end, opts.limit, opts.ts, opts.reverse, !opts.clampToRoutes,
+			opts.routeVersion, opts.routeStart, opts.routeEnd)
 	}
-	return s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(
-		ctx, routes, route, start, end, limit, ts, reverse, explicitGroup,
-		readRouteVersion, routeStart, routeEnd, dedupeByKey,
-	)
+	opts.dedupeByKey = plan.dedupeByKey
+	return s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx, plan.routes, route, !opts.clampToRoutes, opts)
 }
 
 func (s *ShardStore) routesForFilesystemUsageScanWithVersion(start []byte, end []byte) ([]distribution.Route, uint64, bool) {
@@ -2508,22 +2441,19 @@ func filesystemChunkScanOverlap(start []byte, end []byte) ([]byte, []byte, bool)
 	return overlapStart, overlapEnd, true
 }
 
-func (s *ShardStore) scanKeyRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, start []byte, end []byte, limit int, ts uint64, clampToRoutes bool, readRouteVersion uint64) ([][]byte, error) {
-	if s.scanKeysThroughValueRoutes(ctx, routes, start, end, clampToRoutes) {
-		rows, err := s.scanRoutesAtWithReadFence(ctx, routes, start, end, limit, ts, false, readRouteVersion, nil, nil)
+func (s *ShardStore) scanKeyRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, opts scanOptions) ([][]byte, error) {
+	if s.scanKeysThroughValueRoutes(ctx, routes, opts.start, opts.end, opts.clampToRoutes) {
+		opts.clampToRoutes = false
+		rows, err := s.scanRoutesAtWithReadFence(ctx, routes, opts)
 		return keysFromKVs(rows), err
 	}
 	out := make([][]byte, 0)
 	seenRoutes := make(map[repeatedRawScanRouteKey]struct{})
-	filterUsageOwners := !clampToRoutes && filesystemUsageScanOverlap(start, end)
+	filterUsageOwners := !opts.clampToRoutes && filesystemUsageScanOverlap(opts.start, opts.end)
 	for _, route := range routes {
-		scanStart := start
-		scanEnd := end
-		if clampToRoutes {
-			scanStart = clampScanStart(start, route.Start)
-			scanEnd = clampScanEnd(end, route.End)
-		} else {
-			dedupeKey := repeatedRawScanRouteDedupeKey(route, isLegacyListDeltaScan(start))
+		local := opts.forRoute(route)
+		if !opts.clampToRoutes {
+			dedupeKey := repeatedRawScanRouteDedupeKey(route, isLegacyListDeltaScan(opts.start))
 			if _, seen := seenRoutes[dedupeKey]; seen {
 				continue
 			}
@@ -2534,40 +2464,40 @@ func (s *ShardStore) scanKeyRoutesAtWithReadFence(ctx context.Context, routes []
 		var err error
 		if filterUsageOwners {
 			keys, err = s.scanKeyRouteAtWithFilesystemUsageOwnerFilter(
-				ctx, route, scanStart, scanEnd, limit, ts, readRouteVersion,
+				ctx, route, local.start, local.end, opts.limit, opts.ts, opts.routeVersion,
 			)
 		} else {
-			keys, err = s.scanKeyRouteAtWithReadFence(ctx, route, scanStart, scanEnd, limit, ts, !clampToRoutes, readRouteVersion)
+			keys, err = s.scanKeyRouteAtWithReadFence(ctx, route, local.start, local.end, opts.limit, opts.ts, !opts.clampToRoutes, opts.routeVersion)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if clampToRoutes {
-			out = mergeAndTrimScanKeys(out, keys, limit)
-			if len(out) >= limit {
+		if opts.clampToRoutes {
+			out = mergeAndTrimScanKeys(out, keys, opts.limit)
+			if len(out) >= opts.limit {
 				break
 			}
 			continue
 		}
-		out = mergeAndTrimScanKeys(out, keys, limit)
+		out = mergeAndTrimScanKeys(out, keys, opts.limit)
 	}
 	return out, nil
 }
 
-func (s *ShardStore) scanExplicitGroupKeysAtWithReadFence(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([][]byte, error) {
-	if limit <= 0 {
+func (s *ShardStore) scanExplicitGroupKeysAtWithReadFence(ctx context.Context, groupID uint64, opts scanOptions) ([][]byte, error) {
+	if opts.limit <= 0 {
 		return [][]byte{}, nil
 	}
-	if !routeScanBoundsPresent(routeStart, routeEnd) {
-		if rows, handled, err := s.scanExplicitPromotedRoutes(ctx, groupID, start, end, limit, ts, false, readRouteVersion); handled {
+	if !routeScanBoundsPresent(opts.routeStart, opts.routeEnd) {
+		if rows, handled, err := s.scanExplicitPromotedRoutes(ctx, groupID, opts); handled {
 			return keysFromKVs(rows), err
 		}
 	}
-	routes, clampToRoutes, err := s.routesForExplicitGroupScanWithRouteBounds(groupID, start, end, routeStart, routeEnd)
+	routes, clampToRoutes, err := s.routesForExplicitGroupScanWithRouteBounds(groupID, opts.start, opts.end, opts.routeStart, opts.routeEnd)
 	if err != nil {
 		return nil, err
 	}
-	return s.scanKeyRoutesAtWithReadFence(ctx, routes, start, end, limit, ts, clampToRoutes, readRouteVersion)
+	return s.scanKeyRoutesAtWithReadFence(ctx, routes, opts.withRouting(clampToRoutes, opts.routeVersion))
 }
 
 func (s *ShardStore) filterFilesystemUsageKVsForGroup(kvs []*store.KVPair, groupID uint64) []*store.KVPair {
@@ -2694,61 +2624,6 @@ func (s *ShardStore) scanKeyRouteAtWithFilesystemUsageOwnerFilter(
 		if end != nil && bytes.Compare(cursor, end) >= 0 {
 			break
 		}
-	}
-	return out, nil
-}
-
-func (s *ShardStore) reverseScanRoutesAtWithReadFence(
-	ctx context.Context,
-	routes []distribution.Route,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-	clampToRoutes bool,
-	readRouteVersion uint64,
-	routeStart []byte,
-	routeEnd []byte,
-) ([]*store.KVPair, error) {
-	if s.usePromotedRouteScan(ctx, routes, start, end, unclampedScanWithoutRouteBounds(clampToRoutes, routeStart, routeEnd)) {
-		return s.scanPromotedNamespace(ctx, routes, start, end, limit, ts, true, readRouteVersion)
-	}
-	out := make([]*store.KVPair, 0)
-	plan := prepareScanRouteOwnerFilters(routes, start, end, clampToRoutes, routeStart, routeEnd)
-	routes = plan.routes
-	for i := 0; i < len(routes); i++ {
-		route := routes[i]
-		if clampToRoutes {
-			route = routes[len(routes)-1-i]
-			kvs, done, err := s.clampedReverseScanRouteAtWithReadFence(ctx, route, start, end, limit, len(out), ts, readRouteVersion, routeStart, routeEnd)
-			if err != nil {
-				return nil, err
-			}
-			if done {
-				break
-			}
-			out = append(out, kvs...)
-			continue
-		}
-
-		// When clampToRoutes is false (e.g. S3 manifest scans spanning multiple
-		// shards), keys from different routes may interleave in descending order.
-		// Fetch up to limit from every route and merge+sort descending so the
-		// result honours the ReverseScanAt contract.
-		kvs, err := s.scanRouteAtWithMigrationOwnerFilters(
-			ctx, routes, route, start, end, limit, ts, true, true,
-			readRouteVersion, routeStart, routeEnd, plan.filterUsageOwners, plan.dedupeByKey,
-		)
-		if err != nil {
-			if s.retiredLegacyScanAbsent(ctx, err, plan, route, start, end, ts, readRouteVersion) {
-				continue
-			}
-			return nil, err
-		}
-		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
-			kvs = markScanRouteGroup(kvs, route.GroupID, true)
-		}
-		out = plan.merge(out, kvs, limit, true)
 	}
 	return out, nil
 }
@@ -3038,31 +2913,6 @@ func lastScanKey(keys [][]byte) []byte {
 	return nil
 }
 
-func (s *ShardStore) clampedReverseScanRouteAtWithReadFence(
-	ctx context.Context,
-	route distribution.Route,
-	start []byte,
-	end []byte,
-	limit int,
-	currentLen int,
-	ts uint64,
-	readRouteVersion uint64,
-	routeStart []byte,
-	routeEnd []byte,
-) ([]*store.KVPair, bool, error) {
-	if currentLen >= limit {
-		return nil, true, nil
-	}
-
-	scanStart := clampScanStart(start, route.Start)
-	scanEnd := clampScanEnd(end, route.End)
-	kvs, err := s.scanRouteAtDirectionWithReadFence(ctx, route, scanStart, scanEnd, limit-currentLen, ts, true, false, readRouteVersion, routeStart, routeEnd)
-	if err != nil {
-		return nil, false, err
-	}
-	return kvs, false, nil
-}
-
 func (s *ShardStore) scanRouteAtDirectionWithReadFence(
 	ctx context.Context,
 	route distribution.Route,
@@ -3082,50 +2932,36 @@ func (s *ShardStore) scanRouteAtDirectionWithReadFence(
 	return s.scanRouteAtDirectionWithReadFenceOnce(ctx, route, start, end, limit, ts, reverse, explicitGroup, readRouteVersion, routeStart, routeEnd)
 }
 
-func (s *ShardStore) scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(
-	ctx context.Context,
-	routes []distribution.Route,
-	route distribution.Route,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-	reverse bool,
-	explicitGroup bool,
-	readRouteVersion uint64,
-	routeStart []byte,
-	routeEnd []byte,
-	dedupeByKey bool,
-) ([]*store.KVPair, error) {
-	if !dedupeByKey {
-		return s.scanRouteAtDirectionWithReadFence(ctx, route, start, end, limit, ts, reverse, explicitGroup, readRouteVersion, routeStart, routeEnd)
+func (s *ShardStore) scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx context.Context, routes []distribution.Route, route distribution.Route, explicitGroup bool, opts scanOptions) ([]*store.KVPair, error) {
+	if !opts.dedupeByKey {
+		return s.scanRouteAtDirectionWithReadFence(ctx, route, opts.start, opts.end, opts.limit, opts.ts, opts.reverse, explicitGroup, opts.routeVersion, opts.routeStart, opts.routeEnd)
 	}
-	ctx = s.s3AuxiliaryGenerationScanContext(ctx, route, start, end)
-	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
-	scanStart := start
-	scanEnd := end
-	for len(out) < limit {
-		page, err := s.scanRouteAtDirectionWithReadFence(ctx, route, scanStart, scanEnd, limit, ts, reverse, explicitGroup, readRouteVersion, routeStart, routeEnd)
+	ctx = s.s3AuxiliaryGenerationScanContext(ctx, route, opts.start, opts.end)
+	out := make([]*store.KVPair, 0, scanResultInitialCapacity(opts.limit))
+	scanStart := opts.start
+	scanEnd := opts.end
+	for len(out) < opts.limit {
+		page, err := s.scanRouteAtDirectionWithReadFence(ctx, route, scanStart, scanEnd, opts.limit, opts.ts, opts.reverse, explicitGroup, opts.routeVersion, opts.routeStart, opts.routeEnd)
 		if err != nil {
 			return nil, err
 		}
-		filtered, err := s.filterS3AuxiliaryKVsOwnedByRoute(ctx, page, routes, route, ts, readRouteVersion)
+		filtered, err := s.filterS3AuxiliaryKVsOwnedByRoute(ctx, page, routes, route, opts.ts, opts.routeVersion)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, filtered...)
-		if len(out) >= limit {
-			clear(out[limit:])
-			return out[:limit], nil
+		if len(out) >= opts.limit {
+			clear(out[opts.limit:])
+			return out[:opts.limit], nil
 		}
-		if len(page) < limit {
+		if len(page) < opts.limit {
 			return out, nil
 		}
 		lastKey := lastKVKey(page)
 		if lastKey == nil {
 			return out, nil
 		}
-		if reverse {
+		if opts.reverse {
 			scanEnd = lastKey
 		} else {
 			scanStart = nextScanCursor(lastKey)

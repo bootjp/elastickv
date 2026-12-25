@@ -414,13 +414,15 @@ func checkPromotedNamespaceScan(t *testing.T, shards *ShardStore, promoted distr
 		promoted,
 	}
 	start, end := []byte("kex"), []byte("l")
-	forward, err := shards.scanRoutesAtWithReadFence(ctx, routes, start, end, 2, 13, false, version, nil, nil)
+	opts := newScanOptions(start, end, 2, 13).withRouting(false, version)
+	forward, err := shards.scanRoutesAtWithReadFence(ctx, routes, opts)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("kex"), []byte("key")}, keysFromKVs(forward))
-	reverse, err := shards.reverseScanRoutesAtWithReadFence(ctx, routes, start, end, 2, 13, false, version, nil, nil)
+	reverse, err := shards.scanRoutesAtWithReadFence(ctx, routes, opts.reversed())
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("key"), []byte("kex")}, keysFromKVs(reverse))
-	keys, err := shards.scanKeyRoutesAtWithReadFence(ctx, routes, nextScanCursor([]byte("kex")), end, 2, 13, false, version)
+	opts.start = nextScanCursor([]byte("kex"))
+	keys, err := shards.scanKeyRoutesAtWithReadFence(ctx, routes, opts)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("key")}, keys)
 }
