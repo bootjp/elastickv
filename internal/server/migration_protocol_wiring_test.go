@@ -8,7 +8,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -35,7 +35,7 @@ func TestMigrationMembershipWiringKeepsEnvelopeProposerAndTSOIsolation(t *testin
 	require.False(t, namespace, "TSO must not require a KV namespace or KV capability")
 	_, prepare := migrationMembershipInterceptor(runtime, nil, proposer, t.Name(), nil).(*prepareEvidenceMembershipGate)
 	require.True(t, prepare, "existing TSO membership safety hooks must remain installed")
-	var next raftadmin.MembershipChangeInterceptor = migrationMembershipNext{}
+	var next raftmembership.AddHook = migrationMembershipNext{}
 	require.Equal(t, next, migrationMembershipInterceptor(nil, nil, nil, "", next))
 }
 

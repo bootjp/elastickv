@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/encryption"
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -22,7 +22,7 @@ var (
 const membershipCapabilityProbeTimeout = 5 * time.Second
 
 // encryptionPreRegister is the Stage 7c §3.1 encryption-aware
-// implementation of raftadmin.MembershipChangeInterceptor. It runs
+// implementation of raftmembership.AddHook. It runs
 // on the leader's AddVoter/AddLearner handler before the underlying
 // Raft engine proposes the conf-change, proposing a writer-registry
 // row for the new node so:
@@ -72,7 +72,7 @@ func NewConfChangeInterceptor(
 	sidecarPath string,
 	deriveNodeID func(raftID string) uint64,
 	capabilityProbes ...storageEnvelopeV2CapabilityProbe,
-) raftadmin.MembershipChangeInterceptor {
+) raftmembership.AddHook {
 	if !encryptionConfigured {
 		return nil
 	}
@@ -86,7 +86,7 @@ func newEncryptionPreRegister(
 	sidecarPath string,
 	deriveNodeID func(raftID string) uint64,
 	capabilityProbes ...storageEnvelopeV2CapabilityProbe,
-) raftadmin.MembershipChangeInterceptor {
+) raftmembership.AddHook {
 	if coordinate == nil || defaultGroup == nil || defaultGroup.Store == nil || cache == nil || deriveNodeID == nil {
 		return nil
 	}
@@ -104,7 +104,7 @@ func newEncryptionPreRegister(
 	}
 }
 
-// PreAddMember implements raftadmin.MembershipChangeInterceptor.
+// PreAddMember implements raftmembership.AddHook.
 // Returns nil (skip) when the cluster is not bootstrapped or when a
 // matching registry row already exists; returns
 // encryption.ErrWriterUint16Collision on a §6.1 collision; otherwise

@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
@@ -80,7 +80,7 @@ func TestMigrationMembershipPreservesUnconfiguredClusters(t *testing.T) {
 	t.Parallel()
 	for _, st := range []store.MVCCStore{nil, store.NewMVCCStore(), migrationMembershipStore{}} {
 		calls := 0
-		var next raftadmin.MembershipChangeInterceptor = migrationMembershipNext{add: func() { calls++ }}
+		var next raftmembership.AddHook = migrationMembershipNext{add: func() { calls++ }}
 		gate := NewMigrationMembershipGate(st, false, func(context.Context, string) error {
 			t.Fatal("ordinary cluster must not probe migration support")
 			return nil
@@ -107,4 +107,26 @@ func TestMigrationMembershipPreservesNextHookErrors(t *testing.T) {
 	gate := NewMigrationMembershipGate(nil, false, nil, next)
 	require.ErrorIs(t, gate.PreAddMember(t.Context(), "candidate", "candidate:50051"), sentinel)
 	require.ErrorIs(t, gate.PrePromoteMember(t.Context(), "candidate", "candidate:50051"), sentinel)
+}
+
+func TestTxnAttemptMembershipGate(t *testing.T) {
+	t.Parallel()
+	var order []string
+	next := migrationMembershipNext{
+		add:     func() { order = append(order, "add") },
+		promote: func() { order = append(order, "promote") },
+	}
+	gate := NewTxnAttemptMembershipGate(func(_ context.Context, address string) error {
+		order = append(order, address)
+		return nil
+	}, next)
+	require.NoError(t, gate.PreAddMember(t.Context(), "candidate", "candidate:50051"))
+	require.NoError(t, gate.PrePromoteMember(t.Context(), "candidate", "candidate:50051"))
+	require.Equal(t, []string{"candidate:50051", "add", "candidate:50051", "promote"}, order)
+	order = nil
+	for _, invalid := range []*TxnAttemptMembershipGate{nil, NewTxnAttemptMembershipGate(nil, next)} {
+		require.Error(t, invalid.PreAddMember(t.Context(), "candidate", "candidate:50051"))
+		require.Error(t, invalid.PrePromoteMember(t.Context(), "candidate", "candidate:50051"))
+	}
+	require.Empty(t, order)
 }

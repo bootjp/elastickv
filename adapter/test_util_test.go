@@ -653,7 +653,7 @@ func setupNodes(t *testing.T, ctx context.Context, n int, ports []portsAdress) (
 			WithInternalStore(st),
 			WithInternalMigrationProposer(result.Engine),
 		))
-		internalraftadmin.RegisterOperationalServices(opsCtx, s, result.Engine, []string{"Example"})
+		internalraftadmin.RegisterOperationalServices(opsCtx, s, result.Engine, internalraftadmin.OperationalServices{LeaderServices: []string{"Example"}})
 
 		grpcAdders = append(grpcAdders, port.grpcAddress)
 		redisAdders = append(redisAdders, port.redisAddress)

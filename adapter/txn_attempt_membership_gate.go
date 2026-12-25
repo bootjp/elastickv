@@ -3,7 +3,7 @@ package adapter
 import (
 	"context"
 
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/cockroachdb/errors"
 )
 
@@ -13,36 +13,32 @@ import (
 type TxnAttemptMembershipGate struct {
 	probe func(context.Context, string) error
 
-	Next raftadmin.MembershipChangeInterceptor
+	Next raftmembership.AddHook
 }
 
-func NewTxnAttemptMembershipGate(probe func(context.Context, string) error, next raftadmin.MembershipChangeInterceptor) *TxnAttemptMembershipGate {
+func NewTxnAttemptMembershipGate(probe func(context.Context, string) error, next raftmembership.AddHook) *TxnAttemptMembershipGate {
 	return &TxnAttemptMembershipGate{probe: probe, Next: next}
 }
 
-func (g *TxnAttemptMembershipGate) check(ctx context.Context, address string) error {
+func (g *TxnAttemptMembershipGate) check(ctx context.Context, _ string, address string) error {
 	if g == nil || g.probe == nil || address == "" {
 		return errors.New("transaction attempt membership capability probe is unavailable")
 	}
 	return errors.WithStack(g.probe(ctx, address))
 }
 
+func (g *TxnAttemptMembershipGate) gate() raftmembership.Gate {
+	gate := raftmembership.Gate{Check: g.check}
+	if g != nil {
+		gate.Next = g.Next
+	}
+	return gate
+}
+
 func (g *TxnAttemptMembershipGate) PreAddMember(ctx context.Context, id, address string) error {
-	if err := g.check(ctx, address); err != nil {
-		return err
-	}
-	if g.Next != nil {
-		return errors.WithStack(g.Next.PreAddMember(ctx, id, address))
-	}
-	return nil
+	return errors.WithStack(g.gate().PreAddMember(ctx, id, address))
 }
 
 func (g *TxnAttemptMembershipGate) PrePromoteMember(ctx context.Context, id, address string) error {
-	if err := g.check(ctx, address); err != nil {
-		return err
-	}
-	if next, ok := g.Next.(raftadmin.MembershipPromotionInterceptor); ok {
-		return errors.WithStack(next.PrePromoteMember(ctx, id, address))
-	}
-	return nil
+	return errors.WithStack(g.gate().PrePromoteMember(ctx, id, address))
 }

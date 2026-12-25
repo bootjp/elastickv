@@ -298,7 +298,7 @@ func Run(flags *Flags) error {
 	autoSplitRuntime := distStartup.autoSplitRuntime
 
 	// Stage 7c §3.1: build the encryption-aware
-	// MembershipChangeInterceptor here where the concrete
+	// membership hook here where the concrete
 	// *kv.ShardedCoordinator and *kv.ShardGroup are available. Returns
 	// nil when encryption is not wired (no StateCache or no default
 	// group), in which case raftadmin.Server skips the pre-step.
