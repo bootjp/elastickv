@@ -31,7 +31,6 @@ type Scheduler struct {
 	concurrency int
 	observer    SchedulerObserver
 	logger      *slog.Logger
-	now         func() time.Time
 
 	publishTimeout time.Duration
 	// published caches the highest index this process has published per group.
@@ -135,14 +134,6 @@ func WithSchedulerLogger(l *slog.Logger) SchedulerOption {
 	}
 }
 
-func WithSchedulerClock(now func() time.Time) SchedulerOption {
-	return func(s *Scheduler) {
-		if now != nil {
-			s.now = now
-		}
-	}
-}
-
 func WithSchedulerSpoolDir(dir string) SchedulerOption {
 	return func(s *Scheduler) { s.spoolDir = dir }
 }
@@ -166,7 +157,6 @@ func NewScheduler(store PublishStore, groups []OffloadGroup, prefix, sourceClust
 		concurrency: DefaultSchedulerConcurrency,
 		observer:    nopSchedulerObserver{},
 		logger:      slog.Default().With(slog.String("component", "snapshot-offload")),
-		now:         time.Now,
 		published:   make(map[uint64]uint64),
 		inFlight:    make(map[uint64]struct{}),
 
@@ -311,7 +301,7 @@ func (s *Scheduler) scan(ctx context.Context, stagger bool) {
 	// a 3m45s jitter, 100 groups would add hours before the last
 	// upload, and Run does not arm the next interval until the scan
 	// returns — so later groups could go unvisited indefinitely.
-	scanStart := s.now()
+	scanStart := time.Now()
 	for _, group := range s.groups {
 		if ctx.Err() != nil {
 			break
@@ -371,7 +361,7 @@ func (s *Scheduler) waitForStart(ctx context.Context, startAt time.Time) bool {
 	if startAt.IsZero() {
 		return true
 	}
-	delay := startAt.Sub(s.now())
+	delay := time.Until(startAt)
 	if delay <= 0 {
 		return true
 	}
@@ -399,7 +389,7 @@ func (s *Scheduler) publishGroup(ctx context.Context, group OffloadGroup) {
 		s.observer.ObserveSnapshotOffloadSkipped(group.GroupID, "not_leader")
 		return
 	}
-	started := s.now()
+	started := time.Now()
 	manifest, err := PublishPersistedSnapshot(ctx, PublishOptions{
 		Store:         s.store,
 		DataDir:       group.DataDir,
@@ -447,7 +437,7 @@ func (s *Scheduler) publishGroup(ctx context.Context, group OffloadGroup) {
 	}
 	s.markPublished(group.GroupID, manifest.SnapshotIndex)
 	s.observer.ObserveSnapshotOffloadPublished(
-		group.GroupID, manifest.SnapshotIndex, manifest.Payload.Bytes, s.now().Sub(started))
+		group.GroupID, manifest.SnapshotIndex, manifest.Payload.Bytes, time.Since(started))
 }
 
 func (s *Scheduler) reportPublishFailure(ctx context.Context, groupID uint64, err error) {

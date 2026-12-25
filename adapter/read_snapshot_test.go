@@ -78,7 +78,10 @@ func TestAdapterLatestSnapshotsUseStrictCommittedFloors(t *testing.T) {
 			return ts.Timestamp(), err
 		},
 		"grpc": func(ctx context.Context, st store.MVCCStore, c kv.Coordinator) (uint64, error) {
-			return (&GRPCServer{store: st, coordinator: c}).beginLatestReadSnapshot(ctx, 0, []byte("key"))
+			request := kv.NewReadRequest(ctx, c, st, nil)
+			defer request.Close()
+			snapshot, err := resolveRawReadSnapshot(request.Context(), request, 0, 0, []byte("key"))
+			return snapshot.Timestamp(), err
 		},
 	}
 	for name, begin := range constructors {

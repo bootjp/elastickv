@@ -62,12 +62,6 @@ func (c *GRPCConnCache) cachedConn(addr string) *grpc.ClientConn {
 	return conn
 }
 
-func (c *GRPCConnCache) storeConn(addr string, conn *grpc.ClientConn) *grpc.ClientConn {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.storeConnLocked(addr, conn)
-}
-
 func (c *GRPCConnCache) storeConnLocked(addr string, conn *grpc.ClientConn) *grpc.ClientConn {
 	if c.conns == nil {
 		c.conns = make(map[string]*grpc.ClientConn)

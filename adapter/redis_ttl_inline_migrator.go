@@ -53,38 +53,6 @@ type ttlInlineMigrationTickPlan struct {
 	plan    ttlInlineMigrationScanPlan
 }
 
-// migrateTTLInlineOnce runs every handler's scan plans under the tick's
-// budget. The plans share that budget, so each tick starts at the plan after
-// the last one the previous tick ran. SyncOnce uses the combined background
-// rotation instead; starting from the first plan every tick starved later handlers
-// and groups whenever the earlier plans used up the budget.
-//
-// snapshotAt is a wall-clock time no later than the acquisition of readTS. A
-// pass that opens this tick reports it as its start.
-func (c *DeltaCompactor) migrateTTLInlineOnce(ctx context.Context, readTS uint64, snapshotAt time.Time) error {
-	if !c.ttlInlineMu.TryLock() {
-		c.logger.DebugContext(ctx, "ttl inline migrator: another tick is migrating; skipping")
-		return nil
-	}
-	defer c.ttlInlineMu.Unlock()
-	plans := c.ttlInlineMigrationTickPlans()
-	c.pruneTTLInlineMigrationPlanStates(plans)
-	start := c.rotationStart(&c.ttlInlinePlanCursor, len(plans))
-	var combined error
-	for offset := range plans {
-		if ctx.Err() != nil {
-			return errors.WithStack(errors.CombineErrors(combined, ctx.Err()))
-		}
-		idx := (start + offset) % len(plans)
-		err := c.migrateTTLInlineScanPlan(ctx, plans[idx].handler, plans[idx].plan, readTS, snapshotAt)
-		c.advanceRotation(&c.ttlInlinePlanCursor, idx, len(plans))
-		if err != nil {
-			combined = errors.CombineErrors(combined, err)
-		}
-	}
-	return errors.WithStack(combined)
-}
-
 func (c *DeltaCompactor) ttlInlineMigrationTickPlans() []ttlInlineMigrationTickPlan {
 	var plans []ttlInlineMigrationTickPlan
 	for _, h := range c.ttlInlineMigrationHandlers() {

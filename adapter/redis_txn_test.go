@@ -2537,3 +2537,17 @@ func readFenceTargetKeys(targets []kv.ReadFenceTarget) [][]byte {
 	}
 	return keys
 }
+
+func redisTxnWideFenceUserKey(key []byte) []byte {
+	for _, prefix := range [][]byte{
+		redisTxnWideHashFencePrefix,
+		redisTxnWideSetFencePrefix,
+		redisTxnWideListFencePrefix,
+		redisTxnWideZSetFencePrefix,
+	} {
+		if bytes.HasPrefix(key, prefix) {
+			return key[len(prefix):]
+		}
+	}
+	return nil
+}

@@ -21,13 +21,6 @@ var (
 	errUnrecognizedStoredRedisFormat = errors.New("unrecognized stored redis format")
 )
 
-func marshalHashValue(v redisHashValue) ([]byte, error) {
-	if v == nil {
-		v = redisHashValue{}
-	}
-	return marshalStoredRedisMessage(storedRedisHashProtoPrefix, redisHashValueToProto(v))
-}
-
 func unmarshalHashValue(raw []byte) (redisHashValue, error) {
 	if len(raw) == 0 {
 		return redisHashValue{}, nil
@@ -136,10 +129,6 @@ func marshalStoredRedisMessage(prefix []byte, msg gproto.Message) ([]byte, error
 
 func hasStoredRedisPrefix(b []byte, prefix []byte) bool {
 	return len(b) >= len(prefix) && bytes.Equal(b[:len(prefix)], prefix)
-}
-
-func redisHashValueToProto(v redisHashValue) *pb.RedisHashValue {
-	return &pb.RedisHashValue{Entries: cloneStringMap(v)}
 }
 
 func redisHashValueFromProto(msg *pb.RedisHashValue) redisHashValue {

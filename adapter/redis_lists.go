@@ -300,16 +300,6 @@ func (r *RedisServer) resolveReuseLength(ctx context.Context, pending *reusableL
 	return 0, errors.WithStack(kv.ErrTransactionOutcomeUnknown)
 }
 
-// firstWriteKey returns the first non-empty Put key as a candidate to probe.
-func firstWriteKey(ops []*kv.Elem[kv.OP]) []byte {
-	for _, e := range ops {
-		if e != nil && e.Op == kv.Put && len(e.Key) > 0 {
-			return e.Key
-		}
-	}
-	return nil
-}
-
 // listPushBoundaryReadKeys returns the collection fence plus the boundary
 // positions of the list as read keys for OCC. Including these in the
 // dispatched OperationGroup makes

@@ -228,7 +228,7 @@ func TestFSMDelPrefixTombstonesStagedVisibilityRowsDuringApply(t *testing.T) {
 	require.NoError(t, fsm.store.PutAt(ctx, stagedDrop, []byte("drop"), 20, 0))
 	require.NoError(t, fsm.store.PutAt(ctx, stagedOutside, []byte("outside"), 20, 0))
 
-	require.NoError(t, fsm.handleDelPrefix(ctx, []byte("b/"), 101))
+	require.NoError(t, fsm.handleDelPrefixWithFloorSnapshot(ctx, []byte("b/"), 101, nil))
 
 	_, err := fsm.store.GetAt(ctx, stagedDrop, 150)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
@@ -269,7 +269,7 @@ func TestFSMDelPrefixRoutesFilesystemChunkPrefixThroughVirtualRange(t *testing.T
 	stagedChunk := distribution.MigrationStagedDataKey(9, fskeys.ChunkKey(home, inode, 0))
 	require.NoError(t, fsm.store.PutAt(ctx, stagedChunk, []byte("chunk"), 20, 0))
 
-	require.NoError(t, fsm.handleDelPrefix(ctx, chunkPrefix, 101))
+	require.NoError(t, fsm.handleDelPrefixWithFloorSnapshot(ctx, chunkPrefix, 101, nil))
 
 	_, err := fsm.store.GetAt(ctx, stagedChunk, 150)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
@@ -366,7 +366,7 @@ func TestFSMDelPrefixBatchesStagedAndRawTombstonesDuringApply(t *testing.T) {
 	fsm.store = rec
 	fsm.pendingApplyIdx = 1234
 
-	require.NoError(t, fsm.handleDelPrefix(ctx, []byte("b/"), 101))
+	require.NoError(t, fsm.handleDelPrefixWithFloorSnapshot(ctx, []byte("b/"), 101, nil))
 	require.Equal(t, 1, rec.batchCalls)
 	require.Zero(t, rec.singleCalls)
 	require.Equal(t, uint64(101), rec.commitTS)

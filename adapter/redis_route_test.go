@@ -62,7 +62,7 @@ func TestProxyToLeaderRoutesRawRedisKeyThroughLiteralWrapper(t *testing.T) {
 	require.Equal(t, [][]byte{redisUserRouteKey(userKey)}, coord.isLeaderKeys)
 }
 
-func TestLeaderAwareGetAtRoutesRedisInternalKeyThroughLiteralWrapper(t *testing.T) {
+func TestDoGetAtRoutesRedisInternalKeyThroughLiteralWrapper(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -73,7 +73,7 @@ func TestLeaderAwareGetAtRoutesRedisInternalKeyThroughLiteralWrapper(t *testing.
 	coord := &recordingRedisRouteCoordinator{}
 	server := &RedisServer{store: st, coordinator: coord}
 
-	got, err := server.leaderAwareGetAt(storageKey, 1)
+	got, err := server.doGetAtContext(ctx, storageKey, 1, true)
 
 	require.NoError(t, err)
 	require.Equal(t, []byte("value"), got)

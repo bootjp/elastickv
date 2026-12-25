@@ -906,12 +906,6 @@ func (t *GRPCTransport) probeSendStream(ctx context.Context, address string, cli
 	return nil
 }
 
-func (t *GRPCTransport) peerStreamUnsupported(address string) bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.streamUnsupported[address]
-}
-
 func (t *GRPCTransport) sendStreamEnabledNow() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -1172,7 +1166,7 @@ func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
 }
 
 // removeOrphanedFSMSnapshot deletes the .fsm file that
-// receiveSnapshotStream finalized for `msg`, if any. Used by
+// receiveSnapshotRPC finalized for `msg`, if any. Used by
 // SendSnapshot when the engine handler (`t.handle`) fails after the
 // receive succeeded. A non-nil return means the snapshot was not accepted into
 // raft, so the file is unreferenced and safe to remove.
@@ -1334,20 +1328,12 @@ func (t *GRPCTransport) openSnapshotStream(ctx context.Context, client pb.EtcdRa
 	return stream, errors.WithStack(err)
 }
 
-func (t *GRPCTransport) clientFor(to uint64) (pb.EtcdRaftClient, error) {
-	return t.clientForContext(context.Background(), to)
-}
-
 func (t *GRPCTransport) clientForContext(ctx context.Context, to uint64) (pb.EtcdRaftClient, error) {
 	peer, err := t.peerFor(to)
 	if err != nil {
 		return nil, err
 	}
 	return t.clientForPeerContext(ctx, peer)
-}
-
-func (t *GRPCTransport) clientForPeer(peer Peer) (pb.EtcdRaftClient, error) {
-	return t.clientForPeerContext(context.Background(), peer)
 }
 
 func (t *GRPCTransport) clientForPeerContext(ctx context.Context, peer Peer) (pb.EtcdRaftClient, error) {
@@ -1618,16 +1604,6 @@ func (t *GRPCTransport) snapshotSpoolPlacement() (
 	return t.spoolDir, "", prepareFn, protectFn, unprotectFn
 }
 
-func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, error) {
-	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
-	metadata, firstPayloadChunk, preparedFSMWrite, err := receiveSnapshotMetadata(stream, fsmSnapDir, prepareFn)
-	if err != nil {
-		return raftpb.Message{}, err
-	}
-	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
-		metadata, firstPayloadChunk, preparedFSMWrite)
-}
-
 func (t *GRPCTransport) receiveSnapshotStreamFromMetadata(stream pb.EtcdRaft_SendSnapshotServer,
 	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
 ) (raftpb.Message, error) {
@@ -1743,25 +1719,11 @@ func (p *receivedSnapshotProtection) releaseUnlessHandedOff() {
 	p.unprotectFn(p.index)
 }
 
-// drainSnapshotChunks consumes the SendSnapshot stream into spool, computes
+// drainSnapshotChunksFrom consumes the SendSnapshot stream into spool, computes
 // CRC32C over the payload bytes as they hit disk, and on the final chunk
 // hands off to finalizeReceivedSnapshot — which decides between the
 // streaming-token path (rename to fsmSnapDir/<index>.fsm + 17-byte token
-// in Snapshot.Data) and the legacy materialize fallback. Extracted from
-// receiveSnapshotStream so that function stays under cyclop's complexity
-// budget.
-func drainSnapshotChunks(
-	stream pb.EtcdRaft_SendSnapshotServer,
-	spool *snapshotSpool,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-	protectFn func(uint64) bool,
-	unprotectFn func(uint64),
-) (raftpb.Message, int64, error) {
-	var metadata raftpb.Message
-	return drainSnapshotChunksFrom(stream, spool, fsmSnapDir, prepareFn, protectFn, unprotectFn, metadata, nil, false, false)
-}
-
+// in Snapshot.Data) and the legacy materialize fallback.
 func drainSnapshotChunksFrom(
 	stream pb.EtcdRaft_SendSnapshotServer,
 	spool *snapshotSpool,

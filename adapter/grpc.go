@@ -1004,29 +1004,6 @@ func (r *GRPCServer) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRes
 
 // Explicit timestamps remain historical reads. Only timestamp-free requests
 // acquire a fresh snapshot, and explicit physical groups must fence that group.
-func (r *GRPCServer) beginLatestReadSnapshot(ctx context.Context, groupID uint64, key []byte) (uint64, error) {
-	if groupID != 0 {
-		if request, ok := kv.ReadRequestFromContext(ctx); ok {
-			snapshot, err := request.LatestTargets(ctx, "grpc group read", []kv.ReadFenceTarget{{GroupID: groupID, Key: key}})
-			return snapshot.Timestamp(), err
-		}
-	}
-	if groupID != 0 {
-		reader, ok := r.store.(rawGroupCommitFloorReader)
-		if !ok {
-			return 0, errors.New("latest raw read requires a group-aware fence")
-		}
-		ts, err := reader.GroupCommittedTimestampFloor(ctx, groupID)
-		return max(ts, 1), errors.WithStack(err)
-	}
-	var keys [][]byte
-	if key != nil {
-		keys = [][]byte{key}
-	}
-	stamp, err := beginFencedReadSnapshot(ctx, r.coordinator, r.store, "grpc latest read", keys...)
-	return stamp.Timestamp(), err
-}
-
 func resolveRawReadSnapshot(ctx context.Context, request *kv.ReadRequest, requested, groupID uint64, key []byte) (kv.ReadSnapshot, error) {
 	if requested != 0 {
 		snapshot, err := request.Historical(ctx, requested)

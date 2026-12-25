@@ -1124,16 +1124,6 @@ func (s *DistributionServer) rollbackAbandonedSplitJobFence(ctx context.Context,
 	return s.applyEngineSnapshot(loaded)
 }
 
-func abandonedSplitJobFencedRoute(routes []distribution.RouteDescriptor, job distribution.SplitJob) *distribution.RouteDescriptor {
-	for i := range routes {
-		route := &routes[i]
-		if route.ParentRouteID == job.SourceRouteID && bytes.Equal(route.Start, job.SplitKey) && route.State == distribution.RouteStateWriteFenced {
-			return route
-		}
-	}
-	return nil
-}
-
 func (s *DistributionServer) commitAbandonedSplitJobFenceRollback(
 	ctx context.Context,
 	snapshot distribution.CatalogSnapshot,

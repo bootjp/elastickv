@@ -861,7 +861,7 @@ func TestClientForDeduplicatesConcurrentDial(t *testing.T) {
 	for i := 0; i < callers; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			client, err := transport.clientFor(2)
+			client, err := transport.clientForContext(t.Context(), 2)
 			if err != nil {
 				errCh <- err
 				return
@@ -1796,7 +1796,7 @@ func (c *testRaftSendStreamClient) RecvMsg(any) error {
 }
 
 // injectClient pre-populates the transport's client cache for the given peer
-// address so calls to clientFor return the mock without dialling.
+// address so calls to clientForContext return the mock without dialling.
 func injectClient(t *testing.T, transport *GRPCTransport, address string, client pb.EtcdRaftClient) {
 	t.Helper()
 	transport.mu.Lock()
@@ -2214,4 +2214,32 @@ func TestDispatchSnapshotTokenNoOpenerFallsBackToBridge(t *testing.T) {
 		got = append(got, c.Chunk...)
 	}
 	require.Equal(t, token, got)
+}
+
+func (t *GRPCTransport) peerStreamUnsupported(address string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.streamUnsupported[address]
+}
+
+func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, error) {
+	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
+	metadata, firstPayloadChunk, preparedFSMWrite, err := receiveSnapshotMetadata(stream, fsmSnapDir, prepareFn)
+	if err != nil {
+		return raftpb.Message{}, err
+	}
+	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
+		metadata, firstPayloadChunk, preparedFSMWrite)
+}
+
+func drainSnapshotChunks(
+	stream pb.EtcdRaft_SendSnapshotServer,
+	spool *snapshotSpool,
+	fsmSnapDir string,
+	prepareFn func(uint64) error,
+	protectFn func(uint64) bool,
+	unprotectFn func(uint64),
+) (raftpb.Message, int64, error) {
+	var metadata raftpb.Message
+	return drainSnapshotChunksFrom(stream, spool, fsmSnapDir, prepareFn, protectFn, unprotectFn, metadata, nil, false, false)
 }

@@ -722,20 +722,6 @@ func redisTxnWideZSetFenceKey(userKey []byte) []byte {
 	return redisTxnWideFenceKey(redisTxnWideZSetFencePrefix, userKey)
 }
 
-func redisTxnWideFenceUserKey(key []byte) []byte {
-	for _, prefix := range [][]byte{
-		redisTxnWideHashFencePrefix,
-		redisTxnWideSetFencePrefix,
-		redisTxnWideListFencePrefix,
-		redisTxnWideZSetFencePrefix,
-	} {
-		if bytes.HasPrefix(key, prefix) {
-			return key[len(prefix):]
-		}
-	}
-	return nil
-}
-
 func redisTxnWideFenceKey(prefix, userKey []byte) []byte {
 	buf := make([]byte, 0, len(prefix)+len(userKey))
 	buf = append(buf, prefix...)

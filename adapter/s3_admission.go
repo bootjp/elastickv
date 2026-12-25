@@ -56,10 +56,6 @@ func newS3PutAdmissionFromEnv() *s3PutAdmission {
 	return newS3PutAdmissionWithChunked(maxBytes, timeout, chunked)
 }
 
-func newS3PutAdmission(maxBytes int64, timeout time.Duration) *s3PutAdmission {
-	return newS3PutAdmissionWithChunked(maxBytes, timeout, true)
-}
-
 func newS3PutAdmissionWithChunked(maxBytes int64, timeout time.Duration, chunked bool) *s3PutAdmission {
 	if maxBytes <= 0 || maxBytes == s3PutAdmissionDisableMaxInflightBytes {
 		return nil
@@ -125,16 +121,6 @@ func parseS3AdmissionBoolEnv(name string, fallback bool) bool {
 		return fallback
 	}
 	return v
-}
-
-func withS3PutAdmissionForTest(maxBytes int64, timeout time.Duration) S3ServerOption {
-	return func(server *S3Server) {
-		if server == nil {
-			return
-		}
-		server.putAdmission = newS3PutAdmission(maxBytes, timeout)
-		server.observeS3PutAdmissionInflight()
-	}
 }
 
 func WithS3PutAdmissionObserver(observer S3PutAdmissionObserver) S3ServerOption {
