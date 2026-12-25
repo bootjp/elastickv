@@ -185,7 +185,13 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func assertV4PrepareDrainPending(t *testing.T, ctx context.Context, p *multiEnablementProcess) {
 	t.Helper()
-	_, err := v4StableSnapshot(ctx, p, "before prepare drain worker")
+	var err error
+	require.Eventually(t, func() bool {
+		_, err = v4StableSnapshot(ctx, p, "before prepare drain worker")
+		// A restarted follower can publish readiness before it learns the
+		// leader. Stop on any other result, including premature success.
+		return !errors.Is(err, kv.ErrTSOCommitFloorUnavailable)
+	}, enablementE2EWait, 50*time.Millisecond, "both data groups need an authoritative commit floor")
 	require.ErrorIs(t, err, kv.ErrSnapshotPrepareDrainPending)
 }
 
