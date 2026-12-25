@@ -372,31 +372,17 @@ func (r *RedisServer) proxyLRange(key, routingKey []byte, startRaw, endRaw []byt
 }
 
 func (r *RedisServer) proxyRPush(key []byte, values [][]byte, requestContexts ...context.Context) (int64, error) {
-	leader := r.coordinator.RaftLeaderForKey(redisUserRouteKey(key))
-	if leader == "" {
-		return 0, ErrLeaderNotFound
-	}
-	leaderAddr, ok := r.leaderRedis[leader]
-	if !ok || leaderAddr == "" {
-		return 0, errors.WithStack(errors.Newf("ERR leader redis address unknown for %s", leader))
-	}
-
-	cli := r.getOrCreateLeaderClient(leaderAddr)
-
-	args := make([]any, 0, len(values))
-	for _, v := range values {
-		args = append(args, string(v))
-	}
-
-	ctx, cancel := context.WithTimeout(r.redisContext(requestContexts...),
-		redisDispatchTimeout)
-	defer cancel()
-
-	res, err := cli.RPush(ctx, string(key), args...).Result()
-	return res, errors.WithStack(err)
+	return r.proxyListPush((*redis.Client).RPush, key, values, requestContexts...)
 }
 
 func (r *RedisServer) proxyLPush(key []byte, values [][]byte, requestContexts ...context.Context) (int64, error) {
+	return r.proxyListPush((*redis.Client).LPush, key, values, requestContexts...)
+}
+
+func (r *RedisServer) proxyListPush(
+	push func(*redis.Client, context.Context, string, ...any) *redis.IntCmd,
+	key []byte, values [][]byte, requestContexts ...context.Context,
+) (int64, error) {
 	leader := r.coordinator.RaftLeaderForKey(redisUserRouteKey(key))
 	if leader == "" {
 		return 0, ErrLeaderNotFound
@@ -417,7 +403,7 @@ func (r *RedisServer) proxyLPush(key []byte, values [][]byte, requestContexts ..
 		redisDispatchTimeout)
 	defer cancel()
 
-	res, err := cli.LPush(ctx, string(key), args...).Result()
+	res, err := push(cli, ctx, string(key), args...).Result()
 	return res, errors.WithStack(err)
 }
 
