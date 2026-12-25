@@ -244,7 +244,11 @@ func resumePreparedTSOStore(ctx context.Context, path string, state kv.TSOBaseli
 // A crash before the single batch may leave an empty Pebble directory. Only
 // that exact logical prefix may be completed; no metadata row is filtered out.
 func emptyPreparedTSOStore(path string) (empty bool, err error) {
-	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true})
+	comparer, err := store.OfflineMVCCComparer(path)
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true, Comparer: comparer})
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -331,7 +335,11 @@ func VerifyPreparedTSOBaseline(ctx context.Context, path string, state kv.TSOBas
 }
 
 func ReadOnlyTSOStoreDigest(ctx context.Context, path string) (digest raftbootstrap.Digest, err error) {
-	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true})
+	comparer, err := store.OfflineMVCCComparer(path)
+	if err != nil {
+		return digest, errors.WithStack(err)
+	}
+	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true, Comparer: comparer})
 	if err != nil {
 		return digest, errors.WithStack(err)
 	}

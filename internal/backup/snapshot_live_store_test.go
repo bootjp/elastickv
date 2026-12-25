@@ -111,20 +111,17 @@ func decodeLiveHistory(t *testing.T, stream []byte) string {
 func TestDecodeSnapshot_LiveStoreKeepsNewestVersion(t *testing.T) {
 	t.Parallel()
 	stream := liveStoreSnapshotWithHistory(t)
-	if !bytes.HasPrefix(stream, []byte(PebbleSnapshotMagic)) {
-		t.Fatalf("expected the legacy %s stream, got %q", PebbleSnapshotMagic, stream[:8])
+	if !bytes.HasPrefix(stream, []byte(PebbleSnapshotV2Magic)) {
+		t.Fatalf("expected the %s stream, got %q", PebbleSnapshotV2Magic, stream[:8])
 	}
 	assertLiveHistoryDump(t, decodeLiveHistory(t, stream))
 }
 
-// TestDecodeSnapshot_SSTIngestSnapshot pins that the decoder reads the
-// EKVSSTI1 bundle a live store emits when SST ingest snapshots are on,
-// with the same newest-version semantics as the legacy stream.
-func TestDecodeSnapshot_SSTIngestSnapshot(t *testing.T) {
+func TestObsoleteSSTSettingStillWritesV2(t *testing.T) {
 	t.Setenv(sstIngestSnapshotEnv, "true")
 	stream := liveStoreSnapshotWithHistory(t)
-	if !bytes.HasPrefix(stream, []byte("EKVSSTI1")) {
-		t.Fatalf("expected an EKVSSTI1 bundle with %s=true, got %q", sstIngestSnapshotEnv, stream[:8])
+	if !bytes.HasPrefix(stream, []byte(PebbleSnapshotV2Magic)) {
+		t.Fatalf("expected v2 with %s=true, got %q", sstIngestSnapshotEnv, stream[:8])
 	}
 	assertLiveHistoryDump(t, decodeLiveHistory(t, stream))
 }

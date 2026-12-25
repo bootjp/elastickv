@@ -110,12 +110,12 @@ func stageSnapshotRaftControl(batch *pebble.Batch, records map[string][]byte, in
 		if err != nil {
 			return err
 		}
-		if err := batch.Set(physical, encodeValue(value, false, 0, encStateCleartext), nil); err != nil {
+		if err := batch.Set(pebbleMemComparableKeys.meta(physical), encodeValue(value, false, 0, encStateCleartext), nil); err != nil {
 			return errors.WithStack(err)
 		}
 	}
 	if index != 0 {
-		return setPebbleUint64InBatch(batch, metaAppliedIndexBytes, index)
+		return setPebbleUint64InBatch(batch, pebbleMemComparableKeys.meta(metaAppliedIndexBytes), index)
 	}
 	return nil
 }

@@ -70,7 +70,7 @@ func baselinePreparedAddition(allowed map[string][]byte) ([]byte, []byte, error)
 		if len(value) == 0 || len(value) > raftbootstrap.MaxFileSize {
 			return nil, nil, errors.Wrap(ErrBootstrapBaselineTransform, "empty or oversized trusted prepared value")
 		}
-		return key, bytes.Clone(value), nil
+		return pebbleMemComparableKeys.meta(key), bytes.Clone(value), nil
 	}
 	return nil, nil, errors.WithStack(ErrBootstrapBaselineTransform)
 }

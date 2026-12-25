@@ -2,11 +2,14 @@ package store
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
 )
@@ -48,8 +51,28 @@ func TestMVCCStartupReplayRecordCodec(t *testing.T) {
 		_, err = s.readStartupReplayRecord()
 		require.ErrorContains(t, err, "invalid MVCC startup replay record scope")
 
-		require.NoError(t, os.WriteFile(recordPath, []byte("{"), mvccMigrationRecordMode))
+		require.NoError(t, os.WriteFile(recordPath, []byte("{"), 0o600))
 		_, err = s.readStartupReplayRecord()
 		require.ErrorContains(t, err, "decode MVCC startup replay record")
 	})
+}
+
+func (s *pebbleStore) writeStartupReplayRecord(r mvccStartupReplayRecord) error {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	parent := filepath.Dir(s.dir)
+	name := startupReplayRecordName(s.dir)
+	tmp := filepath.Join(parent, name+".tmp")
+	if err := atomicdir.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.WithStack(err)
+	}
+	if err := writeMigrationFile(parent, filepath.Base(tmp), body); err != nil {
+		return err
+	}
+	if err := atomicdir.RenameSibling(tmp, filepath.Join(parent, name)); err != nil {
+		return errors.WithStack(err)
+	}
+	return syncPebbleDirectory(parent)
 }

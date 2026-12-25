@@ -28,13 +28,14 @@ func (d *OfflineBaselineDecoder) canonical(key, value []byte) ([]byte, error) {
 	if d == nil || d.cipher == nil {
 		return nil, errors.WithStack(ErrBootstrapBaselineUnsupported)
 	}
-	if isPebbleWriterRegistryKey(key) {
+	raw := pebbleMemComparableKeys.rawMetadata(key)
+	if isPebbleWriterRegistryKey(raw) {
 		if _, err := encryption.DecodeRegistryValue(value); err != nil {
 			return nil, errors.Wrap(err, "offline registry codec")
 		}
 		return bytes.Clone(value), nil // This namespace's actual codec is raw, not enveloped.
 	}
-	if isPebbleMetaKey(key) && !IsRaftControlMetadataKey(key) {
+	if isPebbleMetaKey(raw) && !IsRaftControlMetadataKey(raw) {
 		return bytes.Clone(value), nil
 	}
 	return d.canonicalStoredValue(key, value)
@@ -45,7 +46,7 @@ func (d *OfflineBaselineDecoder) canonicalStoredValue(key, value []byte) ([]byte
 	if err != nil {
 		return nil, errors.Wrap(err, "offline stored-value header")
 	}
-	if IsRaftControlMetadataKey(key) && (sv.Tombstone || sv.ExpireAt != 0) {
+	if IsRaftControlMetadataKey(pebbleMemComparableKeys.rawMetadata(key)) && (sv.Tombstone || sv.ExpireAt != 0) {
 		return nil, errors.WithStack(ErrBootstrapBaselineInvalid)
 	}
 	// Use the exact runtime AAD/header, rebadging defense and bounded V2
@@ -90,7 +91,7 @@ func VerifyBootstrapBaselinePreparedTransformWithDecoder(ctx context.Context, so
 }
 
 // ProbeBootstrapBaselineStreamWithDecoder accepts only the actual native row
-// stream EKVPBBL1, not SST bundles/streaming-MVCC encodings lacking this proof.
+// stream EKVPBBL2, not SST bundles/streaming-MVCC encodings lacking this proof.
 // It never restores a DB or writes a plaintext snapshot/artifact to disk.
 func ProbeBootstrapBaselineStreamWithDecoder(ctx context.Context, input io.Reader, decoder *OfflineBaselineDecoder) (BootstrapBaselineProbe, error) {
 	var zero BootstrapBaselineProbe
@@ -101,12 +102,12 @@ func ProbeBootstrapBaselineStreamWithDecoder(ctx context.Context, input io.Reade
 	if err != nil {
 		return zero, errors.WithStack(err)
 	}
-	if magic != pebbleSnapshotMagic {
+	if magic != pebbleSnapshotV2Magic {
 		return zero, errors.Wrap(ErrBootstrapBaselineUnsupported, "encrypted snapshot must use native row stream")
 	}
 	r := baselineProbeReader{result: BootstrapBaselineProbe{Version: BootstrapBaselineProbeVersion}, hash: sha256.New(), txnHeads: make(map[string]baselineTxnHead), decoder: decoder}
 	_, _ = r.hash.Write([]byte("elastickv/offline-full-mvcc-baseline/v1\x00"))
-	if err := scanOfflineBaselineStream(ctx, input, &r); err != nil {
+	if err := verifyBaselineBody(ctx, input, watermark, &r); err != nil {
 		return zero, err
 	}
 	if err := r.finish(ctx); err != nil {
@@ -152,7 +153,7 @@ func VerifyEncryptionCheckpointSnapshot(snapshot *pebble.Snapshot, want encrypti
 	if snapshot == nil || want.Index == 0 {
 		return errors.WithStack(ErrBootstrapBaselineInvalid)
 	}
-	raw, close, err := snapshot.Get(encryptionCheckpointKey)
+	raw, close, err := snapshot.Get(pebbleMemComparableKeys.meta(encryptionCheckpointKey))
 	if err != nil {
 		return errors.Wrap(err, "offline encryption checkpoint missing")
 	}
@@ -187,7 +188,7 @@ func VerifyOfflineWriterRegistrationSnapshot(snapshot *pebble.Snapshot, id uint3
 	if snapshot == nil || id == 0 || member == 0 {
 		return errors.WithStack(ErrBootstrapBaselineInvalid)
 	}
-	raw, close, err := snapshot.Get(encryption.RegistryKey(id, encryption.NodeID16(member)))
+	raw, close, err := snapshot.Get(pebbleMemComparableKeys.meta(encryption.RegistryKey(id, encryption.NodeID16(member))))
 	if err != nil {
 		return errors.Wrap(ErrBootstrapBaselineInvalid, "active local writer registration missing")
 	}
@@ -235,4 +236,13 @@ func VerifyBootstrapBaselinePhysicalEquality(ctx context.Context, source, target
 		return errors.Wrap(ErrBootstrapBaselineTransform, "physical source rows deleted")
 	}
 	return nil
+}
+
+func verifyBaselineBody(ctx context.Context, input io.Reader, watermark uint64, r *baselineProbeReader) error {
+	sum := sha256.New()
+	_, _ = sum.Write(binary.LittleEndian.AppendUint64(nil, watermark))
+	if err := scanOfflineBaselineStream(ctx, io.TeeReader(input, sum), r); err != nil {
+		return err
+	}
+	return verifyMemComparableSnapshotFooter(input, sum.Sum(nil))
 }

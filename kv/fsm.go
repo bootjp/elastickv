@@ -43,7 +43,6 @@ type kvFSM struct {
 	generationLookup          GenerationLookup
 	migrationCodec            v4.Codec
 	mvccStartupVerifier       MVCCStartupVerifier
-	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
 	routeActivationAuthorizer RouteActivationAuthorizer
 	mvccLearnerAuthorizer     MVCCLearnerCompletionAuthorizer
@@ -282,11 +281,7 @@ func (f *kvFSM) LastAppliedIndex() (uint64, bool, error) {
 // optimisation simply degrades to "fall back to full restore" for
 // those FSMs.
 func (f *kvFSM) SetDurableAppliedIndex(idx uint64) error {
-	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
-		if err := r.shadow.SetDurableAppliedIndex(idx); err != nil {
-			return err
-		}
-	}
+
 	w, ok := f.store.(raftengine.AppliedIndexWriter)
 	if !ok {
 		return nil
@@ -450,10 +445,7 @@ type fsmApplyResponse struct {
 }
 
 func (f *kvFSM) Apply(data []byte) any {
-	if f.mvccStartupReplay != nil {
-		defer f.ClearApplyEntryIdentity()
-		return f.applyMVCCStartupReplay(data)
-	}
+
 	return f.apply(data)
 }
 

@@ -15,7 +15,7 @@ func restoreOriginRealStore(t *testing.T, format string) store.MVCCStore {
 	if format == "mvcc" {
 		return store.NewMVCCStore()
 	}
-	st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(format == "sst"))
+	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	return st
@@ -48,7 +48,7 @@ func restoreOriginRealPayload(t *testing.T, format string, bearing bool) []byte 
 
 func TestExternalRestoreRealStoreLineage(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		for _, bearing := range []bool{false, true} {
 			name := format + map[bool]string{false: "/epoch-only", true: "/migration-bearing"}[bearing]
 			t.Run(name, func(t *testing.T) {

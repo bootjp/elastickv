@@ -80,7 +80,7 @@ func TestPebbleStore_CompactResumedAnchorRemoved(t *testing.T) {
 	slice := &cancelAfterErrCallsContext{Context: ctx, maxNilErrCalls: 5}
 	require.ErrorIs(t, st.Compact(slice, floor), context.Canceled)
 	cursor := persistedCompactionCursor(t, st, floor)
-	require.Equal(t, encodeKey(key, floor), cursor.anchor)
+	require.Equal(t, pebbleMemComparableKeys.point(key, floor), cursor.anchor)
 	_, nextTS := decodeKeyView(cursor.position)
 	// Simulate another maintenance operation physically retiring the anchor.
 	ps, ok := st.(*pebbleStore)
@@ -95,10 +95,10 @@ func TestPebbleStore_CompactResumedAnchorRemoved(t *testing.T) {
 }
 
 func TestPebbleStore_CompactionCursorIsLocalToSnapshotSource(t *testing.T) {
-	for _, format := range []string{"native", "sst"} {
+	for _, format := range []string{"native"} {
 		t.Run(format, func(t *testing.T) {
 			ctx := context.Background()
-			source, err := NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
+			source, err := NewPebbleStore(t.TempDir())
 			require.NoError(t, err)
 			defer source.Close()
 			dest, err := NewPebbleStore(t.TempDir())
@@ -174,10 +174,11 @@ func TestPebbleStore_CompactPhysicalScanLimit(t *testing.T) {
 	const floor, limit = 35, 8
 	ps, ok := st.(*pebbleStore)
 	require.True(t, ok)
-	require.ErrorIs(t, ps.compact(ctx, floor, limit), errCompactionScanLimit)
+	// The two metadata rows sort before all versions in v2.
+	require.ErrorIs(t, ps.compact(ctx, floor, limit+2), errCompactionScanLimit)
 	cursor := persistedCompactionCursor(t, st, floor)
-	require.Equal(t, encodeKey(key, 32), cursor.position)
-	require.Equal(t, encodeKey(key, floor), cursor.anchor)
+	require.Equal(t, pebbleMemComparableKeys.point(key, 32), cursor.position)
+	require.Equal(t, pebbleMemComparableKeys.point(key, floor), cursor.anchor)
 	require.Zero(t, ps.MinRetainedTS())
 	require.Equal(t, 38, countPebbleVersions(t, st))
 
@@ -188,7 +189,7 @@ func TestPebbleStore_CompactPhysicalScanLimit(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, cursor, persistedCompactionCursor(t, st, floor))
 	require.ErrorIs(t, ps.compact(ctx, floor, limit), errCompactionScanLimit)
-	require.Equal(t, encodeKey(key, 24), persistedCompactionCursor(t, st, floor).position)
+	require.Equal(t, pebbleMemComparableKeys.point(key, 24), persistedCompactionCursor(t, st, floor).position)
 	require.Zero(t, ps.MinRetainedTS())
 	require.NoError(t, st.Compact(ctx, floor))
 	require.Equal(t, uint64(floor), ps.MinRetainedTS())

@@ -26,8 +26,12 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	require.NoError(t, testutil.RequireType[RaftEntryApplier](t, st).ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
 		return testutil.RequireType[MVCCActivationStore](t, st).StageMVCCActivation(tx, a)
 	}))
-	require.NoError(t, testutil.RequireType[MVCCStartupMigrator](t, st).CompleteMVCCStartupMigration(ctx, cut))
 	require.NoError(t, st.Close())
+	require.NoError(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), func(a MVCCActivation, index uint64) ([32]byte, error) {
+		require.Equal(t, cut.Activation, a)
+		require.Equal(t, cut.Commit, index)
+		return cut.WALDigest, nil
+	}))
 
 	reopen := func() MVCCStore {
 		t.Helper()

@@ -178,7 +178,7 @@ func mustMarshalHistoryForTest(t *testing.T, value any) string {
 	return string(b)
 }
 
-func TestDispatchMVCCMigrationPreparesOfflineNativeGroup(t *testing.T) {
+func TestNativeV2RestartWithoutOfflinePreparation(t *testing.T) {
 	root := t.TempDir()
 	group := noderuntime.GroupSpec{ID: 1, Address: "127.0.0.1:17001"}
 	dir := noderuntime.GroupDataDir(root, "n1", group.ID, false)
@@ -199,36 +199,12 @@ func TestDispatchMVCCMigrationPreparesOfflineNativeGroup(t *testing.T) {
 	command := &pb.RaftCommand{Requests: []*pb.Request{{Ts: 101, Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: key, Value: value}}}}}
 	payload, err := proto.Marshal(command)
 	require.NoError(t, err)
-	proposal, err := node.Engine.Propose(t.Context(), payload)
+	_, err = node.Engine.Propose(t.Context(), payload)
 	require.NoError(t, err)
-	args := []string{"prepare-mvcc-v2", "--raft-data-dir", dir}
-	var output bytes.Buffer
-	handled, err := DispatchMVCCMigration(args, &output, io.Discard)
-	require.True(t, handled)
-	require.Error(t, err, "operator mode must reject a running Raft group")
-	require.Empty(t, output.Bytes())
+	handled, err := DispatchMVCCMigration([]string{"prepare-mvcc-v2", "--raft-data-dir", dir}, io.Discard, io.Discard)
+	require.NoError(t, err)
+	require.False(t, handled)
 	node.Close()
-	active := filepath.Join(dir, "fsm.db")
-	backup := active + "-restore-backup-interrupted"
-	require.NoError(t, os.Rename(active, backup))
-
-	handled, err = DispatchMVCCMigration(args, &output, io.Discard)
-	require.True(t, handled)
-	require.NoError(t, err)
-	var prepared store.MemComparableMigrationResult
-	require.NoError(t, json.Unmarshal(output.Bytes(), &prepared))
-	require.Equal(t, proposal.CommitIndex, prepared.Cut.AppliedIndex)
-	require.NotEmpty(t, prepared.CandidateDigest)
-	require.DirExists(t, prepared.Path)
-	require.DirExists(t, active)
-	require.NoDirExists(t, backup)
-
-	before := output.String()
-	output.Reset()
-	_, err = DispatchMVCCMigration(args, &output, io.Discard)
-	require.NoError(t, err)
-	require.Equal(t, before, output.String())
-
 	node = open(false)
 	got, err := node.Store.GetAt(t.Context(), key, 101)
 	require.NoError(t, err)

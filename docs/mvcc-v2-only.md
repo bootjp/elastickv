@@ -1,0 +1,68 @@
+# MVCC v2 storage cutoff
+
+The first build containing this change requires the Pebble comparer
+`elastickv.mvcc.memcomparable.v2` and the matching `ELASTICKV-MVCC-FORMAT`
+record. It writes checksummed `EKVPBBL2` snapshots. There is no mixed-format
+grace period in this build. The reference v1-capable revision is
+`a53eb217c39d1d195c0e3e033fd7a890f2a3336b`. Keep its source, binary and
+verification material until every delayed replica and retained backup has been
+accounted for. No release tag or production rollout is implied.
+
+## Before upgrading
+
+1. Inventory voting replicas, learners and stopped volumes for each group.
+   Record comparer, format, activation (if migrated), applied index, lineage,
+   configuration, commit, WAL and snapshot generation, sidecars and any
+   pending replay record. Finish outstanding history jobs and exports with
+   the previous binary. Restart exports from the beginning on v2.
+2. Stop writers and take a consistent offline copy of the entire group,
+   including sibling restore state, WAL, snapshots, signer configuration and
+   encryption sidecar. Keep the authoritative nonce ledger outside rollback
+   storage. Never clone an active writer or reuse an epoch.
+3. On an isolated copy, verify a restart from a matching v2 snapshot and WAL.
+   Check the committed index, membership, representative keys, TTLs and
+   history holds. Retain the original backup until the drill passes.
+   A running node alone provides no evidence about offline replicas.
+
+## Delayed replicas and old backups
+
+From a full checkout, run the following commands to exercise the pinned
+migration fixtures and build the previous executable at a new path.
+
+```sh
+bash scripts/mvcc-offline.sh test
+bash scripts/mvcc-offline.sh build /tmp/elastickv-v1
+```
+
+Use the pinned executable in isolation with the original configuration and
+exclusive ownership of the restored directory. Restore v1 snapshots with
+that executable. Recover the committed Raft prefix and complete the
+[activation procedure](design/2026_12_11_proposed_memcomparable_mvcc_keys.md)
+on that version. After activation, stop the replica and provision the
+recovery receipt for its exact group and member.
+
+```sh
+/tmp/elastickv-v1 provision-mvcc-recovery --raft-data-dir "$GROUP" \
+  --raft-id "$MEMBER" --provision-dir "$PROVISION"
+/tmp/elastickv-v1 provision-mvcc-recovery --help
+```
+
+Supply the original protected peer configuration for protected groups.
+For encrypted groups supply the matching encryption sidecar and KEK source,
+reserved writers, authorized reseal configuration and continuous nonce ledger.
+Stop if any of this evidence is missing. Set
+`ELASTICKV_MVCC_RECOVERY_PROVISION_DIR` to the independent provision directory
+and restart with the pinned binary to complete conversion. Check the signed
+evidence, generation, durable activation and applied index after another
+restart. Create and verify a new v2 snapshot with the committed WAL suffix.
+Only then stop the old process and switch binaries with the same recovery
+configuration. Never rename a candidate by hand or fabricate a format marker.
+
+## Rollback
+
+There is no in-place downgrade to v1. Before admitting new writes, the
+original stopped image and matching old binary can be restored together
+with fresh authorized encryption epochs. After new commits, reverting to
+that image would discard writes. Recover forward using a verified v2
+snapshot and WAL instead. Keep protected proof files and replay receipts
+with their group. Pending publications must finish on the pinned version.

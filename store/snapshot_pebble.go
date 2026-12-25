@@ -41,7 +41,7 @@ func (f pebbleKeyFormat) newSnapshot(snapshot *pebble.Snapshot, lastCommitTS uin
 }
 
 func readPebbleSnapshotLastCommitTS(snapshot *pebble.Snapshot) (uint64, error) {
-	return readPebbleUint64(snapshot, metaLastCommitTSBytes)
+	return readPebbleUint64(snapshot, pebbleMemComparableKeys.meta(metaLastCommitTSBytes))
 }
 
 func (s *pebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
@@ -49,24 +49,12 @@ func (s *pebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 		return 0, errors.New("snapshot is not available")
 	}
 	cw := &countingWriter{w: w}
-	magic := pebbleSnapshotMagic
-	if s.keys == pebbleMemComparableKeys {
-		magic = pebbleSnapshotV2Magic
-	}
+	magic := pebbleSnapshotV2Magic
 	if _, err := cw.Write(magic[:]); err != nil {
 		return cw.n, errors.WithStack(err)
 	}
-	if s.keys == pebbleMemComparableKeys {
-		err := s.writeMemComparablePayload(cw)
-		return cw.n, err
-	}
-	if err := binary.Write(cw, binary.LittleEndian, s.lastCommitTS); err != nil {
-		return cw.n, errors.WithStack(err)
-	}
-	if err := s.keys.writePebbleSnapshotEntries(s.snapshot, cw); err != nil {
-		return cw.n, err
-	}
-	return cw.n, nil
+	err := s.writeMemComparablePayload(cw)
+	return cw.n, err
 }
 
 // Zero key length terminates the v2 stream. Include that marker and

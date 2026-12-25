@@ -53,10 +53,7 @@ func (f *kvFSM) CompleteRaftStartupRecovery(ctx context.Context, index uint64) (
 }
 
 func (f *kvFSM) publishRecoveredMVCCStartup(ctx context.Context, cut store.MVCCStartupCut) (bool, error) {
-	if f.mvccStartupReplay != nil {
-		err := f.publishMVCCStartupReplay(ctx, cut)
-		return err == nil, err
-	}
+
 	migrator, ok := f.store.(store.MVCCStartupMigrator)
 	if !ok {
 		return false, errors.WithStack(store.ErrNotSupported)

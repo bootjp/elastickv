@@ -99,7 +99,7 @@ func TestReadSnapshotPreservesLegacyVersionAtFormerMarkerKey(t *testing.T) {
 }
 
 func TestReadSnapshotSkipsValidatedRebaseMarker(t *testing.T) {
-	for _, sst := range []bool{false, true} {
+	for _, sst := range []bool{false} {
 		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
 			assertReadSnapshotSkipsValidatedRebaseMarker(t, sst)
 		})
@@ -127,7 +127,7 @@ func assertReadSnapshotSkipsValidatedRebaseMarker(t *testing.T, sst bool) {
 func rebasedSnapshotForReader(t *testing.T, sst bool) []byte {
 	t.Helper()
 	source := liveStoreSnapshot(t, "key", "value", 5, 3)
-	destination, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst))
+	destination, err := store.NewPebbleStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,9 +254,9 @@ func TestIsPebbleOperationalKey_MatchesStore(t *testing.T) {
 
 func TestReadSnapshotRefusesToDropProtectedControlMetadata(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false, true} {
+	for _, sst := range []bool{false} {
 		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst))
+			st, err := store.NewPebbleStore(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -342,7 +342,14 @@ func rawSnapshotKeys(t *testing.T, stream []byte) [][]byte {
 	for len(rest) > 0 {
 		var key []byte
 		key, rest = rawSnapshotField(t, rest, "key")
-		keys = append(keys, bytes.Clone(key))
+		if len(key) == 0 {
+			break
+		}
+		normalized, err := decodeV2SnapshotKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, normalized)
 		_, rest = rawSnapshotField(t, rest, "value")
 	}
 	return keys

@@ -23,7 +23,7 @@ func restartOriginStore(t *testing.T, format string) store.MVCCStore {
 	if format == "mvcc" {
 		return store.NewMVCCStore()
 	}
-	st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(format == "sst"))
+	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	return st
@@ -62,7 +62,7 @@ func assertRestartOriginEpochAbsent(t *testing.T, st store.MVCCStore) {
 
 func TestExternalOriginCrashBeforeAppliedCheckpointRevalidates(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		t.Run(format, func(t *testing.T) {
 			dir := prepareRestartOrigin(t, format)
 			original, err := readExternalRestoreOrigin(dir)
@@ -109,7 +109,7 @@ func publishRestartNative(t *testing.T, dir string, disk *diskState, st store.MV
 
 func TestExternalOriginNativePublicationAndOriginalFallback(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		t.Run(format, func(t *testing.T) {
 			dir := prepareRestartOrigin(t, format)
 			st := restartOriginStore(t, format)

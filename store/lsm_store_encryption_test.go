@@ -128,11 +128,11 @@ func newEncryptedStoreFixture(t *testing.T, keyID uint32) *encryptedStoreFixture
 func (f *encryptedStoreFixture) tamperPebbleValue(t *testing.T, key []byte, ts uint64, tamperFn func(raw []byte) []byte) {
 	t.Helper()
 	f.closeIfOpen(t)
-	pdb, err := pebble.Open(f.dir, &pebble.Options{})
+	pdb, err := pebble.Open(f.dir, &pebble.Options{Comparer: mvccV2Comparer})
 	if err != nil {
 		t.Fatalf("pebble.Open for tamper: %v", err)
 	}
-	pebbleKey := encodeKey(key, ts)
+	pebbleKey := pebbleMemComparableKeys.point(key, ts)
 	raw, closer, err := pdb.Get(pebbleKey)
 	if err != nil {
 		_ = pdb.Close()
@@ -340,7 +340,7 @@ func newGatedEncryptedStore(t *testing.T, keyID uint32, gateFlag *bool) *gatedFi
 // the toggle rather than just the round-trip behaviour.
 func rawEncStateAt(t *testing.T, dir string, key []byte, ts uint64) byte {
 	t.Helper()
-	pdb, err := pebble.Open(dir, &pebble.Options{})
+	pdb, err := pebble.Open(dir, &pebble.Options{Comparer: mvccV2Comparer})
 	if err != nil {
 		t.Fatalf("pebble.Open: %v", err)
 	}
@@ -349,7 +349,7 @@ func rawEncStateAt(t *testing.T, dir string, key []byte, ts uint64) byte {
 			t.Errorf("pdb.Close: %v", cerr)
 		}
 	}()
-	raw, closer, err := pdb.Get(encodeKey(key, ts))
+	raw, closer, err := pdb.Get(pebbleMemComparableKeys.point(key, ts))
 	if err != nil {
 		t.Fatalf("pdb.Get %q@%d: %v", key, ts, err)
 	}
@@ -596,18 +596,18 @@ func TestEncryption_AADRecordBinding(t *testing.T) {
 	// them. Done via the close-tamper-reopen helper so the fixture's
 	// idempotent close keeps the t.Cleanup safe.
 	f.closeIfOpen(t)
-	pdb, err := pebble.Open(f.dir, &pebble.Options{})
+	pdb, err := pebble.Open(f.dir, &pebble.Options{Comparer: mvccV2Comparer})
 	if err != nil {
 		t.Fatalf("pebble.Open: %v", err)
 	}
-	rawA, closer, err := pdb.Get(encodeKey([]byte("a"), 100))
+	rawA, closer, err := pdb.Get(pebbleMemComparableKeys.point([]byte("a"), 100))
 	if err != nil {
 		_ = pdb.Close()
 		t.Fatalf("read raw a: %v", err)
 	}
 	rawACopy := append([]byte(nil), rawA...)
 	_ = closer.Close()
-	if err := pdb.Set(encodeKey([]byte("b"), 100), rawACopy, pebble.Sync); err != nil {
+	if err := pdb.Set(pebbleMemComparableKeys.point([]byte("b"), 100), rawACopy, pebble.Sync); err != nil {
 		_ = pdb.Close()
 		t.Fatalf("write tampered b: %v", err)
 	}

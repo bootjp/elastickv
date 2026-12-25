@@ -159,6 +159,11 @@ func (r *baselineProbeReader) row(key, value []byte) error {
 			return err
 		}
 	}
+	normalized, err := normalizedMVCCKey(key)
+	if err != nil {
+		return errors.Wrap(ErrBootstrapBaselineInvalid, "invalid v2 baseline key")
+	}
+	key = normalized
 	if isPebbleMetaKey(key) {
 		if err := r.metadata(key, value); err != nil {
 			return err

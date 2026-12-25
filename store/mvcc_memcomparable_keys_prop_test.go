@@ -41,7 +41,7 @@ func TestMVCCV2PhysicalKeyProperty(t *testing.T) {
 			decoded, decodedTS := format.decode(malformed)
 			require.Nil(t, decoded, "accepted malformed physical key %x", malformed)
 			require.Zero(t, decodedTS)
-			_, err := legacyKeyFromMVCCV2(nil, malformed)
+			_, err := normalizedMVCCKey(malformed)
 			require.Error(t, err)
 		}
 	})

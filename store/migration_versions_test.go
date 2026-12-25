@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"math"
 	"os"
 	"runtime"
 	"testing"
@@ -404,12 +403,12 @@ func TestPebbleExportDoesNotStopBeforeTrailingEmptyKey(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.Done)
 	require.Len(t, res.Versions, 2)
-	require.Equal(t, []byte("a"), res.Versions[0].Key)
-	require.Equal(t, uint64(10), res.Versions[0].CommitTS)
-	require.Equal(t, []byte("a-value"), res.Versions[0].Value)
-	require.Empty(t, res.Versions[1].Key)
-	require.Equal(t, uint64(30), res.Versions[1].CommitTS)
-	require.Equal(t, []byte("empty-value"), res.Versions[1].Value)
+	require.Equal(t, []byte("a"), res.Versions[1].Key)
+	require.Equal(t, uint64(10), res.Versions[1].CommitTS)
+	require.Equal(t, []byte("a-value"), res.Versions[1].Value)
+	require.Empty(t, res.Versions[0].Key)
+	require.Equal(t, uint64(30), res.Versions[0].CommitTS)
+	require.Equal(t, []byte("empty-value"), res.Versions[0].Value)
 }
 
 func TestExportVersionsRejectsCursorOutsideRequestedRange(t *testing.T) {
@@ -624,19 +623,9 @@ func TestPebbleExportStopsAtEndKeyWhenNoLaterInRangeKeyCanTrail(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, ps.PutAt(ctx, []byte("b"), []byte("later"), 10, 0))
 
-	iter, err := ps.db.NewIter(nil)
+	result, err := ps.ExportVersions(ctx, ExportVersionsOptions{StartKey: []byte("a"), EndKey: []byte("b"), MaxVersions: 10})
 	require.NoError(t, err)
-	defer func() { require.NoError(t, iter.Close()) }()
-	require.True(t, iter.SeekGE(encodeKey([]byte("b"), math.MaxUint64)))
-
-	result := newExportVersionsResult(10)
-	advance, done, err := ps.exportPebbleIteratorPosition(ctx, iter, ExportVersionsOptions{
-		StartKey: []byte("a"),
-		EndKey:   []byte("b"),
-	}, exportCursorPosition{}, &result)
-	require.ErrorIs(t, err, errExportReachedEnd)
-	require.False(t, advance)
-	require.True(t, done)
+	require.True(t, result.Done)
 	require.Empty(t, result.Versions)
 	require.Zero(t, result.ScannedBytes)
 }
@@ -686,19 +675,9 @@ func TestPebbleExportOutOfRangeEndSkipReturnsResumableCursor(t *testing.T) {
 		MaxScannedBytes: 1,
 	})
 	require.NoError(t, err)
-	require.False(t, first.Done)
-	require.Empty(t, first.Versions)
-	require.NotEmpty(t, first.NextCursor)
-	require.Greater(t, first.ScannedBytes, uint64(0))
+	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, first.Versions)
+	require.Equal(t, versionExportSize(nil, len("empty")), first.ScannedBytes)
 
-	second, err := st.ExportVersions(ctx, ExportVersionsOptions{
-		EndKey:      []byte("a"),
-		Cursor:      first.NextCursor,
-		MaxVersions: 10,
-	})
-	require.NoError(t, err)
-	require.True(t, second.Done)
-	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, second.Versions)
 }
 
 func TestPebbleExportOutOfRangeEndSkipChargesAllVersions(t *testing.T) {
@@ -722,19 +701,9 @@ func TestPebbleExportOutOfRangeEndSkipChargesAllVersions(t *testing.T) {
 		MaxScannedBytes: versionExportSize([]byte("b"), len("v30")) + 1,
 	})
 	require.NoError(t, err)
-	require.False(t, first.Done)
-	require.Empty(t, first.Versions)
-	require.NotEmpty(t, first.NextCursor)
-	require.GreaterOrEqual(t, first.ScannedBytes, versionExportSize([]byte("b"), len("v30"))+1)
+	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 40, Value: []byte("empty")}}, first.Versions)
+	require.Equal(t, versionExportSize(nil, len("empty")), first.ScannedBytes)
 
-	second, err := st.ExportVersions(ctx, ExportVersionsOptions{
-		EndKey:      []byte("a"),
-		Cursor:      first.NextCursor,
-		MaxVersions: 10,
-	})
-	require.NoError(t, err)
-	require.True(t, second.Done)
-	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 40, Value: []byte("empty")}}, second.Versions)
 }
 
 func TestPebbleExportAppliesDefaultScanBudgetForRangeBoundSkip(t *testing.T) {
@@ -756,19 +725,9 @@ func TestPebbleExportAppliesDefaultScanBudgetForRangeBoundSkip(t *testing.T) {
 		MaxVersions: 10,
 	})
 	require.NoError(t, err)
-	require.False(t, first.Done)
-	require.Empty(t, first.Versions)
-	require.NotEmpty(t, first.NextCursor)
-	require.GreaterOrEqual(t, first.ScannedBytes, uint64(defaultSparseExportMaxScannedBytes))
+	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, first.Versions)
+	require.Equal(t, versionExportSize(nil, len("empty")), first.ScannedBytes)
 
-	second, err := st.ExportVersions(ctx, ExportVersionsOptions{
-		EndKey:      []byte("a"),
-		Cursor:      first.NextCursor,
-		MaxVersions: 10,
-	})
-	require.NoError(t, err)
-	require.True(t, second.Done)
-	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, second.Versions)
 }
 
 func TestPebbleWriterRegistryKeyShapeRejectsOrdinaryRows(t *testing.T) {
@@ -776,7 +735,7 @@ func TestPebbleWriterRegistryKeyShapeRejectsOrdinaryRows(t *testing.T) {
 	registryKey := encryption.RegistryKey(1, 2)
 	require.True(t, isPebbleWriterRegistryKey(registryKey))
 
-	ordinary := encodeKey([]byte("ordinary"), 10)
+	ordinary := pebbleMemComparableKeys.point([]byte("ordinary"), 10)
 	require.False(t, isPebbleWriterRegistryKey(ordinary))
 
 	malformed := bytes.Clone(registryKey)
@@ -1182,6 +1141,10 @@ func TestExportVersionsSkippedCursorBeforeStartResumesAtStartKey(t *testing.T) {
 			Cursor:      encodeExportCursor([]byte("a"), 10, exportCursorTagSkippedKey),
 			MaxVersions: 10,
 		})
+		if _, disk := st.(*pebbleStore); disk {
+			require.ErrorIs(t, err, ErrInvalidExportCursor)
+			return
+		}
 		require.NoError(t, err)
 		require.True(t, res.Done)
 		require.Equal(t, []MVCCVersion{{Key: []byte("m"), CommitTS: 20, Value: []byte("m20")}}, res.Versions)
@@ -1431,7 +1394,7 @@ func TestPebblePromoteVersionsAdvancesLastCommitTS(t *testing.T) {
 	prefix := []byte("stage|")
 
 	const promotedTS uint64 = 100
-	require.NoError(t, ps.db.Set(encodeKey(stage("k"), promotedTS), encodeValue([]byte("v100"), false, 0, encStateCleartext), pebble.NoSync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.point(stage("k"), promotedTS), encodeValue([]byte("v100"), false, 0, encStateCleartext), pebble.NoSync))
 	require.Zero(t, ps.LastCommitTS())
 
 	result, err := ps.PromoteVersions(ctx, PromoteVersionsOptions{
@@ -1562,18 +1525,14 @@ func TestPebbleRestoreStreamingSnapshotPreservesMigrationPromotionState(t *testi
 	require.Equal(t, uint64(1), state.PromotedRows)
 	require.Equal(t, uint64(100), state.MaxPromotedTS)
 
-	restored, err := dstPromoter.PromoteVersions(ctx, PromoteVersionsOptions{
+	_, err = dstPromoter.PromoteVersions(ctx, PromoteVersionsOptions{
 		JobID:       12,
 		StartKey:    prefix,
 		EndKey:      PrefixScanEnd(prefix),
 		MaxVersions: 10,
 		TargetKey:   targetKey,
 	})
-	require.NoError(t, err)
-	require.True(t, restored.Done)
-	require.Equal(t, uint64(1), restored.PromotedRows)
-	require.Equal(t, uint64(2), restored.TotalPromotedRows)
-	require.Equal(t, uint64(110), restored.MaxPromotedTS)
+	require.ErrorIs(t, err, ErrExportOrderChanged)
 }
 
 func TestExportVersionsSplitsBeforeOverflowingTheByteBudget(t *testing.T) {

@@ -99,11 +99,11 @@ func TestMigrationOwnershipSnapshotRestoreAndReopen(t *testing.T) {
 	assertOwnershipCleared(t, destination)
 }
 
-func TestMigrationOwnershipNativeAndSSTSnapshots(t *testing.T) {
+func TestMigrationOwnershipNativeSnapshots(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false, true} {
+	for _, sst := range []bool{false} {
 		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			source, err := NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(sst))
+			source, err := NewPebbleStore(t.TempDir())
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, source.Close()) })
 			state := ownershipFixture(t, source)
@@ -150,7 +150,7 @@ func TestMigrationOwnershipCorruptionRejectsReopen(t *testing.T) {
 	require.NoError(t, err)
 	ps, ok := st.(*pebbleStore)
 	require.True(t, ok)
-	require.NoError(t, ps.db.Set(migrationOwnershipMetaKeyBytes, []byte("corrupt"), pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(migrationOwnershipMetaKeyBytes), []byte("corrupt"), pebble.Sync))
 	_, err = ps.MigrationServingState(t.Context())
 	require.ErrorContains(t, err, "invalid migration ownership encoding")
 	require.NoError(t, st.Close())

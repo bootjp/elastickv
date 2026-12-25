@@ -304,7 +304,7 @@ func TestApplyMutationsRaftAt_EqualVersionWithoutRaftIndexIsNotReplay(t *testing
 	require.NoError(t, ps.ApplyMutations(ctx, muts, nil, commitTS, commitTS))
 	var staleAppliedIndex [8]byte
 	binary.LittleEndian.PutUint64(staleAppliedIndex[:], entryIdx-1)
-	require.NoError(t, ps.db.Set(metaAppliedIndexBytes, staleAppliedIndex[:], pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), staleAppliedIndex[:], pebble.Sync))
 
 	require.ErrorIs(t, ps.ApplyMutationsRaftAt(ctx, muts, nil, startTS, commitTS, entryIdx), ErrWriteConflict)
 
@@ -336,7 +336,7 @@ func TestApplyMutationsRaftAt_AlreadyLandedRequiresEveryMutationKey(t *testing.T
 
 	var staleAppliedIndex [8]byte
 	binary.LittleEndian.PutUint64(staleAppliedIndex[:], entryIdx-1)
-	require.NoError(t, ps.db.Set(metaAppliedIndexBytes, staleAppliedIndex[:], pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), staleAppliedIndex[:], pebble.Sync))
 
 	err := ps.ApplyMutationsRaftAt(ctx, []*KVPairMutation{
 		{Op: OpTypePut, Key: []byte("a"), Value: []byte("new-a")},
@@ -560,7 +560,7 @@ func TestLastAppliedIndex_CorruptValue(t *testing.T) {
 
 	// Write a too-short payload directly under the meta key to simulate
 	// a partial write. Use s.db.Set so we bypass setPebbleUint64InBatch.
-	require.NoError(t, ps.db.Set(metaAppliedIndexBytes, []byte{0x01, 0x02}, pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), []byte{0x01, 0x02}, pebble.Sync))
 
 	got, present, err := ps.LastAppliedIndex()
 	require.NoError(t, err, "corrupt value must NOT propagate as an error")

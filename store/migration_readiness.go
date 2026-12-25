@@ -580,3 +580,5 @@ func (s *pebbleStore) v4ReadinessCacheFits(next *TargetStagedReadinessState) boo
 	}
 	return count <= maxV4ReadinessRecords && size <= maxV4ReadinessRouteBytes
 }
+
+const scanVersionProbeLimit = 128

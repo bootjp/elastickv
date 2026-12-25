@@ -93,8 +93,8 @@ func (s *pebbleStore) checkReplicatedControlCollision(ctx context.Context, key [
 		return errors.WithStack(err)
 	}
 	defer iter.Close()
-	var seekKey, upperBound []byte
-	ts, exists, err := s.latestCommitTSWithIter(ctx, iter, key, &seekKey, &upperBound, false, 0)
+
+	ts, exists, err := s.latestCommitTSWithIter(ctx, iter, key)
 	if err != nil {
 		return err
 	}

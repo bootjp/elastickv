@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestGRPCSnapshotTransportRoundTripsSSTIngestPayload(t *testing.T) {
+func TestGRPCSnapshotTransportRoundTripsV2Payload(t *testing.T) {
 	t.Parallel()
 	const (
 		index     = uint64(321)
@@ -24,7 +24,6 @@ func TestGRPCSnapshotTransportRoundTripsSSTIngestPayload(t *testing.T) {
 
 	srcStore, err := store.NewPebbleStore(
 		filepath.Join(t.TempDir(), "src"),
-		store.WithSSTIngestSnapshots(true),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, srcStore.Close()) })

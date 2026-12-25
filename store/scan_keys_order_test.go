@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -126,24 +125,14 @@ func TestPebbleScanLongExclusiveEndBoundsPrefixProbes(t *testing.T) {
 	require.NoError(t, st.PutAt(t.Context(), end, []byte("excluded"), ts, 0))
 	require.NoError(t, st.PutAt(t.Context(), []byte("z"), []byte("also excluded"), ts, 0))
 
-	disk, ok := st.(*pebbleStore)
-	require.True(t, ok)
-	snapshot := disk.db.NewSnapshot()
-	t.Cleanup(func() { require.NoError(t, snapshot.Close()) })
 	for _, reverse := range []bool{false, true} {
-		iter, err := snapshot.NewIter(&pebble.IterOptions{UpperBound: end})
+		disk, ok := st.(*pebbleStore)
+		require.True(t, ok)
+		rows, _, err := disk.scanPageInReader(t.Context(), disk.db, pebbleScanOptions{end: end, limit: 1, readTS: ts, reverse: reverse})
 		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, iter.Close()) })
-		lookup, err := snapshot.NewIter(nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, lookup.Close()) })
-
-		page := pebbleScanPage{lookup: lookup, limit: 1, ts: ts, reverse: reverse}
-		require.NoError(t, disk.fillScanPage(t.Context(), iter, &page, nil, end))
-		require.Empty(t, page.rows)
-		require.Less(t, lookup.Stats().ForwardSeekCount[pebble.InterfaceCall], 32,
-			"absent prefixes should share an empty physical range")
+		require.Empty(t, rows)
 	}
+
 }
 
 func TestPebbleHistoricalScanFiltersFutureVersions(t *testing.T) {

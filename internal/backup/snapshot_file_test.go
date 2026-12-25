@@ -3,7 +3,6 @@ package backup
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"hash/crc32"
 	"io"
 	"testing"
@@ -145,24 +144,11 @@ func TestReadSnapshotFile_Rejects(t *testing.T) {
 	}
 }
 
-// TestReadSnapshotFile_SSTIngestBundleIntegrity corrupts a real SST ingest
-// bundle in the places its own checks cover and adds a byte after it.
-func TestReadSnapshotFile_SSTIngestBundleIntegrity(t *testing.T) {
-	t.Setenv(sstIngestSnapshotEnv, "true")
+func TestReadSnapshotFileV2Integrity(t *testing.T) {
 	bundle := liveStoreSnapshotWithHistory(t)
-	if !bytes.HasPrefix(bundle, []byte(SSTIngestSnapshotMagic)) {
-		t.Fatalf("expected an %s bundle", SSTIngestSnapshotMagic)
+	if !bytes.HasPrefix(bundle, []byte(PebbleSnapshotV2Magic)) {
+		t.Fatal("expected a v2 snapshot")
 	}
-	// The manifest JSON follows magic(8), length(8), and its SHA-256; its
-	// length is that of the one JSON value there.
-	manifestStart := 16 + sstIngestDigestSize
-	var manifestJSON json.RawMessage
-	if err := json.NewDecoder(bytes.NewReader(bundle[manifestStart:])).Decode(&manifestJSON); err != nil {
-		t.Fatalf("locate manifest: %v", err)
-	}
-	manifestLen := len(manifestJSON)
-	firstFileByte := manifestStart + manifestLen
-
 	flip := func(at int) []byte {
 		out := bytes.Clone(bundle)
 		out[at] ^= 0x01
@@ -173,8 +159,7 @@ func TestReadSnapshotFile_SSTIngestBundleIntegrity(t *testing.T) {
 		input []byte
 		want  error
 	}{
-		{"manifest byte flipped", flip(manifestStart + manifestLen/2), ErrSnapshotSSTInvalid},
-		{"SST byte flipped", flip(firstFileByte + 1), ErrSnapshotSSTInvalid},
+		{"checksum byte flipped", flip(len(bundle) - 1), ErrSnapshotV2Checksum},
 		{"trailing byte after the bundle", append(bytes.Clone(bundle), 0x00), ErrSnapshotTrailingBytes},
 		{"framed bundle with a bad footer", append(append(fsmHeaderV1(1), bundle...), 0, 0, 0, 0), ErrSnapshotFooterMismatch},
 	}
@@ -189,7 +174,7 @@ func TestReadSnapshotFile_SSTIngestBundleIntegrity(t *testing.T) {
 	if res.err != nil {
 		t.Fatalf("framed bundle: %v", res.err)
 	}
-	if res.framing.StoreFormat != SSTIngestSnapshotMagic || !res.framing.FooterVerified {
+	if res.framing.StoreFormat != PebbleSnapshotV2Magic || !res.framing.FooterVerified {
 		t.Fatalf("framed bundle framing = %+v", res.framing)
 	}
 }

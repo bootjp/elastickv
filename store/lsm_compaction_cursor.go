@@ -12,10 +12,6 @@ import (
 // read by older binaries. The optional tail is local scan progress.
 const compactionCursorHeaderSize = timestampSize + 4
 
-func snapshotRetentionValue(key, value []byte) []byte {
-	return pebbleLegacyKeys.snapshotRetentionValue(key, value)
-}
-
 func (f pebbleKeyFormat) snapshotRetentionValue(key, value []byte) []byte {
 	if bytes.Equal(key, f.meta(metaPendingMinRetainedTSBytes)) && len(value) > timestampSize {
 		return value[:timestampSize]
@@ -56,7 +52,7 @@ func (f pebbleKeyFormat) validCompactionAnchor(position, anchor []byte, minTS ui
 }
 
 func readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompactionCursor, error) {
-	return pebbleLegacyKeys.readCompactionCursor(snap, minTS)
+	return pebbleMemComparableKeys.readCompactionCursor(snap, minTS)
 }
 
 func (f pebbleKeyFormat) readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompactionCursor, error) {

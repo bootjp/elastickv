@@ -29,7 +29,7 @@ func BenchmarkPebblePublicScanFormats(b *testing.B) {
 		name string
 		keys pebbleKeyFormat
 	}{
-		{"v1", pebbleLegacyKeys},
+
 		{"v2", pebbleMemComparableKeys},
 	} {
 		b.Run(format.name, func(b *testing.B) {

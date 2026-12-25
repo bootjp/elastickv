@@ -2,10 +2,12 @@ package backup
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"sort"
 
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/errors"
 )
 
@@ -15,7 +17,7 @@ import (
 // Redis/DynamoDB/S3/SQS milestones) hand reconstructed internal
 // (userKey, userValue, expireAt) records to a snapshotBuilder, which
 // MVCC-frames them, sorts by encoded key, and streams the native
-// EKVPBBL1 `.fsm` the live store loads.
+// EKVPBBL2 `.fsm` the live store loads.
 //
 // This file owns only the format-level machinery that every adapter
 // shares:
@@ -25,7 +27,7 @@ import (
 //   - MVCC re-encoding (the inverse of snapshot_reader.go's
 //     decodeSnapshotEntry: invTS key suffix + value header),
 //   - duplicate-key rejection and per-entry size caps,
-//   - the sorted EKVPBBL1 writer (matching store/snapshot_pebble.go
+//   - the sorted EKVPBBL2 writer (matching store/snapshot_pebble.go
 //     WriteTo — magic + lastCommitTS + sorted KV stream, no checksum
 //     footer),
 //   - a round-trip self-test harness that decodes the just-written
@@ -108,7 +110,7 @@ type encodedKV struct {
 }
 
 // snapshotBuilder accumulates MVCC-framed entries and writes the
-// sorted EKVPBBL1 stream. One per encode run. Not safe for concurrent
+// sorted EKVPBBL2 stream. One per encode run. Not safe for concurrent
 // use — adapters feed it sequentially from the directory-tree walk.
 type snapshotBuilder struct {
 	commitTS uint64
@@ -156,7 +158,7 @@ func (b *snapshotBuilder) Add(userKey, userValue []byte, expireAt uint64) error 
 		return errors.Wrapf(ErrEncodeValueTooLarge,
 			"length %d > %d", len(userValue)+snapshotValueHeaderSize, MaxSnapshotEncodedValueSize)
 	}
-	key := encodeMVCCKey(userKey, b.commitTS)
+	key := binary.BigEndian.AppendUint64(memcomparable.AppendSegment([]byte{1}, userKey), ^b.commitTS)
 	if _, dup := b.seen[string(key)]; dup {
 		return errors.Wrapf(ErrEncodeDuplicateKey, "userKey %q", userKey)
 	}
@@ -168,12 +170,7 @@ func (b *snapshotBuilder) Add(userKey, userValue []byte, expireAt uint64) error 
 // Len reports how many entries have been staged.
 func (b *snapshotBuilder) Len() int { return len(b.entries) }
 
-// WriteTo sorts the staged entries by encoded key (ascending byte
-// order, matching the live Pebble-snapshot iteration order) and writes
-// the native EKVPBBL1 stream: magic + lastCommitTS (LE) + length-
-// prefixed (key, value) pairs. There is no checksum footer — the
-// format terminates on a clean EOF (store/snapshot_pebble.go WriteTo,
-// internal/backup/snapshot_reader.go ReadSnapshot).
+// WriteTo writes the sorted EKVPBBL2 stream with its checksum footer.
 func (b *snapshotBuilder) WriteTo(w io.Writer) (int64, error) {
 	if b.written {
 		return 0, errors.WithStack(ErrSnapshotBuilderReused)
@@ -183,21 +180,27 @@ func (b *snapshotBuilder) WriteTo(w io.Writer) (int64, error) {
 		return bytes.Compare(b.entries[i].key, b.entries[j].key) < 0
 	})
 	cw := &countingWriter{w: w}
-	if _, err := cw.Write([]byte(PebbleSnapshotMagic)); err != nil {
+	if _, err := cw.Write([]byte(PebbleSnapshotV2Magic)); err != nil {
 		return cw.n, errors.WithStack(err)
 	}
-	if err := binary.Write(cw, binary.LittleEndian, b.commitTS); err != nil {
+	sum := sha256.New()
+	body := io.MultiWriter(cw, sum)
+	if err := binary.Write(body, binary.LittleEndian, b.commitTS); err != nil {
 		return cw.n, errors.WithStack(err)
 	}
 	for i := range b.entries {
-		if err := writeLengthPrefixed(cw, b.entries[i].key); err != nil {
+		if err := writeLengthPrefixed(body, b.entries[i].key); err != nil {
 			return cw.n, err
 		}
-		if err := writeLengthPrefixed(cw, b.entries[i].val); err != nil {
+		if err := writeLengthPrefixed(body, b.entries[i].val); err != nil {
 			return cw.n, err
 		}
 	}
-	return cw.n, nil
+	if err := binary.Write(body, binary.LittleEndian, uint64(0)); err != nil {
+		return cw.n, errors.WithStack(err)
+	}
+	_, err := cw.Write(sum.Sum(nil))
+	return cw.n, errors.WithStack(err)
 }
 
 // writeLengthPrefixed writes an 8-byte little-endian length followed
@@ -239,7 +242,7 @@ type RoundTripEntry struct {
 	ExpireAt  uint64
 }
 
-// DecodeLiveEntries decodes an EKVPBBL1 stream through ReadSnapshot
+// DecodeLiveEntries decodes an EKVPBBL2 stream through ReadSnapshot
 // and returns its live (non-tombstone) entries plus the header. It is
 // the round-trip self-test primitive from the design's §"Round-trip
 // self-test": the encoder decodes its own just-written bytes and

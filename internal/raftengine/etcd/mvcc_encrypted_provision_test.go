@@ -144,7 +144,7 @@ func TestMVCCStartupSignsFinalEncryptedReplayCut(t *testing.T) {
 	}
 
 	f := put(1, "before A")
-	base := readMVCCStartupBase(t, st)
+
 	conf, _, ok := node.NativeConfigurationSnapshot()
 	require.True(t, ok)
 	command, err := kv.MarshalMVCCActivationCommand(kv.MVCCActivationCommand{
@@ -157,7 +157,6 @@ func TestMVCCStartupSignsFinalEncryptedReplayCut(t *testing.T) {
 	require.Less(t, activation.Index, c)
 	require.NoError(t, node.Close())
 	require.NoError(t, st.Close())
-	rewindMVCCStartupBase(t, fsmDir, base, f, storeOption(2))
 
 	owner, err := AcquireRaftDirectoryOwnership(dir)
 	require.NoError(t, err)
@@ -177,6 +176,9 @@ func TestMVCCStartupSignsFinalEncryptedReplayCut(t *testing.T) {
 		Identity: raftbootstrap.Identity{Group: group, Cluster: activation.Lineage}, Replica: 1, SignerPin: sha256.Sum256(der),
 		BaselineManifest: [32]byte{1}, BaselineData: [32]byte{2}, BaselineCommit: 1,
 	}
+	require.NoError(t, store.SignProtectedV2Cut(ctx, fsmDir, cipher, store.WithProtectedMVCCMigration(scope, signer), func(a store.MVCCActivation, index uint64) ([32]byte, error) {
+		return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)
+	}))
 	st, err = store.OpenRecoveredRaftPebbleStore(fsmDir, storeOption(3), store.WithMVCCResealEpochProvider(provider), store.WithProtectedMVCCMigration(scope, signer))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, st.Close()) }()

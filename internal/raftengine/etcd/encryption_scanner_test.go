@@ -62,7 +62,6 @@ func TestEncryptionScannerFixedCAS(t *testing.T) {
 		relevant, err := scanner.HasEncryptionRelevantEntryInRange(uint64(i), uint64(i+1))
 		require.NoError(t, err)
 		require.Equal(t, i >= 5, relevant, "payload %x", payloads[i])
-		require.Equal(t, i >= 5, isMVCCStartupEncryptionControl([]byte(payloads[i])))
 	}
 }
 

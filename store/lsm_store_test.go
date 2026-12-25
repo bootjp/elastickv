@@ -36,7 +36,7 @@ func countPebbleVersions(t *testing.T, st MVCCStore) int {
 
 	count := 0
 	for iter.First(); iter.Valid(); iter.Next() {
-		if isPebbleMetaKey(iter.Key()) {
+		if pebbleMemComparableKeys.isMeta(iter.Key()) {
 			continue
 		}
 		count++
@@ -260,7 +260,7 @@ func TestPebbleStore_GetAtBatchReseeksFromLaterIteratorPosition(t *testing.T) {
 	iter, err := ps.db.NewIter(&pebble.IterOptions{})
 	require.NoError(t, err)
 	defer iter.Close()
-	require.True(t, iter.SeekGE(encodeKey([]byte("c"), math.MaxUint64)))
+	require.True(t, iter.SeekGE(pebbleMemComparableKeys.point([]byte("c"), math.MaxUint64)))
 
 	got, err := ps.getAtBatchWithIter(ctx, iter, [][]byte{[]byte("b")}, math.MaxUint64)
 	require.NoError(t, err)
@@ -284,11 +284,9 @@ func TestPebbleStore_LatestCommitTSWithIterReseeksWhenIteratorAhead(t *testing.T
 	iter, err := ps.db.NewIter(&pebble.IterOptions{})
 	require.NoError(t, err)
 	defer iter.Close()
-	require.True(t, iter.SeekGE(encodeKey([]byte("c"), math.MaxUint64)))
+	require.True(t, iter.SeekGE(pebbleMemComparableKeys.point([]byte("c"), math.MaxUint64)))
 
-	var seekKey []byte
-	var upperBound []byte
-	ts, exists, err := ps.latestCommitTSWithIter(ctx, iter, []byte("b"), &seekKey, &upperBound, true, 8)
+	ts, exists, err := ps.latestCommitTSWithIter(ctx, iter, []byte("b"))
 	require.NoError(t, err)
 	require.True(t, exists)
 	require.Equal(t, uint64(20), ts)

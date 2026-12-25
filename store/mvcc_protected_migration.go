@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -61,44 +62,6 @@ type mvccProtectedMigrationProof struct {
 	Signature []byte
 }
 
-func (s *pebbleStore) sealProtectedMVCCMigration(ctx context.Context, stage string, cut MVCCStartupCut, result MemComparableMigrationResult) error {
-	scope := s.protectedMVCC.scope
-	logical, err := s.protectedMVCCLogicalDigest(ctx, stage)
-	if err != nil {
-		return err
-	}
-	evidence := mvccProtectedMigrationEvidence{Scope: scope, Activation: cut.Activation, Configuration: max(cut.ConfigurationIndex, cut.Activation.ConfigurationIndex),
-		Commit: cut.Commit, HoldFloor: max(s.minRetainedTS, s.pendingMinRetainedTS), WALDigest: cut.WALDigest, SourceFormat: "legacy-pebble",
-		TargetFormat: result.Format, SourceDigest: result.SourceDigest, CandidateDigest: result.CandidateDigest, LogicalDigest: logical}
-	if _, err := rand.Read(evidence.Generation[:]); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := validateProtectedMVCCBinding(evidence, scope, cut); err != nil {
-		return err
-	}
-	message, err := json.Marshal(evidence)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	pub, signature, err := raftbootstrap.SignMVCCMigrationEvidence(s.protectedMVCC.signer, message, scope.SignerPin)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	proof, err := json.Marshal(mvccProtectedMigrationProof{Evidence: evidence, PublicKey: pub, Signature: signature})
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if err := writeMigrationFile(stage, mvccProtectedMigrationProofFile, proof); err != nil {
-		return err
-	}
-	result.ProtectedEvidence = protectedMVCCProofDigest(proof)
-	if err := writeMigrationFormat(stage, result); err != nil {
-		return err
-	}
-	_, _, err = s.readProtectedMVCCProof(stage, cut)
-	return err
-}
-
 func protectedMVCCProofDigest(proof []byte) string {
 	sum := sha256.Sum256(proof)
 	return hex.EncodeToString(sum[:])
@@ -125,7 +88,7 @@ func matchesProtectedMVCCCut(evidence mvccProtectedMigrationEvidence, cut MVCCSt
 }
 
 func validProtectedMVCCProofDigests(evidence mvccProtectedMigrationEvidence) bool {
-	return evidence.TargetFormat == mvccV2Comparer.Name && evidence.SourceFormat == "legacy-pebble" &&
+	return evidence.TargetFormat == mvccV2Comparer.Name && (evidence.SourceFormat == "legacy-pebble" || (evidence.SourceFormat == mvccV2ComparerName && evidence.SourceDigest == evidence.CandidateDigest)) &&
 		evidence.Generation != [16]byte{} && evidence.LogicalDigest != [32]byte{} && evidence.WALDigest != [32]byte{} &&
 		len(evidence.SourceDigest) == sha256.Size*2 && len(evidence.CandidateDigest) == sha256.Size*2
 }
@@ -185,41 +148,6 @@ func (s *pebbleStore) verifyProtectedMVCCStartup(ctx context.Context, db *pebble
 	return nil
 }
 
-func (s *pebbleStore) protectedMVCCLogicalDigest(ctx context.Context, path string) (value [32]byte, err error) {
-	db, err := openMigrationDB(path, mvccV2Comparer, true)
-	if err != nil {
-		return value, err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	digest := sha256.New()
-	_, _ = digest.Write([]byte("elastickv/mvcc/logical-image/v1\x00"))
-	err = scanMigrationDB(ctx, db, func(key, value []byte) error {
-		legacy, err := legacyKeyFromMVCCV2(nil, key)
-		if err != nil {
-			return err
-		}
-		if !hasMVCCEnvelope(legacy) {
-			migrationDigestRow(digest, key, value)
-			return nil
-		}
-		record, err := decodeValue(value)
-		if err != nil {
-			return err
-		}
-		plain, flags, err := s.decryptAuthenticatedForKey(key, record, record.Value)
-		if err != nil {
-			return err
-		}
-		payload, err := decompressAuthenticatedValue(plain, flags)
-		if err != nil {
-			return err
-		}
-		migrationDigestRow(digest, key, encodeValue(payload, record.Tombstone, record.ExpireAt, encStateCleartext))
-		return nil
-	})
-	return [32]byte(digest.Sum(nil)), err
-}
-
 func (s *pebbleStore) carryProtectedMVCCProof(candidate string, index uint64) error {
 	if s.protectedMVCC == nil || s.keys != pebbleMemComparableKeys {
 		return nil
@@ -244,4 +172,133 @@ func (s *pebbleStore) carryProtectedMVCCProof(candidate string, index uint64) er
 	}
 	result.ProtectedEvidence = protectedMVCCProofDigest(proof)
 	return writeMigrationFormat(candidate, result)
+}
+
+// SignProtectedV2Cut enrolls a native v2 database during explicit offline
+// provisioning under exclusive Raft ownership. Normal startup only verifies
+// existing evidence and cannot sign away a missing or invalid proof.
+func SignProtectedV2Cut(ctx context.Context, dir string, cipher *encryption.Cipher, option PebbleStoreOption, verify func(MVCCActivation, uint64) ([32]byte, error)) error {
+	view := &pebbleStore{dir: dir, cipher: cipher, keys: pebbleMemComparableKeys}
+	option(view)
+	if view.protectedMVCC == nil || verify == nil {
+		return errors.New("protected provision requires a pinned signer and WAL verifier")
+	}
+	format, err := readMigrationFormat(dir)
+	if err != nil {
+		return err
+	}
+	if format != (MemComparableMigrationResult{Format: mvccV2ComparerName}) {
+		return errors.New("protected provisioning requires an unenrolled native v2 store")
+	}
+	db, err := openMigrationDB(dir, mvccV2Comparer)
+	if err != nil {
+		return err
+	}
+	cut, digest, err := view.protectedV2Cut(ctx, db, verify)
+	if err := errors.Join(err, db.Close()); err != nil {
+		return err
+	}
+	format.SourceDigest, format.CandidateDigest = digest, digest
+	return view.signProtectedV2Cut(ctx, dir, cut, format)
+}
+
+func (s *pebbleStore) protectedV2Cut(ctx context.Context, db *pebble.DB, verify func(MVCCActivation, uint64) ([32]byte, error)) (MVCCStartupCut, string, error) {
+	var cut MVCCStartupCut
+	a, ok, err := s.readMVCCActivation(db)
+	if err != nil || !ok {
+		return cut, "", errors.Join(err, errors.New("missing v2 activation"))
+	}
+	cut.Activation = a
+	cut.Commit, err = migrationAppliedIndex(db, s.keys.meta(metaAppliedIndexBytes))
+	if err != nil {
+		return cut, "", err
+	}
+	cut.WALDigest, err = verify(a, cut.Commit)
+	if err != nil {
+		return cut, "", err
+	}
+	s.minRetainedTS, err = readPebbleUint64(db, s.keys.meta(metaMinRetainedTSBytes))
+	if err != nil {
+		return cut, "", err
+	}
+	s.pendingMinRetainedTS, err = readPebbleUint64(db, s.keys.meta(metaPendingMinRetainedTSBytes))
+	if err != nil {
+		return cut, "", err
+	}
+	digest := sha256.New()
+	err = scanMigrationDB(ctx, db, func(key, value []byte) error { migrationDigestRow(digest, key, value); return nil })
+	return cut, hex.EncodeToString(digest.Sum(nil)), err
+}
+
+func (s *pebbleStore) signProtectedV2Cut(ctx context.Context, stage string, cut MVCCStartupCut, result MemComparableMigrationResult) error {
+	scope := s.protectedMVCC.scope
+	logical, err := s.protectedMVCCLogicalDigest(ctx, stage)
+	if err != nil {
+		return err
+	}
+	evidence := mvccProtectedMigrationEvidence{Scope: scope, Activation: cut.Activation, Configuration: max(cut.ConfigurationIndex, cut.Activation.ConfigurationIndex),
+		Commit: cut.Commit, HoldFloor: max(s.minRetainedTS, s.pendingMinRetainedTS), WALDigest: cut.WALDigest, SourceFormat: mvccV2ComparerName,
+		TargetFormat: result.Format, SourceDigest: result.SourceDigest, CandidateDigest: result.CandidateDigest, LogicalDigest: logical}
+	if _, err := rand.Read(evidence.Generation[:]); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := validateProtectedMVCCBinding(evidence, scope, cut); err != nil {
+		return err
+	}
+	message, err := json.Marshal(evidence)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	pub, signature, err := raftbootstrap.SignMVCCMigrationEvidence(s.protectedMVCC.signer, message, scope.SignerPin)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	proof, err := json.Marshal(mvccProtectedMigrationProof{Evidence: evidence, PublicKey: pub, Signature: signature})
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err := writeMigrationFile(stage, mvccProtectedMigrationProofFile, proof); err != nil {
+		return err
+	}
+	result.ProtectedEvidence = protectedMVCCProofDigest(proof)
+	if err := writeMigrationFormat(stage, result); err != nil {
+		return err
+	}
+	_, _, err = s.readProtectedMVCCProof(stage, cut)
+	return err
+}
+
+func (s *pebbleStore) protectedMVCCLogicalDigest(ctx context.Context, path string) (value [32]byte, err error) {
+	db, err := openMigrationDB(path, mvccV2Comparer)
+	if err != nil {
+		return value, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	digest := sha256.New()
+	_, _ = digest.Write([]byte("elastickv/mvcc/logical-image/v1\x00"))
+	err = scanMigrationDB(ctx, db, func(key, value []byte) error {
+		legacy, err := normalizedMVCCKey(key)
+		if err != nil {
+			return err
+		}
+		if !hasMVCCEnvelope(legacy) {
+			migrationDigestRow(digest, key, value)
+			return nil
+		}
+		record, err := decodeValue(value)
+		if err != nil {
+			return err
+		}
+		plain, flags, err := s.decryptAuthenticatedForKey(key, record, record.Value)
+		if err != nil {
+			return err
+		}
+		payload, err := decompressAuthenticatedValue(plain, flags)
+		if err != nil {
+			return err
+		}
+		migrationDigestRow(digest, key, encodeValue(payload, record.Tombstone, record.ExpireAt, encStateCleartext))
+		return nil
+	})
+	return [32]byte(digest.Sum(nil)), err
 }

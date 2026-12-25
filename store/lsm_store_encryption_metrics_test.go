@@ -117,9 +117,9 @@ func (f *observedEncryptedFixture) tamper(t *testing.T, key []byte, ts uint64, m
 	t.Helper()
 	f.closeIfOpen(t)
 
-	pdb, err := pebble.Open(f.dir, &pebble.Options{})
+	pdb, err := pebble.Open(f.dir, &pebble.Options{Comparer: mvccV2Comparer})
 	require.NoError(t, err)
-	pebbleKey := encodeKey(key, ts)
+	pebbleKey := pebbleMemComparableKeys.point(key, ts)
 	raw, closer, err := pdb.Get(pebbleKey)
 	if err != nil {
 		_ = pdb.Close()

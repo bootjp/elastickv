@@ -413,7 +413,7 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 	committedReplayTarget := coldStartReplayTarget(selected.snapshot, selected.hardState)
 	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, receipt, committedReplayTarget)
 	if err == nil {
-		effectiveApplied, err = finalizeWALRecoveryPosition(fsm, selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
+		effectiveApplied, err = finalizeWALRecoveryPosition(selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
 	}
 	if err != nil {
 		if closeErr := selected.w.Close(); closeErr != nil {
@@ -451,16 +451,8 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 	}, nil
 }
 
-func finalizeWALRecoveryPosition(fsm StateMachine, selected *walRestoreState, applied, target uint64, snapDir, fsmSnapDir string) (uint64, error) {
-	if etcdraft.IsEmptySnap(&selected.snapshot) && requiresStartupReplay(fsm) {
-		if reader, ok := fsm.(raftengine.AppliedIndexReader); ok {
-			have, _, err := reader.LastAppliedIndex()
-			if err != nil {
-				return 0, errors.WithStack(err)
-			}
-			applied = have
-		}
-	}
+func finalizeWALRecoveryPosition(selected *walRestoreState, applied, target uint64, snapDir, fsmSnapDir string) (uint64, error) {
+
 	if applied > target {
 		return 0, errors.WithStack(errors.Newf("FSM applied index %d is ahead of WAL commit %d", applied, target))
 	}

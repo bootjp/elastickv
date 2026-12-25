@@ -72,7 +72,7 @@ func TestExternalRestoreEncryptedV2SnapshotSeedsTSO(t *testing.T) {
 
 func encryptedRestoreStore(t *testing.T, cipher *encryption.Cipher, sst bool, nonceEpoch uint16) store.MVCCStore {
 	t.Helper()
-	st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst),
+	st, err := store.NewPebbleStore(t.TempDir(),
 		store.WithEncryption(cipher, encryption.NewDeterministicNonceFactory(1, nonceEpoch), func() (uint32, bool) { return 1, true }))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -113,7 +113,7 @@ func encryptedRestorePayload(t *testing.T, st store.MVCCStore, mode string) []by
 
 func TestExternalRestoreEncryptedKVAndTSOLineage(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"native", "sst"} {
+	for _, format := range []string{"native"} {
 		for _, mode := range []string{"proof-free", "epoch-only", "migration-bearing"} {
 			t.Run(format+"/"+mode, func(t *testing.T) {
 				keys := encryption.NewKeystore()

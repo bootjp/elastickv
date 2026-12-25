@@ -34,7 +34,7 @@ func externalTestFormat(t *testing.T, source *mvccStore, format string) []byte {
 	if format == "mvcc" {
 		return raw
 	}
-	s, err := NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
+	s, err := NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	defer s.Close()
 	require.NoError(t, s.Restore(bytes.NewReader(raw)))
@@ -126,7 +126,7 @@ func TestExternalSnapshotMigrationMetadataRejectedBeforePublication(t *testing.T
 	t.Parallel()
 	for name, populate := range externalTestCases() {
 		t.Run(name, func(t *testing.T) {
-			for _, format := range []string{"mvcc", "native", "sst"} {
+			for _, format := range []string{"mvcc", "native"} {
 				t.Run(format, func(t *testing.T) {
 					source := externalTestMemory(t)
 					populate(source)
@@ -206,7 +206,7 @@ func TestExternalSnapshotTypedMigrationRows(t *testing.T) {
 			key := binary.BigEndian.AppendUint64([]byte(prefix), 7)
 			key = append(key, '|', 'k')
 			require.NoError(t, source.PutAt(t.Context(), key, []byte("payload"), 20, 0))
-			for _, format := range []string{"mvcc", "native", "sst"} {
+			for _, format := range []string{"mvcc", "native"} {
 				raw := externalTestFormat(t, source, format)
 				verifyExternalMetadataRejection(t, raw, false, nil)
 				if format == "mvcc" {
@@ -223,7 +223,7 @@ func TestExternalSnapshotProofFreeAndEpochOnly(t *testing.T) {
 	// Metadata-like bytes in ordinary values or non-typed keys are not evidence.
 	require.NoError(t, source.PutAt(t.Context(), []byte("user"), []byte("!migstage|ownership !migwrite| _migack"), 20, 0))
 	seedExternalExistingEpoch(t, source)
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		raw := externalTestFormat(t, source, format)
 		for _, memory := range []bool{false, true} {
 			if memory && format != "mvcc" {
@@ -262,10 +262,10 @@ func TestExternalSnapshotEmptyV6Metadata(t *testing.T) {
 func TestExternalSnapshotCorruptMetadataLeavesDestinationUnchanged(t *testing.T) {
 	// Not parallel: it keeps up to 12 Pebble destinations open until the
 	// test ends, which can exhaust file descriptors alongside other tests.
-	for _, sst := range []bool{false, true} {
+	{
 		for _, key := range [][]byte{migrationOwnershipMetaKeyBytes, migrationRetiredMetaKeyBytes,
 			migrationAckMetaKeyBytes, migrationHLCFloorMetaKeyBytes, migrationPromoteMetaKeyBytes, migrationReadyKey(7)} {
-			s, err := NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(sst))
+			s, err := NewPebbleStore(t.TempDir())
 			require.NoError(t, err)
 			ps, ok := s.(*pebbleStore)
 			require.True(t, ok)
