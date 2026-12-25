@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,6 +248,9 @@ func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
 	testCommitScopedDrainActivation(t, node, trust, artifacts)
 	hold := testConfirmProtectedHistory(t, node, nativeHistoryTestCut())
 	node.close()
+	provision := t.TempDir()
+	require.NoError(t, provisionOfflineMVCCRecovery(t.Context(), source.dir, provision, source.id, offlineMVCCKeys{}, source.configDir))
+	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
 	restarted := enablementStartProtected(t, base, source.configDir, group)
 	applied := restarted.runtime.Engine.Status().AppliedIndex
 	policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), restarted.runtime.Store, manifest.Identity, applied)
@@ -1066,11 +1070,20 @@ func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint6
 	reopen = func() *enablementProtectedNode {
 		return enablementStartProtectedWithRoutes(t, base, source.configDir, group, reopenRoutes)
 	}
+	provision := filepath.Join(artifacts, "v2-recovery")
+	require.NoError(t, os.MkdirAll(provision, 0700))
+	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
 	start = func() *enablementProtectedNode {
+		t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 		node := enablementStartProtected(t, base, source.configDir, group)
 		publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
 		enableScopedActivationTestFences(t, node)
 		publishTestV4HistoryActivation(t, node, trust)
+		stop := node.close
+		node.close = sync.OnceFunc(func() {
+			stop()
+			require.NoError(t, provisionOfflineMVCCRecovery(t.Context(), source.dir, provision, source.id, offlineMVCCKeys{}, source.configDir))
+		})
 		return node
 	}
 	return start, reopen

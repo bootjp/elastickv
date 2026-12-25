@@ -86,11 +86,11 @@ func (i *Internal) migrationCleanupHistoryCommand(ctx context.Context, req *pb.C
 		cmd, err := kv.MarshalMigrationCleanupCommand(req)
 		return cmd, store.MVCCHistoryHold{}, errors.WithStack(err)
 	}
-	activation, active, err := i.migrationJobHistoryMode(ctx, req.GetJobId())
+	activation, active, err := i.readMVCCHistoryMode(ctx)
 	if err != nil {
 		return nil, store.MVCCHistoryHold{}, err
 	}
-	if !active {
+	if !active || !kv.CleanupRequiresHistoryPlan(ctx, i.store, i.migrationExportGroupID, req) {
 		cmd, err := kv.MarshalMigrationCleanupCommand(req)
 		return cmd, store.MVCCHistoryHold{}, errors.WithStack(err)
 	}

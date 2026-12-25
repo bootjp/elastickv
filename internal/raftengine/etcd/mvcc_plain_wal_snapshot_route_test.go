@@ -173,14 +173,8 @@ func openPlainWALSnapshotRouteReceiver(t *testing.T, dir string, f mvccPromotion
 	st, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, commit uint64) ([32]byte, error) {
-		if a.Group != f.request.Group || a.Lineage != f.request.Lineage || a.Index != 12 || a.Term != 2 || a.ConfigurationIndex != 10 || a.EntryDigest != ([32]byte{3}) || (commit != snapshotCrashIndex && commit != snapshotCrashIndex+2) {
-			return [32]byte{}, errMVCCPeerParticipation
-		}
-		return sha256.Sum256(a.EntryDigest[:]), nil
-	})
 	cfg := OpenConfig{DataDir: dir, GroupID: f.request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
-		StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC(), verify), peerMVCCAuth: f.auth[2], TickInterval: time.Minute,
+		StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC(), verifyRouteFixtureStartup(f)), peerMVCCAuth: f.auth[2], TickInterval: time.Minute,
 		factoryTransport: true}
 	e := openMVCCRosterBudgetReceiver(t, cfg)
 	require.NotNil(t, e.transport)
@@ -287,4 +281,13 @@ func stagePlainWALPromotionReceipt(t *testing.T, st store.MVCCStore, receipt raf
 		}
 		return metadata.StageRaftControlMetadata(ctx, []byte(store.RaftControlReceiptKeyPrefix+"mvcc/learner-promotion/v1/3"), body)
 	}))
+}
+
+func verifyRouteFixtureStartup(f mvccPromotionTestFixture) kv.FSMOption {
+	return kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, commit uint64) ([32]byte, error) {
+		if a.Group != f.request.Group || a.Lineage != f.request.Lineage || a.Index != 12 || a.Term != 2 || a.ConfigurationIndex != 10 || a.EntryDigest != ([32]byte{3}) || (commit != snapshotCrashIndex && commit != snapshotCrashIndex+2) {
+			return [32]byte{}, errMVCCPeerParticipation
+		}
+		return sha256.Sum256(a.EntryDigest[:]), nil
+	})
 }

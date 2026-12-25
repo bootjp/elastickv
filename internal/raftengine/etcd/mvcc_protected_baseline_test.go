@@ -65,7 +65,7 @@ func prepareProtectedMVCCFixture(t *testing.T, root string) {
 	prepareProtectedMVCCReplayFixture(t, root, false)
 }
 
-func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
+func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool, beforeSigning ...func(*testing.T, store.MVCCStore, protectedMVCCFixture)) {
 	t.Helper()
 	ctx := t.Context()
 	dir, provision := filepath.Join(root, "raft"), filepath.Join(root, "external")
@@ -142,6 +142,10 @@ func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
 	require.NoError(t, err)
 	a, ok := result.Response.(store.MVCCActivation)
 	require.True(t, ok, "activation response: %v", result.Response)
+	// Include test policy records in the authenticated image.
+	for _, seed := range beforeSigning {
+		seed(t, st, protectedMVCCFixture{Manifest: manifest, Key: signer, Activation: a})
+	}
 	if replay {
 		require.Less(t, applied, a.Index)
 		require.Greater(t, writeSnapshotCrashValue(t, engine, "protected v2 suffix", 30).CommitIndex, a.Index)

@@ -67,7 +67,7 @@ func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.Cleanu
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
 		return f.applyLegacyMigrationMetadataClear(ctx, cleaner, req.GetJobId())
 	}
-	if store.RequiresExactHistoryPlan(ctx, f.store, req.GetJobId()) {
+	if CleanupRequiresHistoryPlan(ctx, f.store, f.shardGroupID, req) {
 		return errors.WithStack(store.ErrLogicalHistoryCommandRequired)
 	}
 	guard, err := f.onlineMaintenanceGuard(ctx, req)
@@ -182,4 +182,27 @@ func cloneMigrationByteSlices(in [][]byte) [][]byte {
 		out[i] = bytes.Clone(in[i])
 	}
 	return out
+}
+
+// CleanupRequiresHistoryPlan distinguishes online history pruning from
+// removing a fenced range on its former owner. Keeping a read anchor on a
+// retired source would prevent that group from accepting the range again.
+// The FSM still verifies configuration, ownership and the online guard.
+func CleanupRequiresHistoryPlan(ctx context.Context, st store.MVCCStore, group uint64, req *pb.CleanupMigrationRequest) bool {
+	if !store.RequiresExactHistoryPlan(ctx, st, req.GetJobId()) {
+		return false
+	}
+	native, ok := st.(interface{ NativeMVCCHistory() bool })
+	if !ok || !native.NativeMVCCHistory() || !req.GetRequireConfigurationIndex() {
+		return true
+	}
+	return !fencedSourceRemoval(ctx, st, group, req)
+}
+func fencedSourceRemoval(ctx context.Context, st store.MVCCStore, group uint64, req *pb.CleanupMigrationRequest) bool {
+	proof, err := MigrationOwnershipStateFromProto(req.GetJobId(), req.GetOwnership())
+	if err != nil {
+		return false
+	}
+	session, err := store.ReadOnlineMigrationSession(ctx, st, req.GetJobId())
+	return err == nil && session.Sealed && onlineSourceRemovalProof(proof, session, group) && proof.MinWriteTSExclusive == req.GetMaxCommitTs() && onlineRangeMatches(req.GetRouteStart(), req.GetRouteEnd(), session)
 }

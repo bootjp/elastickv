@@ -107,13 +107,16 @@ func upsertReadinessCacheWithoutJob(states []TargetStagedReadinessState, jobID u
 	return out
 }
 
-// CleanupVersions is for local maintenance. The FSM requires a replicated
-// cleanup plan and never selects versions from a replica-local scan.
+// CleanupVersions handles local maintenance and fenced removal of retired
+// ranges. Online history pruning uses the separate exact-version plan.
 func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
+		return CleanupVersionsResult{}, err
+	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return CleanupVersionsResult{}, err
 	}
