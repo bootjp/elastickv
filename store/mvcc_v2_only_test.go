@@ -91,3 +91,14 @@ func TestV2OnlyRejectsOrphanedMigrationEvidence(t *testing.T) {
 	_, err = NewPebbleStore(dir)
 	require.ErrorContains(t, err, "no durable activation")
 }
+
+func TestV2OnlyInvalidatedControlReadFailsClosed(t *testing.T) {
+	st, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	defer st.Close()
+	s, ok := st.(*pebbleStore)
+	require.True(t, ok)
+	require.NoError(t, s.InvalidateSnapshotRuntime())
+	_, err = s.ReadRaftControlMetadata(t.Context(), []byte("P"))
+	require.ErrorIs(t, err, errPebbleRestoreRecoveryRequired)
+}

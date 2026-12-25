@@ -170,6 +170,13 @@ func (s *pebbleStore) ReadRaftControlMetadata(ctx context.Context, key []byte) (
 	}
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
+	return s.readControlLocked(ctx, physical)
+}
+
+func (s *pebbleStore) readControlLocked(ctx context.Context, physical []byte) ([]byte, error) {
+	if err := s.requireOpenDBLocked(); err != nil {
+		return nil, s.failControlRead(ctx, err)
+	}
 	var reader pebble.Reader = s.db
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		if scope.failed != nil {
