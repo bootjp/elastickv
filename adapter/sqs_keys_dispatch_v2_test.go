@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -167,22 +168,19 @@ func TestValidateReceiptHandleVersion_RejectsOutOfRangePartition(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestSQSMsgVisScanBoundsDispatch_LegacyMatchesLegacy pins that on
-// legacy / non-partitioned metas the dispatch helper produces the
-// same start/end pair as the legacy sqsMsgVisScanBounds — the
-// receive fanout's byte-identical guarantee on the steady-state
-// path.
 func TestSQSMsgVisScanBoundsDispatch_LegacyMatchesLegacy(t *testing.T) {
 	t.Parallel()
 	const gen uint64 = 7
 	const maxTS int64 = 1_700_000_000_000
 
-	wantStart, wantEnd := sqsMsgVisScanBounds(dispatchTestQueue, gen, maxTS)
+	prefix := sqsMsgVisPrefixForQueue(dispatchTestQueue, gen)
+	wantStart := binary.BigEndian.AppendUint64(bytes.Clone(prefix), 0)
+	wantEnd := binary.BigEndian.AppendUint64(bytes.Clone(prefix), uint64(maxTS+1))
 
 	for _, meta := range []*sqsQueueMeta{nil, {PartitionCount: 0}, {PartitionCount: 1}} {
 		gotStart, gotEnd := sqsMsgVisScanBoundsDispatch(meta, dispatchTestQueue, 0, gen, maxTS)
-		require.Equal(t, wantStart, gotStart, "start must match legacy sqsMsgVisScanBounds")
-		require.Equal(t, wantEnd, gotEnd, "end must match legacy sqsMsgVisScanBounds")
+		require.Equal(t, wantStart, gotStart)
+		require.Equal(t, wantEnd, gotEnd)
 	}
 }
 
@@ -257,7 +255,7 @@ func TestSQSMsgVisScanBoundsDispatch_PerQueueOnPartitionedKeyspace(t *testing.T)
 	// be byte-distinct from the partitioned partition-0 bounds, so
 	// a future refactor that accidentally read the legacy prefix
 	// here would be caught by direct byte comparison.
-	legacyStart, _ := sqsMsgVisScanBounds(dispatchTestQueue, gen, maxTS)
+	legacyStart, _ := sqsMsgVisScanBoundsDispatch(nil, dispatchTestQueue, 0, gen, maxTS)
 	require.NotEqual(t, legacyStart, gotStart,
 		"perQueue + PartitionCount=4 must NOT collapse to the "+
 			"legacy keyspace — that would silently strand send writes")

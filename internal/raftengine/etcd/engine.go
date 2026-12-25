@@ -5215,16 +5215,6 @@ func (e *Engine) storePendingProposal(req proposalRequest) {
 	e.pendingProposals[req.id] = req
 }
 
-func (e *Engine) popPendingProposal(id uint64) (proposalRequest, bool) {
-	e.pending.Lock()
-	defer e.pending.Unlock()
-	req, ok := e.pendingProposals[id]
-	if ok {
-		delete(e.pendingProposals, id)
-	}
-	return req, ok
-}
-
 func (e *Engine) cancelPendingProposal(id uint64) {
 	if id == 0 {
 		return
@@ -6660,10 +6650,6 @@ func (e *Engine) handleSnapshotResult(result snapshotResult) error {
 		return result.err
 	}
 	return e.maybePersistLocalSnapshot()
-}
-
-func (e *Engine) persistLocalSnapshot(req snapshotRequest) error {
-	return e.persistLocalSnapshotWithContext(context.Background(), req)
 }
 
 func (e *Engine) persistLocalSnapshotWithContext(ctx context.Context, req snapshotRequest) error {

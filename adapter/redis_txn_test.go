@@ -1433,13 +1433,9 @@ func TestRedisTxnWideFenceKeysUseRedisRoutePrefix(t *testing.T) {
 
 	key := []byte("user:key")
 	require.Equal(t, []byte("!redis|txn-wide-hash|user:key"), redisTxnWideHashFenceKey(key))
-	require.Equal(t, key, redisTxnWideFenceUserKey(redisTxnWideHashFenceKey(key)))
 	require.Equal(t, []byte("!redis|txn-wide-set|user:key"), redisTxnWideSetFenceKey(key))
-	require.Equal(t, key, redisTxnWideFenceUserKey(redisTxnWideSetFenceKey(key)))
 	require.Equal(t, []byte("!redis|txn-wide-list|user:key"), redisTxnWideListFenceKey(key))
-	require.Equal(t, key, redisTxnWideFenceUserKey(redisTxnWideListFenceKey(key)))
 	require.Equal(t, []byte("!redis|txn-wide-zset|user:key"), redisTxnWideZSetFenceKey(key))
-	require.Equal(t, key, redisTxnWideFenceUserKey(redisTxnWideZSetFenceKey(key)))
 	require.Len(t, redisTxnWideCollectionFenceKeys(key), 4)
 }
 
@@ -2536,4 +2532,18 @@ func readFenceTargetKeys(targets []kv.ReadFenceTarget) [][]byte {
 		keys = append(keys, target.Key)
 	}
 	return keys
+}
+
+func redisTxnWideFenceUserKey(key []byte) []byte {
+	for _, prefix := range [][]byte{
+		redisTxnWideHashFencePrefix,
+		redisTxnWideSetFencePrefix,
+		redisTxnWideListFencePrefix,
+		redisTxnWideZSetFencePrefix,
+	} {
+		if bytes.HasPrefix(key, prefix) {
+			return key[len(prefix):]
+		}
+	}
+	return nil
 }

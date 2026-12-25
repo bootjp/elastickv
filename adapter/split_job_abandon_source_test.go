@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -97,4 +98,14 @@ func TestSplitJobAbandonRestoresSourceBeforeUnavailableTarget(t *testing.T) {
 			})
 		}
 	}
+}
+
+func abandonedSplitJobFencedRoute(routes []distribution.RouteDescriptor, job distribution.SplitJob) *distribution.RouteDescriptor {
+	for i := range routes {
+		route := &routes[i]
+		if route.ParentRouteID == job.SourceRouteID && bytes.Equal(route.Start, job.SplitKey) && route.State == distribution.RouteStateWriteFenced {
+			return route
+		}
+	}
+	return nil
 }

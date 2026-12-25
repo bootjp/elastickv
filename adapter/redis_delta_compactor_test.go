@@ -670,7 +670,7 @@ func TestDeltaCompactor_TTLInlineRotatesPlansAcrossTicksThatRunOutOfBudget(t *te
 	for range plans {
 		ctx, cancel := context.WithCancel(context.Background())
 		st.endTick = cancel
-		require.ErrorIs(t, c.migrateTTLInlineOnce(ctx, 10, time.Now()), context.Canceled)
+		require.ErrorIs(t, c.compactBackgroundRotation(ctx, 10, time.Now()), context.Canceled)
 		cancel()
 	}
 

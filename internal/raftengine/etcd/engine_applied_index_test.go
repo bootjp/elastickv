@@ -307,7 +307,7 @@ func TestPersistLocalSnapshotWaitsForProtectedReceive(t *testing.T) {
 		storage:                   etcdraft.NewMemoryStorage(),
 		protectedReceivedFSMSnaps: map[uint64]int{9: 1},
 	}
-	require.NoError(t, e.persistLocalSnapshot(snapshotRequest{index: 9, snapshot: &testSnapshot{data: []byte("local")}}))
+	require.NoError(t, e.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: 9, snapshot: &testSnapshot{data: []byte("local")}}))
 	require.NoFileExists(t, fsmSnapPath(e.fsmSnapDir, 9))
 }
 

@@ -21,7 +21,11 @@ func (c *DeltaCompactor) compactBackgroundRotation(ctx context.Context, readTS u
 		handlers = c.allHandlers()
 	}
 	total := len(handlers) + len(plans)
-	start := c.rotationStart(&c.backgroundCursor, total)
+	// ttlInlineMu protects the cursor across ticks. The plan set can shrink.
+	start := c.backgroundCursor
+	if start >= total {
+		start = 0
+	}
 	var combined error
 	for offset := range total {
 		if ctx.Err() != nil {
@@ -29,7 +33,7 @@ func (c *DeltaCompactor) compactBackgroundRotation(ctx context.Context, readTS u
 		}
 		index := (start + offset) % total
 		err := c.runBackgroundSlot(ctx, handlers, plans, index, readTS, snapshotAt)
-		c.advanceRotation(&c.backgroundCursor, index, total)
+		c.backgroundCursor = (index + 1) % total
 		if err != nil && !errors.Is(err, context.Canceled) {
 			combined = errors.CombineErrors(combined, err)
 		}

@@ -1207,12 +1207,8 @@ func extractDelPrefix(muts []*pb.Mutation) (bool, []byte) {
 	return false, nil
 }
 
-// handleDelPrefix delegates prefix deletion to the store. Transaction-internal
+// handleDelPrefixWithFloorSnapshot delegates prefix deletion to the store. Transaction-internal
 // keys are always excluded to preserve transactional integrity.
-func (f *kvFSM) handleDelPrefix(ctx context.Context, prefix []byte, commitTS uint64) error {
-	return f.handleDelPrefixWithFloorSnapshot(ctx, prefix, commitTS, nil)
-}
-
 func (f *kvFSM) handleDelPrefixWithFloorSnapshot(ctx context.Context, prefix []byte, commitTS uint64, floorSnap RouteSnapshot) error {
 	// DEL_PREFIX never reaches validateRawMutationsForApply, so the control
 	// namespaces are gated here as well. A prefix is refused both when it sits
@@ -2674,10 +2670,6 @@ func (f *kvFSM) onePhaseConflictReadKeys(ctx context.Context, muts []*pb.Mutatio
 	return out, nil
 }
 
-func (f *kvFSM) uniqueMutationsAboveFloor(ctx context.Context, muts []*pb.Mutation, commitTS uint64) ([]*pb.Mutation, error) {
-	return f.uniqueMutationsAboveFloorWithSnapshot(ctx, muts, nil, commitTS, nil)
-}
-
 func (f *kvFSM) uniqueMutationsAboveFloorForRequest(
 	ctx context.Context,
 	r *pb.Request,
@@ -2746,10 +2738,6 @@ func (f *kvFSM) rejectReservedControlMutations(muts []*pb.Mutation) error {
 		}
 	}
 	return nil
-}
-
-func (f *kvFSM) uniqueTxnMutationsAboveFloor(ctx context.Context, muts []*pb.Mutation, commitTS uint64) ([]*pb.Mutation, error) {
-	return f.uniqueTxnMutationsAboveFloorWithSnapshot(ctx, muts, commitTS, nil)
 }
 
 func (f *kvFSM) uniqueTxnMutationsAboveFloorForRequest(

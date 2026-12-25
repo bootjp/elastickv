@@ -40,8 +40,7 @@ const (
 
 	// HeaderAADSize covers version + flag + key_id (the bytes that
 	// participate in storage AAD, distinct from the full envelope header
-	// which also carries nonce). Exposed as the input length of
-	// HeaderAADBytes.
+	// which also carries nonce). Appended by AppendHeaderAADBytes.
 	HeaderAADSize = versionBytes + flagBytes + keyIDBytes // 6
 
 	// HeaderSize covers version + flag + key_id + nonce, in that order.
@@ -147,20 +146,7 @@ func validateEnvelopeVersionFlag(version, flag byte) error {
 	return nil
 }
 
-// HeaderAADBytes returns the first 6 bytes of the envelope header
-// (version, flag, key_id) in their on-disk order. These bytes participate
-// in the §4.1 storage-layer AAD (storage AAD = HeaderAADBytes ‖ pebble_key)
-// and in the §4.2 raft-layer AAD's middle slice (raft AAD =
-// "R" ‖ version ‖ key_id, computed by raft-layer callers in a later
-// stage).
-//
-// Allocates HeaderAADSize bytes. Hot-path callers should prefer
-// AppendHeaderAADBytes to reuse a buffer.
-func HeaderAADBytes(version, flag byte, keyID uint32) []byte {
-	return AppendHeaderAADBytes(make([]byte, 0, HeaderAADSize), version, flag, keyID)
-}
-
-// AppendHeaderAADBytes appends the same 6-byte header prefix (version,
+// AppendHeaderAADBytes appends the 6-byte header prefix (version,
 // flag, key_id) onto dst and returns the extended slice. Allocation-free
 // when dst already has HeaderAADSize spare capacity, which lets storage
 // callers in later stages write the AAD directly into a pooled buffer

@@ -104,7 +104,7 @@ func publishRestartNative(t *testing.T, dir string, disk *diskState, st store.MV
 	require.NoError(t, err)
 	engine := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName),
 		storage: disk.Storage, persist: disk.Persist, fsm: fsm}
-	require.NoError(t, engine.persistLocalSnapshot(snapshotRequest{index: 43, snapshot: snapshot}))
+	require.NoError(t, engine.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: 43, snapshot: snapshot}))
 }
 
 func TestExternalOriginNativePublicationAndOriginalFallback(t *testing.T) {
@@ -165,7 +165,7 @@ func TestExternalOriginDuplicateCaptureDoesNotOverwrite(t *testing.T) {
 	require.NoError(t, err)
 	owned := &originOwnedSnapshot{}
 	engine := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName), storage: disk.Storage, persist: disk.Persist}
-	require.NoError(t, engine.persistLocalSnapshot(snapshotRequest{index: 42, snapshot: owned}))
+	require.NoError(t, engine.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: 42, snapshot: owned}))
 	require.True(t, owned.closed)
 	require.False(t, owned.wrote, "duplicate must be rejected before cleanup or serialization")
 	after, err := os.ReadFile(result.FSMPath)

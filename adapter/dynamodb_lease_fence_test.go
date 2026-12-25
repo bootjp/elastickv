@@ -173,7 +173,7 @@ func (s *transientSchemaStore) GetAt(ctx context.Context, key []byte, ts uint64)
 // the handler fail closed (InternalServerError) rather than silently dropping
 // the item from the lease-check set and reading it unfenced (codex P1-B). On
 // the pre-fix code transactGetItemKey returned (_, false) for ANY schema error,
-// so the item was skipped and leaseCheckTransactGetItems returned true (no
+// so the item was skipped and leaseCheckTransactGetItemsWithKeys returned true (no
 // fence); this test fails because it expects the handler to fail closed.
 func TestDynamoDB_TransactGetItems_TransientSchemaReadFailsClosed(t *testing.T) {
 	t.Parallel()
@@ -213,7 +213,8 @@ func TestDynamoDB_TransactGetItems_TransientSchemaReadFailsClosed(t *testing.T) 
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(nil))
-	require.False(t, server.leaseCheckTransactGetItems(rec, req, in),
+	_, allowed := server.leaseCheckTransactGetItemsWithKeys(rec, req, in)
+	require.False(t, allowed,
 		"a transient schema read failure must fail the lease check, not skip the item (codex P1-B)")
 	require.Equal(t, http.StatusInternalServerError, rec.Code)
 	require.Contains(t, rec.Body.String(), dynamoErrInternal)
@@ -270,7 +271,8 @@ func TestDynamoDB_TransactGetItems_MalformedMixedWithValidSkipsLease(t *testing.
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(nil))
-	require.True(t, server.leaseCheckTransactGetItems(rec, req, in),
+	_, allowed := server.leaseCheckTransactGetItemsWithKeys(rec, req, in)
+	require.True(t, allowed,
 		"a malformed item mixed with valid items must skip the lease so the read path's 4xx is not masked by a degraded-shard 500 (codex P2 #952)")
 	require.Equal(t, http.StatusOK, rec.Code, "no error response should be written for the mixed case")
 	require.Equal(t, int64(0), coord.leaseReadForKeyCalls.Load(),
@@ -321,7 +323,8 @@ func TestDynamoDB_TransactGetItems_DuplicateKeySkipsLease(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(nil))
-	require.True(t, server.leaseCheckTransactGetItems(rec, req, in),
+	_, allowed := server.leaseCheckTransactGetItemsWithKeys(rec, req, in)
+	require.True(t, allowed,
 		"a duplicate (table, key) pair is a deterministic ValidationException — the lease pre-pass must skip leasing so a degraded shard cannot mask the 4xx with a 500 (codex P2 #952)")
 	require.Equal(t, http.StatusOK, rec.Code, "no error response should be written for duplicate keys")
 	require.Equal(t, int64(0), coord.leaseReadForKeyCalls.Load(),
@@ -352,7 +355,8 @@ func TestDynamoDB_TransactGetItems_MalformedItemStillSkipped(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(nil))
-	require.True(t, server.leaseCheckTransactGetItems(rec, req, in),
+	_, allowed := server.leaseCheckTransactGetItemsWithKeys(rec, req, in)
+	require.True(t, allowed,
 		"a malformed item (table not found) must still be skipped, not failed closed")
 	require.Equal(t, http.StatusOK, rec.Code, "no error response should be written for malformed input")
 	require.Equal(t, int64(0), coord.leaseReadForKeyCalls.Load())

@@ -139,7 +139,8 @@ func TestDynamoDB_LeaseCheckTransactGetItems_SchemaReadBounded(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	require.True(t, server.leaseCheckTransactGetItems(rec, noDeadlineRequest(t), in))
+	_, allowed := server.leaseCheckTransactGetItemsWithKeys(rec, noDeadlineRequest(t), in)
+	require.True(t, allowed)
 
 	sawMetaGet, metaHadDeadline := recording.observed()
 	require.True(t, sawMetaGet, "lease pre-pass must read the table schema")
@@ -172,7 +173,8 @@ func TestDynamoDB_LeaseCheckTransactGetItems_AllItemsSkippedNoLeaseRead(t *testi
 	}
 
 	rec := httptest.NewRecorder()
-	require.True(t, server.leaseCheckTransactGetItems(rec, noDeadlineRequest(t), in))
+	_, allowed := server.leaseCheckTransactGetItemsWithKeys(rec, noDeadlineRequest(t), in)
+	require.True(t, allowed)
 	require.Equal(t, int64(0), wrapped.leaseReadForKeyCalls.Load(),
 		"all-items-skipped path must not issue a lease read when no shard is touched")
 	require.Equal(t, int64(0), wrapped.leaseReadCalls.Load(),

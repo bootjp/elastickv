@@ -19,7 +19,7 @@ func TestEnginePipelineNativeSnapshotIsOrderedWork(t *testing.T) {
 	}
 	snapshot := raftTestSnapshot(10, 2, []uint64{1, 2}, []byte{0, 0, 0, 0})
 	message := raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(2), Snapshot: &snapshot}
-	require.NoError(t, validatePipelineIngress(&message), "a genuine remote snapshot is not a forged local storage completion")
+	require.NoError(t, validatePipelineIngressWithObsolete(&message, false), "a genuine remote snapshot is not a forged local storage completion")
 	require.NoError(t, e.stepPipelineOwner(&message))
 	require.NoError(t, e.foldPipelineReady())
 	require.NoError(t, e.storagePipeline.flush())

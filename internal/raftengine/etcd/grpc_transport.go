@@ -1002,22 +1002,6 @@ func (t *GRPCTransport) markPeerStreamUnsupported(address string) {
 	t.closePeerStreamLocked(address)
 }
 
-func (t *GRPCTransport) DispatchSnapshotSpool(ctx context.Context, msg raftpb.Message, spool *snapshotSpool) error {
-	if t == nil {
-		return nil
-	}
-	if spool == nil {
-		return t.Dispatch(ctx, msg)
-	}
-	ctx, cancel := transportContext(ctx, defaultSnapshotDispatchTimeout)
-	defer cancel()
-	if !t.tryAcquireSnapshotSend() {
-		return errors.WithStack(errors.Mark(status.Error(codes.ResourceExhausted, errSnapshotDispatchBusy.Error()), errSnapshotDispatchBusy))
-	}
-	defer t.releaseSnapshotSend()
-	return t.sendSnapshotSpool(ctx, msg, spool)
-}
-
 func (t *GRPCTransport) SendSnapshot(stream pb.EtcdRaft_SendSnapshotServer) error {
 	return t.receiveSnapshotRPC(stream, false)
 }
@@ -1291,35 +1275,6 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return errors.WithStack(err)
 	}
 	t.recordSnapshotStreamSend(uint64(len(payload)))
-	return nil
-}
-
-func (t *GRPCTransport) sendSnapshotSpool(ctx context.Context, msg raftpb.Message, spool *snapshotSpool) error {
-	client, err := t.clientForContext(ctx, msg.GetTo())
-	if err != nil {
-		return err
-	}
-	header, err := snapshotMessageHeader(msg)
-	if err != nil {
-		return err
-	}
-	reader, err := spool.Reader()
-	if err != nil {
-		return err
-	}
-
-	stream, err := t.openSnapshotStream(ctx, client)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, reader), t.chunkSize()); err != nil &&
-		!errors.Is(err, io.EOF) {
-		return err
-	}
-	if _, err := stream.CloseAndRecv(); err != nil {
-		return errors.WithStack(err)
-	}
-	t.recordSnapshotStreamSend(snapshotPayloadByteCount(spool.size))
 	return nil
 }
 
