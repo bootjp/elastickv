@@ -176,6 +176,18 @@ func (d *DynamoDBServer) readLogicalItemAt(
 	if err != nil {
 		return nil, false, newDynamoAPIError(http.StatusBadRequest, dynamoErrValidation, err.Error())
 	}
+	return d.readLogicalItemByKeyAt(ctx, schema, key, itemKey, ts)
+}
+
+// readLogicalItemByKeyAt reuses the encoded destination key while retaining
+// the original attributes for a lookup in the migration source generation.
+func (d *DynamoDBServer) readLogicalItemByKeyAt(
+	ctx context.Context,
+	schema *dynamoTableSchema,
+	key map[string]attributeValue,
+	itemKey []byte,
+	ts uint64,
+) (*dynamoItemLocation, bool, error) {
 	item, found, err := d.readItemAtKeyAt(ctx, itemKey, ts)
 	if err != nil {
 		return nil, false, err

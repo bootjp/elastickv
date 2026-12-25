@@ -1245,8 +1245,11 @@ func TestShardStoreRejectsWritesAtMigrationTimestampFloor(t *testing.T) {
 	ctx := context.Background()
 	st, _ := newStagedVisibilityShardStore(t)
 
-	err := st.PutAt(ctx, []byte("k"), []byte("low"), 100, 0)
-	require.ErrorIs(t, err, ErrRouteWriteTimestampTooLow)
+	key := []byte("k")
+	require.ErrorIs(t, st.PutAt(ctx, key, []byte("low"), 100, 0), ErrRouteWriteTimestampTooLow)
+	require.ErrorIs(t, st.PutWithTTLAt(ctx, key, []byte("low"), 100, 200), ErrRouteWriteTimestampTooLow)
+	require.ErrorIs(t, st.DeleteAt(ctx, key, 100), ErrRouteWriteTimestampTooLow)
+	require.ErrorIs(t, st.ExpireAt(ctx, key, 200, 100), ErrRouteWriteTimestampTooLow)
 	require.NoError(t, st.PutAt(ctx, []byte("k"), []byte("ok"), 101, 0))
 }
 

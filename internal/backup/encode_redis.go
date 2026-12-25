@@ -230,29 +230,9 @@ func (e *RedisEncoder) encodeHLL(b *snapshotBuilder) error {
 // safe-file-access primitive).
 func (e *RedisEncoder) walkBlobDir(subdir string, fn func(encoded string, rawKey, body []byte) error) error {
 	dir := filepath.Join(e.dbDir(), subdir)
-	if err := lstatDumpDir(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer func() { _ = root.Close() }()
-	// List through the root fd (not os.ReadDir(dir)) to avoid the
-	// post-OpenRoot symlink-swap TOCTOU (codex/gemini on PR #831).
-	entries, err := readRootDirEntries(root)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	for _, ent := range entries {
-		if err := e.handleBlobEntry(root, ent, fn); err != nil {
-			return err
-		}
-	}
-	return nil
+	return walkDumpDir(dir, func(root *os.Root, ent os.DirEntry) error {
+		return e.handleBlobEntry(root, ent, fn)
+	})
 }
 
 // handleBlobEntry processes one directory entry from walkBlobDir.

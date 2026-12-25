@@ -82,30 +82,12 @@ func (e *DynamoDBEncoder) dynamoDir() string {
 // not an error.
 func (e *DynamoDBEncoder) Encode(b *snapshotBuilder) error {
 	dir := e.dynamoDir()
-	if err := lstatDumpDir(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	return walkDumpDir(dir, func(root *os.Root, ent os.DirEntry) error {
+		if !ent.IsDir() {
 			return nil
 		}
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer func() { _ = root.Close() }()
-	entries, err := readRootDirEntries(root)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
-		if err := e.encodeTable(b, root, ent.Name()); err != nil {
-			return err
-		}
-	}
-	return nil
+		return e.encodeTable(b, root, ent.Name())
+	})
 }
 
 // encodeTable reads one <table>/_schema.json and emits its
