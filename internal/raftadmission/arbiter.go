@@ -193,6 +193,18 @@ func (a *Arbiter) Stage(id uint64) peersession.Stage {
 	return a.stageLocked(id)
 }
 
+// DataReadGeneration identifies the receiver authority that a cached read
+// proof depends on. A completed revocation must never refresh an old proof.
+func (a *Arbiter) DataReadGeneration(id uint64) ([4]uint64, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stageLocked(id) != peersession.DataReady {
+		return [4]uint64{}, false
+	}
+	g := a.groups[id]
+	return [4]uint64{a.permissionGeneration, g.generation, g.policyGeneration, g.sessionGeneration}, true
+}
+
 func (a *Arbiter) stageLocked(id uint64) peersession.Stage {
 	g := a.groups[id]
 	if a.closed || a.fatal != nil || g == nil || !g.reconciled || !g.observed {

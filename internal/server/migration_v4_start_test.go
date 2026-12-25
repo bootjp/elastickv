@@ -133,7 +133,7 @@ func tickUntilV4(t *testing.T, ctx context.Context, runner *adapter.Distribution
 		require.NoError(t, err)
 		require.NoError(t, routes.ApplySnapshot(snapshot))
 		err = runner.RunSplitJobRunnerOnce(ctx)
-		if status.Code(err) == codes.Unavailable {
+		if clusterbootstrap.RetryMigrationV4Peer(err) || ctx.Err() == nil && status.Code(err) == codes.Canceled {
 			select {
 			case <-time.After(50 * time.Millisecond):
 			case <-ctx.Done():

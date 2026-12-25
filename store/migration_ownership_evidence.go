@@ -58,3 +58,13 @@ func ownershipSourceTransitionIdentity(old, state MigrationOwnershipState) bool 
 		old.JobID == state.JobID && old.LocalGroupID == state.LocalGroupID && old.Generation == state.Generation &&
 		bytes.Equal(old.RouteStart, state.RouteStart) && bytes.Equal(old.RouteEnd, state.RouteEnd)
 }
+
+// MigrationOwnershipHasSourceClear identifies the receipt sequence of an
+// acquired source that was cleared. Callers first validate the ownership
+// evidence. The clear receipt and job retirement are persisted atomically;
+// an abandoned target has a staged acquire or only a clear.
+func MigrationOwnershipHasSourceClear(state MigrationOwnershipState) bool {
+	return len(state.Receipts) == 2 &&
+		state.Receipts[0].Operation == MigrationOwnershipAcquire && !state.Receipts[0].Staged &&
+		state.Receipts[1].Operation == MigrationOwnershipClear && !state.Receipts[1].Staged
+}

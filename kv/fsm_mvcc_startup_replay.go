@@ -121,7 +121,7 @@ func (f *kvFSM) mvccStartupReferenceFSM() *kvFSM {
 	reference.timestampBindingEnabled.Store(f.timestampBindingEnabled.Load())
 	reference.twoGroupPrepareEnabled.Store(f.twoGroupPrepareEnabled.Load())
 	reference.prepareEvidenceEnabled.Store(f.prepareEvidenceEnabled.Load())
-	reference.commitTSFenceEnabled.Store(f.commitTSFenceEnabled.Load())
+	reference.commitTSFenceVersion.Store(f.commitTSFenceVersion.Load())
 	reference.prepareCreationSealed.Store(f.prepareCreationSealed.Load())
 	reference.prepareEvidenceReleaseFloor.Store(f.prepareEvidenceReleaseFloor.Load())
 	reference.prepareEvidenceTimestampFloor.Store(f.prepareEvidenceTimestampFloor.Load())

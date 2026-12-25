@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -362,7 +363,7 @@ func TestRedisRangeListVerifiesLeaderBeforeSnapshot(t *testing.T) {
 		return 0, nil
 	}
 
-	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"))
+	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v1"}, got)
 	require.Equal(t, 2, coord.leaseCalls)
@@ -396,7 +397,7 @@ func TestRedisRangeListFencesEveryStorageReadGroup(t *testing.T) {
 		return 0, nil
 	}
 
-	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"))
+	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v1"}, got)
 	require.Equal(t, 6, coord.leaseCalls)
@@ -439,7 +440,7 @@ func TestRedisRangeListRetriesWhenReadFenceRouteVersionChangesDuringScan(t *test
 	coord.groupForKey = readFenceRouteVersionGroupForKey(routeA, routeB)
 	server := NewRedisServer(nil, "", st, coord, nil, nil)
 
-	got, err := server.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	got, err := server.rangeList(ctx, key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v2"}, got)
 	require.GreaterOrEqual(t, countReadKey(coord.leaseKeys, routeA), 2)
@@ -527,6 +528,45 @@ func TestRedisExecProxyRouteFailsClosedOnSplitShardLeaders(t *testing.T) {
 	require.ErrorIs(t, err, errRedisExecSplitShardLeaders)
 }
 
+func TestRedisExecProxyRouteSeparatesListOwnerFromCompatibilityFences(t *testing.T) {
+	t.Parallel()
+	source, destination := []byte("a-list"), []byte("z-list")
+	sourceRoute, destinationRoute := redisUserRouteKey(source), redisUserRouteKey(destination)
+	coord := &redisTxnFenceRoutingCoordinator{
+		localLeader: func(key []byte) bool { return bytes.Equal(key, sourceRoute) },
+		raftLeader:  func([]byte) string { return "destination" },
+		groupID: func(key []byte) uint64 {
+			if bytes.Equal(key, destinationRoute) {
+				return 2
+			}
+			return 1
+		},
+	}
+	shards := &kv.ShardStore{}
+	server := &RedisServer{store: shards, coordinator: coord}
+	targets := []kv.ReadFenceTarget{{Key: sourceRoute}, {Key: destinationRoute}}
+	destinationWrite := redcon.Command{Args: [][]byte{[]byte(cmdRPush), destination, []byte("value")}}
+	sourceRead := redcon.Command{Args: [][]byte{[]byte(cmdLRange), source, []byte("0"), []byte("-1")}}
+
+	_, _, err := server.transactionReadFenceProxyKey([]redcon.Command{destinationWrite}, targets)
+	require.ErrorIs(t, err, kv.ErrReadWatermarkAdvanceRequired)
+	shards.WithReadWatermarkAdvance()
+
+	key, proxy, err := server.transactionReadFenceProxyKey([]redcon.Command{destinationWrite}, targets)
+	require.NoError(t, err)
+	require.True(t, proxy)
+	require.Equal(t, destinationRoute, key)
+
+	increment := redcon.Command{Args: [][]byte{[]byte(cmdIncr), destination}}
+	key, proxy, err = server.transactionReadFenceProxyKey([]redcon.Command{increment}, targets)
+	require.NoError(t, err)
+	require.True(t, proxy)
+	require.Equal(t, destinationRoute, key)
+
+	_, _, err = server.transactionReadFenceProxyKey([]redcon.Command{destinationWrite, sourceRead}, targets)
+	require.ErrorIs(t, err, errRedisExecSplitShardLeaders)
+}
+
 func TestRedisExecProxyRouteFailsClosedOnMixedLocalAndRemoteShardLeaders(t *testing.T) {
 	t.Parallel()
 
@@ -597,6 +637,30 @@ func TestRedisExecProxyRouteAllowsDistinctRaftEndpointsWithSameRedisTarget(t *te
 	require.NoError(t, err)
 	require.False(t, route.defaultLeader)
 	require.Equal(t, redisStrKey(keyA), route.key)
+}
+
+func TestRedisExecReadFencePreservesGroupsWithSharedRepresentative(t *testing.T) {
+	t.Parallel()
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, []byte("b"), 1)
+	routes.UpdateRoute([]byte("b"), []byte("m"), 2)
+	routes.UpdateRoute([]byte("m"), nil, 3)
+	coord := &redisTxnFenceRoutingCoordinator{
+		groupID: func(key []byte) uint64 {
+			route, _ := routes.GetRoute(kv.RouteKey(key))
+			return route.GroupID
+		},
+	}
+	server := &RedisServer{store: kv.NewShardStore(routes, nil), coordinator: coord}
+	key := []byte("z")
+	direct := server.redisReadFenceGroupTargets(
+		server.redisTxnReadFenceTargetsForRanges(key, redisCommandReadFenceRanges(cmdLRange, key)),
+	)
+	queued := server.queuedCommandReadFenceGroupTargets([]redcon.Command{{
+		Args: [][]byte{[]byte(cmdLRange), key, []byte("0"), []byte("-1")},
+	}})
+	require.Contains(t, direct, kv.ReadFenceTarget{Key: store.LegacyListMetaDeltaScanPrefix(key), GroupID: 2})
+	require.Equal(t, direct, queued)
 }
 
 func TestRedisExecReadFenceUsesRangeRoutesAndExactHashFields(t *testing.T) {

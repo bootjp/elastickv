@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"slices"
 	"sort"
 
 	"github.com/cockroachdb/errors"
@@ -419,6 +420,7 @@ func cloneTargetStagedReadinessStates(states []TargetStagedReadinessState) []Tar
 }
 
 func upsertTargetStagedReadinessStateCache(cache []TargetStagedReadinessState, state TargetStagedReadinessState) []TargetStagedReadinessState {
+	cache = slices.Clone(cache)
 	cloned := cloneTargetStagedReadinessState(state)
 	for i := range cache {
 		if cache[i].JobID == cloned.JobID {

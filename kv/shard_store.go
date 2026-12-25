@@ -40,7 +40,9 @@ type ShardStore struct {
 	partitionResolver  PartitionResolver
 	// readWatermarkAdvance enables ensureReadWatermark. It is opt-in until
 	// every replica understands the advance entry (rolling upgrades).
-	readWatermarkAdvance bool
+	readWatermarkAdvance     bool
+	snapshotPrepareDrain     *sync.Map
+	snapshotPrepareAdmission func(uint64) ([4]uint64, bool)
 
 	connCache GRPCConnCache
 }
@@ -356,15 +358,19 @@ func (s *ShardStore) GetAtWithReadFence(ctx context.Context, key []byte, ts uint
 	}
 	routes, routeVersion := s.pointReadRoutesWithVersion(key)
 	readRouteVersion = max(readRouteVersion, routeVersion)
-	if len(routes) == 0 {
-		return nil, store.ErrKeyNotFound
-	}
+	return s.getPointReadRoutes(ctx, routes, key, ts, readRouteVersion)
+}
+
+func (s *ShardStore) getPointReadRoutes(ctx context.Context, routes []distribution.Route, key []byte, ts, readRouteVersion uint64) ([]byte, error) {
 	for i, route := range routes {
 		value, err := s.getRouteAt(ctx, route, key, ts, readRouteVersion)
 		if err == nil {
 			return value, nil
 		}
 		if !errors.Is(err, store.ErrKeyNotFound) {
+			if s.retiredLegacyPointAbsent(ctx, err, i, route, key, ts, readRouteVersion) {
+				continue
+			}
 			return nil, err
 		}
 		stop, err := s.routeMissStopsPointFallback(ctx, routes, i, route, key, ts, readRouteVersion)
@@ -553,6 +559,10 @@ func (s *ShardStore) routeHasVersionAtOrBefore(ctx context.Context, route distri
 func (s *ShardStore) routeMissStopsPointFallback(ctx context.Context, routes []distribution.Route, routeIndex int, route distribution.Route, key []byte, ts uint64, readRouteVersion uint64) (bool, error) {
 	if routeIndex != 0 || len(routes) < 2 {
 		return false, nil
+	}
+	absent, err := s.generationProvesSourcePointAbsent(ctx, route, routes[1], key, ts, readRouteVersion)
+	if err != nil || absent {
+		return absent, err
 	}
 	return s.routeHasLatestVersionVisibleAt(ctx, route, key, ts, readRouteVersion)
 }
@@ -1011,7 +1021,7 @@ func exactKeyScanEnd(key []byte) []byte {
 	return append(out, successorByte)
 }
 
-func latestMVCCVersionAt(ctx context.Context, st store.MVCCStore, key []byte, ts uint64) (store.MVCCVersion, bool, error) {
+func latestMVCCVersionAt(ctx context.Context, st versionExporter, key []byte, ts uint64) (store.MVCCVersion, bool, error) {
 	opts := store.ExportVersionsOptions{
 		StartKey:             key,
 		EndKey:               exactKeyScanEnd(key),
@@ -2296,6 +2306,7 @@ func normalizedRouteScanEnd(routeEnd []byte) []byte {
 type scanRouteOwnerFilterPlan struct {
 	routes             []distribution.Route
 	routeFilterPresent bool
+	allowLegacyAbsence bool
 	filterUsageOwners  bool
 	dedupeByKey        bool
 	legacyListDelta    bool
@@ -2311,6 +2322,7 @@ func prepareScanRouteOwnerFilters(routes []distribution.Route, start []byte, end
 	return scanRouteOwnerFilterPlan{
 		routes:             routes,
 		routeFilterPresent: routeFilterPresent,
+		allowLegacyAbsence: !clampToRoutes && !routeFilterPresent,
 		filterUsageOwners:  filterUsageOwners,
 		dedupeByKey:        dedupeByKey,
 		legacyListDelta:    isLegacyListDeltaScan(start) && !routeFilterPresent,
@@ -2341,6 +2353,9 @@ func (s *ShardStore) scanRoutesAtWithReadFence(ctx context.Context, routes []dis
 			readRouteVersion, routeStart, routeEnd, plan.filterUsageOwners, plan.dedupeByKey,
 		)
 		if err != nil {
+			if s.retiredLegacyScanAbsent(ctx, err, plan, route, scanStart, scanEnd, ts, readRouteVersion) {
+				continue
+			}
 			return nil, err
 		}
 		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
@@ -2725,6 +2740,9 @@ func (s *ShardStore) reverseScanRoutesAtWithReadFence(
 			readRouteVersion, routeStart, routeEnd, plan.filterUsageOwners, plan.dedupeByKey,
 		)
 		if err != nil {
+			if s.retiredLegacyScanAbsent(ctx, err, plan, route, start, end, ts, readRouteVersion) {
+				continue
+			}
 			return nil, err
 		}
 		if isLegacyListDeltaScan(start) && !plan.routeFilterPresent {
@@ -2873,25 +2891,14 @@ func (s *ShardStore) scanUnstagedKeysRouteAtLeader(
 	ts uint64,
 	readRouteVersion uint64,
 ) ([][]byte, error) {
+	view, err := leaderScanView(ctx, g.Store)
+	if err != nil {
+		return nil, err
+	}
 	out := make([][]byte, 0, scanResultInitialCapacity(limit))
 	cursor := start
 	for len(out) < limit {
-		keys, err := g.Store.ScanKeysAt(ctx, cursor, end, limit, ts)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		if len(keys) == 0 {
-			keys, err := s.scanLockOnlyVisibleKeysAtLeader(ctx, g, route, cursor, end, start, ts, limit, readRouteVersion)
-			if err != nil {
-				return nil, err
-			}
-			out = mergeAndTrimScanKeys(out, keys, limit)
-			break
-		}
-
-		keyKVs := kvPairsFromKeys(keys)
-		lockStart, lockEnd := scanLockBoundsForKVs(keyKVs, cursor, end, limit)
-		lockKVs, err := scanTxnLockRangeAt(ctx, g, lockStart, lockEnd, ts, limit)
+		keys, keyKVs, lockKVs, err := readLeaderKeyPage(ctx, g.Store, view, cursor, end, limit, ts)
 		if err != nil {
 			return nil, err
 		}
@@ -2914,49 +2921,39 @@ func (s *ShardStore) scanUnstagedKeysRouteAtLeader(
 	return out, nil
 }
 
-func (s *ShardStore) scanLockOnlyVisibleKeysAtLeader(
+type keyPageReader interface {
+	store.ScanReader
+	ScanKeysAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error)
+}
+
+func readLeaderKeyPage(
 	ctx context.Context,
-	g *ShardGroup,
-	route distribution.Route,
-	cursor []byte,
-	end []byte,
-	start []byte,
-	ts uint64,
+	st store.MVCCStore,
+	view store.ScanViewProvider,
+	start, end []byte,
 	limit int,
-	readRouteVersion uint64,
-) ([][]byte, error) {
-	keys, err := s.scanLockOnlyKeysAtLeader(ctx, g, route, cursor, end, ts, limit)
-	if err != nil {
-		return nil, err
+	ts uint64,
+) (keys [][]byte, rows, locks []*store.KVPair, err error) {
+	collect := func(reader keyPageReader) error {
+		keys, err = reader.ScanKeysAt(ctx, start, end, limit, ts)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		rows = kvPairsFromKeys(keys)
+		lockStart, lockEnd := scanLockBoundsForKVs(rows, start, end, limit)
+		locks, err = scanTxnLockRangeFrom(ctx, reader, lockStart, lockEnd, ts, limit)
+		return err
 	}
-	return s.visibleScanKeysForReadFence(ctx, keys, start, ts, readRouteVersion)
+	if view != nil {
+		err = view.WithScanView(ctx, func(reader store.ScanView) error { return collect(reader) })
+		return keys, rows, locks, errors.WithStack(err)
+	}
+	err = collect(st)
+	return keys, rows, locks, err
 }
 
 func (s *ShardStore) visibleScanKeysForReadFence(ctx context.Context, keys [][]byte, start []byte, ts uint64, readRouteVersion uint64) ([][]byte, error) {
 	return s.canonicalizeRedisWideColumnScanKeys(ctx, filterScanInternalKeys(keys), start, ts, readRouteVersion)
-}
-
-func (s *ShardStore) scanLockOnlyKeysAtLeader(
-	ctx context.Context,
-	g *ShardGroup,
-	route distribution.Route,
-	start []byte,
-	end []byte,
-	ts uint64,
-	limit int,
-) ([][]byte, error) {
-	lockKVs, err := scanTxnLockRangeAt(ctx, g, start, end, ts, limit)
-	if err != nil {
-		return nil, err
-	}
-	if len(lockKVs) == 0 {
-		return nil, nil
-	}
-	kvs, err := s.resolveScanLocks(ctx, g, route, nil, lockKVs, ts)
-	if err != nil {
-		return nil, err
-	}
-	return filterScanInternalKeys(keysFromKVs(kvs)), nil
 }
 
 func (s *ShardStore) proxyScanKeysAt(
@@ -3995,12 +3992,11 @@ func (s *ShardStore) scanRouteAtForwardLeaderPage(
 	limit int,
 	ts uint64,
 ) (scanRoutePage, error) {
-	raw, err := s.scanRouteLocal(ctx, g, route, start, end, limit, ts, false)
+	route, err := s.targetReadyRouteForRange(ctx, g, route, start, end)
 	if err != nil {
-		return scanRoutePage{}, errors.WithStack(err)
+		return scanRoutePage{}, err
 	}
-	lockStart, lockEnd := scanLockBoundsForKVs(raw, start, end, limit)
-	lockKVs, err := scanTxnLockRangeAt(ctx, g, lockStart, lockEnd, ts, limit)
+	raw, lockKVs, err := s.readLeaderUnfilteredPage(ctx, g, route, start, end, limit, ts, false)
 	if err != nil {
 		return scanRoutePage{}, err
 	}
@@ -4013,6 +4009,91 @@ func (s *ShardStore) scanRouteAtForwardLeaderPage(
 		advanceKey: lastKVKey(raw),
 		full:       len(raw) >= limit,
 	}, nil
+}
+
+func (s *ShardStore) readLeaderUnfilteredPage(
+	ctx context.Context,
+	g *ShardGroup,
+	route distribution.Route,
+	start, end []byte,
+	limit int,
+	ts uint64,
+	reverse bool,
+) (rows, locks []*store.KVPair, err error) {
+	rows, err = s.readLeaderScanPage(ctx, g, route, start, end, limit, ts, reverse, func(rows []*store.KVPair, reader store.ScanReader) error {
+		lockStart, lockEnd := scanLockBoundsForKVsDirection(rows, start, end, limit, reverse)
+		var err error
+		locks, err = scanTxnLockRangeFrom(ctx, reader, lockStart, lockEnd, ts, limit)
+		return err
+	})
+	return rows, locks, err
+}
+
+// readLeaderScanPage captures ordinary data and locks in one view. The caller
+// resolves the captured locks after the view closes.
+func (s *ShardStore) readLeaderScanPage(
+	ctx context.Context,
+	g *ShardGroup,
+	route distribution.Route,
+	start, end []byte,
+	limit int,
+	ts uint64,
+	reverse bool,
+	collectLocks func([]*store.KVPair, store.ScanReader) error,
+) ([]*store.KVPair, error) {
+	var view store.ScanViewProvider
+	if routeHasStagedVisibility(route) || !g.generationRoute(ctx, route) {
+		var err error
+		view, err = leaderScanView(ctx, g.Store)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if view != nil {
+		var rows []*store.KVPair
+		err := view.WithScanView(ctx, func(reader store.ScanView) error {
+			var err error
+			if routeHasStagedVisibility(route) {
+				rows, err = s.scanStagedRows(ctx, reader, route, start, end, limit, ts, reverse)
+			} else {
+				rows, err = scanPageInView(ctx, reader, start, end, limit, ts, reverse)
+			}
+			if err != nil {
+				return err
+			}
+			return collectLocks(rows, reader)
+		})
+		return rows, errors.WithStack(err)
+	}
+
+	rows, err := s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, reverse)
+	if err != nil {
+		return nil, err
+	}
+	return rows, collectLocks(rows, g.Store)
+}
+
+func leaderScanView(ctx context.Context, st store.MVCCStore) (store.ScanViewProvider, error) {
+	if view, ok := st.(store.ScanViewProvider); ok {
+		return view, nil
+	}
+	protected, err := CommitTSFenceEnabled(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	if protected {
+		return nil, errors.Wrap(store.ErrNotSupported, "protected scan requires a store read view")
+	}
+	return nil, nil
+}
+
+func scanPageInView(ctx context.Context, reader store.ScanView, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
+	if reverse {
+		rows, err := reader.ScanReverseAt(ctx, start, end, limit, ts, reverseKeyRowsOnly(ctx))
+		return rows, errors.WithStack(err)
+	}
+	rows, err := reader.ScanAt(ctx, start, end, limit, ts)
+	return rows, errors.WithStack(err)
 }
 
 func (s *ShardStore) scanRouteAtForwardProxyPage(
@@ -4209,17 +4290,52 @@ func (s *ShardStore) scanRouteAtLeaderPhysicalLimit(
 	if g.generationRoute(ctx, route) {
 		return nil, false, store.ErrNotSupported
 	}
-	kvs, limitReached, err := scanLocalPhysicalLimit(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
-	if err != nil {
-		return nil, limitReached, errors.WithStack(err)
-	}
-	lockStart, lockEnd := scanLockBoundsForKVsDirection(kvs, start, end, visibleLimit, reverse)
-	lockKVs, err := scanTxnLockRangeAt(ctx, g, lockStart, lockEnd, ts, visibleLimit)
+	kvs, lockKVs, limitReached, err := readLeaderPhysicalPage(ctx, g.Store, start, end, visibleLimit, physicalLimit, ts, reverse)
 	if err != nil {
 		return nil, limitReached, err
 	}
 	resolved, err := s.resolveScanLocks(ctx, g, route, kvs, lockKVs, ts)
-	return resolved, limitReached, err
+	if err != nil {
+		return nil, limitReached, err
+	}
+	return sortAndLimitScanResults(resolved, visibleLimit, reverse), limitReached, nil
+}
+
+func readLeaderPhysicalPage(
+	ctx context.Context,
+	st store.MVCCStore,
+	start, end []byte,
+	visibleLimit, physicalLimit int,
+	ts uint64,
+	reverse bool,
+) (rows, locks []*store.KVPair, limitReached bool, err error) {
+	view, err := leaderScanView(ctx, st)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	collectLocks := func(reader store.ScanReader) error {
+		lockStart, lockEnd := scanLockBoundsForKVsDirection(rows, start, end, visibleLimit, reverse)
+		locks, err = scanTxnLockRangeFrom(ctx, reader, lockStart, lockEnd, ts, visibleLimit)
+		return err
+	}
+	if view != nil {
+		err = view.WithScanView(ctx, func(reader store.ScanView) error {
+			var readErr error
+			rows, limitReached, readErr = reader.ScanPhysicalAt(ctx, start, end, visibleLimit, physicalLimit, ts, reverse)
+			if readErr != nil {
+				return errors.WithStack(readErr)
+			}
+			return collectLocks(reader)
+		})
+		return rows, locks, limitReached, errors.WithStack(err)
+	}
+
+	rows, limitReached, err = scanLocalPhysicalLimit(ctx, st, start, end, visibleLimit, physicalLimit, ts, reverse)
+	if err != nil {
+		return nil, nil, limitReached, err
+	}
+	err = collectLocks(st)
+	return rows, locks, limitReached, err
 }
 
 func (s *ShardStore) scanRouteAtLeader(
@@ -4237,12 +4353,7 @@ func (s *ShardStore) scanRouteAtLeader(
 	if err != nil {
 		return nil, err
 	}
-	kvs, err := s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, reverse)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	lockStart, lockEnd := scanLockBoundsForKVsDirection(kvs, start, end, limit, reverse)
-	lockKVs, err := scanTxnLockRangeAt(ctx, g, lockStart, lockEnd, ts, limit)
+	kvs, lockKVs, err := s.readLeaderUnfilteredPage(ctx, g, route, start, end, limit, ts, reverse)
 	if err != nil {
 		return nil, err
 	}
@@ -4267,12 +4378,25 @@ func (s *ShardStore) scanRouteWithStagedVisibility(
 	if err := ensureReadTSRetained(g.Store, ts); err != nil {
 		return nil, err
 	}
+	return s.scanStagedRows(ctx, g.Store, route, start, end, limit, ts, reverse)
+}
+
+type versionExporter interface {
+	ExportVersions(context.Context, store.ExportVersionsOptions) (store.ExportVersionsResult, error)
+}
+
+type stagedScanReader interface {
+	store.ScanReader
+	versionExporter
+}
+
+func (s *ShardStore) scanStagedRows(ctx context.Context, reader stagedScanReader, route distribution.Route, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
 	out := make([]*store.KVPair, 0, scanResultInitialCapacity(limit))
 	scanStart := bytes.Clone(start)
 	scanEnd := bytes.Clone(end)
 	for len(out) < limit {
 		remaining := limit - len(out)
-		kvs, boundary, hasMore, err := s.scanRouteWithStagedVisibilityPage(ctx, g, route, scanStart, scanEnd, remaining, ts, reverse)
+		kvs, boundary, hasMore, err := s.scanRouteWithStagedVisibilityPage(ctx, reader, route, scanStart, scanEnd, remaining, ts, reverse)
 		if err != nil {
 			return nil, err
 		}
@@ -4295,7 +4419,7 @@ func (s *ShardStore) scanRouteWithStagedVisibility(
 
 func (s *ShardStore) scanRouteWithStagedVisibilityPage(
 	ctx context.Context,
-	g *ShardGroup,
+	reader stagedScanReader,
 	route distribution.Route,
 	start []byte,
 	end []byte,
@@ -4310,15 +4434,15 @@ func (s *ShardStore) scanRouteWithStagedVisibilityPage(
 		// promotion only moves rows staged -> live, so reading the shrinking
 		// side first keeps a key that is mid-promotion visible to one of the
 		// two scans.
-		stagedKVs, err := scanVisibleCandidates(ctx, g.Store, stagedStart, stagedEnd, window, ts, reverse)
+		stagedKVs, err := scanVisibleCandidates(ctx, reader, stagedStart, stagedEnd, window, ts, reverse)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		liveKVs, err := scanVisibleCandidates(ctx, g.Store, start, end, window, ts, reverse)
+		liveKVs, err := scanVisibleCandidates(ctx, reader, start, end, window, ts, reverse)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		versions, err := s.latestStagedVisibilityCandidates(ctx, g.Store, route, liveKVs, stagedKVs, ts)
+		versions, err := s.latestStagedVisibilityCandidates(ctx, reader, route, liveKVs, stagedKVs, ts)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -4498,12 +4622,19 @@ func nextStagedVisibilityCandidateWindow(window int) int {
 // candidate count, which the caller already bounds.
 const stagedVisibilityCandidateScanBudget = 1 << 20
 
-func scanVisibleCandidates(ctx context.Context, st store.MVCCStore, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
+func scanVisibleCandidates(ctx context.Context, st stagedScanReader, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
 	if limit <= 0 {
 		return []*store.KVPair{}, nil
 	}
 	if reverse {
-		return localReverseScanRows(ctx, st, start, end, limit, ts)
+		if view, ok := st.(store.ScanView); ok {
+			return scanPageInView(ctx, view, start, end, limit, ts, true)
+		}
+		backend, ok := st.(store.MVCCStore)
+		if !ok {
+			return nil, store.ErrNotSupported
+		}
+		return localReverseScanRows(ctx, backend, start, end, limit, ts)
 	}
 	kvs, err := st.ScanAt(ctx, start, end, limit, ts)
 	return kvs, errors.WithStack(err)
@@ -4511,7 +4642,7 @@ func scanVisibleCandidates(ctx context.Context, st store.MVCCStore, start, end [
 
 func (s *ShardStore) latestStagedVisibilityCandidates(
 	ctx context.Context,
-	st store.MVCCStore,
+	st versionExporter,
 	route distribution.Route,
 	liveKVs []*store.KVPair,
 	stagedKVs []*store.KVPair,
@@ -4546,7 +4677,7 @@ func (s *ShardStore) latestStagedVisibilityCandidates(
 	return out, nil
 }
 
-func latestCandidateVersionsAt(ctx context.Context, st store.MVCCStore, keys [][]byte, ts uint64) (map[string]store.MVCCVersion, error) {
+func latestCandidateVersionsAt(ctx context.Context, st versionExporter, keys [][]byte, ts uint64) (map[string]store.MVCCVersion, error) {
 	if len(keys) == 0 {
 		return map[string]store.MVCCVersion{}, nil
 	}
@@ -4603,7 +4734,7 @@ func latestCandidateVersionsAt(ctx context.Context, st store.MVCCStore, keys [][
 // export did not reach, one exact-key probe each.
 func probeRemainingCandidateVersionsAt(
 	ctx context.Context,
-	st store.MVCCStore,
+	st versionExporter,
 	sortedKeys [][]byte,
 	out map[string]store.MVCCVersion,
 	ts uint64,
@@ -4704,13 +4835,14 @@ func (s *ShardStore) scanRouteAtLeaderRouteFilter(
 	routeStart []byte,
 	routeEnd []byte,
 ) ([]*store.KVPair, []*store.KVPair, error) {
-	kvs, err := s.scanVisibleRoute(ctx, g, route, start, end, limit, ts, reverse)
-	if err != nil {
-		return nil, nil, errors.WithStack(err)
-	}
-	filteredKVs := filterRouteScanKVs(kvs, routeStart, routeEnd)
-	lockStart, lockEnd := scanRouteFilteredLockBounds(kvs, filteredKVs, start, end, limit, visibleLimit, reverse)
-	lockKVs, err := scanTxnLockRangeAtWithRouteFilter(ctx, g, lockStart, lockEnd, ts, visibleLimit, routeStart, routeEnd)
+	var filteredKVs, lockKVs []*store.KVPair
+	kvs, err := s.readLeaderScanPage(ctx, g, route, start, end, limit, ts, reverse, func(rows []*store.KVPair, reader store.ScanReader) error {
+		filteredKVs = filterRouteScanKVs(rows, routeStart, routeEnd)
+		lockStart, lockEnd := scanRouteFilteredLockBounds(rows, filteredKVs, start, end, limit, visibleLimit, reverse)
+		var err error
+		lockKVs, err = scanTxnLockRangeFromWithRouteFilter(ctx, reader, lockStart, lockEnd, ts, visibleLimit, routeStart, routeEnd)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -4823,6 +4955,10 @@ func mergeAndTrimScanResults(out, kvs []*store.KVPair, limit int, reverse, dedup
 	} else {
 		out = append(out, kvs...)
 	}
+	return sortAndLimitScanResults(out, limit, reverse)
+}
+
+func sortAndLimitScanResults(out []*store.KVPair, limit int, reverse bool) []*store.KVPair {
 	sort.Slice(out, func(i, j int) bool {
 		cmp := bytes.Compare(out[i].Key, out[j].Key)
 		if reverse {
@@ -5273,12 +5409,21 @@ func (s *ShardStore) localLatestCommitTS(ctx context.Context, g *ShardGroup, rou
 		return 0, false, err
 	}
 	if g.generationRoute(ctx, route) {
-		return g.generationCommit(ctx, route, key, math.MaxUint64)
+		binding, metadata, err := g.generationFor(ctx, route, key, nextScanCursor(key))
+		if err != nil {
+			return 0, false, err
+		}
+		ts, exists, err := binding.LatestConflictCommitTS(ctx, metadata, key)
+		return ts, exists, errors.WithStack(err)
 	}
 	if !routeHasStagedVisibility(route) {
 		liveTS, liveExists, err := g.Store.LatestCommitTS(ctx, key)
 		return liveTS, liveExists, errors.WithStack(err)
 	}
+	return latestStagedCommitTS(ctx, g, route, key)
+}
+
+func latestStagedCommitTS(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte) (uint64, bool, error) {
 	// Staged before live: same promotion ordering as every other pair of
 	// probes across the two namespaces.
 	stagedTS, stagedExists, err := g.Store.LatestCommitTS(ctx, distribution.MigrationStagedDataKey(route.MigrationJobID, key))
@@ -5622,28 +5767,21 @@ func txnUserKeyFromLockKey(lockKey []byte) ([]byte, bool) {
 	return bytes.Clone(lockKey[len(txnLockPrefix):]), true
 }
 
-func scanTxnLockRangeAt(ctx context.Context, g *ShardGroup, start []byte, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {
-	if g == nil || g.Store == nil {
-		return []*store.KVPair{}, nil
-	}
-
+func scanTxnLockRangeFrom(ctx context.Context, reader store.ScanReader, start, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {
 	lockStart, lockEnd := txnLockScanBounds(start, end)
-	return scanTxnLockPagesAt(ctx, g.Store, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit))
+	return scanTxnLockPagesAt(ctx, reader, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit))
 }
 
-func scanTxnLockRangeAtWithRouteFilter(ctx context.Context, g *ShardGroup, start []byte, end []byte, ts uint64, limit int, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	if g == nil || g.Store == nil {
-		return []*store.KVPair{}, nil
-	}
+func scanTxnLockRangeFromWithRouteFilter(ctx context.Context, reader store.ScanReader, start []byte, end []byte, ts uint64, limit int, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
 	if !routeScanBoundsPresent(routeStart, routeEnd) {
-		return scanTxnLockRangeAt(ctx, g, start, end, ts, limit)
+		return scanTxnLockRangeFrom(ctx, reader, start, end, ts, limit)
 	}
 
 	lockStart, lockEnd := txnLockScanBounds(start, end)
-	return scanTxnLockPagesAtWithRouteFilter(ctx, g.Store, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit), routeStart, routeEnd)
+	return scanTxnLockPagesAtWithRouteFilter(ctx, reader, lockStart, lockEnd, ts, boundedTxnLockScanLimit(limit), routeStart, routeEnd)
 }
 
-func scanTxnLockPagesAt(ctx context.Context, st store.MVCCStore, start []byte, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {
+func scanTxnLockPagesAt(ctx context.Context, st store.ScanReader, start []byte, end []byte, ts uint64, limit int) ([]*store.KVPair, error) {
 	out := make([]*store.KVPair, 0, min(limit, lockPageLimit))
 	cursor := start
 	for {
@@ -5652,20 +5790,17 @@ func scanTxnLockPagesAt(ctx context.Context, st store.MVCCStore, start []byte, e
 			return nil, err
 		}
 		out = append(out, lockKVs...)
-		if len(out) >= limit && !done {
+		if len(out) > limit {
 			return nil, errors.Wrapf(ErrTxnLocked, "scan lock budget exceeded for range [%q,%q)", string(start), string(end))
 		}
 		if done {
-			if len(out) > limit {
-				out = out[:limit]
-			}
 			return out, nil
 		}
 		cursor = nextCursor
 	}
 }
 
-func scanTxnLockPagesAtWithRouteFilter(ctx context.Context, st store.MVCCStore, start []byte, end []byte, ts uint64, limit int, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
+func scanTxnLockPagesAtWithRouteFilter(ctx context.Context, st store.ScanReader, start []byte, end []byte, ts uint64, limit int, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
 	out := make([]*store.KVPair, 0, min(limit, lockPageLimit))
 	cursor := start
 	scanned := 0
@@ -5720,7 +5855,7 @@ func boundedTxnLockScanLimit(limit int) int {
 	return limit
 }
 
-func scanTxnLockPageAt(ctx context.Context, st store.MVCCStore, start []byte, end []byte, ts uint64) ([]*store.KVPair, []byte, bool, error) {
+func scanTxnLockPageAt(ctx context.Context, st store.ScanReader, start []byte, end []byte, ts uint64) ([]*store.KVPair, []byte, bool, error) {
 	lockKVs, err := st.ScanAt(ctx, start, end, lockPageLimit, ts)
 	if err != nil {
 		return nil, nil, false, errors.WithStack(err)
@@ -6814,7 +6949,13 @@ func (s *ShardStore) AuthoritativeGroupCommittedTimestampFloor(ctx context.Conte
 	if s == nil || groupID == 0 {
 		return 0, errors.WithStack(ErrTSOCommitFloorUnavailable)
 	}
-	return s.authoritativeGroupLastCommitTS(ctx, groupID, s.groups[groupID])
+	group := s.groups[groupID]
+	if engineForGroup(group) == nil {
+		return s.authoritativeGroupLastCommitTS(ctx, groupID, group)
+	}
+	return admittedOperation(ctx, s.operationAdmission, groupID, AdmissionData, func(owned context.Context) (uint64, error) {
+		return s.authoritativeGroupLastCommitTS(owned, groupID, group)
+	})
 }
 
 func (s *ShardStore) parallelCommittedTimestampFloor(ctx context.Context, ids []uint64) (uint64, error) {

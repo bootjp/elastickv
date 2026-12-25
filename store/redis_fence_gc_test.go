@@ -580,3 +580,34 @@ func TestRedisFenceGCPreservesReplacementAndLegacyValue(t *testing.T) {
 	_, err = st.GetAt(ctx, legacy, 3)
 	require.NoError(t, err)
 }
+
+func TestInheritedRedisFenceFloorIsVirtualAndAtomic(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	fence := []byte(RedisFencePrefixes()[2] + "key")
+	const floor = 80
+	require.ErrorIs(t, st.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		require.NoError(t, st.StageInheritedRedisFenceFloor(tx, floor))
+		return ErrMigrationOwnership
+	}), ErrMigrationOwnership)
+	require.Zero(t, st.LastCommitTS())
+	_, exists, err := st.LatestCommitTS(ctx, fence)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	require.NoError(t, st.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return st.StageInheritedRedisFenceFloor(tx, floor)
+	}))
+	require.EqualValues(t, floor, st.LastCommitTS())
+	latest, exists, err := st.LatestCommitTS(ctx, fence)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.EqualValues(t, floor, latest)
+	exists, err = st.CommittedVersionAt(ctx, fence, floor)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	_, exists, err = st.LatestCommitTS(ctx, []byte("ordinary-key"))
+	require.NoError(t, err)
+	require.False(t, exists)
+}

@@ -188,7 +188,7 @@ func TestCommitTSFenceActivationPersists(t *testing.T) {
 
 	reopened, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
 	require.True(t, ok)
-	require.True(t, reopened.commitTSFenceEnabled.Load())
+	require.True(t, reopened.hasCommitTSFence())
 	require.NoError(t, applyFSMRequest(t, reopened, rawPut(20, "a", "x")))
 	require.ErrorIs(t, applyFSMRequest(t, reopened, rawPut(10, "b", "late")), store.ErrWriteConflict)
 }
@@ -200,7 +200,7 @@ func TestCommitTSFenceActivationRejectsPayload(t *testing.T) {
 	respErr, ok := resp.(error)
 	require.True(t, ok)
 	require.ErrorIs(t, respErr, ErrInvalidCommitTSFenceActivation)
-	require.False(t, fsm.commitTSFenceEnabled.Load())
+	require.False(t, fsm.hasCommitTSFence())
 }
 
 // A replica that cannot persist the activation halts rather than skip it.
@@ -213,7 +213,7 @@ func TestCommitTSFenceActivationHaltsOnPersistFailure(t *testing.T) {
 	require.True(t, ok)
 
 	require.Error(t, haltApplyOf(fsm.Apply(EncodeCommitTSFenceActivation())))
-	require.False(t, fsm.commitTSFenceEnabled.Load())
+	require.False(t, fsm.hasCommitTSFence())
 }
 
 // The leader of a group proposes the activation when the coordinator is
@@ -242,8 +242,19 @@ func TestShardedCoordinatorActivatesCommitTSFence(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 
 	coord.activateCommitTSFences(ctx)
-	_, done := coord.commitTSFenceActiveGroups.Load(uint64(1))
+	version, done := coord.commitTSFenceActiveGroups.Load(uint64(1))
 	require.True(t, done, "an activated group is remembered")
+	require.Equal(t, originalCommitTSFenceVersion, version)
+
+	coord.WithPrefixCommitTSFenceActivation()
+	coord.activateCommitTSFences(ctx)
+	active, err := PrefixCommitTSFenceEnabled(ctx, st)
+	require.NoError(t, err)
+	require.True(t, active, "the original cached version must not prevent the upgrade")
+	coord.activateCommitTSFences(ctx)
+	version, done = coord.commitTSFenceActiveGroups.Load(uint64(1))
+	require.True(t, done)
+	require.Equal(t, prefixCommitTSFenceVersion, version)
 }
 
 func TestShardedCoordinatorCommitTSFenceWaitsForReadinessAndAdmission(t *testing.T) {
@@ -383,5 +394,99 @@ func TestRunHLCLeaseRenewalJoinsCommitTSFenceActivation(t *testing.T) {
 	case <-returned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunHLCLeaseRenewal did not return after the activation pass finished")
+	}
+}
+
+func TestPrefixCommitFenceUpgradePreservesHistoricalApply(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fsm, st := newCommitTSFenceFSM(t)
+	activateCommitTSFence(t, fsm)
+	require.NoError(t, applyFSMRequest(t, fsm, rawPut(10, "old/item", "old")))
+	require.NoError(t, applyFSMRequest(t, fsm, rawPut(11, "new/item", "new")))
+	require.Nil(t, fsm.Apply(EncodeWatermarkAdvance(30)))
+
+	deletePrefix := func(ts uint64, prefix string) *pb.Request {
+		return &pb.Request{Ts: ts, Mutations: []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: []byte(prefix)}}}
+	}
+	// Legacy logs could contain a late prefix deletion after activation.
+	require.NoError(t, applyFSMRequest(t, fsm, deletePrefix(20, "old/")))
+	_, err := st.GetAt(ctx, []byte("old/item"), 30)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+
+	require.Nil(t, fsm.Apply([]byte{raftEncodeCommitTSFenceActivation, 2}))
+	require.Equal(t, uint64(30), st.LastCommitTS())
+	reopened, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	// A repeated legacy activation cannot downgrade the stronger fence.
+	activateCommitTSFence(t, reopened)
+	require.ErrorIs(t, applyFSMRequest(t, reopened, deletePrefix(21, "new/")), store.ErrWriteConflict)
+	require.ErrorIs(t, applyFSMRequest(t, reopened, deletePrefix(30, "new/")), store.ErrWriteConflict)
+	value, err := st.GetAt(ctx, []byte("new/item"), 30)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(value))
+
+	require.NoError(t, applyFSMRequest(t, reopened, deletePrefix(31, "new/")))
+	_, err = st.GetAt(ctx, []byte("new/item"), 31)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+}
+
+func TestPrefixCommitFenceUpgradeAtSameWatermarkReopens(t *testing.T) {
+	t.Parallel()
+	path := t.TempDir()
+	st, err := store.NewPebbleStore(path)
+	require.NoError(t, err)
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	fsm.SetApplyIndex(1)
+	activateCommitTSFence(t, fsm)
+	ts := st.LastCommitTS()
+	fsm.SetApplyIndex(2)
+	require.Nil(t, fsm.Apply(EncodePrefixCommitTSFenceActivation()))
+	require.Equal(t, ts, st.LastCommitTS())
+	require.NoError(t, st.Close())
+
+	reopened, err := store.NewPebbleStore(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	fsm, ok = NewKvFSMWithHLC(reopened, NewHLC()).(*kvFSM)
+	require.True(t, ok)
+	fsm.SetApplyIndex(3)
+	activateCommitTSFence(t, fsm)
+	require.Equal(t, prefixCommitTSFenceVersion, fsm.commitTSFenceVersion.Load())
+	require.Equal(t, ts, reopened.LastCommitTS())
+	require.ErrorIs(t, applyFSMRequest(t, fsm, &pb.Request{
+		Ts: ts, Mutations: []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: []byte("unused/")}},
+	}), store.ErrWriteConflict)
+}
+
+func TestPrefixCommitFenceUsesRawBatchWatermark(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		wrap func(store.MVCCStore) store.MVCCStore
+	}{
+		{name: "staged", wrap: func(st store.MVCCStore) store.MVCCStore { return st }},
+		{name: "sequential", wrap: func(st store.MVCCStore) store.MVCCStore { return struct{ store.MVCCStore }{st} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := store.NewMVCCStore()
+			fsm, ok := NewKvFSMWithHLC(tc.wrap(st), NewHLC()).(*kvFSM)
+			require.True(t, ok)
+			require.NoError(t, applyFSMRequest(t, fsm, rawPut(30, "prefix/item", "before")))
+			require.Nil(t, fsm.Apply(EncodePrefixCommitTSFenceActivation()))
+			payload, err := marshalRaftCommand([]*pb.Request{
+				rawPut(40, "other/item", "after"),
+				{Ts: 35, Mutations: []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: []byte("prefix/")}}},
+			})
+			require.NoError(t, err)
+			require.Nil(t, fsm.Apply(payload))
+			_, err = st.GetAt(t.Context(), []byte("prefix/item"), 40)
+			require.ErrorIs(t, err, store.ErrKeyNotFound)
+			value, err := st.GetAt(t.Context(), []byte("other/item"), 40)
+			require.NoError(t, err)
+			require.Equal(t, "after", string(value))
+		})
 	}
 }

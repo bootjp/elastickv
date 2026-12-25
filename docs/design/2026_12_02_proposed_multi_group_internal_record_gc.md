@@ -71,6 +71,11 @@ The first implementation review should settle where the authoritative incarnatio
 
 ## Jepsen regression
 
-Run `bash scripts/jepsen-redis-gc.sh single` or `bash scripts/jepsen-redis-gc.sh multi` from the repository root on an isolated machine with Java 21 and Leiningen. Both cases use three replicas, check Redis list-append histories for strict serializability, require a recorded leader transfer, and verify successful write transactions and physical fence reclamation for both key prefixes. The multi-group case creates a Redis fence through `EXEC` before splitting, migrates its key into group 2, and requires physical reclamation of that exact key in group 2. The sustained append workload runs on the retained catalog-group range because public Redis requests on the other group encountered read-scope rejections in testing. The Go Raft acceptance test covers stale requests on the destination after cutover.
+Run `bash scripts/jepsen-redis-gc.sh single` or `bash scripts/jepsen-redis-gc.sh multi` from the repository root on an isolated machine with Java 21 and Leiningen. Both cases use three replicas, check Redis list-append histories for strict serializability, require a recorded leader transfer, and verify successful write transactions and physical fence reclamation for both key prefixes. The legacy multi-group case creates a Redis fence through `EXEC` before splitting and requires physical reclamation of that fence on group 2. Its sustained load uses two prefixes in the retained range. This verifies destination reclamation of migrated fences and continued traffic on the retained owner.
+
+`TestSplitMigrationThreeNodeTwoGroupAcceptance` covers legacy migration and
+checks the Redis admission boundary after cutover. Protected post-split
+Redis acceptance and destination load are tracked in
+[Protected snapshots for Redis range migration](2026_12_24_proposed_protected_redis_snapshot_fence.md).
 
 The runner builds a test-only overlay with an eight-second MVCC retention window and records physical deletions after the Pebble batch commits. The CI matrix archives the Jepsen history and server logs for each topology.

@@ -1,9 +1,11 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -115,6 +117,88 @@ func (s *ShardStore) readGenerationPoint(ctx context.Context, g *ShardGroup, rou
 		return store.VersionedValue{}, errors.WithStack(ErrRouteCutoverPending)
 	}
 	return record, err
+}
+
+// A promoted export can answer a miss for a physical compatibility key
+// that was on its own source. Other legacy groups were outside that export.
+func (s *ShardStore) generationProvesSourcePointAbsent(ctx context.Context, owner, source distribution.Route, key []byte, ts, version uint64) (bool, error) {
+	if !generationSourceFallbackEligible(owner, source, key, ts, version) {
+		return false, nil
+	}
+	if s.ReadRouteVersion() != version {
+		return false, errors.WithStack(ErrRouteCutoverPending)
+	}
+	g, _ := s.groupForID(owner.GroupID)
+	binding, meta, err := generationSourcePointBinding(ctx, g, owner, source.GroupID, key)
+	if err != nil || meta == nil {
+		return false, err
+	}
+	absent, err := s.readGenerationPointAbsence(ctx, g, owner, binding, meta, key, ts)
+	if absent && s.ReadRouteVersion() != version {
+		return false, errors.WithStack(ErrRouteCutoverPending)
+	}
+	return absent, err
+}
+
+func (s *ShardStore) readGenerationPointAbsence(ctx context.Context, g *ShardGroup, owner distribution.Route,
+	binding store.GenerationBinding, meta store.RaftControlMetadataStore, key []byte, ts uint64,
+) (bool, error) {
+	engine := engineForGroup(g)
+	fence, ready := leaseReadFenceStart(engine)
+	if !ready || !fence.present || !generationPointReadReady(ctx, g, engine) {
+		return false, nil
+	}
+	if err := s.verifyTargetReadinessForRange(ctx, g, owner, key, nextScanCursor(key)); err != nil {
+		return false, err
+	}
+	absent, err := binding.PointAbsent(ctx, meta, key, ts)
+	return absent && leaseReadFenceValid(engine, fence), errors.WithStack(err)
+}
+
+func generationPointReadReady(ctx context.Context, g *ShardGroup, engine raftengine.Engine) bool {
+	if isLeaderEngine(engine) {
+		return isLinearizableRaftLeader(ctx, engine)
+	}
+	// A destination follower must apply the leader's read barrier before
+	// opening its local generation. A remote miss alone is not proof.
+	return g.leaderRead != nil && waitForAppliedLeaseRead(ctx, g)
+}
+
+func generationSourceFallbackEligible(owner, source distribution.Route, key []byte, ts, version uint64) bool {
+	legacyKey := legacyPointRouteKey(key)
+	return legacyKey != nil && !isTxnInternalKey(key) && source.GroupID != owner.GroupID &&
+		validLegacyAbsenceSnapshot(ts, version) && legacyAbsenceOwnerAt(owner, ts) &&
+		routeContainsKey(source, legacyKey)
+}
+
+// Select a binding before requesting a read barrier. The binding's reader
+// revalidates the seal and current ownership after the barrier has applied.
+func generationSourcePointBinding(ctx context.Context, g *ShardGroup, owner distribution.Route, source uint64, key []byte) (store.GenerationBinding, store.RaftControlMetadataStore, error) {
+	if g == nil || g.Store == nil || !g.generationRoute(ctx, owner) {
+		return store.GenerationBinding{}, nil, nil
+	}
+	binding, meta, err := g.generationFor(ctx, owner, key, nextScanCursor(key))
+	if err != nil {
+		return store.GenerationBinding{}, nil, err
+	}
+	if !generationExportCoversSourcePoint(binding, owner, source, key) {
+		return store.GenerationBinding{}, nil, nil
+	}
+	return binding, meta, nil
+}
+
+func generationExportCoversSourcePoint(binding store.GenerationBinding, owner distribution.Route, sourceGroup uint64, key []byte) bool {
+	projection := binding.Authority.Projection
+	if projection == nil || projection.Header == nil || projection.SelectKey == nil {
+		return false
+	}
+	header := projection.Header
+	if header.SourceGroupID != sourceGroup || header.TargetGroupID != owner.GroupID ||
+		!bytes.Equal(header.RouteStart, owner.Start) || !bytes.Equal(header.RouteEnd, owner.End) {
+		return false
+	}
+	covered, err := projection.SelectKey(key)
+	return err == nil && covered
 }
 
 func sameGroupLegacyGenerationRoute(route distribution.Route, resolved [][]distribution.Route) (distribution.Route, bool) {

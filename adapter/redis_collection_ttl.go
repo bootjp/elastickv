@@ -51,6 +51,16 @@ func (r *RedisServer) collectionTTLAt(ctx context.Context, userKey []byte, readT
 	return r.streamInlineTTLAt(ctx, userKey, readTS)
 }
 
+// listTTLAt reads the TTL of a key already classified as a list. The
+// compatibility index can still hold the TTL of a list with only deltas.
+func (r *RedisServer) listTTLAt(ctx context.Context, key []byte, readTS uint64) (*time.Time, error) {
+	ttl, found, err := r.listInlineTTLAt(ctx, key, readTS)
+	if err != nil || found || r.disableLegacyTTLReadFallback {
+		return ttl, err
+	}
+	return r.legacyIndexTTLAt(ctx, key, readTS)
+}
+
 func (r *RedisServer) listInlineTTLAt(ctx context.Context, userKey []byte, readTS uint64) (*time.Time, bool, error) {
 	raw, err := requestGetAt(ctx, r.store, store.ListMetaKey(userKey), readTS)
 	if err != nil {

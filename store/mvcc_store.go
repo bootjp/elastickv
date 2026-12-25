@@ -501,6 +501,10 @@ func (s *mvccStore) ScanAt(ctx context.Context, start []byte, end []byte, limit 
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.scanAtReadLocked(ctx, start, end, limit, ts)
+}
+
+func (s *mvccStore) scanAtReadLocked(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -529,6 +533,10 @@ func (s *mvccStore) ScanAtPhysicalLimit(ctx context.Context, start []byte, end [
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.scanAtPhysicalLimitReadLocked(ctx, start, end, visibleLimit, physicalLimit, ts)
+}
+
+func (s *mvccStore) scanAtPhysicalLimitReadLocked(ctx context.Context, start, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}
@@ -556,6 +564,10 @@ func (s *mvccStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, li
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.scanKeysAtReadLocked(ctx, start, end, limit, ts)
+}
+
+func (s *mvccStore) scanKeysAtReadLocked(ctx context.Context, start, end []byte, limit int, ts uint64) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -602,6 +614,10 @@ func (s *mvccStore) reverseScanAt(ctx context.Context, start, end []byte, limit 
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.reverseScanAtReadLocked(ctx, start, end, limit, ts, keysOnly)
+}
+
+func (s *mvccStore) reverseScanAtReadLocked(ctx context.Context, start, end []byte, limit int, ts uint64, keysOnly bool) ([]*KVPair, error) {
 	if readTSCompacted(ts, s.minRetainedTS) {
 		return nil, ErrReadTSCompacted
 	}
@@ -631,6 +647,10 @@ func (s *mvccStore) ReverseScanAtPhysicalLimit(ctx context.Context, start []byte
 	}
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
+	return s.reverseScanAtPhysicalLimitReadLocked(ctx, start, end, visibleLimit, physicalLimit, ts)
+}
+
+func (s *mvccStore) reverseScanAtPhysicalLimitReadLocked(ctx context.Context, start, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}

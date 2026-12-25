@@ -39,6 +39,13 @@ func migrationRequestAdmissionContext(ctx context.Context, localStore store.MVCC
 		return ctx, err
 	}
 	f.migrationConfigurationIndex.Store(index)
+	if isTxnResolution(req) {
+		version, err := readCommitTSFenceVersion(ctx, localStore)
+		if err != nil {
+			return ctx, errors.WithStack(errors.Mark(err, errTargetReadinessUnproven))
+		}
+		f.commitTSFenceVersion.Store(version)
+	}
 	return f.withMigrationOwnershipEvidence(context.WithValue(ctx, generationDataFrameKey{}, true), req)
 }
 
@@ -78,6 +85,14 @@ func (f *kvFSM) withMigrationOwnershipEvidence(ctx context.Context, req *pb.Requ
 	if err != nil {
 		return ctx, err
 	}
+	ctx, err = f.withPromotionSafeResolution(ctx, req, view)
+	if err != nil {
+		return ctx, err
+	}
+	return f.withMigrationFootprintEvidence(ctx, req, view, ranges)
+}
+
+func (f *kvFSM) withMigrationFootprintEvidence(ctx context.Context, req *pb.Request, view store.MigrationServingState, ranges []migrationApplyRange) (context.Context, error) {
 	if !migrationApplyIntersects(view, ranges) {
 		return f.withAppliedCatalogForReplay(ctx, req)
 	}
@@ -248,7 +263,7 @@ func migrationTargetOwnershipMatches(proof store.MigrationOwnershipState, guard 
 }
 
 func (f *kvFSM) matchesMigrationResolution(ctx context.Context, req *pb.Request) (bool, error) {
-	if !req.GetIsTxn() || (req.GetPhase() != pb.Phase_COMMIT && req.GetPhase() != pb.Phase_ABORT) {
+	if !isTxnResolution(req) {
 		return false, nil
 	}
 	meta, mutations, err := extractTxnMeta(req.GetMutations())
@@ -278,7 +293,7 @@ func (f *kvFSM) migrationResolutionMutationsMatch(ctx context.Context, req *pb.R
 }
 
 func (f *kvFSM) migrationResolutionKeyMatches(ctx context.Context, req *pb.Request, meta TxnMeta, key []byte) (bool, error) {
-	lock, _, _, found, err := f.txnLockForMutationKey(ctx, key, req.GetReadKeys())
+	lock, _, _, found, err := f.txnLockForMutationKey(ctx, key, resolutionReadKeys(ctx, req))
 	if err != nil {
 		return false, errors.WithStack(errors.Mark(err, errTargetReadinessUnproven))
 	}
@@ -296,7 +311,7 @@ func (f *kvFSM) migrationResolutionKeyMatches(ctx context.Context, req *pb.Reque
 }
 
 func (f *kvFSM) migrationMissingResolutionKey(ctx context.Context, req *pb.Request, meta TxnMeta, key []byte) (bool, error) {
-	intentKeys := append([][]byte{txnIntentKey(key)}, stagedVisibilityKeysForReadAlias(req.GetReadKeys(), key, txnIntentKey(key))...)
+	intentKeys := append([][]byte{txnIntentKey(key)}, stagedVisibilityKeysForReadAlias(resolutionReadKeys(ctx, req), key, txnIntentKey(key))...)
 	for _, intentKey := range intentKeys {
 		exists, err := f.store.ExistsAt(ctx, intentKey, ^uint64(0))
 		if err != nil {
@@ -317,7 +332,7 @@ func (f *kvFSM) migrationMissingResolutionKey(ctx context.Context, req *pb.Reque
 func (f *kvFSM) migrationPrimaryTerminalMatches(ctx context.Context, req *pb.Request, meta TxnMeta) (bool, error) {
 	commitTS, committed, err := f.txnCommitTS(ctx, meta.PrimaryKey, req.GetTs())
 	if err == nil && !committed {
-		commitTS, committed, err = f.stagedTxnCommitTS(ctx, meta.PrimaryKey, req.GetTs(), req.GetReadKeys())
+		commitTS, committed, err = f.stagedTxnCommitTS(ctx, meta.PrimaryKey, req.GetTs(), resolutionReadKeys(ctx, req))
 	}
 	if err != nil {
 		return false, errors.WithStack(errors.Mark(err, errTargetReadinessUnproven))
@@ -338,7 +353,7 @@ func (f *kvFSM) migrationPrimaryRollbackMatches(ctx context.Context, req *pb.Req
 	key := txnRollbackKey(meta.PrimaryKey, req.GetTs())
 	exists, err := f.store.ExistsAt(ctx, key, ^uint64(0))
 	if err == nil && !exists {
-		exists, err = f.stagedTxnRecordExists(ctx, meta.PrimaryKey, key, req.GetReadKeys())
+		exists, err = f.stagedTxnRecordExists(ctx, meta.PrimaryKey, key, resolutionReadKeys(ctx, req))
 	}
 	if err != nil {
 		return false, errors.WithStack(errors.Mark(err, errTargetReadinessUnproven))

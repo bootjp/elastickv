@@ -189,7 +189,7 @@ func validateBootstrapCatalogPayload(payload []byte) error {
 }
 
 func validateBootstrapDataPayload(payload []byte) error {
-	if bytes.Equal(payload, kv.EncodeCommitTSFenceActivation()) {
+	if bytes.Equal(payload, kv.EncodeCommitTSFenceActivation()) || bytes.Equal(payload, kv.EncodePrefixCommitTSFenceActivation()) {
 		return nil
 	}
 	if _, matched, err := kv.DecodeWatermarkAdvance(payload); matched {
@@ -201,6 +201,10 @@ func validateBootstrapDataPayload(payload []byte) error {
 	if raftengine.IsVersionCASRaftPayload(payload) {
 		return validateBootstrapVersionCASPayload(payload)
 	}
+	return validateBootstrapTaggedPayload(payload)
+}
+
+func validateBootstrapTaggedPayload(payload []byte) error {
 	switch payload[0] {
 	case BootstrapPayloadSingle:
 		return validateBootstrapKVSingle(payload[1:])

@@ -31,7 +31,16 @@ func (s rawDispatchShape) singleRequest() bool {
 // every node runs a binary that understands the activation entry.
 func (c *ShardedCoordinator) WithCommitTSFenceActivation() *ShardedCoordinator {
 	if c != nil {
-		c.commitTSFenceActivation = true
+		c.commitTSFenceActivation = originalCommitTSFenceVersion
+	}
+	return c
+}
+
+// WithPrefixCommitTSFenceActivation selects the version that also fences
+// prefix deletion. Enable it only after upgrading all replicas and learners.
+func (c *ShardedCoordinator) WithPrefixCommitTSFenceActivation() *ShardedCoordinator {
+	if c != nil {
+		c.commitTSFenceActivation = prefixCommitTSFenceVersion
 	}
 	return c
 }
@@ -51,7 +60,7 @@ func (c *ShardedCoordinator) WithCommitTSFenceActivationReady(ready func() bool)
 // it started finishes, or nil when it started none; the caller must wait on
 // it before the group stores the pass reads can be closed.
 func (c *ShardedCoordinator) activateCommitTSFencesAsync(ctx context.Context) <-chan struct{} {
-	if c == nil || !c.commitTSFenceActivation || (c.commitTSFenceActivationReady != nil && !c.commitTSFenceActivationReady()) {
+	if c == nil || c.commitTSFenceActivation == 0 || (c.commitTSFenceActivationReady != nil && !c.commitTSFenceActivationReady()) {
 		return nil
 	}
 	if !c.commitTSFenceActivationInFlight.CompareAndSwap(false, true) {
@@ -86,26 +95,28 @@ func (c *ShardedCoordinator) activateCommitTSFences(ctx context.Context) {
 }
 
 func (c *ShardedCoordinator) activateCommitTSFenceForGroup(ctx context.Context, gid uint64, group *ShardGroup) {
-	if _, done := c.commitTSFenceActiveGroups.Load(gid); done {
+	cached, _ := c.commitTSFenceActiveGroups.Load(gid)
+	if version, ok := cached.(uint32); ok && version >= c.commitTSFenceActivation {
 		return
 	}
 	if group == nil || group.Engine == nil || group.Store == nil || group.Engine.State() != raftengine.StateLeader {
 		return
 	}
-	enabled, err := CommitTSFenceEnabled(ctx, group.Store)
+	version, err := readCommitTSFenceVersion(ctx, group.Store)
 	if err != nil {
 		c.logger().WarnContext(ctx, "commit-ts fence activation: read marker", slog.Uint64("group_id", gid), slog.Any("err", err))
 		return
 	}
-	if enabled {
-		c.commitTSFenceActiveGroups.Store(gid, struct{}{})
+	if version >= c.commitTSFenceActivation {
+		c.commitTSFenceActiveGroups.Store(gid, version)
 		return
 	}
+	payload := c.commitTSFencePayload()
 	pctx, cancel := context.WithTimeout(ctx, hlcRenewalProposalTimeout)
 	// The wrap-aware proposer chain, as for HLC lease entries, so the
 	// entry follows the group's Raft envelope cutover.
 	_, err = admittedOperation(pctx, c.operationAdmission, gid, AdmissionMaintenance, func(owned context.Context) (*raftengine.ProposalResult, error) {
-		return group.Proposer().Propose(owned, EncodeCommitTSFenceActivation())
+		return group.Proposer().Propose(owned, payload)
 	})
 	cancel()
 	if err != nil {
@@ -155,4 +166,11 @@ func (c *ShardedCoordinator) dispatchRawWithFenceRetry(ctx context.Context, reqs
 
 func (c *ShardedCoordinator) retryableRawVersionGCFailure(reqs *OperationGroup[OP], shape rawDispatchShape, err error, attempt int) bool {
 	return attempt < composed1RetryAttempts && c.engine != nil && isolatedMutationFailure(err) && errors.Is(err, ErrComposed1VersionGCd) && shape.singleRequest() && c.canRetryRawVersionGC(reqs)
+}
+
+func (c *ShardedCoordinator) commitTSFencePayload() []byte {
+	if c.commitTSFenceActivation == prefixCommitTSFenceVersion {
+		return EncodePrefixCommitTSFenceActivation()
+	}
+	return EncodeCommitTSFenceActivation()
 }

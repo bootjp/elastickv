@@ -863,6 +863,35 @@ func TestShardStoreScanAt_FiltersTxnInternalKeysWithoutRaft(t *testing.T) {
 	require.Equal(t, []byte("v"), kvs[0].Value)
 }
 
+func TestScanTxnLockPagesAt_RejectsIncompleteResults(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	const lockCount = lockPageLimit + 45
+	start, end := txnLockScanBounds([]byte("list:"), []byte("list;"))
+	for i := range lockCount {
+		key := []byte(fmt.Sprintf("list:%04d", i))
+		require.NoError(t, st.PutAt(ctx, txnLockKey(key), []byte("lock"), 1, 0))
+	}
+
+	for _, limit := range []int{lockPageLimit, lockCount - 1} {
+		kvs, err := scanTxnLockPagesAt(ctx, st, start, end, 1, limit)
+		require.ErrorIs(t, err, ErrTxnLocked)
+		require.Empty(t, kvs)
+	}
+
+	kvs, err := scanTxnLockPagesAt(ctx, st, start, end, 1, lockCount)
+	require.NoError(t, err)
+	require.Len(t, kvs, lockCount)
+
+	kvs, err = scanTxnLockPagesAt(ctx, st, start, txnLockKey([]byte("list:0256")), 1, lockPageLimit)
+	require.NoError(t, err)
+	require.Len(t, kvs, lockPageLimit)
+}
+
 // A route-bound lock scan walks a physical range shared with other logical
 // routes. Locks that the route filter rejects must not consume the conflict
 // budget, or a migrated-range scan fails with ErrTxnLocked without ever seeing

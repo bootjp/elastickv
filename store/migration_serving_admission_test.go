@@ -236,3 +236,51 @@ func TestMigrationServingAdmissionDoesNotHideUnknownAdoptedLegacy(t *testing.T) 
 		require.Equal(t, view, after)
 	})
 }
+
+func TestMigrationServingProbeRejectsReadinessChangedDuringAdmission(t *testing.T) {
+	var applyMu sync.Mutex
+	var metadataMu sync.RWMutex
+	var index migrationServingAdmissionIndex
+	guards := []TargetStagedReadinessState{{JobID: 1}}
+	validating := make(chan struct{})
+	updated := make(chan struct{})
+	go func() {
+		<-validating
+		applyMu.Lock()
+		metadataMu.Lock()
+		guards = upsertTargetStagedReadinessStateCache(guards, TargetStagedReadinessState{JobID: 1, Armed: true})
+		metadataMu.Unlock()
+		applyMu.Unlock()
+		close(updated)
+	}()
+
+	called := false
+	require.False(t, probePublishedMigrationServing(&applyMu, &metadataMu, &index, &guards,
+		func(view MigrationServingState) bool {
+			close(validating)
+			select {
+			case <-updated:
+				return len(view.Readiness) == 1 && !view.Readiness[0].Armed
+			case <-time.After(time.Second):
+				t.Error("store apply blocked while validating migration evidence")
+				return false
+			}
+		}, func() bool {
+			called = true
+			return true
+		}))
+	require.False(t, called)
+	require.True(t, probePublishedMigrationServing(&applyMu, &metadataMu, &index, &guards,
+		func(view MigrationServingState) bool { return len(view.Readiness) == 1 && view.Readiness[0].Armed },
+		func() bool { return true }))
+}
+
+func TestMigrationReadinessClearPreservesPublishedView(t *testing.T) {
+	first := TargetStagedReadinessState{JobID: 1}
+	duplicate := TargetStagedReadinessState{JobID: 1, Armed: true}
+	survivor := TargetStagedReadinessState{JobID: 2}
+	published := []TargetStagedReadinessState{first, duplicate, survivor}
+
+	require.Equal(t, []TargetStagedReadinessState{survivor}, upsertReadinessCacheWithoutJob(published, 1))
+	require.Equal(t, []TargetStagedReadinessState{first, duplicate, survivor}, published)
+}

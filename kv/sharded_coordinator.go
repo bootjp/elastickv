@@ -599,7 +599,7 @@ type ShardedCoordinator struct {
 	// commitTSFenceActivation makes the coordinator propose the raw and
 	// PREPARE apply-order fence activation on groups it leads
 	// (WithCommitTSFenceActivation).
-	commitTSFenceActivation         bool
+	commitTSFenceActivation         uint32
 	commitTSFenceActivationReady    func() bool
 	commitTSFenceActivationInFlight atomic.Bool
 	commitTSFenceActiveGroups       sync.Map

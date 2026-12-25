@@ -40,9 +40,7 @@ func (f *kvFSM) applyRedisFenceMigrationFloor(ctx context.Context, req *pb.Targe
 	case !isRedisFenceTargetHandoff(req):
 		return errors.WithStack(ErrRedisFenceMigrationFloor)
 	}
-	writer, ok := f.store.(interface {
-		StageInheritedRedisFenceFloor(context.Context, uint64) error
-	})
+	writer, ok := f.store.(redisFenceFloorWriter)
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -62,4 +60,8 @@ func (f *kvFSM) verifyRedisFenceSourceReadFence(ctx context.Context, req *pb.Tar
 		return err
 	}
 	return errors.WithStack(ErrRedisFenceMigrationFloor)
+}
+
+type redisFenceFloorWriter interface {
+	StageInheritedRedisFenceFloor(context.Context, uint64) error
 }

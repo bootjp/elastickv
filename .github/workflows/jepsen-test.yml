@@ -502,13 +502,13 @@ jobs:
           done
 
   redis-fence-gc:
-    name: Redis fence GC (${{ matrix.topology }})
+    name: ${{ matrix.topology == 'protected-v4' && 'Protected V4 Redis Jepsen' || format('Redis fence GC ({0})', matrix.topology) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        topology: [single, multi]
+        topology: [single, multi, protected-v4]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -532,13 +532,24 @@ jobs:
           bash scripts/install-leiningen.sh "$RUNNER_TEMP/lein"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Run Redis fence reclamation under Jepsen
+        if: matrix.topology != 'protected-v4'
         env:
           REDIS_GC_LOG_DIR: ${{ runner.temp }}/redis-gc-logs
         run: bash scripts/jepsen-redis-gc.sh "${{ matrix.topology }}"
+      - name: Run Jepsen after protected V4 split with dedicated Phase D
+        if: matrix.topology == 'protected-v4'
+        shell: bash
+        env:
+          ELASTICKV_PROTECTED_V4_JEPSEN: '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/redis-gc-logs"
+          go test -v ./internal/server -run '^TestProtectedV4ProductionSplitAcrossCatalogPeers$' -count=1 | tee "$RUNNER_TEMP/redis-gc-logs/protected-v4.log"
       - name: Archive Jepsen history
         if: always()
+        env:
+          JEPSEN_WORKLOAD: ${{ matrix.topology == 'protected-v4' && 'elastickv-redis-protected-v4' || format('elastickv-redis-fence-gc-{0}', matrix.topology) }}
         run: |
-          bash scripts/archive-jepsen-store.sh "jepsen/store/elastickv-redis-fence-gc-${{ matrix.topology }}" "$RUNNER_TEMP/redis-gc-history.tar.gz"
+          bash scripts/archive-jepsen-store.sh "jepsen/store/$JEPSEN_WORKLOAD" "$RUNNER_TEMP/redis-gc-history.tar.gz"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
