@@ -106,24 +106,24 @@ func (s *ShardStore) hasPromotedScanRoute(ctx context.Context, routes []distribu
 // A promoted route owns a separate stream even when an untouched route uses
 // the same Raft group. Filter the ordinary stream on its logical route too
 // so retained physical rows cannot leak back through that route.
-func (s *ShardStore) scanPromotedNamespace(ctx context.Context, routes []distribution.Route, start, end []byte, limit int, ts uint64, reverse bool, version uint64) ([]*store.KVPair, error) {
-	return s.scanPromotedNamespaceWithOwners(ctx, routes, routes, start, end, limit, ts, reverse, version)
+func (s *ShardStore) scanPromotedNamespace(ctx context.Context, routes []distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
+	return s.scanPromotedNamespaceWithOwners(ctx, routes, routes, opts)
 }
 
-func (s *ShardStore) scanPromotedNamespaceWithOwners(ctx context.Context, routes, owners []distribution.Route, start, end []byte, limit int, ts uint64, reverse bool, version uint64) ([]*store.KVPair, error) {
-	legacyListDelta := isLegacyListDeltaScan(start)
+func (s *ShardStore) scanPromotedNamespaceWithOwners(ctx context.Context, routes, owners []distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
+	legacyListDelta := isLegacyListDeltaScan(opts.start)
 	var out []*store.KVPair
 	for _, route := range routes {
-		ready, err := s.readyPromotedScanRoute(ctx, route, route.Start, route.End, ts)
+		ready, err := s.readyPromotedScanRoute(ctx, route, route.Start, route.End, opts.ts)
 		if err != nil {
 			return nil, err
 		}
-		rows, err := s.scanPromotedNamespaceRoute(ctx, owners, ready, start, end, limit, ts, reverse, version)
+		rows, err := s.scanPromotedNamespaceRoute(ctx, owners, ready, opts)
 		if err != nil {
 			return nil, err
 		}
 		rows = markScanRouteGroup(rows, route.GroupID, legacyListDelta)
-		out = mergeAndTrimScanResults(out, rows, limit, reverse, true, legacyListDelta)
+		out = mergeAndTrimScanResults(out, rows, opts.limit, opts.reverse, true, legacyListDelta)
 	}
 	return out, nil
 }
@@ -132,13 +132,13 @@ func unclampedScanWithoutRouteBounds(clamp bool, start, end []byte) bool {
 	return !clamp && !routeScanBoundsPresent(start, end)
 }
 
-func (s *ShardStore) scanExplicitPromotedRoutes(ctx context.Context, group uint64, start, end []byte, limit int, ts uint64, reverse bool, readVersion uint64) ([]*store.KVPair, bool, error) {
-	if s.engine == nil || explicitGroupResolverOwnedKey(start) || containedS3AuxiliaryScan(start, end) {
+func (s *ShardStore) scanExplicitPromotedRoutes(ctx context.Context, group uint64, opts scanOptions) ([]*store.KVPair, bool, error) {
+	if s.engine == nil || explicitGroupResolverOwnedKey(opts.start) || containedS3AuxiliaryScan(opts.start, opts.end) {
 		return nil, false, nil
 	}
 	// Use the same physical-to-logical mapping as unscoped scans. Selecting
 	// from the start key alone cannot represent mapped multi-route scans.
-	all, _, version := s.routesForScanWithVersion(start, end)
+	all, _, version := s.routesForScanWithVersion(opts.start, opts.end)
 	var routes []distribution.Route
 	for _, route := range all {
 		if route.GroupID == group {
@@ -148,7 +148,7 @@ func (s *ShardStore) scanExplicitPromotedRoutes(ctx context.Context, group uint6
 	if !s.hasPromotedScanRoute(ctx, routes) {
 		return nil, false, nil
 	}
-	rows, err := s.scanPromotedNamespaceWithOwners(ctx, routes, all, start, end, limit, ts, reverse, max(readVersion, version))
+	rows, err := s.scanPromotedNamespaceWithOwners(ctx, routes, all, opts.withRouting(false, version))
 	return rows, true, err
 }
 
@@ -209,13 +209,14 @@ func generationProxyScanBounds(ctx context.Context, group uint64, start, end []b
 	return group, start, end
 }
 
-func (s *ShardStore) scanPromotedNamespaceRoute(ctx context.Context, routes []distribution.Route, route distribution.Route, start, end []byte, limit int, ts uint64, reverse bool, version uint64) ([]*store.KVPair, error) {
-	if s3AuxiliaryScanOverlap(start, end) {
-		return s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx, routes, route, start, end, limit, ts, reverse,
-			true, version, route.Start, route.End, true)
+func (s *ShardStore) scanPromotedNamespaceRoute(ctx context.Context, routes []distribution.Route, route distribution.Route, opts scanOptions) ([]*store.KVPair, error) {
+	if s3AuxiliaryScanOverlap(opts.start, opts.end) {
+		opts.routeStart, opts.routeEnd = route.Start, route.End
+		opts.dedupeByKey = true
+		return s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx, routes, route, true, opts)
 	}
-	return s.scanRouteAtDirectionWithReadFenceRouteFilter(ctx, route, start, end, limit, ts, reverse,
-		true, version, route.Start, route.End)
+	return s.scanRouteAtDirectionWithReadFenceRouteFilter(ctx, route, opts.start, opts.end, opts.limit, opts.ts, opts.reverse,
+		true, opts.routeVersion, route.Start, route.End)
 }
 
 func (g *ShardGroup) scanGenerationRoute(ctx context.Context, route distribution.Route, start, end []byte, limit int, ts uint64, reverse bool) ([]*store.KVPair, error) {
