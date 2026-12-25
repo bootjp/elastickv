@@ -151,28 +151,29 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 	transferV4Leadership(t, ctx, leader.runtime, owner.runtime, owner.identity)
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeShadow))
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeCutover))
-	reserve := func(phaseD bool) uint64 {
-		t.Helper()
-		var floor uint64
-		require.EventuallyWithT(t, func(collect *assert.CollectT) {
-			response := &pb.GetTimestampResponse{}
-			handled, err := peers[1].network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, owner.identity.address,
-				pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-			require.True(collect, handled)
-			require.NoError(collect, err)
-			require.Positive(collect, response.GetTimestamp())
-			require.True(collect, response.GetCommittedByDedicatedTso())
-			require.True(collect, response.GetCutoverActive())
-			require.Equal(collect, phaseD, response.GetPhaseDActive())
-			floor = response.GetPhaseDFloor()
-		}, enablementE2EWait, 100*time.Millisecond)
-		return floor
-	}
-	reserve(false)
+	reserveV4DedicatedTimestamp(t, ctx, peers[1], owner, false)
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModePhaseD))
-	floor := reserve(true)
+	floor := reserveV4DedicatedTimestamp(t, ctx, peers[1], owner, true)
 	require.Positive(t, floor)
 	require.Equal(t, floor, owner.state.PhaseDFloor())
+	return floor
+}
+
+func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
+	t.Helper()
+	var floor uint64
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		response := &pb.GetTimestampResponse{}
+		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
+			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
+		require.True(collect, handled)
+		require.NoError(collect, err)
+		require.Positive(collect, response.GetTimestamp())
+		require.True(collect, response.GetCommittedByDedicatedTso())
+		require.True(collect, response.GetCutoverActive())
+		require.Equal(collect, phaseD, response.GetPhaseDActive())
+		floor = response.GetPhaseDFloor()
+	}, enablementE2EWait, 100*time.Millisecond)
 	return floor
 }
 

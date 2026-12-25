@@ -192,7 +192,12 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
 	// Stop the destination leader without also stopping the dedicated TSO leader.
 	tsoLeader := v4TargetLeader(t, []*clusterbootstrap.GroupRuntime{tso[0].runtime, tso[1].runtime, tso[2].runtime})
-	transferV4Leadership(t, ctx, tsoLeader, tso[leaderIndex].runtime, tso[leaderIndex].identity)
+	servingTSO := tso[leaderIndex]
+	transferV4Leadership(t, ctx, tsoLeader, servingTSO.runtime, servingTSO.identity)
+	// The new TSO term revalidates Phase D on its first reservation. Keep
+	// the whole membership reachable until that reservation commits.
+	require.Equal(t, phaseDFloor, reserveV4DedicatedTimestamp(t, ctx, tso[targetIndex], servingTSO, true))
+	servingTSOTerm := servingTSO.runtime.Engine.Status().Term
 	previousTerm := remoteTarget.Engine.Status().Term
 	require.Equal(t, raftengine.StateLeader, remoteTarget.Engine.State())
 	multiEnablementStop(t, []*multiEnablementProcess{nodes[targetIndex]})
@@ -201,6 +206,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.Greater(t, replacement.Engine.Status().Term, previousTerm)
 	replacementIndex := slices.Index(targets, replacement)
 	waitForV4PrepareDrain(t, ctx, nodes[replacementIndex], phaseDFloor)
+	require.Equal(t, servingTSOTerm, servingTSO.runtime.Engine.Status().Term)
 	assertV4RedisExecAfterDestinationFailover(t, ctx, redisClients[nodes[replacementIndex]], routes[replacementIndex], replacement, redisList)
 	failoverWriteIndex := replacement.Engine.Status().AppliedIndex
 
