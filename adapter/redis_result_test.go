@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/redis/go-redis/v9"
@@ -43,8 +44,15 @@ func TestRedisProxyPushArgumentsAndCancellation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client := redis.NewClient(&redis.Options{Addr: "localhost:0"})
 			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			client.AddHook(listPushHook{run: func(ctx context.Context, cmd redis.Cmder) error {
 				require.Equal(t, []any{name, "key", "a\x00b", "c"}, cmd.Args())
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.LessOrEqual(t, time.Until(deadline), redisDispatchTimeout)
+				require.NoError(t, ctx.Err())
+				cancel()
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
 				return ctx.Err()
 			}})
@@ -53,9 +61,7 @@ func TestRedisProxyPushArgumentsAndCancellation(t *testing.T) {
 			if name == "rpush" {
 				push = r.proxyRPush
 			}
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
-			_, err := push([]byte("key"), [][]byte{[]byte("a\x00b"), []byte("c")}, ctx)
+			_, err := push([]byte("key"), [][]byte{[]byte("a\x00b"), []byte("c")}, parent)
 			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
