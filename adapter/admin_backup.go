@@ -78,13 +78,6 @@ type filteredBackupScanStore interface {
 	) kv.BackupScanner
 }
 
-const (
-	backupAdapterDynamoDB = "dynamodb"
-	backupAdapterS3       = "s3"
-	backupAdapterRedis    = "redis"
-	backupAdapterSQS      = "sqs"
-)
-
 type backupBaselineSelection struct {
 	adapters logicalbackup.AdapterSet
 	scopes   map[logicalbackup.Scope]bool
@@ -845,7 +838,7 @@ func selectedBackupScopes(scopes []*pb.BackupScope) (map[logicalbackup.Scope]boo
 		if scope == nil || scope.GetAdapter() == "" || scope.GetScope() == "" {
 			return nil, status.Errorf(codes.InvalidArgument, "%s", "backup scope requires adapter and scope")
 		}
-		if !isKnownBackupAdapter(scope.GetAdapter()) {
+		if !logicalbackup.AdapterEnabled(logicalbackup.AllAdapters(), scope.GetAdapter()) {
 			return nil, status.Errorf(codes.InvalidArgument, "unknown backup adapter %q", scope.GetAdapter())
 		}
 		selected[logicalbackup.Scope{Adapter: scope.GetAdapter(), Name: scope.GetScope()}] = true
@@ -883,27 +876,11 @@ func narrowBackupAdaptersToScopes(
 	}
 	var scoped logicalbackup.AdapterSet
 	for scope := range scopes {
-		enableBackupAdapter(&scoped, scope.Adapter)
+		if logicalbackup.AdapterEnabled(adapters, scope.Adapter) {
+			scoped.Enable(scope.Adapter)
+		}
 	}
-	return logicalbackup.AdapterSet{
-		DynamoDB: adapters.DynamoDB && scoped.DynamoDB,
-		S3:       adapters.S3 && scoped.S3,
-		Redis:    adapters.Redis && scoped.Redis,
-		SQS:      adapters.SQS && scoped.SQS,
-	}
-}
-
-func enableBackupAdapter(set *logicalbackup.AdapterSet, name string) {
-	switch name {
-	case backupAdapterDynamoDB:
-		set.DynamoDB = true
-	case backupAdapterS3:
-		set.S3 = true
-	case backupAdapterRedis:
-		set.Redis = true
-	case backupAdapterSQS:
-		set.SQS = true
-	}
+	return scoped
 }
 
 func backupAdaptersFromNames(names []string) (logicalbackup.AdapterSet, error) {
@@ -912,10 +889,9 @@ func backupAdaptersFromNames(names []string) (logicalbackup.AdapterSet, error) {
 	}
 	var out logicalbackup.AdapterSet
 	for _, name := range names {
-		if !isKnownBackupAdapter(name) {
+		if !out.Enable(name) {
 			return logicalbackup.AdapterSet{}, status.Errorf(codes.InvalidArgument, "unknown backup adapter %q", name)
 		}
-		enableBackupAdapter(&out, name)
 	}
 	if out == (logicalbackup.AdapterSet{}) {
 		return logicalbackup.AdapterSet{}, status.Errorf(codes.InvalidArgument, "%s", "backup requires at least one adapter")
@@ -1483,15 +1459,6 @@ func consumeBackupScopeMetadata(
 		if err := counter.AddValue(pair.Key, pair.Value); err != nil {
 			return errors.Wrap(err, "count retained backup baseline metadata")
 		}
-	}
-}
-
-func isKnownBackupAdapter(name string) bool {
-	switch name {
-	case backupAdapterDynamoDB, backupAdapterS3, backupAdapterRedis, backupAdapterSQS:
-		return true
-	default:
-		return false
 	}
 }
 

@@ -11,9 +11,7 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal"
-	"github.com/bootjp/elastickv/internal/fskeys"
 	"github.com/bootjp/elastickv/internal/raftengine"
-	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -156,7 +154,12 @@ func WithInternalForwardWriteObserver(observer ForwardWriteObserver) InternalOpt
 	}
 }
 
-func NewInternalWithEngine(txm kv.Transactional, leader raftengine.LeaderView, clock *kv.HLC, relay *RedisPubSubRelay, opts ...InternalOption) *Internal {
+// PublishRelay delivers a relayed message and returns the local subscriber count.
+type PublishRelay interface {
+	Publish(channel, message []byte) int64
+}
+
+func NewInternalWithEngine(txm kv.Transactional, leader raftengine.LeaderView, clock *kv.HLC, relay PublishRelay, opts ...InternalOption) *Internal {
 	i := &Internal{
 		leader:               leader,
 		transactionManager:   txm,
@@ -192,7 +195,7 @@ type Internal struct {
 	ttlInlineCapabilityProbe        func(context.Context, *pb.GetTTLInlineCapabilityRequest) (*pb.GetTTLInlineCapabilityResponse, error)
 	readWatermarkProposer           raftengine.Proposer
 	lastCommitTimestamp             func() uint64
-	relay                           *RedisPubSubRelay
+	relay                           PublishRelay
 	store                           store.MVCCStore
 	primaryCommitEvidence           kv.PrimaryCommitEvidenceReader
 	tsoCutoverState                 interface{ CutoverActive() bool }
@@ -1573,10 +1576,17 @@ func (i *Internal) exportRangeVersionsOptions(req *pb.ExportRangeVersionsRequest
 		uint64(req.GetChunkBytes()), defaultMigrationExportChunkBytes, maxMigrationExportChunkBytes)
 	maxScannedBytes := clampMigrationExportBound(
 		req.GetMaxScannedBytes(), chunkBytes*defaultMigrationExportScanFactor, maxMigrationExportScanBytes)
-	startKey, endKey := migrationExportScanBounds(req)
+	bracket := distribution.MigrationBracket{
+		Family:               req.GetKeyFamily(),
+		Start:                req.GetRangeStart(),
+		End:                  req.GetRangeEnd(),
+		ExcludeKnownInternal: req.GetExcludeKnownInternal(),
+		ExcludePrefixes:      req.GetExcludePrefixes(),
+	}
+	selection := bracket.ExportSelection(req.GetRouteStart(), req.GetRouteEnd(), i.migrationExportRouteFilter(req))
 	opts := store.ExportVersionsOptions{
-		StartKey:             startKey,
-		EndKey:               endKey,
+		StartKey:             selection.Start,
+		EndKey:               selection.End,
 		MinCommitTSExclusive: req.GetMinCommitTs(),
 		MaxCommitTSInclusive: req.GetMaxCommitTs(),
 		Cursor:               req.GetCursor(),
@@ -1584,72 +1594,10 @@ func (i *Internal) exportRangeVersionsOptions(req *pb.ExportRangeVersionsRequest
 		MaxBytes:             chunkBytes,
 		MaxScannedBytes:      maxScannedBytes,
 		KeyFamily:            req.GetKeyFamily(),
-		AcceptKey:            i.migrationExportFilter(req),
-		AcceptVersion:        i.migrationExportVersionFilter(req),
+		AcceptKey:            selection.AcceptKey,
+		AcceptVersion:        selection.AcceptVersion,
 	}
 	return opts
-}
-
-func migrationExportScanBounds(req *pb.ExportRangeVersionsRequest) ([]byte, []byte) {
-	start := bytes.Clone(req.GetRangeStart())
-	end := bytes.Clone(req.GetRangeEnd())
-	switch req.GetKeyFamily() {
-	case distribution.MigrationFamilyFilesystemChunk:
-		if bytes.HasPrefix(start, fskeys.ChunkAllPrefix()) {
-			return start, end
-		}
-		if scanStart, scanEnd, ok := filesystemChunkExportScanBounds(req.GetRouteStart(), req.GetRouteEnd()); ok {
-			return scanStart, scanEnd
-		}
-		return fskeys.ChunkAllPrefix(), prefixScanEnd(fskeys.ChunkAllPrefix())
-	case distribution.MigrationFamilyFilesystemUsage:
-		if bytes.HasPrefix(start, fskeys.UsageRouteAllPrefix()) {
-			return start, end
-		}
-		return filesystemUsageExportScanBounds(req.GetRouteStart(), req.GetRouteEnd())
-	default:
-		return start, end
-	}
-}
-
-func filesystemChunkExportScanBounds(routeStart, routeEnd []byte) ([]byte, []byte, bool) {
-	routePrefix := fskeys.ChunkRouteAllPrefix()
-	routeDomainEnd := prefixScanEnd(routePrefix)
-	if !rangesIntersect(routeStart, routeEnd, routePrefix, routeDomainEnd) {
-		return fskeys.ChunkAllPrefix(), fskeys.ChunkAllPrefix(), true
-	}
-	rawPrefix := fskeys.ChunkAllPrefix()
-	rawDomainEnd := prefixScanEnd(rawPrefix)
-	start := rawPrefix
-	if len(routeStart) > 0 && bytes.Compare(routeStart, routePrefix) > 0 {
-		if !bytes.HasPrefix(routeStart, routePrefix) {
-			return nil, nil, false
-		}
-		start = append(bytes.Clone(rawPrefix), routeStart[len(routePrefix):]...)
-	}
-	end := rawDomainEnd
-	if len(routeEnd) > 0 && bytes.Compare(routeEnd, routeDomainEnd) < 0 {
-		if bytes.Compare(routeEnd, routePrefix) <= 0 {
-			return rawPrefix, rawPrefix, true
-		}
-		if !bytes.HasPrefix(routeEnd, routePrefix) {
-			return nil, nil, false
-		}
-		end = append(bytes.Clone(rawPrefix), routeEnd[len(routePrefix):]...)
-	}
-	return bytes.Clone(start), bytes.Clone(end), true
-}
-
-func filesystemUsageExportScanBounds(routeStart, routeEnd []byte) ([]byte, []byte) {
-	start := fskeys.UsageRouteAllPrefix()
-	if len(routeStart) > 0 {
-		start = fskeys.UsageRouteKey(routeStart)
-	}
-	end := prefixScanEnd(fskeys.UsageRouteAllPrefix())
-	if len(routeEnd) > 0 {
-		end = fskeys.UsageRouteKey(routeEnd)
-	}
-	return start, end
 }
 
 // clampMigrationExportBound resolves one export bound: unset takes the default,
@@ -1661,115 +1609,11 @@ func clampMigrationExportBound(requested, fallback, ceiling uint64) uint64 {
 	return min(requested, ceiling)
 }
 
-func (i *Internal) migrationExportFilter(req *pb.ExportRangeVersionsRequest) func([]byte) bool {
-	bracket := migrationExportBracket(req)
-	if req.GetKeyFamily() == distribution.MigrationFamilyLegacyListMetaDelta {
-		return bracket.ContainsRawKey
-	}
-	routeFilter := i.migrationExportRouteFilter(req)
-	if migrationFamilyRequiresDecodedS3(req.GetKeyFamily()) {
-		routeFilter = decodedS3BucketRouteFilter(req.GetKeyFamily(), req.GetRouteStart(), req.GetRouteEnd())
-	}
-	return func(rawKey []byte) bool {
-		return bracket.ContainsRawKey(rawKey) && routeFilter(rawKey)
-	}
-}
-
-func (i *Internal) migrationExportVersionFilter(req *pb.ExportRangeVersionsRequest) func([]byte, []byte) bool {
-	if req.GetKeyFamily() != distribution.MigrationFamilyLegacyListMetaDelta {
-		return nil
-	}
-	bracket := migrationExportBracket(req)
-	return func(rawKey, value []byte) bool {
-		return bracket.ContainsRoutedVersion(rawKey, value, req.GetRouteStart(), req.GetRouteEnd(), nil)
-	}
-}
-
-func migrationExportBracket(req *pb.ExportRangeVersionsRequest) distribution.MigrationBracket {
-	excludeKnownInternal := req.GetExcludeKnownInternal() || req.GetKeyFamily() == distribution.MigrationFamilyUser
-	start, end := migrationExportScanBounds(req)
-	return distribution.MigrationBracket{
-		Family:               req.GetKeyFamily(),
-		Start:                start,
-		End:                  end,
-		ExcludeKnownInternal: excludeKnownInternal,
-		ExcludePrefixes:      cloneByteSlices(req.GetExcludePrefixes()),
-	}
-}
-
 func (i *Internal) migrationExportRouteFilter(req *pb.ExportRangeVersionsRequest) func([]byte) bool {
 	if i != nil && i.migrationExportGroupID != 0 && i.migrationExportResolver != nil {
 		return kv.RouteKeyFilterForGroup(req.GetRouteStart(), req.GetRouteEnd(), i.migrationExportGroupID, i.migrationExportResolver)
 	}
 	return kv.RouteKeyFilter(req.GetRouteStart(), req.GetRouteEnd())
-}
-
-func migrationFamilyRequiresDecodedS3(family uint32) bool {
-	return family == distribution.MigrationFamilyS3BucketMeta ||
-		family == distribution.MigrationFamilyS3BucketGeneration ||
-		family == distribution.MigrationFamilyS3BucketCleanup
-}
-
-func decodedS3BucketRouteFilter(family uint32, routeStart, routeEnd []byte) func([]byte) bool {
-	return func(rawKey []byte) bool {
-		bucket, ok := decodedS3BucketName(family, rawKey)
-		if !ok {
-			return false
-		}
-		if keyInRouteRange(rawKey, routeStart, routeEnd) {
-			return true
-		}
-		return decodedS3BucketRouteSelected(bucket, routeStart, routeEnd)
-	}
-}
-
-// decodedS3BucketRouteSelected delegates to the one definition of bucket
-// auxiliary ownership. Keeping a second copy here is how the export filter and
-// the cleanup bracket drifted apart in the first place.
-func decodedS3BucketRouteSelected(bucket string, routeStart, routeEnd []byte) bool {
-	return distribution.S3BucketAuxiliaryRouteSelected(bucket, routeStart, routeEnd)
-}
-
-func rangesIntersect(aStart, aEnd, bStart, bEnd []byte) bool {
-	if len(aEnd) > 0 && bytes.Compare(aEnd, bStart) <= 0 {
-		return false
-	}
-	if len(bEnd) > 0 && bytes.Compare(bEnd, aStart) <= 0 {
-		return false
-	}
-	return true
-}
-
-func keyInRouteRange(key, start, end []byte) bool {
-	if bytes.Compare(key, start) < 0 {
-		return false
-	}
-	return len(end) == 0 || bytes.Compare(key, end) < 0
-}
-
-func decodedS3BucketName(family uint32, rawKey []byte) (string, bool) {
-	switch family {
-	case distribution.MigrationFamilyS3BucketMeta:
-		return s3keys.ParseBucketMetaKey(rawKey)
-	case distribution.MigrationFamilyS3BucketGeneration:
-		return s3keys.ParseBucketGenerationKey(rawKey)
-	case distribution.MigrationFamilyS3BucketCleanup:
-		bucket, _, ok := s3keys.ParseBucketCleanupKey(rawKey)
-		return bucket, ok
-	default:
-		return "", false
-	}
-}
-
-func cloneByteSlices(in [][]byte) [][]byte {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([][]byte, len(in))
-	for i := range in {
-		out[i] = bytes.Clone(in[i])
-	}
-	return out
 }
 
 func protoMVCCVersionsFromStore(in []store.MVCCVersion) []*pb.MVCCVersion {

@@ -775,3 +775,26 @@ func (s *tombstoneConflictS3BlobFetchStore) ApplyMutationsPreservingLastCommitTS
 	}
 	return applyS3BlobFetchMutationsPreservingLastCommitTS(s.MVCCStore, ctx, mutations, readKeys, startTS, commitTS)
 }
+
+func TestS3BlobFetchUsesConfiguredKeyAndLimit(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	payload := []byte("blob")
+	digest := sha256.Sum256(payload)
+	keyForDigest := func(d [sha256.Size]byte) []byte { return append([]byte("custom/"), d[:]...) }
+	server := NewS3BlobFetchServer(st, nil, func(s *S3BlobFetchServer) {
+		s.keyForDigest = keyForDigest
+		s.maxPayloadBytes = len(payload)
+	})
+	require.NoError(t, server.PushChunkBlob(newS3BlobPushStreamAt(digest, payload, 100)))
+	stored, err := st.GetAt(t.Context(), keyForDigest(digest), 100)
+	require.NoError(t, err)
+	require.Equal(t, payload, stored)
+	fetch := &recordingS3BlobFetchStream{ctx: t.Context()}
+	require.NoError(t, server.FetchChunkBlob(&pb.FetchChunkBlobRequest{ContentSha256: digest[:]}, fetch))
+	require.Len(t, fetch.responses, 1)
+	require.Equal(t, payload, fetch.responses[0].GetPayload())
+	oversized := []byte("blobs")
+	err = server.PushChunkBlob(newS3BlobPushStreamAt(sha256.Sum256(oversized), oversized, 101))
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+}

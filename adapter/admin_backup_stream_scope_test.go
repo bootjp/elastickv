@@ -90,3 +90,18 @@ func TestStreamBackupAllowsNarrowingWithinTheBeginSelection(t *testing.T) {
 	require.Len(t, stream.got, 1)
 	require.Equal(t, ordersKey, stream.got[0].GetKey())
 }
+
+func TestBackupAdapterOnlySelectionDoesNotWidenAtStream(t *testing.T) {
+	t.Parallel()
+	srv, _ := newScopeFilterTestServer(t)
+	excluded := []*pb.BackupScope{{Adapter: "dynamodb", Scope: "orders"}}
+	_, err := srv.BeginBackup(t.Context(), &pb.BeginBackupRequest{Adapters: []string{"redis"}, Scopes: excluded})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	begin, err := srv.BeginBackup(t.Context(), &pb.BeginBackupRequest{Adapters: []string{"redis"}})
+	require.NoError(t, err)
+	stream := &backupTestStream{ctx: t.Context()}
+	err = srv.StreamBackup(&pb.StreamBackupRequest{PinToken: begin.GetPinToken(), Scopes: excluded}, stream)
+	require.NoError(t, err)
+	require.Empty(t, stream.got)
+}

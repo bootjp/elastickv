@@ -488,8 +488,8 @@ func SplitJobBracketProgressForPlan(brackets []MigrationBracket, phase SplitJobE
 }
 
 // ContainsRawKey reports whether rawKey is inside the bracket's raw scan
-// interval after applying bracket-local exclusions. Route ownership still
-// requires the caller's RouteKeyFilter for every bracket.
+// interval after applying bracket-local exclusions. ExportSelection and
+// ContainsRoutedVersion additionally enforce ownership.
 func (b MigrationBracket) ContainsRawKey(rawKey []byte) bool {
 	exactKeys := migrationInternalExactKeys
 	if b.excludeCommitFence {
@@ -513,9 +513,105 @@ func (b MigrationBracket) ContainsRawKey(rawKey []byte) bool {
 	return !hasAnyPrefix(rawKey, b.ExcludePrefixes)
 }
 
+// MigrationExportSelection describes a physical scan and its ownership filters.
+type MigrationExportSelection struct {
+	Start, End    []byte
+	AcceptKey     func([]byte) bool
+	AcceptVersion func([]byte, []byte) bool
+}
+
+// ExportSelection derives routing from the family, even for callers that
+// supplied only a wire interval. Ordinary keys use the source group's resolver.
+func (b MigrationBracket) ExportSelection(routeStart, routeEnd []byte, owns func([]byte) bool) MigrationExportSelection {
+	routeStart, routeEnd = bytes.Clone(routeStart), bytes.Clone(routeEnd)
+	b.Start, b.End = b.exportScanBounds(routeStart, routeEnd)
+	b.ExcludePrefixes = cloneByteSlices(b.ExcludePrefixes)
+	b.ExcludeKnownInternal = b.ExcludeKnownInternal || b.Family == MigrationFamilyUser
+	b.RequiresRouteKeyCheck, b.RequiresDecodedS3 = migrationBracketRouteCheck(b.Family)
+	selection := MigrationExportSelection{Start: b.Start, End: b.End}
+	switch {
+	case b.Family == MigrationFamilyLegacyListMetaDelta:
+		selection.AcceptKey = b.ContainsRawKey
+		selection.AcceptVersion = func(key, value []byte) bool {
+			return b.ContainsRoutedVersion(key, value, routeStart, routeEnd, nil)
+		}
+	case b.RequiresDecodedS3:
+		selection.AcceptKey = func(key []byte) bool {
+			return b.ContainsRoutedKey(key, routeStart, routeEnd, nil)
+		}
+	default:
+		selection.AcceptKey = func(key []byte) bool {
+			return b.ContainsRawKey(key) && owns != nil && owns(key)
+		}
+	}
+	return selection
+}
+
+func (b MigrationBracket) exportScanBounds(routeStart, routeEnd []byte) ([]byte, []byte) {
+	start := bytes.Clone(b.Start)
+	end := bytes.Clone(b.End)
+	switch b.Family {
+	case MigrationFamilyFilesystemChunk:
+		if bytes.HasPrefix(start, fskeys.ChunkAllPrefix()) {
+			return start, end
+		}
+		if scanStart, scanEnd, ok := filesystemChunkExportScanBounds(routeStart, routeEnd); ok {
+			return scanStart, scanEnd
+		}
+		return fskeys.ChunkAllPrefix(), prefixScanEnd(fskeys.ChunkAllPrefix())
+	case MigrationFamilyFilesystemUsage:
+		if bytes.HasPrefix(start, fskeys.UsageRouteAllPrefix()) {
+			return start, end
+		}
+		return filesystemUsageExportScanBounds(routeStart, routeEnd)
+	default:
+		return start, end
+	}
+}
+
+func filesystemChunkExportScanBounds(routeStart, routeEnd []byte) ([]byte, []byte, bool) {
+	routePrefix := fskeys.ChunkRouteAllPrefix()
+	routeDomainEnd := prefixScanEnd(routePrefix)
+	if !rangesIntersect(routeStart, routeEnd, routePrefix, routeDomainEnd) {
+		return fskeys.ChunkAllPrefix(), fskeys.ChunkAllPrefix(), true
+	}
+	rawPrefix := fskeys.ChunkAllPrefix()
+	rawDomainEnd := prefixScanEnd(rawPrefix)
+	start := rawPrefix
+	if len(routeStart) > 0 && bytes.Compare(routeStart, routePrefix) > 0 {
+		if !bytes.HasPrefix(routeStart, routePrefix) {
+			return nil, nil, false
+		}
+		start = append(bytes.Clone(rawPrefix), routeStart[len(routePrefix):]...)
+	}
+	end := rawDomainEnd
+	if len(routeEnd) > 0 && bytes.Compare(routeEnd, routeDomainEnd) < 0 {
+		if bytes.Compare(routeEnd, routePrefix) <= 0 {
+			return rawPrefix, rawPrefix, true
+		}
+		if !bytes.HasPrefix(routeEnd, routePrefix) {
+			return nil, nil, false
+		}
+		end = append(bytes.Clone(rawPrefix), routeEnd[len(routePrefix):]...)
+	}
+	return bytes.Clone(start), bytes.Clone(end), true
+}
+
+func filesystemUsageExportScanBounds(routeStart, routeEnd []byte) ([]byte, []byte) {
+	start := fskeys.UsageRouteAllPrefix()
+	if len(routeStart) > 0 {
+		start = fskeys.UsageRouteKey(routeStart)
+	}
+	end := prefixScanEnd(fskeys.UsageRouteAllPrefix())
+	if len(routeEnd) > 0 {
+		end = fskeys.UsageRouteKey(routeEnd)
+	}
+	return start, end
+}
+
 // ContainsRoutedKey applies both the bracket's raw family interval and its
 // route ownership predicate. S3 bucket-level auxiliary rows do not encode an
-// object route key, so they are matched by bucket route-prefix intersection.
+// object route key, so they are matched by raw key or bucket route start.
 func (b MigrationBracket) ContainsRoutedKey(rawKey, routeStart, routeEnd []byte, routeKey func([]byte) []byte) bool {
 	return b.ContainsRoutedVersion(rawKey, nil, routeStart, routeEnd, routeKey)
 }
