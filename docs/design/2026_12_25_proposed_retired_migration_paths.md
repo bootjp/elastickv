@@ -27,6 +27,23 @@ a shard.
    transport paths in tests. Keep fixture encoders and state inspection in
    test files. Verify legacy SQS scan bounds against the expected interval.
 
+## Snapshot transport
+
+The RPC validates metadata before accepting a payload. It reserves the FSM
+index before creating the spool and releases that reservation on failure.
+Only direct test calls to the old chunk reader can reserve an index again
+during finalization. Remove that alternate path. Test the RPC with the
+metadata and first payload together and apart, including a failed directory
+sync after rename. Keep the inline fallback and the digest-only path for
+retries of snapshots that the receiver has already applied.
+
+## Sequence tests
+
+The two long gRPC tests can lose a read fence during a leader change.
+Use the same bounded read retry for Get and RawGet, including the read
+that checks an uncertain write. Keep the 9,999 iterations, equality checks
+and mutation retry policy unchanged. A storage error must still fail.
+
 ## Compatibility and checks
 
 This removes Go symbols for which the repository has no runtime caller.
