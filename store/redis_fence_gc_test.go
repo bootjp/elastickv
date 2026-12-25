@@ -486,9 +486,9 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	got, err := reopened.GetAt(ctx, keep, 2)
 	require.NoError(t, err)
 	require.Equal(t, []byte("value"), got)
-	reader, ok := reopened.(RedisFenceGCStateReader)
+	reopenedPebble, ok := reopened.(*pebbleStore)
 	require.True(t, ok)
-	progress, err := reader.RedisFenceGCProgress(ctx)
+	progress, err := reopenedPebble.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	_, err = reopened.GetAt(ctx, records[0].Key, 2)
 	if gc {
@@ -500,6 +500,9 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	} else {
 		require.NoError(t, err)
 	}
+	// Open queues obsolete WALs for deletion. Wait in both trials so the
+	// directory walk measures the same point in the cleanup lifecycle.
+	reopenedPebble.db.TestOnlyWaitForCleaning()
 	report.reopened = measureInternalRecordTrial(t, dir)
 	return report
 }
