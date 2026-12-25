@@ -537,3 +537,9 @@ func hasSQSConcreteInternalPrefix(key []byte) bool {
 	}
 	return false
 }
+
+// SplitBoundary returns an owned catalog boundary, keeping indivisible
+// key families together even when the input is already a logical route.
+func SplitBoundary(key []byte) []byte {
+	return bytes.Clone(fskeys.NormalizeSplitBoundary(routeKey(key)))
+}

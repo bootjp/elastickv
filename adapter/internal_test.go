@@ -1346,3 +1346,44 @@ func TestExportRangeVersionsOptionsKeepDefaultsAndSmallerRequests(t *testing.T) 
 	require.Equal(t, uint64(4096), smaller.MaxBytes)
 	require.Equal(t, uint64(8192), smaller.MaxScannedBytes)
 }
+
+type recordingRelay struct {
+	channel, message []byte
+}
+
+func (r *recordingRelay) Publish(channel, message []byte) int64 {
+	r.channel, r.message = channel, message
+	return 3
+}
+
+func TestInternalRelayPublishPassesOpaqueBytes(t *testing.T) {
+	t.Parallel()
+	relay := &recordingRelay{}
+	server := NewInternalWithEngine(nil, nil, nil, relay)
+	req := &pb.RelayPublishRequest{Channel: []byte{0, 255}, Message: []byte{1, 0, 254}}
+	resp, err := server.RelayPublish(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), resp.GetSubscribers())
+	require.Equal(t, req.Channel, relay.channel)
+	require.Equal(t, req.Message, relay.message)
+}
+
+func TestInternalRelayPublishWithoutRelay(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		relay PublishRelay
+	}{
+		{"nil interface", nil},
+		{"typed nil", (*RedisPubSubRelay)(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := NewInternalWithEngine(nil, nil, nil, tc.relay)
+			resp, err := server.RelayPublish(t.Context(), &pb.RelayPublishRequest{Channel: []byte("channel")})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Zero(t, resp.GetSubscribers())
+		})
+	}
+}

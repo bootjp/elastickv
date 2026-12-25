@@ -69,3 +69,27 @@ func TestIsPartitionedSQSKey(t *testing.T) {
 	require.False(t, IsPartitionedSQSKey(nil))
 	require.False(t, IsPartitionedSQSKey([]byte("!redis|k")))
 }
+
+// Replay must preserve the distinction between a physical partition row and
+// its transaction wrapper. New split plans cannot cover the global route.
+func TestMigrationCleanupPartitionWrapperReplay(t *testing.T) {
+	t.Parallel()
+	row := partitionedSQSMsgDataKey("q", 3)
+	intent := txnIntentKey(row)
+	for _, tc := range []struct {
+		name       string
+		start, end []byte
+		wantIntent bool
+	}{
+		{"includes global", []byte("!sqs|route|"), []byte("!sqs|route~"), true},
+		{"excludes global", []byte("a"), []byte("z"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := migrationCleanupOptionsFromProto(&pb.CleanupMigrationRequest{
+				JobId: 7, RouteStart: tc.start, RouteEnd: tc.end, RequiresRouteKeyCheck: true,
+			}, 1)
+			require.False(t, opts.AcceptVersion(row, []byte("data")))
+			require.Equal(t, tc.wantIntent, opts.AcceptVersion(intent, []byte("intent")))
+		})
+	}
+}
