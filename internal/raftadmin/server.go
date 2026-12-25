@@ -32,19 +32,20 @@ type Server struct {
 	pb.UnimplementedRaftAdminServer
 }
 
-func NewServer(engine clusterReader) *Server {
-	return NewServerWithInterceptor(engine, nil)
+// ServerOptions configures Raft administration independently of health reporting.
+type ServerOptions struct {
+	Membership        raftmembership.AddHook
+	VersionCASCapable bool
 }
 
-// NewServerWithInterceptor runs the optional membership hook under the same
-// lock as the configuration proposal. Only promotion-aware hooks run on promotion.
-func NewServerWithInterceptor(engine clusterReader, interceptor raftmembership.AddHook, versionCASCapable ...bool) *Server {
+// NewServer runs membership hooks under the same lock as the proposal.
+func NewServer(engine clusterReader, opts ServerOptions) *Server {
 	admin, _ := engine.(raftengine.Admin)
 	return &Server{
 		engine:            engine,
 		admin:             admin,
-		interceptor:       interceptor,
-		versionCASCapable: len(versionCASCapable) != 0 && versionCASCapable[0],
+		interceptor:       opts.Membership,
+		versionCASCapable: opts.VersionCASCapable,
 	}
 }
 

@@ -21,8 +21,14 @@ func TestCommitSecondaryTxnsRequiresEveryAcknowledgement(t *testing.T) {
 		2: {Txn: secondary},
 	}}
 	grouped := map[uint64][]*pb.Mutation{2: {{Key: []byte("secondary")}}}
-	_, err := coord.commitSecondaryTxns(context.Background(), 10, 1, []byte("primary"), grouped,
-		[]uint64{1, 2}, 20, 7, 0, nil, true)
+	_, err := coord.commitSecondaryTxns(context.Background(), &multiShardTxn{
+		startTS:                10,
+		primaryKey:             []byte("primary"),
+		grouped:                grouped,
+		gids:                   []uint64{1, 2},
+		commitTS:               20,
+		requireAllParticipants: true,
+	}, 1, 7)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.ErrorIs(t, err, failure)
 	require.EqualValues(t, txnSecondaryCommitRetryAttempts, secondary.commits.Load())
@@ -31,34 +37,50 @@ func TestCommitSecondaryTxnsRequiresEveryAcknowledgement(t *testing.T) {
 func TestCommitSecondaryTxnsRequiresPresentParticipant(t *testing.T) {
 	t.Parallel()
 	coord := &ShardedCoordinator{groups: map[uint64]*ShardGroup{}}
-	_, err := coord.commitSecondaryTxns(context.Background(), 10, 1, []byte("primary"), nil,
-		[]uint64{1, 2}, 20, 7, 0, nil, true)
+	_, err := coord.commitSecondaryTxns(context.Background(), &multiShardTxn{
+		startTS:                10,
+		primaryKey:             []byte("primary"),
+		gids:                   []uint64{1, 2},
+		commitTS:               20,
+		requireAllParticipants: true,
+	}, 1, 7)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }
 
 func TestCommitSecondaryTxnsRequiresNonNilDecision(t *testing.T) {
 	t.Parallel()
 	coord := &ShardedCoordinator{groups: map[uint64]*ShardGroup{2: {Txn: nilDecisionTransactional{}}}}
-	_, err := coord.commitSecondaryTxns(context.Background(), 10, 1, []byte("primary"),
-		map[uint64][]*pb.Mutation{2: {{Key: []byte("secondary")}}},
-		[]uint64{1, 2}, 20, 7, 0, nil, true)
+	_, err := coord.commitSecondaryTxns(context.Background(), &multiShardTxn{
+		startTS:                10,
+		primaryKey:             []byte("primary"),
+		grouped:                map[uint64][]*pb.Mutation{2: {{Key: []byte("secondary")}}},
+		gids:                   []uint64{1, 2},
+		commitTS:               20,
+		requireAllParticipants: true,
+	}, 1, 7)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }
 
 func TestSingleShardTxnRequiresNonNilDecision(t *testing.T) {
 	t.Parallel()
 	coord := &ShardedCoordinator{groups: map[uint64]*ShardGroup{1: {Txn: nilDecisionTransactional{}}}}
-	_, err := coord.dispatchSingleShardTxn(context.Background(), 10, 20, 0, []byte("primary"), 1,
-		[]*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("primary"), Value: []byte("value")}}, nil, 0, nil)
+	_, err := coord.dispatchSingleShardTxn(t.Context(), 1, singleShardTxn{
+		startTS: 10, meta: TxnMeta{PrimaryKey: []byte("primary"), CommitTS: 20},
+		mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("primary"), Value: []byte("value")}},
+	})
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }
 
 func TestPrimaryTxnRequiresNonNilDecision(t *testing.T) {
 	t.Parallel()
 	coord := &ShardedCoordinator{groups: map[uint64]*ShardGroup{1: {Txn: nilDecisionTransactional{}}}}
-	_, _, err := coord.commitPrimaryTxn(context.Background(), 10, []byte("primary"),
-		map[uint64][]*pb.Mutation{1: {{Op: pb.Op_PUT, Key: []byte("primary")}}},
-		[]uint64{1}, 20, 0, nil)
+	_, _, err := coord.commitPrimaryTxn(context.Background(), &multiShardTxn{
+		startTS:    10,
+		primaryKey: []byte("primary"),
+		grouped:    map[uint64][]*pb.Mutation{1: {{Op: pb.Op_PUT, Key: []byte("primary")}}},
+		gids:       []uint64{1},
+		commitTS:   20,
+	})
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }
 
@@ -91,11 +113,17 @@ func TestLostPrimaryReplyResolvesPreparedSecondaryFromDurableDecision(t *testing
 	groups[1].Txn = lostPrimaryCommitReplyTxn{Transactional: groups[1].Txn}
 	coord := NewShardedCoordinator(ss.engine, groups, 1, NewHLC(), ss)
 	ctx := context.Background()
-	_, err := coord.dispatchMultiShardTxn(ctx, 10, 20, 0, []byte("b"),
-		map[uint64][]*pb.Mutation{
+	_, err := coord.dispatchMultiShardTxn(ctx, &multiShardTxn{
+		startTS:    10,
+		commitTS:   20,
+		primaryKey: []byte("b"),
+		grouped: map[uint64][]*pb.Mutation{
 			1: {{Op: pb.Op_PUT, Key: []byte("b"), Value: []byte("primary")}},
 			2: {{Op: pb.Op_PUT, Key: []byte("x"), Value: []byte("secondary")}},
-		}, []uint64{1, 2}, nil, 0, nil, true)
+		},
+		gids:                   []uint64{1, 2},
+		requireAllParticipants: true,
+	})
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 
 	primary, err := ss.GetAt(ctx, []byte("b"), 20)
@@ -121,11 +149,17 @@ func TestRepeatedTwoGroupCommitReleasesSecondaryLocks(t *testing.T) {
 		start, commit uint64
 		value         string
 	}{{10, 20, "first"}, {30, 40, "second"}} {
-		_, err := coord.dispatchMultiShardTxn(ctx, tc.start, tc.commit, 0, []byte("b"),
-			map[uint64][]*pb.Mutation{
+		_, err := coord.dispatchMultiShardTxn(ctx, &multiShardTxn{
+			startTS:    tc.start,
+			commitTS:   tc.commit,
+			primaryKey: []byte("b"),
+			grouped: map[uint64][]*pb.Mutation{
 				1: {{Op: pb.Op_PUT, Key: []byte("b"), Value: []byte(tc.value)}},
 				2: {{Op: pb.Op_PUT, Key: []byte("x"), Value: []byte(tc.value)}},
-			}, []uint64{1, 2}, nil, 0, nil, true)
+			},
+			gids:                   []uint64{1, 2},
+			requireAllParticipants: true,
+		})
 		require.NoError(t, err)
 	}
 	value, err := ss.GetAt(ctx, []byte("x"), 40)
@@ -248,8 +282,15 @@ func TestPrimaryRouteVerdictAbortsPreparedParticipants(t *testing.T) {
 		1: {{Key: []byte("b"), Value: []byte("record")}},
 		2: {{Key: []byte("x"), Value: []byte("effect")}},
 	}
-	_, err := coord.dispatchMultiShardTxn(context.Background(), 10, 20, 0,
-		[]byte("b"), grouped, []uint64{1, 2}, nil, 7, nil, true)
+	_, err := coord.dispatchMultiShardTxn(context.Background(), &multiShardTxn{
+		startTS:                10,
+		commitTS:               20,
+		primaryKey:             []byte("b"),
+		grouped:                grouped,
+		gids:                   []uint64{1, 2},
+		observedRouteVersion:   7,
+		requireAllParticipants: true,
+	})
 	require.ErrorIs(t, err, ErrComposed1VersionGCd)
 	require.NotErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.Equal(t, pb.Phase_ABORT, primary.requests[2].Phase)
@@ -294,4 +335,15 @@ func TestStrictTxnRequiresVersionedRouteSnapshot(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.Empty(t, participant.requests)
+}
+
+func TestStrictSecondaryRetriesUnknownWithoutOperationAdmission(t *testing.T) {
+	t.Parallel()
+	txn := &recordingTransactional{errs: []error{ErrTransactionOutcomeUnknown}, responses: []*TransactionResponse{nil, {CommitIndex: 11}}}
+	coord := &ShardedCoordinator{groups: map[uint64]*ShardGroup{2: {Txn: txn}}}
+	plan := &multiShardTxn{startTS: 10, commitTS: 20, primaryKey: []byte("primary"), gids: []uint64{1, 2}, requireAllParticipants: true}
+	index, err := coord.commitSecondaryTxns(t.Context(), plan, 1, 7)
+	require.NoError(t, err)
+	require.Equal(t, uint64(11), index)
+	require.Len(t, txn.requests, 2)
 }

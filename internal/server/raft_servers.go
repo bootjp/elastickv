@@ -225,10 +225,12 @@ func startRaftServers(
 		registerAdminForwardServer(gs, forwardDeps, forwardLogger)
 		clusterbootstrap.RuntimeCore(rt).RegisterGRPC(gs)
 		internalraftadmin.RegisterOperationalServices(ctx, gs, rt.Engine, internalraftadmin.OperationalServices{
-			VersionCASCapable: rt.VersionCASCapable,
-			LeaderServices:    []string{"RawKV"},
-			StaticServices:    staticServingServices,
-			Membership:        migrationMembershipInterceptor(rt, shardStore, proposerForGroup(rt, shardGroups), adminGRPCOpts.MigrationToken, confChangeInterceptor),
+			LeaderServices: []string{"RawKV"},
+			StaticServices: staticServingServices,
+			Admin: internalraftadmin.ServerOptions{
+				VersionCASCapable: rt.VersionCASCapable,
+				Membership:        migrationMembershipInterceptor(rt, shardStore, proposerForGroup(rt, shardGroups), adminGRPCOpts.MigrationToken, confChangeInterceptor),
+			},
 		})
 		reflection.Register(gs)
 

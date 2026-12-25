@@ -2101,7 +2101,7 @@ func (s transportTestRaftAdmin) Status(ctx context.Context, req *pb.RaftAdminSta
 	if engine == nil {
 		return &pb.RaftAdminStatusResponse{}, nil
 	}
-	return raftadmin.NewServer(engine).Status(ctx, req)
+	return raftadmin.NewServer(engine, raftadmin.ServerOptions{}).Status(ctx, req)
 }
 
 func startTransportTestServers(nodes []*transportTestNode, peers []Peer) {

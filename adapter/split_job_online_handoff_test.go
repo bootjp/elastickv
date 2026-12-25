@@ -129,7 +129,7 @@ func TestOnlineSplitLegacyFenceRejectsRefreshedGoal(t *testing.T) {
 		if oldJob.TransferPreflightDone {
 			break
 		}
-		_, err := server.preflightSplitTransferPages(ctx, oldJob, preflightPagesPerTick)
+		_, err := server.preflightSplitTransferPages(ctx, oldJob, preflightPagesPerTick, false)
 		require.NoError(t, err)
 		oldJob = loadTransferJob(t, ctx, catalog, job.JobID)
 	}

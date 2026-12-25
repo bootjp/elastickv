@@ -146,6 +146,5 @@ func (c *ShardedCoordinator) dispatchCAS(ctx context.Context, group *OperationGr
 	mut := elemToMutation(elem)
 	c.observeMutation(route.RouteID, mut, group.KeyVizLabel)
 	ctx = context.WithValue(ctx, leaderIssuedCommitTSContextKey{}, true)
-	return c.dispatchSingleShardTxn(ctx, 0, 0, 0, elem.Key, route.GroupID, []*pb.Mutation{mut}, nil,
-		0, nil)
+	return c.dispatchSingleShardTxn(ctx, route.GroupID, singleShardTxn{meta: TxnMeta{PrimaryKey: elem.Key}, mutations: []*pb.Mutation{mut}})
 }
