@@ -5098,7 +5098,7 @@ func (s *ShardStore) LatestCommitTSWithReadFence(ctx context.Context, key []byte
 	if err := s.verifyTargetReadinessForRange(ctx, g, route, key, nextScanCursor(key)); err != nil {
 		return 0, false, err
 	}
-	return s.proxyLatestCommitTS(ctx, g, key, readRouteVersion)
+	return s.proxyLatestCommitTS(ctx, g, key, 0, readRouteVersion)
 }
 
 func (s *ShardStore) LatestCommitTSGroupWithReadFence(ctx context.Context, key []byte, groupID uint64, readRouteVersion uint64) (uint64, bool, error) {
@@ -5133,7 +5133,7 @@ func (s *ShardStore) LatestCommitTSGroupWithReadFence(ctx context.Context, key [
 	if err := s.verifyTargetReadinessForRange(ctx, g, route, key, nextScanCursor(key)); err != nil {
 		return 0, false, err
 	}
-	return s.proxyLatestCommitTSGroup(ctx, g, key, groupID, readRouteVersion)
+	return s.proxyLatestCommitTS(ctx, g, key, groupID, readRouteVersion)
 }
 
 func (s *ShardStore) VersionsExistAtOrBeforeGroupWithReadFence(ctx context.Context, keys [][]byte, groupID uint64, ts uint64, readRouteVersion uint64) ([]bool, bool, error) {
@@ -5282,32 +5282,7 @@ func latestStagedCommitTS(ctx context.Context, g *ShardGroup, route distribution
 	}
 }
 
-func (s *ShardStore) proxyLatestCommitTS(ctx context.Context, g *ShardGroup, key []byte, readRouteVersion uint64) (uint64, bool, error) {
-	engine := engineForGroup(g)
-	if engine == nil {
-		return 0, false, nil
-	}
-	addr := leaderAddrFromEngine(engine)
-	if addr == "" {
-		return 0, false, errors.WithStack(ErrLeaderNotFound)
-	}
-
-	conn, err := s.connCache.ConnFor(addr)
-	if err != nil {
-		return 0, false, err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
-	defer cancel()
-	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawLatestCommitTS(ctx, &pb.RawLatestCommitTSRequest{Key: key, ReadRouteVersion: readRouteVersion})
-	if err != nil {
-		return 0, false, errors.WithStack(err)
-	}
-	return resp.Ts, resp.Exists, nil
-}
-
-func (s *ShardStore) proxyLatestCommitTSGroup(ctx context.Context, g *ShardGroup, key []byte, groupID uint64, readRouteVersion uint64) (uint64, bool, error) {
+func (s *ShardStore) proxyLatestCommitTS(ctx context.Context, g *ShardGroup, key []byte, groupID uint64, readRouteVersion uint64) (uint64, bool, error) {
 	engine := engineForGroup(g)
 	if engine == nil {
 		return 0, false, nil
@@ -7109,19 +7084,7 @@ func (s *ShardStore) proxyRawGet(ctx context.Context, g *ShardGroup, req *pb.Raw
 	return readRawPoint(ctx, conn, req)
 }
 
-func (s *ShardStore) proxyRawScanAt(
-	ctx context.Context,
-	g *ShardGroup,
-	start []byte,
-	end []byte,
-	limit int,
-	ts uint64,
-	reverse bool,
-	groupID uint64,
-	readRouteVersion uint64,
-	routeStart []byte,
-	routeEnd []byte,
-) ([]*store.KVPair, error) {
+func (s *ShardStore) proxyScanPages(ctx context.Context, g *ShardGroup, req *pb.RawScanAtRequest) (*pb.RawScanAtResponse, error) {
 	engine := engineForGroup(g)
 	if engine == nil {
 		return nil, store.ErrNotSupported
@@ -7139,9 +7102,26 @@ func (s *ShardStore) proxyRawScanAt(
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
+	resp, err := readRawScanPages(ctx, cli, req)
+	return resp, errors.WithStack(err)
+}
+
+func (s *ShardStore) proxyRawScanAt(
+	ctx context.Context,
+	g *ShardGroup,
+	start []byte,
+	end []byte,
+	limit int,
+	ts uint64,
+	reverse bool,
+	groupID uint64,
+	readRouteVersion uint64,
+	routeStart []byte,
+	routeEnd []byte,
+) ([]*store.KVPair, error) {
 	groupID, routeStart, routeEnd = generationProxyScanBounds(ctx, groupID, routeStart, routeEnd)
 	keysOnly := reverse && reverseKeyRowsOnly(ctx)
-	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
+	resp, err := s.proxyScanPages(ctx, g, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
@@ -7155,7 +7135,7 @@ func (s *ShardStore) proxyRawScanAt(
 		RouteBoundsPresent: routeScanBoundsPresent(routeStart, routeEnd),
 	})
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 
 	return rawScanResponseRows(resp, keysOnly), nil
@@ -7174,24 +7154,7 @@ func (s *ShardStore) proxyRawScanKeysAt(
 	routeEnd []byte,
 	routeBoundsPresent bool,
 ) ([][]byte, error) {
-	engine := engineForGroup(g)
-	if engine == nil {
-		return nil, store.ErrNotSupported
-	}
-	addr := leaderAddrFromEngine(engine)
-	if addr == "" {
-		return nil, errors.WithStack(ErrLeaderNotFound)
-	}
-
-	conn, err := s.connCache.ConnFor(addr)
-	if err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
-	defer cancel()
-	cli := pb.NewRawKVClient(conn)
-	resp, err := readRawScanPages(ctx, cli, &pb.RawScanAtRequest{
+	resp, err := s.proxyScanPages(ctx, g, &pb.RawScanAtRequest{
 		StartKey:           start,
 		EndKey:             end,
 		Limit:              int64(limit),
@@ -7204,7 +7167,7 @@ func (s *ShardStore) proxyRawScanKeysAt(
 		RouteBoundsPresent: routeBoundsPresent,
 	})
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 
 	out := make([][]byte, 0, len(resp.Kv))
