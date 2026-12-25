@@ -64,6 +64,13 @@ For earlier pre-release formats without the current capacity records, finish
 those jobs before upgrading. See [V4 protected cutover](2026_12_19_proposed_v4_protected_cutover.md)
 for the older hold and allowance formats.
 
+After ownership cutover, the source and destination Redis listeners can
+temporarily see different catalog versions. On protected Redis listeners,
+a forwarded list command or EXEC that would need another forwarding hop
+returns `ERR route cutover pending` before executing. The normal single-hop
+path resumes after catalog convergence. This rejection is distinct from an
+indeterminate result after a write attempt.
+
 ## Apply and recovery
 
 The fence rejects RAW writes and settled PREPARE entries at or below the group's applied watermark. Keep the existing always-fenced one-phase apply. Establish or reject the PREPARE before a primary decides COMMIT. A secondary with an already decided commit must still complete at its original timestamp, even after the watermark advances. ABORT and lock resolution also remain available.

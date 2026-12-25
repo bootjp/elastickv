@@ -363,7 +363,7 @@ func TestRedisRangeListVerifiesLeaderBeforeSnapshot(t *testing.T) {
 		return 0, nil
 	}
 
-	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"))
+	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v1"}, got)
 	require.Equal(t, 2, coord.leaseCalls)
@@ -397,7 +397,7 @@ func TestRedisRangeListFencesEveryStorageReadGroup(t *testing.T) {
 		return 0, nil
 	}
 
-	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"))
+	got, err := server.rangeList(context.Background(), key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v1"}, got)
 	require.Equal(t, 6, coord.leaseCalls)
@@ -440,7 +440,7 @@ func TestRedisRangeListRetriesWhenReadFenceRouteVersionChangesDuringScan(t *test
 	coord.groupForKey = readFenceRouteVersionGroupForKey(routeA, routeB)
 	server := NewRedisServer(nil, "", st, coord, nil, nil)
 
-	got, err := server.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	got, err := server.rangeList(ctx, key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v2"}, got)
 	require.GreaterOrEqual(t, countReadKey(coord.leaseKeys, routeA), 2)

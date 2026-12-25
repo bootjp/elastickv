@@ -49,16 +49,19 @@ func bootstrapNetworkRedisProfile(t *testing.T) ([]*multiEnablementProcess, raft
 
 func bootstrapNetworkRedisClients(t *testing.T, processes []*multiEnablementProcess) map[*multiEnablementProcess]*redis.Client {
 	t.Helper()
-	return bootstrapNetworkRedisClientsWithAliases(t, processes, nil)
+	clients, _ := bootstrapNetworkRedisClientsWithAliases(t, processes, nil)
+	return clients
 }
 
-func bootstrapNetworkRedisClientsWithAliases(t *testing.T, processes []*multiEnablementProcess, aliases map[*multiEnablementProcess]string) map[*multiEnablementProcess]*redis.Client {
+func bootstrapNetworkRedisClientsWithAliases(t *testing.T, processes []*multiEnablementProcess, aliases map[*multiEnablementProcess]string) (map[*multiEnablementProcess]*redis.Client, map[*multiEnablementProcess]*monitoring.Registry) {
 	t.Helper()
 	leaders := make(map[string]string, len(processes))
 	clients := make(map[*multiEnablementProcess]*redis.Client, len(processes))
+	registries := make(map[*multiEnablementProcess]*monitoring.Registry, len(processes))
 	start := make([]func(), 0, len(processes))
 	for _, process := range processes {
-		launch, address, client := bootstrapNetworkPrepareRedis(t, process, leaders)
+		launch, address, client, registry := bootstrapNetworkPrepareRedis(t, process, leaders)
+		registries[process] = registry
 		leaders[process.runtime.Spec.Address] = address
 		if alias := aliases[process]; alias != "" {
 			leaders[alias] = address
@@ -70,10 +73,10 @@ func bootstrapNetworkRedisClientsWithAliases(t *testing.T, processes []*multiEna
 	for _, launch := range start {
 		launch()
 	}
-	return clients
+	return clients, registries
 }
 
-func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess, leaders map[string]string) (func(), string, *redis.Client) {
+func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess, leaders map[string]string) (func(), string, *redis.Client, *monitoring.Registry) {
 	t.Helper()
 	registry := monitoring.NewRegistry("network-redis", process.runtime.Spec.Address)
 	tracker := kv.NewActiveTimestampTracker()
@@ -85,7 +88,7 @@ func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess,
 	t.Cleanup(server.Stop)
 	client := redis.NewClient(&redis.Options{Addr: listener.Addr().String(), Protocol: 2, DisableIdentity: true, MaxRetries: -1, ContextTimeoutEnabled: true})
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	return func() { runRedisServer(process.ctx, process.eg, server, compactor) }, listener.Addr().String(), client
+	return func() { runRedisServer(process.ctx, process.eg, server, compactor) }, listener.Addr().String(), client, registry
 }
 
 func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {

@@ -17,6 +17,16 @@ import (
 	"github.com/tidwall/redcon"
 )
 
+// The connection name marks the first hop on the existing Redis protocol.
+// It grants no access. A named connection can only decline further forwarding.
+const redisForwardedClientName = "elastickv-forwarded"
+
+var errRedisForwardingRoutePending = errors.New("ERR route cutover pending")
+
+func (r *RedisServer) forwardedRequest(conn redcon.Conn) bool {
+	return r.requestAdmission != nil && getConnState(conn).clientName == redisForwardedClientName
+}
+
 const (
 	defaultRedisLeaderClientPoolSize         = 4
 	defaultRedisBlockingLeaderClientPoolSize = 4
@@ -66,6 +76,10 @@ func (r *RedisServer) proxyTransactionToLeaderForKey(conn redcon.Conn, routingKe
 }
 
 func (r *RedisServer) proxyTransactionToLeaderAddr(conn redcon.Conn, queue []redcon.Command, leaderAddr string) {
+	if r.forwardedRequest(conn) {
+		writeRedisError(conn, errRedisForwardingRoutePending)
+		return
+	}
 	cli := r.getOrCreateLeaderClient(leaderAddr)
 
 	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
@@ -207,7 +221,7 @@ func (r *RedisServer) execTxPipeline(ctx context.Context, cli *redis.Client, que
 		// An owned EXEC cannot retry a lost reply under a new target-side MULTI
 		// owner. A dedicated client also lets revocation interrupt socket reads
 		// without closing a pooled connection belonging to another request.
-		owned := redis.NewClient(&redis.Options{Addr: cli.Options().Addr, PoolSize: 1,
+		owned := redis.NewClient(&redis.Options{Addr: cli.Options().Addr, PoolSize: 1, ClientName: cli.Options().ClientName,
 			MaxRetries: -1, ContextTimeoutEnabled: true})
 		cancelDone := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() { _ = owned.Close(); close(cancelDone) })
@@ -309,7 +323,8 @@ func isRedisReadFenceUnavailable(err error) bool {
 
 func isRedisExecTerminalProxyError(err error) bool {
 	return isExactRedisExecTerminalProxyError(err, errRedisExecRouteChangedAfterAmbiguousAttempt) ||
-		isExactRedisExecTerminalProxyError(err, errRedisExecSplitShardLeaders)
+		isExactRedisExecTerminalProxyError(err, errRedisExecSplitShardLeaders) ||
+		isExactRedisExecTerminalProxyError(err, errRedisForwardingRoutePending)
 }
 
 func isExactRedisExecTerminalProxyError(err error, sentinel error) bool {
@@ -425,8 +440,12 @@ func (r *RedisServer) getOrCreateLeaderClient(addr string) *redis.Client {
 	// A leader may apply a non-idempotent command before its reply is lost.
 	// Replaying at the transport layer creates a new request and bypasses
 	// request-scoped deduplication, so leave that outcome indeterminate.
-	cli = redis.NewClient(&redis.Options{Addr: addr, PoolSize: r.leaderClientPoolSize(),
-		MaxRetries: -1, ContextTimeoutEnabled: r.requestAdmission != nil})
+	opts := &redis.Options{Addr: addr, PoolSize: r.leaderClientPoolSize(),
+		MaxRetries: -1, ContextTimeoutEnabled: r.requestAdmission != nil}
+	if r.requestAdmission != nil {
+		opts.ClientName = redisForwardedClientName
+	}
+	cli = redis.NewClient(opts)
 	r.leaderClients[addr] = cli
 	return cli
 }
@@ -515,6 +534,10 @@ func (r *RedisServer) proxyToLeader(conn redcon.Conn, cmd redcon.Command, key []
 	routeKey := redisUserRouteKey(key)
 	if r.coordinator.IsLeaderForKey(routeKey) {
 		return false
+	}
+	if r.forwardedRequest(conn) {
+		writeRedisError(conn, errRedisForwardingRoutePending)
+		return true
 	}
 	cli, err := r.leaderClientForRedisUserKey(key)
 	if err != nil {

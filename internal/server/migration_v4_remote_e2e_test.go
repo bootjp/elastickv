@@ -25,6 +25,7 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
+	"github.com/bootjp/elastickv/monitoring"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -41,6 +42,9 @@ import (
 
 const remoteV4TestToken = "protected-v4-migration-test-only"
 const v4BaselineRedisFence = "!redis|txn-wide-list|v4-retired-list"
+const v4AbortedTxnKey = "v4-aborted-txn"
+const v4AbortedTxnLockKey = "!txn|lock|" + v4AbortedTxnKey
+const v4ProxyList = "v4-proxy-list"
 
 func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	artifacts := t.TempDir()
@@ -79,20 +83,24 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	activateProtectedV4RedisPrefixFences(t, nodes, targets)
+	seedV4ResolvedLockHistory(t, ctx, leader)
 	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
 	assertV4PrepareDrainPending(t, ctx, nodes[targetIndex])
 	for i, node := range nodes {
 		runV4PrepareDrain(node)
-		startV4RedisCatalogWatcher(node, routes[i])
+		if i != targetIndex {
+			startV4RedisCatalogWatcher(node, routes[i])
+		}
 	}
 	waitForV4PrepareDrain(t, ctx, nodes[targetIndex], phaseDFloor)
 	targetAliases := make(map[*multiEnablementProcess]string, len(nodes))
 	for i, node := range nodes {
 		targetAliases[node] = targets[i].Spec.Address
 	}
-	redisClients := bootstrapNetworkRedisClientsWithAliases(t, nodes, targetAliases)
+	redisClients, redisRegistries := bootstrapNetworkRedisClientsWithAliases(t, nodes, targetAliases)
 	const redisList = "v4-moved-list"
 	require.NoError(t, redisClients[leader].RPush(ctx, redisList, "first", "second").Err(), "seed Redis list through the protected source")
+	require.NoError(t, redisClients[leader].RPush(ctx, v4ProxyList, "seed").Err())
 	expirySet, err := redisClients[leader].PExpire(ctx, redisList, 5*time.Minute).Result()
 	require.NoError(t, err)
 	require.True(t, expirySet)
@@ -210,9 +218,31 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	})
 	require.Equal(t, sourceAuthority.Term, leader.runtime.Engine.Status().Term, "catalog leader remained distinct during transfer")
 	require.Equal(t, targetAuthority.Term, remoteTarget.Engine.Status().Term, "destination leader remained distinct during transfer")
+	assertV4RedisRejectsReciprocalProxy(t, ctx, redisClients[leader], routes[targetIndex], leader.runtime.Spec.ID,
+		redisRegistries[leader], redisRegistries[nodes[targetIndex]])
+	// Queue a read while the target has its old catalog. EXEC acquires a
+	// complete current snapshot when it evaluates the queued commands.
+	queued := redisClients[nodes[targetIndex]].Conn()
+	defer func() { _ = queued.Close() }()
+	require.NoError(t, queued.Do(ctx, "MULTI").Err())
+	require.Equal(t, "QUEUED", queued.Do(ctx, "LRANGE", v4ProxyList, 0, -1).Val())
+	startV4RedisCatalogWatcher(nodes[targetIndex], routes[targetIndex])
 	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
 		return protectedV4RedisListPromoted(routes[targetIndex], redisList, remoteTarget.Spec.ID)
 	})
+	items, err := redisClients[leader].LRange(ctx, v4ProxyList, 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{"seed"}, items, "rejected forwards cannot apply")
+	length, err := redisClients[leader].RPush(ctx, v4ProxyList, "retried").Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, length, "the same first hop works once catalogs agree")
+	result, err := queued.Do(ctx, "EXEC").Slice()
+	require.NoError(t, err)
+	require.Equal(t, []any{[]any{"seed", "retried"}}, result)
+	enabled, unproven, _, err := kv.InspectPrepareEvidence(ctx, remoteTarget.Store, 0)
+	require.NoError(t, err)
+	require.True(t, enabled)
+	require.False(t, unproven, "a real resolved source lock does not leave an unproven staged lock on the destination")
 	assertV4InheritedRedisFence(t, ctx, nodes[targetIndex], decision, retiredFloor)
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[targetIndex], routes[targetIndex], redisClients[nodes[targetIndex]], remoteTarget, redisList)
 	runProtectedV4Jepsen(t, ctx, redisClients[nodes[targetIndex]])
@@ -364,6 +394,61 @@ func startV4RedisCatalogWatcher(node *multiEnablementProcess, routes *distributi
 	})
 }
 
+// Delay just the target's catalog watcher through publication. The new source
+// view routes to the target leader. Its stale view still routes to the source.
+func assertV4RedisRejectsReciprocalProxy(t *testing.T, ctx context.Context, source *redis.Client,
+	stale *distribution.Engine, sourceGroup uint64, sourceMetrics, targetMetrics *monitoring.Registry,
+) {
+	t.Helper()
+	route, ok := stale.GetRoute([]byte(v4ProxyList))
+	require.True(t, ok)
+	require.Equal(t, sourceGroup, route.GroupID, "target still routes the key to the source")
+	client := source.WithTimeout(2 * time.Second)
+	for _, tc := range []struct {
+		command string
+		call    func(*testing.T) error
+	}{
+		{"LRANGE", func(*testing.T) error { return client.LRange(ctx, v4ProxyList, 0, -1).Err() }},
+		{"EXEC", func(t *testing.T) error {
+			conn := client.Conn()
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.Do(ctx, "MULTI").Err())
+			require.Equal(t, "QUEUED", conn.Do(ctx, "RPUSH", v4ProxyList, "must-not-execute").Val())
+			return conn.Do(ctx, "EXEC").Err()
+		}},
+		{"RPUSH", func(*testing.T) error { return client.RPush(ctx, v4ProxyList, "must-not-append").Err() }},
+		{"LPOP", func(*testing.T) error { return client.LPop(ctx, v4ProxyList).Err() }},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			sourceBefore := v4RedisRequestCount(t, sourceMetrics, tc.command)
+			targetBefore := v4RedisRequestCount(t, targetMetrics, tc.command)
+			require.EqualError(t, tc.call(t), "ERR route cutover pending")
+			require.Equal(t, sourceBefore+1, v4RedisRequestCount(t, sourceMetrics, tc.command), "no hop back to the source")
+			require.Equal(t, targetBefore+1, v4RedisRequestCount(t, targetMetrics, tc.command), "one hop to the target")
+		})
+	}
+}
+
+func v4RedisRequestCount(t *testing.T, registry *monitoring.Registry, command string) float64 {
+	t.Helper()
+	families, err := registry.Gatherer().Gather()
+	require.NoError(t, err)
+	var total float64
+	for _, family := range families {
+		if family.GetName() != "elastickv_redis_requests_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "command" && label.GetValue() == command {
+					total += metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return total
+}
+
 func assertV4RedisExecAfterDestinationFailover(t *testing.T, ctx context.Context, client *redis.Client,
 	routes *distribution.Engine, target *clusterbootstrap.GroupRuntime, key string,
 ) {
@@ -395,7 +480,7 @@ func startV4RecoveredRedis(t *testing.T, node *multiEnablementProcess, target *c
 		addresses[peer.runtime.Spec.Address] = clients[peer].Options().Addr
 		addresses[targets[i].Spec.Address] = clients[peer].Options().Addr
 	}
-	launch, addr, client := bootstrapNetworkPrepareRedis(t, node, addresses)
+	launch, addr, client, _ := bootstrapNetworkPrepareRedis(t, node, addresses)
 	addresses[node.runtime.Spec.Address] = addr
 	addresses[target.Spec.Address] = addr
 	launch()
@@ -639,6 +724,45 @@ func retireV4BaselineRedisFence(t *testing.T, legacy []*multiEnablementProcess, 
 		}
 	}, enablementE2EWait, 100*time.Millisecond)
 	return ts
+}
+
+func seedV4ResolvedLockHistory(t *testing.T, ctx context.Context, leader *multiEnablementProcess) {
+	t.Helper()
+	key := []byte(v4AbortedTxnKey)
+	var owned context.Context
+	var finish func(error) error
+	var err error
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		owned, finish, err = leader.domain.OperationAdmission(ctx, leader.runtime.Spec.ID, kv.AdmissionData)
+		require.NoError(c, err)
+	}, enablementE2EWait, bootstrapE2EWaitInterval)
+	start := leader.runtime.Store.LastCommitTS() + 1
+	txn := kv.NewTransactionWithProposer(leader.runtime.Engine)
+	defer txn.Close()
+	for _, phase := range []pb.Phase{pb.Phase_PREPARE, pb.Phase_ABORT} {
+		_, err = txn.Commit(owned, []*pb.Request{bootstrapMigrationFenceTxn(phase, key, nil, []byte("aborted"), start, start+1, 0)})
+		if err != nil {
+			break
+		}
+	}
+	require.NoError(t, finish(err))
+	st := leader.runtime.Store
+	lock := []byte(v4AbortedTxnLockKey)
+	historical, err := st.GetAt(ctx, lock, start)
+	require.NoError(t, err)
+	require.NotEmpty(t, historical, "the lock is still present in the earlier snapshot")
+	_, err = st.GetAt(ctx, lock, ^uint64(0))
+	require.ErrorIs(t, err, store.ErrKeyNotFound, "ABORT hides the lock from the current view")
+	tombstone, err := st.CommittedVersionAt(ctx, lock, start+1)
+	require.NoError(t, err)
+	require.True(t, tombstone)
+	versions, err := st.ExportVersions(ctx, store.ExportVersionsOptions{
+		StartKey: lock, EndKey: store.PrefixScanEnd(lock), MaxCommitTSInclusive: ^uint64(0),
+		KeyFamily: distribution.MigrationFamilyTxnLock, MaxVersions: 8, MaxBytes: 1 << 10, MaxScannedBytes: 1 << 10,
+	})
+	require.NoError(t, err)
+	require.True(t, versions.Done)
+	require.Empty(t, versions.Versions, "legacy export excludes even explicitly selected historical txn locks")
 }
 
 func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIdentity,
