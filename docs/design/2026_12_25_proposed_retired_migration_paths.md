@@ -46,6 +46,18 @@ Use the same bounded read retry for Get and RawGet, including the read
 that checks an uncertain write. Keep the 9,999 iterations, equality checks
 and mutation retry policy unchanged. A storage error must still fail.
 
+## Test preconditions
+
+A prepared DynamoDB delete must receive its commit timestamp before the
+condition check seals the read. Reserve it through the leader and hold
+the commit until the guard observes the lock. Exercise consecutive logical
+ticks so the test catches collisions within one physical millisecond.
+
+Use a reader that returns a known error to check that Pebble restore waits
+for the maintenance lock. An empty input replaces the database and can
+mask a missing lock behind disk writes. Keep the separate test that
+restores an empty snapshot and checks data and retention metadata.
+
 ## Compatibility and checks
 
 This removes Go symbols for which the repository has no runtime caller.
