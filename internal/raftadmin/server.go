@@ -7,20 +7,21 @@ import (
 	"sync"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	pb "github.com/bootjp/elastickv/proto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
+type clusterReader interface {
+	raftengine.StatusReader
+	raftengine.ConfigReader
+}
+
 type Server struct {
-	engine raftengine.Engine
-	admin  raftengine.Admin
-	// interceptor is invoked from AddVoter/AddLearner before the
-	// underlying Raft engine proposes the conf-change. nil = no
-	// pre-step (the pre-7c posture). Stage 7c wires the encryption-
-	// aware adapter via NewServerWithInterceptor; encryption-unaware
-	// builds keep this nil.
-	interceptor MembershipChangeInterceptor
+	engine      clusterReader
+	admin       raftengine.Admin
+	interceptor raftmembership.AddHook
 	// membershipMu serializes the pre-add interceptor and the configuration
 	// proposal through completion. This closes the window where a concurrent
 	// membership RPC could mutate encryption metadata before the engine exposes
@@ -31,17 +32,14 @@ type Server struct {
 	pb.UnimplementedRaftAdminServer
 }
 
-func NewServer(engine raftengine.Engine) *Server {
+func NewServer(engine clusterReader) *Server {
 	return NewServerWithInterceptor(engine, nil)
 }
 
-// NewServerWithInterceptor constructs a Server with an optional
-// pre-step that runs before AddVoter/AddLearner propose the
-// conf-change. See [MembershipChangeInterceptor]. Passing nil is
-// equivalent to [NewServer] — the pre-step is skipped and the
-// conf-change runs exactly as the pre-7c posture.
-func NewServerWithInterceptor(engine raftengine.Engine, interceptor MembershipChangeInterceptor, versionCASCapable ...bool) *Server {
-	admin, _ := any(engine).(raftengine.Admin)
+// NewServerWithInterceptor runs the optional membership hook under the same
+// lock as the configuration proposal. Only promotion-aware hooks run on promotion.
+func NewServerWithInterceptor(engine clusterReader, interceptor raftmembership.AddHook, versionCASCapable ...bool) *Server {
+	admin, _ := engine.(raftengine.Admin)
 	return &Server{
 		engine:            engine,
 		admin:             admin,
@@ -214,7 +212,7 @@ func (s *Server) PromoteLearner(ctx context.Context, req *pb.RaftAdminPromoteLea
 }
 
 func (s *Server) checkPromotionInterceptor(ctx context.Context, id string) error {
-	hook, ok := s.interceptor.(MembershipPromotionInterceptor)
+	hook, ok := s.interceptor.(raftmembership.PromotionHook)
 	if !ok {
 		return nil
 	}

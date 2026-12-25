@@ -5,7 +5,7 @@ import (
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/noderuntime"
-	"github.com/bootjp/elastickv/internal/raftadmin"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/cockroachdb/errors"
 )
@@ -20,10 +20,10 @@ func dedicatedTimestampCutoverOptions(groups map[uint64]*kv.ShardGroup) []adapte
 type prepareEvidenceMembershipGate struct {
 	probe   func(context.Context, uint64, string) error
 	groupID uint64
-	next    raftadmin.MembershipChangeInterceptor
+	next    raftmembership.AddHook
 }
 
-func newPrepareEvidenceMembershipGate(shards *kv.ShardStore, groupID uint64, next raftadmin.MembershipChangeInterceptor) raftadmin.MembershipChangeInterceptor {
+func newPrepareEvidenceMembershipGate(shards *kv.ShardStore, groupID uint64, next raftmembership.AddHook) raftmembership.AddHook {
 	return &prepareEvidenceMembershipGate{probe: shards.CheckPrepareEvidenceMember, groupID: groupID, next: next}
 }
 

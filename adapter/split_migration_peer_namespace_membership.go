@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bootjp/elastickv/internal/raftadmin"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -23,17 +23,17 @@ type MigrationNamespaceMembershipGate struct {
 	engine   raftengine.Engine
 	Proposer raftengine.Proposer
 	probe    func(context.Context, string, *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error)
-	Next     raftadmin.MembershipChangeInterceptor
+	Next     raftmembership.AddHook
 	// deriveNodeID maps a Raft member ID to its numeric node ID; the binary
 	// passes the concrete engine's derivation.
 	deriveNodeID func(string) uint64
 }
 
-var _ raftadmin.MembershipChangeInterceptor = (*MigrationNamespaceMembershipGate)(nil)
+var _ raftmembership.AddHook = (*MigrationNamespaceMembershipGate)(nil)
 
-var _ raftadmin.MembershipPromotionInterceptor = (*MigrationNamespaceMembershipGate)(nil)
+var _ raftmembership.PromotionHook = (*MigrationNamespaceMembershipGate)(nil)
 
-func NewMigrationNamespaceMembershipGate(st store.MVCCStore, engine raftengine.Engine, proposer raftengine.Proposer, token string, next raftadmin.MembershipChangeInterceptor, deriveNodeID func(string) uint64, providers ...kv.GRPCDialOptionsForAddress) *MigrationNamespaceMembershipGate {
+func NewMigrationNamespaceMembershipGate(st store.MVCCStore, engine raftengine.Engine, proposer raftengine.Proposer, token string, next raftmembership.AddHook, deriveNodeID func(string) uint64, providers ...kv.GRPCDialOptionsForAddress) *MigrationNamespaceMembershipGate {
 	return &MigrationNamespaceMembershipGate{store: st, engine: engine, Proposer: proposer, Next: next, deriveNodeID: deriveNodeID,
 		probe: func(ctx context.Context, address string, request *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
 			conn, err := kv.NewGRPCClient(address, providers...)
@@ -49,25 +49,15 @@ func NewMigrationNamespaceMembershipGate(st store.MVCCStore, engine raftengine.E
 func (g *MigrationNamespaceMembershipGate) PreAddMember(ctx context.Context, id, address string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if err := g.authorize(ctx, id, address); err != nil {
-		return err
-	}
-	if g.Next != nil {
-		return errors.WithStack(g.Next.PreAddMember(ctx, id, address))
-	}
-	return nil
+	gate := raftmembership.Gate{Check: g.authorize, Next: g.Next}
+	return errors.WithStack(gate.PreAddMember(ctx, id, address))
 }
 
 func (g *MigrationNamespaceMembershipGate) PrePromoteMember(ctx context.Context, id, address string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if err := g.authorize(ctx, id, address); err != nil {
-		return err
-	}
-	if next, ok := g.Next.(raftadmin.MembershipPromotionInterceptor); ok {
-		return errors.WithStack(next.PrePromoteMember(ctx, id, address))
-	}
-	return nil
+	gate := raftmembership.Gate{Check: g.authorize, Next: g.Next}
+	return errors.WithStack(gate.PrePromoteMember(ctx, id, address))
 }
 
 func (g *MigrationNamespaceMembershipGate) authorize(ctx context.Context, id, address string) error {

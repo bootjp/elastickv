@@ -127,7 +127,7 @@ var (
 	ErrKEKNotConfigured = errors.New("encryption: KEK not configured on this node; cannot unwrap wrapped DEK material")
 
 	// ErrWriterUint16Collision is the Stage 7c §3.3 typed error returned
-	// by the encryption-aware MembershipChangeInterceptor when a new
+	// by the encryption registration hook when a new
 	// node's NodeID16 collides with an existing member's writer-
 	// registry row at the same uint16 truncation but with a different
 	// FullNodeID. The §3.1 read-before-propose guard catches the

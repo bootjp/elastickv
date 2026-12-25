@@ -887,7 +887,7 @@ func startBoundGRPCServer(
 	))
 	pb.RegisterDistributionServer(gs, distServer)
 	clusterbootstrap.RuntimeCore(rt).RegisterGRPC(gs)
-	internalraftadmin.RegisterOperationalServices(ctx, gs, rt.Engine, []string{"RawKV"})
+	internalraftadmin.RegisterOperationalServices(ctx, gs, rt.Engine, internalraftadmin.OperationalServices{LeaderServices: []string{"RawKV"}})
 	reflection.Register(gs)
 
 	srv := gs

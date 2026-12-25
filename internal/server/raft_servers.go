@@ -17,6 +17,7 @@ import (
 	internalraftadmin "github.com/bootjp/elastickv/internal/raftadmin"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -119,7 +120,7 @@ func startRaftServers(
 	adminServer *adapter.AdminServer,
 	adminGRPCOpts nodeauth.AdminGRPCInterceptors,
 	forwardDeps adminForwardServerDeps,
-	confChangeInterceptor internalraftadmin.MembershipChangeInterceptor,
+	confChangeInterceptor raftmembership.AddHook,
 	encWiring encryptionwiring.WriteWiring,
 	sqsPartitionResolver kv.PartitionResolver,
 	routeEngine *distribution.Engine,
@@ -223,18 +224,12 @@ func startRaftServers(
 		encryptionwiring.RegisterAdminServer(gs, encryptionAdminServer)
 		registerAdminForwardServer(gs, forwardDeps, forwardLogger)
 		clusterbootstrap.RuntimeCore(rt).RegisterGRPC(gs)
-		// Stage 7c §3.1: pass the encryption-aware pre-register hook
-		// (nil when encryption is not wired); raftadmin.Server invokes
-		// it before AddVoter/AddLearner propose the conf-change.
-		internalraftadmin.RegisterOperationalServicesWithInterceptorAndStaticServing(
-			ctx,
-			gs,
-			rt.Engine,
-			[]string{"RawKV"},
-			staticServingServices,
-			migrationMembershipInterceptor(rt, shardStore, proposerForGroup(rt, shardGroups), adminGRPCOpts.MigrationToken, confChangeInterceptor),
-			rt.VersionCASCapable,
-		)
+		internalraftadmin.RegisterOperationalServices(ctx, gs, rt.Engine, internalraftadmin.OperationalServices{
+			VersionCASCapable: rt.VersionCASCapable,
+			LeaderServices:    []string{"RawKV"},
+			StaticServices:    staticServingServices,
+			Membership:        migrationMembershipInterceptor(rt, shardStore, proposerForGroup(rt, shardGroups), adminGRPCOpts.MigrationToken, confChangeInterceptor),
+		})
 		reflection.Register(gs)
 
 		grpcSock, err := lc.Listen(ctx, "tcp", rt.Spec.Address)

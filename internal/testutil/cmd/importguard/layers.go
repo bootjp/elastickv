@@ -173,7 +173,7 @@ var importAllowlists = []layerRule{
 		Dir: "adapter",
 		Only: []string{
 			"distribution", "internal", "internal/admin", "internal/backup", "internal/encryption", "internal/fskeys", "internal/memcomparable",
-			"internal/peersession", "internal/raftadmin", "internal/raftbootstrap", "internal/raftengine",
+			"internal/peersession", "internal/raftbootstrap", "internal/raftengine", "internal/raftmembership",
 			"internal/rawtrace", "internal/s3keys", "keyviz", "kv", "monitoring", "proto", "store",
 		},
 		Why: "protocol adapters sit on the coordinator and never reach into wiring",
@@ -183,7 +183,8 @@ var importAllowlists = []layerRule{
 	{Dir: "internal", Exact: true, Only: []string{"proto"}, Why: "shared helpers (token files, gRPC options) are imported by every layer, so they stay a leaf over proto"},
 	{Dir: "internal/backup", Only: []string{"internal/memcomparable", "internal/pathsafety", "internal/s3keys", "proto"}, Why: "the backup format is a codec that adapters and offline tools share"},
 	{Dir: "internal/peersession", Only: []string{"internal", "internal/raftbootstrap", "proto"}, Why: "peer-session authentication sits below the Raft transport that uses it"},
-	{Dir: "internal/raftadmin", Only: []string{"internal/raftengine", "proto"}, Why: "the Raft admin service works through the engine-neutral interface"},
+	{Dir: "internal/raftmembership", Only: []string{}, Why: "membership checks are independent of the engine and admin transport"},
+	{Dir: "internal/raftadmin", Only: []string{"internal/raftengine", "internal/raftmembership", "proto"}, Why: "the Raft admin service works through the engine-neutral interface"},
 	{Dir: "internal/raftadmission", Only: []string{"internal", "internal/peersession", "internal/raftbootstrap", "internal/raftengine", "proto"}, Why: "Raft admission checks work through the engine-neutral interface"},
 	{Dir: "internal/runtimehealth", Only: []string{"internal/monoclock", "internal/raftengine"}, Why: "runtime health reads engine state only"},
 	{Dir: "internal/snapshotoffload", Only: []string{"internal/raftengine", "internal/pathsafety", "proto"}, Why: "snapshot offload reads the engine's snapshots and nothing above it"},
@@ -204,7 +205,7 @@ var importAllowlists = []layerRule{
 		Dir: "internal/encryptionwiring",
 		Only: []string{
 			"adapter", "internal", "internal/admin", "internal/encryption", "internal/noderuntime",
-			"internal/raftadmin", "internal/raftengine", "kv", "monitoring", "proto", "store",
+			"internal/raftengine", "internal/raftmembership", "kv", "monitoring", "proto", "store",
 		},
 		Why: "encryption wiring builds on noderuntime, below protected bootstrap",
 	},
