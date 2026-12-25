@@ -13,6 +13,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -105,6 +106,12 @@ func startV4DedicatedTSOPeer(t *testing.T, p *multiEnablementProcess, tso *v4Ded
 	pb.RegisterDistributionServer(server, adapter.NewDistributionServer(nil, nil,
 		adapter.WithDistributionTimestampAllocator(tso.wiring.ServerAllocator),
 		adapter.WithDistributionTSOActivationGate(tso.wiring.AuthorizeActivation)))
+	serveV4AdditionalPeer(t, p, runtime, server)
+	clusterbootstrap.StartBootstrapActivationWorkers(p.ctx, p.eg, []*clusterbootstrap.GroupRuntime{runtime}, shards)
+}
+
+func serveV4AdditionalPeer(t *testing.T, p *multiEnablementProcess, runtime *clusterbootstrap.GroupRuntime, server *grpc.Server) {
+	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(p.ctx, "tcp", runtime.Spec.Address)
 	require.NoError(t, err)
 	p.eg.Go(func() error {
@@ -116,7 +123,6 @@ func startV4DedicatedTSOPeer(t *testing.T, p *multiEnablementProcess, tso *v4Ded
 		}
 		return errors.WithStack(err)
 	})
-	clusterbootstrap.StartBootstrapActivationWorkers(p.ctx, p.eg, []*clusterbootstrap.GroupRuntime{runtime}, shards)
 }
 
 func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4DedicatedTSOPeer) uint64 {
@@ -142,20 +148,7 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 		}
 		return false
 	}, enablementE2EWait, 20*time.Millisecond)
-	if leader.runtime != owner.runtime {
-		manager := testutil.RequireType[raftengine.Admin](t, leader.runtime.Engine)
-		owned, finish, err := leader.runtime.BootstrapDomain.OperationAdmission(ctx, noderuntime.DedicatedTSORaftGroupID, kv.AdmissionControl)
-		require.NoError(t, err)
-		err = manager.TransferLeadershipToServer(owned, owner.identity.id, owner.identity.address)
-		// Leadership can change before the old leader validates the result.
-		err = finish(err)
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, raftengine.ErrLeadershipLost) {
-			require.NoError(t, err)
-		}
-		require.Eventually(t, func() bool {
-			return owner.runtime.Engine.State() == raftengine.StateLeader
-		}, enablementE2EWait, 20*time.Millisecond)
-	}
+	transferV4Leadership(t, ctx, leader.runtime, owner.runtime, owner.identity)
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeShadow))
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeCutover))
 	reserve := func(phaseD bool) uint64 {
@@ -188,10 +181,11 @@ func assertV4PrepareDrainPending(t *testing.T, ctx context.Context, p *multiEnab
 	var err error
 	require.Eventually(t, func() bool {
 		_, err = v4StableSnapshot(ctx, p, "before prepare drain worker")
-		// A restarted follower can publish readiness before it learns the
-		// leader. Stop on any other result, including premature success.
-		return !errors.Is(err, kv.ErrTSOCommitFloorUnavailable)
-	}, enablementE2EWait, 50*time.Millisecond, "both data groups need an authoritative commit floor")
+		// Readiness can briefly close during the elections after a restart.
+		// Stop on a successful snapshot or an error unrelated to convergence.
+		return ctx.Err() != nil || !errors.IsAny(err, kv.ErrTSOCommitFloorUnavailable,
+			raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled)
+	}, enablementE2EWait, 50*time.Millisecond, "snapshot attempt must get past authority convergence")
 	require.ErrorIs(t, err, kv.ErrSnapshotPrepareDrainPending)
 }
 
@@ -236,4 +230,22 @@ func revalidateReopenedV4PrepareDrain(t *testing.T, ctx context.Context, node *m
 	assertV4PrepareDrainPending(t, ctx, node)
 	runV4PrepareDrain(node)
 	waitForV4PrepareDrain(t, ctx, node, floor)
+}
+
+func transferV4Leadership(t *testing.T, ctx context.Context, leader, target *clusterbootstrap.GroupRuntime, identity *multiEnablementIdentity) {
+	t.Helper()
+	if leader == target {
+		return
+	}
+	manager := testutil.RequireType[raftengine.Admin](t, leader.Engine)
+	owned, finish, err := leader.BootstrapDomain.OperationAdmission(ctx, leader.Spec.ID, kv.AdmissionControl)
+	require.NoError(t, err)
+	err = finish(manager.TransferLeadershipToServer(owned, identity.id, identity.address))
+	// Leadership can change before the old leader validates the result.
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, raftengine.ErrLeadershipLost) {
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool {
+		return target.Engine.State() == raftengine.StateLeader && target.PublicReady()
+	}, enablementE2EWait, 20*time.Millisecond)
 }

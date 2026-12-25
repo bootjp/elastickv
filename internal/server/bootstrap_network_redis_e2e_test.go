@@ -49,12 +49,20 @@ func bootstrapNetworkRedisProfile(t *testing.T) ([]*multiEnablementProcess, raft
 
 func bootstrapNetworkRedisClients(t *testing.T, processes []*multiEnablementProcess) map[*multiEnablementProcess]*redis.Client {
 	t.Helper()
+	return bootstrapNetworkRedisClientsWithAliases(t, processes, nil)
+}
+
+func bootstrapNetworkRedisClientsWithAliases(t *testing.T, processes []*multiEnablementProcess, aliases map[*multiEnablementProcess]string) map[*multiEnablementProcess]*redis.Client {
+	t.Helper()
 	leaders := make(map[string]string, len(processes))
 	clients := make(map[*multiEnablementProcess]*redis.Client, len(processes))
 	start := make([]func(), 0, len(processes))
 	for _, process := range processes {
 		launch, address, client := bootstrapNetworkPrepareRedis(t, process, leaders)
 		leaders[process.runtime.Spec.Address] = address
+		if alias := aliases[process]; alias != "" {
+			leaders[alias] = address
+		}
 		clients[process] = client
 		start = append(start, launch)
 	}

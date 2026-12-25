@@ -18,6 +18,7 @@ import (
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/kv"
@@ -38,17 +39,11 @@ const remoteV4TestToken = "protected-v4-migration-test-only"
 
 func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	artifacts := t.TempDir()
-	var targetBase, targetConfig string
-	var targetSpec noderuntime.GroupSpec
-	openTarget, _ := stageTestV4HistoryParticipant(t, artifacts, 2, 1, func(base, config string, group noderuntime.GroupSpec) {
-		targetBase, targetConfig, targetSpec = base, config, group
-	})
-	target := openTarget()
-	target.close()
-
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
 	identities, trust := prepareV4CatalogQuorum(t, base, artifacts)
+	targetBase := t.TempDir()
+	targetIdentities, targetTrust := prepareV4TargetQuorum(t, targetBase, artifacts)
 	tsoBase := t.TempDir()
 	tsoIdentities, _ := prepareV4DedicatedTSOQuorum(t, tsoBase)
 	tsoMode := filepath.Join(tsoBase, "mode")
@@ -58,58 +53,39 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	runners := make([]*adapter.DistributionServer, len(identities))
 	routes := make([]*distribution.Engine, len(identities))
 	var active []*multiEnablementProcess
-	var remoteTarget *clusterbootstrap.GroupRuntime
-	t.Cleanup(func() { multiEnablementStop(t, active) })
+	targets := make([]*clusterbootstrap.GroupRuntime, len(identities))
+	defer func() { multiEnablementStop(t, active) }()
 	for _, i := range []int{1, 2, 0} {
-		identity := identities[i]
-		var targetStore *clusterbootstrap.GroupBootstrapSpec
-		if i == 0 {
-			var err error
-			targetStore, err = clusterbootstrap.LoadGroupBootstrapSpec(identity.id, targetSpec,
-				noderuntime.GroupDataDir(targetBase, identity.id, targetSpec.ID, false), targetConfig)
-			require.NoError(t, err)
-		}
-		node, runner, route, opened := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore, &tso[i])
+		node, runner, route, target := startV4CatalogPeer(t, base, identities[i], targetBase, targetIdentities[i], &tso[i])
 		active = append(active, node)
-		nodes[i], runners[i], routes[i] = node, runner, route
-		if opened != nil {
-			remoteTarget = opened
-		}
-		if i == 2 {
-			// Establish a catalog leader before the only target host joins.
-			multiEnablementLeader(t, active)
-		}
-	}
-
-	leader := multiEnablementLeader(t, nodes)
-	require.NotNil(t, remoteTarget)
-	for _, node := range nodes {
-		groups := map[uint64]*kv.ShardGroup{1: node.shard}
-		clusterbootstrap.StartBootstrapActivationWorkers(node.ctx, node.eg, []*clusterbootstrap.GroupRuntime{node.runtime}, groups)
+		nodes[i], runners[i], routes[i], targets[i] = node, runner, route, target
 	}
 	multiEnablementAssertActivePolicy(t, nodes, v4TestBaseline(t, artifacts, 1))
+	leader := multiEnablementLeader(t, nodes)
 	leaderIndex := slices.Index(nodes, leader)
-	require.NotSame(t, nodes[0], leader, "the catalog leader must reach the target through its peer listener")
-	enableV4CatalogQuorum(t, leader, identities, trust, artifacts)
-	require.Eventually(t, remoteTarget.PublicReady, enablementE2EWait, 20*time.Millisecond)
-	for _, node := range nodes {
-		meta := testutil.RequireType[store.RaftControlMetadataStore](t, node.runtime.Store)
-		require.Eventually(t, func() bool {
-			_, err := store.ReadRouteActivationRecord(t.Context(), meta)
-			return err == nil && node.runtime.PublicReady()
-		}, enablementE2EWait, 20*time.Millisecond)
-	}
+	enableV4HistoryQuorum(t, leader.runtime, identities, trust, artifacts)
+	targetLeader := v4TargetLeader(t, targets)
+	enableV4HistoryQuorum(t, targetLeader, targetIdentities, targetTrust, artifacts)
+	waitForV4DataQuorums(t, nodes, targets)
+	// Keep migration on the protected RPC path between different leaders.
+	targetIndex := (leaderIndex + 1) % len(nodes)
+	remoteTarget := targets[targetIndex]
+	transferV4Leadership(t, t.Context(), targetLeader, remoteTarget, targetIdentities[targetIndex])
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	activateProtectedV4RedisPrefixFences(t, nodes, remoteTarget)
+	activateProtectedV4RedisPrefixFences(t, nodes, targets)
 	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
-	assertV4PrepareDrainPending(t, ctx, nodes[0])
-	for _, node := range nodes {
+	assertV4PrepareDrainPending(t, ctx, nodes[targetIndex])
+	for i, node := range nodes {
 		runV4PrepareDrain(node)
+		startV4RedisCatalogWatcher(node, routes[i])
 	}
-	waitForV4PrepareDrain(t, ctx, nodes[0], phaseDFloor)
-	startV4RedisCatalogWatcher(nodes[0], routes[0])
-	redisClients := bootstrapNetworkRedisClients(t, nodes)
+	waitForV4PrepareDrain(t, ctx, nodes[targetIndex], phaseDFloor)
+	targetAliases := make(map[*multiEnablementProcess]string, len(nodes))
+	for i, node := range nodes {
+		targetAliases[node] = targets[i].Spec.Address
+	}
+	redisClients := bootstrapNetworkRedisClientsWithAliases(t, nodes, targetAliases)
 	const redisList = "v4-moved-list"
 	require.NoError(t, redisClients[leader].RPush(ctx, redisList, "first", "second").Err(), "seed Redis list through the protected source")
 	expirySet, err := redisClients[leader].PExpire(ctx, redisList, 5*time.Minute).Result()
@@ -122,6 +98,11 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	client := pb.NewDistributionClient(conn)
+	sourceAuthority := leader.runtime.Engine.Status()
+	targetAuthority := remoteTarget.Engine.Status()
+	require.Equal(t, raftengine.StateLeader, sourceAuthority.State)
+	require.Equal(t, raftengine.StateLeader, targetAuthority.State)
+	require.NotEqual(t, sourceAuthority.Leader.ID, targetAuthority.Leader.ID)
 	catalog := distribution.NewCatalogStore(leader.runtime.Store)
 	snapshot, err := catalog.Snapshot(ctx)
 	require.NoError(t, err)
@@ -144,7 +125,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	_, err = client.AbandonSplitJob(operator, &pb.AbandonSplitJobRequest{JobId: job.GetJobId()})
 	require.NoError(t, err)
 	require.NoError(t, runners[leaderIndex].RunSplitJobRunnerOnce(ctx))
-	require.NoError(t, runners[0].RunSplitJobRunnerOnce(ctx))
+	require.NoError(t, runners[targetIndex].RunSplitJobRunnerOnce(ctx))
 	aborted, err := protectedV4AbortResolver(leader.runtime)(ctx, job.GetJobId())
 	require.NoError(t, err)
 	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: leader.runtime}, aborted)
@@ -168,7 +149,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
 		_, err := distribution.ParticipantCommit(ctx, sourceMeta, job.GetJobId())
 		if err == nil {
-			require.NoError(t, runners[0].RunSplitJobRunnerOnce(ctx))
+			require.NoError(t, runners[targetIndex].RunSplitJobRunnerOnce(ctx))
 			_, err = distribution.ParticipantCommit(ctx, targetMeta, job.GetJobId())
 		}
 		return err == nil
@@ -183,40 +164,52 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("held history"), got.Value)
 	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
-		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, targetSpec.ID)
+		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, remoteTarget.Spec.ID)
 	})
-	assertProtectedV4RedisPromotedList(t, ctx, nodes[0], routes[0], redisClients[nodes[0]], remoteTarget, redisList)
-	runProtectedV4Jepsen(t, ctx, redisClients[nodes[0]])
+	require.Equal(t, sourceAuthority.Term, leader.runtime.Engine.Status().Term, "catalog leader remained distinct during transfer")
+	require.Equal(t, targetAuthority.Term, remoteTarget.Engine.Status().Term, "destination leader remained distinct during transfer")
+	assertProtectedV4RedisPromotedList(t, ctx, nodes[targetIndex], routes[targetIndex], redisClients[nodes[targetIndex]], remoteTarget, redisList)
+	runProtectedV4Jepsen(t, ctx, redisClients[nodes[targetIndex]])
 	restartIndex := remoteTarget.Engine.Status().AppliedIndex
 	require.Eventually(t, func() bool { return remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex },
 		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
-	multiEnablementStop(t, nodes[:1])
-	remoteTarget.Close()
+	previousTerm := remoteTarget.Engine.Status().Term
+	require.Equal(t, raftengine.StateLeader, remoteTarget.Engine.State())
+	multiEnablementStop(t, []*multiEnablementProcess{nodes[targetIndex]})
+	survivors := slices.Delete(slices.Clone(targets), targetIndex, targetIndex+1)
+	replacement := v4TargetLeader(t, survivors)
+	require.Greater(t, replacement.Engine.Status().Term, previousTerm)
+	replacementIndex := slices.Index(targets, replacement)
+	waitForV4PrepareDrain(t, ctx, nodes[replacementIndex], phaseDFloor)
+	assertV4RedisExecAfterDestinationFailover(t, ctx, redisClients[nodes[replacementIndex]], routes[replacementIndex], replacement, redisList)
+	failoverWriteIndex := replacement.Engine.Status().AppliedIndex
 
-	identity := identities[0]
-	targetStore, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, targetSpec,
-		noderuntime.GroupDataDir(targetBase, identity.id, targetSpec.ID, false), targetConfig)
-	require.NoError(t, err)
-	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identity, targetBase, targetSpec, targetStore, &tso[0])
+	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identities[targetIndex], targetBase, targetIdentities[targetIndex], &tso[targetIndex])
 	active = append(active, reopened)
-	revalidateReopenedV4PrepareDrain(t, ctx, reopened, reopenedTarget, &tso[0], phaseDFloor)
-	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedRoutes, redisList, restartIndex)
+	revalidateReopenedV4PrepareDrain(t, ctx, reopened, reopenedTarget, &tso[targetIndex], phaseDFloor)
+	startV4RedisCatalogWatcher(reopened, reopenedRoutes)
+	require.Eventually(t, func() bool {
+		return reopenedTarget.Engine.Status().AppliedIndex >= failoverWriteIndex &&
+			protectedV4RedisListPromoted(reopenedRoutes, redisList, reopenedTarget.Spec.ID)
+	}, enablementE2EWait, 20*time.Millisecond, "reopened destination applies the failover write")
+	assertProtectedV4RedisGenerationItem(t, ctx, reopenedRoutes, reopenedTarget, redisList, 3, "after-failover")
+	transferV4Leadership(t, ctx, replacement, reopenedTarget, targetIdentities[targetIndex])
+	waitForV4PrepareDrain(t, ctx, reopened, phaseDFloor)
+	reopenedClient := startV4RecoveredRedis(t, reopened, reopenedTarget, nodes, targets, redisClients)
+	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedClient, redisList)
 }
 
-func activateProtectedV4RedisPrefixFences(t *testing.T, nodes []*multiEnablementProcess, target *clusterbootstrap.GroupRuntime) {
+func activateProtectedV4RedisPrefixFences(t *testing.T, nodes []*multiEnablementProcess, targets []*clusterbootstrap.GroupRuntime) {
 	t.Helper()
-	for _, node := range nodes {
-		runtimes := []*clusterbootstrap.GroupRuntime{node.runtime}
-		if node == nodes[0] {
-			runtimes = append(runtimes, target)
-		}
+	for i, node := range nodes {
+		runtimes := []*clusterbootstrap.GroupRuntime{node.runtime, targets[i]}
 		configureCommitTSFenceActivation(node.coordinate, consistencyFlags{commitTSFence: true, prefixCommitTSFence: true}, runtimes)
 		node.eg.Go(func() error {
 			node.coordinate.RunHLCLeaseRenewal(node.ctx)
 			return nil
 		})
 	}
-	for _, rt := range []*clusterbootstrap.GroupRuntime{nodes[0].runtime, target} {
+	for _, rt := range append([]*clusterbootstrap.GroupRuntime{nodes[0].runtime}, targets...) {
 		require.EventuallyWithT(t, func(collect *assert.CollectT) {
 			active, err := kv.PrefixCommitTSFenceEnabled(t.Context(), rt.Store)
 			require.NoError(collect, err)
@@ -232,33 +225,60 @@ func startV4RedisCatalogWatcher(node *multiEnablementProcess, routes *distributi
 	})
 }
 
-func assertProtectedV4RedisRecoveredList(
-	t *testing.T,
-	ctx context.Context,
-	node *multiEnablementProcess,
-	target *clusterbootstrap.GroupRuntime,
-	routes *distribution.Engine,
-	key string,
-	restartIndex uint64,
+func assertV4RedisExecAfterDestinationFailover(t *testing.T, ctx context.Context, client *redis.Client,
+	routes *distribution.Engine, target *clusterbootstrap.GroupRuntime, key string,
 ) {
 	t.Helper()
-	require.NotNil(t, target)
-	require.Eventually(t, func() bool { return node.runtime.PublicReady() && target.PublicReady() },
-		enablementE2EWait, 20*time.Millisecond, "both local replicas reopen with protected policy")
-	require.GreaterOrEqual(t, target.Engine.Status().AppliedIndex, restartIndex)
+	require.Eventually(t, func() bool {
+		return protectedV4RedisListPromoted(routes, key, target.Spec.ID)
+	}, enablementE2EWait, 20*time.Millisecond)
+	values, err := client.LRange(ctx, key, 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{"first", "second", "after"}, values)
+	txn := client.TxPipeline()
+	length := txn.RPush(ctx, key, "after-failover")
+	_, err = txn.Exec(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), length.Val())
+	assertProtectedV4RedisGenerationItem(t, ctx, routes, target, key, 3, "after-failover")
+}
+
+func startV4RecoveredRedis(t *testing.T, node *multiEnablementProcess, target *clusterbootstrap.GroupRuntime,
+	peers []*multiEnablementProcess, targets []*clusterbootstrap.GroupRuntime, clients map[*multiEnablementProcess]*redis.Client,
+) *redis.Client {
+	t.Helper()
+	addresses := make(map[string]string, 2*len(peers))
+	for i, peer := range peers {
+		if peer.stopped {
+			continue
+		}
+		addresses[peer.runtime.Spec.Address] = clients[peer].Options().Addr
+		addresses[targets[i].Spec.Address] = clients[peer].Options().Addr
+	}
+	launch, addr, client := bootstrapNetworkPrepareRedis(t, node, addresses)
+	addresses[node.runtime.Spec.Address] = addr
+	addresses[target.Spec.Address] = addr
+	launch()
+	return client
+}
+
+func assertProtectedV4RedisRecoveredList(t *testing.T, ctx context.Context, node *multiEnablementProcess,
+	target *clusterbootstrap.GroupRuntime, client *redis.Client, key string,
+) {
+	t.Helper()
+	require.Equal(t, raftengine.StateLeader, target.Engine.State())
 	for _, runtime := range []*clusterbootstrap.GroupRuntime{node.runtime, target} {
 		active, err := kv.PrefixCommitTSFenceEnabled(ctx, runtime.Store)
 		require.NoError(t, err)
 		require.True(t, active, "commit timestamp fence recovered in group %d", runtime.Spec.ID)
 	}
-	startV4RedisCatalogWatcher(node, routes)
-	clients := bootstrapNetworkRedisClients(t, []*multiEnablementProcess{node})
-	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		require.True(collect, protectedV4RedisListPromoted(routes, key, target.Spec.ID))
-		values, err := clients[node].LRange(ctx, key, 0, -1).Result()
-		require.NoError(collect, err)
-		require.Equal(collect, []string{"first", "second", "after"}, values)
-	}, enablementE2EWait, 50*time.Millisecond)
+	values, err := client.LRange(ctx, key, 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{"first", "second", "after", "after-failover"}, values)
+	ttl, err := client.PTTL(ctx, key).Result()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, 5*time.Minute)
 }
 
 func protectedV4RedisListPromoted(routes *distribution.Engine, key string, group uint64) bool {
@@ -399,32 +419,11 @@ func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnabl
 		require.Eventually(t, func() bool { return node.runtime.Engine.Status().LastSnapshotIndex >= cut }, enablementE2EWait, 20*time.Millisecond)
 	}
 	multiEnablementStop(t, legacy)
-	manifest := multiEnablementBaseline(t, identities)
-	trust := installLearnerTestTrust(t, artifacts, identities[0], identities[1], manifest)
-	key := learnerTestSigningKey(t, identities[2])
-	trust.Members[identities[2].raw.Local] = key[ed25519.SeedSize:]
-	writeMVCCActivationTestJSON(t, artifacts, "group-1.trust.json", trust)
-	acks := make([][]byte, 0, len(identities))
-	for _, identity := range identities {
-		acks = append(acks, multiEnablementPrepareAck(t, identity, manifest))
-	}
-	payload, err := clusterbootstrap.AssembleBootstrapActivation(manifest, manifest.BaselineContext, acks)
-	require.NoError(t, err)
-	setLearnerTestActivationArtifact(t, artifacts, payload, identities...)
-	t.Setenv(mvccProtectedBaselineDirEnv, "")
-	t.Setenv(mvccActivationDirEnv, "")
-	nodes := multiEnablementStart(t, base, identities, true)
-	active := multiEnablementLeader(t, nodes)
-	clusterbootstrap.StartBootstrapActivationWorkers(active.ctx, active.eg, []*clusterbootstrap.GroupRuntime{active.runtime}, map[uint64]*kv.ShardGroup{1: active.shard})
-	multiEnablementAssertActivePolicy(t, nodes, manifest)
-	multiEnablementStop(t, nodes)
-	t.Setenv(mvccProtectedBaselineDirEnv, artifacts)
-	t.Setenv(mvccActivationDirEnv, artifacts)
-	return identities, trust
+	return identities, certifyV4DataBaseline(t, base, artifacts, identities, 1)
 }
 
 func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIdentity,
-	targetBase string, targetGroup noderuntime.GroupSpec, target *clusterbootstrap.GroupBootstrapSpec, tso *v4DedicatedTSOPeer,
+	targetBase string, targetIdentity *multiEnablementIdentity, tso *v4DedicatedTSOPeer,
 ) (*multiEnablementProcess, *adapter.DistributionServer, *distribution.Engine, *clusterbootstrap.GroupRuntime) {
 	t.Helper()
 	rootSpec := noderuntime.GroupSpec{ID: 1, Address: identity.address}
@@ -434,10 +433,10 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	tsoSpec := noderuntime.GroupSpec{ID: noderuntime.DedicatedTSORaftGroupID, Address: tso.identity.address}
 	tsoStore, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, tsoSpec, tso.identity.dir, tso.identity.configDir)
 	require.NoError(t, err)
-	specs := []noderuntime.GroupSpec{rootSpec, tsoSpec}
-	if target != nil {
-		specs = append(specs, targetGroup)
-	}
+	targetGroup := noderuntime.GroupSpec{ID: 2, Address: targetIdentity.address}
+	target, err := clusterbootstrap.LoadGroupBootstrapSpec(identity.id, targetGroup, targetIdentity.dir, targetIdentity.configDir)
+	require.NoError(t, err)
+	specs := []noderuntime.GroupSpec{rootSpec, tsoSpec, targetGroup}
 	domain, err := clusterbootstrap.NewBootstrapDomain(root.Config.Local.Cluster, specs, noderuntime.BootstrapEncryptionRequest{})
 	require.NoError(t, err)
 	t.Cleanup(domain.Admission.Close)
@@ -459,20 +458,15 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	rootRuntime, rootShard := open(base, rootSpec, root)
 	tsoRuntime, tsoShard := open(tso.base, tsoSpec, tsoStore)
 	tso.runtime, tso.state = tsoRuntime, tsoShard.TSOState
-	runtimes := []*clusterbootstrap.GroupRuntime{rootRuntime, tsoRuntime}
-	shards := map[uint64]*kv.ShardGroup{rootSpec.ID: rootShard, tsoSpec.ID: tsoShard}
-	var targetRuntime *clusterbootstrap.GroupRuntime
-	if target != nil {
-		var targetShard *kv.ShardGroup
-		targetRuntime, targetShard = open(targetBase, targetGroup, target)
-		runtimes = append(runtimes, targetRuntime)
-		shards[targetGroup.ID] = targetShard
-	}
+	targetRuntime, targetShard := open(targetBase, targetGroup, target)
+	runtimes := []*clusterbootstrap.GroupRuntime{rootRuntime, tsoRuntime, targetRuntime}
+	shards := map[uint64]*kv.ShardGroup{rootSpec.ID: rootShard, tsoSpec.ID: tsoShard, targetGroup.ID: targetShard}
 	p := &multiEnablementProcess{runtime: rootRuntime, shard: rootShard, domain: domain, served: make(chan error, 1)}
 	p.ctx, p.cancel = context.WithCancel(t.Context())
 	t.Cleanup(p.cancel)
 	p.eg, p.ctx = errgroup.WithContext(p.ctx)
 	p.cleanup.Add(tsoRuntime.Close)
+	p.cleanup.Add(targetRuntime.Close)
 	p.shards = kv.NewShardStore(routes, shards).WithReadWatermarkAdvance().WithProtectedSnapshotPrepareDrain(domain.Admission.DataReadGeneration)
 	p.shards.SetOperationAdmission(domain.OperationAdmission)
 	tso.network, err = clusterbootstrap.ConfigureBootstrapNetwork(p.ctx, runtimes, p.shards, shards, &p.cleanup)
@@ -495,15 +489,12 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	p.server = grpc.NewServer(append(options, adapter.MigrationV4CodecOption(true))...)
 	clusterbootstrap.RuntimeCore(rootRuntime).RegisterGRPC(p.server)
 	coordinate := clusterbootstrap.NewStartupGatedCoordinator(p.coordinate, p.gate)
-	pb.RegisterRawKVServer(p.server, adapter.NewGRPCServer(p.shards, coordinate))
-	internalOpts := internalTimestampOptions(coordinate)
-	internalOpts = append(internalOpts, internalReadWatermarkOptions(true, rootRuntime, shards)...)
-	internalOpts = append(internalOpts, dedicatedTimestampCutoverOptions(shards)...)
-	internalOpts = append(internalOpts, clusterbootstrap.BootstrapInternalPolicyOptions(rootRuntime, rootShard.Proposer())...)
-	internalOpts = append(internalOpts, adapter.WithInternalAdminProposer(rootShard.Proposer()),
-		adapter.WithInternalStore(rootRuntime.Store), adapter.WithInternalPrimaryCommitEvidence(p.shards),
-		adapter.WithInternalMigrationExportRouting(rootSpec.ID, nil))
-	pb.RegisterInternalServer(p.server, adapter.NewInternalWithEngine(nil, rootRuntime.Engine, clock, nil, internalOpts...))
+	registerV4DataReadServices(p.server, rootRuntime, rootShard, p.shards, shards, coordinate)
+	targetServer := grpc.NewServer(raftRuntimeServerOptions(targetRuntime.TransportServerOptions, auth)...)
+	clusterbootstrap.RuntimeCore(targetRuntime).RegisterGRPC(targetServer)
+	registerV4DataReadServices(targetServer, targetRuntime, targetShard, p.shards, shards, coordinate)
+	serveV4AdditionalPeer(t, p, targetRuntime, targetServer)
+	clusterbootstrap.StartBootstrapActivationWorkers(p.ctx, p.eg, []*clusterbootstrap.GroupRuntime{rootRuntime, targetRuntime}, shards)
 	server := adapter.NewDistributionServer(routes, catalog, adapter.WithFixedCatalogStore(rootRuntime.Store),
 		adapter.WithDistributionCoordinator(p.coordinate), protectedV4SplitOption(rootRuntime, catalog, runtimes, remoteV4TestToken, nodeauth.Flags{SplitMigrationPeerAuthEnforced: true}.SplitMigrationPeerAuthReadinessGate, routes, p.coordinate))
 	pb.RegisterDistributionServer(p.server, server)
@@ -514,18 +505,35 @@ func startV4CatalogPeer(t *testing.T, base string, identity *multiEnablementIden
 	return p, server, routes, targetRuntime
 }
 
-func enableV4CatalogQuorum(t *testing.T, leader *multiEnablementProcess, identities []*multiEnablementIdentity, trust mvccActivationTrust, artifacts string) {
+func registerV4DataReadServices(server *grpc.Server, rt *clusterbootstrap.GroupRuntime, local *kv.ShardGroup,
+	shardStore *kv.ShardStore, shards map[uint64]*kv.ShardGroup, coordinate kv.Coordinator,
+) {
+	pb.RegisterRawKVServer(server, adapter.NewGRPCServer(shardStore, coordinate))
+	internalOpts := internalTimestampOptions(coordinate)
+	internalOpts = append(internalOpts, internalReadWatermarkOptions(true, rt, shards)...)
+	internalOpts = append(internalOpts, dedicatedTimestampCutoverOptions(shards)...)
+	internalOpts = append(internalOpts, clusterbootstrap.BootstrapInternalPolicyOptions(rt, local.Proposer())...)
+	internalOpts = append(internalOpts, adapter.WithInternalAdminProposer(local.Proposer()),
+		adapter.WithInternalStore(rt.Store), adapter.WithInternalPrimaryCommitEvidence(shardStore),
+		adapter.WithInternalMigrationExportRouting(rt.Spec.ID, nil))
+	pb.RegisterInternalServer(server, adapter.NewInternalWithEngine(nil, rt.Engine, coordinate.Clock(), nil, internalOpts...))
+}
+
+func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust, artifacts string) {
 	t.Helper()
-	rt := leader.runtime
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
 	logical := kv.MVCCActivationCommand{Group: trust.Group, Lineage: trust.Lineage, Configuration: conf}
 	for _, identity := range identities {
 		require.NoError(t, trust.addApproval(&logical, identity.raw.Local, learnerTestSigningKey(t, identity)))
 	}
-	writeMVCCActivationTestJSON(t, artifacts, "group-1.request.json", logical)
+	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.request.json", rt.Spec.ID), logical)
 	require.NoError(t, watchMVCCActivation(t.Context(), rt, rt.Engine, artifacts))
-	enableScopedActivationTestFences(t, &enablementProtectedNode{runtime: rt, domain: leader.domain})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		enableV4HistoryFences(c, ctx, rt)
+	}, enablementE2EWait, 35*time.Millisecond)
 	st := testutil.RequireType[scopedMigrationActivationStore](t, rt.Store)
 	var publication kv.MigrationDrainPublication
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
@@ -546,6 +554,22 @@ func enableV4CatalogQuorum(t *testing.T, leader *multiEnablementProcess, identit
 	}, enablementE2EWait, 35*time.Millisecond)
 }
 
+// Each idempotent activation attempt carries a fresh Data operation. During
+// initial elections, another local group's authority can revoke that operation.
+func enableV4HistoryFences(c *assert.CollectT, ctx context.Context, rt *clusterbootstrap.GroupRuntime) {
+	owned, finish, err := rt.BootstrapDomain.OperationAdmission(ctx, rt.Spec.ID, kv.AdmissionData)
+	require.NoError(c, err)
+	defer func() { _ = finish(context.Canceled) }()
+	result, err := rt.Engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
+	require.NoError(c, err)
+	require.Nil(c, result.Response)
+	state := rt.Engine.Status()
+	proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
+	result, err = rt.Engine.Propose(raftengine.WithVersionCASProof(owned, proof), kv.EncodeMigrationVersionIdentityActivation())
+	require.NoError(c, finish(err))
+	require.Nil(c, result.Response)
+}
+
 func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.BaselineManifest {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("group-%d.baseline", group)))
@@ -553,4 +577,94 @@ func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.Baseli
 	manifest, err := raftbootstrap.ParseBaselineManifest(raw)
 	require.NoError(t, err)
 	return manifest
+}
+
+func prepareV4TargetQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust) {
+	t.Helper()
+	const groupID = 2
+	identities := multiEnablementIdentities(t, base)
+	var voters []raftengine.Server
+	for i := range identities[0].raw.Members {
+		identities[0].raw.Members[i].Groups = []uint64{groupID}
+	}
+	for _, identity := range identities {
+		identity.dir = noderuntime.GroupDataDir(base, identity.id, groupID, false)
+		multiEnablementWriteGroupConfig(t, identity, groupID)
+		voters = append(voters, raftengine.Server{ID: identity.id, Address: identity.address, Suffrage: noderuntime.VoterSuffrage})
+	}
+	var legacy []*multiEnablementProcess
+	t.Cleanup(func() { multiEnablementStop(t, legacy) })
+	for _, identity := range identities {
+		legacy = append(legacy, multiEnablementStartGroupMember(t, base, identity, voters, false, groupID))
+	}
+	multiEnablementPopulate(t, legacy)
+	multiEnablementStop(t, legacy)
+	return identities, certifyV4DataBaseline(t, base, artifacts, identities, groupID)
+}
+
+func certifyV4DataBaseline(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity, groupID uint64) mvccActivationTrust {
+	t.Helper()
+	manifest := multiEnablementGroupBaseline(t, identities, groupID)
+	trust := installLearnerTestTrust(t, artifacts, identities[0], identities[1], manifest)
+	key := learnerTestSigningKey(t, identities[2])
+	trust.Members[identities[2].raw.Local] = key[ed25519.SeedSize:]
+	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.trust.json", groupID), trust)
+	acks := make([][]byte, 0, len(identities))
+	for _, identity := range identities {
+		acks = append(acks, multiEnablementPrepareAck(t, identity, manifest))
+	}
+	payload, err := clusterbootstrap.AssembleBootstrapActivation(manifest, manifest.BaselineContext, acks)
+	require.NoError(t, err)
+	path := filepath.Join(base, "activation.bin")
+	require.NoError(t, os.WriteFile(path, payload, 0o600))
+	for _, identity := range identities {
+		identity.raw.ActivationFile = path
+		multiEnablementWriteGroupConfig(t, identity, groupID)
+	}
+
+	// Accept the native bootstrap baseline on all voters before loading the
+	// separate MVCC activation trust.
+	t.Setenv(mvccProtectedBaselineDirEnv, "")
+	t.Setenv(mvccActivationDirEnv, "")
+	var protected []*multiEnablementProcess
+	t.Cleanup(func() { multiEnablementStop(t, protected) })
+	for _, identity := range identities {
+		protected = append(protected, multiEnablementStartGroupMember(t, base, identity, nil, true, groupID))
+	}
+	active := multiEnablementLeader(t, protected)
+	clusterbootstrap.StartBootstrapActivationWorkers(active.ctx, active.eg, []*clusterbootstrap.GroupRuntime{active.runtime},
+		map[uint64]*kv.ShardGroup{groupID: active.shard})
+	multiEnablementAssertActivePolicy(t, protected, manifest)
+	multiEnablementStop(t, protected)
+	t.Setenv(mvccProtectedBaselineDirEnv, artifacts)
+	t.Setenv(mvccActivationDirEnv, artifacts)
+	return trust
+}
+
+func v4TargetLeader(t *testing.T, runtimes []*clusterbootstrap.GroupRuntime) *clusterbootstrap.GroupRuntime {
+	t.Helper()
+	var leader *clusterbootstrap.GroupRuntime
+	require.Eventually(t, func() bool {
+		for _, rt := range runtimes {
+			if rt.PublicReady() && rt.Engine.State() == raftengine.StateLeader {
+				leader = rt
+				return true
+			}
+		}
+		return false
+	}, enablementE2EWait, 20*time.Millisecond)
+	return leader
+}
+
+func waitForV4DataQuorums(t *testing.T, nodes []*multiEnablementProcess, targets []*clusterbootstrap.GroupRuntime) {
+	t.Helper()
+	for i, node := range nodes {
+		for _, rt := range []*clusterbootstrap.GroupRuntime{node.runtime, targets[i]} {
+			meta := testutil.RequireType[store.RaftControlMetadataStore](t, rt.Store)
+			require.Eventually(t, func() bool {
+				_, err := store.ReadRouteActivationRecord(t.Context(), meta)
+				return err == nil && rt.PublicReady()
+			}, enablementE2EWait, 20*time.Millisecond)
+		}
+	}
 }

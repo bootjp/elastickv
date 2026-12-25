@@ -338,7 +338,7 @@ func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) 
 	leader := multiEnablementLeader(t, processes)
 	clock := kv.NewHLC()
 	enablementLegacyPut(t, leader.runtime.Engine, clock.Next(), "legacy-key", "replicated-original")
-	route, err := distribution.EncodeRouteDescriptor(distribution.RouteDescriptor{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive})
+	route, err := distribution.EncodeRouteDescriptor(distribution.RouteDescriptor{RouteID: 1, GroupID: leader.runtime.Spec.ID, State: distribution.RouteStateActive})
 	require.NoError(t, err)
 	start, commit := clock.Next(), clock.Next()
 	payload, err := proto.Marshal(&pb.Request{IsTxn: true, Ts: start, ReadKeys: [][]byte{distribution.CatalogVersionKey()}, Mutations: []*pb.Mutation{
@@ -360,7 +360,7 @@ func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) 
 			status := process.runtime.Engine.Status()
 			return status.AppliedIndex == result.CommitIndex && status.CommitIndex == result.CommitIndex && status.LastSnapshotIndex >= result.CommitIndex
 		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
-		catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, 1)
+		catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, process.runtime.Spec.ID)
 		snapshot, err := catalog.Snapshot(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), snapshot.Version, "the original cut contains a replicated catalog")
@@ -600,9 +600,13 @@ func multiEnablementAssertActivePolicy(t *testing.T, protected []*multiEnablemen
 			multiEnablementReadinessDiagnostics(t, protected, manifest)
 			t.FailNow()
 		}
-		require.Equal(t, peersession.DataReady, process.domain.Admission.Stage(1))
-		policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), process.runtime.Store, manifest.Identity, process.runtime.Engine.Status().AppliedIndex)
-		require.NoError(t, err)
+		require.Equal(t, peersession.DataReady, process.domain.Admission.Stage(manifest.Identity.Group))
+		var policy raftbootstrap.PolicyRecord
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var err error
+			policy, err = kv.LoadAppliedBootstrapPolicy(t.Context(), process.runtime.Store, manifest.Identity, process.runtime.Engine.Status().AppliedIndex)
+			require.NoError(c, err)
+		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 		if activation == 0 {
 			activation = policy.ActivationIndex
 		}
