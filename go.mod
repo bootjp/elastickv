@@ -6,7 +6,7 @@ replace go.etcd.io/raft/v3 => ./third_party/etcd-raft
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/Jille/grpc-multi-resolver v1.3.0
