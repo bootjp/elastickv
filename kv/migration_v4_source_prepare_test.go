@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"testing"
 
@@ -199,4 +200,36 @@ func assertRestoredSourcePrepare(t *testing.T, st store.MVCCStore, prepared V4So
 	got, err := ReadV4SourcePreparation(t.Context(), meta, prepared.Hold.Source.JobID)
 	require.NoError(t, err)
 	require.Equal(t, prepared, got)
+}
+
+func TestV4OwnershipRejectsUnboundRedisFenceFloor(t *testing.T) {
+	ctx := t.Context()
+	_, st := newV4CatalogFSM(t)
+	applier, ok := st.(v4OwnershipStore)
+	require.True(t, ok)
+	progress, ok := st.(store.RedisFenceGCStateReader)
+	require.True(t, ok)
+
+	const retired, sourceCut = 8, 10
+	cmd := V4OwnershipCommand{Decision: distribution.MigrationDecision{Cut: distribution.MigrationCut{FenceTS: sourceCut}}}
+	apply := func(index uint64, floor uint64) error {
+		return applier.ApplyRaftEntry(ctx, index, func(tx context.Context) error {
+			return cmd.stageV4TargetRedisFenceFloor(tx, applier, V4TargetPreparation{RedisFenceFloor: floor})
+		})
+	}
+
+	require.ErrorIs(t, apply(15, retired), store.ErrMigrationOwnership, "historical ownership payload cannot install a new receipt field")
+	cmd.InheritRedisFenceFloor = true
+	require.ErrorIs(t, apply(15, 0), store.ErrMigrationOwnership)
+	require.ErrorIs(t, apply(15, sourceCut+1), store.ErrMigrationOwnership)
+	before, err := progress.RedisFenceGCProgress(ctx)
+	require.NoError(t, err)
+	require.Zero(t, before.ReadFloor)
+
+	require.NoError(t, apply(15, retired))
+	require.NoError(t, apply(16, retired-1))
+	after, err := progress.RedisFenceGCProgress(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, retired, after.ReadFloor)
+	require.Equal(t, before.Sequence, after.Sequence)
 }

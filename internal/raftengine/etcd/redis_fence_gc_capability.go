@@ -3,7 +3,9 @@ package etcd
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 
+	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
@@ -17,6 +19,48 @@ import (
 const redisFenceGCProbeNonceBytes = 32
 
 var errRedisFenceGCCapabilityUnconfirmed = errors.New("Redis fence GC capability is unconfirmed")
+
+// redisFenceGCPeerMethod binds the existing capability probe and its exact
+// echo to an authenticated session, including when probing learners.
+func redisFenceGCPeerMethod(group uint64) peersession.Method {
+	return peersession.Method{
+		Name: pb.EtcdRaft_ObserveRedisFenceGC_FullMethodName,
+		BoundRequest: func(binding peersession.RequestBinding, payload any) (peersession.Message, error) {
+			if group == 0 || binding.Group != group || binding.From.Member == 0 ||
+				binding.To.Member == 0 || binding.From.Member == binding.To.Member {
+				return peersession.Message{}, peersession.ErrFormat
+			}
+			return redisFenceGCProbeMessage(group, binding.From.Member, binding.To.Member, payload)
+		},
+		Reply: func(request peersession.Message, payload any) (peersession.Message, error) {
+			echo, err := redisFenceGCProbeMessage(request.Group, request.From, request.To, payload)
+			if err != nil || echo != request {
+				return peersession.Message{}, peersession.ErrFormat
+			}
+			return peersession.Message{Group: group, From: request.To, To: request.From,
+				Traffic: peersession.Probe, Declaration: request.Declaration}, nil
+		},
+	}
+}
+
+func redisFenceGCProbeMessage(group, from, to uint64, payload any) (peersession.Message, error) {
+	req, ok := payload.(*pb.EtcdRaftRedisFenceGCProbe)
+	if !ok || !validRedisFenceGCProbe(req) || req.GetGroupId() != group || req.GetMemberId() != to {
+		return peersession.Message{}, peersession.ErrFormat
+	}
+	raw, err := proto.Marshal(req)
+	if err != nil {
+		return peersession.Message{}, peersession.ErrFormat
+	}
+	return peersession.Message{Group: group, From: from, To: to,
+		Traffic: peersession.Probe, Declaration: sha256.Sum256(raw)}, nil
+}
+
+func validRedisFenceGCProbe(req *pb.EtcdRaftRedisFenceGCProbe) bool {
+	return req != nil && len(req.ProtoReflect().GetUnknown()) == 0 &&
+		req.GetProtocol() != 0 && req.GetTerm() != 0 && req.GetConfigurationIndex() != 0 &&
+		len(req.GetNonce()) == redisFenceGCProbeNonceBytes
+}
 
 func (t *GRPCTransport) setRedisFenceGCObserver(observer func(*pb.EtcdRaftRedisFenceGCProbe) bool) {
 	t.mu.Lock()
@@ -74,10 +118,23 @@ func (e *Engine) VerifyRedisFenceGCReplicas(ctx context.Context, term uint64) (u
 
 func (e *Engine) verifyRedisFenceGC(ctx context.Context, term uint64, requireLeader bool) (uint64, error) {
 	protocol := e.redisFenceGCProtocol()
+	if protocol == raftengine.V4RedisFenceFloorProtocolVersion {
+		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
+	}
 	if protocol == raftengine.RedisTxnCleanupProtocolVersion {
 		protocol = raftengine.LegacyFenceProtectionProtocolVersion
 	}
 	return e.verifyInternalRecordProtocol(ctx, term, requireLeader, protocol)
+}
+
+// VerifyV4RedisFenceFloor checks every current voter and learner before a
+// protected V4 participant appends a floor-bearing entry.
+func (e *Engine) VerifyV4RedisFenceFloor(ctx context.Context, term uint64) (uint64, error) {
+	const version = raftengine.V4RedisFenceFloorProtocolVersion
+	if e.redisFenceGCProtocol() != version {
+		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
+	}
+	return e.verifyInternalRecordProtocol(ctx, term, true, version)
 }
 
 func (e *Engine) VerifyRedisTxnCleanup(ctx context.Context, term uint64) (uint64, error) {
@@ -112,13 +169,18 @@ func redisFenceGCJoint(state raftpb.ConfState) bool {
 	return state.GetAutoLeave() || len(state.GetVotersOutgoing()) != 0 || len(state.GetLearnersNext()) != 0
 }
 
-func (e *Engine) stableRedisFenceGCMembers() ([]raftengine.Server, bool) {
+func (e *Engine) stableRedisFenceGCMembers() ([]uint64, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.redisFenceGCJointConfig {
 		return nil, false
 	}
-	return append([]raftengine.Server(nil), e.config.Servers...), true
+	members := make([]uint64, 0, len(e.config.Servers))
+	for _, server := range e.config.Servers {
+		peer := peerFromServer(e.peers, server)
+		members = append(members, peer.NodeID)
+	}
+	return members, true
 }
 
 func redisFenceGCProbeReady(view raftengine.Status, term uint64, requireLeader bool) bool {
@@ -128,15 +190,15 @@ func redisFenceGCProbeReady(view raftengine.Status, term uint64, requireLeader b
 		view.LeadTransferee == 0 && !view.PendingConfChange
 }
 
-func (e *Engine) probeRedisFenceGCMembers(ctx context.Context, members []raftengine.Server, view raftengine.Status, protocol uint32) error {
+func (e *Engine) probeRedisFenceGCMembers(ctx context.Context, members []uint64, view raftengine.Status, protocol uint32) error {
 	var local bool
 	probes, ctx := errgroup.WithContext(ctx)
-	for _, peer := range members {
-		if peer.ID == e.localID {
+	for _, member := range members {
+		if member == e.nodeID {
 			local = true
 			continue
 		}
-		probes.Go(func() error { return e.probeRedisFenceGCMember(ctx, peer, view, protocol) })
+		probes.Go(func() error { return e.probeRedisFenceGCMember(ctx, member, view, protocol) })
 	}
 	err := probes.Wait()
 	if !local {
@@ -145,12 +207,11 @@ func (e *Engine) probeRedisFenceGCMembers(ctx context.Context, members []rafteng
 	return errors.WithStack(err)
 }
 
-func (e *Engine) probeRedisFenceGCMember(ctx context.Context, peer raftengine.Server, view raftengine.Status, protocol uint32) error {
-	if e.transport == nil || peer.ID == "" || peer.Address == "" {
+func (e *Engine) probeRedisFenceGCMember(ctx context.Context, member uint64, view raftengine.Status, protocol uint32) error {
+	if e.transport == nil || member == 0 {
 		return errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
 	}
-	member := DeriveNodeID(peer.ID)
-	client, err := e.transport.clientForPeerContext(ctx, Peer{ID: peer.ID, NodeID: member, Address: peer.Address})
+	client, err := e.transport.clientForContext(ctx, member)
 	if err != nil {
 		return errors.Wrap(err, "dial Redis fence GC capability peer")
 	}

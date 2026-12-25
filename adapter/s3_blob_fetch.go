@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/s3keys"
@@ -13,6 +14,7 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -30,10 +32,12 @@ const (
 // internal peer-to-peer RPC substrate for the chunkref/chunkblob rollout; it
 // deliberately does not enable the public S3 PUT/GET offload path by itself.
 type S3BlobFetchServer struct {
-	store       store.MVCCStore
-	observer    S3BlobOffloadObserver
-	clock       *kv.HLC
-	pushBlocked func() bool
+	store            store.MVCCStore
+	keyForDigest     func([sha256.Size]byte) []byte
+	maxPayloadBytes  int
+	onDigestMismatch func()
+	clock            *kv.HLC
+	pushBlocked      func() bool
 
 	pb.UnimplementedS3BlobFetchServer
 }
@@ -58,8 +62,12 @@ func WithS3BlobFetchPushBlocked(blocked func() bool) S3BlobFetchServerOption {
 
 func NewS3BlobFetchServer(st store.MVCCStore, observer S3BlobOffloadObserver, opts ...S3BlobFetchServerOption) *S3BlobFetchServer {
 	server := &S3BlobFetchServer{
-		store:    st,
-		observer: observer,
+		store:           st,
+		keyForDigest:    s3keys.ChunkBlobKey,
+		maxPayloadBytes: s3ChunkSize,
+	}
+	if observer != nil {
+		server.onDigestMismatch = observer.ObserveS3ChunkBlobSHAMismatch
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -88,7 +96,7 @@ func (s *S3BlobFetchServer) FetchChunkBlob(req *pb.FetchChunkBlobRequest, stream
 }
 
 func (s *S3BlobFetchServer) fetchChunkBlobPayload(ctx context.Context, digest [s3ChunkBlobSHA256Bytes]byte) ([]byte, error) {
-	key := s3keys.ChunkBlobKey(digest)
+	key := s.keyForDigest(digest)
 	payload, exists, err := s.currentChunkBlobPayload(ctx, key)
 	if err != nil {
 		return nil, err
@@ -148,7 +156,7 @@ func (s *S3BlobFetchServer) storeChunkBlob(
 	payload []byte,
 	commitTS uint64,
 ) error {
-	key := s3keys.ChunkBlobKey(digest)
+	key := s.keyForDigest(digest)
 	for {
 		if err := s.ensurePushAllowed(); err != nil {
 			return err
@@ -195,7 +203,7 @@ func (s *S3BlobFetchServer) repairChunkBlob(
 	if err := s.verifyChunkBlobDigest(digest, payload); err != nil {
 		return err
 	}
-	key := s3keys.ChunkBlobKey(digest)
+	key := s.keyForDigest(digest)
 	for {
 		if err := s.ensurePushAllowed(); err != nil {
 			return err
@@ -407,7 +415,7 @@ func (s *S3BlobFetchServer) applyChunkBlobUntilRegistered(ctx context.Context, k
 }
 
 func (s *S3BlobFetchServer) recvChunkBlob(stream pb.S3BlobFetch_PushChunkBlobServer) ([s3ChunkBlobSHA256Bytes]byte, []byte, uint64, error) {
-	var state s3ChunkBlobReceiveState
+	state := s3ChunkBlobReceiveState{maxPayloadBytes: s.maxPayloadBytes}
 	for {
 		if err := s.ensurePushAllowed(); err != nil {
 			return state.digest, nil, 0, err
@@ -439,12 +447,13 @@ func (s *S3BlobFetchServer) observeCommitTS(commitTS uint64) {
 }
 
 type s3ChunkBlobReceiveState struct {
-	digest       [s3ChunkBlobSHA256Bytes]byte
-	commitTS     uint64
-	haveDigest   bool
-	haveCommitTS bool
-	seenEOF      bool
-	payload      bytes.Buffer
+	maxPayloadBytes int
+	digest          [s3ChunkBlobSHA256Bytes]byte
+	commitTS        uint64
+	haveDigest      bool
+	haveCommitTS    bool
+	seenEOF         bool
+	payload         bytes.Buffer
 }
 
 func (s *s3ChunkBlobReceiveState) finish() ([s3ChunkBlobSHA256Bytes]byte, []byte, uint64, error) {
@@ -479,7 +488,7 @@ func (s *s3ChunkBlobReceiveState) apply(req *pb.PushChunkBlobRequest) error {
 	if !s.haveCommitTS {
 		return s3BlobFetchStatus(codes.InvalidArgument, "first s3 chunkblob frame must include commit timestamp")
 	}
-	if s.payload.Len()+len(req.GetPayload()) > s3ChunkSize {
+	if s.payload.Len()+len(req.GetPayload()) > s.maxPayloadBytes {
 		return s3BlobFetchStatus(codes.ResourceExhausted, "s3 chunkblob payload exceeds chunk size")
 	}
 	if _, err := s.payload.Write(req.GetPayload()); err != nil {
@@ -524,7 +533,9 @@ func (s *S3BlobFetchServer) verifyChunkBlobDigest(expected [s3ChunkBlobSHA256Byt
 	if actual == expected {
 		return nil
 	}
-	s.observeSHAMismatch()
+	if s != nil && s.onDigestMismatch != nil {
+		s.onDigestMismatch()
+	}
 	return s3BlobFetchStatus(codes.InvalidArgument, "s3 chunkblob sha256 mismatch")
 }
 
@@ -537,16 +548,18 @@ func s3ChunkBlobDigest(raw []byte) ([s3ChunkBlobSHA256Bytes]byte, error) {
 	return digest, nil
 }
 
-func (s *S3BlobFetchServer) observeSHAMismatch() {
-	if s != nil && s.observer != nil {
-		s.observer.ObserveS3ChunkBlobSHAMismatch()
-	}
-}
-
 func s3BlobFetchStatus(code codes.Code, msg string) error {
 	return errors.WithStack(status.Error(code, msg))
 }
 
 func s3BlobFetchStatusf(code codes.Code, format string, args ...any) error {
 	return errors.WithStack(status.Errorf(code, format, args...))
+}
+
+// S3BlobPeerTokenAuth protects the peer-only blob transport with a credential
+// distinct from the read-only Admin token.
+func S3BlobPeerTokenAuth(token string) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor) {
+	return bearerTokenAuth(token, func(fullMethod string) bool {
+		return strings.HasPrefix(fullMethod, "/"+pb.S3BlobFetch_ServiceDesc.ServiceName+"/")
+	}, "S3 blob peer")
 }

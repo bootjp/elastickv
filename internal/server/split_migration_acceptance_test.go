@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -35,10 +37,21 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	flags.SplitMigrationTokenFile = path
 	_, auth, err := configureAdminService(flags, false, adapter.NodeIdentity{}, nil, nil)
 	require.NoError(t, err)
-	migration := bootstrapE2EMigrationConfig{flags: flags, auth: auth, token: token}
+	migration := bootstrapE2EMigrationConfig{flags: flags, auth: auth, token: token, readWatermarkAdvance: true}
 	groupIDs := []uint64{1, 2}
 	endpoints, listeners := allocateBootstrapE2EMultiGroupEndpoints(t, 3, groupIDs)
 	groupPeers := bootstrapGroupPeersArg(endpoints, groupIDs)
+	// Redis may read legacy collection rows from the catalog group even
+	// when the current route is owned by the destination group.
+	var redisAddresses []string
+	for _, endpoint := range endpoints {
+		for _, groupID := range groupIDs {
+			redisAddresses = append(redisAddresses, endpoint.raftAddrs[groupID]+"="+endpoint.redisAddr)
+		}
+	}
+	for i := range endpoints {
+		endpoints[i].raftRedisMap = strings.Join(redisAddresses, ",")
+	}
 	nodes := make([]*bootstrapE2ENode, 0, len(endpoints))
 	for i := range endpoints {
 		node, startErr := startBootstrapE2EMultiGroupNode(t.TempDir(), endpoints[i], listeners[i], true, groupIDs, groupPeers, noderuntime.RaftEngineEtcd, migration)
@@ -63,6 +76,9 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	t.Cleanup(func() { closeGRPCConns(conns) })
 	key, value := []byte("z-migrated-key"), []byte("migrated-value")
 	require.Eventually(t, func() bool { return rawPutWithTimeout(clients[leader], key, value) == nil }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	const redisKey = "z-migrated-list"
+	redisClients := bootstrapSplitRedisClients(t, endpoints)
+	appendBootstrapSplitRedisTxn(t, redisClients[leader], redisKey, "before", 1)
 	snapshot, err := nodes[leader].distCatalog.Snapshot(t.Context())
 	require.NoError(t, err)
 	require.Len(t, snapshot.Routes, 1)
@@ -103,6 +119,67 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	targetFenceTS := retireBootstrapMigrationFence(t, nodes, 2, targetFence)
 	require.Greater(t, targetFenceTS, fenceTS)
 	assertBootstrapMigratedFence(t, nodes, targetFence, targetFenceTS)
+	assertLegacySplitRedisFenceBoundary(t, nodes, redisClients, redisKey)
+}
+
+func bootstrapSplitRedisClients(t *testing.T, endpoints []bootstrapE2EMultiGroupEndpoint) []*redis.Client {
+	t.Helper()
+	clients := make([]*redis.Client, 0, len(endpoints))
+	for _, ep := range endpoints {
+		client := redis.NewClient(&redis.Options{
+			Addr: ep.redisAddr, Protocol: 2, DisableIdentity: true, MaxRetries: -1,
+			ContextTimeoutEnabled: true,
+		})
+		t.Cleanup(func() { require.NoError(t, client.Close()) })
+		clients = append(clients, client)
+	}
+	return clients
+}
+
+func appendBootstrapSplitRedisTxn(t *testing.T, client *redis.Client, key, value string, length int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	defer cancel()
+	tx := client.TxPipeline()
+	appendOp := tx.RPush(ctx, key, value)
+	_, err := tx.Exec(ctx)
+	require.NoError(t, err, "Redis EXEC for %s", key)
+	require.Equal(t, length, appendOp.Val())
+}
+
+func assertLegacySplitRedisFenceBoundary(t *testing.T, nodes []*bootstrapE2ENode, clients []*redis.Client, key string) {
+	t.Helper()
+	const groupID = 2
+	leader := waitForGroupLeader(t, nodes, groupID, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	route, ok := nodes[leader].distEngine.GetRoute(kv.RouteKey([]byte(key)))
+	require.True(t, ok)
+	require.EqualValues(t, groupID, route.GroupID)
+
+	catalogLeader := waitForGroupLeader(t, nodes, 1, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	const retained = "a-retained-list"
+	appendBootstrapSplitRedisTxn(t, clients[catalogLeader], retained, "after-split", 1)
+	require.Equal(t, []string{"after-split"}, bootstrapSplitRedisRange(t, clients[catalogLeader], retained))
+
+	readCtx, finishRead := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	_, err := clients[leader].LRange(readCtx, key, 0, -1).Result()
+	finishRead()
+	require.ErrorContains(t, err, kv.ErrSnapshotCommitTSFenceRequired.Error())
+
+	writeCtx, finishWrite := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	defer finishWrite()
+	tx := clients[leader].TxPipeline()
+	tx.RPush(writeCtx, key+"-new", "must-not-apply")
+	_, err = tx.Exec(writeCtx)
+	require.ErrorContains(t, err, kv.ErrSnapshotCommitTSFenceRequired.Error())
+}
+
+func bootstrapSplitRedisRange(t *testing.T, client *redis.Client, key string) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+	defer cancel()
+	got, err := client.LRange(ctx, key, 0, -1).Result()
+	require.NoError(t, err, "Redis LRANGE for %s", key)
+	return got
 }
 
 func startBootstrapMultiGroupFenceGC(t *testing.T, nodes []*bootstrapE2ENode) {

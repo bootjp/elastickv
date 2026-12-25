@@ -12,10 +12,6 @@ import (
 
 const legacyCommitEvidenceTimeout = 5 * time.Second
 
-func (i *Internal) verifyLegacyCommitEvidence(ctx context.Context, reqs []*pb.Request, startTS, commitTS uint64) error {
-	return i.verifyCommitEvidence(ctx, reqs, startTS, commitTS, false)
-}
-
 func (i *Internal) verifyCommitEvidence(ctx context.Context, reqs []*pb.Request, startTS, commitTS uint64, pending bool) error {
 	ctx, cancel := context.WithTimeout(ctx, legacyCommitEvidenceTimeout)
 	defer cancel()

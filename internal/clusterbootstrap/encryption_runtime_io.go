@@ -91,10 +91,6 @@ func (cfg BootstrapEncryptionRuntimeIOConfig) validateBinding() error {
 	return nil
 }
 
-func (io *BootstrapEncryptionRuntimeIO) Input() encryptionwiring.BootstrapEncryptionProjectionInput {
-	return io.input
-}
-
 func (io *BootstrapEncryptionRuntimeIO) check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)

@@ -315,13 +315,17 @@ func (r *RedisServer) redisReadFenceGroupTargets(targets []kv.ReadFenceTarget) [
 }
 
 // queuedCommandReadFenceGroupTargets collapses the queue's fence set to one
-// target per group, keeping each range-derived group id intact. Targets are
-// deduplicated by key before the per-group collapse.
+// target per group. The same representative key can identify multiple
+// groups when a range has both logical and physical routes.
 func (r *RedisServer) queuedCommandReadFenceGroupTargets(queue []redcon.Command) []kv.ReadFenceTarget {
-	seen := make(map[string]struct{}, len(queue))
+	type targetIdentity struct {
+		key     string
+		groupID uint64
+	}
+	seen := make(map[targetIdentity]struct{}, len(queue))
 	targets := make([]kv.ReadFenceTarget, 0, len(queue))
 	appendTarget := func(target kv.ReadFenceTarget) {
-		keyID := string(target.Key)
+		keyID := targetIdentity{key: string(target.Key), groupID: target.GroupID}
 		if _, ok := seen[keyID]; ok {
 			return
 		}
@@ -433,6 +437,35 @@ func recordReadFenceTargetLeader(target *string, leader string) error {
 	return nil
 }
 
+// transactionOwnerKey identifies queues whose command keys all belong to
+// one logical group. Compatibility reads still fence their own Raft groups.
+func (r *RedisServer) transactionOwnerKey(queue []redcon.Command) []byte {
+	router := r.redisReadRouter()
+	if router == nil {
+		return nil
+	}
+	var owner []byte
+	var group uint64
+	for _, cmd := range queue {
+		if len(cmd.Args) == 0 {
+			return nil
+		}
+		meta, ok := redisCommandTable[strings.ToUpper(string(cmd.Args[0]))]
+		if !ok {
+			return nil
+		}
+		for _, userKey := range redisCommandGetKeys(meta, cmd.Args) {
+			key := redisUserRouteKey(userKey)
+			gid := router.EngineGroupIDForKey(key)
+			if gid == 0 || (group != 0 && group != gid) {
+				return nil
+			}
+			owner, group = key, gid
+		}
+	}
+	return owner
+}
+
 func (r *RedisServer) transactionProxyRoute(queue []redcon.Command) (redisTxnProxyRoute, error) {
 	if r == nil || r.coordinator == nil {
 		return redisTxnProxyRoute{}, nil
@@ -450,7 +483,7 @@ func (r *RedisServer) transactionProxyRoute(queue []redcon.Command) (redisTxnPro
 		return redisTxnProxyRoute{}, nil
 	}
 
-	proxyKey, ok, err := r.readFenceProxyKeyForTargets(fenceTargets)
+	proxyKey, ok, err := r.transactionReadFenceProxyKey(queue, fenceTargets)
 	if err != nil {
 		return redisTxnProxyRoute{}, err
 	}
@@ -461,6 +494,40 @@ func (r *RedisServer) transactionProxyRoute(queue []redcon.Command) (redisTxnPro
 		return redisTxnProxyRoute{key: proxyKey}, nil
 	}
 	return redisTxnProxyRoute{}, nil
+}
+
+func (r *RedisServer) redisReadRouter() kv.GroupRoutableCoordinator {
+	if _, ok := r.store.(*kv.ShardStore); !ok {
+		return nil
+	}
+	router, _ := r.coordinator.(kv.GroupRoutableCoordinator)
+	return router
+}
+
+func (r *RedisServer) listReadOwnerKey(key []byte) []byte {
+	router := r.redisReadRouter()
+	owner := redisUserRouteKey(key)
+	if router == nil || router.EngineGroupIDForKey(owner) == 0 {
+		return nil
+	}
+	return owner
+}
+
+func (r *RedisServer) transactionReadFenceProxyKey(queue []redcon.Command, targets []kv.ReadFenceTarget) ([]byte, bool, error) {
+	if len(targets) > 1 {
+		return r.ownerReadFenceProxyKey(r.transactionOwnerKey(queue), targets)
+	}
+	return r.readFenceProxyKeyForTargets(targets)
+}
+
+func (r *RedisServer) ownerReadFenceProxyKey(owner []byte, targets []kv.ReadFenceTarget) ([]byte, bool, error) {
+	if len(targets) > 1 && len(owner) != 0 {
+		if shards, ok := r.store.(*kv.ShardStore); ok && !shards.ReadWatermarkAdvanceEnabled() {
+			return nil, false, kv.ErrReadWatermarkAdvanceRequired
+		}
+		return owner, !r.coordinator.IsLeaderForKey(owner), nil
+	}
+	return r.readFenceProxyKeyForTargets(targets)
 }
 
 func (r *RedisServer) retryTransactionProxyRoute(ctx context.Context, queue []redcon.Command) (redisTxnProxyRoute, error) {
@@ -720,20 +787,6 @@ func redisTxnWideListFenceKey(userKey []byte) []byte {
 
 func redisTxnWideZSetFenceKey(userKey []byte) []byte {
 	return redisTxnWideFenceKey(redisTxnWideZSetFencePrefix, userKey)
-}
-
-func redisTxnWideFenceUserKey(key []byte) []byte {
-	for _, prefix := range [][]byte{
-		redisTxnWideHashFencePrefix,
-		redisTxnWideSetFencePrefix,
-		redisTxnWideListFencePrefix,
-		redisTxnWideZSetFencePrefix,
-	} {
-		if bytes.HasPrefix(key, prefix) {
-			return key[len(prefix):]
-		}
-	}
-	return nil
 }
 
 func redisTxnWideFenceKey(prefix, userKey []byte) []byte {
@@ -3470,8 +3523,11 @@ func (r *RedisServer) beginTargetReadSnapshot(ctx context.Context, targets []kv.
 		if !request.MatchesStore(r.store) {
 			return kv.ReadTimestamp{}, kv.ErrReadSnapshotScope
 		}
-		snapshot, err := request.LatestTargets(ctx, label, targets)
+		snapshot, err := request.LatestStableTargets(ctx, label, targets)
 		return snapshot.TransactionTimestamp(), err
+	}
+	if _, sharded := r.store.(*kv.ShardStore); sharded && len(targets) > 1 {
+		return kv.ReadTimestamp{}, kv.ErrReadSnapshotScope
 	}
 	// Physical read-fence targets (including legacy wide columns) cannot be
 	// replaced by their logical key's group. Fence exactly the carried groups.

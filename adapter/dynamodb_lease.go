@@ -334,7 +334,7 @@ func gsiQueryLeasePlan(in queryInput, schema *dynamoTableSchema) queryLeasePlan 
 	return queryLeaseAllGroups
 }
 
-// leaseCheckTransactGetItems performs a quorum-freshness lease check on every
+// leaseCheckTransactGetItemsWithKeys performs a quorum-freshness lease check on every
 // shard the TransactGetItems request will read, with a bounded timeout, BEFORE
 // the caller resolves the single snapshot timestamp. Item keys are resolved at a
 // tentative timestamp (schemas change rarely, so a slight pre-lease stale schema
@@ -352,11 +352,6 @@ func gsiQueryLeasePlan(in queryInput, schema *dynamoTableSchema) queryLeasePlan 
 // establishes freshness for every shard the transaction reads. Returns false
 // after writing the same InternalServerError getItem produces on lease failure;
 // the caller should simply return.
-func (d *DynamoDBServer) leaseCheckTransactGetItems(w http.ResponseWriter, r *http.Request, in transactGetItemsInput) bool {
-	_, ok := d.leaseCheckTransactGetItemsWithKeys(w, r, in)
-	return ok
-}
-
 func (d *DynamoDBServer) leaseCheckTransactGetItemsWithKeys(w http.ResponseWriter, r *http.Request, in transactGetItemsInput) ([][]byte, bool) {
 	// leaseCtx bounds the entire pre-pass — both the per-item schema reads
 	// that resolve keys and the lease reads themselves — so a stalled

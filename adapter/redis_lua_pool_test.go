@@ -35,7 +35,7 @@ func BenchmarkLuaState_NewVsPooled(b *testing.B) {
 	})
 
 	b.Run("pooled_state", func(b *testing.B) {
-		pool := newLuaStatePool()
+		pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 		// Prime the pool so the first iteration is a hit.
 		pool.put(pool.get(nil))
 
@@ -64,7 +64,7 @@ func BenchmarkLuaState_NewVsPooled(b *testing.B) {
 func TestLua_VMReuseDoesNotLeakGlobals(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	// --- Script A: sets a user global -----------------------------
 	plsA := pool.get(nil) // nil ctx is fine: scriptA does not call redis.call.
@@ -123,7 +123,7 @@ func TestLua_VMReuseDoesNotLeakGlobals(t *testing.T) {
 func TestLua_VMReuseRestoresRebindsWhitelistedGlobals(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	plsA := pool.get(nil)
 	// Try to sabotage pooled state: wipe redis and hijack string.upper.
@@ -165,7 +165,7 @@ func TestLua_VMReuseRestoresRebindsWhitelistedGlobals(t *testing.T) {
 func TestLua_PoolRecordsReuseVsAllocation(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	// Scenario 1: empty pool -> miss. Deterministic.
 	plsA := pool.get(nil)
@@ -207,7 +207,7 @@ func TestLua_PoolRecordsReuseVsAllocation(t *testing.T) {
 func TestLua_VMReuseNonStringGlobalKeysAreWiped(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	plsA := pool.get(nil)
 	// Set non-string-keyed globals directly via _G. This is the
@@ -234,7 +234,7 @@ func TestLua_VMReuseNonStringGlobalKeysAreWiped(t *testing.T) {
 func TestLua_VMReuseDoesNotPoisonStringLib(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	plsA := pool.get(nil)
 	require.NoError(t, plsA.state.DoString(`
@@ -264,7 +264,7 @@ assert(type(table.insert) == "function", "table.insert was wiped")
 func TestLua_VMReuseDoesNotPoisonRedisModule(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	plsA := pool.get(nil)
 	require.NoError(t, plsA.state.DoString(`
@@ -299,7 +299,7 @@ assert(#got == 40, "redis.sha1hex returned non-hex value after reset: " .. tostr
 func TestLua_VMReuseDoesNotPoisonGlobalsMetatable(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	plsA := pool.get(nil)
 	require.NoError(t, plsA.state.DoString(`
@@ -334,7 +334,7 @@ setmetatable(_G, nil)
 func TestLua_VMReuseDoesNotPoisonStringMetatable(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	plsA := pool.get(nil)
 	require.NoError(t, plsA.state.DoString(`
@@ -364,7 +364,7 @@ assert(string.upper("x") == "X", "string.upper was damaged by reset")
 func TestLua_PoolNilContextProducesErrorNotPanic(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	pls := pool.get(nil) // explicit nil context
 	defer pool.put(pls)
@@ -437,7 +437,7 @@ end`, nil).Result()
 func TestLua_PoolConcurrentContextIsolation(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 
 	const (
 		goroutines    = 64
@@ -479,7 +479,7 @@ func TestLua_PoolConcurrentContextIsolation(t *testing.T) {
 func TestLua_PoolContextIsRegistryBacked(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 	ctx := &luaScriptContext{}
 	pls := pool.get(ctx)
 	defer pool.put(pls)
@@ -534,7 +534,7 @@ func TestLua_PoolScratchKeysReused(t *testing.T) {
 //
 //	go test -run='^$' -bench=BenchmarkLuaLookupContext_Concurrent -benchtime=5s ./adapter/
 func BenchmarkLuaLookupContext_Concurrent(b *testing.B) {
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 	// Prime a handful of states so pool.Get is warm.
 	for i := 0; i < 8; i++ {
 		pool.put(pool.get(&luaScriptContext{}))
@@ -578,7 +578,7 @@ func BenchmarkLuaLookupContext_Concurrent(b *testing.B) {
 func TestLua_VMReuseClearsContext(t *testing.T) {
 	t.Parallel()
 
-	pool := newLuaStatePool()
+	pool := newLuaStatePoolWithMaxIdle(DefaultLuaPoolMaxIdle)
 	pls := pool.get(nil)
 
 	// Simulate what runLuaScript does: attach a request-scoped ctx

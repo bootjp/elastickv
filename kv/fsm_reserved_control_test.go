@@ -43,7 +43,7 @@ func TestValidateRawMutationRejectsReservedControlKeys(t *testing.T) {
 }
 
 // DEL_PREFIX never reaches validateRawMutationsForApply, so it is gated in
-// handleDelPrefix. A partial spelling of a control prefix is refused too,
+// handleDelPrefixWithFloorSnapshot. A partial spelling of a control prefix is refused too,
 // because the delete would sweep the namespace up.
 func TestHandleDelPrefixRejectsReservedControlPrefixes(t *testing.T) {
 	t.Parallel()
@@ -62,14 +62,14 @@ func TestHandleDelPrefixRejectsReservedControlPrefixes(t *testing.T) {
 		[]byte("!migwrite|"),
 		[]byte("!migfence"),
 	} {
-		require.ErrorIs(t, f.handleDelPrefix(ctx, prefix, 10), ErrInvalidRequest,
+		require.ErrorIs(t, f.handleDelPrefixWithFloorSnapshot(ctx, prefix, 10, nil), ErrInvalidRequest,
 			"prefix %q must be refused", prefix)
 	}
 
 	// The whole-keyspace flush is a deliberate operation and stays allowed.
-	require.NoError(t, f.handleDelPrefix(ctx, nil, 11))
+	require.NoError(t, f.handleDelPrefixWithFloorSnapshot(ctx, nil, 11, nil))
 	// So does an ordinary user prefix.
-	require.NoError(t, f.handleDelPrefix(ctx, []byte("user:"), 12))
+	require.NoError(t, f.handleDelPrefixWithFloorSnapshot(ctx, []byte("user:"), 12, nil))
 }
 
 // Staged migration data is private to typed migration paths. A user-supplied
@@ -87,7 +87,7 @@ func TestValidateRawMutationRejectsStagedDataKeys(t *testing.T) {
 	staged := distribution.MigrationStagedDataKey(7, []byte("user-key"))
 	require.ErrorIs(t, f.validateRawMutationForApply(ctx,
 		&pb.Mutation{Op: pb.Op_PUT, Key: staged, Value: []byte("v")}, nil, 10, nil), ErrInvalidRequest)
-	require.ErrorIs(t, f.handleDelPrefix(ctx, distribution.MigrationStagedDataKey(7, []byte("user:")), 11), ErrInvalidRequest)
+	require.ErrorIs(t, f.handleDelPrefixWithFloorSnapshot(ctx, distribution.MigrationStagedDataKey(7, []byte("user:")), 11, nil), ErrInvalidRequest)
 }
 
 // The transactional paths reach the store through their own helpers, which did
@@ -110,10 +110,10 @@ func TestTxnMutationHelpersRejectReservedControlKeys(t *testing.T) {
 		[]byte(store.ReplicatedControlPrefix + "ttl-inline"),
 	} {
 		muts := []*pb.Mutation{{Op: pb.Op_PUT, Key: key, Value: []byte("v")}}
-		_, err := f.uniqueMutationsAboveFloor(context.Background(), muts, 10)
+		_, err := f.uniqueMutationsAboveFloorWithSnapshot(context.Background(), muts, nil, 10, nil)
 		require.ErrorIs(t, err, ErrInvalidRequest,
 			"prepare/one-phase must refuse %q", key)
-		_, err = f.uniqueTxnMutationsAboveFloor(context.Background(), muts, 10)
+		_, err = f.uniqueTxnMutationsAboveFloorWithSnapshot(context.Background(), muts, 10, nil)
 		require.ErrorIs(t, err, ErrInvalidRequest,
 			"commit must refuse %q", key)
 	}
@@ -131,9 +131,9 @@ func TestTxnMutationHelpersRejectReservedControlKeys(t *testing.T) {
 		[]byte("!dist|meta|version"),
 	} {
 		muts := []*pb.Mutation{{Op: pb.Op_PUT, Key: key, Value: []byte("v")}}
-		_, err := f.uniqueMutationsAboveFloor(context.Background(), muts, 10)
+		_, err := f.uniqueMutationsAboveFloorWithSnapshot(context.Background(), muts, nil, 10, nil)
 		require.NoError(t, err, "key %q must be accepted", key)
-		_, err = f.uniqueTxnMutationsAboveFloor(context.Background(), muts, 10)
+		_, err = f.uniqueTxnMutationsAboveFloorWithSnapshot(context.Background(), muts, 10, nil)
 		require.NoError(t, err, "key %q must be accepted", key)
 	}
 }

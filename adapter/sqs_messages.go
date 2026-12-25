@@ -186,17 +186,6 @@ func uint64MaxZero(v int64) uint64 {
 	return uint64(v)
 }
 
-func sqsMsgVisScanBounds(queueName string, gen uint64, maxVisibleAtMillis int64) (start, end []byte) {
-	prefix := sqsMsgVisPrefixForQueue(queueName, gen)
-	start = append(bytes.Clone(prefix), zeroU64()...)
-	upper := uint64MaxZero(maxVisibleAtMillis)
-	if upper < ^uint64(0) {
-		upper++
-	}
-	end = append(bytes.Clone(prefix), encodedU64(upper)...)
-	return start, end
-}
-
 func appendU64(dst []byte, v uint64) []byte {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], v)

@@ -216,7 +216,7 @@ func Run(flags *Flags) error {
 		WithKeyVizLabelsEnabled(*flags.keyViz.LabelsEnabled).
 		WithAllShardGroups(noderuntime.DataGroupIDs(cfg.Groups)...).
 		WithPartitionResolver(sqsPartitionResolver)
-	configureCommitTSFenceActivation(coordinate, flags.consistency.commitTSFence, runtimes)
+	configureCommitTSFenceActivation(coordinate, flags.consistency, runtimes)
 	clusterbootstrap.InstallBootstrapCoordinator(bootstrapDomain, coordinate, &cleanup)
 	tsoWiring, err := configureCoordinatorTSOWithObserver(
 		flags.tso,
@@ -246,6 +246,7 @@ func Run(flags *Flags) error {
 		sqsAdvertisesHTFIFO(), slog.Default())
 	cleanup.Add(leadershipRefusalDeregister)
 	eg, runCtx := errgroup.WithContext(ctx)
+	startProtectedSnapshotDrain(runCtx, eg, bootstrapDomain, shardStore, flags.consistency.readWatermarkAdvance)
 	tsowiring.StartModeReloader(runCtx, eg, flags.tso, tsoWiring)
 	startRaftEngineLifecycleWatchers(runCtx, eg, runtimes)
 	startMVCCActivationWatchers(runCtx, eg, runtimes, shardGroups)
@@ -380,4 +381,14 @@ func waitErrgroupAfterStartupFailure(cancel context.CancelFunc, eg *errgroup.Gro
 		return errors.Wrap(joined, "startup failed")
 	}
 	return startupErr
+}
+
+func startProtectedSnapshotDrain(ctx context.Context, eg *errgroup.Group, bootstrapDomain *clusterbootstrap.BootstrapDomain, shardStore *kv.ShardStore, enabled bool) {
+	if bootstrapDomain != nil && enabled {
+		shardStore.WithProtectedSnapshotPrepareDrain(bootstrapDomain.Admission.DataReadGeneration)
+		eg.Go(func() error {
+			shardStore.RunProtectedSnapshotPrepareDrain(ctx)
+			return nil
+		})
+	}
 }

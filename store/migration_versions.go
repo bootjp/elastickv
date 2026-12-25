@@ -473,6 +473,12 @@ func validateNextImportBatch(existing migrationImportAck, hasExisting bool, batc
 }
 
 func (s *mvccStore) ExportVersions(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	return s.exportVersionsReadLocked(ctx, opts)
+}
+
+func (s *mvccStore) exportVersionsReadLocked(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
 	opts = normalizeExportVersionsOptions(opts)
 	pos, err := decodeExportCursorForOptions(opts)
 	if err != nil {
@@ -482,8 +488,6 @@ func (s *mvccStore) ExportVersions(ctx context.Context, opts ExportVersionsOptio
 		return ExportVersionsResult{}, errors.WithStack(ErrInvalidExportBudget)
 	}
 
-	s.mtx.RLock()
-	defer s.mtx.RUnlock()
 	if err := s.checkExportReadTSLocked(opts); err != nil {
 		return ExportVersionsResult{}, err
 	}

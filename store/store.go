@@ -449,10 +449,9 @@ type MVCCStore interface {
 	// the same durability contract as ApplyMutationsRaft.
 	DeletePrefixAtRaft(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS uint64) error
 	// DeletePrefixAtRaftAt is DeletePrefixAtRaft with the raft entry
-	// index threaded through. handleDelPrefix builds an independent
-	// pebble.Batch separate from applyMutationsWithOpts; this overload
-	// bundles metaAppliedIndex in that batch so DEL_PREFIX entries
-	// also advance the meta key. PR #910 design §2 "why both leaves".
+	// index threaded through. The prefix delete and metaAppliedIndex
+	// must land in the same batch, including when DEL_PREFIX bypasses
+	// applyMutationsWithOpts. PR #910 design §2 "why both leaves".
 	DeletePrefixAtRaftAt(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS, appliedIndex uint64) error
 	// DeletePrefixesAtRaftAt applies several prefix deletes in one
 	// raft-apply batch. It is used when one logical raft command must

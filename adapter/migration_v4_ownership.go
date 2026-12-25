@@ -66,6 +66,24 @@ func (i *Internal) proposeV4Ownership(ctx context.Context, meta store.RaftContro
 		return errors.WithStack(err)
 	}
 	command.Witness, command.Term = witness, term
+	if command.Abort == nil && witness.Group == command.Decision.Cut.TargetGroup {
+		floor, err := kv.V4TargetCommitRedisFenceFloor(ctx, meta, command.Decision)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		command.InheritRedisFenceFloor = floor != 0
+	}
+	if command.InheritRedisFenceFloor {
+		ctx, err = i.v4RedisFenceFloorProposal(ctx, term, witness.ConfigurationIndex)
+		if err != nil {
+			return err
+		}
+	}
+	return submitV4Ownership(ctx, proposer, command)
+}
+
+func submitV4Ownership(ctx context.Context, proposer raftengine.TermFencedProposer, command kv.V4OwnershipCommand) error {
+	term := command.Term
 	raw, err := kv.MarshalV4Ownership(command)
 	if err != nil {
 		return errors.WithStack(err)

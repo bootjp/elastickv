@@ -329,7 +329,7 @@ func (f *kvFSM) verifyRouteActivationApproval(cmd RouteScopedMigrationActivation
 	if err := f.routeActivationAuthorizer(cmd, actual, attempt, logical); err != nil {
 		return err
 	}
-	if !f.commitTSFenceEnabled.Load() {
+	if !f.hasCommitTSFence() {
 		return errRouteActivationDisabled
 	}
 	return nil

@@ -1152,11 +1152,6 @@ func (d *DualWriter) ShadowPubSubBackend() PubSubBackend {
 	return nil
 }
 
-// Secondary returns the secondary backend.
-func (d *DualWriter) Secondary() Backend {
-	return d.secondary
-}
-
 func argsToBytes(iArgs []any) [][]byte {
 	out := make([][]byte, len(iArgs))
 	for i, a := range iArgs {

@@ -64,6 +64,9 @@ func resolveValidatedRuntimeInputs(flags *Flags) (noderuntime.RuntimeConfig, nod
 	if flags.consistency.versionCAS && !flags.consistency.commitTSFence {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.New("versionCAS requires --commitTSFence")
 	}
+	if flags.consistency.prefixCommitTSFence && !flags.consistency.commitTSFence {
+		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.New("prefixCommitTSFence requires --commitTSFence")
+	}
 	if err := validateCommitTSFenceStartup(flags.consistency.commitTSFence, flags.bootstrap.peerConfigDir != ""); err != nil {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, err
 	}

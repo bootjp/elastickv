@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 )
@@ -177,3 +178,53 @@ var _ MigrationServingAdmissionReader = (*mvccStore)(nil)
 var _ MigrationServingAdmissionReader = (*pebbleStore)(nil)
 var _ MigrationServingSummaryReader = (*mvccStore)(nil)
 var _ MigrationServingSummaryReader = (*pebbleStore)(nil)
+
+// MigrationServingProbe validates published migration evidence before taking
+// the apply lock. It runs the bounded local read only if that evidence is
+// still current and serializes the read with apply. Neither callback may
+// mutate the store or wait for a Raft operation.
+type MigrationServingProbe interface {
+	ProbeMigrationServing(admit func(MigrationServingState) bool, read func() bool) bool
+}
+
+func (s *mvccStore) ProbeMigrationServing(admit func(MigrationServingState) bool, read func() bool) bool {
+	return probePublishedMigrationServing(&s.applyMu, &s.mtx, &s.migrationAdmission, &s.migrationReadinessCache, admit, read)
+}
+
+func (s *pebbleStore) ProbeMigrationServing(admit func(MigrationServingState) bool, read func() bool) bool {
+	return probePublishedMigrationServing(&s.applyMu, &s.mtx, &s.migrationAdmission, &s.migrationReadinessCache, admit, read)
+}
+
+// The admission index and published readiness slices are replaced rather
+// than mutated. Holding their backing slices pins their identities across
+// the optimistic check, without copying or walking history under applyMu.
+func probePublishedMigrationServing(applyMu *sync.Mutex, metadataMu *sync.RWMutex,
+	index *migrationServingAdmissionIndex, readiness *[]TargetStagedReadinessState,
+	admit func(MigrationServingState) bool, read func() bool,
+) bool {
+	metadataMu.RLock()
+	captured, guards := *index, *readiness
+	metadataMu.RUnlock()
+	if !admit(captured.view(guards)) {
+		return false
+	}
+
+	applyMu.Lock()
+	defer applyMu.Unlock()
+	metadataMu.RLock()
+	current := sameMigrationServingIndex(captured, *index) && samePublishedSlice(guards, *readiness)
+	metadataMu.RUnlock()
+	return current && read()
+}
+
+func sameMigrationServingIndex(a, b migrationServingAdmissionIndex) bool {
+	left, right := a.state.Partitions, b.state.Partitions
+	return a.summary == b.summary && left.Generation == right.Generation &&
+		samePublishedSlice(a.state.Ownership, b.state.Ownership) &&
+		samePublishedSlice(left.Partitions, right.Partitions) &&
+		samePublishedSlice(left.Receipts, right.Receipts)
+}
+
+func samePublishedSlice[T any](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}

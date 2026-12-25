@@ -45,7 +45,7 @@ func TestLegacyCommitEvidenceDeduplicatesBeforeBatchRead(t *testing.T) {
 	for range 256 {
 		reqs = append(reqs, legacyEvidenceRequest([]byte("first")), legacyEvidenceRequest([]byte("second")))
 	}
-	require.NoError(t, i.verifyLegacyCommitEvidence(t.Context(), reqs, 50, 60))
+	require.NoError(t, i.verifyCommitEvidence(t.Context(), reqs, 50, 60, false))
 	require.Zero(t, reader.singleCalls)
 	require.Equal(t, 1, reader.batchCalls)
 	require.Equal(t, [][]byte{[]byte("first"), []byte("second")}, reader.keys)
@@ -59,7 +59,7 @@ func TestLegacyCommitEvidenceRejectsTooManyKeysBeforeReading(t *testing.T) {
 	for index := range kv.MaxPrimaryCommitEvidenceKeys + 1 {
 		reqs = append(reqs, legacyEvidenceRequest([]byte{byte(index + 1)}))
 	}
-	require.ErrorIs(t, i.verifyLegacyCommitEvidence(t.Context(), reqs, 50, 60), kv.ErrInvalidRequest)
+	require.ErrorIs(t, i.verifyCommitEvidence(t.Context(), reqs, 50, 60, false), kv.ErrInvalidRequest)
 	require.Zero(t, reader.singleCalls)
 	require.Zero(t, reader.batchCalls)
 }
@@ -77,9 +77,9 @@ func TestLegacyCommitEvidenceFallbackSharesOneBudget(t *testing.T) {
 		return kv.PrimaryCommitEvidence{Readable: true, Found: true, CommitTS: 60}, nil
 	})
 	i := NewInternalWithEngine(nil, nil, nil, nil, WithInternalPrimaryCommitEvidence(reader))
-	require.NoError(t, i.verifyLegacyCommitEvidence(t.Context(), []*pb.Request{
+	require.NoError(t, i.verifyCommitEvidence(t.Context(), []*pb.Request{
 		legacyEvidenceRequest([]byte("first")), legacyEvidenceRequest([]byte("first")), legacyEvidenceRequest([]byte("second")),
-	}, 50, 60))
+	}, 50, 60, false))
 	require.Equal(t, 2, reads)
 	require.True(t, deadlines[0].Equal(deadlines[1]))
 }

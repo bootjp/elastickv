@@ -32,20 +32,6 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 	if err := s.requireOpenDBLocked(); err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	if readTSCompacted(ts, s.effectiveMinRetainedTS()) {
-		return nil, ErrReadTSCompacted
-	}
-	if pastScanEnd(start, end) {
-		return []*KVPair{}, nil
-	}
-
-	if err := s.checkMVCCReclamationScan(ctx, start, end); err != nil {
-		return nil, err
-	}
-
 	// Start from the active Raft batch when the scan must include earlier
 	// staged writes in that entry.
 	var reader pebble.Reader
@@ -56,7 +42,7 @@ func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, li
 		defer snapshot.Close()
 		reader = snapshot
 	}
-	return s.scanOrderedPageInSnapshot(ctx, reader, start, end, limit, ts, reverse, keysOnly)
+	return s.scanOrderedPageFromReader(ctx, reader, start, end, limit, ts, s.effectiveMinRetainedTS(), reverse, keysOnly)
 }
 
 func (s *pebbleStore) scanOrderedPageInSnapshot(ctx context.Context, reader pebble.Reader, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
@@ -81,17 +67,24 @@ func (s *pebbleStore) scanPageWithPhysicalLimit(ctx context.Context, scan pebble
 	if err := s.requireOpenDBLocked(); err != nil {
 		return nil, false, err
 	}
+	return s.scanPhysicalPageFromReader(ctx, s.raftEntryReader(ctx), scan, s.effectiveMinRetainedTS())
+}
+
+func (s *pebbleStore) scanPhysicalPageFromReader(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions, minRetainedTS uint64) ([]*KVPair, bool, error) {
+	if scan.limit <= 0 || scan.workLimit <= 0 {
+		return []*KVPair{}, false, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, errors.WithStack(err)
 	}
 	if err := s.checkMVCCReclamationScan(ctx, scan.start, scan.end); err != nil {
 		return nil, false, err
 	}
-	if readTSCompacted(scan.readTS, s.effectiveMinRetainedTS()) {
+	if readTSCompacted(scan.readTS, minRetainedTS) {
 		return nil, false, ErrReadTSCompacted
 	}
 
-	return s.scanPageInReader(ctx, s.raftEntryReader(ctx), scan)
+	return s.scanPageInReader(ctx, reader, scan)
 }
 
 func (s *pebbleStore) scanPageInReader(ctx context.Context, reader pebble.Reader, scan pebbleScanOptions) ([]*KVPair, bool, error) {

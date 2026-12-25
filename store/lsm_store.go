@@ -234,6 +234,10 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //  4. mtx           – guards the in-memory metadata fields
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
+	// Even generations identify an installed database. Odd values mark a
+	// restore in progress, including before selection of its replacement.
+	snapshotReadGeneration atomic.Uint64
+
 	generationVerification  generationVerificationCache
 	v4Measured              v4MeasuredUsage // protected by applyMu; never persisted
 	mvccActivationIndex     atomic.Uint64
@@ -1661,11 +1665,15 @@ func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, 
 	if err != nil {
 		return nil, err
 	}
+	return scanRowKeys(rows), nil
+}
+
+func scanRowKeys(rows []*KVPair) [][]byte {
 	keys := make([][]byte, len(rows))
 	for i, row := range rows {
 		keys[i] = row.Key
 	}
-	return keys, nil
+	return keys
 }
 
 func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
@@ -2407,12 +2415,9 @@ func (s *pebbleStore) DeletePrefixAtRaft(ctx context.Context, prefix []byte, exc
 }
 
 // DeletePrefixAtRaftAt is DeletePrefixAtRaft with the raft entry
-// index threaded through. handleDelPrefix builds an independent
-// pebble.Batch separate from applyMutationsWithOpts, so the meta
-// key bundle must happen here too — otherwise DEL_PREFIX entries
-// would land without bumping metaAppliedIndex and silently leave
-// LastAppliedIndex behind the true applied count for any workload
-// that uses DEL_PREFIX. PR #910 design §2.
+// index threaded through. Prefix deletes can bypass applyMutationsWithOpts,
+// so this path must also include metaAppliedIndex in the delete batch.
+// Otherwise LastAppliedIndex would lag committed DEL_PREFIX entries. PR #910 design §2.
 func (s *pebbleStore) DeletePrefixAtRaftAt(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS, appliedIndex uint64) error {
 	return s.DeletePrefixesAtRaftAt(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, appliedIndex)
 }
@@ -3006,6 +3011,8 @@ type snapshotRestoreCommit struct {
 func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) (retErr error) {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
+	s.snapshotReadGeneration.Add(1)
+	defer s.snapshotReadGeneration.Add(1)
 	restoreLock, err := lockPebbleRestoreDir(s.dir)
 	if err != nil {
 		return err

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -297,4 +298,14 @@ func TestAttestUnchangedMigrationOwnershipUsesCommittedDescriptor(t *testing.T) 
 	require.NoError(t, err)
 	_, err = server.AttestUnchangedMigrationOwnership(t.Context(), refreshed)
 	require.ErrorContains(t, err, "descriptor changed")
+}
+
+func abandonedSplitJobFencedRoute(routes []distribution.RouteDescriptor, job distribution.SplitJob) *distribution.RouteDescriptor {
+	for i := range routes {
+		route := &routes[i]
+		if route.ParentRouteID == job.SourceRouteID && bytes.Equal(route.Start, job.SplitKey) && route.State == distribution.RouteStateWriteFenced {
+			return route
+		}
+	}
+	return nil
 }

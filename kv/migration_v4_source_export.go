@@ -214,6 +214,7 @@ func v4PlannedTerminalCapacity(cut distribution.MigrationCut, source V4SourcePre
 	targetRaw, err := json.Marshal(V4TargetPreparation{
 		Request: digest, Reservation: digest, CapacityPlan: digest, Activation: digest, Hold: target,
 		SourceCut: source.CutEntry, SourcePrepared: entry, Applied: entry, Watermark: source.TargetWatermark,
+		RedisFenceFloor: source.RedisFenceFloor,
 	})
 	if err != nil {
 		return store.V4ControlCapacity{}, errors.WithStack(err)

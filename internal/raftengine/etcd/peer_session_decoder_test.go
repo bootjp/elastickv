@@ -231,3 +231,46 @@ func TestPeerSessionDecoderSnapshotConcurrentAndMalformed(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestRedisFenceGCProbeBindsMemberAndExactReply(t *testing.T) {
+	t.Parallel()
+
+	method := redisFenceGCPeerMethod(7)
+	binding := peersession.RequestBinding{Group: 7,
+		From: peersession.Node{Member: 11}, To: peersession.Node{Member: 12}}
+	req := &pb.EtcdRaftRedisFenceGCProbe{
+		GroupId: 7, MemberId: 12, Term: 3, ConfigurationIndex: 5,
+		Nonce: make([]byte, redisFenceGCProbeNonceBytes), Protocol: 11,
+	}
+	msg, err := method.BoundRequest(binding, req)
+	require.NoError(t, err)
+	require.Equal(t, peersession.Probe, msg.Traffic)
+	require.EqualValues(t, 11, msg.From)
+	require.EqualValues(t, 12, msg.To)
+
+	echo, err := method.Reply(msg, proto.CloneOf(req))
+	require.NoError(t, err)
+	require.Equal(t, msg.Declaration, echo.Declaration)
+	require.Equal(t, msg.From, echo.To)
+	require.Equal(t, msg.To, echo.From)
+
+	for name, mutate := range map[string]func(*pb.EtcdRaftRedisFenceGCProbe){
+		"wrong member": func(p *pb.EtcdRaftRedisFenceGCProbe) { p.MemberId++ },
+		"wrong group":  func(p *pb.EtcdRaftRedisFenceGCProbe) { p.GroupId++ },
+		"new config":   func(p *pb.EtcdRaftRedisFenceGCProbe) { p.ConfigurationIndex++ },
+		"new term":     func(p *pb.EtcdRaftRedisFenceGCProbe) { p.Term++ },
+		"new nonce":    func(p *pb.EtcdRaftRedisFenceGCProbe) { p.Nonce[0]++ },
+		"new protocol": func(p *pb.EtcdRaftRedisFenceGCProbe) { p.Protocol++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := proto.CloneOf(req)
+			mutate(invalid)
+			_, err := method.Reply(msg, invalid)
+			require.ErrorIs(t, err, peersession.ErrFormat)
+		})
+	}
+
+	req.MemberId = 11
+	_, err = method.BoundRequest(binding, req)
+	require.ErrorIs(t, err, peersession.ErrFormat)
+}

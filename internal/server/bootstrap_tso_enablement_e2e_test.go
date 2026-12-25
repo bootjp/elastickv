@@ -21,6 +21,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/tsowiring"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -48,23 +49,27 @@ func tsoEnablementLegacyProfile(t *testing.T, base string, groups []noderuntime.
 	routes.UpdateRoute(nil, nil, 1)
 	builder := shardGroupBuilder{raftID: "n1", raftDir: base, multi: true, bootstrap: true,
 		factory: enablementFactory(), clock: clock, readTracker: kv.NewActiveTimestampTracker(), routeEngine: routes}
-	data, dataShard, err := builder.build(groups[1])
-	require.NoError(t, err)
-	t.Cleanup(data.Close)
-	tso, shard, err := builder.build(groups[0])
-	require.NoError(t, err)
-	t.Cleanup(tso.Close)
-	for _, runtime := range []*clusterbootstrap.GroupRuntime{tso, data} {
+	runtimes := make([]*clusterbootstrap.GroupRuntime, 0, len(groups))
+	shardGroups := make(map[uint64]*kv.ShardGroup, len(groups))
+	for _, group := range groups {
+		runtime, shard, err := builder.build(group)
+		require.NoError(t, err)
+		t.Cleanup(runtime.Close)
+		runtimes = append(runtimes, runtime)
+		shardGroups[group.ID] = shard
+	}
+	data := runtimes[1]
+	for _, runtime := range runtimes {
 		require.Eventually(t, func() bool { return runtime.Engine.State() == raftengine.StateLeader }, enablementE2EWait, 10*time.Millisecond)
 	}
 	enablementLegacyPut(t, data.Engine, clock.Next(), "legacy-key", "original-value")
-	catalog, err := setupDistributionCatalog(t.Context(), []*clusterbootstrap.GroupRuntime{tso, data}, routes)
+	catalog, err := setupDistributionCatalog(t.Context(), runtimes, routes)
 	require.NoError(t, err)
 	image, err := catalog.Snapshot(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, image.Routes)
-	shards := kv.NewShardStore(routes, map[uint64]*kv.ShardGroup{0: shard, 1: dataShard})
-	allocator, err := kv.NewRaftTSOAllocator(shard, clock, kv.WithTSOCutoverFloorProvider(shards))
+	shards := kv.NewShardStore(routes, shardGroups)
+	allocator, err := kv.NewRaftTSOAllocator(shardGroups[0], clock, kv.WithTSOCutoverFloorProvider(shards))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait)
 	defer cancel()
@@ -73,7 +78,7 @@ func tsoEnablementLegacyProfile(t *testing.T, base string, groups []noderuntime.
 	require.True(t, reservation.CutoverActive)
 	require.NotZero(t, reservation.Base)
 	enablementLegacyPut(t, data.Engine, clock.Next(), "cut-key", "quiesced")
-	for _, runtime := range []*clusterbootstrap.GroupRuntime{tso, data} {
+	for _, runtime := range runtimes {
 		cut := runtime.Engine.Status().AppliedIndex
 		require.Eventually(t, func() bool { return runtime.Engine.Status().LastSnapshotIndex >= cut }, enablementE2EWait, 10*time.Millisecond)
 		runtime.Close()
@@ -161,8 +166,13 @@ func tsoEnablementStart(t *testing.T, base, peerConfigDir string, profile []node
 	}
 	t.Cleanup(node.close)
 	require.Eventually(t, func() bool {
-		return node.runtimes[0].PublicReady() && node.runtimes[1].PublicReady()
-	}, enablementE2EWait, 10*time.Millisecond, "both protected groups must reach DataReady without synthetic recovery publication")
+		for _, runtime := range node.runtimes {
+			if !runtime.PublicReady() {
+				return false
+			}
+		}
+		return true
+	}, enablementE2EWait, 10*time.Millisecond, "all protected groups must reach DataReady without synthetic recovery publication")
 	for _, group := range profile {
 		require.Equal(t, peersession.DataReady, domain.Admission.Stage(group.ID))
 	}
@@ -210,21 +220,32 @@ func tsoEnablementAllocate(t *testing.T, node *tsoEnablementNode, min uint64, ac
 // the TSO baseline manifest and the prepared peer config dir.
 func prepareTSOEnablementProfile(t *testing.T) (string, []noderuntime.GroupSpec, raftbootstrap.BaselineManifest, string) {
 	t.Helper()
+	return prepareTSOEnablementGroups(t, []uint64{0, 1})
+}
+
+func prepareTSOEnablementGroups(t *testing.T, groupIDs []uint64) (string, []noderuntime.GroupSpec, raftbootstrap.BaselineManifest, string) {
+	t.Helper()
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	base := t.TempDir()
 	raw, _ := enablementPeerConfig(t)
-	raw.Members[0].Groups = []uint64{0, 1}
+	raw.Members[0].Groups = groupIDs
 	encoded, err := json.Marshal(raw)
 	require.NoError(t, err)
 	cfg, err := loadBootstrapFixture(t, encoded)
 	require.NoError(t, err)
-	profile := []noderuntime.GroupSpec{{ID: 0, Address: cfg.Local.Address}, {ID: 1, Address: cfg.Local.Address}}
+	profile := make([]noderuntime.GroupSpec, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		profile = append(profile, noderuntime.GroupSpec{ID: id, Address: cfg.Local.Address})
+	}
 	tsoEnablementLegacyProfile(t, base, profile)
 	t.Log("legacy profile quiesced with populated data and snapshot-only dedicated TSO")
 	tsoManifest := tsoEnablementSignedBaseline(t, noderuntime.GroupDataDir(base, "n1", 0, true), cfg)
-	dataManifest := enablementSignedBaseline(t, noderuntime.GroupDataDir(base, "n1", 1, true), cfg, profile[1])
+	manifests := []raftbootstrap.BaselineManifest{tsoManifest}
+	for _, data := range profile[1:] {
+		manifests = append(manifests, enablementSignedBaseline(t, noderuntime.GroupDataDir(base, "n1", data.ID, true), cfg, data))
+	}
 	configDir := t.TempDir()
-	for _, manifest := range []raftbootstrap.BaselineManifest{tsoManifest, dataManifest} {
+	for _, manifest := range manifests {
 		dir := noderuntime.GroupDataDir(base, "n1", manifest.Identity.Group, true)
 		payload := enablementMigrateAndCertify(t, dir, cfg, manifest)
 		t.Logf("group %d migrated to bound with required marker, native v2 and signed final readiness", manifest.Identity.Group)
@@ -274,4 +295,40 @@ func TestBootstrapEnablementLegacyTSOAndDataProfile(t *testing.T) {
 	enablementRead(t, restarted.data, "legacy-key", "original-value")
 	enablementRead(t, restarted.data, "protected-key", "durable-value")
 	tsoEnablementAllocate(t, restarted, before.allocation, false)
+}
+
+func TestProtectedSnapshotRevalidatesDedicatedPhaseDAfterV2(t *testing.T) {
+	base, profile, tsoManifest, configDir := prepareTSOEnablementGroups(t, []uint64{0, 1, 2})
+	node := tsoEnablementStart(t, base, configDir, profile)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tsoEnablementAllocate(t, node, tsoManifest.Watermark, true)
+
+	for _, id := range []uint64{1, 2} {
+		owned, finish, err := node.domain.OperationAdmission(ctx, id, kv.AdmissionMaintenance)
+		require.NoError(t, err)
+		result, err := node.groups[id].Proposer().Propose(owned, kv.EncodePrefixCommitTSFenceActivation())
+		require.NoError(t, finish(err))
+		require.Nil(t, result.Response)
+	}
+	node.data.shards.WithReadWatermarkAdvance().WithProtectedSnapshotPrepareDrain(node.domain.Admission.DataReadGeneration)
+	request := kv.NewReadRequest(ctx, node.data.coordinate, node.data.shards, nil)
+	defer request.Close()
+	targets := []kv.ReadFenceTarget{{GroupID: 1}, {GroupID: 2}}
+	_, err := request.LatestStableTargets(request.Context(), "before revalidation", targets)
+	require.ErrorIs(t, err, kv.ErrSnapshotPrepareDrainPending)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		node.data.shards.RunProtectedSnapshotPrepareDrain(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		snapshot, err := request.LatestStableTargets(request.Context(), "protected stable snapshot", targets)
+		require.NoError(collect, err)
+		require.GreaterOrEqual(collect, snapshot.Timestamp(), node.groups[0].TSOState.PhaseDFloor())
+	}, enablementE2EWait, 20*time.Millisecond, "protected Phase D snapshot did not become ready")
 }

@@ -191,9 +191,10 @@ func (localV4TransferClient) RetireSourceBracket(context.Context, *pb.MigrationV
 }
 
 type protectedV4TargetSeals struct {
-	Preparation [32]byte
-	Watermark   uint64
-	Seals       [][32]byte
+	Preparation     [32]byte
+	Watermark       uint64
+	Seals           [][32]byte
+	RedisFenceFloor uint64 `json:",omitempty"`
 }
 
 func readV4TargetSeals(ctx context.Context, rt *clusterbootstrap.GroupRuntime, meta store.RaftControlMetadataStore,
@@ -214,6 +215,7 @@ func readV4TargetSeals(ctx context.Context, rt *clusterbootstrap.GroupRuntime, m
 		}
 		result.Preparation = sha256.Sum256(rawReceipt)
 		result.Watermark = receipt.Watermark
+		result.RedisFenceFloor = receipt.RedisFenceFloor
 		manifest, err := distribution.PlanMigrationV4Manifest(cut.Source.Start, cut.Source.End)
 		if err != nil {
 			return errors.WithStack(err)

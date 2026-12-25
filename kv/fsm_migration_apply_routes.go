@@ -8,7 +8,21 @@ import (
 type migrationApplyRange struct{ start, end []byte }
 
 func migrationApplyFootprint(req *pb.Request) []migrationApplyRange {
-	ranges := make([]migrationApplyRange, 0, len(req.GetMutations())+len(req.GetReadKeys()))
+	ranges := migrationApplyMutationFootprint(req)
+	for _, key := range req.GetReadKeys() {
+		if _, raw, staged := distribution.MigrationStagedDataKeyParts(key); staged {
+			key = raw
+		}
+		if !isTxnInternalKey(key) {
+			start, end := readinessRouteRangeForScan(key, nextScanCursor(key))
+			ranges = append(ranges, migrationApplyRange{start, end})
+		}
+	}
+	return ranges
+}
+
+func migrationApplyMutationFootprint(req *pb.Request) []migrationApplyRange {
+	ranges := make([]migrationApplyRange, 0, len(req.GetMutations()))
 	for _, mut := range req.GetMutations() {
 		if mut == nil || isTxnInternalKey(mut.GetKey()) {
 			continue
@@ -20,15 +34,6 @@ func migrationApplyFootprint(req *pb.Request) []migrationApplyRange {
 			start, end = readinessRouteRangeForScan(mut.GetKey(), nextScanCursor(mut.GetKey()))
 		}
 		ranges = append(ranges, migrationApplyRange{start, end})
-	}
-	for _, key := range req.GetReadKeys() {
-		if _, raw, staged := distribution.MigrationStagedDataKeyParts(key); staged {
-			key = raw
-		}
-		if !isTxnInternalKey(key) {
-			start, end := readinessRouteRangeForScan(key, nextScanCursor(key))
-			ranges = append(ranges, migrationApplyRange{start, end})
-		}
 	}
 	return ranges
 }

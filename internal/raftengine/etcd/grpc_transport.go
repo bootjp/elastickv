@@ -906,12 +906,6 @@ func (t *GRPCTransport) probeSendStream(ctx context.Context, address string, cli
 	return nil
 }
 
-func (t *GRPCTransport) peerStreamUnsupported(address string) bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.streamUnsupported[address]
-}
-
 func (t *GRPCTransport) sendStreamEnabledNow() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -1051,7 +1045,7 @@ func (t *GRPCTransport) receiveSnapshotBody(stream pb.EtcdRaft_SendSnapshotServe
 	if withRoutes && t.isAppliedSnapshot(metadata) {
 		return t.receiveAppliedSnapshot(stream, metadata, firstPayloadChunk)
 	}
-	msg, err := t.receiveSnapshotStreamFromMetadata(stream, metadata, firstPayloadChunk, false)
+	msg, err := t.receiveSnapshotStreamFromMetadata(stream, metadata, firstPayloadChunk)
 	if withRoutes && errors.Is(err, errReceivedFSMSnapshotUnprotected) && t.isAppliedSnapshot(metadata) {
 		return t.receiveAppliedSnapshot(stream, metadata, firstPayloadChunk)
 	}
@@ -1064,8 +1058,7 @@ func (t *GRPCTransport) receiveSnapshotBody(stream pb.EtcdRaft_SendSnapshotServe
 		// likely a transient context cancel or closed engine. Remove the
 		// on-disk file so retries at later indexes don't leak orphan .fsm
 		// payloads into fsmSnapDir until the next startup runs cleanup.
-		// Same-index retries are already safe because os.Rename atomically
-		// replaces the prior file.
+		// An orphan would also block the next attempt to link this index.
 		t.removeOrphanedFSMSnapshot(msg)
 		return err
 	}
@@ -1090,20 +1083,8 @@ func (t *GRPCTransport) isAppliedSnapshot(msg raftpb.Message) bool {
 // byte without opening, replacing, or pinning the already installed FSM file.
 func (t *GRPCTransport) receiveAppliedSnapshot(stream pb.EtcdRaft_SendSnapshotServer, msg raftpb.Message, first *pb.EtcdRaftSnapshotChunk) error {
 	hash := sha256.New()
-	for {
-		chunk, err := nextSnapshotChunk(stream, &first)
-		if err != nil {
-			return err
-		}
-		if len(chunk.Metadata) != 0 {
-			return errors.WithStack(errSnapshotMetadataDuplicate)
-		}
-		if err := writeSnapshotChunkPayload(hash, chunk); err != nil {
-			return err
-		}
-		if chunk.Final {
-			break
-		}
+	if err := copySnapshotPayload(stream, first, hash); err != nil {
+		return err
 	}
 	t.mu.RLock()
 	handle := t.handleObsoleteSnapshot
@@ -1133,7 +1114,7 @@ func (t *GRPCTransport) checkSnapshotIngress(withRoutes bool) error {
 func (t *GRPCTransport) preflightSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
 	*pb.EtcdRaftSnapshotChunk, error,
 ) {
-	metadata, firstPayloadChunk, _, err := receiveSnapshotMetadata(stream, "", nil)
+	metadata, firstPayloadChunk, err := receiveSnapshotMetadata(stream)
 	if err != nil {
 		return raftpb.Message{}, nil, err
 	}
@@ -1172,7 +1153,7 @@ func (t *GRPCTransport) SendStream(stream pb.EtcdRaft_SendStreamServer) error {
 }
 
 // removeOrphanedFSMSnapshot deletes the .fsm file that
-// receiveSnapshotStream finalized for `msg`, if any. Used by
+// receiveSnapshotRPC finalized for `msg`, if any. Used by
 // SendSnapshot when the engine handler (`t.handle`) fails after the
 // receive succeeded. A non-nil return means the snapshot was not accepted into
 // raft, so the file is unreferenced and safe to remove.
@@ -1334,20 +1315,12 @@ func (t *GRPCTransport) openSnapshotStream(ctx context.Context, client pb.EtcdRa
 	return stream, errors.WithStack(err)
 }
 
-func (t *GRPCTransport) clientFor(to uint64) (pb.EtcdRaftClient, error) {
-	return t.clientForContext(context.Background(), to)
-}
-
 func (t *GRPCTransport) clientForContext(ctx context.Context, to uint64) (pb.EtcdRaftClient, error) {
 	peer, err := t.peerFor(to)
 	if err != nil {
 		return nil, err
 	}
 	return t.clientForPeerContext(ctx, peer)
-}
-
-func (t *GRPCTransport) clientForPeer(peer Peer) (pb.EtcdRaftClient, error) {
-	return t.clientForPeerContext(context.Background(), peer)
 }
 
 func (t *GRPCTransport) clientForPeerContext(ctx context.Context, peer Peer) (pb.EtcdRaftClient, error) {
@@ -1594,11 +1567,10 @@ func (t *GRPCTransport) handle(ctx context.Context, msg raftpb.Message) error {
 
 // snapshotSpoolPlacement returns the snapshot receive paths/callback under the
 // transport lock. When fsmSnapDir is wired, the spool itself is placed inside it so
-// FinalizeAsFSMFile's rename stays intra-filesystem and cannot fail with
+// FinalizeAsFSMFile's hard link stays intra-filesystem and cannot fail with
 // EXDEV. Standard engine wiring puts both under cfg.DataDir, but the
 // receive code should not assume that. The legacy fallback path
-// (fsmSnapDir == "") keeps the spool in spoolDir because it never renames
-// — Bytes() materializes the payload in place.
+// (fsmSnapDir == "") keeps the spool in spoolDir and calls Bytes() there.
 func (t *GRPCTransport) snapshotSpoolPlacement() (
 	placement string,
 	fsmSnapDir string,
@@ -1618,32 +1590,13 @@ func (t *GRPCTransport) snapshotSpoolPlacement() (
 	return t.spoolDir, "", prepareFn, protectFn, unprotectFn
 }
 
-func (t *GRPCTransport) receiveSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, error) {
-	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
-	metadata, firstPayloadChunk, preparedFSMWrite, err := receiveSnapshotMetadata(stream, fsmSnapDir, prepareFn)
-	if err != nil {
-		return raftpb.Message{}, err
-	}
-	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
-		metadata, firstPayloadChunk, preparedFSMWrite)
-}
-
 func (t *GRPCTransport) receiveSnapshotStreamFromMetadata(stream pb.EtcdRaft_SendSnapshotServer,
-	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
+	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk,
 ) (raftpb.Message, error) {
 	spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn := t.snapshotSpoolPlacement()
-	return t.receiveSnapshotStreamWithPlacement(stream, spoolPlacement, fsmSnapDir, prepareFn, protectFn, unprotectFn,
-		metadata, firstPayloadChunk, preparedFSMWrite)
-}
-
-func (t *GRPCTransport) receiveSnapshotStreamWithPlacement(stream pb.EtcdRaft_SendSnapshotServer,
-	spoolPlacement, fsmSnapDir string, prepareFn func(uint64) error, protectFn func(uint64) bool, unprotectFn func(uint64),
-	metadata raftpb.Message, firstPayloadChunk *pb.EtcdRaftSnapshotChunk, preparedFSMWrite bool,
-) (raftpb.Message, error) {
-	if !preparedFSMWrite {
-		preparedFSMWrite = maybePrepareReceivedFSMSnapshotWrite(metadata, fsmSnapDir, prepareFn, true)
-	}
-	protection, err := protectReceivedSnapshotMetadata(metadata, fsmSnapDir, protectFn, unprotectFn)
+	index := snapshotIndex(metadata.GetSnapshot())
+	prepareReceivedFSMSnapshotWrite(fsmSnapDir, index, prepareFn)
+	protection, err := protectReceivedSnapshotMetadata(index, fsmSnapDir, protectFn, unprotectFn)
 	if err != nil {
 		return raftpb.Message{}, err
 	}
@@ -1666,57 +1619,43 @@ func (t *GRPCTransport) receiveSnapshotStreamWithPlacement(stream pb.EtcdRaft_Se
 		}
 	}()
 
-	msg, payloadBytes, err := drainSnapshotChunksFrom(
-		stream,
-		spool,
-		fsmSnapDir,
-		prepareFn,
-		protectFn,
-		unprotectFn,
-		metadata,
-		firstPayloadChunk,
-		preparedFSMWrite,
-		protection.protected,
-	)
+	// The reservation covers the entire write, including the hard link
+	// and directory sync. Only a complete snapshot passes it to the engine.
+	crcWriter := newCRC32CWriter(spool)
+	if err := copySnapshotPayload(stream, firstPayloadChunk, crcWriter); err != nil {
+		return raftpb.Message{}, err
+	}
+	data, err := finalizeReceivedSnapshot(spool, crcWriter.Sum32(), fsmSnapDir, index)
 	if err != nil {
 		return raftpb.Message{}, err
 	}
+	metadata.Snapshot.Data = data
 	protection.handoff()
-	index := uint64(0)
-	if msg.Snapshot != nil {
-		index = msg.Snapshot.GetMetadata().GetIndex()
-	}
 	slog.Info("etcd raft snapshot stream received",
 		"index", index,
-		"from", msg.GetFrom(),
-		"payload_bytes", payloadBytes,
-		"format", snapshotDataFormatLabel(msg.Snapshot),
+		"from", metadata.GetFrom(),
+		"payload_bytes", spool.size,
+		"format", snapshotDataFormatLabel(metadata.Snapshot),
 	)
-	return msg, nil
+	return metadata, nil
 }
 
-// Returned before consuming payload chunks. A later protection failure may
-// mean the body has already been consumed and cannot be read again.
+// Returned before consuming any more chunks, so a concurrently applied
+// snapshot can still use the digest-only receive path.
 var errReceivedFSMSnapshotUnprotected = errors.Wrap(errReceivedFSMSnapshotStale, "snapshot file could not be reserved")
 
 type receivedSnapshotProtection struct {
 	index       uint64
-	protected   bool
-	handedOff   bool
 	unprotectFn func(uint64)
 }
 
 func protectReceivedSnapshotMetadata(
-	metadata raftpb.Message,
+	index uint64,
 	fsmSnapDir string,
 	protectFn func(uint64) bool,
 	unprotectFn func(uint64),
 ) (receivedSnapshotProtection, error) {
-	if fsmSnapDir == "" || metadata.Snapshot == nil {
-		return receivedSnapshotProtection{}, nil
-	}
-	index := metadata.Snapshot.GetMetadata().GetIndex()
-	if index == 0 || protectFn == nil {
+	if fsmSnapDir == "" || index == 0 || protectFn == nil {
 		return receivedSnapshotProtection{}, nil
 	}
 	if !protectFn(index) {
@@ -1724,139 +1663,62 @@ func protectReceivedSnapshotMetadata(
 	}
 	return receivedSnapshotProtection{
 		index:       index,
-		protected:   true,
 		unprotectFn: unprotectFn,
 	}, nil
 }
 
 func (p *receivedSnapshotProtection) handoff() {
-	if p == nil {
-		return
-	}
-	p.handedOff = true
+	p.unprotectFn = nil
 }
 
 func (p *receivedSnapshotProtection) releaseUnlessHandedOff() {
-	if p == nil || !p.protected || p.handedOff || p.unprotectFn == nil {
-		return
+	if p.unprotectFn != nil {
+		p.unprotectFn(p.index)
 	}
-	p.unprotectFn(p.index)
 }
 
-// drainSnapshotChunks consumes the SendSnapshot stream into spool, computes
-// CRC32C over the payload bytes as they hit disk, and on the final chunk
-// hands off to finalizeReceivedSnapshot — which decides between the
-// streaming-token path (rename to fsmSnapDir/<index>.fsm + 17-byte token
-// in Snapshot.Data) and the legacy materialize fallback. Extracted from
-// receiveSnapshotStream so that function stays under cyclop's complexity
-// budget.
-func drainSnapshotChunks(
-	stream pb.EtcdRaft_SendSnapshotServer,
-	spool *snapshotSpool,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-	protectFn func(uint64) bool,
-	unprotectFn func(uint64),
-) (raftpb.Message, int64, error) {
-	var metadata raftpb.Message
-	return drainSnapshotChunksFrom(stream, spool, fsmSnapDir, prepareFn, protectFn, unprotectFn, metadata, nil, false, false)
-}
-
-func drainSnapshotChunksFrom(
-	stream pb.EtcdRaft_SendSnapshotServer,
-	spool *snapshotSpool,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-	protectFn func(uint64) bool,
-	unprotectFn func(uint64),
-	metadata raftpb.Message,
-	firstPayloadChunk *pb.EtcdRaftSnapshotChunk,
-	preparedFSMWrite bool,
-	preprotected bool,
-) (raftpb.Message, int64, error) {
-	seenMetadata := metadata.Snapshot != nil
-	// Wrap spool with crc32CWriter so the CRC accumulates as bytes hit
-	// disk. The CRC is only meaningful when we have an fsmSnapDir to
-	// finalize into; the legacy fallback path discards it. Cost is
-	// hashing speed (~GB/s on modern x86 with SSE 4.2 PCLMULQDQ), well
-	// above gRPC stream throughput so the wrapper is invisible in
-	// profiles.
-	crcWriter := newCRC32CWriter(spool)
-
-	var payloadBytes int64
+// copySnapshotPayload streams the payload from a validated header and all
+// following frames to the spool or the digest of an already applied snapshot.
+func copySnapshotPayload(stream pb.EtcdRaft_SendSnapshotServer, chunk *pb.EtcdRaftSnapshotChunk, dst io.Writer) error {
 	for {
-		chunk, err := nextSnapshotChunk(stream, &firstPayloadChunk)
-		if err != nil {
-			return raftpb.Message{}, 0, err
+		if len(chunk.Metadata) != 0 {
+			return errors.WithStack(errSnapshotMetadataDuplicate)
 		}
-		seen, err := appendSnapshotChunkMetadata(&metadata, chunk, seenMetadata)
-		if err != nil {
-			return raftpb.Message{}, 0, err
-		}
-		seenMetadata = seen
-		if !seenMetadata && len(chunk.Chunk) > 0 {
-			return raftpb.Message{}, 0, errors.WithStack(errSnapshotMetadataNil)
-		}
-		if !preparedFSMWrite {
-			preparedFSMWrite = maybePrepareReceivedFSMSnapshotWrite(metadata, fsmSnapDir, prepareFn, seenMetadata)
-		}
-		if err := writeSnapshotChunkPayload(crcWriter, chunk); err != nil {
-			return raftpb.Message{}, 0, err
-		}
-		payloadBytes += int64(len(chunk.Chunk))
-		if chunk.Final {
-			msg, err := finalizeReceivedSnapshot(metadata, spool, crcWriter.Sum32(), fsmSnapDir, protectFn, unprotectFn, seenMetadata, preprotected)
-			if err != nil {
-				return raftpb.Message{}, 0, err
+		if len(chunk.Chunk) != 0 {
+			if _, err := dst.Write(chunk.Chunk); err != nil {
+				return errors.WithStack(err)
 			}
-			return msg, payloadBytes, nil
 		}
+		if chunk.Final {
+			return nil
+		}
+		next, err := recvSnapshotChunk(stream)
+		if err != nil {
+			return err
+		}
+		chunk = next
 	}
 }
 
-func nextSnapshotChunk(
-	stream pb.EtcdRaft_SendSnapshotServer,
-	firstPayloadChunk **pb.EtcdRaftSnapshotChunk,
-) (*pb.EtcdRaftSnapshotChunk, error) {
-	if *firstPayloadChunk != nil {
-		chunk := *firstPayloadChunk
-		*firstPayloadChunk = nil
-		return chunk, nil
-	}
-	return recvSnapshotChunk(stream)
-}
-
-func receiveSnapshotMetadata(
-	stream pb.EtcdRaft_SendSnapshotServer,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, bool, error) {
-	var metadata raftpb.Message
-	seenMetadata := false
+// receiveSnapshotMetadata leaves payload bytes in the header for the body
+// reader. No FSM file is touched before validation and admission.
+func receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
 	for {
 		chunk, err := recvSnapshotChunk(stream)
 		if err != nil {
-			return raftpb.Message{}, nil, false, err
+			return raftpb.Message{}, nil, err
 		}
-		seen, err := appendSnapshotChunkMetadata(&metadata, chunk, seenMetadata)
-		if err != nil {
-			return raftpb.Message{}, nil, false, err
-		}
-		seenMetadata = seen
-		if !seenMetadata && len(chunk.Chunk) > 0 {
-			return raftpb.Message{}, nil, false, errors.WithStack(errSnapshotMetadataNil)
-		}
-		if seenMetadata {
-			prepared := maybePrepareReceivedFSMSnapshotWrite(metadata, fsmSnapDir, prepareFn, true)
-			firstPayloadChunk := &pb.EtcdRaftSnapshotChunk{
-				Chunk: chunk.Chunk,
-				Final: chunk.Final,
+		if len(chunk.Metadata) == 0 {
+			if len(chunk.Chunk) != 0 || chunk.Final {
+				return raftpb.Message{}, nil, errors.WithStack(errSnapshotMetadataNil)
 			}
-			return metadata, firstPayloadChunk, prepared, nil
+			continue
 		}
-		if chunk.Final {
-			return raftpb.Message{}, nil, false, errors.WithStack(errSnapshotMetadataNil)
+		var metadata raftpb.Message
+		if err := proto.Unmarshal(chunk.Metadata, &metadata); err != nil {
+			return raftpb.Message{}, nil, errors.WithStack(err)
 		}
+		return metadata, &pb.EtcdRaftSnapshotChunk{Chunk: chunk.Chunk, Final: chunk.Final}, nil
 	}
 }
 
@@ -1873,83 +1735,27 @@ func recvSnapshotChunk(stream pb.EtcdRaft_SendSnapshotServer) (*pb.EtcdRaftSnaps
 
 // finalizeReceivedSnapshot picks between the streaming-token path (when an
 // fsmSnapDir is wired and the snapshot's metadata index is non-zero) and the
-// legacy in-memory path. The streaming path renames the spool file in place
-// to fsmSnapPath(fsmSnapDir, index), embeds a 17-byte EKVT token in
+// legacy in-memory path. The streaming path links the spool file at
+// fsmSnapPath(fsmSnapDir, index), returns a 17-byte EKVT token for
 // Snapshot.Data, and lets restoreSnapshotState read the payload off disk via
 // io.Reader — heap usage stays flat regardless of FSM size, eliminating the
 // 1.35-GiB-FSM × 2.5-GiB-container OOM hazard observed in the 2026-05-08
 // incident. The legacy path is preserved for tests and legacy receivers
 // that have not wired a snapshot directory.
-func finalizeReceivedSnapshot(
-	metadata raftpb.Message,
-	spool *snapshotSpool,
-	crc32c uint32,
-	fsmSnapDir string,
-	protectFn func(uint64) bool,
-	unprotectFn func(uint64),
-	seenMetadata bool,
-	preprotected bool,
-) (raftpb.Message, error) {
-	if !seenMetadata || metadata.Snapshot == nil {
-		return raftpb.Message{}, errors.WithStack(errSnapshotMetadataNil)
-	}
-	index := metadata.Snapshot.GetMetadata().GetIndex()
+func finalizeReceivedSnapshot(spool *snapshotSpool, crc32c uint32, fsmSnapDir string, index uint64) ([]byte, error) {
 	if fsmSnapDir == "" || index == 0 {
-		// Legacy fallback: full materialization. Used by tests that don't wire an
-		// fsmSnapDir and by the index=0 edge case (no canonical filename to
-		// rename to).
-		return buildSnapshotMessage(metadata, spool, seenMetadata)
-	}
-	protected, err := protectReceivedSnapshotForFinalize(index, preprotected, protectFn)
-	if err != nil {
-		return raftpb.Message{}, err
+		return spool.Bytes()
 	}
 	if err := spool.FinalizeAsFSMFile(fsmSnapDir, index, crc32c); err != nil {
-		releaseFinalizeSnapshotProtection(index, protected, preprotected, unprotectFn)
-		return raftpb.Message{}, err
+		return nil, err
 	}
-	metadata.Snapshot.Data = encodeSnapshotToken(index, crc32c)
-	return metadata, nil
-}
-
-func protectReceivedSnapshotForFinalize(index uint64, preprotected bool, protectFn func(uint64) bool) (bool, error) {
-	if preprotected {
-		return true, nil
-	}
-	if protectFn == nil {
-		return false, nil
-	}
-	if !protectFn(index) {
-		return false, errors.WithStack(errReceivedFSMSnapshotStale)
-	}
-	return true, nil
-}
-
-func releaseFinalizeSnapshotProtection(index uint64, protected bool, preprotected bool, unprotectFn func(uint64)) {
-	if !protected || preprotected || unprotectFn == nil {
-		return
-	}
-	unprotectFn(index)
-}
-
-func maybePrepareReceivedFSMSnapshotWrite(
-	metadata raftpb.Message,
-	fsmSnapDir string,
-	prepareFn func(uint64) error,
-	seenMetadata bool,
-) bool {
-	if fsmSnapDir == "" || !seenMetadata || metadata.Snapshot == nil {
-		return false
-	}
-	index := metadata.Snapshot.GetMetadata().GetIndex()
-	if index == 0 {
-		return false
-	}
-	prepareReceivedFSMSnapshotWrite(fsmSnapDir, index, prepareFn)
-	return true
+	return encodeSnapshotToken(index, crc32c), nil
 }
 
 func prepareReceivedFSMSnapshotWrite(fsmSnapDir string, index uint64, prepareFn func(uint64) error) {
+	if fsmSnapDir == "" || index == 0 {
+		return
+	}
 	var err error
 	if prepareFn != nil {
 		err = prepareFn(index)
@@ -1976,41 +1782,4 @@ func snapshotDataFormatLabel(snap *raftpb.Snapshot) string {
 		return "token"
 	}
 	return "inline"
-}
-
-func appendSnapshotChunkMetadata(metadata *raftpb.Message, chunk *pb.EtcdRaftSnapshotChunk, seenMetadata bool) (bool, error) {
-	if len(chunk.Metadata) > 0 {
-		if seenMetadata {
-			return false, errors.WithStack(errSnapshotMetadataDuplicate)
-		}
-		if err := proto.Unmarshal(chunk.Metadata, metadata); err != nil {
-			return false, errors.WithStack(err)
-		}
-		seenMetadata = true
-	}
-	return seenMetadata, nil
-}
-
-func writeSnapshotChunkPayload(payload io.Writer, chunk *pb.EtcdRaftSnapshotChunk) error {
-	if len(chunk.Chunk) > 0 {
-		if _, err := payload.Write(chunk.Chunk); err != nil {
-			return errors.WithStack(err)
-		}
-	}
-	return nil
-}
-
-func buildSnapshotMessage(metadata raftpb.Message, spool *snapshotSpool, seenMetadata bool) (raftpb.Message, error) {
-	if !seenMetadata || metadata.Snapshot == nil {
-		return raftpb.Message{}, errors.WithStack(errSnapshotMetadataNil)
-	}
-	// RawNode.Step still consumes snapshot payloads as an in-memory []byte, so
-	// the transport can only delay materialization until the full stream has
-	// been received and bounded on disk.
-	payload, err := spool.Bytes()
-	if err != nil {
-		return raftpb.Message{}, err
-	}
-	metadata.Snapshot.Data = payload
-	return metadata, nil
 }

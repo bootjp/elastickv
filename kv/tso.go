@@ -550,6 +550,10 @@ func BeginReadTimestampThrough(
 	legacyTimestamp uint64,
 	label string,
 ) (ReadTimestamp, error) {
+	return beginReadTimestampThrough(ctx, coord, legacyTimestamp, label, nil)
+}
+
+func beginReadTimestampThrough(ctx context.Context, coord Coordinator, legacyTimestamp uint64, label string, admission OperationAdmission) (ReadTimestamp, error) {
 	alloc, ok := coordinatorTimestampAllocator(coord)
 	if !ok {
 		return ReadTimestamp{timestamp: legacyTimestamp}, nil
@@ -564,18 +568,20 @@ func BeginReadTimestampThrough(
 	if legacyTimestamp == 0 || legacyTimestamp == ^uint64(0) {
 		return ReadTimestamp{}, errors.Wrap(ErrTSOTimestampInvalid, label)
 	}
-	if err := activatePhaseDForRead(ctx, alloc, phaseD, label); err != nil {
-		return ReadTimestamp{}, err
-	}
-	vouched, err := validateAppliedReadTimestamp(ctx, coord, validator, legacyTimestamp, label)
-	if err != nil {
-		return ReadTimestamp{}, err
-	}
-	readTimestamp := ReadTimestamp{timestamp: legacyTimestamp}
-	if vouched {
-		readTimestamp.voucher = newAppliedReadDispatchVoucher()
-	}
-	return readTimestamp, nil
+	return admittedOperation(nonNilTSOContext(ctx), admission, 0, AdmissionAllocator, func(owned context.Context) (ReadTimestamp, error) {
+		if err := activatePhaseDForRead(owned, alloc, phaseD, label); err != nil {
+			return ReadTimestamp{}, err
+		}
+		vouched, err := validateAppliedReadTimestamp(owned, coord, validator, legacyTimestamp, label)
+		if err != nil {
+			return ReadTimestamp{}, err
+		}
+		readTimestamp := ReadTimestamp{timestamp: legacyTimestamp}
+		if vouched {
+			readTimestamp.voucher = newAppliedReadDispatchVoucher()
+		}
+		return readTimestamp, nil
+	})
 }
 
 func activatePhaseDForRead(

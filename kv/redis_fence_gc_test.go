@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	pb "github.com/bootjp/elastickv/proto"
@@ -397,4 +398,14 @@ func requireRedisFenceGCWorkerStore(t *testing.T, node *redisFenceGCTestNode) re
 	st, ok := node.group.Store.(redisFenceGCWorkerStore)
 	require.True(t, ok)
 	return st
+}
+
+func TestProtectedGroupRejectsLegacyRedisFenceGC(t *testing.T) {
+	t.Parallel()
+	f := &kvFSM{raftBootstrapIdentity: raftbootstrap.Identity{Group: 2}}
+	for _, byOwnership := range []bool{false, true} {
+		for _, drain := range []bool{false, true} {
+			require.ErrorIs(t, f.verifyRedisFenceGCAdmission(t.Context(), byOwnership, drain), ErrRedisFenceGCUnsafe)
+		}
+	}
 }

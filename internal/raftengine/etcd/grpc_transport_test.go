@@ -3,6 +3,7 @@ package etcd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 	"net"
 	"os"
@@ -155,7 +156,7 @@ func TestReceiveSnapshotStreamRejectsPrematureEOF(t *testing.T) {
 		}},
 	}
 
-	_, err = transport.receiveSnapshotStream(stream)
+	err = transport.SendSnapshot(stream)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errSnapshotStreamShort))
 }
@@ -180,7 +181,7 @@ func TestReceiveSnapshotStreamRejectsDuplicateMetadata(t *testing.T) {
 		},
 	}
 
-	_, err = transport.receiveSnapshotStream(stream)
+	err = transport.SendSnapshot(stream)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errSnapshotMetadataDuplicate))
 }
@@ -231,7 +232,7 @@ func TestReceiveSnapshotStreamRejectsProtectedIndexBeforePayload(t *testing.T) {
 		},
 	}
 
-	_, err = transport.receiveSnapshotStream(stream)
+	err = transport.SendSnapshot(stream)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errReceivedFSMSnapshotStale))
 	require.Equal(t, []uint64{index}, protected)
@@ -241,7 +242,7 @@ func TestReceiveSnapshotStreamRejectsProtectedIndexBeforePayload(t *testing.T) {
 
 // TestReceiveSnapshotStream_StreamingTokenWhenFSMSnapDirSet pins the
 // memory-safety win: when the receive transport has fsmSnapDir wired,
-// the spool file is renamed to fsmSnapPath(...) and Snapshot.Data is
+// the spool file is linked at fsmSnapPath(...) and Snapshot.Data is
 // the 17-byte EKVT token instead of the materialized payload. The
 // spool dir is left empty, the fsm-snap dir holds the .fsm file, and
 // the token round-trips through restoreSnapshotState onto a fresh FSM.
@@ -295,9 +296,7 @@ func TestReceiveSnapshotStream_StreamingTokenWhenFSMSnapDirSet(t *testing.T) {
 			{Chunk: payload, Final: true},
 		},
 	}
-	msg, err := transport.receiveSnapshotStream(stream)
-	require.NoError(t, err)
-	require.NotNil(t, msg.Snapshot)
+	msg := receiveTestSnapshot(t, transport, stream)
 
 	// Snapshot.Data should now be a 17-byte EKVT token, not the payload.
 	require.Len(t, msg.Snapshot.Data, snapshotTokenSize, "payload must NOT be inline; got %d bytes", len(msg.Snapshot.Data))
@@ -306,12 +305,13 @@ func TestReceiveSnapshotStream_StreamingTokenWhenFSMSnapDirSet(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, index, tok.Index)
 
-	// Spool dir must be empty: the spool file was renamed into fsmSnapDir,
-	// not deleted (which would orphan the data) and not left behind (which
-	// would leak disk).
+	// Only the canonical snapshot should remain after publication.
+	entries, err := os.ReadDir(fsmSnapDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
 	spoolEntries, err := os.ReadDir(spoolDir)
 	require.NoError(t, err)
-	require.Empty(t, spoolEntries, "spool dir should not retain the file after FinalizeAsFSMFile")
+	require.Empty(t, spoolEntries)
 
 	// .fsm file exists at the canonical path with the on-disk format
 	// openAndRestoreFSMSnapshot expects: payload + 4-byte CRC32C footer.
@@ -368,11 +368,12 @@ func TestReceiveSnapshotStreamPreparesBeforeSpoolCreation(t *testing.T) {
 		}},
 	}
 
-	msg, err := transport.receiveSnapshotStream(stream)
-	require.NoError(t, err)
+	msg := receiveTestSnapshot(t, transport, stream)
 	require.Equal(t, 1, prepareCalls)
 	require.True(t, isSnapshotToken(msg.Snapshot.Data))
-	require.FileExists(t, fsmSnapPath(fsmSnapDir, index))
+	got, err := readFSMSnapshotPayload(fsmSnapPath(fsmSnapDir, index))
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
 }
 
 func TestSendSnapshotProtectsFinalizedFSMFileUntilEngineRelease(t *testing.T) {
@@ -407,6 +408,7 @@ func TestSendSnapshotProtectsFinalizedFSMFileUntilEngineRelease(t *testing.T) {
 	transport.SetFSMSnapDir(fsmSnapDir)
 	transport.SetFSMSnapshotProtection(
 		func(index uint64) bool {
+			require.NoFileExists(t, fsmSnapPath(fsmSnapDir, index), "reserve the index before publishing the file")
 			protected = append(protected, index)
 			return true
 		},
@@ -431,240 +433,79 @@ func TestSendSnapshotProtectsFinalizedFSMFileUntilEngineRelease(t *testing.T) {
 	require.FileExists(t, fsmSnapPath(fsmSnapDir, index))
 }
 
-func TestDrainSnapshotChunksProtectsBeforePublishingFSMFile(t *testing.T) {
+// The engine can apply a snapshot between the initial index check and
+// reservation. The retry must still verify every payload byte and leave the
+// existing file alone.
+func TestSendSnapshotWithRoutesHashesPayloadWhenReservationLosesToApply(t *testing.T) {
 	t.Parallel()
-	const index = uint64(125)
-	payload := []byte("payload protected before final rename")
-	metadata := raftpb.Message{
-		Type: messageTypePtr(raftpb.MsgSnap),
-		From: uint64Ptr(1),
-		To:   uint64Ptr(2),
-		Snapshot: &raftpb.Snapshot{
-			Metadata: testSnapshotMetadata(index, 1, nil),
-		},
-	}
-	raw, err := proto.Marshal(&metadata)
-	require.NoError(t, err)
-
-	fsmSnapDir := t.TempDir()
-	spool, err := newSnapshotSpool(fsmSnapDir)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, spool.Close())
+	const index uint64 = 125
+	header, err := proto.Marshal(&raftpb.Message{
+		Type:     messageTypePtr(raftpb.MsgSnap),
+		Snapshot: &raftpb.Snapshot{Metadata: testSnapshotMetadata(index, 1, nil)},
 	})
-	var protected []uint64
-	protectFn := func(got uint64) bool {
-		protected = append(protected, got)
-		_, statErr := os.Stat(fsmSnapPath(fsmSnapDir, got))
-		require.True(t, os.IsNotExist(statErr), "protection must be registered before the final .fsm path is visible")
-		return true
-	}
-	stream := &testSendSnapshotServer{
-		chunks: []*pb.EtcdRaftSnapshotChunk{{
-			Metadata: raw,
-			Chunk:    payload,
-			Final:    true,
-		}},
-	}
-
-	msg, payloadBytes, err := drainSnapshotChunks(stream, spool, fsmSnapDir, func(uint64) error { return nil }, protectFn, nil)
 	require.NoError(t, err)
-	require.Equal(t, int64(len(payload)), payloadBytes)
-	require.Equal(t, []uint64{index}, protected)
-	require.True(t, isSnapshotToken(msg.Snapshot.Data))
-	require.FileExists(t, fsmSnapPath(fsmSnapDir, index))
-}
+	stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{
+		{Metadata: header, Chunk: []byte("first")},
+		{Chunk: []byte("last"), Final: true},
+	}}
 
-func TestDrainSnapshotChunksRejectsStaleFSMProtection(t *testing.T) {
-	t.Parallel()
-	const index = uint64(127)
-	payload := []byte("stale payload must not be published")
-	metadata := raftpb.Message{
-		Type: messageTypePtr(raftpb.MsgSnap),
-		From: uint64Ptr(1),
-		To:   uint64Ptr(2),
-		Snapshot: &raftpb.Snapshot{
-			Metadata: testSnapshotMetadata(index, 1, nil),
-		},
-	}
-	raw, err := proto.Marshal(&metadata)
-	require.NoError(t, err)
-
-	fsmSnapDir := t.TempDir()
-	spool, err := newSnapshotSpool(fsmSnapDir)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, spool.Close())
-	})
-	var protected []uint64
-	var unprotected []uint64
-	stream := &testSendSnapshotServer{
-		chunks: []*pb.EtcdRaftSnapshotChunk{{
-			Metadata: raw,
-			Chunk:    payload,
-			Final:    true,
-		}},
-	}
-
-	_, payloadBytes, err := drainSnapshotChunks(
-		stream,
-		spool,
-		fsmSnapDir,
-		func(uint64) error { return nil },
-		func(got uint64) bool {
-			protected = append(protected, got)
-			return false
-		},
-		func(got uint64) { unprotected = append(unprotected, got) },
-	)
-	require.Error(t, err)
-	require.ErrorIs(t, err, errReceivedFSMSnapshotStale)
-	require.Zero(t, payloadBytes)
-	require.Equal(t, []uint64{index}, protected)
-	require.Empty(t, unprotected)
-	require.NoFileExists(t, fsmSnapPath(fsmSnapDir, index))
-}
-
-func TestDrainSnapshotChunksUnprotectsWhenFinalizeFails(t *testing.T) {
-	const index = uint64(126)
-	payload := []byte("payload whose final rename fails")
-	metadata := raftpb.Message{
-		Type: messageTypePtr(raftpb.MsgSnap),
-		From: uint64Ptr(1),
-		To:   uint64Ptr(2),
-		Snapshot: &raftpb.Snapshot{
-			Metadata: testSnapshotMetadata(index, 1, nil),
-		},
-	}
-	raw, err := proto.Marshal(&metadata)
-	require.NoError(t, err)
-
-	spool, err := newSnapshotSpool(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, spool.Close())
-	})
-	fsmSnapDir := t.TempDir()
-	var protected []uint64
-	var unprotected []uint64
-	syncErr := errors.New("simulated directory sync failure")
-	oldSnapshotSyncDir := snapshotSyncDir
-	snapshotSyncDir = func(string) error { return syncErr }
-	t.Cleanup(func() {
-		snapshotSyncDir = oldSnapshotSyncDir
-	})
-	stream := &testSendSnapshotServer{
-		chunks: []*pb.EtcdRaftSnapshotChunk{{
-			Metadata: raw,
-			Chunk:    payload,
-			Final:    true,
-		}},
-	}
-
-	_, _, err = drainSnapshotChunks(
-		stream,
-		spool,
-		fsmSnapDir,
-		func(uint64) error { return nil },
-		func(got uint64) bool {
-			protected = append(protected, got)
-			return true
-		},
-		func(got uint64) { unprotected = append(unprotected, got) },
-	)
-	require.Error(t, err)
-	require.ErrorIs(t, err, syncErr)
-	require.Equal(t, []uint64{index}, protected)
-	require.Equal(t, []uint64{index}, unprotected)
-}
-
-func TestDrainSnapshotChunksPreparesBeforePayloadWrite(t *testing.T) {
-	t.Parallel()
-	const index = uint64(124)
-	payload := []byte("payload written after prepare")
-	metadata := raftpb.Message{
-		Type: messageTypePtr(raftpb.MsgSnap),
-		From: uint64Ptr(1),
-		To:   uint64Ptr(2),
-		Snapshot: &raftpb.Snapshot{
-			Metadata: testSnapshotMetadata(index, 1, nil),
-		},
-	}
-	raw, err := proto.Marshal(&metadata)
-	require.NoError(t, err)
-
-	fsmSnapDir := t.TempDir()
-	spool, err := newSnapshotSpool(fsmSnapDir)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, spool.Close())
-	})
-
-	prepareCalls := 0
-	prepareFn := func(got uint64) error {
-		prepareCalls++
+	transport := NewGRPCTransport(nil)
+	transport.setSnapshotRoutesRequired(true)
+	dir := t.TempDir()
+	transport.SetFSMSnapDir(dir)
+	path := fsmSnapPath(dir, index)
+	installed := []byte("installed by the concurrent apply")
+	var applied uint64
+	var digest [sha256.Size]byte
+	transport.setObsoleteSnapshotHandler(func() uint64 { return applied },
+		func(_ context.Context, msg raftpb.Message, sum [sha256.Size]byte) error {
+			require.Equal(t, index, snapshotIndex(msg.GetSnapshot()))
+			digest = sum
+			return nil
+		})
+	transport.SetFSMSnapshotProtection(func(got uint64) bool {
+		require.Equal(t, 1, stream.index, "reservation precedes the second chunk")
 		require.Equal(t, index, got)
-		info, statErr := os.Stat(spool.path)
-		require.NoError(t, statErr)
-		require.Zero(t, info.Size(), "prepare must run before the first payload byte is spooled")
-		return nil
-	}
-	stream := &testSendSnapshotServer{
-		chunks: []*pb.EtcdRaftSnapshotChunk{{
-			Metadata: raw,
-			Chunk:    payload,
-			Final:    true,
-		}},
-	}
+		require.NoError(t, os.WriteFile(path, installed, 0o600))
+		applied = got
+		return false
+	}, func(uint64) { t.Fatal("the rejected reservation has nothing to release") })
 
-	msg, payloadBytes, err := drainSnapshotChunks(stream, spool, fsmSnapDir, prepareFn, nil, nil)
+	require.NoError(t, transport.SendSnapshotWithRoutes(stream))
+	require.Equal(t, sha256.Sum256([]byte("firstlast")), digest)
+	contents, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, int64(len(payload)), payloadBytes)
-	require.Equal(t, 1, prepareCalls)
-	require.True(t, isSnapshotToken(msg.Snapshot.Data))
-	got, err := readFSMSnapshotPayload(fsmSnapPath(fsmSnapDir, index))
-	require.NoError(t, err)
-	require.Equal(t, payload, got)
+	require.Equal(t, installed, contents)
 }
 
-func TestDrainSnapshotChunksRejectsPayloadBeforeMetadata(t *testing.T) {
+func TestSendSnapshotRejectsMissingMetadataBeforePreparing(t *testing.T) {
 	t.Parallel()
-	fsmSnapDir := t.TempDir()
-	spool, err := newSnapshotSpool(fsmSnapDir)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, spool.Close())
-	})
-
-	prepareCalls := 0
-	prepareFn := func(uint64) error {
-		prepareCalls++
-		return nil
+	for _, tc := range []struct {
+		name  string
+		first *pb.EtcdRaftSnapshotChunk
+	}{
+		{name: "early payload", first: &pb.EtcdRaftSnapshotChunk{Chunk: []byte("early")}},
+		{name: "empty final", first: &pb.EtcdRaftSnapshotChunk{Final: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := NewGRPCTransport(nil)
+			dir := t.TempDir()
+			transport.SetFSMSnapDir(dir)
+			transport.SetFSMSnapshotPrepare(func(uint64) error {
+				t.Fatal("invalid metadata must not prepare a snapshot")
+				return nil
+			})
+			stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{tc.first}}
+			require.ErrorIs(t, transport.SendSnapshot(stream), errSnapshotMetadataNil)
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
 	}
-	stream := &testSendSnapshotServer{
-		chunks: []*pb.EtcdRaftSnapshotChunk{{
-			Chunk: []byte("payload before metadata"),
-			Final: true,
-		}},
-	}
-
-	_, payloadBytes, err := drainSnapshotChunks(stream, spool, fsmSnapDir, prepareFn, nil, nil)
-	require.ErrorIs(t, err, errSnapshotMetadataNil)
-	require.Zero(t, payloadBytes)
-	require.Zero(t, prepareCalls)
-	info, statErr := os.Stat(spool.path)
-	require.NoError(t, statErr)
-	require.Zero(t, info.Size())
 }
 
-// TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir pins the EXDEV-avoidance
-// fix from PR #747 round-3 (Codex P1): when fsmSnapDir is wired, the spool
-// file MUST be created inside fsmSnapDir (not spoolDir), so that the
-// FinalizeAsFSMFile rename stays within a single filesystem and cannot fail
-// with syscall.EXDEV. Without this, an operator who mounts spoolDir and
-// fsmSnapDir on separate volumes hits a hard receive failure with the
-// leader retrying indefinitely. Standard engine wiring puts both under
-// cfg.DataDir but the receive code must not assume that.
+// Publishing a hard link across filesystems fails with EXDEV. Check the
+// spool location while receiving, before publication removes its name.
 func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 	const index = uint64(55)
 	metadata := raftpb.Message{
@@ -678,14 +519,10 @@ func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 	raw, err := proto.Marshal(&metadata)
 	require.NoError(t, err)
 
-	// Distinct directories — different absolute paths so we can prove the
-	// spool went to fsmSnapDir, not spoolDir.
 	spoolDir := t.TempDir()
 	fsmSnapDir := t.TempDir()
 
-	// Inject a syncDir failure to keep the partial-state observable: the
-	// rename has fired (so the .fsm file is at fsmSnapPath), Finalize
-	// returned the syncDir error, and we can inspect both directories.
+	// Fail the directory sync after the canonical link has been created.
 	original := snapshotSyncDir
 	syncErr := errors.New("simulated syncDir failure")
 	snapshotSyncDir = func(string) error { return syncErr }
@@ -695,39 +532,40 @@ func TestReceiveSnapshotStream_SpoolPlacedInFSMSnapDir(t *testing.T) {
 	transport.SetSpoolDir(spoolDir)
 	transport.SetFSMSnapDir(fsmSnapDir)
 
+	var protected, released []uint64
+	transport.SetFSMSnapshotProtection(func(got uint64) bool {
+		protected = append(protected, got)
+		return true
+	}, func(got uint64) { released = append(released, got) })
+
+	var staged []string
 	stream := &testSendSnapshotServer{
+		beforeRecv: func(i int) {
+			if i == 1 {
+				matches, globErr := filepath.Glob(filepath.Join(fsmSnapDir, snapshotSpoolPattern))
+				require.NoError(t, globErr)
+				staged = matches
+			}
+		},
 		chunks: []*pb.EtcdRaftSnapshotChunk{
 			{Metadata: raw},
 			{Chunk: []byte("payload-for-spool-placement-test"), Final: true},
 		},
 	}
-	_, err = transport.receiveSnapshotStream(stream)
+	err = transport.SendSnapshot(stream)
 	require.ErrorIs(t, err, syncErr, "should surface the simulated syncDir error")
-
-	// spoolDir must be empty: the spool was created in fsmSnapDir, not
-	// spoolDir. If a future refactor reverts the placement decision, this
-	// directory would carry an elastickv-etcd-snapshot-* leftover at
-	// minimum, or a renamed .fsm at maximum.
+	require.Equal(t, []uint64{index}, protected)
+	require.Equal(t, []uint64{index}, released, "release the reservation exactly once on failure after publication")
+	require.Len(t, staged, 1, "stage the in-flight payload in the FSM directory")
+	require.NoFileExists(t, staged[0])
+	require.FileExists(t, fsmSnapPath(fsmSnapDir, index))
 	spoolEntries, err := os.ReadDir(spoolDir)
 	require.NoError(t, err)
-	require.Empty(t, spoolEntries, "spool dir must NOT receive the spool file when fsmSnapDir is wired (rename would risk EXDEV)")
-
-	// fsmSnapDir holds the renamed .fsm file at the canonical path.
-	finalPath := fsmSnapPath(fsmSnapDir, index)
-	_, statErr := os.Stat(finalPath)
-	require.NoError(t, statErr, "renamed .fsm file should exist at canonical path")
+	require.Empty(t, spoolEntries)
 }
 
-// TestSendSnapshot_ApplyFailureRemovesFinalizedFSMFile pins the
-// orphan-cleanup behaviour from PR #747 round-4 (Codex P2): when the
-// receive path successfully finalizes the snapshot as
-// fsmSnapDir/<index>.fsm but the engine handler (t.handle) then fails
-// — transient context cancel, closed engine, etc. — the finalized .fsm
-// file MUST be removed. Otherwise retries at later snapshot indexes
-// accumulate orphan .fsm payloads in fsmSnapDir until startup runs
-// cleanupStaleFSMSnaps. Same-index retries are already safe via
-// os.Rename's atomic-replace, so this test exercises the cross-index
-// case where the orphan would actually persist.
+// An orphan after a failed apply would block publication at the same
+// index and accumulate on disk when retries move to later indexes.
 func TestSendSnapshot_ApplyFailureRemovesFinalizedFSMFile(t *testing.T) {
 	t.Parallel()
 	const index = uint64(77)
@@ -823,12 +661,11 @@ func TestReceiveSnapshotStream_LegacyFallbackWhenNoFSMSnapDir(t *testing.T) {
 
 	stream := &testSendSnapshotServer{
 		chunks: []*pb.EtcdRaftSnapshotChunk{
+			{}, // Empty, non-final frames before the header are allowed.
 			{Metadata: raw, Chunk: payload, Final: true},
 		},
 	}
-	msg, err := transport.receiveSnapshotStream(stream)
-	require.NoError(t, err)
-	require.NotNil(t, msg.Snapshot)
+	msg := receiveTestSnapshot(t, transport, stream)
 	require.Equal(t, payload, msg.Snapshot.Data)
 	require.False(t, isSnapshotToken(msg.Snapshot.Data))
 }
@@ -861,7 +698,7 @@ func TestClientForDeduplicatesConcurrentDial(t *testing.T) {
 	for i := 0; i < callers; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			client, err := transport.clientFor(2)
+			client, err := transport.clientForContext(t.Context(), 2)
 			if err != nil {
 				errCh <- err
 				return
@@ -1434,13 +1271,17 @@ func TestDispatchRegularStreamCancelsCachedStreamWhenContextDone(t *testing.T) {
 }
 
 type testSendSnapshotServer struct {
-	chunks []*pb.EtcdRaftSnapshotChunk
-	index  int
+	chunks     []*pb.EtcdRaftSnapshotChunk
+	index      int
+	beforeRecv func(int)
 }
 
 func (s *testSendSnapshotServer) Recv() (*pb.EtcdRaftSnapshotChunk, error) {
 	if s.index >= len(s.chunks) {
 		return nil, io.EOF
+	}
+	if s.beforeRecv != nil {
+		s.beforeRecv(s.index)
 	}
 	chunk := s.chunks[s.index]
 	s.index++
@@ -1796,7 +1637,7 @@ func (c *testRaftSendStreamClient) RecvMsg(any) error {
 }
 
 // injectClient pre-populates the transport's client cache for the given peer
-// address so calls to clientFor return the mock without dialling.
+// address so calls to clientForContext return the mock without dialling.
 func injectClient(t *testing.T, transport *GRPCTransport, address string, client pb.EtcdRaftClient) {
 	t.Helper()
 	transport.mu.Lock()
@@ -2214,4 +2055,23 @@ func TestDispatchSnapshotTokenNoOpenerFallsBackToBridge(t *testing.T) {
 		got = append(got, c.Chunk...)
 	}
 	require.Equal(t, token, got)
+}
+
+func (t *GRPCTransport) peerStreamUnsupported(address string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.streamUnsupported[address]
+}
+
+// Capture exactly the message that a successful RPC hands to the engine.
+func receiveTestSnapshot(t *testing.T, transport *GRPCTransport, stream *testSendSnapshotServer) raftpb.Message {
+	t.Helper()
+	var received raftpb.Message
+	transport.SetHandler(func(_ context.Context, msg raftpb.Message) error {
+		received = msg
+		return nil
+	})
+	require.NoError(t, transport.SendSnapshot(stream))
+	require.NotNil(t, received.Snapshot)
+	return received
 }

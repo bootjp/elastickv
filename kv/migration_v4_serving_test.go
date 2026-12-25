@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/fskeys"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
@@ -190,6 +192,7 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	attested.Receipts = nil
 	require.ErrorIs(t, verifyGenerationTarget(attested, d), store.ErrMigrationOwnership)
 
+	checkGenerationPointFallbackGroups(t, st, codec, catalog, d.Cut.Source.GroupID)
 	legacyHash := store.HashFieldKey([]byte("key"), []byte("legacy field"))
 	require.NoError(t, st.PutAt(ctx, legacyHash, []byte("same-group legacy"), 12, 0))
 	gotLegacy, err := shards.GetAt(ctx, legacyHash, 16)
@@ -242,6 +245,7 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.ErrorIs(t, err, ErrRouteCutoverPending, "absence needs the legacy route")
 	_, err = hashGeneration.GetAtWithLegacyFallback(ctx, meta, legacyHash, 18, ErrRouteCutoverPending)
 	require.ErrorIs(t, err, store.ErrKeyNotFound, "a generation tombstone is authoritative even while legacy is fenced")
+	checkGenerationPointAbsence(t, ctx, hashGeneration, meta, legacyHash)
 	codec.decodedPages = 0
 
 	stale := route
@@ -341,6 +345,14 @@ func checkRestoredGeneration(t *testing.T, st store.MVCCStore, f *kvFSM, owner s
 	require.Equal(t, "updated", string(value))
 	checkPromotedNamespaceScan(t, shards, route, owner.version)
 	checkPromotedHashPrefixScan(t, shards, st)
+	// A generation scan cannot race a late two-phase resolution. The
+	// promoted owner admits only generation-backed single-phase writes.
+	for _, phase := range []pb.Phase{pb.Phase_PREPARE, pb.Phase_COMMIT} {
+		late := prepareRequest(30, 40, "key", "key")
+		late.Phase = phase
+		late.ObservedRouteVersion = EncodeObservedRouteVersion(owner.version)
+		require.ErrorIs(t, CheckMigrationRequest(ctx, st, route.GroupID, late), ErrRouteCutoverPending)
+	}
 	checkGenerationOnePhase(t, f, g, route, owner.version)
 	checkLegacyGenerationKeysProxy(t, shards, g, route)
 	checkV4PublishedSourceNonOwner(t, st, shards, g, route, d)
@@ -402,13 +414,15 @@ func checkPromotedNamespaceScan(t *testing.T, shards *ShardStore, promoted distr
 		promoted,
 	}
 	start, end := []byte("kex"), []byte("l")
-	forward, err := shards.scanRoutesAtWithReadFence(ctx, routes, start, end, 2, 13, false, version, nil, nil)
+	opts := newScanOptions(start, end, 2, 13).withRouting(false, version)
+	forward, err := shards.scanRoutesAtWithReadFence(ctx, routes, opts)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("kex"), []byte("key")}, keysFromKVs(forward))
-	reverse, err := shards.reverseScanRoutesAtWithReadFence(ctx, routes, start, end, 2, 13, false, version, nil, nil)
+	reverse, err := shards.scanRoutesAtWithReadFence(ctx, routes, opts.reversed())
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("key"), []byte("kex")}, keysFromKVs(reverse))
-	keys, err := shards.scanKeyRoutesAtWithReadFence(ctx, routes, nextScanCursor([]byte("kex")), end, 2, 13, false, version)
+	opts.start = nextScanCursor([]byte("kex"))
+	keys, err := shards.scanKeyRoutesAtWithReadFence(ctx, routes, opts)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("key")}, keys)
 }
@@ -800,4 +814,130 @@ type explicitCatalogMoveStore struct {
 func (s *explicitCatalogMoveStore) MigrationServingAdmissionState(ctx context.Context) (store.MigrationServingState, error) {
 	s.move()
 	return s.reader.MigrationServingAdmissionState(ctx)
+}
+
+func checkGenerationPointFallbackGroups(t *testing.T, target store.MVCCStore, codec v4.Codec, catalog distribution.CatalogSnapshot, source uint64) {
+	t.Helper()
+	ctx := t.Context()
+	key := store.HashMetaKey([]byte("key"))
+	legacy := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, legacy.Close()) })
+	require.NoError(t, legacy.PutAt(ctx, key, []byte("legacy hash"), 12, 0))
+	native := &fakeLeaseEngine{applied: 1}
+	g := &ShardGroup{Store: target, Engine: native}
+	g.ConfigureGenerationLookup(codec)
+	catalog.Routes = slices.Clone(catalog.Routes)
+
+	// A raw legacy row in the source belongs to the sealed export. Absence
+	// on the promoted destination must not resurrect a retained source row.
+	catalog.Routes[0].GroupID = source
+	engine := distribution.NewEngine()
+	require.NoError(t, engine.ApplySnapshot(catalog))
+	shards := NewShardStore(engine, map[uint64]*ShardGroup{7: g, source: {Store: legacy}})
+	_, err := shards.GetAt(ctx, key, 16)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	checkFollowerGenerationSourceMiss(t, shards, g, native, key, catalog.Version)
+
+	// The exact same row in another group was outside the source export.
+	// A miss on the destination is insufficient to skip that legacy owner.
+	thirdGroup := source + 1
+	catalog.Routes[0].GroupID = thirdGroup
+	catalog.Version++
+	require.NoError(t, engine.ApplySnapshot(catalog))
+	shards = NewShardStore(engine, map[uint64]*ShardGroup{7: g, thirdGroup: {Store: legacy}})
+	value, err := shards.GetAt(ctx, key, 16)
+	require.NoError(t, err)
+	require.Equal(t, []byte("legacy hash"), value)
+}
+
+func checkFollowerGenerationSourceMiss(t *testing.T, shards *ShardStore, g *ShardGroup, native *fakeLeaseEngine, key []byte, version uint64) {
+	t.Helper()
+	ctx := t.Context()
+	routes, _ := shards.pointReadRoutesWithVersion(key)
+	require.Len(t, routes, 2)
+	native.state.Store(raftengine.StateFollower)
+	defer func() { g.leaderRead = nil }()
+	defer native.state.Store(raftengine.StateLeader)
+
+	absent, err := shards.generationProvesSourcePointAbsent(ctx, routes[0], routes[1], key, 16, version)
+	require.NoError(t, err)
+	require.False(t, absent, "a follower without the leader's applied boundary cannot prove absence")
+
+	leaderRead := false
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		leaderRead = true
+		return leaseReadResult{appliedIndex: 1}, nil
+	}
+	thirdGroup := routes[1]
+	thirdGroup.GroupID++
+	absent, err = shards.generationProvesSourcePointAbsent(ctx, routes[0], thirdGroup, key, 16, version)
+	require.NoError(t, err)
+	require.False(t, absent)
+	require.False(t, leaderRead, "an unrelated fallback group does not require destination catch-up")
+
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		leaderRead = true
+		return leaseReadResult{appliedIndex: 1000}, nil
+	}
+	lagging, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	absent, err = shards.generationProvesSourcePointAbsent(lagging, routes[0], routes[1], key, 16, version)
+	require.NoError(t, err)
+	require.False(t, absent)
+	require.True(t, leaderRead)
+	require.ErrorIs(t, lagging.Err(), context.DeadlineExceeded)
+
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		return leaseReadResult{appliedIndex: 1}, nil
+	}
+	absent, err = shards.generationProvesSourcePointAbsent(ctx, routes[0], routes[1], key, 16, version)
+	require.NoError(t, err)
+	require.True(t, absent)
+
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		native.readFenceGeneration.Add(1)
+		return leaseReadResult{appliedIndex: 1}, nil
+	}
+	absent, err = shards.generationProvesSourcePointAbsent(ctx, routes[0], routes[1], key, 16, version)
+	require.NoError(t, err)
+	require.False(t, absent, "a native fence change invalidates the proof")
+}
+
+func checkGenerationPointAbsence(t *testing.T, ctx context.Context, binding store.GenerationBinding, meta store.RaftControlMetadataStore, key []byte) {
+	t.Helper()
+	absent, err := binding.PointAbsent(ctx, meta, key, 16)
+	require.NoError(t, err)
+	require.True(t, absent)
+
+	binding.SealDigest[0] ^= 1
+	absent, err = binding.PointAbsent(ctx, meta, key, 16)
+	require.Error(t, err)
+	require.False(t, absent, "failure to open the sealed generation is not row absence")
+}
+
+func TestGenerationExportCoversOnlyItsSourceAndSelectedPoint(t *testing.T) {
+	t.Parallel()
+	owner := distribution.Route{GroupID: 2, Start: []byte("n")}
+	key := store.HashMetaKey([]byte("v4-new-list"))
+	projection := &store.MigrationV4BracketProjection{
+		Header: &v4.JobHeader{SourceGroupID: 1, TargetGroupID: 2, RouteStart: owner.Start},
+		SelectKey: func(candidate []byte) (bool, error) {
+			return bytes.Equal(candidate, key), nil
+		},
+	}
+	binding := store.GenerationBinding{Authority: store.MigrationV4TransferAuthority{Projection: projection}}
+	require.True(t, generationExportCoversSourcePoint(binding, owner, 1, key))
+	require.False(t, generationExportCoversSourcePoint(binding, owner, 3, key), "a third group may own uncopied legacy rows")
+	require.False(t, generationExportCoversSourcePoint(binding, owner, 1, store.HashMetaKey([]byte("outside-projection"))))
+
+	projection.Header.TargetGroupID = 3
+	require.False(t, generationExportCoversSourcePoint(binding, owner, 1, key))
+	projection.Header.TargetGroupID = owner.GroupID
+
+	projection.Header.RouteStart = []byte("m")
+	require.False(t, generationExportCoversSourcePoint(binding, owner, 1, key))
+	projection.Header.RouteStart = owner.Start
+
+	projection.SelectKey = nil
+	require.False(t, generationExportCoversSourcePoint(binding, owner, 1, key))
 }

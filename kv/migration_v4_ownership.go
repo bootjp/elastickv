@@ -19,11 +19,12 @@ const v4OwnershipFrame = "\xf4V4O"
 // V4OwnershipCommand carries the exact decision read at the protected
 // catalog barrier. The participant rechecks its own preparation locally.
 type V4OwnershipCommand struct {
-	Decision       distribution.MigrationDecision
-	Abort          *distribution.MigrationAbort `json:",omitempty"`
-	Witness        raftbootstrap.Witness
-	Term           uint64
-	ReleaseHistory bool `json:",omitempty"`
+	Decision               distribution.MigrationDecision
+	Abort                  *distribution.MigrationAbort `json:",omitempty"`
+	Witness                raftbootstrap.Witness
+	Term                   uint64
+	ReleaseHistory         bool `json:",omitempty"`
+	InheritRedisFenceFloor bool `json:",omitempty"`
 }
 
 func MarshalV4Ownership(c V4OwnershipCommand) ([]byte, error) {
@@ -43,10 +44,16 @@ func (c V4OwnershipCommand) valid() bool {
 	}
 	d := c.Decision
 	if c.Abort != nil {
-		return !c.ReleaseHistory && d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
-			c.Abort.Version > c.Abort.Cut.Version && c.matchesParticipant(c.Abort.Cut)
+		return c.validAbort()
 	}
-	return d.CommitVersion > d.Cut.Version && c.matchesParticipant(d.Cut)
+	return d.CommitVersion > d.Cut.Version && c.matchesParticipant(d.Cut) &&
+		(!c.InheritRedisFenceFloor || c.Witness.Group == d.Cut.TargetGroup)
+}
+
+func (c V4OwnershipCommand) validAbort() bool {
+	d := c.Decision
+	return !c.ReleaseHistory && !c.InheritRedisFenceFloor && d.Cut.JobID == 0 && d.CommitVersion == 0 && v4UndecidedReservation(c.Abort.Cut) &&
+		c.Abort.Version > c.Abort.Cut.Version && c.matchesParticipant(c.Abort.Cut)
 }
 
 func (c V4OwnershipCommand) matchesParticipant(cut distribution.MigrationCut) bool {
@@ -239,10 +246,29 @@ func (c V4OwnershipCommand) publishV4Participant(ctx context.Context, st v4Owner
 		}
 		return errors.WithStack(d.StageSourceNonOwnership(ctx, st, state, index))
 	}
-	if err := verifyV4TargetCommitSeals(ctx, st, d, c.Witness.ConfigurationIndex); err != nil {
+	receipt, err := verifyV4TargetCommitSeals(ctx, st, d, c.Witness.ConfigurationIndex)
+	if err != nil {
+		return err
+	}
+	if err := c.stageV4TargetRedisFenceFloor(ctx, st, receipt); err != nil {
 		return err
 	}
 	return errors.WithStack(d.StageTargetOwnership(ctx, st, state, index))
+}
+
+func (c V4OwnershipCommand) stageV4TargetRedisFenceFloor(ctx context.Context, st v4OwnershipStore, receipt V4TargetPreparation) error {
+	floor := receipt.RedisFenceFloor
+	if c.InheritRedisFenceFloor != (floor != 0) || floor > c.Decision.Cut.FenceTS {
+		return errors.WithStack(store.ErrMigrationOwnership)
+	}
+	if floor == 0 {
+		return nil
+	}
+	writer, ok := st.(redisFenceFloorWriter)
+	if !ok {
+		return errors.WithStack(store.ErrNotSupported)
+	}
+	return errors.WithStack(writer.StageInheritedRedisFenceFloor(ctx, floor))
 }
 
 func (c V4OwnershipCommand) ownershipState() (store.MigrationOwnershipState, error) {
@@ -305,35 +331,36 @@ func v4SourceCommitPreparation(ctx context.Context, st store.RaftControlMetadata
 	return source, nil
 }
 
-func verifyV4TargetCommitSeals(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision, configuration uint64) error {
-	if err := verifyV4TargetCommitReceipt(ctx, st, d, configuration); err != nil {
-		return err
+func verifyV4TargetCommitSeals(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision,
+	configuration uint64,
+) (V4TargetPreparation, error) {
+	receipt, err := v4TargetCommitPreparation(ctx, st, d)
+	if err != nil {
+		return receipt, err
+	}
+	if receipt.Hold.ConfigurationIndex != configuration {
+		return receipt, errors.WithStack(store.ErrMigrationOwnership)
 	}
 	for _, bracket := range d.Exports {
 		seal, err := store.ReadV4TargetSeal(ctx, st, d.Cut.JobID, bracket.BracketID)
 		if err != nil {
-			return classifyV4CommitPrerequisite(err)
+			return receipt, classifyV4CommitPrerequisite(err)
 		}
 		var decoded pb.MigrationV4Seal
 		if err := pb.UnmarshalMigrationV4(seal, &decoded); err != nil {
-			return errors.WithStack(err)
+			return receipt, errors.WithStack(err)
 		}
 		if sha256.Sum256(seal) != bracket.Seal || !bytes.Equal(decoded.HeaderDigest, bracket.Header[:]) {
-			return errors.WithStack(store.ErrMigrationOwnership)
+			return receipt, errors.WithStack(store.ErrMigrationOwnership)
 		}
 	}
-	return nil
+	return receipt, nil
 }
 
-func verifyV4TargetCommitReceipt(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision, configuration uint64) error {
+// V4TargetCommitRedisFenceFloor reads the floor bound to the catalog decision.
+func V4TargetCommitRedisFenceFloor(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision) (uint64, error) {
 	receipt, err := v4TargetCommitPreparation(ctx, st, d)
-	if err != nil {
-		return err
-	}
-	if receipt.Hold.ConfigurationIndex != configuration {
-		return errors.WithStack(store.ErrMigrationOwnership)
-	}
-	return nil
+	return receipt.RedisFenceFloor, err
 }
 
 func v4TargetCommitPreparation(ctx context.Context, st store.RaftControlMetadataStore, d distribution.MigrationDecision) (V4TargetPreparation, error) {

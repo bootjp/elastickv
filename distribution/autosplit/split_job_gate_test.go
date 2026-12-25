@@ -52,7 +52,7 @@ func TestActiveSplitJobRouteIDsPhases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			source := &splitJobGateSource{jobs: []distribution.SplitJob{{SourceRouteID: 10, Phase: tc.phase}}}
-			got, err := activeSplitJobRouteIDs(context.Background(), source,
+			got, _, err := activeSplitJobRoutesAndReservedDelta(context.Background(), source,
 				distribution.CatalogSnapshot{ReadTS: 123})
 			require.NoError(t, err)
 			require.Equal(t, uint64(123), source.ts)
@@ -65,28 +65,12 @@ func TestActiveSplitJobRouteIDsPhases(t *testing.T) {
 	}
 }
 
-func TestActiveSplitJobRouteIDsFailsClosed(t *testing.T) {
-	t.Parallel()
-	snapshot := distribution.CatalogSnapshot{ReadTS: 456}
-
-	got, err := activeSplitJobRouteIDs(context.Background(), snapshotOnlyGateSource{}, snapshot)
-	require.ErrorContains(t, err, "does not support ListSplitJobsAt")
-	require.Nil(t, got)
-
-	readErr := errors.New("catalog unavailable")
-	source := &splitJobGateSource{err: readErr}
-	got, err = activeSplitJobRouteIDs(context.Background(), source, snapshot)
-	require.ErrorIs(t, err, readErr)
-	require.Nil(t, got)
-	require.Equal(t, snapshot.ReadTS, source.ts)
-}
-
 func TestActiveSplitJobRouteIDsWorkingRoute(t *testing.T) {
 	t.Parallel()
 	source := &splitJobGateSource{jobs: []distribution.SplitJob{{
 		SourceRouteID: 10, WorkingSourceRouteID: 11, Phase: distribution.SplitJobPhaseBackfill,
 	}}}
-	got, err := activeSplitJobRouteIDs(context.Background(), source,
+	got, _, err := activeSplitJobRoutesAndReservedDelta(context.Background(), source,
 		distribution.CatalogSnapshot{ReadTS: 123})
 	require.NoError(t, err)
 	require.Contains(t, got, uint64(10))
@@ -134,7 +118,9 @@ func TestActiveSplitJobRoutesAndReservedDeltaFailsClosed(t *testing.T) {
 	require.Zero(t, reserved)
 
 	readErr := errors.New("catalog unavailable")
-	busy, reserved, err = activeSplitJobRoutesAndReservedDelta(context.Background(), &splitJobGateSource{err: readErr}, snapshot)
+	source := &splitJobGateSource{err: readErr}
+	busy, reserved, err = activeSplitJobRoutesAndReservedDelta(context.Background(), source, snapshot)
+	require.Equal(t, snapshot.ReadTS, source.ts)
 	require.ErrorIs(t, err, readErr)
 	require.Nil(t, busy)
 	require.Zero(t, reserved)

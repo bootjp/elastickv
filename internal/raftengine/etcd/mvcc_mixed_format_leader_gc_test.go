@@ -52,10 +52,7 @@ func TestNativeV2HistoryWithoutMigrationAuthority(t *testing.T) {
 	leader := cluster.requireLeader(0)
 	proposeMVCCValue(t, leader.engine, "a", "old", 1)
 	proposeMVCCValue(t, leader.engine, "a", "anchor", 2)
-	index := leader.engine.AppliedIndex()
-	for _, n := range cluster.nodes {
-		require.Eventually(t, func() bool { return n.engine.AppliedIndex() >= index }, 5*time.Second, 20*time.Millisecond)
-	}
+	cluster.waitForAllApplied(leader.engine.AppliedIndex())
 	cluster.requireVersionPresence(2, []bool{true, true, true}, "before GC")
 	require.NoError(t, cluster.stores[1].Compact(cluster.ctx, 2))
 	hold, _ := cluster.prepareAndConfirmHold(leader, leader.engine.AppliedIndex())
@@ -160,7 +157,18 @@ func (c *v2MVCCCluster) activate(leader *transportTestNode) (store.MVCCActivatio
 	return activation, configuration
 }
 
+func (c *v2MVCCCluster) waitForAllApplied(index uint64) {
+	c.t.Helper()
+	for _, node := range c.nodes {
+		require.Eventually(c.t, func() bool { return node.engine.AppliedIndex() >= index },
+			5*time.Second, 20*time.Millisecond, "replica %d did not apply index %d", node.peer.NodeID, index)
+	}
+}
+
 func (c *v2MVCCCluster) verifyReplicas(activation store.MVCCActivation, configuration raftengine.NativeConfiguration, digest [32]byte) {
+	// Propose returns after local apply. Stopping a lagging follower here
+	// would leave its startup cut before the activation entry.
+	c.waitForAllApplied(activation.Index)
 	c.close()
 	for i := range c.stores {
 		reader := requireCapability[raftengine.AppliedIndexReader](c.t, c.stores[i])
@@ -286,9 +294,7 @@ func (c *v2MVCCCluster) applyCleanup(leader *transportTestNode, payload []byte, 
 	result, err := target.engine.Propose(c.ctx, payload)
 	require.NoError(c.t, err)
 	require.Equal(c.t, store.CleanupVersionsResult{Done: true, DeletedRows: 1, DeletedBytes: plan.Versions[0].Bytes}, result.Response)
-	for i := range c.stores {
-		require.Eventually(c.t, func() bool { return c.nodes[i].engine.AppliedIndex() >= result.CommitIndex }, 5*time.Second, 20*time.Millisecond)
-	}
+	c.waitForAllApplied(result.CommitIndex)
 	c.requireVersionPresence(1, []bool{false, false, false}, "after cleanup")
 	c.requireVersionPresence(2, []bool{true, true, true}, "after cleanup")
 }

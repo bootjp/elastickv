@@ -22,15 +22,19 @@ func (s *pebbleStore) ExportVersions(ctx context.Context, opts ExportVersionsOpt
 }
 
 func (s *pebbleStore) exportVersionsLocked(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+	return s.exportVersionsFromReader(ctx, s.db, opts, s.effectiveMinRetainedTS())
+}
+
+func (s *pebbleStore) exportVersionsFromReader(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions, floor uint64) (ExportVersionsResult, error) {
 	opts = normalizeExportVersionsOptions(opts)
 	if opts.MaxVersions <= 0 {
 		return ExportVersionsResult{}, errors.WithStack(ErrInvalidExportBudget)
 	}
-	if readTSCompacted(exportRetentionReadTS(opts), s.effectiveMinRetainedTS()) {
+	if readTSCompacted(exportRetentionReadTS(opts), floor) {
 		return ExportVersionsResult{}, ErrReadTSCompacted
 	}
 
-	return s.exportMemComparableVersions(ctx, opts)
+	return s.exportMemComparableVersions(ctx, reader, opts)
 }
 
 func (s *pebbleStore) ImportVersions(ctx context.Context, opts ImportVersionsOptions) (ImportVersionsResult, error) {

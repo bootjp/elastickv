@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
-	"github.com/bootjp/elastickv/internal/fskeys"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
@@ -37,7 +36,7 @@ type DistributionServer struct {
 	watchInterval               time.Duration
 	watchLeader                 func() bool
 	tsoActivationGate           func(cutover, phaseD bool) error
-	fsObserver                  DistributionFilesystemObserver
+	observeRejectedBoundary     func([]byte)
 	readBlocked                 func() bool
 	migrationCapabilityGate     SplitMigrationCapabilityGate
 	splitJobRunnerReady         bool
@@ -72,12 +71,6 @@ func WithDistributionPhysicalBandGate(gate func(context.Context) error) Distribu
 }
 
 type splitJobRunnerRun struct{ ctx context.Context }
-
-type DistributionFilesystemObserver interface {
-	ObserveFilePinnedHotspot(reason string)
-}
-
-const DistributionFilePinnedHotspotSplitBoundary = "split_boundary"
 
 // SplitMigrationCapabilityGate reports whether this node can safely create
 // migration-only side effects. A nil gate keeps StartSplitMigration fail-closed.
@@ -166,10 +159,10 @@ func WithDistributionActiveTimestampTracker(tracker *kv.ActiveTimestampTracker) 
 	}
 }
 
-func WithDistributionFilesystemObserver(observer DistributionFilesystemObserver) DistributionServerOption {
-	return func(s *DistributionServer) {
-		s.fsObserver = observer
-	}
+// WithDistributionBoundaryObserver receives normalized split keys rejected
+// because they coincide with an existing route boundary.
+func WithDistributionBoundaryObserver(observe func([]byte)) DistributionServerOption {
+	return func(s *DistributionServer) { s.observeRejectedBoundary = observe }
 }
 
 func WithDistributionReadGate(blocked func() bool) DistributionServerOption {
@@ -1246,7 +1239,7 @@ func (s *DistributionServer) newSplitMigrationJob(
 }
 
 func normalizeSplitMigrationSplitKey(req *pb.StartSplitMigrationRequest) []byte {
-	return distribution.CloneBytes(fskeys.NormalizeSplitBoundary(kv.RouteKey(req.GetSplitKey())))
+	return kv.SplitBoundary(req.GetSplitKey())
 }
 
 func (s *DistributionServer) GetSplitJob(ctx context.Context, req *pb.GetSplitJobRequest) (*pb.GetSplitJobResponse, error) {
@@ -1638,9 +1631,11 @@ func (s *DistributionServer) planSplitRange(ctx context.Context, snapshot distri
 	}
 
 	rawSplitKey := req.GetSplitKey()
-	splitKey := distribution.CloneBytes(fskeys.NormalizeSplitBoundary(kv.RouteKey(rawSplitKey)))
+	splitKey := kv.SplitBoundary(rawSplitKey)
 	if err := validateSplitKey(parent, splitKey); err != nil {
-		s.observeFilePinnedHotspotIfNeeded(rawSplitKey, splitKey, err)
+		if s.observeRejectedBoundary != nil && !bytes.Equal(rawSplitKey, splitKey) && isSplitBoundaryError(err) {
+			s.observeRejectedBoundary(splitKey)
+		}
 		return splitRangePlan{}, err
 	}
 	readKeys, err := s.splitJobOverlapReadKeys(ctx, snapshot, parent)
@@ -1660,23 +1655,6 @@ func (s *DistributionServer) pinReadTS(ts uint64) *kv.ActiveTimestampToken {
 		return &kv.ActiveTimestampToken{}
 	}
 	return s.readTracker.Pin(ts)
-}
-
-func (s *DistributionServer) observeFilePinnedHotspotIfNeeded(rawSplitKey []byte, splitKey []byte, err error) {
-	if s == nil || s.fsObserver == nil || bytes.Equal(rawSplitKey, splitKey) || !isSplitBoundaryError(err) {
-		return
-	}
-	if !fskeys.IsChunkRouteDomainKey(splitKey) {
-		return
-	}
-	s.fsObserver.ObserveFilePinnedHotspot(DistributionFilePinnedHotspotSplitBoundary)
-	if homeSlot, inode, ok := fskeys.ChunkRoutePartsFromKey(splitKey); ok {
-		slog.Warn("filesystem file-pinned hotspot rejected split",
-			"reason", DistributionFilePinnedHotspotSplitBoundary,
-			"home_slot", homeSlot,
-			"inode", inode,
-		)
-	}
 }
 
 func isSplitBoundaryError(err error) bool {
