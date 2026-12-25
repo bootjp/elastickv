@@ -396,6 +396,7 @@ func (s *pebbleStore) stageRetireMigrationPromotionState(batch *pebble.Batch, jo
 }
 
 func stageMigrationMetadataMap(batch *pebble.Batch, key []byte, entries int, encoded []byte) error {
+	key = pebbleMemComparableKeys.meta(key)
 	if entries == 0 {
 		return errors.WithStack(batch.Delete(key, nil))
 	}

@@ -656,78 +656,23 @@ func TestPebbleExportDoesNotStopLeadingRangeWithExplicitEmptyStartAtEndKey(t *te
 	}}, res.Versions)
 }
 
-func TestPebbleExportOutOfRangeEndSkipReturnsResumableCursor(t *testing.T) {
+func TestPebbleExportExcludesOutOfRangeVersionsFromScanBudget(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-out-of-range-end-skip-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
+	ctx := t.Context()
+	st, err := NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("later"), 10, 0))
+	for ts := uint64(1); ts <= 3; ts++ {
+		require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("outside"), ts, 0))
+	}
+	require.NoError(t, st.PutAt(ctx, []byte("c"), bytes.Repeat([]byte("x"), defaultSparseExportMaxScannedBytes), 10, 0))
 	require.NoError(t, st.PutAt(ctx, nil, []byte("empty"), 20, 0))
-
-	first, err := st.ExportVersions(ctx, ExportVersionsOptions{
-		EndKey:          []byte("a"),
-		MaxVersions:     10,
-		MaxScannedBytes: 1,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, first.Versions)
-	require.Equal(t, versionExportSize(nil, len("empty")), first.ScannedBytes)
-
-}
-
-func TestPebbleExportOutOfRangeEndSkipChargesAllVersions(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-out-of-range-end-skip-versions-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("v10"), 10, 0))
-	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("v20"), 20, 0))
-	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("v30"), 30, 0))
-	require.NoError(t, st.PutAt(ctx, nil, []byte("empty"), 40, 0))
-
-	first, err := st.ExportVersions(ctx, ExportVersionsOptions{
-		EndKey:          []byte("a"),
-		MaxVersions:     10,
-		MaxScannedBytes: versionExportSize([]byte("b"), len("v30")) + 1,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 40, Value: []byte("empty")}}, first.Versions)
-	require.Equal(t, versionExportSize(nil, len("empty")), first.ScannedBytes)
-
-}
-
-func TestPebbleExportAppliesDefaultScanBudgetForRangeBoundSkip(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-range-bound-scan-budget-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	value := bytes.Repeat([]byte("x"), defaultSparseExportMaxScannedBytes)
-	require.NoError(t, st.PutAt(ctx, []byte("b"), value, 10, 0))
-	require.NoError(t, st.PutAt(ctx, nil, []byte("empty"), 20, 0))
-
-	first, err := st.ExportVersions(ctx, ExportVersionsOptions{
-		EndKey:      []byte("a"),
-		MaxVersions: 10,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, first.Versions)
-	require.Equal(t, versionExportSize(nil, len("empty")), first.ScannedBytes)
-
+	for _, budget := range []uint64{0, 1, defaultSparseExportMaxScannedBytes} {
+		result, err := st.ExportVersions(ctx, ExportVersionsOptions{EndKey: []byte("a"), MaxVersions: 10, MaxScannedBytes: budget})
+		require.NoError(t, err)
+		require.Equal(t, []MVCCVersion{{Key: []byte{}, CommitTS: 20, Value: []byte("empty")}}, result.Versions)
+		require.Equal(t, versionExportSize(nil, encodedValueLen(len("empty"))), result.ScannedBytes)
+	}
 }
 
 func TestPebbleWriterRegistryKeyShapeRejectsOrdinaryRows(t *testing.T) {
