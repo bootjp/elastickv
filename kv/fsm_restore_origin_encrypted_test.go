@@ -142,17 +142,15 @@ func TestExternalRestoreEncryptedKVAndTSOLineage(t *testing.T) {
 	}
 }
 
-// A plain store can install the raw snapshot but cannot read its ordinary
-// values. TSO validation must therefore work without decrypting user payloads.
+// Full restore authenticates data rows. TSO only reads metadata.
 func assertEncryptedRestoreNeedsCipher(t *testing.T, body []byte) {
 	t.Helper()
 	plain, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, plain.Close()) }()
-	require.NoError(t, plain.Restore(bytes.NewReader(body)))
-	value, err := plain.GetAt(t.Context(), []byte("ordinary"), 30)
-	require.ErrorContains(t, err, "encrypted value present but no cipher configured")
-	require.Empty(t, value)
+	require.ErrorContains(t, plain.Restore(bytes.NewReader(body)), "encrypted value")
+	_, err = plain.GetAt(t.Context(), []byte("ordinary"), 30)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
 func verifyEncryptedKVRestore(t *testing.T, st store.MVCCStore, mode string, header bool, raw []byte) {

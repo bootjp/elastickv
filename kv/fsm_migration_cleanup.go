@@ -67,7 +67,7 @@ func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.Cleanu
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
 		return f.applyLegacyMigrationMetadataClear(ctx, cleaner, req.GetJobId())
 	}
-	if _, logical := f.store.(store.MVCCHistoryRuleReader); logical {
+	if store.RequiresExactHistoryPlan(ctx, f.store, req.GetJobId()) {
 		return errors.WithStack(store.ErrLogicalHistoryCommandRequired)
 	}
 	guard, err := f.onlineMaintenanceGuard(ctx, req)

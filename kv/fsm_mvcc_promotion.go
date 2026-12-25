@@ -50,7 +50,7 @@ func (f *kvFSM) applyMVCCPromotionPlan(ctx context.Context, data []byte) any {
 	if err := json.Unmarshal(data, &plan); err != nil {
 		return errors.Join(store.ErrStaleMVCCPromotionPlan, err)
 	}
-	if f.mvccActivationAuthorizer == nil {
+	if !f.allowHistoryPlan(plan.Hold != nil) {
 		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	promoter, ok := f.store.(store.ExactMVCCPromoter)

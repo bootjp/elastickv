@@ -159,7 +159,7 @@ func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
 		require.NoError(t, err)
 		scope := store.ProtectedMVCCMigrationScope{Identity: id.Identity, Replica: id.NodeID, SignerPin: sha256.Sum256(der), BaselineManifest: id.PreparationDigest, BaselineData: manifest.DataDigest, BaselineCommit: manifest.CommitIndex}
 		require.NoError(t, store.SignProtectedV2Cut(ctx, filepath.Join(dir, "fsm.db"), nil, store.WithProtectedMVCCMigration(scope, signer), func(a store.MVCCActivation, index uint64) ([32]byte, error) {
-			return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)
+			return recovery.VerifyProvisionedCut(ctx, MVCCRecoveryEncryption{}, a.Group, raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, index, a.Lineage)
 		}))
 	}
 	require.NoError(t, writeMVCCWALJournalRecord(root, protectedMVCCFixtureFile, protectedMVCCFixture{Manifest: manifest, Key: signer, Activation: a}))

@@ -58,7 +58,7 @@ func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 	if !ok {
 		return haltErr(errors.Wrap(errors.Mark(store.ErrNotSupported, ErrMigrationPromoteApply), "kv/fsm: migration promote store"))
 	}
-	if _, logical := f.store.(store.MVCCHistoryRuleReader); logical {
+	if store.RequiresExactHistoryPlan(ctx, f.store, req.GetJobId()) {
 		return errors.WithStack(store.ErrLogicalHistoryCommandRequired)
 	}
 	opts := migrationPromoteOptionsFromProto(req, f.pendingApplyIdx)

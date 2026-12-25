@@ -291,7 +291,31 @@ func ProbeOfflineMVCCActivation(dir string, cipher *encryption.Cipher) (activati
 		return activation, err
 	}
 	if !present {
-		return activation, errors.New("the v1 FSM does not contain a committed MVCC activation")
+		return activation, errors.New("the v2 FSM does not contain a committed MVCC activation")
 	}
 	return activation, nil
+}
+
+// NativeMVCCHistory distinguishes fresh groups from activated and externally
+// rebased lineages, which retain their existing authorization requirements.
+func (s *pebbleStore) NativeMVCCHistory() bool {
+	return s.protectedMVCC == nil && s.mvccActivationIndex.Load() == 0 && !s.mvccRebasedLogicalRules.Load()
+}
+
+// RequiresExactHistoryPlan keeps online splits and previously activated groups
+// on replicated plans. A staged-only import has no online capture manifest
+// to bind a hold to. It uses the native v2 staged range and cursor.
+func RequiresExactHistoryPlan(ctx context.Context, st MVCCStore, job uint64) bool {
+	if _, logical := st.(MVCCHistoryRuleReader); !logical {
+		return false
+	}
+	native, ok := st.(interface{ NativeMVCCHistory() bool })
+	if !ok || !native.NativeMVCCHistory() {
+		return true
+	}
+	if _, err := ReadOnlineMigrationTarget(ctx, st, job); !errors.Is(err, ErrKeyNotFound) {
+		return true
+	}
+	_, err := ReadOnlineMigrationSession(ctx, st, job)
+	return !errors.Is(err, ErrKeyNotFound)
 }

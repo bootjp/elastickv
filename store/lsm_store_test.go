@@ -439,7 +439,7 @@ func TestPebbleStore_CompactCanceledAfterDeleteFlushKeepsPendingMinRetainedTS(t 
 
 	cancelAfterFirstDeleteFlush := &cancelAfterErrCallsContext{
 		Context:        ctx,
-		maxNilErrCalls: compactionDeleteBatchCountLimit + 1,
+		maxNilErrCalls: compactionDeleteBatchCountLimit + 3, // two metadata rows precede the version run
 	}
 	require.ErrorIs(t, st.Compact(cancelAfterFirstDeleteFlush, compactionDeleteBatchCountLimit*3), context.Canceled)
 	require.Equal(t, uint64(0), requirePebbleRetentionController(t, st).MinRetainedTS())

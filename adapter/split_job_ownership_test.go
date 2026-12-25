@@ -26,6 +26,13 @@ func (l ownershipRuntimeLeader) AppliedConfigurationIndex() (uint64, bool) {
 	return index, index != 0
 }
 
+func (l ownershipRuntimeLeader) MVCCHistoryReplica() uint64 { return etcd.DeriveNodeID("voter") }
+func (l ownershipRuntimeLeader) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
+	idx, ok := l.AppliedConfigurationIndex()
+	id := l.MVCCHistoryReplica()
+	return raftengine.NativeConfiguration{Index: idx, Voters: []uint64{id}, Members: []raftengine.NativeConfigurationMember{{ID: id, Address: "leader"}}}, idx, ok
+}
+
 // A simulated ConfChange still uses the full ordered inventory hook after
 // activation; the legacy index-only hook intentionally cannot replace it.
 type ownershipRuntimeConfiguration struct {
@@ -51,6 +58,15 @@ func (p *ownershipRuntimeProposer) Propose(_ context.Context, data []byte) (*raf
 		return nil, store.ErrNotSupported
 	}
 	aware.SetApplyIndex(p.index)
+	if current, ok := p.fsm.(raftengine.AppliedConfigurationAware); ok {
+		conf, _, _ := (ownershipRuntimeLeader{configuration: current}).NativeConfigurationSnapshot()
+		for _, fsm := range append([]kv.FSM{p.fsm}, p.followers...) {
+			if native, ok := fsm.(raftengine.ApplyNativeConfigurationAware); ok {
+				native.SetApplyNativeConfiguration(conf)
+				defer native.ClearApplyNativeConfiguration()
+			}
+		}
+	}
 	response := p.fsm.Apply(data)
 	for _, follower := range p.followers {
 		aware, ok := follower.(raftengine.ApplyIndexAware)
@@ -121,6 +137,10 @@ func newOwnershipRuntimeClient(t *testing.T, st store.MVCCStore, groupID uint64)
 		WithInternalStore(st), WithInternalMigrationProposer(proposer), WithInternalMigrationOwnershipReady(func() bool { return true }),
 		WithMigrationNamespaceAdmissionReady(func() bool { return kv.MigrationNamespaceInstalledVersion(st, fsm) == kv.MigrationNamespaceVersion }),
 		WithInternalMigrationCleanupGate(func(context.Context) error { return nil }))
+	i.migrationExportGroupID = groupID
+	i.mvccHistoryProbe = func(ctx context.Context, _ string, req *pb.ProbeMigrationStateRequest) (*pb.ProbeMigrationStateResponse, error) {
+		return i.ProbeMigrationState(ctx, req)
+	}
 	return &ownershipRuntimeClient{internal: i}, configuration
 }
 

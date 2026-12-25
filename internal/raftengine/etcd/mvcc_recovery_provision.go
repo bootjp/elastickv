@@ -289,7 +289,21 @@ func verifyExternalMVCCProvisionDirectory(dataDir, provisionDir string) error {
 // VerifyStartup binds the restored FSM activation to the selected, previously
 // authenticated Raft boundary before the startup owner opens peer ingress.
 func (r *MVCCRecovery) VerifyStartup(group, index, term, commit uint64, lineage [16]byte, digest [32]byte) ([32]byte, error) {
-	current := r.journal.current
+	return r.journal.current.verifyStartupCut(group, index, term, commit, lineage, digest)
+}
+
+// VerifyProvisionedCut checks the initial receipt against the stopped WAL.
+// The live journal has no current generation until Raft recovery runs.
+func (r *MVCCRecovery) VerifyProvisionedCut(ctx context.Context, crypto MVCCRecoveryEncryption, group uint64, entry raftengine.AppliedEntryIdentity, commit uint64, lineage [16]byte) ([32]byte, error) {
+	c := r.journal.certificate
+	c.encryption = crypto
+	if err := c.verifyDirectory(ctx, r.journal.dir); err != nil {
+		return [32]byte{}, err
+	}
+	return c.receipt.verifyStartupCut(group, entry.Index, entry.Term, commit, lineage, entry.Digest)
+}
+
+func (current mvccWALRecoveryReceipt) verifyStartupCut(group, index, term, commit uint64, lineage [16]byte, digest [32]byte) ([32]byte, error) {
 	if current.Binding.Group != group || current.Binding.Lineage != lineage || current.Activation.Index != index ||
 		current.Activation.Term != term || current.Activation.Digest != digest || current.Boundary.Commit != commit {
 		return [32]byte{}, errors.New("recovered FSM differs from the authenticated MVCC activation and WAL cut")

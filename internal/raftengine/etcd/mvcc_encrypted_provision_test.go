@@ -177,7 +177,7 @@ func TestMVCCStartupSignsFinalEncryptedReplayCut(t *testing.T) {
 		BaselineManifest: [32]byte{1}, BaselineData: [32]byte{2}, BaselineCommit: 1,
 	}
 	require.NoError(t, store.SignProtectedV2Cut(ctx, fsmDir, cipher, store.WithProtectedMVCCMigration(scope, signer), func(a store.MVCCActivation, index uint64) ([32]byte, error) {
-		return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)
+		return recovery.VerifyProvisionedCut(ctx, crypto, a.Group, raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, index, a.Lineage)
 	}))
 	st, err = store.OpenRecoveredRaftPebbleStore(fsmDir, storeOption(3), store.WithMVCCResealEpochProvider(provider), store.WithProtectedMVCCMigration(scope, signer))
 	require.NoError(t, err)

@@ -1359,7 +1359,7 @@ func TestPebblePromoteVersionsAdvancesLastCommitTS(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, promotedTS, state.MaxPromotedTS)
 
-	metaTS, err := readPebbleUint64(ps.db, metaLastCommitTSBytes)
+	metaTS, err := readPebbleUint64(ps.db, ps.keys.meta(metaLastCommitTSBytes))
 	require.NoError(t, err)
 	require.Equal(t, promotedTS, metaTS)
 	val, err := ps.GetAt(ctx, []byte("k"), ps.LastCommitTS())

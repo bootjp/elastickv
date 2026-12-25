@@ -65,6 +65,9 @@ func (e *Engine) needsApplyNativeConfiguration() bool {
 	if e.recoveredIdentity != nil {
 		return true
 	}
+	if history, ok := e.fsm.(interface{ NativeMVCCHistoryConfigured() bool }); ok && history.NativeMVCCHistoryConfigured() {
+		return true
+	}
 	activation, ok := e.fsm.(interface{ MVCCActivationConfigured() bool })
 	return ok && activation.MVCCActivationConfigured()
 }

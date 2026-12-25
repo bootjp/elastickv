@@ -196,8 +196,10 @@ func TestMigrationResplitAcceptanceBaselineMigratedOwner(t *testing.T) {
 		require.NoError(t, r.put(t, 2, key, "baseline", job.FenceTS+10))
 		r.read(t, key, "baseline")
 		require.Error(t, r.put(t, 1, key, "stale-source", job.FenceTS+20))
-		_, err := r.groups[1].Store.GetAt(t.Context(), []byte(key), ^uint64(0))
-		require.ErrorIs(t, err, store.ErrKeyNotFound)
+		// A non-owner retains the original anchor. The rejected write must not replace it.
+		retained, err := r.groups[1].Store.GetAt(t.Context(), []byte(key), ^uint64(0))
+		require.NoError(t, err)
+		require.Equal(t, []byte("original-"+key), retained)
 	}
 }
 
@@ -227,8 +229,9 @@ func TestMigrationResplitAcceptanceSameGroupChildren(t *testing.T) {
 				r.read(t, key, "after-split")
 			}
 			assert.Error(t, r.put(t, 1, key, "stale-source", job.FenceTS+200))
-			_, getErr := r.groups[1].Store.GetAt(t.Context(), []byte(key), ^uint64(0))
-			assert.ErrorIs(t, getErr, store.ErrKeyNotFound)
+			retained, getErr := r.groups[1].Store.GetAt(t.Context(), []byte(key), ^uint64(0))
+			require.NoError(t, getErr)
+			assert.Equal(t, []byte("original-"+key), retained)
 		})
 	}
 }
@@ -268,6 +271,7 @@ func TestMigrationResplitAcceptanceLaterCrossGroupRetainsLeft(t *testing.T) {
 		})
 	}
 	assert.Error(t, r.put(t, 2, "y", "retired-owner", second.FenceTS+200))
-	_, err := r.groups[2].Store.GetAt(t.Context(), []byte("y"), ^uint64(0))
-	assert.ErrorIs(t, err, store.ErrKeyNotFound)
+	retained, err := r.groups[2].Store.GetAt(t.Context(), []byte("y"), ^uint64(0))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("original-y"), retained)
 }

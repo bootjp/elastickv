@@ -159,6 +159,6 @@ func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id stri
 		return errors.WithStack(err)
 	}
 	return errors.WithStack(store.SignProtectedV2Cut(ctx, filepath.Join(dir, "fsm.db"), crypto.Cipher, protected.option, func(a store.MVCCActivation, index uint64) ([32]byte, error) {
-		return recovery.VerifyStartup(a.Group, a.Index, a.Term, index, a.Lineage, a.EntryDigest)
+		return recovery.VerifyProvisionedCut(ctx, crypto, a.Group, raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, index, a.Lineage)
 	}))
 }

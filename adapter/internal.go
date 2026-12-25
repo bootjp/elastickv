@@ -1140,7 +1140,7 @@ func (i *Internal) promoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	if err := i.verifyMigrationPromoteProposal(ctx); err != nil {
 		return nil, err
 	}
-	_, active, err := i.readMVCCHistoryMode(ctx)
+	_, active, err := i.migrationJobHistoryMode(ctx, req.GetJobId())
 	if err != nil {
 		return nil, err
 	}

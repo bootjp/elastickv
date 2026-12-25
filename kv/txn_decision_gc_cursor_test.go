@@ -189,7 +189,7 @@ func seedTxnDecisionSweepPages(t *testing.T, st txnDecisionSweepTestStore) []sto
 
 func openTxnDecisionSweepStore(t *testing.T, path string) txnDecisionSweepTestStore {
 	t.Helper()
-	st, err := store.OpenRecoveredRaftPebbleStore(path)
+	st, err := store.NewPebbleStore(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	sweeper, ok := st.(txnDecisionSweepTestStore)

@@ -127,7 +127,7 @@ func validateCleartextMigrationRow(raw, value []byte, metadata bool) error {
 			return errors.Wrap(err, "decode migration value header")
 		}
 		if encryptionState != encStateCleartext {
-			return errors.New("MVCC migration cannot move an encrypted value without resealing it")
+			return errors.New("cannot restore an encrypted value without a configured cipher")
 		}
 	}
 	return nil
