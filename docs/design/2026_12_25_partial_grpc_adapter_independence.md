@@ -1,6 +1,6 @@
 # Adapter-independent gRPC request handling
 
-Status: Proposed
+Status: Partial
 Author: bootjp
 Date: 2026-12-25
 
@@ -13,10 +13,13 @@ If an adapter introduces a durable key layout with special ownership rules,
 those rules belong to the key layout and must be available even on a replica
 that never starts the adapter.
 
-The approved scope covers milestones 1–3, including migration selection.
-It leaves the current route selection algorithm intact, including the order of split-key normalization. Milestone 4
-changes how the store obtains its route plan and needs a separate comparison
-against the baseline before it ships.
+Milestones 1–3 are implemented in this change. Regression tests cover the
+existing behavior, shared RPC handlers delegate protocol-specific decisions,
+and migration export uses the bracket's selection rules.
+
+Milestone 4 remains unimplemented and requires separate review. The current
+routing algorithm and split-key normalization order are unchanged. Any change
+to how the store obtains its route plan requires comparison with the baseline.
 
 ## Current behavior
 
