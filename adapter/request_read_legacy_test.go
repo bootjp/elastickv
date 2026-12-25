@@ -161,12 +161,9 @@ var legacyRequestReadScopes = map[string]bool{
 	"sqs_messages.go:scanVisibleIndexAt":                           true,
 	"sqs_point_read.go:getSQSAt":                                   true,
 	"sqs_reaper.go:deleteAllPrefix":                                true,
-	"sqs_reaper.go:reapDeadByAge":                                  true,
-	"sqs_reaper.go:reapDeadByAgePartition":                         true,
+	"sqs_reaper.go:walkByAgePages":                                 true,
 	"sqs_reaper.go:reapExpiredDedupLegacy":                         true,
 	"sqs_reaper.go:reapExpiredDedupPartitioned":                    true,
-	"sqs_reaper.go:reapQueueLegacy":                                true,
-	"sqs_reaper.go:reapQueuePartition":                             true,
 	"sqs_reaper.go:reapTombstonedQueues":                           true,
 }
 
