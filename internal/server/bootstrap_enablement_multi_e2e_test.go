@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -120,9 +121,14 @@ func multiEnablementIdentities(t *testing.T, base string) []*multiEnablementIden
 
 func multiEnablementWriteConfig(t *testing.T, identity *multiEnablementIdentity) {
 	t.Helper()
+	multiEnablementWriteGroupConfig(t, identity, 1)
+}
+
+func multiEnablementWriteGroupConfig(t *testing.T, identity *multiEnablementIdentity, group uint64) {
+	t.Helper()
 	encoded, err := json.Marshal(identity.raw)
 	require.NoError(t, err)
-	path := filepath.Join(identity.configDir, "group-1.json")
+	path := filepath.Join(identity.configDir, fmt.Sprintf("group-%d.json", group))
 	require.NoError(t, os.WriteFile(path, encoded, 0o600))
 	identity.config, err = clusterbootstrap.LoadBootstrapPeerConfig(path)
 	require.NoError(t, err)
@@ -165,7 +171,12 @@ func multiEnablementQuorumSnapshot(t *testing.T, processes []*multiEnablementPro
 
 func multiEnablementStartMember(t *testing.T, base string, identity *multiEnablementIdentity, servers []raftengine.Server, protected bool) *multiEnablementProcess {
 	t.Helper()
-	group := noderuntime.GroupSpec{ID: 1, Address: identity.address}
+	return multiEnablementStartGroupMember(t, base, identity, servers, protected, 1)
+}
+
+func multiEnablementStartGroupMember(t *testing.T, base string, identity *multiEnablementIdentity, servers []raftengine.Server, protected bool, groupID uint64) *multiEnablementProcess {
+	t.Helper()
+	group := noderuntime.GroupSpec{ID: groupID, Address: identity.address}
 	routes := distribution.NewEngine()
 	routes.UpdateRoute(nil, nil, group.ID)
 	clock := kv.NewHLC()
@@ -250,7 +261,7 @@ func multiEnablementServices(process *multiEnablementProcess, clock *kv.HLC) {
 	options = append(options, adapter.WithInternalCASForwardRouting(process.runtime.Spec.ID, process.shards.CheckVersionCASForwardRoute))
 	options = append(options, adapter.WithInternalStore(process.runtime.Store), adapter.WithInternalPrimaryCommitEvidence(process.shards))
 	pb.RegisterInternalServer(process.server, adapter.NewInternalWithEngine(process.transaction, process.runtime.Engine, clock, nil, options...))
-	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServerWithInterceptor(process.runtime.Engine, nil, process.runtime.VersionCASCapable))
+	pb.RegisterRaftAdminServer(process.server, raftadmin.NewServer(process.runtime.Engine, raftadmin.ServerOptions{VersionCASCapable: process.runtime.VersionCASCapable}))
 }
 
 func multiEnablementStop(t *testing.T, processes []*multiEnablementProcess) {
@@ -327,7 +338,7 @@ func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) 
 	leader := multiEnablementLeader(t, processes)
 	clock := kv.NewHLC()
 	enablementLegacyPut(t, leader.runtime.Engine, clock.Next(), "legacy-key", "replicated-original")
-	route, err := distribution.EncodeRouteDescriptor(distribution.RouteDescriptor{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive})
+	route, err := distribution.EncodeRouteDescriptor(distribution.RouteDescriptor{RouteID: 1, GroupID: leader.runtime.Spec.ID, State: distribution.RouteStateActive})
 	require.NoError(t, err)
 	start, commit := clock.Next(), clock.Next()
 	payload, err := proto.Marshal(&pb.Request{IsTxn: true, Ts: start, ReadKeys: [][]byte{distribution.CatalogVersionKey()}, Mutations: []*pb.Mutation{
@@ -349,7 +360,7 @@ func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) 
 			status := process.runtime.Engine.Status()
 			return status.AppliedIndex == result.CommitIndex && status.CommitIndex == result.CommitIndex && status.LastSnapshotIndex >= result.CommitIndex
 		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
-		catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, 1)
+		catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, process.runtime.Spec.ID)
 		snapshot, err := catalog.Snapshot(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), snapshot.Version, "the original cut contains a replicated catalog")
@@ -362,9 +373,14 @@ func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) 
 
 func multiEnablementBaseline(t *testing.T, identities []*multiEnablementIdentity) raftbootstrap.BaselineManifest {
 	t.Helper()
+	return multiEnablementGroupBaseline(t, identities, 1)
+}
+
+func multiEnablementGroupBaseline(t *testing.T, identities []*multiEnablementIdentity, groupID uint64) raftbootstrap.BaselineManifest {
+	t.Helper()
 	var manifest raftbootstrap.BaselineManifest
 	for _, identity := range identities {
-		probe := multiEnablementBaselineProbe(t, identity, manifest.BaselineContext, identities)
+		probe := multiEnablementBaselineProbe(t, identity, manifest.BaselineContext, identities, groupID)
 		if len(manifest.Members) == 0 {
 			manifest.BaselineContext = probe.BaselineContext
 		}
@@ -374,7 +390,7 @@ func multiEnablementBaseline(t *testing.T, identities []*multiEnablementIdentity
 	return manifest
 }
 
-func multiEnablementBaselineProbe(t *testing.T, identity *multiEnablementIdentity, cut raftbootstrap.BaselineContext, identities []*multiEnablementIdentity) raftbootstrap.BaselineProbe {
+func multiEnablementBaselineProbe(t *testing.T, identity *multiEnablementIdentity, cut raftbootstrap.BaselineContext, identities []*multiEnablementIdentity, groupID uint64) raftbootstrap.BaselineProbe {
 	t.Helper()
 	ownership, err := etcd.AcquireOfflineBaselineOwnership(identity.dir)
 	require.NoError(t, err)
@@ -382,12 +398,19 @@ func multiEnablementBaselineProbe(t *testing.T, identity *multiEnablementIdentit
 	source, err := etcd.ReadOfflineBaselineWALSource(t.Context(), identity.dir, ownership)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, source.Snapshot.Close()) }()
-	proof, err := clusterbootstrap.BootstrapOfflineDataStoreProbe(t.Context(), identity.dir)
+	probeStore := func(ctx context.Context, ownership io.Closer) (etcd.BaselineStoreProof, error) {
+		if groupID == noderuntime.DedicatedTSORaftGroupID {
+			_, proof, err := clusterbootstrap.ProbeOfflineTSOBaseline(ctx, identity.dir, ownership)
+			return proof, err
+		}
+		return clusterbootstrap.BootstrapOfflineDataStoreProbe(ctx, identity.dir)
+	}
+	proof, err := probeStore(t.Context(), ownership)
 	require.NoError(t, err)
 	state := raftbootstrap.ConfState{Voters: source.Configuration.GetVoters(), VotersOutgoing: source.Configuration.GetVotersOutgoing(),
 		Learners: source.Configuration.GetLearners(), LearnersNext: source.Configuration.GetLearnersNext(), AutoLeave: source.Configuration.GetAutoLeave()}
 	if cut.Version == 0 {
-		cut = raftbootstrap.BaselineContext{Version: raftbootstrap.BaselineVersion, Identity: raftbootstrap.Identity{Cluster: identity.config.Local.Cluster, Group: 1},
+		cut = raftbootstrap.BaselineContext{Version: raftbootstrap.BaselineVersion, Identity: raftbootstrap.Identity{Cluster: identity.config.Local.Cluster, Group: groupID},
 			OperationID: raftbootstrap.OperationID{72}, Minimum: raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1},
 			CommitIndex: source.CommitIndex, CommitTerm: source.CommitTerm, Watermark: proof.Watermark, DataDigest: proof.DataDigest,
 			Configuration: raftbootstrap.Configuration{Index: source.ConfigurationIndex, State: state}}
@@ -406,7 +429,7 @@ func multiEnablementBaselineProbe(t *testing.T, identity *multiEnablementIdentit
 	require.Equal(t, cut.DataDigest, proof.DataDigest)
 	inspection, err := etcd.InspectOfflineBaseline(t.Context(), etcd.OfflineBaselineOptions{Ownership: ownership, DataDir: identity.dir,
 		MemberID: identity.config.Local.Member, Expected: cut, ProbeStore: func(ctx context.Context) (etcd.BaselineStoreProof, error) {
-			return clusterbootstrap.BootstrapOfflineDataStoreProbe(ctx, identity.dir)
+			return probeStore(ctx, ownership)
 		}})
 	require.NoError(t, err)
 	signer, ok := identity.config.ClientTLS.Certificates[0].PrivateKey.(crypto.Signer)
@@ -577,9 +600,13 @@ func multiEnablementAssertActivePolicy(t *testing.T, protected []*multiEnablemen
 			multiEnablementReadinessDiagnostics(t, protected, manifest)
 			t.FailNow()
 		}
-		require.Equal(t, peersession.DataReady, process.domain.Admission.Stage(1))
-		policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), process.runtime.Store, manifest.Identity, process.runtime.Engine.Status().AppliedIndex)
-		require.NoError(t, err)
+		require.Equal(t, peersession.DataReady, process.domain.Admission.Stage(manifest.Identity.Group))
+		var policy raftbootstrap.PolicyRecord
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var err error
+			policy, err = kv.LoadAppliedBootstrapPolicy(t.Context(), process.runtime.Store, manifest.Identity, process.runtime.Engine.Status().AppliedIndex)
+			require.NoError(c, err)
+		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 		if activation == 0 {
 			activation = policy.ActivationIndex
 		}

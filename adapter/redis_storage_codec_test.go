@@ -8,12 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Only fixtures write the legacy whole-hash representation.
+// marshalHashValue builds fixtures for the legacy single-key hash format.
 func marshalHashValue(v redisHashValue) ([]byte, error) {
-	return marshalStoredRedisMessage(storedRedisHashProtoPrefix, &pb.RedisHashValue{Entries: cloneStringMap(v)})
+	return marshalStoredRedisMessage(storedRedisHashProtoPrefix, &pb.RedisHashValue{Entries: v})
 }
 
-func TestStoredRedisHashCodec_RoundTripProto(t *testing.T) {
+func TestStoredRedisHashCodec_DecodesLegacyProto(t *testing.T) {
 	t.Parallel()
 
 	value := redisHashValue{

@@ -139,6 +139,60 @@ func (s *ShardStore) ensureReadWatermark(ctx context.Context, g *ShardGroup, ts 
 	return nil
 }
 
+// ReadWatermarkAdvanceEnabled reports whether this node opted into the
+// replicated watermark entry. Every peer must support it before enablement.
+func (s *ShardStore) ReadWatermarkAdvanceEnabled() bool {
+	return s.readWatermarkAdvance
+}
+
+var ErrReadWatermarkAdvanceRequired = errors.New("cross-group snapshot requires readWatermarkAdvance on every peer")
+
+var ErrSnapshotCommitTSFenceRequired = errors.New("cross-group snapshot requires an applied commit timestamp fence for prefix deletion")
+
+func (s *ShardStore) fenceReadSnapshotGroups(ctx context.Context, groups map[uint64]struct{}, ts uint64) error {
+	if len(groups) <= 1 {
+		return nil
+	}
+	if !s.ReadWatermarkAdvanceEnabled() {
+		return ErrReadWatermarkAdvanceRequired
+	}
+	// Check every group before any advance, including groups whose watermark
+	// already covers ts. The original fence still allowed late prefix deletes.
+	for groupID := range groups {
+		if err := s.requireSnapshotCommitTSFence(ctx, groupID); err != nil {
+			return err
+		}
+	}
+	proof, err := s.snapshotPrepareProof(ctx, groups)
+	if err != nil {
+		return err
+	}
+	for groupID := range groups {
+		if s.groups[groupID].Store.LastCommitTS() >= ts {
+			continue
+		}
+		if _, err := s.AdvanceReadWatermarkForGroup(ctx, groupID, ts); err != nil {
+			return err
+		}
+	}
+	return s.validateSnapshotPrepareProof(proof)
+}
+
+func (s *ShardStore) requireSnapshotCommitTSFence(ctx context.Context, groupID uint64) error {
+	group := s.groups[groupID]
+	if group == nil || group.Store == nil || engineForGroup(group) == nil {
+		return errors.Wrapf(ErrSnapshotCommitTSFenceRequired, "no local data replica for group %d", groupID)
+	}
+	active, err := PrefixCommitTSFenceEnabled(ctx, group.Store)
+	if err != nil {
+		return errors.Wrapf(err, "read commit timestamp fence for group %d", groupID)
+	}
+	if !active {
+		return errors.Wrapf(ErrSnapshotCommitTSFenceRequired, "group %d", groupID)
+	}
+	return nil
+}
+
 // AdvanceReadWatermarkForGroup always proposes an explicit watermark advance
 // to groupID and waits until the proposal's commit index is applied locally.
 // It is intended for startup/control protocols that must establish an exact

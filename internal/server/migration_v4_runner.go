@@ -227,7 +227,7 @@ func (p *protectedV4Participants) advanceMigration(ctx context.Context, routes *
 	if err := p.request(ctx, cut, cut.TargetGroup, v4ReadSeals, nil, &targetSeals); err != nil {
 		return err
 	}
-	if len(targetSeals.Seals) != len(prepared.Brackets) {
+	if len(targetSeals.Seals) != len(prepared.Brackets) || targetSeals.RedisFenceFloor != prepared.Source.RedisFenceFloor {
 		return distribution.ErrMigrationDecision
 	}
 	if missing := slices.Index(targetSeals.Seals, [32]byte{}); missing != -1 {

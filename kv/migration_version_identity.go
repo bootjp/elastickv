@@ -129,7 +129,7 @@ func touchesFixedCatalog(req *pb.Request) bool {
 // Raft apply loop serializes this check with split jobs and migration commands.
 func (f *kvFSM) checkFixedGroup(ctx context.Context) error {
 	id := f.NativeGroupIdentity()
-	if !f.commitTSFenceEnabled.Load() || id.Group == 0 || id.Group != f.shardGroupID || id.Cluster == (raftbootstrap.UUID{}) {
+	if !f.hasCommitTSFence() || id.Group == 0 || id.Group != f.shardGroupID || id.Cluster == (raftbootstrap.UUID{}) {
 		return ErrVersionCASUnavailable
 	}
 	if err := f.checkCASMembership(ctx, id); err != nil {

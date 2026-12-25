@@ -53,6 +53,20 @@ func TestMVCCExactPromotionUsesSameRowsOnBothFormats(t *testing.T) {
 			require.Equal(t, []byte("extension"), retained)
 			_, err = s.ApplyMVCCPromotionPlan(ctx, opts, plan)
 			require.ErrorIs(t, err, ErrStaleMVCCPromotionPlan)
+			last := MVCCVersion{Key: []byte("stagea\x00"), CommitTS: 7, Value: retained}
+			completed, err := s.ApplyMVCCPromotionPlan(ctx, opts, MVCCPromotionPlan{
+				Source: identity, Before: plan.Next, Done: true,
+				Versions: []MVCCPromotionVersion{{
+					Key: last.Key, TargetKey: []byte("a\x00"),
+					CommitTS: last.CommitTS, Digest: MVCCPromotionDigest(last),
+				}},
+			})
+			require.NoError(t, err)
+			require.True(t, completed.Done)
+			require.Empty(t, completed.NextCursor)
+			_, err = s.ApplyMVCCPromotionPlan(ctx, opts, plan)
+			require.ErrorIs(t, err, ErrStaleMVCCPromotionPlan, "completion must reject an outstanding nonempty plan even at a matching cursor")
+
 		})
 	}
 }

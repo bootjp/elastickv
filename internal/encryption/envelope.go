@@ -40,7 +40,7 @@ const (
 
 	// HeaderAADSize covers version + flag + key_id (the bytes that
 	// participate in storage AAD, distinct from the full envelope header
-	// which also carries nonce). Appended by AppendHeaderAADBytes.
+	// which also carries nonce).
 	HeaderAADSize = versionBytes + flagBytes + keyIDBytes // 6
 
 	// HeaderSize covers version + flag + key_id + nonce, in that order.

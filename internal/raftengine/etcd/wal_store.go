@@ -266,11 +266,9 @@ func prepareDataDirs(dataDir, snapDir, fsmSnapDir string) error {
 	if err := cleanupStaleSnapshotSpools(dataDir); err != nil {
 		return errors.Wrap(err, "cleanup stale snapshot spools")
 	}
-	// receiveSnapshotStream places its in-flight spool file inside
-	// fsmSnapDir (not dataDir) to keep the FinalizeAsFSMFile rename
-	// intra-filesystem, so a crash mid-receive can leak an
-	// elastickv-etcd-snapshot-* into fsmSnapDir. Sweep that dir on
-	// startup the same way we sweep dataDir.
+	// The receiver stages the spool in fsmSnapDir so FinalizeAsFSMFile
+	// can publish it with a hard link. Sweep this directory too in case
+	// a crash left an in-flight spool behind.
 	if err := cleanupStaleSnapshotSpools(fsmSnapDir); err != nil {
 		return errors.Wrap(err, "cleanup stale snapshot spools (fsm-snap dir)")
 	}

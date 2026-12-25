@@ -211,6 +211,46 @@ func redisClientAndServerForCurrentLeader(t *testing.T, nodes []Node) (*redis.Cl
 	return nil, nil, ErrLeaderNotFound
 }
 
+func TestRedisClassifiedListTTLUsesListMetaAndLegacyIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	key := []byte("list")
+	expired := time.UnixMilli(1)
+	future := time.UnixMilli(3)
+	ctx = context.WithValue(ctx, redisExpiryInstantKey{}, time.UnixMilli(2))
+	for _, tc := range []struct {
+		name            string
+		inline          bool
+		expireAt        uint64
+		legacyTime      time.Time
+		disableFallback bool
+		want            redisValueType
+	}{
+		{name: "delta-only list with legacy expiry", legacyTime: expired, want: redisTypeNone},
+		{name: "legacy fallback disabled", legacyTime: expired, disableFallback: true, want: redisTypeList},
+		{name: "inline persistent list ignores legacy expiry", inline: true, legacyTime: expired, want: redisTypeList},
+		{name: "inline expiry takes precedence over live legacy TTL", inline: true, expireAt: 1, legacyTime: future, want: redisTypeNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMVCCStore()
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(tc.legacyTime), 1, 0))
+			if tc.inline {
+				raw, err := store.MarshalListMeta(store.ListMeta{ExpireAt: tc.expireAt})
+				require.NoError(t, err)
+				require.NoError(t, st.PutAt(ctx, store.ListMetaKey(key), raw, 1, 0))
+			}
+			// Unrelated collection metadata may be on another group. A
+			// classified list must use its own TTL or the compatibility index.
+			require.NoError(t, st.PutAt(ctx, store.HashMetaKey(key), store.MarshalHashMeta(store.HashMeta{Len: 1}), 1, 0))
+			r := RedisServer{store: st, disableLegacyTTLReadFallback: tc.disableFallback}
+			got, err := r.applyTTLFilter(ctx, key, 1, redisTypeList)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestRedisCollectionExpireHandlesLegacyBlobs(t *testing.T) {
 	t.Parallel()
 

@@ -62,7 +62,7 @@ func TestProxyToLeaderRoutesRawRedisKeyThroughLiteralWrapper(t *testing.T) {
 	require.Equal(t, [][]byte{redisUserRouteKey(userKey)}, coord.isLeaderKeys)
 }
 
-func TestLeaderAwareGetAtRoutesRedisInternalKeyThroughLiteralWrapper(t *testing.T) {
+func TestDoGetAtRoutesRedisInternalKeyThroughLiteralWrapper(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()

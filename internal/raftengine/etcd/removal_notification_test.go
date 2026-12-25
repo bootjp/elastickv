@@ -147,7 +147,7 @@ func TestRemovalNotificationPreservesReplacementConnection(t *testing.T) {
 	replacement := Peer{NodeID: 2, ID: "replacement", Address: peers[0].Address}
 	nodes[0].transport.UpsertPeer(replacement)
 	nodes[0].transport.SetHandler(func(context.Context, raftpb.Message) error { return nil })
-	client, err := nodes[0].transport.clientForPeer(replacement)
+	client, err := nodes[0].transport.clientForPeerContext(t.Context(), replacement)
 	require.NoError(t, err)
 	unblock()
 	finished := make(chan struct{})
@@ -156,7 +156,7 @@ func TestRemovalNotificationPreservesReplacementConnection(t *testing.T) {
 	peer, err := nodes[0].transport.peerFor(2)
 	require.NoError(t, err)
 	require.Equal(t, replacement, peer)
-	after, err := nodes[0].transport.clientForPeer(replacement)
+	after, err := nodes[0].transport.clientForPeerContext(t.Context(), replacement)
 	require.NoError(t, err)
 	require.Same(t, client, after)
 	require.NoError(t, nodes[0].transport.Dispatch(ctx, raftpb.Message{

@@ -402,7 +402,7 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 	//
 	// Use the snapshot variant: LeaseReadForKeyThrough above already
 	// established the ReadIndex fence, so a per-call VerifyLeaderForKey
-	// (inside doGetAtContext) would duplicate the quorum work.
+	// would duplicate the quorum work.
 	v, _, err := r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
 		return r.doGetAtContext(ctx, key, ts, false)
 	})

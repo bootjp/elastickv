@@ -706,11 +706,11 @@ func (r *RedisServer) fetchListRange(ctx context.Context, key []byte, meta store
 	return out, nil
 }
 
-func (r *RedisServer) rangeList(ctx context.Context, key []byte, startRaw, endRaw []byte) ([]string, error) {
+func (r *RedisServer) rangeList(ctx context.Context, key []byte, startRaw, endRaw []byte, forwarded bool) ([]string, error) {
 	var out []string
 	err := r.retryRedisWrite(ctx, func() error {
 		routeVersion := r.redisReadFenceRouteVersion()
-		readTS, readPin, proxied, ok, err := r.fenceRangeListReadGroups(ctx, key, startRaw, endRaw)
+		readTS, readPin, proxied, ok, err := r.fenceRangeListReadGroups(ctx, key, startRaw, endRaw, forwarded)
 		if err != nil {
 			return err
 		} else if ok {
@@ -768,13 +768,16 @@ func (r *RedisServer) rangeListAt(ctx context.Context, key []byte, startRaw, end
 	return r.fetchListRange(ctx, key, meta, int64(s), int64(e), readTS)
 }
 
-func (r *RedisServer) fenceRangeListReadGroups(ctx context.Context, key []byte, startRaw, endRaw []byte) (uint64, *kv.ActiveTimestampToken, []string, bool, error) {
-	targets := r.redisReadFenceGroupTargets(r.redisTxnReadFenceTargetsForRanges(key, redisListReadFenceRanges(key)))
-	proxyKey, ok, err := r.readFenceProxyKeyForTargets(targets)
+func (r *RedisServer) fenceRangeListReadGroups(ctx context.Context, key []byte, startRaw, endRaw []byte, forwarded bool) (uint64, *kv.ActiveTimestampToken, []string, bool, error) {
+	targets := r.redisReadFenceGroupTargets(r.redisTxnReadFenceTargetsForRanges(key, redisCommandReadFenceRanges(cmdLRange, key)))
+	proxyKey, ok, err := r.ownerReadFenceProxyKey(r.listReadOwnerKey(key), targets)
 	if err != nil {
 		return 0, nil, nil, false, err
 	}
 	if ok {
+		if forwarded {
+			return 0, nil, nil, false, errRedisForwardingRoutePending
+		}
 		proxied, err := r.proxyLRange(key, proxyKey, startRaw, endRaw, ctx)
 		return 0, nil, proxied, true, err
 	}
@@ -796,6 +799,10 @@ func (r *RedisServer) listPushCmd(conn redcon.Conn, cmd redcon.Command, pushFn l
 
 	key := cmd.Args[1]
 	if !r.coordinator.IsLeaderForKey(redisUserRouteKey(key)) {
+		if r.forwardedRequest(conn) {
+			writeRedisError(conn, errRedisForwardingRoutePending)
+			return
+		}
 		length, err := proxyFn(key, cmd.Args[2:], r.handlerContext(conn))
 		if err != nil {
 			writeRedisError(conn, err)
@@ -848,7 +855,7 @@ func (r *RedisServer) lrange(conn redcon.Conn, cmd redcon.Command) {
 	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
 		redisDispatchTimeout)
 	defer cancel()
-	items, err := r.rangeList(ctx, cmd.Args[1], cmd.Args[2], cmd.Args[3])
+	items, err := r.rangeList(ctx, cmd.Args[1], cmd.Args[2], cmd.Args[3], r.forwardedRequest(conn))
 	if err != nil {
 		writeRedisError(conn, err)
 		return

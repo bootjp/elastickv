@@ -81,17 +81,13 @@ type DeltaCompactor struct {
 	// quickly without waiting for the next scheduled pass.
 	urgentCh chan urgentCompactionRequest
 
-	stateMu      sync.Mutex
-	backoffUntil time.Time
-	// backgroundCursor rotates delta handlers and migration plans together.
-	backgroundCursor int
-
+	stateMu                    sync.Mutex
+	backoffUntil               time.Time
 	ttlInlineGroupsUnknownOnce sync.Once
 
-	// ttlInlineMu lets one tick at a time run the TTL-inline migration, so a
-	// plan's pages are scanned, tallied and reported in order. A tick that
-	// finds it held skips the migration.
-	ttlInlineMu sync.Mutex
+	// One tick at a time advances the shared delta and TTL migration rotation.
+	backgroundMu     sync.Mutex
+	backgroundCursor int
 }
 
 // DeltaCompactorOption configures a DeltaCompactor.

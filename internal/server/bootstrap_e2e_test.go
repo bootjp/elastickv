@@ -51,11 +51,12 @@ type bootstrapE2EListeners struct {
 }
 
 type bootstrapE2EMultiGroupEndpoint struct {
-	id          string
-	raftAddrs   map[uint64]string
-	redisAddr   string
-	dynamoAddr  string
-	shardRanges string
+	id           string
+	raftAddrs    map[uint64]string
+	redisAddr    string
+	dynamoAddr   string
+	shardRanges  string
+	raftRedisMap string
 }
 
 type bootstrapE2EMultiGroupListeners struct {
@@ -79,11 +80,12 @@ type bootstrapE2ENode struct {
 }
 
 type bootstrapE2EMigrationConfig struct {
-	flags  nodeauth.Flags
-	auth   nodeauth.AdminGRPCInterceptors
-	token  string
-	groups map[uint64]*kv.ShardGroup
-	routes *distribution.Engine
+	readWatermarkAdvance bool
+	flags                nodeauth.Flags
+	auth                 nodeauth.AdminGRPCInterceptors
+	token                string
+	groups               map[uint64]*kv.ShardGroup
+	routes               *distribution.Engine
 }
 
 func (n *bootstrapE2ENode) engine() raftengine.Engine {
@@ -650,7 +652,7 @@ func startBootstrapE2EMultiGroupNode(
 	migration ...bootstrapE2EMigrationConfig,
 ) (*bootstrapE2ENode, error) {
 	cfg, err := noderuntime.ParseRuntimeConfig(ep.raftAddrs[groupIDs[0]], ep.redisAddr, "", ep.dynamoAddr, "",
-		raftGroupsArg(ep, groupIDs), ep.shardRanges, "", "", "", "", "")
+		raftGroupsArg(ep, groupIDs), ep.shardRanges, ep.raftRedisMap, "", "", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -675,7 +677,7 @@ func startBootstrapE2EMultiGroupNode(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	eg, runCtx := errgroup.WithContext(ctx)
-	shardStore := kv.NewShardStore(cfg.Engine, shardGroups)
+	shardStore := newStartupShardStore(cfg.Engine, shardGroups, bootstrapE2EReadWatermarkEnabled(migration))
 	coordinate := kv.NewShardedCoordinator(cfg.Engine, shardGroups, cfg.DefaultGroup, clock, shardStore)
 	distCatalog, err := setupDistributionCatalog(runCtx, runtimes, cfg.Engine)
 	if err != nil {
@@ -728,6 +730,10 @@ func startBootstrapE2EMultiGroupNode(
 		cancel:         cancel,
 		eg:             eg,
 	}, nil
+}
+
+func bootstrapE2EReadWatermarkEnabled(migration []bootstrapE2EMigrationConfig) bool {
+	return len(migration) > 0 && migration[0].readWatermarkAdvance
 }
 
 func bootstrapE2EMigrationDistributionOptions(
@@ -873,6 +879,7 @@ func startBoundGRPCServer(
 		groups := migration[0].groups
 		internalOpts = append(internalOpts, adapter.WithInternalRouteEngine(migration[0].routes))
 		internalOpts = append(internalOpts, internalServerOptions(coordinate, nil, rt.Engine, groups[rt.Spec.ID], rt.Spec.ID)...)
+		internalOpts = append(internalOpts, internalReadWatermarkOptions(migration[0].readWatermarkAdvance, rt, groups)...)
 		internalOpts = append(internalOpts, adapter.WithInternalMigrationOwnershipReady(func() bool {
 			return adapter.MigrationOwnershipRuntimeReady(trx, shardStore, distServer, rt.Spec.ID, rt.Engine, migration[0].flags.SplitMigrationLocalReadinessGate)
 		}))

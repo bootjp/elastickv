@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"math"
 	"slices"
 
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -211,6 +212,30 @@ func (b GenerationBinding) CommitAt(ctx context.Context, st RaftControlMetadataS
 	return stamp, exists, nil
 }
 
+// LatestConflictCommitTS includes both the generation head and the virtual
+// Redis fence floor from the same pinned replica view.
+func (b GenerationBinding) LatestConflictCommitTS(ctx context.Context, st RaftControlMetadataStore, key []byte) (uint64, bool, error) {
+	var stamp uint64
+	var exists bool
+	err := b.read(ctx, st, func(r GenerationReader) error {
+		var err error
+		stamp, exists, err = r.latest(key)
+		if err != nil || !IsRedisFenceKey(key) {
+			return err
+		}
+		scope, err := r.scope(math.MaxUint64)
+		if err != nil {
+			return err
+		}
+		stamp, exists, err = scope.store.redisFenceConflictFloorReader(scope.generationData())(key, stamp, exists)
+		return err
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return stamp, exists, nil
+}
+
 func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (VersionedValue, error) {
 	var record VersionedValue
 	err := b.read(ctx, st, func(r GenerationReader) error {
@@ -222,6 +247,21 @@ func (b GenerationBinding) GetAt(ctx context.Context, st RaftControlMetadataStor
 		return VersionedValue{}, err
 	}
 	return record, nil
+}
+
+// PointAbsent reports an exact miss from a verified generation reader.
+// Failure to open the generation is a read error, even if metadata is missing.
+func (b GenerationBinding) PointAbsent(ctx context.Context, st RaftControlMetadataStore, key []byte, ts uint64) (bool, error) {
+	var absent bool
+	err := b.read(ctx, st, func(reader GenerationReader) error {
+		_, err := reader.GetAt(key, ts)
+		if errors.Is(err, ErrKeyNotFound) {
+			absent = true
+			return nil
+		}
+		return err
+	})
+	return absent && err == nil, err
 }
 
 // GetAtWithLegacyFallback is available only when the caller has verified a

@@ -23,26 +23,30 @@ func (s *pebbleStore) ExportVersions(ctx context.Context, opts ExportVersionsOpt
 }
 
 func (s *pebbleStore) exportVersionsLocked(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+	return s.exportVersionsFromReader(ctx, s.db, opts, s.effectiveMinRetainedTS())
+}
+
+func (s *pebbleStore) exportVersionsFromReader(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions, floor uint64) (ExportVersionsResult, error) {
 	opts = normalizeExportVersionsOptions(opts)
 	if opts.MaxVersions <= 0 {
 		return ExportVersionsResult{}, errors.WithStack(ErrInvalidExportBudget)
 	}
-	if readTSCompacted(exportRetentionReadTS(opts), s.effectiveMinRetainedTS()) {
+	if readTSCompacted(exportRetentionReadTS(opts), floor) {
 		return ExportVersionsResult{}, ErrReadTSCompacted
 	}
 
 	if s.keys == pebbleMemComparableKeys {
-		return s.exportMemComparableVersions(ctx, opts)
+		return s.exportMemComparableVersions(ctx, reader, opts)
 	}
-	return s.exportLegacyVersions(ctx, opts)
+	return s.exportLegacyVersions(ctx, reader, opts)
 }
 
-func (s *pebbleStore) exportLegacyVersions(ctx context.Context, opts ExportVersionsOptions) (ExportVersionsResult, error) {
+func (s *pebbleStore) exportLegacyVersions(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions) (ExportVersionsResult, error) {
 	pos, err := decodeExportCursorForOptions(opts)
 	if err != nil {
 		return ExportVersionsResult{}, err
 	}
-	iter, err := s.db.NewIter(pebbleExportIterOptions(opts))
+	iter, err := reader.NewIter(pebbleExportIterOptions(opts))
 	if err != nil {
 		return ExportVersionsResult{}, errors.WithStack(err)
 	}

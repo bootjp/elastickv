@@ -87,6 +87,7 @@ func bootstrapPayloadFixtures(t testing.TB) []bootstrapPayloadCase {
 		{"batch", bootstrapPayloadProto(t, clusterbootstrap.BootstrapPayloadBatch, &pb.RaftCommand{Requests: []*pb.Request{bootstrapPayloadRequest(), bootstrapPayloadRequest()}}), data},
 		{"watermark", kv.EncodeWatermarkAdvance(42), data},
 		{"commit timestamp fence activation", kv.EncodeCommitTSFenceActivation(), data},
+		{"prefix commit timestamp fence activation", kv.EncodePrefixCommitTSFenceActivation(), data},
 		{"pin", kv.EncodeBackupPinEntry(pin), data},
 		{"reserve", kv.EncodeBackupReserveEntry(pin), data},
 		{"extend", kv.EncodeBackupExtendEntry(kv.BackupExtendEntry{PinID: pin.PinID, Deadline: pin.Deadline}), data},

@@ -168,7 +168,7 @@ func TestValidateReceiptHandleVersion_RejectsOutOfRangePartition(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSQSMsgVisScanBoundsDispatch_LegacyMatchesLegacy(t *testing.T) {
+func TestSQSMsgVisScanBoundsDispatch_LegacyInterval(t *testing.T) {
 	t.Parallel()
 	const gen uint64 = 7
 	const maxTS int64 = 1_700_000_000_000
@@ -179,8 +179,8 @@ func TestSQSMsgVisScanBoundsDispatch_LegacyMatchesLegacy(t *testing.T) {
 
 	for _, meta := range []*sqsQueueMeta{nil, {PartitionCount: 0}, {PartitionCount: 1}} {
 		gotStart, gotEnd := sqsMsgVisScanBoundsDispatch(meta, dispatchTestQueue, 0, gen, maxTS)
-		require.Equal(t, wantStart, gotStart)
-		require.Equal(t, wantEnd, gotEnd)
+		require.Equal(t, wantStart, gotStart, "start must match legacy bounds")
+		require.Equal(t, wantEnd, gotEnd, "end must match legacy bounds")
 	}
 }
 

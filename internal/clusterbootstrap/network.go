@@ -9,6 +9,7 @@ import (
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -23,7 +24,7 @@ type bootstrapNetworkTarget struct {
 // Ordinary connections have verified, address-pinned TLS but no peer session
 // metadata and no startup credential. Public receiver admission owns authority.
 // The control client's lifetime also owns ordinary call cancellation/join;
-// only startup controls use its per-peer serialized Handle.Invoke path.
+// typed controls use its per-peer serialized Handle.Invoke path.
 type BootstrapNetwork struct {
 	Control *bootstrapControlClient
 	targets map[string]bootstrapNetworkTarget
@@ -47,8 +48,28 @@ func NewBootstrapNetwork(ctx context.Context, domain *BootstrapDomain, configs m
 			return nil, err
 		}
 	}
-	network.Startup = kv.StartupOnlyControlRPC(control.Invoke, network.DataReady)
+	startup := kv.StartupOnlyControlRPC(control.Invoke, network.DataReady)
+	network.Startup = func(ctx context.Context, group uint64, address, method string, request, reply any) (bool, error) {
+		if needsTypedBootstrapControl(method, request) {
+			return true, control.Invoke(ctx, group, address, method, request, reply)
+		}
+		return startup(ctx, group, address, method, request, reply)
+	}
 	return network, nil
+}
+
+// Timestamp allocation and Phase D controls need their dedicated
+// admission lanes even after public data admission opens.
+func needsTypedBootstrapControl(method string, request any) bool {
+	switch method {
+	case pb.Distribution_GetTimestamp_FullMethodName, pb.Internal_GetPrepareEvidenceState_FullMethodName:
+		return true
+	case pb.Internal_ForwardAdminProposal_FullMethodName:
+		req, ok := request.(*pb.ForwardAdminProposalRequest)
+		return ok && bootstrapPreparePayload(req.GetPayload())
+	default:
+		return false
+	}
 }
 
 func (n *BootstrapNetwork) addGroup(group uint64, config *BootstrapPeerConfig) error {

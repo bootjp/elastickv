@@ -96,19 +96,34 @@ func AdapterForKey(key []byte) (string, bool) {
 	}
 }
 
+// Enable includes a known adapter and reports whether the name is supported.
+func (set *AdapterSet) Enable(name string) bool {
+	enabled := set.flag(name)
+	if enabled == nil {
+		return false
+	}
+	*enabled = true
+	return true
+}
+
 // AdapterEnabled reports whether name is enabled in set.
 func AdapterEnabled(set AdapterSet, name string) bool {
+	enabled := set.flag(name)
+	return enabled != nil && *enabled
+}
+
+func (set *AdapterSet) flag(name string) *bool {
 	switch name {
 	case adapterDynamoDB:
-		return set.DynamoDB
+		return &set.DynamoDB
 	case adapterS3:
-		return set.S3
+		return &set.S3
 	case adapterRedis:
-		return set.Redis
+		return &set.Redis
 	case adapterSQS:
-		return set.SQS
+		return &set.SQS
 	default:
-		return false
+		return nil
 	}
 }
 

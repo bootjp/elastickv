@@ -549,31 +549,9 @@ func (e *RedisEncoder) walkJSONDir(subdir, ext string, fn func(rawKey []byte, r 
 	// Refuse a symlinked/non-directory subdir before os.OpenRoot follows
 	// it outside the dump tree (same guard walkBlobDir applies; codex P2
 	// on PR #828).
-	if err := lstatDumpDir(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer func() { _ = root.Close() }()
-	// List entries THROUGH the opened root fd (not os.ReadDir(dir),
-	// which re-resolves the path and could follow a symlink swapped in
-	// after OpenRoot — a TOCTOU window). Codex/gemini security finding
-	// on PR #831.
-	entries, err := readRootDirEntries(root)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	for _, ent := range entries {
-		if err := e.handleJSONEntry(root, ent, ext, fn); err != nil {
-			return err
-		}
-	}
-	return nil
+	return walkDumpDir(dir, func(root *os.Root, ent os.DirEntry) error {
+		return e.handleJSONEntry(root, ent, ext, fn)
+	})
 }
 
 // handleJSONEntry processes one directory entry from walkJSONDir.

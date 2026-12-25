@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -209,9 +210,12 @@ func TestFinalizeAsFSMFileDoesNotReplaceExistingSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = spool.Write([]byte("ignored incoming snapshot"))
 	require.NoError(t, err)
+	spoolPath := spool.path
 
 	require.ErrorIs(t, spool.FinalizeAsFSMFile(dir, index, 0), os.ErrExist)
+	require.FileExists(t, spoolPath)
 	require.NoError(t, spool.Close())
+	require.NoFileExists(t, spoolPath)
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, []byte("durable local snapshot"), got)
@@ -230,21 +234,12 @@ func TestPublishSnapshotSpoolFileRollsBackFailedUnlink(t *testing.T) {
 	require.NoFileExists(t, finalPath, "the failed receive must not leave a blocking canonical link")
 }
 
-// TestFinalizeAsFSMFile_LinkFailureCleansUpSpool pins the partial-failure
-// path: if publication fails (here simulated by removing the spool dir), the
-// already-closed spool file lives at its original path. The deferred
-// caller-side Close() should still remove that orphan so we don't leak
-// disk on the unhappy path.
-func TestFinalizeAsFSMFile_LinkFailureCleansUpSpool(t *testing.T) {
+func TestFinalizeAsFSMFile_DirectoryFailureCleansUpSpool(t *testing.T) {
 	t.Parallel()
 	spoolDir := t.TempDir()
-	// Point fsmSnapDir at a path under a directory we'll make unwritable
-	// AFTER the spool file is created. The file gets sync+close'd but the
-	// publication fails because the destination dir cannot be created.
-	parent := t.TempDir()
-	require.NoError(t, os.Chmod(parent, 0o500)) // r-x: MkdirAll under it fails
-	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
-	fsmSnapDir := filepath.Join(parent, "no-such-subdir")
+	// A regular file blocks MkdirAll even for privileged test runners.
+	fsmSnapDir := filepath.Join(spoolDir, "not-a-directory")
+	require.NoError(t, os.WriteFile(fsmSnapDir, nil, 0o600))
 
 	spool, err := newSnapshotSpool(spoolDir)
 	require.NoError(t, err)
@@ -252,17 +247,11 @@ func TestFinalizeAsFSMFile_LinkFailureCleansUpSpool(t *testing.T) {
 	require.NoError(t, err)
 	spoolPath := spool.path
 
-	err = spool.FinalizeAsFSMFile(fsmSnapDir, 7, 0xdeadbeef)
-	require.Error(t, err, "Finalize must report the MkdirAll/Link failure")
-
-	// Spool file is still at its original path (link never happened).
-	_, statErr := os.Stat(spoolPath)
-	require.NoError(t, statErr, "spool file should still exist after a pre-link failure")
-
-	// Caller's deferred Close() now removes the orphan.
+	require.ErrorIs(t, spool.FinalizeAsFSMFile(fsmSnapDir, 7, 0xdeadbeef), syscall.ENOTDIR)
+	require.FileExists(t, spoolPath, "the caller still owns the unpublished spool")
 	require.NoError(t, spool.Close())
-	_, statErr = os.Stat(spoolPath)
-	require.True(t, os.IsNotExist(statErr), "Close must remove the orphaned spool file")
+	_, err = os.Stat(spoolPath)
+	require.ErrorIs(t, err, os.ErrNotExist, "Close must remove the orphaned spool file")
 }
 
 // TestFinalizeAsFSMFile_SyncDirFailureCloseIsNoop pins the partial-failure
@@ -312,7 +301,7 @@ func TestFinalizeAsFSMFile_SyncDirFailureCloseIsNoop(t *testing.T) {
 	// THE point: deferred Close() must be a clean no-op despite the
 	// upstream error. Pre-fix, Close() would have tried os.Remove on
 	// the original spool path, returned os.ErrNotExist, and the slog
-	// warning in receiveSnapshotStream would bury the real syncDir
+	// warning from the receiver would bury the real syncDir
 	// signal under a misleading not-exist log line.
 	require.NoError(t, spool.Close(), "Close after syncDir failure must not surface os.ErrNotExist")
 

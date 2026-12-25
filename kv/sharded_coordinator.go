@@ -599,7 +599,7 @@ type ShardedCoordinator struct {
 	// commitTSFenceActivation makes the coordinator propose the raw and
 	// PREPARE apply-order fence activation on groups it leads
 	// (WithCommitTSFenceActivation).
-	commitTSFenceActivation         bool
+	commitTSFenceActivation         uint32
 	commitTSFenceActivationReady    func() bool
 	commitTSFenceActivationInFlight atomic.Bool
 	commitTSFenceActiveGroups       sync.Map
@@ -1297,20 +1297,7 @@ func (c *ShardedCoordinator) dispatchTxnWithComposed1Retry(ctx context.Context, 
 	c.maybeAutoPinObservedRouteVersion(reqs, callerSuppliedStartTS)
 
 	for attempt := 0; attempt <= composed1RetryAttempts; attempt++ {
-		resp, err := c.dispatchTxn(
-			ctx,
-			reqs.StartTS,
-			reqs.CommitTS,
-			reqs.PrevCommitTS,
-			reqs.Elems,
-			reqs.ReadKeys,
-			reqs.ObservedRouteVersion,
-			reqs.KeyVizLabel,
-			callerSuppliedStartTS,
-			reqs.RequireAllParticipants,
-			reqs.PrimaryKey,
-			reqs.TxnAttemptID,
-		)
+		resp, err := c.dispatchTxn(ctx, reqs, callerSuppliedStartTS)
 		if err == nil {
 			return resp, nil
 		}
@@ -1868,37 +1855,25 @@ func (c *ShardedCoordinator) combineBroadcastErrors(first, next error) error {
 	return next
 }
 
-func (c *ShardedCoordinator) dispatchTxn(
-	ctx context.Context,
-	startTS uint64,
-	commitTS uint64,
-	prevCommitTS uint64,
-	elems []*Elem[OP],
-	readKeys [][]byte,
-	observedRouteVersion uint64,
-	label keyviz.Label,
-	callerSuppliedStartTS bool,
-	requireAllParticipants bool,
-	selectedPrimary []byte,
-	operationID []byte,
-) (*CoordinateResponse, error) {
-	if len(readKeys) > maxReadKeys {
+func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGroup[OP], callerSuppliedStartTS bool) (*CoordinateResponse, error) {
+	observedRouteVersion := req.ObservedRouteVersion
+	if len(req.ReadKeys) > maxReadKeys {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
-	grouped, gids, err := c.groupTxnMutations(elems, label, observedRouteVersion, requireAllParticipants)
+	grouped, gids, err := c.groupTxnMutations(req.Elems, req.KeyVizLabel, observedRouteVersion, req.RequireAllParticipants)
 	if err != nil {
 		return nil, err
 	}
-	bypassKeysByGroup := c.writeFenceBypassKeysByGroup(elems)
-	primaryKey := transactionPrimaryKey(elems, selectedPrimary)
+	bypassKeysByGroup := c.writeFenceBypassKeysByGroup(req.Elems)
+	primaryKey := transactionPrimaryKey(req.Elems, req.PrimaryKey)
 	if len(primaryKey) == 0 {
 		return nil, errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
-	singleShard := len(gids) == 1 && c.allReadKeysInShard(readKeys, gids[0])
-	if err := c.validateCallerSuppliedTxnStart(ctx, startTS, singleShard, callerSuppliedStartTS); err != nil {
+	singleShard := len(gids) == 1 && c.allReadKeysInShard(req.ReadKeys, gids[0])
+	if err := c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSuppliedStartTS); err != nil {
 		return nil, err
 	}
-	commitTS, err = c.settleTxnCommitTimestamp(ctx, singleShard, startTS, commitTS, elems, grouped, bypassKeysByGroup)
+	commitTS, err := c.settleTxnCommitTimestamp(ctx, singleShard, req.StartTS, req.CommitTS, req.Elems, grouped, bypassKeysByGroup)
 	if err != nil {
 		return nil, err
 	}
@@ -1906,7 +1881,11 @@ func (c *ShardedCoordinator) dispatchTxn(
 		// groupMutations appends in input order, so this bucket is the entire
 		// original mutation sequence, including repeated keys.
 		gid := gids[0]
-		return c.dispatchSingleShardTxn(ctx, startTS, commitTS, prevCommitTS, primaryKey, gid, grouped[gid], readKeys, observedRouteVersion, bypassKeysByGroup[gid], operationID)
+		return c.dispatchSingleShardTxn(ctx, gid, singleShardTxn{
+			startTS: req.StartTS, mutations: grouped[gid], readKeys: req.ReadKeys,
+			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID},
+			observedRouteVersion: observedRouteVersion, bypassKeys: bypassKeysByGroup[gid],
+		})
 	}
 	// Only the one-phase path encodes V4 attempt metadata. A 2PC participant
 	// may still run an older decoder, so do not leak the version-zero V4
@@ -1914,7 +1893,18 @@ func (c *ShardedCoordinator) dispatchTxn(
 	if observedRouteVersion == ObservedRouteVersionZero {
 		observedRouteVersion = 0
 	}
-	return c.dispatchMultiShardTxn(ctx, startTS, commitTS, prevCommitTS, primaryKey, grouped, gids, readKeys, observedRouteVersion, bypassKeysByGroup, requireAllParticipants)
+	return c.dispatchMultiShardTxn(ctx, &multiShardTxn{
+		startTS:                req.StartTS,
+		commitTS:               commitTS,
+		prevCommitTS:           req.PrevCommitTS,
+		primaryKey:             primaryKey,
+		grouped:                grouped,
+		gids:                   gids,
+		readKeys:               req.ReadKeys,
+		observedRouteVersion:   observedRouteVersion,
+		bypassKeysByGroup:      bypassKeysByGroup,
+		requireAllParticipants: req.RequireAllParticipants,
+	})
 }
 
 func (c *ShardedCoordinator) groupTxnMutations(elems []*Elem[OP], label keyviz.Label, observedRouteVersion uint64, strict bool) (map[uint64][]*pb.Mutation, []uint64, error) {
@@ -1926,10 +1916,6 @@ func (c *ShardedCoordinator) groupTxnMutations(elems []*Elem[OP], label keyviz.L
 		return nil, nil, err
 	}
 	return grouped, gids, nil
-}
-
-func requireAllParticipantsFlag(flags []bool) bool {
-	return len(flags) > 0 && flags[0]
 }
 
 // settleTxnCommitTimestamp checks write floors before stamping the routed mutations.
@@ -2023,25 +2009,24 @@ func (c *ShardedCoordinator) validateCrossShardReadTimestamp(
 	return nil
 }
 
-// dispatchMultiShardTxn runs the 2PC path. Extracted from dispatchTxn to keep
-// that function under the cyclop budget after the prevCommitTS reject was
-// added; the multi-shard branch already carries five linear
-// error checks (groupReadKeys, prewrite, commitPrimary, abortCleanup,
-// commitSecondaries) that pushed the parent over the 10-edge limit.
-func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS, commitTS, prevCommitTS uint64, primaryKey []byte, grouped map[uint64][]*pb.Mutation, gids []uint64, readKeys [][]byte, observedRouteVersion uint64, bypassKeysByGroup map[uint64][][]byte, requireAllParticipants ...bool) (*CoordinateResponse, error) {
-	if err := c.preflightMultiShardTxn(prevCommitTS, gids); err != nil {
+// multiShardTxn holds the routing and timestamp decisions for one 2PC attempt.
+// All phases use the same participants and write-fence bypass keys.
+type multiShardTxn struct {
+	startTS, commitTS, prevCommitTS uint64
+	primaryKey                      []byte
+	grouped                         map[uint64][]*pb.Mutation
+	gids                            []uint64
+	readKeys                        [][]byte
+	observedRouteVersion            uint64
+	bypassKeysByGroup               map[uint64][][]byte
+	requireAllParticipants          bool
+}
+
+func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, plan *multiShardTxn) (*CoordinateResponse, error) {
+	if err := c.preflightMultiShardTxn(plan.prevCommitTS, plan.gids); err != nil {
 		return nil, err
 	}
-	// Fail-closed when a retry carries the option-2 dedup probe key but its
-	// write set / read set spans shards (codex P2 round-10 "reject retries
-	// that leave the one-phase path"). The 2PC log builders only encode
-	// CommitTS and would silently drop PrevCommitTS — a landed ambiguous
-	// attempt would then look like an ordinary write conflict, the adapter
-	// would drop pending and recompute, and the duplicate this feature is
-	// meant to prevent would reappear. Surface the constraint explicitly so
-	// the caller (or a future multi-shard dedup design) knows the request
-	// shape is unsupported.
-	releaseIdentity, err := c.acquireTxnIdentity(primaryKey, startTS)
+	releaseIdentity, err := c.acquireTxnIdentity(plan.primaryKey, plan.startTS)
 	if err != nil {
 		return nil, err
 	}
@@ -2056,7 +2041,7 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS,
 		if retainIdentity {
 			count := c.retainedTxnCount.Add(1)
 			c.logger().Warn("txn identity retained after unresolved outcome",
-				slog.Uint64("start_ts", startTS),
+				slog.Uint64("start_ts", plan.startTS),
 				slog.Uint64("retained_identity_count", count))
 			return
 		}
@@ -2068,29 +2053,27 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS,
 	// routing failure here aborts the transaction before any prewrite —
 	// silently dropping unresolvable read keys would let OCC validation
 	// run with an incomplete read set and break SSI.
-	groupedReadKeys, err := c.groupReadKeysByShardID(readKeys)
+	groupedReadKeys, err := c.groupReadKeysByShardID(plan.readKeys)
 	if err != nil {
 		return nil, err
 	}
-	groupedReadKeys = c.groupedReadKeysWithStagedVisibilityMutationAliases(groupedReadKeys, grouped)
+	groupedReadKeys = c.groupedReadKeysWithStagedVisibilityMutationAliases(groupedReadKeys, plan.grouped)
 	if groupedReadKeyCount(groupedReadKeys) > maxReadKeys {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
-	prepared, unresolved, err := c.prewriteTxn(ctx, startTS, commitTS, primaryKey, grouped, gids, groupedReadKeys, observedRouteVersion, bypassKeysByGroup)
+	prepared, unresolved, err := c.prewriteTxn(ctx, plan, groupedReadKeys)
 	if err != nil {
 		retainIdentity = unresolved
 		return nil, err
 	}
 
-	primaryGid, maxIndex, err := c.commitPrimaryTxn(ctx, startTS, primaryKey, grouped, gids, commitTS, observedRouteVersion, bypassKeysByGroup)
+	primaryGid, maxIndex, err := c.commitPrimaryTxn(ctx, plan)
 	if err != nil {
 		if primaryCommitDefinitelyRejected(err) {
 			// A deterministic apply verdict or pre-append leadership rejection
 			// is a definitive non-commit. Release prepared intents even if the
 			// caller has since cancelled.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyLeaderTimeout)
-			cleaned := c.abortPreparedTxn(cleanupCtx, startTS, primaryKey, prepared, c.abortTimestamp(cleanupCtx, startTS, commitTS))
-			cancel()
+			cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 			retainIdentity = !cleaned
 			return nil, errors.WithStack(err)
 		}
@@ -2102,31 +2085,19 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, startTS,
 		return nil, fmt.Errorf("%w: %w", ErrTransactionOutcomeUnknown, err)
 	}
 
-	// commitSecondaryTxns propagates ObservedRouteVersion to per-
-	// secondary commits so the M3 gate fires on route shifts between
-	// primary-COMMIT and secondary-COMMIT.  Such a sentinel surfaces
-	// as ErrTxnSecondaryRouteShiftedAfterPrimaryCommit (NOT
-	// ErrComposed1Violation — the M4 retry must not loop here; the
-	// primary is already durable and re-prewriting would conflict
-	// with the existing locks).  d8487672 originally tried to avoid
-	// the silent-partial-commit hazard by dropping the gate; codex
-	// P1 (20:30:35) correctly showed that the dropped-gate posture
-	// silently lands writes on stale owners that are no longer
-	// reachable by readers on the new owner.  Both directions are
-	// silent partial commits; surfacing the error is the only honest
-	// posture (codex P1 on d8487672 + 6202b964, PR #900).
-	maxIndex, err = c.commitSecondaryTxns(ctx, startTS, primaryGid, primaryKey, grouped, gids, commitTS, maxIndex, observedRouteVersion, bypassKeysByGroup, requireAllParticipants...)
+	maxIndex, err = c.commitSecondaryTxns(ctx, plan, primaryGid, maxIndex)
 	if err != nil {
 		retainIdentity = true
 		return nil, errors.WithStack(err)
 	}
-	return &CoordinateResponse{CommitIndex: maxIndex, CommitTS: commitTS}, nil
+	return &CoordinateResponse{CommitIndex: maxIndex, CommitTS: plan.commitTS}, nil
 }
 
 func (c *ShardedCoordinator) preflightMultiShardTxn(prevCommitTS uint64, gids []uint64) error {
 	if c.twoGroupHomeLookup != nil && len(gids) == 2 {
 		return errors.WithStack(ErrTwoGroupAdmission)
 	}
+	// Only the one-phase log carries the previous commit timestamp for deduplication.
 	if prevCommitTS != 0 {
 		return errors.WithStack(ErrTxnDedupRequiresSingleShard)
 	}
@@ -2169,12 +2140,21 @@ func (c *ShardedCoordinator) allReadKeysInShard(readKeys [][]byte, gid uint64) b
 	return true
 }
 
-func (c *ShardedCoordinator) dispatchSingleShardTxn(ctx context.Context, startTS, commitTS, prevCommitTS uint64, primaryKey []byte, gid uint64, muts []*pb.Mutation, readKeys [][]byte, observedRouteVersion uint64, writeFenceBypassKeys [][]byte, operationID ...[]byte) (*CoordinateResponse, error) {
+type singleShardTxn struct {
+	startTS              uint64
+	meta                 TxnMeta
+	mutations            []*pb.Mutation
+	readKeys             [][]byte
+	observedRouteVersion uint64
+	bypassKeys           [][]byte
+}
+
+func (c *ShardedCoordinator) dispatchSingleShardTxn(ctx context.Context, gid uint64, plan singleShardTxn) (*CoordinateResponse, error) {
 	g, err := c.txnGroupForID(gid)
 	if err != nil {
 		return nil, err
 	}
-	readKeys = c.onePhaseReadKeys(gid, readKeys, muts)
+	readKeys := c.onePhaseReadKeys(gid, plan.readKeys, plan.mutations)
 	if len(readKeys) > maxReadKeys {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
@@ -2182,18 +2162,19 @@ func (c *ShardedCoordinator) dispatchSingleShardTxn(ctx context.Context, startTS
 	// read-write conflicts atomically under applyMu. prevCommitTS, when set,
 	// carries the one-phase dedup probe key for a retry that reuses a failed
 	// attempt's write set.
-	request := newOnePhaseTxnRequest(startTS, commitTS, prevCommitTS, primaryKey, len(muts), readKeys, observedRouteVersion, writeFenceBypassKeys, operationID...)
-	request.Mutations = append(request.Mutations, muts...)
-	if singleCASMutation(muts) {
+	request := newOnePhaseTxnRequest(plan.startTS, plan.meta, len(plan.mutations), readKeys, plan.observedRouteVersion, plan.bypassKeys)
+	request.Mutations = append(request.Mutations, plan.mutations...)
+	if singleCASMutation(plan.mutations) {
 		request.VersionCasGroupId = gid
 	}
 	resp, err := g.Txn.Commit(ctx, []*pb.Request{request})
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	commitTS := plan.meta.CommitTS
 	if commitTS == 0 {
 		// The leader stamps these requests immediately before proposal.
-		if resp == nil || resp.CommitTS <= startTS {
+		if resp == nil || resp.CommitTS <= plan.startTS {
 			return nil, errors.WithStack(ErrTxnCommitTSRequired)
 		}
 		commitTS = resp.CommitTS
@@ -2268,31 +2249,37 @@ type preparedGroup struct {
 	keys []*pb.Mutation
 }
 
+// Cleanup must outlive a cancelled request so it can release earlier intents.
+func (c *ShardedCoordinator) cleanupPreparedTxn(ctx context.Context, plan *multiShardTxn, prepared []preparedGroup) bool {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyLeaderTimeout)
+	defer cancel()
+	abortTS := c.abortTimestamp(cleanupCtx, plan.startTS, plan.commitTS)
+	return c.abortPreparedTxn(cleanupCtx, plan.startTS, plan.primaryKey, prepared, abortTS)
+}
+
 // prewriteTxn reports whether an error may leave a PREPARE or lock unresolved.
 // That identity must remain reserved even after the request returns.
-func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, startTS, commitTS uint64, primaryKey []byte, grouped map[uint64][]*pb.Mutation, gids []uint64, groupedReadKeys map[uint64][][]byte, observedRouteVersion uint64, bypassKeysByGroup map[uint64][][]byte) ([]preparedGroup, bool, error) {
-	prepareMetas, err := c.prepareEvidenceMetas(ctx, primaryKey, commitTS, gids)
+func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, plan *multiShardTxn, groupedReadKeys map[uint64][][]byte) ([]preparedGroup, bool, error) {
+	prepareMetas, err := c.prepareEvidenceMetas(ctx, plan.primaryKey, plan.commitTS, plan.gids)
 	if err != nil {
 		return nil, false, err
 	}
-	prepared := make([]preparedGroup, 0, len(gids))
+	prepared := make([]preparedGroup, 0, len(plan.gids))
 
-	for _, gid := range gids {
+	for _, gid := range plan.gids {
 		g, err := c.txnGroupForID(gid)
 		if err != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyLeaderTimeout)
-			cleaned := c.abortPreparedTxn(cleanupCtx, startTS, primaryKey, prepared, c.abortTimestamp(cleanupCtx, startTS, commitTS))
-			cancel()
+			cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 			return nil, !cleaned, err
 		}
 		req := &pb.Request{
 			IsTxn:                true,
 			Phase:                pb.Phase_PREPARE,
-			Ts:                   startTS,
-			Mutations:            append([]*pb.Mutation{prepareMetas[gid]}, grouped[gid]...),
+			Ts:                   plan.startTS,
+			Mutations:            append([]*pb.Mutation{prepareMetas[gid]}, plan.grouped[gid]...),
 			ReadKeys:             groupedReadKeys[gid],
-			ObservedRouteVersion: observedRouteVersion,
-			WriteFenceBypassKeys: bypassKeysByGroup[gid],
+			ObservedRouteVersion: plan.observedRouteVersion,
+			WriteFenceBypassKeys: plan.bypassKeysByGroup[gid],
 		}
 		response, err := g.Txn.Commit(ctx, []*pb.Request{req})
 		if err == nil && response == nil {
@@ -2302,39 +2289,25 @@ func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, startTS, commitTS 
 			if errors.Is(err, ErrTransactionOutcomeUnknown) {
 				return nil, true, errors.WithStack(err)
 			}
-			// Same WithoutCancel pattern as dispatchTxn's
-			// commitPrimaryTxn-failure cleanup: a cancelled ctx is
-			// the most likely cause of Commit failing here, and the
-			// abort MUST still go through to release the intents we
-			// already wrote on prior shards. Otherwise LockResolver
-			// holds the bag.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyLeaderTimeout)
-			cleaned := c.abortPreparedTxn(cleanupCtx, startTS, primaryKey, prepared, c.abortTimestamp(cleanupCtx, startTS, commitTS))
-			cancel()
+			cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 			return nil, !primaryCommitDefinitelyRejected(err) || !cleaned, errors.WithStack(err)
 		}
-		prepared = append(prepared, preparedGroup{gid: gid, keys: keyMutations(grouped[gid])})
+		prepared = append(prepared, preparedGroup{gid: gid, keys: keyMutations(plan.grouped[gid])})
 	}
 
 	// Validate read keys on read-only shards (shards that have read keys
 	// but no mutations in this transaction). Without this, a concurrent
 	// write to a read-only shard would go undetected.
-	if err := c.validateReadOnlyShards(ctx, groupedReadKeys, gids, startTS); err != nil {
-		// Same reasoning as the prepare-loop cleanup above: the
-		// validate read fence may have failed because ctx
-		// expired, so the abort needs detached cancellation to
-		// avoid stranding intents.
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyLeaderTimeout)
-		cleaned := c.abortPreparedTxn(cleanupCtx, startTS, primaryKey, prepared, c.abortTimestamp(cleanupCtx, startTS, commitTS))
-		cancel()
+	if err := c.validateReadOnlyShards(ctx, groupedReadKeys, plan.gids, plan.startTS); err != nil {
+		cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 		return nil, !cleaned, err
 	}
 
 	return prepared, false, nil
 }
 
-func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, startTS uint64, primaryKey []byte, grouped map[uint64][]*pb.Mutation, gids []uint64, commitTS uint64, observedRouteVersion uint64, bypassKeysByGroup map[uint64][][]byte) (uint64, uint64, error) {
-	primaryGid, ok := primaryGroupIDForKey(primaryKey, grouped, gids)
+func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, plan *multiShardTxn) (uint64, uint64, error) {
+	primaryGid, ok := primaryGroupIDForKey(plan.primaryKey, plan.grouped, plan.gids)
 	if !ok {
 		return 0, 0, errors.WithStack(ErrInvalidRequest)
 	}
@@ -2344,15 +2317,15 @@ func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, startTS uint6
 		return 0, 0, err
 	}
 
-	meta := txnMetaMutation(primaryKey, commitTS)
-	keys := keyMutations(grouped[primaryGid])
+	meta := txnMetaMutation(plan.primaryKey, plan.commitTS)
+	keys := keyMutations(plan.grouped[primaryGid])
 	req := &pb.Request{
 		IsTxn:                true,
 		Phase:                pb.Phase_COMMIT,
-		Ts:                   startTS,
+		Ts:                   plan.startTS,
 		Mutations:            append([]*pb.Mutation{meta}, keys...),
-		ObservedRouteVersion: observedRouteVersion,
-		WriteFenceBypassKeys: bypassKeysByGroup[primaryGid],
+		ObservedRouteVersion: plan.observedRouteVersion,
+		WriteFenceBypassKeys: plan.bypassKeysByGroup[primaryGid],
 	}
 
 	r, err := g.Txn.Commit(ctx, []*pb.Request{req})
@@ -2376,36 +2349,16 @@ func primaryGroupIDForKey(primaryKey []byte, grouped map[uint64][]*pb.Mutation, 
 	return 0, false
 }
 
-func (c *ShardedCoordinator) commitSecondaryTxns(ctx context.Context, startTS uint64, primaryGid uint64, primaryKey []byte, grouped map[uint64][]*pb.Mutation, gids []uint64, commitTS uint64, maxIndex uint64, observedRouteVersion uint64, bypassKeysByGroup map[uint64][][]byte, requireAllParticipants ...bool) (uint64, error) {
-	// Secondary commits are best-effort for non-Composed-1 errors:
-	// if a shard is unavailable after the primary commits, read-time
-	// lock resolution will commit the remaining secondaries based on
-	// the primary commit record.  Retry a few times to absorb short
-	// leader-election windows and reduce lock lag.
-	//
-	// Composed-1 errors are an exception (codex P1 on d8487672 +
-	// 6202b964, PR #900).  When the M3 gate fires on a secondary
-	// commit, the route catalog has moved between primary-COMMIT and
-	// this secondary-COMMIT — the prepared lock lives at the old
-	// gid, the new owner per the catalog has no commit record.  We
-	// CANNOT silently land the write on the stale owner (codex 20:30:35
-	// — that's invisible to readers on the new owner) and we CANNOT
-	// silently swallow the error (codex 20:10:32 — uncommitted
-	// secondary, silent partial commit on the missing direction).
-	// The only honest posture is to surface
-	// ErrTxnSecondaryRouteShiftedAfterPrimaryCommit so the caller
-	// knows the txn state is uncertain and can do application-level
-	// recovery.  This sentinel is distinct from ErrComposed1Violation
-	// so the M4 retry path does not loop here (the primary is durable
-	// and re-prewriting would conflict with the existing locks).
-	meta := txnMetaMutation(primaryKey, commitTS)
-	strict := requireAllParticipantsFlag(requireAllParticipants)
-	for _, gid := range gids {
+func (c *ShardedCoordinator) commitSecondaryTxns(ctx context.Context, plan *multiShardTxn, primaryGid, maxIndex uint64) (uint64, error) {
+	// A route shift after the durable primary decision must surface as a
+	// secondary failure. Retrying the whole transaction could replay a commit.
+	meta := txnMetaMutation(plan.primaryKey, plan.commitTS)
+
+	for _, gid := range plan.gids {
 		if gid == primaryGid {
 			continue
 		}
-		index, err := c.commitOneSecondary(ctx, gid, startTS, commitTS, primaryKey, meta,
-			grouped[gid], observedRouteVersion, bypassKeysByGroup[gid], strict)
+		index, err := c.commitOneSecondary(ctx, plan, gid, meta)
 		if err != nil {
 			return maxIndex, err
 		}
@@ -2414,10 +2367,10 @@ func (c *ShardedCoordinator) commitSecondaryTxns(ctx context.Context, startTS ui
 	return maxIndex, nil
 }
 
-func (c *ShardedCoordinator) commitOneSecondary(ctx context.Context, gid, startTS, commitTS uint64, primaryKey []byte, meta *pb.Mutation, mutations []*pb.Mutation, observedRouteVersion uint64, bypassKeys [][]byte, strict bool) (uint64, error) {
+func (c *ShardedCoordinator) commitOneSecondary(ctx context.Context, plan *multiShardTxn, gid uint64, meta *pb.Mutation) (uint64, error) {
 	g, ok := c.groups[gid]
 	if !ok || g == nil || g.Txn == nil {
-		if strict {
+		if plan.requireAllParticipants {
 			return 0, errors.WithStack(ErrTransactionOutcomeUnknown)
 		}
 		return 0, nil
@@ -2425,17 +2378,17 @@ func (c *ShardedCoordinator) commitOneSecondary(ctx context.Context, gid, startT
 	req := &pb.Request{
 		IsTxn:                true,
 		Phase:                pb.Phase_COMMIT,
-		Ts:                   startTS,
-		Mutations:            append([]*pb.Mutation{meta}, keyMutations(mutations)...),
-		ObservedRouteVersion: observedRouteVersion,
-		WriteFenceBypassKeys: bypassKeys,
+		Ts:                   plan.startTS,
+		Mutations:            append([]*pb.Mutation{meta}, keyMutations(plan.grouped[gid])...),
+		ObservedRouteVersion: plan.observedRouteVersion,
+		WriteFenceBypassKeys: plan.bypassKeysByGroup[gid],
 	}
 	response, err := commitSecondaryWithRetry(ctx, g, req, c.operationAdmission != nil)
 	if err != nil {
-		return 0, c.secondaryCommitFailure(err, gid, startTS, commitTS, primaryKey, strict)
+		return 0, c.secondaryCommitFailure(err, gid, plan)
 	}
 	if response == nil {
-		if strict {
+		if plan.requireAllParticipants {
 			return 0, errors.WithStack(ErrTransactionOutcomeUnknown)
 		}
 		return 0, nil
@@ -2443,8 +2396,8 @@ func (c *ShardedCoordinator) commitOneSecondary(ctx context.Context, gid, startT
 	return response.CommitIndex, nil
 }
 
-func (c *ShardedCoordinator) secondaryCommitFailure(err error, gid, startTS, commitTS uint64, primaryKey []byte, strict bool) error {
-	if strict || c.operationAdmission != nil {
+func (c *ShardedCoordinator) secondaryCommitFailure(err error, gid uint64, plan *multiShardTxn) error {
+	if plan.requireAllParticipants || c.operationAdmission != nil {
 		return fmt.Errorf("%w: %w", ErrTransactionOutcomeUnknown, err)
 	}
 	message := "txn secondary commit failed"
@@ -2454,9 +2407,9 @@ func (c *ShardedCoordinator) secondaryCommitFailure(err error, gid, startTS, com
 	if logger := c.logger(); logger.Enabled(context.Background(), slog.LevelWarn) {
 		logger.Warn(message,
 			slog.Uint64("gid", gid),
-			slog.String("primary_key", string(primaryKey)),
-			slog.Uint64("start_ts", startTS),
-			slog.Uint64("commit_ts", commitTS),
+			slog.String("primary_key", string(plan.primaryKey)),
+			slog.Uint64("start_ts", plan.startTS),
+			slog.Uint64("commit_ts", plan.commitTS),
 			slog.Any("err", err),
 		)
 	}
@@ -2466,7 +2419,7 @@ func (c *ShardedCoordinator) secondaryCommitFailure(err error, gid, startTS, com
 	return nil
 }
 
-func commitSecondaryWithRetry(ctx context.Context, g *ShardGroup, req *pb.Request, preserveOutcomes ...bool) (*TransactionResponse, error) {
+func commitSecondaryWithRetry(ctx context.Context, g *ShardGroup, req *pb.Request, preserveOutcomes bool) (*TransactionResponse, error) {
 	if g == nil || g.Txn == nil || req == nil {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
@@ -2476,7 +2429,7 @@ func commitSecondaryWithRetry(ctx context.Context, g *ShardGroup, req *pb.Reques
 		if err == nil {
 			return resp, nil
 		}
-		if requireAllParticipantsFlag(preserveOutcomes) && errors.Is(err, ErrTransactionOutcomeUnknown) {
+		if preserveOutcomes && errors.Is(err, ErrTransactionOutcomeUnknown) {
 			return nil, errors.WithStack(err)
 		}
 		lastErr = err

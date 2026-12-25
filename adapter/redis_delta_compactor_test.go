@@ -665,13 +665,18 @@ func TestDeltaCompactor_TTLInlineRotatesPlansAcrossTicksThatRunOutOfBudget(t *te
 	}
 	c := NewDeltaCompactor(st, coord)
 	handlers := c.ttlInlineMigrationHandlers()
+	require.NotEmpty(t, handlers)
 	plans := len(handlers) * len(groupIDs)
 
-	for range plans {
-		ctx, cancel := context.WithCancel(context.Background())
+	runTick := func() {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		st.endTick = cancel
-		require.ErrorIs(t, c.compactBackgroundRotation(ctx, 10, time.Now()), context.Canceled)
-		cancel()
+		require.ErrorIs(t, c.SyncOnce(ctx), context.Canceled)
+	}
+	for range plans {
+		runTick()
 	}
 
 	want := make(map[string]int, plans)
@@ -681,6 +686,16 @@ func TestDeltaCompactor_TTLInlineRotatesPlansAcrossTicksThatRunOutOfBudget(t *te
 		}
 	}
 	require.Equal(t, want, st.scanned, "each tick must reach the plan after the one the previous tick reached")
+
+	// After losing two groups, the next slot is beyond the smaller plan
+	// list. Resume at the first remaining plan on the very next tick.
+	for range len(handlers) + 1 {
+		runTick()
+	}
+	coord.groupIDs = groupIDs[:1]
+	clear(st.scanned)
+	runTick()
+	require.Equal(t, map[string]int{string(handlers[0].prefix) + "#1": 1}, st.scanned)
 }
 
 // These compaction fixtures apply writes synchronously. Give each shard an

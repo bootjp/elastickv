@@ -179,7 +179,7 @@ func migrationDrainActivationCommitted(ctx context.Context, st store.RaftControl
 
 func (f *kvFSM) persistMigrationDrainPublication(ctx context.Context, st migrationDrainPublicationStore, p MigrationDrainPublication) error {
 	active, err := MigrationVersionIdentityEnabled(ctx, f.store)
-	if err != nil || !active || !f.commitTSFenceEnabled.Load() {
+	if err != nil || !active || !f.hasCommitTSFence() {
 		return errors.Join(ErrMVCCActivationUnauthorized, err)
 	}
 	logical, err := f.routeActivationCut(ctx, st, *f.pendingNativeConfiguration)

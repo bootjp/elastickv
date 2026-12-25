@@ -412,7 +412,7 @@ func TestOperationAdmissionSecondaryPreservesUnknown(t *testing.T) {
 	c := &ShardedCoordinator{operationAdmission: func(context.Context, uint64, AdmissionPurpose) (context.Context, func(error) error, error) {
 		return nil, nil, revoked
 	}}
-	err = c.secondaryCommitFailure(revoked, 1, 10, 20, []byte("k"), false)
+	err = c.secondaryCommitFailure(revoked, 1, &multiShardTxn{startTS: 10, commitTS: 20, primaryKey: []byte("k")})
 	require.ErrorIs(t, err, revoked)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	err = c.combineBroadcastErrors(revoked, ErrTransactionOutcomeUnknown)

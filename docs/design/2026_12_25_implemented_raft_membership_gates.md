@@ -1,6 +1,6 @@
 # Shared Raft membership checks
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-25
 

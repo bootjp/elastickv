@@ -33,7 +33,13 @@ type redisFenceGCStore interface {
 // RedisFenceGCProtocolVersion is the local implementation capability used by
 // the native transport. Versions that cannot apply Redis fence GC report zero.
 func (f *kvFSM) RedisFenceGCProtocolVersion() uint32 {
-	if _, ok := f.store.(redisFenceGCStore); !ok || f.NativeGroupIdentity() != (raftbootstrap.Identity{}) {
+	if _, ok := f.store.(redisFenceGCStore); !ok {
+		return 0
+	}
+	if f.NativeGroupIdentity() != (raftbootstrap.Identity{}) {
+		if _, ok := f.store.(redisFenceFloorWriter); ok {
+			return raftengine.V4RedisFenceFloorProtocolVersion
+		}
 		return 0
 	}
 	if _, ok := f.store.(legacyRedisFenceStore); !ok {

@@ -779,14 +779,6 @@ func AdminTokenAuth(token string) (grpc.UnaryServerInterceptor, grpc.StreamServe
 	return bearerTokenAuth(token, adminTokenProtectedMethod, "admin")
 }
 
-// S3BlobPeerTokenAuth protects the peer-only blob transport with a credential
-// distinct from the read-only Admin token.
-func S3BlobPeerTokenAuth(token string) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor) {
-	return bearerTokenAuth(token, func(fullMethod string) bool {
-		return strings.HasPrefix(fullMethod, "/"+pb.S3BlobFetch_ServiceDesc.ServiceName+"/")
-	}, "S3 blob peer")
-}
-
 func bearerTokenAuth(
 	token string,
 	protected func(string) bool,

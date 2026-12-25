@@ -65,22 +65,6 @@ func TestActiveSplitJobRouteIDsPhases(t *testing.T) {
 	}
 }
 
-func TestActiveSplitJobRouteIDsFailsClosed(t *testing.T) {
-	t.Parallel()
-	snapshot := distribution.CatalogSnapshot{ReadTS: 456}
-
-	got, _, err := activeSplitJobRoutesAndReservedDelta(context.Background(), snapshotOnlyGateSource{}, snapshot)
-	require.ErrorContains(t, err, "does not support ListSplitJobsAt")
-	require.Nil(t, got)
-
-	readErr := errors.New("catalog unavailable")
-	source := &splitJobGateSource{err: readErr}
-	got, _, err = activeSplitJobRoutesAndReservedDelta(context.Background(), source, snapshot)
-	require.ErrorIs(t, err, readErr)
-	require.Nil(t, got)
-	require.Equal(t, snapshot.ReadTS, source.ts)
-}
-
 func TestActiveSplitJobRouteIDsWorkingRoute(t *testing.T) {
 	t.Parallel()
 	source := &splitJobGateSource{jobs: []distribution.SplitJob{{
@@ -134,7 +118,9 @@ func TestActiveSplitJobRoutesAndReservedDeltaFailsClosed(t *testing.T) {
 	require.Zero(t, reserved)
 
 	readErr := errors.New("catalog unavailable")
-	busy, reserved, err = activeSplitJobRoutesAndReservedDelta(context.Background(), &splitJobGateSource{err: readErr}, snapshot)
+	source := &splitJobGateSource{err: readErr}
+	busy, reserved, err = activeSplitJobRoutesAndReservedDelta(context.Background(), source, snapshot)
+	require.Equal(t, snapshot.ReadTS, source.ts)
 	require.ErrorIs(t, err, readErr)
 	require.Nil(t, busy)
 	require.Zero(t, reserved)

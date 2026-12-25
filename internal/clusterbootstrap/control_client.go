@@ -282,7 +282,9 @@ func (p *bootstrapControlPeer) connect(ctx context.Context, group uint64, addres
 	if p.handle != nil {
 		select {
 		case <-p.handle.Done():
-			return errors.WithStack(peersession.ErrDenied)
+			// No RPC has been sent. Reconnect under the caller's existing
+			// admission and deadline before using the new handle.
+			p.close()
 		default:
 			return nil
 		}

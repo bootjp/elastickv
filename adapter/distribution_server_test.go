@@ -2523,14 +2523,27 @@ func TestDistributionServerStartSplitMigration_NormalizesFilesystemChunkSplitKey
 	}})
 	require.NoError(t, err)
 
+	observer := &recordingDistributionFilesystemObserver{}
 	s := NewDistributionServer(
 		distribution.NewEngine(),
 		catalog,
 		WithDistributionCoordinator(newDistributionCoordinatorStub(baseStore, true)),
 		WithDistributionKnownRaftGroups(1, 2),
+		WithDistributionFilesystemObserver(observer),
 		WithSplitMigrationCapabilityGate(func(context.Context) error { return nil }),
 	)
 	wantBoundary := fskeys.ChunkRouteKey(11, 22)
+
+	// A wrapped key that snaps to the lower bound is rejected here too,
+	// but only SplitRange records file-pinned hotspot metrics.
+	_, err = s.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
+		ExpectedCatalogVersion: saved.Version,
+		RouteId:                1,
+		SplitKey:               append([]byte(kv.TxnKeyPrefix+"lock|"), fskeys.ChunkKey(11, 21, 99)...),
+		TargetGroupId:          2,
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Empty(t, observer.reasons)
 
 	resp, err := s.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
 		ExpectedCatalogVersion: saved.Version,

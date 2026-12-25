@@ -135,8 +135,13 @@ func TestTwoGroupOptInFencesLegacyDispatchBeforePrepare(t *testing.T) {
 		t.Fatal("lookup reached from legacy dispatch")
 		return nil, nil
 	})
-	_, err := coord.dispatchMultiShardTxn(t.Context(), 10, 42, 0, []byte("home-key"),
-		map[uint64][]*pb.Mutation{1: {}, 2: {}}, []uint64{1, 2}, nil, 0, nil)
+	_, err := coord.dispatchMultiShardTxn(t.Context(), &multiShardTxn{
+		startTS:    10,
+		commitTS:   42,
+		primaryKey: []byte("home-key"),
+		grouped:    map[uint64][]*pb.Mutation{1: {}, 2: {}},
+		gids:       []uint64{1, 2},
+	})
 	require.ErrorIs(t, err, ErrTwoGroupAdmission)
 }
 

@@ -344,10 +344,10 @@ func testExecDedupReuseCollision(t *testing.T, pushedValue string) {
 	})
 	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 	require.Equal(t, 2, coord.dispatches, "do not replay an unproven EXEC")
-	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{pushedValue}, items)
-	items, err = srv.rangeList(ctx, otherKey, []byte("0"), []byte("-1"))
+	items, err = srv.rangeList(ctx, otherKey, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Empty(t, items)
 }
@@ -369,7 +369,7 @@ func TestListPushDedup_ConcurrentPushAtReuseTimestampIsNotAcknowledged(t *testin
 	}
 	_, err := srv.listRPush(ctx, key, [][]byte{[]byte("ours")})
 	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
-	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"))
+	items, err := srv.rangeList(ctx, key, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"other"}, items)
 }
@@ -418,7 +418,7 @@ func TestExecDedup_RejectsCompleteReuseVersionsWithDifferentValue(t *testing.T) 
 	})
 	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 	require.Equal(t, 2, coord.dispatches, "do not replay an unproven EXEC")
-	items, err := srv.rangeList(ctx, secondKey, []byte("0"), []byte("-1"))
+	items, err := srv.rangeList(ctx, secondKey, []byte("0"), []byte("-1"), false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"foreign"}, items)
 }
@@ -518,7 +518,7 @@ func TestExecDedup_DisabledKeepsLegacyPath(t *testing.T) {
 	require.Equal(t, []byte("v1"), val)
 }
 
-// firstWriteKey returns the first non-empty Put key as a candidate to probe.
+// firstWriteKey identifies the item whose key must collide with the retry.
 func firstWriteKey(ops []*kv.Elem[kv.OP]) []byte {
 	for _, e := range ops {
 		if e != nil && e.Op == kv.Put && len(e.Key) > 0 {

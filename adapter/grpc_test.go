@@ -98,23 +98,27 @@ func putSequenceValue(ctx context.Context, c pb.RawKVClient, key, want []byte) e
 		_, err := c.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: want})
 		return err
 	}, func() ([]byte, error) {
-		var resp *pb.RawGetResponse
-		err := retryNotLeader(ctx, func() error {
-			var getErr error
-			resp, getErr = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
-			return getErr
-		})
-		if err != nil {
-			return nil, err
-		}
-		return resp.Value, nil
+		return getSequenceValue(ctx, c, key)
 	}, want)
+}
+
+func getSequenceValue(ctx context.Context, c pb.RawKVClient, key []byte) ([]byte, error) {
+	var resp *pb.RawGetResponse
+	err := retrySequenceGet(ctx, func() error {
+		var getErr error
+		resp, getErr = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
+		return getErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Value, nil
 }
 
 type sequenceRawKVClient struct {
 	pb.RawKVClient
 	put func() error
-	get func() []byte
+	get func() (*pb.RawGetResponse, error)
 }
 
 func (c sequenceRawKVClient) RawPut(context.Context, *pb.RawPutRequest, ...grpc.CallOption) (*pb.RawPutResponse, error) {
@@ -122,7 +126,7 @@ func (c sequenceRawKVClient) RawPut(context.Context, *pb.RawPutRequest, ...grpc.
 }
 
 func (c sequenceRawKVClient) RawGet(context.Context, *pb.RawGetRequest, ...grpc.CallOption) (*pb.RawGetResponse, error) {
-	return &pb.RawGetResponse{Value: c.get()}, nil
+	return c.get()
 }
 
 func TestPutSequenceValueResolvesIndeterminateOutcome(t *testing.T) {
@@ -134,13 +138,19 @@ func TestPutSequenceValueResolvesIndeterminateOutcome(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
-		name      string
-		readValue []byte
-		wantPuts  int
-		wantReads int
+		name         string
+		readValue    []byte
+		firstReadErr error
+		wantPuts     int
+		wantReads    int
 	}{
 		{name: "committed", readValue: []byte("new"), wantPuts: 1, wantReads: 1},
 		{name: "not committed", readValue: []byte("old"), wantPuts: 2, wantReads: 1},
+		{
+			name: "committed before a lost read fence", readValue: []byte("new"),
+			firstReadErr: status.Error(codes.Unknown, "grpc latest read: read fence: raft engine: leadership lost"),
+			wantPuts:     1, wantReads: 2,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			puts, reads := 0, 0
@@ -152,9 +162,12 @@ func TestPutSequenceValueResolvesIndeterminateOutcome(t *testing.T) {
 					}
 					return nil
 				},
-				get: func() []byte {
+				get: func() (*pb.RawGetResponse, error) {
 					reads++
-					return tc.readValue
+					if reads == 1 && tc.firstReadErr != nil {
+						return nil, tc.firstReadErr
+					}
+					return &pb.RawGetResponse{Value: tc.readValue}, nil
 				},
 			}
 			require.NoError(t, putSequenceValue(t.Context(), c, []byte("key"), []byte("new")))
@@ -1444,12 +1457,7 @@ func Test_consistency_satisfy_write_after_read_sequence(t *testing.T) {
 			break
 		}
 
-		var resp *pb.RawGetResponse
-		err = retryNotLeader(ctx, func() error {
-			var gerr error
-			resp, gerr = c.RawGet(ctx, &pb.RawGetRequest{Key: key})
-			return gerr
-		})
+		got, err := getSequenceValue(ctx, c, key)
 		if !assert.NoError(t, err, "Get RPC failed") {
 			break
 		}
@@ -1458,32 +1466,38 @@ func Test_consistency_satisfy_write_after_read_sequence(t *testing.T) {
 		// Wrapped RPCs only mask transport-layer flakes; if the
 		// cluster ever returns a stale Get result here it is still
 		// flagged loudly.
-		assert.Equal(t, want, resp.Value, "consistency check failed")
+		assert.Equal(t, want, got, "consistency check failed")
 	}
 }
 
-// A failed read fence has not returned a value. This additional retry is
-// specific to Get and must never apply to an ambiguous mutation response.
+// A failed read fence has not returned a value. Only Get and RawGet may
+// retry a lost fence. An ambiguous mutation needs a separate outcome check.
 func retrySequenceGet(ctx context.Context, do func() error) error {
 	return retryLeaderChurn(ctx, do, func(err error) bool {
 		st := status.Convert(err)
+		lostFence := ": read fence: " + raftengine.ErrLeadershipLost.Error()
 		return isTransientNotLeaderErr(err) || (st.Code() == codes.Unknown &&
-			st.Message() == "grpc get: read fence: "+raftengine.ErrLeadershipLost.Error())
+			(st.Message() == "grpc get"+lostFence || st.Message() == "grpc latest read"+lostFence))
 	})
 }
 
 func TestRetrySequenceGetOnlyRetriesReadFenceLoss(t *testing.T) {
-	calls := 0
-	other := status.Error(codes.Unknown, "grpc get: read fence: storage failure")
-	err := retrySequenceGet(t.Context(), func() error {
-		calls++
-		if calls == 1 {
-			return status.Error(codes.Unknown, "grpc get: read fence: raft engine: leadership lost")
-		}
-		return other
-	})
-	require.ErrorIs(t, err, other)
-	require.Equal(t, 2, calls)
+	t.Parallel()
+	for _, prefix := range []string{"grpc get: read fence: ", "grpc latest read: read fence: "} {
+		t.Run(prefix, func(t *testing.T) {
+			calls := 0
+			other := status.Error(codes.Unknown, prefix+"storage failure")
+			err := retrySequenceGet(t.Context(), func() error {
+				calls++
+				if calls == 1 {
+					return status.Error(codes.Unknown, prefix+"raft engine: leadership lost")
+				}
+				return other
+			})
+			require.ErrorIs(t, err, other)
+			require.Equal(t, 2, calls)
+		})
+	}
 }
 
 func Test_grpc_transaction(t *testing.T) {

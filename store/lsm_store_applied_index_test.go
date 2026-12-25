@@ -395,10 +395,8 @@ func TestApplyMutationsRaftAt_ZeroIndexLeavesMetaKey(t *testing.T) {
 	require.Equal(t, seeded, got, "appliedIndex=0 must leave the meta key at its previous value")
 }
 
-// TestDeletePrefixAtRaftAt_BundlesMetaAppliedIndex is the analogous
-// round-trip for the DEL_PREFIX leaf (handleDelPrefix builds its own
-// pebble.Batch separate from applyMutationsWithOpts). Without this
-// hook, DEL_PREFIX entries silently leave LastAppliedIndex behind.
+// DEL_PREFIX must advance LastAppliedIndex even when it bypasses
+// applyMutationsWithOpts and writes its own batch.
 func TestDeletePrefixAtRaftAt_BundlesMetaAppliedIndex(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

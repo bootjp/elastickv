@@ -486,9 +486,9 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	got, err := reopened.GetAt(ctx, keep, 2)
 	require.NoError(t, err)
 	require.Equal(t, []byte("value"), got)
-	reader, ok := reopened.(RedisFenceGCStateReader)
+	reopenedPebble, ok := reopened.(*pebbleStore)
 	require.True(t, ok)
-	progress, err := reader.RedisFenceGCProgress(ctx)
+	progress, err := reopenedPebble.RedisFenceGCProgress(ctx)
 	require.NoError(t, err)
 	_, err = reopened.GetAt(ctx, records[0].Key, 2)
 	if gc {
@@ -500,6 +500,9 @@ func runRedisFenceGCDiskComparison(t *testing.T, gc bool) redisFenceGCDiskCompar
 	} else {
 		require.NoError(t, err)
 	}
+	// Open queues obsolete WALs for deletion. Wait in both trials so the
+	// directory walk measures the same point in the cleanup lifecycle.
+	reopenedPebble.db.TestOnlyWaitForCleaning()
 	report.reopened = measureInternalRecordTrial(t, dir)
 	return report
 }
@@ -579,4 +582,35 @@ func TestRedisFenceGCPreservesReplacementAndLegacyValue(t *testing.T) {
 	}
 	_, err = st.GetAt(ctx, legacy, 3)
 	require.NoError(t, err)
+}
+
+func TestInheritedRedisFenceFloorIsVirtualAndAtomic(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	fence := []byte(RedisFencePrefixes()[2] + "key")
+	const floor = 80
+	require.ErrorIs(t, st.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		require.NoError(t, st.StageInheritedRedisFenceFloor(tx, floor))
+		return ErrMigrationOwnership
+	}), ErrMigrationOwnership)
+	require.Zero(t, st.LastCommitTS())
+	_, exists, err := st.LatestCommitTS(ctx, fence)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	require.NoError(t, st.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		return st.StageInheritedRedisFenceFloor(tx, floor)
+	}))
+	require.EqualValues(t, floor, st.LastCommitTS())
+	latest, exists, err := st.LatestCommitTS(ctx, fence)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.EqualValues(t, floor, latest)
+	exists, err = st.CommittedVersionAt(ctx, fence, floor)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	_, exists, err = st.LatestCommitTS(ctx, []byte("ordinary-key"))
+	require.NoError(t, err)
+	require.False(t, exists)
 }

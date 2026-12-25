@@ -531,7 +531,17 @@ func (r *RedisServer) applyTTLFilter(ctx context.Context, key []byte, readTS uin
 	if rawTyp == redisTypeNone {
 		return rawTyp, nil
 	}
-	expired, err := r.hasExpired(ctx, key, readTS, rawTyp != redisTypeString)
+	var expired bool
+	var err error
+	if rawTyp == redisTypeList {
+		// A classified list's TTL is stored in its own metadata or the
+		// legacy TTL index. Other collection anchors can route elsewhere.
+		var ttl *time.Time
+		ttl, err = r.listTTLAt(ctx, key, readTS)
+		expired = ttl != nil && !ttl.After(redisExpiryInstant(ctx))
+	} else {
+		expired, err = r.hasExpired(ctx, key, readTS, rawTyp != redisTypeString)
+	}
 	if err != nil {
 		return redisTypeNone, err
 	}
@@ -886,7 +896,7 @@ func (r *RedisServer) readRedisStringAt(key []byte, readTS uint64, requestContex
 func (r *RedisServer) readRedisStringAtSnapshot(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, *time.Time, error) {
 	ctx := r.redisContext(requestContexts...)
 	return r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
-		return r.snapshotGetAt(key, ts, ctx)
+		return r.doGetAtContext(ctx, key, ts, false)
 	})
 }
 
@@ -959,15 +969,7 @@ func (r *RedisServer) readLegacyTTLWith(key []byte, readTS uint64, get rawGetFn)
 	return &ttl, nil
 }
 
-// rawGetFn supplies the read strategy for string reads.
 type rawGetFn func(key []byte, readTS uint64) ([]byte, error)
-
-// snapshotGetAt reads at readTS without re-verifying leadership on every call.
-// The caller must have already called coordinator.VerifyLeader() once (e.g. at
-// Lua script startTS acquisition time) before using this method.
-func (r *RedisServer) snapshotGetAt(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, error) {
-	return r.doGetAtContext(r.redisContext(requestContexts...), key, readTS, false)
-}
 
 func (r *RedisServer) doGetAtContext(ctx context.Context, key []byte, readTS uint64, verify bool) ([]byte, error) {
 	if err := checkIssuedGet(ctx, r.store, key, readTS); err != nil {

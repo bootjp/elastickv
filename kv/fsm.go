@@ -151,7 +151,7 @@ type kvFSM struct {
 	replicatedPins                *replicatedPinJournal
 	replicatedPinLoadErr          error
 	prepareEvidenceEnabled        atomic.Bool
-	commitTSFenceEnabled          atomic.Bool
+	commitTSFenceVersion          atomic.Uint32
 	prepareCreationSealed         atomic.Bool
 	prepareEvidenceReleaseFloor   atomic.Uint64
 	prepareEvidenceTimestampFloor atomic.Uint64
@@ -589,8 +589,12 @@ var ErrRaftEntryApply = errors.New("kv/fsm: raft entry apply failed")
 // a per-request response the engine would treat as applied. Apply
 // observers are notified only after the entry commits.
 func (f *kvFSM) applyBatchedRequests(ctx context.Context, reqs []*pb.Request, results []error) (halt any, hasError bool) {
+	allRaw := allRawRequests(reqs)
+	if allRaw && f.commitTSFenceVersion.Load() >= prefixCommitTSFenceVersion {
+		ctx = context.WithValue(ctx, prefixDeleteBatchWatermarkKey{}, f.store.LastCommitTS())
+	}
 	applier, ok := f.store.(store.RaftEntryApplier)
-	if !ok || !allRawRequests(reqs) {
+	if !ok || !allRaw {
 		return nil, f.applyRequestsOneByOne(ctx, reqs, results)
 	}
 	f.beginDeferredApplyNotices()
@@ -1210,25 +1214,8 @@ func extractDelPrefix(muts []*pb.Mutation) (bool, []byte) {
 // handleDelPrefixWithFloorSnapshot delegates prefix deletion to the store. Transaction-internal
 // keys are always excluded to preserve transactional integrity.
 func (f *kvFSM) handleDelPrefixWithFloorSnapshot(ctx context.Context, prefix []byte, commitTS uint64, floorSnap RouteSnapshot) error {
-	// DEL_PREFIX never reaches validateRawMutationsForApply, so the control
-	// namespaces are gated here as well. A prefix is refused both when it sits
-	// inside one and when it is broad enough to sweep one up.
-	if distribution.ReservedControlPrefixIntersects(prefix) {
-		return errors.WithStack(ErrInvalidRequest)
-	}
-	if err := f.verifyRouteNotFencedForPrefix(ctx, prefix); err != nil {
+	if err := f.validatePrefixDelete(ctx, prefix, commitTS, floorSnap); err != nil {
 		return err
-	}
-	if err := f.verifyTargetReadinessForPrefix(ctx, prefix); err != nil {
-		return err
-	}
-	if err := verifyRouteWriteTimestampFloorForPrefixFromSnapshot(floorSnap, prefix, commitTS); err != nil {
-		return err
-	}
-	if floorSnap == nil {
-		if err := f.verifyRouteWriteFloorForPrefix(ctx, prefix, commitTS); err != nil {
-			return err
-		}
 	}
 	if err := f.recordMigrationWrite(ctx, []*pb.Mutation{{Op: pb.Op_DEL_PREFIX, Key: prefix}}, commitTS); err != nil {
 		return err
@@ -1920,10 +1907,8 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 	if minimum == 0 || minimum > index {
 		return errors.WithStack(ErrMigrationNamespaceProtocol)
 	}
-	if _, ok := f.store.(interface {
-		RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
-			encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
-	}); !ok {
+	restorer, ok := f.store.(candidateSnapshotRestorer)
+	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
 	validate := func(candidate store.MVCCStore) error {
@@ -1939,23 +1924,34 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 		}
 		return (&kvFSM{store: candidate}).RecoverNamespaceConfiguration(index, members)
 	}
-	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, validate)
+	return f.restoreSnapshotCandidate(r, index, commit, restorer, validate)
+}
+
+type candidateSnapshotRestorer interface {
+	RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
+		encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
+}
+
+type checkedSnapshotRestorer interface {
+	RestoreWithRaftSnapshotCommitAtChecked(io.Reader, uint64, func() error, encryption.SnapshotCheckpoint) error
+}
+
+func (f *kvFSM) restoreSnapshotCandidate(r io.Reader, index uint64, commit func() error,
+	restorer candidateSnapshotRestorer, validate func(store.MVCCStore) error,
+) error {
+	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
+		return restorer.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(payload, index, commit, checkpoint, validate)
+	})
 }
 
 func (f *kvFSM) restoreWithRaftSnapshotCommitAtValidated(r io.Reader, index uint64, commit func() error,
 	validate func(store.MVCCStore) error,
 ) error {
+	if restorer, ok := f.store.(candidateSnapshotRestorer); ok {
+		return f.restoreSnapshotCandidate(r, index, commit, restorer, validate)
+	}
 	return f.restoreSnapshot(r, func(payload io.Reader, checkpoint encryption.SnapshotCheckpoint) error {
-		if checked, ok := f.store.(interface {
-			RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(io.Reader, uint64, func() error,
-				encryption.SnapshotCheckpoint, func(store.MVCCStore) error) error
-		}); ok {
-			return checked.RestoreWithRaftSnapshotCommitAtCheckedWithCandidateValidation(payload, index, commit, checkpoint,
-				validate)
-		}
-		if checked, ok := f.store.(interface {
-			RestoreWithRaftSnapshotCommitAtChecked(io.Reader, uint64, func() error, encryption.SnapshotCheckpoint) error
-		}); ok {
+		if checked, ok := f.store.(checkedSnapshotRestorer); ok {
 			return checked.RestoreWithRaftSnapshotCommitAtChecked(payload, index, commit, checkpoint)
 		}
 		if restorer, ok := f.store.(raftengine.IndexedSnapshotCommitRestorer); ok {
@@ -2929,7 +2925,7 @@ func (f *kvFSM) handleCommitRequest(ctx context.Context, r *pb.Request) error {
 	if len(meta.PrimaryKey) == 0 {
 		return errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
-	applyStartTS, err := f.commitApplyStartTS(ctx, meta.PrimaryKey, startTS, commitTS, r.ReadKeys)
+	applyStartTS, err := f.commitApplyStartTS(ctx, meta.PrimaryKey, startTS, commitTS, resolutionReadKeys(ctx, r))
 	if err != nil {
 		return err
 	}
@@ -2937,7 +2933,7 @@ func (f *kvFSM) handleCommitRequest(ctx context.Context, r *pb.Request) error {
 	if err != nil {
 		return err
 	}
-	storeMuts, err := f.buildCommitStoreMutations(ctx, uniq, meta, startTS, commitTS, applyStartTS == commitTS, r.ReadKeys)
+	storeMuts, err := f.buildCommitStoreMutations(ctx, uniq, meta, startTS, commitTS, applyStartTS == commitTS, resolutionReadKeys(ctx, r))
 	if err != nil {
 		return err
 	}
@@ -3074,12 +3070,12 @@ func (f *kvFSM) handleAbortRequest(ctx context.Context, r *pb.Request, abortTS u
 	if err != nil {
 		return err
 	}
-	storeMuts, abortingPrimary, err := f.buildAbortCleanupStoreMutations(ctx, uniq, meta.PrimaryKey, startTS, r.ReadKeys)
+	storeMuts, abortingPrimary, err := f.buildAbortCleanupStoreMutations(ctx, uniq, meta.PrimaryKey, startTS, resolutionReadKeys(ctx, r))
 	if err != nil {
 		return err
 	}
 	if abortingPrimary {
-		if err := f.appendRollbackRecord(ctx, meta.PrimaryKey, startTS, &storeMuts, r.ReadKeys); err != nil {
+		if err := f.appendRollbackRecord(ctx, meta.PrimaryKey, startTS, &storeMuts, resolutionReadKeys(ctx, r)); err != nil {
 			return err
 		}
 	}
@@ -3654,4 +3650,31 @@ func (f *kvFSM) applyV4ControlFrame(ctx context.Context, data []byte) (any, bool
 		return f.applyRouteScopedMigrationActivation(ctx, data), true
 	}
 	return nil, false
+}
+
+func (f *kvFSM) validatePrefixDelete(ctx context.Context, prefix []byte, commitTS uint64, floorSnap RouteSnapshot) error {
+	// DEL_PREFIX never reaches validateRawMutationsForApply, so the control
+	// namespaces are gated here as well. A prefix is refused both when it sits
+	// inside one and when it is broad enough to sweep one up.
+	if distribution.ReservedControlPrefixIntersects(prefix) {
+		return errors.WithStack(ErrInvalidRequest)
+	}
+	if err := f.verifyRouteNotFencedForPrefix(ctx, prefix); err != nil {
+		return err
+	}
+	if err := f.verifyTargetReadinessForPrefix(ctx, prefix); err != nil {
+		return err
+	}
+	if err := verifyRouteWriteTimestampFloorForPrefixFromSnapshot(floorSnap, prefix, commitTS); err != nil {
+		return err
+	}
+	if floorSnap == nil {
+		if err := f.verifyRouteWriteFloorForPrefix(ctx, prefix, commitTS); err != nil {
+			return err
+		}
+	}
+	if f.commitTSFenceVersion.Load() >= prefixCommitTSFenceVersion && commitTS <= f.prefixDeleteWriteWatermark(ctx) {
+		return errors.WithStack(store.NewWriteConflictError(prefix))
+	}
+	return nil
 }

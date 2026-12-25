@@ -246,6 +246,10 @@ var metaAppliedIndexBytes = []byte(metaAppliedIndex)
 //  4. mtx           – guards the in-memory metadata fields
 //     (lastCommitTS, minRetainedTS, pendingMinRetainedTS, migrationReadinessCache).
 type pebbleStore struct {
+	// Even generations identify an installed database. Odd values mark a
+	// restore in progress, including before selection of its replacement.
+	snapshotReadGeneration atomic.Uint64
+
 	generationVerification  generationVerificationCache
 	v4Measured              v4MeasuredUsage // protected by applyMu; never persisted
 	mvccActivationIndex     atomic.Uint64
@@ -1740,11 +1744,15 @@ func (s *pebbleStore) ScanKeysAt(ctx context.Context, start []byte, end []byte, 
 	if err != nil {
 		return nil, err
 	}
+	return scanRowKeys(rows), nil
+}
+
+func scanRowKeys(rows []*KVPair) [][]byte {
 	keys := make([][]byte, len(rows))
 	for i, row := range rows {
 		keys[i] = row.Key
 	}
-	return keys, nil
+	return keys
 }
 
 func (s *pebbleStore) ReverseScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
@@ -2198,14 +2206,16 @@ func (s *pebbleStore) ApplyMutations(ctx context.Context, mutations []*KVPairMut
 	// registration commits.
 	// appliedIndex=0: direct path has no raft index; the leaf treats 0 as
 	// "do not write metaAppliedIndex" so the meta key stays unchanged.
-	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.directApplyWriteOpts(), true, 0, true, false)
+	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.directMutationOptions())
 }
 
 // ApplyMutationsPreservingLastCommitTS is a direct, durable write path for
 // local auxiliary MVCC keys that must not advance the store-wide safe snapshot
 // watermark. It still uses pebble.Sync and the direct writer-registration gate.
 func (s *pebbleStore) ApplyMutationsPreservingLastCommitTS(ctx context.Context, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64) error {
-	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.directApplyWriteOpts(), true, 0, false, false)
+	opts := s.directMutationOptions()
+	opts.advanceLastCommitTS = false
+	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, opts)
 }
 
 // ApplyMutationsRaft is the raft-apply commit path. Durability is governed
@@ -2234,7 +2244,7 @@ func (s *pebbleStore) ApplyMutationsRaft(ctx context.Context, mutations []*KVPai
 	// land here; their LastAppliedIndex() will stay behind the snapshot
 	// pointer and the skip optimisation will fall back to full restore
 	// for them. Preferred path is ApplyMutationsRaftAt.
-	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.raftApplyWriteOpts(), false, 0, true, false)
+	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.raftMutationOptions(0))
 }
 
 // ApplyMutationsRaftAt is ApplyMutationsRaft with the raft entry
@@ -2249,14 +2259,16 @@ func (s *pebbleStore) ApplyMutationsRaftAt(ctx context.Context, mutations []*KVP
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		return s.stageMutationsInRaftEntry(ctx, scope, mutations, readKeys, startTS, commitTS, appliedIndex)
 	}
-	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.raftApplyWriteOpts(), false, appliedIndex, true, false)
+	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.raftMutationOptions(appliedIndex))
 }
 
 func (s *pebbleStore) ApplyMutationsRaftAtFenced(ctx context.Context, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS, appliedIndex uint64) error {
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		return s.stageMutationsInRaftEntryWithFence(ctx, scope, mutations, readKeys, startTS, commitTS, appliedIndex, true)
 	}
-	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, s.raftApplyWriteOpts(), false, appliedIndex, true, true)
+	opts := s.raftMutationOptions(appliedIndex)
+	opts.fenceCommitTS = true
+	return s.applyMutationsWithOpts(ctx, mutations, readKeys, startTS, commitTS, opts)
 }
 
 func (s *pebbleStore) raftApplyAlreadyLandedLocked(mutations []*KVPairMutation, commitTS uint64) (bool, error) {
@@ -2405,7 +2417,23 @@ func (s *pebbleStore) checkApplyConflictsWith(ctx context.Context, r pebble.Read
 	return s.checkReadConflictsWith(ctx, r, readKeys, startTS)
 }
 
-func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64, writeOpts *pebble.WriteOptions, gateRegistration bool, appliedIndex uint64, advanceLastCommitTS, fenceCommitTS bool) error {
+type mutationApplyOptions struct {
+	writeOpts           *pebble.WriteOptions
+	gateRegistration    bool
+	appliedIndex        uint64
+	advanceLastCommitTS bool
+	fenceCommitTS       bool
+}
+
+func (s *pebbleStore) directMutationOptions() mutationApplyOptions {
+	return mutationApplyOptions{writeOpts: s.directApplyWriteOpts(), gateRegistration: true, advanceLastCommitTS: true}
+}
+
+func (s *pebbleStore) raftMutationOptions(index uint64) mutationApplyOptions {
+	return mutationApplyOptions{writeOpts: s.raftApplyWriteOpts(), appliedIndex: index, advanceLastCommitTS: true}
+}
+
+func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*KVPairMutation, readKeys [][]byte, startTS, commitTS uint64, opts mutationApplyOptions) error {
 	// Serialize conflict check → batch commit so concurrent ApplyMutations
 	// cannot both pass checkConflicts and then both commit. applyMu comes
 	// before dbMu (see the lock ordering on pebbleStore).
@@ -2418,7 +2446,7 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 		return err
 	}
 
-	fastPathDone, err := s.staleRaftApplyFastPathLocked(mutations, commitTS, appliedIndex, writeOpts)
+	fastPathDone, err := s.staleRaftApplyFastPathLocked(mutations, commitTS, opts.appliedIndex, opts.writeOpts)
 	if err != nil {
 		return err
 	}
@@ -2426,7 +2454,7 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 		return nil
 	}
 	watermark := s.LastCommitTS()
-	if err := checkCommitTSFence(mutations, commitTS, watermark, fenceCommitTS); err != nil {
+	if err := checkCommitTSFence(mutations, commitTS, watermark, opts.fenceCommitTS); err != nil {
 		return err
 	}
 
@@ -2436,41 +2464,41 @@ func (s *pebbleStore) applyMutationsWithOpts(ctx context.Context, mutations []*K
 	// Keep OCC at the store boundary: callers pass the read snapshot via
 	// startTS/readKeys, and leader-issued commit timestamps alone do not prove
 	// the read set is still current.
-	if err := s.checkApplyConflicts(ctx, mutations, readKeys, startTS, !advanceLastCommitTS); err != nil {
+	if err := s.checkApplyConflicts(ctx, mutations, readKeys, startTS, !opts.advanceLastCommitTS); err != nil {
 		return err
 	}
 
-	if err := s.applyMutationsBatch(b, mutations, commitTS, gateRegistration); err != nil {
+	if err := s.applyMutationsBatch(b, mutations, commitTS, opts.gateRegistration); err != nil {
 		return err
 	}
-	if err := s.stageRedisKeyIndex(s.db, b, mutations, gateRegistration); err != nil {
+	if err := s.stageRedisKeyIndex(s.db, b, mutations, opts.gateRegistration); err != nil {
 		return err
 	}
 
-	return s.commitMutationBatch(b, writeOpts, commitTS, appliedIndex, watermark, advanceLastCommitTS)
+	return s.commitMutationBatch(b, commitTS, watermark, opts)
 }
 
-func (s *pebbleStore) commitMutationBatch(b *pebble.Batch, writeOpts *pebble.WriteOptions, commitTS, appliedIndex, watermark uint64, advanceLastCommitTS bool) error {
-	if appliedIndex != 0 && advanceLastCommitTS && commitTS > watermark {
-		return s.commitIndexedRaftDataBatch(b, writeOpts, commitTS, appliedIndex)
+func (s *pebbleStore) commitMutationBatch(b *pebble.Batch, commitTS, watermark uint64, opts mutationApplyOptions) error {
+	if opts.appliedIndex != 0 && opts.advanceLastCommitTS && commitTS > watermark {
+		return s.commitIndexedRaftDataBatch(b, opts.writeOpts, commitTS, opts.appliedIndex)
 	}
 
-	newLastTS, unlockLastCommitTS, err := s.stageLastCommitTSInBatch(b, commitTS, advanceLastCommitTS)
+	newLastTS, unlockLastCommitTS, err := s.stageLastCommitTSInBatch(b, commitTS, opts.advanceLastCommitTS)
 	if err != nil {
 		return err
 	}
 	defer unlockLastCommitTS()
 	// Bundle metaAppliedIndex in the same batch as the data + commitTS
 	// meta key so a crash either commits all three atomically or none.
-	// appliedIndex==0 is the legacy / non-raft callers (ApplyMutations
+	// opts.appliedIndex==0 is the legacy / non-raft callers (ApplyMutations
 	// or ApplyMutationsRaft); they leave the key unchanged.
-	if err := s.keys.stageAppliedIndex(b, appliedIndex); err != nil {
+	if err := s.keys.stageAppliedIndex(b, opts.appliedIndex); err != nil {
 		return err
 	}
-	if err := b.Commit(writeOpts); err != nil {
+	if err := b.Commit(opts.writeOpts); err != nil {
 		return errors.WithStack(err)
 	}
-	if advanceLastCommitTS {
+	if opts.advanceLastCommitTS {
 		s.updateLastCommitTS(newLastTS)
 	}
 
@@ -2550,12 +2578,9 @@ func (s *pebbleStore) DeletePrefixAtRaft(ctx context.Context, prefix []byte, exc
 }
 
 // DeletePrefixAtRaftAt is DeletePrefixAtRaft with the raft entry
-// index threaded through. handleDelPrefix builds an independent
-// pebble.Batch separate from applyMutationsWithOpts, so the meta
-// key bundle must happen here too — otherwise DEL_PREFIX entries
-// would land without bumping metaAppliedIndex and silently leave
-// LastAppliedIndex behind the true applied count for any workload
-// that uses DEL_PREFIX. PR #910 design §2.
+// index threaded through. Prefix deletes can bypass applyMutationsWithOpts,
+// so this path must also include metaAppliedIndex in the delete batch.
+// Otherwise LastAppliedIndex would lag committed DEL_PREFIX entries. PR #910 design §2.
 func (s *pebbleStore) DeletePrefixAtRaftAt(ctx context.Context, prefix []byte, excludePrefix []byte, commitTS, appliedIndex uint64) error {
 	return s.DeletePrefixesAtRaftAt(ctx, []PrefixDelete{{Prefix: prefix, ExcludePrefix: excludePrefix}}, commitTS, appliedIndex)
 }
@@ -3320,6 +3345,8 @@ type snapshotRestoreCommit struct {
 func (s *pebbleStore) restoreSnapshotWithCommit(r io.Reader, validate func(string) error, commit *snapshotRestoreCommit) (retErr error) {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
+	s.snapshotReadGeneration.Add(1)
+	defer s.snapshotReadGeneration.Add(1)
 	restoreLock, err := lockPebbleRestoreDir(s.dir)
 	if err != nil {
 		return err
