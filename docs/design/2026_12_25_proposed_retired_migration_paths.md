@@ -58,6 +58,12 @@ for the maintenance lock. An empty input replaces the database and can
 mask a missing lock behind disk writes. Keep the separate test that
 restores an empty snapshot and checks data and retention metadata.
 
+Wait for every replica to apply the activation entry before stopping the
+mixed-format cluster for migration. A leader response alone does not
+establish the followers' startup cuts. For the Redis fence GC comparison,
+wait for Pebble to finish deleting obsolete files in both reopened stores
+before measuring disk usage.
+
 ## Compatibility and checks
 
 This removes Go symbols for which the repository has no runtime caller.
