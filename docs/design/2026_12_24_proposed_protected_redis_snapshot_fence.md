@@ -18,6 +18,52 @@ For each multi-group Redis snapshot, collect the logical and physical read group
 
 Use the existing replicated activation marker, activation opcode, and watermark entry. Legacy catalog startup can write outside Raft and may leave replica watermarks different. It remains ineligible for fence activation. A cross-group operation in a legacy cluster can use its existing execution path only where that path already provides its required guarantees. The new post-split snapshot path requires the protected rollout. Single-group Redis operation remains available through its existing entry point.
 
+### Drain in-flight V4 splits before upgrading
+
+Before upgrading to a build that inherits Redis fence retirement floors, pause
+new V4 splits, including automatic split submissions. Page through
+`Distribution.ListSplitJobs` on the catalog leader and settle every undecided V4
+job while its participant runners are available. Let jobs that can finish reach
+COMMIT and complete participant publication. For a job that must be canceled,
+send `AbandonSplitJob` to the catalog leader. Keep both participant groups
+available so their split runners can apply the terminal decision.
+
+A build that already writes V4 capacity records but predates floor inheritance
+can persist target PREPARE without recording a nonzero source retirement floor
+in the target receipt. After upgrade, retrying PREPARE changes
+the request digest and fails against that immutable receipt. If such a job is
+still undecided after the upgrade, use the existing migration-controller RPC.
+For example, use the verified TLS endpoint of the catalog leader.
+
+```sh
+elastickv-split --address "$CATALOG_LEADER" --token-file "$SPLIT_TOKEN_FILE" \
+  --abandon-job-id "$JOB_ID"
+elastickv-split --address "$CATALOG_LEADER" --token-file "$SPLIT_TOKEN_FILE" \
+  --get-job-id "$JOB_ID" --job-json
+```
+
+Use `--tls-ca-file` when the cluster uses a private CA. If the ABORT response is
+lost, check the job and repeat ABORT for the same ID if the decision is still
+uncertain. A committed job needs COMMIT recovery. The RPC rejects ABORT for that
+job.
+
+`SPLIT_JOB_PHASE_ABANDONED` confirms the replicated catalog decision. Cleanup
+runs asynchronously on the current source and target leaders. Keep their
+runners active, check both nodes for `split job runner tick failed`, and allow
+recovery to apply the same ABORT on both groups. Each applied participant ABORT
+receipt is recorded atomically with cleanup of that job's write or read fence,
+history hold, staged state, and capacity. The public job phase reports the
+catalog decision. Verify that the affected range serves on the source again.
+Use `Distribution.ListRoutes` to get the current route and version because
+ABORT can leave two source-owned routes. Select an interior boundary of the
+current route and submit a new split to the intended destination. Check that
+the new job reaches `SPLIT_JOB_PHASE_DONE` and the destination serves the
+moved range before resuming automatic split submissions.
+
+For earlier pre-release formats without the current capacity records, finish
+those jobs before upgrading. See [V4 protected cutover](2026_12_19_proposed_v4_protected_cutover.md)
+for the older hold and allowance formats.
+
 ## Apply and recovery
 
 The fence rejects RAW writes and settled PREPARE entries at or below the group's applied watermark. Keep the existing always-fenced one-phase apply. Establish or reject the PREPARE before a primary decides COMMIT. A secondary with an already decided commit must still complete at its original timestamp, even after the watermark advances. ABORT and lock resolution also remain available.
@@ -53,7 +99,7 @@ A two-group Raft regression forced a decided COMMIT to apply between the data pa
 
 The protected runtime test seeds a list through a real Redis listener and drives the production split RPC through ownership cutover between distinct data-group leaders. It verifies list order and TTL, creates a new list through EXEC, and runs concurrent appends. The destination has three voters. The test stops its current leader after a snapshot includes the migrated list writes, waits for a new leader in a higher term, and executes another append against the new leader. It verifies the item in the destination generation, reopens the former leader, and reads the list through its Redis listener after prepare-drain revalidation. The protected Jepsen workload checks successful EXEC writes in both the retained and moved ranges. Physical reclamation of protected destination fences remains open.
 
-The fixture also begins with a Redis fence physically retired by the legacy Raft worker before protected bootstrap. Protected target PREPARE carries the source's retirement floor after an authenticated capability check of the current voters and learners. ABORT leaves the destination floor untouched. Ownership COMMIT installs the floor in the same Raft entry as publication, and the reopened target retains it. The routed conflict timestamp includes the inherited floor. An exact-version lookup still reports the retired fence absent. This verifies floor inheritance from an existing deployment.
+The fixture also begins with a Redis fence physically retired by the legacy Raft worker before protected bootstrap. For the upgrade case, the target Raft group first applies the old PREPARE format without the source's retirement floor and receives a sealed bracket. The new PREPARE is rejected, and the operator RPC records ABORT. Both participant runners remove the job's PREPARE records, history holds, staging, and allowances, and the destination floor remains unchanged. The source serves the original list again. A fresh job carries the retirement floor after an authenticated capability check of the current voters and learners. Ownership COMMIT installs the floor in the same Raft entry as publication, and the reopened target retains it. The routed conflict timestamp includes the inherited floor. An exact-version lookup still reports the retired fence absent. This verifies floor inheritance from an existing deployment.
 
 A new-list EXEC initially failed while checking missing hash metadata. The logical owner had a promoted generation, but point lookup retried against the former owner when there was no version to return. A verified, exact generation miss now stops that fallback only when the committed export covers the physical key and names the actual fallback group as its source. A third group's legacy rows are outside that export and keep the existing lookup behavior. A destination follower can use its local sealed generation only after applying the leader's read boundary.
 

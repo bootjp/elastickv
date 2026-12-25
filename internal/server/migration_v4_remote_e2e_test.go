@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -31,8 +33,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const remoteV4TestToken = "protected-v4-migration-test-only"
@@ -113,21 +117,22 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	job := startV4RemoteJob(t, operator, client, start)
 	targetMeta := testutil.RequireType[store.RaftControlMetadataStore](t, remoteTarget.Store)
 	sourceMeta := testutil.RequireType[store.RaftControlMetadataStore](t, leader.runtime.Store)
-	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
-		_, err := store.ReadV4TargetSeal(ctx, targetMeta, job.GetJobId(), 1)
-		return err == nil
-	})
-	sourcePrepare, err := kv.ReadV4SourcePreparation(ctx, sourceMeta, job.GetJobId())
+	participants := &protectedV4Participants{root: leader.runtime, catalog: catalog,
+		runtimes: []*clusterbootstrap.GroupRuntime{leader.runtime, targets[leaderIndex]}, token: remoteV4TestToken}
+	cut, pending, err := catalog.PendingMigrationV4At(ctx, job.GetJobId(), leader.runtime.Store.LastCommitTS())
 	require.NoError(t, err)
-	targetRaw, err := store.ReadV4TargetPreparation(ctx, targetMeta, job.GetJobId())
-	require.NoError(t, err)
-	var targetPrepare kv.V4TargetPreparation
-	require.NoError(t, decodeV4Step(targetRaw, &targetPrepare))
-	require.Equal(t, retiredFloor, sourcePrepare.RedisFenceFloor)
-	require.Equal(t, retiredFloor, targetPrepare.RedisFenceFloor)
+	require.True(t, pending)
+	sourcePrepare, targetPrepare := seedV4PreUpgradePreparation(t, ctx, participants, remoteTarget, targetMeta, cut, retiredFloor)
 	require.Zero(t, v4ReplicaRedisFenceFloor(t, ctx, remoteTarget))
 	_, err = client.AbandonSplitJob(operator, &pb.AbandonSplitJobRequest{JobId: job.GetJobId()})
 	require.NoError(t, err)
+	abandoned, err := client.GetSplitJob(operator, &pb.GetSplitJobRequest{JobId: job.GetJobId()})
+	require.NoError(t, err)
+	require.Equal(t, pb.SplitJobPhase_SPLIT_JOB_PHASE_ABANDONED, abandoned.GetJob().GetPhase())
+	for _, meta := range []store.RaftControlMetadataStore{sourceMeta, targetMeta} {
+		_, err := store.ReadV4ParticipantAbort(ctx, meta, job.GetJobId())
+		require.ErrorIs(t, err, store.ErrKeyNotFound, "catalog ABORT precedes participant cleanup")
+	}
 	require.NoError(t, runners[leaderIndex].RunSplitJobRunnerOnce(ctx))
 	require.NoError(t, runners[targetIndex].RunSplitJobRunnerOnce(ctx))
 	aborted, err := protectedV4AbortResolver(leader.runtime)(ctx, job.GetJobId())
@@ -137,16 +142,25 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.Zero(t, v4ReplicaRedisFenceFloor(t, ctx, remoteTarget))
 	_, err = store.ReadV4TargetSeal(ctx, targetMeta, job.GetJobId(), 1)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, err = kv.ReadV4SourcePreparation(ctx, sourceMeta, job.GetJobId())
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, err = store.ReadV4TargetPreparation(ctx, targetMeta, job.GetJobId())
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	_, _, err = store.ReadV4JobAllowances(ctx, sourceMeta, job.GetJobId(), sourcePrepare.ExportPlan)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	_, _, err = store.ReadV4JobAllowances(ctx, targetMeta, job.GetJobId(), targetPrepare.CapacityPlan)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, err = client.AbandonSplitJob(operator, &pb.AbandonSplitJobRequest{JobId: job.GetJobId()})
+	require.NoError(t, err, "repeating ABORT returns the same terminal decision")
 
 	// ABORT leaves both children with the original owner. Split its right
 	// child at a new boundary and use the released capacity for a fresh job.
 	snapshot, err = catalog.Snapshot(ctx)
 	require.NoError(t, err)
 	require.NoError(t, routes[leaderIndex].ApplySnapshot(snapshot))
+	restored, err := redisClients[leader].LRange(ctx, redisList, 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{"first", "second"}, restored)
 	start = &pb.StartSplitMigrationRequest{RouteId: aborted.Cut.Source.RouteID,
 		ExpectedCatalogVersion: snapshot.Version, TargetGroupId: remoteTarget.Spec.ID, SplitKey: []byte("n")}
 	job = startV4RemoteJob(t, operator, client, start)
@@ -227,6 +241,88 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	waitForV4PrepareDrain(t, ctx, reopened, phaseDFloor)
 	reopenedClient := startV4RecoveredRedis(t, reopened, reopenedTarget, nodes, targets, redisClients)
 	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedClient, redisList)
+}
+
+// Seed the entry emitted before target receipts included the Redis fence floor.
+// The source and transfer still use the existing participant RPCs. The target
+// PREPARE uses the old command on real Raft, without starting an old binary.
+func seedV4PreUpgradePreparation(t *testing.T, ctx context.Context, participants *protectedV4Participants,
+	target *clusterbootstrap.GroupRuntime, meta store.RaftControlMetadataStore, cut distribution.MigrationCut, floor uint64,
+) (kv.V4SourcePreparation, kv.V4TargetPreparation) {
+	t.Helper()
+	var hold protectedV4History
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var err error
+		hold, err = participants.holdMigrationHistory(ctx, cut)
+		require.NoError(c, err)
+	}, enablementE2EWait, bootstrapE2EWaitInterval)
+
+	var plan protectedV4SourcePlan
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, participants.request(ctx, cut, cut.Source.GroupID, v4PrepareSource, hold, &plan))
+		require.NotZero(c, plan.Source.PrepareEntry.Index)
+	}, enablementE2EWait, bootstrapE2EWaitInterval)
+	require.Equal(t, floor, plan.Source.RedisFenceFloor)
+	require.NotZero(t, floor)
+	require.NotEmpty(t, plan.Brackets)
+
+	policy, _, err := store.ReadRoutePolicy(ctx, meta)
+	require.NoError(t, err)
+	witness, err := policy.Witness()
+	require.NoError(t, err)
+	command := kv.V4TargetPrepareCommand{
+		Cut: cut, Source: plan.Source, Brackets: plan.Brackets, Terminal: plan.Terminal, Witness: witness,
+	}
+	receipt := applyV4PreUpgradeTargetPreparation(t, ctx, target, command)
+	require.Equal(t, receipt, applyV4PreUpgradeTargetPreparation(t, ctx, target, command))
+	require.Zero(t, receipt.RedisFenceFloor)
+	require.Equal(t, plan.Source.PrepareEntry, receipt.SourcePrepared)
+	raw, err := json.Marshal(command)
+	require.NoError(t, err)
+	require.Equal(t, receipt.Request, sha256.Sum256(raw))
+	command.InheritRedisFenceFloor = true
+	raw, err = json.Marshal(command)
+	require.NoError(t, err)
+	require.NotEqual(t, receipt.Request, sha256.Sum256(raw))
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, participants.transferBracket(ctx, cut, plan, plan.Brackets[0]))
+	}, enablementE2EWait, bootstrapE2EWaitInterval)
+	_, err = store.ReadV4TargetSeal(ctx, meta, cut.JobID, 1)
+	require.NoError(t, err)
+
+	// The new PREPARE cannot replace the old receipt with a different digest.
+	err = participants.request(ctx, cut, cut.TargetGroup, v4PrepareTarget, plan, nil)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, store.ErrMigrationOwnership.Error())
+	raw, err = store.ReadV4TargetPreparation(ctx, meta, cut.JobID)
+	require.NoError(t, err)
+	var persisted kv.V4TargetPreparation
+	require.NoError(t, decodeV4Step(raw, &persisted))
+	require.Equal(t, receipt, persisted)
+	return plan.Source, receipt
+}
+
+func applyV4PreUpgradeTargetPreparation(t *testing.T, ctx context.Context, target *clusterbootstrap.GroupRuntime,
+	command kv.V4TargetPrepareCommand,
+) kv.V4TargetPreparation {
+	t.Helper()
+	engine := target.SnapshotEngine()
+	proposer := testutil.RequireType[raftengine.TermFencedProposer](t, engine)
+	command.Term = engine.Status().Term
+	command.CapacityRecords = true
+	raw, err := kv.MarshalV4TargetPrepare(command)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "InheritRedisFenceFloor")
+	var result *raftengine.ProposalResult
+	require.NoError(t, readV4Participant(ctx, target, func(owned context.Context) error {
+		applied, err := proposer.ProposeIfTerm(owned, command.Term, raw)
+		result = applied
+		return err
+	}))
+	require.NotNil(t, result)
+	require.IsType(t, kv.V4TargetPreparation{}, result.Response, "%v", result.Response)
+	return testutil.RequireType[kv.V4TargetPreparation](t, result.Response)
 }
 
 func activateProtectedV4RedisPrefixFences(t *testing.T, nodes []*multiEnablementProcess, targets []*clusterbootstrap.GroupRuntime) {
