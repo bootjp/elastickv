@@ -194,10 +194,11 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	tsoLeader := v4TargetLeader(t, []*clusterbootstrap.GroupRuntime{tso[0].runtime, tso[1].runtime, tso[2].runtime})
 	servingTSO := tso[leaderIndex]
 	transferV4Leadership(t, ctx, tsoLeader, servingTSO.runtime, servingTSO.identity)
+	servingTSOTerm := servingTSO.runtime.Engine.Status().Term
 	// The new TSO term revalidates Phase D on its first reservation. Keep
 	// the whole membership reachable until that reservation commits.
 	require.Equal(t, phaseDFloor, reserveV4DedicatedTimestamp(t, ctx, tso[targetIndex], servingTSO, true))
-	servingTSOTerm := servingTSO.runtime.Engine.Status().Term
+	require.Equal(t, servingTSOTerm, servingTSO.runtime.Engine.Status().Term)
 	previousTerm := remoteTarget.Engine.Status().Term
 	require.Equal(t, raftengine.StateLeader, remoteTarget.Engine.State())
 	multiEnablementStop(t, []*multiEnablementProcess{nodes[targetIndex]})
@@ -208,6 +209,8 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	waitForV4PrepareDrain(t, ctx, nodes[replacementIndex], phaseDFloor)
 	require.Equal(t, servingTSOTerm, servingTSO.runtime.Engine.Status().Term)
 	assertV4RedisExecAfterDestinationFailover(t, ctx, redisClients[nodes[replacementIndex]], routes[replacementIndex], replacement, redisList)
+	require.Equal(t, servingTSOTerm, servingTSO.runtime.Engine.Status().Term)
+	require.Equal(t, raftengine.StateLeader, servingTSO.runtime.Engine.State())
 	failoverWriteIndex := replacement.Engine.Status().AppliedIndex
 
 	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identities[targetIndex], targetBase, targetIdentities[targetIndex], &tso[targetIndex])
