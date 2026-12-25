@@ -123,6 +123,17 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, pending)
 	sourcePrepare, targetPrepare := seedV4PreUpgradePreparation(t, ctx, participants, remoteTarget, targetMeta, cut, retiredFloor)
+	const firstBracket, firstPage = 1, 1
+	_, err = store.ReadV4SourceExportRecord(ctx, sourceMeta, cut.JobID, firstBracket, firstPage)
+	require.NoError(t, err)
+	sealBytes, err := store.ReadV4TargetSeal(ctx, targetMeta, cut.JobID, firstBracket)
+	require.NoError(t, err)
+	var seal pb.MigrationV4Seal
+	require.NoError(t, pb.UnmarshalMigrationV4(sealBytes, &seal))
+	// Read the reservation independently of the header, which ABORT also removes.
+	generationReservation := append([]byte("migration-v4-rows/r"), seal.GetHeaderDigest()...)
+	_, err = targetMeta.ReadRaftControlMetadata(ctx, generationReservation)
+	require.NoError(t, err)
 	require.Zero(t, v4ReplicaRedisFenceFloor(t, ctx, remoteTarget))
 	_, err = client.AbandonSplitJob(operator, &pb.AbandonSplitJobRequest{JobId: job.GetJobId()})
 	require.NoError(t, err)
@@ -140,7 +151,11 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: leader.runtime}, aborted)
 	assertV4ParticipantAborted(t, ctx, &enablementProtectedNode{runtime: remoteTarget}, aborted)
 	require.Zero(t, v4ReplicaRedisFenceFloor(t, ctx, remoteTarget))
-	_, err = store.ReadV4TargetSeal(ctx, targetMeta, job.GetJobId(), 1)
+	_, err = store.ReadV4TargetSeal(ctx, targetMeta, cut.JobID, firstBracket)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, err = store.ReadV4SourceExportRecord(ctx, sourceMeta, cut.JobID, firstBracket, firstPage)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	_, err = targetMeta.ReadRaftControlMetadata(ctx, generationReservation)
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	_, err = kv.ReadV4SourcePreparation(ctx, sourceMeta, job.GetJobId())
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
@@ -288,8 +303,6 @@ func seedV4PreUpgradePreparation(t *testing.T, ctx context.Context, participants
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		require.NoError(c, participants.transferBracket(ctx, cut, plan, plan.Brackets[0]))
 	}, enablementE2EWait, bootstrapE2EWaitInterval)
-	_, err = store.ReadV4TargetSeal(ctx, meta, cut.JobID, 1)
-	require.NoError(t, err)
 
 	// The new PREPARE cannot replace the old receipt with a different digest.
 	err = participants.request(ctx, cut, cut.TargetGroup, v4PrepareTarget, plan, nil)
