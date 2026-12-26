@@ -27,11 +27,22 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 		return testutil.RequireType[MVCCActivationStore](t, st).StageMVCCActivation(tx, a)
 	}))
 	require.NoError(t, st.Close())
-	require.NoError(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), func(a MVCCActivation, index uint64) ([32]byte, error) {
+	verifyCut := func(a MVCCActivation, index uint64) ([32]byte, error) {
 		require.Equal(t, cut.Activation, a)
 		require.Equal(t, cut.Commit, index)
 		return cut.WALDigest, nil
-	}))
+	}
+	path := filepath.Join(dir, mvccProtectedMigrationProofFile)
+	require.NoError(t, os.Symlink("interrupted-proof", path))
+	require.ErrorContains(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), verifyCut), "invalid protected MVCC proof file")
+	target, err := os.Readlink(path)
+	require.NoError(t, err)
+	require.Equal(t, "interrupted-proof", target)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), verifyCut))
+	require.ErrorContains(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), func(MVCCActivation, uint64) ([32]byte, error) {
+		return [32]byte{9}, nil
+	}), "differs from the existing signed cut")
 
 	reopen := func() MVCCStore {
 		t.Helper()
@@ -41,7 +52,6 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	}
 	node := reopen()
 	require.NoError(t, testutil.RequireType[MVCCStartupMigrator](t, node).CompleteMVCCStartupMigration(ctx, cut))
-	path := filepath.Join(dir, mvccProtectedMigrationProofFile)
 	original, err := os.ReadFile(path)
 	require.NoError(t, err)
 	handle, err := node.Snapshot()

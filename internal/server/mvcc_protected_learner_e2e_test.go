@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -249,7 +250,7 @@ func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
 	hold := testConfirmProtectedHistory(t, node, nativeHistoryTestCut())
 	node.close()
 	provision := t.TempDir()
-	require.NoError(t, provisionOfflineMVCCRecovery(t.Context(), source.dir, provision, source.id, offlineMVCCKeys{}, source.configDir))
+	verifyProtectedMVCCProvisionRetry(t, source, provision)
 	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
 	restarted := enablementStartProtected(t, base, source.configDir, group)
 	applied := restarted.runtime.Engine.Status().AppliedIndex
@@ -262,6 +263,45 @@ func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, hold, recovered)
+}
+
+func verifyProtectedMVCCProvisionRetry(t *testing.T, peer *multiEnablementIdentity, provision string) {
+	t.Helper()
+	fsmDir := filepath.Join(peer.dir, "fsm.db")
+	formatPath := filepath.Join(fsmDir, "ELASTICKV-MVCC-FORMAT")
+	proofPath := filepath.Join(fsmDir, "ELASTICKV-MVCC-PROTECTED-MIGRATION")
+	initialFormat, err := os.ReadFile(formatPath)
+	require.NoError(t, err)
+	provisionOnce := func() {
+		t.Helper()
+		handled, err := DispatchMVCCMigration([]string{"provision-mvcc-recovery", "--raft-data-dir", peer.dir,
+			"--provision-dir", provision, "--raft-id", peer.id, "--protected-peer-config-dir", peer.configDir}, io.Discard, io.Discard)
+		require.True(t, handled)
+		require.NoError(t, err)
+	}
+	provisionOnce()
+	receiptPath := filepath.Join(provision, "group-1.json")
+	receipt, err := os.ReadFile(receiptPath)
+	require.NoError(t, err)
+
+	// Recreate the durable state after the receipt, before the proof.
+	require.NoError(t, os.WriteFile(formatPath, initialFormat, 0o600))
+	require.NoError(t, os.Remove(proofPath))
+	provisionOnce()
+	proof, err := os.ReadFile(proofPath)
+	require.NoError(t, err)
+
+	// Recreate an interruption after the proof, before the format exchange.
+	require.NoError(t, os.WriteFile(formatPath, initialFormat, 0o600))
+	require.NoError(t, os.WriteFile(formatPath+".tmp", []byte("interrupted publication"), 0o600))
+	provisionOnce()
+	provisionOnce()
+	retainedReceipt, err := os.ReadFile(receiptPath)
+	require.NoError(t, err)
+	require.True(t, sha256.Sum256(receipt) == sha256.Sum256(retainedReceipt), "the original receipt must be reused")
+	retainedProof, err := os.ReadFile(proofPath)
+	require.NoError(t, err)
+	require.Equal(t, proof, retainedProof)
 }
 
 func nativeHistoryTestCut() distribution.MigrationCut {

@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"hash"
@@ -93,11 +94,17 @@ func writeMigrationFormat(dir string, result MemComparableMigrationResult) error
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	tmp := mvccV2FormatFile + ".tmp"
+	return publishMigrationFile(dir, mvccV2FormatFile, data)
+}
+
+// Each attempt uses a fresh sibling so an interrupted write cannot block retry.
+func publishMigrationFile(dir, name string, data []byte) error {
+	tmp := name + ".tmp-" + rand.Text()
+	defer func() { _ = atomicdir.Remove(filepath.Join(dir, tmp)) }()
 	if err := writeMigrationFile(dir, tmp, data); err != nil {
 		return err
 	}
-	if err := atomicdir.RenameSibling(filepath.Join(dir, tmp), filepath.Join(dir, mvccV2FormatFile)); err != nil {
+	if err := atomicdir.RenameSibling(filepath.Join(dir, tmp), filepath.Join(dir, name)); err != nil {
 		return errors.WithStack(err)
 	}
 	return syncPebbleDirectory(dir)

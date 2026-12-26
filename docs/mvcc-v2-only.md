@@ -50,7 +50,11 @@ recovery receipt for its exact group and member.
 Supply the original protected peer configuration for protected groups.
 For encrypted groups supply the matching encryption sidecar and KEK source,
 reserved writers, authorized reseal configuration and continuous nonce ledger.
-Stop if any of this evidence is missing. Set
+Stop if any of this evidence is missing. When enrolling a native v2 protected
+group with the v2-only binary, rerun the same provisioning command against the
+same stopped group and provision directory if it is interrupted. The command
+verifies the saved receipt and any signed proof before completing publication.
+For legacy conversion, set
 `ELASTICKV_MVCC_RECOVERY_PROVISION_DIR` to the independent provision directory
 and restart with the pinned binary to complete conversion. Check the signed
 evidence, generation, durable activation and applied index after another

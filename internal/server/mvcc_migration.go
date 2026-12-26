@@ -155,6 +155,9 @@ func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id stri
 	if err != nil {
 		return errors.WithStack(err)
 	}
+	if recovery == nil {
+		return errors.New("protected MVCC recovery provision disappeared before enrollment")
+	}
 	if err := recovery.VerifyProtectedBaseline(protected.archive); err != nil {
 		return errors.WithStack(err)
 	}

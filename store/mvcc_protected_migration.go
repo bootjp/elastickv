@@ -94,21 +94,25 @@ func validProtectedMVCCProofDigests(evidence mvccProtectedMigrationEvidence) boo
 }
 
 func (s *pebbleStore) readProtectedMVCCProof(dir string, cut MVCCStartupCut) (mvccProtectedMigrationProof, []byte, error) {
-	var proof mvccProtectedMigrationProof
 	format, err := readMigrationFormat(dir)
 	if err != nil {
-		return proof, nil, err
+		return mvccProtectedMigrationProof{}, nil, err
 	}
-	file, err := atomicdir.OpenFile(filepath.Join(dir, mvccProtectedMigrationProofFile), os.O_RDONLY, 0)
+	proof, raw, err := s.readProtectedMVCCProofFile(dir, cut)
 	if err != nil {
-		return proof, nil, errors.WithStack(err)
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxMVCCProtectedMigrationProof+1))
-	if err := errors.Join(err, file.Close()); err != nil {
 		return proof, nil, err
 	}
-	if len(raw) > maxMVCCProtectedMigrationProof || format.ProtectedEvidence != protectedMVCCProofDigest(raw) {
+	if format.ProtectedEvidence != protectedMVCCProofDigest(raw) {
 		return proof, nil, errors.New("protected MVCC proof differs from the format marker")
+	}
+	return proof, raw, nil
+}
+
+func (s *pebbleStore) readProtectedMVCCProofFile(dir string, cut MVCCStartupCut) (mvccProtectedMigrationProof, []byte, error) {
+	var proof mvccProtectedMigrationProof
+	raw, err := readProtectedMVCCProofBytes(filepath.Join(dir, mvccProtectedMigrationProofFile))
+	if err != nil {
+		return proof, nil, err
 	}
 	if err := json.Unmarshal(raw, &proof); err != nil {
 		return proof, nil, errors.WithStack(err)
@@ -122,6 +126,28 @@ func (s *pebbleStore) readProtectedMVCCProof(dir string, cut MVCCStartupCut) (mv
 	}
 	err = raftbootstrap.VerifyMVCCMigrationEvidence(proof.PublicKey, proof.Signature, body, s.protectedMVCC.scope.SignerPin)
 	return proof, raw, errors.WithStack(err)
+}
+
+func readProtectedMVCCProofBytes(path string) ([]byte, error) {
+	info, err := atomicdir.Lstat(path)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxMVCCProtectedMigrationProof {
+		return nil, errors.New("invalid protected MVCC proof file")
+	}
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, errors.WithStack(errors.Newf("open existing protected MVCC proof: %v", err))
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxMVCCProtectedMigrationProof+1))
+	if err := errors.Join(err, file.Close()); err != nil {
+		return nil, err
+	}
+	if len(raw) > maxMVCCProtectedMigrationProof {
+		return nil, errors.New("protected MVCC proof exceeds size limit")
+	}
+	return raw, nil
 }
 
 func (s *pebbleStore) verifyProtectedMVCCStartup(ctx context.Context, db *pebble.DB, cut MVCCStartupCut) error {
@@ -175,8 +201,9 @@ func (s *pebbleStore) carryProtectedMVCCProof(candidate string, index uint64) er
 }
 
 // SignProtectedV2Cut enrolls a native v2 database during explicit offline
-// provisioning under exclusive Raft ownership. Normal startup only verifies
-// existing evidence and cannot sign away a missing or invalid proof.
+// provisioning under exclusive Raft ownership. It can finish publishing an
+// interrupted enrollment after verifying the same stopped cut and signed proof.
+// Normal startup only verifies existing evidence.
 func SignProtectedV2Cut(ctx context.Context, dir string, cipher *encryption.Cipher, option PebbleStoreOption, verify func(MVCCActivation, uint64) ([32]byte, error)) error {
 	view := &pebbleStore{dir: dir, cipher: cipher, keys: pebbleMemComparableKeys}
 	option(view)
@@ -187,8 +214,8 @@ func SignProtectedV2Cut(ctx context.Context, dir string, cipher *encryption.Ciph
 	if err != nil {
 		return err
 	}
-	if format != (MemComparableMigrationResult{Format: mvccV2ComparerName}) {
-		return errors.New("protected provisioning requires an unenrolled native v2 store")
+	if format.Format != mvccV2ComparerName {
+		return errors.New("protected provisioning requires a native v2 store")
 	}
 	db, err := openMigrationDB(dir, mvccV2Comparer)
 	if err != nil {
@@ -198,8 +225,7 @@ func SignProtectedV2Cut(ctx context.Context, dir string, cipher *encryption.Ciph
 	if err := errors.Join(err, db.Close()); err != nil {
 		return err
 	}
-	format.SourceDigest, format.CandidateDigest = digest, digest
-	return view.signProtectedV2Cut(ctx, dir, cut, format)
+	return view.publishProtectedV2Cut(ctx, cut, digest, format)
 }
 
 func (s *pebbleStore) protectedV2Cut(ctx context.Context, db *pebble.DB, verify func(MVCCActivation, uint64) ([32]byte, error)) (MVCCStartupCut, string, error) {
@@ -230,42 +256,70 @@ func (s *pebbleStore) protectedV2Cut(ctx context.Context, db *pebble.DB, verify 
 	return cut, hex.EncodeToString(digest.Sum(nil)), err
 }
 
-func (s *pebbleStore) signProtectedV2Cut(ctx context.Context, stage string, cut MVCCStartupCut, result MemComparableMigrationResult) error {
+func (s *pebbleStore) publishProtectedV2Cut(ctx context.Context, cut MVCCStartupCut, digest string, format MemComparableMigrationResult) error {
 	scope := s.protectedMVCC.scope
-	logical, err := s.protectedMVCCLogicalDigest(ctx, stage)
+	logical, err := s.protectedMVCCLogicalDigest(ctx, s.dir)
 	if err != nil {
 		return err
 	}
 	evidence := mvccProtectedMigrationEvidence{Scope: scope, Activation: cut.Activation, Configuration: max(cut.ConfigurationIndex, cut.Activation.ConfigurationIndex),
 		Commit: cut.Commit, HoldFloor: max(s.minRetainedTS, s.pendingMinRetainedTS), WALDigest: cut.WALDigest, SourceFormat: mvccV2ComparerName,
-		TargetFormat: result.Format, SourceDigest: result.SourceDigest, CandidateDigest: result.CandidateDigest, LogicalDigest: logical}
-	if _, err := rand.Read(evidence.Generation[:]); err != nil {
-		return errors.WithStack(err)
-	}
-	if err := validateProtectedMVCCBinding(evidence, scope, cut); err != nil {
+		TargetFormat: mvccV2ComparerName, SourceDigest: digest, CandidateDigest: digest, LogicalDigest: logical}
+	initialFormat := MemComparableMigrationResult{Format: mvccV2ComparerName}
+	proof, err := s.reuseOrSignProtectedV2Proof(cut, evidence, format == initialFormat)
+	if err != nil {
 		return err
+	}
+	result := MemComparableMigrationResult{Format: mvccV2ComparerName, SourceDigest: digest,
+		CandidateDigest: digest, ProtectedEvidence: protectedMVCCProofDigest(proof)}
+	if format == result {
+		return syncPebbleDirectory(s.dir)
+	}
+	if format != initialFormat {
+		return errors.New("protected MVCC enrollment differs from the existing format marker")
+	}
+	if err := writeMigrationFormat(s.dir, result); err != nil {
+		return err
+	}
+	_, _, err = s.readProtectedMVCCProof(s.dir, cut)
+	return err
+}
+
+func (s *pebbleStore) reuseOrSignProtectedV2Proof(cut MVCCStartupCut, evidence mvccProtectedMigrationEvidence, unenrolled bool) ([]byte, error) {
+	proof, raw, err := s.readProtectedMVCCProofFile(s.dir, cut)
+	if err == nil {
+		evidence.Generation = proof.Evidence.Generation
+		if proof.Evidence != evidence {
+			return nil, errors.New("protected MVCC enrollment differs from the existing signed cut")
+		}
+		return raw, nil
+	}
+	if !unenrolled || !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return s.signProtectedV2Proof(cut, evidence)
+}
+
+func (s *pebbleStore) signProtectedV2Proof(cut MVCCStartupCut, evidence mvccProtectedMigrationEvidence) ([]byte, error) {
+	if _, err := rand.Read(evidence.Generation[:]); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if err := validateProtectedMVCCBinding(evidence, s.protectedMVCC.scope, cut); err != nil {
+		return nil, err
 	}
 	message, err := json.Marshal(evidence)
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
-	pub, signature, err := raftbootstrap.SignMVCCMigrationEvidence(s.protectedMVCC.signer, message, scope.SignerPin)
+	pub, signature, err := raftbootstrap.SignMVCCMigrationEvidence(s.protectedMVCC.signer, message, s.protectedMVCC.scope.SignerPin)
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 	proof, err := json.Marshal(mvccProtectedMigrationProof{Evidence: evidence, PublicKey: pub, Signature: signature})
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
-	if err := writeMigrationFile(stage, mvccProtectedMigrationProofFile, proof); err != nil {
-		return err
-	}
-	result.ProtectedEvidence = protectedMVCCProofDigest(proof)
-	if err := writeMigrationFormat(stage, result); err != nil {
-		return err
-	}
-	_, _, err = s.readProtectedMVCCProof(stage, cut)
-	return err
+	return proof, publishMigrationFile(s.dir, mvccProtectedMigrationProofFile, proof)
 }
 
 func (s *pebbleStore) protectedMVCCLogicalDigest(ctx context.Context, path string) (value [32]byte, err error) {
