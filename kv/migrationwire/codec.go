@@ -67,16 +67,6 @@ func DomainJobHeader(v *pb.MigrationV4JobHeader) *v4.JobHeader {
 	}
 }
 
-func WireAuthenticatedHeader(v *v4.AuthenticatedHeader) *pb.MigrationV4AuthenticatedHeader {
-	if v == nil {
-		return nil
-	}
-	return &pb.MigrationV4AuthenticatedHeader{
-		Header:         WireJobHeader(v.Header),
-		AuthorityProof: v.AuthorityProof,
-	}
-}
-
 func domainAuthenticatedHeader(v *pb.MigrationV4AuthenticatedHeader) *v4.AuthenticatedHeader {
 	if v == nil {
 		return nil
@@ -181,19 +171,6 @@ func domainPage(v *pb.MigrationV4Page) *v4.Page {
 		Terminal:      v.Terminal,
 		EventDigest:   v.EventDigest,
 		OrderedEvents: DomainEvents(v.OrderedEvents),
-	}
-}
-
-func WireSeal(v *v4.Seal) *pb.MigrationV4Seal {
-	if v == nil {
-		return nil
-	}
-	return &pb.MigrationV4Seal{
-		HeaderDigest:     v.HeaderDigest,
-		TerminalSequence: v.TerminalSequence,
-		RangeEnd:         v.RangeEnd,
-		EventCount:       v.EventCount,
-		StreamDigest:     v.StreamDigest,
 	}
 }
 
