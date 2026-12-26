@@ -34,6 +34,7 @@ type baselineWALImage struct {
 	metadata       []byte
 	hardState      *raftpb.HardState
 	entries        map[uint64]*raftpb.Entry
+	entryIndexes   []uint64 // sorted indexes of surviving entries
 	entryDigests   map[uint64]raftbootstrap.Digest
 	entrySequence  hash.Hash
 	segmentPaths   []string
@@ -328,16 +329,20 @@ func (w *baselineWALImage) consumeEntry(data []byte) error {
 		entry.Data = nil
 	}
 	w.entries[entry.GetIndex()] = entry
+	w.entryIndexes = append(w.entryIndexes, entry.GetIndex())
 	return nil
 }
 
 func (w *baselineWALImage) truncateEntriesFrom(firstIndex uint64) {
-	for index := range w.entries {
-		if index >= firstIndex {
-			delete(w.entries, index)
-			delete(w.entryDigests, index)
-		}
+	if len(w.entryIndexes) == 0 || firstIndex > w.entryIndexes[len(w.entryIndexes)-1] {
+		return
 	}
+	start, _ := slices.BinarySearch(w.entryIndexes, firstIndex)
+	for _, index := range w.entryIndexes[start:] {
+		delete(w.entries, index)
+		delete(w.entryDigests, index)
+	}
+	w.entryIndexes = w.entryIndexes[:start]
 }
 
 func (w *baselineWALImage) witnessBaselineEntry(entry *raftpb.Entry, kind byte) {
