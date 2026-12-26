@@ -428,16 +428,12 @@ func newestFSMSnapshot(dataDir string) (raftpb.Snapshot, error) {
 	// Match Snapshotter.LoadNewestAvailable's reverse name order and
 	// fallback, without removing db.tmp files or renaming broken snapshots.
 	dir := filepath.Join(dataDir, snapDirName)
-	entries, err := os.ReadDir(dir)
+	paths, err := preflightSnapshotPaths(dir)
 	if err != nil {
-		return raftpb.Snapshot{}, errors.WithStack(err)
+		return raftpb.Snapshot{}, err
 	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		name := entries[i].Name()
-		if strings.HasPrefix(name, "db.tmp") || !strings.HasSuffix(name, snapFileExt) {
-			continue
-		}
-		candidate, err := etcdsnap.Read(logger, filepath.Join(dir, name))
+	for i := len(paths) - 1; i >= 0; i-- {
+		candidate, err := etcdsnap.Read(logger, paths[i])
 		if err != nil {
 			continue
 		}
@@ -450,6 +446,43 @@ func newestFSMSnapshot(dataDir string) (raftpb.Snapshot, error) {
 		}
 	}
 	return raftpb.Snapshot{}, nil
+}
+
+// Model prepareDataDirs without changing the directory. A normalization
+// backup replaces its original at startup, even when both files exist.
+// Use the original name for ordering, and the saved file for reading.
+func preflightSnapshotPaths(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	paths := make(map[string]string)
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case strings.HasPrefix(name, snapshotStagePrefix):
+			continue
+		case strings.HasSuffix(name, pipelineSnapshotBackupSuffix):
+			original, err := pipelineBackupOriginal(dir, entry)
+			if err != nil {
+				return nil, err
+			}
+			// os.ReadDir returns sorted names. An original, if present,
+			// necessarily precedes the same name with a suffix.
+			paths[original] = filepath.Join(dir, name)
+		case strings.HasSuffix(name, snapFileExt) && !strings.HasPrefix(name, "db.tmp"):
+			paths[name] = filepath.Join(dir, name)
+		}
+	}
+	names := make([]string, 0, len(paths))
+	for name := range paths {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for i, name := range names {
+		names[i] = paths[name]
+	}
+	return names, nil
 }
 
 // ReadNewestFSMSnapshotHeader is the read-only preflight path for the

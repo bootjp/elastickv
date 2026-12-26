@@ -60,15 +60,11 @@ func recoverPipelineSnapshotBackups(dir string) error {
 		if !strings.HasSuffix(name, pipelineSnapshotBackupSuffix) {
 			continue
 		}
-		original := strings.TrimSuffix(name, pipelineSnapshotBackupSuffix)
-		if !validPipelineSnapshotName(original) || !entry.Type().IsRegular() {
-			return errors.Wrapf(errInvalidStorageWork, "invalid snapshot normalization backup %q", name)
+		original, err := pipelineBackupOriginal(dir, entry)
+		if err != nil {
+			return err
 		}
-		backup := filepath.Join(dir, name)
-		if err := validatePipelineSnapshotBackup(backup, original); err != nil {
-			return errors.Wrap(err, "invalid snapshot normalization backup")
-		}
-		if err := os.Rename(backup, filepath.Join(dir, original)); err != nil {
+		if err := os.Rename(filepath.Join(dir, name), filepath.Join(dir, original)); err != nil {
 			return errors.WithStack(err)
 		}
 		if err := syncDir(dir); err != nil {
@@ -76,6 +72,18 @@ func recoverPipelineSnapshotBackups(dir string) error {
 		}
 	}
 	return nil
+}
+
+func pipelineBackupOriginal(dir string, entry os.DirEntry) (string, error) {
+	name := entry.Name()
+	original := strings.TrimSuffix(name, pipelineSnapshotBackupSuffix)
+	if !validPipelineSnapshotName(original) || !entry.Type().IsRegular() {
+		return "", errors.Wrapf(errInvalidStorageWork, "invalid snapshot normalization backup %q", name)
+	}
+	if err := validatePipelineSnapshotBackup(filepath.Join(dir, name), original); err != nil {
+		return "", errors.Wrap(err, "invalid snapshot normalization backup")
+	}
+	return original, nil
 }
 
 func validatePipelineSnapshotBackup(path, name string) (err error) {

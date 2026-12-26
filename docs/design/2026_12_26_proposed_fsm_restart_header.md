@@ -37,8 +37,10 @@ the offline Pebble applied index in read-only mode. Verify a committed
 WAL tail if Pebble is ahead of the snapshot. An uncertain index, pending
 restore, external origin or selected snapshot generation requires a full
 CRC check before changing the sidecar. Do not clean temporary files or
-rename unreadable snapshots in the preflight selector. The engine still
-makes its own decision after opening the WAL and store.
+rename unreadable snapshots in the preflight selector. Mirror recovery
+of a pending normalization backup under its original name, even if a
+replacement already exists. The engine still makes its own decision
+after opening the WAL and store.
 
 Retain full validation for restore, export,
 transfer, protected recovery proofs and other consumers of the body.
