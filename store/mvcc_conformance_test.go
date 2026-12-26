@@ -39,9 +39,7 @@ func countConformanceVersions(t *testing.T, s MVCCStore) int {
 		memory.mtx.RLock()
 		defer memory.mtx.RUnlock()
 		count := 0
-		for _, value := range memory.tree.Values() {
-			versions, ok := value.([]VersionedValue)
-			require.True(t, ok)
+		for _, versions := range memory.tree.forward(nil) {
 			count += len(versions)
 		}
 		return count

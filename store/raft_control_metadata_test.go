@@ -203,8 +203,7 @@ func TestMemoryRaftEntryOverlaySharesUnmodifiedPayloads(t *testing.T) {
 	s := newMVCCStore()
 	large := bytes.Repeat([]byte("payload"), 1<<20)
 	require.NoError(t, s.PutAt(t.Context(), []byte("large"), large, 1, 0))
-	before, _ := s.tree.Get([]byte("large"))
-	old, ok := before.([]VersionedValue)
+	_, old, ok := s.tree.Get([]byte("large"))
 	require.True(t, ok)
 	var start, end runtime.MemStats
 	runtime.ReadMemStats(&start)
@@ -218,8 +217,7 @@ func TestMemoryRaftEntryOverlaySharesUnmodifiedPayloads(t *testing.T) {
 	}))
 	runtime.ReadMemStats(&end)
 	require.Less(t, end.TotalAlloc-start.TotalAlloc, uint64(len(large)/2), "a point entry must not copy unrelated payloads")
-	after, _ := s.tree.Get([]byte("large"))
-	current, ok := after.([]VersionedValue)
+	_, current, ok := s.tree.Get([]byte("large"))
 	require.True(t, ok)
 	require.Same(t, &old[0].Value[0], &current[0].Value[0])
 	// Overwriting an existing version must copy the slice, not alter its owner.

@@ -88,7 +88,7 @@ func TestMemoryMVCCRestoreRejectsUnsortedHistory(t *testing.T) {
 	t.Parallel()
 	// Produce a snapshot with a valid checksum but a decreasing timestamp.
 	src := newTestMVCCStore(t)
-	src.tree.Put([]byte("bad"), []VersionedValue{{TS: 3}, {TS: 1}})
+	src.tree.ReplaceOrInsert([]byte("bad"), []VersionedValue{{TS: 3}, {TS: 1}})
 	snap, err := src.Snapshot()
 	require.NoError(t, err)
 	defer snap.Close()

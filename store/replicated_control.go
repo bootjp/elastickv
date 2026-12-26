@@ -50,8 +50,7 @@ func (s *mvccStore) ApplyReplicatedControlState(ctx context.Context, key, value 
 	s.mtx.Lock()
 	defer s.applyMu.Unlock()
 	defer s.mtx.Unlock()
-	if value, exists := s.entryTreeGet(key); exists {
-		versions, _ := value.([]VersionedValue)
+	if versions, exists := s.entryTreeGet(key); exists {
 		for _, version := range versions {
 			if version.TS != 0 || version.Tombstone || version.ExpireAt != 0 {
 				return false, errors.WithStack(ErrReplicatedControlCollision)
