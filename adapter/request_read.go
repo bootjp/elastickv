@@ -11,9 +11,8 @@ import (
 // Legacy At helpers carry MVCC numbers for transaction planning and explicit
 // historical protocols. Inside a client request a number only resolves an
 // already-issued capability; it never grants permission to mint one.
-func requestReadSnapshot(ctx context.Context, backend any, ts uint64) (*kv.ReadRequest, kv.ReadSnapshot, func(), error) {
-	st, ok := backend.(store.MVCCStore)
-	if !ok {
+func requestReadSnapshot(ctx context.Context, st store.MVCCStore, ts uint64) (*kv.ReadRequest, kv.ReadSnapshot, func(), error) {
+	if st == nil {
 		return nil, kv.ReadSnapshot{}, func() {}, kv.ErrReadSnapshotScope
 	}
 	if request, ok := kv.ReadRequestFromContext(ctx); ok {
