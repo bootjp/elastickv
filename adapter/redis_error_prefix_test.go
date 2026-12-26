@@ -501,3 +501,20 @@ func TestHandleProxyTxnCommandHeavyCommandBusyError(t *testing.T) {
 		t.Fatalf("last error = %q", c.lastErr)
 	}
 }
+
+func TestProxyTxnAdmissionRejectedRemainsATopLevelError(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{errRedisAdmission, decodedRedisReply(errRedisAdmission.Error())} {
+		cmd := redis.NewCmd(context.Background(), "RPUSH", "k", "v")
+		cmd.SetErr(err)
+		for _, handle := range []func(redcon.Conn) bool{
+			func(c redcon.Conn) bool { return handleProxyTxnError(c, err) },
+			func(c redcon.Conn) bool { return handleProxyTxnCommandError(c, []*redis.Cmd{cmd}) },
+		} {
+			c := &captureConn{}
+			if !handle(c) || c.lastErr != errRedisAdmission.Error() || c.wroteArray {
+				t.Fatalf("reply = (%q, array=%v)", c.lastErr, c.wroteArray)
+			}
+		}
+	}
+}

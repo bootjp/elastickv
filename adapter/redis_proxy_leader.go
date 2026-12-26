@@ -323,6 +323,7 @@ func isRedisReadFenceUnavailable(err error) bool {
 
 func isRedisExecTerminalProxyError(err error) bool {
 	return isExactRedisExecTerminalProxyError(err, errRedisExecRouteChangedAfterAmbiguousAttempt) ||
+		isExactRedisExecTerminalProxyError(err, errRedisAdmission) ||
 		isExactRedisExecTerminalProxyError(err, errRedisExecSplitShardLeaders) ||
 		isExactRedisExecTerminalProxyError(err, errRedisForwardingRoutePending)
 }
