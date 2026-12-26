@@ -2,6 +2,7 @@ package backup
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -90,4 +91,24 @@ func TestDynamoNestedOverwrittenInvalidValues(t *testing.T) {
 		_, err := publicToAttributeValue(attr)
 		require.ErrorIs(t, err, ErrDDBEncodeInvalidItem, raw)
 	}
+}
+
+func TestDynamoRepeatedItemAttribute(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, root.Close()) }()
+	const file = "item.json"
+	for _, raw := range []string{`{"pk":false,"pk":{"S":"last"}}`, `{"pk":{"N":"2"},"pk":{"S":"last"}}`} {
+		require.NoError(t, root.WriteFile(file, []byte(raw), 0600))
+		public, readErr := readRootJSONItem(root, file)
+		require.NoError(t, readErr)
+		item, itemErr := publicToItem(public)
+		require.NoError(t, itemErr)
+		require.Equal(t, "last", item.GetAttributes()["pk"].GetS())
+	}
+	require.NoError(t, root.WriteFile(file, []byte(`{"pk":{"S":"first"},"pk":false}`), 0600))
+	public, err := readRootJSONItem(root, file)
+	require.NoError(t, err)
+	_, err = publicToItem(public)
+	require.ErrorIs(t, err, ErrDDBEncodeInvalidItem)
 }

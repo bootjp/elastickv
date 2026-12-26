@@ -183,7 +183,7 @@ func decodeAttributePayload[T any](raw json.RawMessage) (T, bool) {
 
 // readRootJSONItem opens an item file within root (symlink-escape / FIFO /
 // hard-link safe, like readSchema) and decodes its public attribute map.
-func readRootJSONItem(root *os.Root, rel string) (map[string]publicAttribute, error) {
+func readRootJSONItem(root *os.Root, rel string) (map[string]json.RawMessage, error) {
 	linfo, err := root.Lstat(rel)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -199,7 +199,8 @@ func readRootJSONItem(root *os.Root, rel string) (map[string]publicAttribute, er
 		return nil, errors.WithStack(err)
 	}
 	defer func() { _ = f.Close() }()
-	var public map[string]publicAttribute
+	// Retain only the last occurrence of each name before validating its type.
+	var public map[string]json.RawMessage
 	if err := decodeOneJSON(f, &public); err != nil {
 		return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "%s: %v", rel, err)
 	}
@@ -316,10 +317,14 @@ func marshalStoredDDBItem(item *pb.DynamoItem) ([]byte, error) {
 
 // publicToItem is the inverse of itemToPublic: it rebuilds a DynamoItem
 // proto from the decoded items/*.json attribute map.
-func publicToItem(public map[string]publicAttribute) (*pb.DynamoItem, error) {
+func publicToItem(public map[string]json.RawMessage) (*pb.DynamoItem, error) {
 	attrs := make(map[string]*pb.DynamoAttributeValue, len(public))
 	for name, raw := range public {
-		av, err := publicToAttributeValue(raw)
+		var attr publicAttribute
+		if err := json.Unmarshal(raw, &attr); err != nil {
+			return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "attribute %q: %v", name, err)
+		}
+		av, err := publicToAttributeValue(attr)
 		if err != nil {
 			return nil, errors.Wrapf(err, "attribute %q", name)
 		}
