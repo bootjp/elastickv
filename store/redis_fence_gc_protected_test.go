@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -142,6 +143,12 @@ func TestProtectedRedisFenceLocalDeletionCannotExposeAnOlderRetirementCandidate(
 			present, err := st.CommittedVersionAt(ctx, key, 20)
 			require.NoError(t, err)
 			require.Equal(t, !locallyCollected, present)
+			if locallyCollected {
+				conflict, known, err := st.LatestCommitTS(ctx, key)
+				require.NoError(t, err)
+				require.True(t, known)
+				require.EqualValues(t, 20, conflict, "stale writers still observe the certified conflict timestamp")
+			}
 			require.NoError(t, st.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 				receipt, err := st.StageProtectedRedisFenceGC(tx, ProtectedRedisFenceGCBatch{
 					Operation: [32]byte{2}, Scope: cut, WriteFloor: 5, ExpectedSequence: 1,
@@ -153,4 +160,45 @@ func TestProtectedRedisFenceLocalDeletionCannotExposeAnOlderRetirementCandidate(
 			}))
 		})
 	}
+}
+
+func TestProtectedRedisFenceCertificateSurvivesRetryWindow(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	key := []byte("!redis|txn-wide-list|receipt-window")
+	version := RedisFenceRetirement{Key: key, CommitTS: 20}
+	cut := [32]byte{9}
+	require.NoError(t, st.PutAt(ctx, key, []byte(RedisFenceValue), version.CommitTS, 0))
+	for seq := uint64(0); seq <= protectedRedisFenceReceiptWindow; seq++ {
+		cmd := ProtectedRedisFenceGCBatch{Operation: [32]byte{byte(seq + 1)}, Scope: cut, WriteFloor: 5, ExpectedSequence: seq}
+		if seq == 0 {
+			cmd.Candidates = []RedisFenceRetirement{version}
+		}
+		require.NoError(t, st.ApplyRaftEntry(ctx, seq+1, func(tx context.Context) error {
+			_, err := st.StageProtectedRedisFenceGC(tx, cmd)
+			return err
+		}))
+	}
+	_, err := st.ProtectedRedisFenceGCReceipt(ctx, cut, 0)
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	latest, err := st.ProtectedRedisFenceGCReceipt(ctx, cut, protectedRedisFenceReceiptWindow)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, latest.Progress.ReadFloor)
+
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	var payload bytes.Buffer
+	_, err = image.WriteTo(&payload)
+	require.NoError(t, err)
+	require.NoError(t, image.Close())
+	recovered := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, recovered.RestoreRaftSnapshotGeneration(bytes.NewReader(payload.Bytes()),
+		protectedRedisFenceReceiptWindow+1, []byte("protected-fence-cut"), func() error { return nil }))
+	recovered.SetMinRetainedTS(21)
+	require.NoError(t, recovered.ReclaimProtectedRedisFenceGC(ctx, []RedisFenceRetirement{version}, cut,
+		func(context.Context) (func(), error) { return func() {}, nil }))
+	present, err := recovered.CommittedVersionAt(ctx, key, version.CommitTS)
+	require.NoError(t, err)
+	require.False(t, present)
 }

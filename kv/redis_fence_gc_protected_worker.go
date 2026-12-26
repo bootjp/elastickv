@@ -122,11 +122,20 @@ func (w *protectedRedisFenceWorker) stepOwner(ctx context.Context, view raftengi
 		cursor = &protectedRedisFenceCursors{}
 		w.cursors[scope] = cursor
 	}
+	var retirementErr error
 	if view.State == raftengine.StateLeader {
-		if err := w.retirePage(ctx, view, witness, owner, scope, cursor); err != nil {
-			return err
+		retirementErr = w.retirePage(ctx, view, witness, owner, scope, cursor)
+		if retirementErr != nil && !errors.Is(retirementErr, ErrRedisFenceGCUnsafe) {
+			return retirementErr
 		}
 	}
+	err = w.collectPage(ctx, view, id, owner, scope, cursor)
+	return errors.Join(retirementErr, err)
+}
+
+func (w *protectedRedisFenceWorker) collectPage(ctx context.Context, view raftengine.Status, id raftbootstrap.Identity,
+	owner store.MigrationOwnershipState, scope [sha256.Size]byte, cursor *protectedRedisFenceCursors,
+) error {
 	page, err := w.store.PlanProtectedRedisFenceGC(ctx, cursor.physical, owner.MinWriteTSExclusive, true, func(key []byte) bool {
 		return protectedRedisFenceKeyOwned(key, owner)
 	})

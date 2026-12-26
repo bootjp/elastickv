@@ -68,3 +68,8 @@ enable both phases after all voters and learners have upgraded. The default
 is disabled. To stop new proposals and local deletion, remove the setting
 and restart the peers. Keep a reader that understands committed retirement
 entries, certificates and conflict floors throughout rollback.
+
+Raft apply rejects active replicated backup pins. Legacy logical backups omit
+Redis conflict markers. Local pins block new maintenance at the worker and
+are held stable until physical deletion commits, including pins that arrived
+after logical retirement.

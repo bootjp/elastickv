@@ -6,17 +6,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func startProtectedV4Jepsen(t *testing.T, ctx context.Context, ingress *redis.Client) (wait func(), running bool) {
+func startProtectedV4Jepsen(t *testing.T, ctx context.Context, ingress *redis.Client) (wait func(), finished <-chan struct{}) {
 	t.Helper()
 	if os.Getenv("ELASTICKV_PROTECTED_V4_JEPSEN") != "1" {
-		return func() {}, false
+		return func() {}, nil
 	}
 	host, port, err := net.SplitHostPort(ingress.Options().Addr)
 	require.NoError(t, err)
@@ -32,10 +31,18 @@ func startProtectedV4Jepsen(t *testing.T, ctx context.Context, ingress *redis.Cl
 	run.Dir = filepath.Join("..", "..", "jepsen")
 	run.Stdout, run.Stderr = os.Stdout, os.Stderr
 	require.NoError(t, run.Start())
-	waitResult := sync.OnceValue(run.Wait)
+	done := make(chan struct{})
+	var result error
+	go func() {
+		defer close(done)
+		result = run.Wait()
+	}()
 	t.Cleanup(func() {
 		cancel()
-		_ = waitResult()
+		<-done
 	})
-	return func() { require.NoError(t, waitResult()) }, true
+	return func() {
+		<-done
+		require.NoError(t, result)
+	}, done
 }

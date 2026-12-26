@@ -64,10 +64,6 @@ func assertProtectedV4FenceReclamation(t *testing.T, ctx context.Context, peers 
 	}, enablementE2EWait, 100*time.Millisecond)
 	waitForProtectedFencePoints(t, ctx, targets, key, original, true)
 
-	waitJepsen, jepsenRunning := startProtectedV4Jepsen(t, ctx, client)
-	if jepsenRunning {
-		waitForProtectedJepsenWrite(t, ctx, client)
-	}
 	pin := kv.BackupPinID{1}
 	for i, target := range targets {
 		require.NoError(t, trackers[i].PinWithDeadlineForGroup(pin, target.Spec.ID, original, time.Now().Add(time.Minute)))
@@ -79,12 +75,10 @@ func assertProtectedV4FenceReclamation(t *testing.T, ctx context.Context, peers 
 	for _, target := range targets {
 		testutil.RequireType[store.RetentionController](t, target.Store).SetMinRetainedTS(original + 1)
 	}
-	for _, target := range targets {
-		reader := testutil.RequireType[exactRedisFenceReader](t, target.Store)
-		require.Never(t, func() bool {
-			found, readErr := reader.CommittedVersionAt(ctx, key, original)
-			return readErr != nil || !found
-		}, 3*time.Second, 100*time.Millisecond, "backup pin blocks physical deletion")
+	assertProtectedFencePinned(t, ctx, targets, key, original)
+	waitJepsen, jepsenDone := startProtectedV4Jepsen(t, ctx, client)
+	if jepsenDone != nil {
+		waitForProtectedJepsenWrite(t, ctx, client, jepsenDone)
 	}
 	transfer()
 	for i, target := range targets {
@@ -92,23 +86,57 @@ func assertProtectedV4FenceReclamation(t *testing.T, ctx context.Context, peers 
 	}
 	waitForProtectedFencePoints(t, ctx, targets, key, original, false)
 	waitForProtectedFencePoints(t, ctx, targets, key, replacement, true)
-	got, err := client.LRange(ctx, list, 0, -1).Result()
-	require.NoError(t, err)
-	require.Equal(t, []string{"first", "replacement"}, got)
+	select {
+	case <-jepsenDone:
+		t.Fatal("Jepsen finished before physical collection completed")
+	default:
+	}
 	waitJepsen()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := client.LRange(ctx, list, 0, -1).Result()
+		require.NoError(c, err)
+		require.Equal(c, []string{"first", "replacement"}, got)
+	}, enablementE2EWait, 100*time.Millisecond)
 	return protectedFenceReclamationResult{key: key, retired: original, replacement: replacement}
 }
 
-func waitForProtectedJepsenWrite(t *testing.T, ctx context.Context, client *redis.Client) {
+func assertProtectedFencePinned(t *testing.T, ctx context.Context, targets []*clusterbootstrap.GroupRuntime, key []byte, stamp uint64) {
+	t.Helper()
+	require.Never(t, func() bool {
+		for _, target := range targets {
+			reader := testutil.RequireType[exactRedisFenceReader](t, target.Store)
+			found, err := reader.CommittedVersionAt(ctx, key, stamp)
+			if err != nil || !found {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 100*time.Millisecond, "backup pin blocks physical deletion on every replica")
+}
+
+func waitForProtectedJepsenWrite(t *testing.T, ctx context.Context, client *redis.Client, done <-chan struct{}) {
 	t.Helper()
 	keys := make([]string, 24)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("z-%d", i)
 	}
-	require.Eventually(t, func() bool {
-		count, err := client.Exists(ctx, keys...).Result()
-		return err == nil && count > 0
-	}, time.Minute, 200*time.Millisecond, "Jepsen must write the moved range before physical collection")
+	attempt, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			t.Fatal("Jepsen finished before writing the moved range")
+		case <-attempt.Done():
+			t.Fatal("Jepsen did not write the moved range before the deadline")
+		case <-ticker.C:
+			count, err := client.Exists(attempt, keys...).Result()
+			if err == nil && count > 0 {
+				return
+			}
+		}
+	}
 }
 
 func waitForProtectedFencePoints(t *testing.T, ctx context.Context, targets []*clusterbootstrap.GroupRuntime,
