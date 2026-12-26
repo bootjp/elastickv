@@ -5,15 +5,21 @@ import (
 	"encoding/hex"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 )
+
+// ErrOfflineMVCCSnapshotPending means startup can change the snapshot
+// selection. Do not identify a recovery boundary for this generation.
+var ErrOfflineMVCCSnapshotPending = errors.New("pending offline snapshot publication")
 
 // OfflineMVCCWAL is an observation, not a verified recovery receipt.
 // A zero configuration index means the epoch could not be reconstructed.
@@ -48,13 +54,30 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if _, err := verifyBaselineOwnership(opts); err != nil {
 		return nil, err
 	}
+	if err := checkInventorySnapshotFiles(dir); err != nil {
+		return nil, err
+	}
 	image, err := readActiveMVCCWAL(filepath.Join(dir, walDirName), "")
 	if err != nil {
 		return nil, err
 	}
+	result, err := inspectInventoryGeneration(ctx, dir, image, classify)
+	if err != nil {
+		return nil, err
+	}
+	_, err = verifyBaselineOwnership(opts)
+	return result, err
+}
+
+func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64) (string, error)) (*OfflineMVCCWAL, error) {
 	snapshot, err := selectBaselineSnapshot(dir, image)
 	if err != nil {
 		return nil, err
+	}
+	if snapshot.GetMetadata().GetIndex() != 0 {
+		if err := baselineRegularFile(filepath.Join(dir, snapDirName, raftSnapshotFileName(snapshot))); err != nil {
+			return nil, err
+		}
 	}
 	format := "none"
 	base, err := digestMVCCWALBaseWithProbe(ctx, dir, image.metadata, snapshot, func(payload io.Reader) error {
@@ -77,8 +100,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 		return nil, err
 	}
 	result.SnapshotFormat = format
-	_, err = verifyBaselineOwnership(opts)
-	return result, err
+	return result, nil
 }
 
 func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot *raftpb.Snapshot, base [32]byte) (*OfflineMVCCWAL, error) {
@@ -87,6 +109,9 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 		return nil, errors.New("invalid stopped WAL commit")
 	}
 	meta := snapshot.GetMetadata()
+	if err := validateInventoryMarker(image, meta); err != nil {
+		return nil, err
+	}
 	hash, _, err := boundaryFromWALImage(ctx, image, meta.GetIndex(), meta.GetTerm(), base, mvccWALCommittedHash{})
 	if err != nil {
 		return nil, err
@@ -104,6 +129,66 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 		Outgoing: inventoryIDs(state.VotersOutgoing), LearnersNext: inventoryIDs(state.LearnersNext),
 		BoundIdentity: verifyWALIdentity(image.metadata, nil) != nil,
 	}, nil
+}
+
+// Inventory must never replay the startup cleanup sequence. A backup
+// beside a replacement can be selected instead of the replacement on the
+// next boot. Omit the boundary even when the visible .snap is valid.
+func checkInventorySnapshotFiles(dir string) error {
+	for _, folder := range []string{".", snapDirName, fsmSnapDirName} {
+		entries, err := os.ReadDir(filepath.Join(dir, folder))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		for _, entry := range entries {
+			if pendingInventorySnapshot(folder, entry.Name()) {
+				return ErrOfflineMVCCSnapshotPending
+			}
+		}
+	}
+	return nil
+}
+
+func pendingInventorySnapshot(folder, name string) bool {
+	switch folder {
+	case snapDirName:
+		// Includes .normalize-backup, .raft-snap-stage-* and .broken.
+		return !validPipelineSnapshotName(name)
+	case fsmSnapDirName:
+		// Match only a canonical complete .fsm. Includes spools and
+		// unfinished .fsm.tmp files in the pending set.
+		index, err := strconv.ParseUint(strings.TrimSuffix(name, fsmFileExt), 16, 64)
+		return err != nil || index == 0 || name != fsmSnapPath("", index)
+	default:
+		return strings.HasPrefix(name, strings.TrimSuffix(snapshotSpoolPattern, "*"))
+	}
+}
+
+func validateInventoryMarker(image *baselineWALImage, meta *raftpb.SnapshotMetadata) error {
+	index, term := meta.GetIndex(), meta.GetTerm()
+	if index == 0 {
+		return nil
+	}
+	if term == 0 || term > image.hardState.GetTerm() {
+		return errors.New("snapshot term outside hard state")
+	}
+	if entry := image.entries[index]; entry != nil && entry.GetTerm() != term {
+		return errors.New("snapshot term differs from retained entry")
+	}
+	// Match the most recent WAL marker, as loadPersistedSnapshotMarker
+	// does, and check the route and enrollment fences before reporting it.
+	for _, marker := range slices.Backward(image.snapshots) {
+		if marker.GetIndex() == index && marker.GetTerm() == term {
+			if _, err := readSnapshotAddressUpdates(meta); err != nil {
+				return err
+			}
+			return validateWALSnapshotAddressUpdates(marker, meta)
+		}
+	}
+	return errors.New("snapshot marker missing")
 }
 
 // If the prefix was compacted and no committed change follows the

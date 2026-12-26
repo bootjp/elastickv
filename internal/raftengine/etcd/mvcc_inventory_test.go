@@ -12,6 +12,7 @@ import (
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -101,4 +102,34 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, image, 0o600))
 	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
 	require.Error(t, err)
+}
+
+func TestMVCCInventorySnapshotMarker(t *testing.T) {
+	for _, name := range []string{"zero term", "future term", "retained log term", "route fence"} {
+		t.Run(name, func(t *testing.T) {
+			o, _ := offlineBaselineFixture(t, true)
+			image, err := readActiveMVCCWAL(filepath.Join(o.DataDir, walDirName), "")
+			require.NoError(t, err)
+			snapshot, err := selectBaselineSnapshot(o.DataDir, image)
+			require.NoError(t, err)
+			base, err := digestMVCCWALBase(t.Context(), o.DataDir, image.metadata, snapshot)
+			require.NoError(t, err)
+			marker := image.snapshots[len(image.snapshots)-1]
+			meta := snapshot.GetMetadata()
+			require.Equal(t, marker.GetIndex(), meta.GetIndex())
+			switch name {
+			case "zero term":
+				meta.Term, marker.Term = proto.Uint64(0), proto.Uint64(0)
+			case "future term":
+				image.hardState.Term = proto.Uint64(meta.GetTerm() - 1)
+			case "retained log term":
+				meta.Term, marker.Term = proto.Uint64(5), proto.Uint64(5)
+			case "route fence":
+				tag := protowire.AppendTag(nil, snapshotAddressUpdatesTag, protowire.BytesType)
+				meta.ProtoReflect().SetUnknown(protowire.AppendBytes(tag, make([]byte, snapshotAddressUpdateBytes)))
+			}
+			_, err = inspectWALGeneration(t.Context(), image, snapshot, base)
+			require.Error(t, err)
+		})
+	}
 }

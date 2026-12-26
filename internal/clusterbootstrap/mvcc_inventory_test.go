@@ -248,3 +248,57 @@ func TestMVCCInventoryRejectsUnsafeCopies(t *testing.T) {
 		})
 	}
 }
+
+func TestMVCCInventoryPendingSnapshotPublication(t *testing.T) {
+	for _, mode := range []string{"backup alone", "backup beside replacement", "temporary payload", "broken snapshot", "staged snapshot", "spool", "corrupt backup"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := inventoryFixture(t, 2, "EKVPBBL2")
+			paths, err := filepath.Glob(filepath.Join(dir, "snap", "*.snap"))
+			require.NoError(t, err)
+			require.Len(t, paths, 1)
+			file := paths[0]
+			switch mode {
+			case "temporary payload":
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "fsm-snap"), 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "fsm-snap", "copy.fsm.tmp"), []byte(inventorySecret), 0o600))
+			case "staged snapshot":
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "snap", ".raft-snap-stage-test"), 0o700))
+			case "spool":
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "elastickv-etcd-snapshot-42"), []byte(inventorySecret), 0o600))
+			case "corrupt backup":
+				require.NoError(t, os.WriteFile(file+".normalize-backup", []byte(inventorySecret), 0o600))
+			case "broken snapshot":
+				require.NoError(t, os.WriteFile(file+".broken", []byte(inventorySecret), 0o600))
+			default:
+				body, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.NoError(t, os.Rename(file, file+".normalize-backup"))
+				if mode == "backup beside replacement" {
+					require.NoError(t, os.WriteFile(file, body, 0o600))
+				}
+			}
+			result := inspectInventoryCopy(t, dir)
+			require.Contains(t, result.Blockers, "pending_publication")
+			require.Nil(t, result.WAL, "startup can change the selected snapshot")
+			require.Nil(t, result.FSM)
+		})
+	}
+}
+
+func TestMVCCInventoryUnknownFileState(t *testing.T) {
+	for _, path := range []string{raftbootstrap.MarkerFile, "bootstrap-policy"} {
+		t.Run(path, func(t *testing.T) {
+			dir := inventoryFixture(t, 2, "")
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "encryption"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "encryption", "keys.json"), []byte(inventorySecret), 0o600))
+			if path == raftbootstrap.MarkerFile {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, path), []byte(inventorySecret), 0o600))
+			} else {
+				require.NoError(t, os.Mkdir(filepath.Join(dir, path), 0o700))
+			}
+			r := inspectInventoryCopy(t, dir)
+			require.NotEmpty(t, r.Blockers)
+			require.Nil(t, r.Files)
+		})
+	}
+}

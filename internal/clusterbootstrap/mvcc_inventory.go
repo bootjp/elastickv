@@ -84,7 +84,7 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 		r.block("invalid_group_tree")
 		return
 	}
-	if !r.inspectInventoryFiles(dir) {
+	if !r.inspectInventoryFiles(dir) || len(r.Files.Pending) > 0 {
 		return
 	}
 	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, index uint64) (string, error) {
@@ -98,21 +98,31 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 		}
 		return store.InspectMVCCSnapshot(ctx, reader, index)
 	})
+	if errors.Is(err, etcd.ErrOfflineMVCCSnapshotPending) {
+		r.Files.Pending = append(r.Files.Pending, "snapshot")
+		r.block("pending_publication")
+		return
+	}
 	if err != nil {
 		r.block("invalid_raft_generation")
 		return
 	}
 	r.WAL = wal
 	r.checkRaft()
-	if !r.Files.Declared || len(r.Files.Pending) > 0 {
+	if !r.Files.Declared {
 		return
 	}
-	err = withInventoryData(ctx, dir, func(db *pebble.DB) error {
+	r.readInventoryFSM(ctx, dir)
+}
+
+func (r *MVCCInventory) readInventoryFSM(ctx context.Context, dir string) {
+	err := withInventoryData(ctx, dir, func(db *pebble.DB) error {
 		var readErr error
-		r.FSM, readErr = store.InspectOfflineMVCC(ctx, filepath.Join(dir, BootstrapOfflineDataPath), db, wal.Commit)
+		r.FSM, readErr = store.InspectOfflineMVCC(ctx, filepath.Join(dir, BootstrapOfflineDataPath), db, r.WAL.Commit)
 		return errors.WithStack(readErr)
 	})
 	if err != nil {
+		r.FSM = nil
 		r.block("fsm_unverified")
 		return
 	}
@@ -121,7 +131,6 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 
 func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 	files := &MVCCInventoryFiles{Pending: []string{}}
-	r.Files = files
 	engine := filepath.Join(dir, raftbootstrap.MarkerFile)
 	info, err := os.Lstat(engine)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 128 {
@@ -138,6 +147,7 @@ func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 	if !r.inspectKnownPaths(dir, files) {
 		return false
 	}
+	r.Files = files
 	r.checkFiles(files)
 	return true
 }

@@ -177,7 +177,10 @@ func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64)
 		}
 	}
 	h.UnfinishedMigration, err = s.offlineMigrationPending(ctx)
-	return h, err
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error) {
