@@ -9,7 +9,7 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-var _ s3keys.ChunkBlobSweepStore = (*S3Server)(nil)
+var _ s3keys.ChunkBlobPinSweepStore = (*S3Server)(nil)
 var _ s3keys.ChunkBlobOrphanStore = (*S3Server)(nil)
 
 func (s *S3Server) ScanGCQueue(ctx context.Context, startKey, endKey []byte, limit int) ([]s3keys.ChunkBlobGCQueueEntry, []byte, error) {
@@ -43,17 +43,56 @@ func (s *S3Server) ScanGCQueue(ctx context.Context, startKey, endKey []byte, lim
 }
 
 func (s *S3Server) ReadChunkRefRC(ctx context.Context, sha [32]byte) ([]byte, bool, error) {
-	readTimestamp, err := s.beginTxnReadTimestamp(ctx, "s3 gc: read reference count")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 gc: read reference count")
 	if err != nil {
 		return nil, false, err
 	}
-	readPin := s.pinReadTS(readTimestamp.Timestamp())
-	defer readPin.Release()
-	raw, err := requestGetAt(ctx, s.store, s3keys.ChunkRefRCKey(sha), readTimestamp.Timestamp())
+	defer request.Close()
+	return s.readChunkRefRCAt(request.Context(), sha, snapshot)
+}
+
+func (s *S3Server) readChunkRefRCAt(ctx context.Context, sha [32]byte, snapshot kv.ReadSnapshot) ([]byte, bool, error) {
+	raw, err := s.s3BlobGet(ctx, snapshot, s3keys.ChunkRefRCKey(sha))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, false, nil
 	}
 	return raw, err == nil, errors.WithStack(err)
+}
+
+// Check the ticket before trusting a zero count. A shard can apply a
+// publication below the global watermark between the two reads. Once
+// its pin is gone, read the count on the published side of that handoff.
+func (s *S3Server) ReadOrphanReference(ctx context.Context, sha [32]byte) (s3keys.ChunkBlobOrphanReference, error) {
+	var ref s3keys.ChunkBlobOrphanReference
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 gc: orphan reference")
+	if err != nil {
+		return ref, err
+	}
+	defer request.Close()
+	ctx = request.Context()
+	// A positive (or malformed) count already protects the payload.
+	// Keep this common case to one point read, with no prefix scan.
+	ref.Value, ref.Found, err = s.readChunkRefRCAt(ctx, sha, snapshot)
+	if err != nil {
+		return ref, err
+	}
+	if ref.Found {
+		if rc, ok := s3keys.DecodeChunkRefRC(ref.Value); !ok || rc.Count != 0 {
+			return ref, nil
+		}
+	}
+	ref.Pinned, err = s3BlobWriterPresent(request, snapshot, sha)
+	if err != nil || ref.Pinned {
+		return ref, err
+	}
+	ref.Value, ref.Found, err = s.readChunkRefRCAt(ctx, sha, snapshot)
+	return ref, err
+}
+
+func s3BlobWriterPresent(request *kv.ReadRequest, snapshot kv.ReadSnapshot, sha [32]byte) (bool, error) {
+	prefix := s3keys.ChunkBlobPinScanPrefix(sha)
+	rows, err := request.Scan(request.Context(), snapshot, prefix, prefixScanEnd(prefix), 1)
+	return len(rows) != 0, errors.WithStack(err)
 }
 
 func (s *S3Server) GCQueueEntryExists(ctx context.Context, sha [32]byte) (bool, error) {
@@ -105,15 +144,27 @@ func (s *S3Server) ClearGCQueueMetadata(ctx context.Context, entry s3keys.ChunkB
 }
 
 func (s *S3Server) mutateGCQueueEntry(ctx context.Context, entry s3keys.ChunkBlobGCQueueEntry, mode s3GCQueueMutation) error {
-	readTimestamp, err := s.beginTxnReadTimestamp(ctx, "s3 gc: mutate queue")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 gc: mutate queue")
 	if err != nil {
 		return err
 	}
-	readPin := s.pinReadTS(readTimestamp.Timestamp())
-	defer readPin.Release()
+	defer request.Close()
+	ctx = request.Context()
+	readTimestamp := snapshot.TransactionTimestamp()
+	// As in ReadOrphanReference, check the pin before RC. A later writer
+	// must re-anchor the bytes, so the conditional unlink will fail.
+	if mode == s3GCDeleteIfUnreferenced {
+		pinned, err := s3BlobWriterPresent(request, snapshot, entry.ContentSHA256)
+		if err != nil {
+			return err
+		}
+		if pinned {
+			return s3keys.ErrQueueEntryChanged
+		}
+	}
 	queueKey := s3keys.ChunkBlobGCQueueKey(entry.CommitTS, entry.ContentSHA256)
 	rcKey := s3keys.ChunkRefRCKey(entry.ContentSHA256)
-	rc, rcFound, err := s.readGCQueueStateAt(ctx, queueKey, rcKey, readTimestamp.Timestamp())
+	rc, rcFound, err := s.readGCQueueStateAt(ctx, queueKey, rcKey, snapshot)
 	if err != nil {
 		return err
 	}
@@ -136,8 +187,8 @@ func (s *S3Server) mutateGCQueueEntry(ctx context.Context, entry s3keys.ChunkBlo
 	return errors.WithStack(err)
 }
 
-func (s *S3Server) readGCQueueStateAt(ctx context.Context, queueKey, rcKey []byte, readTS uint64) (s3keys.ChunkRefRC, bool, error) {
-	value, err := requestGetAt(ctx, s.store, queueKey, readTS)
+func (s *S3Server) readGCQueueStateAt(ctx context.Context, queueKey, rcKey []byte, snapshot kv.ReadSnapshot) (s3keys.ChunkRefRC, bool, error) {
+	value, err := s.s3BlobGet(ctx, snapshot, queueKey)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return s3keys.ChunkRefRC{}, false, s3keys.ErrQueueEntryChanged
 	}
@@ -147,7 +198,7 @@ func (s *S3Server) readGCQueueStateAt(ctx context.Context, queueKey, rcKey []byt
 	if len(value) != 0 {
 		return s3keys.ChunkRefRC{}, false, errors.New("s3 gc: malformed queue entry")
 	}
-	raw, err := requestGetAt(ctx, s.store, rcKey, readTS)
+	raw, err := s.s3BlobGet(ctx, snapshot, rcKey)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return s3keys.ChunkRefRC{}, false, nil
 	}
