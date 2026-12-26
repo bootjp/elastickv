@@ -291,7 +291,11 @@ func (s *pebbleStore) externalSnapshotRequiresStorageEncryption() bool {
 	if s.storageEnvelopeActive != nil {
 		return s.storageEnvelopeActive()
 	}
-	return s.cipher != nil
+	if s.cipher == nil || s.activeStorageKeyID == nil {
+		return false
+	}
+	_, active := s.activeStorageKeyID()
+	return active
 }
 
 func isKnownPlaintextCatalogRecord(rawKey, value []byte) bool {

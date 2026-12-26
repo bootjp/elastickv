@@ -93,9 +93,12 @@ func TestExternalSnapshotRejectsCleartextRowsAfterStorageCutover(t *testing.T) {
 	require.NoError(t, source.PutAt(t.Context(), []byte("imported"), []byte("value"), 20, 0))
 	for _, format := range []string{"native", "mvcc"} {
 		t.Run(format, func(t *testing.T) {
-			destination := newEncryptedStoreFixture(t, 7).mvcc
-			require.NoError(t, destination.PutAt(t.Context(), []byte("sentinel"), []byte("unchanged"), 10, 0))
 			raw := externalTestFormat(t, source, format)
+			active := false
+			destination := newToggleableEncryptedStore(t, 7, &active)
+			require.NoError(t, externalTestRestore(t, destination, raw), "no storage key is active before cutover")
+			active = true
+			require.NoError(t, destination.PutAt(t.Context(), []byte("sentinel"), []byte("unchanged"), 10, 0))
 			require.ErrorContains(t, externalTestRestore(t, destination, raw), "cleartext row in a storage-encrypted external restore")
 			value, err := destination.GetAt(t.Context(), []byte("sentinel"), 20)
 			require.NoError(t, err)

@@ -21,6 +21,8 @@ import (
 const mvccProtectedMigrationProofFile = "ELASTICKV-MVCC-PROTECTED-MIGRATION"
 const maxMVCCProtectedMigrationProof = 64 << 10
 
+var errProtectedMVCCProofAbsent = errors.New("protected MVCC proof is absent")
+
 type ProtectedMVCCMigrationScope struct {
 	Identity         raftbootstrap.Identity
 	Replica          uint64
@@ -130,6 +132,9 @@ func (s *pebbleStore) readProtectedMVCCProofFile(dir string, cut MVCCStartupCut)
 
 func readProtectedMVCCProofBytes(path string) ([]byte, error) {
 	info, err := atomicdir.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errors.WithStack(errors.Mark(err, errProtectedMVCCProofAbsent))
+	}
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -138,7 +143,7 @@ func readProtectedMVCCProofBytes(path string) ([]byte, error) {
 	}
 	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
-		return nil, errors.WithStack(errors.Newf("open existing protected MVCC proof: %v", err))
+		return nil, errors.Wrap(err, "open existing protected MVCC proof")
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxMVCCProtectedMigrationProof+1))
 	if err := errors.Join(err, file.Close()); err != nil {
@@ -294,7 +299,7 @@ func (s *pebbleStore) reuseOrSignProtectedV2Proof(cut MVCCStartupCut, evidence m
 		}
 		return raw, nil
 	}
-	if !unenrolled || !errors.Is(err, os.ErrNotExist) {
+	if !unenrolled || !errors.Is(err, errProtectedMVCCProofAbsent) {
 		return nil, err
 	}
 	return s.signProtectedV2Proof(cut, evidence)
