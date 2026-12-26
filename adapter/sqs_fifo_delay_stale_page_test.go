@@ -34,7 +34,7 @@ func testFifoDelayStalePage(t *testing.T, partitions uint32, action string) {
 		messages, err := srv.scanAndDeliverOnce(t.Context(), fifoDelayTestQueue, sqsReceiveOptions{Max: 1, VisibilityTimeout: 60})
 		require.NoError(t, err)
 		require.Len(t, messages, 1)
-		handle, err = decodeClientReceiptHandle(delayNativeString(t, messages[0], "ReceiptHandle"))
+		handle, err = decodeClientReceiptHandle(messages[0].ReceiptHandle)
 		require.NoError(t, err)
 		sendDelayTestMessage(t, srv, "B", "g")
 	}
@@ -95,9 +95,9 @@ func testFifoDelayStalePage(t *testing.T, partitions uint32, action string) {
 	require.NoError(t, err)
 	require.Len(t, messages, 1, "the current queue must remain usable after rejecting the stale page")
 	if action == "delete_message" {
-		require.Equal(t, "B", messages[0]["Body"])
+		require.Equal(t, "B", messages[0].Body)
 	} else {
-		require.Equal(t, freshID, messages[0]["MessageId"])
+		require.Equal(t, freshID, messages[0].MessageID)
 	}
 }
 
