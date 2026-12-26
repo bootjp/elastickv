@@ -37,6 +37,9 @@ func (f *kvFSM) RedisFenceGCProtocolVersion() uint32 {
 		return 0
 	}
 	if f.NativeGroupIdentity() != (raftbootstrap.Identity{}) {
+		if _, ok := f.store.(protectedRedisFenceGCStore); ok {
+			return raftengine.ProtectedRedisFenceGCProtocolVersion
+		}
 		if _, ok := f.store.(redisFenceFloorWriter); ok {
 			return raftengine.V4RedisFenceFloorProtocolVersion
 		}

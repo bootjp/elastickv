@@ -437,5 +437,5 @@ func (s *pebbleStore) stageLegacyRedisFence(scope *raftEntryScope,
 	if err != nil || verdict != LegacyRedisFenceEligible {
 		return false, err
 	}
-	return s.writeRedisFenceGCTombstone(scope.batch, physicalKey)
+	return writeRedisFenceGCTombstone(scope.batch, physicalKey, []byte(redisFenceGCTombstoneValue))
 }
