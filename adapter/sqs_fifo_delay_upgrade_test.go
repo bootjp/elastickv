@@ -60,7 +60,7 @@ func TestSQSFIFODelayUpgradesExistingUnindexedRecords(t *testing.T) {
 			messages, err := srv.scanAndDeliverOnce(ctx, meta.Name, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 			require.NoError(t, err)
 			require.Len(t, messages, 1)
-			require.Equal(t, id, messages[0]["MessageId"])
+			require.Equal(t, id, messages[0].MessageID)
 		})
 	}
 }
@@ -105,7 +105,7 @@ func TestSQSFIFODelayEncryptedReopen(t *testing.T) {
 	messages, err := srv.scanAndDeliverOnce(context.Background(), fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, ids[0], messages[0]["MessageId"])
+	require.Equal(t, ids[0], messages[0].MessageID)
 }
 
 type fifoDelayRoutedStore struct {
@@ -169,8 +169,7 @@ func TestSQSFIFODelayUsesPartitionGroupForBackfillAndHead(t *testing.T) {
 	require.GreaterOrEqual(t, routed.scans, 12, "backfill, visibility and group-order lookups must all use group-aware scans")
 	require.GreaterOrEqual(t, routed.gets, 8)
 	for _, message := range messages {
-		id, ok := message["MessageId"].(string)
-		require.True(t, ok)
+		id := message.MessageID
 		require.NotEmpty(t, id)
 	}
 }

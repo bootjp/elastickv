@@ -880,7 +880,17 @@ func (s *SQSServer) loadReceiveQueueMeta(ctx context.Context, queueName string) 
 	return s.loadQueueMetaAt(ctx, queueName, ts)
 }
 
-func (s *SQSServer) receiveMessageCore(ctx context.Context, queueName string, in sqsReceiveMessageInput) ([]map[string]any, error) {
+type sqsReceivedMessage struct {
+	MessageID              string                              `json:"MessageId"`
+	ReceiptHandle          string                              `json:"ReceiptHandle"`
+	Body                   string                              `json:"Body"`
+	MD5OfBody              string                              `json:"MD5OfBody"`
+	Attributes             map[string]string                   `json:"Attributes"`
+	MessageAttributes      map[string]sqsMessageAttributeValue `json:"MessageAttributes,omitempty"`
+	MD5OfMessageAttributes string                              `json:"MD5OfMessageAttributes,omitempty"`
+}
+
+func (s *SQSServer) receiveMessageCore(ctx context.Context, queueName string, in sqsReceiveMessageInput) ([]*sqsReceivedMessage, error) {
 	started := time.Now().UnixMilli()
 	throttleEpoch := s.throttle.queueEpoch(queueName)
 	meta, exists, err := s.loadReceiveQueueMeta(ctx, queueName)
@@ -962,7 +972,7 @@ func resolveReceiveWaitSeconds(requested *int64, queueDefault int64) (int64, err
 // a DeleteQueue / PurgeQueue that commits during a long wait is
 // observed on the very next scan — otherwise we'd keep scanning
 // orphan keys under the old generation.
-func (s *SQSServer) longPollReceive(ctx context.Context, queueName string, opts sqsReceiveOptions) ([]map[string]any, error) {
+func (s *SQSServer) longPollReceive(ctx context.Context, queueName string, opts sqsReceiveOptions) ([]*sqsReceivedMessage, error) {
 	delivered, err := s.scanAndDeliverOnce(ctx, queueName, opts)
 	if err != nil {
 		return nil, err
@@ -1007,7 +1017,7 @@ func (s *SQSServer) longPollReceive(ctx context.Context, queueName string, opts 
 // opts.Max is reached, the index is drained, or the wall-clock budget
 // elapses prevents false-empty returns under poison-message backlogs
 // or hot-FIFO-group fan-in.
-func (s *SQSServer) scanAndDeliverOnce(ctx context.Context, queueName string, opts sqsReceiveOptions) ([]map[string]any, error) {
+func (s *SQSServer) scanAndDeliverOnce(ctx context.Context, queueName string, opts sqsReceiveOptions) ([]*sqsReceivedMessage, error) {
 	readRequest := s.newReadRequest(ctx)
 	defer readRequest.Close()
 	ctx = readRequest.Context()
@@ -1030,7 +1040,7 @@ func (s *SQSServer) scanAndDeliverOnce(ctx context.Context, queueName string, op
 		pageSize = sqsVisScanPageLimit
 	}
 	deadline := time.Now().Add(sqsVisScanWallClockBudget)
-	delivered := make([]map[string]any, 0, opts.Max)
+	delivered := make([]*sqsReceivedMessage, 0, opts.Max)
 	// Per-partition fanout. effectivePartitionCount returns 1 on
 	// legacy / non-partitioned queues (and on perQueue throughput
 	// mode, where every group hashes to partition 0 — see
@@ -1112,13 +1122,13 @@ func (s *SQSServer) dropReceiveFanoutCounter(queueName string) {
 // once with partition=0 and the bounds come from
 // sqsMsgVisScanBoundsDispatch's legacy branch — byte-identical to
 // the pre-fanout scanAndDeliverOnce body.
-func (s *SQSServer) scanAndDeliverPartition(ctx context.Context, queueName string, meta *sqsQueueMeta, partition uint32, readTS uint64, deadline time.Time, pageSize int, opts sqsReceiveOptions) ([]map[string]any, error) {
+func (s *SQSServer) scanAndDeliverPartition(ctx context.Context, queueName string, meta *sqsQueueMeta, partition uint32, readTS uint64, deadline time.Time, pageSize int, opts sqsReceiveOptions) ([]*sqsReceivedMessage, error) {
 	if err := checkFifoDelayReady(meta); err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
 	start, end := sqsMsgVisScanBoundsDispatch(meta, queueName, partition, meta.Generation, now)
-	delivered := make([]map[string]any, 0, opts.Max)
+	delivered := make([]*sqsReceivedMessage, 0, opts.Max)
 	var fifoState sqsFifoReceiveState
 	for len(delivered) < opts.Max {
 		if time.Now().After(deadline) {
@@ -1341,7 +1351,7 @@ func (s *SQSServer) rotateMessagesForDelivery(
 	readTS uint64,
 	opts sqsReceiveOptions,
 	fifoState *sqsFifoReceiveState,
-) ([]map[string]any, error) {
+) ([]*sqsReceivedMessage, error) {
 	// Parse RedrivePolicy once per receive call rather than per
 	// candidate. The struct only changes via SetQueueAttributes /
 	// CreateQueue, so cross-candidate caching is safe.
@@ -1351,7 +1361,7 @@ func (s *SQSServer) rotateMessagesForDelivery(
 			redrive = p
 		}
 	}
-	delivered := make([]map[string]any, 0, opts.Max)
+	delivered := make([]*sqsReceivedMessage, 0, opts.Max)
 	for _, cand := range candidates {
 		if len(delivered) >= opts.Max {
 			break
@@ -1389,7 +1399,7 @@ func (s *SQSServer) tryDeliverCandidate(
 	opts sqsReceiveOptions,
 	redrive *parsedRedrivePolicy,
 	fifoState *sqsFifoReceiveState,
-) (map[string]any, bool, error) {
+) (*sqsReceivedMessage, bool, error) {
 	gen := meta.Generation
 	rec, dataKey, skip, err := s.loadCandidateRecord(ctx, queueName, meta, gen, cand, readTS)
 	if skip || err != nil {
@@ -1421,7 +1431,7 @@ func (s *SQSServer) discardBeforeReceive(ctx context.Context, queueName string, 
 	return true, moved, nil
 }
 
-func (s *SQSServer) tryDeliverFifoCandidate(ctx context.Context, queueName string, meta *sqsQueueMeta, cand sqsMsgCandidate, dataKey []byte, rec *sqsMessageRecord, readTS uint64, opts sqsReceiveOptions, redrive *parsedRedrivePolicy, fifoState *sqsFifoReceiveState) (map[string]any, bool, error) {
+func (s *SQSServer) tryDeliverFifoCandidate(ctx context.Context, queueName string, meta *sqsQueueMeta, cand sqsMsgCandidate, dataKey []byte, rec *sqsMessageRecord, readTS uint64, opts sqsReceiveOptions, redrive *parsedRedrivePolicy, fifoState *sqsFifoReceiveState) (*sqsReceivedMessage, bool, error) {
 	if _, attempted := fifoState.attempted[rec.MessageGroupId]; attempted {
 		return nil, true, nil
 	}
@@ -1466,7 +1476,7 @@ func (s *SQSServer) handleRetentionExpiry(ctx context.Context, queueName string,
 // the candidate carries a MessageGroupId the transaction also
 // installs (or refreshes) the per-group lock so a later message in
 // the same group cannot overtake it on the next receive.
-func (s *SQSServer) commitReceiveRotation(ctx context.Context, queueName string, meta *sqsQueueMeta, cand sqsMsgCandidate, dataKey []byte, rec *sqsMessageRecord, readTS uint64, opts sqsReceiveOptions, lockKey []byte, lockState fifoCandidateLockState) (map[string]any, bool, error) {
+func (s *SQSServer) commitReceiveRotation(ctx context.Context, queueName string, meta *sqsQueueMeta, cand sqsMsgCandidate, dataKey []byte, rec *sqsMessageRecord, readTS uint64, opts sqsReceiveOptions, lockKey []byte, lockState fifoCandidateLockState) (*sqsReceivedMessage, bool, error) {
 	gen := meta.Generation
 	newToken, err := newReceiptToken()
 	if err != nil {
@@ -1504,16 +1514,12 @@ func (s *SQSServer) commitReceiveRotation(ctx context.Context, queueName string,
 		return nil, false, err
 	}
 	sysAttrs := buildReceiveSysAttributes(rec)
-	resp := map[string]any{
-		sqsFieldMessageID: cand.messageID,
-		"ReceiptHandle":   handle,
-		"Body":            string(rec.Body),
-		"MD5OfBody":       rec.MD5OfBody,
-		"Attributes":      sysAttrs,
+	resp := &sqsReceivedMessage{
+		MessageID: cand.messageID, ReceiptHandle: handle, Body: string(rec.Body), MD5OfBody: rec.MD5OfBody, Attributes: sysAttrs,
 	}
 	if filtered := selectMessageAttributes(rec.MessageAttributes, opts.MessageAttributeNames); len(filtered) > 0 {
-		resp["MessageAttributes"] = filtered
-		resp["MD5OfMessageAttributes"] = md5OfAttributesHex(filtered)
+		resp.MessageAttributes = filtered
+		resp.MD5OfMessageAttributes = md5OfAttributesHex(filtered)
 	}
 	return resp, false, nil
 }
