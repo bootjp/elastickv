@@ -1,7 +1,6 @@
 package etcd
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,79 +13,107 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type restartByteCounter struct {
-	io.ReaderAt
+type restartOpenObserver struct {
+	recordingObs
 	total int64
 }
 
-func (r *restartByteCounter) ReadAt(p []byte, off int64) (int, error) {
-	n, err := r.ReaderAt.ReadAt(p, off)
-	r.total += int64(n)
-	return n, err
+func (o *restartOpenObserver) SnapshotHeaderBytesRead(n int64) {
+	o.total += n
 }
 
-// BenchmarkFSMRestart2GiB reopens Pebble and the Raft disk state for each
-// iteration. It does not evict the OS page cache. Count logical .fsm bytes
-// separately through the same verifier, without timing the instrumentation.
+type restartFixture struct {
+	db, dir, fsmDir string
+	size            int64
+}
+
+func newRestartFixture(t testing.TB, sizeMiB int) restartFixture {
+	t.Helper()
+	dir, db := t.TempDir(), t.TempDir()
+	st, err := store.NewPebbleStore(db)
+	require.NoError(t, err)
+	value := make([]byte, 1<<20)
+	for i := range sizeMiB {
+		require.NoError(t, st.PutAt(t.Context(), []byte(strconv.Itoa(i)), value, 10, 0))
+	}
+	writer, ok := st.(raftengine.AppliedIndexWriter)
+	require.True(t, ok)
+	require.NoError(t, writer.SetDurableAppliedIndex(1))
+	cfg := OpenConfig{DataDir: dir, GroupID: 7, Bootstrap: true, StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC())}
+	disk, err := openDiskState(cfg, []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}})
+	require.NoError(t, err)
+	require.NoError(t, disk.Persist.Close())
+	require.NoError(t, st.Close())
+	fsmDir := filepath.Join(dir, fsmSnapDirName)
+	info, err := os.Stat(fsmSnapPath(fsmDir, 1))
+	require.NoError(t, err)
+	require.Greater(t, info.Size(), int64(sizeMiB)<<20)
+	return restartFixture{db: db, dir: dir, fsmDir: fsmDir, size: info.Size()}
+}
+
+func (f restartFixture) open(t testing.TB, observer *restartOpenObserver) (time.Duration, func()) {
+	t.Helper()
+	current, err := store.NewPebbleStore(f.db)
+	require.NoError(t, err)
+	fsm := kv.NewKvFSMWithHLC(current, kv.NewHLC())
+	cfg := OpenConfig{DataDir: f.dir, GroupID: 7, StateMachine: fsm, ColdStartObserver: observer}
+	start := time.Now()
+	disk, err := openDiskState(cfg, nil)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	return elapsed, func() {
+		require.Equal(t, uint64(1), disk.EffectiveApplied)
+		require.NoError(t, disk.Persist.Close())
+		require.NoError(t, current.Close())
+	}
+}
+
+func TestFSMRestartMeasuredReads(t *testing.T) {
+	t.Parallel()
+	f := newRestartFixture(t, 2)
+	observer := &restartOpenObserver{}
+	var want int64
+	for i, missing := range []bool{false, false, true, false, true} {
+		if missing {
+			require.NoError(t, os.Remove(filepath.Join(f.fsmDir, restartHeaderFile)))
+			want += f.size
+		} else {
+			want += restartPrefixLimit + fsmFooterSize
+		}
+		_, closeState := f.open(t, observer)
+		closeState()
+		require.Len(t, observer.skipped, i+1)
+		require.Equal(t, want, observer.total)
+	}
+}
+
+// BenchmarkFSMRestart2GiB reopens Pebble and Raft on every iteration
+// without evicting the OS page cache. Measure the logical .fsm reads
+// performed by the skip path during those same opens.
 func BenchmarkFSMRestart2GiB(b *testing.B) {
 	if testing.Short() {
 		b.Skip("requires a 2 GiB snapshot")
 	}
-	dir, db := b.TempDir(), b.TempDir()
-	st, err := store.NewPebbleStore(db)
-	require.NoError(b, err)
-	value := make([]byte, 1<<20)
-	for i := range 2048 {
-		require.NoError(b, st.PutAt(b.Context(), []byte(strconv.Itoa(i)), value, 10, 0))
-	}
-	writer, ok := st.(raftengine.AppliedIndexWriter)
-	require.True(b, ok)
-	require.NoError(b, writer.SetDurableAppliedIndex(1))
-	cfg := OpenConfig{DataDir: dir, GroupID: 7, Bootstrap: true, StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC())}
-	disk, err := openDiskState(cfg, []Peer{{NodeID: 1, ID: "n1", Address: "127.0.0.1:7001"}})
-	require.NoError(b, err)
-	require.NoError(b, disk.Persist.Close())
-	require.NoError(b, st.Close())
-	key, err := restartKey(cfg.GroupID, &disk.LocalSnap)
-	require.NoError(b, err)
-	fsmDir := filepath.Join(dir, fsmSnapDirName)
-	file, err := os.Open(fsmSnapPath(fsmDir, 1))
-	require.NoError(b, err)
-	defer file.Close()
-	info, err := file.Stat()
-	require.NoError(b, err)
-	require.Greater(b, info.Size(), int64(2<<30))
-
+	f := newRestartFixture(b, 2048)
 	for _, mode := range []string{"cached", "missing"} {
 		b.Run(mode, func(b *testing.B) {
-			counter := &restartByteCounter{ReaderAt: file}
+			observer := &restartOpenObserver{}
 			var raftOpen time.Duration
 			for b.Loop() {
-				// Each open refreshes a missing record. Leave it in place
-				// for the next iteration, including a new -count run.
 				b.StopTimer()
 				if mode == "missing" {
-					require.NoError(b, os.Remove(filepath.Join(fsmDir, restartHeaderFile)))
-				}
-				if counter.total == 0 {
-					_, err := key.verify(counter, info.Size(), fsmDir, restartCheckHeader)
-					require.NoError(b, err)
+					require.NoError(b, os.Remove(filepath.Join(f.fsmDir, restartHeaderFile)))
 				}
 				b.StartTimer()
-				current, err := store.NewPebbleStore(db)
-				require.NoError(b, err)
-				fsm := kv.NewKvFSMWithHLC(current, kv.NewHLC())
-				start := time.Now()
-				disk, err := openDiskState(OpenConfig{DataDir: dir, GroupID: cfg.GroupID, StateMachine: fsm}, nil)
-				require.NoError(b, err)
-				raftOpen += time.Since(start)
+				elapsed, closeState := f.open(b, observer)
+				raftOpen += elapsed
 				b.StopTimer()
-				require.Equal(b, uint64(1), disk.EffectiveApplied)
-				require.NoError(b, disk.Persist.Close())
-				require.NoError(b, current.Close())
+				closeState()
 				b.StartTimer()
 			}
-			b.ReportMetric(float64(counter.total), "fsm-B/op")
+			require.Len(b, observer.skipped, b.N)
+			require.Positive(b, observer.total)
+			b.ReportMetric(float64(observer.total)/float64(b.N), "fsm-B/op")
 			b.ReportMetric(float64(raftOpen.Nanoseconds())/float64(b.N), "raft-open-ns/op")
 		})
 	}

@@ -108,7 +108,27 @@ const (
 	restartRefreshHeader
 )
 
+type restartByteCounter struct {
+	io.ReaderAt
+	total int64
+}
+
+func (r *restartByteCounter) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	r.total += int64(n)
+	if errors.Is(err, io.EOF) {
+		return n, io.EOF
+	}
+	return n, errors.WithStack(err)
+}
+
 func (k restartHeaderKey) read(dir string, mode restartReadMode) ([]byte, error) {
+	return k.readObserved(dir, mode, nil)
+}
+
+// Cold-start observers may opt into the number of logical .fsm bytes
+// actually read for a skipped restore, including a cache miss's CRC pass.
+func (k restartHeaderKey) readObserved(dir string, mode restartReadMode, obs raftengine.ColdStartObserver) ([]byte, error) {
 	path := fsmSnapPath(dir, k.token.Index)
 	file, err := os.Open(path)
 	if err != nil {
@@ -119,7 +139,13 @@ func (k restartHeaderKey) read(dir string, mode restartReadMode) ([]byte, error)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return k.verify(file, info.Size(), dir, mode)
+	var reader io.ReaderAt = file
+	if observer, ok := obs.(interface{ SnapshotHeaderBytesRead(int64) }); ok {
+		counter := &restartByteCounter{ReaderAt: file}
+		defer func() { observer.SnapshotHeaderBytesRead(counter.total) }()
+		reader = counter
+	}
+	return k.verify(reader, info.Size(), dir, mode)
 }
 
 // Check the descriptor and read only the bounded prefix when the local
@@ -162,12 +188,12 @@ func (k restartHeaderKey) verifyBody(r io.ReaderAt, size int64, prefix []byte) e
 	return nil
 }
 
-func (k restartHeaderKey) restoreHeader(fsm StateMachine, dir string) error {
+func (k restartHeaderKey) restoreHeader(fsm StateMachine, dir string, obs raftengine.ColdStartObserver) error {
 	setter, ok := fsm.(interface{ RestoreSnapshotHeader(io.Reader) error })
 	if !ok {
 		return applyHeaderStateOnSkip(fsm, fsmSnapPath(dir, k.token.Index), k.token.CRC32C)
 	}
-	prefix, err := k.read(dir, restartRefreshHeader)
+	prefix, err := k.readObserved(dir, restartRefreshHeader, obs)
 	if err != nil {
 		return err
 	}

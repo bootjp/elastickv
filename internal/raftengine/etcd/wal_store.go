@@ -791,7 +791,7 @@ func restoreSnapshotStateFromToken(fsm StateMachine, snapshot raftpb.Snapshot, r
 	decision, have := decideSkipOutcome(fsm, tok.Index, replayTarget)
 	snapPath := fsmSnapPath(fsmSnapDir, tok.Index)
 	if decision == coldStartSkip {
-		if err := key.restoreHeader(fsm, fsmSnapDir); err != nil {
+		if err := key.restoreHeader(fsm, fsmSnapDir, obs); err != nil {
 			return 0, err
 		}
 		reportColdStart(obs, logger, decision, tok.Index, replayTarget, have)
