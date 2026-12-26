@@ -132,20 +132,35 @@ func (s pipelineInlineSnapshot) WriteTo(w io.Writer) (int64, error) {
 
 func (pipelineInlineSnapshot) Close() error { return nil }
 
+func (n *pipelineSnapshotNormalization) verifyToken() error {
+	key, err := restartKey(n.env.groupID, n.snapshot)
+	if err != nil {
+		return err
+	}
+	if key.token.Index != n.index {
+		return errors.WithStack(ErrFSMSnapshotTokenInvalid)
+	}
+	// A recovered token describes the already selected local snapshot.
+	// A received body must pass full verification before installation.
+	if n.recovered {
+		n.files.mu.Lock()
+		defer n.files.mu.Unlock()
+		_, err := key.read(n.env.fsmSnapDir, false)
+		return err
+	}
+	reader, err := n.files.openReceived(n.env, n.index, key.token.CRC32C)
+	if err != nil {
+		return err
+	}
+	return errors.WithStack(reader.Close())
+}
+
 func writePipelineNormalizedSnapshot(n *pipelineSnapshotNormalization) error {
 	if n.env.fsmSnapDir == "" {
 		return errors.Wrap(errInvalidStorageWork, "snapshot normalization requires a data directory")
 	}
 	if isSnapshotToken(n.snapshot.Data) {
-		token, err := decodeSnapshotToken(n.snapshot.Data)
-		if err != nil {
-			return err
-		}
-		reader, err := n.files.openReceived(n.env, token.Index, token.CRC32C)
-		if err != nil {
-			return err
-		}
-		return errors.WithStack(reader.Close())
+		return n.verifyToken()
 	}
 	if !n.keepRecoverySource {
 		if err := n.files.prepare(n.env, n.index); err != nil {

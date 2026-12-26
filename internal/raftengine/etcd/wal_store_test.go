@@ -51,7 +51,7 @@ func TestRestoreSnapshotStateEmptySnapshot(t *testing.T) {
 	t.Parallel()
 	// An empty (zero-value) snapshot must be a no-op: FSM not touched.
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, raftpb.Snapshot{}, 0, "", nil, nil)
+	_, err := restoreSnapshotState(fsm, raftpb.Snapshot{}, 0, "", 0, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, fsm.restored)
 }
@@ -63,7 +63,7 @@ func TestRestoreSnapshotStateNilData(t *testing.T) {
 		Metadata: testSnapshotMetadata(5, 1, nil),
 	}
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), "", nil, nil)
+	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), "", 0, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, fsm.restored)
 }
@@ -75,7 +75,7 @@ func TestRestoreSnapshotStateNilFSM(t *testing.T) {
 		Data:     []byte("some payload"),
 		Metadata: testSnapshotMetadata(1, 1, nil),
 	}
-	_, err := restoreSnapshotState(nil, snap, snap.GetMetadata().GetIndex(), "", nil, nil)
+	_, err := restoreSnapshotState(nil, snap, snap.GetMetadata().GetIndex(), "", 0, nil, nil)
 	require.NoError(t, err)
 }
 
@@ -90,7 +90,7 @@ func TestRestoreSnapshotStateLegacyFormat(t *testing.T) {
 	}
 
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), "", nil, nil)
+	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), "", 0, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, payload, fsm.restored)
 }
@@ -109,7 +109,7 @@ func TestRestoreSnapshotStateTokenFormat(t *testing.T) {
 	}
 
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, nil, nil)
+	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, payload, fsm.restored)
 }
@@ -127,7 +127,7 @@ func TestRestoreSnapshotStateTokenEmptyPayload(t *testing.T) {
 	}
 
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, nil, nil)
+	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []byte{}, fsm.restored)
 }
@@ -147,7 +147,7 @@ func TestRestoreSnapshotStateTokenCRCMismatch(t *testing.T) {
 	}
 
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, nil, nil)
+	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, nil, nil)
 	require.ErrorIs(t, err, ErrFSMSnapshotTokenCRC)
 	require.Nil(t, fsm.restored, "FSM must not be restored after CRC mismatch")
 }
@@ -165,7 +165,7 @@ func TestRestoreSnapshotStateTokenFileNotFound(t *testing.T) {
 	}
 
 	fsm := &dummyFSM{}
-	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, nil, nil)
+	_, err := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, nil, nil)
 	require.ErrorIs(t, err, ErrFSMSnapshotNotFound)
 	require.Nil(t, fsm.restored)
 }

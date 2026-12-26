@@ -134,7 +134,7 @@ func TestSkipGate_SkipsWhenFSMFreshEnough(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, appliedIdx, dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, appliedIdx, dir, 0, obs, nil)
 	require.NoError(t, gateErr)
 
 	require.Empty(t, fsm.bodyBytes, "skip path MUST NOT call fsm.Restore")
@@ -165,7 +165,7 @@ func TestSkipGate_ExecutesWhenFSMStale(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, obs, nil)
 	require.NoError(t, gateErr)
 
 	require.Equal(t, payload, fsm.bodyBytes, "executed path MUST call fsm.Restore with full payload")
@@ -197,7 +197,7 @@ func TestSkipGate_ReturnsEffectiveAppliedOnSkip(t *testing.T) {
 		Data:     encodeSnapshotToken(snapIndex, crc),
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
-	effective, err := restoreSnapshotState(fsm, snap, appliedIdx, dir, nil, nil)
+	effective, err := restoreSnapshotState(fsm, snap, appliedIdx, dir, 0, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, appliedIdx, effective,
 		"skip path MUST return the FSM's durable applied index so Engine.Open seeds e.applied above snapshot.Index")
@@ -210,7 +210,7 @@ func TestSkipGateRestoresSnapshotWhenFSMAheadOfRecoveredCommit(t *testing.T) {
 	fsm := &skipGateFSM{applied: 151, appliedPresent: true}
 	snapshot := raftTestSnapshot(100, 1, []uint64{1}, encodeSnapshotToken(100, crc))
 	observer := &recordingObs{}
-	effective, err := restoreSnapshotState(fsm, snapshot, 150, dir, observer, nil)
+	effective, err := restoreSnapshotState(fsm, snapshot, 150, dir, 0, observer, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), effective)
 	require.Equal(t, payload, fsm.bodyBytes)
@@ -238,7 +238,7 @@ func TestSkipGate_EmitsAfterSuccess(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, err := restoreSnapshotState(fsm, snap, snapIndex+50, dir, obs, nil)
+	_, err := restoreSnapshotState(fsm, snap, snapIndex+50, dir, 0, obs, nil)
 	require.Error(t, err, "CRC mismatch must surface")
 	require.Empty(t, obs.skipped, "skip metric MUST NOT fire when applyHeaderStateOnSkip errors")
 	require.Empty(t, obs.executed, "execute metric MUST NOT fire either")
@@ -321,7 +321,7 @@ func TestSkipGate_SkipsWhenWALCarriesPostSnapshotTail(t *testing.T) {
 		Metadata: testSnapshotMetadata(snapIndex, 0, nil),
 	}
 	obs := &recordingObs{}
-	effective, gateErr := restoreSnapshotState(fsm, snap, replayTarget, dir, obs, nil)
+	effective, gateErr := restoreSnapshotState(fsm, snap, replayTarget, dir, 0, obs, nil)
 	require.NoError(t, gateErr)
 
 	require.Empty(t, fsm.bodyBytes, "skip path MUST NOT call fsm.Restore")
@@ -346,7 +346,7 @@ func TestSkipGate_FallbackMissingMeta(t *testing.T) {
 		Metadata: testSnapshotMetadata(50, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, obs, nil)
 	require.NoError(t, gateErr)
 	require.Equal(t, payload, fsm.bodyBytes, "missing meta MUST fall back to full restore")
 	require.Equal(t, []string{"missing_meta"}, obs.fallbacks)
@@ -366,7 +366,7 @@ func TestSkipGate_FallbackReadErr(t *testing.T) {
 		Metadata: testSnapshotMetadata(50, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, obs, nil)
 	require.NoError(t, gateErr)
 	require.Equal(t, payload, fsm.bodyBytes, "read_err MUST fall back to full restore")
 	require.Equal(t, []string{"read_err"}, obs.fallbacks)
@@ -386,7 +386,7 @@ func TestSkipGate_FallbackNotReader(t *testing.T) {
 		Metadata: testSnapshotMetadata(50, 0, nil),
 	}
 	obs := &recordingObs{}
-	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, obs, nil)
+	_, gateErr := restoreSnapshotState(fsm, snap, snap.GetMetadata().GetIndex(), dir, 0, obs, nil)
 	require.NoError(t, gateErr)
 	require.NotEmpty(t, fsm.restored, "not_reader MUST fall back to full restore")
 	require.Equal(t, []string{"not_reader"}, obs.fallbacks)

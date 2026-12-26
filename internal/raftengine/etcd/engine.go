@@ -6665,7 +6665,7 @@ func (e *Engine) persistLocalSnapshotWithContext(ctx context.Context, req snapsh
 		}
 		e.snapshotMu.Lock()
 		defer e.snapshotMu.Unlock()
-		return e.persistLocalSnapshotPayloadLocked(req, payload)
+		return e.persistLocalSnapshotPayloadLocked(req, payload, nil)
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
@@ -6695,7 +6695,8 @@ func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotR
 		snapshot = limited
 		slog.Info("etcd raft catch-up snapshot started", "group_id", e.groupID, "node_id", e.nodeID, "index", req.index)
 	}
-	crc32c, writeErr := writeFSMSnapshotFile(snapshot, e.fsmSnapDir, req.index)
+	capture := restartCapture{Snapshot: snapshot}
+	crc32c, writeErr := writeFSMSnapshotFile(&capture, e.fsmSnapDir, req.index)
 	if closeErr := snapshot.Close(); closeErr != nil {
 		return errors.Join(writeErr, errors.WithStack(closeErr))
 	}
@@ -6706,7 +6707,7 @@ func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotR
 		return writeErr
 	}
 	token := encodeSnapshotToken(req.index, crc32c)
-	if err := e.persistLocalSnapshotPayloadLocked(req, token); err != nil {
+	if err := e.persistLocalSnapshotPayloadLocked(req, token, &capture); err != nil {
 		return err
 	}
 	if limited != nil {
@@ -6723,10 +6724,10 @@ func (e *Engine) persistLocalSnapshotPayload(index uint64, payload []byte) error
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 
-	return e.persistLocalSnapshotPayloadLocked(snapshotRequest{index: index}, payload)
+	return e.persistLocalSnapshotPayloadLocked(snapshotRequest{index: index}, payload, nil)
 }
 
-func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload []byte) error {
+func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload []byte, capture *restartCapture) error {
 	index := req.index
 	current, err := e.storage.Snapshot()
 	if err != nil {
@@ -6748,6 +6749,9 @@ func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload 
 		snapshot.Metadata.ConfState = req.confState
 	}
 	snapshot.Metadata.ProtoReflect().SetUnknown(req.addressUpdates)
+	if capture != nil {
+		capture.publish(e.fsmSnapDir, e.groupID, &snapshot)
+	}
 	_, err = persistCapturedLocalSnapshot(e.persist, snapshot, func(snapshot *raftpb.Snapshot) error {
 		e.snapshotRosterMu.Lock()
 		defer e.snapshotRosterMu.Unlock()

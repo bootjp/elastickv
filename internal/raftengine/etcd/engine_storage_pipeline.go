@@ -581,7 +581,7 @@ func (e *Engine) queuePipelineApply(message *raftpb.Message) error {
 	}
 	detachPipelineMessage(message)
 	task := &pipelineTask{permit: permit, message: message, inputs: make([]normalApplyInput, len(message.Entries)), diskFence: p.diskIssued}
-	task.configEnv = pipelineConfigurationEnvironment{fsm: e.fsm, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles}
+	task.configEnv = pipelineConfigurationEnvironment{fsm: e.fsm, groupID: e.groupID, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles}
 	for i, entry := range message.Entries {
 		task.inputs[i] = e.prepareNormalApply(*entry, false)
 	}

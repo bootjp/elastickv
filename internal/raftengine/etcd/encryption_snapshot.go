@@ -4,15 +4,27 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/cockroachdb/errors"
 	etcdraft "go.etcd.io/raft/v3"
 )
 
+// EncryptionSnapshotHeader supplies just the verified startup prefix to
+// the sidecar checkpoint guard. Keep the selected descriptor open across
+// any concurrent snapshot publication or purge.
+func (e *Engine) EncryptionSnapshotHeader() (io.ReadCloser, uint64, error) {
+	return e.encryptionSnapshot(true)
+}
+
 // EncryptionSnapshot returns only the snapshot currently installed in this
 // engine, never an unreferenced/newer file found by directory enumeration.
 // The caller may use its metadata only after the token and full payload agree.
 func (e *Engine) EncryptionSnapshot() (io.ReadCloser, uint64, error) {
+	return e.encryptionSnapshot(false)
+}
+
+func (e *Engine) encryptionSnapshot(headerOnly bool) (io.ReadCloser, uint64, error) {
 	if e == nil || e.storage == nil {
 		return nil, 0, errors.New("encryption snapshot: engine storage unavailable")
 	}
@@ -26,8 +38,11 @@ func (e *Engine) EncryptionSnapshot() (io.ReadCloser, uint64, error) {
 		}
 		return io.NopCloser(bytes.NewReader(source.legacy)), source.index, nil
 	}
+	if headerOnly {
+		return source.readHeader()
+	}
 	file := source.file
-	if err := verifySnapshotDescriptor(file, file.Name(), source.crc); err != nil {
+	if err := verifySnapshotDescriptor(file, file.Name(), source.key.token.CRC32C); err != nil {
 		_ = file.Close()
 		return nil, 0, err
 	}
@@ -43,7 +58,20 @@ type encryptionSnapshotSource struct {
 	file   *os.File
 	legacy []byte
 	index  uint64
-	crc    uint32
+	key    restartHeaderKey
+}
+
+func (s encryptionSnapshotSource) readHeader() (io.ReadCloser, uint64, error) {
+	defer s.file.Close()
+	info, err := s.file.Stat()
+	if err != nil {
+		return nil, 0, errors.WithStack(err)
+	}
+	prefix, err := s.key.verify(s.file, info.Size(), filepath.Dir(s.file.Name()), false)
+	if err != nil {
+		return nil, 0, err
+	}
+	return io.NopCloser(bytes.NewReader(prefix)), s.index, nil
 }
 
 func (e *Engine) openEncryptionSnapshotSource() (encryptionSnapshotSource, error) {
@@ -62,14 +90,10 @@ func (e *Engine) openEncryptionSnapshotSource() (encryptionSnapshotSource, error
 		source.legacy = snapshot.Data
 		return source, nil
 	}
-	tok, err := decodeSnapshotToken(snapshot.Data)
+	source.key, err = restartKey(e.groupID, snapshot)
 	if err != nil {
 		return source, err
 	}
-	if tok.Index != source.index {
-		return source, errors.Wrap(ErrFSMSnapshotTokenInvalid, "encryption snapshot: token/metadata index mismatch")
-	}
-	source.crc = tok.CRC32C
 	source.file, err = os.Open(fsmSnapPath(e.fsmSnapDir, source.index))
 	if err != nil {
 		return source, statFSMFileError(err)

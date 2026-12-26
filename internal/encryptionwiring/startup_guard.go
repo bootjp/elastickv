@@ -2,6 +2,7 @@ package encryptionwiring
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -255,12 +256,11 @@ func checkEnvelopeCutoverDivergenceBeforeNonceBump(
 	if !hasGroup(defaultGroup, groups) {
 		return nil
 	}
-	payload, ok, err := etcdraftengine.OpenNewestFSMSnapshotPayload(dir)
+	prefix, ok, err := etcdraftengine.ReadNewestFSMSnapshotHeader(dir, defaultGroup)
 	if err != nil || !ok {
-		return pkgerrors.Wrap(err, "encryption startup guard: open newest FSM snapshot payload")
+		return pkgerrors.Wrap(err, "encryption startup guard: read newest FSM snapshot header")
 	}
-	defer payload.Close()
-	return checkEnvelopeCutoverDivergenceSnapshotPayload(payload, sidecarCutover, defaultGroup)
+	return checkEnvelopeCutoverDivergenceSnapshotPayload(bytes.NewReader(prefix), sidecarCutover, defaultGroup)
 }
 
 func checkEnvelopeCutoverDivergenceSnapshotPayload(payload io.Reader, sidecarCutover, defaultGroup uint64) error {
