@@ -14,9 +14,12 @@ import (
 type generationDataFrameKey struct{}
 
 func marshalAdmittedRaftCommand(ctx context.Context, reqs []*pb.Request, cas bool) ([]byte, error) {
-	if hasDynamoItemAttempt(reqs) {
+	if hasTxnOwner(reqs) || hasDynamoItemAttempt(reqs) {
 		if cas || len(reqs) != 1 || ctx.Value(generationDataFrameKey{}) == true {
 			return nil, ErrInvalidRequest
+		}
+		if HasTxnOwnerMeta(reqs[0]) {
+			return marshalTxnOwnerFrame(reqs[0])
 		}
 		return marshalDynamoItemFrame(reqs[0])
 	}
@@ -41,7 +44,7 @@ func marshalGenerationOnePhase(req *pb.Request) ([]byte, error) {
 }
 
 func validGenerationOnePhase(req *pb.Request) bool {
-	if HasDynamoItemMeta(req) || !req.GetIsTxn() || req.GetPhase() != pb.Phase_NONE || requestUsesCAS(req) {
+	if HasTxnOwnerMeta(req) || HasDynamoItemMeta(req) || !req.GetIsTxn() || req.GetPhase() != pb.Phase_NONE || requestUsesCAS(req) {
 		return false
 	}
 	meta, muts, err := extractTxnMeta(req.GetMutations())

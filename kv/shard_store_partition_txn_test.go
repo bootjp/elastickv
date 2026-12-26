@@ -101,7 +101,7 @@ func TestShardStorePartitionTxnExpiredAbortUsesOwner(t *testing.T) {
 		require.True(t, ok)
 		group.Txn = &localApplyTransactional{fsm: fsm}
 	}
-	aborted, err := s.tryAbortExpiredPrimary(t.Context(), primary, 10)
+	aborted, err := s.tryAbortExpiredPrimary(t.Context(), txnDecisionSlot{primary: primary, start: 10})
 	require.NoError(t, err)
 	require.True(t, aborted)
 	_, err = s.groups[2].Store.GetAt(t.Context(), txnRollbackKey(primary, 10), ^uint64(0))

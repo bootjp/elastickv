@@ -127,6 +127,26 @@ The deployment guides cover private networking, persistent storage, cluster boot
 Use the [monitoring guide](monitoring/README.md) for operational visibility and the [backup and restore runbook](docs/operations/backup_restore.md) to protect stored data.
 Protocol and POSIX compatibility follow the documented operation scope.
 
+### Cross-shard transaction owners
+
+By default, coordinators only reserve a transaction identity locally.
+`ELASTICKV_2PC_OWNERS=1` also records the winning attempt on the
+primary and checks it when preparing, committing or resolving locks.
+New attempts must use a fresh snapshot after a conflict. Retrying an
+individual phase preserves its owner.
+
+Enabling this format is **irreversible** and requires a coordinated
+maintenance window. Upgrade every voter and learner with the setting
+off, stop incoming writes, drain all outstanding transactions and
+back up the cluster. Wait for V4 support on every data group. Stop all
+members, enable the setting consistently and restart them. Keep the
+DynamoDB receipt setting consistent too. Confirm every group can certify
+its active membership and verify a cross-shard transaction before
+reopening writes. Do not change membership or migrate ranges during
+the transition. A partially enrolled cluster can reject requests or
+lose quorum. Clearing the variable does not downgrade a directory.
+See the [protocol and upgrade constraints](docs/design/2026_12_27_proposed_txn_prepare_owner.md).
+
 ## Example Usage
 
 This section provides sample commands to demonstrate how to use the project. Make sure you have the necessary dependencies installed before running these commands.

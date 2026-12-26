@@ -121,7 +121,7 @@ type GRPCTransport struct {
 	pb.UnimplementedEtcdRaftServer
 
 	// Immutable once startup opens ingress. Zero is the legacy wire.
-	dynamoReceiptGroup uint64
+	protocol groupProtocol
 
 	mu                      sync.RWMutex
 	closed                  bool
@@ -569,7 +569,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	// receiver-side total when a follower fails to restore. A mismatch points
 	// at transport truncation; a match points at a format/parsing issue.
 	counter := &countingReadCloser{inner: rc}
-	if err := sendSnapshotReaderChunks(stream, t.receiptSnapshotHeader(header), limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, t.frameSnapshotHeader(header), limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}
@@ -648,7 +648,7 @@ func (t *GRPCTransport) dispatchRegular(ctx context.Context, msg raftpb.Message)
 	ctx, cancel := transportContext(ctx, defaultDispatchTimeout)
 	defer cancel()
 
-	raw, err := marshalRaftMessage(t.dynamoReceiptGroup, &msg)
+	raw, err := marshalRaftMessage(t.protocol, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -700,7 +700,7 @@ func (t *GRPCTransport) dispatchElectionReply(ctx context.Context, msg raftpb.Me
 		return err
 	}
 	peer.Address = address
-	raw, err := marshalRaftMessage(t.dynamoReceiptGroup, &msg)
+	raw, err := marshalRaftMessage(t.protocol, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1251,7 +1251,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return errors.WithStack(err)
 	}
 
-	if err := sendSnapshotReaderChunks(stream, t.receiptSnapshotHeader(header), limitSnapshotReader(ctx, bytes.NewReader(payload)), t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, t.frameSnapshotHeader(header), limitSnapshotReader(ctx, bytes.NewReader(payload)), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}

@@ -27,7 +27,8 @@ func TestDynamoReceiptTransportVoteAndLogBarrier(t *testing.T) {
 			require.Error(t, proto.Unmarshal(receiptWireTest(7, raw), new(raftpb.Message)))
 			for _, group := range []uint64{0, 7, 8} {
 				receiver := NewGRPCTransport(nil)
-				receiver.dynamoReceiptGroup = 7
+				receiver.protocol.group = 7
+				receiver.protocol.required.DynamoReceipts = true
 				calls := 0
 				receiver.SetHandler(func(_ context.Context, msg raftpb.Message) error {
 					require.Equal(t, kind, msg.GetType())
@@ -58,7 +59,8 @@ func TestDynamoReceiptTransportPrejoinSnapshot(t *testing.T) {
 	for _, routes := range []bool{false, true} {
 		for _, group := range []uint64{0, 7, 8} {
 			receiver := NewGRPCTransport(nil)
-			receiver.dynamoReceiptGroup = 7
+			receiver.protocol.group = 7
+			receiver.protocol.required.DynamoReceipts = true
 			receiver.setSnapshotRoutesRequired(routes)
 			preflights := 0
 			receiver.SetSnapshotPreflight(func(_ context.Context, _ raftpb.Message) error {
@@ -102,5 +104,68 @@ func TestDynamoReceiptPeerSessionDecoder(t *testing.T) {
 	} {
 		_, err = peerDecodeRoute(7, msg, false, learner)
 		require.Error(t, err)
+	}
+}
+
+func TestTxnOwnerPeerSessionRouting(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []raftpb.MessageType{raftpb.MsgApp, raftpb.MsgSnap} {
+		original := peerDecoderWire(t, kind, 1, 2)
+		for _, version := range []byte{1, 2, 3} {
+			wire := receiptWireTest(7, original)
+			wire[5] = version
+			snapshot := kind == raftpb.MsgSnap
+			m, err := peerRouteHeader(7, wire, snapshot)
+			require.NoError(t, err)
+			require.Equal(t, kind, m.GetType())
+			_, err = peerRouteHeader(8, wire, snapshot)
+			require.Error(t, err)
+			_, err = peerRouteHeader(7, receiptWireTest(7, wire), snapshot)
+			require.Error(t, err)
+			wire[5] = 4
+			_, err = peerRouteHeader(7, wire, snapshot)
+			require.Error(t, err)
+		}
+	}
+}
+
+func TestTxnOwnerWireRequiresExactGroupAndMode(t *testing.T) {
+	t.Parallel()
+	mk := func(mode byte, group uint64) groupProtocol {
+		wire := groupProtocol{group: group}
+		wire.required.DynamoReceipts = mode&1 != 0
+		wire.required.TxnOwners = mode&2 != 0
+		return wire
+	}
+	for sender := byte(0); sender <= 3; sender++ {
+		src := mk(sender, 7)
+		for _, kind := range []raftpb.MessageType{raftpb.MsgApp, raftpb.MsgSnap, raftpb.MsgVote} {
+			raw := peerDecoderWire(t, kind, 1, 2)
+			var msg raftpb.Message
+			require.NoError(t, proto.Unmarshal(raw, &msg))
+			packet, err := marshalRaftMessage(src, &msg)
+			require.NoError(t, err)
+			if sender == 0 {
+				require.Equal(t, raw, packet)
+			} else {
+				want := receiptWireTest(7, raw)
+				want[5] = sender
+				require.Equal(t, want, packet)
+				require.Error(t, proto.Unmarshal(packet, new(raftpb.Message)))
+			}
+			tx := &GRPCTransport{protocol: src}
+			require.Equal(t, packet, tx.frameSnapshotHeader(raw))
+			for target := byte(0); target <= 3; target++ {
+				for _, group := range []uint64{7, 8} {
+					rx := &GRPCTransport{protocol: mk(target, group)}
+					err = rx.decodeRaftMessage(packet, new(raftpb.Message))
+					if sender == target && (group == 7 || target == 0) {
+						require.NoError(t, err)
+					} else {
+						require.Error(t, err)
+					}
+				}
+			}
+		}
 	}
 }

@@ -75,5 +75,5 @@ func activateItemTestFSM(t *testing.T, fsm *kvFSM) {
 	fsm.SetApplyIndex(2)
 	require.Nil(t, fsm.Apply(attemptMarker(1, n)))
 	fsm.SetApplyIndex(3)
-	require.Nil(t, fsm.Apply(dynamoActivationMarker(1, n)))
+	require.Nil(t, fsm.Apply(dynamoFormat.marker(1, n)))
 }

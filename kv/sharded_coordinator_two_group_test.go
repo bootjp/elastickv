@@ -393,7 +393,7 @@ func TestTwoGroupResolverRoutesThroughTerminalDecision(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ss.resolveTxnLockForKey(t.Context(), groups[2], []byte("secondary-key"),
 		txnLock{StartTS: 10, PrimaryKey: []byte("home-key")}))
-	status, commitTS, done, err := ss.primaryTxnRecordedStatus(t.Context(), []byte("home-key"), 10)
+	status, commitTS, done, err := ss.primaryTxnRecordedStatus(t.Context(), txnDecisionSlot{primary: []byte("home-key"), start: 10})
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Equal(t, txnStatusCommitted, status)
@@ -471,7 +471,7 @@ func TestTwoGroupExpiredPrimaryAbortWritesBothTerminalRecords(t *testing.T) {
 	routes.UpdateRoute([]byte("a"), []byte("m"), 1)
 	routes.UpdateRoute([]byte("m"), nil, 2)
 	ss := NewShardStore(routes, groups)
-	aborted, err := ss.tryAbortExpiredPrimary(t.Context(), []byte("home-key"), 10)
+	aborted, err := ss.tryAbortExpiredPrimary(t.Context(), txnDecisionSlot{primary: []byte("home-key"), start: 10})
 	require.NoError(t, err)
 	require.True(t, aborted)
 	id := twoGroupOperationID([]byte("home-key"), 10)
@@ -482,7 +482,7 @@ func TestTwoGroupExpiredPrimaryAbortWritesBothTerminalRecords(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, pb.Phase_ABORT, record.GetDecision())
 	}
-	status, _, done, err := ss.primaryTxnRecordedStatus(t.Context(), []byte("home-key"), 10)
+	status, _, done, err := ss.primaryTxnRecordedStatus(t.Context(), txnDecisionSlot{primary: []byte("home-key"), start: 10})
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Equal(t, txnStatusRolledBack, status)

@@ -67,8 +67,8 @@ func TestMigrationNamespaceSharedPrepareAndCommitValidatorsUseDurableVersion(t *
 			activateMigrationNamespace(t, f)
 		}
 		key := []byte("!migstage|ready|customer")
-		_, err := f.prepareTxnMutation(t.Context(), &pb.Mutation{Key: key, Value: []byte("value")}, key, 10, 0, 20)
-		lockErr := f.validatePreparedCommitLock(txnLock{StartTS: 10, CommitTS: 20, PrimaryKey: key}, key, key, 10, 20)
+		_, err := f.prepareTxnMutation(t.Context(), &pb.Mutation{Key: key, Value: []byte("value")}, TxnMeta{PrimaryKey: key, PrepareCommitTS: 20}, 10, 0)
+		lockErr := f.validatePreparedCommitLock(txnLock{StartTS: 10, CommitTS: 20, PrimaryKey: key}, key, TxnMeta{PrimaryKey: key, CommitTS: 20}, 10)
 		_, resolutionErr := f.migrationResolutionMutations([]*pb.Mutation{{Key: key, Value: []byte("value")}})
 		if active {
 			require.ErrorIs(t, err, ErrInvalidRequest)

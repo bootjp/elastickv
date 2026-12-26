@@ -5349,7 +5349,7 @@ func (s *ShardStore) resolveTxnLockForKey(ctx context.Context, g *ShardGroup, ke
 	}
 	switch status {
 	case txnStatusCommitted:
-		return applyTxnResolution(ctx, g, pb.Phase_COMMIT, lock.StartTS, commitTS, lock.PrimaryKey, [][]byte{key})
+		return applyTxnResolution(ctx, g, pb.Phase_COMMIT, lock.decisionSlot(), commitTS, [][]byte{key})
 	case txnStatusRolledBack:
 		abortTS := abortTSFrom(lock.StartTS, commitTS)
 		if abortTS <= lock.StartTS {
@@ -5358,7 +5358,7 @@ func (s *ShardStore) resolveTxnLockForKey(ctx context.Context, g *ShardGroup, ke
 			// Prevents violating the FSM invariant resolveTS > startTS (fsm.go:258).
 			return NewTxnLockedErrorWithDetail(key, "timestamp overflow")
 		}
-		return applyTxnResolution(ctx, g, pb.Phase_ABORT, lock.StartTS, abortTS, lock.PrimaryKey, [][]byte{key})
+		return applyTxnResolution(ctx, g, pb.Phase_ABORT, lock.decisionSlot(), abortTS, [][]byte{key})
 	case txnStatusPending:
 		return NewTxnLockedError(key)
 	default:
@@ -5373,6 +5373,7 @@ type scanItem struct {
 }
 
 type lockTxnKey struct {
+	owner   txnOwner
 	startTS uint64
 	primary string
 }
@@ -5383,12 +5384,11 @@ type lockTxnStatus struct {
 }
 
 type lockResolutionBatch struct {
-	phase      pb.Phase
-	startTS    uint64
-	resolveTS  uint64
-	primaryKey []byte
-	keys       [][]byte
-	seen       map[string]struct{}
+	phase     pb.Phase
+	slot      txnDecisionSlot
+	resolveTS uint64
+	keys      [][]byte
+	seen      map[string]struct{}
 }
 
 type scanLockPlan struct {
@@ -5489,7 +5489,7 @@ func (s *ShardStore) planLockedUserKey(ctx context.Context, plan *scanLockPlan, 
 		return errors.Wrapf(ErrTxnInvalidMeta, "missing txn primary key for key %s", string(userKey))
 	}
 
-	txnKey := lockTxnKey{startTS: lock.StartTS, primary: string(lock.PrimaryKey)}
+	txnKey := lock.cacheKey()
 	state, err := s.cachedLockTxnStatus(ctx, plan, lock, txnKey)
 	if err != nil {
 		return err
@@ -5537,12 +5537,11 @@ func appendScanLockResolutionBatch(plan *scanLockPlan, txnKey lockTxnKey, phase 
 	batch, exists := plan.resolutionBatches[txnKey]
 	if !exists {
 		batch = &lockResolutionBatch{
-			phase:      phase,
-			startTS:    lock.StartTS,
-			resolveTS:  resolveTS,
-			primaryKey: lock.PrimaryKey,
-			keys:       make([][]byte, 0, 1),
-			seen:       map[string]struct{}{},
+			phase:     phase,
+			slot:      lock.decisionSlot(),
+			resolveTS: resolveTS,
+			keys:      make([][]byte, 0, 1),
+			seen:      map[string]struct{}{},
 		}
 		plan.resolutionBatches[txnKey] = batch
 		plan.batchOrder = append(plan.batchOrder, txnKey)
@@ -5720,7 +5719,7 @@ func prefixScanEnd(prefix []byte) []byte {
 func applyScanLockResolutions(ctx context.Context, g *ShardGroup, plan *scanLockPlan) error {
 	for _, txnKey := range plan.batchOrder {
 		batch := plan.resolutionBatches[txnKey]
-		if err := applyTxnResolution(ctx, g, batch.phase, batch.startTS, batch.resolveTS, batch.primaryKey, batch.keys); err != nil {
+		if err := applyTxnResolution(ctx, g, batch.phase, batch.slot, batch.resolveTS, batch.keys); err != nil {
 			return err
 		}
 	}
@@ -5794,56 +5793,45 @@ const (
 )
 
 func (s *ShardStore) primaryTxnStatus(ctx context.Context, secondaryLock txnLock) (txnStatus, uint64, error) {
-	primaryKey, startTS := secondaryLock.PrimaryKey, secondaryLock.StartTS
-	status, commitTS, done, err := s.primaryTxnRecordedStatus(ctx, primaryKey, startTS)
+	slot := secondaryLock.decisionSlot()
+	status, commitTS, done, err := s.primaryTxnRecordedStatus(ctx, slot)
 	if err != nil || done {
 		return status, commitTS, err
 	}
 
-	lock, locked, err := s.primaryTxnLock(ctx, primaryKey, startTS)
+	lock, locked, err := s.primaryTxnLock(ctx, slot)
 	if err != nil {
 		return txnStatusPending, 0, err
 	}
 	if !locked {
-		// Secondaries are prepared before the primary. Its absent lock is not
+		if slot.owner != (txnOwner{}) {
+			return txnStatusPending, 0, nil
+		}
+		// Legacy secondaries are prepared before the primary. Its absent lock is not
 		// an abort decision while this secondary's lease is still live.
 		if !txnLockExpired(secondaryLock) {
 			return txnStatusPending, 0, nil
 		}
-		return s.expiredPrimaryTxnStatus(ctx, primaryKey, startTS)
+		return s.expiredPrimaryTxnStatus(ctx, slot)
 	}
 	if !txnLockExpired(lock) {
 		return txnStatusPending, 0, nil
 	}
-	return s.expiredPrimaryTxnStatus(ctx, primaryKey, startTS)
+	return s.expiredPrimaryTxnStatus(ctx, slot)
 }
 
-func (s *ShardStore) primaryTxnRecordedStatus(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, bool, error) {
-	commitTS, committed, err := s.txnCommitTS(ctx, primaryKey, startTS)
-	if err != nil {
-		return txnStatusPending, 0, false, err
-	}
-	if committed {
-		return txnStatusCommitted, commitTS, true, nil
-	}
-
-	rolledBack, err := s.hasTxnRollback(ctx, primaryKey, startTS)
-	if err != nil {
-		return txnStatusPending, 0, false, err
-	}
-	if rolledBack {
-		return txnStatusRolledBack, 0, true, nil
-	}
-	return txnStatusPending, 0, false, nil
+func (s *ShardStore) primaryTxnRecordedStatus(ctx context.Context, slot txnDecisionSlot) (txnStatus, uint64, bool, error) {
+	status, commitTS, err := slot.recordedStatus(ctx, ^uint64(0), s.GetAt)
+	return status, commitTS, status != txnStatusPending, err
 }
 
-func (s *ShardStore) primaryTxnLock(ctx context.Context, primaryKey []byte, startTS uint64) (txnLock, bool, error) {
-	lock, ok, err := s.loadTxnLock(ctx, primaryKey)
-	if err != nil {
+func (s *ShardStore) primaryTxnLock(ctx context.Context, slot txnDecisionSlot) (txnLock, bool, error) {
+	lock, ok, err := s.loadTxnLock(ctx, slot.primary)
+	if err != nil || !ok || lock.StartTS != slot.start {
 		return txnLock{}, false, err
 	}
-	if !ok || lock.StartTS != startTS {
-		return txnLock{}, false, nil
+	if lock.Owner != slot.owner || (slot.owner != (txnOwner{}) && (!lock.IsPrimaryKey || !slot.matches(lock))) {
+		return txnLock{}, false, errors.WithStack(ErrTxnInvalidMeta)
 	}
 	return lock, true, nil
 }
@@ -5852,52 +5840,20 @@ func txnLockExpired(lock txnLock) bool {
 	return lock.TTLExpireAt != 0 && hlcWallNow() > lock.TTLExpireAt
 }
 
-func (s *ShardStore) expiredPrimaryTxnStatus(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, error) {
-	aborted, err := s.tryAbortExpiredPrimary(ctx, primaryKey, startTS)
+func (s *ShardStore) expiredPrimaryTxnStatus(ctx context.Context, slot txnDecisionSlot) (txnStatus, uint64, error) {
+	aborted, err := s.tryAbortExpiredPrimary(ctx, slot)
 	if err != nil {
-		return s.statusAfterAbortFailure(ctx, primaryKey, startTS)
+		// The primary may have committed or rolled back before our ABORT.
+		// Keep reads pending when its decision cannot be confirmed.
+		if status, ts, done, readErr := s.primaryTxnRecordedStatus(ctx, slot); readErr == nil && done {
+			return status, ts, nil
+		}
+		return txnStatusPending, 0, nil
 	}
 	if aborted {
 		return txnStatusRolledBack, 0, nil
 	}
 	return txnStatusPending, 0, nil
-}
-
-func (s *ShardStore) statusAfterAbortFailure(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, error) {
-	if commitTS, committed, err := s.txnCommitTS(ctx, primaryKey, startTS); err == nil && committed {
-		return txnStatusCommitted, commitTS, nil
-	}
-	if rolledBack, err := s.hasTxnRollback(ctx, primaryKey, startTS); err == nil && rolledBack {
-		return txnStatusRolledBack, 0, nil
-	}
-	// Keep reads conservative when timeout cleanup cannot be confirmed.
-	return txnStatusPending, 0, nil
-}
-
-func (s *ShardStore) txnCommitTS(ctx context.Context, primaryKey []byte, startTS uint64) (uint64, bool, error) {
-	b, err := s.GetAt(ctx, txnCommitKey(primaryKey, startTS), ^uint64(0))
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return 0, false, nil
-		}
-		return 0, false, err
-	}
-	cts, derr := decodeTxnCommitRecord(b)
-	if derr != nil {
-		return 0, false, errors.WithStack(derr)
-	}
-	return cts, true, nil
-}
-
-func (s *ShardStore) hasTxnRollback(ctx context.Context, primaryKey []byte, startTS uint64) (bool, error) {
-	_, err := s.GetAt(ctx, txnRollbackKey(primaryKey, startTS), ^uint64(0))
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
 }
 
 func (s *ShardStore) loadTxnLock(ctx context.Context, primaryKey []byte) (txnLock, bool, error) {
@@ -5915,7 +5871,8 @@ func (s *ShardStore) loadTxnLock(ctx context.Context, primaryKey []byte) (txnLoc
 	return lock, true, nil
 }
 
-func (s *ShardStore) tryAbortExpiredPrimary(ctx context.Context, primaryKey []byte, startTS uint64) (bool, error) {
+func (s *ShardStore) tryAbortExpiredPrimary(ctx context.Context, slot txnDecisionSlot) (bool, error) {
+	primaryKey, startTS := slot.primary, slot.start
 	pg, ok, err := s.groupForTxnPrimary(primaryKey)
 	if err != nil {
 		return false, err
@@ -5933,13 +5890,14 @@ func (s *ShardStore) tryAbortExpiredPrimary(ctx context.Context, primaryKey []by
 		// Prevents violating the FSM invariant resolveTS > startTS (fsm.go:258).
 		return false, nil
 	}
-	if err := applyTxnResolution(ctx, pg, pb.Phase_ABORT, startTS, abortTS, primaryKey, [][]byte{primaryKey}); err != nil {
+	if err := applyTxnResolution(ctx, pg, pb.Phase_ABORT, slot, abortTS, [][]byte{primaryKey}); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, startTS, commitTS uint64, primaryKey []byte, keys [][]byte) error {
+func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, slot txnDecisionSlot, commitTS uint64, keys [][]byte) error {
+	primaryKey, startTS := slot.primary, slot.start
 	if g == nil || g.Txn == nil {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -5948,7 +5906,7 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, star
 		return err
 	}
 	if found {
-		if g.twoGroupTerminalResolver == nil {
+		if slot.owner != (txnOwner{}) || g.twoGroupTerminalResolver == nil {
 			return errors.WithStack(ErrTwoGroupAdmission)
 		}
 		return g.twoGroupTerminalResolver(ctx, manifest, phase)
@@ -5956,7 +5914,7 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, star
 	meta := &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS}),
+		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, Owner: slot.owner}),
 	}
 	muts := make([]*pb.Mutation, 0, len(keys)+1)
 	muts = append(muts, meta)

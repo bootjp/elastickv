@@ -39,13 +39,13 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	assertInactive()
 	ready := func(context.Context, string) error { return nil }
 	missing := func(context.Context, string, uint64, uint64) error { return context.DeadlineExceeded }
-	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), ErrDynamoReceiptInactive)
+	require.ErrorIs(t, dynamoFormat.activate(ctx, g, missing), ErrDynamoReceiptInactive)
 	require.NoError(t, g.activateAttempts(ctx, ready))
-	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), context.DeadlineExceeded)
+	require.ErrorIs(t, dynamoFormat.activate(ctx, g, missing), context.DeadlineExceeded)
 	assertInactive()
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
-	marker := dynamoActivationMarker(gid, n)
+	marker := dynamoFormat.marker(gid, n)
 	// Knowing the marker and the configuration cannot replace a capability probe.
 	_, err = g.Engine.Propose(raftengine.WithProposalConfigurationFence(ctx, n.Index), marker)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
@@ -54,14 +54,14 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 		peers[node.peer.Address] = raftengine.DeriveNodeID(node.peer.ID)
 	}
 	probed := map[string]uint64{}
-	require.NoError(t, g.activateDynamoReceipts(ctx, func(_ context.Context, addr string, group, id uint64) error {
+	require.NoError(t, dynamoFormat.activate(ctx, g, func(_ context.Context, addr string, group, id uint64) error {
 		require.Equal(t, uint64(gid), group)
 		probed[addr] = id
 		return nil
 	}))
 	require.Equal(t, peers, probed)
 	for _, node := range nodes {
-		require.Eventually(t, func() bool { return requireDynamoActivation(ctx, node.group.Store, gid, &n) == nil }, 5*time.Second, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return dynamoFormat.require(ctx, node.group.Store, gid, &n) == nil }, 5*time.Second, 10*time.Millisecond)
 	}
 	target := nodes[0]
 	if target == leader {
@@ -73,7 +73,7 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, transfer.TransferLeadershipToServer(ctx, target.peer.ID, target.peer.Address))
 	g = waitRedisFenceGCLeader(t, nodes, target.peer.ID).group
-	require.NoError(t, g.activateDynamoReceipts(ctx, missing), "a leader transfer alone retains the prior proof")
+	require.NoError(t, dynamoFormat.activate(ctx, g, missing), "a leader transfer alone retains the prior proof")
 	result, err := g.Engine.Propose(ctx, data)
 	require.NoError(t, err)
 	require.Nil(t, result.Response)
@@ -107,7 +107,7 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	require.NotEqual(t, n.Index, old.Index)
 	require.Len(t, n.Learners, 1)
 	var probes int
-	err = g.activateDynamoReceipts(ctx, func(_ context.Context, _ string, _, id uint64) error {
+	err = dynamoFormat.activate(ctx, g, func(_ context.Context, _ string, _, id uint64) error {
 		probes++
 		if id == n.Learners[0] {
 			return context.DeadlineExceeded
@@ -119,14 +119,14 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	_, err = g.Engine.Propose(ctx, data)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
 	// A stale private proof must not be reusable at a newer cut.
-	stale := dynamoActivationMarker(g.attemptGroupID(), old)
-	proof := context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), dynamoReceiptProofKey{}, stale)
+	stale := dynamoFormat.marker(g.attemptGroupID(), old)
+	proof := context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), activationProofKey(dynamoFormat.frame), stale)
 	_, err = g.Engine.Propose(proof, stale)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
-	require.NoError(t, g.activateDynamoReceipts(ctx, func(context.Context, string, uint64, uint64) error { return nil }))
-	require.NoError(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &n))
+	require.NoError(t, dynamoFormat.activate(ctx, g, func(context.Context, string, uint64, uint64) error { return nil }))
+	require.NoError(t, dynamoFormat.require(ctx, g.Store, g.attemptGroupID(), &n))
 	active, err = shards.DynamoItemReceiptsActive(ctx, key)
 	require.NoError(t, err)
 	require.True(t, active)
-	require.ErrorIs(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
+	require.ErrorIs(t, dynamoFormat.require(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
 }

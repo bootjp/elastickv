@@ -9,9 +9,9 @@ import (
 )
 
 type RaftEngineMarker struct {
-	Engine         RaftEngineType
-	Fenced         bool
-	DynamoReceipts bool
+	Engine RaftEngineType
+	Fenced bool
+	raftengine.RequiredFeatures
 }
 
 // ReadRaftEngineMarkerFence accepts legacy names and canonical unprotected
@@ -25,7 +25,7 @@ func ReadRaftEngineMarkerFence(path string) (RaftEngineMarker, bool, error) {
 		return RaftEngineMarker{}, false, errors.WithStack(err)
 	}
 	if m, ok := raftengine.ParseEtcdDirectoryMarker(string(data)); ok {
-		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: m.Fenced, DynamoReceipts: m.DynamoReceipts}, true, nil
+		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: m.Fenced, RequiredFeatures: m.RequiredFeatures}, true, nil
 	}
 	engineType, err := ParseRaftEngineType(string(data))
 	if err != nil {
@@ -117,7 +117,7 @@ func UpgradeRaftEngineMarkerFence(dir string) error {
 		return errors.WithStack(err)
 	}
 	defer os.Remove(tmp.Name())
-	fenced := raftengine.EtcdDirectoryMarker{DynamoReceipts: marker.DynamoReceipts}
+	fenced := raftengine.EtcdDirectoryMarker{RequiredFeatures: marker.RequiredFeatures}
 	if _, err := tmp.WriteString(fenced.FencedMarker()); err != nil {
 		_ = tmp.Close()
 		return errors.WithStack(err)

@@ -102,6 +102,9 @@ func (p *LeaderProxy) commitVerifiedLocal(ctx context.Context, reqs []*pb.Reques
 }
 
 func (p *LeaderProxy) Abort(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
+	if hasTxnOwner(reqs) {
+		return abortOwnedPrimary(ctx, p, reqs)
+	}
 	if HasCASMutation(reqs) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}

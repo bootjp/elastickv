@@ -17,6 +17,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/s3keys"
+	"github.com/bootjp/elastickv/internal/txnrecord"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -488,6 +489,13 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 	if resp, handled := f.applyGuardedBootstrap(ctx, data); handled {
 		return resp
 	}
+	return f.applyDataOrReservedFrame(ctx, data)
+}
+
+func (f *kvFSM) applyDataOrReservedFrame(ctx context.Context, data []byte) any {
+	if raftengine.IsTxnOwnerProtocol(data) {
+		return f.applyOwnerProtocol(ctx, data)
+	}
 	if raftengine.IsDynamoReceiptFrame(data) {
 		return f.applyDynamoReceiptFrame(ctx, data)
 	}
@@ -507,8 +515,8 @@ func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
 }
 
 func (f *kvFSM) applyDecodedRaftData(ctx context.Context, data []byte, reqs []*pb.Request) (response any) {
-	if !raftengine.IsDynamoItemFrame(data) && hasDynamoItemAttempt(reqs) {
-		return haltErr(ErrDynamoReceiptInactive)
+	if err := f.checkOwnerReplay(ctx, data, reqs); err != nil {
+		return haltErr(err)
 	}
 	if HasCASMutation(reqs) {
 		return haltErr(errors.Mark(errors.New("version CAS mutation outside its Raft frame"), ErrRaftEntryApply))
@@ -863,13 +871,19 @@ func decodeRaftRequests(data []byte) ([]*pb.Request, error) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
 
+	if raftengine.IsTxnOwnerFrame(data) {
+		return singleDecodedRequest(DecodeTxnOwnerRaftPayload(data))
+	}
 	if raftengine.IsDynamoItemFrame(data) {
 		return singleDecodedRequest(DecodeDynamoItemRaftPayload(data))
 	}
 	if raftengine.IsGenerationOnePhaseFrame(data) {
 		return singleDecodedRequest(DecodeGenerationOnePhaseRaftPayload(data))
 	}
+	return decodeUnframedRaftRequests(data)
+}
 
+func decodeUnframedRaftRequests(data []byte) ([]*pb.Request, error) {
 	switch data[0] {
 	case raftEncodeSingle:
 		req := &pb.Request{}
@@ -2486,17 +2500,28 @@ func uniqueMutations(muts []*pb.Mutation) ([]*pb.Mutation, error) {
 }
 
 func (f *kvFSM) handlePrepareRequest(ctx context.Context, r *pb.Request) error {
-	meta, muts, err := extractTxnMeta(r.Mutations)
+	meta, muts, err := validatedPrepareMeta(r)
 	if err != nil {
 		return err
 	}
+	return f.prepareMutations(ctx, r, meta, muts)
+}
+
+func validatedPrepareMeta(r *pb.Request) (TxnMeta, []*pb.Mutation, error) {
+	meta, muts, err := extractTxnMeta(r.Mutations)
+	if err != nil {
+		return TxnMeta{}, nil, err
+	}
 	if len(meta.PrimaryKey) == 0 {
-		return errors.WithStack(ErrTxnPrimaryKeyRequired)
+		return TxnMeta{}, nil, errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
 	if len(muts) == 0 {
-		return errors.WithStack(ErrInvalidRequest)
+		return TxnMeta{}, nil, errors.WithStack(ErrInvalidRequest)
 	}
+	return meta, muts, nil
+}
 
+func (f *kvFSM) prepareMutations(ctx context.Context, r *pb.Request, meta TxnMeta, muts []*pb.Mutation) error {
 	startTS := r.Ts
 	if err := f.validatePrepareEvidenceMeta(meta, startTS); err != nil {
 		return err
@@ -2509,13 +2534,15 @@ func (f *kvFSM) handlePrepareRequest(ctx context.Context, r *pb.Request) error {
 	if err != nil {
 		return err
 	}
+	if replay, err := f.replayOwnerPrepare(ctx, r, meta, uniq); err != nil || replay {
+		return err
+	}
 	if err := f.validateTxnConflicts(ctx, uniq, r.ReadKeys, startTS); err != nil {
 		return err
 	}
 
-	expireAt := txnLockExpireAt(meta.LockTTLms)
-
-	storeMuts, err := f.buildPrepareStoreMutations(ctx, uniq, meta.PrimaryKey, startTS, expireAt, meta.PrepareCommitTS)
+	expireAt := prepareLockExpiry(meta)
+	storeMuts, err := f.buildPrepareStoreMutations(ctx, uniq, meta, startTS, expireAt)
 	if err != nil {
 		return err
 	}
@@ -2922,7 +2949,7 @@ func (f *kvFSM) handleCommitRequest(ctx context.Context, r *pb.Request) error {
 	if len(meta.PrimaryKey) == 0 {
 		return errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
-	applyStartTS, err := f.commitApplyStartTS(ctx, meta.PrimaryKey, startTS, commitTS, resolutionReadKeys(ctx, r))
+	applyStartTS, err := f.commitApplyStartTS(ctx, meta, startTS, resolutionReadKeys(ctx, r))
 	if err != nil {
 		return err
 	}
@@ -2960,33 +2987,19 @@ func (f *kvFSM) recordAndApplyCommit(ctx context.Context, storeMuts []*store.KVP
 // ErrTxnAlreadyAborted. Together with the commit-record check in
 // appendRollbackRecord, this enforces the invariant that at most one of
 // {rollback marker, commit record} is present for any (primaryKey, startTS).
-func (f *kvFSM) commitApplyStartTS(ctx context.Context, primaryKey []byte, startTS, commitTS uint64, readKeys [][]byte) (uint64, error) {
-	recordedCommitTS, committed, err := f.txnCommitTS(ctx, primaryKey, startTS)
+func (f *kvFSM) commitApplyStartTS(ctx context.Context, meta TxnMeta, startTS uint64, readKeys [][]byte) (uint64, error) {
+	slot := meta.decisionSlot(startTS)
+	primaryKey, commitTS := meta.PrimaryKey, meta.CommitTS
+	recordedCommitTS, committed, err := f.readDecision(ctx, slot, readKeys, true)
 	if err != nil {
 		return 0, err
 	}
 	if !committed {
-		recordedCommitTS, committed, err = f.stagedTxnCommitTS(ctx, primaryKey, startTS, readKeys)
+		_, aborted, err := f.readDecision(ctx, slot, readKeys, false)
 		if err != nil {
 			return 0, err
 		}
-	}
-	if !committed {
-		// No commit record yet: reject if a rollback marker is present.
-		// This catches out-of-order apply (COMMIT after ABORT), buggy
-		// clients, and replay races.
-		exists, rerr := f.store.ExistsAt(ctx, txnRollbackKey(primaryKey, startTS), ^uint64(0))
-		if rerr != nil {
-			return 0, errors.WithStack(rerr)
-		}
-		if exists {
-			return 0, errors.WithStack(ErrTxnAlreadyAborted)
-		}
-		exists, rerr = f.stagedTxnRecordExists(ctx, primaryKey, txnRollbackKey(primaryKey, startTS), readKeys)
-		if rerr != nil {
-			return 0, rerr
-		}
-		if exists {
+		if aborted {
 			return 0, errors.WithStack(ErrTxnAlreadyAborted)
 		}
 		return startTS, nil
@@ -3067,12 +3080,12 @@ func (f *kvFSM) handleAbortRequest(ctx context.Context, r *pb.Request, abortTS u
 	if err != nil {
 		return err
 	}
-	storeMuts, abortingPrimary, err := f.buildAbortCleanupStoreMutations(ctx, uniq, meta.PrimaryKey, startTS, resolutionReadKeys(ctx, r))
+	storeMuts, abortingPrimary, err := f.buildAbortCleanupStoreMutations(ctx, uniq, meta, startTS, resolutionReadKeys(ctx, r))
 	if err != nil {
 		return err
 	}
 	if abortingPrimary {
-		if err := f.appendRollbackRecord(ctx, meta.PrimaryKey, startTS, &storeMuts, resolutionReadKeys(ctx, r)); err != nil {
+		if err := f.appendRollbackRecord(ctx, meta, startTS, &storeMuts, resolutionReadKeys(ctx, r)); err != nil {
 			return err
 		}
 	}
@@ -3087,10 +3100,10 @@ func (f *kvFSM) uniqueAbortCleanupMutations(_ context.Context, muts []*pb.Mutati
 	return uniqueMutations(muts)
 }
 
-func (f *kvFSM) buildPrepareStoreMutations(ctx context.Context, muts []*pb.Mutation, primaryKey []byte, startTS, expireAt, commitTS uint64) ([]*store.KVPairMutation, error) {
+func (f *kvFSM) buildPrepareStoreMutations(ctx context.Context, muts []*pb.Mutation, meta TxnMeta, startTS, expireAt uint64) ([]*store.KVPairMutation, error) {
 	storeMuts := make([]*store.KVPairMutation, 0, len(muts)*txnPrepareStoreMutationFactor)
 	for _, mut := range muts {
-		preparedMuts, err := f.prepareTxnMutation(ctx, mut, primaryKey, startTS, expireAt, commitTS)
+		preparedMuts, err := f.prepareTxnMutation(ctx, mut, meta, startTS, expireAt)
 		if err != nil {
 			return nil, err
 		}
@@ -3125,7 +3138,7 @@ func (f *kvFSM) buildCommitStoreMutations(ctx context.Context, muts []*pb.Mutati
 			committingPrimary = true
 		}
 
-		keyMuts, prepared, err := f.commitTxnKeyMutations(ctx, key, meta.PrimaryKey, startTS, commitTS, readKeys)
+		keyMuts, prepared, err := f.commitTxnKeyMutations(ctx, key, meta, startTS, readKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -3139,14 +3152,15 @@ func (f *kvFSM) buildCommitStoreMutations(ctx context.Context, muts []*pb.Mutati
 		storeMuts = append(storeMuts, &store.KVPairMutation{
 			Op:    store.OpTypePut,
 			Key:   txnCommitKey(meta.PrimaryKey, startTS),
-			Value: encodeTxnCommitRecord(commitTS),
+			Value: txnrecord.WithOwner(encodeTxnCommitRecord(commitTS), meta.Owner),
 		})
 	}
 
 	return storeMuts, nil
 }
 
-func (f *kvFSM) buildAbortCleanupStoreMutations(ctx context.Context, muts []*pb.Mutation, primaryKey []byte, startTS uint64, readKeys [][]byte) ([]*store.KVPairMutation, bool, error) {
+func (f *kvFSM) buildAbortCleanupStoreMutations(ctx context.Context, muts []*pb.Mutation, meta TxnMeta, startTS uint64, readKeys [][]byte) ([]*store.KVPairMutation, bool, error) {
+	primaryKey := meta.PrimaryKey
 	storeMuts := make([]*store.KVPairMutation, 0, len(muts)*txnAbortStoreMutationFactor)
 	abortingPrimary := false
 	for _, mut := range muts {
@@ -3155,7 +3169,7 @@ func (f *kvFSM) buildAbortCleanupStoreMutations(ctx context.Context, muts []*pb.
 			abortingPrimary = true
 		}
 
-		cleanupMuts, err := f.abortCleanupMutationsForKey(ctx, key, primaryKey, startTS, readKeys)
+		cleanupMuts, err := f.abortCleanupMutationsForKey(ctx, key, meta, startTS, readKeys)
 		if err != nil {
 			return nil, false, err
 		}
@@ -3164,78 +3178,32 @@ func (f *kvFSM) buildAbortCleanupStoreMutations(ctx context.Context, muts []*pb.
 	return storeMuts, abortingPrimary, nil
 }
 
-func (f *kvFSM) appendRollbackRecord(ctx context.Context, primaryKey []byte, startTS uint64, storeMuts *[]*store.KVPairMutation, readKeys [][]byte) error {
-	// Desired invariant: for any (primaryKey, startTS) pair, at most
-	// one of {rollback marker, commit record} is present. The invariant
-	// holds when aborts/commits flow through the symmetric guards in
-	// this function and handleCommitRequest, but we cannot *assume* it
-	// on entry (a buggy client, replay, or race may violate it), so we
-	// verify it in-line below on both the first-time and idempotent
-	// paths.
-	//
-	// Idempotent rollback: if the marker already exists for this
-	// (primaryKey, startTS), skip the Put. Rollback markers are
-	// deterministic ({txnRollbackVersion}) and are written as normal
-	// values via Put; a second Put with applyStartTS=startTS would be
-	// rejected by the MVCC store as a write conflict because the key's
-	// latestCommitTS is already greater than startTS.
-	markerPresent, err := f.store.ExistsAt(ctx, txnRollbackKey(primaryKey, startTS), ^uint64(0))
+func (f *kvFSM) appendRollbackRecord(ctx context.Context, meta TxnMeta, startTS uint64, storeMuts *[]*store.KVPairMutation, readKeys [][]byte) error {
+	slot := meta.decisionSlot(startTS)
+	_, markerPresent, err := f.readDecision(ctx, slot, readKeys, false)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
-	if !markerPresent {
-		markerPresent, err = f.stagedTxnRecordExists(ctx, primaryKey, txnRollbackKey(primaryKey, startTS), readKeys)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Verify the invariant regardless of marker presence: if a commit
-	// record is present for this (primaryKey, startTS), refuse to
-	// write (or confirm) a rollback marker. This catches out-of-order
-	// apply where a COMMIT somehow landed after a prior ABORT, as
-	// well as the normal "commit wins over rollback" race.
-	commitExists, err := f.store.ExistsAt(ctx, txnCommitKey(primaryKey, startTS), ^uint64(0))
+	// Even a replay of a rollback marker must exclude an existing commit.
+	_, committed, err := f.readDecision(ctx, slot, readKeys, true)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
-	if !commitExists {
-		commitExists, err = f.stagedTxnRecordExists(ctx, primaryKey, txnCommitKey(primaryKey, startTS), readKeys)
-		if err != nil {
-			return err
-		}
-	}
-	if commitExists {
+	if committed {
 		return errors.WithStack(ErrTxnAlreadyCommitted)
 	}
-
 	if markerPresent {
 		return nil
 	}
-
+	if err := f.requireRollbackOwner(ctx, slot, readKeys); err != nil {
+		return err
+	}
 	*storeMuts = append(*storeMuts, &store.KVPairMutation{
 		Op:    store.OpTypePut,
-		Key:   txnRollbackKey(primaryKey, startTS),
-		Value: encodeTxnRollbackRecord(),
+		Key:   slot.key(false),
+		Value: txnrecord.WithOwner(encodeTxnRollbackRecord(), meta.Owner),
 	})
 	return nil
-}
-
-func (f *kvFSM) txnCommitTS(ctx context.Context, primaryKey []byte, startTS uint64) (uint64, bool, error) {
-	return f.txnCommitTSAtKey(ctx, txnCommitKey(primaryKey, startTS))
-}
-
-func (f *kvFSM) stagedTxnCommitTS(ctx context.Context, primaryKey []byte, startTS uint64, readKeys [][]byte) (uint64, bool, error) {
-	for _, key := range stagedVisibilityKeysForReadAlias(readKeys, primaryKey, txnCommitKey(primaryKey, startTS)) {
-		commitTS, committed, err := f.txnCommitTSAtKey(ctx, key)
-		if err != nil {
-			return 0, false, err
-		}
-		if committed {
-			return commitTS, true, nil
-		}
-	}
-	return 0, false, nil
 }
 
 func (f *kvFSM) stagedTxnRecordExists(ctx context.Context, primaryKey, recordKey []byte, readKeys [][]byte) (bool, error) {
@@ -3251,30 +3219,17 @@ func (f *kvFSM) stagedTxnRecordExists(ctx context.Context, primaryKey, recordKey
 	return false, nil
 }
 
-func (f *kvFSM) txnCommitTSAtKey(ctx context.Context, key []byte) (uint64, bool, error) {
-	b, err := f.store.GetAt(ctx, key, ^uint64(0))
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return 0, false, nil
-		}
-		return 0, false, errors.WithStack(err)
-	}
-	commitTS, derr := decodeTxnCommitRecord(b)
-	if derr != nil {
-		return 0, false, errors.WithStack(derr)
-	}
-	return commitTS, true, nil
-}
-
-func (f *kvFSM) prepareTxnMutation(ctx context.Context, mut *pb.Mutation, primaryKey []byte, startTS, expireAt, commitTS uint64) ([]*store.KVPairMutation, error) {
+func (f *kvFSM) prepareTxnMutation(ctx context.Context, mut *pb.Mutation, meta TxnMeta, startTS, expireAt uint64) ([]*store.KVPairMutation, error) {
 	if isTxnInternalKey(mut.Key) || f.isMigrationOnlyControlKeyForApply(mut.Key) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
+	primaryKey, commitTS := meta.PrimaryKey, meta.PrepareCommitTS
 	if err := f.validatePrepareLock(ctx, mut.Key, primaryKey, startTS, commitTS); err != nil {
 		return nil, err
 	}
 
 	lockVal := encodeTxnLock(txnLock{
+		Owner:        meta.Owner,
 		StartTS:      startTS,
 		CommitTS:     commitTS,
 		TTLExpireAt:  expireAt,
@@ -3378,7 +3333,7 @@ func storeMutationForIntent(key []byte, intent txnIntent) (*store.KVPairMutation
 	}
 }
 
-func (f *kvFSM) commitTxnKeyMutations(ctx context.Context, key, primaryKey []byte, startTS, commitTS uint64, readKeys [][]byte) ([]*store.KVPairMutation, bool, error) {
+func (f *kvFSM) commitTxnKeyMutations(ctx context.Context, key []byte, meta TxnMeta, startTS uint64, readKeys [][]byte) ([]*store.KVPairMutation, bool, error) {
 	lock, lockKey, intentKey, ok, err := f.txnLockForMutationKey(ctx, key, readKeys)
 	if err != nil {
 		return nil, false, err
@@ -3387,7 +3342,7 @@ func (f *kvFSM) commitTxnKeyMutations(ctx context.Context, key, primaryKey []byt
 		// Already resolved (committed/rolled back).
 		return nil, false, nil
 	}
-	if err := f.validatePreparedCommitLock(lock, key, primaryKey, startTS, commitTS); err != nil {
+	if err := f.validatePreparedCommitLock(lock, key, meta, startTS); err != nil {
 		return nil, false, err
 	}
 
@@ -3396,6 +3351,9 @@ func (f *kvFSM) commitTxnKeyMutations(ctx context.Context, key, primaryKey []byt
 		return nil, false, err
 	}
 
+	if !ok && lock.Owner != (txnOwner{}) {
+		return nil, false, errors.Wrap(ErrTxnInvalidMeta, "owned commit intent missing")
+	}
 	out := make([]*store.KVPairMutation, 0, txnCommitStoreMutationFactor)
 	if ok {
 		if intent.StartTS != startTS {
@@ -3411,7 +3369,11 @@ func (f *kvFSM) commitTxnKeyMutations(ctx context.Context, key, primaryKey []byt
 	return out, true, nil
 }
 
-func (f *kvFSM) validatePreparedCommitLock(lock txnLock, key, primaryKey []byte, startTS, commitTS uint64) error {
+func (f *kvFSM) validatePreparedCommitLock(lock txnLock, key []byte, meta TxnMeta, startTS uint64) error {
+	primaryKey, commitTS := meta.PrimaryKey, meta.CommitTS
+	if !lock.matchesOwnerForKey(meta, key) {
+		return errors.WithStack(ErrTxnInvalidMeta)
+	}
 	if isTxnInternalKey(key) || f.isMigrationOnlyControlKeyForApply(key) {
 		return errors.WithStack(ErrInvalidRequest)
 	}
@@ -3435,7 +3397,7 @@ func (f *kvFSM) validatePreparedCommitLock(lock txnLock, key, primaryKey []byte,
 // cleanup already ran for this (startTS, primaryKey) or the key was
 // never prepared. Emitting Deletes on already-tombstoned keys would
 // trigger MVCC write conflicts and has no observable effect.
-func (f *kvFSM) abortCleanupMutationsForKey(ctx context.Context, key, primaryKey []byte, startTS uint64, readKeys [][]byte) ([]*store.KVPairMutation, error) {
+func (f *kvFSM) abortCleanupMutationsForKey(ctx context.Context, key []byte, meta TxnMeta, startTS uint64, readKeys [][]byte) ([]*store.KVPairMutation, error) {
 	lock, lockKey, intentKey, ok, err := f.txnLockForMutationKey(ctx, key, readKeys)
 	if err != nil {
 		return nil, err
@@ -3446,7 +3408,7 @@ func (f *kvFSM) abortCleanupMutationsForKey(ctx context.Context, key, primaryKey
 	if lock.StartTS != startTS {
 		return nil, nil
 	}
-	if !bytes.Equal(lock.PrimaryKey, primaryKey) {
+	if !lock.matchesOwnerForKey(meta, key) || !bytes.Equal(lock.PrimaryKey, meta.PrimaryKey) {
 		return nil, errors.Wrapf(ErrTxnInvalidMeta, "abort primary_key mismatch for key %s", string(key))
 	}
 	return txnCleanupMutationsForKeys(lockKey, intentKey), nil

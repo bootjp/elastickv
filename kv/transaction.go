@@ -638,6 +638,9 @@ func combineApplyErrors(errs []error) error {
 }
 
 func (t *TransactionManager) Abort(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
+	if hasTxnOwner(reqs) {
+		return abortOwnedPrimary(ctx, t, reqs)
+	}
 	if HasCASMutation(reqs) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
@@ -679,6 +682,15 @@ func abortRequestFor(req *pb.Request) *pb.Request {
 	if abortTS <= startTS {
 		// Overflow: can't choose an abort timestamp strictly greater than startTS.
 		return nil
+	}
+	if meta.Owner != (txnOwner{}) {
+		if !validOwnerPhase(req, meta) || !ownerContainsPrimary(req, meta.PrimaryKey) {
+			return nil
+		}
+		muts = keyMutations(muts)
+		meta.OwnerManifest = nil
+		meta.PrepareCommitTS = 0
+		meta.LockTTLms = 0
 	}
 	meta.CommitTS = abortTS
 

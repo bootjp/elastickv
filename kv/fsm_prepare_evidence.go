@@ -35,7 +35,10 @@ func (f *kvFSM) validatePrepareLock(ctx context.Context, key, primaryKey []byte,
 	if err != nil {
 		return err
 	}
-	if exists && (lock.StartTS != startTS || !bytes.Equal(lock.PrimaryKey, primaryKey)) {
+	// An exact V6 replay returns before building new locks. No other
+	// request, including a legacy command, may reuse an owned lock.
+	legacy := txnDecisionSlot{primary: primaryKey, start: startTS}
+	if exists && !legacy.matches(lock) {
 		return NewTxnLockedError(key)
 	}
 	if exists && lock.CommitTS != commitTS {
