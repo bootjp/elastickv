@@ -87,6 +87,15 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	require.Error(t, testutil.RequireType[MVCCStartupMigrator](t, node).CompleteMVCCStartupMigration(ctx, cut))
 }
 
+func TestMVCCProtectedProofDistinguishesMissingDirectoryFromAbsentProof(t *testing.T) {
+	dir := t.TempDir()
+	_, err := readProtectedMVCCProofBytes(dir)
+	require.ErrorIs(t, err, errProtectedMVCCProofAbsent)
+	_, err = readProtectedMVCCProofBytes(filepath.Join(dir, "missing"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NotErrorIs(t, err, errProtectedMVCCProofAbsent)
+}
+
 func protectedMVCCMigrationFixture(t *testing.T) (ProtectedMVCCMigrationScope, ed25519.PrivateKey, MVCCStartupCut) {
 	t.Helper()
 	pub, signer, err := ed25519.GenerateKey(nil)

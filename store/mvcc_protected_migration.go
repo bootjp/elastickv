@@ -9,9 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 
-	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
@@ -112,7 +110,7 @@ func (s *pebbleStore) readProtectedMVCCProof(dir string, cut MVCCStartupCut) (mv
 
 func (s *pebbleStore) readProtectedMVCCProofFile(dir string, cut MVCCStartupCut) (mvccProtectedMigrationProof, []byte, error) {
 	var proof mvccProtectedMigrationProof
-	raw, err := readProtectedMVCCProofBytes(filepath.Join(dir, mvccProtectedMigrationProofFile))
+	raw, err := readProtectedMVCCProofBytes(dir)
 	if err != nil {
 		return proof, nil, err
 	}
@@ -130,10 +128,15 @@ func (s *pebbleStore) readProtectedMVCCProofFile(dir string, cut MVCCStartupCut)
 	return proof, raw, errors.WithStack(err)
 }
 
-func readProtectedMVCCProofBytes(path string) ([]byte, error) {
-	info, err := atomicdir.Lstat(path)
+func readProtectedMVCCProofBytes(dir string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer root.Close()
+	info, err := root.Lstat(mvccProtectedMigrationProofFile)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, errors.WithStack(errors.Mark(err, errProtectedMVCCProofAbsent))
+		return nil, errors.Join(errProtectedMVCCProofAbsent, err)
 	}
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -141,7 +144,7 @@ func readProtectedMVCCProofBytes(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxMVCCProtectedMigrationProof {
 		return nil, errors.New("invalid protected MVCC proof file")
 	}
-	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	file, err := root.OpenFile(mvccProtectedMigrationProofFile, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, errors.Wrap(err, "open existing protected MVCC proof")
 	}
