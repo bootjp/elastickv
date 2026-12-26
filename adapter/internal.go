@@ -1983,6 +1983,16 @@ func stampRequestMutationCommitTS(reqs []*pb.Request, commitTS uint64) error {
 	return nil
 }
 
+// Legacy batches skip undecodable metadata here. Item attempts must
+// always reach the stamp as a single validated one-phase operation.
+func forwardedStampMeta(req *pb.Request, count int) (kv.TxnMeta, bool, error) {
+	meta, err := kv.DecodeTxnMetaForLeaderStamp(req)
+	if kv.HasDynamoItemMeta(req) && (count != 1 || err != nil) {
+		return kv.TxnMeta{}, false, errors.Join(kv.ErrInvalidRequest, err)
+	}
+	return meta, err == nil, nil
+}
+
 // collectForwardedTxnMetas also reports whether an already-set commit timestamp
 // arrived on a resolution request. Only COMMIT and ABORT replay a timestamp the
 // primary recorded; Phase_NONE is a one-phase transaction that chose its own and
@@ -1999,8 +2009,11 @@ func collectForwardedTxnMetas(reqs []*pb.Request) ([]forwardedTxnMetaToUpdate, u
 		if !ok {
 			continue
 		}
-		meta, err := kv.DecodeTxnMeta(m.Value)
+		meta, valid, err := forwardedStampMeta(r, len(reqs))
 		if err != nil {
+			return nil, 0, false, err
+		}
+		if !valid {
 			continue
 		}
 		// Narrowed for every meta, not only the ones that arrive carrying a

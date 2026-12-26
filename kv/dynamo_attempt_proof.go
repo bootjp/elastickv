@@ -9,9 +9,10 @@ import (
 
 // ResolveDynamoAttempt checks every dispatch that could have committed the
 // same one-phase item write. A false result without error requires a later
-// write that prevents the original snapshot from ever applying.
+// write that prevents the original snapshot from ever applying. Without
+// a candidate timestamp (lost forwarded reply), only success is provable.
 func ResolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], candidates []uint64) (bool, error) {
-	if req == nil || req.StartTS == 0 || len(req.TxnAttemptID) != txnAttemptIDSize || len(candidates) == 0 || len(req.Elems) == 0 {
+	if req == nil || req.StartTS == 0 || len(req.TxnAttemptID) != txnAttemptIDSize || len(req.Elems) == 0 {
 		return false, ErrTransactionOutcomeUnknown
 	}
 	primary := transactionPrimaryKey(req.Elems, req.PrimaryKey)
@@ -78,6 +79,9 @@ func (s *ShardStore) dynamoReceiptStore(ctx context.Context, primary []byte, obs
 }
 
 func resolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], primary []byte, candidates []uint64) (bool, error) {
+	if len(candidates) == 0 {
+		return confirmForwardedDynamoAttempt(ctx, st, req, primary)
+	}
 	// Read the OCC barrier first. A subsequent negative receipt read alone
 	// could otherwise race the delayed commit we are trying to rule out.
 	latest, exists, err := st.LatestCommitTS(ctx, primary)
@@ -100,6 +104,24 @@ func resolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *Operatio
 	// including compaction in progress. Visibility itself is irrelevant.
 	_, err = st.ExistsAt(ctx, primary, req.StartTS)
 	return false, errors.WithStack(err)
+}
+
+func confirmForwardedDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], primary []byte) (bool, error) {
+	// A forwarded proof needs a pinned route at ingress and after the read.
+	if req.ObservedRouteVersion == 0 || req.CommitTS != 0 || req.PrevCommitTS != 0 {
+		return false, ErrTransactionOutcomeUnknown
+	}
+	meta := TxnMeta{PrimaryKey: primary, AttemptID: req.TxnAttemptID, DynamoItemReceipt: req.DynamoItemReceipt}
+	key := meta.attemptReceiptKey()
+	ts, ok, err := st.LatestCommitTS(ctx, key)
+	if err != nil || !ok || ts <= req.StartTS {
+		return false, errors.Join(ErrTransactionOutcomeUnknown, err)
+	}
+	matched, err := txnReceiptAtKey(ctx, st, meta.AttemptID, ts, key)
+	if err != nil || !matched {
+		return false, errors.Join(ErrTransactionOutcomeUnknown, err)
+	}
+	return true, nil
 }
 
 func probeDynamoReceipts(ctx context.Context, st store.MVCCStore, meta TxnMeta, startTS uint64, candidates []uint64) (bool, error) {

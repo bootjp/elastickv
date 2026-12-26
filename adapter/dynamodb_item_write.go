@@ -309,23 +309,36 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	if err != nil {
 		return nil, nil, err
 	}
+	commitTS := plan.req.CommitTS
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
-		return itemWriteDispatchFailure(plan, readTimestamp, plan.req.CommitTS, legacy, dispErr)
+		if !legacy && commitTS == 0 {
+			return d.resolveForwardedItem(ctx, tableName, plan, dispErr)
+		}
+		return itemWriteDispatchFailure(plan, readTimestamp, commitTS, legacy, dispErr)
 	}
 	return d.finishItemWriteAttempt(ctx, tableName, plan)
 }
 
-// Choose the format once, on the owner of the actual item. An index entry
-// or the old physical location can precede the target in byte order.
+// Without a returned timestamp a forwarded attempt can only be proved
+// by its own receipt. Never infer rejection from a miss or resubmit it.
+func (d *DynamoDBServer) resolveForwardedItem(ctx context.Context, tableName string, plan *itemWritePlan, dispatchErr error) (*itemWritePlan, *reusableItemWrite, error) {
+	if !shouldPreserveTransactWriteAttempt(dispatchErr) && !errors.Is(dispatchErr, kv.ErrTransactionOutcomeUnknown) {
+		return nil, nil, dispatchErr
+	}
+	landed, err := kv.ResolveDynamoAttempt(ctx, d.store, plan.req, nil)
+	if err != nil || !landed || plan.req.ObservedRouteVersion != d.itemAttemptRoute() {
+		return nil, nil, errors.Join(kv.ErrTransactionOutcomeUnknown, dispatchErr, err)
+	}
+	return d.finishItemWriteAttempt(ctx, tableName, plan)
+}
+
+// Choose the format once using the actual item's group, even if this
+// ingress must forward. An index or an old location can sort first.
 func (d *DynamoDBServer) prepareItemAttempt(ctx context.Context, req *kv.OperationGroup[kv.OP], observed uint64) (bool, error) {
 	if len(req.Elems) == 0 || req.Elems[0] == nil || len(req.Elems[0].Key) == 0 {
 		return false, errors.New("missing DynamoDB item mutation")
 	}
 	key := req.Elems[0].Key
-	if !d.itemAttemptOwner(key) {
-		// Forward once. Only the leader may issue the commit timestamp.
-		return true, nil
-	}
 	legacy, err := d.itemWriteLegacyAttempt(ctx, req)
 	if err != nil {
 		return false, err
@@ -333,11 +346,12 @@ func (d *DynamoDBServer) prepareItemAttempt(ctx context.Context, req *kv.Operati
 	if err := d.selectItemReceipt(ctx, req, key, legacy); err != nil {
 		return false, err
 	}
-	if !legacy {
-		if observed != d.itemAttemptRoute() {
-			return false, kv.ErrRouteWriteFenced
-		}
-		req.ObservedRouteVersion = observed
+	if err := d.bindItemAttempt(req, observed, legacy); err != nil {
+		return false, err
+	}
+	if !d.canStampItemAttempt(key) {
+		// Keep the identity and namespace. Only the owner stamps this write.
+		return legacy, nil
 	}
 	// Allocate through the coordinator so TSO-enabled deployments use the
 	// same timestamp source as Dispatch.
@@ -345,10 +359,10 @@ func (d *DynamoDBServer) prepareItemAttempt(ctx context.Context, req *kv.Operati
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
-	return legacy, setItemWriteAttemptID(req, legacy)
+	return legacy, nil
 }
 
-func (d *DynamoDBServer) itemAttemptOwner(key []byte) bool {
+func (d *DynamoDBServer) canStampItemAttempt(key []byte) bool {
 	return d.coordinator.IsLeader() && d.coordinator.IsLeaderForKey(key)
 }
 
@@ -412,10 +426,14 @@ func (d *DynamoDBServer) itemWriteLegacyAttempt(ctx context.Context, req *kv.Ope
 	return false, nil
 }
 
-func setItemWriteAttemptID(req *kv.OperationGroup[kv.OP], legacy bool) error {
+func (d *DynamoDBServer) bindItemAttempt(req *kv.OperationGroup[kv.OP], observed uint64, legacy bool) error {
 	if legacy {
 		return nil
 	}
+	if observed != d.itemAttemptRoute() {
+		return kv.ErrRouteWriteFenced
+	}
+	req.ObservedRouteVersion = observed
 	id, err := newTxnAttemptID()
 	if err != nil {
 		return errors.WithStack(err)
@@ -435,7 +453,7 @@ func (d *DynamoDBServer) itemWriteReuseAttempt(
 	if pending.plan.req.ObservedRouteVersion != d.itemAttemptRoute() {
 		return nil, pending, kv.ErrTransactionOutcomeUnknown
 	}
-	if !d.itemAttemptOwner(pending.plan.req.Elems[0].Key) {
+	if !d.canStampItemAttempt(pending.plan.req.Elems[0].Key) {
 		return d.resolveReuseWriteConflict(ctx, tableName, pending, 0, kv.ErrTransactionOutcomeUnknown)
 	}
 	commitTS, err := kv.NextTimestampAfterThrough(ctx, d.coordinator, pending.plan.req.StartTS, "dynamodb item-write reuse: allocate commitTS")

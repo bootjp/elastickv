@@ -383,7 +383,7 @@ func (t *leaseRefreshingTxn) stampLeaderIssuedTxnForVerifiedLocalCommit(ctx cont
 	if r == nil {
 		return 0, nil
 	}
-	meta, err := DecodeTxnMeta(metaMutation.Value)
+	meta, err := DecodeTxnMetaForLeaderStamp(r)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
@@ -1117,7 +1117,7 @@ func (c *ShardedCoordinator) dispatchAdmitted(ctx context.Context, reqs *Operati
 		ctx = context.Background()
 	}
 
-	if err := validateOperationGroupForDispatch(reqs); err != nil {
+	if err := validateShardedDispatch(ctx, reqs); err != nil {
 		return nil, err
 	}
 
@@ -3497,6 +3497,16 @@ func maxStagedVisibilityLatestCommitTS(liveTS uint64, liveExists bool, stagedTS 
 }
 
 var _ Coordinator = (*ShardedCoordinator)(nil)
+
+func validateShardedDispatch(ctx context.Context, reqs *OperationGroup[OP]) error {
+	if err := validateOperationGroupForDispatch(reqs); err != nil {
+		return err
+	}
+	if reqs.DynamoItemReceipt && reqs.CommitTS == 0 && ctx.Value(leaderIssuedCommitTSContextKey{}) != true {
+		return ErrInvalidRequest
+	}
+	return nil
+}
 
 func validateOperationGroupForDispatch(reqs *OperationGroup[OP]) error {
 	if err := validateOperationGroup(reqs); err != nil {
