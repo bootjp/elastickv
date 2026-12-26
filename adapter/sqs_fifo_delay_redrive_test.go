@@ -147,7 +147,7 @@ func TestSQSFIFOIndexedDelayedHeadPrecedesImmediateRedrive(t *testing.T) {
 	ctx := context.Background()
 	out, err := srv.sendMessageCore(ctx, fifoDelayDLQ, sqsSendMessageInput{MessageBody: "A", MessageGroupId: "g", MessageDeduplicationId: "A"})
 	require.NoError(t, err)
-	first := out["MessageId"]
+	first := out.MessageID
 	require.NoError(t, srv.setQueueAttributesCore(ctx, fifoDelayDLQ, map[string]string{"DelaySeconds": "900"}))
 	second := sendDelayTestMessage(t, srv, "B", "g")
 	for range 2 {

@@ -176,7 +176,7 @@ func (s *SQSServer) sendFifoMessage(
 	dedupID string,
 	delay int64,
 	readTimestamp kv.ReadTimestamp,
-) (map[string]string, bool, error) {
+) (*sqsSendMessageResult, bool, error) {
 	readTS := readTimestamp.Timestamp()
 	// HT-FIFO: hash the MessageGroupId once at the entry point so
 	// every key built in this transaction (data, vis, byage, dedup,
@@ -193,11 +193,11 @@ func (s *SQSServer) sendFifoMessage(
 		// AWS semantics: dedup hit returns success with the original
 		// message-id, no error. Idempotent-by-design retries from a
 		// crashed-and-restarted producer keep working.
-		return map[string]string{
-			sqsFieldMessageID:              dedup.MessageID,
-			sqsFieldMD5OfMessageBody:       sqsMD5Hex([]byte(in.MessageBody)),
-			sqsFieldMD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
-			"SequenceNumber":               strconv.FormatUint(dedup.OriginalSequence, 10),
+		return &sqsSendMessageResult{
+			MessageID:              dedup.MessageID,
+			MD5OfMessageBody:       sqsMD5Hex([]byte(in.MessageBody)),
+			MD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
+			SequenceNumber:         strconv.FormatUint(dedup.OriginalSequence, 10),
 		}, false, nil
 	}
 
@@ -266,11 +266,11 @@ func (s *SQSServer) sendFifoMessage(
 	if meta.PartitionCount > 1 {
 		s.observePartitionMessage(queueName, partition, SQSPartitionActionSend)
 	}
-	return map[string]string{
-		sqsFieldMessageID:        rec.MessageID,
-		"MD5OfMessageBody":       rec.MD5OfBody,
-		"MD5OfMessageAttributes": md5OfAttributesHex(in.MessageAttributes),
-		"SequenceNumber":         strconv.FormatUint(nextSeq, 10),
+	return &sqsSendMessageResult{
+		MessageID:              rec.MessageID,
+		MD5OfMessageBody:       rec.MD5OfBody,
+		MD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
+		SequenceNumber:         strconv.FormatUint(nextSeq, 10),
 	}, false, nil
 }
 

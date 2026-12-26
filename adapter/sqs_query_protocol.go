@@ -337,7 +337,7 @@ func (s *SQSServer) handleQuerySendMessage(w http.ResponseWriter, r *http.Reques
 		writeSQSQueryError(w, err)
 		return
 	}
-	writeSQSQueryResponse(w, "SendMessage", querySendMessageResultFromMap(out))
+	writeSQSQueryResponse(w, "SendMessage", out)
 }
 
 func (s *SQSServer) handleQueryReceiveMessage(w http.ResponseWriter, r *http.Request, form url.Values) {
@@ -1046,23 +1046,6 @@ func queryTagPairs(tags map[string]string) []queryTagPair {
 		out = append(out, queryTagPair{Key: k, Value: tags[k]})
 	}
 	return out
-}
-
-type querySendMessageResult struct {
-	XMLName                xml.Name `xml:"SendMessageResult"`
-	MessageId              string   `xml:"MessageId"`
-	MD5OfMessageBody       string   `xml:"MD5OfMessageBody"`
-	MD5OfMessageAttributes string   `xml:"MD5OfMessageAttributes,omitempty"`
-	SequenceNumber         string   `xml:"SequenceNumber,omitempty"`
-}
-
-func querySendMessageResultFromMap(out map[string]string) querySendMessageResult {
-	return querySendMessageResult{
-		MessageId:              out[sqsFieldMessageID],
-		MD5OfMessageBody:       out["MD5OfMessageBody"],
-		MD5OfMessageAttributes: out["MD5OfMessageAttributes"],
-		SequenceNumber:         out["SequenceNumber"],
-	}
 }
 
 type queryReceiveMessageResult struct {
