@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/distribution"
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
@@ -67,6 +68,7 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.True(t, ok)
 	native, _, authoritative := configuration.NativeConfigurationSnapshot()
 	require.True(t, authoritative)
+	checkNativeCleanupDuringHistoryHold(t, runtime, native.Index)
 	cmd := kv.MVCCActivationCommand{Group: group.ID, Lineage: trust.Lineage, Configuration: native}
 	writeArtifact("group-7.request.json", cmd)
 	issued, err := submitMVCCActivation(t.Context(), runtime, runtime.Engine, activationDir, &trust)
@@ -120,6 +122,50 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.ErrorContains(t, err, "read authenticated WAL commit")
 	require.NoFileExists(t, commit)
 	require.FileExists(t, recovered)
+}
+
+func checkNativeCleanupDuringHistoryHold(t *testing.T, runtime *clusterbootstrap.GroupRuntime, configuration uint64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	const jobID = 8
+	start := distribution.MigrationStagedDataKeyPrefix(jobID)
+	end := store.PrefixScanEnd(start)
+	key := distribution.MigrationStagedDataKey(jobID, []byte("held"))
+	require.NoError(t, runtime.Store.PutAt(ctx, key, []byte("value"), 10, 0))
+	hold := store.MVCCHistoryHold{
+		Source: store.MigrationCaptureIdentity{JobID: jobID, SourceGroupID: runtime.Spec.ID, Generation: 1,
+			Index: configuration, Lineage: [32]byte{1}},
+		ConfigurationIndex: configuration, Start: start, End: end,
+	}
+	proposeHold := func(phase store.MVCCHistoryHoldPhase) {
+		t.Helper()
+		cmd, err := kv.MarshalMVCCHistoryHold(kv.MVCCHistoryHoldCommand{Hold: hold, Phase: phase})
+		require.NoError(t, err)
+		result, err := runtime.Engine.Propose(ctx, cmd)
+		require.NoError(t, err)
+		require.IsType(t, store.MVCCHistoryWatermarks{}, result.Response)
+		hold.PrepareIndex = result.CommitIndex
+	}
+	proposeHold(store.MVCCHistoryPrepare)
+	cleanup, err := kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: jobID,
+		Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, RangeStart: start, RangeEnd: end,
+		MaxCommitTs: 10, KeyFamily: 1, RequireConfigurationIndex: true, ExpectedConfigurationIndex: configuration})
+	require.NoError(t, err)
+	result, err := runtime.Engine.Propose(ctx, cleanup)
+	require.NoError(t, err, "a replicated hold conflict must advance Raft apply")
+	verdict, ok := result.Response.(error)
+	require.True(t, ok)
+	require.ErrorIs(t, verdict, store.ErrMVCCHistoryHeld)
+	value, err := runtime.Store.GetAt(ctx, key, 10)
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+	proposeHold(store.MVCCHistoryRelease)
+	result, err = runtime.Engine.Propose(ctx, cleanup)
+	require.NoError(t, err)
+	require.IsType(t, store.CleanupVersionsResult{}, result.Response)
+	_, err = runtime.Store.GetAt(ctx, key, 10)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
 func checkMVCCHistoryRoundTrip(t *testing.T, runtime *clusterbootstrap.GroupRuntime, listener net.Listener) {

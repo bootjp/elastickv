@@ -112,6 +112,7 @@ func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner s
 // voter skip a committed cleanup.
 func isMigrationCleanupOrdinaryApplyError(err error) bool {
 	return errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrMigrationRetired) ||
+		errors.Is(err, store.ErrMVCCHistoryHeld) ||
 		errors.Is(err, ErrInvalidRequest) ||
 		errors.Is(err, store.ErrInvalidImportVersion) ||
 		// A malformed or out-of-range cursor is decided from the request alone,

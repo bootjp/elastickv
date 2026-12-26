@@ -18,12 +18,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -405,6 +407,7 @@ func NewPebbleStore(dir string, opts ...PebbleStoreOption) (MVCCStore, error) {
 }
 
 func newPebbleStoreInFormat(dir string, format pebbleKeyFormat, opts ...PebbleStoreOption) (*pebbleStore, error) {
+	dir = filepath.Clean(dir)
 	restoreLock, err := lockPebbleRestoreDir(dir)
 	if err != nil {
 		return nil, err
@@ -438,11 +441,13 @@ func initializeFreshV2(dir string) error {
 		if len(entries) > 0 {
 			return nil
 		}
-		// Preserve ownership and permissions of a caller-created directory.
-		return writeSnapshotCandidate(dir, pebbleMemComparableKeys, false, func(*pebble.DB) error { return nil })
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return errors.WithStack(err)
 	}
+	return publishFreshV2(dir, info)
+}
+
+func publishFreshV2(dir string, existing os.FileInfo) error {
 	stage, err := makeSiblingTempDir(dir, "initial-v2")
 	if err != nil {
 		return err
@@ -451,10 +456,55 @@ func initializeFreshV2(dir string) error {
 	if err := writeSnapshotCandidate(stage, pebbleMemComparableKeys, false, func(*pebble.DB) error { return nil }); err != nil {
 		return err
 	}
-	if err := atomicdir.RenameSibling(stage, dir); err != nil {
+	root, err := os.OpenRoot(filepath.Dir(dir))
+	if err != nil {
 		return errors.WithStack(err)
 	}
-	return syncPebbleDirectory(filepath.Dir(dir))
+	defer root.Close()
+	if existing != nil {
+		if err := preserveStoreDirectoryMetadata(root, filepath.Base(stage), existing); err != nil {
+			return err
+		}
+	}
+	parent, err := root.Open(".")
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer parent.Close()
+	// Native rename replaces an existing empty directory atomically and rejects
+	// a destination that acquired entries during candidate creation.
+	fd := int(parent.Fd())
+	if err := unix.Renameat(fd, filepath.Base(stage), fd, filepath.Base(dir)); err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(parent.Sync())
+}
+
+func preserveStoreDirectoryMetadata(root *os.Root, stage string, existing os.FileInfo) error {
+	file, err := root.Open(stage)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	want, wantOK := existing.Sys().(*syscall.Stat_t)
+	have, haveOK := info.Sys().(*syscall.Stat_t)
+	if !wantOK || !haveOK {
+		return errors.New("cannot preserve ownership of the existing Pebble directory")
+	}
+	if want.Uid != have.Uid || want.Gid != have.Gid {
+		if err := file.Chown(int(want.Uid), int(want.Gid)); err != nil {
+			return errors.WithStack(err)
+		}
+	}
+	mode := existing.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	if err := file.Chmod(mode); err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(file.Sync())
 }
 
 // newPebbleStoreInFormatLocked requires the sibling restore lock, including
