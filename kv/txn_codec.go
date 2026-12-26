@@ -81,9 +81,7 @@ func EncodeTxnMeta(m TxnMeta) []byte {
 		if !validDynamoItemMeta(m) {
 			return nil
 		}
-		encoded := encodeTxnMetaV2(m)
-		encoded[0] = txnMetaVersionV5
-		return append(encoded, m.AttemptID...)
+		return encodeDynamoItemMeta(m)
 	}
 	if len(m.AttemptID) != 0 {
 		encoded := encodeTxnMetaV2(m)
@@ -100,6 +98,12 @@ func EncodeTxnMeta(m TxnMeta) []byte {
 		return encodeTxnMetaV2(m)
 	}
 	return encodeTxnMetaV1(m)
+}
+
+func encodeDynamoItemMeta(m TxnMeta) []byte {
+	encoded := encodeTxnMetaV2(m)
+	encoded[0] = txnMetaVersionV5
+	return append(encoded, m.AttemptID...)
 }
 
 func encodeTxnMetaV1(m TxnMeta) []byte {
@@ -207,8 +211,12 @@ func decodeTxnMetaV4(b []byte) (TxnMeta, error) {
 }
 
 func validDynamoItemMeta(m TxnMeta) bool {
+	return m.PrevCommitTS < m.CommitTS && validDynamoItemIdentity(m)
+}
+
+func validDynamoItemIdentity(m TxnMeta) bool {
 	_, ok := dynamoPhysicalGeneration(m.PrimaryKey, dynamoItemPrefixBytes)
-	return ok && len(m.AttemptID) == txnAttemptIDSize && m.PrevCommitTS < m.CommitTS && m.LockTTLms == 0 && m.PrepareCommitTS == 0
+	return ok && len(m.AttemptID) == txnAttemptIDSize && m.LockTTLms == 0 && m.PrepareCommitTS == 0
 }
 
 // The item suffix is binary and can itself contain a separator.

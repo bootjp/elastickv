@@ -107,9 +107,12 @@ and removal disabled. Never bypass V4, snapshot or bootstrap checks.
 
 ## Identity and retries
 
-Only a new, enabled one-phase DynamoDB single-item plan with a locally
-certified owner selects V5. Carry the format in the operation and
-metadata. Set the primary to the first written item (put target or
+Only a new, enabled one-phase DynamoDB single-item plan with a certified
+item group selects V5. At ingress, choose the format and generate the
+attempt ID before checking whether this process can issue a timestamp.
+The default group's leadership affects timestamp allocation only. The
+item group's applied configuration determines its receipt format.
+Carry the format in the operation and metadata. Set the primary to the first written item (put target or
 deleted source), including the table generation and full encoded key,
 even when an index or old location sorts first. V4 retains the original
 minimum-key primary. Use a separate reserved
@@ -131,7 +134,17 @@ attempt. A changed route, lost proof, unsupported fallback, mismatched
 identity or failed fence yields outcome unknown. Do not mint a new ID
 or recompute after an unproven outcome. A follower or a node that does
 not lead the item group forwards the first plan without a timestamp
-and requests one from its owner. It cannot reuse an ambiguous result.
+and requests one from its owner. The same rule applies when the item
+leader delegates timestamp issuance to the local verified proposal path.
+A V4-capable group retains its attempt ID during a rolling upgrade. An
+activated group hands off an unstamped first V5 operation. Only the
+owner's stamping path accepts this form. Both the durable decoder and the
+Raft frame require a commit timestamp. A retry must already be stamped.
+
+If the forwarded response is lost, the sender has no candidate timestamp.
+It can acknowledge only a matching receipt newer than the read, on the
+same tracked route after a read fence. A missing or superseded receipt
+cannot prove rejection. Do not retry or replan an ambiguous forward.
 
 A certified pre-apply rejection of a first dispatch can replan. A
 rejection of a retry cannot cancel an earlier ambiguous result. Only

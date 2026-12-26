@@ -35,6 +35,12 @@ func ForwardOnePhaseDecisionEligible(reqs []*pb.Request) bool {
 		return false
 	}
 	req := reqs[0]
+	if HasDynamoItemMeta(req) {
+		// The sender still has the unstamped image after a remote
+		// owner supplied the timestamp and proved an apply rejection.
+		meta, err := DecodeTxnMetaForLeaderStamp(req)
+		return err == nil && meta.PrevCommitTS == 0
+	}
 	if !req.IsTxn {
 		return true
 	}

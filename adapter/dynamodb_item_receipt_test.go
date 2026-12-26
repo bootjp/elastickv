@@ -9,6 +9,7 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // The original append commits, then a successful reuse writes no second
@@ -58,18 +59,24 @@ func (s *itemFormatStore) ReadFenceRouteVersion() uint64 { return s.route }
 
 type itemFormatCoordinator struct {
 	*dedupTestCoordinator
-	writes []kv.OperationGroup[kv.OP]
-	after  func()
-	err    error
-	remote bool
+	writes            []kv.OperationGroup[kv.OP]
+	after             func()
+	err               error
+	remote            bool
+	otherDefault      bool
+	rejectBeforeApply bool
 }
 
+func (c *itemFormatCoordinator) IsLeader() bool             { return !c.otherDefault }
 func (c *itemFormatCoordinator) IsLeaderForKey([]byte) bool { return !c.remote }
 func (c *itemFormatCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
 	if isDynamoSnapshotSealRequest(req) {
 		return c.dedupTestCoordinator.Dispatch(ctx, req)
 	}
 	c.writes = append(c.writes, *req)
+	if c.rejectBeforeApply {
+		return nil, c.err
+	}
 	if len(c.writes) > 1 {
 		return nil, store.ErrWriteConflict
 	}
@@ -161,16 +168,62 @@ func TestItemWriteDedupRouteChangedOrOwnerLost(t *testing.T) {
 	}
 }
 
-func TestItemWriteDedupRemoteOwnerDoesNotMintTimestamp(t *testing.T) {
+func TestItemWriteDedupSplitLeadershipAndForwardedReceipt(t *testing.T) {
 	t.Parallel()
-	server, _, coord := newItemFormatServer(t, true)
-	coord.remote = true
-	coord.err = store.ErrWriteConflict
-	_, err := server.updateItemWithRetry(t.Context(), appendListInput())
-	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
-	require.Len(t, coord.writes, 1)
-	require.Zero(t, coord.writes[0].CommitTS)
-	require.Empty(t, coord.writes[0].TxnAttemptID)
+	for _, tc := range []struct {
+		name                         string
+		active, remote, otherDefault bool
+	}{
+		{"split V5", true, false, true},
+		{"follower V5", true, true, false},
+		{"follower V4", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, st, coord := newItemFormatServer(t, tc.active)
+			coord.otherDefault, coord.remote = tc.otherDefault, tc.remote
+			coord.err = kv.ErrTransactionOutcomeUnknown
+			plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+			require.Len(t, coord.writes, 1)
+			write := coord.writes[0]
+			require.Zero(t, write.CommitTS, "the ingress must leave timestamp allocation to the owner")
+			require.Len(t, write.TxnAttemptID, 16)
+			require.Equal(t, tc.active, write.DynamoItemReceipt)
+			require.Equal(t, 1, st.probes)
+			require.NoError(t, err, "a matching receipt proves the lost response")
+			require.NotNil(t, plan)
+			require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, dedupItemTable()))
+			primary := kv.PrimaryKeyForElems(write.Elems)
+			if tc.active {
+				primary = write.Elems[0].Key
+				require.Equal(t, primary, write.PrimaryKey)
+			}
+			ts, found, err := st.LatestCommitTS(t.Context(), primary)
+			require.NoError(t, err)
+			require.True(t, found)
+			meta := kv.TxnMeta{PrimaryKey: primary, AttemptID: write.TxnAttemptID, CommitTS: ts, DynamoItemReceipt: tc.active}
+			receipt, err := meta.AttemptReceiptMutation()
+			require.NoError(t, err)
+			value, present, err := st.CommittedValueAt(t.Context(), receipt.Key, ts)
+			require.NoError(t, err)
+			require.True(t, present)
+			require.Equal(t, receipt.Value, value)
+		})
+	}
+}
+
+func TestItemWriteDedupForwardedMissingReceiptStops(t *testing.T) {
+	t.Parallel()
+	for _, active := range []bool{true, false} {
+		server, _, coord := newItemFormatServer(t, active)
+		coord.remote, coord.rejectBeforeApply = true, true
+		coord.err = store.ErrWriteConflict
+		_, err := server.updateItemWithRetry(t.Context(), appendListInput())
+		require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+		require.Len(t, coord.writes, 1)
+		require.Zero(t, coord.writes[0].CommitTS)
+		require.Len(t, coord.writes[0].TxnAttemptID, 16)
+		require.Equal(t, []string{"1", "2"}, readListValues(t, server, dedupItemTable()))
+	}
 }
 
 func TestItemWriteDedupNoDowngradeOnRecertification(t *testing.T) {
@@ -207,11 +260,91 @@ func TestItemWriteDedupRemoteOwnerWireTimestamp(t *testing.T) {
 	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("value")}}}
 	legacy, err := d.prepareItemAttempt(ctx, req, d.itemAttemptRoute())
 	require.NoError(t, err)
-	require.True(t, legacy)
+	require.False(t, legacy)
+	require.Len(t, req.TxnAttemptID, 16)
 	require.NoError(t, d.commitItemWrite(ctx, kv.ReadTimestamp{}, req))
 	require.Len(t, txn.reqs, 1)
 	meta, err := kv.DecodeTxnMeta(txn.reqs[0].Mutations[0].Value)
 	require.NoError(t, err)
 	require.Zero(t, meta.CommitTS, "the owner must issue the commit timestamp")
-	require.Empty(t, meta.AttemptID)
+	require.Equal(t, req.TxnAttemptID, meta.AttemptID)
+	require.False(t, meta.DynamoItemReceipt)
+	owner := NewInternalWithEngine(nil, nil, kv.NewHLC(), nil)
+	stamped, err := owner.fillForwardedTxnCommitTS(ctx, txn.reqs, req.StartTS)
+	require.NoError(t, err)
+	require.Greater(t, stamped, req.StartTS)
+	after, err := kv.DecodeTxnMeta(txn.reqs[0].Mutations[0].Value)
+	require.NoError(t, err)
+	require.Equal(t, meta.AttemptID, after.AttemptID)
+	require.Equal(t, stamped, after.CommitTS)
+	require.False(t, after.DynamoItemReceipt)
+}
+
+func TestItemWriteDedupForwardedV5Stamp(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, nil, 1)
+	txn := &receiptForwardTxn{}
+	server, st, coord := newItemFormatServer(t, true)
+	coord.remote = true
+	key := []byte(kv.DynamoItemPrefix + "table|1|a")
+	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("body")}}}
+	legacy, err := server.prepareItemAttempt(ctx, req, server.itemAttemptRoute())
+	require.NoError(t, err)
+	require.False(t, legacy)
+	require.True(t, req.DynamoItemReceipt)
+	require.Len(t, req.TxnAttemptID, 16)
+	require.Zero(t, req.CommitTS)
+
+	groups := map[uint64]*kv.ShardGroup{1: {Engine: &casRPCFollower{}, Store: st, Txn: txn}}
+	shards := kv.NewShardStore(routes, groups)
+	c := kv.NewShardedCoordinator(routes, groups, 1, kv.NewHLC(), shards)
+	req.ObservedRouteVersion = kv.EncodeObservedRouteVersion(shards.ReadFenceRouteVersion())
+	_, err = c.Dispatch(ctx, req)
+	require.ErrorIs(t, err, kv.ErrInvalidRequest, "only a leader-issued dispatch may hand off a pending item")
+	require.Empty(t, txn.reqs)
+	_, err = kv.DispatchWithLeaderIssuedCommitTS(ctx, c, req)
+	require.NoError(t, err)
+	require.Len(t, txn.reqs, 1)
+	wire := txn.reqs[0].Mutations[0].Value
+	require.True(t, kv.HasDynamoItemMeta(txn.reqs[0]))
+	_, err = kv.DecodeTxnMeta(wire)
+	require.Error(t, err, "pending metadata must never be a committed V5 frame")
+	owner := NewInternalWithEngine(nil, nil, kv.NewHLC(), nil)
+	missing := proto.CloneOf(txn.reqs[0])
+	missing.Ts = 0
+	_, err = owner.stampTimestamps(ctx, &pb.ForwardRequest{IsTxn: true, Requests: []*pb.Request{missing}})
+	require.ErrorIs(t, err, kv.ErrInvalidRequest)
+	require.Zero(t, missing.Ts, "the receiver may not invent an OCC read timestamp")
+	require.Equal(t, wire, missing.Mutations[0].Value)
+	stamped, err := owner.stampTimestamps(ctx, &pb.ForwardRequest{IsTxn: true, Requests: txn.reqs})
+	require.NoError(t, err)
+	require.Equal(t, req.StartTS, txn.reqs[0].Ts)
+	after, err := kv.DecodeTxnMeta(txn.reqs[0].Mutations[0].Value)
+	require.NoError(t, err)
+	require.True(t, after.DynamoItemReceipt)
+	require.Equal(t, req.TxnAttemptID, after.AttemptID)
+	require.Equal(t, key, after.PrimaryKey)
+	require.Greater(t, stamped, req.StartTS)
+	require.Equal(t, stamped, after.CommitTS)
+}
+
+func TestItemWriteDedupForwardedCapability(t *testing.T) {
+	t.Parallel()
+	for _, active := range []bool{false, true} {
+		server, _, coord := newItemFormatServer(t, active)
+		coord.remote = true
+		WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error { return kv.ErrTxnAttemptInactive })(server)
+		_, err := server.updateItemWithRetry(t.Context(), appendListInput())
+		if active {
+			require.ErrorIs(t, err, kv.ErrDynamoReceiptInactive)
+			require.Empty(t, coord.writes)
+			continue
+		}
+		require.NoError(t, err)
+		require.Len(t, coord.writes, 1)
+		require.Empty(t, coord.writes[0].TxnAttemptID)
+		require.Zero(t, coord.writes[0].CommitTS)
+	}
 }

@@ -1789,7 +1789,7 @@ func newOnePhaseTxnRequest(startTS uint64, meta TxnMeta, mutationCount int, read
 	muts[0] = &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(meta),
+		Value: encodeOnePhaseTxnMeta(meta),
 	}
 	return &pb.Request{
 		IsTxn:                true,

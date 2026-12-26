@@ -1800,7 +1800,10 @@ func (i *Internal) ensureRawWriteAllowed(r *pb.Request) error {
 }
 
 func (i *Internal) stampTxnTimestamps(ctx context.Context, reqs []*pb.Request) (uint64, error) {
-	startTS := forwardedTxnStartTS(reqs)
+	startTS, err := forwardedTxnStartTS(reqs)
+	if err != nil {
+		return 0, err
+	}
 	if startTS == 0 {
 		ts, err := i.nextTimestamp(ctx, "stampTxnTimestamps startTS")
 		if err != nil {
@@ -1817,6 +1820,10 @@ func (i *Internal) stampTxnTimestamps(ctx context.Context, reqs []*pb.Request) (
 		return 0, errors.WithStack(ErrTxnTimestampOverflow)
 	}
 
+	return i.stampWithForwardedTxnStart(ctx, reqs, startTS)
+}
+
+func (i *Internal) stampWithForwardedTxnStart(ctx context.Context, reqs []*pb.Request, startTS uint64) (uint64, error) {
 	// Assign the unified timestamp to all requests in the transaction.
 	for _, r := range reqs {
 		if r != nil {
@@ -1907,13 +1914,19 @@ func forwardedTxnUserMutations(muts []*pb.Mutation) []*pb.Mutation {
 	return out
 }
 
-func forwardedTxnStartTS(reqs []*pb.Request) uint64 {
+func forwardedTxnStartTS(reqs []*pb.Request) (uint64, error) {
+	var startTS uint64
 	for _, r := range reqs {
-		if r != nil && r.Ts != 0 {
-			return r.Ts
+		// V5 binds a plan to the original read. Only its commit timestamp
+		// may be missing. Never borrow a start from another request.
+		if kv.HasDynamoItemMeta(r) && (len(reqs) != 1 || r.GetTs() == 0) {
+			return 0, kv.ErrInvalidRequest
+		}
+		if startTS == 0 {
+			startTS = r.GetTs()
 		}
 	}
-	return 0
+	return startTS, nil
 }
 
 func forwardedTxnMetaMutation(r *pb.Request, metaPrefix []byte) (*pb.Mutation, bool) {
@@ -1983,6 +1996,16 @@ func stampRequestMutationCommitTS(reqs []*pb.Request, commitTS uint64) error {
 	return nil
 }
 
+// Legacy batches skip undecodable metadata here. Item attempts must
+// always reach the stamp as a single validated one-phase operation.
+func forwardedStampMeta(req *pb.Request, count int) (kv.TxnMeta, bool, error) {
+	meta, err := kv.DecodeTxnMetaForLeaderStamp(req)
+	if kv.HasDynamoItemMeta(req) && (count != 1 || err != nil) {
+		return kv.TxnMeta{}, false, errors.Join(kv.ErrInvalidRequest, err)
+	}
+	return meta, err == nil, nil
+}
+
 // collectForwardedTxnMetas also reports whether an already-set commit timestamp
 // arrived on a resolution request. Only COMMIT and ABORT replay a timestamp the
 // primary recorded; Phase_NONE is a one-phase transaction that chose its own and
@@ -1999,8 +2022,11 @@ func collectForwardedTxnMetas(reqs []*pb.Request) ([]forwardedTxnMetaToUpdate, u
 		if !ok {
 			continue
 		}
-		meta, err := kv.DecodeTxnMeta(m.Value)
+		meta, valid, err := forwardedStampMeta(r, len(reqs))
 		if err != nil {
+			return nil, 0, false, err
+		}
+		if !valid {
 			continue
 		}
 		// Narrowed for every meta, not only the ones that arrive carrying a

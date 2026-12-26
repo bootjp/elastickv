@@ -58,13 +58,57 @@ func DecodeDynamoItemRaftPayload(data []byte) (*pb.Request, error) {
 }
 
 func validItemAttemptOperation(req *OperationGroup[OP]) bool {
-	if !req.IsTxn || req.StartTS == 0 || req.CommitTS <= req.StartTS || len(req.Elems) == 0 || req.Elems[0] == nil {
+	if !req.IsTxn || req.StartTS == 0 || len(req.Elems) == 0 || req.Elems[0] == nil || !bytes.Equal(req.PrimaryKey, req.Elems[0].Key) {
 		return false
 	}
-	if !bytes.Equal(req.PrimaryKey, req.Elems[0].Key) || !validDynamoItemMeta(TxnMeta{PrimaryKey: req.PrimaryKey, AttemptID: req.TxnAttemptID, CommitTS: req.CommitTS}) {
+	meta := TxnMeta{PrimaryKey: req.PrimaryKey, AttemptID: req.TxnAttemptID, CommitTS: req.CommitTS, PrevCommitTS: req.PrevCommitTS}
+	if !validStampCandidate(meta, req.StartTS) {
 		return false
 	}
 	return validItemOps(req.Elems)
+}
+
+// The unstamped form is only a handoff between dispatch and the verified
+// owner. Durable codecs and the Raft frame require a positive commit TS.
+func pendingDynamoItemMeta(m TxnMeta) bool {
+	return m.CommitTS == 0 && m.PrevCommitTS == 0 && validDynamoItemIdentity(m)
+}
+
+func encodeOnePhaseTxnMeta(meta TxnMeta) []byte {
+	if meta.DynamoItemReceipt && pendingDynamoItemMeta(meta) {
+		return encodeDynamoItemMeta(meta)
+	}
+	return EncodeTxnMeta(meta)
+}
+
+// DecodeTxnMetaForLeaderStamp is for the verified local and remote owner
+// before proposal. Only a canonical first one-phase item request may
+// carry V5 with no timestamp. Never use it for replay or Raft admission.
+func DecodeTxnMetaForLeaderStamp(req *pb.Request) (TxnMeta, error) {
+	if len(req.GetMutations()) == 0 {
+		return TxnMeta{}, ErrTxnMetaMissing
+	}
+	header := req.Mutations[0]
+	raw := header.GetValue()
+	if !HasDynamoItemMeta(req) {
+		return DecodeTxnMeta(raw)
+	}
+	if !validItemEnvelope(req) || !validDynamoHeader(header) {
+		return TxnMeta{}, ErrTxnInvalidMeta
+	}
+	meta, err := decodeTxnMetaV4(raw)
+	if err != nil || !validStampCandidate(meta, req.Ts) {
+		return TxnMeta{}, errors.Join(ErrTxnInvalidMeta, err)
+	}
+	meta.DynamoItemReceipt = true
+	if !bytes.Equal(raw, encodeOnePhaseTxnMeta(meta)) || !validItemWrites(meta.PrimaryKey, req.Mutations[1:]) {
+		return TxnMeta{}, ErrTxnInvalidMeta
+	}
+	return meta, nil
+}
+
+func validStampCandidate(meta TxnMeta, startTS uint64) bool {
+	return pendingDynamoItemMeta(meta) || (validDynamoItemMeta(meta) && meta.CommitTS > startTS)
 }
 
 func validItemOps(elems []*Elem[OP]) bool {
@@ -82,14 +126,17 @@ func validItemEnvelope(req *pb.Request) bool {
 		req.TimestampBindingAdmissionTerm == 0 && len(req.WriteFenceBypassKeys) == 0
 }
 
+func validDynamoHeader(header *pb.Mutation) bool {
+	return validDynamoMutation(header) && header.Op == pb.Op_PUT && bytes.Equal(header.Key, txnMetaPrefixBytes)
+}
+
 func validDynamoItemRequest(req *pb.Request) bool {
 	if !validItemEnvelope(req) {
 		return false
 	}
 	header := req.Mutations[0]
 	meta, muts, err := extractTxnMeta(req.Mutations)
-	if err != nil || !meta.DynamoItemReceipt || meta.CommitTS <= req.Ts || !validDynamoMutation(header) ||
-		header.Op != pb.Op_PUT || !bytes.Equal(header.Key, txnMetaPrefixBytes) || !bytes.Equal(header.Value, EncodeTxnMeta(meta)) {
+	if err != nil || !meta.DynamoItemReceipt || meta.CommitTS <= req.Ts || !validDynamoHeader(header) || !bytes.Equal(header.Value, EncodeTxnMeta(meta)) {
 		return false
 	}
 	return validItemWrites(meta.PrimaryKey, muts)
