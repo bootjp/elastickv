@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -61,8 +62,7 @@ func newS3PutAdmissionWithChunked(maxBytes int64, timeout time.Duration, chunked
 		return nil
 	}
 	units64 := 1 + (maxBytes-1)/s3ChunkSize
-	maxInt := int64(int(^uint(0) >> 1))
-	if units64 > maxInt {
+	if units64 > math.MaxInt {
 		return nil
 	}
 	units := int(units64)
@@ -190,8 +190,7 @@ func (a *s3PutAdmission) unitsFor(bytes int64) (int, bool) {
 		return 0, true
 	}
 	units64 := 1 + (bytes-1)/s3ChunkSize
-	maxInt := int64(int(^uint(0) >> 1))
-	if units64 > maxInt {
+	if units64 > math.MaxInt {
 		return 0, false
 	}
 	units := int(units64)
