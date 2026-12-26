@@ -4,6 +4,7 @@
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [elastickv.dynamodb-conditions :as conditions]
             [elastickv.elle-checker :as elle]
             [elastickv.history-windows :as windows]))
 
@@ -37,16 +38,42 @@
               "Insufficient or inconsistent leadership changes")
     (count transfers)))
 
-(defn- writes [op]
+(defn- observation? [xs]
+  (or (nil? xs) (and (vector? xs) (every? pos-int? xs))))
+
+(defn- request-shape [op]
   (require! (and (vector? (:value op)) (seq (:value op))) "Malformed transaction")
-  (into []
-        (keep (fn [mop]
-                (require! (and (vector? mop) (= 3 (count mop))) "Malformed operation")
-                (let [[f k v] mop]
-                  (require! (and (nat-int? k) (or (= :r f) (and (= :append f) (pos-int? v))))
-                            "Invalid key or append")
-                  (when (= :append f) [k v]))))
+  (mapv (fn [mop]
+          (require! (and (vector? mop) (= 3 (count mop))) "Malformed operation")
+          (let [[f k v] mop]
+            (require! (and (nat-int? k)
+                           (case f
+                             :append (pos-int? v)
+                             :r (if (= :ok (:type op)) (observation? v) (nil? v))
+                             false))
+                      "Invalid key, read or append")
+            [f k (when (= :append f) v)]))
         (:value op)))
+
+(defn- checked-transaction [{:keys [invoke completion]}]
+  (require! (and invoke completion) "Unpaired client event")
+  (let [mops (request-shape invoke)
+        keys-seen (set (map second mops))
+        pairs (keep (fn [[f k v]] (when (= :append f) [k v])) mops)]
+    (require! (= mops (request-shape completion)) "Operation changed between invocation and completion")
+    ;; A successful multi-op write always records the TransactGetItems
+    ;; result. A condition rejection records it under a distinct field.
+    (when (and (= :ok (:type completion)) (next mops) (seq pairs))
+      (require! (contains? completion :write-snapshot) "Missing successful write snapshot"))
+    (when (contains? completion :condition-snapshot)
+      (require! (and (= :fail (:type completion)) (not (contains? completion :write-snapshot)))
+                "Invalid condition rejection"))
+    (doseq [field [:write-snapshot :condition-snapshot] :when (contains? completion field)]
+      (let [snapshot (get completion field)]
+        (require! (and (map? snapshot) (= keys-seen (set (keys snapshot)))
+                       (every? observation? (vals snapshot)))
+                  "Invalid pre-write observation")))
+    {:outcome (:type completion) :pairs pairs}))
 
 (defn- checked-transactions [history]
   (let [clients (remove #(= :nemesis (:process %)) history)]
@@ -54,12 +81,22 @@
       (require! (and (nat-int? (:process op)) (= :txn (:f op))
                      (#{:invoke :ok :fail :info} (:type op)))
                 "Unexpected client event"))
-    (mapv (fn [{:keys [invoke completion]}]
-            (require! (and invoke completion) "Unpaired client event")
-            (let [pairs (writes invoke)]
-              (require! (= pairs (writes completion)) "Append changed between invocation and completion")
-              {:outcome (:type completion) :pairs pairs}))
-          (windows/operations clients))))
+    (mapv checked-transaction (windows/operations clients))))
+
+(defn- check-terminal-state! [history table]
+  ;; No workload writes occur between the six scans. Treat their shared
+  ;; result as one final read, including absent keys. The existing witness
+  ;; then checks the same serialization for snapshots, replies and restart.
+  (let [touched (into #{} (comp (filter #(= :txn (:f %))) (mapcat :value) (map second)) history)
+        read-op {:f :txn :process ::restart}
+        invoke (assoc read-op :type :invoke :value (mapv #(vector :r % nil) touched))
+        reply (assoc read-op :type :ok :value (mapv #(vector :r % (get table %)) touched))
+        extended (conj (vec history) invoke reply)]
+    ;; Match the upper bound of condition-verdict. An exhausted search
+    ;; cannot establish that the restarted contents are consistent.
+    (require! (true? (binding [windows/*candidate-budget* 500000]
+                       (conditions/append-witness extended)))
+              "No verified serial execution reaches the restart scans")))
 
 (defn- number-attr [attr tag]
   (let [s (get attr tag)
@@ -115,6 +152,7 @@
     (require! (every? invoked (keys indexes)) "Unexpected token in final table")
     (let [visible (filterv #(visible? indexes %) txns)
           unknowns #(count (filter (fn [tx] (= :info (:outcome tx))) %))]
+      (check-terminal-state! history (first tables))
       {:valid? true
        :events (count history)
        :leader-changes changes

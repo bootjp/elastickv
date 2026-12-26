@@ -10,6 +10,7 @@ node=${1: -1}
 [[ $2 == status ]]
 echo "commit_index: $((50 + node))"
 echo "last_snapshot_index: ${SNAPSHOT:-75}"
+if [[ ${FAULT:-} == status && $node == 2 ]]; then exit 7; fi
 ADMIN
 cat > "$work/curl" <<'HTTP'
 #!/usr/bin/env bash
@@ -32,6 +33,7 @@ else
   if [[ ${FAULT:-} == mismatch && $node == 2 ]]; then token=3; fi
   jq -nc --arg token "$token" '{Items:[{pk:{S:"2"},val:{L:[{N:$token}]}}]}'
 fi
+if [[ ${FAULT:-} == late && $node == 2 ]]; then exit 22; fi
 HTTP
 chmod +x "$work/raftadmin" "$work/curl"
 script=$(dirname "$0")/ci-dynamodb-seal-restart-check.sh
@@ -54,9 +56,11 @@ for mode in off on; do
     done
   fi
   reject capture
+  FAULT=status reject start
   check start
+  FAULT=status reject capture
   SNAPSHOT=53 reject capture
-  for fault in unavailable invalid empty stalled cursor mismatch; do
+  for fault in unavailable late invalid empty stalled cursor mismatch; do
     FAULT="$fault" reject capture
   done
   check capture
@@ -65,6 +69,7 @@ for mode in off on; do
     cmp "$directory/dynamodb-seal-before.jsonl" "$directory/dynamodb-seal-before-n$node.jsonl"
   done
   FAULT=mismatch reject verify
+  FAULT=late reject verify
   check verify
   for node in 1 2 3; do
     cmp "$directory/dynamodb-seal-before.jsonl" "$directory/dynamodb-seal-after-n$node.jsonl"

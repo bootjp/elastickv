@@ -19,8 +19,9 @@ fi
 # values in the local fixture before using Bash integer arithmetic.
 read_index() {
   local status index
-  status=$("$admin" "127.0.0.1:5005${1}" status)
-  index=$(awk -v key="$2:" '$1 == key { print $2 }' <<< "$status")
+  # capture calls read_index in a command substitution where errexit may be off.
+  status=$("$admin" "127.0.0.1:5005${1}" status) || return 1
+  index=$(awk -v key="$2:" '$1 == key { print $2 }' <<< "$status") || return 1
   if [[ ! $index =~ ^[1-9][0-9]{0,17}$ ]]; then
     echo "missing or invalid $2 for node $1" >&2
     return 1

@@ -2,6 +2,7 @@
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.test :refer :all]
+            [elastickv.dynamodb-conditions :as conditions]
             [elastickv.dynamodb-seal-evidence :as evidence])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
@@ -31,8 +32,10 @@
 
 (defn- scans [rows] (vec (repeat 6 rows)))
 
-(def ok (txn :ok [:append 0 1] [:r 1 nil] [:append 0 2]))
-(def indeterminate (txn :info [:append 1 1] [:append 0 3]))
+(def ok (assoc-in (txn :ok [:append 0 1] [:r 1 nil] [:append 0 2])
+                  [1 :write-snapshot] {0 nil 1 nil}))
+(def indeterminate (assoc-in (txn :info [:append 1 1] [:append 0 3])
+                             [1 :write-snapshot] {0 [1 2] 1 nil}))
 (def failed (txn :fail [:append 0 4]))
 (def history (events 6 ok indeterminate failed))
 (def verdict (result history))
@@ -115,3 +118,54 @@
       (is (thrown? java.io.FileNotFoundException (evidence/verify-directory dir dir)))
       (finally
         (doseq [file (reverse (file-seq dir))] (io/delete-file file))))))
+
+(defn- observed-txn [outcome snapshot & mops]
+  (let [invoked (mapv (fn [[f k v]] [f k (when (= :append f) v)]) mops)
+        [op reply] (apply txn outcome invoked)]
+    [op (cond-> reply
+          (= :ok outcome) (assoc :value (vec mops))
+          snapshot (assoc :write-snapshot snapshot))]))
+
+(deftest observations-must-be-preserved-after-restart
+  (let [uncertain (txn :info [:append 0 1])
+        witnessed (observed-txn :ok {0 [1] 1 nil} [:r 0 [1]] [:append 1 1])
+        first-write (txn :ok [:append 0 1])
+        second-write (observed-txn :ok {0 [1]} [:r 0 [1]] [:append 0 2])
+        checked (fn [h rows] (evidence/verify h (result h) (scans rows)))]
+    (testing "an observed indeterminate write is mandatory even on a missing row"
+      (let [h (events 6 uncertain witnessed)]
+        (is (:valid? (checked h [(item 0 1) (item 1 1)])))
+        (is (thrown? clojure.lang.ExceptionInfo (checked h [(item 1 1)])))))
+    (testing "a successful standalone read also establishes a prefix"
+      (let [h (events 6 uncertain (observed-txn :ok nil [:r 0 [1]]) (txn :ok [:append 1 1]))]
+        (is (thrown? clojure.lang.ExceptionInfo (checked h [(item 1 1)])))))
+    (testing "the pre-read for a rejected conditional write was still observed"
+      (let [rejected (assoc-in (txn :fail [:append 0 2] [:append 1 2]) [1 :condition-snapshot] {0 [1] 1 nil})
+            [inv res] (txn :ok [:append 1 1])
+            [attempt reject] rejected
+            h (events 6 uncertain [attempt (assoc inv :process 1) (assoc res :process 1) reject])]
+        (is (:valid? (checked h [(item 0 1) (item 1 1)])))
+        (is (thrown? clojure.lang.ExceptionInfo (checked h [(item 1 1)])))))
+    (testing "reordering appends from separate successful transactions"
+      (let [h (events 6 first-write second-write)]
+        (is (:valid? (checked h [(item 0 1 2)])))
+        (is (thrown? clojure.lang.ExceptionInfo (checked h [(item 0 2 1)])))))
+    (testing "a completion cannot replace a read key"
+      (let [h (events 6 first-write (assoc-in (observed-txn :ok nil [:r 0 nil]) [1 :value 0 1] 2))]
+        (is (thrown? clojure.lang.ExceptionInfo (checked h [(item 0 1)])))))
+    (testing "overlapping writes need not follow acknowledgement order"
+      (let [[a b] first-write
+            [c d] (map #(assoc % :process 1) (txn :ok [:append 0 2]))
+            h (events 6 [a c b d])]
+        (is (:valid? (checked h [(item 0 2 1)])))
+        (is (:valid? (checked h [(item 0 1 2)])))))))
+
+(deftest incomplete-snapshots-and-exhausted-search-are-not-proof
+  (doseq [h [(update-in history [13] dissoc :write-snapshot)
+             (assoc-in history [13 :write-snapshot] {0 nil})
+             (assoc-in history [13 :condition-snapshot] {0 nil 1 nil})
+             (assoc-in history [13 :value 1 2] [0])
+             (assoc-in history [15 :write-snapshot] {0 [1 2] 1 "unreadable"})]]
+    (is (thrown? clojure.lang.ExceptionInfo (evidence/verify h verdict (scans complete)))))
+  (with-redefs [conditions/append-witness (constantly :unknown)]
+    (is (thrown? clojure.lang.ExceptionInfo (evidence/verify history verdict (scans complete))))))
