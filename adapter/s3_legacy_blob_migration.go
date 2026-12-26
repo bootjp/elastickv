@@ -278,7 +278,7 @@ func s3LegacyMigrationParts(manifest *s3ObjectManifest) ([]s3MigrationPart, erro
 
 func (s *S3Server) stageS3LegacyChunk(ctx context.Context, bucket string, generation uint64, object, uploadID string, part s3ObjectPart, chunkNo, size, sourceTS uint64, intent s3MigrationIntent) error {
 	refKey := s3keys.VersionedChunkRefKey(bucket, generation, object, uploadID, part.PartNo, chunkNo, intent.AttemptVersion)
-	value, err := s.prepareS3MigrationChunkRef(ctx, bucket, generation, object, uploadID, part, chunkNo, refKey, size, sourceTS)
+	value, writer, err := s.prepareS3MigrationChunkRef(ctx, bucket, generation, object, uploadID, part, chunkNo, refKey, size, sourceTS)
 	if err != nil {
 		return err
 	}
@@ -301,32 +301,22 @@ func (s *S3Server) stageS3LegacyChunk(ctx context.Context, bucket string, genera
 	if err != nil {
 		return err
 	}
-	return s.dispatchS3MetadataMutation(read.WithDispatchVoucher(ctx), &kv.OperationGroup[kv.OP]{
+	return s.dispatchS3ReferenceMutation(read.WithDispatchVoucher(ctx), &kv.OperationGroup[kv.OP]{
 		IsTxn: true, StartTS: ts, CommitTS: commitTS,
 		ReadKeys: [][]byte{markerKey, s3keys.ObjectManifestKey(bucket, generation, object), s3keys.BucketGenerationKey(bucket)},
 		Elems:    []*kv.Elem[kv.OP]{{Op: kv.Put, Key: refKey, Value: value}},
-	})
+	}, []s3BlobWriterPin{writer})
 }
 
-func (s *S3Server) prepareS3MigrationChunkRef(ctx context.Context, bucket string, generation uint64, object, uploadID string, part s3ObjectPart, chunkNo uint64, refKey []byte, size, sourceTS uint64) ([]byte, error) {
+func (s *S3Server) prepareS3MigrationChunkRef(ctx context.Context, bucket string, generation uint64, object, uploadID string, part s3ObjectPart, chunkNo uint64, refKey []byte, size, sourceTS uint64) ([]byte, s3BlobWriterPin, error) {
 	payload, err := s.readLegacyS3ObjectChunk(ctx, bucket, generation, object, uploadID, part, chunkNo, sourceTS)
 	if err != nil {
-		return nil, errors.Wrap(err, "read legacy blob for migration")
+		return nil, s3BlobWriterPin{}, errors.Wrap(err, "read legacy blob for migration")
 	}
 	if uint64(len(payload)) != size || len(payload) > s3ChunkSize {
-		return nil, errors.New("s3 migration legacy chunk size mismatch")
+		return nil, s3BlobWriterPin{}, errors.New("s3 migration legacy chunk size mismatch")
 	}
-	digest := sha256.Sum256(payload)
-	blobTS, err := s.nextTxnCommitTS(ctx, 0)
-	if err != nil {
-		return nil, err
-	}
-	ref, err := s.persistS3ChunkBlob(ctx, refKey, digest, payload, blobTS)
-	if err != nil {
-		return nil, err
-	}
-	value, err := s3keys.EncodeChunkRefValue(ref)
-	return value, errors.WithStack(err)
+	return s.persistPinnedS3Chunk(ctx, refKey, payload)
 }
 
 func (s *S3Server) flipS3LegacyManifest(ctx context.Context, bucket string, generation uint64, object string, intent s3MigrationIntent) error {

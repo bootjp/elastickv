@@ -154,14 +154,15 @@ func (nopSweepObserver) ObserveChunkBlobSweepRaceLost()                      {}
 
 // ChunkBlobSweeper reclaims chunkblobs whose references are gone.
 type ChunkBlobSweeper struct {
-	store    ChunkBlobSweepStore
-	local    ChunkBlobLocalStore
-	grace    time.Duration
-	interval time.Duration
-	nowTS    func() uint64
-	observer ChunkBlobSweepObserver
-	logger   *slog.Logger
-	pageSize int
+	store            ChunkBlobSweepStore
+	local            ChunkBlobLocalStore
+	grace            time.Duration
+	interval         time.Duration
+	nowTS            func() uint64
+	observer         ChunkBlobSweepObserver
+	logger           *slog.Logger
+	pageSize         int
+	expireWriterPins func(context.Context) error
 }
 
 // DefaultChunkBlobGCPageSize bounds one queue-scan page.
@@ -186,6 +187,9 @@ type ChunkBlobSweeperOptions struct {
 	// PageSize bounds one queue-scan page; zero uses
 	// DefaultChunkBlobGCPageSize.
 	PageSize int
+	// ExpireWriterPins retires abandoned replicated tickets independently
+	// of queue entries. Only one local worker needs to do this.
+	ExpireWriterPins func(context.Context) error
 }
 
 func NewChunkBlobSweeper(opts ChunkBlobSweeperOptions) (*ChunkBlobSweeper, error) {
@@ -207,14 +211,15 @@ func NewChunkBlobSweeper(opts ChunkBlobSweeperOptions) (*ChunkBlobSweeper, error
 		observer = nopSweepObserver{}
 	}
 	return &ChunkBlobSweeper{
-		store:    opts.Store,
-		local:    opts.Local,
-		grace:    timing.grace,
-		interval: timing.interval,
-		nowTS:    opts.NowTS,
-		observer: observer,
-		logger:   timing.logger,
-		pageSize: pageSizeOrDefault(opts.PageSize),
+		store:            opts.Store,
+		local:            opts.Local,
+		grace:            timing.grace,
+		interval:         timing.interval,
+		nowTS:            opts.NowTS,
+		observer:         observer,
+		logger:           timing.logger,
+		pageSize:         pageSizeOrDefault(opts.PageSize),
+		expireWriterPins: opts.ExpireWriterPins,
 	}, nil
 }
 
@@ -292,6 +297,11 @@ func (s *ChunkBlobSweeper) Run(ctx context.Context) error {
 // SweepOnce runs one pass over the entries whose grace window has
 // elapsed.
 func (s *ChunkBlobSweeper) SweepOnce(ctx context.Context) error {
+	if s.expireWriterPins != nil {
+		if err := s.expireWriterPins(ctx); err != nil {
+			return errors.Wrap(err, "chunkblob gc: expire writer pins")
+		}
+	}
 	boundary := ChunkBlobGCGraceBoundary(s.nowTS(), s.grace)
 	if boundary == 0 {
 		// Nothing can have served a full grace window yet.

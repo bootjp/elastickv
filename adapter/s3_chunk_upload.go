@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/cockroachdb/errors"
 )
@@ -37,6 +36,7 @@ type s3ChunkUploadResult struct {
 	ChunkCount      uint64
 	Offloaded       bool
 	ChunkRefElems   []*kv.Elem[kv.OP]
+	writerPins      []s3BlobWriterPin
 }
 
 type s3ChunkUploader struct {
@@ -48,6 +48,7 @@ type s3ChunkUploader struct {
 	payloadHasher     hash.Hash
 	buf               []byte
 	pendingBatch      []*kv.Elem[kv.OP]
+	pendingPins       []s3BlobWriterPin
 	pendingChunkSizes []uint64
 	pendingAdmission  []func()
 }
@@ -117,6 +118,7 @@ func (u *s3ChunkUploader) finishOffloadedChunks() error {
 		}
 	}
 	u.result.ChunkRefElems = append([]*kv.Elem[kv.OP](nil), u.pendingBatch...)
+	u.result.writerPins = u.pendingPins
 	return nil
 }
 
@@ -209,20 +211,12 @@ func (u *s3ChunkUploader) appendOffloadedChunk(chunk []byte, release func()) err
 	if u.cfg.chunkRefKey == nil {
 		return errors.New("s3 chunkref key builder is not configured")
 	}
-	digest := sha256.Sum256(chunk)
 	refKey := u.cfg.chunkRefKey(u.result.ChunkCount)
-	commitTS, err := u.server.nextTxnCommitTS(u.ctx, 0)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	ref, err := u.server.persistS3ChunkBlob(u.ctx, refKey, digest, chunk, commitTS)
+	refValue, pin, err := u.server.persistPinnedS3Chunk(u.ctx, refKey, chunk)
 	if err != nil {
 		return err
 	}
-	refValue, err := s3keys.EncodeChunkRefValue(ref)
-	if err != nil {
-		return errors.WithStack(err)
-	}
+	u.pendingPins = append(u.pendingPins, pin)
 	u.pendingBatch = append(u.pendingBatch, &kv.Elem[kv.OP]{
 		Op:    kv.Put,
 		Key:   refKey,
@@ -262,6 +256,7 @@ func (u *s3ChunkUploader) flushBatch() error {
 		u.result.PersistedChunks += len(u.pendingChunkSizes)
 	}
 	u.pendingBatch = u.pendingBatch[:0]
+	u.pendingPins = u.pendingPins[:0]
 	u.pendingChunkSizes = u.pendingChunkSizes[:0]
 	return nil
 }
@@ -277,10 +272,10 @@ func (u *s3ChunkUploader) flushOffloadedBatch() error {
 	if err != nil {
 		return err
 	}
-	return u.server.dispatchS3MetadataMutation(readTimestamp.WithDispatchVoucher(u.ctx), &kv.OperationGroup[kv.OP]{
+	return u.server.dispatchS3ReferenceMutation(readTimestamp.WithDispatchVoucher(u.ctx), &kv.OperationGroup[kv.OP]{
 		IsTxn: true, StartTS: readTimestamp.Timestamp(), CommitTS: commitTS,
 		Elems: u.pendingBatch,
-	})
+	}, u.pendingPins)
 }
 
 func (u *s3ChunkUploader) releasePendingAdmission() {

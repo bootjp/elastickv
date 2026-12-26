@@ -49,11 +49,45 @@ func (s *S3Server) ReadChunkRefRC(ctx context.Context, sha [32]byte) ([]byte, bo
 	}
 	readPin := s.pinReadTS(readTimestamp.Timestamp())
 	defer readPin.Release()
-	raw, err := requestGetAt(ctx, s.store, s3keys.ChunkRefRCKey(sha), readTimestamp.Timestamp())
+	return s.readChunkRefRCAt(ctx, sha, readTimestamp.Timestamp())
+}
+
+func (s *S3Server) readChunkRefRCAt(ctx context.Context, sha [32]byte, ts uint64) ([]byte, bool, error) {
+	raw, err := requestGetAt(ctx, s.store, s3keys.ChunkRefRCKey(sha), ts)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, false, nil
 	}
 	return raw, err == nil, errors.WithStack(err)
+}
+
+// ReadOrphanReference sees a publishing writer's ticket or its committed
+// count in one snapshot. A later writer must move the local version.
+func (s *S3Server) ReadOrphanReference(ctx context.Context, sha [32]byte) (s3keys.ChunkBlobOrphanReference, error) {
+	var ref s3keys.ChunkBlobOrphanReference
+	read, err := s.beginTxnReadTimestamp(ctx, "s3 gc: orphan reference")
+	if err != nil {
+		return ref, err
+	}
+	hold := s.pinReadTS(read.Timestamp())
+	defer hold.Release()
+	ref.Value, ref.Found, err = s.readChunkRefRCAt(ctx, sha, read.Timestamp())
+	if err != nil {
+		return ref, err
+	}
+	if ref.Found {
+		rc, ok := s3keys.DecodeChunkRefRC(ref.Value)
+		if !ok || rc.Count != 0 {
+			return ref, nil
+		}
+	}
+	ref.Pinned, err = s.s3BlobWriterPresent(ctx, sha, read.Timestamp())
+	return ref, err
+}
+
+func (s *S3Server) s3BlobWriterPresent(ctx context.Context, sha [32]byte, ts uint64) (bool, error) {
+	prefix := s3keys.ChunkBlobPinScanPrefix(sha)
+	rows, err := requestScanAt(ctx, s.store, prefix, prefixScanEnd(prefix), 1, ts)
+	return len(rows) != 0, errors.WithStack(err)
 }
 
 func (s *S3Server) GCQueueEntryExists(ctx context.Context, sha [32]byte) (bool, error) {
@@ -116,6 +150,17 @@ func (s *S3Server) mutateGCQueueEntry(ctx context.Context, entry s3keys.ChunkBlo
 	rc, rcFound, err := s.readGCQueueStateAt(ctx, queueKey, rcKey, readTimestamp.Timestamp())
 	if err != nil {
 		return err
+	}
+	// This snapshot follows the local stat. A writer registering later
+	// must re-anchor the bytes, so the conditional unlink will fail.
+	if mode == s3GCDeleteIfUnreferenced {
+		pinned, err := s.s3BlobWriterPresent(ctx, entry.ContentSHA256, readTimestamp.Timestamp())
+		if err != nil {
+			return err
+		}
+		if pinned {
+			return s3keys.ErrQueueEntryChanged
+		}
 	}
 	elems, err := planGCQueueMutation(entry, mode, queueKey, rcKey, rc, rcFound)
 	if err != nil {

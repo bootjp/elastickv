@@ -107,6 +107,10 @@ func TestS3LegacyMigrationPreservesMetadataAndSnapshot(t *testing.T) {
 	require.True(t, after.Parts[0].Offloaded)
 	require.NotZero(t, after.Parts[0].ChunkRefVersion)
 	require.Equal(t, payload, getS3MigrationTestObject(t, s))
+	prefix := []byte(s3keys.ChunkBlobPinPrefix)
+	pins, err := st.ScanAt(t.Context(), prefix, prefixScanEnd(prefix), 1, ^uint64(0))
+	require.NoError(t, err)
+	require.Empty(t, pins)
 	var snapshotBody []byte
 	for _, part := range before.Parts {
 		for chunkNo, size := range part.ChunkSizes {

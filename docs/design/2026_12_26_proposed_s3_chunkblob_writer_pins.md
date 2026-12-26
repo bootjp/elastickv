@@ -58,7 +58,11 @@ there is no payload or queue entry. Use the GC grace duration and a
 coordinator-issued read timestamp. Age alone never authorizes unlinking.
 Remove expired pins by a conditional Raft transaction. If expiry wins,
 a delayed writer observes a missing pin or conflicts on its read set.
-If publication wins, collection sees the reference. A failed, malformed
+If publication wins, collection sees the reference. An abandoned writer
+may have refreshed local bytes after an earlier dereference. When a
+zero count still owns a queue entry, move that entry to the expiry
+commit in the same transaction. This restarts grace without weakening
+the local version check. A failed, malformed
 or uncertain pin read must never grant permission to delete bytes.
 
 ## Cost and rollout
@@ -79,5 +83,5 @@ Reproduce the last dereference between payload persistence and reference
 publication. Exercise the queue and orphan paths, overlapping writers,
 an expired writer resuming after GC, a crash before writing data, a
 failed replication, atomic short uploads, multipart and migration. Verify
-that mixed-version peer capabilities disable offload after cache refresh. Check the logical backup
-filter, run Go tests and lint, and run the scheduled Jepsen stress suite.
+that mixed-version peer capabilities disable offload after cache
+refresh. Check the logical backup filter, run Go tests and lint, and run the scheduled Jepsen stress suite.

@@ -440,6 +440,7 @@ func TestDecodeSnapshot_ChunkBlobGCKeyspacesDropAsInternal(t *testing.T) {
 	root := t.TempDir()
 	b := newSnapBuilder(0)
 	b.WriteEntry([]byte(S3ChunkBlobGCQueuePrefix+"ts|sha"), 2, []byte{}, false, 0, snapshotEncStateCleartx)
+	b.WriteEntry([]byte(S3ChunkBlobPinPrefix+"sha|writer"), 2, []byte("private"), false, 0, snapshotEncStateCleartx)
 	b.WriteEntry([]byte(S3ChunkRefRCPrefix+"sha"), 1, []byte("rc"), false, 0, snapshotEncStateCleartx)
 	res, err := DecodeSnapshot(bytes.NewReader(b.Bytes()), DecodeOptions{
 		OutRoot:  root,
@@ -452,8 +453,8 @@ func TestDecodeSnapshot_ChunkBlobGCKeyspacesDropAsInternal(t *testing.T) {
 		t.Fatalf("Counters.Unknown = %d, want 0: GC records must not read as corruption",
 			res.Counters.Unknown)
 	}
-	if res.Counters.Internal != 2 {
-		t.Fatalf("Counters.Internal = %d, want 2", res.Counters.Internal)
+	if res.Counters.Internal != 3 {
+		t.Fatalf("Counters.Internal = %d, want 3", res.Counters.Internal)
 	}
 }
 

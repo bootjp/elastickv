@@ -153,13 +153,13 @@ type fakeOrphanStore struct {
 	rcErrs map[[32]byte]error
 }
 
-func (f *fakeOrphanStore) ReadChunkRefRC(_ context.Context, sha [32]byte) ([]byte, bool, error) {
+func (f *fakeOrphanStore) ReadOrphanReference(_ context.Context, sha [32]byte) (s3keys.ChunkBlobOrphanReference, error) {
 	f.rcReads++
 	if err, failing := f.rcErrs[sha]; failing {
-		return nil, false, err
+		return s3keys.ChunkBlobOrphanReference{}, err
 	}
 	v, ok := f.rc[sha]
-	return v, ok, nil
+	return s3keys.ChunkBlobOrphanReference{Value: v, Found: ok}, nil
 }
 
 func (f *fakeOrphanStore) GCQueueEntryExists(_ context.Context, sha [32]byte) (bool, error) {

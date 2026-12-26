@@ -99,9 +99,11 @@ func (s *S3Server) buildBlobGCWorkers(locals []store.ChunkBlobLocalStore, nowTS 
 	sweepers := make([]*s3keys.ChunkBlobSweeper, 0, len(locals))
 	orphans := make([]*s3keys.ChunkBlobOrphanScanner, 0, len(locals))
 	for _, local := range locals {
-		sweeper, sweepErr := s3keys.NewChunkBlobSweeper(s3keys.ChunkBlobSweeperOptions{
-			Store: s, Local: local, NowTS: nowTS,
-		})
+		opts := s3keys.ChunkBlobSweeperOptions{Store: s, Local: local, NowTS: nowTS}
+		if len(sweepers) == 0 {
+			opts.ExpireWriterPins = s.expireS3BlobWriterPins
+		}
+		sweeper, sweepErr := s3keys.NewChunkBlobSweeper(opts)
 		if sweepErr != nil {
 			return nil, nil, errors.WithStack(sweepErr)
 		}

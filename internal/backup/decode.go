@@ -386,6 +386,7 @@ func buildPrefixRoutes() []prefixRoute {
 		{[]byte(S3GCUploadPrefix), routeInternalDrop},
 		{[]byte(S3ChunkRefRCPrefix), routeInternalDrop},
 		{[]byte(S3ChunkBlobGCQueuePrefix), routeInternalDrop},
+		{[]byte(S3ChunkBlobPinPrefix), routeInternalDrop},
 		{[]byte(S3RoutePrefix), routeInternalDrop},
 		// SQS
 		{[]byte(SQSQueueMetaPrefix), routeSQSQueueMeta},
