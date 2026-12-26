@@ -24,9 +24,15 @@ const redisFenceGCWorkTimeout = 500 * time.Millisecond
 // Only the settled leader proposes logical work; physical cleanup uses each
 // replica's retention floor and is restarted from the beginning after a crash.
 func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup, catalogGroupID uint64) {
+	var physicalCursor []byte
+	runRedisFenceGCTicker(ctx, groupID, func(ctx context.Context) error {
+		return runRedisFenceGCStep(ctx, group, &physicalCursor, catalogGroupID)
+	})
+}
+
+func runRedisFenceGCTicker(ctx context.Context, groupID uint64, step func(context.Context) error) {
 	ticker := time.NewTicker(redisFenceGCInterval)
 	defer ticker.Stop()
-	var physicalCursor []byte
 	for {
 		select {
 		case <-ctx.Done():
@@ -36,7 +42,7 @@ func RunRedisFenceGC(ctx context.Context, groupID uint64, group *ShardGroup, cat
 		// Pebble scanning has its own row/time budget. Keep the scan under
 		// the parent lifetime so a slow Next cannot expire the proposal's
 		// deadline after work has already been collected.
-		err := runRedisFenceGCStep(ctx, group, &physicalCursor, catalogGroupID)
+		err := step(ctx)
 		if err != nil && !errors.Is(err, ErrRedisFenceGCUnsafe) && ctx.Err() == nil {
 			slog.DebugContext(ctx, "Redis fence GC yielded", "group_id", groupID, "error", err)
 		}

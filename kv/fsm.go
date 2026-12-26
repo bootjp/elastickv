@@ -3621,6 +3621,9 @@ func toStoreMutations(muts []*pb.Mutation) ([]*store.KVPairMutation, error) {
 }
 
 func (f *kvFSM) applyV4ControlFrame(ctx context.Context, data []byte) (any, bool) {
+	if bytes.HasPrefix(data, []byte(protectedRedisFenceGCFrame)) {
+		return f.applyProtectedRedisFenceGC(ctx, data), true
+	}
 	if bytes.HasPrefix(data, []byte(v4OwnershipFrame)) {
 		return f.applyV4Ownership(ctx, data), true
 	}

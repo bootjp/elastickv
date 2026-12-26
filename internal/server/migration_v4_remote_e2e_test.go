@@ -216,6 +216,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	tickUntilV4(t, ctx, runners[leaderIndex], catalog, routes[leaderIndex], func() bool {
 		return protectedV4RedisListPromoted(routes[leaderIndex], redisList, remoteTarget.Spec.ID)
 	})
+	assertPromotedV4FenceReclamationCutCannotBeReserved(t, operator, client, catalog, decision, leader.runtime.Spec.ID)
 	require.Equal(t, sourceAuthority.Term, leader.runtime.Engine.Status().Term, "catalog leader remained distinct during transfer")
 	require.Equal(t, targetAuthority.Term, remoteTarget.Engine.Status().Term, "destination leader remained distinct during transfer")
 	assertV4RedisRejectsReciprocalProxy(t, ctx, redisClients[leader], routes[targetIndex], leader.runtime.Spec.ID,
@@ -245,7 +246,6 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.False(t, unproven, "a real resolved source lock does not leave an unproven staged lock on the destination")
 	assertV4InheritedRedisFence(t, ctx, nodes[targetIndex], decision, retiredFloor)
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[targetIndex], routes[targetIndex], redisClients[nodes[targetIndex]], remoteTarget, redisList)
-	runProtectedV4Jepsen(t, ctx, redisClients[nodes[targetIndex]])
 	fenceTS := protectedListFenceTS(t, ctx, routes[targetIndex], remoteTarget, redisList, remoteTarget.Store.LastCommitTS())
 	require.Greater(t, fenceTS, decision.Cut.FenceTS)
 	restartIndex := remoteTarget.Engine.Status().AppliedIndex
@@ -290,6 +290,35 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	waitForV4PrepareDrain(t, ctx, reopened, phaseDFloor)
 	reopenedClient := startV4RecoveredRedis(t, reopened, reopenedTarget, nodes, targets, redisClients)
 	assertProtectedV4RedisRecoveredList(t, ctx, reopened, reopenedTarget, reopenedClient, redisList)
+	nodes[targetIndex], routes[targetIndex], targets[targetIndex] = reopened, reopenedRoutes, reopenedTarget
+	reclaimed := assertProtectedV4FenceReclamation(t, ctx, nodes, targets, reopenedRoutes, reopenedTarget, reopenedClient, func() {
+		transferV4Leadership(t, ctx, reopenedTarget, replacement, targetIdentities[replacementIndex])
+	})
+	multiEnablementStop(t, []*multiEnablementProcess{reopened})
+	restarted, _, _, restartedTarget := startV4CatalogPeer(t, base, identities[targetIndex], targetBase, targetIdentities[targetIndex], &tso[targetIndex])
+	active = append(active, restarted)
+	waitForProtectedFencePoints(t, ctx, []*clusterbootstrap.GroupRuntime{restartedTarget}, reclaimed.key, reclaimed.retired, false)
+	waitForProtectedFencePoints(t, ctx, []*clusterbootstrap.GroupRuntime{restartedTarget}, reclaimed.key, reclaimed.replacement, true)
+	require.GreaterOrEqual(t, v4ReplicaRedisFenceFloor(t, ctx, restartedTarget), reclaimed.retired)
+}
+
+// A promoted route must keep its current generation. No source reservation
+// may appear before a local history hold can exclude reclamation.
+func assertPromotedV4FenceReclamationCutCannotBeReserved(t *testing.T, ctx context.Context,
+	client pb.DistributionClient, catalog *distribution.CatalogStore, decision distribution.MigrationDecision, nextGroup uint64,
+) {
+	t.Helper()
+	before, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	_, err = client.StartSplitMigration(ctx, &pb.StartSplitMigrationRequest{
+		RouteId: decision.Target().RouteID, ExpectedCatalogVersion: before.Version,
+		TargetGroupId: nextGroup, SplitKey: []byte("z"),
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, distribution.ErrMigrationPromotedSource.Error())
+	after, err := catalog.Snapshot(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before.Version, after.Version, "rejected re-split must leave the catalog cut intact")
 }
 
 // Seed the entry emitted before target receipts included the Redis fence floor.

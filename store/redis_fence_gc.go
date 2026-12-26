@@ -190,7 +190,7 @@ func (s *pebbleStore) stageRedisFenceGCCandidates(ctx context.Context, scope *ra
 		if candidate.CommitTS <= progress.ActivatedAt || candidate.CommitTS > latest {
 			continue
 		}
-		deleted, err := s.stageRetiredRedisFence(ctx, scope, candidate)
+		deleted, err := s.stageRetiredRedisFence(ctx, scope, candidate, []byte(redisFenceGCTombstoneValue))
 		if err != nil {
 			return err
 		}
@@ -227,7 +227,9 @@ func validateRedisFenceGCBatch(cmd RedisFenceGCBatch) error {
 	return nil
 }
 
-func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEntryScope, candidate RedisFenceRetirement) (deleted bool, err error) {
+func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEntryScope,
+	candidate RedisFenceRetirement, retiredValue []byte,
+) (deleted bool, err error) {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if err := s.requireOpenDBLocked(); err != nil {
@@ -248,10 +250,10 @@ func (s *pebbleStore) stageRetiredRedisFence(ctx context.Context, scope *raftEnt
 	if err != nil || !found || version != candidate.CommitTS {
 		return false, err
 	}
-	return s.stageRedisFenceTombstone(scope.batch, iter)
+	return s.stageRedisFenceTombstone(scope.batch, iter, retiredValue)
 }
 
-func (s *pebbleStore) stageRedisFenceTombstone(batch *pebble.Batch, iter *pebble.Iterator) (bool, error) {
+func (s *pebbleStore) stageRedisFenceTombstone(batch *pebble.Batch, iter *pebble.Iterator, retiredValue []byte) (bool, error) {
 	raw, err := iter.ValueAndErr()
 	if err != nil {
 		return false, errors.WithStack(err)
@@ -264,14 +266,14 @@ func (s *pebbleStore) stageRedisFenceTombstone(batch *pebble.Batch, iter *pebble
 	if err != nil || !eligible {
 		return false, err
 	}
-	return s.writeRedisFenceGCTombstone(batch, iter.Key())
+	return writeRedisFenceGCTombstone(batch, iter.Key(), retiredValue)
 }
 
-func (s *pebbleStore) writeRedisFenceGCTombstone(batch *pebble.Batch, key []byte) (bool, error) {
+func writeRedisFenceGCTombstone(batch *pebble.Batch, key, retiredValue []byte) (bool, error) {
 	// Replacing the observed internal version with a tombstone retains the
 	// read/write conflict witness at the exact old timestamp. A separate
 	// local compaction may subsequently remove it after the floor is visible.
-	tombstone := encodeValue([]byte(redisFenceGCTombstoneValue), true, 0, encStateCleartext)
+	tombstone := encodeValue(retiredValue, true, 0, encStateCleartext)
 	if err := batch.Set(key, tombstone, nil); err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -353,6 +355,14 @@ func (s *pebbleStore) scanRedisFenceGC(ctx context.Context, cursor []byte, after
 
 func (s *pebbleStore) scanRedisFenceGCWithStart(ctx context.Context, cursor []byte, after, through uint64,
 	physical bool, scanStarted time.Time,
+) (RedisFenceGCPage, error) {
+	return s.scanRedisFenceGCPage(ctx, cursor, physical, scanStarted, func(iter *pebble.Iterator) (RedisFenceRetirement, error) {
+		return s.redisFenceCandidate(iter, after, through, physical)
+	})
+}
+
+func (s *pebbleStore) scanRedisFenceGCPage(ctx context.Context, cursor []byte, physical bool,
+	scanStarted time.Time, selectCandidate func(*pebble.Iterator) (RedisFenceRetirement, error),
 ) (page RedisFenceGCPage, err error) {
 	seek, err := s.redisFenceGCSeekCursor(cursor, physical)
 	if err != nil {
@@ -374,7 +384,7 @@ func (s *pebbleStore) scanRedisFenceGCWithStart(ctx context.Context, cursor []by
 			return page, nil
 		}
 		scannedBytes += len(iter.Key())
-		full, err := s.scanRedisFenceGCRow(iter, after, through, physical, &page, &keyBytes)
+		full, err := s.scanRedisFenceGCRow(iter, physical, &page, &keyBytes, selectCandidate)
 		if err != nil {
 			return RedisFenceGCPage{}, err
 		}
@@ -403,8 +413,8 @@ func (s *pebbleStore) finishRedisFenceGCSweep(physical bool) {
 	s.redisFenceCursorMu.Unlock()
 }
 
-func (s *pebbleStore) scanRedisFenceGCRow(iter *pebble.Iterator, after, through uint64,
-	physical bool, page *RedisFenceGCPage, keyBytes *int,
+func (s *pebbleStore) scanRedisFenceGCRow(iter *pebble.Iterator, physical bool,
+	page *RedisFenceGCPage, keyBytes *int, selectCandidate func(*pebble.Iterator) (RedisFenceRetirement, error),
 ) (bool, error) {
 	logicalKey, _ := s.keys.decode(iter.Key())
 	if !redisFenceGCCursorKey(logicalKey) {
@@ -415,7 +425,7 @@ func (s *pebbleStore) scanRedisFenceGCRow(iter *pebble.Iterator, after, through 
 		page.Cursor = s.redisFenceGCCursor(iter.Key(), *keyBytes, physical, false)
 		return true, nil
 	}
-	candidate, err := s.redisFenceCandidate(iter, after, through, physical)
+	candidate, err := selectCandidate(iter)
 	if err != nil {
 		return false, err
 	}
