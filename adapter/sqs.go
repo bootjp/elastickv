@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,6 +171,10 @@ const (
 type SQSServerOption func(*SQSServer)
 
 type SQSServer struct {
+	// Standard SendMessageBatch uses V4 receipts only when opted in.
+	onePhaseTxnDedup         bool
+	txnAttemptCapabilityGate func(context.Context, []byte) error
+
 	readTracker      *kv.ActiveTimestampTracker
 	requestAdmission RequestAdmission
 	listen           net.Listener
@@ -487,6 +492,8 @@ func WithSQSPartitionResolver(r *SQSPartitionResolver) SQSServerOption {
 func NewSQSServer(listen net.Listener, st store.MVCCStore, coordinate kv.Coordinator, opts ...SQSServerOption) *SQSServer {
 	reaperCtx, reaperCancel := context.WithCancel(context.Background())
 	s := &SQSServer{
+		onePhaseTxnDedup: os.Getenv("ELASTICKV_SQS_ONEPHASE_DEDUP") == "1",
+
 		listen:       listen,
 		store:        st,
 		coordinator:  kv.WithKeyVizLabel(coordinate, keyviz.LabelSQS),
