@@ -1089,3 +1089,41 @@ func TestComputeRetryAfter_FloorsAtOneSecond(t *testing.T) {
 	// needed=1, refill=100 → ceil(0.01) = 1
 	require.Equal(t, time.Second, computeRetryAfter(1, 0, 100))
 }
+
+func TestSQSThrottleObserverReplacement(t *testing.T) {
+	t.Parallel()
+	var s SQSServer
+	full := &recordingSQSThrottleObserver{seq: 17}
+	WithSQSThrottleObserver(full)(&s)
+	require.Equal(t, uint64(17), s.throttleGaugeSnapshotCutoff())
+	rejected := chargeOutcome{action: bucketActionSend}
+	s.observeThrottleDecision("q", rejected, false)
+	require.Len(t, full.rejections, 1)
+
+	// Expose only rejection reporting in addition to the required methods.
+	partial := &recordingSQSThrottleObserver{seq: 29}
+	WithSQSThrottleObserver(struct {
+		SQSThrottleObserver
+		sqsThrottleRejectionObserver
+	}{partial, partial})(&s)
+	require.Zero(t, s.throttleGaugeSnapshotCutoff())
+	s.observeThrottleDecision("q", rejected, false)
+	require.Len(t, partial.rejections, 1)
+	s.observeThrottleDelete("q", 17)
+	require.Len(t, partial.syncs, 1)
+	require.Empty(t, full.forgotten)
+
+	base := &recordingSQSThrottleObserver{}
+	WithSQSThrottleObserver(struct{ SQSThrottleObserver }{base})(&s)
+	s.observeThrottleDecision("q", rejected, false)
+	require.Empty(t, base.rejections)
+	require.Len(t, partial.rejections, 1)
+	s.observeThrottleDecision("q", rejected, true)
+	require.Len(t, base.reports, 1)
+	WithSQSThrottleObserver(nil)(&s)
+	s.observeThrottleDecision("q", rejected, true)
+	s.observeThrottleDelete("q", 0)
+	require.Len(t, base.reports, 1)
+	require.Empty(t, base.syncs)
+	require.Zero(t, s.throttleGaugeSnapshotCutoff())
+}
