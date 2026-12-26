@@ -79,9 +79,51 @@ payload, chunkref or RC format changes are required. Version the existing
 GC capability to `feature_s3_blob_gc_writer_pins_v1` so old and new
 members fall back to the legacy write path when their membership probes
 detect a mixed cluster. Capability caches and already admitted requests
-outlive a probe. Drain writers and stop collection during mixed-version
-rollout or rollback. Only resume when every worker understands the same
-protocol.
+outlive a probe. Drain writers and stop collection before mixing versions on
+upgrade. Resume only on a homogeneous cluster.
+
+## Roll back to a release without writer pins
+
+Draining uploads alone can leave a replicated ticket after a failed
+peer write or an interrupted publication. Older collectors cannot retire
+these records. Complete the following steps **before** installing the
+first old binary.
+
+1. Keep the pin-aware binaries and blob GC running. Block new S3
+   mutations on every ingress, stop legacy blob migration and drain
+   in-flight uploads, multipart operations, migrations and their retries.
+   Keep the write barrier in place throughout the handoff.
+2. Leave time for the last abandoned registration to become **strictly**
+   older than the one-hour grace period and for a subsequent sweep
+   (normally every five minutes). No payload or queue entry is needed.
+   Active tickets, a conflicting transaction or an interrupted pass can
+   leave rows behind. Elapsed time or a successful pass alone cannot
+   establish that the namespace is empty.
+3. Check the latest committed state from a healthy pin-aware node. From
+   the repository root, set `endpoint` to its gRPC address and the Bash
+   array `transport` to the normal authorized grpcurl transport options.
+   Run this read-only check with stable routing. The encoded bounds cover
+   exactly the prefix `!s3|chunkblob-pin|`. Omit the group and timestamp
+   to read the current snapshot across data groups.
+
+   ```bash
+   set -o pipefail
+   grpcurl "${transport[@]}" -proto proto/service.proto -emit-defaults \
+     -d '{"startKey":"IXMzfGNodW5rYmxvYi1waW58","endKey":"IXMzfGNodW5rYmxvYi1waW59","keysOnly":true,"limit":"1"}' \
+     "$endpoint" RawKV/RawScanAt |
+     jq -e '(.kv == []) and (.hasNext == false)'
+   ```
+
+4. Proceed only if the pipeline exits zero and prints `true`. Any row,
+   continuation, unavailable endpoint or scan error blocks the downgrade.
+   Repeat the check after another sweep. If GC reports a malformed pin,
+   keep the new release in place and investigate the retained metadata.
+   Do not delete tickets by hand or infer absence from a logical backup,
+   which excludes pins.
+5. With writers still drained, stop blob collection on all members before
+   mixing binaries. Keep offload and migration disabled during the
+   transition. After the fleet is homogeneous, resume only the features
+   supported by that release. An old collector has no writer protection.
 
 ## Verification
 
@@ -91,4 +133,6 @@ an expired writer resuming after GC, a crash before writing data, a
 failed replication, atomic short uploads, multipart and migration. Verify
 that mixed-version peer capabilities disable offload after cache
 refresh. Check the logical backup filter, run Go tests and lint, and
-run the scheduled Jepsen stress suite.
+run the scheduled Jepsen stress suite. TestS3BlobWriterPinRollbackScan
+checks that a recent registration and a malformed row both block the
+rollback probe, and that retired tickets disappear from a fresh scan.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -400,6 +401,44 @@ func TestS3BlobWriterPinMalformedRecord(t *testing.T) {
 	require.True(t, ref.Pinned)
 	require.False(t, ref.Found)
 	require.Len(t, blobPinRows(t, h), 1)
+}
+
+// Exercise the read-only rollback check through the gRPC read path. A
+// successful expiration pass alone does not mean all tickets are gone.
+func TestS3BlobWriterPinRollbackScan(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, true)
+	raw := NewGRPCServer(h.reads.MVCCStore, h.coord)
+	start := []byte(s3keys.ChunkBlobPinPrefix)
+	check := func(count int, more bool) {
+		t.Helper()
+		page, err := raw.RawScanAt(t.Context(), &pb.RawScanAtRequest{
+			StartKey: start, EndKey: prefixScanEnd(start), Limit: 1, KeysOnly: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, page.Kv, count)
+		require.NotNil(t, page.HasNext)
+		require.Equal(t, more, page.GetHasNext())
+		for _, row := range page.Kv {
+			require.True(t, bytes.HasPrefix(row.Key, start))
+			require.Empty(t, row.Value)
+		}
+	}
+
+	check(0, false)
+	for _, name := range []string{"a", "b"} {
+		_, err := h.server.registerS3BlobWriter(t.Context(), sha256.Sum256([]byte(name)))
+		require.NoError(t, err)
+	}
+	require.NoError(t, h.server.ExpireChunkBlobWriterPins(t.Context()))
+	check(1, true)
+	h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
+	require.NoError(t, h.server.ExpireChunkBlobWriterPins(t.Context()))
+	check(0, false)
+
+	// Even an unparseable row must prevent a clean handoff.
+	dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: []byte(s3keys.ChunkBlobPinPrefix + "malformed"), Value: []byte("bad")})
+	require.ErrorIs(t, h.server.ExpireChunkBlobWriterPins(t.Context()), errMalformedS3BlobPin)
+	check(1, false)
 }
 
 func TestS3BlobWriterPinExpiryBoundary(t *testing.T) {
