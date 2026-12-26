@@ -101,6 +101,8 @@
                (get-in test [:db :opts :bootstrap-members])))
         (is (= (when (= :redis adapter) "1")
                (get-in test [:db :opts :server-env "ELASTICKV_LIST_TRACE"])))
+        (is (= (when (= :redis adapter) "1")
+               (get-in test [:db :opts :server-env "ELASTICKV_JEPSEN_LIST_FINGERPRINTS"])))
         (is (= (when (= :grpc-raw adapter) "1")
                (get-in test [:db :opts :server-env "ELASTICKV_RAW_TRACE"])))
         (is (= (zipmap nodes (repeat port)) (get-in test [:client :delegate :node->port])))

@@ -42,6 +42,12 @@ same sequence.
    The hosted Redis fault workload sets the second flag for synthetic input.
    No other adapter enables it. Existing trace-only deployments continue to
    omit identifiers for user keys and values.
+
+   A list record describes an input mutation and its transaction outcome.
+   A deduplicated retry can return success without writing a new version.
+   A later mutation in the same request can replace or delete an item.
+   Check the dedup flag, sequence, and final stored order before inferring
+   that an append persisted.
 4. Do not change admission, routing, timestamp assignment, retries, the
    transaction response, the on-disk format, or any checker result. The
    logger can only report requests that reach its current instrumentation.
