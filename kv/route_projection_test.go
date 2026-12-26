@@ -1,7 +1,6 @@
 package kv
 
 import (
-	"context"
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -134,17 +133,27 @@ func TestRouteProjectionForwardedLegacyDelta(t *testing.T) {
 	})
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	start := store.LegacyListMetaDeltaScanPrefix(user)
-	for i, scan := range []func(context.Context, []byte, []byte, int, uint64) ([]*store.KVPair, error){s.ScanAt, s.ReverseScanAt} {
-		rows, err := scan(t.Context(), start, store.PrefixScanEnd(start), 1, 20)
+	end := store.PrefixScanEnd(start)
+	for i, reverse := range []bool{false, true} {
+		scan := s.ScanAt
+		if reverse {
+			scan = s.ReverseScanAt
+		}
+		rows, err := scan(t.Context(), start, end, 1, 20)
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		require.Equal(t, key, rows[0].Key)
 		require.Equal(t, uint64(2), rows[0].RouteGroupID)
 		remote.mu.Lock()
-		calls, group, version := remote.scanCalls, remote.lastScanGroupID, remote.lastScanReq.GetReadRouteVersion()
+		calls, req := remote.scanCalls, remote.lastScanReq
 		remote.mu.Unlock()
 		require.Equal(t, i+1, calls)
-		require.Equal(t, uint64(2), group)
-		require.Equal(t, uint64(7), version)
+		require.NotNil(t, req)
+		require.Equal(t, uint64(2), req.GetGroupId())
+		require.Equal(t, uint64(7), req.GetReadRouteVersion())
+		require.Equal(t, reverse, req.GetReverse())
+		require.Equal(t, start, req.GetStartKey())
+		require.Equal(t, end, req.GetEndKey())
+		require.Equal(t, int64(1), req.GetLimit())
 	}
 }
