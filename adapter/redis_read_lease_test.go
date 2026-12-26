@@ -17,9 +17,10 @@ import (
 
 type redisReadLeaseProbe struct {
 	stubAdapterCoordinator
-	events    []string
-	deadlines []time.Time
-	fail      func(context.Context, string) error
+	onSnapshot func()
+	events     []string
+	deadlines  []time.Time
+	fail       func(context.Context, string) error
 }
 
 func (c *redisReadLeaseProbe) EngineGroupIDForKey(key []byte) uint64 {
@@ -49,6 +50,9 @@ func (c *redisReadLeaseProbe) LeaseReadAllGroups(ctx context.Context) error {
 
 func (c *redisReadLeaseProbe) LinearizableRead(ctx context.Context) (uint64, error) {
 	c.events = append(c.events, "snapshot")
+	if c.onSnapshot != nil {
+		c.onSnapshot()
+	}
 	return 1, ctx.Err()
 }
 
@@ -238,7 +242,7 @@ func BenchmarkRedisReadLease(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := r.leaseRedisKeys(b.Context(), keys); err != nil {
+				if _, err := r.leaseRedisOwners(b.Context(), keys); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -306,7 +310,89 @@ func TestRedisReadLeaseCanceledKeyspaceAndEmptyLuaRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, s.leaseRedisKeyspace(ctx), context.Canceled)
-	require.ErrorIs(t, s.leaseLuaCompatRead(t.Context(), cmdLLen, nil), kv.ErrInvalidRequest)
-	require.NoError(t, s.leaseLuaCompatRead(t.Context(), cmdRename, [][]byte{[]byte("old"), []byte("new")}))
+	_, err := s.leaseLuaCompatRead(t.Context(), cmdLLen, nil)
+	require.ErrorIs(t, err, kv.ErrInvalidRequest)
+	route, err := s.leaseLuaCompatRead(t.Context(), cmdRename, [][]byte{[]byte("old"), []byte("new")})
+	require.NoError(t, err)
+	require.False(t, route.tracked)
 	require.Empty(t, coord.events)
+}
+
+func TestRedisReadLeaseOwnerChange(t *testing.T) {
+	t.Parallel()
+	for _, command := range []string{"EXISTS a b", "PFCOUNT a b", "XREAD STREAMS a b 0-0 0-0", "XREAD STREAMS a b $ $", "LLEN a", "ZSCORE a member"} {
+		for _, during := range []string{"lease", "snapshot"} {
+			t.Run(command+"/"+during, func(t *testing.T) {
+				s, coord := newRedisReadLeaseServer(t)
+				st := &redisReadFenceRouteVersionStore{MVCCStore: s.store, routeVersion: 1}
+				s.store = st
+				if during == "lease" {
+					coord.fail = func(context.Context, string) error {
+						st.advanceRouteVersionForTest()
+						return nil
+					}
+				} else {
+					coord.onSnapshot = st.advanceRouteVersionForTest
+				}
+				writes := runRedisReadLeaseCommand(t, s, t.Context(), command)
+				require.Equal(t, uint64(2), st.ReadFenceRouteVersion())
+				require.Len(t, writes, 1)
+				require.Equal(t, "error", writes[0].op)
+				require.Contains(t, writes[0].s, store.ErrWriteConflict.Error())
+			})
+		}
+	}
+}
+
+func TestRedisReadLeaseFollowerExistsRejected(t *testing.T) {
+	t.Parallel()
+	leaderCoord := &redisReadLeaseProbe{
+		stubAdapterCoordinator: stubAdapterCoordinator{clock: kv.NewHLC()},
+		fail:                   func(context.Context, string) error { return errors.New("ERR leader refused lease") },
+	}
+	leader := startRedisWireServer(t, newRedisWireStore(t), leaderCoord, newRedisWireTestGate(t))
+	s, coord := newRedisReadLeaseServer(t)
+	coord.leaderSet, coord.leader, coord.raftLeader = true, false, "leader"
+	s.leaderRedis = map[string]string{"leader": leader.listen.Addr().String()}
+	writes := runRedisReadLeaseCommand(t, s, t.Context(), "EXISTS absent")
+	require.Len(t, writes, 1)
+	require.Equal(t, "error", writes[0].op)
+	require.Contains(t, writes[0].s, "leader refused lease")
+}
+
+func TestRedisReadLeaseXReadRouteChange(t *testing.T) {
+	t.Parallel()
+	s, coord := newRedisReadLeaseServer(t)
+	st := &redisReadFenceRouteVersionStore{MVCCStore: s.store, routeVersion: 1}
+	s.store = st
+	coord.onSnapshot = st.advanceRouteVersionForTest
+	req := xreadRequest{keys: [][]byte{[]byte("a"), []byte("b")}, afterIDs: []string{"0-0", "0-0"}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.ErrorIs(t, s.xreadCheckTypes(ctx, req), store.ErrWriteConflict)
+}
+
+func TestRedisReadLeaseLegacyCollectionRouteChange(t *testing.T) {
+	t.Parallel()
+	s, coord := newRedisReadLeaseServer(t)
+	st := &redisReadFenceRouteVersionStore{MVCCStore: s.store, routeVersion: 1}
+	s.store = st
+	set, err := marshalSetValue(redisSetValue{Members: []string{"item"}})
+	require.NoError(t, err)
+	key := []byte("legacy")
+	require.NoError(t, st.PutAt(t.Context(), redisSetKey(key), set, 1, 0))
+	out := new(commandRecorder)
+	request := kv.NewReadRequest(t.Context(), coord, st, nil)
+	defer request.Close()
+	conn := &redisReadRequestConn{Conn: out, ctx: request.Context()}
+	cmd := redcon.Command{Args: [][]byte{[]byte(cmdSCard), key}}
+	s.collectionCardinal(conn, cmd, redisTypeSet, func(context.Context, []byte, uint64) (int64, bool, error) {
+		st.advanceRouteVersionForTest()
+		return 0, false, nil
+	}, cmdSCard)
+	require.Equal(t, uint64(2), st.ReadFenceRouteVersion())
+	require.Len(t, coord.deadlines, 1)
+	require.Len(t, out.writes, 1)
+	require.Equal(t, "error", out.writes[0].op)
+	require.Contains(t, out.writes[0].s, store.ErrWriteConflict.Error())
 }

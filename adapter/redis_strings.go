@@ -474,31 +474,24 @@ func (r *RedisServer) tryLeaderNonStringExists(key []byte, requestContexts ...co
 	return false
 }
 
-// tryLeaderLogicalExists checks whether the key exists as any type on the leader.
-func (r *RedisServer) tryLeaderLogicalExists(key []byte, requestContexts ...context.Context) bool {
-	// Prefer asking the leader's Redis command path directly: it evaluates
-	// existence with ttlAt() semantics (including the in-memory TTL buffer).
-	// If this path is unavailable we fall back to raw-KV probing, which is
-	// best-effort and may lag unflushed buffer-only TTL updates.
+// leaderLogicalExists uses the leader's Redis path to include buffered
+// TTL changes. Never turn a failed command (including a lease refusal)
+// into a successful raw-KV lookup.
+func (r *RedisServer) leaderLogicalExists(ctx context.Context, key []byte) (bool, error) {
 	if cli, err := r.leaderClientForRedisUserKey(key); err == nil {
-		ctx, cancel := context.WithTimeout(r.redisContext(requestContexts...),
-			redisDispatchTimeout)
-		defer cancel()
-		if count, existsErr := cli.Exists(ctx, string(key)).Result(); existsErr == nil {
-			return count > 0
-		}
+		count, err := cli.Exists(ctx, string(key)).Result()
+		return count > 0, errors.WithStack(err)
 	}
 
-	// Fallback to raw KV probing if Redis command proxying is unavailable.
-	if r.isLeaderKeyExpired(key, r.redisContext(requestContexts...)) {
-		return false
+	// A deployment without a Redis address for the leader can only
+	// probe the raw keys. This may lag unflushed buffer-only TTL updates.
+	if r.isLeaderKeyExpired(key, ctx) {
+		return false, nil
 	}
-	// String type (raw user key).
-	if _, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-		key, 0); err == nil {
-		return true
+	if _, err := r.tryLeaderGetAtContext(ctx, key, 0); err == nil {
+		return true, nil
 	}
-	return r.tryLeaderNonStringExists(key, r.redisContext(requestContexts...))
+	return r.tryLeaderNonStringExists(key, ctx), nil
 }
 
 func (r *RedisServer) del(conn redcon.Conn, cmd redcon.Command) {
@@ -581,21 +574,13 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1:]...)
+	ctx, cancel := context.WithTimeout(r.handlerContext(conn), redisDispatchTimeout)
+	defer cancel()
+	readTS, err := r.leasedSnapshotReadTS(ctx, cmd.Args[1:]...)
 	if err != nil {
 		writeRedisError(conn, err)
 		return
 	}
-	// Derive ctx from the server's base context so work in this handler
-	// that honors context deadlines is bounded and cancels on shutdown.
-	// Local Pebble reads (store.GetAt / ExistsAt / ScanAt) currently
-	// ignore the context parameter, so cancellation does not interrupt
-	// an in-flight local probe. The negative-result follower fallback
-	// currently calls tryLeaderLogicalExists(), which manages its own
-	// timeout/context rather than using this ctx.
-	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
-		redisDispatchTimeout)
-	defer cancel()
 	count := 0
 	for _, key := range cmd.Args[1:] {
 		ok, err := r.existsAtFast(ctx, key, readTS)
@@ -603,13 +588,16 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 			writeRedisError(conn, err)
 			return
 		}
+		if !ok && !r.coordinator.IsLeaderForKey(redisUserRouteKey(key)) {
+			// Local MVCC may be stale on a follower.
+			ok, err = r.leaderLogicalExists(ctx, key)
+			if err != nil {
+				writeRedisError(conn, err)
+				return
+			}
+		}
 		if ok {
 			count++
-		} else if !r.coordinator.IsLeaderForKey(redisUserRouteKey(key)) {
-			// Local MVCC may be stale on a follower; proxy to the leader.
-			if r.tryLeaderLogicalExists(key, r.handlerContext(conn)) {
-				count++
-			}
 		}
 	}
 	conn.WriteInt(count)
@@ -626,7 +614,7 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 // positive reads on followers by design -- the pre-optimisation flow
 // (logicalExistsAt → keyTypeAt → local store.ExistsAt) never proxied
 // to the leader for the probe itself; proxying is reserved for the
-// negative-result fallback (tryLeaderLogicalExists in the caller).
+// negative-result fallback (leaderLogicalExists in the caller).
 // Routing through readRedisStringAt here would instead issue a Raft
 // round-trip per key on every follower, regressing EXISTS latency on
 // workloads that were previously all-local.

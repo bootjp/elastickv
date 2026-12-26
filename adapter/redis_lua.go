@@ -840,19 +840,22 @@ func writeLuaArrayReply(conn redcon.Conn, reply luaReply) {
 }
 
 func (r *RedisServer) execLuaCompat(conn redcon.Conn, command string, args [][]byte) {
+	ctx, cancel := context.WithTimeout(r.handlerContext(conn), redisDispatchTimeout)
+	defer cancel()
+	route, err := r.leaseLuaCompatRead(ctx, command, args)
+	if err != nil {
+		writeRedisError(conn, err)
+		return
+	}
+	r.runLuaCompat(ctx, conn, command, args, route)
+}
+
+func (r *RedisServer) runLuaCompat(ctx context.Context, conn redcon.Conn, command string, args [][]byte, route redisReadFenceRouteVersion) {
 	stringArgs := make([]string, len(args))
 	for i, arg := range args {
 		stringArgs[i] = string(arg)
 	}
 
-	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
-		redisDispatchTimeout)
-	defer cancel()
-
-	if err := r.leaseLuaCompatRead(ctx, command, args); err != nil {
-		writeRedisError(conn, err)
-		return
-	}
 	var reply luaReply
 	err := r.retryRedisWrite(ctx, func() error {
 		scriptCtx, err := newLuaScriptContext(ctx, r)
@@ -871,6 +874,10 @@ func (r *RedisServer) execLuaCompat(conn redcon.Conn, command string, args [][]b
 		return nil
 	})
 	if err != nil {
+		writeRedisError(conn, err)
+		return
+	}
+	if err := r.ensureRedisReadFenceRouteStable(route); err != nil {
 		writeRedisError(conn, err)
 		return
 	}
@@ -1031,6 +1038,7 @@ func (r *RedisServer) collectionCardinal(
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
+	route := r.redisReadFenceRouteVersion()
 	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
@@ -1060,8 +1068,10 @@ func (r *RedisServer) collectionCardinal(
 		conn.WriteInt64(count)
 		return
 	}
-	// Legacy blob fallback.
-	r.execLuaCompat(conn, legacyCmd, cmd.Args[1:])
+	// Retain the route from the original lease across the legacy blob read.
+	ctx, cancel := context.WithTimeout(r.handlerContext(conn), redisDispatchTimeout)
+	defer cancel()
+	r.runLuaCompat(ctx, conn, legacyCmd, cmd.Args[1:], route)
 }
 
 func (r *RedisServer) scard(conn redcon.Conn, cmd redcon.Command) {

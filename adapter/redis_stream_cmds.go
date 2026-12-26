@@ -1121,17 +1121,19 @@ func (r *RedisServer) resolveXReadAfterIDs(ctx context.Context, req *xreadReques
 			keys = append(keys, req.keys[i])
 		}
 	}
-	if len(keys) > 0 {
-		if err := r.leaseRedisKeys(ctx, keys); err != nil {
-			return err
-		}
+	if len(keys) == 0 {
+		return nil
+	}
+	route, err := r.leaseRedisOwners(ctx, keys)
+	if err != nil {
+		return err
 	}
 	for i, afterID := range req.afterIDs {
 		if afterID != "$" {
 			continue
 		}
 		r.observeBlockingRedisKeys(ctx, [][]byte{req.keys[i]})
-		resolved, err := r.resolveXReadDollarID(ctx, req.keys[i])
+		resolved, err := r.resolveXReadDollarID(ctx, req.keys[i], route)
 		if err != nil {
 			return err
 		}
@@ -1149,14 +1151,14 @@ func (r *RedisServer) resolveXReadAfterIDs(ctx context.Context, req *xreadReques
 // for non-existent and empty-never-written streams. ctx threads through
 // the caller's cancellation/deadline so the resolve step doesn't survive
 // past a BLOCK-window cancel.
-func (r *RedisServer) resolveXReadDollarID(ctx context.Context, key []byte) (string, error) {
+func (r *RedisServer) resolveXReadDollarID(ctx context.Context, key []byte, route redisReadFenceRouteVersion) (string, error) {
 	// Each bounded read owns its snapshots; an idle BLOCK command must not
 	// retain earlier polling timestamps or pin unrelated MVCC history.
 	readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
 	defer readRequest.Close()
 	ctx = readRequest.Context()
 
-	readTS, err := r.snapshotReadTS(ctx)
+	readTS, err := r.snapshotAfterRedisLease(ctx, route)
 	if err != nil {
 		return "", err
 	}
@@ -1194,7 +1196,8 @@ func (r *RedisServer) dollarIDFromState(ctx context.Context, key []byte, readTS 
 }
 
 func (r *RedisServer) xreadOnce(ctx context.Context, req xreadRequest) ([]xreadResult, error) {
-	if err := r.leaseRedisKeys(ctx, req.keys); err != nil {
+	route, err := r.leaseRedisOwners(ctx, req.keys)
+	if err != nil {
 		return nil, err
 	}
 	// Each bounded read owns its snapshots; an idle BLOCK command must not
@@ -1206,7 +1209,7 @@ func (r *RedisServer) xreadOnce(ctx context.Context, req xreadRequest) ([]xreadR
 	results := make([]xreadResult, 0, len(req.keys))
 	for i, key := range req.keys {
 		r.observeBlockingRedisKeys(ctx, [][]byte{key})
-		readTS, err := r.snapshotReadTS(ctx)
+		readTS, err := r.snapshotAfterRedisLease(ctx, route)
 		if err != nil {
 			return nil, err
 		}
@@ -1427,12 +1430,13 @@ func (r *RedisServer) xreadFinalTypeCheck(conn redcon.Conn, req xreadRequest) bo
 }
 
 func (r *RedisServer) xreadCheckTypes(ctx context.Context, req xreadRequest) error {
-	if err := r.leaseRedisKeys(ctx, req.keys); err != nil {
+	route, err := r.leaseRedisOwners(ctx, req.keys)
+	if err != nil {
 		return err
 	}
 	for _, key := range req.keys {
 		r.observeBlockingRedisKeys(ctx, [][]byte{key})
-		readTS, err := r.snapshotReadTS(ctx)
+		readTS, err := r.snapshotAfterRedisLease(ctx, route)
 		if err != nil {
 			return err
 		}
