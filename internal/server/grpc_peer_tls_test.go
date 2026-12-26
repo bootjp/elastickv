@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -229,5 +230,37 @@ func TestGRPCPeerTLSRequiresBothCertificateUsages(t *testing.T) {
 		f := nodeCertificateFiles(t, pki, cert)
 		f.GRPCTLSPeerAuth = "optional"
 		require.ErrorContains(t, nodeauth.ConfigureGRPCTransport(f), "both client and server")
+	}
+}
+
+func TestGRPCPeerTLSIntermediateChain(t *testing.T) {
+	resetPeerTLS(t)
+	root := newBootstrapGatePKI(t)
+	issuer := newBootstrapGatePKI(t)
+	template := *issuer.ca
+	template.SerialNumber = big.NewInt(20)
+	template.Subject.CommonName = "peer test intermediate"
+	template.SubjectKeyId = nil
+	der, err := x509.CreateCertificate(rand.Reader, &template, root.ca, issuer.key.Public(), root.key)
+	require.NoError(t, err)
+	issuer.ca, err = x509.ParseCertificate(der)
+	require.NoError(t, err)
+	leaf, _ := issuer.certificate(t, 21)
+	node := nodeCertificateFiles(t, root, leaf)
+	node.GRPCTLSPeerAuth = "required"
+	node.GRPCTLSServerName = "server.test"
+
+	// The operator provisions only the root in the trust store. The node
+	// must send its intermediate to both its clients and its servers.
+	require.ErrorContains(t, nodeauth.ConfigureGRPCTransport(node), "trusted")
+	chain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Certificate[0]})
+	chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	require.NoError(t, os.WriteFile(node.GRPCTLSCertFile, chain, 0o600))
+
+	other := peerTLSNode(t, root, 22, "required")
+	for _, pair := range [][2]nodeauth.Flags{{node, other}, {other, node}} {
+		addr := peerTLSListener(t, pair[0])
+		conn := dialPeerTLS(t, addr, pair[1])
+		require.Equal(t, codes.Aborted, peerRPCCode(t, conn, pb.EtcdRaft_Send_FullMethodName, "", false))
 	}
 }
