@@ -500,9 +500,7 @@ type RaftMembershipCoordinator interface {
 // when the coordinator supports it, falling back to the key-resolved path.
 func LeaseReadForGroupThrough(c Coordinator, ctx context.Context, groupID uint64, key []byte) (uint64, error) {
 	if groupID != 0 {
-		if lr, ok := c.(interface {
-			LeaseReadForGroup(context.Context, uint64) (uint64, error)
-		}); ok {
+		if lr, ok := c.(groupLeaseReader); ok {
 			idx, err := lr.LeaseReadForGroup(ctx, groupID)
 			return idx, errors.WithStack(err)
 		}

@@ -9,6 +9,18 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+type groupLeaseReader interface {
+	LeaseReadForGroup(context.Context, uint64) (uint64, error)
+}
+
+type allGroupsLeaseTimestampSupport interface{ SupportsAllGroupsLeaseTimestamp() bool }
+
+type forwardedRequestObserver interface{ ObserveForwardedRequests([]*pb.Request) }
+
+type operationGroupResolver interface{ ResolveOperationGroupForKey([]byte) (uint64, error) }
+
+type journalRouteVersionSource interface{ JournalRouteVersion() (uint64, bool) }
+
 // CoordinatorForwarder forwards Coordinator and every optional coordinator
 // capability the adapters type-assert to Inner. Decorators that intercept a
 // few calls (the startup gate in main, the keyviz label wrapper) embed it and
@@ -68,9 +80,7 @@ func (f CoordinatorForwarder) LinearizableRead(ctx context.Context) (uint64, err
 }
 
 func (f CoordinatorForwarder) LinearizableReadForKey(ctx context.Context, key []byte) (uint64, error) {
-	if lr, ok := f.Inner.(interface {
-		LinearizableReadForKey(context.Context, []byte) (uint64, error)
-	}); ok {
+	if lr, ok := f.Inner.(linearizableKeyCoordinator); ok {
 		idx, err := lr.LinearizableReadForKey(ctx, key)
 		return idx, errors.WithStack(err)
 	}
@@ -119,22 +129,23 @@ func (f CoordinatorForwarder) innerTimestampAllocator() (TimestampAllocator, boo
 	return TimestampAllocatorThrough(f.Inner)
 }
 
-func (f CoordinatorForwarder) PhaseDActive() bool {
+func (f CoordinatorForwarder) phaseDState() TSOPhaseDState {
 	alloc, ok := f.innerTimestampAllocator()
 	if !ok {
-		return false
+		return nil
 	}
-	phaseD, ok := alloc.(TSOPhaseDState)
-	return ok && phaseD.PhaseDActive()
+	state, _ := alloc.(TSOPhaseDState)
+	return state
+}
+
+func (f CoordinatorForwarder) PhaseDActive() bool {
+	state := f.phaseDState()
+	return state != nil && state.PhaseDActive()
 }
 
 func (f CoordinatorForwarder) PhaseDRequired() bool {
-	alloc, ok := f.innerTimestampAllocator()
-	if !ok {
-		return false
-	}
-	phaseD, ok := alloc.(TSOPhaseDState)
-	return ok && phaseD.PhaseDRequired()
+	state := f.phaseDState()
+	return state != nil && state.PhaseDRequired()
 }
 
 func (f CoordinatorForwarder) ValidateDurableTimestamp(ctx context.Context, timestamp uint64) error {
@@ -189,11 +200,7 @@ func (f CoordinatorForwarder) RevokeAppliedReadTimestamp(timestamp uint64, ref A
 }
 
 func (f CoordinatorForwarder) SupportsAppliedReadTimestampVoucher() bool {
-	if support, ok := f.Inner.(AppliedReadTimestampVoucherSupport); ok {
-		return support.SupportsAppliedReadTimestampVoucher()
-	}
-	_, ok := f.Inner.(AppliedReadTimestampVoucher)
-	return ok
+	return supportsAppliedReadTimestampVoucher(f.Inner)
 }
 
 func (f CoordinatorForwarder) LeaseRead(ctx context.Context) (uint64, error) {
@@ -220,11 +227,17 @@ func (f CoordinatorForwarder) LeaseReadAllGroupsTimestamp(ctx context.Context) (
 // return a leader-side commit watermark. The forwarder's timestamp method also
 // fences legacy coordinators, but returns zero for those fences.
 func (f CoordinatorForwarder) SupportsAllGroupsLeaseTimestamp() bool {
-	if support, ok := f.Inner.(interface{ SupportsAllGroupsLeaseTimestamp() bool }); ok {
+	if support, ok := f.Inner.(allGroupsLeaseTimestampSupport); ok {
 		return support.SupportsAllGroupsLeaseTimestamp()
 	}
 	_, ok := f.Inner.(AllGroupsLeaseTimestampCoordinator)
 	return ok
+}
+
+// Inner is replaceable. Resolve against the current delegate on each call.
+func (f CoordinatorForwarder) groupLeaders() GroupLeaderRoutableCoordinator {
+	router, _ := f.Inner.(GroupLeaderRoutableCoordinator)
+	return router
 }
 
 // IsLeaderForGroup / RaftLeaderForGroup / LeaseReadForGroup carry the
@@ -235,23 +248,21 @@ func (f CoordinatorForwarder) SupportsAllGroupsLeaseTimestamp() bool {
 // A single-group coordinator has no group-keyed leadership; its one group is
 // the group being asked about, so its own leadership answers.
 func (f CoordinatorForwarder) IsLeaderForGroup(groupID uint64) bool {
-	if router, ok := f.Inner.(GroupLeaderRoutableCoordinator); ok {
+	if router := f.groupLeaders(); router != nil {
 		return router.IsLeaderForGroup(groupID)
 	}
 	return f.Inner.IsLeader()
 }
 
 func (f CoordinatorForwarder) RaftLeaderForGroup(groupID uint64) string {
-	if router, ok := f.Inner.(GroupLeaderRoutableCoordinator); ok {
+	if router := f.groupLeaders(); router != nil {
 		return router.RaftLeaderForGroup(groupID)
 	}
 	return f.Inner.RaftLeader()
 }
 
 func (f CoordinatorForwarder) LeaseReadForGroup(ctx context.Context, groupID uint64) (uint64, error) {
-	if lr, ok := f.Inner.(interface {
-		LeaseReadForGroup(context.Context, uint64) (uint64, error)
-	}); ok {
+	if lr, ok := f.Inner.(groupLeaseReader); ok {
 		idx, err := lr.LeaseReadForGroup(ctx, groupID)
 		return idx, errors.WithStack(err)
 	}
@@ -274,7 +285,7 @@ func (f CoordinatorForwarder) EnsureMutationsWriteAllowed(muts []*pb.Mutation, c
 }
 
 func (f CoordinatorForwarder) ObserveForwardedRequests(reqs []*pb.Request) {
-	if observer, ok := f.Inner.(interface{ ObserveForwardedRequests([]*pb.Request) }); ok {
+	if observer, ok := f.Inner.(forwardedRequestObserver); ok {
 		observer.ObserveForwardedRequests(reqs)
 	}
 }
@@ -289,7 +300,7 @@ func (f CoordinatorForwarder) EngineGroupIDForKey(key []byte) uint64 {
 // ResolveOperationGroupForKey keeps receipt placement on the same route
 // resolver as effect dispatch, including through startup and label wrappers.
 func (f CoordinatorForwarder) ResolveOperationGroupForKey(key []byte) (uint64, error) {
-	resolver, ok := f.Inner.(interface{ ResolveOperationGroupForKey([]byte) (uint64, error) })
+	resolver, ok := f.Inner.(operationGroupResolver)
 	if !ok {
 		return 0, errors.WithStack(ErrOperationGroupResolverUnavailable)
 	}
@@ -300,7 +311,7 @@ func (f CoordinatorForwarder) ResolveOperationGroupForKey(key []byte) (uint64, e
 // JournalRouteVersion carries the route pin through coordinator wrappers.
 // An unavailable pin must remain unavailable to the operation journal.
 func (f CoordinatorForwarder) JournalRouteVersion() (uint64, bool) {
-	source, ok := f.Inner.(interface{ JournalRouteVersion() (uint64, bool) })
+	source, ok := f.Inner.(journalRouteVersionSource)
 	if !ok {
 		return 0, false
 	}
@@ -315,9 +326,14 @@ func (f CoordinatorForwarder) LocalLeaderGroupIDs() ([]uint64, bool) {
 	return LocalLeaderGroupIDsThrough(f.Inner)
 }
 
+func (f CoordinatorForwarder) membership() RaftMembershipCoordinator {
+	provider, _ := f.Inner.(RaftMembershipCoordinator)
+	return provider
+}
+
 func (f CoordinatorForwarder) RaftMembers(ctx context.Context) ([]RaftMember, error) {
-	provider, ok := f.Inner.(RaftMembershipCoordinator)
-	if !ok {
+	provider := f.membership()
+	if provider == nil {
 		return nil, errors.WithStack(ErrLeaderNotFound)
 	}
 	members, err := provider.RaftMembers(ctx)
@@ -325,8 +341,8 @@ func (f CoordinatorForwarder) RaftMembers(ctx context.Context) ([]RaftMember, er
 }
 
 func (f CoordinatorForwarder) RaftMembersForKey(ctx context.Context, key []byte) ([]RaftMember, error) {
-	provider, ok := f.Inner.(RaftMembershipCoordinator)
-	if !ok {
+	provider := f.membership()
+	if provider == nil {
 		return nil, errors.WithStack(ErrLeaderNotFound)
 	}
 	members, err := provider.RaftMembersForKey(ctx, key)
