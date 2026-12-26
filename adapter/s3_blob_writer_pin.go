@@ -64,7 +64,14 @@ func (s *S3Server) registerS3BlobWriter(ctx context.Context, sha [sha256.Size]by
 // conflicting Raft delete. A writer paused across it must lose even if it
 // already read the ticket and has not yet dispatched.
 func (s *S3Server) dispatchS3ReferenceMutation(ctx context.Context, req *kv.OperationGroup[kv.OP], pins []s3BlobWriterPin) error {
+	// An expiry above StartTS conflicts on the pin. If a different
+	// shard has already advanced StartTS past a possible expiry, the
+	// local read might still see that pin before its delete applies.
+	boundary := s3keys.ChunkBlobGCGraceBoundary(req.StartTS, s3keys.DefaultChunkBlobGCGracePeriod)
 	for _, pin := range pins {
+		if pin.stamp < boundary {
+			return errors.Wrap(store.ErrWriteConflict, "s3 blob writer pin expired")
+		}
 		value, err := requestGetAt(ctx, s.store, pin.key, req.StartTS)
 		if errors.Is(err, store.ErrKeyNotFound) {
 			return errors.Wrap(store.ErrWriteConflict, "s3 blob writer pin expired")

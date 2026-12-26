@@ -45,25 +45,31 @@ a short upload cannot strand a new positive count without its manifest.
 The pre-existing cleanup of unpublished full batches is outside this fix.
 
 A writer registers before changing a local payload version. After the
-local stat, the queue's conditional transaction must check the pin prefix
-for that SHA at the same snapshot as the queue and RC. A pin keeps the
-entry in place. The orphan scan must check pins and RC at one snapshot
-after listing local versions. Another PUT that starts after either
-snapshot must re-anchor the payload, so the existing atomic local
-version check prevents an old decision from removing it. Keep the
-existing grace, re-anchor and rereference checks.
+local stat, check the pin prefix before reading the queue and RC in the
+conditional transaction. A pin keeps the entry in place. The orphan
+scan may keep a positive count immediately. Before accepting a zero or
+missing count it must check for a pin and then read the count again.
+Use one fenced timestamp. A shard can finish applying a publication
+below the global watermark between two reads. Checking the pin first
+ensures a subsequent read sees the committed count when a publication
+has consumed the pin. A later upload must re-anchor the payload, so the
+atomic local version check prevents an older decision from unlinking it.
 
 Reap abandoned pins in bounded pages as part of blob GC, even when
-there is no payload or queue entry. Use the GC grace duration and a
-coordinator-issued read timestamp. Age alone never authorizes unlinking.
-Remove expired pins by a conditional Raft transaction. If expiry wins,
-a delayed writer observes a missing pin or conflicts on its read set.
-If publication wins, collection sees the reference. An abandoned writer
-may have refreshed local bytes after an earlier dereference. When a
-zero count still owns a queue entry, move that entry to the expiry
-commit in the same transaction. This restarts grace without weakening
-the local version check. A failed, malformed
-or uncertain pin read must never grant permission to delete bytes.
+there is no payload or queue entry. Age pins against a fresh coordinator
+timestamp so a quiet cluster can retire the last registration. Reap
+only tickets strictly older than the grace window. A writer whose read
+timestamp already admits expiry must fail even if a lagging shard still
+serves the ticket. A later expiry conflicts with the publication's OCC
+read set. Retain malformed pins, report the error and continue aging
+unrelated pins and queue entries.
+
+Expiry only deletes the exact pins. It must never rewrite counts using
+an older snapshot. A payload re-anchored after an earlier dereference
+can outlive a failed writer. A pin-aware sweeper can reclaim this newer
+version once the payload itself has served a full grace window, the
+conditional Raft transaction finds no pins and confirms the count is
+still zero, and the local version remains unchanged.
 
 ## Cost and rollout
 
@@ -84,4 +90,5 @@ publication. Exercise the queue and orphan paths, overlapping writers,
 an expired writer resuming after GC, a crash before writing data, a
 failed replication, atomic short uploads, multipart and migration. Verify
 that mixed-version peer capabilities disable offload after cache
-refresh. Check the logical backup filter, run Go tests and lint, and run the scheduled Jepsen stress suite.
+refresh. Check the logical backup filter, run Go tests and lint, and
+run the scheduled Jepsen stress suite.

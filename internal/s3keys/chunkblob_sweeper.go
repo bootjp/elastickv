@@ -109,6 +109,14 @@ type ChunkBlobSweepStore interface {
 	ClearGCQueueMetadata(ctx context.Context, entry ChunkBlobGCQueueEntry) error
 }
 
+// ChunkBlobPinSweepStore checks for live writer pins in
+// DeleteGCQueueEntryIfUnreferenced, including for a local version newer
+// than the queue entry. Expiry conflicts with reference publication.
+type ChunkBlobPinSweepStore interface {
+	ChunkBlobSweepStore
+	ExpireChunkBlobWriterPins(ctx context.Context) error
+}
+
 // maxRetainedSweepFailures caps how many per-entry errors one pass keeps for
 // its joined return value. Every failure is still counted; only the detail is
 // sampled, because a backlog large enough to matter is also large enough for
@@ -187,9 +195,9 @@ type ChunkBlobSweeperOptions struct {
 	// PageSize bounds one queue-scan page; zero uses
 	// DefaultChunkBlobGCPageSize.
 	PageSize int
-	// ExpireWriterPins retires abandoned replicated tickets independently
-	// of queue entries. Only one local worker needs to do this.
-	ExpireWriterPins func(context.Context) error
+	// SkipWriterPinExpiry avoids duplicate replicated scans when another
+	// local worker already retires abandoned tickets on this node.
+	SkipWriterPinExpiry bool
 }
 
 func NewChunkBlobSweeper(opts ChunkBlobSweeperOptions) (*ChunkBlobSweeper, error) {
@@ -210,6 +218,10 @@ func NewChunkBlobSweeper(opts ChunkBlobSweeperOptions) (*ChunkBlobSweeper, error
 	if observer == nil {
 		observer = nopSweepObserver{}
 	}
+	var expire func(context.Context) error
+	if pins, ok := opts.Store.(ChunkBlobPinSweepStore); ok && !opts.SkipWriterPinExpiry {
+		expire = pins.ExpireChunkBlobWriterPins
+	}
 	return &ChunkBlobSweeper{
 		store:            opts.Store,
 		local:            opts.Local,
@@ -219,7 +231,7 @@ func NewChunkBlobSweeper(opts ChunkBlobSweeperOptions) (*ChunkBlobSweeper, error
 		observer:         observer,
 		logger:           timing.logger,
 		pageSize:         pageSizeOrDefault(opts.PageSize),
-		expireWriterPins: opts.ExpireWriterPins,
+		expireWriterPins: expire,
 	}, nil
 }
 
@@ -297,17 +309,18 @@ func (s *ChunkBlobSweeper) Run(ctx context.Context) error {
 // SweepOnce runs one pass over the entries whose grace window has
 // elapsed.
 func (s *ChunkBlobSweeper) SweepOnce(ctx context.Context) error {
+	var expiryErr error
 	if s.expireWriterPins != nil {
-		if err := s.expireWriterPins(ctx); err != nil {
-			return errors.Wrap(err, "chunkblob gc: expire writer pins")
-		}
+		expiryErr = errors.Wrap(s.expireWriterPins(ctx), "chunkblob gc: expire writer pins")
 	}
 	boundary := ChunkBlobGCGraceBoundary(s.nowTS(), s.grace)
 	if boundary == 0 {
 		// Nothing can have served a full grace window yet.
-		return nil
+		return expiryErr
 	}
-	return s.sweepPages(ctx, boundary)
+	// A failed expiry leaves tickets in place. The per-entry pin check
+	// still protects those writers while unrelated blobs are reclaimed.
+	return errors.Join(expiryErr, s.sweepPages(ctx, boundary))
 }
 
 // sweepPages walks the eligible range a page at a time.
@@ -417,6 +430,19 @@ func (s *ChunkBlobSweeper) sweepEntry(ctx context.Context, entry ChunkBlobGCQueu
 	}
 }
 
+// A PUT which re-anchored just before the stat passes the local
+// comparison. Keep its queue entry unless the newer payload has
+// itself served a full grace window AND the conditional Raft delete
+// checks writer pins. This also reclaims abandoned re-anchors without
+// having the expiry worker rewrite the reference count.
+func (s *ChunkBlobSweeper) keepReanchoredBlob(writtenAtTS, queuedAtTS uint64) bool {
+	if writtenAtTS < queuedAtTS {
+		return false
+	}
+	_, checksPins := s.store.(ChunkBlobPinSweepStore)
+	return !checksPins || writtenAtTS >= ChunkBlobGCGraceBoundary(s.nowTS(), s.grace)
+}
+
 // reclaim runs the two phases in the order §3.5 mandates: the Raft
 // conditional delete FIRST, the local unlink second.
 //
@@ -433,22 +459,7 @@ func (s *ChunkBlobSweeper) reclaim(ctx context.Context, entry ChunkBlobGCQueueEn
 	if err != nil {
 		return errors.Wrapf(err, "chunkblob gc: stat local blob %x", entry.ContentSHA256[:4])
 	}
-	// A payload written at or after the moment this blob became reclaimable
-	// belongs to a LATER PUT, whose reference may not have committed yet.
-	//
-	// DeleteChunkBlobIfUnchanged cannot catch that on its own: it only
-	// detects a write that lands after this stat. A PUT that re-anchors the
-	// SHA just BEFORE the stat and commits its chunkref afterwards passes
-	// every check -- the stat sees the PUT's new timestamp, the conditional
-	// Raft delete still reads the old zero count, and the conditional unlink
-	// matches the very timestamp the PUT wrote. The bytes go, and the PUT
-	// then commits a reference to nothing.
-	//
-	// Comparing against the queue entry's own commit timestamp closes that:
-	// a blob that legitimately became unreferenced at entry.CommitTS was
-	// written strictly before it. Leaving the entry in place is safe -- the
-	// next pass reads the PUT's committed count and takes the stale path.
-	if present && writtenAtTS >= entry.CommitTS {
+	if present && s.keepReanchoredBlob(writtenAtTS, entry.CommitTS) {
 		s.observer.ObserveChunkBlobSweepRaceLost()
 		return nil
 	}

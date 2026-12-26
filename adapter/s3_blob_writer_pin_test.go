@@ -123,14 +123,13 @@ func TestS3BlobWriterPinExpiryFencesDelayedPublication(t *testing.T) {
 			sha := sha256.Sum256(payload)
 			pending := startPinnedBlobPut(t, h, "delayed", payload)
 			require.Len(t, pending.upload.writerPins, 1)
-			require.NoError(t, h.server.expireS3BlobWriterPins(t.Context()))
+			require.NoError(t, h.server.ExpireChunkBlobWriterPins(t.Context()))
 			require.Len(t, blobPinRows(t, h), 1)
-			// Seed an old timestamp before the publish snapshot. Only the
-			// reaper may remove the ticket. Its delete must conflict even
-			// when the writer already read the matching value.
-			pin := &pending.upload.writerPins[0]
-			pin.stamp = 1
-			dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: pin.key, Value: binary.BigEndian.AppendUint64(nil, pin.stamp)})
+			// Only advance the lease clock. With no more writes the
+			// committed watermark stays at the registration timestamp.
+			pin := pending.upload.writerPins[0]
+			h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
+			require.Equal(t, pin.stamp, h.st.LastCommitTS())
 			if when == "after-read" {
 				park := h.reads.addPark("writer ticket read", func(key []byte) bool { return bytes.Equal(key, pin.key) })
 				defer park.releaseNow()
@@ -141,7 +140,7 @@ func TestS3BlobWriterPinExpiryFencesDelayedPublication(t *testing.T) {
 					done <- pending.publish(t)
 				}()
 				h.waitParked(park)
-				require.NoError(t, h.server.expireS3BlobWriterPins(t.Context()))
+				require.NoError(t, h.server.ExpireChunkBlobWriterPins(t.Context()))
 				park.releaseNow()
 				select {
 				case err := <-done:
@@ -150,7 +149,7 @@ func TestS3BlobWriterPinExpiryFencesDelayedPublication(t *testing.T) {
 					t.Fatal("publication did not return")
 				}
 			} else {
-				require.NoError(t, h.server.expireS3BlobWriterPins(t.Context()))
+				require.NoError(t, h.server.ExpireChunkBlobWriterPins(t.Context()))
 				require.ErrorIs(t, pending.publish(t), store.ErrWriteConflict)
 			}
 			require.Empty(t, blobPinRows(t, h))
@@ -316,30 +315,31 @@ func TestS3BlobWriterPinAbandonedAfterQueueing(t *testing.T) {
 	queued := dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Del, Key: old})
 	require.Zero(t, readS3ChunkRefRCTest(t, h, sha).Count)
 	// Both writers crash with a newer local payload but no new count.
-	// Age just the tickets. The next pass must handle both in one page.
-	var abandoned []*kv.Elem[kv.OP]
+	// The next pass must handle both in one page without a fresh write.
 	for _, name := range []string{"first", "second"} {
-		writer := startPinnedBlobPut(t, h, name, body)
-		abandoned = append(abandoned, &kv.Elem[kv.OP]{Op: kv.Put, Key: writer.upload.writerPins[0].key, Value: binary.BigEndian.AppendUint64(nil, 1)})
+		startPinnedBlobPut(t, h, name, body)
 	}
-	dispatchS3ChunkRefAccountingTest(t, h, abandoned...)
+	h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
 	local, err := store.NewChunkBlobLocalStore(h.st)
 	require.NoError(t, err)
 	written, found, err := local.ChunkBlobWrittenAt(t.Context(), sha)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Greater(t, written, queued)
-	require.NoError(t, h.server.expireS3BlobWriterPins(t.Context()))
+	require.NoError(t, h.server.ExpireChunkBlobWriterPins(t.Context()))
 	require.Empty(t, blobPinRows(t, h))
 	rc := readS3ChunkRefRCTest(t, h, sha)
 	require.Zero(t, rc.Count)
-	require.Greater(t, rc.QueuedAtTS, written, "an abandoned re-anchor cannot block the queue forever")
-	_, err = h.st.GetAt(t.Context(), s3keys.ChunkBlobGCQueueKey(queued, sha), ^uint64(0))
-	require.ErrorIs(t, err, store.ErrKeyNotFound)
-	sweep, err := s3keys.NewChunkBlobSweeper(s3keys.ChunkBlobSweeperOptions{
-		Store: h.server, Local: local, GracePeriod: time.Millisecond, NowTS: func() uint64 { return rc.QueuedAtTS + (10 << 16) },
-	})
+	require.Equal(t, queued, rc.QueuedAtTS, "expiry must not rewrite RC using a potentially stale shard read")
+	now := written
+	sweepers, _, err := h.server.buildBlobGCWorkers([]store.ChunkBlobLocalStore{local}, func() uint64 { return now })
 	require.NoError(t, err)
+	sweep := sweepers[0]
+	require.NoError(t, sweep.SweepOnce(t.Context()))
+	_, found, err = local.ChunkBlobWrittenAt(t.Context(), sha)
+	require.NoError(t, err)
+	require.True(t, found)
+	now = h.server.clock().Next()
 	require.NoError(t, sweep.SweepOnce(t.Context()))
 	_, found, err = local.ChunkBlobWrittenAt(t.Context(), sha)
 	require.NoError(t, err)
@@ -353,7 +353,7 @@ func TestS3BlobWriterPinMalformedRecord(t *testing.T) {
 	pending := startPinnedBlobPut(t, h, "object", payload)
 	key := pending.upload.writerPins[0].key
 	dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: []byte("bad")})
-	require.ErrorContains(t, h.server.expireS3BlobWriterPins(t.Context()), "malformed writer pin")
+	require.ErrorContains(t, h.server.ExpireChunkBlobWriterPins(t.Context()), "malformed writer pin")
 	require.ErrorContains(t, pending.publish(t), "writer pin changed")
 	ref, err := h.server.ReadOrphanReference(t.Context(), sha256.Sum256(payload))
 	require.NoError(t, err)
@@ -366,13 +366,149 @@ func TestS3BlobWriterPinExpiryBoundary(t *testing.T) {
 	t.Parallel()
 	key := s3keys.ChunkBlobPinKey(sha256.Sum256([]byte("at boundary")), [s3keys.ChunkBlobPinNonceSize]byte{})
 	rows := []*store.KVPair{{Key: key, Value: binary.BigEndian.AppendUint64(nil, 41)}}
-	req, _, err := expiredS3BlobPins(rows, 41)
+	req, err := expiredS3BlobPins(rows, 41)
 	require.NoError(t, err)
 	require.Empty(t, req.Elems)
-	req, digests, err := expiredS3BlobPins(rows, 42)
+	req, err = expiredS3BlobPins(rows, 42)
 	require.NoError(t, err)
 	require.Len(t, req.Elems, 1)
-	require.Len(t, digests, 1)
 	require.Equal(t, kv.Del, req.Elems[0].Op)
 	require.Equal(t, [][]byte{key}, req.ReadKeys)
+}
+
+// The scan observes publication on a shard which catches up to the
+// already-issued global read timestamp. The same snapshot now exposes
+// the committed RC in place of the writer's ticket.
+type publishAtPinScan struct {
+	store.MVCCStore
+	sha  [32]byte
+	seen bool
+}
+
+func (s *publishAtPinScan) ScanAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	if bytes.Equal(start, s3keys.ChunkBlobPinScanPrefix(s.sha)) {
+		s.seen = true
+		return nil, nil
+	}
+	return s.MVCCStore.ScanAt(ctx, start, end, limit, ts)
+}
+
+func (s *publishAtPinScan) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	if s.seen && bytes.Equal(key, s3keys.ChunkRefRCKey(s.sha)) {
+		return s3keys.EncodeChunkRefRC(s3keys.ChunkRefRC{Count: 1}), nil
+	}
+	return s.MVCCStore.GetAt(ctx, key, ts)
+}
+
+func TestS3BlobWriterPinPublicationAtScan(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, true)
+	sha := sha256.Sum256([]byte("same SHA"))
+	st := &publishAtPinScan{MVCCStore: h.server.store, sha: sha}
+	h.server.store = st
+	t.Run("positive-count", func(t *testing.T) {
+		// A live blob is common. Do not issue a range scan per blob.
+		dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: s3keys.ChunkRefRCKey(sha), Value: s3keys.EncodeChunkRefRC(s3keys.ChunkRefRC{Count: 1})})
+		ref, err := h.server.ReadOrphanReference(t.Context(), sha)
+		require.NoError(t, err)
+		require.True(t, ref.Found)
+		require.False(t, st.seen)
+	})
+	t.Run("orphan", func(t *testing.T) {
+		st.seen = false
+		dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Del, Key: s3keys.ChunkRefRCKey(sha)})
+		ref, err := h.server.ReadOrphanReference(t.Context(), sha)
+		require.NoError(t, err)
+		require.True(t, st.seen)
+		require.True(t, ref.Found)
+		rc, ok := s3keys.DecodeChunkRefRC(ref.Value)
+		require.True(t, ok)
+		require.EqualValues(t, 1, rc.Count)
+	})
+	t.Run("queue", func(t *testing.T) {
+		st.seen = false
+		entry := s3keys.ChunkBlobGCQueueEntry{CommitTS: 123, ContentSHA256: sha}
+		dispatchS3ChunkRefAccountingTest(t, h,
+			&kv.Elem[kv.OP]{Op: kv.Put, Key: s3keys.ChunkBlobGCQueueKey(entry.CommitTS, sha)},
+			&kv.Elem[kv.OP]{Op: kv.Put, Key: s3keys.ChunkRefRCKey(sha), Value: s3keys.EncodeChunkRefRC(s3keys.ChunkRefRC{QueuedAtTS: entry.CommitTS})})
+		require.ErrorIs(t, h.server.DeleteGCQueueEntryIfUnreferenced(t.Context(), entry), s3keys.ErrQueueEntryChanged)
+		require.True(t, st.seen)
+	})
+}
+
+func TestS3BlobWriterPinLaggingExpiry(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, true)
+	require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/"+pinTestBucket, "").Code)
+	pending := startPinnedBlobPut(t, h, "delayed", []byte("stalled writer"))
+	pin := pending.upload.writerPins[0]
+	// A different shard has advanced the global watermark past a
+	// possible expiry. The pin may still be visible to the local read.
+	h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
+	watermark := dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: []byte("unrelated")})
+	require.Less(t, pin.stamp, s3keys.ChunkBlobGCGraceBoundary(watermark, s3keys.DefaultChunkBlobGCGracePeriod))
+	require.Len(t, blobPinRows(t, h), 1)
+	require.ErrorIs(t, pending.publish(t), store.ErrWriteConflict)
+}
+
+func TestS3BlobWriterPinPoisonPage(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, true)
+	var digest [32]byte
+	bad := s3keys.ChunkBlobPinKey(digest, [s3keys.ChunkBlobPinNonceSize]byte{})
+	elems := []*kv.Elem[kv.OP]{{Op: kv.Put, Key: bad, Value: []byte("malformed")}}
+	for i := range s3MetaBatchOps + 1 {
+		var nonce [s3keys.ChunkBlobPinNonceSize]byte
+		nonce[0] = byte(i + 1)
+		key := s3keys.ChunkBlobPinKey(digest, nonce)
+		elems = append(elems, &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: binary.BigEndian.AppendUint64(nil, 1)})
+	}
+	dispatchS3ChunkRefAccountingTest(t, h, elems...)
+	payload := []byte("unrelated")
+	sha := sha256.Sum256(payload)
+	require.NoError(t, NewS3BlobFetchServer(h.st, nil).storeChunkBlob(t.Context(), sha, payload, 10))
+	key := s3keys.ChunkRefKey(pinTestBucket, 1, "old", "v", 1, 0)
+	ref, err := s3keys.EncodeChunkRefValue(s3keys.ChunkRefValue{ContentSHA256: sha, Size: uint64(len(payload))})
+	require.NoError(t, err)
+	dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: ref})
+	dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Del, Key: key})
+	h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
+	local, err := store.NewChunkBlobLocalStore(h.st)
+	require.NoError(t, err)
+	sweepers, _, err := h.server.buildBlobGCWorkers([]store.ChunkBlobLocalStore{local}, h.server.clock().Next)
+	require.NoError(t, err)
+	require.ErrorContains(t, sweepers[0].SweepOnce(t.Context()), "malformed writer pin")
+	rows := blobPinRows(t, h)
+	require.Len(t, rows, 1)
+	require.Equal(t, bad, rows[0].Key)
+	_, found, err := local.ChunkBlobWrittenAt(t.Context(), sha)
+	require.NoError(t, err)
+	require.False(t, found)
+}
+
+// Include the local metadata work of both registration and consumption.
+// Payload I/O, replication and Raft latency are outside this benchmark.
+func BenchmarkS3BlobWriterPin(b *testing.B) {
+	ctx := b.Context()
+	st := store.NewMVCCStore()
+	defer st.Close()
+	s := NewS3Server(nil, "", st, newLocalAdapterCoordinator(st), nil)
+	defer s.Stop()
+	digest := sha256.Sum256([]byte("same payload"))
+	b.ReportAllocs()
+	for b.Loop() {
+		pin, err := s.registerS3BlobWriter(ctx, digest)
+		if err != nil {
+			b.Fatal(err)
+		}
+		read, err := s.beginTxnReadTimestamp(ctx, "benchmark writer publication")
+		if err != nil {
+			b.Fatal(err)
+		}
+		commitTS, err := s.nextTxnCommitTS(ctx, read.Timestamp())
+		if err != nil {
+			b.Fatal(err)
+		}
+		req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: read.Timestamp(), CommitTS: commitTS}
+		if err := s.dispatchS3ReferenceMutation(read.WithDispatchVoucher(ctx), req, []s3BlobWriterPin{pin}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

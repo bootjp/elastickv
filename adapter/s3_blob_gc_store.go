@@ -9,7 +9,7 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-var _ s3keys.ChunkBlobSweepStore = (*S3Server)(nil)
+var _ s3keys.ChunkBlobPinSweepStore = (*S3Server)(nil)
 var _ s3keys.ChunkBlobOrphanStore = (*S3Server)(nil)
 
 func (s *S3Server) ScanGCQueue(ctx context.Context, startKey, endKey []byte, limit int) ([]s3keys.ChunkBlobGCQueueEntry, []byte, error) {
@@ -60,8 +60,9 @@ func (s *S3Server) readChunkRefRCAt(ctx context.Context, sha [32]byte, ts uint64
 	return raw, err == nil, errors.WithStack(err)
 }
 
-// ReadOrphanReference sees a publishing writer's ticket or its committed
-// count in one snapshot. A later writer must move the local version.
+// Check the ticket before trusting a zero count. A shard can apply a
+// publication below the global watermark between the two reads. Once
+// its pin is gone, read the count on the published side of that handoff.
 func (s *S3Server) ReadOrphanReference(ctx context.Context, sha [32]byte) (s3keys.ChunkBlobOrphanReference, error) {
 	var ref s3keys.ChunkBlobOrphanReference
 	read, err := s.beginTxnReadTimestamp(ctx, "s3 gc: orphan reference")
@@ -70,17 +71,22 @@ func (s *S3Server) ReadOrphanReference(ctx context.Context, sha [32]byte) (s3key
 	}
 	hold := s.pinReadTS(read.Timestamp())
 	defer hold.Release()
+	// A positive (or malformed) count already protects the payload.
+	// Keep this common case to one point read, with no prefix scan.
 	ref.Value, ref.Found, err = s.readChunkRefRCAt(ctx, sha, read.Timestamp())
 	if err != nil {
 		return ref, err
 	}
 	if ref.Found {
-		rc, ok := s3keys.DecodeChunkRefRC(ref.Value)
-		if !ok || rc.Count != 0 {
+		if rc, ok := s3keys.DecodeChunkRefRC(ref.Value); !ok || rc.Count != 0 {
 			return ref, nil
 		}
 	}
 	ref.Pinned, err = s.s3BlobWriterPresent(ctx, sha, read.Timestamp())
+	if err != nil || ref.Pinned {
+		return ref, err
+	}
+	ref.Value, ref.Found, err = s.readChunkRefRCAt(ctx, sha, read.Timestamp())
 	return ref, err
 }
 
@@ -145,13 +151,7 @@ func (s *S3Server) mutateGCQueueEntry(ctx context.Context, entry s3keys.ChunkBlo
 	}
 	readPin := s.pinReadTS(readTimestamp.Timestamp())
 	defer readPin.Release()
-	queueKey := s3keys.ChunkBlobGCQueueKey(entry.CommitTS, entry.ContentSHA256)
-	rcKey := s3keys.ChunkRefRCKey(entry.ContentSHA256)
-	rc, rcFound, err := s.readGCQueueStateAt(ctx, queueKey, rcKey, readTimestamp.Timestamp())
-	if err != nil {
-		return err
-	}
-	// This snapshot follows the local stat. A writer registering later
+	// As in ReadOrphanReference, check the pin before RC. A later writer
 	// must re-anchor the bytes, so the conditional unlink will fail.
 	if mode == s3GCDeleteIfUnreferenced {
 		pinned, err := s.s3BlobWriterPresent(ctx, entry.ContentSHA256, readTimestamp.Timestamp())
@@ -161,6 +161,12 @@ func (s *S3Server) mutateGCQueueEntry(ctx context.Context, entry s3keys.ChunkBlo
 		if pinned {
 			return s3keys.ErrQueueEntryChanged
 		}
+	}
+	queueKey := s3keys.ChunkBlobGCQueueKey(entry.CommitTS, entry.ContentSHA256)
+	rcKey := s3keys.ChunkRefRCKey(entry.ContentSHA256)
+	rc, rcFound, err := s.readGCQueueStateAt(ctx, queueKey, rcKey, readTimestamp.Timestamp())
+	if err != nil {
+		return err
 	}
 	elems, err := planGCQueueMutation(entry, mode, queueKey, rcKey, rc, rcFound)
 	if err != nil {
