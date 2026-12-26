@@ -261,10 +261,21 @@ func (s *SQSServer) reapPartitionedGeneration(ctx context.Context, queueName str
 // Returns done=true when the cohort is fully drained.
 func (s *SQSServer) reapDeadByAge(ctx context.Context, queueName string, gen uint64, readTS uint64) (bool, error) {
 	prefix := append(sqsMsgByAgePrefixAllGenerations(queueName), encodedU64(gen)...)
+	return s.walkByAgePages(ctx, prefix, readTS, func(page []*store.KVPair, processed int) (bool, int, error) {
+		return s.reapDeadByAgePage(ctx, queueName, gen, page, readTS, processed)
+	})
+}
+
+// walkByAgePages gives each prefix its own budget and snapshot cursor.
+// A tombstone can be cleared only after a complete walk. Even the last
+// page needs another pass when it consumes exactly the remaining budget.
+func (s *SQSServer) walkByAgePages(ctx context.Context, prefix []byte, readTS uint64,
+	visit func(page []*store.KVPair, processed int) (done bool, total int, err error),
+) (complete bool, err error) {
 	upper := prefixScanEnd(prefix)
 	start := bytes.Clone(prefix)
 	processed := 0
-	for processed < sqsReaperPerQueueBudget {
+	for {
 		page, err := requestScanAt(ctx, s.store, start, upper, sqsReaperPageLimit, readTS)
 		if err != nil {
 			return false, errors.WithStack(err)
@@ -272,17 +283,22 @@ func (s *SQSServer) reapDeadByAge(ctx context.Context, queueName string, gen uin
 		if len(page) == 0 {
 			return true, nil
 		}
-		done, newProcessed, err := s.reapDeadByAgePage(ctx, queueName, gen, page, readTS, processed)
+		done, total, err := visit(page, processed)
 		if err != nil {
 			return false, err
 		}
-		processed = newProcessed
-		if done {
-			return processed < sqsReaperPerQueueBudget, nil
+		if total >= sqsReaperPerQueueBudget {
+			return false, nil
 		}
+		if done {
+			return true, nil
+		}
+		processed = total
 		start = nextScanCursorAfter(page[len(page)-1].Key)
+		if bytes.Compare(start, upper) >= 0 {
+			return true, nil
+		}
 	}
-	return false, nil
 }
 
 // reapDeadByAgePage processes one ScanAt page during a tombstone reap
@@ -325,28 +341,9 @@ func (s *SQSServer) reapDeadByAgePage(ctx context.Context, queueName string, gen
 // data / vis keys, not the legacy ones.
 func (s *SQSServer) reapDeadByAgePartition(ctx context.Context, queueName string, gen uint64, partition uint32, readTS uint64) (bool, error) {
 	prefix := sqsPartitionedMsgByAgePrefixForPartition(queueName, partition, gen)
-	upper := prefixScanEnd(prefix)
-	start := bytes.Clone(prefix)
-	processed := 0
-	for processed < sqsReaperPerQueueBudget {
-		page, err := requestScanAt(ctx, s.store, start, upper, sqsReaperPageLimit, readTS)
-		if err != nil {
-			return false, errors.WithStack(err)
-		}
-		if len(page) == 0 {
-			return true, nil
-		}
-		done, newProcessed, err := s.reapDeadByAgePartitionPage(ctx, queueName, gen, partition, page, readTS, processed)
-		if err != nil {
-			return false, err
-		}
-		processed = newProcessed
-		if done {
-			return processed < sqsReaperPerQueueBudget, nil
-		}
-		start = nextScanCursorAfter(page[len(page)-1].Key)
-	}
-	return false, nil
+	return s.walkByAgePages(ctx, prefix, readTS, func(page []*store.KVPair, processed int) (bool, int, error) {
+		return s.reapDeadByAgePartitionPage(ctx, queueName, gen, partition, page, readTS, processed)
+	})
 }
 
 // reapDeadByAgePartitionPage is the partitioned twin of
@@ -486,32 +483,10 @@ func (s *SQSServer) reapQueue(ctx context.Context, queueName string, meta *sqsQu
 // byte-identical to pre-PR-6b reapQueue.
 func (s *SQSServer) reapQueueLegacy(ctx context.Context, queueName string, currentGen uint64, cutoff int64, readTS uint64) error {
 	prefix := sqsMsgByAgePrefixAllGenerations(queueName)
-	upper := prefixScanEnd(prefix)
-	start := bytes.Clone(prefix)
-
-	processed := 0
-	for processed < sqsReaperPerQueueBudget {
-		page, err := requestScanAt(ctx, s.store, start, upper, sqsReaperPageLimit, readTS)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		if len(page) == 0 {
-			return nil
-		}
-		done, newProcessed, err := s.reapPage(ctx, queueName, currentGen, cutoff, page, readTS, processed)
-		if err != nil {
-			return err
-		}
-		processed = newProcessed
-		if done {
-			return nil
-		}
-		start = nextScanCursorAfter(page[len(page)-1].Key)
-		if bytes.Compare(start, upper) >= 0 {
-			return nil
-		}
-	}
-	return nil
+	_, err := s.walkByAgePages(ctx, prefix, readTS, func(page []*store.KVPair, processed int) (bool, int, error) {
+		return s.reapPage(ctx, queueName, currentGen, cutoff, page, readTS, processed)
+	})
+	return err
 }
 
 // reapQueuePartition is the partitioned-keyspace twin of
@@ -537,32 +512,10 @@ func (s *SQSServer) reapQueuePartition(ctx context.Context, queueName string, pa
 	prefix = append(prefix, encodeSQSSegment(queueName)...)
 	prefix = append(prefix, sqsPartitionedQueueTerminator)
 	prefix = appendU32(prefix, partition)
-	upper := prefixScanEnd(prefix)
-	start := bytes.Clone(prefix)
-
-	processed := 0
-	for processed < sqsReaperPerQueueBudget {
-		page, err := requestScanAt(ctx, s.store, start, upper, sqsReaperPageLimit, readTS)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		if len(page) == 0 {
-			return nil
-		}
-		done, newProcessed, err := s.reapPartitionedPage(ctx, queueName, partition, currentGen, cutoff, page, readTS, processed)
-		if err != nil {
-			return err
-		}
-		processed = newProcessed
-		if done {
-			return nil
-		}
-		start = nextScanCursorAfter(page[len(page)-1].Key)
-		if bytes.Compare(start, upper) >= 0 {
-			return nil
-		}
-	}
-	return nil
+	_, err := s.walkByAgePages(ctx, prefix, readTS, func(page []*store.KVPair, processed int) (bool, int, error) {
+		return s.reapPartitionedPage(ctx, queueName, partition, currentGen, cutoff, page, readTS, processed)
+	})
+	return err
 }
 
 // reapPartitionedPage is the partitioned twin of reapPage. Same

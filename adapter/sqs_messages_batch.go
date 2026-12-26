@@ -516,49 +516,10 @@ func (s *SQSServer) deleteMessageBatch(w http.ResponseWriter, r *http.Request) {
 		writeSQSErrorFromErr(w, err)
 		return
 	}
-	ids := make([]string, 0, len(in.Entries))
-	for _, e := range in.Entries {
-		ids = append(ids, e.Id)
-	}
-	if err := validateBatchEntryShape(len(in.Entries), ids); err != nil {
+	successful, failed, err := s.deleteMessageBatchCore(r.Context(), queueName, in.Entries)
+	if err != nil {
 		writeSQSErrorFromErr(w, err)
 		return
-	}
-	if err := s.requireQueueExists(r.Context(), queueName); err != nil {
-		// AWS classes a missing queue as a request-level error
-		// (HTTP 400 QueueDoesNotExist) on batch APIs, not a per-
-		// entry failure inside an HTTP-200 envelope. Returning per-
-		// entry would let SDK retry logic mistake a hard queue-level
-		// failure for a partial-success batch and keep retrying.
-		writeSQSErrorFromErr(w, err)
-		return
-	}
-	if !s.chargeQueue(w, r, queueName, bucketActionReceive, throttleChargeCount(len(in.Entries))) {
-		return
-	}
-
-	successful := make([]sqsBatchResultEntry, 0, len(in.Entries))
-	failed := make([]sqsBatchResultErrorEntry, 0)
-	for _, entry := range in.Entries {
-		// Each entry decodes its own handle and runs through the same
-		// retry-bound stale-is-success delete that single DeleteMessage
-		// uses. Per-entry isolation matches AWS, where a malformed
-		// handle in slot 3 must not poison slot 4.
-		handle, decodeErr := decodeClientReceiptHandle(entry.ReceiptHandle)
-		if decodeErr != nil {
-			failed = append(failed, sqsBatchResultErrorEntry{
-				Id:          entry.Id,
-				Code:        sqsErrReceiptHandleInvalid,
-				Message:     sqsErrMsgReceiptHandleUnparseable,
-				SenderFault: true,
-			})
-			continue
-		}
-		if err := s.deleteMessageWithRetry(r.Context(), queueName, handle); err != nil {
-			failed = append(failed, batchErrorEntryFromErr(entry.Id, err))
-			continue
-		}
-		successful = append(successful, sqsBatchResultEntry{Id: entry.Id})
 	}
 	writeSQSJSON(w, map[string]any{
 		sqsFieldSuccessful: successful,
@@ -566,6 +527,8 @@ func (s *SQSServer) deleteMessageBatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// A missing queue fails the request before throttling. A malformed receipt
+// handle fails only its entry, so later deletes still run.
 func (s *SQSServer) deleteMessageBatchCore(ctx context.Context, queueName string, entries []sqsDeleteMessageBatchEntryInput) ([]sqsBatchResultEntry, []sqsBatchResultErrorEntry, error) {
 	ids := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -626,31 +589,10 @@ func (s *SQSServer) changeMessageVisibilityBatch(w http.ResponseWriter, r *http.
 		writeSQSErrorFromErr(w, err)
 		return
 	}
-	ids := make([]string, 0, len(in.Entries))
-	for _, e := range in.Entries {
-		ids = append(ids, e.Id)
-	}
-	if err := validateBatchEntryShape(len(in.Entries), ids); err != nil {
+	successful, failed, err := s.changeMessageVisibilityBatchCore(r.Context(), queueName, in.Entries)
+	if err != nil {
 		writeSQSErrorFromErr(w, err)
 		return
-	}
-	if err := s.requireQueueExists(r.Context(), queueName); err != nil {
-		writeSQSErrorFromErr(w, err)
-		return
-	}
-	if !s.chargeQueue(w, r, queueName, bucketActionReceive, throttleChargeCount(len(in.Entries))) {
-		return
-	}
-
-	successful := make([]sqsBatchResultEntry, 0, len(in.Entries))
-	failed := make([]sqsBatchResultErrorEntry, 0)
-	for _, entry := range in.Entries {
-		ok, errEntry := s.applyChangeVisibilityBatchEntry(r.Context(), queueName, entry)
-		if !ok {
-			failed = append(failed, errEntry)
-			continue
-		}
-		successful = append(successful, sqsBatchResultEntry{Id: entry.Id})
 	}
 	writeSQSJSON(w, map[string]any{
 		sqsFieldSuccessful: successful,
