@@ -336,9 +336,31 @@ func publicToAttributeValue(m publicAttribute) (*pb.DynamoAttributeValue, error)
 			"attribute object must have exactly one type key, got %d", len(m))
 	}
 	for typ, val := range m {
-		return decodePublicAV(typ, val)
+		av, err := decodePublicAV(typ, val)
+		if err != nil && (typ == "L" || typ == "M") {
+			return retryOverwrittenAttribute(typ, val, err)
+		}
+		return av, err
 	}
 	return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "empty attribute object")
+}
+
+// A streaming decoder can reject an invalid value before a later occurrence
+// of the same key replaces it. Only on a failed outer container, let encoding/json
+// collapse duplicate keys once for the entire payload and validate the survivors.
+// Never retry recursively or convert numeric tokens to floating point.
+func retryOverwrittenAttribute(typ string, raw json.RawMessage, original error) (*pb.DynamoAttributeValue, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var payload any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, original
+	}
+	normalized, err := json.Marshal(payload)
+	if err != nil || bytes.Equal(raw, normalized) {
+		return nil, original
+	}
+	return decodePublicAV(typ, normalized)
 }
 
 // decodePublicAV dispatches a single {TYPE: value} pair. Scalars and
@@ -507,17 +529,6 @@ func decodeNestedAttribute(dec *json.Decoder) (*pb.DynamoAttributeValue, error) 
 	child, err := decodeNestedPayload(dec, typ)
 	if err != nil {
 		return nil, err
-	}
-	// Match encoding/json map decoding when the same tag occurs twice.
-	for dec.More() {
-		key, keyErr := attributeKey(dec)
-		if keyErr != nil || key != typ {
-			return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "attribute has multiple type keys")
-		}
-		child, err = decodeNestedPayload(dec, typ)
-		if err != nil {
-			return nil, err
-		}
 	}
 	if err := expectAttributeDelimiter(dec, '}'); err != nil {
 		return nil, err

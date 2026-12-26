@@ -64,3 +64,30 @@ func TestDynamoNestedRepeatedTag(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "last", av.GetL().GetValues()[0].GetS())
 }
+
+func TestDynamoNestedOverwrittenInvalidValues(t *testing.T) {
+	for _, raw := range []string{
+		`{"L":[{"S":null,"S":"last"}]}`,
+		`{"L":[{"M":{"x":{"S":null},"x":{"S":"last"}}}]}`,
+		`{"L":[{"L":null,"L":[{"S":"last"}]}]}`,
+	} {
+		var attr publicAttribute
+		require.NoError(t, json.Unmarshal([]byte(raw), &attr))
+		av, err := publicToAttributeValue(attr)
+		require.NoError(t, err, raw)
+		child := av.GetL().GetValues()[0]
+		if child.GetM() != nil {
+			child = child.GetM().GetValues()["x"]
+		}
+		if child.GetL() != nil {
+			child = child.GetL().GetValues()[0]
+		}
+		require.Equal(t, "last", child.GetS())
+	}
+	for _, raw := range []string{`{"L":[{"S":"first","S":null}]}`, `{"M":{"x":{"S":"first"},"x":{"S":null}}}`, `{"M":{"x":{"N":1},"x":{"N":123}}}`} {
+		var attr publicAttribute
+		require.NoError(t, json.Unmarshal([]byte(raw), &attr))
+		_, err := publicToAttributeValue(attr)
+		require.ErrorIs(t, err, ErrDDBEncodeInvalidItem, raw)
+	}
+}
