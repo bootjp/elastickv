@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"math"
 	"sort"
 
 	pb "github.com/bootjp/elastickv/proto"
@@ -115,8 +116,7 @@ func marshalStoredRedisMessage(prefix []byte, msg gproto.Message) ([]byte, error
 
 	prefixLen := uint64(len(prefix))
 	bodyLen := uint64(len(body))
-	maxInt := uint64(int(^uint(0) >> 1))
-	if prefixLen > maxInt || bodyLen > maxInt-prefixLen {
+	if prefixLen > math.MaxInt || bodyLen > math.MaxInt-prefixLen {
 		return nil, errStoredRedisMessageTooLarge
 	}
 

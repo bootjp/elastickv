@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 
 	"github.com/bootjp/elastickv/store"
 )
@@ -46,7 +47,6 @@ var (
 
 const txnStartTSSuffixLen = 8
 const txnSuccessMarkerVersion = byte(1)
-const maxIntValue = int(^uint(0) >> 1)
 
 func txnLockKey(userKey []byte) []byte {
 	k := make([]byte, 0, len(txnLockPrefixBytes)+len(userKey))
@@ -201,7 +201,7 @@ func txnSuccessLockedKey(key []byte) ([]byte, bool) {
 }
 
 func uvarintToInt(v uint64) (int, bool) {
-	if v > uint64(maxIntValue) {
+	if v > math.MaxInt {
 		return 0, false
 	}
 	return int(v), true
