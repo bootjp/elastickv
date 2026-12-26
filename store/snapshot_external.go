@@ -275,13 +275,23 @@ func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte, pinne
 	// decoding. Only a payload pinned to an operator-supplied digest may use
 	// the catalog exception; all other ambiguous values fail closed.
 	if row.EncState == encStateCleartext {
-		if _, err := encryption.DecodeEnvelope(row.Value); err == nil &&
-			(!pinnedPayloadDigest || !isKnownPlaintextCatalogRecord(key, row.Value)) {
+		pinnedCatalog := pinnedPayloadDigest && isKnownPlaintextCatalogRecord(key, row.Value)
+		if _, err := encryption.DecodeEnvelope(row.Value); err == nil && !pinnedCatalog {
 			return errors.Wrap(ErrEncryptedReadIntegrity, "external snapshot contains cleartext-labelled envelope")
+		}
+		if !pinnedCatalog && s.externalSnapshotRequiresStorageEncryption() && (!row.Tombstone || len(row.Value) != 0) {
+			return errors.New("cleartext row in a storage-encrypted external restore")
 		}
 	}
 	_, _, err = s.decryptAuthenticatedForKey(key, row, row.Value)
 	return err
+}
+
+func (s *pebbleStore) externalSnapshotRequiresStorageEncryption() bool {
+	if s.storageEnvelopeActive != nil {
+		return s.storageEnvelopeActive()
+	}
+	return s.cipher != nil
 }
 
 func isKnownPlaintextCatalogRecord(rawKey, value []byte) bool {

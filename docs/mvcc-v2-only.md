@@ -62,6 +62,10 @@ restart. Create and verify a new v2 snapshot with the committed WAL suffix.
 Only then stop the old process and switch binaries with the same recovery
 configuration. Never rename a candidate by hand or fabricate a format marker.
 
+After the storage encryption cutover, external restores require snapshots
+with authenticated encrypted values. A logical snapshot with cleartext values
+is rejected before it can replace the destination.
+
 ## Rollback
 
 There is no in-place downgrade to v1. Before admitting new writes, the

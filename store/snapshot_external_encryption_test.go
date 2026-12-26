@@ -88,6 +88,22 @@ func TestExternalSnapshotEncryptedPebbleBoundary(t *testing.T) {
 	}
 }
 
+func TestExternalSnapshotRejectsCleartextRowsAfterStorageCutover(t *testing.T) {
+	source := externalTestMemory(t)
+	require.NoError(t, source.PutAt(t.Context(), []byte("imported"), []byte("value"), 20, 0))
+	for _, format := range []string{"native", "mvcc"} {
+		t.Run(format, func(t *testing.T) {
+			destination := newEncryptedStoreFixture(t, 7).mvcc
+			require.NoError(t, destination.PutAt(t.Context(), []byte("sentinel"), []byte("unchanged"), 10, 0))
+			raw := externalTestFormat(t, source, format)
+			require.ErrorContains(t, externalTestRestore(t, destination, raw), "cleartext row in a storage-encrypted external restore")
+			value, err := destination.GetAt(t.Context(), []byte("sentinel"), 20)
+			require.NoError(t, err)
+			require.Equal(t, []byte("unchanged"), value)
+		})
+	}
+}
+
 func verifyExternalEncryptedSnapshot(t *testing.T, sst, bearing bool) {
 	t.Helper()
 	source := newEncryptedStoreFixture(t, 7)

@@ -43,6 +43,17 @@ func TestMVCCProtectedMigrationRequiresSignedCandidateOnRestart(t *testing.T) {
 	require.ErrorContains(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), func(MVCCActivation, uint64) ([32]byte, error) {
 		return [32]byte{9}, nil
 	}), "differs from the existing signed cut")
+	format, err := readMigrationFormat(dir)
+	require.NoError(t, err)
+	badFormat := format
+	badFormat.ProtectedEvidence = "unexpected digest"
+	require.NoError(t, writeMigrationFormat(dir, badFormat))
+	require.ErrorContains(t, SignProtectedV2Cut(ctx, dir, nil, WithProtectedMVCCMigration(scope, signer), verifyCut),
+		"differs from the existing format marker")
+	retainedFormat, err := readMigrationFormat(dir)
+	require.NoError(t, err)
+	require.Equal(t, badFormat, retainedFormat)
+	require.NoError(t, writeMigrationFormat(dir, format))
 
 	reopen := func() MVCCStore {
 		t.Helper()

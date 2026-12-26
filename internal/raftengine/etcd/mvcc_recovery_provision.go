@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
@@ -234,7 +236,14 @@ func (j *mvccWALJournal) completeIntroduction(ctx context.Context) error {
 }
 
 func readMVCCProvision(path string) (provision mvccRecoveryProvision, err error) {
-	file, err := os.Open(path)
+	info, err := atomicdir.Lstat(path)
+	if err != nil {
+		return provision, errors.WithStack(err)
+	}
+	if !validMVCCProvisionFile(info) {
+		return provision, errors.New("MVCC recovery provision must be a private regular file")
+	}
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return provision, errors.WithStack(err)
 	}
@@ -243,7 +252,7 @@ func readMVCCProvision(path string) (provision mvccRecoveryProvision, err error)
 	if err != nil {
 		return provision, errors.WithStack(err)
 	}
-	if !stat.Mode().IsRegular() || stat.Mode().Perm()&0o077 != 0 || stat.Size() > mvccProvisionFileLimit {
+	if !validMVCCProvisionFile(stat) {
 		return provision, errors.New("MVCC recovery provision must be a private regular file")
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, mvccProvisionFileLimit+1))
@@ -254,6 +263,10 @@ func readMVCCProvision(path string) (provision mvccRecoveryProvision, err error)
 		return provision, errors.New("MVCC recovery provision exceeds size limit")
 	}
 	return provision, errors.WithStack(json.Unmarshal(raw, &provision))
+}
+
+func validMVCCProvisionFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0 && info.Size() <= mvccProvisionFileLimit
 }
 
 func (p mvccRecoveryProvision) certificate() mvccStartupCertificate {
