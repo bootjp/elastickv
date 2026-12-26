@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -86,9 +87,11 @@ func TestSQSBatchReceiptRaft(t *testing.T) {
 			msgs, err := consumer.receiveMessageCore(ctx, "q", sqsReceiveMessageInput{})
 			require.NoError(t, err)
 			require.Len(t, msgs, 1)
-			raw, ok := msgs[0]["ReceiptHandle"].(string)
-			require.True(t, ok)
-			handle, err := decodeReceiptHandle(raw)
+			raw, err := json.Marshal(msgs[0])
+			require.NoError(t, err)
+			var msg struct{ ReceiptHandle string }
+			require.NoError(t, json.Unmarshal(raw, &msg))
+			handle, err := decodeReceiptHandle(msg.ReceiptHandle)
 			require.NoError(t, err)
 			delivered = handle.MessageIDHex
 			require.NoError(t, consumer.deleteMessageCore(ctx, "q", handle))
@@ -103,6 +106,42 @@ func TestSQSBatchReceiptRaft(t *testing.T) {
 			_, err := group.Store.GetAt(ctx, e.Key, ^uint64(0))
 			require.ErrorIs(t, err, store.ErrKeyNotFound)
 		}
+	})
+	t.Run("replan then confirm the surviving entry", func(t *testing.T) {
+		const name = "partial"
+		_, err := consumer.createQueueCore(ctx, &sqsCreateQueueInput{QueueName: name})
+		require.NoError(t, err)
+		landed := &sqsLandedBatchCoordinator{Coordinator: coord}
+		landed.beforeDispatch = func() {
+			require.NoError(t, consumer.setQueueAttributesCore(ctx, name, map[string]string{"MaximumMessageSize": "1024"}))
+		}
+		s := NewSQSServer(nil, sharded, landed, WithSQSOnePhaseTxnDedup(true), gate)
+		defer s.Stop()
+		// Reject both entries on the stale read. Only the small one
+		// survives revalidation. Its first successful apply loses the ACK.
+		sent, failed, err := s.sendMessageBatchWithRetry(ctx, name, []sqsSendMessageBatchEntryInput{
+			{Id: "big", MessageBody: strings.Repeat("x", 1025)},
+			{Id: "small", MessageBody: "valid"},
+		})
+		require.NoError(t, err)
+		require.Len(t, sent, 1)
+		require.Equal(t, "small", sent[0].Id)
+		require.Len(t, failed, 1)
+		require.Equal(t, "big", failed[0].Id)
+		require.Equal(t, sqsErrMessageTooLong, failed[0].Code)
+		require.Len(t, landed.attempts, 2)
+		first, last := landed.attempts[0], landed.attempts[1]
+		require.NotEqual(t, first.TxnAttemptID, last.TxnAttemptID)
+		require.Greater(t, last.CommitTS, first.CommitTS)
+		require.Len(t, last.Elems, 3)
+		require.Equal(t, first.Elems[3].Key, last.Elems[0].Key)
+		_, err = group.Store.GetAt(ctx, first.Elems[0].Key, ^uint64(0))
+		require.ErrorIs(t, err, store.ErrKeyNotFound)
+		value, err := group.Store.GetAt(ctx, last.Elems[0].Key, ^uint64(0))
+		require.NoError(t, err)
+		rec, err := decodeSQSMessageRecord(value)
+		require.NoError(t, err)
+		require.Equal(t, rec.MessageID, sent[0].MessageId)
 	})
 	t.Run("definitive OCC rejection", func(t *testing.T) {
 		landed := &sqsLandedBatchCoordinator{Coordinator: coord}

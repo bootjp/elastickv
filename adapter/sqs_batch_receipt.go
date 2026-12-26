@@ -66,9 +66,6 @@ func (s *SQSServer) dispatchStandardBatch(ctx context.Context, req *kv.Operation
 }
 
 func (s *SQSServer) prepareBatchReceipt(ctx context.Context, req *kv.OperationGroup[kv.OP], primary []byte, route uint64) error {
-	if !s.coordinator.IsLeaderForKey(primary) {
-		return errors.WithStack(kv.ErrLeaderNotFound)
-	}
 	active, err := s.batchReceiptsActive(ctx, primary)
 	if err != nil {
 		return err
@@ -96,6 +93,14 @@ func (s *SQSServer) prepareBatchReceipt(ctx context.Context, req *kv.OperationGr
 }
 
 func (s *SQSServer) batchReceiptsActive(ctx context.Context, primary []byte) (bool, error) {
+	if !s.coordinator.IsLeaderForKey(primary) {
+		// HTTP ingress follows the default group. When another node
+		// owns SQS, leave the timestamp to the normal forwarding path.
+		if !s.coordinator.IsLeader() {
+			return false, errors.WithStack(kv.ErrLeaderNotFound)
+		}
+		return false, nil
+	}
 	if s.txnAttemptCapabilityGate == nil {
 		return true, nil
 	}

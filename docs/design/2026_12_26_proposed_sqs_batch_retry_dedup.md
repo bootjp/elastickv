@@ -23,9 +23,9 @@ generation. Invalid entries never dispatch. Keep FIFO deduplication,
 throttling and the public response types intact.
 
 Pin the observed route version before the initial read. Require a stable
-route through dispatch and outcome resolution, leadership for the
-primary key's group and that group's transaction-attempt activation
-marker. Pass the pinned version to the coordinator. Allocate a timestamp
+route through dispatch and outcome resolution. Issue a receipt only
+when the node leads the primary key's group and the group has the
+transaction-attempt activation marker. Pass the pinned version to the coordinator. Allocate a timestamp
 after the read through the configured TSO or fenced HLC. Use a unique
 V4 transaction-attempt ID for each fresh plan.
 
@@ -52,9 +52,12 @@ are outside this in-process guarantee.
 Default off. Enable with `ELASTICKV_SQS_ONEPHASE_DEDUP=1` or a server
 option after the cluster supports one-phase receipts. Keep admission
 checks at the Raft owner. An inactive group can accept a first legacy
-write, with no blind replay on ambiguity. Disabling the option returns
-new requests to the existing stable-key path. No Raft format or snapshot
-changes are required.
+write, with no blind replay on ambiguity. When the HTTP ingress leads
+the default group but the SQS group has another leader, use this same
+legacy path through the existing proxy. Leave the commit timestamp to
+the coordinator and do not check remote activation on the ingress.
+Disabling the option returns new requests to the existing stable-key
+path. No Raft format or snapshot changes are required.
 
 The existing V4 receipt key follows the route. Standard SQS currently
 shares a route, so opting in may increase write contention. If the exact

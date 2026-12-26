@@ -19,6 +19,7 @@ type sqsLandedBatchCoordinator struct {
 	attempts       []*kv.OperationGroup[kv.OP]
 	beforeDispatch func()
 	follower       bool
+	landed         bool
 	failure        error
 	afterApply     func(*kv.OperationGroup[kv.OP], uint64)
 }
@@ -33,7 +34,8 @@ func (c *sqsLandedBatchCoordinator) Dispatch(ctx context.Context, req *kv.Operat
 		c.beforeDispatch()
 	}
 	resp, err := c.Coordinator.Dispatch(ctx, req)
-	if err == nil && len(c.attempts) == 1 {
+	if err == nil && !c.landed {
+		c.landed = true
 		if c.afterApply != nil {
 			c.afterApply(req, resp.CommitTS)
 		}
@@ -148,7 +150,6 @@ func TestSQSBatchReceiptFences(t *testing.T) {
 		}},
 		{"joined capability", kv.ErrTransactionOutcomeUnknown, 0, 0, errors.Join(kv.ErrTxnAttemptInactive, kv.ErrTransactionOutcomeUnknown), nil},
 		{"hidden capability error", kv.ErrTransactionOutcomeUnknown, 0, 0, errors.WithSecondaryError(kv.ErrTxnAttemptInactive, kv.ErrTransactionOutcomeUnknown), nil},
-		{"primary follower", kv.ErrLeaderNotFound, 0, 0, nil, func(f *fixture) { f.coord.follower = true }},
 		{"lease lost", kv.ErrTransactionOutcomeUnknown, 1, 0, nil, func(f *fixture) {
 			f.coord.afterApply = func(*kv.OperationGroup[kv.OP], uint64) { f.coord.follower = true }
 		}},
@@ -241,6 +242,64 @@ func TestSQSBatchReceiptRollout(t *testing.T) {
 	require.Empty(t, failed)
 }
 
+// HTTP requests arrive at the default leader. The SQS shard can have
+// another leader, reached through the coordinator's existing proxy.
+type sqsForwardedBatch struct {
+	*distributionCoordinatorStub
+	req *kv.OperationGroup[kv.OP]
+}
+
+func (*sqsForwardedBatch) IsLeaderForKey([]byte) bool { return false }
+
+func (c *sqsForwardedBatch) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	c.req = req
+	return c.distributionCoordinatorStub.Dispatch(ctx, req)
+}
+
+func TestSQSBatchReceiptSplitLeadership(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		defaultLeader bool
+		result, want  error
+	}{
+		{"forwarded", true, nil, nil},
+		{"uncertain after apply", true, store.ErrWriteConflict, kv.ErrTransactionOutcomeUnknown},
+		{"not ingress leader", false, nil, kv.ErrLeaderNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewMVCCStore()
+			defer st.Close()
+			seedStandardQueue(t, st)
+			coord := &sqsForwardedBatch{distributionCoordinatorStub: newDistributionCoordinatorStub(st, tc.defaultLeader)}
+			coord.afterDispatch = func(context.Context, store.MVCCStore, uint64) error { return tc.result }
+			never := WithSQSTxnAttemptCapabilityGate(func(context.Context, []byte) error {
+				t.Fatal("cannot check the remote owner's activation locally")
+				return nil
+			})
+			s := NewSQSServer(nil, st, coord, WithSQSOnePhaseTxnDedup(true), never)
+			defer s.Stop()
+			sent, failed, err := s.sendMessageBatchWithRetry(t.Context(), "q", []sqsSendMessageBatchEntryInput{{Id: "a", MessageBody: "alpha"}})
+			require.ErrorIs(t, err, tc.want)
+			require.Empty(t, failed)
+			if tc.want == nil {
+				require.Len(t, sent, 1)
+			} else {
+				require.Empty(t, sent)
+			}
+			if !tc.defaultLeader {
+				require.Zero(t, coord.dispatchCalls)
+				return
+			}
+			require.Equal(t, 1, coord.dispatchCalls)
+			require.Empty(t, coord.req.TxnAttemptID)
+			require.Zero(t, coord.req.CommitTS)
+			value, err := st.GetAt(t.Context(), coord.req.Elems[0].Key, ^uint64(0))
+			require.NoError(t, err)
+			require.Equal(t, coord.req.Elems[0].Value, value)
+		})
+	}
+}
+
 func TestSQSBatchReceiptPhaseD(t *testing.T) {
 	st := store.NewMVCCStore()
 	defer st.Close()
@@ -252,6 +311,12 @@ func TestSQSBatchReceiptPhaseD(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, failed)
 	require.Len(t, sent, 1)
+	require.Equal(t, 1, coord.vouchCalls)
+	require.Equal(t, uint64(100), coord.lastRequestedCommitTS)
+	// The batch advanced the watermark past the Phase D floor (10).
+	// The next operation uses a valid post-D start without a voucher.
+	require.NoError(t, s.purgeQueueCore(t.Context(), "q"))
+	require.Equal(t, uint64(100), coord.lastStartTS)
 	require.Equal(t, 1, coord.vouchCalls)
 }
 
