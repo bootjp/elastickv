@@ -335,28 +335,13 @@ sqs send-message --queue-url "$queue" --message-body persistent-a > /dev/null
 sqs send-message --queue-url "$queue" --message-body persistent-b > /dev/null
 sqs create-queue --queue-name compatibility-live > /dev/null
 verify
-for phase in upgrade downgrade reupgrade; do
-  binary=$candidate
-  snapshot_key=
-  if [[ $phase == downgrade ]]; then
-    binary=$baseline
-    unset ELASTICKV_RAFT_SNAPSHOT_COUNT
-    snapshot_key=compatibility:candidate-snapshot
-  else
-    export ELASTICKV_RAFT_SNAPSHOT_COUNT=16
-  fi
-  for node in 0 1 2; do
-    replace "$node" "$binary"
-    if [[ $phase == downgrade ]]; then
-      replace "$node" "$binary" "$snapshot_key" downgrade-snapshot
-    fi
-  done
-  client=$(wait_for_leader -1 -1 0 1 2)
-  verify
-  if [[ $phase == upgrade ]]; then
-    seed_snapshot compatibility:candidate-snapshot
-  fi
+phase=upgrade
+export ELASTICKV_RAFT_SNAPSHOT_COUNT=16
+for node in 0 1 2; do
+  replace "$node" "$candidate"
 done
+client=$(wait_for_leader -1 -1 0 1 2)
+verify
 
 phase=snapshot-restart
 seed_snapshot compatibility:restart-snapshot

@@ -31,7 +31,7 @@ func encryptedBaselineStore(t *testing.T, node, epoch uint16) (*pebbleStore, *Of
 	require.NoError(t, s.PutAt(t.Context(), MigrationConfigurationIndexKey(), binary.BigEndian.AppendUint64(nil, 8), 23, 0))
 	require.NoError(t, s.SetDurableAppliedIndex(100))
 	control := []byte(RaftControlMetadataPrefix + "R/test")
-	body, state, err := s.encryptForKey(control, []byte("replicated control"), 0, false)
+	body, state, err := s.encryptForKey(s.keys.meta(control), []byte("replicated control"), 0, false)
 	require.NoError(t, err)
 	baselineProbeRaw(t, s, control, encodeValue(body, false, 0, state))
 	for _, id := range []uint64{1, 2} {
@@ -90,7 +90,7 @@ func TestEncryptedBaselineWrongCipherMissingKeyTamperAndLocks(t *testing.T) {
 				require.NoError(t, err)
 			}
 			if name == "tamper" || name == "rebadged" {
-				key := encodeKey([]byte("expired"), 21)
+				key := pebbleMemComparableKeys.point([]byte("expired"), 21)
 				raw, close, err := s.db.Get(key)
 				require.NoError(t, err)
 				copyRaw := bytes.Clone(raw)
@@ -100,7 +100,7 @@ func TestEncryptedBaselineWrongCipherMissingKeyTamperAndLocks(t *testing.T) {
 				} else {
 					copyRaw[0] = 0
 				}
-				baselineProbeRaw(t, s, key, copyRaw)
+				require.NoError(t, s.db.Set(key, copyRaw, pebble.Sync))
 			}
 			if name == "pending lock" {
 				require.NoError(t, s.PutAt(t.Context(), []byte("!txn|lock|x"), []byte("pending"), 24, 1))
@@ -117,15 +117,15 @@ func TestEncryptedBaselineAuthenticatesRedisIndexCandidates(t *testing.T) {
 	t.Parallel()
 	s, d := encryptedBaselineStore(t, 1, 3)
 	before := encryptedBaselineProof(t, s, d)
-	key := encodeKey(RedisKeyIndexKey([]byte("candidate")), redisIndexCandidateTS)
+	key := pebbleMemComparableKeys.point(RedisKeyIndexKey([]byte("candidate")), redisIndexCandidateTS)
 	body, state, err := s.encryptForKey(key, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, encStateEncrypted, state)
-	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
+	require.NoError(t, s.db.Set(key, encodeValue(body, false, 0, state), pebble.Sync))
 	require.Equal(t, before, encryptedBaselineProof(t, s, d))
 
 	body[len(body)-1] ^= 1
-	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
+	require.NoError(t, s.db.Set(key, encodeValue(body, false, 0, state), pebble.Sync))
 	snapshot := s.db.NewSnapshot()
 	defer snapshot.Close()
 	_, err = ProbeBootstrapBaselineSnapshotWithDecoder(t.Context(), snapshot, d)
@@ -140,7 +140,7 @@ func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	watermark, err := readPebbleSnapshotLastCommitTS(snapshot)
 	require.NoError(t, err)
 	var stream bytes.Buffer
-	_, err = pebbleLegacyKeys.newSnapshot(snapshot, watermark).WriteTo(&stream)
+	_, err = pebbleMemComparableKeys.newSnapshot(snapshot, watermark).WriteTo(&stream)
 	require.NoError(t, err)
 	proof, err := ProbeBootstrapBaselineStreamWithDecoder(t.Context(), bytes.NewReader(stream.Bytes()), d)
 	require.NoError(t, err)

@@ -281,7 +281,8 @@ func (e *Engine) handlePipelineSnapshotRequest(request *pipelineSnapshotRequest)
 }
 
 func (e *Engine) capturePipelineSnapshotTuple(plan *pipelineSnapshotPlan, index uint64) error {
-	if e.pipelineSnapshotPrefixPending(index) {
+	// Check at the apply barrier: activation may have committed after enqueue.
+	if e.pipelineSnapshotPrefixPending(index) || e.pendingMVCCProvision() {
 		return errors.WithStack(raftengine.ErrSnapshotDeferred)
 	}
 	if err := e.ensureSnapshotConfigurationHistory(); err != nil {

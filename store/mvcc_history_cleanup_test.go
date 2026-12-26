@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -20,13 +21,13 @@ func TestMVCCCleanupWithDifferentGCProgressKeepsTombstone(t *testing.T) {
 	anchor := MVCCVersion{Key: key, CommitTS: floor, Tombstone: true}
 	var plan MVCCCleanupPlan
 	id := MigrationCaptureIdentity{JobID: 9, SourceGroupID: 2, Generation: 1, Index: 10, Lineage: [32]byte{7}}
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		t.Run(format.comparer().Name, func(t *testing.T) {
-			s := openTestMemComparableStore(t, format)
+	for _, compacted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compacted=%t", compacted), func(t *testing.T) {
+			s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 			require.NoError(t, s.PutAt(ctx, key, old.Value, old.CommitTS, 0))
 			require.NoError(t, s.PutAt(ctx, []byte("a\xff\xff"), []byte("extension"), 2, 0))
 			require.NoError(t, s.DeleteAt(ctx, key, anchor.CommitTS))
-			if format == pebbleMemComparableKeys {
+			if compacted {
 				require.NoError(t, s.Compact(ctx, floor))
 			}
 			require.NoError(t, s.ApplyRaftEntry(ctx, 11, func(ctx context.Context) error {
@@ -44,7 +45,7 @@ func TestMVCCCleanupWithDifferentGCProgressKeepsTombstone(t *testing.T) {
 
 			opts := CleanupVersionsOptions{JobID: id.JobID, AppliedIndex: 14, MaxVersions: 2, MaxBytes: 1024,
 				AcceptVersion: func(_, _ []byte) bool { return true }}
-			if format == pebbleLegacyKeys {
+			if !compacted {
 				plan, err = s.PlanMVCCCleanup(ctx, opts, hold, []byte("same selection"))
 				require.NoError(t, err)
 				require.Equal(t, []MVCCCleanupVersion{{
@@ -91,7 +92,7 @@ func checkMVCCHistoryHoldAfterSnapshot(t *testing.T, source *pebbleStore, hold M
 }
 
 func TestMVCCCleanupSkipsTimestampZeroControl(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+	for _, format := range []pebbleKeyFormat{pebbleMemComparableKeys} {
 		t.Run(format.comparer().Name, func(t *testing.T) {
 			st := openTestMemComparableStore(t, format)
 			key := []byte(ReplicatedControlPrefix + "capability")
@@ -137,7 +138,7 @@ func TestMVCCCleanupSkipsTimestampZeroControl(t *testing.T) {
 }
 
 func TestMVCCHistoryHoldDefersInternalRecordReclamation(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+	for _, format := range []pebbleKeyFormat{pebbleMemComparableKeys} {
 		t.Run(format.comparer().Name, func(t *testing.T) {
 			st := openTestMemComparableStore(t, format)
 			ctx := t.Context()
@@ -233,7 +234,7 @@ func checkTestHistoryReclamation(t *testing.T, st *pebbleStore, targets historyR
 func TestMVCCCleanupWithFullyReclaimedInternalHistory(t *testing.T) {
 	ctx := t.Context()
 	target := InternalRecordTombstone{Key: []byte("!txn|int|retired"), CommitTS: 2}
-	leader := openTestMemComparableStore(t, pebbleLegacyKeys)
+	leader := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	follower := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	for _, st := range []*pebbleStore{leader, follower} {
 		require.NoError(t, st.PutAt(ctx, target.Key, []byte("older"), 1, 0))
@@ -268,7 +269,7 @@ func TestMVCCCleanupWithFullyReclaimedInternalHistory(t *testing.T) {
 }
 
 func TestMVCCHistoryHoldDefersLogicalRetirement(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+	for _, format := range []pebbleKeyFormat{pebbleMemComparableKeys} {
 		t.Run(format.comparer().Name, func(t *testing.T) {
 			ctx := t.Context()
 			st := openTestMemComparableStore(t, format)

@@ -55,13 +55,20 @@ func marshalMVCCHistory(command mvccHistoryCommand) ([]byte, error) {
 	return prependByte(raftEncodeMVCCHistory, body), nil
 }
 
+// NativeMVCCHistoryConfigured enables configuration-bound history jobs on
+// fresh v2 groups. It grants no activation or learner enrollment authority.
+func (f *kvFSM) NativeMVCCHistoryConfigured() bool {
+	native, ok := f.store.(interface{ NativeMVCCHistory() bool })
+	return ok && f.shardGroupID != 0 && f.raftBootstrapIdentity.Group == 0 && native.NativeMVCCHistory()
+}
+
 func (f *kvFSM) applyMVCCHistory(ctx context.Context, payload []byte) any {
-	if f.mvccActivationAuthorizer == nil {
-		return errors.WithStack(ErrMVCCActivationUnauthorized)
-	}
 	command, err := decodeMVCCHistoryCommand(payload)
 	if err != nil {
 		return err
+	}
+	if !f.allowHistoryPlan(command.Reclaim == nil) {
+		return errors.WithStack(ErrMVCCActivationUnauthorized)
 	}
 	if command.Hold != nil || command.Cleanup != nil {
 		if response, blocked := f.rejectMigrationAfterCAS(ctx); blocked {
@@ -342,4 +349,8 @@ func (f *kvFSM) checkMigrationHistoryBeforeRetirement(ctx context.Context, job u
 		return errors.WithStack(store.ErrMVCCHistoryHeld)
 	}
 	return errors.WithStack(err)
+}
+
+func (f *kvFSM) allowHistoryPlan(boundToHold bool) bool {
+	return f.mvccActivationAuthorizer != nil || (boundToHold && f.NativeMVCCHistoryConfigured())
 }

@@ -50,12 +50,6 @@ func TestAppendKeyUpperBoundReusesBuffer(t *testing.T) {
 	require.Nil(t, buf)
 }
 
-func TestConflictCheckLinearAdvanceLimitFor(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, conflictCheckSmallLinearAdvanceLimit, conflictCheckLinearAdvanceLimitFor(conflictCheckLargeBatchThreshold-1))
-	require.Equal(t, conflictCheckLargeLinearAdvanceLimit, conflictCheckLinearAdvanceLimitFor(conflictCheckLargeBatchThreshold))
-}
-
 func TestPebbleStore_HasCommitsAfter(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

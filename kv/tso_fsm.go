@@ -557,8 +557,7 @@ func isLegacyKVFSMStoreSnapshot(peeked []byte) bool {
 func legacyKVFSMStoreSnapshotMagics() [][]byte {
 	return [][]byte{
 		[]byte("EKVMVCC2"),
-		[]byte("EKVPBBL1"),
-		[]byte("EKVSSTI1"),
+		[]byte("EKVPBBL2"),
 	}
 }
 

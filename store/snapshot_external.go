@@ -181,6 +181,7 @@ func stripExternalMVCCActivation(meta *mvccSnapshotMigrationMetadata) error {
 
 func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, allowActivation, authenticate, pinnedPayloadDigest bool) (retErr error) {
 	opts, cache := defaultPebbleOptionsWithCache(false)
+	opts.Comparer = mvccV2Comparer
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		cache.Unref()
@@ -198,7 +199,7 @@ func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, 
 		if err != nil {
 			return err
 		}
-		if err := db.Delete(key, pebble.Sync); err != nil {
+		if err := db.Delete(pebbleMemComparableKeys.meta(key), pebble.Sync); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -227,6 +228,7 @@ func (s *pebbleStore) validateExternalPebbleRows(ctx context.Context, db *pebble
 }
 
 func (s *pebbleStore) validateExternalPebbleSnapshotRow(key, value, activationKey []byte, allowActivation, authenticate, pinnedPayloadDigest bool) error {
+	key = pebbleMemComparableKeys.rawMetadata(key)
 	if bytes.Equal(key, mvccRebasedLogicalRulesKey) {
 		if !validMVCCRebasedLogicalRulesValue(value) {
 			return errors.New("invalid rebased MVCC logical-rules marker")
@@ -249,7 +251,7 @@ func (s *pebbleStore) validateExternalPebbleRow(key, value []byte, authenticate,
 	if isPebbleMetaKey(key) {
 		return nil
 	}
-	userKey, _ := decodeKeyView(key)
+	userKey, _ := pebbleMemComparableKeys.decode(key)
 	if userKey == nil {
 		return errors.New("invalid external snapshot MVCC key")
 	}
@@ -273,17 +275,31 @@ func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte, pinne
 	// decoding. Only a payload pinned to an operator-supplied digest may use
 	// the catalog exception; all other ambiguous values fail closed.
 	if row.EncState == encStateCleartext {
-		if _, err := encryption.DecodeEnvelope(row.Value); err == nil &&
-			(!pinnedPayloadDigest || !isKnownPlaintextCatalogRecord(key, row.Value)) {
+		pinnedCatalog := pinnedPayloadDigest && isKnownPlaintextCatalogRecord(key, row.Value)
+		if _, err := encryption.DecodeEnvelope(row.Value); err == nil && !pinnedCatalog {
 			return errors.Wrap(ErrEncryptedReadIntegrity, "external snapshot contains cleartext-labelled envelope")
+		}
+		if !pinnedCatalog && s.externalSnapshotRequiresStorageEncryption() && (!row.Tombstone || len(row.Value) != 0) {
+			return errors.New("cleartext row in a storage-encrypted external restore")
 		}
 	}
 	_, _, err = s.decryptAuthenticatedForKey(key, row, row.Value)
 	return err
 }
 
+func (s *pebbleStore) externalSnapshotRequiresStorageEncryption() bool {
+	if s.storageEnvelopeActive != nil {
+		return s.storageEnvelopeActive()
+	}
+	if s.cipher == nil || s.activeStorageKeyID == nil {
+		return false
+	}
+	_, active := s.activeStorageKeyID()
+	return active
+}
+
 func isKnownPlaintextCatalogRecord(rawKey, value []byte) bool {
-	key, _ := decodeKeyView(rawKey)
+	key, _ := pebbleMemComparableKeys.decode(rawKey)
 	return isKnownCatalogDelta(key, value) || isKnownCatalogRoute(key, value)
 }
 

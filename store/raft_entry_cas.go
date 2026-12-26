@@ -157,7 +157,7 @@ func (sc *raftEntryScope) latestRecord(key []byte) (VersionedValue, error) {
 }
 
 func (s *pebbleStore) readRaftEntryHead(iter *pebble.Iterator, key []byte) (VersionedValue, error) {
-	if !s.seekVisibleVersion(iter, key, s.keys.versionStart(key)) || !s.skipMetadataForward(iter) {
+	if !iter.SeekGE(s.keys.versionStart(key)) || !s.skipMetadataForward(iter) {
 		if err := iter.Error(); err != nil {
 			return VersionedValue{}, errors.WithStack(err)
 		}

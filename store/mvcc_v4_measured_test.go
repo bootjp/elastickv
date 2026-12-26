@@ -44,7 +44,7 @@ func BenchmarkV4MeasuredAdmission(b *testing.B) {
 }
 
 func TestV4MeasuredUsageMatchesFullScan(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+	for _, format := range []pebbleKeyFormat{pebbleMemComparableKeys} {
 		s := openTestMemComparableStore(t, format)
 		check := func(ctx context.Context) {
 			t.Helper()

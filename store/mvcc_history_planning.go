@@ -88,7 +88,7 @@ func (s *pebbleStore) walkHistoryVersions(ctx context.Context, start, end, curso
 	}
 	defer lookup.Close()
 
-	key, ceiling, err := s.firstHistoryKey(ctx, scan, lookup, start, pos, bounds)
+	key, ceiling, err := s.firstHistoryKey(ctx, scan, start, pos, bounds)
 	if err != nil {
 		return false, err
 	}
@@ -101,13 +101,13 @@ func (s *pebbleStore) walkHistoryKeys(ctx context.Context, scan, lookup *pebble.
 	var err error
 	for key != nil && !pastScanEnd(key, end) {
 		if bounds.skipPeerLocalBlobs && bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) {
-			key, err = s.nextHistoryKeyWithin(ctx, scan, lookup, PrefixScanEnd([]byte(s3keys.ChunkBlobPrefix)), bounds.keyLimit())
+			key, err = s.nextHistoryKeyWithin(ctx, scan, PrefixScanEnd([]byte(s3keys.ChunkBlobPrefix)), bounds.keyLimit())
 		} else {
 			stop, visitErr := s.walkHistoryKey(ctx, lookup, key, ceiling, bounds, visit)
 			if stop || visitErr != nil {
 				return false, visitErr
 			}
-			key, err = s.nextHistoryKeyWithin(ctx, scan, lookup, append(key, 0), bounds.keyLimit())
+			key, err = s.nextHistoryKeyWithin(ctx, scan, append(key, 0), bounds.keyLimit())
 		}
 		if err != nil {
 			return false, err
@@ -124,11 +124,11 @@ func (b *historyPlanBounds) historyCeiling() uint64 {
 	return math.MaxUint64
 }
 
-func (s *pebbleStore) firstHistoryKey(ctx context.Context, scan, lookup *pebble.Iterator, start []byte, pos exportCursorPosition, bounds *historyPlanBounds) ([]byte, uint64, error) {
+func (s *pebbleStore) firstHistoryKey(ctx context.Context, scan *pebble.Iterator, start []byte, pos exportCursorPosition, bounds *historyPlanBounds) ([]byte, uint64, error) {
 	if pos.hasKey {
 		return bytes.Clone(pos.key), min(pos.commitTS-1, bounds.historyCeiling()), nil
 	}
-	key, err := s.nextHistoryKeyWithin(ctx, scan, lookup, start, bounds.keyLimit())
+	key, err := s.nextHistoryKeyWithin(ctx, scan, start, bounds.keyLimit())
 	return key, bounds.historyCeiling(), err
 }
 
@@ -159,21 +159,10 @@ func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, k
 	return false, errors.WithStack(it.Error())
 }
 
-// prefixLimit bounds the v1 proper-prefix lookups for callers that skip
-// longer logical keys. The physical scan candidate may still be longer.
-func (s *pebbleStore) nextHistoryKeyWithPrefixLimit(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte, prefixLimit int) ([]byte, error) {
-	return s.nextHistoryKeyWithin(ctx, scan, lookup, lower, nextHistoryKeyLimit{prefix: prefixLimit})
-}
-
-type nextHistoryKeyLimit struct {
-	prefix             int
-	left               *int
-	cut                uint64
-	skipPeerLocalBlobs bool
-}
+type nextHistoryKeyLimit struct{ left *int }
 
 func (b *historyPlanBounds) keyLimit() nextHistoryKeyLimit {
-	return nextHistoryKeyLimit{prefix: math.MaxInt, left: b.lookups, cut: b.historyCeiling(), skipPeerLocalBlobs: b.skipPeerLocalBlobs}
+	return nextHistoryKeyLimit{left: b.lookups}
 }
 
 func (l nextHistoryKeyLimit) take() error {
@@ -187,11 +176,8 @@ func (l nextHistoryKeyLimit) take() error {
 	return nil
 }
 
-func (s *pebbleStore) nextHistoryKeyWithin(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte, limit nextHistoryKeyLimit) ([]byte, error) {
-	seek := s.keys.prefixStart(lower)
-	if s.keys == pebbleMemComparableKeys {
-		seek = s.keys.versionStart(lower)
-	}
+func (s *pebbleStore) nextHistoryKeyWithin(ctx context.Context, scan *pebble.Iterator, lower []byte, limit nextHistoryKeyLimit) ([]byte, error) {
+	seek := s.keys.versionStart(lower)
 	for ok := scan.SeekGE(seek); ok; ok = scan.Next() {
 		if err := limit.take(); err != nil {
 			return nil, err
@@ -206,49 +192,11 @@ func (s *pebbleStore) nextHistoryKeyWithin(ctx context.Context, scan, lookup *pe
 		if key == nil || bytes.Compare(key, lower) < 0 {
 			continue
 		}
-		if s.keys == pebbleLegacyKeys {
-			return s.firstLegacyHistoryPrefix(ctx, lookup, key, lower, limit)
-		}
 		return bytes.Clone(key), nil
 	}
 	return nil, errors.WithStack(scan.Error())
 }
 
-// Any earlier in-range logical key must be a proper prefix of the candidate.
-// Otherwise all its physical versions would sort before the candidate row.
-func (s *pebbleStore) firstLegacyHistoryPrefix(ctx context.Context, lookup *pebble.Iterator, key, lower []byte, limit nextHistoryKeyLimit) ([]byte, error) {
-	prefixLimit := min(len(key), limit.prefix)
-	if limit.skipPeerLocalBlobs && bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) {
-		prefixLimit = min(prefixLimit, len(s3keys.ChunkBlobPrefix))
-	}
-	for n := range prefixLimit {
-		if err := limit.take(); err != nil {
-			return nil, err
-		}
-		if ctx.Err() != nil {
-			return nil, errors.WithStack(ctx.Err())
-		}
-		prefix := key[:n]
-		if bytes.Compare(prefix, lower) < 0 {
-			continue
-		}
-		ceiling := limit.cut
-		if ceiling == 0 {
-			ceiling = math.MaxUint64
-		}
-		found, err := s.seekBudgetedHistoryVersion(ctx, lookup, prefix, ceiling, limit)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			return bytes.Clone(prefix), nil
-		}
-	}
-	return bytes.Clone(key), nil
-}
-
-// Both a legacy prefix probe and a version seek can advance through versions
-// of other keys whose physical encodings interleave with the selected key.
 func (s *pebbleStore) seekBudgetedHistoryVersion(ctx context.Context, it *pebble.Iterator, key []byte,
 	ts uint64, limit nextHistoryKeyLimit,
 ) (bool, error) {
@@ -268,27 +216,7 @@ func (s *pebbleStore) seekBudgetedHistoryVersion(ctx context.Context, it *pebble
 		if _, found := s.keys.exactVersion(raw, key); found {
 			return true, nil
 		}
-		next := s.legacyHistoryBlobSeek(raw, len(seek), limit)
-		if next != nil {
-			valid = it.SeekGE(next)
-		} else {
-			valid = it.Next()
-		}
+		valid = it.Next()
 	}
 	return false, errors.WithStack(it.Error())
-}
-
-// A legacy point key has a fixed encoded length. No point key of that
-// length can sort between an extension of its exact-length prefix and the
-// end of that prefix's physical subtree. A shorter point key can skip the
-// entire blob namespace. Preserve exact-length rows before skipping.
-func (s *pebbleStore) legacyHistoryBlobSeek(raw []byte, pointLen int, limit nextHistoryKeyLimit) []byte {
-	if s.keys != pebbleLegacyKeys || !limit.skipPeerLocalBlobs || len(raw) <= pointLen {
-		return nil
-	}
-	prefix := []byte(s3keys.ChunkBlobPrefix)
-	if !bytes.HasPrefix(raw, prefix) {
-		return nil
-	}
-	return PrefixScanEnd(raw[:max(pointLen, len(prefix))])
 }

@@ -35,27 +35,12 @@ func TestMVCCProtectedBaselineStartsAndMigratesBeforeIngress(t *testing.T) {
 	openProtectedMVCCFixture(t, root, false)
 }
 
-func TestMVCCProtectedBaselineReplaysThroughActivation(t *testing.T) {
+func TestMVCCProtectedBaselineRejectsPreActivationImage(t *testing.T) {
 	useSmallMVCCStartupWAL(t)
 	root := t.TempDir()
 	prepareProtectedMVCCReplayFixture(t, root, true)
-	configure := func(cfg OpenConfig, _ raftengine.StateMachine, st store.MVCCStore, _ protectedMVCCFixture) OpenConfig {
-		cfg.AdmissionChanged = func() {}
-		cfg.RecoveredAdmission = func(state RecoveredState) error {
-			value, err := st.GetAt(t.Context(), []byte("key"), 30)
-			if err != nil || string(value) != "protected v2 suffix" {
-				return errors.Join(errors.New("protected admission saw the canonical FSM before exchange"), err)
-			}
-			index, _, err := testutil.RequireType[raftengine.AppliedIndexReader](t, st).LastAppliedIndex()
-			if err != nil || index < state.AppliedIndex() {
-				return errors.Join(errors.New("protected admission did not see its recovered applied position"), err)
-			}
-			return nil
-		}
-		return cfg
-	}
-	withProtectedMVCCFixture(t, root, false, configure, nil)
-	openProtectedMVCCFixture(t, root, false)
+	_, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(root, "raft", "fsm.db"))
+	require.ErrorContains(t, err, "no durable activation")
 }
 
 func TestMVCCProtectedMigrationPowerCut(t *testing.T) {
@@ -80,7 +65,7 @@ func prepareProtectedMVCCFixture(t *testing.T, root string) {
 	prepareProtectedMVCCReplayFixture(t, root, false)
 }
 
-func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
+func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool, beforeSigning ...func(*testing.T, store.MVCCStore, protectedMVCCFixture)) {
 	t.Helper()
 	ctx := t.Context()
 	dir, provision := filepath.Join(root, "raft"), filepath.Join(root, "external")
@@ -157,6 +142,10 @@ func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
 	require.NoError(t, err)
 	a, ok := result.Response.(store.MVCCActivation)
 	require.True(t, ok, "activation response: %v", result.Response)
+	// Include test policy records in the authenticated image.
+	for _, seed := range beforeSigning {
+		seed(t, st, protectedMVCCFixture{Manifest: manifest, Key: signer, Activation: a})
+	}
 	if replay {
 		require.Less(t, applied, a.Index)
 		require.Greater(t, writeSnapshotCrashValue(t, engine, "protected v2 suffix", 30).CommitIndex, a.Index)
@@ -167,12 +156,25 @@ func prepareProtectedMVCCReplayFixture(t *testing.T, root string, replay bool) {
 	require.NoError(t, ProvisionProtectedMVCCRecovery(ctx, dir, provision, owner, archive, entry, MVCCRecoveryEncryption{}))
 	if replay {
 		rewindMVCCStartupBase(t, filepath.Join(dir, "fsm.db"), base, applied)
+	} else {
+		recovery, err := OpenMVCCRecovery(dir, provision, id.Identity.Group, id.NodeID, owner)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKIXPublicKey(signer.Public())
+		require.NoError(t, err)
+		scope := store.ProtectedMVCCMigrationScope{Identity: id.Identity, Replica: id.NodeID, SignerPin: sha256.Sum256(der), BaselineManifest: id.PreparationDigest, BaselineData: manifest.DataDigest, BaselineCommit: manifest.CommitIndex}
+		require.NoError(t, store.SignProtectedV2Cut(ctx, filepath.Join(dir, "fsm.db"), nil, store.WithProtectedMVCCMigration(scope, signer), func(a store.MVCCActivation, index uint64) ([32]byte, error) {
+			return recovery.VerifyProvisionedCut(ctx, MVCCRecoveryEncryption{}, a.Group, raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, index, a.Lineage)
+		}))
 	}
 	require.NoError(t, writeMVCCWALJournalRecord(root, protectedMVCCFixtureFile, protectedMVCCFixture{Manifest: manifest, Key: signer, Activation: a}))
 }
 
 func probeProtectedTestStore(ctx context.Context, path string) (out BaselineStoreProof, err error) {
-	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true, ErrorIfNotExists: true})
+	comparer, err := store.OfflineMVCCComparer(path)
+	if err != nil {
+		return out, errors.WithStack(err)
+	}
+	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true, Comparer: comparer, ErrorIfNotExists: true})
 	if err != nil {
 		return out, err
 	}

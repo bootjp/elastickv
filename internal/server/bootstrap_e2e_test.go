@@ -877,7 +877,7 @@ func startBoundGRPCServer(
 	}
 	if len(migration) != 0 {
 		groups := migration[0].groups
-		internalOpts = append(internalOpts, adapter.WithInternalRouteEngine(migration[0].routes))
+		internalOpts = append(internalOpts, adapter.WithInternalRouteEngine(migration[0].routes), adapter.WithMVCCHistoryPeers(migration[0].auth.MigrationToken))
 		internalOpts = append(internalOpts, internalServerOptions(coordinate, nil, rt.Engine, groups[rt.Spec.ID], rt.Spec.ID)...)
 		internalOpts = append(internalOpts, internalReadWatermarkOptions(migration[0].readWatermarkAdvance, rt, groups)...)
 		internalOpts = append(internalOpts, adapter.WithInternalMigrationOwnershipReady(func() bool {

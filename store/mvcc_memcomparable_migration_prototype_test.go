@@ -192,7 +192,7 @@ func prototypeCopyRows(source, dest *pebble.DB, format prototypeKeyFormat) error
 	defer batch.Close()
 	_, err := prototypeVisit(source, func(raw, value []byte) error {
 		// Preserve the pending retention floor and restart its physical scan.
-		value = snapshotRetentionValue(raw, value)
+		value = prototypeRetentionValue(raw, value)
 		key, err := prototypeConvertRow(format, raw, value)
 		if err != nil {
 			return err
@@ -219,7 +219,7 @@ func prototypeCopyRows(source, dest *pebble.DB, format prototypeKeyFormat) error
 
 func prototypeVerifyCopy(source, dest *pebble.DB, format prototypeKeyFormat) error {
 	sourceCount, err := prototypeVisit(source, func(raw, value []byte) error {
-		value = snapshotRetentionValue(raw, value)
+		value = prototypeRetentionValue(raw, value)
 		key, err := prototypeConvertRow(format, raw, value)
 		if err != nil {
 			return err
@@ -419,4 +419,11 @@ func prototypeCheckRow(t *testing.T, db *pebble.DB, key, want []byte) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("value at %x = %x, want %x", key, got, want)
 	}
+}
+
+func prototypeRetentionValue(key, value []byte) []byte {
+	if bytes.Equal(key, metaPendingMinRetainedTSBytes) && len(value) > timestampSize {
+		return value[:timestampSize]
+	}
+	return value
 }

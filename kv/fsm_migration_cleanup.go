@@ -67,6 +67,17 @@ func (f *kvFSM) applyMigrationCleanupRequest(ctx context.Context, req *pb.Cleanu
 	if req.GetMode() == pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_METADATA {
 		return f.applyLegacyMigrationMetadataClear(ctx, cleaner, req.GetJobId())
 	}
+	return f.applyMigrationVersionCleanup(ctx, cleaner, req)
+}
+
+func (f *kvFSM) applyMigrationVersionCleanup(ctx context.Context, cleaner store.MigrationCleaner, req *pb.CleanupMigrationRequest) any {
+	exact, err := CleanupRequiresHistoryPlan(ctx, f.store, f.shardGroupID, req)
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
+	}
+	if exact {
+		return errors.WithStack(store.ErrLogicalHistoryCommandRequired)
+	}
 	guard, err := f.onlineMaintenanceGuard(ctx, req)
 	if err != nil {
 		return haltErr(errors.Mark(err, ErrMigrationCleanupApply))
@@ -109,6 +120,7 @@ func (f *kvFSM) applyLegacyMigrationMetadataClear(ctx context.Context, cleaner s
 // voter skip a committed cleanup.
 func isMigrationCleanupOrdinaryApplyError(err error) bool {
 	return errors.Is(err, store.ErrOnlineMigrationSealed) || errors.Is(err, store.ErrMigrationRetired) ||
+		errors.Is(err, store.ErrMVCCHistoryHeld) ||
 		errors.Is(err, ErrInvalidRequest) ||
 		errors.Is(err, store.ErrInvalidImportVersion) ||
 		// A malformed or out-of-range cursor is decided from the request alone,
@@ -179,4 +191,33 @@ func cloneMigrationByteSlices(in [][]byte) [][]byte {
 		out[i] = bytes.Clone(in[i])
 	}
 	return out
+}
+
+// CleanupRequiresHistoryPlan distinguishes online history pruning from
+// removing a fenced range on its former owner. Keeping a read anchor on a
+// retired source would prevent that group from accepting the range again.
+// The FSM still verifies configuration, ownership and the online guard.
+func CleanupRequiresHistoryPlan(ctx context.Context, st store.MVCCStore, group uint64, req *pb.CleanupMigrationRequest) (bool, error) {
+	exact, err := store.RequiresExactHistoryPlan(ctx, st, req.GetJobId())
+	if err != nil || !exact {
+		return false, errors.WithStack(err)
+	}
+	native, ok := st.(interface{ NativeMVCCHistory() bool })
+	if !ok || !native.NativeMVCCHistory() || !req.GetRequireConfigurationIndex() {
+		return true, nil
+	}
+	session, err := store.ReadOnlineMigrationSession(ctx, st, req.GetJobId())
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	return !fencedSourceRemoval(session, group, req), nil
+}
+
+func fencedSourceRemoval(session store.OnlineMigrationSession, group uint64, req *pb.CleanupMigrationRequest) bool {
+	proof, err := MigrationOwnershipStateFromProto(req.GetJobId(), req.GetOwnership())
+	return err == nil && session.Sealed && onlineSourceRemovalProof(proof, session, group) &&
+		proof.MinWriteTSExclusive == req.GetMaxCommitTs() && onlineRangeMatches(req.GetRouteStart(), req.GetRouteEnd(), session)
 }

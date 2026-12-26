@@ -112,17 +112,17 @@ func TestApplyReturnsErrorOnConflict(t *testing.T) {
 	require.Equal(t, []byte("v1"), v)
 }
 
-func TestPrepareWriteConflictAcrossMVCCFormats(t *testing.T) {
+func TestPrepareWriteConflictAcrossV2Activation(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name     string
-		activate bool
-		migrate  bool
+		name          string
+		activate      bool
+		verifyRestart bool
 	}{
-		{name: "v1 before activation"},
-		{name: "activated v1", activate: true},
-		{name: "activated v2", activate: true, migrate: true},
+		{name: "before activation"},
+		{name: "activated", activate: true},
+		{name: "verified restart", activate: true, verifyRestart: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -132,7 +132,7 @@ func TestPrepareWriteConflictAcrossMVCCFormats(t *testing.T) {
 
 			key := []byte("a")
 			require.NoError(t, st.PutAt(ctx, key, []byte("committed"), 110, 0))
-			// In v1, a\x00@100 sorts before a@110 and shares its physical prefix.
+			// A prefix extension must never hide the newer committed version.
 			require.NoError(t, st.PutAt(ctx, []byte("a\x00"), []byte("extension"), 100, 0))
 
 			const activationIndex = 2
@@ -146,7 +146,7 @@ func TestPrepareWriteConflictAcrossMVCCFormats(t *testing.T) {
 				require.NoError(t, applier.ApplyRaftEntry(ctx, activation.Index, func(ctx context.Context) error {
 					return activationStore.StageMVCCActivation(ctx, activation)
 				}))
-				if tc.migrate {
+				if tc.verifyRestart {
 					migrator := testutil.RequireType[store.MVCCStartupMigrator](t, st)
 					require.NoError(t, migrator.CompleteMVCCStartupMigration(ctx, store.MVCCStartupCut{
 						Activation: activation, Commit: activation.Index, WALDigest: [32]byte{3},
@@ -165,10 +165,6 @@ func TestPrepareWriteConflictAcrossMVCCFormats(t *testing.T) {
 					{Op: pb.Op_PUT, Key: key, Value: []byte("stale write")},
 				},
 			})
-			if !tc.activate {
-				require.NoError(t, err, "v1 replay before activation keeps its original PREPARE verdict")
-				return
-			}
 			require.ErrorIs(t, err, store.ErrWriteConflict, "a@110 conflicts with PREPARE at 105")
 			_, err = st.GetAt(ctx, txnLockKey(key), math.MaxUint64)
 			require.ErrorIs(t, err, store.ErrKeyNotFound)

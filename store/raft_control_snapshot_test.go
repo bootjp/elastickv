@@ -11,14 +11,14 @@ import (
 
 func TestRaftControlMetadataSnapshotRetention(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"memory", "native", "sst"} {
+	for _, format := range []string{"memory", "native"} {
 		t.Run(format, func(t *testing.T) {
 			var source MVCCStore
 			if format == "memory" {
 				source = NewMVCCStore()
 				t.Cleanup(func() { require.NoError(t, source.Close()) })
 			} else {
-				source = openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
+				source = openSSTSnapshotTestStore(t, t.TempDir())
 			}
 			control := raftMetadata(t, source)
 			require.NoError(t, raftEntryApplier(t, source).ApplyRaftEntry(t.Context(), 11, func(ctx context.Context) error {
@@ -92,7 +92,7 @@ func TestRaftControlMetadataEncryptedSnapshotAndReopen(t *testing.T) {
 	}))
 	physical, err := raftControlKey([]byte("P"))
 	require.NoError(t, err)
-	stored, closer, err := pebbleStoreApplied(t, fixture.mvcc).db.Get(physical)
+	stored, closer, err := pebbleStoreApplied(t, fixture.mvcc).db.Get(pebbleMemComparableKeys.meta(physical))
 	require.NoError(t, err)
 	require.NotContains(t, string(stored), string(value))
 	require.NoError(t, closer.Close())

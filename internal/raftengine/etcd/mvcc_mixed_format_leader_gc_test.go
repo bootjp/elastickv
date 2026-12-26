@@ -17,9 +17,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestMixedMVCCFormatsWithDivergentGCProgressAcrossLeaderSwitch(t *testing.T) {
+func TestMVCCV2WithDivergentGCProgressAcrossLeaderSwitch(t *testing.T) {
 	const groupID = uint64(1)
-	cluster := newMixedMVCCCluster(t, groupID)
+	cluster := newV2MVCCCluster(t, groupID)
+	cluster.withActivation = true
 	cluster.open(true, store.MVCCActivation{}, [32]byte{})
 	leader := waitForLeaderNode(t, cluster.nodes)
 	proposeMVCCValue(t, leader.engine, "a", "old", 1)
@@ -28,37 +29,53 @@ func TestMixedMVCCFormatsWithDivergentGCProgressAcrossLeaderSwitch(t *testing.T)
 
 	const startupDigestByte = byte(7)
 	startupDigest := [32]byte{startupDigestByte}
-	cluster.migrateFollowers(activation, configuration, startupDigest)
+	cluster.verifyReplicas(activation, configuration, startupDigest)
 	cluster.open(false, activation, startupDigest)
 	leader = cluster.requireLeader(0)
 
 	// Let one v2 replica physically collect the old version before the group
-	// establishes a replicated hold. The v1 leader and the other v2 replica
+	// establishes a replicated hold. The leader and the other v2 replica
 	// still retain it, so applying one exact cleanup plan must tolerate both
 	// local physical states.
 	require.NoError(t, cluster.stores[1].Compact(cluster.ctx, 2))
 	cluster.requireVersionPresence(1, []bool{true, false, true}, "before hold")
 
-	hold, _ := cluster.prepareAndConfirmHold(leader, activation)
+	hold, _ := cluster.prepareAndConfirmHold(leader, activation.Index)
 	cleanupPayload, plan := cluster.planCleanup(hold)
 	cluster.applyCleanup(leader, cleanupPayload, plan)
 	cluster.releaseHold(hold)
 }
 
-type mixedMVCCCluster struct {
-	t       *testing.T
-	ctx     context.Context
-	groupID uint64
-	nodes   []*transportTestNode
-	peers   []Peer
-	stores  []store.MVCCStore
+func TestNativeV2HistoryWithoutMigrationAuthority(t *testing.T) {
+	cluster := newV2MVCCCluster(t, 1)
+	cluster.open(true, store.MVCCActivation{}, [32]byte{})
+	leader := cluster.requireLeader(0)
+	proposeMVCCValue(t, leader.engine, "a", "old", 1)
+	proposeMVCCValue(t, leader.engine, "a", "anchor", 2)
+	cluster.waitForAllApplied(leader.engine.AppliedIndex())
+	cluster.requireVersionPresence(2, []bool{true, true, true}, "before GC")
+	require.NoError(t, cluster.stores[1].Compact(cluster.ctx, 2))
+	hold, _ := cluster.prepareAndConfirmHold(leader, leader.engine.AppliedIndex())
+	payload, plan := cluster.planCleanup(hold)
+	cluster.applyCleanup(leader, payload, plan)
+	cluster.releaseHold(hold)
 }
 
-func newMixedMVCCCluster(t *testing.T, groupID uint64) *mixedMVCCCluster {
+type v2MVCCCluster struct {
+	withActivation bool
+	t              *testing.T
+	ctx            context.Context
+	groupID        uint64
+	nodes          []*transportTestNode
+	peers          []Peer
+	stores         []store.MVCCStore
+}
+
+func newV2MVCCCluster(t *testing.T, groupID uint64) *v2MVCCCluster {
 	t.Helper()
 	nodes, peers := newTransportTestNodes(t, 3)
 	startTransportTestServers(nodes, peers)
-	c := &mixedMVCCCluster{t: t, ctx: t.Context(), groupID: groupID, nodes: nodes, peers: peers}
+	c := &v2MVCCCluster{t: t, ctx: t.Context(), groupID: groupID, nodes: nodes, peers: peers}
 	c.stores = make([]store.MVCCStore, len(nodes))
 	for i, node := range nodes {
 		var err error
@@ -69,7 +86,7 @@ func newMixedMVCCCluster(t *testing.T, groupID uint64) *mixedMVCCCluster {
 	return c
 }
 
-func (c *mixedMVCCCluster) cleanup() {
+func (c *v2MVCCCluster) cleanup() {
 	c.close()
 	for i := range c.stores {
 		if c.stores[i] != nil {
@@ -83,7 +100,7 @@ func (c *mixedMVCCCluster) cleanup() {
 	}
 }
 
-func (c *mixedMVCCCluster) close() {
+func (c *v2MVCCCluster) close() {
 	for _, node := range c.nodes {
 		if node.engine != nil {
 			require.NoError(c.t, node.engine.Close())
@@ -93,12 +110,15 @@ func (c *mixedMVCCCluster) close() {
 	}
 }
 
-func (c *mixedMVCCCluster) open(bootstrap bool, activation store.MVCCActivation, digest [32]byte) {
+func (c *v2MVCCCluster) open(bootstrap bool, activation store.MVCCActivation, digest [32]byte) {
 	var eg errgroup.Group
 	for i, node := range c.nodes {
 		eg.Go(func() error {
-			opts := []kv.FSMOption{kv.WithRouteHistory(nil, c.groupID), testMVCCActivationAuthorizer()}
-			if i != 0 && activation.Index != 0 {
+			opts := []kv.FSMOption{kv.WithRouteHistory(nil, c.groupID)}
+			if c.withActivation {
+				opts = append(opts, testMVCCActivationAuthorizer())
+			}
+			if activation.Index != 0 {
 				opts = append(opts, kv.WithAuthenticatedMVCCStartup(func(_ context.Context, got store.MVCCActivation, index uint64) ([32]byte, error) {
 					if got != activation || index < activation.Index {
 						return [32]byte{}, fmt.Errorf("unexpected MVCC startup cut: activation=%+v index=%d", got, index)
@@ -122,7 +142,7 @@ func (c *mixedMVCCCluster) open(bootstrap bool, activation store.MVCCActivation,
 	require.NoError(c.t, eg.Wait())
 }
 
-func (c *mixedMVCCCluster) activate(leader *transportTestNode) (store.MVCCActivation, raftengine.NativeConfiguration) {
+func (c *v2MVCCCluster) activate(leader *transportTestNode) (store.MVCCActivation, raftengine.NativeConfiguration) {
 	configuration, _, ok := leader.engine.NativeConfigurationSnapshot()
 	require.True(c.t, ok)
 	payload, err := kv.MarshalMVCCActivationCommand(kv.MVCCActivationCommand{
@@ -137,7 +157,7 @@ func (c *mixedMVCCCluster) activate(leader *transportTestNode) (store.MVCCActiva
 	return activation, configuration
 }
 
-func (c *mixedMVCCCluster) waitForAllApplied(index uint64) {
+func (c *v2MVCCCluster) waitForAllApplied(index uint64) {
 	c.t.Helper()
 	for _, node := range c.nodes {
 		require.Eventually(c.t, func() bool { return node.engine.AppliedIndex() >= index },
@@ -145,7 +165,7 @@ func (c *mixedMVCCCluster) waitForAllApplied(index uint64) {
 	}
 }
 
-func (c *mixedMVCCCluster) migrateFollowers(activation store.MVCCActivation, configuration raftengine.NativeConfiguration, digest [32]byte) {
+func (c *v2MVCCCluster) verifyReplicas(activation store.MVCCActivation, configuration raftengine.NativeConfiguration, digest [32]byte) {
 	// Propose returns after local apply. Stopping a lagging follower here
 	// would leave its startup cut before the activation entry.
 	c.waitForAllApplied(activation.Index)
@@ -155,23 +175,21 @@ func (c *mixedMVCCCluster) migrateFollowers(activation store.MVCCActivation, con
 		index, present, err := reader.LastAppliedIndex()
 		require.NoError(c.t, err)
 		require.True(c.t, present)
-		if i != 0 {
-			migrator := requireCapability[store.MVCCStartupMigrator](c.t, c.stores[i])
-			require.NoError(c.t, migrator.CompleteMVCCStartupMigration(c.ctx, store.MVCCStartupCut{
-				Activation: activation, Commit: index, ConfigurationIndex: configuration.Index, WALDigest: digest,
-			}))
-		}
+
+		migrator := requireCapability[store.MVCCStartupMigrator](c.t, c.stores[i])
+		require.NoError(c.t, migrator.CompleteMVCCStartupMigration(c.ctx, store.MVCCStartupCut{
+			Activation: activation, Commit: index, ConfigurationIndex: configuration.Index, WALDigest: digest,
+		}))
 		require.NoError(c.t, c.stores[i].Close())
 		c.stores[i] = nil
 	}
 	c.reopenStores()
-	require.NoFileExists(c.t, filepath.Join(c.nodes[0].dir, "fsm.db", "ELASTICKV-MVCC-FORMAT"))
-	for _, node := range c.nodes[1:] {
+	for _, node := range c.nodes {
 		require.FileExists(c.t, filepath.Join(node.dir, "fsm.db", "ELASTICKV-MVCC-FORMAT"))
 	}
 }
 
-func (c *mixedMVCCCluster) reopenStores() {
+func (c *v2MVCCCluster) reopenStores() {
 	for i, node := range c.nodes {
 		var err error
 		c.stores[i], err = store.OpenRecoveredRaftPebbleStore(filepath.Join(node.dir, "fsm.db"))
@@ -179,7 +197,7 @@ func (c *mixedMVCCCluster) reopenStores() {
 	}
 }
 
-func (c *mixedMVCCCluster) requireLeader(index int) *transportTestNode {
+func (c *v2MVCCCluster) requireLeader(index int) *transportTestNode {
 	leader := waitForLeaderNode(c.t, c.nodes)
 	target := c.nodes[index]
 	if leader != target {
@@ -189,7 +207,7 @@ func (c *mixedMVCCCluster) requireLeader(index int) *transportTestNode {
 	return target
 }
 
-func (c *mixedMVCCCluster) requireVersionPresence(timestamp uint64, wants []bool, phase string) {
+func (c *v2MVCCCluster) requireVersionPresence(timestamp uint64, wants []bool, phase string) {
 	for i, want := range wants {
 		present, err := c.stores[i].CommittedVersionAt(c.ctx, []byte("a"), timestamp)
 		require.NoError(c.t, err)
@@ -197,11 +215,11 @@ func (c *mixedMVCCCluster) requireVersionPresence(timestamp uint64, wants []bool
 	}
 }
 
-func (c *mixedMVCCCluster) prepareAndConfirmHold(leader *transportTestNode, activation store.MVCCActivation) (store.MVCCHistoryHold, []kv.MVCCHistoryAcknowledgment) {
+func (c *v2MVCCCluster) prepareAndConfirmHold(leader *transportTestNode, sourceIndex uint64) (store.MVCCHistoryHold, []kv.MVCCHistoryAcknowledgment) {
 	configuration, _, ok := leader.engine.NativeConfigurationSnapshot()
 	require.True(c.t, ok)
 	hold := store.MVCCHistoryHold{
-		Source:             store.MigrationCaptureIdentity{JobID: 9, SourceGroupID: c.groupID, Generation: 1, Index: activation.Index, Lineage: [32]byte{2}},
+		Source:             store.MigrationCaptureIdentity{JobID: 9, SourceGroupID: c.groupID, Generation: 1, Index: sourceIndex, Lineage: [32]byte{2}},
 		ConfigurationIndex: configuration.Index, Start: []byte("a"), End: []byte("b"),
 	}
 	payload, err := kv.MarshalMVCCHistoryHold(kv.MVCCHistoryHoldCommand{Hold: hold, Phase: store.MVCCHistoryPrepare})
@@ -225,7 +243,7 @@ func (c *mixedMVCCCluster) prepareAndConfirmHold(leader *transportTestNode, acti
 	return hold, acks
 }
 
-func (c *mixedMVCCCluster) readHoldAcknowledgments(configuration raftengine.NativeConfiguration, hold store.MVCCHistoryHold, commitIndex uint64) []kv.MVCCHistoryAcknowledgment {
+func (c *v2MVCCCluster) readHoldAcknowledgments(configuration raftengine.NativeConfiguration, hold store.MVCCHistoryHold, commitIndex uint64) []kv.MVCCHistoryAcknowledgment {
 	replicas := append(slices.Clone(configuration.Voters), configuration.Learners...)
 	slices.Sort(replicas)
 	acks := make([]kv.MVCCHistoryAcknowledgment, 0, len(replicas))
@@ -242,7 +260,7 @@ func (c *mixedMVCCCluster) readHoldAcknowledgments(configuration raftengine.Nati
 	return acks
 }
 
-func (c *mixedMVCCCluster) planCleanup(hold store.MVCCHistoryHold) ([]byte, store.MVCCCleanupPlan) {
+func (c *v2MVCCCluster) planCleanup(hold store.MVCCHistoryHold) ([]byte, store.MVCCCleanupPlan) {
 	planner := requireCapability[store.MVCCCleanupPlanner](c.t, c.stores[0])
 	plan, err := planner.PlanMVCCCleanup(c.ctx, store.CleanupVersionsOptions{
 		JobID: hold.Source.JobID, StartKey: hold.Start, EndKey: hold.End, MaxVersions: 2, MaxBytes: 1024,
@@ -267,9 +285,9 @@ func (c *mixedMVCCCluster) planCleanup(hold store.MVCCHistoryHold) ([]byte, stor
 	return payload, plan
 }
 
-func (c *mixedMVCCCluster) applyCleanup(leader *transportTestNode, payload []byte, plan store.MVCCCleanupPlan) {
+func (c *v2MVCCCluster) applyCleanup(leader *transportTestNode, payload []byte, plan store.MVCCCleanupPlan) {
 	// The v2 replica already lacks the selected version, but must still apply
-	// the v1 leader's exact plan while the other replicas delete it.
+	// the leader's exact plan while the other replicas delete it.
 	target := c.nodes[1]
 	require.NoError(c.t, leader.engine.TransferLeadershipToServer(c.ctx, target.peer.ID, target.peer.Address))
 	require.Eventually(c.t, func() bool { return target.engine.State() == raftengine.StateLeader }, 5*time.Second, 20*time.Millisecond)
@@ -281,7 +299,7 @@ func (c *mixedMVCCCluster) applyCleanup(leader *transportTestNode, payload []byt
 	c.requireVersionPresence(2, []bool{true, true, true}, "after cleanup")
 }
 
-func (c *mixedMVCCCluster) releaseHold(hold store.MVCCHistoryHold) {
+func (c *v2MVCCCluster) releaseHold(hold store.MVCCHistoryHold) {
 	payload, err := kv.MarshalMVCCHistoryHold(kv.MVCCHistoryHoldCommand{Hold: hold, Phase: store.MVCCHistoryRelease})
 	require.NoError(c.t, err)
 	result, err := c.nodes[1].engine.Propose(c.ctx, payload)

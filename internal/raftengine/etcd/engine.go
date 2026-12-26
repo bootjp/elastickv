@@ -334,8 +334,6 @@ type OpenConfig struct {
 }
 
 type Engine struct {
-	startupReplayCleanup      func() error
-	startupReplayPeers        *configApplyPlan
 	protectedLearnerCandidate ProtectedLearnerCandidate
 
 	baselineStartupGuard     io.Closer
@@ -733,12 +731,11 @@ type peerQueues struct {
 }
 
 type preparedOpenState struct {
-	startupReplayCleanup func() error
-	cfg                  OpenConfig
-	peers                []Peer
-	disk                 *diskState
-	peersIndex           uint64
-	recoveredPeers       bool
+	cfg            OpenConfig
+	peers          []Peer
+	disk           *diskState
+	peersIndex     uint64
+	recoveredPeers bool
 }
 
 // Open starts the etcd/raft backend.
@@ -756,7 +753,6 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		return nil, err
 	}
 	defer guard.abandon()
-	defer abandonStartupReplay(prepared.startupReplayCleanup, guard)
 	rawNode, initialApplied, rawNodeApplied, err := recoveredRawNodeForOpen(prepared)
 	if err != nil {
 		_ = closePersist(prepared.disk.Persist)
@@ -774,7 +770,6 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		protectedLearnerCandidate: prepared.cfg.ProtectedLearnerCandidate,
 
 		baselineStartupGuard:       guard,
-		startupReplayCleanup:       prepared.startupReplayCleanup,
 		recoveredAdmission:         prepared.cfg.RecoveredAdmission,
 		admissionChanged:           prepared.cfg.AdmissionChanged,
 		beforeAdmissionChange:      prepared.cfg.BeforeAdmissionChange,
@@ -1027,11 +1022,9 @@ func prepareOpenState(cfg OpenConfig) (_ preparedOpenState, retErr error) {
 	if err := configureOpenLearner(&cfg, len(peers)); err != nil {
 		return preparedOpenState{}, err
 	}
-	cleanup, err := prepareAuthenticatedMVCCStartup(cfg)
-	if err != nil {
+	if err := prepareAuthenticatedMVCCStartup(cfg); err != nil {
 		return preparedOpenState{}, err
 	}
-	defer func() { retErr = cleanFailedStartupReplay(cleanup, retErr) }()
 
 	disk, err := openDiskState(cfg, peers)
 	if err != nil {
@@ -1047,7 +1040,7 @@ func prepareOpenState(cfg OpenConfig) (_ preparedOpenState, retErr error) {
 		return preparedOpenState{}, err
 	}
 	return preparedOpenState{cfg: cfg, peers: peers, disk: disk, peersIndex: peersIndex,
-		recoveredPeers: persistedPeersOK, startupReplayCleanup: cleanup}, nil
+		recoveredPeers: persistedPeersOK}, nil
 }
 
 func normalizeOpenPeerIdentity(cfg *OpenConfig, persistedPeersOK bool) ([]Peer, error) {
@@ -2395,7 +2388,6 @@ func (e *Engine) run() {
 			_ = e.baselineStartupGuard.Close()
 		}
 	}()
-	defer closeStartupReplay(e.startupReplayCleanup)
 	if e.storagePipeline != nil {
 		e.runStoragePipeline()
 		return
@@ -2478,10 +2470,7 @@ func (e *Engine) replaySynchronousStartup() error {
 		if err := completeStartupRecovery(e.persist, e.fsm, e.dataDir, e.applied); err != nil {
 			return err
 		}
-		if err := finishStartupReplayPublication(e.fsm, e.dataDir, e.startupReplayPeers); err != nil {
-			return err
-		}
-		e.finishStartupReplayPeers()
+
 	}
 	return nil
 }
@@ -3242,6 +3231,11 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 		return err
 	}
 	*msg = verified
+	// A received snapshot also advances the WAL base. Refuse it before
+	// Step so the local activation stays available for first provisioning.
+	if msg.GetType() == raftpb.MsgSnap && e.pendingMVCCProvision() {
+		return errors.Wrap(raftengine.ErrNativeAdmissionDenied, "pending MVCC provisioning")
+	}
 	if msg.GetType() == raftpb.MsgSnap && (e.storagePipeline == nil || hasMVCCWALJournal(e.persist)) {
 		e.readFenceGeneration.Add(1)
 		e.snapshotTransition.Store(true)
@@ -3919,6 +3913,11 @@ func (e *Engine) maybePersistLocalSnapshot() error {
 	return e.captureAndQueueLocalSnapshot(required)
 }
 
+func (e *Engine) pendingMVCCProvision() bool {
+	fsm, ok := e.fsm.(interface{ PendingMVCCProvision() bool })
+	return ok && fsm.PendingMVCCProvision()
+}
+
 func (e *Engine) canPersistLocalSnapshot() bool {
 	// Do not pin a Pebble view until local replay and replacement complete.
 	if _, ok := e.fsm.(raftengine.StartupRecoveryCompleter); ok && e.startedCh != nil {
@@ -3928,7 +3927,7 @@ func (e *Engine) canPersistLocalSnapshot() bool {
 			return false
 		}
 	}
-	return e.applied != 0 && !e.snapshotInFlight && e.persist != nil && e.snapshotReqCh != nil
+	return e.applied != 0 && !e.snapshotInFlight && e.persist != nil && e.snapshotReqCh != nil && !e.pendingMVCCProvision()
 }
 
 func (e *Engine) localSnapshotDue(currentIndex uint64) (catchUp, due bool) {
@@ -4198,7 +4197,7 @@ func (e *Engine) persistConfigApplyPlan(plan configApplyPlan) error {
 	if err := recordNamespaceConfigurationWithPromotion(e.fsm, plan.index, plan.confState, plan.promotion); err != nil {
 		return err
 	}
-	if plan.index <= e.persistedPeersIndex || e.stageStartupReplayPeers(plan) {
+	if plan.index <= e.persistedPeersIndex {
 		return nil
 	}
 	if err := writeCurrentPersistedPeers(e.dataDir, plan.index, plan.peers); err != nil {

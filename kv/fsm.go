@@ -43,7 +43,6 @@ type kvFSM struct {
 	generationLookup          GenerationLookup
 	migrationCodec            v4.Codec
 	mvccStartupVerifier       MVCCStartupVerifier
-	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
 	routeActivationAuthorizer RouteActivationAuthorizer
 	mvccLearnerAuthorizer     MVCCLearnerCompletionAuthorizer
@@ -282,11 +281,7 @@ func (f *kvFSM) LastAppliedIndex() (uint64, bool, error) {
 // optimisation simply degrades to "fall back to full restore" for
 // those FSMs.
 func (f *kvFSM) SetDurableAppliedIndex(idx uint64) error {
-	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
-		if err := r.shadow.SetDurableAppliedIndex(idx); err != nil {
-			return err
-		}
-	}
+
 	w, ok := f.store.(raftengine.AppliedIndexWriter)
 	if !ok {
 		return nil
@@ -450,10 +445,7 @@ type fsmApplyResponse struct {
 }
 
 func (f *kvFSM) Apply(data []byte) any {
-	if f.mvccStartupReplay != nil {
-		defer f.ClearApplyEntryIdentity()
-		return f.applyMVCCStartupReplay(data)
-	}
+
 	return f.apply(data)
 }
 
@@ -1890,7 +1882,7 @@ func (f *kvFSM) restoreWithRaftSnapshotNamespace(r io.Reader, index uint64, memb
 	inspect func(raftengine.StateMachine) error, commit func() error,
 ) error {
 	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, func(candidate store.MVCCStore) error {
-		if err := f.validateSnapshotCandidate(candidate); err != nil {
+		if err := f.validateRaftSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		probe := &kvFSM{store: candidate}
@@ -1912,7 +1904,7 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 		return errors.WithStack(store.ErrNotSupported)
 	}
 	validate := func(candidate store.MVCCStore) error {
-		if err := f.validateSnapshotCandidate(candidate); err != nil {
+		if err := f.validateRaftSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		state, err := readNamespaceConfiguration(context.Background(), candidate)

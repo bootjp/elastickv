@@ -781,7 +781,7 @@ func (e *Engine) completePipelineApply(completion storageWorkCompletion) error {
 		return completion.err
 	}
 	if task.startupMigration {
-		e.finishStartupReplayPeers()
+
 		p.startupMigrated = true
 		p.startupQueued = false
 		return nil
@@ -876,10 +876,10 @@ func (e *Engine) queuePipelineStartup(migration bool) error {
 	if err != nil {
 		return errors.Wrap(errStoragePipelineResource, "startup receipt reservation")
 	}
-	fsm, index, dataDir, peers := e.fsm, e.applied, e.dataDir, e.startupReplayPeers
+	fsm, index, dataDir := e.fsm, e.applied, e.dataDir
 	task := &pipelineTask{permit: permit, startup: true, startupMigration: migration, diskFence: p.diskIssued}
 	task.work = storageWork{token: task, retainedBytes: pipelineTaskOverhead, run: func() (any, error) {
-		return nil, p.runPipelineStartup(fsm, index, dataDir, migration, peers)
+		return nil, p.runPipelineStartup(fsm, index, dataDir, migration)
 	}}
 	p.applyDeferred = append(p.applyDeferred, task)
 	p.applyOutstanding++
@@ -887,7 +887,7 @@ func (e *Engine) queuePipelineStartup(migration bool) error {
 	return nil
 }
 
-func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint64, dataDir string, migration bool, peers *configApplyPlan) error {
+func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint64, dataDir string, migration bool) error {
 	if err := p.firstFailure(nil); err != nil {
 		return err
 	}
@@ -903,7 +903,7 @@ func (p *engineStoragePipeline) runPipelineStartup(fsm StateMachine, index uint6
 		if err := completeStartupRecovery(p.persist, fsm, dataDir, index); err != nil {
 			return nil, err
 		}
-		return nil, finishStartupReplayPublication(fsm, dataDir, peers)
+		return nil, nil
 	})
 	if err != nil {
 		return p.firstFailure(err)

@@ -19,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/kek"
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
@@ -351,7 +352,10 @@ func (n *bootstrapRotationE2ENode) read(t *testing.T, key, expected string) {
 // policy encountered while opening the store without a cipher.
 func requireEncryptedRotationRow(t *testing.T, dir, key string) {
 	t.Helper()
-	db, err := pebble.Open(filepath.Join(dir, "fsm.db"), &pebble.Options{ReadOnly: true, ErrorIfNotExists: true})
+	path := filepath.Join(dir, "fsm.db")
+	comparer, err := store.OfflineMVCCComparer(path)
+	require.NoError(t, err)
+	db, err := pebble.Open(path, &pebble.Options{Comparer: comparer, ReadOnly: true, ErrorIfNotExists: true})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.Close()) }()
 	it, err := db.NewIter(nil)
@@ -359,8 +363,9 @@ func requireEncryptedRotationRow(t *testing.T, dir, key string) {
 	defer func() { require.NoError(t, it.Close()) }()
 	const timestampBytes = 8
 	const headerBytes = 9
-	for ok := it.SeekGE([]byte(key)); ok && bytes.HasPrefix(it.Key(), []byte(key)); ok = it.Next() {
-		if len(it.Key()) != len(key)+timestampBytes {
+	prefix := memcomparable.AppendSegment([]byte{1}, []byte(key))
+	for ok := it.SeekGE(prefix); ok && bytes.HasPrefix(it.Key(), prefix); ok = it.Next() {
+		if len(it.Key()) != len(prefix)+timestampBytes {
 			continue
 		}
 		raw, err := it.ValueAndErr()

@@ -3,7 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -35,328 +34,7 @@ func (s *pebbleStore) exportVersionsFromReader(ctx context.Context, reader pebbl
 		return ExportVersionsResult{}, ErrReadTSCompacted
 	}
 
-	if s.keys == pebbleMemComparableKeys {
-		return s.exportMemComparableVersions(ctx, reader, opts)
-	}
-	return s.exportLegacyVersions(ctx, reader, opts)
-}
-
-func (s *pebbleStore) exportLegacyVersions(ctx context.Context, reader pebble.Reader, opts ExportVersionsOptions) (ExportVersionsResult, error) {
-	pos, err := decodeExportCursorForOptions(opts)
-	if err != nil {
-		return ExportVersionsResult{}, err
-	}
-	iter, err := reader.NewIter(pebbleExportIterOptions(opts))
-	if err != nil {
-		return ExportVersionsResult{}, errors.WithStack(err)
-	}
-	defer iter.Close()
-
-	seek, err := pebbleExportSeekKey(opts, pos)
-	if err != nil {
-		return ExportVersionsResult{}, err
-	}
-	result := newExportVersionsResult(opts.MaxVersions)
-	if err := s.runPebbleExportLoop(ctx, iter, seek, opts, pos, &result); err != nil {
-		if errors.Is(err, errExportChunkFull) {
-			return result, nil
-		}
-		if errors.Is(err, errExportReachedEnd) {
-			result.Done = true
-			result.NextCursor = nil
-			return result, nil
-		}
-		return result, err
-	}
-	if err := iter.Error(); err != nil {
-		return ExportVersionsResult{}, errors.WithStack(err)
-	}
-	result.Done = true
-	result.NextCursor = nil
-	return result, nil
-}
-
-func (s *pebbleStore) runPebbleExportLoop(
-	ctx context.Context,
-	iter *pebble.Iterator,
-	seek []byte,
-	opts ExportVersionsOptions,
-	pos exportCursorPosition,
-	result *ExportVersionsResult,
-) error {
-	for ok := iter.SeekGE(seek); ok; {
-		advance, done, err := s.exportPebbleIteratorPosition(ctx, iter, opts, pos, result)
-		if err != nil {
-			return err
-		}
-		if !done {
-			return errExportChunkFull
-		}
-		if advance {
-			ok = iter.Next()
-			continue
-		}
-		ok = iter.Valid()
-	}
-	return nil
-}
-
-func pebbleExportIterOptions(opts ExportVersionsOptions) *pebble.IterOptions {
-	return &pebble.IterOptions{}
-}
-
-func pebbleExportSeekKey(opts ExportVersionsOptions, pos exportCursorPosition) ([]byte, error) {
-	if !pos.hasKey {
-		return encodeKey(opts.StartKey, math.MaxUint64), nil
-	}
-	if err := validateExportCursorRange(opts, pos); err != nil {
-		return nil, err
-	}
-	return encodeKey(pos.key, pos.commitTS), nil
-}
-
-func (s *pebbleStore) exportPebbleIteratorPosition(
-	ctx context.Context,
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	pos exportCursorPosition,
-	result *ExportVersionsResult,
-) (advance bool, done bool, err error) {
-	if err := ctx.Err(); err != nil {
-		return false, false, errors.WithStack(err)
-	}
-	rawKey := iter.Key()
-	if isPebbleExportMetadataKey(rawKey) {
-		return true, true, nil
-	}
-	userKey, commitTS := decodeKeyView(rawKey)
-	if userKey == nil {
-		return true, true, nil
-	}
-	if pebbleExportCursorWholeKeySkipped(pos, userKey, commitTS) {
-		done := advancePebbleExportPastCurrentUserKey(iter, opts, userKey, pos.tag, result)
-		return false, done, nil
-	}
-	if pebbleExportCursorEqual(pos, userKey, commitTS) {
-		return true, true, nil
-	}
-	if skipped, err := s.skipPebbleExportKeyOutsideRange(iter, opts, userKey, commitTS, result); skipped || err != nil {
-		return false, true, err
-	}
-	if commitTS <= opts.MinCommitTSExclusive {
-		return s.skipPebbleExportVersionBelowMinTS(iter, opts, userKey, commitTS, result)
-	}
-	done, err = s.exportPebbleVersion(iter, opts, userKey, commitTS, result)
-	return true, done, err
-}
-
-func isPebbleExportMetadataKey(rawKey []byte) bool {
-	return isPebbleMetaKey(rawKey)
-}
-
-func (s *pebbleStore) skipPebbleExportKeyOutsideRange(
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	userKey []byte,
-	commitTS uint64,
-	result *ExportVersionsResult,
-) (bool, error) {
-	if opts.StartKey != nil && bytes.Compare(userKey, opts.StartKey) < 0 {
-		return true, skipPebbleExportWholeKey(iter, opts, userKey, commitTS, exportCursorTagSkippedKey, result)
-	}
-	if opts.EndKey == nil || bytes.Compare(userKey, opts.EndKey) < 0 {
-		return false, nil
-	}
-	if pebbleExportCanStopAtEndKey(opts.StartKey, opts.EndKey, userKey) {
-		return true, errExportReachedEnd
-	}
-	return true, skipPebbleExportWholeKey(iter, opts, userKey, commitTS, exportCursorTagSkippedKey, result)
-}
-
-func skipPebbleExportWholeKey(
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	userKey []byte,
-	commitTS uint64,
-	tag byte,
-	result *ExportVersionsResult,
-) error {
-	rawValue := iter.Value()
-	result.ScannedBytes += versionExportSize(userKey, len(rawValue))
-	result.NextCursor = encodeExportCursor(userKey, commitTS, tag)
-	if finishExportIfLimited(opts, result) {
-		result.Done = false
-		return errExportChunkFull
-	}
-	if !advancePebbleExportPastCurrentUserKey(iter, opts, userKey, tag, result) {
-		return errExportChunkFull
-	}
-	return nil
-}
-
-func (s *pebbleStore) skipPebbleExportVersionBelowMinTS(
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	userKey []byte,
-	commitTS uint64,
-	result *ExportVersionsResult,
-) (advance bool, done bool, err error) {
-	rawValue := iter.Value()
-	result.ScannedBytes += versionExportSize(userKey, len(rawValue))
-	result.NextCursor = encodeExportCursor(userKey, commitTS, exportCursorTagPrunedKey)
-	if finishExportIfLimited(opts, result) {
-		result.Done = false
-		return false, false, nil
-	}
-	return false, advancePebbleExportPastCurrentUserKey(iter, opts, userKey, exportCursorTagPrunedKey, result), nil
-}
-
-func advancePebbleExportPastCurrentUserKey(
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	userKey []byte,
-	tag byte,
-	result *ExportVersionsResult,
-) bool {
-	userKey = bytes.Clone(userKey)
-	for iter.Next() {
-		currentUserKey, commitTS := decodeKeyView(iter.Key())
-		if !bytes.Equal(currentUserKey, userKey) {
-			return true
-		}
-		rawValue := iter.Value()
-		result.ScannedBytes += versionExportSize(currentUserKey, len(rawValue))
-		result.NextCursor = encodeExportCursor(currentUserKey, commitTS, tag)
-		if finishExportIfLimited(opts, result) {
-			result.Done = false
-			return false
-		}
-	}
-	return true
-}
-
-func pebbleExportCanStopAtEndKey(startKey, endKey, userKey []byte) bool {
-	// Pebble orders userKey||invertedCommitTS physically. The empty logical key
-	// can therefore appear after non-empty keys; a leading range must keep
-	// scanning or it can silently omit that key.
-	if len(startKey) == 0 {
-		return false
-	}
-	for prefixLen := 1; prefixLen <= len(userKey); prefixLen++ {
-		prefix := userKey[:prefixLen]
-		if bytes.Compare(prefix, startKey) < 0 {
-			continue
-		}
-		if bytes.Compare(prefix, endKey) < 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func pebbleExportCursorEqual(pos exportCursorPosition, userKey []byte, commitTS uint64) bool {
-	return pos.hasKey && bytes.Equal(userKey, pos.key) && commitTS == pos.commitTS
-}
-
-func pebbleExportCursorWholeKeySkipped(pos exportCursorPosition, userKey []byte, commitTS uint64) bool {
-	return pos.hasKey &&
-		(pos.tag == exportCursorTagPrunedKey || pos.tag == exportCursorTagSkippedKey) &&
-		bytes.Equal(userKey, pos.key) &&
-		commitTS == pos.commitTS
-}
-
-func (s *pebbleStore) exportPebbleVersion(
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	userKey []byte,
-	commitTS uint64,
-	result *ExportVersionsResult,
-) (bool, error) {
-	rawValue := iter.Value()
-	result.ScannedBytes += versionExportSize(userKey, len(rawValue))
-	tag := exportCursorTagScanned
-	if shouldExportPebbleVersion(opts, userKey, commitTS) {
-		emitted, cont, err := s.appendExportedPebbleVersion(iter, opts, userKey, commitTS, result)
-		if err != nil || !cont {
-			return false, err
-		}
-		if emitted {
-			tag = exportCursorTagEmitted
-		}
-	}
-	result.NextCursor = s.keys.encodeExportCursor(userKey, commitTS, tag)
-	if finishExportIfLimited(opts, result) {
-		result.Done = false
-		return false, nil
-	}
-	return true, nil
-}
-
-// appendExportedPebbleVersion decodes the version at the iterator and puts it
-// on the page. It returns emitted=false when a filter rejected the version,
-// and cont=false when the page had to stop: either because the row would push
-// a page that already holds rows past its byte budget -- the cursor stays on
-// the previous row so this one starts the next page -- or because a rejected
-// version finished the chunk.
-func (s *pebbleStore) appendExportedPebbleVersion(
-	iter *pebble.Iterator,
-	opts ExportVersionsOptions,
-	userKey []byte,
-	commitTS uint64,
-	result *ExportVersionsResult,
-) (emitted bool, cont bool, err error) {
-	version, err := s.decodeExportedPebbleVersion(iter, userKey, commitTS, opts.KeyFamily)
-	if err != nil {
-		return false, false, err
-	}
-	if opts.AcceptVersion != nil && !opts.AcceptVersion(version.Key, version.Value) {
-		result.NextCursor = s.keys.encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
-		if finishExportIfLimited(opts, result) {
-			result.Done = false
-			return false, false, nil
-		}
-		return false, true, nil
-	}
-	if exportPageWouldOverflow(opts, result, userKey, len(version.Value)) {
-		result.Done = false
-		return false, false, nil
-	}
-	result.Versions = append(result.Versions, version)
-	result.ExportedBytes += versionExportSize(userKey, len(version.Value))
-	result.AcceptedRows++
-	return true, true, nil
-}
-
-func shouldExportPebbleVersion(opts ExportVersionsOptions, userKey []byte, commitTS uint64) bool {
-	if shouldSkipMigrationExportKey(userKey) {
-		return false
-	}
-	if opts.AcceptKey != nil && !opts.AcceptKey(userKey) {
-		return false
-	}
-	return opts.MaxCommitTSInclusive == 0 || commitTS <= opts.MaxCommitTSInclusive
-}
-
-func (s *pebbleStore) decodeExportedPebbleVersion(iter *pebble.Iterator, userKey []byte, commitTS uint64, keyFamily uint32) (MVCCVersion, error) {
-	sv, err := decodeValue(iter.Value())
-	if err != nil {
-		return MVCCVersion{}, errors.WithStack(err)
-	}
-	value, err := s.decryptForKey(iter.Key(), sv, sv.Value)
-	if err != nil {
-		return MVCCVersion{}, err
-	}
-	if sv.Tombstone {
-		value = nil
-	}
-	return MVCCVersion{
-		Key:       bytes.Clone(userKey),
-		CommitTS:  commitTS,
-		Tombstone: sv.Tombstone,
-		Value:     bytes.Clone(value),
-		KeyFamily: keyFamily,
-		ExpireAt:  sv.ExpireAt,
-	}, nil
+	return s.exportMemComparableVersions(ctx, reader, opts)
 }
 
 func (s *pebbleStore) ImportVersions(ctx context.Context, opts ImportVersionsOptions) (ImportVersionsResult, error) {
@@ -722,8 +400,102 @@ func (s *pebbleStore) stageRetireMigrationPromotionState(batch *pebble.Batch, jo
 }
 
 func stageMigrationMetadataMap(batch *pebble.Batch, key []byte, entries int, encoded []byte) error {
+	key = pebbleMemComparableKeys.meta(key)
 	if entries == 0 {
 		return errors.WithStack(batch.Delete(key, nil))
 	}
 	return errors.WithStack(batch.Set(key, encoded, nil))
+}
+func (s *pebbleStore) exportPebbleVersion(
+	iter *pebble.Iterator,
+	opts ExportVersionsOptions,
+	userKey []byte,
+	commitTS uint64,
+	result *ExportVersionsResult,
+) (bool, error) {
+	rawValue := iter.Value()
+	result.ScannedBytes += versionExportSize(userKey, len(rawValue))
+	tag := exportCursorTagScanned
+	if shouldExportPebbleVersion(opts, userKey, commitTS) {
+		emitted, cont, err := s.appendExportedPebbleVersion(iter, opts, userKey, commitTS, result)
+		if err != nil || !cont {
+			return false, err
+		}
+		if emitted {
+			tag = exportCursorTagEmitted
+		}
+	}
+	result.NextCursor = s.keys.encodeExportCursor(userKey, commitTS, tag)
+	if finishExportIfLimited(opts, result) {
+		result.Done = false
+		return false, nil
+	}
+	return true, nil
+}
+
+// appendExportedPebbleVersion decodes the version at the iterator and puts it
+// on the page. It returns emitted=false when a filter rejected the version,
+// and cont=false when the page had to stop: either because the row would push
+// a page that already holds rows past its byte budget -- the cursor stays on
+// the previous row so this one starts the next page -- or because a rejected
+// version finished the chunk.
+func (s *pebbleStore) appendExportedPebbleVersion(
+	iter *pebble.Iterator,
+	opts ExportVersionsOptions,
+	userKey []byte,
+	commitTS uint64,
+	result *ExportVersionsResult,
+) (emitted bool, cont bool, err error) {
+	version, err := s.decodeExportedPebbleVersion(iter, userKey, commitTS, opts.KeyFamily)
+	if err != nil {
+		return false, false, err
+	}
+	if opts.AcceptVersion != nil && !opts.AcceptVersion(version.Key, version.Value) {
+		result.NextCursor = s.keys.encodeExportCursor(userKey, commitTS, exportCursorTagScanned)
+		if finishExportIfLimited(opts, result) {
+			result.Done = false
+			return false, false, nil
+		}
+		return false, true, nil
+	}
+	if exportPageWouldOverflow(opts, result, userKey, len(version.Value)) {
+		result.Done = false
+		return false, false, nil
+	}
+	result.Versions = append(result.Versions, version)
+	result.ExportedBytes += versionExportSize(userKey, len(version.Value))
+	result.AcceptedRows++
+	return true, true, nil
+}
+
+func shouldExportPebbleVersion(opts ExportVersionsOptions, userKey []byte, commitTS uint64) bool {
+	if shouldSkipMigrationExportKey(userKey) {
+		return false
+	}
+	if opts.AcceptKey != nil && !opts.AcceptKey(userKey) {
+		return false
+	}
+	return opts.MaxCommitTSInclusive == 0 || commitTS <= opts.MaxCommitTSInclusive
+}
+
+func (s *pebbleStore) decodeExportedPebbleVersion(iter *pebble.Iterator, userKey []byte, commitTS uint64, keyFamily uint32) (MVCCVersion, error) {
+	sv, err := decodeValue(iter.Value())
+	if err != nil {
+		return MVCCVersion{}, errors.WithStack(err)
+	}
+	value, err := s.decryptForKey(iter.Key(), sv, sv.Value)
+	if err != nil {
+		return MVCCVersion{}, err
+	}
+	if sv.Tombstone {
+		value = nil
+	}
+	return MVCCVersion{
+		Key:       bytes.Clone(userKey),
+		CommitTS:  commitTS,
+		Tombstone: sv.Tombstone,
+		Value:     bytes.Clone(value),
+		KeyFamily: keyFamily,
+		ExpireAt:  sv.ExpireAt,
+	}, nil
 }

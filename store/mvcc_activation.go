@@ -48,7 +48,7 @@ func (s *pebbleStore) ReadMVCCHistoryLogicalRules(ctx context.Context) (bool, er
 	if err := ctx.Err(); err != nil {
 		return false, errors.WithStack(err)
 	}
-	return s.usesLogicalMVCCRules(), nil
+	return true, nil
 }
 
 func (a MVCCActivation) valid() bool {
@@ -94,35 +94,6 @@ func (s *pebbleStore) ReadMVCCActivation(ctx context.Context) (MVCCActivation, b
 		return dbRecoveryZero0, dbRecoveryZero1, err
 	}
 	return s.readMVCCActivation(s.raftEntryReader(ctx))
-}
-
-// ProbeOfflineMVCCActivation reads a synchronized v1 activation
-// under the caller's exclusive Raft directory ownership.
-func ProbeOfflineMVCCActivation(dir string, cipher *encryption.Cipher) (activation MVCCActivation, err error) {
-	if err := recoverPebbleRestoreBackup(dir); err != nil {
-		return activation, err
-	}
-	keys, err := detectPebbleKeyFormat(dir)
-	if err != nil {
-		return activation, err
-	}
-	if keys != pebbleLegacyKeys {
-		return activation, errors.New("MVCC provisioning requires the original v1 FSM")
-	}
-	db, err := openMigrationDB(dir, keys.comparer(), true)
-	if err != nil {
-		return activation, err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	view := pebbleStore{keys: keys, cipher: cipher}
-	activation, present, err := view.readMVCCActivation(db)
-	if err != nil {
-		return activation, err
-	}
-	if !present {
-		return activation, errors.New("the v1 FSM does not contain a committed MVCC activation")
-	}
-	return activation, nil
 }
 
 // readMVCCActivation also serves store open and snapshot exchange. The caller
@@ -202,10 +173,6 @@ func (s *pebbleStore) loadMVCCActivationIndex() (uint64, error) {
 		return 0, errors.New("MVCC activation is ahead of the durable FSM index")
 	}
 	return a.Index, nil
-}
-
-func (s *pebbleStore) usesLogicalMVCCRules() bool {
-	return s.keys == pebbleMemComparableKeys || s.mvccActivationIndex.Load() != 0 || s.mvccRebasedLogicalRules.Load()
 }
 
 func (s *pebbleStore) loadMVCCRebasedLogicalRules() error {
@@ -301,4 +268,59 @@ func (s *pebbleStore) checkLegacyMVCCHistoryDrainedAfterOpen() error {
 		}
 	}
 	return nil
+}
+
+// ProbeOfflineMVCCActivation reads a synchronized v2 activation
+// under the caller's exclusive Raft directory ownership.
+func ProbeOfflineMVCCActivation(dir string, cipher *encryption.Cipher) (activation MVCCActivation, err error) {
+	if err := recoverPebbleRestoreBackup(dir); err != nil {
+		return activation, err
+	}
+	keys := pebbleMemComparableKeys
+	if err := validatePebbleV2Format(dir); err != nil {
+		return activation, err
+	}
+	db, err := openMigrationDB(dir, keys.comparer())
+	if err != nil {
+		return activation, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	view := pebbleStore{keys: keys, cipher: cipher}
+	activation, present, err := view.readMVCCActivation(db)
+	if err != nil {
+		return activation, err
+	}
+	if !present {
+		return activation, errors.New("the v2 FSM does not contain a committed MVCC activation")
+	}
+	return activation, nil
+}
+
+// NativeMVCCHistory distinguishes fresh groups from activated and externally
+// rebased lineages, which retain their existing authorization requirements.
+func (s *pebbleStore) NativeMVCCHistory() bool {
+	return s.protectedMVCC == nil && s.mvccActivationIndex.Load() == 0 && !s.mvccRebasedLogicalRules.Load()
+}
+
+// RequiresExactHistoryPlan keeps online splits and previously activated groups
+// on replicated plans. A staged-only import has no online capture manifest
+// to bind a hold to. It uses the native v2 staged range and cursor.
+func RequiresExactHistoryPlan(ctx context.Context, st MVCCStore, job uint64) (bool, error) {
+	if _, logical := st.(MVCCHistoryRuleReader); !logical {
+		return false, nil
+	}
+	native, ok := st.(interface{ NativeMVCCHistory() bool })
+	if !ok || !native.NativeMVCCHistory() {
+		return true, nil
+	}
+	// Only an absent manifest is a deterministic negative. A local read
+	// failure must not make one voter skip a committed native operation.
+	if _, err := ReadOnlineMigrationTarget(ctx, st, job); !errors.Is(err, ErrKeyNotFound) {
+		return err == nil, errors.WithStack(err)
+	}
+	_, err := ReadOnlineMigrationSession(ctx, st, job)
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil, errors.WithStack(err)
 }

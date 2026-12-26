@@ -344,7 +344,7 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	plan.skipPersistence = e.currentConfigIndex() >= plan.index || e.stageStartupReplayPeers(plan.configApplyPlan)
+	plan.skipPersistence = e.currentConfigIndex() >= plan.index
 	plan.capture = e.shouldCapturePipelineConfiguration(plan.index, snapshotIndex)
 	if plan.capture {
 		captured, err := e.newPipelineSnapshotPlan(nil)
@@ -367,7 +367,7 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 }
 
 func (e *Engine) shouldCapturePipelineConfiguration(index, snapshotIndex uint64) bool {
-	return index >= e.applied && index > snapshotIndex && e.startupReplayCleanup == nil
+	return index >= e.applied && index > snapshotIndex && !e.pendingMVCCProvision()
 }
 
 func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationRequest) error {

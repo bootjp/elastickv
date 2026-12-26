@@ -139,7 +139,7 @@ func (s *pebbleStore) PlanTxnDecisionGC(ctx context.Context, cursor []byte, floo
 	}
 	// Until activation, a v1 leader may run the legacy planner. Local
 	// reclamation always uses a separate, physical cursor.
-	if !physical && s.usesLogicalMVCCRules() {
+	if !physical {
 		return s.planLogicalTxnDecisionSweep(ctx, cursor, floor)
 	}
 	prefix := []byte(txnDecisionCommitPrefix)

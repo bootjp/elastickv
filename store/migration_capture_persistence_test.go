@@ -16,9 +16,9 @@ import (
 
 func TestMigrationCaptureSnapshotAndRestore(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"native", "sst"} {
+	for _, format := range []string{"native"} {
 		t.Run(format, func(t *testing.T) {
-			s := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
+			s := openSSTSnapshotTestStore(t, t.TempDir())
 			id := captureTestIdentity(11)
 			record, err := ApplyMigrationCaptureEntry(t.Context(), s, id, []MigrationCaptureRequest{captureTestRequest("a", "before-snapshot", 100)}, MigrationCaptureLimits{})
 			require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestMigrationCaptureEncryptionAndKeyRotation(t *testing.T) {
 	require.NoError(t, err)
 	physical, err := raftControlKey(migrationCaptureKey(id))
 	require.NoError(t, err)
-	stored, closer, err := pebbleStoreApplied(t, fixture.mvcc).db.Get(physical)
+	stored, closer, err := pebbleStoreApplied(t, fixture.mvcc).db.Get(pebbleMemComparableKeys.meta(physical))
 	require.NoError(t, err)
 	require.NotContains(t, string(stored), secret)
 	require.NoError(t, closer.Close())

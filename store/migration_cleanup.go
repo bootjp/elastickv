@@ -109,13 +109,15 @@ func upsertReadinessCacheWithoutJob(states []TargetStagedReadinessState, jobID u
 	return states
 }
 
+// CleanupVersions handles local maintenance and fenced removal of retired
+// ranges. Online history pruning uses the separate exact-version plan.
 func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsOptions) (CleanupVersionsResult, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if s.usesLogicalMVCCRules() {
-		return CleanupVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
+	if err := s.checkMVCCHistoryUnheldLocked(); err != nil {
+		return CleanupVersionsResult{}, err
 	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return CleanupVersionsResult{}, err
@@ -128,17 +130,17 @@ func (s *pebbleStore) CleanupVersions(ctx context.Context, opts CleanupVersionsO
 	if err != nil {
 		return CleanupVersionsResult{}, err
 	}
-	return s.commitLegacyCleanup(opts, exported)
+	return s.commitLocalCleanup(opts, exported)
 }
 
-func (s *pebbleStore) commitLegacyCleanup(opts CleanupVersionsOptions, exported ExportVersionsResult) (CleanupVersionsResult, error) {
+func (s *pebbleStore) commitLocalCleanup(opts CleanupVersionsOptions, exported ExportVersionsResult) (CleanupVersionsResult, error) {
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := s.stageOnlineMaintenanceGuard(batch, opts.OnlineGuard, exported.Versions); err != nil {
 		return CleanupVersionsResult{}, err
 	}
 	for _, version := range exported.Versions {
-		if err := batch.Delete(encodeKey(version.Key, version.CommitTS), nil); err != nil {
+		if err := batch.Delete(s.keys.point(version.Key, version.CommitTS), nil); err != nil {
 			return CleanupVersionsResult{}, errors.WithStack(err)
 		}
 	}

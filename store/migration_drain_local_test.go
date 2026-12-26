@@ -16,7 +16,7 @@ func TestMigrationDrainInventoryCannotOverrideHistoryHold(t *testing.T) {
 		{"terminal job", []MigrationDrainJob{completeDrainJob(7)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+			s, inventory := newDrainInventoryFixture(t, pebbleMemComparableKeys)
 			hold := MVCCHistoryHold{Source: captureTestIdentity(8), ConfigurationIndex: 1, PrepareIndex: 10}
 			hold.Source.JobID = 7
 			_, err := s.ApplyMVCCHistoryHold(t.Context(), 10, hold, MVCCHistoryPrepare)

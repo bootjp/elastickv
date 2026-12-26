@@ -83,7 +83,7 @@ func TestPebblePhysicalLimitScanFormatParity(t *testing.T) {
 		name string
 		keys pebbleKeyFormat
 	}{
-		{"v1", pebbleLegacyKeys},
+
 		{"v2", pebbleMemComparableKeys},
 	} {
 		t.Run(format.name, func(t *testing.T) {
@@ -138,7 +138,7 @@ func TestPebblePhysicalLimitScanReadsStagedWrites(t *testing.T) {
 		name string
 		keys pebbleKeyFormat
 	}{
-		{"v1", pebbleLegacyKeys},
+
 		{"v2", pebbleMemComparableKeys},
 	} {
 		t.Run(format.name, func(t *testing.T) {
@@ -171,7 +171,7 @@ func TestPebblePhysicalLimitScanAcrossInvisibleKeys(t *testing.T) {
 		name string
 		keys pebbleKeyFormat
 	}{
-		{"v1", pebbleLegacyKeys},
+
 		{"v2", pebbleMemComparableKeys},
 	} {
 		t.Run(format.name, func(t *testing.T) {

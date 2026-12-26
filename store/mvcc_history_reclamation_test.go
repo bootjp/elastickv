@@ -16,7 +16,7 @@ import (
 
 func TestMVCCReclamationClosesRangeUntilNewGenerationIsRechecked(t *testing.T) {
 	ctx := t.Context()
-	s := openTestMemComparableStore(t, pebbleLegacyKeys)
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	reclaim, evidence := prepareMVCCReclamation(t, s)
 	body := snapshotReclamation(t, s)
 	target := openTestMemComparableStore(t, pebbleMemComparableKeys)
@@ -128,7 +128,7 @@ func TestMVCCReclamationPowerCut(t *testing.T) {
 	}
 	require.Contains(t, []string{"cut", "kill"}, mode)
 	require.NoError(t, os.MkdirAll(dir, 0o700))
-	s, err := newPebbleStoreInFormat(filepath.Join(dir, "fsm.db"), pebbleLegacyKeys)
+	s, err := newPebbleStoreInFormat(filepath.Join(dir, "fsm.db"), pebbleMemComparableKeys)
 	require.NoError(t, err)
 	prepareMVCCReclamation(t, s)
 	require.NoError(t, s.SetDurableAppliedIndex(14))
@@ -150,7 +150,7 @@ func TestMVCCReclamationPowerCut(t *testing.T) {
 
 func verifyReclamationAfterPowerCut(t *testing.T, dir string) {
 	t.Helper()
-	s, err := newPebbleStoreInFormat(filepath.Join(dir, "fsm.db"), pebbleLegacyKeys)
+	s, err := newPebbleStoreInFormat(filepath.Join(dir, "fsm.db"), pebbleMemComparableKeys)
 	require.NoError(t, err)
 	states := s.mvccReclamations
 	require.Len(t, states, 1)
@@ -163,7 +163,7 @@ func verifyReclamationAfterPowerCut(t *testing.T, dir string) {
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 
-	s, err = newPebbleStoreInFormat(filepath.Join(dir, "fsm.db"), pebbleLegacyKeys)
+	s, err = newPebbleStoreInFormat(filepath.Join(dir, "fsm.db"), pebbleMemComparableKeys)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
 	_, err = s.GetAt(t.Context(), []byte("b"), 11)

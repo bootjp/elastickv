@@ -1143,17 +1143,17 @@ func (i *Internal) promoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	if err := i.verifyMigrationPromoteProposal(ctx); err != nil {
 		return nil, err
 	}
-	_, active, err := i.readMVCCHistoryMode(ctx)
+	_, logical, err := i.readMVCCHistoryMode(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePromoteStagedVersionsRequest(req, active); err != nil {
+	if err := validatePromoteStagedVersionsRequest(req, logical); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if err := i.requireMigrationNamespaceAdmission(ctx); err != nil {
 		return nil, err
 	}
-	result, err := i.proposeMigrationPromote(ctx, req, active)
+	result, err := i.proposeMigrationPromote(ctx, req)
 	if err != nil {
 		return nil, migrationHistoryRPCError(err)
 	}
@@ -1345,10 +1345,10 @@ func (i *Internal) verifyMigrationCleanupEnabled(ctx context.Context) error {
 	return nil
 }
 
-func validatePromoteStagedVersionsRequest(req *pb.PromoteStagedVersionsRequest, active bool) error {
+func validatePromoteStagedVersionsRequest(req *pb.PromoteStagedVersionsRequest, logical bool) error {
 	prefix := distribution.MigrationStagedDataKeyPrefix(req.GetJobId())
 	err := store.ValidatePromotionCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix))
-	if err != nil && active {
+	if err != nil && logical {
 		err = store.ValidateMVCCHistoryCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix))
 	}
 	if err != nil {
@@ -1470,11 +1470,15 @@ func (i *Internal) proposeMigrationImport(ctx context.Context, req *pb.ImportRan
 	}
 }
 
-func (i *Internal) proposeMigrationPromote(ctx context.Context, req *pb.PromoteStagedVersionsRequest, active bool) (store.PromoteVersionsResult, error) {
+func (i *Internal) proposeMigrationPromote(ctx context.Context, req *pb.PromoteStagedVersionsRequest) (store.PromoteVersionsResult, error) {
 	var hold store.MVCCHistoryHold
 	var cmd []byte
-	var err error
-	if active {
+	// Native v2 emits logical cursors even without an online history plan.
+	exact, err := store.RequiresExactHistoryPlan(ctx, i.store, req.GetJobId())
+	if err != nil {
+		return store.PromoteVersionsResult{}, errors.WithStack(err)
+	}
+	if exact {
 		if err := i.verifyInternalLeaderApplied(ctx); err != nil {
 			return store.PromoteVersionsResult{}, err
 		}

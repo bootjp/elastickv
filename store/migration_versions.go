@@ -76,9 +76,7 @@ var ErrLogicalHistoryCommandRequired = errors.New("MemComparable history changes
 var ErrExportOrderChanged = errors.Wrap(ErrInvalidExportCursor, "export cursor uses a different scan order; restart the export")
 
 func (f pebbleKeyFormat) encodeExportCursor(key []byte, commitTS uint64, tag byte) []byte {
-	if f == pebbleMemComparableKeys {
-		tag |= exportCursorLogicalOrder
-	}
+	tag |= exportCursorLogicalOrder
 	return encodeExportCursor(key, commitTS, tag)
 }
 
@@ -543,7 +541,6 @@ func exportRetentionReadTS(opts ExportVersionsOptions) uint64 {
 }
 
 var errExportReachedEnd = errors.New("export reached end")
-var errExportChunkFull = errors.New("export chunk full")
 
 func checkExportKey(ctx context.Context, key []byte, keyOK bool, end []byte) error {
 	if err := ctx.Err(); err != nil {

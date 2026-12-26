@@ -253,13 +253,13 @@ func advanceDecisionGCToFirstSweep(t *testing.T, ctx context.Context, w *txnDeci
 	}
 	checkpoint := requireDecisionGCState(t, ctx, primary)
 	require.EqualValues(t, floor, checkpoint.RetiredThrough())
-	require.Equal(t, txnRollbackPrefixBytes, checkpoint.Cursor)
+	require.Equal(t, append([]byte{0xff}, txnRollbackPrefixBytes...), checkpoint.Cursor)
 	require.False(t, checkpoint.Done)
 	_, err := primary.group.Store.GetAt(ctx, commitKey, math.MaxUint64)
 	require.ErrorIs(t, err, store.ErrTxnDecisionRetired)
 	st, ok := primary.group.Store.(txnDecisionGCWorkerStore)
 	require.True(t, ok)
-	rollbackPage, err := st.PlanTxnDecisionGC(ctx, txnRollbackPrefixBytes, floor, false)
+	rollbackPage, err := st.PlanTxnDecisionGC(ctx, checkpoint.Cursor, floor, false)
 	require.NoError(t, err)
 	require.Len(t, rollbackPage.Candidates, 1, "the second prefix is still pending")
 

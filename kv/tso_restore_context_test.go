@@ -115,7 +115,7 @@ func tsoLegacyStorePayload(t *testing.T, format string) []byte {
 		st = store.NewMVCCStore()
 	} else {
 		var err error
-		st, err = store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(format == "sst"))
+		st, err = store.NewPebbleStore(t.TempDir())
 		require.NoError(t, err)
 	}
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -135,7 +135,7 @@ func TestTSORestoreContextLegacyExternalRequiresDecodedGate(t *testing.T) {
 	require.NoError(t, err)
 	_, supported := probe.(tsoExternalStoreRestorer)
 	require.NoError(t, probe.Close())
-	for _, format := range []string{"memory", "native", "sst"} {
+	for _, format := range []string{"memory", "native"} {
 		t.Run(format, func(t *testing.T) {
 			body := tsoLegacyStorePayload(t, format)
 			for _, header := range []bool{false, true} {

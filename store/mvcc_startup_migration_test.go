@@ -31,11 +31,11 @@ func TestActiveV2StartupVerifiesReopenedStore(t *testing.T) {
 			}, nil, 0, 1, cut.Commit))
 			if name == "reject missing format marker" {
 				require.NoError(t, os.Remove(filepath.Join(s.dir, mvccV2FormatFile)))
-				require.ErrorContains(t, s.CompleteMVCCStartupMigration(ctx, cut), "persisted MVCC key format")
+				require.ErrorContains(t, s.CompleteMVCCStartupMigration(ctx, cut), "MVCC v2 required")
 				require.Nil(t, s.db)
 				// Check the flushed cut before a writable open can flush
 				// any remaining WAL replay.
-				db, err := openMigrationDB(s.dir, mvccV2Comparer, true)
+				db, err := openMigrationDB(s.dir, mvccV2Comparer)
 				require.NoError(t, err)
 				defer func() { require.NoError(t, db.Close()) }()
 				it, err := db.NewIter(&pebble.IterOptions{OnlyReadGuaranteedDurable: true})
@@ -79,7 +79,7 @@ func TestActiveV2StartupReadbackRejectsMismatchedAppliedIndex(t *testing.T) {
 func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "fsm.db")
-	s, err := newPebbleStoreInFormat(dir, pebbleLegacyKeys)
+	s, err := newPebbleStoreInFormat(dir, pebbleMemComparableKeys)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if s != nil {
@@ -95,7 +95,7 @@ func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 	require.NoError(t, s.ApplyRaftEntry(ctx, a.Index, func(ctx context.Context) error {
 		return s.StageMVCCActivation(ctx, a)
 	}))
-	// The logical OCC rules take effect while this replica still writes v1.
+	// OCC uses logical versions on both sides of an authenticated restart.
 	require.ErrorIs(t, s.ApplyMutationsRaftAt(ctx,
 		[]*KVPairMutation{{Key: []byte("a"), Value: []byte("stale"), Op: OpTypePut}}, nil, 105, 111, 9), ErrWriteConflict)
 	require.ErrorContains(t, s.CompleteMVCCStartupMigration(ctx, cut), "FSM applied index differs")
@@ -121,7 +121,7 @@ func TestMVCCStartupMigrationRejectsWrongCutAndReopensV2(t *testing.T) {
 func TestTTLDoesNotResurrectOlderVersionAcrossV2Migration(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "fsm.db")
-	s, err := newPebbleStoreInFormat(dir, pebbleLegacyKeys)
+	s, err := newPebbleStoreInFormat(dir, pebbleMemComparableKeys)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, s.Close()) }()
 	key := []byte("ttl/history")
@@ -149,7 +149,7 @@ func TestTTLDoesNotResurrectOlderVersionAcrossV2Migration(t *testing.T) {
 			require.Empty(t, rows, stage)
 		}
 	}
-	check("legacy before cleanup", true)
+	check("before cleanup", true)
 	cut := startupMigrationCutFixture()
 	require.NoError(t, s.ApplyRaftEntry(ctx, cut.Activation.Index, func(ctx context.Context) error {
 		return s.StageMVCCActivation(ctx, cut.Activation)
@@ -175,7 +175,7 @@ func TestTTLDoesNotResurrectOlderVersionAcrossV2Migration(t *testing.T) {
 
 func TestMVCCSnapshotCannotDropActivatedRules(t *testing.T) {
 	ctx := t.Context()
-	current := openTestMemComparableStore(t, pebbleLegacyKeys)
+	current := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	activation := MVCCActivation{Index: 8, ConfigurationIndex: 1, Term: 3,
 		Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
 	require.NoError(t, current.ApplyRaftEntry(ctx, activation.Index, func(ctx context.Context) error {
@@ -190,7 +190,7 @@ func TestMVCCSnapshotCannotDropActivatedRules(t *testing.T) {
 		require.NoError(t, snap.Close())
 		return bytes.NewReader(stream.Bytes())
 	}
-	legacy := openTestMemComparableStore(t, pebbleLegacyKeys)
+	legacy := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	commit := 0
 	publish := func() error { commit++; return nil }
 	require.ErrorContains(t, current.RestoreWithRaftSnapshotCommitAt(create(legacy), 10, publish),
@@ -256,4 +256,11 @@ func TestWaitingMVCCFSMRejectsExtraData(t *testing.T) {
 func startupMigrationCutFixture() MVCCStartupCut {
 	a := MVCCActivation{Group: 7, Index: 8, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
 	return MVCCStartupCut{Activation: a, Commit: 9, WALDigest: [32]byte{3}}
+}
+func checkMigrationValue(t *testing.T, db *pebble.DB, key, want []byte) {
+	t.Helper()
+	got, closer, err := db.Get(key)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoError(t, closer.Close())
 }

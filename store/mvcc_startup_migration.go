@@ -5,14 +5,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/hex"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -53,17 +49,7 @@ func (s *pebbleStore) CompleteMVCCStartupMigration(ctx context.Context, cut MVCC
 	if err := s.validateMVCCStartupCut(ctx, cut); err != nil {
 		return err
 	}
-	if s.keys == pebbleMemComparableKeys {
-		return s.recoverMVCCStartupReplay(ctx, cut)
-	}
-	record, err := s.readStartupReplayRecord()
-	if err != nil {
-		return err
-	}
-	if record != nil {
-		return errors.New("prepared MVCC startup replay requires isolated v1 recovery")
-	}
-	return s.convertActiveMemComparable(ctx, cut)
+	return s.recoverMVCCStartupReplay(ctx, cut)
 }
 
 // The caller holds maintenanceMu, applyMu, dbMu and mtx throughout. The
@@ -84,14 +70,11 @@ func (s *pebbleStore) reopenRecoveredV2(ctx context.Context, cut MVCCStartupCut)
 }
 
 func (s *pebbleStore) verifyRecoveredV2(ctx context.Context, cut MVCCStartupCut) (err error) {
-	format, err := detectPebbleKeyFormat(s.dir)
-	if err != nil {
+	if err := validatePebbleV2Format(s.dir); err != nil {
 		return err
 	}
-	if format != pebbleMemComparableKeys {
-		return errors.New("persisted MVCC key format does not match the recovered v2 store")
-	}
-	db, err := openMigrationDB(s.dir, format.comparer(), true)
+	format := pebbleMemComparableKeys
+	db, err := openMigrationDB(s.dir, format.comparer())
 	if err != nil {
 		return err
 	}
@@ -147,80 +130,6 @@ func (s *pebbleStore) validateMVCCStartupCut(ctx context.Context, cut MVCCStartu
 	return nil
 }
 
-func (s *pebbleStore) convertActiveMemComparable(ctx context.Context, cut MVCCStartupCut) (err error) {
-	started := time.Now()
-	phase := "create_candidate"
-	var result MemComparableMigrationResult
-	defer func() {
-		attrs := []any{"group_id", cut.Activation.Group, "source_format", "v1", "destination_format", "v2",
-			"phase", phase, "elapsed", time.Since(started), "rows", result.Rows,
-			"source_bytes", result.SourceBytes, "candidate_bytes", result.CandidateBytes, "applied_index", cut.Commit}
-		if err != nil {
-			slog.Error("MVCC startup migration failed", append(attrs, "error", err)...)
-		} else {
-			slog.Info("MVCC startup migration completed", attrs...)
-		}
-	}()
-	stage, err := makeSiblingTempDir(s.dir, "snapshot-v2")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.RemoveAll(stage) }()
-	if err := startMigrationCandidate(stage); err != nil {
-		return err
-	}
-	conversion := MemComparableMigrationCut{
-		AppliedIndex: cut.Commit,
-		RaftDigest:   hex.EncodeToString(cut.WALDigest[:]),
-	}
-	reseal, err := s.beginMVCCReseal(ctx, cut.Activation, encryption.MVCCResealMigration)
-	if err != nil {
-		return err
-	}
-	phase = "build_candidate"
-	result, err = buildMemComparableCandidate(ctx, s.db, stage, conversion, reseal)
-	if err != nil {
-		return err
-	}
-	if s.protectedMVCC != nil {
-		phase = "seal_protected_evidence"
-		if err := s.sealProtectedMVCCMigration(ctx, stage, cut, result); err != nil {
-			return err
-		}
-	}
-	if err := s.prepareMemComparableCandidateForPublish(ctx, stage); err != nil {
-		return err
-	}
-	phase = "publish_candidate"
-	err = s.swapPreparedDB(stage, pebbleMemComparableKeys, nil, nil)
-	if err == nil {
-		phase = "complete"
-	}
-	return err
-}
-
-func (s *pebbleStore) prepareMemComparableCandidateForPublish(ctx context.Context, stage string) error {
-	if err := s.copyRaftGenerationStamp(stage); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return errors.WithStack(err)
-	}
-	return nil
-}
-
-func (s *pebbleStore) copyRaftGenerationStamp(candidate string) error {
-	name := atomicdir.SnapshotGenerationFile
-	body, err := readMigrationSmallFile(filepath.Join(s.dir, name))
-	if os.IsNotExist(errors.UnwrapAll(err)) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return writeMigrationFile(candidate, name, body)
-}
-
 // OpenRecoveredRaftPebbleStore opens the declared local format under the
 // caller's Raft directory ownership. Its FSM must verify any v2 store before
 // allowing Raft traffic.
@@ -233,15 +142,15 @@ func OpenRecoveredRaftPebbleStore(dir string, options ...PebbleStoreOption) (MVC
 	if err := recoverPebbleRestoreBackupLocked(dir); err != nil {
 		return nil, err
 	}
-	keys, err := detectPebbleKeyFormat(dir)
-	if err != nil {
+	keys := pebbleMemComparableKeys
+	if err := validatePebbleV2Format(dir); err != nil {
 		return nil, err
 	}
 	s, err := newPebbleStoreInFormatLocked(dir, keys, options...)
 	if err != nil {
 		return nil, err
 	}
-	if s.RequiresMVCCStartupVerification() && s.mvccActivationIndex.Load() == 0 {
+	if s.mvccActivationIndex.Load() == 0 {
 		return nil, errors.Join(errors.New("v2 Raft FSM has no durable activation"), s.Close())
 	}
 	return s, nil
@@ -250,7 +159,8 @@ func OpenRecoveredRaftPebbleStore(dir string, options ...PebbleStoreOption) (MVC
 func (s *pebbleStore) RequiresMVCCStartupVerification() bool {
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	return s.keys == pebbleMemComparableKeys
+	// A protected bootstrap config can precede the activation entry.
+	return s.mvccActivationIndex.Load() != 0
 }
 
 const waitingMVCCFSMStage = "learner-initial"

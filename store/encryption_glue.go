@@ -64,11 +64,11 @@ func ProbeWriterRegistryRow(dir string, key []byte) (_ []byte, _ bool, err error
 		// requires a row once the storage envelope is active.
 		return nil, false, nil
 	}
-	format, err := detectPebbleKeyFormat(dir)
-	if err != nil {
+	format := pebbleMemComparableKeys
+	if err := validatePebbleV2Format(dir); err != nil {
 		return nil, false, err
 	}
-	db, err := openMigrationDB(dir, format.comparer(), true)
+	db, err := openMigrationDB(dir, format.comparer())
 	if err != nil {
 		return nil, false, err
 	}

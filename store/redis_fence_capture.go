@@ -20,8 +20,8 @@ type RedisFenceCapture struct {
 }
 
 func OpenRedisFenceCapture(dir string) (_ *RedisFenceCapture, err error) {
-	keys, err := detectPebbleKeyFormat(dir)
-	if err != nil {
+	keys := pebbleMemComparableKeys
+	if err := validatePebbleV2Format(dir); err != nil {
 		return nil, err
 	}
 	options, cache := defaultPebbleOptionsWithCache(false)

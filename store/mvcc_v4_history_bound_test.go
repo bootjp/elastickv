@@ -15,7 +15,7 @@ func TestV4HistorySkipsLocalBlobVersionsWithoutLosingLegacyPoint(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		keys pebbleKeyFormat
-	}{{"legacy", pebbleLegacyKeys}, {"memcomparable", pebbleMemComparableKeys}} {
+	}{{"memcomparable", pebbleMemComparableKeys}} {
 		t.Run(tc.name, func(t *testing.T) {
 			keys := tc.keys
 			s := openTestMemComparableStore(t, keys)
