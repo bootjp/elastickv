@@ -3491,25 +3491,30 @@ func (r *RedisServer) beginCollectionWriteTimestamp(ctx context.Context, key []b
 func (r *RedisServer) writeResults(conn redcon.Conn, results []redisResult) {
 	conn.WriteArray(len(results))
 	for _, res := range results {
-		switch res.typ {
-		case resultNil:
-			conn.WriteNull()
-		case resultError:
-			writeRedisError(conn, res.err)
-		case resultBulk:
-			conn.WriteBulk(res.bulk)
-		case resultString:
-			conn.WriteString(res.str)
-		case resultArray:
-			conn.WriteArray(len(res.arr))
-			for _, s := range res.arr {
-				conn.WriteBulkString(s)
-			}
-		case resultInt:
-			conn.WriteInt64(res.integer)
-		default:
-			conn.WriteNull()
+		writeRedisResult(conn, res)
+	}
+}
+
+// writeRedisResult encodes one RESP value. resultArray holds flat bulk strings.
+func writeRedisResult(conn redcon.Conn, res redisResult) {
+	switch res.typ {
+	case resultNil:
+		conn.WriteNull()
+	case resultError:
+		writeRedisError(conn, res.err)
+	case resultBulk:
+		conn.WriteBulk(res.bulk)
+	case resultString:
+		conn.WriteString(res.str)
+	case resultArray:
+		conn.WriteArray(len(res.arr))
+		for _, s := range res.arr {
+			conn.WriteBulkString(s)
 		}
+	case resultInt:
+		conn.WriteInt64(res.integer)
+	default:
+		conn.WriteNull()
 	}
 }
 

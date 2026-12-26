@@ -322,49 +322,14 @@ func (r *RedisServer) setLegacy(conn redcon.Conn, cmd redcon.Command) {
 	conn.WriteString("OK")
 }
 
-// writeRedisStandaloneResult translates a single-element results array from
-// runTransactionWithDedup into a redcon response, mirroring the shape a
-// standalone handler would write directly. Used by SET / future standalone
-// commands routed through the dedup loop. Differs from writeResults in NOT
-// wrapping the response in conn.WriteArray — the standalone protocol returns
-// the bare element.
-//
-// Empty or multi-element input is degenerate for standalone callers; we
-// default to nil so a misuse never leaks a malformed reply to the wire.
-//
-// Array-element constraint: the resultArray arm writes each element via
-// WriteBulkString, which is correct for flat arrays of strings (the
-// shape applySet / future SET-pattern callers produce). It does NOT
-// recurse into nested arrays. A future caller whose applyXxx emits
-// resultArray with non-string elements (e.g. HGETALL-like nested
-// responses) must either pre-flatten its result or extend this switch
-// with a recursive arm; reusing it as-is would silently mangle the
-// wire reply.
+// A standalone command emits one bare reply. Reject malformed result counts
+// without writing a partial array.
 func writeRedisStandaloneResult(conn redcon.Conn, results []redisResult) {
 	if len(results) != 1 {
 		conn.WriteNull()
 		return
 	}
-	res := results[0]
-	switch res.typ {
-	case resultNil:
-		conn.WriteNull()
-	case resultError:
-		writeRedisError(conn, res.err)
-	case resultBulk:
-		conn.WriteBulk(res.bulk)
-	case resultString:
-		conn.WriteString(res.str)
-	case resultArray:
-		conn.WriteArray(len(res.arr))
-		for _, s := range res.arr {
-			conn.WriteBulkString(s)
-		}
-	case resultInt:
-		conn.WriteInt64(res.integer)
-	default:
-		conn.WriteNull()
-	}
+	writeRedisResult(conn, results[0])
 }
 
 func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
