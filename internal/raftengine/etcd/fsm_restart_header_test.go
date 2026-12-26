@@ -91,7 +91,7 @@ func TestRestartHeaderRecoveredTokenAndReceivedSnapshot(t *testing.T) {
 	snapshot := raftTestSnapshot(5, 2, []uint64{1}, encodeSnapshotToken(5, crc))
 	key, err := restartKey(7, &snapshot)
 	require.NoError(t, err)
-	_, err = key.read(dir, true)
+	_, err = key.read(dir, restartRefreshHeader)
 	require.NoError(t, err)
 	flipSnapshotByte(t, path, 4096)
 	plan := &pipelineSnapshotNormalization{
@@ -137,7 +137,7 @@ func TestRestartHeaderLocalCheckpoint(t *testing.T) {
 			flipSnapshotByte(t, fsmSnapPath(fsmDir, 2), 4096)
 			key, err := restartKey(7, &selected)
 			require.NoError(t, err)
-			_, err = key.read(fsmDir, false)
+			_, err = key.read(fsmDir, restartCheckHeader)
 			require.NoError(t, err, "the first restart after checkpoint creation should skip the body")
 		})
 	}
@@ -165,7 +165,7 @@ func TestRestartHeaderEncryptionGuards(t *testing.T) {
 	engine := &Engine{storage: disk.Storage, fsmSnapDir: fsmDir, groupID: 7}
 	key, err := restartKey(engine.groupID, &state.Snapshot)
 	require.NoError(t, err)
-	_, err = key.read(fsmDir, true)
+	_, err = key.read(fsmDir, restartRefreshHeader)
 	require.NoError(t, err)
 	flipSnapshotByte(t, path, 4096)
 	check := func(r io.Reader) {
@@ -177,10 +177,19 @@ func TestRestartHeaderEncryptionGuards(t *testing.T) {
 		require.Equal(t, uint64(1), cp.Index)
 		require.Equal(t, byte(42), cp.State[0])
 	}
-	prefix, present, err := ReadNewestFSMSnapshotHeader(dir, engine.groupID)
+	prefix, present, err := ReadNewestFSMSnapshotHeader(dir, engine.groupID, 1)
 	require.NoError(t, err)
 	require.True(t, present)
 	check(bytes.NewReader(prefix))
+	// A WAL tail permits Pebble to be ahead of the snapshot, but never
+	// ahead of the commit. The unused body is still corrupt here.
+	hard := &raftpb.HardState{Term: uint64Ptr(1), Commit: uint64Ptr(2)}
+	require.NoError(t, disk.Persist.Save(hard, entryPointers([]raftpb.Entry{testEntry(2, 1, nil)})))
+	require.NoError(t, disk.Persist.Sync())
+	_, _, err = ReadNewestFSMSnapshotHeader(dir, engine.groupID, 2)
+	require.NoError(t, err)
+	_, _, err = ReadNewestFSMSnapshotHeader(dir, engine.groupID, 3)
+	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
 	r, index, err := engine.EncryptionSnapshotHeader()
 	require.NoError(t, err)
 	defer r.Close()
@@ -190,16 +199,16 @@ func TestRestartHeaderEncryptionGuards(t *testing.T) {
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
 	_, _, err = OpenNewestFSMSnapshotPayload(dir)
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
-	_, _, err = ReadNewestFSMSnapshotHeader(dir, 8)
+	_, _, err = ReadNewestFSMSnapshotHeader(dir, 8, 1)
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
 	flipSnapshotByte(t, path, 42)
 	_, _, err = engine.EncryptionSnapshotHeader()
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
-	_, _, err = ReadNewestFSMSnapshotHeader(dir, engine.groupID)
+	_, _, err = ReadNewestFSMSnapshotHeader(dir, engine.groupID, 1)
 	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
 }
 
-func checkRestartBytes(t *testing.T, key restartHeaderKey, dir string, refresh, hit bool) {
+func checkRestartBytes(t *testing.T, key restartHeaderKey, dir string, mode restartReadMode, hit bool) {
 	t.Helper()
 	file, err := os.Open(fsmSnapPath(dir, key.token.Index))
 	require.NoError(t, err)
@@ -207,7 +216,7 @@ func checkRestartBytes(t *testing.T, key restartHeaderKey, dir string, refresh, 
 	info, err := file.Stat()
 	require.NoError(t, err)
 	counter := &restartByteCounter{ReaderAt: file}
-	prefix, err := key.verify(counter, info.Size(), dir, refresh)
+	prefix, err := key.verify(counter, info.Size(), dir, mode)
 	require.NoError(t, err)
 	require.Len(t, prefix, int(min(info.Size()-fsmFooterSize, restartPrefixLimit)))
 	want := info.Size()
@@ -229,13 +238,13 @@ func TestRestartHeaderRecordFallback(t *testing.T) {
 			require.NoError(t, err)
 			writeMismatchedRestartRecord(t, dir, name, key, payload)
 
-			checkRestartBytes(t, key, dir, false, false)
+			checkRestartBytes(t, key, dir, restartCheckHeader, false)
 			flipSnapshotByte(t, path, 4096)
-			_, err = key.read(dir, true)
+			_, err = key.read(dir, restartRefreshHeader)
 			require.ErrorIs(t, err, ErrFSMSnapshotFileCRC, "a read-only probe must not repair the record")
 			flipSnapshotByte(t, path, 4096)
-			checkRestartBytes(t, key, dir, true, false)
-			checkRestartBytes(t, key, dir, false, true)
+			checkRestartBytes(t, key, dir, restartRefreshHeader, false)
+			checkRestartBytes(t, key, dir, restartCheckHeader, true)
 		})
 	}
 }
@@ -249,16 +258,16 @@ func TestRestartHeaderEnvelope(t *testing.T) {
 			selected := raftTestSnapshot(5, 2, []uint64{1}, encodeSnapshotToken(5, crc))
 			key, err := restartKey(7, &selected)
 			require.NoError(t, err)
-			checkRestartBytes(t, key, dir, true, false)
-			checkRestartBytes(t, key, dir, false, true)
+			checkRestartBytes(t, key, dir, restartRefreshHeader, false)
+			checkRestartBytes(t, key, dir, restartCheckHeader, true)
 			flipSnapshotByte(t, path, int64(size))
-			_, err = key.read(dir, true)
+			_, err = key.read(dir, restartRefreshHeader)
 			require.ErrorIs(t, err, ErrFSMSnapshotTokenCRC)
 			require.NoError(t, os.Truncate(path, fsmFooterSize-1))
-			_, err = key.read(dir, true)
+			_, err = key.read(dir, restartRefreshHeader)
 			require.ErrorIs(t, err, ErrFSMSnapshotTooSmall)
 			require.NoError(t, os.Remove(path))
-			_, err = key.read(dir, true)
+			_, err = key.read(dir, restartRefreshHeader)
 			require.ErrorIs(t, err, ErrFSMSnapshotNotFound)
 		})
 	}

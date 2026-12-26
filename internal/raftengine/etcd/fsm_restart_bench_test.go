@@ -69,7 +69,7 @@ func BenchmarkFSMRestart2GiB(b *testing.B) {
 					require.NoError(b, os.Remove(filepath.Join(fsmDir, restartHeaderFile)))
 				}
 				if counter.total == 0 {
-					_, err := key.verify(counter, info.Size(), fsmDir, false)
+					_, err := key.verify(counter, info.Size(), fsmDir, restartCheckHeader)
 					require.NoError(b, err)
 				}
 				b.StartTimer()

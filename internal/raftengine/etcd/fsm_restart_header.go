@@ -100,7 +100,15 @@ func matchesRestartDigest(dir string, digest [sha256.Size]byte) bool {
 	return err == nil && bytes.Equal(data, digest[:])
 }
 
-func (k restartHeaderKey) read(dir string, refresh bool) ([]byte, error) {
+type restartReadMode uint8
+
+const (
+	restartVerifyBody restartReadMode = iota
+	restartCheckHeader
+	restartRefreshHeader
+)
+
+func (k restartHeaderKey) read(dir string, mode restartReadMode) ([]byte, error) {
 	path := fsmSnapPath(dir, k.token.Index)
 	file, err := os.Open(path)
 	if err != nil {
@@ -111,13 +119,13 @@ func (k restartHeaderKey) read(dir string, refresh bool) ([]byte, error) {
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return k.verify(file, info.Size(), dir, refresh)
+	return k.verify(file, info.Size(), dir, mode)
 }
 
 // Check the descriptor and read only the bounded prefix when the local
 // record matches. On a miss the checksum includes those very same bytes,
 // so a second header read can never race validation.
-func (k restartHeaderKey) verify(r io.ReaderAt, fileSize int64, dir string, refresh bool) ([]byte, error) {
+func (k restartHeaderKey) verify(r io.ReaderAt, fileSize int64, dir string, mode restartReadMode) ([]byte, error) {
 	path := fsmSnapPath(dir, k.token.Index)
 	if _, err := verifyFSMSnapshotPrefix(r, fileSize, path, k.token.CRC32C); err != nil {
 		return nil, err
@@ -128,11 +136,11 @@ func (k restartHeaderKey) verify(r io.ReaderAt, fileSize int64, dir string, refr
 		return nil, errors.WithStack(err)
 	}
 	digest := k.digest(snapshotPayloadByteCount(size), prefix)
-	if !matchesRestartDigest(dir, digest) {
+	if mode == restartVerifyBody || !matchesRestartDigest(dir, digest) {
 		if err := k.verifyBody(r, size, prefix); err != nil {
 			return nil, err
 		}
-		if refresh {
+		if mode == restartRefreshHeader {
 			saveRestartDigest(dir, digest)
 		}
 	}
@@ -159,7 +167,7 @@ func (k restartHeaderKey) restoreHeader(fsm StateMachine, dir string) error {
 	if !ok {
 		return applyHeaderStateOnSkip(fsm, fsmSnapPath(dir, k.token.Index), k.token.CRC32C)
 	}
-	prefix, err := k.read(dir, true)
+	prefix, err := k.read(dir, restartRefreshHeader)
 	if err != nil {
 		return err
 	}

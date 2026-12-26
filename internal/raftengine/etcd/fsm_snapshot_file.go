@@ -421,12 +421,42 @@ func newestFSMSnapshot(dataDir string) (raftpb.Snapshot, error) {
 		return raftpb.Snapshot{}, nil
 	}
 	logger := zap.NewNop()
-	return loadPersistedSnapshot(logger, walDir, etcdsnap.New(logger, filepath.Join(dataDir, snapDirName)))
+	markers, err := wal.ValidSnapshotEntries(logger, walDir)
+	if err != nil {
+		return raftpb.Snapshot{}, errors.WithStack(err)
+	}
+	// Match Snapshotter.LoadNewestAvailable's reverse name order and
+	// fallback, without removing db.tmp files or renaming broken snapshots.
+	dir := filepath.Join(dataDir, snapDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return raftpb.Snapshot{}, errors.WithStack(err)
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		name := entries[i].Name()
+		if strings.HasPrefix(name, "db.tmp") || !strings.HasSuffix(name, snapFileExt) {
+			continue
+		}
+		candidate, err := etcdsnap.Read(logger, filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		marker, err := matchingSnapshotMarker(candidate, markers)
+		if err != nil {
+			return raftpb.Snapshot{}, err
+		}
+		if marker != nil {
+			return *candidate, nil
+		}
+	}
+	return raftpb.Snapshot{}, nil
 }
 
 // ReadNewestFSMSnapshotHeader is the read-only preflight path for the
-// encryption cutover guard. Only the bounded prefix is safe to parse.
-func ReadNewestFSMSnapshotHeader(dataDir string, groupID uint64) ([]byte, bool, error) {
+// encryption cutover guard. Supply the offline Pebble applied index or
+// zero when uncertain. Validate the body before allocating an epoch if a
+// restore may consume it. Only the bounded prefix is safe to parse.
+func ReadNewestFSMSnapshotHeader(dataDir string, groupID, applied uint64) ([]byte, bool, error) {
 	snapshot, err := newestFSMSnapshot(dataDir)
 	if err != nil || len(snapshot.Data) == 0 {
 		return nil, false, err
@@ -438,8 +468,34 @@ func ReadNewestFSMSnapshotHeader(dataDir string, groupID uint64) ([]byte, bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	prefix, err := key.read(filepath.Join(dataDir, fsmSnapDirName), false)
+	mode := restartVerifyBody
+	if canReusePreflightFSM(dataDir, &snapshot, applied) {
+		mode = restartCheckHeader
+	}
+	prefix, err := key.read(filepath.Join(dataDir, fsmSnapDirName), mode)
 	return prefix, err == nil, err
+}
+
+// The engine makes its own decision after opening both stores. This
+// conservative probe only selects how much the earlier guard must verify.
+func canReusePreflightFSM(dir string, snapshot *raftpb.Snapshot, applied uint64) bool {
+	index := snapshotIndex(snapshot)
+	if applied == 0 || applied < index {
+		return false
+	}
+	// External restore and authenticated snapshot generation recovery
+	// have independent verification paths, even with current Pebble.
+	for _, path := range []string{externalRestoreOriginFile, filepath.Join("fsm.db", atomicdir.SnapshotGenerationFile)} {
+		if _, err := atomicdir.Lstat(filepath.Join(dir, path)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	if applied == index {
+		// ValidSnapshotEntries already checked this marker is committed.
+		return true
+	}
+	state, err := wal.Verify(zap.NewNop(), filepath.Join(dir, walDirName), raftSnapshotMarker(snapshot))
+	return err == nil && applied <= state.GetCommit()
 }
 
 // OpenNewestFSMSnapshotPayload verifies the complete payload referenced by

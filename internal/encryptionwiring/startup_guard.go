@@ -256,7 +256,13 @@ func checkEnvelopeCutoverDivergenceBeforeNonceBump(
 	if !hasGroup(defaultGroup, groups) {
 		return nil
 	}
-	prefix, ok, err := etcdraftengine.ReadNewestFSMSnapshotHeader(dir, defaultGroup)
+	applied, err := store.ProbePebbleAppliedIndex(filepath.Join(dir, "fsm.db"))
+	if err != nil {
+		// A missing or unreadable DB still permits recovery from a
+		// verified snapshot. Never use the header shortcut in that case.
+		applied = 0
+	}
+	prefix, ok, err := etcdraftengine.ReadNewestFSMSnapshotHeader(dir, defaultGroup, applied)
 	if err != nil || !ok {
 		return pkgerrors.Wrap(err, "encryption startup guard: read newest FSM snapshot header")
 	}

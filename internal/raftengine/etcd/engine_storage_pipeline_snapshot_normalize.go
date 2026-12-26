@@ -145,7 +145,7 @@ func (n *pipelineSnapshotNormalization) verifyToken() error {
 	if n.recovered {
 		n.files.mu.Lock()
 		defer n.files.mu.Unlock()
-		_, err := key.read(n.env.fsmSnapDir, false)
+		_, err := key.read(n.env.fsmSnapDir, restartCheckHeader)
 		return err
 	}
 	reader, err := n.files.openReceived(n.env, n.index, key.token.CRC32C)

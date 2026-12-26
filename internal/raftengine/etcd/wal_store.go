@@ -720,16 +720,25 @@ func loadPersistedSnapshotMarker(logger *zap.Logger, walDir string, snapshotter 
 	if err != nil {
 		return raftpb.Snapshot{}, nil, errors.WithStack(err)
 	}
+	marker, err := matchingSnapshotMarker(loaded, walSnaps)
+	if err != nil {
+		return raftpb.Snapshot{}, nil, err
+	}
+	if marker == nil {
+		return raftpb.Snapshot{}, nil, errors.New("selected Raft snapshot has no WAL marker")
+	}
+	return *loaded, marker, nil
+}
+
+func matchingSnapshotMarker(loaded *raftpb.Snapshot, walSnaps []*walpb.Snapshot) (*walpb.Snapshot, error) {
+	meta := loaded.GetMetadata()
 	for i := len(walSnaps) - 1; i >= 0; i-- {
 		marker := walSnaps[i]
-		if marker.GetIndex() == loaded.GetMetadata().GetIndex() && marker.GetTerm() == loaded.GetMetadata().GetTerm() {
-			if err := validateWALSnapshotAddressUpdates(marker, loaded.GetMetadata()); err != nil {
-				return raftpb.Snapshot{}, nil, err
-			}
-			return *loaded, marker, nil
+		if marker.GetIndex() == meta.GetIndex() && marker.GetTerm() == meta.GetTerm() {
+			return marker, validateWALSnapshotAddressUpdates(marker, meta)
 		}
 	}
-	return raftpb.Snapshot{}, nil, errors.New("selected Raft snapshot has no WAL marker")
+	return nil, nil
 }
 
 // restoreSnapshotState restores or skip-gates the FSM cold start and

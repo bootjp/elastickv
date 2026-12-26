@@ -67,7 +67,7 @@ func (s encryptionSnapshotSource) readHeader() (io.ReadCloser, uint64, error) {
 	if err != nil {
 		return nil, 0, errors.WithStack(err)
 	}
-	prefix, err := s.key.verify(s.file, info.Size(), filepath.Dir(s.file.Name()), false)
+	prefix, err := s.key.verify(s.file, info.Size(), filepath.Dir(s.file.Name()), restartCheckHeader)
 	if err != nil {
 		return nil, 0, err
 	}

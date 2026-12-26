@@ -94,7 +94,7 @@ func checkRestartHeaderCrash(t *testing.T, dir string, want uint64) {
 	stages, err := filepath.Glob(filepath.Join(dir, restartHeaderFile+".tmp-*"))
 	require.NoError(t, err)
 	require.Empty(t, stages)
-	checkRestartBytes(t, key, dir, false, true)
+	checkRestartBytes(t, key, dir, restartCheckHeader, true)
 }
 
 func TestRestartHeaderCrashChild(t *testing.T) {

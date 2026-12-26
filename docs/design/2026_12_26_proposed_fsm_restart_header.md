@@ -32,7 +32,15 @@ files. Keep the record local, outside Raft messages and backups.
 On ordinary restart, select the WAL and check the durable applied index
 as before. Check the length and footer on the opened snapshot, then verify
 the prefix and parse just those verified bytes. Reuse the same check for
-header-only encryption guards. Retain full validation for restore, export,
+header-only encryption guards. Before allocating encryption epochs, probe
+the offline Pebble applied index in read-only mode. Verify a committed
+WAL tail if Pebble is ahead of the snapshot. An uncertain index, pending
+restore, external origin or selected snapshot generation requires a full
+CRC check before changing the sidecar. Do not clean temporary files or
+rename unreadable snapshots in the preflight selector. The engine still
+makes its own decision after opening the WAL and store.
+
+Retain full validation for restore, export,
 transfer, protected recovery proofs and other consumers of the body.
 Damage confined to an unused body may therefore be detected later, when
 the artifact is verified for use. Preserve the replay of committed entries
