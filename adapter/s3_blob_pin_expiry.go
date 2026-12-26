@@ -33,13 +33,14 @@ func (s *S3Server) ExpireChunkBlobWriterPins(ctx context.Context) error {
 }
 
 func (s *S3Server) expireS3BlobPinPage(ctx context.Context, start, end []byte) ([]byte, error) {
-	read, err := s.beginTxnReadTimestamp(ctx, "s3 gc: expire writer pins")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 gc: expire writer pins")
 	if err != nil {
 		return nil, err
 	}
-	hold := s.pinReadTS(read.Timestamp())
-	defer hold.Release()
-	rows, err := requestScanAt(ctx, s.store, start, end, s3MetaBatchOps+1, read.Timestamp())
+	defer request.Close()
+	ctx = request.Context()
+	read := snapshot.TransactionTimestamp()
+	rows, err := request.Scan(ctx, snapshot, start, end, s3MetaBatchOps+1)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

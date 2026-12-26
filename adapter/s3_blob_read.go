@@ -9,11 +9,35 @@ import (
 	"math"
 
 	"github.com/bootjp/elastickv/internal/s3keys"
+	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// Keep the snapshot and its retention pin together until the caller
+// closes the request. The timestamp alone cannot authorize a read.
+func (s *S3Server) beginS3BlobRead(ctx context.Context, label string) (*kv.ReadRequest, kv.ReadSnapshot, error) {
+	if parent, ok := kv.ReadRequestFromContext(ctx); ok && !parent.MatchesStore(s.store) {
+		return nil, kv.ReadSnapshot{}, kv.ErrReadSnapshotScope
+	}
+	request := s.newReadRequest(ctx)
+	snapshot, err := request.Latest(request.Context(), label)
+	if err != nil {
+		request.Close()
+		return nil, kv.ReadSnapshot{}, errors.WithStack(err)
+	}
+	return request, snapshot, nil
+}
+
+func (s *S3Server) s3BlobGet(ctx context.Context, snapshot kv.ReadSnapshot, key []byte) ([]byte, error) {
+	request, ok := kv.ReadRequestFromContext(ctx)
+	if !ok || !request.MatchesStore(s.store) {
+		return nil, kv.ErrReadSnapshotScope
+	}
+	return wrappedReadResult(request.Get(ctx, snapshot, key))
+}
 
 func (s *S3Server) ensureS3ObjectRangeLocal(
 	ctx context.Context,

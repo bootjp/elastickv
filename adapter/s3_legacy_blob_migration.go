@@ -48,24 +48,6 @@ type s3MigrationActiveKey struct {
 	object string
 }
 
-func (s *S3Server) beginS3MigrationRead(ctx context.Context, label string) (*kv.ReadRequest, kv.ReadSnapshot, error) {
-	request := s.newReadRequest(ctx)
-	snapshot, err := request.Latest(request.Context(), label)
-	if err != nil {
-		request.Close()
-		return nil, kv.ReadSnapshot{}, errors.WithStack(err)
-	}
-	return request, snapshot, nil
-}
-
-func (s *S3Server) s3MigrationGet(ctx context.Context, snapshot kv.ReadSnapshot, key []byte) ([]byte, error) {
-	request, ok := kv.ReadRequestFromContext(ctx)
-	if !ok || !request.MatchesStore(s.store) {
-		return nil, kv.ErrReadSnapshotScope
-	}
-	return wrappedReadResult(request.Get(ctx, snapshot, key))
-}
-
 func decodeS3MigrationIntent(raw []byte) (s3MigrationIntent, error) {
 	var intent s3MigrationIntent
 	if err := json.Unmarshal(raw, &intent); err != nil {
@@ -154,7 +136,7 @@ func (s *S3Server) beginActiveS3Migration(ctx context.Context, bucket, object st
 }
 
 func (s *S3Server) beginS3LegacyMigration(ctx context.Context, bucket, object string) (*s3MigrationIntent, *s3ObjectManifest, uint64, uint64, *kv.ActiveTimestampToken, error) {
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: begin")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: begin")
 	if err != nil {
 		return nil, nil, 0, 0, nil, err
 	}
@@ -243,7 +225,7 @@ func validateS3MigrationCandidate(manifest *s3ObjectManifest, parts []s3Migratio
 }
 
 func (s *S3Server) loadS3MigrationManifestAt(ctx context.Context, bucket string, generation uint64, object string, snapshot kv.ReadSnapshot) (*s3ObjectManifest, []byte, error) {
-	raw, err := s.s3MigrationGet(ctx, snapshot, s3keys.ObjectManifestKey(bucket, generation, object))
+	raw, err := s.s3BlobGet(ctx, snapshot, s3keys.ObjectManifestKey(bucket, generation, object))
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, nil, nil
 	}
@@ -282,7 +264,7 @@ func (s *S3Server) stageS3LegacyChunk(ctx context.Context, bucket string, genera
 	if err != nil {
 		return err
 	}
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: stage ref")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: stage ref")
 	if err != nil {
 		return err
 	}
@@ -305,7 +287,7 @@ func (s *S3Server) stageS3LegacyChunk(ctx context.Context, bucket string, genera
 		IsTxn: true, StartTS: ts, CommitTS: commitTS,
 		ReadKeys: [][]byte{markerKey, s3keys.ObjectManifestKey(bucket, generation, object), s3keys.BucketGenerationKey(bucket)},
 		Elems:    []*kv.Elem[kv.OP]{{Op: kv.Put, Key: refKey, Value: value}},
-	}, []s3BlobWriterPin{writer})
+	}, []s3BlobWriterPin{writer}, snapshot)
 }
 
 func (s *S3Server) prepareS3MigrationChunkRef(ctx context.Context, bucket string, generation uint64, object, uploadID string, part s3ObjectPart, chunkNo uint64, refKey []byte, size, sourceTS uint64) ([]byte, s3BlobWriterPin, error) {
@@ -323,7 +305,7 @@ func (s *S3Server) flipS3LegacyManifest(ctx context.Context, bucket string, gene
 	if err := s.ensureS3MigrationReady(ctx); err != nil {
 		return err
 	}
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: flip")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: flip")
 	if err != nil {
 		return err
 	}
@@ -379,7 +361,7 @@ func (s *S3Server) buildS3MigrationManifestAt(ctx context.Context, bucket string
 		return nil, errors.New("s3 migration bucket generation changed")
 	}
 	headKey := s3keys.ObjectManifestKey(bucket, generation, object)
-	raw, err := s.s3MigrationGet(ctx, snapshot, headKey)
+	raw, err := s.s3BlobGet(ctx, snapshot, headKey)
 	if err != nil || sha256.Sum256(raw) != intent.ManifestSHA256 {
 		return nil, errors.New("s3 migration manifest changed before flip")
 	}
@@ -397,7 +379,7 @@ func (s *S3Server) buildS3MigrationManifestAt(ctx context.Context, bucket string
 }
 
 func (s *S3Server) loadS3MigrationIntentAt(ctx context.Context, key []byte, snapshot kv.ReadSnapshot) (*s3MigrationIntent, error) {
-	raw, err := s.s3MigrationGet(ctx, snapshot, key)
+	raw, err := s.s3BlobGet(ctx, snapshot, key)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil, nil
 	}
@@ -409,7 +391,7 @@ func (s *S3Server) loadS3MigrationIntentAt(ctx context.Context, key []byte, snap
 }
 
 func (s *S3Server) abortS3MigrationIntent(ctx context.Context, key []byte, intent s3MigrationIntent) error {
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: abort")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: abort")
 	if err != nil {
 		return err
 	}
@@ -443,7 +425,7 @@ func (s *S3Server) recoverS3MigrationIntent(ctx context.Context, key []byte) err
 	if !ok {
 		return errors.New("s3 migration marker key is malformed")
 	}
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: recover")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: recover")
 	if err != nil {
 		return err
 	}
@@ -503,7 +485,7 @@ func s3MigrationCleanupKey(bucket string, generation uint64, object string, inte
 
 func (s *S3Server) dispatchS3MigrationCleanupBatch(ctx context.Context, markerKey []byte, phase string, version uint64, elems []*kv.Elem[kv.OP]) error {
 	return s.retryS3Mutation(ctx, func() error {
-		request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: cleanup batch")
+		request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: cleanup batch")
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -529,7 +511,7 @@ func (s *S3Server) dispatchS3MigrationCleanupBatch(ctx context.Context, markerKe
 }
 
 func (s *S3Server) deleteS3MigrationIntent(ctx context.Context, key []byte, phase string, version uint64) error {
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: finish")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: finish")
 	if err != nil {
 		return err
 	}
@@ -559,7 +541,7 @@ func (s *S3Server) recoverPendingS3Migrations(ctx context.Context) error {
 	start := []byte(s3keys.MigrationIntentPrefix)
 	end := prefixScanEnd(start)
 	for {
-		request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: scan")
+		request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: scan")
 		if err != nil {
 			return err
 		}

@@ -262,20 +262,21 @@ func (u *s3ChunkUploader) flushBatch() error {
 }
 
 func (u *s3ChunkUploader) flushOffloadedBatch() error {
-	readTimestamp, err := u.server.beginTxnReadTimestamp(u.ctx, "s3 staged chunkrefs: begin read timestamp")
+	request, snapshot, err := u.server.beginS3BlobRead(u.ctx, "s3 staged chunkrefs: begin read timestamp")
 	if err != nil {
 		return err
 	}
-	readPin := u.server.pinReadTS(readTimestamp.Timestamp())
-	defer readPin.Release()
-	commitTS, err := u.server.nextTxnCommitTS(u.ctx, readTimestamp.Timestamp())
+	defer request.Close()
+	ctx := request.Context()
+	readTimestamp := snapshot.TransactionTimestamp()
+	commitTS, err := u.server.nextTxnCommitTS(ctx, readTimestamp.Timestamp())
 	if err != nil {
 		return err
 	}
-	return u.server.dispatchS3ReferenceMutation(readTimestamp.WithDispatchVoucher(u.ctx), &kv.OperationGroup[kv.OP]{
+	return u.server.dispatchS3ReferenceMutation(readTimestamp.WithDispatchVoucher(ctx), &kv.OperationGroup[kv.OP]{
 		IsTxn: true, StartTS: readTimestamp.Timestamp(), CommitTS: commitTS,
 		Elems: u.pendingBatch,
-	}, u.pendingPins)
+	}, u.pendingPins, snapshot)
 }
 
 func (u *s3ChunkUploader) releasePendingAdmission() {

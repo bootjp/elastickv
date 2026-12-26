@@ -1041,7 +1041,7 @@ func (s *S3Server) putObject(w http.ResponseWriter, r *http.Request, bucket stri
 		writeS3ResponseOrInternalError(w, err)
 		return
 	}
-	defer state.readPin.Release()
+	defer state.request.Close()
 
 	streamBody, bodyErr := prepareStreamingPutBody(w, r, s3MaxObjectSizeBytes, in.payloadSHA, in.tooLargeMessage)
 	if bodyErr != nil {

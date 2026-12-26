@@ -30,7 +30,7 @@ func startPinnedBlobPut(t *testing.T, h *s3OCCReproHarness, key string, payload 
 	input := &s3PutObjectInput{body: bytes.NewReader(payload), contentLength: int64(len(payload))}
 	state, err := h.server.prepareS3PutObject(t.Context(), input, pinTestBucket, key)
 	require.NoError(t, err)
-	t.Cleanup(state.readPin.Release)
+	t.Cleanup(state.request.Close)
 	upload, bodyErr, err := h.server.uploadS3ObjectData(t.Context(), input, state, pinTestBucket, key, true)
 	require.NoError(t, err)
 	require.Nil(t, bodyErr)
@@ -191,6 +191,37 @@ func TestS3BlobWriterPinRevalidatesPriorManifest(t *testing.T) {
 	require.Equal(t, http.StatusConflict, rec.Code)
 	require.Contains(t, rec.Body.String(), "<Code>OperationAborted</Code>")
 	require.Equal(t, "winner", h.do(http.MethodGet, path, "").Body.String())
+}
+
+func TestS3BlobWriterPinRequiresPublicationSnapshot(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, true)
+	s := h.server
+	pin, err := s.registerS3BlobWriter(t.Context(), sha256.Sum256([]byte("only the owning read may publish")))
+	require.NoError(t, err)
+	owner, snapshot, err := s.beginS3BlobRead(t.Context(), "owner")
+	require.NoError(t, err)
+	defer owner.Close()
+	other, second, err := s.beginS3BlobRead(t.Context(), "same watermark")
+	require.NoError(t, err)
+	defer other.Close()
+	require.Equal(t, snapshot.Timestamp(), second.Timestamp())
+
+	publish := func(ctx context.Context, start uint64) error {
+		req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: start, CommitTS: start + 1}
+		return s.dispatchS3ReferenceMutation(ctx, req, []s3BlobWriterPin{pin}, snapshot)
+	}
+	require.ErrorIs(t, publish(other.Context(), snapshot.Timestamp()), kv.ErrReadSnapshotScope)
+	require.ErrorIs(t, publish(owner.Context(), snapshot.Timestamp()+1), kv.ErrReadSnapshotScope)
+	owner.Close()
+	require.ErrorIs(t, publish(owner.Context(), snapshot.Timestamp()), kv.ErrReadRequestClosed)
+	require.Len(t, blobPinRows(t, h), 1)
+
+	foreign := store.NewMVCCStore()
+	defer foreign.Close()
+	request := kv.NewReadRequest(t.Context(), nil, foreign, nil)
+	defer request.Close()
+	_, _, err = s.beginS3BlobRead(request.Context(), "foreign")
+	require.ErrorIs(t, err, kv.ErrReadSnapshotScope)
 }
 
 func TestS3BlobWriterPinExpiryWithoutPayload(t *testing.T) {
@@ -507,16 +538,20 @@ func BenchmarkS3BlobWriterPin(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		read, err := s.beginTxnReadTimestamp(ctx, "benchmark writer publication")
+		request, snapshot, err := s.beginS3BlobRead(ctx, "benchmark writer publication")
 		if err != nil {
 			b.Fatal(err)
 		}
-		commitTS, err := s.nextTxnCommitTS(ctx, read.Timestamp())
+		read := snapshot.TransactionTimestamp()
+		commitTS, err := s.nextTxnCommitTS(request.Context(), read.Timestamp())
 		if err != nil {
+			request.Close()
 			b.Fatal(err)
 		}
 		req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: read.Timestamp(), CommitTS: commitTS}
-		if err := s.dispatchS3ReferenceMutation(read.WithDispatchVoucher(ctx), req, []s3BlobWriterPin{pin}); err != nil {
+		err = s.dispatchS3ReferenceMutation(read.WithDispatchVoucher(request.Context()), req, []s3BlobWriterPin{pin}, snapshot)
+		request.Close()
+		if err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -155,14 +155,16 @@ func (s *S3Server) allocateS3UploadPartVersion(ctx context.Context) (kv.ReadTime
 }
 
 func (s *S3Server) commitS3UploadPart(ctx context.Context, state *s3UploadPartState, upload s3ChunkUploadResult, bucket, objectKey, uploadID string, version s3UploadPartVersion) (*s3PartDescriptor, bool, error) {
+	var snapshot kv.ReadSnapshot
 	if len(upload.writerPins) != 0 {
-		read, err := s.beginTxnReadTimestamp(ctx, "s3 upload part: publish pinned references")
+		request, fresh, err := s.beginS3BlobRead(ctx, "s3 upload part: publish pinned references")
 		if err != nil {
 			return nil, false, err
 		}
-		hold := s.pinReadTS(read.Timestamp())
-		defer hold.Release()
-		version.readTimestamp, version.startTS = read, read.Timestamp()
+		defer request.Close()
+		ctx = request.Context()
+		snapshot = fresh
+		version.readTimestamp, version.startTS = fresh.TransactionTimestamp(), fresh.Timestamp()
 	}
 	partKey := s3keys.UploadPartKey(bucket, state.meta.Generation, objectKey, uploadID, state.partNo)
 	previous, err := s.readS3UploadPartCommitState(ctx, state, partKey, bucket, objectKey, version.startTS)
@@ -194,7 +196,7 @@ func (s *S3Server) commitS3UploadPart(ctx context.Context, state *s3UploadPartSt
 		CommitTS: version.commitTS,
 		Elems:    elems,
 		ReadKeys: [][]byte{state.uploadMetaKey, s3keys.BucketGenerationKey(bucket), partKey},
-	}, upload.writerPins)
+	}, upload.writerPins, snapshot)
 	if err != nil {
 		return nil, true, errors.WithStack(err)
 	}
