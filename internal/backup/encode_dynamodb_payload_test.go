@@ -144,3 +144,42 @@ func TestDynamoOverwrittenNumberRange(t *testing.T) {
 		require.NoError(t, itemErr, raw)
 	}
 }
+
+func TestDynamoBareNumbersAfterEscapedStrings(t *testing.T) {
+	t.Parallel()
+	var item map[string]itemAttribute
+	raw := []byte(`{"id":{"S":"abc\\"},"n":{"N":"1e400"},"text":{"S":"\"123\u0034"}}`)
+	require.NoError(t, json.Unmarshal(raw, &item))
+	decoded, err := publicToItem(item)
+	require.NoError(t, err)
+	require.Equal(t, "1e400", decoded.GetAttributes()["n"].GetN())
+	require.Equal(t, "\"1234", decoded.GetAttributes()["text"].GetS())
+	for _, raw := range []string{
+		`{"id":{"L":[{"S":"a\\"},1e400]},"id":{"S":"x"}}`,
+		`{"id":{"M":{"a\"b":{"N":-1e400}}},"id":{"S":"x"}}`,
+	} {
+		require.Error(t, json.Unmarshal([]byte(raw), &item), raw)
+	}
+}
+
+func BenchmarkDynamoPublicItem(b *testing.B) {
+	for _, tc := range []struct{ name, body string }{
+		{"small", `{"id":{"S":"abc"},"version":{"N":"12"},"ok":{"BOOL":true}}`},
+		{"large", `{"id":{"S":"test"},"data":{"S":"` + strings.Repeat("x", 128<<10) + `"}}`},
+		{"nested", `{"id":{"S":"test"},"data":` + strings.Repeat(`{"L":[`, 31) + `{"S":"value"}` + strings.Repeat(`]}`, 31) + `}`},
+	} {
+		data := []byte(tc.body)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var item map[string]itemAttribute
+				if err := json.Unmarshal(data, &item); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := publicToItem(item); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

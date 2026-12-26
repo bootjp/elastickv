@@ -182,31 +182,49 @@ func decodeAttributePayload[T any](raw json.RawMessage) (T, bool) {
 	return *v, true
 }
 
-type publicItem struct {
-	attributes map[string]json.RawMessage
-}
+// Check each occurrence before encoding/json replaces duplicate names.
+// JSON numeric overflow is an input error even in a discarded attribute.
+type itemAttribute struct{ json.RawMessage }
 
-// UnmarshalJSON preserves the previous decoder's range check on every JSON
-// number, even inside a value later replaced by a duplicate key. Token walks
-// the original bytes without building an untyped tree. DynamoDB N values
-// are strings and never undergo floating-point conversion.
-func (item *publicItem) UnmarshalJSON(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	for {
-		_, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return errors.WithStack(err)
+func (a *itemAttribute) UnmarshalJSON(data []byte) error {
+	if hasBareJSONNumber(data) {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for {
+			_, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return errors.WithStack(err)
+			}
 		}
 	}
-	return errors.WithStack(json.Unmarshal(data, &item.attributes))
+	return errors.WithStack(a.RawMessage.UnmarshalJSON(data))
+}
+
+// DynamoDB represents numbers as strings. Only bare JSON numbers require
+// the decoder's float64 range check. The caller supplies valid JSON, so
+// skipping each escape pair suffices to track string boundaries.
+func hasBareJSONNumber(data []byte) bool {
+	quoted := false
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			quoted = !quoted
+		case '\\':
+			i++
+		default:
+			if !quoted && data[i] >= '0' && data[i] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // readRootJSONItem opens an item file within root (symlink-escape / FIFO /
 // hard-link safe, like readSchema) and decodes its public attribute map.
-func readRootJSONItem(root *os.Root, rel string) (map[string]json.RawMessage, error) {
+func readRootJSONItem(root *os.Root, rel string) (map[string]itemAttribute, error) {
 	linfo, err := root.Lstat(rel)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -223,11 +241,11 @@ func readRootJSONItem(root *os.Root, rel string) (map[string]json.RawMessage, er
 	}
 	defer func() { _ = f.Close() }()
 	// Retain only the last occurrence of each name before validating its type.
-	var public publicItem
+	var public map[string]itemAttribute
 	if err := decodeOneJSON(f, &public); err != nil {
 		return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "%s: %v", rel, err)
 	}
-	return public.attributes, nil
+	return public, nil
 }
 
 func isJSONFilename(name string) bool {
@@ -340,11 +358,11 @@ func marshalStoredDDBItem(item *pb.DynamoItem) ([]byte, error) {
 
 // publicToItem is the inverse of itemToPublic: it rebuilds a DynamoItem
 // proto from the decoded items/*.json attribute map.
-func publicToItem(public map[string]json.RawMessage) (*pb.DynamoItem, error) {
+func publicToItem(public map[string]itemAttribute) (*pb.DynamoItem, error) {
 	attrs := make(map[string]*pb.DynamoAttributeValue, len(public))
 	for name, raw := range public {
 		var attr publicAttribute
-		if err := json.Unmarshal(raw, &attr); err != nil {
+		if err := json.Unmarshal(raw.RawMessage, &attr); err != nil {
 			return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "attribute %q: %v", name, err)
 		}
 		av, err := publicToAttributeValue(attr)
