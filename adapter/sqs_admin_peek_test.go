@@ -906,20 +906,12 @@ func TestPreparePeekCursor_PartitionOutOfRange(t *testing.T) {
 	})
 }
 
-// loadFanoutCounter retrieves the per-queue receive fanout counter
-// the server's receive path uses for partition rotation. Returns the
-// counter or fails the test if it is absent / has an unexpected
-// type. Pulled into a helper so callers that read-then-compare the
-// counter value stay under the cyclop budget.
+// loadFanoutCounter fails if no receive has initialized this queue.
 func loadFanoutCounter(t *testing.T, node Node, queueName string) *atomic.Uint32 {
 	t.Helper()
-	v, ok := node.sqsServer.receiveFanoutCounters.Load(queueName)
+	counter, ok := node.sqsServer.receiveFanoutCounters.load(queueName)
 	if !ok {
 		t.Fatalf("fanout counter missing for queue %q (bump-on-first-page contract broken)", queueName)
-	}
-	counter, ok := v.(*atomic.Uint32)
-	if !ok || counter == nil {
-		t.Fatalf("fanout counter for %q has unexpected type %T (want *atomic.Uint32)", queueName, v)
 	}
 	return counter
 }

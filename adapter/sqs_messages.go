@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/bootjp/elastickv/kv"
@@ -1086,24 +1085,20 @@ func (s *SQSServer) nextReceiveFanoutStart(queueName string, partitions uint32) 
 	if partitions <= 1 {
 		return 0
 	}
-	v, ok := s.receiveFanoutCounters.Load(queueName)
-	if !ok {
-		v, _ = s.receiveFanoutCounters.LoadOrStore(queueName, &atomic.Uint32{})
-	}
-	counter, _ := v.(*atomic.Uint32)
+	counter := s.receiveFanoutCounters.getOrCreate(queueName)
 	return counter.Add(1) & (partitions - 1)
 }
 
 // dropReceiveFanoutCounter removes any per-queue fanout-rotation
 // counter for queueName. Mirrors throttle.invalidateQueueBuckets: called
 // from the same DeleteQueue and genuine-CreateQueue paths so the
-// sync.Map does not retain a counter for every queue name the
+// registry does not retain a counter for every queue name the
 // process has ever served. Without this, repeated create/delete of
 // unique queue names (multi-tenant or high-churn workloads) leaks
 // one entry per name for the lifetime of the process. No-op when
 // the queue never produced a partitioned receive (entry absent).
 func (s *SQSServer) dropReceiveFanoutCounter(queueName string) {
-	s.receiveFanoutCounters.Delete(queueName)
+	s.receiveFanoutCounters.drop(queueName)
 }
 
 // scanAndDeliverPartition pages the visibility index for one
