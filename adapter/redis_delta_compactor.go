@@ -93,6 +93,12 @@ type DeltaCompactor struct {
 // DeltaCompactorOption configures a DeltaCompactor.
 type DeltaCompactorOption func(*DeltaCompactor)
 
+// WithDeltaCompactorRequestAdmission protects background passes even when
+// the node runs without a Redis command server.
+func WithDeltaCompactorRequestAdmission(admit RequestAdmission) DeltaCompactorOption {
+	return func(c *DeltaCompactor) { c.requestAdmission = admit }
+}
+
 // WithDeltaCompactorMaxDeltaCount sets the soft threshold at which a key's
 // deltas are folded into its base metadata. Default: 64.
 func WithDeltaCompactorMaxDeltaCount(n int) DeltaCompactorOption {
