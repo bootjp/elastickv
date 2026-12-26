@@ -72,7 +72,7 @@ func TestGRPCReadTelemetryPointReads(t *testing.T) {
 
 func TestGRPCReadTelemetryExplicitGroupRequiresMatchingRoute(t *testing.T) {
 	coord := &grpcReadTelemetryCoordinator{routeGroup: 2}
-	srv := &GRPCServer{coordinator: coord}
+	srv := NewGRPCServer(nil, nil, func(s *GRPCServer) { s.coordinator = coord })
 
 	for _, groupID := range []uint64{1, 2} {
 		srv.observeGRPCPointRead(context.Background(), []byte("missing"), groupID)
