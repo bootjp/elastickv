@@ -160,7 +160,7 @@ func (r *RedisServer) pttl(conn redcon.Conn, cmd redcon.Command) {
 }
 
 func (r *RedisServer) writeTTL(conn redcon.Conn, key []byte, milliseconds bool) {
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), key)
 	if err != nil {
 		writeRedisError(conn, err)
 		return

@@ -1020,7 +1020,7 @@ func (r *RedisServer) zrange(conn redcon.Conn, cmd redcon.Command) {
 }
 
 func (r *RedisServer) zrangeRead(conn redcon.Conn, key []byte, start, stop int, opts zrangeOptions) {
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), key)
 	if err != nil {
 		writeRedisError(conn, err)
 		return

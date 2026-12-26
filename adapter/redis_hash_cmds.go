@@ -245,7 +245,7 @@ func (r *RedisServer) hget(conn redcon.Conn, cmd redcon.Command) {
 	}
 	key := cmd.Args[1]
 	field := cmd.Args[2]
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -381,7 +381,7 @@ func (r *RedisServer) hmget(conn redcon.Conn, cmd redcon.Command) {
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -622,7 +622,7 @@ func (r *RedisServer) hexists(conn redcon.Conn, cmd redcon.Command) {
 	}
 	key := cmd.Args[1]
 	field := cmd.Args[2]
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -703,7 +703,7 @@ func (r *RedisServer) hlen(conn redcon.Conn, cmd redcon.Command) {
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -995,7 +995,7 @@ func (r *RedisServer) hgetall(conn redcon.Conn, cmd redcon.Command) {
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return

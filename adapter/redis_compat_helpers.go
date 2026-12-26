@@ -552,7 +552,7 @@ func (r *RedisServer) applyTTLFilter(ctx context.Context, key []byte, readTS uin
 }
 
 func (r *RedisServer) keyType(ctx context.Context, key []byte) (redisValueType, error) {
-	readTS, err := r.snapshotReadTS(ctx)
+	readTS, err := r.leasedSnapshotReadTS(ctx, key)
 	if err != nil {
 		return redisTypeNone, err
 	}

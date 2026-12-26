@@ -1115,6 +1115,17 @@ func parseXReadRequest(args [][]byte) (xreadRequest, error) {
 }
 
 func (r *RedisServer) resolveXReadAfterIDs(ctx context.Context, req *xreadRequest) error {
+	var keys [][]byte
+	for i, afterID := range req.afterIDs {
+		if afterID == "$" {
+			keys = append(keys, req.keys[i])
+		}
+	}
+	if len(keys) > 0 {
+		if err := r.leaseRedisKeys(ctx, keys); err != nil {
+			return err
+		}
+	}
 	for i, afterID := range req.afterIDs {
 		if afterID != "$" {
 			continue
@@ -1183,6 +1194,9 @@ func (r *RedisServer) dollarIDFromState(ctx context.Context, key []byte, readTS 
 }
 
 func (r *RedisServer) xreadOnce(ctx context.Context, req xreadRequest) ([]xreadResult, error) {
+	if err := r.leaseRedisKeys(ctx, req.keys); err != nil {
+		return nil, err
+	}
 	// Each bounded read owns its snapshots; an idle BLOCK command must not
 	// retain earlier polling timestamps or pin unrelated MVCC history.
 	readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
@@ -1386,6 +1400,12 @@ func isXReadIterCtxError(err error) bool {
 	}
 }
 
+// A remote deadline on a live request is a read failure, not BLOCK expiry.
+// Call before the iteration's cancel function changes ctx.Err().
+func expiredXReadPoll(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && isXReadIterCtxError(err)
+}
+
 func (r *RedisServer) xreadFinalTypeCheck(conn redcon.Conn, req xreadRequest) bool {
 	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
 		redisFinalTypeCheckTimeout)
@@ -1397,7 +1417,7 @@ func (r *RedisServer) xreadFinalTypeCheck(conn redcon.Conn, req xreadRequest) bo
 		return false
 	}
 	if err != nil {
-		if isXReadIterCtxError(err) {
+		if expiredXReadPoll(ctx, err) {
 			return false
 		}
 		writeRedisError(conn, err)
@@ -1407,6 +1427,9 @@ func (r *RedisServer) xreadFinalTypeCheck(conn redcon.Conn, req xreadRequest) bo
 }
 
 func (r *RedisServer) xreadCheckTypes(ctx context.Context, req xreadRequest) error {
+	if err := r.leaseRedisKeys(ctx, req.keys); err != nil {
+		return err
+	}
 	for _, key := range req.keys {
 		r.observeBlockingRedisKeys(ctx, [][]byte{key})
 		readTS, err := r.snapshotReadTS(ctx)
@@ -1562,18 +1585,9 @@ func (r *RedisServer) xreadBusyPoll(conn redcon.Conn, req xreadRequest, deadline
 			conn.WriteError(errRedisHeavyCommandPoolFull.Error())
 			return
 		}
+		expired := expiredXReadPoll(iterCtx, err)
 		iterCancel()
-		// Per-iteration ctx hitting its deadline (or being cancelled by
-		// the upstream BLOCK timeout) is not a client-facing error — it
-		// just means this poll round did not see any new entries. Treat
-		// it as an empty iteration so the loop continues to the next
-		// round (or falls through to the null-on-deadline branch below).
-		// Without this, a tight BLOCK (e.g. BLOCK 10 against a busy /
-		// slow node) leaks the iteration ctx-deadline into a -ERR reply,
-		// which violates the Redis BLOCK-timeout contract (null on
-		// timeout). xreadOnce returns nil results on any error, so
-		// suppressing iter-ctx errors here is sound.
-		if err != nil && !isXReadIterCtxError(err) {
+		if err != nil && !expired {
 			writeRedisError(conn, err)
 			return
 		}
@@ -1598,7 +1612,7 @@ func (r *RedisServer) xlen(conn redcon.Conn, cmd redcon.Command) {
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -1722,7 +1736,7 @@ func (r *RedisServer) rangeStream(conn redcon.Conn, cmd redcon.Command, reverse 
 		return
 	}
 
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return

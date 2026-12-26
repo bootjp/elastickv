@@ -581,7 +581,7 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1:]...)
 	if err != nil {
 		writeRedisError(conn, err)
 		return

@@ -849,6 +849,10 @@ func (r *RedisServer) execLuaCompat(conn redcon.Conn, command string, args [][]b
 		redisDispatchTimeout)
 	defer cancel()
 
+	if err := r.leaseLuaCompatRead(ctx, command, args); err != nil {
+		writeRedisError(conn, err)
+		return
+	}
 	var reply luaReply
 	err := r.retryRedisWrite(ctx, func() error {
 		scriptCtx, err := newLuaScriptContext(ctx, r)
@@ -1027,7 +1031,7 @@ func (r *RedisServer) collectionCardinal(
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
