@@ -107,3 +107,38 @@ func TestBootstrapMarkerUpgradeRequiresOfflineOwnership(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raftbootstrap.MarkerV1, string(marker))
 }
+
+func TestBootstrapMarkerUpgradeRejectsNonProtectedMarkers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		marker string
+	}{
+		{name: "missing"},
+		{name: "unprotected", marker: "etcd\n"},
+		{name: "unprotected fenced", marker: raftbootstrap.MarkerLegacyFenced},
+		{name: "malformed", marker: "etcd+m1b+unknown\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, identity := markerUpgradeFixture(t)
+			path := filepath.Join(dir, raftbootstrap.MarkerFile)
+			if tc.marker == "" {
+				require.NoError(t, os.Remove(path))
+			} else {
+				require.NoError(t, os.WriteFile(path, []byte(tc.marker), 0o600))
+			}
+			for _, dryRun := range []bool{true, false} {
+				request := BootstrapMarkerUpgradeRequest{DataDir: dir, Identity: identity, MemberID: 7, DryRun: dryRun}
+				_, err := ExecuteBootstrapMarkerUpgrade(request)
+				require.ErrorIs(t, err, raftbootstrap.ErrInconsistent, "dry-run=%t", dryRun)
+				data, err := os.ReadFile(path)
+				if tc.marker == "" {
+					require.ErrorIs(t, err, os.ErrNotExist)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.marker, string(data))
+			}
+		})
+	}
+}
