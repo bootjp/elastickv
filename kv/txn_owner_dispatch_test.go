@@ -18,13 +18,17 @@ func (*ownerTestEngine) RequiresTxnOwners() bool { return true }
 
 type ownerTestParticipant struct {
 	*localApplyTransactional
-	after   func(*pb.Request) error
-	before  func(*pb.Request) error
-	entries []*pb.Request
+	after      func(*pb.Request) error
+	before     func(*pb.Request) error
+	entries    []*pb.Request
+	emptyPhase pb.Phase
 }
 
 func (p *ownerTestParticipant) Commit(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
 	for _, req := range reqs {
+		if p.emptyPhase != pb.Phase_NONE && req.Phase == p.emptyPhase {
+			return &TransactionResponse{}, nil
+		}
 		p.entries = append(p.entries, proto.CloneOf(req))
 		if p.before != nil {
 			if err := p.before(req); err != nil {
@@ -130,6 +134,23 @@ func TestTxnOwnerCrossCoordinator(t *testing.T) {
 	}
 }
 
+// The benchmark excludes the test participant's per-request recording,
+// but still acknowledges each applied phase with its own index.
+type benchmarkTxnParticipant struct {
+	*localApplyTransactional
+	index uint64
+}
+
+func (p *benchmarkTxnParticipant) Commit(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
+	response, err := p.localApplyTransactional.Commit(ctx, reqs)
+	if err != nil {
+		return nil, err
+	}
+	p.index++
+	response.CommitIndex = p.index
+	return response, nil
+}
+
 // BenchmarkTxnOwnerDispatch compares the uncontended coordinator and
 // in-memory FSM paths with two 64-byte writes and no network or Raft I/O.
 func BenchmarkTxnOwnerDispatch(b *testing.B) {
@@ -138,7 +159,7 @@ func BenchmarkTxnOwnerDispatch(b *testing.B) {
 			cluster := newOwnerTestCluster(b, false)
 			groups := cluster.shards()
 			for id, g := range groups {
-				g.Txn = cluster.groups[id].localApplyTransactional
+				g.Txn = &benchmarkTxnParticipant{localApplyTransactional: cluster.groups[id].localApplyTransactional}
 				if mode == "legacy" {
 					g.Engine = &recordingTSOEngine{state: raftengine.StateLeader}
 				}
@@ -174,5 +195,48 @@ func TestTxnOwnerMixedGroupsRejectedBeforePrepare(t *testing.T) {
 		for _, p := range cluster.groups {
 			require.Empty(t, p.entries)
 		}
+	}
+}
+
+func TestTxnOwnerRequiresIndexedAcknowledgement(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name               string
+		group              uint64
+		phase              pb.Phase
+		primary, secondary int
+	}{
+		{"primary prepare", 2, pb.Phase_PREPARE, 0, 0},
+		{"secondary prepare", 1, pb.Phase_PREPARE, 1, 0},
+		{"primary commit", 2, pb.Phase_COMMIT, 1, 1},
+		{"strict secondary commit", 1, pb.Phase_COMMIT, 2, 1},
+		{"primary abort", 2, pb.Phase_ABORT, 2, 1},
+		{"secondary abort", 1, pb.Phase_ABORT, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newOwnerTestCluster(t, false)
+			c.groups[tc.group].emptyPhase = tc.phase
+			if tc.phase == pb.Phase_ABORT {
+				c.groups[2].before = func(r *pb.Request) error {
+					if r.Phase == pb.Phase_COMMIT {
+						return store.NewWriteConflictError([]byte("z"))
+					}
+					return nil
+				}
+			}
+			request := ownerTestRequest("saved", 10, 30)
+			request.RequireAllParticipants = tc.phase == pb.Phase_COMMIT && tc.group == 1
+			if request.RequireAllParticipants {
+				c.engine = distribution.NewEngine()
+				applyComposed1Snapshot(t, c.engine, 7, []distribution.RouteDescriptor{
+					{RouteID: 1, Start: []byte("a"), End: []byte("m"), GroupID: 1},
+					{RouteID: 2, Start: []byte("m"), GroupID: 2},
+				})
+			}
+			_, err := c.coordinator().Dispatch(t.Context(), request)
+			require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+			require.Len(t, c.groups[2].entries, tc.primary)
+			require.Len(t, c.groups[1].entries, tc.secondary)
+		})
 	}
 }

@@ -97,6 +97,13 @@ scan and backup resolution, migration and cleanup. Verify versioned
 records in the backup audit and keep group-local evidence readers able
 to report the committed timestamp.
 
+For each owned phase, a successful response must carry a positive
+Raft commit index. An empty response leaves the phase unconfirmed.
+A primary PREPARE or COMMIT without an index cannot advance the
+coordinator to the secondary phase. Strict callers require an indexed
+secondary commit as well. The existing best-effort path can return
+the confirmed primary decision while resolution completes.
+
 Coordinator cleanup sends an owner-matched primary ABORT first. Only
 a positive primary rollback acknowledgement permits secondary ABORT.
 On a lost rollback reply or failed primary cleanup, stop and retain

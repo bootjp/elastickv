@@ -125,14 +125,15 @@ func abortOwnedPrimary(ctx context.Context, tx Transactional, reqs []*pb.Request
 	if abort == nil {
 		return nil, errors.WithStack(ErrTxnInvalidMeta)
 	}
-	return submitTxnResolution(ctx, tx, abort)
+	return submitTxnPhase(ctx, tx, abort)
 }
 
-// An absent acknowledgement cannot establish rollback. Preserve the
-// historical response convention of legacy resolution providers.
-func submitTxnResolution(ctx context.Context, tx Transactional, req *pb.Request) (*TransactionResponse, error) {
+// Only a positive Raft index acknowledges an owned phase. In particular,
+// an empty primary reply cannot authorize a secondary PREPARE or ABORT.
+// Legacy providers keep their historical response convention.
+func submitTxnPhase(ctx context.Context, tx Transactional, req *pb.Request) (*TransactionResponse, error) {
 	response, err := tx.Commit(ctx, []*pb.Request{req})
-	if err == nil && response == nil && HasTxnOwnerMeta(req) {
+	if err == nil && HasTxnOwnerMeta(req) && (response == nil || response.CommitIndex == 0) {
 		return nil, errors.WithStack(ErrTransactionOutcomeUnknown)
 	}
 	return response, errors.WithStack(err)

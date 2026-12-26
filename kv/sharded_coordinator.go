@@ -2283,7 +2283,7 @@ func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, plan *multiShardTx
 			cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 			return nil, !cleaned, err
 		}
-		response, err := g.Txn.Commit(ctx, []*pb.Request{requests[gid]})
+		response, err := submitTxnPhase(ctx, g.Txn, requests[gid])
 		if err == nil && response == nil {
 			err = ErrTransactionOutcomeUnknown
 		}
@@ -2330,7 +2330,7 @@ func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, plan *multiSh
 		WriteFenceBypassKeys: plan.bypassKeysByGroup[primaryGid],
 	}
 
-	r, err := g.Txn.Commit(ctx, []*pb.Request{req})
+	r, err := submitTxnPhase(ctx, g.Txn, req)
 	if err != nil {
 		return primaryGid, 0, errors.WithStack(err)
 	}
@@ -2427,11 +2427,11 @@ func commitSecondaryWithRetry(ctx context.Context, g *ShardGroup, req *pb.Reques
 	}
 	var lastErr error
 	for attempt := range txnSecondaryCommitRetryAttempts {
-		resp, err := g.Txn.Commit(ctx, []*pb.Request{req})
+		resp, err := submitTxnPhase(ctx, g.Txn, req)
 		if err == nil {
 			return resp, nil
 		}
-		if preserveOutcomes && errors.Is(err, ErrTransactionOutcomeUnknown) {
+		if (preserveOutcomes || HasTxnOwnerMeta(req)) && errors.Is(err, ErrTransactionOutcomeUnknown) {
 			return nil, errors.WithStack(err)
 		}
 		lastErr = err
@@ -2480,7 +2480,7 @@ func (c *ShardedCoordinator) abortPreparedGroup(ctx context.Context, startTS uin
 		Ts:        startTS,
 		Mutations: append([]*pb.Mutation{meta}, pg.keys...),
 	}
-	response, err := g.Txn.Commit(ctx, []*pb.Request{req})
+	response, err := submitTxnPhase(ctx, g.Txn, req)
 	if err == nil && response == nil {
 		err = ErrTransactionOutcomeUnknown
 	}
