@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -387,10 +388,10 @@ func decodeCollectionAV(typ string, val json.RawMessage) (*pb.DynamoAttributeVal
 		av, err := decodeAVBinarySet(val)
 		return av, true, err
 	case "L":
-		av, err := decodeAVList(val)
+		av, err := decodeAVList(json.NewDecoder(bytes.NewReader(val)))
 		return av, true, err
 	case "M":
-		av, err := decodeAVMap(val)
+		av, err := decodeAVMap(json.NewDecoder(bytes.NewReader(val)))
 		return av, true, err
 	}
 	return nil, false, nil
@@ -475,34 +476,106 @@ func decodeAVBinarySet(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_Bs{Bs: &pb.DynamoBinarySet{Values: out}}}, nil
 }
 
-func decodeAVList(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
-	arr, ok := decodeAttributePayload[[]publicAttribute](v)
-	if !ok {
-		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "L value is not an array")
+// The outer item decoder has already validated JSON syntax and depth.
+// Walk nested containers on one stream so only leaves are copied, regardless
+// of the number of enclosing lists and maps.
+func expectAttributeDelimiter(dec *json.Decoder, want json.Delim) error {
+	token, err := dec.Token()
+	if err != nil || token != want {
+		return errors.Wrapf(ErrDDBEncodeInvalidItem, "expected %q", want)
 	}
-	out := make([]*pb.DynamoAttributeValue, 0, len(arr))
-	for _, e := range arr {
-		child, err := publicToAttributeValue(e)
+	return nil
+}
+
+func attributeKey(dec *json.Decoder) (string, error) {
+	token, err := dec.Token()
+	key, ok := token.(string)
+	if err != nil || !ok {
+		return "", errors.Wrap(ErrDDBEncodeInvalidItem, "expected attribute key")
+	}
+	return key, nil
+}
+
+func decodeNestedAttribute(dec *json.Decoder) (*pb.DynamoAttributeValue, error) {
+	if err := expectAttributeDelimiter(dec, '{'); err != nil {
+		return nil, err
+	}
+	typ, err := attributeKey(dec)
+	if err != nil {
+		return nil, err
+	}
+	child, err := decodeNestedPayload(dec, typ)
+	if err != nil {
+		return nil, err
+	}
+	// Match encoding/json map decoding when the same tag occurs twice.
+	for dec.More() {
+		key, keyErr := attributeKey(dec)
+		if keyErr != nil || key != typ {
+			return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "attribute has multiple type keys")
+		}
+		child, err = decodeNestedPayload(dec, typ)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := expectAttributeDelimiter(dec, '}'); err != nil {
+		return nil, err
+	}
+	return child, nil
+}
+
+func decodeNestedPayload(dec *json.Decoder, typ string) (*pb.DynamoAttributeValue, error) {
+	switch typ {
+	case "L":
+		return decodeAVList(dec)
+	case "M":
+		return decodeAVMap(dec)
+	default:
+		var leaf json.RawMessage
+		if err := dec.Decode(&leaf); err != nil {
+			return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "invalid attribute payload")
+		}
+		return decodePublicAV(typ, leaf)
+	}
+}
+
+func decodeAVList(dec *json.Decoder) (*pb.DynamoAttributeValue, error) {
+	if err := expectAttributeDelimiter(dec, '['); err != nil {
+		return nil, err
+	}
+	out := make([]*pb.DynamoAttributeValue, 0)
+	for dec.More() {
+		child, err := decodeNestedAttribute(dec)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, child)
 	}
+	if err := expectAttributeDelimiter(dec, ']'); err != nil {
+		return nil, err
+	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_L{L: &pb.DynamoAttributeValueList{Values: out}}}, nil
 }
 
-func decodeAVMap(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
-	m, ok := decodeAttributePayload[map[string]publicAttribute](v)
-	if !ok {
-		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "M value is not an object")
+func decodeAVMap(dec *json.Decoder) (*pb.DynamoAttributeValue, error) {
+	if err := expectAttributeDelimiter(dec, '{'); err != nil {
+		return nil, err
 	}
-	out := make(map[string]*pb.DynamoAttributeValue, len(m))
-	for name, child := range m {
-		av, err := publicToAttributeValue(child)
+	out := make(map[string]*pb.DynamoAttributeValue)
+	for dec.More() {
+		name, err := attributeKey(dec)
+		if err != nil {
+			return nil, err
+		}
+		av, err := decodeNestedAttribute(dec)
 		if err != nil {
 			return nil, errors.Wrapf(err, "M[%q]", name)
 		}
 		out[name] = av
+	}
+	if err := expectAttributeDelimiter(dec, '}'); err != nil {
+		return nil, err
 	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_M{M: &pb.DynamoAttributeValueMap{Values: out}}}, nil
 }
