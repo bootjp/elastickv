@@ -25,9 +25,27 @@ func baselineSameConfState(a, b *raftpb.ConfState) bool {
 
 func selectBaselineSnapshot(dir string, image *baselineWALImage) (*raftpb.Snapshot, error) {
 	selected := &raftpb.Snapshot{}
+	err := walkBaselineSnapshots(dir, image, func(_ string, candidate *raftpb.Snapshot, matches bool) error {
+		if matches && candidate.GetMetadata().GetIndex() > selected.GetMetadata().GetIndex() {
+			selected = candidate
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
+		return nil, err
+	}
+	return selected, nil
+}
+
+// walkBaselineSnapshots visits each decoded file in lexical filename order.
+// A visitor can cross-check the actual name before discarding a candidate.
+func walkBaselineSnapshots(dir string, image *baselineWALImage, visit func(string, *raftpb.Snapshot, bool) error) error {
 	files, err := os.ReadDir(filepath.Join(dir, snapDirName))
 	if err != nil && !os.IsNotExist(err) {
-		return nil, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
 	for _, file := range files {
 		if !strings.HasSuffix(file.Name(), ".snap") {
@@ -36,16 +54,13 @@ func selectBaselineSnapshot(dir string, image *baselineWALImage) (*raftpb.Snapsh
 		path := filepath.Join(dir, snapDirName, file.Name())
 		candidate, matches, err := readBaselineSnapshotCandidate(path, image)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if matches && candidate.GetMetadata().GetIndex() > selected.GetMetadata().GetIndex() {
-			selected = candidate
+		if err := visit(file.Name(), candidate, matches); err != nil {
+			return err
 		}
 	}
-	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
-		return nil, err
-	}
-	return selected, nil
+	return nil
 }
 
 func readBaselineSnapshotCandidate(path string, image *baselineWALImage) (*raftpb.Snapshot, bool, error) {

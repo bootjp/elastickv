@@ -133,3 +133,70 @@ func TestMVCCInventorySnapshotMarker(t *testing.T) {
 		})
 	}
 }
+
+func TestMVCCInventoryLatestMarkerEvidence(t *testing.T) {
+	for _, tc := range []string{"payload", "malformed peers", "latest membership"} {
+		t.Run(tc, func(t *testing.T) {
+			o, _ := offlineBaselineFixture(t, true)
+			image, err := readActiveMVCCWAL(filepath.Join(o.DataDir, walDirName), "")
+			require.NoError(t, err)
+			snapshot, err := selectBaselineSnapshot(o.DataDir, image)
+			require.NoError(t, err)
+			marker := proto.CloneOf(image.snapshots[len(image.snapshots)-1])
+			image.snapshots = append(image.snapshots, marker)
+			if tc == "latest membership" {
+				marker.ConfState = &raftpb.ConfState{Voters: []uint64{9}}
+			} else {
+				peers := []Peer{{NodeID: 7, ID: "n7", Address: "127.0.0.1:7007", Suffrage: SuffrageVoter}}
+				require.NoError(t, addWALSnapshotPeers(marker, snapshot, peers))
+				_, err = inspectWALGeneration(t.Context(), image, snapshot, [32]byte{})
+				require.NoError(t, err)
+				if tc == "payload" {
+					snapshot.Data = []byte("different payload at the same index")
+				} else {
+					require.NoError(t, addWALSnapshotPeers(marker, snapshot, peers))
+				}
+			}
+			_, err = inspectWALGeneration(t.Context(), image, snapshot, [32]byte{})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestMVCCInventorySnapshotSelectionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		term           uint64
+		marked, reject bool
+	}{
+		{"older snapshot", 3, true, false},
+		{"unmarked snapshot", 5, false, false},
+		{"conflicting order", 5, true, true},
+		{"zero term", 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _ := offlineBaselineFixture(t, true)
+			image, err := readActiveMVCCWAL(filepath.Join(o.DataDir, walDirName), "")
+			require.NoError(t, err)
+			older := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(2), Term: proto.Uint64(tc.term), ConfState: &raftpb.ConfState{Voters: []uint64{7}},
+			}, Data: []byte("older")}
+			require.NoError(t, snap.New(zap.NewNop(), filepath.Join(o.DataDir, snapDirName)).SaveSnap(older))
+			if tc.marked {
+				image.snapshots = append(image.snapshots, raftSnapshotMarker(older))
+			}
+			// The preexisting bootstrap reader continues selecting the largest index.
+			baseline, err := selectBaselineSnapshot(o.DataDir, image)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), baseline.GetMetadata().GetIndex())
+			selected, err := selectInventorySnapshot(o.DataDir, image)
+			if tc.reject {
+				require.Error(t, err)
+				require.Nil(t, selected)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, proto.Equal(baseline, selected))
+		})
+	}
+}

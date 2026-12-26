@@ -302,3 +302,22 @@ func TestMVCCInventoryUnknownFileState(t *testing.T) {
 		})
 	}
 }
+
+func TestMVCCInventoryRejectsSnapshotAlias(t *testing.T) {
+	dir := inventoryFixture(t, 2, "EKVPBBL2")
+	folder := filepath.Join(dir, "snap")
+	canonical := filepath.Join(folder, "0000000000000003-0000000000000002.snap")
+	alias := filepath.Join(folder, "0000000000000001-0000000000000001.snap")
+	data, err := os.ReadFile(canonical)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(alias, data, 0o600))
+	// Keep the embedded metadata and both outer checksums valid. Startup
+	// examines the higher filename first, and would see a legacy image.
+	snapshot, err := snap.Read(zap.NewNop(), canonical)
+	require.NoError(t, err)
+	copy(snapshot.Data, "EKVPBBL1")
+	require.NoError(t, snap.New(zap.NewNop(), folder).SaveSnap(snapshot))
+	report := inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "invalid_raft_generation")
+	require.Nil(t, report.WAL)
+}

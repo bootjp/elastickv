@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
@@ -70,14 +71,9 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 }
 
 func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64) (string, error)) (*OfflineMVCCWAL, error) {
-	snapshot, err := selectBaselineSnapshot(dir, image)
+	snapshot, err := selectInventorySnapshot(dir, image)
 	if err != nil {
 		return nil, err
-	}
-	if snapshot.GetMetadata().GetIndex() != 0 {
-		if err := baselineRegularFile(filepath.Join(dir, snapDirName, raftSnapshotFileName(snapshot))); err != nil {
-			return nil, err
-		}
 	}
 	format := "none"
 	base, err := digestMVCCWALBaseWithProbe(ctx, dir, image.metadata, snapshot, func(payload io.Reader) error {
@@ -103,13 +99,41 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 	return result, nil
 }
 
+// The native loader consults the last matching filename first. Require
+// that order to agree with the highest WAL-backed index used by offline
+// recovery. A second filename for a valid body must not mask another cut.
+func selectInventorySnapshot(dir string, image *baselineWALImage) (*raftpb.Snapshot, error) {
+	selected := &raftpb.Snapshot{}
+	err := walkBaselineSnapshots(dir, image, func(name string, candidate *raftpb.Snapshot, matches bool) error {
+		meta := candidate.GetMetadata()
+		if meta.GetTerm() == 0 || meta.GetIndex() == 0 || name != raftSnapshotFileName(candidate) {
+			return errors.New("snapshot filename and metadata disagree")
+		}
+		if !matches {
+			return nil
+		}
+		if meta.GetIndex() <= selected.GetMetadata().GetIndex() {
+			return errors.New("ambiguous snapshot selection order")
+		}
+		selected = candidate
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
+		return nil, err
+	}
+	return selected, nil
+}
+
 func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot *raftpb.Snapshot, base [32]byte) (*OfflineMVCCWAL, error) {
 	commit := image.hardState.GetCommit()
 	if commit == 0 || commit == math.MaxUint64 || snapshot.GetMetadata().GetIndex() > commit {
 		return nil, errors.New("invalid stopped WAL commit")
 	}
 	meta := snapshot.GetMetadata()
-	if err := validateInventoryMarker(image, meta); err != nil {
+	if err := validateInventoryMarker(image, snapshot); err != nil {
 		return nil, err
 	}
 	hash, _, err := boundaryFromWALImage(ctx, image, meta.GetIndex(), meta.GetTerm(), base, mvccWALCommittedHash{})
@@ -167,7 +191,8 @@ func pendingInventorySnapshot(folder, name string) bool {
 	}
 }
 
-func validateInventoryMarker(image *baselineWALImage, meta *raftpb.SnapshotMetadata) error {
+func validateInventoryMarker(image *baselineWALImage, snapshot *raftpb.Snapshot) error {
+	meta := snapshot.GetMetadata()
 	index, term := meta.GetIndex(), meta.GetTerm()
 	if index == 0 {
 		return nil
@@ -182,13 +207,27 @@ func validateInventoryMarker(image *baselineWALImage, meta *raftpb.SnapshotMetad
 	// does, and check the route and enrollment fences before reporting it.
 	for _, marker := range slices.Backward(image.snapshots) {
 		if marker.GetIndex() == index && marker.GetTerm() == term {
-			if _, err := readSnapshotAddressUpdates(meta); err != nil {
-				return err
-			}
-			return validateWALSnapshotAddressUpdates(marker, meta)
+			return validateInventorySnapshotEvidence(marker, snapshot)
 		}
 	}
 	return errors.New("snapshot marker missing")
+}
+
+func validateInventorySnapshotEvidence(marker *walpb.Snapshot, snapshot *raftpb.Snapshot) error {
+	meta := snapshot.GetMetadata()
+	if marker.ConfState != nil && !baselineSameConfState(marker.ConfState, meta.GetConfState()) {
+		return errors.New("latest WAL marker and snapshot membership differ")
+	}
+	if _, err := readSnapshotAddressUpdates(meta); err != nil {
+		return err
+	}
+	if err := validateWALSnapshotAddressUpdates(marker, meta); err != nil {
+		return err
+	}
+	// Received snapshots can bind the payload digest in the peer extension.
+	// Use the startup decoder only for validation. Membership comes from Raft.
+	_, err := readWALSnapshotPeers(marker, snapshot)
+	return err
 }
 
 // If the prefix was compacted and no committed change follows the
