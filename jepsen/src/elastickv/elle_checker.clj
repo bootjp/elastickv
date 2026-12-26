@@ -71,16 +71,29 @@
             token values :when (contains? rejected [k token])]
         {:index (:index op) :key k :token token}))))
 
+(defn- unobserved-exec-outcome? [op]
+  ;; Every slot has an unknown outcome and no reply was observed.
+  ;; Archived histories can carry the older generic :redis label.
+  (let [errors (:exec-errors op)]
+    (and (= :info (:type op))
+         (empty? (:exec-observations op))
+         (seq errors)
+         (= (count (:value op)) (count errors))
+         (every? #(contains? #{:outcome-unknown :redis} (:error %)) errors)
+         (not (:exec-arity op))
+         (not (:invalid-exec-slots op)))))
+
 (defn check-exec-replies [result history]
   (let [reads (rejected-append-reads history)
         errors (filter #(or (:exec-arity %) (:invalid-exec-slots %)) history)
         partial (filter #(contains? % :exec-observations) history)
-        lengths? (and (empty? partial) (some :exec-lengths history))
-        lengths (when lengths? (conditions/append-witness history))]
+        lengths? (and (every? unobserved-exec-outcome? partial) (some :exec-lengths history))
+        lengths (when lengths? (conditions/append-witness history))
+        unresolved-partial (when-not (boolean? lengths) partial)]
     (cond-> result
       lengths? (assoc :exec-lengths {:valid? lengths}
                       :valid? (checker/merge-valid [(:valid? result) lengths]))
-      (seq partial) (assoc :partial-exec-replies (mapv #(select-keys % [:index :process :exec-observations :exec-errors]) partial)
+      (seq unresolved-partial) (assoc :partial-exec-replies (mapv #(select-keys % [:index :process :exec-observations :exec-errors]) unresolved-partial)
                            :valid? (checker/merge-valid [(:valid? result) :unknown]))
       (seq reads) (assoc :valid? false :rejected-append-reads (vec reads))
       (seq errors) (assoc :valid? false :invalid-exec-replies
