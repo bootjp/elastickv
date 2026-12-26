@@ -91,7 +91,7 @@ func TestDynamoReceiptPeerSessionDecoder(t *testing.T) {
 	t.Parallel()
 	raw := peerDecoderWire(t, raftpb.MsgApp, 1, 2)
 	learner := func(uint64) bool { return false }
-	m, err := peerDecodeRoute(7, receiptWireTest(7, raw), learner)
+	m, err := peerDecodeRoute(7, receiptWireTest(7, raw), false, learner)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), m.From)
 	for _, msg := range [][]byte{
@@ -100,7 +100,7 @@ func TestDynamoReceiptPeerSessionDecoder(t *testing.T) {
 		receiptWireTest(7, append(raw, raw...)),
 		receiptWireTest(7, nil),
 	} {
-		_, err = peerDecodeRoute(7, msg, learner)
+		_, err = peerDecodeRoute(7, msg, false, learner)
 		require.Error(t, err)
 	}
 }

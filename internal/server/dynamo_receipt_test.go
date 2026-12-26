@@ -9,6 +9,7 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -48,22 +49,17 @@ func TestDynamoReceiptCapabilityBoundToGroupAndMember(t *testing.T) {
 	required := receiptTestEngine{required: true}
 	ctx := t.Context()
 	id := raftengine.DeriveNodeID("n1")
-	on := receiptDistributionServer(dist, required, 7, "n1")
-	resp, err := on.GetSplitMigrationCapability(ctx, &pb.GetSplitMigrationCapabilityRequest{})
-	require.NoError(t, err)
-	require.False(t, resp.MigrationCapable)
-	require.Contains(t, resp.Capabilities, adapter.TxnAttemptCapabilityV1)
-	address := startSplitMigrationCapabilityTestServer(t, resp)
+	auth := withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, required, 7, "n1")
+	address := startDistributionTestServer(t, dist, raftGRPCServerOptions(auth)...)
 	require.NoError(t, adapter.ProbeDynamoReceiptPeer(ctx, address, 7, id))
 	require.Error(t, adapter.ProbeDynamoReceiptPeer(ctx, address, 8, id))
 	require.Error(t, adapter.ProbeDynamoReceiptPeer(ctx, address, 7, id+1))
-	for _, srv := range []pb.DistributionServer{
-		receiptDistributionServer(dist, receiptTestEngine{}, 7, "n1"),
-		receiptDistributionServer(dist, required, 0, "n1"),
+	for _, legacy := range []nodeauth.AdminGRPCInterceptors{
+		withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, receiptTestEngine{}, 7, "n1"),
+		withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, required, 0, "n1"),
+		withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, required, 7, ""),
 	} {
-		legacy, err := srv.GetSplitMigrationCapability(ctx, &pb.GetSplitMigrationCapabilityRequest{})
-		require.NoError(t, err)
-		require.Equal(t, []string{adapter.TxnAttemptCapabilityV1}, legacy.Capabilities)
+		require.Empty(t, legacy.Unary)
 	}
 }
 
@@ -84,12 +80,19 @@ func TestDynamoReceiptPreJoinCapabilities(t *testing.T) {
 	request := &pb.GetSplitMigrationCapabilityRequest{}
 	gate := &clusterbootstrap.StartupPublicKVGate{Joining: true}
 	for _, required := range []bool{false, true} {
-		peer := receiptDistributionServer(nil, receiptTestEngine{required: required}, 7, "n1")
-		info := &grpc.UnaryServerInfo{Server: peer, FullMethod: pb.Distribution_GetSplitMigrationCapability_FullMethodName}
-		plain := &clusterbootstrap.StartupPublicKVGate{}
-		_, err := plain.UnaryInterceptor(ctx, request, info, fail)
+		dist := adapter.NewDistributionServer(distribution.NewEngine(), nil)
+		info := &grpc.UnaryServerInfo{Server: dist, FullMethod: pb.Distribution_GetSplitMigrationCapability_FullMethodName}
+		auth := withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, receiptTestEngine{required: required}, 7, "n1")
+		probe := func(g *clusterbootstrap.StartupPublicKVGate) (any, error) {
+			handler := func(ctx context.Context, req any) (any, error) { return g.UnaryInterceptor(ctx, req, info, fail) }
+			if len(auth.Unary) == 0 {
+				return handler(ctx, request)
+			}
+			return auth.Unary[0](ctx, request, info, handler)
+		}
+		_, err := probe(&clusterbootstrap.StartupPublicKVGate{})
 		require.Equal(t, codes.Unavailable, status.Code(err))
-		result, err := gate.UnaryInterceptor(ctx, request, info, fail)
+		result, err := probe(gate)
 		require.NoError(t, err)
 		resp, ok := result.(*pb.GetSplitMigrationCapabilityResponse)
 		require.True(t, ok)
@@ -103,6 +106,39 @@ func TestDynamoReceiptPreJoinCapabilities(t *testing.T) {
 			info.FullMethod = method
 			_, err := gate.UnaryInterceptor(ctx, nil, info, fail)
 			require.Equal(t, codes.Unavailable, status.Code(err))
+		}
+	}
+}
+
+func TestDynamoReceiptKeepsCatalogServer(t *testing.T) {
+	t.Parallel()
+	dist := adapter.NewDistributionServer(distribution.NewEngine(), nil)
+	id := raftengine.DeriveNodeID("n1")
+	for _, required := range []bool{false, true} {
+		seen := make(chan any, 1)
+		gate := &clusterbootstrap.StartupPublicKVGate{Joining: true}
+		check := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+			select {
+			case seen <- info.Server:
+			default:
+			}
+			return gate.UnaryInterceptor(ctx, req, info, next)
+		}
+		original := nodeauth.AdminGRPCInterceptors{Unary: []grpc.UnaryServerInterceptor{check}}
+		auth := withReceiptCapabilities(original, receiptTestEngine{required: required}, 7, "n1")
+		require.Len(t, original.Unary, 1)
+		address := startDistributionTestServer(t, dist, raftGRPCServerOptions(auth)...)
+		err := adapter.ProbeDynamoReceiptPeer(t.Context(), address, 7, id)
+		if required {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+		select {
+		case server := <-seen:
+			require.Same(t, dist, server, "protected split gates require the original concrete server")
+		default:
+			t.Fatal("startup gate did not run")
 		}
 	}
 }

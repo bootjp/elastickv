@@ -503,7 +503,7 @@ func (r GenerationReader) liveRows(sc *raftEntryScope, scan pebbleScanOptions) (
 func (s *v4Staging) includesLiveScanKey(key []byte) (bool, error) {
 	// Receipt keys have no directly routable primary. Transaction resolution
 	// reads them separately. Export still requires primary mapping.
-	if bytes.HasPrefix(key, []byte(v4AttemptReceiptPrefix)) {
+	if isTxnAttemptReceipt(key) {
 		return false, nil
 	}
 	return s.includesLiveKey(key)

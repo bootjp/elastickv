@@ -159,7 +159,8 @@ func startRaftServers(
 	)
 	catalogGroup, _ := distribution.CatalogGroupID(routeEngine)
 	for _, rt := range runtimes {
-		gs := newRaftRuntimeServer(ctx, rt, runtimes, catalogGroup, adminGRPCOpts)
+		auth := withReceiptCapabilities(adminGRPCOpts, clusterbootstrap.RuntimeCore(rt).SnapshotEngine(), rt.Spec.ID, raftID)
+		gs := newRaftRuntimeServer(ctx, rt, runtimes, catalogGroup, auth)
 		trx := forwardTransactionForGroup(rt, shardGroups, observerForGroup(proposalObserverForGroup, rt.Spec.ID))
 		grpcSvc := adapter.NewGRPCServer(shardStore, coordinate, adapter.WithGRPCActiveTimestampTracker(readTracker))
 		pb.RegisterRawKVServer(gs, grpcSvc)
@@ -200,7 +201,7 @@ func startRaftServers(
 				adapter.WithInternalMVCCLearnerCompletion(rt.StateMachine),
 			)...,
 		))
-		pb.RegisterDistributionServer(gs, receiptDistributionServer(distServer, clusterbootstrap.RuntimeCore(rt).SnapshotEngine(), rt.Spec.ID, raftID))
+		pb.RegisterDistributionServer(gs, distServer)
 		registerAdminServerIfPresent(gs, adminServer)
 		registerLegacyRedisFenceGC(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token)
 		registerRedisTxnCleanup(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token, coordinate)

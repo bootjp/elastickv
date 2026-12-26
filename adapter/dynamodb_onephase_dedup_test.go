@@ -374,29 +374,23 @@ func TestItemWriteDedup_TxnLockedOnReuseAdvancesProbe(t *testing.T) {
 	require.Equal(t, 0, coord.probeNoOps, "no attempt landed before the final apply; the probe must miss")
 }
 
-// TestItemWriteDedup_NonLeaderFallsBackToLegacy pins the leader-only guard:
-// with the gate ON but this node NOT the leader, the dedup
-// path is skipped so a non-leader never mints the commit_ts used as the dedup
-// identity (which could collide across frontends and lose an update). The legacy
-// recompute path runs instead — identical to gate-off — so no prev_commit_ts is
-// emitted and the probe never fires.
-func TestItemWriteDedup_NonLeaderFallsBackToLegacy(t *testing.T) {
+// A follower can forward a legacy write once. A raw conflict after a
+// successful append must not authorize reading and appending again.
+func TestItemWriteDedup_NonLeaderDoesNotReplanAmbiguousWrite(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	st := store.NewMVCCStore()
-	coord := newDedupTestCoordinator(st, 1, true) // dispatch 1 lands then errors
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	coord := newDedupTestCoordinator(st, 1, true)
 	coord.leaderSet = true
-	coord.leader = false // this node is NOT the leader
+	coord.leader = false
 	schema, server := newDedupItemWriteServer(st, coord, true)
 	seedDedupItem(t, st, schema, "1", "2")
-
-	plan, err := server.updateItemWithRetry(ctx, appendListInput())
-	require.NoError(t, err)
-	require.NotNil(t, plan)
-
-	require.Equal(t, 0, coord.probeNoOps, "non-leader must not emit prev_commit_ts / use the dedup probe")
-	require.Equal(t, []string{"1", "2", "3", "3"}, readListValues(t, server, schema),
-		"non-leader falls back to the legacy recompute path (leader allocates commit_ts via redirect)")
+	plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Nil(t, plan)
+	require.Equal(t, 1, coord.dispatches)
+	require.Zero(t, coord.probeNoOps)
+	require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, schema))
 }
 
 func TestItemWriteDedup_DefaultOn(t *testing.T) {

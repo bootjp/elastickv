@@ -129,33 +129,18 @@ func (d *DynamoDBServer) retryItemWriteWithGeneration(
 	exhaustedMessage string,
 	prepare func(readTS uint64) (*itemWritePlan, error),
 ) (*itemWritePlan, error) {
-	// Option-2 one-phase dedup (default on, with an explicit rollback switch):
-	// on a retryable write error, reuse the failed attempt's write set under a
-	// fresh commit_ts + prev_commit_ts so the FSM no-ops a commit that already
-	// landed under leadership churn, instead of re-reading and re-appending (the
-	// :duplicate-elements anomaly). See
-	// docs/design/2026_06_03_implemented_dynamodb_onephase_dedup.md.
-	//
-	// Leader-only (codex P1, PR #920): the dedup path allocates commit_ts from
-	// the LOCAL HLC and carries it as prev_commit_ts, so that timestamp MUST be
-	// leader-issued to stay globally unique — otherwise two frontends could mint
-	// the same commit_ts in one millisecond and the exact-ts probe would dedup
-	// against the wrong writer's version, losing an update. On the leader the
-	// single HLC issues monotonic unique values, and NextFenced's physical-ceiling
-	// fence keeps a deposed leader's window disjoint from its successor's. A
-	// non-leader (reachable only when no leaderMap HTTP proxy forwards follower
-	// ingress) falls back to the legacy path, where Coordinator.Dispatch redirects
-	// to the leader and the LEADER allocates commit_ts — never this follower's HLC.
-	if d.onePhaseTxnDedup && d.coordinator.IsLeader() {
+	// Decide ownership for the prepared item, even on a follower. Only the
+	// owning leader may issue a reusable timestamp. A remote owner receives
+	// a single forwarded write and an ambiguous result must stop replanning.
+	if d.onePhaseTxnDedup {
 		return d.retryItemWriteWithGenerationDedup(ctx, tableName, attrs, exhaustedMessage, prepare)
 	}
 	return d.retryItemWriteWithGenerationLegacy(ctx, tableName, attrs, exhaustedMessage, prepare)
 }
 
 // retryItemWriteWithGenerationLegacy is the pre-dedup retry loop: it recomputes
-// the write set from a fresh read on every retryable error. It is the active
-// path whenever dedup is explicitly off or this node is not the leader, so it
-// stays byte-identical to the pre-feature behavior.
+// the write set from a fresh read on every retryable error. Only an
+// explicit opt-out uses this path.
 func (d *DynamoDBServer) retryItemWriteWithGenerationLegacy(
 	ctx context.Context,
 	tableName string,
@@ -296,7 +281,7 @@ func (d *DynamoDBServer) retryItemWriteWithGenerationDedup(
 }
 
 // itemWriteFirstAttempt runs the recompute branch of the dedup loop: a fresh
-// read snapshot, a locally-allocated commit_ts, and a dispatch. On a retryable
+// read snapshot, an owner check, and a dispatch. On a retryable
 // write error it returns a reusableItemWrite so the next iteration reuses this
 // write set. Return shapes match itemWriteReuseAttempt (see
 // retryItemWriteWithGenerationDedup).
@@ -579,6 +564,10 @@ func validatePutItemAdminPathKey(in putItemInput, schema *dynamoTableSchema) err
 
 func (d *DynamoDBServer) commitItemWrite(ctx context.Context, readTimestamp kv.ReadTimestamp, req *kv.OperationGroup[kv.OP]) error {
 	dispatchCtx := readTimestamp.WithDispatchVoucher(ctx)
+	if req.CommitTS == 0 {
+		_, err := kv.DispatchWithLeaderIssuedCommitTS(dispatchCtx, d.coordinator, req)
+		return normalizeDynamoWriteDispatchError(err)
+	}
 	_, err := d.dispatchWriteWithReadTimestamp(dispatchCtx, req)
 	if err != nil {
 		return errors.WithStack(err)

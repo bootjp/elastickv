@@ -352,3 +352,18 @@ func TestBootstrapBaselineProbePropagatesIteratorIOFailures(t *testing.T) {
 		require.ErrorIs(t, reader.scan(t.Context(), iter), failure)
 	}
 }
+
+func TestBootstrapBaselineProbeAttemptReceipts(t *testing.T) {
+	t.Parallel()
+	s := newBaselineProbeStore(t)
+	key := sha256.Sum256([]byte("table#item"))
+	for i, prefix := range []string{"!txn|meta|attempt|", "!txn|meta|ddb-item|"} {
+		receipt := append([]byte(prefix), key[:]...)
+		require.NoError(t, s.PutAt(t.Context(), receipt, []byte("123456789abcdef0"), 10+uint64(i), 0))
+		got := baselineProbeImage(t, s)
+		require.Equal(t, uint64(i+1), got.MVCCVersions)
+	}
+	require.NoError(t, s.PutAt(t.Context(), []byte("!txn|meta|unknown|item"), []byte("unrecognized"), 13, 0))
+	_, err := ProbeBootstrapBaseline(t.Context(), s)
+	require.ErrorIs(t, err, ErrBootstrapBaselineUnsupported)
+}

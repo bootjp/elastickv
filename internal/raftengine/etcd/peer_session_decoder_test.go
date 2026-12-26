@@ -49,6 +49,10 @@ func TestPeerSessionDecoderAppliedRoleChanges(t *testing.T) {
 	require.NoError(t, err)
 	_, err = snapshot.Request(&pb.EtcdRaftSnapshotChunk{Metadata: peerDecoderWire(t, raftpb.MsgSnap, 1, 2)})
 	require.NoError(t, err)
+	snapshot, err = methods[2].Stream(b)
+	require.NoError(t, err)
+	_, err = snapshot.Request(&pb.EtcdRaftSnapshotChunk{Metadata: receiptWireTest(1, peerDecoderWire(t, raftpb.MsgSnap, 1, 2))})
+	require.NoError(t, err)
 	for _, learner := range []bool{true, false, true, false} {
 		g.Generation++
 		g.Configuration.State = raftbootstrap.ConfState{Voters: []uint64{1, 2}}
@@ -273,4 +277,29 @@ func TestRedisFenceGCProbeBindsMemberAndExactReply(t *testing.T) {
 	req.MemberId = 11
 	_, err = method.BoundRequest(binding, req)
 	require.ErrorIs(t, err, peersession.ErrFormat)
+}
+
+func TestDynamoReceiptBoundPeerSnapshot(t *testing.T) {
+	t.Parallel()
+	b := peersession.Binding{Group: 7, Local: peersession.Node{Member: 1}, Remote: peersession.Node{Member: 2}}
+	makeStream := PeerSessionMethods(7, nil)[2].Stream
+	for _, pair := range [][2]uint64{{1, 2}, {2, 1}} {
+		raw := peerDecoderWire(t, raftpb.MsgSnap, pair[0], pair[1])
+		for _, wire := range [][]byte{raw, receiptWireTest(7, raw)} {
+			stream, err := makeStream(b)
+			require.NoError(t, err)
+			msg, err := stream.Request(&pb.EtcdRaftSnapshotChunk{Metadata: wire, Final: true})
+			require.NoError(t, err)
+			require.Equal(t, pair[0], msg.From)
+			ack, err := stream.Reply(msg, &pb.EtcdRaftAck{})
+			require.NoError(t, err)
+			require.Equal(t, pair[1], ack.From)
+		}
+		for _, wire := range [][]byte{receiptWireTest(8, raw), receiptWireTest(7, receiptWireTest(7, raw)), receiptWireTest(7, peerDecoderWire(t, raftpb.MsgApp, pair[0], pair[1])), receiptWireTest(7, peerDecoderWire(t, raftpb.MsgSnap, 1, 3))} {
+			stream, err := makeStream(b)
+			require.NoError(t, err)
+			_, err = stream.Request(&pb.EtcdRaftSnapshotChunk{Metadata: wire, Final: true})
+			require.ErrorIs(t, err, peersession.ErrFormat)
+		}
+	}
 }

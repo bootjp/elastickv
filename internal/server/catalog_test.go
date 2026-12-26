@@ -290,12 +290,17 @@ func (s *splitMigrationCapabilityTestServer) GetSplitMigrationCapability(context
 
 func startSplitMigrationCapabilityTestServer(t *testing.T, resp *pb.GetSplitMigrationCapabilityResponse) string {
 	t.Helper()
+	return startDistributionTestServer(t, &splitMigrationCapabilityTestServer{resp: resp})
+}
+
+func startDistributionTestServer(t *testing.T, dist pb.DistributionServer, opts ...grpc.ServerOption) string {
+	t.Helper()
 
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	grpcServer := grpc.NewServer()
-	pb.RegisterDistributionServer(grpcServer, &splitMigrationCapabilityTestServer{resp: resp})
+	grpcServer := grpc.NewServer(opts...)
+	pb.RegisterDistributionServer(grpcServer, dist)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

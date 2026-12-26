@@ -30,6 +30,8 @@ prefix starts with reserved opcode 0x06 which old FSMs halt on.
 - Data `\x06DDI\x01` carries exactly one deterministic protobuf Request
   with V5 metadata (V4 layout, distinct version, 16-byte ID). Require
   one-phase, no CAS, a real item primary and a matching first user write.
+  The only additional item mutation allowed is deletion of one migration
+  source in a strictly earlier generation of the same table.
   Reject duplicate writes, malformed data, other phases, nested or
   unframed V5 (including batches), and unrecognized versions. No
   conversion to V4, legacy, generation frames or 2PC after selection.
@@ -127,13 +129,18 @@ prove a superseded receipt. Acknowledgement still runs the generation
 check and cleanup. Matching user bytes or a tombstone cannot prove an
 attempt. A changed route, lost proof, unsupported fallback, mismatched
 identity or failed fence yields outcome unknown. Do not mint a new ID
-or recompute after an unproven outcome.
+or recompute after an unproven outcome. A follower or a node that does
+not lead the item group forwards the first plan without a timestamp
+and requests one from its owner. It cannot reuse an ambiguous result.
 
 A certified pre-apply rejection of a first dispatch can replan. A
 rejection of a retry cannot cancel an earlier ambiguous result. Only
 replan after a real OCC conflict if stable owner reads also prove
 absence (no receipt since the read, no candidate user version and
 an intervening write that prevents the original write from landing).
+After exact misses, check that the read snapshot is still retained.
+An older, downgraded attempt may have committed without a receipt.
+Compaction can erase that exact version and must invalidate the proof.
 Otherwise retain the attempt or return outcome unknown. If membership
 temporarily disallows V5, keep its namespace for proof and fail closed
 instead of resubmitting the attempt as V4.
@@ -152,6 +159,10 @@ try both downgrade paths, and run Go tests, race checks, lint and
 Jepsen. Deployment-default Jepsen alone cannot exercise opt-in mode.
 
 ## Cost and rollback
+
+Baseline adoption recognizes both committed receipt namespaces. Live
+migration scans exclude both. Export cannot infer a route from either
+digest and requires a verified primary mapping.
 
 The latest receipt occupies space per written item, including after
 deletion. Reclamation and migration of historical V4 records are outside

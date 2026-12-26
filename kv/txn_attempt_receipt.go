@@ -30,7 +30,7 @@ func txnAttemptReceiptKey(primary []byte) []byte {
 	return append([]byte(txnAttemptPrefix), digest[:]...)
 }
 
-const dynamoItemReceiptPrefix = txnMetaPrefix + "ddb-item|"
+const dynamoItemReceiptPrefix = store.DynamoItemReceiptPrefix
 
 func (m TxnMeta) attemptReceiptKey() []byte {
 	if !m.DynamoItemReceipt {

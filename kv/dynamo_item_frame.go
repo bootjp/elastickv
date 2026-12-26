@@ -141,7 +141,7 @@ func validItemWrites(primary []byte, muts []*pb.Mutation) bool {
 // Its cleanup delete must not become the primary.
 func validSourceDelete(item, source *pb.Mutation, generation uint64, alreadyDeleted bool) bool {
 	sourceGen, ok := dynamoPhysicalGeneration(source.Key, dynamoItemPrefixBytes)
-	return ok && sourceGen <= generation && !alreadyDeleted && item.Op == pb.Op_PUT && source.Op == pb.Op_DEL
+	return ok && sourceGen < generation && !alreadyDeleted && item.Op == pb.Op_PUT && source.Op == pb.Op_DEL
 }
 
 func validItemIndex(item, index *pb.Mutation, generation, indexGen uint64) bool {

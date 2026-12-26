@@ -11,7 +11,7 @@ import (
 // same one-phase item write. A false result without error requires a later
 // write that prevents the original snapshot from ever applying.
 func ResolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], candidates []uint64) (bool, error) {
-	if req == nil || len(req.TxnAttemptID) != txnAttemptIDSize || len(candidates) == 0 || len(req.Elems) == 0 {
+	if req == nil || req.StartTS == 0 || len(req.TxnAttemptID) != txnAttemptIDSize || len(candidates) == 0 || len(req.Elems) == 0 {
 		return false, ErrTransactionOutcomeUnknown
 	}
 	primary := transactionPrimaryKey(req.Elems, req.PrimaryKey)
@@ -85,9 +85,30 @@ func resolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *Operatio
 		return false, errors.WithStack(err)
 	}
 	meta := TxnMeta{PrimaryKey: primary, AttemptID: req.TxnAttemptID, DynamoItemReceipt: req.DynamoItemReceipt}
+	found, err := probeDynamoReceipts(ctx, st, meta, req.StartTS, candidates)
+	if found || err != nil {
+		return found, err
+	}
+	if !exists || latest <= req.StartTS {
+		return false, ErrTransactionOutcomeUnknown
+	}
+	if err := rejectCandidateVersions(ctx, st, req.Elems, candidates); err != nil {
+		return false, err
+	}
+	// Exact point probes do not distinguish a missing version from one
+	// pruned after a receiptless downgrade. Check the read horizon last,
+	// including compaction in progress. Visibility itself is irrelevant.
+	_, err = st.ExistsAt(ctx, primary, req.StartTS)
+	return false, errors.WithStack(err)
+}
+
+func probeDynamoReceipts(ctx context.Context, st store.MVCCStore, meta TxnMeta, startTS uint64, candidates []uint64) (bool, error) {
 	key := meta.attemptReceiptKey()
 	for _, ts := range candidates {
-		found, probeErr := txnReceiptAtKey(ctx, st, req.TxnAttemptID, ts, key)
+		if ts <= startTS {
+			return false, ErrTransactionOutcomeUnknown
+		}
+		found, probeErr := txnReceiptAtKey(ctx, st, meta.AttemptID, ts, key)
 		if found {
 			return true, nil
 		}
@@ -95,14 +116,7 @@ func resolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *Operatio
 			return false, probeErr
 		}
 	}
-	found, err := meta.receiptLatestForRetry(ctx, st, req.StartTS)
-	if found || err != nil {
-		return found, err
-	}
-	if !exists || latest <= req.StartTS {
-		return false, ErrTransactionOutcomeUnknown
-	}
-	return false, rejectCandidateVersions(ctx, st, req.Elems, candidates)
+	return meta.receiptLatestForRetry(ctx, st, startTS)
 }
 
 // A downgraded or foreign write at a candidate timestamp is ambiguous even

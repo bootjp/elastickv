@@ -34,9 +34,9 @@ func TestDynamoItemRejectUnframed(t *testing.T) {
 
 func TestDynamoItemFrameShape(t *testing.T) {
 	t.Parallel()
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|2|a")
 	other := []byte(DynamoItemPrefix + "table|1|b")
-	index := []byte(DynamoGSIPrefix + "table|1|idx|a")
+	index := []byte(DynamoGSIPrefix + "table|2|idx|a")
 	valid := itemReceiptRequest(key, 10, 20, 0, "v")
 	valid.Mutations = append(valid.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: other}, &pb.Mutation{Op: pb.Op_PUT, Key: index, Value: key})
 	data, err := marshalDynamoItemFrame(valid)
@@ -53,7 +53,8 @@ func TestDynamoItemFrameShape(t *testing.T) {
 		"swapped":           func(r *pb.Request) { r.Mutations[1], r.Mutations[2] = r.Mutations[2], r.Mutations[1] },
 		"duplicate":         func(r *pb.Request) { r.Mutations[2].Key = key },
 		"two puts":          func(r *pb.Request) { r.Mutations[2].Op = pb.Op_PUT },
-		"other generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
+		"same generation":   func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
+		"newer generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|3|c") },
 		"malformed index":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|") },
 		"foreign index":     func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "other|1|idx|b") },
 		"wrong index value": func(r *pb.Request) { r.Mutations[3].Value = other },

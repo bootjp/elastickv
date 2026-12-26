@@ -4,7 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -178,4 +180,38 @@ func TestItemWriteDedupNoDowngradeOnRecertification(t *testing.T) {
 	_, err := server.updateItemWithRetry(t.Context(), appendListInput())
 	require.ErrorIs(t, err, kv.ErrDynamoReceiptInactive)
 	require.Empty(t, coord.writes)
+}
+
+type receiptForwardTxn struct {
+	forwardObserverTxn
+}
+
+func (x *receiptForwardTxn) Commit(_ context.Context, reqs []*pb.Request) (*kv.TransactionResponse, error) {
+	x.reqs = reqs
+	return &kv.TransactionResponse{CommitIndex: 9, CommitTS: 123}, nil
+}
+
+func TestItemWriteDedupRemoteOwnerWireTimestamp(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, nil, 1)
+	txn := &receiptForwardTxn{}
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	groups := map[uint64]*kv.ShardGroup{1: {Engine: &casRPCFollower{}, Store: st, Txn: txn}}
+	shards := kv.NewShardStore(routes, groups)
+	coord := kv.NewShardedCoordinator(routes, groups, 1, kv.NewHLC(), shards)
+	d := NewDynamoDBServer(nil, shards, coord, WithDynamoOnePhaseTxnDedup(true))
+	key := []byte(kv.DynamoItemPrefix + "table|1|a")
+	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("value")}}}
+	legacy, err := d.prepareItemAttempt(ctx, req, d.itemAttemptRoute())
+	require.NoError(t, err)
+	require.True(t, legacy)
+	require.NoError(t, d.commitItemWrite(ctx, kv.ReadTimestamp{}, req))
+	require.Len(t, txn.reqs, 1)
+	meta, err := kv.DecodeTxnMeta(txn.reqs[0].Mutations[0].Value)
+	require.NoError(t, err)
+	require.Zero(t, meta.CommitTS, "the owner must issue the commit timestamp")
+	require.Empty(t, meta.AttemptID)
 }

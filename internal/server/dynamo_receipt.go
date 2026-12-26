@@ -4,12 +4,15 @@ import (
 	"context"
 
 	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftmembership"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 const dynamoReceiptEnv = "ELASTICKV_DYNAMODB_ITEM_RECEIPTS"
@@ -37,43 +40,29 @@ func receiptRequired(engine raftengine.Engine) bool {
 	return ok && gate.RequiresDynamoItemReceipts()
 }
 
-// Every Raft listener serves the shared distribution service. Scope the
-// additional capability to this listener, never all groups on the host.
-type receiptPeer struct {
-	pb.DistributionServer
-	capability string
-}
-
-func receiptDistributionServer(base pb.DistributionServer, engine raftengine.Engine, group uint64, id string) pb.DistributionServer {
-	if group == 0 || id == "" {
-		return base
+// Keep the shared DistributionServer concrete for protected split gates.
+// Add the durable wire capability only to successful probes on this listener,
+// including static answers from the ordinary learner startup gate.
+func withReceiptCapabilities(auth nodeauth.AdminGRPCInterceptors, engine raftengine.Engine, group uint64, id string) nodeauth.AdminGRPCInterceptors {
+	if group == 0 || id == "" || !receiptRequired(engine) {
+		return auth
 	}
-	peer := receiptPeer{DistributionServer: base}
-	if receiptRequired(engine) {
-		peer.capability = adapter.DynamoReceiptCapability(group, raftengine.DeriveNodeID(id))
+	capability := adapter.DynamoReceiptCapability(group, raftengine.DeriveNodeID(id))
+	advertise := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		result, err := next(ctx, req)
+		if err != nil || info.FullMethod != pb.Distribution_GetSplitMigrationCapability_FullMethodName {
+			return result, err
+		}
+		resp, ok := result.(*pb.GetSplitMigrationCapabilityResponse)
+		if !ok || resp == nil {
+			return result, nil
+		}
+		out := proto.CloneOf(resp)
+		out.Capabilities = append(out.Capabilities, capability)
+		return out, nil
 	}
-	return peer
-}
-
-// PreJoinReceiptCapabilities advertises only immutable wire support. It
-// never calls the migration runtime or claims a learner is ready for work.
-func (p receiptPeer) PreJoinReceiptCapabilities() []string {
-	capabilities := []string{adapter.TxnAttemptCapabilityV1}
-	if p.capability != "" {
-		capabilities = append(capabilities, p.capability)
-	}
-	return capabilities
-}
-
-func (p receiptPeer) GetSplitMigrationCapability(ctx context.Context, req *pb.GetSplitMigrationCapabilityRequest) (*pb.GetSplitMigrationCapabilityResponse, error) {
-	resp, err := p.DistributionServer.GetSplitMigrationCapability(ctx, req)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	if p.capability != "" {
-		resp.Capabilities = append(resp.Capabilities, p.capability)
-	}
-	return resp, nil
+	auth.Unary = append([]grpc.UnaryServerInterceptor{advertise}, auth.Unary...)
+	return auth
 }
 
 func receiptMembershipGate(group uint64, opts kv.GRPCDialOptionsForAddress, next raftmembership.AddHook) raftmembership.AddHook {
