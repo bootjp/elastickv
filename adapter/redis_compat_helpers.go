@@ -308,19 +308,21 @@ func (r *RedisServer) listMetaDeltaExistsAt(ctx context.Context, key []byte, del
 }
 
 func (r *RedisServer) legacyListMetaDeltaExistsAt(ctx context.Context, key []byte, deltaPrefix []byte, deltaEnd []byte, readTS uint64) (bool, error) {
-	firstKVs, err := requestScanAt(ctx, r.store, deltaPrefix, deltaEnd, 1, readTS)
-	if err != nil {
-		return false, errors.WithStack(err)
-	}
-	if len(firstKVs) == 0 {
-		return false, nil
-	}
-	if legacyListDeltaPairForUserKey(firstKVs[0], key) {
-		return true, nil
-	}
+	return legacyListDeltaExists(ctx, key, deltaPrefix, func(start []byte, limit int) ([]*store.KVPair, error) {
+		return requestScanAt(ctx, r.store, start, deltaEnd, limit, readTS)
+	})
+}
+
+// The old prefix also contains other lists' base metadata. Probe one row
+// first, then page past collisions under the caller's original snapshot.
+func legacyListDeltaExists(ctx context.Context, key, deltaPrefix []byte, scan func([]byte, int) ([]*store.KVPair, error)) (bool, error) {
 	cursor := deltaPrefix
+	limit := 1
 	for {
-		deltaKVs, err := requestScanAt(ctx, r.store, cursor, deltaEnd, store.MaxDeltaScanLimit, readTS)
+		if err := ctx.Err(); err != nil {
+			return false, errors.WithStack(err)
+		}
+		deltaKVs, err := scan(cursor, limit)
 		if err != nil {
 			return false, errors.WithStack(err)
 		}
@@ -329,10 +331,11 @@ func (r *RedisServer) legacyListMetaDeltaExistsAt(ctx context.Context, key []byt
 				return true, nil
 			}
 		}
-		if len(deltaKVs) < store.MaxDeltaScanLimit {
+		if len(deltaKVs) < limit {
 			return false, nil
 		}
 		cursor = append(bytes.Clone(deltaKVs[len(deltaKVs)-1].Key), 0)
+		limit = store.MaxDeltaScanLimit
 	}
 }
 

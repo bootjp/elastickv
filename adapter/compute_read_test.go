@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -87,6 +88,51 @@ func TestComputeProjectionSingleCut(t *testing.T) {
 	require.False(t, reply.Results[0].Found)
 	require.Equal(t, [][]byte{[]byte("old")}, reply.Results[1].Values)
 	require.Zero(t, server.tracker.Oldest())
+}
+
+func TestComputeListShortCircuit(t *testing.T) {
+	t.Parallel()
+	server, st, _ := computeFixture(t)
+	key := []byte("cache:list")
+	delta := store.MarshalListMetaDelta(store.ListMetaDelta{LenDelta: 1})
+	meta, err := store.MarshalListMeta(store.ListMeta{Len: 1})
+	require.NoError(t, err)
+	for i, tc := range []struct {
+		key, value []byte
+	}{
+		{store.LegacyListMetaDeltaKey(key, 1, 0), delta},
+		{store.ListMetaDeltaKey(key, 2, 0), delta},
+		{store.ListMetaKey(key), meta},
+	} {
+		require.NoError(t, st.PutAt(t.Context(), tc.key, tc.value, uint64(i+1), 0))
+		plan := redisGetPlan(key)
+		response, err := server.Project(t.Context(), plan)
+		require.NoError(t, err)
+		require.NotEmpty(t, response.Results)
+		last := len(response.Results) - 1
+		require.True(t, response.Results[last].Found)
+		require.True(t, bytes.HasPrefix(tc.key, plan.Probes[last].Key))
+		require.Zero(t, server.tracker.Oldest())
+	}
+}
+
+func TestComputeListPagingCanceled(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	key := []byte("cache:list")
+	other := store.ListMetaKey(deltaLookingListMetaUserKey(key))
+	meta, err := store.MarshalListMeta(store.ListMeta{Len: 1})
+	require.NoError(t, err)
+	scans := 0
+	found, err := legacyListDeltaExists(ctx, key, store.LegacyListMetaDeltaScanPrefix(key), func([]byte, int) ([]*store.KVPair, error) {
+		scans++
+		cancel()
+		return []*store.KVPair{{Key: other, Value: meta}}, nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, found)
+	require.Equal(t, 1, scans)
 }
 
 type computeLastProbeStore struct {

@@ -58,9 +58,11 @@ func redisGetPlan(key []byte) *pb.ComputeReadRequest {
 		{Kind: pb.ComputeProbe_VALUE, Key: redisStrKey(key), StopOnHit: true},
 		{Kind: pb.ComputeProbe_VALUE, Key: key, StopOnHit: true},
 		{Kind: pb.ComputeProbe_EXISTS, Key: redisHLLKey(key), StopOnHit: true},
-		{Kind: pb.ComputeProbe_VALUE, Key: store.ListMetaKey(key)},
-		{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: store.ListMetaDeltaScanPrefix(key)},
-		{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: store.LegacyListMetaDeltaScanPrefix(key)},
+		// A list hit completes type detection. Its expiry is in the base
+		// metadata or the TTL point already read above.
+		{Kind: pb.ComputeProbe_VALUE, Key: store.ListMetaKey(key), StopOnHit: true},
+		{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: store.ListMetaDeltaScanPrefix(key), StopOnHit: true},
+		{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: store.LegacyListMetaDeltaScanPrefix(key), StopOnHit: true},
 	}
 	for _, layout := range redisGetWideLayouts {
 		probes = append(probes,

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -33,6 +35,9 @@ func TestRedisComputeParity(t *testing.T) {
 	t.Parallel()
 	server, st, leader := computeFixture(t)
 	leader.sample = time.Now
+	server.store = kv.NewShardStore(distribution.NewEngineWithDefaultRoute(), map[uint64]*kv.ShardGroup{
+		1: {Store: st.MVCCStore, Engine: &redisIndexTestEngine{}},
+	})
 	local := NewRedisServer(nil, "", st, leader, nil, nil, WithRedisRequestAdmission(func(ctx context.Context) (RequestOwnership, error) {
 		return &testRequestOwnership{ctx: ctx}, nil
 	}))
@@ -77,7 +82,17 @@ func TestRedisComputeParity(t *testing.T) {
 	put(store.ListMetaKey(key("list")), list)
 	put(store.ListMetaKey(key("expired-list")), expiredList)
 	put(store.ListMetaDeltaKey(key("list-delta"), 1, 1), store.MarshalListMetaDelta(store.ListMetaDelta{}))
-	put(store.LegacyListMetaDeltaKey(key("old-delta"), 1, 1), store.MarshalListMetaDelta(store.ListMetaDelta{}))
+	put(store.ListMetaDeltaKey(key("expired-delta"), 1, 1), store.MarshalListMetaDelta(store.ListMetaDelta{}))
+	put(redisTTLKey(key("expired-delta")), encodeRedisTTL(past))
+	// Other owners' list metadata sorts before the only actual legacy
+	// delta. It cannot establish presence or exhaust this key's budget.
+	for _, name := range []string{"overlap", "list", "list-delta", "old-delta"} {
+		for i := uint64(1); i <= store.MaxDeltaScanLimit+1; i++ {
+			other := deltaLookingListMetaUserKeyAt(key(name), i, 0)
+			put(store.ListMetaKey(other), list)
+		}
+	}
+	put(store.LegacyListMetaDeltaKey(key("old-delta"), store.MaxDeltaScanLimit+2, 1), store.MarshalListMetaDelta(store.ListMetaDelta{}))
 	put(append(store.LegacyListMetaDeltaScanPrefix(key("overlap")), 'x'), list)
 	put(store.HashFieldKey(key("field"), []byte("a")), []byte("value"))
 	put(store.HashMetaKey(key("expired-hash")), store.MarshalHashMeta(store.HashMeta{Len: 1, ExpireAt: 1}))
@@ -96,7 +111,7 @@ func TestRedisComputeParity(t *testing.T) {
 		{"expired", null}, {"inline", "$3\r\nnew\r\n"}, {"bare", "$3\r\nold\r\n"},
 		{"bare-expired", null}, {"legacy", "$3\r\nold\r\n"}, {"legacy-expired", null},
 		{"deleted", null}, {"hll", null}, {"list", wrong}, {"expired-list", null},
-		{"list-delta", wrong}, {"old-delta", wrong}, {"overlap", null}, {"field", wrong},
+		{"list-delta", wrong}, {"expired-delta", null}, {"old-delta", wrong}, {"overlap", null}, {"field", wrong},
 		{"expired-hash", null}, {"hash", wrong}, {"empty-set", null}, {"zset-delta", wrong},
 		{"stream", wrong}, {"expired-stream", null}, {"blob", wrong}, {"expired-blob", null},
 	} {

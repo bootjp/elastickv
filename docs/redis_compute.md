@@ -93,6 +93,11 @@ Compute can accept connections while storage is unavailable.
 | Time | 5 seconds per handshake or RPC, 60 seconds idle |
 | Metadata | Up to 1,024 necessary delta values per collection |
 
+List detection stops at the first matching metadata record or delta.
+When an old list delta prefix overlaps other lists' metadata, storage
+skips those rows in pages under the same RPC deadline. Only the presence
+of a matching delta is returned.
+
 Each GET has its own snapshot and no application retry. The current read
 fence checks all data groups. A busy or unreachable group can delay or fail
 a read even for a key on another group. Treat `TRYAGAIN` as a failed read.

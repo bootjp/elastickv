@@ -163,13 +163,13 @@ func (s computeSnapshot) point(ctx context.Context, probe *pb.ComputeProbe, resu
 	return nil
 }
 
-func (s computeSnapshot) deltaRows(ctx context.Context, key []byte) ([]*store.KVPair, error) {
-	rows, err := s.request.ScanWithFence(ctx, s.read, key, store.PrefixScanEnd(key), store.MaxDeltaScanLimit+1, false, 0, s.version, nil, nil)
+func (s computeSnapshot) deltaRows(ctx context.Context, start, end []byte, limit int) ([]*store.KVPair, error) {
+	rows, err := s.request.ScanWithFence(ctx, s.read, start, end, limit, false, 0, s.version, nil, nil)
 	return rows, errors.WithStack(err)
 }
 
 func (s computeSnapshot) deltaValues(ctx context.Context, key []byte, result *pb.ComputeResult) error {
-	rows, err := s.deltaRows(ctx, key)
+	rows, err := s.deltaRows(ctx, key, store.PrefixScanEnd(key), store.MaxDeltaScanLimit+1)
 	if err != nil {
 		return err
 	}
@@ -186,18 +186,10 @@ func (s computeSnapshot) deltaValues(ctx context.Context, key []byte, result *pb
 // Old list deltas share a physical prefix with other owners' list metadata.
 // Neither their bytes nor a false positive may escape the storage boundary.
 func (s computeSnapshot) legacyDeltaPresence(ctx context.Context, owner, key []byte, result *pb.ComputeResult) error {
-	rows, err := s.deltaRows(ctx, key)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if legacyListDeltaPairForUserKey(row, owner) {
-			result.Found = true
-			return nil
-		}
-	}
-	if len(rows) > store.MaxDeltaScanLimit {
-		return errComputeLimit
-	}
-	return nil
+	end := store.PrefixScanEnd(key)
+	found, err := legacyListDeltaExists(ctx, owner, key, func(start []byte, limit int) ([]*store.KVPair, error) {
+		return s.deltaRows(ctx, start, end, limit)
+	})
+	result.Found = found
+	return err
 }

@@ -18,6 +18,10 @@ on-disk keys, peer RPCs, membership and timestamp issuance stay unchanged.
 
 ## Implementation
 
+The implementation is under review. This document stays Proposed until the
+executable and data endpoint land on `main`, following the
+[design document lifecycle](README.md#filename-convention).
+
 Build the standalone process from `cmd/redis-compute`. The optional listener in
 `internal/server/compute.go` serves the contract in `proto/compute_read.proto`.
 See the [deployment guide](../redis_compute.md) for certificates, limits and
@@ -64,8 +68,10 @@ The client cannot provide a route, group, end key, timestamp or cursor.
 The generic executor returns ordered presence bits, selected raw values
 and the leader's expiry instant. A hit on the primary point skips the
 fallback. Return presence only for member probes and legacy collection
-blobs. Filter the overlapping old list delta prefix by exact key and
-value shape before reporting presence. Do not return foreign rows.
+blobs. Stop on the first list metadata or delta hit. If the overlapping
+old list delta prefix is needed, page past unrelated base records under
+the same snapshot and deadline. Check the exact key and value shape before
+reporting presence. Do not return foreign rows.
 Limit metadata deltas and fail closed if a necessary result is truncated.
 The policy uses the existing layout codecs. No command parser, type
 resolution, Redis error selection or payload decoding runs in the KV path.
