@@ -441,7 +441,7 @@ func writeRedisError(conn redcon.Conn, err error) {
 		conn.WriteError("NOTLEADER " + msg)
 		return
 	}
-	if errors.Is(err, kv.ErrTSOCommitFloorUnavailable) {
+	if isRedisReadFenceUnavailable(err) {
 		conn.WriteError(redisReadFenceUnavailableReply)
 		return
 	}
