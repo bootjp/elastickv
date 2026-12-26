@@ -30,6 +30,7 @@ func TestBaselineWALReplayReplacesOnlyRetainedSuffix(t *testing.T) {
 		{6, 4, []uint64{5, 6}},
 		{1 << 60, 4, []uint64{5, 6, 1 << 60}},
 		{7, 5, []uint64{5, 6, 7}},
+		{7, 6, []uint64{5, 6, 7}},
 	}
 	for _, step := range steps {
 		payload := fmt.Appendf(nil, "%d:%d", step.term, step.index)
