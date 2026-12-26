@@ -69,6 +69,10 @@ func (r *RedisServer) listInlineTTLAt(ctx context.Context, userKey []byte, readT
 		}
 		return nil, false, errors.WithStack(err)
 	}
+	return listInlineTTL(raw)
+}
+
+func listInlineTTL(raw []byte) (*time.Time, bool, error) {
 	if len(raw) != redisWideMetaInlineSizeBytes {
 		return nil, false, nil
 	}
@@ -131,6 +135,10 @@ func (r *RedisServer) streamInlineTTLAt(ctx context.Context, userKey []byte, rea
 		}
 		return nil, false, errors.WithStack(err)
 	}
+	return streamInlineTTL(raw)
+}
+
+func streamInlineTTL(raw []byte) (*time.Time, bool, error) {
 	if !isStreamInlineMeta(raw) {
 		return nil, false, nil
 	}

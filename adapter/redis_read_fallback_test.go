@@ -7,6 +7,7 @@ import (
 	"time"
 
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -75,9 +76,12 @@ func TestRedisReadLeaseFollowerRawLastKeyDeadline(t *testing.T) {
 func TestRedisReadLeaseFollowerRawFailures(t *testing.T) {
 	t.Parallel()
 	key := []byte("k")
-	for _, failed := range [][]byte{redisStrKey(key), redisTTLKey(key), key, redisHashKey(key), listMetaKey(key)} {
+	for _, failed := range [][]byte{redisStrKey(key), redisTTLKey(key), key, redisHashKey(key), store.StreamMetaKey(key), redisHLLKey(key), listMetaKey(key)} {
 		t.Run(string(failed), func(t *testing.T) {
 			s := newRedisRawFollower(t, &redisFollowerRawProbe{get: func(_ context.Context, k string) (*pb.RawGetResponse, error) {
+				if k == string(key) && string(failed) == string(redisTTLKey(key)) {
+					return &pb.RawGetResponse{Exists: true}, nil
+				}
 				if k == string(failed) {
 					return nil, status.Error(codes.Unavailable, "raw read failed")
 				}
@@ -140,4 +144,54 @@ func TestRedisReadLeaseXReadFinalLeaseDeadline(t *testing.T) {
 	require.Len(t, reply.writes, 1)
 	require.Equal(t, "error", reply.writes[0].op)
 	require.Equal(t, redisOutcomeUnknownReply, reply.writes[0].s)
+}
+
+func TestRedisReadLeaseFollowerRawInlineExpiry(t *testing.T) {
+	t.Parallel()
+	key := []byte("k")
+	expired := time.Now().Add(-time.Hour)
+	deadline := redisExpireAtMillis(expired)
+	expiredHLL, err := encodeRedisHLL(redisSetValue{Members: []string{"v"}}, &expired)
+	require.NoError(t, err)
+	liveHLL, err := encodeRedisHLL(redisSetValue{Members: []string{"v"}}, nil)
+	require.NoError(t, err)
+	expiredList, err := store.MarshalListMeta(store.ListMeta{Tail: 1, Len: 1, ExpireAt: deadline})
+	require.NoError(t, err)
+	liveList, err := store.MarshalListMeta(store.ListMeta{Tail: 1, Len: 1})
+	require.NoError(t, err)
+	expiredStream, err := store.MarshalStreamMeta(store.StreamMeta{Length: 1, LastMs: 1, ExpireAt: deadline})
+	require.NoError(t, err)
+	liveStream, err := store.MarshalStreamMeta(store.StreamMeta{Length: 1, LastMs: 1})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name            string
+		physical, value []byte
+		staleIndex      bool
+		want            int64
+	}{
+		{"current stream", store.StreamMetaKey(key), liveStream, false, 1},
+		{"expired stream", store.StreamMetaKey(key), expiredStream, false, 0},
+		{"expired hll", redisHLLKey(key), expiredHLL, false, 0},
+		{"expired list", listMetaKey(key), expiredList, false, 0},
+		{"stream overrides legacy", store.StreamMetaKey(key), liveStream, true, 1},
+		{"hll overrides legacy", redisHLLKey(key), liveHLL, true, 1},
+		{"list overrides legacy", listMetaKey(key), liveList, true, 1},
+		{"legacy stream respects index", store.StreamMetaKey(key), liveStream[:redisWideMetaLegacySizeBytes], true, 0},
+		{"legacy list respects index", listMetaKey(key), liveList[:redisWideMetaLegacySizeBytes], true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRedisRawFollower(t, &redisFollowerRawProbe{get: func(_ context.Context, physical string) (*pb.RawGetResponse, error) {
+				if physical == string(tc.physical) {
+					return &pb.RawGetResponse{Exists: true, Value: tc.value}, nil
+				}
+				if tc.staleIndex && physical == string(redisTTLKey(key)) {
+					return &pb.RawGetResponse{Exists: true, Value: encodeRedisTTL(expired)}, nil
+				}
+				return &pb.RawGetResponse{}, nil
+			}})
+			writes := runRedisReadLeaseCommand(t, s, t.Context(), "EXISTS k")
+			require.Equal(t, []commandRecorderEntry{{op: "int", i: tc.want}}, writes)
+		})
+	}
 }

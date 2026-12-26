@@ -427,20 +427,59 @@ func (r *RedisServer) leaderRawExists(ctx context.Context, key []byte) (bool, er
 		return false, err
 	}
 
+	if redisLegacyBareReadFenceAllowed(key) {
+		if _, err := get(key, 0); err == nil {
+			return r.leaderLegacyKeyLive(ctx, key, get)
+		} else if !errors.Is(err, store.ErrKeyNotFound) {
+			return false, err
+		}
+	}
+	return r.leaderRawCollectionExists(ctx, key, get)
+}
+
+func (r *RedisServer) leaderLegacyKeyLive(ctx context.Context, key []byte, get rawGetFn) (bool, error) {
+	if r.disableLegacyTTLReadFallback {
+		return true, nil
+	}
 	ttl, err := r.readLegacyTTLWith(key, 0, get)
 	if err != nil {
 		return false, err
 	}
-	if ttl != nil && !ttl.After(redisExpiryInstant(ctx)) {
-		return false, nil
-	}
-	candidates := appendRedisLegacyBareKey(nil, key)
-	candidates = append(candidates, redisHashKey(key), redisSetKey(key), redisHLLKey(key),
-		redisZSetKey(key), redisStreamKey(key), listMetaKey(key))
-	for _, physical := range candidates {
-		if _, err := get(physical, 0); !errors.Is(err, store.ErrKeyNotFound) {
-			return err == nil, err
+	return ttl == nil || ttl.After(redisExpiryInstant(ctx)), nil
+}
+
+// Use the same inline TTL decoders as local reads. An explicit no-expiry
+// flag in the current encoding overrides a stale legacy index.
+func (r *RedisServer) leaderRawCollectionExists(ctx context.Context, key []byte, get rawGetFn) (bool, error) {
+	for _, probe := range []struct {
+		physical  []byte
+		inlineTTL func([]byte) (*time.Time, bool, error)
+	}{
+		{redisHLLKey(key), hllInlineTTL},
+		{redisHashKey(key), nil},
+		{redisSetKey(key), nil},
+		{redisZSetKey(key), nil},
+		{store.StreamMetaKey(key), streamInlineTTL},
+		{redisStreamKey(key), nil},
+		{store.ListMetaKey(key), listInlineTTL},
+	} {
+		raw, err := get(probe.physical, 0)
+		if errors.Is(err, store.ErrKeyNotFound) {
+			continue
 		}
+		if err != nil {
+			return false, err
+		}
+		if probe.inlineTTL != nil {
+			ttl, inline, err := probe.inlineTTL(raw)
+			if err != nil {
+				return false, err
+			}
+			if inline {
+				return ttl == nil || ttl.After(redisExpiryInstant(ctx)), nil
+			}
+		}
+		return r.leaderLegacyKeyLive(ctx, key, get)
 	}
 	return false, errors.WithStack(ctx.Err())
 }
