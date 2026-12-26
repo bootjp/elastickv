@@ -40,10 +40,6 @@ func (f pebbleKeyFormat) newSnapshot(snapshot *pebble.Snapshot, lastCommitTS uin
 	}
 }
 
-func readPebbleSnapshotLastCommitTS(snapshot *pebble.Snapshot) (uint64, error) {
-	return readPebbleUint64(snapshot, pebbleMemComparableKeys.meta(metaLastCommitTSBytes))
-}
-
 func (s *pebbleSnapshot) WriteTo(w io.Writer) (int64, error) {
 	if s == nil || s.snapshot == nil {
 		return 0, errors.New("snapshot is not available")

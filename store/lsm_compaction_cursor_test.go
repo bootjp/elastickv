@@ -15,7 +15,7 @@ func persistedCompactionCursor(t *testing.T, st MVCCStore, through uint64) pebbl
 	require.True(t, ok)
 	snapshot := ps.db.NewSnapshot()
 	defer snapshot.Close()
-	cursor, err := readCompactionCursor(snapshot, through)
+	cursor, err := ps.keys.readCompactionCursor(snapshot, through)
 	require.NoError(t, err)
 	return cursor
 }
