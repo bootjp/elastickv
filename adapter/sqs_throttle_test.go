@@ -537,7 +537,7 @@ func TestBucketStore_SweepRaceDoesNotInflateBudget(t *testing.T) {
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	bucket, _ := v.(*tokenBucket)
+	bucket := v
 	bucket.mu.Lock()
 	bucket.lastRefill = now.Add(-2 * time.Hour)
 	bucket.tokens = capacity
@@ -590,7 +590,7 @@ func TestBucketStore_OrphanedBucketRetriesToLiveEntry(t *testing.T) {
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	original, _ := v.(*tokenBucket)
+	original := v
 	// Backdate the bucket and advance the clock so sweep evicts it.
 	original.mu.Lock()
 	original.lastRefill = now.Add(-2 * time.Hour)
@@ -613,7 +613,7 @@ func TestBucketStore_OrphanedBucketRetriesToLiveEntry(t *testing.T) {
 	require.True(t, out.allowed)
 	v2, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	live, _ := v2.(*tokenBucket)
+	live := v2
 	require.NotSame(t, original, live, "post-eviction charge must allocate a fresh bucket")
 }
 
@@ -645,7 +645,7 @@ func TestBucketStore_LoadOrInitReconciliationMarksOrphanEvictedUnderMu(t *testin
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	original, _ := v.(*tokenBucket)
+	original := v
 
 	// Trigger reconciliation with a different config — loadOrInit
 	// must spot the cap/refill mismatch, evict the original bucket,
@@ -656,7 +656,7 @@ func TestBucketStore_LoadOrInitReconciliationMarksOrphanEvictedUnderMu(t *testin
 	// The map should now hold a fresh bucket (different pointer).
 	v2, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	live, _ := v2.(*tokenBucket)
+	live := v2
 	require.NotSame(t, original, live,
 		"reconciliation must replace the stale bucket with a fresh one")
 
@@ -686,7 +686,7 @@ func TestBucketStore_InvalidateMarksOrphanEvicted(t *testing.T) {
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	original, _ := v.(*tokenBucket)
+	original := v
 
 	store.beginQueueReset("orders", nil)
 	store.invalidateQueueBuckets("orders")
@@ -877,7 +877,7 @@ func TestBucketStore_PurgeQueueDoesNotResetBucket(t *testing.T) {
 
 func countBuckets(b *bucketStore) int {
 	n := 0
-	b.buckets.Range(func(_, _ any) bool {
+	b.buckets.Range(func(_ bucketKey, _ *tokenBucket) bool {
 		n++
 		return true
 	})
@@ -886,7 +886,7 @@ func countBuckets(b *bucketStore) int {
 
 func countQueueEpochs(b *bucketStore) int {
 	n := 0
-	b.queueEpochs.Range(func(_, _ any) bool {
+	b.queueEpochs.Range(func(_ string, _ *bucketQueueEpoch) bool {
 		n++
 		return true
 	})
