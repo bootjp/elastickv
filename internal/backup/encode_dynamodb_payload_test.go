@@ -112,3 +112,35 @@ func TestDynamoRepeatedItemAttribute(t *testing.T) {
 	_, err = publicToItem(public)
 	require.ErrorIs(t, err, ErrDDBEncodeInvalidItem)
 }
+
+func TestDynamoOverwrittenNumberRange(t *testing.T) {
+	t.Parallel()
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, root.Close()) }()
+	const path = "item.json"
+	for _, raw := range []string{
+		`{"pk":1e400,"pk":{"S":"last"}}`,
+		`{"pk":{"S":-1E+400,"S":"last"}}`,
+		`{"pk":{"M":{"x":{"S":1e400},"x":{"S":"last"}}}}`,
+		`{"pk":{"L":[{"S":[0,1e400],"S":"last"}]}}`,
+		`{"pk":` + strings.Repeat("9", 310) + `,"pk":{"S":"last"}}`,
+	} {
+		require.NoError(t, root.WriteFile(path, []byte(raw), 0o600))
+		_, err = readRootJSONItem(root, path)
+		require.ErrorIs(t, err, ErrDDBEncodeInvalidItem, raw)
+	}
+	for _, raw := range []string{
+		`{"pk":1e300,"pk":{"S":"last"}}`,
+		`{"pk":-1e-500,"pk":{"S":"last"}}`,
+		`{"pk":{"S":1e2,"S":"last"}}`,
+		`{"pk":{"S":"1e400" ,"S":"last"}}`,
+		`{"pk":{"M":{"x":{"S":123},"x":{"S":"last"}}}}`,
+	} {
+		require.NoError(t, root.WriteFile(path, []byte(raw), 0o600))
+		public, readErr := readRootJSONItem(root, path)
+		require.NoError(t, readErr, raw)
+		_, itemErr := publicToItem(public)
+		require.NoError(t, itemErr, raw)
+	}
+}
