@@ -2,7 +2,9 @@
   (:require [clojure.test :refer :all]
             [elastickv.redis-workload :as workload]
             [elastickv.elle-checker :as elle]
-            [jepsen.redis.client :as rc]))
+            [jepsen.redis.client :as rc]
+            [taoensso.carmine.protocol :as protocol])
+  (:import [java.io ByteArrayInputStream DataInputStream]))
 
 (deftest complete-mops-parses-reads
   (let [op     {:type :invoke
@@ -119,16 +121,22 @@
 
 (deftest all-error-exec-can-be-checked-as-an-indeterminate-transaction
   (let [uncertain {:type :invoke :process 0 :f :txn :value [[:append 7 1] [:append 7 2]]}
-        err (ex-info "ERR operation outcome unknown" {:prefix :redis})
-        reply (#'workload/complete-exec-results nil uncertain [err err])
+        reply (fn [message]
+                (let [wire (format "*2\r\n-%s\r\n-%s\r\n" message message)]
+                  (with-open [in (DataInputStream. (ByteArrayInputStream. (.getBytes wire "UTF-8")))]
+                    (#'workload/complete-exec-results nil uncertain
+                                                      (protocol/get-unparsed-reply in {})))))
         committed {:type :invoke :process 1 :f :txn :value [[:append 7 3]]}
         ok (assoc committed :type :ok :exec-lengths {0 3})
         read-op {:type :invoke :process 2 :f :txn :value [[:r 7 nil]]}
-        check (fn [values]
+        check (fn [exec-reply values]
                 (elle/check-exec-replies
                   {:valid? true}
-                  [uncertain reply committed ok read-op
-                   (assoc read-op :type :ok :value [[:r 7 values]])]))]
-    (is (= :info (:type reply)))
-    (is (= true (:valid? (check [1 2 3]))))
-    (is (= false (:valid? (check [1 3]))))))
+                  [uncertain exec-reply committed ok read-op
+                   (assoc read-op :type :ok :value [[:r 7 values]])]))
+        unknown (reply "ERR operation outcome unknown")
+        other-error (reply "ERR value is not an integer or out of range")]
+    (is (= :info (:type unknown)))
+    (is (= true (:valid? (check unknown [1 2 3]))))
+    (is (= false (:valid? (check unknown [1 3]))))
+    (is (= :unknown (:valid? (check other-error [1 2 3]))))))

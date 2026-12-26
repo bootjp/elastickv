@@ -72,15 +72,14 @@
         {:index (:index op) :key k :token token}))))
 
 (defn- unobserved-exec-outcome? [op]
-  ;; Every slot returned an unclassified error. The atomic append model can
-  ;; treat the entire transaction as indeterminate when it has no slot results
-  ;; or definite rejections to account for.
+  ;; Every slot has an unknown outcome and no reply was observed.
+  ;; Archived histories can carry the older generic :redis label.
   (let [errors (:exec-errors op)]
     (and (= :info (:type op))
          (empty? (:exec-observations op))
          (seq errors)
          (= (count (:value op)) (count errors))
-         (every? #(= :redis (:error %)) errors)
+         (every? #(contains? #{:outcome-unknown :redis} (:error %)) errors)
          (not (:exec-arity op))
          (not (:invalid-exec-slots op)))))
 
