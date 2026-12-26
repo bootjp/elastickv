@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,8 +16,10 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/redcon"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"pgregory.net/rapid"
 )
 
 func TestRESPFrameBoundaries(t *testing.T) {
@@ -36,6 +39,38 @@ func TestRESPFrameBoundaries(t *testing.T) {
 	args, err = readCommand(stream)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("get"), {}}, args)
+}
+
+func TestRESPFramePipeline(t *testing.T) {
+	t.Parallel()
+	rapid.Check(t, func(t *rapid.T) {
+		arg := rapid.SliceOfN(rapid.Byte(), 0, maxPayload/maxArguments)
+		frame := rapid.SliceOfN(arg, 1, maxArguments)
+		commands := rapid.SliceOfN(frame, 2, 6).Draw(t, "pipeline")
+		var wire []byte
+		for _, args := range commands {
+			wire = redcon.AppendArray(wire, len(args))
+			for _, payload := range args {
+				wire = redcon.AppendBulk(wire, payload)
+			}
+		}
+		// Each bulk fits, but the sum exceeds the remaining frame budget.
+		first := rapid.IntRange(1, maxPayload).Draw(t, "first")
+		wire = redcon.AppendArray(wire, 2)
+		wire = redcon.AppendBulk(wire, make([]byte, first))
+		wire = redcon.AppendBulk(wire, make([]byte, maxPayload-first+1))
+		reader := bufio.NewReaderSize(bytes.NewReader(wire), 32)
+		for _, want := range commands {
+			got, err := readCommand(reader)
+			require.NoError(t, err)
+			require.Len(t, got, len(want))
+			for i := range want {
+				require.True(t, bytes.Equal(want[i], got[i]))
+			}
+		}
+		_, err := readCommand(reader)
+		require.ErrorIs(t, err, errInvalidFrame)
+	})
 }
 
 type testStorage struct {

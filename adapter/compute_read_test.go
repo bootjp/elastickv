@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -85,6 +86,43 @@ func TestComputeProjectionSingleCut(t *testing.T) {
 	require.Len(t, reply.Results, probes)
 	require.False(t, reply.Results[0].Found)
 	require.Equal(t, [][]byte{[]byte("old")}, reply.Results[1].Values)
+	require.Zero(t, server.tracker.Oldest())
+}
+
+type computeLastProbeStore struct {
+	store.MVCCStore
+	hit bool
+}
+
+func (s *computeLastProbeStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	value, err := s.MVCCStore.GetAt(ctx, key, ts)
+	if err == nil {
+		s.hit = true
+	}
+	return value, err
+}
+
+func TestComputeRejectsLostSingleGroupFence(t *testing.T) {
+	t.Parallel()
+	server, st, _ := computeFixture(t)
+	key := []byte("cache:single")
+	require.NoError(t, st.PutAt(t.Context(), redisStrKey(key), []byte("value"), 1, 0))
+	local := &computeLastProbeStore{MVCCStore: st.MVCCStore}
+	engine := &redisIndexTestEngine{readFence: func(context.Context) error {
+		// Both positions around the clock sample succeed. The leader becomes
+		// unavailable only after the primary string probe has returned.
+		if local.hit {
+			return kv.ErrLeaderNotFound
+		}
+		return nil
+	}}
+	server.store = kv.NewShardStore(distribution.NewEngineWithDefaultRoute(), map[uint64]*kv.ShardGroup{
+		1: {Store: local, Engine: engine},
+	})
+	reply, err := server.Project(t.Context(), redisGetPlan(key))
+	require.True(t, local.hit)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Nil(t, reply)
 	require.Zero(t, server.tracker.Oldest())
 }
 

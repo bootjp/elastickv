@@ -15,7 +15,7 @@ import (
 	"github.com/bootjp/elastickv/internal/serverwiring"
 	"github.com/bootjp/elastickv/internal/testutil"
 	pb "github.com/bootjp/elastickv/proto"
-	"github.com/stretchr/testify/assert"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -37,9 +37,12 @@ func TestComputeTransferAndSplit(t *testing.T) {
 	}
 	check := func(k []byte, want string) {
 		t.Helper()
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			require.Equal(c, want, get(k), "key %q", k)
+		var reply string
+		require.Eventually(t, func() bool {
+			reply = get(k)
+			return !strings.HasPrefix(reply, "-TRYAGAIN ")
 		}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+		require.Equal(t, want, reply, "key %q", k)
 	}
 	const before = "$6\r\nbefore\r\n"
 	check(key, before)
@@ -47,13 +50,15 @@ func TestComputeTransferAndSplit(t *testing.T) {
 	target := (source + 1) % len(nodes)
 	admin, ok := ingress.engineForGroup(1).(raftengine.Admin)
 	require.True(t, ok)
-	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
-	err := admin.TransferLeadershipToServer(ctx, endpoints[target].id, endpoints[target].raftAddrs[1])
-	cancel()
-	require.NoError(t, err)
-	waitForGroupLeaderOnNode(t, nodes, 1, target, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
-	check(key, before)
-	waitComputeCutover(t, nodes[target], func() string { return get(key) }, before)
+	checkComputeDuringTransition(t, func() string { return get(key) }, before, func() {
+		ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+		err := admin.TransferLeadershipToServer(ctx, endpoints[target].id, endpoints[target].raftAddrs[1])
+		cancel()
+		require.NoError(t, err)
+		waitForGroupLeaderOnNode(t, nodes, 1, target, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+		check(key, before)
+		waitComputeCutover(t, nodes[target])
+	})
 	assertBootstrapSplitMigrationDataMoved(t, nodes, wrapped, []byte("before"))
 	check(key, before)
 	group2 := waitForGroupLeader(t, nodes, 2, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
@@ -81,7 +86,39 @@ func startComputeIngress(t *testing.T, node *bootstrapE2ENode) pb.ComputeReadCli
 	return pb.NewComputeReadClient(dialComputeTest(t, ca, addr, "compute.example"))
 }
 
-func waitComputeCutover(t *testing.T, leader *bootstrapE2ENode, get func() string, expected string) {
+// Arm the reader before the transfer and keep it running through the split.
+// Validate every reply, including the last outstanding GET before returning.
+func checkComputeDuringTransition(t *testing.T, get func() string, expected string, transition func()) {
+	t.Helper()
+	started := make(chan struct{})
+	done := make(chan struct{})
+	var reader errgroup.Group
+	reader.Go(func() error {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		actual := get()
+		close(started)
+		for {
+			if actual != expected && !strings.HasPrefix(actual, "-TRYAGAIN ") {
+				return errors.Newf("unexpected read during transfer or split: %q", actual)
+			}
+			select {
+			case <-done:
+				return nil
+			case <-ticker.C:
+				actual = get()
+			}
+		}
+	})
+	defer func() {
+		close(done)
+		require.NoError(t, reader.Wait())
+	}()
+	<-started
+	transition()
+}
+
+func waitComputeCutover(t *testing.T, leader *bootstrapE2ENode) {
 	t.Helper()
 	snapshot, err := leader.distCatalog.Snapshot(t.Context())
 	require.NoError(t, err)
@@ -96,8 +133,6 @@ func waitComputeCutover(t *testing.T, leader *bootstrapE2ENode, get func() strin
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		actual := get()
-		require.True(t, actual == expected || strings.HasPrefix(actual, "-TRYAGAIN "), "unexpected read during cutover: %q", actual)
 		jobs, err := leader.distCatalog.ListSplitJobs(ctx)
 		require.NoError(t, err)
 		require.Len(t, jobs, 1)

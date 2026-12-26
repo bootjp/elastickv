@@ -92,7 +92,7 @@ func (s *computeReadServer) project(ctx context.Context, plan *pb.ComputeReadReq
 	if err := snapshot.execute(ctx, plan, reply); err != nil {
 		return nil, err
 	}
-	if err := timed.Validate(ctx); err != nil {
+	if err := timed.ValidateAllGroups(ctx); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	// Timed validation alone cannot detect a catalog change, including

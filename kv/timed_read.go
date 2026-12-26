@@ -45,7 +45,7 @@ func (s TimedReadSnapshot) Dispatch(ctx context.Context, coord Coordinator, req 
 	if req == nil || !req.IsTxn || req.StartTS != s.Timestamp() {
 		return nil, errors.WithStack(ErrReadSnapshotScope)
 	}
-	if len(s.positions) == 0 {
+	if len(s.positions) <= 1 {
 		return DispatchWithReadTimestamp(s.read.timestamp.WithDispatchVoucher(ctx), coord, req)
 	}
 	floor, version, err := s.mutationFloor(ctx, coord, req)
@@ -192,6 +192,16 @@ func (s TimedReadSnapshot) pointParticipant(key []byte) (uint64, bool) {
 // Validate catches a later apply in a group whose watermark was below the
 // global snapshot: a newly applied version there can still sort below StartTS.
 func (s TimedReadSnapshot) Validate(ctx context.Context) error {
+	if len(s.positions) <= 1 {
+		return nil
+	}
+	return s.ValidateAllGroups(ctx)
+}
+
+// ValidateAllGroups rechecks every sampled ShardStore position, even for a
+// single group. Remote reads require a final leader fence before publishing.
+// Local scripts only need Validate to guard against cross-group skew.
+func (s TimedReadSnapshot) ValidateAllGroups(ctx context.Context) error {
 	if s.reader == nil {
 		return nil
 	}
@@ -243,7 +253,7 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	}
 	snapshot := TimedReadSnapshot{read: r.register(stamp), Instant: instant}
 	r.remember(snapshot.read)
-	if reader, sharded := r.st.(timedPositionReader); sharded && len(positions) > 1 {
+	if reader, sharded := r.st.(timedPositionReader); sharded {
 		snapshot.reader = reader
 		snapshot.positions = positions
 		snapshot.shards = shards
