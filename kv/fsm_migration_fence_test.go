@@ -1796,3 +1796,38 @@ func TestFSMAbortCleanupBypassesTargetReadiness(t *testing.T) {
 	_, intentErr := fsm.store.GetAt(ctx, txnIntentKey(primaryKey), ^uint64(0))
 	require.ErrorIs(t, intentErr, store.ErrKeyNotFound)
 }
+
+func TestFSMMutationFloorSnapshotSelection(t *testing.T) {
+	t.Parallel()
+	engine := distribution.NewEngine()
+	applyComposed1Snapshot(t, engine, 1, []distribution.RouteDescriptor{{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive, MinWriteTSExclusive: 50}})
+	fsm := newComposed1FSM(t, engine, 1)
+	applyComposed1Snapshot(t, engine, 2, []distribution.RouteDescriptor{{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive, MinWriteTSExclusive: 100}})
+	pinned, err := fsm.routeFloorSnapshotForRequest(t.Context(), &pb.Request{ObservedRouteVersion: 1})
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	muts := []*pb.Mutation{{Op: pb.Op_DEL, Key: []byte("k")}}
+	for _, tc := range []struct {
+		name    string
+		snap    RouteSnapshot
+		ts      uint64
+		allowed bool
+	}{
+		{"at pinned floor", pinned, 50, false},
+		{"above pinned below live", pinned, 51, true},
+		{"at live floor", nil, 100, false},
+		{"above live floor", nil, 101, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, admissionErr := fsm.uniqueMutationsAboveFloorWithSnapshot(t.Context(), muts, nil, tc.ts, tc.snap)
+			_, commitErr := fsm.uniqueTxnMutationsAboveFloorWithSnapshot(t.Context(), muts, tc.ts, tc.snap)
+			for _, err := range []error{admissionErr, commitErr} {
+				if tc.allowed {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, ErrRouteWriteTimestampTooLow)
+				}
+			}
+		})
+	}
+}

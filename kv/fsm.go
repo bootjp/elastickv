@@ -2696,18 +2696,8 @@ func (f *kvFSM) uniqueMutationsAboveFloorWithSnapshot(
 	if err := f.verifyRouteNotFencedForMutations(ctx, uniq, writeFenceBypassKeySet(writeFenceBypassKeys)); err != nil {
 		return nil, err
 	}
-	if err := f.verifyTargetReadinessForMutations(ctx, uniq); err != nil {
+	if err := f.verifyMutationReadinessAndFloor(ctx, uniq, commitTS, floorSnap); err != nil {
 		return nil, err
-	}
-	if err := verifyRouteWriteTimestampFloorsForMutationsFromSnapshot(floorSnap, uniq, commitTS); err != nil {
-		return nil, err
-	}
-	// Only for requests that pinned no route version; see
-	// validateRawMutationForApply for why a pinned view must not be re-checked.
-	if floorSnap == nil {
-		if err := f.verifyRouteWriteFloorForMutations(ctx, uniq, commitTS); err != nil {
-			return nil, err
-		}
 	}
 	return uniq, nil
 }
@@ -2779,20 +2769,23 @@ func (f *kvFSM) uniqueTxnMutationsAboveFloorWithSnapshot(
 	if err := f.rejectReservedControlMutations(uniq); err != nil {
 		return nil, err
 	}
-	if err := f.verifyTargetReadinessForMutations(ctx, uniq); err != nil {
+	if err := f.verifyMutationReadinessAndFloor(ctx, uniq, commitTS, floorSnap); err != nil {
 		return nil, err
-	}
-	if err := verifyRouteWriteTimestampFloorsForMutationsFromSnapshot(floorSnap, uniq, commitTS); err != nil {
-		return nil, err
-	}
-	// Only for requests that pinned no route version; see
-	// validateRawMutationForApply for why a pinned view must not be re-checked.
-	if floorSnap == nil {
-		if err := f.verifyRouteWriteFloorForMutations(ctx, uniq, commitTS); err != nil {
-			return nil, err
-		}
 	}
 	return uniq, nil
+}
+
+// Call after path-specific fence checks. COMMIT drains pre-fence locks
+// and must not acquire the admission checks used for new writes.
+func (f *kvFSM) verifyMutationReadinessAndFloor(ctx context.Context, muts []*pb.Mutation, commitTS uint64, floorSnap RouteSnapshot) error {
+	if err := f.verifyTargetReadinessForMutations(ctx, muts); err != nil {
+		return err
+	}
+	// A pinned request must never recheck the live floor after a route change.
+	if floorSnap != nil {
+		return verifyRouteWriteTimestampFloorsForMutationsFromSnapshot(floorSnap, muts, commitTS)
+	}
+	return f.verifyRouteWriteFloorForMutations(ctx, muts, commitTS)
 }
 
 // dedupProbeOnePhase first checks target readiness, then verifies the exact
