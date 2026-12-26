@@ -16,6 +16,13 @@ on-disk keys, peer RPCs, membership and timestamp issuance stay unchanged.
                                                         storageOnly node
                                                         KV, catalog, Raft
 
+## Implementation
+
+Build the standalone process from `cmd/redis-compute`. The optional listener in
+`internal/server/compute.go` serves the contract in `proto/compute_read.proto`.
+See the [deployment guide](../redis_compute.md) for certificates, limits and
+rollback. The parent design tracks the remaining commands and adapters.
+
 ## Decisions
 
 ### Two separate trust boundaries
@@ -68,11 +75,11 @@ with the active timestamp tracker. Use `kv.BeginTimedReadTimestamp` for
 the same applied MVCC cut and data leader expiry sample used by Lua.
 Use the issued capability for every probe through the sharded store.
 Keep the request open until reads and validation finish. Validate timed
-positions and recheck the catalog version captured before the clock
-sample on every path, including a single group. Carry that version
-through the probes. A changed route,
-leadership failure, compaction, stale ownership or incomplete proof fails
-the entire read. Terminal admission and cleanup apply on every path.
+positions with `ValidateAllGroups` and recheck the catalog version captured
+before the clock sample on every path, including a single group. Carry
+that version through the probes. A changed route, leadership failure,
+compaction, stale ownership or incomplete proof fails the entire read.
+Terminal admission and cleanup apply on every path.
 There is no cross-request handle. Never assemble a response from two
 snapshots or silently substitute an empty result on failure.
 
@@ -82,7 +89,8 @@ binary data, empty bulk vs null, tombstones and current HLL behavior.
 On a miss, distinguish expired or empty collections from live non-strings
 using list metadata, legacy layouts, stream metadata, wide-column members
 and aggregate lengths including deltas for hashes, sets and sorted sets.
-A list uses metadata or delta presence regardless of its stored length. Live non-strings yield WRONGTYPE.
+A list uses metadata or delta presence regardless of its stored length.
+Live non-strings yield WRONGTYPE.
 Share the Redis decision logic with combined mode where practical and
 test parity on the same data.
 
@@ -112,6 +120,15 @@ correctness over throughput and may reject reads under concurrent writes.
 3. Run race tests, import guards, lint, the normal Jepsen suites and
    scheduled stress. These suites check combined-mode regressions. Record
    separate evidence for the new path. Include a cost benchmark.
+
+Run the focused checks from the repository root. The split test starts
+three nodes and waits for the migration to complete.
+
+```sh
+go test -race -count=1 ./cmd/redis-compute ./internal ./internal/server ./adapter ./kv \
+  -run '^Test(Compute|RedisCompute|RESPFrame|StorageOnlyCompute|TimedSnapshot)'
+go test ./adapter -run '^$' -bench '^BenchmarkRedisComputeGETCodec$' -benchmem
+```
 
 Roll out to a reserved read-only workload. Drain clients and stop compute
 to roll back. Remove the optional listener settings on storage restart.
