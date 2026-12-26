@@ -1,0 +1,126 @@
+package kv
+
+import (
+	"context"
+
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
+)
+
+// ResolveDynamoAttempt checks every dispatch that could have committed the
+// same one-phase item write. A false result without error requires a later
+// write that prevents the original snapshot from ever applying.
+func ResolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], candidates []uint64) (bool, error) {
+	if req == nil || len(req.TxnAttemptID) != txnAttemptIDSize || len(candidates) == 0 || len(req.Elems) == 0 {
+		return false, ErrTransactionOutcomeUnknown
+	}
+	primary := transactionPrimaryKey(req.Elems, req.PrimaryKey)
+	if len(primary) == 0 {
+		return false, ErrTransactionOutcomeUnknown
+	}
+	local, err := dynamoReceiptStore(ctx, st, primary, req.ObservedRouteVersion)
+	if err != nil {
+		return false, errors.Join(ErrTransactionOutcomeUnknown, err)
+	}
+	landed, err := resolveDynamoAttempt(ctx, local, req, primary, candidates)
+	if err != nil {
+		return false, errors.Join(ErrTransactionOutcomeUnknown, err)
+	}
+	if !receiptRouteUnchanged(st, req.ObservedRouteVersion) {
+		return false, ErrTransactionOutcomeUnknown
+	}
+	return landed, nil
+}
+
+func receiptRouteUnchanged(st store.MVCCStore, observed uint64) bool {
+	if leader, ok := st.(*LeaderRoutedStore); ok {
+		st = leader.local
+	}
+	s, ok := st.(*ShardStore)
+	if !ok {
+		return true
+	}
+	version, tracked := DecodeObservedRouteVersion(observed)
+	return tracked && version == s.ReadFenceRouteVersion()
+}
+
+func dynamoReceiptStore(ctx context.Context, st store.MVCCStore, primary []byte, observed uint64) (store.MVCCStore, error) {
+	if leader, ok := st.(*LeaderRoutedStore); ok {
+		if leader.local == nil || (!leader.leaderOKForKey(ctx, primary) && !leader.tryLinearizableFence(ctx)) {
+			return nil, ErrTransactionOutcomeUnknown
+		}
+		st = leader.local
+	}
+	s, sharded := st.(*ShardStore)
+	if !sharded {
+		return st, nil
+	}
+	return s.dynamoReceiptStore(ctx, primary, observed)
+}
+
+func (s *ShardStore) dynamoReceiptStore(ctx context.Context, primary []byte, observed uint64) (store.MVCCStore, error) {
+	version, tracked := DecodeObservedRouteVersion(observed)
+	if !tracked {
+		return nil, ErrTransactionOutcomeUnknown
+	}
+	if err := s.awaitReadRouteVersion(ctx, version); err != nil {
+		return nil, err
+	}
+	_, group, current, ok := s.routeAndGroupForKeyWithVersion(primary)
+	if !ok || group == nil || group.Store == nil || current != version {
+		return nil, ErrTransactionOutcomeUnknown
+	}
+	engine := engineForGroup(group)
+	if engine != nil && !isLinearizableRaftLeader(ctx, engine) && !tryEngineLinearizableFence(ctx, engine) {
+		return nil, ErrTransactionOutcomeUnknown
+	}
+	return group.Store, nil
+}
+
+func resolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], primary []byte, candidates []uint64) (bool, error) {
+	// Read the OCC barrier first. A subsequent negative receipt read alone
+	// could otherwise race the delayed commit we are trying to rule out.
+	latest, exists, err := st.LatestCommitTS(ctx, primary)
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	meta := TxnMeta{PrimaryKey: primary, AttemptID: req.TxnAttemptID, DynamoItemReceipt: req.DynamoItemReceipt}
+	key := meta.attemptReceiptKey()
+	for _, ts := range candidates {
+		found, probeErr := txnReceiptAtKey(ctx, st, req.TxnAttemptID, ts, key)
+		if found {
+			return true, nil
+		}
+		if probeErr != nil {
+			return false, probeErr
+		}
+	}
+	found, err := meta.receiptLatestForRetry(ctx, st, req.StartTS)
+	if found || err != nil {
+		return found, err
+	}
+	if !exists || latest <= req.StartTS {
+		return false, ErrTransactionOutcomeUnknown
+	}
+	return false, rejectCandidateVersions(ctx, st, req.Elems, candidates)
+}
+
+// A downgraded or foreign write at a candidate timestamp is ambiguous even
+// if every user byte happens to match. Only a receipt can prove success.
+func rejectCandidateVersions(ctx context.Context, st store.MVCCStore, elems []*Elem[OP], candidates []uint64) error {
+	for _, e := range elems {
+		if e == nil || len(e.Key) == 0 {
+			return ErrTransactionOutcomeUnknown
+		}
+		for _, ts := range candidates {
+			exists, err := st.CommittedVersionAt(ctx, e.Key, ts)
+			if err != nil {
+				return errors.WithStack(err)
+			}
+			if exists {
+				return ErrTransactionOutcomeUnknown
+			}
+		}
+	}
+	return nil
+}

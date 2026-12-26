@@ -261,8 +261,8 @@ func TestItemWriteDedup_CommitTimestampCollisionIsNotReceipt(t *testing.T) {
 	key := []byte("item")
 	require.NoError(t, st.PutAt(ctx, key, []byte("other-writer"), 100, 0))
 	pending := &reusableItemWrite{
-		probeKey: key,
-		plan: &itemWritePlan{req: &kv.OperationGroup[kv.OP]{Elems: []*kv.Elem[kv.OP]{
+		candidates: []uint64{95},
+		plan: &itemWritePlan{req: &kv.OperationGroup[kv.OP]{TxnAttemptID: []byte("abcdefgh12345678"), StartTS: 12, Elems: []*kv.Elem[kv.OP]{
 			{Op: kv.Put, Key: key, Value: []byte("our-write")},
 		}}},
 	}
@@ -280,12 +280,15 @@ func TestItemWriteDedup_SecondaryMismatchIsNotReceipt(t *testing.T) {
 	primary, secondary := []byte("item"), []byte("index")
 	require.NoError(t, st.PutAt(ctx, primary, []byte("ours"), 100, 0))
 	require.NoError(t, st.PutAt(ctx, secondary, []byte("other"), 100, 0))
-	matches, err := server.reuseWriteSetMatches(ctx, []*kv.Elem[kv.OP]{
+	req := &kv.OperationGroup[kv.OP]{TxnAttemptID: []byte("abcdefgh12345678"), StartTS: 12, Elems: []*kv.Elem[kv.OP]{
 		{Op: kv.Put, Key: primary, Value: []byte("ours")},
 		{Op: kv.Put, Key: secondary, Value: []byte("ours")},
-	}, 100)
-	require.NoError(t, err)
-	require.False(t, matches)
+	}}
+	pending := &reusableItemWrite{plan: &itemWritePlan{req: req}, candidates: []uint64{95}}
+	plan, kept, err := server.resolveReuseWriteConflict(ctx, "jepsen_append", pending, 100, store.ErrWriteConflict)
+	require.Nil(t, plan)
+	require.Same(t, pending, kept)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 }
 
 func TestItemWriteDedup_DeleteTombstoneIsNotReceipt(t *testing.T) {
@@ -296,11 +299,14 @@ func TestItemWriteDedup_DeleteTombstoneIsNotReceipt(t *testing.T) {
 	key := []byte("item")
 	require.NoError(t, st.PutAt(ctx, key, []byte("old"), 10, 0))
 	require.NoError(t, st.DeleteAt(ctx, key, 100))
-	matches, err := server.reuseWriteSetMatches(ctx, []*kv.Elem[kv.OP]{
+	req := &kv.OperationGroup[kv.OP]{TxnAttemptID: []byte("abcdefgh12345678"), StartTS: 12, Elems: []*kv.Elem[kv.OP]{
 		{Op: kv.Del, Key: key},
-	}, 100)
-	require.NoError(t, err)
-	require.False(t, matches)
+	}}
+	pending := &reusableItemWrite{plan: &itemWritePlan{req: req}, candidates: []uint64{95}}
+	plan, kept, err := server.resolveReuseWriteConflict(ctx, "jepsen_append", pending, 100, store.ErrWriteConflict)
+	require.Nil(t, plan)
+	require.Same(t, pending, kept)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 }
 
 // TestItemWriteDedup_GenuineConflictRecomputes: attempt 1 pre-rejects; before

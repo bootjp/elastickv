@@ -5,14 +5,16 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 )
 
 const fencedRaftEngineMarker = "etcd+m1b\n"
 
 type RaftEngineMarker struct {
-	Engine RaftEngineType
-	Fenced bool
+	Engine         RaftEngineType
+	Fenced         bool
+	DynamoReceipts bool
 }
 
 // ReadRaftEngineMarkerFence accepts both the legacy marker and the M1b fence.
@@ -25,14 +27,15 @@ func ReadRaftEngineMarkerFence(path string) (RaftEngineMarker, bool, error) {
 		}
 		return RaftEngineMarker{}, false, errors.WithStack(err)
 	}
-	if string(data) == fencedRaftEngineMarker {
-		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}, true, nil
+	base, required := raftbootstrap.SplitDynamoReceiptMarker(string(data))
+	if base == fencedRaftEngineMarker {
+		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true, DynamoReceipts: required}, true, nil
 	}
-	engineType, err := ParseRaftEngineType(strings.TrimSpace(string(data)))
+	engineType, err := ParseRaftEngineType(strings.TrimSpace(base))
 	if err != nil {
 		return RaftEngineMarker{}, false, errors.Wrapf(err, "invalid raft engine marker %s", path)
 	}
-	return RaftEngineMarker{Engine: engineType}, true, nil
+	return RaftEngineMarker{Engine: engineType, DynamoReceipts: required}, true, nil
 }
 
 // PrepareFreshRaftEngineMarkerFence fences an uninitialized data group before
@@ -118,7 +121,7 @@ func UpgradeRaftEngineMarkerFence(dir string) error {
 		return errors.WithStack(err)
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(fencedRaftEngineMarker); err != nil {
+	if _, err := tmp.WriteString(raftbootstrap.WithDynamoReceiptMarker(fencedRaftEngineMarker, marker.DynamoReceipts)); err != nil {
 		_ = tmp.Close()
 		return errors.WithStack(err)
 	}

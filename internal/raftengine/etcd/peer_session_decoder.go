@@ -40,6 +40,15 @@ func PeerSessionMethods(group uint64, learners []uint64) []peersession.Method {
 }
 
 func peerDecodeRoute(group uint64, raw []byte, learner func(uint64) bool) (peersession.Message, error) {
+	// The transport independently enforces whether this process is in
+	// required mode. Inspect the inner canonical route for both formats.
+	if bytes.HasPrefix(raw, []byte(receiptWireMagic)) {
+		inner, err := unframeReceiptMessage(group, raw)
+		if err != nil {
+			return peersession.Message{}, peersession.ErrFormat
+		}
+		raw = inner
+	}
 	msg, err := peerDecodeRaft(raw)
 	if err != nil {
 		return peersession.Message{}, peersession.ErrFormat

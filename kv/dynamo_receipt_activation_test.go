@@ -1,0 +1,132 @@
+package kv
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/stretchr/testify/require"
+)
+
+func requireDynamoTestDir(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+	require.NoError(t, raftbootstrap.NewStore(dir).RequireDynamoReceipts(nil))
+}
+
+func TestDynamoReceiptQuorumAndChange(t *testing.T) {
+	const gid = 7
+	nodes := newFenceTestCluster(t, gid, func(dir string) { requireDynamoTestDir(t, dir) })
+	leader := waitRedisFenceGCLeader(t, nodes, "")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	g := leader.group
+	require.True(t, g.RequiresDynamoItemReceipts())
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	data, err := marshalDynamoItemFrame(itemReceiptRequest(key, 10, 20, 0, "ours"))
+	require.NoError(t, err)
+	assertInactive := func() {
+		t.Helper()
+		_, err := g.Engine.Propose(ctx, data)
+		require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	}
+	assertInactive()
+	ready := func(context.Context, string) error { return nil }
+	missing := func(context.Context, string, uint64, uint64) error { return context.DeadlineExceeded }
+	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), ErrDynamoReceiptInactive)
+	require.NoError(t, g.activateAttempts(ctx, ready))
+	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), context.DeadlineExceeded)
+	assertInactive()
+	n, _, ok := g.attemptCut()
+	require.True(t, ok)
+	marker := dynamoActivationMarker(gid, n)
+	// Knowing the marker and the configuration cannot replace a capability probe.
+	_, err = g.Engine.Propose(raftengine.WithProposalConfigurationFence(ctx, n.Index), marker)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	peers := map[string]uint64{}
+	for _, node := range nodes {
+		peers[node.peer.Address] = raftengine.DeriveNodeID(node.peer.ID)
+	}
+	probed := map[string]uint64{}
+	require.NoError(t, g.activateDynamoReceipts(ctx, func(_ context.Context, addr string, group, id uint64) error {
+		require.Equal(t, uint64(gid), group)
+		probed[addr] = id
+		return nil
+	}))
+	require.Equal(t, peers, probed)
+	for _, node := range nodes {
+		require.Eventually(t, func() bool { return requireDynamoActivation(ctx, node.group.Store, gid, &n) == nil }, 5*time.Second, 10*time.Millisecond)
+	}
+	target := nodes[0]
+	if target == leader {
+		target = nodes[1]
+	}
+	transfer, ok := g.Engine.(interface {
+		TransferLeadershipToServer(context.Context, string, string) error
+	})
+	require.True(t, ok)
+	require.NoError(t, transfer.TransferLeadershipToServer(ctx, target.peer.ID, target.peer.Address))
+	g = waitRedisFenceGCLeader(t, nodes, target.peer.ID).group
+	require.NoError(t, g.activateDynamoReceipts(ctx, missing), "a leader transfer alone retains the prior proof")
+	result, err := g.Engine.Propose(ctx, data)
+	require.NoError(t, err)
+	require.Nil(t, result.Response)
+	value, err := g.Store.GetAt(ctx, key, 20)
+	require.NoError(t, err)
+	require.Equal(t, []byte("ours"), value)
+	checkDynamoLearnerFences(t, ctx, g, n, data)
+}
+
+func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, old raftengine.NativeConfiguration, data []byte) {
+	t.Helper()
+	admin, ok := g.Engine.(interface {
+		AddLearner(context.Context, string, string, uint64) (uint64, error)
+	})
+	require.True(t, ok)
+	_, err := admin.AddLearner(ctx, "waiting", "127.0.0.1:1", old.Index)
+	require.NoError(t, err)
+	_, err = g.Engine.Propose(ctx, data)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	routes := distribution.NewEngine()
+	gid := g.attemptGroupID()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 1, GroupID: gid}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{gid: g})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	active, err := shards.DynamoItemReceiptsActive(ctx, key)
+	require.False(t, active)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive, "a stale certificate does not reopen the table format")
+	require.NoError(t, g.activateAttempts(ctx, func(context.Context, string) error { return nil }))
+	n, _, ok := g.attemptCut()
+	require.True(t, ok)
+	require.NotEqual(t, n.Index, old.Index)
+	require.Len(t, n.Learners, 1)
+	var probes int
+	err = g.activateDynamoReceipts(ctx, func(_ context.Context, _ string, _, id uint64) error {
+		probes++
+		if id == n.Learners[0] {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 4, probes)
+	_, err = g.Engine.Propose(ctx, data)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	// A stale private proof must not be reusable at a newer cut.
+	stale := dynamoActivationMarker(g.attemptGroupID(), old)
+	proof := context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), dynamoReceiptProofKey{}, stale)
+	_, err = g.Engine.Propose(proof, stale)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	require.NoError(t, g.activateDynamoReceipts(ctx, func(context.Context, string, uint64, uint64) error { return nil }))
+	require.NoError(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &n))
+	active, err = shards.DynamoItemReceiptsActive(ctx, key)
+	require.NoError(t, err)
+	require.True(t, active)
+	require.ErrorIs(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
+}

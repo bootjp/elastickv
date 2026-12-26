@@ -441,9 +441,9 @@ func TestTxnAttemptRetryIgnoresForeignReceiptBeforeStart(t *testing.T) {
 	receipt, err := TxnAttemptReceiptMutation(foreign, key)
 	require.NoError(t, err)
 	require.NoError(t, st.PutAt(t.Context(), receipt.Key, receipt.Value, 20, 0))
-	landed, err := txnAttemptReceiptLatestForRetry(t.Context(), st, []byte("current-attempt!"), 30, key)
+	landed, err := (TxnMeta{AttemptID: []byte("current-attempt!"), PrimaryKey: key}).receiptLatestForRetry(t.Context(), st, 30)
 	require.NoError(t, err)
 	require.False(t, landed)
-	_, err = txnAttemptReceiptLatestForRetry(t.Context(), st, []byte("current-attempt!"), 10, key)
+	_, err = (TxnMeta{AttemptID: []byte("current-attempt!"), PrimaryKey: key}).receiptLatestForRetry(t.Context(), st, 10)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }

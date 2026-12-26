@@ -159,3 +159,39 @@ this change. The feature adds background probes, a control entry per
 certification and a fixed transport header per required-mode message.
 To stop issuing new attempts use the existing DynamoDB one-phase switch.
 Keep binaries that understand the committed frames and directory fence.
+
+## Operational checks
+
+An ordinary fresh learner waits for AddLearner before opening the public
+services. Until then it answers only the static transaction capability
+part of the existing distribution probe. This answer is bound to its
+Raft listener and does not claim migration readiness. Protected startup
+keeps its existing admission path.
+
+An unprotected restore can use the selected snapshot index as a
+conservative configuration index. A changed index invalidates both
+certificates even when the addresses are unchanged. After the first
+activation a new local item plan fails until the background worker
+has recertified the group. Keep all members reachable during recovery.
+Do not resume traffic while `transaction receipt activation deferred`
+continues to appear in the logs. A retry keeps its original format.
+The same check after WAL replay refuses to start a restored replica
+whose directory lacks the required marker for its durable activation.
+
+For the process-level test, build the parent server from a clean V4
+checkout and use an absolute path to that executable in the candidate
+checkout.
+
+```sh
+ELASTICKV_RECEIPT_BASELINE=/absolute/path/to/v4-server \
+  go test ./internal/server -count=1 -timeout=3m -run '^TestDynamoReceiptRollingUpgrade$'
+```
+
+The test uses disposable directories and loopback endpoints. It rolls
+one member at a time, transfers leadership to an upgraded member,
+drains clients, switches all three members and transfers leadership
+again. It compares actual stored receipt records on every replica and
+requires the old binary to reject the upgraded directory. To opt out of
+one-phase deduplication explicitly, set
+`ELASTICKV_DYNAMODB_ONEPHASE_DEDUP=0`. This does not undo a protocol
+switch or allow an older executable to rejoin.

@@ -1,0 +1,181 @@
+package adapter
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+)
+
+// The original append commits, then a successful reuse writes no second
+// receipt. The client sees a conflict for both replies. Even after an
+// activation cut the first receipt must remain sufficient evidence.
+func TestItemWriteDedupLostNoOpReply(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	coord := &lostItemNoOpCoordinator{dedupTestCoordinator: newDedupTestCoordinator(st, 1, true)}
+	schema, server := newDedupItemWriteServer(st, coord, true)
+	seedDedupItem(t, st, schema, "1", "2")
+
+	plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, schema))
+	require.Equal(t, 2, coord.dispatches)
+	require.Equal(t, 1, coord.probeNoOps)
+	require.Equal(t, coord.attemptIDs[0], coord.attemptIDs[1])
+}
+
+type lostItemNoOpCoordinator struct {
+	*dedupTestCoordinator
+}
+
+func (c *lostItemNoOpCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	resp, err := c.dedupTestCoordinator.Dispatch(ctx, req)
+	if err == nil && req.PrevCommitTS != 0 && c.dispatches == 2 && c.probeNoOps == 1 {
+		return nil, store.ErrWriteConflict
+	}
+	return resp, err
+}
+
+type itemFormatStore struct {
+	store.MVCCStore
+	store.ExactValueReader
+	active bool
+	route  uint64
+	probes int
+}
+
+func (s *itemFormatStore) DynamoItemReceiptsActive(context.Context, []byte) (bool, error) {
+	s.probes++
+	return s.active, nil
+}
+func (s *itemFormatStore) ReadFenceRouteVersion() uint64 { return s.route }
+
+type itemFormatCoordinator struct {
+	*dedupTestCoordinator
+	writes []kv.OperationGroup[kv.OP]
+	after  func()
+	err    error
+	remote bool
+}
+
+func (c *itemFormatCoordinator) IsLeaderForKey([]byte) bool { return !c.remote }
+func (c *itemFormatCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	if isDynamoSnapshotSealRequest(req) {
+		return c.dedupTestCoordinator.Dispatch(ctx, req)
+	}
+	c.writes = append(c.writes, *req)
+	if len(c.writes) > 1 {
+		return nil, store.ErrWriteConflict
+	}
+	resp, err := c.occAdapterCoordinator.Dispatch(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if c.after != nil {
+		c.after()
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	return resp, nil
+}
+
+func newItemFormatServer(t *testing.T, active bool) (*DynamoDBServer, *itemFormatStore, *itemFormatCoordinator) {
+	t.Helper()
+	local := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, local.Close()) })
+	reader, ok := local.(store.ExactValueReader)
+	require.True(t, ok)
+	st := &itemFormatStore{MVCCStore: local, ExactValueReader: reader, active: active}
+	coord := &itemFormatCoordinator{dedupTestCoordinator: newDedupTestCoordinator(local, 0, false)}
+	schema, server := newDedupItemWriteServer(st, coord, true)
+	seedDedupItem(t, local, schema, "1", "2")
+	return server, st, coord
+}
+
+func TestItemWriteDedupPreservesFormatAcrossCut(t *testing.T) {
+	t.Parallel()
+	for _, active := range []bool{false, true} {
+		server, st, coord := newItemFormatServer(t, active)
+		coord.after = func() { st.active = !active }
+		coord.err = store.ErrWriteConflict
+		plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+		require.NoError(t, err)
+		require.NotNil(t, plan)
+		require.Len(t, coord.writes, 2)
+		first, second := coord.writes[0], coord.writes[1]
+		require.Equal(t, active, first.DynamoItemReceipt)
+		require.Equal(t, first.DynamoItemReceipt, second.DynamoItemReceipt)
+		require.Equal(t, first.CommitTS, second.PrevCommitTS)
+		require.Equal(t, first.TxnAttemptID, second.TxnAttemptID)
+		require.Equal(t, first.PrimaryKey, second.PrimaryKey)
+		require.Equal(t, kv.ObservedRouteVersionZero, second.ObservedRouteVersion)
+		require.Equal(t, 1, st.probes, "a reuse must not renegotiate")
+		require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, dedupItemTable()))
+	}
+}
+
+func TestItemWriteDedupPrimaryBeforeGSI(t *testing.T) {
+	t.Parallel()
+	server, _, coord := newItemFormatServer(t, true)
+	item := []byte(kv.DynamoItemPrefix + "table|1|a")
+	gsi := []byte(kv.DynamoGSIPrefix + "table|1|index|a")
+	elems := []*kv.Elem[kv.OP]{{Op: kv.Put, Key: item, Value: []byte("value")}, {Op: kv.Put, Key: gsi, Value: item}}
+	require.Equal(t, gsi, kv.PrimaryKeyForElems(elems))
+	_, _, err := server.itemWriteFirstAttempt(t.Context(), "jepsen_append", appendListInput().Key, func(uint64) (*itemWritePlan, error) {
+		return &itemWritePlan{generation: 1, req: &kv.OperationGroup[kv.OP]{IsTxn: true, Elems: elems}}, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, coord.writes, 1)
+	require.Equal(t, item, coord.writes[0].PrimaryKey)
+	require.True(t, coord.writes[0].DynamoItemReceipt)
+}
+
+func TestItemWriteDedupRouteChangedOrOwnerLost(t *testing.T) {
+	t.Parallel()
+	for _, changeRoute := range []bool{false, true} {
+		server, st, coord := newItemFormatServer(t, true)
+		coord.after = func() {
+			if changeRoute {
+				st.route++
+			} else {
+				coord.remote = true
+			}
+		}
+		coord.err = store.ErrWriteConflict
+		plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+		if changeRoute {
+			require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+		}
+		require.Len(t, coord.writes, 1)
+		require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, dedupItemTable()))
+	}
+}
+
+func TestItemWriteDedupRemoteOwnerDoesNotMintTimestamp(t *testing.T) {
+	t.Parallel()
+	server, _, coord := newItemFormatServer(t, true)
+	coord.remote = true
+	coord.err = store.ErrWriteConflict
+	_, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Len(t, coord.writes, 1)
+	require.Zero(t, coord.writes[0].CommitTS)
+	require.Empty(t, coord.writes[0].TxnAttemptID)
+}
+
+func TestItemWriteDedupNoDowngradeOnRecertification(t *testing.T) {
+	t.Parallel()
+	server, _, coord := newItemFormatServer(t, true)
+	WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error { return kv.ErrTxnAttemptInactive })(server)
+	_, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.ErrorIs(t, err, kv.ErrDynamoReceiptInactive)
+	require.Empty(t, coord.writes)
+}

@@ -877,8 +877,12 @@ func (e *Engine) queuePipelineStartup(migration bool) error {
 		return errors.Wrap(errStoragePipelineResource, "startup receipt reservation")
 	}
 	fsm, index, dataDir := e.fsm, e.applied, e.dataDir
+	group, required := e.groupID, e.RequiresDynamoItemReceipts()
 	task := &pipelineTask{permit: permit, startup: true, startupMigration: migration, diskFence: p.diskIssued}
 	task.work = storageWork{token: task, retainedBytes: pipelineTaskOverhead, run: func() (any, error) {
+		if err := validateReceiptRecovery(fsm, group, required); err != nil {
+			return nil, p.firstFailure(err)
+		}
 		return nil, p.runPipelineStartup(fsm, index, dataDir, migration)
 	}}
 	p.applyDeferred = append(p.applyDeferred, task)

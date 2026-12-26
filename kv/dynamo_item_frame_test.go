@@ -1,0 +1,83 @@
+package kv
+
+import (
+	"testing"
+
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+func itemReceiptRequest(key []byte, start, commit, prev uint64, v string) *pb.Request {
+	r := onePhaseReq(start, commit, prev, key, []byte(v))
+	r.Mutations[0].Value[0] = txnMetaVersionV5
+	return r
+}
+
+func TestDynamoItemRejectUnframed(t *testing.T) {
+	t.Parallel()
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	req := itemReceiptRequest(key, 10, 20, 0, "x")
+	single, err := proto.Marshal(req)
+	require.NoError(t, err)
+	batch, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{onePhaseReq(10, 12, 0, []byte("unrelated"), []byte("x")), req}})
+	require.NoError(t, err)
+	for _, data := range [][]byte{single, prependByte(raftEncodeSingle, single), batch, prependByte(raftEncodeBatch, batch)} {
+		st := store.NewMVCCStore()
+		f := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+		require.IsType(t, (*haltApplyResponse)(nil), f.Apply(data))
+		require.Zero(t, st.LastCommitTS())
+		require.NoError(t, st.Close())
+	}
+}
+
+func TestDynamoItemFrameShape(t *testing.T) {
+	t.Parallel()
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	other := []byte(DynamoItemPrefix + "table|1|b")
+	index := []byte(DynamoGSIPrefix + "table|1|idx|a")
+	valid := itemReceiptRequest(key, 10, 20, 0, "v")
+	valid.Mutations = append(valid.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: other}, &pb.Mutation{Op: pb.Op_PUT, Key: index, Value: key})
+	data, err := marshalDynamoItemFrame(valid)
+	require.NoError(t, err)
+	got, err := DecodeDynamoItemRaftPayload(data)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(valid, got))
+	for _, data := range [][]byte{nil, data[:4], data[:len(data)-1], append(append([]byte(nil), data...), 8, 1), append(append([]byte(nil), data...), 0x98, 0x06, 1)} {
+		_, err := DecodeDynamoItemRaftPayload(data)
+		require.Error(t, err)
+	}
+	for name, mutate := range map[string]func(*pb.Request){
+		"missing header":    func(r *pb.Request) { r.Mutations[0] = nil },
+		"swapped":           func(r *pb.Request) { r.Mutations[1], r.Mutations[2] = r.Mutations[2], r.Mutations[1] },
+		"duplicate":         func(r *pb.Request) { r.Mutations[2].Key = key },
+		"two puts":          func(r *pb.Request) { r.Mutations[2].Op = pb.Op_PUT },
+		"other generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
+		"malformed index":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|") },
+		"foreign index":     func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "other|1|idx|b") },
+		"wrong index value": func(r *pb.Request) { r.Mutations[3].Value = other },
+		"invalid delete":    func(r *pb.Request) { r.Mutations[2].Value = other },
+		"cas":               func(r *pb.Request) { r.Mutations[1].ExpectedCommitTs = 11 },
+		"zero commit":       func(r *pb.Request) { r.Ts = 20 },
+		"other phase":       func(r *pb.Request) { r.Phase = pb.Phase_PREPARE },
+		"bypass":            func(r *pb.Request) { r.WriteFenceBypassKeys = [][]byte{key} },
+		"v4":                func(r *pb.Request) { r.Mutations[0].Value[0] = txnMetaVersionV4 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := proto.CloneOf(valid)
+			mutate(r)
+			_, err := marshalDynamoItemFrame(r)
+			require.ErrorIs(t, err, ErrInvalidRequest)
+		})
+	}
+}
+
+func TestDynamoItemKeyShape(t *testing.T) {
+	t.Parallel()
+	for _, suffix := range []string{"table|", "table||item", "|1|item", "table|1|", "table|x|item", "table|01|item", "table|18446744073709551616|x"} {
+		r := itemReceiptRequest([]byte(DynamoItemPrefix+suffix), 10, 20, 0, "v")
+		_, err := DecodeTxnMeta(r.Mutations[0].Value)
+		require.ErrorIs(t, err, ErrTxnInvalidMeta, suffix)
+	}
+}

@@ -61,10 +61,11 @@ const (
 )
 
 type Inspection struct {
-	Class  Classification
-	Marker MarkerState
-	Fenced bool
-	Intent *Intent
+	Class          Classification
+	Marker         MarkerState
+	Fenced         bool
+	DynamoReceipts bool
+	Intent         *Intent
 }
 
 // Store requires an existing directory and a single startup owner. Its mutex
@@ -89,7 +90,11 @@ func (s *Store) UpgradeRequiredMarkerFence(expected Identity) (bool, error) {
 	if err != nil || fenced {
 		return false, err
 	}
-	if err := s.replace(MarkerFile, []byte(MarkerV2)); err != nil {
+	required, err := DynamoReceiptFence(s.dir)
+	if err != nil {
+		return false, err
+	}
+	if err := s.replace(MarkerFile, []byte(WithDynamoReceiptMarker(MarkerV2, required))); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -107,7 +112,8 @@ func (s *Store) inspectRequiredMarkerFence(expected Identity) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !present || (string(marker) != MarkerV1 && string(marker) != MarkerV2) {
+	base, _ := SplitDynamoReceiptMarker(string(marker))
+	if !present || (base != MarkerV1 && base != MarkerV2) {
 		return false, errors.WithStack(ErrInconsistent)
 	}
 	data, present, err := readBounded(s.dir, IntentFile)
@@ -124,7 +130,7 @@ func (s *Store) inspectRequiredMarkerFence(expected Identity) (bool, error) {
 	if intent.Identity != expected {
 		return false, errors.WithStack(ErrInconsistent)
 	}
-	return string(marker) == MarkerV2, nil
+	return base == MarkerV2, nil
 }
 
 // LoadIntent returns the strict durable intent when present. It does not
@@ -211,7 +217,8 @@ func (s *Store) AdvancePolicy(expected Witness, next PolicyRecord) error {
 }
 
 func ParseMarker(data []byte) (MarkerState, error) {
-	switch string(data) {
+	base, _ := SplitDynamoReceiptMarker(string(data))
+	switch base {
 	case MarkerV1, MarkerV2:
 		return MarkerRequired, nil
 	case "etcd", "etcd\n", MarkerLegacyFenced:
@@ -242,7 +249,9 @@ func (s *Store) inspect(e Evidence) (Inspection, error) {
 		if err != nil {
 			return classifiedError(r, err)
 		}
-		r.Fenced = string(b) == MarkerLegacyFenced || string(b) == MarkerV2
+		base, required := SplitDynamoReceiptMarker(string(b))
+		r.DynamoReceipts = required
+		r.Fenced = base == MarkerLegacyFenced || base == MarkerV2
 	}
 	b, present, err = readBounded(s.dir, IntentFile)
 	if err != nil {
@@ -408,7 +417,7 @@ func (s *Store) publish(in Intent, e Evidence, validate func(Intent, Evidence) e
 	if old.Fenced {
 		marker = MarkerV2
 	}
-	return s.replace(MarkerFile, []byte(marker))
+	return s.replace(MarkerFile, []byte(WithDynamoReceiptMarker(marker, old.DynamoReceipts)))
 }
 
 func validateExisting(old Inspection, in Intent, e Evidence) error {

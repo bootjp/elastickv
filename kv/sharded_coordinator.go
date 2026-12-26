@@ -1870,7 +1870,7 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 		return nil, errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
 	singleShard := len(gids) == 1 && c.allReadKeysInShard(req.ReadKeys, gids[0])
-	if err := c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSuppliedStartTS); err != nil {
+	if err := c.validateTxnStart(ctx, req, singleShard, callerSuppliedStartTS); err != nil {
 		return nil, err
 	}
 	commitTS, err := c.settleTxnCommitTimestamp(ctx, singleShard, req.StartTS, req.CommitTS, req.Elems, grouped, bypassKeysByGroup)
@@ -1883,7 +1883,7 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 		gid := gids[0]
 		return c.dispatchSingleShardTxn(ctx, gid, singleShardTxn{
 			startTS: req.StartTS, mutations: grouped[gid], readKeys: req.ReadKeys,
-			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID},
+			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID, DynamoItemReceipt: req.DynamoItemReceipt},
 			observedRouteVersion: observedRouteVersion, bypassKeys: bypassKeysByGroup[gid],
 		})
 	}
@@ -1943,6 +1943,13 @@ func (c *ShardedCoordinator) settleTxnCommitTimestamp(
 		return 0, err
 	}
 	return settled, nil
+}
+
+func (c *ShardedCoordinator) validateTxnStart(ctx context.Context, req *OperationGroup[OP], singleShard, callerSupplied bool) error {
+	if req.DynamoItemReceipt && !singleShard {
+		return errors.WithStack(ErrDynamoReceiptInactive)
+	}
+	return c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSupplied)
 }
 
 func (c *ShardedCoordinator) validateCallerSuppliedTxnStart(ctx context.Context, startTS uint64, singleShard, callerSupplied bool) error {
@@ -3527,6 +3534,9 @@ func validateOperationGroup(reqs *OperationGroup[OP]) error {
 }
 
 func validOperationAttempt(reqs *OperationGroup[OP]) bool {
+	if reqs.DynamoItemReceipt {
+		return validItemAttemptOperation(reqs)
+	}
 	return len(reqs.TxnAttemptID) == 0 || (reqs.IsTxn && len(reqs.TxnAttemptID) == txnAttemptIDSize)
 }
 

@@ -86,6 +86,7 @@ func (c StartupGatedCoordinator) NextAfter(ctx context.Context, min uint64) (uin
 }
 
 type StartupPublicKVGate struct {
+	Joining      bool
 	Domain       *BootstrapDomain
 	ready        atomic.Bool
 	BlockMutator func() bool
@@ -107,12 +108,24 @@ func (g *StartupPublicKVGate) UnaryInterceptor(
 	if g != nil && g.Domain != nil && info != nil {
 		return g.protectedUnary(ctx, req, info, handler)
 	}
+	// An ordinary unseeded learner cannot become ready until AddLearner,
+	// which in turn needs proof of its transaction formats. Answer only
+	// this read-only probe, without entering the gated runtime handler.
+	if g.preJoinProbe(info) {
+		if peer, ok := info.Server.(interface{ PreJoinReceiptCapabilities() []string }); ok {
+			return &pb.GetSplitMigrationCapabilityResponse{Capabilities: peer.PreJoinReceiptCapabilities()}, nil
+		}
+	}
 	if g != nil && info != nil && startupRotationGatedMethod(info.FullMethod) && g.Blocked() {
 		// Return a raw gRPC status so clients and retry policy see Unavailable.
 		//nolint:wrapcheck
 		return nil, status.Error(codes.Unavailable, "startup rotation has not completed")
 	}
 	return handler(ctx, req)
+}
+
+func (g *StartupPublicKVGate) preJoinProbe(info *grpc.UnaryServerInfo) bool {
+	return g != nil && g.Joining && !g.ready.Load() && info != nil && info.FullMethod == pb.Distribution_GetSplitMigrationCapability_FullMethodName
 }
 
 func (g *StartupPublicKVGate) StreamInterceptor(

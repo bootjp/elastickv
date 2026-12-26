@@ -1,0 +1,274 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+// Use the real pre-change executable. The candidate is this test binary's
+// standard server entry point. No test hook can select its receipt format.
+func TestDynamoReceiptRollingUpgrade(t *testing.T) {
+	baseline := os.Getenv("ELASTICKV_RECEIPT_BASELINE")
+	if baseline == "" {
+		t.Skip("set ELASTICKV_RECEIPT_BASELINE to a pre-activation server binary")
+	}
+	require.True(t, filepath.IsAbs(baseline))
+	c := newReceiptCluster(t)
+	for i := range c.nodes {
+		c.start(i, baseline, false)
+	}
+	leader := c.waitLeader()
+	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	c.put(leader, 0)
+	// Transfer to an upgraded node while both other replicas are legacy.
+	for j := 1; j <= len(c.nodes); j++ {
+		i := (leader + j) % len(c.nodes)
+		c.stop(i)
+		c.start(i, "", false)
+		c.waitApplied(i, c.status(c.waitLeader()).GetCommitIndex())
+		if j == 1 {
+			c.transfer(leader, i)
+		}
+		c.put(c.waitLeader(), j)
+	}
+	c.drain()
+	before := c.checkReplicas(false, 0)
+	for i := range c.nodes {
+		c.start(i, "", true)
+	}
+	leader = c.waitLeader()
+	// Allow a full capability retry after all voters have started. The
+	// offline check below requires actual V5 receipts for both writes.
+	time.Sleep(6 * time.Second)
+	c.put(leader, 4)
+	target := (leader + 1) % len(c.nodes)
+	c.transfer(leader, target)
+	c.put(target, 5)
+	c.drain()
+	require.Equal(t, before, c.checkReplicas(true, 2), "the pre-cut table receipt changed")
+	c.start(0, baseline, false)
+	select {
+	case err := <-c.nodes[0].done:
+		require.Error(t, err)
+	case <-time.After(bootstrapE2EWaitTimeout):
+		t.Fatal("old binary started with the required marker")
+	}
+	output, err := os.ReadFile(c.nodes[0].log)
+	require.NoError(t, err)
+	require.Contains(t, string(output), "invalid raft engine marker")
+}
+
+type receiptProcess struct {
+	bootstrapE2EEndpoint
+	admin pb.RaftAdminClient
+	cmd   *exec.Cmd
+	done  <-chan error
+	log   string
+}
+
+type receiptCluster struct {
+	t                *testing.T
+	dir              string
+	nodes            []receiptProcess
+	members, mapping string
+}
+
+func newReceiptCluster(t *testing.T) *receiptCluster {
+	t.Helper()
+	endpoints, listeners := allocateBootstrapE2EEndpoints(t, 3)
+	closeBootstrapE2EListeners(listeners)
+	c := &receiptCluster{t: t, dir: t.TempDir(), members: bootstrapMembersArg(endpoints)}
+	var mapping []string
+	for _, ep := range endpoints {
+		conn, err := grpc.NewClient(ep.raftAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		c.nodes = append(c.nodes, receiptProcess{bootstrapE2EEndpoint: ep, admin: pb.NewRaftAdminClient(conn)})
+		mapping = append(mapping, ep.raftAddr+"="+ep.dynamoAddr)
+	}
+	c.mapping = strings.Join(mapping, ",")
+	return c
+}
+
+func (c *receiptCluster) start(i int, baseline string, required bool) {
+	t, n := c.t, &c.nodes[i]
+	t.Helper()
+	binary := baseline
+	var args []string
+	if binary == "" {
+		binary = os.Args[0]
+		args = []string{"-test.run=^TestShutdownProcess$", "--"}
+	}
+	args = append(args, "--raftId="+n.id, "--raftDataDir="+c.dir, "--address="+n.raftAddr, "--raftBootstrapMembers="+c.members,
+		"--raftDynamoMap="+c.mapping, "--dynamoAddress="+n.dynamoAddr, "--healthAddress="+n.redisAddr,
+		"--redisAddress=", "--s3Address=", "--sqsAddress=", "--metricsAddress=", "--pprofAddress=")
+	cmd := exec.CommandContext(t.Context(), binary, args...)
+	mode := "0"
+	if required {
+		mode = "1"
+	}
+	cmd.Env = append(os.Environ(), shutdownProcessTestEnv+"=1", dynamoReceiptEnv+"="+mode)
+	log, err := os.CreateTemp(c.dir, n.id+"-*.log")
+	require.NoError(t, err)
+	cmd.Stdout, cmd.Stderr = log, log
+	require.NoError(t, cmd.Start())
+	require.NoError(t, log.Close())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	n.cmd, n.done, n.log = cmd, done, log.Name()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+		if t.Failed() {
+			b, err := os.ReadFile(log.Name())
+			if err == nil {
+				t.Log(string(b[max(0, len(b)-1800):]))
+			}
+		}
+	})
+}
+
+func (c *receiptCluster) stop(i int) {
+	c.t.Helper()
+	require.NoError(c.t, c.nodes[i].cmd.Process.Signal(syscall.SIGTERM))
+	c.awaitStop(i)
+}
+
+func (c *receiptCluster) awaitStop(i int) {
+	c.t.Helper()
+	select {
+	case err := <-c.nodes[i].done:
+		require.NoError(c.t, err)
+	case <-time.After(bootstrapE2EWaitTimeout):
+		c.t.Fatal("shutdown timed out", i)
+	}
+}
+
+func (c *receiptCluster) status(i int) *pb.RaftAdminStatusResponse {
+	ctx, cancel := context.WithTimeout(c.t.Context(), bootstrapE2ERPCRequestTimeout)
+	defer cancel()
+	resp, err := c.nodes[i].admin.Status(ctx, &pb.RaftAdminStatusRequest{})
+	if err != nil {
+		return nil
+	}
+	return resp
+}
+
+func (c *receiptCluster) waitLeader() int {
+	c.t.Helper()
+	leader := -1
+	require.Eventually(c.t, func() bool {
+		for i := range c.nodes {
+			if c.status(i).GetState() == pb.RaftAdminState_RAFT_ADMIN_STATE_LEADER {
+				leader = i
+				return true
+			}
+		}
+		return false
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	return leader
+}
+
+func (c *receiptCluster) waitApplied(i int, index uint64) {
+	c.t.Helper()
+	require.NotZero(c.t, index)
+	require.Eventually(c.t, func() bool { return c.status(i).GetAppliedIndex() >= index }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+}
+
+func (c *receiptCluster) transfer(leader, target int) {
+	c.t.Helper()
+	node := &c.nodes[target]
+	ctx, cancel := context.WithTimeout(c.t.Context(), bootstrapE2EWaitTimeout)
+	defer cancel()
+	_, err := c.nodes[leader].admin.TransferLeadership(ctx, &pb.RaftAdminTransferLeadershipRequest{TargetId: node.id, TargetAddress: node.raftAddr})
+	require.NoError(c.t, err)
+	require.Eventually(c.t, func() bool { return c.status(target).GetState() == pb.RaftAdminState_RAFT_ADMIN_STATE_LEADER }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+}
+
+func (c *receiptCluster) drain() {
+	c.t.Helper()
+	index := c.status(c.waitLeader()).GetCommitIndex()
+	for i := range c.nodes {
+		c.waitApplied(i, index)
+	}
+	for i := range c.nodes {
+		require.NoError(c.t, c.nodes[i].cmd.Process.Signal(syscall.SIGTERM))
+	}
+	for i := range c.nodes {
+		c.awaitStop(i)
+	}
+}
+
+func (c *receiptCluster) put(i, key int) {
+	c.t.Helper()
+	c.call(i, "PutItem", fmt.Sprintf(`{"TableName":"receipt-test","Item":{"id":{"S":"item-%d"}}}`, key))
+}
+
+func (c *receiptCluster) call(i int, action, body string) {
+	c.t.Helper()
+	require.EventuallyWithT(c.t, func(t *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(c.t.Context(), bootstrapE2ERPCRequestTimeout)
+		defer cancel()
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+c.nodes[i].dynamoAddr+"/", strings.NewReader(body))
+		require.NoError(t, err)
+		r.Header.Set("X-Amz-Target", "DynamoDB_20120810."+action)
+		r.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		resp, err := http.DefaultClient.Do(r)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		output, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(output))
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+}
+
+func (c *receiptCluster) checkReplicas(required bool, count int) []*store.KVPair {
+	c.t.Helper()
+	var first []*store.KVPair
+	for _, node := range c.nodes {
+		dir := filepath.Join(c.dir, node.id)
+		on, err := raftbootstrap.DynamoReceiptFence(dir)
+		require.NoError(c.t, err)
+		require.Equal(c.t, required, on)
+		db, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
+		require.NoError(c.t, err)
+		table := c.scan(db, "!txn|meta|attempt|")
+		items := c.scan(db, "!txn|meta|ddb-item|")
+		require.NoError(c.t, db.Close())
+		require.Len(c.t, table, 1)
+		require.Len(c.t, items, count)
+		all := slices.Concat(table, items)
+		if first == nil {
+			first = all
+		} else {
+			require.Equal(c.t, first, all)
+		}
+	}
+	return first[:1]
+}
+
+func (c *receiptCluster) scan(db store.MVCCStore, prefix string) []*store.KVPair {
+	c.t.Helper()
+	result, err := db.ScanAt(c.t.Context(), []byte(prefix), []byte(strings.TrimSuffix(prefix, "|")+"}"), 20, math.MaxUint64)
+	require.NoError(c.t, err)
+	return result
+}

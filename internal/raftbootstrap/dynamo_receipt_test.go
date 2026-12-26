@@ -1,0 +1,85 @@
+package raftbootstrap
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestDynamoReceiptMarkerSurvivesProtectedPublication(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		from, want string
+		m1b        bool
+	}{
+		{"etcd+ddi1\n", "etcd-bootstrap-v1+ddi1\n", false},
+		{"etcd+m1b+ddi1\n", "etcd-bootstrap-v2-m1b+ddi1\n", true},
+	} {
+		t.Run(tc.from, func(t *testing.T) {
+			dir := t.TempDir()
+			files := NewStore(dir)
+			in, e := fixture(t)
+			put(t, dir, MarkerFile, []byte(tc.from))
+			require.NoError(t, files.Publish(in, e))
+			require.Equal(t, tc.want, string(diskBytes(t, dir, MarkerFile)))
+			require.NoError(t, files.Publish(in, e))
+			fenced, err := files.InspectRequiredMarkerFence(in.Identity)
+			require.NoError(t, err)
+			require.Equal(t, tc.m1b, fenced)
+			_, err = files.UpgradeRequiredMarkerFence(in.Identity)
+			require.NoError(t, err)
+			require.Equal(t, "etcd-bootstrap-v2-m1b+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
+		})
+	}
+}
+
+func TestDynamoReceiptFencePublicationBoundaries(t *testing.T) {
+	t.Parallel()
+	for _, step := range steps {
+		t.Run(step, func(t *testing.T) {
+			dir := t.TempDir()
+			files := NewStore(dir)
+			put(t, dir, MarkerFile, []byte(MarkerLegacyFenced))
+			instrument(files, func(event string) error {
+				if event == MarkerFile+":"+step {
+					return errDisk
+				}
+				return nil
+			}, func(string) {}, 0, "")
+			require.ErrorIs(t, files.RequireDynamoReceipts(nil), errDisk)
+			require.Contains(t, []string{MarkerLegacyFenced, "etcd+m1b+ddi1\n"}, string(diskBytes(t, dir, MarkerFile)))
+			reopened := NewStore(dir)
+			require.NoError(t, reopened.RequireDynamoReceipts(nil))
+			required, err := DynamoReceiptFence(dir)
+			require.NoError(t, err)
+			require.True(t, required)
+			require.Equal(t, "etcd+m1b+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
+		})
+	}
+}
+
+func TestDynamoReceiptFenceRequiresCompletePair(t *testing.T) {
+	t.Parallel()
+	in, e := fixture(t)
+	dir := t.TempDir()
+	files := NewStore(dir)
+	require.ErrorIs(t, files.RequireDynamoReceipts(nil), ErrInconsistent)
+	put(t, dir, MarkerFile, []byte(MarkerV1))
+	require.ErrorIs(t, files.RequireDynamoReceipts(&in), ErrInconsistent)
+	require.ErrorIs(t, files.RequireDynamoReceipts(nil), ErrInconsistent)
+	require.Equal(t, MarkerV1, string(diskBytes(t, dir, MarkerFile)))
+	for _, raw := range []string{"etcd+ddi1+ddi1\n", "etcd+m1b+ddi1", "etcd+ddi2\n", "unknown+ddi1\n"} {
+		put(t, dir, MarkerFile, []byte(raw))
+		require.Error(t, files.RequireDynamoReceipts(nil))
+		require.Equal(t, raw, string(diskBytes(t, dir, MarkerFile)))
+	}
+	put(t, dir, MarkerFile, []byte("etcd\n"))
+	require.NoError(t, files.Publish(in, e))
+	require.ErrorIs(t, files.RequireDynamoReceipts(nil), ErrInconsistent)
+	other := in
+	other.Identity.Group++
+	require.Error(t, files.RequireDynamoReceipts(&other))
+	require.NoError(t, files.RequireDynamoReceipts(&in))
+	require.Equal(t, "etcd-bootstrap-v1+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
+	require.NoError(t, files.RequireDynamoReceipts(&in))
+}

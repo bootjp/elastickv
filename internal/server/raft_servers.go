@@ -200,7 +200,7 @@ func startRaftServers(
 				adapter.WithInternalMVCCLearnerCompletion(rt.StateMachine),
 			)...,
 		))
-		pb.RegisterDistributionServer(gs, distServer)
+		pb.RegisterDistributionServer(gs, receiptDistributionServer(distServer, clusterbootstrap.RuntimeCore(rt).SnapshotEngine(), rt.Spec.ID, raftID))
 		registerAdminServerIfPresent(gs, adminServer)
 		registerLegacyRedisFenceGC(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token)
 		registerRedisTxnCleanup(gs, runtimes, rt, shardGroups, defaultGroupID, adminGRPCOpts.Token, coordinate)

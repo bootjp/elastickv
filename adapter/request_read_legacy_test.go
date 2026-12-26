@@ -5,7 +5,6 @@ package adapter
 var legacyRequestReadScopes = map[string]bool{
 	"redis_ttl_inline_migrator.go:scanTTLInlineMigrationRaw":       true,
 	"dynamodb_item_read.go:readItemAtKeyAt":                        true,
-	"dynamodb_item_write.go:reuseMutationMatches":                  true,
 	"dynamodb_keys.go:scanAllByPrefixAt":                           true,
 	"dynamodb_migration.go:isTableGenerationEmpty":                 true,
 	"dynamodb_migration.go:scanLegacyMigrationPage":                true,
@@ -170,7 +169,6 @@ var legacyRequestReadScopes = map[string]bool{
 // Explicit pagination, eventual schema planning and committed-version protocols.
 var historicalRequestReadScopes = map[string]bool{
 	"request_read.go:manifestVersionGetAt":             true,
-	"dynamodb_item_write.go:reuseMutationMatches":      true,
 	"dynamodb_lease.go:loadSpeculativeSchema":          true,
 	"dynamodb_lease.go:resolveTransactGetItemKeys":     true,
 	"dynamodb_locks.go:sealedReadTimestamp":            true,

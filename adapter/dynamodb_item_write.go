@@ -248,18 +248,16 @@ type reusableItemWrite struct {
 	// next retry passes it as PrevCommitTS so the FSM probes exactly the attempt
 	// that might have landed.
 	commitTS uint64
-	// probeKey is kv.PrimaryKeyForElems(plan.req.Elems) — the same key the FSM
-	// uses as meta.PrimaryKey — so the adapter-side self-inflicted-conflict guard
-	// and the FSM dedup probe agree on the point they query (R4).
-	probeKey []byte
+	// A retry may have no-op'ed. Keep every candidate, including the
+	// original dispatch, until we prove its outcome.
+	candidates []uint64
 }
 
 // retryItemWriteWithGenerationDedup is the option-2 retry loop. The first
 // attempt computes the write set from a fresh read; any retryable failure makes
 // the next iteration REUSE that write set under a fresh commit_ts carrying
-// prev_commit_ts, so the FSM no-ops if the prior attempt already landed. A
-// genuine WriteConflict on a reuse (the self-conflict probe missed) drops the
-// pending attempt and recomputes from a fresh read.
+// prev_commit_ts, so the FSM no-ops if the prior attempt already landed. A fresh plan is legal only
+// after a proven rejection or a fenced negative receipt and an OCC barrier.
 func (d *DynamoDBServer) retryItemWriteWithGenerationDedup(
 	ctx context.Context,
 	tableName string,
@@ -308,6 +306,7 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	attrs map[string]attributeValue,
 	prepare func(readTS uint64) (*itemWritePlan, error),
 ) (*itemWritePlan, *reusableItemWrite, error) {
+	observed := d.itemAttemptRoute()
 	readTimestamp, err := d.sealedItemReadTimestamp(ctx, tableName, attrs, "dynamodb item-write: begin read timestamp")
 	if err != nil {
 		return nil, nil, err
@@ -320,26 +319,73 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	if plan.req == nil {
 		return plan, nil, nil
 	}
-	legacy, err := d.itemWriteLegacyAttempt(ctx, plan.req)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Allocate through the coordinator so TSO-enabled deployments use the
-	// same timestamp source as Dispatch. The fallback still honors the HLC
-	// physical-ceiling fence.
-	commitTS, err := kv.NextTimestampAfterThrough(ctx, d.coordinator, readTS, "dynamodb item-write first attempt: allocate commitTS")
-	if err != nil {
-		return nil, nil, errors.WithStack(err)
-	}
 	plan.req.StartTS = readTS
-	plan.req.CommitTS = commitTS
-	if err := setItemWriteAttemptID(plan.req, legacy); err != nil {
+	legacy, err := d.prepareItemAttempt(ctx, plan.req, observed)
+	if err != nil {
 		return nil, nil, err
 	}
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
-		return itemWriteDispatchFailure(plan, readTimestamp, commitTS, legacy, dispErr)
+		return itemWriteDispatchFailure(plan, readTimestamp, plan.req.CommitTS, legacy, dispErr)
 	}
 	return d.finishItemWriteAttempt(ctx, tableName, plan)
+}
+
+// Choose the format once, on the owner of the actual item. An index entry
+// or the old physical location can precede the target in byte order.
+func (d *DynamoDBServer) prepareItemAttempt(ctx context.Context, req *kv.OperationGroup[kv.OP], observed uint64) (bool, error) {
+	if len(req.Elems) == 0 || req.Elems[0] == nil || len(req.Elems[0].Key) == 0 {
+		return false, errors.New("missing DynamoDB item mutation")
+	}
+	key := req.Elems[0].Key
+	if !d.itemAttemptOwner(key) {
+		// Forward once. Only the leader may issue the commit timestamp.
+		return true, nil
+	}
+	legacy, err := d.itemWriteLegacyAttempt(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	if err := d.selectItemReceipt(ctx, req, key, legacy); err != nil {
+		return false, err
+	}
+	if !legacy {
+		if observed != d.itemAttemptRoute() {
+			return false, kv.ErrRouteWriteFenced
+		}
+		req.ObservedRouteVersion = observed
+	}
+	// Allocate through the coordinator so TSO-enabled deployments use the
+	// same timestamp source as Dispatch.
+	req.CommitTS, err = kv.NextTimestampAfterThrough(ctx, d.coordinator, req.StartTS, "dynamodb item-write first attempt: allocate commitTS")
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	return legacy, setItemWriteAttemptID(req, legacy)
+}
+
+func (d *DynamoDBServer) itemAttemptOwner(key []byte) bool {
+	return d.coordinator.IsLeader() && d.coordinator.IsLeaderForKey(key)
+}
+
+func (d *DynamoDBServer) selectItemReceipt(ctx context.Context, req *kv.OperationGroup[kv.OP], key []byte, legacy bool) error {
+	gate, ok := d.store.(interface {
+		DynamoItemReceiptsActive(context.Context, []byte) (bool, error)
+	})
+	if !ok {
+		return nil
+	}
+	active, err := gate.DynamoItemReceiptsActive(ctx, key)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if active && legacy {
+		return kv.ErrDynamoReceiptInactive
+	}
+	if active {
+		req.DynamoItemReceipt = true
+		req.PrimaryKey = bytes.Clone(key)
+	}
+	return nil
 }
 
 func itemWriteDispatchFailure(plan *itemWritePlan, readTimestamp kv.ReadTimestamp, commitTS uint64, legacy bool, dispErr error) (*itemWritePlan, *reusableItemWrite, error) {
@@ -352,8 +398,19 @@ func itemWriteDispatchFailure(plan *itemWritePlan, readTimestamp kv.ReadTimestam
 	}
 	return nil, &reusableItemWrite{
 		plan: plan, readTimestamp: readTimestamp, commitTS: commitTS,
-		probeKey: kv.PrimaryKeyForElems(plan.req.Elems),
+		candidates: []uint64{commitTS},
 	}, dispErr
+}
+
+func (d *DynamoDBServer) itemAttemptRoute() uint64 {
+	if routes, ok := d.store.(interface{ ReadFenceRouteVersion() uint64 }); ok {
+		version := routes.ReadFenceRouteVersion()
+		if version == 0 {
+			return kv.ObservedRouteVersionZero
+		}
+		return kv.EncodeObservedRouteVersion(version)
+	}
+	return 0
 }
 
 func (d *DynamoDBServer) itemWriteLegacyAttempt(ctx context.Context, req *kv.OperationGroup[kv.OP]) (bool, error) {
@@ -390,6 +447,12 @@ func (d *DynamoDBServer) itemWriteReuseAttempt(
 	tableName string,
 	pending *reusableItemWrite,
 ) (*itemWritePlan, *reusableItemWrite, error) {
+	if pending.plan.req.ObservedRouteVersion != d.itemAttemptRoute() {
+		return nil, pending, kv.ErrTransactionOutcomeUnknown
+	}
+	if !d.itemAttemptOwner(pending.plan.req.Elems[0].Key) {
+		return d.resolveReuseWriteConflict(ctx, tableName, pending, 0, kv.ErrTransactionOutcomeUnknown)
+	}
 	commitTS, err := kv.NextTimestampAfterThrough(ctx, d.coordinator, pending.plan.req.StartTS, "dynamodb item-write reuse: allocate commitTS")
 	if err != nil {
 		return nil, pending, errors.WithStack(err)
@@ -400,10 +463,7 @@ func (d *DynamoDBServer) itemWriteReuseAttempt(
 	if dispErr == nil {
 		return d.finishItemWriteAttempt(ctx, tableName, pending.plan)
 	}
-	if errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown) {
-		return nil, pending, dispErr
-	}
-	if errors.Is(dispErr, store.ErrWriteConflict) {
+	if errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown) || errors.Is(dispErr, store.ErrWriteConflict) || errors.Is(dispErr, kv.ErrDynamoReceiptInactive) {
 		return d.resolveReuseWriteConflict(ctx, tableName, pending, commitTS, dispErr)
 	}
 	if isRetryableTransactWriteError(dispErr) {
@@ -412,6 +472,7 @@ func (d *DynamoDBServer) itemWriteReuseAttempt(
 		// rejections are retryable but happen before this write set can apply,
 		// so keep the older witness.
 		if shouldPreserveTransactWriteAttempt(dispErr) {
+			pending.candidates = append(pending.candidates, commitTS)
 			pending.commitTS = commitTS
 		}
 		return nil, pending, dispErr
@@ -419,93 +480,23 @@ func (d *DynamoDBServer) itemWriteReuseAttempt(
 	return nil, nil, dispErr
 }
 
-// resolveReuseWriteConflict handles a WriteConflict from a reuse dispatch via
-// the self-inflicted-conflict guard: probe whether THIS reuse's commit_ts
-// actually landed (the apply may have committed but surfaced WriteConflict under
-// churn). On a hit the conflict is against our own commit — return the cached
-// plan, no double-apply. On a miss the write key is genuinely held by another
-// txn — drop pending so the next iteration recomputes from a fresh read.
+// A successful no-op may itself lose its reply. Only the receipt for the
+// immutable attempt can authorize returning its cached result.
 func (d *DynamoDBServer) resolveReuseWriteConflict(
-	ctx context.Context,
-	tableName string,
-	pending *reusableItemWrite,
-	commitTS uint64,
-	dispErr error,
+	ctx context.Context, tableName string, pending *reusableItemWrite, commitTS uint64, dispErr error,
 ) (*itemWritePlan, *reusableItemWrite, error) {
-	if len(pending.probeKey) > 0 {
-		landed, perr := d.store.CommittedVersionAt(ctx, pending.probeKey, commitTS)
-		if perr != nil {
-			// Fail closed: a probe read error makes "did our reuse land?"
-			// unknowable, and a blind recompute would double-append if it HAD
-			// landed. Surface the probe error instead of silently recomputing,
-			// matching the FSM-side dedupProbeOnePhase (kv/fsm.go) which also
-			// propagates probe errors. The wrapped error is non-retryable, so
-			// the loop returns it to the client rather than re-applying.
-			return nil, nil, errors.Wrap(perr, "dynamodb item-write: self-conflict probe")
-		}
-		if landed {
-			matches, matchErr := d.reuseWriteSetMatches(ctx, pending.plan.req.Elems, commitTS)
-			if matchErr != nil || !matches {
-				return nil, pending, errors.Wrap(kv.ErrTransactionOutcomeUnknown, "dynamodb item-write: reuse receipt does not prove this write set")
-			}
-			// The reuse landed at commitTS. Run the SAME generation fence +
-			// cleanup the normal success path runs (finishItemWriteAttempt), so
-			// a table dropped/recreated under us cleans up the landed write and
-			// recomputes instead of returning a stale plan (coderabbit major).
-			return d.finishItemWriteAttempt(ctx, tableName, pending.plan)
-		}
+	if commitTS != 0 {
+		pending.candidates = append(pending.candidates, commitTS)
 	}
-	// Probe missed (or no probe key): a genuine cross-writer conflict. dispErr
-	// is already wrapped by commitItemWrite; return it raw so the loop recomputes.
+	req := pending.plan.req
+	landed, err := kv.ResolveDynamoAttempt(ctx, d.store, req, pending.candidates)
+	if err != nil || d.itemAttemptRoute() != req.ObservedRouteVersion {
+		return nil, pending, errors.Join(kv.ErrTransactionOutcomeUnknown, err)
+	}
+	if landed {
+		return d.finishItemWriteAttempt(ctx, tableName, pending.plan)
+	}
 	return nil, nil, dispErr
-}
-
-// A commit timestamp can be reused across leadership handoff. An exact
-// version of only the primary key is not a receipt for this write set.
-func (d *DynamoDBServer) reuseWriteSetMatches(ctx context.Context, elems []*kv.Elem[kv.OP], commitTS uint64) (bool, error) {
-	if len(elems) == 0 {
-		return false, nil
-	}
-	hasPut := false
-	for _, elem := range elems {
-		if elem == nil {
-			return false, nil
-		}
-		matches, err := d.reuseMutationMatches(ctx, elem, commitTS)
-		if err != nil || !matches {
-			return false, err
-		}
-		if elem.Op == kv.Put {
-			hasPut = true
-		}
-	}
-	// Tombstones alone carry no value that distinguishes our delete from a
-	// different writer's delete at the same timestamp.
-	return hasPut, nil
-}
-
-func (d *DynamoDBServer) reuseMutationMatches(ctx context.Context, elem *kv.Elem[kv.OP], commitTS uint64) (bool, error) {
-	kv.ObserveReadForKeyThrough(d.coordinator, ctx, elem.Key)
-	landed, err := d.store.CommittedVersionAt(ctx, elem.Key, commitTS)
-	if err != nil || !landed {
-		return false, errors.Wrap(err, "probe reuse version")
-	}
-	value, err := historicalGetAt(ctx, d.store, elem.Key, commitTS)
-	switch elem.Op {
-	case kv.Put:
-		if err != nil {
-			return false, errors.Wrap(err, "read reuse value")
-		}
-		return bytes.Equal(value, elem.Value), nil
-	case kv.Del:
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return true, nil
-		}
-		return false, errors.Wrap(err, "read reuse tombstone")
-	case kv.DelPrefix, kv.CompareAndSwap:
-		return false, nil
-	}
-	return false, nil
 }
 
 // finishItemWriteAttempt runs the table-generation fence after a successful

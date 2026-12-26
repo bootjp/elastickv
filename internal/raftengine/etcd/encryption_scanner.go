@@ -159,6 +159,12 @@ func (s *encryptionScanner) isEncryptionRelevantEntry(ent *raftpb.Entry) (bool, 
 func encryptionRelevantPayload(payload []byte) bool {
 	// These data commands share a fail-closed opcode with the reserved
 	// sidecar range. Unknown versions must still trigger the startup guard.
+	if _, ok := raftengine.DynamoReceiptActivationGroup(payload); ok {
+		return false
+	}
+	if raftengine.IsDynamoItemFrame(payload) && len(payload) > len(raftengine.DynamoItemFrame) {
+		return false
+	}
 	if raftengine.IsFixedCASDataFrame(payload) || raftengine.IsGenerationOnePhaseFrame(payload) ||
 		raftengine.IsRouteScopedMigrationActivationFrame(payload) || raftengine.IsMigrationDrainPublicationFrame(payload) {
 		return false

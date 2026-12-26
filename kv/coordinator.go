@@ -614,6 +614,9 @@ func validateLegacyCoordinatorRequest(reqs *OperationGroup[OP]) error {
 	if err := validateOperationGroupForDispatch(reqs); err != nil {
 		return err
 	}
+	if reqs.DynamoItemReceipt {
+		return ErrDynamoReceiptInactive
+	}
 	// Single-group production servers use ShardedCoordinator for version CAS.
 	if reqs.Elems[0].Op == CompareAndSwap {
 		return errors.WithStack(ErrVersionCASUnavailable)

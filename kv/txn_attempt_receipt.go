@@ -30,9 +30,14 @@ func txnAttemptReceiptKey(primary []byte) []byte {
 	return append([]byte(txnAttemptPrefix), digest[:]...)
 }
 
-func txnAttemptReceiptValue(id, primary []byte) []byte {
-	digest := sha256.Sum256(txnAttemptReceiptIdentity(primary))
-	return append(bytes.Clone(id), digest[:]...)
+const dynamoItemReceiptPrefix = txnMetaPrefix + "ddb-item|"
+
+func (m TxnMeta) attemptReceiptKey() []byte {
+	if !m.DynamoItemReceipt {
+		return txnAttemptReceiptKey(m.PrimaryKey)
+	}
+	digest := sha256.Sum256(m.PrimaryKey)
+	return append([]byte(dynamoItemReceiptPrefix), digest[:]...)
 }
 
 // Redis physical keys can contain a commit timestamp, entry ID, or cleanup
@@ -48,28 +53,40 @@ func txnAttemptReceiptIdentity(primary []byte) []byte {
 // TxnAttemptReceiptMutation is appended after user mutations and committed
 // atomically with them. It is also used by the local test coordinator.
 func TxnAttemptReceiptMutation(id, primary []byte) (*store.KVPairMutation, error) {
-	if len(id) != txnAttemptIDSize || len(primary) == 0 {
+	return TxnMeta{AttemptID: id, PrimaryKey: primary}.AttemptReceiptMutation()
+}
+
+// AttemptReceiptMutation binds the receipt to the metadata in the committed
+// command. Neither the local binary version nor a subsequent activation can
+// reclassify a V4 entry.
+func (m TxnMeta) AttemptReceiptMutation() (*store.KVPairMutation, error) {
+	if len(m.AttemptID) != txnAttemptIDSize || len(m.PrimaryKey) == 0 || (m.DynamoItemReceipt && !validDynamoItemMeta(m)) {
 		return nil, errors.WithStack(ErrTxnInvalidMeta)
 	}
-	return &store.KVPairMutation{Op: store.OpTypePut, Key: txnAttemptReceiptKey(primary), Value: txnAttemptReceiptValue(id, primary)}, nil
+	key := m.attemptReceiptKey()
+	return &store.KVPairMutation{Op: store.OpTypePut, Key: key, Value: append(bytes.Clone(m.AttemptID), key[len(key)-sha256.Size:]...)}, nil
 }
 
 func txnAttemptReceiptAt(ctx context.Context, st store.MVCCStore, id []byte, commitTS uint64, primary []byte) (bool, error) {
-	if len(id) != txnAttemptIDSize {
+	return txnReceiptAtKey(ctx, st, id, commitTS, txnAttemptReceiptKey(primary))
+}
+
+func txnReceiptAtKey(ctx context.Context, st store.MVCCStore, id []byte, commitTS uint64, key []byte) (bool, error) {
+	if len(id) != txnAttemptIDSize || len(key) < sha256.Size {
 		return false, errors.WithStack(ErrTxnInvalidMeta)
 	}
 	reader, ok := st.(store.ExactValueReader)
 	if !ok {
 		return false, errors.WithStack(errTxnAttemptReceiptRead)
 	}
-	value, found, err := reader.CommittedValueAt(ctx, txnAttemptReceiptKey(primary), commitTS)
+	value, found, err := reader.CommittedValueAt(ctx, key, commitTS)
 	if err != nil {
 		return false, errors.WithStack(errors.Join(errTxnAttemptReceiptRead, err))
 	}
 	if !found {
 		return false, nil
 	}
-	if len(value) != txnAttemptIDSize+sha256.Size || !bytes.Equal(value[txnAttemptIDSize:], txnAttemptReceiptKey(primary)[len(txnAttemptPrefix):]) {
+	if len(value) != txnAttemptIDSize+sha256.Size || !bytes.Equal(value[txnAttemptIDSize:], key[len(key)-sha256.Size:]) {
 		return false, errors.WithStack(errTxnAttemptReceiptRead)
 	}
 	if !bytes.Equal(value[:txnAttemptIDSize], id) {
@@ -106,17 +123,21 @@ func txnAttemptReceiptLatest(ctx context.Context, st store.MVCCStore, id []byte,
 
 // A receipt predating this transaction's read cannot be its missing first
 // attempt. Only a different attempt after StartTS makes the retry ambiguous.
-func txnAttemptReceiptLatestForRetry(ctx context.Context, st store.MVCCStore, id []byte, startTS uint64, primary []byte) (bool, error) {
-	ts, found, err := st.LatestCommitTS(ctx, txnAttemptReceiptKey(primary))
+func (m TxnMeta) receiptLatestForRetry(ctx context.Context, st store.MVCCStore, startTS uint64) (bool, error) {
+	key := m.attemptReceiptKey()
+	ts, found, err := st.LatestCommitTS(ctx, key)
 	if err != nil {
 		return false, errors.WithStack(errors.Join(errTxnAttemptReceiptRead, err))
 	}
 	if !found {
 		return false, nil
 	}
-	valid, err := txnAttemptReceiptAt(ctx, st, id, ts, primary)
+	valid, err := txnReceiptAtKey(ctx, st, m.AttemptID, ts, key)
 	if errors.Is(err, ErrTransactionOutcomeUnknown) && ts <= startTS {
 		return false, nil
+	}
+	if m.DynamoItemReceipt && !valid && err == nil {
+		return false, errors.WithStack(errTxnAttemptReceiptRead)
 	}
 	return valid, err
 }

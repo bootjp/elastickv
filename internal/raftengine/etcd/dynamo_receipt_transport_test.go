@@ -1,0 +1,106 @@
+package etcd
+
+import (
+	"context"
+	"encoding/binary"
+	"testing"
+
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func receiptWireTest(group uint64, raw []byte) []byte {
+	if group == 0 {
+		return raw
+	}
+	return append(binary.BigEndian.AppendUint64([]byte("\x00EKVR\x01"), group), raw...)
+}
+
+func TestDynamoReceiptTransportVoteAndLogBarrier(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []raftpb.MessageType{raftpb.MsgPreVote, raftpb.MsgVoteResp, raftpb.MsgApp, raftpb.MsgHeartbeat} {
+		t.Run(kind.String(), func(t *testing.T) {
+			raw := peerDecoderWire(t, kind, 1, 2)
+			// An old peer must reject before it can vote or step an append.
+			require.Error(t, proto.Unmarshal(receiptWireTest(7, raw), new(raftpb.Message)))
+			for _, group := range []uint64{0, 7, 8} {
+				receiver := NewGRPCTransport(nil)
+				receiver.dynamoReceiptGroup = 7
+				calls := 0
+				receiver.SetHandler(func(_ context.Context, msg raftpb.Message) error {
+					require.Equal(t, kind, msg.GetType())
+					calls++
+					return nil
+				})
+				req := &pb.EtcdRaftMessage{Message: receiptWireTest(group, raw)}
+				_, err := receiver.Send(t.Context(), req)
+				streamErr := receiver.SendStream(&testSendStreamServer{messages: []*pb.EtcdRaftMessage{req}})
+				if group == 7 {
+					require.NoError(t, err)
+					require.NoError(t, streamErr)
+					require.Equal(t, 2, calls)
+				} else {
+					require.Error(t, err)
+					require.Error(t, streamErr)
+					require.Zero(t, calls)
+				}
+				require.NoError(t, receiver.Close())
+			}
+		})
+	}
+}
+
+func TestDynamoReceiptTransportPrejoinSnapshot(t *testing.T) {
+	t.Parallel()
+	raw := peerDecoderWire(t, raftpb.MsgSnap, 1, 2)
+	for _, routes := range []bool{false, true} {
+		for _, group := range []uint64{0, 7, 8} {
+			receiver := NewGRPCTransport(nil)
+			receiver.dynamoReceiptGroup = 7
+			receiver.setSnapshotRoutesRequired(routes)
+			preflights := 0
+			receiver.SetSnapshotPreflight(func(_ context.Context, _ raftpb.Message) error {
+				preflights++
+				return context.Canceled
+			})
+			stream := &testSendSnapshotServer{chunks: []*pb.EtcdRaftSnapshotChunk{
+				{Metadata: receiptWireTest(group, raw)},
+				{Chunk: []byte("do not stage"), Final: true},
+			}}
+			var err error
+			if routes {
+				err = receiver.SendSnapshotWithRoutes(stream)
+			} else {
+				err = receiver.SendSnapshot(stream)
+			}
+			require.Error(t, err)
+			if group == 7 {
+				require.Equal(t, 1, preflights)
+			} else {
+				require.Zero(t, preflights)
+			}
+			require.Equal(t, 1, stream.index)
+			require.NoError(t, receiver.Close())
+		}
+	}
+}
+
+func TestDynamoReceiptPeerSessionDecoder(t *testing.T) {
+	t.Parallel()
+	raw := peerDecoderWire(t, raftpb.MsgApp, 1, 2)
+	learner := func(uint64) bool { return false }
+	m, err := peerDecodeRoute(7, receiptWireTest(7, raw), learner)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), m.From)
+	for _, msg := range [][]byte{
+		receiptWireTest(9, raw),
+		receiptWireTest(7, receiptWireTest(7, raw)),
+		receiptWireTest(7, append(raw, raw...)),
+		receiptWireTest(7, nil),
+	} {
+		_, err = peerDecodeRoute(7, msg, learner)
+		require.Error(t, err)
+	}
+}
