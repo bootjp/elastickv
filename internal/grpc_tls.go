@@ -39,22 +39,26 @@ func (c GRPCTLSConfig) UsesPeerOptions() bool {
 
 // ConfigureGRPCTLS preserves the server-authenticated TLS startup API.
 func ConfigureGRPCTLS(caPath, certPath, keyPath string) error {
-	return GRPCTLSConfig{CAFile: caPath, CertFile: certPath, KeyFile: keyPath}.Install()
-}
-
-// Install publishes the listener policy and both credentials together only
-// after successful validation. An empty configuration selects plaintext.
-func (c GRPCTLSConfig) Install() error {
-	if c.CAFile == "" && c.CertFile == "" && c.KeyFile == "" && !c.UsesPeerOptions() {
-		grpcTLS.Store(nil)
-		return nil
-	}
-	pair, err := c.credentials()
+	install, err := (GRPCTLSConfig{CAFile: caPath, CertFile: certPath, KeyFile: keyPath}).Prepare()
 	if err != nil {
 		return err
 	}
-	grpcTLS.Store(pair)
+	install()
 	return nil
+}
+
+// Prepare loads and checks one credential pair without publishing it.
+// Call the returned function after the remaining startup checks succeed.
+// An empty configuration selects plaintext at that same boundary.
+func (c GRPCTLSConfig) Prepare() (func(), error) {
+	if c.CAFile == "" && c.CertFile == "" && c.KeyFile == "" && !c.UsesPeerOptions() {
+		return func() { grpcTLS.Store(nil) }, nil
+	}
+	pair, err := c.credentials()
+	if err != nil {
+		return nil, err
+	}
+	return func() { grpcTLS.Store(pair) }, nil
 }
 
 func (c GRPCTLSConfig) validateFiles() error {

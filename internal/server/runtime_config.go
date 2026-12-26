@@ -153,13 +153,15 @@ func resolveNetworkRuntimeInputs(flags *Flags) (noderuntime.RuntimeConfig, noder
 	if flags.bootstrap.peerConfigDir != "" && flags.nodeAuth.GRPCTLS().UsesPeerOptions() {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.New("--raftBootstrapPeerConfigDir owns peer TLS and cannot be combined with --grpcTLSPeerAuth or --grpcTLSServerName")
 	}
+	install, err := nodeauth.PrepareGRPCTransport(flags.nodeAuth)
+	if err != nil {
+		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.WithStack(err)
+	}
 	cfg, engineType, bootstrapCfg, bootstrap, err := resolveValidatedRuntimeInputs(flags)
 	if err != nil {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, err
 	}
-	if err := nodeauth.ConfigureGRPCTransport(flags.nodeAuth); err != nil {
-		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.WithStack(err)
-	}
+	install()
 	bootstrapCfg.ServiceTokenFiles = flags.nodeAuth.ServiceTokenFiles()
 	return cfg, engineType, bootstrapCfg, bootstrap, nil
 }

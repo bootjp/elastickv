@@ -207,6 +207,10 @@ func TestGRPCPeerTLSRejectsStartupBeforeReplacement(t *testing.T) {
 		_, _, _, _, err := resolveNetworkRuntimeInputs(f)
 		require.ErrorContains(t, err, "raftBootstrapPeerConfigDir")
 	}
+	// Auth and TLS errors take precedence over an absent Raft identity.
+	incomplete := peerTLSFlags(t, "--grpcTLSPeerAuth=required")
+	_, _, _, _, tlsErr := resolveNetworkRuntimeInputs(incomplete)
+	require.ErrorContains(t, tlsErr, "grpcTLSCAFile")
 	invalid := peerTLSFlags(t, "--versionCAS")
 	_, _, _, _, err := resolveNetworkRuntimeInputs(invalid)
 	require.ErrorContains(t, err, "commitTSFence")
@@ -263,4 +267,23 @@ func TestGRPCPeerTLSIntermediateChain(t *testing.T) {
 		conn := dialPeerTLS(t, addr, pair[1])
 		require.Equal(t, codes.Aborted, peerRPCCode(t, conn, pb.EtcdRaft_Send_FullMethodName, "", false))
 	}
+}
+
+func TestGRPCPeerTLSPrepareKeepsOneCredentialSnapshot(t *testing.T) {
+	resetPeerTLS(t)
+	pki := newBootstrapGatePKI(t)
+	address := peerTLSListener(t, peerTLSNode(t, pki, 2, "required"))
+	client := peerTLSNode(t, pki, 3, "optional")
+	install, err := nodeauth.PrepareGRPCTransport(client)
+	require.NoError(t, err)
+
+	// Replacing files after preparation must not mix trust roots and keys.
+	for _, file := range []string{client.GRPCTLSCAFile, client.GRPCTLSCertFile, client.GRPCTLSKeyFile} {
+		require.NoError(t, os.Rename(file, file+".previous"))
+	}
+	install()
+	conn, err := grpc.NewClient(address, internalutil.GRPCDialOptions()...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	require.Equal(t, codes.Aborted, peerRPCCode(t, conn, pb.EtcdRaft_Send_FullMethodName, "", false))
 }

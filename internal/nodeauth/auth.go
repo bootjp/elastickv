@@ -120,11 +120,23 @@ func (f Flags) GRPCTLS() internalutil.GRPCTLSConfig {
 	}
 }
 
-func ConfigureGRPCTransport(f Flags) error {
+// PrepareGRPCTransport checks migration authentication before loading TLS
+// credentials. The returned installer does no further file I/O.
+func PrepareGRPCTransport(f Flags) (func(), error) {
 	if err := validateMigrationStartupAuth(f); err != nil {
+		return nil, err
+	}
+	install, err := f.GRPCTLS().Prepare()
+	return install, errors.Wrap(err, "configure peer gRPC transport")
+}
+
+func ConfigureGRPCTransport(f Flags) error {
+	install, err := PrepareGRPCTransport(f)
+	if err != nil {
 		return err
 	}
-	return errors.Wrap(f.GRPCTLS().Install(), "configure peer gRPC transport")
+	install()
+	return nil
 }
 
 func ValidateMigrationPeerSecurity(token string, insecureNoAuth, enforced, tlsEnabled bool) error {
