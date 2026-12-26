@@ -16,7 +16,7 @@
 (def ^:const max-retries 32)
 
 (defn retryable-sqlite-error? [e]
-  (let [msg (.getMessage e)]
+  (let [msg (or (.getMessage e) "")]
     (boolean (some #(str/includes? msg %)
                    ["disk I/O error" "unable to open database"
                     "readonly database" "database is locked"
@@ -77,7 +77,7 @@
     (Long/parseLong value)))
 
 (defn final-read-loss-kind [e]
-  (let [msg (.getMessage e)]
+  (let [msg (or (.getMessage e) "")]
     (cond
       (= :missing (:kind (ex-data e))) :missing
       (instance? NumberFormatException e) :corrupt
@@ -93,6 +93,27 @@
                    (make-array LinkOption 0))))
     (throw (ex-info (str fs/mount-unavailable-message ": " mount-dir) {}))))
 
+(defn- invoke-final-read! [{:keys [node mount-dir require-fuse-mount final-read-lock]} op k path]
+  ;; Include contention for the SQLite lock in the observation window.
+  (let [started (fs/final-read-now-ns)
+        {:keys [value error observation]}
+        (locking final-read-lock
+          (fs/observe-final-read
+            {:started-ns started :limit max-retries :retry? retryable-sqlite-error?}
+            #(do (require-sqlite-mount! mount-dir require-fuse-mount)
+                 (read-value path))))
+        op (assoc op :final-observation (assoc observation :key k :node node))]
+    (if error
+      (let [kind (final-read-loss-kind error)
+            ;; A deadline may interrupt the retries needed to confirm loss.
+            incomplete? (and (= :deadline (:stop-reason observation))
+                             (< (:attempts observation) max-retries)
+                             (retryable-sqlite-error? error))]
+        (if (and kind (not incomplete?) (not= :cancelled (:stop-reason observation)))
+          (assoc op :type :ok :value (independent/tuple k kind) :error (.getMessage error))
+          (assoc op :type :fail :error (.getMessage error))))
+      (assoc op :type :ok :value (independent/tuple k value)))))
+
 (defrecord SQLiteClient [node->mount-dir key-count require-fuse-mount initialized final-read-lock node mount-dir]
   client/Client
   (open! [this _test node]
@@ -106,7 +127,7 @@
         (reset! initialized true))))
   (teardown! [_this _test])
   (close! [this _test] (assoc this :node nil :mount-dir nil))
-  (invoke! [_this _test op]
+  (invoke! [this _test op]
     (let [[k v] (:value op)
           path (database-path mount-dir k)]
       (case (:f op)
@@ -115,16 +136,13 @@
                  (assoc op :type :ok)
                  (catch Exception e
                    (assoc op :type :info :error (.getMessage e))))
-        :read (try
-                (let [read! (fn [] (require-sqlite-mount! mount-dir require-fuse-mount)
-                              (with-sqlite-retries #(read-value path)))
-                      value (if (:final op)
-                              (locking final-read-lock (read!))
-                              (read!))]
-                  (assoc op :type :ok :value (independent/tuple k value)))
-                (catch Exception e
-                  (if-let [kind (and (:final op) (final-read-loss-kind e))]
-                    (assoc op :type :ok :value (independent/tuple k kind) :error (.getMessage e))
+        :read (if (:final op)
+                (invoke-final-read! this op k path)
+                (try
+                  (require-sqlite-mount! mount-dir require-fuse-mount)
+                  (let [value (with-sqlite-retries #(read-value path))]
+                    (assoc op :type :ok :value (independent/tuple k value)))
+                  (catch Exception e
                     (assoc op :type :fail :error (.getMessage e)))))))))
 
 (defn elastickv-sqlite-test
