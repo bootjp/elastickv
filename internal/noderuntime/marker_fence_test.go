@@ -19,7 +19,7 @@ func TestReadRaftEngineMarkerFence(t *testing.T) {
 	}{
 		{name: "legacy", content: "etcd\n", want: RaftEngineMarker{Engine: RaftEngineEtcd}},
 		{name: "legacy whitespace", content: " ETCD \n", want: RaftEngineMarker{Engine: RaftEngineEtcd}},
-		{name: "fenced", content: fencedRaftEngineMarker, want: RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}},
+		{name: "fenced", content: "etcd+m1b\n", want: RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}},
 		{name: "malformed fence", content: "etcd+m1b+unknown\n", bad: true},
 		{name: "partial fence", content: "etcd+m1b", bad: true},
 		{name: "other engine", content: "hashicorp\n", bad: true},
@@ -43,67 +43,55 @@ func TestReadRaftEngineMarkerFence(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok)
 	require.Equal(t, RaftEngineMarker{}, marker)
-	_, err = ParseRaftEngineType(fencedRaftEngineMarker)
+	_, err = ParseRaftEngineType(raftbootstrap.MarkerLegacyFenced)
 	require.ErrorIs(t, err, ErrUnsupportedRaftEngine)
-}
-
-func TestUpgradeRaftEngineMarkerFence(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	path := filepath.Join(dir, RaftEngineMarkerFile)
-	require.NoError(t, ensureRaftEngineDataDir(dir, RaftEngineEtcd))
-	require.NoError(t, ensureRaftEngineDataDir(dir, RaftEngineEtcd))
-	legacy, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, "etcd\n", string(legacy))
-	require.NoError(t, UpgradeRaftEngineMarkerFence(dir))
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, fencedRaftEngineMarker, string(data))
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(RaftEngineMarkerPerm), info.Mode().Perm())
-
-	// Reopening the directory must recognize the fence without replacing it.
-	require.NoError(t, ensureRaftEngineDataDir(dir, RaftEngineEtcd))
-	marker, ok, err := ReadRaftEngineMarkerFence(path)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}, marker)
-	engine, ok, err := ReadRaftEngineMarker(path)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, RaftEngineEtcd, engine)
-
-	require.NoError(t, UpgradeRaftEngineMarkerFence(dir))
-	entries, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	require.Equal(t, RaftEngineMarkerFile, entries[0].Name())
-}
-
-func TestUpgradeRaftEngineMarkerFenceRejectsMissingAndMalformed(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	path := filepath.Join(dir, RaftEngineMarkerFile)
-	require.ErrorIs(t, UpgradeRaftEngineMarkerFence(dir), os.ErrNotExist)
-	require.NoError(t, os.WriteFile(path, []byte("etcd+m1b+unknown\n"), RaftEngineMarkerPerm))
-	require.ErrorIs(t, UpgradeRaftEngineMarkerFence(dir), ErrUnsupportedRaftEngine)
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, "etcd+m1b+unknown\n", string(data))
 }
 
 func TestPrepareFreshRaftEngineMarkerFence(t *testing.T) {
 	t.Parallel()
 	t.Run("fresh directory", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "group-1")
+		path := filepath.Join(dir, raftbootstrap.MarkerFile)
+		require.NoError(t, PrepareFreshRaftEngineMarkerFence(dir))
+		before, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(RaftEngineMarkerPerm), before.Mode().Perm())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, raftbootstrap.MarkerLegacyFenced, string(data))
+
+		// Reopening the data group must preserve the same fenced file.
+		require.NoError(t, ensureRaftEngineDataDir(dir, RaftEngineEtcd))
 		require.NoError(t, PrepareFreshRaftEngineMarkerFence(dir))
 		require.NoError(t, ensureRaftEngineDataDir(dir, RaftEngineEtcd))
-		data, err := os.ReadFile(filepath.Join(dir, RaftEngineMarkerFile))
+		after, err := os.Stat(path)
 		require.NoError(t, err)
-		require.Equal(t, fencedRaftEngineMarker, string(data))
+		require.True(t, os.SameFile(before, after))
+		marker, ok, err := ReadRaftEngineMarkerFence(path)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}, marker)
 	})
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr error
+	}{
+		{name: "legacy marker", content: "etcd\n"},
+		{name: "legacy whitespace", content: " ETCD \n"},
+		{name: "malformed marker", content: "etcd+m1b+unknown\n", wantErr: ErrUnsupportedRaftEngine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, RaftEngineMarkerFile)
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), RaftEngineMarkerPerm))
+			require.NoError(t, PrepareFreshRaftEngineMarkerFence(dir))
+			require.ErrorIs(t, ensureRaftEngineDataDir(dir, RaftEngineEtcd), tc.wantErr)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, tc.content, string(data))
+		})
+	}
 	t.Run("protected marker remains owned by protected startup", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, RaftEngineMarkerFile)
@@ -113,29 +101,16 @@ func TestPrepareFreshRaftEngineMarkerFence(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, raftbootstrap.MarkerV1, string(data))
 	})
-	for _, tc := range []struct {
-		name string
-		path string
-	}{
-		{name: "legacy marker", path: RaftEngineMarkerFile},
-		{name: "existing FSM", path: "fsm.db"},
-		{name: "existing Raft", path: "etcd-raft-peers.bin"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, artifact := range []string{"fsm.db", "etcd-raft-peers.bin"} {
+		t.Run(artifact, func(t *testing.T) {
 			dir := t.TempDir()
-			path := filepath.Join(dir, tc.path)
-			content := "old"
-			if tc.path == RaftEngineMarkerFile {
-				content = "etcd\n"
-			}
-			require.NoError(t, os.WriteFile(path, []byte(content), RaftEngineMarkerPerm))
+			path := filepath.Join(dir, artifact)
+			require.NoError(t, os.WriteFile(path, []byte("old"), RaftEngineMarkerPerm))
 			require.NoError(t, PrepareFreshRaftEngineMarkerFence(dir))
+			require.NoFileExists(t, filepath.Join(dir, RaftEngineMarkerFile))
 			data, err := os.ReadFile(path)
 			require.NoError(t, err)
-			require.Equal(t, content, string(data))
-			if tc.path != RaftEngineMarkerFile {
-				require.NoFileExists(t, filepath.Join(dir, RaftEngineMarkerFile))
-			}
+			require.Equal(t, "old", string(data))
 		})
 	}
 	t.Run("legacy engine", func(t *testing.T) {
