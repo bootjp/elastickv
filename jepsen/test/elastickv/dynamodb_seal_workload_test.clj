@@ -14,6 +14,10 @@
     (is (not (:valid? (check []))))
     (is (not (:valid? (check [(assoc op :value {:from "a" :to "a"})]))))
     (is (:valid? (check [(assoc op :value {:from "a" :to "b"})])))
+    (is (= 4 (:event-count (check [{:process 2 :type :invoke :f :txn}
+                                    op
+                                    (assoc op :value {:from "a" :to "b"})
+                                    {:process 2 :type :ok :f :txn}]))))
     (is (false? (:valid? (check [(assoc op :value {:from "a" :to "b"})
                                 (assoc op :error "transfer failed")]))))))
 
