@@ -3231,6 +3231,11 @@ func (e *Engine) stepAdmittedMessage(msg *raftpb.Message) error {
 		return err
 	}
 	*msg = verified
+	// A received snapshot also advances the WAL base. Refuse it before
+	// Step so the local activation stays available for first provisioning.
+	if msg.GetType() == raftpb.MsgSnap && e.pendingMVCCProvision() {
+		return errors.Wrap(raftengine.ErrNativeAdmissionDenied, "pending MVCC provisioning")
+	}
 	if msg.GetType() == raftpb.MsgSnap && (e.storagePipeline == nil || hasMVCCWALJournal(e.persist)) {
 		e.readFenceGeneration.Add(1)
 		e.snapshotTransition.Store(true)
@@ -3908,6 +3913,11 @@ func (e *Engine) maybePersistLocalSnapshot() error {
 	return e.captureAndQueueLocalSnapshot(required)
 }
 
+func (e *Engine) pendingMVCCProvision() bool {
+	fsm, ok := e.fsm.(interface{ PendingMVCCProvision() bool })
+	return ok && fsm.PendingMVCCProvision()
+}
+
 func (e *Engine) canPersistLocalSnapshot() bool {
 	// Do not pin a Pebble view until local replay and replacement complete.
 	if _, ok := e.fsm.(raftengine.StartupRecoveryCompleter); ok && e.startedCh != nil {
@@ -3917,7 +3927,7 @@ func (e *Engine) canPersistLocalSnapshot() bool {
 			return false
 		}
 	}
-	return e.applied != 0 && !e.snapshotInFlight && e.persist != nil && e.snapshotReqCh != nil
+	return e.applied != 0 && !e.snapshotInFlight && e.persist != nil && e.snapshotReqCh != nil && !e.pendingMVCCProvision()
 }
 
 func (e *Engine) localSnapshotDue(currentIndex uint64) (catchUp, due bool) {

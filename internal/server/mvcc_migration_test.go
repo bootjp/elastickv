@@ -32,6 +32,19 @@ import (
 )
 
 func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
+	for _, async := range []string{"0", "1"} {
+		t.Run("async="+async, func(t *testing.T) {
+			t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
+			checkMVCCProvisionedGroupStartup(t)
+		})
+	}
+}
+
+func checkMVCCProvisionedGroupStartup(t *testing.T) {
+	t.Helper()
+	// Even at the shortest checkpoint interval, initial provisioning needs
+	// the original activation entry in the WAL.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	root := t.TempDir()
 	provisionDir := t.TempDir()
 	activationDir := t.TempDir()
@@ -87,6 +100,7 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.True(t, exists)
 	require.NotZero(t, activation.Index)
 	checkMVCCHistoryRoundTrip(t, runtime, listener)
+	require.Less(t, runtime.Engine.Status().LastSnapshotIndex, activation.Index)
 	require.NoError(t, runtime.Store.PutAt(t.Context(), []byte("persisted-key"), []byte("persisted-value"), 55, 0))
 	runtime.Close()
 

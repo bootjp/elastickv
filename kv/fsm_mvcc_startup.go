@@ -19,6 +19,32 @@ func WithAuthenticatedMVCCStartup(verify MVCCStartupVerifier) FSMOption {
 	return func(f *kvFSM) { f.mvccStartupVerifier = verify }
 }
 
+// PendingMVCCProvision keeps the original activation entry available for
+// offline WAL provisioning. Authenticated restarts may checkpoint normally.
+func (f *kvFSM) PendingMVCCProvision() bool {
+	return f.mvccStartupVerifier == nil && requiresMVCCStartupVerification(f.store)
+}
+
+var errMVCCSnapshotWithoutProvision = errors.New("cannot install activated snapshot without local MVCC recovery provision: retain the original WAL and recover the activation entry")
+
+// A lagging plain-WAL voter may receive a snapshot before ever applying
+// the activation locally. Reject that candidate before publishing a WAL
+// base without the activation entry required to provision this replica.
+// RawNode has already stepped the snapshot. This must stop the replica:
+// a deferred local checkpoint error cannot roll back a received Ready.
+func (f *kvFSM) validateRaftSnapshotCandidate(candidate store.MVCCStore) error {
+	if activation, ok := candidate.(store.MVCCActivationStore); ok && f.mvccStartupVerifier == nil {
+		_, present, err := activation.ReadMVCCActivation(context.Background())
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if present {
+			return errors.WithStack(errMVCCSnapshotWithoutProvision)
+		}
+	}
+	return f.validateSnapshotCandidate(candidate)
+}
+
 func (f *kvFSM) RequiresPreCampaignRecovery() bool { return f.mvccStartupVerifier != nil }
 
 func (f *kvFSM) CompleteRaftStartupRecovery(ctx context.Context, index uint64) (bool, error) {

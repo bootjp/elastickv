@@ -58,9 +58,17 @@ func (f *kvFSM) applyMigrationPromote(ctx context.Context, data []byte) any {
 	if !ok {
 		return haltErr(errors.Wrap(errors.Mark(store.ErrNotSupported, ErrMigrationPromoteApply), "kv/fsm: migration promote store"))
 	}
-	if store.RequiresExactHistoryPlan(ctx, f.store, req.GetJobId()) {
+	exact, err := store.RequiresExactHistoryPlan(ctx, f.store, req.GetJobId())
+	if err != nil {
+		return haltErr(errors.Mark(err, ErrMigrationPromoteApply))
+	}
+	if exact {
 		return errors.WithStack(store.ErrLogicalHistoryCommandRequired)
 	}
+	return f.applyNativeMigrationPromotion(ctx, promoter, req)
+}
+
+func (f *kvFSM) applyNativeMigrationPromotion(ctx context.Context, promoter store.MigrationPromoter, req *pb.PromoteStagedVersionsRequest) any {
 	opts := migrationPromoteOptionsFromProto(req, f.pendingApplyIdx)
 	mapTarget := opts.TargetKey
 	rejectedPeerLocal := false

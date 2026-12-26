@@ -90,7 +90,13 @@ func (i *Internal) migrationCleanupHistoryCommand(ctx context.Context, req *pb.C
 	if err != nil {
 		return nil, store.MVCCHistoryHold{}, err
 	}
-	if !active || !kv.CleanupRequiresHistoryPlan(ctx, i.store, i.migrationExportGroupID, req) {
+	if active {
+		active, err = kv.CleanupRequiresHistoryPlan(ctx, i.store, i.migrationExportGroupID, req)
+		if err != nil {
+			return nil, store.MVCCHistoryHold{}, errors.WithStack(err)
+		}
+	}
+	if !active {
 		cmd, err := kv.MarshalMigrationCleanupCommand(req)
 		return cmd, store.MVCCHistoryHold{}, errors.WithStack(err)
 	}
@@ -281,12 +287,4 @@ func (i *Internal) rejectMigrationHistoryPage(ctx context.Context, hold store.MV
 		return errors.Join(err, i.releaseCompletedMigrationHistoryHold(ctx, hold))
 	}
 	return errors.WithStack(err)
-}
-
-func (i *Internal) migrationJobHistoryMode(ctx context.Context, job uint64) (store.MVCCActivation, bool, error) {
-	a, logical, err := i.readMVCCHistoryMode(ctx)
-	if err != nil || !logical {
-		return a, false, err
-	}
-	return a, store.RequiresExactHistoryPlan(ctx, i.store, job), nil
 }

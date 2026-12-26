@@ -367,7 +367,7 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 }
 
 func (e *Engine) shouldCapturePipelineConfiguration(index, snapshotIndex uint64) bool {
-	return index >= e.applied && index > snapshotIndex
+	return index >= e.applied && index > snapshotIndex && !e.pendingMVCCProvision()
 }
 
 func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationRequest) error {

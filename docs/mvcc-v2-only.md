@@ -66,6 +66,26 @@ After the storage encryption cutover, external restores require snapshots
 with authenticated encrypted values. A logical snapshot with cleartext values
 is rejected before it can replace the destination.
 
+## First provisioning and Raft snapshots
+
+Before compacting the activation entry on any voter, confirm that every
+replica has applied it and retain a stopped copy of each replica's WAL.
+After local activation, the replica postpones local checkpoints and rejects
+incoming snapshots until it restarts with its own recovery receipt. Provision
+promptly to bound WAL growth. Restarting without the receipt fails closed.
+
+A voter that missed activation entirely cannot use a newer snapshot as a
+substitute for its own activation log entry. If it first encounters activation
+inside a received snapshot, Raft has already accepted the message in memory.
+The engine stops before publishing the candidate or advancing the durable WAL
+base. Preserve the original data directory. Recover the activation entry from
+retained Raft logs before provisioning. If the entry is unavailable, ordinary
+groups can replace the replica through authenticated learner enrollment.
+For protected groups, recover from retained evidence or use a separately
+authorized recovery procedure. Learner enrollment alone does not authorize
+promotion or removal of a protected voter.
+Do not copy another member's recovery receipt.
+
 ## Rollback
 
 There is no in-place downgrade to v1. Before admitting new writes, the

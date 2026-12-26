@@ -305,17 +305,22 @@ func (s *pebbleStore) NativeMVCCHistory() bool {
 // RequiresExactHistoryPlan keeps online splits and previously activated groups
 // on replicated plans. A staged-only import has no online capture manifest
 // to bind a hold to. It uses the native v2 staged range and cursor.
-func RequiresExactHistoryPlan(ctx context.Context, st MVCCStore, job uint64) bool {
+func RequiresExactHistoryPlan(ctx context.Context, st MVCCStore, job uint64) (bool, error) {
 	if _, logical := st.(MVCCHistoryRuleReader); !logical {
-		return false
+		return false, nil
 	}
 	native, ok := st.(interface{ NativeMVCCHistory() bool })
 	if !ok || !native.NativeMVCCHistory() {
-		return true
+		return true, nil
 	}
+	// Only an absent manifest is a deterministic negative. A local read
+	// failure must not make one voter skip a committed native operation.
 	if _, err := ReadOnlineMigrationTarget(ctx, st, job); !errors.Is(err, ErrKeyNotFound) {
-		return true
+		return err == nil, errors.WithStack(err)
 	}
 	_, err := ReadOnlineMigrationSession(ctx, st, job)
-	return !errors.Is(err, ErrKeyNotFound)
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil, errors.WithStack(err)
 }

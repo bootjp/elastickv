@@ -1882,7 +1882,7 @@ func (f *kvFSM) restoreWithRaftSnapshotNamespace(r io.Reader, index uint64, memb
 	inspect func(raftengine.StateMachine) error, commit func() error,
 ) error {
 	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, func(candidate store.MVCCStore) error {
-		if err := f.validateSnapshotCandidate(candidate); err != nil {
+		if err := f.validateRaftSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		probe := &kvFSM{store: candidate}
@@ -1904,7 +1904,7 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 		return errors.WithStack(store.ErrNotSupported)
 	}
 	validate := func(candidate store.MVCCStore) error {
-		if err := f.validateSnapshotCandidate(candidate); err != nil {
+		if err := f.validateRaftSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		state, err := readNamespaceConfiguration(context.Background(), candidate)
