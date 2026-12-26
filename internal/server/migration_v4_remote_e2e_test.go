@@ -48,7 +48,9 @@ const v4ProxyList = "v4-proxy-list"
 
 func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	artifacts := t.TempDir()
-	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	// Keep the initial configuration and activation entries for the baseline
+	// probes and WAL provisioning. Snapshot frequently only after provisioning.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 	base := t.TempDir()
 	identities, trust, retiredFloor := prepareV4CatalogQuorum(t, base, artifacts)
 	targetBase := t.TempDir()
@@ -64,9 +66,6 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	var active []*multiEnablementProcess
 	targets := make([]*clusterbootstrap.GroupRuntime, len(identities))
 	defer func() { multiEnablementStop(t, active) }()
-	// Retain the activation entries until each replica has sealed its WAL.
-	// After provisioning, exercise frequent snapshots through split and failover.
-	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 	rootRuntimes := make([]*clusterbootstrap.GroupRuntime, len(identities))
 	provisions := make([]string, len(identities))
 	startPeers := func() {

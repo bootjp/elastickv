@@ -33,6 +33,19 @@ func TestFreshMemComparableStorePublishesOverExistingEmptyDirectory(t *testing.T
 	require.NoError(t, os.Mkdir(dir, 0o750))
 	before, err := os.Stat(dir)
 	require.NoError(t, err)
+	beforeOwner := testutil.RequireType[*syscall.Stat_t](t, before.Sys())
+	groups, err := os.Getgroups()
+	require.NoError(t, err)
+	for _, group := range groups {
+		if group == int(beforeOwner.Gid) || os.Chown(dir, -1, group) != nil {
+			continue
+		}
+		before, err = os.Stat(dir)
+		require.NoError(t, err)
+		beforeOwner = testutil.RequireType[*syscall.Stat_t](t, before.Sys())
+		t.Log("testing publication across different directory groups")
+		break
+	}
 	st, err := NewPebbleStore(dir + string(os.PathSeparator))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -40,7 +53,6 @@ func TestFreshMemComparableStorePublishesOverExistingEmptyDirectory(t *testing.T
 	require.NoError(t, err)
 	require.False(t, os.SameFile(before, after), "the fully formatted database must be published from a sibling")
 	require.Equal(t, before.Mode().Perm(), after.Mode().Perm())
-	beforeOwner := testutil.RequireType[*syscall.Stat_t](t, before.Sys())
 	afterOwner := testutil.RequireType[*syscall.Stat_t](t, after.Sys())
 	require.Equal(t, beforeOwner.Uid, afterOwner.Uid)
 	require.Equal(t, beforeOwner.Gid, afterOwner.Gid)
