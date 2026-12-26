@@ -66,16 +66,7 @@ func (d *DynamoDBServer) query(w http.ResponseWriter, r *http.Request) {
 		writeDynamoErrorFromErr(w, err)
 		return
 	}
-	d.observeReadMetrics(r.Context(), in.TableName, out.count, out.scannedCount)
-	resp := map[string]any{
-		"Items":        out.items,
-		"Count":        out.count,
-		"ScannedCount": out.scannedCount,
-	}
-	if len(out.lastEvaluatedKey) > 0 {
-		resp["LastEvaluatedKey"] = out.lastEvaluatedKey
-	}
-	writeDynamoJSON(w, resp)
+	d.writeReadPage(w, r, in.TableName, out)
 }
 
 func (d *DynamoDBServer) scan(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +89,11 @@ func (d *DynamoDBServer) scan(w http.ResponseWriter, r *http.Request) {
 		writeDynamoErrorFromErr(w, err)
 		return
 	}
-	d.observeReadMetrics(r.Context(), in.TableName, out.count, out.scannedCount)
+	d.writeReadPage(w, r, in.TableName, out)
+}
+
+func (d *DynamoDBServer) writeReadPage(w http.ResponseWriter, r *http.Request, table string, out *queryOutput) {
+	d.observeReadMetrics(r.Context(), table, out.count, out.scannedCount)
 	resp := map[string]any{
 		"Items":        out.items,
 		"Count":        out.count,
