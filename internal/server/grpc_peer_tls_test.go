@@ -273,9 +273,16 @@ func TestGRPCPeerTLSPrepareKeepsOneCredentialSnapshot(t *testing.T) {
 	resetPeerTLS(t)
 	pki := newBootstrapGatePKI(t)
 	address := peerTLSListener(t, peerTLSNode(t, pki, 2, "required"))
+	// Keep the existing listener, but remove its client credentials so a
+	// no-op install cannot accidentally authenticate with the server's pair.
+	require.NoError(t, internalutil.ConfigureGRPCTLS("", "", ""))
 	client := peerTLSNode(t, pki, 3, "optional")
 	install, err := nodeauth.PrepareGRPCTransport(client)
 	require.NoError(t, err)
+	before, err := grpc.NewClient(address, internalutil.GRPCDialOptions()...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, before.Close()) })
+	require.Equal(t, codes.Unavailable, peerRPCCode(t, before, pb.EtcdRaft_Send_FullMethodName, "", false))
 
 	// Replacing files after preparation must not mix trust roots and keys.
 	for _, file := range []string{client.GRPCTLSCAFile, client.GRPCTLSCertFile, client.GRPCTLSKeyFile} {
