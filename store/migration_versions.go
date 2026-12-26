@@ -7,7 +7,6 @@ import (
 	"sort"
 
 	"github.com/cockroachdb/errors"
-	"github.com/emirpasic/gods/maps/treemap"
 )
 
 // MigrationPagePayloadBudget leaves framing headroom in the 64 MiB peer
@@ -499,15 +498,12 @@ func (s *mvccStore) exportVersionsReadLocked(ctx context.Context, opts ExportVer
 
 func (s *mvccStore) exportVersionsLocked(ctx context.Context, opts ExportVersionsOptions, pos exportCursorPosition) (ExportVersionsResult, error) {
 	result := newExportVersionsResult(opts.MaxVersions)
-	it := s.entryTreeIterator()
-	if !s.seekMemoryExportStart(&it, opts.StartKey, pos) {
-		result.Done = true
-		return result, nil
+	start := opts.StartKey
+	if pos.hasKey {
+		start = pos.key
 	}
-
-	for ok := true; ok; ok = it.Next() {
-		key, ok := it.Key().([]byte)
-		if err := checkExportKey(ctx, key, ok, opts.EndKey); err != nil {
+	for key, versions := range s.entryTreeView().forward(start) {
+		if err := checkExportKey(ctx, key, opts.EndKey); err != nil {
 			if errors.Is(err, errExportReachedEnd) {
 				result.Done = true
 				result.NextCursor = nil
@@ -515,10 +511,7 @@ func (s *mvccStore) exportVersionsLocked(ctx context.Context, opts ExportVersion
 			}
 			return ExportVersionsResult{}, err
 		}
-		if !ok {
-			continue
-		}
-		done, err := exportMemoryIteratorKey(ctx, opts, pos, key, it.Value(), &result)
+		done, err := exportMemoryIteratorKey(ctx, opts, pos, key, versions, &result)
 		if err != nil || !done {
 			return result, err
 		}
@@ -545,12 +538,9 @@ func exportRetentionReadTS(opts ExportVersionsOptions) uint64 {
 var errExportReachedEnd = errors.New("export reached end")
 var errExportChunkFull = errors.New("export chunk full")
 
-func checkExportKey(ctx context.Context, key []byte, keyOK bool, end []byte) error {
+func checkExportKey(ctx context.Context, key, end []byte) error {
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
-	}
-	if !keyOK {
-		return nil
 	}
 	if end != nil && bytes.Compare(key, end) >= 0 {
 		return errExportReachedEnd
@@ -564,22 +554,15 @@ func newExportVersionsResult(maxVersions int) ExportVersionsResult {
 	}
 }
 
-func (s *mvccStore) seekMemoryExportStart(it *treemap.Iterator, startKey []byte, pos exportCursorPosition) bool {
-	if pos.hasKey {
-		return seekForwardIteratorStart(it, pos.key)
-	}
-	return seekForwardIteratorStart(it, startKey)
-}
-
 func exportMemoryIteratorKey(
 	ctx context.Context,
 	opts ExportVersionsOptions,
 	pos exportCursorPosition,
 	key []byte,
-	value any,
+	versions []VersionedValue,
 	result *ExportVersionsResult,
 ) (bool, error) {
-	versions, _ := value.([]VersionedValue)
+
 	if pos.hasKey && pos.tag == exportCursorTagPrunedKey && bytes.Equal(key, pos.key) {
 		return true, nil
 	}

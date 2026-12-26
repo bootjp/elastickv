@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/cockroachdb/errors"
-	"github.com/emirpasic/gods/maps/treemap"
 )
 
 type memoryEntryKey struct{}
@@ -154,9 +153,9 @@ func (s *mvccStore) newMemoryEntryOverlayLocked() *mvccStore {
 func (s *mvccStore) publishMemoryEntryLocked(src *mvccStore) {
 	for key, change := range src.entryOverlay {
 		if change.removed {
-			s.tree.Remove([]byte(key))
+			s.tree.Delete([]byte(key))
 		} else {
-			s.tree.Put([]byte(key), change.versions)
+			s.tree.ReplaceOrInsert([]byte(key), change.versions)
 		}
 	}
 	for key, change := range src.controlOverlay {
@@ -187,11 +186,12 @@ type memoryControlValue struct {
 	removed bool
 }
 
-func (s *mvccStore) entryTreeGet(key []byte) (any, bool) {
+func (s *mvccStore) entryTreeGet(key []byte) ([]VersionedValue, bool) {
 	if value, exists := s.entryOverlay[string(key)]; exists {
 		return value.versions, !value.removed
 	}
-	return s.tree.Get(key)
+	_, versions, ok := s.tree.Get(key)
+	return versions, ok
 }
 
 func (s *mvccStore) entryTreePut(key []byte, value []VersionedValue) {
@@ -199,7 +199,7 @@ func (s *mvccStore) entryTreePut(key []byte, value []VersionedValue) {
 		s.entryOverlay[string(key)] = memoryEntryValue{versions: value}
 		return
 	}
-	s.tree.Put(key, value)
+	s.tree.ReplaceOrInsert(key, value)
 }
 
 func (s *mvccStore) entryTreeRemove(key []byte) {
@@ -207,28 +207,27 @@ func (s *mvccStore) entryTreeRemove(key []byte) {
 		s.entryOverlay[string(key)] = memoryEntryValue{removed: true}
 		return
 	}
-	s.tree.Remove(key)
+	s.tree.Delete(key)
 }
 
 // A merged ordered key view is needed only for actual scans/prefix deletes.
 // Values and existing payloads remain immutable shared references.
-func (s *mvccStore) entryTreeIterator() treemap.Iterator {
+func (s *mvccStore) entryTreeView() *versionTree {
 	if len(s.entryOverlay) == 0 {
-		return s.tree.Iterator()
+		return s.tree
 	}
-	view := treemap.NewWith(byteSliceComparator)
-	it := s.tree.Iterator()
-	for it.Next() {
-		view.Put(it.Key(), it.Value())
+	view := newVersionTree()
+	for key, versions := range s.tree.forward(nil) {
+		view.ReplaceOrInsert(key, versions)
 	}
 	for key, change := range s.entryOverlay {
 		if change.removed {
-			view.Remove([]byte(key))
+			view.Delete([]byte(key))
 		} else {
-			view.Put([]byte(key), change.versions)
+			view.ReplaceOrInsert([]byte(key), change.versions)
 		}
 	}
-	return view.Iterator()
+	return view
 }
 
 func (s *mvccStore) rejectMemoryEntry(ctx context.Context) error {
