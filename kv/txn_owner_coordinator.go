@@ -125,6 +125,15 @@ func abortOwnedPrimary(ctx context.Context, tx Transactional, reqs []*pb.Request
 	if abort == nil {
 		return nil, errors.WithStack(ErrTxnInvalidMeta)
 	}
-	response, err := tx.Commit(ctx, []*pb.Request{abort})
+	return submitTxnResolution(ctx, tx, abort)
+}
+
+// An absent acknowledgement cannot establish rollback. Preserve the
+// historical response convention of legacy resolution providers.
+func submitTxnResolution(ctx context.Context, tx Transactional, req *pb.Request) (*TransactionResponse, error) {
+	response, err := tx.Commit(ctx, []*pb.Request{req})
+	if err == nil && response == nil && HasTxnOwnerMeta(req) {
+		return nil, errors.WithStack(ErrTransactionOutcomeUnknown)
+	}
 	return response, errors.WithStack(err)
 }

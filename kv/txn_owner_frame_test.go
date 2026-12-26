@@ -3,6 +3,8 @@ package kv
 import (
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -91,4 +93,72 @@ func TestTxnOwnerExplicitAbortRequiresPrimary(t *testing.T) {
 	require.Len(t, participant.entries, 2)
 	require.Equal(t, pb.Phase_ABORT, participant.entries[1].Phase)
 	participant.readOwnerRecord(t, txnRollbackKey(meta.PrimaryKey, req.Ts))
+}
+
+func TestTxnOwnerRejectsCAS(t *testing.T) {
+	t.Parallel()
+	for name, prefix := range map[string]string{"point": versionCASFrame, "scoped": raftengine.ScopedCASFrame} {
+		t.Run(name, func(t *testing.T) {
+			req := casApplyRequest(20, 21, 12, "key", "replacement")
+			if prefix == raftengine.ScopedCASFrame {
+				req.Mutations[1].ExpectedCommitTs = 0
+				req.Mutations[1].ExpectedScopedVersion = scopedCASOwner{scope: [32]byte{1}}.token(12)
+			}
+			require.NoError(t, ValidateCASProposalShape([]*pb.Request{req}))
+			original, err := marshalRaftCommand([]*pb.Request{req})
+			require.NoError(t, err)
+			_, err = DecodeVersionCASRaftPayload(original)
+			require.NoError(t, err)
+			meta, _, err := extractTxnMeta(req.Mutations)
+			require.NoError(t, err)
+			meta.Owner = txnOwner{1}
+			req.Mutations[0].Value = EncodeTxnMeta(meta)
+			wire, err := proto.Marshal(req)
+			require.NoError(t, err)
+			_, replayErr := DecodeVersionCASRaftPayload(append([]byte(prefix), wire...))
+			require.ErrorIs(t, replayErr, ErrInvalidRequest)
+			require.ErrorIs(t, ValidateCASProposalShape([]*pb.Request{req}), ErrInvalidRequest)
+		})
+	}
+}
+
+func TestTxnOwnerRejectsPrivateManifest(t *testing.T) {
+	t.Parallel()
+	for i := range 2 {
+		manifest := twoGroupPrepareFixture()
+		require.True(t, ValidTwoGroupPrepareManifest(manifest))
+		req := manifest.Participants[i].Prepare
+		m, _, err := extractTxnMeta(req.Mutations)
+		require.NoError(t, err)
+		m.Owner = txnOwner{2}
+		req.Mutations[0].Value = EncodeTxnMeta(m)
+		require.False(t, ValidTwoGroupPrepareManifest(manifest))
+	}
+}
+
+func TestTxnOwnerRejectsGuardedCatalog(t *testing.T) {
+	t.Parallel()
+	original := testGuardedCatalogInner(t)
+	require.NoError(t, ValidateGuardedBootstrapInner(raftbootstrap.ControlGuardedCatalog, original))
+	req := new(pb.Request)
+	require.NoError(t, proto.Unmarshal(original[1:], req))
+	meta, _, err := extractTxnMeta(req.Mutations)
+	require.NoError(t, err)
+	meta.Owner = txnOwner{1}
+	req.Mutations[0].Value = EncodeTxnMeta(meta)
+	wire, err := proto.Marshal(req)
+	require.NoError(t, err)
+	err = ValidateGuardedBootstrapInner(raftbootstrap.ControlGuardedCatalog, prependByte(raftEncodeSingle, wire))
+	require.ErrorIs(t, err, ErrInvalidGuardedBootstrapInner)
+}
+
+func TestTxnOwnerRejectsTimestampBinding(t *testing.T) {
+	t.Parallel()
+	requests := ownerPrepareRequests()
+	_, err := bindTxnOwner(requests, 2)
+	require.NoError(t, err)
+	request := requests[2]
+	request.TimestampBindingOperationId = []byte("0123456789abcdef")
+	request.TimestampBindingAdmissionTerm = 2
+	require.ErrorIs(t, validateTimestampBindingRequest(request), ErrTimestampBindingInvalid)
 }

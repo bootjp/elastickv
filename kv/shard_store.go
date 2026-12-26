@@ -5921,8 +5921,8 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, slot
 	for _, k := range keys {
 		muts = append(muts, &pb.Mutation{Op: pb.Op_PUT, Key: k})
 	}
-	_, err = g.Txn.Commit(ctx, []*pb.Request{{IsTxn: true, Phase: phase, Ts: startTS, Mutations: muts}})
-	return errors.WithStack(err)
+	_, err = submitTxnResolution(ctx, g.Txn, &pb.Request{IsTxn: true, Phase: phase, Ts: startTS, Mutations: muts})
+	return err
 }
 
 func cleanupTSWithNow(startTS, now uint64) uint64 {

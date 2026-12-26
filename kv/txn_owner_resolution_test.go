@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"testing"
 
 	pb "github.com/bootjp/elastickv/proto"
@@ -108,4 +109,58 @@ func TestTxnOwnerNeverEligibleForLegacyCleanup(t *testing.T) {
 	lock.Owner[0] = 1
 	require.False(t, validRedisTxnCleanupLock(lock, 25, true))
 	require.False(t, validRedisTxnCleanupLock(lock, 25, false))
+}
+
+type missingOwnerReply struct {
+	Transactional
+	calls int
+}
+
+func (tx *missingOwnerReply) Commit(context.Context, []*pb.Request) (*TransactionResponse, error) {
+	tx.calls++
+	return nil, nil
+}
+
+func TestTxnOwnerMissingAbortReply(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"foreground", "background", "admitted", "explicit"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := t.Context()
+			c := newOwnerTestCluster(t, false)
+			c.groups[1].after = loseOwnerReply(pb.Phase_PREPARE)
+			_, err := c.coordinator().Dispatch(ctx, ownerTestRequest("saved", 10, 30))
+			require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+			c.groups[1].after = nil
+			groups := c.shards()
+			missing := &missingOwnerReply{Transactional: groups[2].Txn}
+			groups[2].Txn = missing
+			s := NewShardStore(c.engine, groups)
+			lock, original := c.preparedSecondary(t)
+			key := []byte("a")
+			switch method {
+			case "foreground":
+				err = s.resolveTxnLockForKey(ctx, groups[1], key, lock)
+				require.ErrorIs(t, err, ErrTxnLocked)
+			case "background":
+				// A best-effort resolver yields while the primary remains pending.
+				require.NoError(t, (&LockResolver{store: s}).resolveExpiredLock(ctx, groups[1], key, lock))
+			case "admitted":
+				resolver := &LockResolver{store: s, operationAdmission: func(ctx context.Context, _ uint64, _ AdmissionPurpose) (context.Context, func(error) error, error) {
+					return ctx, func(err error) error { return err }, nil
+				}}
+				err = resolver.resolveExpiredLock(ctx, groups[1], key, lock)
+				require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+			case "explicit":
+				_, err = abortOwnedPrimary(ctx, missing, []*pb.Request{c.groups[2].entries[0]})
+				require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+			}
+			require.Equal(t, 1, missing.calls)
+			require.Equal(t, original.Value, c.groups[1].readOwnerRecord(t, original.Key))
+			require.Len(t, c.groups[1].entries, 1)
+			_, err = c.groups[2].Commit(ctx, []*pb.Request{ownerTerminal(t, c.groups[2], pb.Phase_COMMIT)})
+			require.NoError(t, err)
+			require.NoError(t, s.resolveTxnLockForKey(ctx, groups[1], key, lock))
+			require.Equal(t, []byte("saved"), c.groups[1].readOwnerRecord(t, key))
+		})
+	}
 }
