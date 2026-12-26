@@ -134,7 +134,7 @@ func (s *ShardRouter) ResolveGroup(rawKey []byte) (uint64, bool) {
 			return 0, false
 		}
 	}
-	if route, ok := s.s3BucketAuxiliaryOwnerRouteForKey(rawKey); ok {
+	if route, ok := resolveIntervalOwner(s.engine, rawKey); ok {
 		return route.GroupID, true
 	}
 	// Engine routes against the user-key view of the byte-range
@@ -148,15 +148,18 @@ func (s *ShardRouter) ResolveGroup(rawKey []byte) (uint64, bool) {
 	return route.GroupID, true
 }
 
-func (s *ShardRouter) s3BucketAuxiliaryOwnerRouteForKey(rawKey []byte) (distribution.Route, bool) {
-	if s == nil || s.engine == nil {
+// resolveIntervalOwner returns the first intersecting route for keys
+// whose logical owner is defined by an interval. Callers retain their own
+// missing-owner policy and partition resolver ordering.
+func resolveIntervalOwner(engine *distribution.Engine, key []byte) (distribution.Route, bool) {
+	if engine == nil {
 		return distribution.Route{}, false
 	}
-	start, end, ok := s3BucketAuxiliaryRouteRange(rawKey)
+	start, end, ok := s3BucketAuxiliaryRouteRange(key)
 	if !ok {
 		return distribution.Route{}, false
 	}
-	return s3BucketAuxiliaryOwnerRouteFromRange(start, end, s.engine.GetIntersectingRoutes(start, end))
+	return s3BucketAuxiliaryOwnerRouteFromRange(start, end, engine.GetIntersectingRoutes(start, end))
 }
 
 // Register associates a raft group ID with its transactional manager and store.
