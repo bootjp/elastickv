@@ -139,6 +139,7 @@ func startServersAfterStartupRotation(waitRotateOnStartup encryptionwiring.Start
 		adminServer:        adminServer,
 		adminGRPCOpts:      adminGRPCOpts,
 		storageOnly:        in.listeners.storageOnly,
+		compute:            in.listeners.compute.resolved,
 		redisAddress:       in.listeners.redisAddress,
 		redisLuaMaxIdle:    in.listeners.redisLuaMaxIdleStates,
 		leaderRedis:        in.cfg.LeaderRedis,
@@ -260,6 +261,9 @@ type runtimeServerRunner struct {
 	adminServer                     *adapter.AdminServer
 	adminGRPCOpts                   nodeauth.AdminGRPCInterceptors
 	storageOnly                     bool
+	compute                         *computeConfig
+	computeServer                   *grpc.Server
+	computeListener                 net.Listener
 	redisAddress                    string
 	redisLuaMaxIdle                 int
 	leaderRedis                     map[string]string
@@ -535,6 +539,8 @@ func (r *runtimeServerRunner) preparePublicServices() error {
 		if err := r.prepareRedisAndDynamoListeners(); err != nil {
 			return err
 		}
+	} else if err := r.prepareComputeListener(); err != nil {
+		return err
 	}
 
 	s3Listener, err := bindS3Server(r.ctx, r.lc, r.s3Address, r.s3Server)
@@ -610,6 +616,10 @@ func (r *runtimeServerRunner) startTxnAttemptActivationWorkers() {
 }
 
 func (r *runtimeServerRunner) closePreparedExternalListeners() {
+	if r.computeListener != nil {
+		_ = r.computeListener.Close()
+		r.computeListener = nil
+	}
 	if r.redisListener != nil {
 		_ = r.redisListener.Close()
 		r.redisListener = nil
@@ -645,6 +655,9 @@ func (r *runtimeServerRunner) startupFailure(err error) error {
 }
 
 func (r *runtimeServerRunner) checkPreparedServices() error {
+	if !r.computePrepared() {
+		return errors.New("compute data server is not prepared")
+	}
 	if !r.storageOnly && (r.redisServer == nil || r.redisListener == nil) {
 		return errors.New("redis server is not prepared")
 	}
@@ -662,6 +675,10 @@ func (r *runtimeServerRunner) startPublicServices() error {
 		return r.startupFailure(err)
 	}
 	runRedisServices(r.ctx, r.eg, r.redisServer, r.redisCompactor)
+	if r.computeListener != nil {
+		runComputeServer(r.ctx, r.eg, r.computeServer, r.computeListener)
+		r.computeListener = nil
+	}
 	r.redisListener = nil
 	if !r.storageOnly {
 		runDynamoDBServer(r.ctx, r.eg, r.dynamoServer)

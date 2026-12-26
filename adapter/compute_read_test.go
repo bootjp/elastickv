@@ -1,0 +1,183 @@
+package adapter
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/kv"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// Keep the production capability path, including the version on each probe.
+type computeTestStore struct {
+	store.MVCCStore
+	version uint64
+	check   func(context.Context, uint64, uint64)
+}
+
+func (s *computeTestStore) ReadFenceRouteVersion() uint64 { return s.version }
+
+func (s *computeTestStore) GetAtWithReadFence(ctx context.Context, key []byte, ts, _, version uint64) ([]byte, error) {
+	s.check(ctx, ts, version)
+	return s.GetAt(ctx, key, ts)
+}
+
+func (s *computeTestStore) ScanAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts uint64, _ bool, _, version uint64, _, _ []byte) ([]*store.KVPair, error) {
+	s.check(ctx, ts, version)
+	return s.ScanAt(ctx, start, end, limit, ts)
+}
+
+func (s *computeTestStore) ScanKeysAtWithReadFence(ctx context.Context, start, end []byte, limit int, ts, _, version uint64) ([][]byte, error) {
+	s.check(ctx, ts, version)
+	return s.ScanKeysAt(ctx, start, end, limit, ts)
+}
+
+type computeTestLeader struct {
+	*stubAdapterCoordinator
+	sample func() time.Time
+}
+
+func (c *computeTestLeader) LeaseReadTime(context.Context) (time.Time, error) { return c.sample(), nil }
+
+func computeFixture(t *testing.T) (*computeReadServer, *computeTestStore, *computeTestLeader) {
+	t.Helper()
+	st := &computeTestStore{MVCCStore: store.NewMVCCStore(), version: 7}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	leader := &computeTestLeader{&stubAdapterCoordinator{}, func() time.Time { return time.UnixMilli(1000) }}
+	tracker := kv.NewActiveTimestampTracker()
+	t.Cleanup(tracker.Close)
+	st.check = func(ctx context.Context, ts, version uint64) {
+		require.EqualValues(t, 7, version)
+		require.Equal(t, ts, tracker.Oldest())
+		_, ok := kv.ReadRequestFromContext(ctx)
+		require.True(t, ok)
+	}
+	policy, err := NewComputeReadPolicy("cache:")
+	require.NoError(t, err)
+	server := newComputeReadServer(policy, st, leader, tracker, nil)
+	return server, st, leader
+}
+
+func TestComputeProjectionSingleCut(t *testing.T) {
+	t.Parallel()
+	server, st, _ := computeFixture(t)
+	key := []byte("cache:key")
+	require.NoError(t, st.PutAt(t.Context(), redisStrKey(key), []byte("old"), 3, 0))
+	check := st.check
+	probes := 0
+	st.check = func(ctx context.Context, ts, version uint64) {
+		check(ctx, ts, version)
+		require.EqualValues(t, 3, ts)
+		probes++
+		if probes == 1 {
+			require.NoError(t, st.PutAt(t.Context(), redisStrKey(key), []byte("new"), 4, 0))
+		}
+	}
+	reply, err := server.Project(t.Context(), redisGetPlan(key))
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, reply.UnixMillis)
+	require.Equal(t, 2, probes, "primary hit must skip type fallback")
+	require.Len(t, reply.Results, probes)
+	require.False(t, reply.Results[0].Found)
+	require.Equal(t, [][]byte{[]byte("old")}, reply.Results[1].Values)
+	require.Zero(t, server.tracker.Oldest())
+}
+
+func TestComputeProjectionRejectsStaleResults(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []string{"route at sample", "route at probe", "revoked", "canceled", "quorum"} {
+		t.Run(tc, func(t *testing.T) {
+			server, st, leader := computeFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			owner := &redisTestOwnership{}
+			server.admission = func(ctx context.Context) (RequestOwnership, error) {
+				owner.ctx = ctx
+				return owner, nil
+			}
+			check := st.check
+			switch tc {
+			case "route at sample":
+				leader.sample = func() time.Time { st.version++; return time.UnixMilli(1000) }
+			case "route at probe":
+				st.check = func(ctx context.Context, ts, version uint64) { check(ctx, ts, version); st.version++ }
+			case "revoked":
+				owner.onFinish = func() { owner.revoked.Store(true) }
+			case "canceled":
+				st.check = func(context.Context, uint64, uint64) { cancel() }
+			case "quorum":
+				leader.verifyLeaderErr = kv.ErrLeaderNotFound
+			}
+			response, err := server.Project(ctx, redisGetPlan([]byte("cache:missing")))
+			require.Error(t, err)
+			require.Nil(t, response)
+			require.Equal(t, 1, owner.finishes)
+			require.Equal(t, 1, owner.joins)
+			require.Zero(t, server.tracker.Oldest())
+		})
+	}
+}
+
+func TestComputeProjectionRejectsBeforeAdmission(t *testing.T) {
+	t.Parallel()
+	server, _, _ := computeFixture(t)
+	server.admission = func(context.Context) (RequestOwnership, error) {
+		t.Fatal("unexpected admission for unauthorized projection")
+		return nil, errRequestRevoked
+	}
+	for _, req := range []*pb.ComputeReadRequest{redisGetPlan([]byte("other:k")), redisGetPlan([]byte("cache:k"))} {
+		req.Probes[0].Key = []byte("!txn|")
+		response, err := server.Project(t.Context(), req)
+		require.Nil(t, response)
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+	}
+}
+
+func TestComputeProjectionLimits(t *testing.T) {
+	t.Parallel()
+	server, st, _ := computeFixture(t)
+	key := []byte("cache:large")
+	plan := redisGetPlan(key)
+	for range cap(server.slots) {
+		server.slots <- struct{}{}
+	}
+	reply, err := server.Project(t.Context(), plan)
+	require.Nil(t, reply)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	<-server.slots
+	require.NoError(t, st.PutAt(t.Context(), redisStrKey(key), make([]byte, ComputeMaxReplyBytes), 1, 0))
+	reply, err = server.Project(t.Context(), plan)
+	require.Nil(t, reply)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+	require.Zero(t, server.tracker.Oldest())
+}
+
+func TestComputeRejectsTruncatedDeltas(t *testing.T) {
+	t.Parallel()
+	server, st, _ := computeFixture(t)
+	key := []byte("cache:deltas")
+	value := store.MarshalSetMetaDelta(store.SetMetaDelta{LenDelta: 1})
+	for seq := range store.MaxDeltaScanLimit + 1 {
+		require.NoError(t, st.PutAt(t.Context(), store.SetMetaDeltaKey(key, 1, uint32(seq)), value, 1, 0))
+	}
+	plan := redisGetPlan(key)
+	reply, err := server.Project(t.Context(), plan)
+	require.Nil(t, reply)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+	require.Zero(t, server.tracker.Oldest())
+	// A visible member proves existence without materializing any deltas
+	// or sending private member bytes to compute.
+	require.NoError(t, st.PutAt(t.Context(), store.SetMemberKey(key, []byte("secret")), []byte("contents"), 2, 0))
+	reply, err = server.Project(t.Context(), plan)
+	require.NoError(t, err)
+	for i, probe := range plan.Probes {
+		if probe.Kind == pb.ComputeProbe_PREFIX_EXISTS || probe.Kind == pb.ComputeProbe_PREFIX_VALUES {
+			require.Empty(t, reply.Results[i].Values)
+		}
+	}
+}

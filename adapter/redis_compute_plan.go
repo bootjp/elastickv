@@ -1,0 +1,77 @@
+package adapter
+
+import (
+	"bytes"
+	"regexp"
+	"time"
+
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	computeLayoutVersion   = 1
+	ComputeMaxKeyBytes     = 4 << 10
+	ComputeMaxRequestBytes = 128 << 10
+	ComputeMaxReplyBytes   = 4 << 20
+	ComputeTimeout         = 5 * time.Second
+)
+
+// One identity owns the full namespace, including legacy bare strings.
+// Exclude all internal prefixes and the ambiguous d| list metadata shape.
+var computePrefix = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}:$")
+
+type ComputeReadPolicy struct {
+	prefix []byte
+}
+
+func NewComputeReadPolicy(prefix string) (ComputeReadPolicy, error) {
+	if !computePrefix.MatchString(prefix) {
+		return ComputeReadPolicy{}, errors.New("compute requires a reserved Redis prefix such as cache:")
+	}
+	return ComputeReadPolicy{prefix: []byte(prefix)}, nil
+}
+
+// Compare the entire versioned layout, including probe kinds, order and
+// early exits, before issuing a read. A logical owner alone grants no access
+// to caller-selected physical keys.
+func (p ComputeReadPolicy) authorize(req *pb.ComputeReadRequest) error {
+	if req.GetVersion() != computeLayoutVersion {
+		return grpcStatusError(codes.FailedPrecondition, "unsupported compute layout")
+	}
+	key := req.GetOwner()
+	if len(p.prefix) == 0 || len(key) > ComputeMaxKeyBytes || !bytes.HasPrefix(key, p.prefix) ||
+		!proto.Equal(req, redisGetPlan(key)) {
+		return grpcStatusError(codes.PermissionDenied, "read outside compute grant")
+	}
+	return nil
+}
+
+// redisGetPlan is the physical layout shared by the caller and the storage
+// allowlist. Only compute interprets these records as a Redis reply.
+func redisGetPlan(key []byte) *pb.ComputeReadRequest {
+	probes := []*pb.ComputeProbe{
+		{Kind: pb.ComputeProbe_VALUE, Key: redisTTLKey(key)},
+		{Kind: pb.ComputeProbe_VALUE, Key: redisStrKey(key), StopOnHit: true},
+		{Kind: pb.ComputeProbe_VALUE, Key: key, StopOnHit: true},
+		{Kind: pb.ComputeProbe_EXISTS, Key: redisHLLKey(key), StopOnHit: true},
+		{Kind: pb.ComputeProbe_VALUE, Key: store.ListMetaKey(key)},
+		{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: store.ListMetaDeltaScanPrefix(key)},
+		{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: store.LegacyListMetaDeltaScanPrefix(key)},
+	}
+	for _, layout := range redisGetWideLayouts {
+		probes = append(probes,
+			&pb.ComputeProbe{Kind: pb.ComputeProbe_VALUE, Key: layout.meta(key)},
+			&pb.ComputeProbe{Kind: pb.ComputeProbe_PREFIX_EXISTS, Key: layout.member(key)},
+			&pb.ComputeProbe{Kind: pb.ComputeProbe_PREFIX_VALUES, Key: layout.deltas(key), SkipAfterHit: true},
+		)
+	}
+	probes = append(probes, &pb.ComputeProbe{Kind: pb.ComputeProbe_VALUE, Key: store.StreamMetaKey(key)})
+	for _, blob := range [][]byte{redisHashKey(key), redisSetKey(key), redisZSetKey(key), redisStreamKey(key)} {
+		probes = append(probes, &pb.ComputeProbe{Kind: pb.ComputeProbe_EXISTS, Key: blob})
+	}
+	return &pb.ComputeReadRequest{Version: computeLayoutVersion, Owner: key, Probes: probes}
+}

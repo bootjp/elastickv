@@ -24,7 +24,7 @@ type timedPositionReader interface {
 // TimedReadSnapshot pairs the transaction's MVCC boundary with the leader's
 // wall time. A multi-group reader must Validate before publishing its result.
 type TimedReadSnapshot struct {
-	stamp     ReadTimestamp
+	read      ReadSnapshot
 	Instant   time.Time
 	reader    timedPositionReader
 	positions []timedReadPosition
@@ -32,7 +32,11 @@ type TimedReadSnapshot struct {
 	version   uint64
 }
 
-func (s TimedReadSnapshot) Timestamp() uint64 { return s.stamp.Timestamp() }
+func (s TimedReadSnapshot) Timestamp() uint64 { return s.read.Timestamp() }
+
+// ReadSnapshot returns the capability issued by the enclosing ReadRequest.
+// It expires when that request closes. Validate before publishing the result.
+func (s TimedReadSnapshot) ReadSnapshot() ReadSnapshot { return s.read }
 
 // Dispatch validates the script's dependencies at Raft apply using a start
 // timestamp already reached by each participant at the wall-clock sample.
@@ -42,13 +46,13 @@ func (s TimedReadSnapshot) Dispatch(ctx context.Context, coord Coordinator, req 
 		return nil, errors.WithStack(ErrReadSnapshotScope)
 	}
 	if len(s.positions) == 0 {
-		return DispatchWithReadTimestamp(s.stamp.WithDispatchVoucher(ctx), coord, req)
+		return DispatchWithReadTimestamp(s.read.timestamp.WithDispatchVoucher(ctx), coord, req)
 	}
 	floor, version, err := s.mutationFloor(ctx, coord, req)
 	if err != nil {
 		return nil, err
 	}
-	stamp := s.stamp
+	stamp := s.read.timestamp
 	if floor != stamp.Timestamp() {
 		stamp, err = BeginReadTimestampThrough(ctx, coord, floor, "timed mutation OCC boundary")
 		if err != nil {
@@ -237,8 +241,8 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	if err != nil {
 		return TimedReadSnapshot{}, err
 	}
-	r.remember(r.register(stamp))
-	snapshot := TimedReadSnapshot{stamp: stamp, Instant: instant}
+	snapshot := TimedReadSnapshot{read: r.register(stamp), Instant: instant}
+	r.remember(snapshot.read)
 	if reader, sharded := r.st.(timedPositionReader); sharded && len(positions) > 1 {
 		snapshot.reader = reader
 		snapshot.positions = positions

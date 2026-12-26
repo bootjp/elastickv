@@ -93,6 +93,9 @@ func resolveValidatedRuntimeInputs(flags *Flags) (noderuntime.RuntimeConfig, nod
 	if err := validateStorageOnly(flags); err != nil {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, err
 	}
+	if err := flags.listeners.compute.resolve(flags.listeners.storageOnly); err != nil {
+		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, err
+	}
 	if flags.consistency.versionCAS && !flags.consistency.commitTSFence {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.New("versionCAS requires --commitTSFence")
 	}
