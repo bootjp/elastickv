@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
 )
 
 // encodeFixtureTS / encodeFixtureTS2 are representative 64-bit HLC
@@ -20,19 +21,15 @@ const (
 	encodeFixtureTS2 uint64 = 0x0001_8F1A_2B3C_0099
 )
 
-// TestEncodeMVCCKeyLayout pins that encodeMVCCKey produces
-// <userKey><^commitTS BE> — the layout snapshot_reader.go strips off.
-func TestEncodeMVCCKeyLayout(t *testing.T) {
+func TestSnapshotBuilderV2KeyLayout(t *testing.T) {
 	t.Parallel()
-	userKey := []byte("!redis|str|session:abc")
-	encKey := encodeMVCCKey(userKey, encodeFixtureTS)
-	if !bytes.Equal(encKey[:len(userKey)], userKey) {
-		t.Fatalf("encKey prefix = %q, want %q", encKey[:len(userKey)], userKey)
-	}
-	gotInv := binary.BigEndian.Uint64(encKey[len(userKey):])
-	if gotInv != ^encodeFixtureTS {
-		t.Fatalf("invTS = %#x, want %#x", gotInv, ^encodeFixtureTS)
-	}
+	b := newSnapshotBuilder(encodeFixtureTS)
+	require.NoError(t, b.Add([]byte("a\x00b"), []byte("value"), 0))
+	require.Len(t, b.entries, 1)
+
+	// User tag, escaped NUL, segment terminator and inverted big-endian timestamp.
+	want := binary.BigEndian.AppendUint64([]byte{1, 'a', 0, 0xff, 'b', 0, 1}, ^encodeFixtureTS)
+	require.Equal(t, want, b.entries[0].key)
 }
 
 // TestEncodeMVCCValueLayout pins that encodeMVCCValue produces
@@ -54,37 +51,29 @@ func TestEncodeMVCCValueLayout(t *testing.T) {
 	}
 }
 
-// TestEncodeMVCCDecodeRoundTrip is the strongest guarantee the encode
-// and decode directions agree: the decode primitive recovers exactly
-// the tuple that was MVCC-framed.
-func TestEncodeMVCCDecodeRoundTrip(t *testing.T) {
-	t.Parallel()
-	userKey := []byte("!redis|str|session:abc")
-	userValue := []byte("hello-world")
-	const expireAt uint64 = 1_735_689_600_000
+func decodeBuilderEntry(t *testing.T, raw encodedKV) SnapshotEntry {
+	t.Helper()
+	key, err := decodeV2SnapshotKey(raw.key)
+	require.NoError(t, err)
+	entry, err := decodeSnapshotEntry(key, raw.val)
+	require.NoError(t, err)
+	return entry
+}
 
-	encKey := encodeMVCCKey(userKey, encodeFixtureTS)
-	encVal := encodeMVCCValue(userValue, expireAt)
-	entry, err := decodeSnapshotEntry(encKey, encVal)
-	if err != nil {
-		t.Fatalf("decodeSnapshotEntry: %v", err)
+func TestSnapshotBuilderV2EntryRoundTrip(t *testing.T) {
+	t.Parallel()
+	want := SnapshotEntry{
+		UserKey: []byte("!redis|str|session:\x00abc"), UserValue: []byte("hello-world"),
+		CommitTS: encodeFixtureTS, ExpireAt: 1_735_689_600_000,
 	}
-	switch {
-	case !bytes.Equal(entry.UserKey, userKey):
-		t.Fatalf("decoded UserKey = %q, want %q", entry.UserKey, userKey)
-	case !bytes.Equal(entry.UserValue, userValue):
-		t.Fatalf("decoded UserValue = %q, want %q", entry.UserValue, userValue)
-	case entry.CommitTS != encodeFixtureTS:
-		t.Fatalf("decoded CommitTS = %#x, want %#x", entry.CommitTS, encodeFixtureTS)
-	case entry.ExpireAt != expireAt:
-		t.Fatalf("decoded ExpireAt = %d, want %d", entry.ExpireAt, expireAt)
-	case entry.Tombstone:
-		t.Fatal("decoded Tombstone = true, want false")
-	}
+	b := newSnapshotBuilder(want.CommitTS)
+	require.NoError(t, b.Add(want.UserKey, want.UserValue, want.ExpireAt))
+	require.Len(t, b.entries, 1)
+	require.Equal(t, want, decodeBuilderEntry(t, b.entries[0]))
 }
 
 // TestSnapshotBuilderRoundTrip is the M1 single-Redis-string fixture:
-// a builder with one !redis|str| record writes an EKVPBBL1 stream that
+// a builder with one !redis|str| record writes an EKVPBBL2 stream that
 // DecodeLiveEntries reads back to the identical (userKey, userValue,
 // expireAt) tuple, and the header carries the builder's commitTS.
 func TestSnapshotBuilderRoundTrip(t *testing.T) {
@@ -107,7 +96,7 @@ func TestSnapshotBuilderRoundTrip(t *testing.T) {
 		t.Fatalf("WriteTo: %v", err)
 	}
 	// Byte count is deterministic: magic + lastCommitTS + per-entry
-	// (8-byte len prefix + bytes) for both key and value.
+	// (8-byte len prefix + bytes) for both key and value, terminator and checksum.
 	wantN := int64(len(PebbleSnapshotV2Magic) + 8 + 3 + bytes.Count(userKey, []byte{0}) + 8 + sha256.Size +
 		(8 + len(userKey) + snapshotTSSize) +
 		(8 + snapshotValueHeaderSize + len(userValue)))
