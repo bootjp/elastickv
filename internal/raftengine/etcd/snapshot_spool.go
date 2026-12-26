@@ -180,13 +180,6 @@ func (s *snapshotSpool) Bytes() ([]byte, error) {
 	return buf, nil
 }
 
-func (s *snapshotSpool) Reader() (io.Reader, error) {
-	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	return s.file, nil
-}
-
 // FinalizeAsFSMFile rewrites the spool file as a fully-formed .fsm snapshot
 // (payload + 4-byte big-endian CRC32C footer) and publishes it without
 // replacing an existing fsmSnapPath(fsmSnapDir, index). On success, ownership

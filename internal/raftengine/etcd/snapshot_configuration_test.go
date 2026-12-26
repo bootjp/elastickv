@@ -333,7 +333,7 @@ func TestSnapshotConfigurationWorkerPreservesFullJointState(t *testing.T) {
 			request, err := e.captureLocalSnapshotRequest(2)
 			require.NoError(t, err)
 			mutateSnapshotTestConfiguration(e.snapshotConfigurations.entries[1].state)
-			require.NoError(t, e.persistLocalSnapshot(request))
+			require.NoError(t, e.persistLocalSnapshotWithContext(t.Context(), request))
 			current, err := storage.Snapshot()
 			require.NoError(t, err)
 			require.True(t, proto.Equal(fullSnapshotTestConfiguration(), current.GetMetadata().GetConfState()),

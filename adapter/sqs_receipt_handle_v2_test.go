@@ -98,10 +98,10 @@ func TestDecodeReceiptHandle_VersionDispatch(t *testing.T) {
 	require.NoError(t, err)
 	v2Raw, err := base64.RawURLEncoding.DecodeString(v2)
 	require.NoError(t, err)
-	require.Equal(t, sqsReceiptHandleV1Size, len(v1Raw))
-	require.Equal(t, sqsReceiptHandleV2Size, len(v2Raw))
-	require.Equal(t, sqsReceiptHandleVersion1, v1Raw[0])
-	require.Equal(t, sqsReceiptHandleVersion2, v2Raw[0])
+	require.Len(t, v1Raw, 41)
+	require.Len(t, v2Raw, 45)
+	require.Equal(t, byte(0x01), v1Raw[0])
+	require.Equal(t, byte(0x02), v2Raw[0])
 
 	// Decode dispatches by version: same queue_gen=7, same id,
 	// same token, distinct Version + Partition.
@@ -233,25 +233,6 @@ func TestEncodeReceiptHandleV2_RejectsBadInputs(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
-}
-
-// TestReceiptHandleVersionConstants_Distinct pins the assertion
-// that v1 and v2 version bytes differ. A refactor that
-// accidentally collapses them (e.g. both → 0x01) would cause v2
-// handles to decode as v1 with garbled data.
-func TestReceiptHandleVersionConstants_Distinct(t *testing.T) {
-	t.Parallel()
-	require.NotEqual(t, sqsReceiptHandleVersion1, sqsReceiptHandleVersion2,
-		"v1 and v2 version bytes must differ for the dispatch to work")
-	require.Equal(t, byte(0x01), sqsReceiptHandleVersion1)
-	require.Equal(t, byte(0x02), sqsReceiptHandleVersion2)
-	// On-wire size constants must equal what the encoders write —
-	// pinning them keeps a future struct change from silently
-	// changing the wire format.
-	require.Equal(t, 1+8+sqsMessageIDBytes+sqsReceiptTokenBytes,
-		sqsReceiptHandleV1Size)
-	require.Equal(t, 1+4+8+sqsMessageIDBytes+sqsReceiptTokenBytes,
-		sqsReceiptHandleV2Size)
 }
 
 // TestDecodeReceiptHandle_RejectsBase64Garbage pins that

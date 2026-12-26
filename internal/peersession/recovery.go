@@ -5,25 +5,6 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-// PublishRecoveredPolicy opens only the identity lane after the startup owner
-// independently recovers policy from the selected native Raft snapshot/log.
-// Never pass a local policy-cache record as recovery evidence. Control/data
-// admission requires a later revocable runtime projection via UpdateGroup.
-// The startup owner must serialize this call with other group publications.
-func (o *Owner) PublishRecoveredPolicy(files *raftbootstrap.Store, groupID uint64, policy raftbootstrap.PolicyRecord, state raftbootstrap.RaftState, generation uint64) (err error) {
-	defer func() {
-		if err != nil {
-			o.SuspendGroup(groupID)
-		}
-	}()
-	group, err := o.RecoverPolicyProjection(files, groupID, policy, state)
-	if err != nil {
-		return err
-	}
-	group.Generation = generation
-	return errors.WithStack(o.UpdateGroup(group))
-}
-
 // RecoverPolicyProjection verifies durable evidence without publishing session
 // authority. Generation is intentionally unset: the runtime binds publication
 // to a current native ticket under its admission arbiter, after this I/O ends.

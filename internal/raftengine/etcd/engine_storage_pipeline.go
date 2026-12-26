@@ -231,10 +231,6 @@ func (e *Engine) enqueuePipelineStep(ctx context.Context, message raftpb.Message
 	return e.admitPipelineStep(message)
 }
 
-func validatePipelineIngress(message *raftpb.Message) error {
-	return validatePipelineIngressWithObsolete(message, false)
-}
-
 func validatePipelineIngressWithObsolete(message *raftpb.Message, obsolete bool) error {
 	if etcdraft.IsLocalMsg(message.GetType()) || etcdraft.IsLocalMsgTarget(message.GetFrom()) ||
 		etcdraft.IsLocalMsgTarget(message.GetTo()) || len(message.Responses) > 0 {
