@@ -48,15 +48,20 @@ const v4ProxyList = "v4-proxy-list"
 
 func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	artifacts := t.TempDir()
-	// Keep the initial configuration and activation entries for the baseline
-	// probes and WAL provisioning. Snapshot frequently only after provisioning.
+	base, targetBase, tsoBase := t.TempDir(), t.TempDir(), t.TempDir()
+	// Reserve every group address before starting any fixture. Subsequent
+	// bootstrap restarts must not allow another group to claim the same port.
+	identities := multiEnablementIdentities(t, base)
+	targetIdentities := multiEnablementIdentities(t, targetBase)
+	tsoIdentities := multiEnablementIdentities(t, tsoBase)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	trust, retiredFloor := prepareV4CatalogQuorum(t, base, artifacts, identities)
+	// The target baseline only needs the committed WAL. Keep its initial
+	// configuration entries until the offline baseline has been certified.
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
-	base := t.TempDir()
-	identities, trust, retiredFloor := prepareV4CatalogQuorum(t, base, artifacts)
-	targetBase := t.TempDir()
-	targetIdentities, targetTrust := prepareV4TargetQuorum(t, targetBase, artifacts)
-	tsoBase := t.TempDir()
-	tsoIdentities, _ := prepareV4DedicatedTSOQuorum(t, tsoBase)
+	targetTrust := prepareV4TargetQuorum(t, targetBase, artifacts, targetIdentities)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	prepareV4DedicatedTSOQuorum(t, tsoBase, tsoIdentities)
 	tsoMode := filepath.Join(tsoBase, "mode")
 	require.NoError(t, os.WriteFile(tsoMode, []byte("legacy\n"), 0o600))
 	tso := newV4DedicatedTSOPeers(tsoBase, tsoMode, tsoIdentities)
@@ -66,6 +71,8 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	var active []*multiEnablementProcess
 	targets := make([]*clusterbootstrap.GroupRuntime, len(identities))
 	defer func() { multiEnablementStop(t, active) }()
+	// Keep activation entries until each data replica has a recovery receipt.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 	rootRuntimes := make([]*clusterbootstrap.GroupRuntime, len(identities))
 	provisions := make([]string, len(identities))
 	startPeers := func() {
@@ -652,9 +659,8 @@ func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionC
 	return job
 }
 
-func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust, uint64) {
+func prepareV4CatalogQuorum(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity) (mvccActivationTrust, uint64) {
 	t.Helper()
-	identities := multiEnablementIdentities(t, base)
 	legacy := multiEnablementStart(t, base, identities, false)
 	multiEnablementPopulate(t, legacy)
 	leader := multiEnablementLeader(t, legacy)
@@ -667,7 +673,7 @@ func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnabl
 		require.Eventually(t, func() bool { return node.runtime.Engine.Status().LastSnapshotIndex >= cut }, enablementE2EWait, 20*time.Millisecond)
 	}
 	multiEnablementStop(t, legacy)
-	return identities, certifyV4DataBaseline(t, base, artifacts, identities, 1), retiredFloor
+	return certifyV4DataBaseline(t, base, artifacts, identities, 1), retiredFloor
 }
 
 func assertV4InheritedRedisFence(t *testing.T, ctx context.Context, target *multiEnablementProcess,
@@ -998,10 +1004,9 @@ func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.Baseli
 	return manifest
 }
 
-func prepareV4TargetQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust) {
+func prepareV4TargetQuorum(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity) mvccActivationTrust {
 	t.Helper()
 	const groupID = 2
-	identities := multiEnablementIdentities(t, base)
 	var voters []raftengine.Server
 	for i := range identities[0].raw.Members {
 		identities[0].raw.Members[i].Groups = []uint64{groupID}
@@ -1016,9 +1021,9 @@ func prepareV4TargetQuorum(t *testing.T, base, artifacts string) ([]*multiEnable
 	for _, identity := range identities {
 		legacy = append(legacy, multiEnablementStartGroupMember(t, base, identity, voters, false, groupID))
 	}
-	multiEnablementPopulate(t, legacy)
+	multiEnablementPopulateAtCut(t, legacy, false)
 	multiEnablementStop(t, legacy)
-	return identities, certifyV4DataBaseline(t, base, artifacts, identities, groupID)
+	return certifyV4DataBaseline(t, base, artifacts, identities, groupID)
 }
 
 func certifyV4DataBaseline(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity, groupID uint64) mvccActivationTrust {

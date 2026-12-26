@@ -335,6 +335,11 @@ func multiEnablementLeader(t *testing.T, processes []*multiEnablementProcess) *m
 
 func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) {
 	t.Helper()
+	multiEnablementPopulateAtCut(t, processes, true)
+}
+
+func multiEnablementPopulateAtCut(t *testing.T, processes []*multiEnablementProcess, requireSnapshot bool) {
+	t.Helper()
 	leader := multiEnablementLeader(t, processes)
 	clock := kv.NewHLC()
 	enablementLegacyPut(t, leader.runtime.Engine, clock.Next(), "legacy-key", "replicated-original")
@@ -358,7 +363,8 @@ func multiEnablementPopulate(t *testing.T, processes []*multiEnablementProcess) 
 	for _, process := range processes {
 		require.Eventually(t, func() bool {
 			status := process.runtime.Engine.Status()
-			return status.AppliedIndex == result.CommitIndex && status.CommitIndex == result.CommitIndex && status.LastSnapshotIndex >= result.CommitIndex
+			return status.AppliedIndex == result.CommitIndex && status.CommitIndex == result.CommitIndex &&
+				(!requireSnapshot || status.LastSnapshotIndex >= result.CommitIndex)
 		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 		catalog := distributionCatalogStoreForGroup([]*clusterbootstrap.GroupRuntime{process.runtime}, process.runtime.Spec.ID)
 		snapshot, err := catalog.Snapshot(t.Context())

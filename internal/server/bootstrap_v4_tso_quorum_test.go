@@ -14,7 +14,6 @@ import (
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftadmission"
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/internal/tsowiring"
@@ -26,10 +25,9 @@ import (
 	"google.golang.org/grpc"
 )
 
-func prepareV4DedicatedTSOQuorum(t *testing.T, base string) ([]*multiEnablementIdentity, raftbootstrap.BaselineManifest) {
+func prepareV4DedicatedTSOQuorum(t *testing.T, base string, identities []*multiEnablementIdentity) {
 	t.Helper()
 	const group = noderuntime.DedicatedTSORaftGroupID
-	identities := multiEnablementIdentities(t, base)
 	for i := range identities[0].raw.Members {
 		identities[0].raw.Members[i].Groups = []uint64{group}
 	}
@@ -70,7 +68,6 @@ func prepareV4DedicatedTSOQuorum(t *testing.T, base string) ([]*multiEnablementI
 		member.raw.ActivationFile = activation
 		multiEnablementWriteGroupConfig(t, member, group)
 	}
-	return identities, manifest
 }
 
 type v4DedicatedTSOPeer struct {
