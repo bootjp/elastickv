@@ -314,12 +314,16 @@ func TestS3BlobWriterPinAbandonedAfterQueueing(t *testing.T) {
 	dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: old, Value: ref})
 	queued := dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Del, Key: old})
 	require.Zero(t, readS3ChunkRefRCTest(t, h, sha).Count)
+	// Separate the two grace windows so the old queue entry is
+	// eligible while the re-anchored payload is still too young.
+	queuedAt := time.UnixMilli(int64(queued >> kv.HLCLogicalBits))
+	h.server.clock().SetPhysicalCeiling(queuedAt.Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
 	// Both writers crash with a newer local payload but no new count.
 	// The next pass must handle both in one page without a fresh write.
 	for _, name := range []string{"first", "second"} {
 		startPinnedBlobPut(t, h, name, body)
 	}
-	h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
+	h.server.clock().SetPhysicalCeiling(queuedAt.Add(4 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
 	local, err := store.NewChunkBlobLocalStore(h.st)
 	require.NoError(t, err)
 	written, found, err := local.ChunkBlobWrittenAt(t.Context(), sha)
@@ -332,6 +336,9 @@ func TestS3BlobWriterPinAbandonedAfterQueueing(t *testing.T) {
 	require.Zero(t, rc.Count)
 	require.Equal(t, queued, rc.QueuedAtTS, "expiry must not rewrite RC using a potentially stale shard read")
 	now := written
+	boundary := s3keys.ChunkBlobGCGraceBoundary(now, s3keys.DefaultChunkBlobGCGracePeriod)
+	require.Less(t, queued, boundary, "the queue entry itself must already be eligible")
+	require.LessOrEqual(t, boundary, written)
 	sweepers, _, err := h.server.buildBlobGCWorkers([]store.ChunkBlobLocalStore{local}, func() uint64 { return now })
 	require.NoError(t, err)
 	sweep := sweepers[0]
@@ -339,7 +346,9 @@ func TestS3BlobWriterPinAbandonedAfterQueueing(t *testing.T) {
 	_, found, err = local.ChunkBlobWrittenAt(t.Context(), sha)
 	require.NoError(t, err)
 	require.True(t, found)
+	require.Equal(t, queued, readS3ChunkRefRCTest(t, h, sha).QueuedAtTS)
 	now = h.server.clock().Next()
+	require.Greater(t, s3keys.ChunkBlobGCGraceBoundary(now, s3keys.DefaultChunkBlobGCGracePeriod), written)
 	require.NoError(t, sweep.SweepOnce(t.Context()))
 	_, found, err = local.ChunkBlobWrittenAt(t.Context(), sha)
 	require.NoError(t, err)
