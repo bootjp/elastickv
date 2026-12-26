@@ -60,24 +60,41 @@ func (b serviceOperationBackend) Commit(ctx context.Context, ts uint64, elems []
 	return b.commit(ctx, ts, elems, readKeys, 0)
 }
 
+type journalRouteSource interface {
+	JournalRouteVersion() (uint64, bool)
+}
+
+type journalGroupResolver interface {
+	ResolveOperationGroupForKey([]byte) (uint64, error)
+}
+
+type journalShardRoutes interface {
+	JournalSingleGroupAtVersion(uint64) bool
+}
+
+// Only a concrete shard store requires routing evidence. Local stores may
+// provide journal helpers without participating in shard routing.
+func (b serviceOperationBackend) shardRoutes() (journalShardRoutes, bool) {
+	shards, ok := b.service.store.(*kv.ShardStore)
+	if !ok {
+		return nil, false
+	}
+	return shards, true
+}
+
 func (b serviceOperationBackend) JournalRouteVersion() (uint64, bool) {
-	if source, ok := b.service.dispatch.(interface{ JournalRouteVersion() (uint64, bool) }); ok {
-		version, ready := source.JournalRouteVersion()
-		if ready {
+	if source, ok := b.service.dispatch.(journalRouteSource); ok {
+		if version, ready := source.JournalRouteVersion(); ready {
 			return version, true
 		}
-		if _, sharded := b.service.store.(*kv.ShardStore); sharded {
-			return 0, false
-		}
-		return 0, true
 	}
-	_, sharded := b.service.store.(*kv.ShardStore)
+	_, sharded := b.shardRoutes()
 	return 0, !sharded
 }
 
 func (b serviceOperationBackend) JournalSingleGroupAtVersion(observed uint64) bool {
-	if sharded, ok := b.service.store.(*kv.ShardStore); ok {
-		return sharded.JournalSingleGroupAtVersion(observed)
+	if routes, ok := b.shardRoutes(); ok {
+		return routes.JournalSingleGroupAtVersion(observed)
 	}
 	return observed == 0
 }
@@ -161,18 +178,16 @@ func (b serviceOperationBackend) CommittedVersionAt(ctx context.Context, key []b
 }
 
 func (b serviceOperationBackend) GroupIDForKey(key []byte) (uint64, error) {
-	if router, ok := b.service.dispatch.(interface {
-		ResolveOperationGroupForKey([]byte) (uint64, error)
-	}); ok {
+	if router, ok := b.service.dispatch.(journalGroupResolver); ok {
 		groupID, err := router.ResolveOperationGroupForKey(key)
 		if errors.Is(err, kv.ErrOperationGroupResolverUnavailable) {
-			if _, sharded := b.service.store.(*kv.ShardStore); !sharded {
+			if _, sharded := b.shardRoutes(); !sharded {
 				return 0, nil
 			}
 		}
 		return groupID, errors.Wrap(err, "route operation effect")
 	}
-	if _, sharded := b.service.store.(*kv.ShardStore); sharded {
+	if _, sharded := b.shardRoutes(); sharded {
 		return 0, errors.WithStack(kv.ErrTransactionOutcomeUnknown)
 	}
 	return 0, nil
