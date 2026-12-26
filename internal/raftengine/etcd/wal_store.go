@@ -962,7 +962,7 @@ func applyVerifiedSnapshotHeader(fsm StateMachine, file *os.File, payloadSize in
 // verifyFSMSnapshotPrefix runs the cheap checks shared with
 // openAndRestoreFSMSnapshot: size and footer-vs-tokenCRC. Returns the
 // on-disk footer value. Typed errors surface unchanged.
-func verifyFSMSnapshotPrefix(file *os.File, fileSize int64, snapPath string, tokenCRC uint32) (uint32, error) {
+func verifyFSMSnapshotPrefix(file io.ReaderAt, fileSize int64, snapPath string, tokenCRC uint32) (uint32, error) {
 	if fileSize < fsmMinFileSize {
 		return 0, errors.Wrapf(ErrFSMSnapshotTooSmall,
 			"file too small: %d bytes (minimum %d)", fileSize, fsmMinFileSize)

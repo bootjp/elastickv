@@ -118,22 +118,16 @@ func (k restartHeaderKey) read(dir string, refresh bool) ([]byte, error) {
 // record matches. On a miss the checksum includes those very same bytes,
 // so a second header read can never race validation.
 func (k restartHeaderKey) verify(r io.ReaderAt, fileSize int64, dir string, refresh bool) ([]byte, error) {
-	if fileSize < fsmMinFileSize {
-		return nil, errors.WithStack(ErrFSMSnapshotTooSmall)
-	}
-	size := fileSize - fsmFooterSize
-	footer, err := readFSMFooter(r, fileSize)
-	if err != nil {
+	path := fsmSnapPath(dir, k.token.Index)
+	if _, err := verifyFSMSnapshotPrefix(r, fileSize, path, k.token.CRC32C); err != nil {
 		return nil, err
 	}
-	if footer != k.token.CRC32C {
-		return nil, errors.Wrapf(ErrFSMSnapshotTokenCRC, "index=%d footer=%08x token=%08x", k.token.Index, footer, k.token.CRC32C)
-	}
+	size := fileSize - fsmFooterSize
 	prefix := make([]byte, min(size, restartPrefixLimit))
 	if _, err := r.ReadAt(prefix, 0); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	digest := k.digest(uint64(fileSize)-fsmFooterSize, prefix)
+	digest := k.digest(snapshotPayloadByteCount(size), prefix)
 	if !matchesRestartDigest(dir, digest) {
 		if err := k.verifyBody(r, size, prefix); err != nil {
 			return nil, err

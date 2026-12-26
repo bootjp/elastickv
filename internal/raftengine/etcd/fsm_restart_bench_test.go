@@ -59,17 +59,20 @@ func BenchmarkFSMRestart2GiB(b *testing.B) {
 
 	for _, mode := range []string{"cached", "missing"} {
 		b.Run(mode, func(b *testing.B) {
-			invalidate := func() {
+			counter := &restartByteCounter{ReaderAt: file}
+			var raftOpen time.Duration
+			for b.Loop() {
+				// Each open refreshes a missing record. Leave it in place
+				// for the next iteration, including a new -count run.
+				b.StopTimer()
 				if mode == "missing" {
 					require.NoError(b, os.Remove(filepath.Join(fsmDir, restartHeaderFile)))
 				}
-			}
-			invalidate()
-			counter := &restartByteCounter{ReaderAt: file}
-			_, err := key.verify(counter, info.Size(), fsmDir, false)
-			require.NoError(b, err)
-			var raftOpen time.Duration
-			for b.Loop() {
+				if counter.total == 0 {
+					_, err := key.verify(counter, info.Size(), fsmDir, false)
+					require.NoError(b, err)
+				}
+				b.StartTimer()
 				current, err := store.NewPebbleStore(db)
 				require.NoError(b, err)
 				fsm := kv.NewKvFSMWithHLC(current, kv.NewHLC())
@@ -81,7 +84,6 @@ func BenchmarkFSMRestart2GiB(b *testing.B) {
 				require.Equal(b, uint64(1), disk.EffectiveApplied)
 				require.NoError(b, disk.Persist.Close())
 				require.NoError(b, current.Close())
-				invalidate()
 				b.StartTimer()
 			}
 			b.ReportMetric(float64(counter.total), "fsm-B/op")
