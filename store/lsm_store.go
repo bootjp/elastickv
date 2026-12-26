@@ -1015,6 +1015,25 @@ func (s *pebbleStore) LastAppliedIndex() (uint64, bool, error) {
 	return binary.LittleEndian.Uint64(val), true, nil
 }
 
+// ProbePebbleAppliedIndex reads only the persisted applied index from a
+// stopped store. Zero means preflight cannot assume the FSM will be reused.
+// A pending restore may still replace the directory during normal open.
+func ProbePebbleAppliedIndex(dir string) (_ uint64, err error) {
+	backups, err := siblingPathsWithPrefix(filepath.Dir(dir), filepath.Base(dir)+"-restore-backup-")
+	if err != nil || len(backups) != 0 {
+		return 0, err
+	}
+	if err := validatePebbleV2Format(dir); err != nil {
+		return 0, err
+	}
+	db, err := openMigrationDB(dir, pebbleMemComparableKeys.comparer())
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return readPebbleUint64(db, pebbleMemComparableKeys.meta(metaAppliedIndexBytes))
+}
+
 // SetDurableAppliedIndex implements raftengine.AppliedIndexWriter.
 // Used at snapshot persist time to pin metaAppliedIndex to
 // snap.Metadata.Index BEFORE persist.SaveSnap, so a successful

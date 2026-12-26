@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -326,7 +327,7 @@ func TestReceiveSnapshotStream_StreamingTokenWhenFSMSnapDirSet(t *testing.T) {
 	// materializing the payload as []byte. Verify the receiver FSM ends up
 	// with exactly the entries the sender serialized.
 	receiverFSM := &testStateMachine{}
-	_, restoreErr := restoreSnapshotState(receiverFSM, *msg.Snapshot, msg.Snapshot.GetMetadata().GetIndex(), fsmSnapDir, nil, nil)
+	_, restoreErr := restoreSnapshotState(receiverFSM, *msg.Snapshot, msg.Snapshot.GetMetadata().GetIndex(), fsmSnapDir, 0, nil, nil)
 	require.NoError(t, restoreErr)
 	require.Equal(t, senderFSM.Applied(), receiverFSM.Applied())
 }
@@ -1450,7 +1451,7 @@ func TestApplyBridgeModeReaderError(t *testing.T) {
 
 	token := encodeSnapshotToken(99, 0xABCD)
 	msg := raftpb.Message{
-		Snapshot: &raftpb.Snapshot{Data: token},
+		Snapshot: &raftpb.Snapshot{Data: token, Metadata: testSnapshotMetadata(99, 1, nil)},
 	}
 	_, err := transport.applyBridgeMode(context.Background(), msg)
 	require.ErrorIs(t, err, ErrFSMSnapshotNotFound)
@@ -1831,7 +1832,7 @@ func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 			Metadata: testSnapshotMetadata(77, 5, nil),
 		},
 	}
-	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, 77, openFn))
+	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, openFn))
 
 	restoreErr := testutil.Recv(t, restoredCh, 5*time.Second, "receiver never ran Restore")
 	require.NoError(t, restoreErr,
@@ -1881,7 +1882,7 @@ func TestStreamFSMSnapshotOverGRPCAtChunkBoundary(t *testing.T) {
 			Metadata: testSnapshotMetadata(91, 5, nil),
 		},
 	}
-	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, 91, openFn))
+	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, openFn))
 
 	got := testutil.Recv(t, gotCh, 5*time.Second, "receiver never observed the snapshot message")
 	require.Equal(t, payload, got.Snapshot.Data)
@@ -1910,7 +1911,7 @@ func TestStreamFSMSnapshotSendsPayload(t *testing.T) {
 		},
 	}
 
-	err := transport.streamFSMSnapshot(context.Background(), msg, 55, openFn)
+	err := transport.streamFSMSnapshot(context.Background(), msg, openFn)
 	require.NoError(t, err)
 
 	require.NotEmpty(t, sendClient.chunks)
@@ -1946,11 +1947,12 @@ func TestStreamFSMSnapshotFileNotFound(t *testing.T) {
 		Type: messageTypePtr(raftpb.MsgSnap),
 		To:   uint64Ptr(4),
 		Snapshot: &raftpb.Snapshot{
+			Data:     encodeSnapshotToken(999, 0),
 			Metadata: testSnapshotMetadata(999, 1, nil),
 		},
 	}
 
-	err := transport.streamFSMSnapshot(context.Background(), msg, 999, openFn)
+	err := transport.streamFSMSnapshot(context.Background(), msg, openFn)
 	require.ErrorIs(t, err, ErrFSMSnapshotNotFound)
 	require.Empty(t, sendClient.chunks)
 }
@@ -2074,4 +2076,47 @@ func receiveTestSnapshot(t *testing.T, transport *GRPCTransport, stream *testSen
 	require.NoError(t, transport.SendSnapshot(stream))
 	require.NotNil(t, received.Snapshot)
 	return received
+}
+
+// A restart that reuses local data need not have read the snapshot body.
+// A receiver computes its own footer, so dispatch must reject damaged
+// source bytes before sending a final chunk.
+func TestDispatchRejectsCorruptSnapshotBeforeFinalChunk(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{3, 8, 19, 32} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			dir := t.TempDir()
+			payload := bytes.Repeat([]byte("x"), n)
+			crc, path := writeFSMFileForTest(t, dir, 42, payload)
+			flipSnapshotByte(t, path, int64(n-1))
+			client := &testSnapshotSendClient{}
+			transport := NewGRPCTransport([]Peer{{NodeID: 2, Address: "fake:1"}})
+			transport.snapshotChunkSize = 8
+			injectClient(t, transport, "fake:1", &testEtcdRaftClient{stream: client})
+			transport.SetFSMPayloadOpener(func(uint64) (io.ReadCloser, error) {
+				return openFSMSnapshotPayloadReader(path)
+			})
+			msg := raftpb.Message{
+				Type: messageTypePtr(raftpb.MsgSnap), To: uint64Ptr(2),
+				Snapshot: &raftpb.Snapshot{Data: encodeSnapshotToken(42, crc), Metadata: testSnapshotMetadata(42, 3, nil)},
+			}
+			require.ErrorIs(t, transport.Dispatch(t.Context(), msg), ErrFSMSnapshotFileCRC)
+			for _, chunk := range client.chunks {
+				require.False(t, chunk.GetFinal())
+			}
+		})
+	}
+}
+
+func TestBridgeChecksPayloadAgainstSelectedSnapshot(t *testing.T) {
+	t.Parallel()
+	transport := NewGRPCTransport(nil)
+	transport.SetFSMPayloadReader(func(uint64) ([]byte, error) {
+		return []byte("other valid file"), nil
+	})
+	msg := raftpb.Message{Snapshot: &raftpb.Snapshot{
+		Data: encodeSnapshotToken(42, 0), Metadata: testSnapshotMetadata(42, 3, nil),
+	}}
+	_, err := transport.applyBridgeMode(t.Context(), msg)
+	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
 }

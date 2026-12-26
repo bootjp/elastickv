@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"os"
@@ -499,11 +500,7 @@ func (t *GRPCTransport) dispatchSnapshot(ctx context.Context, msg raftpb.Message
 		openFn := t.openFSMPayload
 		t.mu.RUnlock()
 		if openFn != nil {
-			tok, err := decodeSnapshotToken(msg.Snapshot.Data)
-			if err != nil {
-				return errors.WithStack(err)
-			}
-			return t.streamFSMSnapshot(ctx, msg, tok.Index, openFn)
+			return t.streamFSMSnapshot(ctx, msg, openFn)
 		}
 	}
 
@@ -539,7 +536,12 @@ func (t *GRPCTransport) releaseSnapshotSend() {
 
 // streamFSMSnapshot streams the .fsm payload file directly to the peer using
 // chunked gRPC without loading the full content into memory.
-func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Message, index uint64, openFn func(uint64) (io.ReadCloser, error)) error {
+func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Message, openFn func(uint64) (io.ReadCloser, error)) error {
+	token, err := snapshotTokenFor(msg.Snapshot)
+	if err != nil {
+		return err
+	}
+	index := token.Index
 	rc, err := openFn(index)
 	if err != nil {
 		return err
@@ -565,7 +567,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	// Count payload bytes so a sender-side total can be correlated against the
 	// receiver-side total when a follower fails to restore. A mismatch points
 	// at transport truncation; a match points at a format/parsing issue.
-	counter := &countingReadCloser{inner: rc}
+	counter := &snapshotSendReader{inner: rc, expected: token.CRC32C}
 	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
@@ -582,19 +584,27 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	return nil
 }
 
-type countingReadCloser struct {
-	inner io.ReadCloser
-	n     int64
+// sendSnapshotReaderChunks waits for EOF before marking a chunk final.
+// Check the bytes actually sent against the selected token at that point.
+// Otherwise a receiver could seal damage in an unused local body with a
+// new checksum. On mismatch withhold the last read even if it filled p.
+type snapshotSendReader struct {
+	inner         io.Reader
+	n             int64
+	crc, expected uint32
 }
 
-func (c *countingReadCloser) Read(p []byte) (int, error) {
+func (c *snapshotSendReader) Read(p []byte) (int, error) {
 	n, err := c.inner.Read(p)
 	c.n += int64(n)
-	return n, err //nolint:wrapcheck // preserve io.EOF sentinel identity for callers
-}
-
-func (c *countingReadCloser) Close() error {
-	return c.inner.Close() //nolint:wrapcheck // caller expects the underlying close error verbatim
+	c.crc = crc32.Update(c.crc, crc32cTable, p[:n])
+	if errors.Is(err, io.ErrUnexpectedEOF) || (errors.Is(err, io.EOF) && c.crc != c.expected) {
+		return 0, errors.WithStack(ErrFSMSnapshotFileCRC)
+	}
+	if errors.Is(err, io.EOF) {
+		return n, io.EOF
+	}
+	return n, errors.WithStack(err)
 }
 
 // applyBridgeMode implements the Phase 1 bridge: when MemoryStorage holds a
@@ -616,7 +626,7 @@ func (t *GRPCTransport) applyBridgeMode(ctx context.Context, msg raftpb.Message)
 		return msg, nil
 	}
 
-	tok, err := decodeSnapshotToken(msg.Snapshot.Data)
+	tok, err := snapshotTokenFor(msg.Snapshot)
 	if err != nil {
 		return msg, errors.WithStack(err)
 	}
@@ -635,6 +645,9 @@ func (t *GRPCTransport) applyBridgeMode(ctx context.Context, msg raftpb.Message)
 		return msg, errors.WithStack(err)
 	}
 
+	if crc32.Checksum(payload, crc32cTable) != tok.CRC32C {
+		return msg, errors.WithStack(ErrFSMSnapshotFileCRC)
+	}
 	snapCopy := *msg.Snapshot
 	snapCopy.Data = payload
 	msg.Snapshot = &snapCopy

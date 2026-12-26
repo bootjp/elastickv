@@ -9,12 +9,19 @@ import (
 	"io"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	store3 "github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestSnapshotHeadersFitRestartPrefix(t *testing.T) {
+	t.Parallel()
+	require.LessOrEqual(t, hlcSnapshotHeaderLen, raftengine.SnapshotHeaderReadLimit)
+	require.LessOrEqual(t, len(hlcSnapshotMagicV2)+hlcSnapshotV2LenBytes+maxSnapshotHeaderPayload, raftengine.SnapshotHeaderReadLimit)
+}
 
 // staticCutoverSource is a test-only CutoverSource whose value can be
 // mutated between Snapshot() calls to exercise the §3.3 latch.

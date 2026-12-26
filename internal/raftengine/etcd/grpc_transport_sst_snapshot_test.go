@@ -67,7 +67,7 @@ func TestGRPCSnapshotTransportRoundTripsV2Payload(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dstStore.Close()) })
 	receiverFSM := kv.NewKvFSMWithHLC(dstStore, kv.NewHLC())
-	_, err = restoreSnapshotState(receiverFSM, *received.Snapshot, index, fsmSnapDir, nil, nil)
+	_, err = restoreSnapshotState(receiverFSM, *received.Snapshot, index, fsmSnapDir, 0, nil, nil)
 	require.NoError(t, err)
 
 	value, err := dstStore.GetAt(context.Background(), []byte("key"), 41)
