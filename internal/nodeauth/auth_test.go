@@ -2,6 +2,8 @@ package nodeauth
 
 import (
 	"context"
+	"flag"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,4 +123,14 @@ func TestSplitMigrationLocalReadinessGateRequiresMigrationOpcodes(t *testing.T) 
 
 	t.Setenv(adapter.MigrationCleanupOpcodeEnv, "1")
 	require.NoError(t, nodeAuth.SplitMigrationLocalReadinessGate(context.Background()))
+}
+
+func TestPeerAuthEmptyFlagIsNotDefault(t *testing.T) {
+	t.Parallel()
+	var f Flags
+	fs := flag.NewFlagSet("node", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	f.Register(fs)
+	require.Equal(t, "off", f.GRPCTLSPeerAuth)
+	require.Error(t, fs.Parse([]string{"--grpcTLSPeerAuth="}))
 }

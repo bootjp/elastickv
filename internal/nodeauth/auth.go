@@ -22,6 +22,8 @@ type Flags struct {
 	GRPCTLSCAFile                  string
 	GRPCTLSCertFile                string
 	GRPCTLSKeyFile                 string
+	GRPCTLSPeerAuth                string
+	GRPCTLSServerName              string
 	S3BlobPeerTokenFile            string
 }
 
@@ -33,6 +35,15 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 	fs.StringVar(&f.GRPCTLSCAFile, "grpcTLSCAFile", "", "CA certificates for verifying peer gRPC TLS; requires grpcTLSCertFile and grpcTLSKeyFile")
 	fs.StringVar(&f.GRPCTLSCertFile, "grpcTLSCertFile", "", "PEM certificate enabling TLS on group gRPC listeners and peer clients")
 	fs.StringVar(&f.GRPCTLSKeyFile, "grpcTLSKeyFile", "", "PEM private key for group gRPC TLS")
+	f.GRPCTLSPeerAuth = internalutil.GRPCPeerAuthOff
+	fs.Func("grpcTLSPeerAuth", "Peer RPC client certificates on ordinary group listeners (off by default, optional, required)", func(mode string) error {
+		if mode == "" {
+			return errors.New("empty peer authentication mode")
+		}
+		f.GRPCTLSPeerAuth = mode
+		return nil
+	})
+	fs.StringVar(&f.GRPCTLSServerName, "grpcTLSServerName", "", "Verified TLS name shared by all ordinary peers (default: each dial target)")
 	fs.StringVar(&f.S3BlobPeerTokenFile, "s3BlobPeerTokenFile", "", "Path to the cluster-shared bearer token for peer S3 chunkblob RPCs")
 }
 
@@ -102,11 +113,18 @@ func validateMigrationStartupAuth(f Flags) error {
 	return ValidateMigrationPeerSecurity(auth.MigrationToken, f.AdminInsecureNoAuth, f.SplitMigrationPeerAuthEnforced, f.GRPCTLSCertFile != "" && f.GRPCTLSKeyFile != "")
 }
 
-func ConfigureGRPCTransport(f Flags) error {
-	if err := internalutil.ConfigureGRPCTLS(f.GRPCTLSCAFile, f.GRPCTLSCertFile, f.GRPCTLSKeyFile); err != nil {
-		return errors.Wrap(err, "configure peer gRPC transport")
+func (f Flags) GRPCTLS() internalutil.GRPCTLSConfig {
+	return internalutil.GRPCTLSConfig{
+		CAFile: f.GRPCTLSCAFile, CertFile: f.GRPCTLSCertFile, KeyFile: f.GRPCTLSKeyFile,
+		PeerAuth: f.GRPCTLSPeerAuth, ServerName: f.GRPCTLSServerName,
 	}
-	return validateMigrationStartupAuth(f)
+}
+
+func ConfigureGRPCTransport(f Flags) error {
+	if err := validateMigrationStartupAuth(f); err != nil {
+		return err
+	}
+	return errors.Wrap(f.GRPCTLS().Install(), "configure peer gRPC transport")
 }
 
 func ValidateMigrationPeerSecurity(token string, insecureNoAuth, enforced, tlsEnabled bool) error {

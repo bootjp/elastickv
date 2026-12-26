@@ -4,12 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"net"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,15 +195,9 @@ func TestBootstrapNetworkLearnerCompletionSealsProposal(t *testing.T) {
 func TestBootstrapRuntimeListenerPreservesPeerCredentialsWithGlobalTLS(t *testing.T) {
 	// Serial: startup TLS configuration is process-global.
 	f := newBootstrapNetworkFixture(t, false, func(pki bootstrapGatePKI, cert tls.Certificate, transport []grpc.ServerOption) []grpc.ServerOption {
-		dir := t.TempDir()
-		caPath, certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pki.ca.Raw}), 0o600))
-		require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0o600))
-		require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0o600))
-		require.NoError(t, internalutil.ConfigureGRPCTLS(caPath, certPath, keyPath))
-		t.Cleanup(func() { require.NoError(t, internalutil.ConfigureGRPCTLS("", "", "")) })
+		files := nodeCertificateFiles(t, pki, cert)
+		require.NoError(t, internalutil.ConfigureGRPCTLS(files.GRPCTLSCAFile, files.GRPCTLSCertFile, files.GRPCTLSKeyFile))
+		resetPeerTLS(t)
 		return raftRuntimeServerOptions(transport, nodeauth.AdminGRPCInterceptors{})
 	})
 	ctx, cancel := bootstrapNetworkCallContext(t)
