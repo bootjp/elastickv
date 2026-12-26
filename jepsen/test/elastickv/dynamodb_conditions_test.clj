@@ -47,6 +47,39 @@
                 [(txn 0 :invoke [:append 0 1]) (txn 0 :ok [:append 0 1])
                  (txn 1 :invoke [:r 0 nil]) (txn 1 :ok [:r 0 []])]))))
 
+(deftest exec-length-witness-can-reach-a-related-uncertain-append
+  (let [unrelated (mapcat (fn [i] [(txn i :invoke [:append i 1])
+                                   (txn i :info [:append i 1])])
+                          (range 8))
+        history (concat unrelated
+                        [(txn 8 :invoke [:append :side 1] [:append :target 1])
+                         (txn 8 :info [:append :side 1] [:append :target 1])
+                         (txn 9 :invoke [:append :target 2] [:r :target nil])
+                         (assoc (txn 9 :ok [:append :target 2] [:r :target [1 2]]) :exec-lengths {0 2})
+                         (txn 10 :invoke [:r :side nil]) (txn 10 :ok [:r :side [1]])])
+        check (fn [budget]
+                (binding [windows/*candidate-budget* budget]
+                  (:valid? (elle/check-exec-replies {:valid? true} history))))]
+    (is (true? (check 8)))
+    (is (= :unknown (check 1)))))
+
+(deftest exec-length-witness-keeps-uncertain-transactions-atomic
+  (let [uncertain [(txn 0 :invoke [:append :a 1] [:append :b 1])
+                   (txn 0 :info [:append :a 1] [:append :b 1])]
+        check (fn [history a b]
+                (conditions/append-witness
+                  (concat history
+                          [(txn 2 :invoke [:append :a 3] [:append :b 2])
+                           (assoc (txn 2 :ok [:append :a 3] [:append :b 2])
+                                  :exec-lengths {0 a 1 b})])))]
+    (is (false? (check uncertain 2 1)))
+    (is (true? (check uncertain 2 2)))
+    ;; The earlier optional transaction touches both keys. Backtrack to
+    ;; the later one when only :a can have a predecessor.
+    (is (true? (check (concat uncertain [(txn 1 :invoke [:append :a 2])
+                                         (txn 1 :info [:append :a 2])])
+                      2 1)))))
+
 (deftest condition-rejections-through-both-clients
   (doseq [build [single/dynamodb-append-workload multi/dynamodb-append-multi-table-workload]
           [error details specific?]

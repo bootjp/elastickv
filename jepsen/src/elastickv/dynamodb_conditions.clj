@@ -143,9 +143,23 @@
   (when-let [[next-db next-remaining :as result] (advance-action db remaining candidate)]
     (when (future-compatible? next-db next-remaining) result)))
 
+(defn- exec-append-priority [_ remaining]
+  ;; Actions are ordered by [end start]. Only uncertain writes have an
+  ;; open deadline. Leave the ordinary search alone once none remain.
+  (when (= Long/MAX_VALUE (-> remaining rseq first val :end))
+    (let [needed (into #{} (map second) (:mops (val (first remaining))))]
+      (fn [{:keys [end mops]}]
+        ;; Keep finite deadlines first. A missing append can explain a
+        ;; required length or read. Rank its whole transaction together.
+        (cond
+          (not= Long/MAX_VALUE end) 0
+          (some (fn [[f k]] (and (= :append f) (contains? needed k))) mops) 1
+          :else 2)))))
+
 (defn append-witness [history]
-  (let [ops (keep actions (windows/operations (filter #(= :txn (:f %)) history)))]
-    (windows/serial-witness ops advance)))
+  (let [ops (keep actions (windows/operations (filter #(= :txn (:f %)) history)))
+        priority (when (some :exec-lengths history) exec-append-priority)]
+    (windows/serial-witness ops advance nil priority)))
 
 (defn condition-verdict
   "Find one serial execution for all reads, atomic appends and predicate
