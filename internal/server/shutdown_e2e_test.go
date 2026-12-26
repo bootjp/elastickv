@@ -6,7 +6,6 @@ import (
 	"flag"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,6 +32,7 @@ func TestShutdownProcess(t *testing.T) {
 		return
 	}
 	require.NoError(t, flag.CommandLine.Parse(flag.Args()))
+	cliFlags.RecordExplicitFlags(flag.CommandLine)
 	require.NoError(t, IgnoreCanceledAfterSignal(Run(cliFlags)))
 }
 
@@ -93,9 +93,18 @@ func TestShutdownSIGTERMTransfersEveryRaftGroupE2E(t *testing.T) {
 
 func startShutdownTestProcess(t *testing.T, baseDir string, ep bootstrapE2EMultiGroupEndpoint, groupIDs []uint64, groupPeers string) (*os.Process, <-chan error, string) {
 	t.Helper()
-	logPath := filepath.Join(baseDir, "shutdown-process.log")
-	logFile, err := os.Create(logPath)
+	return startServerTestProcess(t, baseDir,
+		"-raftId="+ep.id, "-raftDataDir="+baseDir,
+		"-address="+ep.raftAddrs[groupIDs[0]], "-redisAddress="+ep.redisAddr, "-dynamoAddress="+ep.dynamoAddr,
+		"-raftGroups="+raftGroupsArg(ep, groupIDs), "-raftGroupPeers="+groupPeers,
+		"-metricsAddress=127.0.0.1:0", "-pprofAddress=")
+}
+
+func startServerTestProcess(t *testing.T, baseDir string, args ...string) (*os.Process, <-chan error, string) {
+	t.Helper()
+	logFile, err := os.CreateTemp(baseDir, "server-*.log")
 	require.NoError(t, err)
+	logPath := logFile.Name()
 	t.Cleanup(func() {
 		_ = logFile.Close()
 		if t.Failed() {
@@ -105,11 +114,7 @@ func startShutdownTestProcess(t *testing.T, baseDir string, ep bootstrapE2EMulti
 		}
 	})
 	//nolint:gosec // Re-executes this test binary with local test endpoints and a temporary data directory.
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestShutdownProcess$", "--",
-		"-raftId="+ep.id, "-raftDataDir="+baseDir,
-		"-address="+ep.raftAddrs[groupIDs[0]], "-redisAddress="+ep.redisAddr, "-dynamoAddress="+ep.dynamoAddr,
-		"-raftGroups="+raftGroupsArg(ep, groupIDs), "-raftGroupPeers="+groupPeers,
-		"-metricsAddress=127.0.0.1:0", "-pprofAddress=")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], append([]string{"-test.run=^TestShutdownProcess$", "--"}, args...)...)
 	cmd.Env = append(os.Environ(), shutdownProcessTestEnv+"=1")
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	require.NoError(t, cmd.Start())

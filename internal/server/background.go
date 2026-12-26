@@ -136,7 +136,9 @@ func startFSMCompactorIfEnabled(ctx context.Context, eg *errgroup.Group, runtime
 
 func newRedisDeltaCompactorIfEnabled(ctx context.Context, shardStore *kv.ShardStore, coordinate kv.Coordinator, metricsRegistry *monitoring.Registry) *adapter.DeltaCompactor {
 	if enabledEnv(redisDeltaCompactorEnabledEnvVar) {
-		var opts []adapter.DeltaCompactorOption
+		opts := []adapter.DeltaCompactorOption{
+			adapter.WithDeltaCompactorRequestAdmission(clusterbootstrap.BootstrapRequestAdmissionForCoordinator(coordinate)),
+		}
 		if obs := metricsRegistry.RedisTTLInlineMigrationObserver(); obs != nil {
 			opts = append(opts, adapter.WithDeltaCompactorTTLInlineMigrationObserver(obs))
 		}

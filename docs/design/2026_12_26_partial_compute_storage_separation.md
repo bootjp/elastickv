@@ -1,6 +1,6 @@
 # Run protocol adapters and KV storage on separate hosts
 
-Status: Proposed
+Status: Partial
 Author: bootjp
 Date: 2026-12-26
 
@@ -16,7 +16,16 @@ independence work and can be reviewed independently of PR #1709.
                 protocol sessions                            catalog, TSO
                 logical keys                                 Raft, MVCC, GC
 
-## Current dependencies
+## Progress
+
+M0 adds the retained-snapshot contract test in
+`adapter/grpc_retained_snapshot_test.go`. M1 adds `--storageOnly` and the
+startup, maintenance, shutdown and restart tests in
+`internal/server/storage_only_test.go`. M2 through M4 remain open.
+In particular, a standalone compute binary and scoped data endpoint
+are future work.
+
+## Dependencies before M1
 
 - In internal/server/server_runner.go, preparePublicServices binds Redis
   and DynamoDB and startPublicServices requires both listeners. Empty
