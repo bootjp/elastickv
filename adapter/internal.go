@@ -1800,7 +1800,10 @@ func (i *Internal) ensureRawWriteAllowed(r *pb.Request) error {
 }
 
 func (i *Internal) stampTxnTimestamps(ctx context.Context, reqs []*pb.Request) (uint64, error) {
-	startTS := forwardedTxnStartTS(reqs)
+	startTS, err := forwardedTxnStartTS(reqs)
+	if err != nil {
+		return 0, err
+	}
 	if startTS == 0 {
 		ts, err := i.nextTimestamp(ctx, "stampTxnTimestamps startTS")
 		if err != nil {
@@ -1817,6 +1820,10 @@ func (i *Internal) stampTxnTimestamps(ctx context.Context, reqs []*pb.Request) (
 		return 0, errors.WithStack(ErrTxnTimestampOverflow)
 	}
 
+	return i.stampWithForwardedTxnStart(ctx, reqs, startTS)
+}
+
+func (i *Internal) stampWithForwardedTxnStart(ctx context.Context, reqs []*pb.Request, startTS uint64) (uint64, error) {
 	// Assign the unified timestamp to all requests in the transaction.
 	for _, r := range reqs {
 		if r != nil {
@@ -1907,13 +1914,19 @@ func forwardedTxnUserMutations(muts []*pb.Mutation) []*pb.Mutation {
 	return out
 }
 
-func forwardedTxnStartTS(reqs []*pb.Request) uint64 {
+func forwardedTxnStartTS(reqs []*pb.Request) (uint64, error) {
+	var startTS uint64
 	for _, r := range reqs {
-		if r != nil && r.Ts != 0 {
-			return r.Ts
+		// V5 binds a plan to the original read. Only its commit timestamp
+		// may be missing. Never borrow a start from another request.
+		if kv.HasDynamoItemMeta(r) && (len(reqs) != 1 || r.GetTs() == 0) {
+			return 0, kv.ErrInvalidRequest
+		}
+		if startTS == 0 {
+			startTS = r.GetTs()
 		}
 	}
-	return 0
+	return startTS, nil
 }
 
 func forwardedTxnMetaMutation(r *pb.Request, metaPrefix []byte) (*pb.Mutation, bool) {

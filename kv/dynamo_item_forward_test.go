@@ -162,3 +162,41 @@ func TestDynamoItemForwardedLostReplyOnlyAcceptsNewMatchingReceipt(t *testing.T)
 		check(false)
 	}
 }
+
+func TestDynamoItemForwardedFirstAttemptProof(t *testing.T) {
+	t.Parallel()
+	meta := TxnMeta{PrimaryKey: []byte(DynamoItemPrefix + "table|1|a"), AttemptID: []byte("original-attempt"), DynamoItemReceipt: true}
+	req := pendingItemRequest(meta)
+	batch := []*pb.Request{req}
+	for _, tc := range []struct {
+		reason pb.ForwardFailureReason
+		want   error
+	}{
+		{pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, store.ErrWriteConflict},
+		{pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, ErrRouteWriteFenced},
+	} {
+		proof := ForwardDecisionStatus(pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY, tc.reason, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED)
+		err := classifyForwardRPCError(proof, batch)
+		require.ErrorIs(t, err, tc.want)
+		require.NotErrorIs(t, err, ErrTransactionOutcomeUnknown)
+		// Neither a malformed request, a prior dispatch nor another
+		// operation in the batch can be cleared by this proof.
+		retry := meta
+		retry.PrevCommitTS = 11
+		invalid := pendingItemRequest(retry)
+		invalid.Mutations[0].Value = encodeDynamoItemMeta(retry)
+		retry.CommitTS = 15
+		malformed := pendingItemRequest(meta)
+		malformed.Mutations[1].Key = []byte("other")
+		raw := pendingItemRequest(meta)
+		raw.IsTxn = false
+		stale := meta
+		stale.CommitTS = req.Ts
+		for _, bad := range [][]*pb.Request{{invalid}, {pendingItemRequest(retry)}, {malformed}, {raw}, {pendingItemRequest(stale)}, {req, req}} {
+			err = classifyForwardRPCError(proof, bad)
+			require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+			require.NotErrorIs(t, err, tc.want)
+		}
+	}
+	require.ErrorIs(t, classifyForwardRPCError(ForwardWriteConflictStatus(), batch), ErrTransactionOutcomeUnknown)
+}

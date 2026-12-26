@@ -9,6 +9,7 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // The original append commits, then a successful reuse writes no second
@@ -311,8 +312,15 @@ func TestItemWriteDedupForwardedV5Stamp(t *testing.T) {
 	_, err = kv.DecodeTxnMeta(wire)
 	require.Error(t, err, "pending metadata must never be a committed V5 frame")
 	owner := NewInternalWithEngine(nil, nil, kv.NewHLC(), nil)
-	stamped, err := owner.fillForwardedTxnCommitTS(ctx, txn.reqs, req.StartTS)
+	missing := proto.CloneOf(txn.reqs[0])
+	missing.Ts = 0
+	_, err = owner.stampTimestamps(ctx, &pb.ForwardRequest{IsTxn: true, Requests: []*pb.Request{missing}})
+	require.ErrorIs(t, err, kv.ErrInvalidRequest)
+	require.Zero(t, missing.Ts, "the receiver may not invent an OCC read timestamp")
+	require.Equal(t, wire, missing.Mutations[0].Value)
+	stamped, err := owner.stampTimestamps(ctx, &pb.ForwardRequest{IsTxn: true, Requests: txn.reqs})
 	require.NoError(t, err)
+	require.Equal(t, req.StartTS, txn.reqs[0].Ts)
 	after, err := kv.DecodeTxnMeta(txn.reqs[0].Mutations[0].Value)
 	require.NoError(t, err)
 	require.True(t, after.DynamoItemReceipt)

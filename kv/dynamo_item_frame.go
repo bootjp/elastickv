@@ -62,7 +62,7 @@ func validItemAttemptOperation(req *OperationGroup[OP]) bool {
 		return false
 	}
 	meta := TxnMeta{PrimaryKey: req.PrimaryKey, AttemptID: req.TxnAttemptID, CommitTS: req.CommitTS, PrevCommitTS: req.PrevCommitTS}
-	if !pendingDynamoItemMeta(meta) && (req.CommitTS <= req.StartTS || !validDynamoItemMeta(meta)) {
+	if !validStampCandidate(meta, req.StartTS) {
 		return false
 	}
 	return validItemOps(req.Elems)
@@ -97,7 +97,7 @@ func DecodeTxnMetaForLeaderStamp(req *pb.Request) (TxnMeta, error) {
 		return TxnMeta{}, ErrTxnInvalidMeta
 	}
 	meta, err := decodeTxnMetaV4(raw)
-	if err != nil || (!pendingDynamoItemMeta(meta) && !validDynamoItemMeta(meta)) {
+	if err != nil || !validStampCandidate(meta, req.Ts) {
 		return TxnMeta{}, errors.Join(ErrTxnInvalidMeta, err)
 	}
 	meta.DynamoItemReceipt = true
@@ -105,6 +105,10 @@ func DecodeTxnMetaForLeaderStamp(req *pb.Request) (TxnMeta, error) {
 		return TxnMeta{}, ErrTxnInvalidMeta
 	}
 	return meta, nil
+}
+
+func validStampCandidate(meta TxnMeta, startTS uint64) bool {
+	return pendingDynamoItemMeta(meta) || (validDynamoItemMeta(meta) && meta.CommitTS > startTS)
 }
 
 func validItemOps(elems []*Elem[OP]) bool {
