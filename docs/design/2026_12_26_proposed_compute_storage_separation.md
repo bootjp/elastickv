@@ -93,3 +93,38 @@ compute per supported workload. Keep a compatible combined pool for
 rollback. Drain remote sessions before switching traffic back, resolve
 outstanding writes on storage and allow abandoned pins to expire. The
 first two milestones require no persisted format or membership change.
+
+## M1 startup contract
+
+The production server accepts an opt-in `--storageOnly` boolean. It
+suppresses the implicit Redis and DynamoDB addresses. Reject nonempty
+explicit Redis, DynamoDB, S3 and SQS addresses (including explicit
+defaults), `--sqsPublicEndpoint`, all four protocol proxy maps and
+`--filesystemMount` before opening a store or a socket. Empty address
+flags are allowed. The SQS FIFO partition map still determines storage
+ownership. Do not synthesize local protocol targets from Raft addresses.
+Changing the role requires a restart. Use a KV-only workload for this
+stage. In a mixed cluster a combined node cannot forward a wire command
+to a storage-only leader. Mixed protocol traffic is outside this stage.
+
+Keep the existing Raft and KV gRPC listener, transport policy, readiness
+and startup fences. Health, metrics, profiling and admin endpoints follow
+their own flags and access rules. This switch neither isolates KV from
+peer RPCs nor grants remote adapters access to the node port.
+
+Keep delta compaction and its legacy metadata reports independent of
+Redis serving. Supply protected request admission when constructing the
+compactor so no pass can bypass ownership. Skip the Redis command server,
+Lua pool and serving-only key index builder. Keep the storage write
+projection unchanged. Keep the DynamoDB admin source and drain its workers
+on shutdown without calling HTTP Serve. Reuse the existing queue reaper
+and peer-only S3 blob maintenance paths with their usual prerequisites.
+No changes to persisted data, timestamps, routes or protocol messages.
+
+Test conflicting flags, suppressed defaults, absence of bind attempts,
+maintenance admission and shutdown. Exercise production startup in a
+subprocess with a real KV write and read, SIGTERM, restart using the same
+data directory and read after restart. Exercise combined mode separately.
+Verify open sockets on a running binary and run the full Jepsen matrix
+for compatibility. Roll back by removing the flag and restoring the
+combined listener configuration after draining KV traffic.
