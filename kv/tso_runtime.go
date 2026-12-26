@@ -73,8 +73,38 @@ type TSOObserver interface {
 	ObserveTSODurableState(cutoverActive, phaseDActive bool)
 }
 
+// Bind optional methods together with the allocator. Their results remain live.
+type timestampValidationPorts struct {
+	validator DurableTimestampValidator
+	phase     TSOPhaseDState
+	floor     TSOPhaseDFloorSource
+}
+
+func bindTimestampValidation(a TimestampAllocator) timestampValidationPorts {
+	var ports timestampValidationPorts
+	ports.validator, _ = a.(DurableTimestampValidator)
+	ports.phase, _ = a.(TSOPhaseDState)
+	ports.floor, _ = a.(TSOPhaseDFloorSource)
+	return ports
+}
+
+func newTimestampAllocatorSlot(a TimestampAllocator) *timestampAllocatorSlot {
+	if a == nil {
+		return nil
+	}
+	slot := &timestampAllocatorSlot{allocator: a, validation: bindTimestampValidation(a)}
+	slot.fresh, _ = a.(TSOFreshAdmissionTimestampIssuer)
+	slot.after, _ = a.(TimestampAfterAllocator)
+	slot.invalidator, _ = a.(timestampWindowInvalidator)
+	return slot
+}
+
 type timestampAllocatorSlot struct {
-	allocator TimestampAllocator
+	validation  timestampValidationPorts
+	fresh       TSOFreshAdmissionTimestampIssuer
+	after       TimestampAfterAllocator
+	invalidator timestampWindowInvalidator
+	allocator   TimestampAllocator
 }
 
 // DynamicTimestampAllocator atomically publishes an optional allocator. A nil
@@ -82,10 +112,10 @@ type timestampAllocatorSlot struct {
 // path"; callers must resolve it through TimestampAllocatorThrough rather than
 // calling Next directly.
 type DynamicTimestampAllocator struct {
-	current          atomic.Pointer[timestampAllocatorSlot]
-	durableState     TSORuntimeState
-	durableAllocator TimestampAllocator
-	routed           *LeaderRoutedTSOAllocator
+	current      atomic.Pointer[timestampAllocatorSlot]
+	durableState TSORuntimeState
+	durableSlot  *timestampAllocatorSlot
+	routed       *LeaderRoutedTSOAllocator
 }
 
 func NewDynamicTimestampAllocator(initial TimestampAllocator) *DynamicTimestampAllocator {
@@ -98,21 +128,21 @@ func (d *DynamicTimestampAllocator) store(allocator TimestampAllocator) {
 	if d == nil {
 		return
 	}
-	if allocator == nil {
-		d.current.Store(nil)
-		return
-	}
-	d.current.Store(&timestampAllocatorSlot{allocator: allocator})
+	d.current.Store(newTimestampAllocatorSlot(allocator))
 }
 
-func (d *DynamicTimestampAllocator) currentTimestampAllocator() TimestampAllocator {
+func (d *DynamicTimestampAllocator) currentSlot() *timestampAllocatorSlot {
 	if d == nil {
 		return nil
 	}
-	if allocator := d.durableTimestampAllocator(); allocator != nil {
-		return allocator
+	if slot := d.durableTimestampSlot(); slot != nil {
+		return slot
 	}
-	slot := d.current.Load()
+	return d.current.Load()
+}
+
+func (d *DynamicTimestampAllocator) currentTimestampAllocator() TimestampAllocator {
+	slot := d.currentSlot()
 	if slot == nil {
 		return nil
 	}
@@ -128,12 +158,12 @@ func (d *DynamicTimestampAllocator) configureDurableOverride(
 	routed *LeaderRoutedTSOAllocator,
 ) {
 	d.durableState = state
-	d.durableAllocator = allocator
+	d.durableSlot = newTimestampAllocatorSlot(allocator)
 	d.routed = routed
 }
 
-func (d *DynamicTimestampAllocator) durableTimestampAllocator() TimestampAllocator {
-	if d.durableState == nil || d.durableAllocator == nil {
+func (d *DynamicTimestampAllocator) durableTimestampSlot() *timestampAllocatorSlot {
+	if d.durableState == nil || d.durableSlot == nil {
 		return nil
 	}
 	phaseD := d.durableState.PhaseDActive()
@@ -141,7 +171,7 @@ func (d *DynamicTimestampAllocator) durableTimestampAllocator() TimestampAllocat
 		return nil
 	}
 	d.routed.promoteActivation(true, phaseD)
-	return d.durableAllocator
+	return d.durableSlot
 }
 
 func (d *DynamicTimestampAllocator) Next(ctx context.Context) (uint64, error) {
@@ -154,62 +184,62 @@ func (d *DynamicTimestampAllocator) Next(ctx context.Context) (uint64, error) {
 }
 
 func (d *DynamicTimestampAllocator) FreshAdmissionTimestamp(ctx context.Context) (uint64, error) {
-	allocator := d.currentTimestampAllocator()
-	if allocator == nil {
+	slot := d.currentSlot()
+	if slot == nil {
 		return 0, errors.WithStack(ErrTSOAllocatorRequired)
 	}
-	issuer, ok := allocator.(TSOFreshAdmissionTimestampIssuer)
-	if !ok {
+	if slot.fresh == nil {
 		return 0, errors.WithStack(ErrTSOProtocolUnsupported)
 	}
-	timestamp, err := issuer.FreshAdmissionTimestamp(ctx)
+	timestamp, err := slot.fresh.FreshAdmissionTimestamp(ctx)
 	return timestamp, errors.Wrap(err, "dynamic tso fresh admission timestamp")
 }
 
 func (d *DynamicTimestampAllocator) NextAfter(ctx context.Context, min uint64) (uint64, error) {
-	allocator := d.currentTimestampAllocator()
-	if allocator == nil {
+	slot := d.currentSlot()
+	if slot == nil {
 		return 0, errors.WithStack(ErrTSOAllocatorRequired)
 	}
-	if after, ok := allocator.(TimestampAfterAllocator); ok {
+	if after := slot.after; after != nil {
 		timestamp, err := after.NextAfter(ctx, min)
 		return timestamp, errors.Wrap(err, "dynamic tso next after")
 	}
-	return nextTimestampAfterFromAllocator(ctx, allocator, min, "dynamic tso next after")
+	return nextTimestampAfterFromAllocator(ctx, slot.allocator, min, "dynamic tso next after")
 }
 
 func (d *DynamicTimestampAllocator) ValidateDurableTimestamp(ctx context.Context, timestamp uint64) error {
-	allocator := d.currentTimestampAllocator()
-	if allocator == nil {
+	slot := d.currentSlot()
+	if slot == nil {
 		return errors.WithStack(ErrTSOAllocatorRequired)
 	}
-	validator, ok := allocator.(DurableTimestampValidator)
-	if !ok {
+	if slot.validation.validator == nil {
 		return errors.WithStack(ErrTSOProtocolUnsupported)
 	}
-	return errors.WithStack(validator.ValidateDurableTimestamp(ctx, timestamp))
+	return errors.WithStack(slot.validation.validator.ValidateDurableTimestamp(ctx, timestamp))
 }
 
 func (d *DynamicTimestampAllocator) PhaseDActive() bool {
-	state, ok := d.currentTimestampAllocator().(TSOPhaseDState)
-	return ok && state.PhaseDActive()
+	slot := d.currentSlot()
+	return slot != nil && slot.validation.phase != nil && slot.validation.phase.PhaseDActive()
 }
 
 func (d *DynamicTimestampAllocator) PhaseDRequired() bool {
-	state, ok := d.currentTimestampAllocator().(TSOPhaseDState)
-	return ok && state.PhaseDRequired()
+	slot := d.currentSlot()
+	return slot != nil && slot.validation.phase != nil && slot.validation.phase.PhaseDRequired()
 }
 
 func (d *DynamicTimestampAllocator) PhaseDFloor() uint64 {
-	source, ok := d.currentTimestampAllocator().(TSOPhaseDFloorSource)
-	if !ok {
+	slot := d.currentSlot()
+	if slot == nil || slot.validation.floor == nil {
 		return 0
 	}
-	return source.PhaseDFloor()
+	return slot.validation.floor.PhaseDFloor()
 }
 
 func (d *DynamicTimestampAllocator) Invalidate() {
-	invalidateTimestampWindow(d.currentTimestampAllocator())
+	if slot := d.currentSlot(); slot != nil && slot.invalidator != nil {
+		slot.invalidator.Invalidate()
+	}
 }
 
 // TSORuntimeState is the consensus-owned one-way migration state.
