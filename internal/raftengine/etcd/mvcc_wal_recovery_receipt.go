@@ -399,7 +399,13 @@ func retainedMVCCWALEntries(image *baselineWALImage, base uint64) ([]*raftpb.Ent
 	return entries, validateWALReplayBoundary(base, image.hardState.GetCommit(), entries)
 }
 
-func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snapshot *raftpb.Snapshot) (digest [32]byte, err error) {
+func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snapshot *raftpb.Snapshot) ([32]byte, error) {
+	return digestMVCCWALBaseWithProbe(ctx, dir, walMetadata, snapshot, nil)
+}
+
+// A read-only probe may inspect a prefix or consume the whole stream. In
+// either case the generation digest covers every byte, including the tail.
+func digestMVCCWALBaseWithProbe(ctx context.Context, dir string, walMetadata []byte, snapshot *raftpb.Snapshot, probe func(io.Reader) error) (digest [32]byte, err error) {
 	h := sha256.New()
 	_, _ = h.Write([]byte("elastickv/mvcc/wal-base/v1\x00"))
 	hashMVCCWALField(h, walMetadata)
@@ -413,7 +419,13 @@ func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snap
 		return digest, err
 	}
 	defer func() { err = errors.Join(err, payload.Close()) }()
-	if _, err := io.Copy(h, migrationContextReader{ctx, payload}); err != nil {
+	reader := migrationContextReader{ctx, payload}
+	if probe != nil {
+		if err := probe(io.TeeReader(reader, h)); err != nil {
+			return digest, err
+		}
+	}
+	if _, err := io.Copy(h, reader); err != nil {
 		return digest, errors.WithStack(err)
 	}
 	return [32]byte(h.Sum(nil)), nil

@@ -1,0 +1,236 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"path/filepath"
+
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+// OfflineMVCCInventory only exposes format and progress metadata. A nil
+// History is unknown, for example when control records require decryption.
+type OfflineMVCCInventory struct {
+	Comparer             string                 `json:"comparer"`
+	FormatDigest         string                 `json:"format_sha256"`
+	AppliedIndex         uint64                 `json:"applied_index,string"`
+	EncryptionCheckpoint bool                   `json:"encryption_checkpoint"`
+	ProtectedEvidence    bool                   `json:"protected_evidence"`
+	Replay               string                 `json:"startup_replay"`
+	Activation           *OfflineMVCCActivation `json:"activation,omitempty"`
+	History              *OfflineMVCCHistory    `json:"history,omitempty"`
+}
+
+type OfflineMVCCActivation struct {
+	Group              uint64 `json:"group,string"`
+	Index              uint64 `json:"index,string"`
+	Term               uint64 `json:"term,string"`
+	ConfigurationIndex uint64 `json:"configuration_index,string"`
+	Lineage            string `json:"lineage"`
+	EntryDigest        string `json:"entry_sha256"`
+}
+
+type OfflineMVCCHistory struct {
+	Rebased             bool `json:"rebased"`
+	Held                bool `json:"held"`
+	HasCursor           bool `json:"has_cursor"`
+	PendingReclamations int  `json:"pending_reclamations"`
+	UnfinishedMigration bool `json:"unfinished_migration"`
+}
+
+// InspectOfflineMVCC requires exclusive ownership and a read-only handle
+// opened with OfflineMVCCComparer. Never run startup or exchange a candidate.
+// The commit index is from the native WAL in the same stopped copy.
+func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit uint64) (*OfflineMVCCInventory, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if db == nil {
+		return nil, errors.New("missing stopped FSM")
+	}
+	s := &pebbleStore{db: db, dir: dir, keys: pebbleMemComparableKeys}
+	out, format, err := s.offlineMVCCFormat()
+	if err != nil {
+		return nil, err
+	}
+	record, err := s.readStartupReplayRecord()
+	if err != nil {
+		return nil, err
+	}
+	out.Replay = inventoryReplayStatus(record)
+	if out.EncryptionCheckpoint {
+		return out, nil
+	}
+	a, found, err := s.readMVCCActivation(db)
+	if err != nil {
+		return nil, err
+	}
+	if err := out.checkReplay(format, record, a, commit); err != nil {
+		return nil, err
+	}
+	if found {
+		out.Activation = &OfflineMVCCActivation{Group: a.Group, Index: a.Index, Term: a.Term, ConfigurationIndex: a.ConfigurationIndex,
+			Lineage: hex.EncodeToString(a.Lineage[:]), EntryDigest: hex.EncodeToString(a.EntryDigest[:])}
+	}
+	out.History, err = s.inspectOfflineHistory(ctx, out.AppliedIndex)
+	return out, err
+}
+
+func inventoryReplayStatus(record *mvccStartupReplayRecord) string {
+	switch {
+	case record == nil:
+		return "absent"
+	case record.Committed:
+		return "committed"
+	default:
+		return "pending"
+	}
+}
+
+func (s *pebbleStore) offlineMVCCFormat() (*OfflineMVCCInventory, MemComparableMigrationResult, error) {
+	var format MemComparableMigrationResult
+	body, err := readMigrationSmallFile(filepath.Join(s.dir, mvccV2FormatFile))
+	if err != nil {
+		return nil, format, err
+	}
+	if err := json.Unmarshal(body, &format); err != nil || format.Format != mvccV2ComparerName {
+		return nil, format, errors.Join(errors.New("invalid MVCC format declaration"), err)
+	}
+	digest := sha256.Sum256(body)
+	index, err := s.offlineAppliedIndex()
+	if err != nil {
+		return nil, format, err
+	}
+	_, encrypted, err := readEncryptionSnapshotCheckpoint(s.db, s.keys)
+	if err != nil {
+		return nil, format, err
+	}
+	return &OfflineMVCCInventory{Comparer: format.Format, FormatDigest: hex.EncodeToString(digest[:]), AppliedIndex: index,
+		EncryptionCheckpoint: encrypted, ProtectedEvidence: format.ProtectedEvidence != ""}, format, nil
+}
+
+func (s *pebbleStore) offlineAppliedIndex() (uint64, error) {
+	value, closer, err := s.db.Get(s.keys.meta(metaAppliedIndexBytes))
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	index, err := baselineUint64(value)
+	if err = errors.Join(err, closer.Close()); err != nil || index == 0 {
+		return 0, errors.Join(errors.New("invalid durable applied index"), err)
+	}
+	return index, nil
+}
+
+func (o *OfflineMVCCInventory) checkReplay(format MemComparableMigrationResult, record *mvccStartupReplayRecord, a MVCCActivation, commit uint64) error {
+	if a.Index > o.AppliedIndex || (format.ReplayActivation != 0 && a.Index != format.ReplayActivation) {
+		return errors.New("MVCC activation does not match the FSM")
+	}
+	if format.Cut.AppliedIndex > o.AppliedIndex || format.Cut.AppliedIndex > commit {
+		return errors.New("MVCC format cut is ahead of the stopped generation")
+	}
+	if record == nil {
+		if format.ReplayGeneration != "" {
+			return errors.New("MVCC startup publication record missing")
+		}
+		return nil
+	}
+	if record.Committed {
+		return o.checkPublication(format, *record, a, commit)
+	}
+	return nil
+}
+
+func (o *OfflineMVCCInventory) checkPublication(format MemComparableMigrationResult, record mvccStartupReplayRecord, a MVCCActivation, commit uint64) error {
+	if record.Cut.Activation != a || record.Cut.Commit > commit || record.Cut.Commit > o.AppliedIndex || !matchesRecordedMVCCStartupFormat(format, record, commit) {
+		return errors.New("MVCC startup generation mismatch")
+	}
+	return nil
+}
+
+func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64) (*OfflineMVCCHistory, error) {
+	rebased, err := s.readMVCCRebasedLogicalRules()
+	if err != nil {
+		return nil, err
+	}
+	hold, held, err := s.readMVCCHistoryHold()
+	if err != nil {
+		return nil, err
+	}
+	if held {
+		if err := s.verifySnapshotMVCCHistoryHold(s.db, applied); err != nil {
+			return nil, err
+		}
+	}
+	states, err := s.readMVCCReclamations(s.db, applied)
+	if err != nil {
+		return nil, err
+	}
+	h := &OfflineMVCCHistory{Rebased: rebased, Held: held, HasCursor: len(hold.Cursor) > 0}
+	for _, state := range states {
+		if state.ReleaseIndex == 0 {
+			h.PendingReclamations++
+		}
+	}
+	h.UnfinishedMigration, err = s.offlineMigrationPending(ctx)
+	return h, err
+}
+
+func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error) {
+	err := s.checkLegacyMVCCHistoryDrainedAfterOpen()
+	if err == nil {
+		err = s.checkDrainedControls(ctx, s.db)
+	}
+	if errors.Is(err, ErrMVCCHistoryNotDrained) {
+		return true, nil
+	}
+	return false, err
+}
+
+// InspectMVCCSnapshot classifies the inner store stream, independently of
+// the Raft token's CRC. For v2, verify ordering, checksum and applied index
+// without installing the image or retaining the row contents.
+func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (string, error) {
+	magic, watermark, err := readPebbleNativeHeader(input)
+	if err != nil {
+		return "", err
+	}
+	switch magic {
+	case pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic:
+		return string(magic[:]), nil
+	case pebbleSnapshotV2Magic:
+		if err := verifyInventorySnapshot(ctx, input, watermark, index); err != nil {
+			return "", err
+		}
+		return string(magic[:]), nil
+	default:
+		return "unknown", nil
+	}
+}
+
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, index uint64) error {
+	var applied uint64
+	key := pebbleMemComparableKeys.meta(metaAppliedIndexBytes)
+	err := verifyBaselineBody(ctx, input, watermark, func(raw, value []byte) error {
+		if _, err := validateMemComparableSnapshotKey(nil, raw); err != nil {
+			return err
+		}
+		if bytes.Equal(raw, key) {
+			var err error
+			applied, err = baselineUint64(value)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if index == 0 || applied != index {
+		return errors.New("snapshot payload does not match Raft index")
+	}
+	return nil
+}

@@ -1,0 +1,114 @@
+package store
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMVCCInventoryFSM(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	_, err := InspectOfflineMVCC(ctx, st.dir, st.db, 10)
+	require.Error(t, err, "no durable applied index")
+	require.NoError(t, st.SetDurableAppliedIndex(4))
+	plain, err := InspectOfflineMVCC(ctx, st.dir, st.db, 4)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), plain.AppliedIndex)
+	require.False(t, plain.EncryptionCheckpoint)
+	require.Nil(t, plain.Activation)
+	require.NotEmpty(t, plain.FormatDigest)
+	require.NotNil(t, plain.History)
+	require.False(t, plain.History.Held)
+	prepareTestHistoryHold(t, st)
+	info, err := InspectOfflineMVCC(ctx, st.dir, st.db, 12)
+	require.NoError(t, err)
+	require.Equal(t, uint64(12), info.AppliedIndex)
+	require.NotNil(t, info.Activation)
+	require.Equal(t, uint64(2), info.Activation.Group)
+	require.Equal(t, uint64(11), info.Activation.Index)
+	require.Equal(t, uint64(3), info.Activation.Term)
+	require.Equal(t, uint64(1), info.Activation.ConfigurationIndex)
+	require.Equal(t, "01000000000000000000000000000000", info.Activation.Lineage)
+	require.True(t, info.History.Held)
+	require.False(t, info.History.HasCursor)
+	require.Equal(t, plain.FormatDigest, info.FormatDigest)
+}
+
+func TestMVCCInventoryInvalidEvidence(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"short", "overlong", "zero", "conflicting activation", "checkpoint"} {
+		t.Run(name, func(t *testing.T) {
+			st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			key := st.keys.meta(metaAppliedIndexBytes)
+			raw := make([]byte, 8)
+			switch name {
+			case "short":
+				raw = raw[:7]
+			case "overlong":
+				raw = make([]byte, 9)
+				raw[0] = 1
+			case "conflicting activation":
+				prepareTestHistoryHold(t, st)
+				raw[0] = 1
+			case "checkpoint":
+				require.NoError(t, st.SetDurableAppliedIndex(4))
+				key = st.keys.meta(encryptionCheckpointKey)
+				raw = []byte("invalid")
+			}
+			require.NoError(t, st.db.Set(key, raw, pebble.Sync))
+			_, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 12)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestMVCCInventorySnapshot(t *testing.T) {
+	t.Parallel()
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.SetDurableAppliedIndex(8))
+	snap, err := s.Snapshot()
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	original := image.Bytes()
+	format, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(original), 8)
+	require.NoError(t, err)
+	require.Equal(t, "EKVPBBL2", format)
+	_, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(original), 9)
+	require.Error(t, err, "snapshot and applied index differ")
+	damaged := bytes.Clone(original)
+	damaged[len(damaged)-1] ^= 1
+	_, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(damaged), 8)
+	require.ErrorIs(t, err, ErrInvalidChecksum)
+	for _, prefix := range []string{"EKVPBBL1", "EKVSSTI1", "unknown!"} {
+		old := bytes.Clone(original)
+		copy(old, prefix)
+		format, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(old), 8)
+		require.NoError(t, err)
+		require.NotEqual(t, "EKVPBBL2", format)
+		require.NotEqual(t, "", format)
+	}
+}
+
+func TestMVCCInventoryPublicationCut(t *testing.T) {
+	t.Parallel()
+	activation := MVCCActivation{Group: 1, Index: 4, Term: 2, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
+	format := MemComparableMigrationResult{Format: mvccV2ComparerName, ReplayActivation: 4, ReplayGeneration: "stage", Cut: MemComparableMigrationCut{AppliedIndex: 6}}
+	record := &mvccStartupReplayRecord{Stage: "stage", Committed: true, Cut: MVCCStartupCut{Activation: activation, Commit: 6}, Format: format}
+	o := OfflineMVCCInventory{AppliedIndex: 6}
+	require.NoError(t, o.checkReplay(format, record, activation, 7))
+	require.Error(t, o.checkReplay(format, nil, activation, 7))
+	require.Error(t, o.checkReplay(format, record, activation, 5))
+	o.AppliedIndex = 5
+	require.Error(t, o.checkReplay(format, record, activation, 7), "the canonical store predates the committed cut")
+	format.ReplayGeneration = ""
+	require.Error(t, o.checkReplay(format, nil, activation, 7), "historical cut ahead of the canonical store")
+	o.AppliedIndex = 6
+	require.NoError(t, o.checkReplay(format, nil, activation, 7))
+}

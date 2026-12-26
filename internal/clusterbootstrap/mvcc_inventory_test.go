@@ -1,0 +1,250 @@
+//go:build darwin || linux
+
+package clusterbootstrap
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
+	"go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+)
+
+const inventorySecret = "never-print-this-key"
+
+func inventoryFixture(t *testing.T, applied uint64, format string) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+	dbDir := filepath.Join(dir, BootstrapOfflineDataPath)
+	st, err := store.NewPebbleStore(dbDir)
+	require.NoError(t, err)
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(applied))
+	var body bytes.Buffer
+	if format != "" {
+		image, err := st.Snapshot()
+		require.NoError(t, err)
+		_, err = image.WriteTo(&body)
+		require.NoError(t, err)
+		require.NoError(t, image.Close())
+		copy(body.Bytes(), format)
+	}
+	require.NoError(t, st.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(dbDir, "LOCK"), []byte("retain this lock file"), 0o600))
+	inventoryFixtureWAL(t, dir, body.Bytes())
+	return dir
+}
+
+func inventoryFixtureWAL(t *testing.T, dir string, data []byte) {
+	t.Helper()
+	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
+	require.NoError(t, err)
+	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, "wal"), nil)
+	require.NoError(t, err)
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, []*raftpb.Entry{
+		{Index: proto.Uint64(1), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: change},
+		{Index: proto.Uint64(2), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(inventorySecret)},
+	}))
+	if len(data) > 0 {
+		conf := &raftpb.ConfState{Voters: []uint64{7}}
+		require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: conf}))
+		path := filepath.Join(dir, "snap")
+		require.NoError(t, os.Mkdir(path, 0o700))
+		require.NoError(t, snap.New(zap.NewNop(), path).SaveSnap(&raftpb.Snapshot{
+			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: conf}, Data: data}))
+	}
+	require.NoError(t, w.Close())
+}
+
+type inventoryFile struct {
+	info os.FileInfo
+	sum  [sha256.Size]byte
+}
+
+func inventoryFiles(t *testing.T, dir string) map[string]inventoryFile {
+	t.Helper()
+	files := map[string]inventoryFile{}
+	require.NoError(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		require.NoError(t, err)
+		info, err := entry.Info()
+		require.NoError(t, err)
+		file := inventoryFile{info: info}
+		if info.Mode().IsRegular() {
+			f, err := os.Open(path)
+			require.NoError(t, err)
+			h := sha256.New()
+			_, err = io.Copy(h, f)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			copy(file.sum[:], h.Sum(nil))
+		}
+		files[path] = file
+		return nil
+	}))
+	return files
+}
+
+func inspectInventoryCopy(t *testing.T, dir string) MVCCInventory {
+	t.Helper()
+	before := inventoryFiles(t, dir)
+	result := InspectStoppedMVCC(t.Context(), dir)
+	after := inventoryFiles(t, dir)
+	require.Len(t, after, len(before))
+	for name, item := range before {
+		require.Contains(t, after, name)
+		got := after[name]
+		require.True(t, os.SameFile(item.info, got.info), name)
+		require.Equal(t, item.info.Mode(), got.info.Mode(), name)
+		require.Equal(t, item.info.ModTime(), got.info.ModTime(), name)
+		require.Equal(t, item.sum, got.sum, name)
+	}
+	encoded, err := json.Marshal(result)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), inventorySecret)
+	require.NotContains(t, string(encoded), dir)
+	return result
+}
+
+func TestMVCCInventoryStoppedCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name, format, blocker string
+		applied               uint64
+	}{
+		{"complete", "", "", 2},
+		{"inline", "EKVPBBL2", "", 2},
+		{"legacy valid outer checksum", "EKVPBBL1", "legacy_or_unknown_snapshot", 2},
+		{"different snapshot cut", "EKVPBBL2", "invalid_raft_generation", 1},
+		{"ahead", "", "fsm_ahead_of_commit", 3},
+		{"behind", "", "replay_required", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := inventoryFixture(t, tc.applied, tc.format)
+			r := inspectInventoryCopy(t, dir)
+			if tc.blocker != "" {
+				require.Contains(t, r.Blockers, tc.blocker)
+			} else {
+				require.Empty(t, r.Blockers)
+				require.NotNil(t, r.WAL)
+				require.Equal(t, []string{"7"}, r.WAL.Voters)
+				require.Equal(t, uint64(1), r.WAL.ConfigurationIndex)
+				require.NotNil(t, r.FSM)
+				require.Equal(t, r.WAL.Commit, r.FSM.AppliedIndex)
+				require.Nil(t, r.FSM.Activation)
+				require.Equal(t, r, inspectInventoryCopy(t, dir))
+			}
+			owner, err := etcd.AcquireOfflineBaselineOwnership(dir)
+			require.NoError(t, err)
+			require.NoError(t, owner.Close())
+		})
+	}
+}
+
+func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
+	for _, tc := range []struct{ path, blocker string }{
+		{"fsm.db/ELASTICKV-MVCC-BUILD", "pending_publication"},
+		{"fsm.db/ELASTICKV-MVCC-FORMAT.tmp-pending", "pending_publication"},
+		{"fsm.db-restore-backup-abc", "pending_publication"},
+		{"fsm.db-learner-initial-abc", "pending_publication"},
+		{".mvcc-received-wal", "pending_publication"},
+		{"mvcc-wal.prepare", "pending_publication"},
+		{"mvcc-wal.commit", "verify_external_receipt"},
+		{"encryption/keys.json.tmp", "pending_publication"},
+		{"encryption/keys.json", "verify_encryption"},
+		{"bootstrap-intent", "verify_protection"},
+		{"bootstrap-policy", "verify_protection"},
+		{"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION", "verify_protection"},
+		{"fsm.db-startup-replay.json", "fsm_unverified"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			dir := inventoryFixture(t, 2, "")
+			path := filepath.Join(dir, tc.path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			require.NoError(t, os.WriteFile(path, []byte(inventorySecret), 0o600))
+			r := inspectInventoryCopy(t, dir)
+			require.Contains(t, r.Blockers, tc.blocker)
+		})
+	}
+}
+
+func TestMVCCInventoryRejectsRunningCopy(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	owner, err := etcd.AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	r := inspectInventoryCopy(t, dir)
+	require.NoError(t, owner.Close())
+	require.Contains(t, r.Blockers, "directory_or_wal_unavailable")
+	require.Empty(t, inspectInventoryCopy(t, dir).Blockers)
+}
+
+func TestMVCCInventoryRequiresMatchingComparer(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	path := filepath.Join(dir, BootstrapOfflineDataPath)
+	require.NoError(t, os.Rename(path, filepath.Join(dir, "v2")))
+	db, err := pebble.Open(path, &pebble.Options{})
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.Contains(t, inspectInventoryCopy(t, dir).Blockers, "v1_or_missing_format")
+	const declaration = "ELASTICKV-MVCC-FORMAT"
+	require.NoError(t, os.Rename(filepath.Join(dir, "v2", declaration), filepath.Join(path, declaration)))
+	require.Contains(t, inspectInventoryCopy(t, dir).Blockers, "fsm_unverified")
+}
+
+func TestMVCCInventoryRejectsUnsafeCopies(t *testing.T) {
+	for _, tc := range []struct {
+		name, blocker string
+		breakCopy     func(*testing.T, string)
+	}{
+		{"link", "invalid_group_tree", func(t *testing.T, dir string) {
+			t.Helper()
+			require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(dir, "untrusted")))
+		}},
+		{"alias", "invalid_group_tree", func(t *testing.T, dir string) {
+			t.Helper()
+			require.NoError(t, os.Link(filepath.Join(dir, raftbootstrap.MarkerFile), filepath.Join(dir, "alias")))
+		}},
+		{"missing lock", "fsm_unverified", func(t *testing.T, dir string) {
+			t.Helper()
+			require.NoError(t, os.Remove(filepath.Join(dir, BootstrapOfflineDataPath, "LOCK")))
+		}},
+		{"invalid marker", "invalid_engine_marker", func(t *testing.T, dir string) {
+			t.Helper()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(inventorySecret), 0o600))
+		}},
+		{"invalid wal", "invalid_raft_generation", func(t *testing.T, dir string) {
+			t.Helper()
+			segments, err := filepath.Glob(filepath.Join(dir, "wal", "*.wal"))
+			require.NoError(t, err)
+			require.Len(t, segments, 1)
+			require.NoError(t, os.WriteFile(segments[0], []byte(inventorySecret), 0o600))
+		}},
+		{"invalid snapshot", "invalid_raft_generation", func(t *testing.T, dir string) {
+			t.Helper()
+			snapshots, err := filepath.Glob(filepath.Join(dir, "snap", "*.snap"))
+			require.NoError(t, err)
+			require.Len(t, snapshots, 1)
+			require.NoError(t, os.WriteFile(snapshots[0], []byte(inventorySecret), 0o600))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := inventoryFixture(t, 2, "EKVPBBL2")
+			tc.breakCopy(t, dir)
+			require.Contains(t, inspectInventoryCopy(t, dir).Blockers, tc.blocker)
+		})
+	}
+}

@@ -1,0 +1,281 @@
+package clusterbootstrap
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+const inventoryEncryptionDir = "encryption"
+
+// MVCCInventory describes one stopped local copy. There is deliberately
+// no field authorizing startup, deletion, downgrade or rollout.
+type MVCCInventory struct {
+	Version        int                         `json:"version"`
+	Scope          string                      `json:"scope"`
+	Blockers       []string                    `json:"blockers"`
+	ExternalChecks []string                    `json:"external_checks"`
+	Files          *MVCCInventoryFiles         `json:"files,omitempty"`
+	WAL            *etcd.OfflineMVCCWAL        `json:"raft,omitempty"`
+	FSM            *store.OfflineMVCCInventory `json:"fsm,omitempty"`
+}
+
+type MVCCInventoryFiles struct {
+	Declared        bool     `json:"format_marker"`
+	IntentFile      bool     `json:"bootstrap_intent"`
+	PolicyFile      bool     `json:"bootstrap_policy"`
+	Protected       bool     `json:"protected_marker"`
+	SignedProofFile bool     `json:"proof_file"`
+	Sidecar         bool     `json:"sidecar"`
+	RecoveryReceipt bool     `json:"wal_receipt"`
+	Pending         []string `json:"pending"`
+}
+
+// InspectStoppedMVCC does not run server initialization or restore. Keep
+// errors from the underlying codecs private: some contain user keys.
+func InspectStoppedMVCC(ctx context.Context, root string) MVCCInventory {
+	report := MVCCInventory{Version: 1, Scope: "stopped_local_copy", Blockers: []string{},
+		ExternalChecks: []string{"fleet_and_stopped_replicas", "release_interval", "retained_artifacts", "external_exports", "protection_and_nonce_ledger", "restore_drill"}}
+	dir, err := filepath.Abs(root)
+	if root == "" || err != nil || filepath.Dir(dir) == dir {
+		report.block("invalid_directory")
+		return report
+	}
+	if err = bootstrapOfflineCheckDirectory(dir); err != nil {
+		report.block("directory_unavailable")
+		return report
+	}
+	if err = checkInventoryTree(dir); err != nil {
+		report.block("invalid_group_tree")
+		return report
+	}
+	owner, err := etcd.AcquireOfflineBaselineOwnership(dir)
+	if err != nil {
+		report.block("directory_or_wal_unavailable")
+		return report
+	}
+	report.inspectLocked(ctx, dir, owner)
+	if owner.Close() != nil {
+		report.block("release_failed")
+	}
+	return report
+}
+
+func (r *MVCCInventory) block(reason string) {
+	if !slices.Contains(r.Blockers, reason) {
+		r.Blockers = append(r.Blockers, reason)
+	}
+}
+
+func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.Closer) {
+	if err := bootstrapOfflineCheckTree(dir); err != nil {
+		r.block("invalid_group_tree")
+		return
+	}
+	if !r.inspectInventoryFiles(dir) {
+		return
+	}
+	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, index uint64) (string, error) {
+		reader := bufio.NewReader(payload)
+		_, cutover, cp, readErr := kv.ReadSnapshotHeaderWithCheckpoint(reader)
+		if readErr != nil {
+			return "", errors.WithStack(readErr)
+		}
+		if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
+			r.block("verify_encryption")
+		}
+		return store.InspectMVCCSnapshot(ctx, reader, index)
+	})
+	if err != nil {
+		r.block("invalid_raft_generation")
+		return
+	}
+	r.WAL = wal
+	r.checkRaft()
+	if !r.Files.Declared || len(r.Files.Pending) > 0 {
+		return
+	}
+	err = withInventoryData(ctx, dir, func(db *pebble.DB) error {
+		var readErr error
+		r.FSM, readErr = store.InspectOfflineMVCC(ctx, filepath.Join(dir, BootstrapOfflineDataPath), db, wal.Commit)
+		return errors.WithStack(readErr)
+	})
+	if err != nil {
+		r.block("fsm_unverified")
+		return
+	}
+	r.checkFSM()
+}
+
+func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
+	files := &MVCCInventoryFiles{Pending: []string{}}
+	r.Files = files
+	engine := filepath.Join(dir, raftbootstrap.MarkerFile)
+	info, err := os.Lstat(engine)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 128 {
+		r.block("invalid_engine_marker")
+		return false
+	}
+	raw, err := os.ReadFile(engine)
+	marker, parseErr := raftbootstrap.ParseMarker(raw)
+	if err != nil || parseErr != nil {
+		r.block("invalid_engine_marker")
+		return false
+	}
+	files.Protected = marker == raftbootstrap.MarkerRequired
+	if !r.inspectKnownPaths(dir, files) {
+		return false
+	}
+	r.checkFiles(files)
+	return true
+}
+
+func (r *MVCCInventory) checkFiles(files *MVCCInventoryFiles) {
+	if !files.Declared {
+		r.block("v1_or_missing_format")
+	}
+	if files.Protected || files.SignedProofFile || files.IntentFile || files.PolicyFile {
+		r.block("verify_protection")
+	}
+	if files.Sidecar {
+		r.block("verify_encryption")
+	}
+	if files.RecoveryReceipt {
+		r.block("verify_external_receipt")
+	}
+	if len(files.Pending) > 0 {
+		r.block("pending_publication")
+	}
+}
+
+func (r *MVCCInventory) inspectKnownPaths(dir string, f *MVCCInventoryFiles) bool {
+	for name, field := range map[string]*bool{
+		raftbootstrap.IntentFile:                                  &f.IntentFile,
+		raftbootstrap.PolicyFile:                                  &f.PolicyFile,
+		"fsm.db/ELASTICKV-MVCC-FORMAT":                            &f.Declared,
+		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":               &f.SignedProofFile,
+		inventoryEncryptionDir + "/" + encryption.SidecarFilename: &f.Sidecar,
+		"mvcc-wal.commit":                                         &f.RecoveryReceipt,
+	} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			r.block("invalid_artifact")
+			return false
+		}
+		*field = true
+	}
+	return r.inspectPendingPaths(dir, f)
+}
+
+func (r *MVCCInventory) inspectPendingPaths(dir string, f *MVCCInventoryFiles) bool {
+	for _, folder := range []string{".", BootstrapOfflineDataPath, inventoryEncryptionDir} {
+		names, err := os.ReadDir(filepath.Join(dir, folder))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			r.block("directory_unavailable")
+			return false
+		}
+		for _, entry := range names {
+			kind := pendingInventoryPath(folder, entry.Name())
+			if kind != "" && !slices.Contains(f.Pending, kind) {
+				f.Pending = append(f.Pending, kind)
+			}
+		}
+	}
+	return true
+}
+
+func pendingInventoryPath(folder, name string) string {
+	switch folder {
+	case BootstrapOfflineDataPath:
+		if name == "ELASTICKV-MVCC-BUILD" || strings.HasPrefix(name, ".mvcc-") || (strings.HasPrefix(name, "ELASTICKV-MVCC-") && strings.Contains(name, ".tmp-")) {
+			return "migration"
+		}
+	case inventoryEncryptionDir:
+		if name == encryption.SidecarTmpFilename {
+			return "encryption"
+		}
+	default:
+		return pendingGroupPath(name)
+	}
+	return ""
+}
+
+func pendingGroupPath(name string) string {
+	switch {
+	case strings.HasPrefix(name, "fsm.db-restore-"):
+		return "restore"
+	case strings.HasPrefix(name, "fsm.db-startup-replay-"):
+		return "replay_stage"
+	case strings.HasPrefix(name, "fsm.db-") && name != "fsm.db-startup-replay.json":
+		return "fsm_stage"
+	case name == "mvcc-wal.prepare" || strings.HasPrefix(name, ".mvcc-"):
+		return "wal_or_snapshot"
+	default:
+		return ""
+	}
+}
+
+func (r *MVCCInventory) checkRaft() {
+	if r.WAL.BoundIdentity {
+		r.block("verify_protection")
+	}
+	if r.WAL.SnapshotIndex != 0 && r.WAL.SnapshotFormat != "EKVPBBL2" {
+		r.block("legacy_or_unknown_snapshot")
+	}
+	if r.WAL.ConfigurationIndex == 0 {
+		r.block("configuration_epoch_unknown")
+	}
+	if len(r.WAL.Outgoing) != 0 || len(r.WAL.LearnersNext) != 0 {
+		r.block("joint_configuration")
+	}
+}
+
+func (r *MVCCInventory) checkFSM() {
+	switch {
+	case r.FSM.AppliedIndex > r.WAL.Commit:
+		r.block("fsm_ahead_of_commit")
+	case r.FSM.AppliedIndex < r.WAL.SnapshotIndex:
+		r.block("snapshot_ahead_of_fsm")
+	case r.FSM.AppliedIndex < r.WAL.Commit:
+		r.block("replay_required")
+	}
+	if r.FSM.EncryptionCheckpoint {
+		r.block("verify_encryption")
+	}
+	if r.FSM.ProtectedEvidence {
+		r.block("verify_protection")
+	}
+	if r.FSM.Replay == "pending" {
+		r.block("pending_publication")
+	}
+	if r.FSM.Activation != nil {
+		r.block("verify_external_receipt")
+	}
+	r.checkHistory(r.FSM.History)
+}
+
+func (r *MVCCInventory) checkHistory(h *store.OfflineMVCCHistory) {
+	if h == nil {
+		r.block("history_unknown")
+	} else if h.Held || h.UnfinishedMigration || h.PendingReclamations != 0 {
+		r.block("history_or_export_pending")
+	}
+}

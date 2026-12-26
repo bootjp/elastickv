@@ -1,0 +1,93 @@
+//go:build darwin || linux
+
+package clusterbootstrap
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMVCCInventoryKeepsLock(t *testing.T) {
+	for _, contended := range []bool{false, true} {
+		dir := t.TempDir()
+		dbDir := filepath.Join(dir, BootstrapOfflineDataPath)
+		db, err := store.NewPebbleStore(dbDir)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		path := filepath.Join(dbDir, "LOCK")
+		if contended {
+			holdInventoryLock(t, path)
+		}
+		before := []byte("preserve existing lock bytes")
+		require.NoError(t, os.WriteFile(path, before, 0o600))
+		first, err := os.Stat(path)
+		require.NoError(t, err)
+		called := false
+		err = withInventoryData(t.Context(), dir, func(_ *pebble.DB) error {
+			called = true
+			return nil
+		})
+		if contended {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, !contended, called)
+		last, err := os.Stat(path)
+		require.NoError(t, err)
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, before, got)
+		require.True(t, os.SameFile(first, last))
+		require.Equal(t, first.ModTime(), last.ModTime())
+	}
+}
+
+const lockPathEnv = "ELASTICKV_TEST_INVENTORY_LOCK"
+
+func holdInventoryLock(t *testing.T, path string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+	t.Cleanup(cancel)
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestMVCCInventoryLockHolder$")
+	cmd.Dir = filepath.Dir(path)
+	cmd.Env = []string{lockPathEnv + "=LOCK"}
+	in, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		require.NoError(t, in.Close())
+		require.NoError(t, cmd.Wait())
+	})
+	var signal [1]byte
+	_, err = out.Read(signal[:])
+	require.NoError(t, err)
+	require.Equal(t, byte('R'), signal[0])
+}
+
+func TestMVCCInventoryLockHolder(t *testing.T) {
+	path := os.Getenv(lockPathEnv)
+	if path != "LOCK" {
+		t.Skip("inventory subprocess")
+	}
+	file, err := vfs.Default.Lock(path)
+	require.NoError(t, err)
+	_, err = os.Stdout.Write([]byte("R"))
+	require.NoError(t, err)
+	var data [1]byte
+	_, _ = os.Stdin.Read(data[:])
+	require.NoError(t, file.Close())
+}

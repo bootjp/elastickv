@@ -1,0 +1,104 @@
+package etcd
+
+import (
+	"bytes"
+	"encoding/hex"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
+	"go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestMVCCInventoryWAL(t *testing.T) {
+	for _, retained := range []bool{false, true} {
+		o, _ := offlineBaselineFixture(t, retained)
+		read := func(r io.Reader, index uint64) (string, error) {
+			require.Equal(t, uint64(3), index)
+			data, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, "FSM snapshot", string(data))
+			return "fixture", nil
+		}
+		_, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, nil, read)
+		require.Error(t, err)
+		result, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, read)
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), result.Commit)
+		require.Equal(t, uint64(3), result.LastIndex)
+		require.Equal(t, uint64(3), result.SnapshotIndex)
+		require.Equal(t, uint64(4), result.SnapshotTerm)
+		require.Equal(t, "fixture", result.SnapshotFormat)
+		require.Len(t, result.BaseDigest, 64)
+		require.Len(t, result.CommittedDigest, 64)
+		require.Equal(t, []string{"7"}, result.Voters)
+		if retained {
+			require.Equal(t, uint64(1), result.ConfigurationIndex)
+		} else {
+			require.Zero(t, result.ConfigurationIndex, "a missing configuration epoch must not inherit the snapshot index")
+		}
+	}
+}
+
+func TestMVCCInventoryCommittedMembersOnly(t *testing.T) {
+	image := newBaselineWALImage()
+	image.hardState.Term = proto.Uint64(2)
+	image.hardState.Commit = proto.Uint64(1)
+	for i, id := range []uint64{7, 8} {
+		data, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(id)})
+		require.NoError(t, err)
+		index := uint64(i + 1)
+		image.entries[index] = &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(2), Type: raftpb.EntryConfChange.Enum(), Data: data}
+	}
+	conf, idx, err := inventoryConfiguration(image, &raftpb.Snapshot{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), idx)
+	require.Equal(t, []uint64{7}, conf.GetVoters())
+	image.hardState.Commit = proto.Uint64(2)
+	conf, idx, err = inventoryConfiguration(image, &raftpb.Snapshot{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), idx)
+	require.ElementsMatch(t, []uint64{7, 8}, conf.GetVoters())
+}
+
+func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
+	o, _ := offlineBaselineFixture(t, true)
+	dir := filepath.Join(o.DataDir, fsmSnapDirName)
+	data := bytes.Repeat([]byte("snapshot row"), 4096)
+	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: data}, dir, 3)
+	require.NoError(t, err)
+	require.NoError(t, snap.New(zap.NewNop(), filepath.Join(o.DataDir, snapDirName)).SaveSnap(&raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(3), Term: proto.Uint64(4), ConfState: &raftpb.ConfState{Voters: []uint64{7}}},
+		Data:     encodeSnapshotToken(3, crc),
+	}))
+	b, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)
+	require.NoError(t, err)
+	classify := func(r io.Reader, index uint64) (string, error) {
+		// Even when the classifier only needs the prefix, the boundary
+		// must include all bytes of the referenced snapshot.
+		require.Equal(t, uint64(3), index)
+		prefix := make([]byte, 8)
+		_, err := io.ReadFull(r, prefix)
+		require.NoError(t, err)
+		return string(prefix), nil
+	}
+	obs, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
+	require.NoError(t, err)
+	require.Equal(t, "snapshot", obs.SnapshotFormat)
+	require.Equal(t, hex.EncodeToString(b.BaseDigest[:]), obs.BaseDigest)
+	require.Equal(t, hex.EncodeToString(b.Committed[:]), obs.CommittedDigest)
+	require.Equal(t, hex.EncodeToString(b.Physical[:]), obs.PhysicalDigest)
+	// Keep the token and footer intact, damage a byte outside the prefix.
+	path := fsmSnapPath(dir, 3)
+	image, err := os.ReadFile(path)
+	require.NoError(t, err)
+	image[len(data)-1] ^= 1
+	require.NoError(t, os.WriteFile(path, image, 0o600))
+	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
+	require.Error(t, err)
+}
