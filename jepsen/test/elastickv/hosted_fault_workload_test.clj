@@ -284,3 +284,127 @@
             (is (identical? failure (ex-cause result))))
           (is (= 1 @calls))
           (is (false? @(:setup-state base))))))))
+
+(defn- recovery-result [adapter actions observations]
+  (let [faults (filter #(= :nemesis (:process %)) (good-history :pause))
+        finals (for [[i [node observed]] (map-indexed vector observations)]
+                 {:type :ok :final true :node node :index (+ 2535 i) :process i
+                  :f (if (= :redis adapter) :txn :read) :value observed})]
+    (checker/check (hosted/evidence-checker nodes :pause 0 1 adapter)
+                   {} (concat actions faults finals) {})))
+
+(deftest pause-recovery-catches-both-lost-appends-in-one-exec
+  ;; #1653, reduced to the two conflicting operations. The recorded EXEC
+  ;; succeeded on n1 even though the final rows omitted both appends.
+  (let [invoke {:index 2502 :process 26 :type :invoke :f :txn :value [[:append 59 24]]}
+        multi {:index 2503 :process 51 :type :invoke :f :txn
+               :value [[:append 59 25] [:r 46 nil] [:r 60 nil] [:append 60 34]]}
+        a (vec (concat (range 1 23) [26 23 24]))
+        b (vec (concat (range 1 32) [36 37 33]))
+        events [invoke multi
+                (assoc invoke :index 2512 :type :ok :node "n3")
+                (assoc multi :index 2513 :type :ok :node "n1" :exec-lengths {0 25, 3 35}
+                             :value [[:append 59 25] [:r 46 [1]] [:r 60 b] [:append 60 34]])]
+        check (fn [rows]
+                (recovery-result :redis events
+                                 (map vector nodes (for [[x y] rows] [[:r 46 [1]] [:r 59 x] [:r 60 y]]))))
+        lost [(into a [27 28 29]) (into b [32 35])]
+        good [(into (pop a) [25 24 27 28 29]) (into b [34 32 35])]
+        bad (check (repeat lost))
+        witness (:recovery-witness bad)]
+    (is (empty? (:missing-final-reads bad)))
+    (is (false? (:valid? bad)))
+    (is (= 6 (:disagreements witness)))
+    (is (= (set (for [n nodes k [59 60]] [n k 2513]))
+           (set (map (juxt :node :key :write-index) (:examples witness)))))
+    (is (true? (:valid? (check (repeat good)))))
+    (is (= 2 (get-in (check [good lost good]) [:recovery-witness :disagreements])))))
+
+(defn- raw-write [process index token]
+  (let [op {:type :invoke :process process :f :write :index index
+            :value (independent/tuple 69 token)}]
+    [op (assoc op :type :ok :index (inc index))]))
+
+(defn- raw-recovery [events values]
+  (recovery-result :grpc-raw events
+                   (map vector nodes (map #(independent/tuple 69 %) values))))
+
+(deftest raw-recovery-requires-the-last-ordered-write
+  ;; #1584: the second write started after the first acknowledgement.
+  (let [[i3 w3] (raw-write 1 1877 3)
+        [i4 w4] (raw-write 2 1884 4)
+        events [i3 (assoc w3 :node "n2") i4 (assoc w4 :index 1900 :node "n3")]
+        verdict (raw-recovery events [3 3 3])]
+    (is (false? (:valid? verdict)))
+    (is (= 3 (get-in verdict [:recovery-witness :disagreements])))
+    (is (= #{1900} (set (map :write-index (get-in verdict [:recovery-witness :examples])))))
+    (is (true? (:valid? (raw-recovery events [4 4 4]))))
+    (is (false? (:valid? (raw-recovery events [4 nil 4]))))
+    (testing "use operation order even when values decrease and a later write fails"
+      (let [[i w] (raw-write 2 1904 0)
+            [attempt fail] (raw-write 3 1906 5)
+            history (concat events [i w attempt (assoc fail :type :fail)])]
+        (is (true? (:valid? (raw-recovery history [0 0 0]))))
+        (is (false? (:valid? (raw-recovery history [0 4 0]))))))))
+
+(deftest raw-recovery-leaves-uncertain-orders-to-the-register-checker
+  (let [[i a] (raw-write 1 1 3)
+        [j b] (raw-write 2 3 4)]
+    (doseq [events [[i j a b] [i j b a] [i a j]
+                    [i a j (assoc b :type :info)]
+                    ;; A timeout can still take effect after a later success.
+                    [i (assoc a :type :info) j b]]]
+      (let [result (raw-recovery events [3 3 3])]
+        (is (true? (:valid? result)))
+        (is (= 1 (get-in result [:recovery-witness :uncertain-keys])))
+        (is (zero? (get-in result [:recovery-witness :ordered-keys] -1)))))))
+
+(deftest recovery-checks-position-and-multiplicity-without-assuming-timeouts-failed
+  (let [write {:type :ok :f :txn :process 0 :index 2 :value [[:append 12 7] [:append 0 7]]
+               :exec-lengths {0 2, 1 1}}
+        timeout {:type :info :f :txn :process 1 :value [[:append 12 9]]}
+        check (fn [op row]
+                (recovery-result :redis [timeout op]
+                                 (for [n nodes] [n [[:r 0 [7]] [:r 12 row]]])))
+        ok (check write [9 7])]
+    (is (true? (:valid? ok)))
+    (is (= 2 (get-in ok [:recovery-witness :acknowledged-appends])))
+    (doseq [[items reason] [[nil :missing] [[] :missing] [[9 7 7] :duplicate]
+                            [[7 9] :wrong-position] [[7] :wrong-position]]]
+      (let [r (check write items)]
+        (is (false? (:valid? r)))
+        (is (= [reason reason reason] (mapv :reason (get-in r [:recovery-witness :examples]))))))
+    (doseq [length [0 -1 nil Long/MAX_VALUE]]
+      (is (false? (:valid? (check (assoc-in write [:exec-lengths 0] length) [9 7])))))))
+
+(deftest recovery-checks-every-observation-and-limits-the-diagnostic
+  (let [history (good-history :pause)
+        extra (assoc (last history) :value [[:r 0 [1 1]]] :error "not for diagnostics")
+        result (check-history :pause (concat history (repeat 17 extra)))
+        witness (:recovery-witness result)]
+    (is (false? (:valid? result)))
+    (is (= 17 (:disagreements witness)))
+    (is (= 10 (count (:examples witness))))
+    (is (every? #(= #{:node :key :write-index :slot :read-index :reason} (set (keys %)))
+                (:examples witness)))))
+
+(deftest raw-recovery-isolates-ambiguous-keys
+  (let [[i w] (raw-write 0 1 3)
+        pending (assoc i :process 1 :index 3 :value (independent/tuple 70 4))
+        rows (for [node nodes k [69 70]] [node (independent/tuple k 1)])
+        r (recovery-result :grpc-raw [i w pending] rows)]
+    (is (false? (:valid? r)))
+    (is (= 1 (get-in r [:recovery-witness :uncertain-keys])))
+    (is (= 1 (get-in r [:recovery-witness :ordered-keys])))
+    (is (= [69 69 69] (mapv :key (get-in r [:recovery-witness :examples]))))))
+
+(deftest rotated-acknowledgements-require-final-reads-even-in-completion-only-histories
+  (let [history (good-history :pause)
+        ack {:type :ok :f :txn :process 1 :value [[:append 12 3]]}
+        r (check-history :pause (cons ack history))]
+    (is (false? (:valid? r)))
+    (is (= (set (for [n nodes] [n 12])) (set (:missing-final-reads r)))))
+  (let [r (recovery-result :grpc-raw [(second (raw-write 1 10 2))]
+                           (for [n nodes] [n (independent/tuple 0 nil)]))]
+    (is (false? (:valid? r)))
+    (is (= (set (for [n nodes] [n 69])) (set (:missing-final-reads r))))))
