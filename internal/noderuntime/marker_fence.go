@@ -3,13 +3,10 @@ package noderuntime
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
-
-const fencedRaftEngineMarker = "etcd+m1b\n"
 
 type RaftEngineMarker struct {
 	Engine         RaftEngineType
@@ -17,8 +14,8 @@ type RaftEngineMarker struct {
 	DynamoReceipts bool
 }
 
-// ReadRaftEngineMarkerFence accepts both the legacy marker and the M1b fence.
-// The legacy engine parser deliberately does not accept the fenced form.
+// ReadRaftEngineMarkerFence accepts legacy names and canonical unprotected
+// markers. The name parser deliberately rejects all extensions.
 func ReadRaftEngineMarkerFence(path string) (RaftEngineMarker, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -27,15 +24,14 @@ func ReadRaftEngineMarkerFence(path string) (RaftEngineMarker, bool, error) {
 		}
 		return RaftEngineMarker{}, false, errors.WithStack(err)
 	}
-	base, required := raftbootstrap.SplitDynamoReceiptMarker(string(data))
-	if base == fencedRaftEngineMarker {
-		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true, DynamoReceipts: required}, true, nil
+	if m, ok := raftengine.ParseEtcdDirectoryMarker(string(data)); ok {
+		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: m.Fenced, DynamoReceipts: m.DynamoReceipts}, true, nil
 	}
-	engineType, err := ParseRaftEngineType(strings.TrimSpace(base))
+	engineType, err := ParseRaftEngineType(string(data))
 	if err != nil {
 		return RaftEngineMarker{}, false, errors.Wrapf(err, "invalid raft engine marker %s", path)
 	}
-	return RaftEngineMarker{Engine: engineType, DynamoReceipts: required}, true, nil
+	return RaftEngineMarker{Engine: engineType}, true, nil
 }
 
 // PrepareFreshRaftEngineMarkerFence fences an uninitialized data group before
@@ -84,7 +80,7 @@ func writeNewRaftEngineFence(path string) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if _, err := file.WriteString(fencedRaftEngineMarker); err != nil {
+	if _, err := file.WriteString(raftengine.EtcdDirectoryMarker{}.FencedMarker()); err != nil {
 		_ = file.Close()
 		return errors.WithStack(err)
 	}
@@ -121,7 +117,8 @@ func UpgradeRaftEngineMarkerFence(dir string) error {
 		return errors.WithStack(err)
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(raftbootstrap.WithDynamoReceiptMarker(fencedRaftEngineMarker, marker.DynamoReceipts)); err != nil {
+	fenced := raftengine.EtcdDirectoryMarker{DynamoReceipts: marker.DynamoReceipts}
+	if _, err := tmp.WriteString(fenced.FencedMarker()); err != nil {
 		_ = tmp.Close()
 		return errors.WithStack(err)
 	}

@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const fencedRaftEngineMarker = "etcd+m1b\n"
+
 func TestReadRaftEngineMarkerFence(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

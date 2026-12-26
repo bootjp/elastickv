@@ -20,5 +20,25 @@ func TestDynamoReceiptMarkerRejectsLegacyParser(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, RaftEngineEtcd, marker.Engine)
 		require.Equal(t, raw == "etcd+m1b+ddi1\n", marker.Fenced)
+		require.True(t, marker.DynamoReceipts)
+		require.NoError(t, UpgradeRaftEngineMarkerFence(filepath.Dir(path)))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "etcd+m1b+ddi1\n", string(data))
+	}
+}
+
+func TestDynamoReceiptMarkerRejectsProtectedOrMalformed(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		"etcd-bootstrap-v1+ddi1\n", "etcd-bootstrap-v2-m1b+ddi1\n",
+		"etcd+ddi1", "etcd+m1b+ddi1+ddi1\n", " ETCD+ddi1\n",
+	} {
+		path := filepath.Join(t.TempDir(), RaftEngineMarkerFile)
+		require.NoError(t, os.WriteFile(path, []byte(raw), RaftEngineMarkerPerm))
+		require.ErrorIs(t, UpgradeRaftEngineMarkerFence(filepath.Dir(path)), ErrUnsupportedRaftEngine, raw)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, raw, string(data))
 	}
 }
