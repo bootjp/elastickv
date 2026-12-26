@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +57,35 @@ func externalTestRestore(t *testing.T, s MVCCStore, raw []byte) error {
 	restorer, ok := s.(ExternalSnapshotRestorer)
 	require.True(t, ok)
 	return restorer.RestoreExternal(t.Context(), bytes.NewReader(raw))
+}
+
+func TestExternalSnapshotRebasedHistorySurvivesRestart(t *testing.T) {
+	source := externalTestMemory(t)
+	require.NoError(t, source.PutAt(t.Context(), []byte("key"), []byte("value"), 10, 0))
+	for name, payload := range map[string][]byte{
+		"empty": nil, "native": externalTestFormat(t, source, "native"),
+		"streaming": externalTestFormat(t, source, "mvcc"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := NewPebbleStore(dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			require.True(t, testutil.RequireType[*pebbleStore](t, st).NativeMVCCHistory())
+			require.NoError(t, externalTestRestore(t, st, payload))
+			require.NoError(t, st.Close())
+
+			reopened, err := NewPebbleStore(dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+			require.False(t, testutil.RequireType[*pebbleStore](t, reopened).NativeMVCCHistory())
+
+			replica := externalTestDestination(t, false)
+			t.Cleanup(func() { require.NoError(t, replica.Close()) })
+			require.NoError(t, replica.Restore(bytes.NewReader(externalTestSnapshot(t, reopened))))
+			require.False(t, testutil.RequireType[*pebbleStore](t, replica).NativeMVCCHistory())
+		})
+	}
 }
 
 func externalTestCases() map[string]func(*mvccStore) {

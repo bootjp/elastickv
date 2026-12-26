@@ -3115,12 +3115,6 @@ func (s *pebbleStore) replaceWithEmptyDB(commit *snapshotRestoreCommit) error {
 	if err := keys.writeRestoreFormat(tmpDir); err != nil {
 		return err
 	}
-	if commit != nil && commit.external {
-		if err := markMVCCRebasedLogicalRules(tmpDir); err != nil {
-			return err
-		}
-		return s.swapPreparedDB(tmpDir, keys, nil, commit)
-	}
 	return s.swapInTempDBWithMetadata(tmpDir, nil, commit)
 }
 
@@ -3312,12 +3306,9 @@ func writeMVCCEntriesToDB(body io.Reader, db *pebble.DB) error {
 // with tmpDir. The old directory remains as a same-filesystem rollback point
 // until the replacement has opened, been verified and synced.
 func (s *pebbleStore) swapInTempDBWithMetadata(tmpDir string, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
-	return s.swapPreparedDB(tmpDir, s.keys, expected, commit)
-}
-
-func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit) error {
 	defer func() { _ = atomicdir.RemoveAll(tmpDir) }()
-	if err := s.validatePreparedSnapshotCandidate(tmpDir, keys, expected, commit); err != nil {
+	keys := s.keys
+	if err := s.prepareSnapshotCandidateForPublication(tmpDir, keys, expected, commit); err != nil {
 		return err
 	}
 	expected, err := s.prepareSnapshotSwap(tmpDir, expected, commit)
@@ -3347,9 +3338,16 @@ func (s *pebbleStore) swapPreparedDB(tmpDir string, keys pebbleKeyFormat, expect
 	return s.swapSnapshotWithBackup(tmpDir, keys, expected, canRollbackSnapshotToBackup(commit))
 }
 
-func (s *pebbleStore) validatePreparedSnapshotCandidate(tmpDir string, keys pebbleKeyFormat,
+func (s *pebbleStore) prepareSnapshotCandidateForPublication(tmpDir string, keys pebbleKeyFormat,
 	expected *pebbleSnapshotMetadata, commit *snapshotRestoreCommit,
 ) error {
+	// External candidates require explicit history authorization even after
+	// the source activation has been stripped.
+	if commit != nil && commit.external {
+		if err := markMVCCRebasedLogicalRules(tmpDir); err != nil {
+			return err
+		}
+	}
 	if err := s.verifySnapshotCandidateRules(tmpDir, keys, commit); err != nil {
 		return err
 	}

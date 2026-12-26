@@ -54,6 +54,11 @@ func TestExternalRestoreRealStoreLineage(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				raw := restoreOriginRealPayload(t, format, bearing)
 				verifyKVExternalRestoreLineage(t, format, bearing, raw)
+				if format == "mvcc" {
+					t.Run("pebble-destination", func(t *testing.T) {
+						verifyKVExternalRestoreLineage(t, "native", bearing, raw)
+					})
+				}
 				tso := NewTSOStateMachine(nil)
 				require.Nil(t, tso.Apply(marshalTSOAllocationFloor(50)))
 				err := tso.RestoreWithContext(t.Context(), bytes.NewReader(raw), raftengine.SnapshotRestoreOptions{
@@ -72,19 +77,24 @@ func TestExternalRestoreRealStoreLineage(t *testing.T) {
 	}
 }
 
-func verifyKVExternalRestoreLineage(t *testing.T, format string, bearing bool, raw []byte) {
+func verifyKVExternalRestoreLineage(t *testing.T, destinationFormat string, bearing bool, raw []byte) {
 	t.Helper()
-	st := restoreOriginRealStore(t, format)
+	st := restoreOriginRealStore(t, destinationFormat)
+	pebbleDestination := destinationFormat == "native"
 	require.NoError(t, st.PutAt(t.Context(), store.MigrationConfigurationIndexKey(), binary.BigEndian.AppendUint64(nil, 5), 5, 0))
 	require.NoError(t, st.PutAt(t.Context(), []byte("sentinel"), []byte("unchanged"), 10, 0))
-	fsm, ok := NewKvFSMWithHLC(st, NewHLC()).(*kvFSM)
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1)).(*kvFSM)
 	require.True(t, ok)
+	if pebbleDestination {
+		require.True(t, fsm.NativeMVCCHistoryConfigured(), "a fresh Pebble lineage may use native history")
+	}
 	require.Equal(t, uint64(5), fsm.AppliedConfigurationIndex())
 	err := fsm.RestoreWithContext(t.Context(), bytes.NewReader(raw), raftengine.SnapshotRestoreOptions{
 		Origin: raftengine.SnapshotRestoreExternalRebase,
 	})
 	if bearing {
 		require.ErrorIs(t, err, store.ErrExternalSnapshotMigrationState)
+		require.Equal(t, pebbleDestination, fsm.NativeMVCCHistoryConfigured(), "a rejected candidate leaves the destination lineage unchanged")
 		require.Equal(t, uint64(5), fsm.AppliedConfigurationIndex())
 		require.Zero(t, fsm.hlc.PhysicalCeiling())
 		require.Zero(t, fsm.RestoredCutover())
@@ -93,12 +103,14 @@ func verifyKVExternalRestoreLineage(t *testing.T, format string, bearing bool, r
 		require.Equal(t, []byte("unchanged"), value)
 	} else {
 		require.NoError(t, err)
+		require.False(t, fsm.NativeMVCCHistoryConfigured(), "an external restore must retain explicit history authorization")
 		require.Zero(t, fsm.AppliedConfigurationIndex(), "a copied epoch is not a new configuration proof")
 		value, readErr := st.GetAt(t.Context(), []byte("ordinary"), 30)
 		require.NoError(t, readErr)
 		require.Equal(t, []byte("literal !migstage|ownership"), value)
 	}
 	require.NoError(t, fsm.Restore(bytes.NewReader(raw)), "same-lineage restore retains its control evidence")
+	require.Equal(t, pebbleDestination, fsm.NativeMVCCHistoryConfigured(), "same-lineage restore keeps the snapshot lineage")
 	require.Equal(t, uint64(22), fsm.AppliedConfigurationIndex())
 	require.Equal(t, uint64(77), fsm.RestoredCutover())
 }
