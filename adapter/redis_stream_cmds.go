@@ -1420,9 +1420,6 @@ func (r *RedisServer) xreadFinalTypeCheck(conn redcon.Conn, req xreadRequest) bo
 		return false
 	}
 	if err != nil {
-		if expiredXReadPoll(ctx, err) {
-			return false
-		}
 		writeRedisError(conn, err)
 		return true
 	}
@@ -1434,6 +1431,19 @@ func (r *RedisServer) xreadCheckTypes(ctx context.Context, req xreadRequest) err
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return cockerrors.WithStack(err)
+	}
+	// Only the original best-effort type probe may time out as an empty
+	// BLOCK result. The final owner leases must first have succeeded.
+	err = r.xreadCheckLeasedTypes(ctx, req, route)
+	if expiredXReadPoll(ctx, err) {
+		return nil
+	}
+	return err
+}
+
+func (r *RedisServer) xreadCheckLeasedTypes(ctx context.Context, req xreadRequest, route redisReadFenceRouteVersion) error {
 	for _, key := range req.keys {
 		r.observeBlockingRedisKeys(ctx, [][]byte{key})
 		readTS, err := r.snapshotAfterRedisLease(ctx, route)
