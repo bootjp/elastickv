@@ -633,9 +633,10 @@
 
 (defn invoke-read!
   "Observe a register without replaying writes. Final availability retries
-   share one thirty-second deadline; data-loss-shaped errors retain the ordinary
-   128-attempt limit. Persistent failures remain unobserved, and extended or
-   late observations retain their availability evidence in history."
+   share one thirty-second deadline. Suspected loss or corruption keeps the
+   ordinary attempt limit (128 by default). If the deadline cuts retries short,
+   the read remains unobserved and the final-read checker reports :unknown.
+   Extended or late observations retain their availability evidence in history."
   [{:keys [local? mount-dir max-retries require-fuse-mount]} test node op k]
   (try
     (let [read! (fn []
