@@ -195,6 +195,9 @@ func TestProtectedRedisFenceCertificateSurvivesRetryWindow(t *testing.T) {
 	recovered := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	require.NoError(t, recovered.RestoreRaftSnapshotGeneration(bytes.NewReader(payload.Bytes()),
 		protectedRedisFenceReceiptWindow+1, []byte("protected-fence-cut"), func() error { return nil }))
+	restored, err := recovered.CommittedVersionAt(ctx, key, version.CommitTS)
+	require.NoError(t, err)
+	require.True(t, restored, "restored snapshot carries the outstanding certificate")
 	recovered.SetMinRetainedTS(21)
 	require.NoError(t, recovered.ReclaimProtectedRedisFenceGC(ctx, []RedisFenceRetirement{version}, cut,
 		func(context.Context) (func(), error) { return func() {}, nil }))

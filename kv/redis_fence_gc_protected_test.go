@@ -51,3 +51,21 @@ func TestProtectedRedisFenceReclamationRejectsAnActiveReaderOrBackup(t *testing.
 	require.NoError(t, err)
 	release()
 }
+
+func TestProtectedRedisFenceCollectionSurvivesRetirementDenial(t *testing.T) {
+	t.Parallel()
+	collected := false
+	err := runProtectedRedisFencePhases(func() error { return ErrRedisFenceGCUnsafe }, func() error {
+		collected = true
+		return store.ErrMVCCHistoryHeld
+	})
+	require.True(t, collected)
+	require.ErrorIs(t, err, ErrRedisFenceGCUnsafe)
+	require.ErrorIs(t, err, store.ErrMVCCHistoryHeld)
+
+	err = runProtectedRedisFencePhases(func() error { return store.ErrNotSupported }, func() error {
+		t.Error("an infrastructure error must stop the maintenance step")
+		return nil
+	})
+	require.ErrorIs(t, err, store.ErrNotSupported)
+}
