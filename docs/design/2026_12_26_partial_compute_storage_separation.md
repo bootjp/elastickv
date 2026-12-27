@@ -25,7 +25,8 @@ startup, maintenance, shutdown and restart tests in
 [M2](2026_12_27_implemented_redis_compute_adapter.md) landed in #1753. It
 introduces `cmd/redis-compute` and a scoped `ComputeRead.Project` endpoint
 for Redis GET. The [deployment guide](../redis_compute.md) describes its
-namespace, mTLS requirements and limits. M3 and M4 remain open.
+namespace, mTLS requirements and limits. [M3 single-key writes](2026_12_27_proposed_redis_compute_writes.md)
+cover a subset of M3. The remaining capabilities and M4 are still open.
 
 ## Dependencies before M1
 
