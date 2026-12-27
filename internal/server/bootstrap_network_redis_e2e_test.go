@@ -47,12 +47,6 @@ func bootstrapNetworkRedisProfile(t *testing.T) ([]*multiEnablementProcess, raft
 	return multiEnablementStart(t, base, identities, true, false), manifest
 }
 
-func bootstrapNetworkRedisClients(t *testing.T, processes []*multiEnablementProcess) map[*multiEnablementProcess]*redis.Client {
-	t.Helper()
-	clients, _ := bootstrapNetworkRedisClientsWithAliases(t, processes, nil)
-	return clients
-}
-
 func bootstrapNetworkRedisClientsWithAliases(t *testing.T, processes []*multiEnablementProcess, aliases map[*multiEnablementProcess]string) (map[*multiEnablementProcess]*redis.Client, map[*multiEnablementProcess]*monitoring.Registry) {
 	t.Helper()
 	leaders := make(map[string]string, len(processes))
@@ -155,24 +149,10 @@ func testBootstrapNetworkRedisAdmission(t *testing.T) {
 	require.NotEqual(t, raftengine.StateLeader, follower.runtime.Engine.State())
 	err = client.Set(ctx, "network-redis-key", "forwarded-through-TLS", 0).Err()
 	if err != nil {
-		t.Logf("forwarded SET rejected: caller context=%v follower admission witness=%v", ctx.Err(),
+		t.Logf("forwarded SET returned an error, caller context=%v follower admission witness=%v", ctx.Err(),
 			follower.runtime.BootstrapDomain.Admission.ValidateResult(witnessCtx))
 		for _, process := range processes {
-			status := process.runtime.Engine.Status()
-			t.Logf("node=%s ingress=%t role=%v term=%d applied=%d config=%d snapshot=%d publicReady=%t dataReady=%t gateBlocked=%t",
-				process.runtime.Spec.Address, process == follower, status.State, status.Term, status.AppliedIndex,
-				status.ConfigurationIndex, status.LastSnapshotIndex, process.runtime.PublicReady(),
-				process.runtime.BootstrapNetwork.DataReady(), process.gate.Blocked())
-			families, gatherErr := registries[process].Gatherer().Gather()
-			if gatherErr != nil {
-				t.Logf("Redis admission metrics unavailable: %v", gatherErr)
-				continue
-			}
-			for _, family := range families {
-				if family.GetName() == "elastickv_redis_admission_failures_total" {
-					t.Logf("Redis admission failures (includes the initial pre-ready SET): %s", family)
-				}
-			}
+			logRedisAdmissionState(t, process, process == follower, registries[process])
 		}
 	}
 	require.NoError(t, err)
@@ -201,5 +181,25 @@ func testBootstrapNetworkRedisAdmission(t *testing.T) {
 				assert.EqualValues(c, 1, policy.Generation)
 			}
 		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
+	}
+}
+
+func logRedisAdmissionState(t *testing.T, process *multiEnablementProcess, ingress bool, registry *monitoring.Registry) {
+	t.Helper()
+	node := process.runtime.Spec.Address
+	status := process.runtime.Engine.Status()
+	t.Logf("node=%s ingress=%t role=%v term=%d applied=%d config=%d snapshot=%d publicReady=%t dataReady=%t gateBlocked=%t",
+		node, ingress, status.State, status.Term, status.AppliedIndex,
+		status.ConfigurationIndex, status.LastSnapshotIndex, process.runtime.PublicReady(),
+		process.runtime.BootstrapNetwork.DataReady(), process.gate.Blocked())
+	families, err := registry.Gatherer().Gather()
+	if err != nil {
+		t.Logf("node=%s Redis admission metrics unavailable, err=%v", node, err)
+		return
+	}
+	for _, family := range families {
+		if family.GetName() == "elastickv_redis_admission_failures_total" {
+			t.Logf("node=%s cumulative Redis admission failures=%s", node, family)
+		}
 	}
 }
