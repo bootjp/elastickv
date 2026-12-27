@@ -17,7 +17,6 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/s3keys"
-	"github.com/bootjp/elastickv/internal/txnrecord"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -3149,11 +3148,7 @@ func (f *kvFSM) buildCommitStoreMutations(ctx context.Context, muts []*pb.Mutati
 	}
 
 	if committingPrimary {
-		storeMuts = append(storeMuts, &store.KVPairMutation{
-			Op:    store.OpTypePut,
-			Key:   txnCommitKey(meta.PrimaryKey, startTS),
-			Value: txnrecord.WithOwner(encodeTxnCommitRecord(commitTS), meta.Owner),
-		})
+		storeMuts = append(storeMuts, meta.decisionSlot(startTS).commitMutation(commitTS))
 	}
 
 	return storeMuts, nil
@@ -3198,11 +3193,7 @@ func (f *kvFSM) appendRollbackRecord(ctx context.Context, meta TxnMeta, startTS 
 	if err := f.requireRollbackOwner(ctx, slot, readKeys); err != nil {
 		return err
 	}
-	*storeMuts = append(*storeMuts, &store.KVPairMutation{
-		Op:    store.OpTypePut,
-		Key:   slot.key(false),
-		Value: txnrecord.WithOwner(encodeTxnRollbackRecord(), meta.Owner),
-	})
+	*storeMuts = append(*storeMuts, slot.rollbackMutation())
 	return nil
 }
 

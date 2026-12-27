@@ -53,6 +53,32 @@ func TestDynamoReceiptTransportVoteAndLogBarrier(t *testing.T) {
 	}
 }
 
+func TestDynamoReceiptSnapshotHeaders(t *testing.T) {
+	t.Parallel()
+
+	raw := peerDecoderWire(t, raftpb.MsgSnap, 1, 2)
+	var msg raftpb.Message
+	require.NoError(t, proto.Unmarshal(raw, &msg))
+	msg.Snapshot.Data = []byte("payload")
+
+	for _, group := range []uint64{0, 7} {
+		tx := &GRPCTransport{}
+		tx.protocol.group = group
+		tx.protocol.required.DynamoReceipts = group != 0
+		want := receiptWireTest(group, raw)
+
+		streamed, err := tx.snapshotMessageHeader(msg)
+		require.NoError(t, err)
+		require.Equal(t, want, streamed)
+
+		buffered, payload, err := tx.splitSnapshotMessage(msg)
+		require.NoError(t, err)
+		require.Equal(t, want, buffered)
+		require.Equal(t, []byte("payload"), payload)
+		require.Equal(t, []byte("payload"), msg.Snapshot.Data)
+	}
+}
+
 func TestDynamoReceiptTransportPrejoinSnapshot(t *testing.T) {
 	t.Parallel()
 	raw := peerDecoderWire(t, raftpb.MsgSnap, 1, 2)
@@ -153,8 +179,13 @@ func TestTxnOwnerWireRequiresExactGroupAndMode(t *testing.T) {
 				require.Equal(t, want, packet)
 				require.Error(t, proto.Unmarshal(packet, new(raftpb.Message)))
 			}
-			tx := &GRPCTransport{protocol: src}
-			require.Equal(t, packet, tx.frameSnapshotHeader(raw))
+			if kind == raftpb.MsgSnap {
+				tx := &GRPCTransport{protocol: src}
+				msg.Snapshot.Data = []byte("payload")
+				header, err := tx.snapshotMessageHeader(msg)
+				require.NoError(t, err)
+				require.Equal(t, packet, header)
+			}
 			for target := byte(0); target <= 3; target++ {
 				for _, group := range []uint64{7, 8} {
 					rx := &GRPCTransport{protocol: mk(target, group)}

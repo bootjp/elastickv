@@ -108,13 +108,6 @@ func marshalRaftMessage(p groupProtocol, msg *raftpb.Message) ([]byte, error) {
 	return raw, errors.WithStack(err)
 }
 
-func (t *GRPCTransport) frameSnapshotHeader(header []byte) []byte {
-	if t.protocol.version() == 0 {
-		return header
-	}
-	return append(t.protocol.header(len(header)), header...)
-}
-
 // Peer-session routing validates the group and a known wire version.
 // The transport additionally enforces exact equality with the disk mode.
 func unframeFeatureMessage(group uint64, data []byte) ([]byte, byte, error) {

@@ -126,6 +126,31 @@ func TestTxnOwnerRejectedCleanupDoesNotFreeOtherLocks(t *testing.T) {
 	}
 }
 
+func TestTxnOwnerDecisionMutations(t *testing.T) {
+	t.Parallel()
+
+	primary := []byte("primary")
+	for _, owner := range []txnOwner{{}, {1, 2, 3}} {
+		meta := TxnMeta{PrimaryKey: primary, Owner: owner}
+		slot := meta.decisionSlot(10)
+		commit := slot.commitMutation(20)
+		rollback := slot.rollbackMutation()
+
+		require.Equal(t, store.OpTypePut, commit.Op)
+		require.Equal(t, store.OpTypePut, rollback.Op)
+		require.Equal(t, txnCommitKey(primary, 10), commit.Key)
+		require.Equal(t, txnRollbackKey(primary, 10), rollback.Key)
+		require.Equal(t, txnrecord.WithOwner(encodeTxnCommitRecord(20), owner), commit.Value)
+		require.Equal(t, txnrecord.WithOwner(encodeTxnRollbackRecord(), owner), rollback.Value)
+
+		ts, err := slot.decode(commit.Value, true)
+		require.NoError(t, err)
+		require.Equal(t, uint64(20), ts)
+		_, err = slot.decode(rollback.Value, false)
+		require.NoError(t, err)
+	}
+}
+
 func TestTxnOwnerTerminalIsolation(t *testing.T) {
 	t.Parallel()
 	for _, phase := range []pb.Phase{pb.Phase_COMMIT, pb.Phase_ABORT} {

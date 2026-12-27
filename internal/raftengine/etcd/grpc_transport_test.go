@@ -60,9 +60,9 @@ func TestSnapshotRejectsLearnerHeaderBeforeReceiveSlotAndSpool(t *testing.T) {
 		Participation: mvccPeerParticipation{From: f.request.Participation}, Payload: [32]byte{1},
 	})
 	require.NoError(t, err)
-	header, err := snapshotMessageHeader(wire)
-	require.NoError(t, err)
 	transport := NewGRPCTransport(nil)
+	header, err := transport.snapshotMessageHeader(wire)
+	require.NoError(t, err)
 	spoolDir := t.TempDir()
 	transport.SetSpoolDir(spoolDir)
 	transport.SetFSMSnapDir(t.TempDir())
@@ -113,13 +113,23 @@ func TestSplitSnapshotMessageReusesClonedPayload(t *testing.T) {
 		},
 	}
 
-	header, payload, err := splitSnapshotMessage(msg)
+	transport := &GRPCTransport{}
+	header, payload, err := transport.splitSnapshotMessage(msg)
 	require.NoError(t, err)
 	require.NotEmpty(t, header)
 	require.Equal(t, []byte("snapshot"), payload)
 
 	payload[0] = 'S'
 	require.Equal(t, byte('S'), msg.Snapshot.Data[0])
+}
+
+func TestSplitSnapshotMessageRejectsMissingSnapshot(t *testing.T) {
+	t.Parallel()
+	transport := &GRPCTransport{}
+	header, payload, err := transport.splitSnapshotMessage(raftpb.Message{})
+	require.ErrorIs(t, err, errSnapshotMessageNil)
+	require.Nil(t, header)
+	require.Nil(t, payload)
 }
 
 func TestNewSnapshotSpoolUsesConfiguredDir(t *testing.T) {

@@ -29,6 +29,22 @@ func (s txnDecisionSlot) key(commit bool) []byte {
 	return txnRollbackKey(s.primary, s.start)
 }
 
+func (s txnDecisionSlot) commitMutation(commitTS uint64) *store.KVPairMutation {
+	return &store.KVPairMutation{
+		Op:    store.OpTypePut,
+		Key:   s.key(true),
+		Value: txnrecord.WithOwner(encodeTxnCommitRecord(commitTS), s.owner),
+	}
+}
+
+func (s txnDecisionSlot) rollbackMutation() *store.KVPairMutation {
+	return &store.KVPairMutation{
+		Op:    store.OpTypePut,
+		Key:   s.key(false),
+		Value: txnrecord.WithOwner(encodeTxnRollbackRecord(), s.owner),
+	}
+}
+
 func (s txnDecisionSlot) decode(data []byte, commit bool) (uint64, error) {
 	ts, owner, ok := txnrecord.Decision(data, commit)
 	if !ok || owner != s.owner || (commit && ts <= s.start) {
