@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -41,6 +42,9 @@ func TestComputeDataFlags(t *testing.T) {
 	require.ErrorContains(t, validate(args...), "--storageOnly")
 	full := append([]string{"--storageOnly"}, args...)
 	require.NoError(t, validate(full...))
+	require.Error(t, validate("--storageOnly", "--computeRedisWrites"))
+	require.Error(t, validate(append(args, "--computeRedisWrites")...))
+	require.NoError(t, validate(append(full, "--computeRedisWrites")...))
 	for i := range args {
 		partial := append([]string{"--storageOnly"}, args[:i]...)
 		partial = append(partial, args[i+1:]...)
@@ -94,6 +98,11 @@ func TestStorageOnlyComputeEndpoint(t *testing.T) {
 	require.Eventually(t, func() bool { return get(key) == "$5\r\nvalue\r\n" }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	require.Equal(t, "$-1\r\n", get([]byte("cache:none")))
 	require.Contains(t, get([]byte("else:key")), "-NOPERM")
+	writer := adapter.RedisComputeClient{Read: client, Write: pb.NewComputeWriteClient(conn)}
+	result, closeSession := writer.Command(t.Context(), [][]byte{[]byte("DEL"), key})
+	require.False(t, closeSession)
+	require.Contains(t, string(result), "-ERR incompatible storage endpoint")
+	require.Equal(t, "$5\r\nvalue\r\n", get(key))
 
 	// No public KV or privileged method can be reached with this channel.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -127,6 +136,42 @@ func TestStorageOnlyComputeEndpoint(t *testing.T) {
 	again, err := lc.Listen(t.Context(), "tcp", addr)
 	require.NoError(t, err)
 	require.NoError(t, again.Close())
+}
+
+func TestStorageOnlyComputeWriter(t *testing.T) {
+	t.Parallel()
+	ca := testutil.NewComputeCA(t)
+	node, addr := computeTestAddresses(t)
+	base := t.TempDir()
+	args := []string{"--storageOnly", "--computeRedisWrites", "--raftBootstrap", "--raftId=n1", "--address=" + node,
+		"--raftDataDir=" + filepath.Join(base, "db"), "--metricsAddress="}
+	process, exited, _ := startServerTestProcess(t, base, append(args, computeArgs(t, ca, addr)...)...)
+	conn := dialComputeTest(t, ca, addr, "compute.example")
+	client := adapter.RedisComputeClient{Read: pb.NewComputeReadClient(conn), Write: pb.NewComputeWriteClient(conn)}
+	key := []byte("cache:counter")
+	var result []byte
+	var closeSession bool
+	require.Eventually(t, func() bool {
+		result, closeSession = client.Command(t.Context(), [][]byte{[]byte("SET"), key, []byte("41")})
+		return closeSession || !strings.HasPrefix(string(result), "-TRYAGAIN")
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	require.Equal(t, "+OK\r\n", string(result))
+	require.False(t, closeSession)
+	for _, tc := range []struct{ cmd, want string }{{"INCR", ":42\r\n"}, {"GET", "$2\r\n42\r\n"}, {"GETDEL", "$2\r\n42\r\n"}, {"GET", "$-1\r\n"}} {
+		result, closeSession = client.Command(t.Context(), [][]byte{[]byte(tc.cmd), key})
+		require.Equal(t, tc.want, string(result), tc.cmd)
+		require.False(t, closeSession)
+	}
+	result, closeSession = client.Command(t.Context(), [][]byte{[]byte("INCR"), []byte("else:key")})
+	require.Contains(t, string(result), "-NOPERM")
+	require.False(t, closeSession)
+	require.NoError(t, process.Signal(syscall.SIGTERM))
+	select {
+	case err := <-exited:
+		require.NoError(t, err)
+	case <-time.After(bootstrapE2EWaitTimeout):
+		t.Fatal("storage failed to drain")
+	}
 }
 
 func TestComputeReadyRechecksGate(t *testing.T) {

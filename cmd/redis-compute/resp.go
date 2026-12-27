@@ -11,7 +11,6 @@ import (
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal"
-	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
 )
 
@@ -22,7 +21,7 @@ const (
 	maxPayload   = adapter.ComputeMaxKeyBytes + 128
 )
 
-func serveClient(ctx context.Context, raw net.Conn, cfg *tls.Config, client pb.ComputeReadClient) {
+func serveClient(ctx context.Context, raw net.Conn, cfg *tls.Config, client adapter.RedisComputeClient) {
 	handshake, cancel := context.WithTimeout(ctx, adapter.ComputeTimeout)
 	conn, err := internal.AcceptComputeTLS(handshake, raw, cfg)
 	cancel()
@@ -31,11 +30,15 @@ func serveClient(ctx context.Context, raw net.Conn, cfg *tls.Config, client pb.C
 	}
 	defer conn.Close()
 	input := bufio.NewReader(conn)
+	limit := maxPayload
+	if client.Write != nil {
+		limit += adapter.ComputeMaxValueBytes
+	}
 	for ctx.Err() == nil {
 		if conn.SetReadDeadline(time.Now().Add(idleTimeout)) != nil {
 			return
 		}
-		args, err := readCommand(input)
+		args, err := readCommand(input, limit)
 		if conn.SetWriteDeadline(time.Now().Add(writeTimeout)) != nil {
 			return
 		}
@@ -46,7 +49,8 @@ func serveClient(ctx context.Context, raw net.Conn, cfg *tls.Config, client pb.C
 			return
 		}
 		// Serialize per connection so pipelined commands retain their order.
-		if _, err := conn.Write(adapter.RedisComputeCommand(ctx, client, args)); err != nil {
+		reply, closeSession := client.Command(ctx, args)
+		if _, err := conn.Write(reply); err != nil || closeSession {
 			return
 		}
 	}
@@ -56,13 +60,12 @@ var errInvalidFrame = errors.New("invalid RESP2 frame")
 
 // Only arrays of bulk strings are accepted. Limit the entire command and
 // check each length before allocating or waiting for the payload.
-func readCommand(r *bufio.Reader) ([][]byte, error) {
+func readCommand(r *bufio.Reader, remaining int) ([][]byte, error) {
 	count, err := readLength(r, '*', maxArguments)
 	if err != nil {
 		return nil, err
 	}
 	args := make([][]byte, 0, count)
-	remaining := maxPayload
 	for range count {
 		n, err := readLength(r, '$', remaining)
 		if err != nil {
@@ -93,9 +96,9 @@ func readLength(r *bufio.Reader, prefix byte, limit int) (int, error) {
 	if len(line) < minLength || line[0] != prefix || line[len(line)-2] != '\r' {
 		return 0, errInvalidFrame
 	}
-	const lengthBits = 16
+	const lengthBits = 32
 	n, err := strconv.ParseUint(string(line[1:len(line)-2]), 10, lengthBits)
-	if err != nil || int(n) > limit {
+	if err != nil || limit < 0 || n > uint64(limit) {
 		return 0, errInvalidFrame
 	}
 	return int(n), nil

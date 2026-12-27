@@ -82,10 +82,13 @@ Omit the four protocol addresses, their Raft proxy maps,
 `--sqsPublicEndpoint` and `--filesystemMount`. Nonempty values conflict
 with this mode, including explicitly supplied default addresses.
 Keep any required `--sqsFifoPartitionMap` and S3 blob peer settings.
-For a read-only Redis workload, run [Redis compute](docs/redis_compute.md)
-on a separate host. It accepts RESP2 `GET` over mutual TLS and uses a
-dedicated storage data port. Other Redis commands and protocol clients
-that rely on leader forwarding still require combined nodes.
+Run [Redis compute](docs/redis_compute.md) on a separate host for RESP2
+`GET` over mutual TLS. To enable single-key `SET`, `SETNX`, `SETEX`, `DEL`,
+`GETDEL` and `INCR`, grant a dedicated writer identity
+`--computeRedisWrites` on storage and set `--enableWrites` on compute.
+Review the expiry restrictions and unknown write outcomes before enabling
+this mode. Other commands and clients that rely on leader forwarding
+still require combined nodes.
 To switch back, drain traffic and restart without `--storageOnly` using
 the original listener settings and the same node ID and data directory.
 

@@ -10,16 +10,21 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/testutil"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/redcon"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 	"pgregory.net/rapid"
 )
 
@@ -30,14 +35,14 @@ func TestRESPFrameBoundaries(t *testing.T) {
 		"*1000\r\n", "*1\r\n$99999999999999\r\n", "*1\r\n$5\r\nGET\r\n", "*1\r\n$3\r\nGET\n\n",
 		"*1\r\n$9999\r\n", "*1\r\n$Q\r\n", "*2\r\n$3\r\nGET\r\n+key\r\n",
 	} {
-		_, err := readCommand(bufio.NewReader(strings.NewReader(bad)))
+		_, err := readCommand(bufio.NewReader(strings.NewReader(bad)), maxPayload)
 		require.Error(t, err, bad)
 	}
 	stream := bufio.NewReader(strings.NewReader("*2\r\n$3\r\nget\r\n$4\r\n\x00\xff\r\n\r\n*2\r\n$3\r\nget\r\n$0\r\n\r\n"))
-	args, err := readCommand(stream)
+	args, err := readCommand(stream, maxPayload)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("get"), {0, 255, 13, 10}}, args)
-	args, err = readCommand(stream)
+	args, err = readCommand(stream, maxPayload)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("get"), {}}, args)
 }
@@ -62,14 +67,14 @@ func TestRESPFramePipeline(t *testing.T) {
 		wire = redcon.AppendBulk(wire, make([]byte, maxPayload-first+1))
 		reader := bufio.NewReaderSize(bytes.NewReader(wire), 32)
 		for _, want := range commands {
-			got, err := readCommand(reader)
+			got, err := readCommand(reader, maxPayload)
 			require.NoError(t, err)
 			require.Len(t, got, len(want))
 			for i := range want {
 				require.True(t, bytes.Equal(want[i], got[i]))
 			}
 		}
-		_, err := readCommand(reader)
+		_, err := readCommand(reader, maxPayload)
 		require.ErrorIs(t, err, errInvalidFrame)
 	})
 }
@@ -82,7 +87,7 @@ func (testStorage) Project(_ context.Context, req *pb.ComputeReadRequest) (*pb.C
 	return &pb.ComputeReadResponse{Version: req.Version, UnixMillis: 1000, Results: []*pb.ComputeResult{{}, {Found: true, Values: [][]byte{req.Owner}}}}, nil
 }
 
-func serveTestStorage(t *testing.T, ca *testutil.ComputeCA, addr string) (string, func()) {
+func serveTestStorage(t *testing.T, ca *testutil.ComputeCA, addr string, writers ...pb.ComputeWriteServer) (string, func()) {
 	t.Helper()
 	var lc net.ListenConfig
 	listener, err := lc.Listen(t.Context(), "tcp", addr)
@@ -92,6 +97,9 @@ func serveTestStorage(t *testing.T, ca *testutil.ComputeCA, addr string) (string
 	require.NoError(t, err)
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)))
 	pb.RegisterComputeReadServer(srv, testStorage{})
+	for _, writer := range writers {
+		pb.RegisterComputeWriteServer(srv, writer)
+	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener); close(done) }()
 	stop := func() { srv.Stop(); require.NoError(t, <-done) }
@@ -140,18 +148,7 @@ func TestComputeProcessBoundary(t *testing.T) {
 	t.Parallel()
 	backend := testutil.NewComputeCA(t)
 	storage, stopStorage := serveTestStorage(t, backend, "127.0.0.1:0")
-	computeCert, computeKey := backend.Issue(t, "compute.example", x509.ExtKeyUsageClientAuth)
-	frontend := testutil.NewComputeCA(t)
-	serverCert, serverKey := frontend.Issue(t, "redis.example", x509.ExtKeyUsageServerAuth)
-	clientCert, clientKey := frontend.Issue(t, "app.example", x509.ExtKeyUsageClientAuth)
-	files := internal.ComputeTLSFiles{CA: frontend.Path, Cert: clientCert, Key: clientKey}
-	temp := testutil.Listen(t)
-	addr := temp.Addr().String()
-	require.NoError(t, temp.Close())
-	args := []string{"--listen=" + addr, "--storageAddress=" + storage, "--storageCA=" + backend.Path,
-		"--computeTLSCert=" + computeCert, "--computeTLSKey=" + computeKey,
-		"--redisTLSCert=" + serverCert, "--redisTLSKey=" + serverKey,
-		"--redisClientCA=" + frontend.Path, "--redisClientName=app.example"}
+	addr, files, args := testComputeOptions(t, backend, storage)
 	stopCompute := runTestCompute(t, args)
 	conn := dialTestRedis(t, addr, files)
 	const get = "*2\r\n$3\r\nGET\r\n$7\r\ncache:k\r\n"
@@ -210,4 +207,84 @@ func TestComputeRejectsMissingOptions(t *testing.T) {
 	for _, args := range [][]string{nil, {"--storageAddress=127.0.0.1:50051"}, {"--storageAddress=dns:///bad"}, {"--raftId=n1"}} {
 		require.Error(t, run(t.Context(), args))
 	}
+}
+
+func testComputeOptions(t *testing.T, backend *testutil.ComputeCA, storage string) (string, internal.ComputeTLSFiles, []string) {
+	t.Helper()
+	computeCert, computeKey := backend.Issue(t, "compute.example", x509.ExtKeyUsageClientAuth)
+	frontend := testutil.NewComputeCA(t)
+	serverCert, serverKey := frontend.Issue(t, "redis.example", x509.ExtKeyUsageServerAuth)
+	clientCert, clientKey := frontend.Issue(t, "app.example", x509.ExtKeyUsageClientAuth)
+	files := internal.ComputeTLSFiles{CA: frontend.Path, Cert: clientCert, Key: clientKey}
+	temp := testutil.Listen(t)
+	addr := temp.Addr().String()
+	require.NoError(t, temp.Close())
+	args := []string{"--listen=" + addr, "--storageAddress=" + storage, "--storageCA=" + backend.Path,
+		"--computeTLSCert=" + computeCert, "--computeTLSKey=" + computeKey,
+		"--redisTLSCert=" + serverCert, "--redisTLSKey=" + serverKey,
+		"--redisClientCA=" + frontend.Path, "--redisClientName=app.example"}
+	return addr, files, args
+}
+
+type lostWriteStatus struct {
+	pb.UnimplementedComputeWriteServer
+	decisions atomic.Int32
+}
+
+func (s *lostWriteStatus) Mutate(stream pb.ComputeWrite_MutateServer) error {
+	req, err := stream.Recv()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	data, err := (testStorage{}).Project(stream.Context(), req.GetProject())
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(&pb.ComputeWriteResponse{Frame: &pb.ComputeWriteResponse_Projection{Projection: data}}); err != nil {
+		return errors.WithStack(err)
+	}
+	frame, err := stream.Recv()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if frame.GetDecision().GetKind() != pb.ComputeDecision_REPLACE {
+		return errors.New("expected a replacement")
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		return errors.New("expected a half-close")
+	}
+	s.decisions.Add(1)
+	if err := stream.Send(&pb.ComputeWriteResponse{Frame: &pb.ComputeWriteResponse_Outcome_{Outcome: pb.ComputeWriteResponse_COMMITTED}}); err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(status.Error(codes.Unavailable, "internal storage detail"))
+}
+
+func TestComputeWriteSession(t *testing.T) {
+	t.Parallel()
+	backend := testutil.NewComputeCA(t)
+	writer := &lostWriteStatus{}
+	storage, _ := serveTestStorage(t, backend, "127.0.0.1:0", writer)
+	addr, files, args := testComputeOptions(t, backend, storage)
+	args = append(args, "--enableWrites")
+	var opts options
+	require.NoError(t, opts.parse(args))
+	runTestCompute(t, args)
+	conn := dialTestRedis(t, addr, files)
+	wire := redcon.AppendArray(nil, 3)
+	for _, part := range [][]byte{[]byte("SET"), []byte("cache:k"), bytes.Repeat([]byte{0xff}, adapter.ComputeMaxValueBytes)} {
+		wire = redcon.AppendBulk(wire, part)
+	}
+	_, err := readCommand(bufio.NewReader(bytes.NewReader(wire)), maxPayload)
+	require.ErrorIs(t, err, errInvalidFrame, "the read-only frame limit stays unchanged")
+	_, err = conn.Write(append(wire, wire...))
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+	reply, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(reply, "-UNKNOWN "), reply)
+	require.NotContains(t, reply, "internal storage detail")
+	_, err = reader.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+	require.EqualValues(t, 1, writer.decisions.Load())
 }

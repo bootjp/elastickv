@@ -1,11 +1,13 @@
-# Run Redis GET on a separate compute host
+# Run Redis on a separate compute host
 
-This pilot serves one RESP2 command, `GET key`. The client connects to
-`redis-compute`, which sends a single read request to the dedicated data
-port of one storage-only node. Compute interprets the resulting records.
-The node resolves shard placement, reads the applied snapshot and supplies
-the leader's expiry time. Compute has no data directory, Raft membership
-or fallback store. A replacement host needs only configuration and keys.
+The default endpoint serves RESP2 `GET key`. A separate grant enables
+[single-key writes](#enable-single-key-writes). The client connects to
+`redis-compute`, which interprets commands and returns Redis replies. The
+storage-only node behind its dedicated data port resolves shard placement,
+pins the snapshot and supplies the leader's time. Each GET uses one unary
+RPC. Each write uses one bidirectional stream for its read, decision and
+receipt. Compute has no data directory, Raft membership or fallback store.
+A replacement host needs only configuration and keys.
 
 ## Before deployment
 
@@ -29,7 +31,7 @@ or fallback store. A replacement host needs only configuration and keys.
   authentication usage. All clients admitted by one compute listener
   share its one storage grant. Rotate certificates by restarting processes.
 - Use a client that sends RESP2 arrays of bulk strings without a preliminary
-  handshake. The endpoint rejects `HELLO`, `AUTH`, `SELECT`, `PING`, writes,
+  handshake. The endpoint rejects `HELLO`, `AUTH`, `SELECT`, `PING`,
   scans and transactions. Authenticate at the TLS layer. Keep clients
   requiring additional commands on the combined deployment.
 
@@ -86,16 +88,68 @@ expiry, or `WRONGTYPE` for a live non-string. The example connection
 closes after the idle timeout. Use a known live key to check readiness.
 Compute can accept connections while storage is unavailable.
 
+## Enable single-key writes
+
+Upgrade the entire storage cluster first. Use the two startup commands
+above with a **dedicated writer identity** and a separate trust domain for
+writer clients. For example, set `--computeClientName writer.example`
+and supply the matching certificate on compute. Keep the read pool on a
+different storage listener with its own identity. A writer certificate
+authorizes writes to the whole configured prefix, including legacy bare
+keys. Restrict network access to the writer pool.
+
+| Storage flag | Compute flag | Behavior |
+| --- | --- | --- |
+| Omitted | Omitted | Read-only GET |
+| Omitted | `--enableWrites` | Storage rejects the write RPC before any change |
+| `--computeRedisWrites` | Omitted | RESP2 serves GET only, but the storage identity can write directly |
+| `--computeRedisWrites` | `--enableWrites` | GET and the commands below |
+
+Use one logical key in the reserved prefix per command. Compute evaluates
+conditions and returns the same RESP2 success, integer, old value, null
+and type errors as the combined command handlers within these limits.
+
+- `SET key value [NX | XX] [GET] [EX seconds | PX milliseconds]`,
+  `SETNX key value` and `SETEX key seconds value` support binary values.
+  An unconditional replacement removes any prior expiry unless a new
+  one is supplied.
+- `INCR key` preserves a live deadline. `GETDEL key` returns the old
+  string or null. `DEL key` can also remove a collection. Replacement
+  and deletion clear old representations atomically.
+- A successful `SET XX` or `SET GET` on a live expiring key must set
+  a deadline no later than its existing deadline. Compute returns
+  `ERR conditional write cannot extend or remove an active expiry` if
+  this would be violated. This prevents a delayed commit from bringing
+  back an expired key. Use combined mode for that operation.
+- The whole read set and update must resolve to one Raft group, including
+  legacy fallback routes and empty scan ranges. Storage refuses a write
+  that spans groups. On an unversioned catalog the transaction format
+  must already be activated on the group. A new cluster may need time
+  for activation. Keep workloads requiring these unavailable operations
+  on combined nodes.
+
+For a writer smoke test, use a fresh disposable key in the reserved
+prefix. With the same TLS options as above, send the following frames
+instead of the GET example.
+
+```sh
+printf '*3\r\n$3\r\nSET\r\n$11\r\ncache:probe\r\n$1\r\n7\r\n*2\r\n$6\r\nGETDEL\r\n$11\r\ncache:probe\r\n'
+```
+
+Expect `+OK` followed by a one-byte bulk string containing `7`.
+
 ## Limits and recovery
 
 | Resource | Pilot limit |
 | --- | --- |
 | Pending handshakes | 16 per listener, 4 per IPv4 address or IPv6 /64 |
 | Compute clients | 64 authenticated connections, one command at a time per connection |
-| Frame | 16 arguments, 4,224 payload bytes, 4,096 bytes per key |
-| Data listener | 32 authenticated connections, 8 streams per connection, 32 concurrent reads |
+| Frame | 16 arguments, 4,096 bytes per key, 4,224 total payload bytes by default or 69,760 with writes enabled |
+| New string | 65,536 bytes, including binary data |
+| Collection cleanup | 1,024 scanned collection rows and 512 KiB of their keys |
+| Data listener | 32 authenticated connections, 8 streams per connection, 32 concurrent reads and 16 concurrent writes |
 | Protobuf messages | 128 KiB request, 4 MiB response including encoding |
-| Storage reads | 4 MiB total per GET across all probes, pages and peers |
+| Storage reads | 4 MiB per operation across all probes, cleanup, pages and peers |
 | Time | 5 seconds per handshake or RPC, 60 seconds idle |
 | Metadata | Up to 1,024 necessary delta values per collection |
 
@@ -128,6 +182,26 @@ A later GET can use a newer snapshot. `NOPERM` indicates an unauthorized
 namespace. `ERR` includes incompatible storage versions, unsupported
 commands and reads outside the size limits. An invalid frame closes the
 connection. Only a null bulk reply indicates absence or expiry.
+
+A write gets one snapshot and at most one dispatch. The server never
+replays a decision. Pipelined commands execute in order. Handle failures
+before turning on client retries.
+
+- `TRYAGAIN write not applied` means storage did not commit this attempt.
+  A new operation can see newer data. Back off before another attempt.
+  Conflicting updates, a changed read boundary, expired decisions or a
+  changed catalog can cause this result even with a single client.
+- `UNKNOWN` means a write may have committed. Compute closes the session
+  without executing further buffered commands. A lost connection with
+  no reply also leaves the outcome uncertain. Reconcile outstanding
+  operations before taking further action. Never replay `INCR` or
+  `GETDEL` blindly.
+- `NOPERM` and explicit limit and compatibility errors leave the data
+  unchanged. A large collection is never partially removed.
+
+To revoke writes, drain writer sessions and reconcile uncertain outcomes.
+Remove `--enableWrites` and restart storage without `--computeRedisWrites`
+to revoke the grant and retain GET.
 
 To replace compute, start another instance with a client certificate for
 the configured data identity, redirect clients, then drain or disconnect

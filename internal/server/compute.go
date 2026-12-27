@@ -22,6 +22,7 @@ import (
 
 type computeFlags struct {
 	address, clientName, prefix string
+	writes                      bool
 	files                       internal.ComputeTLSFiles
 	resolved                    *computeConfig
 }
@@ -30,14 +31,16 @@ type computeConfig struct {
 	address string
 	tls     *tls.Config
 	policy  adapter.ComputeReadPolicy
+	writes  bool
 }
 
 func (f *computeFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&f.address, "computeAddress", "", "Dedicated compute read gRPC host:port (storageOnly, disabled by default)")
+	fs.StringVar(&f.address, "computeAddress", "", "Dedicated compute data gRPC host:port (storageOnly, disabled by default)")
 	fs.StringVar(&f.files.Cert, "computeTLSCert", "", "Storage data listener TLS certificate file")
 	fs.StringVar(&f.files.Key, "computeTLSKey", "", "Storage data listener TLS private key file")
 	fs.StringVar(&f.files.CA, "computeClientCA", "", "Dedicated compute client CA file")
 	fs.StringVar(&f.clientName, "computeClientName", "", "Allowed compute certificate DNS SAN")
+	fs.BoolVar(&f.writes, "computeRedisWrites", false, "Grant single-key writes to the compute listener identity and Redis prefix")
 	fs.StringVar(&f.prefix, "computeRedisPrefix", "", "Reserved Redis key prefix including legacy bare strings (e.g. cache:)")
 }
 
@@ -65,7 +68,7 @@ func (f *computeFlags) resolve(storageOnly bool) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	f.resolved = &computeConfig{address: f.address, tls: cfg, policy: policy}
+	f.resolved = &computeConfig{address: f.address, tls: cfg, policy: policy, writes: f.writes}
 	return nil
 }
 
@@ -100,8 +103,13 @@ func (r *runtimeServerRunner) prepareComputeListener() error {
 		grpc.WaitForHandlers(true),
 		grpc.UnaryInterceptor(computeReady(r.publicKVGate)),
 	)
+	admission := clusterbootstrap.BootstrapRequestAdmissionForCoordinator(r.coordinate)
 	pb.RegisterComputeReadServer(r.computeServer, adapter.NewComputeReadServer(
-		r.compute.policy, r.shardStore, r.coordinate, r.readTracker, clusterbootstrap.BootstrapRequestAdmissionForCoordinator(r.coordinate)))
+		r.compute.policy, r.shardStore, r.coordinate, r.readTracker, admission))
+	if r.compute.writes {
+		pb.RegisterComputeWriteServer(r.computeServer, adapter.NewComputeWriteServer(
+			r.compute.policy, r.shardStore, r.coordinate, r.readTracker, admission, r.publicKVGate.Blocked))
+	}
 	return nil
 }
 
