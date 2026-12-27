@@ -98,8 +98,21 @@ func TestV4RedisSnapshotProgress(t *testing.T) {
 		rt, engine := newV4SnapshotTarget(t)
 		required := engine.Status().AppliedIndex
 		engine.rejectFence = true
-		require.ErrorContains(t, waitV4RedisSnapshot(t.Context(), rt), "rejected on apply")
+		err := waitV4RedisSnapshot(t.Context(), rt)
+		require.ErrorContains(t, err, "rejected on apply")
+		require.ErrorContains(t, err, "required_index=10 applied_index=11 snapshot_index=10")
 		require.Equal(t, required, engine.Status().LastSnapshotIndex)
+		require.Len(t, engine.proposals, 1)
+	})
+	t.Run("canceled proposal with live contexts", func(t *testing.T) {
+		rt, engine := newV4SnapshotTarget(t)
+		engine.proposalErr = context.Canceled
+		err := waitV4RedisSnapshot(t.Context(), rt)
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorContains(t, err, "propose snapshot progress")
+		require.ErrorContains(t, err, "required_index=10 applied_index=10 snapshot_index=9")
+		require.ErrorContains(t, err, "term=1 progress_attempts=1 elapsed=")
+		require.ErrorContains(t, err, "parent_err=<nil> wait_err=<nil>")
 		require.Len(t, engine.proposals, 1)
 	})
 	t.Run("proposal failure releases admission", func(t *testing.T) {
@@ -117,7 +130,10 @@ func TestV4RedisSnapshotProgress(t *testing.T) {
 		rt, engine := newV4SnapshotTarget(t)
 		ctx, cancel := context.WithDeadline(t.Context(), time.Time{})
 		defer cancel()
-		require.ErrorIs(t, waitV4RedisSnapshot(ctx, rt), context.DeadlineExceeded)
+		err := waitV4RedisSnapshot(ctx, rt)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "progress_attempts=0")
+		require.ErrorContains(t, err, "parent_err=context deadline exceeded wait_err=context deadline exceeded")
 		require.Empty(t, engine.proposals)
 	})
 	t.Run("missing identity despite completed snapshot", func(t *testing.T) {

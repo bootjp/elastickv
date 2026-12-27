@@ -929,26 +929,37 @@ func snapshotV4RedisWrites(t *testing.T, ctx context.Context, remoteTarget *clus
 	require.NoError(t, waitV4RedisSnapshot(ctx, remoteTarget), "snapshot includes Redis writes before restart")
 }
 
-func waitV4RedisSnapshot(ctx context.Context, target *clusterbootstrap.GroupRuntime) error {
+func waitV4RedisSnapshot(parent context.Context, target *clusterbootstrap.GroupRuntime) error {
 	// Progress entries advance AppliedIndex too. Only the writes before this
 	// wait must be in the snapshot used for restart.
 	required := target.Engine.Status().AppliedIndex
-	ctx, cancel := context.WithTimeout(ctx, enablementE2EWait)
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
 	defer cancel()
+	attempts := 0
+	// An admission can be canceled independently of either deadline. Capture
+	// both context errors before cleanup and preserve the proposal error.
+	failure := func(err error) error {
+		state := target.Engine.Status()
+		return errors.Wrapf(err,
+			"waiting for Redis snapshot required_index=%d applied_index=%d snapshot_index=%d term=%d progress_attempts=%d elapsed=%s parent_err=%v wait_err=%v",
+			required, state.AppliedIndex, state.LastSnapshotIndex, state.Term, attempts, time.Since(started), parent.Err(), ctx.Err())
+	}
 	if err := checkV4SnapshotMarkers(ctx, target.Store); err != nil {
-		return err
+		return failure(err)
 	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for target.Engine.Status().LastSnapshotIndex < required {
 		select {
 		case <-ctx.Done():
-			return errors.Wrapf(ctx.Err(), "waiting for snapshot at index %d", required)
+			return failure(ctx.Err())
 		case <-tick.C:
 		}
 		if target.Engine.Status().LastSnapshotIndex < required {
+			attempts++
 			if err := advanceV4RedisSnapshot(ctx, target); err != nil {
-				return err
+				return failure(err)
 			}
 		}
 	}
