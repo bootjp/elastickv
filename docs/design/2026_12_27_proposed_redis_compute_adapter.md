@@ -10,7 +10,8 @@ Deliver M2 of [compute and storage separation](2026_12_26_partial_compute_storag
 Move one Redis read path to a replaceable process. A storage-only cluster
 can serve this process with every public protocol listener closed. The
 pilot targets a reserved namespace of a Redis deployment. Combined mode,
-on-disk keys, peer RPCs, membership and timestamp issuance stay unchanged.
+on-disk keys, peer message schemas, ordinary unbudgeted RPCs, membership
+and timestamp issuance stay unchanged.
 
     RESP2 client -- mTLS --> redis-compute -- mTLS --> ComputeRead.Project
                                                         storageOnly node

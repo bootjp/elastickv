@@ -10,7 +10,7 @@ import (
 )
 
 func readRawPoint(ctx context.Context, conn grpc.ClientConnInterface, req *pb.RawGetRequest) (store.VersionedValue, error) {
-	resp, err := pb.NewRawKVClient(conn).RawGet(ctx, req)
+	resp, err := callRawRead(ctx, req, pb.NewRawKVClient(conn).RawGet)
 	if err != nil {
 		return store.VersionedValue{}, errors.WithStack(err)
 	}

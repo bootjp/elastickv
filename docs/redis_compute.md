@@ -9,6 +9,10 @@ or fallback store. A replacement host needs only configuration and keys.
 
 ## Before deployment
 
+- Upgrade every storage node before enabling the compute port. Forwarded
+  reads use gRPC metadata to account for bytes read on the leader. An
+  older peer can read the data without applying the limit. The caller
+  rejects a response that lacks the required usage information.
 - Reserve a prefix such as `cache:` exclusively for Redis. The prefix must
   be 1–64 ASCII letters, digits, underscores or hyphens followed by one
   colon. The rest of a key can be binary. The grant includes **bare RawKV
@@ -90,8 +94,16 @@ Compute can accept connections while storage is unavailable.
 | Frame | 16 arguments, 4,224 payload bytes, 4,096 bytes per key |
 | Data listener | 32 connections, 8 streams per connection, 32 concurrent reads |
 | Protobuf messages | 128 KiB request, 4 MiB response including encoding |
+| Storage reads | 4 MiB total per GET across all probes, pages and peers |
 | Time | 5 seconds per handshake or RPC, 60 seconds idle |
 | Metadata | Up to 1,024 necessary delta values per collection |
+
+Storage counts scan keys, stored values with their envelopes, expansion
+during decompression and any rows discarded while resolving types. This
+includes migration records and cold generation verification. A small
+reply can therefore exceed the read limit. An ordinary read can warm
+the verification cache. The limit measures logical bytes read and does
+not include engine caches, allocator overhead or transient copies.
 
 List detection stops at the first matching metadata record or delta.
 When an old list delta prefix overlaps other lists' metadata, storage

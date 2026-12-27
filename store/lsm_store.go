@@ -1323,7 +1323,7 @@ func (s *pebbleStore) getAtWithVersion(ctx context.Context, key []byte, ts uint6
 		}
 		return nil, ErrKeyNotFound
 	}
-	return s.readVisibleRecord(iter, key, seekKey, ts, version)
+	return s.readVisibleRecord(iter, key, seekKey, ts, version, ReadBudgetFromContext(ctx))
 }
 
 // readVisibleVersion examines the iterator's current entry and
@@ -1339,20 +1339,19 @@ func (s *pebbleStore) getAtWithVersion(ctx context.Context, key []byte, ts uint6
 // values, in which case the visibility checks below are operating
 // on authenticated bytes.
 func (s *pebbleStore) readVisibleVersion(iter *pebble.Iterator, key []byte, ts uint64) ([]byte, error) {
-	return s.readVisibleVersionAtSeek(iter, key, nil, ts)
+	return s.readVisibleRecord(iter, key, nil, ts, nil, nil)
 }
 
-func (s *pebbleStore) readVisibleVersionAtSeek(iter *pebble.Iterator, key, seekKey []byte, ts uint64) ([]byte, error) {
-	return s.readVisibleRecord(iter, key, seekKey, ts, nil)
-}
-
-func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []byte, ts uint64, version *VersionedValue) ([]byte, error) {
+func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []byte, ts uint64, version *VersionedValue, budget *ReadByteBudget) ([]byte, error) {
 	if !s.skipMetadataForward(iter) {
 		return nil, ErrKeyNotFound
 	}
 	k := iter.Key()
 	if !s.keys.matchesPointKey(k, key, seekKey) {
 		return nil, ErrKeyNotFound
+	}
+	if err := budget.reserveStoredValue(iter); err != nil {
+		return nil, err
 	}
 	sv, err := decodeValue(iter.Value())
 	if err != nil {
@@ -1372,7 +1371,7 @@ func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []by
 		_, version.TS = s.keys.decode(k)
 		version.ExpireAt = sv.ExpireAt
 	}
-	return finishAuthenticatedValue(plain, flag)
+	return finishValueWithinBudget(plain, flag, budget)
 }
 
 func (s *pebbleStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
@@ -1475,6 +1474,7 @@ func (s *pebbleStore) GetAtBatch(ctx context.Context, keys [][]byte, ts uint64) 
 }
 
 func (s *pebbleStore) getAtBatchWithIter(ctx context.Context, iter *pebble.Iterator, sortedKeys [][]byte, ts uint64) (map[string][]byte, error) {
+	budget := ReadBudgetFromContext(ctx)
 	values := make(map[string][]byte, len(sortedKeys))
 	var seekKey []byte
 	for _, key := range sortedKeys {
@@ -1491,7 +1491,7 @@ func (s *pebbleStore) getAtBatchWithIter(ctx context.Context, iter *pebble.Itera
 			}
 			continue
 		}
-		value, err := s.readVisibleVersionAtSeek(iter, key, seekKey, ts)
+		value, err := s.readVisibleRecord(iter, key, seekKey, ts, nil, budget)
 		if err != nil {
 			if errors.Is(err, ErrKeyNotFound) {
 				continue
@@ -1619,7 +1619,7 @@ func (s *pebbleStore) CommittedValueAt(ctx context.Context, key []byte, commitTS
 	return plain, true, nil
 }
 
-func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, ts uint64) (*KVPair, error) {
+func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, ts uint64, budget *ReadByteBudget) (*KVPair, error) {
 	valBytes := iter.Value()
 	sv, err := decodeValue(valBytes)
 	if err != nil {
@@ -1637,7 +1637,7 @@ func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, t
 		return nil, err
 	}
 	if !sv.Tombstone && (sv.ExpireAt == 0 || sv.ExpireAt > ts) {
-		value, finishErr := finishAuthenticatedValue(plain, flag)
+		value, finishErr := finishValueWithinBudget(plain, flag, budget)
 		if finishErr != nil {
 			return nil, finishErr
 		}

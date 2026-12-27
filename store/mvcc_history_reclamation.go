@@ -279,7 +279,7 @@ func (s *pebbleStore) verifyMVCCReclamationAnchor(reclaim MVCCHistoryReclamation
 		return errors.Join(errors.New("confirmed MVCC reclamation anchor is missing"), iter.Error())
 	}
 	ts, _ := s.keys.exactVersion(iter.Key(), reclaim.Key)
-	anchor, err := s.decodeExportedPebbleVersion(iter, reclaim.Key, ts, 0)
+	anchor, err := s.decodeExportedPebbleVersion(iter, reclaim.Key, ts, 0, nil)
 	if err != nil {
 		return err
 	}

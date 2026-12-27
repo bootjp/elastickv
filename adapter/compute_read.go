@@ -61,8 +61,11 @@ func (s *computeReadServer) Project(ctx context.Context, plan *pb.ComputeReadReq
 	if ctx.Err() != nil {
 		return nil, errors.WithStack(status.FromContextError(ctx.Err()).Err())
 	}
-	if errors.Is(err, errComputeLimit) {
+	if errors.IsAny(err, errComputeLimit, store.ErrReadBudgetExceeded) {
 		return nil, grpcStatusError(codes.OutOfRange, "compute read limit exceeded")
+	}
+	if errors.Is(err, kv.ErrReadBudgetUnsupported) {
+		return nil, grpcStatusError(codes.FailedPrecondition, "storage peer does not support bounded reads")
 	}
 	if err != nil {
 		return nil, grpcStatusError(codes.Unavailable, "storage read unavailable")
@@ -89,7 +92,7 @@ func (s *computeReadServer) project(ctx context.Context, plan *pb.ComputeReadReq
 	}
 	snapshot := computeSnapshot{request: request, read: timed.ReadSnapshot(), version: version}
 	reply := &pb.ComputeReadResponse{Version: plan.Version, UnixMillis: timed.Instant.UnixMilli()}
-	if err := snapshot.execute(ctx, plan, reply); err != nil {
+	if err := snapshot.execute(store.WithReadByteBudget(ctx, ComputeMaxReplyBytes), plan, reply); err != nil {
 		return nil, err
 	}
 	if err := timed.ValidateAllGroups(ctx); err != nil {

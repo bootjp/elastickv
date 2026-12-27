@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/testutil/grpctest"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -239,6 +241,52 @@ func TestComputeProjectionLimits(t *testing.T) {
 	require.Nil(t, reply)
 	require.Equal(t, codes.OutOfRange, status.Code(err))
 	require.Zero(t, server.tracker.Oldest())
+}
+
+func TestComputeBoundsDiscardedValues(t *testing.T) {
+	t.Parallel()
+	server, st, _ := computeFixture(t)
+	key := []byte("cache:budget")
+	// Both reads fit on their own. The HLL probe only returns presence,
+	// so the response-size check alone cannot enforce the read budget.
+	value := make([]byte, ComputeMaxReplyBytes/2+1)
+	require.NoError(t, st.PutAt(t.Context(), redisTTLKey(key), value, 1, 0))
+	require.NoError(t, st.PutAt(t.Context(), redisHLLKey(key), value, 2, 0))
+	reply, err := server.Project(t.Context(), redisGetPlan(key))
+	require.Nil(t, reply)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+	require.Zero(t, server.tracker.Oldest())
+}
+
+func TestComputeForwardedReadBudget(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	for _, key := range []string{"a", "b"} {
+		require.NoError(t, st.PutAt(t.Context(), []byte(key), []byte("abc"), 1, 0))
+	}
+	addr := grpctest.Serve(t, func(server *grpc.Server) {
+		pb.RegisterRawKVServer(server, NewGRPCServer(st, newLocalAdapterCoordinator(st)))
+	})
+	follower := kv.NewLeaderRoutedStore(st, &stubAdapterCoordinator{leaderSet: true, raftLeader: addr})
+	t.Cleanup(func() { require.NoError(t, follower.Close()) })
+	ctx := store.WithReadByteBudget(t.Context(), 10)
+	got, err := follower.GetAt(ctx, []byte("a"), 1)
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(got))
+	require.Equal(t, 7, store.ReadBudgetFromContext(ctx).Remaining())
+	rows, err := follower.ScanAt(ctx, []byte("a"), nil, 2, 1)
+	require.ErrorIs(t, err, store.ErrReadBudgetExceeded)
+	require.Empty(t, rows)
+	rows, err = follower.ScanAt(store.WithReadByteBudget(t.Context(), 8), []byte("a"), nil, 2, 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	got, err = follower.GetAt(store.WithReadByteBudget(t.Context(), 2), []byte("b"), 1)
+	require.ErrorIs(t, err, store.ErrReadBudgetExceeded)
+	require.Nil(t, got)
+	rows, err = follower.ScanAt(t.Context(), []byte("a"), nil, 2, 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
 }
 
 func TestComputeRejectsTruncatedDeltas(t *testing.T) {
