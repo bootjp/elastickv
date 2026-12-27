@@ -1189,6 +1189,10 @@ func (r *RedisServer) publishCluster(ctx context.Context, channel, message []byt
 }
 
 func (r *RedisServer) validateCmd(cmd redcon.Command) error {
+	return validateRedisArity(cmd)
+}
+
+func validateRedisArity(cmd redcon.Command) error {
 	name := strings.ToUpper(string(cmd.Args[0]))
 	expected, ok := argsLen[name]
 	if !ok {

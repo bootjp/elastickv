@@ -135,7 +135,7 @@ func (p redisProjection) getReply(ctx context.Context, key []byte) []byte {
 	if p.has(redisStrKey(key)) || p.has(key) || p.has(redisHLLKey(key)) {
 		return redcon.AppendNull(nil)
 	}
-	live, err := p.liveCollection(key, redisExpiryInstant(ctx))
+	live, _, err := p.liveCollection(key, redisExpiryInstant(ctx))
 	if err != nil {
 		return computeErrorReply(err)
 	}
@@ -189,12 +189,12 @@ func (p redisProjection) nonListExists(key []byte) (bool, error) {
 		p.has(store.StreamMetaKey(key)) || p.has(redisStreamKey(key)), nil
 }
 
-func (p redisProjection) liveCollection(key []byte, now time.Time) (bool, error) {
+func (p redisProjection) liveCollection(key []byte, now time.Time) (bool, *time.Time, error) {
 	list := p.has(store.ListMetaKey(key)) || p.has(store.ListMetaDeltaScanPrefix(key)) ||
 		p.has(store.LegacyListMetaDeltaScanPrefix(key))
 	if !list {
 		if exists, err := p.nonListExists(key); err != nil || !exists {
-			return false, err
+			return false, nil, err
 		}
 	}
 	ttl, inline, err := p.inlineExpiry(key, list)
@@ -202,9 +202,9 @@ func (p redisProjection) liveCollection(key []byte, now time.Time) (bool, error)
 		ttl, err = readLegacyTTLWith(key, p.lookup)
 	}
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return ttl == nil || ttl.After(now), nil
+	return ttl == nil || ttl.After(now), ttl, nil
 }
 
 // Keep the combined server's list-specific TTL rule and metadata precedence.

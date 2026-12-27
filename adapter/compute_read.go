@@ -21,6 +21,10 @@ type computeReadStore interface {
 
 type computeReadServer struct {
 	pb.UnimplementedComputeReadServer
+	computeAccess
+}
+
+type computeAccess struct {
 	policy    ComputeReadPolicy
 	store     computeReadStore
 	coord     kv.Coordinator
@@ -36,7 +40,9 @@ func NewComputeReadServer(policy ComputeReadPolicy, st *kv.ShardStore, coord kv.
 }
 
 func newComputeReadServer(policy ComputeReadPolicy, st computeReadStore, coord kv.Coordinator, tracker *kv.ActiveTimestampTracker, admission RequestAdmission) *computeReadServer {
-	return &computeReadServer{policy: policy, store: st, coord: coord, tracker: tracker, admission: admission, slots: make(chan struct{}, maxComputeReads)}
+	return &computeReadServer{computeAccess: computeAccess{
+		policy: policy, store: st, coord: coord, tracker: tracker, admission: admission, slots: make(chan struct{}, maxComputeReads),
+	}}
 }
 
 func (s *computeReadServer) Project(ctx context.Context, plan *pb.ComputeReadRequest) (*pb.ComputeReadResponse, error) {
@@ -53,60 +59,71 @@ func (s *computeReadServer) Project(ctx context.Context, plan *pb.ComputeReadReq
 	defer cancel()
 	var reply *pb.ComputeReadResponse
 	err := withRedisRequestOwnership(ctx, s.admission, func(owned context.Context) error {
-		var readErr error
-		reply, readErr = s.project(owned, plan)
-		return readErr
+		return s.withProjection(owned, plan, func(_ context.Context, _ computeSnapshot, result *pb.ComputeReadResponse) error {
+			reply = result
+			return nil
+		})
 	})
-	// Discard the entire projection on a terminal ownership failure.
-	if ctx.Err() != nil {
-		return nil, errors.WithStack(status.FromContextError(ctx.Err()).Err())
-	}
-	if errors.IsAny(err, errComputeLimit, store.ErrReadBudgetExceeded) {
-		return nil, grpcStatusError(codes.OutOfRange, "compute read limit exceeded")
-	}
-	if errors.Is(err, kv.ErrReadBudgetUnsupported) {
-		return nil, grpcStatusError(codes.FailedPrecondition, "storage peer does not support bounded reads")
-	}
-	if err != nil {
-		return nil, grpcStatusError(codes.Unavailable, "storage read unavailable")
+	if err := computeProjectionError(ctx, err); err != nil {
+		return nil, err
 	}
 	return reply, nil
+}
+
+func computeProjectionError(ctx context.Context, err error) error {
+	// Discard the entire projection on a terminal ownership failure.
+	if ctx.Err() != nil {
+		return errors.WithStack(status.FromContextError(ctx.Err()).Err())
+	}
+	if errors.IsAny(err, errComputeLimit, store.ErrReadBudgetExceeded) {
+		return grpcStatusError(codes.OutOfRange, "compute read limit exceeded")
+	}
+	if errors.Is(err, kv.ErrReadBudgetUnsupported) {
+		return grpcStatusError(codes.FailedPrecondition, "storage peer does not support bounded reads")
+	}
+	if err != nil {
+		return grpcStatusError(codes.Unavailable, "storage read unavailable")
+	}
+	return nil
 }
 
 var errComputeLimit = errors.New("compute projection exceeds limit")
 
 type computeSnapshot struct {
 	request *kv.ReadRequest
-	read    kv.ReadSnapshot
+	timed   kv.TimedReadSnapshot
 	version uint64
 }
 
-func (s *computeReadServer) project(ctx context.Context, plan *pb.ComputeReadRequest) (*pb.ComputeReadResponse, error) {
+func (s *computeAccess) withProjection(ctx context.Context, plan *pb.ComputeReadRequest, use func(context.Context, computeSnapshot, *pb.ComputeReadResponse) error) error {
 	request := kv.NewReadRequest(ctx, s.coord, s.store, s.tracker)
 	defer request.Close()
-	ctx = request.Context()
+	ctx = store.WithReadByteBudget(request.Context(), ComputeMaxReplyBytes)
 	version := s.store.ReadFenceRouteVersion()
 	timed, err := kv.BeginTimedReadTimestampWithResample(ctx, s.coord, s.store, "compute read")
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
 	if version != s.store.ReadFenceRouteVersion() {
-		return nil, errors.WithStack(store.ErrWriteConflict)
+		return errors.WithStack(store.ErrWriteConflict)
 	}
-	snapshot := computeSnapshot{request: request, read: timed.ReadSnapshot(), version: version}
+	snapshot := computeSnapshot{request: request, timed: timed, version: version}
 	reply := &pb.ComputeReadResponse{Version: plan.Version, UnixMillis: timed.Instant.UnixMilli()}
-	if err := snapshot.execute(store.WithReadByteBudget(ctx, ComputeMaxReplyBytes), plan, reply); err != nil {
-		return nil, err
+	if err := snapshot.execute(ctx, plan, reply); err != nil {
+		return err
 	}
 	if err := timed.ValidateAllGroups(ctx); err != nil {
-		return nil, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
 	// Timed validation alone cannot detect a catalog change, including
 	// a cutover that preserves the set of participating groups.
 	if version != s.store.ReadFenceRouteVersion() {
-		return nil, errors.WithStack(store.ErrWriteConflict)
+		return errors.WithStack(store.ErrWriteConflict)
 	}
-	return reply, errors.WithStack(ctx.Err())
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	return use(ctx, snapshot, reply)
 }
 
 func (s computeSnapshot) execute(ctx context.Context, plan *pb.ComputeReadRequest, reply *pb.ComputeReadResponse) error {
@@ -137,7 +154,7 @@ func (s computeSnapshot) probe(ctx context.Context, owner []byte, probe *pb.Comp
 		if isLegacyListMetaDeltaPrefix(key) {
 			return s.legacyDeltaPresence(ctx, owner, key, result)
 		}
-		keys, err := s.request.ScanKeysWithFence(ctx, s.read, key, store.PrefixScanEnd(key), 1, 0, s.version)
+		keys, err := s.request.ScanKeysWithFence(ctx, s.timed.ReadSnapshot(), key, store.PrefixScanEnd(key), 1, 0, s.version)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -153,7 +170,7 @@ func (s computeSnapshot) probe(ctx context.Context, owner []byte, probe *pb.Comp
 }
 
 func (s computeSnapshot) point(ctx context.Context, probe *pb.ComputeProbe, result *pb.ComputeResult) error {
-	value, err := s.request.GetWithFence(ctx, s.read, probe.Key, 0, s.version)
+	value, err := s.request.GetWithFence(ctx, s.timed.ReadSnapshot(), probe.Key, 0, s.version)
 	if errors.Is(err, store.ErrKeyNotFound) {
 		return nil
 	}
@@ -168,7 +185,7 @@ func (s computeSnapshot) point(ctx context.Context, probe *pb.ComputeProbe, resu
 }
 
 func (s computeSnapshot) deltaRows(ctx context.Context, start, end []byte, limit int) ([]*store.KVPair, error) {
-	rows, err := s.request.ScanWithFence(ctx, s.read, start, end, limit, false, 0, s.version, nil, nil)
+	rows, err := s.request.ScanWithFence(ctx, s.timed.ReadSnapshot(), start, end, limit, false, 0, s.version, nil, nil)
 	return rows, errors.WithStack(err)
 }
 
