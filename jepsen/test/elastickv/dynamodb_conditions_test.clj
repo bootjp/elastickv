@@ -63,6 +63,37 @@
     (is (true? (check 8)))
     (is (= :unknown (check 1)))))
 
+(deftest exec-length-witness-prefers-missing-predecessors
+  ;; Both uncertain writes touch the next transaction. Trying :full first
+  ;; makes its first append too long, leaving unrelated branches to search.
+  (let [pending (mapcat (fn [k] [(txn k :invoke [:append k 1])
+                                (txn k :info [:append k 1])])
+                        [:full :needed :x :y :z])
+        check (fn [call reply lengths]
+                (binding [windows/*candidate-budget* 8]
+                  (conditions/append-witness
+                    (concat pending [call (assoc reply :exec-lengths lengths)]))))]
+    (is (true? (check (txn 0 :invoke [:r :needed nil] [:append :full 2])
+                      (txn 0 :ok [:r :needed [1]] [:append :full 2]) {1 1})))
+    ;; Both appends to :full are local to this EXEC. Only :needed is short.
+    (is (true? (check (txn 0 :invoke [:append :full 2] [:append :full 3] [:append :needed 2])
+                      (txn 0 :ok [:append :full 2] [:append :full 3] [:append :needed 2])
+                      {0 1, 1 2, 2 2})))))
+
+(deftest exec-length-witness-still-checks-read-values
+  (let [history [(txn 0 :invoke [:append :k 1]) (txn 0 :info [:append :k 1])
+                 (txn 1 :invoke [:append :k 2] [:r :k nil])
+                 (assoc (txn 1 :ok [:append :k 2] [:r :k [3 2]]) :exec-lengths {0 2})]]
+    (is (false? (conditions/append-witness history)))))
+
+(deftest exec-length-ranking-does-not-interpret-invalid-lengths
+  ;; Offline replay can carry malformed lengths. The transition must reject
+  ;; the mismatch without the ranking callback attempting numeric comparison.
+  (is (false? (conditions/append-witness
+                [(txn 0 :invoke [:append :other 1]) (txn 0 :info [:append :other 1])
+                 (txn 1 :invoke [:append :k 1])
+                 (assoc (txn 1 :ok [:append :k 1]) :exec-lengths {0 "1"})]))))
+
 (deftest exec-length-witness-keeps-uncertain-transactions-atomic
   (let [uncertain [(txn 0 :invoke [:append :a 1] [:append :b 1])
                    (txn 0 :info [:append :a 1] [:append :b 1])]
