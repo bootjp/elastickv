@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -69,7 +70,7 @@ func TestRedisComputeParity(t *testing.T) {
 	put(redisStrKey(key("inline")), encodeRedisStr([]byte("new"), nil))
 	put(redisTTLKey(key("inline")), encodeRedisTTL(past))
 	put(key("bare"), []byte("old"))
-	put(key("bare-expired"), []byte("old"))
+	put(key("bare-expired"), bytes.Repeat([]byte("x"), ComputeMaxReplyBytes+1))
 	put(redisTTLKey(key("bare-expired")), encodeRedisTTL(past))
 	put(redisStrKey(key("legacy")), []byte("old"))
 	put(redisTTLKey(key("legacy")), encodeRedisTTL(future))
@@ -80,6 +81,10 @@ func TestRedisComputeParity(t *testing.T) {
 	require.NoError(t, st.DeleteAt(t.Context(), redisStrKey(key("deleted")), ts))
 	put(redisHLLKey(key("hll")), hll)
 	put(store.ListMetaKey(key("list")), list)
+	liveList, err := store.MarshalListMeta(store.ListMeta{ExpireAt: math.MaxInt64})
+	require.NoError(t, err)
+	put(store.ListMetaKey(key("list-stale-index")), liveList)
+	put(redisTTLKey(key("list-stale-index")), encodeRedisTTL(past))
 	put(store.ListMetaKey(key("expired-list")), expiredList)
 	put(store.ListMetaDeltaKey(key("list-delta"), 1, 1), store.MarshalListMetaDelta(store.ListMetaDelta{}))
 	put(store.ListMetaDeltaKey(key("expired-delta"), 1, 1), store.MarshalListMetaDelta(store.ListMetaDelta{}))
@@ -111,6 +116,7 @@ func TestRedisComputeParity(t *testing.T) {
 		{"expired", null}, {"inline", "$3\r\nnew\r\n"}, {"bare", "$3\r\nold\r\n"},
 		{"bare-expired", null}, {"legacy", "$3\r\nold\r\n"}, {"legacy-expired", null},
 		{"deleted", null}, {"hll", null}, {"list", wrong}, {"expired-list", null},
+		{"list-stale-index", wrong},
 		{"list-delta", wrong}, {"expired-delta", null}, {"old-delta", wrong}, {"overlap", null}, {"field", wrong},
 		{"expired-hash", null}, {"hash", wrong}, {"empty-set", null}, {"zset-delta", wrong},
 		{"stream", wrong}, {"expired-stream", null}, {"blob", wrong}, {"expired-blob", null},
@@ -125,6 +131,41 @@ func TestRedisComputeParity(t *testing.T) {
 			require.Equal(t, combined, string(result))
 		})
 	}
+}
+
+func TestRedisComputeBareReadBudget(t *testing.T) {
+	t.Parallel()
+	server, _, leader := computeFixture(t)
+	disk, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, disk.Close()) })
+	server.store = kv.NewShardStore(distribution.NewEngineWithDefaultRoute(), map[uint64]*kv.ShardGroup{
+		1: {Store: disk, Engine: &redisIndexTestEngine{}},
+	})
+	key := []byte("cache:large\x00\xff")
+	require.NoError(t, disk.PutAt(t.Context(), key, bytes.Repeat([]byte("x"), ComputeMaxReplyBytes+1), 1, 0))
+	require.NoError(t, disk.PutAt(t.Context(), redisTTLKey(key), encodeRedisTTL(time.UnixMilli(1000)), 2, 0))
+	for _, tc := range []struct {
+		now  int64
+		want string
+	}{
+		{999, "-ERR storage read limit exceeded\r\n"},
+		{1000, "$-1\r\n"},
+		{1001, "$-1\r\n"},
+	} {
+		leader.sample = func() time.Time { return time.UnixMilli(tc.now) }
+		reply := RedisComputeCommand(t.Context(), computeCall(server.Project), [][]byte{[]byte("GET"), key})
+		require.Equal(t, tc.want, string(reply), "leader instant %d", tc.now)
+	}
+
+	// A malformed index cannot establish expiry or suppress a read.
+	require.NoError(t, disk.PutAt(t.Context(), key, []byte("old"), 3, 0))
+	require.NoError(t, disk.PutAt(t.Context(), redisTTLKey(key), []byte("bad"), 4, 0))
+	reply, err := server.Project(t.Context(), redisGetPlan(key))
+	require.NoError(t, err)
+	data, ok := validateProjection(redisGetPlan(key), reply)
+	require.True(t, ok)
+	require.True(t, data.has(key))
 }
 
 func TestRedisComputeLeaderTime(t *testing.T) {

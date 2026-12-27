@@ -50,6 +50,24 @@ func (p ComputeReadPolicy) authorize(req *pb.ComputeReadRequest) error {
 	return nil
 }
 
+// The authorized plan reads the TTL first. Only the bare point depends
+// exclusively on it. Skip that value when it cannot be live, but continue
+// type probes since a collection can have its own inline expiry.
+func skipRedisGetProbe(owner []byte, probe *pb.ComputeProbe, reply *pb.ComputeReadResponse) bool {
+	results := reply.Results
+	if len(results) == 0 {
+		return false
+	}
+	if probe.SkipAfterHit {
+		return results[len(results)-1].Found
+	}
+	if !bytes.Equal(probe.Key, owner) || len(results[0].Values) != 1 {
+		return false
+	}
+	ttl, err := decodeRedisTTL(results[0].Values[0])
+	return err == nil && !ttl.After(time.UnixMilli(reply.UnixMillis))
+}
+
 // redisGetPlan is the physical layout shared by the caller and the storage
 // allowlist. Only compute interprets these records as a Redis reply.
 func redisGetPlan(key []byte) *pb.ComputeReadRequest {

@@ -110,10 +110,9 @@ func (s *computeReadServer) project(ctx context.Context, plan *pb.ComputeReadReq
 }
 
 func (s computeSnapshot) execute(ctx context.Context, plan *pb.ComputeReadRequest, reply *pb.ComputeReadResponse) error {
-	var hit bool
 	for _, probe := range plan.Probes {
 		result := &pb.ComputeResult{}
-		if !hit || !probe.SkipAfterHit {
+		if !skipRedisGetProbe(plan.Owner, probe, reply) {
 			if err := s.probe(ctx, plan.Owner, probe, result); err != nil {
 				return err
 			}
@@ -122,8 +121,7 @@ func (s computeSnapshot) execute(ctx context.Context, plan *pb.ComputeReadReques
 		if proto.Size(reply) > ComputeMaxReplyBytes {
 			return errComputeLimit
 		}
-		hit = result.Found
-		if hit && probe.StopOnHit {
+		if result.Found && probe.StopOnHit {
 			break
 		}
 	}
