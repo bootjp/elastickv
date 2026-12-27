@@ -62,6 +62,31 @@ For a replicated deployment, choose [Kubernetes](docs/kubernetes.md) or [multipl
 
 See [Compatibility CI](docs/operations/compatibility-ci.md) for schema and upgrade checks.
 
+## Storage-only nodes
+
+Use `--storageOnly` on the production binary to serve RawKV and
+TransactionalKV over the existing gRPC port without opening Redis,
+DynamoDB, S3 or SQS listeners. For a fresh local KV node, run
+
+```bash
+./elastickv --storageOnly --raftId n1 --address 127.0.0.1:50051 \
+  --raftDataDir .cache/storage-only --raftBootstrap \
+  --healthAddress 127.0.0.1:8081 --metricsAddress=
+```
+
+Check `/readyz` as in the quick start. Omit `--raftBootstrap` on restart.
+The node port also carries internal RPCs. Keep it on a trusted network.
+Health, metrics, profiling and admin endpoints retain their existing settings.
+
+Omit the four protocol addresses, their Raft proxy maps,
+`--sqsPublicEndpoint` and `--filesystemMount`. Nonempty values conflict
+with this mode, including explicitly supplied default addresses.
+Keep any required `--sqsFifoPartitionMap` and S3 blob peer settings.
+Use this mode for KV workloads. Protocol clients that rely on forwarding
+to a leader need a combined deployment until remote adapters are available.
+To switch back, drain traffic and restart without `--storageOnly` using
+the original listener settings and the same node ID and data directory.
+
 ## Architecture
 
 Elastickv presents several APIs over a shared sharded KV engine.

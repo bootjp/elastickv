@@ -619,17 +619,6 @@ func encodeKey(key []byte, ts uint64) []byte {
 	return k
 }
 
-func appendEncodedKey(dst []byte, key []byte, ts uint64) []byte {
-	needed := encodedKeyLen(key)
-	if cap(dst) < needed {
-		dst = make([]byte, needed)
-	} else {
-		dst = dst[:needed]
-	}
-	fillEncodedKey(dst, key, ts)
-	return dst
-}
-
 func encodedKeyLen(key []byte) int {
 	return len(key) + timestampSize
 }
@@ -640,34 +629,18 @@ func fillEncodedKey(dst []byte, key []byte, ts uint64) {
 	binary.BigEndian.PutUint64(dst[len(key):], ^ts)
 }
 
-// keyUpperBound returns the smallest key that is strictly greater than all
-// encoded keys with the given userKey prefix (i.e. the next lexicographic
-// prefix after key). Returns nil when the key consists entirely of 0xFF bytes
-// (no finite upper bound exists). This is used as the UpperBound in Pebble
-// IterOptions to tightly confine iteration to a single user key.
+// keyUpperBound returns the exclusive upper bound for a prefix without
+// modifying the caller's key. An empty or all-0xff prefix has no finite bound.
 func keyUpperBound(key []byte) []byte {
-	upper := make([]byte, len(key))
-	copy(upper, key)
-	for i := len(upper) - 1; i >= 0; i-- {
-		upper[i]++
-		if upper[i] != 0 {
-			return upper[:i+1]
-		}
-	}
-	return nil // key is all 0xFF; no finite upper bound
+	return incrementPrefix(bytes.Clone(key))
 }
 
-func appendKeyUpperBound(dst []byte, key []byte) []byte {
-	if cap(dst) < len(key) {
-		dst = make([]byte, len(key))
-	} else {
-		dst = dst[:len(key)]
-	}
-	copy(dst, key)
-	for i := len(dst) - 1; i >= 0; i-- {
-		dst[i]++
-		if dst[i] != 0 {
-			return dst[:i+1]
+// incrementPrefix consumes a writable copy of the prefix.
+func incrementPrefix(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		prefix[i]++
+		if prefix[i] != 0 {
+			return prefix[:i+1]
 		}
 	}
 	return nil

@@ -14,42 +14,6 @@ import (
 // ApplyMutations
 // ---------------------------------------------------------------------------
 
-func TestAppendEncodedKeyReusesBuffer(t *testing.T) {
-	t.Parallel()
-	var buf []byte
-	buf = appendEncodedKey(buf, []byte("alpha"), 10)
-	firstPtr := &buf[0]
-	firstCap := cap(buf)
-
-	buf = appendEncodedKey(buf, []byte("bravo"), 20)
-	require.Equal(t, firstPtr, &buf[0])
-	require.Equal(t, firstCap, cap(buf))
-
-	userKey, ts := decodeKeyView(buf)
-	require.Equal(t, []byte("bravo"), userKey)
-	require.EqualValues(t, 20, ts)
-}
-
-func TestAppendKeyUpperBoundReusesBuffer(t *testing.T) {
-	t.Parallel()
-	var buf []byte
-	buf = appendKeyUpperBound(buf, []byte("alpha"))
-	firstPtr := &buf[0]
-	firstCap := cap(buf)
-	require.Equal(t, []byte("alphb"), buf)
-
-	buf = appendKeyUpperBound(buf, []byte("bravo"))
-	require.Equal(t, firstPtr, &buf[0])
-	require.Equal(t, firstCap, cap(buf))
-	require.Equal(t, []byte("bravp"), buf)
-
-	buf = appendKeyUpperBound(buf, []byte{'a', 0xff})
-	require.Equal(t, []byte{'b'}, buf)
-
-	buf = appendKeyUpperBound(buf, []byte{0xff})
-	require.Nil(t, buf)
-}
-
 func TestPebbleStore_HasCommitsAfter(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

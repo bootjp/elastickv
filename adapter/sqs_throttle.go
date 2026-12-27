@@ -108,9 +108,9 @@ type bucketQueueEpoch struct {
 // — there is no hot-path serialisation primitive because the only
 // caller of sweep() is the sole goroutine the ticker drives.
 type bucketStore struct {
-	buckets      sync.Map // map[bucketKey]*tokenBucket
+	buckets      throttleMap[bucketKey, tokenBucket]
 	queueEpochMu sync.RWMutex
-	queueEpochs  sync.Map // map[string]*bucketQueueEpoch
+	queueEpochs  throttleMap[string, bucketQueueEpoch]
 	clock        func() time.Time
 	evictedAfter time.Duration
 	sweepEvery   time.Duration
@@ -145,11 +145,10 @@ func (b *bucketStore) queueEpoch(queue string) uint64 {
 	}
 	b.queueEpochMu.RLock()
 	defer b.queueEpochMu.RUnlock()
-	v, ok := b.queueEpochs.Load(queue)
+	epoch, ok := b.queueEpochs.Load(queue)
 	if !ok {
 		return 0
 	}
-	epoch, _ := v.(*bucketQueueEpoch)
 	if epoch == nil {
 		return 0
 	}
@@ -178,8 +177,7 @@ func (b *bucketStore) beginQueueReset(queue string, cutoff func() uint64) uint64
 func (b *bucketStore) queueEpochCellLocked(queue string) *bucketQueueEpoch {
 	fresh := &bucketQueueEpoch{}
 	fresh.updatedUnixNano.Store(b.clock().UnixNano())
-	actual, _ := b.queueEpochs.LoadOrStore(queue, fresh)
-	epoch, _ := actual.(*bucketQueueEpoch)
+	epoch, _ := b.queueEpochs.LoadOrStore(queue, fresh)
 	return epoch
 }
 
@@ -326,9 +324,7 @@ func chargeBucket(bucket *tokenBucket, now time.Time, count int) (chargeOutcome,
 // the prior incarnation left on this or any other node.
 func (b *bucketStore) loadOrInit(queue, action string, incarnation uint64, capacity, refill float64) *tokenBucket {
 	key := bucketKey{queue: queue, action: action, incarnation: incarnation}
-	if v, ok := b.buckets.Load(key); ok {
-		// type assertion is sound: only tokenBucket pointers are stored.
-		bucket, _ := v.(*tokenBucket)
+	if bucket, ok := b.buckets.Load(key); ok {
 		// Cheap field comparison under the bucket's own lock — if the
 		// cached bucket matches the current config we return it
 		// directly. A mismatch means the on-disk meta moved while
@@ -366,7 +362,7 @@ func (b *bucketStore) loadOrInit(queue, action string, incarnation uint64, capac
 		// map, while later requests get a different fresh bucket at
 		// full capacity. CompareAndDelete makes our Delete a no-op
 		// when the map already holds someone else's fresh bucket.
-		if b.buckets.CompareAndDelete(key, v) {
+		if b.buckets.CompareAndDelete(key, bucket) {
 			bucket.evicted = true
 		}
 		bucket.mu.Unlock()
@@ -382,8 +378,7 @@ func (b *bucketStore) loadOrInit(queue, action string, incarnation uint64, capac
 		tokens:     capacity, // start at full capacity, matches failover semantics.
 		lastRefill: now,
 	}
-	actual, _ := b.buckets.LoadOrStore(key, fresh)
-	bucket, _ := actual.(*tokenBucket)
+	bucket, _ := b.buckets.LoadOrStore(key, fresh)
 	return bucket
 }
 
@@ -421,14 +416,12 @@ func (b *bucketStore) invalidateQueueBuckets(queue string) {
 	// bucket here, although those entries also fall out via idle
 	// eviction since the new incarnation lands under a different key
 	// and the old key never sees traffic again.
-	b.buckets.Range(func(k, v any) bool {
-		key, _ := k.(bucketKey)
+	b.buckets.Range(func(key bucketKey, bucket *tokenBucket) bool {
 		if key.queue != queue {
 			return true
 		}
-		bucket, _ := v.(*tokenBucket)
 		bucket.mu.Lock()
-		if b.buckets.CompareAndDelete(k, v) {
+		if b.buckets.CompareAndDelete(key, bucket) {
 			bucket.evicted = true
 		}
 		bucket.mu.Unlock()
@@ -491,12 +484,10 @@ func (b *bucketStore) runSweepLoop(ctx context.Context) {
 func (b *bucketStore) sweep() {
 	cutoff := b.clock().Add(-b.evictedAfter)
 	queuesWithBuckets := map[string]struct{}{}
-	b.buckets.Range(func(k, v any) bool {
-		key, _ := k.(bucketKey)
-		bucket, _ := v.(*tokenBucket)
+	b.buckets.Range(func(key bucketKey, bucket *tokenBucket) bool {
 		bucket.mu.Lock()
 		if bucket.lastRefill.Before(cutoff) {
-			if b.buckets.CompareAndDelete(k, v) {
+			if b.buckets.CompareAndDelete(key, bucket) {
 				bucket.evicted = true
 			}
 		} else {
@@ -514,19 +505,17 @@ func (b *bucketStore) sweepQueueEpochs(cutoff time.Time, queuesWithBuckets map[s
 	}
 	b.queueEpochMu.Lock()
 	defer b.queueEpochMu.Unlock()
-	b.queueEpochs.Range(func(k, v any) bool {
-		queue, _ := k.(string)
+	b.queueEpochs.Range(func(queue string, cell *bucketQueueEpoch) bool {
 		if _, ok := queuesWithBuckets[queue]; ok {
 			return true
 		}
-		cell, _ := v.(*bucketQueueEpoch)
 		if cell == nil {
-			b.queueEpochs.Delete(k)
+			b.queueEpochs.Delete(queue)
 			return true
 		}
 		updated := time.Unix(0, cell.updatedUnixNano.Load())
 		if updated.Before(cutoff) || updated.Equal(cutoff) {
-			b.queueEpochs.Delete(k)
+			b.queueEpochs.Delete(queue)
 		}
 		return true
 	})
