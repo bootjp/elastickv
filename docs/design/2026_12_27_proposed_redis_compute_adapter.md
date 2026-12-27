@@ -78,8 +78,8 @@ The policy uses the existing layout codecs. No command parser, type
 resolution, Redis error selection or payload decoding runs in the KV path.
 
 Acquire the normal bootstrap request owner and a fresh `kv.ReadRequest`
-with the active timestamp tracker. Use `kv.BeginTimedReadTimestamp` for
-the same applied MVCC cut and data leader expiry sample used by Lua.
+with the active timestamp tracker. Use the timed read path for the same
+applied MVCC cut and data leader expiry sample used by Lua.
 Use the issued capability for every probe through the sharded store.
 Keep the request open until reads and validation finish. Validate timed
 positions with `ValidateAllGroups` and recheck the catalog version captured
@@ -114,6 +114,34 @@ starts a new read. A gRPC connection may reconnect between commands.
 The first version uses one configured storage ingress. The existing
 shard layer handles leader changes. The all-group timed fence favors
 correctness over throughput and may reject reads under concurrent writes.
+
+### Re-sample the clock before issuing a snapshot
+
+An idle three-voter test with two compute clients returned 18 TRYAGAIN
+responses in 738 reads of a 1 MiB string. All 18 observed an advance in
+Raft index with unchanged last commit timestamps. In 17 cases this occurred
+while selecting the initial snapshot, before any data probe. An index can
+advance for reasons other than a user write. We cannot assume such a
+change is safe to ignore.
+
+Opt in to one additional leader clock sample only for this endpoint.
+Collect all group positions P0, sample the clock, then collect P1.
+If P0 and P1 match, use the existing path. Otherwise require exactly
+the same ordered group IDs and last commit timestamps, with no index
+regression and at least one strictly advancing index. Discard the clock
+sample. Use P1 as the lower bracket, sample the clock once more, then
+collect P2. Require P1 and P2 to match exactly. Reject any further
+movement, changed timestamp, changed group set, cancellation or RPC
+failure. Keep the initial catalog version and reject changes before
+probing and again at the end.
+
+This operation runs within the original admission and deadline, before
+issuing a read capability or pin. It never repeats probes or resets the
+byte allowance. ValidateAllGroups remains strict, including index-only
+advances after the clock sample. No client, command or RPC replay is
+added. Existing Lua and other timed readers retain the original single
+clock sample. Test both paths and verify that terminal validation still
+rejects movement after the snapshot is issued.
 
 ### Bound storage reads before allocation
 
