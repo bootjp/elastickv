@@ -1,6 +1,6 @@
 # Retire the unused unprotected Raft marker upgrade
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-26
 
@@ -8,8 +8,8 @@ Date: 2026-12-26
 
 The M1b work in f6c73ace4 added an internal function to replace an
 existing unprotected etcd marker with a fenced marker. Only its own tests
-call `noderuntime.UpgradeRaftEngineMarkerFence`. No server, operator command
-or tagged build uses it.
+called `noderuntime.UpgradeRaftEngineMarkerFence`. No server, operator command
+or tagged build used it.
 
 The supported paths have separate responsibilities. Fresh unprotected
 groups call `PrepareFreshRaftEngineMarkerFence` before opening the FSM.
@@ -22,7 +22,9 @@ These paths and both marker formats remain unchanged.
 
 Remove the unused replacement function and its dedicated tests. Keep
 coverage of permissions, exact marker bytes and repeat startup using the
-actual fresh directory and preflight paths. Check compatibility with
+actual fresh directory and preflight paths. Backdate the marker before
+reopening it and check its identity, permissions and modification time
+to catch same-file rewrites and permission changes. Check compatibility with
 `raftbootstrap.MarkerLegacyFenced` so an accidental change to the local
 reader and writer cannot silently change the format.
 
