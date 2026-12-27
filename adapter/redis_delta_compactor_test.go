@@ -64,8 +64,10 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyString(t *testing.T) {
 	require.NotNil(t, ttl)
 	require.Equal(t, redisExpireAtMillis(expireAt), redisExpireAtMillis(*ttl))
 
-	// After migration the same deadline must be readable without the legacy index.
-	got, err = withoutFallback.ttlAt(ctx, key, readTS)
+	// Migration also keeps the index in sync. Remove it so only the inline
+	// deadline can satisfy this read.
+	require.NoError(t, st.DeleteAt(ctx, redisTTLKey(key), readTS+1))
+	got, err = withoutFallback.ttlAt(ctx, key, readTS+1)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, expireAt.UnixMilli(), got.UnixMilli())
