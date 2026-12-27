@@ -209,9 +209,24 @@ func TestChunkScanRouteBoundsUnboundedScanFallsBackToRawRoutes(t *testing.T) {
 
 func TestRefFenceKeyIsPerInode(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, RefFenceKey(7), RefFenceKey(7))
-	require.NotEqual(t, RefFenceKey(7), RefFenceKey(8))
-	require.False(t, bytes.HasPrefix(RefKey(7, []byte("client"), 9), RefFenceKey(7)))
+	const inode = 0x0102030405060708
+	fence := RefFenceKey(inode)
+	require.Equal(t, []byte("!fs|reffence|\x01\x02\x03\x04\x05\x06\x07\x08"), fence)
+	require.NotEqual(t, fence, RefFenceKey(inode+1))
+	require.False(t, bytes.HasPrefix(fence, RefAllPrefix()))
+	require.False(t, bytes.HasPrefix(RefKey(inode, []byte("client"), 9), fence))
+}
+
+func TestMoveRecoveryKeys(t *testing.T) {
+	t.Parallel()
+	// Recovery scans must find rows written before a restart or an upgrade.
+	// The eight-byte job ID contains both zero bytes and a literal 0xff.
+	const jobID = "\x00\x01\x02\x03\xff\x04\x05\x00"
+	const encodedID = "\x00\xff\x01\x02\x03\xff\x04\x05\x00\xff\x00\x00"
+	require.Equal(t, []byte("!fs|job|move|"), MoveJobAllPrefix())
+	require.Equal(t, []byte("!fs|job|move|"+encodedID), MoveJobKey([]byte(jobID)))
+	require.Equal(t, []byte("!fs|intent|"), IntentAllPrefix())
+	require.Equal(t, []byte("!fs|intent|move/"+encodedID), IntentKey([]byte("move/"+jobID)))
 }
 
 func TestNormalizeSplitBoundarySnapsFilesystemChunkKeys(t *testing.T) {
