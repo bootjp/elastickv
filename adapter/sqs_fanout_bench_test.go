@@ -6,7 +6,7 @@ import (
 )
 
 func BenchmarkSQSReceiveFanout(b *testing.B) {
-	for _, queues := range []int{1, 64} {
+	for _, queues := range []int{1, 64, 1024} {
 		b.Run(fmt.Sprintf("queues=%d", queues), func(b *testing.B) {
 			var s SQSServer
 			names := make([]string, queues)
