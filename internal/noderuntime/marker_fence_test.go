@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
@@ -53,6 +54,9 @@ func TestPrepareFreshRaftEngineMarkerFence(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "group-1")
 		path := filepath.Join(dir, raftbootstrap.MarkerFile)
 		require.NoError(t, PrepareFreshRaftEngineMarkerFence(dir))
+		// Backdate the marker so even coarse timestamps expose a same-inode rewrite.
+		past := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+		require.NoError(t, os.Chtimes(path, past, past))
 		before, err := os.Stat(path)
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(RaftEngineMarkerPerm), before.Mode().Perm())
@@ -67,6 +71,8 @@ func TestPrepareFreshRaftEngineMarkerFence(t *testing.T) {
 		after, err := os.Stat(path)
 		require.NoError(t, err)
 		require.True(t, os.SameFile(before, after))
+		require.Equal(t, before.Mode().Perm(), after.Mode().Perm())
+		require.Equal(t, before.ModTime(), after.ModTime(), "startup must preserve the marker's modification time")
 		marker, ok, err := ReadRaftEngineMarkerFence(path)
 		require.NoError(t, err)
 		require.True(t, ok)
