@@ -110,9 +110,13 @@ When an old list delta prefix overlaps other lists' metadata, storage
 skips those rows in pages under the same RPC deadline. Only the presence
 of a matching delta is returned.
 
-Each GET has its own snapshot and no application retry. The current read
-fence checks all data groups. A busy or unreachable group can delay or fail
-a read even for a key on another group. Treat `TRYAGAIN` as a failed read.
+Each GET has its own snapshot and no application retry. Before issuing
+the snapshot, storage may sample leader time once more if only Raft
+indexes advanced and all commit timestamps stayed the same. The new
+sample requires stable positions in every data group. A later advance
+can still fail the GET, even without a user write. A busy or unreachable
+group can delay or fail a read even for a key on another group.
+Treat `TRYAGAIN` as a failed read.
 A later GET can use a newer snapshot. `NOPERM` indicates an unauthorized
 namespace. `ERR` includes incompatible storage versions, unsupported
 commands and reads outside the size limits. An invalid frame closes the

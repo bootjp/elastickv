@@ -175,6 +175,43 @@ func TestComputeRejectsLostSingleGroupFence(t *testing.T) {
 	require.Zero(t, server.tracker.Oldest())
 }
 
+type computeIndexEngine struct {
+	*redisIndexTestEngine
+	index uint64
+}
+
+func (e *computeIndexEngine) LinearizableRead(context.Context) (uint64, error) {
+	return e.index, nil
+}
+
+func TestComputeResamplesBeforeReading(t *testing.T) {
+	t.Parallel()
+	server, st, leader := computeFixture(t)
+	key := []byte("cache:sample")
+	ttl := time.UnixMilli(1500)
+	require.NoError(t, st.PutAt(t.Context(), redisStrKey(key), encodeRedisStr([]byte("v"), &ttl), 1, 0))
+	engine := &computeIndexEngine{&redisIndexTestEngine{}, 1}
+	shards := kv.NewShardStore(distribution.NewEngineWithDefaultRoute(), map[uint64]*kv.ShardGroup{
+		1: {Store: st.MVCCStore, Engine: engine},
+	})
+	t.Cleanup(func() { require.NoError(t, shards.Close()) })
+	server.store = shards
+	samples := 0
+	leader.sample = func() time.Time {
+		require.Zero(t, server.tracker.Oldest())
+		samples++
+		if samples == 1 {
+			engine.index++
+			return time.UnixMilli(1000)
+		}
+		return time.UnixMilli(2000)
+	}
+	reply := RedisComputeCommand(t.Context(), computeCall(server.Project), [][]byte{[]byte("GET"), key})
+	require.Equal(t, "$-1\r\n", string(reply), "expiry must use the second clock sample")
+	require.Equal(t, 2, samples)
+	require.Zero(t, server.tracker.Oldest())
+}
+
 func TestComputeProjectionRejectsStaleResults(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []string{"route at sample", "route at probe", "revoked", "canceled", "quorum"} {
@@ -191,6 +228,7 @@ func TestComputeProjectionRejectsStaleResults(t *testing.T) {
 			switch tc {
 			case "route at sample":
 				leader.sample = func() time.Time { st.version++; return time.UnixMilli(1000) }
+				st.check = func(context.Context, uint64, uint64) { t.Fatal("probe after catalog change") }
 			case "route at probe":
 				st.check = func(ctx context.Context, ts, version uint64) { check(ctx, ts, version); st.version++ }
 			case "revoked":

@@ -223,6 +223,17 @@ func unchangedTimedPositions(before, after []timedReadPosition) error {
 // leader's wall time at a common instant. Collect each group's position before
 // and after the clock sample. A change is retryable before any script dispatch.
 func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MVCCStore, label string) (TimedReadSnapshot, error) {
+	return beginTimedReadTimestamp(ctx, coord, st, label, false)
+}
+
+// BeginTimedReadTimestampWithResample permits one new leader clock sample
+// before issuing a snapshot if only read indexes advanced. The new sample
+// must be bracketed by identical positions. Validation remains strict.
+func BeginTimedReadTimestampWithResample(ctx context.Context, coord Coordinator, st store.MVCCStore, label string) (TimedReadSnapshot, error) {
+	return beginTimedReadTimestamp(ctx, coord, st, label, true)
+}
+
+func beginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MVCCStore, label string, resample bool) (TimedReadSnapshot, error) {
 	r, ok := ReadRequestFromContext(ctx)
 	if !ok {
 		r = NewReadRequest(ctx, coord, st, nil)
@@ -239,7 +250,7 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	}
 	shards, _ := st.(*ShardStore)
 	version := shards.ReadFenceRouteVersion()
-	positions, instant, err := r.timedCommittedBoundary(ctx)
+	positions, instant, err := r.timedCommittedBoundary(ctx, resample)
 	if err != nil {
 		return TimedReadSnapshot{}, errors.Wrap(err, label)
 	}
@@ -262,23 +273,55 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	return snapshot, nil
 }
 
-func (r *ReadRequest) timedCommittedBoundary(ctx context.Context) ([]timedReadPosition, time.Time, error) {
+func (r *ReadRequest) timedCommittedBoundary(ctx context.Context, resample bool) ([]timedReadPosition, time.Time, error) {
 	before, err := r.timedReadPositions(ctx)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	instant, err := LeaseReadTimeThrough(r.coord, ctx)
+	after, instant, err := r.sampleTimedPosition(ctx)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	after, err := r.timedReadPositions(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
+	if resample && onlyReadIndexesAdvanced(before, after) {
+		// Discard the first clock sample. Its upper bound is already a
+		// complete lower bound for the next sample under the same request.
+		if err := r.validate(ctx); err != nil {
+			return nil, time.Time{}, err
+		}
+		before = after
+		after, instant, err = r.sampleTimedPosition(ctx)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 	}
 	if err := unchangedTimedPositions(before, after); err != nil {
 		return nil, time.Time{}, err
 	}
 	return after, instant, nil
+}
+
+func (r *ReadRequest) sampleTimedPosition(ctx context.Context) ([]timedReadPosition, time.Time, error) {
+	instant, err := LeaseReadTimeThrough(r.coord, ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	after, err := r.timedReadPositions(ctx)
+	return after, instant, err
+}
+
+func onlyReadIndexesAdvanced(before, after []timedReadPosition) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	advanced := false
+	for i, prev := range before {
+		next := after[i]
+		if next.group != prev.group || next.timestamp != prev.timestamp || next.index < prev.index {
+			return false
+		}
+		advanced = advanced || next.index > prev.index
+	}
+	return advanced
 }
 
 func (r *ReadRequest) timedReadPositions(ctx context.Context) ([]timedReadPosition, error) {

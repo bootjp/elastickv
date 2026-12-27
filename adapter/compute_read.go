@@ -86,9 +86,12 @@ func (s *computeReadServer) project(ctx context.Context, plan *pb.ComputeReadReq
 	defer request.Close()
 	ctx = request.Context()
 	version := s.store.ReadFenceRouteVersion()
-	timed, err := kv.BeginTimedReadTimestamp(ctx, s.coord, s.store, "compute read")
+	timed, err := kv.BeginTimedReadTimestampWithResample(ctx, s.coord, s.store, "compute read")
 	if err != nil {
 		return nil, errors.WithStack(err)
+	}
+	if version != s.store.ReadFenceRouteVersion() {
+		return nil, errors.WithStack(store.ErrWriteConflict)
 	}
 	snapshot := computeSnapshot{request: request, read: timed.ReadSnapshot(), version: version}
 	reply := &pb.ComputeReadResponse{Version: plan.Version, UnixMillis: timed.Instant.UnixMilli()}
