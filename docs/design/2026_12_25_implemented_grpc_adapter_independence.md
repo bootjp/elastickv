@@ -1,6 +1,6 @@
 # Adapter-independent gRPC request handling
 
-Status: Partial
+Status: Implemented
 Author: bootjp
 Date: 2026-12-25
 
@@ -13,13 +13,14 @@ If an adapter introduces a durable key layout with special ownership rules,
 those rules belong to the key layout and must be available even on a replica
 that never starts the adapter.
 
-Milestones 1–3 are implemented in this change. Regression tests cover the
+Milestones 1–3 shipped in #1694. Regression tests cover the
 existing behavior, shared RPC handlers delegate protocol-specific decisions,
 and migration export uses the bracket's selection rules.
 
-Milestone 4 remains unimplemented and requires separate review. The current
-routing algorithm and split-key normalization order are unchanged. Any change
-to how the store obtains its route plan requires comparison with the baseline.
+Milestone 4 separates key projection from catalog execution. See the
+[KV route projection design](2026_12_25_implemented_kv_route_projection.md)
+for the comparison against 4735f4348. The wire format and split-key
+normalization order remain unchanged.
 
 ## Current behavior
 
