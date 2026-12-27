@@ -1,16 +1,16 @@
 # Exercise the operator attestation path after offline bootstrap migration
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-27
 
 ## Problem
 
-The single-member, three-member and encrypted restart tests verify local
-preparation and then sign the evidence themselves. That lets all three pass
-even if the operator's attestation path signs a different nonzero digest.
-Only these tests call the context-free offline options wrapper. The operator
-already passes a context to the underlying builder.
+The single-member, three-member and encrypted restart tests previously
+verified local preparation and signed the evidence themselves. All three
+could pass even if the operator signed a different nonzero digest. Only
+these tests used the context-free offline options wrapper. The operator
+already passed a context to the underlying builder.
 
 ## Decisions
 
@@ -30,8 +30,9 @@ already passes a context to the underlying builder.
 
 ## Verification
 
-Run cluster bootstrap and the related server tests with the race detector.
-As a negative control, substitute the manifest's data digest for the proof
-digest at the operator signing call using a temporary Go overlay. The existing
-restart fixture should miss this change and the revised fixture should reject
-it. Keep the overlay out of the repository.
+The cluster bootstrap and related restart tests passed under `-race`.
+A temporary Go overlay substituted the manifest's data digest for the
+durable proof digest at the operator signing call. With the overlay,
+`TestBootstrapEnablementLegacyDataToProtectedDataReady` passed before the
+change and failed at the proof comparison in `attestMigratedMember` after
+the change. The overlay was only used for this check.
