@@ -115,6 +115,30 @@ The first version uses one configured storage ingress. The existing
 shard layer handles leader changes. The all-group timed fence favors
 correctness over throughput and may reject reads under concurrent writes.
 
+### Separate handshake capacity from authenticated sessions
+
+Keep the authenticated limits at 64 Redis sessions and 32 storage data
+sessions. Each listener has a separate pool of at most 16 pending mTLS
+handshakes, with at most four per source IPv4 address or IPv6 /64. Use
+the TCP peer address, normalize IPv4-mapped IPv6 addresses and reject
+unrecognized sources. A shared NAT or proxy shares that pending limit.
+Close excess connections immediately and continue accepting. Bound the
+source table by the pending pool and remove entries as counts reach zero.
+
+Only transfer a connection to the session pool after the full TLS
+handshake, including verification of the client identity. Keep the
+existing five-second handshake deadlines. On storage, wrap the gRPC
+transport credentials and preserve TLS authentication information, ALPN
+and the same admission policy through credential cloning. On Redis,
+transfer before reading any commands. Refuse sessions when full. Close
+releases the current slot exactly once, including cancellation and
+concurrent close. No connection evicts an existing session.
+
+Test admission, refusal, reuse and shutdown on both transports. This
+isolates pending work from authenticated capacity. Networks with many
+sources can still exhaust the pending pool. Keep both endpoints private
+and apply network admission controls at the deployment boundary.
+
 ### Re-sample the clock before issuing a snapshot
 
 An idle three-voter test with two compute clients returned 18 TRYAGAIN
