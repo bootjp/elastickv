@@ -114,6 +114,47 @@ The first version uses one configured storage ingress. The existing
 shard layer handles leader changes. The all-group timed fence favors
 correctness over throughput and may reject reads under concurrent writes.
 
+### Bound storage reads before allocation
+
+Apply a cumulative 4 MiB materialization budget to each projection in
+addition to the encoded reply limit. Storage creates it after validating
+the plan. Compute cannot supply or increase it. Share the remaining bytes
+across point and presence probes, scan pages, discarded rows, staged
+versions and remote leader reads. This can reject a small final reply that
+required a large amount of intermediate data. Stop with a limit error,
+discard partial results and release the read pin.
+
+Use a generic, opt-in request budget below the adapter. Check stored
+lengths before fetching out-of-line values, copying or decrypting them.
+Charge scan keys and stored values, including envelope overhead. After
+authentication and before decompression reserve any additional expansion
+using the decoded length. Preserve authenticated visibility checks. The
+budget measures logical read work, excluding engine block caches, allocator
+overhead and temporary copies of already bounded data.
+Ordinary reads without the budget keep their existing behavior.
+
+The budget includes migration data stored in the control keyspace. Charge
+copied V4 rows, projected event pages and metadata read from a pinned
+generation before materializing them. Cold verification must complete
+within the allowance or return a limit error without caching a partial
+verification. A normal, unbudgeted read can warm the cache. A request
+running out of bytes must never invalidate a verified generation. Keep
+invalidation for actual data or verification failures. Check that both
+point and range reads still work after a limited request fails, for cold
+and warm generations.
+
+Forward only the remaining allowance with internally routed RawGet and
+RawScanAt calls. Cap receive size, require the peer to acknowledge usage
+and debit that usage before accepting a response or reading the next page.
+Use opt-in gRPC metadata so the protobufs and stored records stay unchanged.
+Missing or invalid accounting fails the read. Upgrade all storage peers
+before enabling the compute listener. An older peer can ignore the request
+metadata even though the caller rejects its result.
+
+Test in-memory and Pebble point reads and scans, encrypted compressed
+values, cumulative limits, forwarding and mixed versions. Use small test
+budgets and verify the original reads still succeed without a budget.
+
 ## Verification and rollout
 
 1. Check plan authorization, limits, cancellation, terminal ownership,
