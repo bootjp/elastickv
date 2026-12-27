@@ -56,8 +56,10 @@ func TestVersionTreeScanReadBudget(t *testing.T) {
 	// At timestamp 1, b consumes a physical visit but no materialized bytes.
 	for _, reverse := range []bool{false, true} {
 		scan, first := st.ScanAtPhysicalLimit, a
+		var wantPartial []*KVPair
 		if reverse {
 			scan, first = st.ReverseScanAtPhysicalLimit, c
+			wantPartial = []*KVPair{{Key: c, Value: value}}
 		}
 		page := WithReadByteBudget(ctx, len(first)+len(value))
 		rows, limited, err := scan(page, nil, nil, 3, 2, 1)
@@ -70,8 +72,10 @@ func TestVersionTreeScanReadBudget(t *testing.T) {
 
 		// The next visible row cannot fit, independently of the visit limit.
 		short := WithReadByteBudget(ctx, len(a)+len(c)+2*len(value)-1)
-		_, _, err = scan(short, nil, nil, 3, 3, 1)
+		rows, limited, err = scan(short, nil, nil, 3, 3, 1)
 		require.ErrorIs(t, err, ErrReadBudgetExceeded)
+		require.False(t, limited)
+		require.Equal(t, wantPartial, rows, "reverse=%t", reverse)
 		require.Equal(t, len(first)+len(value)-1, ReadBudgetFromContext(short).Remaining())
 	}
 
