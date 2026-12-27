@@ -18,7 +18,6 @@ import (
 	"github.com/bootjp/elastickv/internal"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
-	"golang.org/x/net/netutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -94,7 +93,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	const maxClients = 64
 	slog.Info("redis compute listening", "address", lis.Addr().String())
-	return serve(ctx, netutil.LimitListener(lis, maxClients), frontend, pb.NewComputeReadClient(conn))
+	return serve(ctx, internal.NewComputeListener(lis, maxClients), frontend, pb.NewComputeReadClient(conn))
 }
 
 func serve(parent context.Context, lis net.Listener, cfg *tls.Config, client pb.ComputeReadClient) error {
@@ -119,7 +118,7 @@ func serve(parent context.Context, lis net.Listener, cfg *tls.Config, client pb.
 			defer raw.Close()
 			stopClient := context.AfterFunc(ctx, func() { _ = raw.Close() })
 			defer stopClient()
-			serveClient(ctx, tls.Server(raw, cfg), client)
+			serveClient(ctx, raw, cfg, client)
 		})
 	}
 }

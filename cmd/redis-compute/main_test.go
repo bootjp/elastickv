@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -186,7 +187,14 @@ func TestComputeProcessBoundary(t *testing.T) {
 	line, err = r.ReadString('\n')
 	require.NoError(t, err)
 	require.Equal(t, "cache:k\r\n", line)
+	pending, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+	defer pending.Close()
+	require.NoError(t, pending.SetReadDeadline(time.Now().Add(10*time.Second)))
 	stopCompute()
+	_, err = pending.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
 	_, err = r.ReadByte()
 	require.Error(t, err)
 

@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"net"
 	"strconv"
 	"time"
 
 	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/internal"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
 )
@@ -20,9 +22,9 @@ const (
 	maxPayload   = adapter.ComputeMaxKeyBytes + 128
 )
 
-func serveClient(ctx context.Context, conn *tls.Conn, client pb.ComputeReadClient) {
+func serveClient(ctx context.Context, raw net.Conn, cfg *tls.Config, client pb.ComputeReadClient) {
 	handshake, cancel := context.WithTimeout(ctx, adapter.ComputeTimeout)
-	err := conn.HandshakeContext(handshake)
+	conn, err := internal.AcceptComputeTLS(handshake, raw, cfg)
 	cancel()
 	if err != nil {
 		return

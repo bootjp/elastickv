@@ -13,11 +13,9 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
-	"golang.org/x/net/netutil"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
@@ -88,11 +86,11 @@ func (r *runtimeServerRunner) prepareComputeListener() error {
 		streamsPerConnection = 8
 		headerLimit          = 16 << 10
 	)
-	r.computeListener = netutil.LimitListener(lis, maxConnections)
+	r.computeListener = internal.NewComputeListener(lis, maxConnections)
 	// Deliberately independent of the node server's service registry,
 	// fallback codec, peer sessions and administrative credentials.
 	r.computeServer = grpc.NewServer(
-		grpc.Creds(credentials.NewTLS(r.compute.tls)),
+		grpc.Creds(internal.ComputeServerCredentials(r.compute.tls)),
 		grpc.MaxRecvMsgSize(adapter.ComputeMaxRequestBytes),
 		grpc.MaxSendMsgSize(adapter.ComputeMaxReplyBytes),
 		grpc.MaxConcurrentStreams(streamsPerConnection),

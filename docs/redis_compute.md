@@ -90,13 +90,20 @@ Compute can accept connections while storage is unavailable.
 
 | Resource | Pilot limit |
 | --- | --- |
-| Compute clients | 64 connections, one command at a time per connection |
+| Pending handshakes | 16 per listener, 4 per IPv4 address or IPv6 /64 |
+| Compute clients | 64 authenticated connections, one command at a time per connection |
 | Frame | 16 arguments, 4,224 payload bytes, 4,096 bytes per key |
-| Data listener | 32 connections, 8 streams per connection, 32 concurrent reads |
+| Data listener | 32 authenticated connections, 8 streams per connection, 32 concurrent reads |
 | Protobuf messages | 128 KiB request, 4 MiB response including encoding |
 | Storage reads | 4 MiB total per GET across all probes, pages and peers |
 | Time | 5 seconds per handshake or RPC, 60 seconds idle |
 | Metadata | Up to 1,024 necessary delta values per collection |
+
+Each listener admits a session after mTLS succeeds. Connections above
+either limit are closed without evicting existing sessions. Clients behind
+the same NAT or proxy share the pending handshake limit. Stagger connection
+bursts and restrict access to both ports at the network boundary. Multiple
+sources can still fill the pending pool.
 
 Storage counts scan keys, stored values with their envelopes, expansion
 during decompression and any rows discarded while resolving types. This

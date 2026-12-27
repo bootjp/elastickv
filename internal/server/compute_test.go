@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"net"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -107,6 +108,10 @@ func TestStorageOnlyComputeEndpoint(t *testing.T) {
 	wrong := dialComputeTest(t, ca, addr, "other.example")
 	_, err = pb.NewComputeReadClient(wrong).Project(ctx, &pb.ComputeReadRequest{})
 	require.Equal(t, codes.Unavailable, status.Code(err))
+	pending, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+	defer pending.Close()
+	require.NoError(t, pending.SetReadDeadline(time.Now().Add(bootstrapE2EWaitTimeout)))
 	require.NoError(t, process.Signal(syscall.SIGTERM))
 	select {
 	case err = <-exited:
@@ -114,6 +119,9 @@ func TestStorageOnlyComputeEndpoint(t *testing.T) {
 	case <-time.After(bootstrapE2EWaitTimeout):
 		t.Fatal("storage failed to drain with a live compute connection")
 	}
+	_, err = pending.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
 	require.Contains(t, get(key), "-TRYAGAIN")
 	var lc net.ListenConfig
 	again, err := lc.Listen(t.Context(), "tcp", addr)
