@@ -35,8 +35,7 @@ func (s *pebbleStore) decodeScanKey(encoded []byte, budget *ReadByteBudget) ([]b
 func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.Iterator, scan pebbleScanOptions) ([]*KVPair, bool, error) {
 	budget := ReadBudgetFromContext(ctx)
 	rows := make([]*KVPair, 0, boundedScanResultCapacity(scan.limit))
-	first, _ := scanIteration(iter, scan.reverse)
-	for visited, valid := 0, first(); valid && len(rows) < scan.limit; visited++ {
+	for visited, valid := 0, scan.firstCandidate(iter); valid && len(rows) < scan.limit; visited++ {
 		if err := ctx.Err(); err != nil {
 			return nil, false, errors.WithStack(err)
 		}

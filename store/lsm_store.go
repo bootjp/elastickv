@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1645,34 +1644,6 @@ func pastScanEnd(userKey, end []byte) bool {
 
 func beforeScanStart(userKey, start []byte) bool {
 	return start != nil && bytes.Compare(userKey, start) < 0
-}
-
-// forwardScanPrefixes remembers only visited keys that can still reappear in
-// this forward scan. All physical versions of a key share its byte prefix,
-// so no version can appear after the iterator has left that prefix range.
-// Comparing against the encoded iterator key also handles extensions that
-// overlap the bytes of another key's MVCC timestamp.
-type forwardScanPrefixes struct {
-	keys [][]byte // Nested prefixes ordered by length.
-}
-
-func (s *forwardScanPrefixes) visited(physical, key []byte) bool {
-	for len(s.keys) > 0 && !bytes.HasPrefix(physical, s.keys[len(s.keys)-1]) {
-		s.keys[len(s.keys)-1] = nil
-		s.keys = s.keys[:len(s.keys)-1]
-	}
-	// The decoded key and all retained prefixes prefix physical. Among them,
-	// equal lengths identify equal keys. A shorter key can arrive late when
-	// an extension sorts between two versions of that key.
-	pos := len(s.keys)
-	for pos > 0 && len(s.keys[pos-1]) > len(key) {
-		pos--
-	}
-	if pos > 0 && len(s.keys[pos-1]) == len(key) {
-		return true
-	}
-	s.keys = slices.Insert(s.keys, pos, key)
-	return false
 }
 
 func (s *pebbleStore) ScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {
