@@ -115,6 +115,9 @@ func TestKeyWaiterRegistry_RepeatedReleasePreservesOtherWaiters(t *testing.T) {
 	release()
 
 	reg.Signal(private)
+	if len(peer.C) != 0 {
+		t.Fatal("private key woke the shared-key waiter")
+	}
 	reg.Signal(shared)
 	testutil.Recv(t, peer.C, time.Second, "releasing a waiter removed its peer")
 	select {
