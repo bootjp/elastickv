@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil/grpctest"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
@@ -287,6 +288,54 @@ func TestComputeForwardedReadBudget(t *testing.T) {
 	rows, err = follower.ScanAt(t.Context(), []byte("a"), nil, 2, 1)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
+}
+
+// Model a presence proof that has to materialize a record before deciding
+// whether the logical owner has a version. Generation reads do this even
+// when an ordinary RawGet returns no visible value.
+type computePresenceStore struct{ store.MVCCStore }
+
+func (s computePresenceStore) VersionExistsAtOrBefore(ctx context.Context, _ []byte, ts uint64) (bool, error) {
+	_, err := s.GetAt(ctx, []byte("proof"), ts)
+	return false, err
+}
+
+func TestComputeForwardedPresenceBudget(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, []byte("m"), 1)
+	routes.UpdateRoute([]byte("m"), nil, 2)
+	primary, replica, legacy := store.NewMVCCStore(), store.NewMVCCStore(), store.NewMVCCStore()
+	for _, st := range []store.MVCCStore{primary, replica, legacy} {
+		t.Cleanup(func() { require.NoError(t, st.Close()) })
+	}
+	key := store.HashMetaKey([]byte("zebra"))
+	require.NoError(t, primary.PutAt(ctx, []byte("proof"), []byte("abc"), 1, 0))
+	require.NoError(t, legacy.PutAt(ctx, key, []byte("old"), 1, 0))
+	leader := kv.NewShardStore(routes, map[uint64]*kv.ShardGroup{2: {Store: computePresenceStore{primary}}})
+	t.Cleanup(func() { require.NoError(t, leader.Close()) })
+	addr := grpctest.Serve(t, func(server *grpc.Server) {
+		pb.RegisterRawKVServer(server, NewGRPCServer(leader, newLocalAdapterCoordinator(primary)))
+	})
+	engine := &casRPCFollower{leader: raftengine.LeaderInfo{ID: "owner", Address: addr}}
+	shards := kv.NewShardStore(routes, map[uint64]*kv.ShardGroup{
+		1: {Store: legacy}, 2: {Store: replica, Engine: engine},
+	})
+	t.Cleanup(func() { require.NoError(t, shards.Close()) })
+	got, err := shards.GetAt(ctx, key, 1)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
+	limited := store.WithReadByteBudget(ctx, 6)
+	got, err = shards.GetAt(limited, key, 1)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
+	require.Zero(t, store.ReadBudgetFromContext(limited).Remaining())
+	for _, limit := range []int{2, 5} {
+		got, err = shards.GetAt(store.WithReadByteBudget(ctx, limit), key, 1)
+		require.ErrorIs(t, err, store.ErrReadBudgetExceeded)
+		require.Nil(t, got)
+	}
 }
 
 func TestComputeRejectsTruncatedDeltas(t *testing.T) {

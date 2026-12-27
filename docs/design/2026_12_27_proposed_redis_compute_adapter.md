@@ -144,8 +144,10 @@ invalidation for actual data or verification failures. Check that both
 point and range reads still work after a limited request fails, for cold
 and warm generations.
 
-Forward only the remaining allowance with internally routed RawGet and
-RawScanAt calls. Cap receive size, require the peer to acknowledge usage
+Forward only the remaining allowance with internally routed RawGet,
+RawScanAt and per-key RawLatestCommitTS calls. A presence check before
+falling back to a legacy route can read a generation row even when the
+value is absent. Cap receive size, require the peer to acknowledge usage
 and debit that usage before accepting a response or reading the next page.
 Use opt-in gRPC metadata so the protobufs and stored records stay unchanged.
 Missing or invalid accounting fails the read. Upgrade all storage peers

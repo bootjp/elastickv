@@ -101,6 +101,10 @@ func rawReadPayloadBytes(reply any) int {
 	switch r := reply.(type) {
 	case *pb.RawGetResponse:
 		return len(r.GetValue())
+	case *pb.RawLatestCommitTSResponse:
+		// Presence and commit proofs carry no user values. Charge the
+		// peer's actual work, including any generation rows it read.
+		return 0
 	case *pb.RawScanAtResponse:
 		n := 0
 		for _, row := range r.GetKv() {

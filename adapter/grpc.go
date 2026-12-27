@@ -357,7 +357,12 @@ func rawGroupWatermarkError(err error) error {
 	}
 }
 
-func (r *GRPCServer) RawLatestCommitTS(ctx context.Context, req *pb.RawLatestCommitTSRequest) (*pb.RawLatestCommitTSResponse, error) {
+func (r *GRPCServer) RawLatestCommitTS(ctx context.Context, req *pb.RawLatestCommitTSRequest) (_ *pb.RawLatestCommitTSResponse, err error) {
+	ctx, err = kv.BeginRawReadBudget(ctx)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer func() { err = kv.FinishRawReadBudget(ctx, err) }()
 	if err := r.requireReadReady(); err != nil {
 		return nil, err
 	}
