@@ -379,7 +379,7 @@ func TestCommand_GetKeysAndFlagsRejected(t *testing.T) {
 	require.Contains(t, conn.writes[0].s, "unsupported")
 }
 
-// TestCommand_ArgsLenAllowsBare ensures the validateCmd arity check
+// TestCommand_ArgsLenAllowsBare ensures the validateRedisArity check
 // accepts bare `COMMAND` (no subcommand), matching real Redis where
 // `COMMAND` with no args is the canonical "dump all" call.
 func TestCommand_ArgsLenAllowsBare(t *testing.T) {

@@ -1,6 +1,6 @@
 # Run Redis GET on an independent compute host
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-27
 
@@ -20,9 +20,8 @@ mutations as described below.
 
 ## Implementation
 
-The implementation is under review. This document stays Proposed until the
-executable and data endpoint land on `main`, following the
-[design document lifecycle](README.md#filename-convention).
+The executable and data endpoint landed in [#1753](https://github.com/bootjp/elastickv/pull/1753).
+This document describes the default read-only interface.
 
 Build the standalone process from `cmd/redis-compute`. The optional listener in
 `internal/server/compute.go` serves the contract in `proto/compute_read.proto`.

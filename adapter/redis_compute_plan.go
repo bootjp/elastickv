@@ -15,6 +15,8 @@ import (
 const (
 	computeLayoutVersion   = 1
 	ComputeMaxKeyBytes     = 4 << 10
+	ComputeMaxCommandBytes = 128
+	ComputeMaxValueBytes   = 64 << 10
 	ComputeMaxRequestBytes = 128 << 10
 	ComputeMaxReplyBytes   = 4 << 20
 	ComputeTimeout         = 5 * time.Second
@@ -39,12 +41,16 @@ func NewComputeReadPolicy(prefix string) (ComputeReadPolicy, error) {
 // early exits, before issuing a read. A logical owner alone grants no access
 // to caller-selected physical keys.
 func (p ComputeReadPolicy) authorize(req *pb.ComputeReadRequest) error {
+	return p.authorizeLayout(req, redisGetPlan)
+}
+
+func (p ComputeReadPolicy) authorizeLayout(req *pb.ComputeReadRequest, layout func([]byte) *pb.ComputeReadRequest) error {
 	if req.GetVersion() != computeLayoutVersion {
 		return grpcStatusError(codes.FailedPrecondition, "unsupported compute layout")
 	}
 	key := req.GetOwner()
 	if len(p.prefix) == 0 || len(key) > ComputeMaxKeyBytes || !bytes.HasPrefix(key, p.prefix) ||
-		!proto.Equal(req, redisGetPlan(key)) {
+		!proto.Equal(req, layout(key)) {
 		return grpcStatusError(codes.PermissionDenied, "read outside compute grant")
 	}
 	return nil
@@ -71,11 +77,20 @@ func skipRedisGetProbe(owner []byte, probe *pb.ComputeProbe, reply *pb.ComputeRe
 // redisGetPlan is the physical layout shared by the caller and the storage
 // allowlist. Only compute interprets these records as a Redis reply.
 func redisGetPlan(key []byte) *pb.ComputeReadRequest {
+	return redisProjectionPlan(key, pb.ComputeProbe_EXISTS)
+}
+
+// The HLL record carries an inline deadline needed to evaluate write conditions.
+func redisWritePlan(key []byte) *pb.ComputeReadRequest {
+	return redisProjectionPlan(key, pb.ComputeProbe_VALUE)
+}
+
+func redisProjectionPlan(key []byte, hll pb.ComputeProbe_Kind) *pb.ComputeReadRequest {
 	probes := []*pb.ComputeProbe{
 		{Kind: pb.ComputeProbe_VALUE, Key: redisTTLKey(key)},
 		{Kind: pb.ComputeProbe_VALUE, Key: redisStrKey(key), StopOnHit: true},
 		{Kind: pb.ComputeProbe_VALUE, Key: key, StopOnHit: true},
-		{Kind: pb.ComputeProbe_EXISTS, Key: redisHLLKey(key), StopOnHit: true},
+		{Kind: hll, Key: redisHLLKey(key), StopOnHit: true},
 		// A list hit completes type detection. Its expiry is in the base
 		// metadata or the TTL point already read above.
 		{Kind: pb.ComputeProbe_VALUE, Key: store.ListMetaKey(key), StopOnHit: true},

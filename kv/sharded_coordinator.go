@@ -1870,6 +1870,9 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 		return nil, errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
 	singleShard := len(gids) == 1 && c.allReadKeysInShard(req.ReadKeys, gids[0])
+	if !matchesTimedParticipant(ctx, req, singleShard, gids) {
+		return nil, errors.WithStack(ErrReadSnapshotScope)
+	}
 	if err := c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSuppliedStartTS); err != nil {
 		return nil, err
 	}

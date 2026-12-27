@@ -1,4 +1,4 @@
-// Command redis-compute serves read-only Redis clients without joining Raft.
+// Command redis-compute serves authenticated Redis clients without joining Raft.
 package main
 
 import (
@@ -34,11 +34,13 @@ func main() {
 
 type options struct {
 	listen, storage, clientName string
+	enableWrites                bool
 	redisTLS, storageTLS        internal.ComputeTLSFiles
 }
 
 func (o *options) parse(args []string) error {
 	fs := flag.NewFlagSet("redis-compute", flag.ContinueOnError)
+	fs.BoolVar(&o.enableWrites, "enableWrites", false, "Enable single-key Redis writes with an authorized storage listener")
 	fs.StringVar(&o.listen, "listen", "127.0.0.1:6380", "Redis mTLS listen host:port")
 	fs.StringVar(&o.storage, "storageAddress", "", "Storage compute data host:port")
 	fs.StringVar(&o.storageTLS.CA, "storageCA", "", "Storage data server CA file")
@@ -92,11 +94,15 @@ func run(ctx context.Context, args []string) error {
 		return errors.Wrap(err, "Redis listen")
 	}
 	const maxClients = 64
-	slog.Info("redis compute listening", "address", lis.Addr().String())
-	return serve(ctx, internal.NewComputeListener(lis, maxClients), frontend, pb.NewComputeReadClient(conn))
+	client := adapter.RedisComputeClient{Read: pb.NewComputeReadClient(conn)}
+	if opts.enableWrites {
+		client.Write = pb.NewComputeWriteClient(conn)
+	}
+	slog.Info("redis compute listening", "address", lis.Addr().String(), "writes", opts.enableWrites)
+	return serve(ctx, internal.NewComputeListener(lis, maxClients), frontend, client)
 }
 
-func serve(parent context.Context, lis net.Listener, cfg *tls.Config, client pb.ComputeReadClient) error {
+func serve(parent context.Context, lis net.Listener, cfg *tls.Config, client adapter.RedisComputeClient) error {
 	ctx, cancel := context.WithCancel(parent)
 	var clients sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { _ = lis.Close() })

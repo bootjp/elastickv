@@ -123,4 +123,7 @@ type OperationGroup[T OP] struct {
 	// between BeginTxn and Commit is caught before it can produce a
 	// G1c anomaly across a cross-group MoveRange / SplitRange.
 	ObservedRouteVersion uint64
+	// timedGroupID prevents a timed one-phase dispatch from becoming a
+	// different participant or a multi-group operation during routing.
+	timedGroupID uint64
 }
