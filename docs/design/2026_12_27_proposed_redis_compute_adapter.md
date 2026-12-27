@@ -9,9 +9,10 @@ Date: 2026-12-27
 Deliver M2 of [compute and storage separation](2026_12_26_partial_compute_storage_separation.md).
 Move one Redis read path to a replaceable process. A storage-only cluster
 can serve this process with every public protocol listener closed. The
-pilot targets a reserved namespace of a Redis deployment. Combined mode,
-on-disk keys, peer message schemas, ordinary unbudgeted RPCs, membership
-and timestamp issuance stay unchanged.
+pilot targets a reserved namespace of a Redis deployment. On-disk keys,
+peer message schemas, ordinary unbudgeted reads, membership and timestamp
+issuance stay unchanged. Combined mode gains a route check on timed
+mutations as described below.
 
     RESP2 client -- mTLS --> redis-compute -- mTLS --> ComputeRead.Project
                                                         storageOnly node
@@ -100,6 +101,37 @@ A list uses metadata or delta presence regardless of its stored length.
 Live non-strings yield WRONGTYPE.
 Share the Redis decision logic with combined mode where practical and
 test parity on the same data.
+
+### Skip an expired legacy value
+
+The layout policy in the adapter may omit the bare value after a prefixed
+miss when the validated TTL point expires at or before the sampled leader
+instant. Return the normal empty result for this skipped probe. Keep the
+TTL in the response so compute independently applies the same expiration
+rule. Never use the compute host clock. An absent or malformed index
+cannot justify omission. A prefixed string still takes precedence.
+
+Continue the remaining type probes. A collection can have a live inline
+expiry even when a stale secondary index exists. As in normal Redis
+operation, assume a single logical type per key. Repairing simultaneous
+string and collection encodings is outside this pilot. Do not synthesize a
+value, read the expired bytes for a presence proof or change the grant,
+wire layout, storage budget or final validation. Test a bare string larger
+than the budget at, before and after expiry, and inline precedence.
+
+### Carry the timed read route into single-group writes
+
+Keeping single-group positions for compute also gives timed Lua mutations
+a catalog version. Check it immediately before dispatch and carry its
+existing wire encoding on the operation copy. Reject a conflicting caller
+version or a changed catalog before calling the coordinator. A transition
+from version zero is checked locally even while zero remains unpinned on
+the wire for older peers. Preserve the original timestamp, including the
+initial cut of one for an empty group. No additional barrier, clock sample
+or strict single-group index check is required for a script. Leave
+unsharded dispatch and multi-group OCC floor selection unchanged. Exercise
+both unchanged and advanced catalogs, including a single-group route that
+retains its group ID.
 
 ### Limits and deployment
 
