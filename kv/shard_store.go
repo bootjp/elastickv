@@ -482,12 +482,13 @@ func (s *ShardStore) routeHasVersionAtOrBeforeRemote(ctx context.Context, route 
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := pb.NewRawKVClient(conn).RawLatestCommitTS(rpcCtx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		Key:                key,
 		ReadRouteVersion:   readRouteVersion,
 		GroupId:            route.GroupID,
 		VersionVisibleAtTs: ts,
-	})
+	}
+	resp, err := callRawRead(rpcCtx, req, pb.NewRawKVClient(conn).RawLatestCommitTS)
 	if err != nil {
 		return false, false, errors.WithStack(err)
 	}
@@ -1117,9 +1118,10 @@ func (s *ShardStore) proxyCommittedVersionAt(ctx context.Context, group *ShardGr
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := pb.NewRawKVClient(conn).RawLatestCommitTS(rpcCtx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		Key: key, GroupId: groupID, ReadRouteVersion: routeVersion, ExactVersionAtTs: commitTS,
-	})
+	}
+	resp, err := callRawRead(rpcCtx, req, pb.NewRawKVClient(conn).RawLatestCommitTS)
 	if err != nil {
 		return false, errors.Wrap(err, "probe exact committed version")
 	}
@@ -2964,12 +2966,13 @@ func (s *ShardStore) routeHasVersionsAtOrBeforeRemote(
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawLatestCommitTS(rpcCtx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		KeyBatch:           pb.EncodeRawLatestCommitTSKeyBatch(keys),
 		ReadRouteVersion:   readRouteVersion,
 		GroupId:            route.GroupID,
 		VersionVisibleAtTs: ts,
-	})
+	}
+	resp, err := callRawRead(rpcCtx, req, cli.RawLatestCommitTS)
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
@@ -4986,11 +4989,12 @@ func (s *ShardStore) proxyLatestCommitTS(ctx context.Context, g *ShardGroup, key
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawLatestCommitTS(ctx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		Key:              key,
 		GroupId:          groupID,
 		ReadRouteVersion: readRouteVersion,
-	})
+	}
+	resp, err := callRawRead(ctx, req, cli.RawLatestCommitTS)
 	if err != nil {
 		return 0, false, errors.WithStack(err)
 	}

@@ -40,13 +40,17 @@ func (s *pebbleStore) exportMemComparableVersions(ctx context.Context, reader pe
 }
 
 func (s *pebbleStore) collectMemComparableVersions(ctx context.Context, iter *pebble.Iterator, opts ExportVersionsOptions, pos exportCursorPosition, result ExportVersionsResult) (ExportVersionsResult, error) {
+	budget := ReadBudgetFromContext(ctx)
 	for valid := s.seekMemComparableExport(iter, pos); valid; {
 		if err := ctx.Err(); err != nil {
 			return ExportVersionsResult{}, errors.WithStack(err)
 		}
-		key, ts := s.keys.decode(iter.Key())
-		if key == nil {
-			return ExportVersionsResult{}, errors.New("invalid MemComparable key in exported MVCC range")
+		key, ts, err := s.decodeScanKey(iter.Key(), budget)
+		if err != nil {
+			return ExportVersionsResult{}, err
+		}
+		if err := budget.reserveStoredValue(iter); err != nil {
+			return ExportVersionsResult{}, err
 		}
 		if ts <= opts.MinCommitTSExclusive {
 			result.ScannedBytes += versionExportSize(key, len(iter.Value()))
@@ -57,9 +61,9 @@ func (s *pebbleStore) collectMemComparableVersions(ctx context.Context, iter *pe
 			valid = iter.SeekGE(s.keys.versionEnd(key))
 			continue
 		}
-		cont, err := s.exportPebbleVersion(iter, opts, key, ts, &result)
+		cont, err := s.exportPebbleVersion(iter, opts, key, ts, &result, budget)
 		if err != nil || !cont {
-			return result, err
+			return result.stopPage(err)
 		}
 		valid = iter.Next()
 	}

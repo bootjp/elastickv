@@ -22,6 +22,7 @@ import (
 // gRPC/Raft address (--address) belongs to the Raft topology, not here.
 type listenerFlags struct {
 	storageOnly           bool
+	compute               computeFlags
 	redisAddress          string
 	redisLuaMaxIdleStates int
 	dynamoAddress         string
@@ -40,6 +41,7 @@ type listenerFlags struct {
 }
 
 func (f *listenerFlags) register(fs *flag.FlagSet) {
+	f.compute.register(fs)
 	fs.BoolVar(&f.storageOnly, "storageOnly", false, "Serve KV over gRPC without Redis, DynamoDB, S3, SQS listeners or a FUSE mount")
 	fs.StringVar(&f.redisAddress, redisAddressFlag, "localhost:6379", "TCP host+port for redis")
 	fs.IntVar(&f.redisLuaMaxIdleStates, "redisLuaMaxIdleStates", adapter.DefaultLuaPoolMaxIdle, "Maximum number of idle *lua.LState instances retained by the Redis Lua VM pool. Each state holds ~200 KiB; lower values reduce steady-state memory at the cost of more allocations under burst, higher values absorb bursts at the cost of memory floor. Non-positive values clamp to the default.")

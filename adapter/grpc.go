@@ -223,9 +223,13 @@ func (r *GRPCServer) grpcServesScanTargets(targets []kv.ReadFenceTarget) bool {
 }
 
 func (r *GRPCServer) RawGet(ctx context.Context, req *pb.RawGetRequest) (response *pb.RawGetResponse, err error) {
+	ctx, err = kv.BeginRawReadBudget(ctx)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
 	var readTS uint64
 	defer func() {
-		err = projectRawReadHandoffError(err)
+		err = kv.FinishRawReadBudget(ctx, projectRawReadHandoffError(err))
 		r.traceRawGet(ctx, req, readTS, response, err)
 	}()
 	return retryRawReadHandoff(ctx, req, func(ctx context.Context) (*pb.RawGetResponse, error) {
@@ -358,7 +362,12 @@ func rawGroupWatermarkError(err error) error {
 	}
 }
 
-func (r *GRPCServer) RawLatestCommitTS(ctx context.Context, req *pb.RawLatestCommitTSRequest) (*pb.RawLatestCommitTSResponse, error) {
+func (r *GRPCServer) RawLatestCommitTS(ctx context.Context, req *pb.RawLatestCommitTSRequest) (_ *pb.RawLatestCommitTSResponse, err error) {
+	ctx, err = kv.BeginRawReadBudget(ctx)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer func() { err = kv.FinishRawReadBudget(ctx, err) }()
 	if err := r.requireReadReady(); err != nil {
 		return nil, err
 	}
@@ -526,7 +535,12 @@ func (r *GRPCServer) rawVersionVisibleAt(ctx context.Context, req *pb.RawLatestC
 	return visible, supported, errors.WithStack(err)
 }
 
-func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*pb.RawScanAtResponse, error) {
+func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (_ *pb.RawScanAtResponse, err error) {
+	ctx, err = kv.BeginRawReadBudget(ctx)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer func() { err = kv.FinishRawReadBudget(ctx, err) }()
 	readRequest := kv.NewReadRequest(ctx, r.coordinator, r.store, r.readTracker)
 	defer readRequest.Close()
 	ctx = readRequest.Context()
@@ -550,6 +564,10 @@ func (r *GRPCServer) RawScanAt(ctx context.Context, req *pb.RawScanAtRequest) (*
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	return r.rawScanPage(ctx, readRequest, snapshot, req, limit)
+}
+
+func (r *GRPCServer) rawScanPage(ctx context.Context, readRequest *kv.ReadRequest, snapshot kv.ReadSnapshot, req *pb.RawScanAtRequest, limit int) (*pb.RawScanAtResponse, error) {
 	// Keep the extra row inside the receiver. A zero limit still returns
 	// an empty page and therefore has no continuation key.
 	fetchLimit := limit + min(limit, 1)

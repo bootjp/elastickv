@@ -15,14 +15,13 @@ func readRawScanPages(ctx context.Context, client pb.RawKVClient, req *pb.RawSca
 	maxPage := int64(DefaultRawKVScanLimit)
 	remaining := req.GetLimit()
 	if remaining <= 0 {
-		page, err := client.RawScanAt(ctx, req)
-		return page, errors.WithStack(err)
+		return callRawRead(ctx, req, client.RawScanAt)
 	}
 
 	out := &pb.RawScanAtResponse{}
 	for remaining > 0 {
 		req.Limit = min(remaining, maxPage)
-		page, err := client.RawScanAt(ctx, req)
+		page, err := callRawRead(ctx, req, client.RawScanAt)
 		if err != nil {
 			receiverLimit, ok := rawKVScanLimitFromError(err)
 			if !ok || receiverLimit >= req.Limit {

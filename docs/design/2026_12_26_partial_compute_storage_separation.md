@@ -21,9 +21,11 @@ independence work and can be reviewed independently of PR #1709.
 M0 adds the retained-snapshot contract test in
 `adapter/grpc_retained_snapshot_test.go`. M1 adds `--storageOnly` and the
 startup, maintenance, shutdown and restart tests in
-`internal/server/storage_only_test.go`. M2 through M4 remain open.
-In particular, a standalone compute binary and scoped data endpoint
-are future work.
+`internal/server/storage_only_test.go`.
+[M2](2026_12_27_proposed_redis_compute_adapter.md) is under review. It
+introduces `cmd/redis-compute` and a scoped `ComputeRead.Project` endpoint
+for Redis GET. The [deployment guide](../redis_compute.md) describes its
+namespace, mTLS requirements and limits. M3 and M4 remain open.
 
 ## Dependencies before M1
 

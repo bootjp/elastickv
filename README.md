@@ -82,8 +82,10 @@ Omit the four protocol addresses, their Raft proxy maps,
 `--sqsPublicEndpoint` and `--filesystemMount`. Nonempty values conflict
 with this mode, including explicitly supplied default addresses.
 Keep any required `--sqsFifoPartitionMap` and S3 blob peer settings.
-Use this mode for KV workloads. Protocol clients that rely on forwarding
-to a leader need a combined deployment until remote adapters are available.
+For a read-only Redis workload, run [Redis compute](docs/redis_compute.md)
+on a separate host. It accepts RESP2 `GET` over mutual TLS and uses a
+dedicated storage data port. Other Redis commands and protocol clients
+that rely on leader forwarding still require combined nodes.
 To switch back, drain traffic and restart without `--storageOnly` using
 the original listener settings and the same node ID and data directory.
 
