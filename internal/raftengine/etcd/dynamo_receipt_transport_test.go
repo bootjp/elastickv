@@ -52,6 +52,30 @@ func TestDynamoReceiptTransportVoteAndLogBarrier(t *testing.T) {
 	}
 }
 
+func TestDynamoReceiptSnapshotHeaders(t *testing.T) {
+	t.Parallel()
+
+	raw := peerDecoderWire(t, raftpb.MsgSnap, 1, 2)
+	var msg raftpb.Message
+	require.NoError(t, proto.Unmarshal(raw, &msg))
+	msg.Snapshot.Data = []byte("payload")
+
+	for _, group := range []uint64{0, 7} {
+		tx := &GRPCTransport{dynamoReceiptGroup: group}
+		want := receiptWireTest(group, raw)
+
+		streamed, err := tx.snapshotMessageHeader(msg)
+		require.NoError(t, err)
+		require.Equal(t, want, streamed)
+
+		buffered, payload, err := tx.splitSnapshotMessage(msg)
+		require.NoError(t, err)
+		require.Equal(t, want, buffered)
+		require.Equal(t, []byte("payload"), payload)
+		require.Equal(t, []byte("payload"), msg.Snapshot.Data)
+	}
+}
+
 func TestDynamoReceiptTransportPrejoinSnapshot(t *testing.T) {
 	t.Parallel()
 	raw := peerDecoderWire(t, raftpb.MsgSnap, 1, 2)

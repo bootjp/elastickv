@@ -55,16 +55,6 @@ func (e *Engine) RequiresDynamoItemReceipts() bool {
 	return e != nil && e.dynamoReceiptGroup != 0
 }
 
-func receiptWireHeader(group uint64) []byte {
-	if group == 0 {
-		return nil
-	}
-	b := make([]byte, receiptWireSize)
-	copy(b, receiptWireMagic)
-	binary.BigEndian.PutUint64(b[len(receiptWireMagic):], group)
-	return b
-}
-
 func marshalRaftMessage(group uint64, msg *raftpb.Message) ([]byte, error) {
 	if group == 0 {
 		data, err := proto.Marshal(msg)
@@ -75,13 +65,6 @@ func marshalRaftMessage(group uint64, msg *raftpb.Message) ([]byte, error) {
 	binary.BigEndian.PutUint64(data[len(receiptWireMagic):], group)
 	raw, err := (proto.MarshalOptions{}).MarshalAppend(data, msg)
 	return raw, errors.WithStack(err)
-}
-
-func (t *GRPCTransport) receiptSnapshotHeader(header []byte) []byte {
-	if t.dynamoReceiptGroup == 0 {
-		return header
-	}
-	return append(receiptWireHeader(t.dynamoReceiptGroup), header...)
 }
 
 func unframeReceiptMessage(group uint64, data []byte) ([]byte, error) {

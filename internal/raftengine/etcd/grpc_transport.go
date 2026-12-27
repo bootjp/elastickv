@@ -553,7 +553,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 		}
 	}()
 
-	header, err := snapshotMessageHeader(msg)
+	header, err := t.snapshotMessageHeader(msg)
 	if err != nil {
 		return err
 	}
@@ -569,7 +569,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	// receiver-side total when a follower fails to restore. A mismatch points
 	// at transport truncation; a match points at a format/parsing issue.
 	counter := &countingReadCloser{inner: rc}
-	if err := sendSnapshotReaderChunks(stream, t.receiptSnapshotHeader(header), limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}
@@ -1241,7 +1241,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return err
 	}
 
-	header, payload, err := splitSnapshotMessage(msg)
+	header, payload, err := t.splitSnapshotMessage(msg)
 	if err != nil {
 		return err
 	}
@@ -1251,7 +1251,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return errors.WithStack(err)
 	}
 
-	if err := sendSnapshotReaderChunks(stream, t.receiptSnapshotHeader(header), limitSnapshotReader(ctx, bytes.NewReader(payload)), t.chunkSize()); err != nil &&
+	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, bytes.NewReader(payload)), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
 	}
@@ -1349,11 +1349,8 @@ func (t *GRPCTransport) chunkSize() int {
 	return defaultSnapshotChunkSize
 }
 
-func splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
-	if msg.Snapshot == nil {
-		return nil, nil, errors.WithStack(errSnapshotMessageNil)
-	}
-	header, err := snapshotMessageHeader(msg)
+func (t *GRPCTransport) splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
+	header, err := t.snapshotMessageHeader(msg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1368,16 +1365,12 @@ func snapshotMetadataOnly(snapshot *raftpb.Snapshot) *raftpb.Snapshot {
 	return metadata
 }
 
-func snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
+func (t *GRPCTransport) snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
 	if msg.Snapshot == nil {
 		return nil, errors.WithStack(errSnapshotMessageNil)
 	}
 	msg.Snapshot = snapshotMetadataOnly(msg.Snapshot)
-	header, err := proto.Marshal(&msg)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	return header, nil
+	return marshalRaftMessage(t.dynamoReceiptGroup, &msg)
 }
 
 // sendSnapshotChunk returns io.EOF unchanged when the receiver has already
