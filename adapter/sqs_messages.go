@@ -1178,10 +1178,12 @@ type sqsMsgCandidate struct {
 }
 
 type sqsGroupScanner interface {
+	store.MVCCStore
 	ScanGroupAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error)
 }
 
 type sqsGroupGetter interface {
+	store.MVCCStore
 	GetGroupAt(ctx context.Context, groupID uint64, key []byte, ts uint64) ([]byte, error)
 }
 

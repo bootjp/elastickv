@@ -50,10 +50,12 @@ type rawGroupCommitTSReader interface {
 }
 
 type rawReadFenceScanner interface {
+	store.MVCCStore
 	ScanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, reverse bool, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error)
 }
 
 type rawReadFenceKeyScanner interface {
+	store.MVCCStore
 	ScanKeysAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, groupID uint64, readRouteVersion uint64) ([][]byte, error)
 }
 
@@ -68,6 +70,7 @@ type rawGroupGetter interface {
 }
 
 type rawGroupScanner interface {
+	store.MVCCStore
 	ScanGroupAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error)
 }
 
@@ -83,10 +86,12 @@ type rawVersionPresenceBatchReader interface {
 }
 
 type rawGroupReverseScanner interface {
+	store.MVCCStore
 	ReverseScanGroupAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error)
 }
 
 type rawGroupKeyScanner interface {
+	store.MVCCStore
 	ScanGroupKeysAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([][]byte, error)
 }
 
