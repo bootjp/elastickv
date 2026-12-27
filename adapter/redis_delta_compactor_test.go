@@ -36,11 +36,22 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyString(t *testing.T) {
 	t.Parallel()
 
 	st, c := newDeltaCompactorTestFixture(t)
-	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	ctx := t.Context()
 	key := []byte("ttl:migrate:string")
 	expireAt := time.Now().Add(time.Hour)
 	require.NoError(t, st.PutAt(ctx, redisStrKey(key), []byte("value"), 1, 0))
 	require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(expireAt), 2, 0))
+
+	withFallback, withoutFallback := legacyTTLReaders(t, st)
+	before := st.LastCommitTS()
+	got, err := withFallback.ttlAt(ctx, key, before)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, expireAt.UnixMilli(), got.UnixMilli())
+	got, err = withoutFallback.ttlAt(ctx, key, before)
+	require.NoError(t, err)
+	require.Nil(t, got)
 
 	require.NoError(t, c.SyncOnce(ctx))
 
@@ -52,6 +63,12 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyString(t *testing.T) {
 	require.Equal(t, []byte("value"), value)
 	require.NotNil(t, ttl)
 	require.Equal(t, redisExpireAtMillis(expireAt), redisExpireAtMillis(*ttl))
+
+	// After migration the same deadline must be readable without the legacy index.
+	got, err = withoutFallback.ttlAt(ctx, key, readTS)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, expireAt.UnixMilli(), got.UnixMilli())
 }
 
 func TestDeltaCompactor_TTLInlineMigratesLegacyHLL(t *testing.T) {
@@ -196,44 +213,32 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyStreamTTL(t *testing.T) {
 	require.Empty(t, got.Entries)
 }
 
-func TestRedisTTLAt_LegacyFallbackCanBeDisabled(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	st := store.NewMVCCStore()
-	key := []byte("ttl:fallback:disabled")
-	expireAt := time.Now().Add(time.Hour)
-	require.NoError(t, st.PutAt(ctx, redisStrKey(key), []byte("legacy"), 1, 0))
-	require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(expireAt), 2, 0))
-
-	withFallback := &RedisServer{store: st}
-	got, err := withFallback.ttlAt(ctx, key, 2)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-
-	withoutFallback := &RedisServer{store: st, disableLegacyTTLReadFallback: true}
-	got, err = withoutFallback.ttlAt(ctx, key, 2)
-	require.NoError(t, err)
-	require.Nil(t, got)
+func legacyTTLReaders(t *testing.T, st store.MVCCStore) (*RedisServer, *RedisServer) {
+	t.Helper()
+	withFallback := NewRedisServer(nil, "", st, nil, nil, nil)
+	t.Cleanup(func() { require.NoError(t, withFallback.Close()) })
+	withoutFallback := NewRedisServer(nil, "", st, nil, nil, nil, WithRedisLegacyTTLReadFallback(false))
+	t.Cleanup(func() { require.NoError(t, withoutFallback.Close()) })
+	return withFallback, withoutFallback
 }
 
 func TestRedisHasExpiredSkipsLegacyTTLWhenFallbackDisabled(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("ttl:fallback:non-string")
 	legacyMeta := make([]byte, redisSimpleMetaLegacySizeBytes)
 	binary.BigEndian.PutUint64(legacyMeta, 1)
 	require.NoError(t, st.PutAt(ctx, store.HashMetaKey(key), legacyMeta, 1, 0))
 	require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(time.Now().Add(-time.Minute)), 2, 0))
 
-	withFallback := &RedisServer{store: st}
+	withFallback, withoutFallback := legacyTTLReaders(t, st)
 	expired, err := withFallback.hasExpired(ctx, key, 2, true)
 	require.NoError(t, err)
 	require.True(t, expired)
 
-	withoutFallback := &RedisServer{store: st, disableLegacyTTLReadFallback: true}
 	expired, err = withoutFallback.hasExpired(ctx, key, 2, true)
 	require.NoError(t, err)
 	require.False(t, expired)
