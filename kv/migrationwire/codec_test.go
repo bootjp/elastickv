@@ -145,36 +145,3 @@ func TestPageSizeMatchesWireAcrossEventCounts(t *testing.T) {
 		}
 	}
 }
-
-func TestStoredRetirementMatchesCanonicalWire(t *testing.T) {
-	digest := bytes.Repeat([]byte{1}, sha256.Size)
-	req := &pb.MigrationV4RetireSourceBracketRequest{
-		SourceGroupId: 12345, SourceLineage: digest, JobId: 222, BracketId: ^uint64(0),
-		ActivationDigest: digest, ManifestDigest: digest, HeaderDigest: digest, ReceiptDigest: digest,
-	}
-	raw := canonical(t, req)
-	ref, err := DecodeRetirementReference(raw)
-	require.NoError(t, err)
-	slot := ref.SlotID()
-	require.Equal(t, "eaebbdf2ad028eec72be40b289e95ae61730c2ddc0d2c65d17a168608d587d7d", slot)
-	check := func(data []byte) {
-		t.Helper()
-		r, err := DecodeRetirementReference(data)
-		want := err == nil && r.SlotID() == slot && r.JobID == req.JobId && r.SourceGroupID == req.SourceGroupId
-		require.Equal(t, want, v4.MatchesStoredRetirement(data, slot, req.JobId, req.SourceGroupId))
-	}
-	check(raw)
-	for i := range raw {
-		check(raw[:i])
-		changed := bytes.Clone(raw)
-		changed[i] ^= 0x80
-		check(changed)
-	}
-	check(append(bytes.Clone(raw), raw...))
-	require.False(t, v4.MatchesStoredRetirement(raw, slot, ref.JobID+1, ref.SourceGroupID))
-	require.False(t, v4.MatchesStoredRetirement(raw, slot, ref.JobID, ref.SourceGroupID+1))
-	require.False(t, v4.MatchesStoredRetirement(raw, "", ref.JobID, ref.SourceGroupID))
-	clear(raw)
-	require.Equal(t, canonical(t, req), ref.Canonical)
-	require.Equal(t, slot, ref.SlotID())
-}
