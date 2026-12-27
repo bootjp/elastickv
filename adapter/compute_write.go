@@ -82,7 +82,7 @@ func (s *computeWriteServer) transact(ctx context.Context, stream pb.ComputeWrit
 			if err != nil {
 				return err
 			}
-			outcome = s.apply(active, snap, plan.Owner, d, hasCollectionRows(plan, reply))
+			outcome = s.apply(active, snap, plan.Owner, d, projectedCollection(plan, reply))
 			return nil
 		})
 	})
@@ -108,7 +108,7 @@ func receiveComputeDecision(stream pb.ComputeWrite_MutateServer) (*pb.ComputeDec
 	return frame.GetDecision(), nil
 }
 
-func (s *computeWriteServer) apply(ctx context.Context, snap computeSnapshot, key []byte, d *pb.ComputeDecision, cleanup bool) pb.ComputeWriteResponse_Outcome {
+func (s *computeWriteServer) apply(ctx context.Context, snap computeSnapshot, key []byte, d *pb.ComputeDecision, points redisProjection) pb.ComputeWriteResponse_Outcome {
 	if !validComputeDecision(d) || s.blocked() || ctx.Err() != nil {
 		return pb.ComputeWriteResponse_REJECTED
 	}
@@ -118,13 +118,13 @@ func (s *computeWriteServer) apply(ctx context.Context, snap computeSnapshot, ke
 		}
 		return pb.ComputeWriteResponse_KEPT
 	}
-	return s.commit(ctx, snap, key, d, cleanup)
+	return s.commit(ctx, snap, key, d, points)
 }
 
-func (s *computeWriteServer) commit(ctx context.Context, snap computeSnapshot, key []byte, d *pb.ComputeDecision, cleanup bool) pb.ComputeWriteResponse_Outcome {
+func (s *computeWriteServer) commit(ctx context.Context, snap computeSnapshot, key []byte, d *pb.ComputeDecision, points redisProjection) pb.ComputeWriteResponse_Outcome {
 	change := redisComputeMutation(key, d)
-	if cleanup {
-		if err := snap.clearCollection(ctx, key, &change); err != nil {
+	if points != nil {
+		if err := snap.clearCollection(ctx, key, &change, points); err != nil {
 			if errors.IsAny(err, errComputeLimit, store.ErrReadBudgetExceeded) {
 				return pb.ComputeWriteResponse_LIMIT_EXCEEDED
 			}

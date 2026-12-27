@@ -15,6 +15,7 @@ import (
 const (
 	computeLayoutVersion   = 1
 	ComputeMaxKeyBytes     = 4 << 10
+	ComputeMaxCommandBytes = 128
 	ComputeMaxValueBytes   = 64 << 10
 	ComputeMaxRequestBytes = 128 << 10
 	ComputeMaxReplyBytes   = 4 << 20

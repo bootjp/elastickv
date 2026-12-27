@@ -50,8 +50,18 @@ func invalidComputeWrite(name string, args [][]byte) []byte {
 	if len(args[1]) > ComputeMaxKeyBytes {
 		return redcon.AppendError(nil, "ERR key too long")
 	}
-	if len(computeSetValue(name, args)) > ComputeMaxValueBytes {
+	value := computeSetValue(name, args)
+	if len(value) > ComputeMaxValueBytes {
 		return redcon.AppendError(nil, "ERR value too long")
+	}
+	// Neither a short key nor a short value increases the option budget.
+	// SETEX places its seconds before the value.
+	commandBytes := len(args[0])
+	for _, part := range args[2:] {
+		commandBytes += len(part)
+	}
+	if commandBytes-len(value) > ComputeMaxCommandBytes {
+		return redcon.AppendError(nil, "ERR command and options too long")
 	}
 	return nil
 }

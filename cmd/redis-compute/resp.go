@@ -18,7 +18,7 @@ const (
 	idleTimeout  = time.Minute
 	writeTimeout = 2 * adapter.ComputeTimeout
 	maxArguments = 16
-	maxPayload   = adapter.ComputeMaxKeyBytes + 128
+	maxPayload   = adapter.ComputeMaxKeyBytes + adapter.ComputeMaxCommandBytes
 )
 
 func serveClient(ctx context.Context, raw net.Conn, cfg *tls.Config, client adapter.RedisComputeClient) {

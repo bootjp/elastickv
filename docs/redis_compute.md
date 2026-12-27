@@ -145,8 +145,9 @@ Expect `+OK` followed by a one-byte bulk string containing `7`.
 | Pending handshakes | 16 per listener, 4 per IPv4 address or IPv6 /64 |
 | Compute clients | 64 authenticated connections, one command at a time per connection |
 | Frame | 16 arguments, 4,096 bytes per key, 4,224 total payload bytes by default or 69,760 with writes enabled |
+| Command name and options | 128 payload bytes combined, independent of the key and value |
 | New string | 65,536 bytes, including binary data |
-| Collection cleanup | 1,024 scanned collection rows and 512 KiB of their keys |
+| Collection cleanup | 1,024 rows and 512 KiB of their keys, including metadata and legacy blobs |
 | Data listener | 32 authenticated connections, 8 streams per connection, 32 concurrent reads and 16 concurrent writes |
 | Protobuf messages | 128 KiB request, 4 MiB response including encoding |
 | Storage reads | 4 MiB per operation across all probes, cleanup, pages and peers |

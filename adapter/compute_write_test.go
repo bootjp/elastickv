@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"pgregory.net/rapid"
 )
 
 type computeWriteFixture struct {
@@ -43,12 +45,12 @@ func (f *computeWriteFixture) Dispatch(ctx context.Context, op *kv.OperationGrou
 	return reply, errors.WithStack(err)
 }
 
-func writeFixture(t *testing.T) *computeWriteFixture {
+func writeFixture(t testing.TB) *computeWriteFixture {
 	t.Helper()
 	return admittedWriteFixture(t, nil)
 }
 
-func admittedWriteFixture(t *testing.T, admission RequestAdmission) *computeWriteFixture {
+func admittedWriteFixture(t testing.TB, admission RequestAdmission) *computeWriteFixture {
 	t.Helper()
 	st := store.NewMVCCStore()
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -125,6 +127,12 @@ func TestComputeWriteCollectionCleanup(t *testing.T) {
 	collision := store.LegacyListMetaDeltaKey(key, 2, 1)
 	stream, err := store.MarshalStreamMeta(store.StreamMeta{Length: 1})
 	require.NoError(t, err)
+	blob, err := marshalHashValue(redisHashValue{"f": "v"})
+	require.NoError(t, err)
+	legacyStream, err := marshalStreamValue(redisStreamValue{})
+	require.NoError(t, err)
+	entry, err := marshalStreamEntry(newRedisStreamEntry("1-1", []string{"a", "b"}))
+	require.NoError(t, err)
 	field := []byte("f")
 	for _, tc := range []struct {
 		name string
@@ -140,9 +148,12 @@ func TestComputeWriteCollectionCleanup(t *testing.T) {
 		{"hash", map[string][]byte{string(store.HashFieldKey(key, field)): field,
 			string(store.HashMetaDeltaKey(key, 1, 0)): store.MarshalHashMetaDelta(store.HashMetaDelta{LenDelta: 1})}},
 		{"set", map[string][]byte{string(store.SetMemberKey(key, field)): field}},
-		{"sorted set", map[string][]byte{string(store.ZSetMemberKey(key, field)): field, string(store.ZSetScoreKey(key, 1, field)): field}},
-		{"stream", map[string][]byte{string(store.StreamMetaKey(key)): stream, string(store.StreamEntryKey(key, 1, 1)): field}},
-		{"old blob", map[string][]byte{string(redisHashKey(key)): field}},
+		{"sorted set", map[string][]byte{string(store.ZSetMemberKey(key, field)): store.MarshalZSetScore(1), string(store.ZSetScoreKey(key, 1, field)): field}},
+		{"stream", map[string][]byte{string(store.StreamMetaKey(key)): stream, string(store.StreamEntryKey(key, 1, 1)): entry}},
+		{"old blob", map[string][]byte{string(redisHashKey(key)): blob}},
+		{"old stream", map[string][]byte{string(redisStreamKey(key)): legacyStream}},
+		{"old list metadata", map[string][]byte{string(store.ListMetaKey(key)): list[:24]}},
+		{"old stream metadata", map[string][]byte{string(store.StreamMetaKey(key)): stream[:24]}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := writeFixture(t)
@@ -390,10 +401,15 @@ func (o *joinedComputeOwner) CancelAndJoin() {
 func TestComputeWriteRejectsMalformedCleanup(t *testing.T) {
 	t.Parallel()
 	key := []byte("cache:corrupt")
+	wrongID, err := marshalStreamEntry(newRedisStreamEntry("2-1", []string{"a", "b"}))
+	require.NoError(t, err)
 	for _, row := range [][]byte{
 		append(store.ListClaimScanPrefix(key), 0),
 		append(store.ListMetaDeltaScanPrefix(key), 0),
 		append(store.StreamEntryScanPrefix(key), 0),
+		store.StreamEntryKey(key, 1, 1),
+		store.StreamEntryKey(key, 1, 2),
+		store.ZSetMemberKey(key, []byte("a")),
 		append(store.ZSetScoreScanPrefix(key), 0),
 		append(store.HashMetaDeltaScanPrefix(key), 0),
 		store.HashMetaDeltaKey(key, 1, 1),
@@ -404,13 +420,121 @@ func TestComputeWriteRejectsMalformedCleanup(t *testing.T) {
 			// The field makes the presence probe succeed without decoding deltas.
 			field := store.HashFieldKey(key, []byte("a"))
 			require.NoError(t, f.store.PutAt(ctx, field, []byte("v"), 1, 0))
-			require.NoError(t, f.store.PutAt(ctx, row, []byte("bad"), 1, 0))
+			raw := []byte("bad")
+			if bytes.Equal(row, store.StreamEntryKey(key, 1, 2)) {
+				raw = wrongID
+			}
+			require.NoError(t, f.store.PutAt(ctx, row, raw, 1, 0))
 			outcome := finishWrite(t, f.open(t, key), &pb.ComputeDecision{Kind: pb.ComputeDecision_ERASE})
 			require.Equal(t, pb.ComputeWriteResponse_REJECTED, outcome)
 			require.Zero(t, f.dispatches.Load())
-			raw, err := f.store.GetAt(ctx, field, f.store.LastCommitTS())
+			unchanged, err := f.store.GetAt(ctx, field, f.store.LastCommitTS())
 			require.NoError(t, err)
-			require.Equal(t, []byte("v"), raw)
+			require.Equal(t, []byte("v"), unchanged)
 		})
 	}
+}
+
+func TestComputeWriteMalformedCollectionAnchor(t *testing.T) {
+	t.Parallel()
+	key := []byte("cache:broken")
+	for _, anchor := range [][]byte{
+		store.ListMetaKey(key), store.HashMetaKey(key), store.SetMetaKey(key), store.ZSetMetaKey(key), store.StreamMetaKey(key),
+		redisHashKey(key), redisSetKey(key), redisZSetKey(key), redisStreamKey(key),
+	} {
+		t.Run(string(anchor), func(t *testing.T) {
+			f := writeFixture(t)
+			require.NoError(t, f.store.PutAt(t.Context(), anchor, []byte("bad"), 1, 0))
+			outcome := finishWrite(t, f.open(t, key), &pb.ComputeDecision{Kind: pb.ComputeDecision_REPLACE, Record: encodeRedisStr([]byte("new"), nil)})
+			require.Equal(t, pb.ComputeWriteResponse_REJECTED, outcome)
+			require.Zero(t, f.dispatches.Load())
+			raw, err := f.store.GetAt(t.Context(), anchor, f.store.LastCommitTS())
+			require.NoError(t, err)
+			require.Equal(t, []byte("bad"), raw)
+			_, err = f.store.GetAt(t.Context(), redisStrKey(key), f.store.LastCommitTS())
+			require.ErrorIs(t, err, store.ErrKeyNotFound)
+		})
+	}
+}
+
+func TestComputeWriteCollectionAnchorBudgets(t *testing.T) {
+	t.Parallel()
+	key := []byte("cache:field")
+	meta := store.HashMetaKey(key)
+	blob := redisHashKey(key)
+	for _, tc := range []struct {
+		name               string
+		anchor             []byte
+		fields, sizeOffset int
+		want               pb.ComputeWriteResponse_Outcome
+	}{
+		{"fields and base", meta, 1023, 0, pb.ComputeWriteResponse_COMMITTED},
+		{"extra base", meta, 1024, 0, pb.ComputeWriteResponse_LIMIT_EXCEEDED},
+		{"extra blob", blob, 1024, 0, pb.ComputeWriteResponse_LIMIT_EXCEEDED},
+		{"exact byte limit", meta, 1, 0, pb.ComputeWriteResponse_COMMITTED},
+		{"over by base", meta, 1, 1, pb.ComputeWriteResponse_LIMIT_EXCEEDED},
+		{"over by blob", blob, 1, 1, pb.ComputeWriteResponse_LIMIT_EXCEEDED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := writeFixture(t)
+			ctx := t.Context()
+			raw := store.MarshalHashMeta(store.HashMeta{Len: int64(tc.fields)})
+			if bytes.Equal(tc.anchor, blob) {
+				var err error
+				raw, err = marshalHashValue(redisHashValue{"older": "v"})
+				require.NoError(t, err)
+			}
+			require.NoError(t, f.store.PutAt(ctx, tc.anchor, raw, 1, 0))
+			for i := range tc.fields {
+				field := []byte(strconv.Itoa(i))
+				if tc.fields == 1 {
+					field = make([]byte, (512<<10)-len(tc.anchor)-len(store.HashFieldScanPrefix(key))+tc.sizeOffset)
+				}
+				require.NoError(t, f.store.PutAt(ctx, store.HashFieldKey(key, field), []byte("v"), 1, 0))
+			}
+			out := finishWrite(t, f.open(t, key), &pb.ComputeDecision{Kind: pb.ComputeDecision_ERASE})
+			require.Equal(t, tc.want, out)
+			if tc.want == pb.ComputeWriteResponse_LIMIT_EXCEEDED {
+				require.Zero(t, f.dispatches.Load())
+				value, err := f.store.GetAt(ctx, tc.anchor, f.store.LastCommitTS())
+				require.NoError(t, err)
+				require.Equal(t, raw, value)
+			}
+		})
+	}
+}
+
+// A decision must survive the wire format and remain readable by the
+// combined adapter. Neither an altered index nor unknown flags are canonical.
+func TestComputeWriteReplacementRoundTrip(t *testing.T) {
+	t.Parallel()
+	rapid.Check(t, func(t *rapid.T) {
+		value := rapid.SliceOf(rapid.Byte()).Draw(t, "value")
+		var ttl *time.Time
+		if rapid.Bool().Draw(t, "expires") {
+			at := time.UnixMilli(rapid.Int64Min(1).Draw(t, "expiry"))
+			ttl = &at
+		}
+		d := replaceComputeValue(value, ttl, nil).decision
+		encoded, err := proto.Marshal(d)
+		require.NoError(t, err)
+		var decoded pb.ComputeDecision
+		require.NoError(t, proto.Unmarshal(encoded, &decoded))
+		require.True(t, validComputeDecision(&decoded))
+		got, deadline, err := decodeRedisStr(decoded.Record)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(value, got))
+		require.Equal(t, ttl, deadline)
+
+		decoded.Record[redisStrBaseHeader-1] |= 0x80
+		require.False(t, validComputeDecision(&decoded))
+		decoded.Record[redisStrBaseHeader-1] &^= 0x80
+		if ttl != nil {
+			i := rapid.IntRange(0, len(decoded.ExpiryIndex)-1).Draw(t, "indexByte")
+			decoded.ExpiryIndex[i] ^= 1
+		} else {
+			decoded.ExpiryIndex = encodeRedisTTL(time.UnixMilli(1))
+		}
+		require.False(t, validComputeDecision(&decoded))
+	})
 }

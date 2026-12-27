@@ -17,7 +17,7 @@ func combinedCommand(t *testing.T, local *RedisServer, args [][]byte) string {
 	conn := &computeParityConn{}
 	cmd := redcon.Command{Args: args}
 	name := strings.ToUpper(string(args[0]))
-	if err := local.validateCmd(cmd); err != nil {
+	if err := validateRedisArity(cmd); err != nil {
 		conn.WriteError(err.Error())
 	} else {
 		local.dispatchCommand(conn, name, local.route[name], cmd, time.Now())
@@ -195,4 +195,30 @@ func TestRedisComputeRejectsUnsupportedWrites(t *testing.T) {
 		require.True(t, strings.HasPrefix(string(reply), "-ERR ") || strings.HasPrefix(string(reply), "-NOPERM "), string(reply))
 	}
 	require.Zero(t, f.dispatches.Load())
+}
+
+func TestRedisComputeOptionBudget(t *testing.T) {
+	t.Parallel()
+	f := writeFixture(t)
+	client := RedisComputeClient{Read: f.reader, Write: f.writer}
+	for _, tc := range []struct {
+		name  string
+		parts func(string) [][]byte
+	}{
+		{"set", func(n string) [][]byte { return commandArgs("SET", "cache:k", "v", "EX", n) }},
+		{"setex", func(n string) [][]byte { return commandArgs("SETEX", "cache:k", n, "v") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := f.dispatches.Load()
+			// Both command forms have five bytes outside the key, value and number.
+			seconds := strings.Repeat("0", 122) + "1"
+			out, closeSession := client.Command(t.Context(), tc.parts(seconds))
+			require.False(t, closeSession)
+			require.Equal(t, "+OK\r\n", string(out))
+			out, closeSession = client.Command(t.Context(), tc.parts("0"+seconds))
+			require.False(t, closeSession)
+			require.Equal(t, "-ERR command and options too long\r\n", string(out))
+			require.Equal(t, before+1, f.dispatches.Load())
+		})
+	}
 }

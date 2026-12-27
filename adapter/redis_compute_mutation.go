@@ -70,7 +70,7 @@ func redisComputeMutation(key []byte, d *pb.ComputeDecision) kv.TimedMutation {
 
 // The first probes cover the string family. Any subsequent hit, even on
 // already expired metadata, requires retiring the collection representation.
-func hasCollectionRows(plan *pb.ComputeReadRequest, reply *pb.ComputeReadResponse) bool {
+func projectedCollection(plan *pb.ComputeReadRequest, reply *pb.ComputeReadResponse) redisProjection {
 	for i, result := range reply.Results {
 		if !result.Found {
 			continue
@@ -78,10 +78,14 @@ func hasCollectionRows(plan *pb.ComputeReadRequest, reply *pb.ComputeReadRespons
 		k := plan.Probes[i].Key
 		owner := plan.Owner
 		if !bytes.Equal(k, owner) && !bytes.Equal(k, redisTTLKey(owner)) && !bytes.Equal(k, redisStrKey(owner)) && !bytes.Equal(k, redisHLLKey(owner)) {
-			return true
+			points := make(redisProjection, len(reply.Results))
+			for j, res := range reply.Results {
+				points[string(plan.Probes[j].Key)] = res
+			}
+			return points
 		}
 	}
-	return false
+	return nil
 }
 
 const (
@@ -104,12 +108,11 @@ func (c *collectionCleanup) remove(key []byte) error {
 	return nil
 }
 
-func (s computeSnapshot) clearCollection(ctx context.Context, key []byte, change *kv.TimedMutation) error {
-	for _, meta := range [][]byte{store.ListMetaKey(key), store.HashMetaKey(key), store.SetMetaKey(key), store.ZSetMetaKey(key), store.StreamMetaKey(key),
-		redisHashKey(key), redisSetKey(key), redisZSetKey(key), redisStreamKey(key)} {
-		change.Elems = append(change.Elems, &kv.Elem[kv.OP]{Op: kv.Del, Key: meta})
-	}
+func (s computeSnapshot) clearCollection(ctx context.Context, key []byte, change *kv.TimedMutation, points redisProjection) error {
 	cleanup := &collectionCleanup{change: change}
+	if err := s.clearCollectionAnchors(ctx, key, points, cleanup); err != nil {
+		return err
+	}
 	for _, span := range change.ReadRanges {
 		if err := s.clearCollectionRows(ctx, key, span, cleanup); err != nil {
 			return err
@@ -142,36 +145,6 @@ func (s computeSnapshot) clearCollectionRows(ctx context.Context, key []byte, sp
 		}
 		start = append(bytes.Clone(rows[len(rows)-1].Key), 0)
 	}
-}
-
-// A presence probe can short-circuit before it reaches a damaged delta.
-// Check fixed suffixes and the deltas we retire even when the read plan
-// needed only the first live member.
-func validCleanupLayout(key, prefix []byte, row *store.KVPair) bool {
-	switch {
-	case store.IsListClaimKey(prefix):
-		return bytes.Equal(store.ExtractListUserKeyFromClaim(row.Key), key)
-	case bytes.HasPrefix(prefix, []byte(store.ListMetaDeltaPrefix)):
-		return bytes.Equal(store.ExtractListUserKeyFromDelta(row.Key), key) && store.IsListMetaDeltaValue(row.Value)
-	case store.IsHashMetaDeltaKey(prefix):
-		return validCleanupDelta(key, store.ExtractHashUserKeyFromDelta(row.Key), row.Value, hashMetaLenDelta)
-	case store.IsSetMetaDeltaKey(prefix):
-		return validCleanupDelta(key, store.ExtractSetUserKeyFromDelta(row.Key), row.Value, setMetaLenDelta)
-	case store.IsZSetMetaDeltaKey(prefix):
-		return validCleanupDelta(key, store.ExtractZSetUserKeyFromDelta(row.Key), row.Value, zsetMetaLenDelta)
-	case store.IsZSetScoreKey(prefix):
-		_, _, ok := store.ExtractZSetScoreAndMember(row.Key, key)
-		return ok
-	case store.IsStreamEntryKey(prefix):
-		return len(row.Key) == len(prefix)+store.StreamIDBytes
-	default:
-		return true
-	}
-}
-
-func validCleanupDelta(owner, actual, raw []byte, decode func([]byte) (int64, error)) bool {
-	_, err := decode(raw)
-	return err == nil && bytes.Equal(actual, owner)
 }
 
 // Only the item and old metadata delta prefixes overlap other owners.

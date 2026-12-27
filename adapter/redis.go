@@ -932,7 +932,7 @@ func (r *RedisServer) handleRedisCommand(conn redcon.Conn, cmd redcon.Command) {
 		r.observeRedisUnsupported(string(cmd.Args[0]), time.Since(start))
 		return
 	}
-	if err := r.validateCmd(cmd); err != nil {
+	if err := validateRedisArity(cmd); err != nil {
 		r.traceCommandError(conn, name, cmd.Args[1:], err.Error())
 		writeRedisError(conn, err)
 		r.observeRedisError(name, time.Since(start))
@@ -1186,10 +1186,6 @@ func (r *RedisServer) publishCluster(ctx context.Context, channel, message []byt
 		}
 	}
 	return delivered
-}
-
-func (r *RedisServer) validateCmd(cmd redcon.Command) error {
-	return validateRedisArity(cmd)
 }
 
 func validateRedisArity(cmd redcon.Command) error {

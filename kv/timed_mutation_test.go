@@ -43,11 +43,15 @@ func TestTimedOnePhaseRouteZero(t *testing.T) {
 
 type observedOnePhase struct {
 	clockDuringRead
-	start uint64
+	start   uint64
+	reroute func(context.Context, *OperationGroup[OP]) context.Context
 }
 
 func (c *observedOnePhase) Dispatch(ctx context.Context, op *OperationGroup[OP]) (*CoordinateResponse, error) {
 	c.start = op.StartTS
+	if c.reroute != nil {
+		ctx = c.reroute(ctx, op)
+	}
 	return c.ShardedCoordinator.Dispatch(ctx, op)
 }
 
@@ -144,4 +148,53 @@ func TestTimedOnePhaseRequiresCurrentSnapshot(t *testing.T) {
 	rejected(r.Context())
 	r.Close()
 	rejected(r.Context())
+}
+
+// Inject a different final grouping after the snapshot checks. The router
+// must reject it before allocating a timestamp or proposing to any group.
+func TestTimedOnePhaseFinalParticipantGuard(t *testing.T) {
+	t.Parallel()
+	f := newTwoGroupReadFixture(t)
+	const initial = uint64(100)
+	require.NoError(t, f.onePhase(t, 1, 1, initial, "a", "original"))
+	require.NoError(t, f.onePhase(t, 2, 1, initial, "b", "original"))
+	coord := &observedOnePhase{clockDuringRead: clockDuringRead{
+		NewShardedCoordinator(f.shards.engine, f.groups, 1, NewHLC(), f.shards), time.Now,
+	}}
+	for _, tc := range []struct {
+		name   string
+		change func(context.Context, *OperationGroup[OP]) context.Context
+	}{
+		{"moved", func(ctx context.Context, op *OperationGroup[OP]) context.Context {
+			op.Elems[0].Key = []byte("b")
+			return ctx
+		}},
+		{"second write group", func(ctx context.Context, op *OperationGroup[OP]) context.Context {
+			op.Elems = append(op.Elems, &Elem[OP]{Op: Put, Key: []byte("b"), Value: []byte("no")})
+			return ctx
+		}},
+		{"second read group", func(ctx context.Context, op *OperationGroup[OP]) context.Context {
+			op.ReadKeys = append(op.ReadKeys, []byte("b"))
+			return ctx
+		}},
+		{"missing leader issuance", func(ctx context.Context, _ *OperationGroup[OP]) context.Context {
+			return context.WithValue(ctx, leaderIssuedCommitTSContextKey{}, false)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord.start = 0
+			coord.reroute = tc.change
+			r := NewReadRequest(t.Context(), coord, f.shards, nil)
+			defer r.Close()
+			snap, err := BeginTimedReadTimestamp(r.Context(), coord, f.shards, "participant guard")
+			require.NoError(t, err)
+			_, err = snap.DispatchOnePhase(r.Context(), TimedMutation{Elems: []*Elem[OP]{{Op: Put, Key: []byte("a"), Value: []byte("no")}}})
+			require.ErrorIs(t, err, ErrReadSnapshotScope)
+			require.NotErrorIs(t, err, ErrTimedMutationNotSubmitted)
+			require.NotZero(t, coord.start)
+			for _, st := range f.stores {
+				require.Equal(t, initial, st.LastCommitTS())
+			}
+		})
+	}
 }
