@@ -24,7 +24,7 @@ type timedPositionReader interface {
 // TimedReadSnapshot pairs the transaction's MVCC boundary with the leader's
 // wall time. A multi-group reader must Validate before publishing its result.
 type TimedReadSnapshot struct {
-	stamp     ReadTimestamp
+	read      ReadSnapshot
 	Instant   time.Time
 	reader    timedPositionReader
 	positions []timedReadPosition
@@ -32,7 +32,11 @@ type TimedReadSnapshot struct {
 	version   uint64
 }
 
-func (s TimedReadSnapshot) Timestamp() uint64 { return s.stamp.Timestamp() }
+func (s TimedReadSnapshot) Timestamp() uint64 { return s.read.Timestamp() }
+
+// ReadSnapshot returns the capability issued by the enclosing ReadRequest.
+// It expires when that request closes. Validate before publishing the result.
+func (s TimedReadSnapshot) ReadSnapshot() ReadSnapshot { return s.read }
 
 // Dispatch validates the script's dependencies at Raft apply using a start
 // timestamp already reached by each participant at the wall-clock sample.
@@ -42,13 +46,13 @@ func (s TimedReadSnapshot) Dispatch(ctx context.Context, coord Coordinator, req 
 		return nil, errors.WithStack(ErrReadSnapshotScope)
 	}
 	if len(s.positions) == 0 {
-		return DispatchWithReadTimestamp(s.stamp.WithDispatchVoucher(ctx), coord, req)
+		return DispatchWithReadTimestamp(s.read.timestamp.WithDispatchVoucher(ctx), coord, req)
 	}
 	floor, version, err := s.mutationFloor(ctx, coord, req)
 	if err != nil {
 		return nil, err
 	}
-	stamp := s.stamp
+	stamp := s.read.timestamp
 	if floor != stamp.Timestamp() {
 		stamp, err = BeginReadTimestampThrough(ctx, coord, floor, "timed mutation OCC boundary")
 		if err != nil {
@@ -61,19 +65,29 @@ func (s TimedReadSnapshot) Dispatch(ctx context.Context, coord Coordinator, req 
 	return DispatchWithReadTimestamp(stamp.WithDispatchVoucher(ctx), coord, &operation)
 }
 
+func (s TimedReadSnapshot) mutationRouteVersion(observed uint64) (uint64, error) {
+	version := EncodeObservedRouteVersion(s.version)
+	if observed != 0 && observed != version {
+		return 0, errors.WithStack(ErrReadSnapshotScope)
+	}
+	if s.shards.ReadFenceRouteVersion() != s.version {
+		return 0, errors.Wrap(store.ErrWriteConflict, "timed mutation route changed")
+	}
+	return version, nil
+}
+
 // A single participant can use its positive watermark directly. Multiple
 // participants share a transaction identity and need the same OCC timestamp.
 // Establish the read cut on lagging participants, then run Lua afresh so a
 // change that landed before the barrier is read by the new attempt.
 func (s TimedReadSnapshot) mutationFloor(ctx context.Context, coord Coordinator, req *OperationGroup[OP]) (uint64, uint64, error) {
-	version := EncodeObservedRouteVersion(s.version)
-	if req.ObservedRouteVersion != 0 && req.ObservedRouteVersion != version {
-		return 0, 0, errors.WithStack(ErrReadSnapshotScope)
+	version, err := s.mutationRouteVersion(req.ObservedRouteVersion)
+	if err != nil {
+		return 0, 0, err
 	}
-	if s.shards.ReadFenceRouteVersion() != s.version {
-		return 0, 0, errors.Wrap(store.ErrWriteConflict, "timed mutation route changed")
-	}
-	if !slices.ContainsFunc(s.positions, func(p timedReadPosition) bool { return p.timestamp < s.Timestamp() }) {
+	// A single group needs the route check above but no cross-group
+	// barrier, even when its initial watermark is zero and the cut is one.
+	if len(s.positions) == 1 || !slices.ContainsFunc(s.positions, func(p timedReadPosition) bool { return p.timestamp < s.Timestamp() }) {
 		return s.Timestamp(), version, nil
 	}
 	positions := s.positions
@@ -188,6 +202,16 @@ func (s TimedReadSnapshot) pointParticipant(key []byte) (uint64, bool) {
 // Validate catches a later apply in a group whose watermark was below the
 // global snapshot: a newly applied version there can still sort below StartTS.
 func (s TimedReadSnapshot) Validate(ctx context.Context) error {
+	if len(s.positions) <= 1 {
+		return nil
+	}
+	return s.ValidateAllGroups(ctx)
+}
+
+// ValidateAllGroups rechecks every sampled ShardStore position, even for a
+// single group. Remote reads require a final leader fence before publishing.
+// Local scripts only need Validate to guard against cross-group skew.
+func (s TimedReadSnapshot) ValidateAllGroups(ctx context.Context) error {
 	if s.reader == nil {
 		return nil
 	}
@@ -209,6 +233,17 @@ func unchangedTimedPositions(before, after []timedReadPosition) error {
 // leader's wall time at a common instant. Collect each group's position before
 // and after the clock sample. A change is retryable before any script dispatch.
 func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MVCCStore, label string) (TimedReadSnapshot, error) {
+	return beginTimedReadTimestamp(ctx, coord, st, label, false)
+}
+
+// BeginTimedReadTimestampWithResample permits one new leader clock sample
+// before issuing a snapshot if only read indexes advanced. The new sample
+// must be bracketed by identical positions. Validation remains strict.
+func BeginTimedReadTimestampWithResample(ctx context.Context, coord Coordinator, st store.MVCCStore, label string) (TimedReadSnapshot, error) {
+	return beginTimedReadTimestamp(ctx, coord, st, label, true)
+}
+
+func beginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MVCCStore, label string, resample bool) (TimedReadSnapshot, error) {
 	r, ok := ReadRequestFromContext(ctx)
 	if !ok {
 		r = NewReadRequest(ctx, coord, st, nil)
@@ -225,7 +260,7 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	}
 	shards, _ := st.(*ShardStore)
 	version := shards.ReadFenceRouteVersion()
-	positions, instant, err := r.timedCommittedBoundary(ctx)
+	positions, instant, err := r.timedCommittedBoundary(ctx, resample)
 	if err != nil {
 		return TimedReadSnapshot{}, errors.Wrap(err, label)
 	}
@@ -237,9 +272,9 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	if err != nil {
 		return TimedReadSnapshot{}, err
 	}
-	r.remember(r.register(stamp))
-	snapshot := TimedReadSnapshot{stamp: stamp, Instant: instant}
-	if reader, sharded := r.st.(timedPositionReader); sharded && len(positions) > 1 {
+	snapshot := TimedReadSnapshot{read: r.register(stamp), Instant: instant}
+	r.remember(snapshot.read)
+	if reader, sharded := r.st.(timedPositionReader); sharded {
 		snapshot.reader = reader
 		snapshot.positions = positions
 		snapshot.shards = shards
@@ -248,23 +283,55 @@ func BeginTimedReadTimestamp(ctx context.Context, coord Coordinator, st store.MV
 	return snapshot, nil
 }
 
-func (r *ReadRequest) timedCommittedBoundary(ctx context.Context) ([]timedReadPosition, time.Time, error) {
+func (r *ReadRequest) timedCommittedBoundary(ctx context.Context, resample bool) ([]timedReadPosition, time.Time, error) {
 	before, err := r.timedReadPositions(ctx)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	instant, err := LeaseReadTimeThrough(r.coord, ctx)
+	after, instant, err := r.sampleTimedPosition(ctx)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	after, err := r.timedReadPositions(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
+	if resample && onlyReadIndexesAdvanced(before, after) {
+		// Discard the first clock sample. Its upper bound is already a
+		// complete lower bound for the next sample under the same request.
+		if err := r.validate(ctx); err != nil {
+			return nil, time.Time{}, err
+		}
+		before = after
+		after, instant, err = r.sampleTimedPosition(ctx)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 	}
 	if err := unchangedTimedPositions(before, after); err != nil {
 		return nil, time.Time{}, err
 	}
 	return after, instant, nil
+}
+
+func (r *ReadRequest) sampleTimedPosition(ctx context.Context) ([]timedReadPosition, time.Time, error) {
+	instant, err := LeaseReadTimeThrough(r.coord, ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	after, err := r.timedReadPositions(ctx)
+	return after, instant, err
+}
+
+func onlyReadIndexesAdvanced(before, after []timedReadPosition) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	advanced := false
+	for i, prev := range before {
+		next := after[i]
+		if next.group != prev.group || next.timestamp != prev.timestamp || next.index < prev.index {
+			return false
+		}
+		advanced = advanced || next.index > prev.index
+	}
+	return advanced
 }
 
 func (r *ReadRequest) timedReadPositions(ctx context.Context) ([]timedReadPosition, error) {

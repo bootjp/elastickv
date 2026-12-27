@@ -139,7 +139,7 @@ func openWALPromotionReceiver(t *testing.T, dir string, f mvccPromotionTestFixtu
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	return openMVCCRosterBudgetReceiver(t, OpenConfig{
 		DataDir: dir, GroupID: f.request.Group, NodeID: 2, LocalID: "n2", LocalAddress: "127.0.0.1:7002",
-		StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC(), testMVCCActivationAuthorizer()),
+		StateMachine: kv.NewKvFSMWithHLC(st, kv.NewHLC(), testMVCCActivationAuthorizer(), verifyRouteFixtureStartup(f)),
 		peerMVCCAuth: f.auth[2], TickInterval: time.Minute, factoryTransport: true,
 	})
 }

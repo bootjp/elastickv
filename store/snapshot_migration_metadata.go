@@ -11,12 +11,12 @@ func stageSnapshotServingMetadata(batch *pebble.Batch, meta streamingMVCCRestore
 	if err := stageSnapshotOwnership(batch, meta.migrationOwnership); err != nil {
 		return err
 	}
-	if err := pebbleLegacyKeys.stageSnapshotPartitions(batch, meta.migrationPartitions); err != nil {
+	if err := pebbleMemComparableKeys.stageSnapshotPartitions(batch, meta.migrationPartitions); err != nil {
 		return err
 	}
 	// Readiness has one raw row per job; publish it in the same batch.
 	for _, state := range meta.migrationReadiness {
-		if err := batch.Set(migrationReadyKey(state.JobID), encodeTargetStagedReadinessState(state), nil); err != nil {
+		if err := batch.Set(pebbleMemComparableKeys.meta(migrationReadyKey(state.JobID)), encodeTargetStagedReadinessState(state), nil); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -66,5 +66,5 @@ func stageSnapshotOwnership(batch *pebble.Batch, states []MigrationOwnershipStat
 	if err != nil {
 		return err
 	}
-	return errors.WithStack(batch.Set(migrationOwnershipMetaKeyBytes, encoded, nil))
+	return errors.WithStack(batch.Set(pebbleMemComparableKeys.meta(migrationOwnershipMetaKeyBytes), encoded, nil))
 }

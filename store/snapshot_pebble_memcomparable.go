@@ -8,115 +8,32 @@ import (
 	"io"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
 
 func (f pebbleKeyFormat) writeRestoreFormat(dir string) error {
-	if f == pebbleLegacyKeys {
-		return nil
-	}
 	return writeMigrationFormat(dir, MemComparableMigrationResult{Format: mvccV2ComparerName})
-}
-
-// Legacy snapshot readers continue to validate their existing formats, including
-// SST comparer and manifest metadata, before translation into a v2 candidate.
-func (s *pebbleStore) publishLegacySnapshotDB(dir string, expected *pebbleSnapshotMetadata,
-	commit *snapshotRestoreCommit, external bool,
-) (err error) {
-	return s.publishLegacySnapshotDBWithMarker(dir, expected, commit, external, markMVCCRebasedLogicalRules)
-}
-
-func (s *pebbleStore) publishLegacySnapshotDBWithMarker(dir string, expected *pebbleSnapshotMetadata,
-	commit *snapshotRestoreCommit, external bool, mark func(string) error,
-) (err error) {
-	defer func() { _ = atomicdir.RemoveAll(dir) }()
-	if external {
-		if err := mark(dir); err != nil {
-			return err
-		}
-		return s.swapPreparedDB(dir, pebbleLegacyKeys, expected, commit)
-	}
-	if s.keys == pebbleLegacyKeys {
-		return s.swapInTempDBWithMetadata(dir, expected, commit)
-	}
-	replacement, err := makeSiblingTempDir(s.dir, "snapshot-v2")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = atomicdir.RemoveAll(replacement) }()
-	if err := s.translateLegacySnapshot(dir, replacement); err != nil {
-		return err
-	}
-	// The source reader already checked any format-specific manifest. After
-	// translation, the store reloads watermarks using the destination codec.
-	return s.swapInTempDBWithMetadata(replacement, nil, commit)
 }
 
 func markMVCCRebasedLogicalRules(dir string) (err error) {
 	opts, cache := defaultPebbleOptionsWithCache(false)
 	defer cache.Unref()
-	opts.Comparer = pebble.DefaultComparer
+	opts.Comparer = mvccV2Comparer
 	opts.ErrorIfNotExists = true
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	return errors.WithStack(db.Set(mvccRebasedLogicalRulesKey, encodeValue([]byte{1}, false, 0, encStateCleartext), pebble.Sync))
-}
-
-func (s *pebbleStore) translateLegacySnapshot(source, destination string) (err error) {
-	legacy, err := openMigrationDB(source, pebble.DefaultComparer, true)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, legacy.Close()) }()
-	reseal, err := s.reserveMVCCSnapshotReseal(legacy, pebbleLegacyKeys)
-	if err != nil {
-		return err
-	}
-	return writeSnapshotCandidate(destination, pebbleMemComparableKeys, s.cipher != nil, func(db *pebble.DB) error {
-		batch := db.NewBatch()
-		defer func() {
-			if batch != nil {
-				_ = batch.Close()
-			}
-		}()
-		err := scanMigrationDB(context.Background(), legacy, func(key, value []byte) error {
-			physical, next, err := reseal.encodeMigrationRow(nil, key, value)
-			if err != nil {
-				return err
-			}
-			return stageTranslatedSnapshotRow(db, &batch, physical, next)
-		})
-		if err != nil {
-			return err
-		}
-		return errors.WithStack(batch.Commit(pebble.Sync))
-	})
-}
-
-func (s *pebbleStore) reserveMVCCSnapshotReseal(db pebble.Reader, format pebbleKeyFormat) (*mvccResealSession, error) {
-	if s.cipher == nil {
-		return nil, nil
-	}
-	view := pebbleStore{keys: format, cipher: s.cipher}
-	activation, exists, err := view.readMVCCActivation(db)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, errors.New("encrypted cross-format restoration requires an authorized MVCC activation")
-	}
-	return s.beginMVCCReseal(context.Background(), activation, encryption.MVCCResealRestore)
+	return errors.WithStack(db.Set(pebbleMemComparableKeys.meta(mvccRebasedLogicalRulesKey), encodeValue([]byte{1}, false, 0, encStateCleartext), pebble.Sync))
 }
 
 func writeSnapshotCandidate(dir string, keys pebbleKeyFormat, encrypted bool, write func(*pebble.DB) error) error {
 	opts, cache := defaultPebbleOptionsWithCache(encrypted)
 	defer cache.Unref()
 	opts.Comparer = keys.comparer()
+	opts.ErrorIfExists = true
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return errors.WithStack(err)
@@ -178,78 +95,15 @@ func (s *pebbleStore) restoreMemComparableNative(r io.Reader, ts uint64, validat
 	if commit != nil && commit.metadataOnly {
 		return s.validateExternalMemComparableMetadata(source)
 	}
-	if s.keys == pebbleMemComparableKeys && validate == nil {
-		return s.swapInTempDBWithMetadata(source, nil, commit)
-	}
-	return s.restoreMemComparableLegacyCandidate(source, validate, commit)
-}
-
-func (s *pebbleStore) restoreMemComparableLegacyCandidate(source string, validate func(string) error,
-	commit *snapshotRestoreCommit,
-) error {
-	// External validators inspect and rebase legacy typed metadata. A
-	// different Raft lineage has no committed activation for v2 startup,
-	// so publish a v1 bootstrap image even if this store was v2.
-	dir, err := makeSiblingTempDir(s.dir, "native-v2")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = atomicdir.RemoveAll(dir) }()
-	purpose := encryption.MVCCResealRestore
-	if commit != nil && commit.external {
-		purpose = encryption.MVCCResealExternalRestore
-	}
-	if err := s.translateMemComparableSnapshot(source, dir, commit, purpose); err != nil {
-		return err
-	}
-	if err := validateRestoreTempDB(dir, validate); err != nil {
-		return err
-	}
-	return s.publishLegacySnapshotDB(dir, nil, commit, commit != nil && commit.external)
-}
-
-func (s *pebbleStore) translateMemComparableSnapshot(source, destination string, commit *snapshotRestoreCommit,
-	purpose encryption.MVCCResealPurpose,
-) (err error) {
-	db, err := openMigrationDB(source, pebbleMemComparableKeys.comparer(), true)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	activation, err := s.validateMemComparableSnapshotSource(db, commit)
-	if err != nil {
-		return err
-	}
-	var reseal *mvccResealSession
-	if s.cipher != nil {
-		reseal, err = s.beginMVCCReseal(context.Background(), activation, purpose)
-		if err != nil {
+	if validate != nil {
+		if err := s.validateSnapshotActivationAt(source, commit); err != nil {
+			return err
+		}
+		if err := validateRestoreTempDB(source, validate); err != nil {
 			return err
 		}
 	}
-	return writeSnapshotCandidate(destination, pebbleLegacyKeys, s.cipher != nil, func(target *pebble.DB) error {
-		batch := target.NewBatch()
-		defer func() {
-			if batch != nil {
-				_ = batch.Close()
-			}
-		}()
-		err := scanMigrationDB(context.Background(), db, func(raw, value []byte) error {
-			legacy, err := legacyKeyFromMVCCV2(nil, raw)
-			if err != nil {
-				return err
-			}
-			legacy, value, err = s.convertMemComparableSnapshotRow(pebbleLegacyKeys, raw, legacy, value, reseal)
-			if err != nil {
-				return err
-			}
-			return stageTranslatedSnapshotRow(target, &batch, legacy, value)
-		})
-		if err != nil {
-			return err
-		}
-		return errors.WithStack(batch.Commit(pebble.Sync))
-	})
+	return s.swapInTempDBWithMetadata(source, nil, commit)
 }
 
 func (s *pebbleStore) validateMemComparableSnapshotSource(db pebble.Reader, commit *snapshotRestoreCommit) (MVCCActivation, error) {
@@ -257,9 +111,6 @@ func (s *pebbleStore) validateMemComparableSnapshotSource(db pebble.Reader, comm
 	activation, present, err := view.readMVCCActivation(db)
 	if err != nil {
 		return activation, err
-	}
-	if s.cipher != nil && !present {
-		return activation, errors.New("encrypted cross-format restoration requires an authorized MVCC activation")
 	}
 	if present {
 		if err := s.validateIncomingSnapshotActivation(db, activation, commit); err != nil {
@@ -382,7 +233,7 @@ func (s *pebbleStore) restoreMemComparableSnapshotRows(r io.Reader, db *pebble.D
 
 func (s *pebbleStore) prepareMemComparableSnapshotRow(raw, legacy, value []byte, metadataOnly bool) ([]byte, []byte, error) {
 	if !metadataOnly {
-		return s.convertMemComparableSnapshotRow(pebbleMemComparableKeys, raw, legacy, value, nil)
+		return s.convertMemComparableSnapshotRow(raw, legacy, value)
 	}
 	if hasMVCCEnvelope(legacy) {
 		if _, err := decodeValue(value); err != nil {
@@ -393,7 +244,7 @@ func (s *pebbleStore) prepareMemComparableSnapshotRow(raw, legacy, value []byte,
 }
 
 func (s *pebbleStore) validateExternalMemComparableMetadata(dir string) (retErr error) {
-	db, err := openMigrationDB(dir, pebbleMemComparableKeys.comparer(), true)
+	db, err := openMigrationDB(dir, pebbleMemComparableKeys.comparer())
 	if err != nil {
 		return err
 	}
@@ -403,11 +254,7 @@ func (s *pebbleStore) validateExternalMemComparableMetadata(dir string) (retErr 
 		return err
 	}
 	return scanMigrationDB(context.Background(), db, func(raw, value []byte) error {
-		legacy, err := legacyKeyFromMVCCV2(nil, raw)
-		if err != nil {
-			return err
-		}
-		return s.validateExternalPebbleSnapshotRow(legacy, value, activationKey, true, false, false)
+		return s.validateExternalPebbleSnapshotRow(raw, value, activationKey, true, false, false)
 	})
 }
 
@@ -422,20 +269,14 @@ func validateMemComparableSnapshotKey(previous, raw []byte) ([]byte, error) {
 	if len(previous) != 0 && bytes.Compare(previous, raw) >= 0 {
 		return nil, errors.New("MemComparable snapshot keys are out of order or repeated")
 	}
-	legacy, err := legacyKeyFromMVCCV2(nil, raw)
+	legacy, err := normalizedMVCCKey(raw)
 	if err != nil || len(legacy) > maxPebbleEncodedKeySize {
 		return nil, errors.WithStack(errors.Newf("invalid MemComparable snapshot key of length %d", len(raw)))
 	}
 	return legacy, nil
 }
 
-func (s *pebbleStore) convertMemComparableSnapshotRow(target pebbleKeyFormat, raw, legacy, value []byte,
-	reseal *mvccResealSession,
-) ([]byte, []byte, error) {
-	if reseal != nil {
-		next, err := reseal.reseal(legacy, raw, legacy, value)
-		return legacy, next, err
-	}
+func (s *pebbleStore) convertMemComparableSnapshotRow(raw, legacy, value []byte) ([]byte, []byte, error) {
 	if s.cipher == nil {
 		if err := validateCleartextMigrationRow(legacy, value, pebbleMemComparableKeys.isMeta(raw)); err != nil {
 			return nil, nil, err
@@ -448,9 +289,6 @@ func (s *pebbleStore) convertMemComparableSnapshotRow(target pebbleKeyFormat, ra
 		if err := s.authenticateForKey(raw, row, row.Value); err != nil {
 			return nil, nil, err
 		}
-	}
-	if target == pebbleLegacyKeys {
-		return legacy, value, nil
 	}
 	return raw, value, nil
 }
@@ -485,4 +323,13 @@ func stageTranslatedSnapshotRow(db *pebble.DB, batch **pebble.Batch, key, value 
 		}
 	}
 	return nil
+}
+
+func (s *pebbleStore) validateSnapshotActivationAt(source string, commit *snapshotRestoreCommit) error {
+	db, err := openMigrationDB(source, mvccV2Comparer)
+	if err != nil {
+		return err
+	}
+	_, check := s.validateMemComparableSnapshotSource(db, commit)
+	return errors.Join(check, db.Close())
 }

@@ -575,7 +575,7 @@
           (fail op (io-error-label e))
           (indeterminate op (io-error-label e)))))))
 
-(defn- final-read-now-ns [] (System/nanoTime))
+(defn final-read-now-ns [] (System/nanoTime))
 
 (defn- final-read-backoff! [millis] (Thread/sleep (long millis)))
 
@@ -584,13 +584,12 @@
       (instance? java.util.concurrent.CancellationException e)
       (instance? java.io.InterruptedIOException e)))
 
-(defn- observe-final-read
-  "Keep one invocation and one deadline across error changes. Only mount or
-   workload-directory availability may exceed the ordinary attempt limit."
-  [max-retries local? read!]
-  (let [started (final-read-now-ns)
+(defn observe-final-read
+  "Measure a single final operation, including any wait since started-ns.
+   Only errors accepted by extend? may exceed the client's attempt limit."
+  [{:keys [limit retry? extend? started-ns] :or {extend? (constantly false)}} read!]
+  (let [started (or started-ns (final-read-now-ns))
         elapsed #(long (/ (- (final-read-now-ns) started) 1000000))
-        limit (max max-retries final-read-min-retries)
         finish (fn [result attempt last-error reason]
                  (let [millis (elapsed)]
                    (assoc result :observation
@@ -607,9 +606,8 @@
                      (nil? e) :success
                      (final-read-cancelled? e) :cancelled
                      (>= millis final-read-observation-timeout-ms) :deadline
-                     (not (final-read-observation-retry? local? e)) :not-retryable
-                     (and (>= attempt limit)
-                          (not (str/includes? (error-text e) mount-unavailable-message))) :attempt-limit
+                     (not (retry? e)) :not-retryable
+                     (and (>= attempt limit) (not (extend? e))) :attempt-limit
                      :else :retry)]
         (if (not= :retry reason)
           (finish result attempt (or e previous-error) reason)
@@ -635,9 +633,10 @@
 
 (defn invoke-read!
   "Observe a register without replaying writes. Final availability retries
-   share one thirty-second deadline; data-loss-shaped errors retain the ordinary
-   128-attempt limit. Persistent failures remain unobserved, and extended or
-   late observations retain their availability evidence in history."
+   share one thirty-second deadline. Suspected loss or corruption keeps the
+   ordinary attempt limit (128 by default). If the deadline cuts retries short,
+   the read remains unobserved and the final-read checker reports :unknown.
+   Extended or late observations retain their availability evidence in history."
   [{:keys [local? mount-dir max-retries require-fuse-mount]} test node op k]
   (try
     (let [read! (fn []
@@ -648,7 +647,11 @@
                                                        (remote-read-cmd mount-dir (register-path mount-dir k)))
                                              StandardCharsets/US_ASCII))))
           result (if (:final op)
-                   (observe-final-read max-retries local? read!)
+                   (observe-final-read
+                     {:limit (max max-retries final-read-min-retries)
+                      :retry? #(final-read-observation-retry? local? %)
+                      :extend? #(str/includes? (error-text %) mount-unavailable-message)}
+                     read!)
                    {:value (with-retries max-retries read-retryable-error? read!)})
           completed (if-let [e (:error result)]
                       (read-failure op k e (:observation result))

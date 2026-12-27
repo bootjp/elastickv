@@ -77,6 +77,7 @@ func TestRaftControlMetadataForcesActualWALSync(t *testing.T) {
 			fs := &controlSyncFS{FS: vfs.Default, entered: make(chan struct{}), release: make(chan struct{})}
 			opts, cache := defaultPebbleOptionsWithCache(false)
 			opts.FS = fs
+			opts.Comparer = mvccV2Comparer
 			db, err := pebble.Open(dir, opts)
 			require.NoError(t, err)
 			ps.db, ps.cache = db, cache
@@ -125,6 +126,7 @@ func newRaftDataWALSyncStore(t *testing.T) (*pebbleStore, *controlSyncFS, func()
 	fs := &controlSyncFS{FS: vfs.Default, entered: make(chan struct{}), release: make(chan struct{})}
 	opts, cache := defaultPebbleOptionsWithCache(false)
 	opts.FS = fs
+	opts.Comparer = mvccV2Comparer
 	db, err := pebble.Open(dir, opts)
 	require.NoError(t, err)
 	ps := &pebbleStore{db: db, cache: cache, dir: dir, fsmApplyWriteOpts: pebble.Sync}

@@ -114,22 +114,20 @@ func activatedPartitionSnapshotSource(t *testing.T, format string) (MVCCStore, [
 		return NewMVCCStore(), nil
 	}
 	if format == "native" || format == "sst" {
-		source, err := NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
+		source, err := NewPebbleStore(t.TempDir())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, source.Close()) })
 		return source, nil
 	}
 	fixture := newEncryptedStoreFixture(t, 7)
-	ps, ok := fixture.mvcc.(*pebbleStore)
-	require.True(t, ok)
-	ps.sstIngestSnapshots = format == "encrypted-sst"
+
 	return fixture.mvcc, []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2),
 		func() (uint32, bool) { return fixture.keyID, true })}
 }
 
 func TestOwnershipPartitionActivatedNamespaceSnapshotReopen(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst", "encrypted-native", "encrypted-sst"} {
+	for _, format := range []string{"mvcc", "native", "encrypted-native"} {
 		t.Run(format, func(t *testing.T) {
 			source, options := activatedPartitionSnapshotSource(t, format)
 			_, tx := partitionFixture(t, source)

@@ -9,10 +9,12 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -247,6 +249,9 @@ func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
 	testCommitScopedDrainActivation(t, node, trust, artifacts)
 	hold := testConfirmProtectedHistory(t, node, nativeHistoryTestCut())
 	node.close()
+	provision := t.TempDir()
+	verifyProtectedMVCCProvisionRetry(t, source, provision)
+	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
 	restarted := enablementStartProtected(t, base, source.configDir, group)
 	applied := restarted.runtime.Engine.Status().AppliedIndex
 	policy, err := kv.LoadAppliedBootstrapPolicy(t.Context(), restarted.runtime.Store, manifest.Identity, applied)
@@ -258,6 +263,45 @@ func TestSignedRouteActivationPublishesDrainThroughNativeRaft(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, present)
 	require.Equal(t, hold, recovered)
+}
+
+func verifyProtectedMVCCProvisionRetry(t *testing.T, peer *multiEnablementIdentity, provision string) {
+	t.Helper()
+	fsmDir := filepath.Join(peer.dir, "fsm.db")
+	formatPath := filepath.Join(fsmDir, "ELASTICKV-MVCC-FORMAT")
+	proofPath := filepath.Join(fsmDir, "ELASTICKV-MVCC-PROTECTED-MIGRATION")
+	initialFormat, err := os.ReadFile(formatPath)
+	require.NoError(t, err)
+	provisionOnce := func() {
+		t.Helper()
+		handled, err := DispatchMVCCMigration([]string{"provision-mvcc-recovery", "--raft-data-dir", peer.dir,
+			"--provision-dir", provision, "--raft-id", peer.id, "--protected-peer-config-dir", peer.configDir}, io.Discard, io.Discard)
+		require.True(t, handled)
+		require.NoError(t, err)
+	}
+	provisionOnce()
+	receiptPath := filepath.Join(provision, "group-1.json")
+	receipt, err := os.ReadFile(receiptPath)
+	require.NoError(t, err)
+
+	// Recreate the durable state after the receipt, before the proof.
+	require.NoError(t, os.WriteFile(formatPath, initialFormat, 0o600))
+	require.NoError(t, os.Remove(proofPath))
+	provisionOnce()
+	proof, err := os.ReadFile(proofPath)
+	require.NoError(t, err)
+
+	// Recreate an interruption after the proof, before the format exchange.
+	require.NoError(t, os.WriteFile(formatPath, initialFormat, 0o600))
+	require.NoError(t, os.WriteFile(formatPath+".tmp", []byte("interrupted publication"), 0o600))
+	provisionOnce()
+	provisionOnce()
+	retainedReceipt, err := os.ReadFile(receiptPath)
+	require.NoError(t, err)
+	require.True(t, sha256.Sum256(receipt) == sha256.Sum256(retainedReceipt), "the original receipt must be reused")
+	retainedProof, err := os.ReadFile(proofPath)
+	require.NoError(t, err)
+	require.Equal(t, proof, retainedProof)
 }
 
 func nativeHistoryTestCut() distribution.MigrationCut {
@@ -1066,11 +1110,20 @@ func stageTestV4HistoryParticipant(t *testing.T, artifacts string, groupID uint6
 	reopen = func() *enablementProtectedNode {
 		return enablementStartProtectedWithRoutes(t, base, source.configDir, group, reopenRoutes)
 	}
+	provision := filepath.Join(artifacts, "v2-recovery")
+	require.NoError(t, os.MkdirAll(provision, 0700))
+	t.Setenv(mvccRecoveryProvisionDirEnv, provision)
 	start = func() *enablementProtectedNode {
+		t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
 		node := enablementStartProtected(t, base, source.configDir, group)
 		publishLearnerTestMVCCActivation(t, node, &trust, artifacts)
 		enableScopedActivationTestFences(t, node)
 		publishTestV4HistoryActivation(t, node, trust)
+		stop := node.close
+		node.close = sync.OnceFunc(func() {
+			stop()
+			require.NoError(t, provisionOfflineMVCCRecovery(t.Context(), source.dir, provision, source.id, offlineMVCCKeys{}, source.configDir))
+		})
 		return node
 	}
 	return start, reopen

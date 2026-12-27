@@ -115,11 +115,11 @@ func TestMigrationRetirementSurvivesSnapshotRestoreAndReopen(t *testing.T) {
 	assertLateMigrationRejected(t, pebble)
 }
 
-func TestMigrationRetirementNativeAndSSTSnapshots(t *testing.T) {
+func TestMigrationRetirementNativeSnapshots(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false, true} {
+	for _, sst := range []bool{false} {
 		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			source, err := NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(sst))
+			source, err := NewPebbleStore(t.TempDir())
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, source.Close()) })
 			require.NoError(t, source.PutAt(t.Context(), []byte("customer"), []byte("active"), 100, 0))
@@ -182,7 +182,7 @@ func TestCorruptMigrationRetirementFailsClosed(t *testing.T) {
 	require.NoError(t, err)
 	ps, ok := st.(*pebbleStore)
 	require.True(t, ok)
-	require.NoError(t, ps.db.Set(migrationRetiredMetaKeyBytes, []byte("corrupt"), pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(migrationRetiredMetaKeyBytes), []byte("corrupt"), pebble.Sync))
 	_, err = ps.ImportVersions(t.Context(), ImportVersionsOptions{JobID: 8, BracketID: 1, BatchSeq: 1})
 	require.ErrorContains(t, err, "corrupt migration retirement")
 	require.NotErrorIs(t, err, ErrMigrationRetired, "corruption must not be mistaken for an ordinary retired-job verdict")

@@ -64,11 +64,11 @@ func ProbeWriterRegistryRow(dir string, key []byte) (_ []byte, _ bool, err error
 		// requires a row once the storage envelope is active.
 		return nil, false, nil
 	}
-	format, err := detectPebbleKeyFormat(dir)
-	if err != nil {
+	format := pebbleMemComparableKeys
+	if err := validatePebbleV2Format(dir); err != nil {
 		return nil, false, err
 	}
-	db, err := openMigrationDB(dir, format.comparer(), true)
+	db, err := openMigrationDB(dir, format.comparer())
 	if err != nil {
 		return nil, false, err
 	}
@@ -612,7 +612,11 @@ func (s *pebbleStore) observeDecryptFailure(err error) {
 // finishAuthenticatedValue expands an authenticated plaintext and normalizes
 // the empty case. Only call it for a version that is actually being returned.
 func finishAuthenticatedValue(plain []byte, flag byte) ([]byte, error) {
-	plain, err := decompressAuthenticatedValue(plain, flag)
+	return finishValueWithinBudget(plain, flag, nil)
+}
+
+func finishValueWithinBudget(plain []byte, flag byte, budget *ReadByteBudget) ([]byte, error) {
+	plain, err := decompressWithinBudget(plain, flag, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -631,6 +635,10 @@ func finishAuthenticatedValue(plain []byte, flag byte) ([]byte, error) {
 // output allocation. Callers must authenticate the envelope before reaching
 // this helper; the compressed bytes are otherwise attacker-controlled.
 func decompressAuthenticatedValue(plain []byte, flag byte) ([]byte, error) {
+	return decompressWithinBudget(plain, flag, nil)
+}
+
+func decompressWithinBudget(plain []byte, flag byte, budget *ReadByteBudget) ([]byte, error) {
 	if flag&encryption.FlagCompressed == 0 {
 		return plain, nil
 	}
@@ -646,6 +654,11 @@ func decompressAuthenticatedValue(plain []byte, flag byte) ([]byte, error) {
 			"store: compressed encrypted value expands to %d bytes, maximum is %d",
 			decodedLen,
 			maxSnapshotValueSize)
+	}
+	// The stored length was charged before fetching or decrypting the
+	// record. Reserve the expansion before allocating the output buffer.
+	if err := budget.Reserve(max(0, decodedLen-len(plain))); err != nil {
+		return nil, err
 	}
 	decoded, err := snappy.Decode(nil, plain)
 	if err != nil {

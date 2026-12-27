@@ -64,7 +64,7 @@ func readEncryptionSnapshotCheckpoint(db pebble.Reader, keys pebbleKeyFormat) (e
 }
 
 func verifySnapshotCandidateCheckpoint(dir string, keys pebbleKeyFormat, header encryption.SnapshotCheckpoint) (err error) {
-	db, err := openMigrationDB(dir, keys.comparer(), true)
+	db, err := openMigrationDB(dir, keys.comparer())
 	if err != nil {
 		return err
 	}

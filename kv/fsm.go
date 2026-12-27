@@ -13,10 +13,8 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
-	"github.com/bootjp/elastickv/internal/fskeys"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
-	"github.com/bootjp/elastickv/internal/s3keys"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	v4 "github.com/bootjp/elastickv/store/migrationv4"
@@ -43,7 +41,6 @@ type kvFSM struct {
 	generationLookup          GenerationLookup
 	migrationCodec            v4.Codec
 	mvccStartupVerifier       MVCCStartupVerifier
-	mvccStartupReplay         *mvccStartupReplay
 	mvccActivationAuthorizer  MVCCActivationAuthorizer
 	routeActivationAuthorizer RouteActivationAuthorizer
 	mvccLearnerAuthorizer     MVCCLearnerCompletionAuthorizer
@@ -282,11 +279,7 @@ func (f *kvFSM) LastAppliedIndex() (uint64, bool, error) {
 // optimisation simply degrades to "fall back to full restore" for
 // those FSMs.
 func (f *kvFSM) SetDurableAppliedIndex(idx uint64) error {
-	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
-		if err := r.shadow.SetDurableAppliedIndex(idx); err != nil {
-			return err
-		}
-	}
+
 	w, ok := f.store.(raftengine.AppliedIndexWriter)
 	if !ok {
 		return nil
@@ -450,10 +443,7 @@ type fsmApplyResponse struct {
 }
 
 func (f *kvFSM) Apply(data []byte) any {
-	if f.mvccStartupReplay != nil {
-		defer f.ClearApplyEntryIdentity()
-		return f.applyMVCCStartupReplay(data)
-	}
+
 	return f.apply(data)
 }
 
@@ -1712,106 +1702,6 @@ func (f *kvFSM) verifyRouteWriteFloorForPrefix(ctx context.Context, prefix []byt
 	return errors.Wrapf(ErrRouteWriteBelowFloor, "commit_ts %d <= floor %d for prefix %q route range [%q,%q)", commitTS, floor, prefix, start, end)
 }
 
-func routePrefixRange(prefix []byte) ([]byte, []byte) {
-	if len(prefix) == 0 {
-		return []byte(""), nil
-	}
-	if start, ok := s3keys.BucketGenerationRoutePrefixForCleanupPrefix(prefix); ok {
-		return start, prefixScanEnd(start)
-	}
-	if start, ok := dynamoExactCleanupRouteKey(prefix); ok {
-		return start, routePointRangeEnd(start)
-	}
-	if start, end, ok := fskeys.ChunkScanRouteBounds(prefix, prefixScanEnd(prefix)); ok {
-		return start, end
-	}
-	if routeKeyspaceWideRawPrefix(prefix) {
-		return []byte(""), nil
-	}
-	start := routeKey(prefix)
-	return start, prefixScanEnd(start)
-}
-
-// RoutePrefixRange maps a raw key prefix to the routed key range it may touch.
-func RoutePrefixRange(prefix []byte) ([]byte, []byte) {
-	return routePrefixRange(prefix)
-}
-
-func dynamoExactCleanupRouteKey(prefix []byte) ([]byte, bool) {
-	switch {
-	case bytes.HasPrefix(prefix, dynamoTableMetaPrefixBytes),
-		bytes.HasPrefix(prefix, dynamoTableGenerationPrefixBytes),
-		bytes.HasPrefix(prefix, dynamoItemPrefixBytes),
-		bytes.HasPrefix(prefix, dynamoSealPrefixBytes),
-		bytes.HasPrefix(prefix, dynamoGSIPrefixBytes):
-	default:
-		return nil, false
-	}
-	start := routeKey(prefix)
-	if len(start) == 0 || bytes.Equal(start, prefix) || !bytes.HasPrefix(start, dynamoRoutePrefixBytes) {
-		return nil, false
-	}
-	return start, true
-}
-
-func routePointRangeEnd(start []byte) []byte {
-	end := make([]byte, 0, len(start)+1)
-	end = append(end, start...)
-	end = append(end, 0)
-	return end
-}
-
-func routeKeyspaceWideRawPrefix(prefix []byte) bool {
-	if !rawPrefixMayContainRouteMappedKeys(prefix) {
-		return false
-	}
-	return bytes.Equal(routeKey(prefix), prefix)
-}
-
-func rawPrefixMayContainRouteMappedKeys(prefix []byte) bool {
-	for _, mappedPrefix := range routeMappedRawPrefixes {
-		if bytes.HasPrefix(prefix, mappedPrefix) || bytes.HasPrefix(mappedPrefix, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-var routeMappedRawPrefixes = append([][]byte{
-	[]byte(redisInternalRoutePrefix),
-	[]byte(DynamoTableMetaPrefix),
-	[]byte(DynamoTableGenerationPrefix),
-	[]byte(DynamoItemPrefix),
-	[]byte(DynamoSealPrefix),
-	[]byte(DynamoGSIPrefix),
-	[]byte(store.ListMetaPrefix),
-	[]byte(store.ListItemPrefix),
-	[]byte(store.ListMetaDeltaPrefix),
-	[]byte(store.ListClaimPrefix),
-	[]byte(store.HashMetaPrefix),
-	[]byte(store.HashFieldPrefix),
-	[]byte(store.HashMetaDeltaPrefix),
-	[]byte(store.SetMetaPrefix),
-	[]byte(store.SetMemberPrefix),
-	[]byte(store.SetMetaDeltaPrefix),
-	[]byte(store.ZSetMetaPrefix),
-	[]byte(store.ZSetMemberPrefix),
-	[]byte(store.ZSetScorePrefix),
-	[]byte(store.ZSetMetaDeltaPrefix),
-	[]byte(store.StreamMetaPrefix),
-	[]byte(store.StreamEntryPrefix),
-	[]byte(s3keys.BucketMetaPrefix),
-	[]byte(s3keys.BucketGenerationPrefix),
-	[]byte(s3keys.ObjectManifestPrefix),
-	[]byte(s3keys.MigrationIntentPrefix),
-	[]byte(s3keys.UploadMetaPrefix),
-	[]byte(s3keys.UploadPartPrefix),
-	[]byte(s3keys.BlobPrefix),
-	[]byte(s3keys.GCUploadPrefix),
-	[]byte(s3keys.RoutePrefix),
-	fskeys.UsageRouteAllPrefix(),
-}, sqsConcreteInternalPrefixBytes...)
-
 var ErrNotImplemented = errors.New("not implemented")
 
 func (f *kvFSM) Snapshot() (raftengine.Snapshot, error) {
@@ -1890,7 +1780,7 @@ func (f *kvFSM) restoreWithRaftSnapshotNamespace(r io.Reader, index uint64, memb
 	inspect func(raftengine.StateMachine) error, commit func() error,
 ) error {
 	return f.restoreWithRaftSnapshotCommitAtValidated(r, index, commit, func(candidate store.MVCCStore) error {
-		if err := f.validateSnapshotCandidate(candidate); err != nil {
+		if err := f.validateRaftSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		probe := &kvFSM{store: candidate}
@@ -1912,7 +1802,7 @@ func (f *kvFSM) RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(r io.Reader, in
 		return errors.WithStack(store.ErrNotSupported)
 	}
 	validate := func(candidate store.MVCCStore) error {
-		if err := f.validateSnapshotCandidate(candidate); err != nil {
+		if err := f.validateRaftSnapshotCandidate(candidate); err != nil {
 			return err
 		}
 		state, err := readNamespaceConfiguration(context.Background(), candidate)

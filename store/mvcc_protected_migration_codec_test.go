@@ -66,5 +66,5 @@ func writeProtectedMigrationProofFixture(t *rapid.T, dir string, raw []byte) {
 	require.NoError(t, writeMigrationFormat(dir, MemComparableMigrationResult{
 		Format: mvccV2Comparer.Name, ProtectedEvidence: protectedMVCCProofDigest(raw),
 	}))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, mvccProtectedMigrationProofFile), raw, mvccMigrationRecordMode))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, mvccProtectedMigrationProofFile), raw, 0o600))
 }

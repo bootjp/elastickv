@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 
@@ -107,7 +108,7 @@ func TestSnapshotBuilderRoundTrip(t *testing.T) {
 	}
 	// Byte count is deterministic: magic + lastCommitTS + per-entry
 	// (8-byte len prefix + bytes) for both key and value.
-	wantN := int64(len(PebbleSnapshotMagic) + 8 +
+	wantN := int64(len(PebbleSnapshotV2Magic) + 8 + 3 + bytes.Count(userKey, []byte{0}) + 8 + sha256.Size +
 		(8 + len(userKey) + snapshotTSSize) +
 		(8 + snapshotValueHeaderSize + len(userValue)))
 	assertWriteByteCount(t, n, &buf, wantN)

@@ -19,17 +19,6 @@ type snapshotDiskPhase struct {
 	maxWALFiles int
 }
 
-func (d snapshotDiskPhase) persistCreated(snapshot raftpb.Snapshot) error {
-	if err := d.save(&snapshot); err != nil {
-		return err
-	}
-	if err := d.release(&snapshot); err != nil {
-		return err
-	}
-	d.purge()
-	return nil
-}
-
 func (d snapshotDiskPhase) save(snapshot *raftpb.Snapshot) error {
 	return errors.WithStack(d.persist.SaveSnap(snapshot))
 }

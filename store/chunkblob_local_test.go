@@ -180,7 +180,7 @@ func TestPebbleChunkBlobLocalDeleteSurvivesReopen(t *testing.T) {
 }
 
 func TestChunkBlobReclamationRespectsMVCCHistoryHold(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+	for _, format := range []pebbleKeyFormat{pebbleMemComparableKeys} {
 		t.Run(format.comparer().Name, func(t *testing.T) {
 			ctx := t.Context()
 			st := openTestMemComparableStore(t, format)

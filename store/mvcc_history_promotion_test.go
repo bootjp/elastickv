@@ -26,7 +26,7 @@ func TestMVCCExactPromotionUsesSameRowsOnBothFormats(t *testing.T) {
 	for _, row := range rows {
 		plan.Versions = append(plan.Versions, MVCCPromotionVersion{Key: row.Key, CommitTS: row.CommitTS, TargetKey: []byte("a"), Digest: MVCCPromotionDigest(row)})
 	}
-	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
+	for _, keys := range []pebbleKeyFormat{pebbleMemComparableKeys} {
 		t.Run(fmt.Sprint(keys), func(t *testing.T) {
 			s := openTestMemComparableStore(t, keys)
 			require.NoError(t, s.PutAt(ctx, rows[0].Key, rows[1].Value, rows[1].CommitTS, 0))

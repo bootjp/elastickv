@@ -74,10 +74,6 @@ func (e *Engine) processAuthenticatedPipelineSnapshot(input *pipelineIngress) (r
 	return nil
 }
 
-func (e *Engine) queuePipelineReceivedFront(message *raftpb.Message) error {
-	return e.queuePipelineReceivedFrontWithLease(message, nil, nil)
-}
-
 func (e *Engine) queuePipelineReceivedFrontWithLease(message *raftpb.Message, lease *pipelineSnapshotLease, candidate *snapshotRouteCandidate) error {
 	obsolete := snapshotIndex(message.GetSnapshot()) <= e.rawNode.BasicStatus().GetCommit()
 	if err := validatePipelineIngressWithObsolete(message, obsolete && e.requiresMVCCSnapshotRoutes()); err != nil {

@@ -51,7 +51,8 @@ func TestPebbleScanSkipsResolvedVersions(t *testing.T) {
 	}
 	// Deleting one physical version must leave its logical extension visible.
 	// Keep the deletion in a separate SST above the filtered history blocks.
-	require.NoError(t, disk.db.DeleteRange(nested, append(bytes.Clone(nested), 0), pebble.NoSync))
+	physical := disk.keys.point(inside, 20)
+	require.NoError(t, disk.db.DeleteRange(physical, append(bytes.Clone(physical), 0), pebble.NoSync))
 	require.NoError(t, disk.db.Flush())
 	require.NoError(t, memory.DeleteAt(ctx, inside, 1024))
 	checkPebbleScanAgainstMVCC(t, st, memory, nil, nil, 10, 1024)
@@ -85,7 +86,7 @@ func TestPebbleScanVersionProbeUsesIndexedBatchReadView(t *testing.T) {
 		batch := disk.raftEntryScopeFrom(ctx).batch
 		value := encodeValue([]byte("hot"), false, 0, encStateCleartext)
 		for delta := range uint64(129) {
-			require.NoError(t, batch.Set(encodeKey(hot, readTS-delta), value, nil))
+			require.NoError(t, batch.Set(pebbleMemComparableKeys.point(hot, readTS-delta), value, nil))
 		}
 		readCtx := &scanCompactionContext{Context: ctx, afterOpen: func() {
 			// The short key's visible version sorts among the hot key's
@@ -118,25 +119,26 @@ func (c *scanCompactionContext) Err() error {
 	return c.Context.Err()
 }
 
-func TestPebbleScanResolvedVersionsFromLegacySST(t *testing.T) {
+func TestPebbleScanResolvedVersionsFromFlushedSST(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	opts, cache := defaultPebbleOptionsWithCache(false)
 	t.Cleanup(cache.Unref)
-	opts.BlockPropertyCollectors = nil
+	opts.Comparer = mvccV2Comparer
 	legacy, err := pebble.Open(dir, opts)
 	require.NoError(t, err)
 	key := []byte("legacy")
 	inside := encodeKey(key, 100)
 	batch := legacy.NewBatch()
 	for i := range 512 {
-		require.NoError(t, batch.Set(encodeKey(key, uint64(i+1)), encodeValue([]byte("base"), false, 0, encStateCleartext), nil))
+		require.NoError(t, batch.Set(pebbleMemComparableKeys.point(key, uint64(i+1)), encodeValue([]byte("base"), false, 0, encStateCleartext), nil))
 	}
-	require.NoError(t, batch.Set(encodeKey(inside, 1), encodeValue([]byte("extension"), false, 0, encStateCleartext), nil))
+	require.NoError(t, batch.Set(pebbleMemComparableKeys.point(inside, 1), encodeValue([]byte("extension"), false, 0, encStateCleartext), nil))
 	require.NoError(t, batch.Commit(pebble.NoSync))
 	require.NoError(t, batch.Close())
 	require.NoError(t, legacy.Flush())
 	require.NoError(t, legacy.Close())
+	require.NoError(t, pebbleMemComparableKeys.writeRestoreFormat(dir))
 
 	st, err := NewPebbleStore(dir)
 	require.NoError(t, err)

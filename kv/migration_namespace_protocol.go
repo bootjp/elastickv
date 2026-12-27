@@ -144,13 +144,7 @@ func (f *kvFSM) RecordAppliedMVCCConfiguration(index uint64, members, learners [
 func (f *kvFSM) recordAppliedConfigurationWithLearners(index uint64, members []uint64, learners *[]uint64,
 	promotion *raftengine.MVCCLearnerPromotionTransition,
 ) error {
-	if r := f.mvccStartupReplay; r != nil && r.shadow != nil {
-		r.shadow.SetApplyEntryIdentity(f.pendingApplyIdentity)
-		defer r.shadow.ClearApplyEntryIdentity()
-		if err := r.shadow.recordAppliedConfigurationWithLearners(index, members, learners, promotion); err != nil {
-			return err
-		}
-	}
+
 	return f.persistAppliedConfiguration(index, members, learners, promotion)
 }
 

@@ -73,7 +73,9 @@ func runRedisFenceGCRaftDiskTrial(t *testing.T, gc bool) redisFenceGCRaftDiskByt
 
 	// Use the same flush and manual Pebble table compaction in both trials.
 	// Opening Pebble here also gives both sides the same WAL reopen policy.
-	raw, err := pebble.Open(storeDir, &pebble.Options{FormatMajorVersion: pebble.FormatVirtualSSTables})
+	comparer, err := store.OfflineMVCCComparer(storeDir)
+	require.NoError(t, err)
+	raw, err := pebble.Open(storeDir, &pebble.Options{Comparer: comparer, FormatMajorVersion: pebble.FormatVirtualSSTables})
 	require.NoError(t, err)
 	require.NoError(t, raw.Flush())
 	require.NoError(t, raw.Compact(ctx, []byte{0}, []byte{0xff}, false))

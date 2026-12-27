@@ -41,3 +41,48 @@ func TestVersionTreeBoundsAcrossNodes(t *testing.T) {
 	}
 	require.Equal(t, key(500), first)
 }
+
+func TestVersionTreeScanReadBudget(t *testing.T) {
+	t.Parallel()
+	st := newMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	ctx := t.Context()
+	value := []byte("abc")
+	a, b, c := []byte("a"), []byte("b"), []byte("c")
+	require.NoError(t, st.PutAt(ctx, a, value, 1, 0))
+	require.NoError(t, st.PutAt(ctx, c, value, 1, 0))
+	require.NoError(t, st.PutAt(ctx, b, value, 2, 0))
+
+	// At timestamp 1, b consumes a physical visit but no materialized bytes.
+	for _, reverse := range []bool{false, true} {
+		scan, first := st.ScanAtPhysicalLimit, a
+		if reverse {
+			scan, first = st.ReverseScanAtPhysicalLimit, c
+		}
+		page := WithReadByteBudget(ctx, len(first)+len(value))
+		rows, limited, err := scan(page, nil, nil, 3, 2, 1)
+		require.NoError(t, err)
+		require.True(t, limited)
+		require.Len(t, rows, 1)
+		require.Equal(t, first, rows[0].Key)
+		require.Equal(t, value, rows[0].Value)
+		require.Zero(t, ReadBudgetFromContext(page).Remaining())
+
+		// The next visible row cannot fit, independently of the visit limit.
+		short := WithReadByteBudget(ctx, len(a)+len(c)+2*len(value)-1)
+		_, _, err = scan(short, nil, nil, 3, 3, 1)
+		require.ErrorIs(t, err, ErrReadBudgetExceeded)
+		require.Equal(t, len(first)+len(value)-1, ReadBudgetFromContext(short).Remaining())
+	}
+
+	keys := WithReadByteBudget(ctx, len(a)+len(c))
+	forward, err := st.ScanKeysAt(keys, nil, nil, 3, 1)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{a, c}, forward)
+	require.Zero(t, ReadBudgetFromContext(keys).Remaining())
+	keys = WithReadByteBudget(ctx, len(a)+len(c))
+	backward, err := st.ReverseScanKeyRowsAt(keys, nil, nil, 3, 1)
+	require.NoError(t, err)
+	require.Equal(t, []*KVPair{{Key: c}, {Key: a}}, backward)
+	require.Zero(t, ReadBudgetFromContext(keys).Remaining())
+}

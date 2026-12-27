@@ -15,10 +15,7 @@ import (
 
 type pebbleKeyFormat uint8
 
-const (
-	pebbleLegacyKeys pebbleKeyFormat = iota
-	pebbleMemComparableKeys
-)
+const pebbleMemComparableKeys pebbleKeyFormat = 0
 
 const (
 	mvccV2ComparerName = "elastickv.mvcc.memcomparable.v2"
@@ -40,20 +37,20 @@ func encodeMVCCV2Key(dst, key []byte, ts uint64) []byte {
 	return binary.BigEndian.AppendUint64(dst, ^ts)
 }
 
-func legacyKeyFromMVCCV2(dst, raw []byte) ([]byte, error) {
+func normalizedMVCCKey(raw []byte) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty v2 physical key")
 	}
 	switch raw[0] {
 	case mvccV2Metadata:
 		if isPebbleMetaKey(raw[1:]) {
-			return append(dst, raw[1:]...), nil
+			return bytes.Clone(raw[1:]), nil
 		}
 	case mvccV2Version:
-		key, tail, ok := memcomparable.ConsumeSegment(dst, raw[1:])
+		key, tail, ok := memcomparable.ConsumeSegment(nil, raw[1:])
 		if ok && len(tail) == timestampSize {
 			key = append(key, tail...)
-			if !isPebbleMetaKey(key[len(dst):]) {
+			if !isPebbleMetaKey(key) {
 				return key, nil
 			}
 		}
@@ -62,47 +59,35 @@ func legacyKeyFromMVCCV2(dst, raw []byte) ([]byte, error) {
 }
 
 func (f pebbleKeyFormat) meta(raw []byte) []byte {
-	if f == pebbleMemComparableKeys {
-		return append([]byte{mvccV2Metadata}, raw...)
-	}
-	return raw
+	return append([]byte{mvccV2Metadata}, raw...)
 }
 
 func (f pebbleKeyFormat) isMeta(raw []byte) bool {
-	if f == pebbleMemComparableKeys {
-		return len(raw) > 0 && raw[0] == mvccV2Metadata
-	}
-	return isPebbleMetaKey(raw)
+	return len(raw) > 0 && raw[0] == mvccV2Metadata
 }
 
 func (f pebbleKeyFormat) rawMetadata(raw []byte) []byte {
-	if f == pebbleMemComparableKeys && f.isMeta(raw) {
+	if f.isMeta(raw) {
 		return raw[1:]
 	}
 	return raw
 }
 
 func (f pebbleKeyFormat) point(key []byte, ts uint64) []byte {
-	if f == pebbleMemComparableKeys {
-		return encodeMVCCV2Key(nil, key, ts)
-	}
-	return encodeKey(key, ts)
+	return encodeMVCCV2Key(nil, key, ts)
 }
 
 func (f pebbleKeyFormat) pointBounds(key []byte, ts uint64) (seek, end []byte) {
 	seek = f.point(key, ts)
-	if f == pebbleMemComparableKeys {
-		// The encoded segment ends just before the timestamp. Incrementing
-		// its terminator gives the exclusive bound for exactly this user key.
-		end = bytes.Clone(seek[:len(seek)-timestampSize])
-		end[len(end)-1]++
-		return seek, end
-	}
-	return seek, f.versionEnd(key)
+	// The encoded segment ends just before the timestamp. Incrementing
+	// its terminator gives the exclusive bound for exactly this user key.
+	end = bytes.Clone(seek[:len(seek)-timestampSize])
+	end[len(end)-1]++
+	return seek, end
 }
 
 func (f pebbleKeyFormat) matchesPointKey(raw, key, seek []byte) bool {
-	if f == pebbleMemComparableKeys && len(seek) != 0 {
+	if len(seek) != 0 {
 		return len(raw) == len(seek) &&
 			bytes.Equal(raw[:len(raw)-timestampSize], seek[:len(seek)-timestampSize])
 	}
@@ -111,19 +96,13 @@ func (f pebbleKeyFormat) matchesPointKey(raw, key, seek []byte) bool {
 }
 
 func (f pebbleKeyFormat) appendPoint(dst, key []byte, ts uint64) []byte {
-	if f == pebbleMemComparableKeys {
-		return encodeMVCCV2Key(dst[:0], key, ts)
-	}
-	return appendEncodedKey(dst, key, ts)
+	return encodeMVCCV2Key(dst[:0], key, ts)
 }
 
 // versionStart sorts before every version of key, including a version at
-// MaxUint64. The v1 equivalent is only an exact-key seek starting point.
+// MaxUint64.
 func (f pebbleKeyFormat) versionStart(key []byte) []byte {
-	if f == pebbleMemComparableKeys {
-		return memcomparable.AppendSegment([]byte{mvccV2Version}, key)
-	}
-	return f.point(key, ^uint64(0))
+	return memcomparable.AppendSegment([]byte{mvccV2Version}, key)
 }
 
 func (f pebbleKeyFormat) versionEnd(key []byte) []byte {
@@ -131,27 +110,18 @@ func (f pebbleKeyFormat) versionEnd(key []byte) []byte {
 }
 
 func (f pebbleKeyFormat) prefixStart(prefix []byte) []byte {
-	if f == pebbleMemComparableKeys {
-		return memcomparable.AppendPrefix([]byte{mvccV2Version}, prefix)
-	}
-	return prefix
+	return memcomparable.AppendPrefix([]byte{mvccV2Version}, prefix)
 }
 
 func (f pebbleKeyFormat) appendVersionEnd(dst, key []byte) []byte {
-	if f == pebbleMemComparableKeys {
-		dst = memcomparable.AppendSegment(append(dst[:0], mvccV2Version), key)
-		// The segment ends in 00 01. Incrementing the last byte keeps all
-		// versions in the half-open interval without touching extensions.
-		dst[len(dst)-1]++
-		return dst
-	}
-	return appendKeyUpperBound(dst, key)
+	dst = memcomparable.AppendSegment(append(dst[:0], mvccV2Version), key)
+	// The segment ends in 00 01. Incrementing the last byte keeps all
+	// versions in the half-open interval without touching extensions.
+	dst[len(dst)-1]++
+	return dst
 }
 
 func (f pebbleKeyFormat) decode(raw []byte) ([]byte, uint64) {
-	if f == pebbleLegacyKeys {
-		return decodeKeyView(raw)
-	}
 	if len(raw) <= timestampSize || raw[0] != mvccV2Version {
 		return nil, 0
 	}
@@ -164,11 +134,7 @@ func (f pebbleKeyFormat) decode(raw []byte) ([]byte, uint64) {
 }
 
 func (f pebbleKeyFormat) encodeVersion(key []byte, ts uint64) ([]byte, error) {
-	// Keep the same reserved logical keys and v1 collision rules in a mixed
-	// group so a physical encoding change cannot alter the apply verdict.
-	if f == pebbleLegacyKeys {
-		return encodePebbleUserVersionKey(key, ts)
-	}
+	// Preserve the logical Raft verdict for reserved keys.
 	if err := validateOrdinaryControlKey(key); err != nil {
 		return nil, err
 	}
@@ -184,34 +150,41 @@ func (f pebbleKeyFormat) exactVersion(raw, key []byte) (uint64, bool) {
 }
 
 func (f pebbleKeyFormat) comparer() *pebble.Comparer {
-	if f == pebbleMemComparableKeys {
-		return mvccV2Comparer
-	}
-	return pebble.DefaultComparer
+	return mvccV2Comparer
 }
 
 func (f pebbleKeyFormat) maxEncodedKeySize() int {
-	if f == pebbleMemComparableKeys {
-		return 2*maxSnapshotStoredKeySize + 3 + timestampSize
-	}
-	return maxPebbleEncodedKeySize
+	return 2*maxSnapshotStoredKeySize + 3 + timestampSize
 }
 
-// detectPebbleKeyFormat checks the durable declaration. The caller opens
+// validatePebbleV2Format checks the durable declaration. The caller opens
 // Pebble with the declared comparer to validate that both agree.
-func detectPebbleKeyFormat(dir string) (pebbleKeyFormat, error) {
+func validatePebbleV2Format(dir string) error {
 	if _, err := atomicdir.Lstat(filepath.Join(dir, mvccV2FormatFile)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return pebbleLegacyKeys, nil
+			return errors.WithStack(errors.Newf("MVCC v2 required at %q (v1 or missing format marker); run scripts/mvcc-offline.sh help on a stopped copy", dir))
 		}
-		return 0, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
 	record, err := readMigrationFormat(dir)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if record.Format != mvccV2ComparerName {
-		return 0, errors.New("unrecognized MVCC format record")
+		return errors.New("unrecognized MVCC format record")
 	}
-	return pebbleMemComparableKeys, nil
+	return nil
 }
+
+// OfflineMVCCComparer validates the durable format before an offline bootstrap
+// reader opens a pre-existing database. Give the caller its own comparer copy.
+func OfflineMVCCComparer(dir string) (*pebble.Comparer, error) {
+	if err := validatePebbleV2Format(dir); err != nil {
+		return nil, err
+	}
+	comparer := *mvccV2Comparer
+	return &comparer, nil
+}
+
+// OfflineMVCCMetadataKey maps an offline control record to its Pebble key.
+func OfflineMVCCMetadataKey(key []byte) []byte { return pebbleMemComparableKeys.meta(key) }

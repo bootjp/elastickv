@@ -55,7 +55,7 @@ func TestLocalSnapshotCaptureKeepsOlderConfigurationPrefix(t *testing.T) {
 	require.NoError(t, e.storage.Append([]*raftpb.Entry{&remove}))
 	require.NoError(t, e.applyCommitted([]raftpb.Entry{remove}))
 	require.Empty(t, e.isLearnerNode)
-	require.NoError(t, e.persistLocalSnapshot(older))
+	require.NoError(t, e.persistLocalSnapshotWithContext(t.Context(), older))
 	current, err := e.storage.Snapshot()
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), current.GetMetadata().GetIndex())
@@ -69,7 +69,7 @@ func TestLocalSnapshotCaptureKeepsOlderConfigurationPrefix(t *testing.T) {
 	e.snapshotInFlight = false
 	require.NoError(t, e.maybePersistLocalSnapshot())
 	newer := <-e.snapshotReqCh
-	require.NoError(t, e.persistLocalSnapshot(newer))
+	require.NoError(t, e.persistLocalSnapshotWithContext(t.Context(), newer))
 	current, err = e.storage.Snapshot()
 	require.NoError(t, err)
 	require.Equal(t, uint64(5), current.GetMetadata().GetIndex())
@@ -109,11 +109,27 @@ func testLocalSnapshotAfterDeferredConfiguration(t *testing.T, v2, file bool) {
 	require.NoError(t, e.maybePersistLocalSnapshot())
 	request := <-e.snapshotReqCh
 	require.Equal(t, index, request.index)
-	require.NoError(t, e.persistLocalSnapshot(request))
+	require.NoError(t, e.persistLocalSnapshotWithContext(t.Context(), request))
 	current, err := e.storage.Snapshot()
 	require.NoError(t, err)
 	require.Equal(t, index, current.GetMetadata().GetIndex())
 	require.Equal(t, []uint64{1}, current.GetMetadata().GetConfState().GetVoters())
 	require.Equal(t, []uint64{fixture.joining.NodeID}, current.GetMetadata().GetConfState().GetLearners(),
 		"a later checkpoint must contain the membership applied before its FSM prefix, even when the configuration snapshot was deferred")
+}
+
+type pendingProvisionFSM struct{ StateMachine }
+
+func (pendingProvisionFSM) PendingMVCCProvision() bool { return true }
+
+func TestPendingMVCCProvisionDefersSnapshotBeforeStep(t *testing.T) {
+	e := &Engine{fsm: pendingProvisionFSM{}}
+	msg := &raftpb.Message{Type: raftpb.MsgSnap.Enum(), Snapshot: &raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(11)},
+	}}
+	err := e.stepAdmittedMessage(msg)
+	require.ErrorIs(t, err, raftengine.ErrNativeAdmissionDenied)
+	require.True(t, ignorableNativeStepError(err))
+	require.False(t, e.snapshotTransition.Load())
+	require.False(t, e.shouldCapturePipelineConfiguration(11, 1))
 }

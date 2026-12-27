@@ -45,7 +45,7 @@ func (f *nativeSnapshotKVFSM) Restore(reader io.Reader) error {
 }
 
 func TestEnginePipelineThreeVoterRealKVSnapshotRecovery(t *testing.T) {
-	for _, format := range []string{"native", "sst"} {
+	for _, format := range []string{"native"} {
 		t.Run(format, func(t *testing.T) { testPipelineRealKVSnapshotRecovery(t, format == "sst") })
 	}
 }
@@ -55,7 +55,7 @@ func testPipelineRealKVSnapshotRecovery(t *testing.T, sst bool) {
 	stores := make([]store.MVCCStore, 3)
 	machines := make([]pipelineNativeConfigurationStateMachine, 3)
 	for i := range stores {
-		st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst))
+		st, err := store.NewPebbleStore(t.TempDir())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, st.Close()) })
 		stores[i] = st
@@ -96,7 +96,7 @@ func testPipelineRealKVSnapshotRecovery(t *testing.T, sst bool) {
 	for _, node := range c.nodes {
 		require.NoError(t, node.engine.Close())
 	}
-	fresh, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst))
+	fresh, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, fresh.Close()) })
 	fsm := kv.NewKvFSMWithHLC(fresh, nil)

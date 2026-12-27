@@ -402,7 +402,10 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 		}
 	}
 	options := b.dataGroupPebbleOptions()
-	if recovery.protected != nil {
+	// Only a provisioned WAL has signed MVCC evidence to carry across
+	// snapshots. Before provisioning the protected bootstrap policy still
+	// authenticates the group, and an activated restart requires its WAL.
+	if recovery.protected != nil && recovery.provision != nil {
 		options = append(options, recovery.protected.option)
 	}
 	if b.mvccReseal != nil {

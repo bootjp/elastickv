@@ -62,6 +62,9 @@ func (t MigrationV4Transfer) loadGeneration(header, expected [sha256.Size]byte) 
 
 // Missing generation metadata is not a negative user-key lookup.
 func generationReadError(err error) error {
+	if errors.Is(err, ErrReadBudgetExceeded) {
+		return ErrReadBudgetExceeded
+	}
 	if errors.Is(err, ErrKeyNotFound) {
 		return errV4Stream
 	}

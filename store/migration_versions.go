@@ -75,9 +75,7 @@ var ErrLogicalHistoryCommandRequired = errors.New("MemComparable history changes
 var ErrExportOrderChanged = errors.Wrap(ErrInvalidExportCursor, "export cursor uses a different scan order; restart the export")
 
 func (f pebbleKeyFormat) encodeExportCursor(key []byte, commitTS uint64, tag byte) []byte {
-	if f == pebbleMemComparableKeys {
-		tag |= exportCursorLogicalOrder
-	}
+	tag |= exportCursorLogicalOrder
 	return encodeExportCursor(key, commitTS, tag)
 }
 
@@ -513,12 +511,19 @@ func (s *mvccStore) exportVersionsLocked(ctx context.Context, opts ExportVersion
 		}
 		done, err := exportMemoryIteratorKey(ctx, opts, pos, key, versions, &result)
 		if err != nil || !done {
-			return result, err
+			return result.stopPage(err)
 		}
 	}
 	result.Done = true
 	result.NextCursor = nil
 	return result, nil
+}
+
+func (r ExportVersionsResult) stopPage(err error) (ExportVersionsResult, error) {
+	if errors.Is(err, ErrReadBudgetExceeded) {
+		return ExportVersionsResult{}, err
+	}
+	return r, err
 }
 
 func (s *mvccStore) checkExportReadTSLocked(opts ExportVersionsOptions) error {
@@ -536,7 +541,6 @@ func exportRetentionReadTS(opts ExportVersionsOptions) uint64 {
 }
 
 var errExportReachedEnd = errors.New("export reached end")
-var errExportChunkFull = errors.New("export chunk full")
 
 func checkExportKey(ctx context.Context, key, end []byte) error {
 	if err := ctx.Err(); err != nil {
@@ -679,6 +683,7 @@ func exportMemoryVersionsForKey(
 	versions []VersionedValue,
 	result *ExportVersionsResult,
 ) (bool, error) {
+	budget := ReadBudgetFromContext(ctx)
 	for i := len(versions) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
@@ -687,10 +692,10 @@ func exportMemoryVersionsForKey(
 			continue
 		}
 		if versions[i].TS <= opts.MinCommitTSExclusive {
-			if !finishMemoryExportPosition(opts, key, versions[i], exportCursorTagPrunedKey, result) {
-				return false, nil
-			}
-			return true, nil
+			return finishMemoryExportPosition(opts, key, versions[i], exportCursorTagPrunedKey, result), nil
+		}
+		if err := budget.Reserve(len(key) + len(versions[i].Value)); err != nil {
+			return false, err
 		}
 		cont, deferred := exportMemoryVersion(opts, cursorCommitTS, key, versions[i], result)
 		if deferred {

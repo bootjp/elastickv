@@ -16,7 +16,7 @@ func BenchmarkPebblePointSharedPrefix(b *testing.B) {
 	for _, format := range []struct {
 		name string
 		key  pebbleKeyFormat
-	}{{"legacy", pebbleLegacyKeys}, {"memcomparable", pebbleMemComparableKeys}} {
+	}{{"memcomparable", pebbleMemComparableKeys}} {
 		b.Run(format.name, func(b *testing.B) { benchmarkPointSharedPrefixFormat(b, format.key, keyCount) })
 	}
 }

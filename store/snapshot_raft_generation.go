@@ -87,8 +87,6 @@ func (s *pebbleStore) snapshotTailOptions(stamp *[]byte) PebbleStoreOption {
 		candidate.storageEnvelopeActive, candidate.storageEnvelopeV2Active = s.storageEnvelopeActive, s.storageEnvelopeV2Active
 		candidate.mvccResealEpoch = s.mvccResealEpoch
 		candidate.snapshotTailResealEpoch = s.snapshotTailResealEpoch
-		candidate.sstIngestSnapshots = s.sstIngestSnapshots
-		candidate.sstIngestTargetFileBytes = s.sstIngestTargetFileBytes
 		candidate.redisKeyIndex = s.redisKeyIndex
 		candidate.fsmApplyWriteOpts = pebble.Sync
 	}

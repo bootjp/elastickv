@@ -50,6 +50,11 @@ jobs:
           BASELINE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_SHA}^{commit}")
+          # At the breaking change the parent still creates v1 groups.
+          # Later PRs exercise the actual preceding v2-only revision.
+          if ! git cat-file -e "$baseline:store/mvcc_v2_only_test.go"; then
+            baseline=HEAD
+          fi
           mkdir "$RUNNER_TEMP/baseline-source"
           git archive "$baseline" | tar -x -C "$RUNNER_TEMP/baseline-source"
           (cd "$RUNNER_TEMP/baseline-source" && go build -o "$RUNNER_TEMP/elastickv-baseline" .)
@@ -57,5 +62,9 @@ jobs:
           go build -o "$RUNNER_TEMP/raftadmin" ./cmd/raftadmin
       - name: Install Redis test client
         run: sudo apt-get install -y redis-tools
-      - name: Check quorum and data through rolling upgrade, downgrade, reupgrade and snapshot restart
+      - name: Check v2 rolling upgrade and snapshot restart
         run: bash scripts/compatibility-smoke.sh "$RUNNER_TEMP/elastickv-baseline" "$RUNNER_TEMP/elastickv-candidate" "$RUNNER_TEMP/raftadmin"
+      - name: Check format rejection and the archived migration path
+        run: |
+          go test ./store -run '^TestV2Only'
+          bash scripts/mvcc-offline.sh test

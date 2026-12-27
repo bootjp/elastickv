@@ -23,7 +23,7 @@ func TestPipelineDebtReceivedFrontReservesBeforeClone(t *testing.T) {
 	message := &raftpb.Message{Type: messageTypePtr(raftpb.MsgSnap), From: uint64Ptr(1), To: uint64Ptr(2), Snapshot: &snapshot}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	err = e.queuePipelineReceivedFront(message)
+	err = e.queuePipelineReceivedFrontWithLease(message, nil, nil)
 	runtime.ReadMemStats(&after)
 	require.ErrorIs(t, err, errStoragePipelineResource)
 	require.Empty(t, p.snapshotPins)

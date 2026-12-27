@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/distribution"
 	internalutil "github.com/bootjp/elastickv/internal"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
@@ -31,6 +32,19 @@ import (
 )
 
 func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
+	for _, async := range []string{"0", "1"} {
+		t.Run("async="+async, func(t *testing.T) {
+			t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
+			checkMVCCProvisionedGroupStartup(t)
+		})
+	}
+}
+
+func checkMVCCProvisionedGroupStartup(t *testing.T) {
+	t.Helper()
+	// Even at the shortest checkpoint interval, initial provisioning needs
+	// the original activation entry in the WAL.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
 	root := t.TempDir()
 	provisionDir := t.TempDir()
 	activationDir := t.TempDir()
@@ -67,6 +81,7 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.True(t, ok)
 	native, _, authoritative := configuration.NativeConfigurationSnapshot()
 	require.True(t, authoritative)
+	checkNativeCleanupDuringHistoryHold(t, runtime, native.Index)
 	cmd := kv.MVCCActivationCommand{Group: group.ID, Lineage: trust.Lineage, Configuration: native}
 	writeArtifact("group-7.request.json", cmd)
 	issued, err := submitMVCCActivation(t.Context(), runtime, runtime.Engine, activationDir, &trust)
@@ -85,6 +100,7 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.True(t, exists)
 	require.NotZero(t, activation.Index)
 	checkMVCCHistoryRoundTrip(t, runtime, listener)
+	require.Less(t, runtime.Engine.Status().LastSnapshotIndex, activation.Index)
 	require.NoError(t, runtime.Store.PutAt(t.Context(), []byte("persisted-key"), []byte("persisted-value"), 55, 0))
 	runtime.Close()
 
@@ -120,6 +136,50 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	require.ErrorContains(t, err, "read authenticated WAL commit")
 	require.NoFileExists(t, commit)
 	require.FileExists(t, recovered)
+}
+
+func checkNativeCleanupDuringHistoryHold(t *testing.T, runtime *clusterbootstrap.GroupRuntime, configuration uint64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	const jobID = 8
+	start := distribution.MigrationStagedDataKeyPrefix(jobID)
+	end := store.PrefixScanEnd(start)
+	key := distribution.MigrationStagedDataKey(jobID, []byte("held"))
+	require.NoError(t, runtime.Store.PutAt(ctx, key, []byte("value"), 10, 0))
+	hold := store.MVCCHistoryHold{
+		Source: store.MigrationCaptureIdentity{JobID: jobID, SourceGroupID: runtime.Spec.ID, Generation: 1,
+			Index: configuration, Lineage: [32]byte{1}},
+		ConfigurationIndex: configuration, Start: start, End: end,
+	}
+	proposeHold := func(phase store.MVCCHistoryHoldPhase) {
+		t.Helper()
+		cmd, err := kv.MarshalMVCCHistoryHold(kv.MVCCHistoryHoldCommand{Hold: hold, Phase: phase})
+		require.NoError(t, err)
+		result, err := runtime.Engine.Propose(ctx, cmd)
+		require.NoError(t, err)
+		require.IsType(t, store.MVCCHistoryWatermarks{}, result.Response)
+		hold.PrepareIndex = result.CommitIndex
+	}
+	proposeHold(store.MVCCHistoryPrepare)
+	cleanup, err := kv.MarshalMigrationCleanupCommand(&pb.CleanupMigrationRequest{JobId: jobID,
+		Mode: pb.MigrationCleanupMode_MIGRATION_CLEANUP_MODE_VERSIONS, RangeStart: start, RangeEnd: end,
+		MaxCommitTs: 10, KeyFamily: 1, RequireConfigurationIndex: true, ExpectedConfigurationIndex: configuration})
+	require.NoError(t, err)
+	result, err := runtime.Engine.Propose(ctx, cleanup)
+	require.NoError(t, err, "a replicated hold conflict must advance Raft apply")
+	verdict, ok := result.Response.(error)
+	require.True(t, ok)
+	require.ErrorIs(t, verdict, store.ErrMVCCHistoryHeld)
+	value, err := runtime.Store.GetAt(ctx, key, 10)
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+	proposeHold(store.MVCCHistoryRelease)
+	result, err = runtime.Engine.Propose(ctx, cleanup)
+	require.NoError(t, err)
+	require.IsType(t, store.CleanupVersionsResult{}, result.Response)
+	_, err = runtime.Store.GetAt(ctx, key, 10)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
 func checkMVCCHistoryRoundTrip(t *testing.T, runtime *clusterbootstrap.GroupRuntime, listener net.Listener) {
@@ -178,7 +238,7 @@ func mustMarshalHistoryForTest(t *testing.T, value any) string {
 	return string(b)
 }
 
-func TestDispatchMVCCMigrationPreparesOfflineNativeGroup(t *testing.T) {
+func TestNativeV2RestartWithoutOfflinePreparation(t *testing.T) {
 	root := t.TempDir()
 	group := noderuntime.GroupSpec{ID: 1, Address: "127.0.0.1:17001"}
 	dir := noderuntime.GroupDataDir(root, "n1", group.ID, false)
@@ -199,36 +259,12 @@ func TestDispatchMVCCMigrationPreparesOfflineNativeGroup(t *testing.T) {
 	command := &pb.RaftCommand{Requests: []*pb.Request{{Ts: 101, Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: key, Value: value}}}}}
 	payload, err := proto.Marshal(command)
 	require.NoError(t, err)
-	proposal, err := node.Engine.Propose(t.Context(), payload)
+	_, err = node.Engine.Propose(t.Context(), payload)
 	require.NoError(t, err)
-	args := []string{"prepare-mvcc-v2", "--raft-data-dir", dir}
-	var output bytes.Buffer
-	handled, err := DispatchMVCCMigration(args, &output, io.Discard)
-	require.True(t, handled)
-	require.Error(t, err, "operator mode must reject a running Raft group")
-	require.Empty(t, output.Bytes())
+	handled, err := DispatchMVCCMigration([]string{"prepare-mvcc-v2", "--raft-data-dir", dir}, io.Discard, io.Discard)
+	require.NoError(t, err)
+	require.False(t, handled)
 	node.Close()
-	active := filepath.Join(dir, "fsm.db")
-	backup := active + "-restore-backup-interrupted"
-	require.NoError(t, os.Rename(active, backup))
-
-	handled, err = DispatchMVCCMigration(args, &output, io.Discard)
-	require.True(t, handled)
-	require.NoError(t, err)
-	var prepared store.MemComparableMigrationResult
-	require.NoError(t, json.Unmarshal(output.Bytes(), &prepared))
-	require.Equal(t, proposal.CommitIndex, prepared.Cut.AppliedIndex)
-	require.NotEmpty(t, prepared.CandidateDigest)
-	require.DirExists(t, prepared.Path)
-	require.DirExists(t, active)
-	require.NoDirExists(t, backup)
-
-	before := output.String()
-	output.Reset()
-	_, err = DispatchMVCCMigration(args, &output, io.Discard)
-	require.NoError(t, err)
-	require.Equal(t, before, output.String())
-
 	node = open(false)
 	got, err := node.Store.GetAt(t.Context(), key, 101)
 	require.NoError(t, err)

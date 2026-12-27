@@ -14,7 +14,7 @@ import (
 
 func TestOwnershipPartitionSnapshotFormatsAndReopen(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst", "encrypted-native", "encrypted-sst"} {
+	for _, format := range []string{"mvcc", "native", "encrypted-native"} {
 		t.Run(format, func(t *testing.T) {
 			var source MVCCStore
 			var options []PebbleStoreOption
@@ -23,15 +23,13 @@ func TestOwnershipPartitionSnapshotFormatsAndReopen(t *testing.T) {
 				source = NewMVCCStore()
 			case "native", "sst":
 				var err error
-				source, err = NewPebbleStore(t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
+				source, err = NewPebbleStore(t.TempDir())
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, source.Close()) })
 			default:
 				fixture := newEncryptedStoreFixture(t, 7)
 				source = fixture.mvcc
-				ps, ok := source.(*pebbleStore)
-				require.True(t, ok)
-				ps.sstIngestSnapshots = format == "encrypted-sst"
+
 				options = []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2), func() (uint32, bool) { return fixture.keyID, true })}
 			}
 			_, tx := partitionFixture(t, source)
@@ -91,7 +89,7 @@ func TestOwnershipPartitionExternalRestoreRejectsContainerAlone(t *testing.T) {
 			if receiptOnly {
 				ms.migrationPartitions.Partitions = nil
 			}
-			for _, format := range []string{"mvcc", "native", "sst"} {
+			for _, format := range []string{"mvcc", "native"} {
 				raw := externalTestFormat(t, ms, format)
 				runMigrationStoreSuite(t, func(t *testing.T, destination MVCCStore) {
 					if _, isMemory := destination.(*mvccStore); isMemory && format != "mvcc" {
@@ -168,7 +166,7 @@ func TestOwnershipPartitionCorruptionAndNamespaceProtection(t *testing.T) {
 	require.True(t, isPebbleMetaKey(MigrationOwnershipPartitionMetadataKey()))
 	ps, ok := st.(*pebbleStore)
 	require.True(t, ok)
-	require.NoError(t, ps.db.Set(migrationOwnershipPartitionMetaKey, []byte("corrupt"), pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(migrationOwnershipPartitionMetaKey), []byte("corrupt"), pebble.Sync))
 	_, err = ps.MigrationServingState(t.Context())
 	require.ErrorContains(t, err, "invalid ownership partition encoding")
 	require.NoError(t, st.Close())

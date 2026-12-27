@@ -151,7 +151,7 @@ func TestMVCCNativeStartupMigrationBeforeIngress(t *testing.T) {
 	_, err = Open(t.Context(), bad)
 	require.ErrorContains(t, err, "authenticate MVCC WAL before replay")
 	assertStartupIngressClosed(t, transport)
-	require.NoFileExists(t, filepath.Join(fsmDir, "ELASTICKV-MVCC-FORMAT"))
+	require.FileExists(t, filepath.Join(fsmDir, "ELASTICKV-MVCC-FORMAT"))
 
 	journal := &mvccWALJournal{dir: dir, certificate: *cfg.mvccStartupCertificate}
 	require.NoError(t, journal.initialize(t.Context()))

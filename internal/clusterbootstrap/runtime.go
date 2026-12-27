@@ -242,24 +242,6 @@ func validateBootstrapStartup(config *BootstrapPeerConfig, intent raftbootstrap.
 	return etcd.WALIdentity{Identity: intent.Identity, NodeID: config.Local.Member, BaselineDigest: digest}, nil
 }
 
-func publishBootstrapRecovery(owner *peersession.Owner, files *raftbootstrap.Store, st store.MVCCStore, expected etcd.WALIdentity, state etcd.RecoveredState, generation uint64) error {
-	actual, verified := state.Identity()
-	if !verified || actual != expected || generation == 0 {
-		return errors.WithStack(etcd.ErrWALIdentity)
-	}
-	policy, err := kv.LoadAppliedBootstrapPolicy(context.Background(), st, expected.Identity, state.AppliedIndex())
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if policy.BaselineDigest != expected.BaselineDigest {
-		return errors.WithStack(raftbootstrap.ErrInconsistent)
-	}
-	if err := validateBootstrapRecoveredConfiguration(policy, state); err != nil {
-		return err
-	}
-	return errors.WithStack(owner.PublishRecoveredPolicy(files, expected.Identity.Group, policy, raftbootstrap.Intact, generation))
-}
-
 func validateBootstrapRecoveredConfiguration(policy raftbootstrap.PolicyRecord, state etcd.RecoveredState) error {
 	conf := state.ConfState()
 	if conf == nil || policy.LastConfigurationIndex != state.ConfigurationIndex() {

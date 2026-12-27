@@ -2,16 +2,13 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -38,33 +35,9 @@ func DispatchMVCCMigration(args []string, output, diagnostics io.Writer) (bool, 
 		return true, dispatchMVCCRecoveryProvision(args[1:], diagnostics)
 	case "sign-mvcc-activation":
 		return true, dispatchSignMVCCActivation(args[1:], output, diagnostics)
-	case "prepare-mvcc-v2":
-		return true, dispatchPrepareMVCCMigration(args, output, diagnostics)
 	default:
 		return false, nil
 	}
-}
-
-func dispatchPrepareMVCCMigration(args []string, output, diagnostics io.Writer) error {
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	flags.SetOutput(diagnostics)
-	dir := flags.String("raft-data-dir", "", "Local Raft group directory containing fsm.db, snap and wal")
-	if err := flags.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return errors.WithStack(err)
-	}
-	if *dir == "" || flags.NArg() != 0 {
-		return errors.New("prepare-mvcc-v2 requires --raft-data-dir")
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	result, err := prepareOfflineMVCCMigration(ctx, filepath.Clean(*dir))
-	if err != nil {
-		return err
-	}
-	return errors.WithStack(json.NewEncoder(output).Encode(result))
 }
 
 func dispatchMVCCRecoveryProvision(args []string, diagnostics io.Writer) error {
@@ -175,43 +148,20 @@ func provisionProtectedMVCCRecovery(ctx context.Context, dir, provision, id stri
 	if err != nil {
 		return err
 	}
-	return errors.WithStack(etcd.ProvisionProtectedMVCCRecovery(ctx, dir, provision, owner, protected.archive, entry, crypto))
-}
-
-func prepareOfflineMVCCMigration(ctx context.Context, dir string) (result store.MemComparableMigrationResult, err error) {
-	started := time.Now()
-	phase := "acquire_ownership"
-	defer func() {
-		attrs := []any{"group_dir", dir, "source_format", "v1", "destination_format", "v2", "phase", phase,
-			"elapsed", time.Since(started), "rows", result.Rows, "source_bytes", result.SourceBytes,
-			"candidate_bytes", result.CandidateBytes, "applied_index", result.Cut.AppliedIndex}
-		if err != nil {
-			slog.Error("MVCC migration preparation failed", append(attrs, "error", err)...)
-		} else {
-			slog.Info("MVCC migration candidate prepared", attrs...)
-		}
-	}()
-	ownership, err := etcd.AcquireOfflineBaselineOwnership(dir)
+	if err := etcd.ProvisionProtectedMVCCRecovery(ctx, dir, provision, owner, protected.archive, entry, crypto); err != nil {
+		return errors.WithStack(err)
+	}
+	recovery, err := etcd.OpenMVCCRecovery(dir, provision, activation.Group, protected.archive.Identity().NodeID, owner)
 	if err != nil {
-		return result, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
-	defer func() { err = errors.Join(err, ownership.Close()) }()
-	phase = "verify_group"
-	marker, exists, err := noderuntime.ReadRaftEngineMarkerFence(filepath.Join(dir, noderuntime.RaftEngineMarkerFile))
-	if err != nil {
-		return result, errors.WithStack(err)
+	if recovery == nil {
+		return errors.New("protected MVCC recovery provision disappeared before enrollment")
 	}
-	if !exists || marker.Engine != noderuntime.RaftEngineEtcd {
-		return result, errors.New("preparing a v2 candidate requires an existing etcd group")
+	if err := recovery.VerifyProtectedBaseline(protected.archive); err != nil {
+		return errors.WithStack(err)
 	}
-	index, digest, err := etcd.ReadOfflineMVCCMigrationCut(ctx, dir, ownership)
-	if err != nil {
-		return result, errors.WithStack(err)
-	}
-	phase = "prepare_candidate"
-	result, err = store.PrepareMemComparableMigration(ctx, dir, store.MemComparableMigrationCut{AppliedIndex: index, RaftDigest: digest})
-	if err == nil {
-		phase = "complete"
-	}
-	return result, errors.WithStack(err)
+	return errors.WithStack(store.SignProtectedV2Cut(ctx, filepath.Join(dir, "fsm.db"), crypto.Cipher, protected.option, func(a store.MVCCActivation, index uint64) ([32]byte, error) {
+		return recovery.VerifyProvisionedCut(ctx, crypto, a.Group, raftengine.AppliedEntryIdentity{Index: a.Index, Term: a.Term, Digest: a.EntryDigest}, index, a.Lineage)
+	}))
 }

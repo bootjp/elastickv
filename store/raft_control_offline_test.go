@@ -22,7 +22,7 @@ func TestOfflinePlainControlMetadataUsesRuntimeValueCodec(t *testing.T) {
 	value := []byte("BAP1 trusted preparation")
 	encoded, err := EncodeOfflinePlainControlMetadata(value)
 	require.NoError(t, err)
-	require.NoError(t, s.db.Set(physical, encoded, pebble.Sync))
+	require.NoError(t, s.db.Set(pebbleMemComparableKeys.meta(physical), encoded, pebble.Sync))
 	got, err := s.ReadRaftControlMetadata(t.Context(), key)
 	require.NoError(t, err)
 	require.Equal(t, value, got)

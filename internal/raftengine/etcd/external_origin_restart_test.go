@@ -23,7 +23,7 @@ func restartOriginStore(t *testing.T, format string) store.MVCCStore {
 	if format == "mvcc" {
 		return store.NewMVCCStore()
 	}
-	st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(format == "sst"))
+	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	return st
@@ -62,7 +62,7 @@ func assertRestartOriginEpochAbsent(t *testing.T, st store.MVCCStore) {
 
 func TestExternalOriginCrashBeforeAppliedCheckpointRevalidates(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		t.Run(format, func(t *testing.T) {
 			dir := prepareRestartOrigin(t, format)
 			original, err := readExternalRestoreOrigin(dir)
@@ -104,12 +104,12 @@ func publishRestartNative(t *testing.T, dir string, disk *diskState, st store.MV
 	require.NoError(t, err)
 	engine := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName),
 		storage: disk.Storage, persist: disk.Persist, fsm: fsm}
-	require.NoError(t, engine.persistLocalSnapshot(snapshotRequest{index: 43, snapshot: snapshot}))
+	require.NoError(t, engine.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: 43, snapshot: snapshot}))
 }
 
 func TestExternalOriginNativePublicationAndOriginalFallback(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		t.Run(format, func(t *testing.T) {
 			dir := prepareRestartOrigin(t, format)
 			st := restartOriginStore(t, format)
@@ -165,7 +165,7 @@ func TestExternalOriginDuplicateCaptureDoesNotOverwrite(t *testing.T) {
 	require.NoError(t, err)
 	owned := &originOwnedSnapshot{}
 	engine := &Engine{dataDir: dir, fsmSnapDir: filepath.Join(dir, fsmSnapDirName), storage: disk.Storage, persist: disk.Persist}
-	require.NoError(t, engine.persistLocalSnapshot(snapshotRequest{index: 42, snapshot: owned}))
+	require.NoError(t, engine.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: 42, snapshot: owned}))
 	require.True(t, owned.closed)
 	require.False(t, owned.wrote, "duplicate must be rejected before cleanup or serialization")
 	after, err := os.ReadFile(result.FSMPath)

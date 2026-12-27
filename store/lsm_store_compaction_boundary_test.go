@@ -32,7 +32,7 @@ func TestPebbleStore_Compact_RetentionBoundary(t *testing.T) {
 			require.Equal(t, []byte(fmt.Sprint(minTS+1)), value)
 			ps, ok := s.(*pebbleStore)
 			require.True(t, ok)
-			_, closer, err := ps.db.Get(encodeKey(key, minTS-1))
+			_, closer, err := ps.db.Get(pebbleMemComparableKeys.point(key, minTS-1))
 			if closer != nil {
 				require.NoError(t, closer.Close())
 			}

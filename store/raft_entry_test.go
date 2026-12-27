@@ -73,7 +73,7 @@ func TestApplyRaftEntry_NothingIsDurableUntilTheEntryCommits(t *testing.T) {
 	require.Equal(t, uint64(11), st.LastCommitTS())
 
 	ps := pebbleStoreApplied(t, st)
-	persisted, err := readPebbleUint64(ps.db, metaLastCommitTSBytes)
+	persisted, err := readPebbleUint64(ps.db, ps.keys.meta(metaLastCommitTSBytes))
 	require.NoError(t, err)
 	require.Equal(t, uint64(11), persisted, "the persisted lastCommitTS travels in the entry's batch")
 }
@@ -293,7 +293,7 @@ func TestApplyRaftEntry_DirectWriteWaitsForTheEntry(t *testing.T) {
 }
 
 // TestApplyRaftEntry_SnapshotBetweenRequestsDoesNotDeadlock pins the lock
-// order of the entry scope against newSSTIngestSnapshot. An entry holds
+// order of the entry scope against concurrent snapshot creation. An entry holds
 // applyMu across its callback and takes dbMu for each staging call; the
 // checkpoint takes applyMu before dbMu as well (the lock ordering on
 // pebbleStore), so a snapshot taken between two requests waits for the
@@ -316,7 +316,7 @@ func TestApplyRaftEntry_SnapshotBetweenRequestsDoesNotDeadlock(t *testing.T) {
 				return err
 			}
 			go func() {
-				snap, err := ps.newSSTIngestSnapshot()
+				snap, err := ps.Snapshot()
 				if err == nil {
 					err = snap.Close()
 				}

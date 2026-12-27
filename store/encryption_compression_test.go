@@ -81,7 +81,7 @@ func TestEncryption_StorageEnvelopeV2CapabilityGate(t *testing.T) {
 		storageEnvelopeV2Active: func() bool { return v2Active },
 	}
 	plaintext := bytes.Repeat([]byte("compressible"), 512)
-	pebbleKey := encodeKey([]byte("capability-gate"), 100)
+	pebbleKey := pebbleMemComparableKeys.point([]byte("capability-gate"), 100)
 
 	body, _, err := s.encryptForKey(pebbleKey, plaintext, 0, false)
 	require.NoError(t, err)
@@ -139,7 +139,7 @@ func TestEncryption_RejectsAuthenticatedMalformedSnappy(t *testing.T) {
 	f := newEncryptedStoreFixture(t, 103)
 	key := []byte("malformed-snappy")
 	const commitTS uint64 = 100
-	pebbleKey := encodeKey(key, commitTS)
+	pebbleKey := pebbleMemComparableKeys.point(key, commitTS)
 	var header [valueHeaderSize]byte
 	writeValueHeaderBytes(header[:], false, 0, encStateEncrypted)
 	aad := buildStorageAAD(encryption.EnvelopeVersionV2, encryption.FlagCompressed, f.keyID, header[:], pebbleKey)
@@ -163,7 +163,7 @@ func TestEncryption_RejectsAuthenticatedMalformedSnappy(t *testing.T) {
 	}
 
 	f.closeIfOpen(t)
-	pdb, err := pebble.Open(f.dir, &pebble.Options{})
+	pdb, err := pebble.Open(f.dir, &pebble.Options{Comparer: mvccV2Comparer})
 	if err != nil {
 		t.Fatalf("pebble.Open: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestEncryption_RejectsAuthenticatedOversizedSnappyBeforeDecode(t *testing.T
 	f := newEncryptedStoreFixture(t, 106)
 	key := []byte("oversized-snappy")
 	const commitTS uint64 = 100
-	pebbleKey := encodeKey(key, commitTS)
+	pebbleKey := pebbleMemComparableKeys.point(key, commitTS)
 	var header [valueHeaderSize]byte
 	writeValueHeaderBytes(header[:], false, 0, encStateEncrypted)
 	aad := buildStorageAAD(encryption.EnvelopeVersionV2, encryption.FlagCompressed, f.keyID, header[:], pebbleKey)
@@ -217,7 +217,7 @@ func TestEncryption_RejectsAuthenticatedOversizedSnappyBeforeDecode(t *testing.T
 	}
 
 	f.closeIfOpen(t)
-	pdb, err := pebble.Open(f.dir, &pebble.Options{})
+	pdb, err := pebble.Open(f.dir, &pebble.Options{Comparer: mvccV2Comparer})
 	if err != nil {
 		t.Fatalf("pebble.Open: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestEncryptedStoreCompressionRoundTripProperty(t *testing.T) {
 		key := rapid.SliceOfN(rapid.Byte(), 0, 256).Draw(t, "key")
 		plaintext := rapid.SliceOfN(rapid.Byte(), 0, 16<<10).Draw(t, "plaintext")
 		expireAt := rapid.Uint64().Draw(t, "expireAt")
-		pebbleKey := encodeKey(key, 100)
+		pebbleKey := pebbleMemComparableKeys.point(key, 100)
 		body, encState, err := s.encryptForKey(pebbleKey, plaintext, expireAt, false)
 		if err != nil {
 			t.Fatalf("encryptForKey: %v", err)
@@ -346,7 +346,7 @@ func TestEncryptedReadDefersDecompressionPastVisibilityChecks(t *testing.T) {
 	// Highly compressible so encryptForKey actually sets the compression flag.
 	plaintext := bytes.Repeat([]byte("abcdefgh"), 4096)
 	key := []byte("deferred-decompress")
-	pebbleKey := encodeKey(key, 100)
+	pebbleKey := pebbleMemComparableKeys.point(key, 100)
 
 	const expireAt = uint64(50)
 	body, encState, err := s.encryptForKey(pebbleKey, plaintext, expireAt, false)

@@ -87,12 +87,7 @@ func (s *pebbleStore) comparePreparedVersions(ctx context.Context, reader pebble
 }
 
 func (s *pebbleStore) comparePreparedVersion(iter *pebble.Iterator, expected MVCCVersion) error {
-	var found bool
-	if s.usesLogicalMVCCRules() {
-		found = s.seekLogicalVersion(iter, expected.Key, math.MaxUint64)
-	} else {
-		found = iter.SeekGE(encodeKey(expected.Key, math.MaxUint64))
-	}
+	found := s.seekLogicalVersion(iter, expected.Key, math.MaxUint64)
 	if !found {
 		if err := iter.Error(); err != nil {
 			return errors.WithStack(err)

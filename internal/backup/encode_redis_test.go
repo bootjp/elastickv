@@ -45,7 +45,8 @@ func encodeRedisTree(t *testing.T, inRoot string) []byte {
 func snapshotUserValueForKey(t *testing.T, b *snapshotBuilder, userKey []byte) []byte {
 	t.Helper()
 	for _, entry := range b.entries {
-		if len(entry.key) == len(userKey)+snapshotTSSize && bytes.HasPrefix(entry.key, userKey) {
+		key, err := decodeV2SnapshotKey(entry.key)
+		if err == nil && bytes.Equal(key, encodeMVCCKey(userKey, b.commitTS)) {
 			return entry.val[snapshotValueHeaderSize:]
 		}
 	}

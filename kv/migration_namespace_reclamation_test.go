@@ -28,9 +28,10 @@ func TestNamespaceConfigurationReloadAcrossReclaimedRange(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, migrationConfigurationIndexKey, encoded, 1, 0))
 	require.NoError(t, st.PutAt(ctx, []byte("b"), []byte("old"), 1, 0))
 	require.NoError(t, st.DeleteAt(ctx, []byte("b"), 10))
+	activation := store.MVCCActivation{Group: 2, Index: 8, ConfigurationIndex: 1,
+		Term: 2, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
 	require.NoError(t, st.ApplyRaftEntry(ctx, 8, func(ctx context.Context) error {
-		return st.StageMVCCActivation(ctx, store.MVCCActivation{Group: 2, Index: 8, ConfigurationIndex: 1,
-			Term: 2, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
+		return st.StageMVCCActivation(ctx, activation)
 	}))
 	hold := store.MVCCHistoryHold{Source: store.MigrationCaptureIdentity{JobID: 4, SourceGroupID: 2,
 		Generation: 1, Index: 8, Lineage: [32]byte{3}}, ConfigurationIndex: 1, PrepareIndex: 9,
@@ -67,10 +68,18 @@ func TestNamespaceConfigurationReloadAcrossReclaimedRange(t *testing.T) {
 	restored, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	defer restored.Close()
-	targetFSM, ok := NewKvFSMWithHLC(restored, NewHLC()).(*kvFSM)
+	verify := func(_ context.Context, got store.MVCCActivation, index uint64) ([32]byte, error) {
+		require.Equal(t, activation, got)
+		require.Equal(t, uint64(13), index)
+		return [32]byte{3}, nil
+	}
+	targetFSM, ok := NewKvFSMWithHLC(restored, NewHLC(), WithAuthenticatedMVCCStartup(verify)).(*kvFSM)
 	require.True(t, ok)
 	require.NoError(t, targetFSM.RestoreWithRaftSnapshotCommitAtAndNamespaceFloor(
 		bytes.NewReader(body.Bytes()), 13, []uint64{1}, 1, func() error { return nil }))
+	recovered, err := targetFSM.CompleteRaftStartupRecovery(ctx, 13)
+	require.NoError(t, err)
+	require.True(t, recovered)
 	_, err = restored.GetAt(ctx, migrationConfigurationIndexKey, ^uint64(0))
 	require.ErrorIs(t, err, store.ErrMVCCHistoryRangeFence)
 }

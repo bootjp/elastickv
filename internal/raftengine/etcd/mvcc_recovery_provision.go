@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
@@ -234,7 +236,14 @@ func (j *mvccWALJournal) completeIntroduction(ctx context.Context) error {
 }
 
 func readMVCCProvision(path string) (provision mvccRecoveryProvision, err error) {
-	file, err := os.Open(path)
+	info, err := atomicdir.Lstat(path)
+	if err != nil {
+		return provision, errors.WithStack(err)
+	}
+	if !validMVCCProvisionFile(info) {
+		return provision, errors.New("MVCC recovery provision must be a private regular file")
+	}
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return provision, errors.WithStack(err)
 	}
@@ -243,7 +252,7 @@ func readMVCCProvision(path string) (provision mvccRecoveryProvision, err error)
 	if err != nil {
 		return provision, errors.WithStack(err)
 	}
-	if !stat.Mode().IsRegular() || stat.Mode().Perm()&0o077 != 0 || stat.Size() > mvccProvisionFileLimit {
+	if !validMVCCProvisionFile(stat) {
 		return provision, errors.New("MVCC recovery provision must be a private regular file")
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, mvccProvisionFileLimit+1))
@@ -254,6 +263,10 @@ func readMVCCProvision(path string) (provision mvccRecoveryProvision, err error)
 		return provision, errors.New("MVCC recovery provision exceeds size limit")
 	}
 	return provision, errors.WithStack(json.Unmarshal(raw, &provision))
+}
+
+func validMVCCProvisionFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0 && info.Size() <= mvccProvisionFileLimit
 }
 
 func (p mvccRecoveryProvision) certificate() mvccStartupCertificate {
@@ -289,7 +302,21 @@ func verifyExternalMVCCProvisionDirectory(dataDir, provisionDir string) error {
 // VerifyStartup binds the restored FSM activation to the selected, previously
 // authenticated Raft boundary before the startup owner opens peer ingress.
 func (r *MVCCRecovery) VerifyStartup(group, index, term, commit uint64, lineage [16]byte, digest [32]byte) ([32]byte, error) {
-	current := r.journal.current
+	return r.journal.current.verifyStartupCut(group, index, term, commit, lineage, digest)
+}
+
+// VerifyProvisionedCut checks the initial receipt against the stopped WAL.
+// The live journal has no current generation until Raft recovery runs.
+func (r *MVCCRecovery) VerifyProvisionedCut(ctx context.Context, crypto MVCCRecoveryEncryption, group uint64, entry raftengine.AppliedEntryIdentity, commit uint64, lineage [16]byte) ([32]byte, error) {
+	c := r.journal.certificate
+	c.encryption = crypto
+	if err := c.verifyDirectory(ctx, r.journal.dir); err != nil {
+		return [32]byte{}, err
+	}
+	return c.receipt.verifyStartupCut(group, entry.Index, entry.Term, commit, lineage, entry.Digest)
+}
+
+func (current mvccWALRecoveryReceipt) verifyStartupCut(group, index, term, commit uint64, lineage [16]byte, digest [32]byte) ([32]byte, error) {
 	if current.Binding.Group != group || current.Binding.Lineage != lineage || current.Activation.Index != index ||
 		current.Activation.Term != term || current.Activation.Digest != digest || current.Boundary.Commit != commit {
 		return [32]byte{}, errors.New("recovered FSM differs from the authenticated MVCC activation and WAL cut")

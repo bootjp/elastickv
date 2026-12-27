@@ -71,7 +71,8 @@ func TestBootstrapStartupRejectsUnverifiedRecovery(t *testing.T) {
 	config, intent, cfg := bootstrapStartupFixture()
 	id, err := validateBootstrapStartup(config, intent, cfg)
 	require.NoError(t, err)
-	require.ErrorIs(t, publishBootstrapRecovery(nil, nil, nil, id, etcd.RecoveredState{}, 1), etcd.ErrWALIdentity)
+	_, err = loadVerifiedBootstrapPolicy(nil, nil, id, etcd.RecoveredState{})
+	require.ErrorIs(t, err, etcd.ErrWALIdentity)
 }
 
 func TestBootstrapStartupPeerAddressReconciliation(t *testing.T) {

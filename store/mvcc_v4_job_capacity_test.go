@@ -105,7 +105,7 @@ func assertV4CapacityRestored(t *testing.T, s *pebbleStore, isolated v4ControlBu
 }
 
 func TestV4WholeJobCapacityFailureLeavesNoReservation(t *testing.T) {
-	s := openTestMemComparableStore(t, pebbleLegacyKeys)
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	ctx := t.Context()
 	plan := [32]byte{1}
 	brackets := []V4BracketCapacity{

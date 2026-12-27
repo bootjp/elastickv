@@ -111,7 +111,7 @@ func testSnapshotDiskLocal(t *testing.T, file bool, failureStage string) {
 	payload := []byte("local snapshot prefix")
 	var err error
 	if file {
-		err = e.persistLocalSnapshot(snapshotRequest{index: configPhaseIndex, snapshot: &testSnapshot{data: payload}})
+		err = e.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: configPhaseIndex, snapshot: &testSnapshot{data: payload}})
 		// The existing file-capture phase precedes the durable-index callback.
 		// A failed bump must prevent raft SaveSnap/Release, not undo capture.
 		require.FileExists(t, fsmSnapPath(e.fsmSnapDir, configPhaseIndex))
@@ -194,41 +194,33 @@ func testSnapshotDiskConfiguration(t *testing.T, v2 bool, failureStage string) {
 }
 
 func TestEngineSnapshotDiskPhasesNoCallbacks(t *testing.T) {
-	for _, path := range []string{"created", "local"} {
-		t.Run(path, func(t *testing.T) {
-			e := localSnapshotEngine(t, nil, nil, configPhaseIndex)
-			e.fsm = &configPhaseFSM{visit: func(stage string) error {
-				t.Fatalf("disk phase invoked FSM callback %q", stage)
-				return nil
-			}}
-			e.protectedReceivedFSMSnaps = map[uint64]int{configPhaseBaseIndex: 1}
-			var events []string
-			e.persist = &configPhaseStorage{Storage: mockstorage.NewStorageRecorder(""), visit: func(stage string) error {
-				events = append(events, stage)
-				return nil
-			}}
-			disk := e.snapshotDiskPhase()
-			e.snapshotMu.Lock()
-			defer e.snapshotMu.Unlock()
-			if path == "created" {
-				require.NoError(t, disk.persistCreated(appliedIndexTestSnapshot(configPhaseIndex, []byte("snapshot"))))
-			} else {
-				snapshot := appliedIndexTestSnapshot(configPhaseIndex, []byte("snapshot"))
-				before, err := e.storage.Snapshot()
-				require.NoError(t, err)
-				require.NoError(t, disk.save(&snapshot))
-				require.NoError(t, disk.release(&snapshot))
-				disk.purge()
-				after, err := e.storage.Snapshot()
-				require.NoError(t, err)
-				require.Equal(t, before, after, "disk operations must not publish MemoryStorage")
-			}
-			require.Equal(t, []string{"save", "release"}, events)
-			require.Equal(t, map[uint64]int{configPhaseBaseIndex: 1}, e.protectedReceivedFSMSnaps)
-			require.Zero(t, e.AppliedIndex())
-			require.Zero(t, e.currentConfigIndex())
-		})
-	}
+	e := localSnapshotEngine(t, nil, nil, configPhaseIndex)
+	e.fsm = &configPhaseFSM{visit: func(stage string) error {
+		t.Fatalf("disk phase invoked FSM callback %q", stage)
+		return nil
+	}}
+	e.protectedReceivedFSMSnaps = map[uint64]int{configPhaseBaseIndex: 1}
+	var events []string
+	e.persist = &configPhaseStorage{Storage: mockstorage.NewStorageRecorder(""), visit: func(stage string) error {
+		events = append(events, stage)
+		return nil
+	}}
+	disk := e.snapshotDiskPhase()
+	e.snapshotMu.Lock()
+	defer e.snapshotMu.Unlock()
+	snapshot := appliedIndexTestSnapshot(configPhaseIndex, []byte("snapshot"))
+	before, err := e.storage.Snapshot()
+	require.NoError(t, err)
+	require.NoError(t, disk.save(&snapshot))
+	require.NoError(t, disk.release(&snapshot))
+	disk.purge()
+	after, err := e.storage.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, before, after, "disk operations must not publish MemoryStorage")
+	require.Equal(t, []string{"save", "release"}, events)
+	require.Equal(t, map[uint64]int{configPhaseBaseIndex: 1}, e.protectedReceivedFSMSnaps)
+	require.Zero(t, e.AppliedIndex())
+	require.Zero(t, e.currentConfigIndex())
 }
 
 func snapshotDiskPurgeFixture(t *testing.T, e *Engine) string {

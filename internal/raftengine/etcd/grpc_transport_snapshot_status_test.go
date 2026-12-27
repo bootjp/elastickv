@@ -25,7 +25,7 @@ func (rejectingSnapshotServer) SendSnapshot(pb.EtcdRaft_SendSnapshotServer) erro
 	return status.Error(codes.FailedPrecondition, "receiver is not accepting snapshots")
 }
 
-// TestSnapshotSendersSurfaceTheReceiversStatus covers all three snapshot send
+// TestSnapshotSendersSurfaceTheReceiversStatus covers both snapshot send
 // paths. gRPC reports a stream the receiver has already terminated to the
 // sender as a bare io.EOF, so a sender that returns the Send error loses the
 // receiver's actual reason -- and a snapshot that fails for a diagnosable
@@ -74,18 +74,6 @@ func TestSnapshotSendersSurfaceTheReceiversStatus(t *testing.T) {
 	t.Run("in-memory payload", func(t *testing.T) {
 		t.Parallel()
 		err := newTransport(t).sendSnapshot(context.Background(), msg)
-		require.Equal(t, codes.FailedPrecondition, grpcStatusCode(err))
-	})
-
-	t.Run("spooled payload", func(t *testing.T) {
-		t.Parallel()
-		spool, err := newSnapshotSpool(t.TempDir())
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, spool.Close()) })
-		_, err = spool.Write(payload)
-		require.NoError(t, err)
-
-		err = newTransport(t).sendSnapshotSpool(context.Background(), msg, spool)
 		require.Equal(t, codes.FailedPrecondition, grpcStatusCode(err))
 	})
 

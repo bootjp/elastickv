@@ -14,7 +14,7 @@ func TestMigrationDrainAfterOnlineCleanup(t *testing.T) {
 		name   string
 		format pebbleKeyFormat
 	}{
-		{"legacy", pebbleLegacyKeys},
+		{"legacy", pebbleMemComparableKeys},
 		{"memcomparable", pebbleMemComparableKeys},
 	} {
 		t.Run(layout.name, func(t *testing.T) {

@@ -829,6 +829,51 @@ func TestInternalPromoteStagedVersionsRejectsInvalidCursorBeforePropose(t *testi
 	}
 }
 
+func TestInternalPromoteStagedVersionsResumesNativeV2Page(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	clock := kv.NewHLC()
+	proposer := &applyingMigrationProposer{
+		fsm: kv.NewKvFSMWithHLC(st, clock),
+	}
+	internal := NewInternalWithEngine(nil, mockInternalLeader{}, clock, nil,
+		WithInternalStore(st),
+		WithInternalMigrationProposer(proposer),
+		WithInternalMigrationPromoteGate(func(context.Context) error { return nil }),
+	)
+	activateInternalMigrationTestNamespace(t, internal, proposer)
+	for _, key := range []string{"a", "b"} {
+		staged := distribution.MigrationStagedDataKey(7, []byte(key))
+		require.NoError(t, st.PutAt(ctx, staged, []byte(key), 30, 0))
+	}
+	req := &pb.PromoteStagedVersionsRequest{JobId: 7, MaxVersions: 1}
+	first, err := internal.PromoteStagedVersions(ctx, req)
+	require.NoError(t, err)
+	require.False(t, first.GetDone())
+	require.NotEmpty(t, first.GetNextCursor())
+	req.Cursor = first.GetNextCursor()
+	second, err := internal.PromoteStagedVersions(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), second.GetPromotedRows())
+	// A full page may need a final empty scan to report completion.
+	if !second.GetDone() {
+		require.NotEmpty(t, second.GetNextCursor())
+		req.Cursor = second.GetNextCursor()
+		last, err := internal.PromoteStagedVersions(ctx, req)
+		require.NoError(t, err)
+		require.True(t, last.GetDone())
+	}
+	for _, key := range []string{"a", "b"} {
+		got, err := st.GetAt(ctx, []byte(key), 30)
+		require.NoError(t, err)
+		require.Equal(t, key, string(got))
+	}
+}
+
 func TestInternalPromoteStagedVersionsAppliesStoreBatch(t *testing.T) {
 	t.Parallel()
 

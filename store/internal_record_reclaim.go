@@ -3,8 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -135,42 +133,15 @@ func (s *pebbleStore) stageRetiredInternalRecordDeletes(
 // seekInternalRecordVersion leaves iter positioned at the next exact match.
 // A user's versions may be interleaved with other keys sharing its prefix.
 func (f pebbleKeyFormat) seekInternalRecordVersion(ctx context.Context, iter *pebble.Iterator, key []byte) (uint64, bool, error) {
-	var seek []byte
-	for iter.Valid() {
-		if err := ctx.Err(); err != nil {
-			return 0, false, errors.WithStack(err)
-		}
-		rawKey := iter.Key()
-		if f == pebbleMemComparableKeys {
-			ts, found := f.exactVersion(rawKey, key)
-			return ts, found, nil
-		}
-		suffix := rawKey[len(key):]
-		if len(suffix) == timestampSize {
-			if !isPebbleOperationalKey(rawKey) {
-				return ^binary.BigEndian.Uint64(suffix), true, nil
-			}
-			iter.Next()
-			continue
-		}
-		var next uint64
-		if len(suffix) < timestampSize {
-			var padded [timestampSize]byte
-			copy(padded[:], suffix)
-			next = binary.BigEndian.Uint64(padded[:])
-		} else {
-			next = binary.BigEndian.Uint64(suffix[:timestampSize])
-			if next == math.MaxUint64 {
-				return 0, false, nil
-			}
-			next++
-		}
-		// Jump over descendants of an encoded version. The next possible
-		// exact key has the next eight-byte suffix in byte order.
-		seek = appendEncodedKey(seek, key, ^next)
-		iter.SeekGE(seek)
+	if err := ctx.Err(); err != nil {
+		return 0, false, errors.WithStack(err)
 	}
-	return 0, false, errors.WithStack(iter.Error())
+	if !iter.Valid() {
+		return 0, false, errors.WithStack(iter.Error())
+	}
+	ts, found := f.exactVersion(iter.Key(), key)
+	return ts, found, nil
+
 }
 
 // LatestExactCommitTS returns the newest physical MVCC version of key,

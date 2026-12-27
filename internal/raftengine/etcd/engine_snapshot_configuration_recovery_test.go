@@ -92,7 +92,7 @@ func testSnapshotConfigurationNativeWALRecovery(t *testing.T, v2, file bool) {
 		t.Fatal("ordinary checkpoint was not captured")
 	}
 	require.Equal(t, checkpoint, request.index)
-	require.NoError(t, e.persistLocalSnapshot(request))
+	require.NoError(t, e.persistLocalSnapshotWithContext(t.Context(), request))
 	require.NoError(t, closePersist(disk.Persist))
 	closed = true
 

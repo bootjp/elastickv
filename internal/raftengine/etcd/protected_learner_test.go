@@ -27,7 +27,7 @@ func TestProtectedLearnerAddAppliesAndReplays(t *testing.T) {
 	crashing := root != ""
 	if !crashing {
 		root = t.TempDir()
-		prepareProtectedMVCCFixture(t, root)
+		prepareProtectedMVCCReplayFixture(t, root, false, seedProtectedLearnerPolicy)
 	}
 	const peerID, address = "new-learner", "127.0.0.1:7012"
 	candidate := raftbootstrap.Member{ID: DeriveNodeID(peerID), Address: address, PublicKeyDigest: [32]byte{2}}
@@ -41,9 +41,6 @@ func TestProtectedLearnerAddAppliesAndReplays(t *testing.T) {
 	defer cancelReserve()
 	configure := func(cfg OpenConfig, _ raftengine.StateMachine, st store.MVCCStore, fixture protectedMVCCFixture) OpenConfig {
 		id := cfg.NativeIdentity.Identity
-		if reserving {
-			seedProtectedLearnerPolicy(t, st, fixture)
-		}
 		localKey := ed25519.PrivateKey(fixture.Key)
 		keys := map[uint64][]byte{
 			cfg.NodeID: localKey[ed25519.SeedSize:], candidate.ID: candidateKey[ed25519.SeedSize:],

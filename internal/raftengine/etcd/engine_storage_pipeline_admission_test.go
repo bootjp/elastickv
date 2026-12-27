@@ -93,7 +93,8 @@ func TestEnginePendingProposalDoesNotRetainInputPayload(t *testing.T) {
 	e := &Engine{pendingProposals: map[uint64]proposalRequest{}}
 	request := proposalRequest{id: 7, payload: []byte("input"), done: make(chan proposalResult, 1)}
 	e.storePendingProposal(request)
-	stored, ok := e.popPendingProposal(request.id)
+	stored, ok, mismatch := e.popPendingProposalMatching(request.id, request.payloadDigest)
+	require.False(t, mismatch)
 	require.True(t, ok)
 	require.Nil(t, stored.payload)
 	require.Equal(t, request.done, stored.done)

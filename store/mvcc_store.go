@@ -356,6 +356,9 @@ func (s *mvccStore) GetVersionAt(ctx context.Context, key []byte, ts uint64) (Ve
 		return VersionedValue{}, ErrKeyNotFound
 	}
 	result := *version
+	if err := ReadBudgetFromContext(ctx).Reserve(len(value)); err != nil {
+		return VersionedValue{}, err
+	}
 	result.Value = bytes.Clone(value)
 	return result, nil
 }
@@ -412,6 +415,7 @@ func (s *mvccStore) collectScanResults(ctx context.Context, entries versionEntri
 }
 
 func collectScanResultsWithPhysicalLimit(ctx context.Context, entries versionEntries, end []byte, limit, physicalLimit, capHint int, ts uint64) ([]*KVPair, bool, error) {
+	budget := ReadBudgetFromContext(ctx)
 	result := make([]*KVPair, 0, capHint)
 	visited := 0
 	for k, versions := range entries {
@@ -428,19 +432,15 @@ func collectScanResultsWithPhysicalLimit(ctx context.Context, entries versionEnt
 			return result, true, nil
 		}
 		visited++
-		val, visible := visibleValue(versions, ts)
-		if !visible {
-			continue
+		if err := appendVisibleMemoryKV(budget, versions, k, ts, &result, false); err != nil {
+			return nil, false, err
 		}
-		result = append(result, &KVPair{
-			Key:   bytes.Clone(k),
-			Value: bytes.Clone(val),
-		})
 	}
 	return result, false, nil
 }
 
 func (s *mvccStore) collectScanKeys(ctx context.Context, entries versionEntries, end []byte, limit, capHint int, ts uint64) ([][]byte, error) {
+	budget := ReadBudgetFromContext(ctx)
 	result := make([][]byte, 0, capHint)
 	for k, versions := range entries {
 		if len(result) >= limit {
@@ -454,6 +454,9 @@ func (s *mvccStore) collectScanKeys(ctx context.Context, entries versionEntries,
 		}
 		if _, visible := visibleValue(versions, ts); !visible {
 			continue
+		}
+		if err := budget.Reserve(len(k)); err != nil {
+			return nil, err
 		}
 		result = append(result, bytes.Clone(k))
 	}
@@ -627,6 +630,7 @@ func collectReverseVisibleKVsWithPhysicalLimit(
 	result *[]*KVPair,
 	keysOnly bool,
 ) (bool, error) {
+	budget := ReadBudgetFromContext(ctx)
 	visited := 0
 	for k, versions := range entries {
 		if len(*result) >= limit {
@@ -642,21 +646,26 @@ func collectReverseVisibleKVsWithPhysicalLimit(
 			return true, nil
 		}
 		visited++
-		appendVisibleReverseKV(versions, k, ts, result, keysOnly)
+		if err := appendVisibleMemoryKV(budget, versions, k, ts, result, keysOnly); err != nil {
+			return false, err
+		}
 	}
 	return false, nil
 }
 
-func appendVisibleReverseKV(versions []VersionedValue, key []byte, ts uint64, result *[]*KVPair, keysOnly bool) {
+func appendVisibleMemoryKV(b *ReadByteBudget, versions []VersionedValue, key []byte, ts uint64, result *[]*KVPair, keysOnly bool) error {
 	val, visible := visibleValue(versions, ts)
 	if !visible {
-		return
+		return nil
 	}
-	row := &KVPair{Key: bytes.Clone(key)}
-	if !keysOnly {
-		row.Value = bytes.Clone(val)
+	if keysOnly {
+		val = nil
 	}
-	*result = append(*result, row)
+	if err := b.Reserve(len(key) + len(val)); err != nil {
+		return err
+	}
+	*result = append(*result, &KVPair{Key: bytes.Clone(key), Value: bytes.Clone(val)})
+	return nil
 }
 
 func (s *mvccStore) LatestCommitTS(ctx context.Context, key []byte) (uint64, bool, error) {

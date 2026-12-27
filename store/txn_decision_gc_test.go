@@ -41,7 +41,7 @@ func TestTxnDecisionGCResumesAtBatchBudget(t *testing.T) {
 	result, err := st.ReclaimTxnDecisionGC(ctx, page.Candidates, nil)
 	require.NoError(t, err)
 	require.Zero(t, result.Oversized)
-	require.Equal(t, encodeKey(deferred, retiredTS), result.ResumeCursor)
+	require.Equal(t, pebbleMemComparableKeys.point(deferred, retiredTS), result.ResumeCursor)
 	assertTxnDecisionVersionPresence(t, st, first, retiredTS, false)
 	assertTxnDecisionVersionPresence(t, st, deferred, retiredTS, true)
 	assertTxnDecisionVersionPresence(t, st, oversized, retiredTS, true)
@@ -67,10 +67,10 @@ func seedTxnDecisionHistory(t *testing.T, st *pebbleStore, key []byte, retiredTS
 	batch := st.db.NewBatch()
 	defer func() { require.NoError(t, batch.Close()) }()
 	for i := range olderVersions {
-		require.NoError(t, batch.Set(encodeKey(key, uint64(i+1)), encodeValue(nil, false, 0, encStateCleartext), nil))
+		require.NoError(t, batch.Set(pebbleMemComparableKeys.point(key, uint64(i+1)), encodeValue(nil, false, 0, encStateCleartext), nil))
 	}
 	tombstone := encodeValue([]byte(txnDecisionGCTombstone), true, 0, encStateCleartext)
-	require.NoError(t, batch.Set(encodeKey(key, retiredTS), tombstone, nil))
+	require.NoError(t, batch.Set(pebbleMemComparableKeys.point(key, retiredTS), tombstone, nil))
 	require.NoError(t, batch.Commit(pebble.Sync))
 }
 

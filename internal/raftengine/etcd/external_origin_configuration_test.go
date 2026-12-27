@@ -109,7 +109,7 @@ func TestExternalOriginDestinationConfigurationAndNativeRestart(t *testing.T) {
 					require.NoError(t, snapErr)
 					index := engine.appliedIndex.Load()
 					require.Greater(t, index, externalDestinationConfigurationIndex)
-					require.NoError(t, engine.persistLocalSnapshot(snapshotRequest{index: index, snapshot: snapshot}))
+					require.NoError(t, engine.persistLocalSnapshotWithContext(t.Context(), snapshotRequest{index: index, snapshot: snapshot}))
 				}
 				if restart == 2 {
 					require.Greater(t, engine.Status().LastSnapshotIndex, externalDestinationConfigurationIndex,
