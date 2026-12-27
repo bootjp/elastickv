@@ -1672,7 +1672,7 @@ func TestDeltaCompactor_TTLInlineStopsAfterTimeout(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, 1, st.scans, "timeout pass should stop after the first ttl-inline scan")
 		require.Len(t, st.starts, 1)
-		require.True(t, bytes.HasPrefix(st.starts[0], []byte(redisStrPrefix)))
+		require.Equal(t, []byte(redisStrPrefix), st.starts[0])
 	})
 }
 
@@ -1713,8 +1713,7 @@ func TestDeltaCompactor_RotatesAllBackgroundWorkAfterTimeout(t *testing.T) {
 			err := c.SyncOnce(t.Context())
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.Len(t, st.starts, i+1, "each timeout must advance exactly one scan")
-			require.True(t, bytes.HasPrefix(st.starts[i], []byte(prefix)),
-				"scan should start with %q after timeout rotation; got %q", prefix, st.starts[i])
+			require.Equal(t, []byte(prefix), st.starts[i], "wrong scan after %d timeouts", i)
 		}
 	})
 }
