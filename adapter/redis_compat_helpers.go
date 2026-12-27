@@ -308,19 +308,21 @@ func (r *RedisServer) listMetaDeltaExistsAt(ctx context.Context, key []byte, del
 }
 
 func (r *RedisServer) legacyListMetaDeltaExistsAt(ctx context.Context, key []byte, deltaPrefix []byte, deltaEnd []byte, readTS uint64) (bool, error) {
-	firstKVs, err := requestScanAt(ctx, r.store, deltaPrefix, deltaEnd, 1, readTS)
-	if err != nil {
-		return false, errors.WithStack(err)
-	}
-	if len(firstKVs) == 0 {
-		return false, nil
-	}
-	if legacyListDeltaPairForUserKey(firstKVs[0], key) {
-		return true, nil
-	}
+	return legacyListDeltaExists(ctx, key, deltaPrefix, func(start []byte, limit int) ([]*store.KVPair, error) {
+		return requestScanAt(ctx, r.store, start, deltaEnd, limit, readTS)
+	})
+}
+
+// The old prefix also contains other lists' base metadata. Probe one row
+// first, then page past collisions under the caller's original snapshot.
+func legacyListDeltaExists(ctx context.Context, key, deltaPrefix []byte, scan func([]byte, int) ([]*store.KVPair, error)) (bool, error) {
 	cursor := deltaPrefix
+	limit := 1
 	for {
-		deltaKVs, err := requestScanAt(ctx, r.store, cursor, deltaEnd, store.MaxDeltaScanLimit, readTS)
+		if err := ctx.Err(); err != nil {
+			return false, errors.WithStack(err)
+		}
+		deltaKVs, err := scan(cursor, limit)
 		if err != nil {
 			return false, errors.WithStack(err)
 		}
@@ -329,10 +331,11 @@ func (r *RedisServer) legacyListMetaDeltaExistsAt(ctx context.Context, key []byt
 				return true, nil
 			}
 		}
-		if len(deltaKVs) < store.MaxDeltaScanLimit {
+		if len(deltaKVs) < limit {
 			return false, nil
 		}
 		cursor = append(bytes.Clone(deltaKVs[len(deltaKVs)-1].Key), 0)
+		limit = store.MaxDeltaScanLimit
 	}
 }
 
@@ -885,8 +888,8 @@ func (r *RedisServer) dispatchReadTimestampElemsWithReadKeys(ctx context.Context
 // Expiration is checked locally from the TTL we just decoded.
 func (r *RedisServer) readRedisStringAt(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, *time.Time, error) {
 	ctx := r.redisContext(requestContexts...)
-	return r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
-		return r.doGetAtContext(ctx, key, ts, true)
+	return readRedisStringWith(ctx, key, func(key []byte) ([]byte, error) {
+		return r.doGetAtContext(ctx, key, readTS, true)
 	})
 }
 
@@ -895,15 +898,15 @@ func (r *RedisServer) readRedisStringAt(key []byte, readTS uint64, requestContex
 // once before invoking this (e.g. at Lua script startTS acquisition time).
 func (r *RedisServer) readRedisStringAtSnapshot(key []byte, readTS uint64, requestContexts ...context.Context) ([]byte, *time.Time, error) {
 	ctx := r.redisContext(requestContexts...)
-	return r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
-		return r.doGetAtContext(ctx, key, ts, false)
+	return readRedisStringWith(ctx, key, func(key []byte) ([]byte, error) {
+		return r.doGetAtContext(ctx, key, readTS, false)
 	})
 }
 
-func (r *RedisServer) readRedisStringWith(ctx context.Context, key []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
-	raw, err := get(redisStrKey(key), readTS)
+func readRedisStringWith(ctx context.Context, key []byte, get redisLookup) ([]byte, *time.Time, error) {
+	raw, err := get(redisStrKey(key))
 	if err == nil {
-		return r.decodePrefixedStringWith(ctx, key, raw, readTS, get)
+		return decodePrefixedStringWith(ctx, key, raw, get)
 	}
 	if !errors.Is(err, store.ErrKeyNotFound) {
 		return nil, nil, err
@@ -911,19 +914,19 @@ func (r *RedisServer) readRedisStringWith(ctx context.Context, key []byte, readT
 	if !redisLegacyBareReadFenceAllowed(key) {
 		return nil, nil, errors.WithStack(store.ErrKeyNotFound)
 	}
-	return r.readBareLegacyStringWith(ctx, key, readTS, get)
+	return readBareLegacyStringWith(ctx, key, get)
 }
 
 // decodePrefixedString handles the !redis|str|<key> payload: new-format values
 // carry their TTL inline, while legacy-format payloads that still sit under
 // the prefixed key during rolling upgrade must consult the secondary index.
-func (r *RedisServer) decodePrefixedStringWith(ctx context.Context, key, raw []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
+func decodePrefixedStringWith(ctx context.Context, key, raw []byte, get redisLookup) ([]byte, *time.Time, error) {
 	userValue, ttl, err := decodeRedisStr(raw)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !isNewRedisStrFormat(raw) {
-		legacyTTL, ttlErr := r.readLegacyTTLWith(key, readTS, get)
+		legacyTTL, ttlErr := readLegacyTTLWith(key, get)
 		if ttlErr != nil {
 			return nil, nil, ttlErr
 		}
@@ -937,15 +940,15 @@ func (r *RedisServer) decodePrefixedStringWith(ctx context.Context, key, raw []b
 
 // readBareLegacyStringWith handles pre-migration data still under the bare user
 // key: TTL in the secondary index, value at the bare key itself.
-func (r *RedisServer) readBareLegacyStringWith(ctx context.Context, key []byte, readTS uint64, get rawGetFn) ([]byte, *time.Time, error) {
-	legacyTTL, err := r.readLegacyTTLWith(key, readTS, get)
+func readBareLegacyStringWith(ctx context.Context, key []byte, get redisLookup) ([]byte, *time.Time, error) {
+	legacyTTL, err := readLegacyTTLWith(key, get)
 	if err != nil {
 		return nil, nil, err
 	}
 	if legacyTTL != nil && !legacyTTL.After(redisExpiryInstant(ctx)) {
 		return nil, nil, errors.WithStack(store.ErrKeyNotFound)
 	}
-	legacy, err := get(key, readTS)
+	legacy, err := get(key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -954,8 +957,8 @@ func (r *RedisServer) readBareLegacyStringWith(ctx context.Context, key []byte, 
 
 // readLegacyTTLWith fetches the pre-migration !redis|ttl| entry, returning nil
 // when no index is present.
-func (r *RedisServer) readLegacyTTLWith(key []byte, readTS uint64, get rawGetFn) (*time.Time, error) {
-	raw, err := get(redisTTLKey(key), readTS)
+func readLegacyTTLWith(key []byte, get redisLookup) (*time.Time, error) {
+	raw, err := get(redisTTLKey(key))
 	if err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
 			return nil, nil
@@ -969,7 +972,8 @@ func (r *RedisServer) readLegacyTTLWith(key []byte, readTS uint64, get rawGetFn)
 	return &ttl, nil
 }
 
-type rawGetFn func(key []byte, readTS uint64) ([]byte, error)
+// redisLookup reads one physical key from an already selected snapshot.
+type redisLookup func(key []byte) ([]byte, error)
 
 func (r *RedisServer) doGetAtContext(ctx context.Context, key []byte, readTS uint64, verify bool) ([]byte, error) {
 	if err := checkIssuedGet(ctx, r.store, key, readTS); err != nil {
@@ -1704,20 +1708,43 @@ func (r *RedisServer) resolveCollectionLen(
 	return length, exists || hasDeltas, nil
 }
 
+func hashMetaLen(b []byte) (int64, error) {
+	m, err := store.UnmarshalHashMeta(b)
+	return m.Len, errors.WithStack(err)
+}
+
+func hashMetaLenDelta(b []byte) (int64, error) {
+	m, err := store.UnmarshalHashMetaDelta(b)
+	return m.LenDelta, errors.WithStack(err)
+}
+
+func setMetaLen(b []byte) (int64, error) {
+	m, err := store.UnmarshalSetMeta(b)
+	return m.Len, errors.WithStack(err)
+}
+
+func setMetaLenDelta(b []byte) (int64, error) {
+	m, err := store.UnmarshalSetMetaDelta(b)
+	return m.LenDelta, errors.WithStack(err)
+}
+
+func zsetMetaLen(b []byte) (int64, error) {
+	m, err := store.UnmarshalZSetMeta(b)
+	return m.Len, errors.WithStack(err)
+}
+
+func zsetMetaLenDelta(b []byte) (int64, error) {
+	m, err := store.UnmarshalZSetMetaDelta(b)
+	return m.LenDelta, errors.WithStack(err)
+}
+
 // resolveHashMeta aggregates the base hash metadata with all uncompacted Delta keys.
 func (r *RedisServer) resolveHashMeta(ctx context.Context, key []byte, readTS uint64) (int64, bool, error) {
 	n, exists, err := r.resolveCollectionLen(
 		ctx, key, readTS,
 		store.HashMetaKey(key),
 		store.HashMetaDeltaScanPrefix(key),
-		func(b []byte) (int64, error) {
-			m, err := store.UnmarshalHashMeta(b)
-			return m.Len, errors.WithStack(err)
-		},
-		func(b []byte) (int64, error) {
-			d, err := store.UnmarshalHashMetaDelta(b)
-			return d.LenDelta, errors.WithStack(err)
-		},
+		hashMetaLen, hashMetaLenDelta,
 		"resolveHashMeta: clamping negative Len to 0",
 	)
 	if errors.Is(err, ErrDeltaScanTruncated) {
@@ -1732,14 +1759,7 @@ func (r *RedisServer) resolveSetMeta(ctx context.Context, key []byte, readTS uin
 		ctx, key, readTS,
 		store.SetMetaKey(key),
 		store.SetMetaDeltaScanPrefix(key),
-		func(b []byte) (int64, error) {
-			m, err := store.UnmarshalSetMeta(b)
-			return m.Len, errors.WithStack(err)
-		},
-		func(b []byte) (int64, error) {
-			d, err := store.UnmarshalSetMetaDelta(b)
-			return d.LenDelta, errors.WithStack(err)
-		},
+		setMetaLen, setMetaLenDelta,
 		"resolveSetMeta: clamping negative Len to 0",
 	)
 	if errors.Is(err, ErrDeltaScanTruncated) {
@@ -1754,14 +1774,7 @@ func (r *RedisServer) resolveZSetMeta(ctx context.Context, key []byte, readTS ui
 		ctx, key, readTS,
 		store.ZSetMetaKey(key),
 		store.ZSetMetaDeltaScanPrefix(key),
-		func(b []byte) (int64, error) {
-			m, err := store.UnmarshalZSetMeta(b)
-			return m.Len, errors.WithStack(err)
-		},
-		func(b []byte) (int64, error) {
-			d, err := store.UnmarshalZSetMetaDelta(b)
-			return d.LenDelta, errors.WithStack(err)
-		},
+		zsetMetaLen, zsetMetaLenDelta,
 		"resolveZSetMeta: clamping negative Len to 0",
 	)
 	if errors.Is(err, ErrDeltaScanTruncated) {

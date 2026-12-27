@@ -192,6 +192,7 @@ const (
 )
 
 type luaPhysicalLimitedScanStore interface {
+	store.MVCCStore
 	ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
 	ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
 }
@@ -203,6 +204,7 @@ type luaExactScanFallbackDecider interface {
 }
 
 type luaRoutePinnedScanStore interface {
+	store.MVCCStore
 	ScanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, reverse bool, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error)
 }
 

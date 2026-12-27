@@ -120,7 +120,7 @@ func (s *pebbleStore) readMVCCHistoryCleanupAnchor(it *pebble.Iterator, key []by
 		return MVCCVersion{}, errors.WithStack(errMissingMVCCCleanupAnchor)
 	}
 	ts, _ := s.keys.exactVersion(it.Key(), key)
-	return s.decodeExportedPebbleVersion(it, key, ts, 0)
+	return s.decodeExportedPebbleVersion(it, key, ts, 0, nil)
 }
 
 func validMVCCHistoryCleanupRange(opts CleanupVersionsOptions, hold MVCCHistoryHold) bool {
@@ -284,7 +284,7 @@ func (s *pebbleStore) stageMVCCCleanupVersion(it *pebble.Iterator, batch *pebble
 	if !it.SeekGE(point) || !bytes.Equal(it.Key(), point) {
 		return errors.WithStack(it.Error()) // Local GC already removed this redundant version.
 	}
-	old, err := s.decodeExportedPebbleVersion(it, row.Key, row.CommitTS, 0)
+	old, err := s.decodeExportedPebbleVersion(it, row.Key, row.CommitTS, 0, nil)
 	if err != nil {
 		return err
 	}

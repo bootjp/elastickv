@@ -412,12 +412,13 @@ func (s *pebbleStore) exportPebbleVersion(
 	userKey []byte,
 	commitTS uint64,
 	result *ExportVersionsResult,
+	budget *ReadByteBudget,
 ) (bool, error) {
 	rawValue := iter.Value()
 	result.ScannedBytes += versionExportSize(userKey, len(rawValue))
 	tag := exportCursorTagScanned
 	if shouldExportPebbleVersion(opts, userKey, commitTS) {
-		emitted, cont, err := s.appendExportedPebbleVersion(iter, opts, userKey, commitTS, result)
+		emitted, cont, err := s.appendExportedPebbleVersion(iter, opts, userKey, commitTS, result, budget)
 		if err != nil || !cont {
 			return false, err
 		}
@@ -445,8 +446,9 @@ func (s *pebbleStore) appendExportedPebbleVersion(
 	userKey []byte,
 	commitTS uint64,
 	result *ExportVersionsResult,
+	budget *ReadByteBudget,
 ) (emitted bool, cont bool, err error) {
-	version, err := s.decodeExportedPebbleVersion(iter, userKey, commitTS, opts.KeyFamily)
+	version, err := s.decodeExportedPebbleVersion(iter, userKey, commitTS, opts.KeyFamily, budget)
 	if err != nil {
 		return false, false, err
 	}
@@ -478,12 +480,16 @@ func shouldExportPebbleVersion(opts ExportVersionsOptions, userKey []byte, commi
 	return opts.MaxCommitTSInclusive == 0 || commitTS <= opts.MaxCommitTSInclusive
 }
 
-func (s *pebbleStore) decodeExportedPebbleVersion(iter *pebble.Iterator, userKey []byte, commitTS uint64, keyFamily uint32) (MVCCVersion, error) {
+func (s *pebbleStore) decodeExportedPebbleVersion(iter *pebble.Iterator, userKey []byte, commitTS uint64, keyFamily uint32, budget *ReadByteBudget) (MVCCVersion, error) {
 	sv, err := decodeValue(iter.Value())
 	if err != nil {
 		return MVCCVersion{}, errors.WithStack(err)
 	}
-	value, err := s.decryptForKey(iter.Key(), sv, sv.Value)
+	plain, flag, err := s.decryptAuthenticatedForKey(iter.Key(), sv, sv.Value)
+	if err != nil {
+		return MVCCVersion{}, err
+	}
+	value, err := finishValueWithinBudget(plain, flag, budget)
 	if err != nil {
 		return MVCCVersion{}, err
 	}

@@ -479,7 +479,7 @@ func TestShardedCoordinatorRoutesS3BucketAuxiliaryWriteToStagedOwner(t *testing.
 	}, 1, NewHLC(), nil)
 
 	key := s3keys.BucketMetaKey(bucket)
-	route, ok := coord.s3BucketAuxiliaryOwnerRouteForKey(key)
+	route, ok := resolveIntervalOwner(coord.engine, key)
 	require.True(t, ok)
 	require.Equal(t, uint64(2), route.GroupID)
 
@@ -510,7 +510,7 @@ func TestShardedCoordinatorRoutesS3BucketAuxiliaryWriteToPromotedOwner(t *testin
 	}, 1, NewHLC(), nil)
 
 	key := s3keys.BucketMetaKey(bucket)
-	route, ok := coord.s3BucketAuxiliaryOwnerRouteForKey(key)
+	route, ok := resolveIntervalOwner(coord.engine, key)
 	require.True(t, ok)
 	require.Equal(t, uint64(2), route.GroupID)
 	require.False(t, routeHasStagedVisibility(route))

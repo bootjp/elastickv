@@ -21,7 +21,19 @@ func (s *pebbleStore) scanMemComparable(ctx context.Context, reader pebble.Reade
 	return s.scanMemComparableRows(ctx, iter, scan)
 }
 
+func (s *pebbleStore) decodeScanKey(encoded []byte, budget *ReadByteBudget) ([]byte, uint64, error) {
+	if err := budget.Reserve(len(encoded)); err != nil {
+		return nil, 0, err
+	}
+	key, ts := s.keys.decode(encoded)
+	if key == nil {
+		return nil, 0, errors.New("invalid MemComparable key in MVCC range")
+	}
+	return key, ts, nil
+}
+
 func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.Iterator, scan pebbleScanOptions) ([]*KVPair, bool, error) {
+	budget := ReadBudgetFromContext(ctx)
 	rows := make([]*KVPair, 0, boundedScanResultCapacity(scan.limit))
 	first, _ := scanIteration(iter, scan.reverse)
 	for visited, valid := 0, first(); valid && len(rows) < scan.limit; visited++ {
@@ -31,12 +43,12 @@ func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.It
 		if scan.workLimit != 0 && visited >= scan.workLimit {
 			return rows, true, nil
 		}
-		key, ts := s.keys.decode(iter.Key())
-		if key == nil {
-			return nil, false, errors.New("invalid MemComparable key in MVCC range")
+		key, ts, err := s.decodeScanKey(iter.Key(), budget)
+		if err != nil {
+			return nil, false, err
 		}
 		scan.notePhysicalCandidate(key)
-		row, err := s.memComparableVisibleRow(iter, key, ts, scan)
+		row, err := s.memComparableVisibleRow(iter, key, ts, scan, budget)
 		if err != nil {
 			return nil, false, err
 		}
@@ -52,7 +64,7 @@ func (s *pebbleStore) scanMemComparableRows(ctx context.Context, iter *pebble.It
 	return rows, false, errors.WithStack(iter.Error())
 }
 
-func (s *pebbleStore) memComparableVisibleRow(iter *pebble.Iterator, key []byte, ts uint64, scan pebbleScanOptions) (*KVPair, error) {
+func (s *pebbleStore) memComparableVisibleRow(iter *pebble.Iterator, key []byte, ts uint64, scan pebbleScanOptions, budget *ReadByteBudget) (*KVPair, error) {
 	// Reverse iteration initially lands on the oldest version. In either
 	// direction use the same view, including earlier writes in a Raft batch.
 	if scan.reverse || ts > scan.readTS {
@@ -63,6 +75,9 @@ func (s *pebbleStore) memComparableVisibleRow(iter *pebble.Iterator, key []byte,
 			return nil, nil
 		}
 	}
+	if err := budget.reserveStoredValue(iter); err != nil {
+		return nil, err
+	}
 	if scan.keysOnly {
 		live, err := s.foundValueVisible(iter, scan.readTS)
 		if err != nil || !live {
@@ -70,5 +85,5 @@ func (s *pebbleStore) memComparableVisibleRow(iter *pebble.Iterator, key []byte,
 		}
 		return &KVPair{Key: key}, nil
 	}
-	return s.processFoundValue(iter, key, scan.readTS)
+	return s.processFoundValue(iter, key, scan.readTS, budget)
 }

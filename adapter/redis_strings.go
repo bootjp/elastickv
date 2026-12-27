@@ -368,9 +368,7 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 	// Use the snapshot variant: LeaseReadForKeyThrough above already
 	// established the ReadIndex fence, so a per-call VerifyLeaderForKey
 	// would duplicate the quorum work.
-	v, _, err := r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
-		return r.doGetAtContext(ctx, key, ts, false)
-	})
+	v, _, err := r.readRedisStringAtSnapshot(key, readTS, ctx)
 	if err == nil {
 		conn.WriteBulk(v)
 		return
@@ -409,15 +407,15 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 // endpoint. Only a proven miss may advance to the next encoding. A failed
 // RPC (including on the last key) must fail the whole EXISTS command.
 func (r *RedisServer) leaderRawExists(ctx context.Context, key []byte) (bool, error) {
-	get := func(physical []byte, ts uint64) ([]byte, error) {
+	get := func(physical []byte) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		return r.tryLeaderGetAtContext(ctx, physical, ts)
+		return r.tryLeaderGetAtContext(ctx, physical, 0)
 	}
-	raw, err := get(redisStrKey(key), 0)
+	raw, err := get(redisStrKey(key))
 	if err == nil {
-		_, _, err = r.decodePrefixedStringWith(ctx, key, raw, 0, get)
+		_, _, err = decodePrefixedStringWith(ctx, key, raw, get)
 		if errors.Is(err, store.ErrKeyNotFound) {
 			return false, nil
 		}
@@ -428,7 +426,7 @@ func (r *RedisServer) leaderRawExists(ctx context.Context, key []byte) (bool, er
 	}
 
 	if redisLegacyBareReadFenceAllowed(key) {
-		if _, err := get(key, 0); err == nil {
+		if _, err := get(key); err == nil {
 			return r.leaderLegacyKeyLive(ctx, key, get)
 		} else if !errors.Is(err, store.ErrKeyNotFound) {
 			return false, err
@@ -437,11 +435,11 @@ func (r *RedisServer) leaderRawExists(ctx context.Context, key []byte) (bool, er
 	return r.leaderRawCollectionExists(ctx, key, get)
 }
 
-func (r *RedisServer) leaderLegacyKeyLive(ctx context.Context, key []byte, get rawGetFn) (bool, error) {
+func (r *RedisServer) leaderLegacyKeyLive(ctx context.Context, key []byte, get redisLookup) (bool, error) {
 	if r.disableLegacyTTLReadFallback {
 		return true, nil
 	}
-	ttl, err := r.readLegacyTTLWith(key, 0, get)
+	ttl, err := readLegacyTTLWith(key, get)
 	if err != nil {
 		return false, err
 	}
@@ -450,7 +448,7 @@ func (r *RedisServer) leaderLegacyKeyLive(ctx context.Context, key []byte, get r
 
 // Use the same inline TTL decoders as local reads. An explicit no-expiry
 // flag in the current encoding overrides a stale legacy index.
-func (r *RedisServer) leaderRawCollectionExists(ctx context.Context, key []byte, get rawGetFn) (bool, error) {
+func (r *RedisServer) leaderRawCollectionExists(ctx context.Context, key []byte, get redisLookup) (bool, error) {
 	for _, probe := range []struct {
 		physical  []byte
 		inlineTTL func([]byte) (*time.Time, bool, error)
@@ -459,11 +457,11 @@ func (r *RedisServer) leaderRawCollectionExists(ctx context.Context, key []byte,
 		{redisHashKey(key), nil},
 		{redisSetKey(key), nil},
 		{redisZSetKey(key), nil},
-		{store.StreamMetaKey(key), streamInlineTTL},
+		{store.StreamMetaKey(key), decodeStreamInlineTTL},
 		{redisStreamKey(key), nil},
-		{store.ListMetaKey(key), listInlineTTL},
+		{store.ListMetaKey(key), decodeListInlineTTL},
 	} {
-		raw, err := get(probe.physical, 0)
+		raw, err := get(probe.physical)
 		if errors.Is(err, store.ErrKeyNotFound) {
 			continue
 		}

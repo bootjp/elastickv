@@ -104,6 +104,10 @@ func TestPreparedBracketResume(t *testing.T) {
 	stale.Floor--
 	_, err = stale.GetAt(ctx, st, key, 9)
 	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	warmBytes := checkGenerationReadBudget(t, st, b)
+	require.NoError(t, st.Close())
+	st = open()
+	checkColdGenerationBudget(t, st, b, warmBytes)
 	record, err := b.GetAt(ctx, st, key, 9)
 	require.NoError(t, err)
 	require.Equal(t, "value", string(record.Value))
@@ -127,6 +131,62 @@ func TestPreparedBracketResume(t *testing.T) {
 	require.NoError(t, writer.ClearMigrationStateWithOwnership(ctx, state, 8))
 	_, err = b.GetAt(ctx, st, key, 9)
 	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+}
+
+func checkColdGenerationBudget(t *testing.T, st targetStore, b store.GenerationBinding, warmBytes int) {
+	t.Helper()
+	key := []byte("b")
+	// A stale binding opens the same metadata but stops immediately before
+	// seal and row verification. Use that cost to prove that we get farther.
+	stale := b
+	stale.Floor--
+	ctx := store.WithReadByteBudget(t.Context(), warmBytes)
+	_, err := stale.GetAt(ctx, st, key, 9)
+	require.ErrorIs(t, err, store.ErrMigrationOwnership)
+	afterOpen := store.ReadBudgetFromContext(ctx).Remaining()
+	for range 2 {
+		// The second attempt would fit if the first one cached an incomplete
+		// verification. Both must stop during cold verification.
+		ctx = store.WithReadByteBudget(t.Context(), warmBytes)
+		_, err = b.GetAt(ctx, st, key, 9)
+		require.ErrorIs(t, err, store.ErrReadBudgetExceeded)
+		require.Less(t, store.ReadBudgetFromContext(ctx).Remaining(), afterOpen)
+	}
+}
+
+func checkGenerationReadBudget(t *testing.T, st targetStore, b store.GenerationBinding) int {
+	t.Helper()
+	key := []byte("b")
+	point := func(ctx context.Context) error {
+		_, err := b.GetAt(ctx, st, key, 9)
+		return err
+	}
+	scan := func(ctx context.Context) error {
+		_, err := b.ScanAt(ctx, st, key, []byte("c"), 1, 9, false)
+		return err
+	}
+	reads := []func(context.Context) error{point, scan}
+	for _, read := range reads {
+		require.ErrorIs(t, read(store.WithReadByteBudget(t.Context(), 1)), store.ErrReadBudgetExceeded)
+	}
+	require.NoError(t, point(t.Context()))
+	var warmBytes int
+	for i, read := range reads {
+		const allowance = 1 << 20
+		ctx := store.WithReadByteBudget(t.Context(), allowance)
+		require.NoError(t, read(ctx))
+		used := allowance - store.ReadBudgetFromContext(ctx).Remaining()
+		require.Positive(t, used)
+		require.ErrorIs(t, read(store.WithReadByteBudget(t.Context(), used-1)), store.ErrReadBudgetExceeded)
+		// A local limit must not evict verification and force a cold
+		// recheck, which cannot fit in the measured warm allowance.
+		require.NoError(t, read(store.WithReadByteBudget(t.Context(), used)))
+		require.NoError(t, read(t.Context()))
+		if i == 0 {
+			warmBytes = used
+		}
+	}
+	return warmBytes
 }
 
 func checkSnapshotIsolation(t *testing.T, st targetStore, b store.GenerationBinding) {
