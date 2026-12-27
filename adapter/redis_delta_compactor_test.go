@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -1655,54 +1656,67 @@ func TestDeltaCompactor_BackoffAfterTimeout(t *testing.T) {
 func TestDeltaCompactor_TTLInlineStopsAfterTimeout(t *testing.T) {
 	t.Parallel()
 
-	base := store.NewMVCCStore()
-	st := &timeoutScanStore{MVCCStore: base}
-	coord := &stubAdapterCoordinator{leaderSet: true, leader: false}
-	c := NewDeltaCompactor(
-		st,
-		coord,
-		WithDeltaCompactorTimeout(time.Millisecond),
-		WithDeltaCompactorTimeoutBackoff(0),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		base := store.NewMVCCStore()
+		t.Cleanup(func() { require.NoError(t, base.Close()) })
+		st := &timeoutScanStore{MVCCStore: base}
+		coord := &stubAdapterCoordinator{leaderSet: true, leader: false}
+		c := NewDeltaCompactor(
+			st,
+			coord,
+			WithDeltaCompactorTimeout(time.Millisecond),
+			WithDeltaCompactorTimeoutBackoff(0),
+		)
 
-	err := c.SyncOnce(context.Background())
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, 1, st.scans, "timeout pass should stop after the first ttl-inline scan")
-	require.Len(t, st.starts, 1)
-	require.True(t, bytes.HasPrefix(st.starts[0], []byte(redisStrPrefix)))
+		err := c.SyncOnce(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, st.scans, "timeout pass should stop after the first ttl-inline scan")
+		require.Len(t, st.starts, 1)
+		require.True(t, bytes.HasPrefix(st.starts[0], []byte(redisStrPrefix)))
+	})
 }
 
 func TestDeltaCompactor_RotatesAllBackgroundWorkAfterTimeout(t *testing.T) {
 	t.Parallel()
 
-	base := store.NewMVCCStore()
-	st := &timeoutScanStore{MVCCStore: base}
-	coord := newLocalAdapterCoordinator(st)
-	c := NewDeltaCompactor(
-		st,
-		coord,
-		WithDeltaCompactorTimeout(10*time.Millisecond),
-		WithDeltaCompactorTimeoutBackoff(0),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		base := store.NewMVCCStore()
+		t.Cleanup(func() { require.NoError(t, base.Close()) })
+		st := &timeoutScanStore{MVCCStore: base}
+		coord := newLocalAdapterCoordinator(st)
+		c := NewDeltaCompactor(
+			st,
+			coord,
+			WithDeltaCompactorTimeout(10*time.Millisecond),
+			WithDeltaCompactorTimeoutBackoff(0),
+		)
 
-	wantPrefixes := []string{
-		store.ListMetaDeltaPrefix,
-		store.LegacyListMetaDeltaPrefix,
-		store.HashMetaDeltaPrefix,
-		store.SetMetaDeltaPrefix,
-		store.ZSetMetaDeltaPrefix,
-	}
-	for _, handler := range c.ttlInlineMigrationHandlers() {
-		wantPrefixes = append(wantPrefixes, string(handler.prefix))
-	}
-	wantPrefixes = append(wantPrefixes, store.ListMetaDeltaPrefix)
-	for _, prefix := range wantPrefixes {
-		err := c.SyncOnce(context.Background())
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Len(t, st.starts, st.scans)
-		require.True(t, bytes.HasPrefix(st.starts[len(st.starts)-1], []byte(prefix)),
-			"scan should start with %q after timeout rotation; got %q", prefix, st.starts[len(st.starts)-1])
-	}
+		wantPrefixes := []string{
+			store.ListMetaDeltaPrefix,
+			store.LegacyListMetaDeltaPrefix,
+			store.HashMetaDeltaPrefix,
+			store.SetMetaDeltaPrefix,
+			store.ZSetMetaDeltaPrefix,
+			// Keep this list independent of the handlers so a missing migration
+			// plan cannot disappear from both sides of the assertion.
+			redisStrPrefix,
+			redisHLLPrefix,
+			redisTTLPrefix,
+			store.ListMetaPrefix,
+			store.HashMetaPrefix,
+			store.SetMetaPrefix,
+			store.ZSetMetaPrefix,
+			store.StreamMetaPrefix,
+			store.ListMetaDeltaPrefix, // The next pass wraps to the first plan.
+		}
+		for i, prefix := range wantPrefixes {
+			err := c.SyncOnce(t.Context())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Len(t, st.starts, i+1, "each timeout must advance exactly one scan")
+			require.True(t, bytes.HasPrefix(st.starts[i], []byte(prefix)),
+				"scan should start with %q after timeout rotation; got %q", prefix, st.starts[i])
+		}
+	})
 }
 
 func TestDeltaCompactor_ListDeltaFoldedIntoBaseMeta(t *testing.T) {
