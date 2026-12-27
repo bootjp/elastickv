@@ -14,6 +14,8 @@ Keep the startup sequence and its version proof intact. Separate the post-split 
 
 This change is confined to the test harness. It does not relax admission, modify the state machine, change snapshot frequency, extend deadlines, or skip the Redis, failover or restart assertions.
 
+When the wait fails, retain the original error and report the required, applied and snapshot indexes, the Raft term, elapsed time, and the number of progress attempts. Record both the parent and wait context errors before cleanup. A proposal can report cancellation even if both contexts are still live, so the diagnostic should describe the observed state without assigning a cause.
+
 ## Verification and rollback
 
 Use a recording engine to reproduce the unwanted post-split activation even when the first successful entry advances the snapshot. Verify that a snapshot already covering the required index needs no proposal and a missing identity marker fails closed. Run the focused tests and the multi-peer split test with the race detector, repository lint and Jepsen Scheduled Stress Test. Revert the test-only change to roll back.
