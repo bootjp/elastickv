@@ -138,6 +138,7 @@ func startServersAfterStartupRotation(waitRotateOnStartup encryptionwiring.Start
 		routeEngine:        in.cfg.Engine,
 		adminServer:        adminServer,
 		adminGRPCOpts:      adminGRPCOpts,
+		storageOnly:        in.listeners.storageOnly,
 		redisAddress:       in.listeners.redisAddress,
 		redisLuaMaxIdle:    in.listeners.redisLuaMaxIdleStates,
 		leaderRedis:        in.cfg.LeaderRedis,
@@ -258,6 +259,7 @@ type runtimeServerRunner struct {
 	routeEngine                     *distribution.Engine
 	adminServer                     *adapter.AdminServer
 	adminGRPCOpts                   nodeauth.AdminGRPCInterceptors
+	storageOnly                     bool
 	redisAddress                    string
 	redisLuaMaxIdle                 int
 	leaderRedis                     map[string]string
@@ -444,6 +446,15 @@ func prepareAdminConnCache(ctx context.Context, eg *errgroup.Group, enabled bool
 
 func (r *runtimeServerRunner) prepareAdminForwardServers() error {
 	r.dynamoServer = newDynamoDBServer(r.shardStore, r.coordinate, r.leaderDynamo, r.metricsRegistry, r.readTracker, r.redisTxnAttemptGate())
+	if r.storageOnly {
+		// Admin forwarding can start table cleanup before the public gate
+		// opens. Join those workers even when startup fails before Serve.
+		r.eg.Go(func() error {
+			<-r.ctx.Done()
+			r.dynamoServer.Stop()
+			return nil
+		})
+	}
 	blobCluster, err := r.newS3BlobCluster()
 	if err != nil {
 		return err
@@ -494,28 +505,37 @@ func (r *runtimeServerRunner) newS3BlobCluster() (adapter.S3BlobCluster, error) 
 	return adapter.NewGRPCS3BlobCluster(r.raftID, members, adminToken, peerToken, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes)), nil
 }
 
-func (r *runtimeServerRunner) preparePublicServices() error {
-	r.startTxnAttemptActivationWorkers()
-	redisServer, redisCompactor, redisListener, err := prepareRedisServer(
+func (r *runtimeServerRunner) prepareRedisAndDynamoListeners() error {
+	redisServer, redisListener, err := prepareRedisServer(
 		r.ctx, r.lc, r.redisAddress, r.shardStore, r.coordinate,
 		r.leaderRedis, r.pubsubRelay, r.metricsRegistry, r.readTracker,
-		r.redisApplyObserver, r.redisLuaMaxIdle, r.redisTxnAttemptGate(),
+		r.redisApplyObserver, r.redisLuaMaxIdle, r.redisTxnAttemptGate(), r.redisCompactor,
 	)
 	if err != nil {
 		return err
 	}
 	r.redisServer = redisServer
-	r.redisCompactor = redisCompactor
 	r.redisListener = redisListener
-	if r.adminServer != nil && redisCompactor != nil {
-		r.adminServer.RegisterLegacyMetadataPassSource(redisCompactor)
-	}
 
 	dynamoListener, err := bindDynamoDBServer(r.ctx, r.lc, r.dynamoAddress, r.dynamoServer)
 	if err != nil {
 		return err
 	}
 	r.dynamoListener = dynamoListener
+	return nil
+}
+
+func (r *runtimeServerRunner) preparePublicServices() error {
+	r.startTxnAttemptActivationWorkers()
+	r.redisCompactor = newRedisDeltaCompactorIfEnabled(r.ctx, r.shardStore, r.coordinate, r.metricsRegistry)
+	if r.adminServer != nil && r.redisCompactor != nil {
+		r.adminServer.RegisterLegacyMetadataPassSource(r.redisCompactor)
+	}
+	if !r.storageOnly {
+		if err := r.prepareRedisAndDynamoListeners(); err != nil {
+			return err
+		}
+	}
 
 	s3Listener, err := bindS3Server(r.ctx, r.lc, r.s3Address, r.s3Server)
 	if err != nil {
@@ -624,20 +644,29 @@ func (r *runtimeServerRunner) startupFailure(err error) error {
 	return waitErrgroupAfterStartupFailure(r.cancel, r.eg, err)
 }
 
-func (r *runtimeServerRunner) startPublicServices() error {
-	if r.redisServer == nil || r.redisListener == nil {
-		return r.startupFailure(errors.New("redis server is not prepared"))
+func (r *runtimeServerRunner) checkPreparedServices() error {
+	if !r.storageOnly && (r.redisServer == nil || r.redisListener == nil) {
+		return errors.New("redis server is not prepared")
 	}
-	if r.dynamoServer == nil || r.dynamoListener == nil {
-		return r.startupFailure(errors.New("dynamodb server is not prepared"))
+	if r.dynamoServer == nil || (!r.storageOnly && r.dynamoListener == nil) {
+		return errors.New("dynamodb server is not prepared")
 	}
 	if r.sqsServer == nil {
-		return r.startupFailure(errors.New("sqs server is not prepared"))
+		return errors.New("sqs server is not prepared")
 	}
-	runRedisServer(r.ctx, r.eg, r.redisServer, r.redisCompactor)
+	return nil
+}
+
+func (r *runtimeServerRunner) startPublicServices() error {
+	if err := r.checkPreparedServices(); err != nil {
+		return r.startupFailure(err)
+	}
+	runRedisServices(r.ctx, r.eg, r.redisServer, r.redisCompactor)
 	r.redisListener = nil
-	runDynamoDBServer(r.ctx, r.eg, r.dynamoServer)
-	r.dynamoListener = nil
+	if !r.storageOnly {
+		runDynamoDBServer(r.ctx, r.eg, r.dynamoServer)
+		r.dynamoListener = nil
+	}
 	if r.s3Listener != nil {
 		runS3Server(r.ctx, r.eg, r.s3Server)
 		r.s3Listener = nil

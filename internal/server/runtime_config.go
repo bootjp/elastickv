@@ -60,7 +60,39 @@ func (f *topologyFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.sqsFifoPartitionMap, "sqsFifoPartitionMap", "", "HT-FIFO partition map (queue.fifo:N=group_0,...,group_{N-1};...)")
 }
 
+const (
+	redisAddressFlag  = "redisAddress"
+	dynamoAddressFlag = "dynamoAddress"
+)
+
+func validateStorageOnly(flags *Flags) error {
+	l, top := flags.listeners, flags.topology
+	if !l.storageOnly {
+		return nil
+	}
+	for _, opt := range []struct{ name, value string }{
+		{redisAddressFlag, l.redisAddress},
+		{dynamoAddressFlag, l.dynamoAddress},
+		{"s3Address", l.s3Address},
+		{"sqsAddress", l.sqsAddress},
+		{"sqsPublicEndpoint", l.sqsPublicEndpoint},
+		{"raftRedisMap", top.redisMap},
+		{"raftDynamoMap", top.dynamoMap},
+		{"raftS3Map", top.s3Map},
+		{"raftSqsMap", top.sqsMap},
+		{"filesystemMount", flags.filesystem.mount},
+	} {
+		if opt.value != "" {
+			return errors.New("--storageOnly conflicts with --" + opt.name)
+		}
+	}
+	return nil
+}
+
 func resolveValidatedRuntimeInputs(flags *Flags) (noderuntime.RuntimeConfig, noderuntime.RaftEngineType, noderuntime.BootstrapConfig, bool, error) {
+	if err := validateStorageOnly(flags); err != nil {
+		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, err
+	}
 	if flags.consistency.versionCAS && !flags.consistency.commitTSFence {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.New("versionCAS requires --commitTSFence")
 	}
@@ -125,6 +157,11 @@ func resolveRuntimeInputs(raft raftFlags, topology topologyFlags, listeners list
 		topology.groups, topology.shardRanges, topology.redisMap, topology.s3Map, topology.dynamoMap, topology.sqsMap, topology.sqsFifoPartitionMap)
 	if err != nil {
 		return noderuntime.RuntimeConfig{}, "", noderuntime.BootstrapConfig{}, false, errors.WithStack(err)
+	}
+	if listeners.storageOnly {
+		// ParseRuntimeConfig fills unspecified targets for each local Raft
+		// address, even if the default protocol address is empty.
+		cfg.LeaderRedis, cfg.LeaderDynamo, cfg.LeaderS3, cfg.LeaderSQS = nil, nil, nil, nil
 	}
 	cfg.S3BlobBackfillConfig, err = adapter.S3BlobBackfillConfigFromEnv()
 	if err != nil {
