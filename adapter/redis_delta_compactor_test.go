@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -1627,22 +1628,25 @@ func TestDeltaCompactorStampsRedisKeyVizLabel(t *testing.T) {
 func TestDeltaCompactor_BackoffAfterTimeout(t *testing.T) {
 	t.Parallel()
 
-	base := store.NewMVCCStore()
-	st := &timeoutScanStore{MVCCStore: base}
-	coord := newLocalAdapterCoordinator(st)
-	c := NewDeltaCompactor(
-		st,
-		coord,
-		WithDeltaCompactorTimeout(time.Millisecond),
-		WithDeltaCompactorTimeoutBackoff(time.Hour),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		// The clock advances only when the scan blocks on its deadline.
+		base := store.NewMVCCStore()
+		st := &timeoutScanStore{MVCCStore: base}
+		coord := newLocalAdapterCoordinator(st)
+		c := NewDeltaCompactor(
+			st,
+			coord,
+			WithDeltaCompactorTimeout(time.Millisecond),
+			WithDeltaCompactorTimeoutBackoff(time.Hour),
+		)
 
-	err := c.SyncOnce(context.Background())
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, 1, st.scans, "timeout pass should run one scan before yielding")
+		err := c.SyncOnce(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, st.scans, "timeout pass should run one scan before yielding")
 
-	require.NoError(t, c.SyncOnce(context.Background()))
-	require.Equal(t, 1, st.scans, "backoff pass should not scan again")
+		require.NoError(t, c.SyncOnce(context.Background()))
+		require.Equal(t, 1, st.scans, "backoff pass should not scan again")
+	})
 }
 
 func TestDeltaCompactor_TTLInlineStopsAfterTimeout(t *testing.T) {
