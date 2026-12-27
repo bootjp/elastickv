@@ -1,22 +1,22 @@
 # Retire unused MVCC migration helpers
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-26
 
 ## Scope
 
 Commit 486425160 removed the offline v1-to-v2 builder. Its directory
-creation helper, internal/atomicdir.Mkdir, has no remaining callers.
+creation helper, internal/atomicdir.Mkdir, had no remaining callers.
 Remove only that helper. Keep the pinned-parent operations used by
 snapshot exchange, recovery and metadata publication.
 
 The offline snapshot builder in internal/backup emits EKVPBBL2. It tags
 each user key, escapes embedded zeros, terminates the segment and appends
-the inverted commit timestamp. The old encodeMVCCKey helper constructs
-only the normalized input to decodeSnapshotEntry. Its only callers are
-tests, so its layout test can pass even when the real builder writes
-incorrect bytes.
+the inverted commit timestamp. The old encodeMVCCKey helper constructed
+only the normalized input to decodeSnapshotEntry. Only tests called it,
+so its layout test could pass even when the real builder wrote incorrect
+bytes.
 
 ## Changes
 
