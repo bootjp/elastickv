@@ -45,7 +45,7 @@ func (s TimedReadSnapshot) Dispatch(ctx context.Context, coord Coordinator, req 
 	if req == nil || !req.IsTxn || req.StartTS != s.Timestamp() {
 		return nil, errors.WithStack(ErrReadSnapshotScope)
 	}
-	if len(s.positions) <= 1 {
+	if len(s.positions) == 0 {
 		return DispatchWithReadTimestamp(s.read.timestamp.WithDispatchVoucher(ctx), coord, req)
 	}
 	floor, version, err := s.mutationFloor(ctx, coord, req)
@@ -65,19 +65,29 @@ func (s TimedReadSnapshot) Dispatch(ctx context.Context, coord Coordinator, req 
 	return DispatchWithReadTimestamp(stamp.WithDispatchVoucher(ctx), coord, &operation)
 }
 
+func (s TimedReadSnapshot) mutationRouteVersion(observed uint64) (uint64, error) {
+	version := EncodeObservedRouteVersion(s.version)
+	if observed != 0 && observed != version {
+		return 0, errors.WithStack(ErrReadSnapshotScope)
+	}
+	if s.shards.ReadFenceRouteVersion() != s.version {
+		return 0, errors.Wrap(store.ErrWriteConflict, "timed mutation route changed")
+	}
+	return version, nil
+}
+
 // A single participant can use its positive watermark directly. Multiple
 // participants share a transaction identity and need the same OCC timestamp.
 // Establish the read cut on lagging participants, then run Lua afresh so a
 // change that landed before the barrier is read by the new attempt.
 func (s TimedReadSnapshot) mutationFloor(ctx context.Context, coord Coordinator, req *OperationGroup[OP]) (uint64, uint64, error) {
-	version := EncodeObservedRouteVersion(s.version)
-	if req.ObservedRouteVersion != 0 && req.ObservedRouteVersion != version {
-		return 0, 0, errors.WithStack(ErrReadSnapshotScope)
+	version, err := s.mutationRouteVersion(req.ObservedRouteVersion)
+	if err != nil {
+		return 0, 0, err
 	}
-	if s.shards.ReadFenceRouteVersion() != s.version {
-		return 0, 0, errors.Wrap(store.ErrWriteConflict, "timed mutation route changed")
-	}
-	if !slices.ContainsFunc(s.positions, func(p timedReadPosition) bool { return p.timestamp < s.Timestamp() }) {
+	// A single group needs the route check above but no cross-group
+	// barrier, even when its initial watermark is zero and the cut is one.
+	if len(s.positions) == 1 || !slices.ContainsFunc(s.positions, func(p timedReadPosition) bool { return p.timestamp < s.Timestamp() }) {
 		return s.Timestamp(), version, nil
 	}
 	positions := s.positions

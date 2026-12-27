@@ -53,6 +53,56 @@ func TestTimedSnapshotSingleGroupValidation(t *testing.T) {
 	require.ErrorIs(t, snap.ValidateAllGroups(r.Context()), store.ErrWriteConflict)
 }
 
+type timedDispatchRecorder struct {
+	clockDuringRead
+	seen *OperationGroup[OP]
+}
+
+func (c *timedDispatchRecorder) Dispatch(_ context.Context, op *OperationGroup[OP]) (*CoordinateResponse, error) {
+	c.seen = op
+	return &CoordinateResponse{}, nil
+}
+
+func TestTimedSnapshotSingleGroupMutationRoute(t *testing.T) {
+	t.Parallel()
+	f := newTwoGroupReadFixture(t)
+	groups := map[uint64]*ShardGroup{1: f.groups[1]}
+	routes := distribution.NewEngineWithDefaultRoute()
+	shards := NewShardStore(routes, groups)
+	coord := &timedDispatchRecorder{clockDuringRead: clockDuringRead{
+		NewShardedCoordinator(routes, groups, 1, NewHLC(), shards), time.Now,
+	}}
+	for _, version := range []uint64{0, 1} {
+		read := NewReadRequest(t.Context(), coord, shards, nil)
+		defer read.Close()
+		snap, err := BeginTimedReadTimestamp(read.Context(), coord, shards, "lua")
+		require.NoError(t, err)
+		require.EqualValues(t, 1, snap.Timestamp(), "empty group")
+		op := &OperationGroup[OP]{IsTxn: true, StartTS: snap.Timestamp(),
+			ReadKeys: [][]byte{[]byte("a")}, Elems: []*Elem[OP]{{Op: Put, Key: []byte("a")}}}
+		_, err = snap.Dispatch(read.Context(), coord, op)
+		require.NoError(t, err)
+		require.NotNil(t, coord.seen)
+		require.Equal(t, snap.Timestamp(), coord.seen.StartTS)
+		require.Equal(t, EncodeObservedRouteVersion(version), coord.seen.ObservedRouteVersion)
+		require.Zero(t, op.ObservedRouteVersion)
+
+		coord.seen = nil
+		op.ObservedRouteVersion = version + 1
+		_, err = snap.Dispatch(read.Context(), coord, op)
+		require.ErrorIs(t, err, ErrReadSnapshotScope)
+		require.Nil(t, coord.seen)
+		op.ObservedRouteVersion = 0
+		require.NoError(t, routes.ApplySnapshot(distribution.CatalogSnapshot{
+			Version: version + 1,
+			Routes:  []distribution.RouteDescriptor{{RouteID: 1, GroupID: 1, State: distribution.RouteStateActive}},
+		}))
+		_, err = snap.Dispatch(read.Context(), coord, op)
+		require.ErrorIs(t, err, store.ErrWriteConflict)
+		require.Nil(t, coord.seen)
+	}
+}
+
 type scriptedTimedStore struct {
 	store.MVCCStore
 	remaining [][]timedReadPosition
