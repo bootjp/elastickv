@@ -88,11 +88,15 @@ contract. For a test gap, demonstrate a wrong implementation that passes
 the assertions. Try the smallest reproducer in an isolated checkout when
 practical. Label a source trace separately from an executed test.
 
-For each confirmed problem, record a changed line and exact quotation,
-the trigger, expected and observed behavior, consequence, supporting
-evidence, and a proposed fix or regression test. Cite an added line on
-the head side or a removed line on the merge-base side. Use the old path
-for a removed line after a rename.
+Match each candidate's file, line number and exact quotation to the
+pinned source and diff. Cite an added line on the head side or a removed
+line on the merge-base side. Use the old path for a removal after a
+rename. If a location or quote is wrong, ask the reviewer to correct it
+and verify it again. Keep the review incomplete until it matches.
+
+For each confirmed problem, include that location and quotation, the
+trigger, expected and observed behavior, consequence, supporting evidence
+and a proposed fix or regression test.
 
 Group reports only when they share a cause and a fix. One reproducible
 report is enough even if the other reviewers found nothing. Retain the
