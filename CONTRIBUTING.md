@@ -143,16 +143,29 @@ inspect every staged text file. The tool reads the index before asking
 to send. If HEAD or the index changes, decline and exit. Check the new
 diff and staged documents, then restart the command.
 
+Preview the subject and sign-off first.
+
 ```sh
 git commit-with-why --provider=codex --signoff --dry-run
-git commit-with-why --provider=codex --signoff
-git show -s --format=full HEAD
 ```
 
 Check the quote against the staged document. If the design was committed
 earlier, use it to supply the reason when prompted. Each run can produce
-a different suggestion. Check the final subject and make sure the sign-off
-matches the author before confirming the commit.
+a different suggestion. When ready to commit, check the final subject
+and sign-off again before confirming.
+
+```sh
+before=$(git rev-parse --verify HEAD) &&
+git commit-with-why --provider=codex --signoff &&
+after=$(git rev-parse --verify HEAD) &&
+test "$before" != "$after" &&
+git show --format=full --name-status "$after"
+```
+
+Canceling can return success without creating a commit. The check above
+shows the commit only if HEAD changed. Verify the paths, subject and
+sign-off against the author. If the command stops, check `git status`
+and any hook output before retrying.
 
 To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
