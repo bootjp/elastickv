@@ -113,6 +113,75 @@ func TestRestoreRejectsCorruptPayloadAndLeavesDestinationAbsent(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr))
 }
 
+type rejectingClaimStore struct {
+	PublishStore
+	rejectKey        string
+	rejectErr        error
+	payloadKey       string
+	payloadClaimHeld bool
+}
+
+func (s *rejectingClaimStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
+	if key != s.rejectKey {
+		return s.PublishStore.AcquireObjectClaim(ctx, key)
+	}
+	// A publisher must still own the payload when it tries to claim the manifest.
+	_, held, err := s.HeadObject(ctx, objectClaimKey(s.payloadKey))
+	if err != nil {
+		return nil, err
+	}
+	s.payloadClaimHeld = held
+	return nil, s.rejectErr
+}
+
+func TestPublishStopsOnClaimFailure(t *testing.T) {
+	t.Parallel()
+	const prefix = "cluster-a"
+	payload := []byte("EKVTHLC1claim-failure")
+	payloadObject, err := payloadKey(prefix, hexSHA256Bytes(payload))
+	require.NoError(t, err)
+	manifestObject, err := manifestKey(prefix, 1, 11, 4)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name        string
+		rejectKey   string
+		wantPayload bool
+	}{
+		{name: "payload", rejectKey: payloadObject},
+		{name: "manifest", rejectKey: manifestObject, wantPayload: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			root := t.TempDir()
+			local := newTestLocalStore(t, filepath.Join(root, "objects"))
+			store := &rejectingClaimStore{
+				PublishStore: local, rejectKey: tc.rejectKey,
+				rejectErr: errors.New("claim rejected"), payloadKey: payloadObject,
+			}
+			result, err := PublishPersistedSnapshot(ctx, PublishOptions{
+				Store: store, DataDir: seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer()),
+				Prefix: prefix, GroupID: 1, SourceCluster: prefix,
+			})
+			require.ErrorIs(t, err, store.rejectErr)
+			require.Nil(t, result)
+			require.Equal(t, tc.wantPayload, store.payloadClaimHeld)
+
+			_, exists, err := local.HeadObject(ctx, manifestObject)
+			require.NoError(t, err)
+			require.False(t, exists)
+			_, exists, err = local.HeadObject(ctx, payloadObject)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPayload, exists)
+
+			claim, err := local.AcquireObjectClaim(ctx, payloadObject)
+			require.NoError(t, err)
+			require.NoError(t, claim.Release(ctx))
+		})
+	}
+}
+
 func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -268,7 +337,7 @@ func TestPutManifestReusesExistingManifestAfterCreateConflict(t *testing.T) {
 	candidate.CreatedAt = time.Unix(401, 0).UTC()
 	lost := errors.New("leadership lost during create conflict")
 	checks := 0
-	racingAfterDemotion := &headMissOnceStore{ObjectStore: store, key: key}
+	racingAfterDemotion := &headMissOnceStore{PublishStore: store, key: key}
 	err = putManifest(ctx, racingAfterDemotion, &candidate, true, func(context.Context) error {
 		checks++
 		if checks > 1 {
@@ -284,7 +353,7 @@ func TestPutManifestReusesExistingManifestAfterCreateConflict(t *testing.T) {
 
 	candidate = existing
 	candidate.CreatedAt = time.Unix(401, 0).UTC()
-	racingStore := &headMissOnceStore{ObjectStore: store, key: key}
+	racingStore := &headMissOnceStore{PublishStore: store, key: key}
 	require.NoError(t, putManifest(ctx, racingStore, &candidate, true, nil))
 	require.Equal(t, existing.CreatedAt.Add(time.Nanosecond), candidate.CreatedAt)
 	require.NotEmpty(t, candidate.ManifestSHA256)
@@ -708,43 +777,15 @@ type countingObjectStore struct {
 	getObjectCalls int
 }
 
-func (s *countingObjectStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
-	claimStore, err := objectClaimStore(s.ObjectStore)
-	if err != nil {
-		return nil, err
-	}
-	return claimStore.AcquireObjectClaim(ctx, key)
-}
-
-func (s *countingObjectStore) RefreshObject(
-	ctx context.Context, key string, body io.Reader, opts PutOptions,
-) (ObjectInfo, error) {
-	return refreshWrappedObject(ctx, s.ObjectStore, key, body, opts)
-}
-
 func (s *countingObjectStore) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
 	s.getObjectCalls++
 	return s.ObjectStore.GetObject(ctx, key)
 }
 
 type headMissOnceStore struct {
-	ObjectStore
+	PublishStore
 	key  string
 	miss bool
-}
-
-func (s *headMissOnceStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
-	claimStore, err := objectClaimStore(s.ObjectStore)
-	if err != nil {
-		return nil, err
-	}
-	return claimStore.AcquireObjectClaim(ctx, key)
-}
-
-func (s *headMissOnceStore) RefreshObject(
-	ctx context.Context, key string, body io.Reader, opts PutOptions,
-) (ObjectInfo, error) {
-	return refreshWrappedObject(ctx, s.ObjectStore, key, body, opts)
 }
 
 func (s *headMissOnceStore) HeadObject(ctx context.Context, key string) (ObjectInfo, bool, error) {
@@ -752,7 +793,7 @@ func (s *headMissOnceStore) HeadObject(ctx context.Context, key string) (ObjectI
 		s.miss = true
 		return ObjectInfo{}, false, nil
 	}
-	return s.ObjectStore.HeadObject(ctx, key)
+	return s.PublishStore.HeadObject(ctx, key)
 }
 
 func singlePeer() []etcdraftengine.Peer {
@@ -763,40 +804,16 @@ func singlePeer() []etcdraftengine.Peer {
 // prove the leadership recheck happens after the manifest absence
 // probe rather than before it.
 type headOrderingStore struct {
-	ObjectStore
+	PublishStore
 	manifestKey string
 	calls       []string
-}
-
-func (s *headOrderingStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
-	claimStore, err := objectClaimStore(s.ObjectStore)
-	if err != nil {
-		return nil, err
-	}
-	return claimStore.AcquireObjectClaim(ctx, key)
-}
-
-func (s *headOrderingStore) RefreshObject(
-	ctx context.Context, key string, body io.Reader, opts PutOptions,
-) (ObjectInfo, error) {
-	return refreshWrappedObject(ctx, s.ObjectStore, key, body, opts)
-}
-
-func refreshWrappedObject(
-	ctx context.Context, store ObjectStore, key string, body io.Reader, opts PutOptions,
-) (ObjectInfo, error) {
-	refresher, ok := store.(ObjectRefresher)
-	if !ok {
-		return ObjectInfo{}, errors.Wrap(ErrInvalidOptions, "wrapped object store cannot refresh objects")
-	}
-	return refresher.RefreshObject(ctx, key, body, opts)
 }
 
 func (s *headOrderingStore) HeadObject(ctx context.Context, key string) (ObjectInfo, bool, error) {
 	if key == s.manifestKey {
 		s.calls = append(s.calls, "head-manifest")
 	}
-	return s.ObjectStore.HeadObject(ctx, key)
+	return s.PublishStore.HeadObject(ctx, key)
 }
 
 func (s *headOrderingStore) PutObject(
@@ -805,7 +822,7 @@ func (s *headOrderingStore) PutObject(
 	if key == s.manifestKey {
 		s.calls = append(s.calls, "put-manifest")
 	}
-	return s.ObjectStore.PutObject(ctx, key, body, opts)
+	return s.PublishStore.PutObject(ctx, key, body, opts)
 }
 
 // TestPublishVerifiesLeadershipAfterTheManifestAbsenceProbe pins the §4
@@ -823,7 +840,7 @@ func TestPublishVerifiesLeadershipAfterTheManifestAbsenceProbe(t *testing.T) {
 
 	key, err := manifestKey("cluster-a", 1, 31, 6)
 	require.NoError(t, err)
-	ordering := &headOrderingStore{ObjectStore: local, manifestKey: key}
+	ordering := &headOrderingStore{PublishStore: local, manifestKey: key}
 
 	var verifiedAfter []string
 	_, err = PublishPersistedSnapshot(ctx, PublishOptions{
