@@ -39,3 +39,22 @@ missing measurements, and inspect the first pull request run. A failed check
 reports the regression. Enforcing a required check or blocking downstream
 deployments is a separate policy decision. No runtime, WAL format or data
 changes are involved.
+
+## Revision: client latency is the merge signal
+
+Use public APIs to measure the behavior users observe. Move the storage
+microbenchmarks above to a manual diagnostic workflow. Do not require
+knowledge of a storage layout or a particular implementation in the merge job.
+
+Build the baseline and candidate server with the same Go installation.
+Run each on loopback, one at a time with a fresh single-node directory.
+Two independent clients mix writes with verified reads on persistent
+connections (Redis SET/GET and DynamoDB PutItem/consistent GetItem).
+Warm each key set before collecting 500 samples per operation per round.
+Alternate the order for five pairs. Record request latencies and report
+p50, p95 and p99 per API. Treat startup, timeout, missing results and wrong
+values as failures. Fail a percentile if the median and at least four pairs
+regress by over 35% and more than the absolute noise budget (1 ms for p50
+and p95, 3 ms for p99). These initial budgets need calibration on hosted CI.
+The test exercises local client latency under mixed load, not sustained
+saturation, multi-node replication, or long-lived production datasets.
