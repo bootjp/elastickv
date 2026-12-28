@@ -177,7 +177,7 @@ func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, lead
 		if err == nil {
 			// A second reservation must never hide an invalid successful reply.
 			require.NoError(t, ctx.Err())
-			require.Positive(t, response.GetTimestamp())
+			require.Greater(t, response.GetTimestamp(), response.GetPhaseDFloor())
 			require.Equal(t, uint32(1), response.GetCount())
 			require.True(t, response.GetCommittedByDedicatedTso())
 			require.True(t, response.GetCutoverActive())
@@ -205,6 +205,26 @@ func retryableV4ReservationError(err error) bool {
 	// a missing activation gate, so report it immediately.
 	code := status.Code(err)
 	return code == codes.Unavailable || code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
+}
+
+func TestV4ReservationRetryPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		code  codes.Code
+		retry bool
+	}{
+		{codes.Unavailable, true},
+		{codes.Aborted, true},
+		{codes.Canceled, true},
+		{codes.ResourceExhausted, true},
+		{codes.FailedPrecondition, false}, // An activation gate can be missing.
+		{codes.DeadlineExceeded, false},
+		{codes.Internal, false}, // The allocator can return an invalid window.
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			err := errors.WithStack(status.Error(tc.code, "timestamp reservation"))
+			require.Equal(t, tc.retry, retryableV4ReservationError(err))
+		})
+	}
 }
 
 func assertV4PrepareDrainPending(t *testing.T, ctx context.Context, p *multiEnablementProcess) {

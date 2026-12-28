@@ -63,3 +63,10 @@ cutover, Phase D and an earlier parent deadline, three runs each.
 The server package passed with race detection and lint. These experiments
 reproduce the polling failure without establishing what slowed either
 CI run.
+
+A positive timestamp alone also let replies at or below the Phase D
+floor pass. The test now checks the strict lower bound from section 7.4
+of the centralized TSO design. Before activation the floor is zero.
+The same two replies failed on the first call with this check in place.
+A table test keeps a missing activation gate and an invalid allocation
+window outside the retry policy.
