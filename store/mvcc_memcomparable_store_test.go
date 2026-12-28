@@ -17,11 +17,7 @@ import (
 func openTestMemComparableStore(t testing.TB, keys pebbleKeyFormat, opts ...PebbleStoreOption) *pebbleStore {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "fsm.db")
-	if keys == pebbleMemComparableKeys {
-		require.NoError(t, writeSnapshotCandidate(dir, keys, false, func(db *pebble.DB) error {
-			return keys.initializeEmptySnapshotDB(db)
-		}))
-	}
+	require.NoError(t, writeSnapshotCandidate(dir, keys, false, keys.initializeEmptySnapshotDB))
 	s, err := newPebbleStoreInFormat(dir, keys, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
