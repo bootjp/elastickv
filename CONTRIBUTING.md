@@ -179,7 +179,7 @@ To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
 `git commit-with-why -h` does not list `-signoff`,
 [build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/d8d088a141302afaad1612809ed0105603d50639/README.md#build-from-source)
-or use the Git command below.
+or use the native Git fallback below with the same verification sequence.
 
 ### Developer Certificate of Origin
 
@@ -189,7 +189,11 @@ repository owner and maintainers. The [Probot DCO App](https://probot.github.io/
 checks pull requests; its standard behavior excludes bot and merge commits.
 Existing commits already on the target branch are outside the check.
 
-Read the DCO before signing off. Configure your own Git identity, then use:
+Read the DCO before signing off and configure your own Git identity.
+For native Git, keep the [same commit checks](#commits). Replace only
+`git commit-with-why --provider=codex --signoff` in the sequence above
+with the command below. Keep the trailing `&&` and adapt the subject to
+your change.
 
 ```bash
 git commit --signoff -m "store: prevent expired keys from reappearing after restart"

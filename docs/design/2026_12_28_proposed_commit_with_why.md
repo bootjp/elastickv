@@ -32,8 +32,10 @@ preserves. Keep that reason in the commit itself, alongside the existing
 
 ## Verification
 
-Exercise both a staged design and a design committed separately. Check
-the provider's quotation against the staged text when available.
+Exercise both a staged design and a design committed separately. With
+local stubs, check that only the intended provider gets each agent's
+request. If an exact quote contradicts the suggested reason, correct
+the reason or cancel and verify that the false claim was never committed.
 
 - Capture the request locally. Compare the documented diff and full
   staged documents with the captured input. Include a rename, a file
@@ -50,10 +52,10 @@ the provider's quotation against the staged text when available.
   Git fallback. Check that the new commit matches the saved index tree,
   the other edit remains unstaged, and the reviewed subject and one
   author-matching sign-off appear in the new commit.
-- In a disposable repository, follow the README and agent instructions
-  separately with only a source file staged. Have a successful pre-commit
-  hook stage the remaining hunk. Check that HEAD advances but the tree
-  comparison fails and the final `git show` does not run.
-- Repeat with a commit-msg hook that changes only the subject. Check that
-  the final review catches the changed reason even though the tree and
-  sign-off still match.
+- In a disposable repository, follow the README, agent and native Git
+  instructions separately with only a source file staged. Have a successful
+  pre-commit hook stage the remaining hunk. Check that HEAD advances but
+  the tree comparison fails and the final `git show` does not run.
+- Repeat with a commit-msg hook that changes only the subject, then one
+  that changes only the sign-off email. Check that the final review catches
+  each mismatch even though the tree and trailer count still match.
