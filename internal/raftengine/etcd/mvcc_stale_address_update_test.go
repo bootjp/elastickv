@@ -219,7 +219,7 @@ func checkLateAddressQuorum(t *testing.T, leader, follower *Engine) {
 	require.NoError(t, err)
 	proposalCtx, cancelProposal := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelProposal()
-	result, err := leader.Propose(proposalCtx, data)
+	result, err := proposeAfterStorageAdmission(proposalCtx, leader, data)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return follower.AppliedIndex() >= result.CommitIndex }, 5*time.Second, 10*time.Millisecond)
 }

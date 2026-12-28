@@ -320,23 +320,31 @@ func asyncStorageAwait[T any](t *testing.T, h *asyncStorageRuntime, ch <-chan T,
 	}
 }
 
+// proposeAfterStorageAdmission is for tests of progress after admission.
+// Storage backpressure here precedes copying, ID allocation and handoff.
+// Other errors can leave the outcome unknown and must not be retried.
+// Tests of admission itself must call Engine.Propose directly.
+func proposeAfterStorageAdmission(ctx context.Context, engine *Engine, payload []byte) (*raftengine.ProposalResult, error) {
+	for {
+		result, err := engine.Propose(ctx, payload)
+		if result != nil || !errors.Is(err, errStorageWorkBackpressure) {
+			return result, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 func (h *asyncStorageRuntime) propose(payload []byte) chan proposalResult {
 	done := make(chan proposalResult, 1)
 	h.proposals.Add(1)
 	go func() {
 		defer h.proposals.Done()
-		for {
-			result, err := h.engine.Propose(h.ctx, payload)
-			if !errors.Is(err, errStorageWorkBackpressure) {
-				done <- proposalResult{result: result, err: err}
-				return
-			}
-			// This sentinel is returned only by reservation BEFORE request-ID
-			// allocation/copy/handoff. Wait for that admission, never retry an
-			// unknown, leadership error or possibly replicated operation.
-			// Admission assertions call Engine.Propose directly instead.
-			runtime.Gosched()
-		}
+		result, err := proposeAfterStorageAdmission(h.ctx, h.engine, payload)
+		done <- proposalResult{result: result, err: err}
 	}()
 	return done
 }
