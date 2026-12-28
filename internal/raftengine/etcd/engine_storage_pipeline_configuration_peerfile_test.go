@@ -25,11 +25,9 @@ func TestEnginePipelineConfigurationRealPeerMetadataIODoesNotBlockOwner(t *testi
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, unix.Mkfifo(path, 0o600))
-	entered, finished, release := holdConfigurationPeerPipe(path, previous)
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	entered, finished, publish := holdConfigurationPeerPipe(path)
 	t.Cleanup(func() {
-		unblock()
+		close(publish)
 		select {
 		case err := <-finished:
 			if !errors.Is(err, context.Canceled) {
@@ -40,15 +38,15 @@ func TestEnginePipelineConfigurationRealPeerMetadataIODoesNotBlockOwner(t *testi
 		}
 	})
 	gate.unblock()
-	// A blocking FIFO writer opens only when the actual disk actor opens the
-	// metadata reader. Withhold bytes so the real peer-file read remains held.
+	// A successful nonblocking open means the FIFO has a reader. Withhold
+	// the bytes until we verify heartbeat progress during the peer-file read.
 	require.NoError(t, asyncStorageAwait(t, h, entered, "actual peer metadata reader"))
 	h.verifyBlockedHeartbeats(t, func() {
 		require.Less(t, h.engine.AppliedIndex(), index)
 		require.Less(t, h.engine.currentConfigIndex(), index)
 		require.True(t, h.engine.LastQuorumAck().IsZero())
 	})
-	unblock()
+	publish <- previous
 	result := asyncStorageAwait(t, h, h.propose([]byte("after-configuration")), "tail after real peer-file I/O")
 	require.NoError(t, result.err)
 	require.Equal(t, index, h.engine.currentConfigIndex())
@@ -57,29 +55,37 @@ func TestEnginePipelineConfigurationRealPeerMetadataIODoesNotBlockOwner(t *testi
 	require.True(t, info.Mode().IsRegular(), "the actual atomic peer-file replacement must complete")
 }
 
-func holdConfigurationPeerPipe(path string, previous []byte) (<-chan error, <-chan error, chan struct{}) {
+// Send the metadata only after entered reports a connection. Closing publish
+// without sending cancels the writer, even if it has already opened the FIFO.
+func holdConfigurationPeerPipe(path string) (<-chan error, <-chan error, chan<- []byte) {
 	entered, finished := make(chan error, 1), make(chan error, 1)
-	release := make(chan struct{})
+	publish := make(chan []byte, 1)
 	go func() {
-		writer, err := openConfigurationPeerPipe(path, release)
+		writer, err := openConfigurationPeerPipe(path, publish)
 		entered <- err
 		if err != nil {
 			finished <- err
 			return
 		}
-		<-release
-		_, err = io.Copy(writer, bytes.NewReader(previous))
-		finished <- errors.CombineErrors(err, writer.Close())
+		data, ok := <-publish
+		if ok {
+			_, err = io.Copy(writer, bytes.NewReader(data))
+		}
+		err = errors.CombineErrors(err, writer.Close())
+		if !ok && err == nil {
+			err = context.Canceled
+		}
+		finished <- err
 	}()
-	return entered, finished, release
+	return entered, finished, publish
 }
 
-func openConfigurationPeerPipe(path string, release <-chan struct{}) (*os.File, error) {
+func openConfigurationPeerPipe(path string, publish <-chan []byte) (*os.File, error) {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-release:
+		case <-publish:
 			return nil, context.Canceled
 		default:
 		}
@@ -88,7 +94,7 @@ func openConfigurationPeerPipe(path string, release <-chan struct{}) (*os.File, 
 			return writer, err
 		}
 		select {
-		case <-release:
+		case <-publish:
 			return nil, context.Canceled
 		case <-ticker.C:
 		}
@@ -101,16 +107,13 @@ func TestEnginePipelineConfigurationPeerPipeJoinsAfterEarlyFailure(t *testing.T)
 	proposeNativePipelineConfiguration(t, h, true)
 	asyncStorageAwait(t, h, gate.entered, "actual configuration record before reader")
 	path := peersFilePath(h.engine.dataDir)
-	previous, err := os.ReadFile(path)
-	require.NoError(t, err)
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, unix.Mkfifo(path, 0o600))
-	_, finished, release := holdConfigurationPeerPipe(path, previous)
+	_, finished, publish := holdConfigurationPeerPipe(path)
 	joined := false
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	cancel := sync.OnceFunc(func() { close(publish) })
 	t.Cleanup(func() {
-		unblock()
+		cancel()
 		if joined {
 			return
 		}
@@ -131,7 +134,7 @@ func TestEnginePipelineConfigurationPeerPipeJoinsAfterEarlyFailure(t *testing.T)
 		t.Fatal("configuration failure did not join before peer-file reader phase")
 	}
 	require.ErrorIs(t, h.engine.Err(), failure)
-	unblock()
+	cancel()
 	select {
 	case err := <-finished:
 		joined = true
@@ -139,4 +142,23 @@ func TestEnginePipelineConfigurationPeerPipeJoinsAfterEarlyFailure(t *testing.T)
 	case <-time.After(time.Second):
 		t.Error("peer pipe writer did not join after cancellation before reader open")
 	}
+}
+
+func TestConfigurationPeerPipeCancelsAfterReaderDisconnects(t *testing.T) {
+	path := peersFilePath(t.TempDir())
+	require.NoError(t, unix.Mkfifo(path, 0o600))
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	require.NoError(t, err)
+	entered, finished, publish := holdConfigurationPeerPipe(path)
+	select {
+	case err = <-entered:
+	case <-time.After(storageLifecycleTimeout):
+		t.Error("peer pipe writer did not connect")
+	}
+	closeErr := unix.Close(fd)
+	close(publish)
+	result := storageLifecycleReceive(t, finished)
+	require.NoError(t, err)
+	require.NoError(t, closeErr)
+	require.ErrorIs(t, result, context.Canceled)
 }
