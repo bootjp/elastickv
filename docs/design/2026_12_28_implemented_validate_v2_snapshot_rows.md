@@ -1,10 +1,10 @@
 # Validate v2 snapshot rows in place
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 The v2 Pebble reader still exposes a row conversion interface. Both paths
 return the input key and value unchanged on success. The activation check
@@ -26,11 +26,12 @@ final database swap. They read data already present in the destination.
 
 ## Verification
 
-On restart, confirm the original value, write a newer version, reject both
-old headers without losing that write and require v2 restore to roll it back.
-After key rotation, prove that restoring a capture snapshot discards the later
-capture and its row and restores the applied index. Retain the independent
-fresh-target capture test without its single-format loop.
+The restart test checks the persisted value, writes a newer version and
+verifies that both rejected headers leave it visible. A successful restore
+must roll back the value and commit timestamp. The encrypted test verifies
+capture records, user rows and applied progress before restore, immediately
+afterward and after reopen. The fresh-target case now runs directly.
 
-Run the focused store tests under the race detector. Both rollback checks
-must fail when the final database swap is bypassed.
+The focused store tests passed under the race detector. Bypassing the final
+database swap in a temporary overlay failed both rollback tests. One test
+saw the newer value and the other saw applied index 12 instead of 11.
