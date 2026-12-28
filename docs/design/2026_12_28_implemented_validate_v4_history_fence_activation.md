@@ -1,6 +1,6 @@
 # Validate both V4 history activation proposals
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -36,3 +36,18 @@ Use the existing bootstrap fixture and a recording engine to check the
 order, proof, admission lifetime, cancellation and the first bad reply
 at either step. Re-run the delayed proposal with a temporary overlay.
 Run the real protected split with race detection, server tests and lint.
+
+## Result
+
+Replaced the per-attempt timer with the existing 15-second readiness
+budget. Each data admission ends once, after an error or the second
+acknowledgement. A revoked admission remains distinguishable from an
+unrelated cancellation. An apply rejection cannot trigger a retry.
+
+A temporary overlay showed that the prior poll accepted an invalid
+response or a zero index at either step. The same four cases now stop
+at the first invalid reply. A 1.1-second first proposal completed
+without a restart. Focused tests cover both missing results, stale
+admission, the CAS proof, caller cancellation and the lifetime of each
+operation. The protected split and the full server suite passed with
+race detection.
