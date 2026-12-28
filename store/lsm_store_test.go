@@ -122,12 +122,13 @@ func reopenWithStaleLastCommitTSAndRegistry(t *testing.T, s *pebbleStore) *pebbl
 	t.Helper()
 	reg, err := WriterRegistryFor(s)
 	require.NoError(t, err)
-	key := encryption.RegistryKey(0xfeedbeef, 0xcafe)
-	value := encryption.EncodeRegistryValue(encryption.RegistryValue{
+	row := encryption.RegistryValue{
 		FullNodeID:          0x1234_5678_9abc_def0,
 		FirstSeenLocalEpoch: 1,
 		LastSeenLocalEpoch:  2,
-	})
+	}
+	key := encryption.RegistryKey(0xfeedbeef, encryption.NodeID16(row.FullNodeID))
+	value := encryption.EncodeRegistryValue(row)
 	require.NoError(t, reg.SetRegistryRow(key, value))
 
 	reopened := reopenWithStaleLastCommitTS(t, s)
