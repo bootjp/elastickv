@@ -53,53 +53,46 @@ func writeV2Header(t *testing.T, w *bytes.Buffer, ceiling, cutover uint64, plen 
 	}
 }
 
+func writeAndCloseSnapshot(t *testing.T, snap store3.Snapshot) *bytes.Buffer {
+	t.Helper()
+	require.NotNil(t, snap)
+	var buf bytes.Buffer
+	n, writeErr := snap.WriteTo(&buf)
+	closeErr := snap.Close()
+	require.NoError(t, writeErr)
+	require.NoError(t, closeErr)
+	require.Equal(t, int64(buf.Len()), n)
+	return &buf
+}
+
 func TestSnapshot(t *testing.T) {
 	t.Parallel()
-	store := store3.NewMVCCStore()
-	fsm := NewKvFSMWithHLC(store, NewHLC())
+	ctx := t.Context()
+	source := store3.NewMVCCStore()
+	t.Cleanup(func() { assert.NoError(t, source.Close()) })
+	fsm := NewKvFSMWithHLC(source, NewHLC())
+	key, want := []byte("hoge"), []byte("fuga")
 
-	mutation := pb.Request{
-		IsTxn: false,
-		Phase: pb.Phase_NONE,
-		Mutations: []*pb.Mutation{
-			{
-				Op:    pb.Op_PUT,
-				Key:   []byte("hoge"),
-				Value: []byte("fuga"),
-			},
-		},
-	}
-
-	b, err := proto.Marshal(&mutation)
-	assert.NoError(t, err)
-
-	fsm.Apply(b)
-
-	ctx := context.Background()
-	v, err := store.GetAt(ctx, []byte("hoge"), ^uint64(0))
-	assert.NoError(t, err)
-	assert.Equal(t, []byte("fuga"), v)
+	b, err := proto.Marshal(&pb.Request{
+		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: key, Value: want}},
+	})
+	require.NoError(t, err)
+	require.Nil(t, fsm.Apply(b))
+	v, err := source.GetAt(ctx, key, ^uint64(0))
+	require.NoError(t, err)
+	require.Equal(t, want, v)
 
 	snapshot, err := fsm.Snapshot()
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	buf := writeAndCloseSnapshot(t, snapshot)
 
-	store2 := store3.NewMVCCStore()
-	fsm2 := NewKvFSMWithHLC(store2, NewHLC())
-
-	kvFSMSnap, ok := snapshot.(*kvFSMSnapshot)
-	assert.True(t, ok)
-	assert.NoError(t, err)
-
-	var buf bytes.Buffer
-	_, err = kvFSMSnap.WriteTo(&buf)
-	assert.NoError(t, err)
-	assert.NoError(t, kvFSMSnap.Close())
-	err = fsm2.Restore(io.NopCloser(bytes.NewReader(buf.Bytes())))
-	assert.NoError(t, err)
-
-	v, err = store2.GetAt(ctx, []byte("hoge"), ^uint64(0))
-	assert.NoError(t, err)
-	assert.Equal(t, []byte("fuga"), v)
+	target := store3.NewMVCCStore()
+	t.Cleanup(func() { assert.NoError(t, target.Close()) })
+	restored := NewKvFSMWithHLC(target, NewHLC())
+	require.NoError(t, restored.Restore(buf))
+	v, err = target.GetAt(ctx, key, ^uint64(0))
+	require.NoError(t, err)
+	require.Equal(t, want, v)
 }
 
 // TestFSMSnapshotPreservesCeiling verifies that the physical ceiling stored in
@@ -155,36 +148,56 @@ func TestFSMSnapshotPreservesCeiling(t *testing.T) {
 	require.Equal(t, []byte("v"), val)
 }
 
-// TestFSMSnapshotRestoreSmallLegacy verifies that a legacy snapshot smaller than
-// the 16-byte header size (hlcSnapshotHeaderLen) is restored without error.
-// Before the fix, io.ReadFull would return io.ErrUnexpectedEOF on such snapshots.
+// The MVCC format itself needs more than eight bytes. Capture the payload
+// at the store boundary to test the FSM's handling of a shorter stream.
+type legacySnapshotReceiver struct {
+	store3.MVCCStore
+	payload []byte
+}
+
+func (s *legacySnapshotReceiver) Restore(r io.Reader) error {
+	var err error
+	s.payload, err = io.ReadAll(r)
+	return err
+}
+
 func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	st := &legacySnapshotReceiver{MVCCStore: store3.NewMVCCStore()}
+	t.Cleanup(func() { assert.NoError(t, st.Close()) })
+	hlc := NewHLC()
+	fsm := NewKvFSMWithHLC(st, hlc)
 
-	// Craft a minimal raw store snapshot that is definitely < 16 bytes.
-	// Use an empty store: its snapshot is likely a few bytes of metadata.
-	st1 := store3.NewMVCCStore()
-	storeSnap, err := st1.Snapshot()
+	// Seven bytes match both header prefixes but cannot identify either.
+	payload := []byte("EKVTHLC")
+	require.NoError(t, fsm.Restore(bytes.NewReader(payload)))
+	require.Equal(t, payload, st.payload)
+	require.Zero(t, hlc.PhysicalCeiling())
+}
+
+func TestFSMSnapshotRestoreEmptyLegacy(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source := store3.NewMVCCStore()
+	t.Cleanup(func() { assert.NoError(t, source.Close()) })
+	snap, err := source.Snapshot()
 	require.NoError(t, err)
-	var raw bytes.Buffer
-	_, err = storeSnap.WriteTo(&raw)
+	raw := writeAndCloseSnapshot(t, snap)
+
+	target := store3.NewMVCCStore()
+	t.Cleanup(func() { assert.NoError(t, target.Close()) })
+	key := []byte("before-restore")
+	require.NoError(t, target.PutAt(ctx, key, []byte("old"), 10, 0))
+	before, err := target.GetAt(ctx, key, ^uint64(0))
 	require.NoError(t, err)
-	require.NoError(t, storeSnap.Close())
+	require.Equal(t, []byte("old"), before)
 
-	// If the empty snapshot happens to be >= 16 bytes the test is vacuous but
-	// still harmless — the restore must succeed either way.
-	hlc2 := NewHLC()
-	st2 := store3.NewMVCCStore()
-	fsm2 := NewKvFSMWithHLC(st2, hlc2)
-	require.NoError(t, fsm2.Restore(io.NopCloser(bytes.NewReader(raw.Bytes()))))
-
-	// No data was written, ceiling stays at zero.
-	require.Equal(t, int64(0), hlc2.PhysicalCeiling())
-
-	// Empty store: no key exists.
-	_, err = st2.GetAt(ctx, []byte("any"), ^uint64(0))
-	require.Error(t, err)
+	hlc := NewHLC()
+	fsm := NewKvFSMWithHLC(target, hlc)
+	require.NoError(t, fsm.Restore(raw))
+	require.Zero(t, hlc.PhysicalCeiling())
+	_, err = target.GetAt(ctx, key, ^uint64(0))
+	require.ErrorIs(t, err, store3.ErrKeyNotFound)
 }
 
 // TestFSMSnapshotRestoreOldFormat verifies that a snapshot written without the
