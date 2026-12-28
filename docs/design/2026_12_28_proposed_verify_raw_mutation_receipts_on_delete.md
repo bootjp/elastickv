@@ -1,0 +1,37 @@
+# Verify RawKV mutation receipts before and after deleting a key
+
+Status: Proposed
+Author: bootjp
+Date: 2026-12-28
+
+## Problem
+
+The three-node deletion test puts the same value twice, checks the
+same RPC errors twice, and ignores the mutation responses. One lost
+write is invisible when the other write stores identical bytes.
+The key can disappear even if the server reports a failed delete or
+omits its commit index.
+
+The RawPut and RawDelete handlers return success with a positive applied
+index. The existing tests in adapter/grpc_raw_ack_test.go cover the
+rejection path when no index is available.
+
+## Scope
+
+- Keep the existing three-node gRPC test. Write two distinct values to
+  one key and verify that each value is visible before the next mutation.
+- Require a successful response and positive commit index for each put
+  and the delete. Stop on RPC failure before inspecting a response.
+- Read after deletion and check that the key is absent and that the
+  response contains no stale value.
+- Limit changes to Test_value_can_be_deleted in adapter/grpc_test.go.
+  Retain the direct RawKV calls and the existing cluster fixture.
+  Do not change client retries, RPC handling, wire fields or storage.
+
+## Validation
+
+Use temporary overlays to omit a mutation receipt, suppress either put,
+and return a stale value on a missing read. Compare the original and
+revised test on each case. Exercise the real three-node test repeatedly,
+the existing rejection cases, the adapter package with race detection,
+and lint.
