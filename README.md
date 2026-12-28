@@ -575,12 +575,11 @@ the following command with Codex or use `--provider=claude` for Claude Code.
 git commit-with-why --provider=codex --signoff
 ```
 
-If a design document is staged, review the diff and full staged document
-before approving transmission to the provider. Check the suggested reason
+If a design document is staged, [inspect the provider input](CONTRIBUTING.md#commits)
+before approving transmission. Check the suggested reason
 against the quoted text. Use a short imperative subject such as
 `store: prevent expired keys from reappearing after restart`.
-You can also use `git commit --signoff`. See the
-[commit guidelines](CONTRIBUTING.md#commits) for setup, previews and repairs.
+You can also use `git commit --signoff`.
 
 ### Linux load ramp and Split checks
 

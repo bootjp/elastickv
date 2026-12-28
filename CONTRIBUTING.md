@@ -123,10 +123,24 @@ Code, replace `--provider=codex` with `--provider=claude`.
 
 When a design document is staged, the provider can suggest a reason and
 quote the document. Even a dry run can send the staged diff and the full
-text of matching staged documents. Review both before approving transmission.
+text of matching staged documents. Git can summarize a rename while the
+tool sends the old and new contents in full. From the repository root,
+inspect the diff using the tool's options before approving transmission.
 
 ```sh
-git diff --cached
+git --no-optional-locks --no-pager --no-replace-objects \
+  -c core.fsmonitor=false -c core.quotePath=true diff --cached \
+  --no-ext-diff --no-textconv --no-color --no-renames --submodule=short \
+  --ignore-submodules=dirty --ita-invisible-in-index --no-relative \
+  --unified=2 --no-indent-heuristic --
+```
+
+Inspect each matching design document with
+`git --no-replace-objects cat-file blob :path/to/document`, replacing
+`path/to/document` with its repository path. Repeat these checks if the
+index changes.
+
+```sh
 git commit-with-why --provider=codex --signoff --dry-run
 git commit-with-why --provider=codex --signoff
 git show -s --format=full HEAD
@@ -140,7 +154,7 @@ matches the author before confirming the commit.
 To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
 `git commit-with-why -h` does not list `-signoff`,
-[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/23c4bf80ea439418855d047a30035c7a7841f0a6/README.md#build-from-source)
+[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/5de4d84892df28e7f6bee6d66569a4a9e134fcc2/README.md#build-from-source)
 or use the Git command below.
 
 ### Developer Certificate of Origin

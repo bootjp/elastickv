@@ -19,8 +19,9 @@ preserves. Keep that reason in the commit itself, alongside the existing
 - Recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
   to contributors. Have agents use a provider to suggest a reason and
   cite its source. A reviewer can then check whether the design actually
-  explains the change. Review the staged diff and full staged documents
-  before authorizing transmission, including during previews.
+  explains the change. Before authorizing transmission, inspect the diff
+  with the tool's options and read the full staged documents. A rename
+  summary can hide file contents that the tool sends even during previews.
 - Our design usually lands before the implementation. In that case the
   provider cannot cite the earlier commit. The agent should use the
   approved design, task or failing test to supply the reason at the prompt.
@@ -33,6 +34,7 @@ preserves. Keep that reason in the commit itself, alongside the existing
 
 Exercise both a staged design and a design committed separately. Check
 the provider's quotation against the staged text when a suggestion is
-available. Verify that a preview leaves the index and HEAD unchanged
+available. Compare the documented diff with the provider input for a
+rename. Verify that a preview leaves the index and HEAD unchanged
 and that the commit contains the reviewed reason and one sign-off
 matching the author.
