@@ -21,3 +21,9 @@ The native decoder still reads and materializes all records. This milestone remo
 ## Verification and rollback
 
 Compare the optimized and standard decoders across canonical and fallback encodings, including optional-field presence and record data ownership. Run the existing recovery, rollover, crash, and corruption tests. Measure readback time and allocation volume with small and 42 MiB retained histories. Revert the decoder hook to restore the previous implementation.
+
+## Parallel physical readback
+
+An advancing save computes two physical witnesses over the same prefix because the on-disk witness includes the segment length before its bytes. For a large prefix, hash the existing bytes concurrently under the two original headers, using one file read and two bounded buffers. Each hasher consumes every byte in the original order. Keep the sequential path for small prefixes and single-processor execution.
+
+Append verification, segment rollover, zero-tail checks, and recovery retain their current behavior. No thread or buffer outlives the readback. Compare both witnesses with sequential hashing and exercise truncation, corruption, and concurrent execution. Measure complete synchronized save and readback latency separately.
