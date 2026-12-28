@@ -104,29 +104,29 @@ func (c *ShardedCoordinator) localTwoGroupMetadataAfterBarrier(ctx context.Conte
 	if !ok {
 		return nil, errors.WithStack(ErrTwoGroupAdmission)
 	}
-	reader, term, err := localTwoGroupLeaderTerm(g.Engine)
+	engine := g.Engine
+	term, err := localTwoGroupLeaderTerm(engine)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := g.Engine.LinearizableRead(ctx); err != nil {
+	if _, err := engine.LinearizableRead(ctx); err != nil {
 		return nil, errors.Wrap(err, "read two-group barrier")
 	}
-	if reader.Status().Term != term || g.Engine.State() != raftengine.StateLeader {
+	if engine.Status().Term != term || engine.State() != raftengine.StateLeader {
 		return nil, errors.WithStack(raftengine.ErrStaleAdmissionTerm)
 	}
 	return metadata, nil
 }
 
-func localTwoGroupLeaderTerm(engine raftengine.Engine) (raftengine.StatusReader, uint64, error) {
-	reader, ok := engine.(raftengine.StatusReader)
-	if !ok || engine.State() != raftengine.StateLeader {
-		return nil, 0, errors.WithStack(raftengine.ErrNotLeader)
+func localTwoGroupLeaderTerm(engine raftengine.Engine) (uint64, error) {
+	if engine == nil || engine.State() != raftengine.StateLeader {
+		return 0, errors.WithStack(raftengine.ErrNotLeader)
 	}
-	term := reader.Status().Term
+	term := engine.Status().Term
 	if term == 0 {
-		return nil, 0, errors.WithStack(raftengine.ErrStaleAdmissionTerm)
+		return 0, errors.WithStack(raftengine.ErrStaleAdmissionTerm)
 	}
-	return reader, term, nil
+	return term, nil
 }
 
 func (c *ShardedCoordinator) proposeOrReconcileTwoGroupDecision(ctx context.Context, group uint64,

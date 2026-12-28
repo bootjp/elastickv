@@ -19,7 +19,9 @@ returns the invalid-options error. Forward verification failures with context.
 ## Two-group admission
 
 Share the initial leader and term check between proposal and terminal reads.
-A missing engine or follower reports `ErrNotLeader`. A leader at term zero
+The shared check reports `ErrNotLeader` for a missing engine or a follower.
+The terminal path still rejects a missing store or engine earlier with
+`ErrTwoGroupAdmission`. A leader at term zero
 reports `ErrStaleAdmissionTerm`. Keep the proposal's verification and optional
 term-fenced proposer check. The terminal path must still check both term and
 leadership after the linearizable read. Leave metadata availability checks
