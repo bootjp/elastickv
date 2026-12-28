@@ -1,6 +1,6 @@
 # Use one writer registry key classifier in the store
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -8,7 +8,7 @@ Date: 2026-12-28
 
 The store duplicates the registry prefix, suffix size and separator checks,
 then decodes the key and discards both IDs. The decoder already delegates
-all shape validation to `encryption.IsRegistryKey`. The offline migration,
+all shape validation to `encryption.IsRegistryKey`. Cleartext v2 snapshot restore,
 startup probe and baseline paths should agree with that classifier.
 The store also has a private pass-through under `IsPebbleOperationalKey`.
 
@@ -34,3 +34,18 @@ The store also has a private pass-through under `IsPebbleOperationalKey`.
 Run race-enabled tests for store, encryption, startup wiring and backup
 classification. Check that the common predicate rejects non-registry
 inputs with the same shape constraints. Lint all touched packages.
+
+## Result
+
+The store uses encryption.IsRegistryKey at all four call sites. The public
+operational key classifier still delegates to the existing metadata checks.
+The probe test now opens a closed database and checks present and absent
+rows, an ordinary version, unrelated metadata, malformed prefixes and
+separators, and both length boundaries. A native v2 round trip verifies
+that a truncated registry value fails with ErrRegistryValueMalformed and
+preserves the destination value, timestamp and registry state.
+
+The focused race tests passed five times. Race-enabled tests for store,
+encryption, encryptionwiring and backup passed (1,652 top-level tests and
+three skips for a subprocess helper, a power-cut test and a Windows check).
+Store lint reported zero issues.
