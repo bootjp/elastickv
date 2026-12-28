@@ -4,6 +4,8 @@ Status: Proposed
 Author: bootjp
 Date: 2026-12-28
 
+## Decisions
+
 The synchronized Save path currently decodes every retained record and also
 checks the previous physical witness. For a single retained segment, keep
 the native CRC, decoded metadata, snapshots, HardState and entry index in
@@ -22,6 +24,29 @@ linear byte hashing and index copying. No change to read consistency.
 Compare against full recovery after appends, overwrites and HardState updates.
 Reject prior byte changes and damaged tails. Benchmark synchronized Save and
 readback separately. Roll back by reverting the optimization with no conversion.
+
+After validating a full scan, rebuild the cached index from only the suffix
+after the checkpoint. Drop the per-entry witnesses used by the full scan.
+The native CRC and physical witness still cover the full segment. Ordinary
+saves preserve the base. Reuse a prior uncommitted projection only after
+hashing the disk image and checking protobuf equality at the same offset.
+Keep separate copies for changed or new entries. Recovery and checkpoint
+do not borrow the previous projection.
+
+## Uncommitted tail benchmark
+
+Darwin arm64, Apple M1 Max, two processors. Each HardState update advances
+the term while keeping commit at 2 with 42 MiB of uncommitted payloads.
+These are medians of three run means, four saves each. The baseline uses
+the same fixture against ad1c626fa. Allocation volume is per operation,
+not retained heap size. These short runs do not predict client latency.
+
+    go test ./internal/raftengine/etcd -run '^$' -bench '^BenchmarkMVCCWALUncommitted42MiB$' -benchtime=4x -count=3 -cpu=2
+
+| Projection | ms/save | bytes allocated/save | allocations/save |
+| --- | ---: | ---: | ---: |
+| Clone entire tail | 120.31 | 151,208,156 | 86,289 |
+| Reuse equal entries | 114.54 | 105,963,208 | 43,274 |
 
 ## Local validation
 
@@ -52,8 +77,9 @@ larger than the suffix and identity of unaffected entries across saves.
 
 ## Follow-up proposal: move verification off the Raft owner
 
-This section describes future work. The current implementation keeps the
-synchronous confirmation protocol. A background scrub alone cannot prove
+The [opt-in asynchronous pipeline](2026_12_28_proposed_async_wal_read_safety.md)
+now supports ordinary authenticated saves. This section describes the
+original proposal. Confirmation remains synchronous within the disk actor. A background scrub alone cannot prove
 that the previous prefix still matched at confirmation.
 
 Start with one in-flight Ready per group. After native sync and directory

@@ -10,13 +10,13 @@ Ordinary authenticated WAL saves reread the retained WAL after synchronization. 
 
 PR #1737 reduces suffix truncation work while reconstructing the log. It still leaves the nested payload copy on every save.
 
-## Decision
+## Decisions
 
 Use a save-only decoder that parses the canonical Entry envelope and retains a capacity-limited slice of the native decoder's independently owned record data. Preserve every field's presence. Use the standard protobuf decoder for unfamiliar wire layouts, unknown fields, unsupported values and malformed inputs. Differential verification compares acceptance, protobuf equality, and deterministic output.
 
 The resulting log continues to come from the synchronized WAL. Preserve native framing and CRC checks, physical witnesses over all retained bytes, zero-tail inspection, prepared-record matching, HardState validation, and receipt publication ordering. Leave startup, checkpoint, redo, and offline baseline decoding on the existing path. No wire, persistence, or receipt format changes are required.
 
-The native decoder still reads and materializes all records. This milestone removes the nested payload copy and associated allocations. Physical verification remains proportional to the retained WAL.
+On full scans the native decoder still reads and materializes all records. This milestone removes the nested payload copy for canonical encodings. For a single segment, new or changed uncommitted entries still need independent copies for the mutable journal projection. See the [decoder continuation design](2026_12_28_proposed_wal_decoder_continuation.md) for reuse and measurements. Physical verification remains proportional to the retained WAL.
 
 ## Verification and rollback
 

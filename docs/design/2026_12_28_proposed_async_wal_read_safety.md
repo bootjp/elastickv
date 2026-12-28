@@ -13,19 +13,30 @@ There is one active writer. Queued appends may be outstanding. The owner
 can admit ReadIndex requests and process quorum responses concurrently.
 No change to the default, receipt format, native admission or lease reads.
 
+## Decisions
+
+Keep the verified boundary separate from the receipt cursor so shutdown can
+release outstanding work after a failure without authorizing more applies.
+Serialize each buffered read result with the failure latch to cover failures
+between selection and publication. Record a quorum target under the same
+pending-map lock as cancellation, so an already removed read stays removed.
+
 ## Safety
 
 A local disk task belongs to one pipeline instance and its completion stream.
 Only a successful, in-order completion can make a disk fence available to
 an apply task. Close and join the old actors before reusing their storage.
-The first fatal error freezes the verified disk fence and closes read
+This guarantee covers buffered ReadIndex results from the storage pipeline.
+It does not revoke an existing lease when a worker records a failure. A
+lease read can still succeed before the owner observes the failure.
+The first fatal error freezes the verified disk fence and closes ReadIndex
 publication. The read succeeds at the send to its private buffered channel.
 This send and failure recording use the same mutex. The caller may receive
 an earlier success after a failure. An already authorized FSM apply may
 finish and report its committed prefix verdict during shutdown, including
 the applied cursor update. This does not authorize a new read or acknowledge
 the failed entry. Graceful quiescence without an error still drains writes.
-Never complete a new read from a terminal pipeline. Quorum ReadIndex must
+Never publish a new successful ReadIndex result from a terminal pipeline. Quorum ReadIndex must
 cover invocation and local apply must cover the returned index. Snapshot and
 configuration transitions continue to block publication. A read needing a
 newer commit waits even if the quorum round already finished.
@@ -50,7 +61,10 @@ the existing setting disabled after draining storage actors.
 Run `cd lean && lean -DwarningAsError=true AsyncWALRead.lean` with the
 pinned toolchain. The model concerns a single group. It uses relative
 indices from an authenticated base and unbounded counters. An epoch denotes
-a pipeline instance, not a Raft term.
+a pipeline instance, not a Raft term. Go rejects absolute target zero
+before publication. A valid absolute target equal to a positive recovery
+base corresponds to relative zero. Both models include that observation.
+Only the entries after the authenticated base need new disk receipts.
 
 | Model | Implementation obligation |
 | --- | --- |
@@ -59,6 +73,10 @@ a pipeline instance, not a Raft term.
 | receive | completePipelineDisk checks ownership and FIFO delivery before consuming a permit. A failed ordinary append cannot advance diskRetired. An error terminates normal processing via beginPipelineShutdown. |
 | needs and applyBatch | The apply queue captures diskIssued. The dependency needs e i is monotone only within pipeline lifetime e. Reopening resets the authenticated base and may assign a different disk fence to the same relative index i. flushPipelineTasks checks diskRetired and authorizeMVCCApply checks the authenticated committed entries before applying. |
 | CanRead | handlePipelineReadStates records the quorum target. resolveReadyReads waits for the locally applied prefix. publishVerifiedRead makes the final decision under failureMu. |
+
+The owner returns the quorum target. The applied index in a Lean observation
+is a model variable, not a second return value. An adapter loading data
+later must separately establish which committed view it reads.
 
 The invariant is inductive over any number of worker completions. The
 same_observations theorem erases outstanding jobs and constructs a serial
@@ -93,7 +111,9 @@ work. This overapproximates the possible settlements. Neither transition
 permits a successful read until reopen. Both are included in same_observations.
 
 The two-node test holds the commit update after quorum and waits until
-the owner records the new ReadIndex target. One branch stores the update.
+the owner records the new ReadIndex target. The successful branch pauses
+the committed digest clone inside readback, after synchronization and
+physical prefix checks and before durable confirmation.
 The other simulates a successful storage call that omitted the commit
 update. Sync succeeds but physical readback rejects it. The dependent
 read and write must both fail without applying the omitted commit.
