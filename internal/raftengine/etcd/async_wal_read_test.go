@@ -80,6 +80,76 @@ func TestAsyncWALCompletionOrder(t *testing.T) {
 	}
 }
 
+func TestAsyncWALRejectsNextUnissuedCompletion(t *testing.T) {
+	p := &engineStoragePipeline{diskIssued: 1, diskReceived: 1, diskRetired: 1}
+	e := &Engine{storagePipeline: p}
+	budget := newStorageWorkBudget(1, 1)
+	permit, err := budget.tryAcquire(1)
+	require.NoError(t, err)
+	defer permit.Release()
+
+	// The next sequence is in order and has the right owner, but was never issued.
+	task := &pipelineTask{diskOwner: p, diskSequence: 2}
+	err = e.consumePipelineDisk(storageWorkCompletion{token: task, permit: permit}, true, nil)
+	require.ErrorIs(t, err, errInvalidStorageWork)
+	require.ErrorIs(t, p.firstFailure(nil), errInvalidStorageWork)
+	require.Equal(t, uint64(1), p.diskReceived)
+	require.Equal(t, uint64(1), p.diskRetired)
+	require.Zero(t, p.diskOutstanding)
+	_, items := budget.usage()
+	require.Equal(t, 1, items)
+}
+
+func TestAsyncWALForeignReceiptLeavesSlotForDrain(t *testing.T) {
+	p := &engineStoragePipeline{diskIssued: 1, diskReceived: 1, diskRetired: 1, diskOutstanding: 1}
+	e := &Engine{storagePipeline: p}
+	budget := newStorageWorkBudget(2, 2)
+	a, err := budget.tryAcquire(1)
+	require.NoError(t, err)
+	b, err := budget.tryAcquire(1)
+	require.NoError(t, err)
+	genuine := &pipelineTask{permit: a}
+	p.issueDiskTask(genuine)
+	foreign := &pipelineTask{diskOwner: &engineStoragePipeline{}, diskSequence: genuine.diskSequence}
+	require.ErrorIs(t, e.consumePipelineDisk(storageWorkCompletion{token: foreign}, true, nil), errInvalidStorageWork)
+	require.ErrorIs(t, p.firstFailure(nil), errInvalidStorageWork)
+	require.Equal(t, uint64(1), p.diskReceived)
+	require.Equal(t, uint64(1), p.diskRetired)
+	require.Equal(t, 1, p.diskOutstanding)
+
+	// The fatal error persists, but genuine work must still release both permits.
+	err = e.consumePipelineDisk(storageWorkCompletion{token: genuine, permit: b}, true, nil)
+	require.ErrorIs(t, err, errInvalidStorageWork)
+	require.Equal(t, uint64(2), p.diskReceived)
+	require.Equal(t, uint64(1), p.diskRetired)
+	require.Zero(t, p.diskOutstanding)
+	_, items := budget.usage()
+	require.Zero(t, items)
+}
+
+func TestAsyncWALOwnerPrefersReadThenConsumesCompletion(t *testing.T) {
+	p := &engineStoragePipeline{started: true, diskOutstanding: 1, persist: &nativeRaftStorage{mvccJournal: &mvccWALJournal{}}}
+	e := &Engine{storagePipeline: p, readCh: make(chan readRequest, 1)}
+	task := &pipelineTask{}
+	p.issueDiskTask(task)
+	disk := make(chan storageWorkCompletion, 1)
+	disk <- storageWorkCompletion{token: task}
+	streams := pipelineCompletionStreams{disk: disk}
+	// Both events are ready. A follower answers immediately without a RawNode.
+	done := make(chan readResult, 1)
+	e.readCh <- readRequest{ctx: t.Context(), done: done}
+	require.NoError(t, e.selectPipelineEvent(nil, &streams))
+	require.True(t, p.readPreferred)
+	require.Len(t, done, 1)
+	require.ErrorIs(t, (<-done).err, errNotLeader)
+	require.Len(t, disk, 1)
+	require.NoError(t, e.selectPipelineEvent(nil, &streams))
+	require.False(t, p.readPreferred)
+	require.Empty(t, disk)
+	require.Zero(t, p.diskOutstanding)
+	require.Equal(t, uint64(1), p.diskRetired)
+}
+
 func TestAsyncWALFailedCompletionHoldsFence(t *testing.T) {
 	p := &engineStoragePipeline{diskIssued: 2, diskReceived: 1, diskRetired: 1, diskOutstanding: 1}
 	task := &pipelineTask{diskOwner: p, diskSequence: 2}
