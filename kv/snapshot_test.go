@@ -53,6 +53,13 @@ func writeV2Header(t *testing.T, w *bytes.Buffer, ceiling, cutover uint64, plen 
 	}
 }
 
+func newSnapshotTestStore(t *testing.T) store3.MVCCStore {
+	t.Helper()
+	st := store3.NewMVCCStore()
+	t.Cleanup(func() { assert.NoError(t, st.Close()) })
+	return st
+}
+
 func writeAndCloseSnapshot(t *testing.T, snap store3.Snapshot) *bytes.Buffer {
 	t.Helper()
 	require.NotNil(t, snap)
@@ -68,8 +75,7 @@ func writeAndCloseSnapshot(t *testing.T, snap store3.Snapshot) *bytes.Buffer {
 func TestSnapshot(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	source := store3.NewMVCCStore()
-	t.Cleanup(func() { assert.NoError(t, source.Close()) })
+	source := newSnapshotTestStore(t)
 	fsm := NewKvFSMWithHLC(source, NewHLC())
 	key, want := []byte("hoge"), []byte("fuga")
 
@@ -86,8 +92,7 @@ func TestSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	buf := writeAndCloseSnapshot(t, snapshot)
 
-	target := store3.NewMVCCStore()
-	t.Cleanup(func() { assert.NoError(t, target.Close()) })
+	target := newSnapshotTestStore(t)
 	restored := NewKvFSMWithHLC(target, NewHLC())
 	require.NoError(t, restored.Restore(buf))
 	v, err = target.GetAt(ctx, key, ^uint64(0))
@@ -163,8 +168,7 @@ func (s *legacySnapshotReceiver) Restore(r io.Reader) error {
 
 func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 	t.Parallel()
-	st := &legacySnapshotReceiver{MVCCStore: store3.NewMVCCStore()}
-	t.Cleanup(func() { assert.NoError(t, st.Close()) })
+	st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t)}
 	hlc := NewHLC()
 	fsm := NewKvFSMWithHLC(st, hlc)
 
@@ -178,14 +182,12 @@ func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 func TestFSMSnapshotRestoreEmptyLegacy(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	source := store3.NewMVCCStore()
-	t.Cleanup(func() { assert.NoError(t, source.Close()) })
+	source := newSnapshotTestStore(t)
 	snap, err := source.Snapshot()
 	require.NoError(t, err)
 	raw := writeAndCloseSnapshot(t, snap)
 
-	target := store3.NewMVCCStore()
-	t.Cleanup(func() { assert.NoError(t, target.Close()) })
+	target := newSnapshotTestStore(t)
 	key := []byte("before-restore")
 	require.NoError(t, target.PutAt(ctx, key, []byte("old"), 10, 0))
 	before, err := target.GetAt(ctx, key, ^uint64(0))
