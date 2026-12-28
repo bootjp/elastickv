@@ -27,7 +27,10 @@
   - `cd jepsen/redis && HOME=$(pwd)/../tmp-home LEIN_HOME=$(pwd)/../.lein LEIN_JVM_OPTS="-Duser.home=$(pwd)/../tmp-home" /tmp/lein test`
 
 ## Commit & Pull Request Guidelines
-- Messages: short imperative summary (e.g., “Add HLC TTL handling”). Include scope when helpful (`store:`, `adapter:`).
+- Use [Commit With Why](https://github.com/bootjp/commit-with-why) for authorized commits. The [commit-with-why skill](https://github.com/bootjp/commit-with-why/blob/cf273881840d5ee3ddb501602867ccd93c9a0e71/skills/commit-with-why/SKILL.md) describes the prompts.
+- Review `git diff --cached` and run `git commit-with-why --provider=manual --signoff` to keep the staged diff local.
+- Explain the problem or constraint in a short imperative subject, for example `store: prevent expired keys from reappearing after restart`. Ground the reason in the task, a test or the design.
+- Before confirming, check the paths, reason and [required DCO sign-off](CONTRIBUTING.md#developer-certificate-of-origin). After committing, verify that the trailer matches the author with `git show -s --format=full HEAD`.
 - Pull requests: describe behavior change, risk, and test evidence (`go test`, lint, Jepsen). Add repro steps for bug fixes.
 
 ## Security & Configuration Tips

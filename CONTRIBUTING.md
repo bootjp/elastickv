@@ -110,7 +110,31 @@ read-only proxy. No tokens belong in the committed `.npmrc` or Docker layers.
 
 ## Commits
 
-Short imperative summary with an optional scope prefix matching the touched area (`store:`, `adapter:`, `kv:`, `docs:`, …).
+Write a short imperative subject that explains the problem the change solves.
+An optional scope such as `store:`, `adapter:`, `kv:` or `docs:` helps readers
+find related commits. For example, the subject
+`store: prevent expired keys from reappearing after restart` tells a future
+maintainer which behavior to protect.
+
+We recommend [Commit With Why](https://github.com/bootjp/commit-with-why).
+Read the [DCO requirements](#developer-certificate-of-origin) before signing
+off. Stage only the intended changes, then preview and commit in manual mode
+to keep the diff and the reason local.
+
+```sh
+git diff --cached
+git commit-with-why --provider=manual --signoff --dry-run
+git commit-with-why --provider=manual --signoff
+git show -s --format=full HEAD
+```
+
+Enter the same reason in both runs. Check the proposed message and make
+sure the sign-off matches the author before confirming. To enable sign-off
+by default for this repository, run
+`git config --local commit-with-why.signoff true`. If
+`git commit-with-why -h` does not list `-signoff`,
+[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/cf273881840d5ee3ddb501602867ccd93c9a0e71/README.md#build-from-source)
+or use the Git command below.
 
 ### Developer Certificate of Origin
 
@@ -123,7 +147,7 @@ Existing commits already on the target branch are outside the check.
 Read the DCO before signing off. Configure your own Git identity, then use:
 
 ```bash
-git commit --signoff -m "store: handle expired values"
+git commit --signoff -m "store: prevent expired keys from reappearing after restart"
 ```
 
 Git adds a trailer using your committer identity:

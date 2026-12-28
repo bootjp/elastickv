@@ -560,6 +560,26 @@ lookup and compaction proofs. The toolchain version is pinned in
 reads on a single key with 4,096 versions, run
 `go test ./store -run '^$' -bench BenchmarkMemoryMVCCHistory -benchmem`.
 
+### Commit messages and DCO sign-off
+
+**Sign off every commit you contribute.** Read the
+[Developer Certificate of Origin](DCO) first. Each commit needs a
+`Signed-off-by` trailer matching the author's name and email. A GPG or SSH
+signature alone does not satisfy this requirement.
+
+We recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
+to record why the change matters. After staging the intended changes, run
+the following command and check the proposed reason and sign-off.
+
+```sh
+git commit-with-why --provider=manual --signoff
+```
+
+Use a short imperative subject such as
+`store: prevent expired keys from reappearing after restart`.
+You can also use `git commit --signoff`. See the
+[commit guidelines](CONTRIBUTING.md#commits) for setup, previews and repairs.
+
 ### Linux load ramp and Split checks
 
 The [RawKV load tool](cmd/loadtest/README.md) generates paced, bounded read/write
