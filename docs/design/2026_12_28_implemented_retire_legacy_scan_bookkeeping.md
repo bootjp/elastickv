@@ -1,6 +1,6 @@
 # Retire obsolete bookkeeping from Pebble scans
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -8,15 +8,15 @@ Date: 2026-12-28
 
 Commit 486425160 made Pebble storage and recovery require MVCC v2.
 It removed the legacy page scanner and the recovery path that tracked
-overlapping physical prefixes. Only a unit test still calls
-`forwardScanPrefixes.visited`. The V4 lock scanner still supplies a
-budget for the removed version probes, but no scanner reads it.
+overlapping physical prefixes. Only a unit test still called
+`forwardScanPrefixes.visited`. The V4 lock scanner still supplied a
+budget for the removed version probes, but no scanner read it.
 
 In the current format all versions of a logical key form one ordered
 range. The MemComparable scanner seeks past that range after examining
 a candidate. For a reverse scan it starts at the last entry and uses
 `SeekGE` to find the visible version before seeking the preceding key.
-The step function returned by `scanIteration` has no consumer.
+The step function returned by `scanIteration` had no consumer.
 
 ## Changes
 
@@ -37,8 +37,9 @@ to check that resuming includes the immediate extension. Multiple versions
 of a live lock must yield its latest value once. The final page must end
 at the lock namespace boundary.
 
-Confirm the test detects a cursor derived only from visible rows and
-a cursor that skips extensions. Run the store tests and the V4 drain and
-prepare evidence tests with the race detector. Compare both directions
-of `BenchmarkPebblePublicScanFormats` before and after the change. Check
-lint and run the Jepsen suite.
+The new test caught both cursor errors that the old prefix test missed
+in temporary Go overlays. One advanced only on visible rows. The other
+skipped extensions. The store suite and selected V4 drain and prepare
+evidence tests passed under `-race`. Median allocations and bytes per
+operation were unchanged in both directions of
+`BenchmarkPebblePublicScanFormats`. Lint and the Jepsen suite passed.
