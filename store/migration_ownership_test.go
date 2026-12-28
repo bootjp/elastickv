@@ -101,24 +101,20 @@ func TestMigrationOwnershipSnapshotRestoreAndReopen(t *testing.T) {
 
 func TestMigrationOwnershipNativeSnapshots(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false} {
-		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			source, err := NewPebbleStore(t.TempDir())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, source.Close()) })
-			state := ownershipFixture(t, source)
-			require.NoError(t, ownershipStore(t, source).ClearMigrationStateWithOwnership(t.Context(), state, 9))
-			snapshot, err := source.Snapshot()
-			require.NoError(t, err)
-			raw := snapshotBytes(t, snapshot)
-			require.NoError(t, snapshot.Close())
-			target, err := NewPebbleStore(t.TempDir())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, target.Close()) })
-			require.NoError(t, target.Restore(bytes.NewReader(raw)))
-			assertOwnershipCleared(t, target)
-		})
-	}
+	source, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	state := ownershipFixture(t, source)
+	require.NoError(t, ownershipStore(t, source).ClearMigrationStateWithOwnership(t.Context(), state, 9))
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	raw := snapshotBytes(t, snapshot)
+	require.NoError(t, snapshot.Close())
+	target, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, target.Close()) })
+	require.NoError(t, target.Restore(bytes.NewReader(raw)))
+	assertOwnershipCleared(t, target)
 }
 
 func TestMigrationOwnershipFailedBatchKeepsGuardAndAppliedIndex(t *testing.T) {

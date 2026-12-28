@@ -23,6 +23,7 @@ func restartOriginStore(t *testing.T, format string) store.MVCCStore {
 	if format == "mvcc" {
 		return store.NewMVCCStore()
 	}
+	require.Contains(t, []string{"native", "external-native"}, format, "unsupported restart fixture")
 	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })

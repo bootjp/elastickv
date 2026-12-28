@@ -45,13 +45,6 @@ func (f *nativeSnapshotKVFSM) Restore(reader io.Reader) error {
 }
 
 func TestEnginePipelineThreeVoterRealKVSnapshotRecovery(t *testing.T) {
-	for _, format := range []string{"native"} {
-		t.Run(format, func(t *testing.T) { testPipelineRealKVSnapshotRecovery(t, format == "sst") })
-	}
-}
-
-func testPipelineRealKVSnapshotRecovery(t *testing.T, sst bool) {
-	t.Helper()
 	stores := make([]store.MVCCStore, 3)
 	machines := make([]pipelineNativeConfigurationStateMachine, 3)
 	for i := range stores {
