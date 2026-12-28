@@ -45,5 +45,7 @@ the provider's quotation against the staged text when available.
   from an existing commit, cancel at the final prompt. The documented
   command sequence must return nonzero, keep HEAD and the staged content
   unchanged and omit the previous commit. Repeat with a rejecting hook.
-- Confirm a commit and check the new HEAD for the intended paths, the
-  reviewed reason and one sign-off matching the author.
+- Partially stage a tracked file. Exercise both the tool and the native
+  Git fallback. Check that the new commit matches the saved index tree,
+  the other edit remains unstaged, and the reviewed subject and one
+  author-matching sign-off appear in the new commit.

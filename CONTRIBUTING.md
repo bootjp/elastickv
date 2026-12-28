@@ -154,21 +154,26 @@ git commit-with-why --provider=codex --signoff --dry-run
 
 Check the quote against the staged document. If the design was committed
 earlier, use it to supply the reason when prompted. Each run can produce
-a different suggestion. When ready to commit, check the final subject
-and sign-off again before confirming.
+a different suggestion. Use a worktree with the intended changes already
+staged. Keep the branch and index stable until the command finishes.
+Check the final subject and sign-off again before confirming.
 
 ```sh
 before=$(git rev-parse --verify HEAD) &&
+staged=$(git write-tree) &&
 git commit-with-why --provider=codex --signoff &&
 after=$(git rev-parse --verify HEAD) &&
 test "$before" != "$after" &&
+test "$staged" = "$(git rev-parse --verify "${after}^{tree}")" &&
 git show --format=full --name-status "$after"
 ```
 
 Canceling can return success without creating a commit. The check above
-shows the commit only if HEAD changed. Verify the paths, subject and
-sign-off against the author. If the command stops, check `git status`
-and any hook output before retrying.
+shows the commit only if HEAD changed and the committed tree matches
+the original index. Verify the paths, subject and author-matching sign-off.
+If the sequence stops, inspect `git status`, `git log -1` and any hook
+output before retrying. A hook may have changed the contents before Git
+created the commit.
 
 To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
