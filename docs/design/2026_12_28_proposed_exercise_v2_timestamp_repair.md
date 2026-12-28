@@ -1,0 +1,32 @@
+# Exercise v2 commit timestamp repair on reopen
+
+Status: Proposed
+Author: bootjp
+Date: 2026-12-28
+
+## Problem
+
+Three Pebble restart tests write an old timestamp to the untagged
+`_meta_last_commit_ts` key. The v2 store reads a different physical key.
+The live marker therefore remains current and all three tests can pass
+without the repair path in `findMaxCommitTS`. The registry cases also
+decode metadata as if it were an ordinary version in the retired layout.
+
+## Scope
+
+- Keep the three scenarios and their existing conflict, value and scan
+  assertions. Share setup and use the active store's tagged metadata key.
+- Prove that the stored timestamp is current before injection, stale
+  after the synced write, and repaired on disk as well as in memory on
+  reopen. A second automatic repair must not conceal a missing write.
+- Keep a real writer registry row in the two registry cases. Check its
+  bytes after restart as well as visibility of the user data.
+- Restrict changes to tests. Preserve the storage layout, recovery
+  algorithm and timestamp rules described in the
+  [MVCC key design](2026_12_11_proposed_memcomparable_mvcc_keys.md).
+
+## Validation
+
+Use temporary overlays to simulate trusting stale metadata and returning
+a corrected timestamp without persisting it. Compare all three tests before
+and after the fix. Run the store race tests and linter.
