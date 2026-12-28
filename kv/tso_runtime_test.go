@@ -440,3 +440,19 @@ func (a *runtimeTSOAllocator) PhaseDActive() bool                               
 func (a *runtimeTSOAllocator) PhaseDRequired() bool                                   { return a.state.PhaseDActive() }
 func (a *runtimeTSOAllocator) IsLeader() bool                                         { return true }
 func (a *runtimeTSOAllocator) RunLeaseRenewal(ctx context.Context)                    { <-ctx.Done() }
+
+func TestDynamicTimestampAllocatorReplacesCapabilities(t *testing.T) {
+	a := &phaseDTestAllocator{phaseDActive: true, phaseDRequired: true}
+	d := NewDynamicTimestampAllocator(a)
+	require.True(t, d.PhaseDActive())
+	a.phaseDActive = false
+	require.False(t, d.PhaseDActive())
+	require.True(t, d.PhaseDRequired())
+	d.store(struct{ TimestampAllocator }{a})
+	require.False(t, d.PhaseDRequired())
+	require.ErrorIs(t, d.ValidateDurableTimestamp(t.Context(), 1), ErrTSOProtocolUnsupported)
+	d.store(nil)
+	require.ErrorIs(t, d.ValidateDurableTimestamp(t.Context(), 1), ErrTSOAllocatorRequired)
+	d.store(a)
+	require.True(t, d.PhaseDRequired())
+}
