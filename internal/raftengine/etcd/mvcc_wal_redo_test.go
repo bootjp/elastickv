@@ -671,7 +671,32 @@ func BenchmarkMVCCWALHardStateOnly(b *testing.B) {
 	}
 }
 
-func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeRaftStorage) {
+func BenchmarkMVCCWALSaveReadback42MiB(b *testing.B) {
+	const entrySize = 4 << 10
+	body := bytes.Repeat([]byte{'a'}, entrySize)
+	history := make([]*raftpb.Entry, (42<<20)/entrySize)
+	for i := range history {
+		history[i] = &raftpb.Entry{Term: proto.Uint64(1), Index: proto.Uint64(uint64(i) + 4), Data: body}
+	}
+	j, storage := benchmarkMVCCWALSnapshot(b, 64, history...)
+	before := j.current.Boundary
+	state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(before.Last)}
+	p, err := j.prepare(b.Context(), state, nil)
+	require.NoError(b, err)
+	require.NoError(b, storage.Storage.Save(state, nil))
+	require.NoError(b, storage.Sync())
+	walDir := filepath.Join(j.dir, walDirName)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(history)) * entrySize)
+	for b.Loop() {
+		observed, _, err := j.readSynchronizedPreparation(b.Context(), walDir, p)
+		if err != nil || observed.boundary.logical() != p.After {
+			b.Fatalf("synchronized WAL differs from the preparation: %v", err)
+		}
+	}
+}
+
+func benchmarkMVCCWALSnapshot(b *testing.B, size int, history ...*raftpb.Entry) (*mvccWALJournal, *nativeRaftStorage) {
 	b.Helper()
 	dir := b.TempDir()
 	snapDir := filepath.Join(dir, snapDirName)
@@ -685,7 +710,9 @@ func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeR
 		testMVCCWALEntry(2, 1, "committed suffix"),
 		testMVCCWALEntry(3, 1, "uncommitted suffix"),
 	}
-	require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(2)}, entries))
+	entries = append(entries, history...)
+	commit := uint64(len(entries) - 1)
+	require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(commit)}, entries))
 	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: bytes.Repeat([]byte{1}, size)}, filepath.Join(dir, fsmSnapDirName), 1)
 	require.NoError(b, err)
 	require.NoError(b, storage.SaveSnap(&raftpb.Snapshot{

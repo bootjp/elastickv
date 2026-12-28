@@ -272,6 +272,7 @@ func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback) (*bas
 	if readback != nil {
 		// Save readback authenticates the prefix via the physical witness.
 		image.entrySequence, image.entryDigests = nil, nil
+		image.decodeEntry = decodeMVCCWALSaveEntry
 	}
 	image.segmentWitness = sha256.New()
 	_, _ = image.segmentWitness.Write([]byte("elastickv/mvcc/wal-physical/v1\x00"))
