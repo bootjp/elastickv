@@ -341,6 +341,21 @@ type ReverseKeyRowScanner interface {
 	ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error)
 }
 
+// PhysicalLimitScanner supports scans in both directions with separate
+// budgets for visible rows and physical work. The boolean is true if
+// the physical limit was reached or a remote scan cannot enforce it.
+type PhysicalLimitScanner interface {
+	ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error)
+	ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error)
+}
+
+// AsPhysicalLimitScanner checks both directions on the supplied store.
+// The caller decides how to handle stores without that capability.
+func AsPhysicalLimitScanner(st MVCCStore) (PhysicalLimitScanner, bool) {
+	scanner, ok := st.(PhysicalLimitScanner)
+	return scanner, ok
+}
+
 // VersionedValueReader reads a live record and its commit timestamp together.
 type VersionedValueReader interface {
 	GetVersionAt(ctx context.Context, key []byte, ts uint64) (VersionedValue, error)

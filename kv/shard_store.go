@@ -1724,7 +1724,7 @@ func (s *ShardStore) AllowExactScanFallbackAfterPhysicalLimit(ctx context.Contex
 	if g == nil {
 		return false
 	}
-	if _, ok := g.Store.(physicalLimitedStore); !ok {
+	if _, ok := store.AsPhysicalLimitScanner(g.Store); !ok {
 		return false
 	}
 	engine := engineForGroup(g)
@@ -3649,11 +3649,6 @@ func (s *ShardStore) scanRouteAtForwardProxyPage(
 	}, nil
 }
 
-type physicalLimitedStore interface {
-	ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
-	ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
-}
-
 func (s *ShardStore) scanRouteAtDirectionPhysicalLimit(
 	ctx context.Context,
 	route distribution.Route,
@@ -3748,7 +3743,7 @@ func scanLocalPhysicalLimit(
 	ts uint64,
 	reverse bool,
 ) ([]*store.KVPair, bool, error) {
-	scanner, ok := st.(physicalLimitedStore)
+	scanner, ok := store.AsPhysicalLimitScanner(st)
 	if !ok {
 		if reverse {
 			kvs, err := st.ReverseScanAt(ctx, start, end, visibleLimit, ts)
@@ -3762,7 +3757,7 @@ func scanLocalPhysicalLimit(
 
 func scanPhysicalLimitLocal(
 	ctx context.Context,
-	scanner physicalLimitedStore,
+	scanner store.PhysicalLimitScanner,
 	start []byte,
 	end []byte,
 	visibleLimit int,

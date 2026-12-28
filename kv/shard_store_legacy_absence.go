@@ -110,7 +110,7 @@ func legacyPhysicalRowsAbsent(ctx context.Context, st store.MVCCStore, start, en
 	if len(start) == 0 || len(end) == 0 || bytes.Compare(start, end) >= 0 {
 		return false
 	}
-	scanner, ok := st.(physicalLimitedStore)
+	scanner, ok := store.AsPhysicalLimitScanner(st)
 	if !ok {
 		return false
 	}
@@ -128,7 +128,7 @@ func legacyCommittedRowsAbsent(ctx context.Context, st store.MVCCStore, start, e
 	return err == nil && result.Done && len(result.Versions) == 0
 }
 
-func legacyTxnRowsAbsent(ctx context.Context, scanner physicalLimitedStore, start, end []byte, ts uint64) bool {
+func legacyTxnRowsAbsent(ctx context.Context, scanner store.PhysicalLimitScanner, start, end []byte, ts uint64) bool {
 	rows, limited, err := scanner.ScanAtPhysicalLimit(ctx, start, end, 1, legacyAbsenceTxnBudget, ts)
 	return err == nil && !limited && len(rows) == 0
 }
