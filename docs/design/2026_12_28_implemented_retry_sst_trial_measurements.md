@@ -1,10 +1,10 @@
 # Retry incomplete SST measurements during transaction GC tests
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 After compaction Pebble can unlink an obsolete SST between directory listing
 and file inspection. This happened in [a transaction GC trial](https://github.com/bootjp/elastickv/actions/runs/52192712984/job/161395968891).
@@ -22,7 +22,7 @@ attempt outside the retry mechanism.
 
 ## Verification
 
-Inject a missing SST during the reopened walk in a temporary test overlay.
-A one-time error must allow a fresh sample, while persistent errors must
-still fail the test. Repeat the compaction and reopen trial under the race
-detector and run the other disk measurement tests.
+A missing SST on the first reopened walk of each trial was retried and
+the test passed. Persistent failures still failed at the five-second
+deadline. Ten compaction and reopen runs passed under the race detector,
+as did all six related store tests.
