@@ -106,18 +106,13 @@ func (s *pebbleStore) restoreMemComparableNative(r io.Reader, ts uint64, validat
 	return s.swapInTempDBWithMetadata(source, nil, commit)
 }
 
-func (s *pebbleStore) validateMemComparableSnapshotSource(db pebble.Reader, commit *snapshotRestoreCommit) (MVCCActivation, error) {
+func (s *pebbleStore) validateMemComparableSnapshotSource(db pebble.Reader, commit *snapshotRestoreCommit) error {
 	view := pebbleStore{keys: pebbleMemComparableKeys, cipher: s.cipher}
 	activation, present, err := view.readMVCCActivation(db)
-	if err != nil {
-		return activation, err
+	if err != nil || !present {
+		return err
 	}
-	if present {
-		if err := s.validateIncomingSnapshotActivation(db, activation, commit); err != nil {
-			return activation, err
-		}
-	}
-	return activation, nil
+	return s.validateIncomingSnapshotActivation(db, activation, commit)
 }
 
 func (s *pebbleStore) validateIncomingSnapshotActivation(db pebble.Reader, activation MVCCActivation, commit *snapshotRestoreCommit) error {
@@ -208,7 +203,7 @@ func (s *pebbleStore) restoreMemComparableSnapshotRows(r io.Reader, db *pebble.D
 			return finishMemComparableSnapshot(r, sum.Sum(nil), batch)
 		}
 		raw := keyBuf[:kLen]
-		legacy, err := validateMemComparableSnapshotKey(previous, raw)
+		normalized, err := validateMemComparableSnapshotKey(previous, raw)
 		if err != nil {
 			return err
 		}
@@ -221,26 +216,28 @@ func (s *pebbleStore) restoreMemComparableSnapshotRows(r io.Reader, db *pebble.D
 			return errors.WithStack(err)
 		}
 		value = pebbleMemComparableKeys.snapshotRetentionValue(raw, value)
-		raw, value, err = s.prepareMemComparableSnapshotRow(raw, legacy, value, metadataOnly)
-		if err != nil {
+		if err := s.validateMemComparableSnapshotRow(raw, normalized, value, metadataOnly); err != nil {
 			return err
 		}
-		if err := stageTranslatedSnapshotRow(db, &batch, raw, value); err != nil {
+		if err := stageMemComparableSnapshotRow(db, &batch, raw, value); err != nil {
 			return err
 		}
 	}
 }
 
-func (s *pebbleStore) prepareMemComparableSnapshotRow(raw, legacy, value []byte, metadataOnly bool) ([]byte, []byte, error) {
-	if !metadataOnly {
-		return s.convertMemComparableSnapshotRow(raw, legacy, value)
+func (s *pebbleStore) validateMemComparableSnapshotRow(raw, normalized, value []byte, metadataOnly bool) error {
+	if !metadataOnly && s.cipher == nil {
+		return validateCleartextMigrationRow(normalized, value, pebbleMemComparableKeys.isMeta(raw))
 	}
-	if hasMVCCEnvelope(legacy) {
-		if _, err := decodeValue(value); err != nil {
-			return nil, nil, err
-		}
+	if !hasMVCCEnvelope(normalized) {
+		return nil
 	}
-	return raw, value, nil
+	// Metadata inspection checks the envelope without requiring a storage key.
+	row, err := decodeValue(value)
+	if err != nil || metadataOnly {
+		return err
+	}
+	return s.authenticateForKey(raw, row, row.Value)
 }
 
 func (s *pebbleStore) validateExternalMemComparableMetadata(dir string) (retErr error) {
@@ -269,28 +266,11 @@ func validateMemComparableSnapshotKey(previous, raw []byte) ([]byte, error) {
 	if len(previous) != 0 && bytes.Compare(previous, raw) >= 0 {
 		return nil, errors.New("MemComparable snapshot keys are out of order or repeated")
 	}
-	legacy, err := normalizedMVCCKey(raw)
-	if err != nil || len(legacy) > maxPebbleEncodedKeySize {
+	normalized, err := normalizedMVCCKey(raw)
+	if err != nil || len(normalized) > maxPebbleEncodedKeySize {
 		return nil, errors.WithStack(errors.Newf("invalid MemComparable snapshot key of length %d", len(raw)))
 	}
-	return legacy, nil
-}
-
-func (s *pebbleStore) convertMemComparableSnapshotRow(raw, legacy, value []byte) ([]byte, []byte, error) {
-	if s.cipher == nil {
-		if err := validateCleartextMigrationRow(legacy, value, pebbleMemComparableKeys.isMeta(raw)); err != nil {
-			return nil, nil, err
-		}
-	} else if hasMVCCEnvelope(legacy) {
-		row, err := decodeValue(value)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := s.authenticateForKey(raw, row, row.Value); err != nil {
-			return nil, nil, err
-		}
-	}
-	return raw, value, nil
+	return normalized, nil
 }
 
 func verifyMemComparableSnapshotFooter(r io.Reader, expected []byte) error {
@@ -308,7 +288,7 @@ func verifyMemComparableSnapshotFooter(r io.Reader, expected []byte) error {
 	return nil
 }
 
-func stageTranslatedSnapshotRow(db *pebble.DB, batch **pebble.Batch, key, value []byte) error {
+func stageMemComparableSnapshotRow(db *pebble.DB, batch **pebble.Batch, key, value []byte) error {
 	if err := flushSnapshotBatchIfNeeded(db, batch, len(key), len(value)); err != nil {
 		*batch = nil // A failed flush already closed this batch.
 		return err
@@ -330,6 +310,6 @@ func (s *pebbleStore) validateSnapshotActivationAt(source string, commit *snapsh
 	if err != nil {
 		return err
 	}
-	_, check := s.validateMemComparableSnapshotSource(db, commit)
+	check := s.validateMemComparableSnapshotSource(db, commit)
 	return errors.Join(check, db.Close())
 }
