@@ -99,13 +99,17 @@ func TestParsedProxyCommandGetKeysAndFlagsTypes(t *testing.T) {
 
 func TestParsedProxyTransactionKeepsElementTypes(t *testing.T) {
 	t.Parallel()
-	w := &mockRespWriter{}
-	queue := [][][]byte{
-		{[]byte("SET"), []byte("k"), []byte("OK")},
-		{[]byte("GET"), []byte("k")},
+	// "OK" distinguishes the RESP types. A different value also checks
+	// that each queued command receives its own result.
+	for _, value := range []string{"OK", "txn-val"} {
+		w := &mockRespWriter{}
+		queue := [][][]byte{
+			{[]byte("SET"), []byte("k"), []byte(value)},
+			{[]byte("GET"), []byte("k")},
+		}
+		writeTxnResponse(w, queue, []any{"OK", value}, nil)
+		require.Equal(t, []any{2, "STR:OK", "BULKSTR:" + value}, w.writes)
 	}
-	writeTxnResponse(w, queue, []any{"OK", "OK"}, nil)
-	require.Equal(t, []any{2, "STR:OK", "BULKSTR:OK"}, w.writes)
 }
 
 func TestParsedProxyTransactionPingTypes(t *testing.T) {
