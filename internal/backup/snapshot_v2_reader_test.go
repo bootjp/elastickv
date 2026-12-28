@@ -4,40 +4,48 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/require"
 )
 
-func v2SnapshotFixture(t *testing.T) []byte {
+func v2SnapshotFixture(t *testing.T, lastCommitTS uint64, rows ...encodedKV) []byte {
 	t.Helper()
-	var stream bytes.Buffer
-	stream.WriteString(PebbleSnapshotV2Magic)
 	var body bytes.Buffer
-	mustBinaryWrite(t, &body, uint64(7))
-	meta := append([]byte{0}, []byte("_meta_last_commit_ts")...)
-	mustBinaryWrite(t, &body, uint64(len(meta)))
-	body.Write(meta)
-	mustBinaryWrite(t, &body, uint64(8))
-	mustBinaryWrite(t, &body, uint64(7))
-	key := memcomparable.AppendSegment([]byte{1}, []byte("a\x00b"))
-	key = binary.BigEndian.AppendUint64(key, ^uint64(7))
-	mustBinaryWrite(t, &body, uint64(len(key)))
-	body.Write(key)
-	value := append(make([]byte, snapshotValueHeaderSize), []byte("value")...)
-	mustBinaryWrite(t, &body, uint64(len(value)))
-	body.Write(value)
+	mustBinaryWrite(t, &body, lastCommitTS)
+	for _, row := range rows {
+		mustBinaryWrite(t, &body, uint64(len(row.key)))
+		body.Write(row.key)
+		mustBinaryWrite(t, &body, uint64(len(row.val)))
+		body.Write(row.val)
+	}
 	mustBinaryWrite(t, &body, uint64(0))
-	stream.Write(body.Bytes())
 	digest := sha256.Sum256(body.Bytes())
-	stream.Write(digest[:])
-	return stream.Bytes()
+	stream := append([]byte(PebbleSnapshotV2Magic), body.Bytes()...)
+	return append(stream, digest[:]...)
+}
+
+func v2MetadataRow(name string, value []byte) encodedKV {
+	return encodedKV{key: append([]byte{0}, name...), val: value}
+}
+
+func v2VersionRow(userKey string, commitTS uint64, value []byte) encodedKV {
+	key := memcomparable.AppendSegment([]byte{1}, []byte(userKey))
+	return encodedKV{
+		key: binary.BigEndian.AppendUint64(key, ^commitTS),
+		val: append(make([]byte, snapshotValueHeaderSize), value...),
+	}
 }
 
 func TestReadSnapshotV2WithFramingAndChecksum(t *testing.T) {
 	t.Parallel()
-	stream := v2SnapshotFixture(t)
+	stream := v2SnapshotFixture(t, 7,
+		v2MetadataRow("_meta_last_commit_ts", binary.LittleEndian.AppendUint64(nil, 7)),
+		v2VersionRow("a\x00b", 7, []byte("value")),
+	)
 	for _, tc := range []struct {
 		name  string
 		input []byte
@@ -79,32 +87,67 @@ func assertV2SnapshotChecksumFailures(t *testing.T, stream []byte) {
 
 func TestV2PrefixKeysFlowThroughLogicalBackup(t *testing.T) {
 	t.Parallel()
-	var body bytes.Buffer
-	mustBinaryWrite(t, &body, uint64(3))
-	for _, row := range []struct {
-		key string
-		ts  uint64
-	}{
-		{"a", 3}, {"a", 1}, {"ab", 2},
-	} {
-		key := memcomparable.AppendSegment([]byte{1}, []byte(row.key))
-		key = binary.BigEndian.AppendUint64(key, ^row.ts)
-		mustBinaryWrite(t, &body, uint64(len(key)))
-		body.Write(key)
-		value := append(make([]byte, snapshotValueHeaderSize), []byte("v")...)
-		mustBinaryWrite(t, &body, uint64(len(value)))
-		body.Write(value)
-	}
-	mustBinaryWrite(t, &body, uint64(0))
-	digest := sha256.Sum256(body.Bytes())
-	stream := append(append([]byte(PebbleSnapshotV2Magic), body.Bytes()...), digest[:]...)
-	_, err := DecodeSnapshot(bytes.NewReader(stream), DecodeOptions{
-		OutRoot: t.TempDir(), Adapters: AdapterSet{Redis: true},
+	// The inverted timestamp of "a" must not sort it after "ab".
+	// Include real transaction history so the audit has records to count.
+	rollback := string(binary.BigEndian.AppendUint64([]byte("!txn|rb|primary"), 1))
+	stream := v2SnapshotFixture(t, 7,
+		v2VersionRow(RedisStringPrefix+"a", 7, encodeNewStringValue(t, []byte("new"), 0)),
+		v2VersionRow(RedisStringPrefix+"a", 1, encodeNewStringValue(t, []byte("old"), 0)),
+		v2VersionRow(RedisStringPrefix+"ab", 2, encodeNewStringValue(t, []byte("neighbour"), 0)),
+		v2VersionRow(rollback, 6, []byte{1}),
+		v2VersionRow(rollback, 3, []byte{1}),
+	)
+	root := t.TempDir()
+	decoded, err := DecodeSnapshot(bytes.NewReader(stream), DecodeOptions{
+		OutRoot: root, Adapters: AdapterSet{Redis: true},
 	})
-	if err != nil {
-		t.Fatalf("decode logical v2 prefix keys: %v", err)
+	require.NoError(t, err)
+	require.Equal(t, DecodeCounters{Total: 5, Superseded: 2, Redis: 2, Internal: 1}, decoded.Counters)
+	dir := filepath.Join(root, "redis", "db_0", "strings")
+	require.Equal(t, []byte("new"), readBlob(t, filepath.Join(dir, "a.bin")))
+	require.Equal(t, []byte("neighbour"), readBlob(t, filepath.Join(dir, "ab.bin")))
+
+	report, err := AuditInternalRecordGC(bytes.NewReader(stream))
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), report.LastCommitTS)
+	for _, kind := range report.Kinds {
+		if kind.Kind == "rollback" {
+			require.Equal(t, uint64(1), kind.ObservedRecords)
+			require.Equal(t, uint64(1), kind.SupersededVersions)
+			return
+		}
 	}
-	if _, err := AuditInternalRecordGC(bytes.NewReader(stream)); err != nil {
-		t.Fatalf("audit v2 prefix keys: %v", err)
+	t.Fatal("missing rollback audit")
+}
+
+func TestV2SnapshotControlMetadata(t *testing.T) {
+	t.Parallel()
+	const marker = "!txn|meta|raft-control|mvcc-format/rebased-logical-rules"
+	canonical := append(make([]byte, snapshotValueHeaderSize), 1)
+	for _, tc := range []struct {
+		name    string
+		key     string
+		value   []byte
+		wantErr error
+	}{
+		{name: "rebased", key: marker, value: canonical},
+		{name: "malformed", key: marker, value: append(make([]byte, snapshotValueHeaderSize), 2), wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "protected", key: "!txn|meta|raft-control|P", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stream := v2SnapshotFixture(t, 7, v2MetadataRow(tc.key, tc.value), v2VersionRow("a", 7, []byte("value")))
+			var keys []string
+			_, _, err := ReadSnapshotFile(bytes.NewReader(stream), func(_ SnapshotHeader, entry SnapshotEntry) error {
+				keys = append(keys, string(entry.UserKey))
+				return nil
+			})
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr != nil {
+				require.Empty(t, keys)
+				return
+			}
+			require.Equal(t, []string{"a"}, keys)
+		})
 	}
 }
