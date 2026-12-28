@@ -444,26 +444,26 @@ func TestExportVersionsDoesNotTreatMigrationPrefixUserKeyAsMetadata(t *testing.T
 	})
 }
 
+func newMigrationRegistryStore(t *testing.T, dir string) (*pebbleStore, []byte, []byte) {
+	t.Helper()
+	st := openSSTSnapshotTestStore(t, dir)
+	registry, err := WriterRegistryFor(st)
+	require.NoError(t, err)
+	row := encryption.RegistryValue{
+		FullNodeID:          2,
+		FirstSeenLocalEpoch: 1,
+		LastSeenLocalEpoch:  1,
+	}
+	key := encryption.RegistryKey(1, encryption.NodeID16(row.FullNodeID))
+	value := encryption.EncodeRegistryValue(row)
+	require.NoError(t, registry.SetRegistryRow(key, value))
+	return st, key, value
+}
+
 func TestPebbleExportSkipsWriterRegistryRows(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-writer-registry-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	registry, err := WriterRegistryFor(st)
-	require.NoError(t, err)
-	require.NoError(t, registry.SetRegistryRow(
-		encryption.RegistryKey(1, 2),
-		encryption.EncodeRegistryValue(encryption.RegistryValue{
-			FullNodeID:          2,
-			FirstSeenLocalEpoch: 1,
-			LastSeenLocalEpoch:  1,
-		}),
-	))
+	st, _, _ := newMigrationRegistryStore(t, t.TempDir())
 	require.NoError(t, st.PutAt(ctx, []byte("user"), []byte("value"), 10, 0))
 
 	res, err := st.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 10})
@@ -475,24 +475,7 @@ func TestPebbleExportSkipsWriterRegistryRows(t *testing.T) {
 func TestPebbleExportSkipsWriterRegistryRowsWithoutUserVersions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-writer-registry-only-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	registry, err := WriterRegistryFor(st)
-	require.NoError(t, err)
-	require.NoError(t, registry.SetRegistryRow(
-		encryption.RegistryKey(1, 2),
-		encryption.EncodeRegistryValue(encryption.RegistryValue{
-			FullNodeID:          2,
-			FirstSeenLocalEpoch: 1,
-			LastSeenLocalEpoch:  1,
-		}),
-	))
-
+	st, _, _ := newMigrationRegistryStore(t, t.TempDir())
 	res, err := st.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 10})
 	require.NoError(t, err)
 	require.True(t, res.Done)
@@ -505,24 +488,7 @@ func TestPebbleExportSkipsWriterRegistryRowsWithoutUserVersions(t *testing.T) {
 func TestPebbleExportDoesNotDropWriterRegistryPrefixUserKey(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-writer-registry-user-key-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	registryKey := encryption.RegistryKey(1, 2)
-	registry, err := WriterRegistryFor(st)
-	require.NoError(t, err)
-	require.NoError(t, registry.SetRegistryRow(
-		registryKey,
-		encryption.EncodeRegistryValue(encryption.RegistryValue{
-			FullNodeID:          2,
-			FirstSeenLocalEpoch: 1,
-			LastSeenLocalEpoch:  1,
-		}),
-	))
+	st, registryKey, _ := newMigrationRegistryStore(t, t.TempDir())
 	require.NoError(t, st.PutAt(ctx, registryKey, []byte("user-value"), 10, 0))
 
 	res, err := st.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 10})
@@ -544,7 +510,7 @@ func TestPebbleRejectsMVCCKeyThatEncodesAsWriterRegistryRow(t *testing.T) {
 	rawRegistryKey := encryption.RegistryKey(1, 2)
 	userKey := bytes.Clone(rawRegistryKey[:len(rawRegistryKey)-timestampSize])
 	commitTS := ^binary.BigEndian.Uint64(rawRegistryKey[len(rawRegistryKey)-timestampSize:])
-	require.True(t, isPebbleWriterRegistryKey(encodeKey(userKey, commitTS)))
+	require.Equal(t, rawRegistryKey, encodeKey(userKey, commitTS))
 
 	require.ErrorIs(t, st.PutAt(ctx, userKey, []byte("value"), commitTS, 0), errMVCCMetadataKeyCollision)
 	_, err = st.ImportVersions(ctx, ImportVersionsOptions{
@@ -563,28 +529,10 @@ func TestPebbleRejectsMVCCKeyThatEncodesAsWriterRegistryRow(t *testing.T) {
 func TestPebbleWriterRegistryRowIsNotVisibleAsMVCCCollision(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir, err := os.MkdirTemp("", "migration-writer-registry-read-collision-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	st, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-
-	registryKey := encryption.RegistryKey(1, 2)
-	registry, err := WriterRegistryFor(st)
-	require.NoError(t, err)
-	require.NoError(t, registry.SetRegistryRow(
-		registryKey,
-		encryption.EncodeRegistryValue(encryption.RegistryValue{
-			FullNodeID:          2,
-			FirstSeenLocalEpoch: 1,
-			LastSeenLocalEpoch:  1,
-		}),
-	))
-
+	st, registryKey, _ := newMigrationRegistryStore(t, t.TempDir())
 	userKey := bytes.Clone(registryKey[:len(registryKey)-timestampSize])
 	commitTS := ^binary.BigEndian.Uint64(registryKey[len(registryKey)-timestampSize:])
-	_, err = st.GetAt(ctx, userKey, commitTS)
+	_, err := st.GetAt(ctx, userKey, commitTS)
 	require.ErrorIs(t, err, ErrKeyNotFound)
 	ok, err := st.CommittedVersionAt(ctx, userKey, commitTS)
 	require.NoError(t, err)
@@ -675,17 +623,87 @@ func TestPebbleExportExcludesOutOfRangeVersionsFromScanBudget(t *testing.T) {
 	}
 }
 
-func TestPebbleWriterRegistryKeyShapeRejectsOrdinaryRows(t *testing.T) {
+func TestProbeWriterRegistryRow(t *testing.T) {
 	t.Parallel()
-	registryKey := encryption.RegistryKey(1, 2)
-	require.True(t, isPebbleWriterRegistryKey(registryKey))
+	dir := t.TempDir()
+	st, key, value := newMigrationRegistryStore(t, dir)
+	require.NoError(t, st.Close())
 
-	ordinary := pebbleMemComparableKeys.point([]byte("ordinary"), 10)
-	require.False(t, isPebbleWriterRegistryKey(ordinary))
+	got, found, err := ProbeWriterRegistryRow(dir, key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, value, got)
 
-	malformed := bytes.Clone(registryKey)
-	malformed[len(encryption.WriterRegistryPrefix)+4] = '#'
-	require.False(t, isPebbleWriterRegistryKey(malformed))
+	got, found, err = ProbeWriterRegistryRow(dir, encryption.RegistryKey(1, 3))
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Nil(t, got)
+
+	badSeparator := bytes.Clone(key)
+	badSeparator[len(encryption.WriterRegistryPrefix)+4] = '#'
+	badPrefix := bytes.Clone(key)
+	badPrefix[0] ^= 1
+	for name, invalid := range map[string][]byte{
+		"ordinary MVCC row": pebbleMemComparableKeys.point([]byte("ordinary"), 10),
+		"other metadata":    metaLastCommitTSBytes,
+		"wrong separator":   badSeparator,
+		"wrong prefix":      badPrefix,
+		"short key":         key[:len(key)-1],
+		"long key":          append(bytes.Clone(key), 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, found, err := ProbeWriterRegistryRow(dir, invalid)
+			require.ErrorContains(t, err, "invalid writer registry key")
+			require.False(t, found)
+			require.Nil(t, got)
+		})
+	}
+}
+
+func TestPebbleRestoreValidatesWriterRegistryRow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		truncate  bool
+		wantErr   error
+		wantValue string
+		wantTS    uint64
+	}{
+		{name: "valid", wantValue: "incoming", wantTS: 11},
+		{name: "truncated", truncate: true, wantErr: encryption.ErrRegistryValueMalformed, wantValue: "original", wantTS: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			src, key, value := newMigrationRegistryStore(t, t.TempDir())
+			userKey := []byte("user")
+			require.NoError(t, src.PutAt(ctx, userKey, []byte("incoming"), 11, 0))
+			wantRow := value
+			if tc.truncate {
+				registry, err := WriterRegistryFor(src)
+				require.NoError(t, err)
+				require.NoError(t, registry.SetRegistryRow(key, value[:len(value)-1]))
+				wantRow = nil
+			}
+			raw, snap := snapshotBytesForTest(t, src)
+			require.NoError(t, snap.Close())
+
+			dst := openSSTSnapshotTestStore(t, t.TempDir())
+			require.NoError(t, dst.PutAt(ctx, userKey, []byte("original"), 5, 0))
+			require.ErrorIs(t, dst.Restore(bytes.NewReader(raw)), tc.wantErr)
+
+			require.Equal(t, tc.wantTS, dst.LastCommitTS())
+			got, err := dst.GetAt(ctx, userKey, 11)
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.wantValue), got)
+			registry, err := WriterRegistryFor(dst)
+			require.NoError(t, err)
+			row, found, err := registry.GetRegistryRow(key)
+			require.NoError(t, err)
+			require.Equal(t, wantRow != nil, found)
+			require.Equal(t, wantRow, row)
+		})
+	}
 }
 
 func TestImportVersionsIdempotencyAndMetadata(t *testing.T) {

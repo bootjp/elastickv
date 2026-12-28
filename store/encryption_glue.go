@@ -44,7 +44,7 @@ type pebbleWriterRegistry struct {
 // ProbeWriterRegistryRow reads just the unencrypted registry before the
 // startup epoch check allows cipher construction. Never publish this DB.
 func ProbeWriterRegistryRow(dir string, key []byte) (_ []byte, _ bool, err error) {
-	if !isPebbleWriterRegistryKey(key) {
+	if !encryption.IsRegistryKey(key) {
 		return nil, false, errors.New("invalid writer registry key")
 	}
 	lock, err := lockPebbleRestoreDir(dir)
