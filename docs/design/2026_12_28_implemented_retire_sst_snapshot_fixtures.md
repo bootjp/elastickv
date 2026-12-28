@@ -1,10 +1,10 @@
 # Retire duplicate SST snapshot fixtures
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 The native Pebble snapshot writer always emits v2. Some tests still run a
 single-element format loop or pass a constant false SST flag. Other tables
@@ -24,6 +24,8 @@ checks a header inside a branch that never runs.
 
 ## Verification
 
-Run affected packages with the race detector. Inspect test names and fixture
-callers to ensure each distinct path still runs. Probe a retired label against
-the shared fixture and confirm it cannot silently select native storage.
+The affected tests in store, backup, KV and the etcd engine passed under
+the race detector, including the three-voter recovery test and all six
+encrypted KV/TSO mode and header combinations. A temporary probe produced
+identical native and SST-labelled v2 bytes on the base revision. The same
+probe now fails at the retired label.
