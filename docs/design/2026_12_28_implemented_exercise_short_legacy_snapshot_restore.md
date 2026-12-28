@@ -1,6 +1,6 @@
 # Exercise short legacy snapshots at the FSM boundary
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -39,3 +39,18 @@ the empty restore, and return an incorrect byte count while preserving
 the output bytes. Compare the existing and updated tests on each fault
 in temporary overlays. Run the relevant restore tests, the kv package
 with race detection and lint.
+
+## Result
+
+A seven-byte prefix now passes through the FSM to a recording store.
+The real empty snapshot has a separate test with a pre-existing key.
+The ordinary round trip checks the byte count and the restored value
+through the public snapshot interface.
+
+The original empty MVCC fixture measured 32 bytes. A temporary overlay
+that dropped one buffered byte for seven-byte inputs never triggered
+there. It failed the revised test at the store boundary. Bypassing
+restore and reporting only the body length also passed the old tests
+and failed the new ones. The length probe reported 81 for 97 emitted
+bytes. The focused checks and the kv package passed with race
+detection.
