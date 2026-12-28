@@ -43,7 +43,10 @@ changes are involved.
 ## Revision: client latency is the merge signal
 
 Use public APIs to measure the behavior users observe. Move the storage
-microbenchmarks above to a manual diagnostic workflow. Do not require
+microbenchmarks above to an independent post-merge and manual diagnostic
+workflow. A fresh standalone server does not use the migrated recovery
+profile. Replaying the pre-fix version through this API workload did not
+detect that specific regression, so preserve automatic storage coverage. Do not require
 knowledge of a storage layout or a particular implementation in the merge job.
 
 Build the baseline and candidate server with the same Go installation.
