@@ -1,10 +1,10 @@
 # Verify incremental V4 usage before admission
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 The measured-usage test calls admission before inspecting the cache. Admission
 can repopulate an empty cache with a full scan, so the test still passes when
@@ -24,6 +24,7 @@ zero-credit wrapper in production is now called only by tests and a benchmark.
 
 ## Verification
 
-Run the V4 tests with the race detector and exercise both benchmark modes.
-Independently disabling cache handoff or incremental updates in temporary
-source overlays must fail the measured-usage test.
+All 24 selected store tests passed with the race detector. Both measured
+admission benchmark modes ran once. Separate temporary overlays disabled the
+cross-entry handoff and the per-write update. Each passed the previous test
+and failed the strengthened test at the cache check before admission.
