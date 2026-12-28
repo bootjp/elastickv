@@ -81,11 +81,8 @@ func TestExternalRestoreRejectsAmbiguousCatalogWithoutPinnedPayload(t *testing.T
 
 func TestExternalSnapshotEncryptedPebbleBoundary(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false} {
-		for _, bearing := range []bool{false, true} {
-			verifyExternalEncryptedSnapshot(t, sst, bearing)
-		}
-	}
+	t.Run("epoch-only", func(t *testing.T) { verifyExternalEncryptedSnapshot(t, false) })
+	t.Run("migration-bearing", func(t *testing.T) { verifyExternalEncryptedSnapshot(t, true) })
 }
 
 func TestExternalSnapshotRejectsCleartextRowsAfterStorageCutover(t *testing.T) {
@@ -107,7 +104,7 @@ func TestExternalSnapshotRejectsCleartextRowsAfterStorageCutover(t *testing.T) {
 	}
 }
 
-func verifyExternalEncryptedSnapshot(t *testing.T, sst, bearing bool) {
+func verifyExternalEncryptedSnapshot(t *testing.T, bearing bool) {
 	t.Helper()
 	source := newEncryptedStoreFixture(t, 7)
 
