@@ -1,6 +1,6 @@
 # Check snapshot publication when object claims fail
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -30,3 +30,16 @@ test decorators. Its test still passes if publication stops claiming objects.
 Run the snapshot offload package with the race detector. In temporary
 overlays, bypass each publication claim separately and check that the new
 tests catch both omissions. Check the package with the repository linter.
+
+## Result
+
+Publication test stores now embed `PublishStore`. The restore counter
+requires only `ObjectStore`. The unused production conversion and its
+test are gone. The replacement checks both rejection paths, including the
+payload claim while manifest acquisition fails and reacquisition afterward.
+
+All 148 top-level tests passed under `go test -race ./internal/snapshotoffload`.
+The new test passed ten consecutive race-enabled runs. The package linter
+reported no issues. Temporary overlays confirmed that the previous test
+passed with either claim bypassed. The new test detected both omissions
+and a premature payload release.
