@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -119,6 +120,25 @@ func TestAsyncWALFailureWinsPublication(t *testing.T) {
 	default:
 		t.Fatal("missing failure response")
 	}
+}
+
+func TestAsyncWALPublicationHoldsFailureLockThroughSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &engineStoragePipeline{}
+		// Deliberately stall the send to observe the critical section.
+		// Production uses a private buffered channel with a free slot.
+		done := make(chan readResult)
+		go p.publishVerifiedRead(readRequest{target: 1, done: done})
+		synctest.Wait()
+		unlocked := p.failureMu.TryLock()
+		if unlocked {
+			p.failureMu.Unlock()
+		}
+		got := <-done
+		require.False(t, unlocked)
+		require.NoError(t, got.err)
+		require.Equal(t, uint64(1), got.index)
+	})
 }
 
 func TestAsyncWALDrainDoesNotAdvance(t *testing.T) {

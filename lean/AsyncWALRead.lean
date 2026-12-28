@@ -2,7 +2,7 @@ import Std
 
 /-!
 One lifetime of an ordered WAL worker, ordinary appends only. Disk sequence
-numbers are NOT Raft indices. needs i is the disk fence of the committed
+numbers are NOT Raft indices. needs e i is the disk fence of the committed
 apply batch containing i. A successful check certifies a physical prefix
 and a durable receipt, never just a submitted write. Raft supplies the
 committed history, the application supplies exact prefix snapshots.
@@ -18,9 +18,9 @@ structure State where
   deriving DecidableEq, Repr
 
 structure Contract where
-  needs : Nat → Nat
-  ordered : ∀ i j, i ≤ j → needs i ≤ needs j
-  base : needs 0 = 0
+  needs : Nat → Nat → Nat
+  ordered : ∀ e i j, i ≤ j → needs e i ≤ needs e j
+  base : ∀ e, needs e 0 = 0
   verified : Nat → Nat → Prop
 
 def initial (e : Nat) : State := ⟨e, 0, 0, 0, false⟩
@@ -38,7 +38,7 @@ inductive Step (c : Contract) : State → State → Prop where
   -- Overapproximate settlement of pre-authorized work after latch by
   -- allowing any forward update within the frozen verified prefix.
   | applyBatch (s : State) (i : Nat)
-      (forward : s.applied ≤ i) (gate : c.needs i ≤ s.retired) :
+      (forward : s.applied ≤ i) (gate : c.needs s.epoch i ≤ s.retired) :
       Step c s {s with applied := i}
   | stop (s) : Step c s {s with stopped := true}
   -- On reopen, index zero denotes the newly authenticated recovery base.
@@ -46,7 +46,7 @@ inductive Step (c : Contract) : State → State → Prop where
       Step c s (initial (s.epoch + 1))
 
 def Safe (c : Contract) (s : State) : Prop :=
-  s.retired ≤ s.issued ∧ c.needs s.applied ≤ s.retired ∧
+  s.retired ≤ s.issued ∧ c.needs s.epoch s.applied ≤ s.retired ∧
   ∀ n, 0 < n → n ≤ s.retired → c.verified s.epoch n
 
 theorem initial_safe (c : Contract) (e : Nat) : Safe c (initial e) := by
@@ -84,16 +84,16 @@ def CanRead (s : State) (target : Nat) : Prop :=
 
 theorem read_depends_only_on_verified_work {c : Contract} {s : State}
     (run : Reachable c s) {target i n : Nat} (read : CanRead s target)
-    (visible : i ≤ target) (pos : 0 < n) (needed : n ≤ c.needs i) :
+    (visible : i ≤ target) (pos : 0 < n) (needed : n ≤ c.needs s.epoch i) :
     c.verified s.epoch n := by
   obtain ⟨_, gate, cert⟩ := invariant run
-  exact cert n pos (Nat.le_trans needed (Nat.le_trans (c.ordered i _ (Nat.le_trans visible read.2.2)) gate))
+  exact cert n pos (Nat.le_trans needed (Nat.le_trans (c.ordered s.epoch i _ (Nat.le_trans visible read.2.2)) gate))
 
 theorem pending_blocks_dependent_read {c : Contract} {s : State}
-    (run : Reachable c s) {target : Nat} (pending : s.retired < c.needs target) :
+    (run : Reachable c s) {target : Nat} (pending : s.retired < c.needs s.epoch target) :
     ¬ CanRead s target := by
   intro read
-  exact Nat.not_lt_of_ge (Nat.le_trans (c.ordered _ _ read.2.2)
+  exact Nat.not_lt_of_ge (Nat.le_trans (c.ordered s.epoch _ _ read.2.2)
     (invariant run).2.1) pending
 
 theorem independent_read_survives_issue {s : State} {target : Nat}
@@ -152,14 +152,14 @@ theorem safe_linearizable_read {α : Type} (h : History) (stateAfter : Nat → �
     (read : CanRead s (h.commit sample)) (committed : s.applied ≤ h.commit capture) :
     ∃ t, start ≤ t ∧ t ≤ reply ∧ h.commit t = s.applied ∧
       stateAfter (h.commit t) = stateAfter s.applied ∧
-      ∀ i, i ≤ h.commit t → ∀ n, 0 < n → n ≤ c.needs i → c.verified s.epoch n := by
+      ∀ i, i ≤ h.commit t → ∀ n, 0 < n → n ≤ c.needs s.epoch i → c.verified s.epoch n := by
   obtain ⟨t, lo, hi, eq⟩ := linearizable h id s start sample capture reply ordered read committed
   change h.commit t = s.applied at eq
   refine ⟨t, lo, hi, eq, congrArg stateAfter eq, ?_⟩
   intro i visible n pos needed
   rw [eq] at visible
   obtain ⟨_, gate, cert⟩ := invariant run
-  exact cert n pos (Nat.le_trans needed (Nat.le_trans (c.ordered _ _ visible) gate))
+  exact cert n pos (Nat.le_trans needed (Nat.le_trans (c.ordered s.epoch _ _ visible) gate))
 
 theorem closed_steps {c : Contract} {s t : State}
     (closed : s.stopped = true) (step : Step c s t) :
@@ -186,7 +186,7 @@ inductive Atomic (c : Contract) : Sync → Sync → Prop where
       (ok : c.verified s.epoch (s.durable + 1)) :
       Atomic c s {s with durable := s.durable + 1}
   | applyBatch (s : Sync) (i : Nat)
-      (forward : s.applied ≤ i) (gate : c.needs i ≤ s.durable) :
+      (forward : s.applied ≤ i) (gate : c.needs s.epoch i ≤ s.durable) :
       Atomic c s {s with applied := i}
   | stop (s) : Atomic c s {s with stopped := true}
   | reopen (s : Sync) (closed : s.stopped = true) :
@@ -347,7 +347,7 @@ theorem success_observes_verified_prefix {g : Gate} {c : Contract}
     (run : Reachable c g.core) {target : Nat}
     (selected : 0 < target ∧ target ≤ g.core.applied)
     (sent : sendSuccess g = true) :
-    CanRead g.core target ∧ ∀ n, 0 < n → n ≤ c.needs g.core.applied →
+    CanRead g.core target ∧ ∀ n, 0 < n → n ≤ c.needs g.core.epoch g.core.applied →
       c.verified g.core.epoch n := by
   have live : g.core.stopped = false := by simpa [sendSuccess] using sent
   obtain ⟨_, gate, cert⟩ := invariant run
@@ -362,7 +362,7 @@ def settle (g : Gate) (i : Nat) : Gate :=
 -- Both transitions are in Trace, so same_observations also covers
 -- arbitrary interleavings of reservations and prefix settlement on drain.
 theorem drain_steps {c : Contract} (g : Gate) (i : Nat)
-    (forward : g.core.applied ≤ i) (authorized : c.needs i ≤ g.core.retired) :
+    (forward : g.core.applied ≤ i) (authorized : c.needs g.core.epoch i ≤ g.core.retired) :
     let s := (latch g).core
     let t := {s with issued := s.issued + 1}
     Step c s t ∧ project s = project t ∧
@@ -370,9 +370,9 @@ theorem drain_steps {c : Contract} (g : Gate) (i : Nat)
   ⟨.issue _, rfl, .applyBatch _ i forward authorized⟩
 
 theorem settled_prefix {c : Contract} {g : Gate} (inv : Safe c g.core)
-    (i : Nat) (authorized : c.needs i ≤ g.core.retired) :
+    (i : Nat) (authorized : c.needs g.core.epoch i ≤ g.core.retired) :
     Safe c (settle (latch g) i).core ∧ sendSuccess (settle (latch g) i) = false ∧
-    ∀ n, 0 < n → n ≤ c.needs i → c.verified g.core.epoch n := by
+    ∀ n, 0 < n → n ≤ c.needs g.core.epoch i → c.verified g.core.epoch n := by
   obtain ⟨bound, _, cert⟩ := inv
   exact ⟨⟨bound, authorized, cert⟩, rfl,
     fun n pos needed => cert n pos (Nat.le_trans needed authorized)⟩

@@ -57,7 +57,7 @@ a pipeline instance, not a Raft term.
 | issue | queuePipelineAppendWork assigns an owner and sequence before dispatch. |
 | successful receipt | The disk actor returns success only after persistAsyncStorageAppendWithRoutes finishes. For an ordinary WAL update this includes mvccWALJournal.applyPreparation, sync, readback and confirm. |
 | receive | completePipelineDisk checks ownership and FIFO delivery before consuming a permit. A failed ordinary append cannot advance diskRetired. An error terminates normal processing via beginPipelineShutdown. |
-| needs and applyBatch | The apply queue captures diskIssued. flushPipelineTasks checks diskRetired and authorizeMVCCApply checks the authenticated committed entries before applying. |
+| needs and applyBatch | The apply queue captures diskIssued. The dependency needs e i is monotone only within pipeline lifetime e. Reopening resets the authenticated base and may assign a different disk fence to the same relative index i. flushPipelineTasks checks diskRetired and authorizeMVCCApply checks the authenticated committed entries before applying. |
 | CanRead | handlePipelineReadStates records the quorum target. resolveReadyReads waits for the locally applied prefix. publishVerifiedRead makes the final decision under failureMu. |
 
 The invariant is inductive over any number of worker completions. The
