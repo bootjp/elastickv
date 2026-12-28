@@ -1,6 +1,6 @@
 # Check v2 keys through logical backup and offline audit
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -34,3 +34,17 @@ rebased logical rules marker. A second key comparison is redundant.
 Run the backup tests with the race detector and lint. Use uncommitted
 overlays to check that dropping rows, losing audit counts or skipping
 marker validation fails the relevant assertion.
+
+## Result
+
+The v2 metadata branch now delegates key recognition to the existing
+classifier. The logical reader still checks the marker's canonical bytes.
+Shared test framing covers checksummed streams for Redis prefix keys,
+rollback history, and accepted and rejected control records.
+
+The race-enabled backup package passed 590 top-level tests on macOS.
+The Windows device-name case was skipped. The three focused tests passed
+six consecutive race-enabled runs, and package lint reported no issues.
+Temporary overlays dropped decoded rows, discarded audit counts or accepted
+an invalid marker. The earlier tests passed each fault. The replacement
+tests failed at the intended assertions.
