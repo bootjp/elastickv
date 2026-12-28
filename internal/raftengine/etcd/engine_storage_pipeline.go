@@ -60,6 +60,7 @@ type pipelineTask struct {
 	receipts         []normalApplyReceipt // written by apply actor, read after completion
 	startup          bool
 	startupMigration bool
+	diskOwner        *engineStoragePipeline
 	diskSequence     uint64
 	diskFence        uint64
 	configDisk       *pipelineConfigurationRequest
@@ -105,6 +106,7 @@ type engineStoragePipeline struct {
 	diskDeferred, applyDeferred       []*pipelineTask
 	diskOutstanding, applyOutstanding int
 	diskIssued, diskRetired           uint64
+	readPreferred                     bool
 	configurationDiskFence            uint64
 	shutdownCommit                    uint64
 	applyCursor                       uint64 // durable FSM frontier, apply actor only
@@ -557,6 +559,7 @@ func (p *engineStoragePipeline) queuePipelineAppendWork(task *pipelineTask, work
 	}
 	work.token, work.retainedBytes = task, size
 	task.work = work
+	task.diskOwner = p
 	p.diskIssued++
 	task.diskSequence = p.diskIssued
 	// A follower can inherit a membership change and win leadership before
@@ -729,7 +732,9 @@ func (e *Engine) completePipelineDisk(completion storageWorkCompletion) error {
 	defer completion.Release()
 	defer task.retire()
 	p.diskOutstanding--
-	p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
+	if completion.err == nil {
+		p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
+	}
 	return e.publishPipelineAppend(task, completion.err)
 }
 
@@ -1028,7 +1033,9 @@ func (e *Engine) runStoragePipeline() {
 		p.updateAdmission()
 		if !p.quiescing {
 			e.refreshStatus()
-			e.resolveReadyReads()
+			if p.firstFailure(nil) == nil {
+				e.resolveReadyReads()
+			}
 			e.handlePipelineAdmin()
 		}
 		if err := e.selectPipelineEvent(ticker.C, &completions); err != nil {
@@ -1196,6 +1203,13 @@ func (e *Engine) pipelineInputs(tick <-chan time.Time) pipelineInputStreams {
 
 func (e *Engine) selectPipelineEvent(tick <-chan time.Time, completions *pipelineCompletionStreams) error {
 	inputs := e.pipelineInputs(tick)
+	if e.preferVerificationRead(inputs.read) {
+		return nil
+	}
+	return e.waitPipelineEvent(inputs, completions)
+}
+
+func (e *Engine) waitPipelineEvent(inputs pipelineInputStreams, completions *pipelineCompletionStreams) error {
 	select {
 	case <-inputs.close:
 		e.beginPipelineShutdown(nil)
@@ -1254,6 +1268,15 @@ func (e *Engine) consumePipelineDisk(completion storageWorkCompletion, open bool
 	}
 	if _, ok := completion.token.(pipelineSnapshotFinalization); ok {
 		return completion.err
+	}
+	// Validate on first receipt only. Snapshot-held receipts are replayed
+	// directly through completePipelineDisk after they have already retired.
+	if task, ok := completion.token.(*pipelineTask); ok && task != nil && task.normalization == nil && task.snapshotPlan == nil && task.configDisk == nil {
+		if err := e.storagePipeline.validateAppendReceipt(task); err != nil {
+			completion.Release()
+			task.retire()
+			return err
+		}
 	}
 	return e.completePipelineDisk(completion)
 }
