@@ -30,6 +30,7 @@ const (
 )
 
 type baselineWALImage struct {
+	lastCRC        uint32
 	metadataSeen   bool
 	metadata       []byte
 	hardState      *raftpb.HardState

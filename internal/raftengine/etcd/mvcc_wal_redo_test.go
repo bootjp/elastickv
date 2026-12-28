@@ -761,3 +761,26 @@ func benchmarkMVCCWALSnapshot(b *testing.B, size int, history ...*raftpb.Entry) 
 func testMVCCWALEntry(index, term uint64, body string) *raftpb.Entry {
 	return &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(term), Data: []byte(body)}
 }
+
+// Compare the two paths in the same process with identical history and syncs.
+func BenchmarkMVCCWALResumePair(b *testing.B) {
+	for _, mode := range []string{"full", "resume"} {
+		b.Run(mode, func(b *testing.B) {
+			journal, storage := benchmarkMVCCWALSnapshot(b, 64, benchmarkMVCCWALHistory()...)
+			storage.mvccJournal = journal
+			before := journal.current.Boundary
+			term := before.Term
+			b.ReportAllocs()
+			for b.Loop() {
+				if mode == "full" {
+					journal.committed.decoded = nil
+				}
+				term++
+				state := &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(before.Last)}
+				if err := storage.Save(state, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
