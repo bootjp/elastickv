@@ -267,6 +267,118 @@ theorem previous_epoch_receipt (e n : Nat) :
     (receive fresh ⟨e, n, true⟩).retired = 0 := by
   simp [receive, initial]
 
+-- Refine the owner/worker race into the abstract machine. stopped means
+-- firstFailure has latched, even before the owner starts fatal shutdown.
+-- A graceful close without a worker fault is a separate protocol.
+structure Gate where
+  core : State
+  received : Nat
+  draining : Bool
+  deriving Repr
+
+def Gate.Agrees (g : Gate) : Prop :=
+  (g.core.stopped = false → g.received = g.core.retired) ∧
+  (g.draining = true → g.core.stopped = true)
+
+def latch (g : Gate) : Gate := {g with core := {g.core with stopped := true}}
+
+def beginDrain (g : Gate) : Gate := {latch g with draining := true}
+
+-- First delivery validates ownership before touching either permit. The
+-- worker can fail between validation and retiring the fence. The latter
+-- observes the latest failure under failureMu. A valid receipt still
+-- consumes a slot in the physical FIFO while draining.
+def deliver (g : Gate) (r : Receipt) : Gate :=
+  if r.epoch = g.core.epoch ∧ r.seqNo ≠ 0 ∧ r.seqNo = g.received + 1 ∧
+     r.seqNo ≤ g.core.issued then
+    {g with received := r.seqNo, core :=
+      if g.core.stopped = false ∧ r.ok = true then
+        {g.core with retired := r.seqNo}
+      else {g.core with stopped := true}}
+  else latch g
+
+theorem delivery_refines_receive {g : Gate} (inv : g.Agrees) (r : Receipt) :
+    (deliver g r).core = receive g.core r ∧ (deliver g r).Agrees := by
+  obtain ⟨aligned, draining⟩ := inv
+  cases live : g.core.stopped with
+  | true =>
+    unfold deliver
+    split <;> simp [Gate.Agrees, latch, receive, live]
+  | false =>
+    have active : g.draining = false := by
+      cases h : g.draining with
+      | false => rfl
+      | true => have := draining h; simp [live] at this
+    unfold deliver
+    rw [aligned live]
+    split
+    · rename_i valid
+      obtain ⟨epoch, nz, next, bound⟩ := valid
+      rw [next] at bound
+      cases ok : r.ok <;> simp [Gate.Agrees, receive, live, active, epoch, next, bound, ok]
+    · rename_i invalid
+      simp [Gate.Agrees, latch, receive, live, active]
+      intro he hn hs hb
+      exact False.elim (invalid ⟨he, hn, hs, hb⟩)
+
+theorem failure_freezes_fence (g : Gate) (r : Receipt) :
+    (deliver (latch g) r).core = (latch g).core ∧
+    (deliver (beginDrain g) r).core = (latch g).core := by
+  unfold deliver
+  split <;> simp [latch, beginDrain] at * <;> split <;> rfl
+
+-- A read selected from pendingReads can lose the race. Publication is
+-- the buffered send under the same mutex as latch. The owner does not
+-- change applied or reopen between selection and the send.
+def sendSuccess (g : Gate) : Bool := !g.core.stopped
+
+theorem failure_wins_even_after_selection (g : Gate) (r : Receipt) :
+    sendSuccess (latch g) = false ∧ sendSuccess (beginDrain g) = false ∧
+    sendSuccess (deliver (latch g) r) = false := by
+  unfold sendSuccess
+  rw [(failure_freezes_fence g r).1]
+  simp [latch, beginDrain]
+
+theorem success_observes_verified_prefix {g : Gate} {c : Contract}
+    (run : Reachable c g.core) {target : Nat}
+    (selected : 0 < target ∧ target ≤ g.core.applied)
+    (sent : sendSuccess g = true) :
+    CanRead g.core target ∧ ∀ n, 0 < n → n ≤ c.needs g.core.applied →
+      c.verified g.core.epoch n := by
+  have live : g.core.stopped = false := by simpa [sendSuccess] using sent
+  obtain ⟨_, gate, cert⟩ := invariant run
+  exact ⟨⟨live, selected⟩, fun n pos need => cert n pos (Nat.le_trans need gate)⟩
+
+-- Publication of the verdict of an already authorized apply can finish
+-- after failure. The final FSM cursor can increase, but cannot grant a
+-- read or require verification beyond the fence frozen at latch.
+def settle (g : Gate) (i : Nat) : Gate :=
+  {g with core := {g.core with applied := i}}
+
+theorem settled_prefix {c : Contract} {g : Gate} (inv : Safe c g.core)
+    (i : Nat) (authorized : c.needs i ≤ g.core.retired) :
+    Safe c (settle (latch g) i).core ∧ sendSuccess (settle (latch g) i) = false ∧
+    ∀ n, 0 < n → n ≤ c.needs i → c.verified g.core.epoch n := by
+  obtain ⟨bound, _, cert⟩ := inv
+  exact ⟨⟨bound, authorized, cert⟩, rfl,
+    fun n pos needed => cert n pos (Nat.le_trans needed authorized)⟩
+
+theorem rejected_delivery_preserves_slot (g : Gate) (r : Receipt)
+    (bad : r.epoch ≠ g.core.epoch ∨ r.seqNo ≤ g.received ∨
+      g.received + 1 < r.seqNo ∨ g.core.issued < r.seqNo) :
+    deliver g r = latch g := by
+  unfold deliver
+  split
+  · rename_i valid
+    omega
+  · rfl
+
+#print axioms rejected_delivery_preserves_slot
+#print axioms settled_prefix
+#print axioms delivery_refines_receive
+#print axioms failure_freezes_fence
+#print axioms failure_wins_even_after_selection
+#print axioms success_observes_verified_prefix
 #print axioms receive_refines_step
 #print axioms failed_or_invalid_receipt
 #print axioms same_observations

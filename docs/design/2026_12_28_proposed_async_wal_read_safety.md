@@ -18,7 +18,13 @@ No change to the default, receipt format, native admission or lease reads.
 A local disk task belongs to one pipeline instance and its completion stream.
 Only a successful, in-order completion can make a disk fence available to
 an apply task. Close and join the old actors before reusing their storage.
-A failed check stops publication. Never move an apply fence forward on error.
+The first fatal error freezes the verified disk fence and closes read
+publication. The read succeeds at the send to its private buffered channel.
+This send and failure recording use the same mutex. The caller may receive
+an earlier success after a failure. An already authorized FSM apply may
+finish and report its committed prefix verdict during shutdown, including
+the applied cursor update. This does not authorize a new read or acknowledge
+the failed entry. Graceful quiescence without an error still drains writes.
 Never complete a new read from a terminal pipeline. Quorum ReadIndex must
 cover invocation and local apply must cover the returned index. Snapshot and
 configuration transitions continue to block publication. A read needing a
@@ -50,9 +56,9 @@ a pipeline instance, not a Raft term.
 | --- | --- |
 | issue | queuePipelineAppendWork assigns an owner and sequence before dispatch. |
 | successful receipt | The disk actor returns success only after persistAsyncStorageAppendWithRoutes finishes. For an ordinary WAL update this includes mvccWALJournal.applyPreparation, sync, readback and confirm. |
-| receive | consumePipelineDisk checks the owner and the next issued sequence on first receipt. A failed ordinary append cannot advance diskRetired. An error terminates normal processing via beginPipelineShutdown. |
+| receive | completePipelineDisk checks ownership and FIFO delivery before consuming a permit. A failed ordinary append cannot advance diskRetired. An error terminates normal processing via beginPipelineShutdown. |
 | needs and applyBatch | The apply queue captures diskIssued. flushPipelineTasks checks diskRetired and authorizeMVCCApply checks the authenticated committed entries before applying. |
-| CanRead | handlePipelineReadStates records the quorum target. resolveReadyReads waits for the locally applied prefix. The priority turn only changes admission order. |
+| CanRead | handlePipelineReadStates records the quorum target. resolveReadyReads waits for the locally applied prefix. publishVerifiedRead makes the final decision under failureMu. |
 
 The invariant is inductive over any number of worker completions. The
 same_observations theorem erases outstanding jobs and constructs a serial
@@ -66,6 +72,26 @@ linearizability for eventual DynamoDB reads. The proof does not guarantee
 progress, bound latency, or verify the Go memory model. Special disk jobs,
 configuration changes and snapshot barriers remain separate obligations.
 
+## Failure interleavings
+
+In Lean, Gate.core.stopped means failure has been recorded, including the
+interval before beginPipelineShutdown. Gate.draining records the owner
+starting fatal shutdown. A request selected before latch can only succeed
+if its send wins the mutex first. The mutex does not cover I/O or selection
+from the pending map. The owner alone updates applied between event turns.
+
+diskReceived tracks first deliveries including failed jobs. diskRetired
+is the verified prefix. They coincide at live owner turn boundaries.
+The transient update of diskReceived is private to the owner. A racing
+failure before retireDiskFence is modeled by latch followed by deliver.
+A delayed snapshot publication uses finishPipelineDisk and consumes no
+second delivery. Invalid receipts cannot release a foreign or held permit.
+After latch, settlement of a previously verified FSM prefix is modeled
+separately by settled_prefix. The read trace freezes at the failure.
+The proof assumes one send per private channel, exclusive owner access,
+no sequence wrap, and valid apply authorization. It does not model resource
+reclamation, network delivery, or the contents of write acknowledgments.
+
 ## Isolated comparison
 
 Three voters ran on one host in a loopback-only namespace with a 9 GiB
@@ -77,8 +103,8 @@ three candidate nodes. Each Redis phase lasted 45 seconds and each DynamoDB
 phase lasted 35 seconds. Reads paused 250 ms between responses and the next
 request. One optional writer updated a different key with a 500 ms pause.
 
-Baseline is 147c024f5 with the option off. Candidate includes the owner
-changes with the option on. Cells show successful reads, p50 and p95 in ms.
+Baseline is 147c024f5 with the option off. Candidate 87d9fba84 includes the owner
+changes with the option on. These measurements predate the publication mutex. Cells show successful reads, p50 and p95 in ms.
 No measurement errors occurred.
 
 | Read | Baseline n / median / p95 | Candidate n / median / p95 |

@@ -396,8 +396,7 @@ func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationReq
 		}
 		return nil, err
 	}}
-	p.diskIssued++
-	task.diskSequence = p.diskIssued
+	p.issueDiskTask(task)
 	p.diskDeferred = append(p.diskDeferred, task)
 	p.diskOutstanding++
 	return nil

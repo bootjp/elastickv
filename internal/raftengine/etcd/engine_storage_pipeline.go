@@ -106,6 +106,7 @@ type engineStoragePipeline struct {
 	diskDeferred, applyDeferred       []*pipelineTask
 	diskOutstanding, applyOutstanding int
 	diskIssued, diskRetired           uint64
+	diskReceived                      uint64 // includes failed work drained during shutdown
 	readPreferred                     bool
 	configurationDiskFence            uint64
 	shutdownCommit                    uint64
@@ -559,9 +560,7 @@ func (p *engineStoragePipeline) queuePipelineAppendWork(task *pipelineTask, work
 	}
 	work.token, work.retainedBytes = task, size
 	task.work = work
-	task.diskOwner = p
-	p.diskIssued++
-	task.diskSequence = p.diskIssued
+	p.issueDiskTask(task)
 	// A follower can inherit a membership change and win leadership before
 	// its disk actor publishes the append. Fence that interval as well.
 	for _, entry := range task.message.GetEntries() {
@@ -710,14 +709,28 @@ func (task *pipelineTask) retire() {
 func (e *Engine) completePipelineDisk(completion storageWorkCompletion) error {
 	p := e.storagePipeline
 	task, ok := completion.token.(*pipelineTask)
+	if !ok || task == nil || task.diskOwner != p || task.diskSequence == 0 || task.diskSequence != p.diskReceived+1 || task.diskSequence > p.diskIssued {
+		// Rejected receipts may alias another owner or a snapshot-held task.
+		// Leave both permits and the task to their legitimate owner.
+		return p.firstFailure(errors.Wrap(errInvalidStorageWork, "unexpected WAL verification completion"))
+	}
+	// Drain every genuine completion, even after the verified fence freezes.
+	p.diskReceived = task.diskSequence
+	completion.err = p.retireDiskFence(task.diskSequence, completion.err)
+	return e.finishPipelineDisk(completion)
+}
+
+// Snapshot-held receipts have already passed first-delivery checks.
+func (e *Engine) finishPipelineDisk(completion storageWorkCompletion) error {
+	task, ok := completion.token.(*pipelineTask)
 	if !ok || task == nil {
 		return errors.WithStack(errInvalidStorageWork)
 	}
+	p := e.storagePipeline
 	if task.normalization != nil {
 		defer completion.Release()
 		defer task.retire()
 		p.diskOutstanding--
-		p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 		return e.completePipelineNormalization(task.normalization, completion.err)
 	}
 	if task.snapshotPlan != nil {
@@ -726,15 +739,11 @@ func (e *Engine) completePipelineDisk(completion storageWorkCompletion) error {
 	}
 	if p.receiving != nil && task.configDisk == nil && completion.err == nil {
 		p.heldSnapshotDisk = append(p.heldSnapshotDisk, completion)
-		p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 		return nil
 	}
 	defer completion.Release()
 	defer task.retire()
 	p.diskOutstanding--
-	if completion.err == nil {
-		p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
-	}
 	return e.publishPipelineAppend(task, completion.err)
 }
 
@@ -1268,15 +1277,6 @@ func (e *Engine) consumePipelineDisk(completion storageWorkCompletion, open bool
 	}
 	if _, ok := completion.token.(pipelineSnapshotFinalization); ok {
 		return completion.err
-	}
-	// Validate on first receipt only. Snapshot-held receipts are replayed
-	// directly through completePipelineDisk after they have already retired.
-	if task, ok := completion.token.(*pipelineTask); ok && task != nil && task.normalization == nil && task.snapshotPlan == nil && task.configDisk == nil {
-		if err := e.storagePipeline.validateAppendReceipt(task); err != nil {
-			completion.Release()
-			task.retire()
-			return err
-		}
 	}
 	return e.completePipelineDisk(completion)
 }
