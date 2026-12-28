@@ -1,10 +1,10 @@
 # Check concurrent keystore snapshots
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 The concurrent keystore test discards every write error and read result.
 It passes even if no write takes effect. Each new key also increases the
@@ -26,6 +26,7 @@ copy and sort costs throughout the test, as noted in the
 
 ## Verification
 
-Use a temporary overlay to drop the writer insertions. The old test must
-pass and the updated test must detect the missing IDs. Exercise the test
-repeatedly with the race detector and run the whole encryption package.
+Ignoring new IDs above 1 in a temporary overlay passed the old test and
+failed the final ID comparison in the new one. A duplicate ID also failed
+during reads. Five consecutive runs and all 320 tests in the encryption
+packages passed with the race detector.
