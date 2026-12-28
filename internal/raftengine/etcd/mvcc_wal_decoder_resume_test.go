@@ -1,6 +1,10 @@
 package etcd
 
 import (
+	"encoding/binary"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,6 +37,11 @@ func TestMVCCWALResumeMatchesRecovery(t *testing.T) {
 		state := &raftpb.HardState{Term: proto.Uint64(step.term), Commit: proto.Uint64(step.commit)}
 		require.NoError(t, storage.Save(state, entries))
 		require.Same(t, prior, prev.image.entries[step.index])
+		if step.index == first+1 || step.index == 0 {
+			require.NotNil(t, prev.image.entries[first])
+			require.NotNil(t, j.committed.decoded)
+			require.Same(t, prev.image.entries[first], j.committed.decoded.image.entries[first])
+		}
 		full, log, err := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
 		require.NoError(t, err)
 		require.Equal(t, full, j.current.Boundary)
@@ -53,4 +62,16 @@ func TestMVCCWALResumeRejectsMutatedProjection(t *testing.T) {
 	state := &raftpb.HardState{Term: proto.Uint64(b.Term), Vote: proto.Uint64(b.Vote), Commit: proto.Uint64(index)}
 	require.ErrorContains(t, storage.Save(state, nil), "synchronized WAL differs")
 	require.True(t, j.pending)
+}
+
+func TestMVCCWALResumeBoundsFrameBeforeAllocation(t *testing.T) {
+	const start = 4096
+	path := filepath.Join(t.TempDir(), "segment.wal")
+	data := make([]byte, start+64)
+	binary.LittleEndian.PutUint64(data[start:], 1024)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	r := mvccWALSaveReadback{before: mvccWALRecoveryBoundary{LastRecordEnd: start}, prefix: &walDecodedPrefix{image: newBaselineWALImage()}}
+	err := r.resume(path, newBaselineWALImage())
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.ErrorContains(t, err, "max entry size limit exceeded")
 }

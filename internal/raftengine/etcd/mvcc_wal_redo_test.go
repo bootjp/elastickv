@@ -692,12 +692,19 @@ func BenchmarkMVCCWALSaveReadback42MiB(b *testing.B) {
 }
 
 func BenchmarkMVCCWALSaveSynchronized42MiB(b *testing.B) {
+	benchmarkSynchronizedWALSave(b, true)
+}
+
+func benchmarkSynchronizedWALSave(b *testing.B, resume bool) {
 	journal, storage := benchmarkMVCCWALSnapshot(b, 64, benchmarkMVCCWALHistory()...)
 	storage.mvccJournal = journal
 	before := journal.current.Boundary
 	term := before.Term
 	b.ReportAllocs()
 	for b.Loop() {
+		if !resume {
+			journal.committed.decoded = nil
+		}
 		term++
 		state := &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(before.Last)}
 		if err := storage.Save(state, nil); err != nil {
@@ -764,23 +771,6 @@ func testMVCCWALEntry(index, term uint64, body string) *raftpb.Entry {
 
 // Compare the two paths in the same process with identical history and syncs.
 func BenchmarkMVCCWALResumePair(b *testing.B) {
-	for _, mode := range []string{"full", "resume"} {
-		b.Run(mode, func(b *testing.B) {
-			journal, storage := benchmarkMVCCWALSnapshot(b, 64, benchmarkMVCCWALHistory()...)
-			storage.mvccJournal = journal
-			before := journal.current.Boundary
-			term := before.Term
-			b.ReportAllocs()
-			for b.Loop() {
-				if mode == "full" {
-					journal.committed.decoded = nil
-				}
-				term++
-				state := &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(before.Last)}
-				if err := storage.Save(state, nil); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
+	b.Run("full", func(b *testing.B) { benchmarkSynchronizedWALSave(b, false) })
+	b.Run("resume", func(b *testing.B) { benchmarkSynchronizedWALSave(b, true) })
 }

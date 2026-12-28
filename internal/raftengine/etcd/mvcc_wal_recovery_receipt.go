@@ -288,7 +288,7 @@ func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback) (*bas
 	_, _ = image.segmentWitness.Write([]byte("elastickv/mvcc/wal-physical/v1\x00"))
 	image.genesisAllowed = names[0] == genesisWALSegment
 	var crc uint32
-	if len(names) == 1 && readback != nil && readback.canResume(names[0]) {
+	if readback.canResume(names) {
 		if err := readback.resume(filepath.Join(dir, names[0]), image); err != nil {
 			return nil, err
 		}

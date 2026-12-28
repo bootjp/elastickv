@@ -8,7 +8,6 @@ import (
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
-	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 )
@@ -19,7 +18,11 @@ type walDecodedPrefix struct {
 	image    *baselineWALImage
 }
 
-func (r *mvccWALSaveReadback) canResume(name string) bool {
+func (r *mvccWALSaveReadback) canResume(names []string) bool {
+	if r == nil || len(names) != 1 {
+		return false
+	}
+	name := names[0]
 	return r.prefix != nil && r.prefix.boundary == r.before &&
 		r.before.FirstSegment == name && r.before.LastSegment == name && r.before.LastRecordEnd > 0
 }
@@ -33,15 +36,20 @@ func (r *mvccWALSaveReadback) resume(path string, image *baselineWALImage) error
 	}
 	defer f.Close()
 	start := r.before.LastRecordEnd
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
+	info, err := f.Stat()
+	if err != nil {
 		return errors.WithStack(err)
+	}
+	if start < 0 || start > info.Size() {
+		return errors.New("previous authenticated WAL boundary is missing")
 	}
 	prev := r.prefix.image
 	image.segmentPaths = []string{path}
 	image.metadataSeen, image.metadata = prev.metadataSeen, prev.metadata
 	image.hardState, image.snapshots = prev.hardState, prev.snapshots
 	image.entries, image.entryIndexes = maps.Clone(prev.entries), slices.Clone(prev.entryIndexes)
-	d := wal.NewDecoder(fileutil.NewFileReader(f))
+	remaining := info.Size() - start
+	d := wal.NewDecoder(walSuffixReader{io.NewSectionReader(f, start, remaining), info})
 	d.UpdateCRC(prev.lastCRC)
 	for {
 		record := new(walpb.Record)
@@ -61,4 +69,22 @@ func (r *mvccWALSaveReadback) resume(path string, image *baselineWALImage) error
 			return errors.WithStack(err)
 		}
 	}
+}
+
+// etcd bounds frame allocations against FileInfo().Size() minus its
+// decoder-relative offset. Both must use the same origin as Read.
+type walSuffixReader struct {
+	*io.SectionReader
+	info os.FileInfo
+}
+
+type walSuffixInfo struct {
+	os.FileInfo
+	length int64
+}
+
+func (i walSuffixInfo) Size() int64 { return i.length }
+
+func (r walSuffixReader) FileInfo() (os.FileInfo, error) {
+	return walSuffixInfo{r.info, r.Size()}, nil
 }

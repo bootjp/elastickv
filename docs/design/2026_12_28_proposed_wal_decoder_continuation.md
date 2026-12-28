@@ -1,5 +1,9 @@
 # Proposed: reuse the verified native WAL decoder prefix on Save
 
+Status: Proposed
+Author: bootjp
+Date: 2026-12-28
+
 The synchronized Save path currently decodes every retained record and also
 checks the previous physical witness. For a single retained segment, keep
 the native CRC, decoded metadata, snapshots, HardState and entry index in
@@ -36,3 +40,41 @@ Race tests for MVCCWAL, BaselineWAL and MVCCStartup passed, including
 differential replay and mutation rejection. Jepsen harness unit tests passed
 (518 tests, 6724 assertions). These are local results only. Production request
 latency, multi-segment throughput and a distributed fault campaign remain unmeasured.
+
+## Review constraints
+
+A resumed decoder starts at offset zero relative to the suffix. Give it a
+section reader limited to the suffix and report the same length through
+FileInfo so the native frame-size check runs before allocating a record.
+The absolute end used by zero-tail inspection and physical witnesses remains
+LastRecordEnd plus the relative offset. Tests check rejection of a frame
+larger than the suffix and identity of unaffected entries across saves.
+
+## Follow-up proposal: move verification off the Raft owner
+
+This section describes future work. The current implementation keeps the
+synchronous confirmation protocol. A background scrub alone cannot prove
+that the previous prefix still matched at confirmation.
+
+Start with one in-flight Ready per group. After native sync and directory
+sync, give a bounded storage worker exclusive ownership of the stable WAL,
+the preparation sequence, the prior receipt and the expected generation.
+The worker performs the same complete checks and durable confirmation.
+The owner can service independent work while waiting. Buffer dependent
+messages, apply, Advance and client acknowledgements until successful
+completion for exactly that sequence and generation. Serialize appends,
+checkpoint, release, rollover, restore and close against the worker. Never
+hold a lock needed by the completion handler while awaiting its result.
+
+On an I/O error, verification failure or stale completion, stop publication
+and require recovery from the durable journal. A timeout cannot release the
+writer or authorize publication. Join the worker before releasing ownership.
+Keep ordinary recovery and its full verification for interrupted saves.
+
+This moves scheduling work off the owner but leaves confirmation latency
+proportional to the retained bytes. Before adopting it, compare owner queue
+delay, verification CPU, save latency, lease renewals and client read/write
+p95 against the synchronous path at identical WAL sizes. Exercise power cuts
+before and after receipt replacement, delayed completions across term changes,
+and concurrent checkpoint and shutdown. Roll back by draining the worker and
+returning ownership to the synchronous path. No format change is intended.
