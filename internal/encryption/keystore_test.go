@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -192,40 +193,52 @@ func TestKeystore_Concurrent(t *testing.T) {
 
 	ks := encryption.NewKeystore()
 	stable := [encryption.KeySize]byte{0xAA}
-	if err := ks.Set(stableID, stable[:]); err != nil {
+	if err := setAndCheckKeystoreEntry(ks, stableID, stable); err != nil {
 		t.Fatal(err)
 	}
 
-	start := make(chan struct{})
+	// Bracket one insert per writer with two reads per reader. Signal each
+	// phase even on failure so that every worker can return.
+	var initialReads, firstWrites, intermediateReads sync.WaitGroup
+	initialReads.Add(readers)
+	firstWrites.Add(int(writers))
+	intermediateReads.Add(readers)
 	var workers errgroup.Group
+	firstIDs := []uint32{stableID}
 	want := []uint32{stableID}
 	for w := range writers {
 		first := stableID + 1 + w*iterations
+		firstIDs = append(firstIDs, first)
 		for id := first + iterations - retained; id < first+iterations; id++ {
 			want = append(want, id)
 		}
 		workers.Go(func() error {
-			<-start
 			dek := [encryption.KeySize]byte{0xBB}
-			for i := range iterations {
-				id := first + i
-				if err := ks.Set(id, dek[:]); err != nil {
-					return errors.Wrapf(err, "insert ID %d", id)
-				}
-				if i >= retained {
-					ks.Delete(id - retained)
-				}
+			initialReads.Wait()
+			err := setAndCheckKeystoreEntry(ks, first, dek)
+			firstWrites.Done()
+			if err != nil {
+				return err
 			}
-			return nil
+			intermediateReads.Wait()
+			return advanceKeystoreWindow(ks, dek, first, iterations, retained)
 		})
 	}
 	for range readers {
 		workers.Go(func() error {
-			<-start
-			return checkKeystoreSnapshots(ks, stableID, stable, iterations)
+			err := checkKeystoreSnapshots(ks, stableID, stable, firstIDs[:1], 1)
+			initialReads.Done()
+			firstWrites.Wait()
+			if err == nil {
+				err = checkKeystoreSnapshots(ks, stableID, stable, firstIDs, 1)
+			}
+			intermediateReads.Done()
+			if err != nil {
+				return err
+			}
+			return checkKeystoreSnapshots(ks, stableID, stable, nil, iterations-2)
 		})
 	}
-	close(start)
 	if err := workers.Wait(); err != nil {
 		t.Fatal(err)
 	}
@@ -234,16 +247,34 @@ func TestKeystore_Concurrent(t *testing.T) {
 	}
 }
 
-func checkKeystoreSnapshots(ks *encryption.Keystore, stableID uint32, stable [encryption.KeySize]byte, iterations uint32) error {
-	for range iterations {
-		ids := ks.IDs()
-		if len(ids) == 0 || ids[0] != stableID {
-			return errors.New("snapshot lost the stable ID")
+// The first entry is already visible to every reader.
+func advanceKeystoreWindow(ks *encryption.Keystore, dek [encryption.KeySize]byte, first, iterations, retained uint32) error {
+	for i := uint32(1); i < iterations; i++ {
+		id := first + i
+		if err := setAndCheckKeystoreEntry(ks, id, dek); err != nil {
+			return err
 		}
-		for i := 1; i < len(ids); i++ {
-			if ids[i] <= ids[i-1] {
-				return errors.New("snapshot IDs are not strictly increasing")
-			}
+		if i >= retained {
+			ks.Delete(id - retained)
+		}
+	}
+	return nil
+}
+
+func setAndCheckKeystoreEntry(ks *encryption.Keystore, id uint32, dek [encryption.KeySize]byte) error {
+	if err := ks.Set(id, dek[:]); err != nil {
+		return errors.Wrapf(err, "insert ID %d", id)
+	}
+	if got, ok := ks.DEK(id); !ok || got != dek {
+		return errors.Newf("entry %d missing or changed immediately after Set", id)
+	}
+	return nil
+}
+
+func checkKeystoreSnapshots(ks *encryption.Keystore, stableID uint32, stable [encryption.KeySize]byte, want []uint32, iterations uint32) error {
+	for range iterations {
+		if err := checkKeystoreIDs(ks.IDs(), stableID, want); err != nil {
+			return err
 		}
 		// Only the stable entry must survive across these independent reads.
 		if got, ok := ks.DEK(stableID); !ok || got != stable {
@@ -251,6 +282,21 @@ func checkKeystoreSnapshots(ks *encryption.Keystore, stableID uint32, stable [en
 		}
 		if aead, ok := ks.AEAD(stableID); !ok || aead == nil {
 			return errors.New("stable entry lost its AEAD")
+		}
+	}
+	return nil
+}
+
+func checkKeystoreIDs(ids []uint32, stableID uint32, want []uint32) error {
+	if want != nil && !slices.Equal(ids, want) {
+		return errors.Newf("snapshot IDs = %v, want %v", ids, want)
+	}
+	if len(ids) == 0 || ids[0] != stableID {
+		return errors.New("snapshot lost the stable ID")
+	}
+	for i := 1; i < len(ids); i++ {
+		if ids[i] <= ids[i-1] {
+			return errors.New("snapshot IDs are not strictly increasing")
 		}
 	}
 	return nil

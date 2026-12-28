@@ -16,9 +16,14 @@ copy and sort costs throughout the test, as noted in the
 - Keep four writers and sixteen readers, each running 5,000 iterations.
   Give each writer a disjoint ID range. Insert a new ID on each iteration
   and delete the oldest one as the writer advances a bounded window.
-- Keep one stable entry outside those ranges. Check write errors, ordered
-  snapshots without duplicates, and reads of the stable entry during
-  churn. Do not compare independent reads of keys being deleted.
+- Check each write and read back the inserted entry before the same
+  writer can delete it. The final window alone cannot detect a missing
+  entry that would have been deleted.
+- Keep one stable entry outside the writer ranges. Each reader checks
+  the initial state, then the exact snapshot after one insert per writer.
+  Release the remaining iterations for concurrent reads and writes.
+  Check strictly increasing IDs and the stable entry during churn.
+  Do not compare independent reads of keys being deleted.
 - Join all workers and check that exactly the expected IDs remain.
   Failures must not log key material.
 - Change only the concurrent test and its test helpers. Keep the
@@ -26,7 +31,10 @@ copy and sort costs throughout the test, as noted in the
 
 ## Verification
 
-Ignoring new IDs above 1 in a temporary overlay passed the old test and
-failed the final ID comparison in the new one. A duplicate ID also failed
-during reads. Five consecutive runs and all 320 tests in the encryption
-packages passed with the race detector.
+Silently dropping just ID 2 or just ID 106 passed the earlier final-window
+check in all three trials for each ID. The updated test caught each
+omission before eviction. It also detected an incorrect value, a write
+error, missing initial and intermediate snapshots, and a duplicate ID.
+Each of the seven temporary overlays failed as expected in three trials
+without a timeout. The race detector reported no issues in 30 clean runs
+across three CPU settings or in the 320 encryption package tests.
