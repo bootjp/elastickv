@@ -44,7 +44,7 @@ func ReserveV4ParticipantAbort(ctx context.Context, st RaftControlMetadataStore,
 }
 
 func validV4AbortJob(ctx context.Context, st RaftControlMetadataStore, job uint64) bool {
-	return validV4JobID(job) && v4IndexedScope(ctx, st) != nil
+	return validV4JobID(job) && v4IndexedScope(ctx, st).active()
 }
 
 func readOrInitializeV4AbortLedger(ctx context.Context, st RaftControlMetadataStore) (v4ControlBudget, error) {
@@ -52,8 +52,8 @@ func readOrInitializeV4AbortLedger(ctx context.Context, st RaftControlMetadataSt
 	if err != nil || found {
 		return global, err
 	}
-	scope, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok {
+	scope := v4IndexedScope(ctx, st).pebble
+	if scope == nil {
 		return global, ErrRaftControlScopeRequired
 	}
 	err = initializeV4IsolatedBudget(ctx, scope, &global)
@@ -87,7 +87,7 @@ func ReleaseV4AbortReserve(ctx context.Context, st RaftControlMetadataStore, job
 		return err
 	}
 	size, err := v4AbortReserveSize(raw)
-	if err != nil || int64(receiptSize) > size || v4IndexedScope(ctx, st) == nil {
+	if err != nil || int64(receiptSize) > size || !v4IndexedScope(ctx, st).active() {
 		return errors.Join(ErrInvalidExportBudget, err)
 	}
 	global, found, err := readV4IsolatedBudget(ctx, st)
@@ -125,7 +125,7 @@ func StageV4CommitHistoryRelease(ctx context.Context, st RaftControlMetadataStor
 }
 
 func stageV4TerminalHistoryRelease(ctx context.Context, st RaftControlMetadataStore, hold MVCCHistoryHold) error {
-	if v4IndexedScope(ctx, st) == nil {
+	if !v4IndexedScope(ctx, st).active() {
 		return ErrRaftControlScopeRequired
 	}
 	retainer, ok := st.(MVCCHistoryRetainer)
@@ -145,8 +145,8 @@ func stageV4TerminalHistoryRelease(ctx context.Context, st RaftControlMetadataSt
 // StageV4AbortReadinessRetirement removes one guard and its per-job floor.
 // The store-wide applied timestamp stays monotonic.
 func StageV4AbortReadinessRetirement(ctx context.Context, st RaftControlMetadataStore, job uint64) error {
-	scope, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok || scope.v4AbortedReadinessJob != 0 || len(scope.readiness) != 0 {
+	scope := v4IndexedScope(ctx, st).pebble
+	if scope == nil || scope.v4AbortedReadinessJob != 0 || len(scope.readiness) != 0 {
 		return ErrRaftControlScopeRequired
 	}
 	if _, err := ReadV4ParticipantAbort(ctx, st, job); err != nil {
@@ -250,8 +250,8 @@ func stageV4ReservedAbort(ctx context.Context, st RaftControlMetadataStore, job 
 func retireV4AbortControls(ctx context.Context, st RaftControlMetadataStore, job uint64, terminal V4ControlCapacity,
 	brackets []V4BracketCapacity, allowances []byte, global *v4ControlBudget,
 ) error {
-	scope, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok {
+	scope := v4IndexedScope(ctx, st).pebble
+	if scope == nil {
 		return ErrRaftControlScopeRequired
 	}
 	digest := sha256.Sum256(allowances)
@@ -313,8 +313,8 @@ func releaseAbortedV4Generations(ctx context.Context, st RaftControlMetadataStor
 		}
 		return err
 	}
-	scope, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok || codec == nil {
+	scope := v4IndexedScope(ctx, st).pebble
+	if scope == nil || codec == nil {
 		return ErrRaftControlScopeRequired
 	}
 	return retireV4AbortedGenerations(ctx, st, scope, job, brackets, codec)

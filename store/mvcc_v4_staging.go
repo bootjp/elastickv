@@ -61,7 +61,7 @@ var errV4Stream = errors.New("store: inconsistent migration v4 stream")
 // StageHeader reserves this target slot before any pages arrive. The caller
 // may acknowledge the digest only after the enclosing Raft entry commits.
 func (t *MigrationV4Transfer) StageHeader() ([sha256.Size]byte, error) {
-	if v4IndexedScope(t.ctx, t.st) == nil {
+	if !v4IndexedScope(t.ctx, t.st).active() {
 		return [sha256.Size]byte{}, ErrRaftControlScopeRequired
 	}
 	s := t.job
