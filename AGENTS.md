@@ -32,7 +32,7 @@
 - Record HEAD and the staged tree ID (`git write-tree`) before running `git commit-with-why --provider=codex --signoff` (or `--provider=claude` for Claude Code).
 - Check the suggested reason against the quoted design text. If the CLI asks for a reason directly, derive it from the approved design, task or failing test. Use a short imperative subject such as `store: prevent expired keys from reappearing after restart`.
 - Before confirming, check the paths, reason and [required DCO sign-off](CONTRIBUTING.md#developer-certificate-of-origin).
-- [Verify the commit](CONTRIBUTING.md#commits) before reporting success. Check that HEAD advanced, the new commit's tree matches the saved tree and its sign-off matches the author. If a check fails, inspect the result before retrying.
+- [Verify the commit](CONTRIBUTING.md#commits) before reporting success. Check that HEAD advanced and the new commit matches the saved tree and approved subject. Confirm its sign-off matches the author. If a check fails, inspect the result before retrying.
 - Pull requests: describe behavior change, risk, and test evidence (`go test`, lint, Jepsen). Add repro steps for bug fixes.
 
 ## Security & Configuration Tips

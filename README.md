@@ -568,20 +568,19 @@ reads on a single key with 4,096 versions, run
 signature alone does not satisfy this requirement.
 
 We recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
-to record why the change matters. Stage the intended changes, then run
-the following command with Codex or use `--provider=claude` for Claude Code.
-
-```sh
-git commit-with-why --provider=codex --signoff
-```
-
-If the tool asks to send a diff, [inspect the provider input](CONTRIBUTING.md#commits)
-before approving. Even reference files such as `docs/architecture_overview.md`
-can be sent in full. If HEAD or the index changes, decline and restart
-after checking the new input. Check the suggested reason against the
-quoted text. Use a short imperative subject such as
+to record why the change matters. Use a short imperative subject such as
 `store: prevent expired keys from reappearing after restart`.
-You can also use `git commit --signoff`.
+
+Stage only the intended changes and follow the
+[commit and verification steps](CONTRIBUTING.md#commits). They cover
+`--provider=codex` and `--provider=claude` with `--signoff`, plus the
+native Git fallback. Inspect the diff and matching staged documents
+before approving a provider request. Even a preview can send entire files.
+
+Save HEAD and the staged tree before committing. Cancellation can return
+success, and hooks can change the contents or message. Verify that HEAD
+advanced and check the new commit against the saved tree, approved subject
+and required sign-off.
 
 ### Linux load ramp and Split checks
 

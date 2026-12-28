@@ -41,14 +41,19 @@ the provider's quotation against the staged text when available.
   directory and a worktree-only edit outside the diff.
 - Restage at the send prompt, decline and restart. Check that only the
   fresh run sends a request and that it contains the reviewed version.
-- Verify that a preview leaves the index and HEAD unchanged. Starting
-  from an existing commit, cancel at the final prompt. The documented
+- With no sign-off default, check that the preview shows the reviewed
+  subject and one matching sign-off without changing the index or HEAD.
+- Starting from an existing commit, cancel at the final prompt. The documented
   command sequence must return nonzero, keep HEAD and the staged content
   unchanged and omit the previous commit. Repeat with a rejecting hook.
 - Partially stage a tracked file. Exercise both the tool and the native
   Git fallback. Check that the new commit matches the saved index tree,
   the other edit remains unstaged, and the reviewed subject and one
   author-matching sign-off appear in the new commit.
-- In a disposable repository, repeat the agent workflow with a successful
-  pre-commit hook that stages the remaining hunk. Check that HEAD advances
-  but the tree comparison fails and the final `git show` does not run.
+- In a disposable repository, follow the README and agent instructions
+  separately with only a source file staged. Have a successful pre-commit
+  hook stage the remaining hunk. Check that HEAD advances but the tree
+  comparison fails and the final `git show` does not run.
+- Repeat with a commit-msg hook that changes only the subject. Check that
+  the final review catches the changed reason even though the tree and
+  sign-off still match.
