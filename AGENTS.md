@@ -27,7 +27,7 @@
   - `cd jepsen/redis && HOME=$(pwd)/../tmp-home LEIN_HOME=$(pwd)/../.lein LEIN_JVM_OPTS="-Duser.home=$(pwd)/../tmp-home" /tmp/lein test`
 
 ## Commit & Pull Request Guidelines
-- Use [Commit With Why](https://github.com/bootjp/commit-with-why) for authorized commits. Follow the [commit-with-why skill](https://github.com/bootjp/commit-with-why/blob/2b07f96be2b6417e6087862a171410c573a8fcca/skills/commit-with-why/SKILL.md) for provider prompts and sign-off checks.
+- Use [Commit With Why](https://github.com/bootjp/commit-with-why) for authorized commits. Follow the [commit-with-why skill](https://github.com/bootjp/commit-with-why/blob/f1e76d62cc08f0b3f3e7b4c34133936dbce5c65c/skills/commit-with-why/SKILL.md) for provider prompts and sign-off checks.
 - [Inspect the provider input](CONTRIBUTING.md#commits) including expanded renames and the full text of matching staged documents. Run `git commit-with-why --provider=codex --signoff` (or `--provider=claude` for Claude Code). Approve transmission only when sharing that content with the provider is authorized.
 - Check the suggested reason against the quoted design text. If the CLI asks for a reason directly, derive it from the approved design, task or failing test. Use a short imperative subject such as `store: prevent expired keys from reappearing after restart`.
 - Before confirming, check the paths, reason and [required DCO sign-off](CONTRIBUTING.md#developer-certificate-of-origin). Verify that HEAD advanced and that the new commit's trailer matches the author.

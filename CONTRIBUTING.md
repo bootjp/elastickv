@@ -136,12 +136,15 @@ git --no-optional-locks --no-pager --no-replace-objects \
   --unified=2 --no-indent-heuristic --
 ```
 
-Inspect each matching staged document with
-`git --no-replace-objects cat-file blob :path/to/document`, replacing
-`path/to/document` with its repository path. If unsure which files match,
-inspect every staged text file. The tool reads the index before asking
-to send. If HEAD or the index changes, decline and exit. Check the new
-diff and staged documents, then restart the command.
+Read the full text of each matching document in the index. Use the
+[staged document check](https://github.com/bootjp/commit-with-why/blob/f1e76d62cc08f0b3f3e7b4c34133936dbce5c65c/skills/commit-with-why/SKILL.md#inspect-the-provider-input)
+or your Git client's staged file view. The Bash example reads
+NUL-delimited paths from Git and passes each as a quoted argument.
+Never paste a filename from the diff into a shell command.
+
+The tool reads the index before asking to send. If HEAD or the index
+changes, decline and exit. Check the new diff and staged documents,
+then restart the command.
 
 Preview the subject and sign-off first.
 
@@ -170,7 +173,7 @@ and any hook output before retrying.
 To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
 `git commit-with-why -h` does not list `-signoff`,
-[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/2b07f96be2b6417e6087862a171410c573a8fcca/README.md#build-from-source)
+[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/f1e76d62cc08f0b3f3e7b4c34133936dbce5c65c/README.md#build-from-source)
 or use the Git command below.
 
 ### Developer Certificate of Origin
