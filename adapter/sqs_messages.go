@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/xml"
 	"net/http"
 	"sort"
 	"strconv"
@@ -547,14 +548,23 @@ func (s *SQSServer) sendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeSQSJSON(w, map[string]string{
-		sqsFieldMessageID:              rec.MessageID,
-		sqsFieldMD5OfMessageBody:       rec.MD5OfBody,
-		sqsFieldMD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
+	writeSQSJSON(w, &sqsSendMessageResult{
+		MessageID:              rec.MessageID,
+		MD5OfMessageBody:       rec.MD5OfBody,
+		MD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
 	})
 }
 
-func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sqsSendMessageInput) (map[string]string, error) {
+// Single sends include an empty attribute digest in JSON but omit it in Query XML.
+type sqsSendMessageResult struct {
+	XMLName                xml.Name `json:"-" xml:"SendMessageResult"`
+	MessageID              string   `json:"MessageId" xml:"MessageId"`
+	MD5OfMessageBody       string   `json:"MD5OfMessageBody" xml:"MD5OfMessageBody"`
+	MD5OfMessageAttributes string   `json:"MD5OfMessageAttributes" xml:"MD5OfMessageAttributes,omitempty"`
+	SequenceNumber         string   `json:"SequenceNumber,omitempty" xml:"SequenceNumber,omitempty"`
+}
+
+func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sqsSendMessageInput) (*sqsSendMessageResult, error) {
 	throttleEpoch := s.throttle.queueEpoch(queueName)
 	meta, readTimestamp, apiErr := s.loadQueueMetaForSend(ctx, queueName, []byte(in.MessageBody))
 	if apiErr != nil {
@@ -600,10 +610,10 @@ func (s *SQSServer) sendMessageCore(ctx context.Context, queueName string, in sq
 	if err := s.dispatchSQSMutation(dispatchCtx, req); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return map[string]string{
-		sqsFieldMessageID:        rec.MessageID,
-		"MD5OfMessageBody":       rec.MD5OfBody,
-		"MD5OfMessageAttributes": md5OfAttributesHex(in.MessageAttributes),
+	return &sqsSendMessageResult{
+		MessageID:              rec.MessageID,
+		MD5OfMessageBody:       rec.MD5OfBody,
+		MD5OfMessageAttributes: md5OfAttributesHex(in.MessageAttributes),
 	}, nil
 }
 
