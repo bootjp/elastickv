@@ -144,12 +144,13 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
-		name        string
-		rejectKey   string
-		wantPayload bool
+		name                 string
+		rejectKey            string
+		wantPayloadClaimHeld bool
+		wantPayloadStored    bool
 	}{
 		{name: "payload", rejectKey: payloadObject},
-		{name: "manifest", rejectKey: manifestObject, wantPayload: true},
+		{name: "manifest", rejectKey: manifestObject, wantPayloadClaimHeld: true, wantPayloadStored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -166,14 +167,14 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 			})
 			require.ErrorIs(t, err, store.rejectErr)
 			require.Nil(t, result)
-			require.Equal(t, tc.wantPayload, store.payloadClaimHeld)
+			require.Equal(t, tc.wantPayloadClaimHeld, store.payloadClaimHeld)
 
 			_, exists, err := local.HeadObject(ctx, manifestObject)
 			require.NoError(t, err)
 			require.False(t, exists)
 			_, exists, err = local.HeadObject(ctx, payloadObject)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantPayload, exists)
+			require.Equal(t, tc.wantPayloadStored, exists)
 
 			claim, err := local.AcquireObjectClaim(ctx, payloadObject)
 			require.NoError(t, err)
