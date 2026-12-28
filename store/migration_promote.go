@@ -150,11 +150,10 @@ func (s *mvccStore) MigrationPromotionState(_ context.Context, jobID uint64) (Pr
 }
 
 func (s *mvccStore) removeVersionLocked(key []byte, commitTS uint64) {
-	existing, ok := s.entryTreeGet(key)
+	versions, ok := s.entryTreeGet(key)
 	if !ok {
 		return
 	}
-	versions, _ := existing.([]VersionedValue)
 	idx := findVersionIndex(versions, commitTS)
 	if idx < 0 {
 		return

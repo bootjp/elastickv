@@ -45,12 +45,11 @@ func (s *mvccStore) ListLocalChunkBlobs(ctx context.Context) ([]s3keys.LocalChun
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 	var blobs []s3keys.LocalChunkBlob
-	it := s.entryTreeIterator()
-	for it.Next() {
+	for key, versions := range s.entryTreeView().forward(nil) {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		key, _ := it.Key().([]byte)
+
 		if !bytes.HasPrefix(key, []byte(s3keys.ChunkBlobPrefix)) {
 			continue
 		}
@@ -58,7 +57,7 @@ func (s *mvccStore) ListLocalChunkBlobs(ctx context.Context) ([]s3keys.LocalChun
 		if !valid || !bytes.Equal(key, s3keys.ChunkBlobKey(sha)) {
 			continue
 		}
-		versions, _ := it.Value().([]VersionedValue)
+
 		if len(versions) == 0 {
 			continue
 		}
