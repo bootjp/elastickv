@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -354,10 +355,49 @@ func hashMVCCWALSegmentBoundaries(next hash.Hash, file *os.File, previousEnd, en
 	// shared bytes under both lengths in one pass.
 	writeWALSegmentHeader(previous, file, previousEnd)
 	writeWALSegmentHeader(next, file, end)
-	if err := hashWALSegmentBytes(io.MultiWriter(previous, next), file, 0, previousEnd); err != nil {
+	if err := hashWALSharedPrefix(previous, next, file, previousEnd); err != nil {
 		return nil, err
 	}
 	return previous, hashWALSegmentBytes(next, file, previousEnd, end)
+}
+
+const walParallelHashMinBytes = 4 << 20
+const walParallelHashBufferBytes = 256 << 10
+
+func hashWALSharedPrefix(previous, next hash.Hash, file *os.File, end int64) error {
+	if end < walParallelHashMinBytes || runtime.GOMAXPROCS(0) < 2 {
+		return hashWALSegmentBytes(io.MultiWriter(previous, next), file, 0, end)
+	}
+
+	reader := io.NewSectionReader(file, 0, end)
+	chunks, stopped := make(chan []byte), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for chunk := range chunks {
+			_, _ = previous.Write(chunk)
+		}
+	}()
+	defer func() {
+		close(chunks)
+		<-stopped
+	}()
+
+	buffers := new([2][walParallelHashBufferBytes]byte)
+	for position, slot := int64(0), 0; position < end; slot ^= 1 {
+		chunk := buffers[slot][:min(end-position, walParallelHashBufferBytes)]
+		if _, err := io.ReadFull(reader, chunk); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return errors.WithStack(err)
+		}
+		// The worker finishes the preceding chunk before receiving this one.
+		// The next iteration can therefore overwrite the other buffer.
+		chunks <- chunk
+		_, _ = next.Write(chunk)
+		position += int64(len(chunk))
+	}
+	return nil
 }
 
 func hashSynchronizedWALSegment(h hash.Hash, f *os.File, end int64) error {

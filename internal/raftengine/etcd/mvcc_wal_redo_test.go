@@ -672,12 +672,7 @@ func BenchmarkMVCCWALHardStateOnly(b *testing.B) {
 }
 
 func BenchmarkMVCCWALSaveReadback42MiB(b *testing.B) {
-	const entrySize = 4 << 10
-	body := bytes.Repeat([]byte{'a'}, entrySize)
-	history := make([]*raftpb.Entry, (42<<20)/entrySize)
-	for i := range history {
-		history[i] = &raftpb.Entry{Term: proto.Uint64(1), Index: proto.Uint64(uint64(i) + 4), Data: body}
-	}
+	history := benchmarkMVCCWALHistory()
 	j, storage := benchmarkMVCCWALSnapshot(b, 64, history...)
 	before := j.current.Boundary
 	state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(before.Last)}
@@ -687,13 +682,38 @@ func BenchmarkMVCCWALSaveReadback42MiB(b *testing.B) {
 	require.NoError(b, storage.Sync())
 	walDir := filepath.Join(j.dir, walDirName)
 	b.ReportAllocs()
-	b.SetBytes(int64(len(history)) * entrySize)
+	b.SetBytes(42 << 20)
 	for b.Loop() {
 		observed, _, err := j.readSynchronizedPreparation(b.Context(), walDir, p)
 		if err != nil || observed.boundary.logical() != p.After {
 			b.Fatalf("synchronized WAL differs from the preparation: %v", err)
 		}
 	}
+}
+
+func BenchmarkMVCCWALSaveSynchronized42MiB(b *testing.B) {
+	journal, storage := benchmarkMVCCWALSnapshot(b, 64, benchmarkMVCCWALHistory()...)
+	storage.mvccJournal = journal
+	before := journal.current.Boundary
+	term := before.Term
+	b.ReportAllocs()
+	for b.Loop() {
+		term++
+		state := &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(before.Last)}
+		if err := storage.Save(state, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func benchmarkMVCCWALHistory() []*raftpb.Entry {
+	const entrySize = 4 << 10
+	body := bytes.Repeat([]byte{'a'}, entrySize)
+	history := make([]*raftpb.Entry, (42<<20)/entrySize)
+	for i := range history {
+		history[i] = &raftpb.Entry{Term: proto.Uint64(1), Index: proto.Uint64(uint64(i) + 4), Data: body}
+	}
+	return history
 }
 
 func benchmarkMVCCWALSnapshot(b *testing.B, size int, history ...*raftpb.Entry) (*mvccWALJournal, *nativeRaftStorage) {
