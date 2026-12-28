@@ -76,21 +76,14 @@ func UnmarshalSetMetaDelta(b []byte) (SetMetaDelta, error) {
 func SetMetaKey(userKey []byte) []byte {
 	buf := make([]byte, 0, len(SetMetaPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, SetMetaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // SetMemberKey builds the per-member key for a set member.
 func SetMemberKey(userKey, member []byte) []byte {
 	buf := make([]byte, 0, len(SetMemberPrefix)+wideColKeyLenSize+len(userKey)+len(member))
 	buf = append(buf, SetMemberPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	buf = append(buf, member...)
 	return buf
 }
@@ -99,11 +92,7 @@ func SetMemberKey(userKey, member []byte) []byte {
 func SetMemberScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(SetMemberPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, SetMemberPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // ExtractSetMemberName extracts the member name from a set member key.
@@ -119,10 +108,7 @@ func ExtractSetMemberName(key, userKey []byte) []byte {
 func SetMetaDeltaKey(userKey []byte, commitTS uint64, seqInTxn uint32) []byte {
 	buf := make([]byte, 0, len(SetMetaDeltaPrefix)+wideColKeyLenSize+len(userKey)+deltaKeyTSSize+deltaKeySeqSize)
 	buf = append(buf, SetMetaDeltaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], commitTS)
 	buf = append(buf, ts[:]...)
@@ -136,11 +122,7 @@ func SetMetaDeltaKey(userKey []byte, commitTS uint64, seqInTxn uint32) []byte {
 func SetMetaDeltaScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(SetMetaDeltaPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, SetMetaDeltaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // IsSetMetaKey reports whether the key is a set metadata key.
