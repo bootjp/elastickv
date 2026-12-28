@@ -1,0 +1,125 @@
+package server
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/stretchr/testify/require"
+)
+
+func newV4HistoryTarget(t *testing.T, engine *raftenginetest.StubEngine) *clusterbootstrap.GroupRuntime {
+	t.Helper()
+	gate := bootstrapIngressFixture(t)
+	bootstrapIngressLoadCatalog(t, gate)
+	return &clusterbootstrap.GroupRuntime{
+		GroupRuntime:    &noderuntime.GroupRuntime{Spec: noderuntime.GroupSpec{ID: 1}, Engine: engine},
+		BootstrapDomain: gate.Domain,
+	}
+}
+
+func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
+	for stage, name := range []string{"commit timestamp fence", "migration version identity"} {
+		for _, tc := range []struct {
+			reason string
+			result *raftengine.ProposalResult
+		}{
+			{"missing result", nil},
+			{"missing commit index", &raftengine.ProposalResult{}},
+			// An apply rejection is final even if the same error can occur before append.
+			{"rejected on apply", &raftengine.ProposalResult{CommitIndex: 2, Response: kv.ErrVersionCASUnavailable}},
+		} {
+			t.Run(name+"/"+tc.reason, func(t *testing.T) {
+				calls := 0
+				var admitted context.Context
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+					calls++
+					if calls == stage+1 {
+						admitted = ctx
+						return tc.result, nil
+					}
+					return &raftengine.ProposalResult{CommitIndex: 1}, nil
+				}}
+				err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
+				require.ErrorContains(t, err, name+": "+tc.reason)
+				require.Equal(t, stage+1, calls)
+				require.ErrorIs(t, admitted.Err(), context.Canceled)
+			})
+		}
+	}
+}
+
+func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
+	engine := &raftenginetest.StubEngine{}
+	rt := newV4HistoryTarget(t, engine)
+	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	deadline, _ := parent.Deadline()
+	var calls []context.Context
+	engine.ProposeFunc = func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
+		require.NoError(t, rt.BootstrapDomain.Admission.ValidateResult(ctx))
+		until, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, deadline, until)
+		proof, attached := raftengine.VersionCASProposalProof(ctx)
+		calls = append(calls, ctx)
+		if len(calls) <= 2 {
+			require.Equal(t, kv.EncodeCommitTSFenceActivation(), data)
+			require.False(t, attached)
+			if len(calls) == 1 {
+				return nil, raftengine.ErrStaleAdmissionTerm
+			}
+			require.ErrorIs(t, calls[0].Err(), context.Canceled)
+			engine.StatusValue = raftengine.Status{Term: 7, ConfigurationIndex: 3}
+			return &raftengine.ProposalResult{CommitIndex: 4}, nil
+		}
+		require.Equal(t, kv.EncodeMigrationVersionIdentityActivation(), data)
+		require.Equal(t, calls[1].Done(), ctx.Done())
+		require.True(t, attached)
+		require.Equal(t, raftengine.VersionCASProof{Term: 7, ConfigurationIndex: 3}, proof)
+		return &raftengine.ProposalResult{CommitIndex: 5}, nil
+	}
+	require.NoError(t, waitV4HistoryFences(parent, rt))
+	require.Len(t, calls, 3)
+	require.ErrorIs(t, calls[1].Err(), context.Canceled)
+	require.NoError(t, parent.Err())
+}
+
+func TestV4HistoryFencesIdentifyRevokedAdmission(t *testing.T) {
+	engine := &raftenginetest.StubEngine{}
+	rt := newV4HistoryTarget(t, engine)
+	engine.ProposeFunc = func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+		return nil, context.Canceled
+	}
+	// Finishing a live admission must not make a proposal error retryable.
+	err := enableV4HistoryFences(t.Context(), rt)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, raftadmission.ErrStale)
+
+	engine.ProposeFunc = func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+		bootstrapIngressObserve(t, rt.BootstrapDomain.Admission, 2)
+		return nil, ctx.Err()
+	}
+	err = enableV4HistoryFences(t.Context(), rt)
+	require.ErrorIs(t, err, raftadmission.ErrStale)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestV4HistoryFencesStopWhenParentCanceled(t *testing.T) {
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+		calls++
+		cancel()
+		return nil, raftengine.ErrStaleAdmissionTerm
+	}}
+	require.ErrorIs(t, waitV4HistoryFences(parent, newV4HistoryTarget(t, engine)), context.Canceled)
+	require.Equal(t, 1, calls)
+}

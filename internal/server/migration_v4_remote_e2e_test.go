@@ -19,6 +19,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -1020,11 +1021,7 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 	t.Helper()
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		enableV4HistoryFences(c, ctx, rt)
-	}, enablementE2EWait, 35*time.Millisecond)
+	require.NoError(t, waitV4HistoryFences(t.Context(), rt))
 	st := testutil.RequireType[scopedMigrationActivationStore](t, rt.Store)
 	var publication kv.MigrationDrainPublication
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
@@ -1045,20 +1042,64 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 	}, enablementE2EWait, 35*time.Millisecond)
 }
 
-// Each idempotent activation attempt carries a fresh Data operation. During
-// initial elections, another local group's authority can revoke that operation.
-func enableV4HistoryFences(c *assert.CollectT, ctx context.Context, rt *clusterbootstrap.GroupRuntime) {
+func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRuntime) error {
+	// Bound both idempotent proposals and every retry by one readiness deadline.
+	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
+	defer cancel()
+	for ctx.Err() == nil {
+		err := enableV4HistoryFences(ctx, rt)
+		if err == nil || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
+			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrVersionCASUnavailable) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Wrapf(ctx.Err(), "waiting for history activation after %v", err)
+		case <-time.After(35 * time.Millisecond):
+		}
+	}
+	return ctx.Err()
+}
+
+func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {
 	owned, finish, err := rt.BootstrapDomain.OperationAdmission(ctx, rt.Spec.ID, kv.AdmissionData)
-	require.NoError(c, err)
-	defer func() { _ = finish(context.Canceled) }()
-	result, err := rt.Engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
-	require.NoError(c, err)
-	require.Nil(c, result.Response)
-	state := rt.Engine.Status()
-	proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
-	result, err = rt.Engine.Propose(raftengine.WithVersionCASProof(owned, proof), kv.EncodeMigrationVersionIdentityActivation())
-	require.NoError(c, finish(err))
-	require.Nil(c, result.Response)
+	if err != nil {
+		return errors.Wrap(err, "admit history activation")
+	}
+	err = proposeV4HistoryFence(owned, rt.Engine, "commit timestamp fence", kv.EncodeCommitTSFenceActivation())
+	if err == nil {
+		state := rt.Engine.Status()
+		proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
+		err = proposeV4HistoryFence(raftengine.WithVersionCASProof(owned, proof), rt.Engine,
+			"migration version identity", kv.EncodeMigrationVersionIdentityActivation())
+	}
+	// An election in another local group can revoke just this admission.
+	// Check before finish, which cancels the owned context on every path.
+	if errors.Is(err, context.Canceled) && owned.Err() != nil && ctx.Err() == nil {
+		err = errors.Join(raftadmission.ErrStale, err)
+	}
+	return finish(err)
+}
+
+func proposeV4HistoryFence(ctx context.Context, proposer raftengine.Proposer, name string, data []byte) error {
+	result, err := proposer.Propose(ctx, data)
+	if err != nil {
+		return errors.Wrap(err, name)
+	}
+	if result == nil {
+		return errors.Errorf("%s: missing result", name)
+	}
+	if result.CommitIndex == 0 {
+		return errors.Errorf("%s: missing commit index", name)
+	}
+	if result.Response != nil {
+		// An FSM rejection is terminal even if it names an admission error.
+		return errors.Errorf("%s: rejected on apply: %v", name, result.Response)
+	}
+	return nil
 }
 
 func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.BaselineManifest {
