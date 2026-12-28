@@ -49,3 +49,6 @@ the provider's quotation against the staged text when available.
   Git fallback. Check that the new commit matches the saved index tree,
   the other edit remains unstaged, and the reviewed subject and one
   author-matching sign-off appear in the new commit.
+- In a disposable repository, repeat the agent workflow with a successful
+  pre-commit hook that stages the remaining hunk. Check that HEAD advances
+  but the tree comparison fails and the final `git show` does not run.
