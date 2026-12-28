@@ -79,21 +79,25 @@ theorem invariant {c : Contract} {s : State} (run : Reachable c s) : Safe c s :=
   | start => exact initial_safe _ _
   | next _ step ih => exact preserves ih step
 
+-- Relative zero denotes the authenticated base, not a missing ReadIndex.
 def CanRead (s : State) (target : Nat) : Prop :=
-  s.stopped = false ∧ 0 < target ∧ target ≤ s.applied
+  s.stopped = false ∧ target ≤ s.applied
+
+theorem recovered_base_readable (e : Nat) : CanRead (initial e) 0 := by
+  simp [CanRead, initial]
 
 theorem read_depends_only_on_verified_work {c : Contract} {s : State}
     (run : Reachable c s) {target i n : Nat} (read : CanRead s target)
     (visible : i ≤ target) (pos : 0 < n) (needed : n ≤ c.needs s.epoch i) :
     c.verified s.epoch n := by
   obtain ⟨_, gate, cert⟩ := invariant run
-  exact cert n pos (Nat.le_trans needed (Nat.le_trans (c.ordered s.epoch i _ (Nat.le_trans visible read.2.2)) gate))
+  exact cert n pos (Nat.le_trans needed (Nat.le_trans (c.ordered s.epoch i _ (Nat.le_trans visible read.2)) gate))
 
 theorem pending_blocks_dependent_read {c : Contract} {s : State}
     (run : Reachable c s) {target : Nat} (pending : s.retired < c.needs s.epoch target) :
     ¬ CanRead s target := by
   intro read
-  exact Nat.not_lt_of_ge (Nat.le_trans (c.ordered s.epoch _ _ read.2.2)
+  exact Nat.not_lt_of_ge (Nat.le_trans (c.ordered s.epoch _ _ read.2)
     (invariant run).2.1) pending
 
 theorem independent_read_survives_issue {s : State} {target : Nat}
@@ -121,7 +125,7 @@ theorem linearizable {α : Type} (h : History) (stateAfter : Nat → α)
     (ordered : start ≤ sample ∧ sample ≤ capture ∧ capture ≤ reply)
     (read : CanRead s (h.commit sample)) (committed : s.applied ≤ h.commit capture) :
     ∃ t, start ≤ t ∧ t ≤ reply ∧ stateAfter (h.commit t) = stateAfter s.applied := by
-  have lo := read.2.2
+  have lo := read.2
   have within : ∀ k, sample ≤ k → s.applied ≤ h.commit k →
       ∃ t, sample ≤ t ∧ t ≤ k ∧ h.commit t = s.applied := by
     intro k
@@ -216,7 +220,7 @@ inductive Trace (c : Contract) : State → Observations → State → Prop where
 inductive Serial (c : Contract) : Sync → Observations → Sync → Prop where
   | done (s) : Serial c s [] s
   | step {s u t obs} : Atomic c s u → Serial c u obs t → Serial c s obs t
-  | read {s t : Sync} {obs i} : s.stopped = false → 0 < i → i ≤ s.applied →
+  | read {s t : Sync} {obs i} : s.stopped = false → i ≤ s.applied →
       Serial c s obs t → Serial c s ((i, s.applied) :: obs) t
 
 theorem same_observations {c : Contract} {s t : State} {obs : Observations}
@@ -227,7 +231,7 @@ theorem same_observations {c : Contract} {s t : State} {obs : Observations}
     rcases simulates_atomic transition with eq | atom
     · rw [eq]; exact ih
     · exact .step atom ih
-  | read r _ ih => exact .read r.1 r.2.1 r.2.2 ih
+  | read r _ ih => exact .read r.1 r.2 ih
 
 -- One ordinary completion as seen by the owner. ok represents the result
 -- of Save after sync, physical readback and journal confirmation.
@@ -345,7 +349,7 @@ theorem failure_wins_even_after_selection (g : Gate) (r : Receipt) :
 
 theorem success_observes_verified_prefix {g : Gate} {c : Contract}
     (run : Reachable c g.core) {target : Nat}
-    (selected : 0 < target ∧ target ≤ g.core.applied)
+    (selected : target ≤ g.core.applied)
     (sent : sendSuccess g = true) :
     CanRead g.core target ∧ ∀ n, 0 < n → n ≤ c.needs g.core.epoch g.core.applied →
       c.verified g.core.epoch n := by

@@ -47,12 +47,8 @@ func (p *engineStoragePipeline) publishVerifiedRead(req readRequest) {
 func (p *engineStoragePipeline) retireDiskFence(seq uint64, err error) error {
 	p.failureMu.Lock()
 	defer p.failureMu.Unlock()
-	if p.failure != nil {
-		return p.failure
-	}
-	if err != nil {
-		p.failure = err
-		return err
+	if failure := p.firstFailureLocked(err); failure != nil {
+		return failure
 	}
 	p.diskRetired = maxUint64(p.diskRetired, seq)
 	return nil

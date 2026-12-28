@@ -1,12 +1,14 @@
 package etcd
 
 import (
+	"hash"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
+	etcdraft "go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -100,14 +102,20 @@ func TestAsyncWALRejectsNextUnissuedCompletion(t *testing.T) {
 	require.Equal(t, 1, items)
 }
 
-func TestAsyncWALForeignReceiptLeavesSlotForDrain(t *testing.T) {
-	p := &engineStoragePipeline{diskIssued: 1, diskReceived: 1, diskRetired: 1, diskOutstanding: 1}
-	e := &Engine{storagePipeline: p}
+func newReceiptPermits(t *testing.T) (*storageWorkBudget, *storageWorkPermit, *storageWorkPermit) {
+	t.Helper()
 	budget := newStorageWorkBudget(2, 2)
 	a, err := budget.tryAcquire(1)
 	require.NoError(t, err)
 	b, err := budget.tryAcquire(1)
 	require.NoError(t, err)
+	return budget, a, b
+}
+
+func TestAsyncWALForeignReceiptLeavesSlotForDrain(t *testing.T) {
+	p := &engineStoragePipeline{diskIssued: 1, diskReceived: 1, diskRetired: 1, diskOutstanding: 1}
+	e := &Engine{storagePipeline: p}
+	budget, a, b := newReceiptPermits(t)
 	genuine := &pipelineTask{permit: a}
 	p.issueDiskTask(genuine)
 	foreign := &pipelineTask{diskOwner: &engineStoragePipeline{}, diskSequence: genuine.diskSequence}
@@ -118,7 +126,7 @@ func TestAsyncWALForeignReceiptLeavesSlotForDrain(t *testing.T) {
 	require.Equal(t, 1, p.diskOutstanding)
 
 	// The fatal error persists, but genuine work must still release both permits.
-	err = e.consumePipelineDisk(storageWorkCompletion{token: genuine, permit: b}, true, nil)
+	err := e.consumePipelineDisk(storageWorkCompletion{token: genuine, permit: b}, true, nil)
 	require.ErrorIs(t, err, errInvalidStorageWork)
 	require.Equal(t, uint64(2), p.diskReceived)
 	require.Equal(t, uint64(1), p.diskRetired)
@@ -175,21 +183,55 @@ func TestAsyncWALReadPriorityIsBounded(t *testing.T) {
 
 // Reproduce the interleaving between an owner-loop precheck and publication.
 func TestAsyncWALFailureWinsPublication(t *testing.T) {
-	p := &engineStoragePipeline{}
-	e := &Engine{storagePipeline: p, applied: 1, pendingReads: make(map[uint64]readRequest)}
-	done := make(chan readResult, 1)
-	e.storePendingRead(readRequest{id: 1, target: 1, done: done, waitApplied: true})
-	require.NoError(t, p.firstFailure(nil))
-	failed := make(chan struct{})
-	go func() { p.firstFailure(errInvalidStorageWork); close(failed) }()
-	<-failed
-	e.resolveReadyReads()
-	select {
-	case got := <-done:
-		require.ErrorIs(t, got.err, errInvalidStorageWork)
-	default:
-		t.Fatal("missing failure response")
+	for name, applied := range map[string]uint64{"at target": 1, "past target": 2} {
+		t.Run(name, func(t *testing.T) {
+			p := &engineStoragePipeline{}
+			e := &Engine{storagePipeline: p, applied: applied, pendingReads: make(map[uint64]readRequest)}
+			done := make(chan readResult, 1)
+			e.storePendingRead(readRequest{id: 1, target: 1, done: done, waitApplied: true})
+			require.NoError(t, p.firstFailure(nil))
+			failed := make(chan struct{})
+			go func() { p.firstFailure(errInvalidStorageWork); close(failed) }()
+			<-failed
+			e.resolveReadyReads()
+			select {
+			case got := <-done:
+				require.Zero(t, got.index)
+				require.ErrorIs(t, got.err, errInvalidStorageWork)
+			default:
+				t.Fatal("missing failure response")
+			}
+		})
 	}
+}
+
+func TestAsyncWALNoPreferenceWithoutJournal(t *testing.T) {
+	p := &engineStoragePipeline{diskOutstanding: 1, persist: &nativeRaftStorage{}}
+	e := &Engine{storagePipeline: p, readCh: make(chan readRequest, 1)}
+	e.readCh <- readRequest{ctx: t.Context(), done: make(chan readResult, 1)}
+	require.False(t, e.preferVerificationRead(e.readCh))
+	require.False(t, p.readPreferred)
+	require.Len(t, e.readCh, 1)
+}
+
+func TestAsyncWALReadStateRespectsCancellation(t *testing.T) {
+	e := &Engine{storagePipeline: &engineStoragePipeline{}, pendingReads: make(map[uint64]readRequest)}
+	for _, id := range []uint64{1, 2} {
+		e.storePendingRead(readRequest{id: id, done: make(chan readResult, 1)})
+	}
+	e.cancelPendingRead(1)
+	e.handlePipelineReadStates([]etcdraft.ReadState{
+		{Index: 7, RequestCtx: encodeReadContext(1)},
+		{Index: 7, RequestCtx: encodeReadContext(2)},
+	})
+	_, found := e.pendingRead(1)
+	require.False(t, found)
+	req, found := e.pendingRead(2)
+	require.True(t, found)
+	require.True(t, req.waitApplied)
+	require.Equal(t, uint64(7), req.target)
+	e.cancelPendingRead(2)
+	require.Empty(t, e.readyReads(7))
 }
 
 func TestAsyncWALPublicationHoldsFailureLockThroughSend(t *testing.T) {
@@ -231,11 +273,7 @@ func TestAsyncWALInvalidReceiptPreservesOwner(t *testing.T) {
 		if foreign {
 			owner = &engineStoragePipeline{}
 		}
-		budget := newStorageWorkBudget(2, 2)
-		a, err := budget.tryAcquire(1)
-		require.NoError(t, err)
-		b, err := budget.tryAcquire(1)
-		require.NoError(t, err)
+		budget, a, b := newReceiptPermits(t)
 		task := &pipelineTask{diskOwner: owner, diskSequence: 1, permit: a}
 		e := &Engine{storagePipeline: p}
 		require.ErrorIs(t, e.consumePipelineDisk(storageWorkCompletion{token: task, permit: b}, true, nil), errInvalidStorageWork)
@@ -270,6 +308,7 @@ func newJournalReadRuntime(t *testing.T, fsm *asyncStorageFSM, gate *asyncStorag
 		}
 		if hook != nil {
 			hook.asyncStorageSaveGate = gate
+			hook.journal = j
 			native.Storage = hook
 		}
 		e.persist = native
@@ -320,10 +359,13 @@ func BenchmarkAsyncWALPublishVerifiedRead(b *testing.B) {
 	}
 }
 
+const commitBarrierPayload = "commit barrier"
+
 // Interpose after quorum, when Save persists the new commit index. In the
 // fault case emulate a device reporting success without storing that update.
 // Sync still runs. Only the journal's physical readback can catch the loss.
 type commitReadbackGate struct {
+	journal *mvccWALJournal
 	*asyncStorageSaveGate
 	drop   bool
 	target uint64
@@ -332,19 +374,39 @@ type commitReadbackGate struct {
 func (g *commitReadbackGate) Save(hs *raftpb.HardState, entries []*raftpb.Entry) error {
 	for _, entry := range entries {
 		_, payload, ok := decodeProposalEnvelope(entry.GetData())
-		if ok && string(payload) == "commit barrier" {
+		if ok && string(payload) == commitBarrierPayload {
 			g.target = entry.GetIndex()
 		}
 	}
 	if g.target != 0 && hs.GetCommit() >= g.target {
-		g.entered <- g.target
-		<-g.release
+		index := g.target
 		g.target = 0
 		if g.drop {
+			g.entered <- index
+			<-g.release
 			return nil
 		}
+		// Preparation has already computed its digest. The next clone happens
+		// inside readback after sync and physical validation, before confirm.
+		cloner, ok := g.journal.committed.digest.(hash.Cloner)
+		if !ok {
+			return errInvalidStorageWork
+		}
+		g.journal.committed.digest = &readbackDigestGate{Cloner: cloner, gate: g, index: index}
 	}
 	return g.asyncStorageSaveGate.Save(hs, entries)
+}
+
+type readbackDigestGate struct {
+	hash.Cloner
+	gate  *commitReadbackGate
+	index uint64
+}
+
+func (d *readbackDigestGate) Clone() (hash.Cloner, error) {
+	d.gate.entered <- d.index
+	<-d.gate.release
+	return d.Cloner.Clone()
 }
 
 func TestAsyncWALQuorumReadDuringCommitReadback(t *testing.T) {
@@ -359,7 +421,7 @@ func TestAsyncWALQuorumReadDuringCommitReadback(t *testing.T) {
 			h.ctx = t.Context()
 			defer gate.unblock()
 			before := establishExplicitAsyncStorageLeader(t, h, fsm, gate, []byte("baseline"))
-			write := h.propose([]byte("commit barrier"))
+			write := h.propose([]byte(commitBarrierPayload))
 			index := asyncStorageAwait(t, h, gate.entered, "quorum commit")
 			require.Greater(t, index, before)
 			read := pendingQuorumRead(t, h, index)

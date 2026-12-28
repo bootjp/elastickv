@@ -300,6 +300,10 @@ func (e *Engine) reservePipelineIngress(message raftpb.Message, budget *storageW
 func (p *engineStoragePipeline) firstFailure(err error) error {
 	p.failureMu.Lock()
 	defer p.failureMu.Unlock()
+	return p.firstFailureLocked(err)
+}
+
+func (p *engineStoragePipeline) firstFailureLocked(err error) error {
 	if p.failure == nil && err != nil {
 		p.failure = err
 	}
@@ -483,10 +487,13 @@ func (e *Engine) handlePipelineReadStates(states []etcdraft.ReadState) {
 			if owned := e.storagePipeline.readOwnership[id]; owned != nil {
 				owned.ready, owned.pendingCommit = true, false
 			}
-			if req, found := e.pendingRead(id); found {
+			// Do not reinsert a request removed by concurrent cancellation.
+			e.pending.Lock()
+			if req, found := e.pendingReads[id]; found {
 				req.target, req.waitApplied = state.Index, true
-				e.storePendingRead(req)
+				e.pendingReads[id] = req
 			}
+			e.pending.Unlock()
 		}
 	}
 }
