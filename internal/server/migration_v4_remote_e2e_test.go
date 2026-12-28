@@ -926,16 +926,82 @@ func waitForV4TargetCatchup(t *testing.T, targetLeader *clusterbootstrap.GroupRu
 
 func snapshotV4RedisWrites(t *testing.T, ctx context.Context, remoteTarget *clusterbootstrap.GroupRuntime) {
 	t.Helper()
-	restartIndex := remoteTarget.Engine.Status().AppliedIndex
-	// Advance to the next snapshot with idempotent entries. Snapshotting
-	// every write can force a peer to install snapshots continuously.
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		if remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex {
-			return
+	require.NoError(t, waitV4RedisSnapshot(ctx, remoteTarget), "snapshot includes Redis writes before restart")
+}
+
+func waitV4RedisSnapshot(parent context.Context, target *clusterbootstrap.GroupRuntime) error {
+	// Progress entries advance AppliedIndex too. Only the writes before this
+	// wait must be in the snapshot used for restart.
+	required := target.Engine.Status().AppliedIndex
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
+	defer cancel()
+	attempts := 0
+	// An admission can be canceled independently of either deadline. Capture
+	// both context errors before cleanup and preserve the proposal error.
+	failure := func(err error) error {
+		state := target.Engine.Status()
+		return errors.Wrapf(err,
+			"waiting for Redis snapshot required_index=%d applied_index=%d snapshot_index=%d term=%d progress_attempts=%d elapsed=%s parent_err=%v wait_err=%v",
+			required, state.AppliedIndex, state.LastSnapshotIndex, state.Term, attempts, time.Since(started), parent.Err(), ctx.Err())
+	}
+	if err := checkV4SnapshotMarkers(ctx, target.Store); err != nil {
+		return failure(err)
+	}
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for target.Engine.Status().LastSnapshotIndex < required {
+		select {
+		case <-ctx.Done():
+			return failure(ctx.Err())
+		case <-tick.C:
 		}
-		enableV4HistoryFences(c, ctx, remoteTarget)
-		assert.GreaterOrEqual(c, remoteTarget.Engine.Status().LastSnapshotIndex, restartIndex)
-	}, enablementE2EWait, 50*time.Millisecond, "snapshot includes Redis writes before restart")
+		if target.Engine.Status().LastSnapshotIndex < required {
+			attempts++
+			if err := advanceV4RedisSnapshot(ctx, target); err != nil {
+				return failure(err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkV4SnapshotMarkers(ctx context.Context, st store.MVCCStore) error {
+	fenced, err := kv.CommitTSFenceEnabled(ctx, st)
+	if err != nil {
+		return errors.Wrap(err, "read commit timestamp fence")
+	}
+	if !fenced {
+		return errors.New("commit timestamp fence inactive before snapshot")
+	}
+	active, err := kv.MigrationVersionIdentityEnabled(ctx, st)
+	if err != nil {
+		return errors.Wrap(err, "read migration version identity")
+	}
+	if !active {
+		return errors.New("migration version identity inactive before snapshot")
+	}
+	return nil
+}
+
+func advanceV4RedisSnapshot(ctx context.Context, target *clusterbootstrap.GroupRuntime) error {
+	// Repeating an enabled fence is idempotent, even after the prefix
+	// upgrade. Identity activation requires the original fixed catalog.
+	owned, finish, err := target.BootstrapDomain.OperationAdmission(ctx, target.Spec.ID, kv.AdmissionData)
+	if err != nil {
+		return errors.Wrap(err, "admit snapshot progress")
+	}
+	result, err := target.Engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
+	if err := finish(err); err != nil {
+		return errors.Wrap(err, "propose snapshot progress")
+	}
+	if result == nil || result.CommitIndex == 0 {
+		return errors.New("snapshot progress missing commit index")
+	}
+	if result.Response != nil {
+		return errors.Errorf("snapshot progress rejected on apply: %v", result.Response)
+	}
+	return nil
 }
 
 func enableV4MVCCQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust, artifacts string) {
