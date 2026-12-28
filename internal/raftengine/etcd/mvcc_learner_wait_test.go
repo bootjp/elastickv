@@ -505,7 +505,8 @@ func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAu
 	}
 	require.NoError(t, engine.handleTransportMessage(t.Context(), signed))
 	require.Eventually(t, func() bool {
-		return engine.AppliedIndex() == snapshotCrashIndex && engine.awaitingMVCCLearner.Load() == nil
+		// The applied index can advance before the install proof is available.
+		return engine.AppliedIndex() == snapshotCrashIndex && !engine.ReadinessState().Restoring
 	},
 		mvccLearnerTestWait, 10*time.Millisecond)
 	if engine.transport != nil && senderAddress != "" {
