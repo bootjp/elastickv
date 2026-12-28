@@ -234,34 +234,34 @@ func TestResolveSequenceMutationDoesNotRetryUnclassifiedError(t *testing.T) {
 func Test_value_can_be_deleted(t *testing.T) {
 	t.Parallel()
 	nodes, adders, _ := createNode(t, 3)
-	c := rawKVClient(t, adders)
 	defer shutdown(nodes)
-
+	c := rawKVClient(t, adders)
+	ctx := t.Context()
 	key := []byte("test-key")
-	want := []byte("v")
 
-	_, err := c.RawPut(
-		context.Background(),
-		&pb.RawPutRequest{Key: key, Value: want},
-	)
-	assert.NoError(t, err, "Put RPC failed")
+	for _, value := range []string{"first", "second"} {
+		want := []byte(value)
+		put, err := c.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: want})
+		require.NoError(t, err)
+		require.True(t, put.GetSuccess())
+		require.Positive(t, put.GetCommitIndex())
 
-	_, err = c.RawPut(context.TODO(), &pb.RawPutRequest{Key: key, Value: want})
-	assert.NoError(t, err, "Put RPC failed")
-	assert.Nil(t, err)
+		got, err := c.RawGet(ctx, &pb.RawGetRequest{Key: key})
+		require.NoError(t, err)
+		require.True(t, got.GetExists())
+		require.Equal(t, want, got.GetValue())
+	}
 
-	resp, err := c.RawGet(context.TODO(), &pb.RawGetRequest{Key: key})
-	assert.NoError(t, err, "Get RPC failed")
-	assert.Nil(t, err)
-	assert.True(t, resp.Exists)
-	assert.Equal(t, want, resp.Value)
+	deleted, err := c.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
+	require.NoError(t, err)
+	require.True(t, deleted.GetSuccess())
+	require.Positive(t, deleted.GetCommitIndex())
 
-	_, err = c.RawDelete(context.TODO(), &pb.RawDeleteRequest{Key: key})
-	assert.NoError(t, err, "Delete RPC failed")
-
-	resp, err = c.RawGet(context.TODO(), &pb.RawGetRequest{Key: key})
-	assert.NoError(t, err, "Get RPC failed")
-	assert.False(t, resp.Exists)
+	got, err := c.RawGet(ctx, &pb.RawGetRequest{Key: key})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.False(t, got.GetExists())
+	require.Empty(t, got.GetValue())
 }
 
 func Test_grpc_raw_get_empty_value(t *testing.T) {
