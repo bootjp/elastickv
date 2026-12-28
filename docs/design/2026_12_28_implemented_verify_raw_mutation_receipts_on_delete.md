@@ -1,6 +1,6 @@
 # Verify RawKV mutation receipts before and after deleting a key
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -35,3 +35,15 @@ and return a stale value on a missing read. Compare the original and
 revised test on each case. Exercise the real three-node test repeatedly,
 the existing rejection cases, the adapter package with race detection,
 and lint.
+
+## Result
+
+Each put now has a distinct value, a success flag, a positive commit
+index and an immediate read. The delete gets the same receipt checks.
+The final read must report absence with no residual value.
+
+In temporary overlays, the old test passed when either put did not
+apply, when a put or delete reported failure or index zero, and when
+the missing read returned stale bytes. All seven variations were
+detected by the updated test. The focused and package tests passed
+with race detection.
