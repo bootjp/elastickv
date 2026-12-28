@@ -1,10 +1,10 @@
 # Check compute GET results after transient reads
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 The storage-only endpoint test assumes that after the first successful GET
 the next one cannot fail transiently. A missing-key check received TRYAGAIN
@@ -29,7 +29,9 @@ The initial readiness check also retries wrong values until one matches.
 
 ## Verification
 
-Repeat missing-key reads on a real storage process. In temporary probes
-accept a transient failure followed by the right result, reject a wrong
-first value immediately and fail persistent TRYAGAIN at the deadline.
-Run the endpoint and split tests with the race detector.
+Five endpoint runs and the five selected compute tests passed under the
+race detector, including transfer and split. Three batches of 500 real
+missing-key checks passed after three transient replies in total. Separate
+probes accepted a transient error followed by a correct reply, rejected a
+wrong value and a malformed error immediately, and failed persistent
+TRYAGAIN at the existing deadline.
