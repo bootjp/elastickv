@@ -1,10 +1,10 @@
 # Simplify v2 key fixtures in Pebble tests
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
-## Problem
+## Problem on the base revision
 
 Several tests still describe parity between two Pebble encodings. Their
 format tables now contain only the v2 comparer. The public scan benchmark
@@ -27,6 +27,7 @@ a branch for the retired encoding.
 
 ## Verification
 
-Run the affected tests under the race detector. Check both scan directions
-with visible and physical limits and compare benchmark names with the base.
-Confirm that dropping the last promoted target is visible to the test.
+All 23 selected tests passed under the race detector. Forward and reverse
+scans with visible and physical limits retained the same four benchmark
+names as the base. A temporary overlay that omitted the last promotion
+write passed the old test and failed the new final-target read.
