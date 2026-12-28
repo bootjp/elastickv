@@ -193,11 +193,11 @@ func (s *Service) createOperationEffects(parent uint64, parentMeta *InodeMeta, i
 		HomeSlot: homeSlot, Epoch: initialEpoch, Nlink: nlink, Generation: defaultGeneration}
 	parentMeta.MtimeNsec, parentMeta.CtimeNsec = now, now
 	effects, err := putElems(
-		fskeys.InodeKey(inode), meta,
-		fskeys.HomeKey(inode), Home{HomeSlot: homeSlot, State: HomeStateActive, Epoch: initialEpoch},
-		fskeys.DirEntryKey(parent, name), DirEntry{Inode: inode, Type: typ},
-		fskeys.InodeKey(parent), parentMeta,
-		fskeys.DirVersionKey(parent), unixNsecVersion(now),
+		jsonPut(fskeys.InodeKey(inode), meta),
+		jsonPut(fskeys.HomeKey(inode), Home{HomeSlot: homeSlot, State: HomeStateActive, Epoch: initialEpoch}),
+		jsonPut(fskeys.DirEntryKey(parent, name), DirEntry{Inode: inode, Type: typ}),
+		jsonPut(fskeys.InodeKey(parent), parentMeta),
+		jsonPut(fskeys.DirVersionKey(parent), unixNsecVersion(now)),
 	)
 	if err != nil {
 		return CreateResult{}, nil, err
