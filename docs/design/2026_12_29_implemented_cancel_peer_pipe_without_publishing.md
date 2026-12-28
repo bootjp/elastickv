@@ -1,6 +1,6 @@
 # Cancel the peer metadata pipe without writing
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-29
 
@@ -35,3 +35,19 @@ disconnect before cancellation. Check that the old fixture tries to write
 and that the revised fixture joins with cancellation. Verify an actual
 write failure still reaches the caller. Run both engine cases repeatedly
 with race detection, then run the package race tests and lint.
+
+## Result
+
+The normal path now sends the saved bytes after checking heartbeat
+progress. Closing the channel without a send cancels before or after
+the writer opens. A close error takes precedence over cancellation. The
+early failure fixture no longer reads the peer file before removing it.
+
+The new reader-disconnect regression failed four times with a broken
+pipe before the change. After the change the two real engine cases and
+the regression each passed 100 times under the race detector. Separate
+temporary overlays confirmed that sending to a disconnected reader
+still reports EPIPE and that a close failure still reports EIO.
+
+The etcd engine race suite passed 943 top-level tests with 16 skips.
+Package lint reported no issues.
