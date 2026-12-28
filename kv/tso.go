@@ -648,20 +648,42 @@ func nextTimestampFromAllocator(ctx context.Context, alloc TimestampAllocator, l
 	return ts, nil
 }
 
-func nextTimestampAfterFromAllocator(ctx context.Context, alloc TimestampAllocator, min uint64, label string) (uint64, error) {
-	if after, ok := alloc.(TimestampAfterAllocator); ok {
-		ts, err := after.NextAfter(ctx, min)
-		if err != nil {
-			return 0, errors.Wrap(err, label)
-		}
-		return ts, nil
+// TimestampAfterSource binds lower-bound allocation to one source.
+// Its zero value reports ErrTSOAllocatorRequired.
+type TimestampAfterSource struct {
+	source TimestampAllocator
+	after  TimestampAfterAllocator
+}
+
+// BindTimestampAfter selects the source's lower-bound method if available.
+func BindTimestampAfter(alloc TimestampAllocator) TimestampAfterSource {
+	after, _ := alloc.(TimestampAfterAllocator)
+	return TimestampAfterSource{source: alloc, after: after}
+}
+
+// NextAfter delegates to NextAfter or requires Next to clear min in one call.
+func (s TimestampAfterSource) NextAfter(ctx context.Context, min uint64) (uint64, error) {
+	if s.after != nil {
+		ts, err := s.after.NextAfter(ctx, min)
+		return ts, errors.WithStack(err)
 	}
-	ts, err := nextTimestampFromAllocator(ctx, alloc, label)
+	if s.source == nil {
+		return 0, ErrTSOAllocatorRequired
+	}
+	ts, err := s.source.Next(ctx)
 	if err != nil {
-		return 0, err
+		return 0, errors.WithStack(err)
 	}
 	if ts <= min {
-		return 0, errors.Wrap(ErrTxnCommitTSRequired, label)
+		return 0, ErrTxnCommitTSRequired
+	}
+	return ts, nil
+}
+
+func nextTimestampAfterFromAllocator(ctx context.Context, alloc TimestampAllocator, min uint64, label string) (uint64, error) {
+	ts, err := BindTimestampAfter(alloc).NextAfter(ctx, min)
+	if err != nil {
+		return 0, errors.Wrap(err, label)
 	}
 	return ts, nil
 }
