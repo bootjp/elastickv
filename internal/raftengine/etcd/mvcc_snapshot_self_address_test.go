@@ -179,10 +179,15 @@ func openSnapshotSelfAddressSources(t *testing.T, nodes []*transportTestNode, pe
 ) (leader, follower *Engine) {
 	t.Helper()
 	var engines []*Engine
-	for _, node := range nodes {
+	for i, node := range nodes {
 		auth := f.auth[node.peer.NodeID]
 		cfg := snapshotRouteStartupConfig(node, peers, auth)
 		cfg.GroupID, cfg.Bootstrap = auth.group, false
+		// With A isolated, a split vote can outlast the five-second leader
+		// check. Let the first source campaign while the second can vote.
+		if i == 1 {
+			cfg.ElectionTick = 3 * defaultElectionTick
+		}
 		cfg.StateMachine = &snapshotSelfAddressSourceFSM{
 			mvccSnapshotRouteTestFSM: mvccSnapshotRouteTestFSM{testStateMachine: &testStateMachine{}},
 			payload:                  base.Data,
@@ -192,10 +197,5 @@ func openSnapshotSelfAddressSources(t *testing.T, nodes []*transportTestNode, pe
 		require.NoError(t, savePersistedPeers(node.dir, snapshotIndex(base), peers))
 		engines = append(engines, openSnapshotRouteStartupNode(t, cfg, node.lis))
 	}
-	leader = snapshotRouteTestLeader(t, engines)
-	follower = engines[0]
-	if leader == follower {
-		follower = engines[1]
-	}
-	return leader, follower
+	return snapshotRouteTestLeader(t, engines[:1]), engines[1]
 }

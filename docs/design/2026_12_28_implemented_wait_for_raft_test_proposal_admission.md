@@ -38,6 +38,9 @@ proposePipelineFailureWithoutFollower is unreachable. See the
 - In the failure fixture, fail if a proposal finishes before the expected
   WAL write. Remove the second retry and keep the engine-stop and timeout
   cases.
+- Stagger the two source election timers in the self-address fixture so
+  the initial leader check can run with the third voter partitioned.
+  Keep the five-second leader check and the real vote exchange.
 
 ## Validation
 
@@ -59,6 +62,34 @@ the final proposal three seconds within the original twenty-second
 context. It still checks the advertised address and term, takes the third
 voter offline and restarts the leader after the follower check.
 
+### Elect the first source before testing the route
+
+With voter A isolated, both snapshot sources started elections at term
+5 and voted for themselves. Each rejected the other's vote. Less than
+two seconds remained in the five-second leader check, too little for
+either source's next election. This failure preceded the address change
+and the proposal admission check.
+
+Keep the first source's normal election interval. At the fixture's
+20 ms tick, its initial timeout is 2 to 3.98 seconds. Set the second
+source's election timeout to at least six seconds from startup. Wait
+for the first source to become leader within the original five seconds.
+It still needs the second source's vote. This removes the branch that
+picked a follower after accepting either leader. The longer election
+timeout applies only to the second source, including after the initial
+election. Keep the explicit transfer to A and all checks of its address,
+term, quorum and restart.
+
+### Regression checks
+
+One temporary Go overlay selected an election timeout of 1.6 times each
+source's configured tick count. It delayed pre-vote requests by 750 ms
+and vote requests by 250 ms. Both the synchronous and asynchronous cases
+split the vote before the change. With staggered timers, both elected
+the first source in term 5 and transferred leadership to A in term 6.
+Dropping the vote request between the sources still failed the leader
+check in both cases.
+
 A temporary Go overlay returned one wrapped admission refusal for the
 post-restart quorum check. The original async learner retry case failed
 at the same assertion as the full suite. The revised test committed and
@@ -71,6 +102,7 @@ failure on the original test. The revised test passed after one refusal,
 timed out under continued pressure and returned the stale term error on
 the first attempt.
 
-All 16 focused tests passed four times under the race detector. The
-full etcd engine race suite passed 941 top-level tests and skipped 16
-power-cut or crash-child cases. Package lint reported zero issues.
+All 16 focused tests passed four times under the race detector. Six
+additional runs of the snapshot self-address test passed in both modes.
+The full etcd engine race suite passed 941 top-level tests and skipped
+16 power-cut or crash-child cases. Package lint reported zero issues.
