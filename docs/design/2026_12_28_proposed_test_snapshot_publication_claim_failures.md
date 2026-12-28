@@ -1,0 +1,32 @@
+# Check snapshot publication when object claims fail
+
+Status: Proposed
+Author: bootjp
+Date: 2026-12-28
+
+## Problem
+
+The snapshot offload protocol in [the offload design](2026_07_19_partial_physical_snapshot_object_offload.md)
+requires an exclusive payload claim through manifest commit. The manifest
+also has its own claim. `PublishStore` already requires both claim acquisition
+and refresh at compile time. A private runtime conversion survives only for
+test decorators. Its test still passes if publication stops claiming objects.
+
+## Scope
+
+- Remove the unused production conversion. Embed `PublishStore` in publication
+  test decorators and keep the restore counter on the narrow `ObjectStore`.
+- Replace the conversion test with calls to `PublishPersistedSnapshot` using
+  real persisted input and a local store. Inject a non-retryable acquisition
+  error separately for the exact payload and manifest keys.
+- Require the injected cause and no returned or stored manifest. A rejected
+  payload claim must prevent an upload. A rejected manifest claim may leave
+  the uploaded payload, but its claim must be released for the next publisher.
+- Keep the production claim protocol, retry rules, retention, persisted
+  formats and restore interfaces unchanged.
+
+## Validation
+
+Run the snapshot offload package with the race detector. In temporary
+overlays, bypass each publication claim separately and check that the new
+tests catch both omissions. Check the package with the repository linter.
