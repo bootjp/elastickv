@@ -37,11 +37,9 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 		} {
 			t.Run(name+"/"+tc.reason, func(t *testing.T) {
 				calls := 0
-				var admitted context.Context
-				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
 					calls++
 					if calls == stage+1 {
-						admitted = ctx
 						return tc.result, nil
 					}
 					return &raftengine.ProposalResult{CommitIndex: 1}, nil
@@ -49,7 +47,6 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 				err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
 				require.ErrorContains(t, err, name+": "+tc.reason)
 				require.Equal(t, stage+1, calls)
-				require.ErrorIs(t, admitted.Err(), context.Canceled)
 			})
 		}
 	}
@@ -87,8 +84,35 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 	}
 	require.NoError(t, waitV4HistoryFences(parent, rt))
 	require.Len(t, calls, 3)
-	require.ErrorIs(t, calls[1].Err(), context.Canceled)
 	require.NoError(t, parent.Err())
+}
+
+func TestV4HistoryFencesFinishAdmission(t *testing.T) {
+	// Call a single attempt so cleanup of the retry deadline cannot cancel
+	// an admission that the attempt failed to release.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"committed", nil},
+		{"failed", raftengine.ErrStaleAdmissionTerm},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var owned context.Context
+			engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+				owned = ctx
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return &raftengine.ProposalResult{CommitIndex: 1}, nil
+			}}
+			err := enableV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
+			require.ErrorIs(t, err, tc.err)
+			require.NotNil(t, owned)
+			require.ErrorIs(t, owned.Err(), context.Canceled)
+			require.NoError(t, t.Context().Err())
+		})
+	}
 }
 
 func TestV4HistoryFencesIdentifyRevokedAdmission(t *testing.T) {
