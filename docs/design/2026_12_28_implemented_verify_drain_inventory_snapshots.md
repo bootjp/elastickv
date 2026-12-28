@@ -1,6 +1,6 @@
 # Verify migration drain inventories after snapshot restore
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -12,10 +12,10 @@ the terminal outcomes for each bracket. Both inventories can permit
 activation, so a successful drain check alone cannot distinguish them.
 
 After the MVCC v2 cutover in 486425160, the three snapshot cases in
-`TestRouteScopedMigrationDrainSurvivesSnapshot` all use the same v2 writer
-and publish a completed job. The case labelled as empty never tests an
-empty list. The SST flag only participates in selecting the job list.
-The online cleanup and readiness tests also run identical v2 fixtures
+`TestRouteScopedMigrationDrainSurvivesSnapshot` all used the same v2 writer
+and published a completed job. The case labelled as empty never tested an
+empty list. The SST flag only participated in selecting the job list.
+The online cleanup and readiness tests also ran identical v2 fixtures
 under two format names.
 
 ## Change
@@ -35,7 +35,11 @@ and legacy migration checks remain unchanged.
 
 ## Verification
 
-Check that the snapshot test detects losing an empty list or replacing a
-completed job with an empty list. Use temporary overlays outside the branch.
-Run the migration drain and activation tests with the race detector, check
-the full store package, and run lint.
+Two temporary Go overlays changed the snapshot writer. One omitted the
+empty inventory. The other replaced a completed job with a valid empty
+list. Both passed the old test. The revised test caught the missing
+inventory on readback and the lost job in the full inventory comparison.
+
+Both cases passed five times under `-race` with the normal writer.
+The full store package, including migration drain and activation tests,
+also passed under `-race`. Lint reported no issues.
