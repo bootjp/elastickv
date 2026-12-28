@@ -1,6 +1,6 @@
 # Check the values of individual proxy transaction replies
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -34,3 +34,17 @@ Use the same two local overlays on both versions. Each incorrect
 reply must fail both tests with a real primary. Run all proxy tests
 with race detection and temporary loopback Redis instances. Check
 that the parsed reply test also runs without Redis and run lint.
+
+## Result
+
+The parsed test now checks both a status-like value and distinct
+data. The live test validates the SET status and GET value from EXEC
+before its independent read. Key cleanup runs before proxy shutdown
+even when a check fails.
+
+With temporary overlays, copying either reply into the other slot
+failed both tests. The original tests passed with either fault.
+All 176 proxy tests passed with race detection and two loopback
+Redis instances, including all five integration tests. The two
+parsed transaction tests also passed five times each after the
+instances were stopped. Lint passed.
