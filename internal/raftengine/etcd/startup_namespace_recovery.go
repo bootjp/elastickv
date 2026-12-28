@@ -3,7 +3,6 @@ package etcd
 import (
 	"math"
 
-	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
@@ -19,7 +18,7 @@ func recoverableNamespaceSnapshot(prepared preparedOpenState, fsm StateMachine, 
 	if snapshot == nil {
 		return raftpb.Snapshot{}, errors.New("missing namespace snapshot")
 	}
-	aware, ok := fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(fsm)
 	if !ok || aware.AppliedConfigurationIndex() <= snapshot.GetMetadata().GetIndex() ||
 		prepared.cfg.RecoveredAdmission != nil {
 		return *snapshot, nil

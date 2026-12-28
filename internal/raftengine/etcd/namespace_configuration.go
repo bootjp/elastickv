@@ -8,6 +8,13 @@ import (
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
 
+// Resolve the observer on the machine being examined. A snapshot candidate
+// can differ from the live FSM, and support is independent of the index.
+func appliedConfigurationObserver(fsm StateMachine) (raftengine.AppliedConfigurationAware, bool) {
+	observer, ok := fsm.(raftengine.AppliedConfigurationAware)
+	return observer, ok
+}
+
 func namespaceApplyMembers(state raftpb.ConfState) []uint64 {
 	ids := append(slices.Clone(state.GetVoters()), state.GetVotersOutgoing()...)
 	ids = append(ids, state.GetLearners()...)
@@ -38,7 +45,7 @@ func recordNamespaceConfigurationWithPromotion(fsm StateMachine, index uint64, s
 	if aware, ok := fsm.(raftengine.NamespaceConfigurationAware); ok {
 		return errors.WithStack(aware.RecordAppliedNamespaceConfiguration(index, namespaceApplyMembers(state)))
 	}
-	if aware, ok := fsm.(raftengine.AppliedConfigurationAware); ok {
+	if aware, ok := appliedConfigurationObserver(fsm); ok {
 		return errors.WithStack(aware.RecordAppliedConfiguration(index))
 	}
 	return nil

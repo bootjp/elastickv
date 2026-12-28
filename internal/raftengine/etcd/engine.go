@@ -984,7 +984,7 @@ func (e *Engine) recoverOpenNamespaceConfiguration(prepared preparedOpenState, s
 }
 
 func (e *Engine) hasPostSnapshotProtectedAdd(prepared preparedOpenState) bool {
-	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(e.fsm)
 	if prepared.cfg.RecoveredAdmission == nil || !ok {
 		return false
 	}
@@ -1120,7 +1120,7 @@ func selectAuthenticatedSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []
 func recoverProtectedOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
 	persistedPeers *persistedPeers, persistedPeersOK *bool,
 ) ([]Peer, error) {
-	aware, ok := cfg.StateMachine.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(cfg.StateMachine)
 	if !ok {
 		return nil, errors.New("protected received configuration lacks an FSM index")
 	}
@@ -4212,7 +4212,7 @@ func (e *Engine) recordFSMConfiguration(index uint64, state raftpb.ConfState) er
 }
 
 func (e *Engine) AppliedConfigurationIndex() (uint64, bool) {
-	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(e.fsm)
 	if !ok {
 		return 0, false
 	}
