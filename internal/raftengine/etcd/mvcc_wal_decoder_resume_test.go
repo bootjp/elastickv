@@ -75,3 +75,59 @@ func TestMVCCWALResumeBoundsFrameBeforeAllocation(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.ErrorContains(t, err, "max entry size limit exceeded")
 }
+
+func TestMVCCWALResumeReleasesCheckpointedPayloads(t *testing.T) {
+	j, storage := openMVCCWALTestJournal(t, t.TempDir())
+	t.Cleanup(func() {
+		if storage != nil {
+			require.NoError(t, storage.Close())
+		}
+	})
+	b := j.current.Boundary
+	n := b.Commit + 1
+	state := &raftpb.HardState{Term: proto.Uint64(b.Term), Vote: proto.Uint64(b.Vote), Commit: proto.Uint64(n)}
+	entry := testMVCCWALEntry(n, b.Term, "checkpointed")
+	entry.Data = make([]byte, 1<<20)
+	require.NoError(t, storage.Save(state, []*raftpb.Entry{entry}))
+	require.NoError(t, storage.SaveSnap(&raftpb.Snapshot{Metadata: testSnapshotMetadata(n, b.Term, []uint64{1}), Data: []byte("checkpoint")}))
+	check := func() {
+		t.Helper()
+		require.Empty(t, j.log)
+		require.NotNil(t, j.committed.decoded)
+		image := j.committed.decoded.image
+		require.Zero(t, len(image.entries))
+		require.Empty(t, image.entryIndexes)
+		require.Empty(t, image.entryDigests)
+	}
+	check()
+	require.NoError(t, storage.Close())
+	storage = nil
+	require.NoError(t, j.recover(t.Context(), nil))
+	check()
+	storage = openMVCCWALTestStorage(t, j)
+	state = &raftpb.HardState{Term: proto.Uint64(b.Term + 1), Commit: proto.Uint64(n)}
+	require.NoError(t, storage.Save(state, nil))
+	check()
+	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(n+1, b.Term+1, "next")}))
+	full, log, err := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
+	require.NoError(t, err)
+	require.Equal(t, full, j.current.Boundary)
+	require.Len(t, log, 1)
+	require.Len(t, j.log, 1)
+	require.True(t, proto.Equal(log[0], j.log[0]))
+}
+
+func TestMVCCWALResumeReusesOnlyUnchangedProjection(t *testing.T) {
+	j, storage := openMVCCWALTestJournal(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	b := j.current.Boundary
+	n := b.Commit + 1
+	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(n, b.Term, "first")}))
+	original := j.log[len(j.log)-1]
+	require.NotSame(t, original, j.committed.decoded.image.entries[n])
+	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(n+1, b.Term, "second")}))
+	require.Same(t, original, j.log[len(j.log)-2])
+	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(n, b.Term, "replacement")}))
+	require.Equal(t, "replacement", string(j.log[len(j.log)-1].Data))
+	require.NotSame(t, original, j.log[len(j.log)-1])
+}

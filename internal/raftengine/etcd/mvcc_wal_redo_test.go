@@ -725,6 +725,22 @@ func benchmarkMVCCWALHistory() []*raftpb.Entry {
 
 func benchmarkMVCCWALSnapshot(b *testing.B, size int, history ...*raftpb.Entry) (*mvccWALJournal, *nativeRaftStorage) {
 	b.Helper()
+	return benchmarkMVCCWALWithCommit(b, size, uint64(len(history))+2, history...)
+}
+
+func BenchmarkMVCCWALUncommitted42MiB(b *testing.B) {
+	j, storage := benchmarkMVCCWALWithCommit(b, 64, 2, benchmarkMVCCWALHistory()...)
+	storage.mvccJournal = j
+	term := j.current.Boundary.Term
+	b.ReportAllocs()
+	for b.Loop() {
+		term++
+		require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(2)}, nil))
+	}
+}
+
+func benchmarkMVCCWALWithCommit(b *testing.B, size int, commit uint64, history ...*raftpb.Entry) (*mvccWALJournal, *nativeRaftStorage) {
+	b.Helper()
 	dir := b.TempDir()
 	snapDir := filepath.Join(dir, snapDirName)
 	require.NoError(b, os.Mkdir(snapDir, 0o700))
@@ -738,7 +754,7 @@ func benchmarkMVCCWALSnapshot(b *testing.B, size int, history ...*raftpb.Entry) 
 		testMVCCWALEntry(3, 1, "uncommitted suffix"),
 	}
 	entries = append(entries, history...)
-	commit := uint64(len(entries) - 1)
+
 	require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(commit)}, entries))
 	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: bytes.Repeat([]byte{1}, size)}, filepath.Join(dir, fsmSnapDirName), 1)
 	require.NoError(b, err)

@@ -237,7 +237,7 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 
 func (j *mvccWALJournal) readSynchronizedPreparation(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	if len(p.Snapshot) == 0 {
-		return readMVCCWALSave(ctx, walDir, j.committed, p)
+		return readMVCCWALSave(ctx, walDir, j.committed, j.log, p)
 	}
 	return j.readPreparedResult(ctx, walDir, p)
 }

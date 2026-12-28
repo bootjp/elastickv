@@ -173,11 +173,11 @@ func readMVCCWALWithHash(ctx context.Context, dir, walDir, first string) (mvccWA
 	if err != nil {
 		return mvccWALCommittedHash{}, nil, err
 	}
-	return boundaryFromWALImage(ctx, image, snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm(), baseDigest, mvccWALCommittedHash{})
+	return boundaryFromWALImage(ctx, image, snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm(), baseDigest, mvccWALCommittedHash{}, nil)
 }
 
 func boundaryFromWALImage(ctx context.Context, image *baselineWALImage, base, baseTerm uint64,
-	baseDigest [32]byte, previous mvccWALCommittedHash,
+	baseDigest [32]byte, previous mvccWALCommittedHash, priorLog []*raftpb.Entry,
 ) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	state := image.hardState
 	entries, err := retainedMVCCWALEntries(image, base)
@@ -204,11 +204,8 @@ func boundaryFromWALImage(ctx context.Context, image *baselineWALImage, base, ba
 	}
 	committed, err := boundary.hashEntrySuffix(ctx, previous, entries[offset:])
 	if err == nil && boundary.FirstSegment == boundary.LastSegment {
-		// Preparing a later promotion reads the journal's uncommitted tail.
-		// Keep those mutable protobufs independent of the decoded disk view.
-		for i := committed.boundary.Commit - base; i < uint64(len(entries)); i++ {
-			entries[i] = proto.CloneOf(entries[i])
-		}
+		image.retainDecoderSuffix(entries)
+		separateWALProjection(entries, priorLog, committed.boundary.Commit-base)
 		committed.decoded = &walDecodedPrefix{boundary: committed.boundary, image: image}
 	}
 	return committed, entries, err
@@ -229,7 +226,7 @@ func readActiveMVCCWAL(dir, first string) (*baselineWALImage, error) {
 // A normal save can reuse the immutable base only after the native decoder
 // sees the authorized append and the exact previous physical boundary matches.
 // Recovery and checkpoints read the selected snapshot and digest its payload.
-func readMVCCWALSave(ctx context.Context, dir string, previous mvccWALCommittedHash, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
+func readMVCCWALSave(ctx context.Context, dir string, previous mvccWALCommittedHash, priorLog []*raftpb.Entry, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	before := previous.boundary
 	readback := &mvccWALSaveReadback{prefix: previous.decoded, before: before, entries: p.Entries, state: p.State}
 	image, err := readMVCCWALSegments(dir, before.FirstSegment, readback)
@@ -239,7 +236,7 @@ func readMVCCWALSave(ctx context.Context, dir string, previous mvccWALCommittedH
 	if !readback.verifiedPrefix || len(readback.entries) != 0 || readback.state != nil {
 		return mvccWALCommittedHash{}, nil, errors.New("synchronized WAL differs from the authenticated preparation")
 	}
-	return boundaryFromWALImage(ctx, image, before.SnapshotIndex, before.SnapshotTerm, before.BaseDigest, previous)
+	return boundaryFromWALImage(ctx, image, before.SnapshotIndex, before.SnapshotTerm, before.BaseDigest, previous, priorLog)
 }
 
 type mvccWALSaveReadback struct {

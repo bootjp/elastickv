@@ -25,6 +25,9 @@ func TestMVCCWALSaveEntryCanonical(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, proto.Equal(entry, decoded))
 		require.Equal(t, len(decoded.Data), cap(decoded.Data))
+		if len(decoded.Data) > 0 {
+			require.Same(t, &wire[len(wire)-len(decoded.Data)], &decoded.Data[0])
+		}
 		encoded, err := proto.MarshalOptions{Deterministic: true}.Marshal(decoded)
 		require.NoError(t, err)
 		require.True(t, bytes.Equal(wire, encoded))
