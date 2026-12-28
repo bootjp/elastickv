@@ -86,8 +86,17 @@ The transient update of diskReceived is private to the owner. A racing
 failure before retireDiskFence is modeled by latch followed by deliver.
 A delayed snapshot publication uses finishPipelineDisk and consumes no
 second delivery. Invalid receipts cannot release a foreign or held permit.
-After latch, settlement of a previously verified FSM prefix is modeled
-separately by settled_prefix. The read trace freezes at the failure.
+After latch, issue can still reserve a queue slot following an earlier
+owner precheck. It projects to a silent step. Both machines allow applied
+to advance within the frozen verified fence to settle previously authorized
+work. This overapproximates the possible settlements. Neither transition
+permits a successful read until reopen. Both are included in same_observations.
+
+The two-node test holds the commit update after quorum and waits until
+the owner records the new ReadIndex target. One branch stores the update.
+The other simulates a successful storage call that omitted the commit
+update. Sync succeeds but physical readback rejects it. The dependent
+read and write must both fail without applying the omitted commit.
 The proof assumes one send per private channel, exclusive owner access,
 no sequence wrap, and valid apply authorization. It does not model resource
 reclamation, network delivery, or the contents of write acknowledgments.

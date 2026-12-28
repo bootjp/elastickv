@@ -29,11 +29,15 @@ def Accept (s : State) (e n : Nat) : Prop :=
   s.stopped = false ∧ e = s.epoch ∧ n = s.retired + 1 ∧ n ≤ s.issued
 
 inductive Step (c : Contract) : State → State → Prop where
-  | issue (s) (live : s.stopped = false) :
+  -- An owner that already passed its precheck can still reserve a slot.
+  -- Issuance is unobservable and grants no permission to retire or read.
+  | issue (s : State) :
       Step c s {s with issued := s.issued + 1}
   | complete (s e n) (accept : Accept s e n) (ok : c.verified e n) :
       Step c s {s with retired := n}
-  | applyBatch (s : State) (i : Nat) (live : s.stopped = false)
+  -- Overapproximate settlement of pre-authorized work after latch by
+  -- allowing any forward update within the frozen verified prefix.
+  | applyBatch (s : State) (i : Nat)
       (forward : s.applied ≤ i) (gate : c.needs i ≤ s.retired) :
       Step c s {s with applied := i}
   | stop (s) : Step c s {s with stopped := true}
@@ -62,7 +66,7 @@ theorem preserves {c : Contract} {s t : State} (safe : Safe c s)
     by_cases eq : k = n
     · subst k; exact ok
     · exact cert k pos (by omega)
-  | applyBatch _ _ _ gate => exact ⟨bound, gate, cert⟩
+  | applyBatch _ _ gate => exact ⟨bound, gate, cert⟩
   | stop => exact ⟨bound, applied, cert⟩
   | reopen => exact initial_safe _ _
 
@@ -161,9 +165,9 @@ theorem closed_steps {c : Contract} {s t : State}
     (closed : s.stopped = true) (step : Step c s t) :
     t.stopped = true ∨ t = initial (s.epoch + 1) := by
   cases step with
-  | issue live => simp [closed] at live
+  | issue => exact Or.inl closed
   | complete _ _ accept _ => simp [Accept, closed] at accept
-  | applyBatch _ live _ _ => simp [closed] at live
+  | applyBatch => exact Or.inl closed
   | stop => exact Or.inl rfl
   | reopen => exact Or.inr rfl
 
@@ -181,7 +185,7 @@ inductive Atomic (c : Contract) : Sync → Sync → Prop where
   | save (s : Sync) (live : s.stopped = false)
       (ok : c.verified s.epoch (s.durable + 1)) :
       Atomic c s {s with durable := s.durable + 1}
-  | applyBatch (s : Sync) (i : Nat) (live : s.stopped = false)
+  | applyBatch (s : Sync) (i : Nat)
       (forward : s.applied ≤ i) (gate : c.needs i ≤ s.durable) :
       Atomic c s {s with applied := i}
   | stop (s) : Atomic c s {s with stopped := true}
@@ -195,7 +199,7 @@ theorem simulates_atomic {c : Contract} {s t : State} (step : Step c s t) :
   | complete e n accept ok =>
     obtain ⟨live, rfl, rfl, _⟩ := accept
     exact Or.inr (.save _ live ok)
-  | applyBatch i live f g => exact Or.inr (.applyBatch _ i live f g)
+  | applyBatch i f g => exact Or.inr (.applyBatch _ i f g)
   | stop => exact Or.inr (.stop _)
   | reopen closed => exact Or.inr (.reopen _ closed)
 
@@ -355,6 +359,16 @@ theorem success_observes_verified_prefix {g : Gate} {c : Contract}
 def settle (g : Gate) (i : Nat) : Gate :=
   {g with core := {g.core with applied := i}}
 
+-- Both transitions are in Trace, so same_observations also covers
+-- arbitrary interleavings of reservations and prefix settlement on drain.
+theorem drain_steps {c : Contract} (g : Gate) (i : Nat)
+    (forward : g.core.applied ≤ i) (authorized : c.needs i ≤ g.core.retired) :
+    let s := (latch g).core
+    let t := {s with issued := s.issued + 1}
+    Step c s t ∧ project s = project t ∧
+      Step c t {(settle (latch g) i).core with issued := t.issued} :=
+  ⟨.issue _, rfl, .applyBatch _ i forward authorized⟩
+
 theorem settled_prefix {c : Contract} {g : Gate} (inv : Safe c g.core)
     (i : Nat) (authorized : c.needs i ≤ g.core.retired) :
     Safe c (settle (latch g) i).core ∧ sendSuccess (settle (latch g) i) = false ∧
@@ -374,6 +388,7 @@ theorem rejected_delivery_preserves_slot (g : Gate) (r : Receipt)
   · rfl
 
 #print axioms rejected_delivery_preserves_slot
+#print axioms drain_steps
 #print axioms settled_prefix
 #print axioms delivery_refines_receive
 #print axioms failure_freezes_fence

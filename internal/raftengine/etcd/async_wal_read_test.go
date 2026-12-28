@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
@@ -12,7 +13,7 @@ func TestAsyncWALReadDuringBlockedSave(t *testing.T) {
 	payload := []byte("later write")
 	gate := &asyncStorageSaveGate{payload: payload, entered: make(chan uint64, 1), release: make(chan struct{}), saved: make(chan struct{})}
 	fsm := &asyncStorageFSM{}
-	h := newJournalReadRuntime(t, fsm, gate)
+	h := newJournalReadRuntime(t, fsm, gate, nil)
 	defer gate.unblock()
 	asyncStorageAwait(t, h, h.engine.startedCh, "startup")
 	require.NoError(t, h.engine.handleTransportMessage(h.ctx, raftpb.Message{
@@ -159,7 +160,7 @@ func TestAsyncWALInvalidReceiptPreservesOwner(t *testing.T) {
 
 // Put the gate below the journal, inside the actual Save. Both the actor
 // and the owner see native storage and use authenticated apply admission.
-func newJournalReadRuntime(t *testing.T, fsm *asyncStorageFSM, gate *asyncStorageSaveGate) *asyncStorageRuntime {
+func newJournalReadRuntime(t *testing.T, fsm *asyncStorageFSM, gate *asyncStorageSaveGate, hook *commitReadbackGate) *asyncStorageRuntime {
 	t.Helper()
 	return newNativeStorageRuntime(t, fsm, gate, newStorageRawNode, func(e *Engine) {
 		native, ok := gate.Storage.(*nativeRaftStorage)
@@ -176,6 +177,10 @@ func newJournalReadRuntime(t *testing.T, fsm *asyncStorageFSM, gate *asyncStorag
 		gate.Storage, native.Storage = native.Storage, gate
 		if gate.expectedCloseError != nil {
 			native.Storage = &journalSyncFailure{gate}
+		}
+		if hook != nil {
+			hook.asyncStorageSaveGate = gate
+			native.Storage = hook
 		}
 		e.persist = native
 		e.storagePipeline, err = newEngineStoragePipeline(native)
@@ -198,7 +203,7 @@ func TestAsyncWALJournalFailure(t *testing.T) {
 	payload := []byte("failed append")
 	gate := &asyncStorageSaveGate{payload: payload, entered: make(chan uint64, 1), release: make(chan struct{}), saved: make(chan struct{}), expectedCloseError: errInvalidStorageWork}
 	fsm := &asyncStorageFSM{}
-	h := newJournalReadRuntime(t, fsm, gate)
+	h := newJournalReadRuntime(t, fsm, gate, nil)
 	defer gate.unblock()
 	// Client lifetime is independent of dispatch cancellation on shutdown.
 	h.ctx = t.Context()
@@ -222,5 +227,106 @@ func BenchmarkAsyncWALPublishVerifiedRead(b *testing.B) {
 	for b.Loop() {
 		p.publishVerifiedRead(req)
 		<-req.done
+	}
+}
+
+// Interpose after quorum, when Save persists the new commit index. In the
+// fault case emulate a device reporting success without storing that update.
+// Sync still runs. Only the journal's physical readback can catch the loss.
+type commitReadbackGate struct {
+	*asyncStorageSaveGate
+	drop   bool
+	target uint64
+}
+
+func (g *commitReadbackGate) Save(hs *raftpb.HardState, entries []*raftpb.Entry) error {
+	for _, entry := range entries {
+		_, payload, ok := decodeProposalEnvelope(entry.GetData())
+		if ok && string(payload) == "commit barrier" {
+			g.target = entry.GetIndex()
+		}
+	}
+	if g.target != 0 && hs.GetCommit() >= g.target {
+		g.entered <- g.target
+		<-g.release
+		g.target = 0
+		if g.drop {
+			return nil
+		}
+	}
+	return g.asyncStorageSaveGate.Save(hs, entries)
+}
+
+func TestAsyncWALQuorumReadDuringCommitReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		drop bool
+	}{{"confirm", false}, {"lost write", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &asyncStorageSaveGate{payload: []byte("unused"), entered: make(chan uint64, 1), release: make(chan struct{})}
+			fsm := &asyncStorageFSM{}
+			h := newJournalReadRuntime(t, fsm, gate, &commitReadbackGate{drop: tc.drop})
+			h.ctx = t.Context()
+			defer gate.unblock()
+			before := establishExplicitAsyncStorageLeader(t, h, fsm, gate, []byte("baseline"))
+			write := h.propose([]byte("commit barrier"))
+			index := asyncStorageAwait(t, h, gate.entered, "quorum commit")
+			require.Greater(t, index, before)
+			read := pendingQuorumRead(t, h, index)
+			require.Equal(t, before, h.engine.AppliedIndex())
+			require.Empty(t, read)
+			require.Empty(t, write)
+			gate.unblock()
+			if !tc.drop {
+				got := asyncStorageAwait(t, h, read, "confirmed read")
+				require.NoError(t, got.err)
+				require.Equal(t, index, got.index)
+				require.NoError(t, asyncStorageAwait(t, h, write, "confirmed write").err)
+				return
+			}
+			select {
+			case <-h.engine.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing terminal error")
+			}
+			gate.expectedCloseError = h.engine.Err()
+			require.ErrorContains(t, gate.expectedCloseError, "synchronized WAL differs")
+			select {
+			case got := <-read:
+				require.ErrorIs(t, got.err, gate.expectedCloseError)
+			case <-time.After(5 * time.Second):
+				t.Fatal("no response to dependent read")
+			}
+			requirePipelineFailureProposal(t, write, gate.expectedCloseError)
+			require.Equal(t, before, h.engine.AppliedIndex())
+			require.Equal(t, [][]byte{[]byte("baseline")}, fsm.Applied())
+		})
+	}
+}
+
+func pendingQuorumRead(t *testing.T, h *asyncStorageRuntime, index uint64) <-chan readResult {
+	t.Helper()
+	req := readRequest{id: h.engine.nextID(), ctx: h.ctx, done: make(chan readResult, 1), waitApplied: true}
+	deadline := time.After(5 * time.Second)
+	select {
+	case h.engine.readCh <- req:
+	case <-deadline:
+		t.Fatal("read admission blocked")
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		if r, ok := h.engine.pendingRead(req.id); ok && r.target == index {
+			return req.done
+		}
+		select {
+		case msg := <-h.outbound:
+			h.deliver(t, msg)
+		case <-tick.C:
+		case got := <-req.done:
+			t.Fatalf("premature response: %v", got)
+		case <-deadline:
+			t.Fatal("no quorum read target")
+		}
 	}
 }
