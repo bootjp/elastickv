@@ -34,7 +34,7 @@ func TestSQSFIFODelayFencesStaleRedrive(t *testing.T) {
 			createDelayDLQ(t, srv)
 			id := sendDelayTestMessage(t, srv, "poison", "g")
 			initialCtx, cancelInitial := context.WithTimeout(t.Context(), 5*time.Second)
-			var messages []map[string]any
+			var messages []*sqsReceivedMessage
 			for len(messages) == 0 && initialCtx.Err() == nil {
 				var err error
 				messages, err = srv.scanAndDeliverOnce(initialCtx, fifoDelayTestQueue, sqsReceiveOptions{Max: 1, VisibilityTimeout: 0})
@@ -169,17 +169,17 @@ func TestSQSFIFOIndexedDelayedHeadPrecedesImmediateRedrive(t *testing.T) {
 	messages, err = srv.scanAndDeliverOnce(ctx, fifoDelayDLQ, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, other, messages[0]["MessageId"], "an unrelated visible group must progress past the delayed group")
+	require.Equal(t, other, messages[0].MessageID, "an unrelated visible group must progress past the delayed group")
 	require.NoError(t, srv.setQueueAttributesCore(ctx, fifoDelayDLQ, map[string]string{"DelaySeconds": "0"}))
 	messages, err = srv.scanAndDeliverOnce(ctx, fifoDelayDLQ, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, first, messages[0]["MessageId"])
-	handle, err := decodeClientReceiptHandle(delayNativeString(t, messages[0], "ReceiptHandle"))
+	require.Equal(t, first, messages[0].MessageID)
+	handle, err := decodeClientReceiptHandle(messages[0].ReceiptHandle)
 	require.NoError(t, err)
 	require.NoError(t, srv.deleteMessageCore(ctx, fifoDelayDLQ, handle))
 	messages, err = srv.scanAndDeliverOnce(ctx, fifoDelayDLQ, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, second, messages[0]["MessageId"])
+	require.Equal(t, second, messages[0].MessageID)
 }

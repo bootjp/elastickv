@@ -269,7 +269,7 @@ func TestSQSFIFODelayFencesStaleSend(t *testing.T) {
 	messages, err := srv.scanAndDeliverOnce(ctx, fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, first, messages[0]["MessageId"])
+	require.Equal(t, first, messages[0].MessageID)
 }
 
 func TestSQSFIFODelayPageByteBudget(t *testing.T) {
@@ -384,5 +384,5 @@ func TestSQSFIFODelayPurgeCancelsJob(t *testing.T) {
 	messages, err := srv.scanAndDeliverOnce(context.Background(), fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, id, messages[0]["MessageId"])
+	require.Equal(t, id, messages[0].MessageID)
 }
