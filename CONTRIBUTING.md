@@ -121,11 +121,12 @@ Read the [DCO requirements](#developer-certificate-of-origin) before signing
 off. Stage only the intended changes. The examples use Codex. For Claude
 Code, replace `--provider=codex` with `--provider=claude`.
 
-When a design document is staged, the provider can suggest a reason and
-quote the document. Even a dry run can send the staged diff and the full
-text of matching staged documents. Git can summarize a rename while the
-tool sends the old and new contents in full. From the repository root,
-inspect the diff using the tool's options before approving transmission.
+The provider can suggest a reason and quote a staged document. Even a
+dry run can send the staged diff and the full text of matching documents.
+The tool matches files by path, including `docs/architecture_overview.md`
+outside `docs/design/`. Git can summarize a rename while the tool sends
+the old and new contents in full. From the repository root, inspect the
+diff using the tool's options before approving transmission.
 
 ```sh
 git --no-optional-locks --no-pager --no-replace-objects \
@@ -135,10 +136,12 @@ git --no-optional-locks --no-pager --no-replace-objects \
   --unified=2 --no-indent-heuristic --
 ```
 
-Inspect each matching design document with
+Inspect each matching staged document with
 `git --no-replace-objects cat-file blob :path/to/document`, replacing
-`path/to/document` with its repository path. Repeat these checks if the
-index changes.
+`path/to/document` with its repository path. If unsure which files match,
+inspect every staged text file. The tool reads the index before asking
+to send. If HEAD or the index changes, decline and exit. Check the new
+diff and staged documents, then restart the command.
 
 ```sh
 git commit-with-why --provider=codex --signoff --dry-run
@@ -154,7 +157,7 @@ matches the author before confirming the commit.
 To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
 `git commit-with-why -h` does not list `-signoff`,
-[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/5de4d84892df28e7f6bee6d66569a4a9e134fcc2/README.md#build-from-source)
+[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/2b07f96be2b6417e6087862a171410c573a8fcca/README.md#build-from-source)
 or use the Git command below.
 
 ### Developer Certificate of Origin

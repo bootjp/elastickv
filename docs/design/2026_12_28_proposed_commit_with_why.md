@@ -35,6 +35,10 @@ preserves. Keep that reason in the commit itself, alongside the existing
 Exercise both a staged design and a design committed separately. Check
 the provider's quotation against the staged text when a suggestion is
 available. Compare the documented diff with the provider input for a
-rename. Verify that a preview leaves the index and HEAD unchanged
-and that the commit contains the reviewed reason and one sign-off
-matching the author.
+rename. Compare a full staged document with the captured input after
+editing an unchanged paragraph only in the working tree. Include a
+matching path outside the design directory. Restage at the send prompt,
+decline and restart. Check that only the fresh run sends a request and
+that it contains the reviewed version. Verify that a preview leaves the
+index and HEAD unchanged and that the commit contains the reviewed
+reason and one sign-off matching the author.

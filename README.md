@@ -575,9 +575,11 @@ the following command with Codex or use `--provider=claude` for Claude Code.
 git commit-with-why --provider=codex --signoff
 ```
 
-If a design document is staged, [inspect the provider input](CONTRIBUTING.md#commits)
-before approving transmission. Check the suggested reason
-against the quoted text. Use a short imperative subject such as
+If the tool asks to send a diff, [inspect the provider input](CONTRIBUTING.md#commits)
+before approving. Even reference files such as `docs/architecture_overview.md`
+can be sent in full. If HEAD or the index changes, decline and restart
+after checking the new input. Check the suggested reason against the
+quoted text. Use a short imperative subject such as
 `store: prevent expired keys from reappearing after restart`.
 You can also use `git commit --signoff`.
 
