@@ -106,21 +106,18 @@ func TestExternalSnapshotRejectsCleartextRowsAfterStorageCutover(t *testing.T) {
 
 func verifyExternalEncryptedSnapshot(t *testing.T, bearing bool) {
 	t.Helper()
-	source := newEncryptedStoreFixture(t, 7)
-
-	require.NoError(t, source.mvcc.PutAt(t.Context(), []byte("encrypted"), []byte("payload !migstage|ownership"), 20, 0))
-	seedExternalExistingEpoch(t, source.mvcc)
+	source, options := snapshotSourceForFormat(t, "encrypted-native")
+	require.NoError(t, source.PutAt(t.Context(), []byte("encrypted"), []byte("payload !migstage|ownership"), 20, 0))
+	seedExternalExistingEpoch(t, source)
 	if bearing {
 		encoded, err := encodeMigrationOwnership([]MigrationOwnershipState{externalTestOwnership(MigrationOwner)})
 		require.NoError(t, err)
-		disk, ok := source.mvcc.(*pebbleStore)
+		disk, ok := source.(*pebbleStore)
 		require.True(t, ok)
 		require.NoError(t, disk.db.Set(pebbleMemComparableKeys.meta(migrationOwnershipMetaKeyBytes), encoded, pebble.Sync))
 	}
-	raw := externalTestSnapshot(t, source.mvcc)
+	raw := externalTestSnapshot(t, source)
 	dir := filepath.Join(t.TempDir(), "destination")
-	options := []PebbleStoreOption{WithEncryption(source.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2),
-		func() (uint32, bool) { return source.keyID, true })}
 	destination, err := NewPebbleStore(dir, options...)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, destination.Close()) }()
