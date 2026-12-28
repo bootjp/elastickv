@@ -118,22 +118,29 @@ maintainer which behavior to protect.
 
 We recommend [Commit With Why](https://github.com/bootjp/commit-with-why).
 Read the [DCO requirements](#developer-certificate-of-origin) before signing
-off. Stage only the intended changes, then preview and commit in manual mode
-to keep the diff and the reason local.
+off. Stage only the intended changes. The examples use Codex. For Claude
+Code, replace `--provider=codex` with `--provider=claude`.
+
+When a design document is staged, the provider can suggest a reason and
+quote the document. Even a dry run can send the staged diff and the full
+text of matching staged documents. Review both before approving transmission.
 
 ```sh
 git diff --cached
-git commit-with-why --provider=manual --signoff --dry-run
-git commit-with-why --provider=manual --signoff
+git commit-with-why --provider=codex --signoff --dry-run
+git commit-with-why --provider=codex --signoff
 git show -s --format=full HEAD
 ```
 
-Enter the same reason in both runs. Check the proposed message and make
-sure the sign-off matches the author before confirming. To enable sign-off
-by default for this repository, run
+Check the quote against the staged document. If the design was committed
+earlier, use it to supply the reason when prompted. Each run can produce
+a different suggestion. Check the final subject and make sure the sign-off
+matches the author before confirming the commit.
+
+To enable sign-off by default for this repository, run
 `git config --local commit-with-why.signoff true`. If
 `git commit-with-why -h` does not list `-signoff`,
-[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/cf273881840d5ee3ddb501602867ccd93c9a0e71/README.md#build-from-source)
+[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/23c4bf80ea439418855d047a30035c7a7841f0a6/README.md#build-from-source)
 or use the Git command below.
 
 ### Developer Certificate of Origin

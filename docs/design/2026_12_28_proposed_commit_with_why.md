@@ -17,8 +17,13 @@ preserves. Keep that reason in the commit itself, alongside the existing
   `store: prevent expired keys from reappearing after restart` states the
   intended outcome in one line. Use the task or design as evidence.
 - Recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
-  to contributors. Direct agents to use it in manual mode so staged files
-  stay local. Check the staged paths, reason and sign-off before committing.
+  to contributors. Have agents use a provider to suggest a reason and
+  cite its source. A reviewer can then check whether the design actually
+  explains the change. Review the staged diff and full staged documents
+  before authorizing transmission, including during previews.
+- Our design usually lands before the implementation. In that case the
+  provider cannot cite the earlier commit. The agent should use the
+  approved design, task or failing test to supply the reason at the prompt.
 - A contributor must still certify every commit under the
   [existing policy](../../CONTRIBUTING.md#developer-certificate-of-origin).
   Document the native Git option for contributors without a compatible CLI.
@@ -26,6 +31,8 @@ preserves. Keep that reason in the commit itself, alongside the existing
 
 ## Verification
 
-Check the documented commands against an isolated Git repository. Verify
-that a preview leaves the index and HEAD unchanged and that the commit
-contains the reviewed reason and one sign-off matching the author.
+Exercise both a staged design and a design committed separately. Check
+the provider's quotation against the staged text when a suggestion is
+available. Verify that a preview leaves the index and HEAD unchanged
+and that the commit contains the reviewed reason and one sign-off
+matching the author.

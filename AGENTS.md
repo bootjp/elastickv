@@ -27,9 +27,9 @@
   - `cd jepsen/redis && HOME=$(pwd)/../tmp-home LEIN_HOME=$(pwd)/../.lein LEIN_JVM_OPTS="-Duser.home=$(pwd)/../tmp-home" /tmp/lein test`
 
 ## Commit & Pull Request Guidelines
-- Use [Commit With Why](https://github.com/bootjp/commit-with-why) for authorized commits. The [commit-with-why skill](https://github.com/bootjp/commit-with-why/blob/cf273881840d5ee3ddb501602867ccd93c9a0e71/skills/commit-with-why/SKILL.md) describes the prompts.
-- Review `git diff --cached` and run `git commit-with-why --provider=manual --signoff` to keep the staged diff local.
-- Explain the problem or constraint in a short imperative subject, for example `store: prevent expired keys from reappearing after restart`. Ground the reason in the task, a test or the design.
+- Use [Commit With Why](https://github.com/bootjp/commit-with-why) for authorized commits. Follow the [commit-with-why skill](https://github.com/bootjp/commit-with-why/blob/23c4bf80ea439418855d047a30035c7a7841f0a6/skills/commit-with-why/SKILL.md) for provider prompts and sign-off checks.
+- Review `git diff --cached` and run `git commit-with-why --provider=codex --signoff` (or `--provider=claude` for Claude Code). Approve transmission only when the diff and full staged design documents may be shared with that provider.
+- Check the suggested reason against the quoted design text. If the CLI asks for a reason directly, derive it from the approved design, task or failing test. Use a short imperative subject such as `store: prevent expired keys from reappearing after restart`.
 - Before confirming, check the paths, reason and [required DCO sign-off](CONTRIBUTING.md#developer-certificate-of-origin). After committing, verify that the trailer matches the author with `git show -s --format=full HEAD`.
 - Pull requests: describe behavior change, risk, and test evidence (`go test`, lint, Jepsen). Add repro steps for bug fixes.
 

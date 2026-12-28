@@ -568,14 +568,16 @@ reads on a single key with 4,096 versions, run
 signature alone does not satisfy this requirement.
 
 We recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
-to record why the change matters. After staging the intended changes, run
-the following command and check the proposed reason and sign-off.
+to record why the change matters. Stage the intended changes, then run
+the following command with Codex or use `--provider=claude` for Claude Code.
 
 ```sh
-git commit-with-why --provider=manual --signoff
+git commit-with-why --provider=codex --signoff
 ```
 
-Use a short imperative subject such as
+If a design document is staged, review the diff and full staged document
+before approving transmission to the provider. Check the suggested reason
+against the quoted text. Use a short imperative subject such as
 `store: prevent expired keys from reappearing after restart`.
 You can also use `git commit --signoff`. See the
 [commit guidelines](CONTRIBUTING.md#commits) for setup, previews and repairs.
