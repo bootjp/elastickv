@@ -1,6 +1,6 @@
 # Bound the V4 split test's dedicated timestamp reservation
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -44,3 +44,22 @@ sixteenth second, to supply an invalid successful response, and to verify
 parent cancellation. Run the real split test with race detection, the
 server tests and lint. Keep failures in the transport distinguishable
 from invalid reply contents.
+
+## Result
+
+The old fixture accepted an invalid first success followed by a valid
+reply. The updated test rejected each malformed response on the first
+call. During an initial race run, cutover returned a gRPC cancellation
+after the leadership step. The final version retries this error only while
+the caller is live. Parent cancellation and terminal errors still stop
+the test.
+
+With a local test overlay, the old poll expired after 15 seconds while
+a valid, committed Phase D reply was held. The race-enabled split test
+now accepts a reply held until 16 seconds at both initial activation
+and leader revalidation. Both floor checks remain in place. A separate
+probe checked a fixed deadline across transient errors for ordinary
+cutover, Phase D and an earlier parent deadline, three runs each.
+The server package passed with race detection and lint. These experiments
+reproduce the polling failure without establishing what slowed either
+CI run.
