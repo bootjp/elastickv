@@ -14,7 +14,6 @@ type pebbleScanOptions struct {
 	readTS            uint64
 	reverse, keysOnly bool
 	lastCandidate     *[]byte
-	legacyWork        *int
 }
 
 func (s *pebbleStore) scanOrderedPage(ctx context.Context, start, end []byte, limit int, ts uint64, reverse, keysOnly bool) ([]*KVPair, error) {
@@ -93,14 +92,16 @@ func (s *pebbleStore) scanPageInReader(ctx context.Context, reader pebble.Reader
 	}
 	return s.scanMemComparable(ctx, reader, scan)
 }
+
+func (scan pebbleScanOptions) firstCandidate(iter *pebble.Iterator) bool {
+	if scan.reverse {
+		return iter.Last()
+	}
+	return iter.First()
+}
+
 func (scan pebbleScanOptions) notePhysicalCandidate(key []byte) {
 	if scan.lastCandidate != nil {
 		*scan.lastCandidate = bytes.Clone(key)
 	}
-}
-func scanIteration(iter *pebble.Iterator, reverse bool) (first, step func() bool) {
-	if reverse {
-		return iter.Last, iter.Prev
-	}
-	return iter.First, iter.Next
 }
