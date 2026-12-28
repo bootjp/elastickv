@@ -3,11 +3,12 @@ package encryption_test
 import (
 	"bytes"
 	"crypto/rand"
-	"sync"
+	"slices"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestKeystore_SetDEK(t *testing.T) {
@@ -177,50 +178,82 @@ func TestKeystore_Len(t *testing.T) {
 	}
 }
 
-// TestKeystore_Concurrent stresses the copy-on-write semantics: many
-// readers should see consistent snapshots even while writers churn the
-// map. Run under -race.
+// Keep a stable entry visible to readers while each writer advances its own
+// window. Each insert publishes a new ID and the map stays small.
 func TestKeystore_Concurrent(t *testing.T) {
 	t.Parallel()
-	ks := encryption.NewKeystore()
-	dek := make([]byte, encryption.KeySize)
-	dek[0] = 0xAA
-
 	const (
+		stableID   uint32 = 1
 		writers    uint32 = 4
-		readers    uint32 = 16
+		readers           = 16
 		iterations uint32 = 5_000
+		retained   uint32 = 16
 	)
 
-	var wg sync.WaitGroup
-	wg.Add(int(writers + readers))
-	for w := uint32(0); w < writers; w++ {
-		go func() {
-			defer wg.Done()
-			for i := uint32(0); i < iterations; i++ {
-				id := (w << 16) | (i & 0xffff)
-				if id == encryption.ReservedKeyID {
-					continue
+	ks := encryption.NewKeystore()
+	stable := [encryption.KeySize]byte{0xAA}
+	if err := ks.Set(stableID, stable[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	var workers errgroup.Group
+	want := []uint32{stableID}
+	for w := range writers {
+		first := stableID + 1 + w*iterations
+		for id := first + iterations - retained; id < first+iterations; id++ {
+			want = append(want, id)
+		}
+		workers.Go(func() error {
+			<-start
+			dek := [encryption.KeySize]byte{0xBB}
+			for i := range iterations {
+				id := first + i
+				if err := ks.Set(id, dek[:]); err != nil {
+					return errors.Wrapf(err, "insert ID %d", id)
 				}
-				_ = ks.Set(id, dek)
-				if i%4 == 0 {
-					ks.Delete(id)
+				if i >= retained {
+					ks.Delete(id - retained)
 				}
 			}
-		}()
+			return nil
+		})
 	}
-	for r := uint32(0); r < readers; r++ {
-		_ = r
-		go func() {
-			defer wg.Done()
-			for i := uint32(0); i < iterations; i++ {
-				_ = ks.IDs()
-				_, _ = ks.DEK(1)
-				_, _ = ks.AEAD(1)
+	for range readers {
+		workers.Go(func() error {
+			<-start
+			return checkKeystoreSnapshots(ks, stableID, stable, iterations)
+		})
+	}
+	close(start)
+	if err := workers.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ks.IDs(); !slices.Equal(got, want) {
+		t.Fatalf("retained keystore IDs = %v, want %v", got, want)
+	}
+}
+
+func checkKeystoreSnapshots(ks *encryption.Keystore, stableID uint32, stable [encryption.KeySize]byte, iterations uint32) error {
+	for range iterations {
+		ids := ks.IDs()
+		if len(ids) == 0 || ids[0] != stableID {
+			return errors.New("snapshot lost the stable ID")
+		}
+		for i := 1; i < len(ids); i++ {
+			if ids[i] <= ids[i-1] {
+				return errors.New("snapshot IDs are not strictly increasing")
 			}
-		}()
+		}
+		// Only the stable entry must survive across these independent reads.
+		if got, ok := ks.DEK(stableID); !ok || got != stable {
+			return errors.New("stable entry is missing or changed")
+		}
+		if aead, ok := ks.AEAD(stableID); !ok || aead == nil {
+			return errors.New("stable entry lost its AEAD")
+		}
 	}
-	wg.Wait()
+	return nil
 }
 
 // TestKeystore_ZeroValueRead covers the nil-safe contract for the
