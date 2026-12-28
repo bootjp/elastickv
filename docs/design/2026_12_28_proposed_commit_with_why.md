@@ -33,12 +33,17 @@ preserves. Keep that reason in the commit itself, alongside the existing
 ## Verification
 
 Exercise both a staged design and a design committed separately. Check
-the provider's quotation against the staged text when a suggestion is
-available. Compare the documented diff with the provider input for a
-rename. Compare a full staged document with the captured input after
-editing an unchanged paragraph only in the working tree. Include a
-matching path outside the design directory. Restage at the send prompt,
-decline and restart. Check that only the fresh run sends a request and
-that it contains the reviewed version. Verify that a preview leaves the
-index and HEAD unchanged and that the commit contains the reviewed
-reason and one sign-off matching the author.
+the provider's quotation against the staged text when available.
+
+- Capture the request locally. Compare the documented diff and full
+  staged documents with the captured input. Include a rename, a file
+  with whitespace in its name, a matching reference outside the design
+  directory and a worktree-only edit outside the diff.
+- Restage at the send prompt, decline and restart. Check that only the
+  fresh run sends a request and that it contains the reviewed version.
+- Verify that a preview leaves the index and HEAD unchanged. Starting
+  from an existing commit, cancel at the final prompt. The documented
+  command sequence must return nonzero, keep HEAD and the staged content
+  unchanged and omit the previous commit. Repeat with a rejecting hook.
+- Confirm a commit and check the new HEAD for the intended paths, the
+  reviewed reason and one sign-off matching the author.
