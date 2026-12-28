@@ -1,6 +1,6 @@
 # Exercise v2 commit timestamp repair on reopen
 
-Status: Proposed
+Status: Implemented
 Author: bootjp
 Date: 2026-12-28
 
@@ -30,3 +30,17 @@ decode metadata as if it were an ordinary version in the retired layout.
 Use temporary overlays to simulate trusting stale metadata and returning
 a corrected timestamp without persisting it. Compare all three tests before
 and after the fix. Run the store race tests and linter.
+
+## Result
+
+The restart fixture verifies the tagged v2 marker before the test write,
+after lowering it to 5, and immediately after reopening the store. It also
+checks the recovered in-memory timestamp. The two registry cases read the
+stored writer row back byte for byte.
+
+The three affected tests passed eight consecutive race-enabled runs.
+The store package passed 652 top-level tests with the race detector.
+A subprocess helper and an external power interruption case skipped.
+The package linter reported no issues. The original tests passed both
+temporary faults. All three updated tests caught both omitted repair and
+a repair that failed to write the corrected marker.
