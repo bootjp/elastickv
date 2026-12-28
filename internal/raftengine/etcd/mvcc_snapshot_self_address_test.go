@@ -169,7 +169,9 @@ func checkMVCCSnapshotSelfAddressUpdate(t *testing.T, async bool) {
 	}}}
 	data, err := proto.Marshal(command)
 	require.NoError(t, err)
-	committed, err := a.Propose(ctx, data)
+	proposalCtx, cancelProposal := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelProposal()
+	committed, err := proposeAfterStorageAdmission(proposalCtx, a, data)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return b.AppliedIndex() >= committed.CommitIndex }, 5*time.Second, 10*time.Millisecond)
 

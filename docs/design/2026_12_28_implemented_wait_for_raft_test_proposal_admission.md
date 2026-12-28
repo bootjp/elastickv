@@ -13,6 +13,11 @@ errStorageWorkBackpressure before copying the payload, allocating a request
 ID or sending to Raft. A single refused attempt does not exercise the
 recovered route.
 
+The same refusal occurred after leadership transfer in the asynchronous
+snapshot self-address test. The new leader had advertised its address
+but still had bulk admission paused. The final proposal failed before
+the test could check the return path from the remaining voter.
+
 Two other fixtures already retry this rejection. The asynchronous storage
 fixture consumes it internally, so the outer retry in
 proposePipelineFailureWithoutFollower is unreachable. See the
@@ -20,13 +25,16 @@ proposePipelineFailureWithoutFollower is unreachable. See the
 
 ## Scope
 
-- Use a shared test helper in the quorum, asynchronous storage and native
-  snapshot fixtures. Retry only a nil result with the specific pre-admission
-  error. Respect the caller's context, wait briefly between attempts and
-  return immediately on success or any other outcome.
-- Keep the three-second proposal deadline, original payload, leadership
-  checks and follower apply check. Preserve direct admission tests, which
-  must observe rejections. Do not change production retry or Raft behavior.
+- Use a shared test helper in the learner quorum, asynchronous storage,
+  native snapshot and snapshot self-address fixtures. Retry only a nil
+  result with the specific pre-admission error. Respect the caller's
+  context, wait briefly between attempts and return immediately on
+  success or any other outcome.
+- Keep the three-second learner quorum deadline and use the same limit
+  for the final proposal after leadership transfer. Keep the original
+  payload, leadership checks and follower apply check. Preserve direct
+  admission tests, which must observe rejections. Do not change production
+  retry or Raft behavior.
 - In the failure fixture, fail if a proposal finishes before the expected
   WAL write. Remove the second retry and keep the engine-stop and timeout
   cases.
@@ -40,9 +48,14 @@ pipeline and snapshot fixtures, the etcd engine package and lint.
 
 ## Result
 
-The three fixtures now share a context-aware wait. The WAL failure test
+The four fixtures now share a context-aware wait. The WAL failure test
 reports an unexpected completion immediately. The reservation test still
 calls Engine.Propose directly.
+
+After leadership transfer, the snapshot self-address test gives the final
+proposal three seconds within the original twenty-second context. It still
+checks the advertised address and term, takes the third voter offline,
+verifies the committed index on the follower and restarts the leader.
 
 A temporary Go overlay returned one wrapped admission refusal for the
 post-restart quorum check. The original async learner retry case failed
@@ -51,6 +64,11 @@ observed the proposal on its follower. With continuous refusals the
 deadline still expired. A stale admission term failed on its first
 occurrence without a retry.
 
-All 15 focused tests passed four times under the race detector. The
+The same overlay checks on the new leader reproduced the self-address
+failure on the original test. The revised test passed after one refusal,
+timed out under continued pressure and returned the stale term error on
+the first attempt.
+
+All 16 focused tests passed four times under the race detector. The
 full etcd engine race suite passed 941 top-level tests and skipped 16
 power-cut or crash-child cases. Package lint reported zero issues.
