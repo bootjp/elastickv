@@ -249,9 +249,16 @@ func appendWALRouteEntryIdentity(body []byte, entry raftengine.AppliedEntryIdent
 	return append(body, entry.Digest[:]...)
 }
 
+// Verified routes belong to the native WAL. During configuration its
+// storage is already attached, but the route state is still unset.
+func (e *Engine) nativeWALRouteStorage() *nativeRaftStorage {
+	native, _ := e.persist.(*nativeRaftStorage)
+	return native
+}
+
 func (e *Engine) configureWALVerifiedRoutes(state *raftpb.HardState) error {
-	native, ok := e.persist.(*nativeRaftStorage)
-	if !ok || !e.requiresMVCCSnapshotRoutes() {
+	native := e.nativeWALRouteStorage()
+	if native == nil || !e.requiresMVCCSnapshotRoutes() {
 		return nil
 	}
 	native.verifiedRouteState = &walVerifiedRouteState{auth: e.peerMVCCAuth}
@@ -274,8 +281,8 @@ type pendingWALPromotion struct {
 }
 
 func (e *Engine) captureWALVerifiedRoutes(route verifiedPeerRoute) {
-	native, ok := e.persist.(*nativeRaftStorage)
-	if !ok || native.verifiedRouteState == nil {
+	native := e.nativeWALRouteStorage()
+	if native == nil || native.verifiedRouteState == nil {
 		return
 	}
 	id := route.peer.NodeID
@@ -583,8 +590,8 @@ func (s *nativeRaftStorage) snapshotPendingWALRoutes() map[uint64]walVerifiedRou
 }
 
 func (e *Engine) takeWALSnapshotVerifiedRoutes(members []Peer) []walVerifiedRoute {
-	native, ok := e.persist.(*nativeRaftStorage)
-	if !ok || native.verifiedRouteState == nil {
+	native := e.nativeWALRouteStorage()
+	if native == nil || native.verifiedRouteState == nil {
 		return nil
 	}
 	e.pendingWALVerifiedRoutes = nil
@@ -598,9 +605,8 @@ func (e *Engine) restorePlainWALSnapshot(rd etcdraft.Ready, inventory receivedSn
 	if e.persist == nil {
 		return e.restoreReadySnapshotFSM(rd.Snapshot, nil)
 	}
-	native, _ := e.persist.(*nativeRaftStorage)
 	var pending map[uint64]walVerifiedRoute
-	if native != nil {
+	if native := e.nativeWALRouteStorage(); native != nil {
 		pending = native.snapshotPendingWALRoutes()
 	}
 	routes := e.takeWALSnapshotVerifiedRoutes(inventory.members)
@@ -687,8 +693,8 @@ func (e *Engine) takeWALVerifiedRoutes() []walVerifiedRoute {
 // Restore after replay, before campaigning or accepting ingress. The WAL
 // fence and final roster win over an obsolete locally verified route.
 func (e *Engine) restoreWALVerifiedRoutes() error {
-	native, ok := e.persist.(*nativeRaftStorage)
-	if !ok || native.verifiedRouteState == nil || e.transport == nil {
+	native := e.nativeWALRouteStorage()
+	if native == nil || native.verifiedRouteState == nil || e.transport == nil {
 		return nil
 	}
 	native.mu.Lock()
