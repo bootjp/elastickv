@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
@@ -164,16 +163,7 @@ func checkMVCCSnapshotSelfAddressUpdate(t *testing.T, async bool) {
 
 	// With C offline, a fresh commit on A proves that B's ACK reached A-new.
 	require.NoError(t, c.Close())
-	command := &pb.RaftCommand{Requests: []*pb.Request{{Ts: 3,
-		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("key"), Value: []byte("quorum after transfer")}},
-	}}}
-	data, err := proto.Marshal(command)
-	require.NoError(t, err)
-	proposalCtx, cancelProposal := context.WithTimeout(ctx, 3*time.Second)
-	defer cancelProposal()
-	committed, err := proposeAfterStorageAdmission(proposalCtx, a, data)
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return b.AppliedIndex() >= committed.CommitIndex }, 5*time.Second, 10*time.Millisecond)
+	checkAddressRouteQuorum(t, ctx, a, b, "quorum after transfer")
 
 	closeA()
 	restartAddress, _ := snapshotRouteACKEndpoint(t)

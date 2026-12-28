@@ -52,10 +52,12 @@ The four fixtures now share a context-aware wait. The WAL failure test
 reports an unexpected completion immediately. The reservation test still
 calls Engine.Propose directly.
 
-After leadership transfer, the snapshot self-address test gives the final
-proposal three seconds within the original twenty-second context. It still
-checks the advertised address and term, takes the third voter offline,
-verifies the committed index on the follower and restarts the leader.
+The route tests share the PUT and the check that the remaining follower
+applies the committed index. Each supplies its original value and parent
+context. After leadership transfer, the snapshot self-address test gives
+the final proposal three seconds within the original twenty-second
+context. It still checks the advertised address and term, takes the third
+voter offline and restarts the leader after the follower check.
 
 A temporary Go overlay returned one wrapped admission refusal for the
 post-restart quorum check. The original async learner retry case failed
