@@ -163,6 +163,12 @@ func TestReadRequestShardBinding(t *testing.T) {
 		require.True(t, r.MatchesStore(sh))
 		_, err := r.bindTargetSnapshot(r.Context(), "typed nil", 10, nil, nil, true, true)
 		require.ErrorIs(t, err, ErrReadSnapshotUnissued)
+		_, err = r.LatestStableTargets(r.Context(), "empty", nil)
+		require.ErrorIs(t, err, ErrReadSnapshotUnissued)
+		_, err = r.LatestTargets(r.Context(), "empty", nil)
+		require.ErrorIs(t, err, ErrTSOCommitFloorUnavailable)
+		_, err = r.LatestStableTargets(r.Context(), "group", []ReadFenceTarget{{GroupID: 1}})
+		require.ErrorIs(t, err, ErrTSOCommitFloorUnavailable)
 	})
 	t.Run("protected-empty", func(t *testing.T) {
 		sh, _ := newStagedVisibilityShardStore(t)

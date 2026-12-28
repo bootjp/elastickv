@@ -17,6 +17,10 @@ target selection and versioned reads. Resolve routes, target membership and
 engine state at read time. No timestamp, route or leader decision is cached.
 Keep pin ownership, close ordering and context validation intact.
 
+For an empty stable target set, reject a typed nil shard store with
+`ErrReadSnapshotUnissued` before inspecting its prepare drain. Ordinary
+reads and nonempty target sets keep their existing floor checks.
+
 ## Cost and verification
 
 The request gains one pointer and a bit that can share existing padding.

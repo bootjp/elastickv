@@ -432,7 +432,7 @@ func (r *ReadRequest) LatestStableTargets(ctx context.Context, label string, tar
 
 func (r *ReadRequest) latestTargets(ctx context.Context, label string, targets []ReadFenceTarget, stable bool) (ReadSnapshot, error) {
 	if len(targets) == 0 {
-		if stable && r.sharded && r.shards.snapshotPrepareDrain != nil {
+		if stable && r.sharded && (r.shards == nil || r.shards.snapshotPrepareDrain != nil) {
 			return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
 		}
 		return r.Latest(ctx, label)
