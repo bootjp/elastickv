@@ -106,7 +106,7 @@ func (f *kvFSM) stageGuardedBootstrap(ctx context.Context, identity raftbootstra
 	if err := f.guardNewBootstrapIndex(identity.Index); err != nil {
 		return receipt, err
 	}
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return receipt, errors.WithStack(ErrGuardedBootstrapApply)
 	}
@@ -260,7 +260,7 @@ func (f *kvFSM) stageGuardedReservationRecord(ctx context.Context, identity raft
 	if err != nil {
 		return err
 	}
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(ErrGuardedBootstrapApply)
 	}
@@ -307,7 +307,7 @@ func (f *kvFSM) guardedBootstrapEntryIdentity() (raftbootstrap.EntryIdentity, er
 }
 
 func (f *kvFSM) readGuardedBootstrapReceipt(ctx context.Context, identity raftbootstrap.EntryIdentity) (raftbootstrap.GuardedReceipt, bool, error) {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return raftbootstrap.GuardedReceipt{}, false, errors.WithStack(ErrGuardedBootstrapApply)
 	}
