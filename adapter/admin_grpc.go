@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -102,6 +101,12 @@ func WithAdminLeaderVersionCacheTTL(ttl time.Duration) AdminOption {
 	}
 }
 
+type leaderVersionCache struct {
+	mu        sync.Mutex
+	entries   map[string]versionCacheEntry
+	nextProbe uint64
+}
+
 type versionCacheEntry struct {
 	version   string
 	fetchedAt time.Time
@@ -145,8 +150,7 @@ type AdminServer struct {
 	leaderVersionProbe        LeaderVersionProbe
 	leaderVersionProbeTimeout time.Duration
 	leaderVersionCacheTTL     time.Duration
-	leaderVersionProbeSeq     atomic.Uint64
-	versionCache              sync.Map
+	versionCache              leaderVersionCache
 
 	backupMu              sync.Mutex
 	backupStateMu         sync.Mutex
@@ -640,44 +644,42 @@ func (s *AdminServer) cachedLeaderVersion(key string, now time.Time) (string, bo
 	if key == "" || s.leaderVersionCacheTTL <= 0 {
 		return "", false
 	}
-	actual, ok := s.versionCache.Load(key)
+	c := &s.versionCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
 	if !ok {
-		return "", false
-	}
-	entry, ok := actual.(versionCacheEntry)
-	if !ok {
-		s.versionCache.Delete(key)
 		return "", false
 	}
 	if now.Sub(entry.fetchedAt) > s.leaderVersionCacheTTL {
-		s.versionCache.CompareAndDelete(key, entry)
+		delete(c.entries, key)
 		return "", false
 	}
 	return entry.version, true
 }
 
 func (s *AdminServer) reserveLeaderVersionProbe(key string, now time.Time) (string, versionCacheEntry, bool) {
-	reservation := versionCacheEntry{
-		fetchedAt: now,
-		probeID:   s.leaderVersionProbeSeq.Add(1),
+	c := &s.versionCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok && now.Sub(entry.fetchedAt) <= s.leaderVersionCacheTTL {
+		return entry.version, versionCacheEntry{}, false
 	}
-	for {
-		actual, loaded := s.versionCache.LoadOrStore(key, reservation)
-		if !loaded {
-			return "", reservation, true
-		}
-		entry, ok := actual.(versionCacheEntry)
-		switch {
-		case !ok:
-			s.versionCache.Store(key, reservation)
-			return "", reservation, true
-		case now.Sub(entry.fetchedAt) <= s.leaderVersionCacheTTL:
-			return entry.version, versionCacheEntry{}, false
-		default:
-			if s.versionCache.CompareAndSwap(key, entry, reservation) {
-				return "", reservation, true
-			}
-		}
+	if c.entries == nil {
+		c.entries = make(map[string]versionCacheEntry)
+	}
+	c.nextProbe++
+	reservation := versionCacheEntry{fetchedAt: now, probeID: c.nextProbe}
+	c.entries[key] = reservation
+	return "", reservation, true
+}
+
+// A slow probe must not publish after its reservation expires and is replaced.
+func (c *leaderVersionCache) complete(key string, reservation, result versionCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.entries[key]; ok && current == reservation {
+		c.entries[key] = result
 	}
 }
 
@@ -710,7 +712,7 @@ func (s *AdminServer) probeLeaderVersionAsync(ctx context.Context, key string, a
 				break
 			}
 		}
-		s.versionCache.CompareAndSwap(key, reservation, versionCacheEntry{version: version, fetchedAt: now()})
+		s.versionCache.complete(key, reservation, versionCacheEntry{version: version, fetchedAt: now()})
 	}()
 }
 
