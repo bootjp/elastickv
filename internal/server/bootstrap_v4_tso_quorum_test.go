@@ -23,6 +23,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func prepareV4DedicatedTSOQuorum(t *testing.T, base string, identities []*multiEnablementIdentity) {
@@ -158,20 +160,51 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
-	var floor uint64
-	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+	// Phase D prepares the data groups, then commits and releases the floor.
+	// Bound the whole exchange, including retries, with one RPC context.
+	budget := enablementE2EWait
+	if phaseD {
+		budget += enablementE2EWait
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	for {
+		require.NoError(t, ctx.Err())
 		response := &pb.GetTimestampResponse{}
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-		require.True(collect, handled)
-		require.NoError(collect, err)
-		require.Positive(collect, response.GetTimestamp())
-		require.True(collect, response.GetCommittedByDedicatedTso())
-		require.True(collect, response.GetCutoverActive())
-		require.Equal(collect, phaseD, response.GetPhaseDActive())
-		floor = response.GetPhaseDFloor()
-	}, enablementE2EWait, 100*time.Millisecond)
-	return floor
+		require.True(t, handled)
+		if err == nil {
+			// A second reservation must never hide an invalid successful reply.
+			require.NoError(t, ctx.Err())
+			require.Positive(t, response.GetTimestamp())
+			require.Equal(t, uint32(1), response.GetCount())
+			require.True(t, response.GetCommittedByDedicatedTso())
+			require.True(t, response.GetCutoverActive())
+			require.Equal(t, phaseD, response.GetPhaseDActive())
+			return response.GetPhaseDFloor()
+		}
+		// A leadership transfer can cancel the peer's admission context
+		// independently of the caller. Never retry a canceled caller.
+		if ctx.Err() != nil || !retryableV4ReservationError(err) {
+			t.Fatalf("dedicated timestamp reservation (phase D=%t): %v", phaseD, err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("dedicated timestamp reservation (phase D=%t): %v, last error: %v", phaseD, ctx.Err(), err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func retryableV4ReservationError(err error) bool {
+	if errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled, kv.ErrTSOPhaseDActivationPending) {
+		return true
+	}
+	// The fixture pins the TSO leader. A failed precondition may also mean
+	// a missing activation gate, so report it immediately.
+	code := status.Code(err)
+	return code == codes.Unavailable || code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
 }
 
 func assertV4PrepareDrainPending(t *testing.T, ctx context.Context, p *multiEnablementProcess) {
