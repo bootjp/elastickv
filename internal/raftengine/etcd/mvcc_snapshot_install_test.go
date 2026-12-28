@@ -27,10 +27,12 @@ import (
 type activationReceiptCandidate struct {
 	StateMachine
 	activation raftengine.MVCCActivationIdentity
+	missing    bool
+	err        error
 }
 
 func (c activationReceiptCandidate) MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, bool, error) {
-	return c.activation, true, nil
+	return c.activation, !c.missing, c.err
 }
 
 func TestReceivedSnapshotChecksActivationEntryDigestBeforeExchange(t *testing.T) {
@@ -39,12 +41,45 @@ func TestReceivedSnapshotChecksActivationEntryDigestBeforeExchange(t *testing.T)
 	identity := raftengine.MVCCActivationIdentity{Group: activation.Group, Lineage: activation.Lineage,
 		Index: activation.Index, Term: activation.Term, Digest: activation.EntryDigest}
 	e := &Engine{persist: &nativeRaftStorage{mvccJournal: mvccSnapshotCrashJournal(dir, receipt)}}
-	require.True(t, e.hasAuthenticatedMVCCActivation())
+	require.NotNil(t, e.authenticatedMVCCJournal())
 	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: identity}))
+	require.ErrorContains(t, e.verifyReceivedCandidateMVCCActivation(nil), "cannot expose its activation")
+	require.ErrorIs(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: identity, err: context.Canceled}), context.Canceled)
+	require.ErrorContains(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: identity, missing: true}),
+		"differs from authenticated Raft receipt")
 	other := identity
 	other.Digest[0] ^= 1
 	require.ErrorContains(t, e.verifyReceivedCandidateMVCCActivation(activationReceiptCandidate{activation: other}),
 		"differs from authenticated Raft receipt")
+}
+
+func TestReceivedSnapshotSkipsActivationWithoutReceipt(t *testing.T) {
+	t.Parallel()
+	e := &Engine{persist: &recordingPersistStorage{}}
+	failing := activationReceiptCandidate{err: context.Canceled}
+	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(failing))
+
+	native := &nativeRaftStorage{}
+	e.persist = native
+	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(failing))
+	native.mvccJournal = &mvccWALJournal{}
+	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(failing))
+	native.mvccJournal.certificate.receipt.Activation.Index = 42
+	require.ErrorIs(t, e.verifyReceivedCandidateMVCCActivation(failing), context.Canceled)
+	e.persist = &recordingPersistStorage{}
+	require.NoError(t, e.verifyReceivedCandidateMVCCActivation(failing))
+}
+
+func TestNativeStorageOptionalAndRequiredPaths(t *testing.T) {
+	t.Parallel()
+	plain := &recordingPersistStorage{}
+	require.False(t, hasMVCCWALJournal(plain))
+	require.NoError(t, authorizeMVCCApply(plain, 0, []*raftpb.Entry{{}}))
+	require.NoError(t, saveReadySnapshot(plain, &raftpb.Snapshot{}, nil))
+	require.ErrorContains(t, saveReadySnapshot(plain, &raftpb.Snapshot{}, []Peer{{}}),
+		"peer inventory requires native storage")
+	require.ErrorContains(t, persistReadyWithRoutes(plain, etcdraft.Ready{}, nil, []walVerifiedRoute{}),
+		"verified routes require native storage")
 }
 
 func TestMVCCReceivedSnapshotAppliesOnlyCommittedCandidateTail(t *testing.T) {

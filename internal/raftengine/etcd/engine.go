@@ -4854,7 +4854,7 @@ func completeStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dir 
 	if err := syncStartupRecovery(persist, fsm, dir); err != nil {
 		return err
 	}
-	if native, ok := persist.(*nativeRaftStorage); ok && native.mvccJournal != nil && native.mvccJournal.current.waitingLearner() {
+	if native, ok := nativeStorageFor(persist); ok && native.mvccJournal != nil && native.mvccJournal.current.waitingLearner() {
 		if index != 0 {
 			return errors.New("waiting learner has no verified empty FSM")
 		}
