@@ -3,7 +3,7 @@ name: Compatibility
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, design/wal-replay-suffix-backport]
 
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
           echo "$RUNNER_TEMP/buf-bin" >> "$GITHUB_PATH"
       - name: Compare Protobuf contracts
         env:
-          BASELINE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASELINE_SHA: ${{ github.ref == 'refs/heads/design/wal-replay-suffix-backport' && 'b1e30ce9c37ea1c924facbe96af4916fdf417696' || github.event.pull_request.base.sha || github.event.before }}
         run: python3 deploy/automation/protobuf_compatibility.py "$BASELINE_SHA" HEAD
   persistence:
     runs-on: ubuntu-latest
@@ -47,7 +47,7 @@ jobs:
           go-version-file: go.mod
       - name: Build baseline and candidate
         env:
-          BASELINE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASELINE_SHA: ${{ github.ref == 'refs/heads/design/wal-replay-suffix-backport' && 'b1e30ce9c37ea1c924facbe96af4916fdf417696' || github.event.pull_request.base.sha || github.event.before }}
         run: |
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_SHA}^{commit}")
           mkdir "$RUNNER_TEMP/baseline-source"

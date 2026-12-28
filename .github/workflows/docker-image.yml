@@ -7,7 +7,7 @@ permissions:
 
 on:
   push:
-    branches: [ main ]
+    branches: [main, design/wal-replay-suffix-backport]
   pull_request:
 
 concurrency:
@@ -36,7 +36,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Derive image name
         id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "latest=ghcr.io/${GITHUB_REPOSITORY,,}:latest" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build and push
         id: build
         uses: docker/build-push-action@v7
@@ -47,13 +51,13 @@ jobs:
 #          platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: |
-            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.latest }}
             ${{ steps.image.outputs.name }}:${{ github.sha }}
 #          cache-from: type=gha
 #          cache-to: type=gha,mode=max
 
       - name: Attest published application image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push'
         uses: actions/attest@v4
         with:
           subject-name: ${{ steps.image.outputs.name }}
