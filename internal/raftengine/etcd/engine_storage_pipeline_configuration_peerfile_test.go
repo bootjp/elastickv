@@ -211,6 +211,7 @@ func TestConfigurationPeerPipeReportsDisconnectedWrite(t *testing.T) {
 type peerPipeCloseFailure struct {
 	bytes.Buffer
 	writeErr error
+	closeErr error
 	closes   int
 }
 
@@ -223,14 +224,15 @@ func (w *peerPipeCloseFailure) Write(p []byte) (int, error) {
 
 func (w *peerPipeCloseFailure) Close() error {
 	w.closes++
-	return unix.EIO
+	return w.closeErr
 }
 
 func TestConfigurationPeerPipeReportsCloseFailure(t *testing.T) {
 	for _, payload := range []string{"", "saved metadata"} {
-		writer := &peerPipeCloseFailure{}
+		closeErr := errors.New("peer pipe close failed")
+		writer := &peerPipeCloseFailure{closeErr: closeErr}
 		err := runConfigurationPeerWriter(t, writer, payload)
-		require.ErrorIs(t, err, unix.EIO)
+		require.ErrorIs(t, err, closeErr)
 		require.NotErrorIs(t, err, context.Canceled)
 		require.Equal(t, 1, writer.closes)
 		require.Equal(t, payload, writer.String())
@@ -238,9 +240,10 @@ func TestConfigurationPeerPipeReportsCloseFailure(t *testing.T) {
 }
 
 func TestConfigurationPeerPipePreservesWriteFailureOnClose(t *testing.T) {
-	writer := &peerPipeCloseFailure{writeErr: unix.EPIPE}
+	writeErr := errors.New("peer metadata transfer interrupted")
+	writer := &peerPipeCloseFailure{writeErr: writeErr, closeErr: unix.EIO}
 	err := runConfigurationPeerWriter(t, writer, "unsaved metadata")
-	require.ErrorIs(t, err, unix.EPIPE)
+	require.ErrorIs(t, err, writeErr)
 	require.Equal(t, 1, writer.closes)
 	require.Zero(t, writer.Len())
 }

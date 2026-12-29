@@ -63,10 +63,11 @@ leave the reader at EOF when the writer reports completion.
 The byte-delivery and broken-write cases use anonymous pipes for
 exclusive control of each reader. They check descriptor closure
 before reading to EOF and exercise the same post-open function as
-the FIFO. A writer that returns EIO on close checks that both paths
+the FIFO. A writer with a distinct close error checks that both paths
 close exactly once and report the failure. The engine cases retain
 the named FIFO and the real peer-file reader. All writer cases check
 the result received over the completion channel. After sending the
 metadata, the engine fixture requires successful completion.
 If a failed write is followed by a close failure, the completion
-must retain the original write error and close the writer once.
+must retain the original write error and close the writer once. Use
+a distinct injected cause so a fixed broken-pipe error cannot pass.
