@@ -421,11 +421,25 @@ func TestProposeAfterStorageAdmissionCallerCancellation(t *testing.T) {
 	})
 }
 
+func holdProposalAdmission(t *testing.T, engine *Engine, reserveBudget bool) func() {
+	t.Helper()
+	pipeline := engine.storagePipeline
+	if reserveBudget {
+		full, err := pipeline.proposalBudget.tryAcquire(pipelineBulkBytes)
+		require.NoError(t, err)
+		return full.Release
+	}
+	pipeline.bulkPaused.Store(true)
+	return func() { pipeline.bulkPaused.Store(false) }
+}
+
 func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		reply proposalResult
+		name          string
+		reserveBudget bool
+		reply         proposalResult
 	}{
+		{name: "budget exhausted", reserveBudget: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 12}}},
 		{name: "leadership lost", reply: proposalResult{err: errors.WithStack(raftengine.ErrLeadershipLost)}},
 		{name: "not leader", reply: proposalResult{err: errors.WithStack(errNotLeader)}},
 		{name: "term changed", reply: proposalResult{err: raftengine.ErrStaleAdmissionTerm}},
@@ -439,7 +453,7 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				engine := newPipelineAdmissionFixture(t)
 				engine.proposeCh = make(chan proposalRequest, 1)
-				engine.storagePipeline.bulkPaused.Store(true)
+				resume := holdProposalAdmission(t, engine, tc.reserveBudget)
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				payload := []byte("single handoff")
@@ -450,9 +464,11 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 				synctest.Wait()
 				require.Empty(t, done)
 				require.Empty(t, engine.proposeCh)
-				engine.storagePipeline.bulkPaused.Store(false)
+				resumed := time.Now()
+				resume()
 				select {
 				case req := <-engine.proposeCh:
+					require.LessOrEqual(t, time.Since(resumed), time.Millisecond)
 					require.Equal(t, payload, req.payload)
 					require.Equal(t, uint64(1), req.id)
 					req.done <- tc.reply

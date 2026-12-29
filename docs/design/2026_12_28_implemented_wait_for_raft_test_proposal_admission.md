@@ -120,3 +120,5 @@ Manual cancellation must also interrupt a paused retry with its own
 cause. Cancellation after handoff must wake the caller even without a
 reply. An owner refusal after handoff, including loss of leadership,
 term or configuration changes and leadership transfer, is terminal.
+Resume within one retry interval after lifting the pause or releasing a
+full proposal budget. Virtual time makes this bound independent of load.
