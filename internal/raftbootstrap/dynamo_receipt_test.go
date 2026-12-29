@@ -83,3 +83,48 @@ func TestDynamoReceiptFenceRequiresCompletePair(t *testing.T) {
 	require.Equal(t, "etcd-bootstrap-v1+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
 	require.NoError(t, files.RequireDynamoReceipts(&in))
 }
+
+func TestDynamoReceiptFenceRetrySyncsRequiredMarker(t *testing.T) {
+	t.Parallel()
+	for _, step := range []string{"dir-open", "dir-sync", "dir-close"} {
+		t.Run(step, func(t *testing.T) {
+			dir := t.TempDir()
+			files := NewStore(dir)
+			put(t, dir, MarkerFile, []byte(MarkerLegacyFenced))
+			instrument(files, func(event string) error {
+				if event == MarkerFile+":dir-sync" {
+					return errDisk
+				}
+				return nil
+			}, func(string) {}, 0, "")
+			require.ErrorIs(t, files.RequireDynamoReceipts(nil), errDisk)
+			require.Equal(t, "etcd+m1b+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
+
+			for attempt := range 3 {
+				reopened := NewStore(dir)
+				var events []string
+				instrument(reopened, func(event string) error {
+					events = append(events, event)
+					// No temporary file is created on this path, so the
+					// instrumentation's current filename remains empty.
+					if attempt < 2 && event == ":"+step {
+						return errDisk
+					}
+					return nil
+				}, func(string) {}, 0, "")
+				err := reopened.RequireDynamoReceipts(nil)
+				if attempt < 2 {
+					require.ErrorIs(t, err, errDisk)
+				} else {
+					require.NoError(t, err)
+				}
+				want := []string{":dir-open", ":dir-sync", ":dir-close"}
+				if attempt < 2 && step == "dir-open" {
+					want = want[:1]
+				}
+				require.Equal(t, want, events)
+				require.Equal(t, "etcd+m1b+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
+			}
+		})
+	}
+}
