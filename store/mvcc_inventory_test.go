@@ -103,6 +103,17 @@ func TestMVCCInventoryPublicationCut(t *testing.T) {
 	record := &mvccStartupReplayRecord{Stage: "stage", Committed: true, Cut: MVCCStartupCut{Activation: activation, Commit: 6}, Format: format}
 	o := OfflineMVCCInventory{AppliedIndex: 6}
 	require.NoError(t, o.checkReplay(format, record, activation, 7))
+	t.Run("different generation at same cut", func(t *testing.T) {
+		otherFormat := format
+		otherFormat.ReplayGeneration = "other-stage"
+		require.Error(t, o.checkReplay(otherFormat, record, activation, 7))
+	})
+	t.Run("different lineage at same cut", func(t *testing.T) {
+		otherRecord := *record
+		otherRecord.Cut.Activation.Lineage = [16]byte{3}
+		require.Error(t, o.checkReplay(format, &otherRecord, activation, 7))
+	})
+	require.NoError(t, o.checkReplay(format, record, activation, 7))
 	require.Error(t, o.checkReplay(format, nil, activation, 7))
 	require.Error(t, o.checkReplay(format, record, activation, 5))
 	o.AppliedIndex = 5
