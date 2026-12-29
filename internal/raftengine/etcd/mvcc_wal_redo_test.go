@@ -118,8 +118,12 @@ func TestMVCCWALCheckpointReleasesOnlySegmentsBeforeItsRecoveryWindow(t *testing
 		},
 		Data: []byte("new snapshot base"),
 	}
+	observations := 0
+	j.observeReadback = func(float64) { observations++ }
 	require.NoError(t, storage.SaveSnap(checkpoint))
+	require.Equal(t, 1, observations)
 	after := j.current.Boundary
+	require.Equal(t, indexAtCheckpoint, after.SnapshotIndex)
 	require.Greater(t, after.FirstSegment, before.FirstSegment)
 	require.NoError(t, storage.Release(checkpoint))
 	require.NoError(t, storage.Close())

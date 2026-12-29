@@ -8,16 +8,58 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/monoclock"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
 	etcdraft "go.etcd.io/raft/v3"
 )
 
+func TestReadIndexIncludesQueueTime(t *testing.T) {
+	e := &Engine{
+		rawNode:      mustRawNode(t, committedTailStorage(t, 1, 1), 1),
+		readCh:       make(chan readRequest, 1),
+		pendingReads: map[uint64]readRequest{},
+	}
+	e.status.State = raftengine.StateLeader
+	var samples []float64
+	e.phases.ReadIndex = func(s float64) { samples = append(samples, s) }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	before := monoclock.Now()
+	go func() {
+		_, err := e.submitReadRequest(ctx, true, false)
+		result <- err
+	}()
+	var req readRequest
+	select {
+	case req = <-e.readCh:
+	case err := <-result:
+		t.Fatalf("read returned before admission: %v", err)
+	}
+	require.False(t, req.phaseStart.Before(before))
+	require.False(t, req.phaseStart.After(monoclock.Now()))
+	// Simulate a queued second without sleeping or relying on scheduler timing.
+	req.phaseStart = req.phaseStart.Add(-time.Second)
+	e.handleRead(req)
+	pending, ok := e.pendingRead(req.id)
+	require.True(t, ok)
+	require.Equal(t, req.phaseStart, pending.phaseStart)
+	before = monoclock.Now()
+	e.handleReadStates([]etcdraft.ReadState{{Index: 1, RequestCtx: encodeReadContext(req.id)}})
+	after := monoclock.Now()
+	require.Len(t, samples, 1)
+	require.GreaterOrEqual(t, samples[0], before.Sub(req.phaseStart).Seconds())
+	require.LessOrEqual(t, samples[0], after.Sub(req.phaseStart).Seconds())
+	e.applied = 1
+	e.resolveReadyReads()
+	require.NoError(t, <-result)
+}
+
 func TestReadPhaseObservers(t *testing.T) {
 	e := &Engine{pendingReads: map[uint64]readRequest{}}
-	var indexes []float64
-	waits := 0
+	var indexes, waits []float64
 	e.phases.ReadIndex = func(s float64) { indexes = append(indexes, s) }
-	e.phases.AppliedWait = func(s float64) { require.GreaterOrEqual(t, s, 0.0); waits++ }
+	e.phases.AppliedWait = func(s float64) { waits = append(waits, s) }
 	var requests []readRequest
 	start := monoclock.Now()
 	for id := uint64(1); id <= 3; id++ {
@@ -43,11 +85,16 @@ func TestReadPhaseObservers(t *testing.T) {
 	require.Len(t, requests[1].done, 1)
 	e.applied = 9
 	e.resolveReadyReads()
-	require.Zero(t, waits)
+	require.Empty(t, waits)
 	e.applied = 10
+	start = e.pendingReads[3].phaseStart
+	before = monoclock.Now()
 	e.resolveReadyReads()
+	after = monoclock.Now()
 	e.resolveReadyReads()
-	require.Equal(t, 1, waits)
+	require.Len(t, waits, 1)
+	require.GreaterOrEqual(t, waits[0], before.Sub(start).Seconds())
+	require.LessOrEqual(t, waits[0], after.Sub(start).Seconds())
 	require.Len(t, requests[2].done, 1)
 }
 
@@ -73,9 +120,12 @@ func TestPipelineReadPhaseObservers(t *testing.T) {
 	pending.phaseStart = start.Add(-time.Second)
 	e.pendingReads[1] = pending
 	e.applied = 5
+	before = monoclock.Now()
 	e.resolveReadyReads()
+	after := monoclock.Now()
 	require.Len(t, waits, 1)
-	require.GreaterOrEqual(t, waits[0], 1.0)
+	require.GreaterOrEqual(t, waits[0], before.Sub(pending.phaseStart).Seconds())
+	require.LessOrEqual(t, waits[0], after.Sub(pending.phaseStart).Seconds())
 	require.Len(t, req.done, 1)
 }
 

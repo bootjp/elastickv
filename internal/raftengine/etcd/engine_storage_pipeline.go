@@ -649,10 +649,11 @@ func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, inp
 	if err := p.refreshPipelineNormalConfiguration(task, input, refreshed); err != nil {
 		return err
 	}
-	started := time.Now()
-	receipt := executeNormalApply(*input)
-	if p.observeApply != nil {
-		p.observeApply(time.Since(started).Seconds())
+	var receipt normalApplyReceipt
+	if p.observeApply == nil {
+		receipt = executeNormalApply(*input)
+	} else {
+		receipt = executeObservedNormalApply(input, p.observeApply)
 	}
 	if receipt.err != nil {
 		return receipt.err
@@ -662,6 +663,12 @@ func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, inp
 		p.applyCursor = input.index
 	}
 	return nil
+}
+
+func executeObservedNormalApply(input *normalApplyInput, observe func(float64)) normalApplyReceipt {
+	started := time.Now()
+	defer func() { observe(time.Since(started).Seconds()) }()
+	return executeNormalApply(*input)
 }
 
 type pipelineNormalConfiguration struct {
