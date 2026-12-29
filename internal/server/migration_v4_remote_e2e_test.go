@@ -96,8 +96,8 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "32")
 	tso = newV4DedicatedTSOPeers(tsoBase, tsoMode, tsoIdentities)
 	startPeers()
-	enableV4HistoryQuorum(t, v4TargetLeader(t, rootRuntimes), identities, trust)
-	enableV4HistoryQuorum(t, v4TargetLeader(t, targets), targetIdentities, targetTrust)
+	require.NoError(t, enableV4HistoryQuorum(t, v4TargetLeader(t, rootRuntimes), identities, trust))
+	require.NoError(t, enableV4HistoryQuorum(t, v4TargetLeader(t, targets), targetIdentities, targetTrust))
 	waitForV4DataQuorums(t, nodes, targets)
 	leader := multiEnablementLeader(t, nodes)
 	leaderIndex := slices.Index(nodes, leader)
@@ -1017,11 +1017,13 @@ func enableV4MVCCQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identit
 	require.NoError(t, watchMVCCActivation(t.Context(), rt, rt.Engine, artifacts))
 }
 
-func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust) {
+func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust) error {
 	t.Helper()
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
-	require.NoError(t, waitV4HistoryFences(t.Context(), rt))
+	if err := waitV4HistoryFences(t.Context(), rt); err != nil {
+		return err
+	}
 	st := testutil.RequireType[scopedMigrationActivationStore](t, rt.Store)
 	var publication kv.MigrationDrainPublication
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
@@ -1040,6 +1042,7 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 		}
 		require.NoError(collect, proposeScopedMigrationActivation(t.Context(), rt, rt.Engine, st, rt.Engine, &trust, publication))
 	}, enablementE2EWait, 35*time.Millisecond)
+	return nil
 }
 
 func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRuntime) error {

@@ -86,3 +86,7 @@ An unloaded catalog can recover. A closed arbiter or a latched fatal
 failure cannot. Stop the readiness loop when the arbiter reports
 permanent closure and preserve the underlying error, including when
 the parent is canceled during a proposal or during the retry delay.
+
+Exercise the same quorum entry point as the protected split. A delivered
+rejection at either step must stop before the first route activation
+read, even when the proposer would accept another attempt.

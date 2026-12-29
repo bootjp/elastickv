@@ -12,6 +12,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,6 +116,58 @@ func TestV4HistoryFencesRejectApplyDuringRevocation(t *testing.T) {
 			require.ErrorContains(t, err, name+": rejected on apply: "+kv.ErrVersionCASUnavailable.Error())
 			require.NotErrorIs(t, err, raftadmission.ErrStale)
 			require.Equal(t, stage+1, calls)
+		})
+	}
+}
+
+type v4HistoryQuorumEngine struct{ *raftenginetest.StubEngine }
+
+func (v4HistoryQuorumEngine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
+	return raftengine.NativeConfiguration{}, 1, true
+}
+
+type v4HistoryRouteProbe struct {
+	scopedMigrationActivationStore
+	record []byte
+	reads  int
+}
+
+func (s *v4HistoryRouteProbe) ReadRaftControlMetadata(context.Context, []byte) ([]byte, error) {
+	s.reads++
+	return s.record, nil
+}
+
+func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
+	logical := store.MVCCActivation{Group: 1, Index: 2, Term: 1, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{1}}
+	record := store.RouteActivationRecord{Logical: logical, Entry: logical, Attempt: [32]byte{1}}
+	record.Entry.Index, record.Entry.EntryDigest = 4, [32]byte{2}
+	raw, err := record.MarshalBinary()
+	require.NoError(t, err)
+	for reject, stage := range []string{"success", "commit timestamp fence", "migration version identity"} {
+		t.Run(stage, func(t *testing.T) {
+			calls := 0
+			engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+				calls++
+				result := &raftengine.ProposalResult{CommitIndex: uint64(calls)}
+				// A second attempt would succeed and hide the first rejection.
+				if calls == reject {
+					result.Response = kv.ErrVersionCASUnavailable
+				}
+				return result, nil
+			}}
+			rt := newV4HistoryTarget(t, engine)
+			probe := &v4HistoryRouteProbe{record: raw}
+			rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
+			err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
+			if reject == 0 {
+				require.NoError(t, err)
+				require.Equal(t, 2, calls)
+				require.Equal(t, 1, probe.reads)
+				return
+			}
+			require.ErrorContains(t, err, stage+": rejected on apply")
+			require.Equal(t, reject, calls)
+			require.Zero(t, probe.reads)
 		})
 	}
 }
