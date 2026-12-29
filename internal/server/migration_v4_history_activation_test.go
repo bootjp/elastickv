@@ -547,6 +547,22 @@ func TestV4HistoryFencesStopAfterFatal(t *testing.T) {
 	})
 }
 
+func TestV4HistoryFencesRequireLiveParent(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, release := context.WithTimeout(t.Context(), 0)
+	defer release()
+	for _, parent := range []context.Context{canceled, expired} {
+		calls := 0
+		engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+			calls++
+			return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+		}}
+		require.ErrorIs(t, waitV4HistoryFences(parent, newV4HistoryTarget(t, engine)), parent.Err())
+		require.Zero(t, calls)
+	}
+}
+
 func TestV4HistoryFencesStopWhenParentCanceled(t *testing.T) {
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
