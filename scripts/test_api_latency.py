@@ -181,6 +181,8 @@ class TestLatency(unittest.TestCase):
             server.return_value.wait.return_value = 0
             conn.return_value.getresponse.return_value.status = 200
             result = api.trial(Path("server"), Path(tmp) / "server.log")
+            conn.assert_called_once_with(api.HOST, 18081, timeout=1)
+            conn.return_value.request.assert_called_once_with("GET", "/readyz")
             server.return_value.terminate.assert_called_once()
             server.return_value.wait.assert_called_once_with(timeout=10)
             barrier = redis_call.call_args.args[0]
@@ -214,11 +216,15 @@ class TestLatency(unittest.TestCase):
         for regression in (False, True):
             order = []
 
+            # Four slow pairs in order, only two if either side is reversed.
+            times = {"baseline": [1, 1, 1, 10, 10], "candidate": [4, 4, 4, 15, 1]}
+
             def trial(binary, log):
+                i = order.count(binary.stem)
                 order.append(binary.stem)
                 fresh, populated = samples()[:2]
-                if regression and binary.name == "candidate.server":
-                    populated["GetItem"] = [8_000_000] * api.COUNT
+                if regression:
+                    populated["GetItem"] = [times[binary.stem][i] * 1_000_000] * api.COUNT
                 return {"fresh": fresh, "populated": populated}
 
             with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp), \
@@ -246,8 +252,9 @@ class TestLatency(unittest.TestCase):
                         for phase, ops in raw.items():
                             self.assertEqual(set(ops), {"SET", "GET", "GetItem", "PutItem"})
                             for op, values in ops.items():
-                                slow = regression and side == "candidate" and phase == "populated" and op == "GetItem"
-                                self.assertEqual(values, [8_000_000 if slow else 2_000_000] * 500)
+                                vary = regression and phase == "populated" and op == "GetItem"
+                                ms = times[side][i] if vary else 2
+                                self.assertEqual(values, [ms * 1_000_000] * 500)
                 versions = json.loads(Path("results/versions.json").read_text())
                 self.assertEqual(versions["baseline"], "baseline-version")
                 self.assertEqual(versions["candidate"], "candidate-version")

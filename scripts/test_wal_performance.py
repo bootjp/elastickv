@@ -82,6 +82,9 @@ class RegressionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             wal.parse(raw.replace("100 ns/op", "99 ns/op 100 ns/op", 1))
 
+    # Four slow pairs in order, only two if either side is reversed.
+    times = {"baseline": [100, 100, 100, 1000, 1000], "candidate": [400, 400, 400, 1500, 100]}
+
     def run_main(self, blocked_output, regression=False):
         order = []
         builds = []
@@ -100,9 +103,10 @@ class RegressionTest(unittest.TestCase):
                 selector, = [arg.removeprefix("-test.bench=") for arg in args if arg.startswith("-test.bench=")]
                 for workload in WORKLOADS:
                     self.assertRegex(workload.split("/")[0], selector)
-                order.append(Path(args[0]).stem)
-                slow = regression and Path(args[0]).name == "candidate.test"
-                stdout.write(benchmark_output(200 if slow else 100))
+                side = Path(args[0]).stem
+                i = order.count(side)
+                order.append(side)
+                stdout.write(benchmark_output(self.times[side][i] if regression else 100))
 
         with patch.dict(wal.os.environ, clear=True), patch("builtins.print"), \
                 patch.object(wal.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version"), \
@@ -145,7 +149,7 @@ class RegressionTest(unittest.TestCase):
                 for side in ("baseline", "candidate"):
                     for i in range(5):
                         raw = Path(f"results/{side}-{i}.txt").read_text()
-                        self.assertEqual(raw, benchmark_output(200 if regression and side == "candidate" else 100))
+                        self.assertEqual(raw, benchmark_output(self.times[side][i] if regression else 100))
                 versions = json.loads(Path("results/versions.json").read_text())
                 self.assertEqual(versions["baseline"], "baseline-version")
                 self.assertEqual(versions["candidate"], "candidate-version")
