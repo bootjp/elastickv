@@ -157,6 +157,7 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 		{name: "reserved flag", key: marker, value: reserved, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "expiring marker", key: marker, value: expiring, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "unknown metadata", key: unknown, value: canonical, wantErr: ErrSnapshotV2Key},
+		{name: "former marker", key: "_meta_mvcc_rebased_logical_rules", value: canonical, wantErr: ErrSnapshotV2Key},
 		{name: "malformed", key: marker, value: append(make([]byte, snapshotValueHeaderSize), 2), wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "protected", key: "!txn|meta|raft-control|P", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
 	} {

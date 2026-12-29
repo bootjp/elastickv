@@ -59,4 +59,5 @@ row contributes one record and 24 logical bytes to
 and bytes at zero. The older row has a different, unrecognized body.
 The marker key and its canonical value are tested on both sides of
 their exact lengths. The reader must also reject a same-length
-case variant, the encryption flag and a reserved flag bit.
+case variant, the encryption flag and a reserved flag bit. The former
+marker spelling is a possible user key but cannot be tag-zero metadata.
