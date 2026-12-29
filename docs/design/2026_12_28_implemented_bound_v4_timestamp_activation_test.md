@@ -90,7 +90,9 @@ parent deadline without wall-clock tolerances.
 The tests also exercise wrapped local admission errors and verify
 that a later success cannot hide the first invalid reply. An omitted
 count, a declined call without an error and an otherwise successful
-reply arriving at the reservation deadline are terminal.
+reply arriving at the reservation deadline are terminal. A malformed
+reply must also fail the outer split helper. Ordinary cutover returns a
+zero floor on success, so the returned floor alone cannot signal failure.
 
 The receiver may return a plain admission refusal as gRPC Unknown.
 A missing data leader during inspection also shares FailedPrecondition
@@ -122,9 +124,14 @@ The final leader check runs after the allocation commits. Its failure
 can look identical to a refusal before issuance. The split fixture issues
 one reservation at a time. If an RPC fails and the owner's allocation end
 has advanced during the call, keep the failure. Even an unrelated advance
-in that interval would make the outcome ambiguous. An allocation during
-backoff instead supplies the lower bound for the next attempt. A proposal
-with a lost receipt stays terminal even before its entry becomes visible.
+in that interval would make the outcome ambiguous. After a definite
+refusal, an allocation during backoff supplies the next lower bound.
+A disconnect, cancellation or timeout without an allocator response can
+return before the log entry applies. If the end advances before the next
+attempt, keep the original error and do not issue that attempt. This
+compares the two observed ends and cannot exclude an entry that is still
+in flight at the second sample. An explicit lost proposal receipt stays
+terminal even before its entry becomes visible.
 
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again

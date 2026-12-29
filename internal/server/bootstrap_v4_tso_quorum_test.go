@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -168,7 +169,7 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 	return floor
 }
 
-func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
+func reserveV4DedicatedTimestamp(t testing.TB, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
 	floor, err := requestV4DedicatedTimestamp(ctx, caller, leader, phaseD)
 	require.NoError(t, err, "dedicated timestamp reservation (phase D=%t)", phaseD)
@@ -189,6 +190,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	var last error
+	var failedAt uint64
 	for {
 		if err := v4ReservationContextError(ctx); err != nil {
 			return 0, errors.Join(err, last)
@@ -197,14 +199,14 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		// it first so a replay cannot validate against its own fields.
 		generation := caller.sessionGeneration()
 		applied := leader.state.AllocationFloor()
+		if err := v4LateReservationError(last, failedAt, applied); err != nil {
+			return 0, err
+		}
 		response := &pb.GetTimestampResponse{}
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-		if ended := v4ReservationContextError(ctx); ended != nil {
-			return 0, errors.Wrap(errors.Join(ended, err), "reservation ended during RPC")
-		}
-		if !handled {
-			return 0, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
+		if delivery := v4ReservationDeliveryError(ctx, handled, err); delivery != nil {
+			return 0, delivery
 		}
 		if err == nil {
 			return validateV4TimestampReservation(response, phaseD, applied, leader.state)
@@ -218,12 +220,43 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		if !caller.retryV4Reservation(err, phaseD, generation) {
 			return 0, errors.WithStack(err)
 		}
-		last = err
+		last, failedAt = err, applied
 		select {
 		case <-ctx.Done():
 		case <-time.After(min(100*time.Millisecond, time.Until(deadline))):
 		}
 	}
+}
+
+func v4ReservationDeliveryError(ctx context.Context, handled bool, err error) error {
+	if ended := v4ReservationContextError(ctx); ended != nil {
+		return errors.Wrap(errors.Join(ended, err), "reservation ended during RPC")
+	}
+	if !handled {
+		return errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
+	}
+	return nil
+}
+
+// A disconnect can return before a submitted entry applies. Compare the
+// last attempt's baseline with the sample used for the next request.
+// A definite admission refusal leaves the later allocation independent.
+func v4LateReservationError(last error, before, current uint64) error {
+	if last == nil || current <= before || !v4ReservationInterrupted(last) {
+		return nil
+	}
+	return errors.Wrapf(last, "allocation advanced after disconnect (before=%d, end=%d)", before, current)
+}
+
+func v4ReservationInterrupted(err error) bool {
+	if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) {
+		return true
+	}
+	s := v4ReservationRemoteStatus(err)
+	if s == nil || strings.HasPrefix(v4ReservationStatusMessage(s), "reserve dedicated TSO window: ") {
+		return false
+	}
+	return s.Code() == codes.Canceled || s.Code() == codes.DeadlineExceeded || s.Code() == codes.Unavailable
 }
 
 // The local handshake rejects an obsolete hello before invoking GetTimestamp.
@@ -292,15 +325,24 @@ func retryableV4ReservationError(err error, phaseD bool) bool {
 // wrapped handler. A missing activation gate uses the same status code
 // as a temporarily missing leader and must remain terminal.
 func retryableV4RemoteRefusal(err error, phaseD bool) bool {
+	s := v4ReservationRemoteStatus(err)
+	return s != nil && retryableV4Status(s, phaseD)
+}
+
+func v4ReservationRemoteStatus(err error) *status.Status {
 	var remote interface{ GRPCStatus() *status.Status }
-	if !errors.As(err, &remote) || remote.GRPCStatus() == nil {
-		return false
+	if !errors.As(err, &remote) {
+		return nil
 	}
-	return retryableV4Status(remote.GRPCStatus(), phaseD)
+	return remote.GRPCStatus()
+}
+
+func v4ReservationStatusMessage(s *status.Status) string {
+	return strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
 }
 
 func retryableV4Status(s *status.Status, phaseD bool) bool {
-	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
+	message := v4ReservationStatusMessage(s)
 	if cause, proposal := v4ReservationProposalError(message); proposal {
 		return retryableV4ProposalRefusal(s.Code(), cause)
 	}
@@ -441,6 +483,38 @@ func retryableV4PeerProbe(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// Intercept the same fatal assertion used by the real split caller.
+// In cutover mode the returned floor is zero even on success.
+type v4ReservationFailure struct {
+	testing.TB
+	message string
+}
+
+func (f *v4ReservationFailure) Errorf(format string, args ...any) {
+	f.message = fmt.Sprintf(format, args...)
+}
+
+func (f *v4ReservationFailure) FailNow() { panic(f) }
+
+func TestV4ReservationFailsSplitOnMalformedSuccess(t *testing.T) {
+	for _, phaseD := range []bool{false, true} {
+		state := newV4ReservationState(t, phaseD)
+		calls := 0
+		caller, leader := newV4ReservationPeers(t, phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+			calls++
+			applyV4ReservationEnd(t, state, 10)
+			r.Count = 0
+			return true, nil
+		})
+		failure := &v4ReservationFailure{TB: t}
+		require.PanicsWithValue(t, failure, func() {
+			reserveV4DedicatedTimestamp(failure, t.Context(), caller, leader, phaseD)
+		})
+		require.Contains(t, failure.message, "invalid timestamp reservation")
+		require.Equal(t, 1, calls)
+	}
 }
 
 func TestV4ReservationRetryPolicy(t *testing.T) {
@@ -1168,6 +1242,60 @@ func TestV4ReservationChecksAppliedWindow(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+	}{
+		{"transport", status.Error(codes.Unavailable, "transport is closing")},
+		{"peer cancellation", status.Error(codes.Canceled, context.Canceled.Error())},
+		{"local cancellation", context.Canceled},
+		{"peer deadline", status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				if !phaseD && status.Code(tc.refusal) == codes.DeadlineExceeded {
+					continue // Already terminal on cutover.
+				}
+				synctest.Test(t, func(t *testing.T) {
+					checkV4LateApply(t, phaseD, tc.refusal)
+				})
+			}
+		})
+	}
+}
+
+func checkV4LateApply(t *testing.T, phaseD bool, refusal error) {
+	t.Helper()
+	state := newV4ReservationState(t, phaseD)
+	applyV4ReservationEnd(t, state, 10)
+	applied := make(chan any, 1)
+	calls := 0
+	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		if calls == 1 {
+			time.AfterFunc(50*time.Millisecond, func() {
+				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+			})
+			return true, refusal
+		}
+		// A later valid window must not mask an earlier lost allocation.
+		r.PreviousAllocationFloor, r.Timestamp = 11, 12
+		applyV4ReservationEnd(t, state, 12)
+		return true, nil
+	})
+	select {
+	case result := <-applied:
+		require.Nil(t, result)
+	default:
+		t.Fatal("allocation did not apply during backoff")
+	}
+	require.ErrorIs(t, err, refusal)
+	require.Zero(t, floor)
+	require.Equal(t, 1, calls)
+	require.Equal(t, uint64(11), state.AllocationFloor())
 }
 
 func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
