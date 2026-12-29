@@ -2,7 +2,9 @@ package etcd
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/monoclock"
@@ -76,15 +78,30 @@ func TestReadPhaseMissingClock(t *testing.T) {
 }
 
 func TestPipelineApplyPhase(t *testing.T) {
-	count := 0
-	p := &engineStoragePipeline{observeApply: func(float64) { count++ }}
-	task := &pipelineTask{}
-	refreshed := &pipelineNormalConfiguration{}
-	require.NoError(t, p.applyPipelineNormalEntry(task, &normalApplyInput{index: 1}, refreshed))
-	require.Equal(t, 1, count)
-	input := normalApplyInput{index: 2, data: encodeProposalEnvelope(1, []byte("payload")), cutover: func() uint64 { return 1 }}
-	require.ErrorIs(t, p.applyPipelineNormalEntry(task, &input, refreshed), ErrRaftUnwrapFailed)
-	require.Equal(t, 2, count)
+	synctest.Test(t, func(t *testing.T) {
+		var samples []float64
+		p := &engineStoragePipeline{observeApply: func(s float64) { samples = append(samples, s) }}
+		task := &pipelineTask{}
+		refreshed := &pipelineNormalConfiguration{}
+		input := normalApplyInput{
+			index: 1, data: encodeProposalEnvelope(1, []byte("payload")),
+			cutover: func() uint64 { return 1 },
+			fsm: &normalPhaseFSM{apply: func([]byte) any {
+				time.Sleep(375 * time.Millisecond)
+				return nil
+			}},
+		}
+		require.NoError(t, p.applyPipelineNormalEntry(task, &input, refreshed))
+		require.Equal(t, []float64{0.375}, samples)
+
+		input.index = 2
+		input.cutover = func() uint64 {
+			time.Sleep(125 * time.Millisecond)
+			return 1
+		}
+		require.ErrorIs(t, p.applyPipelineNormalEntry(task, &input, refreshed), ErrRaftUnwrapFailed)
+		require.Equal(t, []float64{0.375, 0.125}, samples)
+	})
 }
 
 func TestPipelineReadPhaseCancellation(t *testing.T) {
@@ -127,8 +144,21 @@ func TestStoragePhaseBindings(t *testing.T) {
 	f := newMVCCPromotionTestFixture(t)
 	issuer := *f.auth[1]
 	issuer.group, issuer.lineage = initial.Binding.Group, initial.Binding.Lineage
-	cfg.PhaseObservers.PipelineApply = func(float64) {}
-	cfg.PhaseObservers.WALReadback = func(float64) {}
+	// Ignore real startup observations from the running engine.
+	const applySample, readbackSample = 1234.5, 6789.5
+	var mu sync.Mutex
+	var applies, readbacks []float64
+	record := func(dst *[]float64) func(float64) {
+		return func(s float64) {
+			if s == applySample || s == readbackSample {
+				mu.Lock()
+				*dst = append(*dst, s)
+				mu.Unlock()
+			}
+		}
+	}
+	cfg.PhaseObservers.PipelineApply = record(&applies)
+	cfg.PhaseObservers.WALReadback = record(&readbacks)
 	cfg.peerMVCCAuth, cfg.asyncMVCCStorage = &issuer, true
 	cfg.Transport = NewGRPCTransport(nil)
 	e, err := Open(t.Context(), cfg)
@@ -137,4 +167,10 @@ func TestStoragePhaseBindings(t *testing.T) {
 	require.NotNil(t, e.storagePipeline)
 	require.NotNil(t, e.storagePipeline.observeApply)
 	require.NotNil(t, journal.observeReadback)
+	e.storagePipeline.observeApply(applySample)
+	journal.observeReadback(readbackSample)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []float64{applySample}, applies)
+	require.Equal(t, []float64{readbackSample}, readbacks)
 }
