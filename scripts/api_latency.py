@@ -32,7 +32,7 @@ def dynamo(conn, op, **kwargs):
     return json.loads(body or b"{}")
 
 
-def exercise(write, read, start):
+def exercise(write, read, start, prefix):
     # Update a small working set, checking the preceding write to a different key.
     values = {}
     times = {"write": [], "read": []}
@@ -40,7 +40,8 @@ def exercise(write, read, start):
         if i == 0:
             start.wait(timeout=180)
         key = str(i % 32)
-        value = str(i) + "x" * 256
+        # Distinguish stale reads from the previous phase without growing the payload.
+        value = prefix + str(i) + "x" * 255
         other = str((i - 1) % 32) if values else key
         before = time.perf_counter_ns()
         write(key, value)
@@ -92,11 +93,11 @@ def redis_client(start):
                 raise ValueError("Incomplete GET response")
             return value.decode("ascii")
 
-        fresh = exercise(write, read, start)
+        fresh = exercise(write, read, start, "F")
         start.wait(timeout=180)
         seed_history(write, read)
         start.wait(timeout=180)
-        result = exercise(write, read, start)
+        result = exercise(write, read, start, "P")
         return ({"SET": fresh["write"], "GET": fresh["read"]},
                 {"SET": result["write"], "GET": result["read"]})
 
@@ -117,10 +118,10 @@ def dynamo_client(start):
                 raise ValueError("Incorrect DynamoDB primary key")
             return item["Item"]["value"]["S"]
 
-        fresh = exercise(write, read, start)
+        fresh = exercise(write, read, start, "F")
         start.wait(timeout=180)
         start.wait(timeout=180)
-        result = exercise(write, read, start)
+        result = exercise(write, read, start, "P")
         return ({"PutItem": fresh["write"], "GetItem": fresh["read"]},
                 {"PutItem": result["write"], "GetItem": result["read"]})
     finally:

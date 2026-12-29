@@ -1,4 +1,9 @@
+from contextlib import chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
+from unittest.mock import Mock, patch
 
 import api_latency as api
 
@@ -54,18 +59,102 @@ class TestLatency(unittest.TestCase):
             self.assertEqual(len(marked), 1)
             self.assertTrue(marked[0].startswith(phase))
 
-    def test_final_write(self):
-        from threading import Barrier
+    def test_stale_final_read_after_history(self):
         data = {}
+        start = Barrier(1)
+        api.exercise(data.__setitem__, data.get, start, "F")
+        fresh = data.copy()
+        api.seed_history(data.__setitem__, data.get)
+        last = str((api.COUNT - 1) % 32)
+        writes = 0
 
         def drop_last(key, value):
-            if value != str(api.COUNT - 1) + "x" * 256:
+            nonlocal writes
+            writes += 1
+            if writes < 64 + api.COUNT:
                 data[key] = value
+            else:
+                self.assertEqual(key, last)
+
+        def stale_tail(key):
+            if writes == 64 + api.COUNT and key == last:
+                return fresh[key]
+            return data[key]
 
         with self.assertRaisesRegex(ValueError, "final readback"):
-            api.exercise(drop_last, data.get, Barrier(1))
-        times = api.exercise(data.__setitem__, data.get, Barrier(1))
-        self.assertEqual(len(times["read"]), api.COUNT)
+            api.exercise(drop_last, stale_tail, start, "P")
+        self.assertNotEqual(data[last], fresh[last])
+        api.exercise(data.__setitem__, data.get, start, "P")
+        self.assertNotEqual(data[last], fresh[last])
+        self.assertEqual(len(data[last]), len(fresh[last]))
+
+    def test_measured_intervals(self):
+        data = {}
+        now = 0
+        writes = 0
+
+        def write(key, value):
+            nonlocal now, writes
+            writes += 1
+            now += writes
+            data[key] = value
+
+        def read(key):
+            nonlocal now
+            now += 1000 + writes
+            return data[key]
+
+        start = Mock()
+        start.wait.side_effect = lambda timeout: self.assertEqual(writes, 64)
+        with patch.object(api.time, "perf_counter_ns", side_effect=lambda: now):
+            times = api.exercise(write, read, start, "F")
+        start.wait.assert_called_once()
+        self.assertEqual(times["write"], list(range(65, 565)))
+        self.assertEqual(times["read"], list(range(1065, 1565)))
+
+    def test_trial_assembles_both_clients(self):
+        def pair(write, read, ms):
+            return {write: [ms * 1_000_000] * api.COUNT, read: [(ms + 1) * 1_000_000] * api.COUNT}
+
+        redis = pair("SET", "GET", 1), pair("SET", "GET", 3)
+        dynamo = pair("PutItem", "GetItem", 5), pair("PutItem", "GetItem", 7)
+        with TemporaryDirectory() as tmp, patch.object(api.subprocess, "Popen") as server, \
+                patch.object(api.http.client, "HTTPConnection") as conn, \
+                patch.object(api, "redis_client", return_value=redis), \
+                patch.object(api, "dynamo_client", return_value=dynamo):
+            server.return_value.poll.return_value = None
+            server.return_value.wait.return_value = 0
+            conn.return_value.getresponse.return_value.status = 200
+            result = api.trial(Path("server"), Path(tmp) / "server.log")
+        self.assertEqual(result, {"fresh": redis[0] | dynamo[0], "populated": redis[1] | dynamo[1]})
+        base = {**result, "populated": result["populated"] | {"GetItem": [2_000_000] * api.COUNT}}
+        failed, report = api.compare_phases({"baseline": [base] * 5, "candidate": [result] * 5})
+        self.assertTrue(failed)
+        fresh, populated = report.split("### populated")
+        self.assertNotIn("REGRESSION", fresh)
+        self.assertIn("GetItem | p99 | 2.000 | 8.000 | 5/5 | REGRESSION", populated)
+
+    def test_main_exit_and_summary(self):
+        for regression in (False, True):
+            def trial(binary, log):
+                fresh, populated = samples()[:2]
+                if regression and binary.name == "candidate.server":
+                    populated["GetItem"] = [8_000_000] * api.COUNT
+                return {"fresh": fresh, "populated": populated}
+
+            with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp), \
+                    patch.dict(api.os.environ, clear=True), patch("builtins.print"), \
+                    patch.object(api.subprocess, "check_output", return_value="version"), \
+                    patch.object(api.subprocess, "run"), patch.object(api, "trial", trial):
+                if regression:
+                    with self.assertRaises(SystemExit) as exit:
+                        api.main()
+                    self.assertEqual(exit.exception.code, "API latency regression")
+                else:
+                    api.main()
+                summary = Path("results/summary.md").read_text()
+                self.assertIn("### populated", summary)
+                self.assertEqual("REGRESSION" in summary, regression)
 
     def test_last_seed(self):
         data = {}
@@ -96,10 +185,9 @@ class TestLatency(unittest.TestCase):
                 self.assertIn(f"| {op} | p{p} |", report)
 
     def test_intermediate_read(self):
-        from threading import Barrier
         data = {}
         with self.assertRaisesRegex(ValueError, "Incorrect readback"):
-            api.exercise(data.__setitem__, lambda k: "bad" if k == "7" else data[k], Barrier(1))
+            api.exercise(data.__setitem__, lambda k: "bad" if k == "7" else data[k], Barrier(1), "F")
 
     def test_first_seed(self):
         data = {}
@@ -107,39 +195,47 @@ class TestLatency(unittest.TestCase):
             api.seed_history(data.__setitem__, lambda k: "bad" if k == "history:0" else data[k])
 
     def test_dynamo_wrong_id(self):
-        from unittest.mock import patch
         def respond(conn, op, **kwargs):
             if op == "GetItem":
                 self.assertIs(kwargs["ConsistentRead"], True)
-                return {"Item": {"id": {"S": "wrong"}, "value": {"S": "-64" + "x"*256}}}
+                return {"Item": {"id": {"S": "wrong"}, "value": {"S": "F-64" + "x"*255}}}
         with patch.object(api, "dynamo", respond), self.assertRaisesRegex(ValueError, "primary key"):
             api.dynamo_client(None)
 
     def test_percentile_ranks(self):
-        runs = samples()
-        for row in runs:
-            row["GET"][:26] = [7_000_000] * 26
-            row["GET"][:6] = [12_000_000] * 6
-        _, report = api.compare(samples(), runs)
-        for p, ms in [(50, 2), (95, 7), (99, 12)]:
-            self.assertIn(f"GET | p{p} | 2.000 | {ms}.000 |", report)
+        for p, boundary in ((50, 250), (95, 25), (99, 5)):
+            for slow, ms in ((boundary, 2), (boundary + 1, 7)):
+                with self.subTest(p=p, slow=slow):
+                    runs = samples()
+                    for row in runs:
+                        row["GET"][:slow] = [7_000_000] * slow
+                    _, report = api.compare(samples(), runs)
+                    self.assertIn(f"GET | p{p} | 2.000 | {ms}.000 |", report)
 
-    def test_redis_phase_order(self):
-        from threading import Barrier
-        from unittest.mock import patch
-        with patch.object(api.socket, "create_connection"), patch.object(api, "exercise") as exercise, \
-                patch.object(api, "seed_history") as seed:
+    def test_client_phase_order(self):
+        for client, write, read, middle in (
+            (api.redis_client, "SET", "GET", ["wait", "seed", "wait"]),
+            (api.dynamo_client, "PutItem", "GetItem", ["wait", "wait"]),
+        ):
             steps = []
-            def measure(*args):
-                steps.append("measure")
-                return {"write": [len(steps)], "read": [len(steps)+1]}
-            exercise.side_effect = measure
-            seed.side_effect = lambda *args: steps.append("seed")
-            fresh, populated = api.redis_client(Barrier(1))
-            self.assertEqual(fresh, {"SET": [1], "GET": [2]})
-            self.assertEqual(populated, {"SET": [3], "GET": [4]})
-            self.assertEqual(steps, ["measure", "seed", "measure"])
-            self.assertEqual(seed.call_args.args, exercise.call_args.args[:2])
+            start = Mock()
+            start.wait.side_effect = lambda timeout: steps.append("wait")
+
+            def measure(write_key, read_key, barrier, prefix):
+                self.assertIs(barrier, start)
+                steps.append(prefix)
+                return {"write": [1], "read": [2]} if prefix == "F" else {"write": [3], "read": [4]}
+
+            with self.subTest(client=client.__name__), patch.object(api.socket, "create_connection"), \
+                    patch.object(api, "dynamo"), patch.object(api, "exercise", side_effect=measure) as exercise, \
+                    patch.object(api, "seed_history") as seed:
+                seed.side_effect = lambda *args: steps.append("seed")
+                fresh, populated = client(start)
+                self.assertEqual(fresh, {write: [1], read: [2]})
+                self.assertEqual(populated, {write: [3], read: [4]})
+                self.assertEqual(steps, ["F", *middle, "P"])
+                if client is api.redis_client:
+                    self.assertEqual(seed.call_args.args, exercise.call_args.args[:2])
 
     def test_p95_noise(self):
         for delta in (1_000_000, 1_000_001):
@@ -149,7 +245,6 @@ class TestLatency(unittest.TestCase):
             self.assertEqual(api.compare(samples(), runs)[0], delta > 1_000_000)
 
     def test_server_exit(self):
-        from unittest.mock import Mock
         server = Mock()
         server.poll.return_value = 0
         with self.assertRaisesRegex(RuntimeError, "before shutdown"):

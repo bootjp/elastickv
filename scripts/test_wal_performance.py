@@ -1,13 +1,29 @@
+from contextlib import chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import wal_performance as wal
 
 
-def sample(ns=100, size=0, allocations=0):
-    return wal.parse("\n".join(
+WORKLOADS = {
+    "BenchmarkAsyncWALPublishVerifiedRead",
+    "BenchmarkMVCCWALResumePair/full",
+    "BenchmarkMVCCWALResumePair/resume",
+    "BenchmarkMVCCWALUncommitted42MiB",
+}
+
+
+def benchmark_output(ns=100, size=0, allocations=0):
+    return "\n".join(
         f"{name}-2 100 {ns} ns/op {size} B/op {allocations} allocs/op"
-        for name in wal.EXPECTED
-    ))
+        for name in sorted(WORKLOADS)
+    )
+
+
+def sample(ns=100, size=0, allocations=0):
+    return wal.parse(benchmark_output(ns, size, allocations))
 
 
 class RegressionTest(unittest.TestCase):
@@ -23,7 +39,7 @@ class RegressionTest(unittest.TestCase):
 
     def test_missing_and_invalid_results(self):
         for invalid in ("PASS", "BenchmarkMVCCWALResumePair/full-2 1 2 ns/op"):
-            with self.assertRaises((ValueError, KeyError)):
+            with self.assertRaises(ValueError):
                 wal.parse(invalid)
         with self.assertRaises(ValueError):
             sample(float("nan"))
@@ -32,7 +48,7 @@ class RegressionTest(unittest.TestCase):
 
 
     def test_workload_isolation(self):
-        for name in wal.EXPECTED:
+        for name in WORKLOADS:
             row = sample()
             row[name]["ns/op"] = 200
             failed, report = wal.compare([sample()]*5, [row]*5)
@@ -40,12 +56,59 @@ class RegressionTest(unittest.TestCase):
             self.assertEqual(report.count("REGRESSION"), 1)
             self.assertIn(f"| {name} | ns/op | 100 | 200 | REGRESSION", report)
 
+    def test_required_workloads(self):
+        self.assertEqual(wal.EXPECTED, WORKLOADS)
+        rows = benchmark_output().splitlines()
+        for i, name in enumerate(sorted(WORKLOADS)):
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                wal.parse("\n".join(rows[:i] + rows[i+1:]))
+
     def test_complete_unique_metrics(self):
-        rows = [f"{name}-2 100 100 ns/op 0 B/op 0 allocs/op" for name in wal.EXPECTED]
+        raw = benchmark_output()
+        self.assertEqual(wal.parse(raw).keys(), WORKLOADS)
+        for metric in ("100 ns/op", "0 B/op", "0 allocs/op"):
+            with self.subTest(missing=metric), self.assertRaises(ValueError):
+                wal.parse(raw.replace(metric, "", 1))
         with self.assertRaises(ValueError):
-            wal.parse("\n".join(rows[:-1]))
-        with self.assertRaises(ValueError):
-            wal.parse("\n".join(rows).replace("100 ns/op", "99 ns/op 100 ns/op", 1))
+            wal.parse(raw.replace("100 ns/op", "99 ns/op 100 ns/op", 1))
+
+    def run_main(self, blocked_output, regression=False):
+        def run(args, *, stdout=None, **kwargs):
+            if args[0] == "go":
+                return
+            if "-test.run=^TestAsyncWALReadDuringBlockedSave$" in args:
+                self.assertEqual(Path(args[0]).name, "candidate.test")
+                stdout.write(blocked_output)
+            else:
+                slow = regression and Path(args[0]).name == "candidate.test"
+                stdout.write(benchmark_output(200 if slow else 100))
+
+        with patch.dict(wal.os.environ, clear=True), patch("builtins.print"), \
+                patch.object(wal.subprocess, "check_output", return_value="version"), \
+                patch.object(wal.subprocess, "run", run):
+            wal.main()
+
+    def test_blocked_save_must_run(self):
+        for output in ("testing: warning: no tests to run\nPASS\n",
+                       "--- SKIP: TestAsyncWALReadDuringBlockedSave (0.00s)\nPASS\n",
+                       "--- PASS: TestAsyncWALReadDuringBlockedSaveOther (0.00s)\nPASS\n"):
+            with self.subTest(output=output), TemporaryDirectory() as tmp, chdir(tmp), \
+                    self.assertRaisesRegex(ValueError, "Missing blocked-save read test"):
+                self.run_main(output)
+
+    def test_main_exit_and_summary(self):
+        passed = "--- PASS: TestAsyncWALReadDuringBlockedSave (0.01s)\nPASS\n"
+        for regression in (False, True):
+            with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp):
+                if regression:
+                    with self.assertRaises(SystemExit) as exit:
+                        self.run_main(passed, regression=True)
+                    self.assertEqual(exit.exception.code, "WAL performance regression")
+                else:
+                    self.run_main(passed)
+                summary = Path("results/summary.md").read_text()
+                self.assertIn("BenchmarkAsyncWALPublishVerifiedRead", summary)
+                self.assertEqual("REGRESSION" in summary, regression)
 
     def test_absolute_floor_and_median(self):
         self.assertFalse(wal.compare([sample()]*5, [sample(allocations=2)]*5)[0])
@@ -64,7 +127,7 @@ class RegressionTest(unittest.TestCase):
             self.assertEqual(wal.compare([sample(10)]*5, [sample(value)]*5)[0], value > 20)
 
     def test_duplicate_workload(self):
-        rows = [f"{name}-2 100 100 ns/op 0 B/op 0 allocs/op" for name in wal.EXPECTED]
+        rows = benchmark_output().splitlines()
         with self.assertRaises(ValueError):
             wal.parse("\n".join(rows + rows[:1]))
 

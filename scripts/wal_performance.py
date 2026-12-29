@@ -37,9 +37,9 @@ def parse(raw):
             if not number.is_finite() or number < 0:
                 raise ValueError(line)
             values[unit] = number
-        if key in rows or int(iterations) < 1 or values["ns/op"] <= 0:
-            raise ValueError(line)
         if not LIMITS.keys() <= values.keys():
+            raise ValueError(line)
+        if key in rows or int(iterations) < 1 or values["ns/op"] <= 0:
             raise ValueError(line)
         rows[key] = values
     if rows.keys() != EXPECTED:
