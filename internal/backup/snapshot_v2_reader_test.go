@@ -95,7 +95,8 @@ func TestV2PrefixKeysFlowThroughLogicalBackup(t *testing.T) {
 		v2VersionRow(RedisStringPrefix+"a", 1, encodeNewStringValue(t, []byte("old"), 0)),
 		v2VersionRow(RedisStringPrefix+"ab", 2, encodeNewStringValue(t, []byte("neighbour"), 0)),
 		v2VersionRow(rollback, 6, []byte{1}),
-		v2VersionRow(rollback, 3, []byte{1}),
+		// The older unrecognized body must contribute only to supersession.
+		v2VersionRow(rollback, 3, []byte{2, 0}),
 	)
 	root := t.TempDir()
 	decoded, err := DecodeSnapshot(bytes.NewReader(stream), DecodeOptions{
@@ -114,6 +115,7 @@ func TestV2PrefixKeysFlowThroughLogicalBackup(t *testing.T) {
 		if kind.Kind == "rollback" {
 			require.Equal(t, uint64(1), kind.ObservedRecords)
 			require.Equal(t, uint64(1), kind.SupersededVersions)
+			require.Zero(t, kind.LatestTombstones)
 			require.Equal(t, []InternalRecordGCRetain{
 				{Reason: "transaction_retirement_unproven", Records: 1, LogicalBytes: uint64(len(rollback) + 1)},
 				{Reason: "unrecognized_record_format"},
@@ -141,6 +143,10 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 		wantErr error
 	}{
 		{name: "rebased", key: marker, value: canonical},
+		{name: "extended key", key: marker + "x", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "short key", key: marker[:len(marker)-1], value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "extended value", key: marker, value: append(bytes.Clone(canonical), 0), wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "short value", key: marker, value: canonical[:len(canonical)-1], wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "deleted marker", key: marker, value: tombstone, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "expiring marker", key: marker, value: expiring, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "unknown metadata", key: unknown, value: canonical, wantErr: ErrSnapshotV2Key},
