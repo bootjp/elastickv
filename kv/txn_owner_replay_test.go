@@ -1,6 +1,8 @@
 package kv
 
 import (
+	"bytes"
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -331,4 +333,48 @@ func TestTxnOwnerNoRollbackForMissingPrimary(t *testing.T) {
 	require.ErrorIs(t, err, ErrTxnInvalidMeta)
 	_, err = primary.fsm.store.GetAt(t.Context(), txnRollbackKey([]byte("z"), 10), ^uint64(0))
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
+}
+
+// Inject an inconsistent recovered read without creating a newer MVCC
+// tombstone, which would independently reject the terminal write via OCC.
+type missingOwnedIntentStore struct {
+	store.MVCCStore
+	intentKey []byte
+}
+
+func (s missingOwnedIntentStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	if bytes.Equal(key, s.intentKey) {
+		return nil, store.ErrKeyNotFound
+	}
+	return s.MVCCStore.GetAt(ctx, key, ts)
+}
+
+func TestTxnOwnerCommitRejectsMissingIntent(t *testing.T) {
+	t.Parallel()
+	for _, evidence := range []bool{false, true} {
+		c := newOwnerTestCluster(t, evidence)
+		secondary := c.groups[1]
+		secondary.after = loseOwnerReply(pb.Phase_PREPARE)
+		_, err := c.coordinator().Dispatch(t.Context(), ownerTestRequest("saved", 10, 30))
+		require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+		secondary.after = nil
+		primary := c.groups[2]
+		_, err = primary.Commit(t.Context(), []*pb.Request{ownerTerminal(t, primary, pb.Phase_COMMIT)})
+		require.NoError(t, err)
+
+		key := []byte("a")
+		lockKey, intentKey := txnLockKey(key), txnIntentKey(key)
+		lock := secondary.readOwnerRecord(t, lockKey)
+		intent := secondary.readOwnerRecord(t, intentKey)
+		underlying := secondary.fsm.store
+		secondary.fsm.store = missingOwnedIntentStore{MVCCStore: underlying, intentKey: intentKey}
+		_, err = secondary.Commit(t.Context(), []*pb.Request{ownerTerminal(t, secondary, pb.Phase_COMMIT)})
+		require.ErrorIs(t, err, ErrTxnInvalidMeta)
+		require.Equal(t, lock, secondary.readOwnerRecord(t, lockKey))
+		_, err = underlying.GetAt(t.Context(), key, ^uint64(0))
+		require.ErrorIs(t, err, store.ErrKeyNotFound)
+		retained, err := underlying.GetAt(t.Context(), intentKey, ^uint64(0))
+		require.NoError(t, err)
+		require.Equal(t, intent, retained)
+	}
 }
