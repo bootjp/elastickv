@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
@@ -164,14 +163,7 @@ func checkMVCCSnapshotSelfAddressUpdate(t *testing.T, async bool) {
 
 	// With C offline, a fresh commit on A proves that B's ACK reached A-new.
 	require.NoError(t, c.Close())
-	command := &pb.RaftCommand{Requests: []*pb.Request{{Ts: 3,
-		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("key"), Value: []byte("quorum after transfer")}},
-	}}}
-	data, err := proto.Marshal(command)
-	require.NoError(t, err)
-	committed, err := a.Propose(ctx, data)
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return b.AppliedIndex() >= committed.CommitIndex }, 5*time.Second, 10*time.Millisecond)
+	checkAddressRouteQuorum(t, ctx, a, b, "quorum after transfer")
 
 	closeA()
 	restartAddress, _ := snapshotRouteACKEndpoint(t)
@@ -187,10 +179,15 @@ func openSnapshotSelfAddressSources(t *testing.T, nodes []*transportTestNode, pe
 ) (leader, follower *Engine) {
 	t.Helper()
 	var engines []*Engine
-	for _, node := range nodes {
+	for i, node := range nodes {
 		auth := f.auth[node.peer.NodeID]
 		cfg := snapshotRouteStartupConfig(node, peers, auth)
 		cfg.GroupID, cfg.Bootstrap = auth.group, false
+		// With A isolated, a split vote can outlast the five-second leader
+		// check. Let the first source campaign while the second can vote.
+		if i == 1 {
+			cfg.ElectionTick = 3 * defaultElectionTick
+		}
 		cfg.StateMachine = &snapshotSelfAddressSourceFSM{
 			mvccSnapshotRouteTestFSM: mvccSnapshotRouteTestFSM{testStateMachine: &testStateMachine{}},
 			payload:                  base.Data,
@@ -200,10 +197,5 @@ func openSnapshotSelfAddressSources(t *testing.T, nodes []*transportTestNode, pe
 		require.NoError(t, savePersistedPeers(node.dir, snapshotIndex(base), peers))
 		engines = append(engines, openSnapshotRouteStartupNode(t, cfg, node.lis))
 	}
-	leader = snapshotRouteTestLeader(t, engines)
-	follower = engines[0]
-	if leader == follower {
-		follower = engines[1]
-	}
-	return leader, follower
+	return snapshotRouteTestLeader(t, engines[:1]), engines[1]
 }

@@ -371,15 +371,8 @@ func (c *nativeSnapshotCluster) propose(t *testing.T, payload []byte) uint64 {
 	t.Helper()
 	done := make(chan proposalResult, 1)
 	go func() {
-		for {
-			result, err := c.nodes[0].engine.Propose(t.Context(), payload)
-			if !errors.Is(err, errStorageWorkBackpressure) || t.Context().Err() != nil {
-				done <- proposalResult{result: result, err: err}
-				return
-			}
-			// A rejected pre-copy admission has not submitted the proposal.
-			time.Sleep(time.Millisecond)
-		}
+		result, err := proposeAfterStorageAdmission(t.Context(), c.nodes[0].engine, payload)
+		done <- proposalResult{result: result, err: err}
 	}()
 	var result proposalResult
 	c.pumpUntil(t, func() bool {
