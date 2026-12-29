@@ -116,4 +116,7 @@ second handoff. The route check requires distinct node IDs and a
 positive index before waiting for application on the follower.
 With virtual time the gate stays closed through several retries. A
 deadline during that wait must return without allocating a proposal.
-Cancellation after handoff must wake the caller even without a reply.
+Manual cancellation must also interrupt a paused retry with its own
+cause. Cancellation after handoff must wake the caller even without a
+reply. An owner refusal after handoff, including loss of leadership,
+term or configuration changes and leadership transfer, is terminal.

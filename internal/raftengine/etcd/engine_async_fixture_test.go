@@ -372,6 +372,31 @@ func TestProposeAfterStorageAdmissionDeadline(t *testing.T) {
 	})
 }
 
+func TestProposeAfterStorageAdmissionCanceledWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		engine.storagePipeline.bulkPaused.Store(true)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := startAdmissionProposal(ctx, engine, []byte("paused"))
+		time.Sleep(1500 * time.Microsecond)
+		synctest.Wait()
+		require.Empty(t, done)
+		cancel()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Nil(t, got.result)
+		default:
+			t.Fatal("cancellation did not interrupt admission backoff")
+		}
+		require.Zero(t, engine.nextRequestID.Load())
+		require.Empty(t, engine.proposeCh)
+	})
+}
+
 func TestProposeAfterStorageAdmissionCallerCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		engine := newPipelineAdmissionFixture(t)
@@ -402,6 +427,11 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 		reply proposalResult
 	}{
 		{name: "leadership lost", reply: proposalResult{err: errors.WithStack(raftengine.ErrLeadershipLost)}},
+		{name: "not leader", reply: proposalResult{err: errors.WithStack(errNotLeader)}},
+		{name: "term changed", reply: proposalResult{err: raftengine.ErrStaleAdmissionTerm}},
+		{name: "configuration changed", reply: proposalResult{err: raftengine.ErrProposalConfigurationChanged}},
+		{name: "transferring", reply: proposalResult{err: errors.WithStack(errLeadershipTransferInProgress)}},
+		{name: "deadline", reply: proposalResult{err: context.DeadlineExceeded}},
 		{name: "canceled", reply: proposalResult{err: errors.WithStack(context.Canceled)}},
 		{name: "committed", reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 11}}},
 	} {
