@@ -73,3 +73,5 @@ step must reach the caller immediately. Preserve the failed stage and
 cause alongside any concurrent parent cancellation. If only the
 admission is revoked during the second proposal, a cancellation from
 that proposal must restart the pair under the same readiness deadline.
+Keep the last failed stage when cancellation and the retry timer
+coincide. An applied rejection remains terminal across a term change.

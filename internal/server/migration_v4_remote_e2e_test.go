@@ -1046,25 +1046,26 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 	// Bound both idempotent proposals and every retry by one readiness deadline.
 	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
 	defer cancel()
-	for ctx.Err() == nil {
-		err := enableV4HistoryFences(ctx, rt)
-		if err == nil {
-			return ctx.Err()
-		}
-		if ended := ctx.Err(); ended != nil {
-			return errors.Join(ended, err)
-		}
-		if !errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
+	deadline, _ := ctx.Deadline()
+	var last error
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		last = enableV4HistoryFences(ctx, rt)
+		if last == nil || !errors.IsAny(last, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
 			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrVersionCASUnavailable) {
-			return err
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return errors.Wrap(errors.Join(ctx.Err(), err), "waiting for history activation")
 		case <-time.After(35 * time.Millisecond):
 		}
 	}
-	return ctx.Err()
+	// The retry timer may win the select just as the parent expires.
+	// Report the last failed proposal on either exit from the wait.
+	ended := ctx.Err()
+	if ended == nil && !time.Now().Before(deadline) {
+		ended = context.DeadlineExceeded
+	}
+	return errors.Join(ended, last)
 }
 
 func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {

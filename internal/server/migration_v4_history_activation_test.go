@@ -55,24 +55,56 @@ func TestV4HistoryFencesWaitForCatalog(t *testing.T) {
 }
 
 func TestV4HistoryFencesDeadlineDuringRetry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		calls := 0
-		engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
-			calls++
-			if calls == 1 {
-				return nil, raftengine.ErrNotLeader
+	for _, budget := range []time.Duration{10 * time.Millisecond, 35 * time.Millisecond} {
+		t.Run(budget.String(), func(t *testing.T) {
+			for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+				synctest.Test(t, func(t *testing.T) {
+					calls := 0
+					engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+						calls++
+						if calls == i+1 {
+							return nil, raftengine.ErrNotLeader
+						}
+						return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+					}}
+					rt := newV4HistoryTarget(t, engine)
+					parent, cancel := context.WithTimeout(t.Context(), budget)
+					defer cancel()
+					start := time.Now()
+					err := waitV4HistoryFences(parent, rt)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.ErrorIs(t, err, raftengine.ErrNotLeader)
+					require.ErrorContains(t, err, stage)
+					require.Equal(t, budget, time.Since(start))
+					require.Equal(t, i+1, calls)
+				})
 			}
-			return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
-		}}
-		rt := newV4HistoryTarget(t, engine)
-		const budget = 10 * time.Millisecond
-		parent, cancel := context.WithTimeout(t.Context(), budget)
-		defer cancel()
-		start := time.Now()
-		require.ErrorIs(t, waitV4HistoryFences(parent, rt), context.DeadlineExceeded)
-		require.Equal(t, budget, time.Since(start))
-		require.Equal(t, 1, calls)
-	})
+		})
+	}
+}
+
+func TestV4HistoryFencesRejectApplyDuringRevocation(t *testing.T) {
+	for stage, name := range []string{"commit timestamp fence", "migration version identity"} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			engine := &raftenginetest.StubEngine{}
+			rt := newV4HistoryTarget(t, engine)
+			engine.ProposeFunc = func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+				calls++
+				if calls == stage+1 {
+					bootstrapIngressObserve(t, rt.BootstrapDomain.Admission, 2)
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: rt.BootstrapDomain})
+					return &raftengine.ProposalResult{CommitIndex: 2, Response: kv.ErrVersionCASUnavailable}, nil
+				}
+				return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+			}
+			err := waitV4HistoryFences(t.Context(), rt)
+			require.ErrorContains(t, err, name+": rejected on apply: "+kv.ErrVersionCASUnavailable.Error())
+			require.NotErrorIs(t, err, raftadmission.ErrStale)
+			require.Equal(t, stage+1, calls)
+		})
+	}
 }
 
 func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
