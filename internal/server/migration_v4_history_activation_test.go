@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
@@ -22,6 +23,56 @@ func newV4HistoryTarget(t *testing.T, engine *raftenginetest.StubEngine) *cluste
 		GroupRuntime:    &noderuntime.GroupRuntime{Spec: noderuntime.GroupSpec{ID: 1}, Engine: engine},
 		BootstrapDomain: gate.Domain,
 	}
+}
+
+func TestV4HistoryFencesWaitForCatalog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := bootstrapIngressFixture(t)
+		var proposals [][]byte
+		engine := &raftenginetest.StubEngine{ProposeFunc: func(_ context.Context, data []byte) (*raftengine.ProposalResult, error) {
+			proposals = append(proposals, data)
+			return &raftengine.ProposalResult{CommitIndex: uint64(len(proposals))}, nil
+		}}
+		rt := &clusterbootstrap.GroupRuntime{
+			GroupRuntime:    &noderuntime.GroupRuntime{Spec: noderuntime.GroupSpec{ID: 1}, Engine: engine},
+			BootstrapDomain: gate.Domain,
+		}
+		require.ErrorIs(t, enableV4HistoryFences(t.Context(), rt), raftadmission.ErrClosed)
+		require.Empty(t, proposals)
+		parent, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- waitV4HistoryFences(parent, rt) }()
+		synctest.Wait()
+		require.Empty(t, done)
+		require.Empty(t, proposals)
+		bootstrapIngressLoadCatalog(t, gate)
+		require.NoError(t, <-done)
+		require.Equal(t, 35*time.Millisecond, time.Since(start))
+		require.Equal(t, [][]byte{kv.EncodeCommitTSFenceActivation(), kv.EncodeMigrationVersionIdentityActivation()}, proposals)
+	})
+}
+
+func TestV4HistoryFencesDeadlineDuringRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+			calls++
+			if calls == 1 {
+				return nil, raftengine.ErrNotLeader
+			}
+			return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+		}}
+		rt := newV4HistoryTarget(t, engine)
+		const budget = 10 * time.Millisecond
+		parent, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		start := time.Now()
+		require.ErrorIs(t, waitV4HistoryFences(parent, rt), context.DeadlineExceeded)
+		require.Equal(t, budget, time.Since(start))
+		require.Equal(t, 1, calls)
+	})
 }
 
 func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {

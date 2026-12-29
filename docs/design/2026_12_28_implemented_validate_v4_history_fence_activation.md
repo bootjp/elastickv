@@ -64,4 +64,6 @@ one 15-second deadline when the parent has none.
 
 The readiness loop also runs through a real admission revocation and
 recovery of the same domain. A boolean response is rejected at either
-step even though it does not implement the error interface.
+step even though it does not implement the error interface. A recovered
+domain with an unloaded catalog must wait before its first proposal.
+A shorter caller deadline also interrupts the wait after a refusal.
