@@ -61,3 +61,12 @@ regress by over 35% and more than the absolute noise budget (1 ms for p50
 and p95, 3 ms for p99). These initial budgets need calibration on hosted CI.
 The test exercises local client latency under mixed load, not sustained
 saturation, multi-node replication, or long-lived production datasets.
+
+## Accumulated history
+
+Run the same public workload again after 4,096 acknowledged 4 KiB Redis
+writes to distinct keys on each trial server. Check both ends of the seed
+range. Keep setup outside measured intervals. Report and gate fresh and
+populated results independently so one workload cannot mask the other.
+The payload is 16 MiB before encoding. Automatic compaction can vary the
+actual retained log. This client test makes no assumption about its size.
