@@ -99,11 +99,17 @@ func TestReadPhaseObservers(t *testing.T) {
 }
 
 func TestPipelineReadPhaseObservers(t *testing.T) {
+	t.Run("verify leader", func(t *testing.T) { checkPipelineReadPhases(t, false) })
+	t.Run("linearizable read", func(t *testing.T) { checkPipelineReadPhases(t, true) })
+}
+
+func checkPipelineReadPhases(t *testing.T, waitApplied bool) {
+	t.Helper()
 	e := &Engine{pendingReads: map[uint64]readRequest{}, storagePipeline: &engineStoragePipeline{}}
 	var indexes, waits []float64
 	e.phases.ReadIndex = func(s float64) { indexes = append(indexes, s) }
 	e.phases.AppliedWait = func(s float64) { waits = append(waits, s) }
-	req := readRequest{id: 1, phaseStart: monoclock.Now().Add(-time.Second), done: make(chan readResult, 1)}
+	req := readRequest{id: 1, waitApplied: waitApplied, phaseStart: monoclock.Now().Add(-time.Second), done: make(chan readResult, 1)}
 	e.pendingReads[1] = req
 	before := monoclock.Now()
 	state := etcdraft.ReadState{Index: 5, RequestCtx: encodeReadContext(1)}
