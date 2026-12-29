@@ -240,6 +240,11 @@ type tsoBatchAfterAllocator interface {
 	NextBatchAfter(ctx context.Context, n int, min uint64) (uint64, error)
 }
 
+func bindBatchAfter(tso TSOAllocator) tsoBatchAfterAllocator {
+	after, _ := tso.(tsoBatchAfterAllocator)
+	return after
+}
+
 type hlcLeaseRecoverer interface {
 	RecoverHLCLease(context.Context) error
 }
@@ -926,8 +931,12 @@ func NewBatchAllocator(tso TSOAllocator, batchSize int) (*BatchAllocator, error)
 	if batchSize <= 0 || batchSize > maxHLCBatchSize {
 		return nil, errors.WithStack(ErrInvalidTSOBatchSize)
 	}
-	after, _ := tso.(tsoBatchAfterAllocator)
-	return &BatchAllocator{tso: tso, batchSize: batchSize, validation: bindTimestampValidation(tso), after: after}, nil
+	return &BatchAllocator{
+		tso:        tso,
+		batchSize:  batchSize,
+		validation: bindTimestampValidation(tso),
+		after:      bindBatchAfter(tso),
+	}, nil
 }
 
 func (b *BatchAllocator) Invalidate() {
