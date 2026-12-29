@@ -221,7 +221,7 @@ def compare_phases(samples):
 
 def main():
     out = Path("results").resolve()
-    out.mkdir(exist_ok=True)
+    out.mkdir()  # Never mix partial evidence with a previous comparison.
     samples = {"baseline": [], "candidate": []}
     versions = {"go": subprocess.check_output(["go", "version"], text=True).strip()}
     for side in samples:

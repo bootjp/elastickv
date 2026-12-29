@@ -14,7 +14,7 @@ def samples():
 
 class TestLatency(unittest.TestCase):
     def test_each_api_tail_latency(self):
-        for op in api.OPS:
+        for op in ("GET", "SET", "GetItem", "PutItem"):
             runs = samples()
             for run in runs[:3]:
                 run[op][-6:] = [10_000_000] * 6
@@ -134,9 +134,21 @@ class TestLatency(unittest.TestCase):
         self.assertNotIn("REGRESSION", fresh)
         self.assertIn("GetItem | p99 | 2.000 | 8.000 | 5/5 | REGRESSION", populated)
 
+    def test_refuse_mixed_results(self):
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            Path("results").mkdir()
+            Path("results/summary.md").write_text("previous run")
+            with self.assertRaises(FileExistsError):
+                api.main()
+            self.assertEqual(Path("results/summary.md").read_text(), "previous run")
+            self.assertFalse(Path("results/versions.json").exists())
+
     def test_main_exit_and_summary(self):
         for regression in (False, True):
+            order = []
+
             def trial(binary, log):
+                order.append(binary.stem)
                 fresh, populated = samples()[:2]
                 if regression and binary.name == "candidate.server":
                     populated["GetItem"] = [8_000_000] * api.COUNT
@@ -145,13 +157,20 @@ class TestLatency(unittest.TestCase):
             with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp), \
                     patch.dict(api.os.environ, clear=True), patch("builtins.print"), \
                     patch.object(api.subprocess, "check_output", return_value="version"), \
-                    patch.object(api.subprocess, "run"), patch.object(api, "trial", trial):
+                    patch.object(api.subprocess, "run") as build, patch.object(api, "trial", trial):
                 if regression:
                     with self.assertRaises(SystemExit) as exit:
                         api.main()
                     self.assertEqual(exit.exception.code, "API latency regression")
                 else:
                     api.main()
+                self.assertEqual(len(build.call_args_list), 2)
+                for call, side in zip(build.call_args_list, ("baseline", "candidate")):
+                    args = call.args[0]
+                    self.assertEqual(call.kwargs["cwd"], side)
+                    self.assertEqual(Path(args[args.index("-o") + 1]).name, side + ".server")
+                self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"] * 2
+                                 + ["baseline", "candidate"])
                 summary = Path("results/summary.md").read_text()
                 self.assertIn("### populated", summary)
                 self.assertEqual("REGRESSION" in summary, regression)
@@ -180,7 +199,7 @@ class TestLatency(unittest.TestCase):
     def test_percentile_matrix(self):
         failed, report = api.compare(samples(), samples())
         self.assertFalse(failed)
-        for op in api.OPS:
+        for op in ("GET", "SET", "GetItem", "PutItem"):
             for p in (50, 95, 99):
                 self.assertIn(f"| {op} | p{p} |", report)
 

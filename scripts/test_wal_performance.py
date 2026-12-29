@@ -73,20 +73,31 @@ class RegressionTest(unittest.TestCase):
             wal.parse(raw.replace("100 ns/op", "99 ns/op 100 ns/op", 1))
 
     def run_main(self, blocked_output, regression=False):
+        order = []
+        builds = []
+
         def run(args, *, stdout=None, **kwargs):
             if args[0] == "go":
+                builds.append((kwargs["cwd"], Path(args[args.index("-o") + 1]).name))
                 return
             if "-test.run=^TestAsyncWALReadDuringBlockedSave$" in args:
                 self.assertEqual(Path(args[0]).name, "candidate.test")
                 stdout.write(blocked_output)
             else:
+                order.append(Path(args[0]).stem)
                 slow = regression and Path(args[0]).name == "candidate.test"
                 stdout.write(benchmark_output(200 if slow else 100))
 
         with patch.dict(wal.os.environ, clear=True), patch("builtins.print"), \
                 patch.object(wal.subprocess, "check_output", return_value="version"), \
                 patch.object(wal.subprocess, "run", run):
-            wal.main()
+            try:
+                wal.main()
+            finally:
+                self.assertEqual(builds, [("baseline", "baseline.test"), ("candidate", "candidate.test")])
+                if Path("results/summary.md").exists():
+                    self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"] * 2
+                                     + ["baseline", "candidate"])
 
     def test_blocked_save_must_run(self):
         for output in ("testing: warning: no tests to run\nPASS\n",
@@ -95,6 +106,15 @@ class RegressionTest(unittest.TestCase):
             with self.subTest(output=output), TemporaryDirectory() as tmp, chdir(tmp), \
                     self.assertRaisesRegex(ValueError, "Missing blocked-save read test"):
                 self.run_main(output)
+
+    def test_refuse_mixed_results(self):
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            Path("results").mkdir()
+            Path("results/summary.md").write_text("previous run")
+            with self.assertRaises(FileExistsError):
+                wal.main()
+            self.assertEqual(Path("results/summary.md").read_text(), "previous run")
+            self.assertFalse(Path("results/versions.json").exists())
 
     def test_main_exit_and_summary(self):
         passed = "--- PASS: TestAsyncWALReadDuringBlockedSave (0.01s)\nPASS\n"
